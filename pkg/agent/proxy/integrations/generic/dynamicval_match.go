@@ -144,35 +144,37 @@ type compiledJSONObj struct {
 }
 
 type preparedGenericPayload struct {
-	raw           []byte
-	tdsConnID     string
-	isUTF8        bool
-	isJSON        bool
-	jsonKind      uint8 // 0=none, 1=object, 2=array, 3=other
-	jsonLen       int
-	jsonVal       any
-	linesOnce     sync.Once
-	lines         []textLinePart
-	amqpOnce      sync.Once
-	amqpFrames    []amqp091Frame
-	amqpOK        bool
-	amqpBodyMu    sync.Mutex
-	amqpBodyPreps map[int]*preparedGenericPayload
-	boltOnce      sync.Once
-	boltMsgs      []packStreamStruct
-	boltOK        bool
-	boltMemBytes  int
-	boltCharged   atomic.Bool
-	mqttOnce      sync.Once
-	mqttPkt       mqttPublishPacket
-	mqttOK        bool
-	mqttBodyPrep  *preparedGenericPayload
-	stompOnce     sync.Once
-	stompFrame    stompSendFrame
-	stompOK       bool
-	stompBodyPrep *preparedGenericPayload
-	owner         *genericDynamicEchoState
-	approxBytes   int
+	raw            []byte
+	tdsConnID      string
+	isUTF8         bool
+	isJSON         bool
+	jsonKind       uint8 // 0=none, 1=object, 2=array, 3=other
+	jsonLen        int
+	jsonVal        any
+	linesOnce      sync.Once
+	lines          []textLinePart
+	amqpOnce       sync.Once
+	amqpFrames     []amqp091Frame
+	amqpOK         bool
+	amqpBodyMu     sync.Mutex
+	amqpBodyPreps  map[int]*preparedGenericPayload
+	boltOnce       sync.Once
+	boltMsgs       []packStreamStruct
+	boltOK         bool
+	boltMemBytes   int
+	boltCharged    atomic.Bool
+	mqttOnce       sync.Once
+	pauseShapeOnce sync.Once
+	pauseShapeKey  string
+	mqttPkt        mqttPublishPacket
+	mqttOK         bool
+	mqttBodyPrep   *preparedGenericPayload
+	stompOnce      sync.Once
+	stompFrame     stompSendFrame
+	stompOK        bool
+	stompBodyPrep  *preparedGenericPayload
+	owner          *genericDynamicEchoState
+	approxBytes    int
 }
 
 func estimatePackStreamValueBytes(v any, depth int) int {

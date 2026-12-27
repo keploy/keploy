@@ -3,6 +3,7 @@ package generic_test
 import (
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"fmt"
 	"sync"
 	"testing"
@@ -712,6 +713,242 @@ func TestGeneric_SharedOutsidePauseGuard_AllFourRowsTDSAndConcurrent(t *testing.
 					t.Fatalf("Workers heartbeat %d/3 after Orders update MUST serve, got ok=%v err=%v", i, ok, err)
 				}
 			}
+		})
+	})
+
+	// TDS RPC sp_prepexec (pyodbc / mssql-jdbc) and sp_executesql (EF Core):
+	// distinct tables with IDENTICAL parameter type declarations
+	// (@P1 datetime2,@P2 int) MUST hash the SQL statement (param 2 for
+	// sp_prepexec, param 0 for sp_executesql), NEVER the parameter type list.
+	// Also verifies rising sp_prepexec prepared handles (0xAC RETURNVALUE) are
+	// treated as receipt noise (not data) and 2,000 outbox inserts stay fast.
+	t.Run("sql_server_tds_sp_prepexec_and_executesql_isolated_keys", func(t *testing.T) {
+		encodeU16 := func(s string) []byte {
+			out := make([]byte, 0, len(s)*2)
+			for _, r := range s {
+				out = append(out, byte(r), byte(r>>8))
+			}
+			return out
+		}
+		mkAllHdrs := func() []byte {
+			// TotalLength=22 (4B), HeaderLen=18 (4B), Type=2 (2B), TxDesc=1 (8B), OutReq=1 (4B).
+			b := make([]byte, 22)
+			binary.LittleEndian.PutUint32(b[0:4], 22)
+			binary.LittleEndian.PutUint32(b[4:8], 18)
+			binary.LittleEndian.PutUint16(b[8:10], 2)
+			binary.LittleEndian.PutUint64(b[10:18], 1)
+			binary.LittleEndian.PutUint32(b[18:22], 1)
+			return b
+		}
+		appendNVar := func(dst []byte, name, val string) []byte {
+			dst = append(dst, byte(len(name)))
+			dst = append(dst, encodeU16(name)...)
+			dst = append(dst, 0x00, 0xe7) // StatusFlags=0, NVARCHARTYPE=0xE7
+			u := encodeU16(val)
+			var ml [2]byte
+			binary.LittleEndian.PutUint16(ml[:], 4000)
+			dst = append(dst, ml[:]...)
+			dst = append(dst, 0x09, 0x04, 0xd0, 0x00, 0x34) // Collation
+			var vl [2]byte
+			binary.LittleEndian.PutUint16(vl[:], uint16(len(u)))
+			dst = append(dst, vl[:]...)
+			return append(dst, u...)
+		}
+		appendDT2 := func(dst []byte, name string, tm time.Time) []byte {
+			dst = append(dst, byte(len(name)))
+			dst = append(dst, encodeU16(name)...)
+			dst = append(dst, 0x00, 0x2a, 0x07, 0x08)
+			u := tm.UTC()
+			// Days since 0001-01-01 without overflowing time.Duration (292y cap):
+			// 1970-01-01 is day 719162 since 0001-01-01.
+			days := uint32(u.Unix()/86400 + 719162)
+			sinceMidnight := u.Sub(time.Date(u.Year(), u.Month(), u.Day(), 0, 0, 0, 0, time.UTC))
+			ticks := uint64(sinceMidnight / 100)
+			return append(dst,
+				byte(ticks), byte(ticks>>8), byte(ticks>>16), byte(ticks>>24), byte(ticks>>32),
+				byte(days), byte(days>>8), byte(days>>16),
+			)
+		}
+		appendI32 := func(dst []byte, name string, v int32) []byte {
+			dst = append(dst, byte(len(name)))
+			dst = append(dst, encodeU16(name)...)
+			dst = append(dst, 0x00, 0x26, 0x04, 0x04)
+			var buf [4]byte
+			binary.LittleEndian.PutUint32(buf[:], uint32(v))
+			return append(dst, buf[:]...)
+		}
+		mkTDSRawPkt := func(pktType byte, payload []byte) []byte {
+			pkt := make([]byte, 8+len(payload))
+			pkt[0] = pktType
+			pkt[1] = 0x01 // EOM
+			binary.BigEndian.PutUint16(pkt[2:4], uint16(len(pkt)))
+			pkt[6] = 1
+			copy(pkt[8:], payload)
+			return pkt
+		}
+		mkSpPrepExec := func(stmt string, tm time.Time, workerID int32) []byte {
+			body := mkAllHdrs()
+			body = append(body, 0xff, 0xff, 0x0d, 0x00, 0x00, 0x00) // sp_prepexec (13)
+			body = append(body, 0x00, 0x01, 0x26, 0x04, 0x00)       // Param 0: @handle OUT NULL
+			body = appendNVar(body, "", "@P1 datetime2,@P2 int")    // Param 1: param list
+			body = appendNVar(body, "", stmt)                       // Param 2: SQL statement
+			body = appendDT2(body, "@P1", tm)
+			body = appendI32(body, "@P2", workerID)
+			return mkTDSRawPkt(0x03, body)
+		}
+		mkSpExecuteSQL := func(stmt string, tm time.Time, workerID int32) []byte {
+			body := mkAllHdrs()
+			body = append(body, 0xff, 0xff, 0x0a, 0x00, 0x00, 0x00) // sp_executesql (10)
+			body = appendNVar(body, "", stmt)                       // Param 0: SQL statement
+			body = appendNVar(body, "", "@P1 datetime2,@P2 int")    // Param 1: param list
+			body = appendDT2(body, "@P1", tm)
+			body = appendI32(body, "@P2", workerID)
+			return mkTDSRawPkt(0x03, body)
+		}
+		// TDS 0x04 response with TDS 7.2+ 0xAC RETURNVALUE carrying prepared handle.
+		mkSpPrepExecHandleResp := func(handle int32, rowID byte, includeRow bool) []byte {
+			var payload []byte
+			// 0xAC RETURNVALUE: ParamOrdinal=0x0000, NameLen=0, Status=0x01 (OUTPUT),
+			// UserType=4B, Flags=2B, Type=0x26 (INTN), MaxLen=4, Len=4, Handle=4B.
+			payload = append(payload, 0xac, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x26, 0x04, 0x04)
+			var hbuf [4]byte
+			binary.LittleEndian.PutUint32(hbuf[:], uint32(handle))
+			payload = append(payload, hbuf[:]...)
+			if includeRow {
+				payload = append(payload, 0xd1, rowID, 0x00, 0x00, 0x00)
+			}
+			payload = append(payload, 0xfd, 0x10, 0x00, 0xc3, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00)
+			return mkTDSRawPkt(0x04, payload)
+		}
+
+		hbStmt := "UPDATE Workers SET LastSeen=@P1 WHERE Id=@P2"
+		insStmt := "INSERT INTO JobRuns(StartedAt,WorkerId) OUTPUT INSERTED.Id VALUES(@P1,@P2)"
+
+		runRPCScenario := func(t *testing.T, mkCall func(string, time.Time, int32) []byte, oneHB, hbFirst, risingHandle bool) {
+			t.Helper()
+			t1Own := mkFinalReviewBinMock("t1-own", []byte("GET /t1"), []byte("t1"), baseTS.Add(15*time.Second), models.LifetimePerTest)
+			h1Val, h2Val := int32(1), int32(1)
+			if risingHandle {
+				h2Val = 2
+			}
+			hb1 := mkFinalReviewBinMock("rpc-hb-1", mkCall(hbStmt, baseTS.Add(2*time.Second), 7), mkSpPrepExecHandleResp(h1Val, 0, false), baseTS.Add(2*time.Second), models.LifetimeSession)
+			hb2 := mkFinalReviewBinMock("rpc-hb-2", mkCall(hbStmt, baseTS.Add(4*time.Second), 7), mkSpPrepExecHandleResp(h2Val, 0, false), baseTS.Add(4*time.Second), models.LifetimeSession)
+			ins1 := mkFinalReviewBinMock("rpc-ins-1", mkCall(insStmt, baseTS.Add(22*time.Second), 7), mkSpPrepExecHandleResp(11, 101, true), baseTS.Add(22*time.Second), models.LifetimeSession)
+			ins2 := mkFinalReviewBinMock("rpc-ins-2", mkCall(insStmt, baseTS.Add(24*time.Second), 7), mkSpPrepExecHandleResp(12, 102, true), baseTS.Add(24*time.Second), models.LifetimeSession)
+
+			pool := []*models.Mock{hb1, ins1, ins2}
+			names := []string{hb1.Name, ins1.Name, ins2.Name}
+			if !oneHB {
+				pool = []*models.Mock{hb1, hb2, ins1, ins2}
+				names = []string{hb1.Name, hb2.Name, ins1.Name, ins2.Name}
+			}
+
+			mm := proxy.NewMockManager(nil, nil, logger)
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+			seedGenericPauseSchedule(mm, baseTS, []time.Duration{10 * time.Second}, 10*time.Second)
+			mm.SetMocksWithWindow([]*models.Mock{t1Own}, pool, models.BaseTime, baseTS.Add(time.Hour))
+			mm.ServeExactPool(models.PoolKeyNone, names)
+
+			// Consume startup heartbeat(s) in Pause 0, then advance to Pause 1.
+			if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkCall(hbStmt, liveNow, 7)}, mm); err != nil || !ok {
+				t.Fatalf("startup rpc heartbeat 1 failed: ok=%v err=%v", ok, err)
+			}
+			if !oneHB {
+				if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkCall(hbStmt, liveNow.Add(time.Second), 7)}, mm); err != nil || !ok {
+					t.Fatalf("startup rpc heartbeat 2 failed: ok=%v err=%v", ok, err)
+				}
+			}
+			mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+			mm.ServeExactPool("after-test-1", names)
+
+			if hbFirst {
+				for i := 1; i <= 2; i++ {
+					if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkCall(hbStmt, liveNow.Add(time.Duration(10+i)*time.Second), 7)}, mm); err != nil || !ok {
+						t.Fatalf("hbFirst rpc heartbeat %d failed: ok=%v err=%v", i, ok, err)
+					}
+				}
+				ok1, resp1, err1 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkCall(insStmt, liveNow.Add(20*time.Second), 7)}, mm)
+				if err1 != nil || !ok1 || decodeGenericRespData(t, resp1) != string(mkSpPrepExecHandleResp(11, 101, true)) {
+					t.Fatalf("hbFirst rpc insert 1 expected id 101, got ok=%v err=%v", ok1, err1)
+				}
+				ok2, resp2, err2 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkCall(insStmt, liveNow.Add(21*time.Second), 7)}, mm)
+				if err2 != nil || !ok2 || decodeGenericRespData(t, resp2) != string(mkSpPrepExecHandleResp(12, 102, true)) {
+					t.Fatalf("hbFirst rpc insert 2 expected id 102, got ok=%v err=%v", ok2, err2)
+				}
+				if ok3, _, err3 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkCall(insStmt, liveNow.Add(22*time.Second), 7)}, mm); err3 != nil || ok3 {
+					t.Fatalf("hbFirst rpc insert 3 MUST refuse (no reuse of data-bearing id), got ok=%v err=%v", ok3, err3)
+				}
+				return
+			}
+
+			// Insert first in Pause 1, then 3 heartbeats MUST ALL serve the heartbeat response!
+			ok1, resp1, err1 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkCall(insStmt, liveNow.Add(20*time.Second), 7)}, mm)
+			if err1 != nil || !ok1 || decodeGenericRespData(t, resp1) != string(mkSpPrepExecHandleResp(11, 101, true)) {
+				t.Fatalf("rpc insert 1 expected id 101, got ok=%v err=%v", ok1, err1)
+			}
+			wantHB1 := string(mkSpPrepExecHandleResp(h1Val, 0, false))
+			wantHB2 := string(mkSpPrepExecHandleResp(h2Val, 0, false))
+			for i := 1; i <= 3; i++ {
+				ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkCall(hbStmt, liveNow.Add(time.Duration(30+i)*time.Second), 7)}, mm)
+				got := ""
+				if resp != nil {
+					got = decodeGenericRespData(t, resp)
+				}
+				if err != nil || !ok || (got != wantHB1 && got != wantHB2) {
+					t.Fatalf("Pause 1 rpc heartbeat %d/3 after data-bearing insert MUST serve heartbeat (not insert!), got ok=%v err=%v sameHB=%v", i, ok, err, got == wantHB1 || got == wantHB2)
+				}
+			}
+		}
+
+		t.Run("sp_prepexec_a_two_hb_then_insert_then_three_hb", func(t *testing.T) {
+			runRPCScenario(t, mkSpPrepExec, false, false, false)
+		})
+		t.Run("sp_prepexec_b_one_hb_then_insert_then_three_hb", func(t *testing.T) {
+			runRPCScenario(t, mkSpPrepExec, true, false, false)
+		})
+		t.Run("sp_prepexec_e_heartbeats_first_then_three_inserts", func(t *testing.T) {
+			runRPCScenario(t, mkSpPrepExec, false, true, false)
+		})
+		t.Run("sp_prepexec_rising_prepared_handle_receipt_not_data", func(t *testing.T) {
+			runRPCScenario(t, mkSpPrepExec, false, false, true)
+		})
+		t.Run("sp_executesql_ef_core_isolated_tables", func(t *testing.T) {
+			runRPCScenario(t, mkSpExecuteSQL, false, false, false)
+		})
+		t.Run("sp_prepexec_2000_outbox_inserts_cached_shape_key", func(t *testing.T) {
+			const n = 2000
+			outboxStmt := "INSERT INTO Outbox(CreatedAt,ShardId) VALUES(@P1,@P2)"
+			pool := make([]*models.Mock, 0, n)
+			names := make([]string, 0, n)
+			for i := 0; i < n; i++ {
+				m := mkFinalReviewBinMock(
+					fmt.Sprintf("outbox-%04d", i),
+					mkSpPrepExec(outboxStmt, baseTS.Add(time.Duration(100+i)*time.Millisecond), int32(i%8)),
+					mkSpPrepExecHandleResp(int32(i+1), 0, false),
+					baseTS.Add(time.Duration(100+i)*time.Millisecond),
+					models.LifetimeSession,
+				)
+				pool = append(pool, m)
+				names = append(names, m.Name)
+			}
+			mm := proxy.NewMockManager(nil, nil, logger)
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+			seedGenericPauseSchedule(mm, baseTS, []time.Duration{10 * time.Second}, 10*time.Second)
+			mm.SetMocksWithWindow(nil, pool, models.BaseTime, baseTS.Add(time.Hour))
+			mm.ServeExactPool(models.PoolKeyNone, names)
+
+			t0 := time.Now()
+			for i := 0; i < 10; i++ {
+				ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkSpPrepExec(outboxStmt, liveNow.Add(time.Duration(i)*time.Second), 0)}, mm)
+				if err != nil || !ok {
+					t.Fatalf("outbox insert %d failed: ok=%v err=%v", i, ok, err)
+				}
+			}
+			t.Logf("GENERIC_OUTBOX_2000_10CALLS=%v", time.Since(t0))
 		})
 	})
 }

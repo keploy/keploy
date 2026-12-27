@@ -55,6 +55,9 @@ func isTDSOutsideWritePacket(buf []byte) bool {
 		}
 		return tdsSQLTextHasDMLWrite(lSQL)
 	}
+	if _, stmt, okStmt := extractTDSRPCStatementText(payload); okStmt && isPlausibleTDSSQLText(stmt) {
+		return tdsSQLTextHasDMLWrite(stmt)
+	}
 	rpc, okR := parseTDSRPCRequest(payload)
 	if !okR || len(rpc.params) == 0 {
 		return false
@@ -69,6 +72,80 @@ func isTDSOutsideWritePacket(buf []byte) bool {
 		}
 	}
 	return false
+}
+
+// zeroTDSPreparedHandleInResponse zeroes the 4-byte server-assigned integer
+// prepared statement handle inside valid 0xAC RETURNVALUE tokens of a TDS 0x04
+// response stream (sp_prepare / sp_prepexec) so rising handles on one
+// connection are treated as receipt noise rather than application data.
+func zeroTDSPreparedHandleInResponse(out []byte) {
+	for pos := 0; pos < len(out); {
+		if pos+8 > len(out) || out[pos] != 0x04 {
+			return
+		}
+		pktLen := int(binary.BigEndian.Uint16(out[pos+2 : pos+4]))
+		if pktLen < 8 || pos+pktLen > len(out) {
+			return
+		}
+		body := out[pos+8 : pos+pktLen]
+		for i := 0; i+12 <= len(body); i++ {
+			if body[i] != 0xac {
+				continue
+			}
+			hdrVal := int(binary.LittleEndian.Uint16(body[i+1 : i+3]))
+			isTDS72 := hdrVal == 0
+			isTDS71Len := hdrVal >= 10 && i+3+hdrVal <= len(body)
+			if !isTDS72 && !isTDS71Len {
+				continue
+			}
+			nameLen := int(body[i+3])
+			if nameLen > 32 {
+				continue
+			}
+			base := i + 4 + nameLen*2
+			if base+1 >= len(body) {
+				continue
+			}
+			if body[base] != 0x01 && body[base] != 0x02 {
+				continue
+			}
+			metaLens := []int{5}
+			if isTDS72 {
+				metaLens = []int{7, 5}
+			}
+			for _, metaLen := range metaLens {
+				tPos := base + metaLen
+				if tPos >= len(body) {
+					continue
+				}
+				var valStart, endPos int
+				switch body[tPos] {
+				case 0x38: // INT4TYPE
+					if tPos+5 > len(body) {
+						continue
+					}
+					valStart, endPos = tPos+1, tPos+5
+				case 0x26: // INTNTYPE
+					if tPos+7 > len(body) || body[tPos+1] != 0x04 || body[tPos+2] != 0x04 {
+						continue
+					}
+					valStart, endPos = tPos+3, tPos+7
+				default:
+					continue
+				}
+				if isTDS71Len && !isTDS72 && endPos != i+3+hdrVal {
+					continue
+				}
+				body[valStart] = 0
+				body[valStart+1] = 0
+				body[valStart+2] = 0
+				body[valStart+3] = 0
+				i = endPos - 1
+				break
+			}
+		}
+		pos += pktLen
+	}
 }
 
 // genericCanonicalAnswerBytesForPause extracts recorded GenericResponses bytes
@@ -132,6 +209,7 @@ func genericCanonicalAnswerBytesForPause(m *models.Mock) []byte {
 				out[pos+7] = 0
 				pos += pktLen
 			}
+			zeroTDSPreparedHandleInResponse(out)
 			return out
 		}
 	}
@@ -376,6 +454,16 @@ func normalizeTDSSQLForShapeKey(sqlText string) string {
 	return strings.TrimSpace(b.String())
 }
 
+func (p *preparedGenericPayload) outsidePauseShapeKey() string {
+	if p == nil {
+		return ""
+	}
+	p.pauseShapeOnce.Do(func() {
+		p.pauseShapeKey = genericOutsidePauseShapeKey(p.raw, [][]byte{p.raw}, p)
+	})
+	return p.pauseShapeKey
+}
+
 func genericOutsidePauseShapeKey(liveRaw []byte, reqBuff [][]byte, livePrep *preparedGenericPayload) string {
 	base := genericOutsideWriteShape(reqBuff)
 	if base == "" {
@@ -401,13 +489,8 @@ func genericOutsidePauseShapeKey(liveRaw []byte, reqBuff [][]byte, livePrep *pre
 					sqlText = lSQL
 				}
 			}
-		} else if rpc, okR := parseTDSRPCRequest(payload); okR {
-			for i := 0; i < len(rpc.params) && i < 3; i++ {
-				if s := strings.TrimSpace(rpc.params[i].val); s != "" && isPlausibleTDSSQLText(s) {
-					sqlText = s
-					break
-				}
-			}
+		} else if _, stmt, okStmt := extractTDSRPCStatementText(payload); okStmt && isPlausibleTDSSQLText(stmt) {
+			sqlText = stmt
 		}
 		norm := normalizeTDSSQLForShapeKey(sqlText)
 		if norm == "" {
@@ -470,7 +553,7 @@ func matchOutsideChangedWrite(
 	if livePrep == nil {
 		return nil, false, false
 	}
-	liveShapeKey := genericOutsidePauseShapeKey(liveRaw, reqBuff, livePrep)
+	liveShapeKey := livePrep.outsidePauseShapeKey()
 	sentReq := newSentRequest(reqBuff)
 	echo, echoEpoch, scopeKey, hasScope := getGenericDynamicEcho(mockDb)
 	root := unwrapGenericRootDB(mockDb)
@@ -528,7 +611,7 @@ func matchOutsideChangedWrite(
 			continue
 		}
 		if liveShapeKey != "" {
-			if candKey := genericOutsidePauseShapeKey(recPrep.raw, [][]byte{recPrep.raw}, recPrep); candKey != "" && candKey != liveShapeKey {
+			if candKey := recPrep.outsidePauseShapeKey(); candKey != "" && candKey != liveShapeKey {
 				continue
 			}
 		}
