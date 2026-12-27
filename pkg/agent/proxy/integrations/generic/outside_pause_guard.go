@@ -808,7 +808,7 @@ func matchOutsideChangedWrite(
 	liveShapeKey := livePrep.outsidePauseShapeKey()
 	sentReq := newSentRequest(reqBuff)
 	echo, echoEpoch, scopeKey, hasScope := getGenericDynamicEcho(mockDb)
-	root := unwrapGenericRootDB(mockDb)
+	root := unwrapGenericBaseDB(mockDb)
 	if root == nil {
 		root = mockDb
 	}
@@ -852,7 +852,11 @@ func matchOutsideChangedWrite(
 	scoredByMock := make(map[*models.Mock]scoredCand, 4)
 	var allShape []*models.Mock
 	bindingsByMock := make(map[*models.Mock][]genericDynamicBinding, 4)
-	inOpenTest := !integrations.OutsideTestView(mockDb)
+	// In non-exact mode (KEPLOY_PROVEN off), CloseActiveTestWindow leaves
+	// OutsideTestView false while clearing IsTestWindowActive on the root
+	// MockManager. Treat that closed window as between-tests so pause-scoped
+	// outside writes go through DecideOutsideChangedCall.
+	inOpenTest := !integrations.OutsideTestView(mockDb) && !genericIsNonExactWindowClosed(mockDb)
 	work := 0
 	limitHit := false
 	for i, m := range candidates {
@@ -1715,6 +1719,80 @@ func genericAllowChangedValue(
 		return sched.Window(next).TestCase == sv.Test
 	}
 	return false
+}
+
+type genericBaseUnwrapper interface {
+	BaseMockDb() integrations.MockMemDb
+}
+
+// unwrapGenericBaseDB unwraps both RootMockMemDb() and BaseMockDb() wrappers
+// (such as heldScope and scopedMockDb) down to the root MockManager.
+func unwrapGenericBaseDB(db integrations.MockMemDb) integrations.MockMemDb {
+	cur := db
+	for i := 0; i < 8 && cur != nil; i++ {
+		if u, ok := cur.(genericRootUnwrapper); ok {
+			if next := u.RootMockMemDb(); next != nil && next != cur {
+				cur = next
+				continue
+			}
+		}
+		if u, ok := cur.(genericBaseUnwrapper); ok {
+			if next := u.BaseMockDb(); next != nil && next != cur {
+				cur = next
+				continue
+			}
+		}
+		break
+	}
+	return cur
+}
+
+// genericIsNonExactRealStore reports whether db is a real store (implements
+// ParserKeep on its unwrapped root) running in non-exact mode (KEPLOY_PROVEN
+// off). In that mode MockManager.InBackground always returns false (scopeOpen
+// is false), so outside-of-test pause recordings land in ownAll/ownUnfiltered
+// regardless of whether a test window is open or closed.
+func genericIsNonExactRealStore(db integrations.MockMemDb) bool {
+	if db == nil || integrations.ExactServing(db) {
+		return false
+	}
+	root := unwrapGenericBaseDB(db)
+	if root == nil {
+		root = db
+	}
+	_, ok := root.(integrations.ParserKeep)
+	return ok
+}
+
+// genericIsNonExactWindowClosed reports whether db is a real store in
+// non-exact mode (KEPLOY_PROVEN off) whose active test window is closed
+// (for example after CloseActiveTestWindow between tests or at set end).
+func genericIsNonExactWindowClosed(db integrations.MockMemDb) bool {
+	if !genericIsNonExactRealStore(db) {
+		return false
+	}
+	root := unwrapGenericBaseDB(db)
+	if root == nil {
+		root = db
+	}
+	return !root.IsTestWindowActive()
+}
+
+// splitNonExactOutsideWrites separates true in-test recordings from
+// outside-of-test recordings when ExactServing is off and InBackground is
+// always false, so outside pause writes never bypass matchOutsideChangedWrite.
+func splitNonExactOutsideWrites(db integrations.MockMemDb, cands []*models.Mock) (ownInTest, outsideWrites []*models.Mock) {
+	if len(cands) == 0 {
+		return nil, nil
+	}
+	for _, m := range cands {
+		if m != nil && genericOutsideMockBelongsToNoTest(db, m) {
+			outsideWrites = append(outsideWrites, m)
+		} else {
+			ownInTest = append(ownInTest, m)
+		}
+	}
+	return ownInTest, outsideWrites
 }
 
 func collectOpenTestBgWriteCandidates(mockDb integrations.MockMemDb, bgUnf []*models.Mock) []*models.Mock {
