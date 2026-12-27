@@ -20,9 +20,16 @@ import (
 // windowOverlayEntry captures per-test mutations or deletions applied to a
 // resident unfiltered mock during the active test. Bounded to one test's
 // serves and cleared/restored at every test staging boundary.
+// When an UpdateUnFilteredMock only updates SortOrder/IsFiltered (standard
+// session reuse consumption), hasSortOverride records the post-serve order
+// without retaining a strong *models.Mock pointer so EvictOverBudget can
+// reclaim the payload and restore the exact used/unused state on re-admission.
 type windowOverlayEntry struct {
-	deleted   bool
-	postServe *models.Mock
+	deleted         bool
+	postServe       *models.Mock
+	hasSortOverride bool
+	sortOrder       int64
+	isFiltered      bool
 }
 
 type windowResidentRec struct {
@@ -121,10 +128,11 @@ type UnfilteredWindow struct {
 	floorLo, floorHi int
 	bandLo, bandHi   int
 
-	resident       map[uint32]windowResidentRec
-	residentByName map[string]uint32
-	residentByKind map[models.Kind]int
-	residentBytes  int64
+	resident          map[uint32]windowResidentRec
+	residentByName    map[string]uint32
+	residentByKind    map[models.Kind]int
+	residentBytes     int64
+	residentBytesAtom atomic.Int64
 
 	// admitOrder tracks FIFO/LRU eviction order for non-pinned, non-mapped
 	// W_admit members; evicted ONLY at test boundaries when inFlight == 0.
@@ -425,6 +433,12 @@ func (w *UnfilteredWindow) stampAdmittedMockLocked(im IndexedMock, setGen uint64
 	if !w.stampKeyAndFilterLocked(mk, im.GlobalIdx, preSetSort, setGen, applyMapping, mapping, tsStart, tsEnd, tsFirstStart, tsStrict) {
 		return nil, 0, 0, false
 	}
+	if applyOverlay {
+		if ov, ok := w.overlay[mk.Name]; ok && ov.hasSortOverride {
+			mk.TestModeInfo.SortOrder = ov.sortOrder
+			mk.TestModeInfo.IsFiltered = ov.isFiltered
+		}
+	}
 	mk.MarkPooled()
 	return mk, preSetSort, origLifetime, true
 }
@@ -555,6 +569,7 @@ func (w *UnfilteredWindow) buildInitialResident(setGen uint64, applyMapping bool
 	w.residentByName = make(map[string]uint32, len(pinned)+len(dynPinnedMocks)+len(mappedMocks)+64)
 	w.residentByKind = make(map[models.Kind]int)
 	w.residentBytes = 0
+	w.residentBytesAtom.Store(0)
 	w.pinnedIdxs = make(map[uint32]struct{}, len(pinned))
 	w.mappedIdxs = make(map[uint32]struct{}, len(mappedMocks))
 	w.applyMapping = applyMapping
@@ -673,6 +688,7 @@ func (w *UnfilteredWindow) buildInitialResident(setGen uint64, applyMapping bool
 		_, isPin := w.pinnedIdxs[uint32(im.GlobalIdx)]
 		addItem(im, isPin)
 	}
+	w.residentBytesAtom.Store(w.residentBytes)
 	slices.SortFunc(merged, func(a, b IndexedMock) int {
 		return customComparator(a.Mock.TestModeInfo, b.Mock.TestModeInfo)
 	})
@@ -984,6 +1000,7 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 	// ANYTHING, clear completeKeys entirely so band/floor/overlapping Q/QM/QS
 	// keys rebuild lazily on the next EnsureCohort without any reverse index.
 	evictKeysGlobal := make([]models.TestModeInfo, 0, len(evictRecs))
+	evictNames := make([]string, 0, len(evictRecs))
 	evictByKind := make(map[models.Kind][]models.TestModeInfo)
 	var evictDNSNames map[string]struct{}
 	for _, rec := range evictRecs {
@@ -997,6 +1014,9 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 		}
 		w.residentBytes -= rec.estBytes
 		evictKeysGlobal = append(evictKeysGlobal, rec.key)
+		if rec.name != "" {
+			evictNames = append(evictNames, rec.name)
+		}
 		evictByKind[rec.kind] = append(evictByKind[rec.kind], rec.key)
 		touched[rec.kind] = struct{}{}
 		if rec.kind == models.DNS {
@@ -1044,6 +1064,9 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 			}
 			w.residentBytes -= oldRec.estBytes
 			evictKeysGlobal = append(evictKeysGlobal, oldRec.key)
+			if oldRec.name != "" {
+				evictNames = append(evictNames, oldRec.name)
+			}
 			evictByKind[oldRec.kind] = append(evictByKind[oldRec.kind], oldRec.key)
 			touched[oldRec.kind] = struct{}{}
 			if oldRec.kind == models.DNS {
@@ -1226,6 +1249,9 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 				}
 				w.residentBytes -= rec.estBytes
 				dropKeysGlobal = append(dropKeysGlobal, cur.TestModeInfo)
+				if cur.Name != "" {
+					evictNames = append(evictNames, cur.Name)
+				}
 				dropByKind[cur.Kind] = append(dropByKind[cur.Kind], cur.TestModeInfo)
 				touched[cur.Kind] = struct{}{}
 				if cur.Kind == models.DNS {
@@ -1258,7 +1284,11 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 		if len(dropKeysGlobal) > 0 {
 			m.unfiltered.removeBatchIncremental(dropKeysGlobal)
 		}
+		if len(evictNames) > 0 {
+			m.forgetPoolWindowAdmitted(evictNames)
+		}
 	}
+	w.residentBytesAtom.Store(w.residentBytes)
 	for k, keys := range dropByKind {
 		if kt := m.unfilteredByKind[k]; kt != nil {
 			kt.removeBatchIncremental(keys)
@@ -1506,6 +1536,7 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 	}
 
 	if len(newEntries) > 0 {
+		w.residentBytesAtom.Store(w.residentBytes)
 		w.admitCount.Add(int64(len(newEntries)))
 		if w.residentBytes > w.budgetBytes {
 			w.warnOverrunLocked("mid_test_cohort_admit")
@@ -1814,6 +1845,7 @@ func (w *UnfilteredWindow) AdmitServedMock(m *MockManager, mk *models.Mock) erro
 	}
 	w.residentByKind[mk.Kind]++
 	w.residentBytes += est
+	w.residentBytesAtom.Store(w.residentBytes)
 	if !isPin {
 		_, isMap := w.mappedIdxs[ug]
 		inBand := g >= w.bandLo && g < w.bandHi
@@ -1946,6 +1978,7 @@ func (w *UnfilteredWindow) PinKind(m *MockManager, kind models.Kind, reason stri
 		}
 	}
 	if len(newEntries) > 0 {
+		w.residentBytesAtom.Store(w.residentBytes)
 		w.admitCount.Add(int64(len(newEntries)))
 		m.treesMu.Lock()
 		if m.unfiltered != nil {
@@ -1980,6 +2013,28 @@ func (w *UnfilteredWindow) PinKind(m *MockManager, kind models.Kind, reason stri
 	return nil
 }
 
+// sameMockPayloadExceptSortAndFilter reports whether next carries the exact
+// same payload and metadata as old, differing at most in TestModeInfo.SortOrder
+// and TestModeInfo.IsFiltered.
+func sameMockPayloadExceptSortAndFilter(old, next *models.Mock) bool {
+	if old == nil || next == nil {
+		return false
+	}
+	oldTM := old.TestModeInfo
+	nextTM := next.TestModeInfo
+	nextTM.SortOrder = oldTM.SortOrder
+	nextTM.IsFiltered = oldTM.IsFiltered
+	if oldTM != nextTM {
+		return false
+	}
+	// Compare all non-TestModeInfo fields by temporarily checking on a stack
+	// shallow copy so neither pooled pointer is mutated.
+	oldCopy := *old
+	nextCopy := *next
+	nextCopy.TestModeInfo = oldCopy.TestModeInfo
+	return sameOutsideMockValue(&oldCopy, &nextCopy)
+}
+
 // NoteUpdate records a mid-test UpdateUnFilteredMock into the per-test
 // overlay so the mock's full post-serve state (SortOrder, IsFiltered,
 // ReqBodyNoise, Spec.Clocks, learned vars, LearnedBinds) is preserved for the
@@ -1988,9 +2043,22 @@ func (w *UnfilteredWindow) NoteUpdate(old, next *models.Mock) {
 	if next == nil || next.Name == "" {
 		return
 	}
+	sortOnly := sameMockPayloadExceptSortAndFilter(old, next)
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.overlay[next.Name] = windowOverlayEntry{deleted: false, postServe: next}
+	if existing, ok := w.overlay[next.Name]; ok && existing.postServe != nil {
+		sortOnly = false
+	}
+	if sortOnly {
+		w.overlay[next.Name] = windowOverlayEntry{
+			deleted:         false,
+			hasSortOverride: true,
+			sortOrder:       next.TestModeInfo.SortOrder,
+			isFiltered:      next.TestModeInfo.IsFiltered,
+		}
+	} else {
+		w.overlay[next.Name] = windowOverlayEntry{deleted: false, postServe: next}
+	}
 	if g, ok := w.residentByName[next.Name]; ok {
 		if rec, alive := w.resident[g]; alive {
 			rec.key = next.TestModeInfo
@@ -2018,8 +2086,148 @@ func (w *UnfilteredWindow) NoteDelete(name string) {
 				delete(w.residentByKind, rec.kind)
 			}
 			w.residentBytes -= rec.estBytes
+			w.residentBytesAtom.Store(w.residentBytes)
 		}
 	}
+}
+
+// EvictOverBudget runs at exact view boundaries (outside round.mu) to
+// LRU-evict admitted off-heap cohorts back down to budgetBytes when no matcher
+// call is in flight. Pinned mocks, pinned kinds, mapped mocks, active-band
+// mocks, mocks owned/trailing in the active exact view, and mocks with
+// payload-mutating overlay entries are never evicted. Mocks whose only overlay
+// change is SortOrder/IsFiltered retain a compact sort/filter override in
+// w.overlay so re-admission restores the exact used/unused state while letting
+// Go GC reclaim their payloads and weak-pointer parse caches; exact outside
+// spent/claim maps remain untouched by name.
+func (w *UnfilteredWindow) EvictOverBudget(m *MockManager) {
+	if w == nil || m == nil || m.activeUnfilteredWindow() != w || w.residentBytesAtom.Load() <= w.budgetBytes {
+		return
+	}
+	if w.inFlight.Load() > 0 {
+		w.evictionDeferredCount.Add(1)
+		return
+	}
+	w.mu.Lock()
+	if m.activeUnfilteredWindow() != w || w.residentBytes <= w.budgetBytes || len(w.admitOrder) == 0 {
+		w.mu.Unlock()
+		return
+	}
+	if w.inFlight.Load() > 0 {
+		w.evictionDeferredCount.Add(1)
+		w.mu.Unlock()
+		return
+	}
+	curView := m.exact.view.Load()
+	targetBudget := w.budgetBytes
+	if w.shrinkPending.Swap(false) && targetBudget > 8<<20 {
+		targetBudget /= 2
+		w.boundaryShrinkCount.Add(1)
+	}
+	var evictKeysGlobal []models.TestModeInfo
+	var evictNames []string
+	evictByKind := make(map[models.Kind][]models.TestModeInfo)
+	var evictDNSNames map[string]struct{}
+	touched := make(map[models.Kind]struct{})
+	kept := w.admitOrder[:0]
+	for _, g := range w.admitOrder {
+		rec, alive := w.resident[g]
+		if !alive {
+			continue
+		}
+		_, isMap := w.mappedIdxs[g]
+		inBand := int(g) >= w.bandLo && int(g) < w.bandHi
+		ov := w.overlay[rec.name]
+		hasPayloadOverlay := ov.postServe != nil
+		inActiveView := false
+		if curView != nil && rec.name != "" {
+			if _, ok := curView.index[rec.name]; ok {
+				inActiveView = true
+			} else if _, ok := curView.trailingIndex[rec.name]; ok {
+				inActiveView = true
+			}
+		}
+		protected := rec.isPinned || w.pinnedKinds[rec.kind] || isMap || inBand || hasPayloadOverlay || inActiveView
+		if w.residentBytes > targetBudget && !protected {
+			delete(w.resident, g)
+			if curG, ok := w.residentByName[rec.name]; ok && curG == g {
+				delete(w.residentByName, rec.name)
+			}
+			w.residentByKind[rec.kind]--
+			if w.residentByKind[rec.kind] <= 0 {
+				delete(w.residentByKind, rec.kind)
+			}
+			w.residentBytes -= rec.estBytes
+			evictKeysGlobal = append(evictKeysGlobal, rec.key)
+			if rec.name != "" {
+				evictNames = append(evictNames, rec.name)
+			}
+			evictByKind[rec.kind] = append(evictByKind[rec.kind], rec.key)
+			touched[rec.kind] = struct{}{}
+			if rec.kind == models.DNS && rec.name != "" {
+				if evictDNSNames == nil {
+					evictDNSNames = make(map[string]struct{})
+				}
+				evictDNSNames[rec.name] = struct{}{}
+			}
+			continue
+		}
+		kept = append(kept, g)
+	}
+	w.admitOrder = kept
+	w.residentBytesAtom.Store(w.residentBytes)
+	removedFromMgr := false
+	if len(evictKeysGlobal) > 0 {
+		w.evictCount.Add(int64(len(evictKeysGlobal)))
+		w.completeKeys = make(map[string]struct{})
+		w.giantKeys = make(map[string]struct{})
+		w.overrunWarnedThisTest = false
+		m.treesMu.Lock()
+		if m.activeUnfilteredWindow() == w {
+			if m.unfiltered != nil {
+				m.unfiltered.removeBatchIncremental(evictKeysGlobal)
+			}
+			for k, keys := range evictByKind {
+				if kt := m.unfilteredByKind[k]; kt != nil {
+					kt.removeBatchIncremental(keys)
+				}
+			}
+			if len(evictDNSNames) > 0 {
+				if km := m.statelessUnfiltered[models.DNS]; km != nil {
+					for dk, list := range km {
+						out := list[:0]
+						for _, mk := range list {
+							if mk == nil {
+								continue
+							}
+							if _, drop := evictDNSNames[mk.Name]; drop {
+								continue
+							}
+							out = append(out, mk)
+						}
+						if len(out) == 0 {
+							delete(km, dk)
+						} else {
+							km[dk] = out
+						}
+					}
+				}
+			}
+			m.forgetPoolWindowAdmitted(evictNames)
+			removedFromMgr = true
+		}
+		m.treesMu.Unlock()
+		// Bump revisions while w.mu is still held (revMu is a pure leaf lock)
+		// so concurrent EnsureCohort callers see consistent revisions.
+		if removedFromMgr {
+			for k := range touched {
+				m.bumpRevisionKind(k)
+				m.bumpSessionKind(k)
+				m.bumpOutsidePoolRevisionKind(k)
+			}
+		}
+	}
+	w.mu.Unlock()
 }
 
 // KindActive reports whether kind currently has active Pass-2 windowing

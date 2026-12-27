@@ -5782,6 +5782,9 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 	if pw := m.activeExactPoolWindow(); pw != nil {
 		pw.EvictOverBudget(m)
 	}
+	if uw := m.activeUnfilteredWindow(); uw != nil && (prev == nil || prev.test == "" || v == nil || prev.test != v.test) {
+		uw.EvictOverBudget(m)
+	}
 	if len(carryRes.kinds) > 0 || carryRes.leftOut > 0 {
 		m.refreshCarryPIIMasked()
 		if carryRes.leftOut > 0 {
