@@ -200,7 +200,7 @@ func urlPathHasClockDateOrTime(path string) bool {
 	}
 	segs := strings.Split(path, "/")
 	for i, seg := range segs {
-		if isClockDateOrTimeToken(seg) {
+		if isClockDateOrTimeToken(seg) || normalizeDatedPathSegment(seg) != "" {
 			return true
 		}
 		if partitionedDatePathRunLen(segs, i) > 0 {

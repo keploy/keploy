@@ -7922,12 +7922,14 @@ func (s *dynamicEvalState) evalDynamicSegment(fieldPath, recSeg, liveSeg string,
 					continue
 				}
 				anyDiff = true
-				bound, conflict := bindings.lookup(recParts[i], liveParts[i])
-				if conflict {
-					return s.refuse(refuseDynamicValDifferent, fieldPath)
-				}
-				if bound {
-					continue
+				if !opts.MockReplay && isAppMintedIDToken(recParts[i]) && isAppMintedIDToken(liveParts[i]) {
+					bound, conflict := bindings.lookup(recParts[i], liveParts[i])
+					if conflict {
+						return s.refuse(refuseDynamicValDifferent, fieldPath)
+					}
+					if bound {
+						continue
+					}
 				}
 				v, _, _ := dynamicval.MatchValueVerdict(recParts[i], liveParts[i], partOpts)
 				if v != dynamicval.VerdictAppMinted {
@@ -8020,6 +8022,12 @@ func (s *dynamicEvalState) evalDynamicSegment(fieldPath, recSeg, liveSeg string,
 			}
 		}
 		return s.refuse(refuseDynamicValDifferent, fieldPath)
+	}
+	if fullVerdict == dynamicval.VerdictUnclear {
+		if v, isCal := matchHTTPDatedPathSegment(recSeg, liveSeg, fullOpts); isCal && v == dynamicval.VerdictAppMinted {
+			s.addTimeField(fieldPath, recSeg, liveSeg, true)
+			return true
+		}
 	}
 	if fullVerdict == dynamicval.VerdictAppMinted || fullVerdict == dynamicval.VerdictUnclear {
 		recCore, liveCore, stripped := stripMatchingSegmentAffixes(recSeg, liveSeg)

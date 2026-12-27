@@ -203,8 +203,8 @@ func allowHTTPChangedDiffInPhase(
 		isOutsideCallInGap(mockDb) && !responseEchoesRecordedDiffValue(m, diffs) {
 		return true
 	}
-	if isOutsideCallInGap(mockDb) && !dataFreeWrite {
-		return false
+	if isOutsideCallInGap(mockDb) {
+		return dataFreeWrite
 	}
 	return integrations.AllowOutsideRecordingChangedValueWithKind(
 		mockDb,

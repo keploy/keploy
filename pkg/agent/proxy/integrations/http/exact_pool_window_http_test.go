@@ -735,8 +735,29 @@ func TestHTTP_DiskStoreChangingPathName_EmbeddedUUIDAndDate(t *testing.T) {
 			mDateUuid.TestModeInfo.Lifetime = models.LifetimePerTest
 			mDateUuid.TestModeInfo.LifetimeDerived = true
 			mDateUuid.TestModeInfo.Consume = models.ConsumeCursorSaturate
+			mAvatarStart := makeHTTPWindowMock("start-avatar-ms-rand", "PUT", "http://api.internal/bucket/avatar-"+recMs+"-482910233.png", `{"ok":true}`, base.Add(-1500*time.Millisecond))
+			mAvatarStart.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+			mAvatarStart.Spec.HTTPReq.Body = `{"avatar":1}`
+			mBase36Start := makeHTTPWindowMock("start-ms-base36", "PUT", "http://api.internal/bucket/"+recMs+"-k9x2p4.jpg", `{"ok":true}`, base.Add(-1200*time.Millisecond))
+			mBase36Start.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+			mBase36Start.Spec.HTTPReq.Body = `{"b36":1}`
+			mAvatarGap := makeHTTPWindowMock("gap-avatar-ms-rand", "PUT", "http://api.internal/gap-bucket/avatar-"+recMs+"-482910233.png", `{"ok":true}`, base.Add(6*time.Second))
+			mAvatarGap.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+			mAvatarGap.Spec.HTTPReq.Body = `{"avatar":2}`
+			mAvatarGap.TestModeInfo.Lifetime = models.LifetimePerTest
+			mAvatarGap.TestModeInfo.LifetimeDerived = true
+			mAvatarGap.TestModeInfo.Consume = models.ConsumeCursorSaturate
+			mBase36Gap := makeHTTPWindowMock("gap-ms-base36", "PUT", "http://api.internal/gap-bucket/"+recMs+"-k9x2p4.jpg", `{"ok":true}`, base.Add(7*time.Second))
+			mBase36Gap.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+			mBase36Gap.Spec.HTTPReq.Body = `{"b36":2}`
+			mBase36Gap.TestModeInfo.Lifetime = models.LifetimePerTest
+			mBase36Gap.TestModeInfo.LifetimeDerived = true
+			mBase36Gap.TestModeInfo.Consume = models.ConsumeCursorSaturate
+			mReceiptStart := makeHTTPWindowMock("start-s3-receipt", "PUT", "http://api.internal/order-receipts/receipts/amit_"+recMs+"_47ona3/"+uMsRec+".txt", `{"ok":true}`, base.Add(-1100*time.Millisecond))
+			mReceiptStart.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+			mReceiptStart.Spec.HTTPReq.Body = `{"receipt":1}`
 
-			allMocks := []*models.Mock{mIdx1, mIdx2, mAudit, mPut, mQuota, mMsJpg, mUuidMs, mUuidDate, mDateUuid}
+			allMocks := []*models.Mock{mIdx1, mIdx2, mAudit, mPut, mQuota, mMsJpg, mUuidMs, mUuidDate, mDateUuid, mAvatarStart, mBase36Start, mAvatarGap, mBase36Gap, mReceiptStart}
 			poolNames := make([]string, 0, len(allMocks))
 			for _, mk := range allMocks {
 				poolNames = append(poolNames, mk.Name)
@@ -791,6 +812,19 @@ func TestHTTP_DiskStoreChangingPathName_EmbeddedUUIDAndDate(t *testing.T) {
 			if errMs != nil || !okMs || gotMs == nil || gotMs.Name != "start-ms-uuid-jpg" {
 				t.Errorf("startup PUT /bucket/<ms>-<uuid>.jpg: want start-ms-uuid-jpg, got ok=%v got=%v phase=%q err=%v", okMs, gotMs, phaseMs, errMs)
 			}
+			// 4b. Epoch + short random suffix names on disk at startup (must share coarse token key).
+			okAvS, gotAvS, phaseAvS, _, errAvS := httpparser.MatchForWindowTest(ctx, "PUT", "http://api.internal/bucket/avatar-"+liveMs+"-719203344.png", putHdrs, []byte(`{"avatar":1}`), mm, mm, nil, true, true)
+			if errAvS != nil || !okAvS || gotAvS == nil || gotAvS.Name != "start-avatar-ms-rand" {
+				t.Errorf("startup PUT /bucket/avatar-<ms>-<rand9>.png: want start-avatar-ms-rand, got ok=%v got=%v phase=%q err=%v", okAvS, gotAvS, phaseAvS, errAvS)
+			}
+			okB36S, gotB36S, phaseB36S, _, errB36S := httpparser.MatchForWindowTest(ctx, "PUT", "http://api.internal/bucket/"+liveMs+"-m3z8q1.jpg", putHdrs, []byte(`{"b36":1}`), mm, mm, nil, true, true)
+			if errB36S != nil || !okB36S || gotB36S == nil || gotB36S.Name != "start-ms-base36" {
+				t.Errorf("startup PUT /bucket/<ms>-<base36>.jpg: want start-ms-base36, got ok=%v got=%v phase=%q err=%v", okB36S, gotB36S, phaseB36S, errB36S)
+			}
+			okRecS, gotRecS, phaseRecS, _, errRecS := httpparser.MatchForWindowTest(ctx, "PUT", "http://api.internal/order-receipts/receipts/zara_"+liveMs+"_q9zzz1/"+uMsLiv+".txt", putHdrs, []byte(`{"receipt":1}`), mm, mm, nil, true, true)
+			if errRecS != nil || !okRecS || gotRecS == nil || gotRecS.Name != "start-s3-receipt" {
+				t.Errorf("startup PUT /order-receipts/receipts/zara_<ms>_<rand>/<uuid>.txt: want start-s3-receipt, got ok=%v got=%v phase=%q err=%v", okRecS, gotRecS, phaseRecS, errRecS)
+			}
 			// 5. Post-test gap PUTs with embedded UUID alone, UUID+epoch ms, and UUID+date on disk.
 			mm.ServeExactTest("tc-embedded-1", nil)
 			mm.ServeExactPool("gap-embedded-1", poolNames)
@@ -809,6 +843,15 @@ func TestHTTP_DiskStoreChangingPathName_EmbeddedUUIDAndDate(t *testing.T) {
 			okDU, gotDU, phaseDU, _, errDU := httpparser.MatchForWindowTest(ctx, "PUT", "http://api.internal/exports/2026-12-27-"+uDuLiv+".json", putHdrs, []byte(`{"upload":4}`), mm, mm, nil, true, true)
 			if errDU != nil || !okDU || gotDU == nil || gotDU.Name != "gap-date-uuid-json" {
 				t.Errorf("gap PUT /exports/2026-12-27-<uuid>.json: want gap-date-uuid-json, got ok=%v got=%v phase=%q err=%v", okDU, gotDU, phaseDU, errDU)
+			}
+			// 5b. Post-test gap PUTs with epoch + short random suffix on disk.
+			okAvG, gotAvG, phaseAvG, _, errAvG := httpparser.MatchForWindowTest(ctx, "PUT", "http://api.internal/gap-bucket/avatar-"+liveMs+"-719203344.png", putHdrs, []byte(`{"avatar":2}`), mm, mm, nil, true, true)
+			if errAvG != nil || !okAvG || gotAvG == nil || gotAvG.Name != "gap-avatar-ms-rand" {
+				t.Errorf("gap PUT /gap-bucket/avatar-<ms>-<rand9>.png: want gap-avatar-ms-rand, got ok=%v got=%v phase=%q err=%v", okAvG, gotAvG, phaseAvG, errAvG)
+			}
+			okB36G, gotB36G, phaseB36G, _, errB36G := httpparser.MatchForWindowTest(ctx, "PUT", "http://api.internal/gap-bucket/"+liveMs+"-m3z8q1.jpg", putHdrs, []byte(`{"b36":2}`), mm, mm, nil, true, true)
+			if errB36G != nil || !okB36G || gotB36G == nil || gotB36G.Name != "gap-ms-base36" {
+				t.Errorf("gap PUT /gap-bucket/<ms>-<base36>.jpg: want gap-ms-base36, got ok=%v got=%v phase=%q err=%v", okB36G, gotB36G, phaseB36G, errB36G)
 			}
 		})
 	}
