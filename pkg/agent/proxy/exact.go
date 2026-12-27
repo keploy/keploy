@@ -8166,8 +8166,13 @@ func (m *MockManager) rangeResidentOutsideStagedIn(v *exactView, kind models.Kin
 	var held map[string]struct{}
 	seenName := make(map[string]struct{}, 16)
 	var seenPtr map[*models.Mock]struct{}
+	// Per-test recordings are placed in m.filteredTree() with IsFiltered=true;
+	// outside-of-test data-plane writes legitimately have LifetimePerTest with
+	// IsFiltered=false in m.startup/m.unfiltered, so only IsFiltered marks a
+	// per-test mock here (and m.filteredTree() is never scanned for v==nil or
+	// v.atAppStart).
 	isPerTestMock := func(mk *models.Mock) bool {
-		return mk.TestModeInfo.IsFiltered || mk.TestModeInfo.Lifetime == models.LifetimePerTest
+		return mk.TestModeInfo.IsFiltered
 	}
 	emit := func(mk *models.Mock, checkServes bool) bool {
 		if mk == nil || (kind != "" && mk.Kind != kind) {
