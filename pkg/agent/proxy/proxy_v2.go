@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net"
 	"strconv"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -1044,9 +1043,10 @@ func parserCanEndAtHole(parser integrations.Integrations) bool {
 
 // connIsUnconditionalPassThroughSkip reports whether parserType honours
 // PassThroughPorts/PassThroughHosts (HTTP/1.1, HTTP/2, gRPC) and an explicit
-// PassThroughPorts rule unconditionally skips every call to dstConn's
-// destination (empty Path and Method with Mode == PassThroughSkip) with no
-// non-skip rule in either list that could apply to this port.
+// port-only PassThroughPorts rule unconditionally skips every call to dstConn's
+// destination port (empty Host, Path, and Method with Mode == PassThroughSkip)
+// with no non-skip rule and no host-scoped rule in either list that could apply
+// to that port.
 func connIsUnconditionalPassThroughSkip(opts models.OutgoingOptions, dstConn net.Conn, parserType integrations.IntegrationType) bool {
 	switch parserType {
 	case integrations.HTTP, integrations.HTTP2, integrations.GRPC:
@@ -1057,30 +1057,25 @@ func connIsUnconditionalPassThroughSkip(opts models.OutgoingOptions, dstConn net
 		return false
 	}
 	var port uint32
-	var host string
 	if opts.DstCfg != nil {
 		port = uint32(opts.DstCfg.Port)
-		host = opts.DstCfg.Addr
-		if h, p, err := net.SplitHostPort(host); err == nil {
-			host = h
-			if port == 0 {
+		if port == 0 && opts.DstCfg.Addr != "" {
+			if _, p, err := net.SplitHostPort(opts.DstCfg.Addr); err == nil {
 				if n, err := strconv.Atoi(p); err == nil && n > 0 {
 					port = uint32(n)
 				}
 			}
 		}
 	}
-	if dstConn != nil && dstConn.RemoteAddr() != nil {
-		if h, p, err := net.SplitHostPort(dstConn.RemoteAddr().String()); err == nil {
-			if host == "" {
-				host = h
-			}
-			if port == 0 {
-				if n, err := strconv.Atoi(p); err == nil && n > 0 {
-					port = uint32(n)
-				}
+	if port == 0 && dstConn != nil && dstConn.RemoteAddr() != nil {
+		if _, p, err := net.SplitHostPort(dstConn.RemoteAddr().String()); err == nil {
+			if n, err := strconv.Atoi(p); err == nil && n > 0 {
+				port = uint32(n)
 			}
 		}
+	}
+	if port == 0 {
+		return false
 	}
 	for _, list := range [][]models.PassThroughRule{opts.PassThroughPorts, opts.PassThroughHosts} {
 		for _, r := range list {
@@ -1089,27 +1084,17 @@ func connIsUnconditionalPassThroughSkip(opts models.OutgoingOptions, dstConn net
 			if r.ID != "" && r.Mode == models.PassThroughOff && r.Port == 0 && r.Host == "" && r.Path == "" && r.Method == "" {
 				continue
 			}
-			if r.Mode != models.PassThroughSkip && (r.Port == 0 || r.Port == port) {
+			if (r.Mode != models.PassThroughSkip || r.Host != "") && (r.Port == 0 || r.Port == port) {
 				return false
 			}
 		}
 	}
-	hasUnconditionalSkip := false
 	for _, r := range opts.PassThroughPorts {
-		if r.Port == 0 && r.Host == "" {
-			continue
-		}
-		if r.Port != 0 && r.Port != port {
-			continue
-		}
-		if r.Host != "" && !strings.EqualFold(r.Host, host) {
-			continue
-		}
-		if r.Mode == models.PassThroughSkip && r.Path == "" && r.Method == "" {
-			hasUnconditionalSkip = true
+		if r.Port == port && r.Host == "" && r.Path == "" && r.Method == "" && r.Mode == models.PassThroughSkip {
+			return true
 		}
 	}
-	return hasUnconditionalSkip
+	return false
 }
 
 // retiredNextStep is the next step of the "parser retired" warning. It says

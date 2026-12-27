@@ -89,6 +89,36 @@ func TestConnIsUnconditionalPassThroughSkipAndSessionGuard(t *testing.T) {
 	}, dst8080, integrations.HTTP) {
 		t.Fatal("path-only off rule paired with port skip must not match as unconditional")
 	}
+	// Wildcard (*) host pattern in either list and host-scoped skip rules must
+	// also disable unconditional whole-connection skip.
+	if connIsUnconditionalPassThroughSkip(models.OutgoingOptions{
+		DstCfg: &models.ConditionalDstCfg{Addr: "10.0.0.5:443", Port: 443},
+		PassThroughPorts: []models.PassThroughRule{
+			{Port: 443, Mode: models.PassThroughSkip},
+		},
+		PassThroughHosts: []models.PassThroughRule{
+			{Host: "*.openai.com", Mode: models.PassThroughOff},
+		},
+	}, dst443, integrations.HTTP) {
+		t.Fatal("wildcard host pattern in PassThroughHosts must disable unconditional port skip")
+	}
+	if connIsUnconditionalPassThroughSkip(models.OutgoingOptions{
+		DstCfg: &models.ConditionalDstCfg{Addr: "10.0.0.5:8080", Port: 8080},
+		PassThroughPorts: []models.PassThroughRule{
+			{Port: 8080, Mode: models.PassThroughSkip},
+			{Port: 8080, Host: "*.orders.internal", Mode: models.PassThroughOff},
+		},
+	}, dst8080, integrations.HTTP) {
+		t.Fatal("wildcard host pattern in PassThroughPorts must disable unconditional port skip")
+	}
+	if connIsUnconditionalPassThroughSkip(models.OutgoingOptions{
+		DstCfg: &models.ConditionalDstCfg{Addr: "otel.local:443", Port: 443},
+		PassThroughPorts: []models.PassThroughRule{
+			{Port: 443, Host: "otel.local", Mode: models.PassThroughSkip},
+		},
+	}, dst443, integrations.HTTP) {
+		t.Fatal("host-scoped skip rule must not enable unconditional whole-connection skip")
+	}
 	// A pure built-in disable marker ({id, off}) does not disable an explicit
 	// unconditional port skip rule.
 	if !connIsUnconditionalPassThroughSkip(models.OutgoingOptions{
