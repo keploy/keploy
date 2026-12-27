@@ -2306,6 +2306,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 		}
 
 		var seen map[*models.Mock]struct{}
+		outsideReadMemo := &outsideReadPoolMemo{}
 		judgedSteps := 0
 		evalOne := func(m *models.Mock, nonDateEqualLeaves, maxEqual int, cursorUnserved bool, sourceELB *equalLeafBucket) (stopNow bool, err error) {
 			if m == nil || m.Spec.HTTPReq == nil || hasVariables(m) {
@@ -2482,7 +2483,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 				return false, nil
 			}
 			if !cand.anyUnclear && !cand.loginTokenRenewal {
-				if !allowHTTPChangedDiffInPhase(mockDb, input, m, isOwn, diffs, cand, candMarks, false, false) {
+				if !allowHTTPChangedDiffInPhase(ctx, mockDb, input, m, isOwn, diffs, cand, candMarks, false, false, outsideReadMemo) {
 					if lf, okLogin := httpLoginRenewalAllowed(mockDb, input, m, diffs, pool); okLogin {
 						cand.loginTokenRenewal = true
 						if cand.unclearField == "" {
@@ -2526,7 +2527,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 						}
 					}
 				}
-				if !allowHTTPChangedDiffInPhase(mockDb, input, m, isOwn, diffs, cand, candMarks, wordTemplateOK, multiExactURLWrite) {
+				if !allowHTTPChangedDiffInPhase(ctx, mockDb, input, m, isOwn, diffs, cand, candMarks, wordTemplateOK, multiExactURLWrite, outsideReadMemo) {
 					if lf, okLogin := httpLoginRenewalAllowed(mockDb, input, m, diffs, pool); okLogin {
 						cand.loginTokenRenewal = true
 						if cand.unclearField == "" {
@@ -2574,7 +2575,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 					}
 				}
 				readNonEntityOK := isReadReq && allDiffsAreNonEntityEphemeral(diffs)
-				outsideReadGapOK := isReadReq && (integrations.OutsideTestView(mockDb) || isTrackerAheadStore(mockDb)) && h.outsideDiffsAllowedForReadInGap(ctx, mockDb, input, live, m, n, pool)
+				outsideReadGapOK := isReadReq && (integrations.OutsideTestView(mockDb) || isTrackerAheadStore(mockDb)) && h.outsideDiffsAllowedForReadInGapWithMemo(ctx, mockDb, input, live, m, n, pool, outsideReadMemo)
 				soleAPIKeyOK := allDiffsKnownAPIKeyQueryOnly(diffs) && soleAPIKeyRecordedAtRoute(mockDb, pool, input)
 				if cand.unclearInURL && !cand.allUnclearMeasured && !cand.allTimeDiffs && !readNonEntityOK &&
 					!outsideReadGapOK && !soleAPIKeyOK &&
@@ -3442,6 +3443,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 					return nil, nil, false, nil
 				}
 				if pAct == integrations.OutsidePauseServe && pPicked != nil {
+					wasUsedBeforeClaim := integrations.IsRecordingUsed(mockDb, pPicked)
 					sv, claimed, cErr := h.claim(ctx, pPicked, mockDb, nil, nil)
 					if cErr != nil {
 						outsidePauseClaimsFor(mockDb).unreserve(pPicked.Name)
@@ -3449,6 +3451,12 @@ func (h *HTTP) strictDynamicValServeModeCore(
 					}
 					if !claimed {
 						outsidePauseClaimsFor(mockDb).unreserve(pPicked.Name)
+						if wasUsedBeforeClaim {
+							if outcome != nil {
+								outcome.outsidePauseRefused = true
+							}
+							return nil, nil, false, nil
+						}
 						return nil, nil, true, nil
 					}
 					if servedTracker != nil {
@@ -5428,6 +5436,62 @@ func hasQueryParamValueInRecordedSet(ctx context.Context, mockDb integrations.Mo
 	if _, err := integrations.RangeRecordedSet(mockDb, models.HTTP, visit); err != nil || loadFailed {
 		return true
 	}
+	return found
+}
+
+// hasQueryParamValueInRecordedSetForOutsideRead checks whether any recorded
+// HTTP request on the same route carries query param=val, walking requests
+// only (never decoding spilled response bodies) and treating load errors as
+// not-known so a failed spill read never falsely refuses a fresh outside read.
+func hasQueryParamValueInRecordedSetForOutsideRead(ctx context.Context, mockDb integrations.MockMemDb, pool []*models.Mock, method, livePath, param, val string) bool {
+	if param == "" || val == "" {
+		return false
+	}
+	normLive := normalizeExactPath(livePath)
+	matchMock := func(m *models.Mock) bool {
+		if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil || string(m.Spec.HTTPReq.Method) != method {
+			return false
+		}
+		rp, rq := recordedStrictURL(m)
+		if normalizeExactPath(rp) != normLive {
+			return false
+		}
+		for _, rv := range rq[param] {
+			if rv == val {
+				return true
+			}
+		}
+		return false
+	}
+	for _, m := range pool {
+		if matchMock(m) {
+			return true
+		}
+	}
+	if mockDb == nil {
+		return false
+	}
+	found := false
+	visit := func(_ string, load func() (*models.Mock, error)) bool {
+		if ctx != nil && ctx.Err() != nil {
+			return false
+		}
+		m, err := load()
+		if err != nil {
+			return true
+		}
+		if matchMock(m) {
+			found = true
+			return false
+		}
+		return true
+	}
+	if whole, err := integrations.RangeAllRecordedSetRequestsOnly(mockDb, visit); err != nil {
+		return found
+	} else if found || whole {
+		return found
+	}
+	_, _ = integrations.RangeRecordedSet(mockDb, models.HTTP, visit)
 	return found
 }
 

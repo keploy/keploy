@@ -1155,11 +1155,13 @@ func TestStrictHTTP_OutsideGapDiskSpilledNeighbourAndInsideGuard(t *testing.T) {
 				}
 			})
 
-			// 13. Customer UUID / plain numeric ID in a READ between tests
-			// (Ruling HTTP B1):
-			//  - Fresh customer/user ID (UUID or plain numeric) when mA's own
-			//    ID was NOT asked live and live ID is NOT known from another
-			//    recording is answered as 3.13.23 (200 A) with one notice.
+			// 13. Customer UUID / >=10-digit numeric ID in a READ between tests
+			// (Ruling HTTP B1 + short-number ruling):
+			//  - Short numeric IDs (<10 digits, e.g. 7001 -> 8001) in query/body
+			//    refuse 502 (matching v3.13.23's >=10-digit query rule).
+			//  - Fresh UUID or >=10-digit customer/user ID when mA's own ID was
+			//    NOT asked live and live ID is NOT known from another recording
+			//    is answered as 3.13.23 (200 A) with one notice.
 			//  - Refused (502) only if:
 			//    (a) live ID is known from another recording in the set, OR
 			//    (b) the recording's own ID was itself asked live in this replay.
@@ -1168,6 +1170,38 @@ func TestStrictHTTP_OutsideGapDiskSpilledNeighbourAndInsideGuard(t *testing.T) {
 				const uuidB = "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"
 				const uuidFresh1 = "11111111-2222-4333-8444-555555555555"
 				const uuidFresh2 = "66666666-7777-4888-8999-aaaaaaaaaaaa"
+
+				// Short numeric query ID (<10 digits: 7001 -> 8001) must refuse 502 (as v3.13.23).
+				t.Run("before_first_test_short_numeric_id_refused", func(t *testing.T) {
+					h := httpint.New(zap.NewNop())
+					mA := makeDynHTTPMock("gap-q-short-a", http.MethodGet, "api.local", "/account?customer_id=7001", "", "", `{"customer":"A"}`, t0.Add(3*time.Second))
+					mA.Spec.HTTPReq.URLParams = map[string]string{"customer_id": "7001"}
+					mA.TestModeInfo.IsFiltered = false
+					mA.TestModeInfo.Lifetime = models.LifetimeSession
+					mA.TestModeInfo.Consume = models.ConsumeReuse
+					mA.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+
+					mT1 := makeDynHTTPMock("gap-q-short-t1", http.MethodGet, "svc.local", "/health", "", "", `{"ok":true}`, t0.Add(time.Second))
+					mT1.TestModeInfo.IsFiltered = true
+					mT1.TestModeInfo.Lifetime = models.LifetimePerTest
+					mT1.TestModeInfo.LifetimeDerived = true
+					mT1.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+
+					mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+					t.Cleanup(mm.Close)
+					mm.SetExactMatching(proven == "1")
+					mm.SetAppClock(func(time.Time) (time.Time, bool) { return t0.Add(5 * time.Second), true })
+					mm.ResetForReplaySession()
+					mm.ArmSetFence()
+					wireRecordedAllForTest(mm, []*models.Mock{mT1, mA})
+					mm.SetMocksWithWindow([]*models.Mock{mT1}, []*models.Mock{mA}, models.BaseTime, t0.Add(10*time.Second))
+					mm.ServeExactPool(models.PoolKeyNone, []string{mA.Name})
+
+					st, body := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "api.local", "/account?customer_id=8001", "", "", nil)
+					if st != http.StatusBadGateway {
+						t.Fatalf("short numeric query 7001->8001 must refuse 502 (as v3.13.23), got status=%d body=%q", st, body)
+					}
+				})
 
 				cases := []struct {
 					name   string
@@ -1178,7 +1212,7 @@ func TestStrictHTTP_OutsideGapDiskSpilledNeighbourAndInsideGuard(t *testing.T) {
 					fresh2 string
 				}{
 					{name: "between_tests_gap_uuid", inGap: true, valA: uuidA, valB: uuidB, fresh1: uuidFresh1, fresh2: uuidFresh2},
-					{name: "before_first_test_plain_numeric_id", inGap: false, valA: "7001", valB: "9002", fresh1: "8001", fresh2: "8002"},
+					{name: "before_first_test_long_numeric_id", inGap: false, valA: "1000007001", valB: "1000009002", fresh1: "1000008001", fresh2: "1000008002"},
 				}
 				for _, tc := range cases {
 					// Fresh IDs when mA's own ID was NOT asked live -> 200 A (as 3.13.23).

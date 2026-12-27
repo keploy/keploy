@@ -3250,6 +3250,7 @@ func (h *HTTP) matchGiantLax(
 				return false, nil, &matchDiag{phase: models.MatchPhaseStrict, outsidePauseRefused: true}, false, nil
 			case integrations.OutsidePauseServe:
 				if pPicked != nil {
+					wasUsedBeforeClaim := integrations.IsRecordingUsed(mockDb, pPicked)
 					sv, claimed, cErr := h.claim(ctx, pPicked, mockDb, nil, nil)
 					if cErr != nil {
 						outsidePauseClaimsFor(mockDb).unreserve(pPicked.Name)
@@ -3257,6 +3258,9 @@ func (h *HTTP) matchGiantLax(
 					}
 					if !claimed {
 						outsidePauseClaimsFor(mockDb).unreserve(pPicked.Name)
+						if wasUsedBeforeClaim {
+							return false, nil, &matchDiag{phase: models.MatchPhaseStrict, outsidePauseRefused: true}, false, nil
+						}
 						return false, nil, nil, true, nil
 					}
 					noteServedAs(how, dynID, false)
@@ -3335,12 +3339,13 @@ func (h *HTTP) matchGiantLax(
 					servedTracker := servedInReplayFor(mockDb)
 					oneLoginTr := h.oneLoginCITrackerFor(mockDb)
 					enforceSingle := isReadOnlyOrLookupHTTPInput(input) || dynID
+					readMemo := &outsideReadPoolMemo{}
 					kept := make([]*models.Mock, 0, len(sm))
 					for _, m := range sm {
 						if m == nil {
 							continue
 						}
-						if h.allowOutsideChangedValueForMockPrechecked(ctx, mockDb, input, liveDestGiant, m, strictN, servedTracker, oneLoginTr, inGap, enforceSingle, false, false) {
+						if h.allowOutsideChangedValueForMockPrechecked(ctx, mockDb, input, liveDestGiant, m, strictN, servedTracker, oneLoginTr, inGap, enforceSingle, false, false, readMemo) {
 							kept = append(kept, m)
 						}
 					}
@@ -4170,7 +4175,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 									if !h.outsideDiffsAllowedWithPolicy(ctx, mockDb, input, liveDest, m, strictN, inGap) {
 										continue
 									}
-								} else if !h.allowOutsideChangedValueForMockPrechecked(ctx, mockDb, input, liveDest, m, strictN, servedTracker, oneLoginTr, inGap, true, appOrClock, hasAppOrClock) {
+								} else if !h.allowOutsideChangedValueForMockPrechecked(ctx, mockDb, input, liveDest, m, strictN, servedTracker, oneLoginTr, inGap, true, appOrClock, hasAppOrClock, readMemo) {
 									continue
 								}
 							} else if exactOrServing && !inOpenOutsideWritePass1 {
@@ -4365,6 +4370,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 			oneLoginTr := h.oneLoginCITrackerFor(mockDb)
 			inGap := outsideCall && isOutsideCallInGap(mockDb)
 			exactOrServing := !outsideCall && !httpExactMatchingSuppressed(mockDb) && (exactMatchingForCtx(ctx, mockDb) || integrations.ExactServing(mockDb))
+			readMemo := &outsideReadPoolMemo{}
 			filtered := make([]*models.Mock, 0, len(schemaMatched))
 			for _, m := range schemaMatched {
 				if m == nil {
@@ -4384,7 +4390,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 						}
 					}
 					if outsideCall || isTrackerAheadStore(mockDb) {
-						if !h.allowOutsideChangedValueForMockPrechecked(ctx, mockDb, input, liveDest, m, strictN, servedTracker, oneLoginTr, inGap, true, appOrClock, hasAppOrClock) {
+						if !h.allowOutsideChangedValueForMockPrechecked(ctx, mockDb, input, liveDest, m, strictN, servedTracker, oneLoginTr, inGap, true, appOrClock, hasAppOrClock, readMemo) {
 							continue
 						}
 					} else if exactOrServing {
@@ -4814,7 +4820,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 					continue
 				}
 				enforceSingle := readOnlyInput || !mockMatchesExactPathAndQuery(input, m)
-				if !h.allowOutsideChangedValueForMockPrechecked(ctx, mockDb, input, liveDest, m, strictN, servedTracker, oneLoginTr, inGap, enforceSingle, appOrClock, hasAppOrClock) {
+				if !h.allowOutsideChangedValueForMockPrechecked(ctx, mockDb, input, liveDest, m, strictN, servedTracker, oneLoginTr, inGap, enforceSingle, appOrClock, hasAppOrClock, readMemo) {
 					continue
 				}
 			}
@@ -5061,6 +5067,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 				if h.isOutsideLoginTokenRouteOrBody(input, shortListed) && !provenswitch.On() && !integrations.ExactServing(mockDb) {
 					claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
 				}
+				wasUsedBeforeClaim := integrations.IsRecordingUsed(mockDb, pickedOutside)
 				served, claimed, err := h.claim(claimCtx, pickedOutside, mockDb, detected, nil)
 				if err != nil {
 					outsidePauseClaimsFor(mockDb).unreserve(pickedOutside.Name)
@@ -5068,6 +5075,9 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 				}
 				if !claimed {
 					outsidePauseClaimsFor(mockDb).unreserve(pickedOutside.Name)
+					if wasUsedBeforeClaim {
+						return rd.miss(&matchDiag{phase: models.MatchPhaseStrict, schemaMatched: nil, outsidePauseRefused: true})
+					}
 					return false, nil, nil, true, nil
 				}
 				recordServedAbsentExcusedForHTTP(ctx, mockDb, pickedOutside, input, headerNoise, false)
@@ -7561,10 +7571,6 @@ func (h *HTTP) queryParamsMatchWithNoiseOpts(ctx context.Context, mockParams map
 				if ce := h.Logger.Check(zap.DebugLevel, "http query: value treated as auto-detected dynamic"); ce != nil {
 					ce.Write(zap.String("param", models.KeyShape(key)), zap.String("type class", c))
 				}
-				continue
-			}
-			if autoDynamic && allowOutsideDatedQuery && isOutsideWriteEntityQueryKey("query."+key) &&
-				len(rv[i]) > 0 && len(av[i]) > 0 && isAllASCIIDigits(rv[i]) && isAllASCIIDigits(av[i]) {
 				continue
 			}
 			if strong, _ := isAPIKeyQueryParamName("query." + key); autoDynamic && (strong || strings.EqualFold(key, "key")) {

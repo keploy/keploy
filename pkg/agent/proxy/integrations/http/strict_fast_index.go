@@ -2033,7 +2033,7 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 			return nil, false, nil
 		}
 		if !cand.anyUnclear || !cand.allUnclearMeasured {
-			if !allowHTTPChangedDiffInPhase(db, input, m, isOwn, fastDiffs, cand, markedFieldChecker{}, false, false) {
+			if !allowHTTPChangedDiffInPhase(ctx, db, input, m, isOwn, fastDiffs, cand, markedFieldChecker{}, false, false, nil) {
 				return nil, false, nil
 			}
 		} else if isOutsideCallInGap(db) && !isHTTPDataFreeWrite(input, m) {
@@ -2555,7 +2555,7 @@ func (h *HTTP) strictLastDoorServe(
 			}
 			if !cand.anyUnclear || !cand.allUnclearMeasured {
 				isOwnCand := own == nil || own(candMock)
-				if !allowHTTPChangedDiffInPhase(mockDb, input, candMock, isOwnCand, diffs, cand, markedFieldChecker{}, false, false) {
+				if !allowHTTPChangedDiffInPhase(ctx, mockDb, input, candMock, isOwnCand, diffs, cand, markedFieldChecker{}, false, false, nil) {
 					if lf, okLogin := httpLoginRenewalAllowed(mockDb, input, candMock, diffs, pool); okLogin {
 						cand.loginTokenRenewal = true
 						if cand.unclearField == "" {
