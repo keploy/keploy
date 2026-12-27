@@ -322,9 +322,16 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						var claimEp uint64
 						if changedOutsideMatch {
 							claimEcho, claimEp, _, _ = getGenericDynamicEcho(mockDb)
-							if !outsideExhausted && claimEcho != nil && !claimEcho.tryClaimOutsideWrite(claimEp, genericRefusedKey(matched)) {
-								markRefused(&refused, matched)
-								continue
+							if !outsideExhausted {
+								if claimEcho != nil {
+									if !claimEcho.tryClaimOutsideWrite(claimEp, genericRefusedKey(matched)) {
+										markRefused(&refused, matched)
+										continue
+									}
+								} else if !tryClaimOutsideServedOnDB(mockDb, matched) {
+									markRefused(&refused, matched)
+									continue
+								}
 							}
 						}
 						responseMock := make([]models.Payload, len(matched.Spec.GenericResponses))
@@ -336,6 +343,8 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 							if !consumeGenericMock(serving, mockDb, matched, &updatedMock, true, false) {
 								if claimEcho != nil {
 									claimEcho.releaseOutsideWriteClaim(claimEp, genericRefusedKey(matched))
+								} else if changedOutsideMatch {
+									unclaimOutsideServedOnDB(mockDb, matched)
 								}
 								markRefused(&refused, matched)
 								continue
@@ -1155,7 +1164,13 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 											var claimEp uint64
 											if !bgExhausted {
 												claimEcho, claimEp, _, _ = getGenericDynamicEcho(mockDb)
-												if claimEcho != nil && !claimEcho.tryClaimOutsideWrite(claimEp, genericRefusedKey(bgMatched)) {
+												claimedOK := true
+												if claimEcho != nil {
+													claimedOK = claimEcho.tryClaimOutsideWrite(claimEp, genericRefusedKey(bgMatched))
+												} else {
+													claimedOK = tryClaimOutsideServedOnDB(mockDb, bgMatched)
+												}
+												if !claimedOK {
 													markRefused(&refused, bgMatched)
 													if snap.nonExact && snapRetries < maxNonExactSnapRetries {
 														snapRetries++
@@ -1175,6 +1190,8 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 												if !consumed {
 													if claimEcho != nil {
 														claimEcho.releaseOutsideWriteClaim(claimEp, genericRefusedKey(bgMatched))
+													} else {
+														unclaimOutsideServedOnDB(mockDb, bgMatched)
 													}
 													if nonExactWrite || shouldMarkBgGoneInSnap(mockDb, bgMatched) {
 														snap.markGone(bgMatched)
@@ -2072,7 +2089,12 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 								var claimEp uint64
 								if !bgExhausted {
 									claimEcho, claimEp, _, _ = getGenericDynamicEcho(mockDb)
-									if claimEcho != nil && !claimEcho.tryClaimOutsideWrite(claimEp, genericRefusedKey(bgMatched)) {
+									if claimEcho != nil {
+										if !claimEcho.tryClaimOutsideWrite(claimEp, genericRefusedKey(bgMatched)) {
+											markRefused(&refused, bgMatched)
+											continue
+										}
+									} else if !tryClaimOutsideServedOnDB(mockDb, bgMatched) {
 										markRefused(&refused, bgMatched)
 										continue
 									}
@@ -2087,6 +2109,8 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 									if !consumeGenericMock(serving, mockDb, bgMatched, &updatedMock, useOutsidePool, false) {
 										if claimEcho != nil {
 											claimEcho.releaseOutsideWriteClaim(claimEp, genericRefusedKey(bgMatched))
+										} else {
+											unclaimOutsideServedOnDB(mockDb, bgMatched)
 										}
 										markRefused(&refused, bgMatched)
 										continue
@@ -2594,9 +2618,16 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					var claimEp uint64
 					if changedOutsideMatch {
 						claimEcho, claimEp, _, _ = getGenericDynamicEcho(mockDb)
-						if !outsideExhausted && claimEcho != nil && !claimEcho.tryClaimOutsideWrite(claimEp, genericRefusedKey(matched)) {
-							markRefused(&refused, matched)
-							continue
+						if !outsideExhausted {
+							if claimEcho != nil {
+								if !claimEcho.tryClaimOutsideWrite(claimEp, genericRefusedKey(matched)) {
+									markRefused(&refused, matched)
+									continue
+								}
+							} else if !tryClaimOutsideServedOnDB(mockDb, matched) {
+								markRefused(&refused, matched)
+								continue
+							}
 						}
 					}
 					responseMock := make([]models.Payload, len(matched.Spec.GenericResponses))
@@ -2608,6 +2639,8 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						if !consumeGenericMock(serving, mockDb, matched, &updatedMock, true, false) {
 							if claimEcho != nil {
 								claimEcho.releaseOutsideWriteClaim(claimEp, genericRefusedKey(matched))
+							} else if changedOutsideMatch {
+								unclaimOutsideServedOnDB(mockDb, matched)
 							}
 							markRefused(&refused, matched)
 							continue
