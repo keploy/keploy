@@ -2002,6 +2002,32 @@ func pickMySQLOutsideChangedWriteMock(
 	return pickMySQLOutsideChangedWriteMockWithEval(ctx, mockDb, gate, cands, liveSQL, req, liveStatementParams, decodeCtx, nil)
 }
 
+func pickMySQLOutsideChangedWriteMockWithPause(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	gate *strictGate,
+	cands []*models.Mock,
+	liveSQL string,
+	req mysql.Request,
+	liveStatementParams int,
+	decodeCtx *wire.DecodeContext,
+	sharedEval **mysqlOutsideSecondLookEval,
+) (*models.Mock, bool) {
+	m, outcome := decideMySQLOutsidePauseMock(ctx, mockDb, gate, cands, liveSQL, req, liveStatementParams, decodeCtx, true, false, sharedEval)
+	switch outcome {
+	case mysqlOutsidePauseServed:
+		return m, false
+	case mysqlOutsidePauseRefused:
+		return nil, true
+	case mysqlOutsidePauseNoMatch:
+		return nil, false
+	case mysqlOutsidePauseAsToday, mysqlOutsidePauseFallbackReleased:
+		return pickMySQLOutsideChangedWriteMockWithEval(ctx, mockDb, gate, cands, liveSQL, req, liveStatementParams, decodeCtx, sharedEval), false
+	default:
+		return nil, false
+	}
+}
+
 func pickMySQLOutsideChangedWriteMockWithEval(
 	ctx context.Context,
 	mockDb integrations.MockMemDb,

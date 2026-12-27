@@ -2424,9 +2424,7 @@ func mysqlOutsideChangedAllowed(
 	if !effectiveWrite && !markedNoise && verdict == dynamicval.VerdictAppMinted &&
 		kind != dynamicval.KindTimestamp && m != nil &&
 		integrations.IsOutsideEveryTestRecording(mockDb, m) {
-		if !integrations.AllowSingleRecordedOutsideValue(mockDb, m) ||
-			isMySQLOutsideUsedByEitherLedger(mockDb, m.Name) ||
-			isMySQLMockServedInReplay(mockDb, m.Name) {
+		if !integrations.AllowSingleRecordedOutsideValue(mockDb, m) {
 			return false
 		}
 	}
@@ -2705,10 +2703,17 @@ func evaluateMySQLCompoundOrIdentPairWithMode(ctx context.Context, fieldName, re
 		if v == dynamicval.VerdictAppMinted {
 			if reason == "rounded_time_bucket" {
 				tracker.noteSameClockDate()
+			} else if len(findMySQLEmbeddedDateSpans(recVal)) > 0 && len(findMySQLEmbeddedDateSpans(liveVal)) > 0 {
+				tracker.noteAppMinted(dynamicval.KindTimestamp)
 			} else {
 				tracker.noteAppMinted(dynamicval.KindID)
 			}
 			return v, reason
+		}
+		if v == dynamicval.VerdictUnclear && reason == "incomplete_origin_index" &&
+			len(findMySQLEmbeddedDateSpans(recVal)) > 0 && len(findMySQLEmbeddedDateSpans(liveVal)) > 0 {
+			tracker.noteSameClockDate()
+			tracker.noteAppMinted(dynamicval.KindTimestamp)
 		}
 		tracker.note(v, dynamicval.KindNone)
 		return v, reason

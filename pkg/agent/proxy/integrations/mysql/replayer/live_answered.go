@@ -2282,20 +2282,12 @@ func (ev *mysqlOutsideSecondLookEval) matchesCandidateShape(m *models.Mock) bool
 	}
 }
 
-func (ev *mysqlOutsideSecondLookEval) singleRecordedSlot(m *models.Mock, slotIdx int) bool {
-	if !isMySQLAtAppStart(ev.mockDb) {
-		return false
-	}
-	if !integrations.AllowSingleRecordedOutsideValue(ev.mockDb, m) {
-		return false
-	}
-	if m == nil ||
-		isMySQLOutsideUsedByEitherLedger(ev.mockDb, m.Name) ||
-		isMySQLMockServedInReplay(ev.mockDb, m.Name) {
+func (ev *mysqlOutsideSecondLookEval) hasSingleRecordedValueInSet(m *models.Mock, slotIdx int) bool {
+	if m == nil {
 		return false
 	}
 	candRecDB := ""
-	if ev.liveDB != "" && m != nil {
+	if ev.liveDB != "" {
 		candRecDB, _ = mysqlRecordedDBAndUserWithConn(ev.mockDb, m, false)
 	}
 	mk := mysqlOutsideSingleSlotMemoKey{candRecDB: candRecDB, slotIdx: slotIdx}
@@ -2310,6 +2302,21 @@ func (ev *mysqlOutsideSecondLookEval) singleRecordedSlot(m *models.Mock, slotIdx
 	}
 	ev.singleSlotMemo[mk] = res
 	return res
+}
+
+func (ev *mysqlOutsideSecondLookEval) singleRecordedSlot(m *models.Mock, slotIdx int) bool {
+	if !isMySQLAtAppStart(ev.mockDb) {
+		return false
+	}
+	if !integrations.AllowSingleRecordedOutsideValue(ev.mockDb, m) {
+		return false
+	}
+	if m == nil ||
+		isMySQLOutsideUsedByEitherLedger(ev.mockDb, m.Name) ||
+		isMySQLMockServedInReplay(ev.mockDb, m.Name) {
+		return false
+	}
+	return ev.hasSingleRecordedValueInSet(m, slotIdx)
 }
 
 func (ev *mysqlOutsideSecondLookEval) allowedCached(m *models.Mock) (bool, bool) {
@@ -2593,7 +2600,14 @@ func (ev *mysqlOutsideSecondLookEval) allowedUncached(ctx context.Context, m *mo
 			}
 			allowSingle := !ev.isWrite || !isMySQLPlainNumber(rv) || !isMySQLPlainNumber(lv) ||
 				(isMySQLAtAppStart(ev.mockDb) && equalLitSlots > 0 && len(rv) >= 9 && len(lv) >= 9)
-			if !mysqlMockSlotMarkedNoise(m, true, k) &&
+			if !ev.isWrite && (role != mysqlSlotRoleFilter || !ev.hasRowKey) &&
+				!mysqlMockSlotMarkedNoiseWithVal(m, true, k, rv, lv) &&
+				looksLikeMySQLUUID36(rv) && looksLikeMySQLUUID36(lv) &&
+				!ev.hasSingleRecordedValueInSet(m, k) {
+				return false
+			}
+			if !mysqlMockSlotMarkedNoiseWithVal(m, true, k, rv, lv) &&
+				!mysqlOutsideSlotIsListOrderOnly(ctx, rv, lv) &&
 				!mysqlOutsideSlotDiffAllowed(ctx, ev.mockDb, m, colName, role, ev.hasRowKey, ev.isWrite, rv, lv, cOpts) &&
 				(!allowSingle || !ev.singleRecordedSlot(m, k)) {
 				return false
@@ -2667,7 +2681,14 @@ func (ev *mysqlOutsideSecondLookEval) allowedUncached(ctx context.Context, m *mo
 			}
 			allowSingle := !ev.isWrite || !isMySQLPlainNumber(rs) || !isMySQLPlainNumber(ls) ||
 				(isMySQLAtAppStart(ev.mockDb) && equalParamSlots > 0 && len(rs) >= 9 && len(ls) >= 9)
-			if !mysqlMockSlotMarkedNoise(m, false, k) &&
+			if !ev.isWrite && (role != mysqlSlotRoleFilter || !ev.hasRowKey) &&
+				!mysqlMockSlotMarkedNoiseWithVal(m, false, k, rs, ls) &&
+				looksLikeMySQLUUID36(rs) && looksLikeMySQLUUID36(ls) &&
+				!ev.hasSingleRecordedValueInSet(m, k) {
+				return false
+			}
+			if !mysqlMockSlotMarkedNoiseWithVal(m, false, k, rs, ls) &&
+				!mysqlOutsideSlotIsListOrderOnly(ctx, rs, ls) &&
 				!mysqlOutsideSlotDiffAllowed(ctx, ev.mockDb, m, colName, role, ev.hasRowKey, ev.isWrite, rs, ls, cOpts) &&
 				(!allowSingle || !ev.singleRecordedSlot(m, k)) {
 				return false

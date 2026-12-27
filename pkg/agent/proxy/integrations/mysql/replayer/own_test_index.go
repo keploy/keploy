@@ -989,6 +989,15 @@ func getOrBuildMySQLOwnTestIndex(mockDb integrations.MockMemDb) *mysqlOwnTestInd
 	if err != nil {
 		return nil
 	}
+	if integrations.ExactServing(mockDb) {
+		filtered := make([]*models.Mock, 0, len(ownMocks))
+		for _, m := range ownMocks {
+			if m != nil && integrations.OwnedByOpenTest(mockDb, m) {
+				filtered = append(filtered, m)
+			}
+		}
+		ownMocks = filtered
+	}
 	var built *mysqlOwnTestIndex
 	if len(ownMocks) >= mysqlOwnTestIndexMinMocks {
 		built = buildMySQLOwnTestIndex(ownMocks)

@@ -2573,8 +2573,9 @@ func TestMySQL_OutsideTestChangedWriteUnusedUnownedFewest(t *testing.T) {
 			testRead := mkTestMySQLQueryMock(t, "t1-read", "SELECT 1", "t1-ok", recBase.Add(10*time.Second), nil, nil)
 			gap2 := mkWrite2(t, prepared, "gap-write-168", u2, "sync", "id-39", recBase.Add(20*time.Second))
 			all := []*models.Mock{gap1, testRead, gap2}
-			mm := setupOutsideMM(t, all, []models.TestWindow{{Start: recBase.Add(8 * time.Second), End: recBase.Add(15 * time.Second)}})
+			mm := setupOutsideMM(t, all, []models.TestWindow{{TestCase: "T1", Start: recBase.Add(8 * time.Second), End: recBase.Add(15 * time.Second)}})
 			mm.SetMocksWithWindow([]*models.Mock{testRead}, []*models.Mock{gap1, gap2}, models.BaseTime, recBase.Add(time.Hour))
+			mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "T1", Start: recBase.Add(8 * time.Second), End: recBase.Add(15 * time.Second)}})
 			mm.ServeExactWorker([]string{gap1.Name, gap2.Name})
 			mm.ServeExactPool("gap-1", []string{gap1.Name, gap2.Name})
 
@@ -2584,6 +2585,7 @@ func TestMySQL_OutsideTestChangedWriteUnusedUnownedFewest(t *testing.T) {
 			}
 
 			mm.ServeExactTest("T1", []*models.Mock{testRead})
+			mm.ReleaseExactTest("T1", recBase.Add(15*time.Second))
 			mm.ServeExactPool("gap-2", []string{gap1.Name, gap2.Name})
 
 			r2, ok2, miss2, err2 := replayer.MatchForTest(ctx, zap.NewNop(), mkReq2(prepared, uLive, "sync"), mm, dc2)

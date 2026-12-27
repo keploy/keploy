@@ -3104,6 +3104,11 @@ func pickExcusedMySQLMockWithOpts(
 					if !mysqlOutsideChangedAllowed(mockDb, m, dynamicval.VerdictAppMinted, tracker.outsideGuardKind(), markedNoise, isWrite) {
 						continue
 					}
+					if !isWrite && !markedNoise && isOutsideCand && tracker.outsideGuardKind() != dynamicval.KindTimestamp &&
+						!mysqlReadOnlyDiffersInFilterWithRowKey(req, m, sqlText) &&
+						mysqlOutsideNonTimeReadHasMultipleDistinctRecordedValues(evalCands, req, sqlText) {
+						continue
+					}
 				}
 				appMintedCount++
 				if litMatch {
@@ -3182,7 +3187,7 @@ func pickExcusedMySQLMockWithOpts(
 				unmarkedUnclear := tracker.unclearLeaves - tracker.markedNoiseUnclear
 				markedNoise := unmarkedUnclear <= 0 && (uReason == "noise_mark" || tracker.markedNoiseUnclear > 0)
 				effVerdict := v
-				if unmarkedUnclear <= 0 && (tracker.strictClockDates > 0 || tracker.sameMonthDates > 0) {
+				if (unmarkedUnclear <= 0 || uReason == "incomplete_origin_index") && (tracker.strictClockDates > 0 || tracker.sameMonthDates > 0) {
 					effVerdict = dynamicval.VerdictAppMinted
 				}
 				if !mysqlOutsideChangedAllowed(mockDb, m, effVerdict, tracker.outsideGuardKind(), markedNoise, isWrite) {
@@ -3814,7 +3819,7 @@ func pickExcusedMySQLExecDynamicTableMock(
 				unmarkedUnclear := tracker.unclearLeaves - tracker.markedNoiseUnclear
 				markedNoise := unmarkedUnclear <= 0 && (uReason == "noise_mark" || tracker.markedNoiseUnclear > 0)
 				effVerdict := overall
-				if unmarkedUnclear <= 0 && (tracker.strictClockDates > 0 || tracker.sameMonthDates > 0) {
+				if (unmarkedUnclear <= 0 || uReason == "incomplete_origin_index") && (tracker.strictClockDates > 0 || tracker.sameMonthDates > 0) {
 					effVerdict = dynamicval.VerdictAppMinted
 				}
 				if !mysqlOutsideChangedAllowed(mockDb, m, effVerdict, tracker.outsideGuardKind(), markedNoise, isDynWrite) {
