@@ -2215,7 +2215,7 @@ func (m *MockManager) getFilteredMocksIn(v *exactView) ([]*models.Mock, error) {
 	results := make([]*models.Mock, 0, 64)
 	hideUnscoped := m.hidesUnscopedSpent()
 	tree.rangeValues(func(v interface{}) bool {
-		if mock, ok := v.(*models.Mock); ok && mock != nil && !(hideUnscoped && m.isUnscopedSpent(mock.Name)) {
+		if mock, ok := v.(*models.Mock); ok && mock != nil && (!hideUnscoped || !m.isUnscopedSpent(mock.Name)) {
 			results = append(results, mock)
 		}
 		return true
@@ -2455,7 +2455,7 @@ func (m *MockManager) getFilteredMocksInWindowAt(v *exactView) ([]*models.Mock, 
 	all := make([]*models.Mock, 0, 64)
 	hideUnscoped := m.hidesUnscopedSpent()
 	tree.rangeValues(func(v interface{}) bool {
-		if mock, ok := v.(*models.Mock); ok && mock != nil && !(hideUnscoped && m.isUnscopedSpent(mock.Name)) {
+		if mock, ok := v.(*models.Mock); ok && mock != nil && (!hideUnscoped || !m.isUnscopedSpent(mock.Name)) {
 			all = append(all, mock)
 		}
 		return true
@@ -4260,7 +4260,7 @@ func (m *MockManager) getUnFilteredMocksIn(v *exactView) ([]*models.Mock, error)
 	results := make([]*models.Mock, 0, 128)
 	hideUnscoped := m.hidesUnscopedSpent()
 	tree.rangeValues(func(v interface{}) bool {
-		if mock, ok := v.(*models.Mock); ok && mock != nil && !(hideUnscoped && m.isUnscopedSpent(mock.Name)) {
+		if mock, ok := v.(*models.Mock); ok && mock != nil && (!hideUnscoped || !m.isUnscopedSpent(mock.Name)) {
 			results = append(results, mock)
 		}
 		return true
@@ -5202,7 +5202,7 @@ func (m *MockManager) getStartupMocksIn(v *exactView) ([]*models.Mock, error) {
 	results := make([]*models.Mock, 0, 32)
 	hideUnscoped := m.hidesUnscopedSpent()
 	tree.rangeValues(func(v interface{}) bool {
-		if mock, ok := v.(*models.Mock); ok && mock != nil && tree.serves(mock) && !(hideUnscoped && m.isUnscopedSpent(mock.Name)) {
+		if mock, ok := v.(*models.Mock); ok && mock != nil && tree.serves(mock) && (!hideUnscoped || !m.isUnscopedSpent(mock.Name)) {
 			results = append(results, mock)
 		}
 		return true
@@ -5243,7 +5243,7 @@ func (m *MockManager) getStartupMocksByKindIn(v *exactView, kind models.Kind) ([
 	results := make([]*models.Mock, 0, 16)
 	hideUnscoped := m.hidesUnscopedSpent()
 	tree.rangeValues(func(v interface{}) bool {
-		if mock, ok := v.(*models.Mock); ok && mock != nil && mock.Kind == kind && tree.serves(mock) && !(hideUnscoped && m.isUnscopedSpent(mock.Name)) {
+		if mock, ok := v.(*models.Mock); ok && mock != nil && mock.Kind == kind && tree.serves(mock) && (!hideUnscoped || !m.isUnscopedSpent(mock.Name)) {
 			results = append(results, mock)
 		}
 		return true
@@ -6587,7 +6587,7 @@ func (m *MockManager) getFilteredMocksByKindIn(v *exactView, kind models.Kind) (
 	results := make([]*models.Mock, 0, 64)
 	hideUnscoped := m.hidesUnscopedSpent()
 	flt.rangeValues(func(v interface{}) bool {
-		if mock, ok := v.(*models.Mock); ok && mock != nil && !(hideUnscoped && m.isUnscopedSpent(mock.Name)) {
+		if mock, ok := v.(*models.Mock); ok && mock != nil && (!hideUnscoped || !m.isUnscopedSpent(mock.Name)) {
 			results = append(results, mock)
 		}
 		return true
@@ -6615,7 +6615,7 @@ func (m *MockManager) getUnFilteredMocksByKindIn(v *exactView, kind models.Kind)
 	results := make([]*models.Mock, 0, 128)
 	hideUnscoped := m.hidesUnscopedSpent()
 	unf.rangeValues(func(v interface{}) bool {
-		if mock, ok := v.(*models.Mock); ok && mock != nil && !(hideUnscoped && m.isUnscopedSpent(mock.Name)) {
+		if mock, ok := v.(*models.Mock); ok && mock != nil && (!hideUnscoped || !m.isUnscopedSpent(mock.Name)) {
 			results = append(results, mock)
 		}
 		return true
