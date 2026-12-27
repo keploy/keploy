@@ -30,19 +30,30 @@ func makeBudgetExceededOriginSnapshot(t *testing.T, base time.Time) *integration
 		fmt.Fprintf(&sb, `"capid%06d"`, j)
 	}
 	sb.WriteString(`]}`)
-	// Seed one known customer UUID in mock 0 before the 1 KiB cap trips so we
-	// prove values found in the partial prefix stay known and refused.
+	// Seed one known customer UUID plus in-test duration/token values in mock 0
+	// before the 1 KiB cap trips so we prove:
+	//  - outside tests, partial-prefix known values stay refused;
+	//  - inside a test, measured durations and rotated tokens in the partial
+	//    prefix are NOT refused while IndexIncomplete is true.
 	b.AddMock(&models.Mock{
 		Version: models.GetVersion(),
 		Kind:    models.HTTP,
 		Name:    "cap-prefix-known",
 		Spec: models.MockSpec{
 			HTTPReq:          &models.HTTPReq{Method: models.Method("GET"), URL: "http://127.0.0.1/known"},
-			HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `{"known_id":"77777777-7777-4777-8777-777777777777"}`},
+			HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `{"known_id":"77777777-7777-4777-8777-777777777777","access_token":"tok_live_rotated_prefix_999999999999"}`},
 			ReqTimestampMock: base,
 			ResTimestampMock: base.Add(time.Microsecond),
 		},
 	}, "")
+	b.AddMock(nbMock("cap-prefix-mysql-dur-tok", 1, models.LifetimePerTest,
+		map[string]string{"connID": "c0", "database": "shop"}, base.Add(500*time.Nanosecond),
+		nbExecReq("INSERT INTO api_log (request_id, message) VALUES (?, ?)", "11111111-1111-4111-8111-111111111111", "request took 10 ms"),
+		nbRowResp("prefix-dur", "1")), "")
+	b.AddMock(nbMock("cap-prefix-mysql-tok", 2, models.LifetimePerTest,
+		map[string]string{"connID": "c0", "database": "shop"}, base.Add(750*time.Nanosecond),
+		nbExecReq("INSERT INTO auth_audit (req_id, access_token) VALUES (?, ?)", "22222222-2222-4222-8222-222222222222", "tok_live_rotated_prefix_999999999999"),
+		nbRowResp("prefix-tok", "1")), "")
 	for i := 0; i < 4; i++ {
 		ts := base.Add(time.Duration(i) * time.Millisecond)
 		b.AddMock(&models.Mock{
@@ -268,6 +279,18 @@ func TestMySQL_OriginIndexBudgetCap_OutsideClockPollsAndUUIDReads(t *testing.T) 
 			w1Start.Add(4*time.Second),
 			nbQueryReq("INSERT INTO ledger (req_id, kind) VALUES ('550e8400-e29b-41d4-a716-446655440003', 'debit')"),
 			nbRowResp("two-b-ok", "2"))
+		durSQL := "INSERT INTO api_log (request_id, message) VALUES (?, ?)"
+		ownDur := nbMock("cap-own-dur", 5, models.LifetimePerTest,
+			map[string]string{"connID": "c1", "database": "shop"},
+			w1Start.Add(5*time.Second),
+			nbExecReq(durSQL, "550e8400-e29b-41d4-a716-446655440004", "request took 12 ms"),
+			nbRowResp("dur-ok", "1"))
+		tokSQL := "INSERT INTO auth_audit (req_id, access_token) VALUES (?, ?)"
+		ownTok := nbMock("cap-own-tok", 6, models.LifetimePerTest,
+			map[string]string{"connID": "c1", "database": "shop"},
+			w1Start.Add(6*time.Second),
+			nbExecReq(tokSQL, "550e8400-e29b-41d4-a716-446655440005", "tok_rec_old_999999999999"),
+			nbRowResp("tok-ok", "1"))
 
 		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
 		t.Cleanup(mm.Close)
@@ -276,7 +299,7 @@ func TestMySQL_OriginIndexBudgetCap_OutsideClockPollsAndUUIDReads(t *testing.T) 
 		mm.SetPrebuiltOriginIndex(func() (*integrations.OriginIndexSnapshot, integrations.PrebuiltOriginIndexState) {
 			return cappedSnap, integrations.PrebuiltOriginIndexIncomplete
 		})
-		ownMocks := []*models.Mock{ownRead, ownOne, ownTwoA, ownTwoB}
+		ownMocks := []*models.Mock{ownRead, ownOne, ownTwoA, ownTwoB, ownDur, ownTok}
 		mm.SetMocksWithWindow(ownMocks, nil, models.BaseTime, recBase.Add(time.Hour))
 		mm.ServeExactTest("t1", ownMocks)
 
@@ -296,6 +319,16 @@ func TestMySQL_OriginIndexBudgetCap_OutsideClockPollsAndUUIDReads(t *testing.T) 
 		}
 		if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), nbQueryReq("INSERT INTO ledger (req_id, kind) VALUES ('6ba7b810-9dad-41d1-80b4-500000000003', 'debit')"), mm, dc); err != nil || !ok || r == nil || r.Payload != "two-b-ok" {
 			t.Fatalf("row 2b (own 2-rec fresh UUID #2): want two-b-ok, got ok=%v resp=%v err=%v miss=%s", ok, r, err, miss)
+		}
+		// Run A: prepared INSERT with new UUID + measured duration text already in partial prefix must stay served.
+		durDC := &wire.DecodeContext{Database: "shop", StmtIDToQuery: map[uint32]string{1: durSQL}}
+		if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), nbExecReq(durSQL, "6ba7b810-9dad-41d1-80b4-500000000004", "request took 10 ms"), mm, durDC); err != nil || !ok || r == nil || r.Payload != "dur-ok" {
+			t.Fatalf("run A (in-test prepared duration in partial prefix): want dur-ok, got ok=%v resp=%v err=%v miss=%s", ok, r, err, miss)
+		}
+		// Run B: prepared INSERT with new UUID + rotated token already in partial prefix must stay served.
+		tokDC := &wire.DecodeContext{Database: "shop", StmtIDToQuery: map[uint32]string{1: tokSQL}}
+		if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), nbExecReq(tokSQL, "6ba7b810-9dad-41d1-80b4-500000000005", "tok_live_rotated_prefix_999999999999"), mm, tokDC); err != nil || !ok || r == nil || r.Payload != "tok-ok" {
+			t.Fatalf("run B (in-test prepared rotated token in partial prefix): want tok-ok, got ok=%v resp=%v err=%v miss=%s", ok, r, err, miss)
 		}
 	})
 }

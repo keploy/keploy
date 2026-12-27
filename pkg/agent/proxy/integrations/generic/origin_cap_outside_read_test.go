@@ -11,6 +11,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/generic"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
@@ -138,7 +139,7 @@ func TestGeneric_OriginIndexBudgetCap_OutsideClockPollsAndUUID(t *testing.T) {
 
 	t.Run("prbatch_four_rows_under_capped_index", func(t *testing.T) {
 		pad := "tok01 tok02 tok03 tok04 tok05 tok06 tok07 tok08 tok09 tok10"
-		// Row (3): between-tests write with fresh UUID -> served; known partial-prefix UUID -> refused.
+		// Row (3): between-tests write with fresh UUID -> served; partial-prefix known UUID -> known outside tests.
 		bw := mkMock("gen-bw", models.LifetimeSession, w1End.Add(5*time.Second),
 			[]byte("WRITE outbox_log "+pad+" 550e8400-e29b-41d4-a716-446655440010"), []byte("bw-ok"))
 		mmOut := proxy.NewMockManager(nil, nil, zap.NewNop())
@@ -150,6 +151,10 @@ func TestGeneric_OriginIndexBudgetCap_OutsideClockPollsAndUUID(t *testing.T) {
 		})
 		mmOut.SetMocksWithWindow(nil, []*models.Mock{bw}, models.BaseTime, recBase.Add(time.Hour))
 		mmOut.ServeExactPool(models.PoolKeyNone, []string{bw.Name})
+		optsOut := integrations.DynamicValOptions(mmOut, w1End)
+		if v, _, _ := dynamicval.MatchValueVerdict("550e8400-e29b-41d4-a716-446655440010", "77777777-7777-4777-8777-777777777777", optsOut); v != dynamicval.VerdictDifferent {
+			t.Fatalf("outside test: partial-prefix known UUID verdict = %v, want VerdictDifferent", v)
+		}
 		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(),
 			[][]byte{[]byte("WRITE outbox_log " + pad + " 6ba7b810-9dad-41d1-80b4-500000000010")}, mmOut); err != nil || !ok || decodeResp(t, resp) != "bw-ok" {
 			t.Fatalf("row 3 (between-tests fresh UUID write): want bw-ok, got ok=%v resp=%q err=%v", ok, decodeResp(t, resp), err)

@@ -139,9 +139,11 @@ func TestOriginIndexBuildBudgetCap_64MiB(t *testing.T) {
 			t.Fatalf("prebuilt budget-exceeded path scanned disk %d times; want 0", got)
 		}
 		assertUnclearNotRecordedContract(t, optsPre)
-		// Value indexed in the partial prefix before the cap tripped still counts as known.
-		if vKnown, _, _ := dynamicval.MatchValueVerdict("id999999x0000001", "id000001x0000001", optsPre); vKnown != dynamicval.VerdictDifferent {
-			t.Fatalf("inside test: partial-prefix known value got %v, want VerdictDifferent", vKnown)
+		// Inside a test with a capped index, only inbound values count as
+		// known so measured durations and rotated tokens are not refused while
+		// IndexIncomplete disables their complete-index exceptions.
+		if vKnown, _, _ := dynamicval.MatchValueVerdict("id999999x0000001", "id000001x0000001", optsPre); vKnown != dynamicval.VerdictUnclear {
+			t.Fatalf("inside test: capped index partial-prefix value got %v, want VerdictUnclear", vKnown)
 		}
 		// Outside every test, budget-capped options judge as if complete while
 		// still treating values in the frozen partial prefix as known.

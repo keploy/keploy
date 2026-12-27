@@ -402,13 +402,7 @@ func DynamicValOptions(db MockMemDb, recordedAt time.Time) dynamicval.Options {
 		}
 		opts.IndexIncomplete = true
 		if !unread && inboundIdx != nil {
-			if partial != nil {
-				opts.IsKnownValue = func(v string) bool {
-					return inboundIdx.FromOutside(v) || partial.FromOutside(v)
-				}
-			} else {
-				opts.IsKnownValue = inboundIdx.FromOutside
-			}
+			opts.IsKnownValue = inboundIdx.FromOutside
 			opts.IsKnownWordOrPhrase = inboundIdx.HasOutsideWordOrPhrase
 			opts.AnyKnownWordOrPhraseIn = inboundIdx.AnyOutsideWordOrPhraseIn
 			if inboundIdx.HasInboundFieldValues() {
@@ -423,11 +417,6 @@ func DynamicValOptions(db MockMemDb, recordedAt time.Time) dynamicval.Options {
 			if inboundIdx.HasInboundDays() {
 				opts.HasInboundDay = inboundIdx.HasInboundDay
 			}
-		} else if partial != nil {
-			opts.IsKnownValue = partial.FromOutside
-		}
-		if partial != nil {
-			opts.IsKnownRecordedValue = partial.InRecordedSet
 		}
 		return opts
 	}

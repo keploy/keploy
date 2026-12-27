@@ -40,8 +40,12 @@ func makeHTTPCappedOriginSnapshot(t *testing.T, base time.Time) *integrations.Or
 		Kind:    models.HTTP,
 		Name:    "http-cap-prefix-known",
 		Spec: models.MockSpec{
-			HTTPReq:          &models.HTTPReq{Method: models.Method("GET"), URL: "http://127.0.0.1/known"},
-			HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `{"known_id":"77777777-7777-4777-8777-777777777777"}`},
+			HTTPReq: &models.HTTPReq{
+				Method: models.Method("POST"),
+				URL:    "http://127.0.0.1/known",
+				Body:   `{"took":"15.2ms","access_token":"tok_live_rotated_prefix_999999999999"}`,
+			},
+			HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `{"known_id":"77777777-7777-4777-8777-777777777777","access_token":"tok_live_rotated_prefix_999999999999"}`},
 			ReqTimestampMock: base,
 			ResTimestampMock: base.Add(time.Microsecond),
 		},
@@ -316,6 +320,14 @@ func TestHTTP_OriginIndexBudgetCap_OutsideClockPollsAndUUIDReads(t *testing.T) {
 				"http://svc.internal:8080/ledger",
 				`{"req_id":"550e8400-e29b-41d4-a716-446655440003","kind":"debit"}`,
 				`{"two":"b"}`)
+			ownDur := mkMock("http-cap-own-dur", models.LifetimePerTest, w1Start.Add(5*time.Second), "POST",
+				"http://svc.internal:8080/sync",
+				`{"job":"sync","took":"18.4ms"}`,
+				`{"dur":"ok"}`)
+			ownTok := mkMock("http-cap-own-tok", models.LifetimePerTest, w1Start.Add(6*time.Second), "POST",
+				"http://svc.internal:8080/token-use",
+				`{"access_token":"tok_rec_old_999999999999","op":"read"}`,
+				`{"tok":"ok"}`)
 
 			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
 			t.Cleanup(mm.Close)
@@ -327,7 +339,7 @@ func TestHTTP_OriginIndexBudgetCap_OutsideClockPollsAndUUIDReads(t *testing.T) {
 			ks := dynamicval.NewKnownSet()
 			ks.Freeze()
 			mm.SetInboundOrigin(ks, false)
-			ownMocks := []*models.Mock{ownRead, ownOne, ownTwoA, ownTwoB}
+			ownMocks := []*models.Mock{ownRead, ownOne, ownTwoA, ownTwoB, ownDur, ownTok}
 			mm.SetMocksWithWindow(ownMocks, nil, models.BaseTime, recBase.Add(time.Hour))
 			mm.ServeExactTest("t1", ownMocks)
 
@@ -354,6 +366,18 @@ func TestHTTP_OriginIndexBudgetCap_OutsideClockPollsAndUUIDReads(t *testing.T) {
 			rawTwoB := fmt.Sprintf("POST /ledger HTTP/1.1\r\nHost: svc.internal:8080\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(liveTwoB), liveTwoB)
 			if code, body, err := sendWire(t, mm, rawTwoB); err != nil || code != 200 || body != `{"two":"b"}` {
 				t.Fatalf("row 2b (own 2-rec fresh UUID #2): want 200 two b, got code=%d body=%q err=%v", code, body, err)
+			}
+			// Run A: measured duration present in partial prefix must stay served inside a test.
+			liveDur := `{"job":"sync","took":"15.2ms"}`
+			rawDur := fmt.Sprintf("POST /sync HTTP/1.1\r\nHost: svc.internal:8080\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(liveDur), liveDur)
+			if code, body, err := sendWire(t, mm, rawDur); err != nil || code != 200 || body != `{"dur":"ok"}` {
+				t.Fatalf("run A (in-test measured duration in partial prefix): want 200 dur ok, got code=%d body=%q err=%v", code, body, err)
+			}
+			// Run B: rotated token present in partial prefix must stay served inside a test.
+			liveTok := `{"access_token":"tok_live_rotated_prefix_999999999999","op":"read"}`
+			rawTok := fmt.Sprintf("POST /token-use HTTP/1.1\r\nHost: svc.internal:8080\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(liveTok), liveTok)
+			if code, body, err := sendWire(t, mm, rawTok); err != nil || code != 200 || body != `{"tok":"ok"}` {
+				t.Fatalf("run B (in-test rotated token in partial prefix): want 200 tok ok, got code=%d body=%q err=%v", code, body, err)
 			}
 		})
 	}
