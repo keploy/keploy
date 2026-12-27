@@ -675,7 +675,7 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 					continue
 				}
 			}
-			if v.test != "" && keyPartial {
+			if useReqKeys && v.test != "" && keyPartial {
 				continue
 			}
 			deferredGiant = append(deferredGiant, missingComposite[i])
