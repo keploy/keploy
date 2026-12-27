@@ -577,7 +577,7 @@ func TestExactPoolWindow_WayB_Concurrent20Groups200Callers_ExactlyOneSlotAndRead
 		if deferredCount != nGroups-1 {
 			t.Fatalf("deferred giant groups=%d, want %d of %d", deferredCount, nGroups-1, nGroups)
 		}
-		t.Logf("WAYB_20X4200_CONCURRENT callers=%d resident=%d admittedGroup=%s deferred=%d/%d", callers, resCount, eqKey, deferredCount, nGroups)
+		t.Logf("WAYB_20X4200_CONCURRENT callers=%d resident=%d admittedGroup=%q deferred=%d/%d", callers, resCount, eqKey, deferredCount, nGroups)
 	})
 
 	t.Run("read_error_releases_slot_and_marks_giant_without_stampede", func(t *testing.T) {
@@ -615,8 +615,12 @@ func TestExactPoolWindow_WayB_Concurrent20Groups200Callers_ExactlyOneSlotAndRead
 		mm.SetMocksWithWindow(nil, nil, models.BaseTime, pauseStart.Add(time.Hour))
 		mm.ServeExactPool("gap-0", poolNames)
 
-		// Close the underlying DiskMocks store to force a real read error on LoadGlobalIdxsWithIdx.
-		_ = disk.Close()
+		// Close only the underlying payload file so LookupRequestKeyGlobalIdxs
+		// and LookupEntryMetaAt succeed, tryDecodeEqualGiantCohort reserves the
+		// equal-giant slot under w.mu, and LoadGlobalIdxsWithIdx hits a real
+		// os.ErrClosed read error.
+		t.Cleanup(func() { _ = disk.Close() })
+		_ = disk.f.Close()
 
 		const errKey = "@call:/v1/err-group"
 		start := make(chan struct{})
@@ -659,6 +663,62 @@ func TestExactPoolWindow_WayB_Concurrent20Groups200Callers_ExactlyOneSlotAndRead
 			t.Fatalf("read error caused lookup stampede: lookups=%d, want 1", lookups)
 		}
 		t.Logf("WAYB_READ_ERROR callers=%d errs=%d lookups=%d slotReleased=true giantMarked=true", callers, gotErrs.Load(), pw.keyLookupCount.Load())
+	})
+
+	// INBOX 06:28 #1: prove Way B equal-giant residency stays ACTIVE when
+	// enterprise process-level hooks (carry-over, session calls) are armed.
+	t.Run("enterprise_hooks_armed_wayb_admits_equal_giant", func(t *testing.T) {
+		unregCarry := models.RegisterCarryOver(models.HTTP2, func(*models.Mock) bool { return false })
+		t.Cleanup(unregCarry)
+		models.SetSessionCalls([]models.SessionCallRule{{Host: "other-svc.internal", Method: "GET", Path: "/config"}})
+		t.Cleanup(func() { models.SetSessionCalls(nil) })
+
+		const nEqual = 6003
+		disk, err := NewDiskMocksWithBudget(zap.NewNop(), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(16 << 20)
+		poolNames := make([]string, 0, nEqual)
+		for i := 0; i < nEqual; i++ {
+			nm := fmt.Sprintf("ent-wayb-%05d", i)
+			poolNames = append(poolNames, nm)
+			if err := disk.Add(makeWayBH2Mock(nm, "/v1/ent-equal", pauseStart.Add(time.Duration(i+1)*time.Millisecond))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := disk.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		disk.Finalize()
+
+		pw, err := NewExactPoolWindow(disk, 32<<20, poolNames, false, testStart, zap.NewNop())
+		if err != nil {
+			t.Fatal(err)
+		}
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactPoolWindow(pw)
+		mm.SetRecordedDiskStores([]*DiskMocks{disk}, nil)
+		mm.SetRecordedOfKind(disk.RangeKind)
+		mm.SetRecordingSource(disk.RangeKeys)
+		mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "test-1", Start: testStart, End: testEnd}})
+		mm.SetMocksWithWindow(nil, nil, models.BaseTime, pauseStart.Add(time.Hour))
+		mm.ServeExactPool("gap-ent", poolNames)
+
+		const key = "@call:/v1/ent-equal"
+		if err := pw.EnsureCohortIn(mm, mm.activeReadView(), models.HTTP2, key); err != nil {
+			t.Fatalf("EnsureCohortIn with enterprise hooks armed: %v", err)
+		}
+		pw.mu.Lock()
+		res := len(pw.resident)
+		eqKey := pw.equalGiantKey
+		pw.mu.Unlock()
+		if res != nEqual || eqKey == "" || pw.HasDeferredGiantCohort(models.HTTP2, key) {
+			t.Fatalf("Way B equal-giant disabled with enterprise hooks armed: resident=%d eqKey=%q deferred=%v", res, eqKey, pw.HasDeferredGiantCohort(models.HTTP2, key))
+		}
+		t.Logf("WAYB_ENTERPRISE_HOOKS_ARMED resident=%d eqKey=%q deferred=false", res, eqKey)
 	})
 }
 

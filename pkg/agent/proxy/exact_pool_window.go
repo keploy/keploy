@@ -777,6 +777,69 @@ func (w *ExactPoolWindow) tryDecodeEqualGiantCohort(
 		w.mu.Unlock()
 	}()
 
+	// O(1) 4-sample fast reject BEFORE scanning all len(idxs) metadata rows so
+	// distinct coarse-key cohorts (e.g. 30,000 distinct reads on the same
+	// SQL/RPC/path) stay on disk in < 0.5 ms with O(1) metadata lookups and
+	// zero extra memory.
+	sampleIdxs := make([]uint32, 0, 4)
+	nIdx := len(idxs)
+	sampleStarts := []int{0, nIdx / 3, (2 * nIdx) / 3, nIdx - 1}
+	seenSample := make(map[uint32]struct{}, 4)
+	for si, startPos := range sampleStarts {
+		step := 1
+		if si == len(sampleStarts)-1 {
+			step = -1
+		}
+		for probe := 0; probe < 16; probe++ {
+			pos := startPos + probe*step
+			if pos < 0 || pos >= nIdx {
+				break
+			}
+			g := idxs[pos]
+			if _, dup := seenSample[g]; dup {
+				continue
+			}
+			meta, ok, mErr := w.store.LookupEntryMetaAt(int(g))
+			if mErr != nil {
+				markGiantOnErr = true
+				return nil, false, false, false, mErr
+			}
+			if !ok || meta.Kind != kind || !w.hasPoolEntry(meta.Name, meta.PlaceTsNano) {
+				continue
+			}
+			seenSample[g] = struct{}{}
+			sampleIdxs = append(sampleIdxs, g)
+			break
+		}
+	}
+	var ref *models.Mock
+	var avgSampleEst int64
+	if len(sampleIdxs) >= 2 {
+		slices.Sort(sampleIdxs)
+		sampleIdxs = slices.Compact(sampleIdxs)
+		samples, err := w.store.LoadGlobalIdxsWithIdx(sampleIdxs)
+		if err != nil {
+			markGiantOnErr = true
+			return nil, false, false, false, err
+		}
+		if len(samples) < 2 || samples[0].Mock == nil {
+			permanentReject = true
+			return nil, false, false, false, nil
+		}
+		ref = samples[0].Mock
+		var sampleEstSum int64
+		for _, s := range samples {
+			sampleEstSum += estimateDecodedMockBytes(s.Mock)
+		}
+		avgSampleEst = sampleEstSum / int64(len(samples))
+		for _, s := range samples[1:] {
+			if !sameEqualCohortRequest(ref, s.Mock) {
+				permanentReject = true
+				return nil, false, false, false, nil
+			}
+		}
+	}
+
 	keyPartial := false
 	eligible := make([]uint32, 0, len(idxs))
 	toDecode := make([]uint32, 0, len(idxs))
@@ -809,42 +872,42 @@ func (w *ExactPoolWindow) tryDecodeEqualGiantCohort(
 	if len(eligible) <= giantCohortThreshold || keyPartial {
 		return nil, keyPartial, false, false, nil
 	}
-
-	// O(1) 4-sample fast reject before decoding the cohort so distinct
-	// coarse-key cohorts (e.g. 15,000 distinct reads on the same path/RPC/SQL)
-	// or oversized cohorts stay on disk in < 0.5 ms and zero extra memory.
-	sampleIdxs := []uint32{
-		eligible[0],
-		eligible[1],
-		eligible[len(eligible)/2],
-		eligible[len(eligible)-1],
-	}
-	slices.Sort(sampleIdxs)
-	sampleIdxs = slices.Compact(sampleIdxs)
-	samples, err := w.store.LoadGlobalIdxsWithIdx(sampleIdxs)
-	if err != nil {
-		markGiantOnErr = true
-		return nil, false, false, false, err
-	}
-	if len(samples) < 2 || samples[0].Mock == nil {
-		permanentReject = true
-		return nil, false, false, false, nil
-	}
-	ref := samples[0].Mock
-	var sampleEstSum int64
-	for _, s := range samples {
-		sampleEstSum += estimateDecodedMockBytes(s.Mock)
-	}
-	avgSampleEst := sampleEstSum / int64(len(samples))
-	if avgSampleEst > 0 && avgSampleEst*int64(len(eligible)) > maxWayBEqualGiantResidentBytes {
-		permanentReject = true
-		return nil, false, false, false, nil
-	}
-	for _, s := range samples[1:] {
-		if !sameEqualCohortRequest(ref, s.Mock) {
+	if ref == nil {
+		// Fallback 4-sample check if sparse test-owned entries prevented 2
+		// pool-eligible hits in the quick probe positions above.
+		fbSamples := []uint32{
+			eligible[0],
+			eligible[1],
+			eligible[len(eligible)/2],
+			eligible[len(eligible)-1],
+		}
+		slices.Sort(fbSamples)
+		fbSamples = slices.Compact(fbSamples)
+		samples, err := w.store.LoadGlobalIdxsWithIdx(fbSamples)
+		if err != nil {
+			markGiantOnErr = true
+			return nil, false, false, false, err
+		}
+		if len(samples) < 2 || samples[0].Mock == nil {
 			permanentReject = true
 			return nil, false, false, false, nil
 		}
+		ref = samples[0].Mock
+		var sampleEstSum int64
+		for _, s := range samples {
+			sampleEstSum += estimateDecodedMockBytes(s.Mock)
+		}
+		avgSampleEst = sampleEstSum / int64(len(samples))
+		for _, s := range samples[1:] {
+			if !sameEqualCohortRequest(ref, s.Mock) {
+				permanentReject = true
+				return nil, false, false, false, nil
+			}
+		}
+	}
+	if avgSampleEst > 0 && avgSampleEst*int64(len(eligible)) > maxWayBEqualGiantResidentBytes {
+		permanentReject = true
+		return nil, false, false, false, nil
 	}
 
 	// Filter out indexes already resident before bulk decode, while keeping
