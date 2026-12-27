@@ -64,6 +64,7 @@ func TestDecideOutsideChangedCall_RealMockManagerCrossPathAndRestage(t *testing.
 		ShapeKey: "redis:POST:/jobs",
 		Diffs:    []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindUUID}},
 		MockOf:   func(m *models.Mock) *models.Mock { return m },
+		Fits:     func(*models.Mock) bool { return true },
 	}
 
 	// 1. Run test-0 and move into Pause 1 while boot-1 is still unused.
@@ -161,6 +162,7 @@ func TestDecideOutsideChangedCall_MockReplayWithoutWindowSchedule(t *testing.T) 
 		ShapeKey: "redis:POST:/mr",
 		Diffs:    []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictDifferent}},
 		MockOf:   func(m *models.Mock) *models.Mock { return m },
+		Fits:     func(*models.Mock) bool { return false },
 	}
 	cands := []*models.Mock{m1, m2}
 
@@ -246,6 +248,7 @@ func TestDecideOutsideChangedCall_AnnouncedNotOpenWindowAndNoFutureSteal(t *test
 		ShapeKey: "h2:POST:/items",
 		Diffs:    []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindUUID}},
 		MockOf:   func(m *models.Mock) *models.Mock { return m },
+		Fits:     func(*models.Mock) bool { return true },
 	}
 	reqTimeOnly := reqUUID
 	reqTimeOnly.Diffs = []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}}
@@ -370,6 +373,7 @@ func TestOutsideWriteGuard_NonExactCloseAnnounceOpenThreeMoments(t *testing.T) {
 		ShapeKey: "h2:POST:/nonexact",
 		Diffs:    []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindUUID}},
 		MockOf:   func(m *models.Mock) *models.Mock { return m },
+		Fits:     func(*models.Mock) bool { return true },
 	}
 
 	// Open test-0 in non-exact mode: Reached == RunOpen(0) == 1, window active -> Pause 0.
@@ -577,6 +581,7 @@ func TestOutsideWriteGuard_InOpenTest180CallsPauseN(t *testing.T) {
 					ShapeKey: "http:PUT:/open180/" + f.name,
 					Diffs:    []integrations.OutsideWriteDiff{f.diff},
 					MockOf:   func(m *models.Mock) *models.Mock { return m },
+					Fits:     func(*models.Mock) bool { return true },
 				}
 				cohort := cohorts[f.name]
 				p1Want := p1ByForm[f.name]
@@ -612,6 +617,7 @@ func TestOutsideWriteGuard_InOpenTest180CallsPauseN(t *testing.T) {
 				ShapeKey: "http:PUT:/open180/hb",
 				Diffs:    []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}},
 				MockOf:   func(m *models.Mock) *models.Mock { return m },
+				Fits:     func(*models.Mock) bool { return true },
 			}
 			if dec := integrations.DecideInOpenTestOutsideChangedCall(db, hbReq, []*models.Mock{hb1, hb2}); dec.Action != integrations.OutsidePauseAsToday || dec.AnswersHasData {
 				t.Fatalf("open-test heartbeat with rising ETag got %+v, want AsToday(AnswersHasData=false)", dec)
@@ -635,6 +641,7 @@ func TestOutsideWriteGuard_InOpenTest180CallsPauseN(t *testing.T) {
 				ShapeKey: "http:PUT:/open180/uuid-data",
 				Diffs:    []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindUUID}},
 				MockOf:   func(m *models.Mock) *models.Mock { return m },
+				Fits:     func(*models.Mock) bool { return true },
 			}
 			if dec := integrations.DecideInOpenTestOutsideChangedCall(db, uuidDataReq, cohorts["time_only"]); dec.Action != integrations.OutsidePauseRefuse || dec.Reason != integrations.OutsidePauseRefuseInOpenTestDisallowed {
 				t.Fatalf("open-test data-bearing new UUID got %+v, want Refuse(InOpenTestDisallowed)", dec)
