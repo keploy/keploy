@@ -990,6 +990,7 @@ func TestHTTPOutsidePause_TwoSetsSameMockNamesResetOnRestage(t *testing.T) {
 	makeSet := func(tag string, idBase int) ([]*models.Mock, []*models.Mock) {
 		t1 := makeOutsidePauseTestMock("t1", "/t/1", fmt.Sprintf(`{"set":%q}`, tag), base.Add(11*time.Second))
 		pool := []*models.Mock{
+			makeOutsidePauseHTTPMock("boot-1", "/setboot", fmt.Sprintf(`{"id":%q}`, uuidFor(idBase, 0)), fmt.Sprintf(`{"set":%q,"boot":1}`, tag), base.Add(2*time.Second)),
 			makeOutsidePauseHTTPMock("mock-1", "/setwrite", fmt.Sprintf(`{"id":%q}`, uuidFor(idBase, 1)), fmt.Sprintf(`{"set":%q,"n":1}`, tag), base.Add(18*time.Second)),
 			makeOutsidePauseHTTPMock("mock-2", "/setwrite", fmt.Sprintf(`{"id":%q}`, uuidFor(idBase, 2)), fmt.Sprintf(`{"set":%q,"n":2}`, tag), base.Add(19*time.Second)),
 			makeOutsidePauseHTTPMock("mock-3", "/setwrite", fmt.Sprintf(`{"id":%q}`, uuidFor(idBase, 3)), fmt.Sprintf(`{"set":%q,"n":3}`, tag), base.Add(20*time.Second)),
@@ -997,49 +998,145 @@ func TestHTTPOutsidePause_TwoSetsSameMockNamesResetOnRestage(t *testing.T) {
 		return []*models.Mock{t1}, pool
 	}
 
-	// Stage Set 1 and exhaust mock-1..mock-3 in Pause 1; 4th call must refuse.
+	// Stage 3 consecutive sets on the SAME MockManager with the EXACT SAME
+	// mock names (boot-1, mock-1, mock-2, mock-3), reserving in Pause 0 AND
+	// Pause 1 of every set so one-shot WhenRestaged bugs across Set 1 -> Set 2
+	// -> Set 3 are caught deterministically.
 	set1Test, set1Pool := makeSet("s1", 10)
-	mm, poolNames1 := setupOutsidePauseStore(t, windows, set1Test, set1Pool)
+	mm, _ := setupOutsidePauseStore(t, windows, set1Test, set1Pool)
 	parser := httpint.New(zap.NewNop())
+	allNames := []string{"boot-1", "mock-1", "mock-2", "mock-3"}
 
-	mm.ServeExactPool(models.PoolKeyNone, poolNames1)
-	mm.ServeExactTest("test-1", set1Test)
-	mm.ServeExactPoolWithTrailing("p1", poolNames1, nil, nil)
+	runSet := func(setNum int, tag string, idBase int, restage bool) {
+		t.Helper()
+		tMocks, pMocks := set1Test, set1Pool
+		if restage {
+			tMocks, pMocks = makeSet(tag, idBase)
+			mm.ResetForReplaySession()
+			mm.ArmSetFence()
+			mm.SetMocksWithWindow(tMocks, pMocks, models.BaseTime, windows[len(windows)-1].End.Add(time.Hour))
+			mm.SeedRecordedWindows(windows)
+		}
+		mm.ServeExactPool(models.PoolKeyNone, allNames)
+		// Reserve boot-1 in Pause 0 (before test-1 restage fires).
+		stB, bodyB := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/setboot",
+			map[string]string{"Content-Type": "application/json"}, fmt.Sprintf(`{"id":%q}`, uuidFor(idBase+100, 0)))
+		wantB := fmt.Sprintf(`{"set":%q,"boot":1}`, tag)
+		if stB != http.StatusOK || bodyB != wantB {
+			t.Fatalf("set %d boot call got (%d, %q), want (200, %q)", setNum, stB, bodyB, wantB)
+		}
+		mm.ServeExactTest("test-1", tMocks)
+		mm.ServeExactPoolWithTrailing("p1", allNames, nil, nil)
 
-	for i := 1; i <= 3; i++ {
-		st, body := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/setwrite",
-			map[string]string{"Content-Type": "application/json"}, fmt.Sprintf(`{"id":%q}`, uuidFor(110, i)))
-		want := fmt.Sprintf(`{"set":"s1","n":%d}`, i)
-		if st != http.StatusOK || body != want {
-			t.Fatalf("set 1 call %d got (%d, %q), want (200, %q)", i, st, body, want)
+		for i := 1; i <= 3; i++ {
+			st, body := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/setwrite",
+				map[string]string{"Content-Type": "application/json"}, fmt.Sprintf(`{"id":%q}`, uuidFor(idBase+100, i)))
+			want := fmt.Sprintf(`{"set":%q,"n":%d}`, tag, i)
+			if st != http.StatusOK || body != want {
+				t.Fatalf("set %d call %d got (%d, %q), want (200, %q)", setNum, i, st, body, want)
+			}
+		}
+		if st4, b4 := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/setwrite",
+			map[string]string{"Content-Type": "application/json"}, fmt.Sprintf(`{"id":%q}`, uuidFor(idBase+100, 4))); st4 == http.StatusOK {
+			t.Fatalf("set %d 4th call unexpectedly answered %q, want refusal", setNum, b4)
 		}
 	}
-	if st4, b4 := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/setwrite",
-		map[string]string{"Content-Type": "application/json"}, fmt.Sprintf(`{"id":%q}`, uuidFor(110, 4))); st4 == http.StatusOK {
-		t.Fatalf("set 1 4th call unexpectedly answered %q, want refusal", b4)
-	}
 
-	// Restage Set 2 on the SAME MockManager with the EXACT SAME mock names
-	// (mock-1, mock-2, mock-3): every claimed/used map must be cleared on restage.
-	set2Test, set2Pool := makeSet("s2", 20)
-	mm.ResetForReplaySession()
-	mm.ArmSetFence()
-	mm.SetMocksWithWindow(set2Test, set2Pool, models.BaseTime, windows[len(windows)-1].End.Add(time.Hour))
-	mm.SeedRecordedWindows(windows)
-	mm.ServeExactPool(models.PoolKeyNone, []string{"mock-1", "mock-2", "mock-3"})
-	mm.ServeExactTest("test-1", set2Test)
-	mm.ServeExactPoolWithTrailing("p1", []string{"mock-1", "mock-2", "mock-3"}, nil, nil)
+	runSet(1, "s1", 10, false)
+	runSet(2, "s2", 20, true)
+	runSet(3, "s3", 30, true)
+}
 
-	for i := 1; i <= 3; i++ {
-		st, body := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/setwrite",
-			map[string]string{"Content-Type": "application/json"}, fmt.Sprintf(`{"id":%q}`, uuidFor(220, i)))
-		want := fmt.Sprintf(`{"set":"s2","n":%d}`, i)
-		if st != http.StatusOK || body != want {
-			t.Fatalf("set 2 call %d (same mock names after restage) got (%d, %q), want (200, %q)", i, st, body, want)
+func TestHTTPOutsidePause_MultiIdentityAndOpaqueLoginFallback(t *testing.T) {
+	t.Run("aws_sts_two_roles_swapped_at_startup", func(t *testing.T) {
+		base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+		windows := []models.TestWindow{
+			{TestCase: "test-1", Start: base.Add(20 * time.Second), End: base.Add(25 * time.Second)},
 		}
-	}
-	if st4, b4 := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/setwrite",
-		map[string]string{"Content-Type": "application/json"}, fmt.Sprintf(`{"id":%q}`, uuidFor(220, 4))); st4 == http.StatusOK {
-		t.Fatalf("set 2 4th call unexpectedly answered %q, want refusal", b4)
-	}
+		t1 := makeOutsidePauseTestMock("t1", "/t/1", `{"t":1}`, base.Add(21*time.Second))
+		makeSTS := func(name, roleArn, sess, creds string, at time.Time) *models.Mock {
+			body := fmt.Sprintf("Action=AssumeRole&Version=2011-06-15&RoleArn=%s&RoleSessionName=%s", roleArn, sess)
+			m := makeOutsidePauseHTTPMock(name, "/", body, fmt.Sprintf(`{"creds":%q}`, creds), at)
+			m.Spec.HTTPReq.Header["Content-Type"] = "application/x-www-form-urlencoded"
+			return m
+		}
+		pool := []*models.Mock{
+			makeSTS("sts-role-a", "arn:aws:iam::111111111111:role/role-a", "sess-20261227-100001", "creds-A", base.Add(1*time.Second)),
+			makeSTS("sts-role-b", "arn:aws:iam::111111111111:role/role-b", "sess-20261227-100002", "creds-B", base.Add(2*time.Second)),
+		}
+		mm, poolNames := setupOutsidePauseStore(t, windows, []*models.Mock{t1}, pool)
+		parser := httpint.New(zap.NewNop())
+		mm.ServeExactPool(models.PoolKeyNone, poolNames)
+
+		// Replay arrives in swapped order: Role B first, then Role A.
+		// Each role must receive its own credentials, never the other's.
+		bodyB := "Action=AssumeRole&Version=2011-06-15&RoleArn=arn:aws:iam::111111111111:role/role-b&RoleSessionName=sess-20261227-120002"
+		stB, respB := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/",
+			map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, bodyB)
+		if stB != http.StatusOK || respB != `{"creds":"creds-B"}` {
+			t.Fatalf("swapped Role B first got (%d, %q), want (200, {\"creds\":\"creds-B\"})", stB, respB)
+		}
+		bodyA := "Action=AssumeRole&Version=2011-06-15&RoleArn=arn:aws:iam::111111111111:role/role-a&RoleSessionName=sess-20261227-120001"
+		stA, respA := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/",
+			map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, bodyA)
+		if stA != http.StatusOK || respA != `{"creds":"creds-A"}` {
+			t.Fatalf("swapped Role A second got (%d, %q), want (200, {\"creds\":\"creds-A\"})", stA, respA)
+		}
+	})
+
+	t.Run("two_scope_opaque_client_secret_at_startup_not_refused", func(t *testing.T) {
+		base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+		windows := []models.TestWindow{
+			{TestCase: "test-1", Start: base.Add(20 * time.Second), End: base.Add(25 * time.Second)},
+		}
+		t1 := makeOutsidePauseTestMock("t1", "/t/1", `{"t":1}`, base.Add(21*time.Second))
+		makeOAuth := func(name, secret, scope, tok string, at time.Time) *models.Mock {
+			body := fmt.Sprintf("grant_type=client_credentials&client_id=app-1&client_secret=%s&scope=%s", secret, scope)
+			m := makeOutsidePauseHTTPMock(name, "/token", body, fmt.Sprintf(`{"access_token":%q}`, tok), at)
+			m.Spec.HTTPReq.Header["Content-Type"] = "application/x-www-form-urlencoded"
+			return m
+		}
+		pool := []*models.Mock{
+			makeOAuth("oauth-read", "rec-secret-alpha-1111", "orders.read", "tok-read", base.Add(1*time.Second)),
+			makeOAuth("oauth-write", "rec-secret-alpha-1111", "orders.write", "tok-write", base.Add(2*time.Second)),
+		}
+		mm, poolNames := setupOutsidePauseStore(t, windows, []*models.Mock{t1}, pool)
+		parser := httpint.New(zap.NewNop())
+		mm.ServeExactPool(models.PoolKeyNone, poolNames)
+
+		// Replay uses a rotated CI client_secret across both scopes (unmasked):
+		// neither scope may be hard-refused (v3.13.23 answers both).
+		stR, bR := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/token",
+			map[string]string{"Content-Type": "application/x-www-form-urlencoded"},
+			"grant_type=client_credentials&client_id=app-1&client_secret=ci-rotated-secret-9999&scope=orders.read")
+		if stR != http.StatusOK || bR != `{"access_token":"tok-read"}` {
+			t.Fatalf("opaque secret orders.read got (%d, %q), want (200, tok-read)", stR, bR)
+		}
+		stW, bW := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/token",
+			map[string]string{"Content-Type": "application/x-www-form-urlencoded"},
+			"grant_type=client_credentials&client_id=app-1&client_secret=ci-rotated-secret-9999&scope=orders.write")
+		if stW != http.StatusOK || bW != `{"access_token":"tok-write"}` {
+			t.Fatalf("opaque secret orders.write got (%d, %q), want (200, tok-write)", stW, bW)
+		}
+	})
+
+	t.Run("login_with_changed_otp_at_startup_not_refused", func(t *testing.T) {
+		base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+		windows := []models.TestWindow{
+			{TestCase: "test-1", Start: base.Add(20 * time.Second), End: base.Add(25 * time.Second)},
+		}
+		t1 := makeOutsidePauseTestMock("t1", "/t/1", `{"t":1}`, base.Add(21*time.Second))
+		pool := []*models.Mock{
+			makeOutsidePauseHTTPMock("login-otp-1", "/login", `{"username":"svc","otp":"111222"}`, `{"session":"s1"}`, base.Add(1*time.Second)),
+		}
+		mm, poolNames := setupOutsidePauseStore(t, windows, []*models.Mock{t1}, pool)
+		parser := httpint.New(zap.NewNop())
+		mm.ServeExactPool(models.PoolKeyNone, poolNames)
+
+		st, body := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/login",
+			map[string]string{"Content-Type": "application/json"}, `{"username":"svc","otp":"999888"}`)
+		if st != http.StatusOK || body != `{"session":"s1"}` {
+			t.Fatalf("/login with changed otp got (%d, %q), want (200, {\"session\":\"s1\"})", st, body)
+		}
+	})
 }

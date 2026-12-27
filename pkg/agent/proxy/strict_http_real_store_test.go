@@ -852,12 +852,18 @@ func TestStrictHTTP_RealMockManager_OutsidePoolRevisionCacheZeroRebuilds(t *test
 func TestStrictHTTP_RealMockManager_KeepingDoorNonCursorAndExpectContinue(t *testing.T) {
 	t0 := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
 
+	hbResp1 := `{"ok":true,"at":"2026-12-24T09:59:30Z"}`
+	hbResp2 := `{"ok":true,"at":"2026-12-24T09:59:40Z"}`
+	hbResp3 := `{"ok":true,"at":"2026-12-24T09:59:50Z"}`
 	cfg1 := makeRealStoreHTTPMock("cfg-hb-1", http.MethodPost, "hb.local", "/heartbeat",
-		map[string]string{"Content-Type": "application/json"}, `{"nonce":"aaaa-aaaa"}`, `{"ack":1}`, t0.Add(-30*time.Second))
+		map[string]string{"Content-Type": "application/json"}, `{"nonce":"aaaa-aaaa"}`, hbResp1, t0.Add(-30*time.Second))
+	cfg1.Spec.HTTPResp.Header["X-Request-Id"] = "hb-req-1"
 	cfg2 := makeRealStoreHTTPMock("cfg-hb-2", http.MethodPost, "hb.local", "/heartbeat",
-		map[string]string{"Content-Type": "application/json"}, `{"nonce":"bbbb-bbbb"}`, `{"ack":2}`, t0.Add(-20*time.Second))
+		map[string]string{"Content-Type": "application/json"}, `{"nonce":"bbbb-bbbb"}`, hbResp2, t0.Add(-20*time.Second))
+	cfg2.Spec.HTTPResp.Header["X-Request-Id"] = "hb-req-2"
 	cfg3 := makeRealStoreHTTPMock("cfg-hb-3", http.MethodPost, "hb.local", "/heartbeat",
-		map[string]string{"Content-Type": "application/json"}, `{"nonce":"cccc-cccc"}`, `{"ack":3}`, t0.Add(-10*time.Second))
+		map[string]string{"Content-Type": "application/json"}, `{"nonce":"cccc-cccc"}`, hbResp3, t0.Add(-10*time.Second))
+	cfg3.Spec.HTTPResp.Header["X-Request-Id"] = "hb-req-3"
 	for _, m := range []*models.Mock{cfg1, cfg2, cfg3} {
 		m.Spec.Metadata["type"] = "mocks"
 		m.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
@@ -870,9 +876,9 @@ func TestStrictHTTP_RealMockManager_KeepingDoorNonCursorAndExpectContinue(t *tes
 	defer mm.Close()
 	mm.SetMocksWithWindow([]*models.Mock{t1}, []*models.Mock{cfg1, cfg2, cfg3}, t0, t0.Add(20*time.Second))
 	mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "tc-hb", Start: t0, End: t0.Add(20 * time.Second)}})
-	// At app start, cfg-hb-1..3 are stateful data-plane heartbeats outside the
-	// single-use pool list so MarkMockAsUsed takes consumeOutsideKeeping
-	// (recording st.between without spending them).
+	// At app start, cfg-hb-1..3 are data-free heartbeats (answers differ only
+	// in server timestamp and X-Request-Id receipt header) outside the
+	// single-use pool list so MarkMockAsUsed takes consumeOutsideKeeping.
 	mm.ServeExactPool(models.PoolKeyNone, nil)
 
 	parser := httpint.New(zap.NewNop())
@@ -886,12 +892,12 @@ func TestStrictHTTP_RealMockManager_KeepingDoorNonCursorAndExpectContinue(t *tes
 		liveBody := `{"nonce":"` + nonce + `"}`
 		st, body := sendRealStoreHTTPWithOpts(t, parser, mm, nonStatefulOpts, http.MethodPost, "hb.local", "/heartbeat",
 			map[string]string{"Content-Type": "application/json"}, liveBody)
-		want := `{"ack":3}`
+		want := hbResp3
 		switch i {
 		case 0:
-			want = `{"ack":1}`
+			want = hbResp1
 		case 1:
-			want = `{"ack":2}`
+			want = hbResp2
 		}
 		if st != http.StatusOK || body != want {
 			t.Fatalf("startup heartbeat %d got (%d, %q), want (200, %s)", i+1, st, body, want)
@@ -899,7 +905,7 @@ func TestStrictHTTP_RealMockManager_KeepingDoorNonCursorAndExpectContinue(t *tes
 	}
 
 	// Return to between-test gap: store hands cfg-hb-3,2,1 newest-first; gap
-	// polls must repeat ack:3, ack:3, ack:3, ack:3 even with DisableStatefulMocks.
+	// polls must repeat hbResp3 even with DisableStatefulMocks.
 	mm.ServeExactTest("tc-hb", []*models.Mock{t1})
 	mm.ServeExactPool(models.PoolKeyNone, []string{"cfg-hb-1", "cfg-hb-2", "cfg-hb-3"})
 	gapNonces := []string{"iiii-iiii", "jjjj-jjjj", "kkkk-kkkk", "llll-llll"}
@@ -907,8 +913,8 @@ func TestStrictHTTP_RealMockManager_KeepingDoorNonCursorAndExpectContinue(t *tes
 		liveBody := `{"nonce":"` + nonce + `"}`
 		st, body := sendRealStoreHTTPWithOpts(t, parser, mm, nonStatefulOpts, http.MethodPost, "hb.local", "/heartbeat",
 			map[string]string{"Content-Type": "application/json"}, liveBody)
-		if st != http.StatusOK || body != `{"ack":3}` {
-			t.Fatalf("gap heartbeat %d got (%d, %q), want (200, {\"ack\":3})", i+1, st, body)
+		if st != http.StatusOK || body != hbResp3 {
+			t.Fatalf("gap heartbeat %d got (%d, %q), want (200, %s)", i+1, st, body, hbResp3)
 		}
 	}
 

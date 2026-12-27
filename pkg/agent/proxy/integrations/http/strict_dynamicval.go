@@ -3405,9 +3405,11 @@ func (h *HTTP) strictDynamicValServeModeCore(
 				if pAct == integrations.OutsidePauseServe && pPicked != nil {
 					sv, claimed, cErr := h.claim(ctx, pPicked, mockDb, nil, nil)
 					if cErr != nil {
+						outsidePauseClaimsFor(mockDb).unreserve(pPicked.Name)
 						return nil, nil, false, cErr
 					}
 					if !claimed {
+						outsidePauseClaimsFor(mockDb).unreserve(pPicked.Name)
 						return nil, nil, true, nil
 					}
 					if servedTracker != nil {
@@ -3637,6 +3639,13 @@ func (h *HTTP) strictDynamicValServeModeCore(
 			if pAct == integrations.OutsidePauseServe && pPicked != nil {
 				picked = pPicked
 				outsidePausePicked = true
+				pName := pPicked.Name
+				pClaims := outsidePauseClaimsFor(mockDb)
+				defer func() {
+					if served == nil {
+						pClaims.unreserve(pName)
+					}
+				}()
 			}
 		}
 	}

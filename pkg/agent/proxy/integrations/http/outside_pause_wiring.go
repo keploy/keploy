@@ -31,9 +31,12 @@ type httpOutsidePauseClaimSlot struct{}
 // httpOutsidePauseClaims atomically reserves a keeping-door outside-of-test
 // recording across concurrent replay goroutines so two simultaneous calls
 // never receive the same recording before MarkMockAsUsed settles.
-// Stored on the store root via ParserKeep and cleared on restage/Close.
+// Stored on the store root via ParserKeep; re-arms one-shot WhenRestaged
+// outside c.mu after every restage so reused mock names across sets never stick.
 type httpOutsidePauseClaims struct {
 	mu       sync.Mutex
+	root     integrations.MockMemDb
+	armed    bool
 	reserved map[string]struct{}
 }
 
@@ -64,13 +67,7 @@ func outsidePauseClaimsFor(db integrations.MockMemDb) *httpOutsidePauseClaims {
 		root = next
 	}
 	raw, ok := integrations.Keep(root, httpOutsidePauseClaimSlot{}, func() any {
-		c := &httpOutsidePauseClaims{}
-		integrations.WhenRestaged(root, httpOutsidePauseClaimSlot{}, func() {
-			c.mu.Lock()
-			c.reserved = nil
-			c.mu.Unlock()
-		})
-		return c
+		return &httpOutsidePauseClaims{root: root}
 	})
 	if !ok {
 		return nil
@@ -94,15 +91,38 @@ func (c *httpOutsidePauseClaims) tryReserve(name string) bool {
 		return true
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.reserved == nil {
 		c.reserved = make(map[string]struct{}, 16)
 	}
 	if _, exists := c.reserved[name]; exists {
+		c.mu.Unlock()
 		return false
 	}
 	c.reserved[name] = struct{}{}
+	needArm := !c.armed && c.root != nil
+	if needArm {
+		c.armed = true
+	}
+	root := c.root
+	c.mu.Unlock()
+	if needArm {
+		integrations.WhenRestaged(root, httpOutsidePauseClaimSlot{}, func() {
+			c.mu.Lock()
+			c.reserved = nil
+			c.armed = false
+			c.mu.Unlock()
+		})
+	}
 	return true
+}
+
+func (c *httpOutsidePauseClaims) unreserve(name string) {
+	if c == nil || name == "" {
+		return
+	}
+	c.mu.Lock()
+	delete(c.reserved, name)
+	c.mu.Unlock()
 }
 
 // httpOutsideWriteShapeKey returns a value-free shape key for an outside-of-test
@@ -416,7 +436,7 @@ func (h *HTTP) httpOutsideWriteDiffsForMock(
 	}
 	cheapCand, ok := evalCandidateDynamicDiffs(ctx, input, livePath, liveRawQuery, liveQuery, m, n, maskedDiffs, cheapOpts, dynamicBindingSnapshot{})
 	if !ok || cheapCand.hasClockMismatch {
-		if !inGap && !hasMarks && soleOutsideCandidateForSingleValue(mockDb, m, !mockMatchesExactPathAndQuery(input, m)) &&
+		if !inGap && !hasMarks && len(cands) == 1 && soleOutsideCandidateForSingleValue(mockDb, m, !mockMatchesExactPathAndQuery(input, m)) &&
 			integrations.IsOutsideEveryTestRecording(mockDb, m) &&
 			integrations.AllowSingleRecordedOutsideValue(mockDb, m) {
 			return []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictUnclear}}, len(maskedDiffs), true
@@ -449,7 +469,7 @@ func (h *HTTP) httpOutsideWriteDiffsForMock(
 		if isHTTPDataFreeWrite(input, m) {
 			return []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictUnclear}}, len(maskedDiffs), true
 		}
-		if !inGap && soleOutsideCandidateForSingleValue(mockDb, m, !mockMatchesExactPathAndQuery(input, m)) &&
+		if !inGap && len(cands) == 1 && soleOutsideCandidateForSingleValue(mockDb, m, !mockMatchesExactPathAndQuery(input, m)) &&
 			integrations.IsOutsideEveryTestRecording(mockDb, m) &&
 			integrations.AllowSingleRecordedOutsideValue(mockDb, m) {
 			return []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictUnclear}}, len(maskedDiffs), true
@@ -510,6 +530,176 @@ func pickHTTPEarliestUnusedInPresentPause(
 	return nil
 }
 
+// selectOutsideLoginForPause narrows outside-of-test login/token candidates by
+// host, person identity, workload SA, and EvalLoginTokenRenewal before picking
+// the earliest unused recording of the present pause (start-up is pause 0).
+//
+// It returns hardRefuse=true ONLY when:
+//   - a pause window schedule exists and the present pause (e.g. pause 0) has
+//     zero recordings while later pauses exist (never steal a later pause), or
+//   - a different readable non-workload identity (e.g. JWT sub / person) is
+//     proven across every host-matching candidate.
+//
+// When no candidate passes EvalLoginTokenRenewal without a proven different
+// identity (e.g. multi-scope opaque client_secret or /login with changed
+// timestamp/otp), it returns handled=false so the base v3.13.23 path answers.
+func (h *HTTP) selectOutsideLoginForPause(
+	ctx context.Context,
+	input *req,
+	live destination,
+	mockDb integrations.MockMemDb,
+	n strictNoise,
+	ordered []*models.Mock,
+	dryCheck bool,
+) (picked *models.Mock, hardRefuse bool, handled bool) {
+	if len(ordered) == 0 {
+		return nil, false, false
+	}
+
+	// 1. Pause-window check: start-up is pause 0; if pause 0 has zero
+	// recordings while only later pauses exist, hard-refuse (never steal).
+	curPause, sched, hasSched := integrations.CurrentPauseIndex(mockDb)
+	if hasSched {
+		anyUpToPresent := false
+		for _, m := range ordered {
+			if recPause, placed := integrations.RecordingPauseIndex(sched, m); !placed || recPause <= curPause {
+				anyUpToPresent = true
+				break
+			}
+		}
+		if !anyUpToPresent {
+			return nil, true, true
+		}
+	}
+
+	// 2. Same-host-first invariant: keep the best valid destination tier.
+	liveHostKnown := recordedSetHasDestination(mockDb, ordered, live)
+	bestHostTier := -1
+	hostCands := make([]*models.Mock, 0, len(ordered))
+	for _, m := range ordered {
+		ht := outsideWriteHostTier(live, m, liveHostKnown)
+		if ht < 0 {
+			continue
+		}
+		if bestHostTier < 0 || ht < bestHostTier {
+			bestHostTier = ht
+			hostCands = hostCands[:0]
+			hostCands = append(hostCands, m)
+		} else if ht == bestHostTier {
+			hostCands = append(hostCands, m)
+		}
+	}
+	if len(hostCands) == 0 {
+		return nil, false, false
+	}
+
+	// 3. Indistinguishable scrambled-mask sign-ins (where obfuscation replaced
+	// the body token with distinct unreadable text so recordings cannot tell
+	// users apart) keep the released earliest-recording behavior.
+	if h.isMaskedBodySignInIndistinguishable(input, hostCands) {
+		return nil, false, false
+	}
+
+	// 4. Narrow by person identity and workload service account first so
+	// multi-user and multi-SA startups never cross-serve credentials.
+	liveH := buildLiveHeaderLower(input.header)
+	livePerson := models.RequestPersonIdentity(liveH, string(input.body))
+	_, liveIsWorkload := extractLiveWorkloadToken(input)
+
+	cands := hostCands
+	if livePerson != "" {
+		var samePerson []*models.Mock
+		for _, m := range cands {
+			if h.cachedMockPerson(m) == livePerson {
+				samePerson = append(samePerson, m)
+			}
+		}
+		if len(samePerson) > 0 {
+			cands = samePerson
+		}
+	}
+	if len(cands) > 1 {
+		cands = narrowMocksByWorkloadSA(input, cands)
+	}
+
+	// 5. Filter by EvalLoginTokenRenewal using distinct unreadable login count
+	// (not raw recording count), keeping the minimum-diff identity tier (e.g.
+	// exact matching AWS RoleArn with differing RoleSessionName).
+	soleLogin := countDistinctUnreadableLoginsAtRoute(ordered, input) <= 1
+	type scoredLogin struct {
+		mock         *models.Mock
+		workloadRank int
+		diffCount    int
+	}
+	var allowed []scoredLogin
+	minWorkload := -1
+	minDiffs := -1
+	for _, m := range cands {
+		if m == nil || m.Spec.HTTPReq == nil {
+			continue
+		}
+		diffs := strictDiff(ctx, input, live, m, n)
+		if len(diffs) > 0 && !outsideWriteIsLoginOnlyRepeatWithCount(input, m, diffs, soleLogin) {
+			continue
+		}
+		wr := outsideWorkloadBodyClaimDiffs(input, m)
+		dc := len(diffs)
+		if minWorkload < 0 || wr < minWorkload || (wr == minWorkload && dc < minDiffs) {
+			minWorkload = wr
+			minDiffs = dc
+			allowed = allowed[:0]
+			allowed = append(allowed, scoredLogin{mock: m, workloadRank: wr, diffCount: dc})
+		} else if wr == minWorkload && dc == minDiffs {
+			allowed = append(allowed, scoredLogin{mock: m, workloadRank: wr, diffCount: dc})
+		}
+	}
+
+	if len(allowed) == 0 {
+		// Only hard-refuse when a different non-workload identity (e.g. a
+		// readable JWT sub/person) is proven across every host candidate AND
+		// either strict proven mode is active or we are in a between-test gap
+		// (preserving startup single-user CI account fallback in default mode).
+		if livePerson != "" && !liveIsWorkload && (provenswitch.On() || isOutsideCallInGap(mockDb)) {
+			allDiffReadablePerson := true
+			for _, m := range hostCands {
+				cp := h.cachedMockPerson(m)
+				if cp == "" || cp == livePerson {
+					allDiffReadablePerson = false
+					break
+				}
+			}
+			if allDiffReadablePerson {
+				return nil, true, true
+			}
+		}
+		return nil, false, false
+	}
+
+	bestMocks := make([]*models.Mock, len(allowed))
+	for i, s := range allowed {
+		bestMocks[i] = s.mock
+	}
+	if dryCheck {
+		// Refusal-only probe: check whether any eligible mock exists in
+		// <= curPause without consuming a claims reservation.
+		if hasSched {
+			for _, m := range bestMocks {
+				if recPause, placed := integrations.RecordingPauseIndex(sched, m); !placed || recPause <= curPause {
+					return nil, false, false
+				}
+			}
+			return nil, true, true
+		}
+		return nil, false, false
+	}
+
+	pickedLogin := h.pickHTTPLoginTokenOutsidePause(input, mockDb, bestMocks)
+	if pickedLogin != nil {
+		return pickedLogin, false, true
+	}
+	return nil, true, true
+}
+
 // resolveOutsideBeforeFuzzy enforces the unified outside-of-test ordering,
 // heartbeat, and login-token renewal rules BEFORE laxPasses falls through to
 // sameCall / performFuzzyMatch (http/fuzzy.go:330).
@@ -517,7 +707,8 @@ func pickHTTPEarliestUnusedInPresentPause(
 // Between tests, text likeness (Levenshtein / Jaccard) must NEVER pick a used
 // recording and must NEVER jump recorded order:
 //  1. Exact equal-in-everything first (preferring earliest unused of present pause).
-//  2. Login/token calls bypass DecideOutsideChangedCall: earliest unused of
+//  2. Login/token calls bypass DecideOutsideChangedCall: narrow by host, person,
+//     workload SA, and EvalLoginTokenRenewal, then earliest unused of
 //     present pause in recorded order, then the last token again with one notice.
 //  3. All other calls with diffs delegate to DecideOutsideChangedCall (with
 //     AnswerBytes=nil so the shared comparator ignores receipt headers such as
@@ -534,6 +725,7 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 	outsidePool *outsidePoolEntry,
 	idVaried bool,
 	alreadyDecided bool,
+	dryCheck bool,
 ) (picked *models.Mock, hardRefuse bool, handled bool) {
 	if len(shortListed) == 0 || !hasOutsideGuardPhaseInfo(mockDb) {
 		return nil, false, false
@@ -600,6 +792,9 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 		}
 	}
 	if len(exactAll) > 0 {
+		if dryCheck {
+			return nil, false, false
+		}
 		if u := pickHTTPEarliestUnusedInPresentPause(mockDb, servedTracker, oneLoginTr, claims, exactAll); u != nil {
 			return u, false, true
 		}
@@ -615,21 +810,15 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 
 	// Step 2: Login / token routes NEVER go through DecideOutsideChangedCall.
 	if h.isOutsideLoginTokenRouteOrBody(input, ordered) {
-		soleLogin := len(ordered) == 1
-		var loginCands []*models.Mock
-		for _, m := range ordered {
-			if h.outsideLoginTokenCandidateAllowed(ctx, input, live, m, n, soleLogin) {
-				loginCands = append(loginCands, m)
-			}
+		return h.selectOutsideLoginForPause(ctx, input, live, mockDb, n, ordered, dryCheck)
+	}
+
+	// Read-only calls without a recorded pause schedule (startup-only setups
+	// with no TestWindows) stay on the released path.
+	if isReadOnlyHTTPInput(input) {
+		if _, _, hasSched := integrations.CurrentPauseIndex(mockDb); !hasSched {
+			return nil, false, false
 		}
-		if len(loginCands) == 0 {
-			return nil, true, true
-		}
-		pickedLogin := h.pickHTTPLoginTokenOutsidePause(input, mockDb, loginCands)
-		if pickedLogin != nil {
-			return pickedLogin, false, true
-		}
-		return nil, true, true
 	}
 
 	// Step 3: Classify request differences across the full cohort and delegate
@@ -678,6 +867,9 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 		dec := integrations.DecideOutsideChangedCall(mockDb, req, ordered)
 		switch dec.Action {
 		case integrations.OutsidePauseServe:
+			if dryCheck {
+				return nil, false, false
+			}
 			if !claims.tryReserve(dec.Mock.Name) {
 				continue
 			}
@@ -690,9 +882,6 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 			// take earliest unused of present pause in recorded order first,
 			// never stealing a later pause; once exhausted, repeat the last
 			// eligible recording as today.
-			if u := pickHTTPEarliestUnusedInPresentPause(mockDb, servedTracker, oneLoginTr, claims, ordered); u != nil {
-				return u, false, true
-			}
 			curPause, sched, hasSched := integrations.CurrentPauseIndex(mockDb)
 			var eligible []*models.Mock
 			for _, m := range ordered {
@@ -706,6 +895,12 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 			if len(eligible) == 0 {
 				return nil, true, true
 			}
+			if dryCheck {
+				return nil, false, false
+			}
+			if u := pickHTTPEarliestUnusedInPresentPause(mockDb, servedTracker, oneLoginTr, claims, eligible); u != nil {
+				return u, false, true
+			}
 			for _, m := range eligible {
 				if !httpIsOutsideWriteMockUsed(mockDb, servedTracker, oneLoginTr, claims, m) {
 					if claims == nil || claims.tryReserve(m.Name) {
@@ -717,24 +912,36 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 		case integrations.OutsidePauseFallbackReleased:
 			if len(ordered) == 1 {
 				m := ordered[0]
-				if inGap {
+				if inGap && isNarrowOutsideHTTPWrite(input) {
 					if curPause, sched, hasSched := integrations.CurrentPauseIndex(mockDb); hasSched {
 						if recPause, placed := integrations.RecordingPauseIndex(sched, m); placed && recPause != curPause && !isHTTPDataFreeWrite(input, m) {
 							return nil, true, true
 						}
 					}
 					if !isHTTPDataFreeWrite(input, m) {
-						if httpIsOutsideWriteMockUsed(mockDb, servedTracker, oneLoginTr, claims, m) || !claims.tryReserve(m.Name) {
+						if httpIsOutsideWriteMockUsed(mockDb, servedTracker, oneLoginTr, claims, m) {
+							return nil, true, true
+						}
+						if dryCheck {
+							return nil, false, false
+						}
+						if !claims.tryReserve(m.Name) {
 							return nil, true, true
 						}
 						return m, false, true
 					}
-				} else if !httpIsOutsideWriteMockUsed(mockDb, servedTracker, oneLoginTr, claims, m) {
+				} else if !dryCheck && !httpIsOutsideWriteMockUsed(mockDb, servedTracker, oneLoginTr, claims, m) {
 					if claims.tryReserve(m.Name) {
 						return m, false, true
 					}
 				}
+				if dryCheck {
+					return nil, false, false
+				}
 				return m, false, true
+			}
+			if dryCheck {
+				return nil, false, false
 			}
 			if u := pickHTTPEarliestUnusedInPresentPause(mockDb, servedTracker, oneLoginTr, claims, ordered); u != nil {
 				return u, false, true
@@ -866,7 +1073,11 @@ func (h *HTTP) filterOutsideChangedWriteCandidatesWithPause(
 		}
 	}
 	if len(structEligible) > 0 && h.isOutsideLoginTokenRouteOrBody(input, structEligible) {
-		if picked := h.pickHTTPLoginTokenOutsidePause(input, mockDb, structEligible); picked != nil {
+		picked, hardRefuse, handled := h.selectOutsideLoginForPause(ctx, input, live, mockDb, n, sortMocksRecordedOrder(structEligible), false)
+		if handled {
+			if hardRefuse || picked == nil {
+				return nil, true
+			}
 			return []*models.Mock{picked}, false
 		}
 		return h.filterOutsideChangedWriteCandidates(ctx, input, live, mockDb, n, cands), false
@@ -1005,8 +1216,9 @@ func (h *HTTP) filterOutsideChangedWriteCandidatesWithPause(
 		}
 	}
 	if len(combinedDiffs) == 0 {
-		// Equal / non-entity-only request: let existing path handle it.
-		return h.filterOutsideChangedWriteCandidates(ctx, input, live, mockDb, n, cands), false
+		// Equal / non-entity-only request: stay strictly within the winning
+		// shapeCands tier (never fall back to unrelated operations in cands).
+		return h.filterOutsideChangedWriteCandidates(ctx, input, live, mockDb, n, shapeCands), false
 	}
 
 	req := integrations.OutsideChangedCallRequest[*models.Mock]{
@@ -1064,13 +1276,13 @@ func (h *HTTP) filterOutsideChangedWriteCandidatesWithPause(
 					}
 				}
 			}
-			return h.filterOutsideChangedWriteCandidates(ctx, input, live, mockDb, n, cands), false
+			return h.filterOutsideChangedWriteCandidates(ctx, input, live, mockDb, n, shapeCands), false
 
 		default: // OutsidePauseAsToday (data-free heartbeat / plain ack)
 			if u := pickHTTPEarliestUnusedInPresentPause(mockDb, servedTracker, oneLoginTr, claims, shapeCands); u != nil {
 				return []*models.Mock{u}, false
 			}
-			if unused := h.filterOutsideChangedWriteCandidates(ctx, input, live, mockDb, n, cands); len(unused) > 0 {
+			if unused := h.filterOutsideChangedWriteCandidates(ctx, input, live, mockDb, n, shapeCands); len(unused) > 0 {
 				return unused, false
 			}
 			return []*models.Mock{shapeCands[len(shapeCands)-1]}, false
@@ -1224,22 +1436,34 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 			return integrations.OutsidePauseAsToday, nil, false
 		}
 	}
+	// Row 118: if an exact recording for this call exists elsewhere in the
+	// full recorded set (e.g. an ended test's mock), never serve an unrelated
+	// outside recording in its place.
+	if exactInSet, _ := findExactHTTPMatchInRecordedSet(mockDb, input, live); exactInSet {
+		return integrations.OutsidePauseRefuse, nil, true
+	}
 
 	if h.isOutsideLoginTokenRouteOrBody(input, routeCands) {
-		soleLogin := len(routeCands) == 1
-		var loginCands []*models.Mock
-		for _, m := range routeCands {
-			if h.outsideLoginTokenCandidateAllowed(ctx, input, live, m, n, soleLogin) {
-				loginCands = append(loginCands, m)
+		pickedLogin, hardRefuse, handled := h.selectOutsideLoginForPause(ctx, input, live, mockDb, n, sortMocksRecordedOrder(routeCands), false)
+		if handled {
+			if hardRefuse || pickedLogin == nil {
+				return integrations.OutsidePauseRefuse, nil, true
 			}
-		}
-		if len(loginCands) == 0 {
-			return integrations.OutsidePauseRefuse, nil, true
-		}
-		if pickedLogin := h.pickHTTPLoginTokenOutsidePause(input, mockDb, loginCands); pickedLogin != nil {
 			return integrations.OutsidePauseServe, pickedLogin, true
 		}
-		return integrations.OutsidePauseRefuse, nil, true
+		return integrations.OutsidePauseAsToday, nil, false
+	}
+
+	// Read-only calls without a recorded pause schedule stay on the released
+	// strict path; and if strict dynamicval already rejected a non-write call
+	// (len(fits) == 0, e.g. wrong non-date query value), never resurrect it.
+	if isReadOnlyHTTPInput(input) {
+		if _, _, hasSched := integrations.CurrentPauseIndex(mockDb); !hasSched {
+			return integrations.OutsidePauseAsToday, nil, false
+		}
+	}
+	if !isNarrowOutsideHTTPWrite(input) && len(fits) == 0 {
+		return integrations.OutsidePauseAsToday, nil, false
 	}
 
 	servedTracker := servedInReplayFor(mockDb)
@@ -1298,7 +1522,7 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 		case integrations.OutsidePauseFallbackReleased:
 			if len(shapeCands) == 1 {
 				m := shapeCands[0]
-				if inGap {
+				if inGap && isNarrowOutsideHTTPWrite(input) {
 					if curPause, sched, hasSched := integrations.CurrentPauseIndex(mockDb); hasSched {
 						if recPause, placed := integrations.RecordingPauseIndex(sched, m); placed && recPause != curPause && !isHTTPDataFreeWrite(input, m) {
 							return integrations.OutsidePauseRefuse, nil, true
@@ -1314,6 +1538,12 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 			}
 			return integrations.OutsidePauseFallbackReleased, nil, false
 		default: // OutsidePauseAsToday (data-free heartbeat / plain ack)
+			// Never override a strict dynamicval miss (len(fits) == 0, e.g. an
+			// unlearned plain-word body diff in retry/kept-learning tests) by
+			// turning OutsidePauseAsToday into OutsidePauseServe.
+			if len(fits) == 0 {
+				return integrations.OutsidePauseAsToday, nil, false
+			}
 			orderedShape := sortMocksRecordedOrder(shapeCands)
 			if u := pickHTTPEarliestUnusedInPresentPause(mockDb, servedTracker, oneLoginTr, claims, orderedShape); u != nil {
 				return integrations.OutsidePauseServe, u, true
@@ -1367,76 +1597,105 @@ func (h *HTTP) matchGiantOutsidePause(
 	var fullOpts dynamicval.Options
 	var fullOptsReady bool
 	isJSONBody := len(input.body) > 0 && pkg.IsJSON(input.body)
+	liveH := buildLiveHeaderLower(input.header)
+	livePerson := models.RequestPersonIdentity(liveH, string(input.body))
+	unmaskedN := unmaskedStrictNoise(n)
 
-	var (
-		col       *integrations.OutsidePauseCollector[*models.Mock]
-		streamErr error
-	)
-	if sErr := mergeHTTPGiantChunks(mockDb, perTestMocks, streamKeys, 2048, func(raw []*models.Mock) bool {
-		ch := filterChunk(raw)
-		if len(ch) == 0 {
-			return true
-		}
-		sm, mErr := h.SchemaMatch(ctx, input, ch, headerNoise, urlNoise, dynID)
-		if mErr != nil {
-			streamErr = mErr
-			return false
-		}
-		if len(sm) == 0 {
-			return true
-		}
-		for _, m := range sm {
-			if m == nil || m.Spec.HTTPReq == nil {
-				continue
+	for attempt := 0; attempt < 4; attempt++ {
+		var (
+			col       *integrations.OutsidePauseCollector[*models.Mock]
+			streamErr error
+		)
+		if sErr := mergeHTTPGiantChunks(mockDb, perTestMocks, streamKeys, 2048, func(raw []*models.Mock) bool {
+			ch := filterChunk(raw)
+			if len(ch) == 0 {
+				return true
 			}
-			if !outsideMockBelongsToNoTest(m, owner, pools, windows) {
-				continue
+			sm, mErr := h.SchemaMatch(ctx, input, ch, headerNoise, urlNoise, dynID)
+			if mErr != nil {
+				streamErr = mErr
+				return false
 			}
-			if outsideWriteHostTier(live, m, false) < 0 {
-				continue
+			if len(sm) == 0 {
+				return true
 			}
-			if isJSONBody {
-				if bm, bErr := h.PerformBodyMatch(ctx, []*models.Mock{m}, input.body); bErr != nil || len(bm) == 0 {
+			for _, m := range sm {
+				if m == nil || m.Spec.HTTPReq == nil {
 					continue
 				}
+				if !outsideMockBelongsToNoTest(m, owner, pools, windows) {
+					continue
+				}
+				if outsideWriteHostTier(live, m, false) < 0 {
+					continue
+				}
+				if !outsideWriteTenantHeadersMatch(input, m, n) {
+					continue
+				}
+				if lr, _ := outsideWriteLoginRank(input, m, n); lr >= 2 {
+					continue
+				}
+				if livePerson != "" {
+					if cp := h.cachedMockPerson(m); cp != "" && cp != livePerson {
+						continue
+					}
+				}
+				if isJSONBody {
+					if bm, bErr := h.PerformBodyMatch(ctx, []*models.Mock{m}, input.body); bErr != nil || len(bm) == 0 {
+						continue
+					}
+				}
+				wDiffs, _, ok := h.httpOutsideWriteDiffsForMock(ctx, mockDb, input, live, m, n, sm, inGap, now, &fullOpts, &fullOptsReady)
+				if !ok {
+					continue
+				}
+				if len(wDiffs) == 0 {
+					// If unmasked diffs exist (e.g. ephemeral headers like
+					// X-Request-Id on a data-carrying POST), classify as changed
+					// so DecideOutsideChangedCall still enforces pause/no-reuse.
+					if len(strictDiff(ctx, input, live, m, unmaskedN)) == 0 {
+						continue
+					}
+					wDiffs = []integrations.OutsideWriteDiff{{
+						Verdict: dynamicval.VerdictAppMinted,
+						Kind:    dynamicval.KindTimestamp,
+					}}
+				}
+				if col == nil {
+					col = integrations.NewOutsidePauseCollector(mockDb, integrations.OutsideChangedCallRequest[*models.Mock]{
+						ShapeKey: httpOutsideWriteShapeKey(input, live, dynID),
+						Diffs:    wDiffs,
+						MockOf:   func(x *models.Mock) *models.Mock { return x },
+						IsUsed: func(x *models.Mock) bool {
+							return httpIsOutsideWriteMockUsed(mockDb, servedTracker, oneLoginTr, claims, x)
+						},
+					})
+				}
+				col.Add(m)
 			}
-			wDiffs, _, ok := h.httpOutsideWriteDiffsForMock(ctx, mockDb, input, live, m, n, sm, inGap, now, &fullOpts, &fullOptsReady)
-			if !ok || len(wDiffs) == 0 {
+			return true
+		}); sErr != nil {
+			return integrations.OutsidePauseAsToday, nil, sErr
+		}
+		if streamErr != nil {
+			return integrations.OutsidePauseAsToday, nil, streamErr
+		}
+		if col == nil {
+			return integrations.OutsidePauseAsToday, nil, nil
+		}
+		dec := col.Decide()
+		switch dec.Action {
+		case integrations.OutsidePauseServe:
+			if !claims.tryReserve(dec.Mock.Name) {
 				continue
 			}
-			if col == nil {
-				col = integrations.NewOutsidePauseCollector(mockDb, integrations.OutsideChangedCallRequest[*models.Mock]{
-					ShapeKey: httpOutsideWriteShapeKey(input, live, dynID),
-					Diffs:    wDiffs,
-					MockOf:   func(x *models.Mock) *models.Mock { return x },
-					IsUsed: func(x *models.Mock) bool {
-						return httpIsOutsideWriteMockUsed(mockDb, servedTracker, oneLoginTr, claims, x)
-					},
-				})
-			}
-			col.Add(m)
-		}
-		return true
-	}); sErr != nil {
-		return integrations.OutsidePauseAsToday, nil, sErr
-	}
-	if streamErr != nil {
-		return integrations.OutsidePauseAsToday, nil, streamErr
-	}
-	if col == nil {
-		return integrations.OutsidePauseAsToday, nil, nil
-	}
-	dec := col.Decide()
-	switch dec.Action {
-	case integrations.OutsidePauseServe:
-		if !claims.tryReserve(dec.Mock.Name) {
+			return integrations.OutsidePauseServe, dec.Mock, nil
+		case integrations.OutsidePauseRefuse:
+			httpOutsidePauseLogRefusal(h.Logger, input, dec)
 			return integrations.OutsidePauseRefuse, nil, nil
+		default:
+			return dec.Action, nil, nil
 		}
-		return integrations.OutsidePauseServe, dec.Mock, nil
-	case integrations.OutsidePauseRefuse:
-		httpOutsidePauseLogRefusal(h.Logger, input, dec)
-		return integrations.OutsidePauseRefuse, nil, nil
-	default:
-		return dec.Action, nil, nil
 	}
+	return integrations.OutsidePauseRefuse, nil, nil
 }
