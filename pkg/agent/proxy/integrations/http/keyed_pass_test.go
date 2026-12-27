@@ -553,3 +553,82 @@ func TestAKeyedLaxPass2OwnsItsPerTestMockWithoutTestOwner(t *testing.T) {
 		t.Fatalf("%d keyed reads and %d whole reads, want the keyed pass alone", db.keyedReads, db.wholeReads)
 	}
 }
+
+// TestKeyedLax_TimeAndRandomPathNamesAndIdKeyInvariant verifies that path
+// segments combining timestamps with random suffixes (such as multer filenames
+// and S3 receipt paths) are found through keyedLaxRead's pass 2 with zero
+// whole-pool reads, and that every path pair related by
+// pathMatchesModuloDynamicSegments shares one idKey.
+func TestKeyedLax_TimeAndRandomPathNamesAndIdKeyInvariant(t *testing.T) {
+	t.Setenv("KEPLOY_PROVEN", "")
+	const (
+		u1 = "3f7c8a14-9b2e-4d51-a803-6c4e19b72f01"
+		u2 = "6b1e9d42-3c8a-4f67-b295-4e8a1c7d3b01"
+	)
+
+	keyedCases := []struct {
+		name     string
+		recPath  string
+		livePath string
+	}{
+		{
+			name:     "s3_receipt_time_and_random",
+			recPath:  "/order-receipts/receipts/amit_1781794443438_47ona3/" + u1 + ".txt",
+			livePath: "/order-receipts/receipts/zara_1781999999999_q9zzz1/" + u2 + ".txt",
+		},
+		{
+			name:     "multer_avatar_ms_random9",
+			recPath:  "/bucket/avatar-1766750400000-482910233.png",
+			livePath: "/bucket/avatar-1766836800000-719203344.png",
+		},
+		{
+			name:     "ms_base36_jpg",
+			recPath:  "/bucket/1766750400000-k9x2p4.jpg",
+			livePath: "/bucket/1766836800000-m3z8q1.jpg",
+		},
+	}
+	for _, tc := range keyedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := recorded(tc.name, tc.recPath, jsonHeader, `{"upload":1}`)
+			m.Spec.HTTPReq.Method = models.Method("PUT")
+			db := keyedDB(m)
+			db.claims = 1
+			in := sent(tc.livePath, jsonHeader, `{"upload":1}`)
+			in.method = "PUT"
+			ok, served, diag, err := newHTTP().match(context.Background(), in, db, nil, nil, nil, true, false, false, true, false)
+			if err != nil || !ok || served == nil || served.Name != tc.name {
+				t.Fatalf("match(%s): ok=%v served=%v diag=%+v err=%v, want %s", tc.livePath, ok, served, diag, err, tc.name)
+			}
+			if db.keyedReads == 0 || db.wholeReads != 0 {
+				t.Fatalf("%s: %d keyed reads, %d whole reads; want keyed pass only", tc.name, db.keyedReads, db.wholeReads)
+			}
+		})
+	}
+
+	// Invariant: any two paths related by pathMatchesModuloDynamicSegments must
+	// share one idKey (so disk windowing and keyedLaxRead never drop a match).
+	pairs := [][2]string{
+		{"/idx_" + u1 + "/_doc", "/idx_" + u2 + "/_doc"},
+		{"/audit_2026-12-26/_doc", "/audit_2026-12-27/_doc"},
+		{"/events/2026-12-26", "/events/2026-12-27"},
+		{"/reports/logs_2026_12", "/reports/logs_2026_11"},
+		{"/incr/quota:" + u1 + ":2026-12-24", "/incr/quota:" + u2 + ":2026-12-25"},
+		{"/bucket/1766750400000-" + u1 + ".jpg", "/bucket/1766836800000-" + u2 + ".jpg"},
+		{"/items/" + u1 + "-1766750400000", "/items/" + u2 + "-1766836800000"},
+		{"/logs/" + u1 + "_2026-12-26", "/logs/" + u2 + "_2026-12-27"},
+		{"/exports/2026-12-26-" + u1 + ".json", "/exports/2026-12-27-" + u2 + ".json"},
+		{"/bucket/avatar-1766750400000-482910233.png", "/bucket/avatar-1766836800000-719203344.png"},
+		{"/bucket/1766750400000-k9x2p4.jpg", "/bucket/1766836800000-m3z8q1.jpg"},
+		{"/order-receipts/receipts/amit_1781794443438_47ona3/" + u1 + ".txt", "/order-receipts/receipts/zara_1781999999999_q9zzz1/" + u2 + ".txt"},
+		{"/s3/" + u1 + ".txt", "/s3/" + u2 + ".png"},
+	}
+	for _, p := range pairs {
+		if !pathMatchesModuloDynamicSegments(p[0], p[1]) {
+			t.Errorf("expected pathMatchesModuloDynamicSegments(%q, %q) == true", p[0], p[1])
+		}
+		k0, k1 := idKey("PUT", p[0]), idKey("PUT", p[1])
+		if k0 != k1 {
+			t.Errorf("idKey mismatch for matched pair (%q, %q): %q != %q", p[0], p[1], k0, k1)
+		}
+	}
+}

@@ -37,6 +37,7 @@ type outsidePoolEntry struct {
 	byPathOne     map[string]map[string]*models.Mock
 	byPathMulti   map[string]map[string][]*models.Mock
 	byRedacted    map[string][]*models.Mock
+	piiMasked     []*models.Mock
 	unparsed      []*models.Mock
 	hasOpenAtStop bool
 	indexed       bool
@@ -319,6 +320,9 @@ func buildOutsidePoolEntry(db, base integrations.MockMemDb, rev uint64, pool, ah
 			}
 			rk := redactedPathKey(method, strings.Count(rawURLPathOnly(m.Spec.HTTPReq.URL), "/"))
 			e.byRedacted[rk] = append(e.byRedacted[rk], m)
+		}
+		if mockMayHaveMaskedURL(m) {
+			e.piiMasked = append(e.piiMasked, m)
 		}
 	}
 	usedReader, hasUsedReader := db.(integrations.OutsideUsedBetweenReader)

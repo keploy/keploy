@@ -84,6 +84,8 @@ type dynamicMatchCandidate struct {
 	equalClockDateWrongDist bool
 	hasNonDateOrTimeDiff    bool
 	hasMarkedNoiseExcuse    bool
+	allMaskedURLUnclear     bool
+	loginTokenRenewal       bool
 	workloadClaimDiffs      int
 	bodyReordered           bool
 	hasOverlapText          bool
@@ -285,6 +287,15 @@ func (tr *servedInReplayTracker) wasServedByLookalike(name string) bool {
 	_, ok := tr.servedByLookalike[name]
 	tr.mu.RUnlock()
 	return ok
+}
+
+func (tr *servedInReplayTracker) clearServedByLookalike(name string) {
+	if tr == nil || name == "" {
+		return
+	}
+	tr.mu.Lock()
+	delete(tr.servedByLookalike, name)
+	tr.mu.Unlock()
 }
 
 const maxLiveAnswerEntriesPerTest = 4096
@@ -1070,6 +1081,17 @@ func (b *dynamicValTestBindings) wasLookalikeClaim(testStamp uint64, mockName st
 	return ok
 }
 
+func (b *dynamicValTestBindings) clearLookalikeClaim(testStamp uint64, mockName string) {
+	if b == nil || testStamp == 0 || mockName == "" {
+		return
+	}
+	b.mu.Lock()
+	if b.testStamp == testStamp && len(b.lookalikeMocks) > 0 {
+		delete(b.lookalikeMocks, mockName)
+	}
+	b.mu.Unlock()
+}
+
 func (b *dynamicValTestBindings) recordExactWrite(testStamp uint64, liveKey [32]byte, hasLiveKey bool, rec *models.Mock) {
 	if b == nil || testStamp == 0 || !hasLiveKey || rec == nil {
 		return
@@ -1584,6 +1606,9 @@ func (h *HTTP) lookupAppMadeLiveReadRepeat(
 	if input.method != "GET" && input.method != "HEAD" {
 		return liveServedReadEntry{}, false
 	}
+	if integrations.OutsideTestView(mockDb) {
+		return liveServedReadEntry{}, false
+	}
 	bindingStore, testStamp, _ := dynamicValBindingsFor(mockDb)
 	if bindingStore == nil || testStamp == 0 {
 		return liveServedReadEntry{}, false
@@ -1606,6 +1631,9 @@ func (h *HTTP) lookupAppMadeLiveReadRepeat(
 			continue
 		}
 		if models.IsMessageDelivery(entry.rec) || models.IsMessageDelivery(entry.answered) {
+			continue
+		}
+		if integrations.IsOutsideEveryTestRecording(mockDb, entry.rec) {
 			continue
 		}
 		if !sameDestination(live, entry.liveDest) {
@@ -1795,8 +1823,9 @@ func (b *dynamicValTestBindings) record(testStamp uint64, pairs []dynamicEchoPai
 }
 
 type dynamicValOutcome struct {
-	clockRefused bool
-	judged       map[*models.Mock]struct{}
+	clockRefused   bool
+	exactElsewhere bool
+	judged         map[*models.Mock]struct{}
 }
 
 // strictDynamicValServe handles dynamic app-minted HTTP/1.1 value matching on
@@ -2373,7 +2402,17 @@ func (h *HTTP) strictDynamicValServeModeCore(
 			strictDynamicJudged.Add(1)
 			cand, ok := evalCandidateDynamicDiffsWithMarks(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, opts, bindings, candMarks)
 			if !ok {
-				return false, nil
+				if lf, okLogin := httpLoginRenewalAllowed(mockDb, input, m, diffs, pool); okLogin {
+					cand = dynamicMatchCandidate{
+						mock:              m,
+						loginTokenRenewal: true,
+						unclearField:      lf,
+						unclearReason:     "renewed login token",
+						fields:            []string{lf},
+					}
+				} else {
+					return false, nil
+				}
 			}
 			cand.clockZonePin = candPin
 			// A GET/HEAD recording already spent in this replay on another fixed
@@ -2410,13 +2449,55 @@ func (h *HTTP) strictDynamicValServeModeCore(
 					return false, nil
 				}
 			}
+			if integrations.BorrowedByChangedCall(mockDb, m.Name, httpChangedVerdictForR1(diffs, cand, candMarks)) {
+				return false, nil
+			}
+			if !cand.anyUnclear && !cand.loginTokenRenewal {
+				if !allowHTTPChangedDiffInPhase(mockDb, input, m, isOwn, diffs, cand, candMarks, false, false) {
+					if lf, okLogin := httpLoginRenewalAllowed(mockDb, input, m, diffs, pool); okLogin {
+						cand.loginTokenRenewal = true
+						if cand.unclearField == "" {
+							cand.unclearField = lf
+						}
+						cand.unclearReason = "renewed login token"
+					} else {
+						return false, nil
+					}
+				}
+			}
 			if cand.anyUnclear {
+				multiExactURLWrite := !isReadReq && !cand.unclearInURL && !cand.unclearInPath && !cand.unclearInQuery &&
+					hasMultipleExactURLWritesInPool(pool, input)
 				if cand.allUnclearMeasured && !cand.hasClockMismatch && !cand.anyLiveBound && !cand.anyEarlierAnswerUnclear {
+					if isOutsideCallInGap(mockDb) && !isHTTPDataFreeWrite(input, m) && (!multiExactURLWrite || responseEchoesRecordedDiffValue(m, diffs)) {
+						return false, nil
+					}
 					appCands = append(appCands, cand)
 					if claimedELB == nil && sourceELB != nil {
 						claimedELB = sourceELB
 					}
 					return false, nil
+				}
+				wordTemplateOK := false
+				if !cand.unclearInURL && (!isOwn || integrations.OutsideTestView(mockDb)) {
+					if ls := getLiveWordSkel(); ls != nil && len(ls.fields) > 0 {
+						// Pass nil cache so pre-cardinality scores never poison
+						// wordScoreCache before narrowDynamicCandsByWordSkeleton.
+						if ws := wordScoreForMock(ls, m, nil); ws.compared > 0 && ws.diffs == 0 {
+							wordTemplateOK = true
+						}
+					}
+				}
+				if !allowHTTPChangedDiffInPhase(mockDb, input, m, isOwn, diffs, cand, candMarks, wordTemplateOK, multiExactURLWrite) {
+					if lf, okLogin := httpLoginRenewalAllowed(mockDb, input, m, diffs, pool); okLogin {
+						cand.loginTokenRenewal = true
+						if cand.unclearField == "" {
+							cand.unclearField = lf
+						}
+						cand.unclearReason = "renewed login token"
+					} else {
+						return false, nil
+					}
 				}
 				if appMadeOwnOnly && !cand.allUnclearMeasured && !cand.exactTZTimeDiffs {
 					return false, nil
@@ -3234,7 +3315,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 		var recoveredCand dynamicMatchCandidate
 		var seenRec map[*models.Mock]struct{}
 		for _, cm := range recPool {
-			if cm == nil || cm.Spec.HTTPReq == nil || cm.Spec.HTTPResp == nil || hasVariables(cm) || models.IsMessageDelivery(cm) {
+			if cm == nil || cm.Spec.HTTPReq == nil || !hasHTTPResponseOrSpilled(cm) || hasVariables(cm) || models.IsMessageDelivery(cm) {
 				continue
 			}
 			if seenRec != nil {
@@ -3289,7 +3370,10 @@ func (h *HTTP) strictDynamicValServeModeCore(
 				// fall through to a wrong-clock-distance recording (refuse).
 				return nil, nil, false, nil
 			}
-			out := recoveredMock.ShallowCopy()
+			out, respErr := withResponse(recoveredMock)
+			if respErr != nil || out == nil {
+				return nil, nil, false, respErr
+			}
 			baseOpts.ClockZonePin.CommitFrom(recoveredCand.clockZonePin)
 			if len(recoveredCand.pairs) > 0 {
 				out, _ = applyDynamicEchoes(h.Logger, out, recoveredCand.pairs)
@@ -3349,7 +3433,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 	if allOwnDateOnly && !allOwnMovedTime && bindingStore != nil && testStamp != 0 {
 		sieve := newStrictSieve(input, n)
 		ownDatePeriodRollover = h.hasConsumedExactMatch(ctx, input, live, mockDb, sieve, n, func(cm *models.Mock) bool {
-			return cm.Spec.HTTPResp != nil && bindingStore.wasLookalikeClaim(testStamp, cm.Name)
+			return hasHTTPResponseOrSpilled(cm) && bindingStore.wasLookalikeClaim(testStamp, cm.Name)
 		})
 	}
 	exactN := n
@@ -3372,11 +3456,17 @@ func (h *HTTP) strictDynamicValServeModeCore(
 				exactElsewhere = h.hasExactCallElsewhereInSet(ctx, input, live, mockDb, exactN)
 			}
 			if exactElsewhere {
+				if outcome != nil {
+					outcome.exactElsewhere = true
+				}
 				return nil, nil, false, nil
 			}
 		}
 	} else if isUnclear {
 		if !allMeasured && !allOwnMovedTime && !allExactMovedNonInbound && !allMarkedExcuse && !ownDatePeriodRollover && h.hasExactCallElsewhereInSet(ctx, input, live, mockDb, exactN) {
+			if outcome != nil {
+				outcome.exactElsewhere = true
+			}
 			return nil, nil, false, nil
 		}
 	}
@@ -3428,6 +3518,26 @@ func (h *HTTP) strictDynamicValServeModeCore(
 	if len(fits) == 0 {
 		return nil, nil, false, nil
 	}
+	if provenswitch.On() && h.isHTTPOutsideTestAnyMode(mockDb, baseStoreOf(ctx, mockDb)) && isNarrowOutsideHTTPWrite(input) {
+		liveH := buildLiveHeaderLower(input.header)
+		if len(liveH) > 0 {
+			g := h.newOutsideWriteReadableLoginGuard(input, live, mockDb, n, pool, liveH, nil, nil)
+			kept := make([]*models.Mock, 0, len(fits))
+			for _, fm := range fits {
+				if fm == nil {
+					continue
+				}
+				if lr, _ := outsideWriteLoginRank(input, fm, n); lr >= 2 && g.blocksDiffReadable(fm) {
+					continue
+				}
+				kept = append(kept, fm)
+			}
+			fits = kept
+			if len(fits) == 0 {
+				return nil, nil, false, nil
+			}
+		}
+	}
 
 	fits, rollbackHeader, emitHeaderNotice := h.rankFitsWithLoginPolicy(input, live, fits, own, mockDb, n)
 	if len(fits) == 0 {
@@ -3445,15 +3555,16 @@ func (h *HTTP) strictDynamicValServeModeCore(
 		// consecutive dates asked in order outside a test each take their own
 		// unserved recording rather than re-serving an earlier neighbor).
 		var unservedFits []*models.Mock
-		if servedTracker != nil {
-			for _, m := range fits {
-				if !servedTracker.wasServedInReplay(m.Name) {
-					unservedFits = append(unservedFits, m)
-				}
+		for _, m := range fits {
+			if m == nil {
+				continue
 			}
-			if len(unservedFits) > 0 && len(unservedFits) < len(fits) {
-				fits = unservedFits
+			if !integrations.IsRecordingUsed(mockDb, m) && (servedTracker == nil || !servedTracker.wasServedInReplay(m.Name)) {
+				unservedFits = append(unservedFits, m)
 			}
+		}
+		if len(unservedFits) > 0 && len(unservedFits) < len(fits) {
+			fits = unservedFits
 		}
 		if len(fits) > 1 {
 			maxEqual := candByMock[fits[0]].equalLeaves
@@ -3797,8 +3908,14 @@ func (h *HTTP) strictDynamicValServeModeCore(
 			bindingStore.recordLiveServedRead(testStamp, input, live, picked, served, cand.pairs, false, now)
 		}
 	}
-	if isUnclear && served != nil {
-		recordHTTPUncertainAnswer(mockDb, served.Name, cand, "", "")
+	if (isUnclear || cand.loginTokenRenewal) && served != nil {
+		kindOverride := ""
+		reasonOverride := ""
+		if cand.loginTokenRenewal {
+			kindOverride = integrations.UncertainKindChangedValue
+			reasonOverride = "renewed login token"
+		}
+		recordHTTPUncertainAnswer(mockDb, served.Name, cand, kindOverride, reasonOverride)
 	}
 	recordHTTPMarkedBodyFieldDiffs(mockDb, input, served, n)
 
@@ -3881,7 +3998,7 @@ func (h *HTTP) strictDynamicRepeatRead(
 		if ctx.Err() != nil {
 			return nil
 		}
-		if m == nil || m.Spec.HTTPReq == nil || m.Spec.HTTPResp == nil ||
+		if m == nil || m.Spec.HTTPReq == nil || !hasHTTPResponseOrSpilled(m) ||
 			hasVariables(m) || models.IsMessageDelivery(m) ||
 			(integrations.S12Background(mockDb) && integrations.InBackground(mockDb, m.Name)) {
 			continue
@@ -3940,7 +4057,16 @@ func (h *HTTP) strictDynamicRepeatRead(
 			}
 		}
 		if cand.anyUnclear {
-			if cand.unclearInURL && !cand.allUnclearMeasured && !cand.allTimeDiffs && integrations.InBackground(mockDb, m.Name) {
+			if integrations.BorrowedByChangedCall(mockDb, m.Name, httpChangedVerdictForR1(diffs, cand, marks)) {
+				continue
+			}
+			// An already-used recording must never answer an unproved changed
+			// value (such as /accounts/U11 after /accounts/U7 or /accounts/9
+			// after /accounts/7); only noise-marked fields or moved clock
+			// timestamps remain eligible on a repeat read.
+			markedNoise := allDiffsMarkedAsNoise(diffs, marks)
+			clockMoved := (cand.allTimeDiffs || cand.exactTZTimeDiffs) && !cand.hasClockMismatch && !cand.hasNonDateOrTimeDiff
+			if !markedNoise && !clockMoved && (!cand.allMaskedURLUnclear || provenswitch.On()) {
 				continue
 			}
 			// A repeated read whose custom/request header changed to a
@@ -3950,6 +4076,13 @@ func (h *HTTP) strictDynamicRepeatRead(
 			}
 			unclearCands = append(unclearCands, cand)
 		} else {
+			if integrations.IsOutsideEveryTestRecording(mockDb, m) {
+				markedNoise := allDiffsMarkedAsNoise(diffs, marks)
+				clockOnly := (cand.allTimeDiffs || cand.exactTZTimeDiffs) && !cand.hasClockMismatch && !cand.hasNonDateOrTimeDiff
+				if !markedNoise && !clockOnly && !allDiffsAreNonEntityEphemeral(diffs) {
+					continue
+				}
+			}
 			if !liveReadHeadersEqual(input.header, m.Spec.HTTPReq.Header, n) {
 				continue
 			}
@@ -4001,10 +4134,13 @@ func (h *HTTP) strictDynamicRepeatRead(
 			if !c.mock.StatesLifetime() && !sameHost {
 				continue
 			}
-			served := c.mock
+			served, respErr := withResponse(c.mock)
+			if respErr != nil || served == nil {
+				continue
+			}
 			echoed := 0
 			if len(c.pairs) > 0 {
-				served, echoed = applyDynamicEchoes(h.Logger, c.mock, c.pairs)
+				served, echoed = applyDynamicEchoes(h.Logger, served, c.pairs)
 			}
 			if c.anyUnclear && served != nil {
 				recordHTTPUncertainAnswer(mockDb, served.Name, c, "", "")
@@ -4840,6 +4976,7 @@ type dynamicEvalState struct {
 	marks                   markedFieldChecker
 	colMatch                *httpWriteColMatcher
 	hasMarkedNoiseExcuse    bool
+	maskedURLUnclearCount   int
 	workloadClaimDiffs      int
 	bodyReordered           bool
 	hasOverlapText          bool
@@ -4854,6 +4991,16 @@ func (s *dynamicEvalState) noteMarkedNoiseExcuse(place string) bool {
 	s.unclearMayBeAppMade = true
 	s.noteUnclear(place, "field marked as noise")
 	s.addField(place, "marked-noise")
+	return true
+}
+
+func (s *dynamicEvalState) noteMaskedURLUnclear(place string) bool {
+	s.maskedURLUnclearCount++
+	s.unclearMayBeAppMade = true
+	prevURL, prevPath, prevQuery := s.unclearInURL, s.unclearInPath, s.unclearInQuery
+	s.noteUnclear(place, "the recorded value is masked")
+	s.unclearInURL, s.unclearInPath, s.unclearInQuery = prevURL, prevPath, prevQuery
+	s.addField(place, "masked")
 	return true
 }
 
@@ -5230,10 +5377,56 @@ func isMovedClockTimePairExact(fieldPath, recVal, liveVal string, opts dynamicva
 	if now.IsZero() {
 		now = time.Now()
 	}
-	// Require a genuine clock or zone shift between recording and replay so
-	// same-zone distinct timestamps replayed seconds later never bypass the
-	// known-value guard.
-	if !clockOrZoneMoved(opts.RecordedAt, now) {
+	// When the replay clock shifted by less than 60s in the same zone (for
+	// example, CI replaying immediately after recording), still recognize
+	// moved instants whose shift tracks (now - recAt) tightly in the same
+	// direction, or that crossed a rounded bucket or period boundary, while
+	// continuing to refuse same-clock (shift == 0) or unrelated jumps.
+	shortClockShift := !clockOrZoneMoved(opts.RecordedAt, now)
+	if shortClockShift {
+		clockShift := now.Sub(opts.RecordedAt)
+		if clockShift == 0 {
+			return false, false
+		}
+		const shortShiftTol = 15 * time.Second
+		matchShortInstant := func(rt, lt time.Time) bool {
+			if isHTTPMidnight(rt) && isHTTPMidnight(lt) {
+				return false
+			}
+			valShift := lt.Sub(rt)
+			if (clockShift > 0 && valShift <= 0) || (clockShift < 0 && valShift >= 0) {
+				return false
+			}
+			delta := valShift - clockShift
+			if delta < 0 {
+				delta = -delta
+			}
+			return delta <= shortShiftTol
+		}
+		if rt, ok1 := parseHTTPInstant(recVal); ok1 {
+			if lt, ok2 := parseHTTPInstant(liveVal); ok2 {
+				if matchShortInstant(rt, lt) {
+					return true, true
+				}
+				if sameB, exactUTC := sameBucketStepDistanceHTTP(recVal, liveVal, opts.RecordedAt, now); sameB {
+					return true, exactUTC
+				}
+				if isSamePeriodStartDateHTTP(recVal, liveVal, opts.RecordedAt, now) {
+					return true, true
+				}
+			}
+		}
+		if rt, lt, ok := parseHTTPEpochPair(recVal, liveVal); ok {
+			if matchShortInstant(rt, lt) {
+				return true, true
+			}
+			if sameB, exactUTC := sameBucketStepDistanceHTTP(recVal, liveVal, opts.RecordedAt, now); sameB {
+				return true, exactUTC
+			}
+			if isSamePeriodStartDateHTTP(recVal, liveVal, opts.RecordedAt, now) {
+				return true, true
+			}
+		}
 		return false, false
 	}
 	clockOpts := opts
@@ -6666,6 +6859,7 @@ func evalCandidateDynamicDiffsWithMarksResult(
 		hasClockMismatch:        st.hasClockMismatch,
 		hasNonDateOrTimeDiff:    st.hasNonDateOrTimeDiff,
 		hasMarkedNoiseExcuse:    st.hasMarkedNoiseExcuse,
+		allMaskedURLUnclear:     st.maskedURLUnclearCount > 0 && st.maskedURLUnclearCount == st.unclearCount,
 		workloadClaimDiffs:      st.workloadClaimDiffs,
 		bodyReordered:           st.bodyReordered,
 		hasOverlapText:          st.hasOverlapText,
@@ -6980,6 +7174,10 @@ func (s *dynamicEvalState) evalQueryDiffs(
 					continue
 				}
 				if len(m.Noise) > 0 && noiseHasURLLiteral(m.Noise, f.diff.Expected) && !redactedURLValueMatches(m.Noise, URLRedactionSite{Kind: URLRedactionQueryParam, Name: qKey}, f.diff.Expected, f.diff.Actual) {
+					if s.allowUnclear && !provenswitch.On() && !opts.MockReplay {
+						s.noteMaskedURLUnclear(f.diff.Path)
+						continue
+					}
 					return s.refuse(refuseDynamicValDifferent, f.diff.Path)
 				}
 				if urlNoiseClassMismatch(urlNoise, f.diff.Expected, f.diff.Actual) {
@@ -7041,6 +7239,10 @@ func (s *dynamicEvalState) evalQueryDiffs(
 			}
 		}
 		if len(m.Noise) > 0 && noiseHasURLLiteral(m.Noise, f.diff.Expected) && !redactedURLValueMatches(m.Noise, URLRedactionSite{Kind: URLRedactionQueryParam, Name: qKey}, f.diff.Expected, f.diff.Actual) {
+			if s.allowUnclear && !provenswitch.On() && !opts.MockReplay {
+				s.noteMaskedURLUnclear(f.diff.Path)
+				continue
+			}
 			return s.refuse(refuseDynamicValDifferent, f.diff.Path)
 		}
 		if urlNoiseClassMismatch(urlNoise, f.diff.Expected, f.diff.Actual) {
@@ -7352,6 +7554,11 @@ func (s *dynamicEvalState) evalPathSegmentsAt(ctx context.Context, fieldPath, re
 			}
 		}
 		if k != nil && len(k.mockNoise) > 0 && noiseHasURLLiteral(k.mockNoise, recSegs[i]) && !redactedURLValueMatches(k.mockNoise, URLRedactionSite{Kind: URLRedactionPathSegment}, recSegs[i], liveSegs[i]) {
+			if s.allowUnclear && !provenswitch.On() && !opts.MockReplay {
+				s.noteMaskedURLUnclear(fieldPath)
+				matchedAny = true
+				continue
+			}
 			return s.refuse(refuseDynamicValDifferent, fieldPath)
 		}
 		if k != nil && urlNoiseClassMismatch(k.n.url, recSegs[i], liveSegs[i]) {
@@ -7701,6 +7908,51 @@ func (s *dynamicEvalState) evalDynamicSegment(fieldPath, recSeg, liveSeg string,
 			return s.refuse(refuseDynamicValDifferent, fieldPath)
 		}
 	}
+	if !opts.IndexIncomplete && compositeFixedWordMismatch(recSeg, liveSeg) {
+		return s.refuse(refuseDynamicValDifferent, fieldPath)
+	}
+	if recTmpl, recParts := extractCompositeDynamicParts(recSeg); len(recParts) >= 2 {
+		if liveTmpl, liveParts := extractCompositeDynamicParts(liveSeg); liveTmpl == recTmpl && len(liveParts) == len(recParts) {
+			partOpts := opts
+			partOpts.FieldName = fieldPath
+			allApproved := true
+			anyDiff := false
+			for i := range recParts {
+				if recParts[i] == liveParts[i] {
+					continue
+				}
+				anyDiff = true
+				if !opts.MockReplay && isAppMintedIDToken(recParts[i]) && isAppMintedIDToken(liveParts[i]) {
+					bound, conflict := bindings.lookup(recParts[i], liveParts[i])
+					if conflict {
+						return s.refuse(refuseDynamicValDifferent, fieldPath)
+					}
+					if bound {
+						continue
+					}
+				}
+				v, _, _ := dynamicval.MatchValueVerdict(recParts[i], liveParts[i], partOpts)
+				if v != dynamicval.VerdictAppMinted {
+					allApproved = false
+					break
+				}
+			}
+			if anyDiff && allApproved {
+				for i := range recParts {
+					if recParts[i] == liveParts[i] {
+						continue
+					}
+					if !s.evalValuePair(fieldPath, recParts[i], liveParts[i], opts, bindings) {
+						return false
+					}
+				}
+				if !dynamicval.IsCredentialFieldName(fieldPath) {
+					s.addPair(recSeg, liveSeg)
+				}
+				return true
+			}
+		}
+	}
 	fullOpts := opts
 	fullOpts.FieldName = fieldPath
 	fullVerdict, _, _ := dynamicval.MatchValueVerdict(recSeg, liveSeg, fullOpts)
@@ -7749,6 +8001,25 @@ func (s *dynamicEvalState) evalDynamicSegment(fieldPath, recSeg, liveSeg string,
 			s.writePathDigitsDiff = true
 			s.addField(fieldPath, recSeg)
 			return true
+		}
+		if recCore, liveCore, stripped := stripMatchingSegmentAffixes(recSeg, liveSeg); stripped &&
+			recCore != "" && liveCore != "" && recCore != liveCore &&
+			isAppMintedIDToken(recCore) && isAppMintedIDToken(liveCore) {
+			coreBound, coreConflict := bindings.lookup(recCore, liveCore)
+			if coreConflict {
+				return s.refuse(refuseDynamicValDifferent, fieldPath)
+			}
+			coreVerdict, _, _ := dynamicval.MatchValueVerdict(recCore, liveCore, fullOpts)
+			if coreBound || coreVerdict == dynamicval.VerdictAppMinted {
+				pairsBefore := len(s.pairs)
+				if !s.evalValuePair(fieldPath, recCore, liveCore, opts, bindings) {
+					return false
+				}
+				if len(s.pairs) > pairsBefore && !dynamicval.IsCredentialFieldName(fieldPath) {
+					s.addPair(recSeg, liveSeg)
+				}
+				return true
+			}
 		}
 		return s.refuse(refuseDynamicValDifferent, fieldPath)
 	}
@@ -9106,7 +9377,55 @@ func (s *dynamicEvalState) evalFormBodyNumberedGroups(
 			return s.refuse(refuseItemCount, prefix+"."+dispGrp)
 		}
 		if len(unRec) > maxBulkReorderUnmatched {
-			return false
+			// Take out same-position items that already fit first (so a batch
+			// with >64 items carrying fresh IDs plus 1 changed business value
+			// drops the fitting positions and refuses the changed item).
+			unLiveSet := make(map[int]bool, len(unLive))
+			for _, li := range unLive {
+				unLiveSet[li] = true
+			}
+			var remRec []int
+			matchedPos := make(map[int]bool)
+			for _, ri := range unRec {
+				if s.ctx != nil && s.ctx.Err() != nil {
+					return false
+				}
+				if !unLiveSet[ri] {
+					remRec = append(remRec, ri)
+					continue
+				}
+				probe := s.newBulkProbeState()
+				if probe.evalNumberedFormItemPair(prefix, rItems[ri], lItems[ri], rf, lf, redacted, k, opts, bindings) {
+					if !s.evalNumberedFormItemPair(prefix, rItems[ri], lItems[ri], rf, lf, redacted, k, opts, bindings) {
+						return false
+					}
+					matchedPos[ri] = true
+					continue
+				}
+				remRec = append(remRec, ri)
+			}
+			if len(matchedPos) > 0 {
+				var remLive []int
+				for _, li := range unLive {
+					if !matchedPos[li] {
+						remLive = append(remLive, li)
+					}
+				}
+				unRec, unLive = remRec, remLive
+				if len(unRec) == 0 && len(unLive) == 0 {
+					continue
+				}
+			}
+		}
+		if len(unRec) > maxBulkReorderUnmatched {
+			if !s.allowUnclear {
+				return false
+			}
+			s.bodyReordered = true
+			if !s.markUnclear(prefix+"."+dispGrp, "form batch comparison budget reached") {
+				return false
+			}
+			continue
 		}
 		if len(unRec) == 1 {
 			if !s.evalNumberedFormItemPair(prefix, rItems[unRec[0]], lItems[unLive[0]], rf, lf, redacted, k, opts, bindings) {
@@ -9132,7 +9451,14 @@ func (s *dynamicEvalState) evalFormBodyNumberedGroups(
 			return false
 		}
 		if status == bipartiteBudget {
-			return false
+			if !s.allowUnclear {
+				return false
+			}
+			s.bodyReordered = true
+			if !s.markUnclear(prefix+"."+dispGrp, "form batch comparison budget reached") {
+				return false
+			}
+			continue
 		}
 		if status != bipartiteMatched {
 			return s.refuse(refuseDynamicValDifferent, prefix+"."+dispGrp)
@@ -9432,7 +9758,58 @@ func (s *dynamicEvalState) evalNDJSONBodyReordered(prefix string, rLines, lLines
 		return s.refuse(refuseItemCount, prefix)
 	}
 	if len(unRec) > maxBulkReorderUnmatched {
-		return false
+		// Take out same-position items that already fit first (so a bulk body
+		// with >64 in-order items carrying fresh IDs plus 1 changed business
+		// value drops the fitting positions and refuses the changed item).
+		unLiveSet := make(map[int]bool, len(unLive))
+		for _, li := range unLive {
+			unLiveSet[li] = true
+		}
+		var remRec []int
+		matchedPos := make(map[int]bool)
+		for _, ri := range unRec {
+			if s.ctx != nil && s.ctx.Err() != nil {
+				return false
+			}
+			if !unLiveSet[ri] {
+				remRec = append(remRec, ri)
+				continue
+			}
+			p := s.newBulkProbeState()
+			pMatched := false
+			if p.evalNDJSONItemPair(prefix, ri, rItems[ri], lItems[ri], k, opts, bindings, &pMatched) {
+				posMatched := false
+				if !s.evalNDJSONItemPair(prefix, ri, rItems[ri], lItems[ri], k, opts, bindings, &posMatched) {
+					return false
+				}
+				matchedPos[ri] = true
+				continue
+			}
+			remRec = append(remRec, ri)
+		}
+		if len(matchedPos) > 0 {
+			var remLive []int
+			for _, li := range unLive {
+				if !matchedPos[li] {
+					remLive = append(remLive, li)
+				}
+			}
+			unRec, unLive = remRec, remLive
+			if len(unRec) == 0 && len(unLive) == 0 {
+				s.bodyReordered = true
+				if len(s.fields) == 0 {
+					s.addField(prefix, "reordered")
+				}
+				return true
+			}
+		}
+	}
+	if len(unRec) > maxBulkReorderUnmatched {
+		if !s.allowUnclear {
+			return false
+		}
+		s.bodyReordered = true
+		return s.markUnclear(prefix, "bulk comparison budget reached")
 	}
 	matchedAny := false
 	if len(unRec) == 1 {
@@ -9468,7 +9845,11 @@ func (s *dynamicEvalState) evalNDJSONBodyReordered(prefix string, rLines, lLines
 		return false
 	}
 	if status == bipartiteBudget {
-		return false
+		if !s.allowUnclear {
+			return false
+		}
+		s.bodyReordered = true
+		return s.markUnclear(prefix, "bulk comparison budget reached")
 	}
 	if status != bipartiteMatched {
 		return s.refuse(refuseDynamicValDifferent, prefix)

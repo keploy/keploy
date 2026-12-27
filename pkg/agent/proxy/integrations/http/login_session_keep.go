@@ -189,7 +189,10 @@ func (h *HTTP) ruleAPickForCallChecked(
 	}
 	if canRepeat != nil && canRepeat(pool) {
 		last := pool[len(pool)-1]
-		if tr != nil && last != nil {
+		if last == nil || models.IsMessageDelivery(last) {
+			return nil
+		}
+		if tr != nil {
 			tr.markRuleAServed(last.Name)
 		}
 		return last
