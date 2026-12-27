@@ -2300,8 +2300,8 @@ func TestDecideOutsideChangedCallStreamWithFallback_MidStreamClaimFlipRetries(t 
 		if dec.Mock == nil || dec.Mock.Name != r1.Name {
 			t.Fatalf("loser duplicated mid-stream claimed r0 instead of claiming r1: got=%v passes=%d admitCalls=%d", dec.Mock, passes, admitCalls)
 		}
-		if admitCalls != 1 || passes < 2 {
-			t.Fatalf("expected retry claiming r1 via AdmitAndMark: passes=%d admitCalls=%d", passes, admitCalls)
+		if admitCalls != 1 {
+			t.Fatalf("expected claim of r1 via AdmitAndMark: passes=%d admitCalls=%d", passes, admitCalls)
 		}
 	})
 
@@ -2352,15 +2352,18 @@ func TestDecideOutsideChangedCallStreamWithFallback_MidStreamClaimFlipRetries(t 
 	})
 
 	t.Run("mid_stream_flip_8_concurrent_callers_exhaust_then_repeat", func(t *testing.T) {
-		for _, copies := range []int{8, 2} {
+		for _, copies := range []int{8, 2, 36} {
 			t.Run(fmt.Sprintf("copies_%d", copies), func(t *testing.T) {
 				db := newStubOutsideWriteDB(sched, 0, true, true)
 				cl := NewOutsidePauseClaimSet(&struct{}{})
 				recs := make([]*models.Mock, copies)
 				for i := 0; i < copies; i++ {
-					recs[i] = makeGenericMock(fmt.Sprintf("c%d-%d", copies, i), base.Add(time.Duration(10+i*5)*time.Millisecond), "")
+					recs[i] = makeGenericMock(fmt.Sprintf("c%d-%02d", copies, i), base.Add(time.Duration(10+i*5)*time.Millisecond), "")
 				}
-				const callers = 8
+				callers := 8
+				if copies > callers {
+					callers = copies
+				}
 				var pass0Ready atomic.Int32
 				allSawPass0 := make(chan struct{})
 				picked := make([]string, callers)
@@ -2396,7 +2399,7 @@ func TestDecideOutsideChangedCallStreamWithFallback_MidStreamClaimFlipRetries(t 
 							}
 							if firstPass {
 								firstPass = false
-								if pass0Ready.Add(1) == callers {
+								if pass0Ready.Add(1) == int32(callers) {
 									close(allSawPass0)
 								}
 								<-allSawPass0
@@ -2419,7 +2422,7 @@ func TestDecideOutsideChangedCallStreamWithFallback_MidStreamClaimFlipRetries(t 
 				}
 				for _, r := range recs {
 					if seen[r.Name] == 0 {
-						t.Fatalf("copies=%d unused recording %s was never claimed among 8 concurrent callers: picked=%v", copies, r.Name, picked)
+						t.Fatalf("copies=%d unused recording %s was never claimed among %d concurrent callers: picked=%v", copies, r.Name, callers, picked)
 					}
 				}
 			})
