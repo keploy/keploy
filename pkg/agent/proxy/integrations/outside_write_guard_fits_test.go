@@ -6,6 +6,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"math/rand"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -118,7 +119,10 @@ func TestOutsideChangedCall_FitsAcrossAll16Kinds(t *testing.T) {
 				}
 			})
 
-			t.Run("open_test_no_data_shape_fits_and_mixed_used_fit_vs_unused_nonfit", func(t *testing.T) {
+			t.Run("open_test_no_data_shape_always_as_today", func(t *testing.T) {
+				// Answers without data (e.g. plain "ok" heartbeats) are never a wrong
+				// answer when repeated from another recording, so !hasData always
+				// returns OutsidePauseAsToday inside an open test regardless of Fits.
 				db := newStubOutsideWriteDB(sched, models.RunOpen(1), false, true)
 				hb1 := makeKindDataMock("hb-1", base.Add(17*time.Second), `{"ok":true}`)
 				hb2 := makeKindDataMock("hb-2", base.Add(18*time.Second), `{"ok":true}`)
@@ -133,8 +137,8 @@ func TestOutsideChangedCall_FitsAcrossAll16Kinds(t *testing.T) {
 					MockOf:     func(m *models.Mock) *models.Mock { return m },
 					Fits:       func(*models.Mock) bool { return false },
 				}
-				if dec := DecideInOpenTestOutsideChangedCall(db, reqDiff, cohort); dec.Action != OutsidePauseRefuse {
-					t.Fatalf("open test no-data with zero fits: want Refuse, got %+v", dec)
+				if dec := DecideInOpenTestOutsideChangedCall(db, reqDiff, cohort); dec.Action != OutsidePauseAsToday {
+					t.Fatalf("open test no-data with zero fits: want AsToday, got %+v", dec)
 				}
 				reqFit := reqDiff
 				reqFit.Fits = func(*models.Mock) bool { return true }
@@ -142,9 +146,9 @@ func TestOutsideChangedCall_FitsAcrossAll16Kinds(t *testing.T) {
 					t.Fatalf("open test no-data with all fitting used hb: want AsToday, got %+v", dec)
 				}
 
-				// Mixed status-only shape inside an open test: hbUsedFit is USED and
-				// fits, while hbUnusedNonFit is UNUSED and does NOT fit -> MUST refuse
-				// so the caller can never serve the non-fitting unused recording.
+				// Mixed status-only shape inside an open test (two workers sharing
+				// one URL returning {"ok":true}): always OutsidePauseAsToday even
+				// when the fitting worker's copy is used or sits in another pause.
 				dbMixed := newStubOutsideWriteDB(sched, models.RunOpen(1), false, true)
 				hbUsedFit := makeKindDataMock("hb-used-fit", base.Add(17*time.Second), `{"ok":true}`)
 				hbUnusedNonFit := makeKindDataMock("hb-unused-nonfit", base.Add(18*time.Second), `{"ok":true}`)
@@ -156,19 +160,46 @@ func TestOutsideChangedCall_FitsAcrossAll16Kinds(t *testing.T) {
 					MockOf:     func(m *models.Mock) *models.Mock { return m },
 					Fits:       func(m *models.Mock) bool { return m == hbUsedFit },
 				}
-				if dec := DecideInOpenTestOutsideChangedCall(dbMixed, reqMixed, []*models.Mock{hbUsedFit, hbUnusedNonFit}); dec.Action != OutsidePauseRefuse {
-					t.Fatalf("open test mixed no-data (used fit + unused non-fit): want Refuse, got %+v", dec)
+				if dec := DecideInOpenTestOutsideChangedCall(dbMixed, reqMixed, []*models.Mock{hbUsedFit, hbUnusedNonFit}); dec.Action != OutsidePauseAsToday {
+					t.Fatalf("open test mixed no-data (used fit + unused non-fit): want AsToday, got %+v", dec)
 				}
 
-				// Mixed status-only shape with an unused fitting recording in present
-				// pause -> serves that fitting recording directly.
-				dbMixedServe := newStubOutsideWriteDB(sched, models.RunOpen(1), false, true)
-				hbUnusedFit := makeKindDataMock("hb-unused-fit", base.Add(17*time.Second), `{"ok":true}`)
-				reqMixedServe := reqMixed
-				reqMixedServe.ShapeKey = shape + ":open-hb-mixed-serve"
-				reqMixedServe.Fits = func(m *models.Mock) bool { return m == hbUnusedFit }
-				if dec := DecideInOpenTestOutsideChangedCall(dbMixedServe, reqMixedServe, []*models.Mock{hbUnusedNonFit, hbUnusedFit}); dec.Action != OutsidePauseServe || dec.Mock != hbUnusedFit {
-					t.Fatalf("open test mixed no-data (unused fit + unused non-fit): want Serve(hb-unused-fit), got %+v", dec)
+				dbMixedLater := newStubOutsideWriteDB(sched, models.RunOpen(1), false, true)
+				hbLaterFit := makeKindDataMock("hb-later-fit", base.Add(33*time.Second), `{"ok":true}`)
+				reqMixedLater := reqMixed
+				reqMixedLater.ShapeKey = shape + ":open-hb-mixed-later"
+				reqMixedLater.Fits = func(m *models.Mock) bool { return m == hbLaterFit }
+				if dec := DecideInOpenTestOutsideChangedCall(dbMixedLater, reqMixedLater, []*models.Mock{hbUnusedNonFit, hbLaterFit}); dec.Action != OutsidePauseAsToday {
+					t.Fatalf("open test mixed no-data (later fit + unused non-fit): want AsToday, got %+v", dec)
+				}
+			})
+
+			t.Run("between_tests_marked_only_mixed_fits_orders_without_earlier_tickoff", func(t *testing.T) {
+				db := newStubOutsideWriteDB(sched, models.RunEnd(0), true, true)
+				mP0 := makeKindDataMock("mk-p0", base.Add(2*time.Second), `{"row":"p0"}`)
+				mP1NonFit := makeKindDataMock("mk-p1-nonfit", base.Add(17*time.Second), `{"row":"p1-other"}`)
+				mP1Fit := makeKindDataMock("mk-p1-fit", base.Add(18*time.Second), `{"row":"p1-mine"}`)
+				cohort := []*models.Mock{mP0, mP1NonFit, mP1Fit}
+				req := OutsideChangedCallRequest[*models.Mock]{
+					ShapeKey:   shape + ":gap-marked-mixed",
+					AnswerKind: kind,
+					Diffs:      markedDiff,
+					MockOf:     func(m *models.Mock) *models.Mock { return m },
+					Fits:       func(m *models.Mock) bool { return m == mP1Fit },
+				}
+				d1 := DecideOutsideChangedCall(db, req, cohort)
+				if d1.Action != OutsidePauseServe || d1.Mock != mP1Fit {
+					t.Fatalf("marked mixed call 1: want Serve(mk-p1-fit), got %+v", d1)
+				}
+				db.markUsed(mP1Fit.Name)
+				// Present pause still has mk-p1-nonfit; marked-only call must serve
+				// mk-p1-nonfit directly without ticking off earlier mk-p0.
+				d2 := DecideOutsideChangedCall(db, req, cohort)
+				if d2.Action != OutsidePauseServe || d2.Mock != mP1NonFit || d2.TickedOff != "" {
+					t.Fatalf("marked mixed call 2: want Serve(mk-p1-nonfit) without tick-off, got %+v", d2)
+				}
+				if IsTickedOffForChangedOutsideCalls(db, nil, mP0.Name) {
+					t.Fatalf("marked mixed call must not tick off earlier %s", mP0.Name)
 				}
 			})
 
@@ -362,6 +393,91 @@ func TestOutsideChangedCall_FitsConcurrentRace(t *testing.T) {
 		}
 		if cnt != 1 {
 			t.Fatalf("recording %s served %d times, want 1", name, cnt)
+		}
+	}
+}
+
+func TestOutsideChangedCall_FitsRandomSliceVsStreamParity(t *testing.T) {
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	sched := models.NewWindowSchedule([]models.TestWindow{
+		{TestCase: "t0", Start: base.Add(10 * time.Second), End: base.Add(15 * time.Second)},
+		{TestCase: "t1", Start: base.Add(25 * time.Second), End: base.Add(30 * time.Second)},
+		{TestCase: "t2", Start: base.Add(40 * time.Second), End: base.Add(45 * time.Second)},
+	})
+	pauseOffsets := []time.Duration{2 * time.Second, 17 * time.Second, 32 * time.Second, 47 * time.Second}
+	diffChoices := [][]OutsideWriteDiff{
+		{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}},
+		{{Verdict: dynamicval.VerdictDifferent, MarkedOrMasked: true}},
+		{{Verdict: dynamicval.VerdictUnclear, ListOrderOnly: true}},
+		{{Verdict: dynamicval.VerdictDifferent}},
+		{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindUUID}},
+	}
+	rng := rand.New(rand.NewSource(20261227))
+	for iter := 0; iter < 500; iter++ {
+		n := 1 + rng.Intn(8)
+		hasData := rng.Intn(2) == 1
+		inOpen := rng.Intn(2) == 1
+		withSched := rng.Intn(4) != 0
+		missingFits := rng.Intn(10) == 0
+
+		var useSched *models.WindowSchedule
+		if withSched {
+			useSched = sched
+		}
+		seq := models.RunEnd(rng.Intn(3))
+		if inOpen {
+			seq = models.RunOpen(1 + rng.Intn(2))
+		}
+		dbSlice := newStubOutsideWriteDB(useSched, seq, !inOpen, true)
+		dbStream := newStubOutsideWriteDB(useSched, seq, !inOpen, true)
+
+		cohort := make([]*models.Mock, n)
+		fitSet := make(map[*models.Mock]bool, n)
+		for i := 0; i < n; i++ {
+			off := pauseOffsets[rng.Intn(len(pauseOffsets))] + time.Duration(i)*time.Millisecond
+			payload := `{"ok":true}`
+			if hasData {
+				payload = fmt.Sprintf(`{"row":"r-%d-%d"}`, iter, i)
+			}
+			m := makeKindDataMock(fmt.Sprintf("rnd-%d-%d", iter, i), base.Add(off), payload)
+			cohort[i] = m
+			fitSet[m] = rng.Intn(2) == 1
+			if rng.Intn(3) == 0 {
+				dbSlice.markUsed(m.Name)
+				dbStream.markUsed(m.Name)
+			}
+		}
+		var fitsFn func(*models.Mock) bool
+		if !missingFits {
+			fitsFn = func(m *models.Mock) bool { return fitSet[m] }
+		}
+		req := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey: fmt.Sprintf("rnd:shape:%d", iter),
+			Diffs:    diffChoices[rng.Intn(len(diffChoices))],
+			MockOf:   func(m *models.Mock) *models.Mock { return m },
+			Fits:     fitsFn,
+		}
+		streamFn := func(add func(*models.Mock)) error {
+			for _, m := range cohort {
+				add(m)
+			}
+			return nil
+		}
+		var dSlice, dStream OutsidePauseDecision[*models.Mock]
+		var err error
+		if inOpen {
+			dSlice = DecideInOpenTestOutsideChangedCall(dbSlice, req, cohort)
+			dStream, err = DecideInOpenTestOutsideChangedCallStream(dbStream, req, streamFn)
+		} else {
+			dSlice = DecideOutsideChangedCall(dbSlice, req, cohort)
+			dStream, err = DecideOutsideChangedCallStream(dbStream, req, streamFn)
+		}
+		if err != nil {
+			t.Fatalf("iter %d: unexpected stream err=%v", iter, err)
+		}
+		if dSlice.Action != dStream.Action || dSlice.Mock != dStream.Mock || dSlice.Reason != dStream.Reason || dSlice.TickedOff != dStream.TickedOff || dSlice.AnswersHasData != dStream.AnswersHasData {
+			t.Fatalf("iter %d (inOpen=%v hasData=%v sched=%v nilFits=%v): slice=%+v != stream=%+v",
+				iter, inOpen, hasData, withSched, missingFits, dSlice, dStream)
 		}
 	}
 }
