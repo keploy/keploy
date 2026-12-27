@@ -4,14 +4,36 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"sort"
 	"strings"
+	"unicode"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/models"
 )
+
+// tdsSQLTextHasDMLWrite reports whether text contains a real SQL DML/DDL write
+// verb (INSERT/UPDATE/DELETE/MERGE/DROP/ALTER/CREATE/TRUNCATE), excluding
+// locking reads such as SELECT ... WITH (UPDLOCK, READPAST).
+func tdsSQLTextHasDMLWrite(text string) bool {
+	if text == "" {
+		return false
+	}
+	cleaned := stripTDSSQLQuotedIdents(stripSQLCommentsPreserveQuotedIdents(text, true))
+	upper := strings.ToUpper(cleaned)
+	for _, tok := range strings.FieldsFunc(upper, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_'
+	}) {
+		switch tok {
+		case "INSERT", "UPDATE", "DELETE", "MERGE", "DROP", "ALTER", "CREATE", "TRUNCATE":
+			return true
+		}
+	}
+	return false
+}
 
 func isTDSOutsideWritePacket(buf []byte) bool {
 	if len(buf) < 8 || (buf[0] != 0x01 && buf[0] != 0x03) {
@@ -27,11 +49,9 @@ func isTDSOutsideWritePacket(buf []byte) bool {
 			return false
 		}
 		if innerSQL, okInner := extractTDSExecSpExecuteSQLInnerSQL(lSQL); okInner {
-			_, hasWrite := tdsSQLTextHasSelectAndNoWrites(innerSQL)
-			return hasWrite
+			return tdsSQLTextHasDMLWrite(innerSQL)
 		}
-		_, hasWrite := tdsSQLTextHasSelectAndNoWrites(lSQL)
-		return hasWrite
+		return tdsSQLTextHasDMLWrite(lSQL)
 	}
 	rpc, okR := parseTDSRPCRequest(payload)
 	if !okR || len(rpc.params) == 0 {
@@ -42,17 +62,25 @@ func isTDSOutsideWritePacket(buf []byte) bool {
 		if s == "" || !isPlausibleTDSSQLText(s) {
 			continue
 		}
-		_, hasWrite := tdsSQLTextHasSelectAndNoWrites(s)
-		if hasWrite {
+		if tdsSQLTextHasDMLWrite(s) {
 			return true
 		}
 	}
 	return false
 }
 
-func genericOutsideWriteAnswerCarriesData(m *models.Mock) bool {
+// genericCanonicalAnswerBytesForPause extracts recorded GenericResponses bytes
+// and zeroes transport/protocol server-generated receipt bytes that change per
+// connection or write without carrying application data:
+//   - SQL Server TDS 0x04 tabular result packets: header bytes 4..7 (SPID,
+//     PacketID, Window) on every packet in the stream.
+//   - MQTT 4-byte publish acks (PUBACK 0x40, PUBREC 0x50, PUBREL 0x62,
+//     PUBCOMP 0x70): bytes 2..3 (Packet Identifier).
+//   - AMQP 0-9-1 frames (ending with 0xCE): bytes 1..2 (channel) and, on
+//     Basic.Ack (class 60, method 80), bytes 11..18 (delivery-tag).
+func genericCanonicalAnswerBytesForPause(m *models.Mock) []byte {
 	if m == nil || len(m.Spec.GenericResponses) == 0 {
-		return false
+		return nil
 	}
 	var raw bytes.Buffer
 	for _, p := range m.Spec.GenericResponses {
@@ -69,36 +97,97 @@ func genericOutsideWriteAnswerCarriesData(m *models.Mock) bool {
 			raw.WriteString(msg.Data)
 		}
 	}
-	b := bytes.TrimSpace(raw.Bytes())
+	b := raw.Bytes()
 	if len(b) == 0 {
-		return false
+		return nil
 	}
-	// Tiny binary protocol acks (e.g. MQTT PUBACK/PINGRESP 2-4 bytes) carry no data.
-	if len(b) <= 4 && !bytes.HasPrefix(b, []byte("{")) && !bytes.HasPrefix(b, []byte("[")) {
-		s := strings.ToLower(string(b))
-		switch s {
-		case "ok", "ack", "1", "true", "done", "+ok":
-			return false
-		}
-		allASCIIAlnum := true
-		for _, c := range b {
-			isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
-			if !isAlphaNum {
-				allASCIIAlnum = false
+	out := make([]byte, len(b))
+	copy(out, b)
+
+	// 1. SQL Server TDS 0x04 tabular result stream: zero SPID (bytes 4..5),
+	// PacketID (byte 6), and Window (byte 7) on each valid packet header.
+	if len(out) >= 8 && out[0] == 0x04 {
+		validTDS := true
+		off := 0
+		for off < len(out) {
+			if off+8 > len(out) || out[off] != 0x04 {
+				validTDS = false
 				break
 			}
+			pktLen := int(binary.BigEndian.Uint16(out[off+2 : off+4]))
+			if pktLen < 8 || off+pktLen > len(out) {
+				validTDS = false
+				break
+			}
+			off += pktLen
 		}
-		if !allASCIIAlnum {
-			return false
+		if validTDS && off == len(out) {
+			for pos := 0; pos < len(out); {
+				pktLen := int(binary.BigEndian.Uint16(out[pos+2 : pos+4]))
+				out[pos+4] = 0
+				out[pos+5] = 0
+				out[pos+6] = 0
+				out[pos+7] = 0
+				pos += pktLen
+			}
+			return out
 		}
 	}
-	s := strings.ToLower(strings.TrimSpace(string(b)))
-	switch s {
-	case "ok", "+ok", "ack", "accepted", "success", "true", "done", "healthy", "queued",
-		`{"ok":true}`, `{"status":"ok"}`, `{"accepted":true}`, `{"success":true}`:
-		return false
+
+	// 2. MQTT 4-byte publish acks (PUBACK/PUBREC/PUBREL/PUBCOMP): zero Packet ID.
+	if len(out) == 4 && out[1] == 0x02 {
+		switch out[0] {
+		case 0x40, 0x50, 0x62, 0x70:
+			out[2] = 0
+			out[3] = 0
+			return out
+		}
 	}
-	return true
+
+	// 3. AMQP 0-9-1 frame stream: zero channel (bytes 1..2) and Basic.Ack
+	// delivery-tag (bytes 11..18).
+	if len(out) >= 8 && (out[0] == 1 || out[0] == 2 || out[0] == 3 || out[0] == 8) {
+		validAMQP := true
+		off := 0
+		for off < len(out) {
+			if off+8 > len(out) {
+				validAMQP = false
+				break
+			}
+			ft := out[off]
+			if ft != 1 && ft != 2 && ft != 3 && ft != 8 {
+				validAMQP = false
+				break
+			}
+			sz := int(binary.BigEndian.Uint32(out[off+3 : off+7]))
+			if sz < 0 || off+7+sz+1 > len(out) || out[off+7+sz] != 0xce {
+				validAMQP = false
+				break
+			}
+			off += 7 + sz + 1
+		}
+		if validAMQP && off == len(out) {
+			for pos := 0; pos < len(out); {
+				ft := out[pos]
+				sz := int(binary.BigEndian.Uint32(out[pos+3 : pos+7]))
+				out[pos+1] = 0
+				out[pos+2] = 0
+				if ft == 1 && sz >= 13 {
+					classID := binary.BigEndian.Uint16(out[pos+7 : pos+9])
+					methodID := binary.BigEndian.Uint16(out[pos+9 : pos+11])
+					if classID == 60 && methodID == 80 { // Basic.Ack
+						for k := 11; k < 19; k++ {
+							out[pos+k] = 0
+						}
+					}
+				}
+				pos += 7 + sz + 1
+			}
+			return out
+		}
+	}
+
+	return out
 }
 
 func classifyGenericOutsideWriteDiffs(res dynamicMatchResult, matchedViaNoise bool) []integrations.OutsideWriteDiff {
@@ -194,7 +283,7 @@ func matchOutsideChangedWrite(
 			return nil, false, false
 		}
 		if work >= genericDynamicTotalNodesLimit {
-			break
+			return nil, false, false
 		}
 		if m == nil || len(m.Spec.GenericRequests) == 0 {
 			continue
@@ -321,10 +410,11 @@ func matchOutsideChangedWrite(
 	}
 
 	req := integrations.OutsideChangedCallRequest[*models.Mock]{
-		ShapeKey: shapeKey,
-		Diffs:    diffs,
-		MockOf:   func(m *models.Mock) *models.Mock { return m },
-		IsUsed:   isUsed,
+		ShapeKey:    shapeKey,
+		Diffs:       diffs,
+		MockOf:      func(m *models.Mock) *models.Mock { return m },
+		IsUsed:      isUsed,
+		AnswerBytes: genericCanonicalAnswerBytesForPause,
 	}
 	dec := integrations.DecideOutsideChangedCall(root, req, shapeCands)
 	switch dec.Action {
@@ -344,26 +434,17 @@ func matchOutsideChangedWrite(
 		}
 		return nil, false, true
 	case integrations.OutsidePauseFallbackReleased:
+		// Single recorded answer for this shape: follow v3.13.23 behavior
+		// (serve unused regardless of pause; repeat when released similarity
+		// matches; otherwise let the second look decide).
 		m := shapeCands[0]
-		curPause, sched, hasSched := integrations.CurrentPauseIndex(root)
-		if hasSched {
-			if rp, ok := integrations.RecordingPauseIndex(sched, m); ok && rp != curPause && genericOutsideWriteAnswerCarriesData(m) {
-				return nil, false, true
-			}
-		}
 		if !isUsed(m) {
 			return m, false, false
 		}
-		if !genericOutsideWriteAnswerCarriesData(m) {
-			if genericReleasedWouldAnswer(m, reqBuff) {
-				return m, true, false
-			}
-			return nil, false, true
+		if genericReleasedWouldAnswer(m, reqBuff) {
+			return m, true, false
 		}
-		if !hasSched {
-			return nil, false, false
-		}
-		return nil, false, true
+		return nil, false, false
 	default:
 		return nil, false, false
 	}

@@ -374,4 +374,119 @@ func TestGeneric_SharedOutsidePauseGuard_AllFourRowsTDSAndConcurrent(t *testing.
 			t.Fatalf("between-tests TDS short entity code U7->U11 MUST stay refused, got %q", decodeGenericRespData(t, respU))
 		}
 	})
+
+	t.Run("single_recording_pause0_answers_two_calls_in_pause1_time_guid_marked", func(t *testing.T) {
+		mkTDSUpdateTime := func(ts string) []byte {
+			sqlText := fmt.Sprintf("EXEC sp_executesql N'UPDATE [dbo].[Workers] SET [LastSeen] = @p0 WHERE [WorkerName] = ''billing-worker-east-01'' AND [Region] = ''us-east-1''', N'@p0 nvarchar(64)', @p0 = N'%s'", ts)
+			var utf16 []byte
+			for _, r := range sqlText {
+				utf16 = append(utf16, byte(r), byte(r>>8))
+			}
+			return mkCand2TDSMultiPacket(0x01, utf16, 4096)
+		}
+		// Realistic 21-byte TDS 0x04 DONE reply (SPID=52).
+		tdsDone := []byte{
+			0x04, 0x01, 0x00, 0x15, 0x00, 0x34, 0x01, 0x00,
+			0xfd, 0x10, 0x00, 0xc3, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		}
+		t1Own := mkFinalReviewBinMock("t1-own", []byte("GET /t1"), []byte("t1"), baseTS.Add(15*time.Second), models.LifetimePerTest)
+
+		// 1. Single moved-time TDS UPDATE in Pause 0 -> 2 calls in Pause 1 MUST both serve.
+		mTime := mkFinalReviewBinMock("single-time-p0", mkTDSUpdateTime(baseTS.Add(2*time.Second).Format(time.RFC3339)), tdsDone, baseTS.Add(2*time.Second), models.LifetimeSession)
+		mm1 := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mm1.Close)
+		mm1.SetExactMatching(true)
+		mm1.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		seedGenericPauseSchedule(mm1, baseTS, []time.Duration{10 * time.Second}, 10*time.Second)
+		mm1.SetMocksWithWindow([]*models.Mock{t1Own}, []*models.Mock{mTime}, models.BaseTime, baseTS.Add(time.Hour))
+		mm1.ServeExactTest("test-1", []*models.Mock{t1Own})
+		mm1.ServeExactPool("after-test-1", []string{mTime.Name})
+		for i := 1; i <= 2; i++ {
+			ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkTDSUpdateTime(liveNow.Add(time.Duration(i) * time.Second).Format(time.RFC3339))}, mm1)
+			if err != nil || !ok {
+				t.Fatalf("single-recording moved-time Pause 1 call %d/2 MUST serve, got ok=%v err=%v", i, ok, err)
+			}
+		}
+
+		// 2. Single new-GUID TDS INSERT in Pause 0 -> 2 calls in Pause 1 MUST both serve.
+		g0 := [16]byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x47, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01}
+		gL1 := [16]byte{0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x48, 0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x11}
+		gL2 := [16]byte{0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x48, 0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22}
+		mGuid := mkFinalReviewBinMock("single-guid-p0", mkTDSInsertPauseGUID(g0), tdsDone, baseTS.Add(2*time.Second), models.LifetimeSession)
+		mm2 := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mm2.Close)
+		mm2.SetExactMatching(true)
+		mm2.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		seedGenericPauseSchedule(mm2, baseTS, []time.Duration{10 * time.Second}, 10*time.Second)
+		mm2.SetMocksWithWindow([]*models.Mock{t1Own}, []*models.Mock{mGuid}, models.BaseTime, baseTS.Add(time.Hour))
+		mm2.ServeExactTest("test-1", []*models.Mock{t1Own})
+		mm2.ServeExactPool("after-test-1", []string{mGuid.Name})
+		for idx, g := range [][16]byte{gL1, gL2} {
+			ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkTDSInsertPauseGUID(g)}, mm2)
+			if err != nil || !ok {
+				t.Fatalf("single-recording new-GUID Pause 1 call %d/2 MUST serve, got ok=%v err=%v", idx+1, ok, err)
+			}
+		}
+
+		// 3. Single marked-field write in Pause 0 -> 2 calls in Pause 1 MUST both serve.
+		mMark := mkGenericPauseTextMock("single-mark-p0", `POST {"service":"billing-worker-east","region":"us-east-1","nonce":"rec-nonce-1"}`, `{"lease":"lease-single"}`, baseTS.Add(2*time.Second), []string{"rec-nonce-1"})
+		mm3 := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mm3.Close)
+		mm3.SetExactMatching(true)
+		mm3.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		seedGenericPauseSchedule(mm3, baseTS, []time.Duration{10 * time.Second}, 10*time.Second)
+		mm3.SetMocksWithWindow([]*models.Mock{t1Own}, []*models.Mock{mMark}, models.BaseTime, baseTS.Add(time.Hour))
+		mm3.ServeExactTest("test-1", []*models.Mock{t1Own})
+		mm3.ServeExactPool("after-test-1", []string{mMark.Name})
+		for i := 1; i <= 2; i++ {
+			ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte(fmt.Sprintf(`POST {"service":"billing-worker-east","region":"us-east-1","nonce":"live-nonce-%d"}`, i))}, mm3)
+			if err != nil || !ok {
+				t.Fatalf("single-recording marked Pause 1 call %d/2 MUST serve, got ok=%v err=%v", i, ok, err)
+			}
+		}
+	})
+
+	t.Run("sql_server_tds_done_replies_with_different_spids_serve_three_heartbeats", func(t *testing.T) {
+		mkTDSHeartbeat := func(ts string) []byte {
+			sqlText := fmt.Sprintf("EXEC sp_executesql N'UPDATE [dbo].[Workers] SET [LastSeen] = @p0 WHERE [WorkerName] = ''billing-worker-east-01'' AND [Region] = ''us-east-1''', N'@p0 nvarchar(64)', @p0 = N'%s'", ts)
+			var utf16 []byte
+			for _, r := range sqlText {
+				utf16 = append(utf16, byte(r), byte(r>>8))
+			}
+			return mkCand2TDSMultiPacket(0x01, utf16, 4096)
+		}
+		// Two real 21-byte TDS 0x04 DONE replies differing ONLY in SPID (52 vs 55) & PacketID (1 vs 2).
+		tdsDoneSPID52 := []byte{
+			0x04, 0x01, 0x00, 0x15, 0x00, 0x34, 0x01, 0x00,
+			0xfd, 0x10, 0x00, 0xc3, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		}
+		tdsDoneSPID55 := []byte{
+			0x04, 0x01, 0x00, 0x15, 0x00, 0x37, 0x02, 0x00,
+			0xfd, 0x10, 0x00, 0xc3, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		}
+		m1 := mkFinalReviewBinMock("tds-hb-spid52", mkTDSHeartbeat(baseTS.Add(2*time.Second).Format(time.RFC3339)), tdsDoneSPID52, baseTS.Add(2*time.Second), models.LifetimeSession)
+		m2 := mkFinalReviewBinMock("tds-hb-spid55", mkTDSHeartbeat(baseTS.Add(4*time.Second).Format(time.RFC3339)), tdsDoneSPID55, baseTS.Add(4*time.Second), models.LifetimeSession)
+		t1Own := mkFinalReviewBinMock("t1-own", []byte("GET /t1"), []byte("t1"), baseTS.Add(15*time.Second), models.LifetimePerTest)
+
+		mm := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		seedGenericPauseSchedule(mm, baseTS, []time.Duration{10 * time.Second}, 10*time.Second)
+		mm.SetMocksWithWindow([]*models.Mock{t1Own}, []*models.Mock{m1, m2}, models.BaseTime, baseTS.Add(time.Hour))
+		mm.ServeExactPool(models.PoolKeyNone, []string{m1.Name, m2.Name})
+
+		// Consume 1 at start-up, then move to Pause 1 and send 3 moved-time heartbeats -> ALL MUST serve!
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkTDSHeartbeat(liveNow.Format(time.RFC3339))}, mm); err != nil || !ok {
+			t.Fatalf("startup TDS heartbeat call 1 failed: ok=%v err=%v", ok, err)
+		}
+		mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+		mm.ServeExactPool("after-test-1", []string{m1.Name, m2.Name})
+		for i := 1; i <= 3; i++ {
+			ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkTDSHeartbeat(liveNow.Add(time.Duration(i) * time.Second).Format(time.RFC3339))}, mm)
+			if err != nil || !ok {
+				t.Fatalf("Pause 1 TDS heartbeat call %d/3 across SPID 52/55 MUST serve, got ok=%v err=%v", i, ok, err)
+			}
+		}
+	})
 }
