@@ -1981,7 +1981,25 @@ func (h *heldScope) StreamWindowOffHeapCohort(kind models.Kind, keys []string, c
 	return h.streamWindowOffHeapCohortIn(h.readView(), kind, keys, chunkSize, visit)
 }
 
-var _ integrations.WindowBackstop = (*heldScope)(nil)
+// StreamWindowOffHeapCohortPartitioned implements
+// integrations.WindowOffHeapPartitionedStreamer against h.readView so
+// partitioned giant-cohort streaming matches the view the call reads.
+func (h *heldScope) StreamWindowOffHeapCohortPartitioned(
+	kind models.Kind,
+	keys []string,
+	chunkSize int,
+	deferName func(name string) bool,
+	visitPrimary func(chunk []*models.Mock) bool,
+	between func() bool,
+	visitDeferred func(chunk []*models.Mock) bool,
+) error {
+	return h.streamWindowOffHeapCohortPartitionedIn(h.readView(), kind, keys, chunkSize, deferName, visitPrimary, between, visitDeferred)
+}
+
+var (
+	_ integrations.WindowBackstop                   = (*heldScope)(nil)
+	_ integrations.WindowOffHeapPartitionedStreamer = (*heldScope)(nil)
+)
 
 func (h *heldScope) GetSessionMocks() ([]*models.Mock, error) {
 	return h.held(h.getSessionMocksIn(h.readView()))

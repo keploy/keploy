@@ -5596,12 +5596,8 @@ func (m *MockManager) StreamWindowOffHeapCohort(kind models.Kind, keys []string,
 
 var _ integrations.WindowOffHeapPartitionedStreamer = (*MockManager)(nil)
 
-// StreamWindowOffHeapCohortPartitioned implements
-// integrations.WindowOffHeapPartitionedStreamer so callers can stream
-// non-deferred off-heap mocks first, yield resident tiers in between, and then
-// decode only the exact deferred global indexes from phase 1 (<= 1x decode per
-// off-heap recording).
-func (m *MockManager) StreamWindowOffHeapCohortPartitioned(
+func (m *MockManager) streamWindowOffHeapCohortPartitionedIn(
+	v *exactView,
 	kind models.Kind,
 	keys []string,
 	chunkSize int,
@@ -5629,9 +5625,10 @@ func (m *MockManager) StreamWindowOffHeapCohortPartitioned(
 	}
 	pw := m.activeExactPoolWindow()
 	var pwDef []uint32
+	var pwSetGen, pwPubGen uint64
 	if pw != nil {
 		var err error
-		pwDef, stopped, err = pw.streamOffHeapCohortPrimary(m, kind, keys, chunkSize, deferName, wrapPrimary)
+		pwDef, pwSetGen, pwPubGen, stopped, err = pw.streamOffHeapCohortPrimaryIn(m, v, kind, keys, chunkSize, deferName, wrapPrimary)
 		if err != nil || stopped {
 			return err
 		}
@@ -5657,11 +5654,28 @@ func (m *MockManager) StreamWindowOffHeapCohortPartitioned(
 		}
 	}
 	if pw != nil && len(pwDef) > 0 {
-		if _, err := pw.streamOffHeapCohortIdxs(m, kind, pwDef, chunkSize, wrapDeferred); err != nil {
+		if _, err := pw.streamOffHeapCohortIdxs(m, pwSetGen, pwPubGen, kind, pwDef, chunkSize, wrapDeferred); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// StreamWindowOffHeapCohortPartitioned implements
+// integrations.WindowOffHeapPartitionedStreamer so callers can stream
+// non-deferred off-heap mocks first, yield resident tiers in between, and then
+// decode only the exact deferred global indexes from phase 1 (<= 1x decode per
+// off-heap recording).
+func (m *MockManager) StreamWindowOffHeapCohortPartitioned(
+	kind models.Kind,
+	keys []string,
+	chunkSize int,
+	deferName func(name string) bool,
+	visitPrimary func(chunk []*models.Mock) bool,
+	between func() bool,
+	visitDeferred func(chunk []*models.Mock) bool,
+) error {
+	return m.streamWindowOffHeapCohortPartitionedIn(m.activeReadView(), kind, keys, chunkSize, deferName, visitPrimary, between, visitDeferred)
 }
 
 // AdmitWindowMock implements integrations.WindowBackstop.

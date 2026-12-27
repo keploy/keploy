@@ -600,27 +600,16 @@ func (w *ExactPoolWindow) StreamOffHeapCohort(m *MockManager, kind models.Kind, 
 // call's read view) for deferred giant cohorts in bounded chunks without
 // inserting them into m.startup.
 func (w *ExactPoolWindow) StreamOffHeapCohortIn(m *MockManager, v *exactView, kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
-	_, _, err := w.streamOffHeapCohortPrimaryIn(m, v, kind, keys, chunkSize, nil, visit)
+	_, _, _, _, err := w.streamOffHeapCohortPrimaryIn(m, v, kind, keys, chunkSize, nil, visit)
 	return err
 }
 
-func (w *ExactPoolWindow) streamOffHeapCohortPrimary(
-	m *MockManager,
-	kind models.Kind,
-	keys []string,
-	chunkSize int,
-	deferName func(name string) bool,
-	visit func(chunk []*models.Mock) bool,
-) ([]uint32, bool, error) {
-	if m == nil {
-		return nil, false, nil
-	}
-	return w.streamOffHeapCohortPrimaryIn(m, m.exactView(), kind, keys, chunkSize, deferName, visit)
-}
-
 // streamOffHeapCohortPrimaryIn streams non-deferred off-heap outside-pool mocks
-// visible in v in bounded chunks while recording the exact global indexes of
-// any mocks whose metadata name matches deferName without decoding them.
+// visible in v (the call's read view) in bounded chunks while recording the
+// exact global indexes of any mocks whose metadata name matches deferName
+// without decoding them. Returns the deferred indexes alongside the setGen and
+// publishGen captured at start so phase 2 (streamOffHeapCohortIdxs) enforces
+// the exact same generation fence.
 func (w *ExactPoolWindow) streamOffHeapCohortPrimaryIn(
 	m *MockManager,
 	v *exactView,
@@ -629,12 +618,12 @@ func (w *ExactPoolWindow) streamOffHeapCohortPrimaryIn(
 	chunkSize int,
 	deferName func(name string) bool,
 	visit func(chunk []*models.Mock) bool,
-) ([]uint32, bool, error) {
+) ([]uint32, uint64, uint64, bool, error) {
 	if !w.isActiveFor(m) || len(keys) == 0 || !ExactPoolKeyPagedKind(kind) {
-		return nil, false, nil
+		return nil, 0, 0, false, nil
 	}
 	if v == nil {
-		return nil, false, nil
+		return nil, 0, 0, false, nil
 	}
 	if chunkSize <= 0 {
 		chunkSize = 2048
@@ -642,7 +631,7 @@ func (w *ExactPoolWindow) streamOffHeapCohortPrimaryIn(
 	w.mu.Lock()
 	if !w.isActiveFor(m) || w.pinnedKinds[kind] {
 		w.mu.Unlock()
-		return nil, false, nil
+		return nil, 0, 0, false, nil
 	}
 	setGen := m.setGen.Load()
 	pubGen := w.publishGen.Load()
@@ -658,7 +647,7 @@ func (w *ExactPoolWindow) streamOffHeapCohortPrimaryIn(
 	}
 	w.mu.Unlock()
 	if len(missingKeys) == 0 {
-		return nil, false, nil
+		return nil, 0, 0, false, nil
 	}
 
 	useReqKeys := !ExactPoolWindowKeyKind(kind) && integrations.ExactPoolRequestKeyKind(kind)
@@ -666,20 +655,20 @@ func (w *ExactPoolWindow) streamOffHeapCohortPrimaryIn(
 	if useReqKeys {
 		idxs, err := w.store.LookupRequestKeyGlobalIdxs(kind, missingKeys)
 		if err != nil {
-			return nil, false, err
+			return nil, 0, 0, false, err
 		}
 		unionIdxs = idxs
 	} else {
 		for _, k := range missingKeys {
 			idxs, err := w.store.LookupWindowKeyGlobalIdxs(k)
 			if err != nil {
-				return nil, false, err
+				return nil, 0, 0, false, err
 			}
 			unionIdxs = append(unionIdxs, idxs...)
 		}
 	}
 	if len(unionIdxs) == 0 {
-		return nil, false, nil
+		return nil, 0, 0, false, nil
 	}
 	if len(unionIdxs) > 1 {
 		slices.Sort(unionIdxs)
@@ -695,18 +684,18 @@ func (w *ExactPoolWindow) streamOffHeapCohortPrimaryIn(
 	}
 	w.mu.Unlock()
 	if len(offIdxs) == 0 {
-		return nil, false, nil
+		return nil, 0, 0, false, nil
 	}
 
 	var batch []uint32
 	var deferred []uint32
 	for _, g := range offIdxs {
 		if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
-			return nil, false, nil
+			return nil, 0, 0, false, nil
 		}
 		meta, ok, err := w.store.LookupEntryMetaAt(int(g))
 		if err != nil {
-			return nil, false, err
+			return nil, 0, 0, false, err
 		}
 		if !ok || meta.Kind != kind || !w.hasPoolEntry(meta.Name, meta.PlaceTsNano) {
 			continue
@@ -726,10 +715,10 @@ func (w *ExactPoolWindow) streamOffHeapCohortPrimaryIn(
 			decoded, err := w.store.LoadGlobalIdxsWithIdx(batch)
 			batch = batch[:0]
 			if err != nil {
-				return nil, false, err
+				return nil, 0, 0, false, err
 			}
 			if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
-				return nil, false, nil
+				return nil, 0, 0, false, nil
 			}
 			chunk := make([]*models.Mock, 0, len(decoded))
 			for _, im := range decoded {
@@ -740,17 +729,17 @@ func (w *ExactPoolWindow) streamOffHeapCohortPrimaryIn(
 				chunk = append(chunk, im.Mock)
 			}
 			if len(chunk) > 0 && !visit(chunk) {
-				return deferred, true, nil
+				return deferred, setGen, pubGen, true, nil
 			}
 		}
 	}
 	if len(batch) > 0 {
 		decoded, err := w.store.LoadGlobalIdxsWithIdx(batch)
 		if err != nil {
-			return nil, false, err
+			return nil, 0, 0, false, err
 		}
 		if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
-			return nil, false, nil
+			return nil, 0, 0, false, nil
 		}
 		chunk := make([]*models.Mock, 0, len(decoded))
 		for _, im := range decoded {
@@ -761,29 +750,33 @@ func (w *ExactPoolWindow) streamOffHeapCohortPrimaryIn(
 			chunk = append(chunk, im.Mock)
 		}
 		if len(chunk) > 0 && !visit(chunk) {
-			return deferred, true, nil
+			return deferred, setGen, pubGen, true, nil
 		}
 	}
-	return deferred, false, nil
+	return deferred, setGen, pubGen, false, nil
 }
 
 // streamOffHeapCohortIdxs decodes and yields only the specific off-heap global
-// indexes deferred by streamOffHeapCohortPrimary in bounded chunks.
+// indexes deferred by streamOffHeapCohortPrimaryIn in bounded chunks, stopping
+// cleanly if the window becomes inactive or setGen/pubGen moved since phase 1.
 func (w *ExactPoolWindow) streamOffHeapCohortIdxs(
 	m *MockManager,
+	setGen, pubGen uint64,
 	kind models.Kind,
 	idxs []uint32,
 	chunkSize int,
 	visit func(chunk []*models.Mock) bool,
 ) (bool, error) {
-	if !w.published.Load() || len(idxs) == 0 || !ExactPoolKeyPagedKind(kind) {
+	if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen || len(idxs) == 0 || !ExactPoolKeyPagedKind(kind) {
 		return false, nil
 	}
 	if chunkSize <= 0 {
 		chunkSize = 2048
 	}
-	setGen := m.setGen.Load()
 	for pos := 0; pos < len(idxs); pos += chunkSize {
+		if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
+			return false, nil
+		}
 		end := pos + chunkSize
 		if end > len(idxs) {
 			end = len(idxs)
@@ -791,6 +784,9 @@ func (w *ExactPoolWindow) streamOffHeapCohortIdxs(
 		decoded, err := w.store.LoadGlobalIdxsWithIdx(idxs[pos:end])
 		if err != nil {
 			return false, err
+		}
+		if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
+			return false, nil
 		}
 		chunk := make([]*models.Mock, 0, len(decoded))
 		for _, im := range decoded {
