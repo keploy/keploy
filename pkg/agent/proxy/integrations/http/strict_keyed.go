@@ -125,7 +125,7 @@ func (c *uniformKeyedSessionCache) releaseIdx(e *uniformKeyedSessionEntry, idx i
 	if e.inFlight != nil {
 		delete(e.inFlight, idx)
 	}
-	if rewind && idx < e.nextIdx {
+	if rewind && e.nextIdx == idx+1 {
 		e.nextIdx = idx
 	}
 	c.mu.Unlock()

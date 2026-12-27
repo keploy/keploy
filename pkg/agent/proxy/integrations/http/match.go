@@ -3164,8 +3164,10 @@ func (h *HTTP) matchGiantLax(
 		liveHasPersonStream := models.RequestPersonIdentity(liveHStream, string(input.body)) != ""
 		liveHasLoginStream := liveHasOutsideLoginHeader(input.header) || liveHasPersonStream
 		wantExactLoginStream := liveHasLoginStream
-		if wantExactLoginStream && len(perTestMocks) == 0 && !liveHasPersonStream {
+		if wantExactLoginStream && len(perTestMocks) == 0 {
 			if inCohort, auth := httpCohortContainsLiveLogin(mockDb, coarseWinKey, liveHStream); auth && !inCohort {
+				wantExactLoginStream = false
+			} else if !auth && liveHasSigV4Authorization(liveHStream) {
 				wantExactLoginStream = false
 			}
 		}

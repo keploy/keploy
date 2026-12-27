@@ -1211,12 +1211,62 @@ func TestHTTPSame6000_GapGiantExact_ParityAndRefusalRows(t *testing.T) {
 		// scanning all 6,003 mocks per call.
 		for _, tc := range []struct {
 			name        string
-			recordedTok string
+			recordedTok func(i int) string
+			liveTok     func(g int) string
 			nonUniform  bool
 		}{
-			{name: "recorded_token_fast_path", recordedTok: "Bearer rec-tok-0001", nonUniform: false},
-			{name: "masked_token_fast_path", recordedTok: "Bearer ***", nonUniform: false},
-			{name: "non_uniform_stream_exact_body_early_stop", recordedTok: "Bearer rec-tok-0001", nonUniform: true},
+			{
+				name:        "recorded_token_fast_path",
+				recordedTok: func(int) string { return "Bearer rec-tok-0001" },
+				liveTok:     func(g int) string { return fmt.Sprintf("Bearer fresh-tok-%04d", g) },
+				nonUniform:  false,
+			},
+			{
+				name:        "masked_token_fast_path",
+				recordedTok: func(int) string { return "Bearer ***" },
+				liveTok:     func(g int) string { return fmt.Sprintf("Bearer fresh-tok-%04d", g) },
+				nonUniform:  false,
+			},
+			{
+				name:        "non_uniform_stream_exact_body_early_stop",
+				recordedTok: func(int) string { return "Bearer rec-tok-0001" },
+				liveTok:     func(g int) string { return fmt.Sprintf("Bearer fresh-tok-%04d", g) },
+				nonUniform:  true,
+			},
+			{
+				// cc2 strict B1: renewed JWT with sub claim (ReadableLoginUser != "")
+				name: "non_uniform_renewed_jwt_with_sub",
+				recordedTok: func(int) string {
+					// header={"alg":"RS256","typ":"JWT"}, payload={"iss":"https://auth.example","sub":"svc-poller","exp":1700000000}
+					return "Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJodHRwczovL2F1dGguZXhhbXBsZSIsInN1YiI6InN2Yy1wb2xsZXIiLCJleHAiOjE3MDAwMDAwMDB9.recsig0001"
+				},
+				liveTok: func(g int) string {
+					return fmt.Sprintf("Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJodHRwczovL2F1dGguZXhhbXBsZSIsInN1YiI6InN2Yy1wb2xsZXIiLCJleHAiOjE3MDAwMDAwMDB9.freshsig%04d", g)
+				},
+				nonUniform: true,
+			},
+			{
+				// cc2 strict + mem B1: AWS SigV4 with permanent AKIA key (6,003 unique signatures)
+				name: "non_uniform_sigv4_akia_unique_per_recording",
+				recordedTok: func(i int) string {
+					return fmt.Sprintf("AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261227/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=%064x", i+1)
+				},
+				liveTok: func(g int) string {
+					return fmt.Sprintf("AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261227/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=%064x", 900000+g)
+				},
+				nonUniform: true,
+			},
+			{
+				// cc2 strict + mem B1: AWS SigV4 with temporary ASIA key (6,003 unique signatures)
+				name: "non_uniform_sigv4_asia_unique_per_recording",
+				recordedTok: func(i int) string {
+					return fmt.Sprintf("AWS4-HMAC-SHA256 Credential=ASIAIOSFODNN7EXAMPLE/20261227/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=%064x", i+10000)
+				},
+				liveTok: func(g int) string {
+					return fmt.Sprintf("AWS4-HMAC-SHA256 Credential=ASIAIOSFODNN7EXAMPLE/20261227/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=%064x", 950000+g)
+				},
+				nonUniform: true,
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				base := time.Date(2026, 12, 27, 6, 0, 0, 0, time.UTC)
@@ -1238,7 +1288,7 @@ func TestHTTPSame6000_GapGiantExact_ParityAndRefusalRows(t *testing.T) {
 					nm := fmt.Sprintf("ftok-%05d", i)
 					m := makeSame6000HTTPMock(nm, http.MethodGet, "http://s3.internal/v1/bucket/status", "", fmt.Sprintf(`{"i":%d}`, i), pauseStart.Add(time.Duration(i+1)*time.Millisecond), models.ConsumeCursorSaturate)
 					m.Spec.HTTPReq.Header["Host"] = "s3.internal"
-					m.Spec.HTTPReq.Header["Authorization"] = tc.recordedTok
+					m.Spec.HTTPReq.Header["Authorization"] = tc.recordedTok(i)
 					if tc.nonUniform && i%2 == 1 {
 						// Forces b.uniformHeaders=false so streamExactBody
 						// handles the call directly and exercises cohort
@@ -1269,16 +1319,16 @@ func TestHTTPSame6000_GapGiantExact_ParityAndRefusalRows(t *testing.T) {
 					for g := 0; g < 10; g++ {
 						st, mn, _ := sendSame6000HTTPWithHeaders(t, h, mm, http.MethodGet, "http://s3.internal/v1/bucket/status", "", map[string]string{
 							"Host":          "s3.internal",
-							"Authorization": fmt.Sprintf("Bearer fresh-tok-%04d", g),
+							"Authorization": tc.liveTok(g),
 						})
 						if st != http.StatusOK || mn == "" {
 							t.Fatalf("call %d failed: st=%d mn=%q", g, st, mn)
 						}
 					}
 					loads := disk.DiskLoads() - l0
-					t.Logf("FRESH_TOKEN_STREAM_EARLY_STOP calls=10 loads=%d", loads)
+					t.Logf("FRESH_TOKEN_STREAM_EARLY_STOP_%s calls=10 loads=%d", tc.name, loads)
 					if loads > 800 {
-						t.Fatalf("fresh-token streamExactBody decoded %d mocks for 10 calls (want <= 800, stopped at chunk 0)", loads)
+						t.Fatalf("fresh-token streamExactBody (%s) decoded %d mocks for 10 calls (want <= 800, stopped at chunk 0)", tc.name, loads)
 					}
 					return
 				}
@@ -1298,7 +1348,7 @@ func TestHTTPSame6000_GapGiantExact_ParityAndRefusalRows(t *testing.T) {
 						<-start
 						st, mn, _ := sendSame6000HTTPWithHeaders(t, h, mm, http.MethodGet, "http://s3.internal/v1/bucket/status", "", map[string]string{
 							"Host":          "s3.internal",
-							"Authorization": fmt.Sprintf("Bearer fresh-tok-%04d", g),
+							"Authorization": tc.liveTok(g),
 						})
 						if st != http.StatusOK || mn == "" {
 							errs.Add(1)
@@ -1530,10 +1580,10 @@ func TestHTTPSame6000_GapGiantExact_ParityAndRefusalRows(t *testing.T) {
 		if st1 != http.StatusOK || mn1 != "aab-00000" || b1 != `{"which":"d1"}` {
 			t.Fatalf("first d1 mismatch: (%d,%s,%s)", st1, mn1, b1)
 		}
-		// Second d1 must not consume d2.
-		_, mn2, _ := sendSame6000HTTP(t, h, mm, http.MethodGet, "http://same6000.internal/v1/items?id=d1", "")
-		if mn2 == "aab-00001" {
-			t.Fatalf("second d1 consumed d2 recording %q", mn2)
+		// Second d1 must repeat d1 (never consume d2).
+		st2, mn2, b2 := sendSame6000HTTP(t, h, mm, http.MethodGet, "http://same6000.internal/v1/items?id=d1", "")
+		if st2 != http.StatusOK || mn2 != "aab-00000" || b2 != `{"which":"d1"}` {
+			t.Fatalf("second d1 mismatch (must repeat d1, never consume d2): (%d,%s,%s)", st2, mn2, b2)
 		}
 		st3, mn3, b3 := sendSame6000HTTP(t, h, mm, http.MethodGet, "http://same6000.internal/v1/items?id=d2", "")
 		if st3 != http.StatusOK || mn3 != "aab-00001" || b3 != `{"which":"d2"}` {
@@ -1551,7 +1601,16 @@ func TestHTTPSame6000_GapGiantExact_ParityAndRefusalRows(t *testing.T) {
 func TestHTTPGiantOutside_RandomFastEqualsFull(t *testing.T) {
 	t.Cleanup(func() { httpparser.SetCompareBypassFastPathsForTest(false) })
 
-	const giantN = 4120
+	// Strictly > 4,096 recordings on BOTH the plain GET route (/v1/feed: 4,200
+	// uniform-header recordings) AND the two-login GET route (/v1/auth-feed:
+	// 4,150 recordings), plus POST JSON body route (/v1/search), so the giant
+	// fast path is genuinely active and exercised on both plain and query calls
+	// while two-login calls exercise login-wall parity on a separate giant route.
+	const (
+		feedGiantN     = 4200
+		authFeedGiantN = 4150
+		postSearchN    = 24
+	)
 	base := time.Date(2026, 12, 27, 6, 0, 0, 0, time.UTC)
 	testStart := base.Add(1 * time.Minute)
 	testEnd := base.Add(2 * time.Minute)
@@ -1578,74 +1637,17 @@ func TestHTTPGiantOutside_RandomFastEqualsFull(t *testing.T) {
 		disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
 
 		hosts := []string{"host-a.internal", "host-b.internal"}
-		auths := []string{"", "Bearer tok-alpha", "Bearer tok-beta"}
-		poolNames := make([]string, 0, giantN)
-		// Place deterministic small-group shapes across the giant cohort so
-		// randomized calls hit exact GET, query GET, POST JSON bodies, two
-		// hosts, two logins, and repeats past end inside a >4,096 cohort.
-		for i := 0; i < giantN; i++ {
-			nm := fmt.Sprintf("rnd-%d-%05d", seed, i)
-			method := http.MethodGet
-			host := hosts[0]
-			var path string
-			query := ""
-			body := ""
-			auth := ""
-			cm := models.ConsumeCursorSaturate
-			if mixedConsume && i%3 == 1 {
-				cm = models.ConsumeReuse
-			}
-			switch {
-			case i < 4:
-				// 4 identical plain GETs on host-a (repeats past end)
-				path = "/v1/feed"
-			case i < 6:
-				// 2 query-A GETs
-				path = "/v1/feed"
-				query = "k=a"
-			case i == 6:
-				// 1 query-B GET (for A, A, B)
-				path = "/v1/feed"
-				query = "k=b"
-			case i < 9:
-				// host-b GETs
-				host = hosts[1]
-				path = "/v1/feed"
-			case i == 9 || i == 10:
-				// alpha login GET
-				path = "/v1/feed"
-				auth = auths[1]
-			case i == 11 || i == 12:
-				// beta login GET
-				path = "/v1/feed"
-				auth = auths[2]
-			case i == 13 || i == 14:
-				// POST JSON body B1 recorded twice (cursor saturate -> 1, 2, 2)
-				method = http.MethodPost
-				path = "/v1/search"
-				body = `{"q":"alpha"}`
-				cm = models.ConsumeCursorSaturate
-			case i == 15 || i == 16:
-				// POST JSON body B2 with auth
-				method = http.MethodPost
-				path = "/v1/search"
-				body = `{"q":"beta"}`
-				auth = auths[1]
-				cm = models.ConsumeCursorSaturate
-			default:
-				// Filler on /v1/feed to make the cohort strictly giant (>4,096)
-				path = "/v1/feed"
-				if i >= giantN-20 {
-					method = http.MethodPost
-					path = "/v1/search"
-					body = fmt.Sprintf(`{"q":"filler-%d"}`, i)
-				}
-			}
+		auths := []string{"Bearer tok-alpha", "Bearer tok-beta"}
+		poolNames := make([]string, 0, feedGiantN+authFeedGiantN+postSearchN)
+		seq := 0
+		addMock := func(method, host, path, query, body, auth string, cm models.ConsumeMode) {
+			seq++
+			nm := fmt.Sprintf("rnd-%d-%05d", seed, seq)
 			rawURL := "http://" + host + path
 			if query != "" {
 				rawURL += "?" + query
 			}
-			m := makeSame6000HTTPMock(nm, method, rawURL, body, fmt.Sprintf(`{"s":%d,"i":%d}`, seed, i), pauseStart.Add(time.Duration(i+1)*time.Millisecond), cm)
+			m := makeSame6000HTTPMock(nm, method, rawURL, body, fmt.Sprintf(`{"s":%d,"i":%d}`, seed, seq), pauseStart.Add(time.Duration(seq)*time.Millisecond), cm)
 			m.Spec.HTTPReq.Header["Host"] = host
 			if method == http.MethodPost {
 				m.Spec.HTTPReq.Header["Content-Type"] = "application/json"
@@ -1660,6 +1662,49 @@ func TestHTTPGiantOutside_RandomFastEqualsFull(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+
+		pickCM := func(i int) models.ConsumeMode {
+			if mixedConsume && i%3 == 1 {
+				return models.ConsumeReuse
+			}
+			return models.ConsumeCursorSaturate
+		}
+
+		// 1. Giant plain/query GET route /v1/feed (4,200 > 4,096, uniform headers per host).
+		for i := 0; i < feedGiantN; i++ {
+			host := hosts[0]
+			query := ""
+			switch {
+			case i < 4:
+				// 4 identical plain GETs on host-a (repeats past end)
+			case i < 6:
+				query = "k=a"
+			case i == 6:
+				query = "k=b"
+			case i < 10:
+				host = hosts[1]
+			}
+			addMock(http.MethodGet, host, "/v1/feed", query, "", "", pickCM(i))
+		}
+
+		// 2. Second giant route /v1/auth-feed (4,150 > 4,096) with two recorded logins.
+		for i := 0; i < authFeedGiantN; i++ {
+			auth := auths[0]
+			if i%2 == 1 {
+				auth = auths[1]
+			}
+			addMock(http.MethodGet, hosts[0], "/v1/auth-feed", "", "", auth, pickCM(i))
+		}
+
+		// 3. POST JSON body route /v1/search (exact body + auth).
+		addMock(http.MethodPost, hosts[0], "/v1/search", "", `{"q":"alpha"}`, "", models.ConsumeCursorSaturate)
+		addMock(http.MethodPost, hosts[0], "/v1/search", "", `{"q":"alpha"}`, "", models.ConsumeCursorSaturate)
+		addMock(http.MethodPost, hosts[0], "/v1/search", "", `{"q":"beta"}`, auths[0], models.ConsumeCursorSaturate)
+		addMock(http.MethodPost, hosts[0], "/v1/search", "", `{"q":"beta"}`, auths[0], models.ConsumeCursorSaturate)
+		for i := 4; i < postSearchN; i++ {
+			addMock(http.MethodPost, hosts[0], "/v1/search", "", fmt.Sprintf(`{"q":"filler-%d"}`, i), "", models.ConsumeCursorSaturate)
+		}
+
 		if err := disk.Flush(); err != nil {
 			t.Fatal(err)
 		}
@@ -1682,26 +1727,28 @@ func TestHTTPGiantOutside_RandomFastEqualsFull(t *testing.T) {
 				{method: http.MethodGet, host: "host-a.internal", path: "/v1/feed", query: "k=a"},
 				{method: http.MethodGet, host: "host-a.internal", path: "/v1/feed", query: "k=b"},
 				{method: http.MethodGet, host: "host-b.internal", path: "/v1/feed"},
-				{method: http.MethodGet, host: "host-a.internal", path: "/v1/feed", auth: "Bearer tok-alpha"},
-				{method: http.MethodGet, host: "host-a.internal", path: "/v1/feed", auth: "Bearer tok-beta"},
-				{method: http.MethodGet, host: "host-a.internal", path: "/v1/feed", auth: "Bearer fresh-unknown-tok"},
+				{method: http.MethodGet, host: "host-a.internal", path: "/v1/auth-feed", auth: "Bearer tok-alpha"},
+				{method: http.MethodGet, host: "host-a.internal", path: "/v1/auth-feed", auth: "Bearer tok-beta"},
+				{method: http.MethodGet, host: "host-a.internal", path: "/v1/auth-feed", auth: "Bearer fresh-unknown-tok"},
 				{method: http.MethodPost, host: "host-a.internal", path: "/v1/search", body: `{"q":"alpha"}`},
 				{method: http.MethodPost, host: "host-a.internal", path: "/v1/search", body: `{"q":"beta"}`, auth: "Bearer tok-alpha"},
 			}
-			calls := make([]callReq, 0, 32)
-			// Deterministic A, A, B prefix followed by seeded random mix.
+			calls := make([]callReq, 0, 36)
+			// Deterministic A, A, B prefix + plain giant GETs followed by seeded random mix.
 			calls = append(calls,
+				callReq{method: http.MethodGet, host: "host-a.internal", path: "/v1/feed", reqID: "plain-1"},
+				callReq{method: http.MethodGet, host: "host-a.internal", path: "/v1/feed", reqID: "plain-2"},
 				callReq{method: http.MethodGet, host: "host-a.internal", path: "/v1/feed", query: "k=a", reqID: "aab-1"},
 				callReq{method: http.MethodGet, host: "host-a.internal", path: "/v1/feed", query: "k=a", reqID: "aab-2"},
 				callReq{method: http.MethodGet, host: "host-a.internal", path: "/v1/feed", query: "k=b", reqID: "aab-3"},
 			)
-			for c := 0; c < 29; c++ {
+			for c := 0; c < 31; c++ {
 				cr := palette[rng.Intn(len(palette))]
 				cr.reqID = fmt.Sprintf("rnd-%d-%d", cfg.seed, c)
 				calls = append(calls, cr)
 			}
 
-			runTrace := func(bypass bool) ([]string, []int) {
+			runTrace := func(bypass bool) ([]string, map[string]int, int64, bool, bool) {
 				httpparser.SetCompareBypassFastPathsForTest(bypass)
 				disk, poolNames := buildDisk(t, cfg.seed, cfg.mixedConsume)
 				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
@@ -1709,7 +1756,9 @@ func TestHTTPGiantOutside_RandomFastEqualsFull(t *testing.T) {
 				mountNeverRecordedSet(t, mm, disk, poolNames, nil, []models.TestWindow{{TestCase: "test-1", Start: testStart, End: testEnd}}, testStart, testEnd, "gap-0")
 				h := httpparser.New(zap.NewNop())
 
+				hits0 := httpparser.GiantExactOutsideFastServedCountForTest()
 				out := make([]string, len(calls))
+				servedNames := make(map[string]struct{}, len(calls))
 				for i, cr := range calls {
 					rawURL := "http://" + cr.host + cr.path
 					if cr.query != "" {
@@ -1727,26 +1776,45 @@ func TestHTTPGiantOutside_RandomFastEqualsFull(t *testing.T) {
 					}
 					st, mn, body := sendSame6000HTTPWithHeaders(t, h, mm, cr.method, rawURL, cr.body, hdrs)
 					out[i] = fmt.Sprintf("%d|%s|%s", st, mn, body)
+					if mn != "" {
+						servedNames[mn] = struct{}{}
+					}
 				}
-				marks := make([]int, 20)
-				for idx := 0; idx < 20; idx++ {
-					marks[idx] = mm.MockCursorIndex("served\x00"+poolNames[idx], 2)
+				fastHits := httpparser.GiantExactOutsideFastServedCountForTest() - hits0
+				feedGiant := integrations.HasDeferredGiantCohort(mm, models.HTTP, "P\x00pGET /v1/feed")
+				authGiant := integrations.HasDeferredGiantCohort(mm, models.HTTP, "P\x00pGET /v1/auth-feed")
+				marks := make(map[string]int, len(servedNames))
+				for nm := range servedNames {
+					marks[nm] = mm.MockCursorIndex("served\x00"+nm, 2)
 				}
-				return out, marks
+				return out, marks, fastHits, feedGiant, authGiant
 			}
 
-			fastOut, fastMarks := runTrace(false)
-			fullOut, fullMarks := runTrace(true)
+			fastOut, fastMarks, fastHits, feedGiant, authGiant := runTrace(false)
+			fullOut, fullMarks, fullHits, _, _ := runTrace(true)
+			if !feedGiant || !authGiant {
+				t.Fatalf("expected both /v1/feed (%v) and /v1/auth-feed (%v) to be deferred giant cohorts (>4,096)", feedGiant, authGiant)
+			}
+			if !cfg.mixedConsume && fastHits == 0 {
+				t.Fatalf("homogeneous giant cohort fast path served 0 calls (must exercise tryGiantExactOutsideFastWithBucket)")
+			}
+			if fullHits != 0 {
+				t.Fatalf("full bypass trace unexpectedly recorded %d giant fast-path hits", fullHits)
+			}
 			for i := range calls {
 				if fastOut[i] != fullOut[i] {
 					t.Fatalf("call %d (%+v) fast != full: fast=%q full=%q", i, calls[i], fastOut[i], fullOut[i])
 				}
 			}
-			for i := range fastMarks {
-				if fastMarks[i] != fullMarks[i] {
-					t.Fatalf("cursor mark[%d] fast != full: fast=%d full=%d", i, fastMarks[i], fullMarks[i])
+			if len(fastMarks) != len(fullMarks) {
+				t.Fatalf("served mark set size fast=%d != full=%d", len(fastMarks), len(fullMarks))
+			}
+			for nm, fm := range fastMarks {
+				if fullMarks[nm] != fm {
+					t.Fatalf("cursor mark[%s] fast != full: fast=%d full=%d", nm, fm, fullMarks[nm])
 				}
 			}
+			t.Logf("Q17_RANDOM_%s calls=%d fastHits=%d feedGiant=%v authGiant=%v checkedMarks=%d", cfg.name, len(calls), fastHits, feedGiant, authGiant, len(fastMarks))
 		})
 	}
 }

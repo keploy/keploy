@@ -229,10 +229,19 @@ func giantExactEpochFor(base, db integrations.MockMemDb) (giantExactEpoch, bool)
 // zero concurrent lost-claim stampede across 200 callers.
 //
 // It never guesses or relaxes any comparison: on any complex recording
-// (noise, clocks, variables, login headers, redacted URLs, multi-boot-epoch,
-// non-read ConsumeCursorSaturate, out-of-order recordedBefore, or non-matching
-// body/query/header), it returns matched=false so the caller runs the full
-// streamExactBody / streamLax path unchanged.
+// (noise, clocks, variables, readable-person/multi-login headers, redacted
+// URLs, multi-boot-epoch, non-read ConsumeCursorSaturate, out-of-order
+// recordedBefore, or non-matching body/query/header), it returns matched=false
+// so the caller runs the full streamExactBody / streamLax path unchanged.
+// Single/uniform opaque or fresh-unknown login cohorts are served with full
+// M1 login-wall parity.
+var giantExactOutsideFastServedCount atomic.Int64
+
+// GiantExactOutsideFastServedCountForTest returns the monotonic count of calls
+// served by tryGiantExactOutsideFastWithBucket (for parity test coverage proofs).
+func GiantExactOutsideFastServedCountForTest() int64 {
+	return giantExactOutsideFastServedCount.Load()
+}
 func (h *HTTP) tryGiantExactOutsideFast(
 	ctx context.Context,
 	how *servedAs,
@@ -839,6 +848,7 @@ func (h *HTTP) tryGiantExactOutsideFastWithBucket(
 		}
 
 		// Claim succeeded! Sync all store cursors and trackers outside locks.
+		giantExactOutsideFastServedCount.Add(1)
 		if svMock != nil {
 			if emitLoginNotice != nil {
 				emitLoginNotice(svMock)
@@ -921,7 +931,7 @@ func sameOutsideLoginAndCredHeaders(liveH map[string]string, recHdr map[string]s
 }
 
 // hasNonWallCredHeader reports whether liveH or recHdr carries a credential
-// header outside models.IsLoginWallHeader (which cohort loginVals does not track).
+// header outside models.IsLoginWallHeader (which cohort loginHashes does not track).
 func hasNonWallCredHeader(liveH map[string]string, recHdr map[string]string) bool {
 	for lk := range liveH {
 		if isOutsideWriteCredentialHeader(lk) && !models.IsLoginWallHeader(lk) {
