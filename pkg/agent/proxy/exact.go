@@ -3230,6 +3230,14 @@ func (m *MockManager) SetScopedSuite(on bool) bool {
 	return prev
 }
 
+// IsScopedSuite implements integrations.ScopedSuiteReader, reporting whether
+// this manager is running an SDK-scoped mock-replay suite.
+func (m *MockManager) IsScopedSuite() bool {
+	return m != nil && m.exact.scopedSuite.Load()
+}
+
+var _ integrations.ScopedSuiteReader = (*MockManager)(nil)
+
 // ExactMatchingSuppressed reports whether exact request matching has been
 // relaxed for the current test because it has already been served an answer
 // carrying PII-masked values.
@@ -3523,18 +3531,11 @@ func unionTestNames(existing, added []string) []string {
 
 // isOutsideTestForPIIRelax is the single funnel deciding whether an unscoped
 // consume (exactView == nil, relaxModeDefault) occurs outside any open test.
-// It returns true both for suite-scoped outside-test calls AND for windowed
-// replays whose active test window has been closed (CloseActiveTestWindow:
-// fired == true && !active), while keeping non-SDK `keploy mock replay`
-// (scopedSuite == false, fired == false, active == false) able to relax.
+// It delegates directly to isOutsideTestUnscoped(false) so suite-scoped
+// outside-test calls and closed-window default-mode keploy test gaps share
+// one predicate while keeping non-SDK `keploy mock replay` able to relax.
 func (m *MockManager) isOutsideTestForPIIRelax() bool {
-	if m.isOutsideTestUnscoped(false) {
-		return true
-	}
-	m.windowMu.RLock()
-	closed := m.testFiredThisSet && !m.windowActiveLocked()
-	m.windowMu.RUnlock()
-	return closed
+	return m.isOutsideTestUnscoped(false)
 }
 
 // isPIIMaskedAnswer reports whether the served mock mk (or its staged copy in
@@ -8340,15 +8341,28 @@ func (m *MockManager) IsOutsideTest() bool {
 var _ integrations.IsOutsideTestReader = (*MockManager)(nil)
 
 // isOutsideTestUnscoped is the zero-allocation eligibility gate matching
-// outsideTestPoolUnscoped when no exact view is installed (keploy mock replay).
+// outsideTestPoolUnscoped when no exact view is installed:
+//   - Any open test scope or active test window returns false.
+//   - SDK-scoped keploy mock replay (exact.matching && (suiteScoped || scopedSuite))
+//     returns true outside any open scope/window.
+//   - Default-mode keploy test (exactView == nil) returns true outside any
+//     active test window when either a real test window has already fired
+//     (closed-window gap after CloseActiveTestWindow) or a recorded test-window
+//     schedule is installed for the set (SeedRecordedWindows -> testWindows).
+//   - Non-SDK unscoped keploy mock replay and bare SetMocks have neither and
+//     keep returning false.
 func (m *MockManager) isOutsideTestUnscoped(suiteScoped bool) bool {
-	if !m.exact.matching.Load() || m.scopeIsOpen() {
+	m.windowMu.RLock()
+	open := m.scopeOpen
+	active := m.windowActiveLocked()
+	m.windowMu.RUnlock()
+	if open || active {
 		return false
 	}
-	if !suiteScoped && !m.exact.scopedSuite.Load() {
-		return false
+	if m.exact.matching.Load() && (suiteScoped || m.exact.scopedSuite.Load()) {
+		return true
 	}
-	return true
+	return m.testFiredAtomic.Load() || m.testWindows.Load().Len() > 0
 }
 
 // isOutsideTestIn computes IsOutsideTest against v (the view in force, or the
@@ -9256,7 +9270,7 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 		}
 		target := relaxationTarget(v, g)
 		relaxed := target != nil && (forcePII || m.isPIIMaskedAnswer(target, mk))
-		if !m.markUsedTierWithTrack(*mk, m.exact.scopedSuite.Load(), m.exact.learnEnded.Load(), relaxed, piiRelaxedTestName(relaxed, target)) {
+		if !m.markUsedTierWithTrack(*mk, m.isOutsideTestUnscoped(false), m.exact.learnEnded.Load(), relaxed, piiRelaxedTestName(relaxed, target)) {
 			return exactRefused, nil, nil
 		}
 		if relaxed {
@@ -9834,7 +9848,7 @@ func (m *MockManager) consumeValueAtOptEpoch(mock models.Mock, evicts bool, door
 	if evicts && mock.FaultOf() != nil && mock.FaultOf().OpenAtStop {
 		evicts = false
 		tier = func(mk models.Mock, piiRelaxed bool, piiTest string) bool {
-			return m.markUsedTierWithTrack(mk, m.exact.scopedSuite.Load(), m.exact.learnEnded.Load(), piiRelaxed, piiTest)
+			return m.markUsedTierWithTrack(mk, m.isOutsideTestUnscoped(false), m.exact.learnEnded.Load(), piiRelaxed, piiTest)
 		}
 	}
 	var tell func()

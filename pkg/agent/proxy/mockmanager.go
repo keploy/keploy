@@ -502,8 +502,11 @@ type MockManager struct {
 	// reading "nothing has fired" until a real window actually arrives.
 	// Deriving routing from a non-zero cutoff would make the seed itself look
 	// like a fired test and send the set's bootstrap traffic to the per-test
-	// engine over a tree staging just emptied. Written under swapMu.
+	// engine over a tree staging just emptied. Written under swapMu; mirrored
+	// into testFiredAtomic so lock-free readers (isOutsideTestUnscoped) never
+	// take swapMu inside consume doors (which hold rearmConsumeMu).
 	testFiredThisSet bool
+	testFiredAtomic  atomic.Bool
 
 	// boundaryPending marks that ResetForReplaySession has run and the next
 	// set's mocks have not arrived yet. It is what lets the window bits be
@@ -1702,7 +1705,7 @@ func (m *MockManager) unscopedHidden(mk *models.Mock) bool {
 	if mk == nil || mk.Name == "" || m.exact.unscopedSpentN.Load() == 0 {
 		return false
 	}
-	if m.exactView() != nil || !m.exact.matching.Load() || m.scopeIsOpen() {
+	if m.exactView() != nil || !m.isOutsideTestUnscoped(false) {
 		return false
 	}
 	return m.isUnscopedSpent(mk.Name)
@@ -2074,7 +2077,7 @@ func (m *MockManager) StagingGenerationByKind(kind models.Kind) uint64 {
 func (m *MockManager) MockSpent(name string) bool {
 	v := m.exactView()
 	if v == nil {
-		if name != "" && m.exact.matching.Load() && !m.scopeIsOpen() {
+		if name != "" && m.isOutsideTestUnscoped(false) {
 			return m.isUnscopedSpent(name)
 		}
 		return false
@@ -2725,7 +2728,6 @@ func (m *MockManager) CloseActiveTestWindow() {
 		m.bumpRevisionKind(k)
 	}
 	m.bumpRevisionAll()
-	m.clearUnscopedSpent()
 	m.bumpOutsidePoolRevision()
 	m.letDerivedGo()
 	signaled = wasActive
@@ -3208,6 +3210,7 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 			m.setFirstWindowStartLocked(start)
 		}
 		m.testFiredThisSet = true
+		m.testFiredAtomic.Store(true)
 		m.anyTestOrScopeFired.Store(true)
 	}
 	firstStart := m.firstWindowStart
@@ -3368,6 +3371,7 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 		if m.boundaryPending {
 			m.boundaryPending = false
 			m.testFiredThisSet = false
+			m.testFiredAtomic.Store(false)
 			m.testStagedThisSet = false
 			m.scopeFiredThisSet = false
 			m.anyTestOrScopeFired.Store(false)
@@ -4011,7 +4015,9 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 		m.bumpSessionKind(k)
 	}
 	m.bumpRevisionAll()
-	m.clearUnscopedSpent()
+	if !scope && !m.inScopeClose && (isInitialStaging || (start.IsZero() && !retainUnfiltered)) {
+		m.clearUnscopedSpent()
+	}
 	m.bumpOutsidePoolRevision()
 	// What the parsers built of the trees this staging replaced goes with
 	// them (WhenRestaged), once every generation moved. A store into the
@@ -7329,11 +7335,11 @@ func (m *MockManager) UpdateUnFilteredMock(old *models.Mock, new *models.Mock) b
 // updateUnFilteredMock is UpdateUnFilteredMock, settled under exact serving
 // only while the store is at g's round when g is set (WithinRound).
 func (m *MockManager) updateUnFilteredMock(old *models.Mock, new *models.Mock, g *roundGuard) bool {
-	return m.updateUnFilteredMockWithTrack(old, new, g, m.exact.scopedSuite.Load(), relaxModeDefault)
+	return m.updateUnFilteredMockWithTrack(old, new, g, m.isOutsideTestUnscoped(false), relaxModeDefault)
 }
 
 func (m *MockManager) updateUnFilteredMockTracked(old *models.Mock, new *models.Mock, outside, suiteScoped bool, mode unscopedRelaxMode) bool {
-	return m.updateUnFilteredMockWithTrack(old, new, nil, outside && (suiteScoped || m.exact.scopedSuite.Load()), mode)
+	return m.updateUnFilteredMockWithTrack(old, new, nil, outside && m.isOutsideTestUnscoped(suiteScoped), mode)
 }
 
 func (m *MockManager) updateUnFilteredMockWithTrack(old *models.Mock, new *models.Mock, g *roundGuard, trackUnscoped bool, mode unscopedRelaxMode) bool {
@@ -7492,7 +7498,7 @@ func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock, t
 		}
 	}
 	claimUnscoped := false
-	if trackUnscoped && new != nil && new.Name != "" && m.exactView() == nil && m.exact.matching.Load() && !m.scopeIsOpen() &&
+	if trackUnscoped && new != nil && new.Name != "" && m.exactView() == nil &&
 		!new.IsProtocolPhase() && models.IsMessageDelivery(new) {
 		if m.markUnscopedSpent(new.Name) {
 			return false
@@ -7675,7 +7681,7 @@ func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock, t
 	// view may hide (noteKeptAnswer).
 	if updatedGlobal {
 		m.noteKeptAnswer(new)
-		if trackUnscoped && !claimUnscoped && m.exactView() == nil && m.exact.matching.Load() && !m.scopeIsOpen() {
+		if trackUnscoped && !claimUnscoped && m.exactView() == nil {
 			usedName := ""
 			if new != nil && new.Name != "" {
 				usedName = new.Name
@@ -7728,7 +7734,7 @@ func (m *MockManager) DeleteFilteredMock(mock models.Mock) bool {
 // another tier (e.g. m.unfiltered after DeleteFilteredMock/DeleteStartupMock
 // evicted m.startup) and MockSpent immediately reports it spent.
 func (m *MockManager) recordUnscopedSpent(mk *models.Mock, trackUnscoped bool) {
-	if trackUnscoped && mk != nil && mk.Name != "" && m.exactView() == nil && m.exact.matching.Load() && !m.scopeIsOpen() &&
+	if trackUnscoped && mk != nil && mk.Name != "" && m.exactView() == nil &&
 		!mk.IsProtocolPhase() && mk.TestModeInfo.Lifetime == models.LifetimePerTest {
 		m.markUnscopedSpent(mk.Name)
 	}
@@ -7737,11 +7743,11 @@ func (m *MockManager) recordUnscopedSpent(mk *models.Mock, trackUnscoped bool) {
 // deleteFilteredMock is DeleteFilteredMock, settled under exact serving only
 // while the store is at g's round when g is set (WithinRound).
 func (m *MockManager) deleteFilteredMock(mock models.Mock, g *roundGuard) bool {
-	return m.deleteFilteredMockWithTrack(mock, g, m.exact.scopedSuite.Load(), relaxModeDefault)
+	return m.deleteFilteredMockWithTrack(mock, g, m.isOutsideTestUnscoped(false), relaxModeDefault)
 }
 
 func (m *MockManager) deleteFilteredMockTracked(mock models.Mock, outside, suiteScoped bool, mode unscopedRelaxMode) bool {
-	return m.deleteFilteredMockWithTrack(mock, nil, outside && (suiteScoped || m.exact.scopedSuite.Load()), mode)
+	return m.deleteFilteredMockWithTrack(mock, nil, outside && m.isOutsideTestUnscoped(suiteScoped), mode)
 }
 
 func (m *MockManager) deleteFilteredMockWithTrack(mock models.Mock, g *roundGuard, trackUnscoped bool, mode unscopedRelaxMode) bool {
@@ -7753,7 +7759,7 @@ func (m *MockManager) deleteFilteredMockWithTrack(mock models.Mock, g *roundGuar
 // deleteFilteredTier takes mock out of its tier, the per-test one first, and
 // reports whether it was consumed.
 func (m *MockManager) deleteFilteredTier(mock models.Mock) bool {
-	return m.deleteFilteredTierWithTrack(mock, m.exact.scopedSuite.Load(), false, "")
+	return m.deleteFilteredTierWithTrack(mock, m.isOutsideTestUnscoped(false), false, "")
 }
 
 func (m *MockManager) deleteFilteredTierWithTrack(mock models.Mock, trackUnscoped, piiRelaxed bool, piiTest string) bool {
@@ -7924,11 +7930,11 @@ func (m *MockManager) DeleteUnFilteredMock(mock models.Mock) bool {
 // deleteUnFilteredMock is DeleteUnFilteredMock, settled under exact serving
 // only while the store is at g's round when g is set (WithinRound).
 func (m *MockManager) deleteUnFilteredMock(mock models.Mock, g *roundGuard) bool {
-	return m.deleteUnFilteredMockWithTrack(mock, g, m.exact.scopedSuite.Load(), relaxModeDefault)
+	return m.deleteUnFilteredMockWithTrack(mock, g, m.isOutsideTestUnscoped(false), relaxModeDefault)
 }
 
 func (m *MockManager) deleteUnFilteredMockTracked(mock models.Mock, outside, suiteScoped bool, mode unscopedRelaxMode) bool {
-	return m.deleteUnFilteredMockWithTrack(mock, nil, outside && (suiteScoped || m.exact.scopedSuite.Load()), mode)
+	return m.deleteUnFilteredMockWithTrack(mock, nil, outside && m.isOutsideTestUnscoped(suiteScoped), mode)
 }
 
 func (m *MockManager) deleteUnFilteredMockWithTrack(mock models.Mock, g *roundGuard, trackUnscoped bool, mode unscopedRelaxMode) bool {
@@ -7940,7 +7946,7 @@ func (m *MockManager) deleteUnFilteredMockWithTrack(mock models.Mock, g *roundGu
 // deleteUnFilteredTier takes mock out of the session tier, and reports
 // whether it was consumed.
 func (m *MockManager) deleteUnFilteredTier(mock models.Mock) bool {
-	return m.deleteUnFilteredTierWithTrack(mock, m.exact.scopedSuite.Load(), false, "")
+	return m.deleteUnFilteredTierWithTrack(mock, m.isOutsideTestUnscoped(false), false, "")
 }
 
 func (m *MockManager) deleteUnFilteredTierWithTrack(mock models.Mock, trackUnscoped, piiRelaxed bool, piiTest string) bool {
@@ -8059,11 +8065,11 @@ func (m *MockManager) DeleteStartupMock(mock models.Mock) bool {
 // exact serving only while the store is at g's round when g is set
 // (WithinRound).
 func (m *MockManager) deleteStartupMock(mock models.Mock, g *roundGuard, observe bool) bool {
-	return m.deleteStartupMockWithTrack(mock, g, observe, m.exact.scopedSuite.Load(), relaxModeDefault)
+	return m.deleteStartupMockWithTrack(mock, g, observe, m.isOutsideTestUnscoped(false), relaxModeDefault)
 }
 
 func (m *MockManager) deleteStartupMockTracked(mock models.Mock, outside, suiteScoped bool, mode unscopedRelaxMode) bool {
-	return m.deleteStartupMockWithTrack(mock, nil, true, outside && (suiteScoped || m.exact.scopedSuite.Load()), mode)
+	return m.deleteStartupMockWithTrack(mock, nil, true, outside && m.isOutsideTestUnscoped(suiteScoped), mode)
 }
 
 func (m *MockManager) deleteStartupMockWithTrack(mock models.Mock, g *roundGuard, observe, trackUnscoped bool, mode unscopedRelaxMode) bool {
@@ -8079,7 +8085,7 @@ func (m *MockManager) deleteStartupMockWithTrack(mock models.Mock, g *roundGuard
 // deleteStartupTier takes mock out of the startup tier, and reports whether
 // it was consumed.
 func (m *MockManager) deleteStartupTier(mock models.Mock) bool {
-	return m.deleteStartupTierWithTrack(mock, m.exact.scopedSuite.Load(), false, "")
+	return m.deleteStartupTierWithTrack(mock, m.isOutsideTestUnscoped(false), false, "")
 }
 
 func (m *MockManager) deleteStartupTierWithTrack(mock models.Mock, trackUnscoped, piiRelaxed bool, piiTest string) bool {
@@ -9019,11 +9025,11 @@ func (m *MockManager) MarkMockAsUsed(mock models.Mock) bool {
 // markMockAsUsed is MarkMockAsUsed, settled under exact serving only while
 // the store is at g's round when g is set (WithinRound).
 func (m *MockManager) markMockAsUsed(mock models.Mock, g *roundGuard) bool {
-	return m.markMockAsUsedWithTrack(mock, g, m.exact.scopedSuite.Load(), relaxModeDefault)
+	return m.markMockAsUsedWithTrack(mock, g, m.isOutsideTestUnscoped(false), relaxModeDefault)
 }
 
 func (m *MockManager) markMockAsUsedTracked(mock models.Mock, outside, suiteScoped bool, mode unscopedRelaxMode) bool {
-	return m.markMockAsUsedWithTrack(mock, nil, outside && (suiteScoped || m.exact.scopedSuite.Load()), mode)
+	return m.markMockAsUsedWithTrack(mock, nil, outside && m.isOutsideTestUnscoped(suiteScoped), mode)
 }
 
 func (m *MockManager) markMockAsUsedWithTrack(mock models.Mock, g *roundGuard, trackUnscoped bool, mode unscopedRelaxMode) bool {
@@ -9053,7 +9059,7 @@ func (m *MockManager) markMockAsUsedWithTrack(mock models.Mock, g *roundGuard, t
 // never gets here, so a test's own mock, which the staging does not hold, is
 // never read against the staging.
 func (m *MockManager) markUsedTier(mock models.Mock) bool {
-	return m.markUsedTierWithTrack(mock, m.exact.scopedSuite.Load(), m.exact.learnEnded.Load(), false, "")
+	return m.markUsedTierWithTrack(mock, m.isOutsideTestUnscoped(false), m.exact.learnEnded.Load(), false, "")
 }
 
 func (m *MockManager) markUsedTierWithTrack(mock models.Mock, trackUnscoped, learnEndedAtEntry, piiRelaxed bool, piiTest string) bool {
@@ -9071,7 +9077,7 @@ func (m *MockManager) markUsedTierWithTrack(mock models.Mock, trackUnscoped, lea
 		return false
 	}
 	claimUnscoped := false
-	if trackUnscoped && m.exactView() == nil && m.exact.matching.Load() && !m.scopeIsOpen() &&
+	if trackUnscoped && m.exactView() == nil &&
 		!mock.IsProtocolPhase() && models.IsMessageDelivery(&mock) {
 		if m.markUnscopedSpent(mock.Name) {
 			return false
@@ -9127,7 +9133,7 @@ func (m *MockManager) markUsedTierWithTrack(mock models.Mock, trackUnscoped, lea
 	} else {
 		m.noteKeptAnswer(&mock)
 	}
-	if trackUnscoped && !claimUnscoped && m.exactView() == nil && m.exact.matching.Load() && !m.scopeIsOpen() {
+	if trackUnscoped && !claimUnscoped && m.exactView() == nil {
 		m.markUnscopedKeptUsed(mock.Name)
 	}
 	return true

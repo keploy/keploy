@@ -583,6 +583,14 @@ func (s *scopedMockDb) IsOutsideTest() bool {
 
 var _ integrations.IsOutsideTestReader = (*scopedMockDb)(nil)
 
+// IsScopedSuite implements integrations.ScopedSuiteReader, reporting true for
+// live or per-worker SDK-scoped views and otherwise delegating to MockMemDb.
+func (s *scopedMockDb) IsScopedSuite() bool {
+	return s.live || s.src != nil || integrations.IsScopedSuite(s.MockMemDb)
+}
+
+var _ integrations.ScopedSuiteReader = (*scopedMockDb)(nil)
+
 // OutsideTestPool forwards the wrapped store's outside-of-test candidate pool
 // and next-test ahead recordings (integrations.OutsideTestPoolReader), honoring
 // per-worker and live-start scopes when ExactMatching is armed without an

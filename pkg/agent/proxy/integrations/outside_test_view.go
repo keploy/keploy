@@ -19,6 +19,24 @@ type OutsideTestViewer interface {
 	OutsideTestView() (outside, ok bool)
 }
 
+// ScopedSuiteReader is an optional MockMemDb extension reporting whether the
+// store is running an SDK-scoped mock-replay suite (SetScopedSuite /
+// SetScopeMocks / per-worker scoping) rather than a windowed keploy test run.
+type ScopedSuiteReader interface {
+	IsScopedSuite() bool
+}
+
+// IsScopedSuite reports whether db is an SDK-scoped mock-replay suite.
+func IsScopedSuite(db MockMemDb) bool {
+	if db == nil {
+		return false
+	}
+	if r, ok := db.(ScopedSuiteReader); ok {
+		return r.IsScopedSuite()
+	}
+	return false
+}
+
 // OutsideTestView reports whether db is currently serving NO test's view
 // (before the first test, between tests, after the last test, or in a scoped
 // SDK mock-replay suite outside any open test scope where OutsideTestPool
