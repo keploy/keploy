@@ -1173,7 +1173,11 @@ func TestMySQL_OutsidePauseGuard_OpenTestFitsAndFastVsFull(t *testing.T) {
 				} else if !ok {
 					out = append(out, "refuse")
 				} else {
-					out = append(out, fmt.Sprintf("ok:%d", okLastIDOf(resp)))
+					var seq byte
+					if resp != nil && resp.Header != nil && resp.Header.Header != nil {
+						seq = resp.Header.Header.SequenceID
+					}
+					out = append(out, fmt.Sprintf("ok:%d:%d", okLastIDOf(resp), seq))
 				}
 			}
 
@@ -1189,18 +1193,35 @@ func TestMySQL_OutsidePauseGuard_OpenTestFitsAndFastVsFull(t *testing.T) {
 			call("mailer") // refuse (pause 1 exhausted, never steal pause 2)
 			mm.ReleaseExactTest("T2", recBase.Add(32*time.Second))
 			mm.ServeExactPool(models.PoolKeyNone, poolNames)
-			call("mailer") // 201
-			call("mailer") // 202
-			call("mailer") // refuse
+			// Seeded deterministic pseudo-random tail probing mixed workers
+			// after pause 2 opens to verify fast-path matches full-corpus on
+			// both serve/refuse order and final consumed-mock marks.
+			rng := uint64(0x9e3779b97f4a7c15)
+			workers := []string{"mailer", "unknown", "billing"}
+			for step := 0; step < 12; step++ {
+				rng = rng*6364136223846793005 + 1442695040888963407
+				call(workers[int((rng>>33)%uint64(len(workers)))])
+			}
+			for _, name := range []string{"diff-p1-1", "diff-p1-2", "diff-p2-1", "diff-p2-2"} {
+				out = append(out, fmt.Sprintf("used:%s=%v", name, replayer.IsMySQLOutsideUsedForTest(mm, name)))
+			}
 			return out
 		}
 
 		small := runSeq(0)
 		large := runSeq(200)
-		want := []string{"ok:101", "ok:102", "refuse", "refuse", "refuse", "ok:201", "ok:202", "refuse"}
-		for i := range want {
-			if small[i] != want[i] || large[i] != want[i] {
-				t.Fatalf("fast-vs-full differential mismatch at step %d: want=%q small=%v large=%v", i, want[i], small, large)
+		if len(small) != len(large) {
+			t.Fatalf("fast-vs-full length mismatch: small=%d large=%d", len(small), len(large))
+		}
+		wantPrefix := []string{"ok:101:1", "ok:102:2", "refuse", "refuse", "refuse"}
+		for i, w := range wantPrefix {
+			if small[i] != w || large[i] != w {
+				t.Fatalf("fast-vs-full prefix mismatch at step %d: want=%q small=%v large=%v", i, w, small[:len(wantPrefix)], large[:len(wantPrefix)])
+			}
+		}
+		for i := range small {
+			if small[i] != large[i] {
+				t.Fatalf("fast-vs-full differential mismatch at step %d: small=%q large=%q", i, small[i], large[i])
 			}
 		}
 	})
@@ -1446,30 +1467,75 @@ func TestMySQL_OutsidePauseGuard_OpenTestUUIDStatusOnlyCrossPauseAndInboundFilte
 				if atGap {
 					advanceToPause1(mm, true, t1, outside, recBase)
 				}
-				call := func(worker, uid string) bool {
+				call := func(worker, uid string) (bool, byte) {
 					req, dc := mkPauseExecLive(sqlText, []mysql.Parameter{
 						{Type: uint16(mysql.FieldTypeString), Value: worker},
 						{Type: uint16(mysql.FieldTypeString), Value: uid},
 					})
-					_, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+					resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
 					if err != nil {
 						t.Fatalf("worker=%s err=%v", worker, err)
 					}
-					return ok
+					if !ok || resp == nil || resp.Header == nil || resp.Header.Header == nil {
+						return false, 0
+					}
+					return true, resp.Header.Header.SequenceID
 				}
-				if !call("api", "33333333-3333-4333-8333-333333333301") {
-					t.Fatalf("api call 1 must succeed")
+				if ok, seq := call("api", "33333333-3333-4333-8333-333333333301"); !ok || seq != 1 {
+					t.Fatalf("api call 1: want ok seq=1, got ok=%v seq=%d", ok, seq)
 				}
-				if !call("api", "33333333-3333-4333-8333-333333333302") {
-					t.Fatalf("api call 2 must succeed")
+				if ok, seq := call("api", "33333333-3333-4333-8333-333333333302"); !ok || seq != 2 {
+					t.Fatalf("api call 2: want ok seq=2, got ok=%v seq=%d", ok, seq)
 				}
-				if call("api", "33333333-3333-4333-8333-333333333303") {
-					t.Fatalf("api call 3 must refuse rather than stealing billing recording")
+				// Plain-OK writes carry no data, so between tests an extra call
+				// repeats the worker's own latest OK (seq=2) rather than
+				// refusing or stealing billing's recording (seq=3).
+				if ok, seq := call("api", "33333333-3333-4333-8333-333333333303"); !ok || seq != 2 {
+					t.Fatalf("api call 3 must repeat own latest OK (seq=2) without touching billing (seq=3), got ok=%v seq=%d", ok, seq)
 				}
-				if !call("billing", "33333333-3333-4333-8333-333333333304") {
-					t.Fatalf("billing call 1 must still succeed with its own recording")
+				if ok, seq := call("billing", "33333333-3333-4333-8333-333333333304"); !ok || seq != 3 {
+					t.Fatalf("billing call 1 must still succeed with its own recording (seq=3), got ok=%v seq=%d", ok, seq)
 				}
 			})
+		}
+	})
+
+	t.Run("plain_int_worker_id_cross_pause_matches_string_worker", func(t *testing.T) {
+		sqlText := "INSERT INTO int_worker_jobs (worker_id, run_id) VALUES (?, ?)"
+		recW1 := mkPauseExecMock("iw-1-p1", sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeLongLong), Value: int64(1)},
+			{Type: uint16(mysql.FieldTypeString), Value: "88888888-8888-4888-8888-888888888801"},
+		}, 301, 1, 0x0002, recBase.Add(15*time.Second), nil)
+		recW2 := mkPauseExecMock("iw-2-p0", sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeLongLong), Value: int64(2)},
+			{Type: uint16(mysql.FieldTypeString), Value: "88888888-8888-4888-8888-888888888802"},
+		}, 402, 2, 0x0002, recBase.Add(2*time.Second), nil)
+		outside := []*models.Mock{recW1, recW2}
+		mm, t1, _ := setupPauseManager(t, true, recBase, outside)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		call := func(workerID int64, uid string) (bool, uint64) {
+			req, dc := mkPauseExecLive(sqlText, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeLongLong), Value: workerID},
+				{Type: uint16(mysql.FieldTypeString), Value: uid},
+			})
+			resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+			if err != nil {
+				t.Fatalf("worker_id=%d err=%v", workerID, err)
+			}
+			if !ok {
+				return false, 0
+			}
+			return true, okLastIDOf(resp)
+		}
+		if ok, id := call(1, "99999999-9999-4999-8999-999999999901"); ok {
+			t.Fatalf("worker_id=1 at pause 0 must refuse (never steal pause 1 or worker_id=2), got id=%d", id)
+		}
+		if ok, id := call(2, "99999999-9999-4999-8999-999999999902"); !ok || id != 402 {
+			t.Fatalf("worker_id=2 at pause 0: want ok=true id=402, got ok=%v id=%d", ok, id)
+		}
+		advanceToPause1(mm, true, t1, outside, recBase)
+		if ok, id := call(1, "99999999-9999-4999-8999-999999999903"); !ok || id != 301 {
+			t.Fatalf("worker_id=1 at pause 1: want ok=true id=301, got ok=%v id=%d", ok, id)
 		}
 	})
 

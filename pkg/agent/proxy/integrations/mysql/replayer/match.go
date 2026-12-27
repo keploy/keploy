@@ -6905,23 +6905,27 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			}
 		}
 	}
-	if !reclaimed && outside && matchedMock != nil && opts.probed == nil {
-		outsideMatchedViaMask := (req.Header.Type == sCOM_QUERY && !queryMatched && matchedQueryUsedMask) ||
-			(req.Header.Type == sCOM_STMT_EXEC && !stmtMatched && matchedExecUsedMask)
-		outsideExactMatch := !opts.outsideSecondLook
-		if outsideExactMatch {
-			switch req.Header.Type {
-			case sCOM_QUERY, sCOM_STMT_PREP:
-				outsideExactMatch = queryMatched || outsideMatchedViaMask
-			case sCOM_STMT_EXEC:
-				outsideExactMatch = stmtMatched || outsideMatchedViaMask || (matchedMock == defExecMock || matchedMock == defExecMockTest)
-			case sCOM_STMT_CLOSE:
-				outsideExactMatch = closeExactMatch
-			case sCOM_INIT_DB:
-				outsideExactMatch = initDbExactMatch
+	if !reclaimed && matchedMock != nil && opts.probed == nil {
+		if outside {
+			outsideMatchedViaMask := (req.Header.Type == sCOM_QUERY && !queryMatched && matchedQueryUsedMask) ||
+				(req.Header.Type == sCOM_STMT_EXEC && !stmtMatched && matchedExecUsedMask)
+			outsideExactMatch := !opts.outsideSecondLook
+			if outsideExactMatch {
+				switch req.Header.Type {
+				case sCOM_QUERY, sCOM_STMT_PREP:
+					outsideExactMatch = queryMatched || outsideMatchedViaMask
+				case sCOM_STMT_EXEC:
+					outsideExactMatch = stmtMatched || outsideMatchedViaMask || (matchedMock == defExecMock || matchedMock == defExecMockTest)
+				case sCOM_STMT_CLOSE:
+					outsideExactMatch = closeExactMatch
+				case sCOM_INIT_DB:
+					outsideExactMatch = initDbExactMatch
+				}
 			}
-		}
-		if !outsideMatchedViaMask && !outsideExactMatch {
+			if !outsideMatchedViaMask && !outsideExactMatch {
+				noteMySQLOutsideServe(logger, mockDb, matchedMock.Name)
+			}
+		} else if outsideFilterReadPicked {
 			noteMySQLOutsideServe(logger, mockDb, matchedMock.Name)
 		}
 	}

@@ -457,6 +457,12 @@ func MySQLOutsideCacheRetainedForTest(db integrations.MockMemDb) int {
 	return mysqlOutsideCacheRetained(db)
 }
 
+// IsMySQLOutsideUsedForTest reports whether name is marked used in either
+// MySQL outside-pool ledger on db.
+func IsMySQLOutsideUsedForTest(db integrations.MockMemDb, name string) bool {
+	return isMySQLOutsideUsedByEitherLedger(db, name)
+}
+
 // MySQLZeroNoiseQuickLiteralMismatchForTest exposes
 // mysqlZeroNoiseQuickLiteralMismatch for unit testing its quote/escape/comment
 // bail-out guards directly.

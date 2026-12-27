@@ -371,7 +371,7 @@ func decideMySQLOutsidePauseMock(
 	inOpenTest bool,
 	sharedEval **mysqlOutsideSecondLookEval,
 ) (*models.Mock, mysqlOutsidePauseOutcome) {
-	if len(cands) == 0 || liveSQL == "" || req.Header == nil || integrations.MockReplaySession(mockDb) {
+	if len(cands) == 0 || liveSQL == "" || req.Header == nil || integrations.MockReplaySession(mockDb) || isMySQLScopedMockReplayWithoutExactView(mockDb) {
 		return nil, mysqlOutsidePauseNoMatch
 	}
 	reqType := req.Header.Type
@@ -545,8 +545,21 @@ func decideMySQLOutsidePauseMock(
 		}
 		if slEval != nil && slEval.quickRejectPlainIntMismatch(m) {
 			if !mysqlOutsideWriteBelongsToAnyTest(mockDb, m) {
-				plainIntNonFitCount++
-				if inOpenTest {
+				if seenPtr == nil {
+					seenPtr = make(map[*models.Mock]struct{}, len(cands))
+				}
+				if _, dup := seenPtr[m]; !dup {
+					seenPtr[m] = struct{}{}
+					if m.Name != "" {
+						if seenName == nil {
+							seenName = make(map[string]struct{}, len(cands))
+						}
+						if _, dupName := seenName[m.Name]; dupName {
+							continue
+						}
+						seenName[m.Name] = struct{}{}
+					}
+					plainIntNonFitCount++
 					nonFitCands = append(nonFitCands, mysqlOutsidePauseCand{mock: m, fits: false})
 				}
 			}
@@ -985,14 +998,14 @@ func decideMySQLOutsidePauseMock(
 		}
 		switch dec.Action {
 		case integrations.OutsidePauseAsToday:
-			// No-data shape (such as heartbeats whose answers are identical
-			// apart from timestamps and wire receipts): for time-only, marked,
-			// or list-order calls, serve unused fitting recordings first in
-			// recorded order, then repeat the latest fitting recording so N+1
-			// heartbeats answer in "1 2 3 3 3" order. New UUID/ID writes keep
-			// once-per-recording semantics scoped strictly to fitting mocks so
-			// another worker's non-fitting recording is never stolen.
-			if !dec.AnswersHasData && mysqlAllOpenTestOutsideDiffsAllowed(repDiffs) {
+			// No-data shape (such as heartbeats and status-only plain-OK
+			// writes whose answers are identical apart from timestamps and
+			// wire receipts): between tests (and in open tests for allowed
+			// time-only/marked/list-order diffs), serve unused fitting
+			// recordings first in recorded order, then repeat the latest
+			// fitting recording so N+1 calls keep answering with the worker's
+			// own OK without ever stealing another worker's recording.
+			if !dec.AnswersHasData && (!inOpenTest || mysqlAllOpenTestOutsideDiffsAllowed(repDiffs)) {
 				if picked := pickMySQLNoDataOutsideRepeatMock(mockDb, fittingGroup, getBaseOpts().ClockZonePin); picked != nil {
 					return picked, mysqlOutsidePauseServed
 				}
@@ -1077,6 +1090,21 @@ func decideMySQLOutsidePauseMock(
 		}
 	}
 	return nil, mysqlOutsidePauseRefused
+}
+
+// isMySQLScopedMockReplayWithoutExactView reports whether mockDb is running
+// SDK-scoped mock replay (SetScopedSuite / SetScopeMocks without an exact
+// sequence view or advancing RunPlace). Such sessions have no live pause
+// schedule and must fall through to released v3.13.23 behavior rather than
+// refusing on a stale pause index.
+func isMySQLScopedMockReplayWithoutExactView(mockDb integrations.MockMemDb) bool {
+	if mockDb == nil {
+		return false
+	}
+	if _, hasExactView := integrations.SequenceViewOf(mockDb); hasExactView {
+		return false
+	}
+	return integrations.IsOutsideTest(mockDb)
 }
 
 // pickMySQLNoDataOutsideRepeatMock serves the earliest unused recording of a
