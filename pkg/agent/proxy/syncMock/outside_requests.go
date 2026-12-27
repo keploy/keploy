@@ -52,6 +52,7 @@ func (m *SyncMockManager) SetWindowsOpenLate() {
 	}
 	m.mu.Lock()
 	m.windowsOpenLate = true
+	m.windowsOpenLateAtomic.Store(true)
 	m.mu.Unlock()
 }
 
