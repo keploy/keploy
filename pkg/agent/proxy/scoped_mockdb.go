@@ -686,6 +686,16 @@ func (s *scopedMockDb) OutsidePoolRevision(kind models.Kind) uint64 {
 
 var _ integrations.OutsidePoolRevisionReader = (*scopedMockDb)(nil)
 
+func (s *scopedMockDb) OutsidePoolStructuralRevision(kind models.Kind) uint64 {
+	if !s.passThrough() && (s.live || s.src != nil) {
+		return s.elsewhereGen()
+	}
+	rev, _ := integrations.OutsidePoolStructuralRevision(s.MockMemDb, kind)
+	return rev
+}
+
+var _ integrations.OutsidePoolStructuralRevisionReader = (*scopedMockDb)(nil)
+
 // Background, SpentBackground, PairingCandidates and ClaimPairing forward the
 // store's background serving (integrations.ExactBackground, Pairing): a
 // view made before exact serving began reads the bare manager's, nil and
