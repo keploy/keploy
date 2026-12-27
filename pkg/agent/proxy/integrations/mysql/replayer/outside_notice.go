@@ -1240,7 +1240,7 @@ func getMySQLOutsideSnapshot(db integrations.MockMemDb) (*mysqlOutsideSnapshot, 
 		return nil, false, nil
 	}
 	rev, hasRev := integrations.OutsidePoolRevision(db, models.MySQL)
-	canCache := hasRev && rev != 0 && integrations.KeptGeneration(rev) && integrations.ExactServing(db)
+	canCache := hasRev && rev != 0 && integrations.KeptGeneration(rev)
 	if canCache {
 		if kept, ok := integrations.Keep(db, mysqlOutsideCacheSlot{}, func() any {
 			return &mysqlOutsideCache{}

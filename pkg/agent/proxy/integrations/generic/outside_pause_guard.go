@@ -447,7 +447,7 @@ func isTDSShapeDiscriminatorColumn(col string) bool {
 // static identifier string literals such as 'beat'/'one' so distinct row kinds
 // never share one pause shape).
 func normalizeTDSSQLForShapeKey(sqlText string) string {
-	cleaned := stripSQLCommentsPreserveQuotedIdents(sqlText, true)
+	cleaned := stripSQLCommentsPreserveQuotedIdents(sqlText, false)
 	cleaned = ruleADateRe.ReplaceAllString(cleaned, "${1}<date>${2}")
 	cleaned = ruleAYearMonthRe.ReplaceAllString(cleaned, "${1}<ym>${2}")
 	var keepStrLit []bool
@@ -856,7 +856,7 @@ func matchOutsideChangedWrite(
 	// In non-exact mode (KEPLOY_PROVEN off), CloseActiveTestWindow leaves
 	// OutsideTestView false while clearing IsTestWindowActive on the root
 	// MockManager. Treat that closed window as between-tests so pause-scoped
-	// outside writes go through DecideOutsideChangedCall.
+	// outside writes still go through DecideOutsideChangedCall.
 	inOpenTest := !integrations.OutsideTestView(mockDb) && !genericIsNonExactWindowClosed(mockDb)
 	work := 0
 	limitHit := false
@@ -1112,7 +1112,9 @@ func matchOutsideChangedWrite(
 			}
 			blocked := !genericReleasedWouldAnswer(m, reqBuff)
 			if !blocked {
-				if recRaw, okR := mockRecordedRawBounded(m); okR && outsideRuleAViolatesChangedWHOGuard(recRaw, liveRaw, baseOpts) {
+				if recRaw, okR := mockRecordedRawBounded(m); okR &&
+					(outsideRuleAViolatesChangedWHOGuard(recRaw, liveRaw, baseOpts) ||
+						outsideNonFitViolatesKnownRecordedValue(recRaw, liveRaw, baseOpts)) {
 					blocked = true
 				}
 			}
@@ -1329,10 +1331,80 @@ func matchOutsideChangedWrite(
 								nonFitBlocked[m] = true
 							}
 						}
-						if len(nonFitBlocked) > 0 {
-							reqIsUsed = func(m *models.Mock) bool {
-								return isUsed(m) || nonFitBlocked[m]
+					}
+					// Isolate recordings matching the caller's exact identity
+					// fields (WHO and worker-like keys only) across ALL eligible
+					// candidates (used and unused, every pause). Paths are sorted
+					// for determinism and isolation applies only when the
+					// conjunction across all narrowing identity fields leaves at
+					// least one candidate; on contradiction, abstain cleanly.
+					idPaths := make([]string, 0, len(liveOwnerFields))
+					for path, lv := range liveOwnerFields {
+						lv = strings.TrimSpace(lv)
+						if lv == "" || (lv[0] == '{' && lv[len(lv)-1] == '}') || exempt(path) ||
+							!isOutsideNonFitIdentityField(path, fieldNames[path]) ||
+							isNumericLikeGuardVal(lv) || isOutsideGuardIgnorableToken(lv) {
+							continue
+						}
+						idPaths = append(idPaths, path)
+					}
+					sort.Strings(idPaths)
+					var narrowing []string
+					for _, path := range idPaths {
+						lv := strings.TrimSpace(liveOwnerFields[path])
+						hasMatch, hasDiff := false, false
+						for _, m := range nonFitEligible {
+							if nonFitBlocked[m] {
+								continue
 							}
+							rv, okV := valueAt(m, path)
+							if !okV {
+								continue
+							}
+							if strings.TrimSpace(rv) == lv {
+								hasMatch = true
+							} else {
+								hasDiff = true
+							}
+						}
+						if hasMatch && hasDiff {
+							narrowing = append(narrowing, path)
+						}
+					}
+					if len(narrowing) > 0 {
+						matchAll := make([]bool, len(nonFitEligible))
+						kept := 0
+						for i, m := range nonFitEligible {
+							if nonFitBlocked[m] {
+								continue
+							}
+							okAll := true
+							for _, path := range narrowing {
+								lv := strings.TrimSpace(liveOwnerFields[path])
+								if rv, okV := valueAt(m, path); !okV || strings.TrimSpace(rv) != lv {
+									okAll = false
+									break
+								}
+							}
+							if okAll {
+								matchAll[i] = true
+								kept++
+							}
+						}
+						if kept > 0 {
+							for i, m := range nonFitEligible {
+								if !nonFitBlocked[m] && !matchAll[i] {
+									if nonFitBlocked == nil {
+										nonFitBlocked = make(map[*models.Mock]bool, len(nonFitEligible))
+									}
+									nonFitBlocked[m] = true
+								}
+							}
+						}
+					}
+					if len(nonFitBlocked) > 0 {
+						reqIsUsed = func(m *models.Mock) bool {
+							return isUsed(m) || nonFitBlocked[m]
 						}
 					}
 				}
@@ -1471,13 +1543,34 @@ func matchOutsideChangedWrite(
 			}
 		}
 		if !dec.AnswersHasData {
-			if !inOpenTest {
+			if !inOpenTest && integrations.OutsideTestView(mockDb) {
 				return nil, false, false, false, nil, genericDynamicScopeKey{}, false
 			}
-			last := shapeCands[len(shapeCands)-1]
-			if genericReleasedWouldAnswer(last, reqBuff) {
-				noteLimit(last)
-				return last, true, false, false, bindingsByMock[last], scopeKey, hasScope
+			allowedReceipt := func(c *models.Mock) bool {
+				if c == nil || !genericReleasedWouldAnswer(c, reqBuff) {
+					return false
+				}
+				if recRaw, okR := mockRecordedRawBounded(c); okR {
+					if outsideRuleAViolatesChangedWHOGuard(recRaw, liveRaw, baseOpts) ||
+						outsideNonFitViolatesKnownRecordedValue(recRaw, liveRaw, baseOpts) {
+						return false
+					}
+				}
+				return true
+			}
+			for i := len(shapeCands) - 1; i >= 0; i-- {
+				c := shapeCands[i]
+				if fitAllowed(c) && !nonFitBlocked[c] && allowedReceipt(c) {
+					noteLimit(c)
+					return c, true, false, false, bindingsByMock[c], scopeKey, hasScope
+				}
+			}
+			for i := len(shapeCands) - 1; i >= 0; i-- {
+				c := shapeCands[i]
+				if allowedReceipt(c) {
+					noteLimit(c)
+					return c, true, false, false, bindingsByMock[c], scopeKey, hasScope
+				}
 			}
 		}
 		if limitHit {
@@ -1587,6 +1680,36 @@ func extractGenericOutsideOwnerFields(raw []byte) (map[string]string, map[string
 			if sl.field != "" {
 				names[sl.key] = sl.field
 			}
+			trimmed := strings.TrimSpace(sl.val)
+			if len(trimmed) >= 2 && len(trimmed) <= 64*1024 && trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}' {
+				dec := json.NewDecoder(strings.NewReader(trimmed))
+				dec.UseNumber()
+				var obj map[string]any
+				if dec.Decode(&obj) == nil && len(obj) > 0 && len(obj) <= 64 {
+					for k, v := range obj {
+						switch strings.ToLower(k) {
+						case "op", "action", "method", "cmd", "table", "collection", "key", "path", "topic", "index", "entity", "resource":
+							continue
+						}
+						var sv string
+						switch tv := v.(type) {
+						case string:
+							sv = strings.TrimSpace(tv)
+						case json.Number:
+							sv = strings.TrimSpace(tv.String())
+						case bool:
+							sv = strconv.FormatBool(tv)
+						case nil:
+							sv = "null"
+						default:
+							continue
+						}
+						pk := "tdsjson:" + sl.key + ":" + k
+						vals[pk] = sv
+						names[pk] = k
+					}
+				}
+			}
 		}
 		if len(vals) > 0 {
 			return vals, names
@@ -1683,6 +1806,10 @@ func genericAllowChangedValue(
 	if integrations.AllowOutsideRecordingChangedValueWithKind(
 		db, mk, verdict, kind, markedNoise, isWrite, integrations.OutsideRecordingWriteAllow,
 	) {
+		return true
+	}
+	if db != nil && mk != nil && isWrite && (verdict == dynamicval.VerdictAppMinted || markedNoise) &&
+		genericIsNonExactWindowClosed(db) && isNonExactClosedWindowOwnCandidate(db, mk) {
 		return true
 	}
 	if db == nil || mk == nil || verdict != dynamicval.VerdictUnclear {
@@ -1820,6 +1947,144 @@ func collectOpenTestBgWriteCandidates(mockDb integrations.MockMemDb, bgUnf []*mo
 	return out
 }
 
+// isNonExactClosedWindowOwnCandidate reports whether m is an unused test-owned
+// recording belonging to the test that just ended (in default mode after
+// CloseActiveTestWindow), so a late async write from the finished test still
+// gets its own recording before the pause guard runs without reusing a used
+// recording or stealing from a later test.
+func isNonExactClosedWindowOwnCandidate(db integrations.MockMemDb, m *models.Mock) bool {
+	if m == nil || genericOutsideMockBelongsToNoTest(db, m) {
+		return false
+	}
+	if integrations.IsRecordingUsed(db, m) || isOutsideServedOnDB(db, m) {
+		return false
+	}
+	root := unwrapGenericBaseDB(db)
+	if root == nil {
+		root = db
+	}
+	curPause, sched, hasSched := integrations.CurrentPauseIndex(root)
+	if !hasSched || sched == nil {
+		return true
+	}
+	if curPause <= 0 {
+		return false
+	}
+	endedIdx := curPause - 1
+	if endedIdx >= sched.Len() {
+		endedIdx = sched.Len() - 1
+	}
+	place := models.PlaceOf(m)
+	if place.IsZero() {
+		return false
+	}
+	if idx, _, owned := sched.OwnerOf(place, models.MockWindowEdgeSkew); owned {
+		return idx == endedIdx
+	}
+	win := sched.Window(endedIdx)
+	return !win.Start.IsZero() && !win.End.IsZero() && !place.Before(win.Start) && !place.After(win.End)
+}
+
+func isNumericLikeGuardVal(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return false
+	}
+	if s[0] == '-' || s[0] == '+' {
+		s = s[1:]
+		if s == "" {
+			return false
+		}
+	}
+	digits := 0
+	dots := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			digits++
+			continue
+		}
+		if c == '.' {
+			dots++
+			if dots > 1 {
+				return false
+			}
+			continue
+		}
+		return false
+	}
+	return digits > 0
+}
+
+// isOutsideNonFitIdentityField reports whether a field extracted from an
+// outside write is a WHO or worker/caller identity key (never a free-form
+// status/state/note field). Used to scope both non-fit owner isolation and
+// the non-fit known-recorded-value guard so non-identity text changes never
+// refuse or cross-route a worker's write.
+func isOutsideNonFitIdentityField(path, fieldName string) bool {
+	name := strings.TrimSpace(fieldName)
+	if name == "" {
+		if idx := strings.LastIndexByte(path, ':'); idx >= 0 && idx+1 < len(path) {
+			name = strings.TrimSpace(path[idx+1:])
+		}
+	}
+	if name == "" {
+		return false
+	}
+	if isOutsideWHOKey(name) {
+		return true
+	}
+	switch normalizeOutsideWHOKey(name) {
+	case "worker", "workerid", "workername",
+		"service", "servicename",
+		"job", "jobname",
+		"client", "clientid", "clientname",
+		"consumer", "consumerid",
+		"producer", "producerid",
+		"agent", "agentid",
+		"sender", "senderid",
+		"source", "partition", "shard",
+		"node", "pod", "instance", "host", "hostname":
+		return true
+	}
+	return false
+}
+
+// outsideNonFitViolatesKnownRecordedValue blocks a non-fitting outside write
+// candidate when a differing WHO or worker-like identity value in the live
+// request is known from another recording (IsKnownRecordedValue), enforcing
+// that a foreign identity stays refused without refusing non-identity text
+// changes (e.g. state or note).
+func outsideNonFitViolatesKnownRecordedValue(recRaw, liveRaw []byte, baseOpts dynamicval.Options) bool {
+	if baseOpts.IsKnownRecordedValue == nil || isGenericOutsideHandshakeOrLogin(liveRaw) {
+		return false
+	}
+	recFields, _ := extractGenericOutsideOwnerFields(recRaw)
+	liveFields, liveNames := extractGenericOutsideOwnerFields(liveRaw)
+	if len(liveFields) == 0 {
+		return false
+	}
+	refTime := baseOpts.Now
+	for path, lv := range liveFields {
+		lv = strings.TrimSpace(lv)
+		if lv == "" || (lv[0] == '{' && lv[len(lv)-1] == '}') {
+			continue
+		}
+		if rv, ok := recFields[path]; ok && strings.TrimSpace(rv) == lv {
+			continue
+		}
+		if !isOutsideNonFitIdentityField(path, liveNames[path]) ||
+			isNumericLikeGuardVal(lv) || isOutsideGuardIgnorableToken(lv) ||
+			isGenericOutsideOwnerFieldExempt(path, liveNames[path], lv, refTime) {
+			continue
+		}
+		if baseOpts.IsKnownRecordedValue(lv) {
+			return true
+		}
+	}
+	return false
+}
+
 // isTDSReadPacketBuf is an O(1) cheap guard that skips candidate collection
 // for non-TDS protocols on the open-test hot path.
 func isTDSReadPacketBuf(reqBuff [][]byte) bool {
@@ -1902,7 +2167,7 @@ func openTestTDSOutsideReadAllowed(
 	if !okRec || len(recRaw) == 0 {
 		return false, nil
 	}
-	if !outsideRuleACandidateAllowedWithMode(mockDb, cand, liveRaw, allCands, poolCache, baseOpts, true, true) {
+	if !outsideRuleACandidateAllowedWithMode(mockDb, cand, nil, liveRaw, allCands, poolCache, baseOpts, true, true) {
 		return false, nil
 	}
 	if bytes.Equal(recRaw, liveRaw) {
@@ -2429,9 +2694,10 @@ func matchOpenTestOutsideChangedRead(
 }
 
 // genericReleasedWouldAnswer reports whether released v3.13.23 similarity
-// selection (Guard 0: 0.9 filtered / 0.4 unfiltered) would answer reqBuff
-// with m, ensuring exhausted heartbeat/as-today repeats never answer a call
-// that v3.13.23 itself refuses.
+// selection (Guard 0: 0.9 filtered / 0.4 unfiltered; config-typed outside
+// recordings use 0.4 just as v3.13.23 staged them in unfiltered) would answer
+// reqBuff with m, ensuring exhausted heartbeat/as-today repeats never answer a
+// call that v3.13.23 itself refuses.
 func genericReleasedWouldAnswer(m *models.Mock, reqBuff [][]byte) bool {
 	if m == nil {
 		return false
@@ -2441,7 +2707,7 @@ func genericReleasedWouldAnswer(m *models.Mock, reqBuff [][]byte) bool {
 		return true
 	}
 	threshold := 0.4
-	if m.TestModeInfo.IsFiltered {
+	if m.TestModeInfo.IsFiltered && m.Spec.Metadata["type"] != "config" {
 		threshold = 0.9
 	}
 	if findBinaryMatch(single, reqBuff, threshold) != -1 {

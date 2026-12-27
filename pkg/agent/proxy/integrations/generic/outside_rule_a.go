@@ -176,7 +176,7 @@ func outsideRuleASecondLook(
 	baseOpts dynamicval.Options,
 	isRead bool,
 ) ([]models.Payload, bool) {
-	return outsideRuleASecondLookWithMeta(ctx, logger, mockDb, reqBuff, filtered, unfiltered, baseOpts, isRead, nil)
+	return outsideRuleASecondLookWithMeta(ctx, logger, mockDb, reqBuff, filtered, unfiltered, baseOpts, isRead, nil, nil)
 }
 
 func outsideRuleASecondLookWithMeta(
@@ -189,6 +189,7 @@ func outsideRuleASecondLookWithMeta(
 	baseOpts dynamicval.Options,
 	isRead bool,
 	cachedPoolMeta *outsideRuleAPoolMetaCache,
+	snap *genericOutsideSnapshot,
 ) ([]models.Payload, bool) {
 	if ctx != nil && ctx.Err() != nil {
 		return nil, false
@@ -212,24 +213,52 @@ func outsideRuleASecondLookWithMeta(
 	if baseOpts.Now.IsZero() {
 		baseOpts.Now = integrations.AppClockNow(mockDb, time.Now())
 	}
-	allCands := make([]*models.Mock, 0, len(filtered)+len(unfiltered))
-	allCands = append(allCands, filtered...)
-	allCands = append(allCands, unfiltered...)
+	var allCands []*models.Mock
+	allCandsReady := false
+	getAllCands := func() []*models.Mock {
+		if allCandsReady {
+			return allCands
+		}
+		allCandsReady = true
+		switch {
+		case len(filtered) == 0:
+			allCands = unfiltered
+		case len(unfiltered) == 0:
+			allCands = filtered
+		default:
+			allCands = make([]*models.Mock, 0, len(filtered)+len(unfiltered))
+			allCands = append(allCands, filtered...)
+			allCands = append(allCands, unfiltered...)
+		}
+		return allCands
+	}
 	echo, echoEp, _, _ := getGenericDynamicEcho(mockDb)
 	poolCache := cachedPoolMeta
+	sentReq := newSentRequest(reqBuff)
+	isRootSnap := snap != nil && mockDb != nil && mockDb == unwrapGenericRootDB(mockDb)
 	accept := func(cand *models.Mock) bool {
 		if cand == nil {
 			return false
 		}
-		if !isRead && !isGenericOutsideHandshakeOrLogin(liveRaw) &&
+		recRaw, okRec := mockRecordedRawBounded(cand)
+		isEqualOrMasked := okRec && len(liveRaw) > 0 && bytes.Equal(recRaw, liveRaw)
+		if !isEqualOrMasked && len(cand.Noise) > 0 {
+			nc := util.NewNoiseChecker(cand.Noise)
+			isEqualOrMasked = sentReq.isRecorded(cand.Spec.GenericRequests, nc, false) ||
+				sentReq.isRecordedMasked(cand.Spec.GenericRequests, nc)
+		}
+		if !isEqualOrMasked && !isRead && !isGenericOutsideHandshakeOrLogin(liveRaw) &&
 			integrations.S12Background(mockDb) &&
 			cand.Spec.Metadata[models.MetadataLifetimeKey] == models.MetadataLifetimePerTest &&
 			integrations.IsRecordingUsed(mockDb, cand) {
 			return false
 		}
+		if isEqualOrMasked {
+			return true
+		}
 		candOpts := baseOpts
 		candOpts.RecordedAt = cand.Spec.ReqTimestampMock
-		return outsideRuleACandidateAllowed(mockDb, cand, liveRaw, allCands, &poolCache, candOpts, isRead)
+		return outsideRuleACandidateAllowed(mockDb, cand, sentReq, liveRaw, getAllCands(), &poolCache, candOpts, isRead)
 	}
 	// Config-typed outside-every-test filtered recordings (which v3.13.23
 	// placed in unfiltered at threshold 0.4) remain eligible at the 0.4 tier
@@ -239,12 +268,15 @@ func outsideRuleASecondLookWithMeta(
 		if len(filt) == 0 {
 			return unf
 		}
+		if isRootSnap && len(snap.getRootConfigFilteredOutside(mockDb)) == 0 {
+			return unf
+		}
 		var extra []*models.Mock
 		for _, m := range filt {
 			if m == nil || m.Spec.Metadata["type"] != "config" {
 				continue
 			}
-			if outsideMockOwnedByTest(mockDb, m) || !integrations.IsOutsideEveryTestRecording(mockDb, m) {
+			if snap.isOwnedByTest(mockDb, m) || !integrations.IsOutsideEveryTestRecording(mockDb, m) {
 				continue
 			}
 			extra = append(extra, m)
@@ -294,10 +326,16 @@ func outsideRuleASecondLookWithMeta(
 		if len(list) < 2 || mockDb == nil {
 			return list
 		}
+		if isRootSnap {
+			rootOwned := snap.getRootOwned(mockDb)
+			if len(rootOwned) == 0 || len(rootOwned) == len(snap.pool) {
+				return list
+			}
+		}
 		var owned []*models.Mock
 		var clean []*models.Mock
 		for i, m := range list {
-			if outsideMockOwnedByTest(mockDb, m) {
+			if snap.isOwnedByTest(mockDb, m) {
 				if clean == nil {
 					clean = make([]*models.Mock, 0, len(list))
 					clean = append(clean, list[:i]...)
@@ -309,14 +347,13 @@ func outsideRuleASecondLookWithMeta(
 				clean = append(clean, m)
 			}
 		}
-		if len(owned) == 0 {
+		if len(owned) == 0 || len(clean) == 0 {
 			return list
 		}
 		return append(clean, owned...)
 	}
 	if canFuseReleasedCheck {
 		orderedFilt := deferTestOwnedToBack(echo.secondLookOrder(echoEp, filtered))
-		orderedUnf := deferTestOwnedToBack(echo.secondLookOrder(echoEp, appendConfigFiltered(unfiltered, filtered)))
 		if len(orderedFilt) > 0 {
 			if idx := findExactMatchOutcomeFilteredWithHit(orderedFilt, reqBuff, accept, &releasedHit); idx != -1 {
 				matched = orderedFilt[idx]
@@ -324,11 +361,41 @@ func outsideRuleASecondLookWithMeta(
 				matched = orderedFilt[idx]
 			}
 		}
-		if matched == nil && len(orderedUnf) > 0 {
-			if idx := findExactMatchOutcomeFilteredWithHit(orderedUnf, reqBuff, accept, &releasedHit); idx != -1 {
-				matched = orderedUnf[idx]
-			} else if idx := findBinaryMatchFilteredWithHit(orderedUnf, reqBuff, liveRaw, 0.4, accept, &releasedHit, rejectKeyFn); idx != -1 {
-				matched = orderedUnf[idx]
+		if matched == nil && isRootSnap && cachedPoolMeta != nil &&
+			len(unfiltered) >= 64 && len(unfiltered) == len(snap.unfiltered) &&
+			&unfiltered[0] == &snap.unfiltered[0] &&
+			len(snap.unfilteredByKey) > 0 && len(snap.unkeyedUnfiltered) == 0 &&
+			len(snap.getRootConfigFilteredOutside(mockDb)) == 0 {
+			if bucket := snap.unfilteredByKey[sentKey(reqBuff)]; len(bucket) > 0 {
+				matchBucketExact := func(m *models.Mock) bool {
+					if !sentReq.isRecorded(m.Spec.GenericRequests, nil, true) {
+						return false
+					}
+					releasedHit = true
+					return accept(m)
+				}
+				nb, filteredOwned := snap.filterNonOwnedBucket(mockDb, bucket)
+				if len(nb) > 0 {
+					matched = echo.secondLookPickExact(echoEp, nb, matchBucketExact)
+				}
+				if matched == nil && filteredOwned {
+					matched = echo.secondLookPickExact(echoEp, bucket, func(m *models.Mock) bool {
+						if !snap.isOwnedByTest(mockDb, m) {
+							return false
+						}
+						return matchBucketExact(m)
+					})
+				}
+			}
+		}
+		if matched == nil {
+			orderedUnf := deferTestOwnedToBack(echo.secondLookOrder(echoEp, appendConfigFiltered(unfiltered, filtered)))
+			if len(orderedUnf) > 0 {
+				if idx := findExactMatchOutcomeFilteredWithHit(orderedUnf, reqBuff, accept, &releasedHit); idx != -1 {
+					matched = orderedUnf[idx]
+				} else if idx := findBinaryMatchFilteredWithHit(orderedUnf, reqBuff, liveRaw, 0.4, accept, &releasedHit, rejectKeyFn); idx != -1 {
+					matched = orderedUnf[idx]
+				}
 			}
 		}
 	} else {
@@ -469,10 +536,10 @@ func outsideRuleAStreamRecordedSetFallback(
 			if len(cands) == 0 {
 				cands = []*models.Mock{m}
 			}
-			return outsideRuleACandidateAllowed(mockDb, m, liveRaw, cands, poolCache, candOpts, isRead)
+			return outsideRuleACandidateAllowed(mockDb, m, req, liveRaw, cands, poolCache, candOpts, isRead)
 		}
 		if m.TestModeInfo.IsFiltered {
-			if req.isRecorded(m.Spec.GenericRequests, nc, false) {
+			if req.isRecorded(m.Spec.GenericRequests, nc, false) || (len(m.Noise) > 0 && req.isRecordedMasked(m.Spec.GenericRequests, nc)) {
 				if checkAllowed() {
 					bestFiltMock = m
 					return false
@@ -493,7 +560,7 @@ func outsideRuleAStreamRecordedSetFallback(
 			}
 			return true
 		}
-		if req.isRecorded(m.Spec.GenericRequests, nc, false) {
+		if req.isRecorded(m.Spec.GenericRequests, nc, false) || (len(m.Noise) > 0 && req.isRecordedMasked(m.Spec.GenericRequests, nc)) {
 			if bestUnfExact == nil && checkAllowed() {
 				bestUnfExact = m
 			}
@@ -585,7 +652,7 @@ func findExactMatchOutcomeFilteredWithHit(tcsMocks []*models.Mock, reqBuffs [][]
 			}
 		}
 		nc := util.NewNoiseChecker(mock.Noise)
-		if req.isRecorded(mock.Spec.GenericRequests, nc, false) {
+		if req.isRecorded(mock.Spec.GenericRequests, nc, false) || (len(mock.Noise) > 0 && req.isRecordedMasked(mock.Spec.GenericRequests, nc)) {
 			if anyHit != nil {
 				*anyHit = true
 			}
@@ -887,11 +954,11 @@ func mockRecordedRawBounded(cand *models.Mock) ([]byte, bool) {
 	return recPrefix, true
 }
 
-func outsideRuleACandidateAllowed(mockDb integrations.MockMemDb, cand *models.Mock, liveRaw []byte, allCands []*models.Mock, poolCache **outsideRuleAPoolMetaCache, baseOpts dynamicval.Options, isRead bool) bool {
-	return outsideRuleACandidateAllowedWithMode(mockDb, cand, liveRaw, allCands, poolCache, baseOpts, isRead, false)
+func outsideRuleACandidateAllowed(mockDb integrations.MockMemDb, cand *models.Mock, sentReq *sentRequest, liveRaw []byte, allCands []*models.Mock, poolCache **outsideRuleAPoolMetaCache, baseOpts dynamicval.Options, isRead bool) bool {
+	return outsideRuleACandidateAllowedWithMode(mockDb, cand, sentReq, liveRaw, allCands, poolCache, baseOpts, isRead, false)
 }
 
-func outsideRuleACandidateAllowedWithMode(mockDb integrations.MockMemDb, cand *models.Mock, liveRaw []byte, allCands []*models.Mock, poolCache **outsideRuleAPoolMetaCache, baseOpts dynamicval.Options, isRead bool, maskInlineNumbers bool) bool {
+func outsideRuleACandidateAllowedWithMode(mockDb integrations.MockMemDb, cand *models.Mock, sentReq *sentRequest, liveRaw []byte, allCands []*models.Mock, poolCache **outsideRuleAPoolMetaCache, baseOpts dynamicval.Options, isRead bool, maskInlineNumbers bool) bool {
 	if len(liveRaw) == 0 {
 		return false
 	}
@@ -901,6 +968,12 @@ func outsideRuleACandidateAllowedWithMode(mockDb integrations.MockMemDb, cand *m
 	}
 	if bytes.Equal(recRaw, liveRaw) {
 		return true
+	}
+	if len(cand.Noise) > 0 && sentReq != nil {
+		nc := util.NewNoiseChecker(cand.Noise)
+		if sentReq.isRecorded(cand.Spec.GenericRequests, nc, false) || sentReq.isRecordedMasked(cand.Spec.GenericRequests, nc) {
+			return true
+		}
 	}
 	if outsideRuleAViolatesSameThingGuard(recRaw, liveRaw, baseOpts, isRead) {
 		return false

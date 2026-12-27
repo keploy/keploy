@@ -4606,7 +4606,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			// every unowned one, and the FIFO and definitive candidates of
 			// the live query above the rest.
 			(keyedExec && !keyedExecParam && (defExecMock != nil || paramsOnlyMockWindow != nil ||
-				fallbacks.windowPick() != nil || fallbacks.anyPick() != nil)) ||
+				fallbacks.windowPick() != nil || (!outside && fallbacks.anyPick() != nil))) ||
 			// A COM_QUERY's walk that stopped at an exact match the open test
 			// does not own (queryUnowned: exact serving alone, which zeroes the
 			// window, so no window pass runs) has compared every unanswered
@@ -4621,9 +4621,11 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			(req.Header.Type == sCOM_STMT_CLOSE && matchedMock != nil) ||
 			// An outside-of-test keyed COM_STMT_EXECUTE pass already visited
 			// every recording of this exact SQL statement; skip the full pool
-			// scan when no other recorded EXECUTE statement could match via
-			// dynamic table rename or reordered write columns.
-			(outsideKeyedPass && !giantMySQL && req.Header.Type == sCOM_STMT_EXEC && liveExec.identity != "" &&
+			// scan when strict exact matching (or outside second look) disables
+			// cross-statement score / params-only fallbacks and no other
+			// recorded EXECUTE statement could match via dynamic table rename
+			// or reordered write columns.
+			((strictExact || opts.outsideSecondLook) && outsideKeyedPass && !giantMySQL && req.Header.Type == sCOM_STMT_EXEC && liveExec.identity != "" &&
 				!outsideSnap.hasUnnamedExec(outsideCache) && (mysqlCandidates > 0 || opts.outsideSecondLook) &&
 				!outsideSnap.hasOtherMatchingExecStmt(liveStmtQuery, outsideWriteStrict))
 		if !firstPass || settled {
@@ -9451,6 +9453,9 @@ func tryMySQLAppStartRecordedSetMiss(
 			return -1, false
 		}
 		if m.TestModeInfo.Lifetime == models.LifetimePerTest && !m.TestModeInfo.LifetimeDerived {
+			return -1, false
+		}
+		if isMySQLOutsideUsedByEitherLedger(mockDb, m.Name) {
 			return -1, false
 		}
 		if isWriteCmd && mysqlOutsideWriteBelongsToAnyTest(mockDb, m) {

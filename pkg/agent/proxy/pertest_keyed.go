@@ -49,8 +49,9 @@ func (m *MockManager) rangePerTestMocksWithKeyIn(v *exactView, ix *integrations.
 			gapFrom, hasGap := windows.GapBefore(start)
 			keeps = func(mk *models.Mock) bool { return inRecordedWindow(mk, start, end, gapFrom, hasGap, windows) }
 		}
+		hideUnscoped := m.hidesUnscopedSpent()
 		tree.rangeKeyed(ix, key, func(mk *models.Mock) bool {
-			if !keeps(mk) || m.unscopedHidden(mk) {
+			if !keeps(mk) || (hideUnscoped && m.isUnscopedSpent(mk.Name)) {
 				return true
 			}
 			return fn(mk)

@@ -465,7 +465,7 @@ func TestAStartUpExecuteEndsItsWalkAtItsStartUpRecording(t *testing.T) {
 		}
 		examined[whole] = n
 	}
-	if examined[false] != 3 || examined[true] != 5 {
-		t.Fatalf("the walk examined %d candidates and the whole walk %d; want 3 (up to startup-exec-5) and 5 (the whole pool, gap1-exec-5 among them)", examined[false], examined[true])
+	if examined[false] != 2 || examined[true] != 5 {
+		t.Fatalf("the walk examined %d candidates and the whole walk %d; want 2 (outside-pool EXECUTE bucket up to startup-exec-5, skipping PREPARE) and 5 (the whole pool, gap1-exec-5 among them)", examined[false], examined[true])
 	}
 }

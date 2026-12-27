@@ -1122,6 +1122,10 @@ func mysqlAllSameCanonicalNoDataAnswer(group []mysqlOutsidePauseCand) bool {
 // sequence view or advancing RunPlace). Such sessions have no live pause
 // schedule and must fall through to released v3.13.23 behavior rather than
 // refusing on a stale pause index.
+//
+// Default-mode keploy test (not an SDK-scoped mock replay suite, with a
+// recorded window schedule or closed test window) is NOT scoped mock replay
+// and must enforce the shared outside-pause guard.
 func isMySQLScopedMockReplayWithoutExactView(mockDb integrations.MockMemDb) bool {
 	if mockDb == nil {
 		return false
@@ -1129,7 +1133,18 @@ func isMySQLScopedMockReplayWithoutExactView(mockDb integrations.MockMemDb) bool
 	if _, hasExactView := integrations.SequenceViewOf(mockDb); hasExactView {
 		return false
 	}
-	return integrations.IsOutsideTest(mockDb)
+	if !integrations.IsOutsideTest(mockDb) {
+		return false
+	}
+	if !integrations.IsScopedSuite(mockDb) {
+		if _, _, hasSched := integrations.CurrentPauseIndex(mockDb); hasSched {
+			return false
+		}
+		if mockDb.HasFirstTestFired() {
+			return false
+		}
+	}
+	return true
 }
 
 // pickMySQLNoDataOutsideRepeatMock serves the earliest unused recording of a

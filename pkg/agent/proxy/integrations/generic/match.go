@@ -52,7 +52,13 @@ import (
 // DeleteFilteredMock / DeleteStartupMock for single-shot mocks, or
 // MarkMockAsUsed for reusable startup mocks under ExactMatching (and under
 // ExactServing as fallback) so a valid match neither misses nor spins.
-func consumeGenericMock(serving, mockDb integrations.MockMemDb, matched, updated *models.Mock, useOutsidePool, isAheadCall bool) bool {
+func consumeGenericMock(serving, mockDb integrations.MockMemDb, matched, updated *models.Mock, useOutsidePool, isAheadCall bool) (consumed bool) {
+	if mockDb != nil && !integrations.ExactServing(mockDb) {
+		if echo, _, _, _ := getGenericDynamicEcho(mockDb); echo != nil {
+			finish := echo.beginNonExactConsume()
+			defer func() { finish(consumed) }()
+		}
+	}
 	if serving.UpdateUnFilteredMock(matched, updated) {
 		return true
 	}
@@ -131,7 +137,9 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 	var dynBaseOpts dynamicval.Options
 	dynBaseOptsReady := false
 	var refused map[any]struct{}
+	const maxNonExactSnapRetries = 512
 	attempt := 0
+	snapRetries := 0
 	transientConsumeRetries := 0
 	reqKey := sentKey(reqBuff)
 	for {
@@ -148,6 +156,9 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 				attempt++
 				if snap == nil {
 					return false, nil, nil
+				}
+				if attempt == 1 {
+					genericStagedSnapHits.Add(1)
 				}
 
 				// 1. Ahead recordings (next-test owned): literal byte-for-byte
@@ -243,6 +254,35 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 							return true, respDisk, nil
 						}
 					}
+					// Default mode right after CloseActiveTestWindow: a late
+					// async write from the test that just ended still gets its
+					// own unused in-window recording before the gap pause guard
+					// runs, matching the non-exact slow path.
+					if matched == nil && genericIsNonExactWindowClosed(mockDb) && len(snap.pool) > 0 {
+						var closedOwn []*models.Mock
+						for _, m := range snap.pool {
+							if m == nil || isRefusedMock(refused, m) || cache.isUsed(m.Name) {
+								continue
+							}
+							if isNonExactClosedWindowOwnCandidate(mockDb, m) {
+								closedOwn = append(closedOwn, m)
+							}
+						}
+						if len(closedOwn) > 0 {
+							if !dynBaseOptsReady {
+								dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
+								dynBaseOptsReady = true
+							}
+							dynOut := findDynamicValMatchOutcomeWithOptsClosedOwn(ctx, closedOwn, reqBuff, mockDb, dynBaseOpts, logger)
+							if dynOut.index != -1 {
+								matched = closedOwn[dynOut.index]
+								outsideBindings = dynOut.bindings
+								outsideScopeKey = dynOut.scopeKey
+								outsideHasScope = dynOut.hasScope
+								changedOutsideMatch = true
+							}
+						}
+					}
 					// If the only exact literal match is already used, check
 					// whether an unused fitting recording of the same shape
 					// remains; never override an equal repeat with a refusal
@@ -324,14 +364,14 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						ruleAUnf := orderOutsideGenericCandidates(snap.unfiltered, nil, cache, 0, appStartCutoff)
 						if len(snap.filtered) > 0 {
 							if promoted := orderOutsideGenericCandidates(snap.filtered, nil, cache, 2, appStartCutoff); len(promoted) > 0 {
-								ruleAUnf = append(ruleAUnf, promoted...)
+								ruleAUnf = appendOutsideMocks(ruleAUnf, promoted)
 							}
 						}
 						var cachedMeta *outsideRuleAPoolMetaCache
 						if !outsideRuleABypassFastPathForTest.Load() && snap != nil && (cache == nil || !cache.hasAnyDeleted()) {
 							cachedMeta = snap.getRuleAPoolMeta()
 						}
-						if respA, okA := outsideRuleASecondLookWithMeta(ctx, logger, mockDb, reqBuff, ruleAFilt, ruleAUnf, dynBaseOpts, false, cachedMeta); okA {
+						if respA, okA := outsideRuleASecondLookWithMeta(ctx, logger, mockDb, reqBuff, ruleAFilt, ruleAUnf, dynBaseOpts, false, cachedMeta, snap); okA {
 							return true, respA, nil
 						}
 					}
@@ -340,7 +380,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 				if outsideClockDate && len(snap.filtered) > 0 {
 					ordered := orderOutsideGenericCandidates(snap.filtered, refused, cache, 1, appStartCutoff)
 					if !mockReplayOutside {
-						ordered = filterOutsideNoTestOwned(mockDb, ordered)
+						ordered = filterOutsideNoTestOwnedWithSnap(mockDb, snap, ordered)
 					}
 					if len(ordered) > 0 {
 						if !dynBaseOptsReady {
@@ -355,16 +395,31 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						}
 					}
 				}
+				skipOwned := !mockReplayOutside && !genericBeforeFirstTest(mockDb)
 				var skipOwnedInPause func(*models.Mock) bool
-				if !mockReplayOutside && !genericBeforeFirstTest(mockDb) {
+				useSnapNonOwned := skipOwned && snap != nil && mockDb == unwrapGenericRootDB(mockDb)
+				if skipOwned && !useSnapNonOwned {
 					skipOwnedInPause = func(m *models.Mock) bool {
 						return outsideMockOwnedByTest(mockDb, m)
 					}
 				}
+				pickPauseBucket := func(bucket []*models.Mock, promMode int) *models.Mock {
+					if len(bucket) == 0 {
+						return nil
+					}
+					if useSnapNonOwned {
+						nb, filtered := snap.filterNonOwnedBucket(mockDb, bucket)
+						if len(nb) == 0 {
+							return nil
+						}
+						return pickOutsideGenericExactWithCursorKey(snap, nb, genericBucketCursorKey{first: bucket[0], nonOwned: filtered}, sentReq, refused, cache, promMode, appStartCutoff, nil)
+					}
+					return pickOutsideGenericExact(snap, bucket, sentReq, refused, cache, promMode, appStartCutoff, skipOwnedInPause)
+				}
 				if matched == nil {
-					matched = pickOutsideGenericExact(snap, snap.filteredByKey[reqKey], sentReq, refused, cache, 1, appStartCutoff, skipOwnedInPause)
+					matched = pickPauseBucket(snap.filteredByKey[reqKey], 1)
 					if matched == nil && len(snap.unkeyedFiltered) > 0 {
-						matched = pickOutsideGenericExact(snap, snap.unkeyedFiltered, sentReq, refused, cache, 1, appStartCutoff, skipOwnedInPause)
+						matched = pickPauseBucket(snap.unkeyedFiltered, 1)
 					}
 				}
 				if matched != nil {
@@ -403,11 +458,11 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					if len(snap.filtered) > 0 {
 						promoted := orderOutsideGenericCandidates(snap.filtered, refused, cache, 2, appStartCutoff)
 						if len(promoted) > 0 {
-							ordered = append(ordered, promoted...)
+							ordered = appendOutsideMocks(ordered, promoted)
 						}
 					}
 					if !mockReplayOutside {
-						ordered = filterOutsideNoTestOwned(mockDb, ordered)
+						ordered = filterOutsideNoTestOwnedWithSnap(mockDb, snap, ordered)
 					}
 					if len(ordered) > 0 {
 						if !dynBaseOptsReady {
@@ -423,15 +478,15 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					}
 				}
 				if matched == nil {
-					matched = pickOutsideGenericExact(snap, snap.unfilteredByKey[reqKey], sentReq, refused, cache, 0, appStartCutoff, skipOwnedInPause)
+					matched = pickPauseBucket(snap.unfilteredByKey[reqKey], 0)
 					if matched == nil && len(snap.filteredByKey[reqKey]) > 0 {
-						matched = pickOutsideGenericExact(snap, snap.filteredByKey[reqKey], sentReq, refused, cache, 2, appStartCutoff, skipOwnedInPause)
+						matched = pickPauseBucket(snap.filteredByKey[reqKey], 2)
 					}
 					if matched == nil && len(snap.unkeyedUnfiltered) > 0 {
-						matched = pickOutsideGenericExact(snap, snap.unkeyedUnfiltered, sentReq, refused, cache, 0, appStartCutoff, skipOwnedInPause)
+						matched = pickPauseBucket(snap.unkeyedUnfiltered, 0)
 					}
 					if matched == nil && len(snap.unkeyedFiltered) > 0 {
-						matched = pickOutsideGenericExact(snap, snap.unkeyedFiltered, sentReq, refused, cache, 2, appStartCutoff, skipOwnedInPause)
+						matched = pickPauseBucket(snap.unkeyedFiltered, 2)
 					}
 				}
 				matchedUsed := matched != nil && (cache.isUsed(matched.Name) || integrations.IsRecordingUsed(mockDb, matched))
@@ -453,7 +508,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						if len(snap.filtered) > 0 {
 							promoted := orderOutsideGenericCandidates(snap.filtered, refused, cache, 2, appStartCutoff)
 							if len(promoted) > 0 {
-								ordered = append(ordered, promoted...)
+								ordered = appendOutsideMocks(ordered, promoted)
 							}
 						}
 						if len(ordered) > 0 {
@@ -497,14 +552,14 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					ruleAUnf := orderOutsideGenericCandidates(snap.unfiltered, nil, cache, 0, appStartCutoff)
 					if len(snap.filtered) > 0 {
 						if promoted := orderOutsideGenericCandidates(snap.filtered, nil, cache, 2, appStartCutoff); len(promoted) > 0 {
-							ruleAUnf = append(ruleAUnf, promoted...)
+							ruleAUnf = appendOutsideMocks(ruleAUnf, promoted)
 						}
 					}
 					var cachedMeta *outsideRuleAPoolMetaCache
 					if !outsideRuleABypassFastPathForTest.Load() && snap != nil && (cache == nil || !cache.hasAnyDeleted()) {
 						cachedMeta = snap.getRuleAPoolMeta()
 					}
-					if respA, okA := outsideRuleASecondLookWithMeta(ctx, logger, mockDb, reqBuff, ruleAFilt, ruleAUnf, dynBaseOpts, isReadReq(), cachedMeta); okA {
+					if respA, okA := outsideRuleASecondLookWithMeta(ctx, logger, mockDb, reqBuff, ruleAFilt, ruleAUnf, dynBaseOpts, isReadReq(), cachedMeta, snap); okA {
 						return true, respA, nil
 					}
 				}
@@ -519,11 +574,12 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 			if exact && attempt == 0 && !outside && !integrations.OutsideTestView(mockDb) && genericStoreViewKept(mockDb) {
 				if gen, hasGen := integrations.StagingGenerationOf(mockDb, models.GENERIC); hasGen && gen != 0 && integrations.KeptGeneration(gen) {
 					if echo, _, snapScopeKey, _ := getGenericDynamicEcho(mockDb); echo != nil {
-						snap, snapErr := echo.getOrBuildStagedSnapshot(mockDb, snapScopeKey, gen)
+						snap, snapErr := echo.getOrBuildStagedSnapshot(ctx, mockDb, snapScopeKey, gen)
 						if snapErr != nil {
 							return false, nil, fmt.Errorf("error while getting session mocks: %w", snapErr)
 						}
 						if snap != nil {
+							genericStagedSnapHits.Add(1)
 							attempt++
 							sentReqVal := sentRequest{pieces: reqBuff, total: totalBytes(reqBuff)}
 							sentReq := &sentReqVal
@@ -550,7 +606,8 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 								updatedMock := *matched
 								updatedMock.TestModeInfo.IsFiltered = false
 								updatedMock.TestModeInfo.SortOrder = pkg.GetNextSortNum()
-								if !consumeOwnAndRecordLive(serving, mockDb, matched, &updatedMock, useOutsidePool, outside, reqBuff, reqKey) {
+								consumed := consumeOwnAndRecordLive(serving, mockDb, matched, &updatedMock, useOutsidePool, outside, reqBuff, reqKey)
+								if !consumed {
 									snap.markGone(matched)
 									markRefused(&refused, matched)
 									continue
@@ -573,7 +630,8 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 								updatedMock := *matched
 								updatedMock.TestModeInfo.IsFiltered = false
 								updatedMock.TestModeInfo.SortOrder = pkg.GetNextSortNum()
-								if !consumeOwnAndRecordLive(serving, mockDb, matched, &updatedMock, useOutsidePool, outside, reqBuff, reqKey) {
+								consumed := consumeOwnAndRecordLive(serving, mockDb, matched, &updatedMock, useOutsidePool, outside, reqBuff, reqKey)
+								if !consumed {
 									snap.markGone(matched)
 									markRefused(&refused, matched)
 									continue
@@ -610,23 +668,30 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 									}
 									var nextOwn *models.Mock
 									ff, fo, fa, _ := snap.cursors()
-									for _, cand := range snap.filtered[ff:] {
-										if cand == nil || snap.isGone(cand) || isRefusedMock(refused, cand) {
-											continue
+									if lastKey, okLast := recordedKey(lastOwn); okLast {
+										nextOwn = snap.pickLiteralByRecorded(snap.filteredSingle, snap.filteredMulti, lastKey, lastOwn, refused)
+										if nextOwn == nil {
+											nextOwn = snap.pickLiteralByRecorded(snap.ownUnfSingle, snap.ownUnfMulti, lastKey, lastOwn, refused)
 										}
-										if sameRequests(cand.Spec.GenericRequests, lastOwn.Spec.GenericRequests) {
-											nextOwn = cand
-											break
-										}
-									}
-									if nextOwn == nil {
-										for _, cand := range snap.ownUnf[fo:] {
+									} else {
+										for _, cand := range snap.filtered[ff:] {
 											if cand == nil || snap.isGone(cand) || isRefusedMock(refused, cand) {
 												continue
 											}
 											if sameRequests(cand.Spec.GenericRequests, lastOwn.Spec.GenericRequests) {
 												nextOwn = cand
 												break
+											}
+										}
+										if nextOwn == nil {
+											for _, cand := range snap.ownUnf[fo:] {
+												if cand == nil || snap.isGone(cand) || isRefusedMock(refused, cand) {
+													continue
+												}
+												if sameRequests(cand.Spec.GenericRequests, lastOwn.Spec.GenericRequests) {
+													nextOwn = cand
+													break
+												}
 											}
 										}
 									}
@@ -636,10 +701,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 											dynBaseOptsReady = true
 										}
 										if !dynBaseOpts.MockReplay && !integrations.MockReplaySession(mockDb) {
-											skipFn := func(m *models.Mock) bool {
-												return snap.isGone(m) || isRefusedMock(refused, m)
-											}
-											nextOwn = findNextUnusedSameRecordedCall(lastOwn, snap.ownAll[fa:], skipFn)
+											nextOwn = snap.findNextUnusedSameRecordedCall(lastOwn, fa, refused)
 										}
 									}
 									if nextOwn != nil {
@@ -650,8 +712,14 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 										updatedMock.TestModeInfo.IsFiltered = false
 										updatedMock.TestModeInfo.SortOrder = pkg.GetNextSortNum()
 										if !consumeOwnAndRecordLive(serving, mockDb, nextOwn, &updatedMock, useOutsidePool, outside, reqBuff, reqKey) {
-											echo.invalidateStagedSnapshot(snapScopeKey, gen)
+											snap.markGone(nextOwn)
 											markRefused(&refused, nextOwn)
+											if snap.nonExact && snapRetries < maxNonExactSnapRetries {
+												snapRetries++
+												attempt = 0
+											} else if !snap.nonExact {
+												echo.invalidateStagedSnapshot(snapScopeKey, gen)
+											}
 											continue
 										}
 										snap.markGone(nextOwn)
@@ -702,8 +770,14 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 											return false, nil, err
 										}
 										if !consumeOwnAndRecordLive(serving, mockDb, matched, &updatedMock, useOutsidePool, outside, reqBuff, reqKey) {
-											echo.invalidateStagedSnapshot(snapScopeKey, gen)
+											snap.markGone(matched)
 											markRefused(&refused, matched)
+											if snap.nonExact && snapRetries < maxNonExactSnapRetries {
+												snapRetries++
+												attempt = 0
+											} else if !snap.nonExact {
+												echo.invalidateStagedSnapshot(snapScopeKey, gen)
+											}
 											continue
 										}
 										snap.markGone(matched)
@@ -712,6 +786,22 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 											recordGenericDynamicBindings(mockDb, dynOut)
 										}
 										noteGenericDynamicValServe(logger, mockDb, updatedMock.Name, dynOut)
+										return true, responseMock, nil
+									}
+									// Default mode outside any open test (at
+									// app start or between tests, mapped or
+									// unmapped): an equal write sent once more
+									// than recorded repeats its last own answer
+									// with one notice, matching v3.13.23 and the
+									// slow path. Inside an open test, refusal
+									// holds (ruling 15).
+									if snap.nonExact && genericIsNonExactWindowClosed(mockDb) {
+										responseMock := make([]models.Payload, len(lastOwn.Spec.GenericResponses))
+										copy(responseMock, lastOwn.Spec.GenericResponses)
+										responseMock = rewriteAMQP091ResponseChannel(lastOwn.Spec.GenericRequests, reqBuff, responseMock)
+										stateServed(ctx, lastOwn, reqBuff)
+										noteGenericOutsideEqualWriteRepeat(logger, mockDb, genericOutsideWriteShape(reqBuff), lastOwn.Name)
+										logger.Debug("Repeated equal write outside test answered from own last recording", zap.String("Mock", lastOwn.Name))
 										return true, responseMock, nil
 									}
 									// Unconfirmed AMQP no-reply publishes and
@@ -738,7 +828,8 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 								updatedMock := *matched
 								updatedMock.TestModeInfo.IsFiltered = false
 								updatedMock.TestModeInfo.SortOrder = pkg.GetNextSortNum()
-								if !consumeGenericMock(serving, mockDb, matched, &updatedMock, useOutsidePool, false) {
+								consumed := consumeGenericMock(serving, mockDb, matched, &updatedMock, useOutsidePool, false)
+								if !consumed {
 									if shouldMarkBgGoneInSnap(mockDb, matched) {
 										snap.markGone(matched)
 									}
@@ -803,8 +894,14 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 								updatedMock.TestModeInfo.IsFiltered = false
 								updatedMock.TestModeInfo.SortOrder = pkg.GetNextSortNum()
 								if !consumeOwnAndRecordLive(serving, mockDb, maskedFiltered, &updatedMock, useOutsidePool, outside, reqBuff, reqKey) {
-									echo.invalidateStagedSnapshot(snapScopeKey, gen)
+									snap.markGone(maskedFiltered)
 									markRefused(&refused, maskedFiltered)
+									if snap.nonExact && snapRetries < maxNonExactSnapRetries {
+										snapRetries++
+										attempt = 0
+									} else if !snap.nonExact {
+										echo.invalidateStagedSnapshot(snapScopeKey, gen)
+									}
 									continue
 								}
 								snap.markGone(maskedFiltered)
@@ -823,8 +920,14 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 								updatedMock.TestModeInfo.IsFiltered = false
 								updatedMock.TestModeInfo.SortOrder = pkg.GetNextSortNum()
 								if !consumeOwnAndRecordLive(serving, mockDb, maskedOwnUnf, &updatedMock, useOutsidePool, outside, reqBuff, reqKey) {
-									echo.invalidateStagedSnapshot(snapScopeKey, gen)
+									snap.markGone(maskedOwnUnf)
 									markRefused(&refused, maskedOwnUnf)
+									if snap.nonExact && snapRetries < maxNonExactSnapRetries {
+										snapRetries++
+										attempt = 0
+									} else if !snap.nonExact {
+										echo.invalidateStagedSnapshot(snapScopeKey, gen)
+									}
 									continue
 								}
 								snap.markGone(maskedOwnUnf)
@@ -844,8 +947,16 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 									updatedMock.TestModeInfo.IsFiltered = false
 									updatedMock.TestModeInfo.SortOrder = pkg.GetNextSortNum()
 									if !consumeGenericMock(serving, mockDb, maskedBg, &updatedMock, useOutsidePool, false) {
-										echo.invalidateStagedSnapshot(snapScopeKey, gen)
+										if shouldMarkBgGoneInSnap(mockDb, maskedBg) {
+											snap.markGone(maskedBg)
+										}
 										markRefused(&refused, maskedBg)
+										if snap.nonExact && snapRetries < maxNonExactSnapRetries {
+											snapRetries++
+											attempt = 0
+										} else if !snap.nonExact {
+											echo.invalidateStagedSnapshot(snapScopeKey, gen)
+										}
 										continue
 									}
 									if shouldMarkBgGoneInSnap(mockDb, maskedBg) {
@@ -883,7 +994,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 							//   (c) unused background -> (c2) spent background.
 							if isReadReq() {
 								if fa < len(snap.ownAll) {
-									if ownNorm, okOwn := findNormalizedReadMatch(snap.ownAll[fa:], reqBuff, dynBaseOpts, skipFn); okOwn {
+									if ownNorm, okOwn := snap.findNormalizedReadMatch(reqBuff, fa, dynBaseOpts, refused); okOwn {
 										responseMock := make([]models.Payload, len(ownNorm.Spec.GenericResponses))
 										copy(responseMock, ownNorm.Spec.GenericResponses)
 										responseMock = rewriteAMQP091ResponseChannel(ownNorm.Spec.GenericRequests, reqBuff, responseMock)
@@ -894,8 +1005,14 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 											return false, nil, err
 										}
 										if !consumeOwnAndRecordLive(serving, mockDb, ownNorm, &updatedMock, useOutsidePool, outside, reqBuff, reqKey) {
-											echo.invalidateStagedSnapshot(snapScopeKey, gen)
+											snap.markGone(ownNorm)
 											markRefused(&refused, ownNorm)
+											if snap.nonExact && snapRetries < maxNonExactSnapRetries {
+												snapRetries++
+												attempt = 0
+											} else if !snap.nonExact {
+												echo.invalidateStagedSnapshot(snapScopeKey, gen)
+											}
 											continue
 										}
 										snap.markGone(ownNorm)
@@ -906,7 +1023,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 								}
 								if ansOwn, okAns := findNormalizedAnsweredOwnRead(mockDb, reqBuff, dynBaseOpts); okAns {
 									if fa < len(snap.ownAll) {
-										if nextOwn := findNextUnusedSameRecordedCall(ansOwn, snap.ownAll[fa:], skipFn); nextOwn != nil {
+										if nextOwn := snap.findNextUnusedSameRecordedCall(ansOwn, fa, refused); nextOwn != nil {
 											responseMock := make([]models.Payload, len(nextOwn.Spec.GenericResponses))
 											copy(responseMock, nextOwn.Spec.GenericResponses)
 											responseMock = rewriteAMQP091ResponseChannel(nextOwn.Spec.GenericRequests, reqBuff, responseMock)
@@ -917,8 +1034,14 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 												return false, nil, err
 											}
 											if !consumeOwnAndRecordLive(serving, mockDb, nextOwn, &updatedMock, useOutsidePool, outside, reqBuff, reqKey) {
-												echo.invalidateStagedSnapshot(snapScopeKey, gen)
+												snap.markGone(nextOwn)
 												markRefused(&refused, nextOwn)
+												if snap.nonExact && snapRetries < maxNonExactSnapRetries {
+													snapRetries++
+													attempt = 0
+												} else if !snap.nonExact {
+													echo.invalidateStagedSnapshot(snapScopeKey, gen)
+												}
 												continue
 											}
 											snap.markGone(nextOwn)
@@ -945,8 +1068,16 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 											return false, nil, err
 										}
 										if !consumeGenericMock(serving, mockDb, bgNorm, &updatedMock, useOutsidePool, false) {
-											echo.invalidateStagedSnapshot(snapScopeKey, gen)
+											if shouldMarkBgGoneInSnap(mockDb, bgNorm) {
+												snap.markGone(bgNorm)
+											}
 											markRefused(&refused, bgNorm)
+											if snap.nonExact && snapRetries < maxNonExactSnapRetries {
+												snapRetries++
+												attempt = 0
+											} else if !snap.nonExact {
+												echo.invalidateStagedSnapshot(snapScopeKey, gen)
+											}
 											continue
 										}
 										if shouldMarkBgGoneInSnap(mockDb, bgNorm) {
@@ -973,29 +1104,39 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 							echoState, echoEp, echoScope, echoHasScope := getGenericDynamicEcho(mockDb)
 							nonExactWrite := genericIsNonExactRealStore(mockDb) && isGenericOutsideWriteRequest(mockDb, reqBuff)
 							nonExactClosedWrite := nonExactWrite && genericIsNonExactWindowClosed(mockDb)
+							var nonExactOutsideSet map[*models.Mock]bool
 							var nonExactOutsideBg []*models.Mock
-							if !nonExactClosedWrite && fa < len(snap.ownAll) {
-								ownDyn := snap.ownAll[fa:]
-								ownLeaf := snap.ownLeafHint(fa, echoState, echoEp)
-								if nonExactWrite {
-									ownDyn, nonExactOutsideBg = splitNonExactOutsideWrites(mockDb, ownDyn)
-									ownLeaf = nil
-								}
-								if len(ownDyn) > 0 {
-									dynOut = findDynamicValMatchOutcomeWithOptsSkippingBucket(ctx, ownDyn, reqBuff, mockDb, dynBaseOpts, logger, !snap.hasUnmaskedOwn, skipFn, ownLeaf)
-									if dynOut.index != -1 {
-										matched = ownDyn[dynOut.index]
+							if nonExactWrite {
+								nonExactOutsideSet, nonExactOutsideBg = snap.nonExactOutsidePartition(mockDb)
+							}
+							ownSkipFn := skipFn
+							if nonExactClosedWrite {
+								ownSkipFn = func(m *models.Mock) bool {
+									if skipFn(m) || nonExactOutsideSet[m] {
+										return true
 									}
+									return !isNonExactClosedWindowOwnCandidate(mockDb, m)
+								}
+							} else if len(nonExactOutsideSet) > 0 {
+								ownSkipFn = func(m *models.Mock) bool {
+									return skipFn(m) || nonExactOutsideSet[m]
 								}
 							}
+							runOwnWriteDyn := func() {
+								if fa >= len(snap.ownAll) {
+									return
+								}
+								dynOut = findDynamicValMatchOutcomeWithOptsSkippingBucket(ctx, snap.ownAll[fa:], reqBuff, mockDb, dynBaseOpts, logger, !snap.hasUnmaskedOwn, ownSkipFn, snap.ownLeafHint(fa, echoState, echoEp))
+								if dynOut.index != -1 {
+									matched = snap.ownAll[fa+dynOut.index]
+								}
+							}
+							runOwnWriteDyn()
+							bgSnapRefuse := false
 							if matched == nil && (nonExactClosedWrite || len(nonExactOutsideBg) > 0 || fb < len(snap.bgUnf) || isGenericOutsideWriteRequest(mockDb, reqBuff)) {
 								if isGenericOutsideWriteRequest(mockDb, reqBuff) {
 									bgPool := snap.bgUnf
-									if nonExactClosedWrite {
-										bgPool = make([]*models.Mock, 0, len(snap.ownAll)+len(snap.bgUnf))
-										bgPool = append(bgPool, snap.ownAll...)
-										bgPool = append(bgPool, snap.bgUnf...)
-									} else if len(nonExactOutsideBg) > 0 {
+									if len(nonExactOutsideBg) > 0 {
 										bgPool = make([]*models.Mock, 0, len(nonExactOutsideBg)+len(snap.bgUnf))
 										bgPool = append(bgPool, nonExactOutsideBg...)
 										bgPool = append(bgPool, snap.bgUnf...)
@@ -1005,7 +1146,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 										bgMatched, bgExhausted, bgRefusePause, _, bgBindings, bgScope, bgHasScope := matchOutsideChangedWrite(ctx, logger, mockDb, reqBuff, bgCands, refused, nil, dynBaseOpts)
 										if bgRefusePause {
 											if !isGenericNoReplyPublish(reqBuff, mode.amqpConfirmed) {
-												return false, nil, nil
+												bgSnapRefuse = true
 											}
 										} else if bgMatched != nil {
 											if err := ctx.Err(); err != nil {
@@ -1017,6 +1158,10 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 												claimEcho, claimEp, _, _ = getGenericDynamicEcho(mockDb)
 												if claimEcho != nil && !claimEcho.tryClaimOutsideWrite(claimEp, genericRefusedKey(bgMatched)) {
 													markRefused(&refused, bgMatched)
+													if snap.nonExact && snapRetries < maxNonExactSnapRetries {
+														snapRetries++
+														attempt = 0
+													}
 													continue
 												}
 											}
@@ -1027,12 +1172,21 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 											updatedMock.TestModeInfo.IsFiltered = false
 											updatedMock.TestModeInfo.SortOrder = pkg.GetNextSortNum()
 											if !bgExhausted {
-												if !consumeGenericMock(serving, mockDb, bgMatched, &updatedMock, useOutsidePool, false) {
+												consumed := consumeGenericMock(serving, mockDb, bgMatched, &updatedMock, useOutsidePool, false)
+												if !consumed {
 													if claimEcho != nil {
 														claimEcho.releaseOutsideWriteClaim(claimEp, genericRefusedKey(bgMatched))
 													}
-													echo.invalidateStagedSnapshot(snapScopeKey, gen)
+													if nonExactWrite || shouldMarkBgGoneInSnap(mockDb, bgMatched) {
+														snap.markGone(bgMatched)
+													}
 													markRefused(&refused, bgMatched)
+													if snap.nonExact && snapRetries < maxNonExactSnapRetries {
+														snapRetries++
+														attempt = 0
+													} else if !snap.nonExact {
+														echo.invalidateStagedSnapshot(snapScopeKey, gen)
+													}
 													continue
 												}
 												if nonExactWrite || shouldMarkBgGoneInSnap(mockDb, bgMatched) {
@@ -1087,6 +1241,9 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 									}
 								}
 							}
+							if matched == nil && bgSnapRefuse && (nonExactClosedWrite || fa >= len(snap.ownAll)) {
+								return false, nil, nil
+							}
 							// For known reads (including prepared SELECT EXECUTE), prefer an
 							// already-answered own read (checking next unused same recorded
 							// call first so NEW -> PAID -> PAID answers in order) or a
@@ -1098,7 +1255,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 									allowHandshakeUnclear := matched == nil && isGenericOutsideHandshakeOrLoginBuf(reqBuff)
 									if dynRead, readOut, okRead := findAnsweredOwnDynamicRead(ctx, mockDb, reqBuff, dynBaseOpts, logger, allowHandshakeUnclear); okRead {
 										if fa < len(snap.ownAll) {
-											if nextOwn := findNextUnusedSameRecordedCall(dynRead, snap.ownAll[fa:], skipFn); nextOwn != nil {
+											if nextOwn := snap.findNextUnusedSameRecordedCall(dynRead, fa, refused); nextOwn != nil {
 												responseMock := make([]models.Payload, len(nextOwn.Spec.GenericResponses))
 												copy(responseMock, nextOwn.Spec.GenericResponses)
 												responseMock = rewriteAMQP091ResponseChannel(nextOwn.Spec.GenericRequests, reqBuff, responseMock)
@@ -1109,8 +1266,14 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 													return false, nil, err
 												}
 												if !consumeOwnAndRecordLive(serving, mockDb, nextOwn, &updatedMock, useOutsidePool, outside, reqBuff, reqKey) {
-													echo.invalidateStagedSnapshot(snapScopeKey, gen)
+													snap.markGone(nextOwn)
 													markRefused(&refused, nextOwn)
+													if snap.nonExact && snapRetries < maxNonExactSnapRetries {
+														snapRetries++
+														attempt = 0
+													} else if !snap.nonExact {
+														echo.invalidateStagedSnapshot(snapScopeKey, gen)
+													}
 													continue
 												}
 												snap.markGone(nextOwn)
@@ -1158,8 +1321,31 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 									consumedOK = consumeOwnAndRecordLive(serving, mockDb, matched, &updatedMock, useOutsidePool, outside, reqBuff, reqKey)
 								}
 								if !consumedOK {
-									echo.invalidateStagedSnapshot(snapScopeKey, gen)
+									if !inBg || shouldMarkBgGoneInSnap(mockDb, matched) {
+										snap.markGone(matched)
+									}
 									markRefused(&refused, matched)
+									if !inBg && isReadReq() {
+										if dynRead, readOut, okRead := findAnsweredOwnDynamicRead(ctx, mockDb, reqBuff, dynBaseOpts, logger, isGenericOutsideHandshakeOrLoginBuf(reqBuff)); okRead {
+											if nextOwn := snap.findNextUnusedSameRecordedCall(dynRead, fa, refused); nextOwn == nil {
+												respRepeat := make([]models.Payload, len(dynRead.Spec.GenericResponses))
+												copy(respRepeat, dynRead.Spec.GenericResponses)
+												respRepeat = rewriteAMQP091ResponseChannel(dynRead.Spec.GenericRequests, reqBuff, respRepeat)
+												stateServed(ctx, dynRead, reqBuff)
+												if len(readOut.bindings) > 0 {
+													recordGenericDynamicBindings(mockDb, readOut)
+												}
+												noteGenericDynamicValServe(logger, mockDb, dynRead.Name, readOut)
+												return true, respRepeat, nil
+											}
+										}
+									}
+									if snap.nonExact && snapRetries < maxNonExactSnapRetries {
+										snapRetries++
+										attempt = 0
+									} else if !snap.nonExact {
+										echo.invalidateStagedSnapshot(snapScopeKey, gen)
+									}
 									continue
 								}
 								if !inBg || shouldMarkBgGoneInSnap(mockDb, matched) {
@@ -1269,8 +1455,9 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 				// (d) dynamicval app-made or unclear look-alikes.
 				var ownUnfiltered []*models.Mock
 				var bgUnfiltered []*models.Mock
+				inOpenTest := !outside && !integrations.OutsideTestView(mockDb)
 				for _, m := range unfilteredMocks {
-					if integrations.InBackground(mockDb, m.Name) {
+					if integrations.InBackground(mockDb, m.Name) || (!m.TestModeInfo.IsFiltered && !mockReplay && inOpenTest && integrations.IsOutsideEveryTestRecording(mockDb, m)) {
 						if hasGenericMorePagesMark(m.Spec.GenericResponses) && isPagedBgLent(mockDb, m) {
 							continue
 						}
@@ -1624,7 +1811,34 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 								dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
 								dynBaseOptsReady = true
 							}
-							matched, exhausted, refusePause, _, outsideBindings, outsideScopeKey, outsideHasScope := matchOutsideChangedWrite(ctx, logger, mockDb, reqBuff, poolCands, refused, nil, dynBaseOpts)
+							var matched *models.Mock
+							var exhausted, refusePause bool
+							var outsideBindings []genericDynamicBinding
+							var outsideScopeKey genericDynamicScopeKey
+							var outsideHasScope bool
+							if genericIsNonExactWindowClosed(mockDb) {
+								var closedOwn []*models.Mock
+								for _, m := range poolCands {
+									if m == nil || isRefusedMock(refused, m) {
+										continue
+									}
+									if isNonExactClosedWindowOwnCandidate(mockDb, m) {
+										closedOwn = append(closedOwn, m)
+									}
+								}
+								if len(closedOwn) > 0 {
+									dynOut := findDynamicValMatchOutcomeWithOptsClosedOwn(ctx, closedOwn, reqBuff, mockDb, dynBaseOpts, logger)
+									if dynOut.index != -1 {
+										matched = closedOwn[dynOut.index]
+										outsideBindings = dynOut.bindings
+										outsideScopeKey = dynOut.scopeKey
+										outsideHasScope = dynOut.hasScope
+									}
+								}
+							}
+							if matched == nil {
+								matched, exhausted, refusePause, _, outsideBindings, outsideScopeKey, outsideHasScope = matchOutsideChangedWrite(ctx, logger, mockDb, reqBuff, poolCands, refused, nil, dynBaseOpts)
+							}
 							if refusePause {
 								return false, nil, nil
 							}
@@ -1811,27 +2025,34 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 
 				nonExactWrite := genericIsNonExactRealStore(mockDb) && isGenericOutsideWriteRequest(mockDb, reqBuff)
 				nonExactClosedWrite := nonExactWrite && genericIsNonExactWindowClosed(mockDb)
+				ownTestWrites := ownExact
 				var nonExactOutsideBg []*models.Mock
-				if !nonExactClosedWrite && len(ownExact) > 0 {
-					ownDyn := ownExact
-					if nonExactWrite {
-						ownDyn, nonExactOutsideBg = splitNonExactOutsideWrites(mockDb, ownDyn)
-					}
-					if len(ownDyn) > 0 {
-						dynOut = findDynamicValMatchOutcomeWithOpts(ctx, ownDyn, reqBuff, mockDb, dynBaseOpts, logger)
-						if dynOut.index != -1 {
-							matched = ownDyn[dynOut.index]
+				if nonExactWrite && len(ownExact) > 0 {
+					ownTestWrites, nonExactOutsideBg = splitNonExactOutsideWrites(mockDb, ownExact)
+				}
+				if nonExactClosedWrite && len(ownTestWrites) > 0 {
+					filteredOwn := make([]*models.Mock, 0, len(ownTestWrites))
+					for _, m := range ownTestWrites {
+						if isNonExactClosedWindowOwnCandidate(mockDb, m) {
+							filteredOwn = append(filteredOwn, m)
 						}
 					}
+					ownTestWrites = filteredOwn
 				}
+				runSlowOwnWriteDyn := func() {
+					if len(ownTestWrites) == 0 {
+						return
+					}
+					dynOut = findDynamicValMatchOutcomeWithOpts(ctx, ownTestWrites, reqBuff, mockDb, dynBaseOpts, logger)
+					if dynOut.index != -1 {
+						matched = ownTestWrites[dynOut.index]
+					}
+				}
+				runSlowOwnWriteDyn()
 				if matched == nil && (nonExactClosedWrite || len(nonExactOutsideBg) > 0 || len(bgUnfiltered) > 0 || (genericExactMatching(mockDb) && isGenericOutsideWriteRequest(mockDb, reqBuff))) {
 					if genericExactMatching(mockDb) && isGenericOutsideWriteRequest(mockDb, reqBuff) {
 						bgPool := bgUnfiltered
-						if nonExactClosedWrite {
-							bgPool = make([]*models.Mock, 0, len(ownExact)+len(bgUnfiltered))
-							bgPool = append(bgPool, ownExact...)
-							bgPool = append(bgPool, bgUnfiltered...)
-						} else if len(nonExactOutsideBg) > 0 {
+						if len(nonExactOutsideBg) > 0 {
 							bgPool = make([]*models.Mock, 0, len(nonExactOutsideBg)+len(bgUnfiltered))
 							bgPool = append(bgPool, nonExactOutsideBg...)
 							bgPool = append(bgPool, bgUnfiltered...)
@@ -2182,6 +2403,9 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					if cand == nil {
 						return false
 					}
+					if bgPausedRefuse && (nonExactClosedWrite || genericOutsideMockBelongsToNoTest(mockDb, cand) || integrations.InBackground(mockDb, cand.Name)) {
+						return false
+					}
 					if isExactOrMaskedMatch(cand, reqBuff) {
 						return true
 					}
@@ -2193,7 +2417,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					}
 					return genericAllowChangedValue(mockDb, cand, dynamicval.VerdictUnclear, dynamicval.KindNone, false, !isReadReq())
 				}
-				if !mockReplay && !bgPausedRefuse && len(filteredMocks) > 0 {
+				if !mockReplay && len(filteredMocks) > 0 {
 					if idx := findExactMatchOutcomeFiltered(filteredMocks, reqBuff, lastDoorAllowed); idx != -1 {
 						lastDoorCand = filteredMocks[idx]
 					} else {
@@ -2202,7 +2426,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						}
 					}
 				}
-				if !mockReplay && !bgPausedRefuse && lastDoorCand == nil {
+				if !mockReplay && lastDoorCand == nil {
 					unfilteredAvail := make([]*models.Mock, 0, len(ownUnfiltered)+len(bgDoorUnfiltered))
 					unfilteredAvail = append(unfilteredAvail, ownUnfiltered...)
 					unfilteredAvail = append(unfilteredAvail, bgDoorUnfiltered...)
@@ -2300,7 +2524,32 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					poolCands := make([]*models.Mock, 0, len(filteredMocks)+len(unfilteredMocks))
 					poolCands = append(poolCands, filteredMocks...)
 					poolCands = append(poolCands, unfilteredMocks...)
-					if len(poolCands) > 0 {
+					if matched == nil && genericIsNonExactWindowClosed(mockDb) && len(poolCands) > 0 {
+						var closedOwn []*models.Mock
+						for _, m := range poolCands {
+							if m == nil || isRefusedMock(refused, m) {
+								continue
+							}
+							if isNonExactClosedWindowOwnCandidate(mockDb, m) {
+								closedOwn = append(closedOwn, m)
+							}
+						}
+						if len(closedOwn) > 0 {
+							if !dynBaseOptsReady {
+								dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
+								dynBaseOptsReady = true
+							}
+							dynOut := findDynamicValMatchOutcomeWithOptsClosedOwn(ctx, closedOwn, reqBuff, mockDb, dynBaseOpts, logger)
+							if dynOut.index != -1 {
+								matched = closedOwn[dynOut.index]
+								outsideBindings = dynOut.bindings
+								outsideScopeKey = dynOut.scopeKey
+								outsideHasScope = dynOut.hasScope
+								changedOutsideMatch = true
+							}
+						}
+					}
+					if (matched == nil || exactIsUsed) && len(poolCands) > 0 {
 						if !dynBaseOptsReady {
 							dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
 							dynBaseOptsReady = true
@@ -3039,39 +3288,48 @@ func outsideMockOwnedByTest(mockDb integrations.MockMemDb, m *models.Mock) bool 
 	if m.Spec.Metadata[models.MetadataLifetimeKey] == models.MetadataLifetimeSession {
 		return false
 	}
-	if raw, ok := mockRecordedRawBounded(m); ok && isGenericOutsideHandshakeOrLogin(raw) {
-		return false
-	}
+	owned := false
 	if to, ok := mockDb.(integrations.TestOwnership); ok {
-		if owned, known := to.OwnedByTest(m); known && owned {
-			return true
+		if o, known := to.OwnedByTest(m); known && o {
+			owned = true
 		}
 	} else if to, ok := root.(integrations.TestOwnership); ok {
-		if owned, known := to.OwnedByTest(m); known && owned {
-			return true
+		if o, known := to.OwnedByTest(m); known && o {
+			owned = true
 		}
 	}
-	if !m.Spec.ReqTimestampMock.IsZero() {
+	if !owned && !m.Spec.ReqTimestampMock.IsZero() {
 		if tw, ok := mockDb.(integrations.TestWindows); ok {
 			if inside, known := tw.InRecordedTestWindow(m.Spec.ReqTimestampMock); known && inside {
-				return true
+				owned = true
 			}
 		} else if tw, ok := root.(integrations.TestWindows); ok {
 			if inside, known := tw.InRecordedTestWindow(m.Spec.ReqTimestampMock); known && inside {
-				return true
+				owned = true
 			}
 		}
 	}
-	return false
+	if !owned {
+		return false
+	}
+	if raw, ok := mockRecordedRawBounded(m); ok && isGenericOutsideHandshakeOrLogin(raw) {
+		return false
+	}
+	return true
 }
 
-func filterOutsideNoTestOwned(mockDb integrations.MockMemDb, list []*models.Mock) []*models.Mock {
+func filterOutsideNoTestOwnedWithSnap(mockDb integrations.MockMemDb, snap *genericOutsideSnapshot, list []*models.Mock) []*models.Mock {
 	if len(list) == 0 || mockDb == nil {
 		return list
 	}
+	if snap != nil && mockDb == unwrapGenericRootDB(mockDb) {
+		if len(snap.getRootOwned(mockDb)) == 0 {
+			return list
+		}
+	}
 	var out []*models.Mock
 	for i, m := range list {
-		if outsideMockOwnedByTest(mockDb, m) {
+		if snap.isOwnedByTest(mockDb, m) {
 			if out == nil {
 				out = make([]*models.Mock, 0, len(list)-1)
 				out = append(out, list[:i]...)

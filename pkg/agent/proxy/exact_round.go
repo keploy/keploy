@@ -1255,7 +1255,7 @@ func (s *roundScope) DeleteFilteredMock(mock models.Mock) bool {
 }
 
 func (s *roundScope) deleteFilteredMockTracked(mock models.Mock, outside, suiteScoped bool, mode unscopedRelaxMode) bool {
-	return s.deleteFilteredMockWithTrack(mock, &s.g, outside && (suiteScoped || s.exact.scopedSuite.Load()), mode)
+	return s.deleteFilteredMockWithTrack(mock, &s.g, outside && s.isOutsideTestUnscoped(suiteScoped), mode)
 }
 
 func (s *roundScope) DeleteUnFilteredMock(mock models.Mock) bool {
@@ -1263,7 +1263,7 @@ func (s *roundScope) DeleteUnFilteredMock(mock models.Mock) bool {
 }
 
 func (s *roundScope) deleteUnFilteredMockTracked(mock models.Mock, outside, suiteScoped bool, mode unscopedRelaxMode) bool {
-	return s.deleteUnFilteredMockWithTrack(mock, &s.g, outside && (suiteScoped || s.exact.scopedSuite.Load()), mode)
+	return s.deleteUnFilteredMockWithTrack(mock, &s.g, outside && s.isOutsideTestUnscoped(suiteScoped), mode)
 }
 
 func (s *roundScope) DeleteStartupMock(mock models.Mock) bool {
@@ -1271,7 +1271,7 @@ func (s *roundScope) DeleteStartupMock(mock models.Mock) bool {
 }
 
 func (s *roundScope) deleteStartupMockTracked(mock models.Mock, outside, suiteScoped bool, mode unscopedRelaxMode) bool {
-	return s.deleteStartupMockWithTrack(mock, &s.g, true, outside && (suiteScoped || s.exact.scopedSuite.Load()), mode)
+	return s.deleteStartupMockWithTrack(mock, &s.g, true, outside && s.isOutsideTestUnscoped(suiteScoped), mode)
 }
 
 func (s *roundScope) UpdateUnFilteredMock(old, new *models.Mock) bool {
@@ -1279,7 +1279,7 @@ func (s *roundScope) UpdateUnFilteredMock(old, new *models.Mock) bool {
 }
 
 func (s *roundScope) updateUnFilteredMockTracked(old, new *models.Mock, outside, suiteScoped bool, mode unscopedRelaxMode) bool {
-	return s.updateUnFilteredMockWithTrack(old, new, &s.g, outside && (suiteScoped || s.exact.scopedSuite.Load()), mode)
+	return s.updateUnFilteredMockWithTrack(old, new, &s.g, outside && s.isOutsideTestUnscoped(suiteScoped), mode)
 }
 
 func (s *roundScope) MarkMockAsUsed(mock models.Mock) bool {
@@ -1287,7 +1287,7 @@ func (s *roundScope) MarkMockAsUsed(mock models.Mock) bool {
 }
 
 func (s *roundScope) markMockAsUsedTracked(mock models.Mock, outside, suiteScoped bool, mode unscopedRelaxMode) bool {
-	return s.markMockAsUsedWithTrack(mock, &s.g, outside && (suiteScoped || s.exact.scopedSuite.Load()), mode)
+	return s.markMockAsUsedWithTrack(mock, &s.g, outside && s.isOutsideTestUnscoped(suiteScoped), mode)
 }
 
 // RecordUncertainAnswer implements integrations.UncertainAnswerRecorder on
