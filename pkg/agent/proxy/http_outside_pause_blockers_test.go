@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1105,69 +1106,173 @@ func TestHTTPOutsidePause_ChangedCallsAndFits(t *testing.T) {
 		const uuidA = "aaaaaaaa-1111-4111-8111-111111111111"
 		const uuidB = "bbbbbbbb-2222-4222-8222-222222222222"
 
-		// Partition 1/2 workers with moving timestamp: order B, A, A, B across startup & gap.
+		// Partition 1/2 workers with moving timestamp + echoed seq counter:
+		// order B, A, A, B across startup & between-tests Pause 1.
 		pA0 := makeOutsidePauseHTTPMock("part-a-p0", "/v_twoid_part",
-			fmt.Sprintf(`{"partition":1,"ts":%q}`, base.Add(10*time.Second).Format(time.RFC3339)),
-			`{"worker":"A","p":0}`, base.Add(10*time.Second))
+			fmt.Sprintf(`{"partition":1,"ts":%q,"seq":101}`, base.Add(10*time.Second).Format(time.RFC3339)),
+			`{"worker":"A","p":0,"seq":101}`, base.Add(10*time.Second))
 		pB0 := makeOutsidePauseHTTPMock("part-b-p0", "/v_twoid_part",
-			fmt.Sprintf(`{"partition":2,"ts":%q}`, base.Add(11*time.Second).Format(time.RFC3339)),
-			`{"worker":"B","p":0}`, base.Add(11*time.Second))
-		pA1 := makeOutsidePauseHTTPMock("part-a-p1", "/v_twoid_part",
-			fmt.Sprintf(`{"partition":1,"ts":%q}`, base.Add(2*time.Minute).Format(time.RFC3339)),
-			`{"worker":"A","p":1}`, base.Add(2*time.Minute))
-		// Note: Pause 1 has ONLY worker A; worker B is in Pause 0 & Pause 2 -> B in Pause 1 MUST NOT steal A!
-		pB2 := makeOutsidePauseHTTPMock("part-b-p2", "/v_twoid_part",
-			fmt.Sprintf(`{"partition":2,"ts":%q}`, base.Add(4*time.Minute).Format(time.RFC3339)),
-			`{"worker":"B","p":2}`, base.Add(4*time.Minute))
+			fmt.Sprintf(`{"partition":2,"ts":%q,"seq":102}`, base.Add(11*time.Second).Format(time.RFC3339)),
+			`{"worker":"B","p":0,"seq":102}`, base.Add(11*time.Second))
+		pA1a := makeOutsidePauseHTTPMock("part-a-p1-1", "/v_twoid_part",
+			fmt.Sprintf(`{"partition":1,"ts":%q,"seq":103}`, base.Add(2*time.Minute).Format(time.RFC3339)),
+			`{"worker":"A","p":1,"n":1,"seq":103}`, base.Add(2*time.Minute))
+		pB1a := makeOutsidePauseHTTPMock("part-b-p1-1", "/v_twoid_part",
+			fmt.Sprintf(`{"partition":2,"ts":%q,"seq":104}`, base.Add(2*time.Minute+1*time.Second).Format(time.RFC3339)),
+			`{"worker":"B","p":1,"n":1,"seq":104}`, base.Add(2*time.Minute+1*time.Second))
+		pA1b := makeOutsidePauseHTTPMock("part-a-p1-2", "/v_twoid_part",
+			fmt.Sprintf(`{"partition":1,"ts":%q,"seq":105}`, base.Add(2*time.Minute+2*time.Second).Format(time.RFC3339)),
+			`{"worker":"A","p":1,"n":2,"seq":105}`, base.Add(2*time.Minute+2*time.Second))
+		pB1b := makeOutsidePauseHTTPMock("part-b-p1-2", "/v_twoid_part",
+			fmt.Sprintf(`{"partition":2,"ts":%q,"seq":106}`, base.Add(2*time.Minute+3*time.Second).Format(time.RFC3339)),
+			`{"worker":"B","p":1,"n":2,"seq":106}`, base.Add(2*time.Minute+3*time.Second))
 
-		// Constant UUID tenants with moving timestamp.
+		// Constant UUID tenants with moving timestamp: Pause 1 has ONLY tenant A;
+		// tenant B is in Pause 0 & Pause 2 -> B in Pause 1 MUST NOT steal A (STRONG)!
 		uA0 := makeOutsidePauseHTTPMock("uuid-a-p0", "/v_twoid_uuid",
-			fmt.Sprintf(`{"tenant_key":%q,"ts":%q}`, uuidA, base.Add(12*time.Second).Format(time.RFC3339)),
-			`{"tenant":"A","p":0}`, base.Add(12*time.Second))
+			fmt.Sprintf(`{"tenant_key":%q,"ts":%q,"seq":201}`, uuidA, base.Add(12*time.Second).Format(time.RFC3339)),
+			`{"tenant":"A","p":0,"seq":201}`, base.Add(12*time.Second))
 		uB0 := makeOutsidePauseHTTPMock("uuid-b-p0", "/v_twoid_uuid",
-			fmt.Sprintf(`{"tenant_key":%q,"ts":%q}`, uuidB, base.Add(13*time.Second).Format(time.RFC3339)),
-			`{"tenant":"B","p":0}`, base.Add(13*time.Second))
+			fmt.Sprintf(`{"tenant_key":%q,"ts":%q,"seq":202}`, uuidB, base.Add(13*time.Second).Format(time.RFC3339)),
+			`{"tenant":"B","p":0,"seq":202}`, base.Add(13*time.Second))
+		uA1 := makeOutsidePauseHTTPMock("uuid-a-p1", "/v_twoid_uuid",
+			fmt.Sprintf(`{"tenant_key":%q,"ts":%q,"seq":203}`, uuidA, base.Add(2*time.Minute+4*time.Second).Format(time.RFC3339)),
+			`{"tenant":"A","p":1,"seq":203}`, base.Add(2*time.Minute+4*time.Second))
+		uB2 := makeOutsidePauseHTTPMock("uuid-b-p2", "/v_twoid_uuid",
+			fmt.Sprintf(`{"tenant_key":%q,"ts":%q,"seq":204}`, uuidB, base.Add(4*time.Minute).Format(time.RFC3339)),
+			`{"tenant":"B","p":2,"seq":204}`, base.Add(4*time.Minute))
 
-		mm, poolNames := setupOutsidePauseStore(t, windows, []*models.Mock{t1, t2}, []*models.Mock{pA0, pB0, pA1, pB2, uA0, uB0})
+		mm, poolNames := setupOutsidePauseStore(t, windows, []*models.Mock{t1, t2}, []*models.Mock{pA0, pB0, pA1a, pB1a, pA1b, pB1b, uA0, uB0, uA1, uB2})
 		mm.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
 		parser := httpint.New(zap.NewNop())
 
-		// Startup (Pause 0): ask B first, then A; repeat A refused, repeat B refused.
+		// Startup (Pause 0): ask B first, then A (both partition & constant UUID).
 		mm.ServeExactPool(models.PoolKeyNone, poolNames)
 		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v_twoid_part",
 			map[string]string{"Content-Type": "application/json"},
-			fmt.Sprintf(`{"partition":2,"ts":%q}`, now.Add(11*time.Second).Format(time.RFC3339))); st != http.StatusOK || b != `{"worker":"B","p":0}` {
+			fmt.Sprintf(`{"partition":2,"ts":%q,"seq":1001}`, now.Add(11*time.Second).Format(time.RFC3339))); st != http.StatusOK || !strings.Contains(b, `"worker":"B"`) {
 			t.Fatalf("startup part B got (%d, %q), want B p0", st, b)
 		}
 		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v_twoid_part",
 			map[string]string{"Content-Type": "application/json"},
-			fmt.Sprintf(`{"partition":1,"ts":%q}`, now.Add(10*time.Second).Format(time.RFC3339))); st != http.StatusOK || b != `{"worker":"A","p":0}` {
+			fmt.Sprintf(`{"partition":1,"ts":%q,"seq":1002}`, now.Add(10*time.Second).Format(time.RFC3339))); st != http.StatusOK || !strings.Contains(b, `"worker":"A"`) {
 			t.Fatalf("startup part A got (%d, %q), want A p0", st, b)
 		}
 		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v_twoid_uuid",
 			map[string]string{"Content-Type": "application/json"},
-			fmt.Sprintf(`{"tenant_key":%q,"ts":%q}`, uuidB, now.Add(13*time.Second).Format(time.RFC3339))); st != http.StatusOK || b != `{"tenant":"B","p":0}` {
+			fmt.Sprintf(`{"tenant_key":%q,"ts":%q,"seq":2001}`, uuidB, now.Add(13*time.Second).Format(time.RFC3339))); st != http.StatusOK || !strings.Contains(b, `"tenant":"B"`) {
 			t.Fatalf("startup uuid B got (%d, %q), want B p0", st, b)
 		}
 		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v_twoid_uuid",
 			map[string]string{"Content-Type": "application/json"},
-			fmt.Sprintf(`{"tenant_key":%q,"ts":%q}`, uuidA, now.Add(12*time.Second).Format(time.RFC3339))); st != http.StatusOK || b != `{"tenant":"A","p":0}` {
+			fmt.Sprintf(`{"tenant_key":%q,"ts":%q,"seq":2002}`, uuidA, now.Add(12*time.Second).Format(time.RFC3339))); st != http.StatusOK || !strings.Contains(b, `"tenant":"A"`) {
 			t.Fatalf("startup uuid A got (%d, %q), want A p0", st, b)
 		}
 
-		// Pause 1 (only worker A was recorded in Pause 1; B was in Pause 0 & 2):
-		// B arriving in Pause 1 MUST NOT steal A's recording!
+		// Pause 1 (between tests): advance app clock to Pause 1 (+2m).
+		// (1) Partition 1/2 in order B, A, A, B with echoed seq -> 100% own worker!
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return now.Add(2 * time.Minute), true })
 		mm.ServeExactTest("test-1", []*models.Mock{t1})
 		mm.ServeExactPoolWithTrailing("p1", poolNames, nil, nil)
-		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v_twoid_part",
-			map[string]string{"Content-Type": "application/json"},
-			fmt.Sprintf(`{"partition":2,"ts":%q}`, now.Add(2*time.Minute).Format(time.RFC3339))); st != http.StatusBadGateway {
-			t.Fatalf("pause 1 part B must refuse 502 (never steal A or Pause 2 B), got (%d, %q)", st, b)
+		for idx, step := range []struct {
+			part int
+			seq  int
+			want string
+		}{
+			{2, 1011, `"worker":"B","p":1,"n":1`},
+			{1, 1012, `"worker":"A","p":1,"n":1`},
+			{1, 1013, `"worker":"A","p":1,"n":2`},
+			{2, 1014, `"worker":"B","p":1,"n":2`},
+		} {
+			st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v_twoid_part",
+				map[string]string{"Content-Type": "application/json"},
+				fmt.Sprintf(`{"partition":%d,"ts":%q,"seq":%d}`, step.part, now.Add(2*time.Minute+time.Duration(idx)*time.Second).Format(time.RFC3339), step.seq))
+			if st != http.StatusOK || !strings.Contains(b, step.want) {
+				t.Fatalf("pause 1 twoid part step %d got (%d, %q), want %s", idx, st, b, step.want)
+			}
 		}
-		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v_twoid_part",
+
+		// (2) Constant UUID in Pause 1 where only tenant A was recorded in Pause 1:
+		// tenant B arriving in Pause 1 MUST NOT steal tenant A (STRONG tier)!
+		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v_twoid_uuid",
 			map[string]string{"Content-Type": "application/json"},
-			fmt.Sprintf(`{"partition":1,"ts":%q}`, now.Add(2*time.Minute).Format(time.RFC3339))); st != http.StatusOK || b != `{"worker":"A","p":1}` {
-			t.Fatalf("pause 1 part A got (%d, %q), want A p1", st, b)
+			fmt.Sprintf(`{"tenant_key":%q,"ts":%q,"seq":2011}`, uuidB, now.Add(2*time.Minute+5*time.Second).Format(time.RFC3339))); st != http.StatusBadGateway {
+			t.Fatalf("pause 1 uuid B must refuse 502 (never steal A or Pause 2 B), got (%d, %q)", st, b)
+		}
+		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v_twoid_uuid",
+			map[string]string{"Content-Type": "application/json"},
+			fmt.Sprintf(`{"tenant_key":%q,"ts":%q,"seq":2012}`, uuidA, now.Add(2*time.Minute+6*time.Second).Format(time.RFC3339))); st != http.StatusOK || !strings.Contains(b, `"tenant":"A","p":1`) {
+			t.Fatalf("pause 1 uuid A got (%d, %q), want A p1", st, b)
+		}
+	})
+
+	t.Run("twoid_concurrent_two_callers_race", func(t *testing.T) {
+		now := time.Now().UTC().Truncate(time.Second)
+		base := now.Add(-24 * time.Hour)
+		windows := []models.TestWindow{
+			{TestCase: "test-1", Start: base.Add(1 * time.Minute), End: base.Add(90 * time.Second)},
+		}
+		t1 := makeOutsidePauseTestMock("t1", "/t/1", `{"t":1}`, base.Add(65*time.Second))
+
+		a1 := makeOutsidePauseHTTPMock("conc-a1", "/v_twoid_conc",
+			fmt.Sprintf(`{"partition":1,"ts":%q,"seq":1}`, base.Add(10*time.Second).Format(time.RFC3339)),
+			`{"worker":"A","n":1,"seq":1}`, base.Add(10*time.Second))
+		b1 := makeOutsidePauseHTTPMock("conc-b1", "/v_twoid_conc",
+			fmt.Sprintf(`{"partition":2,"ts":%q,"seq":2}`, base.Add(11*time.Second).Format(time.RFC3339)),
+			`{"worker":"B","n":1,"seq":2}`, base.Add(11*time.Second))
+		a2 := makeOutsidePauseHTTPMock("conc-a2", "/v_twoid_conc",
+			fmt.Sprintf(`{"partition":1,"ts":%q,"seq":3}`, base.Add(12*time.Second).Format(time.RFC3339)),
+			`{"worker":"A","n":2,"seq":3}`, base.Add(12*time.Second))
+		b2 := makeOutsidePauseHTTPMock("conc-b2", "/v_twoid_conc",
+			fmt.Sprintf(`{"partition":2,"ts":%q,"seq":4}`, base.Add(13*time.Second).Format(time.RFC3339)),
+			`{"worker":"B","n":2,"seq":4}`, base.Add(13*time.Second))
+
+		mm, poolNames := setupOutsidePauseStore(t, windows, []*models.Mock{t1}, []*models.Mock{a1, b1, a2, b2})
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
+		mm.ServeExactPool(models.PoolKeyNone, poolNames)
+		parser := httpint.New(zap.NewNop())
+
+		// Launch 2 concurrent callers for worker A + 2 concurrent callers for worker B
+		// behind a single barrier to exercise lost-claim fresh-list retries under -race.
+		type callRes struct {
+			part int
+			st   int
+			body string
+		}
+		parts := []int{2, 1, 1, 2}
+		res := make([]callRes, len(parts))
+		goCh := make(chan struct{})
+		var wg sync.WaitGroup
+		for i, p := range parts {
+			wg.Add(1)
+			go func(idx, part int) {
+				defer wg.Done()
+				<-goCh
+				st, body := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v_twoid_conc",
+					map[string]string{"Content-Type": "application/json"},
+					fmt.Sprintf(`{"partition":%d,"ts":%q,"seq":%d}`, part, now.Add(time.Duration(10+idx)*time.Second).Format(time.RFC3339), 500+idx))
+				res[idx] = callRes{part: part, st: st, body: body}
+			}(i, p)
+		}
+		close(goCh)
+		wg.Wait()
+
+		seenBodies := make(map[string]bool, len(parts))
+		for i, r := range res {
+			if r.st != http.StatusOK {
+				t.Fatalf("concurrent caller %d (part=%d) got (%d, %q), want 200", i, r.part, r.st, r.body)
+			}
+			wantWorker := `"worker":"A"`
+			if r.part == 2 {
+				wantWorker = `"worker":"B"`
+			}
+			if !strings.Contains(r.body, wantWorker) {
+				t.Fatalf("concurrent caller %d (part=%d) swapped worker: got %q, want %s", i, r.part, r.body, wantWorker)
+			}
+			if seenBodies[r.body] {
+				t.Fatalf("concurrent caller %d received duplicate recording body %q", i, r.body)
+			}
+			seenBodies[r.body] = true
 		}
 	})
 }

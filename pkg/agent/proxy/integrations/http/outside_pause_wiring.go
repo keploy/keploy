@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/url"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -479,7 +480,7 @@ func (h *HTTP) httpOutsideWriteDiffsForMock(
 		//   - it's a multi-recording timestamped startup cohort (startup nums qty=90219).
 		inOpenTest := !integrations.OutsideTestView(mockDb) && !isTrackerAheadStore(mockDb) && hasOpenExactTest(mockDb)
 		if !inOpenTest && !isReadOnlyHTTPInput(input) && !hasLoginTokenDiff(input, maskedDiffs) {
-			if !inGap && len(cands) > 1 && requestHasClockDateOrTime(input) {
+			if !inGap && len(cands) > 1 && requestHasClockDateOrTime(input) && !allNonClockDiffsAreSeqCounter(maskedDiffs) {
 				return nil, 0, false
 			}
 			if len(cands) > 1 && (responseEchoesRecordedDiffValue(m, maskedDiffs) || anyDiffIsPlainEntityIDField(maskedDiffs)) {
@@ -532,8 +533,8 @@ func (h *HTTP) httpOutsideWriteDiffsForMock(
 		// data-carrying cohort where live sends an unrecorded plain value
 		// alongside a moved timestamp (e.g. startup nums qty=90219) defers to
 		// non-consuming Rule A second look so recorded startup calls still find
-		// their own recordings.
-		if !inGap && len(cands) > 1 && cand.hasTimeDiff {
+		// their own recordings; pure sequence/counter diffs stay on the pause guard.
+		if !inGap && len(cands) > 1 && cand.hasTimeDiff && !allNonClockDiffsAreSeqCounter(maskedDiffs) {
 			return nil, 0, false
 		}
 		// Do not drop unused/unclear write recordings before
@@ -975,8 +976,15 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 			clean:     !outsideWriteDiffsHaveUnclear(wDiffs),
 		})
 	}
-	blockedByExactOwner := outsideFilterByExactFieldOwners(ctx, input, live, n, ordered)
+	eligMocks := make([]*models.Mock, len(elig))
+	for i, e := range elig {
+		eligMocks[i] = e.mock
+	}
+	inOpenTest := !integrations.OutsideTestView(mockDb) && !isTrackerAheadStore(mockDb) && hasOpenExactTest(mockDb)
+	blockedByExactOwner := outsideFilterByExactFieldOwners(mockDb, input, n, eligMocks, servedTracker, oneLoginTr, claims, inOpenTest)
 	var combinedDiffs []integrations.OutsideWriteDiff
+	baseFittingSet := make(map[*models.Mock]bool, len(elig))
+	cleanBaseFittingSet := make(map[*models.Mock]bool, len(elig))
 	fittingSet := make(map[*models.Mock]bool, len(elig))
 	cleanFittingSet := make(map[*models.Mock]bool, len(elig))
 	var cleanCombinedDiffs []integrations.OutsideWriteDiff
@@ -985,7 +993,14 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 		targetDiff = curPauseMinDiff
 	}
 	for _, e := range elig {
-		if e.diffCount > targetDiff || blockedByExactOwner[e.mock] {
+		if e.diffCount > targetDiff {
+			continue
+		}
+		baseFittingSet[e.mock] = true
+		if e.clean {
+			cleanBaseFittingSet[e.mock] = true
+		}
+		if blockedByExactOwner[e.mock] {
 			continue
 		}
 		fittingSet[e.mock] = true
@@ -996,6 +1011,7 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 		}
 	}
 	if len(cleanFittingSet) > 0 && len(cleanFittingSet) < len(fittingSet) {
+		baseFittingSet = cleanBaseFittingSet
 		fittingSet = cleanFittingSet
 		combinedDiffs = cleanCombinedDiffs
 	}
@@ -1023,7 +1039,7 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 		MockOf:      func(m *models.Mock) *models.Mock { return m },
 		AnswerBytes: httpOutsidePauseAnswerBytes,
 		Fits: func(m *models.Mock) bool {
-			return fittingSet[m]
+			return baseFittingSet[m] && !blockedByExactOwner[m]
 		},
 		IsUsed: func(m *models.Mock) bool {
 			return httpIsOutsideWriteMockUsed(mockDb, servedTracker, oneLoginTr, claims, m)
@@ -1035,8 +1051,11 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 			fittingOrdered = append(fittingOrdered, m)
 		}
 	}
-	inOpenTest := !integrations.OutsideTestView(mockDb) && !isTrackerAheadStore(mockDb) && hasOpenExactTest(mockDb)
 	for attempt := 0; attempt <= len(ordered); attempt++ {
+		if attempt > 0 {
+			// Lost claim: recompute owner filter with fresh live servable state.
+			blockedByExactOwner = outsideFilterByExactFieldOwners(mockDb, input, n, eligMocks, servedTracker, oneLoginTr, claims, inOpenTest)
+		}
 		var dec integrations.OutsidePauseDecision[*models.Mock]
 		if inOpenTest {
 			dec = integrations.DecideInOpenTestOutsideChangedCall(mockDb, req, ordered)
@@ -1430,15 +1449,20 @@ func (h *HTTP) filterOutsideChangedWriteCandidatesWithPause(
 	for _, r := range wholeTier {
 		wholeTierMocks = append(wholeTierMocks, r.mock)
 	}
-	blockedByExactOwner := outsideFilterByExactFieldOwners(ctx, input, live, n, wholeTierMocks)
+	inOpenTest := !integrations.OutsideTestView(mockDb) && !isTrackerAheadStore(mockDb) && hasOpenExactTest(mockDb)
+	blockedByExactOwner := outsideFilterByExactFieldOwners(mockDb, input, n, wholeTierMocks, servedTracker, oneLoginTr, claims, inOpenTest)
 	var fitTier []rankedOutsideCand
+	baseTierSet := make(map[*models.Mock]bool, len(wholeTier))
 	targetDiff := top.diffCount
 	if curPauseMinDiff >= 0 {
 		targetDiff = curPauseMinDiff
 	}
 	for _, r := range wholeTier {
-		if r.diffCount <= targetDiff && !blockedByExactOwner[r.mock] {
-			fitTier = append(fitTier, r)
+		if r.diffCount <= targetDiff {
+			baseTierSet[r.mock] = true
+			if !blockedByExactOwner[r.mock] {
+				fitTier = append(fitTier, r)
+			}
 		}
 	}
 	if !n.noiseStrict && len(fitTier) > 1 && len(input.body) > 0 {
@@ -1459,6 +1483,7 @@ func (h *HTTP) filterOutsideChangedWriteCandidatesWithPause(
 			}
 			if len(filtered) > 0 {
 				fitTier = filtered
+				baseTierSet = keep
 			}
 		}
 	}
@@ -1468,12 +1493,10 @@ func (h *HTTP) filterOutsideChangedWriteCandidatesWithPause(
 		shapeCands[i] = r.mock
 	}
 	fittingCands := make([]*models.Mock, len(fitTier))
-	fittingSet := make(map[*models.Mock]bool, len(fitTier))
 	noticesByMock := make(map[*models.Mock][]string, len(fitTier))
 	var combinedDiffs []integrations.OutsideWriteDiff
 	for i, r := range fitTier {
 		fittingCands[i] = r.mock
-		fittingSet[r.mock] = true
 		if len(r.noticeFields) > 0 {
 			noticesByMock[r.mock] = r.noticeFields
 		}
@@ -1496,14 +1519,17 @@ func (h *HTTP) filterOutsideChangedWriteCandidatesWithPause(
 		MockOf:      func(m *models.Mock) *models.Mock { return m },
 		AnswerBytes: httpOutsidePauseAnswerBytes,
 		Fits: func(m *models.Mock) bool {
-			return fittingSet[m]
+			return baseTierSet[m] && !blockedByExactOwner[m]
 		},
 		IsUsed: func(m *models.Mock) bool {
 			return httpIsOutsideWriteMockUsed(mockDb, servedTracker, oneLoginTr, claims, m)
 		},
 	}
-	inOpenTest := !integrations.OutsideTestView(mockDb) && !isTrackerAheadStore(mockDb) && hasOpenExactTest(mockDb)
 	for attempt := 0; attempt <= len(wholeShape); attempt++ {
+		if attempt > 0 {
+			// Lost claim: recompute owner filter with fresh live servable state.
+			blockedByExactOwner = outsideFilterByExactFieldOwners(mockDb, input, n, wholeTierMocks, servedTracker, oneLoginTr, claims, inOpenTest)
+		}
 		var dec integrations.OutsidePauseDecision[*models.Mock]
 		if inOpenTest {
 			dec = integrations.DecideInOpenTestOutsideChangedCall(mockDb, req, wholeShape)
@@ -1853,8 +1879,15 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 			clean:     !outsideWriteDiffsHaveUnclear(wDiffs),
 		})
 	}
-	blockedByExactOwner := outsideFilterByExactFieldOwners(ctx, input, live, n, routeCands)
+	eligMocks := make([]*models.Mock, len(elig))
+	for i, e := range elig {
+		eligMocks[i] = e.mock
+	}
+	inOpenTest := !integrations.OutsideTestView(mockDb) && !isTrackerAheadStore(mockDb) && hasOpenExactTest(mockDb)
+	blockedByExactOwner := outsideFilterByExactFieldOwners(mockDb, input, n, eligMocks, servedTracker, oneLoginTr, claims, inOpenTest)
 	shapeCands := make([]*models.Mock, 0, len(elig))
+	baseFittingSet := make(map[*models.Mock]bool, len(elig))
+	cleanBaseFittingSet := make(map[*models.Mock]bool, len(elig))
 	fittingSet := make(map[*models.Mock]bool, len(elig))
 	cleanShapeCands := make([]*models.Mock, 0, len(elig))
 	cleanFittingSet := make(map[*models.Mock]bool, len(elig))
@@ -1865,7 +1898,14 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 		targetDiff = curPauseMinDiff
 	}
 	for _, e := range elig {
-		if e.diffCount > targetDiff || blockedByExactOwner[e.mock] {
+		if e.diffCount > targetDiff {
+			continue
+		}
+		baseFittingSet[e.mock] = true
+		if e.clean {
+			cleanBaseFittingSet[e.mock] = true
+		}
+		if blockedByExactOwner[e.mock] {
 			continue
 		}
 		shapeCands = append(shapeCands, e.mock)
@@ -1879,6 +1919,7 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 	}
 	if len(cleanFittingSet) > 0 && len(cleanFittingSet) < len(fittingSet) {
 		shapeCands = cleanShapeCands
+		baseFittingSet = cleanBaseFittingSet
 		fittingSet = cleanFittingSet
 		combinedDiffs = cleanCombinedDiffs
 	}
@@ -1898,7 +1939,7 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 		if u := pickHTTPEarliestUnusedInPresentPause(mockDb, servedTracker, oneLoginTr, claims, orderedShape); u != nil {
 			return integrations.OutsidePauseServe, u, true
 		}
-		if inOpen := !integrations.OutsideTestView(mockDb) && !isTrackerAheadStore(mockDb) && hasOpenExactTest(mockDb); inOpen {
+		if inOpenTest {
 			if curPause, sched, hasSched := integrations.CurrentPauseIndex(mockDb); hasSched {
 				for _, m := range orderedShape {
 					if outsideMockInCurrentOpenWindow(true, curPause, sched, m) &&
@@ -1920,14 +1961,17 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 		MockOf:      func(m *models.Mock) *models.Mock { return m },
 		AnswerBytes: httpOutsidePauseAnswerBytes,
 		Fits: func(m *models.Mock) bool {
-			return fittingSet[m]
+			return baseFittingSet[m] && !blockedByExactOwner[m]
 		},
 		IsUsed: func(m *models.Mock) bool {
 			return httpIsOutsideWriteMockUsed(mockDb, servedTracker, oneLoginTr, claims, m)
 		},
 	}
-	inOpenTest := !integrations.OutsideTestView(mockDb) && !isTrackerAheadStore(mockDb) && hasOpenExactTest(mockDb)
 	for attempt := 0; attempt <= len(wholeShape); attempt++ {
+		if attempt > 0 {
+			// Lost claim: recompute owner filter with fresh live servable state.
+			blockedByExactOwner = outsideFilterByExactFieldOwners(mockDb, input, n, eligMocks, servedTracker, oneLoginTr, claims, inOpenTest)
+		}
 		var dec integrations.OutsidePauseDecision[*models.Mock]
 		if inOpenTest {
 			dec = integrations.DecideInOpenTestOutsideChangedCall(mockDb, req, wholeShape)
@@ -2671,75 +2715,226 @@ func outsideMockInCurrentOpenWindow(inOpenTest bool, curPause int, sched *models
 	return !win.Start.IsZero() && !win.End.IsZero() && !at.Before(win.Start) && !at.After(win.End)
 }
 
-// outsideFilterByExactFieldOwners implements the shared Fits rule: a recording
-// m does not fit when another recording of the shape carries the live call's
-// exact value in a non-clock, non-ephemeral field where m carries a different
-// value (e.g. partition 1/2, constant UUID, hex id, or plain word). Moved times
-// and fields where no recording equals the live call (new IDs, counters) never
-// exclude any recording.
-func outsideFilterByExactFieldOwners(ctx context.Context, input *req, live destination, n strictNoise, cands []*models.Mock) map[*models.Mock]bool {
+// outsideFilterByExactFieldOwners delegates HTTP/1.1's outside-pause owner
+// check to the shared integrations.FilterOutsideFieldOwners helper.
+// Only parser-fit candidates (cands) are passed in; liveFields are extracted
+// once from the live request (non-timestamp query params and JSON body leaves)
+// and each candidate's JSON body / query is parsed lazily at most once.
+func outsideFilterByExactFieldOwners(
+	mockDb integrations.MockMemDb,
+	input *req,
+	n strictNoise,
+	cands []*models.Mock,
+	servedTracker *servedInReplayTracker,
+	oneLoginTr *oneLoginCITracker,
+	claims *httpOutsidePauseClaims,
+	inOpenTest bool,
+) map[*models.Mock]bool {
 	if len(cands) <= 1 || input == nil {
 		return nil
 	}
-	diffsByMock := make(map[*models.Mock][]string, len(cands))
-	allDiffPaths := make(map[string]struct{}, 8)
-	for _, m := range cands {
-		if m == nil {
-			continue
-		}
-		ds := strictDiff(ctx, input, live, m, n)
-		var paths []string
-		for _, d := range ds {
-			if d.clock || isDateOrTimestampLikePair(unquoteStrictDiffVal(d.diff.Expected), unquoteStrictDiffVal(d.diff.Actual)) {
-				continue
-			}
-			if allDiffsAreNonEntityEphemeral([]strictField{d}) {
-				continue
-			}
-			p := d.diff.Path
-			if strings.HasPrefix(strings.ToLower(p), "header.") || isOutsideCounterFieldPath(p) {
-				continue
-			}
-			paths = append(paths, p)
-			allDiffPaths[p] = struct{}{}
-		}
-		diffsByMock[m] = paths
-	}
-	if len(allDiffPaths) == 0 {
+	liveFields := extractHTTPOutsideLiveFields(input, n)
+	if len(liveFields) == 0 {
 		return nil
 	}
-	exactOwned := make(map[string]bool, len(allDiffPaths))
-	for p := range allDiffPaths {
-		for _, m := range cands {
-			if m == nil {
-				continue
-			}
-			hasDiff := false
-			for _, mp := range diffsByMock[m] {
-				if mp == p {
-					hasDiff = true
-					break
+
+	type indexedCand struct {
+		idx  int
+		mock *models.Mock
+	}
+	indexed := make([]indexedCand, len(cands))
+	for i, m := range cands {
+		indexed[i] = indexedCand{idx: i, mock: m}
+	}
+
+	parsedBodies := make([]any, len(cands))
+	bodyDone := make([]bool, len(cands))
+	parsedQueries := make([]url.Values, len(cands))
+	queryDone := make([]bool, len(cands))
+
+	valueAt := func(c indexedCand, path string) (string, bool) {
+		m := c.mock
+		if m == nil || m.Spec.HTTPReq == nil {
+			return "", false
+		}
+		if strings.HasPrefix(path, "query.") {
+			key := strings.TrimPrefix(path, "query.")
+			if !queryDone[c.idx] {
+				queryDone[c.idx] = true
+				if u, err := url.Parse(m.Spec.HTTPReq.URL); err == nil && u != nil {
+					parsedQueries[c.idx] = u.Query()
 				}
 			}
-			if !hasDiff {
-				exactOwned[p] = true
-				break
+			if q := parsedQueries[c.idx]; q != nil {
+				if vs, ok := q[key]; ok && len(vs) > 0 {
+					return strings.Join(vs, ","), true
+				}
+			}
+			if m.Spec.HTTPReq.URLParams != nil {
+				if v, ok := m.Spec.HTTPReq.URLParams[key]; ok {
+					return v, true
+				}
+			}
+			return "", false
+		}
+		if strings.HasPrefix(path, "body.") {
+			dotPath := strings.TrimPrefix(path, "body.")
+			if !bodyDone[c.idx] {
+				bodyDone[c.idx] = true
+				rb := recordedBody(m.Spec.HTTPReq)
+				if len(rb) > 0 && pkg.IsJSON(rb) {
+					dec := json.NewDecoder(bytes.NewReader(rb))
+					dec.UseNumber()
+					var doc any
+					if dec.Decode(&doc) == nil {
+						parsedBodies[c.idx] = doc
+					}
+				}
+			}
+			doc := parsedBodies[c.idx]
+			if doc == nil {
+				return "", false
+			}
+			v, ok := lookupJSONDotPath(doc, dotPath)
+			if !ok {
+				return "", false
+			}
+			return formatOutsideJSONScalar(v)
+		}
+		return "", false
+	}
+
+	curPause, sched, hasSched := integrations.CurrentPauseIndex(mockDb)
+	servable := func(c indexedCand) bool {
+		if c.mock == nil {
+			return false
+		}
+		if httpIsOutsideWriteMockUsed(mockDb, servedTracker, oneLoginTr, claims, c.mock) {
+			return false
+		}
+		if hasSched {
+			if recPause, placed := integrations.RecordingPauseIndex(sched, c.mock); placed && recPause != curPause &&
+				!outsideMockInCurrentOpenWindow(inOpenTest, curPause, sched, c.mock) {
+				return false
 			}
 		}
+		return true
 	}
-	if len(exactOwned) == 0 {
+
+	fits, decided := integrations.FilterOutsideFieldOwners(indexed, valueAt, servable, liveFields, nil)
+	if !decided {
 		return nil
 	}
 	blocked := make(map[*models.Mock]bool)
-	for m, paths := range diffsByMock {
-		for _, p := range paths {
-			if exactOwned[p] {
-				blocked[m] = true
-				break
-			}
+	for i, ok := range fits {
+		if !ok && cands[i] != nil {
+			blocked[cands[i]] = true
 		}
 	}
+	if len(blocked) == 0 {
+		return nil
+	}
 	return blocked
+}
+
+func extractHTTPOutsideLiveFields(input *req, n strictNoise) map[string]string {
+	if input == nil {
+		return nil
+	}
+	var fields map[string]string
+	setField := func(path, val string) {
+		if val == "" || isDateOrTimestampLikePair(val, val) {
+			return
+		}
+		if fields == nil {
+			fields = make(map[string]string, 8)
+		}
+		fields[path] = val
+	}
+	if input.url != nil && input.url.RawQuery != "" {
+		q := input.url.Query()
+		for k, vs := range q {
+			if len(vs) == 0 {
+				continue
+			}
+			p := "query." + k
+			val := strings.Join(vs, ",")
+			if isURLQueryMarkedNoise(k, val, n.url) {
+				continue
+			}
+			if allDiffsAreNonEntityEphemeral([]strictField{{diff: models.MockFieldDiff{Path: p}}}) {
+				continue
+			}
+			setField(p, val)
+		}
+	}
+	if len(input.body) > 0 && pkg.IsJSON(input.body) {
+		dec := json.NewDecoder(bytes.NewReader(input.body))
+		dec.UseNumber()
+		var doc any
+		if dec.Decode(&doc) == nil {
+			flattenOutsideJSONFields("", doc, n, setField)
+		}
+	}
+	return fields
+}
+
+func isURLQueryMarkedNoise(key, val string, urlNoise []*regexp.Regexp) bool {
+	if len(urlNoise) == 0 {
+		return false
+	}
+	pair := key + "=" + val
+	for _, re := range urlNoise {
+		if re != nil && (re.MatchString(val) || re.MatchString(pair)) {
+			return true
+		}
+	}
+	return false
+}
+
+func flattenOutsideJSONFields(prefix string, v any, n strictNoise, emit func(path, val string)) {
+	switch cur := v.(type) {
+	case map[string]any:
+		for k, val := range cur {
+			next := k
+			if prefix != "" {
+				next = prefix + "." + k
+			}
+			flattenOutsideJSONFields(next, val, n, emit)
+		}
+	default:
+		if prefix == "" {
+			return
+		}
+		s, ok := formatOutsideJSONScalar(cur)
+		if !ok {
+			return
+		}
+		p := "body." + prefix
+		if !n.body.Empty() && (n.body.Covers(p, s, true) || n.body.Covers(prefix, s, true)) {
+			return
+		}
+		if allDiffsAreNonEntityEphemeral([]strictField{{diff: models.MockFieldDiff{Path: p}}}) {
+			return
+		}
+		emit(p, s)
+	}
+}
+
+func formatOutsideJSONScalar(v any) (string, bool) {
+	switch val := v.(type) {
+	case string:
+		return val, true
+	case json.Number:
+		return val.String(), true
+	case bool:
+		if val {
+			return "true", true
+		}
+		return "false", true
+	default:
+		return "", false
+	}
 }
 
 func isOutsideCounterFieldPath(path string) bool {
@@ -2751,11 +2946,31 @@ func isOutsideCounterFieldPath(path string) bool {
 		leaf = leaf[:br]
 	}
 	switch leaf {
-	case "count", "seq", "sequence", "attempt", "retry", "retries",
-		"total", "size", "length", "len", "qty", "quantity", "offset", "cursor":
+	case "count", "seq", "sequence", "attempt", "retry", "retries", "jobs",
+		"total", "size", "length", "len", "offset", "cursor":
 		return true
 	}
 	return false
+}
+
+func allNonClockDiffsAreSeqCounter(diffs []strictField) bool {
+	hasCounter := false
+	for _, d := range diffs {
+		if d.clock || isDateOrTimestampLikePair(unquoteStrictDiffVal(d.diff.Expected), unquoteStrictDiffVal(d.diff.Actual)) {
+			continue
+		}
+		if allDiffsAreNonEntityEphemeral([]strictField{d}) {
+			continue
+		}
+		if strings.HasPrefix(strings.ToLower(d.diff.Path), "header.") {
+			continue
+		}
+		if !isOutsideCounterFieldPath(d.diff.Path) {
+			return false
+		}
+		hasCounter = true
+	}
+	return hasCounter
 }
 
 func allHTTPMocksOutsideEveryTest(mockDb integrations.MockMemDb, own func(*models.Mock) bool, cands []*models.Mock) bool {
