@@ -134,8 +134,9 @@ func genericCanonicalAnswerBytesForPause(m *models.Mock) []byte {
 		}
 	}
 
-	// 2. MQTT 4-byte publish acks (PUBACK/PUBREC/PUBREL/PUBCOMP): zero Packet ID.
-	if len(out) == 4 && out[1] == 0x02 {
+	// 2. MQTT publish acks (PUBACK/PUBREC/PUBREL/PUBCOMP): zero Packet ID
+	// (bytes 2..3) for both MQTT 3.1.1 (4 bytes) and MQTT 5.0 (reason/props).
+	if len(out) >= 4 && int(out[1]) == len(out)-2 && out[1] >= 2 {
 		switch out[0] {
 		case 0x40, 0x50, 0x62, 0x70:
 			out[2] = 0
@@ -190,30 +191,146 @@ func genericCanonicalAnswerBytesForPause(m *models.Mock) []byte {
 	return out
 }
 
-func classifyGenericOutsideWriteDiffs(res dynamicMatchResult, matchedViaNoise bool) []integrations.OutsideWriteDiff {
-	if matchedViaNoise || (res.maskedInlineCount > 0 && res.dynCount == 0 && res.unclearCount == 0) {
-		return []integrations.OutsideWriteDiff{{MarkedOrMasked: true}}
-	}
-	if res.dynCount == 0 && res.unclearCount == 0 {
-		if res.usedArrayReorder || res.usedUnorderedList {
-			return []integrations.OutsideWriteDiff{{ListOrderOnly: true}}
+func appendGenericOutsideWriteDiffs(dst []integrations.OutsideWriteDiff, res dynamicMatchResult, matchedViaNoise bool) []integrations.OutsideWriteDiff {
+	hasDiff := func(target integrations.OutsideWriteDiff) bool {
+		for _, d := range dst {
+			if d == target {
+				return true
+			}
 		}
-		return []integrations.OutsideWriteDiff{{ListOrderOnly: true}}
+		return false
 	}
-	if res.unclearCount == 0 && res.dynCount > 0 {
-		if !res.nonDateAppMadeInt && !res.nonTimestampAppMadeInt &&
-			len(res.nonDateAppMadeStrHashes) == 0 && !res.nonDateAppMadeOverflow {
-			return []integrations.OutsideWriteDiff{{
+	add := func(d integrations.OutsideWriteDiff) {
+		if !hasDiff(d) {
+			dst = append(dst, d)
+		}
+	}
+	if matchedViaNoise || res.maskedInlineCount > 0 {
+		add(integrations.OutsideWriteDiff{MarkedOrMasked: true})
+	}
+	if res.usedArrayReorder || res.usedUnorderedList {
+		add(integrations.OutsideWriteDiff{ListOrderOnly: true})
+	}
+	if res.dynCount > 0 {
+		hasNonDate := res.nonDateAppMadeInt || res.nonTimestampAppMadeInt ||
+			len(res.nonDateAppMadeStrHashes) > 0 || res.nonDateAppMadeOverflow
+		hasDate := res.sameTemplateDiffDateCount > 0 || res.sameDistDateCount > 0 || res.diffBareDateCount > 0
+		if hasNonDate {
+			add(integrations.OutsideWriteDiff{
+				Verdict: dynamicval.VerdictAppMinted,
+				Kind:    dynamicval.KindUUID,
+			})
+		}
+		if hasDate || !hasNonDate {
+			add(integrations.OutsideWriteDiff{
 				Verdict: dynamicval.VerdictAppMinted,
 				Kind:    dynamicval.KindTimestamp,
-			}}
+			})
 		}
-		return []integrations.OutsideWriteDiff{{
-			Verdict: dynamicval.VerdictAppMinted,
-			Kind:    dynamicval.KindUUID,
-		}}
 	}
-	return []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictUnclear}}
+	if res.unclearCount > 0 {
+		add(integrations.OutsideWriteDiff{Verdict: dynamicval.VerdictUnclear})
+	}
+	return dst
+}
+
+func classifyGenericOutsideWriteDiffs(res dynamicMatchResult, matchedViaNoise bool) []integrations.OutsideWriteDiff {
+	return appendGenericOutsideWriteDiffs(nil, res, matchedViaNoise)
+}
+
+func genericJSONShapeSuffix(obj map[string]any) string {
+	if len(obj) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(obj))
+	for k := range obj {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var disc string
+	for _, dk := range []string{"op", "action", "type", "kind", "cmd", "event", "method"} {
+		if rawV, ok := obj[dk]; ok {
+			if sv, okS := rawV.(string); okS && len(sv) > 0 && len(sv) <= 32 {
+				disc = dk + "=" + sv + ":"
+				break
+			}
+		}
+	}
+	return disc + strings.Join(keys, ",")
+}
+
+func genericOutsidePauseShapeKey(reqBuff [][]byte, livePrep *preparedGenericPayload) string {
+	base := genericOutsideWriteShape(reqBuff)
+	if base == "" {
+		return ""
+	}
+	const maxInspect = 1024
+	var buf []byte
+	for _, ch := range reqBuff {
+		if len(buf) >= maxInspect {
+			break
+		}
+		rem := maxInspect - len(buf)
+		if len(ch) > rem {
+			buf = append(buf, ch[:rem]...)
+			break
+		}
+		buf = append(buf, ch...)
+	}
+	if _, target, ok := extractStrictWriteTarget(buf); ok && target != "" {
+		return "generic:" + base + ":" + target
+	}
+	if isTDSOutsideWritePacket(buf) {
+		if pktType, payload, ok := reassembleTDSPacket(buf); ok {
+			var sqlText string
+			if pktType == 0x01 {
+				if lSQL, okSQL := decodeUTF16LEString(skipTDSAllHeaders(payload)); okSQL && isPlausibleTDSSQLText(lSQL) {
+					if innerSQL, okInner := extractTDSExecSpExecuteSQLInnerSQL(lSQL); okInner {
+						sqlText = innerSQL
+					} else {
+						sqlText = lSQL
+					}
+				}
+			} else if rpc, okR := parseTDSRPCRequest(payload); okR {
+				for i := 0; i < len(rpc.params) && i < 3; i++ {
+					if s := strings.TrimSpace(rpc.params[i].val); s != "" && isPlausibleTDSSQLText(s) {
+						sqlText = s
+						break
+					}
+				}
+			}
+			if sqlText != "" {
+				cleaned := stripTDSSQLQuotedIdents(stripSQLCommentsPreserveQuotedIdents(sqlText, true))
+				toks := strings.FieldsFunc(strings.ToLower(cleaned), func(r rune) bool {
+					return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_'
+				})
+				if len(toks) >= 3 && (toks[0] == "insert" || toks[0] == "delete") && (toks[1] == "into" || toks[1] == "from") {
+					return "generic:tds:" + toks[0] + ":" + toks[2]
+				}
+				if len(toks) >= 2 {
+					return "generic:tds:" + toks[0] + ":" + toks[1]
+				}
+			}
+		}
+		return "generic:tds"
+	}
+	if livePrep != nil && livePrep.isJSON {
+		if cv, ok := livePrep.jsonVal.(*compiledJSONObj); ok && cv != nil {
+			if suffix := genericJSONShapeSuffix(cv.byKey); suffix != "" {
+				return "generic:" + base + ":" + suffix
+			}
+		}
+	}
+	if idx := bytes.IndexByte(buf, '{'); idx >= 0 && idx < len(buf) {
+		if decoded, ok := decodeJSONUseNumber(bytes.TrimSpace(buf[idx:])); ok {
+			if obj, okObj := decoded.(map[string]any); okObj {
+				if suffix := genericJSONShapeSuffix(obj); suffix != "" {
+					return "generic:" + base + ":" + suffix
+				}
+			}
+		}
+	}
+	return "generic:" + base
 }
 
 // matchOutsideChangedWrite routes non-exact outside-of-test Generic and SQL
@@ -394,20 +511,14 @@ func matchOutsideChangedWrite(
 		shapeCands[i] = f.m
 	}
 
-	// Classify diffs against the earliest unused candidate (or earliest
-	// candidate when all are used).
-	sample := shapeFits[0]
+	// Aggregate diff classes across all fitting shape candidates so mixed
+	// diffs (e.g. timestamp + UUID) and candidate-specific diffs are never
+	// collapsed or silently dropped.
+	var diffs []integrations.OutsideWriteDiff
 	for _, f := range shapeFits {
-		if !isUsed(f.m) {
-			sample = f
-			break
-		}
+		diffs = appendGenericOutsideWriteDiffs(diffs, f.res, f.byNoise)
 	}
-	diffs := classifyGenericOutsideWriteDiffs(sample.res, sample.byNoise)
-	shapeKey := ""
-	if sk := genericOutsideWriteShape(reqBuff); sk != "" && len(shapeFits) == len(candidates) {
-		shapeKey = "generic:" + sk
-	}
+	shapeKey := genericOutsidePauseShapeKey(reqBuff, livePrep)
 
 	req := integrations.OutsideChangedCallRequest[*models.Mock]{
 		ShapeKey:    shapeKey,

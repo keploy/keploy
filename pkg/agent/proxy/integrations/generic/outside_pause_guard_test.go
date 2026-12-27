@@ -489,4 +489,70 @@ func TestGeneric_SharedOutsidePauseGuard_AllFourRowsTDSAndConcurrent(t *testing.
 			}
 		}
 	})
+
+	// Multi-shape pool (unrelated reads + second write endpoint alongside the
+	// target write shape) must still share a non-empty ShapeKey across calls
+	// so earlier-pause leftover tick-off persists and distinct write shapes
+	// never collide.
+	t.Run("multi_shape_pool_preserves_shape_key_and_isolates_distinct_writes", func(t *testing.T) {
+		t1Own := mkGenericPauseTextMock("t1-own", "GET /t1", "t1", baseTS.Add(15*time.Second), nil)
+		recRead := mkGenericPauseTextMock("read-startup",
+			`{"op":"health_check","service":"billing"}`,
+			`{"status":"healthy"}`,
+			baseTS.Add(1*time.Second), nil)
+		recOrderBoot := mkGenericPauseTextMock("order-boot",
+			`POST {"op":"create_order","orderId":"11111111-1111-4111-8111-111111111111","ts":"2026-01-01T00:00:02Z"}`,
+			`{"orderRef":"ORD-BOOT"}`,
+			baseTS.Add(2*time.Second), nil)
+		recOrderP1 := mkGenericPauseTextMock("order-p1",
+			`POST {"op":"create_order","orderId":"22222222-2222-4222-8222-222222222222","ts":"2026-01-01T00:00:22Z"}`,
+			`{"orderRef":"ORD-P1"}`,
+			baseTS.Add(22*time.Second), nil)
+		recAuditP1a := mkGenericPauseTextMock("audit-p1-a",
+			`POST {"auditId":"33333333-3333-4333-8333-333333333333","event":"boot"}`,
+			`{"auditSeq":101}`,
+			baseTS.Add(23*time.Second), nil)
+		recAuditP1b := mkGenericPauseTextMock("audit-p1-b",
+			`POST {"auditId":"44444444-4444-4444-8444-444444444444","event":"boot"}`,
+			`{"auditSeq":102}`,
+			baseTS.Add(24*time.Second), nil)
+
+		mm := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		seedGenericPauseSchedule(mm, baseTS, []time.Duration{10 * time.Second}, 10*time.Second)
+		pool := []*models.Mock{recRead, recOrderBoot, recOrderP1, recAuditP1a, recAuditP1b}
+		mm.SetMocksWithWindow([]*models.Mock{t1Own}, pool, models.BaseTime, baseTS.Add(time.Hour))
+		mm.ServeExactPool(models.PoolKeyNone, []string{recRead.Name, recOrderBoot.Name, recOrderP1.Name, recAuditP1a.Name, recAuditP1b.Name})
+		mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+		mm.ServeExactPool("after-test-1", []string{recRead.Name, recOrderBoot.Name, recOrderP1.Name, recAuditP1a.Name, recAuditP1b.Name})
+
+		// Order call 1 in Pause 1 with mixed new UUID + moved timestamp: ticks off order-boot and refuses.
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte(
+			`POST {"op":"create_order","orderId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","ts":"2026-06-01T12:00:01Z"}`,
+		)}, mm); err != nil || ok {
+			t.Fatalf("multi-shape order call 1 must tick off order-boot and refuse, got ok=%v err=%v", ok, err)
+		}
+		// Order call 2 in Pause 1 serves order-p1 (ORD-P1).
+		ok2, resp2, err2 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte(
+			`POST {"op":"create_order","orderId":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","ts":"2026-06-01T12:00:02Z"}`,
+		)}, mm)
+		if err2 != nil || !ok2 || decodeGenericRespData(t, resp2) != `{"orderRef":"ORD-P1"}` {
+			t.Fatalf("multi-shape order call 2 expected ORD-P1, got ok=%v resp=%q err=%v", ok2, decodeGenericRespData(t, resp2), err2)
+		}
+		// Distinct write shape (audit) in Pause 1 is unaffected and serves audit-p1-a then audit-p1-b.
+		okA, respA, errA := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte(
+			`POST {"auditId":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","event":"boot"}`,
+		)}, mm)
+		if errA != nil || !okA || decodeGenericRespData(t, respA) != `{"auditSeq":101}` {
+			t.Fatalf("multi-shape audit call 1 expected auditSeq 101, got ok=%v resp=%q err=%v", okA, decodeGenericRespData(t, respA), errA)
+		}
+		// Order call 3 in Pause 1 must refuse (exhausted, never reusing order-p1).
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte(
+			`POST {"op":"create_order","orderId":"dddddddd-dddd-4ddd-8ddd-dddddddddddd","ts":"2026-06-01T12:00:03Z"}`,
+		)}, mm); err != nil || ok {
+			t.Fatalf("multi-shape order call 3 must refuse, got ok=%v err=%v", ok, err)
+		}
+	})
 }
