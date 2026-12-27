@@ -1521,6 +1521,8 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 	var outsideUsedShapeCands []*models.Mock
 	var deferredOpenOutQueryCands []*models.Mock
 	var deferredOpenOutExecCands []*models.Mock
+	var deferredMaskedQueryMock *models.Mock
+	var deferredMaskedQueryResp *mysql.Response
 	var skippedOwnAuthMock *models.Mock
 	var skippedOwnAuthField, skippedOwnAuthRec, skippedOwnAuthLive, skippedOwnAuthQuery string
 	var skippedOtherAuthMock *models.Mock
@@ -4998,6 +5000,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 					// fails to find a fit.
 					deferredOpenOutQueryCands = openOutQueryCands
 					if matchedMock != nil && matchedQueryUsedMask && !testsOwn(matchedMock) {
+						deferredMaskedQueryMock, deferredMaskedQueryResp = matchedMock, matchedResp
 						matchedMock, matchedResp = nil, nil
 					}
 				} else if pm, outcome := decideMySQLOutsidePauseMock(ctx, mockDb, gate, openOutQueryCands, liveStatement, req, -1, decodeCtx, mysqlCommandIsWrite(req, decodeCtx), true, opts.outsideSecondLookEval); outcome == mysqlOutsidePauseServed && pm != nil {
@@ -5319,13 +5322,66 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 	}
 	if req.Header.Type == sCOM_QUERY && !queryMatched && matchedMock == nil && len(deferredOpenOutQueryCands) > 0 && sameStatementOnly && !opts.exactOnly {
 		_, _, hasDeferredPauseSched := integrations.CurrentPauseIndex(mockDb)
-		if pm, outcome := decideMySQLOutsidePauseMock(ctx, mockDb, gate, deferredOpenOutQueryCands, liveStatement, req, -1, decodeCtx, mysqlCommandIsWrite(req, decodeCtx), true, opts.outsideSecondLookEval); outcome == mysqlOutsidePauseServed && pm != nil {
+		isDeferredWrite := mysqlCommandIsWrite(req, decodeCtx)
+		if pm, outcome := decideMySQLOutsidePauseMock(ctx, mockDb, gate, deferredOpenOutQueryCands, liveStatement, req, -1, decodeCtx, isDeferredWrite, true, opts.outsideSecondLookEval); outcome == mysqlOutsidePauseServed && pm != nil {
 			matchedResp, matchedMock, queryMatched = &pm.Spec.MySQLResponses[0], pm, true
 			outsideWriteClaimed = true
-		} else if outcome == mysqlOutsidePauseRefused && hasDeferredPauseSched {
-			openTestOutsidePauseRefused = true
-			if opts.outsidePauseRefused != nil {
-				*opts.outsidePauseRefused = true
+		} else if outcome == mysqlOutsidePauseRefused {
+			if hasDeferredPauseSched {
+				openTestOutsidePauseRefused = true
+				if opts.outsidePauseRefused != nil {
+					*opts.outsidePauseRefused = true
+				}
+			}
+		} else if deferredMaskedQueryMock != nil || len(maskedQueryPoolCands) > 0 {
+			cands := maskedQueryPoolCands
+			var fbMock *models.Mock
+			var fbResp *mysql.Response
+			if !isDeferredWrite {
+				fbMock, fbResp = deferredMaskedQueryMock, deferredMaskedQueryResp
+			} else {
+				if deferredMaskedQueryMock != nil &&
+					!isMySQLMockServedInReplay(mockDb, deferredMaskedQueryMock.Name) &&
+					!mysqlStoreOutsideUsed(mockDb, deferredMaskedQueryMock.Name) {
+					if unused, _ := mysqlOutsideFilterChangedUsed(mockDb, []*models.Mock{deferredMaskedQueryMock}); len(unused) > 0 {
+						fbMock, fbResp = deferredMaskedQueryMock, deferredMaskedQueryResp
+					}
+				}
+				if len(cands) > 0 {
+					unusedCands := make([]maskedQueryCand, 0, len(cands))
+					for _, c := range cands {
+						if c.mock == nil || isMySQLMockServedInReplay(mockDb, c.mock.Name) || mysqlStoreOutsideUsed(mockDb, c.mock.Name) {
+							continue
+						}
+						if unused, _ := mysqlOutsideFilterChangedUsed(mockDb, []*models.Mock{c.mock}); len(unused) == 0 {
+							continue
+						}
+						unusedCands = append(unusedCands, c)
+					}
+					cands = unusedCands
+				}
+			}
+			if len(cands) > 1 {
+				liveSQL := live.identity
+				if !live.ready {
+					if qp, _ := req.Message.(*mysql.QueryPacket); qp != nil {
+						liveSQL = sqlStatementIdentity(qp.Query)
+					}
+				}
+				if fbMock == nil {
+					fbResp, fbMock = cands[0].resp, cands[0].mock
+				}
+				fbResp, fbMock = pickMaskedQueryCand(mockDb, cands, fbResp, fbMock, liveSQL)
+			} else if len(cands) == 1 && fbMock == nil {
+				fbResp, fbMock = cands[0].resp, cands[0].mock
+			}
+			if fbMock != nil {
+				if !isDeferredWrite || claimMySQLOutsideChangedMock(mockDb, fbMock.Name) {
+					matchedResp, matchedMock = fbResp, fbMock
+					if isDeferredWrite {
+						outsideWriteClaimed = true
+					}
+				}
 			}
 		}
 	}
@@ -6049,13 +6105,43 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 					}
 					if matchedMock == nil && len(deferredOpenOutExecCands) > 0 && sameStatementOnly && !opts.exactOnly {
 						_, _, hasDeferredPauseSched := integrations.CurrentPauseIndex(mockDb)
-						if pm, outcome := decideMySQLOutsidePauseMock(ctx, mockDb, gate, deferredOpenOutExecCands, liveStmtQuery, req, liveStatementParams, decodeCtx, mysqlCommandIsWrite(req, decodeCtx), true, opts.outsideSecondLookEval); outcome == mysqlOutsidePauseServed && pm != nil {
+						isDeferredWrite := mysqlCommandIsWrite(req, decodeCtx)
+						if pm, outcome := decideMySQLOutsidePauseMock(ctx, mockDb, gate, deferredOpenOutExecCands, liveStmtQuery, req, liveStatementParams, decodeCtx, isDeferredWrite, true, opts.outsideSecondLookEval); outcome == mysqlOutsidePauseServed && pm != nil {
 							matchedResp, matchedMock = recordedResponse(pm), pm
 							outsideWriteClaimed = true
-						} else if outcome == mysqlOutsidePauseRefused && hasDeferredPauseSched {
-							openTestOutsidePauseRefused = true
-							if opts.outsidePauseRefused != nil {
-								*opts.outsidePauseRefused = true
+						} else if outcome == mysqlOutsidePauseRefused {
+							if hasDeferredPauseSched {
+								openTestOutsidePauseRefused = true
+								if opts.outsidePauseRefused != nil {
+									*opts.outsidePauseRefused = true
+								}
+							}
+						} else if !blockNoiseForKnownExec && len(maskedExecOwnCands) == 0 && len(maskedExecPoolCands) >= 1 {
+							cands := maskedExecPoolCands
+							if isDeferredWrite {
+								avail := make([]maskedExecCand, 0, len(cands))
+								for _, c := range cands {
+									if c.mock == nil || isMySQLMockServedInReplay(mockDb, c.mock.Name) || mysqlStoreOutsideUsed(mockDb, c.mock.Name) {
+										continue
+									}
+									if unused, _ := mysqlOutsideFilterChangedUsed(mockDb, []*models.Mock{c.mock}); len(unused) == 0 {
+										continue
+									}
+									avail = append(avail, c)
+								}
+								cands = avail
+							}
+							if len(cands) >= 1 {
+								actMsg, _ := req.Message.(*mysql.StmtExecutePacket)
+								if candResp, candMock := pickMaskedExecCand(mockDb, cands, actMsg, liveExec, liveStatementParams); candMock != nil {
+									if !isDeferredWrite || claimMySQLOutsideChangedMock(mockDb, candMock.Name) {
+										matchedResp, matchedMock = candResp, candMock
+										matchedExecUsedMask = true
+										if isDeferredWrite {
+											outsideWriteClaimed = true
+										}
+									}
+								}
 							}
 						}
 					}

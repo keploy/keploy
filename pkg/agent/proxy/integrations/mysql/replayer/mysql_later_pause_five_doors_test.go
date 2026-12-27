@@ -341,4 +341,144 @@ func TestMySQL_FiveDoors_LaterPauseConcurrentChangedWrite_SkipNotCall(t *testing
 			})
 		}
 	})
+
+	t.Run("single_masked_outside_recording_with_other_worker_concurrent", func(t *testing.T) {
+		// One masked outside recording for worker-alpha in the gap before test-2,
+		// plus an unused Concurrent recording for worker-beta in test-2's view.
+		// Deferred outside-pause check returns FallbackReleased for a single
+		// recording; the masked fallback must still serve worker-alpha's row
+		// (reads stay reusable; writes serve once when unused and refuse repeat).
+		p1TS := t1End.Add(5 * time.Second)
+		t3Start := recBase.Add(50 * time.Second)
+		t3End := recBase.Add(60 * time.Second)
+		laterStraddleReq := t3Start.Add(-5 * time.Millisecond)
+		laterStraddleRes := t3Start.Add(5 * time.Millisecond)
+		samePauseStraddleReq := t2Start.Add(-5 * time.Millisecond)
+		samePauseStraddleRes := t2Start.Add(5 * time.Millisecond)
+		wins := []models.TestWindow{
+			{TestCase: "test-1", Start: t1Start, End: t1End},
+			{TestCase: "test-2", Start: t2Start, End: t2End},
+			{TestCase: "test-3", Start: t3Start, End: t3End},
+		}
+
+		for _, isWrite := range []bool{false, true} {
+			for _, isText := range []bool{false, true} {
+				kind := "read"
+				if isWrite {
+					kind = "write"
+				}
+				proto := "prepared"
+				if isText {
+					proto = "text"
+				}
+				t.Run(kind+"/"+proto, func(t *testing.T) {
+					const readPrepSQL = "SELECT id, scope FROM worker_sessions WHERE worker = ? AND token = ?"
+					const writePrepSQL = "INSERT INTO worker_sessions (worker, token) VALUES (?, ?)"
+					mkRowResp := func(m *models.Mock, payload string) {
+						m.Spec.MySQLResponses[0].Header.Type = "TextResultSet"
+						m.Spec.MySQLResponses[0].Message = &mysql.TextResultSet{
+							Columns: []*mysql.ColumnDefinition41{{Name: "scope"}},
+							Rows:    []*mysql.TextRow{{Values: []mysql.ColumnEntry{{Name: "scope", Value: payload}}}},
+						}
+						m.Spec.MySQLResponses[0].Payload = payload
+					}
+
+					var outA, concB *models.Mock
+					if !isWrite {
+						if isText {
+							outA = mkPauseQueryMock("single-read-a", "SELECT id, scope FROM worker_sessions WHERE worker = 'worker-alpha' AND token = 'nz-aaaaaaaaaaaa'", 0, 0, 0x0002, p1TS, nil)
+							concB = mkPauseQueryMock("single-read-b", "SELECT id, scope FROM worker_sessions WHERE worker = 'worker-beta' AND token = 'nz-bbbbbbbbbbbb'", 0, 0, 0x0002, laterStraddleReq, nil)
+						} else {
+							outA = mkPauseExecMock("single-read-a", readPrepSQL, []mysql.Parameter{
+								{Type: uint16(mysql.FieldTypeString), Value: "worker-alpha"},
+								{Type: uint16(mysql.FieldTypeString), Value: "nz-aaaaaaaaaaaa"},
+							}, 0, 0, 0x0002, p1TS, nil)
+							concB = mkPauseExecMock("single-read-b", readPrepSQL, []mysql.Parameter{
+								{Type: uint16(mysql.FieldTypeString), Value: "worker-beta"},
+								{Type: uint16(mysql.FieldTypeString), Value: "nz-bbbbbbbbbbbb"},
+							}, 0, 0, 0x0002, laterStraddleReq, nil)
+						}
+						mkRowResp(outA, "alpha-row")
+						mkRowResp(concB, "beta-row")
+						concB.Spec.ReqTimestampMock = laterStraddleReq
+						concB.Spec.ResTimestampMock = laterStraddleRes
+					} else {
+						if isText {
+							outA = mkPauseQueryMock("single-write-a", "INSERT INTO worker_sessions (worker, token) VALUES ('worker-alpha', 'nz-aaaaaaaaaaaa')", 101, 1, 0x0002, p1TS, nil)
+							concB = mkPauseQueryMock("single-write-b", "INSERT INTO worker_sessions (worker, token) VALUES ('worker-beta', 'nz-bbbbbbbbbbbb')", 202, 1, 0x0002, samePauseStraddleReq, nil)
+						} else {
+							outA = mkPauseExecMock("single-write-a", writePrepSQL, []mysql.Parameter{
+								{Type: uint16(mysql.FieldTypeString), Value: "worker-alpha"},
+								{Type: uint16(mysql.FieldTypeString), Value: "nz-aaaaaaaaaaaa"},
+							}, 101, 1, 0x0002, p1TS, nil)
+							concB = mkPauseExecMock("single-write-b", writePrepSQL, []mysql.Parameter{
+								{Type: uint16(mysql.FieldTypeString), Value: "worker-beta"},
+								{Type: uint16(mysql.FieldTypeString), Value: "nz-bbbbbbbbbbbb"},
+							}, 202, 1, 0x0002, samePauseStraddleReq, nil)
+						}
+						concB.Spec.ReqTimestampMock = samePauseStraddleReq
+						concB.Spec.ResTimestampMock = samePauseStraddleRes
+					}
+					for _, m := range []*models.Mock{outA, concB} {
+						m.Spec.Metadata["type"] = "mocks"
+						m.Noise = []string{"^nz-[a-z]+$"}
+					}
+					concB.TestModeInfo.Concurrent = true
+
+					mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+					t.Cleanup(mm.Close)
+					mm.SetExactMatching(true)
+					mm.SeedRecordedWindows(wins)
+					mm.SetMocksWithWindow(nil, []*models.Mock{outA, concB}, models.BaseTime, t3End)
+					mm.ServeExactBackground(models.RecordedWithS12Routing, []string{outA.Name}, nil)
+					mm.ServeExactTestConcurrent("test-2", nil, []*models.Mock{concB})
+
+					call := func(tok string) (*mysql.Response, bool, string, error) {
+						if !isWrite {
+							if isText {
+								req, dc := mkPauseQueryLive("SELECT id, scope FROM worker_sessions WHERE worker = 'worker-alpha' AND token = '" + tok + "'")
+								return replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+							}
+							req, dc := mkPauseExecLive(readPrepSQL, []mysql.Parameter{
+								{Type: uint16(mysql.FieldTypeString), Value: "worker-alpha"},
+								{Type: uint16(mysql.FieldTypeString), Value: tok},
+							})
+							return replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+						}
+						if isText {
+							req, dc := mkPauseQueryLive("INSERT INTO worker_sessions (worker, token) VALUES ('worker-alpha', '" + tok + "')")
+							return replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+						}
+						req, dc := mkPauseExecLive(writePrepSQL, []mysql.Parameter{
+							{Type: uint16(mysql.FieldTypeString), Value: "worker-alpha"},
+							{Type: uint16(mysql.FieldTypeString), Value: tok},
+						})
+						return replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+					}
+
+					resp1, ok1, miss1, err1 := call("nz-liveaaaaaaaa")
+					if err1 != nil || !ok1 || resp1 == nil {
+						t.Fatalf("%s/%s call 1: want worker-alpha match, got ok=%v err=%v miss=%s", kind, proto, ok1, err1, miss1)
+					}
+					if !isWrite {
+						if resp1.Payload != "alpha-row" {
+							t.Fatalf("%s/%s call 1: want alpha-row, got %q", kind, proto, resp1.Payload)
+						}
+						resp2, ok2, miss2, err2 := call("nz-livebbbbbbbb")
+						if err2 != nil || !ok2 || resp2 == nil || resp2.Payload != "alpha-row" {
+							t.Fatalf("%s/%s call 2 (read reuse): want alpha-row, got ok=%v payload=%v err=%v miss=%s", kind, proto, ok2, resp2, err2, miss2)
+						}
+					} else {
+						if okLastIDOf(resp1) != 101 {
+							t.Fatalf("%s/%s call 1: want id=101, got id=%d", kind, proto, okLastIDOf(resp1))
+						}
+						resp2, ok2, _, err2 := call("nz-liveextraaaa")
+						if err2 != nil || (ok2 && resp2 != nil) {
+							t.Fatalf("%s/%s call 2 (used single write): must refuse, got ok=%v id=%d err=%v", kind, proto, ok2, okLastIDOf(resp2), err2)
+						}
+					}
+				})
+			}
+		}
+	})
 }
