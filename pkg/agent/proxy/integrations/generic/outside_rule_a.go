@@ -2087,10 +2087,19 @@ func outsideRuleAViolatesReadFilterOnlyOneGuard(mockDb integrations.MockMemDb, c
 		// Any between-tests read whose changed value is judged AppMinted or
 		// Unclear is answered where v3.13.23 answers it (one notice per shape),
 		// regardless of date/time spelling; VerdictDifferent (distinct
-		// customer/entity IDs), short TDS entity codes (e.g. U7 vs U11), and
-		// TDS foreign UUIDs above stay refused.
-		if v != dynamicval.VerdictDifferent &&
-			(!isTDSSlot || !isOutsideShortEntityID(recSlots[i].val) || !isOutsideShortEntityID(liveSlots[i].val)) {
+		// customer/entity IDs), short TDS entity codes (e.g. U7 vs U11, unless
+		// SameClockDistance proves a moving calendar period such as Q4 -> Q1),
+		// and TDS foreign UUIDs above stay refused.
+		shortEntityDiff := false
+		if v == dynamicval.VerdictUnclear && isTDSSlot && isOutsideShortEntityID(recSlots[i].val) && isOutsideShortEntityID(liveSlots[i].val) {
+			sdOpts := baseOpts
+			sdOpts.FieldName = liveSlots[i].field
+			if !cand.Spec.ReqTimestampMock.IsZero() {
+				sdOpts.RecordedAt = cand.Spec.ReqTimestampMock
+			}
+			shortEntityDiff = !dynamicval.SameClockDistance(recSlots[i].val, liveSlots[i].val, sdOpts)
+		}
+		if v != dynamicval.VerdictDifferent && !shortEntityDiff {
 			continue
 		}
 		diffIdxs = append(diffIdxs, i)

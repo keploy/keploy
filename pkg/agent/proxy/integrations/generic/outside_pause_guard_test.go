@@ -1,0 +1,377 @@
+package generic_test
+
+import (
+	"context"
+	"encoding/base64"
+	"fmt"
+	"sync"
+	"testing"
+	"time"
+
+	"go.keploy.io/server/v3/pkg/agent/proxy"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/generic"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
+)
+
+func seedGenericPauseSchedule(mm *proxy.MockManager, baseTS time.Time, testStarts []time.Duration, testDur time.Duration) {
+	wins := make([]models.TestWindow, len(testStarts))
+	for i, d := range testStarts {
+		wins[i] = models.TestWindow{
+			TestCase: fmt.Sprintf("test-%d", i+1),
+			Start:    baseTS.Add(d),
+			End:      baseTS.Add(d + testDur),
+		}
+	}
+	mm.SeedRecordedWindows(wins)
+}
+
+func mkGenericPauseTextMock(name, req, resp string, at time.Time, noise []string) *models.Mock {
+	return &models.Mock{
+		Version: models.GetVersion(),
+		Kind:    models.GENERIC,
+		Name:    name,
+		Noise:   noise,
+		Spec: models.MockSpec{
+			ReqTimestampMock: at,
+			ResTimestampMock: at.Add(time.Millisecond),
+			Metadata:         map[string]string{"type": "config", "connID": "pause-conn"},
+			GenericRequests: []models.Payload{{
+				Origin:  models.FromClient,
+				Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString([]byte(req))}},
+			}},
+			GenericResponses: []models.Payload{{
+				Origin:  models.FromServer,
+				Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString([]byte(resp))}},
+			}},
+		},
+		TestModeInfo: models.TestModeInfo{
+			Lifetime: models.LifetimeSession,
+		},
+	}
+}
+
+func mkTDSInsertPauseGUID(guid [16]byte) []byte {
+	body := mkCand2RPCProcHeader(10) // sp_executesql
+	body = append(body, mkCand2RPCNVarCharParam("INSERT INTO dbo.outbox_events (event_id, tenant_scope, payload_kind) VALUES (@p1, N'prod-us-east', N'heartbeat-row')")...)
+	body = append(body, mkCand2RPCNVarCharParam("@p1 uniqueidentifier")...)
+	body = append(body, mkTDSGUIDParam("@p1", guid)...)
+	return mkCand2TDSMultiPacket(0x03, body, 4096)
+}
+
+func decodeGenericRespData(t *testing.T, resp []models.Payload) string {
+	t.Helper()
+	if len(resp) == 0 || len(resp[0].Message) == 0 {
+		return ""
+	}
+	m := resp[0].Message[0]
+	if m.Type == "binary" || m.Type == "base64" {
+		b, err := base64.StdEncoding.DecodeString(m.Data)
+		if err == nil {
+			return string(b)
+		}
+	}
+	return m.Data
+}
+
+func TestGeneric_SharedOutsidePauseGuard_AllFourRowsTDSAndConcurrent(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	baseTS := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	liveNow := baseTS.Add(24 * time.Hour)
+
+	t.Run("new_uuid_write_present_pause_recorded_order_no_reuse_and_earlier_tickoff", func(t *testing.T) {
+		// Pause 0 (<+10s): p0-1, p0-2
+		// Test 1 (+10s..+20s)
+		// Pause 1 (+20s..+30s): p1-1, p1-2
+		// Test 2 (+30s..+40s)
+		// Pause 2 (>+40s): p2-1
+		p0a := mkGenericPauseTextMock("p0-1", `POST {"id":"aaaaaaaa-1111-4111-8111-000000000001","op":"enqueue"}`, `{"job":"p0-1"}`, baseTS.Add(2*time.Second), nil)
+		p0b := mkGenericPauseTextMock("p0-2", `POST {"id":"99999999-2222-4222-8222-000000000002","op":"enqueue"}`, `{"job":"p0-2"}`, baseTS.Add(4*time.Second), nil)
+		p1a := mkGenericPauseTextMock("p1-1", `POST {"id":"bbbbbbbb-3333-4333-8333-000000000003","op":"enqueue"}`, `{"job":"p1-1"}`, baseTS.Add(22*time.Second), nil)
+		p1b := mkGenericPauseTextMock("p1-2", `POST {"id":"cccccccc-4444-4444-8444-000000000004","op":"enqueue"}`, `{"job":"p1-2"}`, baseTS.Add(24*time.Second), nil)
+		p2a := mkGenericPauseTextMock("p2-1", `POST {"id":"dddddddd-5555-4555-8555-000000000005","op":"enqueue"}`, `{"job":"p2-1"}`, baseTS.Add(42*time.Second), nil)
+		pool := []*models.Mock{p0a, p0b, p1a, p1b, p2a}
+		poolNames := []string{p0a.Name, p0b.Name, p1a.Name, p1b.Name, p2a.Name}
+
+		t1Own := mkFinalReviewBinMock("t1-own", []byte("GET /t1"), []byte("t1"), baseTS.Add(15*time.Second), models.LifetimePerTest)
+		t2Own := mkFinalReviewBinMock("t2-own", []byte("GET /t2"), []byte("t2"), baseTS.Add(35*time.Second), models.LifetimePerTest)
+
+		mm := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		seedGenericPauseSchedule(mm, baseTS, []time.Duration{10 * time.Second, 30 * time.Second}, 10*time.Second)
+		mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, pool, models.BaseTime, baseTS.Add(time.Hour))
+		mm.ServeExactPool(models.PoolKeyNone, poolNames)
+
+		// Pause 0: recorded order p0-1 then p0-2, then 3rd call REFUSED (no reuse, no Pause 1 steal).
+		ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte(`POST {"id":"99999999-2222-4222-8222-000000009999","op":"enqueue"}`)}, mm)
+		if err != nil || !ok || decodeGenericRespData(t, resp) != `{"job":"p0-1"}` {
+			t.Fatalf("pause 0 call 1: want p0-1, got ok=%v resp=%q err=%v", ok, decodeGenericRespData(t, resp), err)
+		}
+		ok, resp, err = generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte(`POST {"id":"aaaaaaaa-1111-4111-8111-000000008888","op":"enqueue"}`)}, mm)
+		if err != nil || !ok || decodeGenericRespData(t, resp) != `{"job":"p0-2"}` {
+			t.Fatalf("pause 0 call 2: want p0-2, got ok=%v resp=%q err=%v", ok, decodeGenericRespData(t, resp), err)
+		}
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte(`POST {"id":"eeeeeeee-9999-4999-8999-000000007777","op":"enqueue"}`)}, mm); err == nil && ok {
+			t.Fatalf("pause 0 call 3 MUST be refused, got %q", decodeGenericRespData(t, resp))
+		}
+
+		// Pause 1: serve p1-1, leave p1-2 unused.
+		mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+		mm.ServeExactPool("after-test-1", poolNames)
+		ok, resp, err = generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte(`POST {"id":"ffffffff-1111-4111-8111-111111111111","op":"enqueue"}`)}, mm)
+		if err != nil || !ok || decodeGenericRespData(t, resp) != `{"job":"p1-1"}` {
+			t.Fatalf("pause 1 call 1: want p1-1, got ok=%v resp=%q err=%v", ok, decodeGenericRespData(t, resp), err)
+		}
+
+		// Pause 2: unused earlier p1-2 -> call 1 refused & ticked off; equal call for p1-2 still serves; call 2 gets p2-1!
+		mm.ServeExactTest("test-2", []*models.Mock{t2Own})
+		mm.ServeExactPool("after-test-2", poolNames)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte(`POST {"id":"11111111-2222-4222-8222-222222222222","op":"enqueue"}`)}, mm); err == nil && ok {
+			t.Fatalf("pause 2 call 1 with unused earlier p1-2 MUST refuse, got %q", decodeGenericRespData(t, resp))
+		}
+		if !integrations.IsTickedOffForChangedOutsideCalls(mm, nil, "p1-2") {
+			t.Fatalf("expected p1-2 ticked off after refusal")
+		}
+		ok, resp, err = generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte(`POST {"id":"cccccccc-4444-4444-8444-000000000004","op":"enqueue"}`)}, mm)
+		if err != nil || !ok || decodeGenericRespData(t, resp) != `{"job":"p1-2"}` {
+			t.Fatalf("equal call for ticked-off p1-2 MUST still serve, got ok=%v resp=%q err=%v", ok, decodeGenericRespData(t, resp), err)
+		}
+		ok, resp, err = generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte(`POST {"id":"22222222-3333-4333-8333-333333333333","op":"enqueue"}`)}, mm)
+		if err != nil || !ok || decodeGenericRespData(t, resp) != `{"job":"p2-1"}` {
+			t.Fatalf("pause 2 call 2 after earlier ticked off: want p2-1, got ok=%v resp=%q err=%v", ok, decodeGenericRespData(t, resp), err)
+		}
+	})
+
+	t.Run("time_only_data_obeys_pause_while_heartbeat_timestamp_response_serves_n_plus_1", func(t *testing.T) {
+		m1 := mkGenericPauseTextMock("ts-p1", `PUT {"at":"`+baseTS.Add(22*time.Second).Format(time.RFC3339)+`","op":"stamp"}`, `{"row":"row-101"}`, baseTS.Add(22*time.Second), nil)
+		m2 := mkGenericPauseTextMock("ts-p2", `PUT {"at":"`+baseTS.Add(42*time.Second).Format(time.RFC3339)+`","op":"stamp"}`, `{"row":"row-102"}`, baseTS.Add(42*time.Second), nil)
+		hb1 := mkGenericPauseTextMock("hb-p1", `PUT {"service":"billing-worker","region":"us-east-1","at":"`+baseTS.Add(23*time.Second).Format(time.RFC3339)+`","op":"hb"}`, `{"ok":true,"server_time":"`+baseTS.Add(23*time.Second).Format(time.RFC3339)+`"}`, baseTS.Add(23*time.Second), nil)
+		hb2 := mkGenericPauseTextMock("hb-p2", `PUT {"service":"billing-worker","region":"us-east-1","at":"`+baseTS.Add(43*time.Second).Format(time.RFC3339)+`","op":"hb"}`, `{"ok":true,"server_time":"`+baseTS.Add(43*time.Second).Format(time.RFC3339)+`"}`, baseTS.Add(43*time.Second), nil)
+		pool := []*models.Mock{m1, m2, hb1, hb2}
+		poolNames := []string{m1.Name, m2.Name, hb1.Name, hb2.Name}
+		t1Own := mkFinalReviewBinMock("t1-own", []byte("GET /t1"), []byte("t1"), baseTS.Add(15*time.Second), models.LifetimePerTest)
+		t2Own := mkFinalReviewBinMock("t2-own", []byte("GET /t2"), []byte("t2"), baseTS.Add(35*time.Second), models.LifetimePerTest)
+
+		mm := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		seedGenericPauseSchedule(mm, baseTS, []time.Duration{10 * time.Second, 30 * time.Second}, 10*time.Second)
+		mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, pool, models.BaseTime, baseTS.Add(time.Hour))
+		mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+		mm.ServeExactPool("after-test-1", poolNames)
+
+		ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte(`PUT {"at":"` + liveNow.Format(time.RFC3339) + `","op":"stamp"}`)}, mm)
+		if err != nil || !ok || decodeGenericRespData(t, resp) != `{"row":"row-101"}` {
+			t.Fatalf("pause 1 time-only data call 1: want row-101, got ok=%v resp=%q err=%v", ok, decodeGenericRespData(t, resp), err)
+		}
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte(`PUT {"at":"` + liveNow.Add(time.Second).Format(time.RFC3339) + `","op":"stamp"}`)}, mm); err == nil && ok {
+			t.Fatalf("pause 1 extra time-only data call MUST refuse (no Pause 2 steal), got %q", decodeGenericRespData(t, resp))
+		}
+		for i := 0; i < 3; i++ {
+			ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte(`PUT {"service":"billing-worker","region":"us-east-1","at":"` + liveNow.Add(time.Duration(i)*time.Second).Format(time.RFC3339) + `","op":"hb"}`)}, mm)
+			if err != nil || !ok {
+				t.Fatalf("heartbeat call %d with server_time response MUST serve, got ok=%v err=%v", i+1, ok, err)
+			}
+		}
+	})
+
+	t.Run("marked_field_and_list_order_with_data_obey_present_pause_and_refuse_extra", func(t *testing.T) {
+		mk1 := mkGenericPauseTextMock("mk-p1", `POST {"svc":"api","nonce":"rec-nonce-1"}`, `{"lease":"lease-1"}`, baseTS.Add(22*time.Second), []string{"rec-nonce-1"})
+		mk2 := mkGenericPauseTextMock("mk-p2", `POST {"svc":"api","nonce":"rec-nonce-2"}`, `{"lease":"lease-2"}`, baseTS.Add(42*time.Second), []string{"rec-nonce-2"})
+		ord1 := mkGenericPauseTextMock("ord-p1", `POST {"tags":["alpha","beta"],"op":"batch"}`, `{"batch":"b-1"}`, baseTS.Add(23*time.Second), nil)
+		ord2 := mkGenericPauseTextMock("ord-p2", `POST {"tags":["alpha","beta"],"op":"batch"}`, `{"batch":"b-2"}`, baseTS.Add(43*time.Second), nil)
+		pool := []*models.Mock{mk1, mk2, ord1, ord2}
+		poolNames := []string{mk1.Name, mk2.Name, ord1.Name, ord2.Name}
+		t1Own := mkFinalReviewBinMock("t1-own", []byte("GET /t1"), []byte("t1"), baseTS.Add(15*time.Second), models.LifetimePerTest)
+		t2Own := mkFinalReviewBinMock("t2-own", []byte("GET /t2"), []byte("t2"), baseTS.Add(35*time.Second), models.LifetimePerTest)
+
+		mm := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		seedGenericPauseSchedule(mm, baseTS, []time.Duration{10 * time.Second, 30 * time.Second}, 10*time.Second)
+		mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, pool, models.BaseTime, baseTS.Add(time.Hour))
+		mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+		mm.ServeExactPool("after-test-1", poolNames)
+
+		// Marked field: Pause 1 gets lease-1, extra call MUST refuse (never steal Pause 2's lease-2).
+		ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte(`POST {"svc":"api","nonce":"live-nonce-1"}`)}, mm)
+		if err != nil || !ok || decodeGenericRespData(t, resp) != `{"lease":"lease-1"}` {
+			t.Fatalf("pause 1 marked call 1: want lease-1, got ok=%v resp=%q err=%v", ok, decodeGenericRespData(t, resp), err)
+		}
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte(`POST {"svc":"api","nonce":"live-nonce-2"}`)}, mm); err == nil && ok {
+			t.Fatalf("pause 1 extra marked call MUST refuse, got %q", decodeGenericRespData(t, resp))
+		}
+
+		// List order only: Pause 1 gets b-1, extra call MUST refuse (never steal Pause 2's b-2).
+		ok, resp, err = generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte(`POST {"tags":["beta","alpha"],"op":"batch"}`)}, mm)
+		if err != nil || !ok || decodeGenericRespData(t, resp) != `{"batch":"b-1"}` {
+			t.Fatalf("pause 1 list-order call 1: want b-1, got ok=%v resp=%q err=%v", ok, decodeGenericRespData(t, resp), err)
+		}
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte(`POST {"tags":["beta","alpha"],"op":"batch"}`)}, mm); err == nil && ok {
+			t.Fatalf("pause 1 extra list-order call MUST refuse, got %q", decodeGenericRespData(t, resp))
+		}
+	})
+
+	t.Run("sql_server_tds_insert_new_guid_obeys_pause_and_refuses_extra", func(t *testing.T) {
+		g1 := [16]byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x47, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01}
+		g2 := [16]byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x47, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x02}
+		gLive1 := [16]byte{0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x48, 0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x11}
+		gLive2 := [16]byte{0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x48, 0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22}
+
+		m1 := mkFinalReviewBinMock("tds-ins-p1", mkTDSInsertPauseGUID(g1), []byte("TDS-REC-101"), baseTS.Add(22*time.Second), models.LifetimeSession)
+		m2 := mkFinalReviewBinMock("tds-ins-p2", mkTDSInsertPauseGUID(g2), []byte("TDS-REC-102"), baseTS.Add(42*time.Second), models.LifetimeSession)
+		t1Own := mkFinalReviewBinMock("t1-own", []byte("GET /t1"), []byte("t1"), baseTS.Add(15*time.Second), models.LifetimePerTest)
+		t2Own := mkFinalReviewBinMock("t2-own", []byte("GET /t2"), []byte("t2"), baseTS.Add(35*time.Second), models.LifetimePerTest)
+
+		mm := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		seedGenericPauseSchedule(mm, baseTS, []time.Duration{10 * time.Second, 30 * time.Second}, 10*time.Second)
+		mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, []*models.Mock{m1, m2}, models.BaseTime, baseTS.Add(time.Hour))
+		mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+		mm.ServeExactPool("after-test-1", []string{m1.Name, m2.Name})
+
+		ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkTDSInsertPauseGUID(gLive1)}, mm)
+		if err != nil || !ok || decodeGenericRespData(t, resp) != "TDS-REC-101" {
+			t.Fatalf("pause 1 TDS INSERT call 1: want TDS-REC-101, got ok=%v resp=%q err=%v", ok, decodeGenericRespData(t, resp), err)
+		}
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkTDSInsertPauseGUID(gLive2)}, mm); err == nil && ok {
+			t.Fatalf("pause 1 extra TDS INSERT MUST refuse (no Pause 2 steal), got %q", decodeGenericRespData(t, resp))
+		}
+	})
+
+	t.Run("concurrent_equal_shaped_writes_never_double_serve_race_free", func(t *testing.T) {
+		var pool []*models.Mock
+		var poolNames []string
+		for i := 0; i < 8; i++ {
+			req := fmt.Sprintf(`POST {"id":"aaaaaaaa-1111-4111-8111-0000000000%02d","op":"conc"}`, i)
+			resp := fmt.Sprintf(`{"ans":"conc-%02d"}`, i)
+			m := mkGenericPauseTextMock(fmt.Sprintf("conc-%d", i), req, resp, baseTS.Add(time.Duration(i+1)*time.Second), nil)
+			pool = append(pool, m)
+			poolNames = append(poolNames, m.Name)
+		}
+		t1Own := mkFinalReviewBinMock("t1-own", []byte("GET /t1"), []byte("t1"), baseTS.Add(30*time.Second), models.LifetimePerTest)
+
+		mm := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		seedGenericPauseSchedule(mm, baseTS, []time.Duration{25 * time.Second}, 10*time.Second)
+		mm.SetMocksWithWindow([]*models.Mock{t1Own}, pool, models.BaseTime, baseTS.Add(time.Hour))
+		mm.ServeExactPool(models.PoolKeyNone, poolNames)
+
+		var mu sync.Mutex
+		served := make(map[string]int)
+		var wg sync.WaitGroup
+		for i := 0; i < 12; i++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				req := fmt.Sprintf(`POST {"id":"bbbbbbbb-2222-4222-8222-0000000000%02d","op":"conc"}`, id)
+				if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte(req)}, mm); err == nil && ok {
+					ans := decodeGenericRespData(t, resp)
+					mu.Lock()
+					served[ans]++
+					mu.Unlock()
+				}
+			}(i)
+		}
+		wg.Wait()
+		for ans, cnt := range served {
+			if cnt != 1 {
+				t.Fatalf("concurrent outside write served %s %d times, want <= 1", ans, cnt)
+			}
+		}
+		if len(served) != 8 {
+			t.Fatalf("expected all 8 recordings served once each, got %d", len(served))
+		}
+	})
+
+	t.Run("two_sets_same_mock_names_reset_cleanly", func(t *testing.T) {
+		mm := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+
+		runSet := func(setNum int) {
+			m5 := mkGenericPauseTextMock("mock-5",
+				fmt.Sprintf(`POST {"id":"aaaaaaaa-1111-4111-8111-0000000000%02d","op":"setreset"}`, setNum),
+				fmt.Sprintf(`{"set":%d,"ans":"mock-5"}`, setNum), baseTS.Add(2*time.Second), nil)
+			m6 := mkGenericPauseTextMock("mock-6",
+				fmt.Sprintf(`POST {"id":"bbbbbbbb-2222-4222-8222-0000000000%02d","op":"setreset"}`, setNum),
+				fmt.Sprintf(`{"set":%d,"ans":"mock-6"}`, setNum), baseTS.Add(4*time.Second), nil)
+			t1Own := mkFinalReviewBinMock("t1-own", []byte("GET /t1"), []byte("t1"), baseTS.Add(15*time.Second), models.LifetimePerTest)
+
+			seedGenericPauseSchedule(mm, baseTS, []time.Duration{10 * time.Second}, 10*time.Second)
+			mm.SetMocksWithWindow([]*models.Mock{t1Own}, []*models.Mock{m5, m6}, models.BaseTime, baseTS.Add(time.Hour))
+			mm.ServeExactPool(models.PoolKeyNone, []string{m5.Name, m6.Name})
+
+			want5 := fmt.Sprintf(`{"set":%d,"ans":"mock-5"}`, setNum)
+			want6 := fmt.Sprintf(`{"set":%d,"ans":"mock-6"}`, setNum)
+			ok1, resp1, err1 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte(fmt.Sprintf(`POST {"id":"cccccccc-3333-4333-8333-0000000001%02d","op":"setreset"}`, setNum))}, mm)
+			if err1 != nil || !ok1 || decodeGenericRespData(t, resp1) != want5 {
+				t.Fatalf("set %d call 1: want %s, got ok=%v resp=%q err=%v", setNum, want5, ok1, decodeGenericRespData(t, resp1), err1)
+			}
+			ok2, resp2, err2 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte(fmt.Sprintf(`POST {"id":"dddddddd-4444-4444-8444-0000000002%02d","op":"setreset"}`, setNum))}, mm)
+			if err2 != nil || !ok2 || decodeGenericRespData(t, resp2) != want6 {
+				t.Fatalf("set %d call 2: want %s, got ok=%v resp=%q err=%v", setNum, want6, ok2, decodeGenericRespData(t, resp2), err2)
+			}
+			if ok3, resp3, err3 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte(fmt.Sprintf(`POST {"id":"eeeeeeee-5555-4555-8555-0000000003%02d","op":"setreset"}`, setNum))}, mm); err3 == nil && ok3 {
+				t.Fatalf("set %d call 3 MUST be refused, got %q", setNum, decodeGenericRespData(t, resp3))
+			}
+		}
+
+		runSet(1)
+		runSet(2)
+	})
+
+	t.Run("tds_between_tests_quarter_label_q4_to_q1_over_130b_answered_while_u7_u11_refused", func(t *testing.T) {
+		recAt := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+		liveAt := time.Date(2027, 1, 10, 10, 0, 0, 0, time.UTC)
+
+		mkTDSBatch := func(sqlText string) []byte {
+			var utf16 []byte
+			for _, r := range sqlText {
+				utf16 = append(utf16, byte(r), byte(r>>8))
+			}
+			return mkCand2TDSMultiPacket(0x01, utf16, 4096)
+		}
+
+		reqQ4 := mkTDSBatch("EXEC sp_executesql N'SELECT [reports].[id], [reports].[quarter], [reports].[summary_text] FROM [reports] WHERE [reports].[quarter] = @0 AND [reports].[tenant] = ''acme-prod-analytics-warehouse''', N'@0 nvarchar(4000)', @0 = N'Q4'")
+		reqQ1 := mkTDSBatch("EXEC sp_executesql N'SELECT [reports].[id], [reports].[quarter], [reports].[summary_text] FROM [reports] WHERE [reports].[quarter] = @0 AND [reports].[tenant] = ''acme-prod-analytics-warehouse''', N'@0 nvarchar(4000)', @0 = N'Q1'")
+		if len(reqQ4) <= 130 || len(reqQ1) <= 130 {
+			t.Fatalf("expected >130B TDS requests, got %d/%d", len(reqQ4), len(reqQ1))
+		}
+		mQ4 := mkFinalReviewBinMock("tds-q4", reqQ4, []byte("QUARTER-ROW-Q4"), recAt.Add(22*time.Second), models.LifetimeSession)
+
+		reqU7 := mkTDSBatch("EXEC sp_executesql N'SELECT [uaccounts].[id], [uaccounts].[name], [uaccounts].[profile_blob] FROM [uaccounts] WHERE [uaccounts].[id] = @0 AND [uaccounts].[tenant] = ''acme-prod-analytics-warehouse''', N'@0 nvarchar(4000)', @0 = N'U7'")
+		reqU11 := mkTDSBatch("EXEC sp_executesql N'SELECT [uaccounts].[id], [uaccounts].[name], [uaccounts].[profile_blob] FROM [uaccounts] WHERE [uaccounts].[id] = @0 AND [uaccounts].[tenant] = ''acme-prod-analytics-warehouse''', N'@0 nvarchar(4000)', @0 = N'U11'")
+		mU7 := mkFinalReviewBinMock("tds-u7", reqU7, []byte("USER-ROW-U7"), recAt.Add(23*time.Second), models.LifetimeSession)
+
+		t1Own := mkFinalReviewBinMock("t1-own", []byte("GET /t1"), []byte("t1"), recAt.Add(15*time.Second), models.LifetimePerTest)
+
+		mm := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveAt, true })
+		seedGenericPauseSchedule(mm, recAt, []time.Duration{10 * time.Second}, 10*time.Second)
+		mm.SetMocksWithWindow([]*models.Mock{t1Own}, []*models.Mock{mQ4, mU7}, models.BaseTime, recAt.Add(time.Hour))
+		mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+		mm.ServeExactPool("after-test-1", []string{mQ4.Name, mU7.Name})
+
+		okQ, respQ, errQ := generic.FuzzyMatchForTest(ctx, logger, [][]byte{reqQ1}, mm)
+		if errQ != nil || !okQ || decodeGenericRespData(t, respQ) != "QUARTER-ROW-Q4" {
+			t.Fatalf("between-tests TDS quarter label Q4->Q1 (Dec->Jan, >130B) MUST be answered, got ok=%v resp=%q err=%v", okQ, decodeGenericRespData(t, respQ), errQ)
+		}
+		if okU, respU, errU := generic.FuzzyMatchForTest(ctx, logger, [][]byte{reqU11}, mm); errU == nil && okU {
+			t.Fatalf("between-tests TDS short entity code U7->U11 MUST stay refused, got %q", decodeGenericRespData(t, respU))
+		}
+	})
+}

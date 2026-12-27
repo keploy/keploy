@@ -9928,8 +9928,8 @@ func TestGenericStrict_OutsideTestChangedWriteOnlyUnusedUnownedClearWinner(t *te
 			t.Fatalf("second tied outside write MUST serve next unused ack-tie-2, got ok=%v err=%v resp=%v", ok, err, resp)
 		}
 		liveTie3 := []byte("INSERT INTO jobs " + pad + " 1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5e OK")
-		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveTie3}, mmTie); err != nil || !ok || len(resp) == 0 {
-			t.Fatalf("third tied outside write must serve via Rule A non-consumingly: ok=%v err=%v resp=%v", ok, err, resp)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveTie3}, mmTie); err == nil && ok {
+			t.Fatalf("third tied outside write with differing answers MUST refuse once all recordings are spent, got resp=%v", resp)
 		}
 
 		// Changed write payload (PAID -> REFUNDED) outside a test is answered
