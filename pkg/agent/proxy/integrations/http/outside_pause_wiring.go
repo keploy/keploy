@@ -407,6 +407,9 @@ func (h *HTTP) httpOutsideWriteDiffsForMock(
 		return nil, 0, true
 	}
 	if allDiffsAreNonEntityEphemeral(maskedDiffs) {
+		if !integrations.OutsideTestView(mockDb) && !isTrackerAheadStore(mockDb) && hasOpenExactTest(mockDb) && integrations.InBackground(mockDb, m.Name) {
+			return nil, 0, false
+		}
 		return nil, 0, true
 	}
 	for _, d := range maskedDiffs {
