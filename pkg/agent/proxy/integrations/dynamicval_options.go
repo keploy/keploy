@@ -5,11 +5,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"net/url"
 	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -697,6 +699,100 @@ type originBatchWorker struct {
 	slots []originExtractSlot
 }
 
+const (
+	originNameBufInitCap  = 32
+	originNameBufMaxCap   = 2048
+	originNameBufFlushLen = 1024
+)
+
+// originNameSet deduplicates 128-bit mock name digests using a pointer-free
+// open-addressing buffer flushed into 100%-dense sorted runs (16 B/entry vs
+// ~42 B/entry for map[[16]byte]struct{}), keeping live build memory lean on
+// large mock sets.
+type originNameSet struct {
+	buf    [][16]byte
+	used   []bool
+	bufLen int
+	runs   [][][16]byte
+	total  int
+}
+
+func compareOriginNameKey(a, b [16]byte) int {
+	return bytes.Compare(a[:], b[:])
+}
+
+func (s *originNameSet) add(key [16]byte) (dup bool) {
+	for i := range s.runs {
+		if _, found := slices.BinarySearchFunc(s.runs[i], key, compareOriginNameKey); found {
+			return true
+		}
+	}
+	if len(s.buf) == 0 {
+		s.buf = make([][16]byte, originNameBufInitCap)
+		s.used = make([]bool, originNameBufInitCap)
+	}
+	mask := uint64(len(s.buf) - 1)
+	idx := int(binary.LittleEndian.Uint64(key[:8]) & mask)
+	for s.used[idx] {
+		if s.buf[idx] == key {
+			return true
+		}
+		idx = (idx + 1) & int(mask)
+	}
+	s.buf[idx] = key
+	s.used[idx] = true
+	s.bufLen++
+	s.total++
+	if s.bufLen >= originNameBufFlushLen {
+		s.flush()
+	} else if s.bufLen*2 >= len(s.buf) && len(s.buf) < originNameBufMaxCap {
+		s.growBuf(len(s.buf) * 2)
+	}
+	return false
+}
+
+func (s *originNameSet) growBuf(newCap int) {
+	oldBuf, oldUsed := s.buf, s.used
+	s.buf = make([][16]byte, newCap)
+	s.used = make([]bool, newCap)
+	mask := uint64(newCap - 1)
+	for i, u := range oldUsed {
+		if !u {
+			continue
+		}
+		k := oldBuf[i]
+		idx := int(binary.LittleEndian.Uint64(k[:8]) & mask)
+		for s.used[idx] {
+			idx = (idx + 1) & int(mask)
+		}
+		s.buf[idx] = k
+		s.used[idx] = true
+	}
+}
+
+func (s *originNameSet) flush() {
+	if s.bufLen == 0 {
+		return
+	}
+	run := make([][16]byte, 0, s.bufLen)
+	for i, u := range s.used {
+		if u {
+			run = append(run, s.buf[i])
+		}
+	}
+	slices.SortFunc(run, compareOriginNameKey)
+	s.runs = append(s.runs, run)
+	clear(s.used)
+	s.bufLen = 0
+}
+
+func (s *originNameSet) estimatedBytes() int64 {
+	if s == nil {
+		return 0
+	}
+	return int64(cap(s.buf))*17 + int64(s.total)*16
+}
+
 // OriginIndexBuilder incrementally constructs a set-wide origin index as
 // decoded recordings pass through ingest (StoreMocks, StoreMocksStream,
 // StoreMocksBatch/CommitStoreMocks) or a fallback RangeAllRecordedSet scan.
@@ -709,7 +805,7 @@ type OriginIndexBuilder struct {
 	respScratch          *dynamicval.KnownSet
 	headerMemo           *dynamicval.ScalarTokenMemo
 	batchWorkers         []originBatchWorker
-	seenNames            map[[16]byte]struct{}
+	seenNames            *originNameSet
 	seq                  int64
 	skippedBodies        []string
 	skippedOverflow      int
@@ -762,7 +858,7 @@ func (b *OriginIndexBuilder) estimatedBuildBytesLocked() int64 {
 	if b.headerMemo != nil {
 		n += b.headerMemo.EstimatedBytes()
 	}
-	n += int64(len(b.seenNames)) * 32
+	n += b.seenNames.estimatedBytes()
 	n += int64(cap(b.skippedBodies)) * 16
 	return n
 }
@@ -833,12 +929,11 @@ func (b *OriginIndexBuilder) addMockLocked(m *models.Mock, visitName string) {
 	if m.Name != "" {
 		key := originMockNameKey(m.Name)
 		if b.seenNames == nil {
-			b.seenNames = make(map[[16]byte]struct{})
+			b.seenNames = &originNameSet{}
 		}
-		if _, dup := b.seenNames[key]; dup {
+		if b.seenNames.add(key) {
 			return
 		}
-		b.seenNames[key] = struct{}{}
 	}
 	// Spilled responses (>= 8 KiB on DiskMocks) elide large answer payloads
 	// until HydrateResponse runs. Hydrate one ShallowCopy at a time so shared
@@ -1005,12 +1100,11 @@ func (b *OriginIndexBuilder) AddBatch(mocks []*models.Mock, visitNames []string)
 		if m.Name != "" {
 			key := originMockNameKey(m.Name)
 			if b.seenNames == nil {
-				b.seenNames = make(map[[16]byte]struct{}, len(mocks))
+				b.seenNames = &originNameSet{}
 			}
-			if _, dup := b.seenNames[key]; dup {
+			if b.seenNames.add(key) {
 				continue
 			}
-			b.seenNames[key] = struct{}{}
 		}
 		b.seq++
 		reqOrd, respOrd := mockOriginOrders(m, b.seq)
