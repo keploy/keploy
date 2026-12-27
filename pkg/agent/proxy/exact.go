@@ -1114,9 +1114,11 @@ func (c *exactClaims) takenByOther(epoch uint64, name, test string, asCand bool)
 // present, so appending newly reached names never copies earlier entries and
 // never mutates what older views observe.
 type workerStore struct {
-	mu    sync.RWMutex
-	names []string
-	order map[string]int
+	mu      sync.RWMutex
+	names   []string
+	order   map[string]int
+	keyedMu sync.Mutex
+	keyed   map[workerKeyedKey]*workerKeyIndex
 }
 
 // reachedWorker is what ServeExactWorker / AddExactWorker last said: the
@@ -7287,7 +7289,7 @@ func (m *MockManager) exactFromStartupKeyed(v *exactView, ix *integrations.MockI
 	if v.test != "" {
 		return v.shownWorkerDataKeyed(m.startupTree(), ix, key)
 	}
-	return m.perTestFromStartup(v, v.shownKeyed(m.startupTree(), ix, key), fired)
+	return m.shownAfterTestsKeyed(v, m.startupTree(), ix, key)
 }
 
 // perTestFromStartup is what a per-test read in v takes of startup (what v

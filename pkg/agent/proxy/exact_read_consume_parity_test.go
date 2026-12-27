@@ -2137,10 +2137,10 @@ func TestExactReadConsumeParityAcrossMidEpochRestaging(t *testing.T) {
 			}
 			got := make(map[string]map[*models.Mock]int)
 			for name, primary := range db.byName {
-				if primary == nil || primary.Name != name {
+				if primary.mk == nil || primary.mk.Name != name {
 					t.Fatalf("seed=%d step=%d: byName[%q] = %v invalid", seed, step, name, primary)
 				}
-				got[name] = map[*models.Mock]int{primary: 1}
+				got[name] = map[*models.Mock]int{primary.mk: 1}
 			}
 			for name, dups := range db.byNameDup {
 				if len(dups) == 0 {
@@ -2150,10 +2150,10 @@ func TestExactReadConsumeParityAcrossMidEpochRestaging(t *testing.T) {
 					t.Fatalf("seed=%d step=%d: byNameDup[%q] without primary in byName", seed, step, name)
 				}
 				for _, d := range dups {
-					if d == nil || d.Name != name {
+					if d.mk == nil || d.mk.Name != name {
 						t.Fatalf("seed=%d step=%d: byNameDup[%q] has invalid entry %v", seed, step, name, d)
 					}
-					got[name][d]++
+					got[name][d.mk]++
 				}
 			}
 			if len(got) != len(want) {

@@ -2034,6 +2034,9 @@ func (tr *exactWorkerTracker) classifyAdded(names []string) (reusable, ruleReusa
 }
 
 func (a *Agent) serveWorkerExactly(es coreAgent.ExactServer) error {
+	a.workerSendMu.Lock()
+	defer a.workerSendMu.Unlock()
+
 	a.provenMu.Lock()
 	once := onceMembers(a.proven.series, a.proven.once)
 	a.provenMu.Unlock()

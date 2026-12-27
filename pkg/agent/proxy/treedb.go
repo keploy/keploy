@@ -48,9 +48,14 @@ type TreeDb struct {
 	// parts, trackByName, hasDeletes, byName, and byNameDup are guarded by
 	// mu (bootBuilt and held below document their own publication rules).
 	gen               uint64
+	structGen         uint64
+	swapGen           uint64
+	swapLog           []treeSwapRec
 	parts             map[*integrations.MockIndex]*keyParts
 	sharedShown       map[treeShownKey]*treeShownEntry
 	sharedShownDelGen uint64
+	lastSharedWorker  *reachedWorker
+	prevSharedWorker  *reachedWorker
 	// trackByName opts this tree into incremental O(1) lookup by mock name
 	// via byName (with lazy byNameDup for duplicate names). Auxiliary per-kind
 	// and connection trees stay unindexed; tier root trees enable it once
@@ -64,9 +69,12 @@ type TreeDb struct {
 	hasDeletes bool
 	// delGen increments on every rbt removal or clear under mu so exactView's
 	// cached shownOf slice stays valid across reads until a deletion occurs.
-	delGen    uint64
-	byName    map[string]*models.Mock
-	byNameDup map[string][]*models.Mock
+	delGen          uint64
+	byName          map[string]keyedEntry
+	byNameDup       map[string][]keyedEntry
+	maxPerTestReqTS time.Time
+	tdCacheMu       sync.Mutex
+	tdCache         map[treeTeardownKey]*treeTeardownCache
 	// bootBuilt marks a startup tier a staging built before the set's first
 	// test fired: what it serves is consumed as the app starts
 	// (MockManager.carryTaken). Set before the tree is published, read-only
@@ -125,7 +133,7 @@ func newTreeDbIndexed(comparator func(a, b interface{}) int, capHint int) *TreeD
 		rbt:         redblacktree.NewWith(comparator),
 		idIndex:     make(map[int]models.TestModeInfo, capHint),
 		trackByName: true,
-		byName:      make(map[string]*models.Mock, capHint),
+		byName:      make(map[string]keyedEntry, capHint),
 	}
 }
 
@@ -162,18 +170,32 @@ func (db *TreeDb) enableNameIndex() {
 		return
 	}
 	db.trackByName = true
-	db.byName = make(map[string]*models.Mock, db.rbt.Size())
+	db.byName = make(map[string]keyedEntry, db.rbt.Size())
 	db.byNameDup = nil
 	it := db.rbt.Iterator()
 	for it.Next() {
-		db.byNameAddLocked(it.Value())
+		db.byNameAddLocked(it.Key(), it.Value())
 	}
 	db.mu.Unlock()
 }
 
-// byNameAddLocked incrementally registers obj in db.byName (and lazy byNameDup
-// when two entries share a mock name). Caller holds db.mu for writing.
-func (db *TreeDb) byNameAddLocked(obj interface{}) {
+// notePerTestTSLocked tracks the latest ReqTimestampMock among
+// LifetimePerTest entries stored in db so between-tests teardown checks can
+// return nil in O(1) when no entry falls after the teardown bound.
+func (db *TreeDb) notePerTestTSLocked(obj interface{}) {
+	mk, ok := obj.(*models.Mock)
+	if !ok || mk == nil || mk.TestModeInfo.Lifetime != models.LifetimePerTest {
+		return
+	}
+	if mk.Spec.ReqTimestampMock.After(db.maxPerTestReqTS) {
+		db.maxPerTestReqTS = mk.Spec.ReqTimestampMock
+	}
+}
+
+// byNameAddLocked incrementally registers (key, obj) in db.byName (and lazy
+// byNameDup when two entries share a mock name). Caller holds db.mu for
+// writing.
+func (db *TreeDb) byNameAddLocked(key, obj interface{}) {
 	if !db.trackByName {
 		return
 	}
@@ -182,16 +204,17 @@ func (db *TreeDb) byNameAddLocked(obj interface{}) {
 		return
 	}
 	if db.byName == nil {
-		db.byName = make(map[string]*models.Mock)
+		db.byName = make(map[string]keyedEntry)
 	}
+	entry := keyedEntry{key: key, mk: mk}
 	if _, exists := db.byName[mk.Name]; !exists {
-		db.byName[mk.Name] = mk
+		db.byName[mk.Name] = entry
 		return
 	}
 	if db.byNameDup == nil {
-		db.byNameDup = make(map[string][]*models.Mock)
+		db.byNameDup = make(map[string][]keyedEntry)
 	}
-	db.byNameDup[mk.Name] = append(db.byNameDup[mk.Name], mk)
+	db.byNameDup[mk.Name] = append(db.byNameDup[mk.Name], entry)
 }
 
 // byNameRemoveLocked incrementally removes obj from db.byName / byNameDup,
@@ -205,10 +228,10 @@ func (db *TreeDb) byNameRemoveLocked(obj interface{}) {
 	if !ok || mk == nil || mk.Name == "" {
 		return
 	}
-	if db.byName[mk.Name] == mk {
+	if db.byName[mk.Name].mk == mk {
 		if dups := db.byNameDup[mk.Name]; len(dups) > 0 {
 			db.byName[mk.Name] = dups[0]
-			dups[0] = nil
+			dups[0] = keyedEntry{}
 			if len(dups) == 1 {
 				delete(db.byNameDup, mk.Name)
 			} else {
@@ -221,9 +244,9 @@ func (db *TreeDb) byNameRemoveLocked(obj interface{}) {
 	}
 	if dups := db.byNameDup[mk.Name]; len(dups) > 0 {
 		for i, d := range dups {
-			if d == mk {
+			if d.mk == mk {
 				copy(dups[i:], dups[i+1:])
-				dups[len(dups)-1] = nil
+				dups[len(dups)-1] = keyedEntry{}
 				dups = dups[:len(dups)-1]
 				if len(dups) == 0 {
 					delete(db.byNameDup, mk.Name)
@@ -240,7 +263,7 @@ func (db *TreeDb) insert(key interface{}, obj interface{}) {
 	db.mu.Lock()
 	db.win = nil   // an entry the window index does not know
 	db.keyed = nil // nor do the key indexes
-	db.storedLocked()
+	db.storedStructLocked()
 	info, isInfo := key.(models.TestModeInfo)
 	if db.trackByName {
 		// On a tree with no prior deletes, every resident TestModeInfo key's
@@ -257,7 +280,8 @@ func (db *TreeDb) insert(key interface{}, obj interface{}) {
 		}
 	}
 	db.rbt.Put(key, obj)
-	db.byNameAddLocked(obj)
+	db.byNameAddLocked(key, obj)
+	db.notePerTestTSLocked(obj)
 	// Update ID index
 	if isInfo {
 		db.idIndex[info.ID] = info
@@ -298,7 +322,8 @@ func (db *TreeDb) insertBatchIncremental(entries []treeBatchEntry) {
 			db.win = nil
 		}
 		db.rbt.Put(e.key, e.mk)
-		db.byNameAddLocked(e.mk)
+		db.byNameAddLocked(e.key, e.mk)
+		db.notePerTestTSLocked(e.mk)
 		db.idIndex[e.key.ID] = e.key
 		if e.mk != nil {
 			if db.win != nil && !db.win.walk {
@@ -317,7 +342,7 @@ func (db *TreeDb) insertBatchIncremental(entries []treeBatchEntry) {
 			db.win.insertBatch(winAdds)
 		}
 	}
-	db.storedLocked()
+	db.storedStructLocked()
 }
 
 // removeBatchIncremental removes entries by their TestModeInfo key (falling
@@ -363,7 +388,7 @@ func (db *TreeDb) removeBatchIncremental(keys []models.TestModeInfo) int {
 		db.win.removeBatch(winDrops)
 	}
 	if removed > 0 {
-		db.storedLocked()
+		db.storedStructLocked()
 	}
 	return removed
 }
@@ -413,7 +438,7 @@ func (db *TreeDb) findByName(name string) *models.Mock {
 		return nil
 	}
 	db.mu.RLock()
-	mk := db.byName[name]
+	mk := db.byName[name].mk
 	db.mu.RUnlock()
 	return mk
 }
@@ -431,12 +456,12 @@ func (db *TreeDb) findByNameAndKind(name string, kind models.Kind) (*models.Mock
 	if !db.trackByName {
 		return nil, false
 	}
-	if mk := db.byName[name]; mk != nil && (kind == "" || mk.Kind == kind) {
+	if mk := db.byName[name].mk; mk != nil && (kind == "" || mk.Kind == kind) {
 		return mk, true
 	}
 	for _, dup := range db.byNameDup[name] {
-		if dup != nil && (kind == "" || dup.Kind == kind) {
-			return dup, true
+		if dup.mk != nil && (kind == "" || dup.mk.Kind == kind) {
+			return dup.mk, true
 		}
 	}
 	return nil, true
@@ -603,9 +628,11 @@ func (db *TreeDb) swapValue(key models.TestModeInfo, old, newObj *models.Mock) b
 		}
 	}
 	db.storedLocked()
+	db.recordSwapLocked(key, old, newObj)
 	db.byNameRemoveLocked(old)
 	db.rbt.Put(key, newObj)
-	db.byNameAddLocked(newObj)
+	db.byNameAddLocked(key, newObj)
+	db.notePerTestTSLocked(newObj)
 	// A held mock's copy is held too. The old one stays held: a walk that
 	// read it before the swap may still ask.
 	if h := db.held.Load(); h != nil {
@@ -687,7 +714,7 @@ func (db *TreeDb) updateReplacingWithKey(oldKey interface{}, newKey interface{},
 	if found {
 		db.dropWindowUnlessFiled(oldInfo.ID, newInfo.ID, newObj)
 		db.followKeyedLocked(oldKey, newKey, cur, newObj)
-		db.storedLocked()
+		db.storedStructLocked()
 		db.rbt.Remove(oldKey)
 		db.hasDeletes = true
 		db.delGen++
@@ -698,7 +725,8 @@ func (db *TreeDb) updateReplacingWithKey(oldKey interface{}, newKey interface{},
 			}
 		}
 		db.rbt.Put(newKey, newObj)
-		db.byNameAddLocked(newObj)
+		db.byNameAddLocked(newKey, newObj)
+		db.notePerTestTSLocked(newObj)
 		// Update ID index
 		if okOld {
 			delete(db.idIndex, oldInfo.ID)
@@ -739,7 +767,7 @@ func (db *TreeDb) updateReplacingWithKey(oldKey interface{}, newKey interface{},
 	// Found by ID, update it
 	db.dropWindowUnlessFiled(currentKey.ID, newInfo.ID, newObj)
 	db.followKeyedLocked(currentKey, newKey, cur, newObj)
-	db.storedLocked()
+	db.storedStructLocked()
 	db.rbt.Remove(currentKey)
 	db.hasDeletes = true
 	db.delGen++
@@ -750,7 +778,8 @@ func (db *TreeDb) updateReplacingWithKey(oldKey interface{}, newKey interface{},
 		}
 	}
 	db.rbt.Put(newKey, newObj)
-	db.byNameAddLocked(newObj)
+	db.byNameAddLocked(newKey, newObj)
+	db.notePerTestTSLocked(newObj)
 	delete(db.idIndex, oldInfo.ID)
 	if okNew {
 		db.idIndex[newInfo.ID] = newInfo
@@ -766,14 +795,15 @@ func (db *TreeDb) deleteAll() {
 	db.hasDeletes = false
 	db.delGen++
 	if db.trackByName {
-		db.byName = make(map[string]*models.Mock)
+		db.byName = make(map[string]keyedEntry)
 	} else {
 		db.byName = nil
 	}
 	db.byNameDup = nil
+	db.maxPerTestReqTS = time.Time{}
 	db.win = nil
 	db.keyed = nil
-	db.storedLocked()
+	db.storedStructLocked()
 	db.mu.Unlock()
 }
 
