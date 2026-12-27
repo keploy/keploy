@@ -5601,16 +5601,16 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 	v.viewID = nextExactViewID.Add(1)
 	v.pass = r.pass
 	v.installed = integrations.RoundAt{Epoch: m.stagingEpoch.Load(), Gen: r.gen, Bounds: r.bounds}
-	if v.test == "" {
-		v.undatedClaimed = m.exact.claims.snapshotUndatedClaimed(v.installed.Epoch)
-		v.poolOwnedClaimed = m.exact.claims.snapshotPoolOwnedClaimed(v.installed.Epoch, v.pool)
-	}
 	m.exact.shared.of(v, w, m.background.Load().at(v.installed.Epoch))
 	if v.test != "" {
 		r.bindLocked(v)
 	}
 	if under != nil {
 		under(r)
+	}
+	if v.test == "" {
+		v.undatedClaimed = m.exact.claims.snapshotUndatedClaimed(v.installed.Epoch)
+		v.poolOwnedClaimed = m.exact.claims.snapshotPoolOwnedClaimed(v.installed.Epoch, v.pool)
 	}
 	if psp := v.preSendPool; psp != nil {
 		psp.viewID = nextExactViewID.Add(1)

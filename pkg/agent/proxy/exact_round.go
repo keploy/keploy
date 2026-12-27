@@ -1806,19 +1806,26 @@ func (h *heldScope) OutsideUsedBetween(name string) bool {
 }
 
 // PoolOwnedClaimed implements integrations.PoolOwnedClaimedReader using the
-// held view captured at HoldToRound when present.
+// held view captured at HoldToRound when present (or preSendPool for
+// pre-request stragglers, matching OutsideTestView and readView).
 func (h *heldScope) PoolOwnedClaimed(name string) bool {
 	if name == "" {
 		return false
 	}
-	if h.heldIn != nil {
-		if len(h.heldIn.poolOwnedClaimed) == 0 || h.heldIn.epoch == nil {
+	v := h.heldIn
+	if h.g.readIn == nil {
+		if cur := h.exactView(); cur != nil && cur.isBeforeReqSent(h.callAtOrNow()) {
+			v = cur.preSendPool
+		}
+	}
+	if v != nil {
+		if len(v.poolOwnedClaimed) == 0 || v.epoch == nil {
 			return false
 		}
-		if h.heldIn.installed.Epoch != h.heldIn.epoch.Load() {
+		if v.installed.Epoch != v.epoch.Load() {
 			return false
 		}
-		_, ok := h.heldIn.poolOwnedClaimed[name]
+		_, ok := v.poolOwnedClaimed[name]
 		return ok
 	}
 	return h.MockManager.PoolOwnedClaimed(name)

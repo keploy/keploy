@@ -445,7 +445,7 @@ func getGenericOutsideSnapshot(db integrations.MockMemDb) (*genericOutsideSnapsh
 			if ok {
 				snap = buildGenericOutsideSnapshot(pool, ahead, true, nil)
 				for _, m := range pool {
-					if m != nil && integrations.IsOutsidePoolUsed(db, m.Name) {
+					if m != nil && (integrations.IsOutsidePoolUsed(db, m.Name) || integrations.PoolOwnedClaimed(db, m.Name)) {
 						if storeUsed == nil {
 							storeUsed = make(map[string]struct{})
 						}
@@ -464,7 +464,7 @@ func getGenericOutsideSnapshot(db integrations.MockMemDb) (*genericOutsideSnapsh
 				if !cache.hasRev || cache.rev != rev || epoch != cache.stagingEpoch {
 					if epoch == cache.stagingEpoch && len(cache.used) > 0 {
 						for name := range cache.used {
-							if integrations.IsOutsidePoolUsed(db, name) {
+							if integrations.IsOutsidePoolUsed(db, name) || integrations.PoolOwnedClaimed(db, name) {
 								if storeUsed == nil {
 									storeUsed = make(map[string]struct{})
 								}
@@ -505,7 +505,7 @@ func getGenericOutsideSnapshot(db integrations.MockMemDb) (*genericOutsideSnapsh
 	var snap *genericOutsideSnapshot
 	if ok {
 		snap = buildGenericOutsideSnapshot(pool, ahead, true, func(name string) bool {
-			return integrations.IsOutsidePoolUsed(db, name)
+			return integrations.IsOutsidePoolUsed(db, name) || integrations.PoolOwnedClaimed(db, name)
 		})
 	}
 	return snap, ok, nil

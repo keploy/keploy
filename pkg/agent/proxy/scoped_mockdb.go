@@ -2619,5 +2619,6 @@ var (
 	_ integrations.ColdCacheReadPoolReader  = (*scopedMockDb)(nil)
 	_ integrations.ColdCacheReadRecorder    = (*scopedMockDb)(nil)
 	_ integrations.OutsideUsedBetweenReader = (*scopedMockDb)(nil)
+	_ integrations.PoolOwnedClaimedReader   = (*scopedMockDb)(nil)
 	_ integrations.MockReplaySessionReader  = (*scopedMockDb)(nil)
 )

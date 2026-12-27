@@ -443,6 +443,66 @@ func TestRunTestSet_OmittedConcurrentAndGapOrdering(t *testing.T) {
 			}
 		})
 
+		t.Run("omitted_consumed_generic_two_mocks_ordered_last_in_gap/proven="+proven, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, proven)
+			var baseInstr *realExactHTTPInstr
+			app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
+				mux.HandleFunc("/mapped", func(w http.ResponseWriter, r *http.Request) {
+					a.record(r)
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, `{"ok":true}`)
+				})
+				mux.HandleFunc("/omitted-gen", func(w http.ResponseWriter, r *http.Request) {
+					a.record(r)
+					gResp, gErr := callGenericUpstreamThroughStrict(r.Context(), baseInstr, "cache.internal", 11211, "get session_key\r\n")
+					if gErr != nil || !strings.Contains(gResp, "gen1") {
+						http.Error(w, "generic miss", http.StatusInternalServerError)
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, `{"val":"gen1"}`)
+				})
+			})
+			base := time.Date(2026, 12, 27, 8, 17, 0, 0, time.UTC)
+			tcMapped := recordedHTTPTestCase("mapped-1", app.addr, "/mapped", `{"ok":true}`, base, base.Add(10*time.Millisecond))
+			tcOmitted := recordedHTTPTestCase("omitted-gen", app.addr, "/omitted-gen", `{"val":"gen1"}`, base.Add(50*time.Millisecond), base.Add(80*time.Millisecond))
+			cases := []*models.TestCase{tcMapped, tcOmitted}
+			mGen1 := recordedGenericMock("mock-gen-1", "get session_key\r\n", "VALUE session_key 0 4\r\ngen1\r\nEND\r\n", base.Add(60*time.Millisecond))
+			mGen2 := recordedGenericMock("mock-gen-2", "get session_key\r\n", "VALUE session_key 0 4\r\ngen2\r\nEND\r\n", base.Add(70*time.Millisecond))
+
+			h := newTmplHarness(t, &tmplConf{}, cases, nil)
+			h.r.mockDB = &prMockDB{filtered: []*models.Mock{mGen1, mGen2}}
+			h.r.mappingDB = &shMappingDB{
+				prMappingDB: &prMappingDB{},
+				mapping: &models.Mapping{
+					TestSetID: "test-set-0",
+					TestCases: []models.MappedTestCase{{ID: "mapped-1", Mocks: []models.MockEntry{}}},
+				},
+			}
+			baseInstr = newRealExactHTTPInstr(h.r.instrumentation.(*prInstr), true)
+			baseInstr.cases = cases
+			wrapper := &concurrentForwardingWrapperInstr{Instrumentation: baseInstr, inner: baseInstr}
+			h.r.instrumentation = wrapper
+			h.r.hookImpl = &seenHooks{TestHooks: newHooks(prLogger(), h.r.config, wrapper, false)}
+			h.run(t)
+
+			assertStatus(t, h, "mapped-1", models.TestStatusPassed, "mapped-1 must pass")
+			assertStatus(t, h, "omitted-gen", models.TestStatusPassed, "omitted-gen must claim mock-gen-1")
+
+			// Post-test gap call 1 must receive unclaimed mock-gen-2 before claimed mock-gen-1.
+			g1, gErr1 := callGenericUpstreamThroughStrict(context.Background(), baseInstr, "cache.internal", 11211, "get session_key\r\n")
+			if gErr1 != nil || !strings.Contains(g1, "gen2") {
+				t.Fatalf("gap generic call 1 got resp=%q err=%v, want gen2 (unclaimed before claimed gen1)", g1, gErr1)
+			}
+			// Post-test gap call 2 must still be answered (never hidden).
+			g2, gErr2 := callGenericUpstreamThroughStrict(context.Background(), baseInstr, "cache.internal", 11211, "get session_key\r\n")
+			if gErr2 != nil || (!strings.Contains(g2, "gen1") && !strings.Contains(g2, "gen2")) {
+				t.Fatalf("gap generic call 2 got resp=%q err=%v, want answered (claimed generic never hidden)", g2, gErr2)
+			}
+		})
+
 		t.Run("retry_omitted_mysql_update_and_drifted_body/proven="+proven, func(t *testing.T) {
 			t.Setenv(provenswitch.Env, proven)
 			var baseInstr *realExactHTTPInstr
