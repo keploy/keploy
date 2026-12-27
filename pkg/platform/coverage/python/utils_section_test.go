@@ -20,3 +20,11 @@ func TestMergeCoverageConfigRecognizesSectionHeadersWithComments(t *testing.T) {
 		t.Fatalf("expected report section unchanged, got:\n%s", got)
 	}
 }
+
+func TestMergeCoverageConfigPreservesBracketedOmitPattern(t *testing.T) {
+	const settings = "omit =\n    [!_]*_pb2.py\n    tests/*\nbranch = true\n"
+	got := mergeCoverageConfig("[run]\n"+settings, zap.NewNop())
+	if !strings.Contains(got, settings) {
+		t.Fatalf("omit list was split during merge:\n%s", got)
+	}
+}

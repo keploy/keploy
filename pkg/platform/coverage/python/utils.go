@@ -152,7 +152,9 @@ func parseAndMergeConfig(existingConfig string, keploySettings map[string]string
 
 		// Detect section headers
 		sectionEnd := strings.LastIndex(trimmedLine, "]")
-		if strings.HasPrefix(trimmedLine, "[") && sectionEnd > 1 {
+		suffix := strings.TrimSpace(trimmedLine[sectionEnd+1:])
+		if strings.HasPrefix(trimmedLine, "[") && sectionEnd > 1 &&
+			(suffix == "" || strings.HasPrefix(suffix, "#") || strings.HasPrefix(suffix, ";")) {
 			currentSection = trimmedLine[:sectionEnd+1]
 			if currentSection == "[run]" {
 				runSectionFound = true
