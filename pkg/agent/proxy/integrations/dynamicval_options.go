@@ -695,6 +695,7 @@ type OriginIndexBuilder struct {
 	ks                   *dynamicval.KnownSet
 	reqScratch           *dynamicval.KnownSet
 	respScratch          *dynamicval.KnownSet
+	headerMemo           *dynamicval.ScalarTokenMemo
 	seenNames            map[[16]byte]struct{}
 	seq                  int64
 	skippedBodies        []string
@@ -727,6 +728,7 @@ func NewOriginIndexBuilderWithLimit(maxBuildBytes int64) *OriginIndexBuilder {
 		ks:            dynamicval.NewKnownSet(),
 		reqScratch:    dynamicval.NewKnownSet(),
 		respScratch:   dynamicval.NewKnownSet(),
+		headerMemo:    dynamicval.NewScalarTokenMemo(),
 		maxBuildBytes: maxBuildBytes,
 		done:          make(chan struct{}),
 	}
@@ -744,6 +746,9 @@ func (b *OriginIndexBuilder) estimatedBuildBytesLocked() int64 {
 	if b.ks != nil {
 		n += b.ks.EstimatedBuildBytes()
 	}
+	if b.headerMemo != nil {
+		n += b.headerMemo.EstimatedBytes()
+	}
 	n += int64(len(b.seenNames)) * 32
 	n += int64(cap(b.skippedBodies)) * 16
 	return n
@@ -757,6 +762,7 @@ func (b *OriginIndexBuilder) releaseBuildTablesLocked() {
 	b.ks = nil
 	b.reqScratch = nil
 	b.respScratch = nil
+	b.headerMemo = nil
 	b.seenNames = nil
 	b.skippedBodies = nil
 }
@@ -769,6 +775,7 @@ func (b *OriginIndexBuilder) tripBudgetExceededLocked() {
 	// known-value checks on values indexed before the cap tripped.
 	b.reqScratch = nil
 	b.respScratch = nil
+	b.headerMemo = nil
 	b.seenNames = nil
 	b.skippedBodies = nil
 	if b.ks != nil {
@@ -841,7 +848,7 @@ func (b *OriginIndexBuilder) addMockLocked(m *models.Mock, visitName string) {
 	if name == "" {
 		name = "(unnamed)"
 	}
-	bodySkipped := indexMockOriginSplit(b.reqScratch, b.respScratch, m)
+	bodySkipped := indexMockOriginSplitWithMemo(b.reqScratch, b.respScratch, m, b.headerMemo)
 	b.mergeScratchLocked(m, name, reqOrd, respOrd, bodySkipped, b.reqScratch, b.respScratch)
 	if b.exceedsBuildBudgetLocked() {
 		b.tripBudgetExceededLocked()
@@ -1013,6 +1020,7 @@ func (b *OriginIndexBuilder) AddBatch(mocks []*models.Mock, visitNames []string)
 	type extractRes struct {
 		reqKS       *dynamicval.KnownSet
 		respKS      *dynamicval.KnownSet
+		memo        *dynamicval.ScalarTokenMemo
 		bodySkipped bool
 		hydrateErr  error
 	}
@@ -1020,6 +1028,7 @@ func (b *OriginIndexBuilder) AddBatch(mocks []*models.Mock, visitNames []string)
 	for i := 0; i < workers; i++ {
 		results[i].reqKS = dynamicval.NewKnownSet()
 		results[i].respKS = dynamicval.NewKnownSet()
+		results[i].memo = dynamicval.NewScalarTokenMemo()
 	}
 	for off := 0; off < len(items); off += workers {
 		end := off + workers
@@ -1042,7 +1051,7 @@ func (b *OriginIndexBuilder) AddBatch(mocks []*models.Mock, visitNames []string)
 					m = cp
 				}
 				results[slot].hydrateErr = nil
-				results[slot].bodySkipped = indexMockOriginSplit(results[slot].reqKS, results[slot].respKS, m)
+				results[slot].bodySkipped = indexMockOriginSplitWithMemo(results[slot].reqKS, results[slot].respKS, m, results[slot].memo)
 			}(j, it)
 		}
 		wg.Wait()
@@ -1148,6 +1157,7 @@ func (b *OriginIndexBuilder) Abort() {
 	b.ks = nil
 	b.reqScratch = nil
 	b.respScratch = nil
+	b.headerMemo = nil
 	b.seenNames = nil
 	b.skippedBodies = nil
 	snap := &OriginIndexSnapshot{incomplete: true}
@@ -1172,6 +1182,7 @@ func (b *OriginIndexBuilder) Freeze() *OriginIndexSnapshot {
 	// peak memory stays lean.
 	b.reqScratch = nil
 	b.respScratch = nil
+	b.headerMemo = nil
 	b.seenNames = nil
 	if b.failed || b.ks == nil {
 		var partial *dynamicval.KnownSet
@@ -1371,6 +1382,10 @@ func isStreamingContentType(ct string) bool {
 // decoded (skipped body, offloaded BodyRef, or unsupported Content-Encoding);
 // all remaining readable fields on m and on all other mocks are still indexed.
 func indexMockOriginSplit(reqKS, respKS *dynamicval.KnownSet, m *models.Mock) (bodySkipped bool) {
+	return indexMockOriginSplitWithMemo(reqKS, respKS, m, nil)
+}
+
+func indexMockOriginSplitWithMemo(reqKS, respKS *dynamicval.KnownSet, m *models.Mock, memo *dynamicval.ScalarTokenMemo) (bodySkipped bool) {
 	if m == nil {
 		return false
 	}
@@ -1378,33 +1393,33 @@ func indexMockOriginSplit(reqKS, respKS *dynamicval.KnownSet, m *models.Mock) (b
 
 	// 1. HTTP/1.x
 	if req := spec.HTTPReq; req != nil {
-		if indexHTTPRequest(reqKS, req) {
+		if indexHTTPRequestWithMemo(reqKS, req, memo) {
 			bodySkipped = true
 		}
 	}
 	if resp := spec.HTTPResp; resp != nil {
 		epKey := httpEndpointKey(spec.HTTPReq)
-		if indexHTTPResponse(respKS, epKey, resp) {
+		if indexHTTPResponseWithMemo(respKS, epKey, resp, memo) {
 			bodySkipped = true
 		}
 	}
 
 	// 2. HTTP/2
 	if req := spec.HTTP2Req; req != nil {
-		indexHTTP2Request(reqKS, req)
+		indexHTTP2RequestWithMemo(reqKS, req, memo)
 	}
 	if resp := spec.HTTP2Resp; resp != nil {
 		epKey := http2EndpointKey(spec.HTTP2Req)
-		indexHTTP2Response(respKS, epKey, resp)
+		indexHTTP2ResponseWithMemo(respKS, epKey, resp, memo)
 	}
 
 	// 3. gRPC
 	if req := spec.GRPCReq; req != nil {
-		indexGRPCRequest(reqKS, req)
+		indexGRPCRequestWithMemo(reqKS, req, memo)
 	}
 	if resp := spec.GRPCResp; resp != nil {
 		epKey := grpcEndpointKey(spec.GRPCReq)
-		if indexGRPCResponse(respKS, epKey, resp) {
+		if indexGRPCResponseWithMemo(respKS, epKey, resp, memo) {
 			bodySkipped = true
 		}
 	}
@@ -1517,16 +1532,20 @@ func isTimeResponseHeader(name string) bool {
 // Content-Encoding); URL, query params, headers, and form fields are always
 // indexed.
 func indexHTTPRequest(ks *dynamicval.KnownSet, req *models.HTTPReq) (bodySkipped bool) {
+	return indexHTTPRequestWithMemo(ks, req, nil)
+}
+
+func indexHTTPRequestWithMemo(ks *dynamicval.KnownSet, req *models.HTTPReq, memo *dynamicval.ScalarTokenMemo) (bodySkipped bool) {
 	ks.AddRequestTokensFromText(req.URL)
 	for _, v := range req.URLParams {
-		ks.AddRequestScalarAndTokens(v)
+		memo.AddRequestScalarAndTokens(ks, v)
 	}
 	for _, v := range req.Header {
-		ks.AddRequestScalarAndTokens(v)
+		memo.AddRequestScalarAndTokens(ks, v)
 	}
 	for _, f := range req.Form {
 		for _, v := range f.Values {
-			ks.AddRequestScalarAndTokens(v)
+			memo.AddRequestScalarAndTokens(ks, v)
 		}
 		for _, fc := range f.FileContents {
 			if len(fc) > 0 {
@@ -1659,11 +1678,15 @@ func DecodeAWSChunked(raw []byte) ([]byte, bool) {
 // Content-Encoding; response headers, stream chunks, and binary payloads are
 // always indexed.
 func indexHTTPResponse(ks *dynamicval.KnownSet, epKey string, resp *models.HTTPResp) (bodySkipped bool) {
+	return indexHTTPResponseWithMemo(ks, epKey, resp, nil)
+}
+
+func indexHTTPResponseWithMemo(ks *dynamicval.KnownSet, epKey string, resp *models.HTTPResp, memo *dynamicval.ScalarTokenMemo) (bodySkipped bool) {
 	for k, v := range resp.Header {
 		if isTimeResponseHeader(k) {
 			continue
 		}
-		ks.AddAnswerScalarAndTokens(v)
+		memo.AddAnswerScalarAndTokens(ks, v)
 		indexResponseHeaderToken(ks, epKey, k, v)
 	}
 	for _, chunk := range resp.StreamBody {
@@ -1710,12 +1733,16 @@ func indexHTTPResponse(ks *dynamicval.KnownSet, epKey string, resp *models.HTTPR
 }
 
 func indexHTTP2Request(ks *dynamicval.KnownSet, req *models.HTTP2Req) {
+	indexHTTP2RequestWithMemo(ks, req, nil)
+}
+
+func indexHTTP2RequestWithMemo(ks *dynamicval.KnownSet, req *models.HTTP2Req, memo *dynamicval.ScalarTokenMemo) {
 	ks.AddRequestTokensFromText(req.URL)
 	if req.Authority != "" {
 		ks.AddRequestScalar(req.Authority)
 	}
 	for _, v := range req.Headers {
-		ks.AddRequestScalarAndTokens(v)
+		memo.AddRequestScalarAndTokens(ks, v)
 	}
 	if req.Body != "" {
 		ks.AddRequestTokensFromText(req.Body)
@@ -1723,18 +1750,22 @@ func indexHTTP2Request(ks *dynamicval.KnownSet, req *models.HTTP2Req) {
 }
 
 func indexHTTP2Response(ks *dynamicval.KnownSet, epKey string, resp *models.HTTP2Resp) {
+	indexHTTP2ResponseWithMemo(ks, epKey, resp, nil)
+}
+
+func indexHTTP2ResponseWithMemo(ks *dynamicval.KnownSet, epKey string, resp *models.HTTP2Resp, memo *dynamicval.ScalarTokenMemo) {
 	for k, v := range resp.Headers {
 		if isTimeResponseHeader(k) {
 			continue
 		}
-		ks.AddAnswerScalarAndTokens(v)
+		memo.AddAnswerScalarAndTokens(ks, v)
 		indexResponseHeaderToken(ks, epKey, k, v)
 	}
 	for k, v := range resp.Trailers {
 		if isTimeResponseHeader(k) {
 			continue
 		}
-		ks.AddAnswerScalarAndTokens(v)
+		memo.AddAnswerScalarAndTokens(ks, v)
 		indexResponseHeaderToken(ks, epKey, k, v)
 	}
 	if resp.Body != "" {
@@ -1744,11 +1775,15 @@ func indexHTTP2Response(ks *dynamicval.KnownSet, epKey string, resp *models.HTTP
 }
 
 func indexGRPCRequest(ks *dynamicval.KnownSet, req *models.GrpcReq) {
+	indexGRPCRequestWithMemo(ks, req, nil)
+}
+
+func indexGRPCRequestWithMemo(ks *dynamicval.KnownSet, req *models.GrpcReq, memo *dynamicval.ScalarTokenMemo) {
 	for _, v := range req.Headers.PseudoHeaders {
-		ks.AddRequestScalarAndTokens(v)
+		memo.AddRequestScalarAndTokens(ks, v)
 	}
 	for _, v := range req.Headers.OrdinaryHeaders {
-		ks.AddRequestScalarAndTokens(v)
+		memo.AddRequestScalarAndTokens(ks, v)
 	}
 	if req.Body.DecodedData != "" {
 		ks.AddRequestTokensFromText(req.Body.DecodedData)
@@ -1761,32 +1796,36 @@ func indexGRPCRequest(ks *dynamicval.KnownSet, req *models.GrpcReq) {
 }
 
 func indexGRPCResponse(ks *dynamicval.KnownSet, epKey string, resp *models.GrpcResp) (bodySkipped bool) {
+	return indexGRPCResponseWithMemo(ks, epKey, resp, nil)
+}
+
+func indexGRPCResponseWithMemo(ks *dynamicval.KnownSet, epKey string, resp *models.GrpcResp, memo *dynamicval.ScalarTokenMemo) (bodySkipped bool) {
 	for k, v := range resp.Headers.PseudoHeaders {
 		if isTimeResponseHeader(k) {
 			continue
 		}
-		ks.AddAnswerScalarAndTokens(v)
+		memo.AddAnswerScalarAndTokens(ks, v)
 		indexResponseHeaderToken(ks, epKey, k, v)
 	}
 	for k, v := range resp.Headers.OrdinaryHeaders {
 		if isTimeResponseHeader(k) {
 			continue
 		}
-		ks.AddAnswerScalarAndTokens(v)
+		memo.AddAnswerScalarAndTokens(ks, v)
 		indexResponseHeaderToken(ks, epKey, k, v)
 	}
 	for k, v := range resp.Trailers.PseudoHeaders {
 		if isTimeResponseHeader(k) {
 			continue
 		}
-		ks.AddAnswerScalarAndTokens(v)
+		memo.AddAnswerScalarAndTokens(ks, v)
 		indexResponseHeaderToken(ks, epKey, k, v)
 	}
 	for k, v := range resp.Trailers.OrdinaryHeaders {
 		if isTimeResponseHeader(k) {
 			continue
 		}
-		ks.AddAnswerScalarAndTokens(v)
+		memo.AddAnswerScalarAndTokens(ks, v)
 		indexResponseHeaderToken(ks, epKey, k, v)
 	}
 	if resp.Body.DecodedData != "" {

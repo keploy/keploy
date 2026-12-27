@@ -1,10 +1,12 @@
 package integrations
 
 import (
+	"context"
 	"fmt"
 	"math/rand"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -922,6 +924,105 @@ func TestOriginIndexBuilder_ParallelBatchBitExactParity(t *testing.T) {
 	want := referenceBuildOriginIndex(mocks)
 	got := buildWithOriginIndexBatches(mocks, len(mocks))
 	assertSnapshotsBitEqual(t, "parallel_batch_120", got, want)
+}
+
+func TestOriginIndexBuilder_HeaderMemoCapReleaseAndRace(t *testing.T) {
+	base := time.Date(2026, 12, 27, 8, 0, 0, 0, time.UTC)
+	mocks := make([]*models.Mock, 300)
+	for i := range mocks {
+		ts := base.Add(time.Duration(i) * time.Millisecond)
+		mocks[i] = &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.HTTP,
+			Name:    fmt.Sprintf("memo-mock-%04d", i),
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{
+					Method: models.Method("GET"),
+					URL:    fmt.Sprintf("http://127.0.0.1:8080/m/%d", i),
+					Header: map[string]string{
+						"Host":       "127.0.0.1:8080",
+						"User-Agent": "Go-http-client/1.1",
+						"X-Unique":   fmt.Sprintf("unique-req-hdr-%04d", i),
+					},
+				},
+				HTTPResp: &models.HTTPResp{
+					StatusCode: 200,
+					Header: map[string]string{
+						"Content-Type": "application/json",
+						"X-Resp-Uniq":  fmt.Sprintf("unique-resp-hdr-%04d", i),
+					},
+					Body: fmt.Sprintf(`{"id":"body-%04d"}`, i),
+				},
+				ReqTimestampMock: ts,
+				ResTimestampMock: ts.Add(time.Millisecond),
+			},
+		}
+	}
+
+	b := NewOriginIndexBuilder()
+	var wg sync.WaitGroup
+	// Concurrent Snapshot and Wait readers exercising lock-free visibility
+	// while AddBatch runs and Freeze releases the header memo (Q9 -race).
+	for r := 0; r < 4; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = b.Snapshot()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			snap, ok := b.Wait(ctx)
+			if !ok || snap == nil || !snap.Ready() {
+				t.Errorf("Wait returned ok=%v snap=%v", ok, snap)
+			}
+		}()
+	}
+	b.AddBatch(mocks[:150], nil)
+	b.AddBatch(mocks[150:], nil)
+	b.mu.Lock()
+	memoLen := b.headerMemo.Len()
+	b.mu.Unlock()
+	if memoLen != dynamicval.MaxScalarTokenMemoEntries {
+		t.Fatalf("headerMemo.Len() = %d, want cap %d", memoLen, dynamicval.MaxScalarTokenMemoEntries)
+	}
+	snap := b.Freeze()
+	wg.Wait()
+
+	b.mu.Lock()
+	memoAfterFreeze := b.headerMemo
+	b.mu.Unlock()
+	if memoAfterFreeze != nil {
+		t.Fatalf("headerMemo must be nil after Freeze")
+	}
+	if est := b.EstimatedBuildBytes(); est != 0 {
+		t.Fatalf("EstimatedBuildBytes() after Freeze = %d, want 0", est)
+	}
+	want := referenceBuildOriginIndex(mocks)
+	assertSnapshotsBitEqual(t, "memo_cap_300", snap, want)
+
+	// Abort must also release headerMemo.
+	bAbort := NewOriginIndexBuilder()
+	bAbort.AddMock(mocks[0], mocks[0].Name)
+	bAbort.Abort()
+	bAbort.mu.Lock()
+	memoAfterAbort := bAbort.headerMemo
+	bAbort.mu.Unlock()
+	if memoAfterAbort != nil {
+		t.Fatalf("headerMemo must be nil after Abort")
+	}
+
+	// BudgetExceeded must also release headerMemo.
+	bCap := NewOriginIndexBuilderWithLimit(1 << 20)
+	for i := 0; i < 60 && !bCap.Failed(); i++ {
+		m := makeOriginBudgetTestMock(i, 1000, base)
+		bCap.AddMock(m, m.Name)
+	}
+	bCap.mu.Lock()
+	memoAfterCap := bCap.headerMemo
+	bCap.mu.Unlock()
+	if !bCap.BudgetExceeded() || memoAfterCap != nil {
+		t.Fatalf("expected BudgetExceeded && headerMemo==nil, got exceeded=%v memo=%v", bCap.BudgetExceeded(), memoAfterCap != nil)
+	}
+	bCap.Freeze()
 }
 
 func BenchmarkOriginIndexBuilder_HTTP10K(b *testing.B) {
