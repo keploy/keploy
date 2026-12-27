@@ -1,0 +1,556 @@
+package proxy
+
+import (
+	"fmt"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
+)
+
+// TestHTTPOutsidePause_ChangedCallsAndFits pins changed reads between tests
+// and at startup, changed writes with unused recordings, answer-based data-free
+// detection, repeated CI sign-in between tests, order-independent repeated
+// query parameters, single-login query API key handling inside a test, Fits
+// ordering/open-test enforcement, and two-worker open-test ok heartbeats.
+func TestHTTPOutsidePause_ChangedCallsAndFits(t *testing.T) {
+	uuidFor := func(group, idx int) string {
+		return fmt.Sprintf("22222222-%04x-4000-8000-%012x", group, idx)
+	}
+
+	t.Run("changed_read_between_tests_and_startup_repeat", func(t *testing.T) {
+		base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+		windows := []models.TestWindow{
+			{TestCase: "test-1", Start: base.Add(20 * time.Second), End: base.Add(25 * time.Second)},
+			{TestCase: "test-2", Start: base.Add(40 * time.Second), End: base.Add(45 * time.Second)},
+		}
+		t1 := makeOutsidePauseTestMock("t1", "/t/1", `{"t":1}`, base.Add(21*time.Second))
+		t2 := makeOutsidePauseTestMock("t2", "/t/2", `{"t":2}`, base.Add(41*time.Second))
+		mkRead := func(name, path, resp string, at time.Time, urlParams map[string]string) *models.Mock {
+			m := makeRealStoreHTTPMock(name, http.MethodGet, "api.joined.local", path, nil, "", resp, at)
+			m.Spec.HTTPReq.URLParams = urlParams
+			m.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimeSession
+			m.TestModeInfo.IsFiltered = false
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+			m.TestModeInfo.Consume = models.ConsumeReuse
+			return m
+		}
+
+		// 1) Single-path and 2-path GET /config/<uuid> (tests !solePathValue too).
+		// 2) GET /latest.json?app_id=<dev-token-16+> (polled twice before test-1 & between tests).
+		// 3) GET /registry/<16+-char-pod-name> (polled twice before test-1 & between tests).
+		// 4) GET /config?instanceId=<uuid> (between tests).
+		// 5) POST /graphql read-only with new UUID in JSON body (between tests).
+		// 6) GET /account?customer_id=<uuid> negative control (known entity key stays refused).
+		mCfg1 := mkRead("cfg-uuid-1", "/config/"+uuidFor(1, 1), `{"cfg":"1"}`, base.Add(1*time.Second), nil)
+		mCfg2 := mkRead("cfg-uuid-2", "/config/"+uuidFor(1, 2), `{"cfg":"2"}`, base.Add(2*time.Second), nil)
+		mCfgSolo := mkRead("cfg-solo-1", "/solo-config/"+uuidFor(2, 1), `{"solo":true}`, base.Add(3*time.Second), nil)
+		mLatest := mkRead("latest-appid", "/latest.json?app_id=devappkey1234567890ab", `{"ver":"1.0"}`, base.Add(4*time.Second), map[string]string{"app_id": "devappkey1234567890ab"})
+		mReg := mkRead("registry-pod", "/registry/workerpoddev12345678", `{"registered":true}`, base.Add(5*time.Second), nil)
+		mInst := mkRead("cfg-inst", "/config?instanceId="+uuidFor(3, 1), `{"inst":true}`, base.Add(6*time.Second), map[string]string{"instanceId": uuidFor(3, 1)})
+		mGQL := makeRealStoreHTTPMock("gql-read", http.MethodPost, "api.joined.local", "/graphql",
+			map[string]string{"Content-Type": "application/json"},
+			fmt.Sprintf(`{"query":"query GetCfg { cfg }","variables":{"runId":%q}}`, uuidFor(4, 1)),
+			`{"data":{"cfg":"ok"}}`, base.Add(7*time.Second))
+		mGQL.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimeSession
+		mGQL.TestModeInfo.IsFiltered = false
+		mGQL.TestModeInfo.Lifetime = models.LifetimeSession
+		mGQL.TestModeInfo.Consume = models.ConsumeReuse
+		mCust := mkRead("acct-cust", "/account?customer_id="+uuidFor(5, 1), `{"customer":"A"}`, base.Add(8*time.Second), map[string]string{"customer_id": uuidFor(5, 1)})
+
+		pool := []*models.Mock{mCfg1, mCfg2, mCfgSolo, mLatest, mReg, mInst, mGQL, mCust}
+		mm, poolNames := setupOutsidePauseStore(t, windows, []*models.Mock{t1, t2}, pool)
+		parser := httpint.New(zap.NewNop())
+
+		// App start (before test-1): poll /latest.json and /registry twice with CI values.
+		mm.ServeExactPool(models.PoolKeyNone, poolNames)
+		for i := 1; i <= 2; i++ {
+			if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "api.joined.local",
+				fmt.Sprintf("/latest.json?app_id=ciappkey99999999990%d", i), nil, ""); st != http.StatusOK || !strings.Contains(b, `"1.0"`) {
+				t.Fatalf("startup /latest.json call %d got (%d, %q), want 200", i, st, b)
+			}
+			if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "api.joined.local",
+				fmt.Sprintf("/registry/workerpodci99999990%d", i), nil, ""); st != http.StatusOK || !strings.Contains(b, `"registered":true`) {
+				t.Fatalf("startup /registry call %d got (%d, %q), want 200", i, st, b)
+			}
+		}
+
+		// Pause 1 (between test-1 and test-2): all changed reads MUST answer 200.
+		mm.ServeExactTest("test-1", []*models.Mock{t1})
+		mm.ServeExactPoolWithTrailing("p1", poolNames, nil, nil)
+
+		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "api.joined.local", "/config/"+uuidFor(9, 1), nil, ""); st != http.StatusOK || !strings.Contains(b, `"cfg"`) {
+			t.Fatalf("gap 2-path /config/<uuid> got (%d, %q), want 200", st, b)
+		}
+		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "api.joined.local", "/solo-config/"+uuidFor(9, 2), nil, ""); st != http.StatusOK || !strings.Contains(b, `"solo":true`) {
+			t.Fatalf("gap 1-path /solo-config/<uuid> got (%d, %q), want 200", st, b)
+		}
+		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "api.joined.local", "/latest.json?app_id=ciappkey888888888801", nil, ""); st != http.StatusOK || !strings.Contains(b, `"1.0"`) {
+			t.Fatalf("gap /latest.json?app_id=<CI> got (%d, %q), want 200", st, b)
+		}
+		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "api.joined.local", "/registry/workerpodci888888801", nil, ""); st != http.StatusOK || !strings.Contains(b, `"registered":true`) {
+			t.Fatalf("gap /registry/<pod> got (%d, %q), want 200", st, b)
+		}
+		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "api.joined.local", "/config?instanceId="+uuidFor(9, 3), nil, ""); st != http.StatusOK || !strings.Contains(b, `"inst":true`) {
+			t.Fatalf("gap /config?instanceId=<uuid> got (%d, %q), want 200", st, b)
+		}
+		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.joined.local", "/graphql",
+			map[string]string{"Content-Type": "application/json"},
+			fmt.Sprintf(`{"query":"query GetCfg { cfg }","variables":{"runId":%q}}`, uuidFor(9, 4))); st != http.StatusOK || !strings.Contains(b, `"cfg":"ok"`) {
+			t.Fatalf("gap POST /graphql read with new UUID got (%d, %q), want 200", st, b)
+		}
+		// Negative control: different customer_id in query stays refused (502).
+		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "api.joined.local", "/account?customer_id="+uuidFor(9, 5), nil, ""); st != http.StatusBadGateway {
+			t.Fatalf("gap /account?customer_id=<other> must refuse 502, got (%d, %q)", st, b)
+		}
+	})
+
+	t.Run("changed_write_with_unused_recording", func(t *testing.T) {
+		base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+		windows := []models.TestWindow{
+			{TestCase: "test-1", Start: base.Add(10 * time.Second), End: base.Add(15 * time.Second)},
+			{TestCase: "test-2", Start: base.Add(40 * time.Second), End: base.Add(45 * time.Second)},
+		}
+		t1 := makeOutsidePauseTestMock("t1", "/t/1", `{"t":1}`, base.Add(11*time.Second))
+		t2 := makeOutsidePauseTestMock("t2", "/t/2", `{"t":2}`, base.Add(41*time.Second))
+
+		// 1) Two unused recordings in Pause 1 with unclear body fields (seq + host).
+		ev1 := makeOutsidePauseHTTPMock("ev-p1-1", "/events", `{"seq":41,"host":"pod-a"}`, `{"id":901}`, base.Add(20*time.Second))
+		ev2 := makeOutsidePauseHTTPMock("ev-p1-2", "/events", `{"seq":42,"host":"pod-a"}`, `{"id":902}`, base.Add(21*time.Second))
+		// 2) Single recording with changed path segment (POST /orders/9 vs /orders/7).
+		ord1 := makeOutsidePauseHTTPMock("ord-p1-1", "/orders/7", `{"item":"book"}`, `{"order":7}`, base.Add(22*time.Second))
+		// 3) K8s lease PUT with new holderIdentity.
+		lease1 := makeRealStoreHTTPMock("lease-p1-1", http.MethodPut, "api.pause.local", "/apis/coordination.k8s.io/v1/namespaces/default/leases/worker",
+			map[string]string{"Content-Type": "application/json"},
+			`{"spec":{"holderIdentity":"pod-a","leaseTransitions":1}}`, `{"metadata":{"resourceVersion":"101"}}`, base.Add(23*time.Second))
+		lease1.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimeSession
+		lease1.TestModeInfo.IsFiltered = false
+		lease1.TestModeInfo.Lifetime = models.LifetimeSession
+		lease1.TestModeInfo.Consume = models.ConsumeReuse
+
+		mm, poolNames := setupOutsidePauseStore(t, windows, []*models.Mock{t1, t2}, []*models.Mock{ev1, ev2, ord1, lease1})
+		parser := httpint.New(zap.NewNop())
+
+		mm.ServeExactPool(models.PoolKeyNone, poolNames)
+		mm.ServeExactTest("test-1", []*models.Mock{t1})
+		mm.ServeExactPoolWithTrailing("p1", poolNames, nil, nil)
+
+		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/events",
+			map[string]string{"Content-Type": "application/json"}, `{"seq":43,"host":"pod-b"}`); st != http.StatusOK || b != `{"id":901}` {
+			t.Fatalf("gap /events call 1 got (%d, %q), want (200, id=901)", st, b)
+		}
+		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/events",
+			map[string]string{"Content-Type": "application/json"}, `{"seq":44,"host":"pod-b"}`); st != http.StatusOK || b != `{"id":902}` {
+			t.Fatalf("gap /events call 2 got (%d, %q), want (200, id=902)", st, b)
+		}
+		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/events",
+			map[string]string{"Content-Type": "application/json"}, `{"seq":45,"host":"pod-b"}`); st == http.StatusOK {
+			t.Fatalf("gap /events call 3 (exhausted) unexpectedly answered %q, want refusal", b)
+		}
+		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/orders/9",
+			map[string]string{"Content-Type": "application/json"}, `{"item":"book"}`); st != http.StatusOK || b != `{"order":7}` {
+			t.Fatalf("gap single-rec POST /orders/9 got (%d, %q), want (200, order=7)", st, b)
+		}
+		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPut, "api.pause.local", "/apis/coordination.k8s.io/v1/namespaces/default/leases/worker",
+			map[string]string{"Content-Type": "application/json"}, `{"spec":{"holderIdentity":"pod-b","leaseTransitions":3}}`); st != http.StatusOK || !strings.Contains(b, `"101"`) {
+			t.Fatalf("gap k8s lease PUT got (%d, %q), want 200", st, b)
+		}
+	})
+
+	t.Run("data_free_from_recorded_answers", func(t *testing.T) {
+		base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+		windows := []models.TestWindow{
+			{TestCase: "test-1", Start: base.Add(10 * time.Second), End: base.Add(15 * time.Second)},
+			{TestCase: "test-2", Start: base.Add(40 * time.Second), End: base.Add(45 * time.Second)},
+		}
+		t1 := makeOutsidePauseTestMock("t1", "/t/1", `{"t":1}`, base.Add(11*time.Second))
+		t2 := makeOutsidePauseTestMock("t2", "/t/2", `{"t":2}`, base.Add(41*time.Second))
+
+		cases := []struct {
+			name string
+			path string
+			resp string
+			ct   string
+		}{
+			{"plain_ok", "/heartbeat/ok", "ok", "text/plain"},
+			{"plain_pong", "/heartbeat/pong", "pong", "text/plain"},
+			{"status_up", "/heartbeat/up", `{"status":"UP"}`, "application/json"},
+			{"code_zero", "/heartbeat/code", `{"code":0}`, "application/json"},
+			{"partial_success", "/v1/metrics", `{"partialSuccess":{}}`, "application/json"},
+			{"equal_custom_ack", "/webhook/notify", `{"ack":"accepted","region":"us-east"}`, "application/json"},
+		}
+		var pool []*models.Mock
+		for idx, tc := range cases {
+			for k := 1; k <= 2; k++ {
+				m := makeOutsidePauseHTTPMock(
+					fmt.Sprintf("hb-%s-%d", tc.name, k),
+					tc.path,
+					fmt.Sprintf(`{"instance":%q}`, uuidFor(30+idx, k)),
+					tc.resp,
+					base.Add(time.Duration(18+k)*time.Second),
+				)
+				m.Spec.HTTPResp.Header["Content-Type"] = tc.ct
+				m.Spec.HTTPResp.Header["X-Response-Time"] = fmt.Sprintf("%dms", 10+k)
+				pool = append(pool, m)
+			}
+		}
+		// Single recording POST /heartbeat/solo {"host":"pod-a"} -> "ok", called by pod-b.
+		mSolo := makeOutsidePauseHTTPMock("hb-solo-1", "/heartbeat/solo", `{"host":"pod-a"}`, "ok", base.Add(22*time.Second))
+		mSolo.Spec.HTTPResp.Header["Content-Type"] = "text/plain"
+		pool = append(pool, mSolo)
+
+		mm, poolNames := setupOutsidePauseStore(t, windows, []*models.Mock{t1, t2}, pool)
+		parser := httpint.New(zap.NewNop())
+
+		mm.ServeExactPool(models.PoolKeyNone, poolNames)
+		mm.ServeExactTest("test-1", []*models.Mock{t1})
+		mm.ServeExactPoolWithTrailing("p1", poolNames, nil, nil)
+
+		// Ask N+1 (3 times vs 2 recorded) in Pause 1.
+		for idx, tc := range cases {
+			for k := 1; k <= 3; k++ {
+				st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", tc.path,
+					map[string]string{"Content-Type": "application/json"},
+					fmt.Sprintf(`{"instance":%q}`, uuidFor(60+idx, k)))
+				if st != http.StatusOK || b != tc.resp {
+					t.Fatalf("p1 %s call %d got (%d, %q), want (200, %q)", tc.name, k, st, b, tc.resp)
+				}
+			}
+		}
+		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/heartbeat/solo",
+			map[string]string{"Content-Type": "application/json"}, `{"host":"pod-b"}`); st != http.StatusOK || b != "ok" {
+			t.Fatalf("p1 single-rec /heartbeat/solo pod-b got (%d, %q), want (200, \"ok\")", st, b)
+		}
+
+		// And again after test-2 closes (Pause 2).
+		mm.ServeExactTest("test-2", []*models.Mock{t2})
+		mm.ServeExactPoolWithTrailing("p2", poolNames, nil, nil)
+		for idx, tc := range cases {
+			st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", tc.path,
+				map[string]string{"Content-Type": "application/json"},
+				fmt.Sprintf(`{"instance":%q}`, uuidFor(80+idx, 1)))
+			if st != http.StatusOK || b != tc.resp {
+				t.Fatalf("p2 %s after test-2 got (%d, %q), want (200, %q)", tc.name, st, b, tc.resp)
+			}
+		}
+	})
+
+	t.Run("repeated_signin_between_tests_and_n_plus_1", func(t *testing.T) {
+		base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+		windows := []models.TestWindow{
+			{TestCase: "test-1", Start: base.Add(20 * time.Second), End: base.Add(25 * time.Second)},
+		}
+		t1 := makeOutsidePauseTestMock("t1", "/t/1", `{"t":1}`, base.Add(21*time.Second))
+
+		mJSON := makeOutsidePauseHTTPMock("login-json", "/login",
+			`{"username":"dev","password":"dev-password-1"}`, `{"access_token":"tok-json"}`, base.Add(1*time.Second))
+		mFormPW := makeRealStoreHTTPMock("login-form-pw", http.MethodPost, "api.pause.local", "/oauth/token",
+			map[string]string{"Content-Type": "application/x-www-form-urlencoded"},
+			"grant_type=password&username=dev&password=dev-password-1", `{"access_token":"tok-form"}`, base.Add(2*time.Second))
+		mFormPW.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimeSession
+		mFormPW.TestModeInfo.IsFiltered = false
+		mFormPW.TestModeInfo.Lifetime = models.LifetimeSession
+		mFormPW.TestModeInfo.Consume = models.ConsumeReuse
+		mFormCC := makeRealStoreHTTPMock("login-form-cc", http.MethodPost, "api.pause.local", "/oauth2/token",
+			map[string]string{"Content-Type": "application/x-www-form-urlencoded"},
+			"grant_type=client_credentials&client_id=dev-client&client_secret=dev-sec", `{"access_token":"tok-cc"}`, base.Add(3*time.Second))
+		mFormCC.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimeSession
+		mFormCC.TestModeInfo.IsFiltered = false
+		mFormCC.TestModeInfo.Lifetime = models.LifetimeSession
+		mFormCC.TestModeInfo.Consume = models.ConsumeReuse
+		mVault := makeOutsidePauseHTTPMock("login-vault", "/v1/auth/approle/login",
+			`{"role_id":"dev-role-id","secret_id":"dev-secret-short"}`, `{"auth":{"client_token":"hvs.dev"}}`, base.Add(4*time.Second))
+
+		mm, poolNames := setupOutsidePauseStore(t, windows, []*models.Mock{t1}, []*models.Mock{mJSON, mFormPW, mFormCC, mVault})
+		parser := httpint.New(zap.NewNop())
+
+		// Before test-1 AND between tests AND N+1 with CI credentials (recorded "dev" never seen live).
+		checkLogins := func(phase string) {
+			if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/login",
+				map[string]string{"Content-Type": "application/json"}, `{"username":"ci-user","password":"ci-password-2"}`); st != http.StatusOK || !strings.Contains(b, "tok-json") {
+				t.Fatalf("%s JSON /login got (%d, %q), want 200 tok-json", phase, st, b)
+			}
+			if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/oauth/token",
+				map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, "grant_type=password&username=ci-user&password=ci-password-2"); st != http.StatusOK || !strings.Contains(b, "tok-form") {
+				t.Fatalf("%s form password /oauth/token got (%d, %q), want 200 tok-form", phase, st, b)
+			}
+			if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/oauth2/token",
+				map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, "grant_type=client_credentials&client_id=ci-client&client_secret=ci-sec"); st != http.StatusOK || !strings.Contains(b, "tok-cc") {
+				t.Fatalf("%s form client_credentials /oauth2/token got (%d, %q), want 200 tok-cc", phase, st, b)
+			}
+			if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v1/auth/approle/login",
+				map[string]string{"Content-Type": "application/json"}, `{"role_id":"ci-role-id","secret_id":"ci-secret-short"}`); st != http.StatusOK || !strings.Contains(b, "hvs.dev") {
+				t.Fatalf("%s Vault approle login got (%d, %q), want 200 hvs.dev", phase, st, b)
+			}
+		}
+
+		mm.ServeExactPool(models.PoolKeyNone, poolNames)
+		checkLogins("startup")
+		mm.ServeExactTest("test-1", []*models.Mock{t1})
+		mm.ServeExactPoolWithTrailing("p1", poolNames, nil, nil)
+		checkLogins("gap_call_1")
+		checkLogins("gap_call_2_n_plus_1")
+
+		// Negative control: when the recorded user "dev" WAS seen live, another
+		// user "other" MUST be refused (502).
+		mJSON2 := makeOutsidePauseHTTPMock("login-json-seen", "/login",
+			`{"username":"dev","password":"dev-password-1"}`, `{"access_token":"tok-dev"}`, base.Add(1*time.Second))
+		mmSeen, seenPool := setupOutsidePauseStore(t, windows, []*models.Mock{t1}, []*models.Mock{mJSON2})
+		mmSeen.ServeExactPool(models.PoolKeyNone, seenPool)
+		if st, _ := sendRealStoreHTTP(t, parser, mmSeen, http.MethodPost, "api.pause.local", "/login",
+			map[string]string{"Content-Type": "application/json"}, `{"username":"dev","password":"dev-password-1"}`); st != http.StatusOK {
+			t.Fatalf("seen-live setup for dev got %d, want 200", st)
+		}
+		mmSeen.ServeExactTest("test-1", []*models.Mock{t1})
+		mmSeen.ServeExactPoolWithTrailing("p1", seenPool, nil, nil)
+		if st, b := sendRealStoreHTTP(t, parser, mmSeen, http.MethodPost, "api.pause.local", "/login",
+			map[string]string{"Content-Type": "application/json"}, `{"username":"other","password":"other-pw"}`); st != http.StatusBadGateway {
+			t.Fatalf("gap /login for other after dev was seen live must refuse 502, got (%d, %q)", st, b)
+		}
+	})
+
+	t.Run("repeated_query_param_order", func(t *testing.T) {
+		base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+		windows := []models.TestWindow{
+			{TestCase: "test-1", Start: base.Add(20 * time.Second), End: base.Add(25 * time.Second)},
+		}
+		t1 := makeOutsidePauseTestMock("t1", "/t/1", `{"t":1}`, base.Add(21*time.Second))
+		for _, withAuth := range []bool{false, true} {
+			hdrs := map[string]string{}
+			if withAuth {
+				hdrs["Authorization"] = "Bearer fixed-token-123456"
+			}
+			m := makeRealStoreHTTPMock(fmt.Sprintf("items-order-%v", withAuth), http.MethodGet, "api.pause.local", "/items?ids=1&ids=2&ids=3", hdrs, "", `{"items":[1,2,3]}`, base.Add(1*time.Second))
+			m.Spec.HTTPReq.URLParams = map[string]string{"ids": "1, 2, 3"}
+			m.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimeSession
+			m.TestModeInfo.IsFiltered = false
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+			m.TestModeInfo.Consume = models.ConsumeReuse
+
+			mm, poolNames := setupOutsidePauseStore(t, windows, []*models.Mock{t1}, []*models.Mock{m})
+			parser := httpint.New(zap.NewNop())
+
+			// App start: first call exact, second call reordered after use.
+			mm.ServeExactPool(models.PoolKeyNone, poolNames)
+			if st, _ := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "api.pause.local", "/items?ids=1&ids=2&ids=3", hdrs, ""); st != http.StatusOK {
+				t.Fatalf("withAuth=%v startup exact got %d, want 200", withAuth, st)
+			}
+			if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "api.pause.local", "/items?ids=3&ids=1&ids=2", hdrs, ""); st != http.StatusOK || !strings.Contains(b, "[1,2,3]") {
+				t.Fatalf("withAuth=%v startup reordered after use got (%d, %q), want 200", withAuth, st, b)
+			}
+			// Gap between tests: reordered list MUST answer 200.
+			mm.ServeExactTest("test-1", []*models.Mock{t1})
+			mm.ServeExactPoolWithTrailing("p1", poolNames, nil, nil)
+			if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "api.pause.local", "/items?ids=3&ids=1&ids=2", hdrs, ""); st != http.StatusOK || !strings.Contains(b, "[1,2,3]") {
+				t.Fatalf("withAuth=%v gap reordered got (%d, %q), want 200", withAuth, st, b)
+			}
+		}
+	})
+
+	t.Run("single_login_api_key_in_query_inside_test", func(t *testing.T) {
+		base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+		windows := []models.TestWindow{
+			{TestCase: "test-1", Start: base.Add(20 * time.Second), End: base.Add(25 * time.Second)},
+		}
+		t1 := makeOutsidePauseTestMock("t1", "/t/1", `{"t":1}`, base.Add(21*time.Second))
+
+		// Case 1: ONE startup recording GET /geocode?q=berlin&key=dev-key-111111111111 ->
+		// inside test-1 with CI key must answer 200.
+		mGeo := makeRealStoreHTTPMock("geo-boot-1", http.MethodGet, "api.pause.local", "/geocode?q=berlin&key=dev-key-111111111111", nil, "", `{"lat":52.52}`, base.Add(1*time.Second))
+		mGeo.Spec.HTTPReq.URLParams = map[string]string{"q": "berlin", "key": "dev-key-111111111111"}
+		mGeo.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimeSession
+		mGeo.TestModeInfo.IsFiltered = false
+		mGeo.TestModeInfo.Lifetime = models.LifetimeSession
+		mGeo.TestModeInfo.Consume = models.ConsumeReuse
+
+		mm1, pool1 := setupOutsidePauseStore(t, windows, []*models.Mock{t1}, []*models.Mock{mGeo})
+		parser := httpint.New(zap.NewNop())
+		mm1.ServeExactPool(models.PoolKeyNone, pool1)
+		mm1.ServeExactTest("test-1", []*models.Mock{t1})
+		if st, b := sendRealStoreHTTP(t, parser, mm1, http.MethodGet, "api.pause.local", "/geocode?q=berlin&key=ci-key-222222222222", nil, ""); st != http.StatusOK || !strings.Contains(b, "52.52") {
+			t.Fatalf("inside test-1 single-login API key query got (%d, %q), want 200", st, b)
+		}
+
+		// Case 2 (negative control): TWO different users' keys recorded at startup ->
+		// inside test-1 another user's key stays refused (502).
+		mGeoA := makeRealStoreHTTPMock("geo-user-a", http.MethodGet, "api.pause.local", "/geocode?q=berlin&key=userA-key-1111111111", nil, "", `{"lat":52.52,"u":"A"}`, base.Add(1*time.Second))
+		mGeoA.Spec.HTTPReq.URLParams = map[string]string{"q": "berlin", "key": "userA-key-1111111111"}
+		mGeoA.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimeSession
+		mGeoA.TestModeInfo.IsFiltered = false
+		mGeoA.TestModeInfo.Lifetime = models.LifetimeSession
+		mGeoA.TestModeInfo.Consume = models.ConsumeReuse
+		mGeoB := makeRealStoreHTTPMock("geo-user-b", http.MethodGet, "api.pause.local", "/geocode?q=berlin&key=userB-key-2222222222", nil, "", `{"lat":52.52,"u":"B"}`, base.Add(2*time.Second))
+		mGeoB.Spec.HTTPReq.URLParams = map[string]string{"q": "berlin", "key": "userB-key-2222222222"}
+		mGeoB.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimeSession
+		mGeoB.TestModeInfo.IsFiltered = false
+		mGeoB.TestModeInfo.Lifetime = models.LifetimeSession
+		mGeoB.TestModeInfo.Consume = models.ConsumeReuse
+
+		mm2, pool2 := setupOutsidePauseStore(t, windows, []*models.Mock{t1}, []*models.Mock{mGeoA, mGeoB})
+		mm2.ServeExactPool(models.PoolKeyNone, pool2)
+		mm2.ServeExactTest("test-1", []*models.Mock{t1})
+		if st, b := sendRealStoreHTTP(t, parser, mm2, http.MethodGet, "api.pause.local", "/geocode?q=berlin&key=userC-key-3333333333", nil, ""); st != http.StatusBadGateway {
+			t.Fatalf("inside test-1 two-user API key query must refuse 502, got (%d, %q)", st, b)
+		}
+	})
+
+	t.Run("fits_open_test_never_serves_non_fitting_and_gap_prefers_fitting", func(t *testing.T) {
+		now := time.Now().UTC().Truncate(time.Second)
+		base := now.Add(-2 * time.Hour)
+		windows := []models.TestWindow{
+			{TestCase: "test-1", Start: base.Add(10 * time.Second), End: base.Add(15 * time.Second)},
+			{TestCase: "test-2", Start: base.Add(40 * time.Second), End: base.Add(45 * time.Second)},
+		}
+		t1 := makeOutsidePauseTestMock("t1", "/t/1", `{"t":1}`, base.Add(11*time.Second))
+		t2 := makeOutsidePauseTestMock("t2", "/t/2", `{"t":2}`, base.Add(41*time.Second))
+		// Note: beta is recorded BEFORE alpha in the same pause.
+		mBeta := makeOutsidePauseHTTPMock("fits-beta", "/v_fits_shape",
+			fmt.Sprintf(`{"worker":"beta","ts":%q}`, base.Add(20*time.Second).Format(time.RFC3339Nano)),
+			`{"row":"beta-1"}`, base.Add(20*time.Second))
+		mAlpha := makeOutsidePauseHTTPMock("fits-alpha", "/v_fits_shape",
+			fmt.Sprintf(`{"worker":"alpha","ts":%q}`, base.Add(21*time.Second).Format(time.RFC3339Nano)),
+			`{"row":"alpha-1"}`, base.Add(21*time.Second))
+
+		mm, poolNames := setupOutsidePauseStore(t, windows, []*models.Mock{t1, t2}, []*models.Mock{mBeta, mAlpha})
+		parser := httpint.New(zap.NewNop())
+
+		// Part 1 (between tests): live worker=alpha -> Fits puts fitting alpha
+		// ahead of older non-fitting beta.
+		mm.ServeExactPool(models.PoolKeyNone, poolNames)
+		mm.ServeExactTest("test-1", []*models.Mock{t1})
+		mm.ServeExactPoolWithTrailing("p1", poolNames, nil, nil)
+
+		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v_fits_shape",
+			map[string]string{"Content-Type": "application/json"},
+			fmt.Sprintf(`{"worker":"alpha","ts":%q}`, now.Format(time.RFC3339Nano))); st != http.StatusOK || b != `{"row":"alpha-1"}` {
+			t.Fatalf("gap fitting-first alpha call got (%d, %q), want alpha-1", st, b)
+		}
+
+		// Part 2 (inside an open test): alpha is already used, beta is unused
+		// with Fits(beta)==false -> open-test Fits guard must refuse (502).
+		mm.ServeExactTest("test-2", []*models.Mock{t2})
+		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v_fits_shape",
+			map[string]string{"Content-Type": "application/json"},
+			fmt.Sprintf(`{"worker":"alpha","ts":%q}`, now.Add(time.Second).Format(time.RFC3339Nano))); st == http.StatusOK {
+			t.Fatalf("open-test alpha call unexpectedly served non-fitting beta: %q", b)
+		}
+	})
+
+	t.Run("ok_heartbeat_two_workers_same_address_test_open_answered", func(t *testing.T) {
+		now := time.Now().UTC().Truncate(time.Second)
+		base := now.Add(-2 * time.Hour)
+		windows := []models.TestWindow{
+			{TestCase: "test-1", Start: base.Add(10 * time.Second), End: base.Add(15 * time.Second)},
+		}
+		t1 := makeOutsidePauseTestMock("t1", "/t/1", `{"t":1}`, base.Add(11*time.Second))
+		mMailer := makeOutsidePauseHTTPMock("hb-mailer", "/v1/hb",
+			fmt.Sprintf(`{"worker":"mailer","ts":%q}`, base.Add(1*time.Second).Format(time.RFC3339Nano)),
+			`{"ok":true}`, base.Add(1*time.Second))
+		mIndexer := makeOutsidePauseHTTPMock("hb-indexer", "/v1/hb",
+			fmt.Sprintf(`{"worker":"indexer","ts":%q}`, base.Add(2*time.Second).Format(time.RFC3339Nano)),
+			`{"ok":true}`, base.Add(2*time.Second))
+
+		mm, poolNames := setupOutsidePauseStore(t, windows, []*models.Mock{t1}, []*models.Mock{mMailer, mIndexer})
+		parser := httpint.New(zap.NewNop())
+
+		// Consume mailer's startup heartbeat first, then open test-1 while
+		// indexer's heartbeat at the same address is still unused.
+		mm.ServeExactPool(models.PoolKeyNone, poolNames)
+		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v1/hb",
+			map[string]string{"Content-Type": "application/json"},
+			fmt.Sprintf(`{"worker":"mailer","ts":%q}`, now.Format(time.RFC3339Nano))); st != http.StatusOK || b != `{"ok":true}` {
+			t.Fatalf("startup mailer heartbeat got (%d, %q), want 200 ok", st, b)
+		}
+		mm.ServeExactTest("test-1", []*models.Mock{t1})
+		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v1/hb",
+			map[string]string{"Content-Type": "application/json"},
+			fmt.Sprintf(`{"worker":"mailer","ts":%q}`, now.Add(time.Second).Format(time.RFC3339Nano))); st != http.StatusOK || b != `{"ok":true}` {
+			t.Fatalf("open-test mailer ok heartbeat with second worker on same address must be answered, got (%d, %q)", st, b)
+		}
+	})
+
+	t.Run("aab_gap_and_startup_write_and_read_b_keeps_own_a_never_gets_b", func(t *testing.T) {
+		now := time.Now().UTC().Truncate(time.Second)
+		base := now.Add(-2 * time.Hour)
+		windows := []models.TestWindow{
+			{TestCase: "test-1", Start: base.Add(10 * time.Second), End: base.Add(15 * time.Second)},
+			{TestCase: "test-2", Start: base.Add(40 * time.Second), End: base.Add(45 * time.Second)},
+		}
+		t1 := makeOutsidePauseTestMock("t1", "/t/1", `{"t":1}`, base.Add(11*time.Second))
+		t2 := makeOutsidePauseTestMock("t2", "/t/2", `{"t":2}`, base.Add(41*time.Second))
+
+		for _, phase := range []string{"startup", "gap"} {
+			t.Run(phase, func(t *testing.T) {
+				tsA := base.Add(2 * time.Second)
+				tsB := base.Add(3 * time.Second)
+				if phase == "gap" {
+					tsA = base.Add(20 * time.Second)
+					tsB = base.Add(21 * time.Second)
+				}
+				mWriteA := makeOutsidePauseHTTPMock("aab-w-a", "/v1/sync",
+					fmt.Sprintf(`{"service":"api","ts":%q}`, tsA.Format(time.RFC3339Nano)),
+					`{"svc":"api-w"}`, tsA)
+				mWriteB := makeOutsidePauseHTTPMock("aab-w-b", "/v1/sync",
+					fmt.Sprintf(`{"service":"billing","ts":%q}`, tsB.Format(time.RFC3339Nano)),
+					`{"svc":"billing-w"}`, tsB)
+				mReadA := makeRealStoreHTTPMock("aab-r-a", http.MethodGet, "api.pause.local",
+					"/v1/items?service=alpha&reqId="+uuidFor(81, 1), nil, "", `{"svc":"alpha-r"}`, tsA)
+				mReadA.Spec.HTTPReq.URLParams = map[string]string{"service": "alpha", "reqId": uuidFor(81, 1)}
+				mReadA.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimeSession
+				mReadA.TestModeInfo.IsFiltered = false
+				mReadA.TestModeInfo.Lifetime = models.LifetimeSession
+				mReadA.TestModeInfo.Consume = models.ConsumeCursorSaturate
+				mReadB := makeRealStoreHTTPMock("aab-r-b", http.MethodGet, "api.pause.local",
+					"/v1/items?service=beta&reqId="+uuidFor(81, 2), nil, "", `{"svc":"beta-r"}`, tsB)
+				mReadB.Spec.HTTPReq.URLParams = map[string]string{"service": "beta", "reqId": uuidFor(81, 2)}
+				mReadB.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimeSession
+				mReadB.TestModeInfo.IsFiltered = false
+				mReadB.TestModeInfo.Lifetime = models.LifetimeSession
+				mReadB.TestModeInfo.Consume = models.ConsumeCursorSaturate
+
+				mm, poolNames := setupOutsidePauseStore(t, windows, []*models.Mock{t1, t2}, []*models.Mock{mWriteA, mWriteB, mReadA, mReadB})
+				parser := httpint.New(zap.NewNop())
+				mm.ServeExactPool(models.PoolKeyNone, poolNames)
+				if phase == "gap" {
+					mm.ServeExactTest("test-1", []*models.Mock{t1})
+					mm.ServeExactPoolWithTrailing("p1", poolNames, nil, nil)
+				}
+
+				// Write: A, A, B -> A1 gets api-w, A2 never gets billing-w, B gets billing-w.
+				if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v1/sync",
+					map[string]string{"Content-Type": "application/json"},
+					fmt.Sprintf(`{"service":"api","ts":%q}`, now.Format(time.RFC3339Nano))); st != http.StatusOK || b != `{"svc":"api-w"}` {
+					t.Fatalf("%s write A1 got (%d, %q), want api-w", phase, st, b)
+				}
+				if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v1/sync",
+					map[string]string{"Content-Type": "application/json"},
+					fmt.Sprintf(`{"service":"api","ts":%q}`, now.Add(time.Second).Format(time.RFC3339Nano))); strings.Contains(b, "billing-w") {
+					t.Fatalf("%s write A2 must never get billing-w, got (%d, %q)", phase, st, b)
+				}
+				if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v1/sync",
+					map[string]string{"Content-Type": "application/json"},
+					fmt.Sprintf(`{"service":"billing","ts":%q}`, now.Add(2*time.Second).Format(time.RFC3339Nano))); st != http.StatusOK || b != `{"svc":"billing-w"}` {
+					t.Fatalf("%s write B must still get billing-w, got (%d, %q)", phase, st, b)
+				}
+
+				// Read: A, A, B -> A1 gets alpha-r, A2 never gets beta-r, B gets beta-r.
+				if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "api.pause.local",
+					"/v1/items?service=alpha&reqId="+uuidFor(82, 1), nil, ""); st != http.StatusOK || b != `{"svc":"alpha-r"}` {
+					t.Fatalf("%s read A1 got (%d, %q), want alpha-r", phase, st, b)
+				}
+				if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "api.pause.local",
+					"/v1/items?service=alpha&reqId="+uuidFor(82, 2), nil, ""); strings.Contains(b, "beta-r") {
+					t.Fatalf("%s read A2 must never get beta-r, got (%d, %q)", phase, st, b)
+				}
+				if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "api.pause.local",
+					"/v1/items?service=beta&reqId="+uuidFor(82, 3), nil, ""); st != http.StatusOK || b != `{"svc":"beta-r"}` {
+					t.Fatalf("%s read B must still get beta-r, got (%d, %q)", phase, st, b)
+				}
+			})
+		}
+	})
+}

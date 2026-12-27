@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -385,6 +386,19 @@ func exactPathQueryBodyMatches(input *req, pool []*models.Mock) []*models.Mock {
 	return exactAll
 }
 
+func splitSortedQueryVals(vals []string, fromJoined bool) []string {
+	var out []string
+	for _, v := range vals {
+		if fromJoined && strings.Contains(v, ", ") {
+			out = append(out, strings.Split(v, ", ")...)
+		} else {
+			out = append(out, v)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 func recordedQueryEqual(rawURL string, urlParams map[string]string, liveQuery url.Values) bool {
 	if len(urlParams) == 0 && len(liveQuery) == 0 {
 		if u, err := url.Parse(rawURL); err == nil && len(u.Query()) == 0 {
@@ -392,7 +406,9 @@ func recordedQueryEqual(rawURL string, urlParams map[string]string, liveQuery ur
 		}
 	}
 	recQ := url.Values{}
+	fromJoined := false
 	if len(urlParams) > 0 {
+		fromJoined = true
 		for k, v := range urlParams {
 			if strings.HasPrefix(strings.ToLower(k), "keploy") {
 				continue
@@ -419,7 +435,15 @@ func recordedQueryEqual(rawURL string, urlParams map[string]string, liveQuery ur
 	}
 	for k, lv := range liveClean {
 		rv, ok := recQ[k]
-		if !ok || strings.Join(rv, ", ") != strings.Join(lv, ", ") {
+		if !ok {
+			return false
+		}
+		if strings.Join(rv, ", ") == strings.Join(lv, ", ") {
+			continue
+		}
+		rs := splitSortedQueryVals(rv, fromJoined)
+		ls := splitSortedQueryVals(lv, false)
+		if !slices.Equal(rs, ls) {
 			return false
 		}
 	}
@@ -437,6 +461,7 @@ func outsideRuleAQueryValuesOK(mockDb integrations.MockMemDb, input *req, m *mod
 	}
 	liveQ := cleanNonKeployQuery(input.url.Query())
 	recQ := recordedCleanQuery(m.Spec.HTTPReq.URL, m.Spec.HTTPReq.URLParams)
+	fromJoined := len(m.Spec.HTTPReq.URLParams) > 0
 	if len(recQ) != len(liveQ) {
 		return false
 	}
@@ -448,6 +473,9 @@ func outsideRuleAQueryValuesOK(mockDb integrations.MockMemDb, input *req, m *mod
 		rv := strings.Join(rvs, ", ")
 		lv := strings.Join(lvs, ", ")
 		if rv == lv {
+			continue
+		}
+		if slices.Equal(splitSortedQueryVals(rvs, fromJoined), splitSortedQueryVals(lvs, false)) {
 			continue
 		}
 		if isClockDateOrTimeToken(rv) && isClockDateOrTimeToken(lv) {
@@ -563,6 +591,9 @@ func outsideRuleAProtectedBodyDiff(ctx context.Context, mockDb integrations.Mock
 		return false
 	}
 	diffs := strictDiff(ctx, input, live, m, n)
+	soleCISignIn := isOutsideLoginBodyRoute(input) &&
+		countDistinctLoginRecordingsAtRoute(cands, input) <= 1 &&
+		!hasSeenRecordedBodyPrincipalLive(mockDb, input, m)
 	for _, d := range diffs {
 		if leaf, ok := outsideLoginLeafKey(d.diff.Path); ok {
 			if (isOutsideLoginTokenKey(leaf) && outsideRuleAWorkloadTokenDiff(m, input, d)) ||
@@ -570,6 +601,9 @@ func outsideRuleAProtectedBodyDiff(ctx context.Context, mockDb integrations.Mock
 				leaf == "role" || leaf == "rolearn" || leaf == "role_arn" {
 				continue
 			}
+		}
+		if soleCISignIn && isOutsideCISignInBodyField(d.diff.Path) {
+			continue
 		}
 		if isOutsideWriteProtectedBodyKey(d.diff.Path) {
 			return true
@@ -1029,6 +1063,13 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 				tr.markRuleAServed(m.Name)
 			}
 			return m
+		}
+		if !isReadOnlyCall && !isOutsideCallInGap(mockDb) && len(candPool) > 1 && requestHasClockDateOrTime(input) && !isHTTPDataFreeWrite(input, candPool[0]) {
+			// At startup (before the first test), non-consuming second look for
+			// an unrecorded timestamped write (e.g. startup nums qty=90219)
+			// must answer without marking the recording used so all recorded
+			// startup calls still find their own recordings.
+			return candPool[0]
 		}
 		return h.ruleAPickForCall(mockDb, candPool, isReadOnlyCall, servedTracker)
 	}

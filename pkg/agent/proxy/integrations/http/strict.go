@@ -457,14 +457,17 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 			}
 			if aoOK && !isKnownElsewhere() {
 				own := ownedBy(ctx)
-				if own == nil || own(aoFits[0]) {
+				if h.shouldEnforceHTTPOutsidePauseInStrict(mockDb, input, own, aoFits, pool) {
+					deferredAOFits, deferredAOField = aoFits, aoField
+				} else if own == nil || own(aoFits[0]) {
 					served, answered, retry, err := h.strictServeArrayOrderFits(ctx, input, live, aoFits, aoField, own, mockDb, n, statefulMocks)
 					if answered != nil {
 						return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: answered}, false, nil
 					}
 					return served, nil, retry, err
+				} else {
+					deferredAOFits, deferredAOField = aoFits, aoField
 				}
-				deferredAOFits, deferredAOField = aoFits, aoField
 			}
 		}
 		sieve := newStrictSieve(input, n)
@@ -519,7 +522,31 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 			}
 		}
 		if len(deferredAOFits) > 0 && !isKnownElsewhere() {
-			served, answered, retry, err := h.strictServeArrayOrderFits(ctx, input, live, deferredAOFits, deferredAOField, ownedBy(ctx), mockDb, n, statefulMocks)
+			own := ownedBy(ctx)
+			if h.shouldEnforceHTTPOutsidePauseInStrict(mockDb, input, own, deferredAOFits, pool) {
+				if pAct, pPicked, handled := h.decideHTTPOutsidePauseForStrict(ctx, input, live, pool, own, mockDb, n, deferredAOFits); handled {
+					if pAct == integrations.OutsidePauseRefuse {
+						return nil, &matchDiag{phase: models.MatchPhaseStrict, candidates: len(comparedPool), pool: comparedPool, live: &live, outsidePauseRefused: true}, false, nil
+					}
+					if pAct == integrations.OutsidePauseServe && pPicked != nil {
+						sv, claimed, cErr := h.claim(ctx, pPicked, mockDb, nil, nil)
+						if cErr != nil {
+							outsidePauseClaimsFor(mockDb).unreserve(pPicked.Name)
+							return nil, nil, false, cErr
+						}
+						if !claimed {
+							outsidePauseClaimsFor(mockDb).unreserve(pPicked.Name)
+							return nil, nil, true, nil
+						}
+						if st := servedInReplayFor(mockDb); st != nil {
+							st.recordServedByLookalikeWithDateSig(pPicked.Name, liveReadDateSignature(input))
+						}
+						h.emitArrayOrderNoticeOnce(mockDb, input, sv, deferredAOField)
+						return sv, nil, false, nil
+					}
+				}
+			}
+			served, answered, retry, err := h.strictServeArrayOrderFits(ctx, input, live, deferredAOFits, deferredAOField, own, mockDb, n, statefulMocks)
 			if answered != nil {
 				return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: answered}, false, nil
 			}
@@ -1155,14 +1182,21 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 		st.recordServedWithDateSig(picked.Name, liveReadDateSignature(input))
 		st.recordWordClaim(ctx, mockDb, input, picked)
 	}
-	if tr := h.oneLoginCITrackerFor(mockDb); tr != nil && !mockHasDifferingLoginHeader(input, picked, n) {
-		host := live.host
-		if host == "" {
-			host = liveHost(input)
+	if tr := h.oneLoginCITrackerFor(mockDb); tr != nil {
+		if isOutsideLoginBodyRoute(input) {
+			if liveP := extractLoginBodyPrincipal(input.body); liveP != "" {
+				tr.noteBodyLoginPrincipal(loginBodyRouteKey(input), liveP)
+			}
 		}
-		tr.recordServedOwnLogin(host, picked, func(lk string) bool {
-			return n.header[lk] || len(n.headerPats[lk]) > 0
-		})
+		if !mockHasDifferingLoginHeader(input, picked, n) {
+			host := live.host
+			if host == "" {
+				host = liveHost(input)
+			}
+			tr.recordServedOwnLogin(host, picked, func(lk string) bool {
+				return n.header[lk] || len(n.headerPats[lk]) > 0
+			})
+		}
 	}
 	if served != nil && input.method != http.MethodGet && input.method != http.MethodHead && requestHasClockDateOrTime(input) {
 		if bindingStore, testStamp, _ := dynamicValBindingsFor(mockDb); bindingStore != nil && testStamp != 0 {

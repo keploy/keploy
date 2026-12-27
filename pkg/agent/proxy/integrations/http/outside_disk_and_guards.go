@@ -175,6 +175,11 @@ func allowHTTPChangedDiffInPhase(
 		if clockOnly {
 			kind = dynamicval.KindTimestamp
 		}
+		if !integrations.OutsideTestView(mockDb) && integrations.IsOutsideEveryTestRecording(mockDb, m) &&
+			allDiffsKnownAPIKeyQueryOnly(diffs) && soleAPIKeyRecordedAtRoute(mockDb, nil, input) {
+			emitAPIKeyQueryNotice(mockDb, m, diffs)
+			return true
+		}
 		isMutatingWrite := !isReadOnlyOrLookupHTTPInput(input) && !isReadOnlyHTTPMock(m)
 		allowWrite := dataFreeWrite
 		if isMutatingWrite && !dataFreeWrite {
@@ -196,8 +201,25 @@ func allowHTTPChangedDiffInPhase(
 			integrations.OutsideRecordingWriteRefuse,
 		)
 	}
-	if markedNoise || clockMoved || allDiffsAreRotatedCredentialSecret(diffs) || wordTemplateOK || (cand.allMaskedURLUnclear && !provenswitch.On()) {
+	if !integrations.OutsideTestView(mockDb) && integrations.IsOutsideEveryTestRecording(mockDb, m) &&
+		allDiffsKnownAPIKeyQueryOnly(diffs) && soleAPIKeyRecordedAtRoute(mockDb, nil, input) {
+		emitAPIKeyQueryNotice(mockDb, m, diffs)
 		return true
+	}
+	if markedNoise || nonEntity || clockMoved || allDiffsAreRotatedCredentialSecret(diffs) || wordTemplateOK || (cand.allMaskedURLUnclear && !provenswitch.On()) {
+		return true
+	}
+	if isReadOnlyHTTPInput(input) && (integrations.OutsideTestView(mockDb) || isTrackerAheadStore(mockDb)) {
+		allReadOK := len(diffs) > 0
+		for _, d := range diffs {
+			if !outsideReadDiffValueAllowed(input, m, d, !cand.anyUnclear) {
+				allReadOK = false
+				break
+			}
+		}
+		if allReadOK {
+			return true
+		}
 	}
 	if multiExactURLWrite && !cand.unclearInURL && !cand.unclearInPath && !cand.unclearInQuery &&
 		isOutsideCallInGap(mockDb) && !responseEchoesRecordedDiffValue(m, diffs) {
@@ -465,9 +487,22 @@ func isHTTPDataFreeResp(m *models.Mock) bool {
 	}
 	b := strings.TrimSpace(resp.EffectiveBody())
 	switch b {
-	case "", "{}", "true", `{"ok":true}`, `{"ok": true}`, `{"status":"ok"}`, `{"status": "ok"}`,
-		`{"success":true}`, `{"success": true}`:
+	case "", "{}", "true", "ok", "OK", "pong", "PONG",
+		`{"ok":true}`, `{"ok": true}`, `{"status":"ok"}`, `{"status": "ok"}`,
+		`{"status":"UP"}`, `{"status": "UP"}`, `{"status":"up"}`, `{"status": "up"}`,
+		`{"code":0}`, `{"code": 0}`,
+		`{"partialSuccess":{}}`, `{"partialSuccess": {}}`,
+		`{"success":true}`, `{"success": true}`,
+		`{"accepted":true}`, `{"accepted": true}`:
 		return true
+	}
+	if len(b) > 0 && len(b) <= 64 && b[0] == '{' {
+		compact := strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(b, " ", ""), "\t", ""), "\n", "")
+		switch compact {
+		case "{}", `{"ok":true}`, `{"status":"ok"}`, `{"status":"UP"}`, `{"status":"up"}`,
+			`{"code":0}`, `{"partialSuccess":{}}`, `{"success":true}`, `{"accepted":true}`:
+			return true
+		}
 	}
 	return false
 }
@@ -486,6 +521,141 @@ func isHTTPDataFreeWrite(input *req, m *models.Mock) bool {
 		return false
 	}
 	return isHTTPDataFreeResp(m)
+}
+
+// isHTTPShapeDataFreeFromAnswers judges whether a write shape carries no
+// entity/customer data directly from its recorded responses: when >=2
+// recordings exist and all answers are equal apart from times, server receipts,
+// and transport headers, the shape carries no data (the closed text list in
+// isHTTPDataFreeWrite is only a fast-path shortcut).
+func isHTTPShapeDataFreeFromAnswers(input *req, shapeCands []*models.Mock) bool {
+	if input == nil || len(shapeCands) == 0 {
+		return false
+	}
+	if input.method == http.MethodGet || input.method == http.MethodHead || isReadOnlyHTTPInput(input) {
+		return false
+	}
+	if len(shapeCands) == 1 {
+		return isHTTPDataFreeWrite(input, shapeCands[0])
+	}
+	ref := httpRespOf(shapeCands[0])
+	if ref == nil || ref.StatusCode < 200 || ref.StatusCode >= 300 {
+		return false
+	}
+	for _, m := range shapeCands[1:] {
+		if m == nil || isReadOnlyHTTPMock(m) {
+			return false
+		}
+		resp := httpRespOf(m)
+		if resp == nil || !httpOutsideResponsesEqualIgnoringReceiptHeaders(ref, resp) {
+			return false
+		}
+	}
+	return true
+}
+
+func isKnownAPIKeyQueryParam(fieldPath string) bool {
+	low := strings.ToLower(strings.TrimSpace(fieldPath))
+	if !strings.HasPrefix(low, "query.") {
+		return false
+	}
+	param := strings.TrimPrefix(low, "query.")
+	switch param {
+	case "key", "api_key", "apikey", "api-key",
+		"access_key", "accesskey", "app_id", "appid", "app_key", "appkey",
+		"subscription-key", "subscription_key", "x-api-key",
+		"token", "access_token", "auth_token":
+		return true
+	}
+	return false
+}
+
+func allDiffsKnownAPIKeyQueryOnly(diffs []strictField) bool {
+	if len(diffs) == 0 {
+		return false
+	}
+	sawKey := false
+	for _, d := range diffs {
+		p := strings.ToLower(d.diff.Path)
+		if strings.HasPrefix(p, "header.") {
+			continue
+		}
+		if d.diff.Kind != models.DiffKindValueChanged {
+			return false
+		}
+		if isKnownAPIKeyQueryParam(p) {
+			sawKey = true
+			continue
+		}
+		if allDiffsAreNonEntityEphemeral([]strictField{d}) {
+			continue
+		}
+		return false
+	}
+	return sawKey
+}
+
+func soleAPIKeyRecordedAtRoute(mockDb integrations.MockMemDb, pool []*models.Mock, input *req) bool {
+	if input == nil || input.url == nil {
+		return false
+	}
+	livePath := normalizeExactPath(input.url.Path)
+	cands := pool
+	if len(cands) == 0 && mockDb != nil {
+		if st, err := mockDb.GetStartupMocks(); err == nil {
+			cands = append(cands, st...)
+		}
+		if ss, err := mockDb.GetSessionScopedMocks(); err == nil {
+			cands = append(cands, ss...)
+		}
+	}
+	seenKeys := make(map[string]struct{}, 2)
+	for _, m := range cands {
+		if m == nil || m.Spec.HTTPReq == nil || string(m.Spec.HTTPReq.Method) != input.method {
+			continue
+		}
+		mp, ok := recordedURLPath(m.Spec.HTTPReq.URL)
+		if !ok || normalizeExactPath(mp) != livePath {
+			continue
+		}
+		recQ := recordedCleanQuery(m.Spec.HTTPReq.URL, m.Spec.HTTPReq.URLParams)
+		var sig strings.Builder
+		for k, vs := range recQ {
+			if isKnownAPIKeyQueryParam("query." + k) {
+				sig.WriteString(strings.ToLower(k))
+				sig.WriteByte('=')
+				sig.WriteString(strings.Join(vs, ","))
+				sig.WriteByte(';')
+			}
+		}
+		if sig.Len() > 0 {
+			seenKeys[sig.String()] = struct{}{}
+			if len(seenKeys) > 1 {
+				return false
+			}
+		}
+	}
+	return len(seenKeys) <= 1
+}
+
+func emitAPIKeyQueryNotice(mockDb integrations.MockMemDb, m *models.Mock, diffs []strictField) {
+	if mockDb == nil || m == nil {
+		return
+	}
+	field := "query.key"
+	for _, d := range diffs {
+		if isKnownAPIKeyQueryParam(d.diff.Path) {
+			field = d.diff.Path
+			break
+		}
+	}
+	integrations.RecordUncertainAnswer(mockDb, models.UncertainAnswerNotice{
+		Protocol: "http",
+		Kind:     integrations.UncertainKindChangedValue,
+		MockName: m.Name,
+		Field:    field,
+		Reason:   "single recorded API key in query",
+	})
 }
 
 // countDistinctUnreadableLoginsAtRoute counts distinct recorded login requests
@@ -782,6 +952,18 @@ func requestHasOutsideLoginOrEphemeralKey(input *req) bool {
 	if input.url != nil && len(input.url.RawQuery) > 0 && hasEphemeralNeedle(input.url.RawQuery) {
 		return true
 	}
+	if input.url != nil && input.url.RawQuery != "" {
+		lowQ := strings.ToLower(input.url.RawQuery)
+		for _, needle := range []string{
+			"nonce", "request_id", "requestid", "req_id", "reqid",
+			"trace_id", "traceid", "correlation_id", "correlationid",
+			"csrf", "token", "secret", "credential",
+		} {
+			if strings.Contains(lowQ, needle) {
+				return true
+			}
+		}
+	}
 	for k := range input.header {
 		lk := strings.ToLower(k)
 		if models.IsLoginWallHeader(lk) || isOutsideWriteCredentialHeader(lk) {
@@ -992,6 +1174,11 @@ func (h *HTTP) outsideDiffsAllowedWithPolicyAndPool(
 	if allDiffsAreNonEntityEphemeral(diffs) {
 		return true
 	}
+	if !integrations.OutsideTestView(mockDb) && integrations.IsOutsideEveryTestRecording(mockDb, m) &&
+		allDiffsKnownAPIKeyQueryOnly(diffs) && soleAPIKeyRecordedAtRoute(mockDb, pool, input) {
+		emitAPIKeyQueryNotice(mockDb, m, diffs)
+		return true
+	}
 	if _, okLogin := httpLoginRenewalAllowed(mockDb, input, m, diffs, pool); okLogin {
 		return true
 	}
@@ -1092,11 +1279,15 @@ func (h *HTTP) allowOutsideChangedValueForMockWithPool(
 	if !hasOutsideGuardPhaseInfo(mockDb) {
 		return true
 	}
-	dataFree := isHTTPDataFreeWrite(input, m)
+	dataFree := isHTTPDataFreeWrite(input, m) || isHTTPShapeDataFreeFromAnswers(input, pool)
 	inGap := isOutsideCallInGap(mockDb)
+	if isReadOnlyHTTPInput(input) || isReadOnlyHTTPMock(m) {
+		if h.outsideDiffsAllowedForReadInGap(ctx, mockDb, input, live, m, n, pool) {
+			return true
+		}
+	}
 	if inGap && !dataFree {
-		clockOnly := isReadOnlyOrLookupHTTPInput(input) || isReadOnlyHTTPMock(m) ||
-			integrations.IsRecordingUsed(mockDb, m) ||
+		clockOnly := integrations.IsRecordingUsed(mockDb, m) ||
 			(servedTracker != nil && servedTracker.wasServedInReplay(m.Name))
 		return h.outsideDiffsAllowedWithPolicyAndPool(ctx, mockDb, input, live, m, n, clockOnly, pool)
 	}
@@ -1140,12 +1331,16 @@ func (h *HTTP) allowOutsideChangedValueForMockPrechecked(
 		return true
 	}
 	dataFree := isHTTPDataFreeWrite(input, m)
-	// In the gap between tests, reads/lookups and already-used data-bearing
-	// writes allow moved clock timestamps and marked noise only; unused
-	// mutating writes also allow proved app-made IDs (UUID/ObjectId/ULID).
+	if isReadOnlyHTTPInput(input) || isReadOnlyHTTPMock(m) {
+		if h.outsideDiffsAllowedForReadInGap(ctx, mockDb, input, live, m, n, nil) {
+			return true
+		}
+	}
+	// In the gap between tests, already-used data-bearing writes allow moved
+	// clock timestamps and marked noise only; unused mutating writes are
+	// decided by DecideOutsideChangedCall.
 	if inGap && !dataFree {
-		clockOnly := isReadOnlyOrLookupHTTPInput(input) || isReadOnlyHTTPMock(m) ||
-			integrations.IsRecordingUsed(mockDb, m) ||
+		clockOnly := integrations.IsRecordingUsed(mockDb, m) ||
 			(servedTracker != nil && servedTracker.wasServedInReplay(m.Name))
 		return h.outsideDiffsAllowedWithPolicy(ctx, mockDb, input, live, m, n, clockOnly)
 	}
@@ -1510,6 +1705,11 @@ func outsideReadCannotMatchDifferentPath(ctx context.Context, mockDb integration
 			return true
 		}
 		return false
+	}
+	for _, seg := range pathSegments(input.url.Path) {
+		if c := urlSegmentTypeClass(seg); c == "uuid" || c == "token" || c == "hex" || (c == "digits" && len(seg) >= 10) {
+			return false
+		}
 	}
 	return true
 }

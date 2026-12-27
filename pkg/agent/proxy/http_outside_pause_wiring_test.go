@@ -508,7 +508,8 @@ func TestHTTPOutsidePause_StartupOnlyShapeRefusedInPause1(t *testing.T) {
 
 func TestHTTPOutsidePause_LateBackgroundInNextTestAndPlainNumberRefused(t *testing.T) {
 	t.Run("late_pause1_write_during_test2_gets_pause1_never_pause2", func(t *testing.T) {
-		base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+		now := time.Now().UTC().Truncate(time.Second)
+		base := now.Add(-2 * time.Hour)
 		windows := []models.TestWindow{
 			{TestCase: "test-1", Start: base.Add(10 * time.Second), End: base.Add(15 * time.Second)},
 			{TestCase: "test-2", Start: base.Add(30 * time.Second), End: base.Add(35 * time.Second)},
@@ -516,9 +517,11 @@ func TestHTTPOutsidePause_LateBackgroundInNextTestAndPlainNumberRefused(t *testi
 		t1 := makeOutsidePauseTestMock("t1", "/t/1", `{"t":1}`, base.Add(11*time.Second))
 		t2 := makeOutsidePauseTestMock("t2", "/t/2", `{"t":2}`, base.Add(31*time.Second))
 		pool := []*models.Mock{
-			makeOutsidePauseHTTPMock("p1-1", "/bg", fmt.Sprintf(`{"id":%q}`, uuidFor(1, 1)), `{"seq":"p1-1"}`, base.Add(18*time.Second)),
-			makeOutsidePauseHTTPMock("p1-2", "/bg", fmt.Sprintf(`{"id":%q}`, uuidFor(1, 2)), `{"seq":"p1-2"}`, base.Add(20*time.Second)),
-			makeOutsidePauseHTTPMock("p2-1", "/bg", fmt.Sprintf(`{"id":%q}`, uuidFor(2, 1)), `{"seq":"p2-1"}`, base.Add(40*time.Second)),
+			makeOutsidePauseHTTPMock("p1-1", "/bg", fmt.Sprintf(`{"ts":%q}`, base.Add(18*time.Second).Format(time.RFC3339Nano)), `{"seq":"p1-1"}`, base.Add(18*time.Second)),
+			makeOutsidePauseHTTPMock("p1-2", "/bg", fmt.Sprintf(`{"ts":%q}`, base.Add(20*time.Second).Format(time.RFC3339Nano)), `{"seq":"p1-2"}`, base.Add(20*time.Second)),
+			makeOutsidePauseHTTPMock("p2-1", "/bg", fmt.Sprintf(`{"ts":%q}`, base.Add(40*time.Second).Format(time.RFC3339Nano)), `{"seq":"p2-1"}`, base.Add(40*time.Second)),
+			makeOutsidePauseHTTPMock("p1-uuid-1", "/bg-uuid", fmt.Sprintf(`{"id":%q}`, uuidFor(1, 1)), `{"seq":"u1"}`, base.Add(18*time.Second)),
+			makeOutsidePauseHTTPMock("p1-uuid-2", "/bg-uuid", fmt.Sprintf(`{"id":%q}`, uuidFor(1, 2)), `{"seq":"u2"}`, base.Add(20*time.Second)),
 		}
 		mm, poolNames := setupOutsidePauseStore(t, windows, []*models.Mock{t1, t2}, pool)
 		mm.ServeExactWorker(poolNames)
@@ -530,18 +533,27 @@ func TestHTTPOutsidePause_LateBackgroundInNextTestAndPlainNumberRefused(t *testi
 		// Open test-2: CurrentPauseIndex(mm) == 1 (the pause just before test-2).
 		mm.ServeExactTest("test-2", []*models.Mock{t2})
 
+		// Late time-only writes from Pause 1 during open test-2 get p1-1, p1-2,
+		// then refuse without stealing Pause 2's p2-1.
 		st1, b1 := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/bg",
-			map[string]string{"Content-Type": "application/json"}, fmt.Sprintf(`{"id":%q}`, uuidFor(601, 1)))
+			map[string]string{"Content-Type": "application/json"}, fmt.Sprintf(`{"ts":%q}`, now.Format(time.RFC3339Nano)))
 		st2, b2 := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/bg",
-			map[string]string{"Content-Type": "application/json"}, fmt.Sprintf(`{"id":%q}`, uuidFor(601, 2)))
+			map[string]string{"Content-Type": "application/json"}, fmt.Sprintf(`{"ts":%q}`, now.Add(time.Second).Format(time.RFC3339Nano)))
 		if st1 != http.StatusOK || b1 != `{"seq":"p1-1"}` || st2 != http.StatusOK || b2 != `{"seq":"p1-2"}` {
-			t.Fatalf("late Pause 1 calls during test-2 got (%d,%q) (%d,%q), want p1-1 then p1-2", st1, b1, st2, b2)
+			t.Fatalf("late Pause 1 time-only calls during test-2 got (%d,%q) (%d,%q), want p1-1 then p1-2", st1, b1, st2, b2)
 		}
 		// 3rd late call MUST refuse and NEVER steal Pause 2's p2-1.
 		st3, b3 := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/bg",
-			map[string]string{"Content-Type": "application/json"}, fmt.Sprintf(`{"id":%q}`, uuidFor(601, 3)))
+			map[string]string{"Content-Type": "application/json"}, fmt.Sprintf(`{"ts":%q}`, now.Add(2*time.Second).Format(time.RFC3339Nano)))
 		if st3 == http.StatusOK {
 			t.Fatalf("3rd late call during test-2 unexpectedly answered %q, want refusal", b3)
+		}
+		// Inside an open test, a new app-made UUID on a data-carrying write is
+		// refused by DecideInOpenTestOutsideChangedCall (nothing ticked off).
+		stU, bU := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/bg-uuid",
+			map[string]string{"Content-Type": "application/json"}, fmt.Sprintf(`{"id":%q}`, uuidFor(601, 1)))
+		if stU == http.StatusOK {
+			t.Fatalf("open-test data-carrying UUID write must refuse, got (%d, %q)", stU, bU)
 		}
 	})
 
@@ -746,7 +758,9 @@ func TestHTTPOutsidePause_HeartbeatReceiptHeaderVsDifferingBody(t *testing.T) {
 				t.Fatalf("GET hbhead call %d got (%d, %q), want (200, {\"ok\":true})", i, st, body)
 			}
 		}
-		// GET hbbody: calls 1..2 answer {"ok":true,"n":1..2}; call 3 refused.
+		// GET hbbody: calls 1..2 answer {"ok":true,"n":1..2} via DecideOutsideChangedCall;
+		// call 3 (GET read with app-made timestamp diff) answers as v3.13.23 does
+		// with one notice (repeating the last eligible recording).
 		for i := 1; i <= 2; i++ {
 			p := "/poll?ts=" + now.Add(time.Duration(i)*time.Second).Format(time.RFC3339)
 			st, body := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "api.pause.local", p, nil, "")
@@ -757,8 +771,8 @@ func TestHTTPOutsidePause_HeartbeatReceiptHeaderVsDifferingBody(t *testing.T) {
 		}
 		st3, b3 := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "api.pause.local",
 			"/poll?ts="+now.Add(3*time.Second).Format(time.RFC3339), nil, "")
-		if st3 == http.StatusOK {
-			t.Fatalf("GET hbbody 3rd call unexpectedly answered %q, want refusal", b3)
+		if st3 != http.StatusOK || b3 != `{"ok":true,"n":2}` {
+			t.Fatalf("GET hbbody 3rd call got (%d, %q), want (200, {\"ok\":true,\"n\":2}) as released read fallback", st3, b3)
 		}
 	})
 }
@@ -1137,6 +1151,307 @@ func TestHTTPOutsidePause_MultiIdentityAndOpaqueLoginFallback(t *testing.T) {
 			map[string]string{"Content-Type": "application/json"}, `{"username":"svc","otp":"999888"}`)
 		if st != http.StatusOK || body != `{"session":"s1"}` {
 			t.Fatalf("/login with changed otp got (%d, %q), want (200, {\"session\":\"s1\"})", st, body)
+		}
+	})
+}
+
+func TestHTTPOutsidePause_FourRowsNotedListNumsAndOneOK(t *testing.T) {
+	t.Run("noted_value_regex_noise_enforces_pause_and_no_reuse", func(t *testing.T) {
+		base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+		windows := []models.TestWindow{
+			{TestCase: "test-1", Start: base.Add(10 * time.Second), End: base.Add(15 * time.Second)},
+			{TestCase: "test-2", Start: base.Add(30 * time.Second), End: base.Add(35 * time.Second)},
+		}
+		t1 := makeOutsidePauseTestMock("t1", "/t/1", `{"t":1}`, base.Add(11*time.Second))
+		t2 := makeOutsidePauseTestMock("t2", "/t/2", `{"t":2}`, base.Add(31*time.Second))
+		mkNoted := func(name, trace, resp string, at time.Time) *models.Mock {
+			m := makeOutsidePauseHTTPMock(name, "/v_more_noted", fmt.Sprintf(`{"worker":"mailer","trace":%q}`, trace), resp, at)
+			m.Noise = []string{"^nz-[a-z]+$"}
+			m.Spec.HTTPResp.Header["Content-Type"] = "text/plain"
+			return m
+		}
+		pool := []*models.Mock{
+			mkNoted("noted-p1-1", "nz-aaaaaaaaaaaa", "row-1", base.Add(18*time.Second)),
+			mkNoted("noted-p1-2", "nz-bbbbbbbbbbbb", "row-2", base.Add(19*time.Second)),
+			mkNoted("noted-p2-1", "nz-cccccccccccc", "row-3", base.Add(38*time.Second)),
+			mkNoted("noted-p2-2", "nz-dddddddddddd", "row-4", base.Add(39*time.Second)),
+		}
+		mm, poolNames := setupOutsidePauseStore(t, windows, []*models.Mock{t1, t2}, pool)
+		parser := httpint.New(zap.NewNop())
+
+		mm.ServeExactPool(models.PoolKeyNone, poolNames)
+		mm.ServeExactTest("test-1", []*models.Mock{t1})
+		mm.ServeExactPoolWithTrailing("p1", poolNames, nil, nil)
+
+		// Pause 1: 2 recorded calls must get row-1, row-2; 3rd extra call MUST
+		// be refused (never repeat row-1 and never steal Pause 2's row-3).
+		for i, tr := range []string{"nz-liveaaaaaaaa", "nz-livebbbbbbbb"} {
+			st, body := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v_more_noted",
+				map[string]string{"Content-Type": "application/json"}, fmt.Sprintf(`{"worker":"mailer","trace":%q}`, tr))
+			want := fmt.Sprintf("row-%d", i+1)
+			if st != http.StatusOK || body != want {
+				t.Fatalf("pause 1 noted call %d got (%d, %q), want (200, %q)", i+1, st, body, want)
+			}
+		}
+		if st, body := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v_more_noted",
+			map[string]string{"Content-Type": "application/json"}, `{"worker":"mailer","trace":"nz-livecccccccc"}`); st == http.StatusOK {
+			t.Fatalf("pause 1 extra noted call unexpectedly answered %q, want refusal", body)
+		}
+
+		// Pause 2: 2 recorded calls must get row-3, row-4 (never Pause 1);
+		// 3rd extra call must be refused.
+		mm.ServeExactTest("test-2", []*models.Mock{t2})
+		mm.ServeExactPoolWithTrailing("p2", poolNames, nil, nil)
+		for i, tr := range []string{"nz-livedddddddd", "nz-liveeeeeeeee"} {
+			st, body := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v_more_noted",
+				map[string]string{"Content-Type": "application/json"}, fmt.Sprintf(`{"worker":"mailer","trace":%q}`, tr))
+			want := fmt.Sprintf("row-%d", i+3)
+			if st != http.StatusOK || body != want {
+				t.Fatalf("pause 2 noted call %d got (%d, %q), want (200, %q)", i+1, st, body, want)
+			}
+		}
+		if st, body := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v_more_noted",
+			map[string]string{"Content-Type": "application/json"}, `{"worker":"mailer","trace":"nz-liveffffffff"}`); st == http.StatusOK {
+			t.Fatalf("pause 2 extra noted call unexpectedly answered %q, want refusal", body)
+		}
+	})
+
+	t.Run("list_array_order_in_open_test_enforces_pause_and_no_reuse", func(t *testing.T) {
+		base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+		windows := []models.TestWindow{
+			{TestCase: "test-1", Start: base.Add(10 * time.Second), End: base.Add(15 * time.Second)},
+			{TestCase: "test-2", Start: base.Add(30 * time.Second), End: base.Add(35 * time.Second)},
+			{TestCase: "test-3", Start: base.Add(50 * time.Second), End: base.Add(55 * time.Second)},
+		}
+		t1 := makeOutsidePauseTestMock("t1", "/t/1", `{"t":1}`, base.Add(11*time.Second))
+		t2 := makeOutsidePauseTestMock("t2", "/t/2", `{"t":2}`, base.Add(31*time.Second))
+		t3 := makeOutsidePauseTestMock("t3", "/t/3", `{"t":3}`, base.Add(51*time.Second))
+		mkList := func(name, resp string, at time.Time) *models.Mock {
+			m := makeOutsidePauseHTTPMock(name, "/v_more_list", `{"worker":"mailer","tags":["mail","push","sms"]}`, resp, at)
+			m.Spec.HTTPResp.Header["Content-Type"] = "text/plain"
+			return m
+		}
+		pool := []*models.Mock{
+			mkList("list-p1-1", "row-1", base.Add(18*time.Second)),
+			mkList("list-p1-2", "row-2", base.Add(19*time.Second)),
+			mkList("list-p2-1", "row-3", base.Add(38*time.Second)),
+			mkList("list-p2-2", "row-4", base.Add(39*time.Second)),
+		}
+		mm, poolNames := setupOutsidePauseStore(t, windows, []*models.Mock{t1, t2, t3}, pool)
+		parser := httpint.New(zap.NewNop())
+
+		// Simulate NOT held: test-1 runs, then test-2 opens while Pause 1's
+		// reordered list writes arrive. Pause 1 calls MUST get row-1, row-2
+		// (never Pause 2's row-3/row-4) and extra call 3 MUST be refused.
+		mm.ServeExactPool(models.PoolKeyNone, poolNames)
+		mm.ServeExactTest("test-1", []*models.Mock{t1})
+		mm.ServeExactTest("test-2", []*models.Mock{t2})
+
+		reordered := `{"worker":"mailer","tags":["sms","mail","push"]}`
+		for i := 1; i <= 2; i++ {
+			st, body := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v_more_list",
+				map[string]string{"Content-Type": "application/json"}, reordered)
+			want := fmt.Sprintf("row-%d", i)
+			if st != http.StatusOK || body != want {
+				t.Fatalf("open-test pause 1 list call %d got (%d, %q), want (200, %q)", i, st, body, want)
+			}
+		}
+		if st, body := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v_more_list",
+			map[string]string{"Content-Type": "application/json"}, reordered); st == http.StatusOK {
+			t.Fatalf("open-test pause 1 extra list call unexpectedly answered %q, want refusal", body)
+		}
+
+		// Now test-3 opens while Pause 2's list writes arrive: must get row-3, row-4
+		// and refuse call 3 (never repeat or take Pause 1).
+		mm.ServeExactTest("test-3", []*models.Mock{t3})
+		for i := 3; i <= 4; i++ {
+			st, body := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v_more_list",
+				map[string]string{"Content-Type": "application/json"}, reordered)
+			want := fmt.Sprintf("row-%d", i)
+			if st != http.StatusOK || body != want {
+				t.Fatalf("open-test pause 2 list call %d got (%d, %q), want (200, %q)", i-2, st, body, want)
+			}
+		}
+		if st, body := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v_more_list",
+			map[string]string{"Content-Type": "application/json"}, reordered); st == http.StatusOK {
+			t.Fatalf("open-test pause 2 extra list call unexpectedly answered %q, want refusal", body)
+		}
+	})
+
+	t.Run("startup_nums_unrecorded_qty_first_never_steals_recorded_eight", func(t *testing.T) {
+		now := time.Now().UTC().Truncate(time.Second)
+		base := now.Add(-2 * time.Hour)
+		windows := []models.TestWindow{
+			{TestCase: "test-1", Start: base.Add(30 * time.Second), End: base.Add(35 * time.Second)},
+		}
+		t1 := makeOutsidePauseTestMock("t1", "/t/1", `{"t":1}`, base.Add(31*time.Second))
+		pool := make([]*models.Mock, 0, 8)
+		for i := 1; i <= 8; i++ {
+			ts := base.Add(time.Duration(i) * time.Second).Format(time.RFC3339Nano)
+			m := makeOutsidePauseHTTPMock(
+				fmt.Sprintf("nums-boot-%d", i),
+				"/v_more_nums",
+				fmt.Sprintf(`{"worker":"mailer","ts":%q,"qty":9}`, ts),
+				fmt.Sprintf("row-%d", i),
+				base.Add(time.Duration(i)*time.Second),
+			)
+			m.Spec.HTTPResp.Header["Content-Type"] = "text/plain"
+			pool = append(pool, m)
+		}
+		mm, poolNames := setupOutsidePauseStore(t, windows, []*models.Mock{t1}, pool)
+		parser := httpint.New(zap.NewNop())
+		mm.ServeExactPool(models.PoolKeyNone, poolNames)
+
+		// Unrecorded qty=90219 arrives FIRST at startup (just like more.go nums):
+		// non-consuming second look answers it as v3.13.23 does WITHOUT using up
+		// any recording, so all 8 recorded qty=9 calls (including j=8) still get
+		// their own recordings row-1..row-8.
+		if st, body := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v_more_nums",
+			map[string]string{"Content-Type": "application/json"},
+			fmt.Sprintf(`{"worker":"mailer","ts":%q,"qty":90219}`, now.Format(time.RFC3339Nano))); st != http.StatusOK || body != "row-1" {
+			t.Fatalf("startup unrecorded qty=90219 got (%d, %q), want (200, \"row-1\") via non-consuming second look", st, body)
+		}
+		for i := 1; i <= 8; i++ {
+			ts := now.Add(time.Duration(i) * time.Millisecond).Format(time.RFC3339Nano)
+			st, body := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v_more_nums",
+				map[string]string{"Content-Type": "application/json"},
+				fmt.Sprintf(`{"worker":"mailer","ts":%q,"qty":9}`, ts))
+			want := fmt.Sprintf("row-%d", i)
+			if st != http.StatusOK || body != want {
+				t.Fatalf("startup recorded qty=9 call %d got (%d, %q), want (200, %q)", i, st, body, want)
+			}
+		}
+	})
+
+	t.Run("oneok_single_plain_ok_repeats_in_pause", func(t *testing.T) {
+		now := time.Now().UTC().Truncate(time.Second)
+		base := now.Add(-2 * time.Hour)
+		windows := []models.TestWindow{
+			{TestCase: "test-1", Start: base.Add(10 * time.Second), End: base.Add(15 * time.Second)},
+		}
+		t1 := makeOutsidePauseTestMock("t1", "/t/1", `{"t":1}`, base.Add(11*time.Second))
+		m := makeOutsidePauseHTTPMock("oneok-p1-1", "/v_more_oneok",
+			fmt.Sprintf(`{"worker":"mailer-alpha","ts":%q}`, base.Add(18*time.Second).Format(time.RFC3339Nano)),
+			"ok", base.Add(18*time.Second))
+		m.Spec.HTTPResp.Header["Content-Type"] = "text/plain"
+		mm, poolNames := setupOutsidePauseStore(t, windows, []*models.Mock{t1}, []*models.Mock{m})
+		parser := httpint.New(zap.NewNop())
+
+		mm.ServeExactPool(models.PoolKeyNone, poolNames)
+		mm.ServeExactTest("test-1", []*models.Mock{t1})
+		mm.ServeExactPoolWithTrailing("p1", poolNames, nil, nil)
+
+		for i := 1; i <= 3; i++ {
+			st, body := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v_more_oneok",
+				map[string]string{"Content-Type": "application/json"},
+				fmt.Sprintf(`{"worker":"mailer-alpha","ts":%q}`, now.Add(time.Duration(i)*time.Millisecond).Format(time.RFC3339Nano)))
+			if st != http.StatusOK || body != "ok" {
+				t.Fatalf("oneok call %d got (%d, %q), want (200, \"ok\")", i, st, body)
+			}
+		}
+	})
+
+	t.Run("bare_unmarked_in_open_test_never_steals_later_pause", func(t *testing.T) {
+		base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+		windows := []models.TestWindow{
+			{TestCase: "test-1", Start: base.Add(10 * time.Second), End: base.Add(15 * time.Second)},
+			{TestCase: "test-2", Start: base.Add(30 * time.Second), End: base.Add(35 * time.Second)},
+		}
+		t1 := makeOutsidePauseTestMock("t1", "/t/1", `{"t":1}`, base.Add(11*time.Second))
+		t2 := makeOutsidePauseTestMock("t2", "/t/2", `{"t":2}`, base.Add(31*time.Second))
+		mkBare := func(name, trace, resp string, at time.Time) *models.Mock {
+			m := makeOutsidePauseHTTPMock(name, "/v_more_bare", fmt.Sprintf(`{"worker":"mailer","trace":%q}`, trace), resp, at)
+			m.Spec.HTTPResp.Header["Content-Type"] = "text/plain"
+			return m
+		}
+		pool := []*models.Mock{
+			mkBare("bare-p1-1", "nz-aaaaaaaaaaaa", "row-1", base.Add(18*time.Second)),
+			mkBare("bare-p1-2", "nz-bbbbbbbbbbbb", "row-2", base.Add(19*time.Second)),
+			mkBare("bare-p2-1", "nz-cccccccccccc", "row-3", base.Add(38*time.Second)),
+			mkBare("bare-p2-2", "nz-dddddddddddd", "row-4", base.Add(39*time.Second)),
+		}
+		mm, poolNames := setupOutsidePauseStore(t, windows, []*models.Mock{t1, t2}, pool)
+		parser := httpint.New(zap.NewNop())
+
+		mm.ServeExactPool(models.PoolKeyNone, poolNames)
+		mm.ServeExactTest("test-1", []*models.Mock{t1})
+		mm.ServeExactTest("test-2", []*models.Mock{t2})
+
+		for _, tr := range []string{"nz-liveaaaaaaaa", "nz-livebbbbbbbb", "nz-livecccccccc"} {
+			st, body := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v_more_bare",
+				map[string]string{"Content-Type": "application/json"}, fmt.Sprintf(`{"worker":"mailer","trace":%q}`, tr))
+			if st == http.StatusOK && (body == "row-3" || body == "row-4") {
+				t.Fatalf("open-test bare call unexpectedly stole later pause answer %q", body)
+			}
+		}
+	})
+
+	t.Run("changed_read_between_tests_uuid_and_counter_answered_as_released", func(t *testing.T) {
+		base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+		windows := []models.TestWindow{
+			{TestCase: "test-1", Start: base.Add(20 * time.Second), End: base.Add(25 * time.Second)},
+			{TestCase: "test-2", Start: base.Add(40 * time.Second), End: base.Add(45 * time.Second)},
+		}
+		t1 := makeOutsidePauseTestMock("t1", "/t/1", `{"t":1}`, base.Add(21*time.Second))
+		t2 := makeOutsidePauseTestMock("t2", "/t/2", `{"t":2}`, base.Add(41*time.Second))
+		mkRead := func(name, path, resp string, at time.Time) *models.Mock {
+			m := makeRealStoreHTTPMock(name, http.MethodGet, "api.pause.local", path, nil, "", resp, at)
+			m.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimeSession
+			m.TestModeInfo.IsFiltered = false
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+			m.TestModeInfo.Consume = models.ConsumeReuse
+			m.Spec.HTTPResp.Header["Content-Type"] = "text/plain"
+			return m
+		}
+		var pool []*models.Mock
+		// rdu1: 1 startup recording with UUID
+		pool = append(pool, mkRead("rdu1-1", "/v_more_rdu1?lang=en&req_id="+uuidFor(700, 1), "row-1", base.Add(1*time.Second)))
+		// rdu6: 6 startup recordings with UUIDs
+		for i := 1; i <= 6; i++ {
+			pool = append(pool, mkRead(fmt.Sprintf("rdu6-%d", i), "/v_more_rdu6?lang=en&req_id="+uuidFor(710, i), fmt.Sprintf("row-%d", i), base.Add(time.Duration(i)*time.Second)))
+		}
+		// rdc1: 1 startup recording with counter
+		pool = append(pool, mkRead("rdc1-1", "/v_more_rdc1?lang=en&after_seq=101", "row-1", base.Add(1*time.Second)))
+		// rdc6: 6 startup recordings with counters
+		for i := 1; i <= 6; i++ {
+			pool = append(pool, mkRead(fmt.Sprintf("rdc6-%d", i), fmt.Sprintf("/v_more_rdc6?lang=en&after_seq=%d", 100+i), fmt.Sprintf("row-%d", i), base.Add(time.Duration(i)*time.Second)))
+		}
+		mm, poolNames := setupOutsidePauseStore(t, windows, []*models.Mock{t1, t2}, pool)
+		parser := httpint.New(zap.NewNop())
+
+		mm.ServeExactPool(models.PoolKeyNone, poolNames)
+		mm.ServeExactTest("test-1", []*models.Mock{t1})
+		mm.ServeExactPoolWithTrailing("p1", poolNames, nil, nil)
+
+		// Ask each 8 times in Pause 1 (HELD gap, exceeding both 1 and 6 startup
+		// recordings) AND 4 times while test-2 is open (NOT held): every changed
+		// READ with a new UUID (rdu1/rdu6) MUST be answered (200) just like
+		// v3.13.23 (30/30 HELD, 27/27 NOT held), while rdc1/rdc6 short counter
+		// (101 vs 50011) matches v3.13.23 (0/30).
+		for i := 1; i <= 8; i++ {
+			st, b := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "api.pause.local",
+				"/v_more_rdu1?lang=en&req_id="+uuidFor(800, i), nil, "")
+			if st != http.StatusOK || b != "row-1" {
+				t.Fatalf("HELD rdu1 call %d got (%d, %q), want (200, \"row-1\")", i, st, b)
+			}
+			st, b = sendRealStoreHTTP(t, parser, mm, http.MethodGet, "api.pause.local",
+				"/v_more_rdu6?lang=en&req_id="+uuidFor(810, i), nil, "")
+			if st != http.StatusOK || !strings.HasPrefix(b, "row-") {
+				t.Fatalf("HELD rdu6 call %d got (%d, %q), want (200, row-*)", i, st, b)
+			}
+		}
+		mm.ServeExactTest("test-2", []*models.Mock{t2})
+		for i := 1; i <= 4; i++ {
+			st, b := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "api.pause.local",
+				"/v_more_rdu1?lang=en&req_id="+uuidFor(820, i), nil, "")
+			if st != http.StatusOK || b != "row-1" {
+				t.Fatalf("NOT-held open-test rdu1 call %d got (%d, %q), want (200, \"row-1\")", i, st, b)
+			}
+			st, b = sendRealStoreHTTP(t, parser, mm, http.MethodGet, "api.pause.local",
+				"/v_more_rdu6?lang=en&req_id="+uuidFor(830, i), nil, "")
+			if st != http.StatusOK || !strings.HasPrefix(b, "row-") {
+				t.Fatalf("NOT-held open-test rdu6 call %d got (%d, %q), want (200, row-*)", i, st, b)
+			}
 		}
 	})
 }

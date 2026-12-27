@@ -150,13 +150,16 @@ func TestStrictHTTP_OutsideGapDiskSpilledNeighbourAndInsideGuard(t *testing.T) {
 					t.Fatalf("startup 7-first: used GET /items/7 must not answer GET /items/9 (want 502), got status=%d body=%q", st, b)
 				}
 
-				// Subcase D: write carrying data in the answer is refused for 9 in the gap,
-				// while a pure empty-body receipt write stays allowed.
+				// Subcase D: single unused write recording in the gap uses the
+				// released choice on call 1, then refuses once used.
 				hD := httpint.New(zap.NewNop())
 				mDataW := makeDynHTTPMock("ord-w-7", http.MethodPost, "items.local", "/orders/7", "application/json", `{"qty":1}`, `{"orderId":700,"customer":"customer-07"}`, t0.Add(5*time.Second))
 				mmD := setupGap(t, mDataW)
+				if st, b := sendRawHTTPWithHeaders(t, hD, mmD, http.MethodPost, "items.local", "/orders/9", "application/json", `{"qty":1}`, nil); st != http.StatusOK || !strings.Contains(b, "700") {
+					t.Fatalf("gap single unused write /orders/9 call 1 must use released choice (200), got status=%d body=%q", st, b)
+				}
 				if st, b := sendRawHTTPWithHeaders(t, hD, mmD, http.MethodPost, "items.local", "/orders/9", "application/json", `{"qty":1}`, nil); st != http.StatusBadGateway {
-					t.Fatalf("gap data-bearing write for unrecorded /orders/9 must be refused (502), got status=%d body=%q", st, b)
+					t.Fatalf("gap used data-bearing write /orders/9 call 2 must be refused (502), got status=%d body=%q", st, b)
 				}
 			})
 
@@ -661,12 +664,19 @@ func TestStrictHTTP_OutsideGapDiskSpilledNeighbourAndInsideGuard(t *testing.T) {
 						phase = "inside_test"
 					}
 					// Path UUID: /accounts/{uuid}
+					// Between tests (gap), a changed READ with a new app-made UUID
+					// answers as v3.13.23 does (with one notice); inside a test it
+					// remains refused (502).
 					hPath := httpint.New(zap.NewNop())
 					mPath := makeDynHTTPMock("uuid-path-"+phase, http.MethodGet, "acct.local", "/accounts/"+uuidA, "", "", `{"balance":700}`, t0.Add(5*time.Second))
 					mPath.Spec.HTTPReq.Header["X-Request-Id"] = reqID1
 					mmPath := setupOutsideRec(t, mPath, enterTest)
-					if st, b := sendRawHTTPWithHeaders(t, hPath, mmPath, http.MethodGet, "acct.local", "/accounts/"+uuidB, "", "", map[string]string{"X-Request-Id": reqID2}); st != http.StatusBadGateway {
-						t.Fatalf("%s path UUID-B must be refused (502), got status=%d body=%q", phase, st, b)
+					if st, b := sendRawHTTPWithHeaders(t, hPath, mmPath, http.MethodGet, "acct.local", "/accounts/"+uuidB, "", "", map[string]string{"X-Request-Id": reqID2}); enterTest {
+						if st != http.StatusBadGateway {
+							t.Fatalf("%s path UUID-B must be refused (502), got status=%d body=%q", phase, st, b)
+						}
+					} else if st != http.StatusOK || !strings.Contains(b, "700") {
+						t.Fatalf("%s path UUID-B changed read between tests must answer 200 as released, got status=%d body=%q", phase, st, b)
 					}
 					if st, b := sendRawHTTPWithHeaders(t, hPath, mmPath, http.MethodGet, "acct.local", "/accounts/"+uuidA, "", "", map[string]string{"X-Request-Id": reqID2}); st != http.StatusOK || !strings.Contains(b, "700") {
 						t.Fatalf("%s path UUID-A with fresh X-Request-Id must answer 200, got status=%d body=%q", phase, st, b)
@@ -678,8 +688,12 @@ func TestStrictHTTP_OutsideGapDiskSpilledNeighbourAndInsideGuard(t *testing.T) {
 					mQuery.Spec.HTTPReq.URLParams = map[string]string{"id": uuidA}
 					mQuery.Spec.HTTPReq.Header["X-Request-Id"] = reqID1
 					mmQuery := setupOutsideRec(t, mQuery, enterTest)
-					if st, b := sendRawHTTPWithHeaders(t, hQuery, mmQuery, http.MethodGet, "acct.local", "/accounts?id="+uuidB, "", "", map[string]string{"X-Request-Id": reqID2}); st != http.StatusBadGateway {
-						t.Fatalf("%s query UUID-B must be refused (502), got status=%d body=%q", phase, st, b)
+					if st, b := sendRawHTTPWithHeaders(t, hQuery, mmQuery, http.MethodGet, "acct.local", "/accounts?id="+uuidB, "", "", map[string]string{"X-Request-Id": reqID2}); enterTest {
+						if st != http.StatusBadGateway {
+							t.Fatalf("%s query UUID-B must be refused (502), got status=%d body=%q", phase, st, b)
+						}
+					} else if st != http.StatusOK || !strings.Contains(b, "700") {
+						t.Fatalf("%s query UUID-B changed read between tests must answer 200 as released, got status=%d body=%q", phase, st, b)
 					}
 					if st, b := sendRawHTTPWithHeaders(t, hQuery, mmQuery, http.MethodGet, "acct.local", "/accounts?id="+uuidA, "", "", map[string]string{"X-Request-Id": reqID2}); st != http.StatusOK || !strings.Contains(b, "700") {
 						t.Fatalf("%s query UUID-A with fresh X-Request-Id must answer 200, got status=%d body=%q", phase, st, b)

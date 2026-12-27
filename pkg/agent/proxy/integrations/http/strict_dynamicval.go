@@ -2472,6 +2472,15 @@ func (h *HTTP) strictDynamicValServeModeCore(
 			if cand.anyUnclear {
 				multiExactURLWrite := !isReadReq && !cand.unclearInURL && !cand.unclearInPath && !cand.unclearInQuery &&
 					hasMultipleExactURLWritesInPool(pool, input)
+				// At startup (before the first test), a multi-recording
+				// data-carrying write carrying both a moved timestamp and an
+				// unclear plain value (such as an unrecorded qty before
+				// recorded startup writes) must not consume a recording here;
+				// non-consuming second look answers it as v3.13.23 does so the
+				// recorded startup calls still find their own recordings.
+				if integrations.OutsideTestView(mockDb) && !isOutsideCallInGap(mockDb) && !isReadReq && !isHTTPDataFreeWrite(input, m) && multiExactURLWrite && cand.hasTimeDiff {
+					return false, nil
+				}
 				if cand.allUnclearMeasured && !cand.hasClockMismatch && !cand.anyLiveBound && !cand.anyEarlierAnswerUnclear {
 					if isOutsideCallInGap(mockDb) && !isHTTPDataFreeWrite(input, m) && (!multiExactURLWrite || responseEchoesRecordedDiffValue(m, diffs)) {
 						return false, nil
@@ -2539,7 +2548,12 @@ func (h *HTTP) strictDynamicValServeModeCore(
 						return false, nil
 					}
 				}
-				if cand.unclearInURL && !cand.allUnclearMeasured && !cand.allTimeDiffs && integrations.InBackground(mockDb, m.Name) {
+				readNonEntityOK := isReadReq && allDiffsAreNonEntityEphemeral(diffs)
+				outsideReadGapOK := isReadReq && (integrations.OutsideTestView(mockDb) || isTrackerAheadStore(mockDb)) && h.outsideDiffsAllowedForReadInGap(ctx, mockDb, input, live, m, n, pool)
+				soleAPIKeyOK := allDiffsKnownAPIKeyQueryOnly(diffs) && soleAPIKeyRecordedAtRoute(mockDb, pool, input)
+				if cand.unclearInURL && !cand.allUnclearMeasured && !cand.allTimeDiffs && !readNonEntityOK &&
+					!outsideReadGapOK && !soleAPIKeyOK &&
+					integrations.InBackground(mockDb, m.Name) {
 					return false, nil
 				}
 				unclearCands = append(unclearCands, cand)

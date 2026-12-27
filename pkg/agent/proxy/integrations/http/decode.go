@@ -1201,7 +1201,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 						reqCtx.Err() == nil && ctx.Err() == nil &&
 						!restaged() && integrations.UnheldWhy(db) == "" && !integrations.CallViewMoved(db) &&
 						n == 0 && lmiss == nil && !ambiguousRedacted && report != nil &&
-						(diag == nil || (diag.answered == nil && diag.variable == nil)) {
+						(diag == nil || (diag.answered == nil && diag.variable == nil && !diag.outsidePauseRefused)) {
 						refusalCache.store(refusalCacheKey, report)
 					}
 				}

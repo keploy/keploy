@@ -2546,6 +2546,13 @@ func (h *HTTP) strictLastDoorServe(
 			return nil, false, nil
 		}
 		if !cand.loginTokenRenewal {
+			if cand.anyUnclear && cand.hasTimeDiff && integrations.OutsideTestView(mockDb) && !isOutsideCallInGap(mockDb) && isWrite && !isHTTPDataFreeWrite(input, candMock) && len(matched) > 1 {
+				// At startup, let non-consuming Rule A second look answer
+				// unrecorded plain diffs alongside a moved timestamp over a
+				// multi-recording data-carrying cohort without consuming a
+				// recording needed by later startup calls.
+				return nil, false, nil
+			}
 			if !cand.anyUnclear || !cand.allUnclearMeasured {
 				isOwnCand := own == nil || own(candMock)
 				if !allowHTTPChangedDiffInPhase(mockDb, input, candMock, isOwnCand, diffs, cand, markedFieldChecker{}, false, false) {
@@ -2561,6 +2568,15 @@ func (h *HTTP) strictLastDoorServe(
 				}
 			} else if isOutsideCallInGap(mockDb) && !isHTTPDataFreeWrite(input, candMock) {
 				return nil, false, nil
+			}
+		}
+		if !cand.loginTokenRenewal && !integrations.OutsideTestView(mockDb) && hasOutsideGuardPhaseInfo(mockDb) && isNarrowOutsideHTTPWrite(input) &&
+			(own == nil || !own(candMock)) && integrations.IsOutsideEveryTestRecording(mockDb, candMock) &&
+			!isHTTPDataFreeWrite(input, candMock) {
+			if curPause, sched, hasSched := integrations.CurrentPauseIndex(mockDb); hasSched {
+				if recPause, placed := integrations.RecordingPauseIndex(sched, candMock); placed && recPause != curPause {
+					return nil, false, nil
+				}
 			}
 		}
 	} else {

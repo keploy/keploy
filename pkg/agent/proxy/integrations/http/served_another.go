@@ -31,6 +31,7 @@ type servedAs struct {
 	answer              string
 	fields              []string
 	strictBg            bool
+	nonConsumingRuleA   bool
 	toleratedAbsentKeys []string
 }
 
