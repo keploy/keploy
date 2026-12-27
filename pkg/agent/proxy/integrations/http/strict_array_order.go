@@ -38,7 +38,7 @@ const (
 // first, one notice per set), with no further comparison between the
 // recordings themselves. Recordings differing in anything other than array
 // element order are rejected by strictArrayOrderMatchesMock.
-func strictArrayOrderUniqueFits(ctx context.Context, input *req, live destination, pool []*models.Mock, own func(*models.Mock) bool, n strictNoise) (fits []*models.Mock, reorderedField string, ok bool, err error) {
+func strictArrayOrderUniqueFits(ctx context.Context, input *req, live destination, pool []*models.Mock, own func(*models.Mock) bool, n strictNoise, mockDb integrations.MockMemDb) (fits []*models.Mock, reorderedField string, ok bool, err error) {
 	if input == nil || len(input.body) == 0 || len(input.body) > maxDynamicBodyBytes || !bytes.Contains(input.body, []byte{'['}) {
 		return nil, "", false, nil
 	}
@@ -63,6 +63,9 @@ func strictArrayOrderUniqueFits(ctx context.Context, input *req, live destinatio
 			continue
 		}
 		seen[m] = struct{}{}
+		if skipLaterPauseConcurrentHTTPWrite(mockDb, input, m) {
+			continue
+		}
 		cand := sieve.mayBe(m)
 		if !cand && hasEnv {
 			cand = string(m.Spec.HTTPReq.Method) == sieve.method

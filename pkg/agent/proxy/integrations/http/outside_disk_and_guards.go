@@ -301,11 +301,32 @@ func allowHTTPOutsideRecordingChangedValue(mockDb integrations.MockMemDb, input 
 	return allowHTTPOutsideRecordingChangedValueMarked(mockDb, input, m, false)
 }
 
+func skipLaterPauseConcurrentHTTPWrite(mockDb integrations.MockMemDb, input *req, m *models.Mock) bool {
+	return mockDb != nil && input != nil && m != nil &&
+		!isReadOnlyOrLookupHTTPInput(input) && !isReadOnlyHTTPMock(m) &&
+		integrations.RefuseLaterPauseConcurrentChangedWrite(mockDb, m)
+}
+
+func httpReqLiterallyEqualForVar(input *req, m *models.Mock) bool {
+	if input == nil || input.url == nil || m == nil || m.Spec.HTTPReq == nil {
+		return false
+	}
+	r := m.Spec.HTTPReq
+	if r.BodyUndecoded || !bytes.Equal(recordedBody(r), input.body) {
+		return false
+	}
+	recPath, okPath := recordedURLPath(r.URL)
+	if !okPath || normalizeExactPath(recPath) != normalizeExactPath(input.url.Path) {
+		return false
+	}
+	return recordedQueryEqual(r.URL, r.URLParams, input.url.Query())
+}
+
 func allowHTTPOutsideRecordingChangedValueMarked(mockDb integrations.MockMemDb, input *req, m *models.Mock, markedNoise bool) bool {
 	if !hasOutsideGuardPhaseInfo(mockDb) {
 		return true
 	}
-	if !isReadOnlyOrLookupHTTPInput(input) && !isReadOnlyHTTPMock(m) && integrations.RefuseLaterPauseConcurrentChangedWrite(mockDb, m) {
+	if skipLaterPauseConcurrentHTTPWrite(mockDb, input, m) {
 		return false
 	}
 	return integrations.AllowOutsideRecordingChangedValueWithKind(

@@ -526,7 +526,7 @@ func (h *HTTP) httpOutsideWriteDiffsForMock(
 		}}, len(maskedDiffs), true
 	}
 	if len(input.body) > 0 && bytes.Contains(input.body, []byte{'['}) {
-		if aoFits, _, aoOK, aoErr := strictArrayOrderUniqueFits(ctx, input, live, []*models.Mock{m}, nil, n); aoErr == nil && aoOK && len(aoFits) == 1 {
+		if aoFits, _, aoOK, aoErr := strictArrayOrderUniqueFits(ctx, input, live, []*models.Mock{m}, nil, n, mockDb); aoErr == nil && aoOK && len(aoFits) == 1 {
 			return []integrations.OutsideWriteDiff{{ListOrderOnly: true}}, len(maskedDiffs), true
 		}
 	}
