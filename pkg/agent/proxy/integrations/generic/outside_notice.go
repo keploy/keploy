@@ -472,6 +472,9 @@ func getGenericOutsideSnapshot(db integrations.MockMemDb) (*genericOutsideSnapsh
 			var snap *genericOutsideSnapshot
 			var storeUsed map[string]struct{}
 			if ok {
+				if !integrations.MockReplaySession(db) {
+					pool = filterOutsideNoTestOwned(db, pool)
+				}
 				snap = buildGenericOutsideSnapshot(pool, ahead, true, nil)
 				for _, m := range pool {
 					if m != nil && (integrations.IsOutsidePoolUsed(db, m.Name) || integrations.PoolOwnedClaimed(db, m.Name)) {
@@ -535,6 +538,9 @@ func getGenericOutsideSnapshot(db integrations.MockMemDb) (*genericOutsideSnapsh
 	pool, ahead, ok := integrations.OutsideTestPool(db, models.GENERIC)
 	var snap *genericOutsideSnapshot
 	if ok {
+		if !integrations.MockReplaySession(db) {
+			pool = filterOutsideNoTestOwned(db, pool)
+		}
 		snap = buildGenericOutsideSnapshot(pool, ahead, true, func(name string) bool {
 			return integrations.IsOutsidePoolUsed(db, name) || integrations.PoolOwnedClaimed(db, name)
 		})
@@ -845,13 +851,38 @@ func pickOutsideGenericExact(snap *genericOutsideSnapshot, bucket []*models.Mock
 		return true
 	}
 	if !appStartCutoff.IsZero() {
-		for _, m := range bucket {
-			if !eligible(m) || cache.isUsed(m.Name) || !isBeforeAppStartCutoff(m, appStartCutoff) {
+		cursorKey := bucket[0]
+		start := cache.getBucketCursor(snap, cursorKey)
+		if start > len(bucket) {
+			start = len(bucket)
+		}
+		advancing := true
+		newStart := start
+		for i := start; i < len(bucket); i++ {
+			m := bucket[i]
+			if m == nil || cache.isDeleted(m.Name) || cache.isUsed(m.Name) {
+				if advancing && isBeforeAppStartCutoff(m, appStartCutoff) {
+					newStart = i + 1
+				}
+				continue
+			}
+			if !isBeforeAppStartCutoff(m, appStartCutoff) {
+				advancing = false
+				continue
+			}
+			advancing = false
+			if !eligible(m) {
 				continue
 			}
 			if matchExact(m) {
+				if newStart > start {
+					cache.advanceBucketCursor(snap, cursorKey, newStart)
+				}
 				return m
 			}
+		}
+		if newStart > start {
+			cache.advanceBucketCursor(snap, cursorKey, newStart)
 		}
 		for i := len(bucket) - 1; i >= 0; i-- {
 			m := bucket[i]

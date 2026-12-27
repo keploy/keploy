@@ -393,10 +393,54 @@ func asciiLowerByte(ch byte) byte {
 	return ch
 }
 
+// isStaticTDSShapeDiscriminator reports whether s is a short, static
+// identifier-like row/op discriminator (e.g. "beat", "beat1", "noted", "bare",
+// "list", "num", "one") that should partition distinct SQL Server write shapes
+// without splitting dynamic IDs, UUIDs, hex tokens, dates, or worker names.
+func isStaticTDSShapeDiscriminator(s string) bool {
+	if len(s) == 0 || len(s) > 24 {
+		return false
+	}
+	c0 := s[0]
+	if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')) {
+		return false
+	}
+	allHex := true
+	hasDigit := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if !isLetter && !isDigit && c != '_' {
+			return false
+		}
+		if isDigit {
+			hasDigit = true
+		}
+		if !isDigit && !((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			allHex = false
+		}
+	}
+	if len(s) >= 8 && allHex && hasDigit {
+		return false
+	}
+	return true
+}
+
+func isTDSShapeDiscriminatorColumn(col string) bool {
+	switch strings.ToLower(strings.TrimSpace(col)) {
+	case "kind", "op", "action", "type", "cmd", "event", "row", "tag", "mode", "row_kind", "kind_name":
+		return true
+	}
+	return false
+}
+
 // normalizeTDSSQLForShapeKey normalizes a full SQL Server statement for
 // ShapeKey hashing: preserves all [bracketed] and "quoted" identifiers,
 // table/column names, and prefixes such as SET NOCOUNT ON;, while stripping
-// SQL comments and replacing string/hex/numeric literal values with '?'.
+// SQL comments and replacing dynamic literal values with '?' (preserving short
+// static identifier string literals such as 'beat'/'one' so distinct row kinds
+// never share one pause shape).
 func normalizeTDSSQLForShapeKey(sqlText string) string {
 	cleaned := stripSQLCommentsPreserveQuotedIdents(sqlText, true)
 	cleaned = ruleADateRe.ReplaceAllString(cleaned, "${1}<date>${2}")
@@ -457,19 +501,36 @@ func normalizeTDSSQLForShapeKey(sqlText string) string {
 				i++
 			}
 			i++ // skip opening quote
+			litStart := i
+			hasEscaped := false
 			for i < n {
 				if cleaned[i] == '\'' {
 					if i+1 < n && cleaned[i+1] == '\'' {
+						hasEscaped = true
 						i += 2
 						continue
 					}
+					litEnd := i
 					i++
+					if !hasEscaped {
+						lit := cleaned[litStart:litEnd]
+						if isStaticTDSShapeDiscriminator(lit) {
+							b.WriteByte('\'')
+							for k := 0; k < len(lit); k++ {
+								b.WriteByte(asciiLowerByte(lit[k]))
+							}
+							b.WriteByte('\'')
+							lastSpace = false
+							goto nextChar
+						}
+					}
 					break
 				}
 				i++
 			}
 			b.WriteByte('?')
 			lastSpace = false
+		nextChar:
 			continue
 		}
 		// Hex literal 0x... or standalone numeric literal.
@@ -530,6 +591,7 @@ func genericOutsidePauseShapeKey(liveRaw []byte, reqBuff [][]byte, livePrep *pre
 			return ""
 		}
 		var sqlText string
+		var discSuffix string
 		if pktType == 0x01 {
 			if lSQL, okSQL := decodeUTF16LEString(skipTDSAllHeaders(payload)); okSQL && isPlausibleTDSSQLText(lSQL) {
 				if innerSQL, okInner := extractTDSExecSpExecuteSQLInnerSQL(lSQL); okInner {
@@ -540,12 +602,20 @@ func genericOutsidePauseShapeKey(liveRaw []byte, reqBuff [][]byte, livePrep *pre
 			}
 		} else if _, stmt, okStmt := extractTDSRPCStatementText(payload); okStmt && isPlausibleTDSSQLText(stmt) {
 			sqlText = stmt
+			if tdsMeta, okMeta := extractTDSOutsideReadMeta(liveRaw); okMeta {
+				for _, sl := range tdsMeta.slots {
+					if isTDSShapeDiscriminatorColumn(sl.field) && isStaticTDSShapeDiscriminator(sl.val) {
+						discSuffix = "|" + strings.ToLower(strings.TrimSpace(sl.field)) + "=" + strings.ToLower(sl.val)
+						break
+					}
+				}
+			}
 		}
 		norm := normalizeTDSSQLForShapeKey(sqlText)
 		if norm == "" {
 			return ""
 		}
-		sum := sha256.Sum256([]byte(norm))
+		sum := sha256.Sum256([]byte(norm + discSuffix))
 		return "generic:tds:" + hex.EncodeToString(sum[:12])
 	}
 	if livePrep != nil && livePrep.isJSON {

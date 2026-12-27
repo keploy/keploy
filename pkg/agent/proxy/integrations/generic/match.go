@@ -53,20 +53,56 @@ import (
 // MarkMockAsUsed for reusable startup mocks under ExactMatching (and under
 // ExactServing as fallback) so a valid match neither misses nor spins.
 func consumeGenericMock(serving, mockDb integrations.MockMemDb, matched, updated *models.Mock, useOutsidePool, isAheadCall bool) bool {
+	if useOutsidePool && !isAheadCall {
+		// Filtered/startup outside-pool recordings reside outside m.unfiltered;
+		// settle directly through the keeping door MarkMockAsUsed first so
+		// concurrent filtered-pool bursts skip a guaranteed UpdateUnFilteredMock
+		// miss and never delete reusable startup/pause recordings.
+		if matched != nil && matched.TestModeInfo.IsFiltered {
+			if serving.MarkMockAsUsed(*matched) {
+				return true
+			}
+			// Retry once on transient learnEnded / concurrent transition.
+			if serving.MarkMockAsUsed(*matched) {
+				return true
+			}
+			if serving.UpdateUnFilteredMock(matched, updated) {
+				return true
+			}
+			if matched.Name == "" {
+				if serving.DeleteFilteredMock(*matched) {
+					return true
+				}
+				if serving.DeleteStartupMock(*matched) {
+					return true
+				}
+			}
+			return false
+		}
+		if serving.UpdateUnFilteredMock(matched, updated) {
+			return true
+		}
+		if serving.MarkMockAsUsed(*matched) {
+			return true
+		}
+		if serving.MarkMockAsUsed(*matched) {
+			return true
+		}
+		if matched != nil && matched.Name == "" && (matched.TestModeInfo.IsFiltered || matched.TestModeInfo.Lifetime == models.LifetimePerTest) {
+			if serving.DeleteFilteredMock(*matched) {
+				return true
+			}
+			if serving.DeleteStartupMock(*matched) {
+				return true
+			}
+		}
+		return false
+	}
 	if serving.UpdateUnFilteredMock(matched, updated) {
 		return true
 	}
 	if !useOutsidePool {
 		return false
-	}
-	if !isAheadCall {
-		// Outside-test pool recordings residing in m.filtered or m.startup
-		// (where UpdateUnFilteredMock cannot find them) use the keeping door
-		// MarkMockAsUsed so unused recordings answer first in recorded order
-		// and the last answer repeats once all are used.
-		if serving.MarkMockAsUsed(*matched) {
-			return true
-		}
 	}
 	if matched.TestModeInfo.IsFiltered || matched.TestModeInfo.Lifetime == models.LifetimePerTest {
 		if serving.DeleteFilteredMock(*matched) {
@@ -125,6 +161,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 	dynBaseOptsReady := false
 	var refused map[any]struct{}
 	attempt := 0
+	transientConsumeRetries := 0
 	reqKey := sentKey(reqBuff)
 	for {
 		select {
@@ -330,7 +367,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					return false, nil, nil
 				}
 				if outsideClockDate && len(snap.filtered) > 0 {
-					ordered := orderOutsideGenericCandidates(snap.filtered, refused, cache, 1, appStartCutoff)
+					ordered := filterOutsideNoTestOwned(mockDb, orderOutsideGenericCandidates(snap.filtered, refused, cache, 1, appStartCutoff))
 					if len(ordered) > 0 {
 						if !dynBaseOptsReady {
 							dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
@@ -360,7 +397,11 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					updatedMock.TestModeInfo.IsFiltered = false
 					updatedMock.TestModeInfo.SortOrder = pkg.GetNextSortNum()
 					if !consumeGenericMock(serving, mockDb, matched, &updatedMock, true, false) {
-						markRefused(&refused, matched)
+						if transientConsumeRetries < 2 {
+							transientConsumeRetries++
+						} else {
+							markRefused(&refused, matched)
+						}
 						continue
 					}
 					cache.markUsed(matched.Name)
@@ -385,6 +426,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 							ordered = append(ordered, promoted...)
 						}
 					}
+					ordered = filterOutsideNoTestOwned(mockDb, ordered)
 					if len(ordered) > 0 {
 						if !dynBaseOptsReady {
 							dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
@@ -449,7 +491,11 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					updatedMock.TestModeInfo.IsFiltered = false
 					updatedMock.TestModeInfo.SortOrder = pkg.GetNextSortNum()
 					if !consumeGenericMock(serving, mockDb, matched, &updatedMock, true, false) {
-						markRefused(&refused, matched)
+						if transientConsumeRetries < 2 {
+							transientConsumeRetries++
+						} else {
+							markRefused(&refused, matched)
+						}
 						continue
 					}
 					cache.markUsed(matched.Name)
@@ -2878,6 +2924,63 @@ func earlierRecordedGeneric(a, b *models.Mock) bool {
 // test-owned mocks and skipped-test reads in ServeExactWorkerSkipped stay
 // refused); otherwise IsFiltered / perTest metadata / LifetimePerTest fail
 // closed.
+// outsideMockOwnedByTest reports whether m is proven owned by a recorded test
+// (via skipped-worker, TestOwnership, or recorded test window containment) so
+// nothing belonging to a test is ever offered to a pause between tests.
+func outsideMockOwnedByTest(mockDb integrations.MockMemDb, m *models.Mock) bool {
+	if m == nil || mockDb == nil {
+		return false
+	}
+	root := unwrapGenericRootDB(mockDb)
+	if integrations.IsSkippedWorkerMock(mockDb, m.Name) || integrations.IsSkippedWorkerMock(root, m.Name) {
+		return true
+	}
+	if to, ok := mockDb.(integrations.TestOwnership); ok {
+		if owned, known := to.OwnedByTest(m); known && owned {
+			return true
+		}
+	} else if to, ok := root.(integrations.TestOwnership); ok {
+		if owned, known := to.OwnedByTest(m); known && owned {
+			return true
+		}
+	}
+	if !m.Spec.ReqTimestampMock.IsZero() {
+		if tw, ok := mockDb.(integrations.TestWindows); ok {
+			if inside, known := tw.InRecordedTestWindow(m.Spec.ReqTimestampMock); known && inside {
+				return true
+			}
+		} else if tw, ok := root.(integrations.TestWindows); ok {
+			if inside, known := tw.InRecordedTestWindow(m.Spec.ReqTimestampMock); known && inside {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func filterOutsideNoTestOwned(mockDb integrations.MockMemDb, list []*models.Mock) []*models.Mock {
+	if len(list) == 0 || mockDb == nil {
+		return list
+	}
+	var out []*models.Mock
+	for i, m := range list {
+		if outsideMockOwnedByTest(mockDb, m) {
+			if out == nil {
+				out = make([]*models.Mock, 0, len(list)-1)
+				out = append(out, list[:i]...)
+			}
+			continue
+		}
+		if out != nil {
+			out = append(out, m)
+		}
+	}
+	if out != nil {
+		return out
+	}
+	return list
+}
+
 func genericOutsideMockBelongsToNoTest(mockDb integrations.MockMemDb, m *models.Mock) bool {
 	if m == nil {
 		return false

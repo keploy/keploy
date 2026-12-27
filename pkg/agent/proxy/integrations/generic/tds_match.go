@@ -1630,12 +1630,22 @@ func matchTDSSQLStatement(sess *dynamicMatchSession, recSQL, liveSQL string) gen
 	}
 	rToks, okR := tokenizeTDSSQL(recSQL)
 	lToks, okL := tokenizeTDSSQL(liveSQL)
-	if okR && okL && len(rToks) == len(lToks) {
+	if okR && okL {
+		if len(rToks) != len(lToks) {
+			// Both sides parsed as valid T-SQL with different token counts
+			// (e.g. different SELECT clauses, tables, or WHERE predicates).
+			// Refuse instead of falling through to line-level token_count_unclear.
+			return refuseGeneric(reasonCommand, "tds_sql")
+		}
 		_, tokCols := extractTDSSQLParamColumnMap(lToks)
 		var inLitEqual map[int]bool
 		if sess.tdsReadCommand {
 			inLitEqual = collectTDSSQLInLiteralEqualIdxs(rToks, lToks)
 		}
+		// Pass 1: verify all fixed SQL structure (token kinds, punctuation,
+		// keywords, table/column/object identifiers) BEFORE judging any string
+		// literal, timestamp, UUID, or numeric value.
+		var valueIdxs []int
 		for i := range rToks {
 			if sess.canceled() {
 				return genericMatchVerdict{}
@@ -1654,28 +1664,14 @@ func matchTDSSQLStatement(sess *dynamicMatchSession, recSQL, liveSQL string) gen
 			case tdsSQLTokPunct:
 				return refuseGeneric(reasonKeyMismatch, "tds_sql")
 			case tdsSQLTokString:
-				col := tokCols[i]
-				hasRealCol := col != ""
-				if col == "" {
-					col = "tds_sql_literal"
-				}
-				if v := matchTDSParamOrNumber(sess, col, rt.text, lt.text, hasRealCol, false); v.isRefused() {
-					return v
-				}
+				valueIdxs = append(valueIdxs, i)
 			case tdsSQLTokWord:
 				if strings.EqualFold(rt.text, lt.text) {
 					sess.noteEqualLeaf("tds_sql", lt.text)
 					continue
 				}
 				if isPlainNumericWord(rt.text) && isPlainNumericWord(lt.text) {
-					col := tokCols[i]
-					hasRealCol := col != ""
-					if col == "" {
-						col = "tds_sql_number"
-					}
-					if v := matchTDSParamOrNumber(sess, col, rt.text, lt.text, hasRealCol, true); v.isRefused() {
-						return v
-					}
+					valueIdxs = append(valueIdxs, i)
 					continue
 				}
 				if isTDSSQLKeyword(rt.text) || isTDSSQLKeyword(lt.text) {
@@ -1741,6 +1737,33 @@ func matchTDSSQLStatement(sess *dynamicMatchSession, recSQL, liveSQL string) gen
 					sess.usedDyn = true
 					sess.dynCount++
 				}
+			}
+		}
+		// Pass 2: judge literal string and numeric values only after every
+		// fixed SQL word and identifier matched.
+		for _, i := range valueIdxs {
+			if sess.canceled() {
+				return genericMatchVerdict{}
+			}
+			rt, lt := rToks[i], lToks[i]
+			if rt.kind == tdsSQLTokString {
+				col := tokCols[i]
+				hasRealCol := col != ""
+				if col == "" {
+					col = "tds_sql_literal"
+				}
+				if v := matchTDSParamOrNumber(sess, col, rt.text, lt.text, hasRealCol, false); v.isRefused() {
+					return v
+				}
+				continue
+			}
+			col := tokCols[i]
+			hasRealCol := col != ""
+			if col == "" {
+				col = "tds_sql_number"
+			}
+			if v := matchTDSParamOrNumber(sess, col, rt.text, lt.text, hasRealCol, true); v.isRefused() {
+				return v
 			}
 		}
 		if sess.anyUnclear {
@@ -1917,34 +1940,45 @@ func matchTDSPackets(sess *dynamicMatchSession, recRaw, liveRaw []byte) (bool, g
 	if sess.tdsReadCommand && len(inParamGroups) > 0 {
 		inListEqualIdx = collectTDSRPCInUUIDEqualIdxs(recRPC, liveRPC, stmtIdx, declIdx, boundStartIdx, declParamNames, inParamGroups)
 	}
+	// Check the SQL statement and parameter declarations BEFORE judging any
+	// bound time, number, or UUID parameter.
+	if stmtIdx >= 0 && stmtIdx < len(recRPC.params) {
+		if sess.canceled() {
+			return true, genericMatchVerdict{}
+		}
+		rp, lp := recRPC.params[stmtIdx], liveRPC.params[stmtIdx]
+		if rp.isNull != lp.isNull {
+			return true, refuseGeneric(reasonDynamicVal, "tds_sql")
+		}
+		if !rp.isNull {
+			if v := matchTDSSQLStatement(sess, rp.val, lp.val); v.isRefused() {
+				return true, v
+			}
+		}
+	}
+	if declIdx >= 0 && declIdx < len(recRPC.params) {
+		if sess.canceled() {
+			return true, genericMatchVerdict{}
+		}
+		rp, lp := recRPC.params[declIdx], liveRPC.params[declIdx]
+		if rp.isNull != lp.isNull {
+			return true, refuseGeneric(reasonKeyMismatch, "tds_param_decl")
+		}
+		if !rp.isNull {
+			if normalizeTDSParamDeclSizes(rp.val) != normalizeTDSParamDeclSizes(lp.val) {
+				return true, refuseGeneric(reasonKeyMismatch, "tds_param_decl")
+			}
+			sess.noteEqualLeaf("tds_param_decl", lp.val)
+		}
+	}
 	for i := range recRPC.params {
 		if sess.canceled() {
 			return true, genericMatchVerdict{}
 		}
+		if i == stmtIdx || i == declIdx {
+			continue
+		}
 		rp, lp := recRPC.params[i], liveRPC.params[i]
-		if i == stmtIdx {
-			if rp.isNull != lp.isNull {
-				return true, refuseGeneric(reasonDynamicVal, "tds_sql")
-			}
-			if !rp.isNull {
-				if v := matchTDSSQLStatement(sess, rp.val, lp.val); v.isRefused() {
-					return true, v
-				}
-			}
-			continue
-		}
-		if i == declIdx {
-			if rp.isNull != lp.isNull {
-				return true, refuseGeneric(reasonKeyMismatch, "tds_param_decl")
-			}
-			if !rp.isNull {
-				if normalizeTDSParamDeclSizes(rp.val) != normalizeTDSParamDeclSizes(lp.val) {
-					return true, refuseGeneric(reasonKeyMismatch, "tds_param_decl")
-				}
-				sess.noteEqualLeaf("tds_param_decl", lp.val)
-			}
-			continue
-		}
 		if (recRPC.procID == 12 || recRPC.procID == 15) && i == 0 {
 			if rp.isNull != lp.isNull {
 				return true, refuseGeneric(reasonCommand, "tds_rpc_handle")

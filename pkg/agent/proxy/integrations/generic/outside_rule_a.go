@@ -221,6 +221,9 @@ func outsideRuleASecondLookWithMeta(
 		if cand == nil {
 			return false
 		}
+		if outsideMockOwnedByTest(mockDb, cand) {
+			return false
+		}
 		if !isRead && !isGenericOutsideHandshakeOrLogin(liveRaw) &&
 			integrations.S12Background(mockDb) &&
 			cand.Spec.Metadata[models.MetadataLifetimeKey] == models.MetadataLifetimePerTest &&
@@ -230,6 +233,51 @@ func outsideRuleASecondLookWithMeta(
 		candOpts := baseOpts
 		candOpts.RecordedAt = cand.Spec.ReqTimestampMock
 		return outsideRuleACandidateAllowed(mockDb, cand, liveRaw, allCands, &poolCache, candOpts, isRead)
+	}
+	// Config-typed outside-every-test filtered recordings (which v3.13.23
+	// placed in unfiltered at threshold 0.4) remain eligible at the 0.4 tier
+	// after 0.9 so between-test MS-TDS SELECTs with a fresh unbound UUID and
+	// moved timestamp match just like v3.13.23.
+	appendConfigFiltered := func(unf, filt []*models.Mock) []*models.Mock {
+		if len(filt) == 0 {
+			return unf
+		}
+		var extra []*models.Mock
+		for _, m := range filt {
+			if m == nil || m.Spec.Metadata["type"] != "config" {
+				continue
+			}
+			if outsideMockOwnedByTest(mockDb, m) || !integrations.IsOutsideEveryTestRecording(mockDb, m) {
+				continue
+			}
+			extra = append(extra, m)
+		}
+		if len(extra) == 0 {
+			return unf
+		}
+		merged := make([]*models.Mock, 0, len(unf)+len(extra))
+		merged = append(merged, unf...)
+		merged = append(merged, extra...)
+		return merged
+	}
+	var rejectKeyFn func(*models.Mock) (outsideReadRejectKey, bool)
+	if isRead {
+		rejectKeyFn = func(m *models.Mock) (outsideReadRejectKey, bool) {
+			respSig, okResp := genericSingleRespSig(m)
+			if !okResp {
+				return outsideReadRejectKey{}, false
+			}
+			recSec := int64(0)
+			if !m.Spec.ReqTimestampMock.IsZero() {
+				recSec = m.Spec.ReqTimestampMock.UTC().Unix()
+			}
+			return outsideReadRejectKey{
+				outside:     integrations.IsOutsideEveryTestRecording(mockDb, m),
+				ownedByTest: outsideMockOwnedByTest(mockDb, m),
+				recSecUTC:   recSec,
+				resp:        respSig,
+			}, true
+		}
 	}
 
 	var matched *models.Mock
@@ -245,22 +293,23 @@ func outsideRuleASecondLookWithMeta(
 	canFuseReleasedCheck := !outsideRuleABypassFastPathForTest.Load() && !liveIsCHQ && liveLoginKind == "" && !liveIsAMQPTgt
 	if canFuseReleasedCheck {
 		orderedFilt := echo.secondLookOrder(echoEp, filtered)
-		orderedUnf := echo.secondLookOrder(echoEp, unfiltered)
+		orderedUnf := echo.secondLookOrder(echoEp, appendConfigFiltered(unfiltered, filtered))
 		if len(orderedFilt) > 0 {
 			if idx := findExactMatchOutcomeFilteredWithHit(orderedFilt, reqBuff, accept, &releasedHit); idx != -1 {
 				matched = orderedFilt[idx]
-			} else if idx := findBinaryMatchFilteredWithHit(orderedFilt, reqBuff, liveRaw, 0.9, accept, &releasedHit); idx != -1 {
+			} else if idx := findBinaryMatchFilteredWithHit(orderedFilt, reqBuff, liveRaw, 0.9, accept, &releasedHit, rejectKeyFn); idx != -1 {
 				matched = orderedFilt[idx]
 			}
 		}
 		if matched == nil && len(orderedUnf) > 0 {
 			if idx := findExactMatchOutcomeFilteredWithHit(orderedUnf, reqBuff, accept, &releasedHit); idx != -1 {
 				matched = orderedUnf[idx]
-			} else if idx := findBinaryMatchFilteredWithHit(orderedUnf, reqBuff, liveRaw, 0.4, accept, &releasedHit); idx != -1 {
+			} else if idx := findBinaryMatchFilteredWithHit(orderedUnf, reqBuff, liveRaw, 0.4, accept, &releasedHit, rejectKeyFn); idx != -1 {
 				matched = orderedUnf[idx]
 			}
 		}
 	} else {
+		unfilteredOrConfig := appendConfigFiltered(unfiltered, filtered)
 		if len(filtered) > 0 {
 			if idx, _ := findExactMatchOutcome(filtered, reqBuff, false); idx != -1 {
 				releasedHit = true
@@ -268,16 +317,16 @@ func outsideRuleASecondLookWithMeta(
 				releasedHit = true
 			}
 		}
-		if !releasedHit && len(unfiltered) > 0 {
-			if idx, _ := findExactMatchOutcome(unfiltered, reqBuff, false); idx != -1 {
+		if !releasedHit && len(unfilteredOrConfig) > 0 {
+			if idx, _ := findExactMatchOutcome(unfilteredOrConfig, reqBuff, false); idx != -1 {
 				releasedHit = true
-			} else if findBinaryMatch(unfiltered, reqBuff, 0.4) != -1 {
+			} else if findBinaryMatch(unfilteredOrConfig, reqBuff, 0.4) != -1 {
 				releasedHit = true
 			}
 		}
 		if releasedHit {
 			orderedFilt := echo.secondLookOrder(echoEp, filtered)
-			orderedUnf := echo.secondLookOrder(echoEp, unfiltered)
+			orderedUnf := echo.secondLookOrder(echoEp, unfilteredOrConfig)
 			if len(orderedFilt) > 0 {
 				if idx := findExactMatchOutcomeFiltered(orderedFilt, reqBuff, accept); idx != -1 {
 					matched = orderedFilt[idx]
@@ -527,18 +576,27 @@ func findExactMatchOutcomeFilteredWithHit(tcsMocks []*models.Mock, reqBuffs [][]
 	return -1
 }
 
+type outsideReadRejectKey struct {
+	outside     bool
+	ownedByTest bool
+	recSecUTC   int64
+	resp        genericReqPayloadSig
+}
+
 type binaryFilteredEval struct {
-	sim       float64
-	slotScore int
-	hasSlot   bool
-	accepted  bool
+	sim          float64
+	slotScore    int
+	hasSlot      bool
+	accepted     bool
+	hasRejectKey bool
+	rejectKey    outsideReadRejectKey
 }
 
 func findBinaryMatchFiltered(tcsMocks []*models.Mock, reqBuffs [][]byte, liveRaw []byte, mxSim float64, accept func(*models.Mock) bool) int {
-	return findBinaryMatchFilteredWithHit(tcsMocks, reqBuffs, liveRaw, mxSim, accept, nil)
+	return findBinaryMatchFilteredWithHit(tcsMocks, reqBuffs, liveRaw, mxSim, accept, nil, nil)
 }
 
-func findBinaryMatchFilteredWithHit(tcsMocks []*models.Mock, reqBuffs [][]byte, liveRaw []byte, mxSim float64, accept func(*models.Mock) bool, anyHit *bool) int {
+func findBinaryMatchFilteredWithHit(tcsMocks []*models.Mock, reqBuffs [][]byte, liveRaw []byte, mxSim float64, accept func(*models.Mock) bool, anyHit *bool, rejectKeyFn func(*models.Mock) (outsideReadRejectKey, bool)) int {
 	baseThreshold := mxSim
 	mxIdx := -1
 	mxSlotScore := -1 << 30
@@ -564,6 +622,9 @@ func findBinaryMatchFilteredWithHit(tcsMocks []*models.Mock, reqBuffs [][]byte, 
 		var hasSig bool
 		var prevEv binaryFilteredEval
 		var hasPrevEv bool
+		var curRejectKey outsideReadRejectKey
+		hasCurRejectKey := false
+		curRejectChecked := false
 		if useDedup {
 			sig, hasSig = genericSingleReqSig(mock)
 			if hasSig {
@@ -577,6 +638,16 @@ func findBinaryMatchFilteredWithHit(tcsMocks []*models.Mock, reqBuffs [][]byte, 
 					// mxSlotScore are monotonically non-decreasing, this
 					// duplicate can never beat the current best.
 					continue
+				}
+				if hasPrevEv && !prevEv.accepted && prevEv.hasRejectKey && rejectKeyFn != nil {
+					curRejectKey, hasCurRejectKey = rejectKeyFn(mock)
+					curRejectChecked = true
+					if hasCurRejectKey && curRejectKey == prevEv.rejectKey {
+						if prevEv.sim > baseThreshold && anyHit != nil {
+							*anyHit = true
+						}
+						continue
+					}
 				}
 			}
 		}
@@ -696,7 +767,17 @@ func findBinaryMatchFilteredWithHit(tcsMocks []*models.Mock, reqBuffs [][]byte, 
 		}
 		if accept != nil && !accept(mock) {
 			if hasSig && !hasPrevEv {
-				seenEval[sig] = binaryFilteredEval{sim: sim, slotScore: slotScore, hasSlot: len(liveSlots) > 0, accepted: false}
+				ev := binaryFilteredEval{sim: sim, slotScore: slotScore, hasSlot: len(liveSlots) > 0, accepted: false}
+				if rejectKeyFn != nil {
+					if !curRejectChecked {
+						curRejectKey, hasCurRejectKey = rejectKeyFn(mock)
+					}
+					if hasCurRejectKey {
+						ev.hasRejectKey = true
+						ev.rejectKey = curRejectKey
+					}
+				}
+				seenEval[sig] = ev
 			}
 			continue
 		}
