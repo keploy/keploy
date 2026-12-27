@@ -542,6 +542,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				ambiguousRedacted      bool
 				ranHerdPath            bool
 				sharedHerdMissFollower bool
+				herdShape              string
 			)
 			switch {
 			case provenswitch.ExactMatching() && opts.Learn && !integrations.LearnEnded(mockDb):
@@ -839,7 +840,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				if !ok && err == nil {
 					if h.canUseHTTPStartHerdMiss(reqCtx, input, db, mockDb, follow.Next, opts) {
 						ranHerdPath = true
-						shape := buildHTTPStartHerdCallShape(reqCtx, input, db, exactForCall, outsideForCall, headerNoise, bodyNoise, urlNoise, opts)
+						herdShape = buildHTTPStartHerdCallShape(reqCtx, input, db, exactForCall, outsideForCall, headerNoise, bodyNoise, urlNoise, opts)
 						var (
 							ranProbe  bool
 							herdTrack httpStartHerdTrack
@@ -847,14 +848,18 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 						sharedMiss, herdErr := integrations.RunStartHerdMiss(
 							reqCtx,
 							db,
-							integrations.StartHerdMissKey{Kind: models.HTTP, CallShape: shape},
+							integrations.StartHerdMissKey{Kind: models.HTTP, CallShape: herdShape},
 							func(pCtx context.Context) (integrations.StartHerdProbeResult, error) {
 								ranProbe = true
 								httpStartHerdProbeCount.Add(1)
 								if pErr := runOutsideFallbackAndMatch(withHTTPStartHerdTrack(pCtx, &herdTrack)); pErr != nil {
 									return 0, pErr
 								}
-								return classifyHTTPStartHerdResult(ok, stub, ambiguousRedacted, lmiss, diag, extra, restaged, db, &herdTrack), nil
+								res := classifyHTTPStartHerdResult(ok, stub, ambiguousRedacted, lmiss, diag, extra, restaged, db, &herdTrack)
+								if res == integrations.StartHerdNothingThere {
+									h.recordHTTPStartHerdMissMeta(herdShape, diag)
+								}
+								return res, nil
 							},
 						)
 						if herdErr != nil {
@@ -1079,7 +1084,12 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 							Matched: false,
 						})
 					}
-					diag = &matchDiag{phase: models.MatchPhaseNoMocks, pool: []*models.Mock{}}
+					meta := h.lookupHTTPStartHerdMissMeta(herdShape)
+					diag = &matchDiag{
+						phase:      meta.phase,
+						candidates: meta.candidates,
+						pool:       []*models.Mock{},
+					}
 					extra = 0
 				}
 				// Build mismatch report for the user (surfaced in the mismatch
@@ -1136,7 +1146,9 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					diagMocks = []*models.Mock{}
 				}
 				report, hint := h.buildHTTPMismatchReportHinted(missCtx, request, input.body, db, diagMocks, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, diag)
-				if hint != "" {
+				if sharedHerdMissFollower && report != nil {
+					report.NextSteps = "Repeated unrecorded HTTP call (same as an earlier miss in this snapshot); no matching HTTP recording was found."
+				} else if hint != "" {
 					report.NextSteps = strings.TrimSpace(report.NextSteps + " " + hint)
 				}
 				if n > 0 && report != nil {
@@ -1190,7 +1202,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// never made, so its recording is what the call matches.
 				var earlier integrations.AnsweredCall
 				repeated := false
-				if !ambiguousRedacted && exactForCall && n == 0 && report != nil && (elsewhere != nil || lmiss == nil || lmiss.res.Reason == models.MissUnmockedCall) {
+				if !sharedHerdMissFollower && !ambiguousRedacted && exactForCall && n == 0 && report != nil && (elsewhere != nil || lmiss == nil || lmiss.res.Reason == models.MissUnmockedCall) {
 					earlier, repeated = repeatNoteOf(reqCtx, input, db, h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db), n)
 				}
 				// A call of the test's own that changed (it is no
@@ -1201,7 +1213,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// skipped that test, whose write the call's change then
 				// likely follows. The miss stays the test's own.
 				var earlierRec *models.Mock
-				if !ambiguousRedacted && elsewhere == nil && !staged && n == 0 && report != nil && exactForCall {
+				if !sharedHerdMissFollower && !ambiguousRedacted && elsewhere == nil && !staged && n == 0 && report != nil && exactForCall {
 					earlierRec = earlierRecording(reqCtx, input, db, h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db), call)
 				}
 				// The call's view went after the call was decided: a
@@ -1321,7 +1333,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// apart from noise, bound values, and reads of the clock),
 				// after any on-miss passthrough above so live-served calls
 				// pay nothing (background_mark.go).
-				if !ambiguousRedacted {
+				if !sharedHerdMissFollower && !ambiguousRedacted {
 					h.markBackground(reqCtx, report, input, db, mockDb, call, staged, headerNoise, bodyNoise, urlNoise)
 				}
 

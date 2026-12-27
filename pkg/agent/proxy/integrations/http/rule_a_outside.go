@@ -149,6 +149,10 @@ func outsideExactContentKey(method, normPath string, liveQuery url.Values, body 
 // (O(1) on miss, targeted loads on hit) so changed outside writes never scan
 // the whole set per call.
 func findAllExactHTTPMatchesInRecordedSet(mockDb integrations.MockMemDb, input *req, live destination) []*models.Mock {
+	return findAllExactHTTPMatchesInRecordedSetCtx(context.Background(), mockDb, input, live)
+}
+
+func findAllExactHTTPMatchesInRecordedSetCtx(ctx context.Context, mockDb integrations.MockMemDb, input *req, live destination) []*models.Mock {
 	if mockDb == nil || input == nil || input.url == nil {
 		return nil
 	}
@@ -219,7 +223,7 @@ func findAllExactHTTPMatchesInRecordedSet(mockDb integrations.MockMemDb, input *
 			}
 			if len(remaining) > 0 {
 				if r, okR := mockDb.(integrations.StagedRecordingReader); okR {
-					_ = r.RangeStagedRecordings(models.HTTP, reqKeys, func(rm *models.Mock) bool {
+					if sErr := r.RangeStagedRecordings(models.HTTP, reqKeys, func(rm *models.Mock) bool {
 						if rm == nil {
 							return true
 						}
@@ -229,7 +233,9 @@ func findAllExactHTTPMatchesInRecordedSet(mockDb integrations.MockMemDb, input *
 						delete(remaining, rm.Name)
 						consider(rm)
 						return len(remaining) > 0
-					})
+					}); sErr != nil {
+						noteHTTPStartHerdNonShareable(ctx)
+					}
 				}
 			}
 			if len(remaining) > 0 {
@@ -240,20 +246,28 @@ func findAllExactHTTPMatchesInRecordedSet(mockDb integrations.MockMemDb, input *
 					delete(remaining, name)
 					if rm, loadErr := load(); loadErr == nil {
 						consider(rm)
+					} else {
+						noteHTTPStartHerdNonShareable(ctx)
 					}
 					return len(remaining) > 0
 				})
-				if rErr == nil && !whole && len(remaining) > 0 {
-					_, _ = integrations.RangeAllRecordedSet(mockDb, func(name string, load func() (*models.Mock, error)) bool {
+				if rErr != nil {
+					noteHTTPStartHerdNonShareable(ctx)
+				} else if !whole && len(remaining) > 0 {
+					if _, allErr := integrations.RangeAllRecordedSet(mockDb, func(name string, load func() (*models.Mock, error)) bool {
 						if _, want := remaining[name]; !want {
 							return true
 						}
 						delete(remaining, name)
 						if rm, loadErr := load(); loadErr == nil {
 							consider(rm)
+						} else {
+							noteHTTPStartHerdNonShareable(ctx)
 						}
 						return len(remaining) > 0
-					})
+					}); allErr != nil {
+						noteHTTPStartHerdNonShareable(ctx)
+					}
 				}
 			}
 			if len(matches) > 1 {
@@ -268,13 +282,19 @@ func findAllExactHTTPMatchesInRecordedSet(mockDb integrations.MockMemDb, input *
 	check := func(_ string, load func() (*models.Mock, error)) bool {
 		rm, err := load()
 		if err != nil {
+			noteHTTPStartHerdNonShareable(ctx)
 			return true
 		}
 		consider(rm)
 		return true
 	}
 	if okRec, errRec := integrations.RangeRecordedSet(mockDb, models.HTTP, check); errRec != nil || !okRec {
-		_, _ = integrations.RangeAllRecordedSet(mockDb, check)
+		if errRec != nil {
+			noteHTTPStartHerdNonShareable(ctx)
+		}
+		if _, allErr := integrations.RangeAllRecordedSet(mockDb, check); allErr != nil {
+			noteHTTPStartHerdNonShareable(ctx)
+		}
 	}
 	if len(matches) > 1 {
 		sort.SliceStable(matches, func(i, j int) bool {
@@ -709,7 +729,7 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 	// time windows (ServeExactPool), stay strictly within the visible pool.
 	var exactAll []*models.Mock
 	if !integrations.ExactServing(mockDb) || integrations.RecordedWindowScheduleOf(mockDb) != nil {
-		exactAll = findAllExactHTTPMatchesInRecordedSet(mockDb, input, live)
+		exactAll = findAllExactHTTPMatchesInRecordedSetCtx(ctx, mockDb, input, live)
 	}
 	if len(exactAll) > 0 {
 		var exactWall []*models.Mock
@@ -1130,6 +1150,7 @@ func (h *HTTP) selectOutsideRuleASecondLookFromStore(
 			}
 			m, err := load()
 			if err != nil {
+				noteHTTPStartHerdNonShareable(ctx)
 				if !warnedLoadErr && h.Logger != nil {
 					warnedLoadErr = true
 					h.Logger.Warn("failed loading recorded HTTP mock during outside second look; skipping",
@@ -1161,8 +1182,11 @@ func (h *HTTP) selectOutsideRuleASecondLookFromStore(
 		if rangeErr == nil && !whole {
 			_, rangeErr = integrations.RangeAllRecordedSet(db, visitDisk)
 		}
-		if rangeErr != nil && h.Logger != nil {
-			h.Logger.Warn("failed streaming recorded HTTP set during outside second look", zap.Error(rangeErr))
+		if rangeErr != nil {
+			noteHTTPStartHerdNonShareable(ctx)
+			if h.Logger != nil {
+				h.Logger.Warn("failed streaming recorded HTTP set during outside second look", zap.Error(rangeErr))
+			}
 		}
 		if len(diskRaw) > 0 {
 			var err error

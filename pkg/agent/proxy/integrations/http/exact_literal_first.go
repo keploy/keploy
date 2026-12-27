@@ -216,7 +216,7 @@ func (h *HTTP) tryServeExactLiteralFromSet(
 		}
 		if len(remaining) > 0 {
 			if r, okR := mockDb.(integrations.StagedRecordingReader); okR {
-				_ = r.RangeStagedRecordings(models.HTTP, reqKeys, func(m *models.Mock) bool {
+				if sErr := r.RangeStagedRecordings(models.HTTP, reqKeys, func(m *models.Mock) bool {
 					if ctx.Err() != nil {
 						return false
 					}
@@ -229,7 +229,9 @@ func (h *HTTP) tryServeExactLiteralFromSet(
 					delete(remaining, m.Name)
 					consider(m)
 					return len(remaining) > 0
-				})
+				}); sErr != nil {
+					noteHTTPStartHerdNonShareable(ctx)
+				}
 			}
 		}
 		if len(remaining) > 0 {
@@ -243,11 +245,15 @@ func (h *HTTP) tryServeExactLiteralFromSet(
 				delete(remaining, name)
 				if m, loadErr := load(); loadErr == nil && m != nil {
 					consider(m)
+				} else if loadErr != nil {
+					noteHTTPStartHerdNonShareable(ctx)
 				}
 				return len(remaining) > 0
 			})
-			if rErr == nil && !whole && len(remaining) > 0 {
-				_, _ = integrations.RangeAllRecordedSet(mockDb, func(name string, load func() (*models.Mock, error)) bool {
+			if rErr != nil {
+				noteHTTPStartHerdNonShareable(ctx)
+			} else if !whole && len(remaining) > 0 {
+				if _, allErr := integrations.RangeAllRecordedSet(mockDb, func(name string, load func() (*models.Mock, error)) bool {
 					if ctx.Err() != nil {
 						return false
 					}
@@ -257,9 +263,13 @@ func (h *HTTP) tryServeExactLiteralFromSet(
 					delete(remaining, name)
 					if m, loadErr := load(); loadErr == nil && m != nil {
 						consider(m)
+					} else if loadErr != nil {
+						noteHTTPStartHerdNonShareable(ctx)
 					}
 					return len(remaining) > 0
-				})
+				}); allErr != nil {
+					noteHTTPStartHerdNonShareable(ctx)
+				}
 			}
 		}
 	} else {
@@ -270,19 +280,27 @@ func (h *HTTP) tryServeExactLiteralFromSet(
 			}
 			if m, loadErr := load(); loadErr == nil && m != nil {
 				consider(m)
+			} else if loadErr != nil {
+				noteHTTPStartHerdNonShareable(ctx)
 			}
 			return true
 		})
-		if rErr == nil && !whole {
-			_, _ = integrations.RangeAllRecordedSet(mockDb, func(_ string, load func() (*models.Mock, error)) bool {
+		if rErr != nil {
+			noteHTTPStartHerdNonShareable(ctx)
+		} else if !whole {
+			if _, allErr := integrations.RangeAllRecordedSet(mockDb, func(_ string, load func() (*models.Mock, error)) bool {
 				if ctx.Err() != nil {
 					return false
 				}
 				if m, loadErr := load(); loadErr == nil && m != nil {
 					consider(m)
+				} else if loadErr != nil {
+					noteHTTPStartHerdNonShareable(ctx)
 				}
 				return true
-			})
+			}); allErr != nil {
+				noteHTTPStartHerdNonShareable(ctx)
+			}
 		}
 	}
 

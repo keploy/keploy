@@ -16,10 +16,61 @@ import (
 )
 
 // httpStartHerdTrack is attached to the request context while running a
-// RunStartHerdMiss probe so any lost-claim retry, skipped in-flight claim,
-// pause-guard tick-off, or scan limit forces StartHerdNothingThereDoNotShare.
+// RunStartHerdMiss probe so any lost-claim retry or disk/store read error
+// forces StartHerdNothingThereDoNotShare.
 type httpStartHerdTrack struct {
 	nonShareable atomic.Bool
+}
+
+const maxHTTPStartHerdMissMeta = 256
+
+type httpStartHerdMissMeta struct {
+	phase      string
+	candidates int
+}
+
+func (h *HTTP) recordHTTPStartHerdMissMeta(shape string, diag *matchDiag) {
+	if h == nil || shape == "" {
+		return
+	}
+	phase := models.MatchPhaseSchema
+	candidates := 0
+	if diag != nil {
+		if diag.phase != "" && diag.phase != models.MatchPhaseNoMocks {
+			phase = diag.phase
+		}
+		if diag.candidates > 0 {
+			candidates = diag.candidates
+		} else if len(diag.pool) > 0 {
+			candidates = len(diag.pool)
+		}
+	}
+	if candidates <= 0 {
+		// RunStartHerdMiss shares only when at least one HTTP recording is
+		// staged in the store, so a shared miss never means "no mocks".
+		candidates = 1
+	}
+	key := sha256.Sum256([]byte(shape))
+	h.startHerdMu.Lock()
+	if h.startHerdMissMeta == nil || len(h.startHerdMissMeta) >= maxHTTPStartHerdMissMeta {
+		h.startHerdMissMeta = make(map[[32]byte]httpStartHerdMissMeta, 16)
+	}
+	h.startHerdMissMeta[key] = httpStartHerdMissMeta{phase: phase, candidates: candidates}
+	h.startHerdMu.Unlock()
+}
+
+func (h *HTTP) lookupHTTPStartHerdMissMeta(shape string) httpStartHerdMissMeta {
+	if h == nil || shape == "" {
+		return httpStartHerdMissMeta{phase: models.MatchPhaseSchema, candidates: 1}
+	}
+	key := sha256.Sum256([]byte(shape))
+	h.startHerdMu.Lock()
+	meta, ok := h.startHerdMissMeta[key]
+	h.startHerdMu.Unlock()
+	if !ok || meta.candidates <= 0 || meta.phase == "" || meta.phase == models.MatchPhaseNoMocks {
+		return httpStartHerdMissMeta{phase: models.MatchPhaseSchema, candidates: 1}
+	}
+	return meta
 }
 
 type httpStartHerdTrackKey struct{}
@@ -212,7 +263,7 @@ func (h *HTTP) canUseHTTPStartHerdMiss(
 	followNext string,
 	opts models.OutgoingOptions,
 ) bool {
-	if input == nil || input.url == nil || db == nil {
+	if h == nil || h.disableStartHerd.Load() || input == nil || input.url == nil || db == nil {
 		return false
 	}
 	if opts.Learn || h.verifying() || isDryMatch(ctx) || envrewrite.Active(ctx) ||

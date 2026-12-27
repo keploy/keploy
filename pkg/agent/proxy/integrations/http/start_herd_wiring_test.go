@@ -2,10 +2,14 @@ package http_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"math/rand"
 	"net"
 	"net/http"
+	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,13 +23,13 @@ import (
 	"go.uber.org/zap"
 )
 
-func sendStartHerdHTTP(
+func sendStartHerdHTTPWithErr(
 	t *testing.T,
 	h integrations.Integrations,
 	db integrations.MockMemDb,
 	method, rawURL, dstAddr, body string,
 	extraHeaders map[string]string,
-) (int, string, string) {
+) (int, string, string, error) {
 	t.Helper()
 	clientConn, serverConn := net.Pipe()
 	deadline := time.Now().Add(15 * time.Second)
@@ -68,14 +72,26 @@ func sendStartHerdHTTP(
 	resp, err := tr.RoundTrip(req)
 	if err != nil {
 		_ = clientConn.Close()
-		<-done
-		return 0, "", err.Error()
+		mockErr := <-done
+		return 0, "", err.Error(), mockErr
 	}
 	respBody, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
 	_ = clientConn.Close()
-	<-done
-	return resp.StatusCode, resp.Header.Get("X-Mock-Name"), string(respBody)
+	mockErr := <-done
+	return resp.StatusCode, resp.Header.Get("X-Mock-Name"), string(respBody), mockErr
+}
+
+func sendStartHerdHTTP(
+	t *testing.T,
+	h integrations.Integrations,
+	db integrations.MockMemDb,
+	method, rawURL, dstAddr, body string,
+	extraHeaders map[string]string,
+) (int, string, string) {
+	t.Helper()
+	st, mn, bodyOut, _ := sendStartHerdHTTPWithErr(t, h, db, method, rawURL, dstAddr, body, extraHeaders)
+	return st, mn, bodyOut
 }
 
 func makeStartHerdHTTPMock(name, method, rawURL, host, reqBody, respBody string, ts time.Time) *models.Mock {
@@ -390,4 +406,580 @@ func TestHTTPStartHerdMiss_CoalescingAndSafety(t *testing.T) {
 			t.Fatalf("expected 200/hdr-rec, got st=%d mn=%q body=%q", st, mn, body)
 		}
 	})
+
+	t.Run("shared_miss_follower_report_not_false_no_mocks", func(t *testing.T) {
+		base := time.Date(2026, 12, 27, 6, 0, 0, 0, time.UTC)
+		testStart := base.Add(10 * time.Minute)
+		testEnd := testStart.Add(2 * time.Minute)
+
+		mocks := make([]*models.Mock, 0, 128)
+		poolNames := make([]string, 0, 128)
+		for i := 0; i < 128; i++ {
+			nm := fmt.Sprintf("boot-rec-%03d", i)
+			mocks = append(mocks, makeStartHerdHTTPMock(nm, http.MethodGet, fmt.Sprintf("http://herd.internal/api/item/%d", i), "herd.internal", "", `{"ok":true}`, base.Add(time.Duration(i+1)*time.Millisecond)))
+			poolNames = append(poolNames, nm)
+		}
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "test-1", Start: testStart, End: testEnd}})
+		mm.SetMocksWithWindow(nil, mocks, models.BaseTime, testEnd.Add(time.Hour))
+		mm.ServeExactPool("gap-0", poolNames)
+		counted := &scanCountStartHerdDB{MockManager: mm}
+		h := httpparser.New(zap.NewNop())
+
+		// Burst 1: 20 concurrent calls to unrecorded /health (1 leader + followers).
+		const callers = 20
+		reports := make([]*models.MockMismatchReport, callers)
+		statuses := make([]int, callers)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := 0; i < callers; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				st, _, _, mockErr := sendStartHerdHTTPWithErr(t, h, counted, http.MethodGet, "http://herd.internal/health", "herd.internal:80", "", nil)
+				statuses[idx] = st
+				var mr interface {
+					MismatchReport() *models.MockMismatchReport
+				}
+				if errors.As(mockErr, &mr) && mr != nil {
+					reports[idx] = mr.MismatchReport()
+				}
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+
+		for i := 0; i < callers; i++ {
+			if statuses[i] != http.StatusBadGateway {
+				t.Fatalf("burst1 caller %d status=%d, want 502", i, statuses[i])
+			}
+			r := reports[i]
+			if r == nil {
+				t.Fatalf("burst1 caller %d missing MockMismatchReport", i)
+			}
+			if r.MatchPhase == models.MatchPhaseNoMocks {
+				t.Fatalf("burst1 caller %d reported false MatchPhaseNoMocks while 128 HTTP recordings exist", i)
+			}
+			if strings.Contains(r.NextSteps, "No recorded mocks were available") {
+				t.Fatalf("burst1 caller %d got misleading no-mocks NextSteps: %q", i, r.NextSteps)
+			}
+			if r.CandidateCount <= 0 {
+				t.Fatalf("burst1 caller %d got CandidateCount=%d, want >0", i, r.CandidateCount)
+			}
+		}
+
+		// Burst 2: 10 sequential cached followers (0 new probes, 0 store scans)
+		// must carry accurate phase, candidate count, and truthful advice.
+		pBefore := httpparser.HTTPStartHerdProbeCount()
+		scansBefore := counted.scans.Load()
+		for i := 0; i < 10; i++ {
+			st, _, _, mockErr := sendStartHerdHTTPWithErr(t, h, counted, http.MethodGet, "http://herd.internal/health", "herd.internal:80", "", nil)
+			if st != http.StatusBadGateway {
+				t.Fatalf("burst2 follower %d status=%d, want 502", i, st)
+			}
+			var mr interface {
+				MismatchReport() *models.MockMismatchReport
+			}
+			if !errors.As(mockErr, &mr) || mr == nil || mr.MismatchReport() == nil {
+				t.Fatalf("burst2 follower %d missing MockMismatchReport (err=%v)", i, mockErr)
+			}
+			r := mr.MismatchReport()
+			if r.MatchPhase == models.MatchPhaseNoMocks {
+				t.Fatalf("burst2 follower %d reported false MatchPhaseNoMocks", i)
+			}
+			if strings.Contains(r.NextSteps, "No recorded mocks were available") {
+				t.Fatalf("burst2 follower %d got false no-mocks NextSteps: %q", i, r.NextSteps)
+			}
+			if !strings.Contains(r.NextSteps, "same as an earlier miss") {
+				t.Fatalf("burst2 follower %d NextSteps=%q missing shared-miss explanation", i, r.NextSteps)
+			}
+			if r.CandidateCount != 128 {
+				t.Fatalf("burst2 follower %d CandidateCount=%d, want 128", i, r.CandidateCount)
+			}
+		}
+		followerScans := counted.scans.Load() - scansBefore
+		t.Logf("FOLLOWER_CACHED_BURST callers=10 probes=%d store_scans=%d", httpparser.HTTPStartHerdProbeCount()-pBefore, followerScans)
+		if got := httpparser.HTTPStartHerdProbeCount() - pBefore; got != 0 {
+			t.Fatalf("burst2 cached followers ran %d probes, want 0", got)
+		}
+		if followerScans != 0 {
+			t.Fatalf("burst2 cached followers ran %d store scans, want 0", followerScans)
+		}
+	})
+
+	t.Run("disk_read_error_is_do_not_share", func(t *testing.T) {
+		base := time.Date(2026, 12, 27, 6, 0, 0, 0, time.UTC)
+		testStart := base.Add(10 * time.Minute)
+		testEnd := testStart.Add(2 * time.Minute)
+
+		other := makeStartHerdHTTPMock("other-rec", http.MethodGet, "http://herd.internal/other", "herd.internal", "", `{"other":1}`, base.Add(time.Millisecond))
+		diskOnly := makeStartHerdHTTPMock("disk-only-rec", http.MethodGet, "http://herd.internal/from-disk", "herd.internal", "", `{"disk":1}`, base.Add(2*time.Millisecond))
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "test-1", Start: testStart, End: testEnd}})
+		mm.SetMocksWithWindow(nil, []*models.Mock{other}, models.BaseTime, testEnd.Add(time.Hour))
+		mm.ServeExactPool("gap-0", []string{"other-rec"})
+
+		wrapped := &diskErrStartHerdDB{
+			MockManager: mm,
+			diskMock:    diskOnly,
+		}
+		wrapped.failDisk.Store(true)
+		h := httpparser.New(zap.NewNop())
+
+		// Call 1: disk range returns an I/O error -> must mark DoNotShare (502,
+		// not cached), never StartHerdNothingThere.
+		p0 := httpparser.HTTPStartHerdProbeCount()
+		st1, _, _ := sendStartHerdHTTP(t, h, wrapped, http.MethodGet, "http://herd.internal/from-disk", "herd.internal:80", "", nil)
+		if st1 != http.StatusBadGateway {
+			t.Fatalf("call 1 during disk I/O error want 502, got %d", st1)
+		}
+		if wrapped.errCount.Load() == 0 {
+			t.Fatalf("call 1 did not hit disk range error path")
+		}
+		if got := httpparser.HTTPStartHerdProbeCount() - p0; got != 1 {
+			t.Fatalf("call 1 want 1 probe, got %d", got)
+		}
+
+		// Call 2 (identical request, no restage): disk I/O recovers; because
+		// call 1 returned DoNotShare, call 2 MUST re-probe and serve disk-only-rec.
+		wrapped.failDisk.Store(false)
+		st2, mn2, body2 := sendStartHerdHTTP(t, h, wrapped, http.MethodGet, "http://herd.internal/from-disk", "herd.internal:80", "", nil)
+		if st2 != http.StatusOK || mn2 != "disk-only-rec" || body2 != `{"disk":1}` {
+			t.Fatalf("call 2 after disk error recovery want 200/disk-only-rec, got st=%d mn=%q body=%q (probes=%d)", st2, mn2, body2, httpparser.HTTPStartHerdProbeCount()-p0)
+		}
+		if got := httpparser.HTTPStartHerdProbeCount() - p0; got != 2 {
+			t.Fatalf("call 2 must run fresh probe after DoNotShare disk error (want 2 total probes, got %d)", got)
+		}
+	})
+
+	t.Run("slow_leader_scan_coalesces", func(t *testing.T) {
+		base := time.Date(2026, 12, 27, 6, 0, 0, 0, time.UTC)
+		testStart := base.Add(10 * time.Minute)
+		testEnd := testStart.Add(2 * time.Minute)
+
+		mocks := make([]*models.Mock, 0, 64)
+		poolNames := make([]string, 0, 64)
+		for i := 0; i < 64; i++ {
+			nm := fmt.Sprintf("slow-pool-%02d", i)
+			mocks = append(mocks, makeStartHerdHTTPMock(nm, http.MethodGet, fmt.Sprintf("http://herd.internal/s/%d", i), "herd.internal", "", `{"ok":1}`, base.Add(time.Duration(i+1)*time.Millisecond)))
+			poolNames = append(poolNames, nm)
+		}
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "test-1", Start: testStart, End: testEnd}})
+		mm.SetMocksWithWindow(nil, mocks, models.BaseTime, testEnd.Add(time.Hour))
+		mm.ServeExactPool("gap-0", poolNames)
+
+		slowDB := &slowScanStartHerdDB{MockManager: mm, delay: 400 * time.Millisecond}
+		h := httpparser.New(zap.NewNop())
+
+		const callers = 25
+		p0 := httpparser.HTTPStartHerdProbeCount()
+		start := make(chan struct{})
+		tStart := time.Now()
+		var (
+			wg     sync.WaitGroup
+			misses atomic.Int64
+		)
+		for i := 0; i < callers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				st, _, _ := sendStartHerdHTTP(t, h, slowDB, http.MethodGet, "http://herd.internal/slow-unrec", "herd.internal:80", "", nil)
+				if st == http.StatusBadGateway {
+					misses.Add(1)
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		wall := time.Since(tStart)
+		probes := httpparser.HTTPStartHerdProbeCount() - p0
+		t.Logf("SLOW_LEADER_COALESCE callers=%d probes=%d misses=%d wall=%v", callers, probes, misses.Load(), wall)
+		if !slowDB.slept.Load() || wall < 350*time.Millisecond {
+			t.Fatalf("slow leader scan did not exercise 400ms wait (slept=%v wall=%v)", slowDB.slept.Load(), wall)
+		}
+		if misses.Load() != callers {
+			t.Fatalf("want %d 502 misses, got %d", callers, misses.Load())
+		}
+		if probes < 1 || probes > 2 {
+			t.Fatalf("slow-leader wait cap must coalesce %d callers during 400ms scan into ~1 probe (<=2), got %d", callers, probes)
+		}
+	})
+}
+
+type scanCountStartHerdDB struct {
+	*proxy.MockManager
+	scans atomic.Int64
+}
+
+func (c *scanCountStartHerdDB) HoldToRound(call integrations.CallRound) (integrations.MockMemDb, func() bool) {
+	_, restaged := c.MockManager.HoldToRound(call)
+	return c, restaged
+}
+
+func (c *scanCountStartHerdDB) GetFilteredMocks() ([]*models.Mock, error) {
+	c.scans.Add(1)
+	return c.MockManager.GetFilteredMocks()
+}
+
+func (c *scanCountStartHerdDB) GetUnFilteredMocks() ([]*models.Mock, error) {
+	c.scans.Add(1)
+	return c.MockManager.GetUnFilteredMocks()
+}
+
+func (c *scanCountStartHerdDB) RangeRecordedSet(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	c.scans.Add(1)
+	return c.MockManager.RangeRecordedSet(kind, visit)
+}
+
+func (c *scanCountStartHerdDB) RangeAllRecordedSet(visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	c.scans.Add(1)
+	return c.MockManager.RangeAllRecordedSet(visit)
+}
+
+type diskErrStartHerdDB struct {
+	*proxy.MockManager
+	diskMock *models.Mock
+	failDisk atomic.Bool
+	errCount atomic.Int32
+}
+
+func (d *diskErrStartHerdDB) HoldToRound(call integrations.CallRound) (integrations.MockMemDb, func() bool) {
+	_, restaged := d.MockManager.HoldToRound(call)
+	return d, restaged
+}
+
+func (d *diskErrStartHerdDB) RangeRecordedSet(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	if kind == models.HTTP {
+		if d.failDisk.Load() {
+			d.errCount.Add(1)
+			return true, errors.New("simulated disk io error")
+		}
+		if d.diskMock != nil {
+			if !visit(d.diskMock.Name, func() (*models.Mock, error) { return d.diskMock, nil }) {
+				return true, nil
+			}
+		}
+	}
+	return d.MockManager.RangeRecordedSet(kind, visit)
+}
+
+func (d *diskErrStartHerdDB) RangeAllRecordedSet(visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	if d.failDisk.Load() {
+		d.errCount.Add(1)
+		return true, errors.New("simulated disk io error")
+	}
+	if d.diskMock != nil {
+		if !visit(d.diskMock.Name, func() (*models.Mock, error) { return d.diskMock, nil }) {
+			return true, nil
+		}
+	}
+	return d.MockManager.RangeAllRecordedSet(visit)
+}
+
+type slowScanStartHerdDB struct {
+	*proxy.MockManager
+	delay time.Duration
+	once  sync.Once
+	slept atomic.Bool
+}
+
+func (s *slowScanStartHerdDB) HoldToRound(call integrations.CallRound) (integrations.MockMemDb, func() bool) {
+	_, restaged := s.MockManager.HoldToRound(call)
+	return s, restaged
+}
+
+func (s *slowScanStartHerdDB) triggerDelay() {
+	s.once.Do(func() {
+		s.slept.Store(true)
+		time.Sleep(s.delay)
+	})
+}
+
+func (s *slowScanStartHerdDB) GetFilteredMocks() ([]*models.Mock, error) {
+	s.triggerDelay()
+	return s.MockManager.GetFilteredMocks()
+}
+
+func (s *slowScanStartHerdDB) GetUnFilteredMocks() ([]*models.Mock, error) {
+	s.triggerDelay()
+	return s.MockManager.GetUnFilteredMocks()
+}
+
+func (s *slowScanStartHerdDB) RangeRecordedSet(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	if kind == models.HTTP {
+		s.triggerDelay()
+	}
+	return s.MockManager.RangeRecordedSet(kind, visit)
+}
+
+func consumedAndPoolSnapshot(t *testing.T, mm *proxy.MockManager) (consumed []string, filtered []string, unfiltered []string) {
+	t.Helper()
+	for _, st := range mm.GetConsumedMocks() {
+		consumed = append(consumed, fmt.Sprintf("%s:%s", st.Name, st.Usage))
+	}
+	sort.Strings(consumed)
+	f, err := mm.GetFilteredMocks()
+	if err != nil {
+		t.Fatalf("GetFilteredMocks: %v", err)
+	}
+	for _, m := range f {
+		if m != nil {
+			filtered = append(filtered, m.Name)
+		}
+	}
+	sort.Strings(filtered)
+	u, err := mm.GetUnFilteredMocks()
+	if err != nil {
+		t.Fatalf("GetUnFilteredMocks: %v", err)
+	}
+	for _, m := range u {
+		if m != nil {
+			unfiltered = append(unfiltered, m.Name)
+		}
+	}
+	sort.Strings(unfiltered)
+	return consumed, filtered, unfiltered
+}
+
+// TestHTTPStartHerdMiss_SeededFastEqualsFull is a seeded differential
+// test comparing the shared start-herd path against the unshared full path
+// through MockOutgoing on two identical MockManager stores in both M0 and M1.
+// Covers app start, two open tests, two inter-test gaps, recorded reads and
+// writes, repeated cold misses, new UUIDs in path, changed JSON bodies, late
+// batch restages, and explicit A, A, B call triplets, asserting identical
+// status, matched recording name, response body, and consumed/used mock sets
+// at every step.
+func TestHTTPStartHerdMiss_SeededFastEqualsFull(t *testing.T) {
+	wasVerify := integrations.ExactViewVerify.Swap(false)
+	t.Cleanup(func() {
+		integrations.ExactViewVerify.Store(wasVerify)
+		httpparser.SetURLRedaction(nil)
+	})
+
+	base := time.Date(2026, 12, 27, 6, 0, 0, 0, time.UTC)
+	t1Start := base.Add(10 * time.Minute)
+	t1End := t1Start.Add(2 * time.Minute)
+	t2Start := t1End.Add(5 * time.Minute)
+	t2End := t2Start.Add(2 * time.Minute)
+	windows := []models.TestWindow{
+		{TestCase: "test-1", Start: t1Start, End: t1End},
+		{TestCase: "test-2", Start: t2Start, End: t2End},
+	}
+
+	makeInitialMocks := func() ([]*models.Mock, []*models.Mock, []*models.Mock) {
+		mkWrite := func(name, rawURL, reqBody, respBody string, ts time.Time) *models.Mock {
+			m := makeStartHerdHTTPMock(name, http.MethodPost, rawURL, "herd.internal", reqBody, respBody, ts)
+			m.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+			m.TestModeInfo.Consume = models.ConsumeCursorSaturate
+			return m
+		}
+		mkPerTest := func(name, method, rawURL, reqBody, respBody string, ts time.Time) *models.Mock {
+			m := makeStartHerdHTTPMock(name, method, rawURL, "herd.internal", reqBody, respBody, ts)
+			if reqBody != "" {
+				m.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+			}
+			m.Spec.Metadata["lifetime"] = "per-test"
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			m.TestModeInfo.Consume = models.ConsumeCursorSaturate
+			return m
+		}
+
+		// Outside-of-test pool (app start + gap 1 + gap 2).
+		pool := []*models.Mock{
+			makeStartHerdHTTPMock("boot-cfg", http.MethodGet, "http://herd.internal/config", "herd.internal", "", `{"cfg":1}`, base.Add(1*time.Millisecond)),
+			makeStartHerdHTTPMock("boot-flags", http.MethodGet, "http://herd.internal/flags?env=prod", "herd.internal", "", `{"flags":"on"}`, base.Add(2*time.Millisecond)),
+			mkWrite("boot-reg-a1", "http://herd.internal/register", `{"worker":"A","seq":1}`, `{"reg":"A1"}`, base.Add(3*time.Millisecond)),
+			mkWrite("boot-reg-a2", "http://herd.internal/register", `{"worker":"A","seq":1}`, `{"reg":"A2"}`, base.Add(4*time.Millisecond)),
+			mkWrite("boot-reg-b1", "http://herd.internal/register", `{"worker":"B","seq":2}`, `{"reg":"B1"}`, base.Add(5*time.Millisecond)),
+			makeStartHerdHTTPMock("boot-uuid-1", http.MethodGet, "http://herd.internal/orders/11111111-1111-4111-8111-111111111111", "herd.internal", "", `{"order":1}`, base.Add(6*time.Millisecond)),
+			mkWrite("gap1-ev-a1", "http://herd.internal/events", `{"tenant":"tA","kind":"ping"}`, `{"ev":"A1"}`, t1End.Add(1*time.Second)),
+			mkWrite("gap1-ev-a2", "http://herd.internal/events", `{"tenant":"tA","kind":"ping"}`, `{"ev":"A2"}`, t1End.Add(2*time.Second)),
+			mkWrite("gap1-ev-b1", "http://herd.internal/events", `{"tenant":"tB","kind":"ping"}`, `{"ev":"B1"}`, t1End.Add(3*time.Second)),
+			makeStartHerdHTTPMock("gap2-status", http.MethodGet, "http://herd.internal/status", "herd.internal", "", `{"alive":true}`, t2End.Add(1*time.Second)),
+		}
+		t1Mocks := []*models.Mock{
+			mkPerTest("t1-get-1", http.MethodGet, "http://herd.internal/users/42", "", `{"id":42}`, t1Start.Add(1*time.Second)),
+			mkPerTest("t1-post-1", http.MethodPost, "http://herd.internal/users", `{"name":"alice"}`, `{"created":1}`, t1Start.Add(2*time.Second)),
+		}
+		t2Mocks := []*models.Mock{
+			mkPerTest("t2-get-1", http.MethodGet, "http://herd.internal/users/99", "", `{"id":99}`, t2Start.Add(1*time.Second)),
+			mkPerTest("t2-post-1", http.MethodPost, "http://herd.internal/orders", `{"item":"book"}`, `{"order_id":99}`, t2Start.Add(2*time.Second)),
+		}
+		return pool, t1Mocks, t2Mocks
+	}
+
+	poolS, t1S, t2S := makeInitialMocks()
+	poolF, t1F, t2F := makeInitialMocks()
+
+	mmShared := proxy.NewMockManager(nil, nil, zap.NewNop())
+	mmFull := proxy.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mmShared.Close)
+	t.Cleanup(mmFull.Close)
+	mmShared.SeedRecordedWindows(windows)
+	mmFull.SeedRecordedWindows(windows)
+
+	hShared := httpparser.New(zap.NewNop())
+	hFull := httpparser.New(zap.NewNop())
+	httpparser.SetStartHerdDisabledForTest(hFull, true)
+
+	poolNames := func(ms []*models.Mock) []string {
+		ns := make([]string, 0, len(ms))
+		for _, m := range ms {
+			ns = append(ns, m.Name)
+		}
+		return ns
+	}
+
+	stageGap := func(gapKey string, sPool, fPool []*models.Mock) {
+		mmShared.SetMocksWithWindow(nil, sPool, models.BaseTime, t2End.Add(time.Hour))
+		mmShared.ServeExactPool(gapKey, poolNames(sPool))
+		mmFull.SetMocksWithWindow(nil, fPool, models.BaseTime, t2End.Add(time.Hour))
+		mmFull.ServeExactPool(gapKey, poolNames(fPool))
+	}
+	stageTest := func(tc string, start, end time.Time, sFilt, fFilt []*models.Mock) {
+		mmShared.SetMocksWithWindow(sFilt, poolS, start, end)
+		mmShared.ServeExactTest(tc, sFilt)
+		mmFull.SetMocksWithWindow(fFilt, poolF, start, end)
+		mmFull.ServeExactTest(tc, fFilt)
+	}
+
+	type httpCall struct {
+		label   string
+		method  string
+		url     string
+		body    string
+		headers map[string]string
+	}
+
+	stepCount := 0
+	verifyStep := func(phase string, c httpCall) {
+		stepCount++
+		stS, mnS, bodyS := sendStartHerdHTTP(t, hShared, mmShared, c.method, c.url, "herd.internal:80", c.body, c.headers)
+		stF, mnF, bodyF := sendStartHerdHTTP(t, hFull, mmFull, c.method, c.url, "herd.internal:80", c.body, c.headers)
+		if stS != stF || mnS != mnF || bodyS != bodyF {
+			t.Fatalf("step %d (%s/%s %s %s): shared=(st=%d mn=%q body=%q) != full=(st=%d mn=%q body=%q)",
+				stepCount, phase, c.label, c.method, c.url, stS, mnS, bodyS, stF, mnF, bodyF)
+		}
+		cS, fS, uS := consumedAndPoolSnapshot(t, mmShared)
+		cF, fF, uF := consumedAndPoolSnapshot(t, mmFull)
+		if !reflect.DeepEqual(cS, cF) || !reflect.DeepEqual(fS, fF) || !reflect.DeepEqual(uS, uF) {
+			t.Fatalf("step %d (%s/%s) store state diverged:\n  consumed: shared=%v full=%v\n  filtered: shared=%v full=%v\n  unfiltered: shared=%v full=%v",
+				stepCount, phase, c.label, cS, cF, fS, fF, uS, uF)
+		}
+	}
+
+	rng := rand.New(rand.NewSource(20261227))
+	uuids := []string{
+		"11111111-1111-4111-8111-111111111111",
+		"22222222-2222-4222-8222-222222222222",
+		"33333333-3333-4333-8333-333333333333",
+	}
+
+	pStart := httpparser.HTTPStartHerdProbeCount()
+
+	// Phase 1: App Start (gap-0) - A,A,B triplet + random reads/writes/misses/UUIDs/changed bodies + late restage.
+	stageGap("gap-0", poolS, poolF)
+	verifyStep("start", httpCall{"aab-A1", http.MethodPost, "http://herd.internal/register", `{"worker":"A","seq":1}`, nil})
+	verifyStep("start", httpCall{"aab-A2", http.MethodPost, "http://herd.internal/register", `{"worker":"A","seq":1}`, nil})
+	verifyStep("start", httpCall{"aab-B1", http.MethodPost, "http://herd.internal/register", `{"worker":"B","seq":2}`, nil})
+
+	startPoolCalls := []httpCall{
+		{"rec-cfg", http.MethodGet, "http://herd.internal/config", "", nil},
+		{"rec-flags", http.MethodGet, "http://herd.internal/flags?env=prod", "", nil},
+		{"unrec-health", http.MethodGet, "http://herd.internal/unrec/health", "", nil},
+		{"unrec-metrics", http.MethodGet, "http://herd.internal/unrec/metrics", "", nil},
+		{"changed-body", http.MethodPost, "http://herd.internal/register", `{"worker":"C","seq":99}`, nil},
+		{"rec-uuid", http.MethodGet, "http://herd.internal/orders/" + uuids[0], "", nil},
+		{"new-uuid-1", http.MethodGet, "http://herd.internal/orders/" + uuids[1], "", nil},
+		{"new-uuid-2", http.MethodGet, "http://herd.internal/orders/" + uuids[2], "", nil},
+		{"late-target", http.MethodGet, "http://herd.internal/late/boot-ready", "", nil},
+		{"hdr-var", http.MethodGet, "http://herd.internal/unrec/health", "", map[string]string{"X-Req-Kind": "probe"}},
+	}
+	for i := 0; i < 35; i++ {
+		verifyStep("start-rand", startPoolCalls[rng.Intn(len(startPoolCalls))])
+	}
+	// Late batch restage adds /late/boot-ready during app start.
+	poolS = append(poolS, makeStartHerdHTTPMock("late-boot-ready", http.MethodGet, "http://herd.internal/late/boot-ready", "herd.internal", "", `{"ready":true}`, base.Add(30*time.Second)))
+	poolF = append(poolF, makeStartHerdHTTPMock("late-boot-ready", http.MethodGet, "http://herd.internal/late/boot-ready", "herd.internal", "", `{"ready":true}`, base.Add(30*time.Second)))
+	stageGap("gap-0", poolS, poolF)
+	verifyStep("start-late", httpCall{"late-hit", http.MethodGet, "http://herd.internal/late/boot-ready", "", nil})
+	verifyStep("start-late", httpCall{"unrec-after-restage", http.MethodGet, "http://herd.internal/unrec/health", "", nil})
+
+	// Phase 2: Open Test 1 (sharing MUST be inactive -> 0 probes).
+	stageTest("test-1", t1Start, t1End, t1S, t1F)
+	pBeforeT1 := httpparser.HTTPStartHerdProbeCount()
+	t1Calls := []httpCall{
+		{"t1-get", http.MethodGet, "http://herd.internal/users/42", "", nil},
+		{"t1-post", http.MethodPost, "http://herd.internal/users", `{"name":"alice"}`, nil},
+		{"t1-miss-1", http.MethodGet, "http://herd.internal/unrec/health", "", nil},
+		{"t1-miss-2", http.MethodGet, "http://herd.internal/unrec/health", "", nil},
+		{"t1-changed", http.MethodPost, "http://herd.internal/users", `{"name":"bob"}`, nil},
+	}
+	for _, c := range t1Calls {
+		verifyStep("test-1", c)
+	}
+	if got := httpparser.HTTPStartHerdProbeCount() - pBeforeT1; got != 0 {
+		t.Fatalf("open test-1 ran %d herd probes, want 0", got)
+	}
+
+	// Phase 3: Gap 1 (between test-1 and test-2) - A,A,B + random mix + late restage.
+	stageGap("gap-1", poolS, poolF)
+	verifyStep("gap-1", httpCall{"aab-A1", http.MethodPost, "http://herd.internal/events", `{"tenant":"tA","kind":"ping"}`, nil})
+	verifyStep("gap-1", httpCall{"aab-A2", http.MethodPost, "http://herd.internal/events", `{"tenant":"tA","kind":"ping"}`, nil})
+	verifyStep("gap-1", httpCall{"aab-B1", http.MethodPost, "http://herd.internal/events", `{"tenant":"tB","kind":"ping"}`, nil})
+
+	gap1Calls := []httpCall{
+		{"unrec-gap1", http.MethodGet, "http://herd.internal/unrec/gap1", "", nil},
+		{"unrec-health", http.MethodGet, "http://herd.internal/unrec/health", "", nil},
+		{"rec-cfg", http.MethodGet, "http://herd.internal/config", "", nil},
+		{"changed-ev", http.MethodPost, "http://herd.internal/events", `{"tenant":"tC","kind":"ping"}`, nil},
+		{"new-uuid", http.MethodGet, "http://herd.internal/orders/" + uuids[1], "", nil},
+		{"late-gap1", http.MethodGet, "http://herd.internal/late/gap1-ready", "", nil},
+	}
+	for i := 0; i < 30; i++ {
+		verifyStep("gap-1-rand", gap1Calls[rng.Intn(len(gap1Calls))])
+	}
+	poolS = append(poolS, makeStartHerdHTTPMock("late-gap1-ready", http.MethodGet, "http://herd.internal/late/gap1-ready", "herd.internal", "", `{"gap1":true}`, t1End.Add(30*time.Second)))
+	poolF = append(poolF, makeStartHerdHTTPMock("late-gap1-ready", http.MethodGet, "http://herd.internal/late/gap1-ready", "herd.internal", "", `{"gap1":true}`, t1End.Add(30*time.Second)))
+	stageGap("gap-1", poolS, poolF)
+	verifyStep("gap-1-late", httpCall{"late-gap1-hit", http.MethodGet, "http://herd.internal/late/gap1-ready", "", nil})
+
+	// Phase 4: Open Test 2 (0 probes).
+	stageTest("test-2", t2Start, t2End, t2S, t2F)
+	pBeforeT2 := httpparser.HTTPStartHerdProbeCount()
+	verifyStep("test-2", httpCall{"t2-get", http.MethodGet, "http://herd.internal/users/99", "", nil})
+	verifyStep("test-2", httpCall{"t2-post", http.MethodPost, "http://herd.internal/orders", `{"item":"book"}`, nil})
+	verifyStep("test-2", httpCall{"t2-miss", http.MethodGet, "http://herd.internal/unrec/gap1", "", nil})
+	if got := httpparser.HTTPStartHerdProbeCount() - pBeforeT2; got != 0 {
+		t.Fatalf("open test-2 ran %d herd probes, want 0", got)
+	}
+
+	// Phase 5: Gap 2 (after test-2) - random mix including repeated misses & changed bodies.
+	stageGap("gap-2", poolS, poolF)
+	gap2Calls := []httpCall{
+		{"rec-status", http.MethodGet, "http://herd.internal/status", "", nil},
+		{"unrec-gap2", http.MethodGet, "http://herd.internal/unrec/gap2", "", nil},
+		{"unrec-health", http.MethodGet, "http://herd.internal/unrec/health", "", nil},
+		{"changed-body", http.MethodPost, "http://herd.internal/orders", `{"item":"pen"}`, nil},
+		{"new-uuid-2", http.MethodGet, "http://herd.internal/orders/" + uuids[2], "", nil},
+	}
+	for i := 0; i < 25; i++ {
+		verifyStep("gap-2-rand", gap2Calls[rng.Intn(len(gap2Calls))])
+	}
+
+	totalProbes := httpparser.HTTPStartHerdProbeCount() - pStart
+	t.Logf("SEEDED_FAST_EQUALS_FULL steps=%d total_shared_probes=%d", stepCount, totalProbes)
+	if totalProbes == 0 {
+		t.Fatalf("expected shared start-herd probes to run during outside-of-test phases, got 0")
+	}
+	if totalProbes >= int64(stepCount) {
+		t.Fatalf("expected repeated cold misses to coalesce (probes %d < steps %d)", totalProbes, stepCount)
+	}
 }
