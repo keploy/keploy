@@ -2118,8 +2118,8 @@ func TestMySQL_TextProtocolClockUnitBoundary15_16_17_InsideAndBetweenTests(t *te
 // verifies that inside an open test, single-slot plain-integer queries on
 // columns the shared dynamicval judge classifies as UNCLEAR or clock-calendar
 // (code, pid, client_port, nonce, expires_in, day_of_year) are served for both
-// text COM_QUERY and prepared COM_STMT_EXECUTE (emitting one notice), while a
-// plain entity id mismatch (42 -> 43) stays refused.
+// text COM_QUERY and prepared COM_STMT_EXECUTE, while a plain entity id
+// mismatch (42 -> 43) stays refused.
 func TestMySQL_InTestPlainIntUnclearAndCalendarColumnsServedWhileIDRefused(t *testing.T) {
 	ctx := context.Background()
 	t.Setenv("KEPLOY_PROVEN", "1")
@@ -2199,6 +2199,127 @@ func TestMySQL_InTestPlainIntUnclearAndCalendarColumnsServedWhileIDRefused(t *te
 					if ok {
 						t.Fatalf("%s/%s: want refused, got ok=true rows=%d", proto, tc.name, okRowsOf(resp))
 					}
+				}
+			})
+		}
+	}
+}
+
+// TestMySQL_InTestSingleValueInsertRandomCodeColumnsServedWhileQtyRefused
+// verifies that inside an open test with fewer than 32 own recordings, a
+// single-value INSERT into a written column that satisfies dynamicval's
+// random-code rule (ticket_no, pin, id with 3 recordings in the set) is served
+// for both text COM_QUERY and prepared COM_STMT_EXECUTE, while a non-code
+// written column (qty) stays refused.
+func TestMySQL_InTestSingleValueInsertRandomCodeColumnsServedWhileQtyRefused(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("KEPLOY_PROVEN", "1")
+	base := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name      string
+		col       string
+		recVals   [3]int64
+		liveVal   int64
+		wantServe bool
+	}{
+		{name: "ticket_no", col: "ticket_no", recVals: [3]int64{48291733, 51928374, 62837419}, liveVal: 73310582, wantServe: true},
+		{name: "pin", col: "pin", recVals: [3]int64{482917, 519283, 628374}, liveVal: 733105, wantServe: true},
+		{name: "id", col: "id", recVals: [3]int64{48291733, 51928374, 62837419}, liveVal: 73310582, wantServe: true},
+		{name: "qty_refused", col: "qty", recVals: [3]int64{482917, 519283, 628374}, liveVal: 733105, wantServe: false},
+	}
+
+	for _, isText := range []bool{true, false} {
+		proto := "text"
+		if !isText {
+			proto = "prepared"
+		}
+		for _, tc := range cases {
+			t.Run(proto+"/"+tc.name, func(t *testing.T) {
+				prepSQL := fmt.Sprintf("INSERT INTO tickets (%s, created_at) VALUES (?, NOW())", tc.col)
+				mkMock := func(name string, val int64, ts time.Time) *models.Mock {
+					if isText {
+						q := fmt.Sprintf("INSERT INTO tickets (%s, created_at) VALUES (%d, NOW())", tc.col, val)
+						m := mkAutoLearnQueryMock(name, q, 1, ts)
+						m.Spec.Metadata["database"] = "shop"
+						m.TestModeInfo.Lifetime = models.LifetimePerTest
+						m.Spec.MySQLResponses[0].Message.(*mysql.OKPacket).LastInsertID = 88
+						return m
+					}
+					m := mkAutoLearnExecMockWithAuth(name, prepSQL, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeLongLong), Value: val},
+					}, 1, ts, "shop", "app")
+					m.TestModeInfo.Lifetime = models.LifetimePerTest
+					m.Spec.MySQLResponses[0].Message.(*mysql.OKPacket).LastInsertID = 88
+					return m
+				}
+
+				m1 := mkMock("t1-ins", tc.recVals[0], base.Add(1*time.Second))
+				m2 := mkMock("t2-ins", tc.recVals[1], base.Add(11*time.Second))
+				m3 := mkMock("t3-ins", tc.recVals[2], base.Add(21*time.Second))
+				all := []*models.Mock{m1, m2, m3}
+
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+					for _, mk := range all {
+						m := mk
+						if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
+							return nil
+						}
+					}
+					return nil
+				})
+				mm.SetRecordedOfKind(func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error {
+					if kind != models.MySQL {
+						return nil
+					}
+					for _, mk := range all {
+						m := mk
+						if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
+							return nil
+						}
+					}
+					return nil
+				})
+				own := []*models.Mock{m1}
+				mm.SetMocksWithWindow(own, nil, models.BaseTime, base.Add(time.Minute))
+				mm.SetMocksWithWindow(own, nil, base, base.Add(5*time.Second))
+				mm.SeedRecordedWindows([]models.TestWindow{
+					{TestCase: "T1", Start: base, End: base.Add(5 * time.Second)},
+					{TestCase: "T2", Start: base.Add(10 * time.Second), End: base.Add(15 * time.Second)},
+					{TestCase: "T3", Start: base.Add(20 * time.Second), End: base.Add(25 * time.Second)},
+				})
+				mm.ServeExactTest("T1", own)
+				ks := dynamicval.NewKnownSet()
+				ks.Freeze()
+				mm.SetInboundOrigin(ks, false)
+				if opts := integrations.DynamicValOptions(mm, m1.Spec.ReqTimestampMock); opts.IndexIncomplete {
+					t.Fatalf("%s/%s: test setup produced IndexIncomplete=true", proto, tc.name)
+				}
+
+				var req mysql.Request
+				var dc *wire.DecodeContext
+				if isText {
+					req, dc = mkAutoLearnQueryLive(fmt.Sprintf("INSERT INTO tickets (%s, created_at) VALUES (%d, NOW())", tc.col, tc.liveVal))
+					dc.Database = "shop"
+				} else {
+					req, dc = mkAutoLearnExecLiveWithAuth(1, prepSQL, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeLongLong), Value: tc.liveVal},
+					}, "shop", "app")
+				}
+
+				resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+				if err != nil {
+					t.Fatalf("%s/%s: unexpected err: %v", proto, tc.name, err)
+				}
+				if tc.wantServe {
+					if !ok || resp == nil {
+						t.Fatalf("%s/%s: want served, got ok=false miss=%s", proto, tc.name, miss)
+					}
+				} else if ok {
+					t.Fatalf("%s/%s: want refused, got ok=true", proto, tc.name)
 				}
 			})
 		}

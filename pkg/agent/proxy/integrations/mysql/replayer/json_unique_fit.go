@@ -2733,7 +2733,7 @@ func pickExcusedMySQLMockWithOpts(
 					if ls := extractQueryShape(sqlText); ls != nil && ls.ok && len(ls.literals) > 0 && (isOutsideView || len(ls.literals) == 1) {
 						fn := getFNames()
 						allPlainIntOnly := true
-						if !isOutsideView && (len(fn.litCols) == 0 || fn.litCols[0] == "") {
+						if !isOutsideView && (len(fn.litCols) == 0 || fn.litCols[0] == "" || (len(fn.litWriteCol) > 0 && fn.litWriteCol[0])) {
 							allPlainIntOnly = false
 						}
 						for _, m := range cands {
@@ -2806,7 +2806,7 @@ func pickExcusedMySQLMockWithOpts(
 					if len(lps) == 1 && liveNorm != "" {
 						fn := getFNames()
 						allPlainIntOnly := true
-						if !isOutsideView && (len(fn.paramCols) == 0 || fn.paramCols[0] == "") {
+						if !isOutsideView && (len(fn.paramCols) == 0 || fn.paramCols[0] == "" || (len(fn.paramWriteCol) > 0 && fn.paramWriteCol[0])) {
 							allPlainIntOnly = false
 						}
 						for _, m := range cands {
