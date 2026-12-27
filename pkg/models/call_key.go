@@ -308,6 +308,11 @@ func sqsCallKeyFromParts(headers map[string]string, rawURL, body string) string 
 	return "sqs|" + strings.ToLower(op) + "|" + queue
 }
 
+// IsSQSAction reports whether a is a known AWS SQS operation name.
+func IsSQSAction(a string) bool {
+	return isSQSAction(a)
+}
+
 func isSQSAction(a string) bool {
 	switch a {
 	case "SendMessage", "SendMessageBatch", "ReceiveMessage", "DeleteMessage",

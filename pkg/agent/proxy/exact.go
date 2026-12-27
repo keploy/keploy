@@ -1,9 +1,11 @@
 package proxy
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"net/url"
 	"slices"
 	"sort"
@@ -2170,10 +2172,99 @@ func (m *MockManager) consumeOutsideOptAtStart(mk *models.Mock, inTest bool, doo
 	return verdict, firstWindow
 }
 
+func isSQSRequestHost(rawHost string) bool {
+	h := strings.TrimSpace(rawHost)
+	if h == "" {
+		return false
+	}
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		h = host
+	} else {
+		h = strings.Trim(h, "[]")
+	}
+	h = strings.ToLower(strings.TrimSuffix(h, "."))
+	return h == "sqs" ||
+		strings.HasPrefix(h, "sqs.") ||
+		strings.HasPrefix(h, "sqs-") ||
+		strings.Contains(h, ".sqs.") ||
+		strings.HasPrefix(h, "elasticmq")
+}
+
+func hasSQSAccountQueuePath(rawPath string) bool {
+	p := strings.Trim(strings.TrimSpace(rawPath), "/")
+	if p == "" {
+		return false
+	}
+	seg, rest, ok := strings.Cut(p, "/")
+	if !ok || rest == "" {
+		return false
+	}
+	if strings.EqualFold(seg, "queue") {
+		return true
+	}
+	if len(seg) != 12 {
+		return false
+	}
+	for i := 0; i < 12; i++ {
+		if seg[i] < '0' || seg[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isSQSQueueURL(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return false
+	}
+	if u, err := url.Parse(raw); err == nil {
+		if isSQSRequestHost(u.Host) || hasSQSAccountQueuePath(u.Path) {
+			return true
+		}
+	}
+	return hasSQSAccountQueuePath(raw)
+}
+
+func isSQSRequestSignals(headers map[string]string, rawURL string, queryVals, bodyVals url.Values) bool {
+	for k, v := range headers {
+		switch {
+		case strings.EqualFold(strings.TrimSpace(k), "host"):
+			if isSQSRequestHost(v) {
+				return true
+			}
+		case strings.EqualFold(strings.TrimSpace(k), "authorization"):
+			if strings.Contains(v, "/sqs/aws4_request") {
+				return true
+			}
+		}
+	}
+	if rawURL != "" {
+		if u, err := url.Parse(strings.TrimSpace(rawURL)); err == nil {
+			if isSQSRequestHost(u.Host) || hasSQSAccountQueuePath(u.Path) {
+				return true
+			}
+		}
+	}
+	if queryVals != nil {
+		if q := queryVals.Get("QueueUrl"); isSQSQueueURL(q) {
+			return true
+		}
+	}
+	if bodyVals != nil {
+		if q := bodyVals.Get("QueueUrl"); isSQSQueueURL(q) {
+			return true
+		}
+	}
+	return false
+}
+
 // sqsAppStartOp extracts the AWS SQS action name from an HTTP/HTTP2/SQS mock
-// (supporting JSON X-Amz-Target, Query/XML Action= in body or URL, and
-// MockCallKey fallback when HTTP request fields are absent). Returns "" for
-// non-SQS mocks with zero heap allocations on the common non-SQS path.
+// only when models.IsSQSAction accepts the operation AND the request carries
+// SQS signals (X-Amz-Target: AmazonSQS.*, SQS host, SigV4 /sqs/aws4_request,
+// AWS 12-digit account queue path, SQS QueueUrl, or Kind("SQS")). Returns ""
+// for non-SQS AWS calls (SNS, SES, CloudWatch) and ordinary app forms with an
+// Action= field.
 func sqsAppStartOp(mk *models.Mock) string {
 	if mk == nil {
 		return ""
@@ -2201,23 +2292,36 @@ func sqsAppStartOp(mk *models.Mock) string {
 		if strings.EqualFold(strings.TrimSpace(k), "x-amz-target") {
 			val := strings.TrimSpace(v)
 			if strings.HasPrefix(val, "AmazonSQS.") {
-				return strings.TrimPrefix(val, "AmazonSQS.")
+				op := strings.TrimPrefix(val, "AmazonSQS.")
+				if models.IsSQSAction(op) {
+					return op
+				}
+				return ""
 			}
 		}
 	}
+	var bodyVals, queryVals url.Values
+	var candOp string
 	if strings.Contains(body, "Action=") {
 		if vals, err := url.ParseQuery(body); err == nil {
-			if a := strings.TrimSpace(vals.Get("Action")); a != "" {
-				return a
+			bodyVals = vals
+			if a := strings.TrimSpace(vals.Get("Action")); models.IsSQSAction(a) {
+				candOp = a
 			}
 		}
 	}
-	if idx := strings.IndexByte(rawURL, '?'); idx >= 0 && strings.Contains(rawURL[idx+1:], "Action=") {
-		if vals, err := url.ParseQuery(rawURL[idx+1:]); err == nil {
-			if a := strings.TrimSpace(vals.Get("Action")); a != "" {
-				return a
+	if candOp == "" {
+		if idx := strings.IndexByte(rawURL, '?'); idx >= 0 && strings.Contains(rawURL[idx+1:], "Action=") {
+			if vals, err := url.ParseQuery(rawURL[idx+1:]); err == nil {
+				queryVals = vals
+				if a := strings.TrimSpace(vals.Get("Action")); models.IsSQSAction(a) {
+					candOp = a
+				}
 			}
 		}
+	}
+	if candOp != "" && (mk.Kind == models.Kind("SQS") || isSQSRequestSignals(headers, rawURL, queryVals, bodyVals)) {
+		return candOp
 	}
 	if !hasHTTP {
 		if key := models.MockCallKey(mk); strings.HasPrefix(key, "sqs|") {
@@ -2230,37 +2334,90 @@ func sqsAppStartOp(mk *models.Mock) string {
 	return ""
 }
 
-// isAppStartNoDataAck reports whether mk's recorded answer carries no
-// application data (such as AWS SQS DeleteMessage, DeleteMessageBatch,
-// ChangeMessageVisibility, ChangeMessageVisibilityBatch, SendMessage, and
-// SendMessageBatch). Data-free answers are never hidden at app start and never
-// refused on extra repeats at app start.
-func isAppStartNoDataAck(mk *models.Mock) bool {
-	if mk == nil || models.IsMessageDelivery(mk) {
+func sqsResponseStatusAndBody(mk *models.Mock) (status int, body string, hasResp bool) {
+	if mk == nil {
+		return 0, "", false
+	}
+	if mk.Spec.HTTPResp != nil {
+		return mk.Spec.HTTPResp.StatusCode, mk.Spec.HTTPResp.Body, true
+	}
+	if mk.Spec.HTTP2Resp != nil {
+		return mk.Spec.HTTP2Resp.StatusCode, mk.Spec.HTTP2Resp.Body, true
+	}
+	return 0, "", false
+}
+
+// sqsBatchResponseHasFailed reports whether an SQS batch response carries any
+// Failed entry (JSON "Failed":[...] non-empty, XML <BatchResultErrorEntry>,
+// XML <Error>, or HTTP status >= 400).
+func sqsBatchResponseHasFailed(mk *models.Mock) bool {
+	status, body, hasResp := sqsResponseStatusAndBody(mk)
+	if !hasResp {
 		return false
 	}
-	if op := sqsAppStartOp(mk); op != "" {
-		switch strings.ToLower(op) {
-		case "deletemessage", "deletemessagebatch",
-			"changemessagevisibility", "changemessagevisibilitybatch",
-			"sendmessage", "sendmessagebatch":
+	if status >= 400 {
+		return true
+	}
+	if strings.Contains(body, "<BatchResultErrorEntry") || strings.Contains(body, "<Error>") {
+		return true
+	}
+	if strings.Contains(body, `"Failed"`) {
+		var parsed struct {
+			Failed []json.RawMessage `json:"Failed"`
+		}
+		if err := json.Unmarshal([]byte(body), &parsed); err != nil {
+			return true
+		}
+		if len(parsed.Failed) > 0 {
 			return true
 		}
 	}
 	return false
 }
 
-// isSQSAppStartRefusedWrite reports whether mk is a state-mutating AWS SQS
-// write whose answer is not a data-free ack/receipt (e.g. PurgeQueue,
-// SetQueueAttributes, DeleteQueue). Data-free SQS acks/receipts (SendMessage,
-// SendMessageBatch, DeleteMessage, DeleteMessageBatch,
-// ChangeMessageVisibility, ChangeMessageVisibilityBatch) stay answered at
-// start.
-func isSQSAppStartRefusedWrite(mk *models.Mock) bool {
-	if sqsAppStartOp(mk) == "" {
+// isAppStartNoDataAck reports whether mk's recorded answer carries no
+// application data (AWS SQS DeleteMessage, ChangeMessageVisibility, and
+// DeleteMessageBatch / ChangeMessageVisibilityBatch without Failed entries).
+// Data-free acks are never hidden at app start and never refused on extra
+// repeats. SendMessage / SendMessageBatch carry MessageId receipts so later
+// pauses stay hidden at app start while Pause 0 repeats its own receipt.
+func isAppStartNoDataAck(mk *models.Mock) bool {
+	if mk == nil || models.IsMessageDelivery(mk) {
 		return false
 	}
-	return !isAppStartNoDataAck(mk)
+	op := sqsAppStartOp(mk)
+	if op == "" {
+		return false
+	}
+	switch strings.ToLower(op) {
+	case "deletemessage", "changemessagevisibility":
+		status, body, hasResp := sqsResponseStatusAndBody(mk)
+		return !hasResp || (status < 400 && !strings.Contains(body, "<Error>"))
+	case "deletemessagebatch", "changemessagevisibilitybatch":
+		return !sqsBatchResponseHasFailed(mk)
+	default:
+		return false
+	}
+}
+
+// isSQSAppStartRefusedWrite reports whether mk is a state-mutating AWS SQS
+// write whose extra repeat is refused at app start (e.g. PurgeQueue,
+// SetQueueAttributes). SQS send receipts (SendMessage, SendMessageBatch) and
+// data-free acks (DeleteMessage, DeleteMessageBatch, ChangeMessageVisibility,
+// ChangeMessageVisibilityBatch) stay answered on extra Pause 0 repeats.
+func isSQSAppStartRefusedWrite(mk *models.Mock) bool {
+	op := sqsAppStartOp(mk)
+	if op == "" {
+		return false
+	}
+	switch strings.ToLower(op) {
+	case "sendmessage", "sendmessagebatch",
+		"deletemessage", "deletemessagebatch",
+		"changemessagevisibility", "changemessagevisibilitybatch":
+		return false
+	default:
+		return true
+	}
 }
 
 // isAppStartRefusedWrite reports whether mk is a known write on one of the
@@ -8683,21 +8840,27 @@ func isLaterPauseAtCutoffFast(mk *models.Mock, firstWindowStart time.Time, hasSe
 	if mk.TestModeInfo.Lifetime != models.LifetimePerTest || mk.IsProtocolPhase() {
 		return false
 	}
-	if isAppStartNoDataAck(mk) {
-		return false
-	}
 	if f := mk.Spec.Fault; f != nil && f.OpenAtStop {
 		return false
 	}
-	// Fast path before consulting hook registries or session-call rules:
-	// untimed mocks and mocks whose req+res timestamps both precede
-	// firstWindowStart can never be placed at or after firstWindowStart.
+	// Fast path before consulting HTTP headers/bodies or hook registries:
+	// untimed mocks and mocks placed before firstWindowStart can never be
+	// hidden as later-pause recordings.
 	reqT := mk.Spec.ReqTimestampMock
 	resT := mk.Spec.ResTimestampMock
 	if reqT.IsZero() && resT.IsZero() {
 		return false
 	}
 	if !reqT.IsZero() && reqT.Before(firstWindowStart) && (resT.IsZero() || resT.Before(firstWindowStart)) {
+		return false
+	}
+	if reqT.IsZero() || reqT.Before(firstWindowStart) || resT.IsZero() || resT.Before(firstWindowStart) {
+		at := models.PlaceOf(mk)
+		if at.IsZero() || at.Before(firstWindowStart) {
+			return false
+		}
+	}
+	if isAppStartNoDataAck(mk) {
 		return false
 	}
 	if hasSessionCalls && mk.ServedAsSessionCall() {
@@ -8709,14 +8872,7 @@ func isLaterPauseAtCutoffFast(mk *models.Mock, firstWindowStart time.Time, hasSe
 	if hasCarryOver && models.IsCarryOver(mk) {
 		return false
 	}
-	if !reqT.IsZero() && !reqT.Before(firstWindowStart) && !resT.IsZero() && !resT.Before(firstWindowStart) {
-		return true
-	}
-	at := models.PlaceOf(mk)
-	if at.IsZero() {
-		return false
-	}
-	return !at.Before(firstWindowStart)
+	return true
 }
 
 // isLaterPauseAtCutoff reports whether mk is a timed per-test data recording
