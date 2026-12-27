@@ -1520,13 +1520,15 @@ func (v *exactView) syncWorkerKeyIndex(db *TreeDb, ws *workerStore, wki *workerK
 		}
 		db.mu.RUnlock()
 	} else {
+		origSwapGen := curSwapGen
 		db.mu.RUnlock()
 		p := db.rlockPart(kindIndex, "")
 		curStructGen = db.structGen
 		curSwapGen = db.swapGen
 		cmp = db.rbt.Comparator
 		checkLive := db.hasDeletes
-		if !wkiReady || wkiStructGen != curStructGen || fullRebuild {
+		if !wkiReady || wkiStructGen != curStructGen || fullRebuild || curSwapGen != origSwapGen {
+			fullRebuild = true
 			startIdx = 0
 			swaps = nil
 			swapWorkerIdx = nil
@@ -1597,12 +1599,18 @@ func (v *exactView) syncWorkerKeyIndex(db *TreeDb, ws *workerStore, wki *workerK
 		wki.mu.Unlock()
 		return
 	}
+	if !fullRebuild && wki.ready {
+		if wki.structGen != curStructGen || wki.indexedLen != wkiLen || wki.swapSeq != wkiSwapSeq {
+			wki.mu.Unlock()
+			return
+		}
+	}
 	if !wki.ready || wki.structGen != curStructGen || fullRebuild {
 		if startIdx > 0 {
 			wki.mu.Unlock()
 			return
 		}
-		if wki.ready && wki.structGen == curStructGen && curSwapGen < wki.swapSeq {
+		if wki.ready && wki.structGen == curStructGen && (curSwapGen < wki.swapSeq || (curSwapGen == wki.swapSeq && wki.indexedLen >= workerN)) {
 			wki.mu.Unlock()
 			return
 		}
@@ -1616,6 +1624,7 @@ func (v *exactView) syncWorkerKeyIndex(db *TreeDb, ws *workerStore, wki *workerK
 		wki.liveMocks = nil
 	}
 	var touched map[string]struct{}
+	var swapTouched map[string]struct{}
 	if !fullRebuild && curSwapGen > wki.swapSeq {
 		if len(computedSwaps) > 0 {
 			wki.liveByKey = nil
@@ -1662,6 +1671,10 @@ func (v *exactView) syncWorkerKeyIndex(db *TreeDb, ws *workerStore, wki *workerK
 					touched = make(map[string]struct{}, len(cs.nextKeys))
 				}
 				touched[k] = struct{}{}
+				if swapTouched == nil {
+					swapTouched = make(map[string]struct{}, len(cs.nextKeys))
+				}
+				swapTouched[k] = struct{}{}
 			}
 		}
 		wki.swapSeq = curSwapGen
@@ -1687,7 +1700,7 @@ func (v *exactView) syncWorkerKeyIndex(db *TreeDb, ws *workerStore, wki *workerK
 			list := wki.byKey[k]
 			if len(list) > 1 {
 				startCheck := prevLen[k]
-				if startCheck < 1 {
+				if _, fromSwap := swapTouched[k]; fromSwap || startCheck < 1 {
 					startCheck = 1
 				}
 				strictlyAsc := true

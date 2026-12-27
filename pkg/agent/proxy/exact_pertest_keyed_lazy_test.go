@@ -514,3 +514,180 @@ func lazyMockNames(ms []*models.Mock) []string {
 	}
 	return out
 }
+
+// TestSyncWorkerKeyIndex_ConcurrentGrowthDoesNotDropSwap reproduces the
+// interleaving where two readers snapshot wki before worker growth, reader B
+// commits the pre-swap entry for a newly reached recording, the recording is
+// swapped in place, and reader A must NOT advance wki.swapSeq past the swap
+// while skipping its own fresher copy (nor hide the recording when deletes
+// exist on the tree).
+func TestSyncWorkerKeyIndex_ConcurrentGrowthDoesNotDropSwap(t *testing.T) {
+	prevVerify := exactViewVerify.Swap(false)
+	defer exactViewVerify.Store(prevVerify)
+
+	ix := &integrations.MockIndex{Keys: func(mk *models.Mock) []string {
+		if mk == nil || mk.Spec.HTTPReq == nil {
+			return nil
+		}
+		return []string{mk.Spec.HTTPReq.URL}
+	}}
+
+	base := time.Unix(1_700_000_000, 0).UTC()
+	mkAt := func(name string, ms int, url, body string) *models.Mock {
+		ts := base.Add(time.Duration(ms) * time.Millisecond)
+		m := httpCall(name, ts.Sub(time.Unix(0, 0)), url)
+		m.Spec.ReqTimestampMock = ts
+		m.Spec.HTTPResp = &models.HTTPResp{StatusCode: 200, Body: body}
+		m.TestModeInfo.Lifetime = models.LifetimeSession
+		return m
+	}
+
+	m0 := mkAt("w-0", 1, "/shared", "v0")
+	m1 := mkAt("w-1", 2, "/shared", "v1")
+	m2Old := mkAt("w-2", 3, "/shared", "v2-old")
+	mDel := mkAt("w-del", 4, "/del", "del")
+
+	mm := stagedManager(t, nil, []*models.Mock{m0, m1, m2Old, mDel})
+	mm.ServeExactPool("k", nil)
+	mm.ServeExactWorker([]string{"w-0"})
+	mm.ServeExactTest("T1", nil)
+
+	// Mark hasDeletes on the tree (real delete of an unrelated mock) so stale
+	// pointers would also be hidden by liveLocked.
+	if !mm.startupTree().delete(mDel.TestModeInfo) {
+		t.Fatal("failed to delete mDel")
+	}
+
+	// Prime wki at indexedLen=1 (only w-0).
+	var got []*models.Mock
+	if err := mm.RangePerTestMocksWithKey(ix, "/shared", func(mk *models.Mock) bool {
+		got = append(got, mk)
+		return true
+	}); err != nil {
+		t.Fatalf("prime lookup: %v", err)
+	}
+	if len(got) != 1 || got[0] != m0 {
+		t.Fatalf("prime got=%v, want [w-0]", lazyMockNames(got))
+	}
+
+	// Grow worker scope to include w-1 and w-2 (workerN=3) and open T2 so the
+	// active view reaches all 3 worker mocks.
+	mm.AddExactWorker([]string{"w-1", "w-2"}, nil, nil)
+	mm.ServeExactTest("T2", nil)
+	v := mm.exactView()
+	db := mm.startupTree()
+	ws := v.workerSrc.store
+	wki := ws.keyIndexFor(db, ix)
+
+	// Both reader A and reader B snapshot wki at indexedLen=1, swapSeq=0.
+	wki.mu.RLock()
+	snapReady, snapStructGen, snapSwapSeq, snapLen := wki.ready, wki.structGen, wki.swapSeq, wki.indexedLen
+	wki.mu.RUnlock()
+	if !snapReady || snapLen != 1 {
+		t.Fatalf("unexpected initial wki snapshot: ready=%v len=%d", snapReady, snapLen)
+	}
+
+	// Reader B syncs from snapshot before the swap, committing m2Old and
+	// advancing wki.indexedLen to 3 (swapSeq stays snapSwapSeq).
+	v.syncWorkerKeyIndex(db, ws, wki, ix, 3, snapReady, snapStructGen, snapSwapSeq, snapLen)
+
+	// Now swap m2Old -> m2New in place (as Mongo session mock update does).
+	m2New := mkAt("w-2", 3, "/shared", "v2-new")
+	m2New.TestModeInfo = m2Old.TestModeInfo
+	if !db.swapValue(m2Old.TestModeInfo, m2Old, m2New) {
+		t.Fatal("swapValue(m2Old -> m2New) failed")
+	}
+
+	// Reader A now runs syncWorkerKeyIndex with its stale snapshot (snapLen=1,
+	// snapSwapSeq=0). Because idx(w-2)=2 >= snapLen(1), Reader A drops the swap
+	// from swaps; when it locks wki.mu it sees wki.indexedLen=3 != snapLen=1
+	// and MUST NOT mark wki.swapSeq as applied while skipping m2New.
+	v.syncWorkerKeyIndex(db, ws, wki, ix, 3, snapReady, snapStructGen, snapSwapSeq, snapLen)
+
+	got = nil
+	if err := mm.RangePerTestMocksWithKey(ix, "/shared", func(mk *models.Mock) bool {
+		got = append(got, mk)
+		return true
+	}); err != nil {
+		t.Fatalf("post-race lookup: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("post-race len=%d (%v), want 3 including swapped w-2 (v2-new)", len(got), lazyMockNames(got))
+	}
+	if got[2] != m2New || got[2].Spec.HTTPResp.Body != "v2-new" {
+		t.Fatalf("post-race got[2] = %p (%q), want m2New %p (\"v2-new\"): swap was dropped", got[2], got[2].Spec.HTTPResp.Body, m2New)
+	}
+}
+
+// TestSyncWorkerKeyIndex_KeyChangingSwapAndGrowthSameSyncKeepsTreeOrder
+// reproduces the ordering bug where a swap moves an earlier recording onto a
+// looser key in the same sync that also appends newer recordings to that same
+// key; the resulting keyed list must remain strictly in tree order.
+func TestSyncWorkerKeyIndex_KeyChangingSwapAndGrowthSameSyncKeepsTreeOrder(t *testing.T) {
+	prevVerify := exactViewVerify.Swap(false)
+	defer exactViewVerify.Store(prevVerify)
+
+	ix := &integrations.MockIndex{Keys: func(mk *models.Mock) []string {
+		if mk == nil || mk.Spec.HTTPReq == nil {
+			return nil
+		}
+		return []string{mk.Spec.HTTPReq.URL}
+	}}
+
+	base := time.Unix(1_700_000_000, 0).UTC()
+	mkAt := func(name string, ms int, url string) *models.Mock {
+		ts := base.Add(time.Duration(ms) * time.Millisecond)
+		m := httpCall(name, ts.Sub(time.Unix(0, 0)), url)
+		m.Spec.ReqTimestampMock = ts
+		m.TestModeInfo.Lifetime = models.LifetimeSession
+		return m
+	}
+
+	// m0 has the earliest timestamp (t=1ms) and initially lives under /strict.
+	// m1 (t=2ms) and m2 (t=3ms) live under /loose. m3 (t=4ms) also lives under
+	// /loose and will be reached by growth in the same sync as m0's key swap.
+	m0Old := mkAt("w-0", 1, "/strict")
+	m1 := mkAt("w-1", 2, "/loose")
+	m2 := mkAt("w-2", 3, "/loose")
+	m3 := mkAt("w-3", 4, "/loose")
+
+	mm := stagedManager(t, nil, []*models.Mock{m0Old, m1, m2, m3})
+	mm.ServeExactPool("k", nil)
+	mm.ServeExactWorker([]string{"w-0", "w-1", "w-2"})
+	mm.ServeExactTest("T1", nil)
+
+	// Prime wki at indexedLen=3: /loose has [w-1, w-2], /strict has [w-0].
+	var got []*models.Mock
+	if err := mm.RangePerTestMocksWithKey(ix, "/loose", func(mk *models.Mock) bool {
+		got = append(got, mk)
+		return true
+	}); err != nil {
+		t.Fatalf("prime lookup: %v", err)
+	}
+	if !slices.Equal(lazyMockNames(got), []string{"w-1", "w-2"}) {
+		t.Fatalf("prime /loose got=%v, want [w-1 w-2]", lazyMockNames(got))
+	}
+
+	// Before the next keyed read: (1) swap m0 from /strict -> /loose (learning
+	// looser key while keeping earliest tree key t=1ms), AND (2) grow worker
+	// scope to include m3 (t=4ms, /loose) in the same sync.
+	m0New := mkAt("w-0", 1, "/loose")
+	m0New.TestModeInfo = m0Old.TestModeInfo
+	if !mm.startupTree().swapValue(m0Old.TestModeInfo, m0Old, m0New) {
+		t.Fatal("swapValue(m0Old -> m0New) failed")
+	}
+	mm.AddExactWorker([]string{"w-3"}, nil, nil)
+	mm.ServeExactTest("T2", nil)
+
+	got = nil
+	if err := mm.RangePerTestMocksWithKey(ix, "/loose", func(mk *models.Mock) bool {
+		got = append(got, mk)
+		return true
+	}); err != nil {
+		t.Fatalf("post-swap+growth lookup: %v", err)
+	}
+	want := []string{"w-0", "w-1", "w-2", "w-3"}
+	if !slices.Equal(lazyMockNames(got), want) {
+		t.Fatalf("post-swap+growth /loose order = %v, want %v (tree order)", lazyMockNames(got), want)
+	}
+}
