@@ -192,9 +192,12 @@ type OffHeapEntryMeta struct {
 	Name            string
 	Kind            models.Kind
 	ReqTsNano       int64
+	ResTsNano       int64
 	PlaceTsNano     int64
 	PreSetSortOrder int64
 	OrigLifetime    models.Lifetime
+	Pinned          bool
+	ProtocolPhase   bool
 	de              diskEntry
 }
 
@@ -3297,9 +3300,12 @@ func (d *DiskMocks) LookupEntryMetaAt(globalIdx int) (OffHeapEntryMeta, bool, er
 		Name:            name,
 		Kind:            kind,
 		ReqTsNano:       ce.reqTsNano,
+		ResTsNano:       ce.resTsNano,
 		PlaceTsNano:     ce.placeTsNano,
 		PreSetSortOrder: d.compact.preSetSortOrders[de.off],
 		OrigLifetime:    ce.origLifetime(),
+		Pinned:          ce.flags&compactFlagPinned != 0,
+		ProtocolPhase:   ce.flags&compactFlagProtocolPhase != 0,
 		de:              de,
 	}, true, nil
 }
@@ -3324,6 +3330,7 @@ func (d *DiskMocks) LookupEntryMetaByName(name string) (OffHeapEntryMeta, bool, 
 			GlobalIdx: -1,
 			Name:      name,
 			ReqTsNano: e.reqTsNano,
+			ResTsNano: e.resTsNano,
 			de:        e,
 		}, true, nil
 	}
@@ -3345,8 +3352,12 @@ func (d *DiskMocks) LookupEntryMetaByName(name string) (OffHeapEntryMeta, bool, 
 		Name:            name,
 		Kind:            kind,
 		ReqTsNano:       ce.reqTsNano,
+		ResTsNano:       ce.resTsNano,
+		PlaceTsNano:     ce.placeTsNano,
 		PreSetSortOrder: d.compact.preSetSortOrders[de.off],
 		OrigLifetime:    ce.origLifetime(),
+		Pinned:          ce.flags&compactFlagPinned != 0,
+		ProtocolPhase:   ce.flags&compactFlagProtocolPhase != 0,
 		de:              de,
 	}, true, nil
 }

@@ -1962,6 +1962,27 @@ func (h *heldScope) FilterWindowChunk(chunk []*models.Mock) []*models.Mock {
 	return h.filterWindowChunkIn(h.readView(), out)
 }
 
+// EnsureWindowCohort implements integrations.WindowBackstop against h.readView
+// so calls marked in a pause view or pre-send phase admit their outside-pool
+// cohort even when an open test's raw view hides pool entries.
+func (h *heldScope) EnsureWindowCohort(kind models.Kind, keys ...string) error {
+	return h.ensureWindowCohortIn(h.readView(), kind, keys...)
+}
+
+// HasDeferredGiantCohort implements integrations.WindowBackstop against
+// h.readView so giant-cohort detection matches the view the call reads.
+func (h *heldScope) HasDeferredGiantCohort(kind models.Kind, keys ...string) bool {
+	return h.hasDeferredGiantCohortIn(h.readView(), kind, keys...)
+}
+
+// StreamWindowOffHeapCohort implements integrations.WindowBackstop against
+// h.readView so giant-cohort streaming matches the view the call reads.
+func (h *heldScope) StreamWindowOffHeapCohort(kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
+	return h.streamWindowOffHeapCohortIn(h.readView(), kind, keys, chunkSize, visit)
+}
+
+var _ integrations.WindowBackstop = (*heldScope)(nil)
+
 func (h *heldScope) GetSessionMocks() ([]*models.Mock, error) {
 	return h.held(h.getSessionMocksIn(h.readView()))
 }

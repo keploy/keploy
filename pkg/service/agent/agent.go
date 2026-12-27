@@ -3053,10 +3053,10 @@ func (a *Agent) OpenTestCase(ctx context.Context, params models.MockFilterParams
 // whatever params' own load reads (mocksForParams). With open, the staging
 // opens a test, whose variables begin with it (OpenTestCase).
 func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, alsoLoad []string, open *opening) (retErr error) {
-	return a.stageMocksWithMode(ctx, params, alsoLoad, open, false, nil)
+	return a.stageMocksWithMode(ctx, params, alsoLoad, open, false, nil, nil)
 }
 
-func (a *Agent) stageMocksWithMode(ctx context.Context, params models.MockFilterParams, alsoLoad []string, open *opening, exactUnfilteredSubset bool, exactPinnedNames []string) (retErr error) {
+func (a *Agent) stageMocksWithMode(ctx context.Context, params models.MockFilterParams, alsoLoad []string, open *opening, exactUnfilteredSubset bool, exactPinnedNames []string, exactOptionalBg map[string]struct{}) (retErr error) {
 	stageStart := time.Now()
 	var activeStorage *ClientMockStorage
 	if v, ok := a.clientMocks.Load(uint64(0)); ok {
@@ -3093,7 +3093,7 @@ func (a *Agent) stageMocksWithMode(ctx context.Context, params models.MockFilter
 	allowRetainStartup := windowed && canRetainStartupProxy && perTestLoadMode(params) == loadModeStrictWindow &&
 		!params.AfterTime.Equal(models.BaseTime) && !params.AfterTime.IsZero() && !params.BeforeTime.IsZero()
 
-	filteredMocks, unfilteredMocks, plan, err := a.mocksForParamsWithRetainAndMode(ctx, params, allowRetainUnf, allowRetainMappingUnf, allowRetainStartup, exactUnfilteredSubset, exactPinnedNames, alsoLoad...)
+	filteredMocks, unfilteredMocks, plan, err := a.mocksForParamsWithRetainAndMode(ctx, params, allowRetainUnf, allowRetainMappingUnf, allowRetainStartup, exactUnfilteredSubset, exactPinnedNames, exactOptionalBg, alsoLoad...)
 	if err != nil {
 		return err
 	}
@@ -3201,7 +3201,7 @@ func (a *Agent) stageMocksWithMode(ctx context.Context, params models.MockFilter
 				activeStorage.metrics.recordFallbackInvalidated()
 			}
 			a.invalidateStagedUnfiltered()
-			filteredMocks, unfilteredMocks, plan, err = a.mocksForParamsWithRetainAndMode(ctx, params, false, false, false, exactUnfilteredSubset, exactPinnedNames, alsoLoad...)
+			filteredMocks, unfilteredMocks, plan, err = a.mocksForParamsWithRetainAndMode(ctx, params, false, false, false, exactUnfilteredSubset, exactPinnedNames, exactOptionalBg, alsoLoad...)
 			if err != nil {
 				return err
 			}
@@ -3232,7 +3232,7 @@ func (a *Agent) stageMocksWithMode(ctx context.Context, params models.MockFilter
 				activeStorage.metrics.recordFallbackInvalidated()
 			}
 			a.invalidateStagedUnfiltered()
-			filteredMocks, unfilteredMocks, plan, err = a.mocksForParamsWithRetainAndMode(ctx, params, false, false, false, exactUnfilteredSubset, exactPinnedNames, alsoLoad...)
+			filteredMocks, unfilteredMocks, plan, err = a.mocksForParamsWithRetainAndMode(ctx, params, false, false, false, exactUnfilteredSubset, exactPinnedNames, exactOptionalBg, alsoLoad...)
 			if err != nil {
 				return err
 			}
@@ -3265,7 +3265,7 @@ func (a *Agent) stageMocksWithMode(ctx context.Context, params models.MockFilter
 				activeStorage.metrics.recordFallbackInvalidated()
 			}
 			a.invalidateStagedUnfiltered()
-			filteredMocks, unfilteredMocks, plan, err = a.mocksForParamsWithRetainAndMode(ctx, params, false, false, false, exactUnfilteredSubset, exactPinnedNames, alsoLoad...)
+			filteredMocks, unfilteredMocks, plan, err = a.mocksForParamsWithRetainAndMode(ctx, params, false, false, false, exactUnfilteredSubset, exactPinnedNames, exactOptionalBg, alsoLoad...)
 			if err != nil {
 				return err
 			}
@@ -3352,10 +3352,10 @@ func (a *Agent) mocksForParams(ctx context.Context, params models.MockFilterPara
 }
 
 func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.MockFilterParams, allowRetainUnf, allowRetainMappingUnf, allowRetainStartup bool, alsoLoad ...string) ([]*models.Mock, []*models.Mock, stageRetainPlan, error) {
-	return a.mocksForParamsWithRetainAndMode(ctx, params, allowRetainUnf, allowRetainMappingUnf, allowRetainStartup, false, nil, alsoLoad...)
+	return a.mocksForParamsWithRetainAndMode(ctx, params, allowRetainUnf, allowRetainMappingUnf, allowRetainStartup, false, nil, nil, alsoLoad...)
 }
 
-func (a *Agent) mocksForParamsWithRetainAndMode(ctx context.Context, params models.MockFilterParams, allowRetainUnf, allowRetainMappingUnf, allowRetainStartup, exactUnfilteredSubset bool, exactPinnedNames []string, alsoLoad ...string) ([]*models.Mock, []*models.Mock, stageRetainPlan, error) {
+func (a *Agent) mocksForParamsWithRetainAndMode(ctx context.Context, params models.MockFilterParams, allowRetainUnf, allowRetainMappingUnf, allowRetainStartup, exactUnfilteredSubset bool, exactPinnedNames []string, exactOptionalBg map[string]struct{}, alsoLoad ...string) ([]*models.Mock, []*models.Mock, stageRetainPlan, error) {
 	// Seed the startup-init cutoff from the set's earliest RECORDED test before
 	// anything else touches the window. Without it the cutoff follows whichever
 	// test fires FIRST, so a --test-sets selection, an ignored test or the
@@ -3467,7 +3467,14 @@ func (a *Agent) mocksForParamsWithRetainAndMode(ctx context.Context, params mode
 	// (ExactStaging) whatever windows its table sent, hands the proxy the
 	// set's background recordings, read from every mock held for the set,
 	// served or not: a set that names none clears the previous set's.
-	if params.ExactStaging || !params.FirstRecordedTestStart.IsZero() || len(params.RecordedWindows) > 0 {
+	// Install declared sessionCalls before retention/window decisions; defer
+	// seedBackgroundRecordings until after useExactPoolWindow settles below so
+	// optional key-paged gap mocks are omitted from MockManager.background only
+	// when ExactPoolWindow is active (never for in-memory sets or non-key-paged
+	// kinds, and never mutating params.BackgroundMocks used by
+	// SetExplicitWorkerStartupMocks).
+	seedBg := params.ExactStaging || !params.FirstRecordedTestStart.IsZero() || len(params.RecordedWindows) > 0
+	if seedBg {
 		// The session calls the client declares, before the set's
 		// recordings are marked: an agent container reads no keploy.yaml
 		// (models.DeclaredSessionCalls). A call that carries none leaves
@@ -3476,7 +3483,6 @@ func (a *Agent) mocksForParamsWithRetainAndMode(ctx context.Context, params mode
 		if params.SessionCalls != nil {
 			a.invalidateStagedUnfiltered()
 		}
-		a.seedBackgroundRecordings(params, [][]*models.Mock{residentFiltered, residentUnfiltered}, disk, unfDisk)
 	}
 
 	// On WindowedProxy the agent filter runs non-strict (SetMocksWithWindow does
@@ -3599,6 +3605,22 @@ func (a *Agent) mocksForParamsWithRetainAndMode(ctx context.Context, params mode
 	if err != nil {
 		utils.LogError(a.logger, err, "failed to load this test's per-test mocks from the agent's on-disk store; the temp file may be unreadable or the pool was superseded mid-test")
 		return nil, nil, stageRetainPlan{}, err
+	}
+	if seedBg {
+		bgParams := params
+		if useExactPoolWindow && len(params.BackgroundMocks) > unfilteredResidentLimit && len(exactOptionalBg) > 0 {
+			bgParams.BackgroundMocks = filterBackgroundNamesForExactPoolWindow(
+				params.BackgroundMocks,
+				exactOptionalBg,
+				params.StartupMocks,
+				unfilteredResidentLimit,
+				disk,
+				unfDisk,
+				residentFiltered,
+				residentUnfiltered,
+			)
+		}
+		a.seedBackgroundRecordings(bgParams, [][]*models.Mock{residentFiltered, residentUnfiltered}, disk, unfDisk)
 	}
 	carryOver, err := a.loadCarryOverLookahead(disk, params)
 	if err != nil {

@@ -1513,6 +1513,29 @@ func BackgroundRecordingsAt(db MockMemDb, call CallRound, kind models.Kind) []mo
 	return BackgroundRecordingsOf(db, kind)
 }
 
+// RoundKeyedBackgroundReader is an optional MockMemDb capability that streams
+// off-heap background recordings of kind matching window/request keys (or all
+// off-heap background recordings of kind when keys is empty) in bounded chunks
+// for the set call was marked in when ExactPoolWindow omits large optional
+// key-paged gap pools from the in-memory background slice.
+type RoundKeyedBackgroundReader interface {
+	StreamBackgroundRecordingsForKeysIn(ctx context.Context, call CallRound, kind models.Kind, keys []string, chunkSize int, visit func([]models.BackgroundRecording) bool)
+}
+
+// StreamBackgroundRecordingsForKeysAt streams off-heap background recordings
+// of kind matching keys (or all off-heap background recordings of kind when
+// keys is empty) in bounded chunks for the set call was marked in. Stops when
+// ctx is cancelled or visit returns false. Does nothing when db does not
+// implement RoundKeyedBackgroundReader or has no active off-heap pool window.
+func StreamBackgroundRecordingsForKeysAt(ctx context.Context, db MockMemDb, call CallRound, kind models.Kind, keys []string, chunkSize int, visit func([]models.BackgroundRecording) bool) {
+	if visit == nil || (ctx != nil && ctx.Err() != nil) {
+		return
+	}
+	if r, ok := db.(RoundKeyedBackgroundReader); ok {
+		r.StreamBackgroundRecordingsForKeysIn(ctx, call, kind, keys, chunkSize, visit)
+	}
+}
+
 // BoundValues is what a set's test variables had bound, as a background
 // miss reads them (Mongo's markBackground): the bindings the variable scope
 // the call was marked in made itself (variables.Table.OwnIn, of the mark's

@@ -427,7 +427,7 @@ func (a *Agent) stageForExactServing(ctx context.Context) (bool, error) {
 	a.clearConcurrentMocks()
 	a.clearLastOwnedMocks()
 	pinnedNames := exactStagePinnedNames(nil, params.WorkerRuleMocks, nonPoolBackgroundNames(params.BackgroundMocks, names), params.StartupMocks)
-	if err := a.stageMocksWithMode(ctx, params, names, nil, true, pinnedNames); err != nil {
+	if err := a.stageMocksWithMode(ctx, params, names, nil, true, pinnedNames, nil); err != nil {
 		return false, fmt.Errorf("stage the recording's mocks: %w", err)
 	}
 	if err := a.readUnstagedFromDisk(); err != nil {
@@ -851,20 +851,14 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 		a.clearLastOwnedMocks()
 		workerNames := entryNames(ex.Worker)
 		nonOptBg := nonOptionalBackgroundNames(params.BackgroundMocks, ex.Worker)
-		if len(params.BackgroundMocks) > unfilteredResidentLimit && len(nonOptBg) < len(params.BackgroundMocks) {
-			// Preserve all required background names plus StartupMocks (capped
-			// at unfilteredResidentLimit) so startup: recordings remain visible
-			// to background_mark.go without decoding tens of thousands of
-			// promoted gap mocks into MockManager.background.
-			staging.BackgroundMocks = capOptionalBackgroundNames(params.BackgroundMocks, nonOptBg, params.StartupMocks, unfilteredResidentLimit)
-		}
+		optBg := optionalWorkerNameSet(ex.Worker)
 		pinnedNames := exactStagePinnedNames(
 			requiredWorkerNames(ex.Worker),
 			params.WorkerRuleMocks,
 			nonLazyPoolBackgroundNames(nonOptBg, ex.Worker, ex.Pool),
 			params.StartupMocks,
 		)
-		if err := a.stageMocksWithMode(ctx, staging, append(append([]string(nil), ex.Pool...), workerNames...), nil, true, pinnedNames); err != nil {
+		if err := a.stageMocksWithMode(ctx, staging, append(append([]string(nil), ex.Pool...), workerNames...), nil, true, pinnedNames, optBg); err != nil {
 			return fmt.Errorf("stage the test set's mocks: %w", err)
 		}
 		// A test's own are staged only as it opens: what reads them before
@@ -1304,15 +1298,79 @@ func nonOptionalBackgroundNames(bg []string, worker []models.MockEntry) []string
 	return out
 }
 
-// capOptionalBackgroundNames keeps all required background names (nonOptBg)
-// and all StartupMocks (capped at limit total) so startup/boot recordings stay
-// tracked in MockManager.background without decoding giant optional gap pools.
-func capOptionalBackgroundNames(allBg, nonOptBg, startup []string, limit int) []string {
-	if limit <= 0 || len(allBg) <= limit {
+// optionalWorkerNameSet returns the set of optional promoted gap worker mock
+// names in worker, or nil when none are marked Optional.
+func optionalWorkerNameSet(worker []models.MockEntry) map[string]struct{} {
+	var optional map[string]struct{}
+	for _, e := range worker {
+		if e.Name != "" && e.Optional {
+			if optional == nil {
+				optional = make(map[string]struct{}, len(worker))
+			}
+			optional[e.Name] = struct{}{}
+		}
+	}
+	return optional
+}
+
+// filterBackgroundNamesForExactPoolWindow narrows BackgroundMocks seeded into
+// MockManager.background when ExactPoolWindow is active. Every required
+// background name (!optionalBg) and every optional background mock whose kind
+// is not ExactPoolKeyPagedKind (for example HTTP/2, MongoDB, gRPC, Redis, or
+// Generic) stays intact, while optional key-paged gap mocks (such as HTTP/1.1)
+// are omitted from the in-memory background slice (except StartupMocks up to
+// limit) and classified on demand via ExactPoolWindow's keyed disk index.
+func filterBackgroundNamesForExactPoolWindow(
+	allBg []string,
+	optionalBg map[string]struct{},
+	startup []string,
+	limit int,
+	disk, unfDisk *proxyPkg.DiskMocks,
+	residentFiltered, residentUnfiltered []*models.Mock,
+) []string {
+	if limit <= 0 || len(allBg) <= limit || len(optionalBg) == 0 {
 		return allBg
 	}
-	seen := make(map[string]struct{}, len(nonOptBg)+len(startup))
-	out := make([]string, 0, len(nonOptBg)+len(startup))
+	var resKind map[string]models.Kind
+	if len(residentFiltered) > 0 || len(residentUnfiltered) > 0 {
+		resKind = make(map[string]models.Kind, len(residentFiltered)+len(residentUnfiltered))
+		for _, list := range [][]*models.Mock{residentFiltered, residentUnfiltered} {
+			for _, mk := range list {
+				if mk != nil && mk.Name != "" && mk.Kind != "" {
+					if _, exists := resKind[mk.Name]; !exists {
+						resKind[mk.Name] = mk.Kind
+					}
+				}
+			}
+		}
+	}
+	lookupKindAndPinned := func(name string) (models.Kind, bool) {
+		if disk != nil {
+			if meta, ok, err := disk.LookupEntryMetaByName(name); err == nil && ok && meta.Kind != "" {
+				pinned := meta.Pinned || (proxyPkg.ExactPoolWindowKeyKind(meta.Kind) && !disk.HasWindowKeyIndex())
+				return meta.Kind, pinned
+			}
+		}
+		if unfDisk != nil {
+			if meta, ok, err := unfDisk.LookupEntryMetaByName(name); err == nil && ok && meta.Kind != "" {
+				pinned := meta.Pinned || (proxyPkg.ExactPoolWindowKeyKind(meta.Kind) && !unfDisk.HasWindowKeyIndex())
+				return meta.Kind, pinned
+			}
+		}
+		if resKind != nil {
+			if k, ok := resKind[name]; ok {
+				return k, true
+			}
+		}
+		return "", true
+	}
+
+	initCap := len(allBg)
+	if initCap > limit {
+		initCap = limit
+	}
+	seen := make(map[string]struct{}, initCap)
+	out := make([]string, 0, initCap)
 	add := func(name string) {
 		if name == "" {
 			return
@@ -1323,8 +1381,18 @@ func capOptionalBackgroundNames(allBg, nonOptBg, startup []string, limit int) []
 		seen[name] = struct{}{}
 		out = append(out, name)
 	}
-	for _, n := range nonOptBg {
-		add(n)
+	for _, n := range allBg {
+		if n == "" {
+			continue
+		}
+		if _, opt := optionalBg[n]; !opt {
+			add(n)
+			continue
+		}
+		k, pinned := lookupKindAndPinned(n)
+		if k == "" || !proxyPkg.ExactPoolKeyPagedKind(k) || pinned {
+			add(n)
+		}
 	}
 	for _, n := range startup {
 		if len(out) >= limit {

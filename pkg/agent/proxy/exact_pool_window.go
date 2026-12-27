@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"strings"
@@ -61,6 +62,8 @@ type ExactPoolWindow struct {
 
 	inFlight              atomic.Int64
 	published             atomic.Bool
+	publishGen            atomic.Uint64
+	hasPendingReset       atomic.Bool
 	residentBytesAtom     atomic.Int64
 	evictionDeferredCount atomic.Int64
 
@@ -68,15 +71,18 @@ type ExactPoolWindow struct {
 	evictCount     atomic.Int64
 	keyLookupCount atomic.Int64
 
-	mu             sync.Mutex
-	pinnedKinds    map[models.Kind]bool
-	resident       map[uint32]poolWindowRec
-	residentByName map[string]uint32
-	residentByKind map[models.Kind]int
-	residentBytes  int64
-	admitOrder     []uint32
-	completeKeys   map[string]struct{}
-	giantKeys      map[string]struct{}
+	mu                                sync.Mutex
+	beforeResetAdmittedBumpLockedHook func() // test-only hook invoked under w.mu before publishGen bump in ResetAdmitted
+	pendingReset                      bool
+	pendingResetMgr                   *MockManager
+	pinnedKinds                       map[models.Kind]bool
+	resident                          map[uint32]poolWindowRec
+	residentByName                    map[string]uint32
+	residentByKind                    map[models.Kind]int
+	residentBytes                     int64
+	admitOrder                        []uint32
+	completeKeys                      map[string]struct{}
+	giantKeys                         map[string]struct{}
 }
 
 // ExactPoolWindowKeyKind reports whether kind uses WindowKeyExtractor
@@ -146,14 +152,33 @@ func NewExactPoolWindow(store *DiskMocks, budgetBytes int64, poolNames []string,
 }
 
 // BeginCall acquires the in-flight eviction guard and returns a one-shot
-// release func.
+// release func. When the last in-flight call finishes and a ResetAdmitted
+// call was deferred while calls were in flight, the release drains it.
 func (w *ExactPoolWindow) BeginCall() func() {
 	w.inFlight.Add(1)
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			w.inFlight.Add(-1)
+			if w.inFlight.Add(-1) == 0 && w.hasPendingReset.Load() {
+				w.drainPendingReset()
+			}
 		})
+	}
+}
+
+func (w *ExactPoolWindow) drainPendingReset() {
+	w.mu.Lock()
+	if !w.pendingReset || w.inFlight.Load() > 0 {
+		w.mu.Unlock()
+		return
+	}
+	mgr := w.pendingResetMgr
+	w.pendingReset = false
+	w.pendingResetMgr = nil
+	w.hasPendingReset.Store(false)
+	w.mu.Unlock()
+	if mgr != nil {
+		w.ResetAdmitted(mgr)
 	}
 }
 
@@ -322,23 +347,33 @@ func (w *ExactPoolWindow) isActiveFor(m *MockManager) bool {
 }
 
 // EnsureCohort admits every off-heap outside-pool mock of kind indexed under
-// keys (up to giantCohortThreshold per key) into MockManager.startup. Cohorts
-// larger than giantCohortThreshold are marked in giantKeys for transient
-// streaming via StreamOffHeapCohort.
+// keys (up to giantCohortThreshold per key) into MockManager.startup using
+// m.activeReadView(). Cohorts larger than giantCohortThreshold are marked in
+// giantKeys for transient streaming via StreamOffHeapCohort.
 func (w *ExactPoolWindow) EnsureCohort(m *MockManager, kind models.Kind, keys ...string) error {
+	if m == nil {
+		return nil
+	}
+	return w.EnsureCohortIn(m, m.activeReadView(), kind, keys...)
+}
+
+// EnsureCohortIn admits every off-heap outside-pool mock of kind indexed under
+// keys visible in v (the call's read view, such as heldScope.readView() or
+// MockManager.activeReadView()) into MockManager.startup.
+func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind models.Kind, keys ...string) error {
 	if !w.isActiveFor(m) || len(keys) == 0 || !ExactPoolKeyPagedKind(kind) {
 		return nil
 	}
-	v := m.exactView()
 	if v == nil {
 		return nil
 	}
-	setGen := m.setGen.Load()
 	w.mu.Lock()
-	if w.pinnedKinds[kind] {
+	if !w.isActiveFor(m) || w.pinnedKinds[kind] {
 		w.mu.Unlock()
 		return nil
 	}
+	setGen := m.setGen.Load()
+	pubGen := w.publishGen.Load()
 	var missingKeys []string
 	var missingComposite []string
 	for _, k := range keys {
@@ -443,8 +478,10 @@ func (w *ExactPoolWindow) EnsureCohort(m *MockManager, kind models.Kind, keys ..
 
 	if len(deferredGiant) > 0 {
 		w.mu.Lock()
-		for _, ck := range deferredGiant {
-			w.giantKeys[ck] = struct{}{}
+		if w.isActiveFor(m) && m.setGen.Load() == setGen && w.publishGen.Load() == pubGen {
+			for _, ck := range deferredGiant {
+				w.giantKeys[ck] = struct{}{}
+			}
 		}
 		w.mu.Unlock()
 	}
@@ -476,12 +513,12 @@ func (w *ExactPoolWindow) EnsureCohort(m *MockManager, kind models.Kind, keys ..
 	}
 
 	w.mu.Lock()
-	if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.pinnedKinds[kind] {
+	if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen || w.pinnedKinds[kind] {
 		w.mu.Unlock()
 		return nil
 	}
 	m.treesMu.Lock()
-	if !w.isActiveFor(m) || m.setGen.Load() != setGen {
+	if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
 		m.treesMu.Unlock()
 		w.mu.Unlock()
 		return nil
@@ -550,13 +587,22 @@ func (w *ExactPoolWindow) EnsureCohort(m *MockManager, kind models.Kind, keys ..
 }
 
 // StreamOffHeapCohort streams off-heap outside-pool mocks for deferred giant
-// cohorts (or coarse-key fallback scans) in bounded chunks without inserting
-// them into m.startup.
+// cohorts (or coarse-key fallback scans) in bounded chunks using
+// m.activeReadView() without inserting them into m.startup.
 func (w *ExactPoolWindow) StreamOffHeapCohort(m *MockManager, kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
-	if !w.published.Load() || len(keys) == 0 || !ExactPoolKeyPagedKind(kind) {
+	if m == nil {
 		return nil
 	}
-	v := m.exactView()
+	return w.StreamOffHeapCohortIn(m, m.activeReadView(), kind, keys, chunkSize, visit)
+}
+
+// StreamOffHeapCohortIn streams off-heap outside-pool mocks visible in v (the
+// call's read view) for deferred giant cohorts in bounded chunks without
+// inserting them into m.startup.
+func (w *ExactPoolWindow) StreamOffHeapCohortIn(m *MockManager, v *exactView, kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
+	if !w.isActiveFor(m) || len(keys) == 0 || !ExactPoolKeyPagedKind(kind) {
+		return nil
+	}
 	if v == nil {
 		return nil
 	}
@@ -564,10 +610,12 @@ func (w *ExactPoolWindow) StreamOffHeapCohort(m *MockManager, kind models.Kind, 
 		chunkSize = 2048
 	}
 	w.mu.Lock()
-	if w.pinnedKinds[kind] {
+	if !w.isActiveFor(m) || w.pinnedKinds[kind] {
 		w.mu.Unlock()
 		return nil
 	}
+	setGen := m.setGen.Load()
+	pubGen := w.publishGen.Load()
 	var missingKeys []string
 	for _, k := range keys {
 		if k == "" {
@@ -620,9 +668,11 @@ func (w *ExactPoolWindow) StreamOffHeapCohort(m *MockManager, kind models.Kind, 
 		return nil
 	}
 
-	setGen := m.setGen.Load()
 	var batch []uint32
 	for _, g := range offIdxs {
+		if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
+			return nil
+		}
 		meta, ok, err := w.store.LookupEntryMetaAt(int(g))
 		if err != nil {
 			return err
@@ -643,6 +693,9 @@ func (w *ExactPoolWindow) StreamOffHeapCohort(m *MockManager, kind models.Kind, 
 			if err != nil {
 				return err
 			}
+			if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
+				return nil
+			}
 			chunk := make([]*models.Mock, 0, len(decoded))
 			for _, im := range decoded {
 				if im.Mock == nil || im.Mock.Kind != kind {
@@ -660,6 +713,9 @@ func (w *ExactPoolWindow) StreamOffHeapCohort(m *MockManager, kind models.Kind, 
 		decoded, err := w.store.LoadGlobalIdxsWithIdx(batch)
 		if err != nil {
 			return err
+		}
+		if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
+			return nil
 		}
 		chunk := make([]*models.Mock, 0, len(decoded))
 		for _, im := range decoded {
@@ -682,13 +738,18 @@ func (w *ExactPoolWindow) AdmitServedMock(m *MockManager, mk *models.Mock) error
 	if !w.isActiveFor(m) || mk == nil {
 		return nil
 	}
-	setGen := m.setGen.Load()
 	g := poolWindowRawGlobalIdx(mk.TestModeInfo.ID)
 	if g < 0 || g >= w.totalCount {
 		return nil
 	}
 	ug := uint32(g)
 	w.mu.Lock()
+	if !w.isActiveFor(m) {
+		w.mu.Unlock()
+		return nil
+	}
+	setGen := m.setGen.Load()
+	pubGen := w.publishGen.Load()
 	if _, already := w.resident[ug]; already {
 		w.mu.Unlock()
 		return nil
@@ -704,7 +765,7 @@ func (w *ExactPoolWindow) AdmitServedMock(m *MockManager, mk *models.Mock) error
 	}
 
 	w.mu.Lock()
-	if !w.isActiveFor(m) || m.setGen.Load() != setGen {
+	if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
 		w.mu.Unlock()
 		return nil
 	}
@@ -713,7 +774,7 @@ func (w *ExactPoolWindow) AdmitServedMock(m *MockManager, mk *models.Mock) error
 		return nil
 	}
 	m.treesMu.Lock()
-	if !w.isActiveFor(m) || m.setGen.Load() != setGen {
+	if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
 		m.treesMu.Unlock()
 		w.mu.Unlock()
 		return nil
@@ -840,12 +901,13 @@ func (w *ExactPoolWindow) PinKind(m *MockManager, kind models.Kind, reason strin
 	if !w.isActiveFor(m) {
 		return nil
 	}
-	setGen := m.setGen.Load()
 	w.mu.Lock()
-	if w.pinnedKinds[kind] {
+	if !w.isActiveFor(m) || w.pinnedKinds[kind] {
 		w.mu.Unlock()
 		return nil
 	}
+	setGen := m.setGen.Load()
+	pubGen := w.publishGen.Load()
 	w.mu.Unlock()
 
 	allKind, err := w.store.LoadKindWithIdx(kind)
@@ -853,12 +915,12 @@ func (w *ExactPoolWindow) PinKind(m *MockManager, kind models.Kind, reason strin
 		return err
 	}
 	w.mu.Lock()
-	if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.pinnedKinds[kind] {
+	if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen || w.pinnedKinds[kind] {
 		w.mu.Unlock()
 		return nil
 	}
 	m.treesMu.Lock()
-	if !w.isActiveFor(m) || m.setGen.Load() != setGen {
+	if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
 		m.treesMu.Unlock()
 		w.mu.Unlock()
 		return nil
@@ -935,14 +997,12 @@ func (w *ExactPoolWindow) PinKind(m *MockManager, kind models.Kind, reason strin
 	return nil
 }
 
-// ResetAdmittedStateOnly clears ExactPoolWindow's resident/key caches when
-// MockManager replaces m.startup from its initial eager startupInit slice
-// (e.g. RearmAppStart or a fresh BaseTime staging) without touching m.startup.
-func (w *ExactPoolWindow) ResetAdmittedStateOnly() {
-	if w == nil {
-		return
-	}
-	w.mu.Lock()
+// resetAdmittedStateLocked clears ExactPoolWindow's resident/key caches and
+// any deferred reset state. Caller must hold w.mu.
+func (w *ExactPoolWindow) resetAdmittedStateLocked() {
+	w.pendingReset = false
+	w.pendingResetMgr = nil
+	w.hasPendingReset.Store(false)
 	clear(w.resident)
 	clear(w.residentByName)
 	clear(w.residentByKind)
@@ -952,6 +1012,18 @@ func (w *ExactPoolWindow) ResetAdmittedStateOnly() {
 	clear(w.completeKeys)
 	clear(w.giantKeys)
 	clear(w.pinnedKinds)
+}
+
+// ResetAdmittedStateOnly clears ExactPoolWindow's resident/key caches when
+// MockManager replaces m.startup from its initial eager startupInit slice
+// (e.g. RearmAppStart or a fresh BaseTime staging) without touching m.startup.
+func (w *ExactPoolWindow) ResetAdmittedStateOnly() {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	w.resetAdmittedStateLocked()
+	w.publishGen.Add(1)
 	w.mu.Unlock()
 }
 
@@ -959,11 +1031,34 @@ func (w *ExactPoolWindow) ResetAdmittedStateOnly() {
 // statelessUnfiltered, and outsideState.admitted while keeping ExactPoolWindow
 // published and active. Used by loadKeptLearning on retry cycles so subsequent
 // on-demand decodes pick up disk.SetOnLoad(kept.Into) without detaching poolWin.
+//
+// If a matcher call is in flight (w.inFlight > 0), the reset is deferred and
+// drained automatically when the last BeginCall release drops inFlight to 0 so
+// active calls never see admitted mocks disappear mid-match.
 func (w *ExactPoolWindow) ResetAdmitted(m *MockManager) {
 	if !w.isActiveFor(m) {
 		return
 	}
 	w.mu.Lock()
+	if w.inFlight.Load() > 0 {
+		w.pendingReset = true
+		w.pendingResetMgr = m
+		w.hasPendingReset.Store(true)
+		// Re-check after publishing hasPendingReset so a concurrent BeginCall
+		// release that just decremented inFlight to 0 cannot miss the flag.
+		if w.inFlight.Load() > 0 {
+			w.evictionDeferredCount.Add(1)
+			w.mu.Unlock()
+			return
+		}
+		w.pendingReset = false
+		w.pendingResetMgr = nil
+		w.hasPendingReset.Store(false)
+	} else if w.pendingReset {
+		w.pendingReset = false
+		w.pendingResetMgr = nil
+		w.hasPendingReset.Store(false)
+	}
 	var evictKeys []models.TestModeInfo
 	var evictNames []string
 	var evictDNSNames map[string]struct{}
@@ -981,15 +1076,11 @@ func (w *ExactPoolWindow) ResetAdmitted(m *MockManager) {
 		}
 		touched[rec.kind] = struct{}{}
 	}
-	clear(w.resident)
-	clear(w.residentByName)
-	clear(w.residentByKind)
-	w.residentBytes = 0
-	w.residentBytesAtom.Store(0)
-	w.admitOrder = w.admitOrder[:0]
-	clear(w.completeKeys)
-	clear(w.giantKeys)
-	clear(w.pinnedKinds)
+	if fn := w.beforeResetAdmittedBumpLockedHook; fn != nil {
+		fn()
+	}
+	w.resetAdmittedStateLocked()
+	w.publishGen.Add(1)
 	removedFromMgr := false
 	if len(evictKeys) > 0 && m != nil {
 		m.treesMu.Lock()
@@ -1032,6 +1123,152 @@ func (w *ExactPoolWindow) ResetAdmitted(m *MockManager) {
 			m.bumpOutsidePoolRevisionKind(k)
 		}
 	}
+}
+
+// defaultKeyedBackgroundChunk is the bounded batch size decoded at a time when
+// streaming off-heap key-paged background recordings for miss classification.
+const defaultKeyedBackgroundChunk = 256
+
+// prevReqTimeBefore returns the request timestamp of the latest prior
+// non-protocol-phase entry in w.store sent strictly before cur and not
+// answered after cur, using only compact metadata (zero disk mock decodes),
+// matching prevCallTracker so BackgroundRecording.From spans stay accurate for
+// overlapping parallel polls and bare-epoch tracking.
+func (w *ExactPoolWindow) prevReqTimeBefore(globalIdx int, cur time.Time) time.Time {
+	if w == nil || w.store == nil || cur.IsZero() || globalIdx <= 0 {
+		return time.Time{}
+	}
+	curNano := cur.UnixNano()
+	for prev := globalIdx - 1; prev >= 0; prev-- {
+		meta, ok, err := w.store.LookupEntryMetaAt(prev)
+		if err != nil || !ok {
+			break
+		}
+		if meta.ProtocolPhase || meta.ReqTsNano == 0 || meta.ReqTsNano >= curNano {
+			continue
+		}
+		if meta.ResTsNano != 0 && meta.ResTsNano > curNano {
+			continue
+		}
+		return time.Unix(0, meta.ReqTsNano).UTC()
+	}
+	return time.Time{}
+}
+
+// StreamBackgroundRecordingsByKeys streams off-heap background recordings of
+// kind matching any of keys (or all off-heap entries of kind when keys is
+// empty, e.g. under urlNoise or envrewrite) whose name passes allowName in
+// bounded chunks of chunkSize (default 256), populating BackgroundRecording.From
+// without mutating MockManager trees or retaining decoded mocks in RAM. Stops
+// immediately when ctx is cancelled or visit returns false.
+func (w *ExactPoolWindow) StreamBackgroundRecordingsByKeys(ctx context.Context, kind models.Kind, keys []string, chunkSize int, allowName func(string) bool, visit func([]models.BackgroundRecording) bool) {
+	if w == nil || w.store == nil || !ExactPoolKeyPagedKind(kind) || visit == nil {
+		return
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
+	if chunkSize <= 0 {
+		chunkSize = defaultKeyedBackgroundChunk
+	}
+	batch := make([]uint32, 0, chunkSize)
+	flush := func() bool {
+		if len(batch) == 0 {
+			return true
+		}
+		if ctx != nil && ctx.Err() != nil {
+			batch = batch[:0]
+			return false
+		}
+		slices.Sort(batch)
+		decoded, err := w.store.LoadGlobalIdxsWithIdx(batch)
+		batch = batch[:0]
+		if err != nil || len(decoded) == 0 {
+			return true
+		}
+		chunk := make([]models.BackgroundRecording, 0, len(decoded))
+		for _, im := range decoded {
+			if im.Mock == nil || im.Mock.Kind != kind {
+				continue
+			}
+			chunk = append(chunk, models.BackgroundRecording{
+				Mock: im.Mock,
+				From: w.prevReqTimeBefore(im.GlobalIdx, im.Mock.Spec.ReqTimestampMock),
+			})
+		}
+		if len(chunk) == 0 {
+			return true
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return false
+		}
+		return visit(chunk)
+	}
+	if len(keys) == 0 {
+		for g := 0; g < w.totalCount; g++ {
+			if ctx != nil && ctx.Err() != nil {
+				return
+			}
+			meta, ok, mErr := w.store.LookupEntryMetaAt(g)
+			if mErr != nil || !ok || meta.Kind != kind {
+				continue
+			}
+			if allowName != nil && !allowName(meta.Name) {
+				continue
+			}
+			batch = append(batch, uint32(g))
+			if len(batch) >= chunkSize {
+				if !flush() {
+					return
+				}
+			}
+		}
+		_ = flush()
+		return
+	}
+	useReqKeys := !ExactPoolWindowKeyKind(kind) && integrations.ExactPoolRequestKeyKind(kind)
+	seenIdx := make(map[uint32]struct{})
+	for _, k := range keys {
+		if ctx != nil && ctx.Err() != nil {
+			return
+		}
+		if k == "" {
+			continue
+		}
+		var idxs []uint32
+		var err error
+		if useReqKeys {
+			idxs, err = w.store.LookupRequestKeyGlobalIdxs(kind, []string{k})
+		} else {
+			idxs, err = w.store.LookupWindowKeyGlobalIdxs(k)
+		}
+		if err != nil || len(idxs) == 0 {
+			continue
+		}
+		for _, g := range idxs {
+			if ctx != nil && ctx.Err() != nil {
+				return
+			}
+			if _, dup := seenIdx[g]; dup {
+				continue
+			}
+			meta, ok, mErr := w.store.LookupEntryMetaAt(int(g))
+			if mErr != nil || !ok || meta.Kind != kind {
+				continue
+			}
+			if allowName != nil && !allowName(meta.Name) {
+				continue
+			}
+			seenIdx[g] = struct{}{}
+			batch = append(batch, g)
+			if len(batch) >= chunkSize {
+				if !flush() {
+					return
+				}
+			}
+		}
+	}
+	_ = flush()
 }
 
 // EvictOverBudget runs at view boundaries (outside round.mu) to LRU-evict
