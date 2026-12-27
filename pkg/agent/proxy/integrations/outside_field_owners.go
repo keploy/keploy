@@ -494,11 +494,7 @@ func matchesOutsideOwnerClockNaive(utcParsed time.Time, layout, s string, refTim
 }
 
 func withinOutsideOwnerClockHorizon(parsed, ref time.Time) bool {
-	diff := parsed.Sub(ref)
-	if diff < 0 {
-		diff = -diff
-	}
-	return diff <= outsideOwnerClockHorizon
+	return !parsed.Before(ref.Add(-outsideOwnerClockHorizon)) && !parsed.After(ref.Add(outsideOwnerClockHorizon))
 }
 
 func allASCIIDigits(s string) bool {

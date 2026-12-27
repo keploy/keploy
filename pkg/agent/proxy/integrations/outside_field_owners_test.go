@@ -913,6 +913,7 @@ func TestIsOutsideOwnerClockValue(t *testing.T) {
 		{name: "iso_offset_far", val: "2026-10-01T10:00:00-07:00", ref: now, want: false},
 		{name: "iso_no_zone_near_utc", val: "2026-12-27T10:00:05", ref: now, want: true},
 		{name: "iso_no_zone_near_local", val: "2026-12-27 15:30:00.250", ref: nowIST, want: true},
+		{name: "iso_no_zone_near_local_only", val: "2026-12-29 14:30:00", ref: nowIST, want: true},
 		{name: "iso_no_zone_far", val: "2026-11-15T10:00:00", ref: now, want: false},
 		{name: "sql_date_near", val: "2026-12-27", ref: now, want: true},
 		{name: "http_rfc1123_near", val: "Sun, 27 Dec 2026 10:00:00 GMT", ref: now, want: true},
@@ -947,6 +948,19 @@ func TestIsOutsideOwnerClockValue(t *testing.T) {
 		{name: "boundary_minus_48h_exact", val: now.Add(-48 * time.Hour).Format(time.RFC3339), ref: now, want: true},
 		{name: "boundary_minus_48h_minus_1s", val: now.Add(-48*time.Hour - time.Second).Format(time.RFC3339), ref: now, want: false},
 
+		// Very old dates (>292 years before ref, where time.Time.Sub saturates)
+		// and 8-digit account numbers that parse as distant calendar days.
+		{name: "old_yyyymmdd_12121212", val: "12121212", ref: now, want: false},
+		{name: "old_yyyymmdd_10101010", val: "10101010", ref: now, want: false},
+		{name: "old_yyyymmdd_17011231", val: "17011231", ref: now, want: false},
+		{name: "old_yyyymmdd_10000101", val: "10000101", ref: now, want: false},
+		{name: "old_yyyymmdd_10000102", val: "10000102", ref: now, want: false},
+		{name: "old_iso_zero_time", val: "0001-01-01T00:00:00Z", ref: now, want: false},
+		{name: "old_sql_zero_date", val: "0001-01-01", ref: now, want: false},
+		{name: "old_sql_mysql_min_date", val: "1000-01-01", ref: now, want: false},
+		{name: "far_future_iso_9999", val: "9999-12-31T23:59:59Z", ref: now, want: false},
+		{name: "far_future_yyyymmdd_99991231", val: "99991231", ref: now, want: false},
+
 		// Non-clock edge values
 		{name: "empty", val: "", ref: now, want: false},
 		{name: "small_number", val: "42", ref: now, want: false},
@@ -961,5 +975,91 @@ func TestIsOutsideOwnerClockValue(t *testing.T) {
 				t.Fatalf("IsOutsideOwnerClockValue(%q, %v) = %v, want %v", tc.val, tc.ref, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestIsOutsideOwnerClockValue_AllValidYYYYMMDD(t *testing.T) {
+	ref := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	lo := ref.Add(-48 * time.Hour)
+	hi := ref.Add(48 * time.Hour)
+
+	var buf [8]byte
+	trueCount := 0
+	for day := time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC); day.Year() <= 9999; day = day.AddDate(0, 0, 1) {
+		y, m, d := day.Date()
+		buf[0] = byte('0' + y/1000)
+		buf[1] = byte('0' + (y/100)%10)
+		buf[2] = byte('0' + (y/10)%10)
+		buf[3] = byte('0' + y%10)
+		buf[4] = byte('0' + int(m)/10)
+		buf[5] = byte('0' + int(m)%10)
+		buf[6] = byte('0' + d/10)
+		buf[7] = byte('0' + d%10)
+		s := string(buf[:])
+		want := y >= 1000 && !day.Before(lo) && !day.After(hi)
+		got := IsOutsideOwnerClockValue(s, ref)
+		if got != want {
+			t.Fatalf("IsOutsideOwnerClockValue(%q, %v) = %v, want %v", s, ref, got, want)
+		}
+		if got {
+			trueCount++
+		}
+		if y == 9999 && m == time.December && d == 31 {
+			break
+		}
+	}
+	// With ref = 2026-12-27T10:00:00Z, lo = 2026-12-25T10:00:00Z, hi = 2026-12-29T10:00:00Z:
+	// midnight UTC days inside [lo, hi] are 2026-12-26, 2026-12-27, 2026-12-28, 2026-12-29 (4 days).
+	if trueCount != 4 {
+		t.Fatalf("expected exactly 4 valid YYYYMMDD days within 48h of %v, got %d", ref, trueCount)
+	}
+}
+
+func TestFilterOutsideFieldOwners_OldYYYYMMDDAccountIDSwappedOrder(t *testing.T) {
+	type recCand struct {
+		name     string
+		fields   map[string]string
+		servable bool
+	}
+	ref := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	cands := []recCand{
+		{
+			name:     "acct-10000101",
+			servable: true,
+			fields: map[string]string{
+				"customerId": "10000101",
+				"requestId":  "11111111-2222-4333-8444-555555555551",
+			},
+		},
+		{
+			name:     "acct-10000102",
+			servable: true,
+			fields: map[string]string{
+				"customerId": "10000102",
+				"requestId":  "11111111-2222-4333-8444-555555555552",
+			},
+		},
+	}
+	live := map[string]string{
+		"customerId": "10000102",
+		"requestId":  "99999999-8888-4777-8666-555555555559",
+	}
+	fits, decided := FilterOutsideFieldOwners(
+		cands,
+		func(c recCand, path string) (string, bool) {
+			v, ok := c.fields[path]
+			return v, ok
+		},
+		func(c recCand) bool { return c.servable },
+		live,
+		func(path string) bool {
+			return IsOutsideOwnerClockValue(live[path], ref)
+		},
+	)
+	if !decided {
+		t.Fatalf("expected decided=true for swapped-order 10000102, got decided=false fits=%v", fits)
+	}
+	if !slices.Equal(fits, []bool{false, true}) {
+		t.Fatalf("expected fits=[false true] (only acct-10000102), got %v", fits)
 	}
 }
