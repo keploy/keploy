@@ -945,7 +945,6 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 	idVaried bool,
 	alreadyDecided bool,
 	dryCheck bool,
-	readMemo *outsideReadPoolMemo,
 ) (picked *models.Mock, hardRefuse bool, handled bool) {
 	if len(shortListed) == 0 || !hasOutsideGuardPhaseInfo(mockDb) {
 		return nil, false, false
@@ -1073,11 +1072,9 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 	curPause, sched, hasSched := integrations.CurrentPauseIndex(mockDb)
 	minDiffCount := -1
 	curPauseMinDiff := -1
-	if readMemo == nil {
-		readMemo = outsideReadMemoOrNew(ctx)
-	}
+	orderedReadMemo := newOutsideReadPoolMemo(ctx)
 	for _, m := range ordered {
-		wDiffs, dCount, ok := h.httpOutsideWriteDiffsForMock(ctx, mockDb, input, live, m, n, ordered, inGap, shapeDataFree, now, &fullOpts, &fullOptsReady, readMemo)
+		wDiffs, dCount, ok := h.httpOutsideWriteDiffsForMock(ctx, mockDb, input, live, m, n, ordered, inGap, shapeDataFree, now, &fullOpts, &fullOptsReady, orderedReadMemo)
 		if !ok {
 			continue
 		}
@@ -1326,7 +1323,6 @@ func (h *HTTP) filterOutsideChangedWriteCandidatesWithPause(
 	cands []*models.Mock,
 	outsidePool *outsidePoolEntry,
 	idVaried bool,
-	readMemo *outsideReadPoolMemo,
 ) ([]*models.Mock, bool) {
 	if len(cands) == 0 {
 		return nil, false
@@ -1462,9 +1458,7 @@ func (h *HTTP) filterOutsideChangedWriteCandidatesWithPause(
 	}
 	shapeDataFree := isHTTPShapeDataFreeFromAnswers(input, allCands)
 	ranked := make([]rankedOutsideCand, 0, len(structEligible))
-	if readMemo == nil {
-		readMemo = outsideReadMemoOrNew(ctx)
-	}
+	readMemo := newOutsideReadPoolMemo(ctx)
 	for _, m := range structEligible {
 		ht := outsideWriteHostTier(live, m, liveHostKnown)
 		lr, changedLogins := outsideWriteLoginRank(input, m, n)
@@ -1993,7 +1987,7 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 	curPause, sched, hasSched := integrations.CurrentPauseIndex(mockDb)
 	minDiffCount := -1
 	curPauseMinDiff := -1
-	readMemo := outsideReadMemoOrNew(ctx)
+	readMemo := newOutsideReadPoolMemo(ctx)
 	for _, m := range routeCands {
 		if outsideWriteHostTier(live, m, liveHostKnown) < 0 {
 			continue
@@ -2223,7 +2217,6 @@ func (h *HTTP) matchGiantOutsidePause(
 	now := integrations.AppClockNow(mockDb, time.Now())
 	var fullOpts dynamicval.Options
 	var fullOptsReady bool
-	readMemo := outsideReadMemoOrNew(ctx)
 	isJSONBody := len(input.body) > 0 && pkg.IsJSON(input.body)
 	liveH := buildLiveHeaderLower(input.header)
 	livePerson := models.RequestPersonIdentity(liveH, string(input.body))
@@ -2252,6 +2245,7 @@ func (h *HTTP) matchGiantOutsidePause(
 				return true
 			}
 			chunkDataFree := isHTTPShapeDataFreeFromAnswers(input, sm)
+			chunkReadMemo := newOutsideReadPoolMemo(ctx)
 			chunkCands := make([]giantPauseCand, 0, len(sm))
 			for _, m := range sm {
 				if m == nil || m.Spec.HTTPReq == nil {
@@ -2279,7 +2273,7 @@ func (h *HTTP) matchGiantOutsidePause(
 						continue
 					}
 				}
-				wDiffs, _, ok := h.httpOutsideWriteDiffsForMock(ctx, mockDb, input, live, m, n, sm, inGap, chunkDataFree, now, &fullOpts, &fullOptsReady, readMemo)
+				wDiffs, _, ok := h.httpOutsideWriteDiffsForMock(ctx, mockDb, input, live, m, n, sm, inGap, chunkDataFree, now, &fullOpts, &fullOptsReady, chunkReadMemo)
 				fits := ok
 				if fits && len(wDiffs) == 0 {
 					// If unmasked diffs exist (e.g. ephemeral headers like
@@ -2351,57 +2345,95 @@ func (h *HTTP) matchGiantOutsidePause(
 // app-made IDs (such as UUIDs), and UNCLEAR values (such as a new counter),
 // while refusing values proven Different, clock mismatches, another login or
 // tenant, or a known value recorded elsewhere in the set.
-type outsideReadMemoCtxKey struct{}
+type outsideReadQueryCacheCtxKey struct{}
 
-func withOutsideReadMemo(ctx context.Context, memo *outsideReadPoolMemo) context.Context {
-	if ctx == nil || memo == nil {
+// outsideRecordedSetQueryCache caches whole-set query-value lookups across a
+// single live call. It never caches per-candidate-list owner tables, and never
+// caches an incomplete/load-error miss.
+type outsideRecordedSetQueryCache struct {
+	byKey map[string]bool
+}
+
+func withOutsideReadQueryCache(ctx context.Context, cache *outsideRecordedSetQueryCache) context.Context {
+	if ctx == nil || cache == nil {
 		return ctx
 	}
-	return context.WithValue(ctx, outsideReadMemoCtxKey{}, memo)
+	return context.WithValue(ctx, outsideReadQueryCacheCtxKey{}, cache)
 }
 
-func outsideReadMemoOrNew(ctx context.Context) *outsideReadPoolMemo {
+func outsideReadQueryCacheFrom(ctx context.Context) *outsideRecordedSetQueryCache {
 	if ctx != nil {
-		if memo, ok := ctx.Value(outsideReadMemoCtxKey{}).(*outsideReadPoolMemo); ok && memo != nil {
-			return memo
+		if c, ok := ctx.Value(outsideReadQueryCacheCtxKey{}).(*outsideRecordedSetQueryCache); ok && c != nil {
+			return c
 		}
 	}
-	return &outsideReadPoolMemo{}
+	return nil
 }
 
-// outsideReadPoolMemo caches per-call pool-wide lookups (sole recorded API key
+func newOutsideReadPoolMemo(ctx context.Context) *outsideReadPoolMemo {
+	return &outsideReadPoolMemo{
+		setQueryCache: outsideReadQueryCacheFrom(ctx),
+	}
+}
+
+// outsideReadPoolMemo caches per-candidate-list lookups (sole recorded API key
 // and known entity-ID values per field) so evaluating outside reads across a
-// large cohort stays O(N) instead of O(N^2).
+// cohort stays O(N) instead of O(N^2), while sharing only whole-set query
+// lookups across the call via setQueryCache. Tables are bound to the exact
+// non-empty candidate slice and are never populated from an empty or nil list.
 type outsideReadPoolMemo struct {
-	soleAPIKeyDone     bool
-	soleAPIKeyOK       bool
-	queryValOwners     map[string]map[string]*models.Mock
-	bodyValOwners      map[string]map[string]*models.Mock
-	queryInRecordedSet map[string]bool
+	poolElem0      **models.Mock
+	poolLen        int
+	soleAPIKeyDone bool
+	soleAPIKeyOK   bool
+	queryValOwners map[string]map[string]*models.Mock
+	bodyValOwners  map[string]map[string]*models.Mock
+	setQueryCache  *outsideRecordedSetQueryCache
 }
 
-func (memo *outsideReadPoolMemo) queryValInRecordedSet(ctx context.Context, mockDb integrations.MockMemDb, pool []*models.Mock, method, livePath, key, liveVal string) bool {
+func (memo *outsideReadPoolMemo) bindPool(pool []*models.Mock) bool {
+	if memo == nil || len(pool) == 0 {
+		return false
+	}
+	elem0 := &pool[0]
+	if memo.poolLen != len(pool) || memo.poolElem0 != elem0 {
+		memo.poolElem0 = elem0
+		memo.poolLen = len(pool)
+		memo.soleAPIKeyDone = false
+		memo.soleAPIKeyOK = false
+		memo.queryValOwners = nil
+		memo.bodyValOwners = nil
+	}
+	return true
+}
+
+func (memo *outsideReadPoolMemo) queryValInRecordedSet(ctx context.Context, mockDb integrations.MockMemDb, method, livePath, key, liveVal string) bool {
 	if mockDb == nil || key == "" || liveVal == "" {
 		return false
 	}
-	cacheKey := method + "\x00" + livePath + "\x00" + key + "\x00" + liveVal
-	if memo != nil && memo.queryInRecordedSet != nil {
-		if found, ok := memo.queryInRecordedSet[cacheKey]; ok {
+	normLive := normalizeExactPath(livePath)
+	cacheKey := method + "\x00" + normLive + "\x00" + key + "\x00" + liveVal
+	var sc *outsideRecordedSetQueryCache
+	if memo != nil {
+		sc = memo.setQueryCache
+	}
+	if sc != nil && sc.byKey != nil {
+		if found, ok := sc.byKey[cacheKey]; ok {
 			return found
 		}
 	}
-	found := hasQueryParamValueInRecordedSetForOutsideRead(ctx, mockDb, pool, method, livePath, key, liveVal)
-	if memo != nil {
-		if memo.queryInRecordedSet == nil {
-			memo.queryInRecordedSet = make(map[string]bool, 2)
+	found, complete := hasQueryParamValueInRecordedSetOnly(ctx, mockDb, method, livePath, key, liveVal)
+	if sc != nil && (found || complete) {
+		if sc.byKey == nil {
+			sc.byKey = make(map[string]bool, 2)
 		}
-		memo.queryInRecordedSet[cacheKey] = found
+		sc.byKey[cacheKey] = found
 	}
 	return found
 }
 
 func (memo *outsideReadPoolMemo) soleAPIKey(mockDb integrations.MockMemDb, pool []*models.Mock, input *req) bool {
-	if memo == nil {
+	if !memo.bindPool(pool) {
 		return soleAPIKeyRecordedAtRoute(mockDb, pool, input)
 	}
 	if !memo.soleAPIKeyDone {
@@ -2412,7 +2444,7 @@ func (memo *outsideReadPoolMemo) soleAPIKey(mockDb integrations.MockMemDb, pool 
 }
 
 func (memo *outsideReadPoolMemo) otherMockHasQueryValue(pool []*models.Mock, self *models.Mock, key, liveVal string) bool {
-	if memo == nil {
+	if !memo.bindPool(pool) {
 		for _, cm := range pool {
 			if cm == nil || cm == self || cm.Spec.HTTPReq == nil {
 				continue
@@ -2452,7 +2484,7 @@ func (memo *outsideReadPoolMemo) otherMockHasQueryValue(pool []*models.Mock, sel
 }
 
 func (memo *outsideReadPoolMemo) otherMockHasBodyValue(pool []*models.Mock, self *models.Mock, bodyPath, liveVal string) bool {
-	if memo == nil {
+	if !memo.bindPool(pool) {
 		for _, cm := range pool {
 			if cm == nil || cm == self || cm.Spec.HTTPReq == nil {
 				continue
@@ -2649,7 +2681,7 @@ func outsideReadAppMintedEntityIDAllowed(ctx context.Context, mockDb integration
 			return false
 		}
 		if mockDb != nil && input != nil && input.url != nil &&
-			memo.queryValInRecordedSet(ctx, mockDb, pool, input.method, input.url.Path, key, liveVal) {
+			memo.queryValInRecordedSet(ctx, mockDb, input.method, input.url.Path, key, liveVal) {
 			return false
 		}
 	} else if isBody {
@@ -2680,7 +2712,7 @@ func outsideReadDiffValueAllowed(ctx context.Context, mockDb integrations.MockMe
 				return false
 			}
 			if mockDb != nil && input != nil && input.url != nil &&
-				memo.queryValInRecordedSet(ctx, mockDb, pool, input.method, input.url.Path, key, liveVal) {
+				memo.queryValInRecordedSet(ctx, mockDb, input.method, input.url.Path, key, liveVal) {
 				return false
 			}
 		}

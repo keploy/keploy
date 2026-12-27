@@ -3,11 +3,14 @@ package proxy
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"math/rand"
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,6 +18,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -350,6 +354,25 @@ func (c *countingRecordedSetDB) RangeRecordedSet(kind models.Kind, visit func(na
 func (c *countingRecordedSetDB) HoldToRound(call integrations.CallRound) (integrations.MockMemDb, func() bool) {
 	_, moved := c.MockManager.HoldToRound(call)
 	return c, moved
+}
+
+// unindexedRecordedSetDB wraps countingRecordedSetDB identically except it
+// suppresses Keep storage for httpSetOutsideQuerySlot so the store runs the
+// unindexed full-walk path while keeping every other MockManager hook identical.
+type unindexedRecordedSetDB struct {
+	*countingRecordedSetDB
+}
+
+func (u *unindexedRecordedSetDB) Keep(slot any, mk func() any) (any, bool) {
+	if strings.Contains(fmt.Sprintf("%T", slot), "httpSetOutsideQuerySlot") {
+		return nil, false
+	}
+	return u.countingRecordedSetDB.Keep(slot, mk)
+}
+
+func (u *unindexedRecordedSetDB) HoldToRound(call integrations.CallRound) (integrations.MockMemDb, func() bool) {
+	_, moved := u.MockManager.HoldToRound(call)
+	return u, moved
 }
 
 func wireRecordedAllAndKindForTest(mm *MockManager, mocks []*models.Mock) {
@@ -982,4 +1005,481 @@ func TestHTTP_OutsideFieldOwners_ZeroOmittedAndNumericAccountIDs(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestHTTP_OutsideGapBodyRead_GraphQLAndSearch_KnownUserNeverCrossServed
+// reproduces the shared-memo bug where a pre-filter call with a nil candidate
+// list populated an empty bodyValOwners table and caused resolveOutsideBeforeFuzzy
+// to treat a recorded user ID as unknown, cross-serving U1's inbox to U2.
+// Verified in both default (KEPLOY_PROVEN off) and proven (KEPLOY_PROVEN on)
+// modes for POST /graphql and POST /_search.
+func TestHTTP_OutsideGapBodyRead_GraphQLAndSearch_KnownUserNeverCrossServed(t *testing.T) {
+	t0 := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	u2 := "user_" + deterministicTestUUIDv4("body-read-u2", 2)
+	u1 := "user_" + deterministicTestUUIDv4("body-read-u1", 1)
+
+	type shapeCase struct {
+		name     string
+		path     string
+		recU2    string
+		recU1    string
+		liveU2P1 string
+		liveU2P2 string
+		liveU1P2 string
+		respU2   string
+		respU1   string
+	}
+	shapes := []shapeCase{
+		{
+			name:     "graphql_U2_then_U2_cursor_then_U1",
+			path:     "/graphql",
+			recU2:    fmt.Sprintf(`{"query":"query($userId:ID!,$after:String){inbox(userId:$userId,after:$after){id}}","variables":{"userId":%q,"after":"cursor_opaque_a00001"}}`, u2),
+			recU1:    fmt.Sprintf(`{"query":"query($userId:ID!,$after:String){inbox(userId:$userId,after:$after){id}}","variables":{"userId":%q,"after":"cursor_opaque_b00002"}}`, u1),
+			liveU2P1: fmt.Sprintf(`{"query":"query($userId:ID!,$after:String){inbox(userId:$userId,after:$after){id}}","variables":{"userId":%q,"after":"cursor_opaque_a00001"}}`, u2),
+			liveU2P2: fmt.Sprintf(`{"query":"query($userId:ID!,$after:String){inbox(userId:$userId,after:$after){id}}","variables":{"userId":%q,"after":"cursor_opaque_a99999"}}`, u2),
+			liveU1P2: fmt.Sprintf(`{"query":"query($userId:ID!,$after:String){inbox(userId:$userId,after:$after){id}}","variables":{"userId":%q,"after":"cursor_opaque_b00002"}}`, u1),
+			respU2:   `{"data":{"inbox":[{"owner":"U2"}]}}`,
+			respU1:   `{"data":{"inbox":[{"owner":"U1"}]}}`,
+		},
+		{
+			name:     "elasticsearch_search_A_then_A_cursor_then_B",
+			path:     "/_search",
+			recU2:    fmt.Sprintf(`{"query":{"term":{"user_id":%q}},"search_after":"token_cursor_aaaa1111"}`, u2),
+			recU1:    fmt.Sprintf(`{"query":{"term":{"user_id":%q}},"search_after":"token_cursor_bbbb2222"}`, u1),
+			liveU2P1: fmt.Sprintf(`{"query":{"term":{"user_id":%q}},"search_after":"token_cursor_aaaa1111"}`, u2),
+			liveU2P2: fmt.Sprintf(`{"query":{"term":{"user_id":%q}},"search_after":"token_cursor_aaaa9999"}`, u2),
+			liveU1P2: fmt.Sprintf(`{"query":{"term":{"user_id":%q}},"search_after":"token_cursor_bbbb2222"}`, u1),
+			respU2:   `{"hits":{"owner":"U2"}}`,
+			respU1:   `{"hits":{"owner":"U1"}}`,
+		},
+	}
+
+	modes := []struct {
+		name   string
+		proven bool
+	}{
+		{name: "default_mode", proven: false},
+		{name: "proven_mode", proven: true},
+	}
+
+	for _, mode := range modes {
+		for _, sc := range shapes {
+			t.Run(mode.name+"/"+sc.name, func(t *testing.T) {
+				provenswitch.Pin(mode.proven)
+				t.Cleanup(provenswitch.Unpin)
+
+				h := httpint.New(zap.NewNop())
+				mT1 := makeDynHTTPMock("br-t1", http.MethodGet, "api.local", "/t1", "", "", `{"t":1}`, t0.Add(1*time.Second))
+				mT1.TestModeInfo.IsFiltered = true
+				mT1.TestModeInfo.Lifetime = models.LifetimePerTest
+				mT1.TestModeInfo.LifetimeDerived = true
+				mT1.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+
+				mT2 := makeDynHTTPMock("br-t2", http.MethodGet, "api.local", "/t2", "", "", `{"t":2}`, t0.Add(11*time.Second))
+				mT2.TestModeInfo.IsFiltered = true
+				mT2.TestModeInfo.Lifetime = models.LifetimePerTest
+				mT2.TestModeInfo.LifetimeDerived = true
+				mT2.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+
+				// Pause 1: U2 recorded with no stated lifetime (repeatable session).
+				mU2 := makeDynHTTPMock("br-u2", http.MethodPost, "api.local", sc.path, "application/json", sc.recU2, sc.respU2, t0.Add(5*time.Second))
+				mU2.TestModeInfo.IsFiltered = false
+				mU2.TestModeInfo.Lifetime = models.LifetimeSession
+				mU2.TestModeInfo.Consume = models.ConsumeReuse
+
+				// Pause 2: U1 recorded with no stated lifetime (repeatable session).
+				mU1 := makeDynHTTPMock("br-u1", http.MethodPost, "api.local", sc.path, "application/json", sc.recU1, sc.respU1, t0.Add(15*time.Second))
+				mU1.TestModeInfo.IsFiltered = false
+				mU1.TestModeInfo.Lifetime = models.LifetimeSession
+				mU1.TestModeInfo.Consume = models.ConsumeReuse
+
+				mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return t0.Add(25 * time.Second), true })
+				mm.ResetForReplaySession()
+				mm.ArmSetFence()
+				wireRecordedAllAndKindForTest(mm, []*models.Mock{mT1, mU2, mT2, mU1})
+				mm.SeedRecordedWindows([]models.TestWindow{
+					{TestCase: "tc-1", Start: t0, End: t0.Add(3 * time.Second)},
+					{TestCase: "tc-2", Start: t0.Add(10 * time.Second), End: t0.Add(13 * time.Second)},
+					{TestCase: "tc-3", Start: t0.Add(20 * time.Second), End: t0.Add(23 * time.Second)},
+				})
+				mm.SetMocksWithWindow([]*models.Mock{mT1, mT2}, []*models.Mock{mU2, mU1}, models.BaseTime, t0.Add(25*time.Second))
+
+				// Enter Pause 1 (between tc-1 and tc-2): U2 polls once.
+				mm.ServeExactTest("tc-1", []*models.Mock{mT1})
+				mm.CloseActiveTestWindow()
+				mm.ServeExactPool(models.PoolKeyNone, []string{mU2.Name, mU1.Name})
+
+				st1, b1, err := sendDynamicRawHTTPWithDeadline(t, h, mm, makeRawReq(http.MethodPost, "api.local", sc.path, "application/json", sc.liveU2P1, nil), 2*time.Second)
+				if err != nil || st1 != http.StatusOK || b1 != sc.respU2 {
+					t.Fatalf("pause 1 U2 poll: want 200 %s, got status=%d body=%q err=%v", sc.respU2, st1, b1, err)
+				}
+
+				// Advance through tc-2 into Pause 2 (between tc-2 and tc-3).
+				mm.ServeExactTest("tc-2", []*models.Mock{mT2})
+				mm.CloseActiveTestWindow()
+				mm.ServeExactPool(models.PoolKeyNone, []string{mU2.Name, mU1.Name})
+
+				// Pause 2 call 1: U2 polls again with a new opaque cursor BEFORE U1.
+				// Must get U2's answer (repeating U2), NEVER U1's answer!
+				st2, b2, err := sendDynamicRawHTTPWithDeadline(t, h, mm, makeRawReq(http.MethodPost, "api.local", sc.path, "application/json", sc.liveU2P2, nil), 2*time.Second)
+				if err != nil {
+					t.Fatalf("pause 2 U2 repeat poll failed: %v", err)
+				}
+				if b2 == sc.respU1 {
+					t.Fatalf("cross-served U1's answer to U2! status=%d body=%q", st2, b2)
+				}
+				if st2 != http.StatusOK || b2 != sc.respU2 {
+					t.Fatalf("pause 2 U2 repeat poll: want 200 %s, got status=%d body=%q", sc.respU2, st2, b2)
+				}
+
+				// Pause 2 call 2: U1's own poll must still receive U1's answer.
+				st3, b3, err := sendDynamicRawHTTPWithDeadline(t, h, mm, makeRawReq(http.MethodPost, "api.local", sc.path, "application/json", sc.liveU1P2, nil), 2*time.Second)
+				if err != nil || st3 != http.StatusOK || b3 != sc.respU1 {
+					t.Fatalf("pause 2 U1 own poll: want 200 %s, got status=%d body=%q err=%v", sc.respU1, st3, b3, err)
+				}
+			})
+		}
+	}
+}
+
+// TestHTTP_OutsideQueryIndex_FastMatchesFullWalk_RandomRestageAndLoadError
+// verifies exact parity between the per-set FNV-128a query index (fast path,
+// ArmSetFence enabled) and the unindexed full walk (ArmSetFence omitted) across
+// random calls (recorded hits, fresh misses, multi-value params, trailing-slash
+// paths, cross-method/route isolation), a full restage invalidation, and a
+// damaged-recording load error with concurrent callers.
+func TestHTTP_OutsideQueryIndex_FastMatchesFullWalk_RandomRestageAndLoadError(t *testing.T) {
+	t0 := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+
+	type recordedSpec struct {
+		name     string
+		method   string
+		path     string
+		paramKey string
+		paramVal string
+		inGap    bool
+		respBody string
+	}
+
+	buildSet := func(tag string, damagedIdx int) ([]*models.Mock, []*models.Mock, []string, []recordedSpec) {
+		var specs []recordedSpec
+		var allMocks, gapMocks []*models.Mock
+		var gapNames []string
+
+		// 12 gap GET /v1/records?customer_id=... mocks (recorded in pause 1).
+		for i := 0; i < 12; i++ {
+			uid := deterministicTestUUIDv4(tag+"-rec", i+1)
+			name := fmt.Sprintf("%s-rec-%02d", tag, i)
+			rawPath := "/v1/records?customer_id=" + uid
+			if i%4 == 1 {
+				rawPath = "/v1/records/?customer_id=" + uid
+			}
+			if i%4 == 2 {
+				rawPath = "/v1/records?customer_id=" + uid + "&cursor=cur_" + fmt.Sprintf("%016d", i)
+			}
+			resp := fmt.Sprintf(`{"mock":%q}`, name)
+			m := makeDynHTTPMock(name, http.MethodGet, "api.local", rawPath, "", "", resp, t0.Add(time.Duration(4000+i*10)*time.Millisecond))
+			if i%3 == 0 {
+				m.Spec.HTTPReq.URLParams = map[string]string{"customer_id": uid}
+			}
+			m.TestModeInfo.IsFiltered = false
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+			m.TestModeInfo.Consume = models.ConsumeReuse
+			m.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+			allMocks = append(allMocks, m)
+			gapMocks = append(gapMocks, m)
+			gapNames = append(gapNames, name)
+			specs = append(specs, recordedSpec{
+				name: name, method: http.MethodGet, path: "/v1/records",
+				paramKey: "customer_id", paramVal: uid, inGap: true, respBody: resp,
+			})
+		}
+
+		// 8 per-test mocks (in recorded set, NOT in gap pool) on same route
+		// so only the recorded-set query index / full walk can see their IDs!
+		for i := 0; i < 8; i++ {
+			uid := deterministicTestUUIDv4(tag+"-pertest", i+100)
+			name := fmt.Sprintf("%s-pt-%02d", tag, i)
+			resp := fmt.Sprintf(`{"mock":%q}`, name)
+			m := makeDynHTTPMock(name, http.MethodGet, "api.local", "/v1/records?customer_id="+uid, "", "", resp, t0.Add(time.Duration(1000+i*10)*time.Millisecond))
+			if i%2 == 0 {
+				m.Spec.HTTPReq.URLParams = map[string]string{"customer_id": uid}
+			}
+			m.TestModeInfo.IsFiltered = true
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			m.TestModeInfo.LifetimeDerived = true
+			m.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+			allMocks = append(allMocks, m)
+			specs = append(specs, recordedSpec{
+				name: name, method: http.MethodGet, path: "/v1/records",
+				paramKey: "customer_id", paramVal: uid, inGap: false, respBody: resp,
+			})
+		}
+
+		// 4 mocks on a DIFFERENT route/method carrying customer_id values
+		// that must NOT collide with GET /v1/records.
+		for i := 0; i < 4; i++ {
+			uid := deterministicTestUUIDv4(tag+"-other", i+200)
+			name := fmt.Sprintf("%s-oth-%02d", tag, i)
+			method := http.MethodGet
+			path := "/v2/other?customer_id=" + uid
+			if i >= 2 {
+				method = http.MethodPost
+				path = "/v1/records?customer_id=" + uid
+			}
+			resp := fmt.Sprintf(`{"mock":%q}`, name)
+			m := makeDynHTTPMock(name, method, "api.local", path, "", "", resp, t0.Add(time.Duration(1500+i*10)*time.Millisecond))
+			m.TestModeInfo.IsFiltered = true
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			m.TestModeInfo.LifetimeDerived = true
+			m.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+			allMocks = append(allMocks, m)
+			specs = append(specs, recordedSpec{
+				name: name, method: method, path: path,
+				paramKey: "customer_id", paramVal: uid, inGap: false, respBody: resp,
+			})
+		}
+
+		// 2 non-HTTP mocks mixed into the recorded set.
+		for i := 0; i < 2; i++ {
+			gm := &models.Mock{
+				Name: fmt.Sprintf("%s-gen-%02d", tag, i),
+				Kind: models.GENERIC,
+			}
+			allMocks = append(allMocks, gm)
+		}
+
+		_ = damagedIdx
+		return allMocks, gapMocks, gapNames, specs
+	}
+
+	wireWithOptionalDamage := func(mm *MockManager, mocks []*models.Mock, damageIdx int) {
+		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			for i, m := range mocks {
+				mc := m
+				idx := i
+				if !visit(mc.Name, func() (*models.Mock, error) {
+					if idx == damageIdx {
+						return nil, errors.New("simulated spill read error")
+					}
+					return mc, nil
+				}) {
+					break
+				}
+			}
+			return nil
+		})
+		mm.SetRecordedOfKind(func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error {
+			for i, m := range mocks {
+				if m == nil || m.Kind != kind {
+					continue
+				}
+				mc := m
+				idx := i
+				if !visit(mc.Name, func() (*models.Mock, error) {
+					if idx == damageIdx {
+						return nil, errors.New("simulated spill read error")
+					}
+					return mc, nil
+				}) {
+					break
+				}
+			}
+			return nil
+		})
+	}
+
+	stagePair := func(fastMM, fullMM *MockManager, allMocks, gapMocks []*models.Mock, gapNames []string, damageIdx int) {
+		for idx, mm := range []*MockManager{fastMM, fullMM} {
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return t0.Add(6 * time.Second), true })
+			mm.ResetForReplaySession()
+			if idx == 0 {
+				// Fast path: ArmSetFence enables per-set FNV-128a query index.
+				mm.ArmSetFence()
+			}
+			wireWithOptionalDamage(mm, allMocks, damageIdx)
+			mm.SeedRecordedWindows([]models.TestWindow{
+				{TestCase: "tc-1", Start: t0, End: t0.Add(3 * time.Second)},
+				{TestCase: "tc-2", Start: t0.Add(10 * time.Second), End: t0.Add(15 * time.Second)},
+			})
+			t1Own := allMocks[12:13]
+			mm.SetMocksWithWindow(t1Own, gapMocks, models.BaseTime, t0.Add(15*time.Second))
+			mm.ServeExactTest("tc-1", t1Own)
+			mm.CloseActiveTestWindow()
+			mm.ServeExactPool(models.PoolKeyNone, gapNames)
+		}
+	}
+
+	fastMM := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	fullMM := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	t.Cleanup(fastMM.Close)
+	t.Cleanup(fullMM.Close)
+	fastDB := &countingRecordedSetDB{MockManager: fastMM}
+	fullDB := &unindexedRecordedSetDB{countingRecordedSetDB: &countingRecordedSetDB{MockManager: fullMM}}
+
+	hFast := httpint.New(zap.NewNop())
+	hFull := httpint.New(zap.NewNop())
+	rng := rand.New(rand.NewSource(20261227))
+
+	assertParityCall := func(phase string, step int, rawPath string, allMocks []*models.Mock) {
+		raw := makeRawReq(http.MethodGet, "api.local", rawPath, "", "", nil)
+		stFast, bFast, errFast := sendDynamicRawHTTPWithDeadline(t, hFast, fastDB, raw, 3*time.Second)
+		stFull, bFull, errFull := sendDynamicRawHTTPWithDeadline(t, hFull, fullDB, raw, 3*time.Second)
+		if (errFast == nil) != (errFull == nil) {
+			t.Fatalf("%s step %d (%s): err mismatch fast=%v full=%v", phase, step, rawPath, errFast, errFull)
+		}
+		if stFast != stFull || bFast != bFull {
+			t.Fatalf("%s step %d (%s): parity mismatch fast=(%d %q) full=(%d %q)", phase, step, rawPath, stFast, bFast, stFull, bFull)
+		}
+		for _, m := range allMocks {
+			if m == nil || m.Kind != models.HTTP {
+				continue
+			}
+			uFast := integrations.IsRecordingUsed(fastDB, m)
+			uFull := integrations.IsRecordingUsed(fullDB, m)
+			if uFast != uFull {
+				t.Fatalf("%s step %d (%s): used mark mismatch for %s fast=%v full=%v", phase, step, rawPath, m.Name, uFast, uFull)
+			}
+		}
+	}
+
+	// Phase 1: 40 random calls on staged set 1 (clean build).
+	all1, gap1, names1, specs1 := buildSet("s1", -1)
+	stagePair(fastMM, fullMM, all1, gap1, names1, -1)
+
+	// Collect IDs by category: per-test recorded (must hit set index and block
+	// cross-serve), gap recorded, other-route recorded, and fresh unrecorded.
+	var perTestIDs1, gapIDs1, otherIDs1 []string
+	for _, sp := range specs1 {
+		switch {
+		case sp.inGap:
+			gapIDs1 = append(gapIDs1, sp.paramVal)
+		case sp.method == http.MethodGet && sp.path == "/v1/records":
+			perTestIDs1 = append(perTestIDs1, sp.paramVal)
+		default:
+			otherIDs1 = append(otherIDs1, sp.paramVal)
+		}
+	}
+
+	var fastLoadsAfterBuild int64
+	for step := 0; step < 40; step++ {
+		var uid string
+		switch rng.Intn(4) {
+		case 0:
+			// Recorded per-test ID on same route: MUST be known (refused cross-serve).
+			uid = perTestIDs1[rng.Intn(len(perTestIDs1))]
+		case 1:
+			// Recorded gap ID: exact own match.
+			uid = gapIDs1[rng.Intn(len(gapIDs1))]
+		case 2:
+			// Recorded on another route/method: NOT known on GET /v1/records.
+			uid = otherIDs1[rng.Intn(len(otherIDs1))]
+		default:
+			// Fresh unrecorded UUID.
+			uid = deterministicTestUUIDv4("rand-p1-fresh", step+1000)
+		}
+		pathPrefix := "/v1/records"
+		if rng.Intn(3) == 0 {
+			pathPrefix = "/v1/records/"
+		}
+		rawPath := pathPrefix + "?customer_id=" + uid
+		if rng.Intn(3) == 0 {
+			rawPath += fmt.Sprintf("&cursor=cur_live_%012d", step)
+		}
+		assertParityCall("phase1", step, rawPath, all1)
+		if step == 5 {
+			fastLoadsAfterBuild = fastDB.reqOnlyLoads.Load()
+		}
+	}
+	if fastLoadsAfterBuild == 0 {
+		t.Fatalf("phase1: fastDB never built query index (reqOnlyLoads=0)")
+	}
+	if delta := fastDB.reqOnlyLoads.Load() - fastLoadsAfterBuild; delta != 0 {
+		t.Fatalf("phase1: fastDB did %d extra loads after index build, want 0", delta)
+	}
+	if fullDB.reqOnlyLoads.Load() <= fastDB.reqOnlyLoads.Load() {
+		t.Fatalf("phase1: expected fullDB loads (%d) > fastDB loads (%d)", fullDB.reqOnlyLoads.Load(), fastDB.reqOnlyLoads.Load())
+	}
+
+	// Phase 2: Restage with brand-new set 2 (old IDs removed, new IDs added).
+	all2, gap2, names2, specs2 := buildSet("s2", -1)
+	stagePair(fastMM, fullMM, all2, gap2, names2, -1)
+	fastLoadsBeforeP2 := fastDB.reqOnlyLoads.Load()
+
+	var perTestIDs2 []string
+	for _, sp := range specs2 {
+		if !sp.inGap && sp.method == http.MethodGet && sp.path == "/v1/records" {
+			perTestIDs2 = append(perTestIDs2, sp.paramVal)
+		}
+	}
+	var fastLoadsAfterP2Build int64
+	for step := 0; step < 20; step++ {
+		var uid string
+		switch step % 4 {
+		case 0:
+			// Old set 1 per-test ID (MUST no longer be treated as recorded after restage!).
+			uid = perTestIDs1[step%len(perTestIDs1)]
+		case 1:
+			// New set 2 per-test ID (MUST be treated as recorded after restage!).
+			uid = perTestIDs2[step%len(perTestIDs2)]
+		case 2:
+			uid = deterministicTestUUIDv4("rand-p2-fresh", step+2000)
+		default:
+			uid = specs2[step%12].paramVal
+		}
+		assertParityCall("phase2_restage", step, "/v1/records?customer_id="+uid, all2)
+		if step == 4 {
+			fastLoadsAfterP2Build = fastDB.reqOnlyLoads.Load()
+		}
+	}
+	if fastLoadsAfterP2Build <= fastLoadsBeforeP2 {
+		t.Fatalf("phase2_restage: fastDB did not rebuild index after restage (before=%d after=%d)", fastLoadsBeforeP2, fastLoadsAfterP2Build)
+	}
+	if delta := fastDB.reqOnlyLoads.Load() - fastLoadsAfterP2Build; delta != 0 {
+		t.Fatalf("phase2_restage: fastDB did %d extra loads after post-restage build, want 0", delta)
+	}
+
+	// Phase 3: Damaged recording (load error on index 14) + concurrent calls.
+	all3, gap3, names3, specs3 := buildSet("s3", 14)
+	stagePair(fastMM, fullMM, all3, gap3, names3, 14)
+	for step := 0; step < 15; step++ {
+		var uid string
+		switch step % 3 {
+		case 0:
+			// Undamaged per-test ID on same route (index 13 != 14).
+			uid = specs3[13].paramVal
+		case 1:
+			// Damaged per-test ID (index 14 returns load error -> both paths treat as not-known).
+			uid = specs3[14].paramVal
+		default:
+			uid = deterministicTestUUIDv4("rand-p3-fresh", step+3000)
+		}
+		assertParityCall("phase3_loaderr", step, "/v1/records?customer_id="+uid, all3)
+	}
+
+	// Concurrent fresh-id calls against damaged set must not serialize/hang.
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			uid := deterministicTestUUIDv4("rand-p3-conc", id+4000)
+			st, _, err := sendDynamicRawHTTPWithDeadline(t, hFast, fastDB, makeRawReq(http.MethodGet, "api.local", "/v1/records?customer_id="+uid, "", "", nil), 3*time.Second)
+			if err != nil || st != http.StatusOK {
+				errs <- fmt.Errorf("conc goroutine %d: status=%d err=%v", id, st, err)
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Fatal(e)
+	}
+	t.Logf("Q17_QUERY_INDEX_PARITY phase1FastLoads=%d phase1FullLoads=%d phase2FastPostRestageDelta=0 phase3LoadErrAndConcOK=1",
+		fastLoadsAfterBuild, fullDB.reqOnlyLoads.Load())
 }

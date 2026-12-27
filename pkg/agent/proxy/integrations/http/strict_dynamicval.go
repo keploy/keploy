@@ -2308,7 +2308,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 		}
 
 		var seen map[*models.Mock]struct{}
-		outsideReadMemo := outsideReadMemoOrNew(ctx)
+		outsideReadMemo := newOutsideReadPoolMemo(ctx)
 		judgedSteps := 0
 		evalOne := func(m *models.Mock, nonDateEqualLeaves, maxEqual int, cursorUnserved bool, sourceELB *equalLeafBucket) (stopNow bool, err error) {
 			if m == nil || m.Spec.HTTPReq == nil || hasVariables(m) {
@@ -5453,24 +5453,26 @@ const maxHTTPOutsideQueryIndexEntries = 200000
 type httpSetOutsideQuerySlot struct{}
 
 type httpSetOutsideQueryState struct {
-	buildMu  sync.Mutex
-	mu       sync.Mutex
-	built    bool
-	builtKey uint64
-	hashes   map[[16]byte]struct{}
+	mu        sync.Mutex
+	built     bool
+	builtKey  uint64
+	failedKey uint64
+	building  chan struct{}
+	hashes    map[[16]byte]struct{}
 }
 
 func (s *httpSetOutsideQueryState) invalidateIfStale(db integrations.MockMemDb) bool {
 	curKey, ok := httpKnownSetKey(db)
 	stale := !ok || curKey == 0 || !integrations.KeptGeneration(curKey)
 	s.mu.Lock()
-	if !s.built {
+	if !s.built && s.failedKey == 0 {
 		s.mu.Unlock()
 		return true
 	}
-	if stale || curKey != s.builtKey {
+	if stale || (s.built && curKey != s.builtKey) || (s.failedKey != 0 && curKey != s.failedKey) {
 		s.built = false
 		s.builtKey = 0
+		s.failedKey = 0
 		s.hashes = nil
 		s.mu.Unlock()
 		return true
@@ -5506,41 +5508,40 @@ func httpOutsideQueryHash(method, normPath, param, val string) [16]byte {
 	return out
 }
 
-// hasQueryParamValueInRecordedSetForOutsideRead checks whether any recorded
-// HTTP request on the same route carries query param=val, walking requests
-// only (never decoding spilled response bodies) and treating load errors as
-// not-known so a failed spill read never falsely refuses a fresh outside read.
-// When the store exposes a stable recorded-set key and Keep storage, the set's
-// HTTP query-value hashes are built once per staged set and invalidated via
-// WhenRestaged so repeated outside polls stay O(1) with zero extra disk loads.
-func hasQueryParamValueInRecordedSetForOutsideRead(ctx context.Context, mockDb integrations.MockMemDb, pool []*models.Mock, method, livePath, param, val string) bool {
-	if param == "" || val == "" {
+func httpMockHasQueryParamValue(m *models.Mock, method, normLive, param, val string) bool {
+	if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil || string(m.Spec.HTTPReq.Method) != method {
 		return false
 	}
-	normLive := normalizeExactPath(livePath)
-	matchMock := func(m *models.Mock) bool {
-		if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil || string(m.Spec.HTTPReq.Method) != method {
-			return false
-		}
-		rp, rq := recordedStrictURL(m)
-		if normalizeExactPath(rp) != normLive {
-			return false
-		}
-		for _, rv := range rq[param] {
-			if rv == val {
-				return true
-			}
-		}
+	rp, rq := recordedStrictURL(m)
+	if normalizeExactPath(rp) != normLive {
 		return false
 	}
-	for _, m := range pool {
-		if matchMock(m) {
+	for _, rv := range rq[param] {
+		if rv == val {
 			return true
 		}
 	}
-	if mockDb == nil {
-		return false
+	return false
+}
+
+// hasQueryParamValueInRecordedSetOnly checks the staged recorded set (excluding
+// any caller-local pool slice) for an HTTP request on method+livePath carrying
+// query param=val, walking requests only (never decoding spilled response
+// bodies) and treating load errors as not-known. When the store exposes a
+// stable recorded-set key and Keep storage, the set's HTTP query-value hashes
+// are built once per staged set via ctx-aware singleflight and invalidated via
+// WhenRestaged. If a build cannot be kept (load error or entry cap exceeded),
+// failedKey records the generation so later callers walk in parallel without
+// serializing behind a mutex. complete reports whether the check had no load
+// error or cancellation.
+func hasQueryParamValueInRecordedSetOnly(ctx context.Context, mockDb integrations.MockMemDb, method, livePath, param, val string) (bool, bool) {
+	if mockDb == nil || param == "" || val == "" {
+		return false, true
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return false, false
+	}
+	normLive := normalizeExactPath(livePath)
 	var st *httpSetOutsideQueryState
 	if v, kept := integrations.Keep(mockDb, httpSetOutsideQuerySlot{}, func() any {
 		return &httpSetOutsideQueryState{}
@@ -5550,29 +5551,41 @@ func hasQueryParamValueInRecordedSetForOutsideRead(ctx context.Context, mockDb i
 	curKey, curOK := httpKnownSetKey(mockDb)
 	targetHash := httpOutsideQueryHash(method, normLive, param, val)
 	if st != nil && curOK && curKey != 0 && integrations.KeptGeneration(curKey) {
-		st.mu.Lock()
-		if st.built && st.builtKey == curKey {
-			_, hit := st.hashes[targetHash]
-			st.mu.Unlock()
-			return hit
-		}
-		st.mu.Unlock()
-
-		st.buildMu.Lock()
-		defer st.buildMu.Unlock()
-
-		curKey, curOK = httpKnownSetKey(mockDb)
-		if curOK && curKey != 0 && integrations.KeptGeneration(curKey) {
+		for {
+			curKey, curOK = httpKnownSetKey(mockDb)
+			if !curOK || curKey == 0 || !integrations.KeptGeneration(curKey) {
+				break
+			}
 			st.mu.Lock()
 			if st.built && st.builtKey == curKey {
 				_, hit := st.hashes[targetHash]
 				st.mu.Unlock()
-				return hit
+				return hit, true
 			}
+			if st.failedKey == curKey {
+				st.mu.Unlock()
+				break
+			}
+			if waitCh := st.building; waitCh != nil {
+				st.mu.Unlock()
+				if ctx != nil {
+					select {
+					case <-waitCh:
+					case <-ctx.Done():
+						return false, false
+					}
+				} else {
+					<-waitCh
+				}
+				continue
+			}
+			ch := make(chan struct{})
+			st.building = ch
 			st.mu.Unlock()
 
 			hashes := make(map[[16]byte]struct{}, 64)
 			cleanBuild := true
+			sawLoadErr := false
 			found := false
 			visit := func(_ string, load func() (*models.Mock, error)) bool {
 				if ctx != nil && ctx.Err() != nil {
@@ -5582,6 +5595,7 @@ func hasQueryParamValueInRecordedSetForOutsideRead(ctx context.Context, mockDb i
 				m, err := load()
 				if err != nil {
 					cleanBuild = false
+					sawLoadErr = true
 					return true
 				}
 				if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil {
@@ -5621,43 +5635,64 @@ func hasQueryParamValueInRecordedSetForOutsideRead(ctx context.Context, mockDb i
 					whole = true
 				}
 			}
-			if cleanBuild && whole && err == nil {
-				afterKey, afterOK := httpKnownSetKey(mockDb)
-				if afterOK && afterKey == curKey && integrations.KeptGeneration(curKey) {
-					st.mu.Lock()
-					st.hashes = hashes
-					st.builtKey = curKey
-					st.built = true
-					st.mu.Unlock()
-					st.armWhenRestaged(mockDb)
-				}
+			ctxCanceled := ctx != nil && ctx.Err() != nil
+			armRestage := false
+			afterKey, afterOK := httpKnownSetKey(mockDb)
+			sameGen := afterOK && afterKey == curKey && integrations.KeptGeneration(curKey)
+			st.mu.Lock()
+			if cleanBuild && whole && err == nil && !ctxCanceled && sameGen {
+				st.hashes = hashes
+				st.builtKey = curKey
+				st.failedKey = 0
+				st.built = true
+				armRestage = true
+			} else if !cleanBuild && !ctxCanceled && sameGen {
+				st.failedKey = curKey
+				armRestage = true
 			}
-			return found
+			if st.building == ch {
+				st.building = nil
+			}
+			st.mu.Unlock()
+			close(ch)
+			if armRestage {
+				st.armWhenRestaged(mockDb)
+			}
+			return found, !sawLoadErr && !ctxCanceled && err == nil && whole
 		}
 	}
 
 	found := false
+	sawLoadErr := false
 	visit := func(_ string, load func() (*models.Mock, error)) bool {
 		if ctx != nil && ctx.Err() != nil {
 			return false
 		}
 		m, err := load()
 		if err != nil {
+			sawLoadErr = true
 			return true
 		}
-		if matchMock(m) {
+		if httpMockHasQueryParamValue(m, method, normLive, param, val) {
 			found = true
 			return false
 		}
 		return true
 	}
-	if whole, err := integrations.RangeAllRecordedSetRequestsOnly(mockDb, visit); err != nil {
-		return found
-	} else if found || whole {
-		return found
+	whole, err := integrations.RangeAllRecordedSetRequestsOnly(mockDb, visit)
+	ctxCanceled := ctx != nil && ctx.Err() != nil
+	if err != nil {
+		return found, false
 	}
-	_, _ = integrations.RangeRecordedSet(mockDb, models.HTTP, visit)
-	return found
+	if found {
+		return true, true
+	}
+	if whole {
+		return false, !sawLoadErr && !ctxCanceled
+	}
+	w2, err2 := integrations.RangeRecordedSet(mockDb, models.HTTP, visit)
+	ctxCanceled = ctx != nil && ctx.Err() != nil
+	return found, found || (!sawLoadErr && !ctxCanceled && err2 == nil && w2)
 }
 
 func (s *dynamicEvalState) noteUnclearKindMoved(field, reason string, kind dynamicval.Kind, movedClock bool) {
