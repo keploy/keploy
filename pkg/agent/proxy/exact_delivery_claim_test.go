@@ -119,6 +119,17 @@ func c11DeliveryFixtures(t *testing.T) []struct {
 								},
 							},
 						},
+						MySQLResponses: []mysql.Response{
+							{
+								PacketBundle: mysql.PacketBundle{
+									Header: &mysql.PacketInfo{Type: "TextResultSet"},
+									Message: &mysql.TextResultSet{
+										ColumnCount: 1,
+										Rows:        []*mysql.TextRow{{Values: []mysql.ColumnEntry{{Name: "id", Value: "job-1"}}}},
+									},
+								},
+							},
+						},
 						ReqTimestampMock: req,
 						ResTimestampMock: res,
 					},
@@ -149,7 +160,18 @@ func c11DeliveryFixtures(t *testing.T) []struct {
 							"requestOperation": "COM_STMT_EXECUTE",
 							"lifetime":         models.MetadataLifetimePerTest,
 						},
-						MySQLRequests:    []mysql.Request{execReq},
+						MySQLRequests: []mysql.Request{execReq},
+						MySQLResponses: []mysql.Response{
+							{
+								PacketBundle: mysql.PacketBundle{
+									Header: &mysql.PacketInfo{Type: "BinaryProtocolResultSet"},
+									Message: &mysql.BinaryProtocolResultSet{
+										ColumnCount: 1,
+										Rows:        []*mysql.BinaryRow{{Values: []mysql.ColumnEntry{{Name: "id", Value: "job-1"}}}},
+									},
+								},
+							},
+						},
 						ReqTimestampMock: req,
 						ResTimestampMock: res,
 					},
@@ -459,6 +481,17 @@ func TestExactPoolDelivery_ReleaseExactTestAndNextSetReset(t *testing.T) {
 						},
 					},
 				},
+				MySQLResponses: []mysql.Response{
+					{
+						PacketBundle: mysql.PacketBundle{
+							Header: &mysql.PacketInfo{Type: "TextResultSet"},
+							Message: &mysql.TextResultSet{
+								ColumnCount: 1,
+								Rows:        []*mysql.TextRow{{Values: []mysql.ColumnEntry{{Name: "id", Value: "job-disk"}}}},
+							},
+						},
+					},
+				},
 				ReqTimestampMock: reqAt,
 				ResTimestampMock: resAt,
 			},
@@ -552,43 +585,166 @@ func TestExactPoolDelivery_ConcurrentRace(t *testing.T) {
 	reqAt := exactT0.Add(60 * time.Millisecond)
 	resAt := exactT0.Add(65 * time.Millisecond)
 
-	for iter := 0; iter < 10; iter++ {
-		deliv := bootSQSJSONDelivery("sqs-race", reqAt, resAt, `{"Messages":[{"MessageId":"race","Body":"once"}]}`)
-		mm := stagedManager(t, []*models.Mock{deliv}, nil)
-		mm.SetPoolNames([]string{deliv.Name})
-		mm.ServeExactPool(models.PoolKeyNone, []string{deliv.Name})
+	// Subtest 1: deterministic two-phase race (omitted test claims concurrently,
+	// then pause attempts concurrently) — fails on untouched base (wins == 2).
+	t.Run("phased_test_then_pause_single_win", func(t *testing.T) {
+		for iter := 0; iter < 5; iter++ {
+			deliv := bootSQSJSONDelivery("sqs-race-phased", reqAt, resAt, `{"Messages":[{"MessageId":"race","Body":"once"}]}`)
+			mm := stagedManager(t, []*models.Mock{deliv}, nil)
+			mm.SetPoolNames([]string{deliv.Name})
+			mm.ServeExactPool(models.PoolKeyNone, []string{deliv.Name})
+			mm.ServeExactTestConcurrent("omitted-race", nil, []*models.Mock{deliv})
 
-		var wins atomic.Int64
-		var wg sync.WaitGroup
-		start := make(chan struct{})
+			var wins atomic.Int64
+			runBurst := func() {
+				var wg sync.WaitGroup
+				start := make(chan struct{})
+				for g := 0; g < 4; g++ {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						<-start
+						for j := 0; j < 10; j++ {
+							_, _, _ = mm.OutsideTestPool(models.HTTP)
+							_, _ = mm.GetFilteredMocksInWindow()
+							if mm.DeleteFilteredMock(*deliv) {
+								wins.Add(1)
+							}
+						}
+					}()
+				}
+				close(start)
+				wg.Wait()
+			}
 
-		// Concurrent consumers and view transitions (pause <-> omitted test).
-		for g := 0; g < 4; g++ {
+			runBurst()
+			if got := wins.Load(); got != 1 {
+				t.Fatalf("iter %d phase 1 (test): wins = %d, want 1", iter, got)
+			}
+			mm.ServeExactPool(models.PoolKeyNone, []string{deliv.Name})
+			runBurst()
+			if got := wins.Load(); got != 1 {
+				t.Fatalf("iter %d phase 2 (pause after test): wins = %d, want 1", iter, got)
+			}
+		}
+	})
+
+	// Subtest 2: unbarriered concurrent view transitions + consumers under -race.
+	t.Run("concurrent_view_switch_race", func(t *testing.T) {
+		for iter := 0; iter < 10; iter++ {
+			deliv := bootSQSJSONDelivery("sqs-race", reqAt, resAt, `{"Messages":[{"MessageId":"race","Body":"once"}]}`)
+			mm := stagedManager(t, []*models.Mock{deliv}, nil)
+			mm.SetPoolNames([]string{deliv.Name})
+			mm.ServeExactPool(models.PoolKeyNone, []string{deliv.Name})
+
+			var wins atomic.Int64
+			var wg sync.WaitGroup
+			start := make(chan struct{})
+
+			for g := 0; g < 4; g++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-start
+					for j := 0; j < 20; j++ {
+						_, _, _ = mm.OutsideTestPool(models.HTTP)
+						_, _ = mm.GetFilteredMocksInWindow()
+						if mm.DeleteFilteredMock(*deliv) {
+							wins.Add(1)
+						}
+					}
+				}()
+			}
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
 				<-start
-				for j := 0; j < 20; j++ {
-					_, _, _ = mm.OutsideTestPool(models.HTTP)
-					_, _ = mm.GetFilteredMocksInWindow()
-					if mm.DeleteFilteredMock(*deliv) {
-						wins.Add(1)
-					}
-				}
+				mm.ServeExactTestConcurrent("omitted-race", nil, []*models.Mock{deliv})
+				mm.ServeExactPool(models.PoolKeyNone, []string{deliv.Name})
 			}()
-		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			<-start
-			mm.ServeExactTestConcurrent("omitted-race", nil, []*models.Mock{deliv})
-			mm.ServeExactPool(models.PoolKeyNone, []string{deliv.Name})
-		}()
-		close(start)
-		wg.Wait()
+			close(start)
+			wg.Wait()
 
-		if got := wins.Load(); got != 1 {
-			t.Fatalf("iter %d: concurrent test/pause delivery wins = %d, want 1", iter, got)
+			if got := wins.Load(); got != 1 {
+				t.Fatalf("iter %d: concurrent test/pause delivery wins = %d, want 1", iter, got)
+			}
 		}
+	})
+}
+
+// TestExactPoolDelivery_EmptyPollsNotMarked verifies that empty/idle polls
+// (empty SQS ReceiveMessage and 0-row MySQL SKIP LOCKED) are NOT marked in
+// deliveryUsed and keep answering across startup, pause, and test views.
+func TestExactPoolDelivery_EmptyPollsNotMarked(t *testing.T) {
+	reqAt := exactT0.Add(60 * time.Millisecond)
+	resAt := exactT0.Add(65 * time.Millisecond)
+
+	emptySQS := bootSQSJSONDelivery("sqs-empty-poll", reqAt, resAt, `{}`)
+	emptyMySQL := &models.Mock{
+		Version: models.GetVersion(),
+		Name:    "mysql-empty-poll",
+		Kind:    models.MySQL,
+		Spec: models.MockSpec{
+			Metadata: map[string]string{
+				"type":             "mocks",
+				"requestOperation": "COM_QUERY",
+				"lifetime":         models.MetadataLifetimePerTest,
+			},
+			MySQLRequests: []mysql.Request{
+				{
+					PacketBundle: mysql.PacketBundle{
+						Header:  &mysql.PacketInfo{Type: "COM_QUERY"},
+						Message: &mysql.QueryPacket{Query: "SELECT id FROM solid_queue_ready_executions LIMIT 3 FOR UPDATE SKIP LOCKED"},
+					},
+				},
+			},
+			MySQLResponses: []mysql.Response{
+				{
+					PacketBundle: mysql.PacketBundle{
+						Header:  &mysql.PacketInfo{Type: "TextResultSet"},
+						Message: &mysql.TextResultSet{ColumnCount: 1},
+					},
+				},
+			},
+			ReqTimestampMock: reqAt,
+			ResTimestampMock: resAt,
+		},
+		TestModeInfo: models.TestModeInfo{IsFiltered: true},
+	}
+	emptyMySQL.DeriveLifetime()
+
+	for _, poll := range []*models.Mock{emptySQS, emptyMySQL} {
+		t.Run(poll.Name, func(t *testing.T) {
+			if models.IsMessageDelivery(poll) {
+				t.Fatalf("%s must not be classified as IsMessageDelivery", poll.Name)
+			}
+			mm := stagedManager(t, []*models.Mock{poll}, nil)
+			mm.SetPoolNames([]string{poll.Name})
+			mm.ServeExactWorker([]string{poll.Name})
+			mm.ServeExactPool("startup", []string{poll.Name})
+
+			// Consumed in startup pause -> worker recording stays available (not deliveryUsed).
+			if !mm.DeleteFilteredMock(*poll) {
+				t.Fatalf("startup pause failed to serve %s", poll.Name)
+			}
+			// Next pause still sees and serves it.
+			mm.ServeExactPool("gap-1", []string{poll.Name})
+			pool, _, ok := mm.OutsideTestPool(poll.Kind)
+			if !ok || !containsMockName(pool, poll.Name) {
+				t.Fatalf("gap-1 must still offer empty poll %s", poll.Name)
+			}
+			if !mm.DeleteFilteredMock(*poll) {
+				t.Fatalf("gap-1 failed to re-serve empty poll %s", poll.Name)
+			}
+			// Omitted test still sees it as a candidate (never hidden by deliveryUsed).
+			mm.ServeExactTestConcurrent("omitted-1", nil, []*models.Mock{poll})
+			inTest, err := mm.GetFilteredMocksInWindow()
+			if err != nil {
+				t.Fatalf("GetFilteredMocksInWindow: %v", err)
+			}
+			if !containsMockName(inTest, poll.Name) {
+				t.Fatalf("omitted-1 must still see empty poll %s", poll.Name)
+			}
+		})
 	}
 }

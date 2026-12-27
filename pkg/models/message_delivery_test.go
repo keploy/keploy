@@ -440,59 +440,11 @@ func (noopDeliveryPayloadSource) SetPayloadMutator(PayloadMutator) {}
 func (noopDeliveryPayloadSource) PayloadMutator() PayloadMutator   { return nil }
 
 func mysqlQueryDeliveryMock(name, query string) *Mock {
-	m := &Mock{
-		Version: "api.keploy.io/v1beta1",
-		Name:    name,
-		Kind:    MySQL,
-		Spec: MockSpec{
-			Metadata: map[string]string{
-				"type":             "mocks",
-				"requestOperation": "COM_QUERY",
-				"lifetime":         MetadataLifetimePerTest,
-			},
-			MySQLRequests: []mysql.Request{
-				{
-					PacketBundle: mysql.PacketBundle{
-						Header:  &mysql.PacketInfo{Type: "COM_QUERY"},
-						Message: &mysql.QueryPacket{Query: query},
-					},
-				},
-			},
-		},
-	}
-	m.DeriveLifetime()
-	return m
+	return mysqlQueryMockWithResp(name, query, mysqlTextRowResp(true))
 }
 
 func mysqlExecDeliveryMock(name, storedQuery string, byValue bool) *Mock {
-	var msg any = &mysql.StmtExecutePacket{StatementID: 1}
-	if byValue {
-		msg = mysql.StmtExecutePacket{StatementID: 1}
-	}
-	req := mysql.Request{
-		PacketBundle: mysql.PacketBundle{
-			Header:  &mysql.PacketInfo{Type: "COM_STMT_EXECUTE"},
-			Message: msg,
-		},
-	}
-	if storedQuery != "" {
-		req.SetStoredQuery(storedQuery)
-	}
-	m := &Mock{
-		Version: "api.keploy.io/v1beta1",
-		Name:    name,
-		Kind:    MySQL,
-		Spec: MockSpec{
-			Metadata: map[string]string{
-				"type":             "mocks",
-				"requestOperation": "COM_STMT_EXECUTE",
-				"lifetime":         MetadataLifetimePerTest,
-			},
-			MySQLRequests: []mysql.Request{req},
-		},
-	}
-	m.DeriveLifetime()
-	return m
+	return mysqlExecMockWithResp(name, storedQuery, byValue, mysqlBinaryRowResp(true))
 }
 
 func TestIsMessageDelivery_MySQLSkipLocked(t *testing.T) {
@@ -559,8 +511,27 @@ func TestIsMessageDelivery_MySQLSkipLocked(t *testing.T) {
 		{
 			name: "COM_QUERY LegacyQuery fallback FOR UPDATE SKIP LOCKED",
 			mock: func() *Mock {
-				m := mysqlQueryDeliveryMock("my-legacy", "")
-				m.Spec.MySQLRequests[0].Message = &mysql.QueryPacket{LegacyQuery: "SELECT id FROM jobs LIMIT 1 FOR UPDATE SKIP LOCKED"}
+				m := &Mock{
+					Version: "api.keploy.io/v1beta1",
+					Name:    "my-legacy",
+					Kind:    MySQL,
+					Spec: MockSpec{
+						Metadata: map[string]string{
+							"type":             "mocks",
+							"requestOperation": "COM_QUERY",
+							"lifetime":         MetadataLifetimePerTest,
+						},
+						MySQLRequests: []mysql.Request{
+							{
+								PacketBundle: mysql.PacketBundle{
+									Header:  &mysql.PacketInfo{Type: "COM_QUERY"},
+									Message: &mysql.QueryPacket{LegacyQuery: "SELECT id FROM jobs LIMIT 1 FOR UPDATE SKIP LOCKED"},
+								},
+							},
+						},
+						MySQLResponses: mysqlTextRowResp(true),
+					},
+				}
 				m.DeriveLifetime()
 				return m
 			}(),
@@ -723,5 +694,228 @@ func TestIsMessageDelivery_MySQLSkipLocked(t *testing.T) {
 	onDiskNo.LeavePayloadOnDisk(src, PayloadAt{Name: onDiskNo.Name})
 	if IsMessageDelivery(onDiskNo) {
 		t.Fatal("on-disk plain MySQL SELECT must remain IsMessageDelivery=false")
+	}
+}
+
+func mysqlQueryMockWithResp(name, query string, resps []mysql.Response) *Mock {
+	m := &Mock{
+		Version: "api.keploy.io/v1beta1",
+		Name:    name,
+		Kind:    MySQL,
+		Spec: MockSpec{
+			Metadata: map[string]string{
+				"type":             "mocks",
+				"requestOperation": "COM_QUERY",
+				"lifetime":         MetadataLifetimePerTest,
+			},
+			MySQLRequests: []mysql.Request{
+				{
+					PacketBundle: mysql.PacketBundle{
+						Header:  &mysql.PacketInfo{Type: "COM_QUERY"},
+						Message: &mysql.QueryPacket{Query: query},
+					},
+				},
+			},
+			MySQLResponses: resps,
+		},
+	}
+	m.DeriveLifetime()
+	return m
+}
+
+func mysqlExecMockWithResp(name, storedQuery string, byValue bool, resps []mysql.Response) *Mock {
+	var msg any = &mysql.StmtExecutePacket{StatementID: 1}
+	if byValue {
+		msg = mysql.StmtExecutePacket{StatementID: 1}
+	}
+	req := mysql.Request{
+		PacketBundle: mysql.PacketBundle{
+			Header:  &mysql.PacketInfo{Type: "COM_STMT_EXECUTE"},
+			Message: msg,
+		},
+	}
+	if storedQuery != "" {
+		req.SetStoredQuery(storedQuery)
+	}
+	m := &Mock{
+		Version: "api.keploy.io/v1beta1",
+		Name:    name,
+		Kind:    MySQL,
+		Spec: MockSpec{
+			Metadata: map[string]string{
+				"type":             "mocks",
+				"requestOperation": "COM_STMT_EXECUTE",
+				"lifetime":         MetadataLifetimePerTest,
+			},
+			MySQLRequests:  []mysql.Request{req},
+			MySQLResponses: resps,
+		},
+	}
+	m.DeriveLifetime()
+	return m
+}
+
+func mysqlTextRowResp(withRow bool) []mysql.Response {
+	rs := &mysql.TextResultSet{
+		ColumnCount: 1,
+		Columns:     []*mysql.ColumnDefinition41{{Name: "id"}},
+	}
+	if withRow {
+		rs.Rows = []*mysql.TextRow{{Values: []mysql.ColumnEntry{{Name: "id", Value: "job-1"}}}}
+	}
+	return []mysql.Response{{
+		PacketBundle: mysql.PacketBundle{
+			Header:  &mysql.PacketInfo{Type: "TextResultSet"},
+			Message: rs,
+		},
+	}}
+}
+
+func mysqlBinaryRowResp(withRow bool) []mysql.Response {
+	rs := &mysql.BinaryProtocolResultSet{
+		ColumnCount: 1,
+		Columns:     []*mysql.ColumnDefinition41{{Name: "id"}},
+	}
+	if withRow {
+		rs.Rows = []*mysql.BinaryRow{{Values: []mysql.ColumnEntry{{Name: "id", Value: "job-1"}}}}
+	}
+	return []mysql.Response{{
+		PacketBundle: mysql.PacketBundle{
+			Header:  &mysql.PacketInfo{Type: "BinaryProtocolResultSet"},
+			Message: rs,
+		},
+	}}
+}
+
+func mysqlOKResp(affected uint64) []mysql.Response {
+	return []mysql.Response{{
+		PacketBundle: mysql.PacketBundle{
+			Header:  &mysql.PacketInfo{Type: "OK"},
+			Message: &mysql.OKPacket{AffectedRows: affected},
+		},
+	}}
+}
+
+func mysqlERRResp() []mysql.Response {
+	return []mysql.Response{{
+		PacketBundle: mysql.PacketBundle{
+			Header:  &mysql.PacketInfo{Type: "ERR"},
+			Message: &mysql.ERRPacket{ErrorCode: 1213, ErrorMessage: "deadlock"},
+		},
+	}}
+}
+
+func TestIsMessageDelivery_MySQLSkipLockedResponsePayload(t *testing.T) {
+	const solidQueueSQL = "SELECT id FROM solid_queue_ready_executions ORDER BY id LIMIT 3 FOR UPDATE SKIP LOCKED"
+	const deleteSkipSQL = "DELETE FROM jobs WHERE id IN (SELECT id FROM jobs LIMIT 1 FOR UPDATE SKIP LOCKED)"
+
+	cases := []struct {
+		name string
+		mock *Mock
+		want bool
+	}{
+		{
+			name: "COM_QUERY empty TextResultSet is idle poll (not delivery)",
+			mock: mysqlQueryMockWithResp("my-empty-text", solidQueueSQL, mysqlTextRowResp(false)),
+			want: false,
+		},
+		{
+			name: "COM_QUERY 1-row TextResultSet is delivery",
+			mock: mysqlQueryMockWithResp("my-1row-text", solidQueueSQL, mysqlTextRowResp(true)),
+			want: true,
+		},
+		{
+			name: "COM_QUERY value TextResultSet 1-row is delivery",
+			mock: mysqlQueryMockWithResp("my-1row-text-val", solidQueueSQL, []mysql.Response{{
+				PacketBundle: mysql.PacketBundle{
+					Header: &mysql.PacketInfo{Type: "TextResultSet"},
+					Message: mysql.TextResultSet{
+						ColumnCount: 1,
+						Rows:        []*mysql.TextRow{{Values: []mysql.ColumnEntry{{Name: "id", Value: "1"}}}},
+					},
+				},
+			}}),
+			want: true,
+		},
+		{
+			name: "COM_STMT_EXECUTE empty BinaryProtocolResultSet is idle poll (not delivery)",
+			mock: mysqlExecMockWithResp("my-empty-bin", solidQueueSQL, false, mysqlBinaryRowResp(false)),
+			want: false,
+		},
+		{
+			name: "COM_STMT_EXECUTE 1-row BinaryProtocolResultSet is delivery",
+			mock: mysqlExecMockWithResp("my-1row-bin", solidQueueSQL, false, mysqlBinaryRowResp(true)),
+			want: true,
+		},
+		{
+			name: "COM_STMT_EXECUTE value BinaryProtocolResultSet 1-row is delivery",
+			mock: mysqlExecMockWithResp("my-1row-bin-val", solidQueueSQL, true, []mysql.Response{{
+				PacketBundle: mysql.PacketBundle{
+					Header: &mysql.PacketInfo{Type: "BinaryProtocolResultSet"},
+					Message: mysql.BinaryProtocolResultSet{
+						ColumnCount: 1,
+						Rows:        []*mysql.BinaryRow{{Values: []mysql.ColumnEntry{{Name: "id", Value: "1"}}}},
+					},
+				},
+			}}),
+			want: true,
+		},
+		{
+			name: "COM_QUERY DELETE SKIP LOCKED OKPacket AffectedRows 0 is not delivery",
+			mock: mysqlQueryMockWithResp("my-ok-0", deleteSkipSQL, mysqlOKResp(0)),
+			want: false,
+		},
+		{
+			name: "COM_QUERY DELETE SKIP LOCKED OKPacket AffectedRows 1 is delivery",
+			mock: mysqlQueryMockWithResp("my-ok-1", deleteSkipSQL, mysqlOKResp(1)),
+			want: true,
+		},
+		{
+			name: "COM_QUERY DELETE SKIP LOCKED value OKPacket AffectedRows 2 is delivery",
+			mock: mysqlQueryMockWithResp("my-ok-val", deleteSkipSQL, []mysql.Response{{
+				PacketBundle: mysql.PacketBundle{
+					Header:  &mysql.PacketInfo{Type: "OK"},
+					Message: mysql.OKPacket{AffectedRows: 2},
+				},
+			}}),
+			want: true,
+		},
+		{
+			name: "COM_QUERY SKIP LOCKED ERRPacket is not delivery",
+			mock: mysqlQueryMockWithResp("my-err", solidQueueSQL, mysqlERRResp()),
+			want: false,
+		},
+		{
+			name: "COM_QUERY SKIP LOCKED empty MySQLResponses is not delivery",
+			mock: mysqlQueryMockWithResp("my-no-resp", solidQueueSQL, nil),
+			want: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsMessageDelivery(tc.mock); got != tc.want {
+				t.Fatalf("IsMessageDelivery(%s) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+
+	// Negative result must be cached at DeriveLifetime and preserved on disk.
+	src := noopDeliveryPayloadSource{}
+	emptyOnDisk := mysqlQueryMockWithResp("my-empty-ondisk", solidQueueSQL, mysqlTextRowResp(false))
+	emptyOnDisk.LeavePayloadOnDisk(src, PayloadAt{Name: emptyOnDisk.Name})
+	if IsMessageDelivery(emptyOnDisk) {
+		t.Fatal("on-disk empty MySQL SKIP LOCKED poll must remain IsMessageDelivery=false")
+	}
+	if IsMessageDelivery(emptyOnDisk.IndexEntryFrom(src)) {
+		t.Fatal("IndexEntryFrom copy of empty MySQL SKIP LOCKED poll must remain IsMessageDelivery=false")
+	}
+
+	// Ordinary MySQL mock must cache deliveryNo so later mutation does not re-scan SQL.
+	plainCached := mysqlQueryMockWithResp("my-plain-cached", "INSERT INTO logs VALUES (1)", mysqlOKResp(1))
+	plainCached.Spec.MySQLRequests[0].Message = &mysql.QueryPacket{Query: solidQueueSQL}
+	plainCached.Spec.MySQLResponses = mysqlTextRowResp(true)
+	if IsMessageDelivery(plainCached) {
+		t.Fatal("DeriveLifetime must cache deliveryNo for ordinary MySQL mocks without re-scanning SQL")
 	}
 }

@@ -34,10 +34,10 @@ const (
 
 // cacheMessageDeliveryState computes and caches the built-in broker message
 // delivery classification once at ingest (DeriveLifetime) for kinds whose
-// detection parses payloads (Kafka frames and SQS ReceiveMessage bodies),
-// mirroring cacheReadThroughState by leaving ordinary non-broker mocks at
-// deliveryUnknown (0) so hot consume paths never re-parse large Kafka/SQS
-// payloads while non-broker TestModeInfo stays untouched.
+// detection parses payloads (Kafka frames, SQS ReceiveMessage bodies, and
+// MySQL SKIP LOCKED queries/responses) so hot consume paths never re-parse
+// large payloads and empty polls stay deliveryNo before payloads can leave
+// memory.
 func (m *Mock) cacheMessageDeliveryState() {
 	if m == nil || WindowBound(m.Kind) || m.TestModeInfo.Lifetime != LifetimePerTest || m.IsUndelivered() || m.IsProtocolPhase() {
 		return
@@ -57,17 +57,10 @@ func (m *Mock) cacheMessageDeliveryState() {
 		if m.Spec.HTTP2Req == nil || m.Spec.HTTP2Resp == nil || !isSQSReceiveMessageRequest(m.Spec.HTTP2Req.URL, m.Spec.HTTP2Req.Headers, m.Spec.HTTP2Req.Body) {
 			return
 		}
-	case KAFKA:
-		// Always cache Kafka mocks so hot consume paths never re-parse JSON frames.
-	case MySQL:
-		// Only cache positive MySQL SKIP LOCKED deliveries so ordinary MySQL
-		// mocks keep TestModeInfo.messageDeliveryState at deliveryUnknown (0)
-		// while SKIP LOCKED deliveries are preserved across on-disk elision.
-		if !isMySQLSkipLockedDelivery(m) {
-			return
-		}
-		m.TestModeInfo.messageDeliveryState = deliveryYes
-		return
+	case KAFKA, MySQL:
+		// Always cache Kafka and MySQL mocks (both deliveryYes and deliveryNo)
+		// so hot consume paths never re-scan SQL/JSON payloads and empty polls
+		// stay deliveryNo even if payloads later leave memory.
 	default:
 		return
 	}
@@ -150,10 +143,12 @@ func isBuiltInMessageDelivery(m *Mock) (isDelivery bool, cacheable bool) {
 // prepared-statement execution carrying a SKIP LOCKED row-locking clause
 // (e.g. SELECT ... FOR UPDATE SKIP LOCKED, FOR SHARE SKIP LOCKED, WITH ...
 // (SELECT ... FOR UPDATE SKIP LOCKED) ..., or MariaDB LOCK IN SHARE MODE
-// SKIP LOCKED). Matching PostgreSQL's isRecordedLockingRead semantics, plain
-// FOR UPDATE / FOR SHARE / NOWAIT and COM_STMT_PREPARE return false.
+// SKIP LOCKED) whose recorded response actually delivered at least one row
+// (or affected at least one row for UPDATE/DELETE ... SKIP LOCKED).
+// Empty/idle polls (0 rows, AffectedRows == 0, ERR, or missing response),
+// plain FOR UPDATE / FOR SHARE / NOWAIT, and COM_STMT_PREPARE return false.
 func isMySQLSkipLockedDelivery(m *Mock) bool {
-	if m == nil || m.Kind != MySQL || len(m.Spec.MySQLRequests) == 0 {
+	if m == nil || m.Kind != MySQL || len(m.Spec.MySQLRequests) == 0 || !hasMySQLDeliveryPayload(m.Spec.MySQLResponses) {
 		return false
 	}
 	for i := range m.Spec.MySQLRequests {
@@ -185,6 +180,42 @@ func isMySQLSkipLockedDelivery(m *Mock) bool {
 		}
 		if mysqlSQLHasSkipLocked(query) {
 			return true
+		}
+	}
+	return false
+}
+
+// hasMySQLDeliveryPayload reports whether at least one MySQL response packet
+// delivered rows (TextResultSet/BinaryProtocolResultSet with len(Rows) > 0)
+// or modified rows (OKPacket with AffectedRows > 0). Empty result sets,
+// AffectedRows == 0, ERR packets, and missing responses return false.
+func hasMySQLDeliveryPayload(resps []mysql.Response) bool {
+	for i := range resps {
+		switch msg := resps[i].Message.(type) {
+		case *mysql.TextResultSet:
+			if msg != nil && len(msg.Rows) > 0 {
+				return true
+			}
+		case mysql.TextResultSet:
+			if len(msg.Rows) > 0 {
+				return true
+			}
+		case *mysql.BinaryProtocolResultSet:
+			if msg != nil && len(msg.Rows) > 0 {
+				return true
+			}
+		case mysql.BinaryProtocolResultSet:
+			if len(msg.Rows) > 0 {
+				return true
+			}
+		case *mysql.OKPacket:
+			if msg != nil && msg.AffectedRows > 0 {
+				return true
+			}
+		case mysql.OKPacket:
+			if msg.AffectedRows > 0 {
+				return true
+			}
 		}
 	}
 	return false
