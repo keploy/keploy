@@ -187,6 +187,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 				// already-served status) instead of letting a wrong-distance
 				// literal exact or binary fuzzy match steal the call.
 				nowClock := integrations.AppClockNow(mockDb, time.Now())
+				appStartCutoff := genericAppStartCutoff(mockDb)
 				outsideClockDate := reqBuffContainsDateCandidate(reqBuff) &&
 					(poolHasClockShiftedDate(snap.filtered, reqBuff, nowClock) || poolHasClockShiftedDate(snap.unfiltered, reqBuff, nowClock))
 				outsideWrite := genericExactMatching(mockDb) && isGenericOutsideWriteRequest(mockDb, reqBuff)
@@ -201,21 +202,21 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					// spent mocks for changed writes, never steal test-owned
 					// filtered mocks on drift or via mock.Noise, and never fall
 					// back to binary similarity.
-					exactCandidate := pickOutsideGenericLiteralExact(snap, snap.filteredByKey[reqKey], sentReq, refused, cache, 1)
+					exactCandidate := pickOutsideGenericLiteralExact(snap, snap.filteredByKey[reqKey], sentReq, refused, cache, 1, appStartCutoff)
 					if exactCandidate == nil && len(snap.unkeyedFiltered) > 0 {
-						exactCandidate = pickOutsideGenericLiteralExact(snap, snap.unkeyedFiltered, sentReq, refused, cache, 1)
+						exactCandidate = pickOutsideGenericLiteralExact(snap, snap.unkeyedFiltered, sentReq, refused, cache, 1, appStartCutoff)
 					}
 					if exactCandidate == nil {
-						exactCandidate = pickOutsideGenericLiteralExact(snap, snap.unfilteredByKey[reqKey], sentReq, refused, cache, 0)
+						exactCandidate = pickOutsideGenericLiteralExact(snap, snap.unfilteredByKey[reqKey], sentReq, refused, cache, 0, appStartCutoff)
 					}
 					if exactCandidate == nil && len(snap.filteredByKey[reqKey]) > 0 {
-						exactCandidate = pickOutsideGenericLiteralExact(snap, snap.filteredByKey[reqKey], sentReq, refused, cache, 2)
+						exactCandidate = pickOutsideGenericLiteralExact(snap, snap.filteredByKey[reqKey], sentReq, refused, cache, 2, appStartCutoff)
 					}
 					if exactCandidate == nil && len(snap.unkeyedUnfiltered) > 0 {
-						exactCandidate = pickOutsideGenericLiteralExact(snap, snap.unkeyedUnfiltered, sentReq, refused, cache, 0)
+						exactCandidate = pickOutsideGenericLiteralExact(snap, snap.unkeyedUnfiltered, sentReq, refused, cache, 0, appStartCutoff)
 					}
 					if exactCandidate == nil && len(snap.unkeyedFiltered) > 0 {
-						exactCandidate = pickOutsideGenericLiteralExact(snap, snap.unkeyedFiltered, sentReq, refused, cache, 2)
+						exactCandidate = pickOutsideGenericLiteralExact(snap, snap.unkeyedFiltered, sentReq, refused, cache, 2, appStartCutoff)
 					}
 					if exactCandidate != nil && outsideClockDate && deferLiteralExactForClockShift(exactCandidate, reqBuff, nowClock) {
 						exactCandidate = nil
@@ -228,7 +229,8 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					var outsideScopeKey genericDynamicScopeKey
 					var outsideHasScope bool
 					exactIsUsed := matched != nil && (cache.isUsed(matched.Name) || integrations.IsRecordingUsed(mockDb, matched) || isOutsideServedOnDB(mockDb, matched))
-					if !outsideClockDate && (matched == nil || exactIsUsed) {
+					pause0Repeat := !appStartCutoff.IsZero() && exactIsUsed && isBeforeAppStartCutoff(matched, appStartCutoff)
+					if !outsideClockDate && (matched == nil || (exactIsUsed && !pause0Repeat)) {
 						if respDisk, okDisk := tryGenericOutsideExactDiskMock(ctx, logger, mockDb, reqBuff, sentReq, false); okDisk {
 							return true, respDisk, nil
 						}
@@ -236,20 +238,22 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					// If the only exact literal match is already used, check
 					// whether an unused fitting recording of the same shape
 					// remains; never override an equal repeat with a refusal
-					// or another entity's answer.
+					// or another entity's answer, and at app start never cross
+					// from a used Pause-0 recording into a later pause.
 					if (matched == nil || exactIsUsed) && len(snap.pool) > 0 {
 						if !dynBaseOptsReady {
 							dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
 							dynBaseOptsReady = true
 						}
 						altMatched, altExhausted, altRefusePause, altExactSwitchOK, altBindings, altScope, altHasScope := matchOutsideChangedWrite(ctx, mockDb, reqBuff, snap.pool, refused, cache, dynBaseOpts)
+						crossesAppStart := pause0Repeat && altMatched != nil && !isBeforeAppStartCutoff(altMatched, appStartCutoff)
 						if altRefusePause {
 							if !exactIsUsed {
 								outsideRefusePause = true
 							} else {
 								outsideExhausted = true
 							}
-						} else if altMatched != nil && (!exactIsUsed || (!altExhausted && altExactSwitchOK)) {
+						} else if altMatched != nil && !crossesAppStart && (!exactIsUsed || (!altExhausted && altExactSwitchOK)) {
 							matched = altMatched
 							outsideExhausted = altExhausted
 							outsideBindings = altBindings
@@ -308,10 +312,10 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						if !dynBaseOptsReady {
 							dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
 						}
-						ruleAFilt := orderOutsideGenericCandidates(snap.filtered, nil, cache, 1)
-						ruleAUnf := orderOutsideGenericCandidates(snap.unfiltered, nil, cache, 0)
+						ruleAFilt := orderOutsideGenericCandidates(snap.filtered, nil, cache, 1, appStartCutoff)
+						ruleAUnf := orderOutsideGenericCandidates(snap.unfiltered, nil, cache, 0, appStartCutoff)
 						if len(snap.filtered) > 0 {
-							if promoted := orderOutsideGenericCandidates(snap.filtered, nil, cache, 2); len(promoted) > 0 {
+							if promoted := orderOutsideGenericCandidates(snap.filtered, nil, cache, 2, appStartCutoff); len(promoted) > 0 {
 								ruleAUnf = append(ruleAUnf, promoted...)
 							}
 						}
@@ -326,7 +330,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					return false, nil, nil
 				}
 				if outsideClockDate && len(snap.filtered) > 0 {
-					ordered := orderOutsideGenericCandidates(snap.filtered, refused, cache, 1)
+					ordered := orderOutsideGenericCandidates(snap.filtered, refused, cache, 1, appStartCutoff)
 					if len(ordered) > 0 {
 						if !dynBaseOptsReady {
 							dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
@@ -341,9 +345,9 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					}
 				}
 				if matched == nil {
-					matched = pickOutsideGenericExact(snap, snap.filteredByKey[reqKey], sentReq, refused, cache, 1)
+					matched = pickOutsideGenericExact(snap, snap.filteredByKey[reqKey], sentReq, refused, cache, 1, appStartCutoff)
 					if matched == nil && len(snap.unkeyedFiltered) > 0 {
-						matched = pickOutsideGenericExact(snap, snap.unkeyedFiltered, sentReq, refused, cache, 1)
+						matched = pickOutsideGenericExact(snap, snap.unkeyedFiltered, sentReq, refused, cache, 1, appStartCutoff)
 					}
 				}
 				if matched != nil {
@@ -374,9 +378,9 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 				// promoted to IsFiltered=false), then rare/noisy unkeyed exact,
 				// then exact on-disk lookup BEFORE any RAM similarity fallback.
 				if outsideClockDate && (len(snap.unfiltered) > 0 || len(snap.filtered) > 0) {
-					ordered := orderOutsideGenericCandidates(snap.unfiltered, refused, cache, 0)
+					ordered := orderOutsideGenericCandidates(snap.unfiltered, refused, cache, 0, appStartCutoff)
 					if len(snap.filtered) > 0 {
-						promoted := orderOutsideGenericCandidates(snap.filtered, refused, cache, 2)
+						promoted := orderOutsideGenericCandidates(snap.filtered, refused, cache, 2, appStartCutoff)
 						if len(promoted) > 0 {
 							ordered = append(ordered, promoted...)
 						}
@@ -395,33 +399,35 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					}
 				}
 				if matched == nil {
-					matched = pickOutsideGenericExact(snap, snap.unfilteredByKey[reqKey], sentReq, refused, cache, 0)
+					matched = pickOutsideGenericExact(snap, snap.unfilteredByKey[reqKey], sentReq, refused, cache, 0, appStartCutoff)
 					if matched == nil && len(snap.filteredByKey[reqKey]) > 0 {
-						matched = pickOutsideGenericExact(snap, snap.filteredByKey[reqKey], sentReq, refused, cache, 2)
+						matched = pickOutsideGenericExact(snap, snap.filteredByKey[reqKey], sentReq, refused, cache, 2, appStartCutoff)
 					}
 					if matched == nil && len(snap.unkeyedUnfiltered) > 0 {
-						matched = pickOutsideGenericExact(snap, snap.unkeyedUnfiltered, sentReq, refused, cache, 0)
+						matched = pickOutsideGenericExact(snap, snap.unkeyedUnfiltered, sentReq, refused, cache, 0, appStartCutoff)
 					}
 					if matched == nil && len(snap.unkeyedFiltered) > 0 {
-						matched = pickOutsideGenericExact(snap, snap.unkeyedFiltered, sentReq, refused, cache, 2)
+						matched = pickOutsideGenericExact(snap, snap.unkeyedFiltered, sentReq, refused, cache, 2, appStartCutoff)
 					}
 				}
-				if !outsideClockDate && (matched == nil || cache.isUsed(matched.Name) || integrations.IsRecordingUsed(mockDb, matched)) {
+				matchedUsed := matched != nil && (cache.isUsed(matched.Name) || integrations.IsRecordingUsed(mockDb, matched))
+				pause0ReadRepeat := !appStartCutoff.IsZero() && matchedUsed && isBeforeAppStartCutoff(matched, appStartCutoff)
+				if !outsideClockDate && (matched == nil || (matchedUsed && !pause0ReadRepeat)) {
 					if respDisk, okDisk := tryGenericOutsideExactDiskMock(ctx, logger, mockDb, reqBuff, sentReq, isReadReq()); okDisk {
 						return true, respDisk, nil
 					}
 				}
 				if matched == nil && !genericExactMatching(mockDb) {
 					if len(snap.filtered) > 0 {
-						ordered := orderOutsideGenericCandidates(snap.filtered, refused, cache, 1)
+						ordered := orderOutsideGenericCandidates(snap.filtered, refused, cache, 1, appStartCutoff)
 						if idx := findBinaryMatch(ordered, reqBuff, 0.9); idx != -1 {
 							matched = ordered[idx]
 						}
 					}
 					if matched == nil && (len(snap.unfiltered) > 0 || len(snap.filtered) > 0) {
-						ordered := orderOutsideGenericCandidates(snap.unfiltered, refused, cache, 0)
+						ordered := orderOutsideGenericCandidates(snap.unfiltered, refused, cache, 0, appStartCutoff)
 						if len(snap.filtered) > 0 {
-							promoted := orderOutsideGenericCandidates(snap.filtered, refused, cache, 2)
+							promoted := orderOutsideGenericCandidates(snap.filtered, refused, cache, 2, appStartCutoff)
 							if len(promoted) > 0 {
 								ordered = append(ordered, promoted...)
 							}
@@ -459,10 +465,10 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					if !dynBaseOptsReady {
 						dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
 					}
-					ruleAFilt := orderOutsideGenericCandidates(snap.filtered, nil, cache, 1)
-					ruleAUnf := orderOutsideGenericCandidates(snap.unfiltered, nil, cache, 0)
+					ruleAFilt := orderOutsideGenericCandidates(snap.filtered, nil, cache, 1, appStartCutoff)
+					ruleAUnf := orderOutsideGenericCandidates(snap.unfiltered, nil, cache, 0, appStartCutoff)
 					if len(snap.filtered) > 0 {
-						if promoted := orderOutsideGenericCandidates(snap.filtered, nil, cache, 2); len(promoted) > 0 {
+						if promoted := orderOutsideGenericCandidates(snap.filtered, nil, cache, 2, appStartCutoff); len(promoted) > 0 {
 							ruleAUnf = append(ruleAUnf, promoted...)
 						}
 					}

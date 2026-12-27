@@ -930,7 +930,7 @@ func isOutsideGuardIgnorableToken(s string) bool {
 	if len(s) < 2 {
 		return true
 	}
-	if ruleADateRe.MatchString(s) || ruleAUUIDRe.MatchString(s) {
+	if ruleADateRe.MatchString(s) || ruleAYearMonthRe.MatchString(s) || ruleAUUIDRe.MatchString(s) {
 		return true
 	}
 	if isPlainNumericWord(s) {
@@ -1105,6 +1105,7 @@ func maskOutsideTargetName(s string) string {
 	s = strings.ToLower(strings.TrimSpace(strings.Trim(s, "`\"'[];,()")))
 	s = ruleAUUIDRe.ReplaceAllString(s, "<id>")
 	s = ruleADateRe.ReplaceAllString(s, "${1}<date>${2}")
+	s = ruleAYearMonthRe.ReplaceAllString(s, "${1}<ym>${2}")
 	s = ruleALongHexRe.ReplaceAllStringFunc(s, func(m string) string {
 		if !strings.ContainsAny(m, "abcdefABCDEF") {
 			return m
@@ -2584,7 +2585,7 @@ func outsideRuleAViolatesReadFilterOnlyOneGuard(mockDb integrations.MockMemDb, c
 	return false
 }
 
-var ruleAYearMonthRe = regexp.MustCompile(`(^|[^0-9])(?:19|20)\d{2}[-_/](?:0[1-9]|1[0-2])($|[^0-9])`)
+var ruleAYearMonthRe = regexp.MustCompile(`(^|[^0-9])(?:19|20)\d{2}[-_/.]?(?:0[1-9]|1[0-2])($|[^0-9])`)
 
 func extractOutsideReadSQLTemplate(raw []byte) string {
 	var sql string
@@ -2614,8 +2615,7 @@ func extractOutsideReadSQLTemplate(raw []byte) string {
 	}
 	cleaned := stripSQLCommentsPreserveQuotedIdents(sql, true)
 	stripped := stripSQLTableQualifiersForTemplate(cleaned)
-	masked := maskOutsideTargetName(stripped)
-	return ruleAYearMonthRe.ReplaceAllString(masked, "${1}<ym>${2}")
+	return maskOutsideTargetName(stripped)
 }
 
 func stripSQLTableQualifiersForTemplate(sql string) string {

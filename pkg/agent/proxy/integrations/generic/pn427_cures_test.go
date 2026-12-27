@@ -284,3 +284,189 @@ func TestGeneric_OpenTest_UnownedSessionMock_TCPMemFuzzy(t *testing.T) {
 		}
 	})
 }
+
+// TestGeneric_MonthInTableNames_AllDatedTablePaths proves that monthly dated
+// table names (YYYY_MM, YYYY-MM, YYYYMM) work identically to daily dated table
+// names at app start (Rule A target masking + ignorable token guard) and in
+// SQL Server pause-write shape keys.
+func TestGeneric_MonthInTableNames_AllDatedTablePaths(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	recTime := time.Date(2026, 11, 26, 10, 0, 0, 0, time.UTC)
+	liveTime := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+
+	t.Run("startup_read_monthly_table_separated_and_compact", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			recTbl  string
+			liveTbl string
+		}{
+			{"underscore_ym", "events_2026_11", "events_2026_12"},
+			{"compact_ym", "events_202611", "events_202612"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				recSQL := "SELECT val FROM " + tc.recTbl + " WHERE code = 'm0'"
+				liveSQL := "SELECT val FROM " + tc.liveTbl + " WHERE code = 'm0'"
+				mRec := mkFinalReviewBinMock("p0-mon", mkTDSExecSQLTwoNVarParams(recSQL, "", ""), []byte("TDS:mon-val"), recTime, models.LifetimeSession)
+
+				mm := proxy.NewMockManager(nil, nil, logger)
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveTime, true })
+				mm.SetMocksWithWindow(nil, []*models.Mock{mRec}, models.BaseTime, recTime.Add(time.Hour))
+				mm.ServeExactPool(models.PoolKeyNone, []string{mRec.Name})
+
+				ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkTDSExecSQLTwoNVarParams(liveSQL, "", "")}, mm)
+				if err != nil || !ok || decodeGenericRespData(t, resp) != "TDS:mon-val" {
+					t.Fatalf("%s startup monthly read want TDS:mon-val, got ok=%v err=%v resp=%q", tc.name, ok, err, decodeGenericRespData(t, resp))
+				}
+
+				// When another recording mentions the target month token (e.g.
+				// topic/events_2026_12 in known values), Rule A known-customer
+				// guard must mask YYYY_MM / YYYYMM identically to YYYY_MM_DD
+				// and serve instead of refusing.
+				recText := "GET /metrics/" + tc.recTbl + " code=m0"
+				liveText := "GET /metrics/" + tc.liveTbl + " code=m0"
+				otherText := "GET /other/" + tc.liveTbl + " code=other"
+				mRecT := mkFinalReviewBinMock("p0-text-mon", []byte(recText), []byte("TEXT:mon-val"), recTime, models.LifetimeSession)
+				mOtherT := mkFinalReviewBinMock("t1-text-other", []byte(otherText), []byte("TEXT:other"), recTime.Add(5*time.Second), models.LifetimePerTest)
+
+				mm2 := proxy.NewMockManager(nil, nil, logger)
+				t.Cleanup(mm2.Close)
+				mm2.SetExactMatching(true)
+				mm2.SetAppClock(func(time.Time) (time.Time, bool) { return liveTime, true })
+				mm2.SetMocksWithWindow([]*models.Mock{mOtherT}, []*models.Mock{mRecT}, models.BaseTime, recTime.Add(time.Hour))
+				mm2.ServeExactPool(models.PoolKeyNone, []string{mRecT.Name})
+
+				okT, respT, errT := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte(liveText)}, mm2)
+				if errT != nil || !okT || decodeGenericRespData(t, respT) != "TEXT:mon-val" {
+					t.Fatalf("%s startup monthly known-value guard want TEXT:mon-val, got ok=%v err=%v resp=%q", tc.name, okT, errT, decodeGenericRespData(t, respT))
+				}
+			})
+		}
+	})
+
+	t.Run("pause_write_monthly_table_shares_shape_key", func(t *testing.T) {
+		base := recTime
+		windows := []models.TestWindow{
+			{TestCase: "test-1", Start: base.Add(1 * time.Second), End: base.Add(2 * time.Second)},
+			{TestCase: "test-2", Start: base.Add(5 * time.Second), End: base.Add(6 * time.Second)},
+		}
+		recSQL := "INSERT INTO events_2026_11(worker, trace) OUTPUT INSERTED.n VALUES (@p1, @p2)"
+		liveSQL := "INSERT INTO events_2026_12(worker, trace) OUTPUT INSERTED.n VALUES (@p1, @p2)"
+		mkRow := func(tag string) []byte {
+			return append([]byte{0x04, 0x01, 0x00, 0x18, 0x00, 0x33, 0x01, 0x00, 0x81, 0x01, 0x00, 0xD1}, []byte(tag)...)
+		}
+		// 2 recordings in Pause 1, 2 recordings in Pause 2, all on events_2026_11.
+		// When Pause 2 arrives live on events_2026_12 (month moved forward),
+		// normalizeTDSSQLForShapeKey must group events_2026_11 and events_2026_12
+		// under the same shape key so Pause 2 answers from Pause 2 (never
+		// stealing Pause 1's unused recording) and refuses the 3rd EXTRA write.
+		p1a := mkFinalReviewBinMock("p1-w1", mkTDSExecSQLTwoNVarParams(recSQL, "w", "11111111-1111-4111-8111-000000000001"), mkRow("p1-r1"), base.Add(3*time.Second), models.LifetimeSession)
+		p1b := mkFinalReviewBinMock("p1-w2", mkTDSExecSQLTwoNVarParams(recSQL, "w", "22222222-2222-4222-8222-000000000002"), mkRow("p1-r2"), base.Add(3500*time.Millisecond), models.LifetimeSession)
+		p2a := mkFinalReviewBinMock("p2-w1", mkTDSExecSQLTwoNVarParams(recSQL, "w", "33333333-3333-4333-8333-000000000003"), mkRow("p2-r1"), base.Add(7*time.Second), models.LifetimeSession)
+		p2b := mkFinalReviewBinMock("p2-w2", mkTDSExecSQLTwoNVarParams(recSQL, "w", "44444444-4444-4444-8444-000000000004"), mkRow("p2-r2"), base.Add(7500*time.Millisecond), models.LifetimeSession)
+		t1Own := mkFinalReviewBinMock("t1-own", mkTDSExecSQLTwoNVarParams("SELECT 1", "", ""), []byte("1"), base.Add(1500*time.Millisecond), models.LifetimePerTest)
+		t2Own := mkFinalReviewBinMock("t2-own", mkTDSExecSQLTwoNVarParams("SELECT 2", "", ""), []byte("2"), base.Add(5500*time.Millisecond), models.LifetimePerTest)
+		pool := []*models.Mock{p1a, p1b, p2a, p2b}
+		names := []string{p1a.Name, p1b.Name, p2a.Name, p2b.Name}
+
+		mm := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveTime, true })
+		mm.SeedRecordedWindows(windows)
+		mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, pool, models.BaseTime, base.Add(time.Hour))
+		mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+		mm.ServeExactPool("after-test-1", names)
+		// Consume Pause 1 completely.
+		for i, uid := range []string{"bbbbbbbb-1111-4111-8111-000000000001", "bbbbbbbb-2222-4222-8222-000000000002"} {
+			ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkTDSExecSQLTwoNVarParams(liveSQL, "w", uid)}, mm)
+			if err != nil || !ok {
+				t.Fatalf("pause 1 monthly write %d failed: ok=%v err=%v", i+1, ok, err)
+			}
+		}
+		// Now enter Pause 2: must serve p2-r1, p2-r2, then REFUSE extra #3!
+		mm.ServeExactTest("test-2", []*models.Mock{t2Own})
+		mm.ServeExactPool("after-test-2", names)
+		ok1, resp1, err1 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkTDSExecSQLTwoNVarParams(liveSQL, "w", "cccccccc-1111-4111-8111-000000000001")}, mm)
+		if err1 != nil || !ok1 || decodeGenericRespData(t, resp1) != string(mkRow("p2-r1")) {
+			t.Fatalf("pause 2 monthly write 1 want p2-r1, got ok=%v err=%v resp=%q", ok1, err1, decodeGenericRespData(t, resp1))
+		}
+		ok2, resp2, err2 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkTDSExecSQLTwoNVarParams(liveSQL, "w", "cccccccc-2222-4222-8222-000000000002")}, mm)
+		if err2 != nil || !ok2 || decodeGenericRespData(t, resp2) != string(mkRow("p2-r2")) {
+			t.Fatalf("pause 2 monthly write 2 want p2-r2, got ok=%v err=%v resp=%q", ok2, err2, decodeGenericRespData(t, resp2))
+		}
+		ok3, resp3, err3 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkTDSExecSQLTwoNVarParams(liveSQL, "w", "cccccccc-3333-4333-8333-000000000003")}, mm)
+		if err3 != nil {
+			t.Fatalf("pause 2 monthly extra write err: %v", err3)
+		}
+		if ok3 {
+			t.Fatalf("pause 2 monthly extra write must be refused, got %q", decodeGenericRespData(t, resp3))
+		}
+	})
+}
+
+// TestGeneric_AppStart_StartAgainAndStartOnlyLater proves that at app start
+// (BeforeFirstTest == true with a recorded window schedule), a second equal
+// read or write repeats Pause 0's own last answer instead of leaking Test 1 or
+// Pause 1 LifetimeSession recordings, while a start-only-later call with zero
+// Pause 0 recordings still answers (matching v3.13.23).
+func TestGeneric_AppStart_StartAgainAndStartOnlyLater(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	windows := []models.TestWindow{
+		{TestCase: "test-1", Start: base.Add(10 * time.Second), End: base.Add(20 * time.Second)},
+		{TestCase: "test-2", Start: base.Add(30 * time.Second), End: base.Add(40 * time.Second)},
+	}
+
+	t.Run("startagain_repeats_pause0_never_leaks_t1_or_p1", func(t *testing.T) {
+		p0R := mkFinalReviewBinMock("p0-r", []byte("READ cfg"), []byte("ANS:p0-read"), base.Add(2*time.Second), models.LifetimeSession)
+		t1R := mkFinalReviewBinMock("t1-r", []byte("READ cfg"), []byte("ANS:t1-read"), base.Add(15*time.Second), models.LifetimeSession)
+		p1R := mkFinalReviewBinMock("p1-r", []byte("READ cfg"), []byte("ANS:p1-read"), base.Add(25*time.Second), models.LifetimeSession)
+		p0W := mkFinalReviewBinMock("p0-w", []byte("PUT cfg 1"), []byte("ANS:p0-write"), base.Add(3*time.Second), models.LifetimeSession)
+		t1W := mkFinalReviewBinMock("t1-w", []byte("PUT cfg 1"), []byte("ANS:t1-write"), base.Add(16*time.Second), models.LifetimeSession)
+		p1W := mkFinalReviewBinMock("p1-w", []byte("PUT cfg 1"), []byte("ANS:p1-write"), base.Add(26*time.Second), models.LifetimeSession)
+
+		pool := []*models.Mock{p0R, t1R, p1R, p0W, t1W, p1W}
+		names := []string{p0R.Name, t1R.Name, p1R.Name, p0W.Name, t1W.Name, p1W.Name}
+
+		mm := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return base.Add(time.Hour), true })
+		mm.SeedRecordedWindows(windows)
+		mm.SetMocksWithWindow(nil, pool, models.BaseTime, base.Add(time.Hour))
+		mm.ServeExactPool(models.PoolKeyNone, names)
+
+		for i := 1; i <= 2; i++ {
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("READ cfg")}, mm)
+			if err != nil || !ok || decodeGenericRespData(t, resp) != "ANS:p0-read" {
+				t.Fatalf("start read #%d want ANS:p0-read, got ok=%v err=%v resp=%q", i, ok, err, decodeGenericRespData(t, resp))
+			}
+		}
+		for i := 1; i <= 2; i++ {
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("PUT cfg 1")}, mm)
+			if err != nil || !ok || decodeGenericRespData(t, resp) != "ANS:p0-write" {
+				t.Fatalf("start write #%d want ANS:p0-write, got ok=%v err=%v resp=%q", i, ok, err, decodeGenericRespData(t, resp))
+			}
+		}
+	})
+
+	t.Run("startonlylater_answers_when_no_pause0_recording", func(t *testing.T) {
+		p1R := mkFinalReviewBinMock("p1-only", []byte("READ late"), []byte("ANS:p1-late"), base.Add(25*time.Second), models.LifetimeSession)
+		mm := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return base.Add(time.Hour), true })
+		mm.SeedRecordedWindows(windows)
+		mm.SetMocksWithWindow(nil, []*models.Mock{p1R}, models.BaseTime, base.Add(time.Hour))
+		mm.ServeExactPool(models.PoolKeyNone, []string{p1R.Name})
+
+		ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("READ late")}, mm)
+		if err != nil || !ok || decodeGenericRespData(t, resp) != "ANS:p1-late" {
+			t.Fatalf("startonlylater want ANS:p1-late, got ok=%v err=%v resp=%q", ok, err, decodeGenericRespData(t, resp))
+		}
+	})
+}

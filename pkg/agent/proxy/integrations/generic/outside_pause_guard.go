@@ -396,6 +396,8 @@ func asciiLowerByte(ch byte) byte {
 // SQL comments and replacing string/hex/numeric literal values with '?'.
 func normalizeTDSSQLForShapeKey(sqlText string) string {
 	cleaned := stripSQLCommentsPreserveQuotedIdents(sqlText, true)
+	cleaned = ruleADateRe.ReplaceAllString(cleaned, "${1}<date>${2}")
+	cleaned = ruleAYearMonthRe.ReplaceAllString(cleaned, "${1}<ym>${2}")
 	var b strings.Builder
 	b.Grow(len(cleaned))
 	inBracket := false
