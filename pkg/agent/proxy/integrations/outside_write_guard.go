@@ -1132,6 +1132,36 @@ const (
 	maxStreamRacedTickRetries = 64
 )
 
+var outsideChangedCallStreamWalks atomic.Int64
+
+// OutsideChangedCallStreamWalks returns the cumulative number of streaming
+// passes executed by DecideOutsideChangedCallStreamWithFallback /
+// StreamWindowOutsideChangedCall (diagnostics/parity receipts).
+func OutsideChangedCallStreamWalks() int64 {
+	return outsideChangedCallStreamWalks.Load()
+}
+
+// OutsideReleasedFallback supplies a parser's own released v3.13.23 selection
+// and mark rules so streamed off-heap giant cohorts pick and mark the exact
+// same recording as the in-memory path whenever OutsidePauseCollector returns
+// OutsidePauseAsToday or OutsidePauseFallbackReleased, keeping at most ONE
+// fallback candidate in RAM per pass (no whole-cohort slice allocation).
+type OutsideReleasedFallback[T any] struct {
+	// Eligible reports whether cand may be selected by the parser's released
+	// v3.13.23 chooser (for example: matching login/tenant/database/visibility).
+	// When nil, every candidate with a non-nil MockOf(cand) is eligible.
+	Eligible func(cand T) bool
+	// Better reports whether cand beats current best under the parser's own
+	// released v3.13.23 ordering (never an order invented by the store). When
+	// nil, no released fallback pick is populated on AsToday/FallbackReleased.
+	Better func(cand, best T) bool
+	// AdmitAndMark (optional) atomically claims and marks dec.Mock as used
+	// using the exact same mark rule as the parser's memory path. Returning
+	// false indicates a concurrent caller won that recording first and triggers
+	// a bounded re-stream retry.
+	AdmitAndMark func(dec OutsidePauseDecision[T]) bool
+}
+
 type trackedEarlierMock[T any] struct {
 	cand T
 	mk   *models.Mock
@@ -2087,6 +2117,194 @@ func DecideInOpenTestOutsideChangedCallStream[T any](
 		return OutsidePauseDecision[T]{}, err
 	}
 	return col.Decide(), nil
+}
+
+// DecideOutsideChangedCallStreamWithFallback evaluates a changed outside write
+// in a single O(1)-memory streaming pass over the whole cohort (gap or open
+// test), applying the unified pause rules for data-carrying answers AND
+// tracking the parser's own released v3.13.23 winner (at most one candidate in
+// memory) for OutsidePauseAsToday and OutsidePauseFallbackReleased.
+//
+// When a candidate is chosen (Serve, AsToday, or FallbackReleased) and
+// dec.Mock != nil, admits dec.Mock into the resident window via AdmitWindowMock
+// and, if fb.AdmitAndMark is provided, claims/marks it atomically (retrying on
+// a lost claim so concurrent callers never double-mark the same recording).
+func DecideOutsideChangedCallStreamWithFallback[T any](
+	db MockMemDb,
+	inOpenTest bool,
+	req OutsideChangedCallRequest[T],
+	fb OutsideReleasedFallback[T],
+	stream func(add func(T)) error,
+) (OutsidePauseDecision[T], error) {
+	if stream == nil || req.MockOf == nil {
+		return OutsidePauseDecision[T]{
+			Action:       OutsidePauseAsToday,
+			CurrentPause: -1,
+		}, nil
+	}
+	bypass := outsideGuardBypassed(db) || len(req.Diffs) == 0
+	var lostByName map[string]T
+	for attempt := 0; attempt <= maxStreamRacedTickRetries; attempt++ {
+		outsideChangedCallStreamWalks.Add(1)
+		var col *OutsidePauseCollector[T]
+		if !bypass {
+			if inOpenTest {
+				col = NewInOpenTestOutsidePauseCollector(db, req)
+			} else {
+				col = NewOutsidePauseCollector(db, req)
+			}
+		}
+		var (
+			bestReleased    T
+			hasBestReleased bool
+		)
+		trackReleased := fb.Better != nil
+		var sawLost map[string]struct{}
+		if len(lostByName) > 0 {
+			sawLost = make(map[string]struct{}, len(lostByName))
+		}
+		feedCand := func(cand T) {
+			mk := req.MockOf(cand)
+			if mk == nil {
+				return
+			}
+			if sawLost != nil && mk.Name != "" {
+				if _, tracked := lostByName[mk.Name]; tracked {
+					sawLost[mk.Name] = struct{}{}
+				}
+			}
+			if col != nil {
+				col.Add(cand)
+			}
+			if trackReleased && (fb.Eligible == nil || fb.Eligible(cand)) {
+				if !hasBestReleased || fb.Better(cand, bestReleased) {
+					bestReleased = cand
+					hasBestReleased = true
+				}
+			}
+		}
+		err := stream(feedCand)
+		if err != nil {
+			return OutsidePauseDecision[T]{}, err
+		}
+		for name, cand := range lostByName {
+			if _, seen := sawLost[name]; !seen {
+				feedCand(cand)
+			}
+		}
+		var dec OutsidePauseDecision[T]
+		racedTick := false
+		if col == nil {
+			dec = OutsidePauseDecision[T]{
+				Action:       OutsidePauseAsToday,
+				CurrentPause: -1,
+			}
+		} else {
+			dec, racedTick = col.decideInternal()
+		}
+		if racedTick && attempt < maxStreamRacedTickRetries {
+			continue
+		}
+		switch dec.Action {
+		case OutsidePauseRefuse:
+			return dec, nil
+		case OutsidePauseAsToday, OutsidePauseFallbackReleased:
+			if hasBestReleased {
+				dec.Candidate = bestReleased
+				dec.Mock = req.MockOf(bestReleased)
+			}
+		}
+		if dec.Mock != nil {
+			if admErr := AdmitWindowMock(db, dec.Mock); admErr != nil {
+				return OutsidePauseDecision[T]{}, admErr
+			}
+			if fb.AdmitAndMark != nil && !fb.AdmitAndMark(dec) {
+				if attempt < maxStreamRacedTickRetries {
+					if dec.Mock.Name != "" {
+						if lostByName == nil {
+							lostByName = make(map[string]T, 4)
+						}
+						lostByName[dec.Mock.Name] = dec.Candidate
+					}
+					continue
+				}
+				return OutsidePauseDecision[T]{
+					Action:         OutsidePauseRefuse,
+					Reason:         OutsidePauseRefuseAllUsed,
+					AnswersHasData: dec.AnswersHasData,
+					CurrentPause:   dec.CurrentPause,
+				}, nil
+			}
+		}
+		return dec, nil
+	}
+	return OutsidePauseDecision[T]{
+		Action:       OutsidePauseRefuse,
+		Reason:       OutsidePauseRefuseAllUsed,
+		CurrentPause: -1,
+	}, nil
+}
+
+// StreamWindowOutsideChangedCall is the single shared off-heap fallback walk
+// for all request-key-paged parsers when a changed write fits no exact
+// recording on a giant (>4,096) differing cohort. It feeds any already-resident
+// candidates first, then streams the remaining off-heap staged cohort via
+// StreamWindowOffHeapCohortStaged in bounded chunks (keeping O(1) fallback
+// memory: at most one released winner plus OutsidePauseCollector's bounded
+// slots) and applies DecideOutsideChangedCallStreamWithFallback.
+func StreamWindowOutsideChangedCall[T any](
+	db MockMemDb,
+	kind models.Kind,
+	keys []string,
+	chunkSize int,
+	inOpenTest bool,
+	resident []T,
+	req OutsideChangedCallRequest[T],
+	fb OutsideReleasedFallback[T],
+	wrap func(*models.Mock) (T, bool),
+) (OutsidePauseDecision[T], error) {
+	if req.MockOf == nil || wrap == nil {
+		return OutsidePauseDecision[T]{
+			Action:       OutsidePauseAsToday,
+			CurrentPause: -1,
+		}, nil
+	}
+	if chunkSize <= 0 {
+		chunkSize = 256
+	}
+	var residentSeen map[string]struct{}
+	if len(resident) > 0 {
+		residentSeen = make(map[string]struct{}, len(resident))
+		for i := range resident {
+			if mk := req.MockOf(resident[i]); mk != nil && mk.Name != "" {
+				residentSeen[mk.Name] = struct{}{}
+			}
+		}
+	}
+	return DecideOutsideChangedCallStreamWithFallback(db, inOpenTest, req, fb, func(add func(T)) error {
+		for i := range resident {
+			add(resident[i])
+		}
+		if len(keys) == 0 {
+			return nil
+		}
+		return StreamWindowOffHeapCohortStaged(db, kind, keys, chunkSize, func(chunk []*models.Mock) bool {
+			for _, mk := range chunk {
+				if mk == nil {
+					continue
+				}
+				if residentSeen != nil && mk.Name != "" {
+					if _, dup := residentSeen[mk.Name]; dup {
+						continue
+					}
+				}
+				if cand, ok := wrap(mk); ok {
+					add(cand)
+				}
+			}
+			return true
+		})
+	})
 }
 
 // maxAnswerCompareBytes caps structured parsing of huge answers so a 1 MB+
