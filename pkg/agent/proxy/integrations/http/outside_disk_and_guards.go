@@ -157,6 +157,9 @@ func allowHTTPChangedDiffInPhase(
 	if mockDb == nil || input == nil || m == nil || !hasOutsideGuardPhaseInfo(mockDb) {
 		return true
 	}
+	if !isReadOnlyOrLookupHTTPInput(input) && !isReadOnlyHTTPMock(m) && integrations.RefuseLaterPauseConcurrentChangedWrite(mockDb, m) {
+		return false
+	}
 	if !integrations.OutsideTestView(mockDb) && !integrations.IsOutsideEveryTestRecording(mockDb, m) {
 		if isOwn || (!integrations.ExactServing(mockDb) && m.TestModeInfo.IsFiltered) {
 			return true
@@ -301,6 +304,9 @@ func allowHTTPOutsideRecordingChangedValue(mockDb integrations.MockMemDb, input 
 func allowHTTPOutsideRecordingChangedValueMarked(mockDb integrations.MockMemDb, input *req, m *models.Mock, markedNoise bool) bool {
 	if !hasOutsideGuardPhaseInfo(mockDb) {
 		return true
+	}
+	if !isReadOnlyOrLookupHTTPInput(input) && !isReadOnlyHTTPMock(m) && integrations.RefuseLaterPauseConcurrentChangedWrite(mockDb, m) {
+		return false
 	}
 	return integrations.AllowOutsideRecordingChangedValueWithKind(
 		mockDb,

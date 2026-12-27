@@ -391,9 +391,12 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 						servedTracker := servedInReplayFor(mockDb)
 						for _, fm := range fits {
 							if own == nil || !own(fm) {
-								// A used write recording never answers a write
-								// with another value through a noise mark.
-								if !isReadOnlyHTTPMock(fm) && (integrations.OutsideUsedBetween(mockDb, fm.Name) || (servedTracker != nil && servedTracker.wasServedInReplay(fm.Name))) {
+								// A used write recording (or a later-pause Concurrent
+								// candidate on an open-test changed write) never answers
+								// a write with another value through a noise mark.
+								if !isReadOnlyHTTPMock(fm) && (integrations.OutsideUsedBetween(mockDb, fm.Name) ||
+									(servedTracker != nil && servedTracker.wasServedInReplay(fm.Name)) ||
+									(!isReadOnlyOrLookupHTTPInput(input) && integrations.RefuseLaterPauseConcurrentChangedWrite(mockDb, fm))) {
 									continue
 								}
 								markedExactFits = append(markedExactFits, fm)
@@ -486,6 +489,19 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 					} else if markedOK && len(markedAO) == 1 {
 						aoFits, aoField, aoOK = markedAO, markedField, true
 					}
+				}
+			}
+			if aoOK && !isReadOnlyOrLookupHTTPInput(input) {
+				filteredAO := aoFits[:0]
+				for _, m := range aoFits {
+					if m != nil && !isReadOnlyHTTPMock(m) && integrations.RefuseLaterPauseConcurrentChangedWrite(mockDb, m) {
+						continue
+					}
+					filteredAO = append(filteredAO, m)
+				}
+				aoFits = filteredAO
+				if len(aoFits) == 0 {
+					aoOK = false
 				}
 			}
 			if aoOK && !isKnownElsewhere() {
