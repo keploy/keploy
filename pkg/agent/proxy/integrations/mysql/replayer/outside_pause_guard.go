@@ -1990,6 +1990,18 @@ func decideMySQLOutsidePauseMock(
 					return nil, refusedOutcome
 				}
 			}
+			if inOpenTest && isWrite && hasSched && len(fittingGroup) > 0 {
+				hasPresentOrEarlier := false
+				for i := range fittingGroup {
+					if rp, okP := integrations.RecordingPauseIndex(sched, fittingGroup[i].mock); okP && rp <= curPause {
+						hasPresentOrEarlier = true
+						break
+					}
+				}
+				if !hasPresentOrEarlier {
+					return nil, refusedOutcome
+				}
+			}
 			return nil, mysqlOutsidePauseAsToday
 		case integrations.OutsidePauseFallbackReleased:
 			// A start recording (pause 0, recorded before test 1) belongs to
@@ -2004,9 +2016,9 @@ func decideMySQLOutsidePauseMock(
 					if fm == nil {
 						continue
 					}
-					if rp, okP := integrations.RecordingPauseIndex(sched, fm); okP && rp == 0 {
+					if rp, okP := integrations.RecordingPauseIndex(sched, fm); okP && rp == 0 && isMySQLOutsideMockUnavailable(mockDb, fm.Name) {
 						hasStartFit = true
-						if tryClaimMySQLStartWriteInOpenTest(mockDb, fm.Name) {
+						if !isMySQLMockServedInReplay(mockDb, fm.Name) && tryClaimMySQLStartWriteInOpenTest(mockDb, fm.Name) {
 							if !isProbeMockDb(mockDb) {
 								getBaseOpts().ClockZonePin.CommitFrom(fittingGroup[i].pin)
 							}
@@ -2075,8 +2087,8 @@ func decideMySQLOutsidePauseMock(
 					if fm == nil {
 						continue
 					}
-					if rp, okP := integrations.RecordingPauseIndex(sched, fm); okP && rp == 0 {
-						if tryClaimMySQLStartWriteInOpenTest(mockDb, fm.Name) {
+					if rp, okP := integrations.RecordingPauseIndex(sched, fm); okP && rp == 0 && isMySQLOutsideMockUnavailable(mockDb, fm.Name) {
+						if !isMySQLMockServedInReplay(mockDb, fm.Name) && tryClaimMySQLStartWriteInOpenTest(mockDb, fm.Name) {
 							if !isProbeMockDb(mockDb) {
 								getBaseOpts().ClockZonePin.CommitFrom(fittingGroup[i].pin)
 							}
@@ -2107,6 +2119,11 @@ func decideMySQLOutsidePauseMock(
 				return nil, mysqlOutsidePauseFallbackReleased
 			}
 			if claimMySQLOutsideChangedMock(mockDb, dec.Mock.Name) {
+				if inOpenTest && isWrite && hasSched {
+					if rp, okP := integrations.RecordingPauseIndex(sched, dec.Mock); okP && rp == 0 {
+						tryClaimMySQLStartWriteInOpenTest(mockDb, dec.Mock.Name)
+					}
+				}
 				if !isProbeMockDb(mockDb) {
 					getBaseOpts().ClockZonePin.CommitFrom(dec.Candidate.pin)
 				}

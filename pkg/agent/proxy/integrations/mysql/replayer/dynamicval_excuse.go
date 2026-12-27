@@ -1372,6 +1372,7 @@ func claimMySQLOutsideMock(mockDb integrations.MockMemDb, mockName string) bool 
 	if needArm {
 		state.armWhenRestaged(target, setKey)
 	}
+	tryClaimMySQLStartWriteInOpenTest(mockDb, mockName)
 	return true
 }
 
@@ -1537,6 +1538,7 @@ func claimMySQLOutsideChangedMock(mockDb integrations.MockMemDb, mockName string
 	if needArm {
 		state.armWhenRestaged(target, setKey)
 	}
+	tryClaimMySQLStartWriteInOpenTest(mockDb, mockName)
 	return true
 }
 
@@ -1581,6 +1583,7 @@ func markMySQLOutsideChangedUsed(mockDb integrations.MockMemDb, mockName string)
 	if needArm {
 		state.armWhenRestaged(target, setKey)
 	}
+	tryClaimMySQLStartWriteInOpenTest(mockDb, mockName)
 }
 
 func unclaimMySQLOutsideChangedMock(mockDb integrations.MockMemDb, mockName string) {

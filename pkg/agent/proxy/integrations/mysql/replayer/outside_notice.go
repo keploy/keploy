@@ -1231,8 +1231,11 @@ func (c *mysqlOutsideCache) yieldOrdered(db integrations.MockMemDb, sorted []*mo
 			return false
 		}
 	}
-	for i := len(changedUsed) - 1; i >= 0; i-- {
-		if !yield(changedUsed[i]) {
+	// Yield changed-ledger used mocks in recorded chronological order after
+	// unused mocks so callers that reverse used candidates for repeat-last
+	// (such as filterMySQLOutsideUnownedCands) do not double-reverse them.
+	for _, m := range changedUsed {
+		if !yield(m) {
 			return false
 		}
 	}
