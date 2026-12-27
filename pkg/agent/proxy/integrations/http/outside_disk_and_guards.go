@@ -1331,46 +1331,47 @@ func normalizeCompositeDynamicSegment(seg string) string {
 	return tmpl
 }
 
-// compositeStaticLabelWords extracts delimiter-bounded pure-ASCII-letter words
-// (length >= 2) from a normalized composite segment, ignoring placeholders
-// ("\x00id", "\x00cal", "\x00ym", "\x00ts") and mixed alphanumeric tokens.
-func compositeStaticLabelWords(norm string) []string {
+// compositeLeadingLabelWords extracts delimiter-bounded pure-ASCII-letter words
+// (length >= 2) appearing BEFORE the first dynamic placeholder ("\x00id",
+// "\x00cal", "\x00ym", "\x00ts") in a normalized composite segment. Trailing
+// file extensions (e.g. ".txt" vs ".png" in "<uuid>.txt") sit after the
+// placeholder and are intentionally excluded so dynamicval handles extension
+// changes normally.
+func compositeLeadingLabelWords(norm string) []string {
+	cut := strings.IndexByte(norm, 0)
+	if cut <= 0 {
+		return nil
+	}
+	prefix := norm[:cut]
 	var words []string
-	n := len(norm)
+	n := len(prefix)
 	for i := 0; i < n; {
-		if norm[i] == 0 {
-			i++
-			for i < n && isASCIIAlpha(rune(norm[i])) {
-				i++
-			}
-			continue
-		}
-		if !isASCIIAlnum(rune(norm[i])) {
+		if !isASCIIAlnum(rune(prefix[i])) {
 			i++
 			continue
 		}
 		start := i
 		allAlpha := true
-		for i < n && isASCIIAlnum(rune(norm[i])) {
-			if !isASCIIAlpha(rune(norm[i])) {
+		for i < n && isASCIIAlnum(rune(prefix[i])) {
+			if !isASCIIAlpha(rune(prefix[i])) {
 				allAlpha = false
 			}
 			i++
 		}
 		if allAlpha && i-start >= 2 {
-			words = append(words, strings.ToLower(norm[start:i]))
+			words = append(words, strings.ToLower(prefix[start:i]))
 		}
 	}
 	return words
 }
 
 // compositeFixedWordMismatch reports whether recSeg and liveSeg involve an
-// embedded app-minted ID inside a named segment whose fixed alphabetic label
-// words differ (for example "idx_<uuid>" vs "other_<uuid>", or
-// "audit_2026-12-26" vs "other_<uuid>"). Segments with matching fixed words
-// and additional moving parts (such as "quota:<uuid>:2026-12-24" vs
-// "quota:<uuid>:2026-12-25" or "<ms>-<uuid>.jpg") return false so dynamicval
-// judges them normally.
+// embedded app-minted ID inside a named segment whose leading fixed alphabetic
+// resource-name prefixes both exist and differ (for example "idx_<uuid>" vs
+// "other_<uuid>", or "audit_2026-12-26" vs "other_<uuid>"). Segments without
+// leading prefixes (such as "<uuid>.txt" vs "<uuid>.png" or "<ms>-<uuid>.jpg")
+// and segments with matching prefixes (such as "quota:<uuid>:2026-12-24" vs
+// "quota:<uuid>:2026-12-25") return false so dynamicval judges them normally.
 func compositeFixedWordMismatch(recSeg, liveSeg string) bool {
 	recEmb := normalizeEmbeddedAppMintedIDSegment(recSeg)
 	liveEmb := normalizeEmbeddedAppMintedIDSegment(liveSeg)
@@ -1388,9 +1389,9 @@ func compositeFixedWordMismatch(recSeg, liveSeg string) bool {
 	if recNorm == liveNorm {
 		return false
 	}
-	rw := compositeStaticLabelWords(recNorm)
-	lw := compositeStaticLabelWords(liveNorm)
-	if len(rw) == 0 && len(lw) == 0 {
+	rw := compositeLeadingLabelWords(recNorm)
+	lw := compositeLeadingLabelWords(liveNorm)
+	if len(rw) == 0 || len(lw) == 0 {
 		return false
 	}
 	if len(rw) != len(lw) {
