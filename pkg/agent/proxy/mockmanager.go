@@ -6519,6 +6519,151 @@ func (m *MockManager) HasMocksByKind(kind models.Kind, match func(*models.Mock) 
 	return false
 }
 
+// HasRecordedKind reports whether the manager holds any recorded mock of kind
+// satisfying match across the active view's owned mocks and all staged tiers,
+// without narrowing by serving state (app-start later-pause hiding, spent
+// marks, or outside-test filtering). Protocol-selection queries (such as
+// replay ALPN negotiation) ask what protocol a destination spoke across the
+// full recorded set ("KNOWING, not SERVING").
+func (m *MockManager) HasRecordedKind(kind models.Kind, match func(*models.Mock) bool) bool {
+	if m == nil || match == nil {
+		return false
+	}
+	v := m.exactView()
+	if v != nil {
+		for _, mk := range v.owned {
+			if mk != nil && mk.Kind == kind && match(mk) {
+				return true
+			}
+		}
+	}
+	m.treesMu.RLock()
+	flt := m.filteredByKind[kind]
+	unf := m.unfilteredByKind[kind]
+	startup := m.startup
+	m.treesMu.RUnlock()
+
+	anyInTree := func(tree *TreeDb, requireKind bool) bool {
+		if tree == nil {
+			return false
+		}
+		found := false
+		tree.rangeValues(func(val interface{}) bool {
+			mock, ok := val.(*models.Mock)
+			if !ok || mock == nil {
+				return true
+			}
+			if requireKind && mock.Kind != kind {
+				return true
+			}
+			if match(mock) {
+				found = true
+				return false
+			}
+			return true
+		})
+		return found
+	}
+
+	if anyInTree(unf, false) || anyInTree(flt, false) || anyInTree(startup, true) {
+		return true
+	}
+	if models.CarryOverKind(kind) {
+		for _, mk := range m.carry.snapshot(kind) {
+			if mk != nil && match(mk) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// OpenTestOwnedProtocols reports, when a test is currently open, whether the
+// test directly owns any recorded HTTP/2 or HTTP/1 mock matching matchH2 /
+// matchH1, and whether any such directly owned mock is still unanswered.
+//
+// In exact mode (using activeReadView so pre-send pauses are not attributed
+// to an unstarted test), only directly owned recordings (v.owned excluding
+// shared/concurrent candidates in v.cand) count, including already-consumed
+// recordings so retries stay on the owned protocol. Background, worker, and
+// startup tiers are never consulted.
+//
+// In non-exact mode (v == nil), when a test window is active, only
+// m.filteredByKind is consulted (never unfiltered or startup background tiers).
+func (m *MockManager) OpenTestOwnedProtocols(matchH2, matchH1 func(*models.Mock) bool) (ownsH2, ownsH1, liveH2, liveH1 bool) {
+	if m == nil {
+		return false, false, false, false
+	}
+	if v := m.activeReadView(); v != nil {
+		if v.test == "" || len(v.owned) == 0 {
+			return false, false, false, false
+		}
+		v.mu.Lock()
+		for i, mk := range v.owned {
+			if mk == nil || (i < len(v.cand) && v.cand[i]) {
+				continue
+			}
+			switch mk.Kind {
+			case models.HTTP2:
+				if matchH2 != nil && matchH2(mk) {
+					ownsH2 = true
+					if !liveH2 && (i >= len(v.consumed) || !v.consumed[i]) && !v.takenByOther(i) {
+						liveH2 = true
+					}
+				}
+			case models.HTTP:
+				if matchH1 != nil && matchH1(mk) {
+					ownsH1 = true
+					if !liveH1 && (i >= len(v.consumed) || !v.consumed[i]) && !v.takenByOther(i) {
+						liveH1 = true
+					}
+				}
+			}
+			if liveH2 && liveH1 {
+				break
+			}
+		}
+		v.mu.Unlock()
+		return ownsH2, ownsH1, liveH2, liveH1
+	}
+
+	if !m.IsTestWindowActive() {
+		return false, false, false, false
+	}
+	m.treesMu.RLock()
+	fltH2 := m.filteredByKind[models.HTTP2]
+	fltH1 := m.filteredByKind[models.HTTP]
+	m.treesMu.RUnlock()
+
+	if fltH2 != nil && matchH2 != nil {
+		fltH2.rangeValues(func(val interface{}) bool {
+			mk, ok := val.(*models.Mock)
+			if !ok || mk == nil || !fltH2.serves(mk) {
+				return true
+			}
+			if matchH2(mk) {
+				ownsH2, liveH2 = true, true
+				return false
+			}
+			return true
+		})
+	}
+	if fltH1 != nil && matchH1 != nil {
+		fltH1.rangeValues(func(val interface{}) bool {
+			mk, ok := val.(*models.Mock)
+			if !ok || mk == nil || !fltH1.serves(mk) {
+				return true
+			}
+			if matchH1(mk) {
+				ownsH1, liveH1 = true, true
+				return false
+			}
+			return true
+		})
+	}
+	return ownsH2, ownsH1, liveH2, liveH1
+}
+
 func (m *MockManager) GetFilteredMocksByKind(kind models.Kind) ([]*models.Mock, error) {
 	return m.getFilteredMocksByKindIn(m.activeReadView(), kind)
 }
