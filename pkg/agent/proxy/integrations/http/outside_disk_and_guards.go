@@ -611,8 +611,8 @@ func looksLikeAPIKeyCredentialValue(v string) bool {
 	return len(v) >= 16 && hasUpper && hasLower
 }
 
-// looksLikeBareKeyAPIKey implements the INBOX 14:40 #1 ruling for a query
-// parameter named bare "key": ordinary values (such as "alice",
+// looksLikeBareKeyAPIKey reports whether a query parameter named bare "key"
+// holds an API-key-shaped value: ordinary values (such as "alice",
 // "JIRAUSER10100", or "invoices/alice.pdf") are NOT API keys; bare "key"
 // counts as an API key ONLY when the value proves it:
 //   - "AIza" followed by 35 characters (39 chars total), or

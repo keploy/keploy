@@ -3310,6 +3310,62 @@ func (d *DiskMocks) LookupEntryMetaAt(globalIdx int) (OffHeapEntryMeta, bool, er
 	}, true, nil
 }
 
+// HasAnyPass1Candidate reports whether any global index in idxs could possibly
+// receive a negative timestamp-mode SortOrder (filtered partition: pinned,
+// pre-set negative SortOrder, untimed, inside [tsStartNano, tsEndNano], or
+// startup before tsFirstStartNano). Takes d.mu once with zero allocations for
+// flat compact tables and fails safe (returns true) when segmented or overlays
+// are present.
+func (d *DiskMocks) HasAnyPass1Candidate(
+	idxs []uint32,
+	tsStartNano, tsEndNano int64,
+	hasFirstStart bool,
+	tsFirstStartNano int64,
+	hasOverlays bool,
+) (bool, error) {
+	if hasOverlays || len(idxs) == 0 {
+		return hasOverlays, nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return false, ErrDiskMocksClosed
+	}
+	if d.compact == nil {
+		return true, nil
+	}
+	if !d.finalize {
+		if err := d.finalizeLocked(); err != nil {
+			return false, err
+		}
+	}
+	if d.compact.segmented {
+		return true, nil
+	}
+	entries := d.compact.entries
+	preSet := d.compact.preSetSortOrders
+	hasPreSet := len(preSet) > 0
+	n := len(entries)
+	for _, g := range idxs {
+		gi := int(g)
+		if gi < 0 || gi >= n {
+			return true, nil
+		}
+		ce := &entries[gi]
+		if ce.flags&compactFlagPinned != 0 || ce.reqTsNano == 0 || ce.resTsNano == 0 {
+			return true, nil
+		}
+		if hasPreSet && preSet[ce.off] < 0 {
+			return true, nil
+		}
+		if (ce.placeTsNano >= tsStartNano && ce.placeTsNano <= tsEndNano) ||
+			(hasFirstStart && ce.placeTsNano < tsFirstStartNano) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // LookupEntryMetaByName returns off-heap metadata for name in O(log N)/O(1)
 // without decoding the mock body.
 func (d *DiskMocks) LookupEntryMetaByName(name string) (OffHeapEntryMeta, bool, error) {

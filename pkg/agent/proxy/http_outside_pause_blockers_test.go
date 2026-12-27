@@ -365,7 +365,7 @@ func TestHTTPOutsidePause_ChangedCallsAndFits(t *testing.T) {
 		t1 := makeOutsidePauseTestMock("t1", "/t/1", `{"t":1}`, base.Add(21*time.Second))
 
 		// Case 1: ONE startup recording GET /geocode?q=berlin&key=AIza... (39 chars,
-		// INBOX 14:40 #1 bare-key proof) -> inside test-1 with CI key must answer 200.
+		// bare-key API-key proof) -> inside test-1 with CI key must answer 200.
 		devKey := "AIzaSyDevKey111111111111111111111111111"
 		ciKey := "AIzaSyCiKey2222222222222222222222222222"
 		mGeo := makeRealStoreHTTPMock("geo-boot-1", http.MethodGet, "api.pause.local", "/geocode?q=berlin&key="+devKey, nil, "", `{"lat":52.52}`, base.Add(1*time.Second))
@@ -926,6 +926,93 @@ func TestHTTPOutsidePause_ChangedCallsAndFits(t *testing.T) {
 			map[string]string{"Content-Type": "application/json"},
 			fmt.Sprintf(`{"ts":%q,"worker":"w1"}`, now.Add(2*time.Minute).Format(time.RFC3339))); st != http.StatusOK || b != `{"pause":1,"tok":"p1-tok"}` {
 			t.Fatalf("pause 1 sync call got (%d, %q), want p1-tok", st, b)
+		}
+	})
+
+	t.Run("bare_write_runner_not_held_in_open_test", func(t *testing.T) {
+		now := time.Now().UTC().Truncate(time.Second)
+		base := now.Add(-24 * time.Hour)
+		windows := []models.TestWindow{
+			{TestCase: "test-1", Start: base.Add(1 * time.Minute), End: base.Add(90 * time.Second)},
+			{TestCase: "test-2", Start: base.Add(3 * time.Minute), End: base.Add(210 * time.Second)},
+			{TestCase: "test-3", Start: base.Add(5 * time.Minute), End: base.Add(330 * time.Second)},
+		}
+		t1 := makeOutsidePauseTestMock("t1", "/t/1", `{"t":1}`, base.Add(65*time.Second))
+		t2 := makeOutsidePauseTestMock("t2", "/t/2", `{"t":2}`, base.Add(185*time.Second))
+		t3 := makeOutsidePauseTestMock("t3", "/t/3", `{"t":3}`, base.Add(305*time.Second))
+
+		var outside []*models.Mock
+		for i := 0; i < 4; i++ {
+			// Unmarked bare write (control for noted): trace is unmarked random string.
+			outside = append(outside, makeOutsidePauseHTTPMock(
+				fmt.Sprintf("bare-p1-%d", i), "/v_more_bare",
+				fmt.Sprintf(`{"worker":"mailer","trace":"nz-recpone000%d"}`, i),
+				fmt.Sprintf(`{"pause":1,"i":%d}`, i),
+				base.Add(2*time.Minute+time.Duration(i)*time.Second),
+			))
+			outside = append(outside, makeOutsidePauseHTTPMock(
+				fmt.Sprintf("bare-p2-%d", i), "/v_more_bare",
+				fmt.Sprintf(`{"worker":"mailer","trace":"nz-recptwo000%d"}`, i),
+				fmt.Sprintf(`{"pause":2,"i":%d}`, i),
+				base.Add(4*time.Minute+time.Duration(i)*time.Second),
+			))
+			// Marked noted write: same shape with noise regex on trace.
+			n1 := makeOutsidePauseHTTPMock(
+				fmt.Sprintf("noted-p1-%d", i), "/v_more_noted",
+				fmt.Sprintf(`{"worker":"mailer","trace":"nz-recpone000%d"}`, i),
+				fmt.Sprintf(`{"pause":1,"n":%d}`, i),
+				base.Add(2*time.Minute+time.Duration(i)*time.Second),
+			)
+			n1.Noise = []string{`^nz-[a-z0-9]+$`}
+			n2 := makeOutsidePauseHTTPMock(
+				fmt.Sprintf("noted-p2-%d", i), "/v_more_noted",
+				fmt.Sprintf(`{"worker":"mailer","trace":"nz-recptwo000%d"}`, i),
+				fmt.Sprintf(`{"pause":2,"n":%d}`, i),
+				base.Add(4*time.Minute+time.Duration(i)*time.Second),
+			)
+			n2.Noise = []string{`^nz-[a-z0-9]+$`}
+			outside = append(outside, n1, n2)
+		}
+
+		mm, poolNames := setupOutsidePauseStore(t, windows, []*models.Mock{t1, t2, t3}, outside)
+		parser := httpint.New(zap.NewNop())
+
+		// Runner NOT held: test-1 ran, pause 1 elapsed, and test-2 is ALREADY
+		// open when pause 1's calls land.
+		mm.ServeExactPool(models.PoolKeyNone, poolNames)
+		mm.ServeExactTest("test-1", []*models.Mock{t1})
+		mm.ServeExactPoolWithTrailing("p1", poolNames, nil, nil)
+		mm.ServeExactTest("test-2", []*models.Mock{t2})
+
+		// Unmarked bare write inside open test-2 MUST be refused (status 502):
+		// never answered via strictLastDoorServe and never stealing pause 2.
+		for i := 0; i < 6; i++ {
+			st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v_more_bare",
+				map[string]string{"Content-Type": "application/json"},
+				fmt.Sprintf(`{"worker":"mailer","trace":"nz-livepone00%d"}`, i))
+			if st != http.StatusBadGateway {
+				t.Fatalf("in-open-test bare call %d must be refused (502), got (%d, %q)", i, st, b)
+			}
+		}
+
+		// Marked noted write inside open test-2 MUST still answer own pause 1
+		// (4 times in recorded order) and refuse the 2 extra calls without stealing pause 2.
+		for i := 0; i < 4; i++ {
+			st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v_more_noted",
+				map[string]string{"Content-Type": "application/json"},
+				fmt.Sprintf(`{"worker":"mailer","trace":"nz-livepone00%d"}`, i))
+			want := fmt.Sprintf(`{"pause":1,"n":%d}`, i)
+			if st != http.StatusOK || b != want {
+				t.Fatalf("in-open-test noted call %d got (%d, %q), want (200, %q)", i, st, b, want)
+			}
+		}
+		for i := 0; i < 2; i++ {
+			st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v_more_noted",
+				map[string]string{"Content-Type": "application/json"},
+				fmt.Sprintf(`{"worker":"mailer","trace":"nz-liveextra0%d"}`, i))
+			if st != http.StatusBadGateway {
+				t.Fatalf("in-open-test noted extra call %d must be refused (502), got (%d, %q)", i, st, b)
+			}
 		}
 	})
 }

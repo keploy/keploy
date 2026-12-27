@@ -229,6 +229,11 @@ func runNeverRecordedSuiteForSize(t *testing.T, total int) {
 	t.Cleanup(func() { httpparser.SetURLRedaction(nil) })
 
 	disk, poolNames, pinned, wins, testStart, testEnd := buildNeverRecordedDiskAndPool(t, total, false, "")
+	// Arm URL redaction globally just as enterprise always does at startup.
+	httpparser.SetURLRedaction(func(_ httpparser.URLRedactionSite, _ string) (string, bool) {
+		return "", false
+	})
+	t.Cleanup(func() { httpparser.SetURLRedaction(nil) })
 	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
 	t.Cleanup(mm.Close)
 	mountNeverRecordedSet(t, mm, disk, poolNames, pinned, wins, testStart, testEnd, "gap-0")
@@ -271,8 +276,14 @@ func runNeverRecordedSuiteForSize(t *testing.T, total int) {
 	if l2-l1 != 0 {
 		t.Errorf("[total=%d] repeat refused call decoded %d disk mocks, want 0", total, l2-l1)
 	}
-	if dAgain > 5*time.Millisecond {
-		t.Errorf("[total=%d] repeat refused call took %v, want <= 5ms", total, dAgain)
+	maxRepeat := 5 * time.Millisecond
+	maxBatch := 100 * time.Millisecond
+	if httpparser.IsRaceOnForTest() {
+		maxRepeat = 25 * time.Millisecond
+		maxBatch = 500 * time.Millisecond
+	}
+	if dAgain > maxRepeat {
+		t.Errorf("[total=%d] repeat refused call took %v, want <= %v", total, dAgain, maxRepeat)
 	}
 
 	// 3. Start outside: 20 diff (10 plain + 10 shape), 20 diff NEW UUIDs, 20 diff NEW POSTs.
@@ -393,8 +404,8 @@ func runNeverRecordedSuiteForSize(t *testing.T, total int) {
 		if chk.loads > chk.maxL {
 			t.Errorf("[total=%d] %s decoded %d disk mocks, want <= %d", total, chk.name, chk.loads, chk.maxL)
 		}
-		if chk.dur > 100*time.Millisecond {
-			t.Errorf("[total=%d] %s took %v, want <= 100ms", total, chk.name, chk.dur)
+		if chk.dur > maxBatch {
+			t.Errorf("[total=%d] %s took %v, want <= %v", total, chk.name, chk.dur, maxBatch)
 		}
 	}
 	if loadsInRep != 0 {
@@ -459,8 +470,12 @@ func TestHTTPNeverRecorded_NeverRecorded_RefusalReportParityAndSetReset(t *testi
 	if lAfter-lMid != 0 {
 		t.Fatalf("cached repeat decoded %d disk mocks, want 0", lAfter-lMid)
 	}
-	if d2 > 5*time.Millisecond {
-		t.Fatalf("cached repeat took %v, want <= 5ms", d2)
+	maxRepeat := 5 * time.Millisecond
+	if httpparser.IsRaceOnForTest() {
+		maxRepeat = 25 * time.Millisecond
+	}
+	if d2 > maxRepeat {
+		t.Fatalf("cached repeat took %v, want <= %v", d2, maxRepeat)
 	}
 	if r1 == nil || r2 == nil {
 		t.Fatalf("expected non-nil mismatch reports, got r1=%v r2=%v", r1, r2)
