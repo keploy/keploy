@@ -116,18 +116,23 @@ func TestAppNameForALinkedWorktree(t *testing.T) {
 
 func TestRepoNameFromURL(t *testing.T) {
 	for in, want := range map[string]string{
-		"https://github.com/acme/orders-api.git":       "orders-api",
-		"https://github.com/acme/orders-api/":          "orders-api",
-		"git@github.com:acme/orders-api.git":           "orders-api",
-		"git@github.com:orders-api":                    "orders-api",
-		"/srv/git/orders-api.git/":                     "orders-api",
-		"/srv/git/orders-api/.git":                     "orders-api",
-		`C:\src\orders-api`:                            "orders-api",
-		"https://dev.azure.com/acme/p/_git/orders-api": "orders-api",
-		"  https://github.com/acme/orders-api.git \n":  "orders-api",
-		"/orders-api":                                  "orders-api",
-		"":                                             "",
-		".git":                                         "",
+		"https://example.com/team/orders.git?ref=feature/demo": "orders",
+		"https://example.com/team/orders.git#release/v1":       "orders",
+		"https://example.com/team/orders:archive.git":          "orders:archive",
+		"https://example.com/":                                 "",
+		"/srv/git/orders#archive.git":                          "orders#archive",
+		"https://github.com/acme/orders-api.git":               "orders-api",
+		"https://github.com/acme/orders-api/":                  "orders-api",
+		"git@github.com:acme/orders-api.git":                   "orders-api",
+		"git@github.com:orders-api":                            "orders-api",
+		"/srv/git/orders-api.git/":                             "orders-api",
+		"/srv/git/orders-api/.git":                             "orders-api",
+		`C:\src\orders-api`:                                    "orders-api",
+		"https://dev.azure.com/acme/p/_git/orders-api":         "orders-api",
+		"  https://github.com/acme/orders-api.git \n":          "orders-api",
+		"/orders-api": "orders-api",
+		"":            "",
+		".git":        "",
 	} {
 		if got := repoNameFromURL(in); got != want {
 			t.Errorf("repoNameFromURL(%q) = %q, want %q", in, got, want)

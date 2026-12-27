@@ -3,6 +3,7 @@ package utils
 import (
 	"bufio"
 	"io"
+	"net/url"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -209,9 +210,17 @@ func readRegularFile(path string, limit int64) []byte {
 // segment without .git, for https, ssh (git@host:org/repo) and local-path
 // remotes alike.
 func repoNameFromURL(u string) string {
-	u = strings.TrimRight(strings.TrimSpace(u), `/\`)
+	u = strings.TrimSpace(u)
+	separators := `/\:`
+	if scheme, _, ok := strings.Cut(u, "://"); ok {
+		if remote, err := url.Parse(u); err == nil && remote.Scheme != "" && strings.EqualFold(remote.Scheme, scheme) {
+			u = remote.EscapedPath()
+			separators = "/"
+		}
+	}
+	u = strings.TrimRight(u, `/\`)
 	u = strings.TrimRight(strings.TrimSuffix(u, ".git"), `/\`)
-	if i := strings.LastIndexAny(u, `/\:`); i >= 0 {
+	if i := strings.LastIndexAny(u, separators); i >= 0 {
 		u = u[i+1:]
 	}
 	return u
