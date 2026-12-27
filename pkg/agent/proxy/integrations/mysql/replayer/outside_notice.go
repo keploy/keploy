@@ -1222,8 +1222,17 @@ func (c *mysqlOutsideCache) yieldOrdered(db integrations.MockMemDb, sorted []*mo
 			unused = append(unused, m)
 		}
 	}
+	var changedUsed []*models.Mock
+	if len(unused) > 0 {
+		unused, changedUsed = mysqlOutsideFilterChangedUsed(db, unused)
+	}
 	for _, m := range unused {
 		if !yield(m) {
+			return false
+		}
+	}
+	for i := len(changedUsed) - 1; i >= 0; i-- {
+		if !yield(changedUsed[i]) {
 			return false
 		}
 	}

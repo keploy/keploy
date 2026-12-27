@@ -2993,6 +2993,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 		// excusal can run.
 		queryLiteralCands                []*models.Mock
 		outsideWriteQueryCands           []*models.Mock
+		outsideWriteQueryCandsCapped     bool
 		outsideSecondLookQueryCands      []*models.Mock
 		outsideExecMaskedCands           []*models.Mock
 		noiseQueryFallbackMock           *models.Mock
@@ -3870,8 +3871,16 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 							// (for outside-test writes) when an unmarked JSON holding
 							// an identity key drifted solely in app-minted leaves.
 							if outsideWriteStrict && !opts.exactOnly {
-								if len(outsideWriteQueryCands) < 4096 {
+								if isMySQLOutsideUsedByEitherLedger(mockDb, mock.Name) ||
+									isMySQLMockServedInReplay(mockDb, mock.Name) ||
+									mysqlStoreOutsideUsed(mockDb, mock.Name) {
+									if len(outsideUsedShapeCands) < 4096 {
+										outsideUsedShapeCands = append(outsideUsedShapeCands, mock)
+									}
+								} else if len(outsideWriteQueryCands) < 4096 {
 									outsideWriteQueryCands = append(outsideWriteQueryCands, mock)
+								} else {
+									outsideWriteQueryCandsCapped = true
 								}
 								continue
 							}
@@ -3979,8 +3988,16 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 						} else if outsideWriteStrict && !opts.exactOnly && !isAhead(mock) &&
 							(sqlCouldDifferInReorderedWriteCols(recordedIdentity, live.identity) ||
 								sqlCouldDifferInDynamicTable(recordedIdentity, live.identity)) {
-							if len(outsideWriteQueryCands) < 4096 {
+							if isMySQLOutsideUsedByEitherLedger(mockDb, mock.Name) ||
+								isMySQLMockServedInReplay(mockDb, mock.Name) ||
+								mysqlStoreOutsideUsed(mockDb, mock.Name) {
+								if len(outsideUsedShapeCands) < 4096 {
+									outsideUsedShapeCands = append(outsideUsedShapeCands, mock)
+								}
+							} else if len(outsideWriteQueryCands) < 4096 {
 								outsideWriteQueryCands = append(outsideWriteQueryCands, mock)
+							} else {
+								outsideWriteQueryCandsCapped = true
 							}
 						} else if (sameStatementOnly || (strictExact && outside && !outsideWriteStrict)) && !opts.exactOnly && !isAhead(mock) && sqlCouldDifferInDynamicTable(recordedIdentity, live.identity) {
 							if len(queryLiteralCands) < maxUniqueFitCandidates || testsOwn(mock) {
@@ -4842,7 +4859,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 		if m, pauseRef := pickMySQLOutsideChangedWriteMockWithPause(ctx, mockDb, gate, pauseQueryCands, liveStatement, req, -1, decodeCtx, opts.outsideSecondLookEval); m != nil {
 			matchedResp, matchedMock = &m.Spec.MySQLResponses[0], m
 			outsideWriteClaimed = true
-		} else if pauseRef && opts.outsidePauseRefused != nil {
+		} else if pauseRef && opts.outsidePauseRefused != nil && !outsideWriteQueryCandsCapped {
 			*opts.outsidePauseRefused = true
 		} else if isMySQLOutsideStrictBypassed(mockDb) && len(pauseQueryCands) > 0 {
 			if picked := pickMySQLStrictBypassWriteCand(mockDb, pauseQueryCands, liveStatement, req, -1); picked != nil {

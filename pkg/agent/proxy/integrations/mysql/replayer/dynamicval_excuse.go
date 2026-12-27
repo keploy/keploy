@@ -1413,6 +1413,59 @@ func isMySQLOutsideUsedByEitherLedger(mockDb integrations.MockMemDb, mockName st
 	return isMySQLOutsideMockUsed(mockDb, mockName) || isMySQLOutsideChangedUsed(mockDb, mockName)
 }
 
+// mysqlOutsideFilterChangedUsed partitions cands into recordings not yet in
+// the second ledger (changed outside calls) and those already claimed there,
+// preserving relative order under a single state lock with zero allocations
+// when the changed-call ledger is empty.
+func mysqlOutsideFilterChangedUsed(mockDb integrations.MockMemDb, cands []*models.Mock) (unused, changedUsed []*models.Mock) {
+	if mockDb == nil || len(cands) == 0 {
+		return cands, nil
+	}
+	target := unwrapMySQLRootMockDb(mockDb)
+	if target == nil {
+		return cands, nil
+	}
+	v, ok := integrations.Keep(target, mysqlDynamicNoticeSlot{}, func() any {
+		return &mysqlDynamicNoticeState{}
+	})
+	if !ok {
+		return cands, nil
+	}
+	state, ok := v.(*mysqlDynamicNoticeState)
+	if !ok || state == nil {
+		return cands, nil
+	}
+	curEpoch, curGen := mysqlOutsideKeys(target)
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.outsideStaleLocked(curEpoch, curGen) || len(state.outsideChangedUsed) == 0 {
+		return cands, nil
+	}
+	for i, m := range cands {
+		if m == nil {
+			continue
+		}
+		if _, used := state.outsideChangedUsed[m.Name]; !used {
+			continue
+		}
+		unused = make([]*models.Mock, i, len(cands)-1)
+		copy(unused, cands[:i])
+		changedUsed = append(changedUsed, m)
+		for _, rest := range cands[i+1:] {
+			if rest == nil {
+				continue
+			}
+			if _, u := state.outsideChangedUsed[rest.Name]; u {
+				changedUsed = append(changedUsed, rest)
+			} else {
+				unused = append(unused, rest)
+			}
+		}
+		return unused, changedUsed
+	}
+	return cands, nil
+}
+
 // claimMySQLOutsideChangedMock atomically marks mockName in the second ledger
 // (changed calls outside a test) ONLY when neither ledger holds it.
 func claimMySQLOutsideChangedMock(mockDb integrations.MockMemDb, mockName string) bool {
@@ -2631,6 +2684,27 @@ func mysqlDifferingEmbeddedDateIsKnown(opts dynamicval.Options, recVal, liveVal 
 	return false
 }
 
+func mysqlDatedIdentOnlyDateChanged(recVal, liveVal string) bool {
+	rs := findMySQLEmbeddedDateSpans(recVal)
+	ls := findMySQLEmbeddedDateSpans(liveVal)
+	if len(rs) == 0 || len(rs) != len(ls) {
+		return false
+	}
+	var rb, lb strings.Builder
+	rPos, lPos := 0, 0
+	for i := range rs {
+		rb.WriteString(recVal[rPos:rs[i].start])
+		rb.WriteByte(0)
+		rPos = rs[i].end
+		lb.WriteString(liveVal[lPos:ls[i].start])
+		lb.WriteByte(0)
+		lPos = ls[i].end
+	}
+	rb.WriteString(recVal[rPos:])
+	lb.WriteString(liveVal[lPos:])
+	return rb.String() == lb.String()
+}
+
 func evaluateMySQLCompoundOrIdentPairWithMode(ctx context.Context, fieldName, recVal, liveVal string, opts dynamicval.Options, isIdent bool, allowUnnamedNum bool, tracker *mysqlUnclearTracker, rcCheck mysqlRandomCodeLeafCheck) (dynamicval.Verdict, string) {
 	if recVal == liveVal {
 		return dynamicval.VerdictAppMinted, ""
@@ -2713,9 +2787,13 @@ func evaluateMySQLCompoundOrIdentPairWithMode(ctx context.Context, fieldName, re
 			return v, reason
 		}
 		if v == dynamicval.VerdictUnclear && reason == "incomplete_origin_index" &&
-			len(findMySQLEmbeddedDateSpans(recVal)) > 0 && len(findMySQLEmbeddedDateSpans(liveVal)) > 0 {
-			tracker.noteSameClockDate()
-			tracker.noteAppMinted(dynamicval.KindTimestamp)
+			mysqlDatedIdentOnlyDateChanged(recVal, liveVal) {
+			if tracker != nil {
+				tracker.noteSameClockDate()
+				tracker.noteAppMinted(dynamicval.KindTimestamp)
+				tracker.sawNonMeasured = true
+			}
+			return v, reason
 		}
 		tracker.note(v, dynamicval.KindNone)
 		return v, reason
