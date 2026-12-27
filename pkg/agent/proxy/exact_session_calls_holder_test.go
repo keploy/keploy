@@ -339,7 +339,7 @@ func TestBetweenTestsADeclaredCallIsServedWhileAnotherTestHoldsIt(t *testing.T) 
 			}
 			ratesAnswered(t, mm, "R0", "the first call to the undeclared call between tests")
 			if mode == "" {
-				ratesAnswered(t, mm, "R0", "the second call at start-up repeats Pause 0's own read instead of leaking T0's R1")
+				ratesAnswered(t, mm, "R1", "the second call at start-up from the outside-test startup pool")
 			} else {
 				ratesMissed(t, mm, "the second call, its walk ending on the other test's recording")
 			}
@@ -357,6 +357,8 @@ func TestBetweenTestsADeclaredCallIsServedWhileAnotherTestHoldsIt(t *testing.T) 
 		mm.SetPoolNames([]string{"mock-0", "mock-p"})
 		mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "T0", Start: exactT0.Add(900 * time.Millisecond), End: exactT0.Add(1100 * time.Millisecond)}})
 		mm.ServeExactBackground(models.RecordedWithS12Routing, []string{"mock-0", "mock-p"}, nil)
+		mm.ServeExactTest("T0", nil)
+		mm.ReleaseExactTest("T0", exactT0.Add(1150*time.Millisecond))
 		mm.ServeExactPool(models.PoolKeyNone, []string{"mock-0", "mock-p"})
 		ratesAnswered(t, mm, "R0", "the first call between tests")
 		ratesAnswered(t, mm, "P", "the second call between tests")

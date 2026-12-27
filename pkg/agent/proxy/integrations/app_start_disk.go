@@ -20,7 +20,7 @@ import (
 const KeylessRequestKey = "\x00keyless"
 
 // RecordedSetKeyRanger is an optional MockMemDb capability that enumerates
-// EVERY recording of kind in the staged set matching any of keys
+// recordings of kind in the staged set matching any of keys
 // (models.RequestKeys) in recorded order across on-disk stores (both per-test
 // and session/unfiltered stores), agent-memory-only recordings, and resident
 // views/trees, decoding only entries explicitly loaded by load(). Passing
@@ -32,9 +32,24 @@ const KeylessRequestKey = "\x00keyless"
 // RangeRecordedSetByKeys. Note: scopedMockDb and roundScope forward without a
 // worker filter, so the caller checks visibility before serving. usedIndex is
 // false whenever any matching recording could be skipped (no complete key
-// index for kind, empty keys, stale epoch/generation, or read error).
+// index for kind, empty keys, stale epoch/generation, later-pause recordings
+// hidden at app start, or read error). Set-wide knowledge queries (existence
+// checks, login/auth proofs, write-key sets) should prefer
+// AllRecordedSetKeyRanger (RangeAllRecordedSetByKeys), which hides nothing at
+// app start.
 type RecordedSetKeyRanger interface {
 	RangeRecordedSetByKeys(self MockMemDb, kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) (usedIndex bool, err error)
+}
+
+// AllRecordedSetKeyRanger is an optional MockMemDb capability for set-wide
+// knowledge queries (database/user existence checks, login proofs, write-key
+// sets) that enumerates EVERY recording of kind in the staged set matching any
+// of keys across on-disk stores, agent-memory-only recordings, and resident
+// views/trees -- hiding NOTHING at app start. Callers MUST NOT serve directly
+// from RangeAllRecordedSetByKeys at app start without checking
+// IsAppStartHidden.
+type AllRecordedSetKeyRanger interface {
+	RangeAllRecordedSetByKeys(self MockMemDb, kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) (usedIndex bool, err error)
 }
 
 // ErrNotAtAppStart is returned by RangeAppStartByKeys when the staging has
@@ -72,15 +87,29 @@ type AppStartDiskClaimer interface {
 	ClaimAppStartDiskMock(mk *models.Mock, unusedOnly bool) (claimed, firstUse, refused bool)
 }
 
-// RangeRecordedSetByKeys calls db's complete key-indexed recorded-set ranger
-// when implemented; usedIndex is false when db does not support complete keyed
-// lookup for kind/keys or when the snapshot cannot be guaranteed complete.
+// RangeRecordedSetByKeys calls db's key-indexed recorded-set ranger when
+// implemented; usedIndex is false when db does not support complete keyed
+// lookup for kind/keys or when any matching recording was hidden at app start.
 func RangeRecordedSetByKeys(db MockMemDb, kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) (usedIndex bool, err error) {
 	if db == nil || len(keys) == 0 {
 		return false, nil
 	}
 	if r, ok := db.(RecordedSetKeyRanger); ok {
 		return r.RangeRecordedSetByKeys(db, kind, keys, visit)
+	}
+	return false, nil
+}
+
+// RangeAllRecordedSetByKeys calls db's unfiltered key-indexed recorded-set
+// ranger (AllRecordedSetKeyRanger) when implemented, hiding nothing at app
+// start for set-wide knowledge queries (existence checks, login/auth proofs,
+// write-key sets). Returns usedIndex=false when unsupported or drifted.
+func RangeAllRecordedSetByKeys(db MockMemDb, kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) (usedIndex bool, err error) {
+	if db == nil || len(keys) == 0 {
+		return false, nil
+	}
+	if r, ok := db.(AllRecordedSetKeyRanger); ok {
+		return r.RangeAllRecordedSetByKeys(db, kind, keys, visit)
 	}
 	return false, nil
 }
@@ -594,7 +623,7 @@ func FindExactAppStartDiskMock(db MockMemDb, opts AppStartDiskLookup) (*models.M
 		// their kind list without a bound so no recording is swallowed.
 		unkeyedMode = models.HasRequestKeys(opts.Kind)
 		var err error
-		whole, err = RangeRecordedSet(db, opts.Kind, visit)
+		whole, err = RangeRecordedSetForAppStart(db, opts.Kind, visit)
 		if storeClosed || isAppStartStoreClosedErr(err) {
 			return nil, nil
 		}

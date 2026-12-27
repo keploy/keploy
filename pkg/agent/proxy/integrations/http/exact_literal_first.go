@@ -156,6 +156,9 @@ func (h *HTTP) tryServeExactLiteralFromSet(
 		if !isExactLiteralIndexable(m) || m.Name == "" || string(m.Spec.HTTPReq.Method) != input.method {
 			return
 		}
+		if integrations.IsAppStartHidden(mockDb, m) {
+			return
+		}
 		if _, dup := seenMock[m.Name]; dup {
 			return
 		}
@@ -261,7 +264,7 @@ func (h *HTTP) tryServeExactLiteralFromSet(
 			}
 		}
 		if len(remaining) > 0 {
-			whole, rErr := integrations.RangeRecordedSet(mockDb, models.HTTP, func(name string, load func() (*models.Mock, error)) bool {
+			whole, rErr := integrations.RangeRecordedSetForAppStart(mockDb, models.HTTP, func(name string, load func() (*models.Mock, error)) bool {
 				if ctx.Err() != nil {
 					return false
 				}
@@ -292,7 +295,7 @@ func (h *HTTP) tryServeExactLiteralFromSet(
 		}
 	} else {
 		// Lightweight mockDb without recorded-set generation tracking (e.g. unit stubs).
-		whole, rErr := integrations.RangeRecordedSet(mockDb, models.HTTP, func(_ string, load func() (*models.Mock, error)) bool {
+		whole, rErr := integrations.RangeRecordedSetForAppStart(mockDb, models.HTTP, func(_ string, load func() (*models.Mock, error)) bool {
 			if ctx.Err() != nil {
 				return false
 			}

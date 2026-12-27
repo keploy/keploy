@@ -105,6 +105,7 @@ func buildProofFromStore(db MockMemDb, kind models.Kind, fallbackPools ...[]*mod
 		if target == nil {
 			continue
 		}
+		partialRecorded := false
 		if _, ok := target.(RecordedSetRanger); ok {
 			b := models.NewDBUserViewProofBuilder(kind)
 			visited := 0
@@ -128,8 +129,11 @@ func buildProofFromStore(db MockMemDb, kind models.Kind, fallbackPools ...[]*mod
 				return b.Finalize(), true
 			}
 			if visited > 0 {
-				b.MarkIncomplete()
-				return b.Finalize(), true
+				if _, hasAll := target.(AllRecordedSetRanger); !hasAll {
+					b.MarkIncomplete()
+					return b.Finalize(), true
+				}
+				partialRecorded = true
 			}
 		}
 		if _, ok := target.(AllRecordedSetRanger); ok {
@@ -154,7 +158,7 @@ func buildProofFromStore(db MockMemDb, kind models.Kind, fallbackPools ...[]*mod
 			if whole {
 				return b.Finalize(), true
 			}
-			if visited > 0 {
+			if visited > 0 || partialRecorded {
 				b.MarkIncomplete()
 				return b.Finalize(), true
 			}

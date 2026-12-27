@@ -395,7 +395,8 @@ func (idx *mysqlBgWriteIndex) ensureBuilt(ctx context.Context, mockDb integratio
 	}
 	// 2. Full recorded set filtered strictly to recordings outside all test windows.
 	visitedSet := false
-	_, _ = integrations.RangeRecordedSet(rootDb, models.MySQL, func(name string, load func() (*models.Mock, error)) bool {
+	var seenRangeNames map[string]struct{}
+	whole, rangeErr := integrations.RangeRecordedSetRequestsOnly(rootDb, models.MySQL, func(name string, load func() (*models.Mock, error)) bool {
 		if ctx != nil && ctx.Err() != nil {
 			return false
 		}
@@ -410,18 +411,29 @@ func (idx *mysqlBgWriteIndex) ensureBuilt(ctx context.Context, mockDb integratio
 			}
 		}
 		if m, err := load(); err == nil && m != nil {
+			if name != "" {
+				if seenRangeNames == nil {
+					seenRangeNames = make(map[string]struct{}, 16)
+				}
+				seenRangeNames[name] = struct{}{}
+			}
 			addOutside(m, false)
 		}
 		return true
 	})
-	if !visitedSet {
-		_, _ = integrations.RangeAllRecordedSet(rootDb, func(name string, load func() (*models.Mock, error)) bool {
+	if !visitedSet || (rangeErr == nil && !whole) {
+		_, _ = integrations.RangeAllRecordedSetRequestsOnly(rootDb, func(name string, load func() (*models.Mock, error)) bool {
 			if ctx != nil && ctx.Err() != nil {
 				return false
 			}
 			if name != "" {
 				if _, dup := seenName[name]; dup {
 					return true
+				}
+				if seenRangeNames != nil {
+					if _, already := seenRangeNames[name]; already {
+						return true
+					}
 				}
 				if inPool, known := integrations.InPool(rootDb, &models.Mock{Name: name}); known && !inPool &&
 					!integrations.InBackground(rootDb, name) && !integrations.IsWorkerScopeMock(rootDb, name) {

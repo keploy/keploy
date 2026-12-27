@@ -343,3 +343,93 @@ func TestColdCacheReadHelper_PersonDiffRefusedAndColdCacheAllowed(t *testing.T) 
 		})
 	}
 }
+
+type partialAppStartColdCacheDb struct {
+	integrations.MockMemDb
+	recGen uint64
+	p0     *models.Mock
+	t2     *models.Mock
+	kept   map[any]any
+}
+
+func (d *partialAppStartColdCacheDb) RecordedSetGen() uint64 { return d.recGen }
+func (d *partialAppStartColdCacheDb) Keep(slot any, build func() any) (any, bool) {
+	if d.kept == nil {
+		d.kept = make(map[any]any)
+	}
+	if v, ok := d.kept[slot]; ok {
+		return v, true
+	}
+	v := build()
+	d.kept[slot] = v
+	return v, true
+}
+func (d *partialAppStartColdCacheDb) WhenRestaged(func()) func() { return func() {} }
+func (d *partialAppStartColdCacheDb) RangeRecordedSet(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	if kind == models.HTTP && d.p0 != nil {
+		visit(d.p0.Name, func() (*models.Mock, error) { return d.p0, nil })
+	}
+	// Simulates app-start RangeRecordedSet hiding Test 2 -> whole=false.
+	return false, nil
+}
+func (d *partialAppStartColdCacheDb) RangeAllRecordedSet(visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	for _, mk := range []*models.Mock{d.p0, d.t2} {
+		m := mk
+		if m != nil && !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
+			break
+		}
+	}
+	return true, nil
+}
+
+// TestAppStartHTTPColdCacheFallsBackToAllRecordedWhenRangePartial verifies
+// that when RangeRecordedSet returns whole=false at app start (because later
+// test recordings are hidden), HTTP's exact-set snapshot builder falls back to
+// RangeAllRecordedSet so Test 2's recordings are indexed and Test 1 never
+// serves a look-alike due to a partial app-start disk index.
+func TestAppStartHTTPColdCacheFallsBackToAllRecordedWhenRangePartial(t *testing.T) {
+	p0 := &models.Mock{
+		Version: models.GetVersion(),
+		Name:    "http-p0-boot",
+		Kind:    models.HTTP,
+		Spec: models.MockSpec{
+			Metadata: map[string]string{"type": "mocks"},
+			HTTPReq: &models.HTTPReq{
+				Method: http.MethodGet,
+				URL:    "http://127.0.0.1:8097/items/boot-id",
+				Header: map[string]string{"Host": "127.0.0.1:8097"},
+			},
+			HTTPResp: &models.HTTPResp{StatusCode: 200, Body: "boot"},
+		},
+	}
+	t2 := &models.Mock{
+		Version: models.GetVersion(),
+		Name:    "http-t2-other",
+		Kind:    models.HTTP,
+		Spec: models.MockSpec{
+			Metadata: map[string]string{"type": "mocks"},
+			HTTPReq: &models.HTTPReq{
+				Method: http.MethodGet,
+				URL:    "http://127.0.0.1:8097/items/test2-only-id",
+				Header: map[string]string{"Host": "127.0.0.1:8097"},
+			},
+			HTTPResp: &models.HTTPResp{StatusCode: 200, Body: "t2"},
+		},
+	}
+	db := &partialAppStartColdCacheDb{recGen: 7, p0: p0, t2: t2}
+	h := New(zap.NewNop()).(*HTTP)
+	_, snap, ok := h.getOrBuildExactSetSnapshotForNoise(db, strictNoise{}, "")
+	if !ok || snap == nil {
+		t.Fatalf("getOrBuildExactSetSnapshotForNoise failed: ok=%v snap=%v", ok, snap)
+	}
+	if !snap.coversDisk {
+		t.Fatalf("expected coversDisk=true after RangeAllRecordedSet fallback")
+	}
+	fpT2, _, fpOK := recordedExactRequestFingerprintWithNoise(t2, strictNoise{})
+	if !fpOK {
+		t.Fatalf("failed to fingerprint t2")
+	}
+	if names := snap.byFP[fpT2]; len(names) == 0 || names[0] != t2.Name {
+		t.Fatalf("Test 2 recording missing from HTTP exact-set snapshot built at app start: got %v, want [%s]", names, t2.Name)
+	}
+}
