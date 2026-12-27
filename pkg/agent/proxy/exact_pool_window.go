@@ -113,6 +113,13 @@ type ExactPoolWindow struct {
 	admitOrder                        []uint32
 	completeKeys                      map[string]struct{}
 	giantKeys                         map[string]struct{}
+	// openTestPartialGiantView / openTestPartialGiantKeys hold the third state
+	// ("on disk, ask by stream") for keys with >4,096 outside recordings that
+	// are partly hidden by an open test view v (INBOX 15:22). Scoped strictly
+	// to pointer equality with v so the state expires automatically when the
+	// open test ends, and never persisted into giantKeys or completeKeys.
+	openTestPartialGiantView          *exactView
+	openTestPartialGiantKeys          map[string]struct{}
 	equalGiantKey                     string
 	equalGiantReserved                bool
 	equalGiantResGen                  uint64
@@ -314,6 +321,14 @@ func (w *ExactPoolWindow) ResidentEqualGiantKey() string {
 // Way B, including cohorts evicted by Phase B). Never returns true for a
 // resident Way B equal-giant cohort or for a key never probed by EnsureCohort.
 func (w *ExactPoolWindow) HasDeferredGiantCohort(kind models.Kind, keys ...string) bool {
+	return w.HasDeferredGiantCohortIn(nil, kind, keys...)
+}
+
+// HasDeferredGiantCohortIn is the view-aware form of HasDeferredGiantCohort:
+// in addition to w.giantKeys, it returns true for keys in the open-test third
+// state ("on disk, ask by stream") ONLY while v matches the open test view
+// that observed the key as partly hidden (INBOX 15:22).
+func (w *ExactPoolWindow) HasDeferredGiantCohortIn(v *exactView, kind models.Kind, keys ...string) bool {
 	if !w.published.Load() || len(keys) == 0 || !ExactPoolKeyPagedKind(kind) {
 		return false
 	}
@@ -322,6 +337,7 @@ func (w *ExactPoolWindow) HasDeferredGiantCohort(kind models.Kind, keys ...strin
 	if w.pinnedKinds[kind] {
 		return false
 	}
+	checkPartialOpen := v != nil && v.test != "" && w.openTestPartialGiantView == v && len(w.openTestPartialGiantKeys) > 0
 	for _, k := range keys {
 		if k == "" {
 			continue
@@ -329,6 +345,11 @@ func (w *ExactPoolWindow) HasDeferredGiantCohort(kind models.Kind, keys ...strin
 		ck := string(kind) + "\x00" + k
 		if _, giant := w.giantKeys[ck]; giant {
 			return true
+		}
+		if checkPartialOpen {
+			if _, partial := w.openTestPartialGiantKeys[ck]; partial {
+				return true
+			}
 		}
 	}
 	return false
@@ -340,6 +361,13 @@ func (w *ExactPoolWindow) HasDeferredGiantCohort(kind models.Kind, keys ...strin
 // probes keys that have not been seen by EnsureCohort, so never-loaded keys
 // (such as gRPC method keys) keep answering false.
 func (w *ExactPoolWindow) HasGiantCohort(kind models.Kind, keys ...string) bool {
+	return w.HasGiantCohortIn(nil, kind, keys...)
+}
+
+// HasGiantCohortIn is the view-aware form of HasGiantCohort, also reporting
+// true for keys in the open-test third state ("on disk, ask by stream") while
+// v matches the open test view that observed the key as partly hidden.
+func (w *ExactPoolWindow) HasGiantCohortIn(v *exactView, kind models.Kind, keys ...string) bool {
 	if !w.published.Load() || len(keys) == 0 || !ExactPoolKeyPagedKind(kind) {
 		return false
 	}
@@ -348,6 +376,7 @@ func (w *ExactPoolWindow) HasGiantCohort(kind models.Kind, keys ...string) bool 
 	if w.pinnedKinds[kind] {
 		return false
 	}
+	checkPartialOpen := v != nil && v.test != "" && w.openTestPartialGiantView == v && len(w.openTestPartialGiantKeys) > 0
 	for _, k := range keys {
 		if k == "" {
 			continue
@@ -355,6 +384,11 @@ func (w *ExactPoolWindow) HasGiantCohort(kind models.Kind, keys ...string) bool 
 		ck := string(kind) + "\x00" + k
 		if _, giant := w.giantKeys[ck]; giant {
 			return true
+		}
+		if checkPartialOpen {
+			if _, partial := w.openTestPartialGiantKeys[ck]; partial {
+				return true
+			}
 		}
 		if w.equalGiantKey == ck && !w.equalGiantReserved {
 			return true
@@ -465,6 +499,16 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 	if v == nil {
 		return nil
 	}
+	for attempt := 0; attempt < 4; attempt++ {
+		retry, err := w.ensureCohortOnce(m, v, kind, keys...)
+		if err != nil || !retry {
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *ExactPoolWindow) ensureCohortOnce(m *MockManager, v *exactView, kind models.Kind, keys ...string) (bool, error) {
 	var (
 		setGen           uint64
 		pubGen           uint64
@@ -478,7 +522,7 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 		w.mu.Lock()
 		if !w.isActiveFor(m) || w.pinnedKinds[kind] {
 			w.mu.Unlock()
-			return nil
+			return false, nil
 		}
 		setGen = m.setGen.Load()
 		pubGen = w.publishGen.Load()
@@ -486,6 +530,7 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 		missingComposite = missingComposite[:0]
 		var waitCh chan struct{}
 		waitOnReservation := false
+		checkPartialOpen := v.test != "" && w.openTestPartialGiantView == v && len(w.openTestPartialGiantKeys) > 0
 		for _, k := range keys {
 			if k == "" {
 				continue
@@ -496,6 +541,11 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 			}
 			if _, giant := w.giantKeys[ck]; giant {
 				continue
+			}
+			if checkPartialOpen {
+				if _, partial := w.openTestPartialGiantKeys[ck]; partial {
+					continue
+				}
 			}
 			if w.equalGiantKey == ck && w.equalGiantReserved && w.equalGiantResDone != nil {
 				waitCh = w.equalGiantResDone
@@ -528,7 +578,7 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 		}
 		if len(missingKeys) == 0 {
 			w.mu.Unlock()
-			return nil
+			return false, nil
 		}
 		// Only register inflightKeys on the first pass; a caller that already
 		// waited once and still finds missing keys (e.g. a partly visible key
@@ -573,6 +623,8 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 	var reservedEqualGiantOwned bool
 	var reservedEqualGiantGen uint64
 	var deferredGiant []string
+	var partialOpenGiant []string
+	retryAfterWait := false
 	defer func() {
 		if reservedEqualGiantOwned && admittedEqualGiant != "" {
 			w.mu.Lock()
@@ -598,7 +650,7 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 			var err error
 			idxs, err = w.store.LookupRequestKeyGlobalIdxs(kind, []string{k})
 			if err != nil {
-				return err
+				return false, err
 			}
 			if len(idxs) == 0 {
 				admittedComposite = append(admittedComposite, missingComposite[i])
@@ -607,7 +659,7 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 		} else {
 			sum, err := w.store.WindowKeySummary(k)
 			if err != nil {
-				return err
+				return false, err
 			}
 			if sum.TotalCount == 0 {
 				admittedComposite = append(admittedComposite, missingComposite[i])
@@ -615,7 +667,7 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 			}
 			idxs, err = w.store.LookupWindowKeyGlobalIdxs(k)
 			if err != nil {
-				return err
+				return false, err
 			}
 		}
 		// Count only outside-pool entries (never test-owned mocks) against
@@ -629,7 +681,7 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 		for _, g := range idxs {
 			meta, ok, mErr := w.store.LookupEntryMetaAt(int(g))
 			if mErr != nil {
-				return mErr
+				return false, mErr
 			}
 			if !ok || meta.Kind != kind {
 				continue
@@ -652,10 +704,17 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 			keyIdxs = append(keyIdxs, g)
 		}
 		if keyGiant {
+			// Third state (INBOX 15:22): a >4,096 key partly hidden by an open
+			// test stays on disk and is marked "ask by stream" ONLY for this
+			// open test view v (never in giantKeys or completeKeys).
+			if v.test != "" && keyPartial {
+				partialOpenGiant = append(partialOpenGiant, missingComposite[i])
+				continue
+			}
 			if useReqKeys && admittedEqualGiant == "" {
 				eqDecoded, eqEligible, eqPartial, eqWaitHandled, eqReserved, eqResGen, eqOK, eqErr := w.tryDecodeEqualGiantCohort(m, v, setGen, pubGen, kind, missingComposite[i], idxs)
 				if eqErr != nil {
-					return eqErr
+					return false, eqErr
 				}
 				if eqOK {
 					preDecoded = append(preDecoded, eqDecoded...)
@@ -668,15 +727,18 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 					}
 					continue
 				}
-				if eqPartial || eqWaitHandled {
-					// Hidden by an open test (v.test != "") or aborted/waited on
-					// stale pubGen / reservation: never mark giantKeys here so
-					// the next gap call can admit Way B cleanly.
+				if eqPartial && v.test != "" {
+					partialOpenGiant = append(partialOpenGiant, missingComposite[i])
 					continue
 				}
-			}
-			if useReqKeys && v.test != "" && keyPartial {
-				continue
+				if eqWaitHandled {
+					// Waited on equalGiantResDone or saw publishGen advance:
+					// re-check on a fresh attempt after releasing singleflight
+					// so a gap caller never leaves the key neither loaded nor
+					// marked (strict F3 / mem C).
+					retryAfterWait = true
+					continue
+				}
 			}
 			deferredGiant = append(deferredGiant, missingComposite[i])
 			continue
@@ -685,6 +747,26 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 		if !keyPartial {
 			admittedComposite = append(admittedComposite, missingComposite[i])
 		}
+	}
+
+	if len(partialOpenGiant) > 0 && v.test != "" {
+		w.mu.Lock()
+		if w.isActiveFor(m) && m.setGen.Load() == setGen && w.publishGen.Load() == pubGen {
+			if w.openTestPartialGiantView != v {
+				w.openTestPartialGiantView = v
+				w.openTestPartialGiantKeys = make(map[string]struct{}, len(partialOpenGiant))
+			}
+			for _, ck := range partialOpenGiant {
+				if _, done := w.completeKeys[ck]; done {
+					continue
+				}
+				if _, giant := w.giantKeys[ck]; giant {
+					continue
+				}
+				w.openTestPartialGiantKeys[ck] = struct{}{}
+			}
+		}
+		w.mu.Unlock()
 	}
 
 	if len(deferredGiant) > 0 {
@@ -696,6 +778,7 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 					continue
 				}
 				w.giantKeys[ck] = struct{}{}
+				delete(w.openTestPartialGiantKeys, ck)
 			}
 		}
 		w.mu.Unlock()
@@ -708,7 +791,7 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 	w.mu.Lock()
 	if w.pinnedKinds[kind] {
 		w.mu.Unlock()
-		return nil
+		return false, nil
 	}
 	var toDecode []uint32
 	for _, g := range unionIdxs {
@@ -723,7 +806,7 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 		var err error
 		decoded, err = w.store.LoadGlobalIdxsWithIdx(toDecode)
 		if err != nil {
-			return err
+			return false, err
 		}
 	}
 	preDecodedStart := len(decoded)
@@ -734,7 +817,7 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 	w.mu.Lock()
 	if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen || w.pinnedKinds[kind] {
 		w.mu.Unlock()
-		return nil
+		return false, nil
 	}
 	dropEqualGiant := admittedEqualGiant != "" && w.equalGiantKey != "" && w.equalGiantKey != admittedEqualGiant
 	if dropEqualGiant {
@@ -744,7 +827,7 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 	if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
 		m.treesMu.Unlock()
 		w.mu.Unlock()
-		return nil
+		return false, nil
 	}
 	var newEntries []treeBatchEntry
 	for idx, im := range decoded {
@@ -843,12 +926,13 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 		if dropEqualGiant && ck == admittedEqualGiant {
 			continue
 		}
-		// F4: delete giant mark in the exact same locked step as completeKeys.
+		// F4: delete giant/partial marks in the exact same locked step as completeKeys.
 		delete(w.giantKeys, ck)
+		delete(w.openTestPartialGiantKeys, ck)
 		w.completeKeys[ck] = struct{}{}
 	}
 	w.mu.Unlock()
-	return nil
+	return retryAfterWait, nil
 }
 
 // releaseEqualGiantResLocked clears equalGiantReserved and wakes any waiters
@@ -1816,6 +1900,8 @@ func (w *ExactPoolWindow) resetAdmittedStateLocked() {
 	w.admitOrder = w.admitOrder[:0]
 	clear(w.completeKeys)
 	clear(w.giantKeys)
+	w.openTestPartialGiantView = nil
+	w.openTestPartialGiantKeys = nil
 	w.equalGiantKey = ""
 	w.equalGiantResGen++
 	w.releaseEqualGiantResLocked()

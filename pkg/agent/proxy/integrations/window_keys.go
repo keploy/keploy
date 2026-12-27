@@ -280,16 +280,25 @@ type GiantCohortDetector interface {
 }
 
 func unwrapGiantCohortDetector(db MockMemDb) GiantCohortDetector {
-	if db == nil {
-		return nil
-	}
-	if gd, ok := db.(GiantCohortDetector); ok {
-		return gd
-	}
-	if u, ok := db.(interface{ UnwrapMockMemDb() MockMemDb }); ok {
-		if b := u.UnwrapMockMemDb(); b != nil && b != db {
-			return unwrapGiantCohortDetector(b)
+	type baseProvider interface{ BaseMockDb() MockMemDb }
+	type unwrapper interface{ UnwrapMockMemDb() MockMemDb }
+	for depth := 0; db != nil && depth < 16; depth++ {
+		if gd, ok := db.(GiantCohortDetector); ok {
+			return gd
 		}
+		var next MockMemDb
+		if bp, ok := db.(baseProvider); ok {
+			next = bp.BaseMockDb()
+		}
+		if next == nil || next == db {
+			if u, ok := db.(unwrapper); ok {
+				next = u.UnwrapMockMemDb()
+			}
+		}
+		if next == nil || next == db {
+			return nil
+		}
+		db = next
 	}
 	return nil
 }

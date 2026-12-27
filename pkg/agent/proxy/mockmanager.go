@@ -5618,7 +5618,7 @@ func (m *MockManager) hasDeferredGiantCohortIn(v *exactView, kind models.Kind, k
 	if uw := m.activeUnfilteredWindow(); uw != nil && uw.HasDeferredGiantCohort(kind, keys...) {
 		return true
 	}
-	if pw := m.activeExactPoolWindow(); pw != nil && pw.HasDeferredGiantCohort(kind, keys...) {
+	if pw := m.activeExactPoolWindow(); pw != nil && pw.HasDeferredGiantCohortIn(v, kind, keys...) {
 		if v != nil && v.test != "" && len(v.pool) == 0 && v.workerCount() == 0 && v.bg == nil && v.declared == nil && !pw.preCutoffOffHeap {
 			return false
 		}
@@ -5636,7 +5636,7 @@ func (m *MockManager) hasGiantCohortIn(v *exactView, kind models.Kind, keys ...s
 	if uw := m.activeUnfilteredWindow(); uw != nil && uw.HasDeferredGiantCohort(kind, keys...) {
 		return true
 	}
-	if pw := m.activeExactPoolWindow(); pw != nil && pw.HasGiantCohort(kind, keys...) {
+	if pw := m.activeExactPoolWindow(); pw != nil && pw.HasGiantCohortIn(v, kind, keys...) {
 		if v != nil && v.test != "" && len(v.pool) == 0 && v.workerCount() == 0 && v.bg == nil && v.declared == nil && !pw.preCutoffOffHeap {
 			return false
 		}
