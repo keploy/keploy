@@ -48,11 +48,16 @@ func TestTheSetsOutsideTestMissesFailNothingInEitherMode(t *testing.T) {
 	if got, want := names(s.outside(false)), "A db.example.;GET /config;POST /charge;A late.example.;GET /late;GET /tick;"; got != want {
 		t.Errorf("switch off: outside = %s, want %s", got, want)
 	}
-	if got, want := names(s.outside(true)), "A db.example.;GET /config;A late.example.;GET /late;GET /tick;"; got != want {
+	if got, want := names(s.outside(true)), "A db.example.;A late.example.;GET /late;GET /tick;"; got != want {
 		t.Errorf("strict mode: outside = %s, want %s", got, want)
 	}
+	provenOn(t, false)
 	if got, want := names(s.failing()), "POST /charge;"; got != want {
-		t.Errorf("failing = %s, want %s", got, want)
+		t.Errorf("switch off: failing = %s, want %s", got, want)
+	}
+	provenOn(t, true)
+	if got, want := names(s.failing()), "GET /config;POST /charge;"; got != want {
+		t.Errorf("strict mode: failing = %s, want %s", got, want)
 	}
 	s.reset()
 	if len(s.outside(false)) != 0 || len(s.outside(true)) != 0 {

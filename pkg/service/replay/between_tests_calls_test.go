@@ -387,14 +387,17 @@ func TestRunTestSet_ABackgroundOrHeldLateCallIsNoOutsideLine(t *testing.T) {
 	}, func() ([]models.UnmatchedCall, error) {
 		return []models.UnmatchedCall{{Protocol: "Kafka", ActualSummary: "fetch orders", Kind: models.MissInTest, Late: true, MadeIn: "test-1", Held: true}}, nil
 	})
-	if status := h.run(t); status != models.TestSetStatusPassed {
-		t.Fatalf("status %s; held call is notice-only matching v3.13.23", status)
+	if status := h.run(t); status != models.TestSetStatusFailed {
+		t.Fatalf("status %s; before-first-test call fails the set under KEPLOY_PROVEN=1", status)
 	}
 	if lines := outsideLines(logs); len(lines) != 0 {
-		t.Fatalf("a held call was said outside every test: %+v", lines)
+		t.Fatalf("a held or before-set call was said outside every test: %+v", lines)
 	}
-	if len(h.report.report.OutsideTestMisses) != 2 {
-		t.Fatalf("outsideTestMisses %+v; want before_first_test and held_for_a_later_test", h.report.report.OutsideTestMisses)
+	if len(h.report.report.UnclaimedCalls) != 1 || !h.report.report.UnclaimedCalls[0].BeforeSet {
+		t.Fatalf("unclaimedCalls %+v; want only the BeforeSet call", h.report.report.UnclaimedCalls)
+	}
+	if len(h.report.report.OutsideTestMisses) != 1 || h.report.report.OutsideTestMisses[0].When != models.OutsideHeld {
+		t.Fatalf("outsideTestMisses %+v; want only held_for_a_later_test", h.report.report.OutsideTestMisses)
 	}
 }
 
@@ -441,7 +444,7 @@ func TestRunTestSet_ASetFailedOnlyOutsideEveryTestSaysSo(t *testing.T) {
 	}{
 		{name: "a late in-test call", reads: []func() ([]models.UnmatchedCall, error){nil, read(late)}, want: true},
 		{name: "a late in-test call and a test's own miss", reads: []func() ([]models.UnmatchedCall, error){nil, read(late), read(own)}, failed: "test-3", want: true},
-		{name: "a late in-test call and a notice-only before-first call", reads: []func() ([]models.UnmatchedCall, error){read(before), read(late)}, want: true},
+		{name: "a late in-test call and a before-first call", reads: []func() ([]models.UnmatchedCall, error){read(before), read(late)}, want: false},
 		{name: "a late in-test call and a notice-only held one", reads: []func() ([]models.UnmatchedCall, error){nil, read(late), read(held)}, want: true},
 		{name: "a late in-test call and a notice-only after-last call", reads: []func() ([]models.UnmatchedCall, error){nil, read(late), nil, afterLast}, want: true},
 		{name: "a test's own miss alone", reads: []func() ([]models.UnmatchedCall, error){nil, read(own)}, failed: "test-2"},

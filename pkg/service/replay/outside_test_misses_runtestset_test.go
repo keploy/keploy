@@ -389,8 +389,22 @@ func TestRunTestSet_AStartupFetchIsNamedOutsideEveryTestOnlyWhereItFailsNothing(
 					t.Fatalf("test %s is %s with %+v; a start-up call is no test's", r.TestCaseID, r.Status, r.FailureInfo.UnmatchedCalls)
 				}
 			}
+			if proven {
+				if status != models.TestSetStatusFailed || len(rep.UnclaimedCalls) != 1 || !rep.UnclaimedCalls[0].BeforeSet {
+					t.Fatalf("proven=true: status %s, unclaimed %+v; startup HTTP call must fail the set", status, rep.UnclaimedCalls)
+				}
+				wantShaped := "DNS A {}.{}.{}. @before_first_test;"
+				wantWhole := "DNS A orders-db.staging.internal. ;"
+				if got := calledShaped(rep.OutsideTestMisses); got != wantShaped {
+					t.Fatalf("proven=true: report outside=%s, want %s", got, wantShaped)
+				}
+				if got := calledWhole(readTestMisses(t, h)); got != wantWhole {
+					t.Fatalf("proven=true: misses file=%s, want %s", got, wantWhole)
+				}
+				return
+			}
 			if status != models.TestSetStatusPassed || len(rep.UnclaimedCalls) != 0 {
-				t.Fatalf("status %s, unclaimed %+v; startup calls outside every test must not fail the set", status, rep.UnclaimedCalls)
+				t.Fatalf("status %s, unclaimed %+v; startup calls outside every test must not fail the set when KEPLOY_PROVEN is off", status, rep.UnclaimedCalls)
 			}
 			wantShaped := "DNS A {}.{}.{}. @before_first_test;HTTP GET /{}/{} @before_first_test;"
 			wantWhole := "DNS A orders-db.staging.internal. ;HTTP GET /v1/config 10.20.30.40:8080;"

@@ -51,15 +51,15 @@ func TestABackgroundMissFailsNoTestAndNoSet(t *testing.T) {
 		t.Fatalf("a background call before the set's first test fails the set: %+v", f)
 	}
 	set.take([]models.UnmatchedCall{ownBefore})
-	if f := set.failing(); len(f) != 0 {
-		t.Fatalf("a call before the set's first test must be notice-only, not failing: %+v", f)
+	if f := set.failing(); len(f) != 1 || f[0].Background || !f[0].BeforeSet {
+		t.Fatalf("with KEPLOY_PROVEN=1, ownBefore fails the set (background does not): %+v", f)
 	}
-	if out := set.outside(true); len(out) != 2 {
-		t.Fatalf("outside(true) = %+v; want both BeforeSet calls reported as notices", out)
+	if out := set.outside(true); len(out) != 1 || !out[0].Background {
+		t.Fatalf("outside(true) = %+v; want only background BeforeSet call as notice", out)
 	}
 	set.take([]models.UnmatchedCall{bgLate, ownLate})
-	if f := set.failing(); len(f) != 1 || f[0].Background || !f[0].Late {
-		t.Fatalf("late in-test call: failing %+v; want only ownLate (not background)", f)
+	if f := set.failing(); len(f) != 2 || f[0].Background || f[1].Background || !f[0].BeforeSet || !f[1].Late {
+		t.Fatalf("with KEPLOY_PROVEN=1, failing = %+v; want ownBefore and ownLate (neither background)", f)
 	}
 }
 
