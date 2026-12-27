@@ -2554,7 +2554,7 @@ func loadMySQLSetExactLookup(mockDb integrations.MockMemDb) mysqlSetExactLookup 
 	}
 	loadErr := false
 	visitedRange := false
-	_, rangeErr := integrations.RangeRecordedSet(mockDb, models.MySQL, func(_ string, load func() (*models.Mock, error)) bool {
+	whole, rangeErr := integrations.RangeRecordedSet(mockDb, models.MySQL, func(_ string, load func() (*models.Mock, error)) bool {
 		visitedRange = true
 		m, err := load()
 		if err != nil {
@@ -2566,7 +2566,7 @@ func loadMySQLSetExactLookup(mockDb integrations.MockMemDb) mysqlSetExactLookup 
 		}
 		return true
 	})
-	if !visitedRange {
+	if !visitedRange || (rangeErr == nil && !whole) {
 		_, allErr := integrations.RangeAllRecordedSet(mockDb, func(_ string, load func() (*models.Mock, error)) bool {
 			m, err := load()
 			if err != nil {
@@ -2985,7 +2985,7 @@ func collectMySQLSetWriteCols(mockDb integrations.MockMemDb, extraMocks []*model
 	loadErr := false
 	var rangeErr error
 	if mockDb != nil {
-		_, rangeErr = integrations.RangeRecordedSet(mockDb, models.MySQL, func(_ string, load func() (*models.Mock, error)) bool {
+		whole, rErr := integrations.RangeRecordedSet(mockDb, models.MySQL, func(_ string, load func() (*models.Mock, error)) bool {
 			m, err := load()
 			if err != nil {
 				loadErr = true
@@ -2994,6 +2994,21 @@ func collectMySQLSetWriteCols(mockDb integrations.MockMemDb, extraMocks []*model
 			addMock(m)
 			return true
 		})
+		rangeErr = rErr
+		if rangeErr == nil && !whole {
+			_, allErr := integrations.RangeAllRecordedSet(mockDb, func(_ string, load func() (*models.Mock, error)) bool {
+				m, err := load()
+				if err != nil {
+					loadErr = true
+					return true
+				}
+				if m != nil && m.Kind == models.MySQL {
+					addMock(m)
+				}
+				return true
+			})
+			rangeErr = allErr
+		}
 		if sr, ok := mockDb.(integrations.StagedReader); ok {
 			for _, m := range sr.StagedMocks() {
 				addMock(m)

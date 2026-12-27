@@ -8793,6 +8793,9 @@ func tryMySQLAppStartRecordedSetMiss(
 		if m == nil || m.Kind != models.MySQL || len(m.Spec.MySQLRequests) == 0 || len(m.Spec.MySQLResponses) == 0 {
 			return -1, false
 		}
+		if integrations.IsAppStartHidden(mockDb, m) {
+			return -1, false
+		}
 		if m.TestModeInfo.Lifetime == models.LifetimePerTest {
 			return -1, false
 		}
@@ -8874,17 +8877,17 @@ func tryMySQLAppStartRecordedSetMiss(
 	}
 
 	visitedSet := false
-	_, _ = integrations.RangeRecordedSet(mockDb, models.MySQL, func(name string, load func() (*models.Mock, error)) bool {
+	scanned, _ := integrations.RangeRecordedSetForAppStart(mockDb, models.MySQL, func(name string, load func() (*models.Mock, error)) bool {
 		visitedSet = true
 		return visit(name, load)
 	})
-	if matchedMock == nil && !visitedSet && rootDb != mockDb {
-		_, _ = integrations.RangeRecordedSet(rootDb, models.MySQL, func(name string, load func() (*models.Mock, error)) bool {
+	if matchedMock == nil && !scanned && !visitedSet && rootDb != mockDb {
+		scanned, _ = integrations.RangeRecordedSetForAppStart(rootDb, models.MySQL, func(name string, load func() (*models.Mock, error)) bool {
 			visitedSet = true
 			return visit(name, load)
 		})
 	}
-	if matchedMock == nil && !visitedSet {
+	if matchedMock == nil && !scanned && !visitedSet {
 		_, _ = integrations.RangeAllRecordedSet(rootDb, visit)
 	}
 	if matchedMock == nil || matchedResp == nil {

@@ -594,7 +594,7 @@ func FindExactAppStartDiskMock(db MockMemDb, opts AppStartDiskLookup) (*models.M
 		// their kind list without a bound so no recording is swallowed.
 		unkeyedMode = models.HasRequestKeys(opts.Kind)
 		var err error
-		whole, err = RangeRecordedSet(db, opts.Kind, visit)
+		whole, err = RangeRecordedSetForAppStart(db, opts.Kind, visit)
 		if storeClosed || isAppStartStoreClosedErr(err) {
 			return nil, nil
 		}

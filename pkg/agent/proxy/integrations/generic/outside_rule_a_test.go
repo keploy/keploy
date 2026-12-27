@@ -183,6 +183,8 @@ func TestGeneric_OutsideRuleASecondLook(t *testing.T) {
 	// 4. Non-consuming proof: outside-test call answered by Rule A's second look
 	//    leaves recording X UNCONSUMED so X's own exact call arrives next and succeeds.
 	t.Run("second_look_is_non_consuming_so_recording_remains_available_for_own_test", func(t *testing.T) {
+		test0Start := recAt.Add(5 * time.Minute)
+		test0End := recAt.Add(6 * time.Minute)
 		test1Start := recAt.Add(10 * time.Minute)
 		test1End := recAt.Add(11 * time.Minute)
 		recX := `INSERT INTO background_scheduled_jobs (service_name, region_name, worker_pool, status_code, payload_note) VALUES ('orders-syncer', 'us-east-1', 'pool-primary', 'PENDING', 'scheduled job payload v1')`
@@ -193,8 +195,13 @@ func TestGeneric_OutsideRuleASecondLook(t *testing.T) {
 		t.Cleanup(mm.Close)
 		mm.SetExactMatching(true)
 		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
-		mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "test-1", Start: test1Start, End: test1End}})
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "test-0", Start: test0Start, End: test0End},
+			{TestCase: "test-1", Start: test1Start, End: test1End},
+		})
 		mm.SetMocksWithWindow([]*models.Mock{mX}, nil, models.BaseTime, test1End.Add(time.Minute))
+		mm.ServeExactTest("test-0", nil)
+		mm.ReleaseExactTest("test-0", test0End.Add(time.Second))
 		mm.ServeExactPool(models.PoolKeyNone, []string{mX.Name})
 
 		// Outside call drifts slightly (>0.9 similarity) -> strict outside write cannot

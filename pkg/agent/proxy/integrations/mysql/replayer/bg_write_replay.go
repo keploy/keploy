@@ -381,7 +381,7 @@ func (idx *mysqlBgWriteIndex) ensureBuilt(ctx context.Context, mockDb integratio
 	}
 	// 2. Full recorded set filtered strictly to recordings outside all test windows.
 	visitedSet := false
-	_, _ = integrations.RangeRecordedSet(rootDb, models.MySQL, func(_ string, load func() (*models.Mock, error)) bool {
+	whole, rangeErr := integrations.RangeRecordedSet(rootDb, models.MySQL, func(_ string, load func() (*models.Mock, error)) bool {
 		if ctx != nil && ctx.Err() != nil {
 			return false
 		}
@@ -391,7 +391,7 @@ func (idx *mysqlBgWriteIndex) ensureBuilt(ctx context.Context, mockDb integratio
 		}
 		return true
 	})
-	if !visitedSet {
+	if !visitedSet || (rangeErr == nil && !whole) {
 		_, _ = integrations.RangeAllRecordedSet(rootDb, func(_ string, load func() (*models.Mock, error)) bool {
 			if ctx != nil && ctx.Err() != nil {
 				return false

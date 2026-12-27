@@ -500,7 +500,7 @@ func loadMySQLSolePeerRows(mockDb integrations.MockMemDb) map[mysqlWriteShapeKey
 		addMock(m)
 		return true
 	})
-	if !visitedRange && !rangeOK {
+	if !visitedRange || (rangeErr == nil && !rangeOK) {
 		_, allErr := integrations.RangeAllRecordedSet(mockDb, func(_ string, load func() (*models.Mock, error)) bool {
 			m, err := load()
 			if err != nil {

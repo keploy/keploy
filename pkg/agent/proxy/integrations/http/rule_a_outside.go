@@ -160,6 +160,9 @@ func findAllExactHTTPMatchesInRecordedSet(mockDb integrations.MockMemDb, input *
 		if rm == nil || rm.Kind != models.HTTP || rm.Spec.HTTPReq == nil || !hasHTTPResponseOrSpilled(rm) {
 			return
 		}
+		if integrations.IsAppStartHidden(mockDb, rm) {
+			return
+		}
 		if rm.Name != "" {
 			if _, dup := seenMatch[rm.Name]; dup {
 				return
@@ -233,7 +236,7 @@ func findAllExactHTTPMatchesInRecordedSet(mockDb integrations.MockMemDb, input *
 				}
 			}
 			if len(remaining) > 0 {
-				whole, rErr := integrations.RangeRecordedSet(mockDb, models.HTTP, func(name string, load func() (*models.Mock, error)) bool {
+				whole, rErr := integrations.RangeRecordedSetForAppStart(mockDb, models.HTTP, func(name string, load func() (*models.Mock, error)) bool {
 					if _, want := remaining[name]; !want {
 						return true
 					}
@@ -273,7 +276,7 @@ func findAllExactHTTPMatchesInRecordedSet(mockDb integrations.MockMemDb, input *
 		consider(rm)
 		return true
 	}
-	if okRec, errRec := integrations.RangeRecordedSet(mockDb, models.HTTP, check); errRec != nil || !okRec {
+	if okRec, errRec := integrations.RangeRecordedSetForAppStart(mockDb, models.HTTP, check); errRec != nil || !okRec {
 		_, _ = integrations.RangeAllRecordedSet(mockDb, check)
 	}
 	if len(matches) > 1 {
@@ -1062,6 +1065,9 @@ func (h *HTTP) selectOutsideRuleASecondLookFromStore(
 		if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil || !hasHTTPResponseOrSpilled(m) || hasVariables(m) {
 			return
 		}
+		if integrations.IsAppStartHidden(db, m) {
+			return
+		}
 		if string(m.Spec.HTTPReq.Method) != input.method {
 			return
 		}
@@ -1140,6 +1146,9 @@ func (h *HTTP) selectOutsideRuleASecondLookFromStore(
 			if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil || !hasHTTPResponseOrSpilled(m) || hasVariables(m) {
 				return true
 			}
+			if integrations.IsAppStartHidden(db, m) {
+				return true
+			}
 			if string(m.Spec.HTTPReq.Method) != input.method {
 				return true
 			}
@@ -1157,7 +1166,7 @@ func (h *HTTP) selectOutsideRuleASecondLookFromStore(
 			raw = append(raw, m)
 			return true
 		}
-		whole, rangeErr := integrations.RangeRecordedSet(db, models.HTTP, visitDisk)
+		whole, rangeErr := integrations.RangeRecordedSetForAppStart(db, models.HTTP, visitDisk)
 		if rangeErr == nil && !whole {
 			_, rangeErr = integrations.RangeAllRecordedSet(db, visitDisk)
 		}
