@@ -2459,7 +2459,7 @@ func (ev *mysqlOutsideSecondLookEval) quickRejectPlainIntMismatch(m *models.Mock
 // day, week, quarter, minute, year, and YYYYMM/YYYYWW slots always yield to
 // clock-distance matching.
 func mysqlPlainIntSlotMayBeCalendarUnit(sqlText string, isParam bool, slotIdx int, rv, lv string) bool {
-	if (len(rv) > 2 || len(lv) > 2) && (len(rv) != 4 || len(lv) != 4) && (len(rv) != 6 || len(lv) != 6) {
+	if (len(rv) > 3 || len(lv) > 3) && (len(rv) != 4 || len(lv) != 4) && (len(rv) != 6 || len(lv) != 6) {
 		return false
 	}
 	fnames := extractSQLValueFieldNames(sqlText)
@@ -2478,24 +2478,32 @@ func mysqlPlainIntSlotMayBeCalendarUnit(sqlText string, isParam bool, slotIdx in
 
 // mysqlPlainIntPairMayBeCalendarUnit reports whether two plain integer literal
 // values (rec, live) could represent a calendar/clock unit (bare weekday, hour,
-// month, day, week, quarter, minute, 4-digit year, or compact YYYYMM/YYYYWW)
-// so fast plain-integer rejection yields to clock-distance matching.
+// month, day, day-of-year, week, quarter, minute, 4-digit year, compact
+// YYYYMM/YYYYWW, or 6-digit HHmmss) so fast plain-integer rejection yields to
+// clock-distance matching.
 func mysqlPlainIntPairMayBeCalendarUnit(rv, lv, col string) bool {
-	if len(rv) <= 2 && len(lv) <= 2 {
-		if col == "" {
+	hasCalendarCol := func(c string) bool {
+		if c == "" {
 			return true
 		}
-		low := strings.ToLower(col)
+		low := strings.ToLower(c)
 		for _, tok := range []string{
 			"weekday", "dow", "week", "wk", "month", "mon",
-			"hour", "hr", "minute", "min", "day", "quarter", "qtr",
-			"year", "yr", "time", "date", "period",
+			"hour", "hr", "minute", "min", "sec", "day", "doy",
+			"quarter", "qtr", "year", "yr", "time", "date",
+			"period", "clock", "hms",
 		} {
 			if strings.Contains(low, tok) {
 				return true
 			}
 		}
 		return false
+	}
+	if len(rv) <= 2 && len(lv) <= 2 {
+		return hasCalendarCol(col)
+	}
+	if len(rv) <= 3 && len(lv) <= 3 {
+		return col != "" && hasCalendarCol(col)
 	}
 	isPlausibleYearPrefix := func(s string) bool {
 		if len(s) < 4 {
@@ -2506,8 +2514,13 @@ func mysqlPlainIntPairMayBeCalendarUnit(rv, lv, col string) bool {
 	if len(rv) == 4 && len(lv) == 4 && isPlausibleYearPrefix(rv) && isPlausibleYearPrefix(lv) {
 		return true
 	}
-	if len(rv) == 6 && len(lv) == 6 && isPlausibleYearPrefix(rv) && isPlausibleYearPrefix(lv) {
-		return true
+	if len(rv) == 6 && len(lv) == 6 {
+		if isPlausibleYearPrefix(rv) && isPlausibleYearPrefix(lv) {
+			return true
+		}
+		if col != "" && hasCalendarCol(col) {
+			return true
+		}
 	}
 	return false
 }

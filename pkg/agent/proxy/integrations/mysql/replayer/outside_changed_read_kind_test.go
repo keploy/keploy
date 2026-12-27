@@ -2113,3 +2113,94 @@ func TestMySQL_TextProtocolClockUnitBoundary15_16_17_InsideAndBetweenTests(t *te
 		}
 	}
 }
+
+// TestMySQL_InTestPlainIntUnclearAndCalendarColumnsServedWhileIDRefused
+// verifies that inside an open test, single-slot plain-integer queries on
+// columns the shared dynamicval judge classifies as UNCLEAR or clock-calendar
+// (code, pid, client_port, nonce, expires_in, day_of_year) are served for both
+// text COM_QUERY and prepared COM_STMT_EXECUTE (emitting one notice), while a
+// plain entity id mismatch (42 -> 43) stays refused.
+func TestMySQL_InTestPlainIntUnclearAndCalendarColumnsServedWhileIDRefused(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("KEPLOY_PROVEN", "1")
+	now := time.Now().UTC()
+	recAt := now.Add(-24 * time.Hour)
+	recDOY := recAt.YearDay()
+	liveDOY := now.YearDay()
+	if recDOY == liveDOY {
+		recAt = now.Add(-48 * time.Hour)
+		recDOY = recAt.YearDay()
+	}
+
+	cases := []struct {
+		name      string
+		table     string
+		col       string
+		recVal    int64
+		liveVal   int64
+		wantServe bool
+	}{
+		{name: "code", table: "email_codes", col: "code", recVal: 483920, liveVal: 128374, wantServe: true},
+		{name: "pid", table: "workers", col: "pid", recVal: 48213, liveVal: 51877, wantServe: true},
+		{name: "client_port", table: "sessions", col: "client_port", recVal: 51234, liveVal: 51235, wantServe: true},
+		{name: "nonce", table: "nonces", col: "nonce", recVal: 12345678, liveVal: 87654321, wantServe: true},
+		{name: "expires_in", table: "tokens", col: "expires_in", recVal: 3587, liveVal: 3583, wantServe: true},
+		{name: "day_of_year", table: "reports", col: "day_of_year", recVal: int64(recDOY), liveVal: int64(liveDOY), wantServe: true},
+		{name: "id_refused", table: "orders", col: "id", recVal: 42, liveVal: 43, wantServe: false},
+	}
+
+	for _, isText := range []bool{true, false} {
+		proto := "text"
+		if !isText {
+			proto = "prepared"
+		}
+		for _, tc := range cases {
+			t.Run(proto+"/"+tc.name, func(t *testing.T) {
+				var ownMock *models.Mock
+				var req mysql.Request
+				var dc *wire.DecodeContext
+				if isText {
+					recSQL := fmt.Sprintf("SELECT id FROM %s WHERE %s = %d", tc.table, tc.col, tc.recVal)
+					liveSQL := fmt.Sprintf("SELECT id FROM %s WHERE %s = %d", tc.table, tc.col, tc.liveVal)
+					ownMock = mkAutoLearnQueryMock("own-"+tc.name, recSQL, 77, recAt)
+					ownMock.Spec.Metadata["database"] = "shop"
+					ownMock.TestModeInfo.Lifetime = models.LifetimePerTest
+					req, dc = mkAutoLearnQueryLive(liveSQL)
+					dc.Database = "shop"
+				} else {
+					prepSQL := fmt.Sprintf("SELECT id FROM %s WHERE %s = ?", tc.table, tc.col)
+					ownMock = mkAutoLearnExecMockWithAuth("own-"+tc.name, prepSQL, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeLongLong), Value: tc.recVal},
+					}, 77, recAt, "shop", "app")
+					ownMock.TestModeInfo.Lifetime = models.LifetimePerTest
+					req, dc = mkAutoLearnExecLiveWithAuth(1, prepSQL, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeLongLong), Value: tc.liveVal},
+					}, "shop", "app")
+				}
+
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SeedRecordedWindows([]models.TestWindow{
+					{Start: recAt.Add(-time.Second), End: recAt.Add(time.Second)},
+				})
+				mm.SetMocksWithWindow(nil, []*models.Mock{ownMock}, recAt.Add(-time.Minute), recAt.Add(time.Minute))
+				mm.ServeExactTest("T1", []*models.Mock{ownMock})
+
+				resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+				if err != nil {
+					t.Fatalf("%s/%s: unexpected err: %v", proto, tc.name, err)
+				}
+				if tc.wantServe {
+					if !ok || resp == nil || okRowsOf(resp) != 77 {
+						t.Fatalf("%s/%s: want served rows=77, got ok=%v rows=%d miss=%s", proto, tc.name, ok, okRowsOf(resp), miss)
+					}
+				} else {
+					if ok {
+						t.Fatalf("%s/%s: want refused, got ok=true rows=%d", proto, tc.name, okRowsOf(resp))
+					}
+				}
+			})
+		}
+	}
+}

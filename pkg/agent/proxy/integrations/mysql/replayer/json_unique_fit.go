@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -2711,10 +2712,12 @@ func pickExcusedMySQLMockWithOpts(
 	// when every candidate differs from a live COM_QUERY or COM_STMT_EXECUTE
 	// solely in plain non-date integers outside calendar-unit, measured,
 	// INTERVAL, or RAND() slots (with no noise marks, observed-changing
-	// provider, or unread/inbound-bound origin), dynamicval unconditionally
-	// returns VerdictDifferent. Inside a test, restrict strictly to single-slot
-	// named-column queries so IN-lists, tuple swaps, and multi-slot JSON/seed
-	// expressions always run full Tier 2/3 evaluation.
+	// provider, or unread/inbound-bound origin), ask the shared dynamicval
+	// judge per pair (without building the set-wide origin index) and fast-
+	// reject only when dynamicval returns VerdictDifferent. Inside a test,
+	// restrict strictly to single-slot named-column queries so IN-lists,
+	// tuple swaps, and multi-slot JSON/seed expressions always run full
+	// Tier 2/3 evaluation.
 	isOutsideView := integrations.IsOutsideTest(mockDb)
 	if req.Header != nil && (req.Header.Type == comQuery || req.Header.Type == comStmtExecute) &&
 		!integrations.MockReplaySession(mockDb) &&
@@ -2724,6 +2727,7 @@ func pickExcusedMySQLMockWithOpts(
 			lowSQL := strings.ToLower(sqlText)
 			inTestUnsafeSQL := !isOutsideView && (strings.Contains(lowSQL, "interval") || strings.Contains(lowSQL, "rand(") || strings.Contains(lowSQL, "json_"))
 			if (isOutsideView || !unread) && !inTestUnsafeSQL {
+				judgeNow := integrations.AppClockNow(mockDb, time.Now())
 				canReject := false
 				if req.Header.Type == comQuery {
 					if ls := extractQueryShape(sqlText); ls != nil && ls.ok && len(ls.literals) > 0 && (isOutsideView || len(ls.literals) == 1) {
@@ -2772,6 +2776,21 @@ func pickExcusedMySQLMockWithOpts(
 								if mysqlPlainIntSlotMayBeCalendarUnit(sqlText, false, k, rv, lv) {
 									allPlainIntOnly = false
 									break
+								}
+								if !isOutsideView {
+									colName := ""
+									if k < len(fn.litCols) {
+										colName = fn.litCols[k]
+									}
+									jOpts := dynamicval.Options{
+										RecordedAt: m.Spec.ReqTimestampMock,
+										Now:        judgeNow,
+										FieldName:  colName,
+									}
+									if v, _, _ := dynamicval.MatchFieldValueVerdict(colName, rv, lv, jOpts); v != dynamicval.VerdictDifferent {
+										allPlainIntOnly = false
+										break
+									}
 								}
 							}
 							if !allPlainIntOnly || !sawDiff {
@@ -2841,6 +2860,21 @@ func pickExcusedMySQLMockWithOpts(
 								if mysqlPlainIntSlotMayBeCalendarUnit(liveNorm, true, k, rv, lv) {
 									allPlainIntOnly = false
 									break
+								}
+								if !isOutsideView {
+									colName := ""
+									if k < len(fn.paramCols) {
+										colName = fn.paramCols[k]
+									}
+									jOpts := dynamicval.Options{
+										RecordedAt: m.Spec.ReqTimestampMock,
+										Now:        judgeNow,
+										FieldName:  colName,
+									}
+									if v, _, _ := dynamicval.MatchFieldValueVerdict(colName, rv, lv, jOpts); v != dynamicval.VerdictDifferent {
+										allPlainIntOnly = false
+										break
+									}
 								}
 							}
 							if !allPlainIntOnly || !sawDiff {
