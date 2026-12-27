@@ -1607,3 +1607,183 @@ func TestHTTP_OutsideGapFreshCustomerID_DamagedSetBoundsWalksPerPoll(t *testing.
 		t.Logf("DAMAGED_SET_BOUNDED poll=%d candidates=%d set=%d reqOnlyLoadsDelta=%d", p, routeCount, totalCount, delta)
 	}
 }
+
+// TestHTTP_FastPathsActiveWithURLRedactionRegistered verifies that registering
+// the enterprise URL redaction callback (httpint.SetURLRedaction) does NOT
+// silently disable HTTP/1.1's per-set query index or StartHerd cold-miss
+// coalescing fast paths, asserting real counter reads for both.
+func TestHTTP_FastPathsActiveWithURLRedactionRegistered(t *testing.T) {
+	httpint.SetURLRedaction(func(_ httpint.URLRedactionSite, _ string) (string, bool) {
+		return "", false
+	})
+	t.Cleanup(func() { httpint.SetURLRedaction(nil) })
+
+	t.Run("per_set_query_index_active_with_url_redaction", func(t *testing.T) {
+		t0 := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+		const routeCount = 60
+		const perTestCount = 600
+		routeMocks := make([]*models.Mock, 0, routeCount)
+		allMocks := make([]*models.Mock, 0, routeCount+perTestCount)
+		names := make([]string, 0, routeCount)
+		for i := 0; i < routeCount; i++ {
+			uid := deterministicTestUUIDv4("redact-qidx-gap", i+1)
+			m := makeDynHTTPMock(fmt.Sprintf("rq-gap-%04d", i), http.MethodGet, "api.local", "/notifications?user_id="+uid, "", "", `{"items":[]}`, t0.Add(time.Duration(i+1)*time.Millisecond))
+			m.Spec.HTTPReq.URLParams = map[string]string{"user_id": uid}
+			m.TestModeInfo.IsFiltered = false
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+			m.TestModeInfo.Consume = models.ConsumeReuse
+			m.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+			routeMocks = append(routeMocks, m)
+			allMocks = append(allMocks, m)
+			names = append(names, m.Name)
+		}
+		knownPerTestUID := deterministicTestUUIDv4("redact-qidx-pt", 1)
+		for i := 0; i < perTestCount; i++ {
+			uid := deterministicTestUUIDv4("redact-qidx-pt", i+1)
+			m := makeDynHTTPMock(fmt.Sprintf("rq-pt-%04d", i), http.MethodGet, "api.local", "/notifications?user_id="+uid, "", "", `{"items":["owned"]}`, t0.Add(time.Duration(2000+i)*time.Millisecond))
+			m.Spec.HTTPReq.URLParams = map[string]string{"user_id": uid}
+			m.TestModeInfo.IsFiltered = true
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			m.TestModeInfo.LifetimeDerived = true
+			m.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+			allMocks = append(allMocks, m)
+		}
+
+		mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return t0.Add(5 * time.Second), true })
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			for _, m := range allMocks {
+				mc := m
+				if !visit(mc.Name, func() (*models.Mock, error) { return mc, nil }) {
+					break
+				}
+			}
+			return nil
+		})
+		mm.SetRecordedOfKind(func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error {
+			for _, m := range allMocks {
+				if m == nil || m.Kind != kind {
+					continue
+				}
+				mc := m
+				if !visit(mc.Name, func() (*models.Mock, error) { return mc, nil }) {
+					break
+				}
+			}
+			return nil
+		})
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "tc-1", Start: t0.Add(2 * time.Second), End: t0.Add(3 * time.Second)},
+			{TestCase: "tc-2", Start: t0.Add(8 * time.Second), End: t0.Add(9 * time.Second)},
+		})
+		mm.SetMocksWithWindow(allMocks[routeCount:routeCount+1], routeMocks, models.BaseTime, t0.Add(10*time.Second))
+		mm.ServeExactTest("tc-1", allMocks[routeCount:routeCount+1])
+		mm.CloseActiveTestWindow()
+		mm.ServeExactPool(models.PoolKeyNone, names)
+
+		cdb := &countingRecordedSetDB{MockManager: mm}
+		h := httpint.New(zap.NewNop())
+
+		// Poll 1 warms the per-set query index.
+		uid1 := deterministicTestUUIDv4("redact-qidx-live", 1)
+		st, b, err := sendDynamicRawHTTPWithDeadline(t, h, cdb, makeRawReq(http.MethodGet, "api.local", "/notifications?user_id="+uid1, "", "", nil), 5*time.Second)
+		if err != nil || st != http.StatusOK || b != `{"items":[]}` {
+			t.Fatalf("warm poll failed: st=%d body=%q err=%v", st, b, err)
+		}
+		afterWarm := cdb.reqOnlyLoads.Load()
+		if afterWarm == 0 {
+			t.Fatalf("expected warm poll to build per-set query index (reqOnlyLoads > 0)")
+		}
+
+		// Polls 2..10 must take the cached query index with 0 extra reqOnlyLoads.
+		for p := 2; p <= 10; p++ {
+			uid := deterministicTestUUIDv4("redact-qidx-live", p)
+			st, b, err := sendDynamicRawHTTPWithDeadline(t, h, cdb, makeRawReq(http.MethodGet, "api.local", "/notifications?user_id="+uid, "", "", nil), 5*time.Second)
+			if err != nil || st != http.StatusOK || b != `{"items":[]}` {
+				t.Fatalf("poll %d failed: st=%d body=%q err=%v", p, st, b, err)
+			}
+		}
+		poll2to10Delta := cdb.reqOnlyLoads.Load() - afterWarm
+		if poll2to10Delta != 0 {
+			t.Fatalf("with SetURLRedaction registered, polls 2..10 did %d reqOnlyLoads, want 0", poll2to10Delta)
+		}
+
+		// Known per-test user_id must still be refused (no cross-serve) with 0 extra loads.
+		stKnown, _, errKnown := sendDynamicRawHTTPWithDeadline(t, h, cdb, makeRawReq(http.MethodGet, "api.local", "/notifications?user_id="+knownPerTestUID+"&cursor=cur_live", "", "", nil), 5*time.Second)
+		if errKnown != nil || stKnown != http.StatusBadGateway {
+			t.Fatalf("known per-test user_id under SetURLRedaction: got st=%d err=%v, want 502", stKnown, errKnown)
+		}
+		knownDelta := cdb.reqOnlyLoads.Load() - afterWarm
+		if knownDelta != 0 {
+			t.Fatalf("known per-test lookup under SetURLRedaction did %d extra loads, want 0", knownDelta)
+		}
+		t.Logf("REDACTION_QUERY_INDEX_FAST warmLoads=%d poll2to10Delta=%d knownDelta=%d", afterWarm, poll2to10Delta, knownDelta)
+	})
+
+	t.Run("start_herd_miss_active_with_url_redaction", func(t *testing.T) {
+		wasVerify := integrations.ExactViewVerify.Swap(false)
+		t.Cleanup(func() { integrations.ExactViewVerify.Store(wasVerify) })
+
+		t0 := time.Date(2026, 12, 27, 6, 0, 0, 0, time.UTC)
+		mocks := make([]*models.Mock, 0, 32)
+		names := make([]string, 0, 32)
+		for i := 0; i < 32; i++ {
+			nm := fmt.Sprintf("rsh-%03d", i)
+			m := makeDynHTTPMock(nm, http.MethodGet, "herd.local", fmt.Sprintf("/recorded/%d", i), "", "", `{"ok":true}`, t0.Add(time.Duration(i+1)*time.Millisecond))
+			mocks = append(mocks, m)
+			names = append(names, nm)
+		}
+		mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "tc-1", Start: t0.Add(10 * time.Minute), End: t0.Add(12 * time.Minute)}})
+		mm.SetMocksWithWindow(nil, mocks, models.BaseTime, t0.Add(time.Hour))
+		mm.ServeExactPool("gap-0", names)
+		h := httpint.New(zap.NewNop())
+
+		const callers = 32
+		p0 := httpint.HTTPStartHerdProbeCount()
+		start := make(chan struct{})
+		var (
+			wg     sync.WaitGroup
+			misses atomic.Int64
+		)
+		raw := makeRawReq(http.MethodGet, "herd.local", "/never-recorded/redaction-check", "", "", nil)
+		for g := 0; g < callers; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				st, _, _ := sendDynamicRawHTTPWithDeadline(t, h, mm, raw, 5*time.Second)
+				if st == http.StatusBadGateway {
+					misses.Add(1)
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		probes1 := httpint.HTTPStartHerdProbeCount() - p0
+		if misses.Load() != callers {
+			t.Fatalf("start-herd under SetURLRedaction: got %d/%d 502 misses", misses.Load(), callers)
+		}
+		if probes1 < 1 || probes1 > 4 {
+			t.Fatalf("start-herd under SetURLRedaction ran %d probes for %d callers, want 1..4", probes1, callers)
+		}
+
+		p1 := httpint.HTTPStartHerdProbeCount()
+		for g := 0; g < 16; g++ {
+			st, _, _ := sendDynamicRawHTTPWithDeadline(t, h, mm, raw, 5*time.Second)
+			if st != http.StatusBadGateway {
+				t.Fatalf("cached burst call %d got st=%d, want 502", g, st)
+			}
+		}
+		probes2 := httpint.HTTPStartHerdProbeCount() - p1
+		if probes2 != 0 {
+			t.Fatalf("start-herd cached burst under SetURLRedaction ran %d probes, want 0", probes2)
+		}
+		t.Logf("REDACTION_START_HERD_FAST callers=%d probesBurst1=%d probesBurst2=%d", callers, probes1, probes2)
+	})
+}

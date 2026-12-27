@@ -4798,7 +4798,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 					}
 				}
 			} else if !narrowOutsideWrite {
-				if outsideLoginRoute && h.outsideLoginTokenCandidateAllowed(ctx, input, liveDest, m, strictN, soleOutsideLogin) {
+				if outsideLoginRoute && h.outsideLoginTokenCandidateAllowed(ctx, mockDb, input, liveDest, m, strictN, soleOutsideLogin) {
 					filtered = append(filtered, m)
 					continue
 				}
@@ -6570,6 +6570,16 @@ func pathMatchesModuloDynamicSegmentsWithOpts(mockPath, reqPath string, dynOpts 
 				continue
 			}
 		}
+		if !dynOpts.RecordedAt.IsZero() && !dynOpts.Now.IsZero() {
+			if isClockDateOrTimePair(ms[i], dynOpts.RecordedAt, rs[i], dynOpts.Now) {
+				differed = true
+				continue
+			}
+			if hasDatedTextNonDateMismatch(ms[i], dynOpts.RecordedAt, rs[i], dynOpts.Now) ||
+				isOutsidePlainNumberedID(ms[i]) || isOutsidePlainNumberedID(rs[i]) {
+				return false
+			}
+		}
 		// Relax a differing segment only when BOTH sides are the SAME dynamic
 		// type-class — so /users/123 matches /users/456 (digits) but NOT
 		// /users/<uuid>: a segment that changed TYPE is a different resource, not
@@ -7564,8 +7574,15 @@ func (h *HTTP) queryParamsMatchWithNoiseOpts(ctx context.Context, mockParams map
 					continue
 				}
 				if allowOutsideDatedQuery {
+					if isClockDateOrTimePair(rv[i], dynOpts.RecordedAt, av[i], dynOpts.Now) {
+						continue
+					}
 					if v, isCal := matchHTTPDatedPathSegment(rv[i], av[i], dynOpts); isCal && v != dynamicval.VerdictDifferent {
 						continue
+					}
+					if hasDatedTextNonDateMismatch(rv[i], dynOpts.RecordedAt, av[i], dynOpts.Now) ||
+						isOutsidePlainNumberedID(rv[i]) || isOutsidePlainNumberedID(av[i]) {
+						return false
 					}
 				}
 			}
@@ -8919,8 +8936,19 @@ func (h *HTTP) buildHTTPMismatchReportRouted(ctx context.Context, request *http.
 // next step.
 func (h *HTTP) buildHTTPMismatchReportHinted(ctx context.Context, request *http.Request, liveBody []byte, mockDb integrations.MockMemDb, httpMocks []*models.Mock, headerNoise, userBodyNoise map[string][]string, urlNoise []string, autoURLDynamic bool, diag *matchDiag) (*models.MockMismatchReport, string) {
 	r, places := h.buildHTTPMismatchReportOf(ctx, request, liveBody, mockDb, httpMocks, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, diag)
-	if r != nil && len(r.FieldDiffs) > 0 && allFieldDiffsAreClockTimeOnly(r.FieldDiffs) {
-		return r, ""
+	if r != nil && len(r.FieldDiffs) > 0 {
+		var closestRef time.Time
+		if r.ClosestMock != "" {
+			for _, m := range httpMocks {
+				if m != nil && m.Name == r.ClosestMock {
+					closestRef = recordedTimestampOf(m)
+					break
+				}
+			}
+		}
+		if allFieldDiffsAreClockTimeOnly(r.FieldDiffs, closestRef, integrations.AppClockNow(mockDb, time.Now())) {
+			return r, ""
+		}
 	}
 	if r != nil && request != nil {
 		// The call's path tag, of its method and the path it sent, in the
@@ -10611,8 +10639,12 @@ func outsideWriteDynamicPathSegmentsOK(recPath, livePath string, opts dynamicval
 			}
 			continue
 		}
-		if isClockDateOrTimeToken(rs[i]) && isClockDateOrTimeToken(ls[i]) {
+		if isClockDateOrTimePair(rs[i], opts.RecordedAt, ls[i], opts.Now) {
 			continue
+		}
+		if hasDatedTextNonDateMismatch(rs[i], opts.RecordedAt, ls[i], opts.Now) ||
+			isOutsidePlainNumberedID(rs[i]) || isOutsidePlainNumberedID(ls[i]) {
+			return false
 		}
 		rc := urlSegmentTypeClass(rs[i])
 		lc := urlSegmentTypeClass(ls[i])
@@ -10706,12 +10738,15 @@ func isOutsideLoginTokenValue(recVal, liveVal string) bool {
 	return len(liveVal) >= 16 && (len(recVal) >= 16 || recVal == "")
 }
 
-func isOutsideLoginEphemeralSessionPair(recVal, liveVal string) bool {
+func isOutsideLoginEphemeralSessionPair(recVal string, recAt time.Time, liveVal string, liveNow time.Time) bool {
 	if recVal == "" || liveVal == "" {
 		return false
 	}
-	if isClockDateOrTimeToken(recVal) && isClockDateOrTimeToken(liveVal) {
+	if isClockDateOrTimePair(recVal, recAt, liveVal, liveNow) {
 		return true
+	}
+	if hasDatedTextNonDateMismatch(recVal, recAt, liveVal, liveNow) {
+		return false
 	}
 	if queryValueTypeClass(recVal) != "" && queryValueTypeClass(recVal) == queryValueTypeClass(liveVal) {
 		return true
@@ -10769,7 +10804,7 @@ func bodyHasLoginOrSTSContext(raw []byte) bool {
 	return false
 }
 
-func outsideFormBodyLoginOnlyDiffs(recBody, liveBody []byte, soleRecordedLogin bool) (hasLogin, ok bool) {
+func outsideFormBodyLoginOnlyDiffs(recBody, liveBody []byte, soleRecordedLogin bool, recAt, liveNow time.Time) (hasLogin, ok bool) {
 	rs, ls := string(recBody), string(liveBody)
 	if !looksLikeFormEncoded(rs) || !looksLikeFormEncoded(ls) {
 		return false, false
@@ -10796,7 +10831,7 @@ func outsideFormBodyLoginOnlyDiffs(recBody, liveBody []byte, soleRecordedLogin b
 			}
 			return false, false
 		}
-		if isOutsideLoginEphemeralSessionKey(lk) && isOutsideLoginEphemeralSessionPair(rvs[0], lvs[0]) {
+		if isOutsideLoginEphemeralSessionKey(lk) && isOutsideLoginEphemeralSessionPair(rvs[0], recAt, lvs[0], liveNow) {
 			if loginCtx {
 				hasLogin = true
 			}
@@ -10815,11 +10850,7 @@ func outsideFormBodyLoginOnlyDiffs(recBody, liveBody []byte, soleRecordedLogin b
 // name tokens, with all non-login fields (role, action, amount, customer, etc.)
 // equal. This allows an app restarted during replay to re-authenticate against
 // its single recorded sign-in while keeping business writes strictly refused.
-func outsideWriteIsLoginOnlyRepeat(input *req, m *models.Mock, diffs []strictField) bool {
-	return outsideWriteIsLoginOnlyRepeatWithCount(input, m, diffs, true)
-}
-
-func outsideWriteIsLoginOnlyRepeatWithCount(input *req, m *models.Mock, diffs []strictField, soleRecordedLogin bool) bool {
+func outsideWriteIsLoginOnlyRepeatWithCount(input *req, m *models.Mock, diffs []strictField, soleRecordedLogin bool, liveNow time.Time) bool {
 	if input == nil || m == nil || m.Spec.HTTPReq == nil || len(diffs) == 0 {
 		return false
 	}
@@ -10873,7 +10904,7 @@ func outsideWriteIsLoginOnlyRepeatWithCount(input *req, m *models.Mock, diffs []
 			return false
 		}
 		if p == "body" {
-			hl, ok := outsideFormBodyLoginOnlyDiffs(recordedBody(m.Spec.HTTPReq), input.body, soleRecordedLogin)
+			hl, ok := outsideFormBodyLoginOnlyDiffs(recordedBody(m.Spec.HTTPReq), input.body, soleRecordedLogin, recordedTimestampOf(m), liveNow)
 			if !ok {
 				return false
 			}
@@ -10895,7 +10926,7 @@ func outsideWriteIsLoginOnlyRepeatWithCount(input *req, m *models.Mock, diffs []
 				}
 				return false
 			}
-			if isOutsideLoginEphemeralSessionKey(leaf) && isOutsideLoginEphemeralSessionPair(rv, lv) {
+			if isOutsideLoginEphemeralSessionKey(leaf) && isOutsideLoginEphemeralSessionPair(rv, recordedTimestampOf(m), lv, liveNow) {
 				if loginCtx {
 					hasLoginDiff = true
 				}
@@ -11056,7 +11087,8 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 		}
 		wr := outsideWorkloadBodyClaimDiffs(input, m)
 		diffs := strictDiff(ctx, input, live, m, n)
-		loginOnly := outsideWriteIsLoginOnlyRepeatWithCount(input, m, diffs, soleLogin)
+		liveNow := integrations.AppClockNow(mockDb, time.Now())
+		loginOnly := outsideWriteIsLoginOnlyRepeatWithCount(input, m, diffs, soleLogin, liveNow)
 		if !loginOnly && (len(diffs) == 0 || len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 || len(m.Spec.Clocks) > 0 || !n.body.Empty()) {
 			rawMock := m.ShallowCopy()
 			rawMock.Noise = nil
@@ -11064,7 +11096,7 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 			rawMock.Spec.Clocks = nil
 			rawDiffs := strictDiff(ctx, input, live, rawMock, strictNoise{header: n.header, headerPats: n.headerPats})
 			rawSole := soleLogin || (len(diffs) == 0 && len(m.Noise) > 0)
-			if outsideWriteIsLoginOnlyRepeatWithCount(input, rawMock, rawDiffs, rawSole) {
+			if outsideWriteIsLoginOnlyRepeatWithCount(input, rawMock, rawDiffs, rawSole, liveNow) {
 				loginOnly = true
 				diffs = rawDiffs
 			}
@@ -11105,8 +11137,11 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 			if strings.HasPrefix(d.diff.Path, "query.") && pureReceipt {
 				recVal := unquoteStrictDiffVal(d.diff.Expected)
 				liveVal := unquoteStrictDiffVal(d.diff.Actual)
-				if (isClockDateOrTimeToken(recVal) && isClockDateOrTimeToken(liveVal)) ||
-					(queryValueTypeClass(recVal) != "" && queryValueTypeClass(recVal) == queryValueTypeClass(liveVal)) {
+				recAt := recordedTimestampOf(m)
+				if isClockDateOrTimePair(recVal, recAt, liveVal, liveNow) ||
+					(!hasDatedTextNonDateMismatch(recVal, recAt, liveVal, liveNow) &&
+						!isOutsidePlainNumberedID(recVal) && !isOutsidePlainNumberedID(liveVal) &&
+						queryValueTypeClass(recVal) != "" && queryValueTypeClass(recVal) == queryValueTypeClass(liveVal)) {
 					continue
 				}
 			}
@@ -11623,7 +11658,7 @@ func (h *HTTP) buildHTTPMismatchReportOf(ctx context.Context, request *http.Requ
 		// Under the proven switch: the strict comparison's closest recording,
 		// and the fields it found differ.
 		places := heldPlaces(mockDb, diag.closest, comparedPool, request.URL.EscapedPath())
-		sr := strictMismatchReport(request, liveBody, dest, diag, comparedDests, phase, candidateCount, places)
+		sr := strictMismatchReport(request, liveBody, dest, diag, comparedDests, phase, candidateCount, places, integrations.AppClockNow(mockDb, time.Now()))
 		if sr != nil {
 			// The strict comparison names a recording of another route
 			// (method, destination, path) only as a schema miss
@@ -11853,7 +11888,7 @@ func (h *HTTP) buildHTTPMismatchReportOf(ctx context.Context, request *http.Requ
 		// matcher rejected everything — point the user at the phase instead
 		// of the misleading legacy "headers or body differ".
 		b = b.WithDiff(fmt.Sprintf("closest mock %q has no field-level differences; match stopped at phase %q", closestMock.Name, phase))
-	} else if allFieldDiffsAreClockTimeOnly(fieldDiffs) {
+	} else if allFieldDiffsAreClockTimeOnly(fieldDiffs, recordedTimestampOf(closestMock), integrations.AppClockNow(mockDb, time.Now())) {
 		paths := make([]string, 0, len(fieldDiffs))
 		for _, d := range fieldDiffs {
 			if d.Path != "" {
@@ -11881,7 +11916,7 @@ func (h *HTTP) buildHTTPMismatchReportOf(ctx context.Context, request *http.Requ
 // allFieldDiffsAreClockTimeOnly reports whether every diff in fieldDiffs is a
 // value-only change on a date/time/timestamp value (including a path whose
 // only differing segments are date/time tokens).
-func allFieldDiffsAreClockTimeOnly(fieldDiffs []models.MockFieldDiff) bool {
+func allFieldDiffsAreClockTimeOnly(fieldDiffs []models.MockFieldDiff, recAt, liveNow time.Time) bool {
 	if len(fieldDiffs) == 0 {
 		return false
 	}
@@ -11906,7 +11941,7 @@ func allFieldDiffsAreClockTimeOnly(fieldDiffs []models.MockFieldDiff) bool {
 					continue
 				}
 				anyDiff = true
-				if !isClockDateOrTimeToken(rSegs[i]) || !isClockDateOrTimeToken(lSegs[i]) {
+				if !isClockDateOrTimePair(rSegs[i], recAt, lSegs[i], liveNow) {
 					return false
 				}
 			}
@@ -11915,7 +11950,7 @@ func allFieldDiffsAreClockTimeOnly(fieldDiffs []models.MockFieldDiff) bool {
 			}
 			continue
 		}
-		if !isClockDateOrTimeToken(rec) || !isClockDateOrTimeToken(live) {
+		if !isClockDateOrTimePair(rec, recAt, live, liveNow) {
 			return false
 		}
 	}

@@ -323,6 +323,105 @@ func isClockDateOrTimeToken(s string) bool {
 	return false
 }
 
+// isPureWholeClockDateOrTimeToken reports whether s is a standalone non-numeric
+// calendar date or timestamp token with no surrounding non-date text (excluding
+// all-digit bare numbers, which must go through DatedTextStaticSkeleton's 48h
+// reference check, and excluding colon-delimited composite keys).
+func isPureWholeClockDateOrTimeToken(s string) bool {
+	if len(s) < 7 || len(s) > 48 || isAllASCIIDigits(s) {
+		return false
+	}
+	if _, _, _, ok := parseHTTPYearMonth(s); ok {
+		return true
+	}
+	if _, ok := parseHTTPPlainDate(s); ok {
+		return true
+	}
+	if _, _, ok := dynamicval.ParseExtraDateForm(s); ok {
+		return true
+	}
+	if isTimestampLikeString(s) {
+		return true
+	}
+	if len(s) == 11 && (s[10] == '%' || s[10] == '*') {
+		if _, ok := parseHTTPPlainDate(s[:10]); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// isClockDateOrTimePair reports whether recVal (evaluated against recAt) and
+// liveVal (evaluated against liveNow) both carry date/time tokens whose
+// non-date text and non-date digits are identical once ONLY parsed date/time
+// tokens are cut out via dynamicval.SameDatedTextNonDateParts. Bare 8-, 10-,
+// and 13-digit numeric tokens are cut ONLY within 48h of their own reference
+// clock (recAt for recorded, liveNow for live).
+func isClockDateOrTimePair(recVal string, recAt time.Time, liveVal string, liveNow time.Time) bool {
+	if dynamicval.SameDatedTextNonDateParts(recVal, recAt, liveVal, liveNow) {
+		return true
+	}
+	_, hasA := dynamicval.DatedTextStaticSkeleton(recVal, recAt)
+	_, hasB := dynamicval.DatedTextStaticSkeleton(liveVal, liveNow)
+	if hasA || hasB {
+		return false
+	}
+	return isPureWholeClockDateOrTimeToken(recVal) && isPureWholeClockDateOrTimeToken(liveVal)
+}
+
+// hasDatedTextNonDateMismatch reports whether at least one of recVal (at
+// recAt) or liveVal (at liveNow) contains a parsed date/time token and their
+// remaining non-date text or non-date digits differ (for example
+// "backup-us-east-1-2026-12-20" vs "backup-us-east-2-2026-12-27"). Such pairs
+// must never be collapsed by generic token/container-segment fallbacks.
+func hasDatedTextNonDateMismatch(recVal string, recAt time.Time, liveVal string, liveNow time.Time) bool {
+	if recVal == liveVal {
+		return false
+	}
+	sa, okA := dynamicval.DatedTextStaticSkeleton(recVal, recAt)
+	sb, okB := dynamicval.DatedTextStaticSkeleton(liveVal, liveNow)
+	if !okA && !okB {
+		return false
+	}
+	if okA != okB {
+		return true
+	}
+	return sa != sb
+}
+
+// isOutsidePlainNumberedID reports whether s has the form "<label><sep><digits>"
+// (such as "tenant-1712345678", "account_20231105", or "ord-1712345678123")
+// where a plain-word prefix is followed by a separator and an all-digit ID.
+// When its digits are NOT within 48h of its reference clock (so
+// isClockDateOrTimePair returned false), such an identifier must stay a plain
+// numbered ID rather than being collapsed as an opaque random "token".
+func isOutsidePlainNumberedID(s string) bool {
+	if len(s) < 10 {
+		return false
+	}
+	sep := strings.LastIndexAny(s, "-_:")
+	if sep <= 0 || sep >= len(s)-1 {
+		return false
+	}
+	suffix := s[sep+1:]
+	if len(suffix) < 6 || !isAllASCIIDigits(suffix) {
+		return false
+	}
+	prefix := s[:sep]
+	hasAlpha := false
+	for i := 0; i < len(prefix); i++ {
+		c := prefix[i]
+		switch {
+		case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'):
+			hasAlpha = true
+		case (c >= '0' && c <= '9') || c == '-' || c == '_' || c == ':':
+		default:
+			return false
+		}
+	}
+	return hasAlpha
+}
+
 // isNearClockDateOrInstant reports whether val represents a calendar date or
 // timestamp within maxDist of either recAt or now. Fixed dates more than 31
 // days away from both clocks (such as 2027-02-01..07 recorded in Dec 2026)

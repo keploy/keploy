@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -377,6 +378,7 @@ func sortMocksRecordedOrder(cands []*models.Mock) []*models.Mock {
 // volatile token fields or masked credentials).
 func (h *HTTP) outsideLoginTokenCandidateAllowed(
 	ctx context.Context,
+	mockDb integrations.MockMemDb,
 	input *req,
 	live destination,
 	m *models.Mock,
@@ -390,7 +392,7 @@ func (h *HTTP) outsideLoginTokenCandidateAllowed(
 	if len(diffs) == 0 {
 		return true
 	}
-	return outsideWriteIsLoginOnlyRepeatWithCount(input, m, diffs, soleRecordedLogin)
+	return outsideWriteIsLoginOnlyRepeatWithCount(input, m, diffs, soleRecordedLogin, integrations.AppClockNow(mockDb, time.Now()))
 }
 
 // pickHTTPLoginTokenOutsidePause selects the recording for an outside-of-test
@@ -559,6 +561,12 @@ func (h *HTTP) httpOutsideWriteDiffsForMock(
 		cheapOpts.IsObservedChanging = ocp.DynamicValObservedChanging
 	}
 	cheapCand, ok := evalCandidateDynamicDiffs(ctx, input, livePath, liveRawQuery, liveQuery, m, n, maskedDiffs, cheapOpts, dynamicBindingSnapshot{})
+	if !cheapCand.hasClockMismatch && allStrictDiffsEmbeddedDatedTextSameNonDate(input, m, maskedDiffs, recAt, now) {
+		return []integrations.OutsideWriteDiff{{
+			Verdict: dynamicval.VerdictAppMinted,
+			Kind:    dynamicval.KindTimestamp,
+		}}, 0, true
+	}
 	if !ok || cheapCand.hasClockMismatch {
 		if cheapCand.hasClockMismatch {
 			return nil, 0, false
@@ -835,7 +843,7 @@ func (h *HTTP) selectOutsideLoginForPause(
 		}
 		diffs := strictDiff(ctx, input, live, m, n)
 		ciField := ""
-		if len(diffs) > 0 && !outsideWriteIsLoginOnlyRepeatWithCount(input, m, diffs, soleLogin) {
+		if len(diffs) > 0 && !outsideWriteIsLoginOnlyRepeatWithCount(input, m, diffs, soleLogin, integrations.AppClockNow(mockDb, time.Now())) {
 			lf, okCI := h.outsideCISignInFallbackAllowedWithCount(ctx, mockDb, input, live, m, n, distinctLoginCount)
 			if !okCI {
 				continue
@@ -2674,6 +2682,11 @@ func outsideReadAppMintedEntityIDAllowed(ctx context.Context, mockDb integration
 			liveVal = strings.Join(vs, ", ")
 		}
 	}
+	recAt := recordedTimestampOf(m)
+	liveNow := integrations.AppClockNow(mockDb, time.Now())
+	if hasDatedTextNonDateMismatch(recVal, recAt, liveVal, liveNow) {
+		return false
+	}
 	rc := queryValueTypeClass(recVal)
 	lc := queryValueTypeClass(liveVal)
 	if rc == "" || rc != lc || (rc != "uuid" && rc != "hex" && rc != "token" && rc != "digits") {
@@ -2725,6 +2738,15 @@ func outsideReadDiffValueAllowed(ctx context.Context, mockDb integrations.MockMe
 				return false
 			}
 		}
+		recAt := recordedTimestampOf(m)
+		liveNow := integrations.AppClockNow(mockDb, time.Now())
+		if isClockDateOrTimePair(recVal, recAt, liveVal, liveNow) {
+			return true
+		}
+		if hasDatedTextNonDateMismatch(recVal, recAt, liveVal, liveNow) ||
+			isOutsidePlainNumberedID(recVal) || isOutsidePlainNumberedID(liveVal) {
+			return false
+		}
 		if c := queryValueTypeClass(recVal); c != "" && c == queryValueTypeClass(liveVal) {
 			return true
 		}
@@ -2745,6 +2767,8 @@ func outsideReadDiffValueAllowed(ctx context.Context, mockDb integrations.MockMe
 		if len(rSegs) != len(lSegs) {
 			return false
 		}
+		recAt := recordedTimestampOf(m)
+		liveNow := integrations.AppClockNow(mockDb, time.Now())
 		anyDiff := false
 		for i := range rSegs {
 			if rSegs[i] == lSegs[i] {
@@ -2754,8 +2778,12 @@ func outsideReadDiffValueAllowed(ctx context.Context, mockDb integrations.MockMe
 			if compositeFixedWordMismatch(rSegs[i], lSegs[i]) {
 				return false
 			}
-			if isClockDateOrTimeToken(rSegs[i]) && isClockDateOrTimeToken(lSegs[i]) {
+			if isClockDateOrTimePair(rSegs[i], recAt, lSegs[i], liveNow) {
 				continue
+			}
+			if hasDatedTextNonDateMismatch(rSegs[i], recAt, lSegs[i], liveNow) ||
+				isOutsidePlainNumberedID(rSegs[i]) || isOutsidePlainNumberedID(lSegs[i]) {
+				return false
 			}
 			rc := urlSegmentTypeClass(rSegs[i])
 			lc := urlSegmentTypeClass(lSegs[i])
@@ -2790,8 +2818,14 @@ func outsideReadDiffValueAllowed(ctx context.Context, mockDb integrations.MockMe
 		}
 		recS := strings.Join(rvs, ", ")
 		liveS := strings.Join(lvs, ", ")
-		if isClockDateOrTimeToken(recS) && isClockDateOrTimeToken(liveS) {
+		recAt := recordedTimestampOf(m)
+		liveNow := integrations.AppClockNow(mockDb, time.Now())
+		if isClockDateOrTimePair(recS, recAt, liveS, liveNow) {
 			return true
+		}
+		if hasDatedTextNonDateMismatch(recS, recAt, liveS, liveNow) ||
+			isOutsidePlainNumberedID(recS) || isOutsidePlainNumberedID(liveS) {
+			return false
 		}
 		rc := queryValueTypeClass(recS)
 		lc := queryValueTypeClass(liveS)
@@ -2802,7 +2836,7 @@ func outsideReadDiffValueAllowed(ctx context.Context, mockDb integrations.MockMe
 			return true
 		}
 		if input != nil && m != nil && m.Spec.HTTPReq != nil {
-			return outsideBodyLeafValueAllowed(input.body, m.Spec.HTTPReq.Body, strings.TrimPrefix(d.diff.Path, "body."))
+			return outsideBodyLeafValueAllowed(input.body, m.Spec.HTTPReq.Body, strings.TrimPrefix(d.diff.Path, "body."), recordedTimestampOf(m), integrations.AppClockNow(mockDb, time.Now()))
 		}
 		return false
 	}
@@ -2978,9 +3012,20 @@ func outsideFilterByExactFieldOwners(
 	bodyDone := make([]bool, len(cands))
 	parsedQueries := make([]url.Values, len(cands))
 	queryDone := make([]bool, len(cands))
+	parsedPathSegs := make([][]string, len(cands))
+	pathDone := make([]bool, len(cands))
 	ensureCandParsed := func(idx int, m *models.Mock) {
 		if m == nil || m.Spec.HTTPReq == nil {
 			return
+		}
+		if !pathDone[idx] {
+			pathDone[idx] = true
+			if rp, ok := recordedURLPath(m.Spec.HTTPReq.URL); ok {
+				trimmed := strings.Trim(rp, "/")
+				if trimmed != "" {
+					parsedPathSegs[idx] = strings.Split(trimmed, "/")
+				}
+			}
 		}
 		if !queryDone[idx] {
 			queryDone[idx] = true
@@ -3022,7 +3067,7 @@ func outsideFilterByExactFieldOwners(
 		if absentInLive != nil && absentInLive[path] {
 			return true
 		}
-		if integrations.IsOutsideOwnerClockValue(val, recAt) {
+		if _, skip := normalizeOutsideOwnerFieldValue(val, recAt); skip {
 			return true
 		}
 		if len(liveFields) >= maxHTTPOutsideOwnerFields {
@@ -3124,6 +3169,15 @@ func outsideFilterByExactFieldOwners(
 			return "", false
 		}
 		ensureCandParsed(c.idx, m)
+		if strings.HasPrefix(path, "path.") {
+			idxStr := strings.TrimPrefix(path, "path.")
+			segIdx, err := strconv.Atoi(idxStr)
+			segs := parsedPathSegs[c.idx]
+			if err != nil || segIdx < 0 || segIdx >= len(segs) {
+				return "", false
+			}
+			return segs[segIdx], true
+		}
 		if strings.HasPrefix(path, "query.") {
 			key := strings.TrimPrefix(path, "query.")
 			if q := parsedQueries[c.idx]; q != nil {
@@ -3155,8 +3209,12 @@ func outsideFilterByExactFieldOwners(
 
 	valueAt := func(c indexedCand, path string) (string, bool) {
 		recVal, ok := rawValueAt(c, path)
-		if ok && integrations.IsOutsideOwnerClockValue(recVal, recordedTimestampOf(c.mock)) {
-			return "", false
+		if ok {
+			norm, skip := normalizeOutsideOwnerFieldValue(recVal, recordedTimestampOf(c.mock))
+			if skip {
+				return "", false
+			}
+			recVal = norm
 		}
 		if absentInLive != nil && absentInLive[path] {
 			if !ok || recVal == "" || recVal == "0" || recVal == "false" {
@@ -3212,15 +3270,39 @@ func extractHTTPOutsideLiveFields(input *req, n strictNoise, refTime time.Time, 
 		dropped[path] = true
 	}
 	setField := func(path, val string) bool {
-		if integrations.IsOutsideOwnerClockValue(val, refTime) {
+		norm, skip := normalizeOutsideOwnerFieldValue(val, refTime)
+		if skip {
 			markDropped(path)
 			return true
 		}
 		if fields == nil {
 			fields = make(map[string]string, 8)
 		}
-		fields[path] = val
+		fields[path] = norm
 		return true
+	}
+	if input.url != nil {
+		trimmed := strings.Trim(input.url.Path, "/")
+		if trimmed != "" {
+			segs := strings.Split(trimmed, "/")
+			for i, seg := range segs {
+				if seg == "" {
+					continue
+				}
+				seenCount++
+				if maxFields > 0 && seenCount > maxFields {
+					return nil, nil, true
+				}
+				p := "path." + strconv.Itoa(i)
+				if isURLPathSegMarkedNoise(seg, n.url) {
+					markDropped(p)
+					continue
+				}
+				if !setField(p, seg) {
+					return nil, nil, true
+				}
+			}
+		}
 	}
 	if input.url != nil && input.url.RawQuery != "" {
 		q := input.url.Query()
@@ -3395,7 +3477,100 @@ func allHTTPMocksOutsideEveryTest(mockDb integrations.MockMemDb, own func(*model
 	return true
 }
 
-func outsideBodyLeafValueAllowed(liveBody []byte, recBody, dotPath string) bool {
+func isURLPathSegMarkedNoise(seg string, urlNoise []*regexp.Regexp) bool {
+	if len(urlNoise) == 0 {
+		return false
+	}
+	for _, re := range urlNoise {
+		if re != nil && re.MatchString(seg) {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeOutsideOwnerFieldValue(val string, ref time.Time) (string, bool) {
+	if integrations.IsOutsideOwnerClockValue(val, ref) {
+		return "", true
+	}
+	if skel, hasDate := dynamicval.DatedTextStaticSkeleton(val, ref); hasDate {
+		if skel == "\x00" {
+			return "", true
+		}
+		return skel, false
+	}
+	return val, false
+}
+
+func isEmbeddedDatedTextSameNonDatePair(rv string, recAt time.Time, lv string, liveNow time.Time) bool {
+	sa, okA := dynamicval.DatedTextStaticSkeleton(rv, recAt)
+	if !okA || sa == "\x00" {
+		return false
+	}
+	sb, okB := dynamicval.DatedTextStaticSkeleton(lv, liveNow)
+	if !okB || sb == "\x00" {
+		return false
+	}
+	return sa == sb
+}
+
+func allStrictDiffsEmbeddedDatedTextSameNonDate(input *req, m *models.Mock, diffs []strictField, recAt, liveNow time.Time) bool {
+	if len(diffs) == 0 || input == nil || m == nil || m.Spec.HTTPReq == nil {
+		return false
+	}
+	for _, d := range diffs {
+		if d.diff.Kind != models.DiffKindValueChanged {
+			return false
+		}
+		if d.diff.Path == "path" {
+			if input.url == nil {
+				return false
+			}
+			recPath, ok := recordedURLPath(m.Spec.HTTPReq.URL)
+			if !ok {
+				return false
+			}
+			rSegs := strings.Split(strings.Trim(recPath, "/"), "/")
+			lSegs := strings.Split(strings.Trim(input.url.Path, "/"), "/")
+			if len(rSegs) != len(lSegs) {
+				return false
+			}
+			anyDiff := false
+			for i := range rSegs {
+				if rSegs[i] == lSegs[i] {
+					continue
+				}
+				anyDiff = true
+				if !isEmbeddedDatedTextSameNonDatePair(rSegs[i], recAt, lSegs[i], liveNow) {
+					return false
+				}
+			}
+			if !anyDiff {
+				return false
+			}
+			continue
+		}
+		if strings.HasPrefix(d.diff.Path, "query.") && input.url != nil {
+			key := strings.TrimPrefix(d.diff.Path, "query.")
+			recQ := recordedCleanQuery(m.Spec.HTTPReq.URL, m.Spec.HTTPReq.URLParams)
+			liveQ := cleanNonKeployQuery(input.url.Query())
+			rv := strings.Join(recQ[key], ", ")
+			lv := strings.Join(liveQ[key], ", ")
+			if rv == "" || lv == "" || !isEmbeddedDatedTextSameNonDatePair(rv, recAt, lv, liveNow) {
+				return false
+			}
+			continue
+		}
+		rv := strings.TrimSpace(unquoteStrictDiffVal(d.diff.Expected))
+		lv := strings.TrimSpace(unquoteStrictDiffVal(d.diff.Actual))
+		if rv == "" || lv == "" || !isEmbeddedDatedTextSameNonDatePair(rv, recAt, lv, liveNow) {
+			return false
+		}
+	}
+	return true
+}
+
+func outsideBodyLeafValueAllowed(liveBody []byte, recBody, dotPath string, recAt, liveNow time.Time) bool {
 	if len(liveBody) == 0 || strings.TrimSpace(recBody) == "" || dotPath == "" {
 		return false
 	}
@@ -3413,8 +3588,12 @@ func outsideBodyLeafValueAllowed(liveBody []byte, recBody, dotPath string) bool 
 	if !lstr || !rstr {
 		return false
 	}
-	if isClockDateOrTimeToken(rs) && isClockDateOrTimeToken(ls) {
+	if isClockDateOrTimePair(rs, recAt, ls, liveNow) {
 		return true
+	}
+	if hasDatedTextNonDateMismatch(rs, recAt, ls, liveNow) ||
+		isOutsidePlainNumberedID(rs) || isOutsidePlainNumberedID(ls) {
+		return false
 	}
 	rc := queryValueTypeClass(rs)
 	lc := queryValueTypeClass(ls)

@@ -470,7 +470,8 @@ func (h *HTTP) outsideDiffsHaveIDOrEcho(
 			if dynamicval.IsUUID(rec) || dynamicval.IsUUID(liveV) ||
 				dynamicval.IsObjectID(rec) || dynamicval.IsObjectID(liveV) ||
 				dynamicval.IsULID(rec) || dynamicval.IsULID(liveV) ||
-				(isClockDateOrTimeToken(rec) && isClockDateOrTimeToken(liveV)) {
+				isClockDateOrTimePair(rec, baseOpts.RecordedAt, liveV, baseOpts.Now) ||
+				hasDatedTextNonDateMismatch(rec, baseOpts.RecordedAt, liveV, baseOpts.Now) {
 				return true
 			}
 		}
@@ -897,7 +898,7 @@ func httpLoginRenewalAllowed(mockDb integrations.MockMemDb, input *req, m *model
 			soleLogin = countDistinctUnreadableLoginsAtRoute(pool, input) <= 1
 		}
 	}
-	if !outsideWriteIsLoginOnlyRepeatWithCount(input, m, diffs, soleLogin) {
+	if !outsideWriteIsLoginOnlyRepeatWithCount(input, m, diffs, soleLogin, integrations.AppClockNow(mockDb, time.Now())) {
 		return "", false
 	}
 	return firstLoginDiffField(diffs), true

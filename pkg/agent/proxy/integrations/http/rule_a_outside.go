@@ -498,14 +498,20 @@ func outsideRuleAQueryValuesOK(mockDb integrations.MockMemDb, input *req, m *mod
 		if slices.Equal(splitSortedQueryVals(rvs, fromJoined), splitSortedQueryVals(lvs, false)) {
 			continue
 		}
-		if isClockDateOrTimeToken(rv) && isClockDateOrTimeToken(lv) {
+		recAt := recordedTimestampOf(m)
+		liveNow := integrations.AppClockNow(mockDb, time.Now())
+		if isClockDateOrTimePair(rv, recAt, lv, liveNow) {
 			continue
 		}
 		if v, isCal := matchHTTPDatedPathSegment(rv, lv, dynamicval.Options{
-			RecordedAt: recordedTimestampOf(m),
-			Now:        integrations.AppClockNow(mockDb, time.Now()),
+			RecordedAt: recAt,
+			Now:        liveNow,
 		}); isCal && v != dynamicval.VerdictDifferent {
 			continue
+		}
+		if hasDatedTextNonDateMismatch(rv, recAt, lv, liveNow) ||
+			isOutsidePlainNumberedID(rv) || isOutsidePlainNumberedID(lv) {
+			return false
 		}
 		if rc := queryValueTypeClass(rv); rc != "" && rc == queryValueTypeClass(lv) {
 			continue
