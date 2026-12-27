@@ -5625,9 +5625,10 @@ func (m *MockManager) streamWindowOffHeapCohortPartitionedIn(
 	}
 	pw := m.activeExactPoolWindow()
 	var pwDef []uint32
+	var pwSetGen, pwPubGen uint64
 	if pw != nil {
 		var err error
-		pwDef, stopped, err = pw.streamOffHeapCohortPrimaryIn(m, v, kind, keys, chunkSize, deferName, wrapPrimary)
+		pwDef, pwSetGen, pwPubGen, stopped, err = pw.streamOffHeapCohortPrimaryIn(m, v, kind, keys, chunkSize, deferName, wrapPrimary)
 		if err != nil || stopped {
 			return err
 		}
@@ -5653,7 +5654,7 @@ func (m *MockManager) streamWindowOffHeapCohortPartitionedIn(
 		}
 	}
 	if pw != nil && len(pwDef) > 0 {
-		if _, err := pw.streamOffHeapCohortIdxs(m, kind, pwDef, chunkSize, wrapDeferred); err != nil {
+		if _, err := pw.streamOffHeapCohortIdxs(m, pwSetGen, pwPubGen, kind, pwDef, chunkSize, wrapDeferred); err != nil {
 			return err
 		}
 	}

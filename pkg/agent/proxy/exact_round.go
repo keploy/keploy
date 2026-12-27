@@ -2024,7 +2024,7 @@ func (h *heldScope) StreamWindowOffHeapCohortPartitioned(
 }
 
 var (
-	_ integrations.WindowBackstop                  = (*heldScope)(nil)
+	_ integrations.WindowBackstop                   = (*heldScope)(nil)
 	_ integrations.WindowOffHeapPartitionedStreamer = (*heldScope)(nil)
 )
 
