@@ -449,6 +449,94 @@ type exactView struct {
 	preSendGen    uint64
 	isPreSendPool bool
 	consumedAt    []time.Time
+
+	// ownedRev / cursorRev track per-view mutations of consumed and cursorUsed
+	// atomically so getSessionMocksIn can serve a shared read-only list per
+	// view generation via sessionCache (built once under sessionBuildMu)
+	// without contending on v.mu inside exactView.unanswered.
+	ownedRev       atomic.Uint64
+	cursorRev      atomic.Uint64
+	sessionBuildMu sync.Mutex
+	sessionCache   atomic.Pointer[sessionMocksSnap]
+}
+
+type sessionMocksKey struct {
+	setGen       uint64
+	epoch        uint64
+	ownedRev     uint64
+	claimsRev    uint64
+	spentN       int64
+	cursorRev    uint64
+	bgRev        uint64
+	outside      *outsideState
+	outsideRev   uint64
+	kept         *keptLoad
+	series       *seriesIndex
+	trails       *map[string]string
+	startupTree  *TreeDb
+	startupMod   uint64
+	unfiltTree   *TreeDb
+	unfiltMod    uint64
+	mockRulesGen uint64
+}
+
+type sessionMocksSnap struct {
+	key   sessionMocksKey
+	mocks []*models.Mock
+}
+
+func (m *MockManager) sessionMocksKeyFor(v *exactView) sessionMocksKey {
+	var epoch uint64
+	if v.epoch != nil {
+		epoch = v.epoch.Load()
+	}
+	var claimsRev uint64
+	if v.claims != nil {
+		claimsRev = v.claims.rev.Load()
+	}
+	var st *outsideState
+	var outsideRev uint64
+	if v.outside != nil {
+		if cur := v.outside.cur.Load(); cur != nil && cur.epoch == epoch {
+			st = cur
+			outsideRev = cur.rev.Load()
+		}
+	}
+	var kept *keptLoad
+	if v.kept != nil {
+		kept = v.kept.cur.Load()
+	}
+	var series *seriesIndex
+	if v.series != nil {
+		series = v.series.Load()
+	}
+	var trails *map[string]string
+	if v.trails != nil {
+		trails = v.trails.Load()
+	}
+	m.treesMu.RLock()
+	startupTree := m.startup
+	unfiltTree := m.unfiltered
+	m.treesMu.RUnlock()
+	return sessionMocksKey{
+		setGen:       m.setGen.Load(),
+		epoch:        epoch,
+		ownedRev:     v.ownedRev.Load(),
+		claimsRev:    claimsRev,
+		spentN:       v.spentMapN.Load(),
+		cursorRev:    v.cursorRev.Load(),
+		bgRev:        v.bg.revLoad(),
+		outside:      st,
+		outsideRev:   outsideRev,
+		kept:         kept,
+		series:       series,
+		trails:       trails,
+		startupTree:  startupTree,
+		startupMod:   startupTree.modGenLoad(),
+		unfiltTree:   unfiltTree,
+		unfiltMod:    unfiltTree.modGenLoad(),
+		mockRulesGen: models.MockRulesGeneration(),
+	}
 }
 
 // isBeforeReqSent reports whether a call arriving at instant at is proven
@@ -895,6 +983,7 @@ type exactClaims struct {
 	undated      map[string]struct{}
 	activeEpoch  atomic.Uint64
 	undatedEpoch atomic.Uint64
+	rev          atomic.Uint64
 }
 
 // in is the claims of staging epoch, with mu held: emptied when they were
@@ -903,6 +992,7 @@ func (c *exactClaims) in(epoch uint64) map[string]exactClaim {
 	if c.by == nil || c.epoch != epoch {
 		c.epoch, c.by, c.undated = epoch, map[string]exactClaim{}, nil
 		c.undatedEpoch.Store(0)
+		c.rev.Add(1)
 	}
 	return c.by
 }
@@ -934,6 +1024,7 @@ func (c *exactClaims) claim(epoch uint64, name, test string) bool {
 	}
 	by[name] = exactClaim{test: test, shared: true}
 	c.activeEpoch.Store(epoch)
+	c.rev.Add(1)
 	return true
 }
 
@@ -956,6 +1047,7 @@ func (c *exactClaims) claimOwned(epoch uint64, name, test string) bool {
 	}
 	by[name] = exactClaim{test: test, shared: false}
 	c.activeEpoch.Store(epoch)
+	c.rev.Add(1)
 	return true
 }
 
@@ -996,6 +1088,7 @@ func (c *exactClaims) releaseName(epoch uint64, name, test string) {
 		if len(c.by) == 0 && c.activeEpoch.Load() == epoch {
 			c.activeEpoch.Store(0)
 		}
+		c.rev.Add(1)
 	}
 }
 
@@ -1020,6 +1113,7 @@ func (c *exactClaims) markUndated(epoch uint64, name string) {
 	}
 	c.undated[name] = struct{}{}
 	c.undatedEpoch.Store(epoch)
+	c.rev.Add(1)
 }
 
 // isUndatedClaimed reports whether an undated recording name was claimed by
@@ -1131,12 +1225,14 @@ func (c *exactClaims) release(epoch uint64, test string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	by := c.in(epoch)
+	removed := false
 	for n, cl := range by {
 		if cl.test == test {
 			delete(by, n)
 			if c.undated != nil {
 				delete(c.undated, n)
 			}
+			removed = true
 		}
 	}
 	if len(c.undated) == 0 && c.undatedEpoch.Load() == epoch {
@@ -1144,6 +1240,9 @@ func (c *exactClaims) release(epoch uint64, test string) {
 	}
 	if len(by) == 0 && c.activeEpoch.Load() == epoch {
 		c.activeEpoch.Store(0)
+	}
+	if removed {
+		c.rev.Add(1)
 	}
 }
 
@@ -1461,6 +1560,9 @@ type outsideState struct {
 	// unstaged holds the names of the recordings a door named that staged
 	// does not hold, once each is said (MockManager.servedAsNamed).
 	unstaged sync.Map
+	// rev increments monotonically on every outsideState consumption/order
+	// mutation so exactView.sessionCache invalidates in O(1) without locking.
+	rev atomic.Uint64
 }
 
 // markWindowUsed records name as used in st's outside-window set, keeping
@@ -1474,11 +1576,13 @@ func (st *outsideState) markWindowUsed(name string, seq uint64, updateExisting b
 			st.usedNames = make(map[string]struct{}, 64)
 		}
 		st.usedNames[name] = struct{}{}
+		st.rev.Add(1)
 		st.usedMu.Unlock()
 		return true
 	}
 	if updateExisting {
 		st.windowUsed.Store(name, seq)
+		st.rev.Add(1)
 		st.usedMu.Unlock()
 		return true
 	}
@@ -1491,6 +1595,7 @@ func (st *outsideState) unmarkWindowUsed(name string) {
 	if _, was := st.windowUsed.LoadAndDelete(name); was {
 		st.windowUsedN.Add(-1)
 		delete(st.usedNames, name)
+		st.rev.Add(1)
 	}
 	st.usedMu.Unlock()
 }
@@ -1504,6 +1609,7 @@ func (st *outsideState) markBetween(name string) bool {
 			st.betweenNames = make(map[string]struct{}, 64)
 		}
 		st.betweenNames[name] = struct{}{}
+		st.rev.Add(1)
 	}
 	st.usedMu.Unlock()
 	return !was
@@ -1514,6 +1620,7 @@ func (st *outsideState) unmarkBetween(name string) {
 	if _, was := st.between.LoadAndDelete(name); was {
 		st.betweenN.Add(-1)
 		delete(st.betweenNames, name)
+		st.rev.Add(1)
 	}
 	st.usedMu.Unlock()
 }
@@ -1527,6 +1634,7 @@ func (st *outsideState) markKeptBetween(name string) bool {
 			st.keptBetweenNames = make(map[string]struct{}, 64)
 		}
 		st.keptBetweenNames[name] = struct{}{}
+		st.rev.Add(1)
 	}
 	st.usedMu.Unlock()
 	return !was
@@ -1537,6 +1645,7 @@ func (st *outsideState) unmarkKeptBetween(name string) {
 	if _, was := st.keptBetween.LoadAndDelete(name); was {
 		st.keptBetweenN.Add(-1)
 		delete(st.keptBetweenNames, name)
+		st.rev.Add(1)
 	}
 	st.usedMu.Unlock()
 }
@@ -1544,12 +1653,14 @@ func (st *outsideState) unmarkKeptBetween(name string) {
 func (st *outsideState) markSpent(name string) {
 	if _, was := st.spent.LoadOrStore(name, true); !was {
 		st.spentN.Add(1)
+		st.rev.Add(1)
 	}
 }
 
 func (st *outsideState) unmarkSpent(name string) bool {
 	if _, was := st.spent.LoadAndDelete(name); was {
 		st.spentN.Add(-1)
+		st.rev.Add(1)
 		return true
 	}
 	return false
@@ -1559,6 +1670,7 @@ func (st *outsideState) markInTests(name string) bool {
 	_, already := st.inTests.LoadOrStore(name, true)
 	if !already {
 		st.inTestsN.Add(1)
+		st.rev.Add(1)
 	}
 	return already
 }
@@ -1566,18 +1678,21 @@ func (st *outsideState) markInTests(name string) bool {
 func (st *outsideState) unmarkInTests(name string) {
 	if _, was := st.inTests.LoadAndDelete(name); was {
 		st.inTestsN.Add(-1)
+		st.rev.Add(1)
 	}
 }
 
 func (st *outsideState) markTrailUsed(name string) {
 	if _, was := st.trailUsed.LoadOrStore(name, true); !was {
 		st.trailUsedN.Add(1)
+		st.rev.Add(1)
 	}
 }
 
 func (st *outsideState) unmarkTrailUsed(name string) {
 	if _, was := st.trailUsed.LoadAndDelete(name); was {
 		st.trailUsedN.Add(-1)
+		st.rev.Add(1)
 	}
 }
 
@@ -1731,6 +1846,7 @@ func (st *outsideState) markUsedAfterStart(name string) {
 	}
 	if _, was := st.usedAfterStart.LoadOrStore(name, true); !was {
 		st.usedAfterStartN.Add(1)
+		st.rev.Add(1)
 	}
 }
 
@@ -2064,6 +2180,7 @@ func (m *MockManager) RestartExactKey(key string, names []string) {
 			st.unmarkKeptBetween(n)
 			if _, was := st.usedAfterStart.LoadAndDelete(n); was {
 				st.usedAfterStartN.Add(-1)
+				st.rev.Add(1)
 			}
 			st.appStartClaimed.Delete(n)
 		}
@@ -3046,6 +3163,7 @@ func (m *MockManager) consumeOutsideInWindow(target *exactView, mk *models.Mock,
 				seq := st.windowUseSeq.Add(1)
 				st.markWindowUsed(mk.Name, seq, true)
 				target.cursorUsed.Store(mk.Name, seq)
+				target.cursorRev.Add(1)
 				movedOrder = true
 			}
 			return outsideWindowRead, staged, movedOrder
@@ -4637,6 +4755,7 @@ func (m *MockManager) ReleaseExactTest(test string, notBefore time.Time) {
 			at := v.consumedAt[i]
 			if !at.IsZero() && at.Before(notBefore) {
 				v.consumed[i] = false
+				v.ownedRev.Add(1)
 				v.consumedAt[i] = time.Time{}
 				m.exact.claims.releaseName(epoch, mk.Name, v.test)
 				if st != nil && st.releaseDeliveryUsedByName(mk.Name, v.test) {
@@ -4811,6 +4930,7 @@ func (m *MockManager) serveExactTestWithPreSend(test string, owned, cands []*mod
 			continue
 		}
 		v.consumed[i] = true
+		v.ownedRev.Add(1)
 		v.order = append(v.order, i)
 		if v.carried == nil {
 			v.carried = map[string]bool{}
@@ -4858,6 +4978,7 @@ func (m *MockManager) serveExactTestWithPreSend(test string, owned, cands []*mod
 					if !m.exact.claims.claimOwned(epoch, a.owned.Name, test) {
 						if idx, ok := v.index[a.owned.Name]; ok {
 							v.consumed[idx] = false
+							v.ownedRev.Add(1)
 						}
 						delete(v.carried, a.owned.Name)
 						rolledBack = true
@@ -5624,6 +5745,7 @@ func (m *MockManager) ServeExactPoolWithTrailing(key string, names []string, ahe
 		for _, a := range answered {
 			if i, ok := v.index[a.owned.Name]; ok && !v.consumed[i] {
 				v.consumed[i] = true
+				v.ownedRev.Add(1)
 				v.order = append(v.order, i)
 				v.served[i] = a.served
 				kept[a.owned.Name] = true
@@ -9293,6 +9415,7 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 				markedDelivery = true
 			}
 			v.consumed[i] = true
+			v.ownedRev.Add(1)
 			if i < len(v.consumedAt) {
 				if g != nil && !g.callAt.IsZero() {
 					v.consumedAt[i] = g.callAt
