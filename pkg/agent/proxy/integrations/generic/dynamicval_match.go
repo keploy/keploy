@@ -1447,6 +1447,7 @@ func (snap *genericStagedSnapshot) pickMasked(byPiece map[uint64][]genericMasked
 
 type genericDynamicEchoState struct {
 	mu                            sync.Mutex
+	hasAnyBindings                atomic.Bool
 	epoch                         uint64
 	epochFromGen                  bool
 	parsed                        map[*models.Mock]*preparedGenericPayload
@@ -2053,6 +2054,7 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 	if restageEvent {
 		s.scopes = nil
 		s.scopeOrder = nil
+		s.hasAnyBindings.Store(false)
 		s.amqpUnitUsed = nil
 		s.stagedSnaps = nil
 		s.stagedSnapOrder = nil
@@ -2112,6 +2114,7 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 		s.noiseCheckers = nil
 		s.scopes = nil
 		s.scopeOrder = nil
+		s.hasAnyBindings.Store(false)
 		s.amqpUnitUsed = nil
 		s.stagedSnaps = nil
 		s.stagedSnapOrder = nil
@@ -2291,7 +2294,7 @@ func getGenericDynamicEcho(db integrations.MockMemDb) (*genericDynamicEchoState,
 }
 
 func (s *genericDynamicEchoState) lookup(scopeKey genericDynamicScopeKey, hasScope bool, rec string) (string, bool) {
-	if s == nil || !hasScope {
+	if s == nil || !hasScope || !s.hasAnyBindings.Load() {
 		return "", false
 	}
 	s.mu.Lock()
@@ -2306,7 +2309,7 @@ func (s *genericDynamicEchoState) lookup(scopeKey genericDynamicScopeKey, hasSco
 }
 
 func (s *genericDynamicEchoState) lookupReverse(scopeKey genericDynamicScopeKey, hasScope bool, live string) (string, bool) {
-	if s == nil || !hasScope {
+	if s == nil || !hasScope || !s.hasAnyBindings.Load() {
 		return "", false
 	}
 	s.mu.Lock()
@@ -2321,7 +2324,7 @@ func (s *genericDynamicEchoState) lookupReverse(scopeKey genericDynamicScopeKey,
 }
 
 func (s *genericDynamicEchoState) hasBindings(scopeKey genericDynamicScopeKey, hasScope bool) bool {
-	if s == nil || !hasScope {
+	if s == nil || !hasScope || !s.hasAnyBindings.Load() {
 		return false
 	}
 	s.mu.Lock()
@@ -4652,6 +4655,7 @@ func (s *genericDynamicEchoState) recordBindings(epoch uint64, scopeKey genericD
 				if _, revExists := sc.revBound[b.live]; !revExists {
 					sc.bound[b.rec] = b.live
 					sc.revBound[b.live] = b.rec
+					s.hasAnyBindings.Store(true)
 				}
 			}
 		}
@@ -5304,6 +5308,15 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 
 	liveIsHandshake := isGenericOutsideHandshakeOrLogin(liveBytes)
 	workLimitHit := false
+	useRefuseSigDedup := !outsideRuleABypassFastPathForTest.Load() && len(tcsMocks) >= 16 && !liveOversized
+	type dynRefuseSigKey struct {
+		sig       genericReqPayloadSig
+		recBucket int64
+	}
+	var seenRefusedSig map[dynRefuseSigKey]struct{}
+	if useRefuseSigDedup {
+		seenRefusedSig = make(map[dynRefuseSigKey]struct{}, 16)
+	}
 	evalCand := func(idx int, mock *models.Mock, allowOrderedStop, allowUnclearStop bool) (stop bool, aborted bool) {
 		if ctx != nil && ctx.Err() != nil {
 			return false, true
@@ -5317,6 +5330,26 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 		if totalWork > genericDynamicTotalNodesLimit {
 			workLimitHit = true
 			return true, false
+		}
+		var refuseKey dynRefuseSigKey
+		hasRefuseKey := false
+		if useRefuseSigDedup && len(mock.Noise) == 0 {
+			if sig, okSig := genericSingleReqSig(mock); okSig {
+				var recBucket int64
+				if !mock.Spec.ReqTimestampMock.IsZero() {
+					u := mock.Spec.ReqTimestampMock.UTC().Unix()
+					if liveHasClockDate {
+						recBucket = u
+					} else {
+						recBucket = u / 86400
+					}
+				}
+				refuseKey = dynRefuseSigKey{sig: sig, recBucket: recBucket}
+				hasRefuseKey = true
+				if _, refused := seenRefusedSig[refuseKey]; refused {
+					return false, false
+				}
+			}
 		}
 		scannedCount++
 
@@ -5560,6 +5593,8 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 					unclearField:  "masked_piece",
 					unclearReason: "masked_variable_length",
 				})
+			} else if hasRefuseKey && !res.echoConflict && !workLimitHit && !wholeMaskedFallback && tdsReadAllow == nil {
+				seenRefusedSig[refuseKey] = struct{}{}
 			}
 			return false, false
 		}

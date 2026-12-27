@@ -58,9 +58,32 @@ func notOwnedExchange(reqBuffs [][]byte, mockDb integrations.MockMemDb, call int
 	if !ok {
 		return "", false
 	}
+	req := newSentRequest(reqBuffs)
+	var seenMiss map[genericReqPayloadSig]struct{}
 	return sf.FindStagedNotOwned(models.GENERIC, call, func(mk *models.Mock) bool {
-		return mk.Spec.Metadata[models.MetadataLifetimeKey] == models.MetadataLifetimePerTest &&
-			findExactMatch([]*models.Mock{mk}, reqBuffs, true) == 0
+		if mk == nil || mk.Spec.Metadata[models.MetadataLifetimeKey] != models.MetadataLifetimePerTest {
+			return false
+		}
+		var sig genericReqPayloadSig
+		var hasSig bool
+		if !outsideRuleABypassFastPathForTest.Load() {
+			sig, hasSig = genericSingleReqSig(mk)
+			if hasSig && seenMiss != nil {
+				if _, missed := seenMiss[sig]; missed {
+					return false
+				}
+			}
+		}
+		if req.isRecorded(mk.Spec.GenericRequests, nil, true) {
+			return true
+		}
+		if hasSig {
+			if seenMiss == nil {
+				seenMiss = make(map[genericReqPayloadSig]struct{}, 16)
+			}
+			seenMiss[sig] = struct{}{}
+		}
+		return false
 	})
 }
 

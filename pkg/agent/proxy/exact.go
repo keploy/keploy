@@ -1398,6 +1398,22 @@ func (s *stagingNames) has(epoch uint64, name string) bool {
 	return ok && s.epoch == epoch
 }
 
+// snapshot returns a read-only copy of the names claimed in staging epoch,
+// or nil when none are claimed so callers can skip per-mock lock acquisitions
+// during large unfiltered scans.
+func (s *stagingNames) snapshot(epoch uint64) map[string]struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.epoch != epoch || len(s.names) == 0 {
+		return nil
+	}
+	cp := make(map[string]struct{}, len(s.names))
+	for k := range s.names {
+		cp[k] = struct{}{}
+	}
+	return cp
+}
+
 // StagedOwnerBegun reports whether name, a staged mock, is owned by a test
 // that has begun in the current staging (integrations.BegunOwnerReader): a
 // call made after its test began, where that test's view no longer shows it,
@@ -4262,6 +4278,19 @@ func (m *MockManager) findNotOwned(kind models.Kind, call integrations.CallRound
 	unfTree := m.unfiltered
 	trees := []*TreeDb{m.filtered, unfTree, m.startup}
 	m.treesMu.RUnlock()
+	// Snapshot consumed and named sets once per findNotOwned call so large
+	// unfiltered walks do not acquire consumedMu / named.mu on every mock.
+	// Both sets grow monotonically within a staging epoch; any mock accepted
+	// by match(mk) is re-checked live right before claimIn.
+	consumedSnap := m.consumedSnapshot()
+	namedSnap := m.exact.named.snapshot(epoch)
+	inSnap := func(set map[string]struct{}, name string) bool {
+		if len(set) == 0 {
+			return false
+		}
+		_, ok := set[name]
+		return ok
+	}
 	found, restaged := "", false
 	seen := map[string]bool{}
 	try := func(mk *models.Mock) bool {
@@ -4278,7 +4307,10 @@ func (m *MockManager) findNotOwned(kind models.Kind, call integrations.CallRound
 		if _, own := v.index[mk.Name]; own || call.Held(mk.Name) {
 			return false
 		}
-		if v.shows(mk) || m.consumedInSet(mk.Name) || m.exact.named.has(epoch, mk.Name) || !match(mk) {
+		if v.shows(mk) || inSnap(consumedSnap, mk.Name) || inSnap(namedSnap, mk.Name) || !match(mk) {
+			return false
+		}
+		if m.consumedInSet(mk.Name) || m.exact.named.has(epoch, mk.Name) {
 			return false
 		}
 		if f := m.exact.onNaming; f != nil {
@@ -4312,7 +4344,7 @@ func (m *MockManager) findNotOwned(kind models.Kind, call integrations.CallRound
 		}
 		if t == unfTree && unfWin != nil {
 			_ = unfWin.walkMergedUnfiltered(m, t, kind, narrowKeys, func(name string) bool {
-				if seen[name] || m.consumedInSet(name) || m.exact.named.has(epoch, name) || call.Held(name) {
+				if seen[name] || inSnap(consumedSnap, name) || inSnap(namedSnap, name) || call.Held(name) {
 					return true
 				}
 				_, own := v.index[name]
@@ -4344,7 +4376,7 @@ func (m *MockManager) findNotOwned(kind models.Kind, call integrations.CallRound
 		// once the checks by name have passed it, and none after the first
 		// that is the call.
 		m.rangeRecorded(kind, keys, func(name string, load func() (*models.Mock, error)) bool {
-			if seen[name] || m.consumedInSet(name) || m.exact.named.has(epoch, name) || call.Held(name) {
+			if seen[name] || inSnap(consumedSnap, name) || inSnap(namedSnap, name) || call.Held(name) {
 				return true
 			}
 			if _, own := v.index[name]; own {
@@ -4466,6 +4498,21 @@ func (m *MockManager) consumedInSet(name string) bool {
 	defer m.consumedMu.Unlock()
 	_, ok := m.consumedPersistent[name]
 	return ok
+}
+
+// consumedSnapshot returns a read-only copy of the names currently in
+// consumedPersistent, or nil when empty.
+func (m *MockManager) consumedSnapshot() map[string]struct{} {
+	m.consumedMu.Lock()
+	defer m.consumedMu.Unlock()
+	if len(m.consumedPersistent) == 0 {
+		return nil
+	}
+	cp := make(map[string]struct{}, len(m.consumedPersistent))
+	for k := range m.consumedPersistent {
+		cp[k] = struct{}{}
+	}
+	return cp
 }
 
 // recordedBeforeSource is where RangeRecordedBefore reads the staged set's

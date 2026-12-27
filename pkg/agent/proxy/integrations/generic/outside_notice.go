@@ -73,8 +73,12 @@ func (s *genericOutsideSnapshot) ensureRootOwned(mockDb integrations.MockMemDb) 
 	}
 	s.rootOwnedOnce.Do(func() {
 		var owned map[*models.Mock]struct{}
+		var handshakeBySig map[genericReqPayloadSig]bool
+		if len(s.pool) >= 16 {
+			handshakeBySig = make(map[genericReqPayloadSig]bool, 16)
+		}
 		for _, m := range s.pool {
-			if m != nil && outsideMockOwnedByTest(mockDb, m) {
+			if m != nil && outsideMockOwnedByTestWithHandshakeCache(mockDb, m, handshakeBySig) {
 				if owned == nil {
 					owned = make(map[*models.Mock]struct{})
 				}
