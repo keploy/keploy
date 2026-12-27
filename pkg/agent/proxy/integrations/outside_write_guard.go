@@ -3,6 +3,7 @@ package integrations
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"io"
 	"reflect"
@@ -477,7 +478,14 @@ type OutsidePauseDecision[T any] struct {
 	Reason         OutsidePauseRefuseReason
 	TickedOff      string
 	AnswersHasData bool
-	CurrentPause   int
+	// SingleAnswerReceiptOnly is populated when decideInternal falls back
+	// because only one recording of the shape was observed (effectiveTotal < 2).
+	// It is true only when that sole recorded answer is proven to be a
+	// status-only server receipt with no application data; false when it
+	// carries data or cannot be classified as receipt-only (fail safe).
+	// Callers that ignore this field keep identical behavior.
+	SingleAnswerReceiptOnly bool
+	CurrentPause            int
 }
 
 // OutsideChangedCallRequest configures DecideOutsideChangedCall and
@@ -1627,8 +1635,9 @@ func (c *OutsidePauseCollector[T]) decideInternal() (OutsidePauseDecision[T], bo
 	}
 	if effectiveTotal < 2 {
 		return OutsidePauseDecision[T]{
-			Action:       OutsidePauseFallbackReleased,
-			CurrentPause: c.curPause,
+			Action:                  OutsidePauseFallbackReleased,
+			SingleAnswerReceiptOnly: c.singleAnswerIsReceiptOnly(),
+			CurrentPause:            c.curPause,
 		}, false
 	}
 
@@ -3817,4 +3826,535 @@ func marshalRemainingMockAnswer(m *models.Mock) ([]byte, error) {
 		w.DNS = m.Spec.DNSResp
 	}
 	return json.Marshal(w)
+}
+
+func (c *OutsidePauseCollector[T]) singleAnswerIsReceiptOnly() bool {
+	if !c.hasFirstAns || c.firstMock == nil || c.totalCount != 1 {
+		return false
+	}
+	kind := c.resolveAnswerKind(c.firstMock, c.firstMock)
+	if c.req.AnswerFields != nil {
+		if !c.hasFirstFields {
+			c.hasFirstFields = true
+			c.firstAnsFields = c.req.AnswerFields(c.firstCand)
+		}
+		return isSingleAnswerFieldsReceiptOnly(kind, c.firstAnsFields)
+	}
+	if c.req.AnswerBytes != nil {
+		if !c.hasFirstBytes {
+			c.hasFirstBytes = true
+			c.firstAnsByte = c.req.AnswerBytes(c.firstCand)
+		}
+		return IsSingleAnswerBytesReceiptOnly(kind, c.firstAnsByte)
+	}
+	return isSingleMockAnswerReceiptOnly(kind, c.firstMock)
+}
+
+func isZeroNumeric(v any) bool {
+	switch tv := v.(type) {
+	case nil:
+		return true
+	case int:
+		return tv == 0
+	case int8:
+		return tv == 0
+	case int16:
+		return tv == 0
+	case int32:
+		return tv == 0
+	case int64:
+		return tv == 0
+	case uint:
+		return tv == 0
+	case uint8:
+		return tv == 0
+	case uint16:
+		return tv == 0
+	case uint32:
+		return tv == 0
+	case uint64:
+		return tv == 0
+	case float32:
+		return tv == 0
+	case float64:
+		return tv == 0
+	case json.Number:
+		if n, err := tv.Int64(); err == nil {
+			return n == 0
+		}
+		if f, err := tv.Float64(); err == nil {
+			return f == 0
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func isEmptyValue(v any) bool {
+	switch tv := v.(type) {
+	case nil:
+		return true
+	case string:
+		return tv == ""
+	case []byte:
+		return len(tv) == 0
+	case []any:
+		return len(tv) == 0
+	case map[string]any:
+		return len(tv) == 0
+	default:
+		rv := reflect.ValueOf(v)
+		switch rv.Kind() {
+		case reflect.Slice, reflect.Map, reflect.Array:
+			return rv.Len() == 0
+		}
+		return false
+	}
+}
+
+func valueAsBytes(v any) ([]byte, bool) {
+	switch tv := v.(type) {
+	case nil:
+		return nil, true
+	case []byte:
+		return tv, true
+	case string:
+		return []byte(tv), true
+	default:
+		return nil, false
+	}
+}
+
+func isMemcachedTextStatusReceipt(b []byte) bool {
+	if len(b) == 0 {
+		return true
+	}
+	if bytes.IndexByte(b, '\n') >= 0 {
+		trimmed := bytes.TrimRight(b, "\r\n")
+		if bytes.ContainsAny(trimmed, "\r\n") {
+			return false
+		}
+		b = trimmed
+	}
+	s := strings.TrimSpace(string(b))
+	switch s {
+	case "STORED", "DELETED", "TOUCHED", "OK", "END", "HD":
+		return true
+	}
+	return false
+}
+
+func isSingleAnswerFieldsReceiptOnly(kind OutsideAnswerKind, fields map[string]any) bool {
+	if fields == nil {
+		return false
+	}
+	if len(fields) == 0 {
+		return true
+	}
+	nk := normalizeOutsideAnswerKind(kind)
+	switch nk {
+	case OutsideAnswerKindCouchbase, OutsideAnswerKindMemcached:
+		for k, v := range fields {
+			lk := strings.ToLower(strings.TrimSpace(k))
+			switch lk {
+			case "magic", "opcode", "datatype":
+				continue
+			case "status":
+				if !isZeroNumeric(v) {
+					return false
+				}
+			case "key", "extras":
+				if !isEmptyValue(v) {
+					return false
+				}
+			case "body":
+				b, ok := valueAsBytes(v)
+				if !ok {
+					return false
+				}
+				if len(b) > 0 {
+					if nk != OutsideAnswerKindMemcached || !isMemcachedTextStatusReceipt(b) {
+						return false
+					}
+				}
+			case "raw", "tail", "framing_extras":
+				if !isEmptyValue(v) {
+					return false
+				}
+			default:
+				if IsOutsideServerReceiptField(nk, lk) {
+					continue
+				}
+				if !isEmptyValue(v) {
+					return false
+				}
+			}
+		}
+		return true
+	case OutsideAnswerKindKafka:
+		if nr, ok := fields["no_response"].(bool); ok && nr && len(fields) == 1 {
+			return true
+		}
+		sawSignal := false
+		if !kafkaSingleValueReceiptOnly(fields, &sawSignal) {
+			return false
+		}
+		return sawSignal
+	case OutsideAnswerKindPulsar:
+		if nr, ok := fields["no_response"].(bool); ok && nr && len(fields) == 1 {
+			return true
+		}
+		if _, hasPayload := fields["payload"]; hasPayload {
+			return false
+		}
+		if cmdTypeRaw, hasCmd := fields["command_type"]; hasCmd {
+			cmdType, ok := cmdTypeRaw.(string)
+			if !ok {
+				return false
+			}
+			switch cmdType {
+			case "SEND_RECEIPT", "SUCCESS", "PONG", "ACK_RESPONSE":
+			default:
+				return false
+			}
+			if cmdVal, okC := fields["command"]; okC && cmdVal != nil {
+				if !pulsarSingleCommandReceiptOnly(cmdVal) {
+					return false
+				}
+			}
+			return true
+		}
+		sawReceipt := false
+		for k, v := range fields {
+			lk := strings.ToLower(strings.TrimSpace(k))
+			if IsOutsideServerReceiptField(OutsideAnswerKindPulsar, lk) {
+				sawReceipt = true
+				continue
+			}
+			if lk == "error" || lk == "error_code" || lk == "status" {
+				if !isZeroNumeric(v) && !isEmptyValue(v) {
+					return false
+				}
+				continue
+			}
+			if !isEmptyValue(v) {
+				return false
+			}
+		}
+		return sawReceipt
+	default:
+		sawSignal := false
+		for k, v := range fields {
+			lk := strings.ToLower(strings.TrimSpace(k))
+			if IsOutsideServerReceiptField(nk, lk) {
+				sawSignal = true
+				continue
+			}
+			switch lk {
+			case "err", "error", "error_code", "result_code", "status":
+				if !isZeroNumeric(v) && !isEmptyValue(v) {
+					return false
+				}
+				sawSignal = true
+			case "stat":
+				m, ok := v.(map[string]any)
+				if !ok {
+					return false
+				}
+				for sk, sv := range m {
+					if IsOutsideServerReceiptField(nk, sk) {
+						sawSignal = true
+						continue
+					}
+					if !isEmptyValue(sv) {
+						return false
+					}
+				}
+			default:
+				if !isEmptyValue(v) {
+					return false
+				}
+			}
+		}
+		return sawSignal
+	}
+}
+
+func kafkaSingleValueReceiptOnly(v any, sawSignal *bool) bool {
+	switch tv := v.(type) {
+	case map[string]any:
+		for k, val := range tv {
+			lk := strings.ToLower(strings.TrimSpace(k))
+			switch lk {
+			case "no_response":
+				if b, ok := val.(bool); ok && b {
+					*sawSignal = true
+					continue
+				}
+				return false
+			case "error_code", "errorcode":
+				if !isZeroNumeric(val) {
+					return false
+				}
+				*sawSignal = true
+			case "error_message", "errormessage":
+				if !isEmptyValue(val) {
+					return false
+				}
+			case "record_errors", "recorderrors":
+				if !isEmptyValue(val) {
+					return false
+				}
+			case "response", "responses", "topics", "partitions":
+				if !kafkaSingleValueReceiptOnly(val, sawSignal) {
+					return false
+				}
+			case "name", "topic", "index", "partition", "partition_index", "partitionindex":
+				continue
+			default:
+				if IsOutsideServerReceiptField(OutsideAnswerKindKafka, lk) {
+					*sawSignal = true
+					continue
+				}
+				if !isEmptyValue(val) {
+					return false
+				}
+			}
+		}
+		return true
+	case []any:
+		for _, elem := range tv {
+			if !kafkaSingleValueReceiptOnly(elem, sawSignal) {
+				return false
+			}
+		}
+		return true
+	default:
+		return isEmptyValue(v)
+	}
+}
+
+func pulsarSingleCommandReceiptOnly(v any) bool {
+	switch tv := v.(type) {
+	case map[string]any:
+		for k, val := range tv {
+			lk := strings.ToLower(strings.TrimSpace(k))
+			switch lk {
+			case "error", "error_code", "message":
+				if !isZeroNumeric(val) && !isEmptyValue(val) {
+					return false
+				}
+			case "producer_id", "producerid", "consumer_id", "consumerid",
+				"highest_sequence_id", "highestsequenceid", "partition", "batch_index", "batchindex",
+				"txnid_least_bits", "txnid_most_bits":
+				continue
+			case "message_id", "messageid":
+				if m, ok := val.(map[string]any); ok {
+					if !pulsarSingleCommandReceiptOnly(m) {
+						return false
+					}
+				}
+			default:
+				if IsOutsideServerReceiptField(OutsideAnswerKindPulsar, lk) {
+					continue
+				}
+				if !isEmptyValue(val) {
+					return false
+				}
+			}
+		}
+		return true
+	default:
+		return isEmptyValue(v)
+	}
+}
+
+// IsSingleAnswerBytesReceiptOnly reports whether canonical single-recording
+// answer bytes represent a pure status-only server receipt (no application
+// data). Unknown formats fail safe and return false.
+func IsSingleAnswerBytesReceiptOnly(kind OutsideAnswerKind, ans []byte) bool {
+	if len(ans) == 0 {
+		return true
+	}
+	if len(ans) >= 8 && ans[0] == 0x04 {
+		return tdsAnswerIsReceiptOnly(ans)
+	}
+	// MQTT PUBACK / PUBREC / PUBREL / PUBCOMP (4-byte or properties ack).
+	if len(ans) >= 4 && int(ans[1]) == len(ans)-2 && ans[1] >= 2 {
+		switch ans[0] {
+		case 0x40, 0x50, 0x62, 0x70:
+			return true
+		}
+	}
+	// AMQP 0-9-1 Basic.Ack / Tx.Commit-Ok / Confirm.Select-Ok frames.
+	if amqpFramesAreReceiptOnly(ans) {
+		return true
+	}
+	// CQL v3..v5 RESULT:VOID (opcode 0x08, body length 4, kind 1).
+	if len(ans) == 13 && ans[0] >= 0x83 && ans[0] <= 0x85 && ans[4] == 0x08 &&
+		binary.BigEndian.Uint32(ans[5:9]) == 4 && binary.BigEndian.Uint32(ans[9:13]) == 1 {
+		return true
+	}
+	// Bolt PackStream SUCCESS {} with empty metadata map.
+	if len(ans) == 7 && ans[0] == 0x00 && ans[1] == 0x03 && ans[2] == 0xb1 &&
+		ans[3] == 0x70 && ans[4] == 0xa0 && ans[5] == 0x00 && ans[6] == 0x00 {
+		return true
+	}
+	// STOMP RECEIPT frame with empty body.
+	if bytes.HasPrefix(ans, []byte("RECEIPT\n")) || bytes.HasPrefix(ans, []byte("RECEIPT\r\n")) {
+		if idx := bytes.Index(ans, []byte("\n\n")); idx >= 0 {
+			rest := bytes.TrimRight(ans[idx+2:], "\x00\r\n")
+			return len(rest) == 0
+		}
+		if idx := bytes.Index(ans, []byte("\r\n\r\n")); idx >= 0 {
+			rest := bytes.TrimRight(ans[idx+4:], "\x00\r\n")
+			return len(rest) == 0
+		}
+	}
+	// Single-line plain ASCII/UTF-8 status-only acks (never carrying a value
+	// or echoed request identifier).
+	if utf8.Valid(ans) && len(ans) <= 64 {
+		trimmed := bytes.TrimRight(ans, "\r\n")
+		if !bytes.ContainsAny(trimmed, "\r\n") {
+			switch strings.ToLower(strings.TrimSpace(string(trimmed))) {
+			case "ok", "+ok", "stored", "deleted", "touched", "queued", "+queued",
+				"accepted", "ack", "pong", "+pong", "end", "committed":
+				return true
+			}
+		}
+	}
+	_ = kind
+	return false
+}
+
+func amqpFramesAreReceiptOnly(b []byte) bool {
+	if len(b) < 8 || (b[0] != 1 && b[0] != 8) {
+		return false
+	}
+	off := 0
+	sawReceipt := false
+	for off < len(b) {
+		if off+8 > len(b) {
+			return false
+		}
+		ft := b[off]
+		sz := int(binary.BigEndian.Uint32(b[off+3 : off+7]))
+		if sz < 0 || off+7+sz+1 > len(b) || b[off+7+sz] != 0xce {
+			return false
+		}
+		if ft == 8 && sz == 0 {
+			off += 7 + sz + 1
+			continue
+		}
+		if ft != 1 || sz < 4 {
+			return false
+		}
+		classID := binary.BigEndian.Uint16(b[off+7 : off+9])
+		methodID := binary.BigEndian.Uint16(b[off+9 : off+11])
+		switch {
+		case classID == 60 && methodID == 80: // Basic.Ack
+			sawReceipt = true
+		case classID == 85 && methodID == 11: // Confirm.Select-Ok
+			sawReceipt = true
+		case classID == 90 && (methodID == 11 || methodID == 21): // Tx.Select-Ok / Commit-Ok
+			sawReceipt = true
+		default:
+			return false
+		}
+		off += 7 + sz + 1
+	}
+	return off == len(b) && sawReceipt
+}
+
+func tdsAnswerIsReceiptOnly(ans []byte) bool {
+	if len(ans) < 8 || ans[0] != 0x04 {
+		return false
+	}
+	var payload []byte
+	off := 0
+	for off < len(ans) {
+		if off+8 > len(ans) || ans[off] != 0x04 {
+			return false
+		}
+		pktLen := int(binary.BigEndian.Uint16(ans[off+2 : off+4]))
+		if pktLen < 8 || off+pktLen > len(ans) {
+			return false
+		}
+		payload = append(payload, ans[off+8:off+pktLen]...)
+		off += pktLen
+	}
+	if off != len(ans) || len(payload) == 0 {
+		return false
+	}
+	pos := 0
+	sawDone := false
+	for pos < len(payload) {
+		tok := payload[pos]
+		switch tok {
+		case 0xe3, 0xab, 0xad, 0xe5, 0xed: // ENVCHANGE, INFO, LOGINACK, EED, SSPI
+			if pos+3 > len(payload) {
+				return false
+			}
+			tlen := int(binary.LittleEndian.Uint16(payload[pos+1 : pos+3]))
+			if pos+3+tlen > len(payload) {
+				return false
+			}
+			pos += 3 + tlen
+		case 0x79: // RETURNSTATUS (4-byte int32)
+			if pos+5 > len(payload) {
+				return false
+			}
+			pos += 5
+		case 0x81: // COLMETADATA
+			if pos+3 > len(payload) {
+				return false
+			}
+			colCnt := binary.LittleEndian.Uint16(payload[pos+1 : pos+3])
+			if colCnt != 0xffff {
+				return false
+			}
+			pos += 3
+		case 0xfd, 0xfe, 0xff: // DONE, DONEPROC, DONEINPROC
+			if pos+3 > len(payload) {
+				return false
+			}
+			status := binary.LittleEndian.Uint16(payload[pos+1 : pos+3])
+			if status&0x0002 != 0 { // DONE_ERROR
+				return false
+			}
+			if pos+13 <= len(payload) {
+				pos += 13
+			} else if pos+9 == len(payload) {
+				pos += 9
+			} else {
+				return false
+			}
+			sawDone = true
+		default:
+			// ROW (0xD1), NBCROW (0xD2), RETURNVALUE (0xAC), ERROR (0xAA),
+			// or any unknown token fails safe as carrying data.
+			return false
+		}
+	}
+	return pos == len(payload) && sawDone
+}
+
+func isSingleMockAnswerReceiptOnly(kind OutsideAnswerKind, m *models.Mock) bool {
+	if m == nil {
+		return false
+	}
+	if len(m.Spec.GenericResponses) > 0 {
+		var raw bytes.Buffer
+		for _, p := range m.Spec.GenericResponses {
+			for _, msg := range p.Message {
+				if msg.Data == "" {
+					continue
+				}
+				raw.Write(decodePayloadBytes(msg))
+			}
+		}
+		return IsSingleAnswerBytesReceiptOnly(kind, raw.Bytes())
+	}
+	return false
 }

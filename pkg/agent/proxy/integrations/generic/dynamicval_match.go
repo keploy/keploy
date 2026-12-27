@@ -1486,6 +1486,7 @@ type genericDynamicEchoState struct {
 	claimedOutsideWrites          map[any]struct{}
 	servedNonFittingOutsideWrites map[any]struct{}
 	outsideWriteNoticed           map[string]struct{}
+	receiptOnlyShapes             map[genericReceiptOnlyShapeKey]bool
 	secondLookSeq                 uint64
 	secondLookAnswered            map[any]uint64
 	outsideDiskMisses             map[[32]byte]struct{}
@@ -2080,6 +2081,7 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 		s.setPagedBgNoticed = false
 		s.wholeConsumedOwn = nil
 		s.claimedOutsideWrites = nil
+		s.receiptOnlyShapes = nil
 		s.servedNonFittingOutsideWrites = nil
 		s.outsideWriteNoticed = nil
 		if !hasGen || curGen != s.epoch {
@@ -2139,6 +2141,7 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 		s.setPagedBgNoticed = false
 		s.wholeConsumedOwn = nil
 		s.claimedOutsideWrites = nil
+		s.receiptOnlyShapes = nil
 		s.servedNonFittingOutsideWrites = nil
 		s.outsideWriteNoticed = nil
 		s.secondLookSeq = 0
@@ -2243,6 +2246,7 @@ func getGenericDynamicEcho(db integrations.MockMemDb) (*genericDynamicEchoState,
 		st.setPagedBgNoticed = false
 		st.wholeConsumedOwn = nil
 		st.claimedOutsideWrites = nil
+		st.receiptOnlyShapes = nil
 		st.servedNonFittingOutsideWrites = nil
 		st.outsideWriteNoticed = nil
 		st.secondLookSeq = 0

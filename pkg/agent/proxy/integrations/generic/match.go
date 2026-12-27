@@ -3052,7 +3052,7 @@ func genericOutsideWriteShape(reqBuff [][]byte) string {
 			case "insert", "update", "delete", "replace", "create", "alter", "drop",
 				"truncate", "merge", "upsert", "pub", "hpub", "publish", "send",
 				"put", "post", "patch", "set", "del", "exec", "eval", "call",
-				"begin", "commit", "rollback":
+				"write", "begin", "commit", "rollback":
 				return "text:" + strings.ToLower(fields[0])
 			}
 		}
@@ -3183,7 +3183,7 @@ func isGenericOutsideWriteRequest(mockDb integrations.MockMemDb, reqBuff [][]byt
 			"set", "mset", "setex", "psetex", "setnx", "expire", "pexpire",
 			"add", "append", "prepend", "cas", "incr", "decr", "incrby", "decrby",
 			"touch", "flush_all", "flushdb", "flushall", "rename", "unlink",
-			"put", "post", "patch", "publish", "send", "del", "remove",
+			"put", "post", "patch", "publish", "send", "del", "remove", "write",
 			"lpush", "rpush", "lpop", "rpop", "hset", "hmset", "hdel",
 			"sadd", "srem", "zadd", "zrem", "xadd":
 			return true

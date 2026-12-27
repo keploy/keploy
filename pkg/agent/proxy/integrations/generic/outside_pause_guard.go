@@ -180,6 +180,60 @@ func isTDSPrepareOrPrepExecMock(m *models.Mock) bool {
 //     PUBCOMP 0x70): bytes 2..3 (Packet Identifier).
 //   - AMQP 0-9-1 frames (ending with 0xCE): bytes 1..2 (channel) and, on
 //     Basic.Ack (class 60, method 80), bytes 11..18 (delivery-tag).
+type genericReceiptOnlyShapeKey struct {
+	shapeKey string
+	n        int
+	first    *models.Mock
+	last     *models.Mock
+}
+
+func genericShapeIsReceiptOnly(echo *genericDynamicEchoState, echoEpoch uint64, shapeKey string, shapeCands []*models.Mock) bool {
+	if len(shapeCands) == 0 {
+		return false
+	}
+	var key genericReceiptOnlyShapeKey
+	useCache := echo != nil && shapeKey != ""
+	if useCache {
+		key = genericReceiptOnlyShapeKey{
+			shapeKey: shapeKey,
+			n:        len(shapeCands),
+			first:    shapeCands[0],
+			last:     shapeCands[len(shapeCands)-1],
+		}
+		echo.mu.Lock()
+		if echo.epoch == echoEpoch && echo.receiptOnlyShapes != nil {
+			if v, ok := echo.receiptOnlyShapes[key]; ok {
+				echo.mu.Unlock()
+				return v
+			}
+		}
+		echo.mu.Unlock()
+	}
+	firstBytes := genericCanonicalAnswerBytesForPause(shapeCands[0])
+	res := integrations.IsSingleAnswerBytesReceiptOnly(integrations.OutsideAnswerKindGeneric, firstBytes)
+	if res && len(shapeCands) > 1 {
+		for _, c := range shapeCands[1:] {
+			if !bytes.Equal(genericCanonicalAnswerBytesForPause(c), firstBytes) {
+				res = false
+				break
+			}
+		}
+	}
+	if useCache {
+		echo.mu.Lock()
+		if echo.epoch == echoEpoch {
+			if echo.receiptOnlyShapes == nil {
+				echo.receiptOnlyShapes = make(map[genericReceiptOnlyShapeKey]bool, 8)
+			}
+			if len(echo.receiptOnlyShapes) < 256 {
+				echo.receiptOnlyShapes[key] = res
+			}
+		}
+		echo.mu.Unlock()
+	}
+	return res
+}
+
 func genericCanonicalAnswerBytesForPause(m *models.Mock) []byte {
 	if m == nil || len(m.Spec.GenericResponses) == 0 {
 		return nil
@@ -224,18 +278,34 @@ func genericCanonicalAnswerBytesForPause(m *models.Mock) []byte {
 			off += pktLen
 		}
 		if validTDS && off == len(out) {
+			canon := make([]byte, 0, len(out))
 			for pos := 0; pos < len(out); {
 				pktLen := int(binary.BigEndian.Uint16(out[pos+2 : pos+4]))
-				out[pos+4] = 0
-				out[pos+5] = 0
-				out[pos+6] = 0
-				out[pos+7] = 0
+				pkt := out[pos : pos+pktLen]
+				// Strip leading TDS ResetConnection ack ENVCHANGE
+				// (0xE3 0x03 0x00 0x12 0x00 0x00) so pooled and fresh
+				// connection receipts canonicalize identically.
+				stripReset := pktLen >= 14 &&
+					pkt[8] == 0xe3 && pkt[9] == 0x03 && pkt[10] == 0x00 &&
+					pkt[11] == 0x12 && pkt[12] == 0x00 && pkt[13] == 0x00
+				start := len(canon)
+				if stripReset {
+					newLen := pktLen - 6
+					canon = append(canon, pkt[0], pkt[1], byte(newLen>>8), byte(newLen), 0, 0, 0, 0)
+					canon = append(canon, pkt[14:]...)
+				} else {
+					canon = append(canon, pkt...)
+					canon[start+4] = 0
+					canon[start+5] = 0
+					canon[start+6] = 0
+					canon[start+7] = 0
+				}
 				pos += pktLen
 			}
 			if isTDSPrepareOrPrepExecMock(m) {
-				zeroTDSPreparedHandleInResponse(out)
+				zeroTDSPreparedHandleInResponse(canon)
 			}
-			return out
+			return canon
 		}
 	}
 
@@ -1508,6 +1578,37 @@ func matchOutsideChangedWrite(
 				}
 			}
 		}
+		// Status-only receipt shapes (e.g. SQL Server INSERT without OUTPUT)
+		// are never refused while a test is open even when live values differ,
+		// provided the WHO and known-recorded-value guards still pass.
+		if inOpenTest && !dec.AnswersHasData && len(shapeCands) > 0 && genericShapeIsReceiptOnly(echo, echoEpoch, shapeKey, shapeCands) {
+			allowedReceipt := func(c *models.Mock) bool {
+				if c == nil || !genericReleasedWouldAnswer(c, reqBuff) {
+					return false
+				}
+				if recRaw, okR := mockRecordedRawBounded(c); okR {
+					if outsideRuleAViolatesChangedWHOGuard(recRaw, liveRaw, baseOpts) ||
+						outsideNonFitViolatesKnownRecordedValue(recRaw, liveRaw, baseOpts) {
+						return false
+					}
+				}
+				return true
+			}
+			for i := len(shapeCands) - 1; i >= 0; i-- {
+				c := shapeCands[i]
+				if fitAllowed(c) && !nonFitBlocked[c] && allowedReceipt(c) {
+					noteLimit(c)
+					return c, true, false, false, bindingsByMock[c], scopeKey, hasScope
+				}
+			}
+			for i := len(shapeCands) - 1; i >= 0; i-- {
+				c := shapeCands[i]
+				if allowedReceipt(c) {
+					noteLimit(c)
+					return c, true, false, false, bindingsByMock[c], scopeKey, hasScope
+				}
+			}
+		}
 		// Status-only shapes with zero dynamic fits between tests (e.g.
 		// business-field changes on receipt-only broker writes) delegate to
 		// Rule A so Guard 0 and non-consuming broker fallbacks stay intact.
@@ -1578,6 +1679,70 @@ func matchOutsideChangedWrite(
 		}
 		return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 	case integrations.OutsidePauseFallbackReleased:
+		// Single-recording shape whose sole recorded answer is NOT proven to
+		// be a status-only receipt (dec.SingleAnswerReceiptOnly == false):
+		// enforce single-use and pause rules just like multi-recording
+		// data-bearing shapes so a used data answer is never repeated and a
+		// non-fitting or wrong-pause call never falls through to Rule A.
+		if len(shapeCands) == 1 && !dec.AnswersHasData && !dec.SingleAnswerReceiptOnly {
+			single := shapeCands[0]
+			if single == nil {
+				return nil, false, true, false, nil, genericDynamicScopeKey{}, false
+			}
+			curPause, sched, hasSched := integrations.CurrentPauseIndex(root)
+			inAllowedPause := func(m *models.Mock) bool {
+				if !hasSched || sched == nil || dec.CurrentPause < 0 {
+					return true
+				}
+				pIdx, okP := integrations.RecordingPauseIndex(sched, m)
+				if okP && pIdx == curPause {
+					return true
+				}
+				if inOpenTest && okP && curPause < sched.Len() {
+					win := sched.Window(curPause)
+					at := models.PlaceOf(m)
+					if !win.Start.IsZero() && !win.End.IsZero() && !at.Before(win.Start) && !at.After(win.End) {
+						return true
+					}
+				}
+				return false
+			}
+			if isUsed(single) || !inAllowedPause(single) {
+				if limitHit {
+					return nil, false, false, false, nil, genericDynamicScopeKey{}, false
+				}
+				return nil, false, true, false, nil, genericDynamicScopeKey{}, false
+			}
+			if inOpenTest {
+				if !fitSet[single] || !fitAllowed(single) {
+					return nil, false, true, false, nil, genericDynamicScopeKey{}, false
+				}
+				for _, d := range diffs {
+					if !d.MarkedOrMasked && !d.ListOrderOnly &&
+						(d.Verdict != dynamicval.VerdictAppMinted || d.Kind != dynamicval.KindTimestamp) {
+						return nil, false, true, false, nil, genericDynamicScopeKey{}, false
+					}
+				}
+			} else if !fitSet[single] {
+				if nonFitBlocked[single] {
+					return nil, false, true, false, nil, genericDynamicScopeKey{}, false
+				}
+				if recRaw, okR := mockRecordedRawBounded(single); okR {
+					if outsideRuleAViolatesChangedWHOGuard(recRaw, liveRaw, baseOpts) ||
+						outsideNonFitViolatesKnownRecordedValue(recRaw, liveRaw, baseOpts) {
+						return nil, false, true, false, nil, genericDynamicScopeKey{}, false
+					}
+				}
+				if echo != nil {
+					echo.markOutsideWriteServedNonFitting(genericRefusedKey(single))
+				}
+			} else if !fitAllowed(single) {
+				return nil, false, true, false, nil, genericDynamicScopeKey{}, false
+			}
+			noteLimit(single)
+			sc, hasSC := scoredByMock[single]
+			return single, false, false, hasSC && exactRepeatSwitchAllowed(sc), bindingsByMock[single], scopeKey, hasScope
+		}
 		// When fitting recordings exist (used or unused), released selection
 		// looks ONLY at those fitting recordings so another worker's recording
 		// is never offered, claimed, or ticked off:
