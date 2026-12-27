@@ -583,72 +583,76 @@ func TestHTTPGiantRoute_OwnDynamicBodyBeatsSameBodyPoolMock(t *testing.T) {
 }
 
 func TestHTTPGiantOutsidePool_MaskedBodyCursorAdvancesPendingToReady(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	httpparser.SetURLRedaction(func(_ httpparser.URLRedactionSite, _ string) (string, bool) {
 		return "", false
 	})
 	t.Cleanup(func() { httpparser.SetURLRedaction(nil) })
 
-	base := time.Date(2026, 12, 27, 5, 0, 0, 0, time.UTC)
-	disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = disk.Close() })
-	disk.SetIndexBudget(8 << 20)
-	disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+	for _, proven := range []string{"", "1"} {
+		t.Run("proven="+proven, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, proven)
+			base := time.Date(2026, 12, 27, 5, 0, 0, 0, time.UTC)
+			disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = disk.Close() })
+			disk.SetIndexBudget(8 << 20)
+			disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
 
-	const totalN = 4500
-	poolNames := make([]string, 0, totalN+2)
-	for i := 0; i < totalN; i++ {
-		nm := fmt.Sprintf("giant-api-%05d", i)
-		mk := makeHTTPWindowMock(nm, "POST", "http://api.internal/api", fmt.Sprintf("other-%d", i), base.Add(time.Duration(i+1)*time.Millisecond))
-		mk.Spec.HTTPReq.Header = map[string]string{"Host": "api.internal", "Content-Type": "application/json"}
-		mk.Spec.HTTPReq.Body = fmt.Sprintf(`{"api_key":"MASKED_OTHER_%d","op":"item-%d"}`, i, i)
-		mk.TestModeInfo.Lifetime = models.LifetimeSession
-		mk.TestModeInfo.LifetimeDerived = true
-		mk.TestModeInfo.Consume = models.ConsumeCursorSaturate
-		if err := disk.Add(mk); err != nil {
-			t.Fatal(err)
-		}
-		poolNames = append(poolNames, nm)
-	}
-	for j, resp := range []string{"pending", "ready"} {
-		nm := fmt.Sprintf("masked-status-%d", j+1)
-		mk := makeHTTPWindowMock(nm, "POST", "http://api.internal/api", resp, base.Add(time.Duration(totalN+10+j)*time.Millisecond))
-		mk.Spec.HTTPReq.Header = map[string]string{"Host": "api.internal", "Content-Type": "application/json"}
-		mk.Spec.HTTPReq.Body = `{"api_key":"MASKED_SECRET_KEY","op":"status"}`
-		mk.Noise = []string{"^MASKED_SECRET_KEY$"}
-		mk.TestModeInfo.Lifetime = models.LifetimeSession
-		mk.TestModeInfo.LifetimeDerived = true
-		mk.TestModeInfo.Consume = models.ConsumeCursorSaturate
-		if err := disk.Add(mk); err != nil {
-			t.Fatal(err)
-		}
-		poolNames = append(poolNames, nm)
-	}
-	if err := disk.Flush(); err != nil {
-		t.Fatal(err)
-	}
-	disk.Finalize()
+			const totalN = 4500
+			poolNames := make([]string, 0, totalN+2)
+			for i := 0; i < totalN; i++ {
+				nm := fmt.Sprintf("giant-api-%05d", i)
+				mk := makeHTTPWindowMock(nm, "POST", "http://api.internal/api", fmt.Sprintf("other-%d", i), base.Add(time.Duration(i+1)*time.Millisecond))
+				mk.Spec.HTTPReq.Header = map[string]string{"Host": "api.internal", "Content-Type": "application/json"}
+				mk.Spec.HTTPReq.Body = fmt.Sprintf(`{"api_key":"MASKED_OTHER_%d","op":"item-%d"}`, i, i)
+				mk.TestModeInfo.Lifetime = models.LifetimeSession
+				mk.TestModeInfo.LifetimeDerived = true
+				mk.TestModeInfo.Consume = models.ConsumeCursorSaturate
+				if err := disk.Add(mk); err != nil {
+					t.Fatal(err)
+				}
+				poolNames = append(poolNames, nm)
+			}
+			for j, resp := range []string{"pending", "ready"} {
+				nm := fmt.Sprintf("masked-status-%d", j+1)
+				mk := makeHTTPWindowMock(nm, "POST", "http://api.internal/api", resp, base.Add(time.Duration(totalN+10+j)*time.Millisecond))
+				mk.Spec.HTTPReq.Header = map[string]string{"Host": "api.internal", "Content-Type": "application/json"}
+				mk.Spec.HTTPReq.Body = `{"api_key":"MASKED_SECRET_KEY","op":"status"}`
+				mk.Noise = []string{"^MASKED_SECRET_KEY$"}
+				mk.TestModeInfo.Lifetime = models.LifetimeSession
+				mk.TestModeInfo.LifetimeDerived = true
+				mk.TestModeInfo.Consume = models.ConsumeCursorSaturate
+				if err := disk.Add(mk); err != nil {
+					t.Fatal(err)
+				}
+				poolNames = append(poolNames, nm)
+			}
+			if err := disk.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			disk.Finalize()
 
-	pw, err := proxy.NewExactPoolWindow(disk, 16<<20, poolNames, false, time.Time{}, zap.NewNop())
-	if err != nil {
-		t.Fatal(err)
-	}
-	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
-	t.Cleanup(mm.Close)
-	mm.SetExactPoolWindow(pw)
-	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
-	mm.ServeExactPool(models.PoolKeyNone, poolNames)
+			pw, err := proxy.NewExactPoolWindow(disk, 16<<20, poolNames, false, time.Time{}, zap.NewNop())
+			if err != nil {
+				t.Fatal(err)
+			}
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.SetExactPoolWindow(pw)
+			mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
+			mm.ServeExactPool(models.PoolKeyNone, poolNames)
 
-	hdrs := http.Header{"Host": {"api.internal"}, "Content-Type": {"application/json"}}
-	liveBody := []byte(`{"api_key":"real-secret-value","op":"status"}`)
-	want := []string{"pending", "ready", "ready"}
-	for idx, wantResp := range want {
-		ok, got, _, _, mErr := httpparser.MatchForWindowTest(context.Background(), "POST", "http://api.internal/api", hdrs, liveBody, mm, mm, nil, true, true)
-		if mErr != nil || !ok || got == nil || bodyOf(got) != wantResp {
-			t.Fatalf("call %d: ok=%v got=%v body=%q err=%v, want %q", idx+1, ok, got, bodyOf(got), mErr, wantResp)
-		}
+			hdrs := http.Header{"Host": {"api.internal"}, "Content-Type": {"application/json"}}
+			liveBody := []byte(`{"api_key":"real-secret-value","op":"status"}`)
+			want := []string{"pending", "ready", "ready"}
+			for idx, wantResp := range want {
+				ok, got, _, _, mErr := httpparser.MatchForWindowTest(context.Background(), "POST", "http://api.internal/api", hdrs, liveBody, mm, mm, nil, true, true)
+				if mErr != nil || !ok || got == nil || bodyOf(got) != wantResp {
+					t.Fatalf("call %d: ok=%v got=%v body=%q err=%v, want %q", idx+1, ok, got, bodyOf(got), mErr, wantResp)
+				}
+			}
+		})
 	}
 }
