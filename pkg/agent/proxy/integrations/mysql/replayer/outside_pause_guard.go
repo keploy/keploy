@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
@@ -240,6 +241,7 @@ type mysqlOutsidePauseCand struct {
 	slotRowKeyDif  []bool
 	slotMode       uint8
 	fits           bool
+	rowKeyMismatch bool
 }
 
 // rawMySQLParamOwnerText returns a lossless string representation of a
@@ -405,6 +407,69 @@ func isMySQLPlainOKStatusInfo(info string) bool {
 // claimed or spent in either outside ledger, replay served map, or store
 // outside-used ledger (matching claimMySQLOutsideChangedMock so retry loops
 // never spin on store-spent mocks).
+type mysqlOpenTestStartWriteSlot struct{}
+
+type mysqlOpenTestStartWriteState struct {
+	mu      sync.Mutex
+	testKey mysqlMaskedTestKey
+	claimed map[string]struct{}
+	armed   bool
+}
+
+// tryClaimMySQLStartWriteInOpenTest tracks per-open-test claims for
+// app-start (pause 0) write recordings brought back fresh at each test.
+// Used-at-start or used-in-an-earlier-test never counts against a start
+// recording in a later test, while within a single open test each start
+// recording answers at most once.
+func tryClaimMySQLStartWriteInOpenTest(mockDb integrations.MockMemDb, mockName string) bool {
+	if mockDb == nil || mockName == "" || isProbeMockDb(mockDb) {
+		return true
+	}
+	testKey, okKey := activeMaskedPairTestKey(mockDb)
+	if !okKey {
+		return false
+	}
+	root := unwrapMySQLRootMockDb(mockDb)
+	if root == nil {
+		return false
+	}
+	v, ok := integrations.Keep(root, mysqlOpenTestStartWriteSlot{}, func() any {
+		return &mysqlOpenTestStartWriteState{}
+	})
+	if !ok {
+		return false
+	}
+	st, ok := v.(*mysqlOpenTestStartWriteState)
+	if !ok || st == nil {
+		return false
+	}
+	st.mu.Lock()
+	if st.testKey != testKey {
+		st.testKey = testKey
+		st.claimed = make(map[string]struct{}, 4)
+	}
+	if _, already := st.claimed[mockName]; already {
+		st.mu.Unlock()
+		return false
+	}
+	st.claimed[mockName] = struct{}{}
+	shouldArm := !st.armed
+	if shouldArm {
+		st.armed = true
+	}
+	st.mu.Unlock()
+	if shouldArm {
+		integrations.WhenRestaged(root, mysqlOpenTestStartWriteSlot{}, func() {
+			st.mu.Lock()
+			st.testKey = mysqlMaskedTestKey{}
+			st.claimed = nil
+			st.armed = false
+			st.mu.Unlock()
+		})
+	}
+	return true
+}
+
 func isMySQLOutsideMockUnavailable(mockDb integrations.MockMemDb, mockName string) bool {
 	if mockName == "" {
 		return true
@@ -710,6 +775,16 @@ func decideMySQLOutsidePauseMock(
 	var nonFitCands []mysqlOutsidePauseCand
 	var noDataShapeCands []mysqlOutsidePauseCand
 	anyDataShapeCand := false
+	anyKnownValRejected := false
+	liveKnownFromOther := func(bOpts dynamicval.Options, lv string) bool {
+		if lv == "" {
+			return false
+		}
+		if liveKnownFromInbound(bOpts, lv) {
+			return true
+		}
+		return bOpts.IsKnownValue != nil && bOpts.IsKnownValue(lv)
+	}
 	trimmedLiveSQL := skipLeadingSQLSpaceAndComments(liveSQL)
 	isInsertSQL := hasLeadingKeywordFold(trimmedLiveSQL, "INSERT") || hasLeadingKeywordFold(trimmedLiveSQL, "REPLACE")
 
@@ -808,6 +883,7 @@ func decideMySQLOutsidePauseMock(
 		candOK := false
 		sameSQLShape := false
 		inboundRejected := false
+		rowKeyMismatch := false
 
 		switch reqType {
 		case comQuery:
@@ -894,8 +970,12 @@ func decideMySQLOutsidePauseMock(
 							}
 							if liveKnownFromInbound(bOpts, lv) {
 								inboundRejected = true
+								anyKnownValRejected = true
 								okSlots = false
 								break
+							}
+							if lv != "" && bOpts.IsKnownValue != nil && bOpts.IsKnownValue(lv) {
+								anyKnownValRejected = true
 							}
 							colName := ""
 							if k < len(fnames.litCols) {
@@ -913,6 +993,9 @@ func decideMySQLOutsidePauseMock(
 								return slotVariesFn(k)
 							})
 							if !ok {
+								if isWrite && role == mysqlSlotRoleRowKey && !isInsertSQL {
+									rowKeyMismatch = true
+								}
 								okSlots = false
 								break
 							}
@@ -966,8 +1049,12 @@ func decideMySQLOutsidePauseMock(
 							}
 							if lv != "" && mysqlLiveValueKnownFromInbound(mockDb, cOpts, lv) {
 								inboundRejected = true
+								anyKnownValRejected = true
 								okSlots = false
 								break
+							}
+							if lv != "" && bOpts.IsKnownValue != nil && bOpts.IsKnownValue(lv) {
+								anyKnownValRejected = true
 							}
 							colName := ""
 							if k < len(lc.litCols) {
@@ -1092,8 +1179,12 @@ func decideMySQLOutsidePauseMock(
 				}
 				if !looksLikeMySQLRawBinary16(ls) && liveKnownFromInbound(bOpts, ls) {
 					inboundRejected = true
+					anyKnownValRejected = true
 					okSlots = false
 					break
+				}
+				if !looksLikeMySQLRawBinary16(ls) && liveKnownFromOther(bOpts, ls) {
+					anyKnownValRejected = true
 				}
 				colName := ""
 				if k < len(fnames.paramCols) {
@@ -1111,6 +1202,9 @@ func decideMySQLOutsidePauseMock(
 					return slotVariesFn(k)
 				})
 				if !ok {
+					if isWrite && role == mysqlSlotRoleRowKey && !isInsertSQL {
+						rowKeyMismatch = true
+					}
 					okSlots = false
 					break
 				}
@@ -1150,7 +1244,17 @@ func decideMySQLOutsidePauseMock(
 
 		if !candOK {
 			if sameSQLShape {
-				nonFitCands = append(nonFitCands, mysqlOutsidePauseCand{mock: m, fits: false})
+				nonFitCands = append(nonFitCands, mysqlOutsidePauseCand{
+					mock:           m,
+					pin:            cOpts.ClockZonePin,
+					authRank:       mysqlOwnAuthRankWithMulti(mockDb, m, decodeCtx, true, true),
+					slotVals:       candSlotVals,
+					slotValid:      candSlotValid,
+					slotExempt:     candSlotExempt,
+					slotMode:       candSlotMode,
+					fits:           false,
+					rowKeyMismatch: rowKeyMismatch,
+				})
 			}
 			continue
 		}
@@ -1374,6 +1478,190 @@ func decideMySQLOutsidePauseMock(
 			dec := integrations.DecideInOpenTestOutsideChangedCall(mockDb, pauseReq, nonFitCands)
 			if dec.Action == integrations.OutsidePauseRefuse {
 				return nil, refusedOutcome
+			}
+		}
+		if !inOpenTest && isWrite && len(nonFitCands) > 0 && (gate == nil || gate.engine == nil || !gate.engine.StrictEnabled()) {
+			if anyKnownValRejected {
+				return nil, refusedOutcome
+			}
+			eligible := make([]mysqlOutsidePauseCand, 0, len(nonFitCands))
+			for i := range nonFitCands {
+				if !nonFitCands[i].rowKeyMismatch {
+					eligible = append(eligible, nonFitCands[i])
+				}
+			}
+			if len(eligible) > 0 {
+				bestRank := eligible[0].authRank
+				for i := 1; i < len(eligible); i++ {
+					if eligible[i].authRank < bestRank {
+						bestRank = eligible[i].authRank
+					}
+				}
+				authElig := make([]mysqlOutsidePauseCand, 0, len(eligible))
+				for i := range eligible {
+					if eligible[i].authRank == bestRank {
+						authElig = append(authElig, eligible[i])
+					}
+				}
+				if len(authElig) > 0 {
+					nfMode := authElig[0].slotMode
+					var nfLiveVals []string
+					var nfLiveValid []bool
+					switch reqType {
+					case comQuery:
+						if nfMode == 0 && liveShape != nil && liveShape.ok {
+							nfLiveVals = make([]string, len(liveShape.literals))
+							nfLiveValid = make([]bool, len(liveShape.literals))
+							for k := range liveShape.literals {
+								nfLiveVals[k] = unquoteSQLLiteral(liveShape.literals[k])
+								nfLiveValid[k] = true
+							}
+						} else if nfMode == 1 {
+							if lc, lcOK := getLiveCanon(); lcOK {
+								nfLiveVals = make([]string, len(lc.literals))
+								nfLiveValid = make([]bool, len(lc.literals))
+								for k := range lc.literals {
+									nfLiveVals[k] = unquoteSQLLiteral(lc.literals[k])
+									nfLiveValid[k] = true
+								}
+							}
+						}
+					case comStmtExecute:
+						nfLiveVals = make([]string, len(liveParams))
+						nfLiveValid = make([]bool, len(liveParams))
+						for k := range liveParams {
+							if s, ok := rawMySQLParamOwnerText(liveParams[k].Value); ok {
+								nfLiveVals[k] = s
+								nfLiveValid[k] = true
+							}
+						}
+					}
+					nfExempt := make([]bool, len(nfLiveVals))
+					for k := range nfExempt {
+						allEx := true
+						for i := range authElig {
+							if authElig[i].slotMode != nfMode || k >= len(authElig[i].slotExempt) || !authElig[i].slotExempt[k] {
+								allEx = false
+								break
+							}
+						}
+						nfExempt[k] = allEx
+					}
+					nfLiveFields := make(map[string]string, len(nfLiveVals))
+					nfPathToSlot := make(map[string]int, len(nfLiveVals))
+					for k := range nfLiveVals {
+						if !nfLiveValid[k] {
+							continue
+						}
+						p := strconv.Itoa(k)
+						nfLiveFields[p] = nfLiveVals[k]
+						nfPathToSlot[p] = k
+					}
+					nfValueAt := func(c mysqlOutsidePauseCand, path string) (string, bool) {
+						if c.slotMode != nfMode {
+							return "", false
+						}
+						idx, ok := nfPathToSlot[path]
+						if !ok || idx < 0 || idx >= len(c.slotVals) || !c.slotValid[idx] {
+							return "", false
+						}
+						return c.slotVals[idx], true
+					}
+					nfExemptPath := func(path string) bool {
+						idx, ok := nfPathToSlot[path]
+						if !ok || idx < 0 || idx >= len(nfExempt) {
+							return false
+						}
+						return nfExempt[idx]
+					}
+					shapeKey := mysqlOutsidePauseShapeKey(reqType, liveDB, liveNorm, "")
+					var nfFailed map[string]struct{}
+					maxNF := len(authElig) + 1
+					for attempt := 0; attempt < maxNF; attempt++ {
+						curPause, sched, hasSched := integrations.CurrentPauseIndex(mockDb)
+						usedByName := make(map[string]bool, len(authElig))
+						isUsedSnap := func(m *models.Mock) bool {
+							if m == nil {
+								return true
+							}
+							if u, ok := usedByName[m.Name]; ok {
+								return u
+							}
+							u := false
+							if _, failed := nfFailed[m.Name]; failed {
+								u = true
+							} else {
+								u = isMySQLOutsideMockUnavailable(mockDb, m.Name)
+							}
+							usedByName[m.Name] = u
+							return u
+						}
+						for i := range authElig {
+							isUsedSnap(authElig[i].mock)
+						}
+						servable := func(c mysqlOutsidePauseCand) bool {
+							if isUsedSnap(c.mock) {
+								return false
+							}
+							if !hasSched {
+								return true
+							}
+							recPause, okPause := integrations.RecordingPauseIndex(sched, c.mock)
+							return okPause && recPause == curPause
+						}
+						nfGroup := authElig
+						if len(nfLiveFields) > 0 {
+							if ownerFits, ownerDecided := integrations.FilterOutsideFieldOwners(authElig, nfValueAt, servable, nfLiveFields, nfExemptPath); ownerDecided {
+								narrowed := make([]mysqlOutsidePauseCand, 0, len(authElig))
+								for i := range authElig {
+									if i < len(ownerFits) && ownerFits[i] {
+										narrowed = append(narrowed, authElig[i])
+									}
+								}
+								if len(narrowed) > 0 {
+									nfGroup = narrowed
+								}
+							}
+						}
+						pauseReq := integrations.OutsideChangedCallRequest[mysqlOutsidePauseCand]{
+							ShapeKey: shapeKey,
+							// Use equal-like pause selection so between-tests changed data
+							// writes answer from the present pause's own unused recordings
+							// even when earlier pauses left unused recordings behind, while
+							// still refusing once the present pause is spent and never
+							// stealing from earlier or later pauses.
+							Diffs:  []integrations.OutsideWriteDiff{{MarkedOrMasked: true}},
+							MockOf: func(c mysqlOutsidePauseCand) *models.Mock { return c.mock },
+							IsUsed: func(c mysqlOutsidePauseCand) bool { return isUsedSnap(c.mock) },
+							Fits:   func(mysqlOutsidePauseCand) bool { return false },
+							AnswerBytes: func(c mysqlOutsidePauseCand) []byte {
+								return mysqlCanonicalAnswerBytes(c.mock)
+							},
+						}
+						dec := integrations.DecideOutsideChangedCall(mockDb, pauseReq, nfGroup)
+						switch dec.Action {
+						case integrations.OutsidePauseServe:
+							if dec.Mock == nil {
+								return nil, mysqlOutsidePauseNoMatch
+							}
+							if claimMySQLOutsideChangedMock(mockDb, dec.Mock.Name) {
+								if !isProbeMockDb(mockDb) {
+									getBaseOpts().ClockZonePin.CommitFrom(dec.Candidate.pin)
+								}
+								return dec.Mock, mysqlOutsidePauseServed
+							}
+							if nfFailed == nil {
+								nfFailed = make(map[string]struct{}, 4)
+							}
+							nfFailed[dec.Mock.Name] = struct{}{}
+						case integrations.OutsidePauseRefuse:
+							return nil, refusedOutcome
+						default:
+							return nil, mysqlOutsidePauseNoMatch
+						}
+					}
+					return nil, refusedOutcome
+				}
 			}
 		}
 		return nil, mysqlOutsidePauseNoMatch
@@ -1704,6 +1992,32 @@ func decideMySQLOutsidePauseMock(
 			}
 			return nil, mysqlOutsidePauseAsToday
 		case integrations.OutsidePauseFallbackReleased:
+			// A start recording (pause 0, recorded before test 1) belongs to
+			// every test again when only a moving clock/marked/list-order
+			// value changed: used at start or in an earlier test never blocks
+			// it in a later test, and within a single open test each start
+			// recording answers at most once.
+			if inOpenTest && isWrite && hasSched && mysqlAllOpenTestOutsideDiffsAllowed(repDiffs) && len(fittingGroup) > 0 {
+				hasStartFit := false
+				for i := range fittingGroup {
+					fm := fittingGroup[i].mock
+					if fm == nil {
+						continue
+					}
+					if rp, okP := integrations.RecordingPauseIndex(sched, fm); okP && rp == 0 {
+						hasStartFit = true
+						if tryClaimMySQLStartWriteInOpenTest(mockDb, fm.Name) {
+							if !isProbeMockDb(mockDb) {
+								getBaseOpts().ClockZonePin.CommitFrom(fittingGroup[i].pin)
+							}
+							return fm, mysqlOutsidePauseServed
+						}
+					}
+				}
+				if hasStartFit {
+					return nil, refusedOutcome
+				}
+			}
 			// Single-recording plain-OK write (LastInsertID==0, no rows/Info)
 			// whose only diff is time-only, marked, or list-order (e.g. oneok
 			// per-pause worker): repeat OK within its own pause so N+1 calls
@@ -1754,6 +2068,39 @@ func decideMySQLOutsidePauseMock(
 			}
 			return nil, mysqlOutsidePauseFallbackReleased
 		case integrations.OutsidePauseRefuse:
+			if inOpenTest && isWrite && hasSched && mysqlAllOpenTestOutsideDiffsAllowed(repDiffs) && len(fittingGroup) > 0 &&
+				(dec.Reason == integrations.OutsidePauseRefuseAllUsed || dec.Reason == integrations.OutsidePauseRefuseNoPresentPause) {
+				for i := range fittingGroup {
+					fm := fittingGroup[i].mock
+					if fm == nil {
+						continue
+					}
+					if rp, okP := integrations.RecordingPauseIndex(sched, fm); okP && rp == 0 {
+						if tryClaimMySQLStartWriteInOpenTest(mockDb, fm.Name) {
+							if !isProbeMockDb(mockDb) {
+								getBaseOpts().ClockZonePin.CommitFrom(fittingGroup[i].pin)
+							}
+							return fm, mysqlOutsidePauseServed
+						}
+					}
+				}
+			}
+			if inOpenTest && isWrite && !dec.AnswersHasData && !hasNonFit &&
+				len(fittingGroup) >= 2 && mysqlAllSameCanonicalNoDataAnswer(group) &&
+				(gate == nil || gate.engine == nil || !gate.engine.StrictEnabled()) {
+				hasPresentOrEarlier := !hasSched
+				if hasSched {
+					for i := range fittingGroup {
+						if rp, okP := integrations.RecordingPauseIndex(sched, fittingGroup[i].mock); okP && rp <= curPause {
+							hasPresentOrEarlier = true
+							break
+						}
+					}
+				}
+				if hasPresentOrEarlier {
+					return nil, mysqlOutsidePauseAsToday
+				}
+			}
 			return nil, refusedOutcome
 		case integrations.OutsidePauseServe:
 			if dec.Mock == nil || !dec.Candidate.fits {

@@ -842,7 +842,7 @@ func (b *mysqlOutsideQueryShapeBucket) canFastRejectSameTemplateRead(
 	if b == nil || len(b.mocks) < 16 || !exactByQueryMissed || liveReadsAttributes {
 		return false
 	}
-	if isWrite && isMySQLAtAppStart(mockDb) {
+	if isWrite && (isMySQLAtAppStart(mockDb) || integrations.IsOutsideTest(mockDb)) {
 		return false
 	}
 	if b.hasNoise || !b.allNoAttributes || b.litCount != 1 || !b.slot0AllPlainNonDateInt || !b.uniformRawSlot0 {
@@ -1741,7 +1741,7 @@ func canFastRejectGiantMySQLQuery(
 		return false
 	}
 	atAppStart := isMySQLAtAppStart(mockDb)
-	if isWrite && atAppStart {
+	if isWrite && (atAppStart || integrations.IsOutsideTest(mockDb)) {
 		return false
 	}
 	var liveShape *queryShape
@@ -1961,7 +1961,7 @@ func canFastRejectGiantMySQLExec(
 		return false
 	}
 	atAppStart := isMySQLAtAppStart(mockDb)
-	if isWrite && atAppStart {
+	if isWrite && (atAppStart || integrations.IsOutsideTest(mockDb)) {
 		return false
 	}
 	ep, ok := req.Message.(*mysql.StmtExecutePacket)

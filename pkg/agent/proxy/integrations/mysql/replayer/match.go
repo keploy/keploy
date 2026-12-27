@@ -2110,7 +2110,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 	// outsideKeyedPass uses the OutsidePoolRevision-cached per-command index
 	// so start-up and gap calls do not scan or merge a large pool per call.
 	outsideScanKey, outsideIdxKind := "", mysqlOutsideIdxNone
-	if useOutsidePool && !opts.fullScan && !exactGiantMySQL && (!giantMySQL || !opts.outsideSecondLook) && outsideSnap != nil {
+	if useOutsidePool && !opts.fullScan && !exactGiantMySQL && (!giantMySQL || (!opts.outsideSecondLook && !mysqlCommandIsWrite(req, decodeCtx))) && outsideSnap != nil {
 		switch req.Header.Type {
 		case sCOM_STMT_PREP:
 			outsideScanKey, outsideIdxKind = keyPrepare+liveStatement, mysqlOutsideIdxPrepared
@@ -2220,6 +2220,11 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 						}
 					}
 					for _, mk := range connectionTier {
+						if !yield(mk) {
+							return
+						}
+					}
+					for _, mk := range deferredUsed {
 						if !yield(mk) {
 							return
 						}
@@ -5259,9 +5264,14 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 		if pm, outcome := decideMySQLOutsidePauseMock(ctx, mockDb, gate, deferredOpenOutQueryCands, liveStatement, req, -1, decodeCtx, mysqlCommandIsWrite(req, decodeCtx), true, opts.outsideSecondLookEval); outcome == mysqlOutsidePauseServed && pm != nil {
 			matchedResp, matchedMock, queryMatched = &pm.Spec.MySQLResponses[0], pm, true
 			outsideWriteClaimed = true
+		} else if outcome == mysqlOutsidePauseRefused {
+			openTestOutsidePauseRefused = true
+			if opts.outsidePauseRefused != nil {
+				*opts.outsidePauseRefused = true
+			}
 		}
 	}
-	if req.Header.Type == sCOM_QUERY && !queryMatched && matchedMock == nil && sameStatementOnly && !opts.exactOnly && opts.probed == nil && mysqlCommandIsWrite(req, decodeCtx) && !isMySQLLearnRound(ctx) {
+	if req.Header.Type == sCOM_QUERY && !queryMatched && matchedMock == nil && !openTestOutsidePauseRefused && sameStatementOnly && !opts.exactOnly && opts.probed == nil && mysqlCommandIsWrite(req, decodeCtx) && !isMySQLLearnRound(ctx) {
 		bgWriteRepeat := false
 		if opts.checkSpentExactOwn != nil {
 			if _, _, found, isW := opts.checkSpentExactOwn(nil, testsOwn, liveStatement); found && isW {
@@ -5276,7 +5286,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			}
 		}
 	}
-	if req.Header.Type == sCOM_QUERY && !queryMatched && matchedMock == nil && !queryLiteralWriteRepeatRefused && sameStatementOnly && !opts.exactOnly && len(queryLiteralCands) > 0 && opts.probed == nil &&
+	if req.Header.Type == sCOM_QUERY && !queryMatched && matchedMock == nil && !openTestOutsidePauseRefused && !queryLiteralWriteRepeatRefused && sameStatementOnly && !opts.exactOnly && len(queryLiteralCands) > 0 && opts.probed == nil &&
 		noiseEngine != nil && noiseEngine.DetectionEnabled() && !noiseEngine.StrictEnabled() {
 		hasOpenTest := !outside && !integrations.OutsideTestView(mockDb) && (exactServing || windowActive)
 		if hasOpenTest && !integrations.LearnEnded(mockDb) {
@@ -5982,9 +5992,14 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 						if pm, outcome := decideMySQLOutsidePauseMock(ctx, mockDb, gate, deferredOpenOutExecCands, liveStmtQuery, req, liveStatementParams, decodeCtx, mysqlCommandIsWrite(req, decodeCtx), true, opts.outsideSecondLookEval); outcome == mysqlOutsidePauseServed && pm != nil {
 							matchedResp, matchedMock = recordedResponse(pm), pm
 							outsideWriteClaimed = true
+						} else if outcome == mysqlOutsidePauseRefused {
+							openTestOutsidePauseRefused = true
+							if opts.outsidePauseRefused != nil {
+								*opts.outsidePauseRefused = true
+							}
 						}
 					}
-					if matchedMock == nil && opts.probed == nil && mysqlCommandIsWrite(req, decodeCtx) && !isMySQLLearnRound(ctx) {
+					if matchedMock == nil && !openTestOutsidePauseRefused && opts.probed == nil && mysqlCommandIsWrite(req, decodeCtx) && !isMySQLLearnRound(ctx) {
 						if bgMock, consume := pickMySQLInTestBackgroundWrite(ctx, logger, mockDb, gate, req, liveStmtQuery, liveStatementParams, decodeCtx, execDriftCands, testsOwn, writeRepeatRefused); bgMock != nil {
 							if consume {
 								matchedResp, matchedMock = recordedResponse(bgMock), bgMock
@@ -5994,7 +6009,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 						}
 					}
 					hasOpenTest := !outside && !integrations.OutsideTestView(mockDb) && (exactServing || windowActive)
-					if hasOpenTest && !integrations.LearnEnded(mockDb) && matchedMock == nil && !writeRepeatRefused && opts.probed == nil &&
+					if hasOpenTest && !integrations.LearnEnded(mockDb) && matchedMock == nil && !openTestOutsidePauseRefused && !writeRepeatRefused && opts.probed == nil &&
 						noiseEngine != nil && noiseEngine.DetectionEnabled() && !noiseEngine.StrictEnabled() &&
 						len(execDriftCands) > 0 {
 						orderedCands := orderMySQLCandsByBoundTx(orderMySQLCandsByOwnAuth(mockDb, execDriftCands, decodeCtx), bound)
