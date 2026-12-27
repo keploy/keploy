@@ -79,7 +79,7 @@ func TestDecideOutsideChangedCall_RealMockManagerCrossPathAndRestage(t *testing.
 		t.Fatalf("path A pause 1 call 1 got %+v, want Refuse(EarlierUnused, boot-1)", dec1)
 	}
 
-	// ROW 261 cross-path proof: Path B (scopedMockDb) MUST immediately see
+	// Cross-path proof: Path B (scopedMockDb) MUST immediately see
 	// boot-1 ticked off on the shared MockManager root, so it serves p1-a!
 	dec2 := integrations.DecideOutsideChangedCall(p1Scoped, req, allPool)
 	if dec2.Action != integrations.OutsidePauseServe || dec2.Mock != mP1a {
@@ -180,7 +180,7 @@ func TestDecideOutsideChangedCall_MockReplayWithoutWindowSchedule(t *testing.T) 
 }
 
 // TestDecideOutsideChangedCall_AnnouncedNotOpenWindowAndNoFutureSteal pins
-// both rules of INBOX 08:58 #1 on a real MockManager:
+// present-pause-only and announced-not-open rules on a real MockManager:
 //
 //	(a) A changed or time-only call with data gets unused recordings ONLY of
 //	    the present pause (never an earlier pause and never a later pause);
@@ -322,5 +322,114 @@ func TestDecideOutsideChangedCall_AnnouncedNotOpenWindowAndNoFutureSteal(t *test
 	decPre := integrations.DecideOutsideChangedCall(preHeld, reqTimeOnly, allPool)
 	if decPre.Action != integrations.OutsidePauseRefuse || decPre.Reason != integrations.OutsidePauseRefuseNoPresentPause || decPre.CurrentPause != 1 {
 		t.Fatalf("PreSend test-1 extra call got %+v, want Refuse(NoPresentPause) at pause 1", decPre)
+	}
+}
+
+func TestOutsideWriteGuard_NonExactCloseAnnounceOpenThreeMoments(t *testing.T) {
+	t.Setenv("KEPLOY_PROVEN", "")
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	mk := func(name string, at time.Time, resp string) *models.Mock {
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.HTTP2,
+			Name:    name,
+			Spec: models.MockSpec{
+				ReqTimestampMock: at,
+				ResTimestampMock: at.Add(time.Millisecond),
+				HTTP2Resp: &models.HTTP2Resp{
+					StatusCode: 201,
+					Body:       resp,
+				},
+			},
+			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession},
+		}
+	}
+
+	t0s, t0e := base.Add(10*time.Second), base.Add(15*time.Second)
+	t1s, t1e := base.Add(25*time.Second), base.Add(30*time.Second)
+	windows := []models.TestWindow{
+		{TestCase: "test-0", Start: t0s, End: t0e},
+		{TestCase: "test-1", Start: t1s, End: t1e},
+	}
+
+	mBoot := mk("boot-1", base.Add(2*time.Second), `{"id":1}`)
+	mT0 := mk("t0-own", t0s.Add(time.Second), `{"id":10}`)
+	mP1a := mk("p1-a", base.Add(18*time.Second), `{"id":2}`)
+	mP1b := mk("p1-b", base.Add(20*time.Second), `{"id":3}`)
+	mT1 := mk("t1-own", t1s.Add(time.Second), `{"id":11}`)
+	mP2a := mk("p2-a", base.Add(35*time.Second), `{"id":4}`)
+
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SeedRecordedWindows(windows)
+	allPool := []*models.Mock{mBoot, mP1a, mP1b, mP2a}
+	reqUUID := integrations.OutsideChangedCallRequest[*models.Mock]{
+		ShapeKey: "h2:POST:/nonexact",
+		Diffs:    []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindUUID}},
+		MockOf:   func(m *models.Mock) *models.Mock { return m },
+	}
+
+	// Open test-0 in non-exact mode: Reached == RunOpen(0) == 1, window active -> Pause 0.
+	mm.SetMocksWithWindow([]*models.Mock{mT0}, allPool, t0s, t0e)
+	if !mm.IsTestWindowActive() {
+		t.Fatal("expected IsTestWindowActive()==true while test-0 window is open")
+	}
+	if p, _, ok := integrations.CurrentPauseIndex(mm); !ok || p != 0 {
+		t.Fatalf("during test-0 CurrentPauseIndex got (%d, %v), want (0, true)", p, ok)
+	}
+	// Mark boot-1 used during startup/test-0.
+	mm.MarkMockAsUsed(*mBoot)
+
+	// Moment 1: CloseActiveTestWindow() before EndRunTest -> Reached stays odd
+	// (RunOpen(0)==1), IsTestWindowActive()==false -> Pause 1!
+	mm.CloseActiveTestWindow()
+	if mm.IsTestWindowActive() {
+		t.Fatal("expected IsTestWindowActive()==false after CloseActiveTestWindow")
+	}
+	if p, _, ok := integrations.CurrentPauseIndex(mm); !ok || p != 1 {
+		t.Fatalf("after CloseActiveTestWindow CurrentPauseIndex got (%d, %v), want (1, true)", p, ok)
+	}
+	dec1 := integrations.DecideOutsideChangedCall(mm, reqUUID, allPool)
+	if dec1.Action != integrations.OutsidePauseServe || dec1.Mock != mP1a || dec1.CurrentPause != 1 {
+		t.Fatalf("pause 1 call 1 got %+v, want Serve(p1-a) at pause 1", dec1)
+	}
+	mm.MarkMockAsUsed(*mP1a)
+
+	// Moment 2: Test-1 announced (TrackerAhead==true) BEFORE SetMocksWithWindow
+	// for test-1. OutsideTestView is false, Reached is still odd (1), and
+	// IsTestWindowActive() is still false -> MUST stay at Pause 1 (NEVER jump
+	// backwards to Pause 0!).
+	announcedHeld, _ := mm.HoldToRound(mm.MarkCallRound().WithTrackerAhead(true))
+	if integrations.OutsideTestView(announcedHeld) {
+		t.Fatal("expected OutsideTestView==false while TrackerAhead==true in non-exact mode")
+	}
+	if p, _, ok := integrations.CurrentPauseIndex(announcedHeld); !ok || p != 1 {
+		t.Fatalf("non-exact announced-not-open CurrentPauseIndex got (%d, %v), want (1, true)", p, ok)
+	}
+	dec2 := integrations.DecideOutsideChangedCall(announcedHeld, reqUUID, allPool)
+	if dec2.Action != integrations.OutsidePauseServe || dec2.Mock != mP1b || dec2.CurrentPause != 1 {
+		t.Fatalf("non-exact announced-not-open call got %+v, want Serve(p1-b) at pause 1", dec2)
+	}
+	mm.MarkMockAsUsed(*mP1b)
+	dec2Extra := integrations.DecideOutsideChangedCall(announcedHeld, reqUUID, allPool)
+	if dec2Extra.Action != integrations.OutsidePauseRefuse || dec2Extra.Reason != integrations.OutsidePauseRefuseNoPresentPause || dec2Extra.CurrentPause != 1 {
+		t.Fatalf("non-exact announced-not-open extra call got %+v, want Refuse(NoPresentPause) at pause 1", dec2Extra)
+	}
+
+	// Moment 3: Open test-1 -> Reached == RunOpen(1) == 3, IsTestWindowActive()==true
+	// -> STILL Pause 1 (the pause just before test-1).
+	mm.SetMocksWithWindow([]*models.Mock{mT1}, allPool, t1s, t1e)
+	if p, _, ok := integrations.CurrentPauseIndex(mm); !ok || p != 1 {
+		t.Fatalf("during test-1 CurrentPauseIndex got (%d, %v), want (1, true)", p, ok)
+	}
+
+	// Close test-1 -> Pause 2, serves p2-a.
+	mm.CloseActiveTestWindow()
+	if p, _, ok := integrations.CurrentPauseIndex(mm); !ok || p != 2 {
+		t.Fatalf("after closing test-1 CurrentPauseIndex got (%d, %v), want (2, true)", p, ok)
+	}
+	dec3 := integrations.DecideOutsideChangedCall(mm, reqUUID, allPool)
+	if dec3.Action != integrations.OutsidePauseServe || dec3.Mock != mP2a || dec3.CurrentPause != 2 {
+		t.Fatalf("pause 2 call got %+v, want Serve(p2-a) at pause 2", dec3)
 	}
 }

@@ -30,18 +30,17 @@ type OutsideWriteDiff struct {
 // the shared outside-of-test write/pause guard.
 //
 // Rules:
-//   - Marked or masked fields and list-order-only differences are NEVER
-//     considered changed (they stay as in released Keploy).
-//   - A moved clock timestamp (VerdictAppMinted with KindTimestamp) counts as
-//     NOT changed when the shape's recorded answers carry no data (heartbeats
-//     and plain acks are answered as today, including N+1 calls), and counts as
-//     CHANGED when the shape's recorded answers carry data (time-only writes
-//     with data follow the same no-reuse and pause rules).
+//   - A moved clock timestamp (VerdictAppMinted with KindTimestamp), a marked
+//     or masked field (MarkedOrMasked), and list-order-only differences
+//     (ListOrderOnly) count as NOT changed when the shape's recorded answers
+//     carry no data (heartbeats and plain acks answer as today, including N+1
+//     calls), and enforce present-pause-only + no-reuse when recorded answers
+//     carry data.
 //   - VerdictDifferent, VerdictUnclear, and new app-made IDs/tokens
 //     (VerdictAppMinted with Kind != KindTimestamp) always count as changed.
 func IsOutsideWriteDiffChanged(diff OutsideWriteDiff, answerHasData bool) bool {
 	if diff.MarkedOrMasked || diff.ListOrderOnly {
-		return false
+		return answerHasData
 	}
 	if diff.Verdict == dynamicval.VerdictAppMinted && diff.Kind == dynamicval.KindTimestamp {
 		return answerHasData
@@ -215,12 +214,33 @@ func unwrapPauseStoreRoot(db MockMemDb) MockMemDb {
 //     immediately preceding it).
 //   - Pause after test i (Reached == RunEnd(i) == 2*i+2): i+1.
 //   - Set ended (SetEnd == true): N (after the last test).
-//   - Non-exact fallback: when OutsideTestView(db) is true, exact serving is
-//     off, and CloseActiveTestWindow ran before EndRunTest (odd Reached),
-//     returns (Reached+1)/2 (the pause after test i).
+//   - Non-exact fallback: when exact serving is off and the test window is
+//     closed (CloseActiveTestWindow ran before EndRunTest, leaving an odd
+//     Reached), returns (Reached+1)/2 (the pause after test i). This stays
+//     stable even when TrackerAhead is set while announcing the next test.
 //
 // Returns ok=false when db is nil, exposes no RunPlacer, or has no seeded
 // WindowSchedule (for example keploy mock replay without recorded windows).
+func isNonExactWindowClosed(db MockMemDb) bool {
+	if OutsideTestView(db) {
+		return true
+	}
+	// In non-exact mode (KEPLOY_PROVEN off), OutsideTestView/IsOutsideTest
+	// return false even after CloseActiveTestWindow (and also whenever
+	// TrackerAhead is true while announcing the next test). Inspect the
+	// unwrapped root store's IsTestWindowActive() when it is a real store
+	// (implements ParserKeep) so the pause stays at (Reached+1)/2 instead of
+	// jumping backwards by one pause.
+	root := unwrapPauseStoreRoot(db)
+	if root == nil {
+		return false
+	}
+	if _, ok := root.(ParserKeep); ok {
+		return !root.IsTestWindowActive()
+	}
+	return false
+}
+
 func CurrentPauseIndex(db MockMemDb) (pause int, sched *models.WindowSchedule, ok bool) {
 	if db == nil {
 		return -1, nil, false
@@ -242,8 +262,8 @@ func CurrentPauseIndex(db MockMemDb) (pause int, sched *models.WindowSchedule, o
 		return 0, w, true
 	}
 	cur := p.Reached / 2
-	if p.Reached%2 == 1 && OutsideTestView(db) {
-		if _, exact := SequenceViewOf(db); !exact {
+	if p.Reached%2 == 1 {
+		if _, exact := SequenceViewOf(db); !exact && isNonExactWindowClosed(db) {
 			cur = (p.Reached + 1) / 2
 		}
 	}
@@ -488,7 +508,24 @@ func IsTickedOffForChangedOutsideCalls(db MockMemDb, state *OutsidePauseState, n
 	return resolveOutsidePauseState(db, state).isTickedOff(name)
 }
 
-// OutsidePauseCollector evaluates the unified ROW 253 / 260 / 261 rule in a
+const (
+	// maxTrackedEarlierUnused bounds the in-order earlier-pause candidates kept
+	// inside OutsidePauseCollector so concurrent streaming callers resolve up
+	// to 16 simultaneous tick-off races in a single O(1)-memory pass without
+	// re-streaming.
+	maxTrackedEarlierUnused = 16
+	// maxStreamRacedTickRetries caps re-stream retries when >16 concurrent
+	// streaming callers exhaust all tracked earlier-pause entries at once.
+	maxStreamRacedTickRetries = 64
+)
+
+type trackedEarlierMock[T any] struct {
+	cand T
+	mk   *models.Mock
+	at   time.Time
+}
+
+// OutsidePauseCollector evaluates the unified outside-write and pause guard in a
 // single O(1)-memory streaming pass over a shape's recorded outside-of-test
 // candidates (including off-heap giant cohorts streamed via
 // StreamWindowOffHeapCohort on disk).
@@ -497,33 +534,46 @@ type OutsidePauseCollector[T any] struct {
 	req   OutsideChangedCallRequest[T]
 	state *OutsidePauseState
 
-	bypass       bool
-	curPause     int
-	sched        *models.WindowSchedule
-	hasSchedule  bool
-	cachedShape  shapeAnswerCacheEntry
-	hasCached    bool
-	totalCount   int
-	answersData  bool
-	hasFirstAns  bool
-	firstMock    *models.Mock
-	firstAnsByte []byte
-	firstAnsTime time.Time
+	bypass        bool
+	equalLikeOnly bool
+	curPause      int
+	sched         *models.WindowSchedule
+	hasSchedule   bool
+	cachedShape   shapeAnswerCacheEntry
+	hasCached     bool
+	totalCount    int
+	answersData   bool
+	hasFirstAns   bool
+	hasFirstBytes bool
+	firstCand     T
+	firstMock     *models.Mock
+	firstAnsByte  []byte
+	firstAnsTime  time.Time
 
-	hasEarlier      bool
-	oldestEarlier   T
-	oldestEarlierMk *models.Mock
-	oldestEarlierAt time.Time
+	earlier         []trackedEarlierMock[T]
+	earlierOverflow bool
+	hasLater        bool
+	racedTick       bool
 
 	hasPresent      bool
 	oldestPresent   T
 	oldestPresentMk *models.Mock
 	oldestPresentAt time.Time
 
+	hasPresentEq      bool
+	oldestPresentEq   T
+	oldestPresentEqMk *models.Mock
+	oldestPresentEqAt time.Time
+
 	hasAnyUnused      bool
 	oldestAnyUnused   T
 	oldestAnyUnusedMk *models.Mock
 	oldestAnyUnusedAt time.Time
+
+	hasAnyUnusedEq      bool
+	oldestAnyUnusedEq   T
+	oldestAnyUnusedEqMk *models.Mock
+	oldestAnyUnusedEqAt time.Time
 }
 
 // NewOutsidePauseCollector creates a streaming single-pass collector for
@@ -535,10 +585,11 @@ func NewOutsidePauseCollector[T any](db MockMemDb, req OutsideChangedCallRequest
 		req:      req,
 		curPause: -1,
 	}
-	if outsideGuardBypassed(db) || !hasAnyNonExemptDiff(req.Diffs) {
+	if outsideGuardBypassed(db) || len(req.Diffs) == 0 {
 		c.bypass = true
 		return c
 	}
+	c.equalLikeOnly = !hasAnyNonExemptDiff(req.Diffs)
 	c.state = resolveOutsidePauseState(db, req.State)
 	if entry, ok := c.state.lookupShape(req.ShapeKey); ok {
 		c.cachedShape = entry
@@ -562,20 +613,24 @@ func (c *OutsidePauseCollector[T]) Add(cand T) {
 	c.totalCount++
 
 	// Determine whether the shape's recorded answers carry data (differ in
-	// more than times). Once proven true (or already cached with sufficient
-	// count), skip all answer comparisons.
-	needCompare := !c.answersData && (!c.hasCached || c.totalCount > c.cachedShape.checkedCount)
-	if needCompare {
+	// more than times). Once proven true, skip all answer comparisons.
+	// Always capture candidate 1 while !c.answersData so that if a later call
+	// observes a larger cohort than cachedShape.checkedCount, we compare the
+	// extra candidate(s) against candidate 1 (deferring AnswerBytes(firstCand)
+	// until a comparison is actually needed).
+	if !c.answersData {
 		if !c.hasFirstAns {
 			c.hasFirstAns = true
+			c.firstCand = cand
 			c.firstMock = mk
 			c.firstAnsTime = models.PlaceOf(mk)
-			if c.req.AnswerBytes != nil {
-				c.firstAnsByte = c.req.AnswerBytes(cand)
-			}
-		} else {
+		} else if !c.hasCached || c.totalCount > c.cachedShape.checkedCount {
 			var equal bool
 			if c.req.AnswerBytes != nil {
+				if !c.hasFirstBytes {
+					c.hasFirstBytes = true
+					c.firstAnsByte = c.req.AnswerBytes(c.firstCand)
+				}
 				ans := c.req.AnswerBytes(cand)
 				equal = AnswersEqualApartFromTimes(c.firstAnsByte, c.firstAnsTime, ans, models.PlaceOf(mk))
 			} else {
@@ -585,21 +640,48 @@ func (c *OutsidePauseCollector[T]) Add(cand T) {
 				c.answersData = true
 				c.firstAnsByte = nil
 				c.firstMock = nil
+				var zero T
+				c.firstCand = zero
 			}
 		}
 	}
 
-	// Rule 1 (ROW 253 + ROW 261): a used recording is NEVER given again,
+	// Rule 1: a used recording is NEVER given again,
 	// whichever path used it. Unnamed recordings fail closed as used.
 	if mk.Name == "" || (c.req.IsUsed != nil && c.req.IsUsed(cand)) || IsRecordingUsed(c.db, mk) {
 		return
 	}
+
+	at := models.PlaceOf(mk)
+	recPause := -1
+	placed := false
+	if c.hasSchedule {
+		recPause, placed = RecordingPauseIndex(c.sched, mk)
+	}
+
+	// For equal-like calls (marked/masked or list-order-only), recordings
+	// ticked off ONLY for changed calls remain eligible in the present pause
+	// (and overall when no WindowSchedule exists).
+	if !c.hasAnyUnusedEq || earlierRecording(at, mk.Name, c.oldestAnyUnusedEqAt, c.oldestAnyUnusedEqMk.Name) {
+		c.hasAnyUnusedEq = true
+		c.oldestAnyUnusedEq = cand
+		c.oldestAnyUnusedEqMk = mk
+		c.oldestAnyUnusedEqAt = at
+	}
+	if placed && recPause == c.curPause {
+		if !c.hasPresentEq || earlierRecording(at, mk.Name, c.oldestPresentEqAt, c.oldestPresentEqMk.Name) {
+			c.hasPresentEq = true
+			c.oldestPresentEq = cand
+			c.oldestPresentEqMk = mk
+			c.oldestPresentEqAt = at
+		}
+	}
+
 	// Rule 3: skip recordings already ticked off for changed calls.
 	if c.state.isTickedOff(mk.Name) {
 		return
 	}
 
-	at := models.PlaceOf(mk)
 	if !c.hasAnyUnused || earlierRecording(at, mk.Name, c.oldestAnyUnusedAt, c.oldestAnyUnusedMk.Name) {
 		c.hasAnyUnused = true
 		c.oldestAnyUnused = cand
@@ -607,21 +689,12 @@ func (c *OutsidePauseCollector[T]) Add(cand T) {
 		c.oldestAnyUnusedAt = at
 	}
 
-	if !c.hasSchedule {
-		return
-	}
-	recPause, placed := RecordingPauseIndex(c.sched, mk)
 	if !placed {
 		return
 	}
 	switch {
 	case recPause < c.curPause:
-		if !c.hasEarlier || earlierRecording(at, mk.Name, c.oldestEarlierAt, c.oldestEarlierMk.Name) {
-			c.hasEarlier = true
-			c.oldestEarlier = cand
-			c.oldestEarlierMk = mk
-			c.oldestEarlierAt = at
-		}
+		c.recordEarlierUnused(trackedEarlierMock[T]{cand: cand, mk: mk, at: at})
 	case recPause == c.curPause:
 		if !c.hasPresent || earlierRecording(at, mk.Name, c.oldestPresentAt, c.oldestPresentMk.Name) {
 			c.hasPresent = true
@@ -629,7 +702,45 @@ func (c *OutsidePauseCollector[T]) Add(cand T) {
 			c.oldestPresentMk = mk
 			c.oldestPresentAt = at
 		}
+	default:
+		c.hasLater = true
 	}
+}
+
+func (c *OutsidePauseCollector[T]) recordEarlierUnused(entry trackedEarlierMock[T]) {
+	// Deduplicate by recording name so repeated Add of the same mock never
+	// consumes two slots in the bounded earlier-pause slice.
+	for i := range c.earlier {
+		if c.earlier[i].mk.Name == entry.mk.Name {
+			return
+		}
+	}
+	pos := len(c.earlier)
+	for i := range c.earlier {
+		if earlierRecording(entry.at, entry.mk.Name, c.earlier[i].at, c.earlier[i].mk.Name) {
+			pos = i
+			break
+		}
+	}
+	if len(c.earlier) < maxTrackedEarlierUnused {
+		c.earlier = append(c.earlier, trackedEarlierMock[T]{})
+		copy(c.earlier[pos+1:], c.earlier[pos:])
+		c.earlier[pos] = entry
+		return
+	}
+	c.earlierOverflow = true
+	if pos >= maxTrackedEarlierUnused {
+		return
+	}
+	copy(c.earlier[pos+1:], c.earlier[pos:maxTrackedEarlierUnused-1])
+	c.earlier[pos] = entry
+}
+
+// RacedTick reports whether Decide hit a concurrent tick-off race after all
+// bounded tracked earlier-pause candidates were simultaneously claimed by
+// other goroutines, signaling streaming callers to re-stream once.
+func (c *OutsidePauseCollector[T]) RacedTick() bool {
+	return c != nil && c.racedTick
 }
 
 func earlierRecording(atA time.Time, nameA string, atB time.Time, nameB string) bool {
@@ -688,6 +799,48 @@ func (c *OutsidePauseCollector[T]) decideInternal() (OutsidePauseDecision[T], bo
 		}, false
 	}
 
+	// Ruling for equal-like calls (marked/masked field or list-order-only) on
+	// a data-bearing shape:
+	//   (a) caller exact match in everything incl. marked field first,
+	//   (b) next UNUSED recording of the present pause (no earlier-pause
+	//       tick-off, never a later pause),
+	//   (c) none left -> REFUSE (never a later pause, never a used one).
+	// Without data: already returned OutsidePauseAsToday above.
+	if c.equalLikeOnly {
+		if !c.hasAnyUnusedEq {
+			return OutsidePauseDecision[T]{
+				Action:         OutsidePauseRefuse,
+				Reason:         OutsidePauseRefuseAllUsed,
+				AnswersHasData: true,
+				CurrentPause:   c.curPause,
+			}, false
+		}
+		if !c.hasSchedule {
+			return OutsidePauseDecision[T]{
+				Action:         OutsidePauseServe,
+				Candidate:      c.oldestAnyUnusedEq,
+				Mock:           c.oldestAnyUnusedEqMk,
+				AnswersHasData: true,
+				CurrentPause:   c.curPause,
+			}, false
+		}
+		if c.hasPresentEq {
+			return OutsidePauseDecision[T]{
+				Action:         OutsidePauseServe,
+				Candidate:      c.oldestPresentEq,
+				Mock:           c.oldestPresentEqMk,
+				AnswersHasData: true,
+				CurrentPause:   c.curPause,
+			}, false
+		}
+		return OutsidePauseDecision[T]{
+			Action:         OutsidePauseRefuse,
+			Reason:         OutsidePauseRefuseNoPresentPause,
+			AnswersHasData: true,
+			CurrentPause:   c.curPause,
+		}, false
+	}
+
 	// Verify at least one diff is actually changed under the data-bearing rule
 	// (includes moved timestamps when hasData == true, excludes marked/masked
 	// and list-order-only diffs).
@@ -742,10 +895,25 @@ func (c *OutsidePauseCollector[T]) decideInternal() (OutsidePauseDecision[T], bo
 
 	// Rule 3: an earlier pause (including start-up pause 0) still has an
 	// unused recording of this shape -> refuse and tick off the oldest one
-	// for changed calls only (equal calls can still get it).
-	if c.hasEarlier {
-		name := c.oldestEarlierMk.Name
-		if !c.state.tryTickOff(name) {
+	// for changed calls only (equal calls can still get it). Walk the bounded
+	// in-order earlier-pause candidates so concurrent streaming callers
+	// resolve simultaneous tick-offs in one pass without falsely refusing when
+	// no unticked earlier-pause recording remains.
+	if len(c.earlier) > 0 {
+		for i := range c.earlier {
+			name := c.earlier[i].mk.Name
+			if c.state.tryTickOff(name) {
+				return OutsidePauseDecision[T]{
+					Action:         OutsidePauseRefuse,
+					Reason:         OutsidePauseRefuseEarlierUnused,
+					TickedOff:      name,
+					AnswersHasData: true,
+					CurrentPause:   c.curPause,
+				}, false
+			}
+		}
+		if c.earlierOverflow {
+			c.racedTick = true
 			return OutsidePauseDecision[T]{
 				Action:         OutsidePauseRefuse,
 				Reason:         OutsidePauseRefuseEarlierUnused,
@@ -753,13 +921,17 @@ func (c *OutsidePauseCollector[T]) decideInternal() (OutsidePauseDecision[T], bo
 				CurrentPause:   c.curPause,
 			}, true
 		}
-		return OutsidePauseDecision[T]{
-			Action:         OutsidePauseRefuse,
-			Reason:         OutsidePauseRefuseEarlierUnused,
-			TickedOff:      name,
-			AnswersHasData: true,
-			CurrentPause:   c.curPause,
-		}, false
+		// All earlier-pause unused recordings observed during this pass were
+		// ticked off by concurrent goroutines; fall through to present-pause
+		// serving or exact refusal reason.
+		if !c.hasPresent && !c.hasLater {
+			return OutsidePauseDecision[T]{
+				Action:         OutsidePauseRefuse,
+				Reason:         OutsidePauseRefuseAllUsed,
+				AnswersHasData: true,
+				CurrentPause:   c.curPause,
+			}, false
+		}
 	}
 
 	// Rule 2: unused recordings only in the present pause (and none in an
@@ -784,7 +956,39 @@ func (c *OutsidePauseCollector[T]) decideInternal() (OutsidePauseDecision[T], bo
 	}, false
 }
 
-// DecideOutsideChangedCall is the single shared ROW 253 / 260 / 261 decision
+// DecideOutsideChangedCallStream runs OutsidePauseCollector over a streaming
+// cohort (such as StreamWindowOffHeapCohort on disk), automatically retrying
+// if concurrent goroutines exhaust all bounded tracked earlier-pause
+// candidates during a single streaming pass.
+func DecideOutsideChangedCallStream[T any](
+	db MockMemDb,
+	req OutsideChangedCallRequest[T],
+	stream func(add func(T)) error,
+) (OutsidePauseDecision[T], error) {
+	if stream == nil || req.MockOf == nil || outsideGuardBypassed(db) || len(req.Diffs) == 0 {
+		return OutsidePauseDecision[T]{
+			Action:       OutsidePauseAsToday,
+			CurrentPause: -1,
+		}, nil
+	}
+	for attempt := 0; attempt <= maxStreamRacedTickRetries; attempt++ {
+		col := NewOutsidePauseCollector(db, req)
+		if err := stream(col.Add); err != nil {
+			return OutsidePauseDecision[T]{}, err
+		}
+		dec, racedTick := col.decideInternal()
+		if !racedTick {
+			return dec, nil
+		}
+	}
+	col := NewOutsidePauseCollector(db, req)
+	if err := stream(col.Add); err != nil {
+		return OutsidePauseDecision[T]{}, err
+	}
+	return col.Decide(), nil
+}
+
+// DecideOutsideChangedCall is the single shared outside-write and pause decision
 // function for outside-of-test calls (and late background calls arriving after
 // the next test opened) after exact matching did not find an equal recording.
 //
@@ -796,7 +1000,7 @@ func DecideOutsideChangedCall[T any](
 	req OutsideChangedCallRequest[T],
 	candidates []T,
 ) OutsidePauseDecision[T] {
-	if len(candidates) == 0 || req.MockOf == nil || outsideGuardBypassed(db) || !hasAnyNonExemptDiff(req.Diffs) {
+	if len(candidates) == 0 || req.MockOf == nil || outsideGuardBypassed(db) || len(req.Diffs) == 0 {
 		return OutsidePauseDecision[T]{
 			Action:       OutsidePauseAsToday,
 			CurrentPause: -1,
@@ -1262,6 +1466,13 @@ func mocksAnswerEqualApartFromTimes(a, b *models.Mock) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
+	// Disk-spilled responses elide inline payload fields; fail safe as
+	// carrying data rather than comparing empty inline fields as equal.
+	// Fault mocks carry injected error behavior and cannot be treated as
+	// identical no-data heartbeats.
+	if a.HasSpilledResponse() || b.HasSpilledResponse() || a.Spec.Fault != nil || b.Spec.Fault != nil {
+		return false
+	}
 	tA, tB := models.PlaceOf(a), models.PlaceOf(b)
 
 	// HTTP/1.1
@@ -1284,13 +1495,34 @@ func mocksAnswerEqualApartFromTimes(a, b *models.Mock) bool {
 	if a.Spec.PostgresV3 != nil || b.Spec.PostgresV3 != nil {
 		return postgresV3EqualApartFromTimes(a.Spec.PostgresV3, tA, b.Spec.PostgresV3, tB)
 	}
-	// Structured fallback for MySQL, Mongo, PostgresV2, DNS.
+	// MongoDB (compare Message only, ignoring wire Header IDs and ReadDelay).
+	if len(a.Spec.MongoResponses) > 0 || len(b.Spec.MongoResponses) > 0 {
+		return mongoRespEqualApartFromTimes(a.Spec.MongoResponses, tA, b.Spec.MongoResponses, tB)
+	}
+	// Structured fallback for MySQL, PostgresV2, DNS.
 	ba, errA := marshalRemainingMockAnswer(a)
 	bb, errB := marshalRemainingMockAnswer(b)
 	if errA != nil || errB != nil {
 		return false
 	}
 	return AnswersEqualApartFromTimes(ba, tA, bb, tB)
+}
+
+func mongoRespEqualApartFromTimes(a []models.MongoResponse, tA time.Time, b []models.MongoResponse, tB time.Time) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		ba, errA := json.Marshal(a[i].Message)
+		bb, errB := json.Marshal(b[i].Message)
+		if errA != nil || errB != nil {
+			return false
+		}
+		if !AnswersEqualApartFromTimes(ba, tA, bb, tB) {
+			return false
+		}
+	}
+	return true
 }
 
 func postgresV3EqualApartFromTimes(a *models.PostgresV3Spec, tA time.Time, b *models.PostgresV3Spec, tB time.Time) bool {
@@ -1500,7 +1732,6 @@ func genericRespEqualApartFromTimes(a []models.Payload, tA time.Time, b []models
 
 type remainingMockAnswer struct {
 	MySQL      any `json:"mysql,omitempty"`
-	Mongo      any `json:"mongo,omitempty"`
 	PostgresV2 any `json:"pgv2,omitempty"`
 	DNS        any `json:"dns,omitempty"`
 }
@@ -1509,9 +1740,6 @@ func marshalRemainingMockAnswer(m *models.Mock) ([]byte, error) {
 	w := remainingMockAnswer{}
 	if len(m.Spec.MySQLResponses) > 0 {
 		w.MySQL = m.Spec.MySQLResponses
-	}
-	if len(m.Spec.MongoResponses) > 0 {
-		w.Mongo = m.Spec.MongoResponses
 	}
 	if len(m.Spec.PostgresResponsesV2) > 0 {
 		w.PostgresV2 = m.Spec.PostgresResponsesV2
