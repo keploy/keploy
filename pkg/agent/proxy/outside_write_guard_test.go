@@ -624,11 +624,20 @@ func TestOutsideWriteGuard_InOpenTest180CallsPauseN(t *testing.T) {
 				t.Fatalf("open-test single recording got %+v, want FallbackReleased", dec)
 			}
 
-			// New UUID -> Refuse(InOpenTestDisallowed), even on heartbeat.
-			uuidReq := hbReq
-			uuidReq.Diffs = []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindUUID}}
-			if dec := integrations.DecideInOpenTestOutsideChangedCall(db, uuidReq, []*models.Mock{hb1, hb2}); dec.Action != integrations.OutsidePauseRefuse || dec.Reason != integrations.OutsidePauseRefuseInOpenTestDisallowed {
-				t.Fatalf("open-test new UUID got %+v, want Refuse(InOpenTestDisallowed)", dec)
+			// New UUID on status-only heartbeat (no data) stays AsToday; on
+			// data-bearing shape refuses with InOpenTestDisallowed!
+			uuidHBReq := hbReq
+			uuidHBReq.Diffs = []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindUUID}}
+			if dec := integrations.DecideInOpenTestOutsideChangedCall(db, uuidHBReq, []*models.Mock{hb1, hb2}); dec.Action != integrations.OutsidePauseAsToday || dec.AnswersHasData {
+				t.Fatalf("open-test heartbeat new UUID got %+v, want AsToday(AnswersHasData=false)", dec)
+			}
+			uuidDataReq := integrations.OutsideChangedCallRequest[*models.Mock]{
+				ShapeKey: "http:PUT:/open180/uuid-data",
+				Diffs:    []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindUUID}},
+				MockOf:   func(m *models.Mock) *models.Mock { return m },
+			}
+			if dec := integrations.DecideInOpenTestOutsideChangedCall(db, uuidDataReq, cohorts["time_only"]); dec.Action != integrations.OutsidePauseRefuse || dec.Reason != integrations.OutsidePauseRefuseInOpenTestDisallowed {
+				t.Fatalf("open-test data-bearing new UUID got %+v, want Refuse(InOpenTestDisallowed)", dec)
 			}
 		})
 	}

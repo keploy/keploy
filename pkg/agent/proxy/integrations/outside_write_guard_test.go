@@ -1580,24 +1580,32 @@ func TestDecideInOpenTestOutsideChangedCall_PauseNWhileTestNPlus1Open(t *testing
 		})
 	}
 
-	t.Run("disallowed_diffs_always_refuse_without_ticking_off", func(t *testing.T) {
+	t.Run("disallowed_diffs_and_status_only_uuid_in_open_test", func(t *testing.T) {
 		db := newStubOutsideWriteDB(sched, models.RunOpen(1), false, true)
-		mBoot := makeHTTPMock("boot-1", base.Add(2*time.Second), 200, map[string]string{"ETag": `"v1"`}, `{"ok":true}`)
-		mP1 := makeHTTPMock("p1-1", base.Add(18*time.Second), 200, map[string]string{"ETag": `"v2"`}, `{"ok":true}`)
-		cohort := []*models.Mock{mBoot, mP1}
+		mBootData := makeHTTPMock("boot-data-1", base.Add(2*time.Second), 201, nil, `{"id":1}`)
+		mP1Data := makeHTTPMock("p1-data-1", base.Add(18*time.Second), 201, nil, `{"id":2}`)
+		dataCohort := []*models.Mock{mBootData, mP1Data}
 
+		mBootHB := makeHTTPMock("boot-hb-1", base.Add(2*time.Second), 200, map[string]string{"ETag": `"v1"`}, `{"ok":true}`)
+		mP1HB := makeHTTPMock("p1-hb-1", base.Add(18*time.Second), 200, map[string]string{"ETag": `"v2"`}, `{"ok":true}`)
+		mBootHB.Spec.HTTPReq = &models.HTTPReq{Method: models.Method("PUT")}
+		mP1HB.Spec.HTTPReq = &models.HTTPReq{Method: models.Method("PUT")}
+		hbCohort := []*models.Mock{mBootHB, mP1HB}
+
+		// Data-bearing new UUID, VerdictDifferent, VerdictUnclear, and mixed
+		// (time+UUID on data-bearing) MUST refuse without ticking off.
 		for _, tc := range []struct {
 			name  string
 			diffs []OutsideWriteDiff
 			cands []*models.Mock
 		}{
-			{"new_uuid_heartbeat", []OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindUUID}}, cohort},
-			{"different_single_recording", []OutsideWriteDiff{{Verdict: dynamicval.VerdictDifferent}}, []*models.Mock{mP1}},
-			{"unclear", []OutsideWriteDiff{{Verdict: dynamicval.VerdictUnclear}}, cohort},
-			{"mixed_time_and_uuid", []OutsideWriteDiff{
+			{"new_uuid_data_bearing", []OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindUUID}}, dataCohort},
+			{"different_single_recording", []OutsideWriteDiff{{Verdict: dynamicval.VerdictDifferent}}, []*models.Mock{mP1HB}},
+			{"unclear", []OutsideWriteDiff{{Verdict: dynamicval.VerdictUnclear}}, hbCohort},
+			{"mixed_time_and_uuid_data", []OutsideWriteDiff{
 				{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp},
 				{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindUUID},
-			}, cohort},
+			}, dataCohort},
 		} {
 			req := OutsideChangedCallRequest[*models.Mock]{
 				ShapeKey: "http:PUT:/open-test-disallowed-" + tc.name,
@@ -1617,9 +1625,38 @@ func TestDecideInOpenTestOutsideChangedCall_PauseNWhileTestNPlus1Open(t *testing
 			if err != nil || decS.Action != OutsidePauseRefuse || decS.Reason != OutsidePauseRefuseInOpenTestDisallowed {
 				t.Fatalf("%s stream got dec=%+v err=%v, want Refuse(InOpenTestDisallowed)", tc.name, decS, err)
 			}
-			if IsTickedOffForChangedOutsideCalls(db, nil, mBoot.Name) {
-				t.Fatalf("%s must not tick off %s", tc.name, mBoot.Name)
+			if IsTickedOffForChangedOutsideCalls(db, nil, mBootData.Name) {
+				t.Fatalf("%s must not tick off %s", tc.name, mBootData.Name)
 			}
+		}
+
+		// Status-only write (no data, rising ETag) with a new UUID stays AsToday;
+		// single-recording write with a new UUID stays FallbackReleased.
+		uuidReq := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey: "http:PUT:/open-test-hb-uuid",
+			Diffs:    []OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindUUID}},
+			MockOf:   func(m *models.Mock) *models.Mock { return m },
+		}
+		if dec := DecideInOpenTestOutsideChangedCall(db, uuidReq, hbCohort); dec.Action != OutsidePauseAsToday || dec.AnswersHasData {
+			t.Fatalf("status-only heartbeat with new UUID got %+v, want AsToday(AnswersHasData=false)", dec)
+		}
+		singleUUIDReq := uuidReq
+		singleUUIDReq.ShapeKey = "http:PUT:/open-test-single-uuid"
+		if dec := DecideInOpenTestOutsideChangedCall(db, singleUUIDReq, []*models.Mock{mP1Data}); dec.Action != OutsidePauseFallbackReleased {
+			t.Fatalf("single-recording write with new UUID got %+v, want FallbackReleased", dec)
+		}
+
+		// Empty candidates in BOTH slice and stream variants return AsToday (even for VerdictDifferent).
+		emptyReq := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey: "http:PUT:/open-test-empty",
+			Diffs:    []OutsideWriteDiff{{Verdict: dynamicval.VerdictDifferent}},
+			MockOf:   func(m *models.Mock) *models.Mock { return m },
+		}
+		if dec := DecideInOpenTestOutsideChangedCall(db, emptyReq, nil); dec.Action != OutsidePauseAsToday {
+			t.Fatalf("empty slice got %+v, want AsToday", dec)
+		}
+		if decS, err := DecideInOpenTestOutsideChangedCallStream(db, emptyReq, func(func(*models.Mock)) error { return nil }); err != nil || decS.Action != OutsidePauseAsToday {
+			t.Fatalf("empty stream got dec=%+v err=%v, want AsToday", decS, err)
 		}
 	})
 
@@ -1683,6 +1720,34 @@ func TestDecideInOpenTestOutsideChangedCall_PauseNWhileTestNPlus1Open(t *testing
 		dec2 := DecideInOpenTestOutsideChangedCall(db, req, []*models.Mock{mInWin, mP2})
 		if dec2.Action != OutsidePauseRefuse || dec2.Reason != OutsidePauseRefuseNoPresentPause {
 			t.Fatalf("second call must refuse rather than stealing Pause 2 mock: got %+v", dec2)
+		}
+	})
+
+	t.Run("unowned_worker_inside_overlapping_parallel_test_window_is_present", func(t *testing.T) {
+		overlapSched := models.NewWindowSchedule([]models.TestWindow{
+			{TestCase: "test-1", Start: base.Add(10 * time.Second), End: base.Add(15 * time.Second)},
+			{TestCase: "test-A", Start: base.Add(25 * time.Second), End: base.Add(35 * time.Second)},
+			{TestCase: "test-B", Start: base.Add(28 * time.Second), End: base.Add(38 * time.Second)},
+		})
+		// test-A (index 1, [25s, 35s]) is open; worker mock recorded at 30s lies
+		// inside test-A's window even though test-B started at 28s (RecordingPauseIndex == 3).
+		db := newStubOutsideWriteDB(overlapSched, models.RunOpen(1), false, true)
+		mOverlap := makeHTTPMock("worker-in-overlap-tA", base.Add(30*time.Second), 201, nil, `{"id":20}`)
+		mAfter := makeHTTPMock("worker-after-tA", base.Add(37*time.Second), 201, nil, `{"id":21}`)
+		req := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey: "http:POST:/worker-overlap-window",
+			Diffs:    []OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}},
+			MockOf:   func(m *models.Mock) *models.Mock { return m },
+		}
+
+		dec1 := DecideInOpenTestOutsideChangedCall(db, req, []*models.Mock{mOverlap, mAfter})
+		if dec1.Action != OutsidePauseServe || dec1.Mock != mOverlap {
+			t.Fatalf("overlap worker inside test-A window got %+v, want Serve(worker-in-overlap-tA)", dec1)
+		}
+		db.markUsed(mOverlap.Name)
+		dec2 := DecideInOpenTestOutsideChangedCall(db, req, []*models.Mock{mOverlap, mAfter})
+		if dec2.Action != OutsidePauseRefuse || dec2.Reason != OutsidePauseRefuseNoPresentPause {
+			t.Fatalf("after test-A window mock must not be stolen: got %+v", dec2)
 		}
 	})
 }

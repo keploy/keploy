@@ -112,13 +112,31 @@ func isInOpenTestOutsideDiffAllowed(d OutsideWriteDiff) bool {
 		(d.Verdict == dynamicval.VerdictAppMinted && d.Kind == dynamicval.KindTimestamp)
 }
 
-func allInOpenTestOutsideDiffsAllowed(diffs []OutsideWriteDiff) bool {
+func isInOpenTestOutsideAppMintedID(d OutsideWriteDiff) bool {
+	return !d.MarkedOrMasked && !d.ListOrderOnly &&
+		d.Verdict == dynamicval.VerdictAppMinted && d.Kind != dynamicval.KindTimestamp
+}
+
+// classifyInOpenTestDiffs categorizes an open-test outside write's diffs:
+//   - hardRefuse: any VerdictDifferent or VerdictUnclear (not marked/masked
+//     and not list-order-only) -- always refused immediately.
+//   - hasAppMintedID: at least one new app-made ID/UUID/token (and no
+//     hardRefuse) -- allowed as released when <2 recordings or recorded answers
+//     carry no data (status-only writes), and refused when answers carry data.
+//   - neither: time-only, marked/masked, and/or list-order-only -- obeys
+//     present-pause-only serving for data-bearing shapes.
+func classifyInOpenTestDiffs(diffs []OutsideWriteDiff) (hardRefuse bool, hasAppMintedID bool) {
 	for _, d := range diffs {
-		if !isInOpenTestOutsideDiffAllowed(d) {
-			return false
+		if isInOpenTestOutsideDiffAllowed(d) {
+			continue
 		}
+		if isInOpenTestOutsideAppMintedID(d) {
+			hasAppMintedID = true
+			continue
+		}
+		return true, false
 	}
-	return true
+	return false, hasAppMintedID
 }
 
 // OutsideAnswerKind identifies the protocol kind whose canonical server-receipt
@@ -1086,25 +1104,26 @@ type OutsidePauseCollector[T any] struct {
 	req   OutsideChangedCallRequest[T]
 	state *OutsidePauseState
 
-	bypass         bool
-	equalLikeOnly  bool
-	inOpenTest     bool
-	inTestRefuse   bool
-	curPause       int
-	sched          *models.WindowSchedule
-	hasSchedule    bool
-	cachedShape    shapeAnswerCacheEntry
-	hasCached      bool
-	totalCount     int
-	answersData    bool
-	hasFirstAns    bool
-	hasFirstBytes  bool
-	hasFirstFields bool
-	firstCand      T
-	firstMock      *models.Mock
-	firstAnsByte   []byte
-	firstAnsFields map[string]any
-	firstAnsTime   time.Time
+	bypass          bool
+	equalLikeOnly   bool
+	inOpenTest      bool
+	inTestRefuse    bool
+	inTestRefuseIfD bool
+	curPause        int
+	sched           *models.WindowSchedule
+	hasSchedule     bool
+	cachedShape     shapeAnswerCacheEntry
+	hasCached       bool
+	totalCount      int
+	answersData     bool
+	hasFirstAns     bool
+	hasFirstBytes   bool
+	hasFirstFields  bool
+	firstCand       T
+	firstMock       *models.Mock
+	firstAnsByte    []byte
+	firstAnsFields  map[string]any
+	firstAnsTime    time.Time
 
 	earlier         []trackedEarlierMock[T]
 	earlierOverflow bool
@@ -1160,18 +1179,24 @@ func NewOutsidePauseCollector[T any](db MockMemDb, req OutsideChangedCallRequest
 // for a changed call arriving while test n+1 is already open against outside-
 // of-test recordings of pause n (the pause immediately before the open test).
 //
-// Rules while a test is open:
-//   - Equal calls (len(Diffs) == 0) or bypassed guard: OutsidePauseAsToday.
-//   - Any new app-made ID/UUID/token or non-exempt changed/unclear value:
-//     OutsidePauseRefuse (OutsidePauseRefuseInOpenTestDisallowed), nothing
-//     ticked off.
+// Rules while a test is open (intended for writes only):
+//   - Equal calls (len(Diffs) == 0), empty candidates, or bypassed guard:
+//     OutsidePauseAsToday.
+//   - Any VerdictDifferent or VerdictUnclear (not marked/masked and not
+//     list-order-only): OutsidePauseRefuse
+//     (OutsidePauseRefuseInOpenTestDisallowed), nothing ticked off.
+//   - New app-made ID/UUID/token (VerdictAppMinted with Kind != KindTimestamp):
+//   - Single recorded answer (<2): OutsidePauseFallbackReleased.
+//   - Recorded answers carry no data (status-only write): OutsidePauseAsToday.
+//   - Recorded answers carry data: OutsidePauseRefuse
+//     (OutsidePauseRefuseInOpenTestDisallowed), nothing ticked off.
 //   - Time-only, marked/masked, or list-order-only differences:
 //   - Single recorded answer (<2): OutsidePauseFallbackReleased.
 //   - Recorded answers carry no data: OutsidePauseAsToday.
 //   - Recorded answers carry data: next UNUSED recording of present pause n
-//     (CurrentPauseIndex(db) == n while test n+1 is open); none left ->
-//     OutsidePauseRefuse, never stealing a later pause, never reusing a used
-//     recording, and never ticking off earlier pauses.
+//     (or an unowned worker recording inside open test n+1's own window);
+//     none left -> OutsidePauseRefuse, never stealing a later pause, never
+//     reusing a used recording, and never ticking off earlier pauses.
 func NewInOpenTestOutsidePauseCollector[T any](db MockMemDb, req OutsideChangedCallRequest[T]) *OutsidePauseCollector[T] {
 	c := &OutsidePauseCollector[T]{
 		db:         db,
@@ -1184,10 +1209,12 @@ func NewInOpenTestOutsidePauseCollector[T any](db MockMemDb, req OutsideChangedC
 		return c
 	}
 	c.curPause, c.sched, c.hasSchedule = CurrentPauseIndex(db)
-	if !allInOpenTestOutsideDiffsAllowed(req.Diffs) {
+	hardRefuse, hasAppMintedID := classifyInOpenTestDiffs(req.Diffs)
+	if hardRefuse {
 		c.inTestRefuse = true
 		return c
 	}
+	c.inTestRefuseIfD = hasAppMintedID
 	c.equalLikeOnly = true
 	c.state = resolveOutsidePauseState(db, req.State)
 	if entry, ok := c.state.lookupShape(req.ShapeKey); ok {
@@ -1213,7 +1240,7 @@ func (c *OutsidePauseCollector[T]) resolveAnswerKind(first, cur *models.Mock) Ou
 // Add observes one recorded outside-of-test candidate of the shape (used or
 // unused). Keeps O(1) memory regardless of cohort size.
 func (c *OutsidePauseCollector[T]) Add(cand T) {
-	if c.bypass || c.inTestRefuse || c.req.MockOf == nil {
+	if c.bypass || c.req.MockOf == nil {
 		return
 	}
 	mk := c.req.MockOf(cand)
@@ -1221,6 +1248,9 @@ func (c *OutsidePauseCollector[T]) Add(cand T) {
 		return
 	}
 	c.totalCount++
+	if c.inTestRefuse {
+		return
+	}
 
 	// Determine whether the shape's recorded answers carry data (differ in
 	// more than times and canonical per-kind server receipts). Once proven
@@ -1285,13 +1315,14 @@ func (c *OutsidePauseCollector[T]) Add(cand T) {
 	// eligible in the present pause (and overall when no WindowSchedule exists).
 	// When a test window n+1 is open (inOpenTest), an unowned worker recording
 	// captured inside open test n+1's own window [Start, End] also belongs to
-	// the present moment rather than a later pause (recordings strictly after
-	// Window(curPause).End remain later-pause and are never stolen).
+	// the present moment rather than a later pause -- even if parallel recorded
+	// tests overlapped and moved RecordingPauseIndex ahead of curPause+1.
+	// Recordings strictly after Window(curPause).End remain later-pause and are
+	// never stolen.
 	isPresent := placed && recPause == c.curPause
-	if !isPresent && c.inOpenTest && placed && recPause == c.curPause+1 &&
-		c.curPause >= 0 && c.curPause < c.sched.Len() {
-		winEnd := c.sched.Window(c.curPause).End
-		if !winEnd.IsZero() && !at.After(winEnd) {
+	if !isPresent && c.inOpenTest && placed && c.curPause >= 0 && c.curPause < c.sched.Len() {
+		win := c.sched.Window(c.curPause)
+		if !win.Start.IsZero() && !win.End.IsZero() && !at.Before(win.Start) && !at.After(win.End) {
 			isPresent = true
 		}
 	}
@@ -1403,7 +1434,7 @@ func (c *OutsidePauseCollector[T]) Decide() OutsidePauseDecision[T] {
 }
 
 func (c *OutsidePauseCollector[T]) decideInternal() (OutsidePauseDecision[T], bool) {
-	if c.bypass {
+	if c.bypass || c.totalCount == 0 {
 		return OutsidePauseDecision[T]{
 			Action:       OutsidePauseAsToday,
 			CurrentPause: c.curPause,
@@ -1413,12 +1444,6 @@ func (c *OutsidePauseCollector[T]) decideInternal() (OutsidePauseDecision[T], bo
 		return OutsidePauseDecision[T]{
 			Action:       OutsidePauseRefuse,
 			Reason:       OutsidePauseRefuseInOpenTestDisallowed,
-			CurrentPause: c.curPause,
-		}, false
-	}
-	if c.totalCount == 0 {
-		return OutsidePauseDecision[T]{
-			Action:       OutsidePauseAsToday,
 			CurrentPause: c.curPause,
 		}, false
 	}
@@ -1447,6 +1472,18 @@ func (c *OutsidePauseCollector[T]) decideInternal() (OutsidePauseDecision[T], bo
 		return OutsidePauseDecision[T]{
 			Action:         OutsidePauseAsToday,
 			AnswersHasData: false,
+			CurrentPause:   c.curPause,
+		}, false
+	}
+
+	// Inside an open test, a new app-made ID/UUID/token on a data-bearing
+	// write is always refused with nothing ticked off (status-only writes with
+	// !hasData and single-recording shapes already returned above).
+	if c.inTestRefuseIfD {
+		return OutsidePauseDecision[T]{
+			Action:         OutsidePauseRefuse,
+			Reason:         OutsidePauseRefuseInOpenTestDisallowed,
+			AnswersHasData: true,
 			CurrentPause:   c.curPause,
 		}, false
 	}
@@ -1704,17 +1741,12 @@ func DecideInOpenTestOutsideChangedCall[T any](
 			CurrentPause: -1,
 		}
 	}
-	if !allInOpenTestOutsideDiffsAllowed(req.Diffs) {
-		curPause, _, _ := CurrentPauseIndex(db)
-		return OutsidePauseDecision[T]{
-			Action:       OutsidePauseRefuse,
-			Reason:       OutsidePauseRefuseInOpenTestDisallowed,
-			CurrentPause: curPause,
-		}
-	}
 	col := NewInOpenTestOutsidePauseCollector(db, req)
 	for i := range candidates {
 		col.Add(candidates[i])
+		if col.inTestRefuse && col.totalCount > 0 {
+			break
+		}
 	}
 	return col.Decide()
 }
@@ -1732,14 +1764,6 @@ func DecideInOpenTestOutsideChangedCallStream[T any](
 		return OutsidePauseDecision[T]{
 			Action:       OutsidePauseAsToday,
 			CurrentPause: -1,
-		}, nil
-	}
-	if !allInOpenTestOutsideDiffsAllowed(req.Diffs) {
-		curPause, _, _ := CurrentPauseIndex(db)
-		return OutsidePauseDecision[T]{
-			Action:       OutsidePauseRefuse,
-			Reason:       OutsidePauseRefuseInOpenTestDisallowed,
-			CurrentPause: curPause,
 		}, nil
 	}
 	col := NewInOpenTestOutsidePauseCollector(db, req)
