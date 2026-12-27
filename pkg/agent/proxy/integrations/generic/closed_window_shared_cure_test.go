@@ -2,6 +2,8 @@ package generic_test
 
 import (
 	"context"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -124,6 +126,60 @@ func TestGeneric_ClosedWindowSharedCure_SQLServerTDSAndGapVsOpenParity(t *testin
 			t.Fatalf("call 2 parity mismatch: gap=(ok=%v resp=%q err=%v) open=(ok=%v resp=%q err=%v), want both refused",
 				okGap2, decodeGenericRespData(t, respGap2), errGap2,
 				okOpen2, decodeGenericRespData(t, respOpen2), errOpen2)
+		}
+	})
+
+	t.Run("b2_outside_cache_6000_recordings_1_and_200_callers_in_gap", func(t *testing.T) {
+		const nRecs = 6000
+		pool := make([]*models.Mock, 0, nRecs)
+		for i := 0; i < nRecs; i++ {
+			m := mkGenericPauseTextMock(
+				fmt.Sprintf("cw-gen-6k-%05d", i),
+				fmt.Sprintf("GET /gen-item/%d", i),
+				fmt.Sprintf("VAL-%d", i),
+				baseTS.Add(22*time.Second+time.Duration(i)*time.Microsecond),
+				nil,
+			)
+			pool = append(pool, m)
+		}
+		t1Own := mkFinalReviewBinMock("cw-gen-6k-t1", []byte("GET /t1"), []byte("t1"), baseTS.Add(15*time.Second), models.LifetimePerTest)
+
+		mm := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		seedGenericPauseSchedule(mm, baseTS, []time.Duration{10 * time.Second, 30 * time.Second}, 10*time.Second)
+		mm.SetMocksWithWindow([]*models.Mock{t1Own}, pool, models.BaseTime, baseTS.Add(time.Hour))
+		mm.SetFilteredMocksWithWindow([]*models.Mock{t1Own}, baseTS.Add(10*time.Second), baseTS.Add(20*time.Second))
+		mm.CloseActiveTestWindow()
+
+		// 1-caller warm-up builds the cached outside snapshot once.
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("GET /gen-item/0")}, mm); err != nil || !ok || decodeGenericRespData(t, resp) != "VAL-0" {
+			t.Fatalf("1-caller warm-up failed: ok=%v resp=%q err=%v", ok, decodeGenericRespData(t, resp), err)
+		}
+
+		// 200 concurrent callers in the gap MUST hit the cached snapshot.
+		start := time.Now()
+		var wg sync.WaitGroup
+		errCh := make(chan error, 200)
+		for i := 0; i < 200; i++ {
+			idx := i
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte(fmt.Sprintf("GET /gen-item/%d", idx))}, mm)
+				want := fmt.Sprintf("VAL-%d", idx)
+				if err != nil || !ok || decodeGenericRespData(t, resp) != want {
+					errCh <- fmt.Errorf("caller %d: ok=%v resp=%q err=%v want %q", idx, ok, decodeGenericRespData(t, resp), err, want)
+				}
+			}()
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatal(err)
+		}
+		if elapsed := time.Since(start); elapsed > 10*time.Second {
+			t.Fatalf("200 concurrent generic gap callers at 6,000 recordings took %v (cache regression?)", elapsed)
 		}
 	})
 }

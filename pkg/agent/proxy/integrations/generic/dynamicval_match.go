@@ -2445,11 +2445,13 @@ func (s *genericDynamicEchoState) getOrBuildStagedSnapshot(db integrations.MockM
 	}
 	classified := make([]classifiedMock, 0, len(mocks))
 	nFilt, nOwn, nBg := 0, 0, 0
+	mockReplay := integrations.MockReplaySession(db)
+	inOpenTest := !integrations.OutsideTestView(db)
 	for _, m := range mocks {
 		if m == nil || m.Kind != models.GENERIC {
 			continue
 		}
-		if integrations.InBackground(db, m.Name) {
+		if integrations.InBackground(db, m.Name) || (!m.TestModeInfo.IsFiltered && !mockReplay && inOpenTest && integrations.IsOutsideEveryTestRecording(db, m)) {
 			nBg++
 			classified = append(classified, classifiedMock{mock: m, kind: 1})
 		} else if m.TestModeInfo.IsFiltered {

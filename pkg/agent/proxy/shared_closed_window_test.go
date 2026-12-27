@@ -426,4 +426,373 @@ func TestClosedWindowSharedCure_HTTP11_DefaultModeAndGapVsOpenParity(t *testing.
 			t.Fatalf("pause 1 gap extra POST /hb MUST refuse (never steal hb2): got (%d, %q)", st2, body2)
 		}
 	})
+
+	t.Run("q20_real_http_parser_a_a_b_and_q18_plain_ok_repeat_in_gap", func(t *testing.T) {
+		t1 := makeOutsidePauseTestMock("cw-q20-t1", "/t/1", `{"t":1}`, base.Add(12*time.Second))
+		recA := makeOutsidePauseHTTPMock("cw-q20-a", "/orders",
+			fmt.Sprintf(`{"tenant":"alpha","id":%q}`, uuidFor(801, 1)), `{"order":"A-101"}`, base.Add(20*time.Second))
+		recB := makeOutsidePauseHTTPMock("cw-q20-b", "/orders",
+			fmt.Sprintf(`{"tenant":"beta","id":%q}`, uuidFor(802, 1)), `{"order":"B-202"}`, base.Add(21*time.Second))
+		ok1 := makeOutsidePauseHTTPMock("cw-q18-ok1", "/ping",
+			fmt.Sprintf(`{"at":%q,"svc":"worker"}`, base.Add(22*time.Second).Format(time.RFC3339)),
+			`{"ok":true}`, base.Add(22*time.Second))
+		ok2 := makeOutsidePauseHTTPMock("cw-q18-ok2", "/ping",
+			fmt.Sprintf(`{"at":%q,"svc":"worker"}`, base.Add(23*time.Second).Format(time.RFC3339)),
+			`{"ok":true}`, base.Add(23*time.Second))
+
+		mm, _ := setupOutsidePauseStore(t, windows, []*models.Mock{t1}, []*models.Mock{recA, recB, ok1, ok2})
+		mm.SetExactMatching(true)
+		liveNow := base.Add(24 * time.Hour)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		parser := httpint.New(zap.NewNop())
+
+		mm.SetFilteredMocksWithWindow([]*models.Mock{t1}, windows[0].Start, windows[0].End)
+		mm.CloseActiveTestWindow()
+
+		hdr := map[string]string{"Content-Type": "application/json"}
+		// Q20 A, A, B through real HTTP/1.1 parser:
+		st1, b1 := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/orders", hdr,
+			fmt.Sprintf(`{"tenant":"alpha","id":%q}`, uuidFor(901, 1)))
+		if st1 != http.StatusOK || b1 != `{"order":"A-101"}` {
+			t.Fatalf("Q20 call 1 (A): got (%d, %q), want (200, A-101)", st1, b1)
+		}
+		st2, b2 := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/orders", hdr,
+			fmt.Sprintf(`{"tenant":"alpha","id":%q}`, uuidFor(901, 2)))
+		if st2 == http.StatusOK {
+			t.Fatalf("Q20 call 2 (extra A) MUST refuse (never steal B-202): got (%d, %q)", st2, b2)
+		}
+		st3, b3 := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/orders", hdr,
+			fmt.Sprintf(`{"tenant":"beta","id":%q}`, uuidFor(902, 1)))
+		if st3 != http.StatusOK || b3 != `{"order":"B-202"}` {
+			t.Fatalf("Q20 call 3 (B): got (%d, %q), want (200, B-202)", st3, b3)
+		}
+
+		// Q18 plain-OK heartbeat repeats 1, 2, 3, 3, 3 in closed-window gap:
+		for i := 0; i < 5; i++ {
+			st, body := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/ping", hdr,
+				fmt.Sprintf(`{"at":%q,"svc":"worker"}`, liveNow.Add(time.Duration(i)*time.Second).Format(time.RFC3339)))
+			if st != http.StatusOK || body != `{"ok":true}` {
+				t.Fatalf("Q18 plain-OK heartbeat call %d: got (%d, %q), want (200, ok)", i+1, st, body)
+			}
+		}
+	})
 }
+
+func TestClosedWindowSharedCure_B1_StartupRestoreAndSDKScopeClose(t *testing.T) {
+	t.Setenv(provenswitch.Env, "")
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	windows := []models.TestWindow{
+		{TestCase: "test-1", Start: base.Add(10 * time.Second), End: base.Add(15 * time.Second)},
+		{TestCase: "test-2", Start: base.Add(30 * time.Second), End: base.Add(35 * time.Second)},
+	}
+
+	t.Run("http_startup_per_test_mock_restored_across_test_1_and_test_2_gaps", func(t *testing.T) {
+		boot := makeOutsidePauseTestMock("cw-b1-boot-http", "/settings", `{"cfg":"v1"}`, base.Add(2*time.Second))
+		t1 := makeOutsidePauseTestMock("cw-b1-t1-http", "/t/1", `{"t":1}`, base.Add(12*time.Second))
+		t2 := makeOutsidePauseTestMock("cw-b1-t2-http", "/t/2", `{"t":2}`, base.Add(32*time.Second))
+
+		mm, _ := setupOutsidePauseStore(t, windows, []*models.Mock{boot, t1, t2}, nil)
+		mm.SetExactMatching(true)
+		parser := httpint.New(zap.NewNop())
+
+		// Boot consumes LifetimePerTest startup mock via DeleteFilteredMock -> startup tier.
+		st0, b0 := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "api.pause.local", "/settings", nil, "")
+		if st0 != http.StatusOK || b0 != `{"cfg":"v1"}` {
+			t.Fatalf("boot call: got (%d, %q), want (200, cfg v1)", st0, b0)
+		}
+
+		// Test 1 stages (restoring reusable startup mock) then closes -> Gap 1 MUST still answer!
+		mm.SetMocksWithWindow([]*models.Mock{boot, t1}, nil, windows[0].Start, windows[0].End)
+		mm.CloseActiveTestWindow()
+		st1, b1 := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "api.pause.local", "/settings", nil, "")
+		if st1 != http.StatusOK || b1 != `{"cfg":"v1"}` {
+			t.Fatalf("gap 1 after test 1 restore: got (%d, %q), want (200, cfg v1)", st1, b1)
+		}
+
+		// Test 2 stages (restoring startup mock again) then closes -> Gap 2 MUST still answer!
+		mm.SetMocksWithWindow([]*models.Mock{boot, t2}, nil, windows[1].Start, windows[1].End)
+		mm.CloseActiveTestWindow()
+		st2, b2 := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "api.pause.local", "/settings", nil, "")
+		if st2 != http.StatusOK || b2 != `{"cfg":"v1"}` {
+			t.Fatalf("gap 2 after test 2 restore: got (%d, %q), want (200, cfg v1)", st2, b2)
+		}
+	})
+
+	t.Run("sdk_scope_close_clears_unscoped_spent_for_count_2_between_scopes", func(t *testing.T) {
+		boot := makeOutsidePauseTestMock("cw-sdk-boot", "/boot", `{"ok":1}`, base.Add(2*time.Second))
+		t1 := makeOutsidePauseTestMock("cw-sdk-t1", "/t/1", `{"t":1}`, base.Add(12*time.Second))
+
+		mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetMocksWithWindow([]*models.Mock{boot, t1}, nil, models.BaseTime, base.Add(time.Hour))
+		mm.SetExactMatching(true)
+		mm.SetScopedSuite(true)
+
+		if !mm.DeleteFilteredMock(*boot) {
+			t.Fatal("initial between-scopes DeleteFilteredMock returned false")
+		}
+		if !mm.MockSpent(boot.Name) {
+			t.Fatal("expected MockSpent(cw-sdk-boot) == true before scope close")
+		}
+
+		// Open and close SDK scope -> scope close restages and clears unscopedSpent.
+		mm.SetScopeMocks([]*models.Mock{t1}, nil, true)
+		mm.SetScopeMocks([]*models.Mock{boot, t1}, nil, false)
+		if mm.MockSpent(boot.Name) {
+			t.Fatal("SDK scope close must clear unscopedSpent so -count=2 between scopes can answer")
+		}
+		pool, _, ok := integrations.OutsideTestPool(mm, models.HTTP)
+		if !ok || !outsidePoolHasName(pool, boot.Name) {
+			t.Fatalf("after SDK scope close, OutsideTestPool must include %s; got ok=%v names=%v", boot.Name, ok, mockNamesOf(pool))
+		}
+	})
+
+	t.Run("q17_random_fast_vs_full_parity_across_window_transitions", func(t *testing.T) {
+		p0 := makeOutsidePauseHTTPMock("cw-q17-p0", "/q17", `{"k":0}`, `{"r":0}`, base.Add(2*time.Second))
+		p1a := makeOutsidePauseHTTPMock("cw-q17-p1a", "/q17", `{"k":1}`, `{"r":1}`, base.Add(18*time.Second))
+		p1b := makeOutsidePauseHTTPMock("cw-q17-p1b", "/q17", `{"k":2}`, `{"r":2}`, base.Add(20*time.Second))
+		p2 := makeOutsidePauseHTTPMock("cw-q17-p2", "/q17", `{"k":3}`, `{"r":3}`, base.Add(40*time.Second))
+		t1 := makeOutsidePauseTestMock("cw-q17-t1", "/t/1", `{"t":1}`, base.Add(12*time.Second))
+		t2 := makeOutsidePauseTestMock("cw-q17-t2", "/t/2", `{"t":2}`, base.Add(32*time.Second))
+
+		mm, _ := setupOutsidePauseStore(t, windows, []*models.Mock{t1, t2}, []*models.Mock{p0, p1a, p1b, p2})
+		mm.SetExactMatching(true)
+		all := []*models.Mock{p0, p1a, p1b, p2}
+		// Deterministic LCG across 60 phase/consume transitions.
+		state := uint64(0x5eed1234)
+		next := func(n int) int {
+			state = state*6364136223846793005 + 1442695040888963407
+			return int((state >> 33) % uint64(n))
+		}
+		usedExpected := map[string]bool{}
+		for step := 0; step < 60; step++ {
+			switch next(5) {
+			case 0:
+				mm.SetFilteredMocksWithWindow([]*models.Mock{t1}, windows[0].Start, windows[0].End)
+				delete(usedExpected, p0.Name)
+			case 1:
+				mm.SetFilteredMocksWithWindow([]*models.Mock{t2}, windows[1].Start, windows[1].End)
+				delete(usedExpected, p0.Name)
+			case 2:
+				mm.CloseActiveTestWindow()
+			case 3:
+				mk := all[next(len(all))]
+				if integrations.IsOutsideTest(mm) {
+					if mm.MarkMockAsUsed(*mk) {
+						usedExpected[mk.Name] = true
+					}
+				}
+			case 4:
+				mk := all[next(len(all))]
+				if integrations.IsOutsideTest(mm) {
+					if mm.UpdateUnFilteredMock(mk, mk.ShallowCopy()) {
+						usedExpected[mk.Name] = true
+					}
+				}
+			}
+			// Fast predicate IsOutsideTest MUST equal OutsideTestPool ok and OutsideTestView and heldScope.
+			fast := integrations.IsOutsideTest(mm)
+			view := integrations.OutsideTestView(mm)
+			pool, _, fullOK := integrations.OutsideTestPool(mm, models.HTTP)
+			call := mm.MarkCallRound()
+			held, _ := mm.HoldToRound(call)
+			heldFast := integrations.IsOutsideTest(held)
+			if fast != fullOK || fast != view || fast != heldFast {
+				t.Fatalf("step %d parity mismatch: IsOutsideTest=%v OutsideTestView=%v OutsideTestPool.ok=%v held=%v",
+					step, fast, view, fullOK, heldFast)
+			}
+			if fast {
+				// Unused mocks must always precede used mocks in OutsideTestPool.
+				seenUsed := false
+				for _, mk := range pool {
+					u := mm.OutsideUsed(mk.Name)
+					if u != usedExpected[mk.Name] {
+						t.Fatalf("step %d OutsideUsed(%s)=%v want %v", step, mk.Name, u, usedExpected[mk.Name])
+					}
+					if u {
+						seenUsed = true
+					} else if seenUsed {
+						t.Fatalf("step %d unused mock %s appeared after used mock in pool %v", step, mk.Name, mockNamesOf(pool))
+					}
+				}
+			}
+		}
+	})
+
+	t.Run("message_delivery_stays_single_consume_across_staging", func(t *testing.T) {
+		t.Cleanup(models.RegisterMessageDelivery(models.HTTP, func(mk *models.Mock) bool {
+			return mk != nil && mk.Spec.Metadata["msg_delivery"] == "1"
+		}))
+
+		deliv := makeOutsidePauseTestMock("cw-deliv-boot", "/sqs/recv", `{"msg":"only-once"}`, base.Add(2*time.Second))
+		deliv.Spec.Metadata["msg_delivery"] = "1"
+		t1 := makeOutsidePauseTestMock("cw-deliv-t1", "/t/1", `{"t":1}`, base.Add(12*time.Second))
+		t2 := makeOutsidePauseTestMock("cw-deliv-t2", "/t/2", `{"t":2}`, base.Add(32*time.Second))
+
+		mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SetMocksWithWindow([]*models.Mock{deliv, t1, t2}, nil, models.BaseTime, base.Add(time.Hour))
+		mm.CloseActiveTestWindow()
+		mm.SeedRecordedWindows(windows)
+		mm.SetExactMatching(true)
+		if !mm.DeleteFilteredMock(*deliv) {
+			t.Fatal("boot consume of message delivery must succeed once")
+		}
+		if !mm.MockSpent(deliv.Name) || !mm.bootConsumed(deliv) {
+			t.Fatalf("boot-consumed message delivery must be marked spent and bootConsumed; spent=%v boot=%v", mm.MockSpent(deliv.Name), mm.bootConsumed(deliv))
+		}
+		// Staging Test 1 and closing into Gap 1 must NOT restore a single-consume message delivery.
+		mm.SetFilteredMocksWithWindow([]*models.Mock{t1}, windows[0].Start, windows[0].End)
+		mm.CloseActiveTestWindow()
+		if !mm.MockSpent(deliv.Name) || !mm.bootConsumed(deliv) {
+			t.Fatalf("message delivery must stay spent across test staging boundaries; spent=%v boot=%v", mm.MockSpent(deliv.Name), mm.bootConsumed(deliv))
+		}
+		if mm.DeleteFilteredMock(*deliv) {
+			t.Fatal("second consume of boot-consumed message delivery after test staging must be refused")
+		}
+	})
+
+	t.Run("reset_clears_testFiredAtomic_and_baseWrap_forwards_IsScopedSuite", func(t *testing.T) {
+		t1 := makeOutsidePauseTestMock("cw-rst-t1", "/t/1", `{"t":1}`, base.Add(12*time.Second))
+		mm, _ := setupOutsidePauseStore(t, windows, []*models.Mock{t1}, nil)
+		mm.SetExactMatching(true)
+		mm.SetFilteredMocksWithWindow([]*models.Mock{t1}, windows[0].Start, windows[0].End)
+		mm.CloseActiveTestWindow()
+		if !mm.testFiredAtomic.Load() || !integrations.IsOutsideTest(mm) {
+			t.Fatal("expected testFiredAtomic=true and IsOutsideTest=true in closed gap before ResetForReplaySession")
+		}
+		mm.ResetForReplaySession()
+		if mm.testFiredAtomic.Load() {
+			t.Fatal("ResetForReplaySession must clear testFiredAtomic immediately")
+		}
+		// Set 2 initial staging without SeedRecordedWindows consumes boundaryPending and clears testWindows.
+		mm.SetMocksWithWindow([]*models.Mock{t1}, nil, models.BaseTime, time.Time{})
+		if integrations.IsOutsideTest(mm) {
+			t.Fatal("after ResetForReplaySession + unscheduled Set 2 initial staging, IsOutsideTest must return false")
+		}
+		mm.SetScopedSuite(true)
+		call := mm.MarkCallRound()
+		held, _ := mm.HoldToRound(call)
+		if !integrations.IsScopedSuite(held) {
+			t.Fatal("heldScope must forward IsScopedSuite=true")
+		}
+		wrapped := &baseMockDbWrap{MockMemDb: mm}
+		if !integrations.IsScopedSuite(wrapped) {
+			t.Fatal("BaseMockDb wrapper must forward IsScopedSuite=true")
+		}
+	})
+}
+
+// TestClosedWindowSharedCure_PreSendAnnouncedGateClosed verifies the exact
+// "next test announced, its recordings served (ServeExactTestPreSend), gate
+// still closed" state (INBOX 13:16 #3):
+//   - CurrentPauseIndex reports Pause 1 (between Test 1 and Test 2), never Pause 2.
+//   - Every store and heldScope door reports outside=true, IsTestWindowActive=false,
+//     and MockSpent reflects the gap pool (preSendPool), even when TrackerAhead is
+//     true for the announced test.
+//   - Once ReleaseExactTest opens the gate, fresh calls flip cleanly to inside Test 2.
+func TestClosedWindowSharedCure_PreSendAnnouncedGateClosed(t *testing.T) {
+	base := time.Date(2026, 12, 27, 13, 0, 0, 0, time.UTC)
+	windows := []models.TestWindow{
+		{TestCase: "test-1", Start: base.Add(10 * time.Second), End: base.Add(15 * time.Second)},
+		{TestCase: "test-2", Start: base.Add(30 * time.Second), End: base.Add(35 * time.Second)},
+	}
+	p1 := makeOutsidePauseTestMock("cw-ps-p1", "/gap", `{"r":"p1"}`, base.Add(20*time.Second))
+	t1 := makeOutsidePauseTestMock("cw-ps-t1", "/t/1", `{"t":1}`, base.Add(12*time.Second))
+	t2 := makeOutsidePauseTestMock("cw-ps-t2", "/t/2", `{"t":2}`, base.Add(32*time.Second))
+
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.ResetForReplaySession()
+	mm.ArmSetFence()
+	mm.SeedRecordedWindows(windows)
+	mm.SetMocksWithWindow([]*models.Mock{t1, t2}, []*models.Mock{p1}, models.BaseTime, base.Add(time.Hour))
+	mm.SetExactMatching(true)
+	mm.ServeExactPool(models.PoolKeyNone, []string{p1.Name})
+
+	// Run Test 1 and close into Pause 1, spending p1 in Pause 1.
+	mm.SetFilteredMocksWithWindow([]*models.Mock{t1}, windows[0].Start, windows[0].End)
+	mm.ServeExactTest("test-1", []*models.Mock{t1})
+	mm.CloseActiveTestWindow()
+	mm.ServeExactPool(models.PoolKeyNone, []string{p1.Name})
+	if !mm.DeleteUnFilteredMock(*p1) {
+		t.Fatal("Pause 1 consume of p1 must succeed")
+	}
+	if !mm.MockSpent(p1.Name) {
+		t.Fatalf("MockSpent(mm, p1) must be true right after Pause 1 consume; view=%v outside=%v", mm.exactView() != nil, mm.outsideNow() != nil)
+	}
+
+	// Now stage + serve Test 2's recordings with ServeExactTestPreSend while
+	// the pre-send gate is STILL CLOSED (announced, recordings served, gate closed).
+	mm.SetFilteredMocksWithWindow([]*models.Mock{t2}, windows[1].Start, windows[1].End)
+	mm.ServeExactTestPreSend("test-2", []*models.Mock{t2}, nil, true, nil, []string{p1.Name})
+
+	// Present pause MUST be Pause 1 (immediately before Test 2), never Pause 2.
+	if pause, _, ok := integrations.CurrentPauseIndex(mm); !ok || pause != 1 {
+		t.Fatalf("during ServeExactTestPreSend(test-2): CurrentPauseIndex(mm) = (%d, %v), want (1, true)", pause, ok)
+	}
+	// Every direct MockManager door MUST report outside=true and MockSpent(p1)=true.
+	if !integrations.IsOutsideTest(mm) || !integrations.OutsideTestView(mm) || mm.IsTestWindowActive() {
+		t.Fatalf("direct doors during preSend: IsOutsideTest=%v OutsideTestView=%v IsTestWindowActive=%v, want (true, true, false)",
+			integrations.IsOutsideTest(mm), integrations.OutsideTestView(mm), mm.IsTestWindowActive())
+	}
+	if _, _, ok := integrations.OutsideTestPool(mm, models.HTTP); !ok {
+		t.Fatal("OutsideTestPool(mm) must return ok=true while preSend gate is closed")
+	}
+	if !mm.MockSpent(p1.Name) {
+		vNow := mm.activeReadView()
+		t.Fatalf("MockSpent(mm, p1) must remain true while preSend gate is closed; vNow.test=%q psp=%v outside=%v epoch=%d stEpoch=%v",
+			vNow.test, vNow.isPreSendPool, vNow.outside != nil, vNow.epoch.Load(), mm.outsideNow())
+	}
+
+	// Held call marked while preSend gate is closed (both with TrackerAhead=false and forced TrackerAhead=true):
+	for _, forceAhead := range []bool{false, true} {
+		call := mm.MarkCallRound()
+		held, _ := mm.HoldToRound(call)
+		if forceAhead {
+			if hs, ok := held.(*heldScope); ok {
+				hs.trackerAhead = true
+				hs.g.readIn = nil
+			}
+		}
+		if pause, _, ok := integrations.CurrentPauseIndex(held); !ok || pause != 1 {
+			t.Fatalf("forceAhead=%v: CurrentPauseIndex(held) = (%d, %v), want (1, true)", forceAhead, pause, ok)
+		}
+		if !integrations.IsOutsideTest(held) || !integrations.OutsideTestView(held) {
+			t.Fatalf("forceAhead=%v: held outside doors = (IsOutsideTest=%v, OutsideTestView=%v), want (true, true)",
+				forceAhead, integrations.IsOutsideTest(held), integrations.OutsideTestView(held))
+		}
+		if _, _, ok := integrations.OutsideTestPool(held, models.HTTP); !ok {
+			t.Fatalf("forceAhead=%v: OutsideTestPool(held) must return ok=true", forceAhead)
+		}
+		if hs, ok := held.(*heldScope); ok {
+			if hs.TrackerAhead() {
+				t.Fatalf("forceAhead=%v: heldScope.TrackerAhead() must be false while preSend gate is closed", forceAhead)
+			}
+			if hs.IsTestWindowActive() {
+				t.Fatalf("forceAhead=%v: heldScope.IsTestWindowActive() must be false while preSend gate is closed", forceAhead)
+			}
+			if !hs.MockSpent(p1.Name) {
+				t.Fatalf("forceAhead=%v: heldScope.MockSpent(p1) must be true while preSend gate is closed", forceAhead)
+			}
+		}
+	}
+
+	// Release the pre-send gate -> fresh call flips cleanly to inside Test 2.
+	mm.ReleaseExactTest("test-2", time.Now())
+	if integrations.IsOutsideTest(mm) || integrations.OutsideTestView(mm) || !mm.IsTestWindowActive() {
+		t.Fatalf("after ReleaseExactTest: IsOutsideTest=%v OutsideTestView=%v IsTestWindowActive=%v, want (false, false, true)",
+			integrations.IsOutsideTest(mm), integrations.OutsideTestView(mm), mm.IsTestWindowActive())
+	}
+	if _, _, ok := integrations.OutsideTestPool(mm, models.HTTP); ok {
+		t.Fatal("after ReleaseExactTest, OutsideTestPool(mm) must return ok=false")
+	}
+}
+
+type baseMockDbWrap struct {
+	integrations.MockMemDb
+}
+
+func (w *baseMockDbWrap) BaseMockDb() integrations.MockMemDb { return w.MockMemDb }

@@ -26,21 +26,31 @@ type ScopedSuiteReader interface {
 	IsScopedSuite() bool
 }
 
-// IsScopedSuite reports whether db is an SDK-scoped mock-replay suite.
+// IsScopedSuite reports whether db (or an underlying store unwrapped via
+// BaseMockDb) is an SDK-scoped mock-replay suite.
 func IsScopedSuite(db MockMemDb) bool {
-	if db == nil {
-		return false
-	}
-	if r, ok := db.(ScopedSuiteReader); ok {
-		return r.IsScopedSuite()
+	type baseProvider interface{ BaseMockDb() MockMemDb }
+	for depth := 0; db != nil && depth < maxPauseUnwrapDepth; depth++ {
+		if r, ok := db.(ScopedSuiteReader); ok {
+			return r.IsScopedSuite()
+		}
+		bp, ok := db.(baseProvider)
+		if !ok {
+			return false
+		}
+		next := bp.BaseMockDb()
+		if next == nil || next == db {
+			return false
+		}
+		db = next
 	}
 	return false
 }
 
 // OutsideTestView reports whether db is currently serving NO test's view
-// (before the first test, between tests, after the last test, or in a scoped
-// SDK mock-replay suite outside any open test scope where OutsideTestPool
-// returns ok=true).
+// (before the first test, between tests, after the last test, in a closed
+// test-window gap of default-mode keploy test, or in a scoped SDK mock-replay
+// suite outside any open test scope where OutsideTestPool returns ok=true).
 //
 // All parsers share this single predicate so outside-of-test fallback
 // selection never fires while an open test's view is being served (sv.Test != ""),

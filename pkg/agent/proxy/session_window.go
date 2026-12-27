@@ -468,9 +468,10 @@ func (m *MockManager) RangeSessionMocksWithKey(ix *integrations.MockIndex, key s
 func (m *MockManager) rangeSessionMocksWithKeyIn(v *exactView, ix *integrations.MockIndex, key string, fn func(*models.Mock) bool) error {
 	// Without exact serving a tree's walk passes over what it holds and does
 	// not serve (TreeDb.serves), as GetStartupMocks does.
+	hideUnscoped := v == nil && m.hidesUnscopedSpent()
 	walk := func(db *TreeDb, fn func(*models.Mock) bool) {
 		db.rangeKeyed(ix, key, func(mk *models.Mock) bool {
-			if !db.serves(mk) || m.unscopedHidden(mk) {
+			if !db.serves(mk) || (hideUnscoped && m.isUnscopedSpent(mk.Name)) {
 				return true
 			}
 			return fn(mk)

@@ -1192,8 +1192,9 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 				// (d) dynamicval app-made or unclear look-alikes.
 				var ownUnfiltered []*models.Mock
 				var bgUnfiltered []*models.Mock
+				inOpenTest := !outside && !integrations.OutsideTestView(mockDb)
 				for _, m := range unfilteredMocks {
-					if integrations.InBackground(mockDb, m.Name) {
+					if integrations.InBackground(mockDb, m.Name) || (!m.TestModeInfo.IsFiltered && !mockReplay && inOpenTest && integrations.IsOutsideEveryTestRecording(mockDb, m)) {
 						if hasGenericMorePagesMark(m.Spec.GenericResponses) && isPagedBgLent(mockDb, m) {
 							continue
 						}

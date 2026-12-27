@@ -8356,11 +8356,14 @@ func (m *MockManager) isOutsideTestUnscoped(suiteScoped bool) bool {
 	open := m.scopeOpen
 	active := m.windowActiveLocked()
 	m.windowMu.RUnlock()
-	if open || active {
+	if open {
 		return false
 	}
 	if m.exact.matching.Load() && (suiteScoped || m.exact.scopedSuite.Load()) {
 		return true
+	}
+	if active {
+		return false
 	}
 	return m.testFiredAtomic.Load() || m.testWindows.Load().Len() > 0
 }
@@ -8375,12 +8378,14 @@ func (m *MockManager) isOutsideTestIn(v *exactView) bool {
 }
 
 // outsideTestPoolUnscoped is the single eligibility gate for OutsideTestPool
-// when no exact view is installed (keploy mock replay):
-//   - Suites WITH the SDK (scopedSuite or suiteScoped == true): return ok=true
-//     with the unspent staged pool while no scope is open, and ok=false while a
-//     global test scope is open.
-//   - Suites WITHOUT the SDK: return ok=false so exact matching stays active
-//     with changing values excused.
+// when no exact view is installed:
+//   - SDK-scoped mock replay (exact.matching && (suiteScoped || scopedSuite)):
+//     return ok=true with the unspent staged pool while no scope is open, and
+//     ok=false while a global test scope is open.
+//   - Default-mode windowed keploy test (testFiredAtomic || testWindows.Len() > 0):
+//     return ok=true outside any active test window or open scope, and ok=false
+//     while a test window or scope is active.
+//   - Non-SDK unscoped mock replay and bare SetMocks: return ok=false.
 func (m *MockManager) outsideTestPoolUnscoped(kind models.Kind, suiteScoped bool) ([]*models.Mock, bool) {
 	if !m.isOutsideTestUnscoped(suiteScoped) {
 		return nil, false

@@ -426,7 +426,7 @@ func getGenericOutsideSnapshot(db integrations.MockMemDb) (*genericOutsideSnapsh
 		return nil, false, nil
 	}
 	rev, hasRev := integrations.OutsidePoolRevision(db, models.GENERIC)
-	canCache := hasRev && rev != 0 && integrations.KeptGeneration(rev) && integrations.ExactServing(db)
+	canCache := hasRev && rev != 0 && integrations.KeptGeneration(rev)
 	var cache *genericOutsideCache
 	if canCache {
 		if kept, ok := integrations.Keep(db, genericOutsideCacheSlot{}, func() any {
