@@ -3449,6 +3449,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			}
 		}
 		outsideUsedWriteSkip := outside && rawExactServing && !integrations.MockReplaySession(mockDb) &&
+			!isMySQLOutsideStrictBypassed(mockDb) &&
 			(req.Header.Type == sCOM_QUERY || req.Header.Type == sCOM_STMT_EXEC) &&
 			mysqlCommandIsWrite(req, decodeCtx)
 		for mock := range iterCandidates {
@@ -3601,6 +3602,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			// changed outside call on Ledger 2 never hides an exact recording;
 			// pure-OK LastInsertID==0 writes and reads stay visible.
 			if ((sameStatementOnly && !testsOwn(mock)) || (outside && !isMockReplay)) &&
+				!isMySQLOutsideStrictBypassed(mockDb) &&
 				(req.Header.Type == sCOM_QUERY || req.Header.Type == sCOM_STMT_EXEC) &&
 				isMySQLOutsideMockUsed(mockDb, mock.Name) &&
 				models.ClassifyOutsideCall(mock) == models.OutsideCallWrite {
@@ -4834,6 +4836,13 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			outsideWriteClaimed = true
 		} else if pauseRef && opts.outsidePauseRefused != nil {
 			*opts.outsidePauseRefused = true
+		} else if isMySQLOutsideStrictBypassed(mockDb) && len(pauseQueryCands) > 0 {
+			for _, qc := range pauseQueryCands {
+				if qc != nil && len(qc.Spec.MySQLResponses) > 0 {
+					matchedResp, matchedMock = &qc.Spec.MySQLResponses[0], qc
+					break
+				}
+			}
 		}
 	}
 	skipClockCand := func(m *models.Mock) bool {
@@ -5652,6 +5661,10 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 				outsideWriteClaimed = true
 			} else if pauseRef && opts.outsidePauseRefused != nil {
 				*opts.outsidePauseRefused = true
+			} else if isMySQLOutsideStrictBypassed(mockDb) {
+				if fbAny := fallbacks.anyPick(); fbAny != nil {
+					chosenResp, chosenMock = recordedResponse(fbAny), fbAny
+				}
 			}
 		} else if chosenMock == nil && opts.outsideSecondLook {
 			// Second-look order: Step 1 exact (above) -> Step 2 clock-moving

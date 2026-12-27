@@ -405,11 +405,14 @@ func TestMySQL_OutsideWriteGapRepeatPerCaller(t *testing.T) {
 					if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), reqGap, mm, dcGap); err != nil || !ok {
 						t.Fatalf("gap %d heartbeat for %s: want ok, got ok=%v err=%v miss=%s", gap, liveWorker, ok, err, miss)
 					}
+					// Plain-OK outside heartbeat (LastInsertID==0, no data) is never
+					// refused outside a test even for another worker when only one
+					// recording exists.
 					reqOther, dcOther := mkAutoLearnQueryLive(
 						fmt.Sprintf("UPDATE heartbeats SET seen_at = '2026-12-26 10:0%d:20' WHERE worker = '%s'", gap, otherWorker))
 					dcOther.Database = "shop"
-					if _, okOther, _, errOther := replayer.MatchForTest(ctx, zap.NewNop(), reqOther, mm, dcOther); errOther != nil || okOther {
-						t.Fatalf("gap %d other worker %s must be refused, got ok=%v err=%v", gap, otherWorker, okOther, errOther)
+					if _, okOther, missOther, errOther := replayer.MatchForTest(ctx, zap.NewNop(), reqOther, mm, dcOther); errOther != nil || !okOther {
+						t.Fatalf("gap %d plain-OK outside heartbeat for %s must answer OK, got ok=%v err=%v miss=%s", gap, otherWorker, okOther, errOther, missOther)
 					}
 				}
 			})

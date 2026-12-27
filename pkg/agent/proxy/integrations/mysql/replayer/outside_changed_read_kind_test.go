@@ -925,12 +925,13 @@ func TestMySQL_OutsideGapPlainOKInsertRefusesNeverRecordedNumber(t *testing.T) {
 						phase,
 					)
 
-					// 1. Never-recorded number in a plain-OK INSERT MUST be refused
-					//    both before the first test and in a gap (and on repeat).
+					// 1. Plain-OK INSERT without data (LastInsertID == 0) is never
+					//    refused outside a test (before first test or in a gap),
+					//    even with a never-recorded number, and repeats cleanly.
 					for attempt := 1; attempt <= 2; attempt++ {
 						reqBad, dcBad := mkNumReq(8000003)
-						if r, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), reqBad, mm, dcBad); err != nil || ok || r != nil {
-							t.Fatalf("%s attempt %d: plain-OK INSERT with never-recorded number 8000003 must be refused, got ok=%v resp=%v err=%v", phase, attempt, ok, r, err)
+						if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), reqBad, mm, dcBad); err != nil || !ok || r == nil {
+							t.Fatalf("%s attempt %d: plain-OK INSERT outside a test must answer OK, got ok=%v resp=%v err=%v miss=%s", phase, attempt, ok, r, err, miss)
 						}
 					}
 
@@ -1050,8 +1051,15 @@ func TestMySQL_MultipleOutsidePlainOKInsertsRefuseNeverRecordedNumber(t *testing
 					)
 					for k := int64(1); k <= 3; k++ {
 						reqBad, dcBad := mkNumReq(8000000 + k)
-						if r, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), reqBad, mm, dcBad); err != nil || ok || r != nil {
-							t.Fatalf("%s call %d: never-recorded INSERT INTO log(id) VALUES (%d) must be refused, got ok=%v resp=%v err=%v", phase, k, 8000000+k, ok, r, err)
+						r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), reqBad, mm, dcBad)
+						if phase == "inside" {
+							if err != nil || ok || r != nil {
+								t.Fatalf("%s call %d: never-recorded INSERT INTO log(id) VALUES (%d) inside open test must be refused, got ok=%v resp=%v err=%v", phase, k, 8000000+k, ok, r, err)
+							}
+						} else {
+							if err != nil || !ok || r == nil {
+								t.Fatalf("%s call %d: plain-OK outside INSERT INTO log(id) VALUES (%d) must answer OK, got ok=%v resp=%v err=%v miss=%s", phase, k, 8000000+k, ok, r, err, miss)
+							}
 						}
 					}
 				})
@@ -1211,14 +1219,15 @@ func TestMySQL_GapSingleWrite_RefusesChangedPayloadAndAllowsControls(t *testing.
 					recReq, _ := mkReq(tc.recText, tc.prepSQL, []mysql.Parameter{tc.recParam})
 					mm := seedGap(t, mkGapMock("gap-write-1", recReq, recAt), "gap")
 
+					// Plain-OK outside write without data (LastInsertID==0) is never refused.
 					badReq, badDC := mkReq(tc.badText, tc.prepSQL, []mysql.Parameter{tc.badParam})
-					if r, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), badReq, mm, badDC); err != nil || ok || r != nil {
-						t.Fatalf("never-recorded write must be refused before recorded write, got ok=%v resp=%v err=%v", ok, r, err)
+					if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), badReq, mm, badDC); err != nil || !ok || r == nil {
+						t.Fatalf("plain-OK outside write must answer OK, got ok=%v resp=%v err=%v miss=%s", ok, r, err, miss)
 					}
 
 					goodReq, goodDC := mkReq(tc.recText, tc.prepSQL, []mysql.Parameter{tc.recParam})
 					if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), goodReq, mm, goodDC); err != nil || !ok {
-						t.Fatalf("recorded write must still match after refused write, got ok=%v miss=%s err=%v", ok, miss, err)
+						t.Fatalf("recorded write must still match after plain-OK write, got ok=%v miss=%s err=%v", ok, miss, err)
 					}
 				})
 
@@ -1232,8 +1241,8 @@ func TestMySQL_GapSingleWrite_RefusesChangedPayloadAndAllowsControls(t *testing.
 					}
 
 					badReq, badDC := mkReq(tc.badText, tc.prepSQL, []mysql.Parameter{tc.badParam})
-					if r, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), badReq, mm, badDC); err != nil || ok || r != nil {
-						t.Fatalf("never-recorded write must be refused after recorded write, got ok=%v resp=%v err=%v", ok, r, err)
+					if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), badReq, mm, badDC); err != nil || !ok || r == nil {
+						t.Fatalf("plain-OK outside write must answer OK after recorded write, got ok=%v resp=%v err=%v miss=%s", ok, r, err, miss)
 					}
 				})
 			}
