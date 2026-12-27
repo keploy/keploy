@@ -47,10 +47,125 @@ type genericOutsideSnapshot struct {
 	unkeyedFiltered   []*models.Mock
 	unkeyedUnfiltered []*models.Mock
 
-	prefixOnce        sync.Once
-	prefixSpecs       []recordedSpec
-	ruleAPoolMetaOnce sync.Once
-	ruleAPoolMeta     *outsideRuleAPoolMetaCache
+	prefixOnce          sync.Once
+	prefixSpecs         []recordedSpec
+	ruleAPoolMetaOnce   sync.Once
+	ruleAPoolMeta       *outsideRuleAPoolMetaCache
+	rootOwnedOnce       sync.Once
+	rootOwned           map[*models.Mock]struct{}
+	rootConfigFiltOut   []*models.Mock
+	rootNonOwnedBuckets sync.Map // map[*models.Mock]nonOwnedBucketEntry
+}
+
+type nonOwnedBucketEntry struct {
+	list     []*models.Mock
+	filtered bool
+}
+
+type genericBucketCursorKey struct {
+	first    *models.Mock
+	nonOwned bool
+}
+
+func (s *genericOutsideSnapshot) ensureRootOwned(mockDb integrations.MockMemDb) {
+	if s == nil || mockDb == nil {
+		return
+	}
+	s.rootOwnedOnce.Do(func() {
+		var owned map[*models.Mock]struct{}
+		for _, m := range s.pool {
+			if m != nil && outsideMockOwnedByTest(mockDb, m) {
+				if owned == nil {
+					owned = make(map[*models.Mock]struct{})
+				}
+				owned[m] = struct{}{}
+			}
+		}
+		var cfgOut []*models.Mock
+		for _, m := range s.filtered {
+			if m == nil || m.Spec.Metadata["type"] != "config" {
+				continue
+			}
+			if _, isOwned := owned[m]; isOwned {
+				continue
+			}
+			if !integrations.IsOutsideEveryTestRecording(mockDb, m) {
+				continue
+			}
+			cfgOut = append(cfgOut, m)
+		}
+		s.rootOwned = owned
+		s.rootConfigFiltOut = cfgOut
+	})
+}
+
+func (s *genericOutsideSnapshot) getRootOwned(mockDb integrations.MockMemDb) map[*models.Mock]struct{} {
+	if s == nil || mockDb == nil {
+		return nil
+	}
+	s.ensureRootOwned(mockDb)
+	return s.rootOwned
+}
+
+func (s *genericOutsideSnapshot) getRootConfigFilteredOutside(mockDb integrations.MockMemDb) []*models.Mock {
+	if s == nil || mockDb == nil {
+		return nil
+	}
+	s.ensureRootOwned(mockDb)
+	return s.rootConfigFiltOut
+}
+
+func (s *genericOutsideSnapshot) isOwnedByTest(mockDb integrations.MockMemDb, m *models.Mock) bool {
+	if m == nil || mockDb == nil {
+		return false
+	}
+	if s == nil || mockDb != unwrapGenericRootDB(mockDb) {
+		return outsideMockOwnedByTest(mockDb, m)
+	}
+	owned := s.getRootOwned(mockDb)
+	if len(owned) == 0 {
+		return false
+	}
+	_, ok := owned[m]
+	return ok
+}
+
+func (s *genericOutsideSnapshot) filterNonOwnedBucket(mockDb integrations.MockMemDb, bucket []*models.Mock) ([]*models.Mock, bool) {
+	if len(bucket) == 0 || s == nil || mockDb == nil || mockDb != unwrapGenericRootDB(mockDb) {
+		return bucket, false
+	}
+	owned := s.getRootOwned(mockDb)
+	if len(owned) == 0 {
+		return bucket, false
+	}
+	key := bucket[0]
+	if cached, ok := s.rootNonOwnedBuckets.Load(key); ok {
+		ent := cached.(nonOwnedBucketEntry)
+		return ent.list, ent.filtered
+	}
+	var out []*models.Mock
+	filtered := false
+	for i, m := range bucket {
+		if _, isOwned := owned[m]; isOwned {
+			if !filtered {
+				filtered = true
+				if i > 0 {
+					out = make([]*models.Mock, 0, len(bucket)-1)
+					out = append(out, bucket[:i]...)
+				}
+			}
+			continue
+		}
+		if filtered {
+			out = append(out, m)
+		}
+	}
+	if !filtered {
+		out = bucket
+	}
+	actual, _ := s.rootNonOwnedBuckets.LoadOrStore(key, nonOwnedBucketEntry{list: out, filtered: filtered})
+	ent := actual.(nonOwnedBucketEntry)
+	return ent.list, ent.filtered
 }
 
 func (s *genericOutsideSnapshot) getRuleAPoolMeta() *outsideRuleAPoolMetaCache {
@@ -111,7 +226,7 @@ type genericOutsideCache struct {
 	servedNames  map[string]struct{}
 	deleted      map[string]struct{}
 	promoted     map[string]struct{}
-	bucketCursor map[*models.Mock]int
+	bucketCursor map[genericBucketCursorKey]int
 	builds       int64
 }
 
@@ -622,10 +737,77 @@ func orderOutsideGenericCandidates(sorted []*models.Mock, refused map[any]struct
 	if len(sorted) == 0 {
 		return nil
 	}
+	var hasDel, hasUsed, hasProm bool
+	if cache != nil {
+		cache.mu.Lock()
+		hasDel = len(cache.deleted) > 0
+		hasUsed = len(cache.used) > 0
+		hasProm = len(cache.promoted) > 0
+		if len(refused) == 0 && !hasDel && !hasUsed && (promotedMode == 0 || (promotedMode == 1 && !hasProm)) && appStartCutoff.IsZero() {
+			cache.mu.Unlock()
+			return sorted
+		}
+		if promotedMode == 2 && !hasProm {
+			cache.mu.Unlock()
+			return nil
+		}
+		out := make([]*models.Mock, 0, len(sorted))
+		var used []*models.Mock
+		var laterUnused []*models.Mock
+		var laterUsed []*models.Mock
+		for _, m := range sorted {
+			if m == nil {
+				continue
+			}
+			if _, skip := refused[genericRefusedKey(m)]; skip {
+				continue
+			}
+			if hasDel {
+				if _, ok := cache.deleted[m.Name]; ok {
+					continue
+				}
+			}
+			if promotedMode != 0 {
+				_, prom := cache.promoted[m.Name]
+				if (promotedMode == 1 && prom) || (promotedMode == 2 && !prom) {
+					continue
+				}
+			}
+			before := isBeforeAppStartCutoff(m, appStartCutoff)
+			if hasUsed {
+				if _, ok := cache.used[m.Name]; ok {
+					if before {
+						used = append(used, m)
+					} else {
+						laterUsed = append(laterUsed, m)
+					}
+					continue
+				}
+			}
+			if before {
+				out = append(out, m)
+			} else {
+				laterUnused = append(laterUnused, m)
+			}
+		}
+		cache.mu.Unlock()
+		for i := len(used) - 1; i >= 0; i-- {
+			out = append(out, used[i])
+		}
+		out = append(out, laterUnused...)
+		for i := len(laterUsed) - 1; i >= 0; i-- {
+			out = append(out, laterUsed[i])
+		}
+		return out
+	}
+	if len(refused) == 0 && promotedMode != 2 && appStartCutoff.IsZero() {
+		return sorted
+	}
+	if promotedMode == 2 {
+		return nil
+	}
 	out := make([]*models.Mock, 0, len(sorted))
-	var used []*models.Mock
 	var laterUnused []*models.Mock
-	var laterUsed []*models.Mock
 	for _, m := range sorted {
 		if m == nil {
 			continue
@@ -633,37 +815,13 @@ func orderOutsideGenericCandidates(sorted []*models.Mock, refused map[any]struct
 		if _, skip := refused[genericRefusedKey(m)]; skip {
 			continue
 		}
-		if cache.isDeleted(m.Name) {
-			continue
-		}
-		if promotedMode != 0 {
-			prom := cache.isPromoted(m.Name)
-			if (promotedMode == 1 && prom) || (promotedMode == 2 && !prom) {
-				continue
-			}
-		}
-		before := isBeforeAppStartCutoff(m, appStartCutoff)
-		if cache.isUsed(m.Name) {
-			if before {
-				used = append(used, m)
-			} else {
-				laterUsed = append(laterUsed, m)
-			}
-			continue
-		}
-		if before {
+		if isBeforeAppStartCutoff(m, appStartCutoff) {
 			out = append(out, m)
 		} else {
 			laterUnused = append(laterUnused, m)
 		}
 	}
-	for i := len(used) - 1; i >= 0; i-- {
-		out = append(out, used[i])
-	}
 	out = append(out, laterUnused...)
-	for i := len(laterUsed) - 1; i >= 0; i-- {
-		out = append(out, laterUsed[i])
-	}
 	return out
 }
 
@@ -673,8 +831,8 @@ func orderOutsideGenericCandidates(sorted []*models.Mock, refused map[any]struct
 // reusing a spent recording for a noisy/masked write: unused recordings first
 // in ascending order; once all literal-identical recordings are used, repeats
 // only for exact literal unchanged non-noisy writes.
-func (c *genericOutsideCache) getBucketCursor(snap *genericOutsideSnapshot, key *models.Mock) int {
-	if c == nil || snap == nil || key == nil {
+func (c *genericOutsideCache) getBucketCursor(snap *genericOutsideSnapshot, key genericBucketCursorKey) int {
+	if c == nil || snap == nil || key.first == nil {
 		return 0
 	}
 	c.mu.Lock()
@@ -686,14 +844,14 @@ func (c *genericOutsideCache) getBucketCursor(snap *genericOutsideSnapshot, key 
 	return n
 }
 
-func (c *genericOutsideCache) advanceBucketCursor(snap *genericOutsideSnapshot, key *models.Mock, idx int) {
-	if c == nil || snap == nil || key == nil || idx <= 0 {
+func (c *genericOutsideCache) advanceBucketCursor(snap *genericOutsideSnapshot, key genericBucketCursorKey, idx int) {
+	if c == nil || snap == nil || key.first == nil || idx <= 0 {
 		return
 	}
 	c.mu.Lock()
 	if c.snap == snap {
 		if c.bucketCursor == nil {
-			c.bucketCursor = make(map[*models.Mock]int, 8)
+			c.bucketCursor = make(map[genericBucketCursorKey]int, 8)
 		}
 		if idx > c.bucketCursor[key] {
 			c.bucketCursor[key] = idx
@@ -765,7 +923,7 @@ func pickOutsideGenericLiteralExact(snap *genericOutsideSnapshot, bucket []*mode
 	// Pass 1: O(1) amortized scan for the earliest unused literal exact match,
 	// advancing the per-bucket monotonic cursor past leading deleted/used
 	// recordings before running byte comparisons.
-	cursorKey := bucket[0]
+	cursorKey := genericBucketCursorKey{first: bucket[0]}
 	start := cache.getBucketCursor(snap, cursorKey)
 	if start > len(bucket) {
 		start = len(bucket)
@@ -822,6 +980,13 @@ func pickOutsideGenericExact(snap *genericOutsideSnapshot, bucket []*models.Mock
 	if len(bucket) == 0 {
 		return nil
 	}
+	return pickOutsideGenericExactWithCursorKey(snap, bucket, genericBucketCursorKey{first: bucket[0]}, req, refused, cache, promotedMode, appStartCutoff, skip)
+}
+
+func pickOutsideGenericExactWithCursorKey(snap *genericOutsideSnapshot, bucket []*models.Mock, cursorKey genericBucketCursorKey, req *sentRequest, refused map[any]struct{}, cache *genericOutsideCache, promotedMode int, appStartCutoff time.Time, skip func(*models.Mock) bool) *models.Mock {
+	if len(bucket) == 0 {
+		return nil
+	}
 	matchExact := func(m *models.Mock) bool {
 		if len(m.Noise) > 0 {
 			nc := util.NewNoiseChecker(m.Noise)
@@ -848,7 +1013,6 @@ func pickOutsideGenericExact(snap *genericOutsideSnapshot, bucket []*models.Mock
 		return true
 	}
 	if !appStartCutoff.IsZero() {
-		cursorKey := bucket[0]
 		start := cache.getBucketCursor(snap, cursorKey)
 		if start > len(bucket) {
 			start = len(bucket)
@@ -909,7 +1073,6 @@ func pickOutsideGenericExact(snap *genericOutsideSnapshot, bucket []*models.Mock
 		}
 		return nil
 	}
-	cursorKey := bucket[0]
 	start := cache.getBucketCursor(snap, cursorKey)
 	if start > len(bucket) {
 		start = len(bucket)

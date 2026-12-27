@@ -209,6 +209,7 @@ func TestB1_ClosedWindowAsyncInWindowWriteServed_RealMockManager(t *testing.T) {
 			"row-in-t1",
 			t1End.Add(-10*time.Millisecond),
 		)
+		mm.SetMocksWithWindow(nil, []*models.Mock{inWinRec}, models.BaseTime, models.BaseTime)
 		mm.SetMocksWithWindow(nil, []*models.Mock{inWinRec}, t1Start, t1End)
 		mm.CloseActiveTestWindow()
 
@@ -247,6 +248,7 @@ func TestB1_ClosedWindowAsyncInWindowWriteServed_RealMockManager(t *testing.T) {
 			"row-in-t1-unused",
 			t1End.Add(-10*time.Millisecond),
 		)
+		mm.SetMocksWithWindow(nil, []*models.Mock{gap1, gap2, inWinRec}, models.BaseTime, models.BaseTime)
 		mm.SetMocksWithWindow(nil, []*models.Mock{gap1, gap2, inWinRec}, t1Start, t1End)
 		mm.MarkMockAsUsed(*gap1)
 		mm.MarkMockAsUsed(*gap2)
@@ -259,6 +261,77 @@ func TestB1_ClosedWindowAsyncInWindowWriteServed_RealMockManager(t *testing.T) {
 		}
 		if !bytes.Equal(decodePayloadBytes(t, resp), buildTDSTabularResp("row-in-t1-unused")) {
 			t.Fatalf("B1 worse variant: expected unused in-window response, got %q", string(decodePayloadBytes(t, resp)))
+		}
+	})
+
+	// B1-rest worse variant: when test 1 closes with an UNUSED non-fitting
+	// gap recording in the current pause AND a later test 2 recording, test 1's
+	// late async write MUST get test 1's own recording first (leaving the gap
+	// recording untouched), then the gap write gets its own gap recording, and
+	// an extra gap write is refused without stealing test 2's recording.
+	t.Run("worse_variant_unused_nonfitting_gap_in_current_pause", func(t *testing.T) {
+		for _, slow := range []bool{false, true} {
+			modeName := "staged"
+			if slow {
+				modeName = "slow"
+			}
+			t.Run(modeName, func(t *testing.T) {
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return base, true })
+				mm.SeedRecordedWindows(windows)
+
+				gapUsed := mkTDSWriteMock(
+					"audit-gap-earlier-used",
+					fmt.Sprintf("INSERT INTO audit_log(note, created_at) VALUES ('cache refreshed', '%s')", gapTS1),
+					"row-gap-earlier-id-201",
+					t1Start.Add(-2*time.Second),
+				)
+				gapCurUnused := mkTDSWriteMock(
+					"audit-gap-cur-unused",
+					fmt.Sprintf("INSERT INTO audit_log(note, created_at) VALUES ('cleanup finished', '%s')", t1End.Add(2*time.Second).Format(time.RFC3339)),
+					"row-gap-cur-id-202",
+					t1End.Add(2*time.Second),
+				)
+				inT1 := mkTDSWriteMock(
+					"audit-in-t1-order",
+					fmt.Sprintf("INSERT INTO audit_log(note, created_at) VALUES ('order created', '%s')", recTS),
+					"row-in-t1-order-id-301",
+					t1End.Add(-10*time.Millisecond),
+				)
+				inT2 := mkTDSWriteMock(
+					"audit-in-t2-later",
+					fmt.Sprintf("INSERT INTO audit_log(note, created_at) VALUES ('cleanup finished', '%s')", t2Start.Add(time.Second).Format(time.RFC3339)),
+					"row-in-t2-later-id-401",
+					t2Start.Add(time.Second),
+				)
+				all := []*models.Mock{gapUsed, gapCurUnused, inT1, inT2}
+				mm.SetMocksWithWindow(nil, all, models.BaseTime, models.BaseTime)
+				mm.SetMocksWithWindow(nil, all, t1Start, t1End)
+				mm.MarkMockAsUsed(*gapUsed)
+				mm.CloseActiveTestWindow()
+
+				var db integrations.MockMemDb = mm
+				if slow {
+					db = &slowPathMockManager{MockManager: mm}
+				}
+
+				liveOrder := buildTDSBatchBytes(fmt.Sprintf("INSERT INTO audit_log(note, created_at) VALUES ('order created', '%s')", liveTS))
+				ok1, resp1, err1 := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveOrder}, db)
+				if err1 != nil || !ok1 || !bytes.Equal(decodePayloadBytes(t, resp1), buildTDSTabularResp("row-in-t1-order-id-301")) {
+					t.Fatalf("%s: late test-1 write MUST get its own recording, got ok=%v err=%v resp=%q", modeName, ok1, err1, string(decodePayloadBytes(t, resp1)))
+				}
+				liveCleanup := buildTDSBatchBytes(fmt.Sprintf("INSERT INTO audit_log(note, created_at) VALUES ('cleanup finished', '%s')", liveTS))
+				ok2, resp2, err2 := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveCleanup}, db)
+				if err2 != nil || !ok2 || !bytes.Equal(decodePayloadBytes(t, resp2), buildTDSTabularResp("row-gap-cur-id-202")) {
+					t.Fatalf("%s: gap write MUST still get its own untouched gap recording, got ok=%v err=%v resp=%q", modeName, ok2, err2, string(decodePayloadBytes(t, resp2)))
+				}
+				ok3, resp3, err3 := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveCleanup}, db)
+				if err3 == nil && ok3 {
+					t.Fatalf("%s: extra gap write MUST be refused (never stealing test-2 recording), got resp=%q", modeName, string(decodePayloadBytes(t, resp3)))
+				}
+			})
 		}
 	})
 }
@@ -305,8 +378,9 @@ func TestB2_OpenTestJoinedMQTTQoS1PublishWithGapTopic_M0AndM1(t *testing.T) {
 				mm.SetMocksWithWindowThreeTier([]*models.Mock{mJoined}, nil, []*models.Mock{mGap}, t1Start, t1End)
 				mm.ServeExactTest("T-b2", []*models.Mock{mJoined})
 			} else {
-				// Default mode (ExactServing == false): Generic/MQTT mocks live
-				// in the session/unfiltered pool returned by GetSessionMocks().
+				// Default mode (ExactServing == false): pre-stage at BaseTime
+				// just like real replay so SetEpoch > 0 and the staged path runs.
+				mm.SetMocksWithWindow(nil, []*models.Mock{mJoined, mGap}, models.BaseTime, models.BaseTime)
 				mm.SetMocksWithWindow(nil, []*models.Mock{mJoined, mGap}, t1Start, t1End)
 			}
 
@@ -348,6 +422,7 @@ func TestFA3_DefaultMode2000Writes_LeafIndexActiveFastPerCall(t *testing.T) {
 	mm.SetExactMatching(true)
 	mm.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
 	mm.SeedRecordedWindows([]models.TestWindow{{Start: t1Start, End: t1End}})
+	mm.SetMocksWithWindow(nil, mocks, models.BaseTime, models.BaseTime)
 	mm.SetMocksWithWindow(nil, mocks, t1Start, t1End)
 
 	start := time.Now()
@@ -389,6 +464,7 @@ func TestFA4_ClosedWindowExtraCallRefused_IsolatedRedRow(t *testing.T) {
 	})
 	p1 := mkTDSWriteMock("p1-extra", fmt.Sprintf("INSERT INTO v_more_one(tag, ts) VALUES ('same', '%s')", p1At.Format(time.RFC3339)), "row-id-1", p1At)
 	p2 := mkTDSWriteMock("p2-extra", fmt.Sprintf("INSERT INTO v_more_one(tag, ts) VALUES ('same', '%s')", p2At.Format(time.RFC3339)), "row-id-2", p2At)
+	mm.SetMocksWithWindow(nil, []*models.Mock{p1, p2}, models.BaseTime, models.BaseTime)
 	mm.SetMocksWithWindow(nil, []*models.Mock{p1, p2}, t1Start, t1End)
 	mm.MarkMockAsUsed(*p1)
 	mm.MarkMockAsUsed(*p2)
@@ -452,6 +528,7 @@ func TestQ17_StagedVsSlowPathParity_NonExactPauseGuard(t *testing.T) {
 			mm.SetAppClock(func(time.Time) (time.Time, bool) { return base, true })
 			mm.SeedRecordedWindows(windows)
 			rec := mkTDSWriteMock("q17-in-t1", fmt.Sprintf("INSERT INTO audit_q17(note, ts) VALUES ('ok', '%s')", recTS), "q17-r1", t1End.Add(-10*time.Millisecond))
+			mm.SetMocksWithWindow(nil, []*models.Mock{rec}, models.BaseTime, models.BaseTime)
 			mm.SetMocksWithWindow(nil, []*models.Mock{rec}, t1Start, t1End)
 			mm.CloseActiveTestWindow()
 			return mm, [][]byte{buildTDSBatchBytes(fmt.Sprintf("INSERT INTO audit_q17(note, ts) VALUES ('ok', '%s')", liveTS))}
@@ -475,6 +552,7 @@ func TestQ17_StagedVsSlowPathParity_NonExactPauseGuard(t *testing.T) {
 			mm.SeedRecordedWindows(windows)
 			mJ := mkMQTTBinMock("q17-j", t1Start.Add(time.Second), append(append([]byte(nil), q1Rec...), q2Rec...), append(append([]byte(nil), a1...), a2...))
 			mG := mkMQTTBinMock("q17-g", t1Start.Add(-2*time.Second), gapRec, gapAck)
+			mm.SetMocksWithWindow(nil, []*models.Mock{mJ, mG}, models.BaseTime, models.BaseTime)
 			mm.SetMocksWithWindow(nil, []*models.Mock{mJ, mG}, t1Start, t1End)
 			return mm, [][]byte{q1Live}
 		})
@@ -493,6 +571,7 @@ func TestQ17_StagedVsSlowPathParity_NonExactPauseGuard(t *testing.T) {
 			mm.SeedRecordedWindows(windows)
 			p1 := mkTDSWriteMock("q17-p1", fmt.Sprintf("INSERT INTO v_more_one(tag, ts) VALUES ('same', '%s')", p1At.Format(time.RFC3339)), "row-id-1", p1At)
 			p2 := mkTDSWriteMock("q17-p2", fmt.Sprintf("INSERT INTO v_more_one(tag, ts) VALUES ('same', '%s')", p2At.Format(time.RFC3339)), "row-id-2", p2At)
+			mm.SetMocksWithWindow(nil, []*models.Mock{p1, p2}, models.BaseTime, models.BaseTime)
 			mm.SetMocksWithWindow(nil, []*models.Mock{p1, p2}, t1Start, t1End)
 			mm.MarkMockAsUsed(*p1)
 			mm.MarkMockAsUsed(*p2)

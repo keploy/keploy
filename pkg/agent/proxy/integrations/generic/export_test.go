@@ -75,6 +75,24 @@ func DynamicLiveJSONDecodeCountForTest() int64 {
 	return genericDynamicLiveJSONDecodeCount.Load()
 }
 
+// ResetStagedSnapCountersForTest zeroes the staged snapshot hit and leaf-index
+// build counters so tests can prove they exercised the staged path and leaf index.
+func ResetStagedSnapCountersForTest() {
+	genericStagedSnapHits.Store(0)
+	genericStagedOwnLeafBuilds.Store(0)
+}
+
+// StagedSnapHitsForTest returns the number of staged snapshot hits since reset.
+func StagedSnapHitsForTest() int64 {
+	return genericStagedSnapHits.Load()
+}
+
+// StagedOwnLeafBuildsForTest returns the number of staged own-leaf index builds
+// since reset.
+func StagedOwnLeafBuildsForTest() int64 {
+	return genericStagedOwnLeafBuilds.Load()
+}
+
 // FindBinaryMatchForTest exposes the released fuzzy binary matcher for
 // apples-to-apples A/B timing comparisons against exact+dynamicval matching.
 func FindBinaryMatchForTest(tcsMocks []*models.Mock, reqBuffs [][]byte, mxSim float64) int {
