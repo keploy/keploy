@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/proxy"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/generic"
@@ -74,80 +75,93 @@ func TestQ17_StagedPathCounterAndSeededRandomParity(t *testing.T) {
 		}
 	})
 
-	t.Run("seeded_random_staged_vs_slow_parity", func(t *testing.T) {
-		buildStore := func() (*proxy.MockManager, []*models.Mock) {
-			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
-			mm.SetExactMatching(true)
-			mm.SetAppClock(func(time.Time) (time.Time, bool) { return base, true })
-			mm.SeedRecordedWindows(windows)
-			all := []*models.Mock{
-				mkTDSWriteMock("rnd-in-t1-a", fmt.Sprintf("INSERT INTO audit_rnd(note, ts) VALUES ('order-a', '%s')", t1End.Add(-10*time.Millisecond).Format(time.RFC3339)), "in-t1-a", t1End.Add(-10*time.Millisecond)),
-				mkTDSWriteMock("rnd-in-t1-b", fmt.Sprintf("INSERT INTO audit_rnd(note, ts) VALUES ('order-b', '%s')", t1End.Add(-5*time.Millisecond).Format(time.RFC3339)), "in-t1-b", t1End.Add(-5*time.Millisecond)),
-				mkTDSWriteMock("rnd-gap-1", fmt.Sprintf("INSERT INTO audit_rnd(note, ts) VALUES ('bg-sync', '%s')", t1End.Add(time.Second).Format(time.RFC3339)), "gap-1", t1End.Add(time.Second)),
-				mkTDSWriteMock("rnd-gap-2", fmt.Sprintf("INSERT INTO audit_rnd(note, ts) VALUES ('bg-clean', '%s')", t1End.Add(2*time.Second).Format(time.RFC3339)), "gap-2", t1End.Add(2*time.Second)),
-				mkTDSWriteMock("rnd-in-t2", fmt.Sprintf("INSERT INTO audit_rnd(note, ts) VALUES ('bg-sync', '%s')", t2Start.Add(time.Second).Format(time.RFC3339)), "in-t2", t2Start.Add(time.Second)),
-			}
-			mm.SetMocksWithWindow(nil, all, models.BaseTime, models.BaseTime)
-			mm.SetMocksWithWindow(nil, all, t1Start, t1End)
-			mm.CloseActiveTestWindow()
-			return mm, all
+	for _, mapped := range []bool{false, true} {
+		subName := "seeded_random_staged_vs_slow_parity"
+		if mapped {
+			subName = "seeded_random_staged_vs_slow_parity_mapped_pool"
 		}
-
-		mmStaged, mocksStaged := buildStore()
-		t.Cleanup(mmStaged.Close)
-		mmSlow, mocksSlow := buildStore()
-		t.Cleanup(mmSlow.Close)
-		slowDB := &slowPathMockManager{MockManager: mmSlow}
-
-		notes := []string{"order-a", "order-b", "bg-sync", "bg-clean", "bg-extra"}
-		fixedGap1 := buildTDSBatchBytes(fmt.Sprintf("INSERT INTO audit_rnd(note, ts) VALUES ('bg-sync', '%s')", t1End.Add(time.Second).Format(time.RFC3339)))
-		fixedGap2 := buildTDSBatchBytes(fmt.Sprintf("INSERT INTO audit_rnd(note, ts) VALUES ('bg-clean', '%s')", t1End.Add(2*time.Second).Format(time.RFC3339)))
-		rng := rand.New(rand.NewSource(20261227))
-		var stagedHitsTotal int64
-		for step := 0; step < 36; step++ {
-			var label string
-			var live []byte
-			switch step % 6 {
-			case 0:
-				label = "literal-eq-gap-1"
-				live = fixedGap1
-			case 3:
-				label = "literal-eq-gap-2"
-				live = fixedGap2
-			default:
-				note := notes[rng.Intn(len(notes))]
-				label = note
-				live = buildTDSBatchBytes(fmt.Sprintf("INSERT INTO audit_rnd(note, ts) VALUES ('%s', '%s')", note, base.Add(time.Duration(step)*time.Second).Format(time.RFC3339)))
+		t.Run(subName, func(t *testing.T) {
+			buildStore := func() (*proxy.MockManager, []*models.Mock) {
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return base, true })
+				mm.SeedRecordedWindows(windows)
+				all := []*models.Mock{
+					mkTDSWriteMock("rnd-in-t1-a", fmt.Sprintf("INSERT INTO audit_rnd(note, ts) VALUES ('order-a', '%s')", t1End.Add(-10*time.Millisecond).Format(time.RFC3339)), "in-t1-a", t1End.Add(-10*time.Millisecond)),
+					mkTDSWriteMock("rnd-in-t1-b", fmt.Sprintf("INSERT INTO audit_rnd(note, ts) VALUES ('order-b', '%s')", t1End.Add(-5*time.Millisecond).Format(time.RFC3339)), "in-t1-b", t1End.Add(-5*time.Millisecond)),
+					mkTDSWriteMock("rnd-gap-1", fmt.Sprintf("INSERT INTO audit_rnd(note, ts) VALUES ('bg-sync', '%s')", t1End.Add(time.Second).Format(time.RFC3339)), "gap-1", t1End.Add(time.Second)),
+					mkTDSWriteMock("rnd-gap-2", fmt.Sprintf("INSERT INTO audit_rnd(note, ts) VALUES ('bg-clean', '%s')", t1End.Add(2*time.Second).Format(time.RFC3339)), "gap-2", t1End.Add(2*time.Second)),
+					mkTDSWriteMock("rnd-in-t2", fmt.Sprintf("INSERT INTO audit_rnd(note, ts) VALUES ('bg-sync', '%s')", t2Start.Add(time.Second).Format(time.RFC3339)), "in-t2", t2Start.Add(time.Second)),
+				}
+				if mapped {
+					loginReq := []byte{0x12, 0x01, 0x00, 0x10, 0x00, 0x00, 0x01, 0x00, 'P', 'R', 'E', 'L', 'O', 'G', 'I', 'N'}
+					loginResp := []byte{0x04, 0x01, 0x00, 0x0c, 0x00, 0x00, 0x01, 0x00, 'O', 'K', 'P', 'R'}
+					loginMock := mkFinalReviewBinMock("rnd-tds-login", loginReq, loginResp, t1Start.Add(-8*time.Second), models.LifetimeSession)
+					loginMock.Spec.Metadata["type"] = "config"
+					all = pkg.FilterConfigMocksMapping(ctx, zap.NewNop(), append([]*models.Mock{loginMock}, all...), []string{"rnd-tds-login"})
+				}
+				mm.SetMocksWithWindow(nil, all, models.BaseTime, models.BaseTime)
+				mm.SetMocksWithWindow(nil, all, t1Start, t1End)
+				mm.CloseActiveTestWindow()
+				return mm, all
 			}
 
-			generic.ResetStagedSnapCountersForTest()
-			okS, respS, errS := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{live}, mmStaged)
-			stagedHitsTotal += generic.StagedSnapHitsForTest()
+			mmStaged, mocksStaged := buildStore()
+			t.Cleanup(mmStaged.Close)
+			mmSlow, mocksSlow := buildStore()
+			t.Cleanup(mmSlow.Close)
+			slowDB := &slowPathMockManager{MockManager: mmSlow}
 
-			generic.ResetStagedSnapCountersForTest()
-			okL, respL, errL := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{live}, slowDB)
-			if slowHits := generic.StagedSnapHitsForTest(); slowHits != 0 {
-				t.Fatalf("step %d: slowPathMockManager MUST have 0 staged hits, got %d", step, slowHits)
-			}
-			if errS != nil || errL != nil {
-				t.Fatalf("step %d err mismatch: staged=%v slow=%v", step, errS, errL)
-			}
-			bS, bL := decodePayloadBytes(t, respS), decodePayloadBytes(t, respL)
-			if okS != okL || !bytes.Equal(bS, bL) {
-				t.Fatalf("step %d (%s) parity mismatch: staged=(ok=%v resp=%q) slow=(ok=%v resp=%q)", step, label, okS, string(bS), okL, string(bL))
-			}
-			for i := range mocksStaged {
-				uS := integrations.IsRecordingUsed(mmStaged, mocksStaged[i])
-				uL := integrations.IsRecordingUsed(mmSlow, mocksSlow[i])
-				if uS != uL {
-					t.Fatalf("step %d mock %s used mismatch: staged=%v slow=%v", step, mocksStaged[i].Name, uS, uL)
+			notes := []string{"order-a", "order-b", "bg-sync", "bg-clean", "bg-extra"}
+			fixedGap1 := buildTDSBatchBytes(fmt.Sprintf("INSERT INTO audit_rnd(note, ts) VALUES ('bg-sync', '%s')", t1End.Add(time.Second).Format(time.RFC3339)))
+			fixedGap2 := buildTDSBatchBytes(fmt.Sprintf("INSERT INTO audit_rnd(note, ts) VALUES ('bg-clean', '%s')", t1End.Add(2*time.Second).Format(time.RFC3339)))
+			rng := rand.New(rand.NewSource(20261227))
+			var stagedHitsTotal int64
+			for step := 0; step < 36; step++ {
+				var label string
+				var live []byte
+				switch step % 6 {
+				case 0:
+					label = "literal-eq-gap-1"
+					live = fixedGap1
+				case 3:
+					label = "literal-eq-gap-2"
+					live = fixedGap2
+				default:
+					note := notes[rng.Intn(len(notes))]
+					label = note
+					live = buildTDSBatchBytes(fmt.Sprintf("INSERT INTO audit_rnd(note, ts) VALUES ('%s', '%s')", note, base.Add(time.Duration(step)*time.Second).Format(time.RFC3339)))
+				}
+
+				generic.ResetStagedSnapCountersForTest()
+				okS, respS, errS := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{live}, mmStaged)
+				stagedHitsTotal += generic.StagedSnapHitsForTest()
+
+				generic.ResetStagedSnapCountersForTest()
+				okL, respL, errL := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{live}, slowDB)
+				if slowHits := generic.StagedSnapHitsForTest(); slowHits != 0 {
+					t.Fatalf("step %d: slowPathMockManager MUST have 0 staged hits, got %d", step, slowHits)
+				}
+				if errS != nil || errL != nil {
+					t.Fatalf("step %d err mismatch: staged=%v slow=%v", step, errS, errL)
+				}
+				bS, bL := decodePayloadBytes(t, respS), decodePayloadBytes(t, respL)
+				if okS != okL || !bytes.Equal(bS, bL) {
+					t.Fatalf("step %d (%s) parity mismatch: staged=(ok=%v resp=%q) slow=(ok=%v resp=%q)", step, label, okS, string(bS), okL, string(bL))
+				}
+				for i := range mocksStaged {
+					uS := integrations.IsRecordingUsed(mmStaged, mocksStaged[i])
+					uL := integrations.IsRecordingUsed(mmSlow, mocksSlow[i])
+					if uS != uL {
+						t.Fatalf("step %d mock %s used mismatch: staged=%v slow=%v", step, mocksStaged[i].Name, uS, uL)
+					}
 				}
 			}
-		}
-		if stagedHitsTotal < 36 {
-			t.Fatalf("expected >=36 staged hits across 36 random+equal steps, got %d", stagedHitsTotal)
-		}
-	})
+			if stagedHitsTotal < 36 {
+				t.Fatalf("expected >=36 staged hits across 36 random+equal steps, got %d", stagedHitsTotal)
+			}
+		})
+	}
 
 	t.Run("default_mode_AAB_isolation_and_concurrent_partition_race", func(t *testing.T) {
 		mm := proxy.NewMockManager(nil, nil, zap.NewNop())

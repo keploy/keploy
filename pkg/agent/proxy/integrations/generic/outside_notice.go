@@ -1403,6 +1403,31 @@ func noteGenericOutsideWriteServe(logger *zap.Logger, db integrations.MockMemDb,
 	noteGenericOutsideServe(logger, db, mockName)
 }
 
+// noteGenericOutsideEqualWriteRepeat emits ONE Info notice per request shape
+// per set epoch when a repeated equal write outside any open test is answered
+// by the last own recording in default mode.
+func noteGenericOutsideEqualWriteRepeat(logger *zap.Logger, db integrations.MockMemDb, shapeKey, mockName string) {
+	if logger == nil {
+		return
+	}
+	if shapeKey == "" {
+		shapeKey = "generic_write"
+	}
+	if echo, epoch, _, _ := getGenericDynamicEcho(db); echo != nil {
+		if echo.claimOutsideWriteNotice(epoch, "eq_repeat:"+shapeKey) {
+			logger.Info("generic: repeated equal write outside test answered by last own recording",
+				zap.String("shape", shapeKey),
+				zap.String("mock", mockName))
+			return
+		}
+		logger.Debug("generic: repeated equal write outside test answered by last own recording",
+			zap.String("shape", shapeKey),
+			zap.String("mock", mockName))
+		return
+	}
+	noteGenericOutsideServe(logger, db, mockName)
+}
+
 // noteGenericOutsideSecondLookServe emits ONE Info notice per request shape
 // per set epoch when an outside-of-test call is answered non-consumingly by
 // released selection after strict outside selection finds nothing.

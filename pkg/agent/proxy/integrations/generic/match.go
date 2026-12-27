@@ -757,19 +757,18 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 										return true, responseMock, nil
 									}
 									// Default mode outside any open test (at
-									// app start or between tests, where the
-									// filtered tier is empty and no test window
-									// is active): an equal write sent once more
+									// app start or between tests, mapped or
+									// unmapped): an equal write sent once more
 									// than recorded repeats its last own answer
 									// with one notice, matching v3.13.23 and the
-									// slow path. Inside an open test (or on a
-									// filtered-tier store), refusal holds.
-									if snap.nonExact && genericIsNonExactWindowClosed(mockDb) && len(snap.filtered) == 0 {
+									// slow path. Inside an open test, refusal
+									// holds (ruling 15).
+									if snap.nonExact && genericIsNonExactWindowClosed(mockDb) {
 										responseMock := make([]models.Payload, len(lastOwn.Spec.GenericResponses))
 										copy(responseMock, lastOwn.Spec.GenericResponses)
 										responseMock = rewriteAMQP091ResponseChannel(lastOwn.Spec.GenericRequests, reqBuff, responseMock)
 										stateServed(ctx, lastOwn, reqBuff)
-										noteGenericOutsideWriteServe(logger, mockDb, genericOutsideWriteShape(reqBuff), lastOwn.Name)
+										noteGenericOutsideEqualWriteRepeat(logger, mockDb, genericOutsideWriteShape(reqBuff), lastOwn.Name)
 										logger.Debug("Repeated equal write outside test answered from own last recording", zap.String("Mock", lastOwn.Name))
 										return true, responseMock, nil
 									}

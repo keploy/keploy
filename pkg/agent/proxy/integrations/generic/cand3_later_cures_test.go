@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/proxy"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/generic"
@@ -618,22 +619,30 @@ func TestGeneric_DefaultMode_EqualWriteRepeatOutsideTest_StagedAndSlow(t *testin
 	liveLease := buildTDSBatchBytes(leaseSQL)
 	receiptResp := buildChgvalTDSReceiptResp(91, 1)
 
-	for _, phase := range []string{"app_start", "between_tests_closed_window"} {
+	for _, phase := range []string{"app_start", "between_tests_closed_window", "between_tests_mapped_pool"} {
 		t.Run(phase, func(t *testing.T) {
 			recTS := t1Start.Add(-5 * time.Second)
-			if phase == "between_tests_closed_window" {
+			if phase != "app_start" {
 				recTS = t1End.Add(2 * time.Second)
 			}
 			buildStore := func() (*proxy.MockManager, *models.Mock) {
 				m := mkFinalReviewBinMock("lease-once", liveLease, receiptResp, recTS, models.LifetimeSession)
 				m.Spec.Metadata["type"] = "config"
+				pool := []*models.Mock{m}
+				if phase == "between_tests_mapped_pool" {
+					loginReq := []byte{0x12, 0x01, 0x00, 0x10, 0x00, 0x00, 0x01, 0x00, 'P', 'R', 'E', 'L', 'O', 'G', 'I', 'N'}
+					loginResp := []byte{0x04, 0x01, 0x00, 0x0c, 0x00, 0x00, 0x01, 0x00, 'O', 'K', 'P', 'R'}
+					loginMock := mkFinalReviewBinMock("tds-login", loginReq, loginResp, t1Start.Add(-8*time.Second), models.LifetimeSession)
+					loginMock.Spec.Metadata["type"] = "config"
+					pool = pkg.FilterConfigMocksMapping(ctx, logger, []*models.Mock{loginMock, m}, []string{"tds-login"})
+				}
 				mm := proxy.NewMockManager(nil, nil, logger)
 				mm.SetExactMatching(true)
 				mm.SetAppClock(func(time.Time) (time.Time, bool) { return base, true })
 				mm.SeedRecordedWindows(windows)
-				mm.SetMocksWithWindow(nil, []*models.Mock{m}, models.BaseTime, models.BaseTime)
-				if phase == "between_tests_closed_window" {
-					mm.SetMocksWithWindow(nil, []*models.Mock{m}, t1Start, t1End)
+				mm.SetMocksWithWindow(nil, pool, models.BaseTime, models.BaseTime)
+				if phase != "app_start" {
+					mm.SetMocksWithWindow(nil, pool, t1Start, t1End)
 					mm.CloseActiveTestWindow()
 				}
 				return mm, m
@@ -827,6 +836,111 @@ func TestSQLServer_GapWrite_WorkerAndStateSwap_50RunsAlwaysR1(t *testing.T) {
 				t.Fatalf("contradiction run %d/30: want deterministic oldest R1 (101), got ok=%v err=%v resp=%q",
 					run+1, ok, err, string(decodePayloadBytes(t, resp)))
 			}
+		}
+	})
+}
+
+// TestSQLServer_GapWrite_UnlistedIdentityKey_Device_AAB proves FA1: even when
+// a caller's identity key ("device") is not on the fixed WHO/worker word list,
+// after A's recording is used, A#2 with a changed state never steals B's
+// unused recording, and B#1 still gets B's own row (both data-carrying and
+// receipt-only).
+func TestSQLServer_GapWrite_UnlistedIdentityKey_Device_AAB(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	base := time.Now().UTC().Truncate(time.Second)
+	t1Start := base.Add(-20 * time.Second)
+	t1End := base.Add(-15 * time.Second)
+	t2Start := base.Add(-5 * time.Second)
+	t2End := base.Add(5 * time.Second)
+	windows := []models.TestWindow{
+		{TestCase: "test-1", Start: t1Start, End: t1End},
+		{TestCase: "test-2", Start: t2Start, End: t2End},
+	}
+
+	const stmtData = "INSERT INTO device_status(payload) OUTPUT INSERTED.id VALUES (@p1)"
+	const stmtReceipt = "INSERT INTO device_status(payload) VALUES (@p1)"
+	mkDev := func(stmt, name, payload string, resp []byte, ts time.Time) *models.Mock {
+		req := buildTDSPauseRPC(stmt, fmt.Sprintf("@p1 nvarchar(%d)", len(payload)), []string{"@p1"}, []string{payload})
+		m := mkFinalReviewBinMock(name, req, resp, ts, models.LifetimePerTest)
+		m.Spec.Metadata["type"] = "config"
+		m.TestModeInfo.IsFiltered = true
+		return m
+	}
+
+	t.Run("data_carrying_A_A_B_never_steals_B", func(t *testing.T) {
+		rA := mkDev(stmtData, "dev-a", `{"device":"dev-a","state":"busy"}`, buildChgvalTDSResp(101), t1End.Add(1*time.Second))
+		rB := mkDev(stmtData, "dev-b", `{"device":"dev-b","state":"idle"}`, buildChgvalTDSResp(202), t1End.Add(2*time.Second))
+		all := []*models.Mock{rA, rB}
+
+		mm := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return base, true })
+		mm.SeedRecordedWindows(windows)
+		mm.SetMocksWithWindow(nil, all, models.BaseTime, models.BaseTime)
+		mm.SetMocksWithWindow(nil, all, t1Start, t1End)
+		mm.CloseActiveTestWindow()
+
+		pA1 := `{"device":"dev-a","state":"ready"}`
+		pA2 := `{"device":"dev-a","state":"done"}`
+		pB1 := `{"device":"dev-b","state":"done"}`
+		reqA1 := buildTDSPauseRPC(stmtData, fmt.Sprintf("@p1 nvarchar(%d)", len(pA1)), []string{"@p1"}, []string{pA1})
+		reqA2 := buildTDSPauseRPC(stmtData, fmt.Sprintf("@p1 nvarchar(%d)", len(pA2)), []string{"@p1"}, []string{pA2})
+		reqB1 := buildTDSPauseRPC(stmtData, fmt.Sprintf("@p1 nvarchar(%d)", len(pB1)), []string{"@p1"}, []string{pB1})
+
+		ok1, resp1, err1 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{reqA1}, mm)
+		if err1 != nil || !ok1 || !bytes.Equal(decodePayloadBytes(t, resp1), buildChgvalTDSResp(101)) {
+			t.Fatalf("A#1 want 101, got ok=%v err=%v resp=%q", ok1, err1, string(decodePayloadBytes(t, resp1)))
+		}
+		ok2, resp2, err2 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{reqA2}, mm)
+		if err2 == nil && ok2 {
+			t.Fatalf("A#2 MUST NOT steal B's unused recording, got resp=%q", string(decodePayloadBytes(t, resp2)))
+		}
+		ok3, resp3, err3 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{reqB1}, mm)
+		if err3 != nil || !ok3 || !bytes.Equal(decodePayloadBytes(t, resp3), buildChgvalTDSResp(202)) {
+			t.Fatalf("B#1 want its own 202, got ok=%v err=%v resp=%q", ok3, err3, string(decodePayloadBytes(t, resp3)))
+		}
+	})
+
+	t.Run("receipt_only_A_A_B_repeats_A_and_preserves_B", func(t *testing.T) {
+		respA := buildChgvalTDSReceiptResp(71, 1)
+		respB := buildChgvalTDSReceiptResp(72, 2)
+		rA := mkDev(stmtReceipt, "dev-rc-a", `{"device":"dev-a","state":"busy"}`, respA, t1End.Add(1*time.Second))
+		rB := mkDev(stmtReceipt, "dev-rc-b", `{"device":"dev-b","state":"idle"}`, respB, t1End.Add(2*time.Second))
+		all := []*models.Mock{rA, rB}
+
+		mm := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return base, true })
+		mm.SeedRecordedWindows(windows)
+		mm.SetMocksWithWindow(nil, all, models.BaseTime, models.BaseTime)
+		mm.SetMocksWithWindow(nil, all, t1Start, t1End)
+		mm.CloseActiveTestWindow()
+
+		pA1 := `{"device":"dev-a","state":"ready"}`
+		pA2 := `{"device":"dev-a","state":"done"}`
+		pB1 := `{"device":"dev-b","state":"done"}`
+		reqA1 := buildTDSPauseRPC(stmtReceipt, fmt.Sprintf("@p1 nvarchar(%d)", len(pA1)), []string{"@p1"}, []string{pA1})
+		reqA2 := buildTDSPauseRPC(stmtReceipt, fmt.Sprintf("@p1 nvarchar(%d)", len(pA2)), []string{"@p1"}, []string{pA2})
+		reqB1 := buildTDSPauseRPC(stmtReceipt, fmt.Sprintf("@p1 nvarchar(%d)", len(pB1)), []string{"@p1"}, []string{pB1})
+
+		ok1, got1, err1 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{reqA1}, mm)
+		if err1 != nil || !ok1 || !bytes.Equal(decodePayloadBytes(t, got1), respA) {
+			t.Fatalf("receipt A#1 want respA, got ok=%v err=%v", ok1, err1)
+		}
+		ok2, got2, err2 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{reqA2}, mm)
+		if err2 != nil || !ok2 || !bytes.Equal(decodePayloadBytes(t, got2), respA) {
+			t.Fatalf("receipt A#2 want repeat respA (not B), got ok=%v err=%v matchB=%v",
+				ok2, err2, bytes.Equal(decodePayloadBytes(t, got2), respB))
+		}
+		if integrations.IsRecordingUsed(mm, rB) {
+			t.Fatalf("receipt A#2 MUST NOT mark B's recording used")
+		}
+		ok3, got3, err3 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{reqB1}, mm)
+		if err3 != nil || !ok3 || !bytes.Equal(decodePayloadBytes(t, got3), respB) {
+			t.Fatalf("receipt B#1 want respB, got ok=%v err=%v", ok3, err3)
 		}
 	})
 }

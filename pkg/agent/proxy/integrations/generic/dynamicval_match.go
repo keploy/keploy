@@ -2955,28 +2955,36 @@ func (s *genericDynamicEchoState) getOrBuildStagedSnapshot(ctx context.Context, 
 	if s == nil || gen == 0 || !integrations.KeptGeneration(gen) || !genericStoreViewKept(db) {
 		return nil, nil
 	}
-	nonExact := !integrations.ExactServing(db)
 	var neKey genericNonExactSnapKey
+	var sKey genericStagedSnapKey
 	useNonExactKey := false
-	if nonExact {
-		if outRev, hasOutRev := integrations.OutsidePoolRevision(db, models.GENERIC); hasOutRev && outRev != 0 && integrations.KeptGeneration(outRev) {
-			neKey = genericNonExactSnapKey{
-				scope:  scopeKey,
-				outRev: outRev,
-				winSig: genericWindowSigOf(db),
-			}
-			useNonExactKey = true
-		}
-	}
-	sKey := genericStagedSnapKey{scope: scopeKey, gen: gen}
 	var neCall *genericStagedBuildCall
 	var exCall *genericStagedBuildCall
+	retry := false
 	for {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 		}
+		if retry {
+			if freshGen, okG := integrations.StagingGenerationOf(db, models.GENERIC); okG && freshGen != 0 && integrations.KeptGeneration(freshGen) {
+				gen = freshGen
+			}
+		}
+		nonExact := !integrations.ExactServing(db)
+		useNonExactKey = false
+		if nonExact {
+			if outRev, hasOutRev := integrations.OutsidePoolRevision(db, models.GENERIC); hasOutRev && outRev != 0 && integrations.KeptGeneration(outRev) {
+				neKey = genericNonExactSnapKey{
+					scope:  scopeKey,
+					outRev: outRev,
+					winSig: genericWindowSigOf(db),
+				}
+				useNonExactKey = true
+			}
+		}
+		sKey = genericStagedSnapKey{scope: scopeKey, gen: gen}
 		s.mu.Lock()
 		if useNonExactKey {
 			if snap, ok := s.nonExactSnaps[neKey]; ok && snap.nonExactGenAllowed(gen, s) {
@@ -3003,6 +3011,7 @@ func (s *genericDynamicEchoState) getOrBuildStagedSnapshot(ctx context.Context, 
 				if inflight.snap.nonExactGenAllowed(gen, s) {
 					return inflight.snap, nil
 				}
+				retry = true
 				continue
 			}
 			neCall = &genericStagedBuildCall{done: make(chan struct{})}
@@ -3039,6 +3048,7 @@ func (s *genericDynamicEchoState) getOrBuildStagedSnapshot(ctx context.Context, 
 			if inflight.snap.gen == gen {
 				return inflight.snap, nil
 			}
+			retry = true
 			continue
 		}
 		exCall = &genericStagedBuildCall{done: make(chan struct{})}

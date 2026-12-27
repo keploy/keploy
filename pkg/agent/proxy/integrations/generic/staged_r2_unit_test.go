@@ -3,6 +3,8 @@ package generic
 import (
 	"context"
 	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -12,17 +14,38 @@ import (
 
 type r2StagedWaiterDB struct {
 	integrations.MockMemDb
+	mu     sync.Mutex
+	active bool
 	outRev uint64
 	gen    uint64
+	reads  atomic.Int64
 }
 
 func (d *r2StagedWaiterDB) WindowSnapshot() models.WindowSnapshot {
-	return models.WindowSnapshot{Active: false, FirstTestFired: true}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return models.WindowSnapshot{Active: d.active, FirstTestFired: true}
 }
 
-func (d *r2StagedWaiterDB) OutsidePoolRevision(models.Kind) uint64 { return d.outRev }
+func (d *r2StagedWaiterDB) OutsidePoolRevision(models.Kind) uint64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.outRev
+}
 
-func (d *r2StagedWaiterDB) StagingGeneration(models.Kind) uint64 { return d.gen }
+func (d *r2StagedWaiterDB) StagingGeneration() uint64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.gen
+}
+
+func (d *r2StagedWaiterDB) StagingGenerationByKind(models.Kind) uint64 {
+	return d.StagingGeneration()
+}
+
+func (d *r2StagedWaiterDB) MockSpent(string) bool { return false }
+
+var _ integrations.StagingGenerations = (*r2StagedWaiterDB)(nil)
 
 func (d *r2StagedWaiterDB) GetFilteredMocks() ([]*models.Mock, error) { return nil, nil }
 
@@ -31,6 +54,8 @@ func (d *r2StagedWaiterDB) GetUnFilteredMocks() ([]*models.Mock, error) {
 }
 
 func (d *r2StagedWaiterDB) GetSessionMocks() ([]*models.Mock, error) {
+	d.reads.Add(1)
+	time.Sleep(15 * time.Millisecond)
 	return []*models.Mock{{Name: "fresh-m1", Kind: models.GENERIC}}, nil
 }
 
@@ -132,6 +157,54 @@ func TestGetOrBuildStagedSnapshot_WaiterRespectsCancelAndRechecksGen(t *testing.
 			}
 		case <-time.After(2 * time.Second):
 			t.Fatalf("waiter timed out after stale in-flight completion")
+		}
+	})
+
+	t.Run("waiters_rekey_and_coalesce_on_window_move", func(t *testing.T) {
+		moveDB := &r2StagedWaiterDB{outRev: 1, gen: 5, active: false}
+		echo := &genericDynamicEchoState{}
+		oldKey := genericNonExactSnapKey{
+			scope:  scopeKey,
+			outRev: 1,
+			winSig: genericWindowSigOf(moveDB),
+		}
+		call := &genericStagedBuildCall{done: make(chan struct{})}
+		echo.nonExactInFlight = map[genericNonExactSnapKey]*genericStagedBuildCall{oldKey: call}
+
+		const waiters = 16
+		var wg sync.WaitGroup
+		snaps := make([]*genericStagedSnapshot, waiters)
+		errs := make([]error, waiters)
+		for i := 0; i < waiters; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				snaps[idx], errs[idx] = echo.getOrBuildStagedSnapshot(context.Background(), moveDB, scopeKey, 5)
+			}(i)
+		}
+		time.Sleep(20 * time.Millisecond)
+
+		// Move the window and generation before releasing the old build with
+		// a non-cached snapshot (nonExact == false, as when postWin != winSig).
+		moveDB.mu.Lock()
+		moveDB.active = true
+		moveDB.gen = 12
+		moveDB.mu.Unlock()
+
+		echo.mu.Lock()
+		delete(echo.nonExactInFlight, oldKey)
+		call.snap = &genericStagedSnapshot{gen: 5, nonExact: false}
+		close(call.done)
+		echo.mu.Unlock()
+
+		wg.Wait()
+		for i := 0; i < waiters; i++ {
+			if errs[i] != nil || snaps[i] == nil || snaps[i].gen != 12 {
+				t.Fatalf("waiter %d: want coalesced gen=12 snap, got snap=%v err=%v", i, snaps[i], errs[i])
+			}
+		}
+		if gotReads := moveDB.reads.Load(); gotReads != 1 {
+			t.Fatalf("expected 16 waiters to coalesce onto 1 rebuild after window move, got %d rebuilds", gotReads)
 		}
 	})
 }
