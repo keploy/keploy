@@ -2,10 +2,12 @@ package generic
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
@@ -58,6 +60,23 @@ func notOwnedExchange(reqBuffs [][]byte, mockDb integrations.MockMemDb, call int
 	if !ok {
 		return "", false
 	}
+	if !outsideRuleABypassFastPathForTest.Load() {
+		if dc, hasDC := mockDb.(integrations.StagedGenericPerTestDigestChecker); hasDC {
+			h := sha256.New()
+			for _, chunk := range reqBuffs {
+				_, _ = h.Write(chunk)
+			}
+			var digest [32]byte
+			copy(digest[:], h.Sum(nil))
+			present, known, moved := dc.HasStagedGenericPerTestDigest(call, digest)
+			if moved {
+				return "", true
+			}
+			if known && !present {
+				return "", false
+			}
+		}
+	}
 	req := newSentRequest(reqBuffs)
 	var seenMiss map[genericReqPayloadSig]struct{}
 	return sf.FindStagedNotOwned(models.GENERIC, call, func(mk *models.Mock) bool {
@@ -75,6 +94,9 @@ func notOwnedExchange(reqBuffs [][]byte, mockDb integrations.MockMemDb, call int
 			}
 		}
 		if req.isRecorded(mk.Spec.GenericRequests, nil, true) {
+			return true
+		}
+		if len(mk.Noise) > 0 && req.isRecordedMasked(mk.Spec.GenericRequests, util.NewNoiseChecker(mk.Noise)) {
 			return true
 		}
 		if hasSig {

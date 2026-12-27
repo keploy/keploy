@@ -2,6 +2,7 @@ package generic_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
 	"runtime/debug"
@@ -588,5 +589,19 @@ func TestGeneric_200NeverRecordedPlainReads_6000Equal_FastEqualsFull(t *testing.
 	})
 	if gotAgain != "" {
 		t.Fatalf("FindStagedNotOwned re-named %q, want empty", gotAgain)
+	}
+
+	// 4. Verify StagedGenericPerTestDigestChecker pre-filter:
+	// never-recorded digest -> (present=false, known=true, restaged=false);
+	// recorded digest -> (present=true, known=true, restaged=false).
+	missDigest := sha256.Sum256([]byte("READ own 9999999\n"))
+	present, known, moved := mm.HasStagedGenericPerTestDigest(mm.MarkCallRound(), missDigest)
+	if present || !known || moved {
+		t.Fatalf("HasStagedGenericPerTestDigest(miss) = (%v,%v,%v), want (false,true,false)", present, known, moved)
+	}
+	hitDigest := sha256.Sum256(otherReq)
+	present, known, moved = mm.HasStagedGenericPerTestDigest(mm.MarkCallRound(), hitDigest)
+	if !present || !known || moved {
+		t.Fatalf("HasStagedGenericPerTestDigest(hit) = (%v,%v,%v), want (true,true,false)", present, known, moved)
 	}
 }

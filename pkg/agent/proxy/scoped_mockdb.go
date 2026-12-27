@@ -887,6 +887,17 @@ func (s *scopedMockDb) FindStagedNotOwnedByKeys(kind models.Kind, call integrati
 
 var _ integrations.StagedKeyFinder = (*scopedMockDb)(nil)
 
+// HasStagedGenericPerTestDigest forwards the optional fast pre-filter for
+// staged per-test Generic mocks (integrations.StagedGenericPerTestDigestChecker).
+func (s *scopedMockDb) HasStagedGenericPerTestDigest(call integrations.CallRound, digest [32]byte) (bool, bool, bool) {
+	if c, ok := s.MockMemDb.(integrations.StagedGenericPerTestDigestChecker); ok {
+		return c.HasStagedGenericPerTestDigest(call, digest)
+	}
+	return false, false, false
+}
+
+var _ integrations.StagedGenericPerTestDigestChecker = (*scopedMockDb)(nil)
+
 // FindOutsideOwnExact forwards the store's lookup of an exact counterpart
 // outside the open test's own recordings (integrations.OutsideOwnExactFinder).
 func (s *scopedMockDb) FindOutsideOwnExact(kind models.Kind, call integrations.CallRound, match func(*models.Mock) bool) (string, bool) {
