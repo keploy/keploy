@@ -1,6 +1,12 @@
 package dynamicval
 
-import "strings"
+import (
+	"strconv"
+	"strings"
+	"time"
+)
+
+const datedBareNumberMaxDelta = 48 * time.Hour
 
 func isDatedASCIIDigit(b byte) bool { return b >= '0' && b <= '9' }
 
@@ -30,6 +36,17 @@ func isDatedClockTime(hh, mm, ss int) bool {
 
 func isDatedASCIIAlpha(b byte) bool {
 	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+// withinDatedRef48h reports whether t lies within 48 hours of ref using
+// overflow-safe time bounds (never subtracting durations across centuries).
+// A zero ref always returns false so bare numbers are never cut without a
+// reference clock.
+func withinDatedRef48h(t, ref time.Time) bool {
+	if ref.IsZero() {
+		return false
+	}
+	return !t.Before(ref.Add(-datedBareNumberMaxDelta)) && !t.After(ref.Add(datedBareNumberMaxDelta))
 }
 
 // consumeDatedOptionalTZ advances past an attached timezone suffix ("Z",
@@ -68,73 +85,68 @@ func consumeDatedOptionalTZ(s string, j int) int {
 // "-100021"). When attached via '-' or '_', it requires either colon time
 // (HH:MM[:SS]) or all three parts (HH-MM-SS / HH_MM_SS) so a two-number suffix
 // like "-01-02" is never treated as a clock time.
-func consumeDatedAttachedTime(s string, j int) int {
+func consumeDatedAttachedTime(s string, j int) (end int, hh, mm, ss int, hasTime bool) {
 	if j >= len(s) {
-		return j
+		return j, 0, 0, 0, false
 	}
 	sep := s[j]
 	if sep != 'T' && sep != 't' && sep != ' ' && sep != '-' && sep != '_' && sep != ':' {
-		return j
+		return j, 0, 0, 0, false
 	}
 	k := j + 1
-	if hh, okH := parseDatedDigits2(s, k); okH && hh <= 23 && k+2 < len(s) {
+	if h, okH := parseDatedDigits2(s, k); okH && h <= 23 && k+2 < len(s) {
 		tsep := s[k+2]
 		if tsep == ':' || tsep == '-' || tsep == '_' {
-			if mm, okM := parseDatedDigits2(s, k+3); okM && mm <= 59 {
-				end := k + 5
+			if m, okM := parseDatedDigits2(s, k+3); okM && m <= 59 {
+				e := k + 5
+				sec := 0
 				hasSec := false
-				if end < len(s) && s[end] == tsep {
-					if ss, okS := parseDatedDigits2(s, end+1); okS && ss <= 59 {
-						end += 3
+				if e < len(s) && s[e] == tsep {
+					if sc, okS := parseDatedDigits2(s, e+1); okS && sc <= 59 {
+						e += 3
+						sec = sc
 						hasSec = true
 					}
 				}
 				if (hasSec || tsep == ':' || sep == 'T' || sep == 't' || sep == ' ') &&
-					(end == len(s) || !isDatedASCIIDigit(s[end])) {
-					if end < len(s) && s[end] == '.' {
-						fEnd := end + 1
+					(e == len(s) || !isDatedASCIIDigit(s[e])) {
+					if e < len(s) && s[e] == '.' {
+						fEnd := e + 1
 						for fEnd < len(s) && isDatedASCIIDigit(s[fEnd]) {
 							fEnd++
 						}
-						if fEnd > end+1 {
-							end = fEnd
+						if fEnd > e+1 {
+							e = fEnd
 						}
 					}
-					return consumeDatedOptionalTZ(s, end)
+					return consumeDatedOptionalTZ(s, e), h, m, sec, true
 				}
 			}
 		}
 	}
 	// Compact 6-digit HHMMSS (e.g. "-100021" or "T100021Z").
-	if hh, okH := parseDatedDigits2(s, k); okH {
-		if mm, okM := parseDatedDigits2(s, k+2); okM {
-			if ss, okS := parseDatedDigits2(s, k+4); okS && isDatedClockTime(hh, mm, ss) {
-				end := k + 6
-				if end == len(s) || !isDatedASCIIDigit(s[end]) {
-					return consumeDatedOptionalTZ(s, end)
+	if h, okH := parseDatedDigits2(s, k); okH {
+		if m, okM := parseDatedDigits2(s, k+2); okM {
+			if sc, okS := parseDatedDigits2(s, k+4); okS && isDatedClockTime(h, m, sc) {
+				e := k + 6
+				if e == len(s) || !isDatedASCIIDigit(s[e]) {
+					return consumeDatedOptionalTZ(s, e), h, m, sc, true
 				}
 			}
 		}
 	}
-	return j
+	return j, 0, 0, 0, false
 }
 
-func isUnixEpochDigits(s string, i, end int) bool {
-	dlen := end - i
-	if dlen != 10 && dlen != 13 {
-		return false
-	}
-	// Limit to modern Unix epochs (2017..2039: 1_500_000_000..2_199_999_999s
-	// and corresponding millisecond values) so arbitrary 10-digit IDs such as
-	// "1000000001" or "1234567890" are preserved verbatim.
-	return (s[i] == '1' && s[i+1] >= '5') || (s[i] == '2' && s[i+1] <= '1')
-}
-
-// matchDatedTokenSpan reports whether s[i:] starts with a parsed calendar date
-// (YYYY-MM-DD / YYYY/MM/DD / YYYY.MM.DD / YYYY_MM_DD / YYYYMMDD with any
-// directly attached time and timezone), a standalone HH:MM:SS clock time, or
-// a standalone 10- or 13-digit Unix epoch timestamp, returning the end index.
-func matchDatedTokenSpan(s string, i int) (int, bool) {
+// matchDatedTokenSpan reports whether s[i:] starts with a parsed date/time
+// token, returning its end index:
+//   - Separated calendar dates (YYYY-MM-DD / YYYY/MM/DD / YYYY.MM.DD /
+//     YYYY_MM_DD + optional attached time and timezone) and standalone
+//     HH:MM:SS clock times are always matched.
+//   - Bare numeric tokens (compact 8-digit YYYYMMDD, 10-digit Unix seconds,
+//     and 13-digit Unix milliseconds) are matched ONLY when ref is non-zero
+//     and the parsed date/instant lies within 48 hours of ref.
+func matchDatedTokenSpan(s string, i int, ref time.Time) (int, bool) {
 	if i > 0 && isDatedASCIIDigit(s[i-1]) {
 		return i, false
 	}
@@ -146,31 +158,56 @@ func matchDatedTokenSpan(s string, i int) (int, bool) {
 				if d, okD := parseDatedDigits2(s, i+8); okD && isDatedCalendarDate(y, m, d) {
 					end := i + 10
 					if end == len(s) || !isDatedASCIIDigit(s[end]) {
-						return consumeDatedAttachedTime(s, end), true
+						tEnd, _, _, _, _ := consumeDatedAttachedTime(s, end)
+						return tEnd, true
 					}
 				}
 			}
 		}
 	}
-	// 2. Compact 8-digit calendar date YYYYMMDD + optional attached time.
-	if y, okY := parseDatedDigits4(s, i); okY && i+8 <= len(s) {
-		if m, okM := parseDatedDigits2(s, i+4); okM {
-			if d, okD := parseDatedDigits2(s, i+6); okD && isDatedCalendarDate(y, m, d) {
-				end := i + 8
-				if end == len(s) || !isDatedASCIIDigit(s[end]) {
-					return consumeDatedAttachedTime(s, end), true
+	// 2. Compact 8-digit calendar date YYYYMMDD + optional attached time:
+	// bare number, so cut ONLY when within 48h of ref.
+	if !ref.IsZero() {
+		if y, okY := parseDatedDigits4(s, i); okY && i+8 <= len(s) {
+			if m, okM := parseDatedDigits2(s, i+4); okM {
+				if d, okD := parseDatedDigits2(s, i+6); okD && isDatedCalendarDate(y, m, d) {
+					end := i + 8
+					if end == len(s) || !isDatedASCIIDigit(s[end]) {
+						tEnd, hh, mm, ss, hasTime := consumeDatedAttachedTime(s, end)
+						var tokTime time.Time
+						if hasTime {
+							tokTime = time.Date(y, time.Month(m), d, hh, mm, ss, 0, time.UTC)
+						} else {
+							tokTime = time.Date(y, time.Month(m), d, 12, 0, 0, 0, time.UTC)
+						}
+						if withinDatedRef48h(tokTime, ref) {
+							return tEnd, true
+						}
+					}
 				}
 			}
 		}
 	}
-	// 3. Standalone 10- or 13-digit Unix epoch timestamp.
-	if s[i] == '1' || s[i] == '2' {
+	// 3. Bare 10-digit Unix seconds or 13-digit Unix milliseconds: cut ONLY
+	// when within 48h of ref.
+	if !ref.IsZero() {
 		end := i
 		for end < len(s) && isDatedASCIIDigit(s[end]) {
 			end++
 		}
-		if isUnixEpochDigits(s, i, end) {
-			return end, true
+		switch end - i {
+		case 10:
+			if sec, err := strconv.ParseInt(s[i:end], 10, 64); err == nil {
+				if withinDatedRef48h(time.Unix(sec, 0).UTC(), ref) {
+					return end, true
+				}
+			}
+		case 13:
+			if ms, err := strconv.ParseInt(s[i:end], 10, 64); err == nil {
+				if withinDatedRef48h(time.UnixMilli(ms).UTC(), ref) {
+					return end, true
+				}
+			}
 		}
 	}
 	// 4. Standalone HH:MM:SS clock time + optional fractional seconds + TZ.
@@ -202,16 +239,12 @@ func isDatedSkeletonSep(b byte) bool {
 
 // DatedTextStaticSkeleton strips ONLY parsed date, time, and timestamp tokens
 // from s while keeping every other character and every non-date digit verbatim.
-// It returns the canonical non-date skeleton (with a NUL marker at each removed
-// date/time position) and whether at least one date/time token was removed.
-//
-// Examples:
-//   - "snapshot-2026-12-27T10-00-21Z" and "snapshot-2026-12-28T14-30-41Z" -> same skeleton ("snapshot\x00", true)
-//   - "backup-us-east-1-2026-12-27" vs "backup-us-east-2-2026-12-28"       -> distinct ("backup-us-east-1\x00" vs "backup-us-east-2\x00")
-//   - "shard-01-2026-12-27" vs "shard-02-2026-12-28"                       -> distinct ("shard-01\x00" vs "shard-02\x00")
-//   - "job-v1-2026-12-27" vs "job-v2-2026-12-28"                           -> distinct ("job-v1\x00" vs "job-v2\x00")
-//   - "etl-20261227-x7f3a" vs "etl-20261228-q9k2x"                         -> distinct ("etl\x00x7f3a" vs "etl\x00q9k2x")
-func DatedTextStaticSkeleton(s string) (string, bool) {
+// Bare numeric tokens (compact 8-digit YYYYMMDD, 10-digit Unix seconds, and
+// 13-digit Unix milliseconds) are cut ONLY when ref is non-zero and the token
+// lies within 48 hours of ref; otherwise they stay in the skeleton and are
+// compared as ordinary numbers. Dates with separators (YYYY-MM-DD, HH:MM:SS,
+// whole YYYY-MM, extra date forms) are always cut.
+func DatedTextStaticSkeleton(s string, ref time.Time) (string, bool) {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return "", false
@@ -234,7 +267,7 @@ func DatedTextStaticSkeleton(s string) (string, bool) {
 	found := false
 	for i := 0; i < len(s); {
 		if isDatedASCIIDigit(s[i]) {
-			if next, ok := matchDatedTokenSpan(s, i); ok {
+			if next, ok := matchDatedTokenSpan(s, i, ref); ok {
 				found = true
 				for len(out) > 0 && isDatedSkeletonSep(out[len(out)-1]) {
 					out = out[:len(out)-1]
@@ -259,15 +292,17 @@ func DatedTextStaticSkeleton(s string) (string, bool) {
 	return string(out), true
 }
 
-// SameDatedTextNonDateParts reports whether a and b both contain at least one
-// parsed date/time/timestamp token and are identical in all non-date text and
-// non-date digits once only the date/time tokens themselves are removed.
-func SameDatedTextNonDateParts(a, b string) bool {
-	sa, okA := DatedTextStaticSkeleton(a)
+// SameDatedTextNonDateParts reports whether a (evaluated against refA, e.g.
+// recording time) and b (evaluated against refB, e.g. live call time) both
+// contain at least one parsed date/time/timestamp token and are identical in
+// all non-date text and non-date digits once only the date/time tokens
+// themselves are removed.
+func SameDatedTextNonDateParts(a string, refA time.Time, b string, refB time.Time) bool {
+	sa, okA := DatedTextStaticSkeleton(a, refA)
 	if !okA {
 		return false
 	}
-	sb, okB := DatedTextStaticSkeleton(b)
+	sb, okB := DatedTextStaticSkeleton(b, refB)
 	if !okB {
 		return false
 	}
