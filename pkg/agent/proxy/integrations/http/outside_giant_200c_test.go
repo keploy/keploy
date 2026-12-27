@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math/rand"
 	"net"
 	"net/http"
 	"os"
@@ -320,6 +321,9 @@ func TestHTTPSame6000_GapAndStart_200c_OneDecodePerRecording(t *testing.T) {
 		if loads > 512 {
 			t.Fatalf("gapold 200c decoded %d mocks from disk for %d callers (want <= 512, ~1 copy/recording)", loads, callers)
 		}
+		if len(served) != callers {
+			t.Fatalf("gapold 200c served %d unique mocks, want %d", len(served), callers)
+		}
 	})
 
 	t.Run("resident_200c_outside_pool_singleflight", func(t *testing.T) {
@@ -390,6 +394,7 @@ func TestHTTPSame6000_GapAndStart_200c_OneDecodePerRecording(t *testing.T) {
 			m.TestModeInfo.Lifetime = models.LifetimePerTest
 			m.TestModeInfo.LifetimeDerived = false
 			delete(m.Spec.Metadata, "lifetime")
+			m.DeriveLifetime()
 			mocks = append(mocks, m)
 		}
 		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
@@ -427,6 +432,9 @@ func TestHTTPSame6000_GapAndStart_200c_OneDecodePerRecording(t *testing.T) {
 		if errs.Load() != 0 {
 			t.Fatalf("legacy 200c had %d non-200 answers", errs.Load())
 		}
+		if len(served) != callers {
+			t.Fatalf("legacy 200c served %d unique mocks, want %d", len(served), callers)
+		}
 	})
 
 	t.Run("outsideold_200c_strict_keyed_uniform_no_lifetime", func(t *testing.T) {
@@ -438,6 +446,7 @@ func TestHTTPSame6000_GapAndStart_200c_OneDecodePerRecording(t *testing.T) {
 			m.TestModeInfo.Lifetime = models.LifetimePerTest
 			m.TestModeInfo.LifetimeDerived = false
 			delete(m.Spec.Metadata, "lifetime")
+			m.DeriveLifetime()
 			mocks = append(mocks, m)
 		}
 		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
@@ -969,6 +978,9 @@ func TestHTTPSame6000_GapGiantExact_ParityAndRefusalRows(t *testing.T) {
 		}
 		wall := time.Since(t0)
 		t.Logf("ALL_SPENT_2S_DEADLINE burst=%d wall=%v gotOK=%d", burst, wall, gotOK.Load())
+		if gotOK.Load() != burst {
+			t.Fatalf("all-spent keeping-door giant cohort answered %d/%d calls (want %d under 2s)", gotOK.Load(), burst, burst)
+		}
 	})
 
 	t.Run("two_logins_and_two_hosts_disk_vs_memory_parity", func(t *testing.T) {
@@ -1079,4 +1091,662 @@ func TestHTTPSame6000_GapGiantExact_ParityAndRefusalRows(t *testing.T) {
 			t.Fatalf("unexpected B-alpha answer: %q", memAns[1])
 		}
 	})
+
+	t.Run("body_read_post_search_cursor_saturate_and_auth", func(t *testing.T) {
+		// INBOX 00:10 #1 (a) + cc2 strict Blocker 1: a body-carrying read on a
+		// giant route (>4,096 mocks, e.g. POST /products/_search) with
+		// ConsumeCursorSaturate must stay on the exact-body resident path
+		// (<= 16 disk loads) and repeat the last answer (r1, r2, r2) in both
+		// gaps and no-lifetime sets, with and without Authorization.
+		for _, tc := range []struct {
+			name     string
+			stated   bool
+			authHdr  string
+			wantLoad int64
+		}{
+			{name: "gap_stated", stated: true, authHdr: "", wantLoad: 16},
+			{name: "no_lifetime", stated: false, authHdr: "", wantLoad: 16},
+			{name: "gap_stated_with_auth", stated: true, authHdr: "Bearer es-search-tok-1", wantLoad: 16},
+			{name: "no_lifetime_with_auth", stated: false, authHdr: "Bearer es-search-tok-1", wantLoad: 16},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				base := time.Date(2026, 12, 27, 6, 0, 0, 0, time.UTC)
+				testStart := base.Add(1 * time.Minute)
+				testEnd := base.Add(2 * time.Minute)
+				pauseStart := base.Add(3 * time.Minute)
+
+				disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = disk.Close() })
+				disk.SetIndexBudget(16 << 20)
+				disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+				const totalSearch = 4200
+				targetBody := `{"query":{"match":{"status":"indexed"}}}`
+				poolNames := make([]string, 0, totalSearch)
+				for i := 0; i < totalSearch; i++ {
+					nm := fmt.Sprintf("es-%05d", i)
+					reqBody := fmt.Sprintf(`{"query":{"term":{"id":%d}}}`, i)
+					respBody := fmt.Sprintf(`{"hits":%d}`, i)
+					switch i {
+					case 10:
+						reqBody = targetBody
+						respBody = `{"hits":0}`
+					case 25:
+						reqBody = targetBody
+						respBody = `{"hits":1}`
+					}
+					m := makeSame6000HTTPMock(nm, http.MethodPost, "http://es.internal/products/_search", reqBody, respBody, pauseStart.Add(time.Duration(i+1)*time.Millisecond), models.ConsumeCursorSaturate)
+					m.Spec.HTTPReq.Header["Host"] = "es.internal"
+					m.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+					if tc.authHdr != "" {
+						m.Spec.HTTPReq.Header["Authorization"] = tc.authHdr
+					}
+					if tc.stated {
+						m.TestModeInfo.Lifetime = models.LifetimeSession
+						m.TestModeInfo.LifetimeDerived = true
+					} else {
+						m.TestModeInfo.Lifetime = models.LifetimeSession
+						m.TestModeInfo.LifetimeDerived = true
+						delete(m.Spec.Metadata, "lifetime")
+					}
+					poolNames = append(poolNames, nm)
+					if err := disk.Add(m); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := disk.Flush(); err != nil {
+					t.Fatal(err)
+				}
+				disk.Finalize()
+
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				if tc.stated {
+					mountNeverRecordedSet(t, mm, disk, poolNames, nil, []models.TestWindow{{TestCase: "test-1", Start: testStart, End: testEnd}}, testStart, testEnd, "gap-0")
+				} else {
+					uw, err := proxy.NewUnfilteredWindow(disk, 1<<20, nil, zap.NewNop())
+					if err != nil {
+						t.Fatal(err)
+					}
+					mm.SetUnfilteredWindow(uw)
+					mm.SetRecordedDiskStores([]*proxy.DiskMocks{disk}, nil)
+					mm.SetRecordedOfKind(disk.RangeKind)
+					mm.SetRecordingSource(disk.RangeKeys)
+					mm.SetMocksWithWindow(nil, nil, models.BaseTime, pauseStart.Add(time.Hour))
+				}
+
+				h := httpparser.New(zap.NewNop())
+				hdrs := map[string]string{
+					"Host":         "es.internal",
+					"Content-Type": "application/json",
+				}
+				if tc.authHdr != "" {
+					hdrs["Authorization"] = tc.authHdr
+				}
+				l0 := disk.DiskLoads()
+				wantBodies := []string{`{"hits":0}`, `{"hits":1}`, `{"hits":1}`}
+				for callIdx, wantBody := range wantBodies {
+					st, mn, body := sendSame6000HTTPWithHeaders(t, h, mm, http.MethodPost, "http://es.internal/products/_search", targetBody, hdrs)
+					if st != http.StatusOK || body != wantBody {
+						t.Fatalf("call %d mismatch: got (%d,%s,%s) want (200,*,%s)", callIdx+1, st, mn, body, wantBody)
+					}
+				}
+				loads := disk.DiskLoads() - l0
+				t.Logf("BODY_READ_SEARCH_%s loads=%d", tc.name, loads)
+				if loads > tc.wantLoad {
+					t.Fatalf("body read %s decoded %d mocks from disk, want <= %d", tc.name, loads, tc.wantLoad)
+				}
+			})
+		}
+	})
+
+	t.Run("fresh_token_per_call_200c_bounded_decodes", func(t *testing.T) {
+		// INBOX 00:10 #1 (b)+(c) + cc2 mem Blocker 1: 200 concurrent callers
+		// with a fresh unknown Authorization token per call (SigV4/renewed
+		// bearer) on a giant 6,003-mock cohort (both raw recorded token and
+		// masked recorded token) must stay bounded in disk decodes instead of
+		// scanning all 6,003 mocks per call.
+		for _, tc := range []struct {
+			name        string
+			recordedTok string
+			nonUniform  bool
+		}{
+			{name: "recorded_token_fast_path", recordedTok: "Bearer rec-tok-0001", nonUniform: false},
+			{name: "masked_token_fast_path", recordedTok: "Bearer ***", nonUniform: false},
+			{name: "non_uniform_stream_exact_body_early_stop", recordedTok: "Bearer rec-tok-0001", nonUniform: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				base := time.Date(2026, 12, 27, 6, 0, 0, 0, time.UTC)
+				testStart := base.Add(1 * time.Minute)
+				testEnd := base.Add(2 * time.Minute)
+				pauseStart := base.Add(3 * time.Minute)
+
+				disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = disk.Close() })
+				disk.SetIndexBudget(16 << 20)
+				disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+				const nRecs = 6003
+				poolNames := make([]string, 0, nRecs)
+				for i := 0; i < nRecs; i++ {
+					nm := fmt.Sprintf("ftok-%05d", i)
+					m := makeSame6000HTTPMock(nm, http.MethodGet, "http://s3.internal/v1/bucket/status", "", fmt.Sprintf(`{"i":%d}`, i), pauseStart.Add(time.Duration(i+1)*time.Millisecond), models.ConsumeCursorSaturate)
+					m.Spec.HTTPReq.Header["Host"] = "s3.internal"
+					m.Spec.HTTPReq.Header["Authorization"] = tc.recordedTok
+					if tc.nonUniform && i%2 == 1 {
+						// Forces b.uniformHeaders=false so streamExactBody
+						// handles the call directly and exercises cohort
+						// login-metadata early-stop.
+						m.Spec.HTTPReq.Header["X-Custom-Rank"] = fmt.Sprintf("v-%d", i%3)
+					}
+					m.TestModeInfo.Lifetime = models.LifetimeSession
+					m.TestModeInfo.LifetimeDerived = true
+					poolNames = append(poolNames, nm)
+					if err := disk.Add(m); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := disk.Flush(); err != nil {
+					t.Fatal(err)
+				}
+				disk.Finalize()
+
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mountNeverRecordedSet(t, mm, disk, poolNames, nil, []models.TestWindow{{TestCase: "test-1", Start: testStart, End: testEnd}}, testStart, testEnd, "gap-0")
+				h := httpparser.New(zap.NewNop())
+
+				l0 := disk.DiskLoads()
+				if tc.nonUniform {
+					// Exercise streamExactBody directly: each fresh-token call
+					// must stop inside chunk 0 instead of scanning all 6,003.
+					for g := 0; g < 10; g++ {
+						st, mn, _ := sendSame6000HTTPWithHeaders(t, h, mm, http.MethodGet, "http://s3.internal/v1/bucket/status", "", map[string]string{
+							"Host":          "s3.internal",
+							"Authorization": fmt.Sprintf("Bearer fresh-tok-%04d", g),
+						})
+						if st != http.StatusOK || mn == "" {
+							t.Fatalf("call %d failed: st=%d mn=%q", g, st, mn)
+						}
+					}
+					loads := disk.DiskLoads() - l0
+					t.Logf("FRESH_TOKEN_STREAM_EARLY_STOP calls=10 loads=%d", loads)
+					if loads > 800 {
+						t.Fatalf("fresh-token streamExactBody decoded %d mocks for 10 calls (want <= 800, stopped at chunk 0)", loads)
+					}
+					return
+				}
+
+				const nCallers = 200
+				start := make(chan struct{})
+				var (
+					wg   sync.WaitGroup
+					errs atomic.Int64
+				)
+				t0 := time.Now()
+				for g := 0; g < nCallers; g++ {
+					g := g
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						<-start
+						st, mn, _ := sendSame6000HTTPWithHeaders(t, h, mm, http.MethodGet, "http://s3.internal/v1/bucket/status", "", map[string]string{
+							"Host":          "s3.internal",
+							"Authorization": fmt.Sprintf("Bearer fresh-tok-%04d", g),
+						})
+						if st != http.StatusOK || mn == "" {
+							errs.Add(1)
+						}
+					}()
+				}
+				close(start)
+				wg.Wait()
+				loads := disk.DiskLoads() - l0
+				t.Logf("FRESH_TOKEN_200C_%s callers=%d wall=%v loads=%d errs=%d", tc.name, nCallers, time.Since(t0), loads, errs.Load())
+				if errs.Load() != 0 {
+					t.Fatalf("fresh-token 200c had %d non-200 answers", errs.Load())
+				}
+				if loads > 512 {
+					t.Fatalf("fresh-token 200c decoded %d mocks for %d callers (want <= 512)", loads, nCallers)
+				}
+			})
+		}
+	})
+
+	t.Run("matching_login_header_200c_giant_fast_path", func(t *testing.T) {
+		// INBOX 00:10 #1 (c): 200 concurrent callers with a matching login
+		// header on a 6,003-mock giant cohort use tryGiantExactOutsideFast
+		// cleanly in O(1) with <= 512 disk loads.
+		base := time.Date(2026, 12, 27, 6, 0, 0, 0, time.UTC)
+		testStart := base.Add(1 * time.Minute)
+		testEnd := base.Add(2 * time.Minute)
+		pauseStart := base.Add(3 * time.Minute)
+
+		disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(16 << 20)
+		disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+		const nRecs = 6003
+		poolNames := make([]string, 0, nRecs)
+		for i := 0; i < nRecs; i++ {
+			nm := fmt.Sprintf("auth-%05d", i)
+			m := makeSame6000HTTPMock(nm, http.MethodGet, "http://svc.internal/v1/profile", "", fmt.Sprintf(`{"i":%d}`, i), pauseStart.Add(time.Duration(i+1)*time.Millisecond), models.ConsumeCursorSaturate)
+			m.Spec.HTTPReq.Header["Host"] = "svc.internal"
+			m.Spec.HTTPReq.Header["Authorization"] = "Bearer svc-shared-tok-1"
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+			m.TestModeInfo.LifetimeDerived = true
+			poolNames = append(poolNames, nm)
+			if err := disk.Add(m); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := disk.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		disk.Finalize()
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mountNeverRecordedSet(t, mm, disk, poolNames, nil, []models.TestWindow{{TestCase: "test-1", Start: testStart, End: testEnd}}, testStart, testEnd, "gap-0")
+		h := httpparser.New(zap.NewNop())
+
+		const nCallers = 200
+		l0 := disk.DiskLoads()
+		start := make(chan struct{})
+		var (
+			wg     sync.WaitGroup
+			errs   atomic.Int64
+			mu     sync.Mutex
+			served = make(map[string]int, nCallers)
+		)
+		for g := 0; g < nCallers; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				st, mn, _ := sendSame6000HTTPWithHeaders(t, h, mm, http.MethodGet, "http://svc.internal/v1/profile", "", map[string]string{
+					"Host":          "svc.internal",
+					"Authorization": "Bearer svc-shared-tok-1",
+				})
+				if st != http.StatusOK || mn == "" {
+					errs.Add(1)
+					return
+				}
+				mu.Lock()
+				served[mn]++
+				mu.Unlock()
+			}()
+		}
+		close(start)
+		wg.Wait()
+		loads := disk.DiskLoads() - l0
+		t.Logf("MATCHING_LOGIN_200C callers=%d loads=%d unique=%d errs=%d", nCallers, loads, len(served), errs.Load())
+		if errs.Load() != 0 {
+			t.Fatalf("matching login 200c had %d non-200 answers", errs.Load())
+		}
+		if loads > 512 {
+			t.Fatalf("matching login 200c decoded %d mocks for %d callers (want <= 512)", loads, nCallers)
+		}
+		if len(served) != nCallers {
+			t.Fatalf("matching login 200c served %d unique mocks, want %d", len(served), nCallers)
+		}
+	})
+
+	t.Run("mixed_consume_mode_disk_fast_equals_full_bug2", func(t *testing.T) {
+		// vmone BUG 2 (window_key.go:1137-1142): on a mixed ConsumeCursorSaturate
+		// + ConsumeReuse cohort where r00 (ConsumeCursorSaturate) is pre-served,
+		// disk-fast must match disk-full and resident memory (picking r02 via
+		// resolveGiantLaxCursor instead of skipping r00 to pick r01 ConsumeReuse).
+		base := time.Date(2026, 12, 27, 6, 0, 0, 0, time.UTC)
+		testStart := base.Add(1 * time.Minute)
+		testEnd := base.Add(2 * time.Minute)
+		pauseStart := base.Add(3 * time.Minute)
+
+		buildMocks := func() ([]*models.Mock, []string) {
+			mocks := make([]*models.Mock, 0, giantN)
+			names := make([]string, 0, giantN)
+			for i := 0; i < giantN; i++ {
+				nm := fmt.Sprintf("mix-%05d", i)
+				cm := models.ConsumeCursorSaturate
+				if i%2 == 1 {
+					cm = models.ConsumeReuse
+				}
+				m := makeSame6000HTTPMock(nm, http.MethodGet, "http://same6000.internal/v1/mixed", "", fmt.Sprintf(`{"i":%d}`, i), pauseStart.Add(time.Duration(i+1)*time.Millisecond), cm)
+				m.TestModeInfo.Lifetime = models.LifetimeSession
+				m.TestModeInfo.LifetimeDerived = true
+				mocks = append(mocks, m)
+				names = append(names, nm)
+			}
+			return mocks, names
+		}
+
+		runOne := func(useDisk, bypass bool) (string, int) {
+			t.Cleanup(func() { httpparser.SetCompareBypassFastPathsForTest(false) })
+			httpparser.SetCompareBypassFastPathsForTest(bypass)
+			mocks, names := buildMocks()
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			if useDisk {
+				disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = disk.Close() })
+				disk.SetIndexBudget(16 << 20)
+				disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+				for _, m := range mocks {
+					if err := disk.Add(m); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := disk.Flush(); err != nil {
+					t.Fatal(err)
+				}
+				disk.Finalize()
+				mountNeverRecordedSet(t, mm, disk, names, nil, []models.TestWindow{{TestCase: "test-1", Start: testStart, End: testEnd}}, testStart, testEnd, "gap-0")
+			} else {
+				mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "test-1", Start: testStart, End: testEnd}})
+				mm.SetMocksWithWindow(nil, mocks, models.BaseTime, pauseStart.Add(time.Hour))
+				mm.ServeExactPool("gap-0", names)
+			}
+			// Pre-serve r00 (ConsumeCursorSaturate).
+			mm.AdvanceMockCursor("served\x00"+names[0], 0, 2)
+			h := httpparser.New(zap.NewNop())
+			st, mn, body := sendSame6000HTTP(t, h, mm, http.MethodGet, "http://same6000.internal/v1/mixed", "")
+			mark2 := mm.MockCursorIndex("served\x00"+names[2], 2)
+			return fmt.Sprintf("%d:%s:%s", st, mn, body), mark2
+		}
+
+		memFast, memFastM2 := runOne(false, false)
+		memFull, memFullM2 := runOne(false, true)
+		diskFast, diskFastM2 := runOne(true, false)
+		diskFull, diskFullM2 := runOne(true, true)
+		if memFast != memFull || diskFast != diskFull || diskFast != memFull {
+			t.Fatalf("BUG 2 parity mismatch: memFast=%q memFull=%q diskFast=%q diskFull=%q", memFast, memFull, diskFast, diskFull)
+		}
+		if memFastM2 != memFullM2 || diskFastM2 != diskFullM2 || diskFastM2 != memFullM2 {
+			t.Fatalf("BUG 2 mark mismatch: memFast=%d memFull=%d diskFast=%d diskFull=%d", memFastM2, memFullM2, diskFastM2, diskFullM2)
+		}
+	})
+
+	t.Run("aab_sequence_preserves_b", func(t *testing.T) {
+		// Q20: shapes d1, d2 recorded once each, called d1, d1, d2: B (d2) keeps
+		// its own answer and is never consumed by the second d1 call.
+		base := time.Date(2026, 12, 27, 6, 0, 0, 0, time.UTC)
+		testStart := base.Add(1 * time.Minute)
+		testEnd := base.Add(2 * time.Minute)
+		pauseStart := base.Add(3 * time.Minute)
+
+		disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(16 << 20)
+		disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+		poolNames := make([]string, 0, giantN)
+		for i := 0; i < giantN; i++ {
+			nm := fmt.Sprintf("aab-%05d", i)
+			q := fmt.Sprintf("id=%d", i+100)
+			body := fmt.Sprintf(`{"which":%d}`, i+100)
+			switch i {
+			case 0:
+				q = "id=d1"
+				body = `{"which":"d1"}`
+			case 1:
+				q = "id=d2"
+				body = `{"which":"d2"}`
+			}
+			m := makeSame6000HTTPMock(nm, http.MethodGet, "http://same6000.internal/v1/items?"+q, "", body, pauseStart.Add(time.Duration(i+1)*time.Millisecond), models.ConsumeCursorSaturate)
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			m.TestModeInfo.LifetimeDerived = true
+			poolNames = append(poolNames, nm)
+			if err := disk.Add(m); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := disk.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		disk.Finalize()
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mountNeverRecordedSet(t, mm, disk, poolNames, nil, []models.TestWindow{{TestCase: "test-1", Start: testStart, End: testEnd}}, testStart, testEnd, "gap-0")
+		h := httpparser.New(zap.NewNop())
+
+		st1, mn1, b1 := sendSame6000HTTP(t, h, mm, http.MethodGet, "http://same6000.internal/v1/items?id=d1", "")
+		if st1 != http.StatusOK || mn1 != "aab-00000" || b1 != `{"which":"d1"}` {
+			t.Fatalf("first d1 mismatch: (%d,%s,%s)", st1, mn1, b1)
+		}
+		// Second d1 must not consume d2.
+		_, mn2, _ := sendSame6000HTTP(t, h, mm, http.MethodGet, "http://same6000.internal/v1/items?id=d1", "")
+		if mn2 == "aab-00001" {
+			t.Fatalf("second d1 consumed d2 recording %q", mn2)
+		}
+		st3, mn3, b3 := sendSame6000HTTP(t, h, mm, http.MethodGet, "http://same6000.internal/v1/items?id=d2", "")
+		if st3 != http.StatusOK || mn3 != "aab-00001" || b3 != `{"which":"d2"}` {
+			t.Fatalf("d2 after d1,d1 mismatch: (%d,%s,%s)", st3, mn3, b3)
+		}
+	})
+}
+
+// TestHTTPGiantOutside_RandomFastEqualsFull provides the Question-17 seeded
+// random fast == full parity proof on giant disk sets (>= 4,100 recordings)
+// mixing GET & POST JSON bodies, queries, two hosts, two recorded logins +
+// fresh unknown tokens, ConsumeCursorSaturate & ConsumeReuse, repeats past end,
+// and A, A, B call patterns, comparing status, served mock name, response body,
+// and cursor/used marks between fast (bypass=false) and full (bypass=true).
+func TestHTTPGiantOutside_RandomFastEqualsFull(t *testing.T) {
+	t.Cleanup(func() { httpparser.SetCompareBypassFastPathsForTest(false) })
+
+	const giantN = 4120
+	base := time.Date(2026, 12, 27, 6, 0, 0, 0, time.UTC)
+	testStart := base.Add(1 * time.Minute)
+	testEnd := base.Add(2 * time.Minute)
+	pauseStart := base.Add(3 * time.Minute)
+
+	type callReq struct {
+		method string
+		host   string
+		path   string
+		query  string
+		body   string
+		auth   string
+		reqID  string
+	}
+
+	buildDisk := func(t *testing.T, seed int64, mixedConsume bool) (*proxy.DiskMocks, []string) {
+		t.Helper()
+		disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(16 << 20)
+		disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+		hosts := []string{"host-a.internal", "host-b.internal"}
+		auths := []string{"", "Bearer tok-alpha", "Bearer tok-beta"}
+		poolNames := make([]string, 0, giantN)
+		// Place deterministic small-group shapes across the giant cohort so
+		// randomized calls hit exact GET, query GET, POST JSON bodies, two
+		// hosts, two logins, and repeats past end inside a >4,096 cohort.
+		for i := 0; i < giantN; i++ {
+			nm := fmt.Sprintf("rnd-%d-%05d", seed, i)
+			method := http.MethodGet
+			host := hosts[0]
+			var path string
+			query := ""
+			body := ""
+			auth := ""
+			cm := models.ConsumeCursorSaturate
+			if mixedConsume && i%3 == 1 {
+				cm = models.ConsumeReuse
+			}
+			switch {
+			case i < 4:
+				// 4 identical plain GETs on host-a (repeats past end)
+				path = "/v1/feed"
+			case i < 6:
+				// 2 query-A GETs
+				path = "/v1/feed"
+				query = "k=a"
+			case i == 6:
+				// 1 query-B GET (for A, A, B)
+				path = "/v1/feed"
+				query = "k=b"
+			case i < 9:
+				// host-b GETs
+				host = hosts[1]
+				path = "/v1/feed"
+			case i == 9 || i == 10:
+				// alpha login GET
+				path = "/v1/feed"
+				auth = auths[1]
+			case i == 11 || i == 12:
+				// beta login GET
+				path = "/v1/feed"
+				auth = auths[2]
+			case i == 13 || i == 14:
+				// POST JSON body B1 recorded twice (cursor saturate -> 1, 2, 2)
+				method = http.MethodPost
+				path = "/v1/search"
+				body = `{"q":"alpha"}`
+				cm = models.ConsumeCursorSaturate
+			case i == 15 || i == 16:
+				// POST JSON body B2 with auth
+				method = http.MethodPost
+				path = "/v1/search"
+				body = `{"q":"beta"}`
+				auth = auths[1]
+				cm = models.ConsumeCursorSaturate
+			default:
+				// Filler on /v1/feed to make the cohort strictly giant (>4,096)
+				path = "/v1/feed"
+				if i >= giantN-20 {
+					method = http.MethodPost
+					path = "/v1/search"
+					body = fmt.Sprintf(`{"q":"filler-%d"}`, i)
+				}
+			}
+			rawURL := "http://" + host + path
+			if query != "" {
+				rawURL += "?" + query
+			}
+			m := makeSame6000HTTPMock(nm, method, rawURL, body, fmt.Sprintf(`{"s":%d,"i":%d}`, seed, i), pauseStart.Add(time.Duration(i+1)*time.Millisecond), cm)
+			m.Spec.HTTPReq.Header["Host"] = host
+			if method == http.MethodPost {
+				m.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+			}
+			if auth != "" {
+				m.Spec.HTTPReq.Header["Authorization"] = auth
+			}
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+			m.TestModeInfo.LifetimeDerived = true
+			poolNames = append(poolNames, nm)
+			if err := disk.Add(m); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := disk.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		disk.Finalize()
+		return disk, poolNames
+	}
+
+	for _, cfg := range []struct {
+		name         string
+		seed         int64
+		mixedConsume bool
+	}{
+		{name: "seed1_homogeneous_saturate", seed: 2026122701, mixedConsume: false},
+		{name: "seed2_mixed_consume_mode", seed: 2026122702, mixedConsume: true},
+	} {
+		t.Run(cfg.name, func(t *testing.T) {
+			rng := rand.New(rand.NewSource(cfg.seed))
+			palette := []callReq{
+				{method: http.MethodGet, host: "host-a.internal", path: "/v1/feed"},
+				{method: http.MethodGet, host: "host-a.internal", path: "/v1/feed", query: "k=a"},
+				{method: http.MethodGet, host: "host-a.internal", path: "/v1/feed", query: "k=b"},
+				{method: http.MethodGet, host: "host-b.internal", path: "/v1/feed"},
+				{method: http.MethodGet, host: "host-a.internal", path: "/v1/feed", auth: "Bearer tok-alpha"},
+				{method: http.MethodGet, host: "host-a.internal", path: "/v1/feed", auth: "Bearer tok-beta"},
+				{method: http.MethodGet, host: "host-a.internal", path: "/v1/feed", auth: "Bearer fresh-unknown-tok"},
+				{method: http.MethodPost, host: "host-a.internal", path: "/v1/search", body: `{"q":"alpha"}`},
+				{method: http.MethodPost, host: "host-a.internal", path: "/v1/search", body: `{"q":"beta"}`, auth: "Bearer tok-alpha"},
+			}
+			calls := make([]callReq, 0, 32)
+			// Deterministic A, A, B prefix followed by seeded random mix.
+			calls = append(calls,
+				callReq{method: http.MethodGet, host: "host-a.internal", path: "/v1/feed", query: "k=a", reqID: "aab-1"},
+				callReq{method: http.MethodGet, host: "host-a.internal", path: "/v1/feed", query: "k=a", reqID: "aab-2"},
+				callReq{method: http.MethodGet, host: "host-a.internal", path: "/v1/feed", query: "k=b", reqID: "aab-3"},
+			)
+			for c := 0; c < 29; c++ {
+				cr := palette[rng.Intn(len(palette))]
+				cr.reqID = fmt.Sprintf("rnd-%d-%d", cfg.seed, c)
+				calls = append(calls, cr)
+			}
+
+			runTrace := func(bypass bool) ([]string, []int) {
+				httpparser.SetCompareBypassFastPathsForTest(bypass)
+				disk, poolNames := buildDisk(t, cfg.seed, cfg.mixedConsume)
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mountNeverRecordedSet(t, mm, disk, poolNames, nil, []models.TestWindow{{TestCase: "test-1", Start: testStart, End: testEnd}}, testStart, testEnd, "gap-0")
+				h := httpparser.New(zap.NewNop())
+
+				out := make([]string, len(calls))
+				for i, cr := range calls {
+					rawURL := "http://" + cr.host + cr.path
+					if cr.query != "" {
+						rawURL += "?" + cr.query
+					}
+					hdrs := map[string]string{
+						"Host":         cr.host,
+						"X-Request-Id": cr.reqID,
+					}
+					if cr.method == http.MethodPost {
+						hdrs["Content-Type"] = "application/json"
+					}
+					if cr.auth != "" {
+						hdrs["Authorization"] = cr.auth
+					}
+					st, mn, body := sendSame6000HTTPWithHeaders(t, h, mm, cr.method, rawURL, cr.body, hdrs)
+					out[i] = fmt.Sprintf("%d|%s|%s", st, mn, body)
+				}
+				marks := make([]int, 20)
+				for idx := 0; idx < 20; idx++ {
+					marks[idx] = mm.MockCursorIndex("served\x00"+poolNames[idx], 2)
+				}
+				return out, marks
+			}
+
+			fastOut, fastMarks := runTrace(false)
+			fullOut, fullMarks := runTrace(true)
+			for i := range calls {
+				if fastOut[i] != fullOut[i] {
+					t.Fatalf("call %d (%+v) fast != full: fast=%q full=%q", i, calls[i], fastOut[i], fullOut[i])
+				}
+			}
+			for i := range fastMarks {
+				if fastMarks[i] != fullMarks[i] {
+					t.Fatalf("cursor mark[%d] fast != full: fast=%d full=%d", i, fastMarks[i], fullMarks[i])
+				}
+			}
+		})
+	}
 }

@@ -2600,17 +2600,22 @@ func (h *HTTP) matchGiantStrict(
 		}
 	}
 	var (
-		bootInit      bool
-		startupCutoff time.Time
-		maxBootEpoch  int
-		maxBootKnown  bool
-		firstFit      *models.Mock
-		bestSlots     = -1
-		bestTier      []*models.Mock
-		loginCands    []*models.Mock
-		hasLoginDiff  bool
-		bestNear      nearest
-		streamErr     error
+		bootInit         bool
+		startupCutoff    time.Time
+		maxBootEpoch     int
+		maxBootKnown     bool
+		firstFit         *models.Mock
+		bestSlots        = -1
+		bestTier         []*models.Mock
+		loginCands       []*models.Mock
+		hasLoginDiff     bool
+		bestNear         nearest
+		streamErr        error
+		coarseStrictKey  = httpCoarseKeyFromWindowKey(exactWinKey)
+		liveHStrict      = buildLiveHeaderLower(input.header)
+		singleLoginStop  = len(perTestMocks) == 0 && !httpSetMayHaveRedactedURL(mockDb) && httpCohortSingleOrNoLogin(mockDb, coarseStrictKey)
+		liveLoginAbsent  bool
+		liveLoginChecked bool
 	)
 	strictGiantChunkSize := 32
 	if httpCompareBypassFastPaths.Load() {
@@ -2709,6 +2714,16 @@ func (h *HTTP) matchGiantStrict(
 				loginCands = append(loginCands, fits...)
 				if firstFit == nil {
 					firstFit = fits[0]
+				}
+				if singleLoginStop && maxBootKnown && maxBootEpoch <= 0 {
+					if !liveLoginChecked {
+						inCohort, auth := httpCohortContainsLiveLogin(mockDb, coarseStrictKey, liveHStrict)
+						liveLoginAbsent = auth && !inCohort
+						liveLoginChecked = true
+					}
+					if liveLoginAbsent {
+						return false
+					}
 				}
 				return true
 			}
@@ -3146,7 +3161,14 @@ func (h *HTTP) matchGiantLax(
 			streamErr        error
 		)
 		liveHStream := buildLiveHeaderLower(input.header)
-		liveHasLoginStream := liveHasOutsideLoginHeader(input.header) || models.RequestPersonIdentity(liveHStream, string(input.body)) != ""
+		liveHasPersonStream := models.RequestPersonIdentity(liveHStream, string(input.body)) != ""
+		liveHasLoginStream := liveHasOutsideLoginHeader(input.header) || liveHasPersonStream
+		wantExactLoginStream := liveHasLoginStream
+		if wantExactLoginStream && len(perTestMocks) == 0 && !liveHasPersonStream {
+			if inCohort, auth := httpCohortContainsLiveLogin(mockDb, coarseWinKey, liveHStream); auth && !inCohort {
+				wantExactLoginStream = false
+			}
+		}
 		exactGiantChunkSize := 32
 		if httpCompareBypassFastPaths.Load() {
 			exactGiantChunkSize = 2048
@@ -3254,7 +3276,7 @@ func (h *HTTP) matchGiantLax(
 				if !maxBootKnown || maxBootEpoch > 0 {
 					chunkBest = preferLatestStartupBoot(chunkBest, own, startupCutoff)
 				}
-				if liveHasLoginStream {
+				if wantExactLoginStream {
 					if exactLoginCands := filterExactLoginFits(chunkBest, liveHStream); len(exactLoginCands) > 0 {
 						chunkBest = exactLoginCands
 						if !bestExactLogin || best == nil || betterStartupBootCandidate(best, chunkBest[0], own, startupCutoff) {
@@ -3267,7 +3289,7 @@ func (h *HTTP) matchGiantLax(
 				} else if best == nil || betterStartupBootCandidate(best, chunkBest[0], own, startupCutoff) {
 					best = chunkBest[0]
 				}
-				if (!liveHasLoginStream || bestExactLogin) && bestFromPass1 && bestSlots == 0 && ((maxBootKnown && maxBootEpoch <= 0) || giantFitFinal(best, own, startupCutoff, maxBootEpoch, maxBootKnown)) {
+				if (!wantExactLoginStream || bestExactLogin) && bestFromPass1 && bestSlots == 0 && ((maxBootKnown && maxBootEpoch <= 0) || giantFitFinal(best, own, startupCutoff, maxBootEpoch, maxBootKnown)) {
 					return false
 				}
 				return true
@@ -3279,7 +3301,7 @@ func (h *HTTP) matchGiantLax(
 			if !okB {
 				return true
 			}
-			if liveHasLoginStream {
+			if wantExactLoginStream {
 				candExact := anyFitHasExactLogin([]*models.Mock{cand}, liveHStream)
 				if !candExact {
 					if byteEq := h.byteEqualBodyMatches(input.body, sm); len(byteEq) > 0 {
@@ -3962,14 +3984,6 @@ func (h *HTTP) matchGiantLax(
 		}
 		okB, cand := h.exactBodyMatch(input.body, resSM, heldFn)
 		if !okB || cand == nil {
-			return false, nil, nil, false, nil
-		}
-		if exactGiant && isReadOnlyHTTPInput(input) && statefulMocks && cand.TestModeInfo.Consume == models.ConsumeCursorSaturate && !httpCompareBypassFastPaths.Load() {
-			// When the exact route cohort is off-heap (exactGiant) and the
-			// resident match is a keeping-door ConsumeCursorSaturate mock, the
-			// resident pool may hold only previously admitted serves while
-			// unused recordings live off-heap; let runGiantStream ->
-			// tryGiantExactOutsideFast serve in O(1) with 1 decode/recording.
 			return false, nil, nil, false, nil
 		}
 		var (
@@ -10291,6 +10305,9 @@ func (h *HTTP) tryFastExactOutsideBucket(
 		return false, nil, false, nil
 	}
 	bucketKey := method + "\x00" + path
+	if !otSnap.hasUniformConsumeMode(bucketKey, rawBucket) {
+		return false, nil, false, nil
+	}
 	if len(headerNoise) > 0 && !otSnap.hasUniformRankingHeaders(bucketKey, rawBucket) {
 		return false, nil, false, nil
 	}

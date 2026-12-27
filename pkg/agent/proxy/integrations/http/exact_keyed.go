@@ -40,9 +40,10 @@ type uniformExactOutsideEntry struct {
 	consume   models.ConsumeMode
 	cursorKey string
 
-	pickMu   sync.Mutex
-	inFlight map[int]struct{}
-	nextRR   int
+	pickMu    sync.Mutex
+	inFlight  map[int]struct{}
+	servedIdx map[int]struct{}
+	nextRR    int
 }
 
 type uniformExactOutsideStore struct {
@@ -258,6 +259,12 @@ func (h *HTTP) keyedExactBody(ctx context.Context, input *req, mockDb integratio
 		return true
 	}
 	if !httpCompareBypassFastPaths.Load() && !h.verifying() && !isDryMatch(ctx) {
+		baseDB, _ := ctx.Value(storeBaseKey{}).(integrations.MockMemDb)
+		if uHit, okU, uErr := h.tryUniformExactOutsideSession(ctx, input, mockDb, baseDB, pr, sr, key, headerNoise, statefulMocks); uErr != nil {
+			return uHit, uErr
+		} else if okU {
+			return uHit, nil
+		}
 		if fHit, okFast, fErr := h.tryFastKeyedExactEarlyStop(ctx, input, mockDb, pr, sr, key, headerNoise, statefulMocks, false); fErr != nil {
 			return fHit, fErr
 		} else if okFast {
@@ -487,7 +494,7 @@ func (h *HTTP) tryUniformExactOutsideSession(
 	if h.hasOpenAtStopHTTPMocks(mockDb) {
 		return hit, false, nil
 	}
-	if ep, epOK := integrations.MaxStartupBootEpochOf(mockDb, integrations.StartupCutoffOf(mockDb), models.HTTP); !epOK || ep > 0 {
+	if ep, epOK := integrations.MaxStartupBootEpochOf(mockDb, integrations.StartupCutoffOf(mockDb), models.HTTP); epOK && ep > 0 {
 		return hit, false, nil
 	}
 	liveH := buildLiveHeaderLower(input.header)
@@ -550,11 +557,15 @@ func (h *HTTP) tryUniformExactOutsideSession(
 	} else if leader != nil {
 		// Arm WhenRestaged strictly outside cache locks (zero store hooks under locks).
 		var evicted atomic.Bool
+		built := &uniformExactOutsideEntry{sessRev: sessRev}
+		save := false
+		defer func() {
+			h.uniformExactOutside.finishBuild(cacheStoreKey, key, sessRev, leader, built, save)
+		}()
 		integrations.WhenRestaged(target, uniformExactOutsideRestageSlot{c: &h.uniformExactOutside, key: cacheStoreKey}, func() {
 			evicted.Store(true)
 			h.uniformExactOutside.release(cacheStoreKey)
 		})
-		built := &uniformExactOutsideEntry{sessRev: sessRev}
 		var bucket []*models.Mock
 		rErr := sr.RangeSessionMocksWithKey(requestIndex, key, func(mk *models.Mock) bool {
 			if mk == nil || mk.Kind != models.HTTP || mk.Spec.HTTPReq == nil || isSpent(mk) || isOpenAtStop(mk) || isExpectContinueRefused(mk) {
@@ -571,6 +582,7 @@ func (h *HTTP) tryUniformExactOutsideSession(
 				!models.IsMessageDelivery(first) &&
 				len(first.Noise) == 0 && len(first.Spec.ReqBodyNoise) == 0 && len(first.Spec.Clocks) == 0 &&
 				!hasVariables(first) && !mockHasOutsideLoginHeader(first) && !mockHasRedactedURLSlot(first) &&
+				(first.Spec.Metadata[models.BootEpochMetadataKey] == "" || first.Spec.Metadata[models.BootEpochMetadataKey] == "0") &&
 				!pathHasRedactedSegment(first) && !mockMayHaveMaskedURL(first) &&
 				integrations.AbsentVerdictFor(mockDb, first) == nil &&
 				!integrations.BorrowedByChangedCall(mockDb, first.Name, dynamicval.VerdictUnclear) &&
@@ -582,6 +594,7 @@ func (h *HTTP) tryUniformExactOutsideSession(
 						m.TestModeInfo.Consume != first.TestModeInfo.Consume || models.IsMessageDelivery(m) ||
 						len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 || len(m.Spec.Clocks) > 0 ||
 						hasVariables(m) || mockHasOutsideLoginHeader(m) || mockHasRedactedURLSlot(m) ||
+						(m.Spec.Metadata[models.BootEpochMetadataKey] != "" && m.Spec.Metadata[models.BootEpochMetadataKey] != "0") ||
 						pathHasRedactedSegment(m) || mockMayHaveMaskedURL(m) ||
 						integrations.AbsentVerdictFor(mockDb, m) != nil ||
 						integrations.BorrowedByChangedCall(mockDb, m.Name, dynamicval.VerdictUnclear) ||
@@ -594,15 +607,31 @@ func (h *HTTP) tryUniformExactOutsideSession(
 				}
 			}
 			if uniform {
-				needSort := false
-				for i := 1; i < len(bucket); i++ {
-					if recordedBefore(bucket[i], bucket[i-1]) {
-						needSort = true
-						break
+				if first.TestModeInfo.Consume == models.ConsumeReuse {
+					// Order reusable recordings by canonical SortOrder so any
+					// rebuild continues from the least-recently-used mock,
+					// matching the full path.
+					needSort := false
+					for i := 1; i < len(bucket); i++ {
+						if mockOrderLess(bucket[i], bucket[i-1]) {
+							needSort = true
+							break
+						}
 					}
-				}
-				if needSort {
-					sort.SliceStable(bucket, func(i, j int) bool { return recordedBefore(bucket[i], bucket[j]) })
+					if needSort {
+						sort.SliceStable(bucket, func(i, j int) bool { return mockOrderLess(bucket[i], bucket[j]) })
+					}
+				} else {
+					needSort := false
+					for i := 1; i < len(bucket); i++ {
+						if recordedBefore(bucket[i], bucket[i-1]) {
+							needSort = true
+							break
+						}
+					}
+					if needSort {
+						sort.SliceStable(bucket, func(i, j int) bool { return recordedBefore(bucket[i], bucket[j]) })
+					}
 				}
 				ck, okCK := models.StatefulSequenceKey(bucket[0])
 				if !okCK {
@@ -613,10 +642,10 @@ func (h *HTTP) tryUniformExactOutsideSession(
 				built.consume = first.TestModeInfo.Consume
 				built.cursorKey = ck
 				built.inFlight = make(map[int]struct{}, 16)
+				built.servedIdx = make(map[int]struct{}, 16)
 			}
 		}
-		save := !evicted.Load() && srStruct.SessionStructuralRevisionByKind(models.HTTP) == sessRev
-		h.uniformExactOutside.finishBuild(cacheStoreKey, key, sessRev, leader, built, save)
+		save = !evicted.Load() && srStruct.SessionStructuralRevisionByKind(models.HTTP) == sessRev
 		entry = built
 	}
 	if entry == nil || !entry.uniform || len(entry.sorted) <= 16 {
@@ -675,49 +704,77 @@ func (h *HTTP) tryUniformExactOutsideSession(
 			picked    *models.Mock
 			reserved  bool
 		)
-		entry.pickMu.Lock()
 		if useCursor {
+			// Read store cursor strictly outside entry.pickMu (zero store calls under cache locks).
 			startIdx := cs.MockCursorIndex(entry.cursorKey, n)
 			if startIdx < 0 {
-				entry.pickMu.Unlock()
 				return hit, false, nil
 			}
 			if startIdx >= n {
 				startIdx = n - 1
 			}
 			idx := startIdx
-			for idx < n-1 {
-				_, busy := entry.inFlight[idx]
-				if !busy && !isSpent(entry.sorted[idx]) {
+			for idx < n {
+				entry.pickMu.Lock()
+				for idx < n-1 {
+					_, busy := entry.inFlight[idx]
+					_, done := entry.servedIdx[idx]
+					if !busy && !done {
+						break
+					}
+					idx++
+				}
+				cand := entry.sorted[idx]
+				res := false
+				if idx < n-1 {
+					entry.inFlight[idx] = struct{}{}
+					res = true
+				}
+				entry.pickMu.Unlock()
+				if !isSpent(cand) {
+					pickedIdx = idx
+					picked = cand
+					reserved = res
 					break
+				}
+				if res {
+					entry.pickMu.Lock()
+					delete(entry.inFlight, idx)
+					entry.pickMu.Unlock()
 				}
 				idx++
 			}
-			if idx < n-1 {
-				entry.inFlight[idx] = struct{}{}
-				reserved = true
-			}
-			pickedIdx = idx
-			picked = entry.sorted[idx]
 		} else {
-			start := entry.nextRR % n
-			for off := 0; off < n; off++ {
-				idx := (start + off) % n
-				if _, busy := entry.inFlight[idx]; busy {
-					continue
+			for step := 0; step < n; step++ {
+				entry.pickMu.Lock()
+				start := entry.nextRR % n
+				candIdx := -1
+				for off := 0; off < n; off++ {
+					i := (start + off) % n
+					if _, busy := entry.inFlight[i]; busy {
+						continue
+					}
+					entry.inFlight[i] = struct{}{}
+					entry.nextRR = (i + 1) % n
+					candIdx = i
+					break
 				}
-				if isSpent(entry.sorted[idx]) {
-					continue
+				entry.pickMu.Unlock()
+				if candIdx < 0 {
+					break
 				}
-				entry.inFlight[idx] = struct{}{}
-				entry.nextRR = (idx + 1) % n
-				pickedIdx = idx
-				picked = entry.sorted[idx]
-				reserved = true
-				break
+				cand := entry.sorted[candIdx]
+				if !isSpent(cand) {
+					pickedIdx = candIdx
+					picked = cand
+					reserved = true
+					break
+				}
+				entry.pickMu.Lock()
+				delete(entry.inFlight, candIdx)
+				entry.pickMu.Unlock()
 			}
 		}
-		entry.pickMu.Unlock()
 		if picked == nil {
 			return hit, false, nil
 		}
@@ -741,6 +798,9 @@ func (h *HTTP) tryUniformExactOutsideSession(
 			if reserved {
 				entry.pickMu.Lock()
 				delete(entry.inFlight, pickedIdx)
+				if useCursor && entry.servedIdx != nil {
+					entry.servedIdx[pickedIdx] = struct{}{}
+				}
 				entry.pickMu.Unlock()
 			}
 			hit.ctx = claimCtx
@@ -793,7 +853,7 @@ func (h *HTTP) tryFastKeyedExactEarlyStop(
 	if h.hasOpenAtStopHTTPMocks(mockDb) {
 		return hit, false, nil
 	}
-	if ep, epOK := integrations.MaxStartupBootEpochOf(mockDb, integrations.StartupCutoffOf(mockDb), models.HTTP); !epOK || ep > 0 {
+	if ep, epOK := integrations.MaxStartupBootEpochOf(mockDb, integrations.StartupCutoffOf(mockDb), models.HTTP); epOK && ep > 0 {
 		return hit, false, nil
 	}
 	liveH := buildLiveHeaderLower(input.header)

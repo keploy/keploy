@@ -51,7 +51,7 @@ type giantExactBucketKey struct {
 type giantExactBucket struct {
 	// loadMu serializes on-demand off-heap chunk decoding so 200 concurrent
 	// callers decode at most one copy per recording (never 1 per caller).
-	// Never held while calling h.claim or any store hook.
+	// Store chunk reads run under loadMu; h.claim and WhenRestaged never do.
 	loadMu sync.Mutex
 
 	mu              sync.Mutex
@@ -62,6 +62,8 @@ type giantExactBucket struct {
 	cursor          int
 	exhausted       bool
 	anyComplex      bool
+	hasConsume      bool
+	consumeMode     models.ConsumeMode
 	lastKept        *models.Mock
 	lastLoaded      *models.Mock
 	refHeadersBuilt bool
@@ -195,7 +197,7 @@ func giantExactEpochFor(base, db integrations.MockMemDb) (giantExactEpoch, bool)
 	var ep giantExactEpoch
 	ep.setGen, ep.hasSetGen = integrations.RecordedSetGenOf(target)
 	ep.outRev, ep.hasOutRev = integrations.OutsidePoolStructuralRevision(db, models.HTTP)
-	if ep.hasOutRev && ep.outRev > 0 && !integrations.KeptGeneration(ep.outRev) {
+	if ep.hasOutRev && (ep.outRev == 0 || !integrations.KeptGeneration(ep.outRev)) {
 		return giantExactEpoch{}, false
 	}
 	if !ep.hasSetGen && !ep.hasOutRev {
@@ -273,6 +275,11 @@ func (h *HTTP) tryGiantExactOutsideFastWithBucket(
 	if input == nil || input.url == nil || exactWinKey == "" || mockDb == nil {
 		return false, nil, false, nil
 	}
+	if len(input.body) > 0 {
+		// Body-carrying calls stay on tryBodyWinKeyFast / streamExactBody so
+		// we never pay a speculative chunk decode before bailing on body reads.
+		return false, nil, false, nil
+	}
 	if httpCompareBypassFastPaths.Load() || h.verifying() || isDryMatch(ctx) {
 		return false, nil, false, nil
 	}
@@ -284,7 +291,9 @@ func (h *HTTP) tryGiantExactOutsideFastWithBucket(
 	if models.RequestPersonIdentity(liveH, string(input.body)) != "" {
 		return false, nil, false, nil
 	}
-	if liveHasOutsideLoginHeader(input.header) {
+	liveHasLogin := liveHasOutsideLoginHeader(input.header)
+	coarseWinKey := httpCoarseKeyFromWindowKey(exactWinKey)
+	if meta, hasMeta := httpGlobalPoolMetaOf(mockDb); hasMeta && meta != nil && !httpCohortConsumeModeHomogeneous(mockDb, []string{exactWinKey}) {
 		return false, nil, false, nil
 	}
 
@@ -397,7 +406,7 @@ func (h *HTTP) tryGiantExactOutsideFastWithBucket(
 			return false
 		}
 		if len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 || len(m.Spec.Clocks) > 0 ||
-			hasVariables(m) || mockHasOutsideLoginHeader(m) || mockHasRedactedURLSlot(m) ||
+			hasVariables(m) || h.cachedMockPerson(m) != "" || mockHasRedactedURLSlot(m) ||
 			pathHasRedactedSegment(m) || mockMayHaveMaskedURL(m) ||
 			integrations.AbsentVerdictFor(mockDb, m) != nil ||
 			integrations.BorrowedByChangedCall(mockDb, m.Name, dynamicval.VerdictUnclear) {
@@ -553,6 +562,14 @@ func (h *HTTP) tryGiantExactOutsideFastWithBucket(
 			return 0, nil
 		}
 		for _, m := range fresh {
+			if !b.hasConsume {
+				b.hasConsume = true
+				b.consumeMode = m.TestModeInfo.Consume
+			} else if b.consumeMode != m.TestModeInfo.Consume {
+				b.anyComplex = true
+				b.mu.Unlock()
+				return 0, nil
+			}
 			if b.lastLoaded != nil && m.TestModeInfo.Consume == models.ConsumeCursorSaturate && recordedBefore(m, b.lastLoaded) {
 				b.anyComplex = true
 				b.mu.Unlock()
@@ -630,7 +647,9 @@ func (h *HTTP) tryGiantExactOutsideFastWithBucket(
 			}
 			if _, already := b.servedNames[m.Name]; already {
 				if m.TestModeInfo.Consume == models.ConsumeCursorSaturate || m.TestModeInfo.Consume == models.ConsumeReuse {
-					b.lastKept = m
+					if b.lastKept == nil || !recordedBefore(m, b.lastKept) {
+						b.lastKept = m
+					}
 				}
 				if i == b.cursor {
 					b.cursor = i + 1
@@ -682,6 +701,10 @@ func (h *HTTP) tryGiantExactOutsideFastWithBucket(
 		}
 
 		// Phase 1: verify candidate outside b.mu (store checks + fit check).
+		var (
+			rollbackLogin   func()
+			emitLoginNotice func(*models.Mock)
+		)
 		if picked != nil {
 			// If another code path already spent/served picked, drop it and loop in place.
 			if isAlreadyUsed(picked) {
@@ -689,7 +712,7 @@ func (h *HTTP) tryGiantExactOutsideFastWithBucket(
 				b.mu.Lock()
 				delete(b.inFlight, pickedIdx)
 				b.servedNames[picked.Name] = struct{}{}
-				if !delSpent {
+				if !delSpent && (b.lastKept == nil || !recordedBefore(picked, b.lastKept)) {
 					b.lastKept = picked
 				}
 				b.loaded[pickedIdx] = nil
@@ -722,12 +745,61 @@ func (h *HTTP) tryGiantExactOutsideFastWithBucket(
 			return false, nil, false, nil
 		}
 
+		if !bailToFull && (liveHasLogin || mockHasOutsideLoginHeader(picked)) {
+			exactLogin := sameOutsideLoginAndCredHeaders(liveH, picked.Spec.HTTPReq.Header)
+			loginOK := exactLogin
+			if !loginOK && !hasNonWallCredHeader(liveH, picked.Spec.HTTPReq.Header) {
+				inCohort, auth := httpCohortContainsLiveLogin(mockDb, coarseWinKey, liveH)
+				if auth && !inCohort {
+					if strictPtr == nil || httpCohortSingleOrNoLogin(mockDb, coarseWinKey) {
+						loginOK = true
+					}
+				}
+			}
+			if !loginOK {
+				if fromUnusedPhase && pickedIdx >= 0 {
+					b.mu.Lock()
+					delete(b.inFlight, pickedIdx)
+					b.mu.Unlock()
+				}
+				bailToFull = true
+			} else if strictPtr != nil {
+				kept, _, _ := h.filterLoginWallFits(ctx, input, liveDest, []*models.Mock{picked}, own, mockDb, *strictPtr)
+				if len(kept) == 0 {
+					if fromUnusedPhase && pickedIdx >= 0 {
+						b.mu.Lock()
+						delete(b.inFlight, pickedIdx)
+						b.mu.Unlock()
+					}
+					bailToFull = true
+				} else {
+					var ranked []*models.Mock
+					ranked, rollbackLogin, emitLoginNotice = h.rankLoginHeaderFits(input, liveDest, kept, mockDb, *strictPtr)
+					if len(ranked) == 0 {
+						if rollbackLogin != nil {
+							rollbackLogin()
+							rollbackLogin = nil
+						}
+						if fromUnusedPhase && pickedIdx >= 0 {
+							b.mu.Lock()
+							delete(b.inFlight, pickedIdx)
+							b.mu.Unlock()
+						}
+						bailToFull = true
+					}
+				}
+			}
+		}
+
 		if bailToFull {
 			return false, nil, false, nil
 		}
 
 		svMock, claimed, cErr := h.claim(context.WithValue(ctx, keepForRepeatsKey{}, true), picked, mockDb, nil, nil)
 		if cErr != nil {
+			if rollbackLogin != nil {
+				rollbackLogin()
+			}
 			if fromUnusedPhase && pickedIdx >= 0 {
 				b.mu.Lock()
 				delete(b.inFlight, pickedIdx)
@@ -736,15 +808,24 @@ func (h *HTTP) tryGiantExactOutsideFastWithBucket(
 			return false, nil, false, cErr
 		}
 		if !claimed {
+			if rollbackLogin != nil {
+				rollbackLogin()
+			}
 			if fromUnusedPhase && pickedIdx >= 0 {
+				usedNow := isAlreadyUsed(picked)
 				b.mu.Lock()
 				delete(b.inFlight, pickedIdx)
-				b.servedNames[picked.Name] = struct{}{}
-				b.loaded[pickedIdx] = nil
-				if pickedIdx == b.cursor {
-					b.cursor = pickedIdx + 1
+				if usedNow {
+					b.servedNames[picked.Name] = struct{}{}
+					b.loaded[pickedIdx] = nil
+					if pickedIdx == b.cursor {
+						b.cursor = pickedIdx + 1
+					}
 				}
 				b.mu.Unlock()
+				if !usedNow {
+					return false, nil, false, nil
+				}
 				continue
 			}
 			// Phase-2 repeat failed to claim: clear stale lastKept and fall back
@@ -759,6 +840,9 @@ func (h *HTTP) tryGiantExactOutsideFastWithBucket(
 
 		// Claim succeeded! Sync all store cursors and trackers outside locks.
 		if svMock != nil {
+			if emitLoginNotice != nil {
+				emitLoginNotice(svMock)
+			}
 			recordServedAbsentExcusedForHTTP(ctx, mockDb, picked, input, headerNoise, false)
 			if isReadOnly && servedTracker != nil && picked.Name != "" {
 				servedTracker.recordServedWithDateSig(picked.Name, liveReadDateSignature(input))
@@ -793,7 +877,7 @@ func (h *HTTP) tryGiantExactOutsideFastWithBucket(
 			b.mu.Lock()
 			delete(b.inFlight, pickedIdx)
 			b.servedNames[picked.Name] = struct{}{}
-			if !delSpent {
+			if !delSpent && (b.lastKept == nil || !recordedBefore(picked, b.lastKept)) {
 				b.lastKept = picked
 			}
 			// Release slot pointer immediately so every served recording (except
@@ -808,4 +892,47 @@ func (h *HTTP) tryGiantExactOutsideFastWithBucket(
 	}
 
 	return false, nil, false, nil
+}
+
+// sameOutsideLoginAndCredHeaders reports whether every login-wall and
+// outside-credential header matches verbatim between liveH and recHdr in both
+// directions.
+func sameOutsideLoginAndCredHeaders(liveH map[string]string, recHdr map[string]string) bool {
+	recLower := make(map[string]string, 2)
+	for hk, rv := range recHdr {
+		lk := strings.ToLower(hk)
+		if !models.IsLoginWallHeader(lk) && !isOutsideWriteCredentialHeader(lk) {
+			continue
+		}
+		recLower[lk] = rv
+		if lv, ok := liveH[lk]; !ok || lv != rv {
+			return false
+		}
+	}
+	for lk, lv := range liveH {
+		if !models.IsLoginWallHeader(lk) && !isOutsideWriteCredentialHeader(lk) {
+			continue
+		}
+		if rv, ok := recLower[lk]; !ok || rv != lv {
+			return false
+		}
+	}
+	return true
+}
+
+// hasNonWallCredHeader reports whether liveH or recHdr carries a credential
+// header outside models.IsLoginWallHeader (which cohort loginVals does not track).
+func hasNonWallCredHeader(liveH map[string]string, recHdr map[string]string) bool {
+	for lk := range liveH {
+		if isOutsideWriteCredentialHeader(lk) && !models.IsLoginWallHeader(lk) {
+			return true
+		}
+	}
+	for hk := range recHdr {
+		lk := strings.ToLower(hk)
+		if isOutsideWriteCredentialHeader(lk) && !models.IsLoginWallHeader(lk) {
+			return true
+		}
+	}
+	return false
 }

@@ -24,11 +24,14 @@ const (
 	httpMetaMaxHosts      = 512
 	httpMetaMaxCohorts    = 4096
 	httpMetaMaxBodyHashes = 32768
+	httpMetaMaxLoginVals  = 256
 
-	httpCohortHasAppMintedPath   uint8 = 1 << 0
-	httpCohortHasClock           uint8 = 1 << 1
-	httpCohortHasNoiseOrRedacted uint8 = 1 << 2
-	httpCohortHasDataFreeOrLogin uint8 = 1 << 3
+	httpCohortHasAppMintedPath      uint8 = 1 << 0
+	httpCohortHasClock              uint8 = 1 << 1
+	httpCohortHasNoiseOrRedacted    uint8 = 1 << 2
+	httpCohortHasDataFreeOrLogin    uint8 = 1 << 3
+	httpCohortHasConsumeSaturate    uint8 = 1 << 4
+	httpCohortHasConsumeNonSaturate uint8 = 1 << 5
 )
 
 type httpCohortMeta struct {
@@ -40,6 +43,8 @@ type httpCohortMeta struct {
 	keyOrderSig        uint64
 	bodyHashesComplete bool
 	bodyHashes         map[uint64]struct{}
+	loginValsComplete  bool
+	loginVals          map[string]struct{}
 }
 
 type httpGlobalPoolMeta struct {
@@ -240,7 +245,7 @@ func canonicalPlainBodyHash(body []byte) (bodyHash uint64, keyOrderSig uint64, o
 	return bh.Sum64(), kh.Sum64(), true
 }
 
-func (a *httpWindowMetaAccumulator) recordCohort(key, normExactPath string, flags uint8, trackBody bool, body []byte) {
+func (a *httpWindowMetaAccumulator) recordCohort(key, normExactPath string, flags uint8, trackBody bool, body []byte, loginVals []string) {
 	if key == "" || !a.meta.cohortsComplete {
 		return
 	}
@@ -254,6 +259,7 @@ func (a *httpWindowMetaAccumulator) recordCohort(key, normExactPath string, flag
 			distinctExactPaths: 1,
 			firstExactPath:     normExactPath,
 			bodyHashesComplete: trackBody,
+			loginValsComplete:  true,
 		}
 		a.meta.cohorts[key] = cm
 	} else if cm.distinctExactPaths == 1 && cm.firstExactPath != normExactPath {
@@ -264,6 +270,21 @@ func (a *httpWindowMetaAccumulator) recordCohort(key, normExactPath string, flag
 	}
 	cm.count++
 	cm.flags |= flags
+	if cm.loginValsComplete && len(loginVals) > 0 {
+		if cm.loginVals == nil {
+			cm.loginVals = make(map[string]struct{}, len(loginVals))
+		}
+		for _, lv := range loginVals {
+			if _, exists := cm.loginVals[lv]; !exists {
+				if len(cm.loginVals) >= httpMetaMaxLoginVals {
+					cm.loginValsComplete = false
+					cm.loginVals = nil
+					break
+				}
+				cm.loginVals[lv] = struct{}{}
+			}
+		}
+	}
 	if trackBody && cm.bodyHashesComplete {
 		bh, kSig, okBH := canonicalPlainBodyHash(body)
 		if !okBH {
@@ -337,6 +358,21 @@ func (a *httpWindowMetaAccumulator) Add(m *models.Mock) {
 	if isHTTPDataFreeResp(m) || isHTTPExtraTrivialAckForMeta(m) || mockHasOutsideLoginHeader(m) || (len(m.Spec.HTTPReq.Body) > 0 && bodyHasLoginOrSTSContextFast(m.Spec.HTTPReq.Body)) {
 		flags |= httpCohortHasDataFreeOrLogin
 	}
+	if m.TestModeInfo.Consume == models.ConsumeCursorSaturate {
+		flags |= httpCohortHasConsumeSaturate
+	} else {
+		flags |= httpCohortHasConsumeNonSaturate
+	}
+	var loginVals []string
+	for hk, rv := range m.Spec.HTTPReq.Header {
+		lk := strings.ToLower(hk)
+		if !models.IsLoginWallHeader(lk) {
+			continue
+		}
+		if rn := models.NormalizeLoginWallValue(lk, rv); rn != "" {
+			loginVals = append(loginVals, lk+"\x00"+rn)
+		}
+	}
 	normExact := normalizeExactPath(path)
 	exactKey := httpWindowExactKey(method, path)
 	coarseKey := httpWindowCoarseKey(method, path)
@@ -350,7 +386,7 @@ func (a *httpWindowMetaAccumulator) Add(m *models.Mock) {
 		a.meta.exactSketch[slot]++
 	}
 	trackBody := method != http.MethodGet && method != http.MethodHead
-	a.recordCohort(coarseKey, normExact, flags, trackBody, []byte(m.Spec.HTTPReq.Body))
+	a.recordCohort(coarseKey, normExact, flags, trackBody, []byte(m.Spec.HTTPReq.Body), loginVals)
 }
 
 func isHTTPExtraTrivialAckForMeta(m *models.Mock) bool {
@@ -554,11 +590,18 @@ func cloneHTTPGlobalPoolMeta(src *httpGlobalPoolMeta) *httpGlobalPoolMeta {
 				hasKeyOrderSig:     cm.hasKeyOrderSig,
 				keyOrderSig:        cm.keyOrderSig,
 				bodyHashesComplete: cm.bodyHashesComplete,
+				loginValsComplete:  cm.loginValsComplete,
 			}
 			if cm.bodyHashesComplete && len(cm.bodyHashes) > 0 {
 				cmCp.bodyHashes = make(map[uint64]struct{}, len(cm.bodyHashes))
 				for bh := range cm.bodyHashes {
 					cmCp.bodyHashes[bh] = struct{}{}
+				}
+			}
+			if cm.loginValsComplete && len(cm.loginVals) > 0 {
+				cmCp.loginVals = make(map[string]struct{}, len(cm.loginVals))
+				for lv := range cm.loginVals {
+					cmCp.loginVals[lv] = struct{}{}
 				}
 			}
 			cp.cohorts[k] = cmCp
@@ -625,6 +668,7 @@ func (m *httpGlobalPoolMeta) MergeWindowMeta(other any) any {
 					hasKeyOrderSig:     ocm.hasKeyOrderSig,
 					keyOrderSig:        ocm.keyOrderSig,
 					bodyHashesComplete: ocm.bodyHashesComplete,
+					loginValsComplete:  ocm.loginValsComplete,
 				}
 				if ocm.bodyHashesComplete && len(ocm.bodyHashes) > 0 {
 					cmCp.bodyHashes = make(map[uint64]struct{}, len(ocm.bodyHashes))
@@ -632,11 +676,35 @@ func (m *httpGlobalPoolMeta) MergeWindowMeta(other any) any {
 						cmCp.bodyHashes[bh] = struct{}{}
 					}
 				}
+				if ocm.loginValsComplete && len(ocm.loginVals) > 0 {
+					cmCp.loginVals = make(map[string]struct{}, len(ocm.loginVals))
+					for lv := range ocm.loginVals {
+						cmCp.loginVals[lv] = struct{}{}
+					}
+				}
 				out.cohorts[k] = cmCp
 				continue
 			}
 			ecm.count += ocm.count
 			ecm.flags |= ocm.flags
+			if !ecm.loginValsComplete || !ocm.loginValsComplete {
+				ecm.loginValsComplete = false
+				ecm.loginVals = nil
+			} else if len(ocm.loginVals) > 0 {
+				if ecm.loginVals == nil {
+					ecm.loginVals = make(map[string]struct{}, len(ocm.loginVals))
+				}
+				for lv := range ocm.loginVals {
+					if _, has := ecm.loginVals[lv]; !has {
+						if len(ecm.loginVals) >= httpMetaMaxLoginVals {
+							ecm.loginValsComplete = false
+							ecm.loginVals = nil
+							break
+						}
+						ecm.loginVals[lv] = struct{}{}
+					}
+				}
+			}
 			if ecm.distinctExactPaths >= 2 || ocm.distinctExactPaths >= 2 || ecm.firstExactPath != ocm.firstExactPath {
 				ecm.distinctExactPaths = 2
 				ecm.firstExactPath = ""
@@ -743,6 +811,88 @@ func httpCohortMetaOf(mockDb integrations.MockMemDb, key string) *httpCohortMeta
 		return nil
 	}
 	return meta.cohorts[key]
+}
+
+// httpCoarseKeyFromWindowKey maps an exact ("P\x00..."), coarse ("I\x00..."),
+// or exact-body ("B\x00...") HTTP window key to its coarse cohort key in
+// httpGlobalPoolMeta.cohorts.
+func httpCoarseKeyFromWindowKey(key string) string {
+	switch {
+	case strings.HasPrefix(key, httpWindowCoarsePrefix):
+		return key
+	case strings.HasPrefix(key, httpWindowExactPrefix):
+		rest := strings.TrimPrefix(key[len(httpWindowExactPrefix):], "p")
+		if sp := strings.IndexByte(rest, ' '); sp > 0 && sp+1 < len(rest) {
+			return httpWindowCoarseKey(rest[:sp], rest[sp+1:])
+		}
+	case strings.HasPrefix(key, httpWindowExactBodyPrefix):
+		rest := key[len(httpWindowExactBodyPrefix):]
+		if nul := strings.IndexByte(rest, '\x00'); nul > 0 {
+			rest = rest[:nul]
+		}
+		rest = strings.TrimPrefix(rest, "p")
+		if sp := strings.IndexByte(rest, ' '); sp > 0 && sp+1 < len(rest) {
+			return httpWindowCoarseKey(rest[:sp], rest[sp+1:])
+		}
+	}
+	return ""
+}
+
+// httpCohortContainsLiveLogin reports in O(1) whether any normalized login-wall
+// header value on the live request appears in the cohort's recorded metadata.
+// When authoritative is true and contains is false, no recording in the cohort
+// can match the live login value (e.g. a freshly renewed bearer/SigV4 token or
+// a cohort whose recorded login tokens were masked), so giant stream matching
+// can stop at the first fit instead of decoding the entire cohort.
+func httpCohortContainsLiveLogin(mockDb integrations.MockMemDb, coarseKey string, liveH map[string]string) (contains bool, authoritative bool) {
+	cm := httpCohortMetaOf(mockDb, coarseKey)
+	if cm == nil || !cm.loginValsComplete {
+		return false, false
+	}
+	for lk, lv := range liveH {
+		if !models.IsLoginWallHeader(lk) {
+			continue
+		}
+		if ln := models.NormalizeLoginWallValue(lk, lv); ln != "" {
+			if _, ok := cm.loginVals[lk+"\x00"+ln]; ok {
+				return true, true
+			}
+		}
+	}
+	return false, true
+}
+
+// httpCohortSingleOrNoLogin reports whether the cohort metadata is complete and
+// contains at most one distinct recorded normalized login-wall value.
+func httpCohortSingleOrNoLogin(mockDb integrations.MockMemDb, coarseKey string) bool {
+	cm := httpCohortMetaOf(mockDb, coarseKey)
+	return cm != nil && cm.loginValsComplete && len(cm.loginVals) <= 1
+}
+
+// httpCohortConsumeModeHomogeneous reports whether every window key's coarse
+// cohort is provably homogeneous in ConsumeMode (all ConsumeCursorSaturate OR
+// zero ConsumeCursorSaturate). Deferring spent mocks in mergeHTTPGiantChunks
+// is safe only on homogeneous cohorts; on mixed ConsumeCursorSaturate +
+// ConsumeReuse cohorts, deferring a spent ConsumeCursorSaturate mock ahead of
+// an unspent ConsumeReuse mock causes streamExactBody to pick the ConsumeReuse
+// mock instead of entering resolveGiantLaxCursor.
+func httpCohortConsumeModeHomogeneous(mockDb integrations.MockMemDb, keys []string) bool {
+	if len(keys) == 0 {
+		return false
+	}
+	for _, k := range keys {
+		ck := httpCoarseKeyFromWindowKey(k)
+		cm := httpCohortMetaOf(mockDb, ck)
+		if cm == nil {
+			return false
+		}
+		hasSat := (cm.flags & httpCohortHasConsumeSaturate) != 0
+		hasNonSat := (cm.flags & httpCohortHasConsumeNonSaturate) != 0
+		if hasSat && hasNonSat {
+			return false
+		}
+	}
+	return true
 }
 
 // httpGapExactBodyDefinitelyAbsent reports in O(1) whether an outside-of-test
@@ -1136,6 +1286,7 @@ func mergeHTTPGiantChunksWithDeferResident(mockDb integrations.MockMemDb, perTes
 			return nil
 		}
 	}
+	allowDeferSpent := extraDefer != nil || httpCohortConsumeModeHomogeneous(mockDb, keys)
 	seenStartup := make(map[*models.Mock]struct{}, len(startup))
 	var deferredSpent []*models.Mock
 	for _, m := range startup {
@@ -1143,7 +1294,7 @@ func mergeHTTPGiantChunksWithDeferResident(mockDb integrations.MockMemDb, perTes
 			continue
 		}
 		seenStartup[m] = struct{}{}
-		if isOT && m.Name != "" && isSpent(m.Name) {
+		if allowDeferSpent && isOT && m.Name != "" && isSpent(m.Name) {
 			deferredSpent = append(deferredSpent, m)
 			continue
 		}
@@ -1154,8 +1305,9 @@ func mergeHTTPGiantChunksWithDeferResident(mockDb integrations.MockMemDb, perTes
 
 	// Filter resident session mocks to HTTP only (preserving canonical tree order).
 	// Outside a test, defer already-spent resident mocks until after off-heap
-	// unspent chunks so unused off-heap recordings always rank before spent
-	// resident recordings (matching OutsideTestPool unused-first order).
+	// unspent chunks when the cohort is homogeneous in ConsumeMode so unused
+	// off-heap recordings rank before spent resident recordings without hiding
+	// a spent ConsumeCursorSaturate mock behind an unspent ConsumeReuse mock.
 	resHTTP := make([]*models.Mock, 0, len(resSession))
 	for _, m := range resSession {
 		if m == nil || m.Kind != models.HTTP {
@@ -1164,7 +1316,7 @@ func mergeHTTPGiantChunksWithDeferResident(mockDb integrations.MockMemDb, perTes
 		if _, dup := seenStartup[m]; dup {
 			continue
 		}
-		if isOT && m.Name != "" && isSpent(m.Name) {
+		if allowDeferSpent && isOT && m.Name != "" && isSpent(m.Name) {
 			deferredSpent = append(deferredSpent, m)
 			continue
 		}
@@ -1172,7 +1324,7 @@ func mergeHTTPGiantChunksWithDeferResident(mockDb integrations.MockMemDb, perTes
 	}
 
 	ri := 0
-	if isSpent != nil && !httpCompareBypassFastPaths.Load() {
+	if allowDeferSpent && isSpent != nil && !httpCompareBypassFastPaths.Load() {
 		// Skip spent off-heap mock names by metadata BEFORE decoding (PG/MySQL
 		// partitioned streaming): Phase 1 decodes only unused off-heap mocks
 		// merged with unused resident mocks; if Phase 1 stops early on an exact

@@ -117,13 +117,16 @@ func (c *uniformKeyedSessionCache) finishBuild(store integrations.MockMemDb, key
 	c.mu.Unlock()
 }
 
-func (c *uniformKeyedSessionCache) releaseIdx(e *uniformKeyedSessionEntry, idx int) {
+func (c *uniformKeyedSessionCache) releaseIdx(e *uniformKeyedSessionEntry, idx int, rewind bool) {
 	if e == nil || idx < 0 {
 		return
 	}
 	c.mu.Lock()
 	if e.inFlight != nil {
 		delete(e.inFlight, idx)
+	}
+	if rewind && idx < e.nextIdx {
+		e.nextIdx = idx
 	}
 	c.mu.Unlock()
 }
@@ -133,129 +136,143 @@ func (c *uniformKeyedSessionCache) pickNextReserved(e *uniformKeyedSessionEntry,
 		return nil, -1
 	}
 	first := e.sorted[0]
+	n := len(e.sorted)
 	isSkipped := func(m *models.Mock) bool {
 		return m == nil || mockSpent(m.Name) || spent(m) || integrations.InBackground(mockDb, m.Name)
 	}
 	if !statefulMocks || first.TestModeInfo.Consume != models.ConsumeCursorSaturate {
-		c.mu.Lock()
-		if e.inFlight == nil {
-			e.inFlight = make(map[int]struct{}, 16)
-		}
-		n := len(e.sorted)
-		start := e.nextIdx
-		if start < 0 || start >= n {
-			start = 0
-		}
-		pickedIdx := -1
-		for off := 0; off < n; off++ {
-			i := start + off
-			if i >= n {
-				// Wrapped around the full bucket: refresh entry on next call so
-				// updated SortOrders are reloaded cleanly.
-				break
+		for step := 0; step < n; step++ {
+			c.mu.Lock()
+			if e.inFlight == nil {
+				e.inFlight = make(map[int]struct{}, 16)
 			}
-			if _, busy := e.inFlight[i]; busy {
-				continue
+			start := e.nextIdx
+			if start < 0 || start >= n {
+				start = 0
 			}
-			if isSkipped(e.sorted[i]) {
-				continue
-			}
-			e.inFlight[i] = struct{}{}
-			e.nextIdx = i + 1
-			pickedIdx = i
-			break
-		}
-		if pickedIdx < 0 {
-			// Every remaining slot from start..n-1 was busy or skipped; drop
-			// stale entry so callers refresh from the store cleanly.
-			if c.entry == e {
-				c.entry = nil
-			}
-			c.mu.Unlock()
-			return nil, -1
-		}
-		m := e.sorted[pickedIdx]
-		c.mu.Unlock()
-		return []*models.Mock{m}, pickedIdx
-	}
-	cs, hasCursor := mockDb.(integrations.MockCursor)
-	if !hasCursor {
-		c.mu.Lock()
-		if e.inFlight == nil {
-			e.inFlight = make(map[int]struct{}, 16)
-		}
-		for i := e.nextIdx; i < len(e.sorted); i++ {
-			if _, busy := e.inFlight[i]; busy {
-				continue
-			}
-			if !isSkipped(e.sorted[i]) {
+			candIdx := -1
+			for i := start; i < n; i++ {
+				if _, busy := e.inFlight[i]; busy {
+					continue
+				}
 				e.inFlight[i] = struct{}{}
 				e.nextIdx = i + 1
-				m := e.sorted[i]
-				c.mu.Unlock()
-				return []*models.Mock{m}, i
+				candIdx = i
+				break
 			}
+			if candIdx < 0 {
+				// Every remaining slot from start..n-1 was busy; drop stale
+				// entry so callers refresh from the store cleanly.
+				if c.entry == e {
+					c.entry = nil
+				}
+				c.mu.Unlock()
+				return nil, -1
+			}
+			m := e.sorted[candIdx]
+			c.mu.Unlock()
+			if !isSkipped(m) {
+				return []*models.Mock{m}, candIdx
+			}
+			c.mu.Lock()
+			delete(e.inFlight, candIdx)
+			c.mu.Unlock()
+		}
+		c.mu.Lock()
+		if c.entry == e {
+			c.entry = nil
 		}
 		c.mu.Unlock()
 		return nil, -1
 	}
-	c.mu.Lock()
-	if e.inFlight == nil {
-		e.inFlight = make(map[int]struct{}, 16)
+	cs, hasCursor := mockDb.(integrations.MockCursor)
+	if !hasCursor {
+		for step := 0; step < n; step++ {
+			c.mu.Lock()
+			if e.inFlight == nil {
+				e.inFlight = make(map[int]struct{}, 16)
+			}
+			candIdx := -1
+			for i := e.nextIdx; i < n; i++ {
+				if _, busy := e.inFlight[i]; busy {
+					continue
+				}
+				e.inFlight[i] = struct{}{}
+				e.nextIdx = i + 1
+				candIdx = i
+				break
+			}
+			if candIdx < 0 {
+				c.mu.Unlock()
+				return nil, -1
+			}
+			m := e.sorted[candIdx]
+			c.mu.Unlock()
+			if !isSkipped(m) {
+				return []*models.Mock{m}, candIdx
+			}
+			c.mu.Lock()
+			delete(e.inFlight, candIdx)
+			c.mu.Unlock()
+		}
+		return nil, -1
 	}
+
+	c.mu.Lock()
 	idx := e.nextIdx
-	if idx >= len(e.sorted) {
-		idx = len(e.sorted) - 1
+	c.mu.Unlock()
+	if idx >= n {
+		idx = n - 1
 	}
 	if idx > 0 && !isSkipped(first) && cs.MockCursorIndex(servedKeyFor(first, false), 2) == 0 {
 		idx = 0
 	}
-	pickedIdx := -1
-	var pickedMock *models.Mock
 	firstUnclaimed := -1
-	for i := idx; i < len(e.sorted); i++ {
+	for i := idx; i < n; i++ {
+		c.mu.Lock()
+		if e.inFlight == nil {
+			e.inFlight = make(map[int]struct{}, 16)
+		}
 		if _, busy := e.inFlight[i]; busy {
 			if firstUnclaimed < 0 {
 				firstUnclaimed = i
 			}
+			c.mu.Unlock()
 			continue
 		}
+		e.inFlight[i] = struct{}{}
 		m := e.sorted[i]
-		if isSkipped(m) {
-			if firstUnclaimed < 0 {
-				idx = i + 1
+		c.mu.Unlock()
+
+		// All store checks run strictly outside c.mu.
+		if isSkipped(m) || cs.MockCursorIndex(servedKeyFor(m, false), 2) > 0 {
+			c.mu.Lock()
+			delete(e.inFlight, i)
+			if firstUnclaimed < 0 && e.nextIdx <= i {
+				e.nextIdx = i + 1
 			}
+			c.mu.Unlock()
 			continue
 		}
-		cur := cs.MockCursorIndex(servedKeyFor(m, false), 2)
-		if cur <= 0 {
-			e.inFlight[i] = struct{}{}
-			pickedIdx = i
-			pickedMock = m
+		c.mu.Lock()
+		if firstUnclaimed < 0 && e.nextIdx <= i {
+			e.nextIdx = i + 1
+		}
+		c.mu.Unlock()
+		return []*models.Mock{m}, i
+	}
+	for j := n - 1; j >= 0; j-- {
+		m := e.sorted[j]
+		if !isSkipped(m) {
+			c.mu.Lock()
 			if firstUnclaimed < 0 {
-				idx = i + 1
+				e.nextIdx = j
 			}
-			break
-		}
-		if firstUnclaimed < 0 {
-			idx = i + 1
+			c.mu.Unlock()
+			return []*models.Mock{m}, -1
 		}
 	}
-	if pickedMock == nil {
-		for j := len(e.sorted) - 1; j >= 0; j-- {
-			if !isSkipped(e.sorted[j]) {
-				pickedMock = e.sorted[j]
-				idx = j
-				break
-			}
-		}
-	}
-	e.nextIdx = idx
-	c.mu.Unlock()
-	if pickedMock == nil {
-		return nil, -1
-	}
-	return []*models.Mock{pickedMock}, pickedIdx
+	return nil, -1
 }
 
 func (c *uniformKeyedSessionCache) store(e *uniformKeyedSessionEntry) {
@@ -618,7 +635,7 @@ func (h *HTTP) keyedStrictReadAdmit(ctx context.Context, input *req, mockDb, bas
 			}
 			beforeKindRev := ukReadRev()
 			sv, _, rt, sErr := h.strictServeFitsMode(serveCtx, input, live, pick, own, mockDb, n, statefulMocks, true)
-			h.uniformKeyed.releaseIdx(cached, resIdx)
+			h.uniformKeyed.releaseIdx(cached, resIdx, sv == nil)
 			if sErr != nil {
 				return true, nil, false, sErr
 			}

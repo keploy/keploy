@@ -58,9 +58,10 @@ type outsidePoolEntry struct {
 	// exactPickMu guards per-bucket in-flight reservations and uniform ranking
 	// header flags so 200 concurrent callers pick distinct indices in O(1)
 	// without colliding on h.claim.
-	exactPickMu      sync.Mutex
-	exactInFlight    map[string]map[int]struct{}
-	exactUniformHdrs map[string]bool
+	exactPickMu         sync.Mutex
+	exactInFlight       map[string]map[int]struct{}
+	exactUniformHdrs    map[string]bool
+	exactUniformConsume map[string]bool
 
 	idOnce sync.Once
 	byID   map[string][]*models.Mock
@@ -294,6 +295,40 @@ func (e *outsidePoolEntry) hasUniformRankingHeaders(bucketKey string, bucket []*
 		e.exactUniformHdrs = make(map[string]bool, 4)
 	}
 	e.exactUniformHdrs[bucketKey] = uniform
+	e.exactPickMu.Unlock()
+	return uniform
+}
+
+func (e *outsidePoolEntry) hasUniformConsumeMode(bucketKey string, bucket []*models.Mock) bool {
+	if e == nil || len(bucket) <= 1 {
+		return true
+	}
+	e.exactPickMu.Lock()
+	if v, ok := e.exactUniformConsume[bucketKey]; ok {
+		e.exactPickMu.Unlock()
+		return v
+	}
+	e.exactPickMu.Unlock()
+
+	uniform := true
+	first := bucket[0]
+	if first == nil {
+		uniform = false
+	} else {
+		cm := first.TestModeInfo.Consume
+		for _, m := range bucket[1:] {
+			if m == nil || m.TestModeInfo.Consume != cm {
+				uniform = false
+				break
+			}
+		}
+	}
+
+	e.exactPickMu.Lock()
+	if e.exactUniformConsume == nil {
+		e.exactUniformConsume = make(map[string]bool, 4)
+	}
+	e.exactUniformConsume[bucketKey] = uniform
 	e.exactPickMu.Unlock()
 	return uniform
 }
