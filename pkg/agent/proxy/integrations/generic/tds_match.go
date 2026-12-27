@@ -1948,43 +1948,49 @@ func matchTDSPackets(sess *dynamicMatchSession, recRaw, liveRaw []byte) (bool, g
 	if !recIsBatchOrRPC || !liveIsBatchOrRPC {
 		return false, genericMatchVerdict{}
 	}
-	recType, recPayload, recOK := reassembleTDSPacket(recRaw)
-	liveType, livePayload, liveOK := reassembleTDSPacket(liveRaw)
-	if !recOK || !liveOK {
+	return matchTDSPacketsWithInfo(sess, buildPreparedTDSInfo(recRaw), buildPreparedTDSInfo(liveRaw))
+}
+
+func matchTDSPacketsWithPrep(sess *dynamicMatchSession, recPrep, livePrep *preparedGenericPayload) (bool, genericMatchVerdict) {
+	if !recPrep.isTDSPacket() || !livePrep.isTDSPacket() {
+		return false, genericMatchVerdict{}
+	}
+	return matchTDSPacketsWithInfo(sess, recPrep.getTDS(), livePrep.getTDS())
+}
+
+func matchTDSPacketsWithInfo(sess *dynamicMatchSession, recInfo, liveInfo *preparedTDSInfo) (bool, genericMatchVerdict) {
+	if recInfo == nil || liveInfo == nil || !recInfo.ok || !liveInfo.ok {
 		// Preserve existing binary fallback for truncated or unparseable frames.
 		return false, genericMatchVerdict{}
 	}
-	if recType != liveType {
+	if recInfo.pktType != liveInfo.pktType {
 		return true, refuseGeneric(reasonCommand, "tds_packet_type")
 	}
-	if recType == 0x01 {
-		rSQL, okR := decodeUTF16LEString(skipTDSAllHeaders(recPayload))
-		lSQL, okL := decodeUTF16LEString(skipTDSAllHeaders(livePayload))
-		if !okR || !okL || !isPlausibleTDSSQLText(rSQL) || !isPlausibleTDSSQLText(lSQL) {
+	if recInfo.pktType == 0x01 {
+		if !recInfo.batchSQLOK || !liveInfo.batchSQLOK {
 			return false, genericMatchVerdict{}
 		}
-		if innerSQL, okInner := extractTDSExecSpExecuteSQLInnerSQL(lSQL); okInner {
-			if hasSel, hasWrite := tdsSQLTextHasSelectAndNoWrites(innerSQL); hasWrite || !hasSel {
+		if liveInfo.batchInnerOK {
+			if liveInfo.batchInnerWrite || !liveInfo.batchInnerSel {
 				sess.strictWriteCommand = true
 			} else {
 				sess.tdsReadCommand = true
 			}
-		} else if hasSel, hasWrite := tdsSQLTextHasSelectAndNoWrites(lSQL); hasWrite {
+		} else if liveInfo.batchHasWrite {
 			sess.strictWriteCommand = true
-		} else if toks, okT := tokenizeTDSSQL(lSQL); okT && len(toks) > 0 && toks[0].kind == tdsSQLTokWord &&
-			(strings.EqualFold(toks[0].text, "EXEC") || strings.EqualFold(toks[0].text, "EXECUTE")) {
+		} else if liveInfo.batchIsExec {
 			sess.strictWriteCommand = true
-		} else if hasSel {
+		} else if liveInfo.batchHasSel {
 			sess.tdsReadCommand = true
 		}
-		return true, matchTDSSQLStatement(sess, rSQL, lSQL)
+		return true, matchTDSSQLStatement(sess, recInfo.batchSQL, liveInfo.batchSQL)
 	}
 	// RPC Request (0x03).
-	recRPC, okR := parseTDSRPCRequest(recPayload)
-	liveRPC, okL := parseTDSRPCRequest(livePayload)
-	if !okR || !okL {
+	if !recInfo.rpcOK || !liveInfo.rpcOK {
 		return false, genericMatchVerdict{}
 	}
+	recRPC := recInfo.rpc
+	liveRPC := liveInfo.rpc
 	if recRPC.procID != liveRPC.procID ||
 		(recRPC.procID == 0 && !strings.EqualFold(recRPC.procName, liveRPC.procName)) {
 		return true, refuseGeneric(reasonCommand, "tds_rpc_proc")
@@ -1992,36 +1998,12 @@ func matchTDSPackets(sess *dynamicMatchSession, recRaw, liveRaw []byte) (bool, g
 	if len(recRPC.params) != len(liveRPC.params) {
 		return true, refuseGeneric(reasonItemCount, "tds_rpc_param_count")
 	}
-	stmtIdx, declIdx := -1, -1
-	switch recRPC.procID {
-	case 10: // sp_executesql: param 0 = @stmt, param 1 = @params
-		if len(recRPC.params) >= 1 {
-			stmtIdx = 0
-		}
-		if len(recRPC.params) >= 2 {
-			declIdx = 1
-		}
-	case 11, 13: // sp_prepare, sp_prepexec: param 0 = @handle, param 1 = @params, param 2 = @stmt
-		if len(recRPC.params) >= 2 {
-			declIdx = 1
-		}
-		if len(recRPC.params) >= 3 {
-			stmtIdx = 2
-		}
-	}
+	stmtIdx, declIdx := recInfo.stmtIdx, recInfo.declIdx
 	var paramCols map[string]string
-	var declParamNames []string
+	declParamNames := liveInfo.declParamNames
 	var execParamCols []string
-	boundStartIdx := 0
-	if declIdx >= 0 && declIdx < len(liveRPC.params) && !liveRPC.params[declIdx].isNull {
-		declParamNames = parseTDSParamDeclNames(liveRPC.params[declIdx].val)
-	}
-	switch recRPC.procID {
-	case 10:
-		boundStartIdx = 2
-	case 11, 13:
-		boundStartIdx = 3
-	case 12:
+	boundStartIdx := recInfo.boundStartIdx
+	if recRPC.procID == 12 {
 		tdsEcho := sess.tdsEcho
 		if tdsEcho == nil {
 			tdsEcho = sess.echo
@@ -2051,15 +2033,12 @@ func matchTDSPackets(sess *dynamicMatchSession, recRaw, liveRaw []byte) (bool, g
 	}
 	var inParamGroups [][]string
 	if stmtIdx >= 0 && stmtIdx < len(liveRPC.params) && !liveRPC.params[stmtIdx].isNull {
-		stmtSQL := liveRPC.params[stmtIdx].val
-		if stmtToks, okTok := tokenizeTDSSQL(stmtSQL); okTok {
-			paramCols, _ = extractTDSSQLParamColumnMap(stmtToks)
-			inParamGroups = extractTDSSQLInParamGroups(stmtToks)
-		}
+		paramCols = liveInfo.paramCols
+		inParamGroups = liveInfo.inParamGroups
 		if recRPC.procID != 11 {
-			if hasSel, hasWrite := tdsSQLTextHasSelectAndNoWrites(stmtSQL); hasWrite {
+			if liveInfo.stmtHasWrite {
 				sess.strictWriteCommand = true
-			} else if hasSel {
+			} else if liveInfo.stmtHasSel {
 				sess.tdsReadCommand = true
 			}
 		}
@@ -2097,7 +2076,7 @@ func matchTDSPackets(sess *dynamicMatchSession, recRaw, liveRaw []byte) (bool, g
 			return true, refuseGeneric(reasonKeyMismatch, "tds_param_decl")
 		}
 		if !rp.isNull {
-			if normalizeTDSParamDeclSizes(rp.val) != normalizeTDSParamDeclSizes(lp.val) {
+			if recInfo.declNorm != liveInfo.declNorm {
 				return true, refuseGeneric(reasonKeyMismatch, "tds_param_decl")
 			}
 			sess.noteEqualLeaf("tds_param_decl", lp.val)

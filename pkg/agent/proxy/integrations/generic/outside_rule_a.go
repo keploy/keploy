@@ -234,6 +234,9 @@ func outsideRuleASecondLookWithMeta(
 	}
 	echo, echoEp, _, _ := getGenericDynamicEcho(mockDb)
 	poolCache := cachedPoolMeta
+	if poolCache == nil && echo != nil && !outsideRuleABypassFastPathForTest.Load() && len(filtered)+len(unfiltered) >= 16 {
+		poolCache = echo.getOrBuildSharedRuleAPoolMeta(ctx, mockDb, echoEp, getAllCands())
+	}
 	sentReq := newSentRequest(reqBuff)
 	isRootSnap := snap != nil && mockDb != nil && mockDb == unwrapGenericRootDB(mockDb)
 	accept := func(cand *models.Mock) bool {
@@ -291,13 +294,19 @@ func outsideRuleASecondLookWithMeta(
 	}
 	var rejectKeyFn func(*models.Mock) (outsideReadRejectKey, bool)
 	if isRead {
+		liveHasDate := reqBytesContainDateCandidate(liveRaw)
+		if !liveHasDate && len(liveRaw) >= 8 && (liveRaw[0] == 0x01 || liveRaw[0] == 0x03) {
+			if tds := buildPreparedTDSInfo(liveRaw); tds != nil && tds.hasDateOrEpoch {
+				liveHasDate = true
+			}
+		}
 		rejectKeyFn = func(m *models.Mock) (outsideReadRejectKey, bool) {
 			respSig, okResp := genericSingleRespSig(m)
 			if !okResp {
 				return outsideReadRejectKey{}, false
 			}
 			recSec := int64(0)
-			if !m.Spec.ReqTimestampMock.IsZero() {
+			if liveHasDate && !m.Spec.ReqTimestampMock.IsZero() {
 				recSec = m.Spec.ReqTimestampMock.UTC().Unix()
 			}
 			return outsideReadRejectKey{
@@ -2380,14 +2389,24 @@ func getOutsideRuleAPoolMeta(allCands []*models.Mock, cachePtr **outsideRuleAPoo
 	useDedup := !outsideRuleABypassFastPathForTest.Load() && len(allCands) >= 8
 	var reqMemo map[genericReqPayloadSig]parsedReqMeta
 	var respMemo map[genericReqPayloadSig]parsedRespMeta
+	type entrySigMeta struct {
+		sig    genericReqPayloadSig
+		hasSig bool
+	}
+	var entrySigs []entrySigMeta
 	if useDedup {
 		reqMemo = make(map[genericReqPayloadSig]parsedReqMeta, 16)
 		respMemo = make(map[genericReqPayloadSig]parsedRespMeta, 16)
+		entrySigs = make([]entrySigMeta, 0, len(allCands))
 	}
 	for _, m := range allCands {
 		var rMeta parsedReqMeta
+		var rSigCur genericReqPayloadSig
+		var hasRSigCur bool
 		if useDedup {
 			if rSig, okSig := genericSingleReqSig(m); okSig {
+				rSigCur = rSig
+				hasRSigCur = true
 				if cached, hit := reqMemo[rSig]; hit {
 					rMeta = cached
 				} else {
@@ -2476,10 +2495,36 @@ func getOutsideRuleAPoolMeta(allCands []*models.Mock, cachePtr **outsideRuleAPoo
 			isErrResp:     respM.isErrResp,
 			isTDSErrResp:  respM.isTDSErrResp,
 		})
+		if useDedup {
+			entrySigs = append(entrySigs, entrySigMeta{sig: rSigCur, hasSig: hasRSigCur})
+		}
 	}
 	if !outsideRuleABypassFastPathForTest.Load() && len(c.entries) >= 8 {
 		c.byKey = make(map[outsideRuleAPoolBucketKey][]int, 16)
 		c.byKeyNumMasked = make(map[outsideRuleAPoolBucketKey][]int, 16)
+		type bucketEntryDedupKey struct {
+			sig           genericReqPayloadSig
+			respDigest    [32]byte
+			hasRespDigest bool
+			isErrResp     bool
+			isTDSErrResp  bool
+		}
+		targetHasDigit := func(tgts []string) bool {
+			for _, t := range tgts {
+				for i := 0; i < len(t); i++ {
+					if t[i] >= '0' && t[i] <= '9' {
+						return true
+					}
+				}
+			}
+			return false
+		}
+		var seenByKey map[outsideRuleAPoolBucketKey]map[bucketEntryDedupKey]struct{}
+		var seenByKeyNM map[outsideRuleAPoolBucketKey]map[bucketEntryDedupKey]struct{}
+		if useDedup {
+			seenByKey = make(map[outsideRuleAPoolBucketKey]map[bucketEntryDedupKey]struct{}, 16)
+			seenByKeyNM = make(map[outsideRuleAPoolBucketKey]map[bucketEntryDedupKey]struct{}, 16)
+		}
 		for idx := range c.entries {
 			e := &c.entries[idx]
 			if !e.hasTgt {
@@ -2491,13 +2536,41 @@ func getOutsideRuleAPoolMeta(allCands []*models.Mock, cachePtr **outsideRuleAPoo
 				tmpl:      e.tmpl,
 				slotCount: len(e.slots),
 			}
-			c.byKey[k] = append(c.byKey[k], idx)
 			kn := outsideRuleAPoolBucketKey{
 				kind:      e.target.kind,
 				verb:      e.target.verb,
 				tmpl:      e.tmplNumMasked,
 				slotCount: len(e.slots),
 			}
+			if useDedup && idx < len(entrySigs) && entrySigs[idx].hasSig && !targetHasDigit(e.target.targets) {
+				dk := bucketEntryDedupKey{
+					sig:           entrySigs[idx].sig,
+					respDigest:    e.respDigest,
+					hasRespDigest: e.hasRespDigest,
+					isErrResp:     e.isErrResp,
+					isTDSErrResp:  e.isTDSErrResp,
+				}
+				sm := seenByKey[k]
+				if sm == nil {
+					sm = make(map[bucketEntryDedupKey]struct{}, 8)
+					seenByKey[k] = sm
+				}
+				if _, dup := sm[dk]; !dup {
+					sm[dk] = struct{}{}
+					c.byKey[k] = append(c.byKey[k], idx)
+				}
+				smn := seenByKeyNM[kn]
+				if smn == nil {
+					smn = make(map[bucketEntryDedupKey]struct{}, 8)
+					seenByKeyNM[kn] = smn
+				}
+				if _, dup := smn[dk]; !dup {
+					smn[dk] = struct{}{}
+					c.byKeyNumMasked[kn] = append(c.byKeyNumMasked[kn], idx)
+				}
+				continue
+			}
+			c.byKey[k] = append(c.byKey[k], idx)
 			c.byKeyNumMasked[kn] = append(c.byKeyNumMasked[kn], idx)
 		}
 	}

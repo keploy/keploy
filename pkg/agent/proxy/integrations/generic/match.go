@@ -1056,7 +1056,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 									return true, responseMock, nil
 								}
 								if fb < len(snap.bgUnf) {
-									if bgNorm, okBg := findNormalizedReadMatch(snap.bgUnf[fb:], reqBuff, dynBaseOpts, skipFn); okBg {
+									if bgNorm, okBg := findNormalizedReadMatchWithDB(ctx, mockDb, snap.bgUnf[fb:], reqBuff, dynBaseOpts, skipFn); okBg {
 										responseMock := make([]models.Payload, len(bgNorm.Spec.GenericResponses))
 										copy(responseMock, bgNorm.Spec.GenericResponses)
 										responseMock = rewriteAMQP091ResponseChannel(bgNorm.Spec.GenericRequests, reqBuff, responseMock)
@@ -1204,8 +1204,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 									}
 								} else if fb < len(snap.bgUnf) {
 									if genericExactMatching(mockDb) && isReadReq() && !outside && !integrations.OutsideTestView(mockDb) && !mockReplay && isTDSReadPacketBuf(reqBuff) && hasOpenTestPresentPauseSchedule(mockDb) {
-										readCands := collectOpenTestOutsideReadCandidates(mockDb, snap.bgUnf[fb:], snap.ownUnf)
-										if respRead, chosenRead, shapeKeyRead, shouldConsumeRead, markSecondLookRead, okRead := matchOpenTestOutsideChangedRead(ctx, logger, mockDb, reqBuff, readCands, refused, dynBaseOpts, true); okRead {
+										if respRead, chosenRead, shapeKeyRead, shouldConsumeRead, markSecondLookRead, okRead := matchOpenTestOutsideChangedRead(ctx, logger, mockDb, reqBuff, snap.bgUnf[fb:], snap.ownUnf, refused, dynBaseOpts, true); okRead {
 											if shouldConsumeRead {
 												if err := ctx.Err(); err != nil {
 													return false, nil, err
@@ -1410,12 +1409,14 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 				}
 			}
 
-			logger.Debug("List of mocks in the database", zap.Int("Filtered Mocks", len(filteredMocks)), zap.Int("Unfiltered Mocks", len(unfilteredMocks)))
-			for i, mock := range filteredMocks {
-				logger.Debug("Filtered Mocks", zap.String(fmt.Sprintf("Mock[%d]", i), mock.Name), zap.Int64("sortOrder", mock.TestModeInfo.SortOrder))
-			}
-			for i, mock := range unfilteredMocks {
-				logger.Debug("Unfiltered Mocks", zap.String(fmt.Sprintf("Mock[%d]", i), mock.Name), zap.Int64("sortOrder", mock.TestModeInfo.SortOrder))
+			if logger.Core().Enabled(zap.DebugLevel) {
+				logger.Debug("List of mocks in the database", zap.Int("Filtered Mocks", len(filteredMocks)), zap.Int("Unfiltered Mocks", len(unfilteredMocks)))
+				for i, mock := range filteredMocks {
+					logger.Debug("Filtered Mocks", zap.String(fmt.Sprintf("Mock[%d]", i), mock.Name), zap.Int64("sortOrder", mock.TestModeInfo.SortOrder))
+				}
+				for i, mock := range unfilteredMocks {
+					logger.Debug("Unfiltered Mocks", zap.String(fmt.Sprintf("Mock[%d]", i), mock.Name), zap.Int64("sortOrder", mock.TestModeInfo.SortOrder))
+				}
 			}
 
 			// Outside a test, a next-test ahead recording answers ONLY a
@@ -1476,7 +1477,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 				} else {
 					filteredIdx, filteredUsedMask = findExactMatchOutcome(filteredMocks, reqBuff, true)
 					ownUnfIdx, ownUnfUsedMask = findExactMatchOutcome(ownUnfiltered, reqBuff, true)
-					bgIdx, bgUsedMask = findExactMatchOutcome(bgUnfiltered, reqBuff, true)
+					bgIdx, bgUsedMask = findBgExactMatchFast(ctx, mockDb, bgUnfiltered, reqBuff)
 				}
 				if !mockReplay && filteredIdx != -1 && !filteredUsedMask && deferLiteralExactForClockShift(filteredMocks[filteredIdx], reqBuff, nowClock) {
 					filteredIdx = -1
@@ -1980,7 +1981,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						noteClickHouseNormalizedServe(logger, mockDb, ansOwn.Name, ansOwn.Spec.GenericRequests, reqBuff)
 						return true, responseMock, nil
 					}
-					if bgNorm, okBg := findNormalizedReadMatch(bgUnfiltered, reqBuff, dynBaseOpts, nil); okBg {
+					if bgNorm, okBg := findNormalizedReadMatchWithDB(ctx, mockDb, bgUnfiltered, reqBuff, dynBaseOpts, nil); okBg {
 						responseMock := make([]models.Payload, len(bgNorm.Spec.GenericResponses))
 						copy(responseMock, bgNorm.Spec.GenericResponses)
 						responseMock = rewriteAMQP091ResponseChannel(bgNorm.Spec.GenericRequests, reqBuff, responseMock)
@@ -2103,8 +2104,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						}
 					} else if len(bgUnfiltered) > 0 {
 						if genericExactMatching(mockDb) && isReadReq() && !outside && !integrations.OutsideTestView(mockDb) && !mockReplay && isTDSReadPacketBuf(reqBuff) && hasOpenTestPresentPauseSchedule(mockDb) {
-							readCands := collectOpenTestOutsideReadCandidates(mockDb, bgUnfiltered, ownUnfiltered)
-							if respRead, chosenRead, shapeKeyRead, shouldConsumeRead, markSecondLookRead, okRead := matchOpenTestOutsideChangedRead(ctx, logger, mockDb, reqBuff, readCands, refused, dynBaseOpts, true); okRead {
+							if respRead, chosenRead, shapeKeyRead, shouldConsumeRead, markSecondLookRead, okRead := matchOpenTestOutsideChangedRead(ctx, logger, mockDb, reqBuff, bgUnfiltered, ownUnfiltered, refused, dynBaseOpts, true); okRead {
 								if shouldConsumeRead {
 									if err := ctx.Err(); err != nil {
 										return false, nil, err
@@ -2360,8 +2360,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 							return true, coldResp, nil
 						}
 						if !mockReplay && genericExactMatching(mockDb) && isTDSReadPacketBuf(reqBuff) {
-							readCands := collectOpenTestOutsideReadCandidates(mockDb, bgUnfiltered, ownUnfiltered)
-							if respRead, chosenRead, shapeKeyRead, shouldConsumeRead, markSecondLookRead, okRead := matchOpenTestOutsideChangedRead(ctx, logger, mockDb, reqBuff, readCands, refused, dynBaseOpts, false); okRead {
+							if respRead, chosenRead, shapeKeyRead, shouldConsumeRead, markSecondLookRead, okRead := matchOpenTestOutsideChangedRead(ctx, logger, mockDb, reqBuff, bgUnfiltered, ownUnfiltered, refused, dynBaseOpts, false); okRead {
 								if shouldConsumeRead {
 									if err := ctx.Err(); err != nil {
 										return false, nil, err
@@ -2426,9 +2425,21 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					}
 				}
 				if !mockReplay && lastDoorCand == nil {
-					unfilteredAvail := make([]*models.Mock, 0, len(ownUnfiltered)+len(bgDoorUnfiltered))
+					ldBg := bgDoorUnfiltered
+					if !lastDoorHandshake && genericExactMatching(mockDb) && bgIdx == -1 && len(ldBg) >= 16 && !outsideRuleABypassFastPathForTest.Load() {
+						if echoSt, echoEp, _, _ := getGenericDynamicEcho(mockDb); echoSt != nil {
+							if bgFast := echoSt.getOrBuildSharedBgFastIndex(ctx, mockDb, echoEp, ldBg); bgFast != nil {
+								if isReadReq() {
+									ldBg = bgFast.lastDoorReadEligible
+								} else {
+									ldBg = bgFast.lastDoorWriteEligible
+								}
+							}
+						}
+					}
+					unfilteredAvail := make([]*models.Mock, 0, len(ownUnfiltered)+len(ldBg))
 					unfilteredAvail = append(unfilteredAvail, ownUnfiltered...)
-					unfilteredAvail = append(unfilteredAvail, bgDoorUnfiltered...)
+					unfilteredAvail = append(unfilteredAvail, ldBg...)
 					if len(unfilteredAvail) > 0 {
 						idx := findExactMatchOutcomeFiltered(unfilteredAvail, reqBuff, lastDoorAllowed)
 						if idx == -1 {

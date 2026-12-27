@@ -190,3 +190,21 @@ func GenericMismatchCacheRetainedForTest(db integrations.MockMemDb) (int, int) {
 func GenericMismatchShapeKeyForTest(reqBuffs [][]byte) string {
 	return genericMismatchShapeKey(reqBuffs)
 }
+
+// ResetSharedReadScanCountersForTest zeroes the shared SQL Server read scan
+// build counters so tests can verify singleflight sharing across callers.
+func ResetSharedReadScanCountersForTest() {
+	resetSharedReadScanCountersForTest()
+}
+
+// SharedOutsideReadBuildsForTest returns the number of sharedOutsideReadIndex
+// builds performed since reset.
+func SharedOutsideReadBuildsForTest() int64 {
+	return sharedOutsideReadIndexBuilds.Load()
+}
+
+// SharedTDSDynBuildsForTest returns the number of sharedTDSDynIndex builds
+// performed since reset.
+func SharedTDSDynBuildsForTest() int64 {
+	return sharedTDSDynIndexBuilds.Load()
+}
