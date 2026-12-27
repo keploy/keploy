@@ -187,6 +187,32 @@ func findAllExactHTTPMatchesInRecordedSet(mockDb integrations.MockMemDb, input *
 		matches = append(matches, rm)
 	}
 
+	// Fast keyed path via RangeRecordedSetByKeys when the exact (method, path)
+	// cohort is small or absent (<=64 recordings, e.g. unknown paths or unseen
+	// entity IDs): avoids building the full-set exactSetSnapshot over 30,000
+	// recordings on the first miss while inspecting 100% of matching resident
+	// and on-disk recordings.
+	if httpExactPathCohortSmallOrZero(mockDb, input.method, input.url.Path) {
+		target := strings.Join(input.header.Values(amzTargetHeader), ",")
+		reqKeys := RequestKeysOf(input.method, input.url.Path, target, false)
+		usedIdx, rErr := integrations.RangeRecordedSetByKeys(mockDb, models.HTTP, reqKeys, func(_ string, load func() (*models.Mock, error)) bool {
+			if rm, loadErr := load(); loadErr == nil {
+				consider(rm)
+			}
+			return true
+		})
+		if usedIdx && rErr == nil {
+			if len(matches) > 1 {
+				sort.SliceStable(matches, func(i, j int) bool {
+					return recordedBefore(matches[i], matches[j])
+				})
+			}
+			return matches
+		}
+		matches = matches[:0]
+		clear(seenMatch)
+	}
+
 	routeKey := input.method + "\x00" + livePath
 	if _, snap, ok := (&HTTP{}).getOrBuildExactSetSnapshotForNoise(mockDb, strictNoise{}, ""); ok && snap != nil && snap.readErr == nil && (snap.coversDisk || snap.allRangeErr == nil) {
 		if _, needsFallback := snap.outsideExactFallbackRoutes[routeKey]; !needsFallback {
@@ -601,7 +627,13 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 		return 0
 	}
 	oneLoginTr := h.oneLoginCITrackerFor(mockDb)
-	loginWallIdx := integrations.LoginWallIndexFor(mockDb, models.HTTP, cands)
+	var loginWallIdx *models.LoginWallIndex
+	getLoginWallIdx := func() *models.LoginWallIndex {
+		if loginWallIdx == nil {
+			loginWallIdx = httpLoginWallIndexFor(mockDb, cands)
+		}
+		return loginWallIdx
+	}
 	isLoginHeaderNoise := func(lk string) bool {
 		return n.header[lk] || len(n.headerPats[lk]) > 0
 	}
@@ -613,7 +645,7 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 	var readableLoginGuard *outsideWriteReadableLoginGuard
 	ensureLoginGuard := func() *outsideWriteReadableLoginGuard {
 		if readableLoginGuard == nil {
-			readableLoginGuard = h.newOutsideWriteReadableLoginGuard(input, live, mockDb, n, cands, liveH, loginWallIdx, oneLoginTr)
+			readableLoginGuard = h.newOutsideWriteReadableLoginGuard(input, live, mockDb, n, cands, liveH, getLoginWallIdx(), oneLoginTr)
 		}
 		return readableLoginGuard
 	}
@@ -664,7 +696,7 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 			return false
 		}
 		if oneLoginTr != nil && !anyFitHasExactLogin([]*models.Mock{m}, liveH) &&
-			oneLoginTr.hasSeenRecordedLoginLive(loginHost, liveH, m, loginWallIdx, isLoginHeaderNoise) {
+			oneLoginTr.hasSeenRecordedLoginLive(loginHost, liveH, m, getLoginWallIdx(), isLoginHeaderNoise) {
 			return false
 		}
 		if hasAnyHeaderURLUserinfoMismatch(input, m, n) {
@@ -1199,7 +1231,7 @@ func (h *HTTP) selectOutsideRuleASecondLookFromStore(
 	// other boot HTTP calls are staged while this call was recorded inside a
 	// test on disk), stream the recorded HTTP set one entry at a time, keeping
 	// only path-compatible recordings.
-	if len(cands) == 0 && allowDiskStream {
+	if len(cands) == 0 && allowDiskStream && !httpGapExactBodyDefinitelyAbsent(ctx, db, input, urlNoise, n.body.Empty()) {
 		liveNorm := idKey(input.method, input.url.Path)
 		liveExact := normalizeExactPath(input.url.Path)
 		var diskRaw []*models.Mock
@@ -1239,9 +1271,28 @@ func (h *HTTP) selectOutsideRuleASecondLookFromStore(
 			raw = append(raw, m)
 			return true
 		}
-		whole, rangeErr := integrations.RangeRecordedSet(db, models.HTTP, visitDisk)
-		if rangeErr == nil && !whole {
-			_, rangeErr = integrations.RangeAllRecordedSet(db, visitDisk)
+		var (
+			usedIdx  bool
+			rangeErr error
+		)
+		if len(urlNoise) == 0 {
+			target := strings.Join(input.header.Values(amzTargetHeader), ",")
+			diskKeys := RequestKeysOf(input.method, input.url.Path, target, false)
+			skipCoarseGiant := outsideReadCannotMatchDifferentPath(ctx, db, input, urlNoise) &&
+				integrations.HasDeferredGiantCohort(db, models.HTTP, httpWindowCoarseKey(input.method, input.url.Path))
+			if autoURLDynamic && !skipCoarseGiant {
+				if ck := CoarseRequestKeyOf(input.method, input.url.Path); ck != "" {
+					diskKeys = append(diskKeys, ck)
+				}
+			}
+			usedIdx, rangeErr = integrations.RangeRecordedSetByKeys(db, models.HTTP, diskKeys, visitDisk)
+		}
+		if !usedIdx && rangeErr == nil {
+			var whole bool
+			whole, rangeErr = integrations.RangeRecordedSet(db, models.HTTP, visitDisk)
+			if rangeErr == nil && !whole {
+				_, rangeErr = integrations.RangeAllRecordedSet(db, visitDisk)
+			}
 		}
 		if rangeErr != nil && h.Logger != nil {
 			h.Logger.Warn("failed streaming recorded HTTP set during outside second look", zap.Error(rangeErr))

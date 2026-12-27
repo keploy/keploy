@@ -957,6 +957,28 @@ func (h *HTTP) hasRoutePathInRecordedSet(input *req, livePath string, mockDb int
 	normLive := normalizeExactPath(livePath)
 	key := input.method + "\x00" + normLive
 	if mockDb != nil {
+		if httpExactPathCohortSmallOrZero(mockDb, input.method, livePath) {
+			target := strings.Join(input.header.Values(amzTargetHeader), ",")
+			reqKeys := RequestKeysOf(input.method, livePath, target, false)
+			found := false
+			usedIdx, rErr := integrations.RangeRecordedSetByKeys(mockDb, models.HTTP, reqKeys, func(_ string, load func() (*models.Mock, error)) bool {
+				m, loadErr := load()
+				if loadErr != nil || m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil {
+					return true
+				}
+				if string(m.Spec.HTTPReq.Method) != input.method {
+					return true
+				}
+				if rp, _ := recordedStrictURL(m); normalizeExactPath(rp) == normLive {
+					found = true
+					return false
+				}
+				return true
+			})
+			if usedIdx && rErr == nil {
+				return found
+			}
+		}
 		if _, snap, ok := h.getOrBuildExactSetSnapshotForNoise(mockDb, strictNoise{}, ""); ok && snap != nil {
 			if _, exists := snap.byRoutePath[key]; exists {
 				return true
@@ -1005,6 +1027,38 @@ func (h *HTTP) hasExactCallElsewhereInSetFiltered(ctx context.Context, input *re
 	routeKey := input.method + "\x00" + maskedLivePath
 	target := strings.Join(input.header.Values(amzTargetHeader), ",")
 	reqKeys := RequestKeysOf(input.method, input.url.Path, target, n.loose())
+
+	// Direct keyed lookup when exact path cohort is small/absent (<=64 mocks)
+	// and envrewrite/loose URL noise are off: skips building the full-set
+	// exactSetSnapshot over 30,000 recordings on the first inside-test miss.
+	if !envrewrite.Active(ctx) && !n.loose() && httpExactPathCohortSmallOrZero(mockDb, input.method, input.url.Path) {
+		found := false
+		loadFailed := false
+		usedIdx, rErr := integrations.RangeRecordedSetByKeys(mockDb, models.HTTP, reqKeys, func(_ string, load func() (*models.Mock, error)) bool {
+			if ctx.Err() != nil {
+				return false
+			}
+			m, loadErr := load()
+			if loadErr != nil {
+				loadFailed = true
+				return false
+			}
+			if m != nil && m.Kind == models.HTTP && matchesExact(m) {
+				found = true
+				return false
+			}
+			return true
+		})
+		if ctx.Err() != nil {
+			return false
+		}
+		if usedIdx {
+			if rErr != nil || loadFailed {
+				return true
+			}
+			return found
+		}
+	}
 
 	// Fast O(1) path via the once-per-(set, noiseKey) fingerprint map (both
 	// plain and custom URL/body noise). A value is known because it was

@@ -1284,6 +1284,9 @@ func outsideHasHeaderKeyCI(hdr map[string]string, lowerKey string) bool {
 }
 
 func (h *HTTP) noteOutsideTestServe(ctx context.Context, input *req, mockDb integrations.MockMemDb, served *models.Mock, headerNoise, userBodyNoise map[string][]string, urlNoise []string) {
+	if served != nil {
+		bumpHTTPRefusalCacheVersion(mockDb)
+	}
 	if served != nil && isNarrowOutsideHTTPWrite(input) {
 		if st := servedInReplayFor(mockDb); st != nil {
 			st.recordServedWithDateSig(served.Name, "")
@@ -2041,7 +2044,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 						urlRes        []*regexp.Regexp
 						urlResBuilt   bool
 					)
-					redactOn := hasURLRedaction()
+					redactOn := httpSetMayHaveRedactedURL(mockDb)
 					for _, m := range unfilteredMocks {
 						if m == nil || m.Spec.HTTPReq == nil || len(m.Spec.HTTPReq.Body) != len(input.body) || m.Spec.HTTPReq.Body != string(input.body) {
 							continue
@@ -2479,7 +2482,7 @@ func (h *HTTP) matchGiantStrict(
 			return true
 		}
 		var fits []*models.Mock
-		if !h.verifying() && !hasURLRedaction() && maxBootKnown && maxBootEpoch <= 0 && !hasLoginDiff && firstFit == nil {
+		if !h.verifying() && !httpSetMayHaveRedactedURL(mockDb) && maxBootKnown && maxBootEpoch <= 0 && !hasLoginDiff && firstFit == nil {
 			for i, m := range ch {
 				if ctx.Err() != nil {
 					streamErr = ctx.Err()
@@ -2521,7 +2524,7 @@ func (h *HTTP) matchGiantStrict(
 					break
 				}
 			}
-			if hasURLRedaction() {
+			if httpSetMayHaveRedactedURL(mockDb) {
 				chunkBest, chunkSlots := preferFewerRedactedURLFits(input, fits, strict.url)
 				if bestSlots < 0 || chunkSlots < bestSlots {
 					bestSlots = chunkSlots
@@ -2901,6 +2904,18 @@ func (h *HTTP) matchGiantLax(
 	outsideCallGiant := outsideTest || outsidePinned
 	liveDestGiant := liveDestination(ctx, input)
 	hostScopedGiant := outsideCallGiant && (liveDestGiant.host != "" || liveDestGiant.key != "")
+	redactOnGiant := httpSetMayHaveRedactedURL(mockDb)
+	narrowWriteGiant := outsideCallGiant && isNarrowOutsideHTTPWrite(input)
+	var (
+		writeWindowsGiant integrations.TestWindows
+		writePoolsGiant   integrations.PoolMembership
+		writeOwnerGiant   integrations.TestOwnership
+	)
+	if narrowWriteGiant {
+		writeWindowsGiant, _ = mockDb.(integrations.TestWindows)
+		writePoolsGiant, _ = mockDb.(integrations.PoolMembership)
+		writeOwnerGiant, _ = mockDb.(integrations.TestOwnership)
+	}
 	filterOutsideGiant := func(sm []*models.Mock, dynID bool) []*models.Mock {
 		if !outsideCallGiant || !dynID || len(sm) == 0 || !hasOutsideGuardPhaseInfo(mockDb) {
 			return sm
@@ -2945,7 +2960,7 @@ func (h *HTTP) matchGiantLax(
 	// For stateful ConsumeCursorSaturate mocks, resolveGiantLaxCursor walks
 	// mergeHTTPGiantByReqTime in O(1) RAM so cursor indices advance cleanly
 	// across all chunks and never drop SortOrder-bumped resident mocks.
-	streamExactBody := func(streamKeys []string, dynID bool, sameHostOnly bool, sawOtherHost *bool) (matched bool, served *models.Mock, diag *matchDiag, retry bool, err error) {
+	streamExactBody := func(streamKeys []string, dynID bool, sameHostOnly bool, sawOtherHost *bool, sawAnyEligible *bool) (matched bool, served *models.Mock, diag *matchDiag, retry bool, sawSchema bool, err error) {
 		var (
 			bootInit         bool
 			startupCutoff    time.Time
@@ -2972,6 +2987,18 @@ func (h *HTTP) matchGiantLax(
 			if len(ch) == 0 {
 				return true
 			}
+			if sawAnyEligible != nil {
+				if narrowWriteGiant {
+					for _, cm := range ch {
+						if outsideMockBelongsToNoTest(cm, writeOwnerGiant, writePoolsGiant, writeWindowsGiant) {
+							*sawAnyEligible = true
+							break
+						}
+					}
+				} else {
+					*sawAnyEligible = true
+				}
+			}
 			sm, mErr := h.SchemaMatch(ctx, input, ch, headerNoise, urlNoise, dynID)
 			if mErr != nil {
 				streamErr = mErr
@@ -2981,10 +3008,11 @@ func (h *HTTP) matchGiantLax(
 			if len(sm) == 0 {
 				return true
 			}
+			sawSchema = true
 			heldFn := func(m *models.Mock) bool {
 				return len(noiseEngine.PatternDrift(m, input.body, userBodyNoise)) == 0
 			}
-			if hasURLRedaction() {
+			if redactOnGiant {
 				if !urlResBuilt {
 					urlRes, urlResBuilt = compileURLNoise(h.Logger, urlNoise), true
 				}
@@ -3079,10 +3107,10 @@ func (h *HTTP) matchGiantLax(
 			}
 			return true
 		}); sErr != nil {
-			return false, nil, nil, false, sErr
+			return false, nil, nil, false, sawSchema, sErr
 		}
 		if streamErr != nil {
-			return false, nil, nil, false, streamErr
+			return false, nil, nil, false, sawSchema, streamErr
 		}
 		if best != nil && !bestFromPass1 && bestSlots > 0 && unnoisedLitBest != nil {
 			best = unnoisedLitBest
@@ -3090,16 +3118,16 @@ func (h *HTTP) matchGiantLax(
 			bestTier = []*models.Mock{unnoisedLitBest}
 		}
 		if best != nil && bestSlots > 0 && minFallbackSlots >= 0 && minFallbackSlots < bestSlots {
-			return false, nil, nil, false, nil
+			return false, nil, nil, false, sawSchema, nil
 		}
 		if bestSlots > 0 {
 			bestTier = preferLatestStartupBoot(bestTier, own, startupCutoff)
 			if ambiguousRedactedURLFits(input, bestTier, urlRes, bestSlots) {
-				return false, nil, nil, false, errAmbiguousRedactedURL
+				return false, nil, nil, false, sawSchema, errAmbiguousRedactedURL
 			}
 		}
 		if best == nil {
-			return false, nil, nil, false, nil
+			return false, nil, nil, false, sawSchema, nil
 		}
 		var (
 			commitCursor func()
@@ -3111,25 +3139,25 @@ func (h *HTTP) matchGiantLax(
 				return filterChunk(raw, sameHostOnly, nil)
 			}, own, mockDb, headerNoise, urlNoise, dynID)
 			if cErr != nil {
-				return false, nil, nil, false, cErr
+				return false, nil, nil, false, sawSchema, cErr
 			}
 			if answered != nil {
-				return false, nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, answered: answered}, false, nil
+				return false, nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, answered: answered}, false, sawSchema, nil
 			}
 		}
 		sv, claimed, cErr := h.claim(context.WithValue(ctx, keepForRepeatsKey{}, true), best, mockDb, nil, nil)
 		if cErr != nil {
-			return false, nil, nil, false, cErr
+			return false, nil, nil, false, sawSchema, cErr
 		}
 		if !claimed {
-			return false, nil, nil, true, nil
+			return false, nil, nil, true, sawSchema, nil
 		}
 		recordServedAbsentExcusedForHTTP(ctx, mockDb, best, input, headerNoise, false)
 		if commitCursor != nil {
 			commitCursor()
 		}
 		noteServedAs(how, dynID, false)
-		return true, sv, nil, false, nil
+		return true, sv, nil, false, sawSchema, nil
 	}
 	// Helper: 3-tier cross-chunk lax matching in O(1) RAM:
 	//  Tier 1: correlationMatch (first match across all chunks wins immediately);
@@ -3137,7 +3165,7 @@ func (h *HTTP) matchGiantLax(
 	//          + sameCallBodies (first sameCall match across all chunks beats any
 	//          fuzzy match in an earlier chunk);
 	//  Tier 3: global best performFuzzyMatch across all chunks (pairwise O(1) RAM).
-	streamLax := func(streamKeys []string, dynID bool, sameHostOnly bool, sawOtherHost *bool) (matched bool, served *models.Mock, lastDiag *matchDiag, retry bool, err error) {
+	streamLax := func(streamKeys []string, dynID bool, sameHostOnly bool, sawOtherHost *bool, sawAnyEligible *bool) (matched bool, served *models.Mock, lastDiag *matchDiag, retry bool, err error) {
 		if localEndTurn == nil {
 			turn, end, aErr := admit(ctx, input.client, int64(len(input.body)))
 			localEndTurn = end
@@ -3186,6 +3214,18 @@ func (h *HTTP) matchGiantLax(
 			if len(ch) == 0 {
 				return true
 			}
+			if sawAnyEligible != nil {
+				if narrowWriteGiant {
+					for _, cm := range ch {
+						if outsideMockBelongsToNoTest(cm, writeOwnerGiant, writePoolsGiant, writeWindowsGiant) {
+							*sawAnyEligible = true
+							break
+						}
+					}
+				} else {
+					*sawAnyEligible = true
+				}
+			}
 			sm, mErr := h.SchemaMatch(ctx, input, ch, headerNoise, urlNoise, dynID)
 			if mErr != nil {
 				streamErr = mErr
@@ -3228,7 +3268,7 @@ func (h *HTTP) matchGiantLax(
 			if !maxBootKnown || maxBootEpoch > 0 {
 				sm = preferLatestStartupBoot(sm, own, startupCutoff)
 			}
-			if hasURLRedaction() {
+			if redactOnGiant {
 				if !urlResBuilt {
 					urlRes, urlResBuilt = compileURLNoise(h.Logger, urlNoise), true
 				}
@@ -3237,7 +3277,7 @@ func (h *HTTP) matchGiantLax(
 
 			// Tier 1: correlation match (highest priority across all chunks).
 			if wantCorr {
-				if hasURLRedaction() {
+				if redactOnGiant {
 					if corrHits := h.correlationMatches(input.body, sm, true); len(corrHits) > 0 {
 						corrMocks := make([]*models.Mock, len(corrHits))
 						bindingsByMock := make(map[*models.Mock]map[string]string, len(corrHits))
@@ -3285,7 +3325,7 @@ func (h *HTTP) matchGiantLax(
 
 			// If Tier 2 already has a final literal winner, skip Tier 2/3 work
 			// while scanning remaining chunks for Tier 1.
-			if (!hasURLRedaction() || sameCallSlots == 0) && giantFitFinal(sameCallBest, own, startupCutoff, maxBootEpoch, maxBootKnown) {
+			if (!redactOnGiant || sameCallSlots == 0) && giantFitFinal(sameCallBest, own, startupCutoff, maxBootEpoch, maxBootKnown) {
 				return true
 			}
 
@@ -3330,7 +3370,7 @@ func (h *HTTP) matchGiantLax(
 			// while still letting a later pre-cutoff boot epoch or strictly fewer
 			// redacted URL slots replace an earlier candidate).
 			if sc := h.sameCallBodies(shortListed, callBody.get(), userBodyNoise); len(sc) > 0 {
-				if hasURLRedaction() {
+				if redactOnGiant {
 					scBest, scSlots := preferFewerRedactedURLFits(input, sc, urlRes)
 					if sameCallSlots < 0 || scSlots < sameCallSlots {
 						sameCallSlots = scSlots
@@ -3367,7 +3407,7 @@ func (h *HTTP) matchGiantLax(
 
 			// Tier 3: pairwise O(1)-RAM global best fuzzy match across all chunks.
 			fuzzyCands := shortListed
-			if hasURLRedaction() {
+			if redactOnGiant {
 				fzBest, fzSlots := preferFewerRedactedURLFits(input, shortListed, urlRes)
 				if fuzzySlots < 0 || fzSlots < fuzzySlots {
 					fuzzySlots = fzSlots
@@ -3509,35 +3549,113 @@ func (h *HTTP) matchGiantLax(
 	}
 
 	runGiantStream := func(streamKeys []string, dynID bool) (matched bool, served *models.Mock, d *matchDiag, retry bool, err error) {
+		var (
+			emptyKey   httpEmptyCohortKey
+			emptyC     *httpRefusalCache
+			trackEmpty bool
+		)
+		if outsideCallGiant && hasOutsideGuardPhaseInfo(mockDb) && len(streamKeys) == 1 &&
+			!envrewrite.Active(ctx) && len(urlNoise) == 0 && len(userBodyNoise) == 0 && !redactOnGiant {
+			emptyKey, emptyC, trackEmpty = httpEmptyCohortKeyFor(mockDb, streamKeys[0], input.method, liveDestGiant, openOnly, narrowWriteGiant, dynID)
+			if trackEmpty && emptyC.isCohortOutsideEmpty(emptyKey) {
+				return false, nil, &matchDiag{phase: models.MatchPhaseSchema, candidates: len(comparedPool), pool: comparedPool}, false, nil
+			}
+		}
+		// When !dynID and tryBodyWinKeyFast already checked 100% of exact-body
+		// recordings (bodyWinKey resident, !bodyGiant, no noise/redaction in
+		// the cohort), streamExactBody over 30k off-heap mocks can never find
+		// an exact-body match — run streamLax directly (1 pass instead of 2).
+		skipExactBodyPass := false
+		if !dynID && bodyWinKey != "" && !bodyGiant && len(input.body) > 0 && len(input.body) <= httpWindowMaxBodyKeyBytes &&
+			len(userBodyNoise) == 0 && !envrewrite.Active(ctx) && !redactOnGiant {
+			if em := httpCohortMetaOf(mockDb, coarseWinKey); em != nil && (em.flags&httpCohortHasNoiseOrRedacted) == 0 {
+				skipExactBodyPass = true
+			}
+		}
+		sawAnyEligible := false
+		var eligiblePtr *bool
+		if trackEmpty {
+			eligiblePtr = &sawAnyEligible
+		}
 		if hostScopedGiant {
 			sawOther := false
-			okM, sv, d1, rt, eErr := streamExactBody(streamKeys, dynID, true, &sawOther)
-			if eErr != nil || rt || okM || (d1 != nil && d1.phase == models.MatchPhaseExhausted) {
-				return okM, sv, d1, rt, eErr
+			sawSchema := true
+			var d1 *matchDiag
+			if !skipExactBodyPass {
+				var (
+					okM  bool
+					sv   *models.Mock
+					rt   bool
+					eErr error
+				)
+				okM, sv, d1, rt, sawSchema, eErr = streamExactBody(streamKeys, dynID, true, &sawOther, eligiblePtr)
+				if eErr != nil || rt || okM || (d1 != nil && d1.phase == models.MatchPhaseExhausted) {
+					return okM, sv, d1, rt, eErr
+				}
 			}
-			okM, sv, d2, rt, lErr := streamLax(streamKeys, dynID, true, &sawOther)
-			if lErr != nil || rt || okM {
-				return okM, sv, d2, rt, lErr
+			var d2 *matchDiag
+			if sawSchema {
+				var (
+					okM  bool
+					sv   *models.Mock
+					rt   bool
+					lErr error
+				)
+				okM, sv, d2, rt, lErr = streamLax(streamKeys, dynID, true, &sawOther, eligiblePtr)
+				if lErr != nil || rt || okM {
+					return okM, sv, d2, rt, lErr
+				}
 			}
 			if !sawOther {
+				if trackEmpty && !sawAnyEligible {
+					emptyC.markCohortOutsideEmpty(emptyKey)
+				}
 				if d2 != nil {
 					return false, nil, d2, false, nil
 				}
-				return false, nil, d1, false, nil
+				if d1 != nil {
+					return false, nil, d1, false, nil
+				}
+				return false, nil, &matchDiag{phase: models.MatchPhaseSchema, candidates: len(comparedPool), pool: comparedPool}, false, nil
 			}
 		}
-		okM, sv, d1, rt, eErr := streamExactBody(streamKeys, dynID, false, nil)
-		if eErr != nil || rt || okM || (d1 != nil && d1.phase == models.MatchPhaseExhausted) {
-			return okM, sv, d1, rt, eErr
+		sawSchema := true
+		var d1 *matchDiag
+		if !skipExactBodyPass {
+			var (
+				okM  bool
+				sv   *models.Mock
+				rt   bool
+				eErr error
+			)
+			okM, sv, d1, rt, sawSchema, eErr = streamExactBody(streamKeys, dynID, false, nil, eligiblePtr)
+			if eErr != nil || rt || okM || (d1 != nil && d1.phase == models.MatchPhaseExhausted) {
+				return okM, sv, d1, rt, eErr
+			}
 		}
-		okM, sv, d2, rt, lErr := streamLax(streamKeys, dynID, false, nil)
-		if lErr != nil || rt || okM {
-			return okM, sv, d2, rt, lErr
+		var d2 *matchDiag
+		if sawSchema {
+			var (
+				okM  bool
+				sv   *models.Mock
+				rt   bool
+				lErr error
+			)
+			okM, sv, d2, rt, lErr = streamLax(streamKeys, dynID, false, nil, eligiblePtr)
+			if lErr != nil || rt || okM {
+				return okM, sv, d2, rt, lErr
+			}
+		}
+		if trackEmpty && !sawAnyEligible {
+			emptyC.markCohortOutsideEmpty(emptyKey)
 		}
 		if d2 != nil {
 			return false, nil, d2, false, nil
 		}
-		return false, nil, d1, false, nil
+		if d1 != nil {
+			return false, nil, d1, false, nil
+		}
+		return false, nil, &matchDiag{phase: models.MatchPhaseSchema, candidates: len(comparedPool), pool: comparedPool}, false, nil
 	}
 
 	tryBodyWinKeyFast := func(sameHostOnly bool, sawOtherHost *bool) (matched bool, served *models.Mock, diag *matchDiag, retry bool, err error) {
@@ -3562,7 +3680,7 @@ func (h *HTTP) matchGiantLax(
 		var (
 			urlRes      []*regexp.Regexp
 			urlResBuilt bool
-			redactOn    = hasURLRedaction()
+			redactOn    = redactOnGiant
 			litSM       = make([]*models.Mock, 0, len(resSM))
 		)
 		for _, m := range resSM {
@@ -7891,6 +8009,7 @@ func (h *HTTP) claim(ctx context.Context, m *models.Mock, mockDb integrations.Mo
 	if !h.updateMock(ctx, m, mockDb, detectedNoise) {
 		return nil, false, nil
 	}
+	bumpHTTPRefusalCacheVersion(mockDb)
 	// Honor request→response correlations: render the live values captured from
 	// this request into the served response (on a copy; never the pooled mock).
 	served = renderCorrelations(served, bindings)
@@ -8873,7 +8992,7 @@ func (h *HTTP) newOutsideWriteReadableLoginGuard(
 		return n.header[lk] || len(n.headerPats[lk]) > 0
 	}
 	if loginWallIdx == nil {
-		loginWallIdx = integrations.LoginWallIndexFor(mockDb, models.HTTP, cands)
+		loginWallIdx = httpLoginWallIndexFor(mockDb, cands)
 	}
 	if oneLoginTr == nil {
 		oneLoginTr = h.oneLoginCITrackerFor(mockDb)
@@ -9048,6 +9167,9 @@ func recordedSetHasDestination(mockDb integrations.MockMemDb, cands []*models.Mo
 	}
 	if mockDb == nil {
 		return false
+	}
+	if has, authoritative := httpGlobalPoolHasHost(mockDb, target); authoritative {
+		return has
 	}
 	found := false
 	okAll, errAll := integrations.RangeAllRecordedSet(mockDb, func(_ string, load func() (*models.Mock, error)) bool {

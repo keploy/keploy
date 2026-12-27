@@ -36,11 +36,15 @@ type URLRedactionSite struct {
 // would have left live alone or cannot distinguish values at site.
 type URLRedaction func(site URLRedactionSite, live string) (redacted string, ok bool)
 
-var urlRedaction atomic.Pointer[URLRedaction]
+var (
+	urlRedaction      atomic.Pointer[URLRedaction]
+	urlRedactionEpoch atomic.Uint64
+)
 
 // SetURLRedaction registers f as HTTP/1.1 URL replay's deterministic redaction
 // callback, and nil removes it (falling back to literal comparison).
 func SetURLRedaction(f URLRedaction) {
+	urlRedactionEpoch.Add(1)
 	if f == nil {
 		urlRedaction.Store(nil)
 		return

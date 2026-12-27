@@ -169,6 +169,28 @@ func (h *HTTP) tryServeExactLiteralFromSet(
 		matched = append(matched, m)
 	}
 
+	// Fast keyed path via RangeRecordedSetByKeys when exact path cohort is
+	// small or absent (<=64 recordings): avoids building a 30k exactSetSnapshot
+	// on the first miss while inspecting 100% of matching resident + disk mocks.
+	if !lit.loose() && httpExactPathCohortSmallOrZero(mockDb, input.method, input.url.Path) {
+		target := strings.Join(input.header.Values(amzTargetHeader), ",")
+		reqKeys := RequestKeysOf(input.method, input.url.Path, target, false)
+		usedIdx, rErr := integrations.RangeRecordedSetByKeys(mockDb, models.HTTP, reqKeys, func(_ string, load func() (*models.Mock, error)) bool {
+			if ctx.Err() != nil {
+				return false
+			}
+			if m, loadErr := load(); loadErr == nil && m != nil {
+				consider(m)
+			}
+			return true
+		})
+		if usedIdx && rErr == nil {
+			goto evaluateMatched
+		}
+		matched = matched[:0]
+		clear(seenMock)
+	}
+
 	if _, snap, ok := h.getOrBuildExactSetSnapshotForNoise(mockDb, lit, ""); ok && snap != nil {
 		if snap.readErr != nil || (isRead && snap.allRangeErr != nil) {
 			return nil, false, nil
@@ -286,6 +308,7 @@ func (h *HTTP) tryServeExactLiteralFromSet(
 		}
 	}
 
+evaluateMatched:
 	if len(matched) == 0 {
 		return nil, false, nil
 	}
