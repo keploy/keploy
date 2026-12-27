@@ -634,12 +634,17 @@ func TestRunSharedShapeScan_RealMockManager_HeldViewBoundaryAndWorkerViews(t *te
 	})
 
 	// B1(b): Two distinct scopedMockDb worker views in keploy mock replay mode
-	// (ExactServing=false, live=true -> distinct 2^62+ revisions) MUST NOT wipe
-	// warm cache on mm and MUST respect DefaultShapeScanMaxConcurrentBuilds
-	// when running uncached.
+	// (no exact view -> ExactServing=false, live=true -> distinct 2^62+
+	// revisions) MUST NOT wipe warm cache on mm and MUST respect
+	// DefaultShapeScanMaxConcurrentBuilds when running uncached.
 	t.Run("two_worker_views_do_not_wipe_and_respect_build_cap", func(t *testing.T) {
-		mm := newMM(t)
-		mm.SetExactMatching(false)
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SetRecordedDiskStores([]*DiskMocks{disk})
+		mm.SetRecordedAll(disk.RangeAll)
+		mm.SetMocksWithWindow(nil, nil, models.BaseTime, t0.Add(time.Hour))
 		key := integrations.ShapeScanKey{Kind: models.HTTP, SubKind: 12, Shape: "POST /orders worker-views"}
 		var normalBuilds atomic.Int32
 		warmRes, warmHit, warmErr := integrations.RunSharedShapeScan(
