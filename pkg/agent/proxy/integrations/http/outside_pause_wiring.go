@@ -918,7 +918,9 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 		clean     bool
 	}
 	var elig []eligEntry
+	curPause, sched, hasSched := integrations.CurrentPauseIndex(mockDb)
 	minDiffCount := -1
+	curPauseMinDiff := -1
 	for _, m := range ordered {
 		wDiffs, dCount, ok := h.httpOutsideWriteDiffsForMock(ctx, mockDb, input, live, m, n, ordered, inGap, shapeDataFree, now, &fullOpts, &fullOptsReady)
 		if !ok {
@@ -926,6 +928,13 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 		}
 		if minDiffCount < 0 || dCount < minDiffCount {
 			minDiffCount = dCount
+		}
+		if hasSched {
+			if recPause, placed := integrations.RecordingPauseIndex(sched, m); placed && recPause == curPause {
+				if curPauseMinDiff < 0 || dCount < curPauseMinDiff {
+					curPauseMinDiff = dCount
+				}
+			}
 		}
 		elig = append(elig, eligEntry{
 			mock:      m,
@@ -939,7 +948,14 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 	cleanFittingSet := make(map[*models.Mock]bool, len(elig))
 	var cleanCombinedDiffs []integrations.OutsideWriteDiff
 	for _, e := range elig {
-		if e.diffCount != minDiffCount {
+		fitsTier := false
+		if curPauseMinDiff >= 0 {
+			recPause, placed := integrations.RecordingPauseIndex(sched, e.mock)
+			fitsTier = placed && recPause == curPause && e.diffCount == curPauseMinDiff
+		} else {
+			fitsTier = e.diffCount == minDiffCount
+		}
+		if !fitsTier {
 			continue
 		}
 		fittingSet[e.mock] = true
@@ -1347,19 +1363,36 @@ func (h *HTTP) filterOutsideChangedWriteCandidatesWithPause(
 	}
 	// Keep the winning (hostTier, personRank, workloadRank, loginRank) group in
 	// wholeShape so DecideOutsideChangedCall sees the full shape cohort, while
-	// marking ONLY the caller's own fewest-difference recordings (used or
-	// unused, r.diffCount == top.diffCount) as Fits=true so a second A never
-	// steals another worker/shard's unused B recording.
+	// computing the fewest-difference Fits tier over the present pause when it
+	// has any candidates (falling back to all pauses otherwise) so a used
+	// recording from an earlier pause never hides the present pause's unused
+	// recording (Q16), while within one pause a second A never steals B (Q20).
+	curPause, sched, hasSched := integrations.CurrentPauseIndex(mockDb)
 	var wholeTier []rankedOutsideCand
-	var fitTier []rankedOutsideCand
+	curPauseMinDiff := -1
 	for _, r := range ranked {
 		if r.hostTier == top.hostTier && r.personRank == top.personRank &&
 			r.workloadRank == top.workloadRank && r.loginRank == top.loginRank &&
 			r.diffCount <= maxDiff {
 			wholeTier = append(wholeTier, r)
-			if r.diffCount == top.diffCount {
+			if hasSched {
+				if recPause, placed := integrations.RecordingPauseIndex(sched, r.mock); placed && recPause == curPause {
+					if curPauseMinDiff < 0 || r.diffCount < curPauseMinDiff {
+						curPauseMinDiff = r.diffCount
+					}
+				}
+			}
+		}
+	}
+	var fitTier []rankedOutsideCand
+	for _, r := range wholeTier {
+		if curPauseMinDiff >= 0 {
+			recPause, placed := integrations.RecordingPauseIndex(sched, r.mock)
+			if placed && recPause == curPause && r.diffCount == curPauseMinDiff {
 				fitTier = append(fitTier, r)
 			}
+		} else if r.diffCount == top.diffCount {
+			fitTier = append(fitTier, r)
 		}
 	}
 	if !n.noiseStrict && len(fitTier) > 1 && len(input.body) > 0 {
@@ -1705,7 +1738,9 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 		clean     bool
 	}
 	var elig []strictElig
+	curPause, sched, hasSched := integrations.CurrentPauseIndex(mockDb)
 	minDiffCount := -1
+	curPauseMinDiff := -1
 	for _, m := range routeCands {
 		if outsideWriteHostTier(live, m, liveHostKnown) < 0 {
 			continue
@@ -1722,6 +1757,13 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 		if minDiffCount < 0 || dCount < minDiffCount {
 			minDiffCount = dCount
 		}
+		if hasSched {
+			if recPause, placed := integrations.RecordingPauseIndex(sched, m); placed && recPause == curPause {
+				if curPauseMinDiff < 0 || dCount < curPauseMinDiff {
+					curPauseMinDiff = dCount
+				}
+			}
+		}
 		elig = append(elig, strictElig{
 			mock:      m,
 			diffs:     wDiffs,
@@ -1736,7 +1778,14 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 	var combinedDiffs []integrations.OutsideWriteDiff
 	var cleanCombinedDiffs []integrations.OutsideWriteDiff
 	for _, e := range elig {
-		if e.diffCount != minDiffCount {
+		fitsTier := false
+		if curPauseMinDiff >= 0 {
+			recPause, placed := integrations.RecordingPauseIndex(sched, e.mock)
+			fitsTier = placed && recPause == curPause && e.diffCount == curPauseMinDiff
+		} else {
+			fitsTier = e.diffCount == minDiffCount
+		}
+		if !fitsTier {
 			continue
 		}
 		shapeCands = append(shapeCands, e.mock)
@@ -2002,6 +2051,103 @@ func (h *HTTP) matchGiantOutsidePause(
 // app-made IDs (such as UUIDs), and UNCLEAR values (such as a new counter),
 // while refusing values proven Different, clock mismatches, another login or
 // tenant, or a known value recorded elsewhere in the set.
+// outsideReadPoolMemo caches per-call pool-wide lookups (sole recorded API key
+// and known entity-ID values per field) so evaluating outside reads across a
+// large cohort stays O(N) instead of O(N^2).
+type outsideReadPoolMemo struct {
+	soleAPIKeyDone bool
+	soleAPIKeyOK   bool
+	queryValOwners map[string]map[string]*models.Mock
+	bodyValOwners  map[string]map[string]*models.Mock
+}
+
+func (memo *outsideReadPoolMemo) soleAPIKey(mockDb integrations.MockMemDb, pool []*models.Mock, input *req) bool {
+	if memo == nil {
+		return soleAPIKeyRecordedAtRoute(mockDb, pool, input)
+	}
+	if !memo.soleAPIKeyDone {
+		memo.soleAPIKeyOK = soleAPIKeyRecordedAtRoute(mockDb, pool, input)
+		memo.soleAPIKeyDone = true
+	}
+	return memo.soleAPIKeyOK
+}
+
+func (memo *outsideReadPoolMemo) otherMockHasQueryValue(pool []*models.Mock, self *models.Mock, key, liveVal string) bool {
+	if memo == nil {
+		for _, cm := range pool {
+			if cm == nil || cm == self || cm.Spec.HTTPReq == nil {
+				continue
+			}
+			cq := recordedCleanQuery(cm.Spec.HTTPReq.URL, cm.Spec.HTTPReq.URLParams)
+			if vs := cq[key]; len(vs) > 0 && strings.Join(vs, ", ") == liveVal {
+				return true
+			}
+		}
+		return false
+	}
+	if memo.queryValOwners == nil {
+		memo.queryValOwners = make(map[string]map[string]*models.Mock, 2)
+	}
+	byVal, ok := memo.queryValOwners[key]
+	if !ok {
+		byVal = make(map[string]*models.Mock, len(pool))
+		for _, cm := range pool {
+			if cm == nil || cm.Spec.HTTPReq == nil {
+				continue
+			}
+			cq := recordedCleanQuery(cm.Spec.HTTPReq.URL, cm.Spec.HTTPReq.URLParams)
+			if vs := cq[key]; len(vs) > 0 {
+				v := strings.Join(vs, ", ")
+				if prev, exists := byVal[v]; !exists {
+					byVal[v] = cm
+				} else if prev != cm {
+					// nil sentinel indicates >=2 distinct mocks carry v.
+					byVal[v] = nil
+				}
+			}
+		}
+		memo.queryValOwners[key] = byVal
+	}
+	owner, exists := byVal[liveVal]
+	return exists && owner != self
+}
+
+func (memo *outsideReadPoolMemo) otherMockHasBodyValue(pool []*models.Mock, self *models.Mock, bodyPath, liveVal string) bool {
+	if memo == nil {
+		for _, cm := range pool {
+			if cm == nil || cm == self || cm.Spec.HTTPReq == nil {
+				continue
+			}
+			if cv, ok := jsonBodyFieldScalar(recordedBody(cm.Spec.HTTPReq), bodyPath); ok && cv == liveVal {
+				return true
+			}
+		}
+		return false
+	}
+	if memo.bodyValOwners == nil {
+		memo.bodyValOwners = make(map[string]map[string]*models.Mock, 2)
+	}
+	byVal, ok := memo.bodyValOwners[bodyPath]
+	if !ok {
+		byVal = make(map[string]*models.Mock, len(pool))
+		for _, cm := range pool {
+			if cm == nil || cm.Spec.HTTPReq == nil {
+				continue
+			}
+			if cv, okS := jsonBodyFieldScalar(recordedBody(cm.Spec.HTTPReq), bodyPath); okS {
+				if prev, exists := byVal[cv]; !exists {
+					byVal[cv] = cm
+				} else if prev != cm {
+					byVal[cv] = nil
+				}
+			}
+		}
+		memo.bodyValOwners[bodyPath] = byVal
+	}
+	owner, exists := byVal[liveVal]
+	return exists && owner != self
+}
+
 func (h *HTTP) outsideDiffsAllowedForReadInGap(
 	ctx context.Context,
 	mockDb integrations.MockMemDb,
@@ -2010,6 +2156,19 @@ func (h *HTTP) outsideDiffsAllowedForReadInGap(
 	m *models.Mock,
 	n strictNoise,
 	pool []*models.Mock,
+) bool {
+	return h.outsideDiffsAllowedForReadInGapWithMemo(ctx, mockDb, input, live, m, n, pool, nil)
+}
+
+func (h *HTTP) outsideDiffsAllowedForReadInGapWithMemo(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	input *req,
+	live destination,
+	m *models.Mock,
+	n strictNoise,
+	pool []*models.Mock,
+	memo *outsideReadPoolMemo,
 ) bool {
 	if input == nil || m == nil || m.Spec.HTTPReq == nil {
 		return false
@@ -2032,12 +2191,12 @@ func (h *HTTP) outsideDiffsAllowedForReadInGap(
 	}
 	for _, d := range diffs {
 		if strings.HasPrefix(d.diff.Path, "body.") && isOutsideWriteProtectedBodyKey(d.diff.Path) {
-			if !outsideReadAppMintedEntityIDAllowed(pool, input, m, d) {
+			if !outsideReadAppMintedEntityIDAllowed(pool, input, m, d, memo) {
 				return false
 			}
 		}
 		if strings.HasPrefix(d.diff.Path, "query.") && isOutsideWriteEntityQueryKey(d.diff.Path) {
-			if !outsideReadAppMintedEntityIDAllowed(pool, input, m, d) {
+			if !outsideReadAppMintedEntityIDAllowed(pool, input, m, d, memo) {
 				return false
 			}
 		}
@@ -2069,7 +2228,7 @@ func (h *HTTP) outsideDiffsAllowedForReadInGap(
 	}
 	if !ok || (!cand.allTimeDiffs && !cand.exactTZTimeDiffs) {
 		for _, d := range diffs {
-			if !outsideReadDiffValueAllowed(mockDb, pool, input, m, d, ok && !cand.anyUnclear) {
+			if !outsideReadDiffValueAllowed(mockDb, pool, input, m, d, ok && !cand.anyUnclear, memo) {
 				return false
 			}
 		}
@@ -2094,7 +2253,7 @@ func (h *HTTP) outsideDiffsAllowedForReadInGap(
 // account_id) carries a fresh app-made ID (UUID/hex/token) on both sides that
 // is NOT recorded on another mock in pool. Plain words, small numbers,
 // tenant/org/role/scope/routing keys, and known recorded IDs remain refused.
-func outsideReadAppMintedEntityIDAllowed(pool []*models.Mock, input *req, m *models.Mock, d strictField) bool {
+func outsideReadAppMintedEntityIDAllowed(pool []*models.Mock, input *req, m *models.Mock, d strictField, memo *outsideReadPoolMemo) bool {
 	p := strings.ToLower(strings.TrimSpace(d.diff.Path))
 	var leaf string
 	var isQuery, isBody bool
@@ -2141,26 +2300,20 @@ func outsideReadAppMintedEntityIDAllowed(pool []*models.Mock, input *req, m *mod
 		return false
 	}
 	// Never cross-serve a live ID that is already recorded on another mock in pool.
-	for _, cm := range pool {
-		if cm == nil || cm == m || cm.Spec.HTTPReq == nil {
-			continue
+	if isQuery {
+		key := strings.TrimPrefix(d.diff.Path, "query.")
+		if memo.otherMockHasQueryValue(pool, m, key, liveVal) {
+			return false
 		}
-		if isQuery {
-			key := strings.TrimPrefix(d.diff.Path, "query.")
-			cq := recordedCleanQuery(cm.Spec.HTTPReq.URL, cm.Spec.HTTPReq.URLParams)
-			if vs := cq[key]; len(vs) > 0 && strings.Join(vs, ", ") == liveVal {
-				return false
-			}
-		} else if isBody {
-			if cv, ok := jsonBodyFieldScalar(recordedBody(cm.Spec.HTTPReq), d.diff.Path); ok && cv == liveVal {
-				return false
-			}
+	} else if isBody {
+		if memo.otherMockHasBodyValue(pool, m, d.diff.Path, liveVal) {
+			return false
 		}
 	}
 	return true
 }
 
-func outsideReadDiffValueAllowed(mockDb integrations.MockMemDb, pool []*models.Mock, input *req, m *models.Mock, d strictField, allAppMinted bool) bool {
+func outsideReadDiffValueAllowed(mockDb integrations.MockMemDb, pool []*models.Mock, input *req, m *models.Mock, d strictField, allAppMinted bool, memo *outsideReadPoolMemo) bool {
 	p := strings.ToLower(strings.TrimSpace(d.diff.Path))
 	if strings.HasPrefix(p, "header.") {
 		return true
@@ -2169,10 +2322,13 @@ func outsideReadDiffValueAllowed(mockDb integrations.MockMemDb, pool []*models.M
 		return true
 	}
 	if strings.HasPrefix(p, "query.") {
-		if strong, ambig := isAPIKeyQueryParamName(p); strong || ambig {
-			recVal := unquoteStrictDiffVal(d.diff.Expected)
-			liveVal := unquoteStrictDiffVal(d.diff.Actual)
-			return isKnownAPIKeyQueryParamValues(p, recVal, liveVal) && soleAPIKeyRecordedAtRoute(mockDb, pool, input)
+		recVal := unquoteStrictDiffVal(d.diff.Expected)
+		liveVal := unquoteStrictDiffVal(d.diff.Actual)
+		if c := queryValueTypeClass(recVal); c != "" && c == queryValueTypeClass(liveVal) {
+			return true
+		}
+		if strong, _ := isAPIKeyQueryParamName(p); strong || p == "query.key" {
+			return isKnownAPIKeyQueryParamValues(p, recVal, liveVal) && memo.soleAPIKey(mockDb, pool, input)
 		}
 	}
 	if strings.HasPrefix(p, "path") || strings.HasPrefix(p, "url.path") {

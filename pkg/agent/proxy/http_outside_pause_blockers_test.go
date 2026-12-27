@@ -364,10 +364,12 @@ func TestHTTPOutsidePause_ChangedCallsAndFits(t *testing.T) {
 		}
 		t1 := makeOutsidePauseTestMock("t1", "/t/1", `{"t":1}`, base.Add(21*time.Second))
 
-		// Case 1: ONE startup recording GET /geocode?q=berlin&key=dev-key-111111111111 ->
-		// inside test-1 with CI key must answer 200.
-		mGeo := makeRealStoreHTTPMock("geo-boot-1", http.MethodGet, "api.pause.local", "/geocode?q=berlin&key=dev-key-111111111111", nil, "", `{"lat":52.52}`, base.Add(1*time.Second))
-		mGeo.Spec.HTTPReq.URLParams = map[string]string{"q": "berlin", "key": "dev-key-111111111111"}
+		// Case 1: ONE startup recording GET /geocode?q=berlin&key=AIza... (39 chars,
+		// INBOX 14:40 #1 bare-key proof) -> inside test-1 with CI key must answer 200.
+		devKey := "AIzaSyDevKey111111111111111111111111111"
+		ciKey := "AIzaSyCiKey2222222222222222222222222222"
+		mGeo := makeRealStoreHTTPMock("geo-boot-1", http.MethodGet, "api.pause.local", "/geocode?q=berlin&key="+devKey, nil, "", `{"lat":52.52}`, base.Add(1*time.Second))
+		mGeo.Spec.HTTPReq.URLParams = map[string]string{"q": "berlin", "key": devKey}
 		mGeo.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimeSession
 		mGeo.TestModeInfo.IsFiltered = false
 		mGeo.TestModeInfo.Lifetime = models.LifetimeSession
@@ -377,20 +379,23 @@ func TestHTTPOutsidePause_ChangedCallsAndFits(t *testing.T) {
 		parser := httpint.New(zap.NewNop())
 		mm1.ServeExactPool(models.PoolKeyNone, pool1)
 		mm1.ServeExactTest("test-1", []*models.Mock{t1})
-		if st, b := sendRealStoreHTTP(t, parser, mm1, http.MethodGet, "api.pause.local", "/geocode?q=berlin&key=ci-key-222222222222", nil, ""); st != http.StatusOK || !strings.Contains(b, "52.52") {
+		if st, b := sendRealStoreHTTP(t, parser, mm1, http.MethodGet, "api.pause.local", "/geocode?q=berlin&key="+ciKey, nil, ""); st != http.StatusOK || !strings.Contains(b, "52.52") {
 			t.Fatalf("inside test-1 single-login API key query got (%d, %q), want 200", st, b)
 		}
 
 		// Case 2 (negative control): TWO different users' keys recorded at startup ->
 		// inside test-1 another user's key stays refused (502).
-		mGeoA := makeRealStoreHTTPMock("geo-user-a", http.MethodGet, "api.pause.local", "/geocode?q=berlin&key=userA-key-1111111111", nil, "", `{"lat":52.52,"u":"A"}`, base.Add(1*time.Second))
-		mGeoA.Spec.HTTPReq.URLParams = map[string]string{"q": "berlin", "key": "userA-key-1111111111"}
+		keyA := "userAKey11111111111111111111"
+		keyB := "userBKey22222222222222222222"
+		keyC := "userCKey33333333333333333333"
+		mGeoA := makeRealStoreHTTPMock("geo-user-a", http.MethodGet, "api.pause.local", "/geocode?q=berlin&key="+keyA, nil, "", `{"lat":52.52,"u":"A"}`, base.Add(1*time.Second))
+		mGeoA.Spec.HTTPReq.URLParams = map[string]string{"q": "berlin", "key": keyA}
 		mGeoA.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimeSession
 		mGeoA.TestModeInfo.IsFiltered = false
 		mGeoA.TestModeInfo.Lifetime = models.LifetimeSession
 		mGeoA.TestModeInfo.Consume = models.ConsumeReuse
-		mGeoB := makeRealStoreHTTPMock("geo-user-b", http.MethodGet, "api.pause.local", "/geocode?q=berlin&key=userB-key-2222222222", nil, "", `{"lat":52.52,"u":"B"}`, base.Add(2*time.Second))
-		mGeoB.Spec.HTTPReq.URLParams = map[string]string{"q": "berlin", "key": "userB-key-2222222222"}
+		mGeoB := makeRealStoreHTTPMock("geo-user-b", http.MethodGet, "api.pause.local", "/geocode?q=berlin&key="+keyB, nil, "", `{"lat":52.52,"u":"B"}`, base.Add(2*time.Second))
+		mGeoB.Spec.HTTPReq.URLParams = map[string]string{"q": "berlin", "key": keyB}
 		mGeoB.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimeSession
 		mGeoB.TestModeInfo.IsFiltered = false
 		mGeoB.TestModeInfo.Lifetime = models.LifetimeSession
@@ -399,7 +404,7 @@ func TestHTTPOutsidePause_ChangedCallsAndFits(t *testing.T) {
 		mm2, pool2 := setupOutsidePauseStore(t, windows, []*models.Mock{t1}, []*models.Mock{mGeoA, mGeoB})
 		mm2.ServeExactPool(models.PoolKeyNone, pool2)
 		mm2.ServeExactTest("test-1", []*models.Mock{t1})
-		if st, b := sendRealStoreHTTP(t, parser, mm2, http.MethodGet, "api.pause.local", "/geocode?q=berlin&key=userC-key-3333333333", nil, ""); st != http.StatusBadGateway {
+		if st, b := sendRealStoreHTTP(t, parser, mm2, http.MethodGet, "api.pause.local", "/geocode?q=berlin&key="+keyC, nil, ""); st != http.StatusBadGateway {
 			t.Fatalf("inside test-1 two-user API key query must refuse 502, got (%d, %q)", st, b)
 		}
 	})
@@ -659,7 +664,8 @@ func TestHTTPOutsidePause_ChangedCallsAndFits(t *testing.T) {
 		t1 := makeOutsidePauseTestMock("t1", "/t/1", `{"t":1}`, base.Add(11*time.Second))
 		t2 := makeOutsidePauseTestMock("t2", "/t/2", `{"t":2}`, base.Add(41*time.Second))
 
-		// Jira Server: GET /rest/api/2/user?key=alice (plain word, NOT an API key).
+		// Jira Server: GET /rest/api/2/user?key=alice and ?key=JIRAUSER10100,
+		// and object key ?key=invoices/alice.pdf (NONE are API keys).
 		mAlice := makeRealStoreHTTPMock("jira-alice", http.MethodGet, "jira.local", "/rest/api/2/user?key=alice", nil, "", `{"user":"alice"}`, base.Add(2*time.Second))
 		mAlice.Spec.HTTPReq.URLParams = map[string]string{"key": "alice"}
 		mAlice.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimeSession
@@ -667,37 +673,76 @@ func TestHTTPOutsidePause_ChangedCallsAndFits(t *testing.T) {
 		mAlice.TestModeInfo.Lifetime = models.LifetimeSession
 		mAlice.TestModeInfo.Consume = models.ConsumeReuse
 
-		// Two distinct API keys recorded at /multi-key: between tests a third key must refuse.
-		mKeyA := makeRealStoreHTTPMock("multi-key-a", http.MethodGet, "jira.local", "/multi-key?key=sk_live_aaaa1111bbbb2222", nil, "", `{"k":"a"}`, base.Add(3*time.Second))
-		mKeyA.Spec.HTTPReq.URLParams = map[string]string{"key": "sk_live_aaaa1111bbbb2222"}
-		mKeyA.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimeSession
-		mKeyA.TestModeInfo.IsFiltered = false
-		mKeyA.TestModeInfo.Lifetime = models.LifetimeSession
-		mKeyA.TestModeInfo.Consume = models.ConsumeReuse
-		mKeyB := makeRealStoreHTTPMock("multi-key-b", http.MethodGet, "jira.local", "/multi-key?key=sk_live_cccc3333dddd4444", nil, "", `{"k":"b"}`, base.Add(4*time.Second))
-		mKeyB.Spec.HTTPReq.URLParams = map[string]string{"key": "sk_live_cccc3333dddd4444"}
-		mKeyB.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimeSession
-		mKeyB.TestModeInfo.IsFiltered = false
-		mKeyB.TestModeInfo.Lifetime = models.LifetimeSession
-		mKeyB.TestModeInfo.Consume = models.ConsumeReuse
+		mJiraKey := makeRealStoreHTTPMock("jira-key-10100", http.MethodGet, "jira.local", "/rest/api/2/user-key?key=JIRAUSER10100", nil, "", `{"user":"10100"}`, base.Add(2500*time.Millisecond))
+		mJiraKey.Spec.HTTPReq.URLParams = map[string]string{"key": "JIRAUSER10100"}
+		mJiraKey.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimeSession
+		mJiraKey.TestModeInfo.IsFiltered = false
+		mJiraKey.TestModeInfo.Lifetime = models.LifetimeSession
+		mJiraKey.TestModeInfo.Consume = models.ConsumeReuse
 
-		mm, poolNames := setupOutsidePauseStore(t, windows, []*models.Mock{t1, t2}, []*models.Mock{mAlice, mKeyA, mKeyB})
+		mFileKey := makeRealStoreHTTPMock("file-key-alice", http.MethodGet, "jira.local", "/files?key=invoices/alice.pdf", nil, "", `{"file":"alice"}`, base.Add(2800*time.Millisecond))
+		mFileKey.Spec.HTTPReq.URLParams = map[string]string{"key": "invoices/alice.pdf"}
+		mFileKey.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimeSession
+		mFileKey.TestModeInfo.IsFiltered = false
+		mFileKey.TestModeInfo.Lifetime = models.LifetimeSession
+		mFileKey.TestModeInfo.Consume = models.ConsumeReuse
+
+		// Rotating UUID in ?key= (2 recorded & used at startup -> 3rd UUID in gap MUST answer 200).
+		uKey1 := uuidFor(61, 1)
+		uKey2 := uuidFor(61, 2)
+		uKey3 := uuidFor(61, 3)
+		mStat1 := makeRealStoreHTTPMock("status-uuid-1", http.MethodGet, "jira.local", "/files/status?key="+uKey1, nil, "", `{"status":"ready-1"}`, base.Add(3*time.Second))
+		mStat1.Spec.HTTPReq.URLParams = map[string]string{"key": uKey1}
+		mStat1.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimeSession
+		mStat1.TestModeInfo.IsFiltered = false
+		mStat1.TestModeInfo.Lifetime = models.LifetimeSession
+		mStat1.TestModeInfo.Consume = models.ConsumeReuse
+		mStat2 := makeRealStoreHTTPMock("status-uuid-2", http.MethodGet, "jira.local", "/files/status?key="+uKey2, nil, "", `{"status":"ready-2"}`, base.Add(4*time.Second))
+		mStat2.Spec.HTTPReq.URLParams = map[string]string{"key": uKey2}
+		mStat2.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimeSession
+		mStat2.TestModeInfo.IsFiltered = false
+		mStat2.TestModeInfo.Lifetime = models.LifetimeSession
+		mStat2.TestModeInfo.Consume = models.ConsumeReuse
+
+		mm, poolNames := setupOutsidePauseStore(t, windows, []*models.Mock{t1, t2}, []*models.Mock{mAlice, mJiraKey, mFileKey, mStat1, mStat2})
 		parser := httpint.New(zap.NewNop())
 
-		// Inside test-1: ?key=bob must NOT get Alice's profile.
+		// Use both startup UUID keys first.
 		mm.ServeExactPool(models.PoolKeyNone, poolNames)
+		if st, _ := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "jira.local", "/files/status?key="+uKey1, nil, ""); st != http.StatusOK {
+			t.Fatalf("startup /files/status uuid1 got %d, want 200", st)
+		}
+		if st, _ := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "jira.local", "/files/status?key="+uKey2, nil, ""); st != http.StatusOK {
+			t.Fatalf("startup /files/status uuid2 got %d, want 200", st)
+		}
+
+		// Inside test-1: ?key=bob, JIRAUSER10200, invoices/bruno.pdf must all refuse 502.
 		mm.ServeExactTest("test-1", []*models.Mock{t1})
 		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "jira.local", "/rest/api/2/user?key=bob", nil, ""); st != http.StatusBadGateway {
 			t.Fatalf("inside test-1 ?key=bob must refuse 502, got (%d, %q)", st, b)
 		}
+		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "jira.local", "/rest/api/2/user-key?key=JIRAUSER10200", nil, ""); st != http.StatusBadGateway {
+			t.Fatalf("inside test-1 ?key=JIRAUSER10200 must refuse 502, got (%d, %q)", st, b)
+		}
+		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "jira.local", "/files?key=invoices/bruno.pdf", nil, ""); st != http.StatusBadGateway {
+			t.Fatalf("inside test-1 ?key=invoices/bruno.pdf must refuse 502, got (%d, %q)", st, b)
+		}
 
-		// Between tests (gap): ?key=bob AND third key on /multi-key must both refuse.
+		// Between tests (gap): non-credential ?key= values stay refused (502),
+		// while a fresh UUID in ?key= (same type class) answers 200 even after both
+		// recorded UUIDs were used at startup.
 		mm.ServeExactPoolWithTrailing("p1", poolNames, nil, nil)
 		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "jira.local", "/rest/api/2/user?key=bob", nil, ""); st != http.StatusBadGateway {
 			t.Fatalf("gap ?key=bob must refuse 502, got (%d, %q)", st, b)
 		}
-		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "jira.local", "/multi-key?key=sk_live_eeee5555ffff6666", nil, ""); st != http.StatusBadGateway {
-			t.Fatalf("gap /multi-key third API key must refuse 502, got (%d, %q)", st, b)
+		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "jira.local", "/rest/api/2/user-key?key=JIRAUSER10200", nil, ""); st != http.StatusBadGateway {
+			t.Fatalf("gap ?key=JIRAUSER10200 must refuse 502, got (%d, %q)", st, b)
+		}
+		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "jira.local", "/files?key=invoices/bruno.pdf", nil, ""); st != http.StatusBadGateway {
+			t.Fatalf("gap ?key=invoices/bruno.pdf must refuse 502, got (%d, %q)", st, b)
+		}
+		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "jira.local", "/files/status?key="+uKey3, nil, ""); st != http.StatusOK {
+			t.Fatalf("gap /files/status fresh UUID ?key= must answer 200 after 2 used UUIDs, got (%d, %q)", st, b)
 		}
 	})
 
@@ -796,6 +841,49 @@ func TestHTTPOutsidePause_ChangedCallsAndFits(t *testing.T) {
 		t.Logf("EQUAL_ANSWER_2000_COST dur=%v", dur)
 		if dur > 5*time.Second {
 			t.Fatalf("2000 equal-answer heartbeat took %v (quadratic regression?)", dur)
+		}
+	})
+
+	t.Run("cross_pause_used_earlier_does_not_hide_present_pause_unused", func(t *testing.T) {
+		now := time.Now().UTC().Truncate(time.Second)
+		base := now.Add(-2 * time.Hour)
+		windows := []models.TestWindow{
+			{TestCase: "test-1", Start: base.Add(10 * time.Second), End: base.Add(15 * time.Second)},
+			{TestCase: "test-2", Start: base.Add(30 * time.Second), End: base.Add(35 * time.Second)},
+			{TestCase: "test-3", Start: base.Add(50 * time.Second), End: base.Add(55 * time.Second)},
+		}
+		t1 := makeOutsidePauseTestMock("t1", "/t/1", `{"t":1}`, base.Add(11*time.Second))
+		t2 := makeOutsidePauseTestMock("t2", "/t/2", `{"t":2}`, base.Add(31*time.Second))
+		t3 := makeOutsidePauseTestMock("t3", "/t/3", `{"t":3}`, base.Add(51*time.Second))
+
+		// Pause 1 recorded count=3 -> b1; Pause 2 recorded count=5 -> b2.
+		mB1 := makeOutsidePauseHTTPMock("batch-p1", "/v1/batches",
+			fmt.Sprintf(`{"count":3,"flushed_at":%q}`, base.Add(20*time.Second).Format(time.RFC3339Nano)),
+			`{"batch":"b1"}`, base.Add(20*time.Second))
+		mB2 := makeOutsidePauseHTTPMock("batch-p2", "/v1/batches",
+			fmt.Sprintf(`{"count":5,"flushed_at":%q}`, base.Add(40*time.Second).Format(time.RFC3339Nano)),
+			`{"batch":"b2"}`, base.Add(40*time.Second))
+
+		mm, poolNames := setupOutsidePauseStore(t, windows, []*models.Mock{t1, t2, t3}, []*models.Mock{mB1, mB2})
+		parser := httpint.New(zap.NewNop())
+
+		mm.ServeExactPool(models.PoolKeyNone, poolNames)
+		mm.ServeExactTest("test-1", []*models.Mock{t1})
+		mm.ServeExactPoolWithTrailing("p1", poolNames, nil, nil)
+		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v1/batches",
+			map[string]string{"Content-Type": "application/json"},
+			fmt.Sprintf(`{"count":3,"flushed_at":%q}`, now.Format(time.RFC3339Nano))); st != http.StatusOK || b != `{"batch":"b1"}` {
+			t.Fatalf("pause 1 batch got (%d, %q), want (200, b1)", st, b)
+		}
+
+		// Pause 2 sends count=3 again: used Pause 1 recording (diffCount=1) must
+		// NOT hide Pause 2's unused recording (diffCount=2); Pause 2 MUST answer b2.
+		mm.ServeExactTest("test-2", []*models.Mock{t2})
+		mm.ServeExactPoolWithTrailing("p2", poolNames, nil, nil)
+		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v1/batches",
+			map[string]string{"Content-Type": "application/json"},
+			fmt.Sprintf(`{"count":3,"flushed_at":%q}`, now.Add(time.Second).Format(time.RFC3339Nano))); st != http.StatusOK || b != `{"batch":"b2"}` {
+			t.Fatalf("pause 2 batch must serve b2 (not hidden by used pause 1), got (%d, %q)", st, b)
 		}
 	})
 }

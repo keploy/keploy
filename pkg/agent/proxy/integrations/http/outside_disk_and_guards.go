@@ -130,14 +130,14 @@ func hasOutsideGuardPhaseInfo(mockDb integrations.MockMemDb) bool {
 
 // allowHTTPChangedDiffInPhase delegates changed-value dynamic matches (both
 // app-minted and unclear) through the shared outside-recording guard:
-//   - For reads and data-bearing writes against outside recordings in a gap or
-//     inside an open test, only moved clock timestamps, noise-marked fields, or
-//     non-entity ephemeral headers/nonces stay allowed (never changed UUIDs,
-//     ObjectIds, tokens, or plain identifiers).
-//   - Data-free HTTP writes keep app-minted values, while unclear diffs on any
-//     outside recording inside an open test (including status-only HTTP writes)
-//     are refused unless excused by a noise mark, moved clock, rotated
-//     credential secret, or identical worker message template.
+//   - Inside an open test against an outside recording, only moved clock
+//     timestamps, noise-marked fields, non-entity ephemeral headers/nonces,
+//     data-free writes, rotated credential secrets, single-login query API keys,
+//     or identical worker message templates stay allowed.
+//   - Outside a test (startup or between-test gaps), read-only calls allow
+//     moved clocks, app-made IDs/pod names, and single-key API credentials via
+//     outsideReadDiffValueAllowed while data-bearing writes defer to
+//     DecideOutsideChangedCall.
 func allowHTTPChangedDiffInPhase(
 	mockDb integrations.MockMemDb,
 	input *req,
@@ -212,7 +212,7 @@ func allowHTTPChangedDiffInPhase(
 	if isReadOnlyHTTPInput(input) && (integrations.OutsideTestView(mockDb) || isTrackerAheadStore(mockDb)) {
 		allReadOK := len(diffs) > 0
 		for _, d := range diffs {
-			if !outsideReadDiffValueAllowed(mockDb, nil, input, m, d, !cand.anyUnclear) {
+			if !outsideReadDiffValueAllowed(mockDb, nil, input, m, d, !cand.anyUnclear, nil) {
 				allReadOK = false
 				break
 			}
@@ -611,6 +611,44 @@ func looksLikeAPIKeyCredentialValue(v string) bool {
 	return len(v) >= 16 && hasUpper && hasLower
 }
 
+// looksLikeBareKeyAPIKey implements the INBOX 14:40 #1 ruling for a query
+// parameter named bare "key": ordinary values (such as "alice",
+// "JIRAUSER10100", or "invoices/alice.pdf") are NOT API keys; bare "key"
+// counts as an API key ONLY when the value proves it:
+//   - "AIza" followed by 35 characters (39 chars total), or
+//   - at least 24 characters containing both ASCII letters and digits with no
+//     '/', '.', or spaces.
+func looksLikeBareKeyAPIKey(v string) bool {
+	v = strings.TrimSpace(v)
+	if len(v) == 39 && strings.HasPrefix(v, "AIza") {
+		for i := 0; i < len(v); i++ {
+			c := v[i]
+			if c == '/' || c == '.' || c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+				return false
+			}
+		}
+		return true
+	}
+	if len(v) < 24 {
+		return false
+	}
+	hasLetter := false
+	hasDigit := false
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if c == '/' || c == '.' || c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			return false
+		}
+		switch {
+		case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'):
+			hasLetter = true
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		}
+	}
+	return hasLetter && hasDigit
+}
+
 func isKnownAPIKeyQueryParamValues(fieldPath, recVal, liveVal string) bool {
 	strong, ambig := isAPIKeyQueryParamName(fieldPath)
 	if !strong && !ambig {
@@ -621,8 +659,15 @@ func isKnownAPIKeyQueryParamValues(fieldPath, recVal, liveVal string) bool {
 	if recVal == "" || liveVal == "" {
 		return false
 	}
+	low := strings.ToLower(strings.TrimSpace(fieldPath))
+	if low == "query.key" {
+		return looksLikeBareKeyAPIKey(recVal) && looksLikeBareKeyAPIKey(liveVal)
+	}
 	if c := queryValueTypeClass(recVal); c != "" && c == queryValueTypeClass(liveVal) {
 		return true
+	}
+	if !strong {
+		return false
 	}
 	return looksLikeAPIKeyCredentialValue(recVal) && looksLikeAPIKeyCredentialValue(liveVal)
 }
@@ -1337,13 +1382,32 @@ func (h *HTTP) allowOutsideChangedValueForMockWithPool(
 	enforceSingleValueRule bool,
 	pool []*models.Mock,
 ) bool {
+	return h.allowOutsideChangedValueForMockWithPoolAndDataFree(
+		ctx, mockDb, input, live, m, n, servedTracker, enforceSingleValueRule,
+		pool, isHTTPShapeDataFreeFromAnswers(input, pool), nil,
+	)
+}
+
+func (h *HTTP) allowOutsideChangedValueForMockWithPoolAndDataFree(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	input *req,
+	live destination,
+	m *models.Mock,
+	n strictNoise,
+	servedTracker *servedInReplayTracker,
+	enforceSingleValueRule bool,
+	pool []*models.Mock,
+	shapeDataFree bool,
+	readMemo *outsideReadPoolMemo,
+) bool {
 	if !hasOutsideGuardPhaseInfo(mockDb) {
 		return true
 	}
-	dataFree := isHTTPDataFreeWrite(input, m) || isHTTPShapeDataFreeFromAnswers(input, pool)
+	dataFree := isHTTPDataFreeWrite(input, m) || shapeDataFree
 	inGap := isOutsideCallInGap(mockDb)
 	if isReadOnlyHTTPInput(input) || isReadOnlyHTTPMock(m) {
-		if h.outsideDiffsAllowedForReadInGap(ctx, mockDb, input, live, m, n, pool) {
+		if h.outsideDiffsAllowedForReadInGapWithMemo(ctx, mockDb, input, live, m, n, pool, readMemo) {
 			return true
 		}
 	}

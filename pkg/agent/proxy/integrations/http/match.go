@@ -7381,17 +7381,6 @@ func (h *HTTP) queryParamsMatchWithNoiseOpts(ctx context.Context, mockParams map
 					}
 				}
 			}
-			if strong, ambig := isAPIKeyQueryParamName("query." + key); autoDynamic && (strong || ambig) {
-				if isKnownAPIKeyQueryParamValues("query."+key, rv[i], av[i]) && (allowSoleAPIKey == nil || allowSoleAPIKey()) {
-					if c := queryValueTypeClass(rv[i]); c != "" && c == queryValueTypeClass(av[i]) {
-						if ce := h.Logger.Check(zap.DebugLevel, "http query: value treated as auto-detected dynamic"); ce != nil {
-							ce.Write(zap.String("param", models.KeyShape(key)), zap.String("type class", c))
-						}
-					}
-					continue
-				}
-				return false
-			}
 			if c := queryValueTypeClass(rv[i]); autoDynamic && c != "" && c == queryValueTypeClass(av[i]) {
 				// The param's name and the class only: its values are
 				// the application's content (a rotating token, most often).
@@ -7399,6 +7388,11 @@ func (h *HTTP) queryParamsMatchWithNoiseOpts(ctx context.Context, mockParams map
 					ce.Write(zap.String("param", models.KeyShape(key)), zap.String("type class", c))
 				}
 				continue
+			}
+			if strong, _ := isAPIKeyQueryParamName("query." + key); autoDynamic && (strong || strings.EqualFold(key, "key")) {
+				if isKnownAPIKeyQueryParamValues("query."+key, rv[i], av[i]) && (allowSoleAPIKey == nil || allowSoleAPIKey()) {
+					continue
+				}
 			}
 			return false
 		}
