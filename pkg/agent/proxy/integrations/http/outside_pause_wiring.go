@@ -2224,7 +2224,10 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 
 // matchGiantOutsidePause evaluates an outside-of-test changed HTTP write over
 // an off-heap giant cohort (>4,096 recordings) in O(1) memory using
-// integrations.NewOutsidePauseCollector / DecideOutsideChangedCallStream.
+// integrations.NewOutsidePauseCollector / DecideOutsideChangedCallStream,
+// matching the resident memory path's exact refusal/fallback semantics and
+// atomically reserving+claiming via claimOne so concurrent callers never
+// receive the same recording.
 func (h *HTTP) matchGiantOutsidePause(
 	ctx context.Context,
 	input *req,
@@ -2234,12 +2237,14 @@ func (h *HTTP) matchGiantOutsidePause(
 	streamKeys []string,
 	filterChunk func([]*models.Mock) []*models.Mock,
 	headerNoise map[string][]string,
+	userBodyNoise map[string][]string,
 	urlNoise []string,
 	n strictNoise,
 	dynID bool,
-) (integrations.OutsidePauseAction, *models.Mock, error) {
+	claimOne func(*models.Mock) (*models.Mock, bool, error),
+) (integrations.OutsidePauseAction, *models.Mock, bool, error) {
 	if !hasOutsideGuardPhaseInfo(mockDb) || !isNarrowOutsideHTTPWrite(input) {
-		return integrations.OutsidePauseAsToday, nil, nil
+		return integrations.OutsidePauseAsToday, nil, false, nil
 	}
 	windows, _ := mockDb.(integrations.TestWindows)
 	pools, _ := mockDb.(integrations.PoolMembership)
@@ -2248,6 +2253,7 @@ func (h *HTTP) matchGiantOutsidePause(
 	oneLoginTr := h.oneLoginCITrackerFor(mockDb)
 	claims := outsidePauseClaimsFor(mockDb)
 	inGap := isOutsideCallInGap(mockDb)
+	curPause, sched, hasSched := integrations.CurrentPauseIndex(mockDb)
 	now := integrations.AppClockNow(mockDb, time.Now())
 	var fullOpts dynamicval.Options
 	var fullOptsReady bool
@@ -2256,14 +2262,55 @@ func (h *HTTP) matchGiantOutsidePause(
 	livePerson := models.RequestPersonIdentity(liveH, string(input.body))
 	unmaskedN := unmaskedStrictNoise(n)
 
-	for attempt := 0; attempt < 4; attempt++ {
+	const (
+		maxUnusedBuffer = 256
+		maxRuleASample  = 64
+	)
+
+	tryClaimFromList := func(first *models.Mock, list []*models.Mock) (*models.Mock, bool, error) {
+		if first != nil {
+			sv, ok, err := claimOne(first)
+			if err != nil || ok {
+				return sv, ok, err
+			}
+		}
+		for _, cand := range list {
+			if cand == nil || cand == first {
+				continue
+			}
+			if httpIsOutsideWriteMockUsed(mockDb, servedTracker, oneLoginTr, claims, cand) {
+				continue
+			}
+			sv, ok, err := claimOne(cand)
+			if err != nil || ok {
+				return sv, ok, err
+			}
+		}
+		return nil, false, nil
+	}
+
+	for attempt := 0; attempt < 16; attempt++ {
 		type giantPauseCand struct {
 			mk   *models.Mock
 			fits bool
 		}
 		var (
-			col       *integrations.OutsidePauseCollector[giantPauseCand]
-			streamErr error
+			col              *integrations.OutsidePauseCollector[giantPauseCand]
+			combinedDiffs    []integrations.OutsideWriteDiff
+			sawAnyOutside    bool
+			sawExactEqual    bool
+			shapeAllDataFree = true
+			shapeRefAns      []byte
+			shapeRefAnsSet   bool
+			preColSample     []*models.Mock
+			allPureReceipt   = true
+			refReceiptResp   *models.HTTPResp
+			receiptCand      *models.Mock
+			unusedCurPause   []*models.Mock
+			unusedEligible   []*models.Mock
+			lastFitMock      *models.Mock
+			ruleASample      []*models.Mock
+			streamErr        error
 		)
 		if sErr := mergeHTTPGiantChunks(mockDb, perTestMocks, streamKeys, 2048, func(raw []*models.Mock) bool {
 			ch := filterChunk(raw)
@@ -2279,6 +2326,9 @@ func (h *HTTP) matchGiantOutsidePause(
 				return true
 			}
 			chunkDataFree := isHTTPShapeDataFreeFromAnswers(input, sm)
+			if !chunkDataFree {
+				shapeAllDataFree = false
+			}
 			chunkReadMemo := newOutsideReadPoolMemo(ctx)
 			chunkCands := make([]giantPauseCand, 0, len(sm))
 			for _, m := range sm {
@@ -2307,6 +2357,31 @@ func (h *HTTP) matchGiantOutsidePause(
 						continue
 					}
 				}
+				sawAnyOutside = true
+				if shapeAllDataFree {
+					ansBytes := httpOutsidePauseAnswerBytes(m)
+					if !isHTTPDataFreeWrite(input, m) {
+						if !shapeRefAnsSet {
+							shapeRefAns = ansBytes
+							shapeRefAnsSet = true
+						} else if !bytes.Equal(shapeRefAns, ansBytes) {
+							shapeAllDataFree = false
+						}
+					}
+				}
+				if allPureReceipt {
+					resp := httpRespOf(m)
+					if m.HasSpilledResponse() || !isHTTPPureReceiptResponse(resp) {
+						allPureReceipt = false
+						receiptCand = nil
+					} else if refReceiptResp == nil {
+						refReceiptResp = resp
+						receiptCand = m
+					} else if !httpOutsideResponsesEqualIgnoringReceiptHeaders(refReceiptResp, resp) {
+						allPureReceipt = false
+						receiptCand = nil
+					}
+				}
 				wDiffs, _, ok := h.httpOutsideWriteDiffsForMock(ctx, mockDb, input, live, m, n, sm, inGap, chunkDataFree, now, &fullOpts, &fullOptsReady, chunkReadMemo)
 				fits := ok
 				if fits && len(wDiffs) == 0 {
@@ -2314,6 +2389,7 @@ func (h *HTTP) matchGiantOutsidePause(
 					// X-Request-Id on a data-carrying POST), classify as changed
 					// so DecideOutsideChangedCall still enforces pause/no-reuse.
 					if len(strictDiff(ctx, input, live, m, unmaskedN)) == 0 {
+						sawExactEqual = true
 						continue
 					}
 					wDiffs = []integrations.OutsideWriteDiff{{
@@ -2321,23 +2397,62 @@ func (h *HTTP) matchGiantOutsidePause(
 						Kind:    dynamicval.KindTimestamp,
 					}}
 				}
-				if fits && col == nil {
-					gReq := integrations.OutsideChangedCallRequest[giantPauseCand]{
-						ShapeKey:    httpOutsideWriteShapeKey(input, live, dynID),
-						Diffs:       wDiffs,
-						MockOf:      func(x giantPauseCand) *models.Mock { return x.mk },
-						AnswerBytes: func(x giantPauseCand) []byte { return httpOutsidePauseAnswerBytes(x.mk) },
-						Fits: func(x giantPauseCand) bool {
-							return x.fits
-						},
-						IsUsed: func(x giantPauseCand) bool {
-							return httpIsOutsideWriteMockUsed(mockDb, servedTracker, oneLoginTr, claims, x.mk)
-						},
+				if fits {
+					combinedDiffs = mergeHTTPOutsideWriteDiffs(combinedDiffs, wDiffs)
+					recPause, placed := 0, false
+					if hasSched {
+						recPause, placed = integrations.RecordingPauseIndex(sched, m)
 					}
-					if !integrations.OutsideTestView(mockDb) && !isTrackerAheadStore(mockDb) {
-						col = integrations.NewInOpenTestOutsidePauseCollector(mockDb, gReq)
-					} else {
-						col = integrations.NewOutsidePauseCollector(mockDb, gReq)
+					eligiblePause := !hasSched || !placed || recPause <= curPause
+					inCurPause := !hasSched || (placed && recPause == curPause)
+					if eligiblePause {
+						lastFitMock = m
+					}
+					if !httpIsOutsideWriteMockUsed(mockDb, servedTracker, oneLoginTr, claims, m) {
+						if inCurPause && len(unusedCurPause) < maxUnusedBuffer {
+							unusedCurPause = append(unusedCurPause, m)
+						}
+						if eligiblePause && len(unusedEligible) < maxUnusedBuffer {
+							unusedEligible = append(unusedEligible, m)
+						}
+					}
+					if col == nil {
+						gReq := integrations.OutsideChangedCallRequest[giantPauseCand]{
+							ShapeKey:    httpOutsideWriteShapeKey(input, live, dynID),
+							Diffs:       wDiffs,
+							MockOf:      func(x giantPauseCand) *models.Mock { return x.mk },
+							AnswerBytes: func(x giantPauseCand) []byte { return httpOutsidePauseAnswerBytes(x.mk) },
+							Fits: func(x giantPauseCand) bool {
+								return x.fits
+							},
+							IsUsed: func(x giantPauseCand) bool {
+								return httpIsOutsideWriteMockUsed(mockDb, servedTracker, oneLoginTr, claims, x.mk)
+							},
+						}
+						if !integrations.OutsideTestView(mockDb) && !isTrackerAheadStore(mockDb) {
+							col = integrations.NewInOpenTestOutsidePauseCollector(mockDb, gReq)
+						} else {
+							col = integrations.NewOutsidePauseCollector(mockDb, gReq)
+						}
+						for _, prev := range preColSample {
+							col.Add(giantPauseCand{mk: prev, fits: false})
+						}
+						preColSample = nil
+					}
+				} else {
+					if col == nil && len(preColSample) < 2 {
+						if len(preColSample) == 0 || !bytes.Equal(httpOutsidePauseAnswerBytes(preColSample[0]), httpOutsidePauseAnswerBytes(m)) {
+							preColSample = append(preColSample, m)
+						}
+					}
+					if col == nil && len(ruleASample) < maxRuleASample {
+						if !hasDatedTextDiffMismatch(ctx, mockDb, input, live, m, n) {
+							enforceSingle := !mockMatchesExactPathAndQuery(input, m)
+							if (shapeAllDataFree || !httpIsOutsideWriteMockUsed(mockDb, servedTracker, oneLoginTr, claims, m)) &&
+								h.allowOutsideChangedValueForMockWithPoolAndDataFree(ctx, mockDb, input, live, m, n, servedTracker, enforceSingle, sm, chunkDataFree, chunkReadMemo) {
+								ruleASample = append(ruleASample, m)
+							}
+						}
 					}
 				}
 				chunkCands = append(chunkCands, giantPauseCand{mk: m, fits: fits})
@@ -2349,29 +2464,140 @@ func (h *HTTP) matchGiantOutsidePause(
 			}
 			return true
 		}); sErr != nil {
-			return integrations.OutsidePauseAsToday, nil, sErr
+			return integrations.OutsidePauseAsToday, nil, false, sErr
 		}
 		if streamErr != nil {
-			return integrations.OutsidePauseAsToday, nil, streamErr
+			return integrations.OutsidePauseAsToday, nil, false, streamErr
 		}
+
+		tryMemoryFallbacks := func() (integrations.OutsidePauseAction, *models.Mock, bool, bool, error) {
+			if allPureReceipt && receiptCand != nil {
+				if r := h.selectOutsideChangedWriteReceiptFallback(ctx, input, live, mockDb, n, []*models.Mock{receiptCand}); r != nil {
+					return integrations.OutsidePauseServe, h.renderOutsidePickedMock(input, r), false, false, nil
+				}
+			}
+			if len(ruleASample) > 0 {
+				if picked := h.selectOutsideRuleASecondLook(ctx, input, live, mockDb, n, ruleASample, userBodyNoise); picked != nil {
+					nonConsuming := !inGap && len(ruleASample) > 1 && requestHasClockDateOrTime(input) && !isHTTPDataFreeWrite(input, picked)
+					if nonConsuming || isHTTPDataFreeWrite(input, picked) {
+						return integrations.OutsidePauseServe, picked, nonConsuming, false, nil
+					}
+					sv, ok, err := tryClaimFromList(picked, ruleASample)
+					if err != nil {
+						return integrations.OutsidePauseAsToday, nil, false, false, err
+					}
+					if ok {
+						return integrations.OutsidePauseServe, h.renderOutsidePickedMock(input, sv), false, false, nil
+					}
+					if len(ruleASample) >= maxRuleASample {
+						return integrations.OutsidePauseAsToday, nil, false, true, nil
+					}
+				}
+			}
+			return integrations.OutsidePauseRefuse, nil, false, false, nil
+		}
+
 		if col == nil {
-			return integrations.OutsidePauseAsToday, nil, nil
+			if !sawAnyOutside || sawExactEqual {
+				return integrations.OutsidePauseAsToday, nil, false, nil
+			}
+			act, sv, nc, retryAttempt, err := tryMemoryFallbacks()
+			if err != nil {
+				return act, sv, nc, err
+			}
+			if retryAttempt {
+				continue
+			}
+			return act, sv, nc, nil
 		}
+
 		dec := col.Decide()
 		switch dec.Action {
 		case integrations.OutsidePauseServe:
-			if !claims.tryReserve(dec.Mock.Name) {
+			sv, ok, err := tryClaimFromList(dec.Mock, unusedCurPause)
+			if err != nil {
+				return integrations.OutsidePauseAsToday, nil, false, err
+			}
+			if ok {
+				return integrations.OutsidePauseServe, sv, false, nil
+			}
+			continue
+
+		case integrations.OutsidePauseRefuse:
+			if !inGap && dec.Reason == integrations.OutsidePauseRefuseAllUsed && !outsideWriteDiffsHaveAppMinted(combinedDiffs) {
+				act, sv, nc, retryAttempt, err := tryMemoryFallbacks()
+				if err != nil {
+					return act, sv, nc, err
+				}
+				if retryAttempt {
+					continue
+				}
+				return act, sv, nc, nil
+			}
+			httpOutsidePauseLogRefusal(h.Logger, input, dec)
+			return integrations.OutsidePauseRefuse, nil, false, nil
+
+		case integrations.OutsidePauseFallbackReleased:
+			if inGap && !shapeAllDataFree {
+				sv, ok, err := tryClaimFromList(nil, unusedCurPause)
+				if err != nil {
+					return integrations.OutsidePauseAsToday, nil, false, err
+				}
+				if ok {
+					return integrations.OutsidePauseServe, sv, false, nil
+				}
+				if len(unusedCurPause) >= maxUnusedBuffer {
+					continue
+				}
+				return integrations.OutsidePauseRefuse, nil, false, nil
+			}
+			sv, ok, err := tryClaimFromList(nil, unusedEligible)
+			if err != nil {
+				return integrations.OutsidePauseAsToday, nil, false, err
+			}
+			if ok {
+				return integrations.OutsidePauseServe, sv, false, nil
+			}
+			if len(unusedEligible) >= maxUnusedBuffer {
 				continue
 			}
-			return integrations.OutsidePauseServe, dec.Mock, nil
-		case integrations.OutsidePauseRefuse:
-			httpOutsidePauseLogRefusal(h.Logger, input, dec)
-			return integrations.OutsidePauseRefuse, nil, nil
-		default:
-			return dec.Action, nil, nil
+			if shapeAllDataFree && lastFitMock != nil {
+				return integrations.OutsidePauseServe, h.renderOutsidePickedMock(input, lastFitMock), false, nil
+			}
+			act, sv2, nc, retryAttempt, err := tryMemoryFallbacks()
+			if err != nil {
+				return act, sv2, nc, err
+			}
+			if retryAttempt {
+				continue
+			}
+			return act, sv2, nc, nil
+
+		default: // OutsidePauseAsToday (data-free heartbeat / plain ack)
+			sv, ok, err := tryClaimFromList(nil, unusedCurPause)
+			if err != nil {
+				return integrations.OutsidePauseAsToday, nil, false, err
+			}
+			if ok {
+				return integrations.OutsidePauseServe, sv, false, nil
+			}
+			sv, ok, err = tryClaimFromList(nil, unusedEligible)
+			if err != nil {
+				return integrations.OutsidePauseAsToday, nil, false, err
+			}
+			if ok {
+				return integrations.OutsidePauseServe, sv, false, nil
+			}
+			if shapeAllDataFree && lastFitMock != nil {
+				return integrations.OutsidePauseServe, h.renderOutsidePickedMock(input, lastFitMock), false, nil
+			}
+			if len(unusedCurPause) >= maxUnusedBuffer || len(unusedEligible) >= maxUnusedBuffer {
+				continue
+			}
+			return integrations.OutsidePauseRefuse, nil, false, nil
 		}
 	}
-	return integrations.OutsidePauseRefuse, nil, nil
+	return integrations.OutsidePauseRefuse, nil, false, nil
 }
 
 // outsideDiffsAllowedForReadInGap checks whether an outside-of-test READ

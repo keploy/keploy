@@ -3426,9 +3426,28 @@ func (h *HTTP) matchGiantLax(
 
 		if outsideCallGiant && isNarrowOutsideHTTPWrite(input) && hasOutsideGuardPhaseInfo(mockDb) {
 			strictN := h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
-			pAct, pPicked, pErr := h.matchGiantOutsidePause(ctx, input, liveDestGiant, mockDb, perTestMocks, streamKeys, func(raw []*models.Mock) []*models.Mock {
+			claims := outsidePauseClaimsFor(mockDb)
+			claimOne := func(cand *models.Mock) (*models.Mock, bool, error) {
+				if cand == nil {
+					return nil, false, nil
+				}
+				if !claims.tryReserve(cand.Name) {
+					return nil, false, nil
+				}
+				sv, claimed, cErr := h.claim(ctx, cand, mockDb, nil, nil)
+				if cErr != nil {
+					claims.unreserve(cand.Name)
+					return nil, false, cErr
+				}
+				if !claimed {
+					claims.unreserve(cand.Name)
+					return nil, false, nil
+				}
+				return sv, true, nil
+			}
+			pAct, pServed, pNonConsuming, pErr := h.matchGiantOutsidePause(ctx, input, liveDestGiant, mockDb, perTestMocks, streamKeys, func(raw []*models.Mock) []*models.Mock {
 				return filterChunk(raw, sameHostOnly, sawOtherHost)
-			}, headerNoise, urlNoise, strictN, dynID)
+			}, headerNoise, userBodyNoise, urlNoise, strictN, dynID, claimOne)
 			if pErr != nil {
 				return false, nil, nil, false, pErr
 			}
@@ -3436,22 +3455,12 @@ func (h *HTTP) matchGiantLax(
 			case integrations.OutsidePauseRefuse:
 				return false, nil, &matchDiag{phase: models.MatchPhaseStrict, outsidePauseRefused: true}, false, nil
 			case integrations.OutsidePauseServe:
-				if pPicked != nil {
-					wasUsedBeforeClaim := integrations.IsRecordingUsed(mockDb, pPicked)
-					sv, claimed, cErr := h.claim(ctx, pPicked, mockDb, nil, nil)
-					if cErr != nil {
-						outsidePauseClaimsFor(mockDb).unreserve(pPicked.Name)
-						return false, nil, nil, false, cErr
-					}
-					if !claimed {
-						outsidePauseClaimsFor(mockDb).unreserve(pPicked.Name)
-						if wasUsedBeforeClaim {
-							return false, nil, &matchDiag{phase: models.MatchPhaseStrict, outsidePauseRefused: true}, false, nil
-						}
-						return false, nil, nil, true, nil
+				if pServed != nil {
+					if how != nil && pNonConsuming {
+						how.nonConsumingRuleA = true
 					}
 					noteServedAs(how, dynID, false)
-					return true, sv, nil, false, nil
+					return true, pServed, nil, false, nil
 				}
 			}
 		}
