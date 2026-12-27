@@ -1127,7 +1127,7 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 		multiExactURLPollWrite := !isReadOnlyCall && input.url != nil &&
 			isHTTPOutsidePollHeartbeatPath(input.url.Path) && len(chosenTier) > 1
 		shapeDataFree := !isReadOnlyCall && isHTTPShapeDataFreeFromAnswers(input, cands)
-		readMemo := &outsideReadPoolMemo{}
+		readMemo := newOutsideReadPoolMemo(ctx)
 		for _, m := range chosenTier {
 			exactURL := mockMatchesExactPathAndQuery(input, m)
 			if multiExactURLPollWrite && exactURL && !h.outsideDiffsHaveIDOrEcho(ctx, mockDb, input, live, m, n) {

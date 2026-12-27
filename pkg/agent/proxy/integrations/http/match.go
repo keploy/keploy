@@ -1369,6 +1369,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 	if base != nil {
 		ctx = context.WithValue(ctx, storeBaseKey{}, base)
 	}
+	ctx = withOutsideReadQueryCache(ctx, &outsideRecordedSetQueryCache{})
 	// Hold the in-flight window guard from before EnsureWindowCohort /
 	// pool read until the consume settles or misses.
 	defer integrations.BeginWindowCall(mockDb)()
@@ -2971,7 +2972,7 @@ func (h *HTTP) matchGiantLax(
 		}
 		strictN := h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
 		inGap := isOutsideCallInGap(mockDb)
-		readMemo := &outsideReadPoolMemo{}
+		chunkReadMemo := newOutsideReadPoolMemo(ctx)
 		out := make([]*models.Mock, 0, len(sm))
 		for _, m := range sm {
 			if m == nil {
@@ -2980,7 +2981,7 @@ func (h *HTTP) matchGiantLax(
 			if mockMatchesExactPathAndQuery(input, m) || isHTTPDataFreeWrite(input, m) {
 				out = append(out, m)
 			} else if isReadOnlyHTTPInput(input) || isReadOnlyHTTPMock(m) {
-				if h.outsideDiffsAllowedForReadInGapWithMemo(ctx, mockDb, input, liveDestGiant, m, strictN, sm, readMemo) {
+				if h.outsideDiffsAllowedForReadInGapWithMemo(ctx, mockDb, input, liveDestGiant, m, strictN, sm, chunkReadMemo) {
 					out = append(out, m)
 				}
 			} else if h.outsideDiffsAllowedWithPolicy(ctx, mockDb, input, liveDestGiant, m, strictN, inGap) {
@@ -3339,13 +3340,13 @@ func (h *HTTP) matchGiantLax(
 					servedTracker := servedInReplayFor(mockDb)
 					oneLoginTr := h.oneLoginCITrackerFor(mockDb)
 					enforceSingle := isReadOnlyOrLookupHTTPInput(input) || dynID
-					readMemo := &outsideReadPoolMemo{}
+					chunkReadMemo := newOutsideReadPoolMemo(ctx)
 					kept := make([]*models.Mock, 0, len(sm))
 					for _, m := range sm {
 						if m == nil {
 							continue
 						}
-						if h.allowOutsideChangedValueForMockPrechecked(ctx, mockDb, input, liveDestGiant, m, strictN, servedTracker, oneLoginTr, inGap, enforceSingle, false, false, readMemo) {
+						if h.allowOutsideChangedValueForMockPrechecked(ctx, mockDb, input, liveDestGiant, m, strictN, servedTracker, oneLoginTr, inGap, enforceSingle, false, false, chunkReadMemo) {
 							kept = append(kept, m)
 						}
 					}
@@ -4073,6 +4074,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 	var schemaMatched []*models.Mock
 	var err error
 	idVaried := false
+	callReadMemo := newOutsideReadPoolMemo(ctx)
 	if !rd.absentFallbackOnly {
 		// Pass 1: exact URL + configured url-noise only. Deterministic and
 		// genuinely-distinct calls match here and are never relaxed.
@@ -4144,7 +4146,6 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 					exactOrServing := !outsideCall && !httpExactMatchingSuppressed(mockDb) && (exactMatchingForCtx(ctx, mockDb) || integrations.ExactServing(mockDb))
 					inOpenOutsideWritePass1 := exactOrServing && !exactMatchingForCtx(ctx, mockDb) && isNarrowOutsideHTTPWrite(input) && hasOutsideGuardPhaseInfo(mockDb) && allHTTPMocksOutsideEveryTest(mockDb, own, schemaMatched)
 					filtered := make([]*models.Mock, 0, len(schemaMatched))
-					readMemo := &outsideReadPoolMemo{}
 					for _, m := range schemaMatched {
 						if m == nil {
 							continue
@@ -4164,7 +4165,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 							}
 							if (outsideCall || isTrackerAheadStore(mockDb)) && hasOutsideGuardPhaseInfo(mockDb) {
 								if isReadOnlyHTTPInput(input) || isReadOnlyHTTPMock(m) {
-									if !h.outsideDiffsAllowedForReadInGapWithMemo(ctx, mockDb, input, liveDest, m, strictN, schemaMatched, readMemo) {
+									if !h.outsideDiffsAllowedForReadInGapWithMemo(ctx, mockDb, input, liveDest, m, strictN, schemaMatched, callReadMemo) {
 										continue
 									}
 								} else if isNarrowOutsideHTTPWrite(input) && !exactMatchingForCtx(ctx, mockDb) {
@@ -4175,7 +4176,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 									if !h.outsideDiffsAllowedWithPolicy(ctx, mockDb, input, liveDest, m, strictN, inGap) {
 										continue
 									}
-								} else if !h.allowOutsideChangedValueForMockPrechecked(ctx, mockDb, input, liveDest, m, strictN, servedTracker, oneLoginTr, inGap, true, appOrClock, hasAppOrClock, readMemo) {
+								} else if !h.allowOutsideChangedValueForMockPrechecked(ctx, mockDb, input, liveDest, m, strictN, servedTracker, oneLoginTr, inGap, true, appOrClock, hasAppOrClock, callReadMemo) {
 									continue
 								}
 							} else if exactOrServing && !inOpenOutsideWritePass1 {
@@ -4370,7 +4371,6 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 			oneLoginTr := h.oneLoginCITrackerFor(mockDb)
 			inGap := outsideCall && isOutsideCallInGap(mockDb)
 			exactOrServing := !outsideCall && !httpExactMatchingSuppressed(mockDb) && (exactMatchingForCtx(ctx, mockDb) || integrations.ExactServing(mockDb))
-			readMemo := &outsideReadPoolMemo{}
 			filtered := make([]*models.Mock, 0, len(schemaMatched))
 			for _, m := range schemaMatched {
 				if m == nil {
@@ -4390,7 +4390,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 						}
 					}
 					if outsideCall || isTrackerAheadStore(mockDb) {
-						if !h.allowOutsideChangedValueForMockPrechecked(ctx, mockDb, input, liveDest, m, strictN, servedTracker, oneLoginTr, inGap, true, appOrClock, hasAppOrClock, readMemo) {
+						if !h.allowOutsideChangedValueForMockPrechecked(ctx, mockDb, input, liveDest, m, strictN, servedTracker, oneLoginTr, inGap, true, appOrClock, hasAppOrClock, callReadMemo) {
 							continue
 						}
 					} else if exactOrServing {
@@ -4759,7 +4759,6 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 			distinctLoginCount = countDistinctLoginRecordingsAtRoute(schemaMatched, input)
 		}
 		shapeDataFree := outsideCall && !narrowOutsideWrite && isHTTPShapeDataFreeFromAnswers(input, schemaMatched)
-		readMemo := &outsideReadPoolMemo{}
 		for _, m := range schemaMatched {
 			if m == nil {
 				continue
@@ -4778,7 +4777,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 			}
 			if !outsideCall {
 				if isTrackerAheadStore(mockDb) && hasOutsideGuardPhaseInfo(mockDb) && (isReadOnlyHTTPInput(input) || isReadOnlyHTTPMock(m)) {
-					if !h.outsideDiffsAllowedForReadInGapWithMemo(ctx, mockDb, input, liveDest, m, strictN, schemaMatched, readMemo) {
+					if !h.outsideDiffsAllowedForReadInGapWithMemo(ctx, mockDb, input, liveDest, m, strictN, schemaMatched, callReadMemo) {
 						continue
 					}
 				} else if exactOrServing && !inOpenOutsideWrite {
@@ -4820,7 +4819,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 					continue
 				}
 				enforceSingle := readOnlyInput || !mockMatchesExactPathAndQuery(input, m)
-				if !h.allowOutsideChangedValueForMockPrechecked(ctx, mockDb, input, liveDest, m, strictN, servedTracker, oneLoginTr, inGap, enforceSingle, appOrClock, hasAppOrClock, readMemo) {
+				if !h.allowOutsideChangedValueForMockPrechecked(ctx, mockDb, input, liveDest, m, strictN, servedTracker, oneLoginTr, inGap, enforceSingle, appOrClock, hasAppOrClock, callReadMemo) {
 					continue
 				}
 			}
