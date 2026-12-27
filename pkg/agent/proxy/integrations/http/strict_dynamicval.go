@@ -8023,12 +8023,6 @@ func (s *dynamicEvalState) evalDynamicSegment(fieldPath, recSeg, liveSeg string,
 		}
 		return s.refuse(refuseDynamicValDifferent, fieldPath)
 	}
-	if fullVerdict == dynamicval.VerdictUnclear {
-		if v, isCal := matchHTTPDatedPathSegment(recSeg, liveSeg, fullOpts); isCal && v == dynamicval.VerdictAppMinted {
-			s.addTimeField(fieldPath, recSeg, liveSeg, true)
-			return true
-		}
-	}
 	if fullVerdict == dynamicval.VerdictAppMinted || fullVerdict == dynamicval.VerdictUnclear {
 		recCore, liveCore, stripped := stripMatchingSegmentAffixes(recSeg, liveSeg)
 		if stripped && recCore != "" && liveCore != "" && recCore != liveCore {

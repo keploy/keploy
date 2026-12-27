@@ -6076,10 +6076,6 @@ func pathMatchesModuloDynamicSegmentsWithOpts(mockPath, reqPath string, dynOpts 
 			differed = true
 			continue
 		}
-		if recComp := normalizeCompositeDynamicSegment(ms[i]); recComp != "" && recComp == normalizeCompositeDynamicSegment(rs[i]) {
-			differed = true
-			continue
-		}
 		return false // a non-id segment, or a type change, -> genuinely different path
 	}
 	return differed
