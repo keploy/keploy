@@ -676,7 +676,19 @@ func TestHTTP_DiskStoreChangingPathName_EmbeddedUUIDAndDate(t *testing.T) {
 		uLive2  = "a4d7c218-6f9e-4a35-8b71-2c5f9e4a1802"
 		uPutLiv = "f72b5e94-1d4c-4c89-a638-7b1e3d9a5c03"
 		uBadPre = "5c8e1a37-4b6d-4e92-9f14-8a2c6b4e7d99"
+		uQRec   = "4a91d3c7-2b5e-4f82-9a14-7c3e6b8d2f11"
+		uQLiv   = "9d2c5e81-6a4b-4c73-8f29-1e4a7b3d6c22"
+		uMsRec  = "7b3e9a14-5c2d-4e68-a193-4d7f2c8b5e33"
+		uMsLiv  = "2e6c8b49-1a7f-4d35-9c82-5b1e4a9d3f44"
+		uUmRec  = "5d8a1f36-9e4c-4b27-8d61-3a9c5e2b7d55"
+		uUmLiv  = "8c1f4e72-3b6a-4f95-b428-6d3e9a1c4b66"
+		uUdRec  = "1f4b7d93-8c2e-4a61-9e35-7b2d4c8a6e77"
+		uUdLiv  = "6a9d2c48-4f1b-4e83-a752-2c6b8d1e9f88"
+		uDuRec  = "3e7c9b15-2d8a-4f46-8b19-5a4e2c7d9f10"
+		uDuLiv  = "9b4e1a62-7c3d-4e85-a264-8f1c5b3e7d20"
 	)
+	recMs := fmt.Sprintf("%d", base.UnixMilli())
+	liveMs := fmt.Sprintf("%d", base.Add(24*time.Hour).UnixMilli())
 
 	for _, proven := range []string{"", "1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
@@ -699,8 +711,35 @@ func TestHTTP_DiskStoreChangingPathName_EmbeddedUUIDAndDate(t *testing.T) {
 			mPut.TestModeInfo.LifetimeDerived = true
 			mPut.TestModeInfo.Consume = models.ConsumeCursorSaturate
 
-			poolNames := []string{mIdx1.Name, mIdx2.Name, mAudit.Name, mPut.Name}
-			for _, mk := range []*models.Mock{mIdx1, mIdx2, mAudit, mPut} {
+			mQuota := makeHTTPWindowMock("start-quota-uuid-date", "POST", "http://api.internal/incr/quota:"+uQRec+":2026-12-26", `{"ok":true}`, base.Add(-2*time.Second))
+			mQuota.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+			mQuota.Spec.HTTPReq.Body = `{}`
+			mMsJpg := makeHTTPWindowMock("start-ms-uuid-jpg", "PUT", "http://api.internal/bucket/"+recMs+"-"+uMsRec+".jpg", `{"ok":true}`, base.Add(-1*time.Second))
+			mMsJpg.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+			mMsJpg.Spec.HTTPReq.Body = `{"upload":1}`
+			mUuidMs := makeHTTPWindowMock("gap-uuid-ms", "PUT", "http://api.internal/items/"+uUmRec+"-"+recMs, `{"ok":true}`, base.Add(3*time.Second))
+			mUuidMs.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+			mUuidMs.Spec.HTTPReq.Body = `{"upload":2}`
+			mUuidMs.TestModeInfo.Lifetime = models.LifetimePerTest
+			mUuidMs.TestModeInfo.LifetimeDerived = true
+			mUuidMs.TestModeInfo.Consume = models.ConsumeCursorSaturate
+			mUuidDate := makeHTTPWindowMock("gap-uuid-date", "PUT", "http://api.internal/logs/"+uUdRec+"_2026-12-26", `{"ok":true}`, base.Add(4*time.Second))
+			mUuidDate.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+			mUuidDate.Spec.HTTPReq.Body = `{"upload":3}`
+			mUuidDate.TestModeInfo.Lifetime = models.LifetimePerTest
+			mUuidDate.TestModeInfo.LifetimeDerived = true
+			mUuidDate.TestModeInfo.Consume = models.ConsumeCursorSaturate
+			mDateUuid := makeHTTPWindowMock("gap-date-uuid-json", "PUT", "http://api.internal/exports/2026-12-26-"+uDuRec+".json", `{"saved":"export"}`, base.Add(5*time.Second))
+			mDateUuid.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+			mDateUuid.Spec.HTTPReq.Body = `{"upload":4}`
+			mDateUuid.TestModeInfo.Lifetime = models.LifetimePerTest
+			mDateUuid.TestModeInfo.LifetimeDerived = true
+			mDateUuid.TestModeInfo.Consume = models.ConsumeCursorSaturate
+
+			allMocks := []*models.Mock{mIdx1, mIdx2, mAudit, mPut, mQuota, mMsJpg, mUuidMs, mUuidDate, mDateUuid}
+			poolNames := make([]string, 0, len(allMocks))
+			for _, mk := range allMocks {
+				poolNames = append(poolNames, mk.Name)
 				if err := disk.Add(mk); err != nil {
 					t.Fatal(err)
 				}
@@ -743,12 +782,33 @@ func TestHTTP_DiskStoreChangingPathName_EmbeddedUUIDAndDate(t *testing.T) {
 			if errBad != nil || okBad || gotBad != nil {
 				t.Errorf("startup GET /other_<uuid>/_doc: want refuse, got ok=%v got=%v err=%v", okBad, gotBad, errBad)
 			}
-			// 4. Post-test gap PUT with embedded UUID in path segment name and flat non-UUID body.
+			// 4. Composite segments combining UUID + date or UUID + epoch ms on disk at startup.
+			okQ, gotQ, phaseQ, _, errQ := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/incr/quota:"+uQLiv+":2026-12-27", putHdrs, []byte(`{}`), mm, mm, nil, true, true)
+			if errQ != nil || !okQ || gotQ == nil || gotQ.Name != "start-quota-uuid-date" {
+				t.Errorf("startup POST /incr/quota:<uuid>:2026-12-27: want start-quota-uuid-date, got ok=%v got=%v phase=%q err=%v", okQ, gotQ, phaseQ, errQ)
+			}
+			okMs, gotMs, phaseMs, _, errMs := httpparser.MatchForWindowTest(ctx, "PUT", "http://api.internal/bucket/"+liveMs+"-"+uMsLiv+".jpg", putHdrs, []byte(`{"upload":1}`), mm, mm, nil, true, true)
+			if errMs != nil || !okMs || gotMs == nil || gotMs.Name != "start-ms-uuid-jpg" {
+				t.Errorf("startup PUT /bucket/<ms>-<uuid>.jpg: want start-ms-uuid-jpg, got ok=%v got=%v phase=%q err=%v", okMs, gotMs, phaseMs, errMs)
+			}
+			// 5. Post-test gap PUTs with embedded UUID alone, UUID+epoch ms, and UUID+date on disk.
 			mm.ServeExactTest("tc-embedded-1", nil)
 			mm.ServeExactPool("gap-embedded-1", poolNames)
 			okP, gotP, phaseP, _, errP := httpparser.MatchForWindowTest(ctx, "PUT", "http://api.internal/idx_"+uPutLiv+"/_doc", putHdrs, []byte(`{"status":"ok"}`), mm, mm, nil, true, true)
 			if errP != nil || !okP || gotP == nil || gotP.Name != "gap-idx-put" {
 				t.Errorf("gap PUT /idx_<uuid>/_doc: want gap-idx-put, got ok=%v got=%v phase=%q err=%v", okP, gotP, phaseP, errP)
+			}
+			okUM, gotUM, phaseUM, _, errUM := httpparser.MatchForWindowTest(ctx, "PUT", "http://api.internal/items/"+uUmLiv+"-"+liveMs, putHdrs, []byte(`{"upload":2}`), mm, mm, nil, true, true)
+			if errUM != nil || !okUM || gotUM == nil || gotUM.Name != "gap-uuid-ms" {
+				t.Errorf("gap PUT /items/<uuid>-<ms>: want gap-uuid-ms, got ok=%v got=%v phase=%q err=%v", okUM, gotUM, phaseUM, errUM)
+			}
+			okUD, gotUD, phaseUD, _, errUD := httpparser.MatchForWindowTest(ctx, "PUT", "http://api.internal/logs/"+uUdLiv+"_2026-12-27", putHdrs, []byte(`{"upload":3}`), mm, mm, nil, true, true)
+			if errUD != nil || !okUD || gotUD == nil || gotUD.Name != "gap-uuid-date" {
+				t.Errorf("gap PUT /logs/<uuid>_2026-12-27: want gap-uuid-date, got ok=%v got=%v phase=%q err=%v", okUD, gotUD, phaseUD, errUD)
+			}
+			okDU, gotDU, phaseDU, _, errDU := httpparser.MatchForWindowTest(ctx, "PUT", "http://api.internal/exports/2026-12-27-"+uDuLiv+".json", putHdrs, []byte(`{"upload":4}`), mm, mm, nil, true, true)
+			if errDU != nil || !okDU || gotDU == nil || gotDU.Name != "gap-date-uuid-json" {
+				t.Errorf("gap PUT /exports/2026-12-27-<uuid>.json: want gap-date-uuid-json, got ok=%v got=%v phase=%q err=%v", okDU, gotDU, phaseDU, errDU)
 			}
 		})
 	}

@@ -194,6 +194,51 @@ func TestStrictHTTP_DelimitedUUIDAndDateKeyServed(t *testing.T) {
 			t.Fatalf("body quota:<uuid>:<date>: status=%d body=%q, want 200", st, b)
 		}
 	})
+
+	recMs := fmt.Sprintf("%d", recAt.UnixMilli())
+	liveMs := fmt.Sprintf("%d", replayNow.UnixMilli())
+
+	t.Run("path_ms_uuid_jpg", func(t *testing.T) {
+		m := makeDynHTTPMock("q-ms-jpg", http.MethodPut, "s3.local", "/bucket/"+recMs+"-"+u1+".jpg", "application/octet-stream", "img", `{"etag":"1"}`, recAt)
+		mm, h, _ := runSingleOpenTestMM(t, []*models.Mock{m}, replayNow, "")
+		if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodPut, "s3.local", "/bucket/"+liveMs+"-"+u2+".jpg", "application/octet-stream", "img", nil); st != http.StatusOK || b != `{"etag":"1"}` {
+			t.Fatalf("path <ms>-<uuid>.jpg: status=%d body=%q, want 200", st, b)
+		}
+	})
+
+	t.Run("path_uuid_ms", func(t *testing.T) {
+		m := makeDynHTTPMock("q-uuid-ms", http.MethodPut, "s3.local", "/items/"+u1+"-"+recMs, "application/json", `{"a":1}`, `{"saved":1}`, recAt)
+		mm, h, _ := runSingleOpenTestMM(t, []*models.Mock{m}, replayNow, "")
+		if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodPut, "s3.local", "/items/"+u2+"-"+liveMs, "application/json", `{"a":1}`, nil); st != http.StatusOK || b != `{"saved":1}` {
+			t.Fatalf("path <uuid>-<ms>: status=%d body=%q, want 200", st, b)
+		}
+	})
+
+	t.Run("path_uuid_date", func(t *testing.T) {
+		m := makeDynHTTPMock("q-uuid-date", http.MethodPut, "logs.local", "/logs/"+u1+"_2026-12-24", "application/json", `{"a":1}`, `{"saved":2}`, recAt)
+		mm, h, _ := runSingleOpenTestMM(t, []*models.Mock{m}, replayNow, "")
+		if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodPut, "logs.local", "/logs/"+u2+"_2026-12-25", "application/json", `{"a":1}`, nil); st != http.StatusOK || b != `{"saved":2}` {
+			t.Fatalf("path <uuid>_<date>: status=%d body=%q, want 200", st, b)
+		}
+	})
+
+	t.Run("path_date_uuid_json", func(t *testing.T) {
+		m := makeDynHTTPMock("q-date-uuid-json", http.MethodPut, "logs.local", "/exports/2026-12-24-"+u1+".json", "application/json", `{"a":1}`, `{"saved":3}`, recAt)
+		mm, h, _ := runSingleOpenTestMM(t, []*models.Mock{m}, replayNow, "")
+		if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodPut, "logs.local", "/exports/2026-12-25-"+u2+".json", "application/json", `{"a":1}`, nil); st != http.StatusOK || b != `{"saved":3}` {
+			t.Fatalf("path <date>-<uuid>.json: status=%d body=%q, want 200", st, b)
+		}
+	})
+
+	t.Run("multipart_filename_ms_uuid_jpg", func(t *testing.T) {
+		recBody := "--b1\r\nContent-Disposition: form-data; name=\"file\"; filename=\"" + recMs + "-" + u1 + ".jpg\"\r\nContent-Type: image/jpeg\r\n\r\nimgbytes\r\n--b1--\r\n"
+		liveBody := "--b2\r\nContent-Disposition: form-data; name=\"file\"; filename=\"" + liveMs + "-" + u2 + ".jpg\"\r\nContent-Type: image/jpeg\r\n\r\nimgbytes\r\n--b2--\r\n"
+		m := makeDynHTTPMock("q-mp-jpg", http.MethodPost, "upload.local", "/upload", "multipart/form-data; boundary=b1", recBody, `{"uploaded":true}`, recAt)
+		mm, h, _ := runSingleOpenTestMM(t, []*models.Mock{m}, replayNow, "")
+		if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "upload.local", "/upload", "multipart/form-data; boundary=b2", liveBody, nil); st != http.StatusOK || b != `{"uploaded":true}` {
+			t.Fatalf("multipart filename <ms>-<uuid>.jpg: status=%d body=%q, want 200", st, b)
+		}
+	})
 }
 
 func TestStrictHTTP_SessionCallHintStopsBeforeChangedSegment(t *testing.T) {

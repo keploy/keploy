@@ -7908,9 +7908,47 @@ func (s *dynamicEvalState) evalDynamicSegment(fieldPath, recSeg, liveSeg string,
 			return s.refuse(refuseDynamicValDifferent, fieldPath)
 		}
 	}
-	if recEmb, liveEmb := normalizeEmbeddedAppMintedIDSegment(recSeg), normalizeEmbeddedAppMintedIDSegment(liveSeg); recEmb != "" || liveEmb != "" {
-		if recEmb != liveEmb {
-			return s.refuse(refuseDynamicValDifferent, fieldPath)
+	if !opts.IndexIncomplete && compositeFixedWordMismatch(recSeg, liveSeg) {
+		return s.refuse(refuseDynamicValDifferent, fieldPath)
+	}
+	if recTmpl, recParts := extractCompositeDynamicParts(recSeg); len(recParts) >= 2 {
+		if liveTmpl, liveParts := extractCompositeDynamicParts(liveSeg); liveTmpl == recTmpl && len(liveParts) == len(recParts) {
+			partOpts := opts
+			partOpts.FieldName = fieldPath
+			allApproved := true
+			anyDiff := false
+			for i := range recParts {
+				if recParts[i] == liveParts[i] {
+					continue
+				}
+				anyDiff = true
+				bound, conflict := bindings.lookup(recParts[i], liveParts[i])
+				if conflict {
+					return s.refuse(refuseDynamicValDifferent, fieldPath)
+				}
+				if bound {
+					continue
+				}
+				v, _, _ := dynamicval.MatchValueVerdict(recParts[i], liveParts[i], partOpts)
+				if v != dynamicval.VerdictAppMinted {
+					allApproved = false
+					break
+				}
+			}
+			if anyDiff && allApproved {
+				for i := range recParts {
+					if recParts[i] == liveParts[i] {
+						continue
+					}
+					if !s.evalValuePair(fieldPath, recParts[i], liveParts[i], opts, bindings) {
+						return false
+					}
+				}
+				if !dynamicval.IsCredentialFieldName(fieldPath) {
+					s.addPair(recSeg, liveSeg)
+				}
+				return true
+			}
 		}
 	}
 	fullOpts := opts

@@ -85,11 +85,7 @@ func idKey(method, path string) string {
 			b.WriteString(c)
 			continue
 		}
-		if norm := normalizeDatedPathSegment(seg); norm != "" {
-			b.WriteString(norm)
-			continue
-		}
-		if norm := normalizeEmbeddedAppMintedIDSegment(seg); norm != "" {
+		if norm := normalizeCompositeDynamicSegment(seg); norm != "" {
 			b.WriteString(norm)
 			continue
 		}

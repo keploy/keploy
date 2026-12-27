@@ -6042,12 +6042,14 @@ func pathMatchesModuloDynamicSegmentsWithOpts(mockPath, reqPath string, dynOpts 
 		if ms[i] == rs[i] {
 			continue
 		}
-		if recEmb, liveEmb := normalizeEmbeddedAppMintedIDSegment(ms[i]), normalizeEmbeddedAppMintedIDSegment(rs[i]); recEmb != "" || liveEmb != "" {
-			if recEmb == liveEmb {
-				differed = true
-				continue
-			}
-			return false
+		if recEmb, liveEmb := normalizeEmbeddedAppMintedIDSegment(ms[i]), normalizeEmbeddedAppMintedIDSegment(rs[i]); recEmb != "" && recEmb == liveEmb {
+			differed = true
+			continue
+		}
+		if recComp, liveComp := normalizeCompositeDynamicSegment(ms[i]), normalizeCompositeDynamicSegment(rs[i]); recComp != "" && recComp == liveComp &&
+			(normalizeEmbeddedAppMintedIDSegment(ms[i]) != "" || normalizeEmbeddedAppMintedIDSegment(rs[i]) != "") {
+			differed = true
+			continue
 		}
 		if norm := normalizeDatedPathSegment(ms[i]); norm != "" && norm == normalizeDatedPathSegment(rs[i]) {
 			if !dynOpts.RecordedAt.IsZero() && !dynOpts.Now.IsZero() {
