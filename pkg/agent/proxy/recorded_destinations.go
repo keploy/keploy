@@ -87,9 +87,11 @@ func defaultPortReached(m *models.Mock) (uint32, bool) {
 // http1MockPort returns the concrete TCP port an HTTP/1 mock recorded
 // reaching. An explicit port in authority or the scheme default of HTTPReq.URL
 // wins; when neither names a port (the normal http.ReadRequest shape: Host
-// without port and path-only URL), Metadata["tls"] == "true" selects 443 and
-// otherwise the mock is plaintext HTTP on port 80 (the HTTP/1 recorder writes
-// tls: "true" on TLS exchanges and omits the key on plaintext).
+// http1MockPort returns the concrete TCP port an HTTP/1 mock recorded
+// reaching, or 0 when the recording names neither a port/scheme nor
+// Metadata["tls"] == "true" (legacy HTTPS or plaintext recordings whose Host
+// header omits the port and whose URL is path-only, matching httpMockCalled's
+// pt == 0 handling across default ports 80 and 443).
 func http1MockPort(mk *models.Mock, authority string) int {
 	if pt := httpMockPort(authority, mk.Spec.HTTPReq.URL); pt > 0 {
 		return pt
@@ -97,7 +99,7 @@ func http1MockPort(mk *models.Mock, authority string) int {
 	if mk.Spec.Metadata != nil && strings.EqualFold(mk.Spec.Metadata["tls"], "true") {
 		return 443
 	}
-	return 80
+	return 0
 }
 
 // http1DestinationKey identifies a recorded HTTP/1 destination (host and port)
@@ -234,9 +236,10 @@ func (r *recordedHTTP1) seed(mocks []*models.Mock) {
 
 // lookup reports whether the HTTP/1 destination index has been seeded (seeded)
 // and whether the stored set's recording reached host:port speaking HTTP/1
-// (matched). Every seeded entry carries a concrete port (explicit, scheme
-// default, TLS metadata 443, or plaintext default 80), so matching is exact on
-// port.
+// (matched). Explicit ports and tls="true" entries match exact port; portless
+// recordings without tls metadata (port == 0) match default ports 80 and 443
+// (matching httpMockCalled's pt == 0 handling for legacy HTTPS recordings)
+// without wildcarding non-default ports such as 8443.
 func (r *recordedHTTP1) lookup(host string, port uint32) (seeded, matched bool) {
 	d := r.dests.Load()
 	if d == nil {
@@ -246,7 +249,7 @@ func (r *recordedHTTP1) lookup(host string, port uint32) (seeded, matched bool) 
 		return true, false
 	}
 	for _, h := range *d {
-		if sameHostName(h.host, host) && int64(h.port) == int64(port) {
+		if sameHostName(h.host, host) && (int64(h.port) == int64(port) || (h.port == 0 && (port == 80 || port == 443))) {
 			return true, true
 		}
 	}
@@ -270,7 +273,11 @@ func (r *recordedHTTP1) hasAnyOnPort(port uint32) bool {
 		return false
 	}
 	for _, h := range *d {
-		if int64(h.port) == int64(port) {
+		p := h.port
+		if p == 0 {
+			p = 80
+		}
+		if int64(p) == int64(port) {
 			return true
 		}
 	}
