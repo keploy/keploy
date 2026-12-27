@@ -1902,7 +1902,7 @@ func openTestTDSOutsideReadAllowed(
 	if !okRec || len(recRaw) == 0 {
 		return false, nil
 	}
-	if !outsideRuleACandidateAllowed(mockDb, cand, liveRaw, allCands, poolCache, baseOpts, true) {
+	if !outsideRuleACandidateAllowedWithMode(mockDb, cand, liveRaw, allCands, poolCache, baseOpts, true, true) {
 		return false, nil
 	}
 	if bytes.Equal(recRaw, liveRaw) {
@@ -1992,6 +1992,64 @@ func openTestTDSOutsideReadAllowed(
 	return true, diffs
 }
 
+// tryClaimOutsideServedOnDB atomically claims m in the per-DB outside-served
+// set so concurrent callers on the consuming open-test read path never
+// double-serve the same LifetimeSession recording.
+func tryClaimOutsideServedOnDB(db integrations.MockMemDb, m *models.Mock) bool {
+	if db == nil || m == nil || m.Name == "" {
+		return true
+	}
+	kept, ok := integrations.Keep(db, genericOutsideCacheSlot{}, func() any {
+		return &genericOutsideCache{}
+	})
+	if !ok {
+		return true
+	}
+	c := kept.(*genericOutsideCache)
+	ep := outsideNoticeEpoch(db)
+	c.mu.Lock()
+	if !c.armed {
+		c.armed = true
+		c.mu.Unlock()
+		c.armWhenRestaged(db)
+		c.mu.Lock()
+	}
+	if c.stagingEpoch != 0 && ep != c.stagingEpoch {
+		c.servedNames = nil
+		c.stagingEpoch = ep
+	} else if c.stagingEpoch == 0 {
+		c.stagingEpoch = ep
+	}
+	if c.servedNames == nil {
+		c.servedNames = make(map[string]struct{})
+	}
+	if _, already := c.servedNames[m.Name]; already {
+		c.mu.Unlock()
+		return false
+	}
+	if len(c.servedNames) < 4096 {
+		c.servedNames[m.Name] = struct{}{}
+	}
+	c.mu.Unlock()
+	return true
+}
+
+func unclaimOutsideServedOnDB(db integrations.MockMemDb, m *models.Mock) {
+	if db == nil || m == nil || m.Name == "" {
+		return
+	}
+	kept, ok := integrations.Keep(db, genericOutsideCacheSlot{}, func() any {
+		return &genericOutsideCache{}
+	})
+	if !ok {
+		return
+	}
+	c := kept.(*genericOutsideCache)
+	c.mu.Lock()
+	delete(c.servedNames, m.Name)
+	c.mu.Unlock()
+}
+
 // finalizeOpenTestOutsideReadServe records learn tracking, connection state,
 // and the one-per-shape second-look notice after a candidate has been selected
 // (and consumed, when shouldConsume is true).
@@ -2070,7 +2128,7 @@ func matchOpenTestOutsideChangedRead(
 	}
 
 	liveT, hasLiveT := extractOutsideTarget(liveRaw)
-	liveTmpl := extractOutsideReadSQLTemplate(liveRaw)
+	liveTmplNumMasked := maskOutsideTemplatePlainNumbers(extractOutsideReadSQLTemplate(liveRaw))
 	liveSlots := extractOutsideReadFilterSlots(liveRaw)
 	if len(liveSlots) == 0 {
 		return nil, nil, "", false, false, false
@@ -2093,6 +2151,19 @@ func matchOpenTestOutsideChangedRead(
 		return false
 	}
 
+	spentReader, hasSpentReader := mockDb.(interface{ MockSpent(string) bool })
+	if !hasSpentReader && root != nil {
+		spentReader, hasSpentReader = root.(interface{ MockSpent(string) bool })
+	}
+	var spentBgNames map[string]struct{}
+	if spentBg := integrations.SpentBackground(mockDb, models.GENERIC); len(spentBg) > 0 {
+		spentBgNames = make(map[string]struct{}, len(spentBg))
+		for _, sm := range spentBg {
+			if sm != nil && sm.Name != "" {
+				spentBgNames[sm.Name] = struct{}{}
+			}
+		}
+	}
 	isUsed := func(m *models.Mock) bool {
 		if m == nil {
 			return false
@@ -2100,24 +2171,42 @@ func matchOpenTestOutsideChangedRead(
 		if _, skip := refused[genericRefusedKey(m)]; skip {
 			return true
 		}
+		if m.Name != "" {
+			if _, spent := spentBgNames[m.Name]; spent {
+				return true
+			}
+			if hasSpentReader && spentReader.MockSpent(m.Name) {
+				return true
+			}
+		}
 		return wasBgMockServed(mockDb, m) ||
+			integrations.OutsideUsedBetween(mockDb, m.Name) ||
 			integrations.IsOutsidePoolUsed(mockDb, m.Name) ||
 			isOutsideServedOnDB(mockDb, m) ||
 			integrations.IsRecordingUsed(mockDb, m)
 	}
 
-	// Build Rule A pool metadata ONCE over ALL outside-every-test candidates so
-	// cross-pause distinct answers (e.g. id 1000001 at Pause 0 vs id 1000002 at
-	// Pause 1) are always visible to the guard and stay refused.
+	// Build Rule A pool metadata LAZILY (once a non-empty pool is filtered),
+	// ALWAYS over ALL outside-every-test candidates so cross-pause distinct
+	// answers (e.g. id 1000001 at Pause 0 vs id 1000002 at Pause 1) stay
+	// visible to the guard and refused while avoiding wasted parsing when no
+	// present-pause recordings exist.
 	var poolCache *outsideRuleAPoolMetaCache
-	poolMeta := getOutsideRuleAPoolMeta(candidates, &poolCache)
-	candEntryIdx := make(map[*models.Mock]int, len(candidates))
-	entryCursor := 0
-	for _, m := range candidates {
-		if _, okR := mockRecordedRawBounded(m); okR {
-			if entryCursor < len(poolMeta.entries) {
-				candEntryIdx[m] = entryCursor
-				entryCursor++
+	var poolMeta *outsideRuleAPoolMetaCache
+	var candEntryIdx map[*models.Mock]int
+	ensurePoolMeta := func() {
+		if poolMeta != nil {
+			return
+		}
+		poolMeta = getOutsideRuleAPoolMeta(candidates, &poolCache)
+		candEntryIdx = make(map[*models.Mock]int, len(candidates))
+		entryCursor := 0
+		for _, m := range candidates {
+			if _, okR := mockRecordedRawBounded(m); okR {
+				if entryCursor < len(poolMeta.entries) {
+					candEntryIdx[m] = entryCursor
+					entryCursor++
+				}
 			}
 		}
 	}
@@ -2130,22 +2219,30 @@ func matchOpenTestOutsideChangedRead(
 		if len(pool) == 0 {
 			return nil
 		}
+		usePreFilter := !outsideRuleABypassFastPathForTest.Load()
+		if usePreFilter {
+			ensurePoolMeta()
+		}
 		out := make([]vettedReadCand, 0, len(pool))
 		for _, m := range pool {
 			if m == nil {
 				continue
 			}
-			// O(1) pre-filter via pre-parsed pool metadata before running Jaccard similarity.
-			if idx, hasIdx := candEntryIdx[m]; hasIdx {
-				e := &poolMeta.entries[idx]
-				if hasLiveT && (!e.hasTgt || e.target.kind != liveT.kind || e.target.verb != liveT.verb) {
-					continue
-				}
-				if liveTmpl != "" && e.tmpl != liveTmpl {
-					continue
-				}
-				if len(e.slots) != len(liveSlots) {
-					continue
+			// O(1) pre-filter via pre-parsed pool metadata (using number-masked
+			// SQL templates so inline-number SQL batches match while differing
+			// targets/templates/slot counts skip Jaccard similarity).
+			if usePreFilter {
+				if idx, hasIdx := candEntryIdx[m]; hasIdx {
+					e := &poolMeta.entries[idx]
+					if hasLiveT && (!e.hasTgt || e.target.kind != liveT.kind || e.target.verb != liveT.verb) {
+						continue
+					}
+					if liveTmplNumMasked != "" && e.tmplNumMasked != liveTmplNumMasked {
+						continue
+					}
+					if len(e.slots) != len(liveSlots) {
+						continue
+					}
 				}
 			}
 			if !genericReleasedWouldAnswer(m, reqBuff) {
@@ -2282,6 +2379,18 @@ func matchOpenTestOutsideChangedRead(
 	if echo != nil {
 		ordered = echo.secondLookOrder(echoEp, allowed)
 	}
+	// Prefer unused recordings before already-used ones while preserving
+	// secondLookOrder within each partition.
+	unusedOrd := make([]*models.Mock, 0, len(ordered))
+	usedOrd := make([]*models.Mock, 0, len(ordered))
+	for _, m := range ordered {
+		if !isUsed(m) {
+			unusedOrd = append(unusedOrd, m)
+		} else {
+			usedOrd = append(usedOrd, m)
+		}
+	}
+	ordered = append(unusedOrd, usedOrd...)
 	diffs := pickRealDiffs(vetted)
 	req := integrations.OutsideChangedCallRequest[*models.Mock]{
 		ShapeKey:    shapeKey,

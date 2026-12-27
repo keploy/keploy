@@ -888,6 +888,10 @@ func mockRecordedRawBounded(cand *models.Mock) ([]byte, bool) {
 }
 
 func outsideRuleACandidateAllowed(mockDb integrations.MockMemDb, cand *models.Mock, liveRaw []byte, allCands []*models.Mock, poolCache **outsideRuleAPoolMetaCache, baseOpts dynamicval.Options, isRead bool) bool {
+	return outsideRuleACandidateAllowedWithMode(mockDb, cand, liveRaw, allCands, poolCache, baseOpts, isRead, false)
+}
+
+func outsideRuleACandidateAllowedWithMode(mockDb integrations.MockMemDb, cand *models.Mock, liveRaw []byte, allCands []*models.Mock, poolCache **outsideRuleAPoolMetaCache, baseOpts dynamicval.Options, isRead bool, maskInlineNumbers bool) bool {
 	if len(liveRaw) == 0 {
 		return false
 	}
@@ -909,7 +913,7 @@ func outsideRuleACandidateAllowed(mockDb integrations.MockMemDb, cand *models.Mo
 		return false
 	}
 	_, isSTOMPSub := parseSTOMPSubscribeFrame(liveRaw)
-	if (isRead || isSTOMPSub) && outsideRuleAViolatesReadFilterOnlyOneGuard(mockDb, cand, recRaw, liveRaw, allCands, poolCache, baseOpts) {
+	if (isRead || isSTOMPSub) && outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb, cand, recRaw, liveRaw, allCands, poolCache, baseOpts, maskInlineNumbers) {
 		return false
 	}
 	return true
@@ -2133,6 +2137,7 @@ type outsideRuleAPoolMetaEntry struct {
 	target        outsideTarget
 	hasTgt        bool
 	tmpl          string
+	tmplNumMasked string
 	slots         []outsideReadFilterSlot
 	recAt         time.Time
 	respDigest    [32]byte
@@ -2149,8 +2154,41 @@ type outsideRuleAPoolBucketKey struct {
 }
 
 type outsideRuleAPoolMetaCache struct {
-	entries []outsideRuleAPoolMetaEntry
-	byKey   map[outsideRuleAPoolBucketKey][]int
+	entries        []outsideRuleAPoolMetaEntry
+	byKey          map[outsideRuleAPoolBucketKey][]int
+	byKeyNumMasked map[outsideRuleAPoolBucketKey][]int
+}
+
+func maskOutsideTemplatePlainNumbers(tmpl string) string {
+	if tmpl == "" {
+		return ""
+	}
+	isIdent := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+			(b >= '0' && b <= '9') || b == '_' || b == '@'
+	}
+	var b strings.Builder
+	b.Grow(len(tmpl))
+	for i := 0; i < len(tmpl); {
+		if tmpl[i] >= '0' && tmpl[i] <= '9' {
+			j := i
+			for j < len(tmpl) && tmpl[j] >= '0' && tmpl[j] <= '9' {
+				j++
+			}
+			prevIdent := i > 0 && isIdent(tmpl[i-1])
+			nextIdent := j < len(tmpl) && isIdent(tmpl[j])
+			if !prevIdent && !nextIdent {
+				b.WriteString("<n>")
+			} else {
+				b.WriteString(tmpl[i:j])
+			}
+			i = j
+			continue
+		}
+		b.WriteByte(tmpl[i])
+		i++
+	}
+	return b.String()
 }
 
 func isTDSErrorResponseBytes(rb []byte) bool {
@@ -2334,6 +2372,7 @@ func getOutsideRuleAPoolMeta(allCands []*models.Mock, cachePtr **outsideRuleAPoo
 			target:        rMeta.target,
 			hasTgt:        rMeta.hasTgt,
 			tmpl:          rMeta.tmpl,
+			tmplNumMasked: maskOutsideTemplatePlainNumbers(rMeta.tmpl),
 			slots:         rMeta.slots,
 			recAt:         recAt,
 			respDigest:    respM.respDigest,
@@ -2342,8 +2381,9 @@ func getOutsideRuleAPoolMeta(allCands []*models.Mock, cachePtr **outsideRuleAPoo
 			isTDSErrResp:  respM.isTDSErrResp,
 		})
 	}
-	if len(c.entries) >= 8 {
+	if !outsideRuleABypassFastPathForTest.Load() && len(c.entries) >= 8 {
 		c.byKey = make(map[outsideRuleAPoolBucketKey][]int, 16)
+		c.byKeyNumMasked = make(map[outsideRuleAPoolBucketKey][]int, 16)
 		for idx := range c.entries {
 			e := &c.entries[idx]
 			if !e.hasTgt {
@@ -2356,6 +2396,13 @@ func getOutsideRuleAPoolMeta(allCands []*models.Mock, cachePtr **outsideRuleAPoo
 				slotCount: len(e.slots),
 			}
 			c.byKey[k] = append(c.byKey[k], idx)
+			kn := outsideRuleAPoolBucketKey{
+				kind:      e.target.kind,
+				verb:      e.target.verb,
+				tmpl:      e.tmplNumMasked,
+				slotCount: len(e.slots),
+			}
+			c.byKeyNumMasked[kn] = append(c.byKeyNumMasked[kn], idx)
 		}
 	}
 	if cachePtr != nil {
@@ -2619,6 +2666,10 @@ func outsideTDSInListEqualKeys(recRaw, liveRaw []byte) map[string]bool {
 //     (IsKnownRecordedValue), AND the pool must hold just ONE distinct
 //     recorded value at place i across recordings of this statement template.
 func outsideRuleAViolatesReadFilterOnlyOneGuard(mockDb integrations.MockMemDb, cand *models.Mock, recRaw, liveRaw []byte, allCands []*models.Mock, poolCache **outsideRuleAPoolMetaCache, baseOpts dynamicval.Options) bool {
+	return outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb, cand, recRaw, liveRaw, allCands, poolCache, baseOpts, false)
+}
+
+func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.MockMemDb, cand *models.Mock, recRaw, liveRaw []byte, allCands []*models.Mock, poolCache **outsideRuleAPoolMetaCache, baseOpts dynamicval.Options, maskInlineNumbers bool) bool {
 	if isGenericOutsideHandshakeOrLogin(liveRaw) {
 		return false
 	}
@@ -2739,6 +2790,10 @@ func outsideRuleAViolatesReadFilterOnlyOneGuard(mockDb integrations.MockMemDb, c
 	// Check per-place distinct recorded values at each differing place di
 	// across pre-parsed pool recordings for this statement/table/key template.
 	liveTmpl := extractOutsideReadSQLTemplate(liveRaw)
+	liveKeyTmpl := liveTmpl
+	if maskInlineNumbers {
+		liveKeyTmpl = maskOutsideTemplatePlainNumbers(liveTmpl)
+	}
 	perPlace := make([]map[string]struct{}, len(diffIdxs))
 	for k, di := range diffIdxs {
 		perPlace[k] = map[string]struct{}{recSlots[di].val: {}}
@@ -2753,8 +2808,14 @@ func outsideRuleAViolatesReadFilterOnlyOneGuard(mockDb integrations.MockMemDb, c
 		if !outsideTargetsMatch(entry.target.targets, liveT.targets, liveT.kind, mOpts) {
 			return false
 		}
-		if liveTmpl != "" && entry.tmpl != liveTmpl {
-			return false
+		if liveKeyTmpl != "" {
+			entryTmpl := entry.tmpl
+			if maskInlineNumbers {
+				entryTmpl = entry.tmplNumMasked
+			}
+			if entryTmpl != liveKeyTmpl {
+				return false
+			}
 		}
 		if len(entry.slots) != len(liveSlots) {
 			return false
@@ -2782,14 +2843,22 @@ func outsideRuleAViolatesReadFilterOnlyOneGuard(mockDb integrations.MockMemDb, c
 		}
 		return false
 	}
-	if meta.byKey != nil && liveTmpl != "" {
+	var bucketMap map[outsideRuleAPoolBucketKey][]int
+	if !outsideRuleABypassFastPathForTest.Load() {
+		if maskInlineNumbers {
+			bucketMap = meta.byKeyNumMasked
+		} else {
+			bucketMap = meta.byKey
+		}
+	}
+	if bucketMap != nil && liveKeyTmpl != "" {
 		bKey := outsideRuleAPoolBucketKey{
 			kind:      liveT.kind,
 			verb:      liveT.verb,
-			tmpl:      liveTmpl,
+			tmpl:      liveKeyTmpl,
 			slotCount: len(liveSlots),
 		}
-		for _, idx := range meta.byKey[bKey] {
+		for _, idx := range bucketMap[bKey] {
 			if checkEntry(&meta.entries[idx]) {
 				return true
 			}

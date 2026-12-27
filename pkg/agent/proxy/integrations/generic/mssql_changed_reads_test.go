@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/rand"
+	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -73,6 +75,30 @@ func buildTDSPauseRPCBigInt(stmt, paramDecl, paramName string, val int64) []byte
 	binary.BigEndian.PutUint16(hdr[2:4], uint16(8+len(body)))
 	hdr[6] = 1
 	return append(hdr, body...)
+}
+
+// buildTDSSQLBatch builds a real MS-TDS 0x01 SQL_BATCH packet with TDS 7.2
+// ALL_HEADERS and UTF-16LE SQL text (matching pymssql / ad-hoc SQL batches).
+func buildTDSSQLBatch(sql string) []byte {
+	u16 := utf16.Encode([]rune(sql))
+	u16Bytes := make([]byte, len(u16)*2)
+	for i, r := range u16 {
+		binary.LittleEndian.PutUint16(u16Bytes[i*2:], r)
+	}
+	allHdrs := make([]byte, 22)
+	binary.LittleEndian.PutUint32(allHdrs[0:4], 22)
+	binary.LittleEndian.PutUint32(allHdrs[4:8], 18)
+	binary.LittleEndian.PutUint16(allHdrs[8:10], 0x0002)
+	binary.LittleEndian.PutUint32(allHdrs[18:22], 1)
+	pktLen := 8 + len(allHdrs) + len(u16Bytes)
+	pkt := make([]byte, 8, pktLen)
+	pkt[0] = 0x01 // SQL_BATCH
+	pkt[1] = 0x01 // EOM
+	binary.BigEndian.PutUint16(pkt[2:4], uint16(pktLen))
+	pkt[6] = 0x01
+	pkt = append(pkt, allHdrs...)
+	pkt = append(pkt, u16Bytes...)
+	return pkt
 }
 
 // buildTDSTabularResp builds a valid MS-TDS 0x04 tabular result packet carrying
@@ -811,6 +837,345 @@ func TestMSSQLChangedReads_R2_BlockersAndParity(t *testing.T) {
 			if fastRes[i] != fullRes[i] {
 				t.Fatalf("random parity mismatch at step %d: fast=%q full=%q", i, fastRes[i], fullRes[i])
 			}
+		}
+	})
+}
+
+// TestMSSQLChangedReads_R3_BlockersAndParity covers every finding in R2 review:
+//   - N1: inline SQL_BATCH (0x01) plain numbers with equal answers are served
+//     inside an open test while inline distinct-answer entity IDs stay refused.
+//   - N2 (Q17): bypass switch turns off both byKey/byKeyNumMasked and the O(1)
+//     pre-filter; 60 seeded random steps mixing RPC + SQL_BATCH + consuming
+//     present-pause reads prove exact parity on ok/refusal, chosen mock name,
+//     response payload, and sorted used-name sets after every step.
+//   - F3: Stage 2 fallback prefers unused recordings before already-used ones.
+//   - F4: 8-goroutine concurrent -race safety on the consuming Stage 1 path.
+//   - Q20: single-shape A, A, B isolation inside an open test.
+func TestMSSQLChangedReads_R3_BlockersAndParity(t *testing.T) {
+	logger := zap.NewNop()
+	ctx := context.Background()
+	meta := map[string]string{"type": "Generic"}
+
+	base := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	liveNow := base.Add(time.Hour)
+	windows := []models.TestWindow{
+		{TestCase: "test-1", Start: base.Add(10 * time.Second), End: base.Add(15 * time.Second)},
+		{TestCase: "test-2", Start: base.Add(25 * time.Second), End: base.Add(30 * time.Second)},
+	}
+	t1Own := makeTDSGenericMock("t1-own", buildTDSPauseRPC("SELECT 1 FROM dbo.t1 WHERE id=@p1", "@p1 nvarchar(4000)", []string{"@p1"}, []string{"t1"}),
+		buildTDSTabularResp(11, 1, "t1-resp"), base.Add(12*time.Second), meta, models.LifetimePerTest)
+	t2Own := makeTDSGenericMock("t2-own", buildTDSPauseRPC("SELECT 1 FROM dbo.t2 WHERE id=@p1", "@p1 nvarchar(4000)", []string{"@p1"}, []string{"t2"}),
+		buildTDSTabularResp(12, 1, "t2-resp"), base.Add(27*time.Second), meta, models.LifetimePerTest)
+
+	t.Run("sql_batch_inline_counter_served_and_inline_id_refused_in_open_test", func(t *testing.T) {
+		p0Cnt1 := makeTDSGenericMock("p0-sql-cnt-1",
+			buildTDSSQLBatch("SELECT n FROM v_more_rdc6 WHERE n = 1 AND cnt <> 201"),
+			buildTDSTabularResp(51, 1, "row-rdc6"), base.Add(100*time.Millisecond), meta, models.LifetimeSession)
+		p0Cnt2 := makeTDSGenericMock("p0-sql-cnt-2",
+			buildTDSSQLBatch("SELECT n FROM v_more_rdc6 WHERE n = 1 AND cnt <> 202"),
+			buildTDSTabularResp(52, 2, "row-rdc6"), base.Add(200*time.Millisecond), meta, models.LifetimeSession)
+		p0ID := makeTDSGenericMock("p0-sql-id-1",
+			buildTDSSQLBatch("SELECT value FROM dbo.own WHERE id = 1000001"),
+			buildTDSTabularResp(61, 1, "own-1000001"), base.Add(300*time.Millisecond), meta, models.LifetimeSession)
+		p1ID := makeTDSGenericMock("p1-sql-id-2",
+			buildTDSSQLBatch("SELECT value FROM dbo.own WHERE id = 1000002"),
+			buildTDSTabularResp(62, 1, "own-1000002"), base.Add(20*time.Second), meta, models.LifetimeSession)
+		pool := []*models.Mock{p0Cnt1, p0Cnt2, p0ID, p1ID}
+		poolNames := []string{p0Cnt1.Name, p0Cnt2.Name, p0ID.Name, p1ID.Name}
+
+		mm := proxy.NewMockManager(nil, nil, logger)
+		defer mm.Close()
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.StageExactBackground(models.RecordedWithS12Routing)
+		mm.SeedRecordedWindows(windows)
+		mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, pool, models.BaseTime, liveNow.Add(time.Hour))
+		mm.ServeExactBackground(models.RecordedWithS12Routing, poolNames, poolNames)
+		mm.ServeExactPool(models.PoolKeyNone, poolNames)
+		mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+		mm.ServeExactPool(models.PoolKeyNone, poolNames)
+		mm.ServeExactTest("test-2", []*models.Mock{t2Own})
+
+		// Inline SQL_BATCH counter with equal canonical answers MUST be served in Test 2.
+		liveCnt := buildTDSSQLBatch("SELECT n FROM v_more_rdc6 WHERE n = 1 AND cnt <> 50021")
+		ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{liveCnt}, mm)
+		if err != nil || !ok {
+			t.Fatalf("inline SQL_BATCH counter MUST be served in open Test 2 (ok=%v err=%v)", ok, err)
+		}
+		if got := decodeTDSPauseResp(resp); len(got) < 8 || got[8:] != "row-rdc6" {
+			t.Fatalf("inline SQL_BATCH counter: got %q, want %q", got, "row-rdc6")
+		}
+
+		// Inline SQL_BATCH entity ID with distinct answers across pauses MUST be refused in Test 2.
+		liveUnknownID := buildTDSSQLBatch("SELECT value FROM dbo.own WHERE id = 9999999")
+		if ok, resp, _ := generic.FuzzyMatchForTest(ctx, logger, [][]byte{liveUnknownID}, mm); ok {
+			t.Fatalf("inline SQL_BATCH distinct-answer entity ID MUST refuse live 9999999 in Test 2, got %q", decodeTDSPauseResp(resp))
+		}
+	})
+
+	t.Run("random_fast_vs_full_parity_names_refusals_used_marks_with_sql_batch", func(t *testing.T) {
+		rpcCntStmt := "SELECT n FROM v_more_rdc6 WHERE n = 1 AND cnt <> @p1"
+		rpcIDStmt := "SELECT value FROM dbo.own WHERE id = @p1"
+		p1UUIDStmt := "SELECT val FROM dbo.p1_uuid WHERE req_id = @p1"
+
+		var pool []*models.Mock
+		spidToName := make(map[uint16]string, 20)
+		addMock := func(name string, req []byte, spid uint16, pktID byte, body string, ts time.Time) {
+			spidToName[spid] = name
+			pool = append(pool, makeTDSGenericMock(name, req, buildTDSTabularResp(spid, pktID, body), ts, meta, models.LifetimeSession))
+		}
+		for j := 1; j <= 4; j++ {
+			addMock(fmt.Sprintf("p0-rpc-cnt-%d", j),
+				buildTDSPauseRPCBigInt(rpcCntStmt, "@p1 bigint", "@p1", int64(100+j)),
+				uint16(100+j), byte(j), "row-rpc-cnt", base.Add(time.Duration(100+j)*time.Millisecond))
+		}
+		for j := 1; j <= 4; j++ {
+			addMock(fmt.Sprintf("p0-sql-cnt-%d", j),
+				buildTDSSQLBatch(fmt.Sprintf("SELECT n FROM v_more_rdc6 WHERE n = 1 AND cnt <> %d", 200+j)),
+				uint16(200+j), byte(j), "row-sql-cnt", base.Add(time.Duration(200+j)*time.Millisecond))
+		}
+		for j := 1; j <= 4; j++ {
+			addMock(fmt.Sprintf("p1-uuid-%d", j),
+				buildTDSPauseRPC(p1UUIDStmt, "@p1 nvarchar(4000)", []string{"@p1"}, []string{fmt.Sprintf("44444444-4444-4444-8444-0000000000%02d", j)}),
+				uint16(300+j), byte(j), fmt.Sprintf("u-r%d", j), base.Add(time.Duration(18+j)*time.Second))
+		}
+		addMock("p0-rpc-id-1", buildTDSPauseRPCBigInt(rpcIDStmt, "@p1 bigint", "@p1", 1000001),
+			401, 1, "own-1000001", base.Add(300*time.Millisecond))
+		addMock("p1-rpc-id-2", buildTDSPauseRPCBigInt(rpcIDStmt, "@p1 bigint", "@p1", 1000002),
+			402, 1, "own-1000002", base.Add(17*time.Second))
+		addMock("p0-sql-id-1", buildTDSSQLBatch("SELECT value FROM dbo.own WHERE id = 2000001"),
+			501, 1, "sql-own-2000001", base.Add(350*time.Millisecond))
+		addMock("p1-sql-id-2", buildTDSSQLBatch("SELECT value FROM dbo.own WHERE id = 2000002"),
+			502, 1, "sql-own-2000002", base.Add(17500*time.Millisecond))
+
+		poolNames := make([]string, 0, len(pool))
+		for _, m := range pool {
+			poolNames = append(poolNames, m.Name)
+		}
+
+		usedSnapshot := func(mm *proxy.MockManager) string {
+			seen := make(map[string]struct{}, len(poolNames))
+			for _, name := range poolNames {
+				if mm.IsOutsidePoolUsed(name) {
+					seen[name] = struct{}{}
+				}
+			}
+			for _, m := range mm.SpentBackground(models.GENERIC) {
+				if m != nil && m.Name != "" {
+					seen[m.Name] = struct{}{}
+				}
+			}
+			names := make([]string, 0, len(seen))
+			for n := range seen {
+				names = append(names, n)
+			}
+			sort.Strings(names)
+			return strings.Join(names, ",")
+		}
+
+		type stepRec struct {
+			ok      bool
+			name    string
+			payload string
+			used    string
+		}
+
+		runSeq := func(bypass bool) ([]stepRec, int, int, int, int) {
+			prev := generic.SetOutsideRuleABypassFastPathForTest(bypass)
+			defer generic.SetOutsideRuleABypassFastPathForTest(prev)
+
+			mm := proxy.NewMockManager(nil, nil, logger)
+			defer mm.Close()
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+			mm.StageExactBackground(models.RecordedWithS12Routing)
+			mm.SeedRecordedWindows(windows)
+			mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, pool, models.BaseTime, liveNow.Add(time.Hour))
+			mm.ServeExactBackground(models.RecordedWithS12Routing, poolNames, poolNames)
+			mm.ServeExactPool(models.PoolKeyNone, poolNames)
+
+			rng := rand.New(rand.NewSource(2026122703))
+			out := make([]stepRec, 0, 60)
+			var rpcCntHits, sqlCntHits, uuidHits, refusals int
+			for step := 0; step < 60; step++ {
+				if step == 20 {
+					mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+					mm.ServeExactPool(models.PoolKeyNone, poolNames)
+				}
+				if step == 30 {
+					mm.ServeExactTest("test-2", []*models.Mock{t2Own})
+				}
+				var req []byte
+				kind := rng.Intn(5)
+				switch kind {
+				case 0:
+					req = buildTDSPauseRPCBigInt(rpcCntStmt, "@p1 bigint", "@p1", int64(50000+rng.Intn(1000)))
+				case 1:
+					req = buildTDSSQLBatch(fmt.Sprintf("SELECT n FROM v_more_rdc6 WHERE n = 1 AND cnt <> %d", 60000+rng.Intn(1000)))
+				case 2:
+					req = buildTDSPauseRPC(p1UUIDStmt, "@p1 nvarchar(4000)", []string{"@p1"}, []string{fmt.Sprintf("55555555-5555-4555-8555-00000000%04d", step+1)})
+				case 3:
+					req = buildTDSPauseRPCBigInt(rpcIDStmt, "@p1 bigint", "@p1", int64(9000000+rng.Intn(1000)))
+				default:
+					req = buildTDSSQLBatch(fmt.Sprintf("SELECT value FROM dbo.own WHERE id = %d", 8000000+rng.Intn(1000)))
+				}
+				ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{req}, mm)
+				if err != nil {
+					t.Fatalf("bypass=%v step=%d unexpected err=%v", bypass, step, err)
+				}
+				rec := stepRec{ok: ok, used: usedSnapshot(mm)}
+				if !ok {
+					refusals++
+				} else {
+					raw := decodeTDSPauseResp(resp)
+					if len(raw) >= 8 {
+						spid := binary.BigEndian.Uint16([]byte(raw)[4:6])
+						rec.name = spidToName[spid]
+						rec.payload = raw[8:]
+					}
+					switch kind {
+					case 0:
+						rpcCntHits++
+					case 1:
+						sqlCntHits++
+					case 2:
+						uuidHits++
+					}
+				}
+				out = append(out, rec)
+			}
+			return out, rpcCntHits, sqlCntHits, uuidHits, refusals
+		}
+
+		fastRes, fRPC, fSQL, fUUID, fRef := runSeq(false)
+		fullRes, uRPC, uSQL, uUUID, uRef := runSeq(true)
+		if fRPC == 0 || fSQL == 0 || fUUID == 0 || fRef == 0 {
+			t.Fatalf("parity test did not exercise all branches: rpc=%d sql=%d uuid=%d ref=%d", fRPC, fSQL, fUUID, fRef)
+		}
+		if fRPC != uRPC || fSQL != uSQL || fUUID != uUUID || fRef != uRef {
+			t.Fatalf("branch hit counts differ: fast=(%d,%d,%d,%d) full=(%d,%d,%d,%d)", fRPC, fSQL, fUUID, fRef, uRPC, uSQL, uUUID, uRef)
+		}
+		for i := range fastRes {
+			if fastRes[i] != fullRes[i] {
+				t.Fatalf("random parity mismatch at step %d:\n  fast=%+v\n  full=%+v", i, fastRes[i], fullRes[i])
+			}
+		}
+	})
+
+	t.Run("stage2_unused_before_used_consuming_stage1_race_and_one_shape_aab", func(t *testing.T) {
+		// (a) F3: Stage 2 fallback prefers unused recordings before already-used ones.
+		fbStmt := "SELECT val FROM dbo.f3_fallback WHERE req_id = @p1"
+		u1 := makeTDSGenericMock("f3-u1", buildTDSPauseRPC(fbStmt, "@p1 nvarchar(4000)", []string{"@p1"}, []string{"aaaaaaaa-aaaa-4aaa-8aaa-000000000001"}),
+			buildTDSTabularResp(71, 1, "f3-r1"), base.Add(100*time.Millisecond), meta, models.LifetimeSession)
+		u2 := makeTDSGenericMock("f3-u2", buildTDSPauseRPC(fbStmt, "@p1 nvarchar(4000)", []string{"@p1"}, []string{"aaaaaaaa-aaaa-4aaa-8aaa-000000000002"}),
+			buildTDSTabularResp(72, 2, "f3-r2"), base.Add(200*time.Millisecond), meta, models.LifetimeSession)
+
+		// (b) F4: 8 unused present-pause recordings for concurrent consuming Stage 1 under -race.
+		raceStmt := "SELECT val FROM dbo.f4_race WHERE req_id = @p1"
+		var raceMocks []*models.Mock
+		for j := 1; j <= 8; j++ {
+			raceMocks = append(raceMocks, makeTDSGenericMock(fmt.Sprintf("f4-c%d", j),
+				buildTDSPauseRPC(raceStmt, "@p1 nvarchar(4000)", []string{"@p1"}, []string{fmt.Sprintf("bbbbbbbb-bbbb-4bbb-8bbb-0000000000%02d", j)}),
+				buildTDSTabularResp(uint16(80+j), byte(j), fmt.Sprintf("f4-v%d", j)), base.Add(time.Duration(16+j)*time.Second), meta, models.LifetimeSession))
+		}
+
+		// (c) Q20: Single-shape A, A, B isolation inside an open test.
+		aabStmt := "SELECT value FROM dbo.q20_aab WHERE id = @p1"
+		aabA := makeTDSGenericMock("q20-a", buildTDSPauseRPCBigInt(aabStmt, "@p1 bigint", "@p1", 1001),
+			buildTDSTabularResp(91, 1, "val-A"), base.Add(18*time.Second), meta, models.LifetimeSession)
+		aabB := makeTDSGenericMock("q20-b", buildTDSPauseRPCBigInt(aabStmt, "@p1 bigint", "@p1", 1002),
+			buildTDSTabularResp(92, 2, "val-B"), base.Add(19*time.Second), meta, models.LifetimeSession)
+
+		pool := append([]*models.Mock{u1, u2, aabA, aabB}, raceMocks...)
+		poolNames := make([]string, 0, len(pool))
+		for _, m := range pool {
+			poolNames = append(poolNames, m.Name)
+		}
+
+		mm := proxy.NewMockManager(nil, nil, logger)
+		defer mm.Close()
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.StageExactBackground(models.RecordedWithS12Routing)
+		mm.SeedRecordedWindows(windows)
+		mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, pool, models.BaseTime, liveNow.Add(time.Hour))
+		mm.ServeExactBackground(models.RecordedWithS12Routing, poolNames, poolNames)
+		mm.ServeExactPool(models.PoolKeyNone, poolNames)
+		// Consume u1 during startup via a real match call; leave u2 unused.
+		u1StartReq := buildTDSPauseRPC(fbStmt, "@p1 nvarchar(4000)", []string{"@p1"}, []string{"aaaaaaaa-aaaa-4aaa-8aaa-000000000001"})
+		if okStart, respStart, errStart := generic.FuzzyMatchForTest(ctx, logger, [][]byte{u1StartReq}, mm); errStart != nil || !okStart {
+			t.Fatalf("F3 startup consume of u1 failed: ok=%v err=%v", okStart, errStart)
+		} else if got := decodeTDSPauseResp(respStart); len(got) < 8 || got[8:] != "f3-r1" {
+			t.Fatalf("F3 startup consume of u1 got %q, want f3-r1", got)
+		}
+		mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+		mm.ServeExactPool(models.PoolKeyNone, poolNames)
+		mm.ServeExactTest("test-2", []*models.Mock{t2Own})
+
+		// Verify F3: u2 (unused) MUST be served before u1 (used).
+		reqF3 := buildTDSPauseRPC(fbStmt, "@p1 nvarchar(4000)", []string{"@p1"}, []string{"cccccccc-cccc-4ccc-8ccc-000000000099"})
+		ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{reqF3}, mm)
+		if err != nil || !ok {
+			t.Fatalf("F3 Stage 2 fallback failed: ok=%v err=%v", ok, err)
+		}
+		if got := decodeTDSPauseResp(resp); len(got) < 8 || got[8:] != "f3-r2" {
+			t.Fatalf("F3 Stage 2 must prefer unused u2 (f3-r2) over used u1 (f3-r1), got %q", got)
+		}
+
+		// Verify Q20: single-shape A, A, B - second A must NOT steal B's recording.
+		reqA := buildTDSPauseRPCBigInt(aabStmt, "@p1 bigint", "@p1", 1001)
+		reqB := buildTDSPauseRPCBigInt(aabStmt, "@p1 bigint", "@p1", 1002)
+		for i, step := range []struct {
+			req  []byte
+			want string
+		}{
+			{reqA, "val-A"},
+			{reqA, "val-A"},
+			{reqB, "val-B"},
+		} {
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{step.req}, mm)
+			if err != nil || !ok {
+				t.Fatalf("Q20 step %d failed: ok=%v err=%v", i+1, ok, err)
+			}
+			if got := decodeTDSPauseResp(resp); len(got) < 8 || got[8:] != step.want {
+				t.Fatalf("Q20 step %d: got %q, want %q", i+1, got, step.want)
+			}
+		}
+
+		// Verify F4: 8 goroutines concurrently calling the consuming Stage 1 path under -race.
+		var wg sync.WaitGroup
+		gotVals := make(chan string, 8)
+		errCh := make(chan error, 8)
+		for g := 0; g < 8; g++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				req := buildTDSPauseRPC(raceStmt, "@p1 nvarchar(4000)", []string{"@p1"}, []string{fmt.Sprintf("dddddddd-dddd-4ddd-8ddd-0000000000%02d", id+1)})
+				ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{req}, mm)
+				if err != nil || !ok {
+					errCh <- fmt.Errorf("F4 consuming goroutine %d failed: ok=%v err=%v", id, ok, err)
+					return
+				}
+				raw := decodeTDSPauseResp(resp)
+				if len(raw) < 8 {
+					errCh <- fmt.Errorf("F4 consuming goroutine %d short resp %q", id, raw)
+					return
+				}
+				gotVals <- raw[8:]
+			}(g)
+		}
+		wg.Wait()
+		close(errCh)
+		close(gotVals)
+		for cerr := range errCh {
+			t.Fatal(cerr)
+		}
+		seenF4 := make(map[string]int, 8)
+		for v := range gotVals {
+			seenF4[v]++
+		}
+		if len(seenF4) != 8 {
+			t.Fatalf("F4 consuming Stage 1 concurrency expected 8 distinct recordings consumed, got %d (%v)", len(seenF4), seenF4)
 		}
 	})
 }

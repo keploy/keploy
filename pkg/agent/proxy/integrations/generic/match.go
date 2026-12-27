@@ -1057,10 +1057,15 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 												if err := ctx.Err(); err != nil {
 													return false, nil, err
 												}
+												if !tryClaimOutsideServedOnDB(mockDb, chosenRead) {
+													markRefused(&refused, chosenRead)
+													continue
+												}
 												updatedRead := *chosenRead
 												updatedRead.TestModeInfo.IsFiltered = false
 												updatedRead.TestModeInfo.SortOrder = pkg.GetNextSortNum()
 												if !consumeGenericMock(serving, mockDb, chosenRead, &updatedRead, useOutsidePool, false) {
+													unclaimOutsideServedOnDB(mockDb, chosenRead)
 													echo.invalidateStagedSnapshot(snapScopeKey, gen)
 													markRefused(&refused, chosenRead)
 													continue
@@ -1068,7 +1073,6 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 												if shouldMarkBgGoneInSnap(mockDb, chosenRead) {
 													snap.markGone(chosenRead)
 												}
-												markOutsideServedOnDB(mockDb, chosenRead)
 												noteGenericBgServed(logger, mockDb, chosenRead)
 											}
 											finalizeOpenTestOutsideReadServe(ctx, logger, mockDb, reqBuff, chosenRead, shapeKeyRead, markSecondLookRead)
@@ -1886,14 +1890,18 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 									if err := ctx.Err(); err != nil {
 										return false, nil, err
 									}
+									if !tryClaimOutsideServedOnDB(mockDb, chosenRead) {
+										markRefused(&refused, chosenRead)
+										continue
+									}
 									updatedRead := *chosenRead
 									updatedRead.TestModeInfo.IsFiltered = false
 									updatedRead.TestModeInfo.SortOrder = pkg.GetNextSortNum()
 									if !consumeGenericMock(serving, mockDb, chosenRead, &updatedRead, useOutsidePool, false) {
+										unclaimOutsideServedOnDB(mockDb, chosenRead)
 										markRefused(&refused, chosenRead)
 										continue
 									}
-									markOutsideServedOnDB(mockDb, chosenRead)
 									noteGenericBgServed(logger, mockDb, chosenRead)
 								}
 								finalizeOpenTestOutsideReadServe(ctx, logger, mockDb, reqBuff, chosenRead, shapeKeyRead, markSecondLookRead)
@@ -2140,14 +2148,18 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 									if err := ctx.Err(); err != nil {
 										return false, nil, err
 									}
+									if !tryClaimOutsideServedOnDB(mockDb, chosenRead) {
+										markRefused(&refused, chosenRead)
+										continue
+									}
 									updatedRead := *chosenRead
 									updatedRead.TestModeInfo.IsFiltered = false
 									updatedRead.TestModeInfo.SortOrder = pkg.GetNextSortNum()
 									if !consumeGenericMock(serving, mockDb, chosenRead, &updatedRead, useOutsidePool, false) {
+										unclaimOutsideServedOnDB(mockDb, chosenRead)
 										markRefused(&refused, chosenRead)
 										continue
 									}
-									markOutsideServedOnDB(mockDb, chosenRead)
 									noteGenericBgServed(logger, mockDb, chosenRead)
 								}
 								finalizeOpenTestOutsideReadServe(ctx, logger, mockDb, reqBuff, chosenRead, shapeKeyRead, markSecondLookRead)
