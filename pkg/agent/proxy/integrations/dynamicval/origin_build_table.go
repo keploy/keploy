@@ -165,17 +165,24 @@ func (e *originResolvedEntry) isOutside() bool {
 //     memory ~4-5x smaller than separate Go maps while producing bit-for-bit
 //     identical frozen tables regardless of mock arrival order.
 type originBuildTable struct {
-	bufKeys     []uint64
-	bufOrdIdx   []uint16
-	bufState    []uint8
-	bufLen      int
-	bufOrds     []int64
-	bufLastOrd  int64
-	bufLastIdx  uint16
-	runs        []originRun
-	runEntries  int
-	runRespHint int
-	extra       map[uint64]originExtraOrders
+	bufKeys        []uint64
+	bufOrdIdx      []uint16
+	bufState       []uint8
+	bufLen         int
+	bufReq         int
+	bufResp        int
+	bufOrds        []int64
+	bufLastOrd     int64
+	bufLastIdx     uint16
+	runs           []originRun
+	runEntries     int
+	runReq         int
+	runResp        int
+	runRespHint    int
+	extra          map[uint64]originExtraOrders
+	extraReq       int
+	extraResp      int
+	extraFirstMock int
 }
 
 func (t *originBuildTable) isEmpty() bool {
@@ -187,6 +194,8 @@ func (t *originBuildTable) reset() {
 		clear(t.bufState)
 	}
 	t.bufLen = 0
+	t.bufReq = 0
+	t.bufResp = 0
 	if len(t.bufOrds) > 0 {
 		t.bufOrds = t.bufOrds[:1]
 		t.bufOrds[0] = 0
@@ -195,10 +204,15 @@ func (t *originBuildTable) reset() {
 	t.bufLastIdx = 0
 	t.runs = nil
 	t.runEntries = 0
+	t.runReq = 0
+	t.runResp = 0
 	t.runRespHint = 0
 	if len(t.extra) > 0 {
 		clear(t.extra)
 	}
+	t.extraReq = 0
+	t.extraResp = 0
+	t.extraFirstMock = 0
 }
 
 func (t *originBuildTable) release() {
@@ -206,13 +220,65 @@ func (t *originBuildTable) release() {
 	t.bufOrdIdx = nil
 	t.bufState = nil
 	t.bufLen = 0
+	t.bufReq = 0
+	t.bufResp = 0
 	t.bufOrds = nil
 	t.bufLastOrd = 0
 	t.bufLastIdx = 0
 	t.runs = nil
 	t.runEntries = 0
+	t.runReq = 0
+	t.runResp = 0
 	t.runRespHint = 0
 	t.extra = nil
+	t.extraReq = 0
+	t.extraResp = 0
+	t.extraFirstMock = 0
+}
+
+func (t *originBuildTable) setExtra(h uint64, ex originExtraOrders) {
+	if t.extra == nil {
+		t.extra = make(map[uint64]originExtraOrders, 16)
+	}
+	if prev, ok := t.extra[h]; ok {
+		if prev.hasReq {
+			t.extraReq--
+		}
+		if prev.hasResp {
+			t.extraResp--
+		}
+		if prev.hasFirstMock {
+			t.extraFirstMock--
+		}
+	}
+	if ex.hasReq {
+		t.extraReq++
+	}
+	if ex.hasResp {
+		t.extraResp++
+	}
+	if ex.hasFirstMock {
+		t.extraFirstMock++
+	}
+	t.extra[h] = ex
+}
+
+func (t *originBuildTable) deleteExtra(h uint64) {
+	if t.extra == nil {
+		return
+	}
+	if prev, ok := t.extra[h]; ok {
+		if prev.hasReq {
+			t.extraReq--
+		}
+		if prev.hasResp {
+			t.extraResp--
+		}
+		if prev.hasFirstMock {
+			t.extraFirstMock--
+		}
+		delete(t.extra, h)
+	}
 }
 
 func (t *originBuildTable) ensureBuf(minEntries int) {
@@ -347,6 +413,7 @@ func (t *originBuildTable) recordReqOrder(h uint64, reqOrder int64) {
 	if !existed || (st&(originSlotHasReq|originSlotHasResp|originSlotHasExtra) == 0) {
 		t.bufState[idx] = st | originSlotHasReq
 		t.bufOrdIdx[idx] = t.internBufOrd(reqOrder)
+		t.bufReq++
 		return
 	}
 	if st&originSlotHasExtra != 0 {
@@ -355,7 +422,7 @@ func (t *originBuildTable) recordReqOrder(h uint64, reqOrder int64) {
 		if !ex.hasReq || reqOrder < ex.firstReq {
 			ex.firstReq = reqOrder
 			ex.hasReq = true
-			t.extra[h] = ex
+			t.setExtra(h, ex)
 		}
 		return
 	}
@@ -392,6 +459,7 @@ func (t *originBuildTable) recordRespOrder(h uint64, extraFlags uint8, startOrd,
 		if inlineOK {
 			t.bufState[idx] = st | originSlotHasResp
 			t.bufOrdIdx[idx] = t.internBufOrd(respOrder)
+			t.bufResp++
 			return
 		}
 		t.promoteToExtra(h, idx, st, originExtraOrders{
@@ -416,7 +484,7 @@ func (t *originBuildTable) recordRespOrder(h uint64, extraFlags uint8, startOrd,
 				ex.firstRespStart = startOrd
 			}
 		}
-		t.extra[h] = ex
+		t.setExtra(h, ex)
 		return
 	}
 	if st&originSlotHasReq == 0 {
@@ -460,8 +528,12 @@ func (t *originBuildTable) recordRespOrder(h uint64, extraFlags uint8, startOrd,
 }
 
 func (t *originBuildTable) promoteToExtra(h uint64, idx int, st uint8, ex originExtraOrders) {
-	if t.extra == nil {
-		t.extra = make(map[uint64]originExtraOrders, 16)
+	oldSt := t.bufState[idx]
+	if oldSt&originSlotHasReq != 0 {
+		t.bufReq--
+	}
+	if oldSt&originSlotHasResp != 0 {
+		t.bufResp--
 	}
 	if existing, ok := t.extra[h]; ok {
 		if ex.hasReq {
@@ -490,7 +562,7 @@ func (t *originBuildTable) promoteToExtra(h uint64, idx int, st uint8, ex origin
 		}
 		ex = existing
 	}
-	t.extra[h] = ex
+	t.setExtra(h, ex)
 	t.bufState[idx] = (st &^ (originSlotHasReq | originSlotHasResp)) | originSlotHasExtra
 	t.bufOrdIdx[idx] = 0
 }
@@ -535,6 +607,13 @@ func (t *originBuildTable) recordLegacyMock(h uint64, mockName string, mh uint64
 
 func (t *originBuildTable) deleteBufSlot(idx int) {
 	mask := uint64(len(t.bufKeys) - 1)
+	oldSt := t.bufState[idx]
+	if oldSt&originSlotHasReq != 0 {
+		t.bufReq--
+	}
+	if oldSt&originSlotHasResp != 0 {
+		t.bufResp--
+	}
 	t.bufLen--
 	// Knuth Algorithm R backward-shift deletion (tombstone-free).
 	cur := idx
@@ -566,11 +645,16 @@ func (t *originBuildTable) pruneCompactCalDate(h uint64) (prevFlags uint8, found
 	}
 	prevFlags = resolved.flags
 	keepInbound := prevFlags&originBitInbound != 0
-	if t.extra != nil {
-		delete(t.extra, h)
-	}
+	t.deleteExtra(h)
 	if idx, inBuf := t.findBuf(h); inBuf {
 		if keepInbound {
+			oldSt := t.bufState[idx]
+			if oldSt&originSlotHasReq != 0 {
+				t.bufReq--
+			}
+			if oldSt&originSlotHasResp != 0 {
+				t.bufResp--
+			}
 			t.bufState[idx] = originBitOutside | originBitInbound
 			t.bufOrdIdx[idx] = 0
 		} else {
@@ -580,12 +664,20 @@ func (t *originBuildTable) pruneCompactCalDate(h uint64) (prevFlags uint8, found
 	for r := range t.runs {
 		run := &t.runs[r]
 		if ci, pos, hit := findInRun(run, h); hit && run.chunks[ci].state[pos] != 0 {
+			oldSt := run.chunks[ci].state[pos]
+			if oldSt&originSlotHasReq != 0 {
+				t.runReq--
+			}
+			if oldSt&originSlotHasResp != 0 {
+				t.runResp--
+			}
 			if keepInbound {
 				run.chunks[ci].state[pos] = originBitOutside | originBitInbound
 				run.chunks[ci].ordIdx[pos] = 0
 			} else {
 				run.chunks[ci].state[pos] = 0
 				run.chunks[ci].ordIdx[pos] = 0
+				t.runEntries--
 			}
 		}
 	}
@@ -594,6 +686,12 @@ func (t *originBuildTable) pruneCompactCalDate(h uint64) (prevFlags uint8, found
 
 func (t *originBuildTable) flushBufToRun() {
 	if t.bufLen == 0 {
+		if len(t.bufOrds) > 0 {
+			t.bufOrds = t.bufOrds[:1]
+			t.bufOrds[0] = 0
+		}
+		t.bufLastOrd = 0
+		t.bufLastIdx = 0
 		return
 	}
 	type sortItem struct {
@@ -655,10 +753,14 @@ func (t *originBuildTable) flushBufToRun() {
 		ords:   ords,
 	})
 	t.runEntries += len(items)
+	t.runReq += t.bufReq
+	t.runResp += t.bufResp
 	t.runRespHint += respCount
 
 	clear(t.bufState)
 	t.bufLen = 0
+	t.bufReq = 0
+	t.bufResp = 0
 	t.bufOrds = t.bufOrds[:1]
 	t.bufOrds[0] = 0
 	t.bufLastOrd = 0
@@ -735,6 +837,8 @@ func (t *originBuildTable) compactRuns() {
 	}
 	var newRuns []originRun
 	newTotal := 0
+	newReq := 0
+	newResp := 0
 	newRespHint := 0
 	var curChunks []originRunChunk
 	var chunkKeys []uint64
@@ -801,33 +905,47 @@ func (t *originBuildTable) compactRuns() {
 		var oidx uint16
 		switch {
 		case e.hasReq && e.hasResp:
-			if t.extra == nil {
-				t.extra = make(map[uint64]originExtraOrders, 16)
-			}
 			ex := t.extra[h]
 			ex.hasReq = true
 			ex.firstReq = e.firstReq
 			ex.hasResp = true
 			ex.firstRespStart = e.firstRespStart
 			ex.firstRespEnd = e.firstRespEnd
-			t.extra[h] = ex
+			t.setExtra(h, ex)
 			st |= originSlotHasExtra
 		case e.hasReq:
 			st |= originSlotHasReq
 			oidx = internCompactOrd(e.firstReq)
+			newReq++
+			if ex, ok := t.extra[h]; ok && (ex.hasReq || ex.hasResp) {
+				if ex.hasFirstMock {
+					ex.hasReq = false
+					ex.hasResp = false
+					t.setExtra(h, ex)
+				} else {
+					t.deleteExtra(h)
+				}
+			}
 		case e.hasResp:
 			if (e.firstRespEnd > 0 && e.firstRespStart == e.firstRespEnd) || (e.firstRespEnd == 0 && e.firstRespStart == 0) {
 				st |= originSlotHasResp
 				oidx = internCompactOrd(e.firstRespEnd)
-			} else {
-				if t.extra == nil {
-					t.extra = make(map[uint64]originExtraOrders, 16)
+				newResp++
+				if ex, ok := t.extra[h]; ok && (ex.hasReq || ex.hasResp) {
+					if ex.hasFirstMock {
+						ex.hasReq = false
+						ex.hasResp = false
+						t.setExtra(h, ex)
+					} else {
+						t.deleteExtra(h)
+					}
 				}
+			} else {
 				ex := t.extra[h]
 				ex.hasResp = true
 				ex.firstRespStart = e.firstRespStart
 				ex.firstRespEnd = e.firstRespEnd
-				t.extra[h] = ex
+				t.setExtra(h, ex)
 				st |= originSlotHasExtra
 			}
 		}
@@ -849,6 +967,8 @@ func (t *originBuildTable) compactRuns() {
 	flushCompact()
 	t.runs = newRuns
 	t.runEntries = newTotal
+	t.runReq = newReq
+	t.runResp = newResp
 	t.runRespHint = newRespHint
 }
 
@@ -1093,8 +1213,13 @@ func (t *originBuildTable) freezeInto() (outside, recorded, shared []uint64, res
 	t.bufState = nil
 	t.bufOrds = nil
 	t.bufLen = 0
+	t.bufReq = 0
+	t.bufResp = 0
 	if len(t.runs) == 0 {
 		t.extra = nil
+		t.extraReq = 0
+		t.extraResp = 0
+		t.extraFirstMock = 0
 		return nil, nil, nil, nil
 	}
 	initOut := t.runRespHint
@@ -1128,25 +1253,54 @@ func (t *originBuildTable) freezeInto() (outside, recorded, shared []uint64, res
 	})
 	t.runs = nil
 	t.runEntries = 0
+	t.runReq = 0
+	t.runResp = 0
 	t.runRespHint = 0
 	t.extra = nil
+	t.extraReq = 0
+	t.extraResp = 0
+	t.extraFirstMock = 0
+	// Release any spare append growth capacity now that all build runs are freed
+	// so the frozen index retains exact-sized backing arrays.
+	outside = trimUint64Cap(outside)
+	recorded = trimUint64Cap(recorded)
+	shared = trimUint64Cap(shared)
+	respStarts = trimRespStartsCap(respStarts)
 	return outside, recorded, shared, respStarts
 }
 
-func (t *originBuildTable) estimatedBytes() int64 {
-	var n int64
-	n += int64(cap(t.bufKeys))*8 + int64(cap(t.bufOrdIdx))*2 + int64(cap(t.bufState)) + int64(cap(t.bufOrds))*8
-	for i := range t.runs {
-		r := &t.runs[i]
-		for j := range r.chunks {
-			ch := &r.chunks[j]
-			n += int64(cap(ch.keys))*8 + int64(cap(ch.ordIdx))*2 + int64(cap(ch.state))
-		}
-		n += int64(cap(r.ords)) * 8
+func trimUint64Cap(s []uint64) []uint64 {
+	if len(s) == 0 {
+		return nil
 	}
-	// Account for Freeze's output slices alongside the build runs so
-	// OriginIndexBuilder's byte budget bounds peak build+freeze RAM.
-	n += int64(t.runEntries+t.bufLen) * 16
-	n += int64(len(t.extra)) * 80
-	return n
+	if cap(s)-len(s) <= 64 {
+		return s
+	}
+	out := make([]uint64, len(s))
+	copy(out, s)
+	return out
+}
+
+func trimRespStartsCap(s []respStartEntry) []respStartEntry {
+	if len(s) == 0 {
+		return nil
+	}
+	if cap(s)-len(s) <= 32 {
+		return s
+	}
+	out := make([]respStartEntry, len(s))
+	copy(out, s)
+	return out
+}
+
+// estimatedBytes reports the build-table footprint in the same per-entry
+// budget units as the legacy 4-map representation (flags*32 +
+// firstMockHash*32 + firstReqOrder*32 + firstRespOrder*48) so the 64 MiB
+// OriginIndex build cap trips at the same dataset size and preserves identical
+// IndexIncomplete / IndexBudgetCapped behavior. O(1).
+func (t *originBuildTable) estimatedBytes() int64 {
+	return int64(t.bufLen+t.runEntries)*32 +
+		int64(t.bufReq+t.runReq+t.extraReq)*32 +
+		int64(t.bufResp+t.runResp+t.extraResp)*48 +
+		int64(t.extraFirstMock)*32
 }
