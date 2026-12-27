@@ -238,7 +238,9 @@ func TestUnfilteredWindow_EvictOverBudget_PreservesInFlightRunningTestAndUsedSta
 	mDeleted := findLive("uw-ev-0203")
 	mOwned := findLive("uw-ev-0204")
 	mUnused := findLive("uw-ev-0205")
-	if mPayload == nil || mSortUsed == nil || mDeleted == nil || mOwned == nil || mUnused == nil {
+	mLearned := findLive("uw-ev-0207")
+	mSamePtr := findLive("uw-ev-0208")
+	if mPayload == nil || mSortUsed == nil || mDeleted == nil || mOwned == nil || mUnused == nil || mLearned == nil || mSamePtr == nil {
 		t.Fatalf("missing expected resident mocks after cohort-01 admission")
 	}
 	origUnusedSort := mUnused.TestModeInfo.SortOrder
@@ -248,6 +250,17 @@ func TestUnfilteredWindow_EvictOverBudget_PreservesInFlightRunningTestAndUsedSta
 	payloadCopy.Spec.ReqBodyNoise = map[string][]string{"id": {"1"}}
 	payloadCopy.TestModeInfo.SortOrder = 888888
 	uw.NoteUpdate(mPayload, payloadCopy)
+
+	// 1b. Learned vars/binds overlay (unexported Spec.learned via SetLearned) ->
+	//     must retain ov.postServe and NEVER be evicted (B1 regression check).
+	learnedCopy := mLearned.ShallowCopy()
+	learnedCopy.Spec.SetLearned(models.MockVariables{"tok": {Recorded: "abc"}}, nil)
+	learnedCopy.TestModeInfo.SortOrder = 888889
+	uw.NoteUpdate(mLearned, learnedCopy)
+
+	// 1c. Same-pointer in-place update (old == next) -> conservatively retains
+	//     ov.postServe and NEVER gets misclassified as sortOnly (B1 check).
+	uw.NoteUpdate(mSamePtr, mSamePtr)
 
 	// 2. SortOrder/IsFiltered-only update (standard session serve) -> evictable,
 	//    must come back with exact same SortOrder and IsFiltered=false!
@@ -306,12 +319,22 @@ func TestUnfilteredWindow_EvictOverBudget_PreservesInFlightRunningTestAndUsedSta
 	_, sortUsedResAfterEvict := uw.residentByName["uw-ev-0202"]
 	_, ownedStillRes := uw.residentByName["uw-ev-0204"]
 	_, unusedResAfterEvict := uw.residentByName["uw-ev-0205"]
+	_, learnedStillRes := uw.residentByName["uw-ev-0207"]
+	_, samePtrStillRes := uw.residentByName["uw-ev-0208"]
+	learnedOv := uw.overlay["uw-ev-0207"]
+	samePtrOv := uw.overlay["uw-ev-0208"]
 	uw.mu.Unlock()
 	if !pinnedStillRes {
 		t.Fatalf("pinned mock uw-ev-0000 was unexpectedly evicted")
 	}
 	if !payloadStillRes {
 		t.Fatalf("payload-overlay mock uw-ev-0201 was unexpectedly evicted")
+	}
+	if !learnedStillRes || learnedOv.postServe == nil || len(learnedOv.postServe.Spec.Learned()) == 0 {
+		t.Fatalf("learned-vars mock uw-ev-0207 lost overlay or was evicted (res=%v, postServe=%v)", learnedStillRes, learnedOv.postServe != nil)
+	}
+	if !samePtrStillRes || samePtrOv.postServe == nil {
+		t.Fatalf("same-pointer update uw-ev-0208 lost overlay or was evicted (res=%v, postServe=%v)", samePtrStillRes, samePtrOv.postServe != nil)
 	}
 	if !ownedStillRes {
 		t.Fatalf("running test's owned mock uw-ev-0204 was unexpectedly evicted")

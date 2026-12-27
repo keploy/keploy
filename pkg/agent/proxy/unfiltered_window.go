@@ -2015,9 +2015,16 @@ func (w *UnfilteredWindow) PinKind(m *MockManager, kind models.Kind, reason stri
 
 // sameMockPayloadExceptSortAndFilter reports whether next carries the exact
 // same payload and metadata as old, differing at most in TestModeInfo.SortOrder
-// and TestModeInfo.IsFiltered.
+// and TestModeInfo.IsFiltered. Same-pointer updates (old == next) and mocks
+// carrying unexported Spec.Learned / Spec.LearnedBinds conservatively return
+// false so in-place payload edits and learned vars/binds always retain
+// ov.postServe and are never dropped on eviction.
 func sameMockPayloadExceptSortAndFilter(old, next *models.Mock) bool {
-	if old == nil || next == nil {
+	if old == nil || next == nil || old == next {
+		return false
+	}
+	if len(next.Spec.Learned()) > 0 || len(next.Spec.LearnedBinds()) > 0 ||
+		len(old.Spec.Learned()) > 0 || len(old.Spec.LearnedBinds()) > 0 {
 		return false
 	}
 	oldTM := old.TestModeInfo
@@ -2101,7 +2108,7 @@ func (w *UnfilteredWindow) NoteDelete(name string) {
 // Go GC reclaim their payloads and weak-pointer parse caches; exact outside
 // spent/claim maps remain untouched by name.
 func (w *UnfilteredWindow) EvictOverBudget(m *MockManager) {
-	if w == nil || m == nil || m.activeUnfilteredWindow() != w || w.residentBytesAtom.Load() <= w.budgetBytes {
+	if w == nil || m == nil || m.activeUnfilteredWindow() != w || (w.residentBytesAtom.Load() <= w.budgetBytes && !w.shrinkPending.Load()) {
 		return
 	}
 	if w.inFlight.Load() > 0 {
@@ -2109,7 +2116,16 @@ func (w *UnfilteredWindow) EvictOverBudget(m *MockManager) {
 		return
 	}
 	w.mu.Lock()
-	if m.activeUnfilteredWindow() != w || w.residentBytes <= w.budgetBytes || len(w.admitOrder) == 0 {
+	if m.activeUnfilteredWindow() != w || len(w.admitOrder) == 0 {
+		w.mu.Unlock()
+		return
+	}
+	targetBudget := w.budgetBytes
+	if w.shrinkPending.Load() && targetBudget > 8<<20 {
+		targetBudget /= 2
+	}
+	if w.residentBytes <= targetBudget {
+		w.shrinkPending.Store(false)
 		w.mu.Unlock()
 		return
 	}
@@ -2118,12 +2134,10 @@ func (w *UnfilteredWindow) EvictOverBudget(m *MockManager) {
 		w.mu.Unlock()
 		return
 	}
-	curView := m.exact.view.Load()
-	targetBudget := w.budgetBytes
-	if w.shrinkPending.Swap(false) && targetBudget > 8<<20 {
-		targetBudget /= 2
+	if w.shrinkPending.Swap(false) && w.budgetBytes > 8<<20 {
 		w.boundaryShrinkCount.Add(1)
 	}
+	curView := m.exact.view.Load()
 	var evictKeysGlobal []models.TestModeInfo
 	var evictNames []string
 	evictByKind := make(map[models.Kind][]models.TestModeInfo)
