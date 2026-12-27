@@ -311,7 +311,7 @@ func (h *HTTP) tryGiantExactOutsideFastWithBucket(
 	if hasSV && (sv.Test != "" || sv.WorkerBand) {
 		return false, nil, false, nil
 	}
-	if hasSV && (sv.Declared != nil || sv.Worker != nil) {
+	if hasSV && sv.Worker != nil {
 		return false, nil, false, nil
 	}
 	startupCutoff := integrations.StartupCutoffOf(mockDb)
@@ -410,6 +410,9 @@ func (h *HTTP) tryGiantExactOutsideFastWithBucket(
 	// safety precondition for O(1) giant exact pick.
 	checkEligible := func(m *models.Mock) bool {
 		if m == nil || m.Spec.HTTPReq == nil || m.Name == "" {
+			return false
+		}
+		if hasSV && sv.Declared != nil && sv.Declared(m) {
 			return false
 		}
 		if isOpenAtStop(m) || isExpectContinueRefused(m) {
