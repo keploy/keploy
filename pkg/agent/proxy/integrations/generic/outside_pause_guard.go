@@ -1681,14 +1681,20 @@ func matchOutsideChangedWrite(
 	case integrations.OutsidePauseFallbackReleased:
 		// Single-recording shape whose sole recorded answer is NOT proven to
 		// be a status-only receipt (dec.SingleAnswerReceiptOnly == false):
-		// enforce single-use and pause rules just like multi-recording
-		// data-bearing shapes so a used data answer is never repeated and a
-		// non-fitting or wrong-pause call never falls through to Rule A.
-		if len(shapeCands) == 1 && !dec.AnswersHasData && !dec.SingleAnswerReceiptOnly {
-			single := shapeCands[0]
-			if single == nil {
-				return nil, false, true, false, nil, genericDynamicScopeKey{}, false
+		// enforce single-use and pause rules for proven SQL Server TDS 0x04
+		// data/error responses (both between tests and in open tests) and for
+		// any non-receipt single write while a test is open, so a used data
+		// answer never repeats or falls through to Rule A.
+		singleNonReceiptData := false
+		if len(shapeCands) == 1 && !dec.AnswersHasData && !dec.SingleAnswerReceiptOnly && shapeCands[0] != nil {
+			if inOpenTest {
+				singleNonReceiptData = true
+			} else if ans := genericCanonicalAnswerBytesForPause(shapeCands[0]); len(ans) >= 8 && ans[0] == 0x04 {
+				singleNonReceiptData = true
 			}
+		}
+		if singleNonReceiptData {
+			single := shapeCands[0]
 			curPause, sched, hasSched := integrations.CurrentPauseIndex(root)
 			inAllowedPause := func(m *models.Mock) bool {
 				if !hasSched || sched == nil || dec.CurrentPause < 0 {

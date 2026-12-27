@@ -4315,6 +4315,12 @@ func tdsAnswerIsReceiptOnly(ans []byte) bool {
 				return false
 			}
 			pos += 3
+		case 0xac: // RETURNVALUE (only zeroed sp_prepare/sp_prepexec handle receipt)
+			nextPos, okH := tdsSkipZeroedHandleReturnValue(payload, pos)
+			if !okH {
+				return false
+			}
+			pos = nextPos
 		case 0xfd, 0xfe, 0xff: // DONE, DONEPROC, DONEINPROC
 			if pos+3 > len(payload) {
 				return false
@@ -4332,12 +4338,64 @@ func tdsAnswerIsReceiptOnly(ans []byte) bool {
 			}
 			sawDone = true
 		default:
-			// ROW (0xD1), NBCROW (0xD2), RETURNVALUE (0xAC), ERROR (0xAA),
-			// or any unknown token fails safe as carrying data.
+			// ROW (0xD1), NBCROW (0xD2), ERROR (0xAA), or any unknown token
+			// fails safe as carrying data.
 			return false
 		}
 	}
 	return pos == len(payload) && sawDone
+}
+
+func tdsSkipZeroedHandleReturnValue(body []byte, i int) (int, bool) {
+	if i+12 > len(body) || body[i] != 0xac {
+		return 0, false
+	}
+	hdrVal := int(binary.LittleEndian.Uint16(body[i+1 : i+3]))
+	isTDS72 := hdrVal == 0
+	isTDS71Len := hdrVal >= 10 && i+3+hdrVal <= len(body)
+	if !isTDS72 && !isTDS71Len {
+		return 0, false
+	}
+	nameLen := int(body[i+3])
+	if nameLen > 32 {
+		return 0, false
+	}
+	base := i + 4 + nameLen*2
+	if base+1 >= len(body) || (body[base] != 0x01 && body[base] != 0x02) {
+		return 0, false
+	}
+	metaLens := []int{5}
+	if isTDS72 {
+		metaLens = []int{7, 5}
+	}
+	for _, metaLen := range metaLens {
+		tPos := base + metaLen
+		if tPos >= len(body) {
+			continue
+		}
+		var valStart, endPos int
+		switch body[tPos] {
+		case 0x38: // INT4TYPE
+			if tPos+5 > len(body) {
+				continue
+			}
+			valStart, endPos = tPos+1, tPos+5
+		case 0x26: // INTNTYPE
+			if tPos+7 > len(body) || body[tPos+1] != 0x04 || body[tPos+2] != 0x04 {
+				continue
+			}
+			valStart, endPos = tPos+3, tPos+7
+		default:
+			continue
+		}
+		if isTDS71Len && !isTDS72 && endPos != i+3+hdrVal {
+			continue
+		}
+		if body[valStart] == 0 && body[valStart+1] == 0 && body[valStart+2] == 0 && body[valStart+3] == 0 {
+			return endPos, true
+		}
+	}
+	return 0, false
 }
 
 func isSingleMockAnswerReceiptOnly(kind OutsideAnswerKind, m *models.Mock) bool {
