@@ -4345,8 +4345,51 @@ func (m *MockManager) GetSessionMocks() ([]*models.Mock, error) {
 
 // getSessionMocksIn is GetSessionMocks read in v: the view in force, or the view a call held to
 // its mark was read in (heldScope.readView); nil with exact serving off.
+//
+// When exact serving is active (v != nil), the session list is built once per
+// view generation under v.sessionBuildMu and shared read-only (clipped to
+// [:len:len]) across concurrent callers via v.sessionCache so bursts of
+// concurrent connections (e.g. generic.newPrefixTrackerFromMode) never contend
+// on v.mu inside exactView.unanswered or repeatedly re-sort the full pool.
 func (m *MockManager) getSessionMocksIn(v *exactView) ([]*models.Mock, error) {
 	m.noteBareStartRead(v)
+	if v != nil && !tierReadsWalk.Load() {
+		key := m.sessionMocksKeyFor(v)
+		if snap := v.sessionCache.Load(); snap != nil && snap.key == key {
+			if exactViewVerify.Load() {
+				if want, err := m.buildSessionMocksIn(v); err == nil && m.sessionMocksKeyFor(v) == key {
+					verifyExactRead("sessionMocks", want, snap.mocks)
+				}
+			}
+			return snap.mocks, nil
+		}
+		v.sessionBuildMu.Lock()
+		key = m.sessionMocksKeyFor(v)
+		if snap := v.sessionCache.Load(); snap != nil && snap.key == key {
+			v.sessionBuildMu.Unlock()
+			if exactViewVerify.Load() {
+				if want, err := m.buildSessionMocksIn(v); err == nil && m.sessionMocksKeyFor(v) == key {
+					verifyExactRead("sessionMocks", want, snap.mocks)
+				}
+			}
+			return snap.mocks, nil
+		}
+		out, err := m.buildSessionMocksIn(v)
+		if err == nil {
+			if len(out) > 0 {
+				out = out[:len(out):len(out)]
+			}
+			if m.sessionMocksKeyFor(v) == key {
+				v.sessionCache.Store(&sessionMocksSnap{key: key, mocks: out})
+			}
+		}
+		v.sessionBuildMu.Unlock()
+		return out, err
+	}
+	return m.buildSessionMocksIn(v)
+}
+
+func (m *MockManager) buildSessionMocksIn(v *exactView) ([]*models.Mock, error) {
 	startup, err := m.getStartupMocksIn(v)
 	if err != nil {
 		return nil, err

@@ -240,11 +240,19 @@ func (db *TreeDb) bootAppStartValues(
 // liveness check every walk makes (liveLocked).
 func (db *TreeDb) storedLocked() {
 	db.gen++
+	db.modGen.Add(1)
 	db.parts = nil
 	db.sharedShown = nil
 	db.bootCache = nil
 	db.lastSharedWorker = nil
 	db.prevSharedWorker = nil
+}
+
+func (db *TreeDb) modGenLoad() uint64 {
+	if db == nil {
+		return 0
+	}
+	return db.modGen.Load()
 }
 
 // storedStructLocked moves both gen and structGen for structural tree changes
