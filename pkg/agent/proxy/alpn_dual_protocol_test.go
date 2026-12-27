@@ -134,6 +134,25 @@ func TestReplayOffersH2_DualProtocolKnowingNotServing(t *testing.T) {
 		return p, mm, all
 	}
 
+	// Helper to advance past test-1 and leave only the background HTTP/1 probe
+	// (plus single-protocol controls) in the active background pool so no live
+	// dual-host HTTP/2 mock remains in serving while recordedH2 and the staged
+	// trees still know the host is dual-protocol.
+	spendLaterH2 := func(t *testing.T, mm *MockManager, all []*models.Mock) {
+		t.Helper()
+		mm.ServeExactTest("test-1", []*models.Mock{all[2]})
+		if !mm.DeleteFilteredMock(*all[2]) {
+			t.Fatal("failed to consume test-1 H2 mock")
+		}
+		mm.ServeExactBackground(models.RecordedWithS12Routing, []string{all[0].Name, all[3].Name, all[4].Name}, nil)
+		mm.ServeExactPool(models.PoolKeyNone, []string{all[0].Name, all[3].Name, all[4].Name})
+		if mm.HasMocksByKind(models.HTTP2, func(mk *models.Mock) bool {
+			return mk.Spec.HTTP2Req != nil && mk.Spec.HTTP2Req.Authority == dualAuth
+		}) {
+			t.Fatal("expected no live dual-host HTTP/2 mock after removing background H2 from active pool")
+		}
+	}
+
 	// Row 1a & 1b: start (app start, seeded and unseeded full set) beside 3.13.23.
 	for _, seeded := range []bool{true, false} {
 		label := "start_seeded"
@@ -210,7 +229,6 @@ func TestReplayOffersH2_DualProtocolKnowingNotServing(t *testing.T) {
 	//   on http/1.1).
 	t.Run("test_with_own_http1_before_and_after_answered", func(t *testing.T) {
 		p, mm, all := newDualProxy(t, true)
-		laterH2 := all[1]
 		ownH1 := mkH1("t2-own-h1", dualAuth, "/v1/sys/health", base.Add(122*time.Second), models.LifetimePerTest)
 		mm.ServeExactTest("test-2", []*models.Mock{ownH1})
 
@@ -219,8 +237,7 @@ func TestReplayOffersH2_DualProtocolKnowingNotServing(t *testing.T) {
 			t.Fatal("open test with own HTTP/1 while background HTTP/2 is live must offer h2")
 		}
 		// Spend the background HTTP/2 recording, then re-open test-2 with own HTTP/1.
-		mm.ServeExactPool(models.PoolKeyNone, []string{all[0].Name, laterH2.Name})
-		mm.DeleteFilteredMock(*laterH2)
+		spendLaterH2(t, mm, all)
 		mm.ServeExactTest("test-2", []*models.Mock{ownH1})
 
 		if p.replayOffersH2("", dualHost, net.ParseIP(dualIP), dualPort) {
@@ -259,10 +276,8 @@ func TestReplayOffersH2_DualProtocolKnowingNotServing(t *testing.T) {
 
 		// Subcase (a) & (b): shared H2 unanswered -> h2; after answered -> http/1.1.
 		p, mm, all := newDualProxy(t, true)
-		laterH2 := all[1]
 		// Spend background laterH2 so only the shared v.cand H2 mock can supply h2.
-		mm.ServeExactPool(models.PoolKeyNone, []string{all[0].Name, laterH2.Name})
-		mm.DeleteFilteredMock(*laterH2)
+		spendLaterH2(t, mm, all)
 
 		ownH1 := mkH1("t2-b1-own-h1", dualAuth, "/v1/sys/health", base.Add(122*time.Second), models.LifetimePerTest)
 		sharedH2 := mkH2("t2-b1-shared-h2", dualAuth, base.Add(121*time.Second), models.LifetimePerTest)
@@ -287,8 +302,7 @@ func TestReplayOffersH2_DualProtocolKnowingNotServing(t *testing.T) {
 
 		// Subcase (c): shared H2 taken by another test (test-1) -> http/1.1.
 		p2, mm2, all2 := newDualProxy(t, true)
-		mm2.ServeExactPool(models.PoolKeyNone, []string{all2[0].Name, all2[1].Name})
-		mm2.DeleteFilteredMock(*all2[1])
+		spendLaterH2(t, mm2, all2)
 		sharedByA := mkH2("overlap-shared-h2", dualAuth, base.Add(55*time.Second), models.LifetimePerTest)
 		mm2.ServeExactTestConcurrent("test-1", nil, []*models.Mock{sharedByA})
 		if !mm2.DeleteFilteredMock(*sharedByA) {
@@ -306,8 +320,7 @@ func TestReplayOffersH2_DualProtocolKnowingNotServing(t *testing.T) {
 		// Subcase (d): owns both (owned H2 answered, owned H1 unanswered) + live shared H2 -> h2,
 		// then after shared H2 answered -> http/1.1.
 		p3, mm3, all3 := newDualProxy(t, true)
-		mm3.ServeExactPool(models.PoolKeyNone, []string{all3[0].Name, all3[1].Name})
-		mm3.DeleteFilteredMock(*all3[1])
+		spendLaterH2(t, mm3, all3)
 		ownH1Both := mkH1("t2-both-sh-h1", dualAuth, "/v1/sys/health", base.Add(122*time.Second), models.LifetimePerTest)
 		ownH2Both := mkH2("t2-both-sh-h2", dualAuth, base.Add(121*time.Second), models.LifetimePerTest)
 		sharedH2Both := mkH2("t2-both-cand-h2", dualAuth, base.Add(120*time.Second), models.LifetimePerTest)
@@ -347,9 +360,7 @@ func TestReplayOffersH2_DualProtocolKnowingNotServing(t *testing.T) {
 	// decides by whichever it still has unanswered (once background HTTP/2 is spent).
 	t.Run("test_with_own_both_decides_by_unanswered", func(t *testing.T) {
 		p, mm, all := newDualProxy(t, true)
-		laterH2 := all[1]
-		mm.ServeExactPool(models.PoolKeyNone, []string{all[0].Name, laterH2.Name})
-		mm.DeleteFilteredMock(*laterH2)
+		spendLaterH2(t, mm, all)
 		ownH1 := mkH1("t2-both-h1", dualAuth, "/v1/sys/health", base.Add(121*time.Second), models.LifetimePerTest)
 		ownH2 := mkH2("t2-both-h2", dualAuth, base.Add(122*time.Second), models.LifetimePerTest)
 		mm.ServeExactTest("test-2", []*models.Mock{ownH1, ownH2})
@@ -390,13 +401,11 @@ func TestReplayOffersH2_DualProtocolKnowingNotServing(t *testing.T) {
 	// AND a Concurrent straddling HTTP/1 candidate may sit in v.cand).
 	t.Run("test_without_this_host_ignores_bg_and_concurrent_http1", func(t *testing.T) {
 		p, mm, all := newDualProxy(t, true)
-		laterH2 := all[1]
 		unrelatedOwn := h1MockForTest("t2-unrelated", "other.example.com:8200", otherURL)
 		concurrentH1 := mkH1("concurrent-health", dualAuth, "/v1/sys/health", base.Add(119*time.Second), models.LifetimePerTest)
 		// Spend the outside HTTP/2 mock first so no live HTTP/2 mock remains in
 		// the background pool while the open test runs.
-		mm.ServeExactPool(models.PoolKeyNone, []string{all[0].Name, laterH2.Name})
-		mm.DeleteFilteredMock(*laterH2)
+		spendLaterH2(t, mm, all)
 		mm.ServeExactTestConcurrent("test-2", []*models.Mock{unrelatedOwn}, []*models.Mock{concurrentH1})
 
 		if !p.replayOffersH2("", dualHost, net.ParseIP(dualIP), dualPort) {
