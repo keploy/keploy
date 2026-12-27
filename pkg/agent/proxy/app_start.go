@@ -31,6 +31,7 @@ type appStartStaging struct {
 	filtered, unfiltered, startup []*models.Mock
 	end                           time.Time
 	windowed                      bool
+	poolWindowed                  bool
 }
 
 // ErrNoSetStart says RearmAppStart found no set's start to serve again: no
@@ -88,11 +89,12 @@ func (m *MockManager) noteAppStartLocked(filtered, unfiltered, startup []*models
 		return
 	}
 	m.appStart = &appStartStaging{
-		filtered:   append([]*models.Mock(nil), filtered...),
-		unfiltered: append([]*models.Mock(nil), unfiltered...),
-		startup:    append([]*models.Mock(nil), startup...),
-		end:        end,
-		windowed:   m.activeUnfilteredWindow() != nil,
+		filtered:     append([]*models.Mock(nil), filtered...),
+		unfiltered:   append([]*models.Mock(nil), unfiltered...),
+		startup:      append([]*models.Mock(nil), startup...),
+		end:          end,
+		windowed:     m.activeUnfilteredWindow() != nil,
+		poolWindowed: m.activeExactPoolWindow() != nil,
 	}
 }
 
@@ -319,8 +321,10 @@ func (m *MockManager) rearmAppStart(learnNewSet func() error, set uint64) error 
 		unfiltered = append([]*models.Mock(nil), start.unfiltered...)
 	}
 	ownForStaging(&filtered, &unfiltered, &startup)
-	if start.windowed {
+	if start.windowed || start.poolWindowed {
 		var stageErr error
+		retainUnf := false
+		retainStart := false
 		if w := m.activeUnfilteredWindow(); w != nil && w.InFlight() > 0 {
 			// RearmAppStart respects the same in-flight guard as boundary
 			// eviction — defer evicting active resident mocks while a matcher
@@ -330,10 +334,20 @@ func (m *MockManager) rearmAppStart(learnNewSet func() error, set uint64) error 
 				m.logger.Warn("RearmAppStart deferred window eviction while matcher call is in flight",
 					zap.Int64("inFlight", w.InFlight()))
 			}
-			stageErr = m.setMocksWithWindowLockedRetainingOptionsMapping(filtered, nil, startup, models.BaseTime, start.end, false, true, false, false, nil)
-		} else {
-			stageErr = m.setMocksWithWindowLockedRetainingOptionsMapping(filtered, unfiltered, startup, models.BaseTime, start.end, false, false, false, false, nil)
+			retainUnf = true
 		}
+		if pw := m.activeExactPoolWindow(); pw != nil && pw.InFlight() > 0 {
+			pw.evictionDeferredCount.Add(1)
+			if m.logger != nil {
+				m.logger.Warn("RearmAppStart deferred exact pool window reset while matcher call is in flight",
+					zap.Int64("inFlight", pw.InFlight()))
+			}
+			retainStart = true
+		}
+		if retainUnf {
+			unfiltered = nil
+		}
+		stageErr = m.setMocksWithWindowLockedRetainingOptionsMapping(filtered, unfiltered, startup, models.BaseTime, start.end, false, retainUnf, retainStart, false, nil)
 		if stageErr != nil {
 			m.swapMu.Unlock()
 			m.rearmConsumeMu.Unlock()

@@ -274,6 +274,14 @@ func (m *MockManager) SetRecordedOfKindRequestsOnly(src func(kind models.Kind, v
 	m.exact.ofKind.reqOnlySrc = src
 }
 
+// SetRecordedOfKindPinned sets the opt-in pinned-only kind reader
+// (DiskMocks.RangePinnedKind) used by RangeRecordedSetPinned.
+func (m *MockManager) SetRecordedOfKindPinned(src func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error)) {
+	m.exact.ofKind.mu.Lock()
+	defer m.exact.ofKind.mu.Unlock()
+	m.exact.ofKind.pinnedSrc = src
+}
+
 // SetRecordedAll sets where set-wide scans (RangeAllRecordedSet) read the
 // complete staged test set across all kinds (both resident and on-disk mocks);
 // nil clears it. Installed atomically with the staging in
@@ -305,6 +313,8 @@ type recordedOfKindSource struct {
 	staged           func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error
 	reqOnlySrc       func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error
 	reqOnlyStaged    func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error
+	pinnedSrc        func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error)
+	pinnedStaged     func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error)
 	allSrc           func(visit func(name string, load func() (*models.Mock, error)) bool) error
 	allStaged        func(visit func(name string, load func() (*models.Mock, error)) bool) error
 	allReqOnlySrc    func(visit func(name string, load func() (*models.Mock, error)) bool) error
@@ -322,6 +332,7 @@ func (m *MockManager) installRecordedOfKindLocked() {
 	m.exact.ofKind.mu.Lock()
 	m.exact.ofKind.staged = m.exact.ofKind.src
 	m.exact.ofKind.reqOnlyStaged = m.exact.ofKind.reqOnlySrc
+	m.exact.ofKind.pinnedStaged = m.exact.ofKind.pinnedSrc
 	m.exact.ofKind.allStaged = m.exact.ofKind.allSrc
 	m.exact.ofKind.allReqOnlyStaged = m.exact.ofKind.allReqOnlySrc
 	m.exact.ofKind.mu.Unlock()
@@ -343,6 +354,9 @@ func (m *MockManager) syncRecordedSources() {
 	}
 	if m.exact.ofKind.reqOnlyStaged == nil && m.exact.ofKind.reqOnlySrc != nil {
 		m.exact.ofKind.reqOnlyStaged = m.exact.ofKind.reqOnlySrc
+	}
+	if m.exact.ofKind.pinnedStaged == nil && m.exact.ofKind.pinnedSrc != nil {
+		m.exact.ofKind.pinnedStaged = m.exact.ofKind.pinnedSrc
 	}
 	if m.exact.ofKind.allStaged == nil && m.exact.ofKind.allSrc != nil {
 		m.exact.ofKind.allStaged = m.exact.ofKind.allSrc

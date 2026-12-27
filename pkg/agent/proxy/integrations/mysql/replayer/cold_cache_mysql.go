@@ -279,7 +279,19 @@ func scanMySQLConnUsers(mockDb integrations.MockMemDb, useRecordedSet bool) mysq
 	}
 	visitedRange := false
 	if useRecordedSet {
-		if _, err := integrations.RangeRecordedSet(mockDb, models.MySQL, func(_ string, load func() (*models.Mock, error)) bool {
+		// scanOne only reads HandshakeResponse41, InitDB, ChangeUser, and
+		// StmtPrepare packets, all of which extractMySQLWindowKeys marks
+		// pinned=true. Prefer the pinned-only index when available so large
+		// off-heap COM_QUERY / COM_STMT_EXECUTE cohorts are never decoded here.
+		if pinnedOK, pErr := integrations.RangeRecordedSetPinned(mockDb, models.MySQL, func(_ string, load func() (*models.Mock, error)) bool {
+			visitedRange = true
+			if m, err := load(); err == nil && m != nil {
+				scanOne(m)
+			}
+			return true
+		}); pErr == nil && pinnedOK {
+			visitedRange = true
+		} else if _, err := integrations.RangeRecordedSet(mockDb, models.MySQL, func(_ string, load func() (*models.Mock, error)) bool {
 			visitedRange = true
 			if m, err := load(); err == nil && m != nil {
 				scanOne(m)

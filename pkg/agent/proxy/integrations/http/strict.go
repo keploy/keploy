@@ -480,229 +480,11 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 		//  - GET/HEAD repeats get their own last answer;
 		//  - repeated writes first try an unused own app-made recording and
 		//    otherwise refuse while unclear recordings stay unspent.
-		bindingStore, testStamp, _ := dynamicValBindingsFor(mockDb)
-		liveKey, hasLiveKey := liveCallRepeatKey(input, live)
-		if prevEntry, hit := bindingStore.lookupLiveAnswer(testStamp, liveKey, hasLiveKey); hit {
-			own := ownedBy(ctx)
-			// For a repeated dynamic write, prefer an unused own recording in
-			// planned/recorded order (e.g. a second call recorded in the next
-			// second) ahead of jumping to a later concurrent neighbour whose
-			// stale recorded timestamp happened to equal prevEntry.rec.
-			if input.method != "GET" && input.method != "HEAD" && allowDynamic && !n.noiseStrict {
-				dynServed, dynAnswered, dynRetry, dynErr := h.strictDynamicValServeModeWithPrev(ctx, input, live, pool, own, mockDb, n, statefulMocks, nil, cachedDiffs, true, prevEntry.rec, nil)
-				if dynErr != nil {
-					return nil, nil, false, dynErr
-				}
-				if dynRetry {
-					return nil, nil, true, nil
-				}
-				if dynAnswered != nil {
-					return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: dynAnswered}, false, nil
-				}
-				if dynServed != nil {
-					return dynServed, nil, false, nil
-				}
-			}
-			// When the same live call arrives again, look for the next unused
-			// own recording whose recorded request equals the recording that
-			// answered it last time (in recorded order). Only if none is left
-			// is the call a repeat.
-			nextUnused := selectNextUnusedLiveRepeatMock(prevEntry.rec, pool, own, mockDb)
-			if nextUnused != nil {
-				claimCtx := ctx
-				if !provenswitch.On() && !integrations.ExactServing(mockDb) && (input.method == "GET" || input.method == "HEAD") {
-					claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
-				}
-				servedNext, claimed, claimErr := h.claim(claimCtx, nextUnused, mockDb, nil, nil)
-				if claimErr != nil {
-					return nil, nil, false, claimErr
-				}
-				if !claimed {
-					return nil, nil, true, nil
-				}
-				if servedNext != nil && len(prevEntry.pairs) > 0 {
-					servedNext, _ = applyDynamicEchoes(h.Logger, servedNext, prevEntry.pairs)
-				}
-				if servedNext != nil {
-					if cs, hasCursor := mockDb.(integrations.MockCursor); hasCursor {
-						if prevEntry.rec != nil && (prevEntry.rec.TestModeInfo.Consume == models.ConsumeCursorSaturate || prevEntry.rec.TestModeInfo.Consume == models.ConsumeReuse) {
-							pk := servedKeyFor(prevEntry.rec, own != nil && own(prevEntry.rec))
-							if cs.MockCursorIndex(pk, 2) == 0 {
-								cs.AdvanceMockCursor(pk, 0, 2)
-							}
-						}
-						if nextUnused.TestModeInfo.Consume == models.ConsumeCursorSaturate || nextUnused.TestModeInfo.Consume == models.ConsumeReuse {
-							nk := servedKeyFor(nextUnused, own != nil && own(nextUnused))
-							if cs.MockCursorIndex(nk, 2) == 0 {
-								cs.AdvanceMockCursor(nk, 0, 2)
-							}
-						}
-					}
-					bindingStore.recordLookalikeAnswer(testStamp, nextUnused.Name, liveKey, hasLiveKey, nextUnused, servedNext, prevEntry.pairs)
-				}
-				recordHTTPMarkedBodyFieldDiffs(mockDb, input, servedNext, n)
-				return servedNext, nil, false, nil
-			}
-			isReusableStartup := prevEntry.rec != nil && (own == nil || !own(prevEntry.rec)) &&
-				prevEntry.rec.TestModeInfo.Lifetime == models.LifetimeSession &&
-				(prevEntry.rec.TestModeInfo.Consume == models.ConsumeReuse || prevEntry.rec.TestModeInfo.Consume == models.ConsumeCursorSaturate) &&
-				models.ClassifyOutsideCall(prevEntry.rec) != models.OutsideCallWrite &&
-				!models.IsMessageDelivery(prevEntry.rec) && !models.IsMessageDelivery(prevEntry.answered)
-			if ((input.method == "GET" || input.method == "HEAD") && !models.IsMessageDelivery(prevEntry.rec) && !models.IsMessageDelivery(prevEntry.answered)) || isReusableStartup {
-				hydrated, err := withResponse(prevEntry.answered)
-				if err != nil {
-					return nil, nil, false, err
-				}
-				return hydrated, nil, false, nil
-			}
-			if allowDynamic && !n.noiseStrict {
-				dynServed, dynAnswered, dynRetry, dynErr := h.strictDynamicValServeModeWithPrev(ctx, input, live, pool, own, mockDb, n, statefulMocks, nil, cachedDiffs, true, prevEntry.rec, nil)
-				if dynErr != nil {
-					return nil, nil, false, dynErr
-				}
-				if dynRetry {
-					return nil, nil, true, nil
-				}
-				if dynAnswered != nil {
-					return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: dynAnswered}, false, nil
-				}
-				if dynServed != nil {
-					return dynServed, nil, false, nil
-				}
-			}
-			return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live}, false, nil
-		}
-		if !mockReplay && allowDynamic && !n.noiseStrict && (input.method == "GET" || input.method == "HEAD") {
-			if prevRead, hit := h.lookupAppMadeLiveReadRepeat(ctx, input, live, mockDb, n); hit {
-				own := ownedBy(ctx)
-				nextUnused := h.selectNextUnusedAppMadeRepeatMock(ctx, prevRead.rec, pool, own, mockDb, n)
-				if nextUnused != nil {
-					baseOpts, _, _ := httpDynamicValOptions(mockDb)
-					baseOpts.AppZone = httpAppZoneOf(ctx)
-					evalOpts := baseOpts
-					evalOpts.RecordedAt = recordedTimestampOf(nextUnused)
-					evalOpts.ClockZonePin = baseOpts.ClockZonePin.Clone()
-					bindings := bindingStore.snapshot(testStamp)
-					var livePath, liveRawQuery string
-					var liveQuery url.Values
-					if input.url != nil {
-						livePath = input.url.Path
-						liveRawQuery = input.url.RawQuery
-						liveQuery = input.url.Query()
-					}
-					nextDiffs := strictDiff(ctx, input, live, nextUnused, n)
-					nextCand, nextOK := evalCandidateDynamicDiffs(ctx, input, livePath, liveRawQuery, liveQuery, nextUnused, n, nextDiffs, evalOpts, bindings)
-					if nextOK {
-						claimCtx := ctx
-						if !provenswitch.On() && !integrations.ExactServing(mockDb) {
-							claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
-						}
-						servedNext, claimed, claimErr := h.claim(claimCtx, nextUnused, mockDb, nil, nil)
-						if claimErr != nil {
-							return nil, nil, false, claimErr
-						}
-						if !claimed {
-							return nil, nil, true, nil
-						}
-						if servedNext != nil {
-							baseOpts.ClockZonePin.CommitFrom(evalOpts.ClockZonePin)
-							if cs, hasCursor := mockDb.(integrations.MockCursor); hasCursor {
-								if prevRead.rec != nil && (prevRead.rec.TestModeInfo.Consume == models.ConsumeCursorSaturate || prevRead.rec.TestModeInfo.Consume == models.ConsumeReuse) {
-									pk := servedKeyFor(prevRead.rec, own != nil && own(prevRead.rec))
-									if cs.MockCursorIndex(pk, 2) == 0 {
-										cs.AdvanceMockCursor(pk, 0, 2)
-									}
-								}
-								if nextUnused.TestModeInfo.Consume == models.ConsumeCursorSaturate || nextUnused.TestModeInfo.Consume == models.ConsumeReuse {
-									nk := servedKeyFor(nextUnused, own != nil && own(nextUnused))
-									if cs.MockCursorIndex(nk, 2) == 0 {
-										cs.AdvanceMockCursor(nk, 0, 2)
-									}
-								}
-							}
-							if st := servedInReplayFor(mockDb); st != nil {
-								st.recordServedWithDateSig(nextUnused.Name, liveReadDateSignature(input))
-							}
-							if bindingStore != nil && len(nextCand.pairs) > 0 {
-								bindingStore.record(testStamp, nextCand.pairs)
-							}
-							if len(nextCand.pairs) > 0 {
-								servedNext, _ = applyDynamicEchoes(h.Logger, servedNext, nextCand.pairs)
-							}
-							bindingStore.recordLookalikeAnswer(testStamp, nextUnused.Name, liveKey, hasLiveKey, nextUnused, servedNext, nextCand.pairs)
-							bindingStore.recordLiveServedRead(testStamp, input, live, nextUnused, servedNext, nextCand.pairs, false, integrations.AppClockNow(mockDb, time.Now().UTC()))
-							if nextCand.anyUnclear {
-								recordHTTPUncertainAnswer(mockDb, servedNext.Name, nextCand, "", "")
-							}
-							recordHTTPMarkedBodyFieldDiffs(mockDb, input, servedNext, n)
-						}
-						return servedNext, nil, false, nil
-					}
-					// nextUnused exists in pool but failed dynamicval/binding
-					// evaluation (e.g. a binding conflict on its recorded ID):
-					// never bypass the conflict by returning prevRead.answered.
-				} else {
-					hydrated, err := withResponse(prevRead.answered)
-					if err != nil {
-						return nil, nil, false, err
-					}
-					return hydrated, nil, false, nil
-				}
-			}
-		}
-		var consumedEq *models.Mock
-		if !knownNoConsumed {
-			consumedEq = h.findConsumedExactMatch(ctx, input, live, mockDb, sieve, exactN, func(cm *models.Mock) bool {
-				return cm.Spec.HTTPResp != nil && !bindingStore.wasLookalikeClaim(testStamp, cm.Name)
-			})
-		}
-		if consumedEq == nil && input.method != "GET" && input.method != "HEAD" && hasLiveKey && requestHasClockDateOrTime(input) {
-			consumedEq = bindingStore.lookupExactWrite(testStamp, liveKey, hasLiveKey)
-		}
-		if consumedEq != nil {
-			// For a repeated equal write, before refusing check whether
-			// an unused own recording of the same call differs only by
-			// app-made values (new timestamp, UUID, token). Pass consumedEq
-			// so prevRepeatDateConflicts prevents a repeated write of one
-			// calendar day from stealing another day's recording.
-			if input.method != "GET" && input.method != "HEAD" && allowDynamic && !n.noiseStrict {
-				dynServed, dynAnswered, dynRetry, dynErr := h.strictDynamicValServeModeWithPrev(ctx, input, live, pool, ownedBy(ctx), mockDb, n, statefulMocks, nil, cachedDiffs, true, consumedEq, nil)
-				if dynErr != nil {
-					return nil, nil, false, dynErr
-				}
-				if dynRetry {
-					return nil, nil, true, nil
-				}
-				if dynAnswered != nil {
-					return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: dynAnswered}, false, nil
-				}
-				if dynServed != nil {
-					return dynServed, nil, false, nil
-				}
-			}
-			if len(markedExactFits) > 0 {
-				var nonConflicting []*models.Mock
-				for _, m := range markedExactFits {
-					if !prevRepeatDateConflicts(consumedEq, m) {
-						nonConflicting = append(nonConflicting, m)
-					}
-				}
-				if len(nonConflicting) > 0 {
-					served, answered, retry, err := h.strictServeFits(ctx, input, live, nonConflicting, ownedBy(ctx), mockDb, n, statefulMocks)
-					if answered != nil {
-						return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: answered}, false, nil
-					}
-					if served != nil || retry || err != nil {
-						return served, nil, retry, err
-					}
-				}
-				if !mockReplay && !isDryMatch(ctx) && !n.noiseStrict {
-					if reclaimed := h.strictReclaimWordStolenMock(ctx, input, live, ownedBy(ctx), mockDb, n); reclaimed != nil {
-						return reclaimed, nil, false, nil
-					}
-				}
-			}
-			return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live}, false, nil
+		if handled, repServed, repDiag, repRetry, repErr := h.strictTryRepeat(
+			ctx, input, live, pool, comparedPool, mockDb, sieve, exactN, n,
+			statefulMocks, knownNoConsumed, allowDynamic, mockReplay, markedExactFits, cachedDiffs,
+		); handled {
+			return repServed, repDiag, repRetry, repErr
 		}
 		// Door order: an exact background/start-up recording (when not already
 		// included in pool) also beats look-alike stages; return miss so
@@ -1351,6 +1133,238 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 	}
 	recordHTTPMarkedBodyFieldDiffs(mockDb, input, served, n)
 	return served, nil, false, nil
+}
+
+// strictTryRepeat checks whether this exact live call was already answered
+// earlier in the open test (look-alike answer, app-made live read repeat, or
+// consumed exact match / exact write) BEFORE any non-exact changed-value pass
+// runs. Shared by both strictServeKnown and matchGiantStrict so giant routes
+// enforce the exact same d1, d1, d2 repeat semantics (1, 1, 2 for reads;
+// repeat write refused without stealing d2).
+func (h *HTTP) strictTryRepeat(
+	ctx context.Context,
+	input *req,
+	live destination,
+	pool, comparedPool []*models.Mock,
+	mockDb integrations.MockMemDb,
+	sieve strictSieve,
+	exactN, n strictNoise,
+	statefulMocks, knownNoConsumed, allowDynamic, mockReplay bool,
+	markedExactFits []*models.Mock,
+	cachedDiffs map[*models.Mock][]strictField,
+) (handled bool, served *models.Mock, diag *matchDiag, retry bool, err error) {
+	bindingStore, testStamp, _ := dynamicValBindingsFor(mockDb)
+	liveKey, hasLiveKey := liveCallRepeatKey(input, live)
+	if prevEntry, hit := bindingStore.lookupLiveAnswer(testStamp, liveKey, hasLiveKey); hit {
+		own := ownedBy(ctx)
+		if input.method != "GET" && input.method != "HEAD" && allowDynamic && !n.noiseStrict {
+			dynServed, dynAnswered, dynRetry, dynErr := h.strictDynamicValServeModeWithPrev(ctx, input, live, pool, own, mockDb, n, statefulMocks, nil, cachedDiffs, true, prevEntry.rec, nil)
+			if dynErr != nil {
+				return true, nil, nil, false, dynErr
+			}
+			if dynRetry {
+				return true, nil, nil, true, nil
+			}
+			if dynAnswered != nil {
+				return true, nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: dynAnswered}, false, nil
+			}
+			if dynServed != nil {
+				return true, dynServed, nil, false, nil
+			}
+		}
+		nextUnused := selectNextUnusedLiveRepeatMock(prevEntry.rec, pool, own, mockDb)
+		if nextUnused != nil {
+			claimCtx := ctx
+			if !provenswitch.On() && !integrations.ExactServing(mockDb) && (input.method == "GET" || input.method == "HEAD") {
+				claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
+			}
+			servedNext, claimed, claimErr := h.claim(claimCtx, nextUnused, mockDb, nil, nil)
+			if claimErr != nil {
+				return true, nil, nil, false, claimErr
+			}
+			if !claimed {
+				return true, nil, nil, true, nil
+			}
+			if servedNext != nil && len(prevEntry.pairs) > 0 {
+				servedNext, _ = applyDynamicEchoes(h.Logger, servedNext, prevEntry.pairs)
+			}
+			if servedNext != nil {
+				if cs, hasCursor := mockDb.(integrations.MockCursor); hasCursor {
+					if prevEntry.rec != nil && (prevEntry.rec.TestModeInfo.Consume == models.ConsumeCursorSaturate || prevEntry.rec.TestModeInfo.Consume == models.ConsumeReuse) {
+						pk := servedKeyFor(prevEntry.rec, own != nil && own(prevEntry.rec))
+						if cs.MockCursorIndex(pk, 2) == 0 {
+							cs.AdvanceMockCursor(pk, 0, 2)
+						}
+					}
+					if nextUnused.TestModeInfo.Consume == models.ConsumeCursorSaturate || nextUnused.TestModeInfo.Consume == models.ConsumeReuse {
+						nk := servedKeyFor(nextUnused, own != nil && own(nextUnused))
+						if cs.MockCursorIndex(nk, 2) == 0 {
+							cs.AdvanceMockCursor(nk, 0, 2)
+						}
+					}
+				}
+				bindingStore.recordLookalikeAnswer(testStamp, nextUnused.Name, liveKey, hasLiveKey, nextUnused, servedNext, prevEntry.pairs)
+			}
+			recordHTTPMarkedBodyFieldDiffs(mockDb, input, servedNext, n)
+			return true, servedNext, nil, false, nil
+		}
+		isReusableStartup := prevEntry.rec != nil && (own == nil || !own(prevEntry.rec)) &&
+			prevEntry.rec.TestModeInfo.Lifetime == models.LifetimeSession &&
+			(prevEntry.rec.TestModeInfo.Consume == models.ConsumeReuse || prevEntry.rec.TestModeInfo.Consume == models.ConsumeCursorSaturate) &&
+			models.ClassifyOutsideCall(prevEntry.rec) != models.OutsideCallWrite &&
+			!models.IsMessageDelivery(prevEntry.rec) && !models.IsMessageDelivery(prevEntry.answered)
+		if ((input.method == "GET" || input.method == "HEAD") && !models.IsMessageDelivery(prevEntry.rec) && !models.IsMessageDelivery(prevEntry.answered)) || isReusableStartup {
+			hydrated, err := withResponse(prevEntry.answered)
+			if err != nil {
+				return true, nil, nil, false, err
+			}
+			return true, hydrated, nil, false, nil
+		}
+		if allowDynamic && !n.noiseStrict {
+			dynServed, dynAnswered, dynRetry, dynErr := h.strictDynamicValServeModeWithPrev(ctx, input, live, pool, own, mockDb, n, statefulMocks, nil, cachedDiffs, true, prevEntry.rec, nil)
+			if dynErr != nil {
+				return true, nil, nil, false, dynErr
+			}
+			if dynRetry {
+				return true, nil, nil, true, nil
+			}
+			if dynAnswered != nil {
+				return true, nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: dynAnswered}, false, nil
+			}
+			if dynServed != nil {
+				return true, dynServed, nil, false, nil
+			}
+		}
+		return true, nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live}, false, nil
+	}
+	if !mockReplay && allowDynamic && !n.noiseStrict && (input.method == "GET" || input.method == "HEAD") {
+		if prevRead, hit := h.lookupAppMadeLiveReadRepeat(ctx, input, live, mockDb, n); hit {
+			own := ownedBy(ctx)
+			nextUnused := h.selectNextUnusedAppMadeRepeatMock(ctx, prevRead.rec, pool, own, mockDb, n)
+			if nextUnused != nil {
+				baseOpts, _, _ := httpDynamicValOptions(mockDb)
+				baseOpts.AppZone = httpAppZoneOf(ctx)
+				evalOpts := baseOpts
+				evalOpts.RecordedAt = recordedTimestampOf(nextUnused)
+				evalOpts.ClockZonePin = baseOpts.ClockZonePin.Clone()
+				bindings := bindingStore.snapshot(testStamp)
+				var livePath, liveRawQuery string
+				var liveQuery url.Values
+				if input.url != nil {
+					livePath = input.url.Path
+					liveRawQuery = input.url.RawQuery
+					liveQuery = input.url.Query()
+				}
+				nextDiffs := strictDiff(ctx, input, live, nextUnused, n)
+				nextCand, nextOK := evalCandidateDynamicDiffs(ctx, input, livePath, liveRawQuery, liveQuery, nextUnused, n, nextDiffs, evalOpts, bindings)
+				if nextOK {
+					claimCtx := ctx
+					if !provenswitch.On() && !integrations.ExactServing(mockDb) {
+						claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
+					}
+					servedNext, claimed, claimErr := h.claim(claimCtx, nextUnused, mockDb, nil, nil)
+					if claimErr != nil {
+						return true, nil, nil, false, claimErr
+					}
+					if !claimed {
+						return true, nil, nil, true, nil
+					}
+					if servedNext != nil {
+						baseOpts.ClockZonePin.CommitFrom(evalOpts.ClockZonePin)
+						if cs, hasCursor := mockDb.(integrations.MockCursor); hasCursor {
+							if prevRead.rec != nil && (prevRead.rec.TestModeInfo.Consume == models.ConsumeCursorSaturate || prevRead.rec.TestModeInfo.Consume == models.ConsumeReuse) {
+								pk := servedKeyFor(prevRead.rec, own != nil && own(prevRead.rec))
+								if cs.MockCursorIndex(pk, 2) == 0 {
+									cs.AdvanceMockCursor(pk, 0, 2)
+								}
+							}
+							if nextUnused.TestModeInfo.Consume == models.ConsumeCursorSaturate || nextUnused.TestModeInfo.Consume == models.ConsumeReuse {
+								nk := servedKeyFor(nextUnused, own != nil && own(nextUnused))
+								if cs.MockCursorIndex(nk, 2) == 0 {
+									cs.AdvanceMockCursor(nk, 0, 2)
+								}
+							}
+						}
+						if st := servedInReplayFor(mockDb); st != nil {
+							st.recordServedWithDateSig(nextUnused.Name, liveReadDateSignature(input))
+						}
+						if bindingStore != nil && len(nextCand.pairs) > 0 {
+							bindingStore.record(testStamp, nextCand.pairs)
+						}
+						if len(nextCand.pairs) > 0 {
+							servedNext, _ = applyDynamicEchoes(h.Logger, servedNext, nextCand.pairs)
+						}
+						bindingStore.recordLookalikeAnswer(testStamp, nextUnused.Name, liveKey, hasLiveKey, nextUnused, servedNext, nextCand.pairs)
+						bindingStore.recordLiveServedRead(testStamp, input, live, nextUnused, servedNext, nextCand.pairs, false, integrations.AppClockNow(mockDb, time.Now().UTC()))
+						if nextCand.anyUnclear {
+							recordHTTPUncertainAnswer(mockDb, servedNext.Name, nextCand, "", "")
+						}
+						recordHTTPMarkedBodyFieldDiffs(mockDb, input, servedNext, n)
+					}
+					return true, servedNext, nil, false, nil
+				}
+				// nextUnused exists in pool but failed dynamicval/binding
+				// evaluation (e.g. a binding conflict on its recorded ID):
+				// never bypass the conflict by returning prevRead.answered.
+			} else {
+				hydrated, err := withResponse(prevRead.answered)
+				if err != nil {
+					return true, nil, nil, false, err
+				}
+				return true, hydrated, nil, false, nil
+			}
+		}
+	}
+	var consumedEq *models.Mock
+	if !knownNoConsumed {
+		consumedEq = h.findConsumedExactMatch(ctx, input, live, mockDb, sieve, exactN, func(cm *models.Mock) bool {
+			return cm.Spec.HTTPResp != nil && !bindingStore.wasLookalikeClaim(testStamp, cm.Name)
+		})
+	}
+	if consumedEq == nil && input.method != "GET" && input.method != "HEAD" && hasLiveKey && requestHasClockDateOrTime(input) {
+		consumedEq = bindingStore.lookupExactWrite(testStamp, liveKey, hasLiveKey)
+	}
+	if consumedEq != nil {
+		if input.method != "GET" && input.method != "HEAD" && allowDynamic && !n.noiseStrict {
+			dynServed, dynAnswered, dynRetry, dynErr := h.strictDynamicValServeModeWithPrev(ctx, input, live, pool, ownedBy(ctx), mockDb, n, statefulMocks, nil, cachedDiffs, true, consumedEq, nil)
+			if dynErr != nil {
+				return true, nil, nil, false, dynErr
+			}
+			if dynRetry {
+				return true, nil, nil, true, nil
+			}
+			if dynAnswered != nil {
+				return true, nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: dynAnswered}, false, nil
+			}
+			if dynServed != nil {
+				return true, dynServed, nil, false, nil
+			}
+		}
+		if len(markedExactFits) > 0 {
+			var nonConflicting []*models.Mock
+			for _, m := range markedExactFits {
+				if !prevRepeatDateConflicts(consumedEq, m) {
+					nonConflicting = append(nonConflicting, m)
+				}
+			}
+			if len(nonConflicting) > 0 {
+				served, answered, retry, err := h.strictServeFits(ctx, input, live, nonConflicting, ownedBy(ctx), mockDb, n, statefulMocks)
+				if answered != nil {
+					return true, nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: answered}, false, nil
+				}
+				if served != nil || retry || err != nil {
+					return true, served, nil, retry, err
+				}
+			}
+			if !mockReplay && !isDryMatch(ctx) && !n.noiseStrict {
+				if reclaimed := h.strictReclaimWordStolenMock(ctx, input, live, ownedBy(ctx), mockDb, n); reclaimed != nil {
+					return true, reclaimed, nil, false, nil
+				}
+			}
+		}
+		return true, nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live}, false, nil
+	}
+	return false, nil, nil, false, nil
 }
 
 // headerPreferencePairsFor returns the set-scoped HeaderPreferencePairs table

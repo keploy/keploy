@@ -7453,6 +7453,14 @@ func (p *Proxy) SetRecordedOfKindRequestsOnly(src func(kind models.Kind, visit f
 	return p.stageOn("recordedOfKindRequestsOnly", func(m *MockManager) { m.SetRecordedOfKindRequestsOnly(src) })
 }
 
+// SetRecordedOfKindPinned installs the pinned-only kind reader on the proxy's
+// mock managers so callers needing only WindowKeyExtractor-pinned records
+// (such as MySQL connection handshakes and prepares) avoid decoding off-heap
+// data cohorts.
+func (p *Proxy) SetRecordedOfKindPinned(src func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error)) error {
+	return p.stageOn("recordedOfKindPinned", func(m *MockManager) { m.SetRecordedOfKindPinned(src) })
+}
+
 var _ agent.RecordedOfKindRequestsOnlySetter = (*Proxy)(nil)
 
 // NoteStatedKinds implements agent.StatedKindsSetter.
@@ -7502,6 +7510,21 @@ func (p *Proxy) SetRecordedBefore(src func(t time.Time, visit func(*models.Mock)
 // unfiltered window on the active MockManager.
 func (p *Proxy) SetUnfilteredWindow(w *UnfilteredWindow) error {
 	return p.stageOn("unfilteredWindow", func(m *MockManager) { m.SetUnfilteredWindow(w) })
+}
+
+// SetExactPoolWindow installs (or clears when w == nil) the bounded lazy
+// outside-pool window on the active MockManager.
+func (p *Proxy) SetExactPoolWindow(w *ExactPoolWindow) error {
+	return p.stageOn("exactPoolWindow", func(m *MockManager) { m.SetExactPoolWindow(w) })
+}
+
+// ResetExactPoolWindowForKeptLearning clears lazily admitted pool mocks on the
+// active MockManager so retry cycles re-decode through disk.SetOnLoad(kept.Into)
+// without detaching ExactPoolWindow.
+func (p *Proxy) ResetExactPoolWindowForKeptLearning() {
+	if m := p.getMockManager(); m != nil {
+		m.ResetExactPoolWindowForKeptLearning()
+	}
 }
 
 var _ agent.RecordedBeforeSetter = (*Proxy)(nil)
@@ -9535,6 +9558,13 @@ func (p *Proxy) sendMockNotFoundErrorFrom(ctx context.Context, err error, pid, i
 		}
 		if r.BackgroundRule != "" {
 			fields = append(fields, zap.String("background_rule", r.BackgroundRule))
+		}
+		if m != nil {
+			if pw := m.ActiveExactPoolWindow(); pw != nil {
+				if ann := pw.MissAnnotationForProtocol(r.Protocol); ann != "" {
+					fields = append(fields, zap.String("pool_window", ann))
+				}
+			}
 		}
 		p.mismatchLog(p.missInOpenTestWindow(inst, r))("mock mismatch: no matching mock for outgoing call", fields...)
 	} else {

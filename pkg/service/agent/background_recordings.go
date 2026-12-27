@@ -212,6 +212,9 @@ func backgroundRecordingsOf(names, startup []string, resident [][]*models.Mock, 
 				From:    from,
 				Startup: plain[mk.Name] && models.StartupDeclarable(mk) && !mk.ServedAsSessionCall(),
 			})
+			if len(got) == len(want) {
+				return false
+			}
 		}
 		return true
 	})

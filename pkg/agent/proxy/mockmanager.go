@@ -690,6 +690,11 @@ type MockManager struct {
 	// or KEPLOY_STRICT_MOCK_WINDOW=0), keeping legacy matching untouched.
 	strictMockWindowOptedOut atomic.Bool
 
+	// poolWin, when non-nil, activates bounded lazy outside-pool windowing
+	// over the finalized per-test DiskMocks during exact staging when the
+	// outside-test pool exceeds the residency budget.
+	poolWin atomic.Pointer[ExactPoolWindow]
+
 	// callOutcomeSeq and callOutcomeObs record every matcher serve/miss outcome
 	// in exact call order when an observer is installed (differential gates).
 	callOutcomeSeq atomic.Uint64
@@ -1252,11 +1257,13 @@ func (m *MockManager) ResetForReplaySession() {
 	m.SetRecordedBefore(nil)
 	m.SetRecordedOfKind(nil)
 	m.SetRecordedOfKindRequestsOnly(nil)
+	m.SetRecordedOfKindPinned(nil)
 	m.SetRecordedAll(nil)
 	m.SetRecordedAllRequestsOnly(nil)
 	m.exact.ofKind.mu.Lock()
 	m.exact.ofKind.staged = nil
 	m.exact.ofKind.reqOnlyStaged = nil
+	m.exact.ofKind.pinnedStaged = nil
 	m.exact.ofKind.allStaged = nil
 	m.exact.ofKind.allReqOnlyStaged = nil
 	m.exact.ofKind.mu.Unlock()
@@ -1265,6 +1272,9 @@ func (m *MockManager) ResetForReplaySession() {
 	m.letDerivedGo()
 	m.unfilteredWin.Store(nil)
 	m.strictMockWindowOptedOut.Store(false)
+	if old := m.poolWin.Swap(nil); old != nil {
+		old.published.Store(false)
+	}
 	// Nor its scope table's pool names (SetPoolNames), owners
 	// (SetPoolOwners) and tests (SetPoolTests): until the next session sends
 	// its own, whose mock is the pool's, and whose tests list each, is not
@@ -1497,6 +1507,14 @@ func (m *MockManager) statelessMocksWithErr(kind models.Kind, key string) (filte
 				return nil, nil, err
 			}
 		}
+		var poolWin *ExactPoolWindow
+		if pw := m.ActiveExactPoolWindow(); pw != nil && pw.KindActive(models.DNS) {
+			poolWin = pw
+			defer pw.BeginCall()()
+			if err := pw.EnsureCohort(m, models.DNS, dnsWinKey); err != nil {
+				return nil, nil, err
+			}
+		}
 		m.treesMu.RLock()
 		if km, ok := m.statelessFiltered[kind]; ok {
 			if list := km[key]; len(list) > 0 {
@@ -1520,6 +1538,28 @@ func (m *MockManager) statelessMocksWithErr(kind models.Kind, key string) (filte
 					}
 					// Keep up to 16 canonical visible answers per qtype (A, AAAA, SRV, ...)
 					// so a giant cohort of A records never truncates an off-heap AAAA record.
+					if seenQtypes[mk.Spec.DNSReq.Qtype] < 16 {
+						seenQtypes[mk.Spec.DNSReq.Qtype]++
+						offDNS = append(offDNS, mk)
+					}
+				}
+				return true
+			}); err != nil {
+				return nil, nil, err
+			}
+			if len(offDNS) > 0 {
+				unfiltered = mergeCanonicalMocks(unfiltered, offDNS)
+			}
+		}
+		if poolWin != nil && poolWin.HasDeferredGiantCohort(models.DNS, dnsWinKey) {
+			var offDNS []*models.Mock
+			seenQtypes := make(map[uint16]int)
+			if err := poolWin.StreamOffHeapCohort(m, models.DNS, []string{dnsWinKey}, 512, func(chunk []*models.Mock) bool {
+				chunk = m.FilterWindowChunk(chunk)
+				for _, mk := range chunk {
+					if mk == nil || mk.Spec.DNSReq == nil {
+						continue
+					}
 					if seenQtypes[mk.Spec.DNSReq.Qtype] < 16 {
 						seenQtypes[mk.Spec.DNSReq.Qtype]++
 						offDNS = append(offDNS, mk)
@@ -2956,6 +2996,21 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 		m.unfilteredWin.Store(nil)
 		unfWin = nil
 	}
+	if pw := m.activeExactPoolWindow(); pw != nil {
+		if start.Equal(models.BaseTime) && !scope {
+			if pw.published.Load() && !retainStartup {
+				// m.startup is being rebuilt from startupInit (e.g. RearmAppStart
+				// or fresh BaseTime re-stage): clear ExactPoolWindow's admitted
+				// caches so subsequent lookups re-admit cleanly.
+				pw.ResetAdmittedStateOnly()
+			}
+			pw.published.Store(true)
+		} else if !retainStartup && !scope {
+			if old := m.poolWin.Swap(nil); old != nil {
+				old.published.Store(false)
+			}
+		}
+	}
 
 	if retainUnfiltered && !windowedSlide && !windowedRearmKeep && !m.canRetainUnfilteredLocked(filtered, start, end, scope) {
 		return agent.ErrUnfilteredNotRetained
@@ -3191,6 +3246,9 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 			m.windowMu.Unlock()
 			// The previous set's recording is not this one's.
 			m.statedKinds.Store(nil)
+			if pw := m.poolWin.Load(); pw != nil && pw.store != nil {
+				m.noteStatedKindsMap(pw.store.StatedKinds())
+			}
 			m.bootEpochs.reset()
 		}
 		// Wave-3 H3 fix: include BOTH filtered (per-test) and unfiltered
@@ -5315,36 +5373,125 @@ func (m *MockManager) activeUnfilteredWindow() *UnfilteredWindow {
 	return m.unfilteredWin.Load()
 }
 
+// SetExactPoolWindow installs (or clears when w == nil) the bounded lazy
+// outside-pool window on this manager.
+func (m *MockManager) SetExactPoolWindow(w *ExactPoolWindow) {
+	m.swapMu.Lock()
+	defer m.swapMu.Unlock()
+	if old := m.poolWin.Swap(w); old != nil && old != w {
+		old.published.Store(false)
+	}
+	if w != nil {
+		m.noteStatedKindsMap(w.store.StatedKinds())
+	}
+}
+
+// ActiveExactPoolWindow returns the active lazy outside-pool window, or nil.
+func (m *MockManager) ActiveExactPoolWindow() *ExactPoolWindow {
+	return m.poolWin.Load()
+}
+
+// ResetExactPoolWindowForKeptLearning clears lazily admitted pool mocks so
+// retry cycles re-decode through disk.SetOnLoad(kept.Into) without detaching
+// ExactPoolWindow.
+func (m *MockManager) ResetExactPoolWindowForKeptLearning() {
+	if pw := m.poolWin.Load(); pw != nil {
+		pw.ResetAdmitted(m)
+	}
+}
+
+func (m *MockManager) activeExactPoolWindow() *ExactPoolWindow {
+	return m.poolWin.Load()
+}
+
 // BeginWindowCall implements integrations.WindowBackstop.
 func (m *MockManager) BeginWindowCall() func() {
-	if w := m.activeUnfilteredWindow(); w != nil {
-		return w.BeginCall()
+	uw := m.activeUnfilteredWindow()
+	pw := m.activeExactPoolWindow()
+	switch {
+	case uw != nil && pw != nil:
+		endU := uw.BeginCall()
+		endP := pw.BeginCall()
+		return func() {
+			endP()
+			endU()
+		}
+	case uw != nil:
+		return uw.BeginCall()
+	case pw != nil:
+		return pw.BeginCall()
+	default:
+		return func() {}
 	}
-	return func() {}
 }
 
 // EnsureWindowCohort implements integrations.WindowBackstop.
 func (m *MockManager) EnsureWindowCohort(kind models.Kind, keys ...string) error {
-	if w := m.activeUnfilteredWindow(); w != nil {
-		return w.EnsureCohort(m, kind, keys...)
+	if uw := m.activeUnfilteredWindow(); uw != nil {
+		if err := uw.EnsureCohort(m, kind, keys...); err != nil {
+			return err
+		}
+	}
+	if pw := m.activeExactPoolWindow(); pw != nil {
+		if err := pw.EnsureCohort(m, kind, keys...); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
 // HasDeferredGiantCohort implements integrations.WindowBackstop.
 func (m *MockManager) HasDeferredGiantCohort(kind models.Kind, keys ...string) bool {
-	if w := m.activeUnfilteredWindow(); w != nil {
-		return w.HasDeferredGiantCohort(kind, keys...)
+	if uw := m.activeUnfilteredWindow(); uw != nil && uw.HasDeferredGiantCohort(kind, keys...) {
+		return true
+	}
+	if pw := m.activeExactPoolWindow(); pw != nil && pw.HasDeferredGiantCohort(kind, keys...) {
+		if v := m.exactView(); v != nil && v.test != "" && len(v.pool) == 0 && v.workerCount() == 0 && v.bg == nil && v.declared == nil && !pw.preCutoffOffHeap {
+			return false
+		}
+		return true
 	}
 	return false
 }
 
+// filterWindowChunkIn applies exact-view visibility filtering to transient
+// giant-cohort chunks streamed off-heap. Under default mode (!provenswitch.On())
+// during app startup before the first test, match outsideTestPoolIn's boot-pool
+// visibility (every unspent staged recording, not restricted to v.pool).
+func (m *MockManager) filterWindowChunkIn(v *exactView, chunk []*models.Mock) []*models.Mock {
+	if v == nil {
+		return chunk
+	}
+	if v.test == "" && v.atAppStart && !provenswitch.On() {
+		out := make([]*models.Mock, 0, len(chunk))
+		for _, mk := range chunk {
+			if mk == nil {
+				continue
+			}
+			if mk.Name != "" {
+				if v.holds(mk.Name) {
+					continue
+				}
+				if _, rep := v.sourcesReplaced[mk.Name]; rep {
+					continue
+				}
+				if v.spentIn(mk.Name) || v.spentOutsideIn(mk.Name, false) {
+					continue
+				}
+			}
+			if m.bootConsumed(mk) {
+				continue
+			}
+			out = append(out, v.learned(mk))
+		}
+		return out
+	}
+	return v.keep(chunk)
+}
+
 // FilterWindowChunk implements integrations.WindowChunkFilter.
 func (m *MockManager) FilterWindowChunk(chunk []*models.Mock) []*models.Mock {
-	if v := m.exactView(); v != nil {
-		return v.keep(chunk)
-	}
-	return chunk
+	return m.filterWindowChunkIn(m.exactView(), chunk)
 }
 
 // mergeCanonicalMocks merges two slices of mocks in strict canonical
@@ -5384,56 +5531,113 @@ func mergeCanonicalMocks(a, b []*models.Mock) []*models.Mock {
 
 // StreamWindowOffHeapCohort implements integrations.WindowBackstop.
 func (m *MockManager) StreamWindowOffHeapCohort(kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
-	if w := m.activeUnfilteredWindow(); w != nil {
-		return w.StreamOffHeapCohort(m, kind, keys, chunkSize, visit)
+	stopped := false
+	wrap := func(chunk []*models.Mock) bool {
+		if !visit(chunk) {
+			stopped = true
+			return false
+		}
+		return true
+	}
+	if uw := m.activeUnfilteredWindow(); uw != nil {
+		if err := uw.StreamOffHeapCohort(m, kind, keys, chunkSize, wrap); err != nil {
+			return err
+		}
+	}
+	if !stopped {
+		if pw := m.activeExactPoolWindow(); pw != nil {
+			if err := pw.StreamOffHeapCohort(m, kind, keys, chunkSize, wrap); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
 
 // AdmitWindowMock implements integrations.WindowBackstop.
 func (m *MockManager) AdmitWindowMock(mk *models.Mock) error {
-	if w := m.activeUnfilteredWindow(); w != nil {
-		return w.AdmitServedMock(m, mk)
+	if uw := m.activeUnfilteredWindow(); uw != nil {
+		if err := uw.AdmitServedMock(m, mk); err != nil {
+			return err
+		}
+	}
+	if pw := m.activeExactPoolWindow(); pw != nil {
+		if err := pw.AdmitServedMock(m, mk); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
 // WindowKindActive implements integrations.WindowBackstop.
 func (m *MockManager) WindowKindActive(kind models.Kind) bool {
-	if w := m.activeUnfilteredWindow(); w != nil {
-		return w.KindActive(kind)
+	if uw := m.activeUnfilteredWindow(); uw != nil && uw.KindActive(kind) {
+		return true
+	}
+	if pw := m.activeExactPoolWindow(); pw != nil && pw.KindActive(kind) {
+		return true
 	}
 	return false
 }
 
 // WindowMissAnnotation implements integrations.WindowBackstop.
 func (m *MockManager) WindowMissAnnotation(kind models.Kind) string {
-	if w := m.activeUnfilteredWindow(); w != nil {
-		return w.MissAnnotation(kind)
+	if uw := m.activeUnfilteredWindow(); uw != nil {
+		if ann := uw.MissAnnotation(kind); ann != "" {
+			return ann
+		}
+	}
+	if pw := m.activeExactPoolWindow(); pw != nil {
+		if ann := pw.MissAnnotation(kind); ann != "" {
+			return ann
+		}
 	}
 	return ""
 }
 
 // WindowTotalByKind implements integrations.WindowBackstop.
 func (m *MockManager) WindowTotalByKind(kind models.Kind) int {
-	if w := m.activeUnfilteredWindow(); w != nil {
-		return w.TotalByKind(kind)
+	uw := m.activeUnfilteredWindow()
+	pw := m.activeExactPoolWindow()
+	if uw == nil && pw == nil {
+		return -1
 	}
-	return -1
+	total := 0
+	if uw != nil {
+		total += uw.TotalByKind(kind)
+	}
+	if pw != nil {
+		total += pw.TotalByKind(kind)
+	}
+	return total
 }
 
 // WindowGlobalPoolMeta implements integrations.WindowBackstop.
 func (m *MockManager) WindowGlobalPoolMeta(kind models.Kind) any {
-	if w := m.activeUnfilteredWindow(); w != nil {
-		return w.store.GlobalPoolMeta(kind)
+	if uw := m.activeUnfilteredWindow(); uw != nil {
+		if meta := uw.store.GlobalPoolMeta(kind); meta != nil {
+			return meta
+		}
+	}
+	if pw := m.activeExactPoolWindow(); pw != nil {
+		if meta := pw.store.GlobalPoolMeta(kind); meta != nil {
+			return meta
+		}
 	}
 	return nil
 }
 
 // PinWindowKind implements integrations.WindowBackstop.
 func (m *MockManager) PinWindowKind(kind models.Kind, reason string) error {
-	if w := m.activeUnfilteredWindow(); w != nil {
-		return w.PinKind(m, kind, reason)
+	if uw := m.activeUnfilteredWindow(); uw != nil {
+		if err := uw.PinKind(m, kind, reason); err != nil {
+			return err
+		}
+	}
+	if pw := m.activeExactPoolWindow(); pw != nil {
+		if err := pw.PinKind(m, kind, reason); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -6799,8 +7003,11 @@ func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock, t
 	if v := m.exactView(); v != nil && v.test == "" && new != nil && !new.IsProtocolPhase() && sameOutsideMockValue(old, new) {
 		m.treesMu.RLock()
 		globalTree := m.unfiltered
+		startupTree := m.startup
 		m.treesMu.RUnlock()
-		if globalTree != nil && globalTree.hasSame(old.TestModeInfo, *old) {
+		hasSame := (globalTree != nil && globalTree.hasSame(old.TestModeInfo, *old)) ||
+			(m.activeExactPoolWindow() != nil && startupTree != nil && startupTree.hasSame(old.TestModeInfo, *old))
+		if hasSame {
 			if err := m.flagMockAsUsed(models.MockState{
 				Name:                  new.Name,
 				Kind:                  new.Kind,
@@ -6873,8 +7080,23 @@ func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock, t
 
 	oldK, newK := old.Kind, new.Kind
 	var updatedOldKind, updatedNewKind bool
+	updatedPoolWindow := false
 
-	if oldK == newK {
+	if !updatedGlobal {
+		if pw := m.activeExactPoolWindow(); pw != nil && pw.UpdateAdmitted(m, old, new) {
+			updatedGlobal = true
+			updatedPoolWindow = true
+			updatedNewKind = true
+			if provenswitch.ExactMatching() && m.exactView() != nil {
+				m.exact.kept.filed.note(m.stagingEpoch.Load(), old)
+			}
+		}
+	}
+
+	if updatedPoolWindow {
+		// ExactPoolWindow-admitted mocks live in m.startup (never m.unfiltered),
+		// so keep per-kind unf untouched and avoid forcing full reload on next staging.
+	} else if oldK == newK {
 		// Same kind: update the per-kind tree under lock
 		_, unf := m.ensureKindTrees(newK)
 		m.treesMu.Lock()
@@ -7030,6 +7252,9 @@ func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock, t
 	} else if updatedNewKind {
 		m.bumpRevisionKind(newK)
 		m.bumpSessionKind(newK)
+		if updatedPoolWindow {
+			m.bumpOutsidePoolRevisionKind(newK)
+		}
 	}
 	if updatedGlobal {
 		m.bumpRevisionAll()
@@ -7661,6 +7886,11 @@ func (m *MockManager) MaxStartupBootEpoch(cutoff time.Time, kind models.Kind, ke
 	maxEp := m.bootEpochs.maxBefore(cutoff, kind, keys...)
 	if uw := m.activeUnfilteredWindow(); uw != nil {
 		if ep := uw.MaxStartupBootEpoch(cutoff, kind, keys...); ep > maxEp {
+			maxEp = ep
+		}
+	}
+	if pw := m.activeExactPoolWindow(); pw != nil {
+		if ep := pw.MaxStartupBootEpoch(cutoff, kind, keys...); ep > maxEp {
 			maxEp = ep
 		}
 	}

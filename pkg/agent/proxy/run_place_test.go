@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
@@ -381,5 +382,49 @@ func TestRunPlace_ReadsItsOwnWindowsOverTheRecordedOnes(t *testing.T) {
 	got := mm.RunPlace().Windows
 	if !got.Window(0).End.After(recorded[0].End) {
 		t.Fatalf("the place reads the recorded window, ending at %v", got.Window(0).End)
+	}
+}
+
+// While a test is announced (openTestErrorCapture / LearnBoundary(Begin)
+// before ServeExactTest, with TrackerAhead true) or in pre-send before the
+// test opens, RunPlace maps the present pause (Reached/2) to the pause
+// immediately before that test, never inside the test.
+func TestRunPlace_AnnouncedNotOpenStaysInPauseBeforeNextTest(t *testing.T) {
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SeedRecordedWindows(placeWindows())
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, placeAt(60))
+
+	// Before test-1 opens: start-up pause (0).
+	if p := mm.RunPlace(); p.Reached != 0 || p.Reached/2 != 0 {
+		t.Fatalf("at start-up: Reached=%d (pause %d), want 0 (pause 0)", p.Reached, p.Reached/2)
+	}
+
+	// Open and close test-1 -> RunEnd(0) == 2 -> present pause is 1 ([test-1.End, test-2.Start)).
+	mm.ServeExactTest("test-1", nil)
+	if p := mm.RunPlace(); p.Reached != models.RunOpen(0) || p.Reached/2 != 0 {
+		t.Fatalf("in test-1: Reached=%d (pause %d), want %d (pause 0)", p.Reached, p.Reached/2, models.RunOpen(0))
+	}
+	mm.ServeExactPool(models.PoolKeyNone, nil)
+	if p := mm.RunPlace(); p.Reached != models.RunEnd(0) || p.Reached/2 != 1 {
+		t.Fatalf("after test-1: Reached=%d (pause %d), want %d (pause 1)", p.Reached, p.Reached/2, models.RunEnd(0))
+	}
+
+	// Announce test-2 (TrackerAhead window before ServeExactTest): RunPlace
+	// must NOT jump into test-2; it stays at RunEnd(0) (pause 1, just before test-2).
+	tr := learn.NewTracker()
+	mm.LearnBoundary(tr, func(l *learn.Tracker) { l.Begin() })
+	if !mm.MarkCallRound().TrackerAhead() {
+		t.Fatal("expected TrackerAhead=true while test-2 is announced before ServeExactTest")
+	}
+	if p := mm.RunPlace(); p.Reached != models.RunEnd(0) || p.Reached/2 != 1 {
+		t.Fatalf("with test-2 announced (not open): Reached=%d (pause %d), want %d (pause 1)", p.Reached, p.Reached/2, models.RunEnd(0))
+	}
+
+	// Even when ServeExactTestPreSend prepares test-2 before its request fires,
+	// Reached/2 still addresses pause 1 (just before test-2), never pause 2.
+	mm.ServeExactTestPreSend("test-2", nil, nil, false, nil, nil)
+	if p := mm.RunPlace(); p.Reached != models.RunOpen(1) || p.Reached/2 != 1 {
+		t.Fatalf("in test-2 pre-send: Reached=%d (pause %d), want %d (pause 1)", p.Reached, p.Reached/2, models.RunOpen(1))
 	}
 }
