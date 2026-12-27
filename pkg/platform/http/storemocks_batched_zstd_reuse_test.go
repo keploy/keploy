@@ -360,3 +360,208 @@ func TestStoreMocksBatched_EarlyReplyDoesNotRaceNextBatchBuffer(t *testing.T) {
 		t.Fatalf("decoded = %d; want at least batch 1 (100 mocks)", gotDecoded)
 	}
 }
+
+type large16MBPayloadSource struct {
+	mu           sync.Mutex
+	loadCount    int
+	heapAtLoad   []uint64
+	payloadBytes int
+}
+
+func (s *large16MBPayloadSource) LoadPayload(_ context.Context, at models.PayloadAt) (*models.Mock, error) {
+	runtime.GC()
+	runtime.GC()
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	s.mu.Lock()
+	s.loadCount++
+	s.heapAtLoad = append(s.heapAtLoad, ms.HeapAlloc)
+	s.mu.Unlock()
+
+	// Compressible 16 MiB payload so wireBytes is tiny (~2 KiB) while the
+	// uncompressed gob+zstd stream exercises the full 16 MiB zstd window.
+	chunk := strings.Repeat("0123456789abcdef", s.payloadBytes/16)
+	return &models.Mock{
+		Version: models.GetVersion(),
+		Kind:    models.GRPC_EXPORT,
+		Name:    at.Name,
+		Spec: models.MockSpec{
+			GRPCReq: &models.GrpcReq{
+				Headers: models.GrpcHeaders{PseudoHeaders: map[string]string{":path": "/svc.Big/Unary"}},
+			},
+			GRPCResp: &models.GrpcResp{
+				Body: models.GrpcLengthPrefixedMessage{DecodedData: chunk},
+			},
+		},
+	}, nil
+}
+
+func (s *large16MBPayloadSource) SetPayloadMutator(models.PayloadMutator) {}
+func (s *large16MBPayloadSource) PayloadMutator() models.PayloadMutator   { return nil }
+
+// TestStoreMocksBatched_Large16MBMockDoesNotPinZstdEncoder verifies that
+// uploading >8 MiB mocks (such as 16 MiB unary gRPC answers) never keeps a
+// 16 MiB zstd encoder history buffer pinned in memory while the next large
+// mock is hydrated via WithPayloads, while normal small batches before and
+// after still compress and round-trip cleanly.
+func TestStoreMocksBatched_Large16MBMockDoesNotPinZstdEncoder(t *testing.T) {
+	const payloadBytes = 16 << 20 // 16 MiB
+
+	var (
+		mu           sync.Mutex
+		decodedNames []string
+		decodedSizes map[string]int
+	)
+	decodedSizes = make(map[string]int)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/agent/health":
+			w.Header().Set("Accept-Encoding", models.MockStreamEncodingZstd)
+			w.Header().Set(models.StoreMocksProtocolHeader, models.StoreMocksProtocolBatchedV1)
+			w.Header().Set(models.AgentInstanceHeader, "inst-large16")
+			w.WriteHeader(http.StatusOK)
+		case "/agent/storemocks/begin":
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set(models.AgentInstanceHeader, "inst-large16")
+			_ = json.NewEncoder(w).Encode(models.StoreMocksBeginResp{
+				IsSuccess: true,
+				StagingID: "stage-large16",
+			})
+		case "/agent/storemocks/batch":
+			var body bytes.Buffer
+			if _, err := body.ReadFrom(r.Body); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			var decSrc *bytes.Reader
+			if r.Header.Get("Content-Encoding") == models.MockStreamEncodingZstd {
+				zr, err := zstd.NewReader(nil)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+				raw, decErr := zr.DecodeAll(body.Bytes(), nil)
+				zr.Close()
+				if decErr != nil {
+					http.Error(w, fmt.Sprintf("zstd decode: %v", decErr), http.StatusBadRequest)
+					return
+				}
+				decSrc = bytes.NewReader(raw)
+			} else {
+				decSrc = bytes.NewReader(body.Bytes())
+			}
+			dec := gob.NewDecoder(decSrc)
+			var hdr models.MockBatchHeader
+			if err := dec.Decode(&hdr); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			for i := 0; i < hdr.Count; i++ {
+				var m models.Mock
+				if err := dec.Decode(&m); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				mu.Lock()
+				decodedNames = append(decodedNames, m.Name)
+				if m.Spec.GRPCResp != nil {
+					decodedSizes[m.Name] = len(m.Spec.GRPCResp.Body.DecodedData)
+				}
+				mu.Unlock()
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set(models.AgentInstanceHeader, "inst-large16")
+			_ = json.NewEncoder(w).Encode(models.StoreMocksBatchResp{IsSuccess: true})
+		case "/agent/storemocks/commit":
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set(models.AgentInstanceHeader, "inst-large16")
+			_ = json.NewEncoder(w).Encode(models.AgentResp{IsSuccess: true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// Mix: 1 small batch (500 mocks) to warm any reusable encoder, followed by
+	// two 16 MiB on-disk gRPC mocks, followed by 1 small batch (10 mocks).
+	src := &large16MBPayloadSource{payloadBytes: payloadBytes}
+	var mocks []*models.Mock
+	for i := 0; i < 500; i++ {
+		mocks = append(mocks, &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.HTTP,
+			Name:    fmt.Sprintf("small-pre-%03d", i),
+			Spec: models.MockSpec{
+				HTTPReq:  &models.HTTPReq{Method: models.Method("GET"), URL: "http://127.0.0.1/p"},
+				HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"ok":true}`},
+			},
+		})
+	}
+	for i := 0; i < 2; i++ {
+		big := &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.GRPC_EXPORT,
+			Name:    fmt.Sprintf("grpc-16m-%d", i),
+		}
+		big.LeavePayloadOnDisk(src, models.PayloadAt{Name: big.Name, Length: payloadBytes})
+		mocks = append(mocks, big)
+	}
+	for i := 0; i < 10; i++ {
+		mocks = append(mocks, &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.HTTP,
+			Name:    fmt.Sprintf("small-post-%02d", i),
+			Spec: models.MockSpec{
+				HTTPReq:  &models.HTTPReq{Method: models.Method("GET"), URL: "http://127.0.0.1/q"},
+				HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"ok":true}`},
+			},
+		})
+	}
+
+	runtime.GC()
+	runtime.GC()
+	var baseMS runtime.MemStats
+	runtime.ReadMemStats(&baseMS)
+
+	client := newClient(t, srv.URL+"/agent")
+	if err := client.StoreMocks(context.Background(), mocks, nil); err != nil {
+		t.Fatalf("StoreMocks: %v", err)
+	}
+
+	src.mu.Lock()
+	loads := append([]uint64(nil), src.heapAtLoad...)
+	src.mu.Unlock()
+	if len(loads) != 2 {
+		t.Fatalf("expected 2 large payload loads, got %d", len(loads))
+	}
+	// At BOTH large-mock hydration points (after the pre-warmed small batch AND
+	// after the first 16 MiB batch), the 16 MiB zstd history buffer must NOT be
+	// pinned in live heap.
+	const maxPinnedDelta = 12 << 20 // 12 MiB ceiling (zstd fastBase.hist alone is 16 MiB)
+	for i, h := range loads {
+		var delta uint64
+		if h > baseMS.HeapAlloc {
+			delta = h - baseMS.HeapAlloc
+		}
+		t.Logf("large mock %d hydration live HeapAlloc delta = %.2f MiB (base=%.2f MiB, atLoad=%.2f MiB)",
+			i, float64(delta)/(1<<20), float64(baseMS.HeapAlloc)/(1<<20), float64(h)/(1<<20))
+		if delta > maxPinnedDelta {
+			t.Fatalf("zstd encoder buffer remained pinned before hydrating 16 MiB mock %d: live HeapAlloc delta = %.2f MiB > 12 MiB",
+				i, float64(delta)/(1<<20))
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(decodedNames) != len(mocks) {
+		t.Fatalf("decoded %d mocks, want %d", len(decodedNames), len(mocks))
+	}
+	for i := 0; i < 2; i++ {
+		name := fmt.Sprintf("grpc-16m-%d", i)
+		if decodedSizes[name] != payloadBytes {
+			t.Fatalf("%s decoded size = %d, want %d", name, decodedSizes[name], payloadBytes)
+		}
+	}
+}
