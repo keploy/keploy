@@ -688,11 +688,14 @@ func mysqlBgWriteFixedSlotsFitFromMeta(
 		return baseOpts
 	}
 	_, hasOCP := mockDb.(integrations.DynamicValObservedChangingProvider)
-	quickRejectPlainInt := func(role mysqlOutsideSlotRole, hasEqualFixedAnchor, slotVaries bool, rv, lv string) bool {
+	quickRejectPlainInt := func(colName string, role mysqlOutsideSlotRole, hasEqualFixedAnchor, slotVaries bool, rv, lv string) bool {
 		if hasOCP || !slotVaries || hasEqualFixedAnchor {
 			return false
 		}
 		if !isMySQLPlainNonDateInt(rv) || !isMySQLPlainNonDateInt(lv) {
+			return false
+		}
+		if mysqlPlainIntPairMayBeCalendarUnit(rv, lv, colName) {
 			return false
 		}
 		if mockDb != nil {
@@ -737,7 +740,7 @@ func mysqlBgWriteFixedSlotsFitFromMeta(
 				role = roles[k]
 			}
 			urv, ulv := unquoteSQLLiteral(rv), unquoteSQLLiteral(lv)
-			if quickRejectPlainInt(role, hasEqualFixedAnchor, varies[k], urv, ulv) {
+			if quickRejectPlainInt(colName, role, hasEqualFixedAnchor, varies[k], urv, ulv) {
 				return false
 			}
 			if !mysqlBgWriteSlotDiffAllowed(ctx, mockDb, ref, getBaseOpts(), colName, role, hasEqualFixedAnchor, varies[k], urv, ulv) {
@@ -781,7 +784,7 @@ func mysqlBgWriteFixedSlotsFitFromMeta(
 			if rolesOK && k < len(roles) {
 				role = roles[k]
 			}
-			if quickRejectPlainInt(role, hasEqualFixedAnchor, varies[k], rs, ls) {
+			if quickRejectPlainInt(colName, role, hasEqualFixedAnchor, varies[k], rs, ls) {
 				return false
 			}
 			if !mysqlBgWriteSlotDiffAllowed(ctx, mockDb, ref, getBaseOpts(), colName, role, hasEqualFixedAnchor, varies[k], rs, ls) {

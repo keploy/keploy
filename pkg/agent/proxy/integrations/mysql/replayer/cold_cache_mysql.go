@@ -55,7 +55,25 @@ func mysqlColdCacheRequestKeysOfMock(m *models.Mock) []string {
 	}
 	var keys []string
 	if len(m.Spec.MySQLRequests) == 1 {
-		keys, _ = mysqlColdCacheRequestKeys(m.Spec.MySQLRequests[0], nil)
+		r := &m.Spec.MySQLRequests[0]
+		keys, _ = mysqlColdCacheRequestKeys(*r, nil)
+		if r.Header != nil && r.Header.Type == comStmtExecute {
+			if ep, ok := r.Message.(*mysql.StmtExecutePacket); ok && ep != nil {
+				if q := r.StoredQuery(); q != "" {
+					if id := sqlStatementIdentity(q); id != "" {
+						stmtFold := foldKey(id)
+						if len(m.Noise) > 0 || legacyRecorded(ep) || readsQueryAttributes(q) ||
+							(ep.NewParamsBindFlag == 1 && (executeAttributesFrom(ep, -1) != len(ep.Parameters) || len(ep.Parameters) > countSQLPlaceholders(id))) {
+							keys = appendKey(keys, executeParamSkipKey(stmtFold))
+						} else if pk, ok := executeParamKey(stmtFold, ep.Parameters); ok {
+							keys = appendKey(keys, pk)
+						} else {
+							keys = appendKey(keys, executeParamSkipKey(stmtFold))
+						}
+					}
+				}
+			}
+		}
 	}
 	var hasHS, hasInitDB, hasChUser, hasPrep bool
 	for i := range m.Spec.MySQLRequests {
@@ -147,6 +165,46 @@ func mysqlColdCacheRequestKeys(req mysql.Request, decodeCtx *wire.DecodeContext)
 	default:
 		return nil, ""
 	}
+}
+
+// mysqlColdCacheExactExecKeys builds parameter-narrowed request keys for exact
+// COM_STMT_EXECUTE disk lookups (app-start, cold-cache read, and exact-set
+// existence checks). Every single-request COM_STMT_EXECUTE mock is indexed
+// under its parameter-hash bucket, its per-statement skip bucket, or the
+// unnamed bucket, so exact lookup decodes only matching-parameter recordings.
+func mysqlColdCacheExactExecKeys(req mysql.Request, decodeCtx *wire.DecodeContext) (keys []string, callShape string, paramKeyed bool) {
+	if req.Header == nil || req.Header.Type != comStmtExecute {
+		k, s := mysqlColdCacheRequestKeys(req, decodeCtx)
+		return k, s, false
+	}
+	ep, ok := req.Message.(*mysql.StmtExecutePacket)
+	if !ok || ep == nil {
+		return nil, "", false
+	}
+	var q string
+	liveStmtParams := -1
+	if decodeCtx != nil {
+		q = decodeCtx.StmtIDToQuery[ep.StatementID]
+		if prep := decodeCtx.PreparedStatements[ep.StatementID]; prep != nil {
+			liveStmtParams = int(prep.NumParams)
+		}
+	}
+	if q == "" {
+		q = req.StoredQuery()
+	}
+	id := sqlStatementIdentity(q)
+	if id == "" {
+		return []string{keyExecute + "<unnamed>"}, "", false
+	}
+	if !readsQueryAttributes(q) {
+		stmtFold := foldKey(id)
+		liveParams := executeOwnParameters(ep, liveStmtParams)
+		if pk, ok := executeParamKey(stmtFold, liveParams); ok {
+			return []string{pk, executeParamSkipKey(stmtFold), keyExecute + "<unnamed>"}, sqlLogShape(q), true
+		}
+	}
+	k, s := mysqlColdCacheRequestKeys(req, decodeCtx)
+	return k, s, false
 }
 
 // isMaskedLoginUser reports whether a recorded login username was replaced by
@@ -686,7 +744,13 @@ func tryMySQLColdCacheRead(
 	if mysqlCommandIsWrite(req, decodeCtx) {
 		return nil, false
 	}
-	keys, callShape := mysqlColdCacheRequestKeys(req, decodeCtx)
+	var keys []string
+	var callShape string
+	if req.Header != nil && req.Header.Type == comStmtExecute {
+		keys, callShape, _ = mysqlColdCacheExactExecKeys(req, decodeCtx)
+	} else {
+		keys, callShape = mysqlColdCacheRequestKeys(req, decodeCtx)
+	}
 	if len(keys) == 0 {
 		return nil, false
 	}

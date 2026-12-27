@@ -2343,7 +2343,11 @@ func (ev *mysqlOutsideSecondLookEval) allowed(ctx context.Context, m *models.Moc
 // both liveValueKnown and allowedUncached to reject without triggering a
 // set-wide buildOriginIndex scan on the first never-recorded start-up call.
 func (ev *mysqlOutsideSecondLookEval) quickRejectPlainIntMismatch(m *models.Mock) bool {
-	if ev == nil || m == nil || ev.req.Header == nil || ev.req.Header.Type != comQuery {
+	if ev == nil || m == nil || ev.req.Header == nil {
+		return false
+	}
+	reqType := ev.req.Header.Type
+	if reqType != comQuery && reqType != comStmtExecute {
 		return false
 	}
 	if len(m.Spec.ReqBodyNoise) > 0 || len(m.Noise) > 0 {
@@ -2354,13 +2358,64 @@ func (ev *mysqlOutsideSecondLookEval) quickRejectPlainIntMismatch(m *models.Mock
 		!isMySQLMockServedInReplay(ev.mockDb, m.Name) {
 		return false
 	}
-	if ev.liveShape == nil || !ev.liveShape.ok || len(ev.liveShape.literals) == 0 {
-		return false
-	}
 	if ev.mockDb != nil {
 		if _, hasOCP := ev.mockDb.(integrations.DynamicValObservedChangingProvider); hasOCP {
 			return false
 		}
+	}
+	atAppStart := isMySQLAtAppStart(ev.mockDb)
+	if reqType == comStmtExecute {
+		if ev.liveSQLNorm == "" || len(ev.liveParams) == 0 {
+			return false
+		}
+		var expExec *mysql.StmtExecutePacket
+		recSQL := ""
+		for j := range m.Spec.MySQLRequests {
+			if ep, ok := m.Spec.MySQLRequests[j].Message.(*mysql.StmtExecutePacket); ok && ep != nil {
+				expExec = ep
+				recSQL = m.Spec.MySQLRequests[j].StoredQuery()
+				break
+			}
+		}
+		if expExec == nil || recSQL == "" || !strings.EqualFold(fastSQLStatementIdentity(recSQL), ev.liveSQLNorm) {
+			return false
+		}
+		if len(expExec.Parameters) != len(ev.liveParams) {
+			return false
+		}
+		roles, hasRowKey, rolesOK := classifyMySQLOutsideSlotRoles(ev.liveSQLNorm, true)
+		sawDiff := false
+		for k := range ev.liveParams {
+			lv, lOK := rawMySQLParamScalarText(ev.liveParams[k].Value)
+			rv, rOK := rawMySQLParamScalarText(expExec.Parameters[k].Value)
+			if !lOK || !rOK {
+				return false
+			}
+			if lv == rv {
+				continue
+			}
+			sawDiff = true
+			role := mysqlSlotRoleUnknown
+			if rolesOK && k < len(roles) {
+				role = roles[k]
+			}
+			if ev.isWrite && role == mysqlSlotRolePayload && atAppStart {
+				return false
+			}
+			if !ev.isWrite && role == mysqlSlotRoleFilter && hasRowKey {
+				return false
+			}
+			if !isMySQLPlainNonDateInt(rv) || !isMySQLPlainNonDateInt(lv) {
+				return false
+			}
+			if mysqlPlainIntSlotMayBeCalendarUnit(ev.liveSQLNorm, true, k, rv, lv) {
+				return false
+			}
+		}
+		return sawDiff
+	}
+	if ev.liveShape == nil || !ev.liveShape.ok || len(ev.liveShape.literals) == 0 {
+		return false
 	}
 	recSQL := queryMockSQL(m)
 	if recSQL == "" {
@@ -2371,9 +2426,6 @@ func (ev *mysqlOutsideSecondLookEval) quickRejectPlainIntMismatch(m *models.Mock
 		return false
 	}
 	roles, hasRowKey, rolesOK := classifyMySQLOutsideSlotRoles(ev.liveSQL, false)
-	atAppStart := isMySQLAtAppStart(ev.mockDb)
-	var fnames sqlFieldNames
-	fnamesLoaded := false
 	sawDiff := false
 	for k := range ev.liveShape.literals {
 		lv := unquoteSQLLiteral(ev.liveShape.literals[k])
@@ -2395,21 +2447,33 @@ func (ev *mysqlOutsideSecondLookEval) quickRejectPlainIntMismatch(m *models.Mock
 		if !isMySQLPlainNonDateInt(rv) || !isMySQLPlainNonDateInt(lv) {
 			return false
 		}
-		if (len(rv) <= 2 && len(lv) <= 2) || (len(rv) == 4 && len(lv) == 4) || (len(rv) == 6 && len(lv) == 6) {
-			if !fnamesLoaded {
-				fnames = extractSQLValueFieldNames(ev.liveSQL)
-				fnamesLoaded = true
-			}
-			col := ""
-			if k < len(fnames.litCols) {
-				col = fnames.litCols[k]
-			}
-			if mysqlPlainIntPairMayBeCalendarUnit(rv, lv, col) {
-				return false
-			}
+		if mysqlPlainIntSlotMayBeCalendarUnit(ev.liveSQL, false, k, rv, lv) {
+			return false
 		}
 	}
 	return sawDiff
+}
+
+// mysqlPlainIntSlotMayBeCalendarUnit is the single shared calendar/clock-unit
+// guard consulted by every plain-integer shortcut so weekday, hour, month,
+// day, week, quarter, minute, year, and YYYYMM/YYYYWW slots always yield to
+// clock-distance matching.
+func mysqlPlainIntSlotMayBeCalendarUnit(sqlText string, isParam bool, slotIdx int, rv, lv string) bool {
+	if (len(rv) > 2 || len(lv) > 2) && (len(rv) != 4 || len(lv) != 4) && (len(rv) != 6 || len(lv) != 6) {
+		return false
+	}
+	fnames := extractSQLValueFieldNames(sqlText)
+	col := ""
+	if isParam {
+		if slotIdx >= 0 && slotIdx < len(fnames.paramCols) {
+			col = fnames.paramCols[slotIdx]
+		}
+	} else {
+		if slotIdx >= 0 && slotIdx < len(fnames.litCols) {
+			col = fnames.litCols[slotIdx]
+		}
+	}
+	return mysqlPlainIntPairMayBeCalendarUnit(rv, lv, col)
 }
 
 // mysqlPlainIntPairMayBeCalendarUnit reports whether two plain integer literal

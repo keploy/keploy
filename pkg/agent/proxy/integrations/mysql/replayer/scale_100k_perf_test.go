@@ -1031,3 +1031,268 @@ func TestMySQL_PreparedStatementLargeSetExactAndSoleCacheNoO2Walk(t *testing.T) 
 			keyedLoads.Load(), 2*totalRecs+32)
 	}
 }
+
+// TestMySQL_PreparedStatementAppStartFirstRecordedAndNeverRecordedNoFullDecode
+// verifies that with thousands of same-template COM_STMT_EXECUTE recordings on
+// disk, both the first recorded prepared call and the first never-recorded
+// prepared call at app start stay O(1) without decoding the full template
+// bucket or scanning the full recorded set for an origin index.
+func TestMySQL_PreparedStatementAppStartFirstRecordedAndNeverRecordedNoFullDecode(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	base := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	const totalMocks = 4000
+	dm, err := proxy.NewDiskMocks(logger)
+	if err != nil {
+		t.Fatalf("NewDiskMocks: %v", err)
+	}
+	t.Cleanup(func() { _ = dm.Close() })
+
+	hs := &models.Mock{
+		Version: models.GetVersion(),
+		Name:    "ps-start-hs",
+		Kind:    models.MySQL,
+		TestModeInfo: models.TestModeInfo{
+			ID:        1,
+			SortOrder: 1,
+			Lifetime:  models.LifetimeSession,
+		},
+		Spec: models.MockSpec{
+			Metadata: map[string]string{
+				"type":                     "config",
+				models.MetadataLifetimeKey: models.MetadataLifetimeSession,
+				"connID":                   "1",
+				"database":                 "shop",
+				"user":                     "app",
+			},
+			ReqTimestampMock: base.Add(-20 * time.Second),
+			ResTimestampMock: base.Add(-20*time.Second + time.Millisecond),
+			MySQLRequests: []mysql.Request{{
+				PacketBundle: mysql.PacketBundle{
+					Header: &mysql.PacketInfo{Type: mysql.HandshakeResponse41},
+					Message: &mysql.HandshakeResponse41Packet{
+						Username: "app",
+						Database: "shop",
+					},
+				},
+			}},
+			MySQLResponses: []mysql.Response{{
+				PacketBundle: mysql.PacketBundle{
+					Header:  &mysql.PacketInfo{Type: mysql.StatusToString(mysql.OK)},
+					Message: &mysql.OKPacket{Header: mysql.OK, StatusFlags: 2},
+				},
+			}},
+		},
+	}
+	if err := dm.Add(hs); err != nil {
+		t.Fatalf("Add hs: %v", err)
+	}
+
+	const stmtSQL = "SELECT value FROM own WHERE id = ?"
+	mkExecMock := func(name string, idVal int64, sortOrd int, ts time.Time, life models.Lifetime) *models.Mock {
+		lifeMeta := models.MetadataLifetimePerTest
+		isFilt := true
+		if life == models.LifetimeSession {
+			lifeMeta = models.MetadataLifetimeSession
+			isFilt = false
+		}
+		execReq := mysql.Request{
+			PacketBundle: mysql.PacketBundle{
+				Header: &mysql.PacketInfo{Type: mysql.CommandStatusToString(mysql.COM_STMT_EXECUTE)},
+				Message: &mysql.StmtExecutePacket{
+					StatementID:       1,
+					ParameterCount:    1,
+					NewParamsBindFlag: 1,
+					Parameters: []mysql.Parameter{{
+						Type:  uint16(mysql.FieldTypeLongLong),
+						Value: idVal,
+					}},
+				},
+			},
+		}
+		execReq.SetStoredQuery(stmtSQL)
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Name:    name,
+			Kind:    models.MySQL,
+			TestModeInfo: models.TestModeInfo{
+				ID:         sortOrd,
+				SortOrder:  int64(sortOrd),
+				Lifetime:   life,
+				IsFiltered: isFilt,
+			},
+			Spec: models.MockSpec{
+				Metadata: map[string]string{
+					"type":                     "mocks",
+					models.MetadataLifetimeKey: lifeMeta,
+					"connID":                   "1",
+					"database":                 "shop",
+					"user":                     "app",
+				},
+				ReqTimestampMock: ts,
+				ResTimestampMock: ts.Add(time.Millisecond),
+				MySQLRequests:    []mysql.Request{execReq},
+				MySQLResponses: []mysql.Response{{
+					PacketBundle: mysql.PacketBundle{
+						Header:  &mysql.PacketInfo{Type: mysql.StatusToString(mysql.OK)},
+						Message: &mysql.OKPacket{Header: mysql.OK, AffectedRows: uint64(idVal), StatusFlags: 2},
+					},
+				}},
+			},
+		}
+	}
+
+	windows := make([]models.TestWindow, 10)
+	for tc := 0; tc < 10; tc++ {
+		windows[tc] = models.TestWindow{
+			TestCase: fmt.Sprintf("test-%d", tc+1),
+			Start:    base.Add(time.Duration(tc*10) * time.Second),
+			End:      base.Add(time.Duration(tc*10+5) * time.Second),
+		}
+	}
+
+	bootRec := mkExecMock("ps-start-boot-rec", 1900001, 2, base.Add(-10*time.Second), models.LifetimeSession)
+	if err := dm.Add(bootRec); err != nil {
+		t.Fatalf("Add bootRec: %v", err)
+	}
+	for i := 0; i < totalMocks; i++ {
+		tc := i % 10
+		ts := windows[tc].Start.Add(time.Duration(i) * time.Microsecond)
+		m := mkExecMock(fmt.Sprintf("ps-start-m-%d", i+1), int64(1000001+i), i+3, ts, models.LifetimePerTest)
+		if err := dm.Add(m); err != nil {
+			t.Fatalf("Add mock %d: %v", i, err)
+		}
+	}
+	dm.Finalize()
+
+	var fullSetVisits atomic.Int64
+	var keyedLoads atomic.Int64
+
+	mm := proxy.NewMockManager(nil, nil, logger)
+	t.Cleanup(mm.Close)
+	mm.SetExactMatching(true)
+	mm.SetRecordedOfKind(func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error {
+		fullSetVisits.Add(1)
+		return dm.RangeKind(kind, visit)
+	})
+	mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+		fullSetVisits.Add(1)
+		return dm.RangeAll(visit)
+	})
+	mm.SetRecordingTimes(dm.RangeTimes)
+	mm.SetRecordingSource(func(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error {
+		return dm.RangeKeys(kind, keys, func(name string, load func() (*models.Mock, error)) bool {
+			return visit(name, func() (*models.Mock, error) {
+				keyedLoads.Add(1)
+				return load()
+			})
+		})
+	})
+	mm.SetAppStartRecordingSource(func(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error {
+		return dm.RangeKeys(kind, keys, func(name string, load func() (*models.Mock, error)) bool {
+			return visit(name, func() (*models.Mock, error) {
+				keyedLoads.Add(1)
+				return load()
+			})
+		})
+	})
+	mm.SeedRecordedWindows(windows)
+	mm.StageExactBackground("")
+	mm.SetMocksWithWindow(nil, []*models.Mock{hs}, models.BaseTime, base.Add(time.Hour))
+	mm.ServeExactPool(models.PoolKeyNone, []string{hs.Name})
+
+	mkLiveExec := func(idVal int64) (mysql.Request, *wire.DecodeContext) {
+		dc := &wire.DecodeContext{
+			Database:           "shop",
+			Username:           "app",
+			StmtIDToQuery:      map[uint32]string{1: stmtSQL},
+			PreparedStatements: map[uint32]*mysql.StmtPrepareOkPacket{1: {StatementID: 1, NumParams: 1}},
+		}
+		return mysql.Request{
+			PacketBundle: mysql.PacketBundle{
+				Header: &mysql.PacketInfo{Type: mysql.CommandStatusToString(mysql.COM_STMT_EXECUTE)},
+				Message: &mysql.StmtExecutePacket{
+					StatementID:       1,
+					ParameterCount:    1,
+					NewParamsBindFlag: 1,
+					Parameters: []mysql.Parameter{{
+						Type:  uint16(mysql.FieldTypeLongLong),
+						Value: idVal,
+					}},
+				},
+			},
+		}, dc
+	}
+
+	// 1. First RECORDED COM_STMT_EXECUTE at app start must hit only its own
+	// parameter-keyed bucket rather than decoding all 4,000 recordings.
+	recReq, recDC := mkLiveExec(1900001)
+	recResp, recOK, recMiss, recErr := replayer.MatchForTest(ctx, logger, recReq, mm, recDC)
+	if recErr != nil || !recOK || recResp == nil {
+		t.Fatalf("first recorded prepared start call failed: ok=%v err=%v miss=%s", recOK, recErr, recMiss)
+	}
+	loadsAfterRec := keyedLoads.Load()
+	visitsAfterRec := fullSetVisits.Load()
+	t.Logf("first recorded COM_STMT_EXECUTE over %d recordings: keyedLoads=%d fullSetVisits=%d", totalMocks, loadsAfterRec, visitsAfterRec)
+	if loadsAfterRec > 8 {
+		t.Fatalf("first recorded COM_STMT_EXECUTE decoded %d keyed mocks (want <= 8)", loadsAfterRec)
+	}
+
+	// 2. First NEVER-RECORDED COM_STMT_EXECUTE at app start must be refused in
+	// O(1) without decoding the full 4,000-mock template bucket or scanning
+	// the full recorded set.
+	keyedLoads.Store(0)
+	fullSetVisits.Store(0)
+	neverReq, neverDC := mkLiveExec(9999999)
+	neverResp, neverOK, _, neverErr := replayer.MatchForTest(ctx, logger, neverReq, mm, neverDC)
+	if neverErr != nil || neverOK || neverResp != nil {
+		t.Fatalf("first never-recorded prepared start call must be refused, got ok=%v resp=%v err=%v", neverOK, neverResp, neverErr)
+	}
+	loadsAfterNever := keyedLoads.Load()
+	visitsAfterNever := fullSetVisits.Load()
+	t.Logf("first never-recorded COM_STMT_EXECUTE over %d recordings: keyedLoads=%d fullSetVisits=%d", totalMocks, loadsAfterNever, visitsAfterNever)
+	if visitsAfterNever != 0 {
+		t.Fatalf("first never-recorded COM_STMT_EXECUTE triggered %d full-set visits (want 0)", visitsAfterNever)
+	}
+	if loadsAfterNever > 16 {
+		t.Fatalf("first never-recorded COM_STMT_EXECUTE decoded %d keyed mocks (want <= 16)", loadsAfterNever)
+	}
+
+	// 3. Repeat of the same never-recorded COM_STMT_EXECUTE hits the refusal
+	// cache with 0 extra decodes.
+	keyedLoads.Store(0)
+	againReq, againDC := mkLiveExec(9999999)
+	if againResp, againOK, _, againErr := replayer.MatchForTest(ctx, logger, againReq, mm, againDC); againErr != nil || againOK || againResp != nil {
+		t.Fatalf("repeat never-recorded prepared start call must be refused, got ok=%v resp=%v err=%v", againOK, againResp, againErr)
+	}
+	if got := keyedLoads.Load(); got != 0 {
+		t.Fatalf("repeat never-recorded COM_STMT_EXECUTE decoded %d extra mocks (want 0)", got)
+	}
+
+	// 4. Inside an open test (test-1 owning one prepared mock while 4,000
+	// recordings sit on disk), 20 DIFFERENT never-recorded COM_STMT_EXECUTE
+	// calls must all be refused in O(1) with 0 full-set visits and 0 keyed
+	// disk decodes.
+	t1Own := mkExecMock("ps-start-t1-own", 1000001, totalMocks+10, windows[0].Start.Add(time.Millisecond), models.LifetimePerTest)
+	mm.SetMocksWithWindow([]*models.Mock{t1Own}, []*models.Mock{hs}, windows[0].Start, windows[0].End)
+	mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+	keyedLoads.Store(0)
+	fullSetVisits.Store(0)
+	tInStart := time.Now()
+	for i := 0; i < 20; i++ {
+		inReq, inDC := mkLiveExec(int64(8800001 + i))
+		if inResp, inOK, _, inErr := replayer.MatchForTest(ctx, logger, inReq, mm, inDC); inErr != nil || inOK || inResp != nil {
+			t.Fatalf("in-test never-recorded prepared call %d must be refused, got ok=%v resp=%v err=%v", i+1, inOK, inResp, inErr)
+		}
+	}
+	inElapsed := time.Since(tInStart)
+	t.Logf("20 different never-recorded COM_STMT_EXECUTE inside test-1 over %d recordings: elapsed=%v keyedLoads=%d fullSetVisits=%d",
+		totalMocks, inElapsed, keyedLoads.Load(), fullSetVisits.Load())
+	if fullSetVisits.Load() != 0 {
+		t.Fatalf("in-test never-recorded COM_STMT_EXECUTE triggered %d full-set visits (want 0)", fullSetVisits.Load())
+	}
+	if keyedLoads.Load() > 4 {
+		t.Fatalf("in-test never-recorded COM_STMT_EXECUTE decoded %d keyed mocks (want <= 4)", keyedLoads.Load())
+	}
+}

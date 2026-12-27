@@ -858,7 +858,7 @@ func (b *mysqlOutsideQueryShapeBucket) canFastRejectSameTemplateRead(
 		return false
 	}
 	lv := unquoteSQLLiteral(liveShape.literals[0])
-	if !isMySQLPlainNonDateInt(lv) {
+	if !isMySQLPlainNonDateInt(lv) || mysqlPlainIntSlotMayBeCalendarUnit(liveID, false, 0, lv, lv) {
 		return false
 	}
 	if len(lookupMySQLShapeReqBodyNoise(mockDb, comQuery, liveMask, nil)) > 0 {
@@ -1346,18 +1346,26 @@ type mysqlSessionShapeCacheSlot struct{}
 
 var mysqlSessionShapeFastRejectCount atomic.Uint64
 
-// SessionShapeFastRejectCountForTest returns the cumulative number of in-test
-// COM_QUERY calls settled via the session query-shape fast-reject path.
-func SessionShapeFastRejectCountForTest() uint64 {
-	return mysqlSessionShapeFastRejectCount.Load()
+type mysqlSessionShapeEntry struct {
+	gen  integrations.SharedGen
+	snap *mysqlOutsideSnapshot
 }
 
 type mysqlSessionShapeCache struct {
 	mu     sync.Mutex
 	armed  bool
-	hasGen bool
-	gen    integrations.SharedGen
-	snap   *mysqlOutsideSnapshot
+	byTest map[string]mysqlSessionShapeEntry
+	hooked map[string]bool
+}
+
+func (c *mysqlSessionShapeCache) dropTest(testName string) {
+	if c == nil || testName == "" {
+		return
+	}
+	c.mu.Lock()
+	delete(c.byTest, testName)
+	delete(c.hooked, testName)
+	c.mu.Unlock()
 }
 
 func (c *mysqlSessionShapeCache) dropAll() {
@@ -1366,19 +1374,18 @@ func (c *mysqlSessionShapeCache) dropAll() {
 	}
 	c.mu.Lock()
 	c.armed = false
-	c.hasGen = false
-	c.gen = integrations.SharedGen{}
-	c.snap = nil
+	c.byTest = nil
+	c.hooked = nil
 	c.mu.Unlock()
 }
 
-// getMySQLSessionShapeSnapshot caches a query-shape index over the session
-// mock pool for in-test COM_QUERY shape-keyed misses so repeated never-recorded
-// calls inside open tests do not rescan or rescan-redact the entire session
-// pool on every miss. The snapshot invalidates on SharedGen changes (staging,
-// store, or delete) and WhenRestaged.
-func getMySQLSessionShapeSnapshot(db integrations.MockMemDb) *mysqlOutsideSnapshot {
-	if db == nil {
+// getMySQLSessionShapeSnapshot caches a query-shape index over the open test's
+// session/worker view for in-test COM_QUERY shape-keyed misses so repeated
+// never-recorded calls inside an open test do not rescan the entire session
+// pool on every miss. The snapshot belongs strictly to openTestName (never
+// shared across tests) and is dropped on AtViewEnd and WhenRestaged.
+func getMySQLSessionShapeSnapshot(db integrations.MockMemDb, openTestName string) *mysqlOutsideSnapshot {
+	if db == nil || openTestName == "" {
 		return nil
 	}
 	gen, hasGen := integrations.SharedGenerationOf(db, models.MySQL)
@@ -1389,17 +1396,34 @@ func getMySQLSessionShapeSnapshot(db integrations.MockMemDb) *mysqlOutsideSnapsh
 			return &mysqlSessionShapeCache{}
 		}); ok {
 			cache = kept.(*mysqlSessionShapeCache)
+			needArm := false
+			needViewHook := false
 			cache.mu.Lock()
-			if cache.snap != nil && cache.hasGen && cache.gen == gen {
-				snap := cache.snap
+			if entry, ok := cache.byTest[openTestName]; ok && entry.snap != nil && entry.gen == gen {
+				snap := entry.snap
 				cache.mu.Unlock()
 				return snap
 			}
-			needArm := !cache.armed
-			if needArm {
+			if !cache.armed {
 				cache.armed = true
+				needArm = true
+			}
+			if !cache.hooked[openTestName] {
+				if cache.hooked == nil {
+					cache.hooked = make(map[string]bool, 4)
+				}
+				cache.hooked[openTestName] = true
+				needViewHook = true
 			}
 			cache.mu.Unlock()
+			if needViewHook {
+				if ve, ok := db.(integrations.ViewEnd); ok {
+					if !ve.AtViewEnd(func() { cache.dropTest(openTestName) }) {
+						cache.dropTest(openTestName)
+						canCache = false
+					}
+				}
+			}
 			if needArm {
 				integrations.WhenRestaged(db, mysqlSessionShapeCacheSlot{}, cache.dropAll)
 			}
@@ -1441,26 +1465,21 @@ func getMySQLSessionShapeSnapshot(db integrations.MockMemDb) *mysqlOutsideSnapsh
 			sess = append(sess, m)
 		}
 	}
-	hasSessionMock := false
-	for _, m := range sess {
-		if m != nil && m.Kind == models.MySQL && m.TestModeInfo.Lifetime != models.LifetimeConnection && !isConsumablePerTestMock(m) {
-			hasSessionMock = true
-			break
-		}
-	}
-	if !hasSessionMock {
+	if len(sess) < 16 {
 		return nil
 	}
 	snap := buildMySQLOutsideSnapshot(sess, nil, false, nil)
 	if cache != nil && canCache {
 		if afterGen, afterOK := integrations.SharedGenerationOf(db, models.MySQL); afterOK && afterGen == gen {
 			cache.mu.Lock()
-			if cache.snap == nil || !cache.hasGen || cache.gen != gen {
-				cache.hasGen = true
-				cache.gen = gen
-				cache.snap = snap
-			} else {
-				snap = cache.snap
+			if cache.hooked[openTestName] {
+				if cache.byTest == nil {
+					cache.byTest = make(map[string]mysqlSessionShapeEntry, 4)
+				}
+				if len(cache.byTest) >= 64 {
+					clear(cache.byTest)
+				}
+				cache.byTest[openTestName] = mysqlSessionShapeEntry{gen: gen, snap: snap}
 			}
 			cache.mu.Unlock()
 		}
@@ -1682,6 +1701,7 @@ func mysqlGiantCohortHasMultiPlainIntSlot0(
 			if shouldArm {
 				integrations.WhenRestaged(mockDb, mysqlGiantMultiValSlot{}, func() {
 					st.mu.Lock()
+					st.armed = false
 					st.builtKey = 0
 					st.entries = nil
 					st.mu.Unlock()
@@ -1725,7 +1745,7 @@ func canFastRejectGiantMySQLQuery(
 		return false
 	}
 	lv := unquoteSQLLiteral(liveShape.literals[0])
-	if !isMySQLPlainNonDateInt(lv) {
+	if !isMySQLPlainNonDateInt(lv) || mysqlPlainIntSlotMayBeCalendarUnit(liveID, false, 0, lv, lv) {
 		return false
 	}
 	// If an exact recording of liveID exists anywhere in the set, do not skip.
@@ -1771,6 +1791,213 @@ func canFastRejectGiantMySQLQuery(
 	if outsideSecondLook && atAppStart {
 		checkDB := liveDB != "" && liveDBInSet && !mysqlSQLAllTablesSchemaQualified(liveID)
 		if !mysqlGiantCohortHasMultiPlainIntSlot0(mockDb, mysqlWinKeys, liveShape.template, liveDB, checkDB) {
+			return false
+		}
+	}
+	return true
+}
+
+// mysqlGiantExecCohortHasMultiPlainIntSlot0 peeks at most one tiny chunk from
+// a deferred giant COM_STMT_EXECUTE off-heap cohort to confirm that at least
+// two distinct plain non-date integer parameter values exist for liveExecID
+// (in liveDB when scoped), caching the result per (setKey, stmt, db).
+func mysqlGiantExecCohortHasMultiPlainIntSlot0(
+	mockDb integrations.MockMemDb,
+	mysqlWinKeys []string,
+	liveExecID string,
+	liveDB string,
+	checkDB bool,
+) bool {
+	if mockDb == nil || len(mysqlWinKeys) == 0 || liveExecID == "" {
+		return false
+	}
+	setKey, hasSetKey := mysqlKnownSetKey(mockDb)
+	var st *mysqlGiantMultiValState
+	ck := mysqlGiantMultiValKey{template: "E\x00" + foldKey(liveExecID), db: strings.ToLower(strings.TrimSpace(liveDB))}
+	if !checkDB {
+		ck.db = ""
+	}
+	if hasSetKey && setKey != 0 && integrations.KeptGeneration(setKey) {
+		if v, kept := integrations.Keep(mockDb, mysqlGiantMultiValSlot{}, func() any {
+			return &mysqlGiantMultiValState{}
+		}); kept {
+			st, _ = v.(*mysqlGiantMultiValState)
+			if st != nil {
+				st.mu.Lock()
+				if st.builtKey == setKey && st.entries != nil {
+					if hit, ok := st.entries[ck]; ok {
+						st.mu.Unlock()
+						return hit
+					}
+				}
+				st.mu.Unlock()
+			}
+		}
+	}
+
+	firstVal := ""
+	seenFirst := false
+	multi := false
+	peeked := 0
+	const maxPeek = 16
+	_ = integrations.StreamWindowOffHeapCohort(mockDb, models.MySQL, mysqlWinKeys, maxPeek, func(chunk []*models.Mock) bool {
+		for _, m := range chunk {
+			peeked++
+			if m == nil || m.Kind != models.MySQL || len(m.Spec.MySQLRequests) != 1 {
+				if peeked >= maxPeek {
+					return false
+				}
+				continue
+			}
+			if len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 {
+				return false
+			}
+			r := &m.Spec.MySQLRequests[0]
+			if r.Header == nil || r.Header.Type != comStmtExecute {
+				if peeked >= maxPeek {
+					return false
+				}
+				continue
+			}
+			ep, ok := r.Message.(*mysql.StmtExecutePacket)
+			if !ok || ep == nil || legacyRecorded(ep) {
+				return false
+			}
+			rq := r.StoredQuery()
+			if rq == "" || !strings.EqualFold(sqlStatementIdentity(rq), liveExecID) {
+				if peeked >= maxPeek {
+					return false
+				}
+				continue
+			}
+			if checkDB {
+				recDB := strings.ToLower(strings.TrimSpace(m.Spec.Metadata["database"]))
+				if recDB != "" && recDB != ck.db {
+					if peeked >= maxPeek {
+						return false
+					}
+					continue
+				}
+			}
+			if len(ep.Parameters) != 1 {
+				return false
+			}
+			rv, rOK := rawMySQLParamScalarText(ep.Parameters[0].Value)
+			if !rOK || !isMySQLPlainNonDateInt(rv) {
+				return false
+			}
+			if !seenFirst {
+				firstVal = rv
+				seenFirst = true
+			} else if rv != firstVal {
+				multi = true
+				return false
+			}
+			if peeked >= maxPeek {
+				return false
+			}
+		}
+		return false
+	})
+
+	if st != nil && hasSetKey && setKey != 0 && integrations.KeptGeneration(setKey) {
+		if afterKey, afterOK := mysqlKnownSetKey(mockDb); afterOK && afterKey == setKey {
+			shouldArm := false
+			st.mu.Lock()
+			if st.builtKey != setKey {
+				st.builtKey = setKey
+				st.entries = make(map[mysqlGiantMultiValKey]bool, 8)
+			}
+			if st.entries == nil {
+				st.entries = make(map[mysqlGiantMultiValKey]bool, 8)
+			}
+			if len(st.entries) < maxMySQLGiantMultiValEntries {
+				st.entries[ck] = multi
+			}
+			if !st.armed {
+				st.armed = true
+				shouldArm = true
+			}
+			st.mu.Unlock()
+			if shouldArm {
+				integrations.WhenRestaged(mockDb, mysqlGiantMultiValSlot{}, func() {
+					st.mu.Lock()
+					st.armed = false
+					st.builtKey = 0
+					st.entries = nil
+					st.mu.Unlock()
+				})
+			}
+		}
+	}
+	return multi
+}
+
+// canFastRejectGiantMySQLExec reports whether a live COM_STMT_EXECUTE with a
+// deferred giant off-heap cohort can be proven non-matching in O(1) via
+// parameter-keyed checks without streaming tens of thousands of off-heap mocks.
+func canFastRejectGiantMySQLExec(
+	mockDb integrations.MockMemDb,
+	req mysql.Request,
+	liveExecID string,
+	liveReadsAttributes bool,
+	liveExecParams int,
+	isWrite bool,
+	decodeCtx *wire.DecodeContext,
+	userBodyNoise map[string][]string,
+	outsideSecondLook bool,
+	mysqlWinKeys []string,
+) bool {
+	if mockDb == nil || liveExecID == "" || liveReadsAttributes || len(userBodyNoise) > 0 {
+		return false
+	}
+	atAppStart := isMySQLAtAppStart(mockDb)
+	if isWrite && atAppStart {
+		return false
+	}
+	ep, ok := req.Message.(*mysql.StmtExecutePacket)
+	if !ok || ep == nil {
+		return false
+	}
+	liveParams := executeOwnParameters(ep, liveExecParams)
+	if len(liveParams) != 1 {
+		return false
+	}
+	lv, lOK := rawMySQLParamScalarText(liveParams[0].Value)
+	if !lOK || !isMySQLPlainNonDateInt(lv) || mysqlPlainIntSlotMayBeCalendarUnit(liveExecID, true, 0, lv, lv) {
+		return false
+	}
+	if anyExact, _ := mysqlSetExactRecordedMatchForDB(mockDb, req, decodeCtx); anyExact {
+		return false
+	}
+	if len(lookupMySQLShapeReqBodyNoise(mockDb, comStmtExecute, foldKey(liveExecID), nil)) > 0 {
+		return false
+	}
+	hasWholeNoise, noiseKeyedOK := mysqlSetHasWholeMockNoise(mockDb)
+	if !noiseKeyedOK || hasWholeNoise {
+		return false
+	}
+	if _, hasOCP := mockDb.(integrations.DynamicValObservedChangingProvider); hasOCP {
+		return false
+	}
+	if !outsideSecondLook && !integrations.IsOutsideTest(mockDb) {
+		if inbound, unread := integrations.InboundOriginOf(mockDb); unread || (inbound != nil && (inbound.FromOutside(lv) || len(inbound.LookupInboundRecHashes(lv)) > 0)) {
+			return false
+		}
+	}
+	roles, hasRowKey, rolesOK := classifyMySQLOutsideSlotRoles(liveExecID, true)
+	role := mysqlSlotRoleUnknown
+	if rolesOK && len(roles) > 0 {
+		role = roles[0]
+	}
+	if role == mysqlSlotRoleFilter && hasRowKey {
+		return false
+	}
+	liveDB, _ := mysqlLiveDBAndUser(decodeCtx)
+	liveDBInSet := liveDB != "" && mysqlSetHasRecordedDB(mockDb, liveDB)
+	if outsideSecondLook && atAppStart {
+		checkDB := liveDB != "" && liveDBInSet && !mysqlSQLAllTablesSchemaQualified(liveExecID)
+		if !mysqlGiantExecCohortHasMultiPlainIntSlot0(mockDb, mysqlWinKeys, liveExecID, liveDB, checkDB) {
 			return false
 		}
 	}

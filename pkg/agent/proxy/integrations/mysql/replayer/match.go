@@ -509,6 +509,9 @@ type matchOptions struct {
 	// outsideSecondLookRepeatLast runs after outsideSecondLook found no unused
 	// match for a read, repeating the last (newest recorded) reusable match.
 	outsideSecondLookRepeatLast bool
+	// openTestName is the active exact test name (from call.Test()) so
+	// per-test caches built from the open test's view stay scoped to that test.
+	openTestName string
 	// checkSpentExactOwn runs Door (a-paired) then Door (b) inside
 	// matchCommandWith before Door (d) look-alikes. If this live call already
 	// paired with recorded request x and an unused own recording of x remains
@@ -669,6 +672,7 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 	}
 	var sharedSLEval *mysqlOutsideSecondLookEval
 	opts := matchOptions{
+		openTestName:           call.Test(),
 		restaged:               restaged,
 		served:                 &served,
 		outsideSet:             true,
@@ -2031,6 +2035,19 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 					mysqlCommandIsWrite(req, decodeCtx), decodeCtx, userBodyNoise,
 					opts.outsideSecondLook, curSLEval, mysqlWinKeys,
 				)
+			} else if req.Header.Type == sCOM_STMT_EXEC && !opts.fullScan && !opts.wholeWalk &&
+				opts.probed == nil && opts.examined == nil {
+				if opts.exactOnly {
+					if anyExact, _ := mysqlSetExactRecordedMatchForDB(mockDb, req, decodeCtx); !anyExact {
+						skipGiantStream = true
+					}
+				} else if strictExact || opts.outsideSecondLook {
+					skipGiantStream = canFastRejectGiantMySQLExec(
+						mockDb, req, liveExec.identity, liveExec.readsAttributes,
+						liveExecParams, mysqlCommandIsWrite(req, decodeCtx),
+						decodeCtx, userBodyNoise, opts.outsideSecondLook, mysqlWinKeys,
+					)
+				}
 			}
 			return func(yield func(*models.Mock) bool) {
 				for _, mk := range perTestTier {
@@ -4444,11 +4461,11 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 					}
 				}
 			}
-			if !useShapeCands && exactServing && mysqlExactMatching(mockDb) && keyedPass && mockDb.IsTestWindowActive() && !outsideKeyedPass && !outside &&
+			if !useShapeCands && exactServing && !isMockReplay && mysqlExactMatching(mockDb) && keyedPass && mockDb.IsTestWindowActive() && !outsideKeyedPass && !outside &&
 				req.Header.Type == sCOM_QUERY && !opts.fullScan && !opts.wholeWalk &&
 				opts.probed == nil && opts.examined == nil && strictExact && !opts.exactOnly {
 				if qp, _ := req.Message.(*mysql.QueryPacket); qp != nil && !readsLegacy(qp) {
-					if sessSnap := getMySQLSessionShapeSnapshot(mockDb); sessSnap != nil {
+					if sessSnap := getMySQLSessionShapeSnapshot(mockDb, opts.openTestName); sessSnap != nil {
 						isWriteCmd := mysqlCommandIsWrite(req, decodeCtx)
 						if !live.ready {
 							live.fill(liveStatement)
@@ -4491,7 +4508,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 									if mk == nil {
 										continue
 									}
-									if hasSG && isConsumablePerTestMock(mk) && sg.MockSpent(mk.Name) {
+									if hasSG && sg.MockSpent(mk.Name) {
 										continue
 									}
 									if !yield(mk) {
@@ -9099,7 +9116,12 @@ func tryMySQLAppStartRecordedSetMiss(
 		return -1, false
 	}
 
-	keys, _ := mysqlColdCacheRequestKeys(req, decodeCtx)
+	var keys []string
+	if cmdType == comStmtExecute {
+		keys, _, _ = mysqlColdCacheExactExecKeys(req, decodeCtx)
+	} else {
+		keys, _ = mysqlColdCacheRequestKeys(req, decodeCtx)
+	}
 	liveDB, liveUser := mysqlLiveDBAndUser(decodeCtx)
 	reqKey := ""
 	if sum, keyOK := mysqlCommandKey(req, decodeCtx, liveDB, liveUser); keyOK {

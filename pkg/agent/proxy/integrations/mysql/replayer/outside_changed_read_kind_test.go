@@ -3,6 +3,7 @@ package replayer_test
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1939,5 +1940,176 @@ func TestMySQL_TextProtocolClockUnitWeekdayHourMonth(t *testing.T) {
 				t.Fatalf("%s: want %q, got %q", tc.name, tc.wantRow, got)
 			}
 		})
+	}
+}
+
+// TestMySQL_InsideTestUnknownCallsConsumableBetweenTestsPoolNoFullScan mirrors
+// between-tests worker recordings stored with LifetimePerTest (not listed in
+// mappings.yaml) that sit in the session/worker pool during open tests, and
+// ensures repeated unknown in-test reads and writes use the O(1) session-shape
+// fast-reject path instead of scanning all worker recordings on every call.
+func TestMySQL_InsideTestUnknownCallsConsumableBetweenTestsPoolNoFullScan(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	mkPlainOK := func() mysql.Response {
+		return mysql.Response{
+			PacketBundle: mysql.PacketBundle{
+				Header: &mysql.PacketInfo{
+					Header: &mysql.Header{PayloadLength: 7, SequenceID: 1},
+					Type:   mysql.CommandStatusToString(mysql.OK),
+				},
+				Message: &mysql.OKPacket{AffectedRows: 1},
+			},
+		}
+	}
+
+	t1Own := mkAutoLearnQueryMock("t1-cons-own-sel", "SELECT value FROM own WHERE id=1000001", 1, base.Add(10*time.Second))
+	t1Own.Spec.Metadata["database"] = "shop"
+	t1Own.TestModeInfo.Lifetime = models.LifetimePerTest
+
+	const nPerKind = 120
+	all := make([]*models.Mock, 0, 1+2*nPerKind)
+	all = append(all, t1Own)
+	poolNames := make([]string, 0, 2*nPerKind)
+
+	for i := 0; i < nPerKind; i++ {
+		rName := fmt.Sprintf("gap-cons-read-%d", i+1)
+		rm := mkAutoLearnQueryMock(rName, fmt.Sprintf("SELECT value FROM own WHERE id=%d", 2000000+2*i), 1, base.Add(time.Duration(i)*time.Millisecond))
+		rm.Spec.Metadata["database"] = "shop"
+		rm.TestModeInfo.Lifetime = models.LifetimePerTest
+		all = append(all, rm)
+		poolNames = append(poolNames, rName)
+
+		wName := fmt.Sprintf("gap-cons-write-%d", i+1)
+		wReq, _ := mkAutoLearnQueryLive(fmt.Sprintf("INSERT INTO log(id) VALUES (%d)", 2000001+2*i))
+		wm := &models.Mock{
+			Version: models.GetVersion(),
+			Name:    wName,
+			Kind:    models.MySQL,
+			TestModeInfo: models.TestModeInfo{
+				ID:        nPerKind + i + 1,
+				SortOrder: int64(nPerKind + i + 1),
+				Lifetime:  models.LifetimePerTest,
+			},
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"database": "shop", "connID": "1"},
+				ReqTimestampMock: base.Add(time.Duration(nPerKind+i) * time.Millisecond),
+				ResTimestampMock: base.Add(time.Duration(nPerKind+i)*time.Millisecond + time.Millisecond),
+				MySQLRequests:    []mysql.Request{wReq},
+				MySQLResponses:   []mysql.Response{mkPlainOK()},
+			},
+		}
+		all = append(all, wm)
+		poolNames = append(poolNames, wName)
+	}
+
+	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SetExactMatching(true)
+	mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+		for _, mk := range all {
+			m := mk
+			if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
+				return nil
+			}
+		}
+		return nil
+	})
+	mm.SeedRecordedWindows([]models.TestWindow{
+		{TestCase: "T1", Start: base.Add(8 * time.Second), End: base.Add(12 * time.Second)},
+	})
+	mm.SetMocksWithWindow(nil, all, models.BaseTime, base.Add(12*time.Second))
+	mm.SetMocksWithWindow(nil, all, base.Add(8*time.Second), base.Add(12*time.Second))
+	mm.ServeExactWorker(poolNames)
+	mm.ServeExactTest("T1", []*models.Mock{t1Own})
+
+	beforeFast := replayer.SessionShapeFastRejectCountForTest()
+	for i := 0; i < 20; i++ {
+		rReq, rDC := mkAutoLearnQueryLive(fmt.Sprintf("SELECT value FROM own WHERE id=%d", 9100001+i))
+		rDC.Database = "shop"
+		if r, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), rReq, mm, rDC); err != nil || ok || r != nil {
+			t.Fatalf("unknown read %d must be refused, got ok=%v resp=%v err=%v", i+1, ok, r, err)
+		}
+		wReq, wDC := mkAutoLearnQueryLive(fmt.Sprintf("INSERT INTO log(id) VALUES (%d)", 9200001+i))
+		wDC.Database = "shop"
+		if r, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), wReq, mm, wDC); err != nil || ok || r != nil {
+			t.Fatalf("unknown write %d must be refused, got ok=%v resp=%v err=%v", i+1, ok, r, err)
+		}
+	}
+	fastHits := replayer.SessionShapeFastRejectCountForTest() - beforeFast
+	if fastHits < 40 {
+		t.Fatalf("expected session-shape fast-reject path on consumable between-tests worker pool to hit all 40 calls, got fastRejectHits=%d", fastHits)
+	}
+}
+
+// TestMySQL_TextProtocolClockUnitBoundary15_16_17_InsideAndBetweenTests checks
+// the 16-recording shape fast-reject threshold with 15, 16, and 17 recordings
+// whose sole literal is a short clock-unit integer (digest_hour = 14) both
+// between tests and inside an open test, ensuring the shared calendar guard
+// preserves clock-distance matching across all three counts.
+func TestMySQL_TextProtocolClockUnitBoundary15_16_17_InsideAndBetweenTests(t *testing.T) {
+	ctx := context.Background()
+	recAt := time.Date(2026, 12, 24, 14, 0, 0, 0, time.UTC)
+	nowAt := time.Date(2026, 12, 24, 16, 0, 0, 0, time.UTC)
+	const recSQL = "SELECT id, email FROM digests WHERE digest_hour = 14"
+	const liveSQL = "SELECT id, email FROM digests WHERE digest_hour = 16"
+
+	for _, count := range []int{15, 16, 17} {
+		for _, inTest := range []bool{false, true} {
+			mode := "between_tests"
+			if inTest {
+				mode = "inside_test"
+			}
+			t.Run(fmt.Sprintf("%s_n=%d", mode, count), func(t *testing.T) {
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return nowAt, true })
+
+				t1Own := mkRowSelectTextMock("t1-own", "SELECT 'ok'", "ok", recAt.Add(10*time.Second), models.LifetimePerTest)
+				all := make([]*models.Mock, 0, count+1)
+				poolNames := make([]string, 0, count)
+				for i := 0; i < count; i++ {
+					name := fmt.Sprintf("digest-hour-%d", i+1)
+					m := mkRowSelectTextMock(name, recSQL, fmt.Sprintf("digest-row-%d", i+1), recAt.Add(15*time.Second+time.Duration(i)*time.Millisecond), models.LifetimeSession)
+					all = append(all, m)
+					poolNames = append(poolNames, name)
+				}
+				all = append(all, t1Own)
+
+				mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+					for _, mk := range all {
+						m := mk
+						if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
+							return nil
+						}
+					}
+					return nil
+				})
+				mm.SeedRecordedWindows([]models.TestWindow{
+					{TestCase: "T1", Start: recAt.Add(8 * time.Second), End: recAt.Add(12 * time.Second)},
+				})
+				mm.SetMocksWithWindow(nil, all, models.BaseTime, recAt.Add(20*time.Second))
+				mm.SetMocksWithWindow(nil, all, recAt.Add(8*time.Second), recAt.Add(12*time.Second))
+				if inTest {
+					mm.ServeExactWorker(poolNames)
+					mm.ServeExactTest("T1", []*models.Mock{t1Own})
+				} else {
+					mm.ServeExactTest("T1", []*models.Mock{t1Own})
+					mm.ReleaseExactTest("T1", recAt.Add(12*time.Second))
+					mm.ServeExactPool("gap-1", poolNames)
+				}
+
+				req, dc := mkAutoLearnQueryLive(liveSQL)
+				resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+				if err != nil || !ok || resp == nil {
+					t.Fatalf("%s n=%d: want digest_hour 14->16 answered, got ok=%v err=%v miss=%s", mode, count, ok, err, miss)
+				}
+				if got := extractMySQLOwnerRow(resp); !strings.HasPrefix(got, "digest-row-") {
+					t.Fatalf("%s n=%d: unexpected row %q", mode, count, got)
+				}
+			})
+		}
 	}
 }

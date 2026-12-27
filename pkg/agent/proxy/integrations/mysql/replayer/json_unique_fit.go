@@ -2707,60 +2707,151 @@ func pickExcusedMySQLMockWithOpts(
 		return mysqlExcusedPick{}
 	}
 
-	// Fast outside-of-test plain-integer reject before building the set-wide
-	// origin index: when appMadeOrOrderOnly is set (outside-of-test calls only
-	// accept VerdictAppMinted, never VerdictUnclear) and every candidate
-	// differs from a live COM_QUERY read solely in plain non-date integers
-	// (no dates, UUIDs, JSON, noise marks, or observed changing provider),
-	// dynamicval cannot return VerdictAppMinted.
-	if appMadeOrOrderOnly && req.Header != nil && req.Header.Type == comQuery && integrations.IsOutsideTest(mockDb) && sqlIsReadOnly(sqlText) {
+	// Fast plain-integer reject before building the set-wide origin index:
+	// when every candidate differs from a live COM_QUERY or COM_STMT_EXECUTE
+	// solely in plain non-date integers outside calendar-unit, measured,
+	// INTERVAL, or RAND() slots (with no noise marks, observed-changing
+	// provider, or unread/inbound-bound origin), dynamicval unconditionally
+	// returns VerdictDifferent. Inside a test, restrict strictly to single-slot
+	// named-column queries so IN-lists, tuple swaps, and multi-slot JSON/seed
+	// expressions always run full Tier 2/3 evaluation.
+	isOutsideView := integrations.IsOutsideTest(mockDb)
+	if req.Header != nil && (req.Header.Type == comQuery || req.Header.Type == comStmtExecute) &&
+		!integrations.MockReplaySession(mockDb) &&
+		(!isOutsideView || (appMadeOrOrderOnly && sqlIsReadOnly(sqlText))) {
 		if _, hasOCP := mockDb.(integrations.DynamicValObservedChangingProvider); !hasOCP {
-			if ls := extractQueryShape(sqlText); ls != nil && ls.ok && len(ls.literals) > 0 {
-				allPlainIntOnly := true
-				for _, m := range cands {
-					if m == nil || len(m.Spec.MySQLRequests) == 0 {
-						continue
-					}
-					if len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 {
-						allPlainIntOnly = false
-						break
-					}
-					recSQL := queryMockSQL(m)
-					rs := extractQueryShape(recSQL)
-					if rs == nil || !rs.ok || rs.template != ls.template || len(rs.literals) != len(ls.literals) {
-						allPlainIntOnly = false
-						break
-					}
-					sawDiff := false
-					for k := range ls.literals {
-						lv := unquoteSQLLiteral(ls.literals[k])
-						rv := unquoteSQLLiteral(rs.literals[k])
-						if lv == rv {
-							continue
-						}
-						sawDiff = true
-						if !isMySQLPlainNonDateInt(rv) || !isMySQLPlainNonDateInt(lv) {
+			inbound, unread := integrations.InboundOriginOf(mockDb)
+			lowSQL := strings.ToLower(sqlText)
+			inTestUnsafeSQL := !isOutsideView && (strings.Contains(lowSQL, "interval") || strings.Contains(lowSQL, "rand(") || strings.Contains(lowSQL, "json_"))
+			if (isOutsideView || !unread) && !inTestUnsafeSQL {
+				canReject := false
+				if req.Header.Type == comQuery {
+					if ls := extractQueryShape(sqlText); ls != nil && ls.ok && len(ls.literals) > 0 && (isOutsideView || len(ls.literals) == 1) {
+						fn := getFNames()
+						allPlainIntOnly := true
+						if !isOutsideView && (len(fn.litCols) == 0 || fn.litCols[0] == "") {
 							allPlainIntOnly = false
-							break
 						}
-						if (len(rv) <= 2 && len(lv) <= 2) || (len(rv) == 4 && len(lv) == 4) || (len(rv) == 6 && len(lv) == 6) {
-							fn := getFNames()
-							col := ""
-							if k < len(fn.litCols) {
-								col = fn.litCols[k]
+						for _, m := range cands {
+							if !allPlainIntOnly {
+								break
 							}
-							if mysqlPlainIntPairMayBeCalendarUnit(rv, lv, col) {
+							if m == nil || len(m.Spec.MySQLRequests) == 0 {
+								continue
+							}
+							if len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 {
+								allPlainIntOnly = false
+								break
+							}
+							recSQL := queryMockSQL(m)
+							rs := extractQueryShape(recSQL)
+							if rs == nil || !rs.ok || rs.template != ls.template || len(rs.literals) != len(ls.literals) {
+								allPlainIntOnly = false
+								break
+							}
+							sawDiff := false
+							for k := range ls.literals {
+								lv := unquoteSQLLiteral(ls.literals[k])
+								rv := unquoteSQLLiteral(rs.literals[k])
+								if lv == rv {
+									continue
+								}
+								sawDiff = true
+								if !isMySQLPlainNonDateInt(rv) || !isMySQLPlainNonDateInt(lv) {
+									allPlainIntOnly = false
+									break
+								}
+								if !isOutsideView && inbound != nil && (inbound.FromOutside(lv) || len(inbound.LookupInboundRecHashes(lv)) > 0) {
+									allPlainIntOnly = false
+									break
+								}
+								if !isOutsideView && k < len(fn.litCols) && (dynamicval.IsMeasuredEqualValue(fn.litCols[k], lv) || dynamicval.IsMeasuredEqualValue(fn.litCols[k], rv)) {
+									allPlainIntOnly = false
+									break
+								}
+								if mysqlPlainIntSlotMayBeCalendarUnit(sqlText, false, k, rv, lv) {
+									allPlainIntOnly = false
+									break
+								}
+							}
+							if !allPlainIntOnly || !sawDiff {
 								allPlainIntOnly = false
 								break
 							}
 						}
+						canReject = allPlainIntOnly
 					}
-					if !allPlainIntOnly || !sawDiff {
-						allPlainIntOnly = false
-						break
+				} else if ae, ok := req.Message.(*mysql.StmtExecutePacket); ok && ae != nil {
+					lps := executeOwnParameters(ae, -1)
+					liveNorm := sqlStatementIdentity(sqlText)
+					if len(lps) == 1 && liveNorm != "" {
+						fn := getFNames()
+						allPlainIntOnly := true
+						if !isOutsideView && (len(fn.paramCols) == 0 || fn.paramCols[0] == "") {
+							allPlainIntOnly = false
+						}
+						for _, m := range cands {
+							if !allPlainIntOnly {
+								break
+							}
+							if m == nil || len(m.Spec.MySQLRequests) == 0 {
+								continue
+							}
+							if len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 {
+								allPlainIntOnly = false
+								break
+							}
+							var expExec *mysql.StmtExecutePacket
+							recSQL := ""
+							for j := range m.Spec.MySQLRequests {
+								if ep, ok2 := m.Spec.MySQLRequests[j].Message.(*mysql.StmtExecutePacket); ok2 && ep != nil {
+									expExec = ep
+									recSQL = m.Spec.MySQLRequests[j].StoredQuery()
+									break
+								}
+							}
+							if expExec == nil || recSQL == "" || !strings.EqualFold(sqlStatementIdentity(recSQL), liveNorm) || len(expExec.Parameters) != len(lps) {
+								allPlainIntOnly = false
+								break
+							}
+							sawDiff := false
+							for k := range lps {
+								lv, lOK := rawMySQLParamScalarText(lps[k].Value)
+								rv, rOK := rawMySQLParamScalarText(expExec.Parameters[k].Value)
+								if !lOK || !rOK {
+									allPlainIntOnly = false
+									break
+								}
+								if lv == rv {
+									continue
+								}
+								sawDiff = true
+								if !isMySQLPlainNonDateInt(rv) || !isMySQLPlainNonDateInt(lv) {
+									allPlainIntOnly = false
+									break
+								}
+								if !isOutsideView && inbound != nil && (inbound.FromOutside(lv) || len(inbound.LookupInboundRecHashes(lv)) > 0) {
+									allPlainIntOnly = false
+									break
+								}
+								if !isOutsideView && k < len(fn.paramCols) && (dynamicval.IsMeasuredEqualValue(fn.paramCols[k], lv) || dynamicval.IsMeasuredEqualValue(fn.paramCols[k], rv)) {
+									allPlainIntOnly = false
+									break
+								}
+								if mysqlPlainIntSlotMayBeCalendarUnit(liveNorm, true, k, rv, lv) {
+									allPlainIntOnly = false
+									break
+								}
+							}
+							if !allPlainIntOnly || !sawDiff {
+								allPlainIntOnly = false
+								break
+							}
+						}
+						canReject = allPlainIntOnly
 					}
 				}
-				if allPlainIntOnly {
+				if canReject {
 					return mysqlExcusedPick{}
 				}
 			}

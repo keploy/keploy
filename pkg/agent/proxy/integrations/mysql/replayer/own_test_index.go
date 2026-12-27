@@ -2831,11 +2831,17 @@ func mysqlSetExactRecordedMatchForDB(mockDb integrations.MockMemDb, req mysql.Re
 
 	// Fast keyed path: look up ONLY the recorded mocks matching this live
 	// statement's request key instead of decoding the entire set into RAM.
-	// For COM_STMT_EXECUTE (whose request key is the parameterless SQL
-	// template), cache the per-statement exact fingerprint sets once per
-	// staging generation so thousands of executions of one statement stay O(1).
-	if reqKeys, _ := mysqlColdCacheRequestKeys(req, decodeCtx); len(reqKeys) > 0 {
-		if req.Header.Type == comStmtExecute {
+	// For COM_STMT_EXECUTE, try parameter-narrowed keys first so large
+	// same-template cohorts stay O(1) on the very first call; fall back to the
+	// per-statement cache only when the statement cannot be parameter-keyed.
+	reqKeys, _ := mysqlColdCacheRequestKeys(req, decodeCtx)
+	var paramExecKeys []string
+	var execParamKeyed bool
+	if req.Header.Type == comStmtExecute {
+		paramExecKeys, _, execParamKeyed = mysqlColdCacheExactExecKeys(req, decodeCtx)
+	}
+	if len(reqKeys) > 0 || execParamKeyed {
+		if req.Header.Type == comStmtExecute && !execParamKeyed {
 			if entry, hitOK := lookupOrBuildMySQLExecExactStmtEntry(mockDb, reqKeys[0], reqKeys); hitOK && entry != nil {
 				if checkDB {
 					if dOK {
@@ -2863,6 +2869,10 @@ func mysqlSetExactRecordedMatchForDB(mockDb integrations.MockMemDb, req mysql.Re
 				return anyMatch, noTestMatch
 			}
 		} else {
+			lookupKeys := reqKeys
+			if execParamKeyed {
+				lookupKeys = paramExecKeys
+			}
 			var keyedAny, keyedNoTest bool
 			checkOne := func(m *models.Mock) {
 				if m == nil || m.Kind != models.MySQL || mysqlMockAllRecordedParamsNull(m) {
@@ -2894,7 +2904,7 @@ func mysqlSetExactRecordedMatchForDB(mockDb integrations.MockMemDb, req mysql.Re
 					keyedNoTest = true
 				}
 			}
-			usedIdx, keyErr := integrations.RangeRecordedSetByKeys(mockDb, models.MySQL, reqKeys, func(_ string, load func() (*models.Mock, error)) bool {
+			usedIdx, keyErr := integrations.RangeRecordedSetByKeys(mockDb, models.MySQL, lookupKeys, func(_ string, load func() (*models.Mock, error)) bool {
 				if m, lerr := load(); lerr == nil && m != nil {
 					checkOne(m)
 				}

@@ -108,10 +108,17 @@ func pickMySQLSoleUnusedOwnCall(
 	}
 
 	var baseOpts dynamicval.Options
-	if probed {
-		baseOpts = newMySQLDynamicValBaseOpts(nil, mockDb)
-	} else {
-		baseOpts = newMySQLDynamicValBaseOpts(logger, mockDb)
+	baseOptsReady := false
+	getBaseOpts := func() dynamicval.Options {
+		if !baseOptsReady {
+			if probed {
+				baseOpts = newMySQLDynamicValBaseOpts(nil, mockDb)
+			} else {
+				baseOpts = newMySQLDynamicValBaseOpts(logger, mockDb)
+			}
+			baseOptsReady = true
+		}
+		return baseOpts
 	}
 	var spentMemo mysqlSpentClockWriteMemo
 
@@ -154,7 +161,7 @@ func pickMySQLSoleUnusedOwnCall(
 		if authField, _, _ := mysqlOwnAuthRefusalDiffForCall(mockDb, m, decodeCtx, &req, liveSQL); authField != "" {
 			continue
 		}
-		if isWrite && mysqlCandidateHasClockDistanceMismatch(mockDb, m, gate, liveSQL, req, baseOpts, true, false, false, &spentMemo) {
+		if isWrite && mysqlCandidateHasClockDistanceMismatch(mockDb, m, gate, liveSQL, req, getBaseOpts(), true, false, false, &spentMemo) {
 			continue
 		}
 		ownUnused = append(ownUnused, m)
@@ -223,7 +230,7 @@ func pickMySQLSoleUnusedOwnCall(
 	// WasAnsweredBefore, IsInboundFieldValue, etc.) active while clearing only
 	// set-wide recorded-request membership, because knownWrite implies the live
 	// value appeared in another test's recorded write request.
-	evalOpts := baseOpts
+	evalOpts := getBaseOpts()
 	evalOpts.RecordedAt = cand.Spec.ReqTimestampMock
 	evalOpts.IsKnownRecordedValue = nil
 	evalOpts.IsKnownRecordedPhrase = nil

@@ -6126,6 +6126,43 @@ func pickMySQLClockDistanceMockWithOutsideCore(
 	if len(cands) == 0 || liveSQL == "" || req.Header == nil || isMySQLLearnRound(ctx) || integrations.MockReplaySession(mockDb) {
 		return nil
 	}
+	// Fast exit before newMySQLDynamicValBaseOpts (which triggers a set-wide
+	// origin-index build on disk): when every live literal or parameter is a
+	// plain non-date integer outside calendar-unit columns, no candidate can
+	// match by clock distance or period boundary.
+	if !reordered && !allowNoiseSlots {
+		allNonClockPlainInt := false
+		switch req.Header.Type {
+		case comQuery:
+			if ls := extractQueryShape(liveSQL); ls != nil && ls.ok && len(ls.literals) > 0 {
+				allNonClockPlainInt = true
+				for k := range ls.literals {
+					lv := unquoteSQLLiteral(ls.literals[k])
+					if !isMySQLPlainNonDateInt(lv) || mysqlPlainIntSlotMayBeCalendarUnit(liveSQL, false, k, lv, lv) {
+						allNonClockPlainInt = false
+						break
+					}
+				}
+			}
+		case comStmtExecute:
+			if ae, ok := req.Message.(*mysql.StmtExecutePacket); ok && ae != nil {
+				lps := executeOwnParameters(ae, -1)
+				if len(lps) > 0 {
+					allNonClockPlainInt = true
+					for k := range lps {
+						lv, lOK := rawMySQLParamScalarText(lps[k].Value)
+						if !lOK || !isMySQLPlainNonDateInt(lv) || mysqlPlainIntSlotMayBeCalendarUnit(liveSQL, true, k, lv, lv) {
+							allNonClockPlainInt = false
+							break
+						}
+					}
+				}
+			}
+		}
+		if allNonClockPlainInt {
+			return nil
+		}
+	}
 	dryProbe := probed || isProbeMockDb(mockDb)
 	baseOpts := newMySQLDynamicValBaseOpts(nil, mockDb)
 	baseOpts.AppZone = mysqlAppZoneOf(ctx)
