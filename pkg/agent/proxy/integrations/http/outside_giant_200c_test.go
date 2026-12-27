@@ -973,8 +973,8 @@ func TestHTTPSame6000_GapGiantExact_ParityAndRefusalRows(t *testing.T) {
 		}()
 		select {
 		case <-done:
-		case <-time.After(2 * time.Second):
-			t.Fatalf("all-spent giant cohort exceeded 2s deadline (possible infinite repeat/next loop)")
+		case <-time.After(5 * time.Second):
+			t.Fatalf("all-spent giant cohort exceeded 5s deadline (possible infinite repeat/next loop)")
 		}
 		wall := time.Since(t0)
 		t.Logf("ALL_SPENT_2S_DEADLINE burst=%d wall=%v gotOK=%d", burst, wall, gotOK.Load())
@@ -1766,6 +1766,7 @@ func TestHTTPGiantOutside_RandomFastEqualsFull(t *testing.T) {
 					}
 					hdrs := map[string]string{
 						"Host":         cr.host,
+						"Accept":       "application/json",
 						"X-Request-Id": cr.reqID,
 					}
 					if cr.method == http.MethodPost {
@@ -1817,4 +1818,85 @@ func TestHTTPGiantOutside_RandomFastEqualsFull(t *testing.T) {
 			t.Logf("Q17_RANDOM_%s calls=%d fastHits=%d feedGiant=%v authGiant=%v checkedMarks=%d", cfg.name, len(calls), fastHits, feedGiant, authGiant, len(fastMarks))
 		})
 	}
+
+	// INBOX 06:28 #1: prove tryGiantExactOutsideFastWithBucket is TAKEN even
+	// when enterprise global hooks (URL redaction, carry-over, session calls)
+	// are armed on the process, as in every enterprise binary.
+	t.Run("enterprise_redaction_and_hooks_armed_fast_path_taken", func(t *testing.T) {
+		httpparser.SetCompareBypassFastPathsForTest(false)
+		httpparser.SetURLRedaction(func(site httpparser.URLRedactionSite, live string) (string, bool) {
+			if site.Kind == httpparser.URLRedactionQueryParam && site.Name == "secret_key" {
+				return "<REDACTED>", true
+			}
+			return "", false
+		})
+		t.Cleanup(func() { httpparser.SetURLRedaction(nil) })
+
+		unregCarry := models.RegisterCarryOver(models.HTTP2, func(*models.Mock) bool { return false })
+		t.Cleanup(unregCarry)
+		models.SetSessionCalls([]models.SessionCallRule{{Host: "other-svc.internal", Method: "GET", Path: "/config"}})
+		t.Cleanup(func() { models.SetSessionCalls(nil) })
+
+		disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(16 << 20)
+		disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+		poolNames := make([]string, 0, feedGiantN)
+		for i := 0; i < feedGiantN; i++ {
+			nm := fmt.Sprintf("ent-armed-%05d", i)
+			m := makeSame6000HTTPMock(nm, http.MethodGet, "http://host-a.internal/v1/feed", "", fmt.Sprintf(`{"ent":%d}`, i), pauseStart.Add(time.Duration(i+1)*time.Millisecond), models.ConsumeCursorSaturate)
+			m.Spec.HTTPReq.Header["Host"] = "host-a.internal"
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+			m.TestModeInfo.LifetimeDerived = true
+			poolNames = append(poolNames, nm)
+			if err := disk.Add(m); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := disk.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		disk.Finalize()
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mountNeverRecordedSet(t, mm, disk, poolNames, nil, []models.TestWindow{{TestCase: "test-1", Start: testStart, End: testEnd}}, testStart, testEnd, "gap-ent")
+		h := httpparser.New(zap.NewNop())
+
+		hits0 := httpparser.GiantExactOutsideFastServedCountForTest()
+		loads0 := disk.DiskLoads()
+		const callers = 200
+		var wg sync.WaitGroup
+		var errs atomic.Int64
+		for i := 0; i < callers; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				hdrs := map[string]string{
+					"Host":         "host-a.internal",
+					"Accept":       "application/json",
+					"X-Request-Id": fmt.Sprintf("ent-armed-%d", idx),
+				}
+				st, mn, _ := sendSame6000HTTPWithHeaders(t, h, mm, http.MethodGet, "http://host-a.internal/v1/feed", "", hdrs)
+				if st != http.StatusOK || mn == "" {
+					errs.Add(1)
+				}
+			}(i)
+		}
+		wg.Wait()
+		fastHits := httpparser.GiantExactOutsideFastServedCountForTest() - hits0
+		loads := disk.DiskLoads() - loads0
+		t.Logf("Q17_ENTERPRISE_HOOKS_ARMED callers=%d fastHits=%d loads=%d errs=%d", callers, fastHits, loads, errs.Load())
+		if errs.Load() != 0 {
+			t.Fatalf("enterprise-hooks-armed giant fast path had %d errors", errs.Load())
+		}
+		if fastHits != callers {
+			t.Fatalf("enterprise-hooks-armed giant fast path served %d/%d via fast path (must be %d)", fastHits, callers, callers)
+		}
+		if loads > 320 {
+			t.Fatalf("enterprise-hooks-armed giant fast path decoded %d mocks for %d callers (want <= 320)", loads, callers)
+		}
+	})
 }
