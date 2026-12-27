@@ -68,9 +68,7 @@ const (
 	// is equal, differs only in marked/masked fields or list order, the
 	// shape's recorded answers carry no data (all equal apart from times), or
 	// outside-of-test strict guards are bypassed. Callers answer as today
-	// (preserving repeat order "1 2 3 3 3" and N+1 heartbeats). Inside an open
-	// test on a mixed no-data shape, Candidate/Mock (when non-nil) names a
-	// fitting recording so callers never repeat a non-fitting sibling.
+	// (preserving repeat order "1 2 3 3 3" and N+1 heartbeats).
 	OutsidePauseAsToday OutsidePauseAction = iota
 
 	// OutsidePauseFallbackReleased means either fewer than two recorded answers
@@ -507,17 +505,18 @@ type OutsideChangedCallRequest[T any] struct {
 
 	// Fits reports whether this specific recorded candidate fits the live call
 	// under the parser's content/value rules. Every caller must populate Fits
-	// so a genuinely different recording in the same shape is never served
-	// silently when the full shape is handed over.
+	// so a genuinely different data-bearing recording in the same shape is
+	// never served silently when the full shape is handed over.
 	//
 	// When Fits is nil and more than one recording exists in the shape, the
 	// guard returns OutsidePauseFallbackReleased rather than silently serving
-	// an unchecked recording. With a test open, any candidate with Fits(c) ==
-	// false is never served (and if no recording fits, returns Refuse). Between
-	// tests, an unused fitting recording in the present pause wins first;
-	// otherwise the call is treated as Different over the full shape (applying
-	// Rule 3 earlier-pause tick-off and Rule 2 present-pause serve, and Rule 4
-	// OutsidePauseAsToday for status-only shapes).
+	// an unchecked recording. Fits applies only to shapes whose recorded
+	// answers carry data (status-only / no-data shapes always return
+	// OutsidePauseAsToday, both between tests and inside an open test). On
+	// data-bearing shapes: with a test open, any candidate with Fits(c) ==
+	// false is never served; between tests, Fits only changes the order
+	// (unused fitting recordings in the present pause win first) and never
+	// adds a refusal beyond the full-shape pause rules.
 	Fits func(T) bool
 
 	// AnswerKind optionally identifies the protocol kind so the shared guard
@@ -1150,21 +1149,6 @@ type OutsidePauseCollector[T any] struct {
 	hasLater        bool
 	racedTick       bool
 
-	hasAnyFit                 bool
-	hasAnyNonFit              bool
-	hasFitNonLater            bool
-	lastFitNonLater           T
-	lastFitNonLaterMk         *models.Mock
-	lastFitNonLaterAt         time.Time
-	hasFitAny                 bool
-	lastFitAny                T
-	lastFitAnyMk              *models.Mock
-	lastFitAnyAt              time.Time
-	hasUnusedFitNonLater      bool
-	oldestUnusedFitNonLater   T
-	oldestUnusedFitNonLaterMk *models.Mock
-	oldestUnusedFitNonLaterAt time.Time
-
 	hasPresent      bool
 	oldestPresent   T
 	oldestPresentMk *models.Mock
@@ -1242,15 +1226,12 @@ func NewOutsidePauseCollector[T any](db MockMemDb, req OutsideChangedCallRequest
 //     (OutsidePauseRefuseInOpenTestDisallowed), nothing ticked off.
 //   - New app-made ID/UUID/token (VerdictAppMinted with Kind != KindTimestamp):
 //   - Single recorded answer (<2): OutsidePauseFallbackReleased.
-//   - Recorded answers carry no data (status-only write): OutsidePauseRefuse
-//     when zero recordings fit; OutsidePauseServe (unused fitting) or
-//     OutsidePauseAsToday (with Candidate/Mock naming a fitting recording on
-//     mixed shapes) when at least one recording fits.
+//   - Recorded answers carry no data (status-only write): OutsidePauseAsToday.
 //   - Recorded answers carry data: OutsidePauseRefuse
 //     (OutsidePauseRefuseInOpenTestDisallowed), nothing ticked off.
 //   - Time-only, marked/masked, or list-order-only differences:
 //   - Single recorded answer (<2): OutsidePauseFallbackReleased.
-//   - Recorded answers carry no data: same fitting-aware rule as above.
+//   - Recorded answers carry no data: OutsidePauseAsToday.
 //   - Recorded answers carry data: next UNUSED fitting recording of present
 //     pause n (or an unowned worker recording inside open test n+1's own
 //     window); none left -> OutsidePauseRefuse, never stealing a later pause,
@@ -1361,56 +1342,21 @@ func (c *OutsidePauseCollector[T]) Add(cand T) {
 		}
 	}
 
-	at := models.PlaceOf(mk)
-	recPause := -1
-	placed := false
-	if c.hasSchedule {
-		recPause, placed = RecordingPauseIndex(c.sched, mk)
-	}
-	isPresent := placed && recPause == c.curPause
-	if !isPresent && c.inOpenTest && placed && c.curPause >= 0 && c.curPause < c.sched.Len() {
-		win := c.sched.Window(c.curPause)
-		if !win.Start.IsZero() && !win.End.IsZero() && !at.Before(win.Start) && !at.After(win.End) {
-			isPresent = true
-		}
-	}
-	isLater := placed && recPause > c.curPause && !isPresent
-
-	fits := c.req.Fits(cand)
-	if fits {
-		c.hasAnyFit = true
-		if !c.hasFitAny || !earlierRecording(at, mk.Name, c.lastFitAnyAt, c.lastFitAnyMk.Name) {
-			c.hasFitAny = true
-			c.lastFitAny = cand
-			c.lastFitAnyMk = mk
-			c.lastFitAnyAt = at
-		}
-		if !isLater && (!c.hasFitNonLater || !earlierRecording(at, mk.Name, c.lastFitNonLaterAt, c.lastFitNonLaterMk.Name)) {
-			c.hasFitNonLater = true
-			c.lastFitNonLater = cand
-			c.lastFitNonLaterMk = mk
-			c.lastFitNonLaterAt = at
-		}
-	} else {
-		c.hasAnyNonFit = true
-	}
-
 	// Rule 1: a used recording is NEVER given again,
 	// whichever path used it. Unnamed recordings fail closed as used.
 	if mk.Name == "" || (c.req.IsUsed != nil && c.req.IsUsed(cand)) || IsRecordingUsed(c.db, mk) {
 		return
 	}
-	if !fits {
-		if c.inOpenTest {
-			return
-		}
-	} else if !isLater {
-		if !c.hasUnusedFitNonLater || earlierRecording(at, mk.Name, c.oldestUnusedFitNonLaterAt, c.oldestUnusedFitNonLaterMk.Name) {
-			c.hasUnusedFitNonLater = true
-			c.oldestUnusedFitNonLater = cand
-			c.oldestUnusedFitNonLaterMk = mk
-			c.oldestUnusedFitNonLaterAt = at
-		}
+	fits := c.req.Fits(cand)
+	if c.inOpenTest && !fits {
+		return
+	}
+
+	at := models.PlaceOf(mk)
+	recPause := -1
+	placed := false
+	if c.hasSchedule {
+		recPause, placed = RecordingPauseIndex(c.sched, mk)
 	}
 
 	// For equal-like calls (marked/masked or list-order-only) and open-test
@@ -1422,6 +1368,13 @@ func (c *OutsidePauseCollector[T]) Add(cand T) {
 	// tests overlapped and moved RecordingPauseIndex ahead of curPause+1.
 	// Recordings strictly after Window(curPause).End remain later-pause and are
 	// never stolen.
+	isPresent := placed && recPause == c.curPause
+	if !isPresent && c.inOpenTest && placed && c.curPause >= 0 && c.curPause < c.sched.Len() {
+		win := c.sched.Window(c.curPause)
+		if !win.Start.IsZero() && !win.End.IsZero() && !at.Before(win.Start) && !at.After(win.End) {
+			isPresent = true
+		}
+	}
 	if !c.hasAnyUnusedEq || earlierRecording(at, mk.Name, c.oldestAnyUnusedEqAt, c.oldestAnyUnusedEqMk.Name) {
 		c.hasAnyUnusedEq = true
 		c.oldestAnyUnusedEq = cand
@@ -1611,67 +1564,12 @@ func (c *OutsidePauseCollector[T]) decideInternal() (OutsidePauseDecision[T], bo
 	c.state.recordShape(c.req.ShapeKey, hasData, c.totalCount)
 
 	// Rule 4: answers without data (all equal apart from times, such as
-	// heartbeats and status-only writes).
-	// Between tests, Rule 4 returns OutsidePauseAsToday unconditionally.
-	// Inside an open test, a non-fitting recording is never served:
-	// - zero fitting recordings -> Refuse;
-	// - every recording fits -> OutsidePauseAsToday;
-	// - mixed shape -> serve an unused fitting recording of the present moment
-	//   if one stands, else return OutsidePauseAsToday with Candidate/Mock set
-	//   to a fitting recording (preferring oldest unused non-later, then last
-	//   non-later, then last fitting) so callers never repeat a non-fitting
-	//   sibling while keeping heartbeats answered.
+	// heartbeats and status-only writes) are always answered as today, both
+	// between tests and inside an open test. Fits applies only to shapes whose
+	// recorded answers carry data.
 	if !hasData {
-		if !c.inOpenTest {
-			return OutsidePauseDecision[T]{
-				Action:         OutsidePauseAsToday,
-				AnswersHasData: false,
-				CurrentPause:   c.curPause,
-			}, false
-		}
-		if !c.hasAnyFit {
-			return OutsidePauseDecision[T]{
-				Action:         OutsidePauseRefuse,
-				Reason:         OutsidePauseRefuseInOpenTestDisallowed,
-				AnswersHasData: false,
-				CurrentPause:   c.curPause,
-			}, false
-		}
-		if !c.hasAnyNonFit {
-			return OutsidePauseDecision[T]{
-				Action:         OutsidePauseAsToday,
-				AnswersHasData: false,
-				CurrentPause:   c.curPause,
-			}, false
-		}
-		if !c.hasSchedule && c.hasAnyUnusedEq {
-			return OutsidePauseDecision[T]{
-				Action:         OutsidePauseServe,
-				Candidate:      c.oldestAnyUnusedEq,
-				Mock:           c.oldestAnyUnusedEqMk,
-				AnswersHasData: false,
-				CurrentPause:   c.curPause,
-			}, false
-		}
-		if c.hasSchedule && c.hasPresentEq {
-			return OutsidePauseDecision[T]{
-				Action:         OutsidePauseServe,
-				Candidate:      c.oldestPresentEq,
-				Mock:           c.oldestPresentEqMk,
-				AnswersHasData: false,
-				CurrentPause:   c.curPause,
-			}, false
-		}
-		fitCand, fitMk := c.lastFitAny, c.lastFitAnyMk
-		if c.hasUnusedFitNonLater {
-			fitCand, fitMk = c.oldestUnusedFitNonLater, c.oldestUnusedFitNonLaterMk
-		} else if c.hasFitNonLater {
-			fitCand, fitMk = c.lastFitNonLater, c.lastFitNonLaterMk
-		}
 		return OutsidePauseDecision[T]{
 			Action:         OutsidePauseAsToday,
-			Candidate:      fitCand,
-			Mock:           fitMk,
 			AnswersHasData: false,
 			CurrentPause:   c.curPause,
 		}, false

@@ -119,7 +119,10 @@ func TestOutsideChangedCall_FitsAcrossAll16Kinds(t *testing.T) {
 				}
 			})
 
-			t.Run("open_test_no_data_shape_fits_and_mixed_used_fit_vs_unused_nonfit", func(t *testing.T) {
+			t.Run("open_test_no_data_shape_always_as_today", func(t *testing.T) {
+				// Answers without data (e.g. plain "ok" heartbeats) are never a wrong
+				// answer when repeated from another recording, so !hasData always
+				// returns OutsidePauseAsToday inside an open test regardless of Fits.
 				db := newStubOutsideWriteDB(sched, models.RunOpen(1), false, true)
 				hb1 := makeKindDataMock("hb-1", base.Add(17*time.Second), `{"ok":true}`)
 				hb2 := makeKindDataMock("hb-2", base.Add(18*time.Second), `{"ok":true}`)
@@ -134,8 +137,8 @@ func TestOutsideChangedCall_FitsAcrossAll16Kinds(t *testing.T) {
 					MockOf:     func(m *models.Mock) *models.Mock { return m },
 					Fits:       func(*models.Mock) bool { return false },
 				}
-				if dec := DecideInOpenTestOutsideChangedCall(db, reqDiff, cohort); dec.Action != OutsidePauseRefuse {
-					t.Fatalf("open test no-data with zero fits: want Refuse, got %+v", dec)
+				if dec := DecideInOpenTestOutsideChangedCall(db, reqDiff, cohort); dec.Action != OutsidePauseAsToday {
+					t.Fatalf("open test no-data with zero fits: want AsToday, got %+v", dec)
 				}
 				reqFit := reqDiff
 				reqFit.Fits = func(*models.Mock) bool { return true }
@@ -143,11 +146,9 @@ func TestOutsideChangedCall_FitsAcrossAll16Kinds(t *testing.T) {
 					t.Fatalf("open test no-data with all fitting used hb: want AsToday, got %+v", dec)
 				}
 
-				// Mixed status-only shape inside an open test (e.g., two workers
-				// sharing one URL with {"ok":true}): hbUsedFit is USED and fits,
-				// while hbUnusedNonFit is UNUSED and does NOT fit -> returns
-				// OutsidePauseAsToday with Mock explicitly pointing at hbUsedFit
-				// so the heartbeat stays answered and hbUnusedNonFit is never served.
+				// Mixed status-only shape inside an open test (two workers sharing
+				// one URL returning {"ok":true}): always OutsidePauseAsToday even
+				// when the fitting worker's copy is used or sits in another pause.
 				dbMixed := newStubOutsideWriteDB(sched, models.RunOpen(1), false, true)
 				hbUsedFit := makeKindDataMock("hb-used-fit", base.Add(17*time.Second), `{"ok":true}`)
 				hbUnusedNonFit := makeKindDataMock("hb-unused-nonfit", base.Add(18*time.Second), `{"ok":true}`)
@@ -159,41 +160,17 @@ func TestOutsideChangedCall_FitsAcrossAll16Kinds(t *testing.T) {
 					MockOf:     func(m *models.Mock) *models.Mock { return m },
 					Fits:       func(m *models.Mock) bool { return m == hbUsedFit },
 				}
-				if dec := DecideInOpenTestOutsideChangedCall(dbMixed, reqMixed, []*models.Mock{hbUsedFit, hbUnusedNonFit}); dec.Action != OutsidePauseAsToday || dec.Mock != hbUsedFit {
-					t.Fatalf("open test mixed no-data (used fit + unused non-fit): want AsToday(hb-used-fit), got %+v", dec)
+				if dec := DecideInOpenTestOutsideChangedCall(dbMixed, reqMixed, []*models.Mock{hbUsedFit, hbUnusedNonFit}); dec.Action != OutsidePauseAsToday {
+					t.Fatalf("open test mixed no-data (used fit + unused non-fit): want AsToday, got %+v", dec)
 				}
 
-				// Mixed status-only shape with fitting recording unused in an
-				// earlier pause -> AsToday pointing at that earlier fitting mock.
-				dbMixedEarlier := newStubOutsideWriteDB(sched, models.RunOpen(1), false, true)
-				hbEarlierFit := makeKindDataMock("hb-earlier-fit", base.Add(2*time.Second), `{"ok":true}`)
-				reqMixedEarlier := reqMixed
-				reqMixedEarlier.ShapeKey = shape + ":open-hb-mixed-earlier"
-				reqMixedEarlier.Fits = func(m *models.Mock) bool { return m == hbEarlierFit }
-				if dec := DecideInOpenTestOutsideChangedCall(dbMixedEarlier, reqMixedEarlier, []*models.Mock{hbEarlierFit, hbUnusedNonFit}); dec.Action != OutsidePauseAsToday || dec.Mock != hbEarlierFit {
-					t.Fatalf("open test mixed no-data (earlier fit + unused non-fit): want AsToday(hb-earlier-fit), got %+v", dec)
-				}
-
-				// Mixed status-only shape with fitting recording only in a later
-				// pause -> AsToday pointing at that fitting mock (never non-fit).
 				dbMixedLater := newStubOutsideWriteDB(sched, models.RunOpen(1), false, true)
 				hbLaterFit := makeKindDataMock("hb-later-fit", base.Add(33*time.Second), `{"ok":true}`)
 				reqMixedLater := reqMixed
 				reqMixedLater.ShapeKey = shape + ":open-hb-mixed-later"
 				reqMixedLater.Fits = func(m *models.Mock) bool { return m == hbLaterFit }
-				if dec := DecideInOpenTestOutsideChangedCall(dbMixedLater, reqMixedLater, []*models.Mock{hbUnusedNonFit, hbLaterFit}); dec.Action != OutsidePauseAsToday || dec.Mock != hbLaterFit {
-					t.Fatalf("open test mixed no-data (later fit + unused non-fit): want AsToday(hb-later-fit), got %+v", dec)
-				}
-
-				// Mixed status-only shape with an unused fitting recording in present
-				// pause -> serves that fitting recording directly.
-				dbMixedServe := newStubOutsideWriteDB(sched, models.RunOpen(1), false, true)
-				hbUnusedFit := makeKindDataMock("hb-unused-fit", base.Add(17*time.Second), `{"ok":true}`)
-				reqMixedServe := reqMixed
-				reqMixedServe.ShapeKey = shape + ":open-hb-mixed-serve"
-				reqMixedServe.Fits = func(m *models.Mock) bool { return m == hbUnusedFit }
-				if dec := DecideInOpenTestOutsideChangedCall(dbMixedServe, reqMixedServe, []*models.Mock{hbUnusedNonFit, hbUnusedFit}); dec.Action != OutsidePauseServe || dec.Mock != hbUnusedFit {
-					t.Fatalf("open test mixed no-data (unused fit + unused non-fit): want Serve(hb-unused-fit), got %+v", dec)
+				if dec := DecideInOpenTestOutsideChangedCall(dbMixedLater, reqMixedLater, []*models.Mock{hbUnusedNonFit, hbLaterFit}); dec.Action != OutsidePauseAsToday {
+					t.Fatalf("open test mixed no-data (later fit + unused non-fit): want AsToday, got %+v", dec)
 				}
 			})
 
