@@ -996,44 +996,44 @@ func (snap *genericStagedSnapshot) pickMasked(byPiece map[uint64][]genericMasked
 }
 
 type genericDynamicEchoState struct {
-	mu                           sync.Mutex
-	epoch                        uint64
-	epochFromGen                 bool
-	parsed                       map[*models.Mock]*preparedGenericPayload
-	parsedBytes                  int
-	noiseCheckers                map[string]*util.NoiseChecker
-	scopes                       map[genericDynamicScopeKey]*genericDynamicScopeBindings
-	scopeOrder                   []genericDynamicScopeKey
-	amqpUnitUsed                 map[string][]bool
-	stagedSnaps                  map[genericStagedSnapKey]*genericStagedSnapshot
-	stagedSnapOrder              []genericStagedSnapKey
-	preparedSelectIDs            map[string]struct{}
-	preparedSelectScanned        bool
-	preparedSelectGen            uint64
-	preparedSelectHasGen         bool
-	tdsPreparedSelectHandles     map[tdsConnHandleKey]bool
-	tdsPreparedSelectExecDigests map[[32]byte]struct{}
-	tdsPreparedHandleCols        map[tdsConnHandleKey]tdsPreparedHandleColsEntry
-	tdsSetUUIDOwners             map[string]string
-	tdsSetUUIDScanned            bool
-	inFlightLiveTakes            atomic.Int32
-	setNoticed                   bool
-	setUnclearNoticed            bool
-	setIncompleteNoticed         bool
-	setAMQPNoReplyNoticed        bool
-	setMQTTNoReplyNoticed        bool
-	setLastDoorNoticed           bool
-	setSpentBgNoticed            bool
-	setPagedBgNoticed            bool
+	mu                            sync.Mutex
+	epoch                         uint64
+	epochFromGen                  bool
+	parsed                        map[*models.Mock]*preparedGenericPayload
+	parsedBytes                   int
+	noiseCheckers                 map[string]*util.NoiseChecker
+	scopes                        map[genericDynamicScopeKey]*genericDynamicScopeBindings
+	scopeOrder                    []genericDynamicScopeKey
+	amqpUnitUsed                  map[string][]bool
+	stagedSnaps                   map[genericStagedSnapKey]*genericStagedSnapshot
+	stagedSnapOrder               []genericStagedSnapKey
+	preparedSelectIDs             map[string]struct{}
+	preparedSelectScanned         bool
+	preparedSelectGen             uint64
+	preparedSelectHasGen          bool
+	tdsPreparedSelectHandles      map[tdsConnHandleKey]bool
+	tdsPreparedSelectExecDigests  map[[32]byte]struct{}
+	tdsPreparedHandleCols         map[tdsConnHandleKey]tdsPreparedHandleColsEntry
+	tdsSetUUIDOwners              map[string]string
+	tdsSetUUIDScanned             bool
+	inFlightLiveTakes             atomic.Int32
+	setNoticed                    bool
+	setUnclearNoticed             bool
+	setIncompleteNoticed          bool
+	setAMQPNoReplyNoticed         bool
+	setMQTTNoReplyNoticed         bool
+	setLastDoorNoticed            bool
+	setSpentBgNoticed             bool
+	setPagedBgNoticed             bool
 	wholeConsumedOwn              map[string]struct{}
 	claimedOutsideWrites          map[any]struct{}
 	servedNonFittingOutsideWrites map[any]struct{}
 	outsideWriteNoticed           map[string]struct{}
-	secondLookSeq                uint64
-	secondLookAnswered           map[any]uint64
-	outsideDiskMisses            map[[32]byte]struct{}
-	outsideDiskMissGen           uint64
-	outsideDiskMissHasGen        bool
+	secondLookSeq                 uint64
+	secondLookAnswered            map[any]uint64
+	outsideDiskMisses             map[[32]byte]struct{}
+	outsideDiskMissGen            uint64
+	outsideDiskMissHasGen         bool
 
 	bgLeafMu            sync.Mutex
 	writeCodeMu         sync.Mutex
@@ -1544,7 +1544,6 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 			s.outsideDiskMisses = nil
 			s.outsideDiskMissGen = 0
 			s.outsideDiskMissHasGen = false
-			s.servedNonFittingOutsideWrites = nil
 		}
 		s.writeCodeMu.Lock()
 		s.writeCodeCache = nil
