@@ -6001,6 +6001,7 @@ func (s *dynamicMatchSession) clone() *dynamicMatchSession {
 		tdsReadCommand:            s.tdsReadCommand,
 		tdsRecConnID:              s.tdsRecConnID,
 		tdsEcho:                   s.tdsEcho,
+		tdsAllowUnboundReadID:     s.tdsAllowUnboundReadID,
 		writeRandomCodeLookup:     s.writeRandomCodeLookup,
 	}
 }

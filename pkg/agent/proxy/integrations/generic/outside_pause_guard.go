@@ -15,6 +15,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
 )
 
 // tdsSQLTextHasDMLWrite reports whether text contains a real SQL DML/DDL write
@@ -698,6 +699,7 @@ func isGenericNoReplyPublish(reqBuff [][]byte, amqpConfirmed map[uint16]bool) bo
 //     call (caller MUST refuse immediately without falling through to Rule A)
 func matchOutsideChangedWrite(
 	ctx context.Context,
+	logger *zap.Logger,
 	mockDb integrations.MockMemDb,
 	reqBuff [][]byte,
 	candidates []*models.Mock,
@@ -766,12 +768,14 @@ func matchOutsideChangedWrite(
 	bindingsByMock := make(map[*models.Mock][]genericDynamicBinding, 4)
 	inOpenTest := !integrations.OutsideTestView(mockDb)
 	work := 0
+	limitHit := false
 	for i, m := range candidates {
 		if i&63 == 0 && ctx != nil && ctx.Err() != nil {
 			return nil, false, false, false, nil, genericDynamicScopeKey{}, false
 		}
 		if work >= genericDynamicTotalNodesLimit {
-			return nil, false, false, false, nil, genericDynamicScopeKey{}, false
+			limitHit = true
+			break
 		}
 		if m == nil || len(m.Spec.GenericRequests) == 0 {
 			continue
@@ -808,7 +812,11 @@ func matchOutsideChangedWrite(
 		opts.RecordedAt = m.Spec.ReqTimestampMock
 		res := matchGenericDynamicPreparedWithWriteLookup(ctx, recPrep, livePrep, opts, echo, scopeKey, hasScope, true, candNoise, nil, &work)
 		if res.aborted {
-			return nil, false, false, false, nil, genericDynamicScopeKey{}, false
+			if ctx != nil && ctx.Err() != nil {
+				return nil, false, false, false, nil, genericDynamicScopeKey{}, false
+			}
+			limitHit = true
+			break
 		}
 		if !res.matched || res.opaqueBinaryDiff || res.unclearReason == "binary_frame_diff" || res.unclearReason == "token_count_unclear" {
 			continue
@@ -820,6 +828,9 @@ func matchOutsideChangedWrite(
 		fitSet[m] = true
 		scoredByMock[m] = sc
 		fits = append(fits, sc)
+	}
+	if limitHit && len(fits) == 0 {
+		return nil, false, false, false, nil, genericDynamicScopeKey{}, false
 	}
 
 	hasUnusedFit := false
@@ -1052,6 +1063,12 @@ func matchOutsideChangedWrite(
 	} else {
 		dec = integrations.DecideOutsideChangedCall(root, req, shapeCands)
 	}
+	noteLimit := func(m *models.Mock) {
+		if !limitHit || m == nil {
+			return
+		}
+		noteGenericOutsideWriteLimitServe(logger, mockDb, liveShapeKey, m.Name, len(fits))
+	}
 	switch dec.Action {
 	case integrations.OutsidePauseServe:
 		chosen := dec.Mock
@@ -1083,6 +1100,7 @@ func matchOutsideChangedWrite(
 		if !inOpenTest && !fitSet[chosen] && echo != nil {
 			echo.markOutsideWriteServedNonFitting(genericRefusedKey(chosen))
 		}
+		noteLimit(chosen)
 		sc, hasSC := scoredByMock[chosen]
 		return chosen, false, false, hasSC && (!dec.AnswersHasData || exactRepeatSwitchAllowed(sc)), bindingsByMock[chosen], scopeKey, hasScope
 	case integrations.OutsidePauseRefuse:
@@ -1105,6 +1123,7 @@ func matchOutsideChangedWrite(
 				if inCurPause(m) && !checked[m] {
 					checked[m] = true
 					if genericReleasedWouldAnswer(m, reqBuff) {
+						noteLimit(m)
 						return m, true, false, false, bindingsByMock[m], scopeKey, hasScope
 					}
 				}
@@ -1114,6 +1133,7 @@ func matchOutsideChangedWrite(
 				if !checked[m] {
 					checked[m] = true
 					if genericReleasedWouldAnswer(m, reqBuff) {
+						noteLimit(m)
 						return m, true, false, false, bindingsByMock[m], scopeKey, hasScope
 					}
 				}
@@ -1122,19 +1142,21 @@ func matchOutsideChangedWrite(
 		// Status-only shapes with zero dynamic fits between tests (e.g.
 		// business-field changes on receipt-only broker writes) delegate to
 		// Rule A so Guard 0 and non-consuming broker fallbacks stay intact.
-		if !dec.AnswersHasData && !inOpenTest && len(fits) == 0 {
+		if limitHit || (!dec.AnswersHasData && !inOpenTest && len(fits) == 0) {
 			return nil, false, false, false, nil, genericDynamicScopeKey{}, false
 		}
 		return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 	case integrations.OutsidePauseAsToday:
 		for _, m := range preferredUnused {
 			if !reqIsUsed(m) && fitSet[m] {
+				noteLimit(m)
 				sc := scoredByMock[m]
 				return m, false, false, !dec.AnswersHasData || exactRepeatSwitchAllowed(sc), bindingsByMock[m], scopeKey, hasScope
 			}
 		}
 		for _, m := range shapeCands {
 			if !reqIsUsed(m) && fitSet[m] {
+				noteLimit(m)
 				sc := scoredByMock[m]
 				return m, false, false, !dec.AnswersHasData || exactRepeatSwitchAllowed(sc), bindingsByMock[m], scopeKey, hasScope
 			}
@@ -1142,6 +1164,7 @@ func matchOutsideChangedWrite(
 		if len(fits) > 0 {
 			last := fits[len(fits)-1].m
 			if genericReleasedWouldAnswer(last, reqBuff) {
+				noteLimit(last)
 				return last, true, false, false, bindingsByMock[last], scopeKey, hasScope
 			}
 		}
@@ -1151,8 +1174,12 @@ func matchOutsideChangedWrite(
 			}
 			last := shapeCands[len(shapeCands)-1]
 			if genericReleasedWouldAnswer(last, reqBuff) {
+				noteLimit(last)
 				return last, true, false, false, bindingsByMock[last], scopeKey, hasScope
 			}
+		}
+		if limitHit {
+			return nil, false, false, false, nil, genericDynamicScopeKey{}, false
 		}
 		return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 	case integrations.OutsidePauseFallbackReleased:
@@ -1180,12 +1207,14 @@ func matchOutsideChangedWrite(
 			}
 			for _, m := range preferredUnused {
 				if !isUsed(m) && fitSet[m] && inCurPause(m) {
+					noteLimit(m)
 					sc := scoredByMock[m]
 					return m, false, false, !dec.AnswersHasData || exactRepeatSwitchAllowed(sc), bindingsByMock[m], scopeKey, hasScope
 				}
 			}
 			for _, m := range shapeCands {
 				if !isUsed(m) && fitSet[m] && inCurPause(m) {
+					noteLimit(m)
 					sc := scoredByMock[m]
 					return m, false, false, !dec.AnswersHasData || exactRepeatSwitchAllowed(sc), bindingsByMock[m], scopeKey, hasScope
 				}
@@ -1196,6 +1225,7 @@ func matchOutsideChangedWrite(
 				if inCurPause(m) && !checked[m] {
 					checked[m] = true
 					if genericReleasedWouldAnswer(m, reqBuff) {
+						noteLimit(m)
 						return m, true, false, false, bindingsByMock[m], scopeKey, hasScope
 					}
 				}
@@ -1204,6 +1234,7 @@ func matchOutsideChangedWrite(
 				if fitSet[m] && !checked[m] {
 					checked[m] = true
 					if genericReleasedWouldAnswer(m, reqBuff) {
+						noteLimit(m)
 						return m, true, false, false, bindingsByMock[m], scopeKey, hasScope
 					}
 				}
@@ -1213,9 +1244,13 @@ func matchOutsideChangedWrite(
 				if !checked[m] {
 					checked[m] = true
 					if genericReleasedWouldAnswer(m, reqBuff) {
+						noteLimit(m)
 						return m, true, false, false, bindingsByMock[m], scopeKey, hasScope
 					}
 				}
+			}
+			if limitHit {
+				return nil, false, false, false, nil, genericDynamicScopeKey{}, false
 			}
 			return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 		}

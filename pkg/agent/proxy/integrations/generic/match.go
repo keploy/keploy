@@ -245,7 +245,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 							dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
 							dynBaseOptsReady = true
 						}
-						altMatched, altExhausted, altRefusePause, altExactSwitchOK, altBindings, altScope, altHasScope := matchOutsideChangedWrite(ctx, mockDb, reqBuff, snap.pool, refused, cache, dynBaseOpts)
+						altMatched, altExhausted, altRefusePause, altExactSwitchOK, altBindings, altScope, altHasScope := matchOutsideChangedWrite(ctx, logger, mockDb, reqBuff, snap.pool, refused, cache, dynBaseOpts)
 						crossesAppStart := pause0Repeat && altMatched != nil && !isBeforeAppStartCutoff(altMatched, appStartCutoff)
 						if altRefusePause {
 							if !exactIsUsed {
@@ -953,7 +953,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 								if isGenericOutsideWriteRequest(mockDb, reqBuff) {
 									bgCands := collectOpenTestBgWriteCandidates(mockDb, snap.bgUnf)
 									if len(bgCands) > 0 {
-										bgMatched, bgExhausted, bgRefusePause, _, bgBindings, bgScope, bgHasScope := matchOutsideChangedWrite(ctx, mockDb, reqBuff, bgCands, refused, nil, dynBaseOpts)
+										bgMatched, bgExhausted, bgRefusePause, _, bgBindings, bgScope, bgHasScope := matchOutsideChangedWrite(ctx, logger, mockDb, reqBuff, bgCands, refused, nil, dynBaseOpts)
 										if bgRefusePause {
 											if !isGenericNoReplyPublish(reqBuff, mode.amqpConfirmed) && fa >= len(snap.ownAll) {
 												return false, nil, nil
@@ -1547,7 +1547,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 								dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
 								dynBaseOptsReady = true
 							}
-							matched, exhausted, refusePause, _, outsideBindings, outsideScopeKey, outsideHasScope := matchOutsideChangedWrite(ctx, mockDb, reqBuff, poolCands, refused, nil, dynBaseOpts)
+							matched, exhausted, refusePause, _, outsideBindings, outsideScopeKey, outsideHasScope := matchOutsideChangedWrite(ctx, logger, mockDb, reqBuff, poolCands, refused, nil, dynBaseOpts)
 							if refusePause {
 								return false, nil, nil
 							}
@@ -1742,7 +1742,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					if genericExactMatching(mockDb) && isGenericOutsideWriteRequest(mockDb, reqBuff) {
 						bgCands := collectOpenTestBgWriteCandidates(mockDb, bgUnfiltered)
 						if len(bgCands) > 0 {
-							bgMatched, bgExhausted, bgRefusePause, _, bgBindings, bgScope, bgHasScope := matchOutsideChangedWrite(ctx, mockDb, reqBuff, bgCands, refused, nil, dynBaseOpts)
+							bgMatched, bgExhausted, bgRefusePause, _, bgBindings, bgScope, bgHasScope := matchOutsideChangedWrite(ctx, logger, mockDb, reqBuff, bgCands, refused, nil, dynBaseOpts)
 							if bgRefusePause {
 								if !isGenericNoReplyPublish(reqBuff, mode.amqpConfirmed) {
 									bgPausedRefuse = true
@@ -2161,7 +2161,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 							dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
 							dynBaseOptsReady = true
 						}
-						altMatched, altExhausted, altRefusePause, altExactSwitchOK, altBindings, altScope, altHasScope := matchOutsideChangedWrite(ctx, mockDb, reqBuff, poolCands, refused, nil, dynBaseOpts)
+						altMatched, altExhausted, altRefusePause, altExactSwitchOK, altBindings, altScope, altHasScope := matchOutsideChangedWrite(ctx, logger, mockDb, reqBuff, poolCands, refused, nil, dynBaseOpts)
 						if altRefusePause {
 							if !exactIsUsed {
 								outsideRefusePause = true

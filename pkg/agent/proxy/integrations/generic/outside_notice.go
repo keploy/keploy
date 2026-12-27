@@ -1013,6 +1013,70 @@ func outsideNoticeEpoch(db integrations.MockMemDb) uint64 {
 
 type genericMaskedNoticeSlot struct{}
 
+type genericOutsideLimitNoticeSlot struct{}
+
+var genericFallbackLimitNotice = struct {
+	mu   sync.Mutex
+	seen map[fallbackNoticeKey]struct{}
+}{
+	seen: make(map[fallbackNoticeKey]struct{}),
+}
+
+func claimFallbackLimitNotice(db integrations.MockMemDb, epoch uint64) bool {
+	store := pointerKey(db)
+	key := fallbackNoticeKey{kind: 3, store: store, epoch: epoch}
+	if epoch != 0 {
+		key.kind = 1
+	} else if sv, ok := integrations.SequenceViewOf(db); ok && sv.Cursor != nil {
+		if ck := pointerKey(sv.Cursor); ck != nil {
+			key = fallbackNoticeKey{kind: 2, store: store, cursor: ck}
+		}
+	}
+	genericFallbackLimitNotice.mu.Lock()
+	defer genericFallbackLimitNotice.mu.Unlock()
+	if len(genericFallbackLimitNotice.seen) >= 256 {
+		genericFallbackLimitNotice.seen = make(map[fallbackNoticeKey]struct{})
+	}
+	if _, already := genericFallbackLimitNotice.seen[key]; already {
+		return false
+	}
+	genericFallbackLimitNotice.seen[key] = struct{}{}
+	return true
+}
+
+// noteGenericOutsideWriteLimitServe emits ONE Info notice per test set epoch
+// when matchOutsideChangedWrite stops early at the scan work/abort limit and
+// answers from already-collected fitting recordings, logging subsequent hits
+// at Debug.
+func noteGenericOutsideWriteLimitServe(logger *zap.Logger, db integrations.MockMemDb, shapeKey, mockName string, fitsCount int) {
+	if logger == nil {
+		return
+	}
+	if shapeKey == "" {
+		shapeKey = "generic_write"
+	}
+	epoch := outsideNoticeEpoch(db)
+	var first bool
+	if kept, ok := integrations.Keep(db, genericOutsideLimitNoticeSlot{}, func() any {
+		return &outsideNoticeState{}
+	}); ok {
+		first = kept.(*outsideNoticeState).claim(epoch)
+	} else {
+		first = claimFallbackLimitNotice(db, epoch)
+	}
+	if first {
+		logger.Info("generic: outside changed-write scan reached limit; answered from partial fits (one notice per test set; further hits logged at debug)",
+			zap.String("shape", shapeKey),
+			zap.String("mock", mockName),
+			zap.Int("fits", fitsCount))
+		return
+	}
+	logger.Debug("generic: outside changed-write scan reached limit; answered from partial fits",
+		zap.String("shape", shapeKey),
+		zap.String("mock", mockName),
+		zap.Int("fits", fitsCount))
+}
+
 var genericFallbackMaskedNotice = struct {
 	mu   sync.Mutex
 	seen map[fallbackNoticeKey]struct{}
