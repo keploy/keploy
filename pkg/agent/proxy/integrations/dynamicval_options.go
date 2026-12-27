@@ -685,6 +685,18 @@ func (s *OriginIndexSnapshot) PhraseCutReason() string {
 	return s.firstPhraseCutReason
 }
 
+type originExtractSlot struct {
+	reqKS       *dynamicval.KnownSet
+	respKS      *dynamicval.KnownSet
+	bodySkipped bool
+	hydrateErr  error
+}
+
+type originBatchWorker struct {
+	memo  *dynamicval.ScalarTokenMemo
+	slots []originExtractSlot
+}
+
 // OriginIndexBuilder incrementally constructs a set-wide origin index as
 // decoded recordings pass through ingest (StoreMocks, StoreMocksStream,
 // StoreMocksBatch/CommitStoreMocks) or a fallback RangeAllRecordedSet scan.
@@ -696,6 +708,7 @@ type OriginIndexBuilder struct {
 	reqScratch           *dynamicval.KnownSet
 	respScratch          *dynamicval.KnownSet
 	headerMemo           *dynamicval.ScalarTokenMemo
+	batchWorkers         []originBatchWorker
 	seenNames            map[[16]byte]struct{}
 	seq                  int64
 	skippedBodies        []string
@@ -763,6 +776,7 @@ func (b *OriginIndexBuilder) releaseBuildTablesLocked() {
 	b.reqScratch = nil
 	b.respScratch = nil
 	b.headerMemo = nil
+	b.batchWorkers = nil
 	b.seenNames = nil
 	b.skippedBodies = nil
 }
@@ -776,6 +790,7 @@ func (b *OriginIndexBuilder) tripBudgetExceededLocked() {
 	b.reqScratch = nil
 	b.respScratch = nil
 	b.headerMemo = nil
+	b.batchWorkers = nil
 	b.seenNames = nil
 	b.skippedBodies = nil
 	if b.ks != nil {
@@ -929,15 +944,17 @@ func estimateMockOriginTextBytes(m *models.Mock) int {
 }
 
 const (
-	originParallelMinBatchBytes = 64 * 1024
-	originParallelMaxWorkers    = 4
+	originParallelMinBatchBytes  = 64 * 1024
+	originParallelMaxWorkers     = 4
+	originParallelItemsPerWorker = 16
 )
 
 // AddBatch indexes a slice of decoded mocks in exact input order. When
 // multiple mocks carry >= 64 KiB of payload text and multiple CPUs are
-// available, per-mock token extraction runs in bounded parallel chunks (at
-// most 4 workers) while merging into KnownSet in strict sequential order so
-// the frozen snapshot is bit-for-bit identical to sequential AddMock calls.
+// available, per-mock token extraction runs in bounded parallel windows (at
+// most 4 workers, up to 16 items per worker per barrier) while merging into
+// KnownSet in strict sequential order so the frozen snapshot is bit-for-bit
+// identical to sequential AddMock calls.
 func (b *OriginIndexBuilder) AddBatch(mocks []*models.Mock, visitNames []string) {
 	if b == nil || len(mocks) == 0 {
 		return
@@ -1016,65 +1033,103 @@ func (b *OriginIndexBuilder) AddBatch(mocks []*models.Mock, visitNames []string)
 	if workers > len(items) {
 		workers = len(items)
 	}
+	// Ensure reusable worker scratch pools are sized for this batch. They are
+	// dropped on Freeze/Abort/budget trip so zero memory is retained after build.
+	if len(b.batchWorkers) < workers {
+		prev := len(b.batchWorkers)
+		grown := make([]originBatchWorker, workers)
+		copy(grown, b.batchWorkers)
+		for i := prev; i < workers; i++ {
+			grown[i].memo = dynamicval.NewScalarTokenMemo()
+		}
+		b.batchWorkers = grown
+	}
 
-	type extractRes struct {
-		reqKS       *dynamicval.KnownSet
-		respKS      *dynamicval.KnownSet
-		memo        *dynamicval.ScalarTokenMemo
-		bodySkipped bool
-		hydrateErr  error
-	}
-	results := make([]extractRes, workers)
-	for i := 0; i < workers; i++ {
-		results[i].reqKS = dynamicval.NewKnownSet()
-		results[i].respKS = dynamicval.NewKnownSet()
-		results[i].memo = dynamicval.NewScalarTokenMemo()
-	}
-	for off := 0; off < len(items); off += workers {
-		end := off + workers
+	windowSize := workers * originParallelItemsPerWorker
+	for off := 0; off < len(items); off += windowSize {
+		end := off + windowSize
 		if end > len(items) {
 			end = len(items)
 		}
-		chunk := items[off:end]
-		var wg sync.WaitGroup
-		wg.Add(len(chunk))
-		for j, it := range chunk {
-			go func(slot int, item batchItem) {
-				defer wg.Done()
-				m := item.m
-				if m.HasSpilledResponse() {
-					cp := m.ShallowCopy()
-					if herr := cp.HydrateResponse(); herr != nil {
-						results[slot].hydrateErr = herr
-						return
-					}
-					m = cp
+		win := items[off:end]
+		activeWorkers := workers
+		if activeWorkers > len(win) {
+			activeWorkers = len(win)
+		}
+		perWorker := (len(win) + activeWorkers - 1) / activeWorkers
+		activeWorkers = (len(win) + perWorker - 1) / perWorker
+		for w := 0; w < activeWorkers; w++ {
+			if len(b.batchWorkers[w].slots) < perWorker {
+				prev := len(b.batchWorkers[w].slots)
+				grown := make([]originExtractSlot, perWorker)
+				copy(grown, b.batchWorkers[w].slots)
+				for s := prev; s < perWorker; s++ {
+					grown[s].reqKS = dynamicval.NewKnownSet()
+					grown[s].respKS = dynamicval.NewKnownSet()
 				}
-				results[slot].hydrateErr = nil
-				results[slot].bodySkipped = indexMockOriginSplitWithMemo(results[slot].reqKS, results[slot].respKS, m, results[slot].memo)
-			}(j, it)
+				b.batchWorkers[w].slots = grown
+			}
+		}
+
+		var wg sync.WaitGroup
+		wg.Add(activeWorkers)
+		for w := 0; w < activeWorkers; w++ {
+			lo := w * perWorker
+			hi := lo + perWorker
+			if hi > len(win) {
+				hi = len(win)
+			}
+			go func(workerIdx, start, stop int) {
+				defer wg.Done()
+				bw := &b.batchWorkers[workerIdx]
+				for k := start; k < stop; k++ {
+					sl := &bw.slots[k-start]
+					m := win[k].m
+					if m.HasSpilledResponse() {
+						cp := m.ShallowCopy()
+						if herr := cp.HydrateResponse(); herr != nil {
+							sl.hydrateErr = herr
+							continue
+						}
+						m = cp
+					}
+					sl.hydrateErr = nil
+					sl.bodySkipped = indexMockOriginSplitWithMemo(sl.reqKS, sl.respKS, m, bw.memo)
+				}
+			}(w, lo, hi)
 		}
 		wg.Wait()
-		for j, it := range chunk {
-			if results[j].hydrateErr != nil {
-				b.failed = true
-				b.releaseBuildTablesLocked()
-				return
+
+		for w := 0; w < activeWorkers; w++ {
+			lo := w * perWorker
+			hi := lo + perWorker
+			if hi > len(win) {
+				hi = len(win)
 			}
-			b.mergeScratchLocked(it.m, it.name, it.reqOrd, it.respOrd, results[j].bodySkipped, results[j].reqKS, results[j].respKS)
-			if b.exceedsBuildBudgetLocked() {
-				b.tripBudgetExceededLocked()
-				return
-			}
-			if results[j].reqKS.Len()+results[j].reqKS.PhraseLen() > maxScratchKnownSetLen {
-				results[j].reqKS = dynamicval.NewKnownSet()
-			} else {
-				results[j].reqKS.Reset()
-			}
-			if results[j].respKS.Len()+results[j].respKS.PhraseLen() > maxScratchKnownSetLen {
-				results[j].respKS = dynamicval.NewKnownSet()
-			} else {
-				results[j].respKS.Reset()
+			bw := &b.batchWorkers[w]
+			for k := lo; k < hi; k++ {
+				sl := &bw.slots[k-lo]
+				it := win[k]
+				if sl.hydrateErr != nil {
+					b.failed = true
+					b.releaseBuildTablesLocked()
+					return
+				}
+				b.mergeScratchLocked(it.m, it.name, it.reqOrd, it.respOrd, sl.bodySkipped, sl.reqKS, sl.respKS)
+				if b.exceedsBuildBudgetLocked() {
+					b.tripBudgetExceededLocked()
+					return
+				}
+				if sl.reqKS.Len()+sl.reqKS.PhraseLen() > maxScratchKnownSetLen {
+					sl.reqKS = dynamicval.NewKnownSet()
+				} else {
+					sl.reqKS.Reset()
+				}
+				if sl.respKS.Len()+sl.respKS.PhraseLen() > maxScratchKnownSetLen {
+					sl.respKS = dynamicval.NewKnownSet()
+				} else {
+					sl.respKS.Reset()
+				}
 			}
 		}
 	}
@@ -1158,6 +1213,7 @@ func (b *OriginIndexBuilder) Abort() {
 	b.reqScratch = nil
 	b.respScratch = nil
 	b.headerMemo = nil
+	b.batchWorkers = nil
 	b.seenNames = nil
 	b.skippedBodies = nil
 	snap := &OriginIndexSnapshot{incomplete: true}
@@ -1183,6 +1239,7 @@ func (b *OriginIndexBuilder) Freeze() *OriginIndexSnapshot {
 	b.reqScratch = nil
 	b.respScratch = nil
 	b.headerMemo = nil
+	b.batchWorkers = nil
 	b.seenNames = nil
 	if b.failed || b.ks == nil {
 		var partial *dynamicval.KnownSet

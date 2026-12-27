@@ -4495,11 +4495,32 @@ func looksLikeJSONObjectOrArray(b []byte) bool {
 		(trimmed[0] == '[' && trimmed[len(trimmed)-1] == ']')
 }
 
-func isEnglishMonthName(s string) bool {
+func asciiLowerShort(s string, buf *[9]byte) (string, bool) {
 	if len(s) < 3 || len(s) > 9 {
+		return "", false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x80 {
+			return strings.ToLower(s), true
+		}
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		} else if c < 'a' || c > 'z' {
+			return "", false
+		}
+		buf[i] = c
+	}
+	return string(buf[:len(s)]), true
+}
+
+func isEnglishMonthName(s string) bool {
+	var buf [9]byte
+	low, ok := asciiLowerShort(s, &buf)
+	if !ok {
 		return false
 	}
-	switch strings.ToLower(s) {
+	switch low {
 	case "jan", "feb", "mar", "apr", "may", "jun",
 		"jul", "aug", "sep", "oct", "nov", "dec",
 		"january", "february", "march", "april", "june", "july",
@@ -4510,10 +4531,12 @@ func isEnglishMonthName(s string) bool {
 }
 
 func isEnglishWeekdayName(s string) bool {
-	if len(s) < 3 || len(s) > 9 {
+	var buf [9]byte
+	low, ok := asciiLowerShort(s, &buf)
+	if !ok {
 		return false
 	}
-	switch strings.ToLower(s) {
+	switch low {
 	case "sun", "mon", "tue", "wed", "thu", "fri", "sat",
 		"sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday":
 		return true
@@ -4530,6 +4553,16 @@ func isBareCalendarYear(s string) bool {
 }
 
 func isTimestampOrDateToken(tok string) bool {
+	hasDigit := false
+	for i := 0; i < len(tok); i++ {
+		if tok[i] >= '0' && tok[i] <= '9' {
+			hasDigit = true
+			break
+		}
+	}
+	if !hasDigit {
+		return isEnglishMonthName(tok) || isEnglishWeekdayName(tok)
+	}
 	if isKnownSetSkippedDate(tok) {
 		return true
 	}
@@ -4542,7 +4575,7 @@ func isTimestampOrDateToken(tok string) bool {
 	if _, _, _, _, ok := parseYearISOWeek(tok); ok {
 		return true
 	}
-	if isEnglishMonthName(tok) || isEnglishWeekdayName(tok) || isBareCalendarYear(tok) {
+	if isBareCalendarYear(tok) {
 		return true
 	}
 	_, fmtKind := parseTimestamp(tok, time.UTC)

@@ -193,6 +193,7 @@ func (a *Agent) StoreMocksCommit(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := svc.CommitStoreMocks(r.Context(), stagingID); err != nil {
+		releaseStoreMocksZstdDecoders()
 		switch {
 		case errors.Is(err, agent.ErrStoreMocksStageNotFound):
 			respondAgent(w, r, http.StatusNotFound, err)
@@ -203,6 +204,7 @@ func (a *Agent) StoreMocksCommit(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	releaseStoreMocksZstdDecoders()
 
 	if s, ok := a.svc.(interface{ ServesExactConcurrent() bool }); ok && provenswitch.ExactMatching() && s.ServesExactConcurrent() {
 		w.Header().Set(models.ExactConcurrentHeader, models.ExactConcurrentServes)
@@ -224,6 +226,7 @@ func (a *Agent) StoreMocksAbort(w http.ResponseWriter, r *http.Request) {
 	}
 
 	stagingID := r.URL.Query().Get("id")
+	releaseStoreMocksZstdDecoders()
 	if err := svc.AbortStoreMocks(r.Context(), stagingID); err != nil {
 		respondAgent(w, r, http.StatusInternalServerError, err)
 		return

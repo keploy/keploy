@@ -1,9 +1,11 @@
 package http
 
 import (
+	"context"
 	"strings"
 	"testing"
 
+	"github.com/klauspost/compress/zstd"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
 )
@@ -155,5 +157,76 @@ func TestEstimateMockBytes_MeasuresMongoAndHTTP2Payloads(t *testing.T) {
 	b := nextStoreMocksBatch(many)
 	if len(b) != 1 {
 		t.Fatalf("nextStoreMocksBatch(3 x 16MiB Mongo) packed %d mocks into one batch, want 1", len(b))
+	}
+}
+
+func TestPrepareStoreMocksBatch_PrefetchCutoff2MiB(t *testing.T) {
+	ctx := context.Background()
+	var zw *zstd.Encoder
+	release := func() {
+		if zw != nil {
+			_ = zw.Close()
+			zw.Reset(nil)
+			zw = nil
+		}
+	}
+	defer release()
+
+	makeMock := func(name string, bodyBytes int) *models.Mock {
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Name:    name,
+			Kind:    models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq:  &models.HTTPReq{Method: "GET", URL: "http://svc/x"},
+				HTTPResp: &models.HTTPResp{StatusCode: 200, Body: strings.Repeat("a", bodyBytes)},
+			},
+		}
+	}
+
+	// <= 2 MiB: eligible for 1-batch-ahead prefetch and zstd encoder reuse.
+	small := prepareStoreMocksBatch(ctx, 0, []*models.Mock{makeMock("small-1m", 1<<20)}, true, models.MockStreamEncodingZstd, &zw, release)
+	if small.err != nil {
+		t.Fatalf("small batch err: %v", small.err)
+	}
+	if small.noPrefetch || small.largeBatch {
+		t.Fatalf("1 MiB batch got noPrefetch=%v largeBatch=%v, want false, false", small.noPrefetch, small.largeBatch)
+	}
+	if zw == nil {
+		t.Fatalf("expected reusable zstd encoder for 1 MiB batch")
+	}
+
+	// > 2 MiB and <= 8 MiB: disables prefetch (noPrefetch=true) while still
+	// under the 8 MiB largeBatch zstd-drop cutoff.
+	med := prepareStoreMocksBatch(ctx, 1, []*models.Mock{makeMock("med-3m", (3<<20)+1024)}, true, models.MockStreamEncodingZstd, &zw, release)
+	if med.err != nil {
+		t.Fatalf("3 MiB batch err: %v", med.err)
+	}
+	if !med.noPrefetch || med.largeBatch {
+		t.Fatalf("3 MiB batch got noPrefetch=%v largeBatch=%v, want true, false", med.noPrefetch, med.largeBatch)
+	}
+
+	// Low-estimate batch whose encoded gob size exceeds 2 MiB must still flip
+	// noPrefetch=true via rawBytes check.
+	hdrMock := makeMock("hdr-3m", 16)
+	hdrMock.Spec.HTTPResp.Header = map[string]string{"X-Big": strings.Repeat("h", (3<<20)+1024)}
+	hdr := prepareStoreMocksBatch(ctx, 2, []*models.Mock{hdrMock}, true, models.MockStreamEncodingZstd, &zw, release)
+	if hdr.err != nil {
+		t.Fatalf("3 MiB header batch err: %v", hdr.err)
+	}
+	if !hdr.noPrefetch || hdr.largeBatch {
+		t.Fatalf("3 MiB header batch got noPrefetch=%v largeBatch=%v, want true, false", hdr.noPrefetch, hdr.largeBatch)
+	}
+
+	// > 8 MiB: sets both noPrefetch=true and largeBatch=true, dropping zw.
+	big := prepareStoreMocksBatch(ctx, 3, []*models.Mock{makeMock("big-9m", (9<<20)+1024)}, true, models.MockStreamEncodingZstd, &zw, release)
+	if big.err != nil {
+		t.Fatalf("9 MiB batch err: %v", big.err)
+	}
+	if !big.noPrefetch || !big.largeBatch {
+		t.Fatalf("9 MiB batch got noPrefetch=%v largeBatch=%v, want true, true", big.noPrefetch, big.largeBatch)
+	}
+	if zw != nil {
+		t.Fatalf("expected reusable zstd encoder to be released on > 8 MiB batch")
 	}
 }
