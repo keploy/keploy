@@ -280,7 +280,7 @@ func TestExactPoolWindow_WayB_ThirdState_OpenTestPartlyHidden_AllQ1Kinds(t *test
 		name string
 		kind models.Kind
 	}{
-		{"Redis", models.Redis},
+		{"Redis", models.REDIS},
 		{"Memcached", models.Kind("Memcached")},
 		{"Couchbase", models.Kind("Couchbase")},
 		{"Aerospike", models.Kind("Aerospike")},
@@ -535,7 +535,7 @@ func TestExactPoolWindow_WayB_HasGiantCohort_ThroughScopedMockDb(t *testing.T) {
 			Kind:    models.HTTP2,
 			Spec: models.MockSpec{
 				Metadata:         map[string]string{"scoped_q2_key": eqKey},
-				HTTP2Req:         &models.HTTP2Req{Method: "GET", Path: "/v1/scoped-q2", Authority: "svc.internal"},
+				HTTP2Req:         &models.HTTP2Req{Method: models.Method("GET"), URL: "/v1/scoped-q2", Authority: "svc.internal", Scheme: "https"},
 				HTTP2Resp:        &models.HTTP2Resp{StatusCode: 200, Body: "ok"},
 				ReqTimestampMock: ts,
 				ResTimestampMock: ts.Add(time.Millisecond),
