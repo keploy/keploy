@@ -603,31 +603,36 @@ func orderOutsideGenericCandidates(sorted []*models.Mock, refused map[any]struct
 // reusing a spent recording for a noisy/masked write: unused recordings first
 // in ascending order; once all literal-identical recordings are used, repeats
 // only for exact literal unchanged non-noisy writes.
-func (c *genericOutsideCache) getBucketCursor(key *models.Mock) int {
-	if c == nil || key == nil {
+func (c *genericOutsideCache) getBucketCursor(snap *genericOutsideSnapshot, key *models.Mock) int {
+	if c == nil || snap == nil || key == nil {
 		return 0
 	}
 	c.mu.Lock()
-	n := c.bucketCursor[key]
+	var n int
+	if c.snap == snap {
+		n = c.bucketCursor[key]
+	}
 	c.mu.Unlock()
 	return n
 }
 
-func (c *genericOutsideCache) advanceBucketCursor(key *models.Mock, idx int) {
-	if c == nil || key == nil || idx <= 0 {
+func (c *genericOutsideCache) advanceBucketCursor(snap *genericOutsideSnapshot, key *models.Mock, idx int) {
+	if c == nil || snap == nil || key == nil || idx <= 0 {
 		return
 	}
 	c.mu.Lock()
-	if c.bucketCursor == nil {
-		c.bucketCursor = make(map[*models.Mock]int, 8)
-	}
-	if idx > c.bucketCursor[key] {
-		c.bucketCursor[key] = idx
+	if c.snap == snap {
+		if c.bucketCursor == nil {
+			c.bucketCursor = make(map[*models.Mock]int, 8)
+		}
+		if idx > c.bucketCursor[key] {
+			c.bucketCursor[key] = idx
+		}
 	}
 	c.mu.Unlock()
 }
 
-func pickOutsideGenericLiteralExact(bucket []*models.Mock, req *sentRequest, refused map[any]struct{}, cache *genericOutsideCache, promotedMode int) *models.Mock {
+func pickOutsideGenericLiteralExact(snap *genericOutsideSnapshot, bucket []*models.Mock, req *sentRequest, refused map[any]struct{}, cache *genericOutsideCache, promotedMode int) *models.Mock {
 	if len(bucket) == 0 {
 		return nil
 	}
@@ -635,7 +640,7 @@ func pickOutsideGenericLiteralExact(bucket []*models.Mock, req *sentRequest, ref
 	// advancing the per-bucket monotonic cursor past leading deleted/used
 	// recordings before running byte comparisons.
 	cursorKey := bucket[0]
-	start := cache.getBucketCursor(cursorKey)
+	start := cache.getBucketCursor(snap, cursorKey)
 	if start > len(bucket) {
 		start = len(bucket)
 	}
@@ -661,13 +666,13 @@ func pickOutsideGenericLiteralExact(bucket []*models.Mock, req *sentRequest, ref
 		}
 		if req.isRecorded(m.Spec.GenericRequests, nil, true) {
 			if newStart > start {
-				cache.advanceBucketCursor(cursorKey, newStart)
+				cache.advanceBucketCursor(snap, cursorKey, newStart)
 			}
 			return m
 		}
 	}
 	if newStart > start {
-		cache.advanceBucketCursor(cursorKey, newStart)
+		cache.advanceBucketCursor(snap, cursorKey, newStart)
 	}
 	// Pass 2: all matching recordings are used; scan backward from the end to
 	// return the latest used literal match (O(1) when all entries are identical).
@@ -699,7 +704,7 @@ func pickOutsideGenericLiteralExact(bucket []*models.Mock, req *sentRequest, ref
 // released mock.Noise skipped pieces) from a bucket sorted ascending by
 // (ReqTimestampMock, SortOrder, Name): unused recordings first in ascending
 // order; once all matching recordings are used, the newest recording repeats.
-func pickOutsideGenericExact(bucket []*models.Mock, req *sentRequest, refused map[any]struct{}, cache *genericOutsideCache, promotedMode int) *models.Mock {
+func pickOutsideGenericExact(snap *genericOutsideSnapshot, bucket []*models.Mock, req *sentRequest, refused map[any]struct{}, cache *genericOutsideCache, promotedMode int) *models.Mock {
 	if len(bucket) == 0 {
 		return nil
 	}
@@ -711,7 +716,7 @@ func pickOutsideGenericExact(bucket []*models.Mock, req *sentRequest, refused ma
 		return req.isRecorded(m.Spec.GenericRequests, nil, true)
 	}
 	cursorKey := bucket[0]
-	start := cache.getBucketCursor(cursorKey)
+	start := cache.getBucketCursor(snap, cursorKey)
 	if start > len(bucket) {
 		start = len(bucket)
 	}
@@ -737,13 +742,13 @@ func pickOutsideGenericExact(bucket []*models.Mock, req *sentRequest, refused ma
 		}
 		if matchExact(m) {
 			if newStart > start {
-				cache.advanceBucketCursor(cursorKey, newStart)
+				cache.advanceBucketCursor(snap, cursorKey, newStart)
 			}
 			return m
 		}
 	}
 	if newStart > start {
-		cache.advanceBucketCursor(cursorKey, newStart)
+		cache.advanceBucketCursor(snap, cursorKey, newStart)
 	}
 	for i := len(bucket) - 1; i >= 0; i-- {
 		m := bucket[i]

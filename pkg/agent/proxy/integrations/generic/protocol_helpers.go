@@ -1961,11 +1961,11 @@ func tryMatchMQTTOrSTOMPJoinedPublish(
 				if len(liveUnits) >= 2 || !targetInCands || !allLiveNoReply || hasUnusedOwnPublish("") {
 					return amqpNoReplyRefused, nil
 				}
-				// Check whether any remaining unused OWN unit on the same target
-				// really differed (so PAID -> REFUNDED is refused instead of
-				// silently ignored).
+				// Check whether any remaining unused OWN or cross-test unit on
+				// the same target really differed (so PAID -> REFUNDED is
+				// refused instead of silently ignored).
 				for ci, c := range cands {
-					if c.inBg || c.crossTest {
+					if c.inBg {
 						continue
 					}
 					for ui, ru := range c.units {
@@ -1999,14 +1999,34 @@ func tryMatchMQTTOrSTOMPJoinedPublish(
 		}
 
 		if len(chosen) == 0 {
-			hasBgNoReplyTarget := false
-			for _, c := range cands {
-				if c.inBg && c.emptyReply {
-					hasBgNoReplyTarget = true
+			allLiveTargetsHaveBgNoReply := len(liveUnits) > 0
+			for _, lu := range liveUnits {
+				_, lt, okLT := extractStrictWriteTarget(lu)
+				if !okLT || lt == "" {
+					allLiveTargetsHaveBgNoReply = false
+					break
+				}
+				found := false
+				for _, c := range cands {
+					if !c.inBg || !c.emptyReply {
+						continue
+					}
+					for _, ru := range c.units {
+						if _, rt, okRT := extractStrictWriteTarget(ru); okRT && rt == lt {
+							found = true
+							break
+						}
+					}
+					if found {
+						break
+					}
+				}
+				if !found {
+					allLiveTargetsHaveBgNoReply = false
 					break
 				}
 			}
-			if allLiveNoReply && !hasUnusedOwnPublish("") && allLiveTargetsInCands() && (allLiveUnitsMatchAnyCandUnit() || hasBgNoReplyTarget) {
+			if allLiveNoReply && !hasUnusedOwnPublish("") && allLiveTargetsInCands() && (allLiveUnitsMatchAnyCandUnit() || allLiveTargetsHaveBgNoReply) {
 				noteGenericMQTTNoReplyExhausted(logger, mockDb, protoLabel)
 				if protoKind == 1 && liveHasPingReq {
 					return amqpNoReplyExhausted, bytesPayload([]byte{0xd0, 0x00})

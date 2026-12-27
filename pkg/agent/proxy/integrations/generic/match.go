@@ -201,21 +201,21 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					// spent mocks for changed writes, never steal test-owned
 					// filtered mocks on drift or via mock.Noise, and never fall
 					// back to binary similarity.
-					exactCandidate := pickOutsideGenericLiteralExact(snap.filteredByKey[reqKey], sentReq, refused, cache, 1)
+					exactCandidate := pickOutsideGenericLiteralExact(snap, snap.filteredByKey[reqKey], sentReq, refused, cache, 1)
 					if exactCandidate == nil && len(snap.unkeyedFiltered) > 0 {
-						exactCandidate = pickOutsideGenericLiteralExact(snap.unkeyedFiltered, sentReq, refused, cache, 1)
+						exactCandidate = pickOutsideGenericLiteralExact(snap, snap.unkeyedFiltered, sentReq, refused, cache, 1)
 					}
 					if exactCandidate == nil {
-						exactCandidate = pickOutsideGenericLiteralExact(snap.unfilteredByKey[reqKey], sentReq, refused, cache, 0)
+						exactCandidate = pickOutsideGenericLiteralExact(snap, snap.unfilteredByKey[reqKey], sentReq, refused, cache, 0)
 					}
 					if exactCandidate == nil && len(snap.filteredByKey[reqKey]) > 0 {
-						exactCandidate = pickOutsideGenericLiteralExact(snap.filteredByKey[reqKey], sentReq, refused, cache, 2)
+						exactCandidate = pickOutsideGenericLiteralExact(snap, snap.filteredByKey[reqKey], sentReq, refused, cache, 2)
 					}
 					if exactCandidate == nil && len(snap.unkeyedUnfiltered) > 0 {
-						exactCandidate = pickOutsideGenericLiteralExact(snap.unkeyedUnfiltered, sentReq, refused, cache, 0)
+						exactCandidate = pickOutsideGenericLiteralExact(snap, snap.unkeyedUnfiltered, sentReq, refused, cache, 0)
 					}
 					if exactCandidate == nil && len(snap.unkeyedFiltered) > 0 {
-						exactCandidate = pickOutsideGenericLiteralExact(snap.unkeyedFiltered, sentReq, refused, cache, 2)
+						exactCandidate = pickOutsideGenericLiteralExact(snap, snap.unkeyedFiltered, sentReq, refused, cache, 2)
 					}
 					if exactCandidate != nil && outsideClockDate && deferLiteralExactForClockShift(exactCandidate, reqBuff, nowClock) {
 						exactCandidate = nil
@@ -337,9 +337,9 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					}
 				}
 				if matched == nil {
-					matched = pickOutsideGenericExact(snap.filteredByKey[reqKey], sentReq, refused, cache, 1)
+					matched = pickOutsideGenericExact(snap, snap.filteredByKey[reqKey], sentReq, refused, cache, 1)
 					if matched == nil && len(snap.unkeyedFiltered) > 0 {
-						matched = pickOutsideGenericExact(snap.unkeyedFiltered, sentReq, refused, cache, 1)
+						matched = pickOutsideGenericExact(snap, snap.unkeyedFiltered, sentReq, refused, cache, 1)
 					}
 				}
 				if matched != nil {
@@ -391,15 +391,15 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					}
 				}
 				if matched == nil {
-					matched = pickOutsideGenericExact(snap.unfilteredByKey[reqKey], sentReq, refused, cache, 0)
+					matched = pickOutsideGenericExact(snap, snap.unfilteredByKey[reqKey], sentReq, refused, cache, 0)
 					if matched == nil && len(snap.filteredByKey[reqKey]) > 0 {
-						matched = pickOutsideGenericExact(snap.filteredByKey[reqKey], sentReq, refused, cache, 2)
+						matched = pickOutsideGenericExact(snap, snap.filteredByKey[reqKey], sentReq, refused, cache, 2)
 					}
 					if matched == nil && len(snap.unkeyedUnfiltered) > 0 {
-						matched = pickOutsideGenericExact(snap.unkeyedUnfiltered, sentReq, refused, cache, 0)
+						matched = pickOutsideGenericExact(snap, snap.unkeyedUnfiltered, sentReq, refused, cache, 0)
 					}
 					if matched == nil && len(snap.unkeyedFiltered) > 0 {
-						matched = pickOutsideGenericExact(snap.unkeyedFiltered, sentReq, refused, cache, 2)
+						matched = pickOutsideGenericExact(snap, snap.unkeyedFiltered, sentReq, refused, cache, 2)
 					}
 				}
 				if !outsideClockDate && (matched == nil || cache.isUsed(matched.Name) || integrations.IsRecordingUsed(mockDb, matched)) {

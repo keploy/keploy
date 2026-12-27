@@ -924,6 +924,7 @@ func matchOutsideChangedWrite(
 	var shapeCands []*models.Mock
 	var preferredUnused []*models.Mock
 	var diffs []integrations.OutsideWriteDiff
+	var diffPool []scoredCand
 
 	if liveShapeKey != "" && len(allShape) > 0 {
 		// Pass all recordings of the shape (used and unused) in recorded order
@@ -940,8 +941,10 @@ func matchOutsideChangedWrite(
 			for i, f := range best {
 				preferredUnused[i] = f.m
 			}
+			diffPool = best
 			diffs = pickBestDiffs(best)
 		} else if len(fits) > 0 {
+			diffPool = fits
 			diffs = pickBestDiffs(fits)
 		} else {
 			diffs = []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictDifferent}}
@@ -963,59 +966,71 @@ func matchOutsideChangedWrite(
 			for i, f := range best {
 				preferredUnused[i] = f.m
 			}
+			diffPool = best
 			diffs = pickBestDiffs(best)
 		} else {
+			diffPool = fits
 			diffs = pickBestDiffs(fits)
 		}
 	}
 
-	// Between tests:
-	// - While an unused fitting recording exists in ANY pause, report non-fitting
-	//   recordings as unavailable so a non-fitting sibling (e.g. worker-B or
-	//   REFUNDED) is never served instead of waiting for or refusing around the
-	//   fitting recording, and without re-parsing all non-fits on every call.
-	// - When no unused fit exists, block unused non-fits that fail the released
-	//   similarity bar or violate a genuine WHO field.
+	hasCleanFit := false
+	for _, f := range diffPool {
+		if f.byNoise || f.res.unclearCount == 0 {
+			hasCleanFit = true
+			break
+		}
+	}
+
+	// Between tests: only when NO recording of this shape fits (len(fits) == 0)
+	// do we block unused non-fitting recordings that fail the released
+	// similarity bar or violate a genuine WHO field. Whenever at least one
+	// fitting recording exists (used or unused), the shared pause guard already
+	// refuses to Serve any non-fitting recording and returns FallbackReleased
+	// whenever a present-pause sibling remains unused.
 	reqIsUsed := isUsed
-	if !inOpenTest && len(shapeCands) > 0 {
-		if hasUnusedFit {
+	if !inOpenTest && len(shapeCands) > 0 && len(fits) == 0 {
+		var nonFitBlocked map[*models.Mock]bool
+		for _, m := range shapeCands {
+			if isUsed(m) {
+				continue
+			}
+			blocked := !genericReleasedWouldAnswer(m, reqBuff)
+			if !blocked {
+				if recRaw, okR := mockRecordedRawBounded(m); okR && outsideRuleAViolatesChangedWHOGuard(recRaw, liveRaw, baseOpts) {
+					blocked = true
+				}
+			}
+			if blocked {
+				if nonFitBlocked == nil {
+					nonFitBlocked = make(map[*models.Mock]bool, 4)
+				}
+				nonFitBlocked[m] = true
+			}
+		}
+		if len(nonFitBlocked) > 0 {
 			reqIsUsed = func(m *models.Mock) bool {
-				return isUsed(m) || !fitSet[m]
-			}
-		} else {
-			var nonFitBlocked map[*models.Mock]bool
-			for _, m := range shapeCands {
-				if fitSet[m] || isUsed(m) {
-					continue
-				}
-				blocked := !genericReleasedWouldAnswer(m, reqBuff)
-				if !blocked {
-					if recRaw, okR := mockRecordedRawBounded(m); okR && outsideRuleAViolatesChangedWHOGuard(recRaw, liveRaw, baseOpts) {
-						blocked = true
-					}
-				}
-				if blocked {
-					if nonFitBlocked == nil {
-						nonFitBlocked = make(map[*models.Mock]bool, 4)
-					}
-					nonFitBlocked[m] = true
-				}
-			}
-			if len(nonFitBlocked) > 0 {
-				reqIsUsed = func(m *models.Mock) bool {
-					return isUsed(m) || nonFitBlocked[m]
-				}
+				return isUsed(m) || nonFitBlocked[m]
 			}
 		}
 	}
 
 	shapeKey := liveShapeKey
 	req := integrations.OutsideChangedCallRequest[*models.Mock]{
-		ShapeKey:    shapeKey,
-		Diffs:       diffs,
-		MockOf:      func(m *models.Mock) *models.Mock { return m },
-		IsUsed:      reqIsUsed,
-		Fits:        func(m *models.Mock) bool { return fitSet[m] },
+		ShapeKey: shapeKey,
+		Diffs:    diffs,
+		MockOf:   func(m *models.Mock) *models.Mock { return m },
+		IsUsed:   reqIsUsed,
+		Fits: func(m *models.Mock) bool {
+			if !fitSet[m] {
+				return false
+			}
+			if inOpenTest && hasCleanFit {
+				sc := scoredByMock[m]
+				return sc.byNoise || sc.res.unclearCount == 0
+			}
+			return true
+		},
 		AnswerBytes: genericCanonicalAnswerBytesForPause,
 	}
 	var dec integrations.OutsidePauseDecision[*models.Mock]
@@ -1092,26 +1107,58 @@ func matchOutsideChangedWrite(
 		}
 		return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 	case integrations.OutsidePauseFallbackReleased:
-		// Single recorded answer for this shape: follow v3.13.23 behavior
-		// (serve unused fitting recording regardless of pause; repeat when
-		// released similarity matches; otherwise let the second look decide).
-		for _, m := range preferredUnused {
-			if !isUsed(m) && fitSet[m] {
-				sc := scoredByMock[m]
-				return m, false, false, !dec.AnswersHasData || exactRepeatSwitchAllowed(sc), bindingsByMock[m], scopeKey, hasScope
-			}
-		}
-		for _, m := range shapeCands {
-			if !isUsed(m) && fitSet[m] {
-				sc := scoredByMock[m]
-				return m, false, false, !dec.AnswersHasData || exactRepeatSwitchAllowed(sc), bindingsByMock[m], scopeKey, hasScope
-			}
-		}
+		// When fitting recordings exist (used or unused), released selection
+		// looks ONLY at those fitting recordings so another worker's recording
+		// is never offered, claimed, or ticked off:
+		//   - Serve & consume an unused fit in the present pause (or when no
+		//     schedule exists).
+		//   - Otherwise answer with a fitting recording that passes released
+		//     similarity WITHOUT consuming it (exhausted=true), preferring
+		//     present-pause fits first, then unused fits in other pauses so
+		//     later pauses retain their own recordings, then the latest fit.
+		//   - If fitting recordings exist but none passes released similarity,
+		//     refuse instead of falling through to another worker's recording.
+		// Only when len(fits) == 0 does released selection run over the whole
+		// list via Rule A as today.
 		if len(fits) > 0 {
-			m := fits[len(fits)-1].m
-			if genericReleasedWouldAnswer(m, reqBuff) {
-				return m, true, false, false, nil, scopeKey, hasScope
+			curPause, sched, hasSched := integrations.CurrentPauseIndex(root)
+			inCurPause := func(m *models.Mock) bool {
+				if !hasSched || sched == nil || dec.CurrentPause < 0 {
+					return true
+				}
+				pIdx, okP := integrations.RecordingPauseIndex(sched, m)
+				return okP && pIdx == curPause
 			}
+			for _, m := range preferredUnused {
+				if !isUsed(m) && fitSet[m] && inCurPause(m) {
+					sc := scoredByMock[m]
+					return m, false, false, !dec.AnswersHasData || exactRepeatSwitchAllowed(sc), bindingsByMock[m], scopeKey, hasScope
+				}
+			}
+			for _, m := range shapeCands {
+				if !isUsed(m) && fitSet[m] && inCurPause(m) {
+					sc := scoredByMock[m]
+					return m, false, false, !dec.AnswersHasData || exactRepeatSwitchAllowed(sc), bindingsByMock[m], scopeKey, hasScope
+				}
+			}
+			for i := len(fits) - 1; i >= 0; i-- {
+				m := fits[i].m
+				if inCurPause(m) && genericReleasedWouldAnswer(m, reqBuff) {
+					return m, true, false, false, nil, scopeKey, hasScope
+				}
+			}
+			for _, m := range preferredUnused {
+				if fitSet[m] && genericReleasedWouldAnswer(m, reqBuff) {
+					return m, true, false, false, nil, scopeKey, hasScope
+				}
+			}
+			for i := len(fits) - 1; i >= 0; i-- {
+				m := fits[i].m
+				if genericReleasedWouldAnswer(m, reqBuff) {
+					return m, true, false, false, nil, scopeKey, hasScope
+				}
+			}
+			return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 		}
 		return nil, false, false, false, nil, genericDynamicScopeKey{}, false
 	default:

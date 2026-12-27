@@ -352,8 +352,10 @@ func TestGeneric_CC2Cures_OpenTestNoReplyJoinedWorkerAndEqualRepeat(t *testing.T
 	t.Run("between_tests_sql_server_plain_param_workerB_not_served_to_workerA", func(t *testing.T) {
 		// SQL Server outbox insert with OUTPUT INSERTED.Id and plain SQL parameter
 		// @p1 = worker name (not JSON). Pause 1 has worker-B unused; Pause 2 has
-		// worker-A unused. Live in Pause 1 sends worker-A -> MUST refuse (never
-		// serve worker-B's Id and never steal Pause 2's worker-A).
+		// worker-A unused. Live in Pause 1 sends worker-A -> FallbackReleased
+		// answers with worker-A's own Id (0x0a) WITHOUT consuming Pause 2's
+		// recording and NEVER serving worker-B's Id (0x0b). Pause 1 worker-B
+		// still gets 0x0b, and Pause 2 worker-A still gets 0x0a.
 		sqlOutbox := "INSERT INTO Outbox (WorkerName, EventId) OUTPUT INSERTED.Id VALUES (@p1, @p2)"
 		p1WorkerB := mkFinalReviewBinMock("tds-outbox-p1-wB",
 			mkTDSExecSQLTwoNVarParams(sqlOutbox, "worker-B", "11111111-1111-4111-8111-111111111101"),
@@ -377,11 +379,27 @@ func TestGeneric_CC2Cures_OpenTestNoReplyJoinedWorkerAndEqualRepeat(t *testing.T
 		mm.ServeExactPool("after-test-1", names)
 
 		liveWorkerA1 := mkTDSExecSQLTwoNVarParams(sqlOutbox, "worker-A", "99999999-9999-4999-8999-999999999901")
-		if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{liveWorkerA1}, mm); err == nil && ok {
-			t.Fatalf("Pause 1 worker-A MUST NOT receive worker-B's Id (or steal Pause 2): got resp=%x", decodeGenericRespData(t, resp))
+		okA1, respA1, errA1 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{liveWorkerA1}, mm)
+		if errA1 != nil || !okA1 {
+			t.Fatalf("Pause 1 worker-A MUST be answered with worker-A's own Id via FallbackReleased (never refused): ok=%v err=%v", okA1, errA1)
+		}
+		rawA1 := []byte(decodeGenericRespData(t, respA1))
+		if len(rawA1) < 4 || rawA1[len(rawA1)-4] != 0x0a {
+			t.Fatalf("Pause 1 worker-A MUST get worker-A's Id (0x0a), NEVER worker-B's (0x0b): got resp=%x", rawA1)
 		}
 
-		// Advance to Pause 2 (after test-2): now worker-A MUST receive worker-A's Id (0x0a).
+		// Pause 1 worker-B MUST still receive worker-B's Id (0x0b).
+		liveWorkerB1 := mkTDSExecSQLTwoNVarParams(sqlOutbox, "worker-B", "99999999-9999-4999-8999-999999999903")
+		okB1, respB1, errB1 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{liveWorkerB1}, mm)
+		if errB1 != nil || !okB1 {
+			t.Fatalf("Pause 1 worker-B MUST still receive its own Id: ok=%v err=%v", okB1, errB1)
+		}
+		rawB1 := []byte(decodeGenericRespData(t, respB1))
+		if len(rawB1) < 4 || rawB1[len(rawB1)-4] != 0x0b {
+			t.Fatalf("Pause 1 worker-B got wrong Id payload: %x", rawB1)
+		}
+
+		// Advance to Pause 2 (after test-2): Pause 2 kept p2WorkerA unused, so worker-A gets 0x0a.
 		mm.ServeExactTest("test-2", []*models.Mock{t2Own})
 		mm.ServeExactPool("after-test-2", names)
 		liveWorkerA2 := mkTDSExecSQLTwoNVarParams(sqlOutbox, "worker-A", "99999999-9999-4999-8999-999999999902")
@@ -392,6 +410,206 @@ func TestGeneric_CC2Cures_OpenTestNoReplyJoinedWorkerAndEqualRepeat(t *testing.T
 		raw := []byte(decodeGenericRespData(t, resp))
 		if len(raw) == 0 || raw[len(raw)-4] != 0x0a {
 			t.Fatalf("Pause 2 worker-A got wrong Id payload: %x", raw)
+		}
+	})
+
+	t.Run("between_tests_orders_billing_two_pauses_AAB_keeps_pause2", func(t *testing.T) {
+		// Pause 1: orders-1 (0x11), billing-1 (0x21).
+		// Pause 2: orders-2 (0x12), billing-2 (0x22).
+		// Replay in Pause 1 sends orders, orders, billing:
+		//   - Call 1 (orders): 0x11
+		//   - Call 2 (orders): answered with an orders Id (0x11), NEVER billing-1 (0x21),
+		//     and Pause 2 keeps orders-2 (0x12) unused!
+		//   - Call 3 (billing): 0x21
+		// Replay in Pause 2 sends orders, billing -> 0x12, 0x22.
+		sqlOutbox := "INSERT INTO Outbox (ServiceName, EventId) OUTPUT INSERTED.Id VALUES (@p1, @p2)"
+		p1Orders := mkFinalReviewBinMock("ob-p1-orders",
+			mkTDSExecSQLTwoNVarParams(sqlOutbox, "orders", "11111111-1111-4111-8111-111111111101"),
+			mkTDSRowIntResp(51, 0x11), baseTS.Add(15*time.Second), models.LifetimeSession)
+		p1Billing := mkFinalReviewBinMock("ob-p1-billing",
+			mkTDSExecSQLTwoNVarParams(sqlOutbox, "billing", "11111111-1111-4111-8111-111111111102"),
+			mkTDSRowIntResp(52, 0x21), baseTS.Add(16*time.Second), models.LifetimeSession)
+		p2Orders := mkFinalReviewBinMock("ob-p2-orders",
+			mkTDSExecSQLTwoNVarParams(sqlOutbox, "orders", "11111111-1111-4111-8111-111111111103"),
+			mkTDSRowIntResp(53, 0x12), baseTS.Add(35*time.Second), models.LifetimeSession)
+		p2Billing := mkFinalReviewBinMock("ob-p2-billing",
+			mkTDSExecSQLTwoNVarParams(sqlOutbox, "billing", "11111111-1111-4111-8111-111111111104"),
+			mkTDSRowIntResp(54, 0x22), baseTS.Add(36*time.Second), models.LifetimeSession)
+		t1Own := mkFinalReviewBinMock("ob-t1", []byte("T1-OB"), []byte("OK"), baseTS.Add(5*time.Second), models.LifetimePerTest)
+		t2Own := mkFinalReviewBinMock("ob-t2", []byte("T2-OB"), []byte("OK"), baseTS.Add(25*time.Second), models.LifetimePerTest)
+
+		pool := []*models.Mock{p1Orders, p1Billing, p2Orders, p2Billing}
+		names := []string{p1Orders.Name, p1Billing.Name, p2Orders.Name, p2Billing.Name}
+
+		mm := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		seedGenericPauseSchedule(mm, baseTS, []time.Duration{5 * time.Second, 25 * time.Second}, 5*time.Second)
+		mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, pool, models.BaseTime, baseTS.Add(time.Hour))
+		mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+		mm.ServeExactPool("after-test-1", names)
+
+		expectByte := func(label string, req []byte, want byte) {
+			t.Helper()
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{req}, mm)
+			if err != nil || !ok {
+				t.Fatalf("%s: want Id 0x%02x, got ok=%v err=%v", label, want, ok, err)
+			}
+			raw := []byte(decodeGenericRespData(t, resp))
+			if len(raw) < 4 || raw[len(raw)-4] != want {
+				t.Fatalf("%s: want Id 0x%02x, got resp=%x", label, want, raw)
+			}
+		}
+
+		expectByte("P1 call 1 (orders)", mkTDSExecSQLTwoNVarParams(sqlOutbox, "orders", "99999999-9999-4999-8999-999999999901"), 0x11)
+		// Call 2 (extra orders in P1): MUST answer with orders Id (0x11), NEVER billing (0x21).
+		expectByte("P1 call 2 (orders extra)", mkTDSExecSQLTwoNVarParams(sqlOutbox, "orders", "99999999-9999-4999-8999-999999999902"), 0x11)
+		expectByte("P1 call 3 (billing)", mkTDSExecSQLTwoNVarParams(sqlOutbox, "billing", "99999999-9999-4999-8999-999999999903"), 0x21)
+
+		// Advance to Pause 2: orders-2 (0x12) and billing-2 (0x22) MUST both still be unused.
+		mm.ServeExactTest("test-2", []*models.Mock{t2Own})
+		mm.ServeExactPool("after-test-2", names)
+		expectByte("P2 call 4 (orders)", mkTDSExecSQLTwoNVarParams(sqlOutbox, "orders", "99999999-9999-4999-8999-999999999904"), 0x12)
+		expectByte("P2 call 5 (billing)", mkTDSExecSQLTwoNVarParams(sqlOutbox, "billing", "99999999-9999-4999-8999-999999999905"), 0x22)
+	})
+
+	t.Run("between_tests_late_startup_write_retry_answered", func(t *testing.T) {
+		// Pause 0 (app start) has worker-A (0x0a); Pause 1 (after test 1) has worker-B (0x0b).
+		// Worker-A's startup write arrives late in Pause 1:
+		//   - Call 1: refused and ticks off Pause 0's worker-A.
+		//   - Call 2 (retry): FallbackReleased MUST answer with worker-A's Id (0x0a), NEVER 0x0b.
+		//   - Call 3 (worker-B): still gets worker-B's Id (0x0b).
+		sqlOutbox := "INSERT INTO Outbox (WorkerName, EventId) OUTPUT INSERTED.Id VALUES (@p1, @p2)"
+		p0A := mkFinalReviewBinMock("late-p0-wA",
+			mkTDSExecSQLTwoNVarParams(sqlOutbox, "worker-A", "11111111-1111-4111-8111-111111111101"),
+			mkTDSRowIntResp(51, 0x0a), baseTS.Add(1*time.Second), models.LifetimeSession)
+		p1B := mkFinalReviewBinMock("late-p1-wB",
+			mkTDSExecSQLTwoNVarParams(sqlOutbox, "worker-B", "11111111-1111-4111-8111-111111111102"),
+			mkTDSRowIntResp(52, 0x0b), baseTS.Add(15*time.Second), models.LifetimeSession)
+		t1Own := mkFinalReviewBinMock("late-t1", []byte("T1-LATE"), []byte("OK"), baseTS.Add(5*time.Second), models.LifetimePerTest)
+
+		pool := []*models.Mock{p0A, p1B}
+		names := []string{p0A.Name, p1B.Name}
+
+		mm := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		seedGenericPauseSchedule(mm, baseTS, []time.Duration{5 * time.Second, 25 * time.Second}, 5*time.Second)
+		mm.SetMocksWithWindow([]*models.Mock{t1Own}, pool, models.BaseTime, baseTS.Add(time.Hour))
+		mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+		mm.ServeExactPool("after-test-1", names)
+
+		// Call 1 (late startup A in Pause 1): refused & ticks off p0A.
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{
+			mkTDSExecSQLTwoNVarParams(sqlOutbox, "worker-A", "99999999-9999-4999-8999-999999999901"),
+		}, mm); err == nil && ok {
+			t.Fatalf("late startup call 1 MUST refuse and tick off earlier Pause 0 recording, got resp=%x", decodeGenericRespData(t, resp))
+		}
+		// Call 2 (retry of A in Pause 1): MUST be answered with 0x0a.
+		ok2, r2, err2 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{
+			mkTDSExecSQLTwoNVarParams(sqlOutbox, "worker-A", "99999999-9999-4999-8999-999999999902"),
+		}, mm)
+		if err2 != nil || !ok2 {
+			t.Fatalf("late startup retry call 2 MUST be answered with worker-A's Id (0x0a): ok=%v err=%v", ok2, err2)
+		}
+		raw2 := []byte(decodeGenericRespData(t, r2))
+		if len(raw2) < 4 || raw2[len(raw2)-4] != 0x0a {
+			t.Fatalf("late startup retry call 2 got wrong Id: %x (want 0x0a)", raw2)
+		}
+		// Call 3 (worker-B in Pause 1): MUST still get 0x0b.
+		ok3, r3, err3 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{
+			mkTDSExecSQLTwoNVarParams(sqlOutbox, "worker-B", "99999999-9999-4999-8999-999999999903"),
+		}, mm)
+		if err3 != nil || !ok3 {
+			t.Fatalf("worker-B call 3 MUST still be answered: ok=%v err=%v", ok3, err3)
+		}
+		raw3 := []byte(decodeGenericRespData(t, r3))
+		if len(raw3) < 4 || raw3[len(raw3)-4] != 0x0b {
+			t.Fatalf("worker-B call 3 got wrong Id: %x (want 0x0b)", raw3)
+		}
+	})
+
+	t.Run("between_tests_q20_who_field_tenant_and_user_AAB", func(t *testing.T) {
+		for _, field := range []string{"tenant", "user"} {
+			t.Run(field, func(t *testing.T) {
+				mkW := func(who, ts string) []byte {
+					return []byte(fmt.Sprintf("PUBLISH who/audit {\"%s\":\"%s\",\"ts\":\"%s\"}\n", field, who, ts))
+				}
+				recAt := baseTS.Add(15 * time.Second)
+				mA := mkFinalReviewBinMock("who-"+field+"-a", mkW("acme-a", recAt.UTC().Format(time.RFC3339)), []byte("ANS-A"), recAt, models.LifetimeSession)
+				mB := mkFinalReviewBinMock("who-"+field+"-b", mkW("globex-b", recAt.Add(time.Second).UTC().Format(time.RFC3339)), []byte("ANS-B"), recAt.Add(time.Second), models.LifetimeSession)
+				t1Own := mkFinalReviewBinMock("who-"+field+"-t1", []byte("OWN-T1"), []byte("T1"), baseTS.Add(6*time.Second), models.LifetimePerTest)
+
+				mm := proxy.NewMockManager(nil, nil, logger)
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+				seedGenericPauseSchedule(mm, baseTS, []time.Duration{5 * time.Second, 25 * time.Second}, 5*time.Second)
+				mm.SetMocksWithWindow([]*models.Mock{t1Own}, []*models.Mock{mA, mB}, models.BaseTime, baseTS.Add(time.Hour))
+				mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+				mm.ServeExactPool("after-test-1", []string{mA.Name, mB.Name})
+
+				// Call 1: A -> ANS-A
+				ok1, r1, err1 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkW("acme-a", liveNow.UTC().Format(time.RFC3339))}, mm)
+				if err1 != nil || !ok1 || decodeGenericRespData(t, r1) != "ANS-A" {
+					t.Fatalf("(%s) call 1 (A): want ANS-A, got ok=%v resp=%q err=%v", field, ok1, decodeGenericRespData(t, r1), err1)
+				}
+				// Call 2: A again -> MUST repeat ANS-A (NOT refused, NEVER ANS-B).
+				ok2, r2, err2 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkW("acme-a", liveNow.Add(time.Second).UTC().Format(time.RFC3339))}, mm)
+				if err2 != nil || !ok2 || decodeGenericRespData(t, r2) != "ANS-A" {
+					t.Fatalf("(%s) call 2 (A repeat): want ANS-A, got ok=%v resp=%q err=%v", field, ok2, decodeGenericRespData(t, r2), err2)
+				}
+				// Call 3: B -> MUST get ANS-B.
+				ok3, r3, err3 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkW("globex-b", liveNow.Add(2*time.Second).UTC().Format(time.RFC3339))}, mm)
+				if err3 != nil || !ok3 || decodeGenericRespData(t, r3) != "ANS-B" {
+					t.Fatalf("(%s) call 3 (B): want ANS-B, got ok=%v resp=%q err=%v", field, ok3, decodeGenericRespData(t, r3), err3)
+				}
+			})
+		}
+	})
+
+	t.Run("open_test_mqtt_qos0_crosstest_diff_refused_despite_unrelated_bg_topic", func(t *testing.T) {
+		// strict F1: Test 2's QoS 0 publish (orders/events, PAID) was recorded
+		// inside Test 1's joined recording (crossTest), and an unrelated
+		// background telemetry publish (telemetry/hb, empty reply) exists.
+		// Test 2 sends REFUNDED on orders/events -> MUST refuse (never kept
+		// open because of the unrelated background topic).
+		t1Pub := mkMQTTQoS0PublishWire("orders/events", `{"order":1,"status":"PAID"}`)
+		t2Pub := mkMQTTQoS0PublishWire("orders/events", `{"order":2,"status":"PAID"}`)
+		joined := append(append([]byte(nil), t1Pub...), t2Pub...)
+		mT1Joined := mkFinalReviewBinMock("mqtt-t1-joined-qos0", joined, nil, baseTS.Add(10*time.Second), models.LifetimePerTest)
+		mBgTel := mkFinalReviewBinMock("mqtt-bg-telemetry",
+			mkMQTTQoS0PublishWire("telemetry/hb", `{"node":"n1","ts":"2026-12-27T10:00:01Z"}`),
+			nil, baseTS.Add(1*time.Second), models.LifetimeSession)
+		mT2Own := mkFinalReviewBinMock("mqtt-t2-own", []byte("SELECT id FROM orders WHERE id = 2\n"), []byte("T2"), baseTS.Add(20*time.Second), models.LifetimePerTest)
+
+		mm := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			for _, m := range []*models.Mock{mT1Joined, mT2Own, mBgTel} {
+				cp := m.DeepCopy()
+				if !visit(cp.Name, func() (*models.Mock, error) { return cp, nil }) {
+					break
+				}
+			}
+			return nil
+		})
+		mm.SetMocksWithWindow([]*models.Mock{mT1Joined, mT2Own}, []*models.Mock{mBgTel}, models.BaseTime, baseTS.Add(time.Hour))
+		mm.ServeExactWorker([]string{mBgTel.Name})
+		// Test 1 consumes its own unit (order 1), leaving order 2 unconsumed in mT1Joined.
+		mm.ServeExactTest("test-1", []*models.Mock{mT1Joined})
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{t1Pub}, mm); err != nil || !ok {
+			t.Fatalf("test-1 publish setup failed: ok=%v err=%v", ok, err)
+		}
+		// Test 2 sends REFUNDED instead of PAID on orders/events -> MUST refuse!
+		mm.ServeExactTest("test-2", []*models.Mock{mT2Own})
+		liveBad := mkMQTTQoS0PublishWire("orders/events", `{"order":2,"status":"REFUNDED"}`)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{liveBad}, mm); err == nil && ok {
+			t.Fatalf("test-2 changed QoS 0 publish (PAID->REFUNDED) MUST refuse despite unrelated bg telemetry topic: got ok=true resp=%q", decodeGenericRespData(t, resp))
 		}
 	})
 
@@ -664,10 +882,10 @@ func TestGeneric_Q20_AAB_GapAndAppStart_WriteAndRead(t *testing.T) {
 			if err1 != nil || !ok1 || decodeGenericRespData(t, r1) != "ANS-API" {
 				t.Fatalf("call 1 (A): want ANS-API, got ok=%v resp=%q err=%v", ok1, decodeGenericRespData(t, r1), err1)
 			}
-			// Call 2: A again -> MUST NEVER get ANS-BILLING (either ANS-API or refused, never B's!)
+			// Call 2: A again -> MUST repeat ANS-API (NOT refused, NEVER ANS-BILLING!)
 			ok2, r2, err2 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkW("api", liveNow.Add(time.Second).UTC().Format(time.RFC3339))}, mm)
-			if err2 == nil && ok2 && decodeGenericRespData(t, r2) == "ANS-BILLING" {
-				t.Fatalf("Q20 VIOLATION call 2 (A): A received B's answer ANS-BILLING!")
+			if err2 != nil || !ok2 || decodeGenericRespData(t, r2) != "ANS-API" {
+				t.Fatalf("Q20 VIOLATION call 2 (A): want ANS-API, got ok=%v resp=%q err=%v", ok2, decodeGenericRespData(t, r2), err2)
 			}
 			// Call 3: B -> MUST still receive ANS-BILLING!
 			ok3, r3, err3 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkW("billing", liveNow.Add(2*time.Second).UTC().Format(time.RFC3339))}, mm)
@@ -811,7 +1029,7 @@ func TestGeneric_Same6000_Concurrent200InTestAndOutside_FastEqualsFull(t *testin
 		uncachedDB := &noCacheOutsideMockDB{MockManager: uncachedMM}
 
 		// 20 sequential calls on fresh 6,000-mock pool: fast cursor path MUST
-		// match uncached full-scan path identically on every call.
+		// match uncached full-scan path identically on every call (answer + used marks).
 		startFast := time.Now()
 		for i := 0; i < 20; i++ {
 			okF, rF, errF := generic.FuzzyMatchForTest(ctx, logger, [][]byte{req}, fastMM)
@@ -823,8 +1041,20 @@ func TestGeneric_Same6000_Concurrent200InTestAndOutside_FastEqualsFull(t *testin
 				t.Fatalf("outside step %d divergence: fast=%q uncached=%q", i, decodeGenericRespData(t, rF), decodeGenericRespData(t, rU))
 			}
 		}
+		for i := 0; i < nMocks; i++ {
+			uF := integrations.IsOutsidePoolUsed(fastMM, names[i]) || integrations.IsRecordingUsed(fastMM, fastPool[i])
+			uU := integrations.IsOutsidePoolUsed(uncachedMM, names[i]) || integrations.IsRecordingUsed(uncachedMM, uncachedPool[i])
+			if uF != uU {
+				t.Fatalf("outside used-mark divergence on %s: fast=%v uncached=%v", names[i], uF, uU)
+			}
+			wantUsed := i < 20
+			if uF != wantUsed {
+				t.Fatalf("outside used-mark mismatch on %s: got=%v want=%v", names[i], uF, wantUsed)
+			}
+		}
 		// Mark all 6,000 mocks used (outsideold) and verify fast backward scan
-		// matches uncached full scan on the repeated last recording (OUT-5999).
+		// matches uncached full scan on the repeated last recording (OUT-5999)
+		// and identical used marks.
 		for i := 0; i < nMocks; i++ {
 			fastMM.MarkMockAsUsed(*fastPool[i])
 			uncachedMM.MarkMockAsUsed(*uncachedPool[i])
@@ -841,6 +1071,13 @@ func TestGeneric_Same6000_Concurrent200InTestAndOutside_FastEqualsFull(t *testin
 			gotU := decodeGenericRespData(t, rU)
 			if gotF != gotU || gotF != "OUT-5999" {
 				t.Fatalf("outsideold step %d divergence: fast=%q uncached=%q want OUT-5999", i, gotF, gotU)
+			}
+		}
+		for i := 0; i < nMocks; i++ {
+			uF := integrations.IsOutsidePoolUsed(fastMM, names[i]) || integrations.IsRecordingUsed(fastMM, fastPool[i])
+			uU := integrations.IsOutsidePoolUsed(uncachedMM, names[i]) || integrations.IsRecordingUsed(uncachedMM, uncachedPool[i])
+			if uF != uU || !uF {
+				t.Fatalf("outsideold used-mark divergence on %s: fast=%v uncached=%v", names[i], uF, uU)
 			}
 		}
 		t.Logf("SAME6000_OUTSIDE_AND_OUTSIDEOLD_FAST_EQUALS_FULL=%s", time.Since(startFast))
