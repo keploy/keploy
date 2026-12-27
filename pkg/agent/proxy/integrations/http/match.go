@@ -3481,6 +3481,22 @@ func (h *HTTP) matchGiantLax(
 						resSM = litSM
 					}
 					if len(resSM) > 0 {
+						// Only settle literal unmasked bodies via bodyWinKey;
+						// recordings whose EffectiveBody differs from live input
+						// (e.g. obfuscated/masked body fields) must fall through
+						// to streamExactBody(exactWinKey) so off-heap cursor peers
+						// under the masked body are never hidden behind an empty
+						// live bodyWinKey.
+						liveBody := string(input.body)
+						litBodySM := make([]*models.Mock, 0, len(resSM))
+						for _, m := range resSM {
+							if m != nil && m.Spec.HTTPReq != nil && m.Spec.HTTPReq.EffectiveBody() == liveBody {
+								litBodySM = append(litBodySM, m)
+							}
+						}
+						resSM = litBodySM
+					}
+					if len(resSM) > 0 {
 						startupCutoff := integrations.StartupCutoffOf(mockDb)
 						maxBootEpoch, maxBootKnown := integrations.MaxStartupBootEpochOf(mockDb, startupCutoff, models.HTTP, bodyWinKey)
 						if !maxBootKnown || maxBootEpoch > 0 {

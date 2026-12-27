@@ -597,6 +597,7 @@ func TestExactPoolWindow_ConcurrentEnsureEvictAndDetachRace(t *testing.T) {
 	mm.ServeExactPool(models.PoolKeyNone, pool1)
 
 	var wg sync.WaitGroup
+	started := make(chan struct{}, 6)
 	// Parallel callers exercising EnsureCohort, StreamOffHeapCohort, and EvictOverBudget
 	// while a set transition detaches pw1 and installs Set 2.
 	for g := 0; g < 6; g++ {
@@ -606,6 +607,9 @@ func TestExactPoolWindow_ConcurrentEnsureEvictAndDetachRace(t *testing.T) {
 			for i := 0; i < 40; i++ {
 				k := keys1[(id*7+i)%len(keys1)]
 				end := pw1.BeginCall()
+				if i == 0 {
+					started <- struct{}{}
+				}
 				_ = pw1.EnsureCohort(mm, models.HTTP, k)
 				_ = pw1.StreamOffHeapCohort(mm, models.HTTP, []string{k}, 8, func(_ []*models.Mock) bool { return true })
 				end()
@@ -614,8 +618,11 @@ func TestExactPoolWindow_ConcurrentEnsureEvictAndDetachRace(t *testing.T) {
 		}(g)
 	}
 
-	// Mid-flight detach and Set 2 staging.
-	time.Sleep(2 * time.Millisecond)
+	// Wait until all 6 worker goroutines are actively in-flight before detaching
+	// pw1 and staging Set 2, guaranteeing real overlap under -race.
+	for g := 0; g < 6; g++ {
+		<-started
+	}
 	set2Mock := makeTestPoolHTTPMock("set2-only", "GET", "/set2/ok", "", t0.Add(10*time.Second))
 	mm.ResetForReplaySession()
 	require.False(t, pw1.published.Load(), "ResetForReplaySession must unpublish detached ExactPoolWindow")
