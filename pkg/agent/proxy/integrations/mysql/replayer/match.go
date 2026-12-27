@@ -4214,6 +4214,10 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 						// A match on the parameters alone (the recorded
 						// statement unknown) is weaker: it does not stop the
 						// scan, see paramsOnlyMockWindow.
+						if !outside && ev.usedMask && mysqlCommandIsWrite(req, decodeCtx) &&
+							!mysqlChangedWriteAllowedBySharedGuard(mockDb, mock, true) {
+							continue
+						}
 						fallbacks.addDefinitive(mock)
 						if !gate.allows(mock) {
 							continue
@@ -4993,6 +4997,9 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 					// recordings; defer the outside decision until own matching
 					// fails to find a fit.
 					deferredOpenOutQueryCands = openOutQueryCands
+					if matchedMock != nil && matchedQueryUsedMask && !testsOwn(matchedMock) {
+						matchedMock, matchedResp = nil, nil
+					}
 				} else if pm, outcome := decideMySQLOutsidePauseMock(ctx, mockDb, gate, openOutQueryCands, liveStatement, req, -1, decodeCtx, mysqlCommandIsWrite(req, decodeCtx), true, opts.outsideSecondLookEval); outcome == mysqlOutsidePauseServed && pm != nil {
 					matchedResp, matchedMock, queryMatched = &pm.Spec.MySQLResponses[0], pm, true
 					outsideWriteClaimed = true
@@ -5006,7 +5013,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			}
 		}
 	}
-	if req.Header.Type == sCOM_QUERY && !queryMatched && !openTestOutsidePauseRefused && sameStatementOnly && matchedMock != nil && matchedQueryUsedMask {
+	if req.Header.Type == sCOM_QUERY && !queryMatched && !openTestOutsidePauseRefused && len(deferredOpenOutQueryCands) == 0 && sameStatementOnly && matchedMock != nil && matchedQueryUsedMask {
 		cands := maskedQueryPoolCands
 		if testsOwn(matchedMock) {
 			cands = maskedQueryOwnCands
@@ -5709,7 +5716,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 				}
 			}
 		}
-		if chosenMock == nil && !openTestOutsidePauseRefused && !blockNoiseForKnownExec && sameStatementOnly && len(maskedExecOwnCands) == 0 && len(maskedExecPoolCands) >= 1 {
+		if chosenMock == nil && !openTestOutsidePauseRefused && len(deferredOpenOutExecCands) == 0 && !blockNoiseForKnownExec && sameStatementOnly && len(maskedExecOwnCands) == 0 && len(maskedExecPoolCands) >= 1 {
 			actMsg, _ := req.Message.(*mysql.StmtExecutePacket)
 			chosenResp, chosenMock = pickMaskedExecCand(mockDb, maskedExecPoolCands, actMsg, liveExec, liveStatementParams)
 			matchedExecUsedMask = chosenMock != nil

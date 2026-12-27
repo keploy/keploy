@@ -204,20 +204,28 @@ func TestMySQL_FiveDoors_LaterPauseConcurrentChangedWrite_SkipNotCall(t *testing
 		}
 	})
 
-	t.Run("order_only_insert_returning_background_allowed_in_open_test", func(t *testing.T) {
-		// A zero-drift order-only JSON INSERT ... RETURNING background
-		// recording (same/earlier window, NOT a later-pause Concurrent mock)
-		// must NOT be routed into mysqlOutsideChangedAllowed when
-		// diffLeaves == 0.
-		bgReturning := mkPauseQueryMock(
-			"bg-order-returning",
-			`INSERT INTO v_more_json (meta) VALUES ('{"a":1,"b":2}') RETURNING id`,
-			0, 1, 0x0002, recBase.Add(5*time.Second), nil,
-		)
-		bgReturning.Spec.MySQLResponses[0].Header.Type = "TextResultSet"
-		bgReturning.Spec.MySQLResponses[0].Message = &mysql.TextResultSet{
-			Columns: []*mysql.ColumnDefinition41{{Name: "id"}},
+	t.Run("order_only_row_returning_write_background_allowed_in_open_test", func(t *testing.T) {
+		// A zero-drift order-only JSON row-returning write (TextResultSet
+		// response, e.g. MariaDB INSERT ... RETURNING) from outside-every-test
+		// background (NOT a later-pause Concurrent mock) must NOT be routed
+		// into mysqlOutsideChangedAllowed when diffLeaves == 0. Two background
+		// recordings satisfy outsideTotal >= 2 so evalTier(false) is reached.
+		bgTS1 := recBase.Add(2 * time.Second)
+		bgTS2 := recBase.Add(3 * time.Second)
+		mkBgReturning := func(name string, ts time.Time) *models.Mock {
+			m := mkPauseQueryMock(
+				name,
+				`INSERT INTO v_more_json (meta) VALUES ('{"a":1,"b":2}')`,
+				0, 1, 0x0002, ts, nil,
+			)
+			m.Spec.MySQLResponses[0].Header.Type = "TextResultSet"
+			m.Spec.MySQLResponses[0].Message = &mysql.TextResultSet{
+				Columns: []*mysql.ColumnDefinition41{{Name: "id"}},
+			}
+			return m
 		}
+		bg1 := mkBgReturning("bg-order-returning-1", bgTS1)
+		bg2 := mkBgReturning("bg-order-returning-2", bgTS2)
 		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
 		t.Cleanup(mm.Close)
 		mm.SetExactMatching(true)
@@ -225,14 +233,112 @@ func TestMySQL_FiveDoors_LaterPauseConcurrentChangedWrite_SkipNotCall(t *testing
 			{TestCase: "test-1", Start: t1Start, End: t1End},
 			{TestCase: "test-2", Start: t2Start, End: t2End},
 		})
-		mm.SetMocksWithWindow(nil, []*models.Mock{bgReturning}, models.BaseTime, t2End)
-		mm.ServeExactBackground(models.RecordedWithS12Routing, []string{bgReturning.Name}, nil)
+		mm.SetMocksWithWindow(nil, []*models.Mock{bg1, bg2}, t1Start, t1End)
+		mm.ServeExactBackground(models.RecordedWithS12Routing, []string{bg1.Name, bg2.Name}, nil)
 		mm.ServeExactTest("test-1", nil)
 
-		req, dc := mkPauseQueryLive(`INSERT INTO v_more_json (meta) VALUES ('{"b":2,"a":1}') RETURNING id`)
+		req, dc := mkPauseQueryLive(`INSERT INTO v_more_json (meta) VALUES ('{"b":2,"a":1}')`)
 		resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
 		if err != nil || !ok || resp == nil {
-			t.Fatalf("order-only INSERT ... RETURNING background mock (diffLeaves=0) must stay allowed, got ok=%v err=%v miss=%s", ok, err, miss)
+			t.Fatalf("order-only row-returning write background mock (diffLeaves=0) must stay allowed, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+	})
+
+	t.Run("noted_open_test_skips_later_concurrent_without_falling_back_to_earlier_pause", func(t *testing.T) {
+		const sql = "INSERT INTO v_more_noted (worker, trace) VALUES (?, ?)"
+		p1TS := t1End.Add(5 * time.Second)
+		p2TS := t2End.Add(5 * time.Second)
+		t3Start := recBase.Add(50 * time.Second)
+		t3End := recBase.Add(60 * time.Second)
+		p3TS := t3End.Add(5 * time.Second)
+		t4Start := recBase.Add(70 * time.Second)
+		t4End := recBase.Add(80 * time.Second)
+		laterStraddleReq := t4Start.Add(-5 * time.Millisecond)
+		laterStraddleRes := t4Start.Add(5 * time.Millisecond)
+
+		wins := []models.TestWindow{
+			{TestCase: "test-1", Start: t1Start, End: t1End},
+			{TestCase: "test-2", Start: t2Start, End: t2End},
+			{TestCase: "test-3", Start: t3Start, End: t3End},
+			{TestCase: "test-4", Start: t4Start, End: t4End},
+		}
+
+		for _, isText := range []bool{false, true} {
+			proto := "prepared"
+			if isText {
+				proto = "text"
+			}
+			t.Run(proto, func(t *testing.T) {
+				var p1, p2, p3Later *models.Mock
+				if isText {
+					p1 = mkPauseQueryMock("noted-p1", "INSERT INTO v_more_noted (worker, trace) VALUES ('mailer', 'nz-aaaaaaaaaaaa')", 101, 1, 0x0002, p1TS, nil)
+					p2 = mkPauseQueryMock("noted-p2", "INSERT INTO v_more_noted (worker, trace) VALUES ('mailer', 'nz-bbbbbbbbbbbb')", 202, 1, 0x0002, p2TS, nil)
+					p3Later = mkPauseQueryMock("noted-p3-later", "INSERT INTO v_more_noted (worker, trace) VALUES ('mailer', 'nz-cccccccccccc')", 303, 1, 0x0002, p3TS, nil)
+					for _, m := range []*models.Mock{p1, p2, p3Later} {
+						m.Spec.Metadata["type"] = "mocks"
+						m.Noise = []string{"^nz-[a-z]+$"}
+					}
+				} else {
+					p1 = mkPauseExecMock("noted-p1", sql, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeString), Value: "mailer"},
+						{Type: uint16(mysql.FieldTypeString), Value: "nz-aaaaaaaaaaaa"},
+					}, 101, 1, 0x0002, p1TS, nil)
+					p2 = mkPauseExecMock("noted-p2", sql, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeString), Value: "mailer"},
+						{Type: uint16(mysql.FieldTypeString), Value: "nz-bbbbbbbbbbbb"},
+					}, 202, 1, 0x0002, p2TS, nil)
+					p3Later = mkPauseExecMock("noted-p3-later", sql, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeString), Value: "mailer"},
+						{Type: uint16(mysql.FieldTypeString), Value: "nz-cccccccccccc"},
+					}, 303, 1, 0x0002, p3TS, nil)
+					for _, m := range []*models.Mock{p1, p2, p3Later} {
+						m.Spec.Metadata["type"] = "mocks"
+						m.Noise = []string{"^nz-[a-z]+$"}
+					}
+				}
+				p3Later.Spec.ReqTimestampMock = laterStraddleReq
+				p3Later.Spec.ResTimestampMock = laterStraddleRes
+				p3Later.TestModeInfo.Concurrent = true
+
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SeedRecordedWindows(wins)
+				mm.SetMocksWithWindow(nil, []*models.Mock{p1, p2, p3Later}, models.BaseTime, t4End)
+				mm.ServeExactBackground(models.RecordedWithS12Routing, []string{p1.Name, p2.Name}, nil)
+
+				callNoted := func(trace string) (*mysql.Response, bool, string, error) {
+					if isText {
+						req, dc := mkPauseQueryLive("INSERT INTO v_more_noted (worker, trace) VALUES ('mailer', '" + trace + "')")
+						return replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+					}
+					req, dc := mkPauseExecLive(sql, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeString), Value: "mailer"},
+						{Type: uint16(mysql.FieldTypeString), Value: trace},
+					})
+					return replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+				}
+
+				// Consume Pause 1's noted mock inside Test 2 (marks p1 used in outsideChangedUsed).
+				mm.ServeExactTest("test-2", nil)
+				resp1, ok1, miss1, err1 := callNoted("nz-livep1aaaaaa")
+				if err1 != nil || !ok1 || okLastIDOf(resp1) != 101 {
+					t.Fatalf("pause 1 noted (%s): want 101, got ok=%v id=%d err=%v miss=%s", proto, ok1, okLastIDOf(resp1), err1, miss1)
+				}
+
+				// Open Test 3 with Pause 3's straddling noted mock staged as later-pause Concurrent.
+				// Pause 2's live call must skip p3Later AND must NOT fall back to used p1 (101);
+				// it must serve Pause 2's own unused p2 (202), and the extra call must be refused.
+				mm.ServeExactTestConcurrent("test-3", nil, []*models.Mock{p3Later})
+				resp2, ok2, miss2, err2 := callNoted("nz-livep2bbbbbb")
+				if err2 != nil || !ok2 || okLastIDOf(resp2) != 202 {
+					t.Fatalf("pause 2 noted (%s): must serve 202 (not 101 earlier / 303 later), got ok=%v id=%d err=%v miss=%s", proto, ok2, okLastIDOf(resp2), err2, miss2)
+				}
+				respExtra, okExtra, _, errExtra := callNoted("nz-livep2extraa")
+				if errExtra != nil || (okExtra && respExtra != nil) {
+					t.Fatalf("pause 2 extra noted (%s): must refuse (never repeat used 101), got ok=%v id=%d err=%v", proto, okExtra, okLastIDOf(respExtra), errExtra)
+				}
+			})
 		}
 	})
 }

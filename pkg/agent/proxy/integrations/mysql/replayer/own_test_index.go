@@ -2176,6 +2176,9 @@ func tryMySQLOwnTestReorderedFastPath(
 			if idx.isConsumedLocked(m, refused) || isAhead(m) {
 				continue
 			}
+			if !sqlIsReadOnly(sqlText) && !mysqlChangedWriteAllowedBySharedGuard(mockDb, m, true) {
+				continue
+			}
 			if !reorderedMockMatchesExact(m, gate, req.Header.Type, sqlText, liveCanon, actQuery, actExec) {
 				continue
 			}
@@ -2216,6 +2219,9 @@ func tryMySQLOwnTestReorderedFastPath(
 				baseOpts.AppZone = mysqlAppZoneOf(ctx)
 				for _, m := range earlier {
 					if isAhead(m) || !txAgrees(m) || (bound != nil && !onBound(bound, m)) {
+						continue
+					}
+					if !sqlIsReadOnly(sqlText) && !mysqlChangedWriteAllowedBySharedGuard(mockDb, m, true) {
 						continue
 					}
 					if isMySQLMockServedInReplay(mockDb, m.Name) {
