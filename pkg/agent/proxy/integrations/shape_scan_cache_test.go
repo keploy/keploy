@@ -1020,3 +1020,83 @@ func TestRunSharedShapeScan_HardGlobalByteLimitAcross200DifferentShapesAndKinds(
 		t.Fatalf("post-HTTP-prune stats = %+v, want 6144 B / 2 buckets", st)
 	}
 }
+
+func TestRunSharedShapeScan_DirectScanMidMoveReportsCompleteFalse(t *testing.T) {
+	t.Run("direct_scan_recgen_move_mid_scan", func(t *testing.T) {
+		db := newFakeShapeScanStore(60)
+		// Force direct path via non-kept stageGen.
+		db.stageGen = ElsewhereGeneration + 3
+		key := ShapeScanKey{Kind: models.HTTP, SubKind: 1, Shape: "GET /direct-recgen"}
+		res, hit, err := RunSharedShapeScan(
+			context.Background(),
+			db,
+			key,
+			ShapeScanLimits{},
+			func(_ context.Context, _ func(string, int64) bool) error {
+				db.mu.Lock()
+				db.recGen++
+				db.mu.Unlock()
+				return nil
+			},
+		)
+		if err != nil || hit {
+			t.Fatalf("direct recGen move: hit=%v err=%v", hit, err)
+		}
+		if res.Complete {
+			t.Fatal("direct scan saw recGen move mid-scan and returned Complete=true, want false")
+		}
+	})
+
+	t.Run("direct_scan_stagegen_move_mid_scan", func(t *testing.T) {
+		db := newFakeShapeScanStore(61)
+		// Force direct path via zero outsideRev.
+		db.outsideRev = 0
+		key := ShapeScanKey{Kind: models.HTTP, SubKind: 2, Shape: "GET /direct-stagegen"}
+		res, hit, err := RunSharedShapeScan(
+			context.Background(),
+			db,
+			key,
+			ShapeScanLimits{},
+			func(_ context.Context, _ func(string, int64) bool) error {
+				db.mu.Lock()
+				db.stageGen++
+				db.mu.Unlock()
+				return nil
+			},
+		)
+		if err != nil || hit {
+			t.Fatalf("direct stageGen move: hit=%v err=%v", hit, err)
+		}
+		if res.Complete {
+			t.Fatal("direct scan saw stageGen move mid-scan and returned Complete=true, want false")
+		}
+	})
+
+	t.Run("direct_scan_already_restaged_view", func(t *testing.T) {
+		db := newFakeShapeScanStore(62)
+		restaged := &fakeHeldView{
+			root:       db,
+			recGen:     62,
+			stageGen:   RestagedGeneration,
+			outsideRev: RestagedGeneration,
+			curPause:   0,
+			hasPause:   true,
+		}
+		key := ShapeScanKey{Kind: models.HTTP, SubKind: 3, Shape: "GET /direct-restaged"}
+		res, hit, err := RunSharedShapeScan(
+			context.Background(),
+			restaged,
+			key,
+			ShapeScanLimits{},
+			func(_ context.Context, _ func(string, int64) bool) error {
+				return nil
+			},
+		)
+		if err != nil || hit {
+			t.Fatalf("restaged direct scan: hit=%v err=%v", hit, err)
+		}
+		if res.Complete {
+			t.Fatal("already-restaged held view direct scan returned Complete=true, want false")
+		}
+	})
+}

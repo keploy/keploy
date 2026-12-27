@@ -724,9 +724,78 @@ func runShapeScanLeaderCore[T, S any](
 	return res, false, err
 }
 
+type shapeScanDirectMark struct {
+	recGen     uint64
+	hasRec     bool
+	rulesGen   uint64
+	stageGen   uint64
+	hasStage   bool
+	outsideRev uint64
+	hasOutRev  bool
+	curPause   int
+	hasPause   bool
+}
+
+func captureShapeScanDirectMark(db, base MockMemDb, kind models.Kind, structural bool) shapeScanDirectMark {
+	if db == nil {
+		return shapeScanDirectMark{}
+	}
+	recGen, hasRec := RecordedSetGenOf(db)
+	if (!hasRec || recGen == 0) && base != nil && base != db {
+		recGen, hasRec = RecordedSetGenOf(base)
+	}
+	stageGen, hasStage := StagingGenerationOf(db, kind)
+	var outsideRev uint64
+	var hasOutRev bool
+	if structural {
+		outsideRev, hasOutRev = OutsidePoolStructuralRevision(db, kind)
+	} else {
+		outsideRev, hasOutRev = OutsidePoolRevision(db, kind)
+	}
+	curPause, _, hasPause := CurrentPauseIndex(db)
+	if !hasPause {
+		curPause = -1
+	}
+	return shapeScanDirectMark{
+		recGen:     recGen,
+		hasRec:     hasRec,
+		rulesGen:   models.MockRulesGeneration(),
+		stageGen:   stageGen,
+		hasStage:   hasStage,
+		outsideRev: outsideRev,
+		hasOutRev:  hasOutRev,
+		curPause:   curPause,
+		hasPause:   hasPause,
+	}
+}
+
+func (m shapeScanDirectMark) isRestaged() bool {
+	return (m.hasRec && m.recGen == RestagedGeneration) ||
+		(m.hasStage && m.stageGen == RestagedGeneration) ||
+		(m.hasOutRev && m.outsideRev == RestagedGeneration)
+}
+
+func runShapeScanDirectCore[T, S any](
+	ctx context.Context,
+	db, base MockMemDb,
+	key ShapeScanKey,
+	lim ShapeScanLimits,
+	build shapeScanCoreBuilder[T, S],
+) (PreparedShapeScanResult[T, S], bool, error) {
+	preMark := captureShapeScanDirectMark(db, base, key.Kind, lim.UseStructuralOutsideRevision)
+	res, _, err := runShapeScanBuildCore(ctx, lim, build)
+	postMark := captureShapeScanDirectMark(db, base, key.Kind, lim.UseStructuralOutsideRevision)
+	if preMark != postMark || preMark.isRestaged() || postMark.isRestaged() {
+		res.Complete = false
+	}
+	return res, false, err
+}
+
 func runShapeScanDirectWithSlot[T, S any](
 	ctx context.Context,
+	db, base MockMemDb,
 	store *shapeScanStore,
+	key ShapeScanKey,
 	lim ShapeScanLimits,
 	build shapeScanCoreBuilder[T, S],
 ) (PreparedShapeScanResult[T, S], bool, error) {
@@ -751,8 +820,7 @@ func runShapeScanDirectWithSlot[T, S any](
 		store.mu.Unlock()
 		<-store.leaderSem
 	}()
-	res, _, err := runShapeScanBuildCore(ctx, lim, build)
-	return res, false, err
+	return runShapeScanDirectCore(ctx, db, base, key, lim, build)
 }
 
 func runSharedShapeScanCore[T, S any](
@@ -771,27 +839,24 @@ func runSharedShapeScanCore[T, S any](
 	}
 	base := unwrapShapeScanBase(db)
 	if base == nil {
-		res, _, err := runShapeScanBuildCore(ctx, lim, build)
-		return res, false, err
+		return runShapeScanDirectCore(ctx, db, nil, key, lim, build)
 	}
 	raw, kept := Keep(base, shapeScanStoreSlot{}, func() any {
 		return newShapeScanStore()
 	})
 	if !kept {
-		res, _, err := runShapeScanBuildCore(ctx, lim, build)
-		return res, false, err
+		return runShapeScanDirectCore(ctx, db, base, key, lim, build)
 	}
 	store, okStore := raw.(*shapeScanStore)
 	if !okStore || store == nil {
-		res, _, err := runShapeScanBuildCore(ctx, lim, build)
-		return res, false, err
+		return runShapeScanDirectCore(ctx, db, base, key, lim, build)
 	}
 	store.armWhenRestaged(base)
 
 	for waitRound := 0; waitRound <= maxShapeScanWaitRetries; waitRound++ {
 		internalKey, okKey := captureShapeScanKey[T, S](db, base, key, lim)
 		if !okKey {
-			return runShapeScanDirectWithSlot(ctx, store, lim, build)
+			return runShapeScanDirectWithSlot(ctx, db, base, store, key, lim, build)
 		}
 
 		kk := shapeScanKindKey{kind: internalKey.kind, structural: internalKey.structuralRev}
@@ -800,7 +865,7 @@ func runSharedShapeScanCore[T, S any](
 			// A straggling heldScope from an older set/rules/pause must not
 			// wipe the newer generation's warm cache; run directly under slot cap.
 			store.mu.Unlock()
-			return runShapeScanDirectWithSlot(ctx, store, lim, build)
+			return runShapeScanDirectWithSlot(ctx, db, base, store, key, lim, build)
 		}
 		if !store.hasGlobal || store.globalSnap != internalKey.globalSnap {
 			store.resetAllLocked(internalKey.globalSnap)
@@ -809,7 +874,7 @@ func runSharedShapeScanCore[T, S any](
 			// A straggling heldScope from an older stageGen/outsideRev for this
 			// Kind must not wipe this Kind's newer buckets; run directly under slot cap.
 			store.mu.Unlock()
-			return runShapeScanDirectWithSlot(ctx, store, lim, build)
+			return runShapeScanDirectWithSlot(ctx, db, base, store, key, lim, build)
 		}
 		if curKS, hasKS := store.kindSnaps[kk]; !hasKS || curKS != internalKey.kindSnap {
 			store.resetKindLocked(kk, internalKey.kindSnap)
@@ -819,7 +884,7 @@ func runSharedShapeScanCore[T, S any](
 			if typed, okType := cached.value.(PreparedShapeScanResult[T, S]); okType {
 				return typed, true, nil
 			}
-			return runShapeScanDirectWithSlot(ctx, store, lim, build)
+			return runShapeScanDirectWithSlot(ctx, db, base, store, key, lim, build)
 		}
 		if inFlight := store.inFlight[internalKey]; inFlight != nil {
 			store.mu.Unlock()
@@ -843,7 +908,7 @@ func runSharedShapeScanCore[T, S any](
 			if inFlight.nothingFound {
 				// Leader found nothing: never cache or share "nothing found",
 				// and bound concurrent direct scans with leaderSem.
-				return runShapeScanDirectWithSlot(ctx, store, lim, build)
+				return runShapeScanDirectWithSlot(ctx, db, base, store, key, lim, build)
 			}
 			// Leader errored, panicked, or was cancelled: retry so a healthy
 			// waiter becomes leader (bounded by maxShapeScanWaitRetries).
@@ -861,7 +926,7 @@ func runSharedShapeScanCore[T, S any](
 	}
 
 	// Exhausted retries after repeated leader failures: run directly under slot cap.
-	return runShapeScanDirectWithSlot(ctx, store, lim, build)
+	return runShapeScanDirectWithSlot(ctx, db, base, store, key, lim, build)
 }
 
 // RunSharedShapeScan runs a per-(store, generation, pause, kind, subKind,

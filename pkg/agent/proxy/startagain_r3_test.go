@@ -286,6 +286,9 @@ func TestAppStartHeldScopeRevisionReadDoesNotRefreshStalePickSeq(t *testing.T) {
 	if rr, ok := callA.(integrations.OutsidePoolRevisionReader); ok {
 		_ = rr.OutsidePoolRevision(models.HTTP)
 	}
+	if sr, ok := callA.(integrations.OutsidePoolStructuralRevisionReader); ok {
+		_ = sr.OutsidePoolStructuralRevision(models.HTTP)
+	}
 
 	if callA.DeleteFilteredMock(*r1) {
 		t.Fatalf("caller A's stale pick of r1 succeeded after metadata revision read; must be refused so A re-reads and claims r2")

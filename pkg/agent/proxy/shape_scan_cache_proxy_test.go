@@ -829,3 +829,184 @@ func TestRunSharedShapeScan_RealMockManager_HeldViewBoundaryAndWorkerViews(t *te
 		}
 	})
 }
+
+// TestAppStartHeldScopeStructuralShapeScanDoesNotRefreshStalePickSeq proves
+// that running RunSharedShapeScan with UseStructuralOutsideRevision: true
+// through a real heldScope at app start does NOT call noteStartRead() on the
+// post-scan revision check: when worker B claims r1 while worker A is scanning,
+// worker A's stale pick of r1 MUST still be refused so A re-reads and gets r2.
+func TestAppStartHeldScopeStructuralShapeScanDoesNotRefreshStalePickSeq(t *testing.T) {
+	r1 := startAgainMock("struct-r1", models.HTTP, 100*time.Millisecond, models.LifetimePerTest, nil)
+	r1.Spec.HTTPReq = &models.HTTPReq{Method: "GET", URL: "http://svc/cfg"}
+	r1.Spec.HTTPResp = &models.HTTPResp{StatusCode: 200, Body: "v1"}
+	r2 := startAgainMock("struct-r2", models.HTTP, 150*time.Millisecond, models.LifetimePerTest, nil)
+	r2.Spec.HTTPReq = &models.HTTPReq{Method: "GET", URL: "http://svc/cfg"}
+	r2.Spec.HTTPResp = &models.HTTPResp{StatusCode: 200, Body: "v2"}
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SetExactMatching(true)
+	mm.ResetForReplaySession()
+	mm.ArmSetFence()
+	mm.SeedStartupCutoff(exactT0.Add(time.Second))
+	mm.SeedRecordedWindows([]models.TestWindow{
+		{TestCase: "test-1", Start: exactT0.Add(time.Second), End: exactT0.Add(1500 * time.Millisecond)},
+	})
+	mm.SetMocksWithWindow([]*models.Mock{r1, r2}, nil, models.BaseTime, time.Now())
+	mm.ServeExactPool(models.PoolKeyNone, []string{r1.Name, r2.Name})
+
+	callA, relA := mm.HoldToRound(mm.MarkCallRound())
+	defer relA()
+	callB, relB := mm.HoldToRound(mm.MarkCallRound())
+	defer relB()
+
+	// Both workers read the app-start pool before either claims (both see r1 first).
+	poolA, _, okA := integrations.OutsideTestPool(callA, models.HTTP)
+	poolB, _, okB := integrations.OutsideTestPool(callB, models.HTTP)
+	if !okA || !okB || len(poolA) < 2 || len(poolB) < 2 {
+		t.Fatalf("initial reads failed: okA=%v lenA=%d okB=%v lenB=%d", okA, len(poolA), okB, len(poolB))
+	}
+
+	// Worker A runs a structural-revision shared shape scan; while A is scanning,
+	// worker B claims r1 (advancing startKeepSeq). A's post-scan revision check
+	// calls heldScope.OutsidePoolStructuralRevision(models.HTTP).
+	key := integrations.ShapeScanKey{Kind: models.HTTP, SubKind: 20, Shape: "GET /cfg"}
+	res, hit, err := integrations.RunSharedShapeScan(
+		context.Background(),
+		callA,
+		key,
+		integrations.ShapeScanLimits{UseStructuralOutsideRevision: true},
+		func(_ context.Context, emit func(string, int64) bool) error {
+			emit(r1.Name, 128)
+			if !callB.DeleteFilteredMock(*r1) {
+				return fmt.Errorf("worker B claim of r1 refused")
+			}
+			return nil
+		},
+	)
+	if err != nil || hit || len(res.Items) != 1 || res.Items[0] != r1.Name {
+		t.Fatalf("worker A structural scan failed: res=%+v hit=%v err=%v", res, hit, err)
+	}
+
+	// Worker A's stale pick of r1 MUST be refused; otherwise both workers get r1.
+	if callA.DeleteFilteredMock(*r1) {
+		t.Fatalf("worker A stale pick of r1 succeeded after UseStructuralOutsideRevision scan; both workers got r1")
+	}
+
+	// Re-reading the pool refreshes A's startKeepSeq and shows r2 first.
+	poolA2, _, _ := integrations.OutsideTestPool(callA, models.HTTP)
+	if len(poolA2) == 0 || poolA2[0].Name != r2.Name {
+		t.Fatalf("worker A re-read pool=%v, want r2 first", mockNamesOf(poolA2))
+	}
+	if !callA.DeleteFilteredMock(*r2) {
+		t.Fatalf("worker A claim of r2 refused")
+	}
+}
+
+// TestRunSharedShapeScan_DirectScanMidMoveReportsCompleteFalse verifies cc FA2:
+// direct (uncached) scans on real MockManager / heldScope report Complete=false
+// whenever the set or staging moves during the scan.
+func TestRunSharedShapeScan_DirectScanMidMoveReportsCompleteFalse(t *testing.T) {
+	t0 := time.Date(2026, 12, 28, 4, 0, 0, 0, time.UTC)
+
+	newMM := func(t *testing.T) *MockManager {
+		t.Helper()
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SetMocksWithWindow(nil, nil, models.BaseTime, t0.Add(time.Hour))
+		mm.ServeExactPool(models.PoolKeyNone, nil)
+		return mm
+	}
+
+	t.Run("nothing_found_direct_waiter_restage_mid_scan", func(t *testing.T) {
+		mm := newMM(t)
+		key := integrations.ShapeScanKey{Kind: models.HTTP, SubKind: 21, Shape: "POST /direct-nothing-found"}
+
+		leaderEntered := make(chan struct{})
+		releaseLeader := make(chan struct{})
+		var leaderDone sync.WaitGroup
+		leaderDone.Add(1)
+		go func() {
+			defer leaderDone.Done()
+			_, _, _ = integrations.RunSharedShapeScan(
+				context.Background(),
+				mm,
+				key,
+				integrations.ShapeScanLimits{},
+				func(_ context.Context, _ func(string, int64) bool) error {
+					close(leaderEntered)
+					<-releaseLeader
+					return nil // emits 0 items -> nothingFound
+				},
+			)
+		}()
+		<-leaderEntered
+
+		// Start waiter that will block on inFlight.done, see nothingFound, and
+		// enter runShapeScanDirectWithSlot.
+		type waiterOut struct {
+			res integrations.ShapeScanResult[string]
+			hit bool
+			err error
+		}
+		waiterCh := make(chan waiterOut, 1)
+		go func() {
+			res, hit, err := integrations.RunSharedShapeScan(
+				context.Background(),
+				mm,
+				key,
+				integrations.ShapeScanLimits{},
+				func(_ context.Context, _ func(string, int64) bool) error {
+					// Move staging mid-scan on the direct path.
+					mm.SetMocksWithWindow(nil, nil, models.BaseTime, t0.Add(2*time.Hour))
+					return nil
+				},
+			)
+			waiterCh <- waiterOut{res: res, hit: hit, err: err}
+		}()
+
+		// Give waiter time to attach to inFlight, then release leader.
+		time.Sleep(25 * time.Millisecond)
+		close(releaseLeader)
+		leaderDone.Wait()
+
+		out := <-waiterCh
+		if out.err != nil || out.hit {
+			t.Fatalf("direct waiter failed: hit=%v err=%v", out.hit, out.err)
+		}
+		if out.res.Complete {
+			t.Fatalf("direct waiter saw staging move mid-scan and returned Complete=true, want false")
+		}
+	})
+
+	t.Run("non_kept_held_view_direct_scan_restage_mid_scan", func(t *testing.T) {
+		mm := newMM(t)
+		lateRound := mm.MarkCallRound()
+		heldLate, relLate := mm.HoldToRound(lateRound)
+		defer relLate()
+
+		// Open test-1 so heldLate sees ElsewhereGeneration (!okKey -> direct scan).
+		mm.ServeExactTest("test-1", nil)
+		key := integrations.ShapeScanKey{Kind: models.HTTP, SubKind: 22, Shape: "POST /direct-late-held"}
+		res, hit, err := integrations.RunSharedShapeScan(
+			context.Background(),
+			heldLate,
+			key,
+			integrations.ShapeScanLimits{},
+			func(_ context.Context, _ func(string, int64) bool) error {
+				// Restage mid-scan so heldLate moves to RestagedGeneration.
+				mm.SetMocksWithWindow(nil, nil, models.BaseTime, t0.Add(2*time.Hour))
+				return nil
+			},
+		)
+		if err != nil || hit {
+			t.Fatalf("late held direct scan failed: hit=%v err=%v", hit, err)
+		}
+		if res.Complete {
+			t.Fatalf("late held direct scan saw restage mid-scan and returned Complete=true, want false")
+		}
+	})
+}
