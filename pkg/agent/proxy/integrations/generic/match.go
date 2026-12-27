@@ -1050,6 +1050,13 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 										}
 									}
 								} else if fb < len(snap.bgUnf) {
+									if genericExactMatching(mockDb) && isReadReq() && !outside && !integrations.OutsideTestView(mockDb) && !mockReplay && isTDSReadPacketBuf(reqBuff) {
+										readCands := collectOpenTestOutsideReadCandidates(mockDb, snap.bgUnf[fb:], snap.ownUnf)
+										if respRead, chosenRead, okRead := matchOpenTestOutsideChangedRead(ctx, logger, mockDb, reqBuff, readCands, dynBaseOpts, true); okRead {
+											stateServed(ctx, chosenRead, reqBuff)
+											return true, respRead, nil
+										}
+									}
 									dynOut = findDynamicValMatchOutcomeWithOptsSkippingServedBucket(ctx, snap.bgUnf[fb:], reqBuff, mockDb, dynBaseOpts, logger, false, skipFn, func(m *models.Mock) bool {
 										return wasBgMockServed(mockDb, m) || integrations.IsOutsidePoolUsed(mockDb, m.Name) || isOutsideServedOnDB(mockDb, m)
 									}, echoState.bgLeafHint(snap.bgUnf, fb, echoEp, echoScope, echoHasScope))
@@ -1854,6 +1861,13 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 							}
 						}
 					} else if len(bgUnfiltered) > 0 {
+						if genericExactMatching(mockDb) && isReadReq() && !outside && !integrations.OutsideTestView(mockDb) && !mockReplay && isTDSReadPacketBuf(reqBuff) {
+							readCands := collectOpenTestOutsideReadCandidates(mockDb, bgUnfiltered, ownUnfiltered)
+							if respRead, chosenRead, okRead := matchOpenTestOutsideChangedRead(ctx, logger, mockDb, reqBuff, readCands, dynBaseOpts, true); okRead {
+								stateServed(ctx, chosenRead, reqBuff)
+								return true, respRead, nil
+							}
+						}
 						dynOut = findDynamicValMatchOutcomeWithOptsServed(ctx, bgUnfiltered, reqBuff, mockDb, dynBaseOpts, logger, false, func(m *models.Mock) bool {
 							return wasBgMockServed(mockDb, m) || integrations.IsOutsidePoolUsed(mockDb, m.Name) || isOutsideServedOnDB(mockDb, m)
 						})
@@ -2086,6 +2100,13 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					if !outside && !integrations.OutsideTestView(mockDb) {
 						if okCold, coldResp := tryMatchColdCacheRead(ctx, logger, reqBuff, mockDb, dynBaseOpts); okCold {
 							return true, coldResp, nil
+						}
+						if !mockReplay && genericExactMatching(mockDb) && isTDSReadPacketBuf(reqBuff) {
+							readCands := collectOpenTestOutsideReadCandidates(mockDb, bgUnfiltered, ownUnfiltered)
+							if respRead, chosenRead, okRead := matchOpenTestOutsideChangedRead(ctx, logger, mockDb, reqBuff, readCands, dynBaseOpts, false); okRead {
+								stateServed(ctx, chosenRead, reqBuff)
+								return true, respRead, nil
+							}
 						}
 					}
 				}

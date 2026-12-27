@@ -2148,6 +2148,10 @@ func outsideResponseBytesLookLikeError(rb []byte) bool {
 	if len(rb) == 0 {
 		return false
 	}
+	// MS-TDS 0x04 tabular result packet starting with ERROR token (0xAA).
+	if len(rb) > 8 && rb[0] == 0x04 && rb[8] == 0xaa {
+		return true
+	}
 	// ClickHouse Native Server Exception packet (code 0x02, non-zero LE error code).
 	if len(rb) >= 6 && rb[0] == 0x02 && binary.LittleEndian.Uint32(rb[1:5]) != 0 {
 		return true
@@ -2175,6 +2179,42 @@ func outsideResponseLooksLikeError(resps []models.Payload) bool {
 		return false
 	}
 	return outsideResponseBytesLookLikeError(rb)
+}
+
+func canonicalOutsideRuleARespBytes(m *models.Mock, rb []byte) []byte {
+	if len(rb) >= 8 && rb[0] == 0x04 {
+		validTDS := true
+		off := 0
+		for off < len(rb) {
+			if off+8 > len(rb) || rb[off] != 0x04 {
+				validTDS = false
+				break
+			}
+			pktLen := int(binary.BigEndian.Uint16(rb[off+2 : off+4]))
+			if pktLen < 8 || off+pktLen > len(rb) {
+				validTDS = false
+				break
+			}
+			off += pktLen
+		}
+		if validTDS && off == len(rb) {
+			out := make([]byte, len(rb))
+			copy(out, rb)
+			for pos := 0; pos < len(out); {
+				pktLen := int(binary.BigEndian.Uint16(out[pos+2 : pos+4]))
+				out[pos+4] = 0
+				out[pos+5] = 0
+				out[pos+6] = 0
+				out[pos+7] = 0
+				pos += pktLen
+			}
+			if m != nil && isTDSPrepareOrPrepExecMock(m) {
+				zeroTDSPreparedHandleInResponse(out)
+			}
+			return out
+		}
+	}
+	return rb
 }
 
 func getOutsideRuleAPoolMeta(allCands []*models.Mock, cachePtr **outsideRuleAPoolMetaCache) *outsideRuleAPoolMetaCache {
@@ -2256,19 +2296,22 @@ func getOutsideRuleAPoolMeta(allCands []*models.Mock, cachePtr **outsideRuleAPoo
 							respM = cached
 						} else {
 							if rb, okR := recordedPayloadsBytes(m.Spec.GenericResponses, 64*1024); okR && len(rb) > 0 {
-								respM.respDigest = sha256.Sum256(rb)
+								canon := canonicalOutsideRuleARespBytes(m, rb)
+								respM.respDigest = sha256.Sum256(canon)
 								respM.hasRespDigest = true
 								respM.isErrResp = outsideResponseBytesLookLikeError(rb)
 							}
 							respMemo[respSig] = respM
 						}
 					} else if rb, okR := recordedPayloadsBytes(m.Spec.GenericResponses, 64*1024); okR && len(rb) > 0 {
-						respM.respDigest = sha256.Sum256(rb)
+						canon := canonicalOutsideRuleARespBytes(m, rb)
+						respM.respDigest = sha256.Sum256(canon)
 						respM.hasRespDigest = true
 						respM.isErrResp = outsideResponseBytesLookLikeError(rb)
 					}
 				} else if rb, okR := recordedPayloadsBytes(m.Spec.GenericResponses, 64*1024); okR && len(rb) > 0 {
-					respM.respDigest = sha256.Sum256(rb)
+					canon := canonicalOutsideRuleARespBytes(m, rb)
+					respM.respDigest = sha256.Sum256(canon)
 					respM.hasRespDigest = true
 					respM.isErrResp = outsideResponseBytesLookLikeError(rb)
 				}
@@ -2640,6 +2683,29 @@ func outsideRuleAViolatesReadFilterOnlyOneGuard(mockDb integrations.MockMemDb, c
 			}
 		}
 	}
+	// Check whether every differing slot is a plain numeric TDS counter (e.g.
+	// BIGINT/INT counter in WHERE ... AND cnt <> @p1). When multiple values
+	// were recorded for such a counter, allow the read ONLY if every matching
+	// pool recording returns one and the same non-error canonical answer; any
+	// distinct answers (e.g. entity/customer ID lookups) stay refused.
+	allPlainTDSNum := true
+	for _, di := range diffIdxs {
+		if !strings.HasPrefix(liveSlots[di].key, "tds_") ||
+			!isPlainNumericWord(recSlots[di].val) ||
+			!isPlainNumericWord(liveSlots[di].val) {
+			allPlainTDSNum = false
+			break
+		}
+	}
+	sameAnswerOK := false
+	var distinctResps map[[32]byte]struct{}
+	if allPlainTDSNum && cand != nil && len(cand.Spec.GenericResponses) > 0 {
+		if rb, okR := recordedPayloadsBytes(cand.Spec.GenericResponses, 64*1024); okR && len(rb) > 0 && !outsideResponseBytesLookLikeError(rb) {
+			canon := canonicalOutsideRuleARespBytes(cand, rb)
+			distinctResps = map[[32]byte]struct{}{sha256.Sum256(canon): {}}
+			sameAnswerOK = true
+		}
+	}
 	// Check per-place distinct recorded values at each differing place di
 	// across pre-parsed pool recordings for this statement/table/key template.
 	liveTmpl := extractOutsideReadSQLTemplate(liveRaw)
@@ -2673,15 +2739,28 @@ func outsideRuleAViolatesReadFilterOnlyOneGuard(mockDb integrations.MockMemDb, c
 		if !keysMatch {
 			continue
 		}
+		if sameAnswerOK {
+			if !entry.hasRespDigest || entry.isErrResp {
+				sameAnswerOK = false
+			} else {
+				distinctResps[entry.respDigest] = struct{}{}
+				if len(distinctResps) > 1 {
+					sameAnswerOK = false
+				}
+			}
+		}
 		for k, di := range diffIdxs {
 			perPlace[k][entry.slots[di].val] = struct{}{}
-			if len(perPlace[k]) > 1 {
+			if len(perPlace[k]) > 1 && !sameAnswerOK {
 				return true
 			}
 		}
 	}
 	for k := range diffIdxs {
 		if len(perPlace[k]) > 1 {
+			if sameAnswerOK && len(distinctResps) == 1 {
+				return false
+			}
 			return true
 		}
 	}
