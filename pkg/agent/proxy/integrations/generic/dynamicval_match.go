@@ -5076,6 +5076,10 @@ func findDynamicValMatchOutcomeWithOpts(ctx context.Context, tcsMocks []*models.
 	return findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx, tcsMocks, reqBuffs, db, baseOpts, logger, true, true, false, false, nil, nil, nil)
 }
 
+func findDynamicValMatchOutcomeWithOptsClosedOwn(ctx context.Context, tcsMocks []*models.Mock, reqBuffs [][]byte, db integrations.MockMemDb, baseOpts dynamicval.Options, logger *zap.Logger) genericDynamicMatchOutcome {
+	return findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx, tcsMocks, reqBuffs, db, baseOpts, logger, true, true, false, true, nil, nil, nil)
+}
+
 func findDynamicValMatchOutcomeWithOptsServed(ctx context.Context, tcsMocks []*models.Mock, reqBuffs [][]byte, db integrations.MockMemDb, baseOpts dynamicval.Options, logger *zap.Logger, allowOutside bool, servedFn func(*models.Mock) bool) genericDynamicMatchOutcome {
 	return findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx, tcsMocks, reqBuffs, db, baseOpts, logger, !allowOutside, true, false, allowOutside, nil, servedFn, nil)
 }

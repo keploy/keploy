@@ -273,7 +273,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 								dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
 								dynBaseOptsReady = true
 							}
-							dynOut := findDynamicValMatchOutcomeWithOpts(ctx, closedOwn, reqBuff, mockDb, dynBaseOpts, logger)
+							dynOut := findDynamicValMatchOutcomeWithOptsClosedOwn(ctx, closedOwn, reqBuff, mockDb, dynBaseOpts, logger)
 							if dynOut.index != -1 {
 								matched = closedOwn[dynOut.index]
 								outsideBindings = dynOut.bindings
@@ -1827,7 +1827,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 									}
 								}
 								if len(closedOwn) > 0 {
-									dynOut := findDynamicValMatchOutcomeWithOpts(ctx, closedOwn, reqBuff, mockDb, dynBaseOpts, logger)
+									dynOut := findDynamicValMatchOutcomeWithOptsClosedOwn(ctx, closedOwn, reqBuff, mockDb, dynBaseOpts, logger)
 									if dynOut.index != -1 {
 										matched = closedOwn[dynOut.index]
 										outsideBindings = dynOut.bindings
