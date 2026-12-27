@@ -436,6 +436,9 @@ func cachedSharedUnion(kind models.Kind, e0, e1 *treeShownEntry) ([]*models.Mock
 
 func (v *exactView) sharedShownKey(kind string) (treeShownKey, bool) {
 	windowed := v.test != ""
+	if !windowed && v.atAppStart && v.startSchedule.Len() > 0 {
+		return treeShownKey{}, false
+	}
 	if !windowed && v.poolSrc == nil && len(v.pool) > 0 {
 		return treeShownKey{}, false
 	}
@@ -838,6 +841,9 @@ func (v *exactView) sharesRest(mk *models.Mock) bool {
 // test's derived mocks replace (exactView.sourcesReplaced).
 func (v *exactView) sharesRestTo(mk *models.Mock, windowed bool) bool {
 	if _, gone := v.sourcesReplaced[mk.Name]; gone {
+		return false
+	}
+	if !windowed && !v.isReusableWorkerMock(mk) && v.isLaterPauseAtAppStart(mk) {
 		return false
 	}
 	if v.isWorker(mk.Name) {

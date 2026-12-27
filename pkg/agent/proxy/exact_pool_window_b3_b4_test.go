@@ -32,14 +32,14 @@ func setupRearmAndResetPoolWindow(t *testing.T) (*MockManager, *ExactPoolWindow,
 	poolNames := make([]string, 0, 20)
 	for i := 0; i < 20; i++ {
 		name := fmt.Sprintf("rearm-pool-%02d", i)
-		mk := makeTestPoolHTTPMock(name, "GET", fmt.Sprintf("/rearm/%d", i), "", cutoff.Add(time.Duration(i+1)*time.Second))
+		mk := makeTestPoolHTTPMock(name, "GET", fmt.Sprintf("/rearm/%d", i), "", t0.Add(time.Duration(i+10)*time.Second))
 		require.NoError(t, disk.Add(mk))
 		poolNames = append(poolNames, name)
 	}
 	require.NoError(t, disk.Flush())
 	disk.Finalize()
 
-	pw, err := NewExactPoolWindow(disk, 32<<20, poolNames, false, cutoff, zap.NewNop())
+	pw, err := NewExactPoolWindow(disk, 32<<20, poolNames, true, cutoff, zap.NewNop())
 	require.NoError(t, err)
 
 	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())

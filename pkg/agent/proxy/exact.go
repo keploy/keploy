@@ -133,6 +133,11 @@ type exactView struct {
 	// pool view (test == "") installed before the first test has fired,
 	// so a heldScope holding this view keeps one rule even if test-1 opens mid-call.
 	atAppStart bool
+	// startSchedule is stamped once alongside atAppStart with the manager's
+	// recorded test window schedule (nil when atAppStart is false or no
+	// windows were seeded): immutable for the life of the view so app-start
+	// reads never offer later-pause or test-window data recordings.
+	startSchedule *models.WindowSchedule
 	// scope is the number of the variable scope in force while the view
 	// serves (variables.Table.InScope), scoped whether it was stamped (a
 	// view installed by serveExactTest or ServeExactPool): a test's view,
@@ -2146,7 +2151,13 @@ func (m *MockManager) consumeOutsideOptAtStart(mk *models.Mock, inTest bool, doo
 			st.countRepeat(series.of[mk.Name].id)
 		}
 	} else {
-		st.markSpent(mk.Name)
+		if atAppStart && !once && !deliv && !isBootSingleConsume(staged) &&
+			!m.exact.bg.Load().inPool(mk.Name) &&
+			st.classifyOutside(staged) == models.OutsideCallRead {
+			st.markKeptBetween(mk.Name)
+		} else {
+			st.markSpent(mk.Name)
+		}
 		if !atAppStart {
 			st.markUsedAfterStart(mk.Name)
 		}
@@ -2550,6 +2561,31 @@ func (v *exactView) orderUsedLast(in []*models.Mock, includeKept bool) []*models
 }
 
 func (v *exactView) orderUsedLastWithCursorHint(in []*models.Mock, includeKept bool, mayHaveCursor bool) []*models.Mock {
+	if len(in) < 2 || v.epoch == nil {
+		return in
+	}
+	if v.atAppStart && v.startSchedule.Len() > 0 {
+		var pause0, later []*models.Mock
+		for _, mk := range in {
+			if v.isPostStartAtAppStart(mk) {
+				later = append(later, mk)
+			} else {
+				pause0 = append(pause0, mk)
+			}
+		}
+		if len(pause0) > 0 && len(later) > 0 {
+			p0 := v.orderUsedLastBand(pause0, includeKept, mayHaveCursor)
+			l1 := v.orderUsedLastBand(later, includeKept, mayHaveCursor)
+			out := make([]*models.Mock, 0, len(p0)+len(l1))
+			out = append(out, p0...)
+			out = append(out, l1...)
+			return out
+		}
+	}
+	return v.orderUsedLastBand(in, includeKept, mayHaveCursor)
+}
+
+func (v *exactView) orderUsedLastBand(in []*models.Mock, includeKept bool, mayHaveCursor bool) []*models.Mock {
 	if len(in) < 2 || v.epoch == nil {
 		return in
 	}
@@ -5864,6 +5900,9 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 	r.boundary("a view was installed")
 	wasFired := m.exact.fired.Load()
 	v.atAppStart = v.test == "" && !wasFired
+	if v.atAppStart {
+		v.startSchedule = m.placeSchedule()
+	}
 	v.round = r.gen
 	v.viewID = nextExactViewID.Add(1)
 	v.pass = r.pass
@@ -5896,6 +5935,9 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 		psp.round, psp.installed = v.round, v.installed
 		psp.scope, psp.scoped = v.scope, v.scoped
 		psp.atAppStart = !wasFired
+		if psp.atAppStart {
+			psp.startSchedule = m.placeSchedule()
+		}
 		if len(psp.owned) > 0 {
 			psp.taken = m.exact.claims.snapshotTaken(v.installed.Epoch, "", psp.owned, nil)
 		}
@@ -8067,6 +8109,9 @@ func (m *MockManager) outsideTestPoolIn(v *exactView, kind models.Kind) (pool, a
 			if mk == nil || (kind != "" && mk.Kind != kind) {
 				return
 			}
+			if !v.isReusableWorkerMock(mk) && v.isLaterPauseAtAppStart(mk) {
+				return
+			}
 			if checkServes && stTree != nil && !stTree.serves(mk) {
 				if mk.Name != "" {
 					if held == nil {
@@ -8274,10 +8319,55 @@ func (m *MockManager) orderUnscopedUsedLast(in []*models.Mock) []*models.Mock {
 	return rest
 }
 
+// isLaterPauseAtAppStart reports whether mk is a timed per-test data recording
+// placed at or after the first recorded test window's start while v is the
+// app-start view (before any test has opened). Under v3.13.23 initial staging,
+// per-test mocks at or after the first test window are never staged at app
+// start, while protocol-phase, connection-lifetime, session-lifetime (such as
+// Generic/SQL Server and Pulsar), declared sessionCalls, untimed legacy mocks,
+// Pause 0 recordings, and sets without a recorded window schedule remain
+// visible so startonlylater never refuses more than v3.13.23.
+func (v *exactView) isLaterPauseAtAppStart(mk *models.Mock) bool {
+	if v == nil || !v.atAppStart || mk == nil || v.startSchedule.Len() == 0 {
+		return false
+	}
+	if mk.IsProtocolPhase() || mk.TestModeInfo.Lifetime != models.LifetimePerTest || mk.ServedAsSessionCall() {
+		return false
+	}
+	at := models.PlaceOf(mk)
+	if at.IsZero() {
+		return false
+	}
+	return !at.Before(v.startSchedule.Window(0).Start)
+}
+
+// isPostStartAtAppStart reports whether mk is a timed non-protocol-phase
+// recording placed at or after the first recorded test window's start while v
+// is the app-start view (regardless of lifetime). Used to keep Pause 0
+// recordings (unused and used) strictly ahead of later-pause and test-window
+// session recordings at app start so startagain repeats Pause 0 while
+// startonlylater still finds later session recordings as in v3.13.23.
+func (v *exactView) isPostStartAtAppStart(mk *models.Mock) bool {
+	if v == nil || !v.atAppStart || mk == nil || v.startSchedule.Len() == 0 {
+		return false
+	}
+	if mk.IsProtocolPhase() || mk.TestModeInfo.Lifetime == models.LifetimeConnection || mk.ServedAsSessionCall() {
+		return false
+	}
+	at := models.PlaceOf(mk)
+	if at.IsZero() {
+		return false
+	}
+	return !at.Before(v.startSchedule.Window(0).Start)
+}
+
 // isBootOffered reports whether OutsideTestPool explicitly offered mk on
 // this app-start view.
 func (v *exactView) isBootOffered(mk *models.Mock) bool {
 	if v == nil || mk == nil || mk.Name == "" || !v.atAppStart {
+		return false
+	}
+	if !v.isReusableWorkerMock(mk) && v.isLaterPauseAtAppStart(mk) {
 		return false
 	}
 	v.bootOfferedMu.RLock()
@@ -8339,6 +8429,9 @@ func (m *MockManager) bootStagedVisible(v *exactView, mk *models.Mock) bool {
 	if v == nil || !v.atAppStart || mk == nil {
 		return false
 	}
+	if !v.isReusableWorkerMock(mk) && v.isLaterPauseAtAppStart(mk) {
+		return false
+	}
 	if !v.isBootOffered(mk) {
 		return false
 	}
@@ -8369,6 +8462,9 @@ func (m *MockManager) bootStagedVisible(v *exactView, mk *models.Mock) bool {
 // st.admitted.
 func (m *MockManager) resolveAppStartDiskMock(v *exactView, st *outsideState, mk *models.Mock) *models.Mock {
 	if v == nil || !v.atAppStart || mk == nil || mk.Name == "" || mk.Kind == "" {
+		return nil
+	}
+	if !v.isReusableWorkerMock(mk) && v.isLaterPauseAtAppStart(mk) {
 		return nil
 	}
 	if mk.TestModeInfo.Lifetime == models.LifetimePerTest || m.activeUnfilteredWindow() != nil {
@@ -8733,6 +8829,9 @@ func (m *MockManager) exactConsumeIn(v *exactView, mk *models.Mock, evicts bool,
 func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bool, door outsideRestoreDoor, g *roundGuard, forcePII bool, commitOut *func(bool) bool) (exactVerdict, <-chan struct{}, func()) {
 	if v == nil || mk == nil {
 		return exactPass, nil, nil
+	}
+	if v.atAppStart && !v.holds(mk.Name) && !v.isReusableWorkerMock(mk) && v.isLaterPauseAtAppStart(mk) {
+		return exactRefused, nil, nil
 	}
 	// An open-at-stop hold mock is never evicted or spent by exact views so a
 	// watch that times out and re-arms during the same test or a later test

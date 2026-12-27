@@ -512,6 +512,9 @@ func (m *MockManager) rangeAppStartByKeys(kind models.Kind, keys []string, visit
 		return nil
 	}
 
+	skipAtAppStart := func(mk *models.Mock) bool {
+		return v != nil && mk != nil && !v.isReusableWorkerMock(mk) && v.isLaterPauseAtAppStart(mk)
+	}
 	// Fast path: when every recording of the set is indexed in diskSrc
 	// (the common disk-spilled case, including 100k resident between-tests
 	// pools), resolve matching keys directly through diskSrc and serve any
@@ -531,6 +534,9 @@ func (m *MockManager) rangeAppStartByKeys(kind models.Kind, keys []string, visit
 				}
 				seen[name] = struct{}{}
 				if res := lookupResident(name); res != nil {
+					if skipAtAppStart(res) {
+						return true
+					}
 					cur := res
 					return visit(cur.Name, func() (*models.Mock, error) { return cur, nil })
 				}
@@ -538,6 +544,9 @@ func (m *MockManager) rangeAppStartByKeys(kind models.Kind, keys []string, visit
 			wrappedLoad := func() (*models.Mock, error) {
 				mk, lerr := load()
 				if lerr == nil && mk != nil {
+					if skipAtAppStart(mk) {
+						return nil, nil
+					}
 					m.noteAppStartDiskVerified(mk)
 				}
 				return mk, lerr
@@ -602,6 +611,9 @@ func (m *MockManager) rangeAppStartByKeys(kind models.Kind, keys []string, visit
 			}
 			seen[name] = struct{}{}
 			if res := stagedByName[name]; res != nil {
+				if skipAtAppStart(res) {
+					return true
+				}
 				cur := res
 				if !visit(cur.Name, func() (*models.Mock, error) { return cur, nil }) {
 					stopped = true
@@ -613,6 +625,9 @@ func (m *MockManager) rangeAppStartByKeys(kind models.Kind, keys []string, visit
 		wrappedLoad := func() (*models.Mock, error) {
 			mk, lerr := load()
 			if lerr == nil && mk != nil {
+				if skipAtAppStart(mk) {
+					return nil, nil
+				}
 				m.noteAppStartDiskVerified(mk)
 			}
 			return mk, lerr
@@ -639,6 +654,9 @@ func (m *MockManager) rangeAppStartByKeys(kind models.Kind, keys []string, visit
 			if _, dup := seen[mk.Name]; dup {
 				continue
 			}
+			if skipAtAppStart(mk) {
+				continue
+			}
 			seen[mk.Name] = struct{}{}
 			cur := mk
 			if !visit(cur.Name, func() (*models.Mock, error) { return cur, nil }) {
@@ -657,6 +675,9 @@ func (m *MockManager) rangeAppStartByKeys(kind models.Kind, keys []string, visit
 // linear name scan while holding the round lock.
 func (m *MockManager) appStartPreAdmit(v *exactView, st *outsideState, mk *models.Mock) bool {
 	if v == nil || !v.atAppStart || st == nil || mk == nil || mk.Name == "" || mk.Kind == "" {
+		return false
+	}
+	if !v.isReusableWorkerMock(mk) && v.isLaterPauseAtAppStart(mk) {
 		return false
 	}
 	if m.lookupLiveOutsideMock(mk) != nil || st.lookupStaged(mk.Name) != nil {

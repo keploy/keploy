@@ -5504,6 +5504,9 @@ func (m *MockManager) filterWindowChunkIn(v *exactView, chunk []*models.Mock) []
 			if mk == nil {
 				continue
 			}
+			if !v.isReusableWorkerMock(mk) && v.isLaterPauseAtAppStart(mk) {
+				continue
+			}
 			if mk.Name != "" {
 				if v.holds(mk.Name) {
 					continue
@@ -8224,7 +8227,27 @@ func (m *MockManager) BackgroundRecordingsIn(call integrations.CallRound, kind m
 	if call.InTest() && provenswitch.ExactMatching() && in != nil && len(in.startup) > 0 {
 		return in.ofLeavingOut(kind, in.startup)
 	}
-	return in.of(kind)
+	recs := in.of(kind)
+	if !call.InTest() && len(recs) > 0 {
+		if v := m.activeReadView(); v != nil && v.atAppStart && v.startSchedule.Len() > 0 {
+			var filtered []models.BackgroundRecording
+			for i, rec := range recs {
+				if rec.Mock != nil && !v.isReusableWorkerMock(rec.Mock) && v.isLaterPauseAtAppStart(rec.Mock) {
+					if filtered == nil {
+						filtered = append(make([]models.BackgroundRecording, 0, len(recs)-1), recs[:i]...)
+					}
+					continue
+				}
+				if filtered != nil {
+					filtered = append(filtered, rec)
+				}
+			}
+			if filtered != nil {
+				return filtered
+			}
+		}
+	}
+	return recs
 }
 
 // StreamBackgroundRecordingsForKeysIn implements
