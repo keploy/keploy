@@ -572,10 +572,13 @@ func TestStreamWindowOutsideChangedCall_RandomParity_TwoLogins_TwoDatabases_Memo
 			key = "k:single:" + lg + ":" + dbn
 		}
 
-		// Filter in-memory slice to the exact same key (same scope as disk key stream).
+		// Filter in-memory slice to the exact same shape (key + login + db),
+		// matching how parsers scope candidates for ShapeKey.
 		var memKeySlice []*models.Mock
 		for _, m := range memCopies {
-			if m.Spec.Metadata["sf_key"] == key {
+			if m.Spec.Metadata["sf_key"] == key &&
+				m.Spec.Metadata["sf_login"] == lg &&
+				m.Spec.Metadata["sf_db"] == dbn {
 				memKeySlice = append(memKeySlice, m)
 			}
 		}
@@ -626,7 +629,9 @@ func TestStreamWindowOutsideChangedCall_RandomParity_TwoLogins_TwoDatabases_Memo
 		resAll, _, _ := mmDisk.OutsideTestPool(models.GENERIC)
 		var resKey []*models.Mock
 		for _, m := range resAll {
-			if m != nil && m.Spec.Metadata["sf_key"] == key {
+			if m != nil && m.Spec.Metadata["sf_key"] == key &&
+				m.Spec.Metadata["sf_login"] == lg &&
+				m.Spec.Metadata["sf_db"] == dbn {
 				resKey = append(resKey, m)
 			}
 		}
@@ -634,7 +639,9 @@ func TestStreamWindowOutsideChangedCall_RandomParity_TwoLogins_TwoDatabases_Memo
 		decD, err := integrations.StreamWindowOutsideChangedCall(
 			mmDisk, models.GENERIC, []string{key}, 256, inOpenTest, resKey, reqD, fbD,
 			func(m *models.Mock) (*models.Mock, bool) {
-				if m.Spec.Metadata["sf_key"] != key {
+				if m.Spec.Metadata["sf_key"] != key ||
+					m.Spec.Metadata["sf_login"] != lg ||
+					m.Spec.Metadata["sf_db"] != dbn {
 					return nil, false
 				}
 				return m, true
