@@ -566,7 +566,7 @@ func TestMySQL_OutsideRefusedWriteLatencyAndSecondLookReuse(t *testing.T) {
 		})
 	}
 	for i := 1; i <= 300; i++ {
-		at := t0.Add(time.Duration((i%60)*100+50) * time.Millisecond)
+		at := t0.Add(time.Duration(((i%59)+1)*100+50) * time.Millisecond)
 		m := nbMock(fmt.Sprintf("mock-ins-%d", i), i, models.LifetimePerTest,
 			map[string]string{"connID": fmt.Sprintf("%d", i%8), "database": "shop", "user": "root", "statementQuery": insSQL, "type": "mocks"},
 			at, nbExecReq(insSQL, int64(i), "alice", "order.paid"), nbOKResp(fmt.Sprintf("ok-%d", i), uint64(i)))
@@ -596,6 +596,10 @@ func TestMySQL_OutsideRefusedWriteLatencyAndSecondLookReuse(t *testing.T) {
 	})
 	mm.SetMocksWithWindow(nil, all, models.BaseTime, t0.Add(time.Hour))
 	mm.ServeExactBackground(models.RecordedWithS12Routing, bgNames, nil)
+	// Advance past tc-0 so the replay is in a between-tests gap (Pause 1+)
+	// where mock-ins-1..300 live rather than at app start.
+	mm.ServeExactTest("tc-0", nil)
+	mm.ReleaseExactTest("tc-0", t0.Add(25*time.Millisecond))
 	mm.ServeExactPool(models.PoolKeyNone, bgNames)
 
 	dc := &wire.DecodeContext{Database: "shop", Username: "root", StmtIDToQuery: map[uint32]string{1: insSQL}}
