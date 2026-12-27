@@ -30,12 +30,41 @@ type slowPathOnlyMockDB struct {
 	getSessHits *atomic.Int64
 }
 
+func collectMocksWithoutDeprecated(mm *proxy.MockManager) ([]*models.Mock, error) {
+	own, err := mm.GetPerTestMocksInWindow()
+	if err != nil {
+		return nil, err
+	}
+	startup, err := mm.GetStartupMocks()
+	if err != nil {
+		return nil, err
+	}
+	session, err := mm.GetSessionScopedMocks()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*models.Mock, 0, len(own)+len(startup)+len(session))
+	seen := make(map[*models.Mock]struct{}, len(own)+len(startup)+len(session))
+	for _, list := range [][]*models.Mock{own, startup, session} {
+		for _, mk := range list {
+			if mk == nil {
+				continue
+			}
+			if _, ok := seen[mk]; ok {
+				continue
+			}
+			seen[mk] = struct{}{}
+			out = append(out, mk)
+		}
+	}
+	return out, nil
+}
+
 func (s *slowPathOnlyMockDB) GetSessionMocks() ([]*models.Mock, error) {
 	if s.getSessHits != nil {
 		s.getSessHits.Add(1)
 	}
-	var reader integrations.MockReader = s.MockManager
-	return reader.GetSessionMocks()
+	return collectMocksWithoutDeprecated(s.MockManager)
 }
 func (s *slowPathOnlyMockDB) OutsideTestPool(models.Kind) ([]*models.Mock, []*models.Mock, bool) {
 	return nil, nil, false
@@ -499,8 +528,7 @@ func TestGeneric_OutsideAndOpenTest_FastVsSlow_Differential_Q17(t *testing.T) {
 		var used []string
 		// Check both IsRecordingUsed / IsOutsidePoolUsed and remaining mocks in session.
 		present := make(map[string]bool)
-		var reader integrations.MockReader = mm
-		if mocks, err := reader.GetSessionMocks(); err == nil {
+		if mocks, err := collectMocksWithoutDeprecated(mm); err == nil {
 			for _, m := range mocks {
 				if m != nil {
 					present[m.Name] = true
