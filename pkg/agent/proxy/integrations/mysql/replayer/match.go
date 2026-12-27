@@ -4954,7 +4954,8 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 					}
 				}
 			}
-			if len(openOutQueryCands) > 0 && (mysqlCommandIsWrite(req, decodeCtx) || len(maskedQueryPoolCands) > 0) {
+			if len(openOutQueryCands) > 0 && (mysqlCommandIsWrite(req, decodeCtx) || len(maskedQueryPoolCands) > 0) &&
+				(hasPauseSched || (len(openOutQueryCands) == 1 && isMySQLOutsideMockUnavailable(mockDb, openOutQueryCands[0].Name))) {
 				if hasOwnQueryCand {
 					// Own test recordings always take precedence over outside
 					// recordings; defer the outside decision until own matching
@@ -5656,7 +5657,8 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 						}
 					}
 				}
-				if len(openOutCands) > 0 && (mysqlCommandIsWrite(req, decodeCtx) || len(maskedExecPoolCands) > 0) {
+				if len(openOutCands) > 0 && (mysqlCommandIsWrite(req, decodeCtx) || len(maskedExecPoolCands) > 0) &&
+					(hasPauseSched || (len(openOutCands) == 1 && isMySQLOutsideMockUnavailable(mockDb, openOutCands[0].Name))) {
 					if hasOwnExecCand {
 						// Own test recordings always take precedence over
 						// outside recordings; defer the outside decision until
