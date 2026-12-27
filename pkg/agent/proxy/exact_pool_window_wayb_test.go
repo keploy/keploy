@@ -1315,10 +1315,10 @@ func TestExactPoolWindow_WayB_EvictionWholeOrNothing_PreservesOrder(t *testing.T
 			name: "gRPC",
 			kind: models.GRPC_EXPORT,
 			makePoll: func(name string, ts time.Time) *models.Mock {
-				return makeWayBGRPCMock(name, "/svc.Job/GetJobStatus", "1: \"job-1\"", ts)
+				return makeWayBGrpcMock(name, "/svc.Job/GetJobStatus", "1: \"job-1\"", ts)
 			},
 			makeOth: func(group, name, payload string, ts time.Time) *models.Mock {
-				return makeWayBGRPCMock(name, "/svc.Other/"+group, "1: \""+payload+"\"", ts)
+				return makeWayBGrpcMock(name, "/svc.Other/"+group, "1: \""+payload+"\"", ts)
 			},
 			pollKey: "@call:/svc.Job/GetJobStatus:1: \"job-1\"",
 			othKey:  func(group string) string { return "@m:/svc.Other/" + group },
@@ -1451,7 +1451,7 @@ func TestExactPoolWindow_WayB_EvictionWholeOrNothing_PreservesOrder(t *testing.T
 				mm.ServeExactPool("gap-1", poolNames)
 				served := make([]string, 0, 50)
 				for i := 0; i < 40; i++ {
-					nm, ok := wayBServeCall(t, mm, pw, sp.kind, sp.pollKey)
+					nm, ok := wayBServeCall(t, mm, sp.kind, sp.pollKey, func(*models.Mock) bool { return true }, false)
 					if !ok {
 						t.Fatalf("gap-1 poll %d missed (wayBOff=%v)", i, wayBOff)
 					}
@@ -1480,7 +1480,7 @@ func TestExactPoolWindow_WayB_EvictionWholeOrNothing_PreservesOrder(t *testing.T
 
 				// Step 7 (Gap 2): serve 10 more polls -> MUST get poll-00040..poll-00049.
 				for i := 0; i < 10; i++ {
-					nm, ok := wayBServeCall(t, mm, pw, sp.kind, sp.pollKey)
+					nm, ok := wayBServeCall(t, mm, sp.kind, sp.pollKey, func(*models.Mock) bool { return true }, false)
 					if !ok {
 						t.Fatalf("gap-2 poll %d missed (wayBOff=%v)", i, wayBOff)
 					}
@@ -1533,7 +1533,7 @@ func TestExactPoolWindow_WayB_EvictionWholeOrNothing_PreservesOrder(t *testing.T
 		for i := 0; i < nPolls; i++ {
 			nm := fmt.Sprintf("pb-poll-%05d", i)
 			poolNames = append(poolNames, nm)
-			if err := disk.Add(makeWayBGRPCMock(nm, "/svc.Job/GetJobStatus", "1: \"job-1\"", gap1Start.Add(time.Duration(i)*time.Millisecond))); err != nil {
+			if err := disk.Add(makeWayBGrpcMock(nm, "/svc.Job/GetJobStatus", "1: \"job-1\"", gap1Start.Add(time.Duration(i)*time.Millisecond))); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -1567,7 +1567,7 @@ func TestExactPoolWindow_WayB_EvictionWholeOrNothing_PreservesOrder(t *testing.T
 			t.Fatal(err)
 		}
 		for i := 0; i < 5; i++ {
-			nm, ok := wayBServeCall(t, mm, pw, models.GRPC_EXPORT, pollKey)
+			nm, ok := wayBServeCall(t, mm, models.GRPC_EXPORT, pollKey, func(*models.Mock) bool { return true }, false)
 			if !ok || nm != fmt.Sprintf("pb-poll-%05d", i) {
 				t.Fatalf("pre-evict poll %d got (%q,%v)", i, nm, ok)
 			}
@@ -1581,7 +1581,7 @@ func TestExactPoolWindow_WayB_EvictionWholeOrNothing_PreservesOrder(t *testing.T
 		if grpcRes != 0 || eqKey != "" || eqBytes != 0 {
 			t.Fatalf("Phase B must evict entire equal-giant group atomically: grpcRes=%d eqKey=%q eqBytes=%d", grpcRes, eqKey, eqBytes)
 		}
-		nm, ok := wayBServeCall(t, mm, pw, models.GRPC_EXPORT, pollKey)
+		nm, ok := wayBServeCall(t, mm, models.GRPC_EXPORT, pollKey, func(*models.Mock) bool { return true }, false)
 		if !ok || nm != "pb-poll-00005" {
 			t.Fatalf("post-Phase-B-evict poll got (%q,%v), want pb-poll-00005", nm, ok)
 		}
