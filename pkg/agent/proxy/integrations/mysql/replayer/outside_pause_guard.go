@@ -1040,13 +1040,25 @@ func decideMySQLOutsidePauseMock(
 					}
 				}
 			}
-			// Exhausted fitting cohort for a data-bearing write shape that has
-			// other workers' recordings: refuse rather than falling through to
-			// Pass 2 where a non-fitting sibling could be claimed.
-			if !inOpenTest && isWrite && len(fittingGroup) > 0 && len(nonFitCands) > 0 &&
-				allMySQLPauseCandsUsed(mockDb, fittingGroup) &&
-				mysqlPauseShapeAnswersHaveData(fittingGroup, nonFitCands) {
-				return nil, mysqlOutsidePauseRefused
+			// FallbackReleased with fitting recordings present: released choice
+			// looks ONLY at the fitting recordings (never offering, claiming,
+			// or ticking off another worker's non-fitting recording). When
+			// non-fitting sibling recordings also exist in the shape and none
+			// of the fitting recordings can answer, refuse rather than falling
+			// through to Pass 2 over the whole pool.
+			if !inOpenTest && isWrite && len(fittingGroup) > 0 {
+				fittingOnly := make([]*models.Mock, 0, len(fittingGroup))
+				for i := range fittingGroup {
+					if fittingGroup[i].mock != nil {
+						fittingOnly = append(fittingOnly, fittingGroup[i].mock)
+					}
+				}
+				if pm := pickMySQLOutsideChangedWriteMockWithEval(ctx, mockDb, gate, fittingOnly, liveSQL, req, liveStatementParams, decodeCtx, sharedEval); pm != nil {
+					return pm, mysqlOutsidePauseServed
+				}
+				if len(nonFitCands) > 0 {
+					return nil, mysqlOutsidePauseRefused
+				}
 			}
 			return nil, mysqlOutsidePauseFallbackReleased
 		case integrations.OutsidePauseRefuse:
@@ -1064,43 +1076,6 @@ func decideMySQLOutsidePauseMock(
 		}
 	}
 	return nil, mysqlOutsidePauseRefused
-}
-
-// allMySQLPauseCandsUsed reports whether every candidate in group has already
-// been marked used in either outside ledger.
-func allMySQLPauseCandsUsed(mockDb integrations.MockMemDb, group []mysqlOutsidePauseCand) bool {
-	for i := range group {
-		if group[i].mock != nil && !isMySQLOutsideUsedByEitherLedger(mockDb, group[i].mock.Name) {
-			return false
-		}
-	}
-	return true
-}
-
-// mysqlPauseShapeAnswersHaveData reports whether the recorded answers across
-// fitting and sibling candidates of a shape carry differing data (distinct
-// canonical answer bytes).
-func mysqlPauseShapeAnswersHaveData(fitting, siblings []mysqlOutsidePauseCand) bool {
-	var first []byte
-	haveFirst := false
-	check := func(list []mysqlOutsidePauseCand) bool {
-		for i := range list {
-			if list[i].mock == nil {
-				continue
-			}
-			ans := mysqlCanonicalAnswerBytes(list[i].mock)
-			if !haveFirst {
-				first = ans
-				haveFirst = true
-				continue
-			}
-			if string(ans) != string(first) {
-				return true
-			}
-		}
-		return false
-	}
-	return check(fitting) || check(siblings)
 }
 
 // pickMySQLNoDataOutsideRepeatMock serves the earliest unused recording of a

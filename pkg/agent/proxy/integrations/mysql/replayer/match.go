@@ -4635,7 +4635,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			// shape index before falling back to a full pool scan.
 			firstPass, windowPass = false, false
 			useShapeCands := false
-			if outsideKeyedPass && outsideSnap != nil && req.Header.Type == sCOM_QUERY &&
+			if outsideKeyedPass && !giantMySQL && outsideSnap != nil && req.Header.Type == sCOM_QUERY &&
 				!opts.fullScan && !opts.wholeWalk && opts.probed == nil && opts.examined == nil &&
 				(strictExact || opts.outsideSecondLook) {
 				isWriteCmd := slIsWriteCmd

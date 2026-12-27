@@ -2424,7 +2424,9 @@ func mysqlOutsideChangedAllowed(
 	if !effectiveWrite && !markedNoise && verdict == dynamicval.VerdictAppMinted &&
 		kind != dynamicval.KindTimestamp && m != nil &&
 		integrations.IsOutsideEveryTestRecording(mockDb, m) {
-		if !integrations.AllowSingleRecordedOutsideValue(mockDb, m) {
+		if !integrations.AllowSingleRecordedOutsideValue(mockDb, m) ||
+			isMySQLOutsideUsedByEitherLedger(mockDb, m.Name) ||
+			isMySQLMockServedInReplay(mockDb, m.Name) {
 			return false
 		}
 	}
