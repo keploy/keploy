@@ -4,6 +4,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
 
@@ -111,21 +112,38 @@ func (m *SyncMockManager) EndRecording() {
 	m.ended.calls.Store(0)
 	m.ended.said.Store(false)
 	// Deliver any late owned / startup / reusable mocks to their owners first
-	// (matching CloseOutChan), then rescue any genuinely unowned read-only
-	// mocks still sitting in m.buffer (e.g. from sampled-out or filtered-out
-	// cache-warming calls captured within StaleHorizon of stop) before clearing
-	// m.buffer and before the caller closes the mock stream with its end marker.
+	// (matching CloseOutChan), rescue eligible unowned read-only mocks into
+	// the read-through tier, and then save any remaining pre-stop buffered
+	// mocks that are outside open in-flight windows as between-tests
+	// recordings (owner "") while the output stream is still bound. Only mocks
+	// that cannot be saved (unbound/closed output or in-flight windows given
+	// up at stop) remain in m.buffer to be discarded, counted, named, and
+	// warned below.
+	stopAt := m.now()
 	m.FlushOwnedWindows()
-	m.flushUnownedReadThrough()
-	m.NoteStop(time.Now())
+	readThroughRescued := m.flushUnownedReadThroughMarked()
+	m.flushRemainingPreStopBeforeEnd(stopAt, readThroughRescued)
+	m.NoteStop(stopAt)
 	m.EndStoppedRecording()
 
 	m.mu.Lock()
 	mocks := len(m.buffer)
 	var countable uint64
+	var preStopCount uint64
+	var preStopNamed []string
+	var preStopSample []*models.Mock
 	for _, mk := range m.buffer {
 		if mk != nil && !mk.IsUndelivered() {
-			countable++
+			if _, savedRT := readThroughRescued[mk]; !savedRT {
+				countable++
+				if mk.Spec.ReqTimestampMock.IsZero() || !mk.Spec.ReqTimestampMock.After(stopAt) {
+					preStopCount++
+					if len(preStopNamed) < dropNamesMax {
+						preStopNamed = append(preStopNamed, formatDropName(mk, "buffered_at_recording_end"))
+						preStopSample = append(preStopSample, mk)
+					}
+				}
+			}
 		}
 		m.releaseBufferedStartup(mk)
 	}
@@ -151,9 +169,71 @@ func (m *SyncMockManager) EndRecording() {
 	m.mu.Unlock()
 	// No longer added: let go (SessionDrops).
 	m.totalAdded.Add(-int64(mocks))
+	if preStopCount > 0 {
+		m.endRecordingPreStopDrops.Add(preStopCount)
+		m.leftOut.Add(int64(preStopCount))
+		for _, mk := range preStopSample {
+			m.nameDrop(mk, "buffered_at_recording_end")
+		}
+		m.dropLogger().Warn("agent: the recording's client has ended its streams with pre-stop buffered mocks still undelivered; those mocks were discarded",
+			zap.Int("buffered_mocks_let_go", mocks),
+			zap.Uint64("buffered_mocks_dropped_before_stop", preStopCount),
+			zap.Strings("buffered_mocks_dropped_named", preStopNamed),
+			zap.Int("queued_mappings_let_go", len(queued)))
+		return
+	}
 	m.dropLogger().Info("agent: the recording's client has ended its streams; the agent captures none of the application's traffic until a recording starts",
 		zap.Int("buffered_mocks_let_go", mocks),
 		zap.Int("queued_mappings_let_go", len(queued)))
+}
+
+// flushRemainingPreStopBeforeEnd saves any remaining non-undelivered pre-stop
+// mocks still sitting in m.buffer (outside any open in-flight window and not
+// already saved via read-through) as between-tests recordings (owner "") when
+// the output stream is still bound. Mocks that cannot be saved (e.g. unbound
+// or closed output stream, or belonging to a still-open window) stay in
+// m.buffer so EndRecording counts, names, and warns them as dropped.
+func (m *SyncMockManager) flushRemainingPreStopBeforeEnd(stopAt time.Time, skip map[*models.Mock]struct{}) {
+	var toSave []ownedMock
+	m.mu.Lock()
+	outChanBound, _ := m.outChanStatus()
+	if !outChanBound || len(m.buffer) == 0 {
+		m.mu.Unlock()
+		return
+	}
+	openFrom, open := m.openFromLocked()
+	keepIdx := 0
+	for i := 0; i < len(m.buffer); i++ {
+		mk := m.buffer[i]
+		if mk == nil {
+			continue
+		}
+		if _, alreadySaved := skip[mk]; alreadySaved {
+			m.releaseBufferedStartup(mk)
+			continue
+		}
+		if mk.IsUndelivered() || (!mk.Spec.ReqTimestampMock.IsZero() && mk.Spec.ReqTimestampMock.After(stopAt)) {
+			m.buffer[keepIdx] = mk
+			keepIdx++
+			continue
+		}
+		if open && !mk.Spec.ReqTimestampMock.IsZero() && !mk.Spec.ReqTimestampMock.Before(openFrom) {
+			m.buffer[keepIdx] = mk
+			keepIdx++
+			continue
+		}
+		if mk.Name == "" {
+			mk.Name = "mock-" + generateRandomString(8)
+		}
+		m.releaseBufferedStartup(mk)
+		toSave = append(toSave, ownedMock{mock: mk})
+	}
+	clear(m.buffer[keepIdx:])
+	m.buffer = m.buffer[:keepIdx]
+	m.keepSettledLocked(keepIdx, m.settled.at[:0])
+	m.noteTaken(toSave)
+	m.mu.Unlock()
+	m.sendTaken(toSave)
 }
 
 // ResumeRecording ends an ended recording's state (EndRecording) as the next
