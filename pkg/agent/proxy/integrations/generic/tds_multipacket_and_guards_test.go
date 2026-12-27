@@ -512,15 +512,30 @@ func TestGeneric_TDSSelect_NeverRecordedUUIDRefusedInOwnUnusedTest(t *testing.T)
 		}
 	}
 
-	setupInTest := func(t *testing.T, testName string, own []*models.Mock) *proxy.MockManager {
+	setupInTestWithOther := func(t *testing.T, testName string, own, other []*models.Mock) *proxy.MockManager {
 		t.Helper()
 		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
 		t.Cleanup(mm.Close)
 		mm.SetExactMatching(true)
 		mm.SetAppClock(func(time.Time) (time.Time, bool) { return recAt.Add(time.Minute), true })
-		mm.SetMocksWithWindow(own, nil, recAt.Add(-time.Second), recAt.Add(time.Hour))
+		all := append(append([]*models.Mock(nil), own...), other...)
+		if len(other) > 0 {
+			mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+				for _, m := range all {
+					cp := m.DeepCopy()
+					if !visit(cp.Name, func() (*models.Mock, error) { return cp, nil }) {
+						break
+					}
+				}
+				return nil
+			})
+		}
+		mm.SetMocksWithWindow(all, nil, recAt.Add(-time.Second), recAt.Add(time.Hour))
 		mm.ServeExactTest(testName, own)
 		return mm
+	}
+	setupInTest := func(t *testing.T, testName string, own []*models.Mock) *proxy.MockManager {
+		return setupInTestWithOther(t, testName, own, nil)
 	}
 
 	mkSelectGUID := func(guid [16]byte) []byte {
@@ -547,12 +562,13 @@ func TestGeneric_TDSSelect_NeverRecordedUUIDRefusedInOwnUnusedTest(t *testing.T)
 		return mkCand2TDSMultiPacket(0x03, body, 4096)
 	}
 
-	t.Run("sp_executesql_0x24_guid_select_refuses_never_recorded_then_serves_exact", func(t *testing.T) {
+	t.Run("sp_executesql_0x24_guid_select_refuses_foreign_recorded_then_serves_exact", func(t *testing.T) {
 		mOwn := mkBinMock("tds-sel-guid-a", mkSelectGUID(guidA), []byte("ROW-CUST-A"), recAt)
-		mm := setupInTest(t, "test-1", []*models.Mock{mOwn})
+		mOther := mkBinMock("tds-sel-guid-b-other", mkSelectGUID(guidB), []byte("ROW-CUST-B"), recAt.Add(10*time.Second))
+		mm := setupInTestWithOther(t, "test-1", []*models.Mock{mOwn}, []*models.Mock{mOther})
 
 		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkSelectGUID(guidB)}, mm); err == nil && ok {
-			t.Fatalf("SELECT by never-recorded 0x24 GUID MUST refuse own unused recording, got resp=%+v", resp)
+			t.Fatalf("SELECT by another recording's 0x24 GUID MUST refuse own unused recording, got resp=%+v", resp)
 		}
 		okA, respA, errA := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkSelectGUID(guidA)}, mm)
 		if errA != nil || !okA || len(respA) == 0 || respA[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("ROW-CUST-A")) {
@@ -560,12 +576,13 @@ func TestGeneric_TDSSelect_NeverRecordedUUIDRefusedInOwnUnusedTest(t *testing.T)
 		}
 	})
 
-	t.Run("sp_executesql_0xa5_varbinary16_select_refuses_never_recorded_then_serves_exact", func(t *testing.T) {
+	t.Run("sp_executesql_0xa5_varbinary16_select_refuses_foreign_recorded_then_serves_exact", func(t *testing.T) {
 		mOwn := mkBinMock("tds-sel-bin16-a", mkSelectVarBin16(guidA), []byte("ROW-BIN-A"), recAt)
-		mm := setupInTest(t, "test-1", []*models.Mock{mOwn})
+		mOther := mkBinMock("tds-sel-bin16-b-other", mkSelectVarBin16(guidB), []byte("ROW-BIN-B"), recAt.Add(10*time.Second))
+		mm := setupInTestWithOther(t, "test-1", []*models.Mock{mOwn}, []*models.Mock{mOther})
 
 		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkSelectVarBin16(guidB)}, mm); err == nil && ok {
-			t.Fatalf("SELECT by never-recorded 0xA5 varbinary(16) UUID MUST refuse own unused recording, got resp=%+v", resp)
+			t.Fatalf("SELECT by another recording's 0xA5 varbinary(16) UUID MUST refuse own unused recording, got resp=%+v", resp)
 		}
 		okA, respA, errA := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkSelectVarBin16(guidA)}, mm)
 		if errA != nil || !okA || len(respA) == 0 || respA[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("ROW-BIN-A")) {
@@ -573,16 +590,17 @@ func TestGeneric_TDSSelect_NeverRecordedUUIDRefusedInOwnUnusedTest(t *testing.T)
 		}
 	})
 
-	t.Run("sql_batch_0x01_uuid_select_refuses_never_recorded_then_serves_exact", func(t *testing.T) {
+	t.Run("sql_batch_0x01_uuid_select_refuses_foreign_recorded_then_serves_exact", func(t *testing.T) {
 		uA := "11111111-2222-4333-8444-555555555551"
 		uB := "99999999-8888-4777-8666-555555555552"
 		reqA := mkCand2TDSMultiPacket(0x01, mkCand2UTF16LE("SELECT id, name FROM customers WHERE id = '"+uA+"'"), 4096)
 		reqB := mkCand2TDSMultiPacket(0x01, mkCand2UTF16LE("SELECT id, name FROM customers WHERE id = '"+uB+"'"), 4096)
 		mOwn := mkBinMock("tds-batch-uuid-a", reqA, []byte("ROW-BATCH-A"), recAt)
-		mm := setupInTest(t, "test-1", []*models.Mock{mOwn})
+		mOther := mkBinMock("tds-batch-uuid-b-other", reqB, []byte("ROW-BATCH-B"), recAt.Add(10*time.Second))
+		mm := setupInTestWithOther(t, "test-1", []*models.Mock{mOwn}, []*models.Mock{mOther})
 
 		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{reqB}, mm); err == nil && ok {
-			t.Fatalf("SQL batch SELECT by never-recorded UUID MUST refuse own unused recording, got resp=%+v", resp)
+			t.Fatalf("SQL batch SELECT by another recording's UUID MUST refuse own unused recording, got resp=%+v", resp)
 		}
 		okA, respA, errA := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{reqA}, mm)
 		if errA != nil || !okA || len(respA) == 0 || respA[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("ROW-BATCH-A")) {
@@ -590,7 +608,7 @@ func TestGeneric_TDSSelect_NeverRecordedUUIDRefusedInOwnUnusedTest(t *testing.T)
 		}
 	})
 
-	t.Run("sp_executesql_nvarchar_uuid_select_refuses_never_recorded_then_serves_exact", func(t *testing.T) {
+	t.Run("sp_executesql_nvarchar_uuid_select_refuses_foreign_recorded_then_serves_exact", func(t *testing.T) {
 		uA := "f47ac10b-58cc-4372-a567-0e02b2c3d479"
 		uB := "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"
 		mkSelText := func(u string) []byte {
@@ -601,10 +619,11 @@ func TestGeneric_TDSSelect_NeverRecordedUUIDRefusedInOwnUnusedTest(t *testing.T)
 			return mkCand2TDSMultiPacket(0x03, body, 4096)
 		}
 		mOwn := mkBinMock("tds-sel-nvc-uuid-a", mkSelText(uA), []byte("ROW-NVC-A"), recAt)
-		mm := setupInTest(t, "test-1", []*models.Mock{mOwn})
+		mOther := mkBinMock("tds-sel-nvc-uuid-b-other", mkSelText(uB), []byte("ROW-NVC-B"), recAt.Add(10*time.Second))
+		mm := setupInTestWithOther(t, "test-1", []*models.Mock{mOwn}, []*models.Mock{mOther})
 
 		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkSelText(uB)}, mm); err == nil && ok {
-			t.Fatalf("sp_executesql nvarchar UUID SELECT by never-recorded UUID MUST refuse, got resp=%+v", resp)
+			t.Fatalf("sp_executesql nvarchar UUID SELECT by another recording's UUID MUST refuse, got resp=%+v", resp)
 		}
 		okA, respA, errA := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkSelText(uA)}, mm)
 		if errA != nil || !okA || len(respA) == 0 || respA[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("ROW-NVC-A")) {
@@ -612,7 +631,7 @@ func TestGeneric_TDSSelect_NeverRecordedUUIDRefusedInOwnUnusedTest(t *testing.T)
 		}
 	})
 
-	t.Run("sp_execute_prepared_select_0x24_guid_refuses_never_recorded_then_serves_exact", func(t *testing.T) {
+	t.Run("sp_execute_prepared_select_0x24_guid_refuses_foreign_recorded_then_serves_exact", func(t *testing.T) {
 		prepBody := mkCand2RPCProcHeader(11) // sp_prepare
 		prepBody = append(prepBody, mkCand2RPCIntParam(0, 0x01)...)
 		prepBody = append(prepBody, mkCand2RPCNVarCharParam("@p1 uniqueidentifier")...)
@@ -627,14 +646,15 @@ func TestGeneric_TDSSelect_NeverRecordedUUIDRefusedInOwnUnusedTest(t *testing.T)
 		}
 		mPrep := mkBinMock("tds-prep-sel-guid", prepReq, mkCand2TDSRespHandle(7), recAt)
 		mExec := mkBinMock("tds-exec-sel-guid-a", mkExec(guidA), []byte("ROW-PREP-A"), recAt.Add(time.Millisecond))
-		mm := setupInTest(t, "test-1", []*models.Mock{mPrep, mExec})
+		mOther := mkBinMock("tds-exec-sel-guid-b-other", mkExec(guidB), []byte("ROW-PREP-B"), recAt.Add(10*time.Second))
+		mm := setupInTestWithOther(t, "test-1", []*models.Mock{mPrep, mExec}, []*models.Mock{mOther})
 
 		okP, _, errP := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{prepReq}, mm)
 		if errP != nil || !okP {
 			t.Fatalf("sp_prepare MUST serve: ok=%v err=%v", okP, errP)
 		}
 		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkExec(guidB)}, mm); err == nil && ok {
-			t.Fatalf("sp_execute prepared SELECT by never-recorded 0x24 GUID MUST refuse, got resp=%+v", resp)
+			t.Fatalf("sp_execute prepared SELECT by another recording's 0x24 GUID MUST refuse, got resp=%+v", resp)
 		}
 		okA, respA, errA := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkExec(guidA)}, mm)
 		if errA != nil || !okA || len(respA) == 0 || respA[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("ROW-PREP-A")) {
@@ -879,15 +899,27 @@ func TestGeneric_TDSSelect_SelfCreatedAndTemplatedIDs(t *testing.T) {
 	})
 
 	t.Run("b1_control_existing_row_in_select_response_refuses_foreign", func(t *testing.T) {
-		// SELECT returns existing row carrying guidA, followed by UPDATE guidA.
-		// Foreign guidB MUST still refuse because guidA already existed in the DB row.
+		// SELECT returns existing row carrying guidA, followed by UPDATE guidA;
+		// another recording in the set carries guidB -> real conflict MUST refuse.
 		respWithRow := append([]byte("ROW-EXISTING-"), guidA[:]...)
 		mSel := mkBinMock("upd-sel-0x24", mkSelectGUID(guidA), respWithRow, recAt, models.LifetimePerTest)
 		mUpd := mkBinMock("upd-upd-0x24", mkUpdateGUID(guidA), []byte("UPD-1-ROW"), recAt.Add(time.Millisecond), models.LifetimePerTest)
+		mOther := mkBinMock("upd-other-cust-b", mkSelectGUID(guidB), []byte("ROW-OTHER-B"), recAt.Add(10*time.Second), models.LifetimePerTest)
 		mm := setupInTest(t, "test-upd-ctrl", []*models.Mock{mSel, mUpd}, nil)
+		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			for _, m := range []*models.Mock{mSel, mUpd, mOther} {
+				cp := m.DeepCopy()
+				if !visit(cp.Name, func() (*models.Mock, error) { return cp, nil }) {
+					break
+				}
+			}
+			return nil
+		})
+		mm.SetMocksWithWindow([]*models.Mock{mSel, mUpd}, nil, models.BaseTime, recAt.Add(time.Hour))
+		mm.ServeExactTest("test-upd-ctrl", []*models.Mock{mSel, mUpd})
 
 		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkSelectGUID(guidB)}, mm); err == nil && ok {
-			t.Fatalf("foreign SELECT before UPDATE of existing row MUST refuse, got resp=%+v", resp)
+			t.Fatalf("foreign SELECT with another recording's UUID before UPDATE MUST refuse, got resp=%+v", resp)
 		}
 		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkSelectGUID(guidA)}, mm); err != nil || !ok || len(resp) == 0 {
 			t.Fatalf("exact recorded SELECT A afterwards MUST serve: ok=%v resp=%+v err=%v", ok, resp, err)
@@ -1196,7 +1228,8 @@ func TestGeneric_TDSSelect_BatchedInsertAndBindingConflictAndScale(t *testing.T)
 			t.Fatalf("SELECT before unparseable TVP/XML INSERT MUST serve: ok=%v resp=%+v err=%v", ok, resp, err)
 		}
 
-		// Control: unparseable 0x03 SELECT carrying idA is STILL a known read, NOT a write.
+		// Control: when idB belongs to another recording in the set, SELECT MUST
+		// still refuse own recording mSel1 (real cross-record conflict).
 		sel2Body := mkCand2RPCProcHeader(10)
 		sel2Body = append(sel2Body, mkCand2RPCNVarCharParam("SELECT id, doc FROM orders WHERE id = @p1 AND doc = @p2")...)
 		sel2Body = append(sel2Body, mkCand2RPCNVarCharParam("@p1 uniqueidentifier,@p2 xml")...)
@@ -1204,9 +1237,21 @@ func TestGeneric_TDSSelect_BatchedInsertAndBindingConflictAndScale(t *testing.T)
 		sel2Body = append(sel2Body, 0x00, 0x00, 0xF3, 0x01, 0x02, 0x03)
 		mSel1 := mkBinMock("tvp-sel-ctrl-1", mkSelectGUID(idA), []byte("EMPTY-0"), recAt)
 		mSel2 := mkBinMock("tvp-sel-ctrl-2", mkCand2TDSMultiPacket(0x03, sel2Body, 4096), []byte("ROW-2"), recAt.Add(time.Millisecond))
+		mOther := mkBinMock("tvp-sel-other-b", mkSelectGUID(idB), []byte("ROW-B"), recAt.Add(10*time.Second))
 		mmCtrl := setupInTest(t, "test-tvp-sel-ctrl", []*models.Mock{mSel1, mSel2})
+		mmCtrl.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			for _, m := range []*models.Mock{mSel1, mSel2, mOther} {
+				cp := m.DeepCopy()
+				if !visit(cp.Name, func() (*models.Mock, error) { return cp, nil }) {
+					break
+				}
+			}
+			return nil
+		})
+		mmCtrl.SetMocksWithWindow([]*models.Mock{mSel1, mSel2}, nil, models.BaseTime, recAt.Add(time.Hour))
+		mmCtrl.ServeExactTest("test-tvp-sel-ctrl", []*models.Mock{mSel1, mSel2})
 		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkSelectGUID(idB)}, mmCtrl); err == nil && ok {
-			t.Fatalf("SELECT followed only by unparseable SELECT MUST still refuse foreign UUID, got resp=%+v", resp)
+			t.Fatalf("SELECT with another recording's UUID MUST still refuse mSel1, got resp=%+v", resp)
 		}
 	})
 

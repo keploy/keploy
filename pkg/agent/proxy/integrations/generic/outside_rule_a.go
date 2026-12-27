@@ -2050,13 +2050,16 @@ func outsideRuleAViolatesReadFilterOnlyOneGuard(mockDb integrations.MockMemDb, c
 			continue
 		}
 		// Skip unnamed pure numbers (e.g. epoch parameters, offsets) unless
-		// bound to a TDS column/slot or refused by the shared guard.
+		// bound to a short TDS column/slot (never 18-digit .NET ticks).
 		isTDSSlot := strings.HasPrefix(liveSlots[i].key, "tds_")
-		if isPlainNumericWord(recSlots[i].val) && isPlainNumericWord(liveSlots[i].val) && !isTDSSlot {
-			continue
+		if isPlainNumericWord(recSlots[i].val) && isPlainNumericWord(liveSlots[i].val) {
+			if !isTDSSlot || (len(recSlots[i].val) >= 16 && len(liveSlots[i].val) >= 16) {
+				continue
+			}
 		}
 		v, k, _ := dynamicval.MatchFieldValueVerdict(liveSlots[i].field, recSlots[i].val, liveSlots[i].val, baseOpts)
-		if !integrations.AllowOutsideRecordingChangedValueWithKind(mockDb, cand, v, k, false, false) {
+		if isTDSSlot && isTDSReadUUIDPair(k, recSlots[i].val, liveSlots[i].val) &&
+			!integrations.AllowOutsideRecordingChangedValueWithKind(mockDb, cand, v, k, false, false) {
 			return true
 		}
 		if v != dynamicval.VerdictDifferent && (!isTDSSlot || v != dynamicval.VerdictUnclear) {

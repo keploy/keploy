@@ -988,6 +988,8 @@ type genericDynamicEchoState struct {
 	tdsPreparedSelectHandles     map[tdsConnHandleKey]bool
 	tdsPreparedSelectExecDigests map[[32]byte]struct{}
 	tdsPreparedHandleCols        map[tdsConnHandleKey]tdsPreparedHandleColsEntry
+	tdsSetUUIDOwners             map[string]string
+	tdsSetUUIDScanned            bool
 	inFlightLiveTakes            atomic.Int32
 	setNoticed                   bool
 	setUnclearNoticed            bool
@@ -1478,6 +1480,8 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 			s.tdsPreparedSelectHandles = nil
 			s.tdsPreparedSelectExecDigests = nil
 			s.tdsPreparedHandleCols = nil
+			s.tdsSetUUIDOwners = nil
+			s.tdsSetUUIDScanned = false
 		}
 		s.setNoticed = false
 		s.setUnclearNoticed = false
@@ -1531,6 +1535,8 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 			s.tdsPreparedSelectHandles = nil
 			s.tdsPreparedSelectExecDigests = nil
 			s.tdsPreparedHandleCols = nil
+			s.tdsSetUUIDOwners = nil
+			s.tdsSetUUIDScanned = false
 		}
 		s.setNoticed = false
 		s.setUnclearNoticed = false
@@ -1617,6 +1623,8 @@ func getGenericDynamicEcho(db integrations.MockMemDb) (*genericDynamicEchoState,
 			st.tdsPreparedSelectHandles = nil
 			st.tdsPreparedSelectExecDigests = nil
 			st.tdsPreparedHandleCols = nil
+			st.tdsSetUUIDOwners = nil
+			st.tdsSetUUIDScanned = false
 		}
 		st.setNoticed = false
 		st.setUnclearNoticed = false
@@ -2849,7 +2857,7 @@ func (s *genericDynamicEchoState) storeTDSReadUnboundMemo(scopeKey genericDynami
 	}
 }
 
-func (s *genericDynamicEchoState) getOrBuildTDSOwnSummary(scopeKey genericDynamicScopeKey, hasScope bool, m *models.Mock, db integrations.MockMemDb, echoEpoch uint64, scannedHandles *bool) *tdsOwnMockSummary {
+func (s *genericDynamicEchoState) getOrBuildTDSOwnSummary(scopeKey genericDynamicScopeKey, hasScope bool, m *models.Mock) *tdsOwnMockSummary {
 	if m == nil {
 		return &tdsOwnMockSummary{}
 	}
@@ -2863,7 +2871,7 @@ func (s *genericDynamicEchoState) getOrBuildTDSOwnSummary(scopeKey genericDynami
 		}
 		s.mu.Unlock()
 	}
-	sum := buildTDSOwnMockSummary(m, db, s, echoEpoch, scannedHandles)
+	sum := buildTDSOwnMockSummary(m)
 	if s != nil && hasScope {
 		s.mu.Lock()
 		sc := s.ensureScopeLocked(scopeKey)
@@ -4707,7 +4715,7 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 		opts := baseOpts
 		opts.RecordedAt = mock.Spec.ReqTimestampMock
 		opts.ClockZonePin = baseOpts.ClockZonePin.Clone()
-		var tdsReadAllow func(recVal string, isGUID bool) bool
+		var tdsReadAllow func(recVal, liveVal string, isGUID bool) bool
 		if candLivePrep != nil && len(candLivePrep.raw) >= 8 && (candLivePrep.raw[0] == 0x01 || candLivePrep.raw[0] == 0x03) {
 			tdsReadAllow = newTDSReadUnboundIDChecker(db, mock, tcsMocks, echo, echoEpoch, scopeKey, matchHasScope, opts)
 		}
@@ -5645,7 +5653,7 @@ func judgeGenericPairWithScopeAndDB(ctx context.Context, db integrations.MockMem
 	if db != nil && livePrep != nil {
 		writeLookup = newGenericWriteRandomCodeLookup(db, nil, echo, echoEpoch, livePrep)
 	}
-	var tdsReadAllow func(recVal string, isGUID bool) bool
+	var tdsReadAllow func(recVal, liveVal string, isGUID bool) bool
 	if livePrep != nil && len(livePrep.raw) >= 8 && (livePrep.raw[0] == 0x01 || livePrep.raw[0] == 0x03) {
 		tdsReadAllow = newTDSReadUnboundIDChecker(db, candMock, ownMocks, echo, echoEpoch, scopeKey, hasScope, opts)
 	}
@@ -5806,7 +5814,7 @@ type dynamicMatchSession struct {
 	tdsReadCommand            bool
 	tdsRecConnID              string
 	tdsEcho                   *genericDynamicEchoState
-	tdsAllowUnboundReadID     func(recVal string, isGUID bool) bool
+	tdsAllowUnboundReadID     func(recVal, liveVal string, isGUID bool) bool
 	writeRandomCodeLookup     func(fieldName, liveVal string, opts dynamicval.Options) bool
 }
 
@@ -6880,7 +6888,7 @@ func matchGenericDynamicPreparedWithWriteLookup(ctx context.Context, recPrep, li
 	return matchGenericDynamicPreparedWithLookups(ctx, recPrep, livePrep, opts, echo, scopeKey, hasScope, allowUnorderedArrays, noiseChecker, writeRandomCodeLookup, nil, totalWork)
 }
 
-func matchGenericDynamicPreparedWithLookups(ctx context.Context, recPrep, livePrep *preparedGenericPayload, opts dynamicval.Options, echo *genericDynamicEchoState, scopeKey genericDynamicScopeKey, hasScope bool, allowUnorderedArrays bool, noiseChecker *util.NoiseChecker, writeRandomCodeLookup func(fieldName, liveVal string, opts dynamicval.Options) bool, tdsAllowUnboundReadID func(recVal string, isGUID bool) bool, totalWork *int) dynamicMatchResult {
+func matchGenericDynamicPreparedWithLookups(ctx context.Context, recPrep, livePrep *preparedGenericPayload, opts dynamicval.Options, echo *genericDynamicEchoState, scopeKey genericDynamicScopeKey, hasScope bool, allowUnorderedArrays bool, noiseChecker *util.NoiseChecker, writeRandomCodeLookup func(fieldName, liveVal string, opts dynamicval.Options) bool, tdsAllowUnboundReadID func(recVal, liveVal string, isGUID bool) bool, totalWork *int) dynamicMatchResult {
 	if ctx != nil && ctx.Err() != nil {
 		return dynamicMatchResult{aborted: true}
 	}
