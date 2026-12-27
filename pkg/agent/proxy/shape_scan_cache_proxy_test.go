@@ -633,11 +633,13 @@ func TestRunSharedShapeScan_RealMockManager_HeldViewBoundaryAndWorkerViews(t *te
 		}
 	})
 
-	// B1(b): Two distinct scopedMockDb worker views (live=true -> distinct
-	// 2^62+ revisions) MUST NOT wipe warm cache on mm and MUST respect
-	// DefaultShapeScanMaxConcurrentBuilds when running uncached.
+	// B1(b): Two distinct scopedMockDb worker views in keploy mock replay mode
+	// (ExactServing=false, live=true -> distinct 2^62+ revisions) MUST NOT wipe
+	// warm cache on mm and MUST respect DefaultShapeScanMaxConcurrentBuilds
+	// when running uncached.
 	t.Run("two_worker_views_do_not_wipe_and_respect_build_cap", func(t *testing.T) {
 		mm := newMM(t)
+		mm.SetExactMatching(false)
 		key := integrations.ShapeScanKey{Kind: models.HTTP, SubKind: 12, Shape: "POST /orders worker-views"}
 		var normalBuilds atomic.Int32
 		warmRes, warmHit, warmErr := integrations.RunSharedShapeScan(
@@ -654,6 +656,12 @@ func TestRunSharedShapeScan_RealMockManager_HeldViewBoundaryAndWorkerViews(t *te
 
 		w1 := &scopedMockDb{MockMemDb: mm, live: true}
 		w2 := &scopedMockDb{MockMemDb: mm, live: true}
+		if r1, ok1 := integrations.OutsidePoolRevision(w1, models.HTTP); !ok1 || integrations.KeptGeneration(r1) {
+			t.Fatalf("expected non-kept rev on w1, got (%d, %v)", r1, ok1)
+		}
+		if r2, ok2 := integrations.OutsidePoolRevision(w2, models.HTTP); !ok2 || integrations.KeptGeneration(r2) {
+			t.Fatalf("expected non-kept rev on w2, got (%d, %v)", r2, ok2)
+		}
 		var activeWorker atomic.Int32
 		var peakWorker atomic.Int32
 		var wg sync.WaitGroup
