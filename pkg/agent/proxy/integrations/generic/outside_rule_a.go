@@ -365,7 +365,7 @@ func outsideRuleAStreamRecordedSetFallback(
 	var bestUnfMock *models.Mock
 	spentReader, hasSpentReader := mockDb.(integrations.StagingGenerations)
 	hadLoadErr := false
-	whole, err := integrations.RangeRecordedSet(mockDb, models.GENERIC, func(name string, load func() (*models.Mock, error)) bool {
+	whole, err := integrations.RangeRecordedSetForAppStart(mockDb, models.GENERIC, func(name string, load func() (*models.Mock, error)) bool {
 		if ctx != nil && ctx.Err() != nil {
 			return false
 		}

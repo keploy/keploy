@@ -209,7 +209,7 @@ func TestAppStartRedRow_RangeRecordedSet_BlocksLaterPauseAndTest1(t *testing.T) 
 			mm.SetMocksWithWindow([]*models.Mock{p0Rec, t1Rec, p1Rec}, nil, models.BaseTime, exactT0.Add(time.Hour))
 			mm.ServeExactPool(models.PoolKeyNone, []string{p0Rec.Name, p1Rec.Name, p1DiskRec.Name})
 
-			collectRange := func(reqOnly bool) []*models.Mock {
+			collectRange := func(reqOnly bool, wantWhole bool) []*models.Mock {
 				var got []*models.Mock
 				var whole bool
 				var rerr error
@@ -229,16 +229,17 @@ func TestAppStartRedRow_RangeRecordedSet_BlocksLaterPauseAndTest1(t *testing.T) 
 				} else {
 					whole, rerr = mm.RangeRecordedSet(tc.kind, visit)
 				}
-				if rerr != nil || !whole {
-					t.Fatalf("RangeRecordedSet(%s, reqOnly=%v): whole=%v err=%v", tc.kind, reqOnly, whole, rerr)
+				if rerr != nil || whole != wantWhole {
+					t.Fatalf("RangeRecordedSet(%s, reqOnly=%v): whole=%v wantWhole=%v err=%v", tc.kind, reqOnly, whole, wantWhole, rerr)
 				}
 				return got
 			}
 
 			// 1. Single caller at app start (both full and requestsOnly):
-			//    Pause 0 stays visible; Test 1, resident Pause 1, and disk-only Pause 1 MUST NOT be offered.
+			//    Pause 0 stays visible; Test 1, resident Pause 1, and disk-only Pause 1 MUST NOT be offered,
+			//    and whole MUST be false because later recordings were hidden.
 			for _, reqOnly := range []bool{false, true} {
-				got := collectRange(reqOnly)
+				got := collectRange(reqOnly, false)
 				assertContainsMock(t, "RangeRecordedSet(atAppStart)", got, p0Rec.Name)
 				assertExcludesMock(t, "RangeRecordedSet(atAppStart)", got, t1Rec.Name)
 				assertExcludesMock(t, "RangeRecordedSet(atAppStart)", got, p1Rec.Name)
@@ -255,7 +256,7 @@ func TestAppStartRedRow_RangeRecordedSet_BlocksLaterPauseAndTest1(t *testing.T) 
 				go func(idx int) {
 					defer wg.Done()
 					<-startCh
-					results[idx] = collectRange(idx == 1)
+					results[idx] = collectRange(idx == 1, false)
 				}(i)
 			}
 			close(startCh)
@@ -268,12 +269,12 @@ func TestAppStartRedRow_RangeRecordedSet_BlocksLaterPauseAndTest1(t *testing.T) 
 			}
 
 			// 3. After Test 1 runs and closes (Pause 1, atAppStart == false),
-			//    Pause 1 recordings (resident and disk-only) are visible cleanly.
+			//    Pause 1 recordings (resident and disk-only) are visible cleanly and whole=true.
 			mm.ServeExactTest("test-1", []*models.Mock{t1Rec})
 			mm.ReleaseExactTest("test-1", time.Now())
 			mm.ServeExactPool(models.PoolKeyNone, []string{p0Rec.Name, p1Rec.Name, p1DiskRec.Name})
 
-			gotPause1 := collectRange(false)
+			gotPause1 := collectRange(false, true)
 			assertContainsMock(t, "RangeRecordedSet(Pause 1)", gotPause1, p1Rec.Name)
 			assertContainsMock(t, "RangeRecordedSet(Pause 1)", gotPause1, p1DiskRec.Name)
 		})

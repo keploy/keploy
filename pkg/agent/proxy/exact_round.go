@@ -1650,17 +1650,14 @@ func (h *heldScope) noteStartRead() {
 }
 
 func (h *heldScope) StagingGeneration() uint64 {
-	h.noteStartRead()
 	return h.generation(h.MockManager.StagingGeneration())
 }
 
 func (h *heldScope) StagingGenerationByKind(kind models.Kind) uint64 {
-	h.noteStartRead()
 	return h.generation(h.MockManager.StagingGenerationByKind(kind))
 }
 
 func (h *heldScope) Revision() uint64 {
-	h.noteStartRead()
 	return h.generation(h.MockManager.Revision())
 }
 
@@ -2228,7 +2225,6 @@ var _ integrations.IsOutsideTestReader = (*heldScope)(nil)
 // staging has moved, and an integrations.ElsewhereGeneration-range value once
 // the held view has been replaced (via h.generation).
 func (h *heldScope) OutsidePoolRevision(kind models.Kind) uint64 {
-	h.noteStartRead()
 	if h.g.at.Epoch == 0 {
 		return h.MockManager.OutsidePoolRevision(kind)
 	}
@@ -2257,6 +2253,7 @@ var _ integrations.StagedStartupReader = (*heldScope)(nil)
 // walk stops once the staging moved, or the call's view was replaced
 // (viewGone).
 func (h *heldScope) RangeSessionMocksWithKey(ix *integrations.MockIndex, key string, fn func(*models.Mock) bool) error {
+	h.noteStartRead()
 	if h.moved() {
 		return nil
 	}
@@ -2270,10 +2267,12 @@ func (h *heldScope) GetConnectionMocks(connID string) ([]*models.Mock, error) {
 }
 
 func (h *heldScope) GetFilteredMocksByKind(kind models.Kind) ([]*models.Mock, error) {
+	h.noteStartRead()
 	return h.held(h.getFilteredMocksByKindIn(h.readView(), kind))
 }
 
 func (h *heldScope) GetUnFilteredMocksByKind(kind models.Kind) ([]*models.Mock, error) {
+	h.noteStartRead()
 	return h.held(h.getUnFilteredMocksByKindIn(h.readView(), kind))
 }
 

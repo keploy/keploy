@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/url"
 	"slices"
 	"sort"
 	"strconv"
@@ -1350,8 +1351,9 @@ type outsideState struct {
 	// in admitted so a subsequent late commit after that recording leaves the
 	// live trees still resolves in this epoch (a mid-epoch addition removed
 	// before anything resolved it is refused, matching the epoch-snapshot rule).
-	staged   map[string]*models.Mock
-	admitted sync.Map
+	staged      map[string]*models.Mock
+	admitted    sync.Map
+	admittedGen atomic.Uint64
 	// verifiedDisk caches lightweight immutable metadata (no payload pointers)
 	// for non-LifetimePerTest recordings decoded by MockManager's own on-disk
 	// rangers during this staging epoch, so app-start admission verifies in
@@ -1801,6 +1803,35 @@ func (st *outsideState) lookupStaged(name string) *models.Mock {
 	return nil
 }
 
+func (st *outsideState) storeAdmitted(name string, mk *models.Mock) {
+	if st == nil || name == "" || mk == nil {
+		return
+	}
+	if prev, loaded := st.admitted.Swap(name, mk); !loaded || prev != mk {
+		st.admittedGen.Add(1)
+	}
+}
+
+func (st *outsideState) loadOrStoreAdmitted(name string, mk *models.Mock) (*models.Mock, bool) {
+	if st == nil || name == "" || mk == nil {
+		return mk, false
+	}
+	actual, loaded := st.admitted.LoadOrStore(name, mk)
+	if !loaded {
+		st.admittedGen.Add(1)
+	}
+	return actual.(*models.Mock), loaded
+}
+
+func (st *outsideState) deleteAdmitted(name string) {
+	if st == nil || name == "" {
+		return
+	}
+	if _, loaded := st.admitted.LoadAndDelete(name); loaded {
+		st.admittedGen.Add(1)
+	}
+}
+
 // noteWindowAdmitted registers mocks inserted into m.unfiltered by
 // UnfilteredWindow (Slide, EnsureCohort, PinKind, AdmitServedMock) into the
 // current staging epoch's admitted set so late commits after a window slide
@@ -1819,7 +1850,7 @@ func (m *MockManager) noteWindowAdmitted(entries []treeBatchEntry) {
 			continue
 		}
 		if st.staged[e.mk.Name] == nil {
-			st.admitted.LoadOrStore(e.mk.Name, e.mk)
+			st.loadOrStoreAdmitted(e.mk.Name, e.mk)
 		}
 	}
 }
@@ -1840,7 +1871,7 @@ func (m *MockManager) notePoolWindowAdmitted(entries []treeBatchEntry) {
 			continue
 		}
 		if st.staged[e.mk.Name] == nil {
-			st.admitted.LoadOrStore(e.mk.Name, e.mk)
+			st.loadOrStoreAdmitted(e.mk.Name, e.mk)
 		}
 	}
 }
@@ -1859,7 +1890,7 @@ func (m *MockManager) forgetPoolWindowAdmitted(names []string) {
 	}
 	for _, name := range names {
 		if name != "" {
-			st.admitted.Delete(name)
+			st.deleteAdmitted(name)
 		}
 	}
 }
@@ -1931,7 +1962,7 @@ func (m *MockManager) resolveOutsideStagedIn(v *exactView, st *outsideState, mk 
 	}
 	if live := m.lookupLiveOutsideMock(mk); live != nil {
 		if st != nil && st.staged[live.Name] == nil {
-			st.admitted.Store(live.Name, live)
+			st.storeAdmitted(live.Name, live)
 		}
 		return live
 	}
@@ -1955,13 +1986,13 @@ func (m *MockManager) resolveOutsideStagedIn(v *exactView, st *outsideState, mk 
 			(v == nil || !v.atAppStart || ((meta.OrigLifetime != models.LifetimePerTest || meta.GlobalIdx < 0) && mk.TestModeInfo.Lifetime != models.LifetimePerTest)) &&
 			(meta.ReqTsNano == 0 || mk.Spec.ReqTimestampMock.UnixNano() == meta.ReqTsNano) {
 			if st != nil && st.matchDiskVerified(mk) {
-				actual, _ := st.admitted.LoadOrStore(mk.Name, mk)
-				return actual.(*models.Mock)
+				actual, _ := st.loadOrStoreAdmitted(mk.Name, mk)
+				return actual
 			}
 			if decoded, decErr := w.store.DecodeOffHeapMeta(meta); decErr == nil && decoded != nil {
 				if st != nil {
-					actual, _ := st.admitted.LoadOrStore(decoded.Name, decoded)
-					return actual.(*models.Mock)
+					actual, _ := st.loadOrStoreAdmitted(decoded.Name, decoded)
+					return actual
 				}
 				return decoded
 			}
@@ -1970,8 +2001,8 @@ func (m *MockManager) resolveOutsideStagedIn(v *exactView, st *outsideState, mk 
 	if pw := m.activeExactPoolWindow(); pw != nil {
 		if decoded, ok := pw.ResolveOffHeap(mk); ok {
 			if st != nil {
-				actual, _ := st.admitted.LoadOrStore(decoded.Name, decoded)
-				return actual.(*models.Mock)
+				actual, _ := st.loadOrStoreAdmitted(decoded.Name, decoded)
+				return actual
 			}
 			return decoded
 		}
@@ -2129,41 +2160,107 @@ func (m *MockManager) consumeOutsideOpt(mk *models.Mock, inTest bool, door outsi
 	return verdict
 }
 
+// startKeepBeforeBumpHook is a test-only seam invoked on app-start first-keep
+// right before bumpGapOrder so concurrency tests can deterministically force
+// out-of-order publication across concurrent first-keepers.
+var startKeepBeforeBumpHook atomic.Pointer[func(string)]
+
 func (m *MockManager) consumeOutsideOptAtStart(mk *models.Mock, inTest bool, door outsideRestoreDoor, atAppStart bool) (exactVerdict, bool) {
 	verdict, firstWindow, _, _ := m.consumeOutsideOptAtStartSeq(mk, inTest, door, atAppStart, false, false, 0)
 	return verdict, firstWindow
 }
 
-// isSQSAppStartRefusedWrite reports whether mk is a non-send AWS SQS write
-// over HTTP/HTTP2. SendMessage and SendMessageBatch return receipts without
-// application data and stay answered at start per policy; other SQS writes
-// (e.g. DeleteMessage, PurgeQueue, SetQueueAttributes) refuse extra repeats.
-func isSQSAppStartRefusedWrite(mk *models.Mock) bool {
+// sqsAppStartOp extracts the AWS SQS action name from an HTTP/HTTP2/SQS mock
+// (supporting JSON X-Amz-Target, Query/XML Action= in body or URL, and
+// MockCallKey fallback when HTTP request fields are absent). Returns "" for
+// non-SQS mocks with zero heap allocations on the common non-SQS path.
+func sqsAppStartOp(mk *models.Mock) string {
 	if mk == nil {
-		return false
+		return ""
 	}
-	if key := models.MockCallKey(mk); strings.HasPrefix(key, "sqs|") {
-		if strings.HasPrefix(key, "sqs|sendmessage|") || strings.HasPrefix(key, "sqs|sendmessagebatch|") {
-			return false
-		}
-		return true
+	switch mk.Kind {
+	case models.HTTP, models.HTTP2, models.Kind("SQS"):
+	default:
+		return ""
 	}
 	var headers map[string]string
+	var rawURL, body string
+	hasHTTP := false
 	if mk.Spec.HTTPReq != nil {
+		hasHTTP = true
 		headers = mk.Spec.HTTPReq.Header
+		rawURL = mk.Spec.HTTPReq.URL
+		body = mk.Spec.HTTPReq.Body
 	} else if mk.Spec.HTTP2Req != nil {
+		hasHTTP = true
 		headers = mk.Spec.HTTP2Req.Headers
+		rawURL = mk.Spec.HTTP2Req.URL
+		body = mk.Spec.HTTP2Req.Body
 	}
 	for k, v := range headers {
 		if strings.EqualFold(strings.TrimSpace(k), "x-amz-target") {
 			val := strings.TrimSpace(v)
 			if strings.HasPrefix(val, "AmazonSQS.") {
-				op := strings.TrimPrefix(val, "AmazonSQS.")
-				return op != "SendMessage" && op != "SendMessageBatch"
+				return strings.TrimPrefix(val, "AmazonSQS.")
 			}
 		}
 	}
+	if strings.Contains(body, "Action=") {
+		if vals, err := url.ParseQuery(body); err == nil {
+			if a := strings.TrimSpace(vals.Get("Action")); a != "" {
+				return a
+			}
+		}
+	}
+	if idx := strings.IndexByte(rawURL, '?'); idx >= 0 && strings.Contains(rawURL[idx+1:], "Action=") {
+		if vals, err := url.ParseQuery(rawURL[idx+1:]); err == nil {
+			if a := strings.TrimSpace(vals.Get("Action")); a != "" {
+				return a
+			}
+		}
+	}
+	if !hasHTTP {
+		if key := models.MockCallKey(mk); strings.HasPrefix(key, "sqs|") {
+			rest := strings.TrimPrefix(key, "sqs|")
+			if sep := strings.IndexByte(rest, '|'); sep > 0 {
+				return rest[:sep]
+			}
+		}
+	}
+	return ""
+}
+
+// isAppStartNoDataAck reports whether mk's recorded answer carries no
+// application data (such as AWS SQS DeleteMessage, DeleteMessageBatch,
+// ChangeMessageVisibility, ChangeMessageVisibilityBatch, SendMessage, and
+// SendMessageBatch). Data-free answers are never hidden at app start and never
+// refused on extra repeats at app start.
+func isAppStartNoDataAck(mk *models.Mock) bool {
+	if mk == nil || models.IsMessageDelivery(mk) {
+		return false
+	}
+	if op := sqsAppStartOp(mk); op != "" {
+		switch strings.ToLower(op) {
+		case "deletemessage", "deletemessagebatch",
+			"changemessagevisibility", "changemessagevisibilitybatch",
+			"sendmessage", "sendmessagebatch":
+			return true
+		}
+	}
 	return false
+}
+
+// isSQSAppStartRefusedWrite reports whether mk is a state-mutating AWS SQS
+// write whose answer is not a data-free ack/receipt (e.g. PurgeQueue,
+// SetQueueAttributes, DeleteQueue). Data-free SQS acks/receipts (SendMessage,
+// SendMessageBatch, DeleteMessage, DeleteMessageBatch,
+// ChangeMessageVisibility, ChangeMessageVisibilityBatch) stay answered at
+// start.
+func isSQSAppStartRefusedWrite(mk *models.Mock) bool {
+	if sqsAppStartOp(mk) == "" {
+		return false
+	}
+	return !isAppStartNoDataAck(mk)
 }
 
 // isAppStartRefusedWrite reports whether mk is a known write on one of the
@@ -2183,22 +2280,22 @@ func isAppStartRefusedWrite(st *outsideState, mk *models.Mock) bool {
 	switch mk.Kind {
 	case models.MySQL, models.Mongo, models.Postgres, models.PostgresV2, models.PostgresV3, models.GRPC_EXPORT, models.Kind("ZooKeeper"):
 		return true
-	case models.HTTP, models.HTTP2:
+	case models.HTTP, models.HTTP2, models.Kind("SQS"):
 		return isSQSAppStartRefusedWrite(mk)
 	default:
 		return false
 	}
 }
 
-func (m *MockManager) consumeOutsideOptAtStartSeq(mk *models.Mock, inTest bool, door outsideRestoreDoor, atAppStart, repeatAtStart, hasCallerSeq bool, callerSeq uint64) (exactVerdict, bool, bool, uint64) {
+func (m *MockManager) consumeOutsideOptAtStartSeq(mk *models.Mock, inTest bool, door outsideRestoreDoor, atAppStart, repeatAtStart, hasCallerSeq bool, callerSeq uint64) (exactVerdict, bool, *outsideState, bool) {
 	st := m.outsideNow()
 	if st == nil {
-		return exactRefused, false, false, 0
+		return exactRefused, false, nil, false
 	}
 	staged := m.resolveOutsideStaged(st, mk)
 	if staged == nil || staged.Kind != mk.Kind || !staged.Spec.ReqTimestampMock.Equal(mk.Spec.ReqTimestampMock) ||
 		!staged.Spec.ResTimestampMock.Equal(mk.Spec.ResTimestampMock) {
-		return exactRefused, false, false, 0
+		return exactRefused, false, nil, false
 	}
 	// Evaluate the exact same spent predicate used by reads (outsideSpent)
 	// under spendMu and commit spend sets ONLY once the verdict is served, so
@@ -2211,23 +2308,26 @@ func (m *MockManager) consumeOutsideOptAtStartSeq(mk *models.Mock, inTest bool, 
 	st.spendMu.Lock()
 	if outsideSpent(st, series, trails, mk.Name, inTest, inTest) {
 		st.spendMu.Unlock()
-		return exactRefused, false, false, 0
+		return exactRefused, false, nil, false
 	}
-	firstKept := false
-	var nextKeepSeq uint64
+	var keptSt *outsideState
+	alreadyKept := false
 	if !inTest && repeatAtStart && !once && !deliv && !isBootSingleConsume(staged) && !isAppStartRefusedWrite(st, staged) {
 		if keptSeq, wasKept := st.keptAtSeq[mk.Name]; wasKept {
-			if hasCallerSeq && callerSeq < keptSeq {
+			if keptSeq == 0 || (hasCallerSeq && callerSeq < keptSeq) {
 				st.spendMu.Unlock()
-				return exactRefused, false, false, 0
+				return exactRefused, false, nil, false
 			}
+			alreadyKept = true
 		} else {
-			nextKeepSeq = m.exact.startKeepSeq.Load() + 1
 			if st.keptAtSeq == nil {
 				st.keptAtSeq = make(map[string]uint64, 8)
 			}
-			st.keptAtSeq[mk.Name] = nextKeepSeq
-			firstKept = true
+			// Sentinel 0 blocks repeats until bumpGapOrder +
+			// bumpOutsidePoolRevisionKind finish and publish a monotonic
+			// sequence via startKeepSeq.Add(1).
+			st.keptAtSeq[mk.Name] = 0
+			keptSt = st
 		}
 	}
 	if once {
@@ -2279,7 +2379,7 @@ func (m *MockManager) consumeOutsideOptAtStartSeq(mk *models.Mock, inTest bool, 
 		}
 	}
 	st.spendMu.Unlock()
-	return exactServed, firstWindow, firstKept, nextKeepSeq
+	return exactServed, firstWindow, keptSt, alreadyKept
 }
 
 // isStartupBandMock reports whether mk belongs to the set's reusable startup
@@ -2408,8 +2508,8 @@ func (m *MockManager) checkOutsideKeepingSeq(mk *models.Mock, atAppStart, hasCal
 		st.spendMu.Unlock()
 		return exactRefused, nil
 	}
-	if hasCallerSeq {
-		if keptSeq, ok := st.keptAtSeq[mk.Name]; ok && callerSeq < keptSeq {
+	if keptSeq, ok := st.keptAtSeq[mk.Name]; ok {
+		if keptSeq == 0 || (hasCallerSeq && callerSeq < keptSeq) {
 			st.spendMu.Unlock()
 			return exactRefused, nil
 		}
@@ -2664,9 +2764,17 @@ func (v *exactView) orderUsedLastWithCursorHint(in []*models.Mock, includeKept b
 		return in
 	}
 	if v.atAppStart && v.startSchedule.Len() > 0 {
-		// Fast O(1) check: when nothing has been used/claimed yet, recordings
-		// are already in ascending recorded order (Pause 0 before Test 1 /
-		// Pause 1+), so skip the split with zero scans and zero allocations.
+		hasPause0, hasLater, misordered := false, false, false
+		for _, mk := range in {
+			if v.isPostStartAtAppStart(mk) {
+				hasLater = true
+			} else {
+				hasPause0 = true
+				if hasLater {
+					misordered = true
+				}
+			}
+		}
 		e := v.epoch.Load()
 		hasUsed := false
 		if v.outside != nil {
@@ -2679,19 +2787,10 @@ func (v *exactView) orderUsedLastWithCursorHint(in []*models.Mock, includeKept b
 		if !hasUsed && v.installed.Epoch == e && (len(v.undatedClaimed) > 0 || len(v.poolOwnedClaimed) > 0) {
 			hasUsed = true
 		}
-		if !hasUsed {
+		// Fast O(1)-alloc return ONLY when nothing is used/claimed AND no
+		// post-start exempt mock precedes a Pause-0 mock.
+		if !hasUsed && !misordered {
 			return in
-		}
-		hasPause0, hasLater := false, false
-		for _, mk := range in {
-			if v.isPostStartAtAppStart(mk) {
-				hasLater = true
-			} else {
-				hasPause0 = true
-			}
-			if hasPause0 && hasLater {
-				break
-			}
 		}
 		if hasPause0 && hasLater {
 			pause0 := make([]*models.Mock, 0, len(in))
@@ -2709,6 +2808,9 @@ func (v *exactView) orderUsedLastWithCursorHint(in []*models.Mock, includeKept b
 			out = append(out, p0...)
 			out = append(out, l1...)
 			return out
+		}
+		if !hasUsed {
+			return in
 		}
 	}
 	return v.orderUsedLastBand(in, includeKept, mayHaveCursor)
@@ -3997,6 +4099,7 @@ type recordingSource struct {
 	stagedDisk        AppStartDiskSource
 	stagedAllOnDisk   bool
 	resIdx            *appStartResidentCache
+	diskKeyCache      *appStartDiskKeyCache
 }
 
 func (r *recordingSource) pendingStagedLocked() RecordingSource {
@@ -5534,14 +5637,78 @@ func (m *MockManager) InPool(mk *models.Mock) (pool, known bool) {
 	return m.inPoolIn(m.activeReadView(), mk)
 }
 
+// resolveMockForAppStartCheck resolves a name-only probe (zero timestamps,
+// e.g. &models.Mock{Name: name}) to its real staged recording across live
+// views, outsideState, resident trees, and off-heap disk windows so app-start
+// visibility checks (InPool, IsAppStartHidden) never treat a later-pause
+// per-test recording as untimed.
+func (m *MockManager) resolveMockForAppStartCheck(v *exactView, mk *models.Mock) *models.Mock {
+	if m == nil || mk == nil || mk.Name == "" {
+		return nil
+	}
+	name := mk.Name
+	kind := mk.Kind
+	if v != nil && v.index != nil {
+		if pos, ok := v.index[name]; ok && pos >= 0 && pos < len(v.owned) {
+			if cand := v.owned[pos]; cand != nil && (kind == "" || cand.Kind == kind) {
+				return cand
+			}
+		}
+	}
+	if st := m.outsideNow(); st != nil && st.epoch == m.stagingEpoch.Load() {
+		if cand := st.lookupStaged(name); cand != nil && (kind == "" || cand.Kind == kind) {
+			return cand
+		}
+	}
+	for _, tr := range []*TreeDb{m.startupTree(), m.filteredTree(), m.unfilteredTree()} {
+		if tr == nil {
+			continue
+		}
+		if cand, indexed := tr.findByNameAndKind(name, kind); indexed {
+			if cand != nil {
+				return cand
+			}
+			continue
+		}
+		for _, cand := range m.treeValues(tr, kind) {
+			if cand != nil && cand.Name == name && (kind == "" || cand.Kind == kind) {
+				return cand
+			}
+		}
+	}
+	if pw := m.activeExactPoolWindow(); pw != nil && pw.store != nil {
+		if meta, ok, err := pw.store.LookupEntryMetaByName(name); err == nil && ok && (kind == "" || meta.Kind == kind) {
+			if decoded, derr := pw.store.DecodeOffHeapMeta(meta); derr == nil && decoded != nil {
+				return decoded
+			}
+		}
+	}
+	if w := m.activeUnfilteredWindow(); w != nil && w.store != nil {
+		if meta, ok, err := w.store.LookupEntryMetaByName(name); err == nil && ok && (kind == "" || meta.Kind == kind) {
+			if decoded, derr := w.store.DecodeOffHeapMeta(meta); derr == nil && decoded != nil {
+				return decoded
+			}
+		}
+	}
+	return nil
+}
+
 func (m *MockManager) inPoolIn(v *exactView, mk *models.Mock) (pool, known bool) {
 	set := m.exact.poolNames.Load()
 	if set == nil || mk == nil {
 		return false, false
 	}
 	_, pool = (*set)[mk.Name]
-	if pool && v != nil && !v.isReusableWorkerMock(mk) && v.isLaterPauseAtAppStart(mk) {
-		return false, true
+	if pool && v != nil && v.atAppStart && v.startSchedule.Len() > 0 {
+		check := mk
+		if check.Spec.ReqTimestampMock.IsZero() && check.Spec.ResTimestampMock.IsZero() && check.Name != "" {
+			if resolved := m.resolveMockForAppStartCheck(v, check); resolved != nil {
+				check = resolved
+			}
+		}
+		if !v.isReusableWorkerMock(check) && v.isLaterPauseAtAppStart(check) {
+			return false, true
+		}
 	}
 	return pool, true
 }
@@ -7326,7 +7493,7 @@ func (v *exactView) keepPerTestFromShown(staged, teardown []*models.Mock, teardo
 	hasOutsideSpent := st.anySpent()
 	hasLearned := v.kept != nil && v.kept.cur.Load() != nil
 	if !hasSpent && !hasOutsideSpent && !hasLearned {
-		res := v.orderUsedLastWithCursorHint(all, false, mayHaveCursor)
+		res := v.orderUsedLastWithCursorHint(all, v.atAppStart && v.startSchedule.Len() > 0, mayHaveCursor)
 		if cloneForCaller && len(res) > 0 && ((len(staged) > 0 && &res[0] == &staged[0]) || (len(teardown) > 0 && &res[0] == &teardown[0])) {
 			cp := make([]*models.Mock, len(res))
 			copy(cp, res)
@@ -7373,7 +7540,7 @@ func (v *exactView) keepPerTestFromShown(staged, teardown []*models.Mock, teardo
 	if useSpentMap {
 		v.spentMu.RUnlock()
 	}
-	return v.orderUsedLastWithCursorHint(out, false, mayHaveCursor)
+	return v.orderUsedLastWithCursorHint(out, v.atAppStart && v.startSchedule.Len() > 0, mayHaveCursor)
 }
 
 // afterTests reports whether a per-test read in v reads the set's teardown
@@ -8028,7 +8195,7 @@ func (v *exactView) reusableWithMode(kind models.Kind, out []*models.Mock, show 
 							stagedRes = filtered
 						}
 					}
-					res := v.orderUsedLastWithCursorHint(stagedRes, false, mayHaveCursor)
+					res := v.orderUsedLastWithCursorHint(stagedRes, v.atAppStart && v.startSchedule.Len() > 0, mayHaveCursor)
 					if len(out) > 0 {
 						return append(out, res...)
 					}
@@ -8083,7 +8250,7 @@ func (v *exactView) reusableWithMode(kind models.Kind, out []*models.Mock, show 
 				if useSpentMap {
 					v.spentMu.RUnlock()
 				}
-				res := v.orderUsedLastWithCursorHint(stagedOut, false, mayHaveCursor)
+				res := v.orderUsedLastWithCursorHint(stagedOut, v.atAppStart && v.startSchedule.Len() > 0, mayHaveCursor)
 				if len(out) > 0 {
 					return append(out, res...)
 				}
@@ -8231,34 +8398,8 @@ func (m *MockManager) outsideTestPoolIn(v *exactView, kind models.Kind) (pool, a
 		// kind across startup, filtered, and unfiltered trees, excluding any
 		// held post-boot answer-placed mocks and any ahead recordings.
 		stTree := m.startupTree()
-		var stVals, filtVals, unfiltVals []*models.Mock
-		if stTree != nil {
-			stVals = m.treeValues(stTree, kind)
-		}
-		filtVals = m.treeValues(m.filteredTree(), kind)
-		unfiltVals = m.treeValues(m.unfilteredTree(), kind)
-		est := len(stVals) + len(filtVals) + len(unfiltVals)
-		var onlyTree *TreeDb
-		nonEmptyTrees := 0
-		if len(stVals) > 0 {
-			nonEmptyTrees++
-			onlyTree = stTree
-		}
-		if len(filtVals) > 0 {
-			nonEmptyTrees++
-			onlyTree = m.filteredTree()
-		}
-		if len(unfiltVals) > 0 {
-			nonEmptyTrees++
-			onlyTree = m.unfilteredTree()
-		}
-		var held map[string]struct{}
-		var seenName map[string]struct{}
-		if nonEmptyTrees > 1 || (onlyTree != nil && onlyTree.hasDuplicateNames()) {
-			seenName = make(map[string]struct{}, est)
-		}
-		var seenPtr map[*models.Mock]struct{}
-		pool = make([]*models.Mock, 0, est)
+		filtTree := m.filteredTree()
+		unfiltTree := m.unfilteredTree()
 		var startCutoff time.Time
 		var hasSessionCalls, hasStagedAtStaging, hasCarryOver, hasReusable bool
 		if v.startSchedule.Len() > 0 {
@@ -8268,11 +8409,59 @@ func (m *MockManager) outsideTestPoolIn(v *exactView, kind models.Kind) (pool, a
 			hasCarryOver = models.CarryOverRegistered()
 			hasReusable = len(v.reusableWorker) > 0 || len(v.reusableWorkerRules) > 0
 		}
+		var stVals, filtVals, unfiltVals []*models.Mock
+		preFiltered := !bootEarlyStopDisabled.Load()
+		if preFiltered {
+			rulesGen := models.MockRulesGeneration()
+			var reusableFn func(*models.Mock) bool
+			var reusableViewID uint64
+			if hasReusable {
+				reusableFn = v.isReusableWorkerMock
+				reusableViewID = v.viewID
+			}
+			if stTree != nil {
+				stVals = stTree.bootAppStartValues(kind, startCutoff, hasSessionCalls, hasStagedAtStaging, hasCarryOver, rulesGen, reusableViewID, reusableFn)
+			}
+			if filtTree != nil {
+				filtVals = filtTree.bootAppStartValues(kind, startCutoff, hasSessionCalls, hasStagedAtStaging, hasCarryOver, rulesGen, reusableViewID, reusableFn)
+			}
+			if unfiltTree != nil {
+				unfiltVals = unfiltTree.bootAppStartValues(kind, startCutoff, hasSessionCalls, hasStagedAtStaging, hasCarryOver, rulesGen, reusableViewID, reusableFn)
+			}
+		} else {
+			if stTree != nil {
+				stVals = m.treeValues(stTree, kind)
+			}
+			filtVals = m.treeValues(filtTree, kind)
+			unfiltVals = m.treeValues(unfiltTree, kind)
+		}
+		est := len(stVals) + len(filtVals) + len(unfiltVals)
+		var onlyTree *TreeDb
+		nonEmptyTrees := 0
+		if len(stVals) > 0 {
+			nonEmptyTrees++
+			onlyTree = stTree
+		}
+		if len(filtVals) > 0 {
+			nonEmptyTrees++
+			onlyTree = filtTree
+		}
+		if len(unfiltVals) > 0 {
+			nonEmptyTrees++
+			onlyTree = unfiltTree
+		}
+		var held map[string]struct{}
+		var seenName map[string]struct{}
+		if nonEmptyTrees > 1 || (onlyTree != nil && onlyTree.hasDuplicateNames()) {
+			seenName = make(map[string]struct{}, est)
+		}
+		var seenPtr map[*models.Mock]struct{}
+		pool = make([]*models.Mock, 0, est)
 		appendBoot := func(mk *models.Mock, checkServes bool) {
 			if mk == nil || (kind != "" && mk.Kind != kind) {
 				return
 			}
-			if !startCutoff.IsZero() && (!hasReusable || !v.isReusableWorkerMock(mk)) &&
+			if !preFiltered && !startCutoff.IsZero() && (!hasReusable || !v.isReusableWorkerMock(mk)) &&
 				isLaterPauseAtCutoffFast(mk, startCutoff, hasSessionCalls, hasStagedAtStaging, hasCarryOver) {
 				return
 			}
@@ -8498,6 +8687,9 @@ func isLaterPauseAtCutoffFast(mk *models.Mock, firstWindowStart time.Time, hasSe
 	if mk.TestModeInfo.Lifetime != models.LifetimePerTest || mk.IsProtocolPhase() {
 		return false
 	}
+	if isAppStartNoDataAck(mk) {
+		return false
+	}
 	if f := mk.Spec.Fault; f != nil && f.OpenAtStop {
 		return false
 	}
@@ -8698,8 +8890,8 @@ func (m *MockManager) resolveAppStartDiskMock(v *exactView, st *outsideState, mk
 		return nil
 	}
 	if st != nil && st.matchDiskVerified(mk) {
-		actual, _ := st.admitted.LoadOrStore(mk.Name, mk)
-		return actual.(*models.Mock)
+		actual, _ := st.loadOrStoreAdmitted(mk.Name, mk)
+		return actual
 	}
 	m.exact.ofKind.mu.Lock()
 	src := m.exact.ofKind.staged
@@ -8737,8 +8929,8 @@ func (m *MockManager) resolveAppStartDiskMock(v *exactView, st *outsideState, mk
 		return nil
 	}
 	if st != nil {
-		actual, _ := st.admitted.LoadOrStore(found.Name, found)
-		return actual.(*models.Mock)
+		actual, _ := st.loadOrStoreAdmitted(found.Name, found)
+		return actual
 	}
 	return found
 }
@@ -9518,21 +9710,34 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 			hasCallerSeq = true
 			callerSeq = m.exact.lastBareReadSeq.Load()
 		}
-		verdict, firstWindow, firstKept, nextKeepSeq := m.consumeOutsideOptAtStartSeq(mk, false, outsideDoor, readV.atAppStart, repeatAtStart, hasCallerSeq, callerSeq)
+		verdict, firstWindow, keptSt, alreadyKept := m.consumeOutsideOptAtStartSeq(mk, false, outsideDoor, readV.atAppStart, repeatAtStart, hasCallerSeq, callerSeq)
 		v.mu.Unlock()
 		if verdict != exactServed {
 			return verdict, nil, nil
 		}
-		if firstKept {
-			// Advance gap order and outside-pool revisions BEFORE publishing
-			// startKeepSeq so no concurrent reader can observe the new sequence
-			// with a stale cached pool order.
-			m.bumpGapOrder(mk.Kind)
-			m.bumpOutsidePoolRevisionKind(mk.Kind)
-			m.exact.startKeepSeq.Store(nextKeepSeq)
+		if !alreadyKept {
+			m.takeLocked(integrations.Take{Mock: m.stagedRecording(mk), How: integrations.TakeSpent, Gen: v.round, Test: v.test})
 		}
-		m.takeLocked(integrations.Take{Mock: m.stagedRecording(mk), How: integrations.TakeSpent, Gen: v.round, Test: v.test})
 		return verdict, nil, func() {
+			if keptSt != nil {
+				if hook := startKeepBeforeBumpHook.Load(); hook != nil {
+					(*hook)(mk.Name)
+				}
+				// Advance gap order and outside-pool revisions BEFORE publishing
+				// startKeepSeq so no concurrent reader can observe the new
+				// sequence with a stale cached pool order. Allocating pubSeq
+				// via Add(1) under spendMu guarantees strictly monotonic
+				// startKeepSeq (never regresses) and strict happens-before of
+				// bumpGapOrder before any caller can repeat mk.
+				m.bumpGapOrder(mk.Kind)
+				m.bumpOutsidePoolRevisionKind(mk.Kind)
+				keptSt.spendMu.Lock()
+				pubSeq := m.exact.startKeepSeq.Add(1)
+				if cur, ok := keptSt.keptAtSeq[mk.Name]; ok && cur == 0 {
+					keptSt.keptAtSeq[mk.Name] = pubSeq
+				}
+				keptSt.spendMu.Unlock()
+			}
 			m.noteExactSpentRelaxed(mk, false, "")
 			if firstWindow {
 				m.bumpWindowOrder(mk.Kind)
