@@ -5343,6 +5343,11 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 	useRefuseSigDedup := !outsideRuleABypassFastPathForTest.Load() && len(tcsMocks) >= 16 && !liveOversized
 	inTestForGuard := !integrations.OutsideTestView(db)
 	beforeFirstForGuard := !inTestForGuard && genericBeforeFirstTest(db)
+	svForGuard, exactForGuard := integrations.SequenceViewOf(db)
+	var schedForGuard *models.WindowSchedule
+	if inTestForGuard && exactForGuard && svForGuard.Test != "" {
+		schedForGuard = integrations.RecordedWindowScheduleOf(db)
+	}
 	canDedupGuardRefusal := func(mk *models.Mock) bool {
 		if mk == nil || isWriteReq() || beforeFirstForGuard {
 			return false
@@ -5350,7 +5355,13 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 		if !inTestForGuard {
 			return true
 		}
-		return servedFn != nil && !integrations.OwnedByOpenTest(db, mk) && integrations.InBackground(db, mk.Name)
+		if servedFn == nil || integrations.OwnedByOpenTest(db, mk) {
+			return false
+		}
+		if integrations.InBackground(db, mk.Name) {
+			return true
+		}
+		return !mockInOpenTestWindowWithSched(svForGuard, exactForGuard, schedForGuard, mk)
 	}
 	type dynRefuseSigKey struct {
 		sig       genericReqPayloadSig

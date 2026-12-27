@@ -612,4 +612,50 @@ func TestGeneric_200NeverRecordedPlainReads_6000Equal_FastEqualsFull(t *testing.
 	if !present || !known || moved {
 		t.Fatalf("HasStagedGenericPerTestDigest(hit) = (%v,%v,%v), want (true,true,false)", present, known, moved)
 	}
+
+	// 5. Same 200-caller open-test burst when outside recordings sit in
+	// unfiltered without ServeExactBackground (InBackground == false, matching
+	// the live kit-gapx open-test path): must still finish well under maxWall
+	// with exact fast==full parity.
+	mmUnf := proxy.NewMockManager(nil, nil, logger)
+	t.Cleanup(mmUnf.Close)
+	mmUnf.SetExactMatching(true)
+	mmUnf.SetAppClock(func(time.Time) (time.Time, bool) { return liveDay, true })
+	mmUnf.SeedRecordedWindows(windows)
+	mmUnf.SetMocksWithWindow(nil, bg, models.BaseTime, liveDay.Add(time.Hour))
+	mmUnf.ServeExactTest("test-2", nil)
+	generic.SetOutsideRuleABypassFastPathForTest(false)
+	fastUnfOK, _, fastUnfErr := generic.FuzzyMatchForTest(context.Background(), logger, [][]byte{probe}, mmUnf)
+	generic.SetOutsideRuleABypassFastPathForTest(true)
+	fullUnfOK, _, fullUnfErr := generic.FuzzyMatchForTest(context.Background(), logger, [][]byte{probe}, mmUnf)
+	generic.SetOutsideRuleABypassFastPathForTest(false)
+	if fastUnfErr != nil || fullUnfErr != nil || fastUnfOK != fullUnfOK || fastUnfOK {
+		t.Fatalf("unfiltered open-test parity mismatch: fast=(%v,%v) full=(%v,%v)", fastUnfOK, fastUnfErr, fullUnfOK, fullUnfErr)
+	}
+	var answeredUnf, errsUnf atomic.Int32
+	startUnf := time.Now()
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			live := []byte(fmt.Sprintf("READ own %d\n", 8910001+id))
+			ok, _, err := generic.FuzzyMatchForTest(context.Background(), logger, [][]byte{live}, mmUnf)
+			if err != nil {
+				errsUnf.Add(1)
+				return
+			}
+			if ok {
+				answeredUnf.Add(1)
+			}
+		}(i)
+	}
+	wg.Wait()
+	elapsedUnf := time.Since(startUnf)
+	if errsUnf.Load() != 0 || answeredUnf.Load() != 0 {
+		t.Fatalf("unfiltered open-test burst: answered=%d errs=%d want 0/0", answeredUnf.Load(), errsUnf.Load())
+	}
+	t.Logf("200 concurrent plain Generic reads (unfiltered open-test, InBackground=false) finished in %v", elapsedUnf)
+	if maxWall := sqlServerSharedScanMaxWall(); elapsedUnf > maxWall {
+		t.Fatalf("200 concurrent plain Generic reads (unfiltered open-test) took %s (want <= %s)", elapsedUnf, maxWall)
+	}
 }
