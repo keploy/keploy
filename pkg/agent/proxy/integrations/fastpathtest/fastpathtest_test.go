@@ -19,6 +19,8 @@ type fakeTB struct {
 
 func (f *fakeTB) Helper() {}
 
+func (f *fakeTB) Logf(_ string, _ ...any) {}
+
 func (f *fakeTB) Fatalf(format string, args ...any) {
 	f.failed = true
 	f.msg = fmt.Sprintf(format, args...)
@@ -304,8 +306,8 @@ func TestCompare_CatchesAndShrinksInjectedDivergences(t *testing.T) {
 		if !strings.Contains(ft.msg, "size=65") {
 			t.Fatalf("expected failure at size=65, got:\n%s", ft.msg)
 		}
-		if !strings.Contains(ft.msg, "shrunk=(records=65 calls=1)") {
-			t.Fatalf("expected minimal 65-record 1-call witness, got:\n%s", ft.msg)
+		if !strings.Contains(ft.msg, "shrunk=(records=65 calls=1)") && !strings.Contains(ft.msg, "shrunk=(records=65 calls=2)") {
+			t.Fatalf("expected minimal 65-record (1- or 2-call) witness, got:\n%s", ft.msg)
 		}
 	})
 
@@ -375,6 +377,78 @@ func TestCompare_CatchesAndShrinksInjectedDivergences(t *testing.T) {
 		}
 		if !strings.Contains(ft.msg, "shrunk=(records=1 calls=2)") {
 			t.Fatalf("expected 1-record 2-call shrunk witness, got:\n%s", ft.msg)
+		}
+	})
+
+	t.Run("stale_refusal_cache_across_phase_change_caught_and_shrunk", func(t *testing.T) {
+		// Full path refuses in PhaseStart and serves in PhaseInsideTest.
+		phaseAwareFull := func(recs []*sampleRec) Runner[sampleCall] {
+			return RunnerFunc[sampleCall](func(phase Phase, _ string, call sampleCall) Outcome {
+				if phase == PhaseStart {
+					return Outcome{Refused: true}
+				}
+				for _, r := range recs {
+					if r.group == call.group && r.canonJSON == call.canonJSON && !r.used {
+						r.used = true
+						return Outcome{Name: r.name, Refused: false, MarkedUsed: []string{r.name}}
+					}
+				}
+				return Outcome{Refused: true}
+			})
+		}
+		// Buggy fast path caches a refusal from PhaseStart and keeps refusing
+		// the same call even after PhaseInsideTest opens.
+		staleFast := func(recs []*sampleRec) Runner[sampleCall] {
+			cachedMiss := make(map[string]bool)
+			return RunnerFunc[sampleCall](func(phase Phase, _ string, call sampleCall) Outcome {
+				key := fmt.Sprintf("%d|%s", call.group, call.canonJSON)
+				if cachedMiss[key] {
+					return Outcome{Refused: true}
+				}
+				if phase == PhaseStart {
+					cachedMiss[key] = true
+					return Outcome{Refused: true}
+				}
+				for _, r := range recs {
+					if r.group == call.group && r.canonJSON == call.canonJSON && !r.used {
+						r.used = true
+						return Outcome{Name: r.name, Refused: false, MarkedUsed: []string{r.name}}
+					}
+				}
+				return Outcome{Refused: true}
+			})
+		}
+
+		ft := &fakeTB{TB: t}
+		CompareWithOptions(ft, staleFast, phaseAwareFull, gen, Options{
+			Sizes:       []int{2},
+			UsageStates: []UsageState{UsageUnused},
+			Phases:      AllPhases,
+			TotalCalls:  400,
+		})
+		if !ft.failed {
+			t.Fatal("Compare did not catch stale refusal cached across phase transition")
+		}
+		if !strings.Contains(ft.msg, "shrunk=(records=1 calls=2)") {
+			t.Fatalf("expected 1-record 2-call cross-phase witness, got:\n%s", ft.msg)
+		}
+	})
+
+	t.Run("vacuous_all_refused_comparison_fails_loudly", func(t *testing.T) {
+		alwaysRefuse := func(_ []*sampleRec) Runner[sampleCall] {
+			return RunnerFunc[sampleCall](func(_ Phase, _ string, _ sampleCall) Outcome {
+				return Outcome{Refused: true}
+			})
+		}
+		ft := &fakeTB{TB: t}
+		CompareWithOptions(ft, alwaysRefuse, alwaysRefuse, gen, Options{
+			Sizes:       []int{2},
+			UsageStates: []UsageState{UsageUnused},
+			Phases:      []Phase{PhaseInsideTest},
+			TotalCalls:  40,
+		})
+		if !ft.failed || !strings.Contains(ft.msg, "vacuous comparison") {
+			t.Fatalf("expected vacuous comparison failure when all calls refused, got failed=%v msg=%q", ft.failed, ft.msg)
 		}
 	})
 }

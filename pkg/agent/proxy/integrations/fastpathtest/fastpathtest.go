@@ -108,11 +108,12 @@ type Matcher[R, C any] func(records []R) Runner[C]
 // Options customizes CompareWithOptions. Zero fields use the defaults
 // (DefaultSizes, AllUsageStates, AllPhases, DefaultTotalCalls, DefaultSeed).
 type Options struct {
-	Sizes       []int
-	UsageStates []UsageState
-	Phases      []Phase
-	TotalCalls  int
-	Seed        int64
+	Sizes         []int
+	UsageStates   []UsageState
+	Phases        []Phase
+	TotalCalls    int
+	Seed          int64
+	AllowOneSided bool
 }
 
 func (o Options) normalized() Options {
@@ -157,7 +158,12 @@ func CompareWithOptions[R, C any](t testing.TB, fast, full Matcher[R, C], gen Ge
 	cfg := opts.normalized()
 	rng := rand.New(rand.NewSource(cfg.Seed))
 
-	scenarios := len(cfg.Sizes) * len(cfg.UsageStates) * len(cfg.Phases)
+	includeCrossPhase := len(cfg.Phases) > 1
+	phasesPerCombo := len(cfg.Phases)
+	if includeCrossPhase {
+		phasesPerCombo++
+	}
+	scenarios := len(cfg.Sizes) * len(cfg.UsageStates) * phasesPerCombo
 	baseCalls := cfg.TotalCalls / scenarios
 	remCalls := cfg.TotalCalls % scenarios
 	if baseCalls == 0 {
@@ -166,6 +172,8 @@ func CompareWithOptions[R, C any](t testing.TB, fast, full Matcher[R, C], gen Ge
 	}
 
 	scenarioIdx := 0
+	totalServed := 0
+	totalRefused := 0
 	for _, size := range cfg.Sizes {
 		for _, usageState := range cfg.UsageStates {
 			for _, phase := range cfg.Phases {
@@ -178,7 +186,9 @@ func CompareWithOptions[R, C any](t testing.TB, fast, full Matcher[R, C], gen Ge
 				records := generateRecords(rng, size, usageState)
 				calls := generateCalls(rng, records, phase, nCalls)
 
-				div := runSequence(fast, full, gen, records, calls)
+				div, served, refused := runSequence(fast, full, gen, records, calls)
+				totalServed += served
+				totalRefused += refused
 				if div == nil {
 					continue
 				}
@@ -187,7 +197,34 @@ func CompareWithOptions[R, C any](t testing.TB, fast, full Matcher[R, C], gen Ge
 				t.Fatalf("%s", formatFailure(cfg.Seed, size, usageState, phase, len(calls[:div.callIndex+1]), shrunk))
 				return
 			}
+			if includeCrossPhase {
+				nCalls := baseCalls
+				if scenarioIdx < remCalls {
+					nCalls++
+				}
+				scenarioIdx++
+
+				records := generateRecords(rng, size, usageState)
+				calls := generateCrossPhaseCalls(rng, records, nCalls)
+
+				div, served, refused := runSequence(fast, full, gen, records, calls)
+				totalServed += served
+				totalRefused += refused
+				if div == nil {
+					continue
+				}
+
+				shrunk := shrinkFailure(fast, full, gen, records, calls[:div.callIndex+1])
+				t.Fatalf("%s", formatFailure(cfg.Seed, size, usageState, calls[div.callIndex].Phase, len(calls[:div.callIndex+1]), shrunk))
+				return
+			}
 		}
+	}
+
+	t.Logf("fastpathtest: calls=%d served=%d refused=%d", totalServed+totalRefused, totalServed, totalRefused)
+	if !cfg.AllowOneSided && (totalServed == 0 || totalRefused == 0) {
+		t.Fatalf("fastpathtest: vacuous comparison (calls=%d served=%d refused=%d): both served and refused calls must be > 0",
+			totalServed+totalRefused, totalServed, totalRefused)
 	}
 }
 
@@ -231,12 +268,14 @@ func buildRecords[R, C any](gen Generator[R, C], specs []RecordSpec) []R {
 	return out
 }
 
-func runSequence[R, C any](fast, full Matcher[R, C], gen Generator[R, C], records []RecordSpec, calls []CallSpec) *divergence {
+func runSequence[R, C any](fast, full Matcher[R, C], gen Generator[R, C], records []RecordSpec, calls []CallSpec) (*divergence, int, int) {
 	// Build two completely independent recording slices so mutations in fast
 	// cannot leak into full (or vice versa).
 	fastRunner := fast(buildRecords(gen, records))
 	fullRunner := full(buildRecords(gen, records))
 
+	served := 0
+	refused := 0
 	for i, c := range calls {
 		fastCall := gen.BuildCall(c.Clone())
 		fullCall := gen.BuildCall(c.Clone())
@@ -249,26 +288,31 @@ func runSequence[R, C any](fast, full Matcher[R, C], gen Generator[R, C], record
 				fastOut:   fastOut,
 				fullOut:   fullOut,
 				reasons:   reasons,
-			}
+			}, served, refused
+		}
+		if fullOut.Refused {
+			refused++
+		} else {
+			served++
 		}
 	}
-	return nil
+	return nil, served, refused
 }
 
 func generateRecords(rng *rand.Rand, size int, usageState UsageState) []RecordSpec {
 	recs := make([]RecordSpec, size)
-	// Keep enough group collisions so used/unused ordering and multi-recording
-	// buckets are heavily exercised even in large sets.
+	// Use group counts coprime with len(AllValueKinds)=8 so every group mixes
+	// all eight value kinds (e.g. null and text "null" share the same group).
 	groupCount := 1
 	switch {
 	case size >= 5000:
-		groupCount = 40
+		groupCount = 37
 	case size >= 300:
-		groupCount = 16
+		groupCount = 13
 	case size >= 64:
-		groupCount = 8
+		groupCount = 7
 	case size >= 2:
-		groupCount = 2
+		groupCount = 3
 	}
 
 	for i := 0; i < size; i++ {
@@ -287,7 +331,7 @@ func generateRecords(rng *rand.Rand, size int, usageState UsageState) []RecordSp
 		}
 
 		owner := AllPhases[i%len(AllPhases)]
-		testID := testIDForPhase(owner, i)
+		testID := testIDForPhase(owner, i/len(AllPhases))
 
 		// Include all eight value kinds deterministically across the set and
 		// ensure each recording carries a rich mix of edge values.
@@ -305,10 +349,9 @@ func generateRecords(rng *rand.Rand, size int, usageState UsageState) []RecordSp
 		}
 
 		group := i % groupCount
-		// Clone an earlier recording's payload periodically so sets with >= 2
-		// recordings always contain identical-payload pairs across used and
-		// unused states (catching used-vs-unused ordering bugs).
-		if i > 0 && (i%5 == 1 || (size == 2 && i == 1)) {
+		// Build identical-payload pairs and triples across used/unused states
+		// so tie-breaking order (u, u, u = 1, 2, 3) is exercised deliberately.
+		if i > 0 && (i%9 == 1 || i%9 == 2 || (size == 2 && i == 1)) {
 			src := recs[i-1]
 			group = src.Group
 			fields = cloneKVs(src.Fields)
@@ -347,6 +390,7 @@ func testIDForPhase(p Phase, idx int) string {
 func generateCalls(rng *rand.Rand, records []RecordSpec, phase Phase, nCalls int) []CallSpec {
 	calls := make([]CallSpec, nCalls)
 	nRec := len(records)
+	var lastExact *CallSpec
 
 	for i := 0; i < nCalls; i++ {
 		// Pick target recording with explicit pressure on chunk boundaries
@@ -363,7 +407,9 @@ func generateCalls(rng *rand.Rand, records []RecordSpec, phase Phase, nCalls int
 			target = records[rng.Intn(nRec)]
 		}
 
-		testID := testIDForPhase(phase, i)
+		// Group calls into contiguous blocks per test ID so adapters that open
+		// a test on ID transitions do not reopen on every single call.
+		testID := testIDForPhase(phase, i/16)
 		fields := cloneKVs(target.Fields)
 		group := target.Group
 		kind := "exact"
@@ -426,11 +472,13 @@ func generateCalls(rng *rand.Rand, records []RecordSpec, phase Phase, nCalls int
 				fields[0].Value = Value{Kind: ValueNumber, Int: 0, Number: 0, IsInt: true}
 			}
 		case 7:
-			// Repeat the immediately preceding call to test used-recording order
-			// and stateful transitions.
-			if i > 0 {
-				cp := calls[i-1].Clone()
-				cp.Kind = "repeat_prev"
+			// Repeat the last exact recorded call to exercise used-recording
+			// ordering and stateful transitions across identical calls.
+			if lastExact != nil {
+				cp := lastExact.Clone()
+				cp.Phase = phase
+				cp.TestID = testID
+				cp.Kind = "repeat_exact"
 				calls[i] = cp
 				continue
 			}
@@ -464,8 +512,65 @@ func generateCalls(rng *rand.Rand, records []RecordSpec, phase Phase, nCalls int
 			Kind:   kind,
 			Fields: fields,
 		}
+		if kind == "exact" {
+			cp := calls[i].Clone()
+			lastExact = &cp
+		}
 	}
 	return calls
+}
+
+type phaseStage struct {
+	phase  Phase
+	testID string
+}
+
+var crossPhaseLifecycle = []phaseStage{
+	{phase: PhaseStart, testID: ""},
+	{phase: PhaseInsideTest, testID: "test-1"},
+	{phase: PhaseBetweenTests, testID: ""},
+	{phase: PhaseNextTestOpen, testID: "test-2"},
+	{phase: PhaseBetweenTests, testID: ""},
+	{phase: PhaseInsideTest, testID: "test-1"},
+}
+
+// generateCrossPhaseCalls walks a single runner pair through start -> test-1
+// -> between -> test-2 -> between -> test-1, deliberately repeating recorded
+// calls across phase transitions to catch stale cached refusals or indexes.
+func generateCrossPhaseCalls(rng *rand.Rand, records []RecordSpec, nCalls int) []CallSpec {
+	if nCalls < len(crossPhaseLifecycle) {
+		nCalls = len(crossPhaseLifecycle)
+	}
+	stages := len(crossPhaseLifecycle)
+	base := nCalls / stages
+	rem := nCalls % stages
+	out := make([]CallSpec, 0, nCalls)
+	anchor := records[0]
+	for si, st := range crossPhaseLifecycle {
+		count := base
+		if si < rem {
+			count++
+		}
+		// Put an exact call to the same anchor recording at the start of every
+		// stage so stale cross-phase caches (e.g. a start-phase refusal carried
+		// into test-1) trigger immediately and shrink to 2 calls.
+		out = append(out, CallSpec{
+			Phase:  st.phase,
+			TestID: st.testID,
+			Group:  anchor.Group,
+			Kind:   "cross_phase_anchor",
+			Fields: cloneKVs(anchor.Fields),
+		})
+		if count > 1 {
+			sub := generateCalls(rng, records, st.phase, count-1)
+			for i := range sub {
+				sub[i].Phase = st.phase
+				sub[i].TestID = st.testID
+			}
+			out = append(out, sub...)
+		}
+	}
+	return out
 }
 
 type shrunkCase struct {
@@ -484,7 +589,8 @@ func shrinkFailure[R, C any](fast, full Matcher[R, C], gen Generator[R, C], reco
 		if len(rs) == 0 || len(cs) == 0 {
 			return nil
 		}
-		return runSequence(fast, full, gen, rs, cs)
+		div, _, _ := runSequence(fast, full, gen, rs, cs)
+		return div
 	}
 
 	curDiv := check(curRecs, curCalls)
