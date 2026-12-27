@@ -1,6 +1,9 @@
 package proxy
 
 import (
+	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -444,5 +447,307 @@ func TestOutsideWriteGuard_NonExactCloseAnnounceOpenThreeMoments(t *testing.T) {
 	dec3 := integrations.DecideOutsideChangedCall(mm, reqUUID, allPool)
 	if dec3.Action != integrations.OutsidePauseServe || dec3.Mock != mP2a || dec3.CurrentPause != 2 {
 		t.Fatalf("pause 2 call got %+v, want Serve(p2-a) at pause 2", dec3)
+	}
+}
+
+func TestOutsideWriteGuard_InOpenTest180CallsPauseN(t *testing.T) {
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	mk := func(name string, at time.Time, body string, etag string) *models.Mock {
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.HTTP,
+			Name:    name,
+			Spec: models.MockSpec{
+				ReqTimestampMock: at,
+				ResTimestampMock: at.Add(time.Millisecond),
+				HTTPReq:          &models.HTTPReq{Method: models.Method("PUT")},
+				HTTPResp: &models.HTTPResp{
+					StatusCode: 200,
+					Header:     map[string]string{"ETag": etag},
+					Body:       body,
+				},
+			},
+			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession},
+		}
+	}
+
+	for _, exactMode := range []bool{false, true} {
+		modeName := "non_exact"
+		if exactMode {
+			modeName = "exact"
+		}
+		t.Run(modeName, func(t *testing.T) {
+			if exactMode {
+				t.Setenv("KEPLOY_PROVEN", "1")
+			} else {
+				t.Setenv("KEPLOY_PROVEN", "")
+			}
+
+			t0s, t0e := base.Add(10*time.Second), base.Add(15*time.Second)
+			t1s, t1e := base.Add(100*time.Second), base.Add(105*time.Second)
+			t2s, t2e := base.Add(200*time.Second), base.Add(205*time.Second)
+			windows := []models.TestWindow{
+				{TestCase: "test-1", Start: t0s, End: t0e},
+				{TestCase: "test-2", Start: t1s, End: t1e},
+				{TestCase: "test-3", Start: t2s, End: t2e},
+			}
+
+			// 3 forms x 60 calls = 180 calls while test-2 (test n+1, n=1) is open.
+			// For each form, record 30 data-bearing mocks in Pause 1, 1 unused in Pause 0,
+			// and 1 unused in Pause 2, then send 60 calls: first 30 MUST serve Pause 1 in
+			// recorded order, next 30 MUST refuse (0 reused, 0 stolen from Pause 2, 0
+			// ticked off in Pause 0).
+			forms := []struct {
+				name string
+				diff integrations.OutsideWriteDiff
+			}{
+				{"time_only", integrations.OutsideWriteDiff{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}},
+				{"marked", integrations.OutsideWriteDiff{Verdict: dynamicval.VerdictDifferent, MarkedOrMasked: true}},
+				{"list_order", integrations.OutsideWriteDiff{Verdict: dynamicval.VerdictDifferent, ListOrderOnly: true}},
+			}
+
+			allPool := make([]*models.Mock, 0, 3*32+4)
+			cohorts := make(map[string][]*models.Mock, len(forms))
+			bootByForm := make(map[string]*models.Mock, len(forms))
+			p1ByForm := make(map[string][]*models.Mock, len(forms))
+			for fi, f := range forms {
+				mBoot := mk(fmt.Sprintf("%s-boot-0", f.name), base.Add(time.Duration(fi+1)*time.Second), fmt.Sprintf(`{"seq":%d,"p":0}`, fi), fmt.Sprintf(`"e-b-%d"`, fi))
+				bootByForm[f.name] = mBoot
+				cohort := []*models.Mock{mBoot}
+				p1List := make([]*models.Mock, 0, 30)
+				for i := 0; i < 30; i++ {
+					m := mk(
+						fmt.Sprintf("%s-p1-%02d", f.name, i),
+						t0e.Add(time.Duration(i+1)*time.Second),
+						fmt.Sprintf(`{"form":%q,"id":%d}`, f.name, i+1),
+						fmt.Sprintf(`"e-%d-%d"`, fi, i),
+					)
+					p1List = append(p1List, m)
+					cohort = append(cohort, m)
+				}
+				mP2 := mk(fmt.Sprintf("%s-p2-0", f.name), t1e.Add(time.Duration(fi+1)*time.Second), fmt.Sprintf(`{"seq":%d,"p":2}`, fi), fmt.Sprintf(`"e-p2-%d"`, fi))
+				cohort = append(cohort, mP2)
+				p1ByForm[f.name] = p1List
+				cohorts[f.name] = cohort
+				allPool = append(allPool, cohort...)
+			}
+
+			// Heartbeat cohort with rising ETags (no data) + single-recording cohort.
+			hb1 := mk("hb-p1-1", t0e.Add(2*time.Second), `{"ok":true}`, `"etag-1"`)
+			hb2 := mk("hb-p1-2", t0e.Add(4*time.Second), `{"ok":true}`, `"etag-2"`)
+			oneOnly := mk("one-p1-1", t0e.Add(6*time.Second), `{"id":999}`, `"etag-9"`)
+			allPool = append(allPool, hb1, hb2, oneOnly)
+
+			mT1Own := mk("t1-own", t0s.Add(time.Second), `{"own":1}`, `"t1"`)
+			mT2Own := mk("t2-own", t1s.Add(time.Second), `{"own":2}`, `"t2"`)
+
+			mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.SeedRecordedWindows(windows)
+
+			poolNames := make([]string, 0, len(allPool))
+			for _, m := range allPool {
+				poolNames = append(poolNames, m.Name)
+			}
+
+			var db integrations.MockMemDb = mm
+			if exactMode {
+				mm.SetMocksWithWindow(nil, allPool, time.Time{}, time.Time{})
+				mm.ServeExactPool(models.PoolKeyNone, poolNames)
+				mm.ServeExactTest("test-1", []*models.Mock{mT1Own})
+				mm.ServeExactPoolWithTrailing("p1", poolNames, nil, nil)
+				mm.ServeExactTestConcurrent("test-2", []*models.Mock{mT2Own}, allPool)
+				held, _ := mm.HoldToRound(mm.MarkCallRound())
+				db = held
+			} else {
+				mm.SetMocksWithWindow([]*models.Mock{mT1Own}, allPool, t0s, t0e)
+				mm.CloseActiveTestWindow()
+				mm.SetMocksWithWindow([]*models.Mock{mT2Own}, allPool, t1s, t1e)
+			}
+
+			// Confirm test-2 (test n+1) is open and CurrentPauseIndex is Pause 1 (n=1).
+			if p, _, ok := integrations.CurrentPauseIndex(db); !ok || p != 1 {
+				t.Fatalf("while test-2 open, CurrentPauseIndex got (%d, %v), want (1, true)", p, ok)
+			}
+
+			servedTotal := 0
+			refusedTotal := 0
+			for _, f := range forms {
+				req := integrations.OutsideChangedCallRequest[*models.Mock]{
+					ShapeKey: "http:PUT:/open180/" + f.name,
+					Diffs:    []integrations.OutsideWriteDiff{f.diff},
+					MockOf:   func(m *models.Mock) *models.Mock { return m },
+				}
+				cohort := cohorts[f.name]
+				p1Want := p1ByForm[f.name]
+				for call := 0; call < 60; call++ {
+					dec := integrations.DecideInOpenTestOutsideChangedCall(db, req, cohort)
+					if call < 30 {
+						if dec.Action != integrations.OutsidePauseServe || dec.Mock != p1Want[call] || dec.CurrentPause != 1 {
+							t.Fatalf("%s call %d got %+v, want Serve(%s) at pause 1", f.name, call, dec, p1Want[call].Name)
+						}
+						if !mm.MarkMockAsUsed(*dec.Mock) {
+							t.Fatalf("%s call %d: MarkMockAsUsed(%s) returned false", f.name, call, dec.Mock.Name)
+						}
+						servedTotal++
+					} else {
+						if dec.Action != integrations.OutsidePauseRefuse || dec.Reason != integrations.OutsidePauseRefuseNoPresentPause || dec.TickedOff != "" || dec.CurrentPause != 1 {
+							t.Fatalf("%s extra call %d got %+v, want Refuse(NoPresentPause, TickedOff=\"\") at pause 1", f.name, call, dec)
+						}
+						refusedTotal++
+					}
+				}
+				if integrations.IsTickedOffForChangedOutsideCalls(db, nil, bootByForm[f.name].Name) {
+					t.Fatalf("%s must not tick off Pause 0 recording %s", f.name, bootByForm[f.name].Name)
+				}
+			}
+			if servedTotal != 90 || refusedTotal != 90 {
+				t.Fatalf("180-call open-test summary got served=%d refused=%d, want 90/90", servedTotal, refusedTotal)
+			}
+
+			// Heartbeat with rising ETags (both used) -> AsToday even while test-2 is open.
+			mm.MarkMockAsUsed(*hb1)
+			mm.MarkMockAsUsed(*hb2)
+			hbReq := integrations.OutsideChangedCallRequest[*models.Mock]{
+				ShapeKey: "http:PUT:/open180/hb",
+				Diffs:    []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}},
+				MockOf:   func(m *models.Mock) *models.Mock { return m },
+			}
+			if dec := integrations.DecideInOpenTestOutsideChangedCall(db, hbReq, []*models.Mock{hb1, hb2}); dec.Action != integrations.OutsidePauseAsToday || dec.AnswersHasData {
+				t.Fatalf("open-test heartbeat with rising ETag got %+v, want AsToday(AnswersHasData=false)", dec)
+			}
+
+			// Single recording -> FallbackReleased.
+			oneReq := hbReq
+			oneReq.ShapeKey = "http:PUT:/open180/one"
+			if dec := integrations.DecideInOpenTestOutsideChangedCall(db, oneReq, []*models.Mock{oneOnly}); dec.Action != integrations.OutsidePauseFallbackReleased {
+				t.Fatalf("open-test single recording got %+v, want FallbackReleased", dec)
+			}
+
+			// New UUID on status-only heartbeat (no data) stays AsToday; on
+			// data-bearing shape refuses with InOpenTestDisallowed!
+			uuidHBReq := hbReq
+			uuidHBReq.Diffs = []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindUUID}}
+			if dec := integrations.DecideInOpenTestOutsideChangedCall(db, uuidHBReq, []*models.Mock{hb1, hb2}); dec.Action != integrations.OutsidePauseAsToday || dec.AnswersHasData {
+				t.Fatalf("open-test heartbeat new UUID got %+v, want AsToday(AnswersHasData=false)", dec)
+			}
+			uuidDataReq := integrations.OutsideChangedCallRequest[*models.Mock]{
+				ShapeKey: "http:PUT:/open180/uuid-data",
+				Diffs:    []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindUUID}},
+				MockOf:   func(m *models.Mock) *models.Mock { return m },
+			}
+			if dec := integrations.DecideInOpenTestOutsideChangedCall(db, uuidDataReq, cohorts["time_only"]); dec.Action != integrations.OutsidePauseRefuse || dec.Reason != integrations.OutsidePauseRefuseInOpenTestDisallowed {
+				t.Fatalf("open-test data-bearing new UUID got %+v, want Refuse(InOpenTestDisallowed)", dec)
+			}
+		})
+	}
+}
+
+func TestOutsidePauseClaimSet_MultiSetSameNamesAndClosedStoreNoDeadlock(t *testing.T) {
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	mk := func(name string) *models.Mock {
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.GENERIC,
+			Name:    name,
+			Spec: models.MockSpec{
+				ReqTimestampMock: base,
+				ResTimestampMock: base.Add(time.Millisecond),
+			},
+			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession},
+		}
+	}
+
+	type testClaimSlot struct{}
+	claims := integrations.NewOutsidePauseClaimSet(testClaimSlot{})
+
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+
+	// Stage 3 consecutive test sets on the SAME MockManager (each set starts with
+	// ResetForReplaySession + BaseTime staging so StagingEpoch advances on every
+	// set), every set containing the exact same recording name "mock-5".
+	// Within each set, verify that mid-set CloseActiveTestWindow() and per-test
+	// SetMocksWithWindow do NOT wipe an active claim, while the next set's
+	// staging empties the claim map cleanly every time.
+	t.Setenv("KEPLOY_PROVEN", "")
+	for setIdx := 1; setIdx <= 3; setIdx++ {
+		if setIdx > 1 {
+			mm.ResetForReplaySession()
+		}
+		mm.SetMocksWithWindow(nil, []*models.Mock{mk("mock-5")}, models.BaseTime, base.Add(time.Hour))
+
+		if claims.IsClaimed(mm, "mock-5") {
+			t.Fatalf("set %d: mock-5 should start unclaimed after restage", setIdx)
+		}
+
+		// Concurrent callers across both root MockManager and wrapped HoldToRound
+		// view race for "mock-5": exactly ONE wins.
+		const workers = 8
+		var wins atomic.Int32
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			useHeld := w%2 == 1
+			go func() {
+				defer wg.Done()
+				var view integrations.MockMemDb = mm
+				if useHeld {
+					held, _ := mm.HoldToRound(mm.MarkCallRound())
+					view = held
+				}
+				<-start
+				if claims.TryClaim(view, "mock-5") {
+					wins.Add(1)
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		if got := wins.Load(); got != 1 {
+			t.Fatalf("set %d: concurrent TryClaim wins = %d, want 1", setIdx, got)
+		}
+		if !claims.IsClaimed(mm, "mock-5") {
+			t.Fatalf("set %d: expected mock-5 to be claimed", setIdx)
+		}
+
+		// Mid-set per-test window staging + CloseActiveTestWindow() (same
+		// stagingEpoch) MUST NOT wipe the active claim!
+		tStart := base.Add(time.Duration(setIdx*10) * time.Second)
+		mm.SetMocksWithWindow(nil, []*models.Mock{mk("mock-5")}, tStart, tStart.Add(5*time.Second))
+		if !claims.IsClaimed(mm, "mock-5") {
+			t.Fatalf("set %d: mock-5 claim was wiped mid-set by per-test SetMocksWithWindow", setIdx)
+		}
+		mm.CloseActiveTestWindow()
+		if !claims.IsClaimed(mm, "mock-5") {
+			t.Fatalf("set %d: mock-5 claim was wiped mid-set by CloseActiveTestWindow", setIdx)
+		}
+
+		// Release returns the claim cleanly, then re-claim before staging next set.
+		claims.Release(mm, "mock-5")
+		if claims.IsClaimed(mm, "mock-5") {
+			t.Fatalf("set %d: mock-5 still claimed after Release", setIdx)
+		}
+		if !claims.TryClaim(mm, "mock-5") {
+			t.Fatalf("set %d: expected TryClaim to succeed after Release", setIdx)
+		}
+	}
+
+	// Closed store MUST NOT deadlock (even for a brand-new claim set registering
+	// WhenRestaged on an already-closed MockManager).
+	mm.Close()
+	type closedSlot struct{}
+	closedClaims := integrations.NewOutsidePauseClaimSet(closedSlot{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = closedClaims.TryClaim(mm, "mock-5")
+		_ = closedClaims.IsClaimed(mm, "mock-5")
+		closedClaims.Release(mm, "mock-5")
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("OutsidePauseClaimSet deadlocked on a closed MockManager")
 	}
 }

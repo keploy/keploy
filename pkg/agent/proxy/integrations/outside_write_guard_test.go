@@ -1516,3 +1516,676 @@ func TestDecideOutsideChangedCallStream_OverflowConcurrencyRace(t *testing.T) {
 		t.Fatalf("post-drain streaming call got dec=%+v err=%v, want Serve(p1-a)", decNext, err)
 	}
 }
+
+func TestDecideInOpenTestOutsideChangedCall_PauseNWhileTestNPlus1Open(t *testing.T) {
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	sched := models.NewWindowSchedule([]models.TestWindow{
+		{TestCase: "test-1", Start: base.Add(10 * time.Second), End: base.Add(15 * time.Second)},
+		{TestCase: "test-2", Start: base.Add(25 * time.Second), End: base.Add(30 * time.Second)},
+		{TestCase: "test-3", Start: base.Add(40 * time.Second), End: base.Add(45 * time.Second)},
+	})
+
+	// Test 2 (index 1, i.e. test n+1 for n=1) is OPEN: Reached == RunOpen(1) == 3 -> Pause 1.
+	for _, diffCase := range []struct {
+		name string
+		diff OutsideWriteDiff
+	}{
+		{"time_only", OutsideWriteDiff{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}},
+		{"marked", OutsideWriteDiff{Verdict: dynamicval.VerdictDifferent, MarkedOrMasked: true}},
+		{"list_order", OutsideWriteDiff{Verdict: dynamicval.VerdictDifferent, ListOrderOnly: true}},
+	} {
+		t.Run("data_bearing_"+diffCase.name, func(t *testing.T) {
+			db := newStubOutsideWriteDB(sched, models.RunOpen(1), false, true)
+			mBoot := makeHTTPMock("boot-1", base.Add(2*time.Second), 201, nil, `{"id":1}`)
+			mP1a := makeHTTPMock("p1-a", base.Add(18*time.Second), 201, nil, `{"id":2}`)
+			mP1b := makeHTTPMock("p1-b", base.Add(20*time.Second), 201, nil, `{"id":3}`)
+			mP2a := makeHTTPMock("p2-a", base.Add(34*time.Second), 201, nil, `{"id":4}`)
+			cohort := []*models.Mock{mBoot, mP1a, mP1b, mP2a}
+
+			req := OutsideChangedCallRequest[*models.Mock]{
+				ShapeKey: "http:POST:/in-open-test-" + diffCase.name,
+				Diffs:    []OutsideWriteDiff{diffCase.diff},
+				MockOf:   func(m *models.Mock) *models.Mock { return m },
+			}
+
+			// Call 1 serves oldest unused recording of Pause 1 (p1-a) without
+			// ticking off unused boot-1 in Pause 0.
+			dec1 := DecideInOpenTestOutsideChangedCall(db, req, cohort)
+			if dec1.Action != OutsidePauseServe || dec1.Mock != mP1a || dec1.CurrentPause != 1 || !dec1.AnswersHasData {
+				t.Fatalf("call 1 got %+v, want Serve(p1-a) at pause 1", dec1)
+			}
+			db.markUsed(mP1a.Name)
+
+			// Call 2 via streaming helper serves p1-b.
+			dec2, err := DecideInOpenTestOutsideChangedCallStream(db, req, func(add func(*models.Mock)) error {
+				for _, mk := range cohort {
+					add(mk)
+				}
+				return nil
+			})
+			if err != nil || dec2.Action != OutsidePauseServe || dec2.Mock != mP1b || dec2.CurrentPause != 1 {
+				t.Fatalf("call 2 stream got dec=%+v err=%v, want Serve(p1-b) at pause 1", dec2, err)
+			}
+			db.markUsed(mP1b.Name)
+
+			// Call 3: Pause 1 exhausted -> Refuse(NoPresentPause), nothing ticked off,
+			// never steals p2-a from Pause 2, never reuses p1-a/p1-b.
+			dec3 := DecideInOpenTestOutsideChangedCall(db, req, cohort)
+			if dec3.Action != OutsidePauseRefuse || dec3.Reason != OutsidePauseRefuseNoPresentPause || dec3.TickedOff != "" || dec3.CurrentPause != 1 {
+				t.Fatalf("call 3 got %+v, want Refuse(NoPresentPause, TickedOff=\"\") at pause 1", dec3)
+			}
+			if IsTickedOffForChangedOutsideCalls(db, nil, mBoot.Name) {
+				t.Fatalf("open-test refusal must not tick off earlier-pause recording %s", mBoot.Name)
+			}
+		})
+	}
+
+	t.Run("disallowed_diffs_and_status_only_uuid_in_open_test", func(t *testing.T) {
+		db := newStubOutsideWriteDB(sched, models.RunOpen(1), false, true)
+		mBootData := makeHTTPMock("boot-data-1", base.Add(2*time.Second), 201, nil, `{"id":1}`)
+		mP1Data := makeHTTPMock("p1-data-1", base.Add(18*time.Second), 201, nil, `{"id":2}`)
+		dataCohort := []*models.Mock{mBootData, mP1Data}
+
+		mBootHB := makeHTTPMock("boot-hb-1", base.Add(2*time.Second), 200, map[string]string{"ETag": `"v1"`}, `{"ok":true}`)
+		mP1HB := makeHTTPMock("p1-hb-1", base.Add(18*time.Second), 200, map[string]string{"ETag": `"v2"`}, `{"ok":true}`)
+		mBootHB.Spec.HTTPReq = &models.HTTPReq{Method: models.Method("PUT")}
+		mP1HB.Spec.HTTPReq = &models.HTTPReq{Method: models.Method("PUT")}
+		hbCohort := []*models.Mock{mBootHB, mP1HB}
+
+		// Data-bearing new UUID, VerdictDifferent, VerdictUnclear, and mixed
+		// (time+UUID on data-bearing) MUST refuse without ticking off.
+		for _, tc := range []struct {
+			name  string
+			diffs []OutsideWriteDiff
+			cands []*models.Mock
+		}{
+			{"new_uuid_data_bearing", []OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindUUID}}, dataCohort},
+			{"different_single_recording", []OutsideWriteDiff{{Verdict: dynamicval.VerdictDifferent}}, []*models.Mock{mP1HB}},
+			{"unclear", []OutsideWriteDiff{{Verdict: dynamicval.VerdictUnclear}}, hbCohort},
+			{"mixed_time_and_uuid_data", []OutsideWriteDiff{
+				{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp},
+				{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindUUID},
+			}, dataCohort},
+		} {
+			req := OutsideChangedCallRequest[*models.Mock]{
+				ShapeKey: "http:PUT:/open-test-disallowed-" + tc.name,
+				Diffs:    tc.diffs,
+				MockOf:   func(m *models.Mock) *models.Mock { return m },
+			}
+			dec := DecideInOpenTestOutsideChangedCall(db, req, tc.cands)
+			if dec.Action != OutsidePauseRefuse || dec.Reason != OutsidePauseRefuseInOpenTestDisallowed || dec.TickedOff != "" || dec.CurrentPause != 1 {
+				t.Fatalf("%s slice got %+v, want Refuse(InOpenTestDisallowed, TickedOff=\"\", CurrentPause=1)", tc.name, dec)
+			}
+			decS, err := DecideInOpenTestOutsideChangedCallStream(db, req, func(add func(*models.Mock)) error {
+				for _, mk := range tc.cands {
+					add(mk)
+				}
+				return nil
+			})
+			if err != nil || decS.Action != OutsidePauseRefuse || decS.Reason != OutsidePauseRefuseInOpenTestDisallowed {
+				t.Fatalf("%s stream got dec=%+v err=%v, want Refuse(InOpenTestDisallowed)", tc.name, decS, err)
+			}
+			if IsTickedOffForChangedOutsideCalls(db, nil, mBootData.Name) {
+				t.Fatalf("%s must not tick off %s", tc.name, mBootData.Name)
+			}
+		}
+
+		// Status-only write (no data, rising ETag) with a new UUID stays AsToday;
+		// single-recording write with a new UUID stays FallbackReleased.
+		uuidReq := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey: "http:PUT:/open-test-hb-uuid",
+			Diffs:    []OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindUUID}},
+			MockOf:   func(m *models.Mock) *models.Mock { return m },
+		}
+		if dec := DecideInOpenTestOutsideChangedCall(db, uuidReq, hbCohort); dec.Action != OutsidePauseAsToday || dec.AnswersHasData {
+			t.Fatalf("status-only heartbeat with new UUID got %+v, want AsToday(AnswersHasData=false)", dec)
+		}
+		singleUUIDReq := uuidReq
+		singleUUIDReq.ShapeKey = "http:PUT:/open-test-single-uuid"
+		if dec := DecideInOpenTestOutsideChangedCall(db, singleUUIDReq, []*models.Mock{mP1Data}); dec.Action != OutsidePauseFallbackReleased {
+			t.Fatalf("single-recording write with new UUID got %+v, want FallbackReleased", dec)
+		}
+
+		// Empty candidates in BOTH slice and stream variants return AsToday (even for VerdictDifferent).
+		emptyReq := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey: "http:PUT:/open-test-empty",
+			Diffs:    []OutsideWriteDiff{{Verdict: dynamicval.VerdictDifferent}},
+			MockOf:   func(m *models.Mock) *models.Mock { return m },
+		}
+		if dec := DecideInOpenTestOutsideChangedCall(db, emptyReq, nil); dec.Action != OutsidePauseAsToday {
+			t.Fatalf("empty slice got %+v, want AsToday", dec)
+		}
+		if decS, err := DecideInOpenTestOutsideChangedCallStream(db, emptyReq, func(func(*models.Mock)) error { return nil }); err != nil || decS.Action != OutsidePauseAsToday {
+			t.Fatalf("empty stream got dec=%+v err=%v, want AsToday", decS, err)
+		}
+	})
+
+	t.Run("equal_nodata_and_single_recording_stay_as_released", func(t *testing.T) {
+		db := newStubOutsideWriteDB(sched, models.RunOpen(1), false, true)
+		m1 := makeHTTPMock("hb-1", base.Add(18*time.Second), 200, map[string]string{"ETag": `"e-1"`}, `{"ok":true}`)
+		m2 := makeHTTPMock("hb-2", base.Add(20*time.Second), 200, map[string]string{"ETag": `"e-2"`}, `{"ok":true}`)
+		m1.Spec.HTTPReq = &models.HTTPReq{Method: models.Method("PUT")}
+		m2.Spec.HTTPReq = &models.HTTPReq{Method: models.Method("PUT")}
+		db.markUsed(m1.Name)
+		db.markUsed(m2.Name)
+
+		// Equal call (empty Diffs) -> AsToday.
+		eqReq := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey: "http:PUT:/hb-eq",
+			MockOf:   func(m *models.Mock) *models.Mock { return m },
+		}
+		if dec := DecideInOpenTestOutsideChangedCall(db, eqReq, []*models.Mock{m1, m2}); dec.Action != OutsidePauseAsToday {
+			t.Fatalf("equal call got %+v, want AsToday", dec)
+		}
+
+		// No-data heartbeat (distinct ETags on PUT) with moved timestamp -> AsToday.
+		hbReq := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey: "http:PUT:/hb-nodata",
+			Diffs:    []OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}},
+			MockOf:   func(m *models.Mock) *models.Mock { return m },
+		}
+		if dec := DecideInOpenTestOutsideChangedCall(db, hbReq, []*models.Mock{m1, m2}); dec.Action != OutsidePauseAsToday || dec.AnswersHasData {
+			t.Fatalf("heartbeat no-data got %+v, want AsToday(AnswersHasData=false)", dec)
+		}
+
+		// Single recording -> FallbackReleased.
+		oneReq := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey: "http:PUT:/single-rec",
+			Diffs:    []OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}},
+			MockOf:   func(m *models.Mock) *models.Mock { return m },
+		}
+		if dec := DecideInOpenTestOutsideChangedCall(db, oneReq, []*models.Mock{m1}); dec.Action != OutsidePauseFallbackReleased {
+			t.Fatalf("single recording got %+v, want FallbackReleased", dec)
+		}
+	})
+
+	t.Run("unowned_worker_inside_open_test_window_is_present_not_later_pause", func(t *testing.T) {
+		db := newStubOutsideWriteDB(sched, models.RunOpen(1), false, true)
+		// Test 2 window is [25s, 30s]. Unowned worker mock at 27s sits inside
+		// Test 2's window (present); mock at 34s sits in Pause 2 (later, never stolen).
+		mInWin := makeHTTPMock("worker-in-t2", base.Add(27*time.Second), 201, nil, `{"id":10}`)
+		mP2 := makeHTTPMock("worker-p2", base.Add(34*time.Second), 201, nil, `{"id":11}`)
+		req := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey: "http:POST:/worker-in-open-window",
+			Diffs:    []OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}},
+			MockOf:   func(m *models.Mock) *models.Mock { return m },
+		}
+
+		dec1 := DecideInOpenTestOutsideChangedCall(db, req, []*models.Mock{mInWin, mP2})
+		if dec1.Action != OutsidePauseServe || dec1.Mock != mInWin || dec1.CurrentPause != 1 {
+			t.Fatalf("unowned worker inside open test window got %+v, want Serve(worker-in-t2)", dec1)
+		}
+		db.markUsed(mInWin.Name)
+
+		dec2 := DecideInOpenTestOutsideChangedCall(db, req, []*models.Mock{mInWin, mP2})
+		if dec2.Action != OutsidePauseRefuse || dec2.Reason != OutsidePauseRefuseNoPresentPause {
+			t.Fatalf("second call must refuse rather than stealing Pause 2 mock: got %+v", dec2)
+		}
+	})
+
+	t.Run("unowned_worker_inside_overlapping_parallel_test_window_is_present", func(t *testing.T) {
+		overlapSched := models.NewWindowSchedule([]models.TestWindow{
+			{TestCase: "test-1", Start: base.Add(10 * time.Second), End: base.Add(15 * time.Second)},
+			{TestCase: "test-A", Start: base.Add(25 * time.Second), End: base.Add(35 * time.Second)},
+			{TestCase: "test-B", Start: base.Add(28 * time.Second), End: base.Add(38 * time.Second)},
+		})
+		// test-A (index 1, [25s, 35s]) is open; worker mock recorded at 30s lies
+		// inside test-A's window even though test-B started at 28s (RecordingPauseIndex == 3).
+		db := newStubOutsideWriteDB(overlapSched, models.RunOpen(1), false, true)
+		mOverlap := makeHTTPMock("worker-in-overlap-tA", base.Add(30*time.Second), 201, nil, `{"id":20}`)
+		mAfter := makeHTTPMock("worker-after-tA", base.Add(37*time.Second), 201, nil, `{"id":21}`)
+		req := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey: "http:POST:/worker-overlap-window",
+			Diffs:    []OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}},
+			MockOf:   func(m *models.Mock) *models.Mock { return m },
+		}
+
+		dec1 := DecideInOpenTestOutsideChangedCall(db, req, []*models.Mock{mOverlap, mAfter})
+		if dec1.Action != OutsidePauseServe || dec1.Mock != mOverlap {
+			t.Fatalf("overlap worker inside test-A window got %+v, want Serve(worker-in-overlap-tA)", dec1)
+		}
+		db.markUsed(mOverlap.Name)
+		dec2 := DecideInOpenTestOutsideChangedCall(db, req, []*models.Mock{mOverlap, mAfter})
+		if dec2.Action != OutsidePauseRefuse || dec2.Reason != OutsidePauseRefuseNoPresentPause {
+			t.Fatalf("after test-A window mock must not be stolen: got %+v", dec2)
+		}
+	})
+}
+
+func TestOutsideServerReceiptRegistry_AllProtocolsAndDataPreserved(t *testing.T) {
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	sched := models.NewWindowSchedule([]models.TestWindow{
+		{TestCase: "t0", Start: base.Add(10 * time.Second), End: base.Add(15 * time.Second)},
+	})
+	db := newStubOutsideWriteDB(sched, models.RunEnd(0), true, true)
+	timeDiff := []OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}}
+
+	// Verify registry inspection helpers expose canonical receipt fields.
+	for _, check := range []struct {
+		kind  OutsideAnswerKind
+		field string
+		want  bool
+	}{
+		{OutsideAnswerKindMemcached, "cas", true},
+		{OutsideAnswerKindMemcached, "body", false},
+		{OutsideAnswerKindCouchbase, "mutation_token", true},
+		{OutsideAnswerKindZooKeeper, "zxid", true},
+		{OutsideAnswerKindZooKeeper, "version", true},
+		{OutsideAnswerKindZooKeeper, "mtime", true},
+		{OutsideAnswerKindZooKeeper, "path", false},
+		{OutsideAnswerKindAerospike, "generation", true},
+		{OutsideAnswerKindAerospike, "bins", false},
+		{OutsideAnswerKindKafka, "offset", true},
+		{OutsideAnswerKindSQS, "MessageId", true},
+		{OutsideAnswerKindSQS, "SequenceNumber", true},
+		{OutsideAnswerKindPulsar, "message_id", true},
+		{OutsideAnswerKindMongo, "operationTime", true},
+		{OutsideAnswerKindMongo, "$clusterTime", true},
+		{OutsideAnswerKindHTTP, "ETag", true},
+		{OutsideAnswerKindHTTP, "Last-Modified", true},
+		{OutsideAnswerKindRedis, "stream_id", false},
+		{OutsideAnswerKindMySQL, "insert_id", false},
+		{OutsideAnswerKindPostgres, "id", false},
+	} {
+		if got := IsOutsideServerReceiptField(check.kind, check.field); got != check.want {
+			t.Fatalf("IsOutsideServerReceiptField(%q, %q) = %v, want %v", check.kind, check.field, got, check.want)
+		}
+	}
+	if len(OutsideServerReceiptFields(OutsideAnswerKindZooKeeper)) == 0 {
+		t.Fatal("expected non-empty OutsideServerReceiptFields for zookeeper")
+	}
+
+	// 1. Structured AnswerFields heartbeats with RISING server receipts per recording -> AsToday (no data).
+	type fieldsCase struct {
+		name string
+		kind OutsideAnswerKind
+		f1   map[string]any
+		f2   map[string]any
+	}
+	for _, tc := range []fieldsCase{
+		{
+			name: "memcached_rising_cas",
+			kind: OutsideAnswerKindMemcached,
+			f1:   map[string]any{"opcode": 1, "status": 0, "cas": uint64(1001), "opaque": uint32(11), "body": ""},
+			f2:   map[string]any{"opcode": 1, "status": 0, "cas": uint64(1002), "opaque": uint32(12), "body": ""},
+		},
+		{
+			name: "couchbase_rising_cas_and_mutation_token",
+			kind: OutsideAnswerKindCouchbase,
+			f1:   map[string]any{"opcode": 1, "status": 0, "cas": uint64(2001), "opaque": uint32(1), "vbucket_uuid": uint64(99), "seqno": uint64(501), "body": ""},
+			f2:   map[string]any{"opcode": 1, "status": 0, "cas": uint64(2002), "opaque": uint32(2), "vbucket_uuid": uint64(99), "seqno": uint64(502), "body": ""},
+		},
+		{
+			name: "zookeeper_rising_zxid_and_stat_versions_times",
+			kind: OutsideAnswerKindZooKeeper,
+			f1: map[string]any{
+				"err": 0, "zxid": int64(5099), "xid": int32(1),
+				"stat": map[string]any{"czxid": int64(5001), "mzxid": int64(5099), "ctime": int64(1700000001000), "mtime": int64(1700000010000), "version": int32(1), "cversion": int32(0), "aversion": int32(0), "ephemeralOwner": int64(111)},
+			},
+			f2: map[string]any{
+				"err": 0, "zxid": int64(5100), "xid": int32(2),
+				"stat": map[string]any{"czxid": int64(5001), "mzxid": int64(5100), "ctime": int64(1700000001000), "mtime": int64(1700000020000), "version": int32(2), "cversion": int32(0), "aversion": int32(0), "ephemeralOwner": int64(222)},
+			},
+		},
+		{
+			name: "aerospike_rising_generation_and_expiration",
+			kind: OutsideAnswerKindAerospike,
+			f1:   map[string]any{"result_code": 0, "generation": uint16(1), "expiration": uint32(420000001)},
+			f2:   map[string]any{"result_code": 0, "generation": uint16(2), "expiration": uint32(420000005)},
+		},
+		{
+			name: "kafka_rising_produce_offset",
+			kind: OutsideAnswerKindKafka,
+			f1:   map[string]any{"error_code": 0, "offset": int64(1001), "base_offset": int64(1001), "log_append_time": int64(1700000001), "correlation_id": int32(7)},
+			f2:   map[string]any{"error_code": 0, "offset": int64(1002), "base_offset": int64(1002), "log_append_time": int64(1700000005), "correlation_id": int32(8)},
+		},
+		{
+			name: "pulsar_rising_message_id",
+			kind: OutsideAnswerKindPulsar,
+			f1:   map[string]any{"message_id": "10:1", "ledger_id": uint64(10), "entry_id": uint64(1), "sequence_id": uint64(1), "request_id": uint64(1)},
+			f2:   map[string]any{"message_id": "10:2", "ledger_id": uint64(10), "entry_id": uint64(2), "sequence_id": uint64(2), "request_id": uint64(2)},
+		},
+	} {
+		t.Run("receipt_nodata_"+tc.name, func(t *testing.T) {
+			m1 := makeGenericMock(tc.name+"-1", base.Add(16*time.Second), "ack1")
+			m2 := makeGenericMock(tc.name+"-2", base.Add(18*time.Second), "ack2")
+			db.markUsed(m1.Name)
+			db.markUsed(m2.Name)
+			fieldsByName := map[string]map[string]any{m1.Name: tc.f1, m2.Name: tc.f2}
+			req := OutsideChangedCallRequest[*models.Mock]{
+				ShapeKey:     "receipt:" + tc.name,
+				AnswerKind:   tc.kind,
+				Diffs:        timeDiff,
+				MockOf:       func(m *models.Mock) *models.Mock { return m },
+				AnswerFields: func(m *models.Mock) map[string]any { return fieldsByName[m.Name] },
+			}
+			dec := DecideOutsideChangedCall(db, req, []*models.Mock{m1, m2})
+			if dec.Action != OutsidePauseAsToday || dec.AnswersHasData {
+				t.Fatalf("%s got %+v, want AsToday(AnswersHasData=false)", tc.name, dec)
+			}
+		})
+	}
+
+	// 2. SQS over HTTP (XML and JSON) with rising MessageId / SequenceNumber / RequestId -> AsToday.
+	t.Run("sqs_xml_and_json_rising_receipts_nodata", func(t *testing.T) {
+		xml1 := `<SendMessageResponse><SendMessageResult><MD5OfMessageBody>aaaa</MD5OfMessageBody><MessageId>msg-0001</MessageId><SequenceNumber>10001</SequenceNumber></SendMessageResult><ResponseMetadata><RequestId>req-1</RequestId></ResponseMetadata></SendMessageResponse>`
+		xml2 := `<SendMessageResponse><SendMessageResult><MD5OfMessageBody>bbbb</MD5OfMessageBody><MessageId>msg-0002</MessageId><SequenceNumber>10002</SequenceNumber></SendMessageResult><ResponseMetadata><RequestId>req-2</RequestId></ResponseMetadata></SendMessageResponse>`
+		m1 := makeHTTPMock("sqs-xml-1", base.Add(16*time.Second), 200, map[string]string{"x-amzn-requestid": "req-1"}, xml1)
+		m2 := makeHTTPMock("sqs-xml-2", base.Add(18*time.Second), 200, map[string]string{"x-amzn-requestid": "req-2"}, xml2)
+		db.markUsed(m1.Name)
+		db.markUsed(m2.Name)
+		req := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey:   "sqs:SendMessage:xml",
+			AnswerKind: OutsideAnswerKindSQS,
+			Diffs:      timeDiff,
+			MockOf:     func(m *models.Mock) *models.Mock { return m },
+		}
+		if dec := DecideOutsideChangedCall(db, req, []*models.Mock{m1, m2}); dec.Action != OutsidePauseAsToday || dec.AnswersHasData {
+			t.Fatalf("SQS XML rising receipts got %+v, want AsToday(AnswersHasData=false)", dec)
+		}
+
+		j1 := makeHTTPMock("sqs-json-1", base.Add(16*time.Second), 200, nil, `{"MessageId":"m-1","SequenceNumber":"9001","MD5OfMessageBody":"111"}`)
+		j2 := makeHTTPMock("sqs-json-2", base.Add(18*time.Second), 200, nil, `{"MessageId":"m-2","SequenceNumber":"9002","MD5OfMessageBody":"222"}`)
+		db.markUsed(j1.Name)
+		db.markUsed(j2.Name)
+		reqJ := req
+		reqJ.ShapeKey = "sqs:SendMessage:json"
+		if dec := DecideOutsideChangedCall(db, reqJ, []*models.Mock{j1, j2}); dec.Action != OutsidePauseAsToday || dec.AnswersHasData {
+			t.Fatalf("SQS JSON rising receipts got %+v, want AsToday(AnswersHasData=false)", dec)
+		}
+	})
+
+	// 3. HTTP PUT ETag + Last-Modified are receipts (no data), while HTTP GET ETag and
+	// HTTP JSON body field "age" STAY data!
+	t.Run("http_put_etag_nodata_vs_get_etag_and_json_age_data", func(t *testing.T) {
+		put1 := makeHTTPMock("put-1", base.Add(16*time.Second), 204, map[string]string{"ETag": `"v1"`, "Last-Modified": "Sun, 27 Dec 2026 10:00:16 GMT"}, "")
+		put2 := makeHTTPMock("put-2", base.Add(18*time.Second), 204, map[string]string{"ETag": `"v2"`, "Last-Modified": "Sun, 27 Dec 2026 10:00:18 GMT"}, "")
+		put1.Spec.HTTPReq = &models.HTTPReq{Method: models.Method("PUT")}
+		put2.Spec.HTTPReq = &models.HTTPReq{Method: models.Method("PUT")}
+		db.markUsed(put1.Name)
+		db.markUsed(put2.Name)
+		putReq := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey: "http:PUT:/lease",
+			Diffs:    timeDiff,
+			MockOf:   func(m *models.Mock) *models.Mock { return m },
+		}
+		if dec := DecideOutsideChangedCall(db, putReq, []*models.Mock{put1, put2}); dec.Action != OutsidePauseAsToday || dec.AnswersHasData {
+			t.Fatalf("HTTP PUT rising ETag/Last-Modified got %+v, want AsToday(AnswersHasData=false)", dec)
+		}
+
+		// GET with differing ETag must still carry data.
+		get1 := makeHTTPMock("get-1", base.Add(16*time.Second), 304, map[string]string{"ETag": `"v1"`}, "")
+		get2 := makeHTTPMock("get-2", base.Add(18*time.Second), 304, map[string]string{"ETag": `"v2"`}, "")
+		get1.Spec.HTTPReq = &models.HTTPReq{Method: models.Method("GET")}
+		get2.Spec.HTTPReq = &models.HTTPReq{Method: models.Method("GET")}
+		db.markUsed(get1.Name)
+		db.markUsed(get2.Name)
+		getReq := putReq
+		getReq.ShapeKey = "http:GET:/etag-data"
+		if dec := DecideOutsideChangedCall(db, getReq, []*models.Mock{get1, get2}); dec.Action != OutsidePauseRefuse || !dec.AnswersHasData {
+			t.Fatalf("HTTP GET differing ETag must carry data: got %+v", dec)
+		}
+
+		// HTTP JSON body field named "age" MUST NOT be stripped by HTTP header "Age".
+		age1 := makeHTTPMock("age-1", base.Add(16*time.Second), 200, nil, `{"user":"alice","age":25}`)
+		age2 := makeHTTPMock("age-2", base.Add(18*time.Second), 200, nil, `{"user":"alice","age":30}`)
+		db.markUsed(age1.Name)
+		db.markUsed(age2.Name)
+		ageReq := putReq
+		ageReq.ShapeKey = "http:POST:/user-age"
+		if dec := DecideOutsideChangedCall(db, ageReq, []*models.Mock{age1, age2}); dec.Action != OutsidePauseRefuse || !dec.AnswersHasData {
+			t.Fatalf("HTTP JSON body field 'age' must carry data: got %+v", dec)
+		}
+
+		// Missing HTTPReq (nil) with differing ETag MUST fail closed as data.
+		nilReq1 := makeHTTPMock("nilreq-etag-1", base.Add(16*time.Second), 200, map[string]string{"ETag": `"v1"`}, "")
+		nilReq2 := makeHTTPMock("nilreq-etag-2", base.Add(18*time.Second), 200, map[string]string{"ETag": `"v2"`}, "")
+		db.markUsed(nilReq1.Name)
+		db.markUsed(nilReq2.Name)
+		nilHTTPReq := putReq
+		nilHTTPReq.ShapeKey = "http:nilreq-etag"
+		if dec := DecideOutsideChangedCall(db, nilHTTPReq, []*models.Mock{nilReq1, nilReq2}); dec.Action != OutsidePauseRefuse || !dec.AnswersHasData {
+			t.Fatalf("nil HTTPReq differing ETag must fail closed as data: got %+v", dec)
+		}
+	})
+
+	// 4. Real server data MUST stay data (AnswersHasData == true -> Refuse(AllUsed)).
+	t.Run("real_data_stays_data", func(t *testing.T) {
+		// ZooKeeper sequential node name (even with rising zxid).
+		zk1 := makeGenericMock("zk-seq-1", base.Add(16*time.Second), "s1")
+		zk2 := makeGenericMock("zk-seq-2", base.Add(18*time.Second), "s2")
+		db.markUsed(zk1.Name)
+		db.markUsed(zk2.Name)
+		zkFields := map[string]map[string]any{
+			zk1.Name: {"err": 0, "zxid": int64(6001), "path": "/jobs/job-0000000001"},
+			zk2.Name: {"err": 0, "zxid": int64(6002), "path": "/jobs/job-0000000002"},
+		}
+		zkReq := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey:     "zk:create-seq",
+			AnswerKind:   OutsideAnswerKindZooKeeper,
+			Diffs:        timeDiff,
+			MockOf:       func(m *models.Mock) *models.Mock { return m },
+			AnswerFields: func(m *models.Mock) map[string]any { return zkFields[m.Name] },
+		}
+		if dec := DecideOutsideChangedCall(db, zkReq, []*models.Mock{zk1, zk2}); dec.Action != OutsidePauseRefuse || !dec.AnswersHasData {
+			t.Fatalf("ZooKeeper sequential node path must carry data: got %+v", dec)
+		}
+
+		// Aerospike operate returning counter bin (despite rising generation).
+		as1 := makeGenericMock("as-bin-1", base.Add(16*time.Second), "a1")
+		as2 := makeGenericMock("as-bin-2", base.Add(18*time.Second), "a2")
+		db.markUsed(as1.Name)
+		db.markUsed(as2.Name)
+		asFields := map[string]map[string]any{
+			as1.Name: {"result_code": 0, "generation": uint16(1), "bins": map[string]any{"hits": int64(1)}},
+			as2.Name: {"result_code": 0, "generation": uint16(2), "bins": map[string]any{"hits": int64(2)}},
+		}
+		asReq := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey:     "aerospike:operate-counter",
+			AnswerKind:   OutsideAnswerKindAerospike,
+			Diffs:        timeDiff,
+			MockOf:       func(m *models.Mock) *models.Mock { return m },
+			AnswerFields: func(m *models.Mock) map[string]any { return asFields[m.Name] },
+		}
+		if dec := DecideOutsideChangedCall(db, asReq, []*models.Mock{as1, as2}); dec.Action != OutsidePauseRefuse || !dec.AnswersHasData {
+			t.Fatalf("Aerospike counter bin must carry data: got %+v", dec)
+		}
+
+		// Memcached INCR counter body (despite rising CAS).
+		mc1 := makeGenericMock("mc-incr-1", base.Add(16*time.Second), "m1")
+		mc2 := makeGenericMock("mc-incr-2", base.Add(18*time.Second), "m2")
+		db.markUsed(mc1.Name)
+		db.markUsed(mc2.Name)
+		mcFields := map[string]map[string]any{
+			mc1.Name: {"opcode": 5, "status": 0, "cas": uint64(101), "body": "1"},
+			mc2.Name: {"opcode": 5, "status": 0, "cas": uint64(102), "body": "2"},
+		}
+		mcReq := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey:     "memcached:incr",
+			AnswerKind:   OutsideAnswerKindMemcached,
+			Diffs:        timeDiff,
+			MockOf:       func(m *models.Mock) *models.Mock { return m },
+			AnswerFields: func(m *models.Mock) map[string]any { return mcFields[m.Name] },
+		}
+		if dec := DecideOutsideChangedCall(db, mcReq, []*models.Mock{mc1, mc2}); dec.Action != OutsidePauseRefuse || !dec.AnswersHasData {
+			t.Fatalf("Memcached INCR body must carry data: got %+v", dec)
+		}
+
+		// Redis stream ID and counter stay data.
+		rd1 := makeGenericMock("rd-xadd-1", base.Add(16*time.Second), "$15\r\n1798365616000-0\r\n")
+		rd2 := makeGenericMock("rd-xadd-2", base.Add(18*time.Second), "$15\r\n1798365618000-0\r\n")
+		rd1.Kind, rd2.Kind = models.REDIS, models.REDIS
+		db.markUsed(rd1.Name)
+		db.markUsed(rd2.Name)
+		rdReq := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey: "redis:XADD",
+			Diffs:    timeDiff,
+			MockOf:   func(m *models.Mock) *models.Mock { return m },
+		}
+		if dec := DecideOutsideChangedCall(db, rdReq, []*models.Mock{rd1, rd2}); dec.Action != OutsidePauseRefuse || !dec.AnswersHasData {
+			t.Fatalf("Redis stream ID must carry data: got %+v", dec)
+		}
+
+		rc1 := makeGenericMock("rd-incr-1", base.Add(16*time.Second), ":1\r\n")
+		rc2 := makeGenericMock("rd-incr-2", base.Add(18*time.Second), ":2\r\n")
+		rc1.Kind, rc2.Kind = models.REDIS, models.REDIS
+		db.markUsed(rc1.Name)
+		db.markUsed(rc2.Name)
+		rcReq := rdReq
+		rcReq.ShapeKey = "redis:INCR"
+		if dec := DecideOutsideChangedCall(db, rcReq, []*models.Mock{rc1, rc2}); dec.Action != OutsidePauseRefuse || !dec.AnswersHasData {
+			t.Fatalf("Redis counter must carry data: got %+v", dec)
+		}
+
+		// SQL insert_id / RETURNING id stays data.
+		pg1 := &models.Mock{
+			Name: "pg-ret-1",
+			Kind: models.PostgresV3,
+			Spec: models.MockSpec{
+				ReqTimestampMock: base.Add(16 * time.Second),
+				PostgresV3: &models.PostgresV3Spec{
+					Type: models.PostgresV3TypeQuery,
+					Query: &models.PostgresV3QuerySpec{
+						Response: &models.PostgresV3Response{
+							CommandComplete: "INSERT 0 1",
+							RowDescription:  []models.PostgresV3ColumnDescriptor{{Name: "id", TypeOID: 20}},
+							Rows:            []models.PostgresV3Cells{{{Value: int64(101)}}},
+						},
+					},
+				},
+			},
+		}
+		pg2 := &models.Mock{
+			Name: "pg-ret-2",
+			Kind: models.PostgresV3,
+			Spec: models.MockSpec{
+				ReqTimestampMock: base.Add(18 * time.Second),
+				PostgresV3: &models.PostgresV3Spec{
+					Type: models.PostgresV3TypeQuery,
+					Query: &models.PostgresV3QuerySpec{
+						Response: &models.PostgresV3Response{
+							CommandComplete: "INSERT 0 1",
+							RowDescription:  []models.PostgresV3ColumnDescriptor{{Name: "id", TypeOID: 20}},
+							Rows:            []models.PostgresV3Cells{{{Value: int64(102)}}},
+						},
+					},
+				},
+			},
+		}
+		db.markUsed(pg1.Name)
+		db.markUsed(pg2.Name)
+		pgReq := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey: "pg:INSERT:RETURNING:id",
+			Diffs:    timeDiff,
+			MockOf:   func(m *models.Mock) *models.Mock { return m },
+		}
+		if dec := DecideOutsideChangedCall(db, pgReq, []*models.Mock{pg1, pg2}); dec.Action != OutsidePauseRefuse || !dec.AnswersHasData {
+			t.Fatalf("Postgres RETURNING id must carry data: got %+v", dec)
+		}
+
+		// AnswerFields returning nil fails safe as carrying data.
+		nilReq := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey:     "zk:nil-fields",
+			AnswerKind:   OutsideAnswerKindZooKeeper,
+			Diffs:        timeDiff,
+			MockOf:       func(m *models.Mock) *models.Mock { return m },
+			AnswerFields: func(*models.Mock) map[string]any { return nil },
+		}
+		if dec := DecideOutsideChangedCall(db, nilReq, []*models.Mock{zk1, zk2}); dec.Action != OutsidePauseRefuse || !dec.AnswersHasData {
+			t.Fatalf("nil AnswerFields must fail safe as carrying data: got %+v", dec)
+		}
+
+		// User-data fields inside nested containers and embedded []byte MUST NOT be
+		// stripped even when their key name matches a protocol server receipt.
+		asBin1 := makeGenericMock("as-userttl-1", base.Add(16*time.Second), "u1")
+		asBin2 := makeGenericMock("as-userttl-2", base.Add(18*time.Second), "u2")
+		db.markUsed(asBin1.Name)
+		db.markUsed(asBin2.Name)
+		asUserTTLFields := map[string]map[string]any{
+			asBin1.Name: {"result_code": 0, "generation": uint16(1), "bins": map[string]any{"ttl": 60}},
+			asBin2.Name: {"result_code": 0, "generation": uint16(2), "bins": map[string]any{"ttl": 3600}},
+		}
+		asUserTTLReq := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey:     "aerospike:user-bin-ttl",
+			AnswerKind:   OutsideAnswerKindAerospike,
+			Diffs:        timeDiff,
+			MockOf:       func(m *models.Mock) *models.Mock { return m },
+			AnswerFields: func(m *models.Mock) map[string]any { return asUserTTLFields[m.Name] },
+		}
+		if dec := DecideOutsideChangedCall(db, asUserTTLReq, []*models.Mock{asBin1, asBin2}); dec.Action != OutsidePauseRefuse || !dec.AnswersHasData {
+			t.Fatalf("Aerospike user bin named 'ttl' must stay data: got %+v", dec)
+		}
+
+		zkData1 := makeGenericMock("zk-userdata-1", base.Add(16*time.Second), "d1")
+		zkData2 := makeGenericMock("zk-userdata-2", base.Add(18*time.Second), "d2")
+		db.markUsed(zkData1.Name)
+		db.markUsed(zkData2.Name)
+		zkUserDataFields := map[string]map[string]any{
+			zkData1.Name: {"err": 0, "zxid": int64(7001), "data": []byte(`{"version":1}`)},
+			zkData2.Name: {"err": 0, "zxid": int64(7002), "data": []byte(`{"version":2}`)},
+		}
+		zkUserDataReq := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey:     "zk:user-data-version",
+			AnswerKind:   OutsideAnswerKindZooKeeper,
+			Diffs:        timeDiff,
+			MockOf:       func(m *models.Mock) *models.Mock { return m },
+			AnswerFields: func(m *models.Mock) map[string]any { return zkUserDataFields[m.Name] },
+		}
+		if dec := DecideOutsideChangedCall(db, zkUserDataReq, []*models.Mock{zkData1, zkData2}); dec.Action != OutsidePauseRefuse || !dec.AnswersHasData {
+			t.Fatalf("ZooKeeper znode JSON data 'version' must stay data: got %+v", dec)
+		}
+
+		mcBody1 := makeGenericMock("mc-userbody-1", base.Add(16*time.Second), "b1")
+		mcBody2 := makeGenericMock("mc-userbody-2", base.Add(18*time.Second), "b2")
+		db.markUsed(mcBody1.Name)
+		db.markUsed(mcBody2.Name)
+		mcUserBodyFields := map[string]map[string]any{
+			mcBody1.Name: {"opcode": 1, "status": 0, "cas": uint64(101), "body": []byte(`{"cas":1}`)},
+			mcBody2.Name: {"opcode": 1, "status": 0, "cas": uint64(102), "body": []byte(`{"cas":2}`)},
+		}
+		mcUserBodyReq := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey:     "memcached:user-body-cas",
+			AnswerKind:   OutsideAnswerKindMemcached,
+			Diffs:        timeDiff,
+			MockOf:       func(m *models.Mock) *models.Mock { return m },
+			AnswerFields: func(m *models.Mock) map[string]any { return mcUserBodyFields[m.Name] },
+		}
+		if dec := DecideOutsideChangedCall(db, mcUserBodyReq, []*models.Mock{mcBody1, mcBody2}); dec.Action != OutsidePauseRefuse || !dec.AnswersHasData {
+			t.Fatalf("Memcached JSON body field 'cas' must stay data: got %+v", dec)
+		}
+
+		// gRPC trailers (grpc-status) differing MUST count as data.
+		gt1 := &models.Mock{
+			Name: "grpc-tr-1",
+			Kind: models.GRPC_EXPORT,
+			Spec: models.MockSpec{
+				ReqTimestampMock: base.Add(16 * time.Second),
+				GRPCResp: &models.GrpcResp{
+					Body:     models.GrpcLengthPrefixedMessage{DecodedData: `{"ok":true}`},
+					Trailers: models.GrpcHeaders{OrdinaryHeaders: map[string]string{"grpc-status": "0"}},
+				},
+			},
+		}
+		gt2 := &models.Mock{
+			Name: "grpc-tr-2",
+			Kind: models.GRPC_EXPORT,
+			Spec: models.MockSpec{
+				ReqTimestampMock: base.Add(18 * time.Second),
+				GRPCResp: &models.GrpcResp{
+					Body:     models.GrpcLengthPrefixedMessage{DecodedData: `{"ok":true}`},
+					Trailers: models.GrpcHeaders{OrdinaryHeaders: map[string]string{"grpc-status": "13"}},
+				},
+			},
+		}
+		db.markUsed(gt1.Name)
+		db.markUsed(gt2.Name)
+		gtReq := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey: "grpc:trailers-status",
+			Diffs:    timeDiff,
+			MockOf:   func(m *models.Mock) *models.Mock { return m },
+		}
+		if dec := DecideOutsideChangedCall(db, gtReq, []*models.Mock{gt1, gt2}); dec.Action != OutsidePauseRefuse || !dec.AnswersHasData {
+			t.Fatalf("gRPC differing grpc-status trailer must count as data: got %+v", dec)
+		}
+	})
+}
