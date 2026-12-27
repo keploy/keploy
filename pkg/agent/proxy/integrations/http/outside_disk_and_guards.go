@@ -972,6 +972,29 @@ func isHex32ID(tok string) bool {
 	return hasAlpha && hasDigit
 }
 
+// isUUIDShapedHex36 reports whether tok has canonical 8-4-4-4-12 ASCII hex UUID
+// syntax, regardless of Shannon entropy. Fast-reject skip gates use it alongside
+// isAppMintedIDToken so low-entropy synthetic UUIDs (which outsideRuleAQueryValuesOK
+// and outsideReadDiffValueAllowed accept via queryValueTypeClass/urlSegmentTypeClass)
+// are never prematurely fast-rejected in a between-tests gap.
+func isUUIDShapedHex36(tok string) bool {
+	if !isUUIDShaped36(tok) {
+		return false
+	}
+	for i := 0; i < 36; i++ {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			continue
+		}
+		c := tok[i]
+		switch {
+		case (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func isAppMintedIDToken(tok string) bool {
 	n := len(tok)
 	if n != 36 && n != 32 && n != 24 && n != 26 {
@@ -1029,7 +1052,7 @@ func queryHasAppMintedIDValue(rawQuery string) bool {
 				val = unesc
 			}
 		}
-		if isAppMintedIDToken(val) {
+		if isAppMintedIDToken(val) || isUUIDShapedHex36(val) {
 			return true
 		}
 	}
@@ -1778,7 +1801,7 @@ func compositeFixedWordMismatch(recSeg, liveSeg string) bool {
 // Plain numeric entity IDs (e.g. /own/2000000) return false.
 func pathHasAppMintedIDSegment(p string) bool {
 	for _, seg := range pathSegments(p) {
-		if segmentHasEmbeddedAppMintedID(seg) {
+		if segmentHasEmbeddedAppMintedID(seg) || isUUIDShapedHex36(seg) {
 			return true
 		}
 	}

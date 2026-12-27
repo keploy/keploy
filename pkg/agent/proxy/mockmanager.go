@@ -2242,6 +2242,9 @@ func (m *MockManager) SetCurrentTestWindow(start, end time.Time) {
 	m.windowStart = start
 	m.windowEnd = end
 	m.scopeOpen = false
+	if start.IsZero() && end.IsZero() {
+		m.testFiredAtomic.Store(false)
+	}
 	m.noteWindowStartLocked(start)
 	m.windowMu.Unlock()
 	m.exact.piiMaskedServed.Store(false)
@@ -2778,6 +2781,9 @@ func (m *MockManager) CloseActiveTestWindow() {
 	m.windowStart = time.Time{}
 	m.windowEnd = time.Time{}
 	m.scopeOpen = false
+	if wasActive {
+		m.testFiredAtomic.Store(true)
+	}
 	m.windowMu.Unlock()
 	m.exact.piiMaskedServed.Store(false)
 	m.openTestAbsent.Store(nil)
