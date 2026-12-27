@@ -119,11 +119,10 @@ func (m *ScalarTokenMemo) addScalarAndTokens(s *KnownSet, v string, isAnswer boo
 
 func extractScalarMemoEntry(src *KnownSet, isAnswer bool) scalarTokenMemoEntry {
 	var e scalarTokenMemoEntry
-	if len(src.flags) > 0 {
-		e.hashes = make([]uint64, 0, len(src.flags))
-		for h := range src.flags {
+	if !src.entries.isEmpty() {
+		src.entries.forEachResolved(func(h uint64, _ originResolvedEntry) {
 			e.hashes = append(e.hashes, h)
-		}
+		})
 	}
 	if len(src.compactCal) > 0 {
 		e.compactCals = make([]scalarCompactCalEntry, 0, len(src.compactCal))
@@ -173,12 +172,7 @@ func (m *ScalarTokenMemo) applyEntry(s *KnownSet, e *scalarTokenMemoEntry, isAns
 		return false
 	}
 	if len(e.hashes) > 0 {
-		if s.flags == nil {
-			s.flags = make(map[uint64]uint8, len(e.hashes))
-		}
-		for _, h := range e.hashes {
-			s.flags[h] |= bit
-		}
+		s.entries.addFlagsBatch(e.hashes, bit)
 	}
 	if len(e.compactCals) > 0 {
 		if s.compactCal == nil {

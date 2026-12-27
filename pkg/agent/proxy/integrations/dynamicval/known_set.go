@@ -48,11 +48,6 @@ const (
 //     recorded answers also record hash(token) -> hash(endpointKey) so callers
 //     can allow rotation from the same token call while refusing cross-tenant
 //     swaps.
-type respTimeSpan struct {
-	firstStart int64 // earliest ReqOrder of any non-echoed answer carrying h (0 if untimed)
-	firstEnd   int64 // earliest RespOrder of any non-echoed answer carrying h
-}
-
 type compactCalToken struct {
 	raw [8]byte
 	n   uint8
@@ -113,14 +108,11 @@ type inboundPairEdge struct {
 
 type KnownSet struct {
 	// Mutable build-time tables (guarded by mu; cleared on Freeze to release
-	// map overhead). Once frozen is stored true, all read methods take the
+	// build overhead). Once frozen is stored true, all read methods take the
 	// lock-free fast path over the immutable sorted []uint64 slices.
 	mu                  sync.RWMutex
-	flags               map[uint64]uint8
-	firstMockHash       map[uint64]uint64
+	entries             originBuildTable
 	tokenEndpoints      map[uint64]uint64
-	firstReqOrder       map[uint64]int64
-	firstRespOrder      map[uint64]respTimeSpan
 	compactCal          map[uint64]compactCalToken
 	answerDates         map[uint64]struct{}
 	reqDates            map[uint64]struct{}
@@ -170,9 +162,7 @@ type KnownSet struct {
 
 // NewKnownSet returns an empty mutable KnownSet.
 func NewKnownSet() *KnownSet {
-	return &KnownSet{
-		flags: make(map[uint64]uint8),
-	}
+	return &KnownSet{}
 }
 
 // SetRecordedAt records the mock's capture clock on a mutable KnownSet so
@@ -191,10 +181,7 @@ func (s *KnownSet) SetRecordedAt(t time.Time) {
 					continue
 				}
 				delete(s.compactCal, h)
-				delete(s.firstMockHash, h)
-				delete(s.firstReqOrder, h)
-				delete(s.firstRespOrder, h)
-				if f, ok := s.flags[h]; ok {
+				if f, ok := s.entries.pruneCompactCalDate(h); ok {
 					if f&originBitOutside != 0 && f&originBitInbound == 0 {
 						if s.answerDates == nil {
 							s.answerDates = make(map[uint64]struct{})
@@ -205,11 +192,6 @@ func (s *KnownSet) SetRecordedAt(t time.Time) {
 							s.reqDates = make(map[uint64]struct{})
 						}
 						s.reqDates[h] = struct{}{}
-					}
-					if f&originBitInbound != 0 {
-						s.flags[h] = originBitOutside | originBitInbound
-					} else {
-						delete(s.flags, h)
 					}
 				}
 			}
@@ -225,20 +207,9 @@ func (s *KnownSet) Reset() {
 		return
 	}
 	s.mu.Lock()
-	if len(s.flags) > 0 {
-		clear(s.flags)
-	}
-	if len(s.firstMockHash) > 0 {
-		clear(s.firstMockHash)
-	}
+	s.entries.reset()
 	if len(s.tokenEndpoints) > 0 {
 		clear(s.tokenEndpoints)
-	}
-	if len(s.firstReqOrder) > 0 {
-		clear(s.firstReqOrder)
-	}
-	if len(s.firstRespOrder) > 0 {
-		clear(s.firstRespOrder)
 	}
 	if len(s.compactCal) > 0 {
 		clear(s.compactCal)
@@ -346,9 +317,6 @@ func (s *KnownSet) MergeMockOriginAtStream(reqSet, respSet *KnownSet, reqOrder, 
 }
 
 func (s *KnownSet) mergeMockOriginLocked(reqSet, respSet *KnownSet, reqOrder, respOrder int64, isStream bool) {
-	if s.flags == nil {
-		s.flags = make(map[uint64]uint8)
-	}
 	var recClock time.Time
 	if reqOrder >= minRecordedOrderNano {
 		recClock = time.Unix(0, reqOrder).UTC()
@@ -371,15 +339,10 @@ func (s *KnownSet) mergeMockOriginLocked(reqSet, respSet *KnownSet, reqOrder, re
 			recClock = respSet.recordedAt
 		}
 	}
-	var reqFlags map[uint64]uint8
 	var reqDates map[uint64]struct{}
 	if reqSet != nil {
-		reqFlags = reqSet.flags
 		reqDates = reqSet.reqDates
-		if len(reqFlags) > 0 && s.firstReqOrder == nil {
-			s.firstReqOrder = make(map[uint64]int64, len(reqFlags))
-		}
-		for h := range reqFlags {
+		reqSet.entries.forEachResolved(func(h uint64, _ originResolvedEntry) {
 			if reqSet.compactCal != nil {
 				if ct, ok := reqSet.compactCal[h]; ok {
 					if !recClock.IsZero() && isCompactCalNearClock(ct.str(), recClock) {
@@ -387,7 +350,7 @@ func (s *KnownSet) mergeMockOriginLocked(reqSet, respSet *KnownSet, reqOrder, re
 							s.reqDates = make(map[uint64]struct{})
 						}
 						s.reqDates[h] = struct{}{}
-						continue
+						return
 					}
 					if recClock.IsZero() {
 						if s.compactCal == nil {
@@ -397,11 +360,8 @@ func (s *KnownSet) mergeMockOriginLocked(reqSet, respSet *KnownSet, reqOrder, re
 					}
 				}
 			}
-			s.flags[h] |= originBitRecorded
-			if prev, exists := s.firstReqOrder[h]; !exists || reqOrder < prev {
-				s.firstReqOrder[h] = reqOrder
-			}
-		}
+			s.entries.recordReqOrder(h, reqOrder)
+		})
 		if len(reqDates) > 0 {
 			if s.reqDates == nil {
 				s.reqDates = make(map[uint64]struct{}, len(reqDates))
@@ -411,13 +371,23 @@ func (s *KnownSet) mergeMockOriginLocked(reqSet, respSet *KnownSet, reqOrder, re
 			}
 		}
 	}
+	reqEchoed := func(h uint64) bool {
+		return reqSet != nil && reqSet.entries.containsAny(h)
+	}
 	if respSet != nil {
-		for h, f := range respSet.flags {
+		var startOrd int64
+		if isStream && reqOrder > 0 {
+			startOrd = reqOrder
+		} else if respOrder > 0 {
+			startOrd = respOrder
+		}
+		respSet.entries.forEachResolved(func(h uint64, re originResolvedEntry) {
+			f := re.flags
 			if respSet.compactCal != nil {
 				if ct, ok := respSet.compactCal[h]; ok {
 					if !recClock.IsZero() && isCompactCalNearClock(ct.str(), recClock) {
 						if f&originBitOutside != 0 {
-							_, echoedFlag := reqFlags[h]
+							echoedFlag := reqEchoed(h)
 							_, echoedDate := reqDates[h]
 							if !echoedFlag && !echoedDate {
 								if s.answerDates == nil {
@@ -426,7 +396,7 @@ func (s *KnownSet) mergeMockOriginLocked(reqSet, respSet *KnownSet, reqOrder, re
 								s.answerDates[h] = struct{}{}
 							}
 						}
-						continue
+						return
 					}
 					if recClock.IsZero() {
 						if s.compactCal == nil {
@@ -436,45 +406,26 @@ func (s *KnownSet) mergeMockOriginLocked(reqSet, respSet *KnownSet, reqOrder, re
 					}
 				}
 			}
-			s.flags[h] |= originBitRecorded
-			if _, echoed := reqFlags[h]; echoed {
-				continue
+			if reqEchoed(h) {
+				s.entries.addFlag(h, originBitRecorded)
+				return
 			}
+			extraFlags := uint8(0)
 			if f&originBitLegacyShared != 0 {
-				s.flags[h] |= originBitLegacyShared
+				extraFlags |= originBitLegacyShared
 			}
 			if f&originBitOutside != 0 {
-				if s.firstRespOrder == nil {
-					s.firstRespOrder = make(map[uint64]respTimeSpan, len(respSet.flags))
-				}
-				var startOrd int64
-				if isStream && reqOrder > 0 {
-					startOrd = reqOrder
-				} else if respOrder > 0 {
-					startOrd = respOrder
-				}
-				if prev, exists := s.firstRespOrder[h]; !exists {
-					s.firstRespOrder[h] = respTimeSpan{
-						firstStart: startOrd,
-						firstEnd:   respOrder,
-					}
-				} else {
-					if respOrder < prev.firstEnd {
-						prev.firstEnd = respOrder
-					}
-					if startOrd > 0 && (prev.firstStart == 0 || startOrd < prev.firstStart) {
-						prev.firstStart = startOrd
-					}
-					s.firstRespOrder[h] = prev
-				}
+				s.entries.recordRespOrder(h, extraFlags, startOrd, respOrder)
+			} else {
+				s.entries.addFlag(h, originBitRecorded|extraFlags)
 			}
-		}
+		})
 		if len(respSet.tokenEndpoints) > 0 {
 			if s.tokenEndpoints == nil {
 				s.tokenEndpoints = make(map[uint64]uint64, len(respSet.tokenEndpoints))
 			}
 			for tokH, epH := range respSet.tokenEndpoints {
-				if _, echoed := reqFlags[tokH]; echoed {
+				if reqEchoed(tokH) {
 					continue
 				}
 				if prev, exists := s.tokenEndpoints[tokH]; !exists {
@@ -486,7 +437,7 @@ func (s *KnownSet) mergeMockOriginLocked(reqSet, respSet *KnownSet, reqOrder, re
 		}
 		if len(respSet.answerDates) > 0 {
 			for h := range respSet.answerDates {
-				if _, echoedFlag := reqFlags[h]; echoedFlag {
+				if reqEchoed(h) {
 					continue
 				}
 				if _, echoedDate := reqDates[h]; echoedDate {
@@ -503,15 +454,8 @@ func (s *KnownSet) mergeMockOriginLocked(reqSet, respSet *KnownSet, reqOrder, re
 }
 
 func (s *KnownSet) isHashOutsideMutableLocked(h uint64) bool {
-	if s.flags[h]&originBitOutside != 0 {
-		return true
-	}
-	respSpan, hasResp := s.firstRespOrder[h]
-	if !hasResp {
-		return false
-	}
-	reqOrd, hasReq := s.firstReqOrder[h]
-	return !hasReq || respSpan.firstEnd < reqOrd
+	e, ok := s.entries.lookup(h)
+	return ok && e.isOutside()
 }
 
 // Freeze compacts the KnownSet into sorted, pointer-free []uint64 slices and
@@ -526,47 +470,9 @@ func (s *KnownSet) Freeze() {
 	if s.frozen.Load() {
 		return
 	}
-	outsideCap := len(s.firstRespOrder)
-	if outsideCap == 0 && len(s.flags) > 0 {
-		outsideCap = len(s.flags)
-	}
-	outside := make([]uint64, 0, outsideCap)
-	recorded := make([]uint64, 0, len(s.flags))
-	var shared []uint64
-	type respStartEntry struct {
-		h     uint64
-		start int64
-	}
-	var respStarts []respStartEntry
-	for h, f := range s.flags {
-		isOut := s.isHashOutsideMutableLocked(h)
-		if isOut {
-			outside = append(outside, h)
-		} else if span, hasResp := s.firstRespOrder[h]; hasResp && span.firstStart > 0 {
-			// Retain earliest non-echoed answer request start ONLY for hashes
-			// that are not already FromOutside (Create-List-Use and in-flight
-			// stream overlap), keeping retained memory overhead at 0 bytes on
-			// normal sets.
-			respStarts = append(respStarts, respStartEntry{h: h, start: span.firstStart})
-		}
-		if f&originBitRecorded != 0 {
-			recorded = append(recorded, h)
-		}
-		if f&originBitLegacyShared != 0 {
-			shared = append(shared, h)
-		}
-	}
+	outside, recorded, shared, respStarts := s.entries.freezeInto()
 
 	if len(respStarts) > 0 {
-		slices.SortFunc(respStarts, func(a, b respStartEntry) int {
-			if a.h < b.h {
-				return -1
-			}
-			if a.h > b.h {
-				return 1
-			}
-			return 0
-		})
 		s.respStartKeys = make([]uint64, len(respStarts))
 		s.respStartNanos = make([]int64, len(respStarts))
 		for i, e := range respStarts {
@@ -678,12 +584,11 @@ func (s *KnownSet) Freeze() {
 		slices.Sort(frozenDays)
 	}
 
-	// Release mutable build maps before sorting so peak memory stays lean.
-	s.flags = nil
-	s.firstMockHash = nil
+	// Release mutable build maps before sorting remaining small slices so peak
+	// memory stays lean. outside, recorded, and shared are already sorted by
+	// originBuildTable.freezeInto.
+	s.entries.release()
 	s.tokenEndpoints = nil
-	s.firstReqOrder = nil
-	s.firstRespOrder = nil
 	s.compactCal = nil
 	s.answerDates = nil
 	s.reqDates = nil
@@ -697,9 +602,6 @@ func (s *KnownSet) Freeze() {
 	s.inboundDays = nil
 	s.recordedAt = time.Time{}
 
-	slices.Sort(outside)
-	slices.Sort(recorded)
-	slices.Sort(shared)
 	slices.Sort(answerDates)
 	s.outsideHashes = outside
 	s.recordHashes = recorded
@@ -747,11 +649,8 @@ func (s *KnownSet) estimatedBuildBytesLocked() int64 {
 	//   map[[32]byte]struct{}                                   -> 64 B/entry
 	//   map[[32]byte][][32]byte                                 -> 128 B/entry
 	//   map[uint32]struct{}                                     -> 8 B/entry
-	return int64(len(s.flags))*32 +
-		int64(len(s.firstMockHash))*32 +
+	return s.entries.estimatedBytes() +
 		int64(len(s.tokenEndpoints))*32 +
-		int64(len(s.firstReqOrder))*32 +
-		int64(len(s.firstRespOrder))*48 +
 		int64(len(s.compactCal))*48 +
 		int64(len(s.answerDates))*16 +
 		int64(len(s.reqDates))*16 +
@@ -843,14 +742,14 @@ func (s *KnownSet) HashCount() (outside, recorded int) {
 	if s.frozen.Load() {
 		return len(s.outsideHashes), len(s.recordHashes)
 	}
-	for h, f := range s.flags {
-		if s.isHashOutsideMutableLocked(h) {
+	s.entries.forEachResolved(func(_ uint64, e originResolvedEntry) {
+		if e.isOutside() {
 			outside++
 		}
-		if f&originBitRecorded != 0 {
+		if e.flags&originBitRecorded != 0 {
 			recorded++
 		}
-	}
+	})
 	return outside, recorded
 }
 
@@ -918,12 +817,9 @@ func (s *KnownSet) addInboundOutsideOnlyNoDays(v string) {
 	if h, canonical, hasCanon, ok := hashKnownValue(v); ok {
 		s.mu.Lock()
 		if !s.frozen.Load() {
-			if s.flags == nil {
-				s.flags = make(map[uint64]uint8)
-			}
-			s.flags[h] |= originBitOutside | originBitInbound
+			s.entries.addFlag(h, originBitOutside|originBitInbound)
 			if hasCanon {
-				s.flags[canonical] |= originBitOutside | originBitInbound
+				s.entries.addFlag(canonical, originBitOutside|originBitInbound)
 			}
 		}
 		s.mu.Unlock()
@@ -944,12 +840,9 @@ func (s *KnownSet) addInboundOpts(v string, recordAnyValue, extractDays, allowUn
 	if h, canonical, hasCanon, ok := hashKnownValue(v); ok {
 		s.mu.Lock()
 		if !s.frozen.Load() {
-			if s.flags == nil {
-				s.flags = make(map[uint64]uint8)
-			}
-			s.flags[h] |= originBitOutside | originBitInbound
+			s.entries.addFlag(h, originBitOutside|originBitInbound)
 			if hasCanon {
-				s.flags[canonical] |= originBitOutside | originBitInbound
+				s.entries.addFlag(canonical, originBitOutside|originBitInbound)
 			}
 			if recordAnyValue && len(v) <= MaxJWTLen {
 				s.appendInboundAnyValueLocked(h, canonical, hasCanon)
@@ -2408,10 +2301,7 @@ func (s *KnownSet) addRawMarkerBit(key string, bit uint8) {
 	h := hashStringASCIIFold(key)
 	s.mu.Lock()
 	if !s.frozen.Load() {
-		if s.flags == nil {
-			s.flags = make(map[uint64]uint8)
-		}
-		s.flags[h] |= bit
+		s.entries.addFlag(h, bit)
 	}
 	s.mu.Unlock()
 }
@@ -2443,10 +2333,7 @@ func (s *KnownSet) addRawMarkerBitLocked(key string, bit uint8) {
 		return
 	}
 	h := hashStringASCIIFold(key)
-	if s.flags == nil {
-		s.flags = make(map[uint64]uint8)
-	}
-	s.flags[h] |= bit
+	s.entries.addFlag(h, bit)
 }
 
 func (s *KnownSet) addRecordedBitLocked(v string, bit uint8) {
@@ -2487,12 +2374,9 @@ func (s *KnownSet) addRecordedBitLocked(v string, bit uint8) {
 		}
 		return
 	}
-	if s.flags == nil {
-		s.flags = make(map[uint64]uint8)
-	}
-	s.flags[h] |= bit
+	s.entries.addFlag(h, bit)
 	if hasCanon {
-		s.flags[canonical] |= bit
+		s.entries.addFlag(canonical, bit)
 	}
 	if isCompactCal && s.recordedAt.IsZero() {
 		if s.compactCal == nil {
@@ -2713,12 +2597,11 @@ func (s *KnownSet) MergeOutsideFrom(other *KnownSet) {
 		} else {
 			srcPhraseCut = other.phraseIndexCut
 			srcPhraseCutReason = other.phraseCutReason
-			src = make([]uint64, 0, len(other.flags))
-			for h := range other.flags {
-				if other.isHashOutsideMutableLocked(h) {
+			other.entries.forEachResolved(func(h uint64, e originResolvedEntry) {
+				if e.isOutside() {
 					src = append(src, h)
 				}
-			}
+			})
 			if len(other.phraseWordFlags) > 0 {
 				srcPhraseWords = make([]uint64, 0, len(other.phraseWordFlags))
 				for h, f := range other.phraseWordFlags {
@@ -2780,12 +2663,7 @@ func (s *KnownSet) MergeOutsideFrom(other *KnownSet) {
 	}
 	s.mu.Lock()
 	if !s.frozen.Load() {
-		if s.flags == nil {
-			s.flags = make(map[uint64]uint8, len(src))
-		}
-		for _, h := range src {
-			s.flags[h] |= originBitOutside | originBitInbound
-		}
+		s.entries.addFlagsBatch(src, originBitOutside|originBitInbound)
 		if len(srcPairs) > 0 {
 			if s.inboundPairs == nil {
 				s.inboundPairs = make(map[[32]byte]struct{}, len(srcPairs))
@@ -2887,12 +2765,9 @@ func (s *KnownSet) AddTokenAnswer(endpointKey, token string) {
 		s.mu.Unlock()
 		return
 	}
-	if s.flags == nil {
-		s.flags = make(map[uint64]uint8)
-	}
-	s.flags[h] |= originBitOutside | originBitRecorded
+	s.entries.addFlag(h, originBitOutside|originBitRecorded)
 	if hasCanon {
-		s.flags[canonical] |= originBitOutside | originBitRecorded
+		s.entries.addFlag(canonical, originBitOutside|originBitRecorded)
 	}
 	if okE {
 		// Reserve 0 exclusively as the "multiple/ambiguous endpoints" sentinel.
@@ -2932,24 +2807,9 @@ func (s *KnownSet) AddRecorded(mockName, v string) {
 			}
 			s.mu.Lock()
 			if !s.frozen.Load() {
-				if s.flags == nil {
-					s.flags = make(map[uint64]uint8)
-				}
 				recordMarker := func(key string) {
 					th := hashStringASCIIFold(key)
-					s.flags[th] |= originBitRecorded
-					if mockName == "" {
-						s.flags[th] |= originBitLegacyShared
-						return
-					}
-					if s.firstMockHash == nil {
-						s.firstMockHash = make(map[uint64]uint64)
-					}
-					if prev, seen := s.firstMockHash[th]; !seen {
-						s.firstMockHash[th] = mh
-					} else if prev != mh {
-						s.flags[th] |= originBitLegacyShared
-					}
+					s.entries.recordLegacyMock(th, mockName, mh)
 				}
 				recordMarker(pk)
 				if bk != "" {
@@ -2977,27 +2837,9 @@ func (s *KnownSet) AddRecorded(mockName, v string) {
 	if isCompactCal && !s.recordedAt.IsZero() && isCompactCalNearClock(trimmed, s.recordedAt) {
 		return
 	}
-	if s.flags == nil {
-		s.flags = make(map[uint64]uint8)
-	}
-	recordOne := func(th uint64) {
-		s.flags[th] |= originBitRecorded
-		if mockName == "" {
-			s.flags[th] |= originBitLegacyShared
-			return
-		}
-		if s.firstMockHash == nil {
-			s.firstMockHash = make(map[uint64]uint64)
-		}
-		if prev, seen := s.firstMockHash[th]; !seen {
-			s.firstMockHash[th] = mh
-		} else if prev != mh {
-			s.flags[th] |= originBitLegacyShared
-		}
-	}
-	recordOne(h)
+	s.entries.recordLegacyMock(h, mockName, mh)
 	if hasCanon {
-		recordOne(canonical)
+		s.entries.recordLegacyMock(canonical, mockName, mh)
 	}
 	if isCompactCal && s.recordedAt.IsZero() {
 		if s.compactCal == nil {
@@ -3675,11 +3517,11 @@ func (s *KnownSet) AnsweredBefore(v string, at time.Time) bool {
 		}
 		return false
 	}
-	if span, exists := s.firstRespOrder[h]; exists && span.firstStart > 0 && span.firstStart <= atNano {
+	if e, exists := s.entries.lookup(h); exists && e.hasResp && e.firstRespStart > 0 && e.firstRespStart <= atNano {
 		return true
 	}
 	if hasCanon {
-		if span, exists := s.firstRespOrder[canonical]; exists && span.firstStart > 0 && span.firstStart <= atNano {
+		if e, exists := s.entries.lookup(canonical); exists && e.hasResp && e.firstRespStart > 0 && e.firstRespStart <= atNano {
 			return true
 		}
 	}
@@ -3777,10 +3619,10 @@ func (s *KnownSet) InRecordedSet(v string) bool {
 		}
 		return hasCanon && containsSortedUint64(s.recordHashes, canonical)
 	}
-	if s.flags[h]&originBitRecorded != 0 {
+	if s.entries.hasFlag(h, originBitRecorded) {
 		return true
 	}
-	return hasCanon && s.flags[canonical]&originBitRecorded != 0
+	return hasCanon && s.entries.hasFlag(canonical, originBitRecorded)
 }
 
 func (s *KnownSet) tokenEndpointOf(v string) (uint64, bool) {
@@ -3884,10 +3726,10 @@ func (s *KnownSet) ContainsAny(v string) bool {
 		}
 		return hasCanon && (containsSortedUint64(s.recordHashes, canonical) || containsSortedUint64(s.outsideHashes, canonical))
 	}
-	if s.flags[h] != 0 {
+	if s.entries.containsAny(h) {
 		return true
 	}
-	return hasCanon && s.flags[canonical] != 0
+	return hasCanon && s.entries.containsAny(canonical)
 }
 
 // ContainsSharedOrInbound reports whether v came from outside (any recorded
@@ -3918,10 +3760,10 @@ func (s *KnownSet) ContainsSharedOrInbound(v string) bool {
 		}
 		return hasCanon && containsSortedUint64(s.sharedHashes, canonical)
 	}
-	if s.flags[h]&originBitLegacyShared != 0 {
+	if s.entries.hasFlag(h, originBitLegacyShared) {
 		return true
 	}
-	return hasCanon && s.flags[canonical]&originBitLegacyShared != 0
+	return hasCanon && s.entries.hasFlag(canonical, originBitLegacyShared)
 }
 
 // Len returns the number of distinct values tracked in KnownSet.
@@ -3956,7 +3798,7 @@ func (s *KnownSet) Len() int {
 	if s.frozen.Load() {
 		return mergeCount()
 	}
-	return len(s.flags)
+	return s.entries.distinctLen()
 }
 
 // PhraseLen returns the number of mutable phrase-index entries currently held
