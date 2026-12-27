@@ -1636,7 +1636,7 @@ func TestHTTPGiantOutside_RandomFastEqualsFull(t *testing.T) {
 		disk.SetIndexBudget(16 << 20)
 		disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
 
-		hosts := []string{"host-a.internal", "host-b.internal"}
+		hosts := []string{"same6000.internal", "host-b.internal"}
 		auths := []string{"Bearer tok-alpha", "Bearer tok-beta"}
 		poolNames := make([]string, 0, feedGiantN+authFeedGiantN+postSearchN)
 		seq := 0
@@ -1723,24 +1723,24 @@ func TestHTTPGiantOutside_RandomFastEqualsFull(t *testing.T) {
 		t.Run(cfg.name, func(t *testing.T) {
 			rng := rand.New(rand.NewSource(cfg.seed))
 			palette := []callReq{
-				{method: http.MethodGet, host: "host-a.internal", path: "/v1/feed"},
-				{method: http.MethodGet, host: "host-a.internal", path: "/v1/feed", query: "k=a"},
-				{method: http.MethodGet, host: "host-a.internal", path: "/v1/feed", query: "k=b"},
+				{method: http.MethodGet, host: "same6000.internal", path: "/v1/feed"},
+				{method: http.MethodGet, host: "same6000.internal", path: "/v1/feed", query: "k=a"},
+				{method: http.MethodGet, host: "same6000.internal", path: "/v1/feed", query: "k=b"},
 				{method: http.MethodGet, host: "host-b.internal", path: "/v1/feed"},
-				{method: http.MethodGet, host: "host-a.internal", path: "/v1/auth-feed", auth: "Bearer tok-alpha"},
-				{method: http.MethodGet, host: "host-a.internal", path: "/v1/auth-feed", auth: "Bearer tok-beta"},
-				{method: http.MethodGet, host: "host-a.internal", path: "/v1/auth-feed", auth: "Bearer fresh-unknown-tok"},
-				{method: http.MethodPost, host: "host-a.internal", path: "/v1/search", body: `{"q":"alpha"}`},
-				{method: http.MethodPost, host: "host-a.internal", path: "/v1/search", body: `{"q":"beta"}`, auth: "Bearer tok-alpha"},
+				{method: http.MethodGet, host: "same6000.internal", path: "/v1/auth-feed", auth: "Bearer tok-alpha"},
+				{method: http.MethodGet, host: "same6000.internal", path: "/v1/auth-feed", auth: "Bearer tok-beta"},
+				{method: http.MethodGet, host: "same6000.internal", path: "/v1/auth-feed", auth: "Bearer fresh-unknown-tok"},
+				{method: http.MethodPost, host: "same6000.internal", path: "/v1/search", body: `{"q":"alpha"}`},
+				{method: http.MethodPost, host: "same6000.internal", path: "/v1/search", body: `{"q":"beta"}`, auth: "Bearer tok-alpha"},
 			}
 			calls := make([]callReq, 0, 36)
 			// Deterministic A, A, B prefix + plain giant GETs followed by seeded random mix.
 			calls = append(calls,
-				callReq{method: http.MethodGet, host: "host-a.internal", path: "/v1/feed", reqID: "plain-1"},
-				callReq{method: http.MethodGet, host: "host-a.internal", path: "/v1/feed", reqID: "plain-2"},
-				callReq{method: http.MethodGet, host: "host-a.internal", path: "/v1/feed", query: "k=a", reqID: "aab-1"},
-				callReq{method: http.MethodGet, host: "host-a.internal", path: "/v1/feed", query: "k=a", reqID: "aab-2"},
-				callReq{method: http.MethodGet, host: "host-a.internal", path: "/v1/feed", query: "k=b", reqID: "aab-3"},
+				callReq{method: http.MethodGet, host: "same6000.internal", path: "/v1/feed", reqID: "plain-1"},
+				callReq{method: http.MethodGet, host: "same6000.internal", path: "/v1/feed", reqID: "plain-2"},
+				callReq{method: http.MethodGet, host: "same6000.internal", path: "/v1/feed", query: "k=a", reqID: "aab-1"},
+				callReq{method: http.MethodGet, host: "same6000.internal", path: "/v1/feed", query: "k=a", reqID: "aab-2"},
+				callReq{method: http.MethodGet, host: "same6000.internal", path: "/v1/feed", query: "k=b", reqID: "aab-3"},
 			)
 			for c := 0; c < 31; c++ {
 				cr := palette[rng.Intn(len(palette))]
@@ -1847,8 +1847,8 @@ func TestHTTPGiantOutside_RandomFastEqualsFull(t *testing.T) {
 		poolNames := make([]string, 0, feedGiantN)
 		for i := 0; i < feedGiantN; i++ {
 			nm := fmt.Sprintf("ent-armed-%05d", i)
-			m := makeSame6000HTTPMock(nm, http.MethodGet, "http://host-a.internal/v1/feed", "", fmt.Sprintf(`{"ent":%d}`, i), pauseStart.Add(time.Duration(i+1)*time.Millisecond), models.ConsumeCursorSaturate)
-			m.Spec.HTTPReq.Header["Host"] = "host-a.internal"
+			m := makeSame6000HTTPMock(nm, http.MethodGet, "http://same6000.internal/v1/feed", "", fmt.Sprintf(`{"ent":%d}`, i), pauseStart.Add(time.Duration(i+1)*time.Millisecond), models.ConsumeCursorSaturate)
+			m.Spec.HTTPReq.Header["Host"] = "same6000.internal"
 			m.TestModeInfo.Lifetime = models.LifetimeSession
 			m.TestModeInfo.LifetimeDerived = true
 			poolNames = append(poolNames, nm)
@@ -1875,11 +1875,11 @@ func TestHTTPGiantOutside_RandomFastEqualsFull(t *testing.T) {
 			go func(idx int) {
 				defer wg.Done()
 				hdrs := map[string]string{
-					"Host":         "host-a.internal",
+					"Host":         "same6000.internal",
 					"Accept":       "application/json",
 					"X-Request-Id": fmt.Sprintf("ent-armed-%d", idx),
 				}
-				st, mn, _ := sendSame6000HTTPWithHeaders(t, h, mm, http.MethodGet, "http://host-a.internal/v1/feed", "", hdrs)
+				st, mn, _ := sendSame6000HTTPWithHeaders(t, h, mm, http.MethodGet, "http://same6000.internal/v1/feed", "", hdrs)
 				if st != http.StatusOK || mn == "" {
 					errs.Add(1)
 				}
