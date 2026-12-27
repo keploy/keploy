@@ -1,5 +1,11 @@
 package integrations
 
+import (
+	"strconv"
+	"strings"
+	"time"
+)
+
 // FilterOutsideFieldOwners implements the shared Fits owner rule for
 // outside-of-test and open-test changed-call matching across all protocol
 // parsers.
@@ -390,4 +396,162 @@ func allTrueSlice(n int) []bool {
 		fits[i] = true
 	}
 	return fits
+}
+
+const outsideOwnerClockHorizon = 48 * time.Hour
+
+var (
+	outsideOwnerClockZonedLayouts = []string{
+		time.RFC3339Nano,
+		"2006-01-02T15:04:05.999999999-0700",
+		"2006-01-02 15:04:05.999999999Z07:00",
+		"2006-01-02 15:04:05.999999999-0700",
+		"2006-01-02 15:04:05.999999999-07",
+		"2006-01-02T15:04:05.999999999-07",
+		time.RFC1123,
+		time.RFC1123Z,
+		time.RFC822,
+		time.RFC822Z,
+		time.RFC850,
+		time.UnixDate,
+		time.RubyDate,
+	}
+	outsideOwnerClockNaiveLayouts = []string{
+		"2006-01-02T15:04:05.999999999",
+		"2006-01-02 15:04:05.999999999",
+		time.ANSIC,
+		"2006-01-02",
+		"2006/01/02",
+	}
+)
+
+// IsOutsideOwnerClockValue reports whether the entire trimmed string val parses
+// as a date, timestamp, or Unix epoch (10/13/16/19 digits or fractional Unix
+// seconds, YYYYMMDD, ISO-8601/RFC3339 with or without timezone, SQL date-time,
+// HTTP/RFC1123 date, or YYYY-MM-DD / YYYY/MM/DD) AND lies within 48 hours of
+// refTime.
+//
+// Callers pass AppClockNow(db, time.Now()) for live values and the recording's
+// request timestamp for recorded values. A zero refTime always returns false so
+// values without a reference clock are never dropped as clocks. Prefixed IDs
+// (such as "acct-1987654321"), UUIDs, birthdays, far-future expiries, and
+// 10/13/19-digit account or Snowflake IDs outside the 48-hour horizon return
+// false and stay eligible as owner fields.
+func IsOutsideOwnerClockValue(val string, refTime time.Time) bool {
+	if refTime.IsZero() {
+		return false
+	}
+	s := strings.TrimSpace(val)
+	if len(s) < 8 || len(s) > 64 {
+		return false
+	}
+	if hasNonPrintableByte(s) {
+		return false
+	}
+	if isStrongOutsideFieldValue(s) {
+		return false
+	}
+	if allASCIIDigits(s) {
+		if s[0] == '0' {
+			return false
+		}
+		if len(s) == 8 {
+			t, err := time.Parse("20060102", s)
+			if err != nil {
+				return false
+			}
+			return matchesOutsideOwnerClockNaive(t, "20060102", s, refTime)
+		}
+		t, ok := parseOutsideOwnerEpochDigits(s)
+		return ok && withinOutsideOwnerClockHorizon(t, refTime)
+	}
+	if t, ok := parseOutsideOwnerEpochFloat(s); ok {
+		return withinOutsideOwnerClockHorizon(t, refTime)
+	}
+	for _, layout := range outsideOwnerClockZonedLayouts {
+		if t, err := time.Parse(layout, s); err == nil {
+			return withinOutsideOwnerClockHorizon(t, refTime)
+		}
+	}
+	for _, layout := range outsideOwnerClockNaiveLayouts {
+		if t, err := time.Parse(layout, s); err == nil {
+			return matchesOutsideOwnerClockNaive(t, layout, s, refTime)
+		}
+	}
+	return false
+}
+
+func matchesOutsideOwnerClockNaive(utcParsed time.Time, layout, s string, refTime time.Time) bool {
+	if withinOutsideOwnerClockHorizon(utcParsed, refTime) {
+		return true
+	}
+	if loc := refTime.Location(); loc != nil && loc != time.UTC {
+		if locParsed, err := time.ParseInLocation(layout, s, loc); err == nil {
+			return withinOutsideOwnerClockHorizon(locParsed, refTime)
+		}
+	}
+	return false
+}
+
+func withinOutsideOwnerClockHorizon(parsed, ref time.Time) bool {
+	return !parsed.Before(ref.Add(-outsideOwnerClockHorizon)) && !parsed.After(ref.Add(outsideOwnerClockHorizon))
+}
+
+func allASCIIDigits(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseOutsideOwnerEpochDigits(s string) (time.Time, bool) {
+	switch len(s) {
+	case 10, 13, 16, 19:
+	default:
+		return time.Time{}, false
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n < 0 {
+		return time.Time{}, false
+	}
+	switch len(s) {
+	case 10:
+		return time.Unix(n, 0).UTC(), true
+	case 13:
+		return time.UnixMilli(n).UTC(), true
+	case 16:
+		return time.UnixMicro(n).UTC(), true
+	case 19:
+		return time.Unix(0, n).UTC(), true
+	default:
+		return time.Time{}, false
+	}
+}
+
+func parseOutsideOwnerEpochFloat(s string) (time.Time, bool) {
+	dot := strings.IndexByte(s, '.')
+	if dot != 10 || s[0] == '0' {
+		return time.Time{}, false
+	}
+	frac := s[dot+1:]
+	if len(frac) == 0 || len(frac) > 9 || !allASCIIDigits(s[:dot]) || !allASCIIDigits(frac) {
+		return time.Time{}, false
+	}
+	sec, err := strconv.ParseInt(s[:dot], 10, 64)
+	if err != nil || sec < 0 {
+		return time.Time{}, false
+	}
+	fval, err := strconv.ParseInt(frac, 10, 64)
+	if err != nil || fval < 0 {
+		return time.Time{}, false
+	}
+	for i := len(frac); i < 9; i++ {
+		fval *= 10
+	}
+	return time.Unix(sec, fval).UTC(), true
 }
