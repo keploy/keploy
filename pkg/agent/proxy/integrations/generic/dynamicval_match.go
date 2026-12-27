@@ -607,6 +607,41 @@ type genericStagedSnapshot struct {
 
 	ownLeafMu  sync.Mutex
 	ownLeafIdx *genericBucketLeafIndex
+
+	nonExactOutsideOnce sync.Once
+	nonExactOutsideSet  map[*models.Mock]bool
+	nonExactOutsideList []*models.Mock
+}
+
+// nonExactOutsidePartition partitions ALL recordings in s.ownAll (from index 0,
+// including already-used entries before firstOwnAll) once per snapshot into the
+// set and slice of recordings belonging to no test window. Keeping this cached
+// on the snapshot avoids per-call ownership recomputation and lets default-mode
+// writes keep ownLeafHint active via skipFn while giving the pause guard the
+// complete outside history.
+func (s *genericStagedSnapshot) nonExactOutsidePartition(db integrations.MockMemDb) (map[*models.Mock]bool, []*models.Mock) {
+	if s == nil {
+		return nil, nil
+	}
+	s.nonExactOutsideOnce.Do(func() {
+		var out []*models.Mock
+		var outSet map[*models.Mock]bool
+		for _, m := range s.ownAll {
+			if m == nil {
+				continue
+			}
+			if genericOutsideMockBelongsToNoTest(db, m) {
+				if outSet == nil {
+					outSet = make(map[*models.Mock]bool)
+				}
+				outSet[m] = true
+				out = append(out, m)
+			}
+		}
+		s.nonExactOutsideSet = outSet
+		s.nonExactOutsideList = out
+	})
+	return s.nonExactOutsideSet, s.nonExactOutsideList
 }
 
 func (s *genericStagedSnapshot) ownLeafHint(baseOffset int, echo *genericDynamicEchoState, echoEpoch uint64) *genericLeafIndexHint {

@@ -1735,7 +1735,7 @@ func tryMatchMQTTOrSTOMPJoinedPublish(
 		addCand(m, true, false)
 	}
 	if allLiveNoReply && mockDb != nil && !hasUnusedOwnPublish("") {
-		root := unwrapGenericRootDB(mockDb)
+		root := unwrapGenericBaseDB(mockDb)
 		for _, m := range echo.getCrossTestNoReplyPublishes(echoEpoch, root) {
 			if m == nil || (m.Name != "" && echo.isWholeOwnConsumed(echoEpoch, m.Name)) {
 				continue

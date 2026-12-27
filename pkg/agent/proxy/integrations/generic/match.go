@@ -973,29 +973,34 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 							echoState, echoEp, echoScope, echoHasScope := getGenericDynamicEcho(mockDb)
 							nonExactWrite := genericIsNonExactRealStore(mockDb) && isGenericOutsideWriteRequest(mockDb, reqBuff)
 							nonExactClosedWrite := nonExactWrite && genericIsNonExactWindowClosed(mockDb)
+							var nonExactOutsideSet map[*models.Mock]bool
 							var nonExactOutsideBg []*models.Mock
-							if !nonExactClosedWrite && fa < len(snap.ownAll) {
-								ownDyn := snap.ownAll[fa:]
-								ownLeaf := snap.ownLeafHint(fa, echoState, echoEp)
-								if nonExactWrite {
-									ownDyn, nonExactOutsideBg = splitNonExactOutsideWrites(mockDb, ownDyn)
-									ownLeaf = nil
-								}
-								if len(ownDyn) > 0 {
-									dynOut = findDynamicValMatchOutcomeWithOptsSkippingBucket(ctx, ownDyn, reqBuff, mockDb, dynBaseOpts, logger, !snap.hasUnmaskedOwn, skipFn, ownLeaf)
-									if dynOut.index != -1 {
-										matched = ownDyn[dynOut.index]
-									}
+							if nonExactWrite {
+								nonExactOutsideSet, nonExactOutsideBg = snap.nonExactOutsidePartition(mockDb)
+							}
+							ownSkipFn := skipFn
+							if len(nonExactOutsideSet) > 0 {
+								ownSkipFn = func(m *models.Mock) bool {
+									return skipFn(m) || nonExactOutsideSet[m]
 								}
 							}
+							runOwnWriteDyn := func() {
+								if fa >= len(snap.ownAll) {
+									return
+								}
+								dynOut = findDynamicValMatchOutcomeWithOptsSkippingBucket(ctx, snap.ownAll[fa:], reqBuff, mockDb, dynBaseOpts, logger, !snap.hasUnmaskedOwn, ownSkipFn, snap.ownLeafHint(fa, echoState, echoEp))
+								if dynOut.index != -1 {
+									matched = snap.ownAll[fa+dynOut.index]
+								}
+							}
+							if !nonExactClosedWrite {
+								runOwnWriteDyn()
+							}
+							bgSnapRefuse := false
 							if matched == nil && (nonExactClosedWrite || len(nonExactOutsideBg) > 0 || fb < len(snap.bgUnf) || isGenericOutsideWriteRequest(mockDb, reqBuff)) {
 								if isGenericOutsideWriteRequest(mockDb, reqBuff) {
 									bgPool := snap.bgUnf
-									if nonExactClosedWrite {
-										bgPool = make([]*models.Mock, 0, len(snap.ownAll)+len(snap.bgUnf))
-										bgPool = append(bgPool, snap.ownAll...)
-										bgPool = append(bgPool, snap.bgUnf...)
-									} else if len(nonExactOutsideBg) > 0 {
+									if len(nonExactOutsideBg) > 0 {
 										bgPool = make([]*models.Mock, 0, len(nonExactOutsideBg)+len(snap.bgUnf))
 										bgPool = append(bgPool, nonExactOutsideBg...)
 										bgPool = append(bgPool, snap.bgUnf...)
@@ -1005,7 +1010,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 										bgMatched, bgExhausted, bgRefusePause, _, bgBindings, bgScope, bgHasScope := matchOutsideChangedWrite(ctx, logger, mockDb, reqBuff, bgCands, refused, nil, dynBaseOpts)
 										if bgRefusePause {
 											if !isGenericNoReplyPublish(reqBuff, mode.amqpConfirmed) {
-												return false, nil, nil
+												bgSnapRefuse = true
 											}
 										} else if bgMatched != nil {
 											if err := ctx.Err(); err != nil {
@@ -1058,6 +1063,12 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 										inBg = true
 									}
 								}
+							}
+							if matched == nil && nonExactClosedWrite {
+								runOwnWriteDyn()
+							}
+							if matched == nil && bgSnapRefuse && (nonExactClosedWrite || fa >= len(snap.ownAll)) {
+								return false, nil, nil
 							}
 							// For known reads (including prepared SELECT EXECUTE), prefer an
 							// already-answered own read (checking next unused same recorded
@@ -1783,27 +1794,27 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 
 				nonExactWrite := genericIsNonExactRealStore(mockDb) && isGenericOutsideWriteRequest(mockDb, reqBuff)
 				nonExactClosedWrite := nonExactWrite && genericIsNonExactWindowClosed(mockDb)
+				ownTestWrites := ownExact
 				var nonExactOutsideBg []*models.Mock
-				if !nonExactClosedWrite && len(ownExact) > 0 {
-					ownDyn := ownExact
-					if nonExactWrite {
-						ownDyn, nonExactOutsideBg = splitNonExactOutsideWrites(mockDb, ownDyn)
+				if nonExactWrite && len(ownExact) > 0 {
+					ownTestWrites, nonExactOutsideBg = splitNonExactOutsideWrites(mockDb, ownExact)
+				}
+				runSlowOwnWriteDyn := func() {
+					if len(ownTestWrites) == 0 {
+						return
 					}
-					if len(ownDyn) > 0 {
-						dynOut = findDynamicValMatchOutcomeWithOpts(ctx, ownDyn, reqBuff, mockDb, dynBaseOpts, logger)
-						if dynOut.index != -1 {
-							matched = ownDyn[dynOut.index]
-						}
+					dynOut = findDynamicValMatchOutcomeWithOpts(ctx, ownTestWrites, reqBuff, mockDb, dynBaseOpts, logger)
+					if dynOut.index != -1 {
+						matched = ownTestWrites[dynOut.index]
 					}
+				}
+				if !nonExactClosedWrite {
+					runSlowOwnWriteDyn()
 				}
 				if matched == nil && (nonExactClosedWrite || len(nonExactOutsideBg) > 0 || len(bgUnfiltered) > 0 || (genericExactMatching(mockDb) && isGenericOutsideWriteRequest(mockDb, reqBuff))) {
 					if genericExactMatching(mockDb) && isGenericOutsideWriteRequest(mockDb, reqBuff) {
 						bgPool := bgUnfiltered
-						if nonExactClosedWrite {
-							bgPool = make([]*models.Mock, 0, len(ownExact)+len(bgUnfiltered))
-							bgPool = append(bgPool, ownExact...)
-							bgPool = append(bgPool, bgUnfiltered...)
-						} else if len(nonExactOutsideBg) > 0 {
+						if len(nonExactOutsideBg) > 0 {
 							bgPool = make([]*models.Mock, 0, len(nonExactOutsideBg)+len(bgUnfiltered))
 							bgPool = append(bgPool, nonExactOutsideBg...)
 							bgPool = append(bgPool, bgUnfiltered...)
@@ -1861,6 +1872,12 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 							matched = bgUnfiltered[dynOut.index]
 							inBg = true
 						}
+					}
+				}
+				if matched == nil && nonExactClosedWrite {
+					runSlowOwnWriteDyn()
+					if matched != nil {
+						bgPausedRefuse = false
 					}
 				}
 				// For known reads (including prepared SELECT EXECUTE), prefer
@@ -2106,6 +2123,9 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					if cand == nil {
 						return false
 					}
+					if bgPausedRefuse && (nonExactClosedWrite || genericOutsideMockBelongsToNoTest(mockDb, cand) || integrations.InBackground(mockDb, cand.Name)) {
+						return false
+					}
 					if isExactOrMaskedMatch(cand, reqBuff) {
 						return true
 					}
@@ -2117,7 +2137,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					}
 					return genericAllowChangedValue(mockDb, cand, dynamicval.VerdictUnclear, dynamicval.KindNone, false, !isReadReq())
 				}
-				if !mockReplay && !bgPausedRefuse && len(filteredMocks) > 0 {
+				if !mockReplay && len(filteredMocks) > 0 {
 					if idx := findExactMatchOutcomeFiltered(filteredMocks, reqBuff, lastDoorAllowed); idx != -1 {
 						lastDoorCand = filteredMocks[idx]
 					} else {
@@ -2126,7 +2146,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						}
 					}
 				}
-				if !mockReplay && !bgPausedRefuse && lastDoorCand == nil {
+				if !mockReplay && lastDoorCand == nil {
 					unfilteredAvail := make([]*models.Mock, 0, len(ownUnfiltered)+len(bgDoorUnfiltered))
 					unfilteredAvail = append(unfilteredAvail, ownUnfiltered...)
 					unfilteredAvail = append(unfilteredAvail, bgDoorUnfiltered...)
