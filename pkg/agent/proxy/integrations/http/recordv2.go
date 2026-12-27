@@ -3138,7 +3138,7 @@ func (h *HTTP) noteRequestHeadPassThroughState(ctx context.Context, sess *superv
 	}
 	req, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(reqHeadBytes)))
 	if err != nil {
-		sess.NoteRecordableCall()
+		sess.ClearPassThroughSkip()
 		return
 	}
 	req.Header.Set("Host", req.Host)
@@ -3147,7 +3147,7 @@ func (h *HTTP) noteRequestHeadPassThroughState(ctx context.Context, sess *superv
 	if skip {
 		sess.NoteCurrentCallSkipped()
 	} else {
-		sess.NoteRecordableCall()
+		sess.ClearPassThroughSkip()
 	}
 }
 

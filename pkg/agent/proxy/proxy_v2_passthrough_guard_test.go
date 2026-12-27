@@ -55,6 +55,51 @@ func TestConnIsUnconditionalPassThroughSkipAndSessionGuard(t *testing.T) {
 	}, dst, integrations.HTTP) {
 		t.Fatal("port skip rule paired with narrower off override must not match as unconditional")
 	}
+	// Host override in PassThroughHosts, host override in PassThroughPorts with
+	// ip:port DstCfg.Addr, and path-only off override must all disable
+	// unconditional whole-connection skip.
+	dst443 := stubRemoteConn{remote: &net.TCPAddr{IP: net.IPv4(10, 0, 0, 5), Port: 443}}
+	if connIsUnconditionalPassThroughSkip(models.OutgoingOptions{
+		DstCfg: &models.ConditionalDstCfg{Addr: "10.0.0.5:443", Port: 443},
+		PassThroughPorts: []models.PassThroughRule{
+			{Port: 443, Mode: models.PassThroughSkip},
+		},
+		PassThroughHosts: []models.PassThroughRule{
+			{Host: "api.openai.com", Mode: models.PassThroughOff},
+		},
+	}, dst443, integrations.HTTP) {
+		t.Fatal("port skip paired with PassThroughHosts off rule must not match as unconditional")
+	}
+	dst8080 := stubRemoteConn{remote: &net.TCPAddr{IP: net.IPv4(10, 0, 0, 5), Port: 8080}}
+	if connIsUnconditionalPassThroughSkip(models.OutgoingOptions{
+		DstCfg: &models.ConditionalDstCfg{Addr: "10.0.0.5:8080", Port: 8080},
+		PassThroughPorts: []models.PassThroughRule{
+			{Port: 8080, Mode: models.PassThroughSkip},
+			{Port: 8080, Host: "orders.internal", Mode: models.PassThroughOff},
+		},
+	}, dst8080, integrations.HTTP) {
+		t.Fatal("port skip paired with host off override (with ip:port DstCfg.Addr) must not match as unconditional")
+	}
+	if connIsUnconditionalPassThroughSkip(models.OutgoingOptions{
+		DstCfg: &models.ConditionalDstCfg{Addr: "10.0.0.5:8080", Port: 8080},
+		PassThroughPorts: []models.PassThroughRule{
+			{Path: "/api", Mode: models.PassThroughOff},
+			{Port: 8080, Mode: models.PassThroughSkip},
+		},
+	}, dst8080, integrations.HTTP) {
+		t.Fatal("path-only off rule paired with port skip must not match as unconditional")
+	}
+	// A pure built-in disable marker ({id, off}) does not disable an explicit
+	// unconditional port skip rule.
+	if !connIsUnconditionalPassThroughSkip(models.OutgoingOptions{
+		DstCfg: &models.ConditionalDstCfg{Addr: "10.0.0.9:4317", Port: 4317},
+		PassThroughPorts: []models.PassThroughRule{
+			{ID: "builtin-otel-http", Mode: models.PassThroughOff},
+			{Port: 4317, Mode: models.PassThroughSkip},
+		},
+	}, dst, integrations.HTTP) {
+		t.Fatal("pure built-in disable marker should not disable unconditional port skip")
+	}
 	// Non-HTTP parsers do not honour PassThroughPorts and must never be muted.
 	for _, pt := range []integrations.IntegrationType{integrations.POSTGRES_V3, integrations.MYSQL, integrations.MONGO_V2} {
 		if connIsUnconditionalPassThroughSkip(models.OutgoingOptions{

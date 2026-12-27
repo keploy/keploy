@@ -210,7 +210,7 @@ func (p *parserReads) carried(dir fakeconn.Direction, at time.Time, teed bool, t
 		if dir == fakeconn.FromClient && through > p.read && p.beforeCutoff(at) {
 			p.leaveOut([]time.Time{at})
 		}
-		if !p.fromNext {
+		if !p.fromNext || p.stoppedOnSkipped {
 			p.conn.Note(at)
 		}
 		return

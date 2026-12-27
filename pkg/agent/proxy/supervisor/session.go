@@ -1061,6 +1061,16 @@ func (s *Session) NoteRecordableCall() {
 	}
 }
 
+// ClearPassThroughSkip clears both whole-connection and per-request skip marks
+// once a request on the connection is classified as recordable or fails to
+// parse, ensuring any retirement or capture hole on it opens an orphan window.
+// Nil-safe.
+func (s *Session) ClearPassThroughSkip() {
+	if s != nil {
+		s.passThroughFlags.Store(0)
+	}
+}
+
 // StoppedOnSkippedCall reports whether the active call (or the entire
 // connection) is known to be pass-through skipped. Nil-safe.
 func (s *Session) StoppedOnSkippedCall() bool {

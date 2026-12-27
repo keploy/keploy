@@ -415,4 +415,95 @@ func TestRecordV2_IdlePendingClearedAndPassThroughGuard(t *testing.T) {
 			t.Fatal("shared connection that carried a hung recordable call failed to open an orphan span")
 		}
 	})
+
+	t.Run("port skip plus host off first real call hangs still opens orphan span", func(t *testing.T) {
+		opts := models.OutgoingOptions{
+			DstCfg: &models.ConditionalDstCfg{Addr: "10.0.0.5:443", Port: 443},
+			PassThroughPorts: []models.PassThroughRule{
+				{Port: 443, Mode: models.PassThroughSkip},
+			},
+			PassThroughHosts: []models.PassThroughRule{
+				{Host: "api.openai.com", Mode: models.PassThroughOff},
+			},
+		}
+		cCh := make(chan fakeconn.Chunk, 16)
+		dCh := make(chan fakeconn.Chunk, 16)
+		local := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9001}
+		remote := &net.TCPAddr{IP: net.IPv4(10, 0, 0, 5), Port: 443}
+		c := fakeconn.New(cCh, local, remote)
+		d := fakeconn.New(dCh, local, remote)
+		clk := &stall.ManualClock{}
+		sv := supervisor.New(supervisor.Config{
+			Logger:     zap.NewNop(),
+			HangBudget: 60 * time.Second,
+			Clock:      clk,
+		})
+		spans := &syncMock.Spans{}
+		h := New(zap.NewNop()).(*HTTP)
+		sess := &supervisor.Session{
+			ClientStream: c,
+			DestStream:   d,
+			Mocks:        make(chan *models.Mock, 8),
+			Orphans:      spans,
+			Logger:       zap.NewNop(),
+			ClientConnID: "http1-port-skip-host-off-hang",
+			DestConnID:   "http1-port-skip-host-off-hang-dst",
+			Opts:         opts,
+			OnPendingCleared: func() {
+				sv.ClearPendingWork()
+			},
+		}
+		// Pre-arm whole-conn skip to prove the second guard in HTTP header
+		// classification clears bit 0 when a host-off recordable request arrives.
+		sess.NoteWholeConnPassThroughSkip()
+		unrecorded := syncMock.NewUnrecordedConn(sess.OpenOrphanWindow, 50*time.Millisecond, 10*time.Millisecond)
+		sess.OnStop = func(at time.Time) {
+			if sess.StoppedOnSkippedCall() {
+				unrecorded.StopFromNextBytes()
+				return
+			}
+			unrecorded.Stop(at)
+		}
+		sv.SessionOnAbort = func() {
+			sess.StoppedAt()
+			_ = c.Close()
+			_ = d.Close()
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		resCh := make(chan supervisor.Result, 1)
+		resDone := make(chan struct{})
+		go func() {
+			defer close(resDone)
+			resCh <- sv.Run(ctx, h.recordV2, sess)
+		}()
+		t.Cleanup(func() {
+			cancel()
+			_ = c.Close()
+			_ = d.Close()
+			clk.Pass()
+			unrecorded.End()
+			<-resDone
+		})
+
+		t0 := time.Unix(2_000_025_000, 0)
+		realReq := []byte("POST /v1/chat/completions HTTP/1.1\r\nHost: api.openai.com\r\nContent-Length: 2\r\n\r\n{}")
+		sv.MarkPendingWork()
+		sv.BumpActivity()
+		cCh <- fakeconn.Chunk{Dir: fakeconn.FromClient, Bytes: realReq, ReadAt: t0, WrittenAt: t0, ConnSeq: 1}
+		waitConsumed(t, c, int64(len(realReq)))
+
+		advanceIdle(t, clk, resDone, 90*time.Second)
+		select {
+		case r := <-resCh:
+			if r.Status != supervisor.StatusHung {
+				t.Fatalf("supervisor status = %v (err=%v), want StatusHung", r.Status, r.Err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("hung first real call under port-skip + host-off did not retire as StatusHung")
+		}
+		now := time.Now()
+		if over, _ := spans.Overlaps(now.Add(-time.Minute), now.Add(time.Minute)); !over {
+			t.Fatal("hung first real call under port-skip + host-off failed to open an orphan span")
+		}
+	})
 }
