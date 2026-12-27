@@ -2,11 +2,14 @@ package integrations
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/url"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -66,9 +69,10 @@ func resolveOriginLogger(db MockMemDb) *zap.Logger {
 type dynamicValCacheSlot struct{}
 
 type originBuildResult struct {
-	known         *dynamicval.KnownSet
-	skippedBodies []string
-	incomplete    bool
+	known          *dynamicval.KnownSet
+	skippedBodies  []string
+	incomplete     bool
+	budgetExceeded bool
 }
 
 type originBuildFlight struct {
@@ -100,6 +104,7 @@ type dynamicValSetCache struct {
 	known          *dynamicval.KnownSet
 	skippedBodies  []string
 	incomplete     bool
+	budgetExceeded bool
 	clockZoneEpoch uint64
 	clockZonePin   *dynamicval.ClockZonePin
 	inFlight       map[uint64]*originBuildFlight
@@ -122,6 +127,7 @@ func (c *dynamicValSetCache) invalidateIfStale(db MockMemDb) bool {
 		c.known = nil
 		c.skippedBodies = nil
 		c.incomplete = false
+		c.budgetExceeded = false
 		c.clockZoneEpoch = 0
 		c.clockZonePin = nil
 		c.mu.Unlock()
@@ -187,9 +193,10 @@ func (c *dynamicValSetCache) getOrBuildResult(db MockMemDb) originBuildResult {
 	c.mu.Lock()
 	if c.built && c.epoch == epoch {
 		res := originBuildResult{
-			known:         c.known,
-			skippedBodies: c.skippedBodies,
-			incomplete:    c.incomplete,
+			known:          c.known,
+			skippedBodies:  c.skippedBodies,
+			incomplete:     c.incomplete,
+			budgetExceeded: c.budgetExceeded,
 		}
 		c.mu.Unlock()
 		return res
@@ -239,6 +246,7 @@ func (c *dynamicValSetCache) getOrBuildResult(db MockMemDb) originBuildResult {
 		c.known = res.known
 		c.skippedBodies = res.skippedBodies
 		c.incomplete = res.incomplete
+		c.budgetExceeded = res.budgetExceeded
 		stored = true
 	}
 	close(f.done)
@@ -373,6 +381,32 @@ func DynamicValOptions(db MockMemDb, recordedAt time.Time) dynamicval.Options {
 		opts.SkippedBodies = res.skippedBodies
 	}
 	if !okExact || res.incomplete || res.known == nil {
+		partial := res.known
+		if res.budgetExceeded && okExact && !unread {
+			opts.IndexBudgetCapped = true
+			if IsOutsideTest(db) {
+				// Outside every test, stopping at the build-table cap must
+				// never cause a refusal that 3.13.23 does not make: judge as
+				// if complete while keeping any value found in the frozen
+				// partial index marked known.
+				opts.IndexIncomplete = false
+				if partial != nil {
+					if inboundIdx != nil {
+						opts.IsKnownValue = func(v string) bool {
+							return inboundIdx.FromOutside(v) || partial.FromOutside(v)
+						}
+					} else {
+						opts.IsKnownValue = partial.FromOutside
+					}
+					opts.IsKnownRecordedValue = partial.InRecordedSet
+					opts.IsCredentialRotation = partial.SameTokenAnswerOrigin
+					opts.WasAnsweredBefore = partial.AnsweredBefore
+				} else if inboundIdx != nil {
+					opts.IsKnownValue = inboundIdx.FromOutside
+				}
+				return opts
+			}
+		}
 		opts.IndexIncomplete = true
 		if !unread && inboundIdx != nil {
 			opts.IsKnownValue = inboundIdx.FromOutside
@@ -533,97 +567,757 @@ func mockOriginOrders(m *models.Mock, seq int64) (reqOrder, respOrder int64) {
 	return ord, ord
 }
 
+// PrebuiltOriginIndexState describes the availability of a set-wide origin
+// index pre-built during mock ingest.
+type PrebuiltOriginIndexState uint8
+
+const (
+	// PrebuiltOriginIndexAbsent means the store has no pre-built origin index
+	// wired for the current staging; callers fall back to scanning
+	// RangeAllRecordedSetRequestsOnly.
+	PrebuiltOriginIndexAbsent PrebuiltOriginIndexState = iota
+	// PrebuiltOriginIndexReady means a complete, frozen OriginIndexSnapshot is
+	// available for the current staging.
+	PrebuiltOriginIndexReady
+	// PrebuiltOriginIndexIncomplete means a pre-built origin index was
+	// expected for the current staging but failed, moved, or is not yet
+	// frozen; callers must fail closed (IndexIncomplete = true) and must never
+	// read a half-built index.
+	PrebuiltOriginIndexIncomplete
+)
+
+// PrebuiltOriginIndexProvider is an optional MockMemDb capability supplying a
+// frozen set-wide OriginIndexSnapshot built while decoded recordings passed
+// through ingest, eliminating full-set disk scans on the first unknown call.
+type PrebuiltOriginIndexProvider interface {
+	PrebuiltOriginIndex() (*OriginIndexSnapshot, PrebuiltOriginIndexState)
+}
+
+// OriginIndexComplete reports whether the origin index backing db is complete
+// (neither missing/failed, unread-inbound, nor stopped early at
+// MaxOriginIndexBuildBytes). It is the single shared completeness check matching
+// DynamicValOptions(db, ...).OriginIndexComplete(): when false, parsers outside
+// every test must not refuse a call solely because the origin index could not
+// classify a value as app-made (fall back to the released choice with one
+// notice; only a proven other login or known customer value may refuse).
+func OriginIndexComplete(db MockMemDb) bool {
+	if db == nil {
+		return false
+	}
+	if _, ok := db.(DynamicValKnownProvider); ok {
+		return true
+	}
+	res, _, unread, okExact := dynamicValOriginState(db)
+	return okExact && !res.incomplete && res.known != nil && !unread
+}
+
+// MaxOriginIndexBuildBytes caps the mutable build-time tables held by
+// OriginIndexBuilder (both during mock ingest and on-demand full-set scans) at
+// 64 MiB. When exceeded, the builder immediately stops indexing, releases all
+// mutable build tables, and reports an incomplete (budget-exceeded) snapshot so
+// callers fail closed with VerdictUnclear ("I don't know") instead of claiming
+// a value was not recorded or exhausting heap.
+const MaxOriginIndexBuildBytes int64 = 64 << 20
+
+// OriginIndexSnapshot is an immutable, frozen set-wide origin index produced
+// by OriginIndexBuilder.Freeze. Once created, it holds only frozen sorted
+// fingerprint tables (no raw strings) and is safe for concurrent lock-free
+// reads.
+type OriginIndexSnapshot struct {
+	known                *dynamicval.KnownSet
+	skippedBodies        []string
+	incomplete           bool
+	budgetExceeded       bool
+	buildLimitBytes      int64
+	firstPhraseCutMock   string
+	firstPhraseCutReason string
+	phraseNoticeLogged   atomic.Bool
+	budgetNoticeLogged   atomic.Bool
+}
+
+// Ready reports whether s holds a usable frozen snapshot (either complete with
+// a frozen KnownSet, or explicitly marked incomplete).
+func (s *OriginIndexSnapshot) Ready() bool {
+	if s == nil {
+		return false
+	}
+	if s.incomplete {
+		return true
+	}
+	return s.known != nil && s.known.Frozen()
+}
+
+// Incomplete reports whether the snapshot could not be built completely.
+func (s *OriginIndexSnapshot) Incomplete() bool {
+	return s == nil || s.incomplete || s.known == nil || !s.known.Frozen()
+}
+
+// BudgetExceeded reports whether index construction stopped early because its
+// mutable build tables reached MaxOriginIndexBuildBytes (or the builder's
+// configured limit).
+func (s *OriginIndexSnapshot) BudgetExceeded() bool {
+	return s != nil && s.budgetExceeded
+}
+
+// KnownSet returns the frozen KnownSet when complete, or nil when incomplete.
+func (s *OriginIndexSnapshot) KnownSet() *dynamicval.KnownSet {
+	if s == nil || s.incomplete || s.known == nil || !s.known.Frozen() {
+		return nil
+	}
+	return s.known
+}
+
+// SkippedBodies returns a copy of the recorded mock names whose bodies could
+// not be decoded while indexing.
+func (s *OriginIndexSnapshot) SkippedBodies() []string {
+	if s == nil || len(s.skippedBodies) == 0 {
+		return nil
+	}
+	return append([]string(nil), s.skippedBodies...)
+}
+
+// PhraseCutReason returns the reason generated-phrase indexing was disabled
+// for the set, or "" when phrase indexing stayed enabled.
+func (s *OriginIndexSnapshot) PhraseCutReason() string {
+	if s == nil {
+		return ""
+	}
+	return s.firstPhraseCutReason
+}
+
+// OriginIndexBuilder incrementally constructs a set-wide origin index as
+// decoded recordings pass through ingest (StoreMocks, StoreMocksStream,
+// StoreMocksBatch/CommitStoreMocks) or a fallback RangeAllRecordedSet scan.
+// Concurrent readers querying Snapshot or Wait never observe the mutable
+// KnownSet before Freeze completes.
+type OriginIndexBuilder struct {
+	mu                   sync.Mutex
+	ks                   *dynamicval.KnownSet
+	reqScratch           *dynamicval.KnownSet
+	respScratch          *dynamicval.KnownSet
+	seenNames            map[[16]byte]struct{}
+	seq                  int64
+	skippedBodies        []string
+	skippedOverflow      int
+	firstPhraseCutMock   string
+	firstPhraseCutReason string
+	maxBuildBytes        int64
+	budgetExceeded       bool
+	failed               bool
+	frozen               bool
+	done                 chan struct{}
+	snap                 atomic.Pointer[OriginIndexSnapshot]
+}
+
+// NewOriginIndexBuilder creates a fresh mutable OriginIndexBuilder bounded by
+// MaxOriginIndexBuildBytes (64 MiB) ready to accept decoded mocks via AddMock
+// or AddBatch and finalize via Freeze.
+func NewOriginIndexBuilder() *OriginIndexBuilder {
+	return NewOriginIndexBuilderWithLimit(MaxOriginIndexBuildBytes)
+}
+
+// NewOriginIndexBuilderWithLimit creates a fresh mutable OriginIndexBuilder
+// with the given build-table byte cap (non-positive values fall back to
+// MaxOriginIndexBuildBytes).
+func NewOriginIndexBuilderWithLimit(maxBuildBytes int64) *OriginIndexBuilder {
+	if maxBuildBytes <= 0 {
+		maxBuildBytes = MaxOriginIndexBuildBytes
+	}
+	return &OriginIndexBuilder{
+		ks:            dynamicval.NewKnownSet(),
+		reqScratch:    dynamicval.NewKnownSet(),
+		respScratch:   dynamicval.NewKnownSet(),
+		maxBuildBytes: maxBuildBytes,
+		done:          make(chan struct{}),
+	}
+}
+
+func (b *OriginIndexBuilder) limitLocked() int64 {
+	if b.maxBuildBytes > 0 {
+		return b.maxBuildBytes
+	}
+	return MaxOriginIndexBuildBytes
+}
+
+func (b *OriginIndexBuilder) estimatedBuildBytesLocked() int64 {
+	var n int64
+	if b.ks != nil {
+		n += b.ks.EstimatedBuildBytes()
+	}
+	n += int64(len(b.seenNames)) * 32
+	n += int64(cap(b.skippedBodies)) * 16
+	return n
+}
+
+func (b *OriginIndexBuilder) exceedsBuildBudgetLocked() bool {
+	return b.estimatedBuildBytesLocked() > b.limitLocked()
+}
+
+func (b *OriginIndexBuilder) releaseBuildTablesLocked() {
+	b.ks = nil
+	b.reqScratch = nil
+	b.respScratch = nil
+	b.seenNames = nil
+	b.skippedBodies = nil
+}
+
+func (b *OriginIndexBuilder) tripBudgetExceededLocked() {
+	b.failed = true
+	b.budgetExceeded = true
+	// Freeze the partial KnownSet immediately so all mutable build maps are
+	// released right away while keeping the compact frozen hash tables for
+	// known-value checks on values indexed before the cap tripped.
+	b.reqScratch = nil
+	b.respScratch = nil
+	b.seenNames = nil
+	b.skippedBodies = nil
+	if b.ks != nil {
+		b.ks.Freeze()
+	}
+}
+
+func originMockNameKey(name string) [16]byte {
+	var sum [32]byte
+	if len(name) <= 128 {
+		var buf [128]byte
+		n := copy(buf[:], name)
+		sum = sha256.Sum256(buf[:n])
+	} else {
+		sum = sha256.Sum256([]byte(name))
+	}
+	var out [16]byte
+	copy(out[:], sum[:16])
+	return out
+}
+
+// AddMock indexes one decoded recording into the builder. Duplicate non-empty
+// mock names are ignored (keeping the first seen, matching allRecorded). Any
+// mock whose response is already spilled is hydrated onto a ShallowCopy so
+// shared resident mocks are never mutated; a hydration error marks the builder
+// incomplete. No-op after Freeze or Abort.
+func (b *OriginIndexBuilder) AddMock(m *models.Mock, visitName string) {
+	if b == nil || m == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.addMockLocked(m, visitName)
+}
+
+func (b *OriginIndexBuilder) addMockLocked(m *models.Mock, visitName string) {
+	if b.frozen || b.failed || m == nil {
+		return
+	}
+	if m.Name != "" {
+		key := originMockNameKey(m.Name)
+		if b.seenNames == nil {
+			b.seenNames = make(map[[16]byte]struct{})
+		}
+		if _, dup := b.seenNames[key]; dup {
+			return
+		}
+		b.seenNames[key] = struct{}{}
+	}
+	// Spilled responses (>= 8 KiB on DiskMocks) elide large answer payloads
+	// until HydrateResponse runs. Hydrate one ShallowCopy at a time so shared
+	// resident mocks are never mutated, every listed value of any size stays
+	// known in the origin index, and the hydrated copy is immediately
+	// GC-eligible after indexMockOriginSplit returns.
+	if m.HasSpilledResponse() {
+		cp := m.ShallowCopy()
+		if herr := cp.HydrateResponse(); herr != nil {
+			b.failed = true
+			b.releaseBuildTablesLocked()
+			return
+		}
+		m = cp
+	}
+	b.seq++
+	reqOrd, respOrd := mockOriginOrders(m, b.seq)
+	name := m.Name
+	if name == "" {
+		name = visitName
+	}
+	if name == "" {
+		name = "(unnamed)"
+	}
+	bodySkipped := indexMockOriginSplit(b.reqScratch, b.respScratch, m)
+	b.mergeScratchLocked(m, name, reqOrd, respOrd, bodySkipped, b.reqScratch, b.respScratch)
+	if b.exceedsBuildBudgetLocked() {
+		b.tripBudgetExceededLocked()
+		return
+	}
+	if b.reqScratch.Len()+b.reqScratch.PhraseLen() > maxScratchKnownSetLen {
+		b.reqScratch = dynamicval.NewKnownSet()
+	} else {
+		b.reqScratch.Reset()
+	}
+	if b.respScratch.Len()+b.respScratch.PhraseLen() > maxScratchKnownSetLen {
+		b.respScratch = dynamicval.NewKnownSet()
+	} else {
+		b.respScratch.Reset()
+	}
+}
+
+func (b *OriginIndexBuilder) mergeScratchLocked(m *models.Mock, name string, reqOrd, respOrd int64, bodySkipped bool, reqScratch, respScratch *dynamicval.KnownSet) {
+	if bodySkipped {
+		if len(b.skippedBodies) < maxSkippedBodyNames {
+			b.skippedBodies = append(b.skippedBodies, name)
+		} else {
+			b.skippedOverflow++
+		}
+		b.ks.MarkPhraseCut("skipped or undecodable body")
+		if b.firstPhraseCutMock == "" {
+			b.firstPhraseCutMock = name
+			b.firstPhraseCutReason = "skipped or undecodable body"
+		}
+	}
+	b.ks.MergeMockOriginAtStream(reqScratch, respScratch, reqOrd, respOrd, isStreamingAnswerMock(m))
+	if b.firstPhraseCutMock == "" {
+		if cutReason := b.ks.PhraseCutReason(); cutReason != "" {
+			b.firstPhraseCutMock = name
+			b.firstPhraseCutReason = cutReason
+		}
+	}
+}
+
+func estimateMockOriginTextBytes(m *models.Mock) int {
+	if m == nil {
+		return 0
+	}
+	n := 0
+	if m.Spec.HTTPReq != nil {
+		n += len(m.Spec.HTTPReq.Body)
+	}
+	if m.Spec.HTTPResp != nil {
+		n += len(m.Spec.HTTPResp.Body)
+	}
+	if m.Spec.HTTP2Req != nil {
+		n += len(m.Spec.HTTP2Req.Body)
+	}
+	if m.Spec.HTTP2Resp != nil {
+		n += len(m.Spec.HTTP2Resp.Body)
+	}
+	if m.Spec.GRPCReq != nil {
+		n += len(m.Spec.GRPCReq.Body.DecodedData)
+	}
+	if m.Spec.GRPCResp != nil {
+		n += len(m.Spec.GRPCResp.Body.DecodedData)
+	}
+	for i := range m.Spec.MongoRequests {
+		if msg, ok := m.Spec.MongoRequests[i].Message.(*models.MongoOpMessage); ok && msg != nil {
+			for _, sec := range msg.Sections {
+				n += len(sec)
+			}
+		}
+	}
+	for i := range m.Spec.MongoResponses {
+		if msg, ok := m.Spec.MongoResponses[i].Message.(*models.MongoOpMessage); ok && msg != nil {
+			for _, sec := range msg.Sections {
+				n += len(sec)
+			}
+		}
+	}
+	return n
+}
+
+const (
+	originParallelMinBatchBytes = 64 * 1024
+	originParallelMaxWorkers    = 4
+)
+
+// AddBatch indexes a slice of decoded mocks in exact input order. When
+// multiple mocks carry >= 64 KiB of payload text and multiple CPUs are
+// available, per-mock token extraction runs in bounded parallel chunks (at
+// most 4 workers) while merging into KnownSet in strict sequential order so
+// the frozen snapshot is bit-for-bit identical to sequential AddMock calls.
+func (b *OriginIndexBuilder) AddBatch(mocks []*models.Mock, visitNames []string) {
+	if b == nil || len(mocks) == 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.frozen || b.failed {
+		return
+	}
+	workers := runtime.GOMAXPROCS(0)
+	if workers > originParallelMaxWorkers {
+		workers = originParallelMaxWorkers
+	}
+	totalBytes := 0
+	if workers > 1 && len(mocks) > 1 {
+		for _, m := range mocks {
+			totalBytes += estimateMockOriginTextBytes(m)
+			if totalBytes >= originParallelMinBatchBytes {
+				break
+			}
+		}
+	}
+	if workers <= 1 || len(mocks) <= 1 || totalBytes < originParallelMinBatchBytes {
+		for i, m := range mocks {
+			if m == nil || b.failed {
+				continue
+			}
+			vn := ""
+			if i < len(visitNames) {
+				vn = visitNames[i]
+			}
+			b.addMockLocked(m, vn)
+		}
+		return
+	}
+
+	type batchItem struct {
+		m       *models.Mock
+		name    string
+		reqOrd  int64
+		respOrd int64
+	}
+	items := make([]batchItem, 0, len(mocks))
+	for i, m := range mocks {
+		if m == nil {
+			continue
+		}
+		if m.Name != "" {
+			key := originMockNameKey(m.Name)
+			if b.seenNames == nil {
+				b.seenNames = make(map[[16]byte]struct{}, len(mocks))
+			}
+			if _, dup := b.seenNames[key]; dup {
+				continue
+			}
+			b.seenNames[key] = struct{}{}
+		}
+		b.seq++
+		reqOrd, respOrd := mockOriginOrders(m, b.seq)
+		name := m.Name
+		if name == "" && i < len(visitNames) {
+			name = visitNames[i]
+		}
+		if name == "" {
+			name = "(unnamed)"
+		}
+		items = append(items, batchItem{m: m, name: name, reqOrd: reqOrd, respOrd: respOrd})
+	}
+	if b.exceedsBuildBudgetLocked() {
+		b.tripBudgetExceededLocked()
+		return
+	}
+	if len(items) == 0 {
+		return
+	}
+	if workers > len(items) {
+		workers = len(items)
+	}
+
+	type extractRes struct {
+		reqKS       *dynamicval.KnownSet
+		respKS      *dynamicval.KnownSet
+		bodySkipped bool
+		hydrateErr  error
+	}
+	results := make([]extractRes, workers)
+	for i := 0; i < workers; i++ {
+		results[i].reqKS = dynamicval.NewKnownSet()
+		results[i].respKS = dynamicval.NewKnownSet()
+	}
+	for off := 0; off < len(items); off += workers {
+		end := off + workers
+		if end > len(items) {
+			end = len(items)
+		}
+		chunk := items[off:end]
+		var wg sync.WaitGroup
+		wg.Add(len(chunk))
+		for j, it := range chunk {
+			go func(slot int, item batchItem) {
+				defer wg.Done()
+				m := item.m
+				if m.HasSpilledResponse() {
+					cp := m.ShallowCopy()
+					if herr := cp.HydrateResponse(); herr != nil {
+						results[slot].hydrateErr = herr
+						return
+					}
+					m = cp
+				}
+				results[slot].hydrateErr = nil
+				results[slot].bodySkipped = indexMockOriginSplit(results[slot].reqKS, results[slot].respKS, m)
+			}(j, it)
+		}
+		wg.Wait()
+		for j, it := range chunk {
+			if results[j].hydrateErr != nil {
+				b.failed = true
+				b.releaseBuildTablesLocked()
+				return
+			}
+			b.mergeScratchLocked(it.m, it.name, it.reqOrd, it.respOrd, results[j].bodySkipped, results[j].reqKS, results[j].respKS)
+			if b.exceedsBuildBudgetLocked() {
+				b.tripBudgetExceededLocked()
+				return
+			}
+			if results[j].reqKS.Len()+results[j].reqKS.PhraseLen() > maxScratchKnownSetLen {
+				results[j].reqKS = dynamicval.NewKnownSet()
+			} else {
+				results[j].reqKS.Reset()
+			}
+			if results[j].respKS.Len()+results[j].respKS.PhraseLen() > maxScratchKnownSetLen {
+				results[j].respKS = dynamicval.NewKnownSet()
+			} else {
+				results[j].respKS.Reset()
+			}
+		}
+	}
+}
+
+// Failed reports whether an error or the build-table memory limit marked the
+// builder incomplete.
+func (b *OriginIndexBuilder) Failed() bool {
+	if b == nil {
+		return true
+	}
+	b.mu.Lock()
+	failed := b.failed
+	b.mu.Unlock()
+	return failed
+}
+
+// BudgetExceeded reports whether the builder stopped early because its mutable
+// build tables exceeded MaxOriginIndexBuildBytes (or its configured limit).
+func (b *OriginIndexBuilder) BudgetExceeded() bool {
+	if b == nil {
+		return false
+	}
+	b.mu.Lock()
+	exceeded := b.budgetExceeded
+	b.mu.Unlock()
+	return exceeded
+}
+
+// MaxBuildBytes returns the build-table byte limit enforced by b.
+func (b *OriginIndexBuilder) MaxBuildBytes() int64 {
+	if b == nil {
+		return MaxOriginIndexBuildBytes
+	}
+	b.mu.Lock()
+	lim := b.limitLocked()
+	b.mu.Unlock()
+	return lim
+}
+
+// EstimatedBuildBytes returns the current estimated mutable build-table size
+// in bytes (0 once frozen, aborted, or budget-exceeded).
+func (b *OriginIndexBuilder) EstimatedBuildBytes() int64 {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	n := b.estimatedBuildBytesLocked()
+	b.mu.Unlock()
+	return n
+}
+
+// MarkIncomplete marks the builder incomplete so Freeze returns an incomplete
+// snapshot instead of a partial index.
+func (b *OriginIndexBuilder) MarkIncomplete() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	if !b.frozen {
+		b.failed = true
+	}
+	b.mu.Unlock()
+}
+
+// Abort terminates an unfrozen builder as incomplete, releases all mutable
+// build tables immediately, and wakes any Wait callers with an incomplete
+// snapshot. No-op if already frozen.
+func (b *OriginIndexBuilder) Abort() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.frozen {
+		return
+	}
+	b.failed = true
+	b.frozen = true
+	b.ks = nil
+	b.reqScratch = nil
+	b.respScratch = nil
+	b.seenNames = nil
+	b.skippedBodies = nil
+	snap := &OriginIndexSnapshot{incomplete: true}
+	b.snap.Store(snap)
+	close(b.done)
+}
+
+// Freeze compacts the accumulated fingerprint tables into an immutable
+// OriginIndexSnapshot, releases all mutable build maps and scratch buffers,
+// and unblocks any concurrent Wait callers. Idempotent.
+func (b *OriginIndexBuilder) Freeze() *OriginIndexSnapshot {
+	if b == nil {
+		return &OriginIndexSnapshot{incomplete: true}
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.frozen {
+		return b.snap.Load()
+	}
+	b.frozen = true
+	// Release scratch sets and name dedup table before Freeze sorts slices so
+	// peak memory stays lean.
+	b.reqScratch = nil
+	b.respScratch = nil
+	b.seenNames = nil
+	if b.failed || b.ks == nil {
+		var partial *dynamicval.KnownSet
+		if b.budgetExceeded && b.ks != nil {
+			b.ks.Freeze()
+			partial = b.ks
+		}
+		b.ks = nil
+		b.skippedBodies = nil
+		snap := &OriginIndexSnapshot{
+			known:           partial,
+			incomplete:      true,
+			budgetExceeded:  b.budgetExceeded,
+			buildLimitBytes: b.limitLocked(),
+		}
+		b.snap.Store(snap)
+		close(b.done)
+		return snap
+	}
+	b.ks.Freeze()
+	if b.skippedOverflow > 0 {
+		b.skippedBodies = append(b.skippedBodies, fmt.Sprintf("... (+%d more)", b.skippedOverflow))
+	}
+	snap := &OriginIndexSnapshot{
+		known:                b.ks,
+		skippedBodies:        b.skippedBodies,
+		incomplete:           false,
+		firstPhraseCutMock:   b.firstPhraseCutMock,
+		firstPhraseCutReason: b.firstPhraseCutReason,
+	}
+	b.ks = nil
+	b.skippedBodies = nil
+	b.snap.Store(snap)
+	close(b.done)
+	return snap
+}
+
+// Snapshot returns the frozen OriginIndexSnapshot if Freeze has completed, or
+// (nil, false) while still building. Never exposes an unfrozen KnownSet.
+func (b *OriginIndexBuilder) Snapshot() (*OriginIndexSnapshot, bool) {
+	if b == nil {
+		return nil, false
+	}
+	snap := b.snap.Load()
+	if snap == nil {
+		return nil, false
+	}
+	return snap, true
+}
+
+// Wait blocks until Freeze or Abort completes (or ctx expires) and returns the
+// frozen OriginIndexSnapshot. Returns (nil, false) if ctx expires first.
+func (b *OriginIndexBuilder) Wait(ctx context.Context) (*OriginIndexSnapshot, bool) {
+	if b == nil {
+		return nil, false
+	}
+	if snap := b.snap.Load(); snap != nil {
+		return snap, true
+	}
+	if ctx == nil {
+		<-b.done
+		snap := b.snap.Load()
+		return snap, snap != nil
+	}
+	select {
+	case <-b.done:
+		snap := b.snap.Load()
+		return snap, snap != nil
+	case <-ctx.Done():
+		return nil, false
+	}
+}
+
 func buildOriginIndex(db MockMemDb) originBuildResult {
-	ks := dynamicval.NewKnownSet()
-	reqScratch := dynamicval.NewKnownSet()
-	respScratch := dynamicval.NewKnownSet()
-	var (
-		loadErr              error
-		seq                  int64
-		skippedBodies        []string
-		skippedOverflow      int
-		firstPhraseCutMock   string
-		firstPhraseCutReason string
-	)
+	if p, ok := db.(PrebuiltOriginIndexProvider); ok {
+		snap, state := p.PrebuiltOriginIndex()
+		switch state {
+		case PrebuiltOriginIndexReady:
+			if snap == nil || !snap.Ready() || snap.incomplete {
+				return originBuildResult{incomplete: true}
+			}
+			if snap.firstPhraseCutReason != "" && snap.phraseNoticeLogged.CompareAndSwap(false, true) {
+				resolveOriginLogger(db).Info("generated phrase index disabled for test set due to indexing limit",
+					zap.String("mock", snap.firstPhraseCutMock),
+					zap.String("reason", snap.firstPhraseCutReason),
+				)
+			}
+			return originBuildResult{
+				known:         snap.known,
+				skippedBodies: snap.skippedBodies,
+				incomplete:    false,
+			}
+		case PrebuiltOriginIndexIncomplete:
+			var partial *dynamicval.KnownSet
+			budgetExceeded := false
+			if snap != nil && snap.budgetExceeded {
+				budgetExceeded = true
+				if snap.known != nil && snap.known.Frozen() {
+					partial = snap.known
+				}
+				if snap.budgetNoticeLogged.CompareAndSwap(false, true) {
+					resolveOriginLogger(db).Info("origin index build stopped at memory limit; using partial index",
+						zap.Int64("limit_bytes", snap.buildLimitBytes),
+					)
+				}
+			}
+			return originBuildResult{known: partial, incomplete: true, budgetExceeded: budgetExceeded}
+		}
+	}
+	b := NewOriginIndexBuilder()
+	var loadErr error
 	whole, err := RangeAllRecordedSetRequestsOnly(db, func(visitName string, load func() (*models.Mock, error)) bool {
 		m, lerr := load()
 		if lerr != nil {
 			loadErr = lerr
 			return false
 		}
-		if m != nil {
-			// Spilled responses (>= 8 KiB on DiskMocks) elide large answer
-			// payloads until HydrateResponse runs. Hydrate one ShallowCopy at
-			// a time so shared resident mocks are never mutated, every listed
-			// value of any size stays known in the origin index, and the
-			// hydrated copy is immediately GC-eligible after
-			// indexMockOriginSplit returns.
-			if m.HasSpilledResponse() {
-				cp := m.ShallowCopy()
-				if herr := cp.HydrateResponse(); herr != nil {
-					loadErr = herr
-					return false
-				}
-				m = cp
-			}
-			seq++
-			reqOrd, respOrd := mockOriginOrders(m, seq)
-			name := m.Name
-			if name == "" {
-				name = visitName
-			}
-			if name == "" {
-				name = "(unnamed)"
-			}
-			if bodySkipped := indexMockOriginSplit(reqScratch, respScratch, m); bodySkipped {
-				if len(skippedBodies) < maxSkippedBodyNames {
-					skippedBodies = append(skippedBodies, name)
-				} else {
-					skippedOverflow++
-				}
-				ks.MarkPhraseCut("skipped or undecodable body")
-				if firstPhraseCutMock == "" {
-					firstPhraseCutMock = name
-					firstPhraseCutReason = "skipped or undecodable body"
-				}
-			}
-			ks.MergeMockOriginAtStream(reqScratch, respScratch, reqOrd, respOrd, isStreamingAnswerMock(m))
-			if firstPhraseCutMock == "" {
-				if cutReason := ks.PhraseCutReason(); cutReason != "" {
-					firstPhraseCutMock = name
-					firstPhraseCutReason = cutReason
-				}
-			}
-			if reqScratch.Len()+reqScratch.PhraseLen() > maxScratchKnownSetLen {
-				reqScratch = dynamicval.NewKnownSet()
-			} else {
-				reqScratch.Reset()
-			}
-			if respScratch.Len()+respScratch.PhraseLen() > maxScratchKnownSetLen {
-				respScratch = dynamicval.NewKnownSet()
-			} else {
-				respScratch.Reset()
+		b.AddMock(m, visitName)
+		return !b.Failed()
+	})
+	if err != nil || loadErr != nil || !whole || b.Failed() {
+		if b.BudgetExceeded() {
+			resolveOriginLogger(db).Info("origin index build stopped at memory limit; using partial index",
+				zap.Int64("limit_bytes", b.MaxBuildBytes()),
+			)
+			snap := b.Freeze()
+			return originBuildResult{
+				known:          snap.known,
+				incomplete:     true,
+				budgetExceeded: true,
 			}
 		}
-		return true
-	})
-	if err != nil || loadErr != nil || !whole {
+		b.Abort()
 		return originBuildResult{incomplete: true}
 	}
-	if firstPhraseCutReason != "" {
+	snap := b.Freeze()
+	if snap.firstPhraseCutReason != "" && snap.phraseNoticeLogged.CompareAndSwap(false, true) {
 		resolveOriginLogger(db).Info("generated phrase index disabled for test set due to indexing limit",
-			zap.String("mock", firstPhraseCutMock),
-			zap.String("reason", firstPhraseCutReason),
+			zap.String("mock", snap.firstPhraseCutMock),
+			zap.String("reason", snap.firstPhraseCutReason),
 		)
 	}
-	ks.Freeze()
-	if skippedOverflow > 0 {
-		skippedBodies = append(skippedBodies, fmt.Sprintf("... (+%d more)", skippedOverflow))
-	}
 	return originBuildResult{
-		known:         ks,
-		skippedBodies: skippedBodies,
-		incomplete:    false,
+		known:         snap.known,
+		skippedBodies: snap.skippedBodies,
+		incomplete:    snap.incomplete,
 	}
 }
 

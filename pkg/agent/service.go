@@ -1322,6 +1322,14 @@ type StatedKindsSetter interface {
 	NoteStatedKinds(kinds map[models.Kind]bool) error
 }
 
+// PrebuiltOriginIndexSetter is implemented by a proxy that accepts a frozen
+// set-wide origin index pre-built while recordings passed decoded through
+// ingest, eliminating full-set disk scans on the first unknown call. Passing
+// nil clears the pre-built source so the proxy falls back to RangeAllRecordedSet.
+type PrebuiltOriginIndexSetter interface {
+	SetPrebuiltOriginIndex(src func() (*integrations.OriginIndexSnapshot, integrations.PrebuiltOriginIndexState)) error
+}
+
 // InboundTestRequestSetter is implemented by a proxy that records the open
 // test case's inbound request for exact-mode origin indexing (clearing it when
 // req is nil).

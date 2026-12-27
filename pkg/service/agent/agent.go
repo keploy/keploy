@@ -94,6 +94,11 @@ type ClientMockStorage struct {
 	// disk, and only under the proven switch (its only readers are proven
 	// paths); nil until noted.
 	dests recordedDests
+	// originIdx holds the frozen set-wide origin index pre-built while decoded
+	// recordings passed through ingest (StoreMocks, StoreMocksStream,
+	// StoreMocksBatch/CommitStoreMocks), before any response was spilled to
+	// disk. Frozen strictly before finalizeClientMocks publishes storage.
+	originIdx *integrations.OriginIndexSnapshot
 	// metrics records per-set residency observability and fail-safe state.
 	metrics *setResidencyMetrics
 }
@@ -1576,6 +1581,24 @@ func (a *Agent) StoreMocks(ctx context.Context, filtered []*models.Mock, unfilte
 			}
 		}
 	}
+	if provenswitch.ExactMatching() {
+		originBuilder := integrations.NewOriginIndexBuilder()
+		if !originBuilder.Failed() && len(storage.filtered) > 0 {
+			filtNames := make([]string, len(storage.filtered))
+			for i := range storage.filtered {
+				filtNames[i] = fmt.Sprintf("__resident_%d", i+1)
+			}
+			originBuilder.AddBatch(storage.filtered, filtNames)
+		}
+		if !originBuilder.Failed() && len(storage.unfiltered) > 0 {
+			unfNames := make([]string, len(storage.unfiltered))
+			for i := range storage.unfiltered {
+				unfNames[i] = fmt.Sprintf("__resident_%d", len(storage.filtered)+i+1)
+			}
+			originBuilder.AddBatch(storage.unfiltered, unfNames)
+		}
+		storage.originIdx = originBuilder.Freeze()
+	}
 
 	a.finalizeClientMocks(ctx, storage)
 	// Non-stream path keeps everything resident, so the complete async corpus
@@ -1807,23 +1830,31 @@ func (a *Agent) StoreMocksStream(ctx context.Context, header models.MockStreamHe
 	// counted as it is decoded, before any is refused or parked on disk.
 	proven := provenswitch.ExactMatching()
 	var tally containerkey.RecordedTally
+	var originBuilder *integrations.OriginIndexBuilder
 	if proven {
 		storage.dests = recordedDests{}
+		originBuilder = integrations.NewOriginIndexBuilder()
+	}
+	failStreamWithOrigin := func(err error) error {
+		if originBuilder != nil {
+			originBuilder.Abort()
+		}
+		return failStream(err)
 	}
 
 	for i := 0; i < total; i++ {
 		if i%1024 == 0 {
 			if err := ctx.Err(); err != nil {
-				return failStream(err)
+				return failStreamWithOrigin(err)
 			}
 		}
 		var m models.Mock
 		if err := dec.Decode(&m); err != nil {
-			return failStream(fmt.Errorf("storemocks stream: decode mock %d/%d: %w", i+1, total, err))
+			return failStreamWithOrigin(fmt.Errorf("storemocks stream: decode mock %d/%d: %w", i+1, total, err))
 		}
 		mock := &m
 		if err := coreAgent.AdmitMock(mock); err != nil {
-			return failStream(err)
+			return failStreamWithOrigin(err)
 		}
 		// Its place in the set as sent, kept whichever tier holds it below
 		// (models.TestModeInfo.LoadSeq).
@@ -1837,6 +1868,9 @@ func (a *Agent) StoreMocksStream(ctx context.Context, header models.MockStreamHe
 		if proven && !a.followable(mock) {
 			storage.noteRefused(mock)
 			continue
+		}
+		if originBuilder != nil && !originBuilder.Failed() {
+			originBuilder.AddMock(mock, fmt.Sprintf("__stream_%d", i+1))
 		}
 		if wantAsync && mock.IsAsync() {
 			asyncMocks = append(asyncMocks, mock)
@@ -1874,6 +1908,11 @@ func (a *Agent) StoreMocksStream(ctx context.Context, header models.MockStreamHe
 	}
 	if proven {
 		containerkey.Default.SetRecorded(&tally)
+	}
+	if originBuilder != nil {
+		// Freeze right after the decode loop so mutable build maps are freed
+		// before disk flush/statement loads and strictly before publication.
+		storage.originIdx = originBuilder.Freeze()
 	}
 	if unfilteredDisk != nil {
 		if err := unfilteredDisk.Flush(); err != nil {
