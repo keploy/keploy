@@ -5,9 +5,12 @@ import (
 	"testing"
 	"time"
 
+	"go.keploy.io/server/v3/pkg/agent/proxy/fakeconn"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/supervisor"
 	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
 )
 
 type stubRemoteConn struct {
@@ -17,41 +20,67 @@ type stubRemoteConn struct {
 
 func (c stubRemoteConn) RemoteAddr() net.Addr { return c.remote }
 
+type stubReadStream struct {
+	through int64
+}
+
+func (s *stubReadStream) ReadThrough() int64 { return s.through }
+
 func TestConnIsUnconditionalPassThroughSkipAndSessionGuard(t *testing.T) {
 	dst := stubRemoteConn{remote: &net.TCPAddr{IP: net.IPv4(10, 0, 0, 9), Port: 4317}}
 
-	if connIsUnconditionalPassThroughSkip(models.OutgoingOptions{}, dst) {
+	if connIsUnconditionalPassThroughSkip(models.OutgoingOptions{}, dst, integrations.HTTP) {
 		t.Fatal("empty PassThroughPorts should not match")
 	}
 	if connIsUnconditionalPassThroughSkip(models.OutgoingOptions{
 		PassThroughPorts: []models.PassThroughRule{
 			{Port: 4317, Path: "/v1/traces", Mode: models.PassThroughSkip},
 		},
-	}, dst) {
+	}, dst, integrations.HTTP) {
 		t.Fatal("path-restricted rule must not match unconditionally at connection open")
 	}
 	if connIsUnconditionalPassThroughSkip(models.OutgoingOptions{
 		PassThroughPorts: []models.PassThroughRule{
 			{Port: 4317, Mode: models.PassThroughRecordOne},
 		},
-	}, dst) {
+	}, dst, integrations.HTTP) {
 		t.Fatal("recordOne rule must not match as unconditional PassThroughSkip")
 	}
-	if !connIsUnconditionalPassThroughSkip(models.OutgoingOptions{
+	// Narrower non-skip override disables unconditional whole-connection skip.
+	if connIsUnconditionalPassThroughSkip(models.OutgoingOptions{
 		PassThroughPorts: []models.PassThroughRule{
 			{Port: 4317, Mode: models.PassThroughSkip},
+			{Port: 4317, Path: "/api", Mode: models.PassThroughOff},
 		},
-	}, dst) {
-		t.Fatal("unconditional port PassThroughSkip rule should match")
+	}, dst, integrations.HTTP) {
+		t.Fatal("port skip rule paired with narrower off override must not match as unconditional")
+	}
+	// Non-HTTP parsers do not honour PassThroughPorts and must never be muted.
+	for _, pt := range []integrations.IntegrationType{integrations.POSTGRES_V3, integrations.MYSQL, integrations.MONGO_V2} {
+		if connIsUnconditionalPassThroughSkip(models.OutgoingOptions{
+			PassThroughPorts: []models.PassThroughRule{
+				{Port: 4317, Mode: models.PassThroughSkip},
+			},
+		}, dst, pt) {
+			t.Fatalf("non-HTTP parser %q must not match PassThroughPorts", pt)
+		}
+	}
+	for _, pt := range []integrations.IntegrationType{integrations.HTTP, integrations.HTTP2, integrations.GRPC} {
+		if !connIsUnconditionalPassThroughSkip(models.OutgoingOptions{
+			PassThroughPorts: []models.PassThroughRule{
+				{Port: 4317, Mode: models.PassThroughSkip},
+			},
+		}, dst, pt) {
+			t.Fatalf("unconditional port PassThroughSkip rule should match for %q", pt)
+		}
 	}
 
-	// Verify Session.PassThroughOnly suppresses orphan windows until a
-	// recordable call is observed, and resumes suppression once one is seen.
+	// Whole-connection skip suppresses orphan windows for the connection's life.
 	spans := &syncMock.Spans{}
 	sess := &supervisor.Session{Orphans: spans}
-	sess.NotePassThroughSkipped()
-	if !sess.PassThroughOnly() {
-		t.Fatal("PassThroughOnly() = false after NotePassThroughSkipped, want true")
+	sess.NoteWholeConnPassThroughSkip()
+	if !sess.WholeConnPassThroughSkip() {
+		t.Fatal("WholeConnPassThroughSkip() = false, want true")
 	}
 	t0 := time.Unix(2_000_060_000, 0)
 	end := sess.OpenOrphanWindow(t0)
@@ -59,15 +88,67 @@ func TestConnIsUnconditionalPassThroughSkipAndSessionGuard(t *testing.T) {
 	sess.RecordOrphanWindow(t0, t0.Add(time.Second))
 	sess.RecordStopCutWindow(t0, t0.Add(time.Second))
 	if over, _ := spans.Overlaps(t0.Add(-time.Second), t0.Add(2*time.Second)); over {
-		t.Fatal("PassThroughOnly session recorded an orphan window")
+		t.Fatal("WholeConnPassThroughSkip session recorded an orphan window")
 	}
 
-	sess.NoteRecordableCall()
-	if sess.PassThroughOnly() {
-		t.Fatal("PassThroughOnly() = true after NoteRecordableCall, want false")
-	}
-	sess.RecordOrphanWindow(t0, t0.Add(time.Second))
-	if over, _ := spans.Overlaps(t0.Add(-time.Second), t0.Add(2*time.Second)); !over {
-		t.Fatal("session with recordable call failed to record orphan window")
-	}
+	// Per-request skipped call uses StopFromNextBytes on retirement: zero span
+	// during the hung skipped call, but a later real call on the same pooled
+	// connection opens an orphan window, and unread client chunks still record
+	// an orphan window.
+	t.Run("skipped_call_retire_uses_StopFromNextBytes_and_covers_later_real_call", func(t *testing.T) {
+		poolSpans := &syncMock.Spans{}
+		poolSess := &supervisor.Session{Orphans: poolSpans}
+		poolSess.NoteCurrentCallSkipped()
+		if poolSess.WholeConnPassThroughSkip() {
+			t.Fatal("per-request skip must not set WholeConnPassThroughSkip")
+		}
+		if !poolSess.StoppedOnSkippedCall() {
+			t.Fatal("StoppedOnSkippedCall() = false after NoteCurrentCallSkipped")
+		}
+
+		unrec := syncMock.NewUnrecordedConn(poolSess.OpenOrphanWindow, 50*time.Millisecond, 10*time.Millisecond)
+		defer unrec.End()
+		reads := newParserReads(unrec, poolSess.RecordOrphanWindow, func() bool { return false }, 50*time.Millisecond, zap.NewNop())
+		reads.stopOnSkipped = poolSess.StoppedOnSkippedCall
+		rs := &stubReadStream{through: 100}
+		reads.follow(rs, func(fakeconn.Direction) int64 { return 100 })
+
+		retireAt := time.Now().Add(-10 * time.Second)
+		reads.stop(retireAt)
+		reads.parserReturned(nil)
+		// The hung skipped call itself must not open a span at retireAt.
+		if over, _ := poolSpans.Overlaps(retireAt.Add(-time.Second), retireAt.Add(500*time.Millisecond)); over {
+			t.Fatal("retiring on a hung skipped call opened an orphan window during the skipped call")
+		}
+
+		// Later, a real call arrives on the retired pooled connection: must open a span.
+		laterAt := retireAt.Add(5 * time.Second)
+		reads.carried(fakeconn.FromClient, laterAt, false, 200)
+		unrec.End()
+		if over, _ := poolSpans.Overlaps(laterAt.Add(-100*time.Millisecond), laterAt.Add(100*time.Millisecond)); !over {
+			t.Fatal("later real call on retired pooled connection was not covered by an orphan window")
+		}
+	})
+
+	t.Run("unread_client_chunk_after_skipped_call_still_records_orphan_window", func(t *testing.T) {
+		cutSpans := &syncMock.Spans{}
+		cutSess := &supervisor.Session{Orphans: cutSpans}
+		cutSess.NoteCurrentCallSkipped()
+
+		unrec := syncMock.NewUnrecordedConn(cutSess.OpenOrphanWindow, 50*time.Millisecond, 10*time.Millisecond)
+		defer unrec.End()
+		reads := newParserReads(unrec, cutSess.RecordOrphanWindow, func() bool { return false }, 50*time.Millisecond, zap.NewNop())
+		reads.stopOnSkipped = cutSess.StoppedOnSkippedCall
+		rs := &stubReadStream{through: 50}
+		reads.follow(rs, func(fakeconn.Direction) int64 { return 150 })
+
+		t1 := time.Unix(2_000_062_000, 0)
+		// An unread client chunk (through=150 > read=50) was teed before retirement.
+		reads.carried(fakeconn.FromClient, t1, true, 150)
+		reads.stop(t1.Add(time.Second))
+		reads.parserReturned(nil)
+		if over, _ := cutSpans.Overlaps(t1.Add(-10*time.Millisecond), t1.Add(10*time.Millisecond)); !over {
+			t.Fatal("unread client chunk after skipped call was not covered by an orphan window")
+		}
+	})
 }

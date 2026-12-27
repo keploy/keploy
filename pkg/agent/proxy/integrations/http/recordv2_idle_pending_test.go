@@ -66,6 +66,7 @@ func TestRecordV2_IdlePendingClearedAndPassThroughGuard(t *testing.T) {
 		mocks chan *models.Mock,
 		resCh chan supervisor.Result,
 		resDone chan struct{},
+		unrec *syncMock.UnrecordedConn,
 	) {
 		t.Helper()
 		cCh = make(chan fakeconn.Chunk, 16)
@@ -102,12 +103,17 @@ func TestRecordV2_IdlePendingClearedAndPassThroughGuard(t *testing.T) {
 				sv.ClearPendingWork()
 			},
 		}
-		// Mirror proxy_v2.go SessionOnAbort: stamp StoppedAt -> open an orphan
-		// window for the retired connection so tests can assert whether the
-		// second guard suppresses orphan spans for passthrough-only connections.
-		var endOrphan func()
+		// Mirror proxy_v2.go: whole-conn skip mutes OpenOrphanWindow via Session,
+		// while retiring on a per-request skipped call uses StopFromNextBytes so
+		// the skipped call suppresses nothing and any subsequent bytes still open
+		// an orphan window.
+		unrecorded := syncMock.NewUnrecordedConn(sess.OpenOrphanWindow, 50*time.Millisecond, 10*time.Millisecond)
 		sess.OnStop = func(at time.Time) {
-			endOrphan = sess.OpenOrphanWindow(at)
+			if sess.StoppedOnSkippedCall() {
+				unrecorded.StopFromNextBytes()
+				return
+			}
+			unrecorded.Stop(at)
 		}
 		sv.SessionOnAbort = func() {
 			sess.StoppedAt()
@@ -130,11 +136,9 @@ func TestRecordV2_IdlePendingClearedAndPassThroughGuard(t *testing.T) {
 			case <-resDone:
 			case <-time.After(5 * time.Second):
 			}
-			if endOrphan != nil {
-				endOrphan()
-			}
+			unrecorded.End()
 		})
-		return cCh, dCh, c, d, sv, clk, pendingCleared, spans, mocks, resCh, resDone
+		return cCh, dCh, c, d, sv, clk, pendingCleared, spans, mocks, resCh, resDone, unrecorded
 	}
 
 	otlpReq := []byte("POST /v1/traces HTTP/1.1\r\nHost: otel:4318\r\nContent-Type: application/x-protobuf\r\nContent-Length: 4\r\n\r\n\x0a\x02\x01\x02")
@@ -146,7 +150,7 @@ func TestRecordV2_IdlePendingClearedAndPassThroughGuard(t *testing.T) {
 		opts := models.OutgoingOptions{
 			DstCfg: &models.ConditionalDstCfg{Addr: "otel", Port: 4318},
 		}
-		cCh, dCh, c, d, sv, clk, pendingCleared, _, mocks, resCh, resDone := startSupervised(t, opts, "http1-idle-otlp")
+		cCh, dCh, c, d, sv, clk, pendingCleared, _, mocks, resCh, resDone, _ := startSupervised(t, opts, "http1-idle-otlp")
 		t0 := time.Unix(2_000_020_000, 0)
 
 		sv.MarkPendingWork()
@@ -198,7 +202,7 @@ func TestRecordV2_IdlePendingClearedAndPassThroughGuard(t *testing.T) {
 				{Port: 8080, Path: "/healthz", Mode: models.PassThroughRecordOne},
 			},
 		}
-		cCh, dCh, c, d, sv, clk, pendingCleared, _, mocks, resCh, resDone := startSupervised(t, opts, "http1-idle-recordone")
+		cCh, dCh, c, d, sv, clk, pendingCleared, _, mocks, resCh, resDone, _ := startSupervised(t, opts, "http1-idle-recordone")
 		t0 := time.Unix(2_000_021_000, 0)
 		hcReq := []byte("GET /healthz HTTP/1.1\r\nHost: api:8080\r\n\r\n")
 		hcResp := []byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
@@ -216,6 +220,13 @@ func TestRecordV2_IdlePendingClearedAndPassThroughGuard(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("timed out waiting for first recordOne mock")
 		}
+		// Wait for call 1's EmitMock -> OnPendingCleared before snapshotting
+		// clearedBefore so call 2's duplicate drop cannot be masked by call 1.
+		for deadline := time.Now().Add(2 * time.Second); pendingCleared.Load() < 1; time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("call 1 did not clear pending work")
+			}
+		}
 
 		// Second call is dropped as a duplicate; must still clear pending work.
 		clearedBefore := pendingCleared.Load()
@@ -229,6 +240,9 @@ func TestRecordV2_IdlePendingClearedAndPassThroughGuard(t *testing.T) {
 			if time.Now().After(deadline) {
 				t.Fatal("OnPendingCleared was not called after recordOne duplicate drop")
 			}
+		}
+		if len(mocks) != 0 {
+			t.Fatalf("duplicate recordOne call emitted %d mocks, want 0", len(mocks))
 		}
 
 		advanceIdle(t, clk, resDone, 90*time.Second)
@@ -261,7 +275,7 @@ func TestRecordV2_IdlePendingClearedAndPassThroughGuard(t *testing.T) {
 		opts := models.OutgoingOptions{
 			DstCfg: &models.ConditionalDstCfg{Addr: "api", Port: 8080},
 		}
-		cCh, _, c, _, sv, clk, pendingCleared, spans, _, resCh, resDone := startSupervised(t, opts, "http1-real-hang")
+		cCh, _, c, _, sv, clk, pendingCleared, spans, _, resCh, resDone, _ := startSupervised(t, opts, "http1-real-hang")
 		t0 := time.Unix(2_000_022_000, 0)
 
 		sv.MarkPendingWork()
@@ -288,15 +302,15 @@ func TestRecordV2_IdlePendingClearedAndPassThroughGuard(t *testing.T) {
 		}
 	})
 
-	t.Run("passthrough-only exporter connection never suppresses tests on retire", func(t *testing.T) {
+	t.Run("hung skipped call retires without suppressing then later real call opens orphan span", func(t *testing.T) {
 		opts := models.OutgoingOptions{
 			DstCfg: &models.ConditionalDstCfg{Addr: "otel", Port: 4318},
 		}
-		cCh, _, c, _, sv, clk, _, spans, _, resCh, resDone := startSupervised(t, opts, "http1-pt-only-hang")
+		cCh, _, c, _, sv, clk, _, spans, _, resCh, resDone, unrec := startSupervised(t, opts, "http1-pt-only-hang")
 		t0 := time.Unix(2_000_023_000, 0)
 
-		// Dedicated OTLP exporter sends a passed-through POST /v1/traces and
-		// the collector never replies, so the parser retires after 90s.
+		// First call on the connection is a passed-through POST /v1/traces that
+		// hangs until retirement.
 		sv.MarkPendingWork()
 		sv.BumpActivity()
 		cCh <- fakeconn.Chunk{Dir: fakeconn.FromClient, Bytes: otlpReq, ReadAt: t0, WrittenAt: t0, ConnSeq: 1}
@@ -313,7 +327,56 @@ func TestRecordV2_IdlePendingClearedAndPassThroughGuard(t *testing.T) {
 		}
 		now := time.Now()
 		if over, _ := spans.Overlaps(now.Add(-time.Minute), now.Add(time.Minute)); over {
-			t.Fatal("passthrough-only exporter connection opened an orphan span and would suppress tests")
+			t.Fatal("hung skipped call opened an orphan span at retirement")
+		}
+
+		// After retirement, a real call arrives on the retired pooled connection:
+		// UnrecordedConn.Note must open an orphan window covering it.
+		laterAt := time.Now()
+		unrec.Note(laterAt)
+		if over, _ := spans.Overlaps(laterAt.Add(-time.Second), laterAt.Add(time.Second)); !over {
+			t.Fatal("later real call after skipped-call retirement was not covered by an orphan span")
+		}
+		unrec.End()
+	})
+
+	t.Run("skipped call then real upload cut in body still opens orphan span", func(t *testing.T) {
+		opts := models.OutgoingOptions{
+			DstCfg: &models.ConditionalDstCfg{Addr: "otel", Port: 4318},
+		}
+		cCh, dCh, c, d, sv, clk, _, spans, _, resCh, resDone, _ := startSupervised(t, opts, "http1-cut-body")
+		t0 := time.Unix(2_000_023_500, 0)
+
+		// Call 1: skipped OTLP export completes normally.
+		sv.MarkPendingWork()
+		sv.BumpActivity()
+		cCh <- fakeconn.Chunk{Dir: fakeconn.FromClient, Bytes: otlpReq, ReadAt: t0, WrittenAt: t0, ConnSeq: 1}
+		dCh <- fakeconn.Chunk{Dir: fakeconn.FromDest, Bytes: otlpResp, ReadAt: t0.Add(time.Millisecond), WrittenAt: t0.Add(time.Millisecond), ConnSeq: 2}
+		waitConsumed(t, c, int64(len(otlpReq)))
+		waitConsumed(t, d, int64(len(otlpResp)))
+
+		// Call 2: real upload sends full headers + only part of Content-Length
+		// body, then stalls (never completes body read). Because header
+		// classification resets currentCallSkipped on the real request head,
+		// retirement must open an orphan span.
+		partialUpload := []byte("POST /api/upload HTTP/1.1\r\nHost: otel:4318\r\nContent-Length: 100\r\n\r\npartial")
+		sv.MarkPendingWork()
+		sv.BumpActivity()
+		cCh <- fakeconn.Chunk{Dir: fakeconn.FromClient, Bytes: partialUpload, ReadAt: t0.Add(time.Second), WrittenAt: t0.Add(time.Second), ConnSeq: 3}
+		waitConsumed(t, c, int64(len(otlpReq)+len(partialUpload)))
+
+		advanceIdle(t, clk, resDone, 90*time.Second)
+		select {
+		case r := <-resCh:
+			if r.Status != supervisor.StatusHung {
+				t.Fatalf("supervisor status = %v (err=%v), want StatusHung", r.Status, r.Err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("stalled partial upload did not retire as StatusHung")
+		}
+		now := time.Now()
+		if over, _ := spans.Overlaps(now.Add(-time.Minute), now.Add(time.Minute)); !over {
+			t.Fatal("real upload cut in body after skipped call failed to open an orphan span")
 		}
 	})
 
@@ -321,7 +384,7 @@ func TestRecordV2_IdlePendingClearedAndPassThroughGuard(t *testing.T) {
 		opts := models.OutgoingOptions{
 			DstCfg: &models.ConditionalDstCfg{Addr: "otel", Port: 4318},
 		}
-		cCh, dCh, c, d, sv, clk, _, spans, _, resCh, resDone := startSupervised(t, opts, "http1-shared-hang")
+		cCh, dCh, c, d, sv, clk, _, spans, _, resCh, resDone, _ := startSupervised(t, opts, "http1-shared-hang")
 		t0 := time.Unix(2_000_024_000, 0)
 
 		// Call 1: skipped OTLP export completes.

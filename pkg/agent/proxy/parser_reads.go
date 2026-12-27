@@ -106,6 +106,13 @@ type parserReads struct {
 	// nil when the return was no such cut.
 	cutAtStop func(start, end time.Time)
 
+	// stopOnSkipped reports whether the parser stopped while blocked on a
+	// call known to be pass-through skipped. When true, stop uses
+	// StopFromNextBytes instead of Stop(at) so the hung skipped call opens
+	// no orphan window while any subsequent bytes on the connection still do.
+	stopOnSkipped    func() bool
+	stoppedOnSkipped bool
+
 	// unread[head:] holds, until the parser returns, the client chunks it had
 	// not read when last looked at, in stream order.
 	unread []carriedChunk
@@ -154,11 +161,21 @@ func (p *parserReads) follow(client readStream, teed func(fakeconn.Direction) in
 }
 
 // stop is the session's OnStop: the connection stopped being recorded at
-// `at`, and its span follows from there (conn.Stop). Ordered against the
-// return, so the return knows whether a stop came first, and when.
+// `at`, and its span follows from there (conn.Stop), unless the active call
+// is known to be pass-through skipped, in which case StopFromNextBytes leaves
+// the skipped call unsuppressed while any subsequent bytes still open a span.
+// Ordered against the return, so the return knows whether a stop came first,
+// and when.
 func (p *parserReads) stop(at time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.stopOnSkipped != nil && p.stopOnSkipped() {
+		if p.conn.StopFromNextBytes() {
+			p.stopAt = wall(at)
+			p.stoppedOnSkipped = true
+		}
+		return
+	}
 	if p.conn.Stop(at) {
 		p.stopAt = wall(at)
 	}
@@ -271,8 +288,8 @@ func (p *parserReads) parserReturned(cutAtStop func(start, end time.Time)) leftO
 	}
 	unread := p.unread[p.head:]
 	p.unread, p.head = nil, 0
-	p.fromNext = p.conn.StopFromNextBytes()
-	if !p.fromNext {
+	p.fromNext = p.conn.StopFromNextBytes() || p.stoppedOnSkipped
+	if !p.fromNext || p.stoppedOnSkipped {
 		p.cutoff = p.stopAt
 	}
 	if p.stopping() && p.recordingStopAt.IsZero() {

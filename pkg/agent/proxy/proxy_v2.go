@@ -139,8 +139,8 @@ func (p *Proxy) recordViaSupervisor(
 		TLSUpgrader: nil,
 		ErrGroup:    errGrp,
 	}
-	if connIsUnconditionalPassThroughSkip(opts, dstConn) {
-		svSess.NotePassThroughSkipped()
+	if connIsUnconditionalPassThroughSkip(opts, dstConn, parserType) {
+		svSess.NoteWholeConnPassThroughSkip()
 	}
 
 	// Build the relay. It owns srcConn/dstConn for the duration of its
@@ -253,6 +253,7 @@ func (p *Proxy) recordViaSupervisor(
 	// is not, whenever it was told of. Every stop goes through it,
 	// so the return knows whether one came first, and when.
 	reads := newParserReads(unrecorded, svSess.RecordOrphanWindow, svSess.RecordingStopping, syncMock.UnrecordedIdleGrace, logger)
+	reads.stopOnSkipped = svSess.StoppedOnSkippedCall
 	svSess.OnStop = reads.stop
 	stopRecordingStamp := context.AfterFunc(ctx, func() { reads.recordingStopped(time.Now()) })
 	defer stopRecordingStamp()
@@ -1041,10 +1042,16 @@ func parserCanEndAtHole(parser integrations.Integrations) bool {
 	return ok && ep.CanEndAtHole()
 }
 
-// connIsUnconditionalPassThroughSkip reports whether an explicit
-// PassThroughPorts rule unconditionally skips every call to dstConn's
-// destination (empty Path and Method with Mode == PassThroughSkip).
-func connIsUnconditionalPassThroughSkip(opts models.OutgoingOptions, dstConn net.Conn) bool {
+// connIsUnconditionalPassThroughSkip reports whether parserType honours
+// PassThroughPorts (HTTP/1.1, HTTP/2, gRPC) and an explicit PassThroughPorts
+// rule unconditionally skips every call to dstConn's destination (empty Path
+// and Method with Mode == PassThroughSkip) with no matching non-skip override.
+func connIsUnconditionalPassThroughSkip(opts models.OutgoingOptions, dstConn net.Conn, parserType integrations.IntegrationType) bool {
+	switch parserType {
+	case integrations.HTTP, integrations.HTTP2, integrations.GRPC:
+	default:
+		return false
+	}
 	if len(opts.PassThroughPorts) == 0 {
 		return false
 	}
@@ -1066,8 +1073,9 @@ func connIsUnconditionalPassThroughSkip(opts models.OutgoingOptions, dstConn net
 			}
 		}
 	}
+	hasUnconditionalSkip := false
 	for _, r := range opts.PassThroughPorts {
-		if r.Mode != models.PassThroughSkip || r.Path != "" || r.Method != "" {
+		if r.Port == 0 && r.Host == "" {
 			continue
 		}
 		if r.Port != 0 && r.Port != port {
@@ -1076,11 +1084,14 @@ func connIsUnconditionalPassThroughSkip(opts models.OutgoingOptions, dstConn net
 		if r.Host != "" && !strings.EqualFold(r.Host, host) {
 			continue
 		}
-		if r.Port != 0 || r.Host != "" {
-			return true
+		if r.Mode != models.PassThroughSkip {
+			return false
+		}
+		if r.Path == "" && r.Method == "" {
+			hasUnconditionalSkip = true
 		}
 	}
-	return false
+	return hasUnconditionalSkip
 }
 
 // retiredNextStep is the next step of the "parser retired" warning. It says

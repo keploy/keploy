@@ -291,7 +291,7 @@ type Session struct {
 	// progress can never share a bit.
 	progressed atomic.Bool
 
-	// passThroughFlags packs passThroughSeen (bit 0) and recordableSeen (bit 1)
+	// passThroughFlags packs wholeConnSkip (bit 0) and currentCallSkipped (bit 1)
 	// into the 4 padding bytes after progressed so Session stays in the 640 B
 	// size class.
 	passThroughFlags atomic.Uint32
@@ -1007,7 +1007,7 @@ func (s *Session) LeaveOutIfIncomplete(m *models.Mock) bool {
 // that sets a per-app s.Mgr must likewise give its suppressor a per-app reader;
 // there is no global fan-out for orphan windows (unlike memory pressure).
 func (s *Session) RecordOrphanWindow(start, end time.Time) {
-	if s == nil || s.PassThroughOnly() {
+	if s == nil || s.WholeConnPassThroughSkip() {
 		return
 	}
 	if s.Orphans != nil {
@@ -1018,38 +1018,56 @@ func (s *Session) RecordOrphanWindow(start, end time.Time) {
 }
 
 const (
-	sessionPassThroughSeenBit uint32 = 1 << 0
-	sessionRecordableSeenBit  uint32 = 1 << 1
+	sessionWholeConnSkipBit      uint32 = 1 << 0
+	sessionCurrentCallSkippedBit uint32 = 1 << 1
 )
 
-// NotePassThroughSkipped records that this connection observed a call skipped
-// by egress pass-through rules. A connection that has only ever carried
-// passed-through calls (PassThroughOnly) never suppresses test cases on
-// retirement or capture loss. Nil-safe.
-func (s *Session) NotePassThroughSkipped() {
+// NoteWholeConnPassThroughSkip marks that an unconditional host/port
+// PassThroughPorts rule (with no narrower non-skip override) skips every call
+// on this HTTP-family connection for its entire lifetime. Nil-safe.
+func (s *Session) NoteWholeConnPassThroughSkip() {
 	if s != nil {
-		s.passThroughFlags.Or(sessionPassThroughSeenBit)
+		s.passThroughFlags.Or(sessionWholeConnSkipBit)
 	}
 }
 
-// NoteRecordableCall records that this connection observed a recordable
-// (non-pass-through) call so any later retirement or capture loss suppresses
-// overlapping test cases. Nil-safe.
-func (s *Session) NoteRecordableCall() {
-	if s != nil {
-		s.passThroughFlags.Or(sessionRecordableSeenBit)
-	}
-}
-
-// PassThroughOnly reports whether this connection has only ever carried
-// passed-through calls (at least one pass-through skip and zero recordable
-// calls observed). Nil-safe.
-func (s *Session) PassThroughOnly() bool {
+// WholeConnPassThroughSkip reports whether an unconditional whole-connection
+// pass-through skip rule covers every call on this connection. Nil-safe.
+func (s *Session) WholeConnPassThroughSkip() bool {
 	if s == nil {
 		return false
 	}
-	f := s.passThroughFlags.Load()
-	return f&sessionPassThroughSeenBit != 0 && f&sessionRecordableSeenBit == 0
+	return s.passThroughFlags.Load()&sessionWholeConnSkipBit != 0
+}
+
+// NoteCurrentCallSkipped records that the active request currently being
+// parsed was classified as pass-through skipped right after its header
+// section. If the parser retires while blocked on this skipped call, the
+// retirement uses StopFromNextBytes so the skipped call suppresses nothing
+// while any later bytes on a pooled connection still open an orphan window.
+// Nil-safe.
+func (s *Session) NoteCurrentCallSkipped() {
+	if s != nil {
+		s.passThroughFlags.Or(sessionCurrentCallSkippedBit)
+	}
+}
+
+// NoteRecordableCall clears the per-request skipped mark so any retirement,
+// decode error, or capture hole on the active request opens an orphan window.
+// Nil-safe.
+func (s *Session) NoteRecordableCall() {
+	if s != nil {
+		s.passThroughFlags.And(^sessionCurrentCallSkippedBit)
+	}
+}
+
+// StoppedOnSkippedCall reports whether the active call (or the entire
+// connection) is known to be pass-through skipped. Nil-safe.
+func (s *Session) StoppedOnSkippedCall() bool {
+	if s == nil {
+		return false
+	}
+	return s.passThroughFlags.Load()&(sessionWholeConnSkipBit|sessionCurrentCallSkippedBit) != 0
 }
 
 // RecordStopCutWindow records [start, end] as a span of requests the
@@ -1062,7 +1080,7 @@ func (s *Session) PassThroughOnly() bool {
 // (Orphans: a DaemonSet agent, per pod) gets it as an orphan span alone: it
 // leaves out the same test cases, which are not named by test case there.
 func (s *Session) RecordStopCutWindow(start, end time.Time) {
-	if s == nil || s.PassThroughOnly() {
+	if s == nil || s.WholeConnPassThroughSkip() {
 		return
 	}
 	if s.Orphans != nil {
@@ -1222,7 +1240,7 @@ type OrphanSpans interface {
 // mock left out: Session.retire), and every test case recorded against it
 // would otherwise ship mock-less and replay as match_phase=no_mocks.
 func (s *Session) OpenOrphanWindow(start time.Time) func() {
-	if s == nil || s.PassThroughOnly() {
+	if s == nil || s.WholeConnPassThroughSkip() {
 		return func() {}
 	}
 	if s.Orphans != nil {
@@ -1403,7 +1421,7 @@ func (s *Session) emitMockCore(m *models.Mock, shutdown bool) (bool, error) {
 	if s == nil || m == nil {
 		return false, nil
 	}
-	s.NoteRecordableCall()
+	s.passThroughFlags.Store(0)
 	s.handedOver()
 	if s.LeaveOutIfIncomplete(m) {
 		// Left out, and the flag reset, so the next mock in this cycle

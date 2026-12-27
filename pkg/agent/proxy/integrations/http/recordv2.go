@@ -293,6 +293,10 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 			utils.LogError(logger, err, "V2 HTTP record: initial request read failed")
 			return err
 		}
+		// Default each new request to recordable before its headers are parsed
+		// so any capture hole, decode error, or cut body fails closed and opens
+		// an orphan window as normal.
+		sess.NoteRecordableCall()
 		reqTs, reqClock := firstChunk.ReadAt, firstChunk.ReadClock
 		if cgapErr := gap.checkClientChunk(firstChunk); cgapErr != nil {
 			if pendingConfirm != nil {
@@ -374,6 +378,10 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 		if exchName == "" {
 			exchName = earlyExchName
 		}
+		// Classify the request right after its header section is complete
+		// (before 100-continue or body reads) because pass-through rules depend
+		// only on the request head.
+		h.noteRequestHeadPassThroughState(ctx, sess, finalReq, destPort)
 
 		// When the client sent Expect: 100-continue with a framed body and no
 		// body bytes in the header write, wait for either the server's reply
@@ -453,7 +461,6 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 		}
 
 		exchanges++
-		h.noteRequestPassThroughState(ctx, sess, finalReq, destPort)
 
 		// If this request routes to a long-poll async lane, disarm the
 		// supervisor's hang watchdog for this connection before we block on
@@ -3119,16 +3126,17 @@ func (h *HTTP) passThrough(ctx context.Context, req *http.Request, destPort uint
 	return false, rule, matched
 }
 
-// noteRequestPassThroughState records on sess whether reqBytes is a
-// pass-through skipped call or a recordable call before waiting on the
-// upstream response, so a pass-through-only connection never suppresses tests
-// if retired while a shared connection that opens a recordable call
-// immediately re-enables suppression.
-func (h *HTTP) noteRequestPassThroughState(ctx context.Context, sess *supervisor.Session, reqBytes []byte, destPort uint) {
+// noteRequestHeadPassThroughState records on sess whether the request whose
+// header section is reqHeadBytes is skipped by pass-through rules (or is
+// recordable) right after the header section is read. If the parser retires
+// while blocked on a skipped call, OnStop uses StopFromNextBytes so the hung
+// skipped call suppresses nothing while later traffic on a pooled connection
+// still opens an orphan window.
+func (h *HTTP) noteRequestHeadPassThroughState(ctx context.Context, sess *supervisor.Session, reqHeadBytes []byte, destPort uint) {
 	if sess == nil {
 		return
 	}
-	req, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(reqBytes)))
+	req, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(reqHeadBytes)))
 	if err != nil {
 		sess.NoteRecordableCall()
 		return
@@ -3137,7 +3145,7 @@ func (h *HTTP) noteRequestPassThroughState(ctx context.Context, sess *supervisor
 	destPort = recordedDestPort(destPort, sess.Opts)
 	skip, _, _ := h.passThrough(ctx, req, destPort, sess.Opts)
 	if skip {
-		sess.NotePassThroughSkipped()
+		sess.NoteCurrentCallSkipped()
 	} else {
 		sess.NoteRecordableCall()
 	}
