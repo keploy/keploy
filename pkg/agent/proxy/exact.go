@@ -8496,6 +8496,124 @@ func (m *MockManager) OutsideTestPool(kind models.Kind) (pool, ahead []*models.M
 
 var _ integrations.OutsideTestPoolReader = (*MockManager)(nil)
 
+// RangeResidentOutsideStaged implements integrations.ResidentOutsideStagedRanger:
+// visits all staged resident outside-pool recordings of kind (including
+// already-used recordings and background-pool / worker recordings visible
+// inside an open test) without promoting off-heap recordings into memory.
+func (m *MockManager) RangeResidentOutsideStaged(kind models.Kind, visit func(*models.Mock) bool) {
+	m.rangeResidentOutsideStagedIn(m.activeReadView(), kind, visit)
+}
+
+var _ integrations.ResidentOutsideStagedRanger = (*MockManager)(nil)
+
+func (m *MockManager) rangeResidentOutsideStagedIn(v *exactView, kind models.Kind, visit func(*models.Mock) bool) {
+	if visit == nil {
+		return
+	}
+	stTree := m.startupTree()
+	var held map[string]struct{}
+	seenName := make(map[string]struct{}, 16)
+	var seenPtr map[*models.Mock]struct{}
+	// Per-test recordings are placed in m.filteredTree() with IsFiltered=true;
+	// outside-of-test data-plane writes legitimately have LifetimePerTest with
+	// IsFiltered=false in m.startup/m.unfiltered, so only IsFiltered marks a
+	// per-test mock here (and m.filteredTree() is never scanned for v==nil or
+	// v.atAppStart).
+	isPerTestMock := func(mk *models.Mock) bool {
+		return mk.TestModeInfo.IsFiltered
+	}
+	emit := func(mk *models.Mock, checkServes bool) bool {
+		if mk == nil || (kind != "" && mk.Kind != kind) {
+			return true
+		}
+		if v == nil {
+			if isPerTestMock(mk) {
+				return true
+			}
+			if checkServes && stTree != nil && !stTree.serves(mk) {
+				if mk.Name != "" {
+					if held == nil {
+						held = make(map[string]struct{}, 8)
+					}
+					held[mk.Name] = struct{}{}
+				}
+				return true
+			}
+		} else {
+			if v.holds(mk.Name) || v.holdsTrailing(mk.Name) {
+				return true
+			}
+			if _, rep := v.sourcesReplaced[mk.Name]; rep {
+				return true
+			}
+			if v.atAppStart {
+				if isPerTestMock(mk) && !mk.IsProtocolPhase() && !v.isWorker(mk.Name) && !v.isReusableWorkerMock(mk) && (v.bg == nil || !v.bg.inPool(mk.Name)) {
+					return true
+				}
+				if checkServes && stTree != nil && !stTree.serves(mk) {
+					if mk.Name != "" {
+						if held == nil {
+							held = make(map[string]struct{}, 8)
+						}
+						held[mk.Name] = struct{}{}
+					}
+					return true
+				}
+				if !v.isReusableWorkerMock(mk) && v.isLaterPauseAtAppStart(mk) {
+					return true
+				}
+			} else if !v.showsStaticTo(mk, v.test != "") {
+				return true
+			}
+		}
+		if mk.Name != "" {
+			if held != nil {
+				if _, isHeld := held[mk.Name]; isHeld {
+					return true
+				}
+			}
+			if _, dup := seenName[mk.Name]; dup {
+				return true
+			}
+			seenName[mk.Name] = struct{}{}
+		} else {
+			if seenPtr == nil {
+				seenPtr = make(map[*models.Mock]struct{}, 8)
+			}
+			if _, dup := seenPtr[mk]; dup {
+				return true
+			}
+			seenPtr[mk] = struct{}{}
+		}
+		if v != nil {
+			return visit(v.learned(mk))
+		}
+		return visit(mk)
+	}
+	if stTree != nil {
+		for _, mk := range m.treeValues(stTree, kind) {
+			if !emit(mk, true) {
+				return
+			}
+		}
+	}
+	// Never scan filteredTree in default unscoped mode (v == nil) or at app
+	// start (v.atAppStart): filteredTree holds per-test LifetimePerTest
+	// recordings that must never leak into outside-of-test fallback walks.
+	if v != nil && !v.atAppStart {
+		for _, mk := range m.treeValues(m.filteredTree(), kind) {
+			if !emit(mk, false) {
+				return
+			}
+		}
+	}
+	for _, mk := range m.treeValues(m.unfilteredTree(), kind) {
+		if !emit(mk, false) {
+			return
+		}
+	}
+}
+
 // OutsideTrailingPool implements integrations.OutsideTrailingPoolReader: while
 // no test is open under exact serving, returns the ended test's unconsumed
 // trailing recordings of kind in a list strictly separate from OutsideTestPool.

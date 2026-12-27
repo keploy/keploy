@@ -2382,7 +2382,6 @@ func (w *UnfilteredWindow) EvictOverBudget(m *MockManager) {
 	if len(evictKeysGlobal) > 0 {
 		w.evictCount.Add(int64(len(evictKeysGlobal)))
 		w.completeKeys = make(map[string]struct{})
-		w.giantKeys = make(map[string]struct{})
 		w.overrunWarnedThisTest = false
 		m.treesMu.Lock()
 		if m.activeUnfilteredWindow() == w {

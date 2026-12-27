@@ -2025,6 +2025,13 @@ func (h *heldScope) HasDeferredGiantCohort(kind models.Kind, keys ...string) boo
 	return h.hasDeferredGiantCohortIn(h.readView(), kind, keys...)
 }
 
+// HasGiantCohort implements integrations.GiantCohortDetector against
+// h.readView so giant-cohort detection (deferred or resident Way B) matches
+// the view the call reads.
+func (h *heldScope) HasGiantCohort(kind models.Kind, keys ...string) bool {
+	return h.hasGiantCohortIn(h.readView(), kind, keys...)
+}
+
 // StreamWindowOffHeapCohort implements integrations.WindowBackstop against
 // h.readView so giant-cohort streaming matches the view the call reads.
 func (h *heldScope) StreamWindowOffHeapCohort(kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
@@ -2157,6 +2164,40 @@ func (h *heldScope) outsideTestPoolUnscoped(kind models.Kind, suiteScoped bool) 
 }
 
 var _ integrations.OutsideTestPoolReader = (*heldScope)(nil)
+
+// RangeResidentOutsideStaged implements integrations.ResidentOutsideStagedRanger
+// on the view h's call was read in (readView), honoring h.hides (hidden
+// background / othersOwn) and stopping immediately if the round moves or its
+// view closes.
+func (h *heldScope) RangeResidentOutsideStaged(kind models.Kind, visit func(*models.Mock) bool) {
+	if visit == nil {
+		return
+	}
+	v := h.readView()
+	if v == nil && h.g.at.Epoch == 0 {
+		h.rangeResidentOutsideStagedIn(nil, kind, func(mk *models.Mock) bool {
+			if h.hides(mk) {
+				return true
+			}
+			return visit(mk)
+		})
+		return
+	}
+	if h.moved() || h.viewGone() {
+		return
+	}
+	h.rangeResidentOutsideStagedIn(v, kind, func(mk *models.Mock) bool {
+		if h.moved() || h.viewGone() {
+			return false
+		}
+		if h.hides(mk) {
+			return true
+		}
+		return visit(mk)
+	})
+}
+
+var _ integrations.ResidentOutsideStagedRanger = (*heldScope)(nil)
 
 // OutsideTrailingPool implements integrations.OutsideTrailingPoolReader on the
 // view h's call was read in (readView), keeping ended-test trailing recordings

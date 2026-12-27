@@ -630,6 +630,58 @@ func (s *scopedMockDb) OutsideTestPool(kind models.Kind) (pool, ahead []*models.
 
 var _ integrations.OutsideTestPoolReader = (*scopedMockDb)(nil)
 
+// RangeResidentOutsideStaged implements integrations.ResidentOutsideStagedRanger
+// on scopedMockDb: in exact-serving passThrough mode forwards directly to
+// s.MockMemDb (preserving any wrapped heldScope), and in unscoped per-worker
+// or live-start mock replay enforces the worker's visibility boundary without
+// filtering out already-used outside recordings.
+func (s *scopedMockDb) RangeResidentOutsideStaged(kind models.Kind, visit func(*models.Mock) bool) {
+	if visit == nil {
+		return
+	}
+	if s.passThrough() {
+		integrations.RangeResidentOutsideStaged(s.MockMemDb, kind, visit)
+		return
+	}
+	outside, _ := s.outsideUnscopedStatus()
+	if !outside {
+		return
+	}
+	if s.live || s.src != nil {
+		if st, ok := s.MockMemDb.(workerPIIRelaxStore); ok {
+			if !st.exactMatchingBaseArmed() {
+				return
+			}
+		} else if !s.ExactMatchingArmed() {
+			return
+		}
+	} else if !s.ExactMatchingArmed() {
+		return
+	}
+	if s.live {
+		integrations.RangeResidentOutsideStaged(s.MockMemDb, kind, func(mk *models.Mock) bool {
+			shown, err := byStart(s.pid, []*models.Mock{mk})
+			if err != nil || len(shown) == 0 {
+				return true
+			}
+			return visit(shown[0])
+		})
+		return
+	}
+	v := s.current()
+	if v.refused != "" {
+		return
+	}
+	integrations.RangeResidentOutsideStaged(s.MockMemDb, kind, func(mk *models.Mock) bool {
+		if !visibleIn(v, mk) {
+			return true
+		}
+		return visit(mk)
+	})
+}
+
+var _ integrations.ResidentOutsideStagedRanger = (*scopedMockDb)(nil)
+
 // OutsideTrailingPool forwards the wrapped store's ended-test trailing list
 // (integrations.OutsideTrailingPoolReader), strictly separate from
 // OutsideTestPool's pool and ahead slices.
