@@ -308,3 +308,204 @@ func SameDatedTextNonDateParts(a string, refA time.Time, b string, refB time.Tim
 	}
 	return sa == sb
 }
+
+func datedSkeletonRest(skel string) string {
+	trimmed := strings.Trim(skel, "\x00")
+	if trimmed == "" {
+		return ""
+	}
+	if !strings.ContainsRune(trimmed, 0) {
+		return trimmed
+	}
+	return strings.ReplaceAll(trimmed, "\x00", "-")
+}
+
+func isAllDatedASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !isDatedASCIIDigit(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func isAllDatedASCIIAlpha(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !isDatedASCIIAlpha(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// isPureFractionalEpochValue reports whether val is a bare 10-digit Unix
+// seconds epoch with a dot-separated fractional part (e.g. "1798394564.123")
+// whose DatedTextStaticSkeleton is solely "\x00<digits>".
+func isPureFractionalEpochValue(val, skel string) bool {
+	if len(skel) < 2 || skel[0] != 0 {
+		return false
+	}
+	rest := skel[1:]
+	if len(rest) > 0 && rest[0] == '.' {
+		rest = rest[1:]
+	}
+	if !isAllDatedASCIIDigits(rest) {
+		return false
+	}
+	s := strings.TrimSpace(val)
+	dot := strings.IndexByte(s, '.')
+	return dot == 10 && dot+1 < len(s) && isAllDatedASCIIDigits(s[:dot]) && isAllDatedASCIIDigits(s[dot+1:])
+}
+
+// splitSingleNearEpochSuffix locates a single bare 10-digit Unix seconds or
+// 13-digit Unix milliseconds epoch in s within 48h of ref, returning the
+// verbatim prefix before the epoch, the single delimiter directly after the
+// epoch ('-', '_', or ':'), and the remainder after that delimiter.
+func splitSingleNearEpochSuffix(s string, ref time.Time) (prefix string, sep byte, suffix string, ok bool) {
+	if ref.IsZero() || len(s) < 12 {
+		return "", 0, "", false
+	}
+	foundStart, foundEnd := -1, -1
+	for i := 0; i < len(s); {
+		if !isDatedASCIIDigit(s[i]) {
+			i++
+			continue
+		}
+		j := i
+		for j < len(s) && isDatedASCIIDigit(s[j]) {
+			j++
+		}
+		matched := false
+		switch j - i {
+		case 10:
+			if sec, err := strconv.ParseInt(s[i:j], 10, 64); err == nil {
+				matched = withinDatedRef48h(time.Unix(sec, 0).UTC(), ref)
+			}
+		case 13:
+			if ms, err := strconv.ParseInt(s[i:j], 10, 64); err == nil {
+				matched = withinDatedRef48h(time.UnixMilli(ms).UTC(), ref)
+			}
+		}
+		if matched {
+			if foundStart >= 0 {
+				return "", 0, "", false
+			}
+			foundStart, foundEnd = i, j
+		}
+		i = j
+	}
+	if foundStart < 0 || foundEnd+2 > len(s) {
+		return "", 0, "", false
+	}
+	d := s[foundEnd]
+	if d != '-' && d != '_' && d != ':' {
+		return "", 0, "", false
+	}
+	return s[:foundStart], d, s[foundEnd+1:], true
+}
+
+func stripEqualFileExtension(a, b string) (string, string) {
+	dotA := strings.LastIndexByte(a, '.')
+	dotB := strings.LastIndexByte(b, '.')
+	if dotA <= 0 || dotB <= 0 {
+		return a, b
+	}
+	extA := a[dotA:]
+	extB := b[dotB:]
+	if extA != extB || len(extA) < 2 || len(extA) > 7 {
+		return a, b
+	}
+	for i := 1; i < len(extA); i++ {
+		if !isDatedASCIIAlpha(extA[i]) && !isDatedASCIIDigit(extA[i]) {
+			return a, b
+		}
+	}
+	return a[:dotA], b[:dotB]
+}
+
+// MatchDatedTextVerdict cuts parsed date, time, and timestamp tokens out of
+// recVal (against opts.RecordedAt) and liveVal (against opts.Now) via
+// DatedTextStaticSkeleton, then judges the remaining non-date text through
+// MatchTableNameVerdict. It returns isDated=false when either side carries no
+// parsed date/time token (or when differing non-date text is multi-word prose
+// containing whitespace).
+//
+// Only when both values contain a single bare 10-digit Unix seconds or
+// 13-digit Unix milliseconds epoch within 48h of their own reference clock,
+// everything before that epoch is equal, and exactly one delimiter-free token
+// stands directly after it (ignoring an equal file extension such as .jpg or
+// .png on both sides), two narrow random-suffix shapes return VerdictUnclear
+// (served with a notice):
+//   - digits only, length 1..6 (e.g. ORD-<ms>-109 vs ORD-<ms>-585);
+//   - ASCII letters only, length >= 6 and identical length on both sides
+//     (e.g. <ms>-krkrmx.jpg vs <ms>-uaystm.jpg).
+//
+// Known limit: two ASCII-letter-only names of the same length >= 6 directly
+// after a millisecond (or second) Unix epoch with identical prefix and file
+// extension are served with a notice (VerdictUnclear). Everything else follows
+// MatchTableNameVerdict, so acme/globex, us-east-1/us-east-2,
+// tenant-7/tenant-8, and amit_/zara_ stay VerdictDifferent.
+func MatchDatedTextVerdict(recVal, liveVal string, opts Options) (verdict Verdict, isDated bool, reason string) {
+	sa, okA := DatedTextStaticSkeleton(recVal, opts.RecordedAt)
+	if !okA {
+		return VerdictDifferent, false, ""
+	}
+	sb, okB := DatedTextStaticSkeleton(liveVal, opts.Now)
+	if !okB {
+		return VerdictDifferent, false, ""
+	}
+	if recVal == liveVal {
+		return VerdictAppMinted, true, ""
+	}
+	if opts.MockReplay {
+		return VerdictDifferent, true, "mock_replay_exact"
+	}
+	if sa == sb {
+		return VerdictAppMinted, true, ""
+	}
+	if (sa == "\x00" || isPureFractionalEpochValue(recVal, sa)) &&
+		(sb == "\x00" || isPureFractionalEpochValue(liveVal, sb)) {
+		return VerdictAppMinted, true, ""
+	}
+	restA := datedSkeletonRest(sa)
+	restB := datedSkeletonRest(sb)
+	if strings.ContainsAny(restA, " \t\r\n") || strings.ContainsAny(restB, " \t\r\n") {
+		return VerdictUnclear, false, ""
+	}
+	if tablePairIsKnown(opts, recVal, liveVal) {
+		return VerdictDifferent, true, "known_value"
+	}
+	var lastReason string
+	if restA != "" && restB != "" {
+		v, r := MatchTableNameVerdict(restA, restB, opts)
+		if v != VerdictDifferent {
+			return v, true, r
+		}
+		lastReason = r
+	}
+	if v, r := MatchTableNameVerdict(recVal, liveVal, opts); v != VerdictDifferent {
+		return v, true, r
+	} else if lastReason == "" {
+		lastReason = r
+	}
+	preA, sepA, sufA, okEA := splitSingleNearEpochSuffix(strings.TrimSpace(recVal), opts.RecordedAt)
+	preB, sepB, sufB, okEB := splitSingleNearEpochSuffix(strings.TrimSpace(liveVal), opts.Now)
+	if okEA && okEB && preA == preB && sepA == sepB {
+		tokA, tokB := stripEqualFileExtension(sufA, sufB)
+		if len(tokA) >= 1 && len(tokA) <= 6 && len(tokB) >= 1 && len(tokB) <= 6 &&
+			isAllDatedASCIIDigits(tokA) && isAllDatedASCIIDigits(tokB) {
+			return VerdictUnclear, true, "epoch_short_digit_suffix"
+		}
+		if len(tokA) >= 6 && len(tokA) == len(tokB) &&
+			isAllDatedASCIIAlpha(tokA) && isAllDatedASCIIAlpha(tokB) {
+			return VerdictUnclear, true, "epoch_same_len_alpha_suffix"
+		}
+	}
+	return VerdictDifferent, true, lastReason
+}
