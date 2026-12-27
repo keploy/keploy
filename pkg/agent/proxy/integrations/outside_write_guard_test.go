@@ -502,6 +502,7 @@ func TestDecideOutsideChangedCall_FullPauseAndTickOffRules(t *testing.T) {
 			answerReads++
 			return []byte(m.Spec.GenericResponses[0].Message[0].Data)
 		},
+		Fits: func(*models.Mock) bool { return true },
 	}
 
 	// 1. EQUAL call (empty Diffs) -> OutsidePauseAsToday, 0 answer reads, 0 allocs.
@@ -534,6 +535,7 @@ func TestDecideOutsideChangedCall_FullPauseAndTickOffRules(t *testing.T) {
 			ShapeKey: "redis:POST:/jobs-eq-like",
 			Diffs:    []OutsideWriteDiff{eqLike},
 			MockOf:   func(m *models.Mock) *models.Mock { return m },
+			Fits:     func(*models.Mock) bool { return true },
 		}
 		// Present pause (Pause 1) has m1a, m1b unused (even though Pause 0 m0
 		// is unused, equal-like does NOT refuse/tick off m0!).
@@ -572,6 +574,7 @@ func TestDecideOutsideChangedCall_FullPauseAndTickOffRules(t *testing.T) {
 		ShapeKey: "redis:POST:/hb-eq-like",
 		Diffs:    []OutsideWriteDiff{{Verdict: dynamicval.VerdictDifferent, MarkedOrMasked: true}},
 		MockOf:   func(m *models.Mock) *models.Mock { return m },
+		Fits:     func(*models.Mock) bool { return true },
 	}
 	if dec := DecideOutsideChangedCall(db, hbEqReq, hbNoData); dec.Action != OutsidePauseAsToday {
 		t.Fatalf("no-data marked diff got %+v, want AsToday", dec)
@@ -681,6 +684,7 @@ func TestDecideOutsideChangedCall_HeartbeatSingleAndStartupOnly(t *testing.T) {
 		ShapeKey: "http:POST:/heartbeat",
 		Diffs:    []OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}},
 		MockOf:   func(m *models.Mock) *models.Mock { return m },
+		Fits:     func(*models.Mock) bool { return true },
 	}
 	if dec := DecideOutsideChangedCall(db, hbReq, []*models.Mock{hb1, hb2}); dec.Action != OutsidePauseAsToday || dec.AnswersHasData {
 		t.Fatalf("heartbeat N+1 got %+v, want AsToday(AnswersHasData=false)", dec)
@@ -692,6 +696,7 @@ func TestDecideOutsideChangedCall_HeartbeatSingleAndStartupOnly(t *testing.T) {
 		ShapeKey: "http:POST:/single",
 		Diffs:    []OutsideWriteDiff{{Verdict: dynamicval.VerdictDifferent}},
 		MockOf:   func(m *models.Mock) *models.Mock { return m },
+		Fits:     func(*models.Mock) bool { return true },
 	}
 	if dec := DecideOutsideChangedCall(db, singleReq, []*models.Mock{only}); dec.Action != OutsidePauseFallbackReleased {
 		t.Fatalf("single recording got %+v, want FallbackReleased", dec)
@@ -706,6 +711,7 @@ func TestDecideOutsideChangedCall_HeartbeatSingleAndStartupOnly(t *testing.T) {
 		ShapeKey: "http:POST:/delete-door",
 		Diffs:    []OutsideWriteDiff{{Verdict: dynamicval.VerdictDifferent}},
 		MockOf:   func(m *models.Mock) *models.Mock { return m },
+		Fits:     func(*models.Mock) bool { return true },
 	}
 	if dec := DecideOutsideChangedCall(db, delReq, []*models.Mock{d1, d2}); dec.Action != OutsidePauseServe || dec.Mock != d1 {
 		t.Fatalf("delete-door call 1 got %+v, want Serve(del-1)", dec)
@@ -725,6 +731,7 @@ func TestDecideOutsideChangedCall_HeartbeatSingleAndStartupOnly(t *testing.T) {
 		ShapeKey: "http:POST:/boot-only",
 		Diffs:    []OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindUUID}},
 		MockOf:   func(m *models.Mock) *models.Mock { return m },
+		Fits:     func(*models.Mock) bool { return true },
 	}
 	if dec := DecideOutsideChangedCall(db, httpReq, []*models.Mock{st1, st2}); dec.Action != OutsidePauseRefuse || dec.Reason != OutsidePauseRefuseEarlierUnused || dec.TickedOff != "http-boot-1" {
 		t.Fatalf("http boot-only in pause 1 call 1 got %+v, want Refuse(EarlierUnused, http-boot-1)", dec)
@@ -790,6 +797,7 @@ func TestDecideOutsideChangedCall_SliceMatchesStreamingCollector_Differential(t 
 			ShapeKey: fmt.Sprintf("shape-%d", trial),
 			Diffs:    diffs,
 			MockOf:   func(m *models.Mock) *models.Mock { return m },
+			Fits:     func(*models.Mock) bool { return true },
 		}
 
 		d1 := DecideOutsideChangedCall(dbSlice, req, cands)
@@ -829,6 +837,7 @@ func TestDecideOutsideChangedCall_ConcurrentSharedSliceAndTickOffRace(t *testing
 		ShapeKey: "http:POST:/concurrent",
 		Diffs:    []OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindUUID}},
 		MockOf:   func(m *models.Mock) *models.Mock { return m },
+		Fits:     func(*models.Mock) bool { return true },
 	}
 
 	// Launch 16 concurrent goroutines: each of the 8 earlier-pause recordings
@@ -899,6 +908,7 @@ func TestDecideOutsideChangedCall_Scale5000TestsAnd1MBAnswerCost(t *testing.T) {
 			answerCalls++
 			return []byte(m.Spec.GenericResponses[0].Message[0].Data)
 		},
+		Fits: func(*models.Mock) bool { return true },
 	}
 
 	if dec := DecideOutsideChangedCall(db, req, cands); dec.Action != OutsidePauseServe || dec.Mock != mA {
@@ -949,6 +959,7 @@ func TestMocksAnswerEqualApartFromTimes_SpilledAndFaultFailSafe(t *testing.T) {
 		ShapeKey: "http:POST:/spilled",
 		Diffs:    []OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindUUID}},
 		MockOf:   func(m *models.Mock) *models.Mock { return m },
+		Fits:     func(*models.Mock) bool { return true },
 	}
 	dec := DecideOutsideChangedCall(db, req, []*models.Mock{s1, s2})
 	if dec.Action != OutsidePauseServe || !dec.AnswersHasData || dec.Mock != s1 {
@@ -1041,6 +1052,7 @@ func TestMocksAnswerEqualApartFromTimes_MongoHeaderAndReadDelayIgnored(t *testin
 		ShapeKey: "mongo:update:workers",
 		Diffs:    []OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}},
 		MockOf:   func(m *models.Mock) *models.Mock { return m },
+		Fits:     func(*models.Mock) bool { return true },
 	}
 	decHB := DecideOutsideChangedCall(db, reqHB, []*models.Mock{rs1, rs2})
 	if decHB.Action != OutsidePauseAsToday || decHB.AnswersHasData {
@@ -1148,6 +1160,7 @@ func TestValuesEqualApartFromTimes_EqualArbitraryTypesAndReceiptHeaders(t *testi
 		ShapeKey: "pg:UPDATE wallet RETURNING balance",
 		Diffs:    []OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}},
 		MockOf:   func(m *models.Mock) *models.Mock { return m },
+		Fits:     func(*models.Mock) bool { return true },
 	}
 	if dec := DecideOutsideChangedCall(db, pgReq, []*models.Mock{pgNum1, pgNum2}); dec.Action != OutsidePauseAsToday || dec.AnswersHasData {
 		t.Fatalf("identical pg numeric cells got %+v, want AsToday(AnswersHasData=false)", dec)
@@ -1194,6 +1207,7 @@ func TestValuesEqualApartFromTimes_EqualArbitraryTypesAndReceiptHeaders(t *testi
 		ShapeKey: "http:POST:/health-ping",
 		Diffs:    []OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}},
 		MockOf:   func(m *models.Mock) *models.Mock { return m },
+		Fits:     func(*models.Mock) bool { return true },
 	}
 	if dec := DecideOutsideChangedCall(db, hbHdrReq, []*models.Mock{hb1, hb2, hb3}); dec.Action != OutsidePauseAsToday || dec.AnswersHasData {
 		t.Fatalf("3-recorded 4th-sent receipt-header heartbeat got %+v, want AsToday(AnswersHasData=false)", dec)
@@ -1288,6 +1302,7 @@ func TestOutsidePauseCollector_CohortGrowthComparesAgainstFirstCandidate(t *test
 			answerCalls++
 			return []byte(m.Spec.GenericResponses[0].Message[0].Data)
 		},
+		Fits: func(*models.Mock) bool { return true },
 	}
 
 	// Pass 1: 2 identical mocks -> cached as hasData=false with checkedCount=2.
@@ -1329,6 +1344,7 @@ func TestOutsidePauseCollector_ConcurrentStreamingRacedTick(t *testing.T) {
 			ShapeKey: "http:POST:/stream-race-1",
 			Diffs:    []OutsideWriteDiff{{Verdict: dynamicval.VerdictDifferent}},
 			MockOf:   func(m *models.Mock) *models.Mock { return m },
+			Fits:     func(*models.Mock) bool { return true },
 		}
 
 		// Two streaming goroutines finish Add before either calls Decide.
@@ -1358,6 +1374,7 @@ func TestOutsidePauseCollector_ConcurrentStreamingRacedTick(t *testing.T) {
 			ShapeKey: "http:POST:/stream-race-2",
 			Diffs:    []OutsideWriteDiff{{Verdict: dynamicval.VerdictDifferent}},
 			MockOf:   func(m *models.Mock) *models.Mock { return m },
+			Fits:     func(*models.Mock) bool { return true },
 		}
 
 		cols := []*OutsidePauseCollector[*models.Mock]{
@@ -1394,6 +1411,7 @@ func TestOutsidePauseCollector_ConcurrentStreamingRacedTick(t *testing.T) {
 			ShapeKey: "http:POST:/stream-race-only-boot",
 			Diffs:    []OutsideWriteDiff{{Verdict: dynamicval.VerdictDifferent}},
 			MockOf:   func(m *models.Mock) *models.Mock { return m },
+			Fits:     func(*models.Mock) bool { return true },
 		}
 		col1 := NewOutsidePauseCollector(db, req)
 		col2 := NewOutsidePauseCollector(db, req)
@@ -1439,6 +1457,7 @@ func TestDecideOutsideChangedCallStream_OverflowConcurrencyRace(t *testing.T) {
 		ShapeKey: "http:POST:/stream-overflow",
 		Diffs:    []OutsideWriteDiff{{Verdict: dynamicval.VerdictDifferent}},
 		MockOf:   func(m *models.Mock) *models.Mock { return m },
+		Fits:     func(*models.Mock) bool { return true },
 	}
 
 	// Direct RacedTick proof when 17 collectors exceed the 16-slot earlier buffer.
@@ -1546,6 +1565,7 @@ func TestDecideInOpenTestOutsideChangedCall_PauseNWhileTestNPlus1Open(t *testing
 				ShapeKey: "http:POST:/in-open-test-" + diffCase.name,
 				Diffs:    []OutsideWriteDiff{diffCase.diff},
 				MockOf:   func(m *models.Mock) *models.Mock { return m },
+				Fits:     func(*models.Mock) bool { return true },
 			}
 
 			// Call 1 serves oldest unused recording of Pause 1 (p1-a) without
@@ -1611,6 +1631,7 @@ func TestDecideInOpenTestOutsideChangedCall_PauseNWhileTestNPlus1Open(t *testing
 				ShapeKey: "http:PUT:/open-test-disallowed-" + tc.name,
 				Diffs:    tc.diffs,
 				MockOf:   func(m *models.Mock) *models.Mock { return m },
+				Fits:     func(*models.Mock) bool { return true },
 			}
 			dec := DecideInOpenTestOutsideChangedCall(db, req, tc.cands)
 			if dec.Action != OutsidePauseRefuse || dec.Reason != OutsidePauseRefuseInOpenTestDisallowed || dec.TickedOff != "" || dec.CurrentPause != 1 {
@@ -1636,6 +1657,7 @@ func TestDecideInOpenTestOutsideChangedCall_PauseNWhileTestNPlus1Open(t *testing
 			ShapeKey: "http:PUT:/open-test-hb-uuid",
 			Diffs:    []OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindUUID}},
 			MockOf:   func(m *models.Mock) *models.Mock { return m },
+			Fits:     func(*models.Mock) bool { return true },
 		}
 		if dec := DecideInOpenTestOutsideChangedCall(db, uuidReq, hbCohort); dec.Action != OutsidePauseAsToday || dec.AnswersHasData {
 			t.Fatalf("status-only heartbeat with new UUID got %+v, want AsToday(AnswersHasData=false)", dec)
@@ -1651,6 +1673,7 @@ func TestDecideInOpenTestOutsideChangedCall_PauseNWhileTestNPlus1Open(t *testing
 			ShapeKey: "http:PUT:/open-test-empty",
 			Diffs:    []OutsideWriteDiff{{Verdict: dynamicval.VerdictDifferent}},
 			MockOf:   func(m *models.Mock) *models.Mock { return m },
+			Fits:     func(*models.Mock) bool { return true },
 		}
 		if dec := DecideInOpenTestOutsideChangedCall(db, emptyReq, nil); dec.Action != OutsidePauseAsToday {
 			t.Fatalf("empty slice got %+v, want AsToday", dec)
@@ -1673,6 +1696,7 @@ func TestDecideInOpenTestOutsideChangedCall_PauseNWhileTestNPlus1Open(t *testing
 		eqReq := OutsideChangedCallRequest[*models.Mock]{
 			ShapeKey: "http:PUT:/hb-eq",
 			MockOf:   func(m *models.Mock) *models.Mock { return m },
+			Fits:     func(*models.Mock) bool { return true },
 		}
 		if dec := DecideInOpenTestOutsideChangedCall(db, eqReq, []*models.Mock{m1, m2}); dec.Action != OutsidePauseAsToday {
 			t.Fatalf("equal call got %+v, want AsToday", dec)
@@ -1683,6 +1707,7 @@ func TestDecideInOpenTestOutsideChangedCall_PauseNWhileTestNPlus1Open(t *testing
 			ShapeKey: "http:PUT:/hb-nodata",
 			Diffs:    []OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}},
 			MockOf:   func(m *models.Mock) *models.Mock { return m },
+			Fits:     func(*models.Mock) bool { return true },
 		}
 		if dec := DecideInOpenTestOutsideChangedCall(db, hbReq, []*models.Mock{m1, m2}); dec.Action != OutsidePauseAsToday || dec.AnswersHasData {
 			t.Fatalf("heartbeat no-data got %+v, want AsToday(AnswersHasData=false)", dec)
@@ -1693,6 +1718,7 @@ func TestDecideInOpenTestOutsideChangedCall_PauseNWhileTestNPlus1Open(t *testing
 			ShapeKey: "http:PUT:/single-rec",
 			Diffs:    []OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}},
 			MockOf:   func(m *models.Mock) *models.Mock { return m },
+			Fits:     func(*models.Mock) bool { return true },
 		}
 		if dec := DecideInOpenTestOutsideChangedCall(db, oneReq, []*models.Mock{m1}); dec.Action != OutsidePauseFallbackReleased {
 			t.Fatalf("single recording got %+v, want FallbackReleased", dec)
@@ -1709,6 +1735,7 @@ func TestDecideInOpenTestOutsideChangedCall_PauseNWhileTestNPlus1Open(t *testing
 			ShapeKey: "http:POST:/worker-in-open-window",
 			Diffs:    []OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}},
 			MockOf:   func(m *models.Mock) *models.Mock { return m },
+			Fits:     func(*models.Mock) bool { return true },
 		}
 
 		dec1 := DecideInOpenTestOutsideChangedCall(db, req, []*models.Mock{mInWin, mP2})
@@ -1738,6 +1765,7 @@ func TestDecideInOpenTestOutsideChangedCall_PauseNWhileTestNPlus1Open(t *testing
 			ShapeKey: "http:POST:/worker-overlap-window",
 			Diffs:    []OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}},
 			MockOf:   func(m *models.Mock) *models.Mock { return m },
+			Fits:     func(*models.Mock) bool { return true },
 		}
 
 		dec1 := DecideInOpenTestOutsideChangedCall(db, req, []*models.Mock{mOverlap, mAfter})
@@ -1858,6 +1886,7 @@ func TestOutsideServerReceiptRegistry_AllProtocolsAndDataPreserved(t *testing.T)
 				Diffs:        timeDiff,
 				MockOf:       func(m *models.Mock) *models.Mock { return m },
 				AnswerFields: func(m *models.Mock) map[string]any { return fieldsByName[m.Name] },
+				Fits:         func(*models.Mock) bool { return true },
 			}
 			dec := DecideOutsideChangedCall(db, req, []*models.Mock{m1, m2})
 			if dec.Action != OutsidePauseAsToday || dec.AnswersHasData {
@@ -1879,6 +1908,7 @@ func TestOutsideServerReceiptRegistry_AllProtocolsAndDataPreserved(t *testing.T)
 			AnswerKind: OutsideAnswerKindSQS,
 			Diffs:      timeDiff,
 			MockOf:     func(m *models.Mock) *models.Mock { return m },
+			Fits:       func(*models.Mock) bool { return true },
 		}
 		if dec := DecideOutsideChangedCall(db, req, []*models.Mock{m1, m2}); dec.Action != OutsidePauseAsToday || dec.AnswersHasData {
 			t.Fatalf("SQS XML rising receipts got %+v, want AsToday(AnswersHasData=false)", dec)
@@ -1908,6 +1938,7 @@ func TestOutsideServerReceiptRegistry_AllProtocolsAndDataPreserved(t *testing.T)
 			ShapeKey: "http:PUT:/lease",
 			Diffs:    timeDiff,
 			MockOf:   func(m *models.Mock) *models.Mock { return m },
+			Fits:     func(*models.Mock) bool { return true },
 		}
 		if dec := DecideOutsideChangedCall(db, putReq, []*models.Mock{put1, put2}); dec.Action != OutsidePauseAsToday || dec.AnswersHasData {
 			t.Fatalf("HTTP PUT rising ETag/Last-Modified got %+v, want AsToday(AnswersHasData=false)", dec)
@@ -1966,6 +1997,7 @@ func TestOutsideServerReceiptRegistry_AllProtocolsAndDataPreserved(t *testing.T)
 			Diffs:        timeDiff,
 			MockOf:       func(m *models.Mock) *models.Mock { return m },
 			AnswerFields: func(m *models.Mock) map[string]any { return zkFields[m.Name] },
+			Fits:         func(*models.Mock) bool { return true },
 		}
 		if dec := DecideOutsideChangedCall(db, zkReq, []*models.Mock{zk1, zk2}); dec.Action != OutsidePauseRefuse || !dec.AnswersHasData {
 			t.Fatalf("ZooKeeper sequential node path must carry data: got %+v", dec)
@@ -1986,6 +2018,7 @@ func TestOutsideServerReceiptRegistry_AllProtocolsAndDataPreserved(t *testing.T)
 			Diffs:        timeDiff,
 			MockOf:       func(m *models.Mock) *models.Mock { return m },
 			AnswerFields: func(m *models.Mock) map[string]any { return asFields[m.Name] },
+			Fits:         func(*models.Mock) bool { return true },
 		}
 		if dec := DecideOutsideChangedCall(db, asReq, []*models.Mock{as1, as2}); dec.Action != OutsidePauseRefuse || !dec.AnswersHasData {
 			t.Fatalf("Aerospike counter bin must carry data: got %+v", dec)
@@ -2006,6 +2039,7 @@ func TestOutsideServerReceiptRegistry_AllProtocolsAndDataPreserved(t *testing.T)
 			Diffs:        timeDiff,
 			MockOf:       func(m *models.Mock) *models.Mock { return m },
 			AnswerFields: func(m *models.Mock) map[string]any { return mcFields[m.Name] },
+			Fits:         func(*models.Mock) bool { return true },
 		}
 		if dec := DecideOutsideChangedCall(db, mcReq, []*models.Mock{mc1, mc2}); dec.Action != OutsidePauseRefuse || !dec.AnswersHasData {
 			t.Fatalf("Memcached INCR body must carry data: got %+v", dec)
@@ -2021,6 +2055,7 @@ func TestOutsideServerReceiptRegistry_AllProtocolsAndDataPreserved(t *testing.T)
 			ShapeKey: "redis:XADD",
 			Diffs:    timeDiff,
 			MockOf:   func(m *models.Mock) *models.Mock { return m },
+			Fits:     func(*models.Mock) bool { return true },
 		}
 		if dec := DecideOutsideChangedCall(db, rdReq, []*models.Mock{rd1, rd2}); dec.Action != OutsidePauseRefuse || !dec.AnswersHasData {
 			t.Fatalf("Redis stream ID must carry data: got %+v", dec)
@@ -2078,6 +2113,7 @@ func TestOutsideServerReceiptRegistry_AllProtocolsAndDataPreserved(t *testing.T)
 			ShapeKey: "pg:INSERT:RETURNING:id",
 			Diffs:    timeDiff,
 			MockOf:   func(m *models.Mock) *models.Mock { return m },
+			Fits:     func(*models.Mock) bool { return true },
 		}
 		if dec := DecideOutsideChangedCall(db, pgReq, []*models.Mock{pg1, pg2}); dec.Action != OutsidePauseRefuse || !dec.AnswersHasData {
 			t.Fatalf("Postgres RETURNING id must carry data: got %+v", dec)
@@ -2090,6 +2126,7 @@ func TestOutsideServerReceiptRegistry_AllProtocolsAndDataPreserved(t *testing.T)
 			Diffs:        timeDiff,
 			MockOf:       func(m *models.Mock) *models.Mock { return m },
 			AnswerFields: func(*models.Mock) map[string]any { return nil },
+			Fits:         func(*models.Mock) bool { return true },
 		}
 		if dec := DecideOutsideChangedCall(db, nilReq, []*models.Mock{zk1, zk2}); dec.Action != OutsidePauseRefuse || !dec.AnswersHasData {
 			t.Fatalf("nil AnswerFields must fail safe as carrying data: got %+v", dec)
@@ -2111,6 +2148,7 @@ func TestOutsideServerReceiptRegistry_AllProtocolsAndDataPreserved(t *testing.T)
 			Diffs:        timeDiff,
 			MockOf:       func(m *models.Mock) *models.Mock { return m },
 			AnswerFields: func(m *models.Mock) map[string]any { return asUserTTLFields[m.Name] },
+			Fits:         func(*models.Mock) bool { return true },
 		}
 		if dec := DecideOutsideChangedCall(db, asUserTTLReq, []*models.Mock{asBin1, asBin2}); dec.Action != OutsidePauseRefuse || !dec.AnswersHasData {
 			t.Fatalf("Aerospike user bin named 'ttl' must stay data: got %+v", dec)
@@ -2130,6 +2168,7 @@ func TestOutsideServerReceiptRegistry_AllProtocolsAndDataPreserved(t *testing.T)
 			Diffs:        timeDiff,
 			MockOf:       func(m *models.Mock) *models.Mock { return m },
 			AnswerFields: func(m *models.Mock) map[string]any { return zkUserDataFields[m.Name] },
+			Fits:         func(*models.Mock) bool { return true },
 		}
 		if dec := DecideOutsideChangedCall(db, zkUserDataReq, []*models.Mock{zkData1, zkData2}); dec.Action != OutsidePauseRefuse || !dec.AnswersHasData {
 			t.Fatalf("ZooKeeper znode JSON data 'version' must stay data: got %+v", dec)
@@ -2149,6 +2188,7 @@ func TestOutsideServerReceiptRegistry_AllProtocolsAndDataPreserved(t *testing.T)
 			Diffs:        timeDiff,
 			MockOf:       func(m *models.Mock) *models.Mock { return m },
 			AnswerFields: func(m *models.Mock) map[string]any { return mcUserBodyFields[m.Name] },
+			Fits:         func(*models.Mock) bool { return true },
 		}
 		if dec := DecideOutsideChangedCall(db, mcUserBodyReq, []*models.Mock{mcBody1, mcBody2}); dec.Action != OutsidePauseRefuse || !dec.AnswersHasData {
 			t.Fatalf("Memcached JSON body field 'cas' must stay data: got %+v", dec)
@@ -2183,6 +2223,7 @@ func TestOutsideServerReceiptRegistry_AllProtocolsAndDataPreserved(t *testing.T)
 			ShapeKey: "grpc:trailers-status",
 			Diffs:    timeDiff,
 			MockOf:   func(m *models.Mock) *models.Mock { return m },
+			Fits:     func(*models.Mock) bool { return true },
 		}
 		if dec := DecideOutsideChangedCall(db, gtReq, []*models.Mock{gt1, gt2}); dec.Action != OutsidePauseRefuse || !dec.AnswersHasData {
 			t.Fatalf("gRPC differing grpc-status trailer must count as data: got %+v", dec)
