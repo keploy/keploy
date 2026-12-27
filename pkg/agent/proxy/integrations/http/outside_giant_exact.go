@@ -223,6 +223,14 @@ func giantExactEpochFor(base, db integrations.MockMemDb) (giantExactEpoch, bool)
 	return ep, true
 }
 
+var giantExactOutsideFastServedCount atomic.Int64
+
+// GiantExactOutsideFastServedCountForTest returns the monotonic count of calls
+// served by tryGiantExactOutsideFastWithBucket (for parity test coverage proofs).
+func GiantExactOutsideFastServedCountForTest() int64 {
+	return giantExactOutsideFastServedCount.Load()
+}
+
 // tryGiantExactOutsideFast serves an outside-of-test exact match from a
 // deferred giant off-heap HTTP cohort (>4,096 recordings) in O(1) amortized
 // work with at most ONE decoded copy per recording (never one per caller) and
@@ -235,13 +243,6 @@ func giantExactEpochFor(base, db integrations.MockMemDb) (giantExactEpoch, bool)
 // so the caller runs the full streamExactBody / streamLax path unchanged.
 // Single/uniform opaque or fresh-unknown login cohorts are served with full
 // M1 login-wall parity.
-var giantExactOutsideFastServedCount atomic.Int64
-
-// GiantExactOutsideFastServedCountForTest returns the monotonic count of calls
-// served by tryGiantExactOutsideFastWithBucket (for parity test coverage proofs).
-func GiantExactOutsideFastServedCountForTest() int64 {
-	return giantExactOutsideFastServedCount.Load()
-}
 func (h *HTTP) tryGiantExactOutsideFast(
 	ctx context.Context,
 	how *servedAs,

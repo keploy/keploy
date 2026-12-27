@@ -3,6 +3,7 @@ package http
 import (
 	"context"
 	"encoding/binary"
+	"slices"
 	"sort"
 	"sync"
 
@@ -44,6 +45,7 @@ type uniformKeyedSessionEntry struct {
 	uniform     bool
 	sorted      []*models.Mock
 	nextIdx     int
+	released    []int
 	inFlight    map[int]struct{}
 }
 
@@ -125,10 +127,35 @@ func (c *uniformKeyedSessionCache) releaseIdx(e *uniformKeyedSessionEntry, idx i
 	if e.inFlight != nil {
 		delete(e.inFlight, idx)
 	}
-	if rewind && e.nextIdx == idx+1 {
-		e.nextIdx = idx
+	if rewind {
+		if e.nextIdx == idx+1 {
+			e.nextIdx = idx
+		} else if idx < e.nextIdx {
+			pos, exists := slices.BinarySearch(e.released, idx)
+			if !exists {
+				e.released = slices.Insert(e.released, pos, idx)
+			}
+		}
 	}
 	c.mu.Unlock()
+}
+
+// popReleasedLocked pops the lowest non-in-flight released index from e.released
+// and reserves it in e.inFlight. Caller must hold c.mu.
+func popReleasedLocked(e *uniformKeyedSessionEntry, n int) (int, bool) {
+	for len(e.released) > 0 {
+		idx := e.released[0]
+		e.released = e.released[1:]
+		if idx < 0 || idx >= n {
+			continue
+		}
+		if _, busy := e.inFlight[idx]; busy {
+			continue
+		}
+		e.inFlight[idx] = struct{}{}
+		return idx, true
+	}
+	return -1, false
 }
 
 func (c *uniformKeyedSessionCache) pickNextReserved(e *uniformKeyedSessionEntry, mockDb integrations.MockMemDb, statefulMocks bool, mockSpent func(string) bool, spent func(*models.Mock) bool) ([]*models.Mock, int) {
@@ -146,19 +173,21 @@ func (c *uniformKeyedSessionCache) pickNextReserved(e *uniformKeyedSessionEntry,
 			if e.inFlight == nil {
 				e.inFlight = make(map[int]struct{}, 16)
 			}
-			start := e.nextIdx
-			if start < 0 || start >= n {
-				start = 0
-			}
-			candIdx := -1
-			for i := start; i < n; i++ {
-				if _, busy := e.inFlight[i]; busy {
-					continue
+			candIdx, fromReleased := popReleasedLocked(e, n)
+			if !fromReleased {
+				start := e.nextIdx
+				if start < 0 || start >= n {
+					start = 0
 				}
-				e.inFlight[i] = struct{}{}
-				e.nextIdx = i + 1
-				candIdx = i
-				break
+				for i := start; i < n; i++ {
+					if _, busy := e.inFlight[i]; busy {
+						continue
+					}
+					e.inFlight[i] = struct{}{}
+					e.nextIdx = i + 1
+					candIdx = i
+					break
+				}
 			}
 			if candIdx < 0 {
 				// Every remaining slot from start..n-1 was busy; drop stale
@@ -192,15 +221,17 @@ func (c *uniformKeyedSessionCache) pickNextReserved(e *uniformKeyedSessionEntry,
 			if e.inFlight == nil {
 				e.inFlight = make(map[int]struct{}, 16)
 			}
-			candIdx := -1
-			for i := e.nextIdx; i < n; i++ {
-				if _, busy := e.inFlight[i]; busy {
-					continue
+			candIdx, fromReleased := popReleasedLocked(e, n)
+			if !fromReleased {
+				for i := e.nextIdx; i < n; i++ {
+					if _, busy := e.inFlight[i]; busy {
+						continue
+					}
+					e.inFlight[i] = struct{}{}
+					e.nextIdx = i + 1
+					candIdx = i
+					break
 				}
-				e.inFlight[i] = struct{}{}
-				e.nextIdx = i + 1
-				candIdx = i
-				break
 			}
 			if candIdx < 0 {
 				c.mu.Unlock()
@@ -216,6 +247,30 @@ func (c *uniformKeyedSessionCache) pickNextReserved(e *uniformKeyedSessionEntry,
 			c.mu.Unlock()
 		}
 		return nil, -1
+	}
+
+	// Drain any released indices in ascending order first so a cancelled call
+	// overlapping with a later in-flight call never leaves an unused recording
+	// skipped behind e.nextIdx.
+	for {
+		c.mu.Lock()
+		if e.inFlight == nil {
+			e.inFlight = make(map[int]struct{}, 16)
+		}
+		relIdx, ok := popReleasedLocked(e, n)
+		if !ok {
+			c.mu.Unlock()
+			break
+		}
+		m := e.sorted[relIdx]
+		c.mu.Unlock()
+		if isSkipped(m) || cs.MockCursorIndex(servedKeyFor(m, false), 2) > 0 {
+			c.mu.Lock()
+			delete(e.inFlight, relIdx)
+			c.mu.Unlock()
+			continue
+		}
+		return []*models.Mock{m}, relIdx
 	}
 
 	c.mu.Lock()
