@@ -396,7 +396,8 @@ func TestAppStartAllProtocolsMemoryVsDiskParity(t *testing.T) {
 		{name: "aerospike", kind: models.GENERIC, refuseExtraWrite: false, makeMock: makeSimple(models.GENERIC, "as_get", "as_put")},
 		{name: "zookeeper", kind: kindZooKeeper, refuseExtraWrite: true, makeMock: makeSimple(kindZooKeeper, "getData", "create")},
 		{name: "sqs_send", kind: models.HTTP, refuseExtraWrite: false, makeMock: makeSQS("AmazonSQS.SendMessage")},
-		{name: "sqs_delete", kind: models.HTTP, refuseExtraWrite: true, makeMock: makeSQS("AmazonSQS.DeleteMessage")},
+		{name: "sqs_delete", kind: models.HTTP, refuseExtraWrite: false, makeMock: makeSQS("AmazonSQS.DeleteMessage")},
+		{name: "sqs_purge", kind: models.HTTP, refuseExtraWrite: true, makeMock: makeSQS("AmazonSQS.PurgeQueue")},
 		{name: "generic", kind: models.GENERIC, refuseExtraWrite: false, makeMock: makeSimple(models.GENERIC, "gen_read", "gen_write")},
 		{name: "kafka", kind: models.KAFKA, refuseExtraWrite: false, makeMock: makeSimple(models.KAFKA, "Fetch", "Produce")},
 	}

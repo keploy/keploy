@@ -381,20 +381,32 @@ func (idx *mysqlBgWriteIndex) ensureBuilt(ctx context.Context, mockDb integratio
 	}
 	// 2. Full recorded set filtered strictly to recordings outside all test windows.
 	visitedSet := false
-	whole, rangeErr := integrations.RangeRecordedSet(rootDb, models.MySQL, func(_ string, load func() (*models.Mock, error)) bool {
+	var seenRangeNames map[string]struct{}
+	whole, rangeErr := integrations.RangeRecordedSetRequestsOnly(rootDb, models.MySQL, func(name string, load func() (*models.Mock, error)) bool {
 		if ctx != nil && ctx.Err() != nil {
 			return false
 		}
 		visitedSet = true
 		if m, err := load(); err == nil && m != nil {
+			if name != "" {
+				if seenRangeNames == nil {
+					seenRangeNames = make(map[string]struct{}, 16)
+				}
+				seenRangeNames[name] = struct{}{}
+			}
 			addOutside(m, false)
 		}
 		return true
 	})
 	if !visitedSet || (rangeErr == nil && !whole) {
-		_, _ = integrations.RangeAllRecordedSet(rootDb, func(_ string, load func() (*models.Mock, error)) bool {
+		_, _ = integrations.RangeAllRecordedSetRequestsOnly(rootDb, func(name string, load func() (*models.Mock, error)) bool {
 			if ctx != nil && ctx.Err() != nil {
 				return false
+			}
+			if name != "" && seenRangeNames != nil {
+				if _, already := seenRangeNames[name]; already {
+					return true
+				}
 			}
 			if m, err := load(); err == nil && m != nil && m.Kind == models.MySQL {
 				addOutside(m, false)

@@ -68,8 +68,20 @@ func (m *MockManager) IsAppStartHidden(mk *models.Mock) bool {
 	if m == nil || mk == nil {
 		return false
 	}
-	v := m.activeReadView()
-	return v != nil && !v.isReusableWorkerMock(mk) && v.isLaterPauseAtAppStart(mk)
+	return m.isAppStartHiddenIn(m.activeReadView(), mk)
+}
+
+func (m *MockManager) isAppStartHiddenIn(v *exactView, mk *models.Mock) bool {
+	if m == nil || v == nil || mk == nil || !v.atAppStart || v.startSchedule.Len() == 0 {
+		return false
+	}
+	check := mk
+	if check.Spec.ReqTimestampMock.IsZero() && check.Spec.ResTimestampMock.IsZero() && check.Name != "" {
+		if resolved := m.resolveMockForAppStartCheck(v, check); resolved != nil {
+			check = resolved
+		}
+	}
+	return !v.isReusableWorkerMock(check) && v.isLaterPauseAtAppStart(check)
 }
 
 // RangeRecordedSetRequestsOnly implements integrations.RecordedSetRequestsOnlyRanger.
@@ -408,11 +420,10 @@ func (h *heldScope) RangeRecordedSetForAppStart(self integrations.MockMemDb, kin
 }
 
 func (h *heldScope) IsAppStartHidden(mk *models.Mock) bool {
-	if h == nil || mk == nil {
+	if h == nil || h.MockManager == nil || mk == nil {
 		return false
 	}
-	v := h.readView()
-	return v != nil && !v.isReusableWorkerMock(mk) && v.isLaterPauseAtAppStart(mk)
+	return h.isAppStartHiddenIn(h.readView(), mk)
 }
 
 func (h *heldScope) RangeRecordedSetRequestsOnly(self integrations.MockMemDb, kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
@@ -584,6 +595,24 @@ func (s *scopedMockDb) RootMockMemDb() integrations.MockMemDb {
 // RangeRecordedSet forwards the wrapped store's: a recording of the set is
 // what decides another's place in it, and the view's reads, not this, say
 // what answers the worker's calls.
+func (s *roundScope) RangeRecordedSetForAppStart(self integrations.MockMemDb, kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	if self != nil && self != integrations.MockMemDb(s) {
+		return integrations.RangeRecordedSet(self, kind, visit)
+	}
+	if s == nil || s.MockManager == nil {
+		return false, nil
+	}
+	var skipped atomic.Bool
+	return s.rangeRecordedSetTracked(s.activeReadView(), kind, visit, false, &skipped)
+}
+
+func (s *roundScope) IsAppStartHidden(mk *models.Mock) bool {
+	if s == nil || s.MockManager == nil || mk == nil {
+		return false
+	}
+	return s.isAppStartHiddenIn(s.activeReadView(), mk)
+}
+
 func (s *scopedMockDb) RangeRecordedSet(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
 	return integrations.RangeRecordedSet(s.MockMemDb, kind, visit)
 }
@@ -659,9 +688,11 @@ var (
 	_ integrations.RecordedSetRanger            = (*scopedMockDb)(nil)
 	_ integrations.RecordedSetAppStartRanger    = (*MockManager)(nil)
 	_ integrations.RecordedSetAppStartRanger    = (*heldScope)(nil)
+	_ integrations.RecordedSetAppStartRanger    = (*roundScope)(nil)
 	_ integrations.RecordedSetAppStartRanger    = (*scopedMockDb)(nil)
 	_ integrations.AppStartHiddenChecker        = (*MockManager)(nil)
 	_ integrations.AppStartHiddenChecker        = (*heldScope)(nil)
+	_ integrations.AppStartHiddenChecker        = (*roundScope)(nil)
 	_ integrations.AppStartHiddenChecker        = (*scopedMockDb)(nil)
 	_ integrations.AllRecordedSetRanger         = (*MockManager)(nil)
 	_ integrations.AllRecordedSetRanger         = (*heldScope)(nil)

@@ -693,12 +693,15 @@ func TestAppStartS12WritePolicyOpenAtStopLaxAndBoundary(t *testing.T) {
 		p0SQSDel := startAgainHTTPMock("p0-sqs-del", http.MethodPost, "/123/orders", `{"QueueUrl":"https://sqs.us-east-1.amazonaws.com/123/orders","ReceiptHandle":"r1"}`, `{}`, 145*time.Millisecond, map[string]string{
 			"X-Amz-Target": "AmazonSQS.DeleteMessage",
 		})
+		p0SQSPurge := startAgainHTTPMock("p0-sqs-purge", http.MethodPost, "/123/orders", `{"QueueUrl":"https://sqs.us-east-1.amazonaws.com/123/orders"}`, `{}`, 148*time.Millisecond, map[string]string{
+			"X-Amz-Target": "AmazonSQS.PurgeQueue",
+		})
 		p0GRPCWrite := startAgainMock("p0-grpc-write", models.GRPC_EXPORT, 150*time.Millisecond, models.LifetimePerTest, nil)
 		p0GRPCWrite.Spec.GRPCReq = &models.GrpcReq{
 			Headers: models.GrpcHeaders{PseudoHeaders: map[string]string{":path": "/svc.Orders/CreateOrder"}},
 		}
 
-		all := []*models.Mock{p0MySQLRead, p0HTTPLogin, p0HTTPPut, p0H2Put, p0SQSSend, p0SQSDel, p0GRPCWrite}
+		all := []*models.Mock{p0MySQLRead, p0HTTPLogin, p0HTTPPut, p0H2Put, p0SQSSend, p0SQSDel, p0SQSPurge, p0GRPCWrite}
 		names := mockNamesOf(all)
 
 		mm := NewMockManager(nil, nil, zap.NewNop())
@@ -723,8 +726,9 @@ func TestAppStartS12WritePolicyOpenAtStopLaxAndBoundary(t *testing.T) {
 		if !mm.DeleteFilteredMock(*p0MySQLRead) {
 			t.Fatal("S12-armed Pause 0 MySQL READ must repeat on call 2")
 		}
-		// HTTP/1.1 POST /login (Unknown), HTTP/1.1 PUT, HTTP/2 PUT, and SQS SendMessage receipt repeat on call 2.
-		for _, mk := range []*models.Mock{p0HTTPLogin, p0HTTPPut, p0H2Put, p0SQSSend} {
+		// HTTP/1.1 POST /login (Unknown), HTTP/1.1 PUT, HTTP/2 PUT, SQS SendMessage,
+		// and data-free SQS DeleteMessage ack repeat on call 2.
+		for _, mk := range []*models.Mock{p0HTTPLogin, p0HTTPPut, p0H2Put, p0SQSSend, p0SQSDel} {
 			if !mm.DeleteFilteredMock(*mk) {
 				t.Fatalf("Pause 0 %s call 1 failed", mk.Name)
 			}
@@ -735,8 +739,8 @@ func TestAppStartS12WritePolicyOpenAtStopLaxAndBoundary(t *testing.T) {
 				t.Fatalf("Pause 0 %s must repeat on call 2", mk.Name)
 			}
 		}
-		// Non-send SQS write (DeleteMessage) & gRPC write refuse on call 2.
-		for _, mk := range []*models.Mock{p0SQSDel, p0GRPCWrite} {
+		// Queue-mutating SQS write (PurgeQueue) & gRPC write refuse on call 2.
+		for _, mk := range []*models.Mock{p0SQSPurge, p0GRPCWrite} {
 			if !mm.DeleteFilteredMock(*mk) {
 				t.Fatalf("Pause 0 %s call 1 failed", mk.Name)
 			}

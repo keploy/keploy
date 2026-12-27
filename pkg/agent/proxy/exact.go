@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/url"
 	"slices"
 	"sort"
 	"strconv"
@@ -2135,40 +2136,101 @@ func (m *MockManager) consumeOutsideOpt(mk *models.Mock, inTest bool, door outsi
 var startKeepBeforeBumpHook atomic.Pointer[func(string)]
 
 func (m *MockManager) consumeOutsideOptAtStart(mk *models.Mock, inTest bool, door outsideRestoreDoor, atAppStart bool) (exactVerdict, bool) {
-	verdict, firstWindow, _ := m.consumeOutsideOptAtStartSeq(mk, inTest, door, atAppStart, false, false, 0)
+	verdict, firstWindow, _, _ := m.consumeOutsideOptAtStartSeq(mk, inTest, door, atAppStart, false, false, 0)
 	return verdict, firstWindow
 }
 
-// isSQSAppStartRefusedWrite reports whether mk is a non-send AWS SQS write
-// over HTTP/HTTP2. SendMessage and SendMessageBatch return receipts without
-// application data and stay answered at start per policy; other SQS writes
-// (e.g. DeleteMessage, PurgeQueue, SetQueueAttributes) refuse extra repeats.
-func isSQSAppStartRefusedWrite(mk *models.Mock) bool {
+// sqsAppStartOp extracts the AWS SQS action name from an HTTP/HTTP2/SQS mock
+// (supporting JSON X-Amz-Target, Query/XML Action= in body or URL, and
+// MockCallKey fallback when HTTP request fields are absent). Returns "" for
+// non-SQS mocks with zero heap allocations on the common non-SQS path.
+func sqsAppStartOp(mk *models.Mock) string {
 	if mk == nil {
-		return false
+		return ""
 	}
-	if key := models.MockCallKey(mk); strings.HasPrefix(key, "sqs|") {
-		if strings.HasPrefix(key, "sqs|sendmessage|") || strings.HasPrefix(key, "sqs|sendmessagebatch|") {
-			return false
-		}
-		return true
+	switch mk.Kind {
+	case models.HTTP, models.HTTP2, models.Kind("SQS"):
+	default:
+		return ""
 	}
 	var headers map[string]string
+	var rawURL, body string
+	hasHTTP := false
 	if mk.Spec.HTTPReq != nil {
+		hasHTTP = true
 		headers = mk.Spec.HTTPReq.Header
+		rawURL = mk.Spec.HTTPReq.URL
+		body = mk.Spec.HTTPReq.Body
 	} else if mk.Spec.HTTP2Req != nil {
+		hasHTTP = true
 		headers = mk.Spec.HTTP2Req.Headers
+		rawURL = mk.Spec.HTTP2Req.URL
+		body = mk.Spec.HTTP2Req.Body
 	}
 	for k, v := range headers {
 		if strings.EqualFold(strings.TrimSpace(k), "x-amz-target") {
 			val := strings.TrimSpace(v)
 			if strings.HasPrefix(val, "AmazonSQS.") {
-				op := strings.TrimPrefix(val, "AmazonSQS.")
-				return op != "SendMessage" && op != "SendMessageBatch"
+				return strings.TrimPrefix(val, "AmazonSQS.")
 			}
 		}
 	}
+	if strings.Contains(body, "Action=") {
+		if vals, err := url.ParseQuery(body); err == nil {
+			if a := strings.TrimSpace(vals.Get("Action")); a != "" {
+				return a
+			}
+		}
+	}
+	if idx := strings.IndexByte(rawURL, '?'); idx >= 0 && strings.Contains(rawURL[idx+1:], "Action=") {
+		if vals, err := url.ParseQuery(rawURL[idx+1:]); err == nil {
+			if a := strings.TrimSpace(vals.Get("Action")); a != "" {
+				return a
+			}
+		}
+	}
+	if !hasHTTP {
+		if key := models.MockCallKey(mk); strings.HasPrefix(key, "sqs|") {
+			rest := strings.TrimPrefix(key, "sqs|")
+			if sep := strings.IndexByte(rest, '|'); sep > 0 {
+				return rest[:sep]
+			}
+		}
+	}
+	return ""
+}
+
+// isAppStartNoDataAck reports whether mk's recorded answer carries no
+// application data (such as AWS SQS DeleteMessage, DeleteMessageBatch,
+// ChangeMessageVisibility, ChangeMessageVisibilityBatch, SendMessage, and
+// SendMessageBatch). Data-free answers are never hidden at app start and never
+// refused on extra repeats at app start.
+func isAppStartNoDataAck(mk *models.Mock) bool {
+	if mk == nil || models.IsMessageDelivery(mk) {
+		return false
+	}
+	if op := sqsAppStartOp(mk); op != "" {
+		switch strings.ToLower(op) {
+		case "deletemessage", "deletemessagebatch",
+			"changemessagevisibility", "changemessagevisibilitybatch",
+			"sendmessage", "sendmessagebatch":
+			return true
+		}
+	}
 	return false
+}
+
+// isSQSAppStartRefusedWrite reports whether mk is a state-mutating AWS SQS
+// write whose answer is not a data-free ack/receipt (e.g. PurgeQueue,
+// SetQueueAttributes, DeleteQueue). Data-free SQS acks/receipts (SendMessage,
+// SendMessageBatch, DeleteMessage, DeleteMessageBatch,
+// ChangeMessageVisibility, ChangeMessageVisibilityBatch) stay answered at
+// start.
+func isSQSAppStartRefusedWrite(mk *models.Mock) bool {
+	if sqsAppStartOp(mk) == "" {
+		return false
+	}
+	return !isAppStartNoDataAck(mk)
 }
 
 // isAppStartRefusedWrite reports whether mk is a known write on one of the
@@ -2188,22 +2250,22 @@ func isAppStartRefusedWrite(st *outsideState, mk *models.Mock) bool {
 	switch mk.Kind {
 	case models.MySQL, models.Mongo, models.Postgres, models.PostgresV2, models.PostgresV3, models.GRPC_EXPORT, models.Kind("ZooKeeper"):
 		return true
-	case models.HTTP, models.HTTP2:
+	case models.HTTP, models.HTTP2, models.Kind("SQS"):
 		return isSQSAppStartRefusedWrite(mk)
 	default:
 		return false
 	}
 }
 
-func (m *MockManager) consumeOutsideOptAtStartSeq(mk *models.Mock, inTest bool, door outsideRestoreDoor, atAppStart, repeatAtStart, hasCallerSeq bool, callerSeq uint64) (exactVerdict, bool, *outsideState) {
+func (m *MockManager) consumeOutsideOptAtStartSeq(mk *models.Mock, inTest bool, door outsideRestoreDoor, atAppStart, repeatAtStart, hasCallerSeq bool, callerSeq uint64) (exactVerdict, bool, *outsideState, bool) {
 	st := m.outsideNow()
 	if st == nil {
-		return exactRefused, false, nil
+		return exactRefused, false, nil, false
 	}
 	staged := m.resolveOutsideStaged(st, mk)
 	if staged == nil || staged.Kind != mk.Kind || !staged.Spec.ReqTimestampMock.Equal(mk.Spec.ReqTimestampMock) ||
 		!staged.Spec.ResTimestampMock.Equal(mk.Spec.ResTimestampMock) {
-		return exactRefused, false, nil
+		return exactRefused, false, nil, false
 	}
 	// Evaluate the exact same spent predicate used by reads (outsideSpent)
 	// under spendMu and commit spend sets ONLY once the verdict is served, so
@@ -2216,15 +2278,17 @@ func (m *MockManager) consumeOutsideOptAtStartSeq(mk *models.Mock, inTest bool, 
 	st.spendMu.Lock()
 	if outsideSpent(st, series, trails, mk.Name, inTest, inTest) {
 		st.spendMu.Unlock()
-		return exactRefused, false, nil
+		return exactRefused, false, nil, false
 	}
 	var keptSt *outsideState
+	alreadyKept := false
 	if !inTest && repeatAtStart && !once && !deliv && !isBootSingleConsume(staged) && !isAppStartRefusedWrite(st, staged) {
 		if keptSeq, wasKept := st.keptAtSeq[mk.Name]; wasKept {
 			if keptSeq == 0 || (hasCallerSeq && callerSeq < keptSeq) {
 				st.spendMu.Unlock()
-				return exactRefused, false, nil
+				return exactRefused, false, nil, false
 			}
+			alreadyKept = true
 		} else {
 			if st.keptAtSeq == nil {
 				st.keptAtSeq = make(map[string]uint64, 8)
@@ -2285,7 +2349,7 @@ func (m *MockManager) consumeOutsideOptAtStartSeq(mk *models.Mock, inTest bool, 
 		}
 	}
 	st.spendMu.Unlock()
-	return exactServed, firstWindow, keptSt
+	return exactServed, firstWindow, keptSt, alreadyKept
 }
 
 // isStartupBandMock reports whether mk belongs to the set's reusable startup
@@ -5538,14 +5602,78 @@ func (m *MockManager) InPool(mk *models.Mock) (pool, known bool) {
 	return m.inPoolIn(m.activeReadView(), mk)
 }
 
+// resolveMockForAppStartCheck resolves a name-only probe (zero timestamps,
+// e.g. &models.Mock{Name: name}) to its real staged recording across live
+// views, outsideState, resident trees, and off-heap disk windows so app-start
+// visibility checks (InPool, IsAppStartHidden) never treat a later-pause
+// per-test recording as untimed.
+func (m *MockManager) resolveMockForAppStartCheck(v *exactView, mk *models.Mock) *models.Mock {
+	if m == nil || mk == nil || mk.Name == "" {
+		return nil
+	}
+	name := mk.Name
+	kind := mk.Kind
+	if v != nil && v.index != nil {
+		if pos, ok := v.index[name]; ok && pos >= 0 && pos < len(v.owned) {
+			if cand := v.owned[pos]; cand != nil && (kind == "" || cand.Kind == kind) {
+				return cand
+			}
+		}
+	}
+	if st := m.outsideNow(); st != nil && st.epoch == m.stagingEpoch.Load() {
+		if cand := st.lookupStaged(name); cand != nil && (kind == "" || cand.Kind == kind) {
+			return cand
+		}
+	}
+	for _, tr := range []*TreeDb{m.startupTree(), m.filteredTree(), m.unfilteredTree()} {
+		if tr == nil {
+			continue
+		}
+		if cand, indexed := tr.findByNameAndKind(name, kind); indexed {
+			if cand != nil {
+				return cand
+			}
+			continue
+		}
+		for _, cand := range m.treeValues(tr, kind) {
+			if cand != nil && cand.Name == name && (kind == "" || cand.Kind == kind) {
+				return cand
+			}
+		}
+	}
+	if pw := m.activeExactPoolWindow(); pw != nil && pw.store != nil {
+		if meta, ok, err := pw.store.LookupEntryMetaByName(name); err == nil && ok && (kind == "" || meta.Kind == kind) {
+			if decoded, derr := pw.store.DecodeOffHeapMeta(meta); derr == nil && decoded != nil {
+				return decoded
+			}
+		}
+	}
+	if w := m.activeUnfilteredWindow(); w != nil && w.store != nil {
+		if meta, ok, err := w.store.LookupEntryMetaByName(name); err == nil && ok && (kind == "" || meta.Kind == kind) {
+			if decoded, derr := w.store.DecodeOffHeapMeta(meta); derr == nil && decoded != nil {
+				return decoded
+			}
+		}
+	}
+	return nil
+}
+
 func (m *MockManager) inPoolIn(v *exactView, mk *models.Mock) (pool, known bool) {
 	set := m.exact.poolNames.Load()
 	if set == nil || mk == nil {
 		return false, false
 	}
 	_, pool = (*set)[mk.Name]
-	if pool && v != nil && !v.isReusableWorkerMock(mk) && v.isLaterPauseAtAppStart(mk) {
-		return false, true
+	if pool && v != nil && v.atAppStart && v.startSchedule.Len() > 0 {
+		check := mk
+		if check.Spec.ReqTimestampMock.IsZero() && check.Spec.ResTimestampMock.IsZero() && check.Name != "" {
+			if resolved := m.resolveMockForAppStartCheck(v, check); resolved != nil {
+				check = resolved
+			}
+		}
+		if !v.isReusableWorkerMock(check) && v.isLaterPauseAtAppStart(check) {
+			return false, true
+		}
 	}
 	return pool, true
 }
@@ -8502,6 +8630,9 @@ func isLaterPauseAtCutoffFast(mk *models.Mock, firstWindowStart time.Time, hasSe
 	if mk.TestModeInfo.Lifetime != models.LifetimePerTest || mk.IsProtocolPhase() {
 		return false
 	}
+	if isAppStartNoDataAck(mk) {
+		return false
+	}
 	if f := mk.Spec.Fault; f != nil && f.OpenAtStop {
 		return false
 	}
@@ -9522,12 +9653,14 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 			hasCallerSeq = true
 			callerSeq = m.exact.lastBareReadSeq.Load()
 		}
-		verdict, firstWindow, keptSt := m.consumeOutsideOptAtStartSeq(mk, false, outsideDoor, readV.atAppStart, repeatAtStart, hasCallerSeq, callerSeq)
+		verdict, firstWindow, keptSt, alreadyKept := m.consumeOutsideOptAtStartSeq(mk, false, outsideDoor, readV.atAppStart, repeatAtStart, hasCallerSeq, callerSeq)
 		v.mu.Unlock()
 		if verdict != exactServed {
 			return verdict, nil, nil
 		}
-		m.takeLocked(integrations.Take{Mock: m.stagedRecording(mk), How: integrations.TakeSpent, Gen: v.round, Test: v.test})
+		if !alreadyKept {
+			m.takeLocked(integrations.Take{Mock: m.stagedRecording(mk), How: integrations.TakeSpent, Gen: v.round, Test: v.test})
+		}
 		return verdict, nil, func() {
 			if keptSt != nil {
 				if hook := startKeepBeforeBumpHook.Load(); hook != nil {

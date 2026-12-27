@@ -2554,7 +2554,8 @@ func loadMySQLSetExactLookup(mockDb integrations.MockMemDb) mysqlSetExactLookup 
 	}
 	loadErr := false
 	visitedRange := false
-	whole, rangeErr := integrations.RangeRecordedSet(mockDb, models.MySQL, func(_ string, load func() (*models.Mock, error)) bool {
+	var seenRangeNames map[string]struct{}
+	whole, rangeErr := integrations.RangeRecordedSetRequestsOnly(mockDb, models.MySQL, func(name string, load func() (*models.Mock, error)) bool {
 		visitedRange = true
 		m, err := load()
 		if err != nil {
@@ -2562,12 +2563,23 @@ func loadMySQLSetExactLookup(mockDb integrations.MockMemDb) mysqlSetExactLookup 
 			return true
 		}
 		if m != nil {
+			if name != "" {
+				if seenRangeNames == nil {
+					seenRangeNames = make(map[string]struct{}, 16)
+				}
+				seenRangeNames[name] = struct{}{}
+			}
 			addMock(m)
 		}
 		return true
 	})
 	if !visitedRange || (rangeErr == nil && !whole) {
-		_, allErr := integrations.RangeAllRecordedSet(mockDb, func(_ string, load func() (*models.Mock, error)) bool {
+		_, allErr := integrations.RangeAllRecordedSetRequestsOnly(mockDb, func(name string, load func() (*models.Mock, error)) bool {
+			if name != "" && seenRangeNames != nil {
+				if _, already := seenRangeNames[name]; already {
+					return true
+				}
+			}
 			m, err := load()
 			if err != nil {
 				loadErr = true
@@ -2985,18 +2997,32 @@ func collectMySQLSetWriteCols(mockDb integrations.MockMemDb, extraMocks []*model
 	loadErr := false
 	var rangeErr error
 	if mockDb != nil {
-		whole, rErr := integrations.RangeRecordedSet(mockDb, models.MySQL, func(_ string, load func() (*models.Mock, error)) bool {
+		var seenRangeNames map[string]struct{}
+		whole, rErr := integrations.RangeRecordedSetRequestsOnly(mockDb, models.MySQL, func(name string, load func() (*models.Mock, error)) bool {
 			m, err := load()
 			if err != nil {
 				loadErr = true
 				return true
 			}
-			addMock(m)
+			if m != nil {
+				if name != "" {
+					if seenRangeNames == nil {
+						seenRangeNames = make(map[string]struct{}, 16)
+					}
+					seenRangeNames[name] = struct{}{}
+				}
+				addMock(m)
+			}
 			return true
 		})
 		rangeErr = rErr
 		if rangeErr == nil && !whole {
-			_, allErr := integrations.RangeAllRecordedSet(mockDb, func(_ string, load func() (*models.Mock, error)) bool {
+			_, allErr := integrations.RangeAllRecordedSetRequestsOnly(mockDb, func(name string, load func() (*models.Mock, error)) bool {
+				if name != "" && seenRangeNames != nil {
+					if _, already := seenRangeNames[name]; already {
+						return true
+					}
+				}
 				m, err := load()
 				if err != nil {
 					loadErr = true
