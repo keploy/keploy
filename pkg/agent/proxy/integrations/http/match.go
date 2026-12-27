@@ -1295,10 +1295,16 @@ func (h *HTTP) noteOutsideTestServe(ctx context.Context, input *req, mockDb inte
 			}
 		}
 	}
-	if !nonConsuming && served != nil && isNarrowOutsideHTTPWrite(input) {
+	if !nonConsuming && served != nil {
 		if st := servedInReplayFor(mockDb); st != nil {
-			st.recordServedWithDateSig(served.Name, "")
-			st.recordWordClaim(ctx, mockDb, input, served)
+			if isNarrowOutsideHTTPWrite(input) {
+				st.recordServedWithDateSig(served.Name, "")
+				st.recordWordClaim(ctx, mockDb, input, served)
+			}
+			if outsideRawRequestExact(input, served) ||
+				(mockMatchesExactPathAndQuery(input, served) && bytes.Equal(bytes.TrimSpace(input.body), bytes.TrimSpace(recordedBody(served.Spec.HTTPReq)))) {
+				st.recordServedOwnExact(served.Name)
+			}
 		}
 	}
 	if h.Logger == nil || served == nil {
@@ -4685,6 +4691,9 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 		if isReadOnlyExact {
 			if st := servedInReplayFor(mockDb); st != nil {
 				st.recordServedWithDateSig(bestMatch.Name, liveReadDateSignature(input))
+				if !idVaried && mockMatchesExactPathAndQuery(input, bestMatch) {
+					st.recordServedOwnExact(bestMatch.Name)
+				}
 			}
 		}
 		if headerTolerated {
@@ -7554,6 +7563,10 @@ func (h *HTTP) queryParamsMatchWithNoiseOpts(ctx context.Context, mockParams map
 				}
 				continue
 			}
+			if autoDynamic && allowOutsideDatedQuery && isOutsideWriteEntityQueryKey("query."+key) &&
+				len(rv[i]) > 0 && len(av[i]) > 0 && isAllASCIIDigits(rv[i]) && isAllASCIIDigits(av[i]) {
+				continue
+			}
 			if strong, _ := isAPIKeyQueryParamName("query." + key); autoDynamic && (strong || strings.EqualFold(key, "key")) {
 				if isKnownAPIKeyQueryParamValues("query."+key, rv[i], av[i]) && (allowSoleAPIKey == nil || allowSoleAPIKey()) {
 					continue
@@ -10310,6 +10323,7 @@ func (h *HTTP) tryFastExactOutsideBucket(
 		if !nonConsuming {
 			if isReadOnly && servedTracker != nil && picked.Name != "" {
 				servedTracker.recordServedWithDateSig(picked.Name, liveReadDateSignature(input))
+				servedTracker.recordServedOwnExact(picked.Name)
 			}
 			if mc := cursorForMock(picked); mc != nil {
 				key := servedKey(picked)

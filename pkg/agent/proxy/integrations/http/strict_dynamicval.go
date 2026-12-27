@@ -161,6 +161,7 @@ type servedInReplayTracker struct {
 	lastEpoch         uint64
 	served            map[string]struct{}
 	servedByLookalike map[string]struct{}
+	servedOwnExact    map[string]struct{}
 	servedDateSig     map[string]string
 	takenByOtherWords map[string]*models.Mock
 	reclaimedOnce     map[string]bool
@@ -194,6 +195,7 @@ func servedInReplayFor(mockDb integrations.MockMemDb) *servedInReplayTracker {
 		tr.lastEpoch = epoch
 		tr.served = nil
 		tr.servedByLookalike = nil
+		tr.servedOwnExact = nil
 		tr.servedDateSig = nil
 		tr.takenByOtherWords = nil
 		tr.reclaimedOnce = nil
@@ -209,6 +211,7 @@ func servedInReplayFor(mockDb integrations.MockMemDb) *servedInReplayTracker {
 			tr.lastEpoch = 0
 			tr.served = nil
 			tr.servedByLookalike = nil
+			tr.servedOwnExact = nil
 			tr.servedDateSig = nil
 			tr.takenByOtherWords = nil
 			tr.reclaimedOnce = nil
@@ -275,6 +278,28 @@ func (tr *servedInReplayTracker) wasServedInReplay(name string) bool {
 	}
 	tr.mu.RLock()
 	_, ok := tr.served[name]
+	tr.mu.RUnlock()
+	return ok
+}
+
+func (tr *servedInReplayTracker) recordServedOwnExact(name string) {
+	if tr == nil || name == "" {
+		return
+	}
+	tr.mu.Lock()
+	if tr.servedOwnExact == nil {
+		tr.servedOwnExact = make(map[string]struct{}, 16)
+	}
+	tr.servedOwnExact[name] = struct{}{}
+	tr.mu.Unlock()
+}
+
+func (tr *servedInReplayTracker) wasServedOwnExact(name string) bool {
+	if tr == nil || name == "" {
+		return false
+	}
+	tr.mu.RLock()
+	_, ok := tr.servedOwnExact[name]
 	tr.mu.RUnlock()
 	return ok
 }
@@ -3928,6 +3953,9 @@ func (h *HTTP) strictDynamicValServeModeCore(
 	if servedTracker != nil {
 		if isExactMarkedNoiseFit {
 			servedTracker.recordServedWithDateSig(picked.Name, liveDateSig)
+			if mockMatchesExactPathAndQuery(input, picked) {
+				servedTracker.recordServedOwnExact(picked.Name)
+			}
 		} else {
 			servedTracker.recordServedByLookalikeWithDateSig(picked.Name, liveDateSig)
 		}

@@ -1215,7 +1215,7 @@ func (h *HTTP) tryStrictOwnedFast(
 			len(ownIx.vars) == 0 &&
 			len(ownIx.byURL[sieve.method]) == 0 &&
 			!isDryMatch(ctx) &&
-			!(!n.noiseStrict && requestHasClockDateOrTime(input)) {
+			(n.noiseStrict || !requestHasClockDateOrTime(input)) {
 			nextCtx, served, retry, handled, pErr := h.tryPickOwnedExactUnbeatable(
 				ctx, input, db, sr, ownIx, curView, curOwned, at, stable, own, n, statefulMocks, mayAdmit, hasTurn, setTurn,
 			)
