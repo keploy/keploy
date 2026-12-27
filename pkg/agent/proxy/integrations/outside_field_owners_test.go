@@ -457,19 +457,21 @@ func TestFilterOutsideFieldOwners_EndToEndWithDecideOutsideChangedCall(t *testin
 		used := make(map[string]bool)
 
 		// Exhaust A completely while B still has unused b2, then send a 3rd A:
-		// must REFUSE instead of serving B's unused b2!
+		// B's unused b2 MUST NOT be served (between tests: FallbackReleased
+		// with Mock==nil; in open test: Refuse).
 		steps := []struct {
-			tenant   string
-			jobs     string
-			wantMock string
-			wantRef  bool
+			tenant        string
+			jobs          string
+			wantMock      string
+			wantNotServed bool
+			wantRefuse    bool
 		}{
 			{tenant: uuidB, jobs: "1", wantMock: "uuid-b1"},
 			{tenant: uuidA, jobs: "3", wantMock: "uuid-a1"},
 			{tenant: uuidA, jobs: "4", wantMock: "uuid-a2"},
-			{tenant: uuidA, jobs: "5", wantRef: true}, // A exhausted while b2 is still unused -> MUST REFUSE!
+			{tenant: uuidA, jobs: "5", wantNotServed: true}, // A exhausted while b2 unused -> NEVER serve b2!
 			{tenant: uuidB, jobs: "2", wantMock: "uuid-b2"},
-			{tenant: uuidB, jobs: "6", wantRef: true},
+			{tenant: uuidB, jobs: "6", wantRefuse: true},
 		}
 		for stepIdx, st := range steps {
 			live := map[string]string{
@@ -488,7 +490,7 @@ func TestFilterOutsideFieldOwners_EndToEndWithDecideOutsideChangedCall(t *testin
 			for i, c := range cohort {
 				fitByName[c.mk.Name] = !decided || fits[i]
 			}
-			dec := DecideOutsideChangedCall(db, OutsideChangedCallRequest[stagedRec]{
+			req := OutsideChangedCallRequest[stagedRec]{
 				ShapeKey: "twoid:uuid",
 				Diffs: []OutsideWriteDiff{{
 					Verdict: dynamicval.VerdictAppMinted,
@@ -497,10 +499,26 @@ func TestFilterOutsideFieldOwners_EndToEndWithDecideOutsideChangedCall(t *testin
 				MockOf: func(c stagedRec) *models.Mock { return c.mk },
 				Fits:   func(c stagedRec) bool { return fitByName[c.mk.Name] },
 				IsUsed: func(c stagedRec) bool { return used[c.mk.Name] },
-			}, cohort)
-			if st.wantRef {
+			}
+			dec := DecideOutsideChangedCall(db, req, cohort)
+			if st.wantNotServed {
+				if !decided || fitByName["uuid-b1"] || fitByName["uuid-b2"] {
+					t.Fatalf("step %d: tenant B must be excluded by strong UUID filter (decided=%v fitByName=%v)", stepIdx, decided, fitByName)
+				}
+				if dec.Action == OutsidePauseServe || dec.Mock != nil {
+					t.Fatalf("step %d: must NOT serve tenant B's unused recording, got %+v", stepIdx, dec)
+				}
+				// In an open test, DecideInOpenTestOutsideChangedCall refuses outright.
+				openDB := newStubOutsideWriteDB(sched, 1, false, true)
+				openDec := DecideInOpenTestOutsideChangedCall(openDB, req, cohort)
+				if openDec.Action != OutsidePauseRefuse || openDec.Mock != nil {
+					t.Fatalf("step %d (open test): want Refuse, got %+v", stepIdx, openDec)
+				}
+				continue
+			}
+			if st.wantRefuse {
 				if dec.Action != OutsidePauseRefuse {
-					t.Fatalf("step %d: want Refuse (must not serve other tenant), got %+v", stepIdx, dec)
+					t.Fatalf("step %d: want Refuse after all used, got %+v", stepIdx, dec)
 				}
 				continue
 			}
@@ -592,7 +610,7 @@ func TestFilterOutsideFieldOwners_EndToEndWithDecideOutsideChangedCall(t *testin
 	// (used), n=6..10 in pause 1 (unused); replay sends n=5 in pause 1 ->
 	// answered with pause 1's earliest unused recording (n=6), never refused.
 	t.Run("one_worker_pause1_used_counter_repeated_in_pause2_answers", func(t *testing.T) {
-		db := newStubOutsideWriteDB(sched, 1, true, true) // present pause = 1 (after t1)
+		db := newStubOutsideWriteDB(sched, 2, true, true) // reached=2 -> pause 1 (after t1 ended)
 		cohort := make([]stagedRec, 0, 10)
 		used := make(map[string]bool)
 		for i := 1; i <= 5; i++ {

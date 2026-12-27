@@ -109,6 +109,13 @@ func FilterOutsideFieldOwners[T any](
 				servableIdxs = append(servableIdxs, i)
 			}
 		}
+		if len(servableIdxs) == n && !strongNarrowed {
+			weakFits, weakKept, weakDecided := evalOutsideOwnerTierAll(candidates, valueAt, weak)
+			if weakDecided && weakKept > 0 {
+				return weakFits, true
+			}
+			return fits, false
+		}
 		if len(servableIdxs) >= 2 {
 			weakFits, weakKept, weakDecided := evalOutsideOwnerTierSubset(candidates, servableIdxs, valueAt, weak)
 			// Only apply weak narrowing when at least one servable candidate
