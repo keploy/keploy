@@ -89,6 +89,10 @@ func idKey(method, path string) string {
 			b.WriteString(norm)
 			continue
 		}
+		if norm := normalizeEmbeddedAppMintedIDSegment(seg); norm != "" {
+			b.WriteString(norm)
+			continue
+		}
 		if c := urlSegmentTypeClass(seg); c != "" {
 			b.WriteByte(0)
 			b.WriteString(c)

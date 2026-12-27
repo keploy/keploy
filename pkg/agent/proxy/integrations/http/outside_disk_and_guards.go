@@ -1168,9 +1168,86 @@ func soleOutsideCandidateForSingleValue(mockDb integrations.MockMemDb, m *models
 // pathHasAppMintedIDSegment reports whether any segment of path is a
 // structured app-minted identifier (UUID, ObjectId, or ULID). Plain numeric
 // entity IDs (e.g. /own/2000000) return false.
+func segmentHasEmbeddedAppMintedID(seg string) bool {
+	if isAppMintedIDToken(seg) {
+		return true
+	}
+	n := len(seg)
+	if n < 24 {
+		return false
+	}
+	isSep := func(b byte) bool {
+		return !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9'))
+	}
+	for i := 0; i < n; i++ {
+		if i > 0 && !isSep(seg[i-1]) {
+			continue
+		}
+		if i+36 <= n && (i+36 == n || isSep(seg[i+36])) && dynamicval.IsUUID(seg[i:i+36]) {
+			return true
+		}
+		for _, l := range []int{32, 26, 24} {
+			if i+l <= n && (i+l == n || isSep(seg[i+l])) && isAppMintedIDToken(seg[i:i+l]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// normalizeEmbeddedAppMintedIDSegment replaces any embedded UUID, ObjectId,
+// ULID, or 32-hex ID inside a compound path segment (e.g. "idx_<uuid>") with
+// "\x00id" while keeping the surrounding prefix/suffix intact. Returns "" when
+// seg carries no embedded app-made ID (standalone ID segments are handled by
+// urlSegmentTypeClass).
+func normalizeEmbeddedAppMintedIDSegment(seg string) string {
+	n := len(seg)
+	if n <= 36 && isAppMintedIDToken(seg) {
+		return ""
+	}
+	if n < 25 {
+		return ""
+	}
+	isSep := func(b byte) bool {
+		return !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9'))
+	}
+	var b strings.Builder
+	last := 0
+	for i := 0; i < n; {
+		if i > 0 && !isSep(seg[i-1]) {
+			i++
+			continue
+		}
+		matchedLen := 0
+		if i+36 <= n && (i+36 == n || isSep(seg[i+36])) && dynamicval.IsUUID(seg[i:i+36]) {
+			matchedLen = 36
+		} else {
+			for _, l := range []int{32, 26, 24} {
+				if i+l <= n && (i+l == n || isSep(seg[i+l])) && isAppMintedIDToken(seg[i:i+l]) {
+					matchedLen = l
+					break
+				}
+			}
+		}
+		if matchedLen > 0 {
+			b.WriteString(seg[last:i])
+			b.WriteString("\x00id")
+			i += matchedLen
+			last = i
+			continue
+		}
+		i++
+	}
+	if last == 0 {
+		return ""
+	}
+	b.WriteString(seg[last:])
+	return b.String()
+}
+
 func pathHasAppMintedIDSegment(p string) bool {
 	for _, seg := range pathSegments(p) {
-		if isAppMintedIDToken(seg) {
+		if segmentHasEmbeddedAppMintedID(seg) {
 			return true
 		}
 	}

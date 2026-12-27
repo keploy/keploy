@@ -656,3 +656,100 @@ func TestHTTPGiantOutsidePool_MaskedBodyCursorAdvancesPendingToReady(t *testing.
 		})
 	}
 }
+
+// TestHTTP_DiskStoreChangingPathName_EmbeddedUUIDAndDate verifies that when
+// the path segment name itself carries an embedded UUID (/idx_<uuid>/_doc) or
+// embedded calendar date (/audit_<YYYY-MM-DD>/_doc) in an off-heap disk-backed
+// ExactPoolWindow, exact-key lookup falls back cleanly to the coarse window
+// key without refusing in either default or explicit proven modes, while a
+// mismatched prefix (/other_<uuid>/_doc) still refuses.
+func TestHTTP_DiskStoreChangingPathName_EmbeddedUUIDAndDate(t *testing.T) {
+	base := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	getHdrs := http.Header{"Host": {"api.internal"}, "Accept": {"application/json"}}
+	putHdrs := http.Header{"Host": {"api.internal"}, "Accept": {"application/json"}, "Content-Type": {"application/json"}}
+
+	const (
+		uRec1   = "3f7c8a14-9b2e-4d51-a803-6c4e19b72f01"
+		uRec2   = "8e4a2c91-5d3f-4b78-9e12-1a6c84f30d02"
+		uPutRec = "c291f4e8-7a6b-4e13-8c54-9d2e7b310a03"
+		uLive1  = "6b1e9d42-3c8a-4f67-b295-4e8a1c7d3b01"
+		uLive2  = "a4d7c218-6f9e-4a35-8b71-2c5f9e4a1802"
+		uPutLiv = "f72b5e94-1d4c-4c89-a638-7b1e3d9a5c03"
+		uBadPre = "5c8e1a37-4b6d-4e92-9f14-8a2c6b4e7d99"
+	)
+
+	for _, proven := range []string{"", "1"} {
+		t.Run("proven="+proven, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, proven)
+			disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = disk.Close() })
+			disk.SetIndexBudget(8 << 20)
+			disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+			mIdx1 := makeHTTPWindowMock("start-idx-1", "GET", "http://api.internal/idx_"+uRec1+"/_doc", `{"idx":"one"}`, base.Add(-5*time.Second))
+			mIdx2 := makeHTTPWindowMock("start-idx-2", "GET", "http://api.internal/idx_"+uRec2+"/_doc", `{"idx":"two"}`, base.Add(-4*time.Second))
+			mAudit := makeHTTPWindowMock("start-audit-1", "GET", "http://api.internal/audit_2026-12-26/_doc", `{"audit":"ok"}`, base.Add(-3*time.Second))
+			mPut := makeHTTPWindowMock("gap-idx-put", "PUT", "http://api.internal/idx_"+uPutRec+"/_doc", `{"saved":"idx"}`, base.Add(2*time.Second))
+			mPut.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+			mPut.Spec.HTTPReq.Body = `{"status":"ok"}`
+			mPut.TestModeInfo.Lifetime = models.LifetimePerTest
+			mPut.TestModeInfo.LifetimeDerived = true
+			mPut.TestModeInfo.Consume = models.ConsumeCursorSaturate
+
+			poolNames := []string{mIdx1.Name, mIdx2.Name, mAudit.Name, mPut.Name}
+			for _, mk := range []*models.Mock{mIdx1, mIdx2, mAudit, mPut} {
+				if err := disk.Add(mk); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := disk.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			disk.Finalize()
+
+			pw, err := proxy.NewExactPoolWindow(disk, 16<<20, poolNames, false, time.Time{}, zap.NewNop())
+			if err != nil {
+				t.Fatal(err)
+			}
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SeedStartupCutoff(base)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return base.Add(24 * time.Hour), true })
+			mm.SetExactPoolWindow(pw)
+			mm.SetRecordedAll(disk.RangeAll)
+			mm.SetRecordedAllRequestsOnly(disk.RangeAllRequestsOnly)
+			mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
+			mm.ServeExactPool(models.PoolKeyNone, poolNames)
+
+			ctx := context.Background()
+			// 1. Two startup reads with embedded UUIDs in the path segment name.
+			for i, liveU := range []string{uLive1, uLive2} {
+				ok, got, phase, _, mErr := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/idx_"+liveU+"/_doc", getHdrs, nil, mm, mm, nil, true, true)
+				if mErr != nil || !ok || got == nil {
+					t.Errorf("startup GET /idx_<uuid>/_doc call %d: want matched, got ok=%v got=%v phase=%q err=%v", i+1, ok, got, phase, mErr)
+				}
+			}
+			// 2. Startup read with embedded calendar date in the path segment name (replayed +1 day).
+			okA, gotA, phaseA, _, errA := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/audit_2026-12-27/_doc", getHdrs, nil, mm, mm, nil, true, true)
+			if errA != nil || !okA || gotA == nil || gotA.Name != "start-audit-1" {
+				t.Errorf("startup GET /audit_2026-12-27/_doc: want start-audit-1, got ok=%v got=%v phase=%q err=%v", okA, gotA, phaseA, errA)
+			}
+			// 3. Mismatched prefix (/other_<uuid>/_doc) must stay refused.
+			okBad, gotBad, _, _, errBad := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/other_"+uBadPre+"/_doc", getHdrs, nil, mm, mm, nil, true, true)
+			if errBad != nil || okBad || gotBad != nil {
+				t.Errorf("startup GET /other_<uuid>/_doc: want refuse, got ok=%v got=%v err=%v", okBad, gotBad, errBad)
+			}
+			// 4. Post-test gap PUT with embedded UUID in path segment name and flat non-UUID body.
+			mm.ServeExactTest("tc-embedded-1", nil)
+			mm.ServeExactPool("gap-embedded-1", poolNames)
+			okP, gotP, phaseP, _, errP := httpparser.MatchForWindowTest(ctx, "PUT", "http://api.internal/idx_"+uPutLiv+"/_doc", putHdrs, []byte(`{"status":"ok"}`), mm, mm, nil, true, true)
+			if errP != nil || !okP || gotP == nil || gotP.Name != "gap-idx-put" {
+				t.Errorf("gap PUT /idx_<uuid>/_doc: want gap-idx-put, got ok=%v got=%v phase=%q err=%v", okP, gotP, phaseP, errP)
+			}
+		})
+	}
+}

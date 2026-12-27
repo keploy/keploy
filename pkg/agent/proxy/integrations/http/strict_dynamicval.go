@@ -7908,6 +7908,11 @@ func (s *dynamicEvalState) evalDynamicSegment(fieldPath, recSeg, liveSeg string,
 			return s.refuse(refuseDynamicValDifferent, fieldPath)
 		}
 	}
+	if recEmb, liveEmb := normalizeEmbeddedAppMintedIDSegment(recSeg), normalizeEmbeddedAppMintedIDSegment(liveSeg); recEmb != "" || liveEmb != "" {
+		if recEmb != liveEmb {
+			return s.refuse(refuseDynamicValDifferent, fieldPath)
+		}
+	}
 	fullOpts := opts
 	fullOpts.FieldName = fieldPath
 	fullVerdict, _, _ := dynamicval.MatchValueVerdict(recSeg, liveSeg, fullOpts)
@@ -7956,6 +7961,25 @@ func (s *dynamicEvalState) evalDynamicSegment(fieldPath, recSeg, liveSeg string,
 			s.writePathDigitsDiff = true
 			s.addField(fieldPath, recSeg)
 			return true
+		}
+		if recCore, liveCore, stripped := stripMatchingSegmentAffixes(recSeg, liveSeg); stripped &&
+			recCore != "" && liveCore != "" && recCore != liveCore &&
+			isAppMintedIDToken(recCore) && isAppMintedIDToken(liveCore) {
+			coreBound, coreConflict := bindings.lookup(recCore, liveCore)
+			if coreConflict {
+				return s.refuse(refuseDynamicValDifferent, fieldPath)
+			}
+			coreVerdict, _, _ := dynamicval.MatchValueVerdict(recCore, liveCore, fullOpts)
+			if coreBound || coreVerdict == dynamicval.VerdictAppMinted {
+				pairsBefore := len(s.pairs)
+				if !s.evalValuePair(fieldPath, recCore, liveCore, opts, bindings) {
+					return false
+				}
+				if len(s.pairs) > pairsBefore && !dynamicval.IsCredentialFieldName(fieldPath) {
+					s.addPair(recSeg, liveSeg)
+				}
+				return true
+			}
 		}
 		return s.refuse(refuseDynamicValDifferent, fieldPath)
 	}

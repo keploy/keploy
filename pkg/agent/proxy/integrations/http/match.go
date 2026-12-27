@@ -6042,6 +6042,13 @@ func pathMatchesModuloDynamicSegmentsWithOpts(mockPath, reqPath string, dynOpts 
 		if ms[i] == rs[i] {
 			continue
 		}
+		if recEmb, liveEmb := normalizeEmbeddedAppMintedIDSegment(ms[i]), normalizeEmbeddedAppMintedIDSegment(rs[i]); recEmb != "" || liveEmb != "" {
+			if recEmb == liveEmb {
+				differed = true
+				continue
+			}
+			return false
+		}
 		if norm := normalizeDatedPathSegment(ms[i]); norm != "" && norm == normalizeDatedPathSegment(rs[i]) {
 			if !dynOpts.RecordedAt.IsZero() && !dynOpts.Now.IsZero() {
 				if v, isCal := matchHTTPDatedPathSegment(ms[i], rs[i], dynOpts); isCal {
