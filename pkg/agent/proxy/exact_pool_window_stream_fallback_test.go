@@ -298,7 +298,7 @@ func TestStreamWindowOutsideChangedCall_6000Differing_GapAndOpenTest_MemoryEqual
 
 			// Phase A: 8 changed writes in Gap 1 (plain-number offset jump -> VerdictDifferent).
 			gapDiffs := []integrations.OutsideWriteDiff{
-				{Field: "body.offset", Verdict: dynamicval.VerdictDifferent},
+				{Verdict: dynamicval.VerdictDifferent},
 			}
 			for call := 0; call < 8; call++ {
 				reqM, fbM := makeReqAndFB(mmMem, memUsed, memState, memClaim, gapDiffs)
@@ -332,7 +332,7 @@ func TestStreamWindowOutsideChangedCall_6000Differing_GapAndOpenTest_MemoryEqual
 			mmMem.ServeExactTest("test-2", nil)
 			mmDisk.ServeExactTest("test-2", nil)
 			openDiffs := []integrations.OutsideWriteDiff{
-				{Field: "body.ts", Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp},
+				{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp},
 			}
 			for call := 0; call < 3; call++ {
 				reqM, fbM := makeReqAndFB(mmMem, memUsed, memState, memClaim, openDiffs)
@@ -535,9 +535,9 @@ func TestStreamWindowOutsideChangedCall_RandomParity_TwoLogins_TwoDatabases_Memo
 
 	rng := rand.New(rand.NewSource(202612271150))
 	diffKinds := [][]integrations.OutsideWriteDiff{
-		{{Field: "body.offset", Verdict: dynamicval.VerdictDifferent}},
-		{{Field: "body.ts", Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}},
-		{{Field: "body.req_id", Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindUUID}},
+		{{Verdict: dynamicval.VerdictDifferent}},
+		{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}},
+		{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindUUID}},
 	}
 
 	walksBefore := integrations.OutsideChangedCallStreamWalks()
@@ -765,7 +765,7 @@ func TestStreamWindowOutsideChangedCall_ConcurrentCallers_NoDoubleMark(t *testin
 			}
 			req := integrations.OutsideChangedCallRequest[*models.Mock]{
 				ShapeKey:    "k:conc-ok|login-a|db-1",
-				Diffs:       []integrations.OutsideWriteDiff{{Field: "body.v", Verdict: dynamicval.VerdictDifferent}},
+				Diffs:       []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictDifferent}},
 				State:       st,
 				MockOf:      func(m *models.Mock) *models.Mock { return m },
 				IsUsed:      isUsed,
