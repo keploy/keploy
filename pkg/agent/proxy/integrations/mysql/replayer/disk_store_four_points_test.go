@@ -202,7 +202,6 @@ func setupMySQLDiskVsMemoryBetweenTests(t *testing.T, recBase, liveAt time.Time,
 		{TestCase: "t1", Start: w1Start, End: w1End},
 		{TestCase: "t2", Start: w2Start, End: w2End},
 	})
-	memMM.SetMocksWithWindow(nil, memCopies, models.BaseTime, w2End.Add(time.Minute))
 	memMM.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
 		for _, m := range memCopies {
 			if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
@@ -211,6 +210,7 @@ func setupMySQLDiskVsMemoryBetweenTests(t *testing.T, recBase, liveAt time.Time,
 		}
 		return nil
 	})
+	memMM.SetMocksWithWindow(nil, memCopies, models.BaseTime, w2End.Add(time.Minute))
 	memMM.SetInboundOrigin(ks, false)
 	memMM.ServeExactTest("t1", nil)
 	memMM.ServeExactPool("gap1", poolNames)
@@ -245,7 +245,6 @@ func setupMySQLDiskVsMemoryBetweenTests(t *testing.T, recBase, liveAt time.Time,
 		{TestCase: "t2", Start: w2Start, End: w2End},
 	})
 	diskMM.SetExactPoolWindow(pw)
-	diskMM.SetMocksWithWindow(nil, nil, models.BaseTime, w2End.Add(time.Minute))
 	diskMM.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
 		for _, m := range poolMocks {
 			if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
@@ -254,6 +253,7 @@ func setupMySQLDiskVsMemoryBetweenTests(t *testing.T, recBase, liveAt time.Time,
 		}
 		return nil
 	})
+	diskMM.SetMocksWithWindow(nil, nil, models.BaseTime, w2End.Add(time.Minute))
 	diskMM.SetInboundOrigin(ks, false)
 	diskMM.ServeExactTest("t1", nil)
 	diskMM.ServeExactPool("gap1", poolNames)
@@ -693,7 +693,6 @@ func TestMySQLDiskStore_F5_GiantCohortUnusedBeforeUsed(t *testing.T) {
 	ctx := context.Background()
 	logger := zap.NewNop()
 	recBase := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
-	liveAt := recBase.Add(time.Hour)
 
 	const (
 		totalGiant = 4200
@@ -709,33 +708,59 @@ func TestMySQLDiskStore_F5_GiantCohortUnusedBeforeUsed(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		sqlFmt       string
-		newUUID      string
+		recVal       func(tag string, i int) string
+		liveVal      string
 		wantFirst    string
 		markLitNoise bool
+		liveAtOffset time.Duration
+		stepBySecond bool
 	}{
 		{
-			name:         "read_changed_uuid_after_600_equal",
-			sqlFmt:       "SELECT val FROM req_audit WHERE req_id = '%s'",
-			newUUID:      uuidOf("live-read", 999999),
+			// Unmarked clock-drifting read hits queryLiteralCands (512 cap):
+			// without F5, 600 used residents saturate all 512 slots before any
+			// unused off-heap recording is reached, repeating a used mock
+			// instead of serving unused g-0600.
+			name:   "read_unmarked_clock_after_600_equal",
+			sqlFmt: "SELECT val FROM req_clock_audit WHERE run_at = '%s'",
+			recVal: func(_ string, i int) string {
+				return recBase.Add(time.Duration(i+1) * time.Second).Format(time.RFC3339)
+			},
+			liveVal:      recBase.Add(24*time.Hour + time.Duration(usedPrefix+1)*time.Second).Format(time.RFC3339),
 			wantFirst:    fmt.Sprintf("g-%04d", usedPrefix),
-			markLitNoise: true,
+			liveAtOffset: 24*time.Hour + time.Duration(usedPrefix+1)*time.Second,
+			stepBySecond: true,
 		},
 		{
-			name:      "write_changed_uuid_after_600_equal",
-			sqlFmt:    "INSERT INTO req_writes (req_id) VALUES ('%s')",
-			newUUID:   uuidOf("live-write", 999999),
-			wantFirst: fmt.Sprintf("g-%04d", usedPrefix),
+			name:         "read_marked_uuid_after_600_equal",
+			sqlFmt:       "SELECT val FROM req_audit WHERE req_id = '%s'",
+			recVal:       uuidOf,
+			liveVal:      uuidOf("live-read", 999999),
+			wantFirst:    fmt.Sprintf("g-%04d", usedPrefix),
+			markLitNoise: true,
+			liveAtOffset: time.Hour,
+		},
+		{
+			name:         "write_changed_uuid_after_600_equal",
+			sqlFmt:       "INSERT INTO req_writes (req_id) VALUES ('%s')",
+			recVal:       uuidOf,
+			liveVal:      uuidOf("live-write", 999999),
+			wantFirst:    fmt.Sprintf("g-%04d", usedPrefix),
+			liveAtOffset: time.Hour,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pool := make([]*models.Mock, 0, totalGiant)
 			for i := 0; i < totalGiant; i++ {
 				nm := fmt.Sprintf("g-%04d", i)
+				ts := recBase.Add(time.Duration(i+1) * time.Millisecond)
+				if tc.stepBySecond {
+					ts = recBase.Add(time.Duration(i+1) * time.Second)
+				}
 				m := mkDiskStoreQueryMock(
 					nm, "shop",
-					fmt.Sprintf(tc.sqlFmt, uuidOf(tc.name, i)),
+					fmt.Sprintf(tc.sqlFmt, tc.recVal(tc.name, i)),
 					nm,
-					recBase.Add(time.Duration(i+1)*time.Millisecond),
+					ts,
 				)
 				if tc.markLitNoise {
 					m.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": nil}
@@ -743,13 +768,13 @@ func TestMySQLDiskStore_F5_GiantCohortUnusedBeforeUsed(t *testing.T) {
 				pool = append(pool, m)
 			}
 
-			pair := setupMySQLDiskVsMemoryBetweenTests(t, recBase, liveAt, pool)
+			pair := setupMySQLDiskVsMemoryBetweenTests(t, recBase, recBase.Add(tc.liveAtOffset), pool)
 			dc := &wire.DecodeContext{Database: "shop", Username: "app"}
 
 			// Serve 600 equal calls so those 600 recordings are admitted to
 			// memory and marked used (> 512 candidate cap).
 			for i := 0; i < usedPrefix; i++ {
-				req := mkDiskStoreQueryReq(fmt.Sprintf(tc.sqlFmt, uuidOf(tc.name, i)))
+				req := mkDiskStoreQueryReq(fmt.Sprintf(tc.sqlFmt, tc.recVal(tc.name, i)))
 				want := fmt.Sprintf("g-%04d", i)
 				mResp, mOK, mMiss, mErr := replayer.MatchForTest(ctx, logger, req, pair.memMM, dc)
 				if mErr != nil || !mOK || mResp == nil || mResp.Payload != want {
@@ -761,10 +786,10 @@ func TestMySQLDiskStore_F5_GiantCohortUnusedBeforeUsed(t *testing.T) {
 				}
 			}
 
-			// Call 601 has a new app-minted UUID; both memory and disk must
+			// Call 601 has a new app-minted value; both memory and disk must
 			// pick the first UNUSED recording (g-0600), never repeating one of
 			// g-0000..g-0599 and never refusing the write.
-			changedReq := mkDiskStoreQueryReq(fmt.Sprintf(tc.sqlFmt, tc.newUUID))
+			changedReq := mkDiskStoreQueryReq(fmt.Sprintf(tc.sqlFmt, tc.liveVal))
 			mResp, mOK, mMiss, mErr := replayer.MatchForTest(ctx, logger, changedReq, pair.memMM, dc)
 			dResp, dOK, dMiss, dErr := replayer.MatchForTest(ctx, logger, changedReq, pair.diskMM, dc)
 			if mErr != nil || !mOK || mResp == nil || mResp.Payload != tc.wantFirst {

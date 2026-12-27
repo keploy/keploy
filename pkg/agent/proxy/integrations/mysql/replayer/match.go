@@ -2001,6 +2001,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 				}
 				si := 0
 				stopped := false
+				skippedUsedOffHeap := false
 				orderLess := func(a, b *models.Mock) bool {
 					if a == nil || b == nil {
 						return a != nil
@@ -2029,7 +2030,10 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 							}
 						}
 						if isGiantOutsideUsed(om) {
-							deferredUsed = append(deferredUsed, om)
+							// Never buffer streamed off-heap mocks in RAM;
+							// re-stream used off-heap entries below only if
+							// the walk did not settle on any unused mock.
+							skippedUsedOffHeap = true
 							continue
 						}
 						if !yield(om) {
@@ -2052,6 +2056,34 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 				}
 				for _, dm := range deferredUsed {
 					if !yield(dm) {
+						return
+					}
+				}
+				if skippedUsedOffHeap {
+					if err := integrations.StreamWindowOffHeapCohort(mockDb, models.MySQL, mysqlWinKeys, 2048, func(chunk []*models.Mock) bool {
+						for _, om := range chunk {
+							if om == nil {
+								continue
+							}
+							if om.Name != "" {
+								if _, dup := seenResident[om.Name]; dup {
+									continue
+								}
+							}
+							if !isGiantOutsideUsed(om) {
+								continue
+							}
+							if !yield(om) {
+								stopped = true
+								return false
+							}
+						}
+						return true
+					}); err != nil {
+						walkErr = err
+						return
+					}
+					if stopped {
 						return
 					}
 				}
