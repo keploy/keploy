@@ -235,10 +235,12 @@ type ownedSliceKey struct {
 }
 
 // hasUniformHeaders reports whether every recording in the stable slice at has
-// identical Spec.HTTPReq.Header entries, computed lazily once per (view, at).
-// When true, all candidates tie on ordinary-header value ranking so the first
-// unused candidate wins even when a live ordinary header (e.g. User-Agent)
-// changed from the recording.
+// identical ranking Spec.HTTPReq.Header entries (ignoring non-ranking headers
+// skipped by strict_header_rule.go:170 such as host, content-length, keploy*,
+// request-meaning headers, and per-call trace/request-id headers), computed
+// lazily once per (view, at). When true, all candidates tie on ordinary-header
+// value ranking so the first unused candidate wins even when a live ordinary
+// header (e.g. User-Agent) changed from the recording.
 func (o *strictOwned) hasUniformHeaders(ck ownedSliceKey, useCache bool, at []int, owned []*models.Mock) bool {
 	if !useCache || len(at) <= 1 {
 		return false
@@ -256,11 +258,30 @@ func (o *strictOwned) hasUniformHeaders(ck ownedSliceKey, useCache bool, at []in
 		uniform = false
 	} else {
 		h0 := first.Spec.HTTPReq.Header
-		for _, p := range at[1:] {
-			m := owned[p]
-			if m == nil || m.Spec.HTTPReq == nil || !sameRecordedHeaderMap(h0, m.Spec.HTTPReq.Header) {
-				uniform = false
-				break
+		ref := make(map[string]string, len(h0))
+		refEntries := make([]rankingHeaderEntry, 0, len(h0))
+		for k, v := range h0 {
+			lk, ok := isRankingHeaderKey(k)
+			if !ok {
+				continue
+			}
+			if prev, dup := ref[lk]; dup {
+				if prev != v {
+					uniform = false
+					break
+				}
+				continue
+			}
+			ref[lk] = v
+			refEntries = append(refEntries, rankingHeaderEntry{origKey: k, lower: lk, val: v})
+		}
+		if uniform {
+			for _, p := range at[1:] {
+				m := owned[p]
+				if m == nil || m.Spec.HTTPReq == nil || !sameRecordedRankingHeaders(ref, refEntries, m.Spec.HTTPReq.Header) {
+					uniform = false
+					break
+				}
 			}
 		}
 	}
@@ -274,12 +295,47 @@ func (o *strictOwned) hasUniformHeaders(ck ownedSliceKey, useCache bool, at []in
 	return uniform
 }
 
-func sameRecordedHeaderMap(a, b map[string]string) bool {
-	if len(a) != len(b) {
-		return false
+type rankingHeaderEntry struct {
+	origKey string
+	lower   string
+	val     string
+}
+
+func isRankingHeaderKey(hk string) (string, bool) {
+	lk := strings.ToLower(hk)
+	if lk == "host" || lk == "content-length" || strings.HasPrefix(lk, "keploy") || models.IsRequestMeaningHeader(lk) || isNonRankingHeader(lk) {
+		return "", false
 	}
-	for k, v := range a {
-		if bv, ok := b[k]; !ok || bv != v {
+	return lk, true
+}
+
+func sameRecordedRankingHeaders(ref map[string]string, refEntries []rankingHeaderEntry, b map[string]string) bool {
+	for k, bv := range b {
+		lk, ok := isRankingHeaderKey(k)
+		if !ok {
+			continue
+		}
+		if rv, exists := ref[lk]; !exists || rv != bv {
+			return false
+		}
+	}
+	for _, e := range refEntries {
+		if bv, ok := b[e.origKey]; ok {
+			if bv != e.val {
+				return false
+			}
+			continue
+		}
+		found := false
+		for k, bv := range b {
+			if strings.EqualFold(k, e.lower) {
+				if bv != e.val {
+					return false
+				}
+				found = true
+			}
+		}
+		if !found {
 			return false
 		}
 	}

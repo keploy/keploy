@@ -1508,7 +1508,9 @@ func (h *HTTP) tryPickOwnedExactUnbeatable(
 			ownIx.releaseOwnedExact(ck, stable, stagingGen, candIdx, candPos, false, false, stillUnused)
 			retries++
 			if retries < maxClaimRetry && !stillUnused {
-				startEpoch = ownIx.releaseEpoch()
+				if skippedBusy && ownIx.releaseEpoch() != startEpoch {
+					return outCtx, nil, false, false, nil
+				}
 				skippedBusy = true
 				scanIdx = candIdx + 1
 				continue

@@ -619,6 +619,137 @@ func TestHTTPSame6000_InTest_HeaderRankingCookieAABAndNPlusOne(t *testing.T) {
 		}
 	})
 
+	t.Run("changed_user_agent_with_trace_ids_6000_1c_and_200c", func(t *testing.T) {
+		const total = 6000
+		rawURL := "http://same6000.internal/own/ua-traced"
+		owned := make([]*models.Mock, total)
+		for i := 0; i < total; i++ {
+			m := makeSame6000InTestOwnMock(
+				fmt.Sprintf("uat-%04d", i),
+				rawURL,
+				fmt.Sprintf(`{"idx":%d}`, i),
+				baseAt.Add(time.Duration(i)*time.Microsecond),
+			)
+			m.Spec.HTTPReq.Header["User-Agent"] = "okhttp/4.12"
+			m.Spec.HTTPReq.Header["Traceparent"] = fmt.Sprintf("00-%032x-%016x-01", i+1, i+1)
+			m.Spec.HTTPReq.Header["X-Request-Id"] = fmt.Sprintf("req-%06d", i)
+			m.Spec.HTTPReq.Header["X-Datadog-Trace-Id"] = fmt.Sprintf("%d", 100000+i)
+			owned[i] = m
+		}
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SetExactMatching(true)
+		mm.SetMocksWithWindow(owned, nil, baseAt.Add(-time.Second), baseAt.Add(time.Hour))
+		mm.ServeExactTest("test-ua-traced", owned)
+		h := httpparser.New(zap.NewNop())
+
+		v0 := httpparser.StrictVisitCountForTest()
+		hits0 := httpparser.OwnedExactFastHitsForTest()
+		for i := 0; i < 20; i++ {
+			liveHdr := map[string]string{
+				"User-Agent":         "okhttp/5.0",
+				"Traceparent":        fmt.Sprintf("00-%032x-%016x-01", 900000+i, 900000+i),
+				"X-Request-Id":       fmt.Sprintf("live-req-%06d", i),
+				"X-Datadog-Trace-Id": fmt.Sprintf("%d", 900000+i),
+			}
+			st, nm, _ := sendSame6000HTTPWithHeaders(t, h, mm, "GET", rawURL, "", liveHdr)
+			want := fmt.Sprintf("uat-%04d", i)
+			if st != 200 || nm != want {
+				t.Fatalf("UA-traced 1c call %d: got (%d %q), want (200 %s)", i, st, nm, want)
+			}
+		}
+		visits1c := httpparser.StrictVisitCountForTest() - v0
+		if visits1c > 40 {
+			t.Fatalf("UA-traced 1c scanned %d strictVisits; want <= 40", visits1c)
+		}
+
+		const conns = 200
+		startGate := make(chan struct{})
+		var (
+			wg    sync.WaitGroup
+			okCnt atomic.Int64
+			mu    sync.Mutex
+			seen  = make(map[string]int, conns)
+		)
+		v200 := httpparser.StrictVisitCountForTest()
+		for c := 0; c < conns; c++ {
+			c := c
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-startGate
+				liveHdr := map[string]string{
+					"User-Agent":         "okhttp/5.0",
+					"Traceparent":        fmt.Sprintf("00-%032x-%016x-01", 950000+c, 950000+c),
+					"X-Request-Id":       fmt.Sprintf("live-200-%06d", c),
+					"X-Datadog-Trace-Id": fmt.Sprintf("%d", 950000+c),
+				}
+				st, nm, _ := sendSame6000HTTPWithHeaders(t, h, mm, "GET", rawURL, "", liveHdr)
+				if st == 200 && nm != "" {
+					okCnt.Add(1)
+					mu.Lock()
+					seen[nm]++
+					mu.Unlock()
+				}
+			}()
+		}
+		close(startGate)
+		wg.Wait()
+		visits200c := httpparser.StrictVisitCountForTest() - v200
+		fastHits := httpparser.OwnedExactFastHitsForTest() - hits0
+		if okCnt.Load() != conns || len(seen) != conns {
+			t.Fatalf("UA-traced 200c: ok=%d/%d distinct=%d", okCnt.Load(), conns, len(seen))
+		}
+		if visits200c > 600 {
+			t.Fatalf("UA-traced 200c scanned %d strictVisits; want <= 600", visits200c)
+		}
+		if fastHits < 220 {
+			t.Fatalf("UA-traced fastHits=%d; want >= 220", fastHits)
+		}
+		t.Logf("IN_TEST_UA_TRACED_6000: 1c_visits=%d 200c_visits=%d distinct=%d fast_hits=%d",
+			visits1c, visits200c, len(seen), fastHits)
+
+		// Verify parity with full path on a traced uniform set (names, status, body, consumed set).
+		runUATraced := func(bypass bool) ([]string, []string) {
+			httpparser.SetCompareBypassFastPathsForTest(bypass)
+			defer httpparser.SetCompareBypassFastPathsForTest(false)
+			sm := make([]*models.Mock, 12)
+			for i := 0; i < 12; i++ {
+				m := makeSame6000InTestOwnMock(fmt.Sprintf("uatp-%02d", i), rawURL, fmt.Sprintf(`{"i":%d}`, i), baseAt.Add(time.Duration(i)*time.Millisecond))
+				m.Spec.HTTPReq.Header["User-Agent"] = "okhttp/4.12"
+				m.Spec.HTTPReq.Header["Traceparent"] = fmt.Sprintf("00-%032x-%016x-01", 10+i, 10+i)
+				m.Spec.HTTPReq.Header["X-Request-Id"] = fmt.Sprintf("rec-par-%02d", i)
+				sm[i] = m
+			}
+			mmP := proxy.NewMockManager(nil, nil, zap.NewNop())
+			defer mmP.Close()
+			mmP.ResetForReplaySession()
+			mmP.ArmSetFence()
+			mmP.SetExactMatching(true)
+			mmP.SetMocksWithWindow(sm, nil, baseAt.Add(-time.Second), baseAt.Add(time.Hour))
+			mmP.ServeExactTest("test-ua-traced-par", sm)
+			hP := httpparser.New(zap.NewNop())
+			out := make([]string, 0, 12)
+			for i := 0; i < 12; i++ {
+				liveHdr := map[string]string{
+					"User-Agent":   "okhttp/5.0",
+					"Traceparent":  fmt.Sprintf("00-%032x-%016x-01", 500+i, 500+i),
+					"X-Request-Id": fmt.Sprintf("live-par-%02d", i),
+				}
+				st, nm, b := sendSame6000HTTPWithHeaders(t, hP, mmP, "GET", rawURL, "", liveHdr)
+				out = append(out, fmt.Sprintf("%d|%s|%s", st, nm, b))
+			}
+			return out, consumedNamesSorted(mmP)
+		}
+		fOut, fUsed := runUATraced(false)
+		rOut, rUsed := runUATraced(true)
+		if !slices.Equal(fOut, rOut) || !slices.Equal(fUsed, rUsed) {
+			t.Fatalf("UA-traced parity divergence:\nfast=%v used=%v\nfull=%v used=%v", fOut, fUsed, rOut, rUsed)
+		}
+	})
+
 	t.Run("release_exact_test_giveback_resets_cursor", func(t *testing.T) {
 		rawURL := "http://same6000.internal/own/giveback"
 		owned := []*models.Mock{
@@ -791,7 +922,7 @@ func TestHTTPSame6000_InTestFastEqualsFull_RandomParity(t *testing.T) {
 	for si, sz := range sizes {
 		t.Run(fmt.Sprintf("size=%d", sz), func(t *testing.T) {
 			rng := rand.New(rand.NewSource(int64(20261227 + si*97)))
-			recs := make([]recSpec, sz)
+			recs := make([]recSpec, sz+2)
 			for i := 0; i < sz; i++ {
 				h := map[string]string{}
 				if v := langs[rng.Intn(len(langs))]; v != "" {
@@ -816,9 +947,21 @@ func TestHTTPSame6000_InTestFastEqualsFull_RandomParity(t *testing.T) {
 					noise:   noise,
 				}
 			}
+			// Include a uniform-ranking traced bucket in every size so the
+			// uniform+changed-User-Agent fast-pick branch is parity-checked at every size.
+			for j := 0; j < 2; j++ {
+				recs[sz+j] = recSpec{
+					url: "http://same6000.internal/rand-uniform",
+					headers: map[string]string{
+						"User-Agent":   "okhttp/4.12",
+						"Traceparent":  fmt.Sprintf("00-%032x-%016x-01", si*100+j+1, si*100+j+1),
+						"X-Request-Id": fmt.Sprintf("rec-u-%d-%d", si, j),
+					},
+				}
+			}
 
 			nCalls := min(sz+10, 45)
-			calls := make([]callSpec, nCalls)
+			calls := make([]callSpec, 0, nCalls+3)
 			for i := 0; i < nCalls; i++ {
 				if rng.Intn(5) != 0 {
 					// Draw from a recorded request, optionally perturbing an ordinary header or absent header.
@@ -835,7 +978,7 @@ func TestHTTPSame6000_InTestFastEqualsFull_RandomParity(t *testing.T) {
 					case 3:
 						delete(h, "X-Currency")
 					}
-					calls[i] = callSpec{url: src.url, headers: h}
+					calls = append(calls, callSpec{url: src.url, headers: h})
 				} else {
 					// Fresh random combination (may match or miss).
 					h := map[string]string{}
@@ -851,18 +994,29 @@ func TestHTTPSame6000_InTestFastEqualsFull_RandomParity(t *testing.T) {
 					if v := auths[rng.Intn(len(auths))]; v != "" {
 						h["Authorization"] = v
 					}
-					calls[i] = callSpec{
+					calls = append(calls, callSpec{
 						url:     "http://same6000.internal/rand" + queries[rng.Intn(len(queries))],
 						headers: h,
-					}
+					})
 				}
+			}
+			// Add 3 calls (N+1) against the uniform traced bucket with changed User-Agent.
+			for j := 0; j < 3; j++ {
+				calls = append(calls, callSpec{
+					url: "http://same6000.internal/rand-uniform",
+					headers: map[string]string{
+						"User-Agent":   "okhttp/5.0",
+						"Traceparent":  fmt.Sprintf("00-%032x-%016x-01", 8000+si*100+j, 8000+si*100+j),
+						"X-Request-Id": fmt.Sprintf("live-u-%d-%d", si, j),
+					},
+				})
 			}
 
 			run := func(bypass bool) ([]string, []string) {
 				httpparser.SetCompareBypassFastPathsForTest(bypass)
 				defer httpparser.SetCompareBypassFastPathsForTest(false)
 
-				owned := make([]*models.Mock, sz)
+				owned := make([]*models.Mock, len(recs))
 				for i, r := range recs {
 					m := makeSame6000InTestOwnMock(
 						fmt.Sprintf("rnd-%03d", i),
@@ -912,7 +1066,7 @@ func TestHTTPSame6000_InTestFastEqualsFull_RandomParity(t *testing.T) {
 				mismatches++
 				t.Fatalf("size=%d consumed set divergence:\nfast=%v\nfull=%v", sz, fastUsed, fullUsed)
 			}
-			if sz >= 16 && sizeFastHits == 0 {
+			if sizeFastHits == 0 {
 				t.Fatalf("size=%d: shortcut served 0 calls; want > 0", sz)
 			}
 			t.Logf("size=%d calls=%d fast_hits=%d", sz, len(calls), sizeFastHits)
@@ -994,7 +1148,7 @@ func TestHTTPSame6000_InTest_RefusalListNonEqualCases(t *testing.T) {
 				"X-Order-Id": "11111111-2222-4333-8444-555555555555",
 			},
 		},
-		// Moved wall-clock time (Date header + query timestamp moved >1 year).
+		// Moved wall-clock time (timestamp query ts= exercises strict_index.go:1218 requestHasClockDateOrTime).
 		{
 			label: "moved_time_date_header_and_query",
 			url:   "http://pay.local/v1/items?sku=alpha&ts=2026-12-27T16:00:00Z",
@@ -1004,7 +1158,7 @@ func TestHTTPSame6000_InTest_RefusalListNonEqualCases(t *testing.T) {
 				"X-Currency": "USD",
 			},
 		},
-		// Moved wall-clock Date header on identical recorded URL (exercises strict_index.go:1218).
+		// Moved Date header on identical recorded URL.
 		{
 			label: "moved_time_date_header_same_url",
 			url:   "http://pay.local/v1/items?sku=alpha",
@@ -1120,6 +1274,10 @@ func TestHTTPSame6000_InTest_RefusalListNonEqualCases(t *testing.T) {
 				mm.SetMocksWithWindow(owned, shared, baseAt.Add(-time.Second), baseAt.Add(time.Hour))
 				if sc.openTest {
 					mm.ServeExactTest("test-refusal-list", owned)
+				} else if sc.name == "between_tests" {
+					// Open and close a prior test window so calls execute in a genuine gap between tests.
+					mm.ServeExactTest("test-prior", nil)
+					mm.CloseActiveTestWindow()
 				}
 
 				h := httpparser.New(zap.NewNop())
