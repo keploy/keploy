@@ -555,9 +555,6 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 		w.admitOrder = append(w.admitOrder, ug)
 		newEntries = append(newEntries, treeBatchEntry{key: im.Mock.TestModeInfo, mk: im.Mock})
 	}
-	for _, ck := range admittedComposite {
-		w.completeKeys[ck] = struct{}{}
-	}
 	if len(newEntries) > 0 {
 		w.admitCount.Add(int64(len(newEntries)))
 		if m.startup == nil {
@@ -575,14 +572,19 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 		m.notePoolWindowAdmitted(newEntries)
 	}
 	m.treesMu.Unlock()
-	w.mu.Unlock()
-
+	// Bump revisions while w.mu is still held (revMu is a leaf) and BEFORE
+	// marking keys complete so any concurrent caller observing completeKeys
+	// also observes the updated revision.
 	if len(newEntries) > 0 {
 		pkg.UpdateSortCounterIfHigher(w.maxFullSortOrder)
 		m.bumpRevisionKind(kind)
 		m.bumpSessionKind(kind)
 		m.bumpOutsidePoolRevisionKind(kind)
 	}
+	for _, ck := range admittedComposite {
+		w.completeKeys[ck] = struct{}{}
+	}
+	w.mu.Unlock()
 	return nil
 }
 
