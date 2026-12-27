@@ -119,7 +119,24 @@ func TestARetryCyclesStagedRecordingIsMatchedWithWhatTheFirstCycleLearned(t *tes
 // call through learning the round never writes: a false green.
 func TestARetryCycleIsNotServedWhatTheFirstCycleFiledOnATreesRecording(t *testing.T) {
 	t.Setenv(provenswitch.Env, "1")
-	const answered = `200 {"ok":true}`
+	const respBody = `{"id":42,"tenant":"alpha"}`
+	const answered = `200 ` + respBody
+	mkTenantBeat := func(name, url string) *models.Mock {
+		m := beatMock(name)
+		m.Spec.HTTPReq.URL = url
+		m.Spec.HTTPReq.Body = `{"key":"k-1","tenant_id":"alpha"}`
+		m.Spec.HTTPResp.Body = respBody
+		m.Spec.HTTPResp.Header["Content-Length"] = strconv.Itoa(len(respBody))
+		return m
+	}
+	sendTenant := func(mm *MockManager, tenant string) string {
+		body := `{"key":"k-1","tenant_id":"` + tenant + `"}`
+		resp, got, _ := serveOne(t, httpint.New(zap.NewNop()), mm, "POST /beat HTTP/1.1\r\nHost: deps\r\nContent-Type: application/json\r\nContent-Length: "+strconv.Itoa(len(body))+"\r\n\r\n"+body)
+		if resp == nil {
+			return "no answer"
+		}
+		return strconv.Itoa(resp.StatusCode) + " " + string(got)
+	}
 	for _, tc := range []struct {
 		name string
 		kept *learn.KeptLearning
@@ -129,9 +146,13 @@ func TestARetryCycleIsNotServedWhatTheFirstCycleFiledOnATreesRecording(t *testin
 		{"the round keeps other learning of it", learn.NewKeptLearning([]models.MockState{{Name: "beat", ReqBodyNoise: map[string][]string{"body.key": {}}}})},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			beat := beatMock("beat")
-			mm := stagedManager(t, nil, []*models.Mock{beat, beatMock("other")})
+			beat := mkTenantBeat("beat", "http://deps/beat")
+			other := mkTenantBeat("other", "http://deps/other")
+			mm := stagedManager(t, nil, []*models.Mock{beat, other})
 			mm.ServeExactPool("-", []string{"beat", "other"})
+			if got := sendTenant(mm, "gamma"); got == answered {
+				t.Fatalf("precondition: fresh pool without learning answered drifted call: %s", got)
+			}
 			// The first cycle: a matcher files its copy of the recording with
 			// what the learn step learned on it.
 			var tree *models.Mock
@@ -146,11 +167,11 @@ func TestARetryCycleIsNotServedWhatTheFirstCycleFiledOnATreesRecording(t *testin
 			}
 			filed := *tree
 			filed.TestModeInfo.IsFiltered = false
-			filed.Spec.ReqBodyNoise = map[string][]string{"body.at": {}}
+			filed.Spec.ReqBodyNoise = map[string][]string{"body.tenant_id": {}}
 			if !mm.UpdateUnFilteredMock(tree, &filed) {
 				t.Fatal("precondition: the matcher's copy is not filed")
 			}
-			if got := beatAt(t, mm, "beta"); got != answered {
+			if got := sendTenant(mm, "beta"); got != answered {
 				t.Fatalf("precondition: the first cycle answers through what its matcher filed: %s", got)
 			}
 
@@ -161,10 +182,10 @@ func TestARetryCycleIsNotServedWhatTheFirstCycleFiledOnATreesRecording(t *testin
 				mm.SetKeptLearning(tc.kept)
 			}
 			mm.ServeExactPool("-", []string{"beat", "other"})
-			if got := beatAt(t, mm, "gamma"); got == answered {
+			if got := sendTenant(mm, "gamma"); got == answered {
 				t.Fatalf("a retry cycle answered a call through learning the round does not keep (a false green): %s", got)
 			}
-			if got := beatAt(t, mm, "alpha"); got != answered {
+			if got := sendTenant(mm, "alpha"); got != answered {
 				t.Fatalf("the retry cycle misses the recorded call: %s", got)
 			}
 		})
