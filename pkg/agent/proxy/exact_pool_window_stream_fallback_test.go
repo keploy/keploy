@@ -880,14 +880,14 @@ func TestStreamWindowOutsideChangedCall_NeverLeaksPerTestFilteredMocks(t *testin
 	})
 	mmExact.SetMocksWithWindow([]*models.Mock{perTest1, perTest2}, []*models.Mock{outsideMock}, models.BaseTime, t2End.Add(time.Hour))
 	mmExact.ServeExactBackground(models.RecordedWithS12Routing, []string{"out-pool-1"}, nil)
-	mmExact.ServeExactPoolAtStart("app-start", []string{"out-pool-1"})
+	mmExact.ServeExactPool("app-start", []string{"out-pool-1"})
 
 	for _, phase := range []struct {
 		name string
 		prep func()
 	}{
 		{"atAppStart", func() {}},
-		{"openTest", func() { mmExact.ServeExactTest("test-1", []string{"test1-filtered-secret"}) }},
+		{"openTest", func() { mmExact.ServeExactTest("test-1", []*models.Mock{perTest1}) }},
 		{"gap", func() { mmExact.ServeExactPool("gap-1", []string{"out-pool-1"}) }},
 	} {
 		phase.prep()
@@ -921,7 +921,7 @@ func TestStreamWindowOutsideChangedCall_ScopedMockDbAndLostClaimRetry(t *testing
 	mm := NewMockManager(nil, nil, zap.NewNop())
 	t.Cleanup(mm.Close)
 	mm.SetMocksWithWindow(nil, []*models.Mock{m1, m2}, models.BaseTime, base.Add(time.Hour))
-	mm.ArmExactMatching(true)
+	mm.SetExactMatching(true)
 	scoped := workerScoped(t, mm, []string{"rec-01"}, []string{"rec-01", "rec-02"})
 	var openWorkerSeen int
 	integrations.RangeResidentOutsideStaged(scoped, models.GENERIC, func(*models.Mock) bool {
