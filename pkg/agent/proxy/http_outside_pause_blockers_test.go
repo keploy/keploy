@@ -45,7 +45,8 @@ func TestHTTPOutsidePause_ChangedCallsAndFits(t *testing.T) {
 		// 3) GET /registry/<16+-char-pod-name> (polled twice before test-1 & between tests).
 		// 4) GET /config?instanceId=<uuid> (between tests).
 		// 5) POST /graphql read-only with new UUID in JSON body (between tests).
-		// 6) GET /account?customer_id=<uuid> negative control (known entity key stays refused).
+		// 6) GET /account?customer_id=<uuid> (fresh app-made UUID answers 200;
+		//    plain-word customer_id=bob vs alice stays refused 502).
 		mCfg1 := mkRead("cfg-uuid-1", "/config/"+uuidFor(1, 1), `{"cfg":"1"}`, base.Add(1*time.Second), nil)
 		mCfg2 := mkRead("cfg-uuid-2", "/config/"+uuidFor(1, 2), `{"cfg":"2"}`, base.Add(2*time.Second), nil)
 		mCfgSolo := mkRead("cfg-solo-1", "/solo-config/"+uuidFor(2, 1), `{"solo":true}`, base.Add(3*time.Second), nil)
@@ -61,8 +62,9 @@ func TestHTTPOutsidePause_ChangedCallsAndFits(t *testing.T) {
 		mGQL.TestModeInfo.Lifetime = models.LifetimeSession
 		mGQL.TestModeInfo.Consume = models.ConsumeReuse
 		mCust := mkRead("acct-cust", "/account?customer_id="+uuidFor(5, 1), `{"customer":"A"}`, base.Add(8*time.Second), map[string]string{"customer_id": uuidFor(5, 1)})
+		mCustWord := mkRead("acct-word", "/account-word?customer_id=alice", `{"customer":"alice"}`, base.Add(9*time.Second), map[string]string{"customer_id": "alice"})
 
-		pool := []*models.Mock{mCfg1, mCfg2, mCfgSolo, mLatest, mReg, mInst, mGQL, mCust}
+		pool := []*models.Mock{mCfg1, mCfg2, mCfgSolo, mLatest, mReg, mInst, mGQL, mCust, mCustWord}
 		mm, poolNames := setupOutsidePauseStore(t, windows, []*models.Mock{t1, t2}, pool)
 		parser := httpint.New(zap.NewNop())
 
@@ -103,9 +105,13 @@ func TestHTTPOutsidePause_ChangedCallsAndFits(t *testing.T) {
 			fmt.Sprintf(`{"query":"query GetCfg { cfg }","variables":{"runId":%q}}`, uuidFor(9, 4))); st != http.StatusOK || !strings.Contains(b, `"cfg":"ok"`) {
 			t.Fatalf("gap POST /graphql read with new UUID got (%d, %q), want 200", st, b)
 		}
-		// Negative control: different customer_id in query stays refused (502).
-		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "api.joined.local", "/account?customer_id="+uuidFor(9, 5), nil, ""); st != http.StatusBadGateway {
-			t.Fatalf("gap /account?customer_id=<other> must refuse 502, got (%d, %q)", st, b)
+		// Fresh app-made UUID in customer_id answers 200 (Q18); plain-word
+		// customer_id=bob against recorded alice stays refused (502).
+		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "api.joined.local", "/account?customer_id="+uuidFor(9, 5), nil, ""); st != http.StatusOK || !strings.Contains(b, `"customer":"A"`) {
+			t.Fatalf("gap /account?customer_id=<fresh-uuid> got (%d, %q), want 200", st, b)
+		}
+		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "api.joined.local", "/account-word?customer_id=bob", nil, ""); st != http.StatusBadGateway {
+			t.Fatalf("gap /account-word?customer_id=bob must refuse 502, got (%d, %q)", st, b)
 		}
 	})
 
@@ -551,6 +557,245 @@ func TestHTTPOutsidePause_ChangedCallsAndFits(t *testing.T) {
 					t.Fatalf("%s read B must still get beta-r, got (%d, %q)", phase, st, b)
 				}
 			})
+		}
+	})
+
+	t.Run("outside_write_sensitive_and_identity_fields_startup_and_gap", func(t *testing.T) {
+		base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+		windows := []models.TestWindow{
+			{TestCase: "test-1", Start: base.Add(10 * time.Second), End: base.Add(15 * time.Second)},
+			{TestCase: "test-2", Start: base.Add(40 * time.Second), End: base.Add(45 * time.Second)},
+		}
+		t1 := makeOutsidePauseTestMock("t1", "/t/1", `{"t":1}`, base.Add(11*time.Second))
+		t2 := makeOutsidePauseTestMock("t2", "/t/2", `{"t":2}`, base.Add(41*time.Second))
+
+		for _, phase := range []string{"startup", "gap"} {
+			t.Run(phase, func(t *testing.T) {
+				ts := base.Add(2 * time.Second)
+				if phase == "gap" {
+					ts = base.Add(20 * time.Second)
+				}
+				mPay := makeOutsidePauseHTTPMock("sq-pay-1", "/v2/payments",
+					fmt.Sprintf(`{"idempotency_key":%q,"amount":500}`, uuidFor(31, 1)),
+					`{"payment_id":"pay-1"}`, ts)
+				mPD := makeOutsidePauseHTTPMock("pd-enq-1", "/v2/enqueue",
+					fmt.Sprintf(`{"dedup_key":%q,"summary":"alert"}`, uuidFor(32, 1)),
+					`{"dedup":"accepted","id":"pd-1"}`, ts.Add(time.Second))
+				mKafka := makeOutsidePauseHTTPMock("kafka-pub-1", "/topics/orders",
+					fmt.Sprintf(`{"records":[{"key":%q,"value":"v1"}]}`, uuidFor(33, 1)),
+					`{"offsets":[{"offset":10}]}`, ts.Add(2*time.Second))
+				mWelcome := makeOutsidePauseHTTPMock("welcome-1", "/v1/welcome",
+					fmt.Sprintf(`{"user_id":%q,"template":"welcome"}`, uuidFor(34, 1)),
+					`{"message_id":"msg-1"}`, ts.Add(3*time.Second))
+				mAnalytics := makeOutsidePauseHTTPMock("analytics-1", "/v1/track",
+					fmt.Sprintf(`{"userId":%q,"event":"signup"}`, uuidFor(35, 1)),
+					`{"success":true}`, ts.Add(4*time.Second))
+				mOwnerHB := makeOutsidePauseHTTPMock("owner-hb-1", "/v1/lease-hb",
+					`{"owner":"pod-a"}`, `{"ok":true}`, ts.Add(5*time.Second))
+				mDatadog := makeRealStoreHTTPMock("dd-series-1", http.MethodPost, "api.pause.local",
+					"/api/v1/series?api_key=dd-dev-key-111111111111",
+					map[string]string{"Content-Type": "application/json"},
+					`{"series":[{"metric":"cpu"}]}`, `{"status":"ok"}`, ts.Add(6*time.Second))
+				mDatadog.Spec.HTTPReq.URLParams = map[string]string{"api_key": "dd-dev-key-111111111111"}
+				mDatadog.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimeSession
+				mDatadog.TestModeInfo.IsFiltered = false
+				mDatadog.TestModeInfo.Lifetime = models.LifetimeSession
+				mDatadog.TestModeInfo.Consume = models.ConsumeReuse
+
+				pool := []*models.Mock{mPay, mPD, mKafka, mWelcome, mAnalytics, mOwnerHB, mDatadog}
+				mm, poolNames := setupOutsidePauseStore(t, windows, []*models.Mock{t1, t2}, pool)
+				parser := httpint.New(zap.NewNop())
+				mm.ServeExactPool(models.PoolKeyNone, poolNames)
+				if phase == "gap" {
+					mm.ServeExactTest("test-1", []*models.Mock{t1})
+					mm.ServeExactPoolWithTrailing("p1", poolNames, nil, nil)
+				}
+
+				if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v2/payments",
+					map[string]string{"Content-Type": "application/json"},
+					fmt.Sprintf(`{"idempotency_key":%q,"amount":500}`, uuidFor(91, 1))); st != http.StatusOK || b != `{"payment_id":"pay-1"}` {
+					t.Fatalf("%s idempotency_key got (%d, %q), want 200 pay-1", phase, st, b)
+				}
+				if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v2/enqueue",
+					map[string]string{"Content-Type": "application/json"},
+					fmt.Sprintf(`{"dedup_key":%q,"summary":"alert"}`, uuidFor(92, 1))); st != http.StatusOK || !strings.Contains(b, "pd-1") {
+					t.Fatalf("%s dedup_key got (%d, %q), want 200 pd-1", phase, st, b)
+				}
+				if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/topics/orders",
+					map[string]string{"Content-Type": "application/json"},
+					fmt.Sprintf(`{"records":[{"key":%q,"value":"v1"}]}`, uuidFor(93, 1))); st != http.StatusOK || !strings.Contains(b, "10") {
+					t.Fatalf("%s kafka records[0].key got (%d, %q), want 200", phase, st, b)
+				}
+				if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v1/welcome",
+					map[string]string{"Content-Type": "application/json"},
+					fmt.Sprintf(`{"user_id":%q,"template":"welcome"}`, uuidFor(94, 1))); st != http.StatusOK || b != `{"message_id":"msg-1"}` {
+					t.Fatalf("%s user_id UUID got (%d, %q), want 200 msg-1", phase, st, b)
+				}
+				if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v1/track",
+					map[string]string{"Content-Type": "application/json"},
+					fmt.Sprintf(`{"userId":%q,"event":"signup"}`, uuidFor(95, 1))); st != http.StatusOK || b != `{"success":true}` {
+					t.Fatalf("%s userId UUID got (%d, %q), want 200 success", phase, st, b)
+				}
+				if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v1/lease-hb",
+					map[string]string{"Content-Type": "application/json"},
+					`{"owner":"pod-b"}`); st != http.StatusOK || b != `{"ok":true}` {
+					t.Fatalf("%s owner ok heartbeat got (%d, %q), want 200 ok", phase, st, b)
+				}
+				if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/api/v1/series?api_key=dd-ci-key-222222222222",
+					map[string]string{"Content-Type": "application/json"},
+					`{"series":[{"metric":"cpu"}]}`); st != http.StatusOK || b != `{"status":"ok"}` {
+					t.Fatalf("%s datadog ?api_key= got (%d, %q), want 200 ok", phase, st, b)
+				}
+			})
+		}
+	})
+
+	t.Run("query_key_plain_word_refused_inside_and_between_tests", func(t *testing.T) {
+		base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+		windows := []models.TestWindow{
+			{TestCase: "test-1", Start: base.Add(10 * time.Second), End: base.Add(15 * time.Second)},
+			{TestCase: "test-2", Start: base.Add(40 * time.Second), End: base.Add(45 * time.Second)},
+		}
+		t1 := makeOutsidePauseTestMock("t1", "/t/1", `{"t":1}`, base.Add(11*time.Second))
+		t2 := makeOutsidePauseTestMock("t2", "/t/2", `{"t":2}`, base.Add(41*time.Second))
+
+		// Jira Server: GET /rest/api/2/user?key=alice (plain word, NOT an API key).
+		mAlice := makeRealStoreHTTPMock("jira-alice", http.MethodGet, "jira.local", "/rest/api/2/user?key=alice", nil, "", `{"user":"alice"}`, base.Add(2*time.Second))
+		mAlice.Spec.HTTPReq.URLParams = map[string]string{"key": "alice"}
+		mAlice.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimeSession
+		mAlice.TestModeInfo.IsFiltered = false
+		mAlice.TestModeInfo.Lifetime = models.LifetimeSession
+		mAlice.TestModeInfo.Consume = models.ConsumeReuse
+
+		// Two distinct API keys recorded at /multi-key: between tests a third key must refuse.
+		mKeyA := makeRealStoreHTTPMock("multi-key-a", http.MethodGet, "jira.local", "/multi-key?key=sk_live_aaaa1111bbbb2222", nil, "", `{"k":"a"}`, base.Add(3*time.Second))
+		mKeyA.Spec.HTTPReq.URLParams = map[string]string{"key": "sk_live_aaaa1111bbbb2222"}
+		mKeyA.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimeSession
+		mKeyA.TestModeInfo.IsFiltered = false
+		mKeyA.TestModeInfo.Lifetime = models.LifetimeSession
+		mKeyA.TestModeInfo.Consume = models.ConsumeReuse
+		mKeyB := makeRealStoreHTTPMock("multi-key-b", http.MethodGet, "jira.local", "/multi-key?key=sk_live_cccc3333dddd4444", nil, "", `{"k":"b"}`, base.Add(4*time.Second))
+		mKeyB.Spec.HTTPReq.URLParams = map[string]string{"key": "sk_live_cccc3333dddd4444"}
+		mKeyB.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimeSession
+		mKeyB.TestModeInfo.IsFiltered = false
+		mKeyB.TestModeInfo.Lifetime = models.LifetimeSession
+		mKeyB.TestModeInfo.Consume = models.ConsumeReuse
+
+		mm, poolNames := setupOutsidePauseStore(t, windows, []*models.Mock{t1, t2}, []*models.Mock{mAlice, mKeyA, mKeyB})
+		parser := httpint.New(zap.NewNop())
+
+		// Inside test-1: ?key=bob must NOT get Alice's profile.
+		mm.ServeExactPool(models.PoolKeyNone, poolNames)
+		mm.ServeExactTest("test-1", []*models.Mock{t1})
+		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "jira.local", "/rest/api/2/user?key=bob", nil, ""); st != http.StatusBadGateway {
+			t.Fatalf("inside test-1 ?key=bob must refuse 502, got (%d, %q)", st, b)
+		}
+
+		// Between tests (gap): ?key=bob AND third key on /multi-key must both refuse.
+		mm.ServeExactPoolWithTrailing("p1", poolNames, nil, nil)
+		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "jira.local", "/rest/api/2/user?key=bob", nil, ""); st != http.StatusBadGateway {
+			t.Fatalf("gap ?key=bob must refuse 502, got (%d, %q)", st, b)
+		}
+		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "jira.local", "/multi-key?key=sk_live_eeee5555ffff6666", nil, ""); st != http.StatusBadGateway {
+			t.Fatalf("gap /multi-key third API key must refuse 502, got (%d, %q)", st, b)
+		}
+	})
+
+	t.Run("aab_numeric_shard_startup_and_gap_all_three_statuses", func(t *testing.T) {
+		now := time.Now().UTC().Truncate(time.Second)
+		base := now.Add(-2 * time.Hour)
+		windows := []models.TestWindow{
+			{TestCase: "test-1", Start: base.Add(10 * time.Second), End: base.Add(15 * time.Second)},
+			{TestCase: "test-2", Start: base.Add(40 * time.Second), End: base.Add(45 * time.Second)},
+		}
+		t1 := makeOutsidePauseTestMock("t1", "/t/1", `{"t":1}`, base.Add(11*time.Second))
+		t2 := makeOutsidePauseTestMock("t2", "/t/2", `{"t":2}`, base.Add(41*time.Second))
+
+		for _, phase := range []string{"startup", "gap"} {
+			t.Run(phase, func(t *testing.T) {
+				tsA := base.Add(2 * time.Second)
+				tsB := base.Add(3 * time.Second)
+				if phase == "gap" {
+					tsA = base.Add(20 * time.Second)
+					tsB = base.Add(21 * time.Second)
+				}
+				mShard1 := makeOutsidePauseHTTPMock("shard-1", "/v1/reports",
+					fmt.Sprintf(`{"shard":1,"ts":%q}`, tsA.Format(time.RFC3339Nano)),
+					`{"cursor":"a"}`, tsA)
+				mShard2 := makeOutsidePauseHTTPMock("shard-2", "/v1/reports",
+					fmt.Sprintf(`{"shard":2,"ts":%q}`, tsB.Format(time.RFC3339Nano)),
+					`{"cursor":"b"}`, tsB)
+
+				mm, poolNames := setupOutsidePauseStore(t, windows, []*models.Mock{t1, t2}, []*models.Mock{mShard1, mShard2})
+				parser := httpint.New(zap.NewNop())
+				mm.ServeExactPool(models.PoolKeyNone, poolNames)
+				if phase == "gap" {
+					mm.ServeExactTest("test-1", []*models.Mock{t1})
+					mm.ServeExactPoolWithTrailing("p1", poolNames, nil, nil)
+				}
+
+				// Call 1 (shard 1): 200 {"cursor":"a"}
+				if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v1/reports",
+					map[string]string{"Content-Type": "application/json"},
+					fmt.Sprintf(`{"shard":1,"ts":%q}`, now.Format(time.RFC3339Nano))); st != http.StatusOK || b != `{"cursor":"a"}` {
+					t.Fatalf("%s shard A1 got (%d, %q), want (200, cursor:a)", phase, st, b)
+				}
+				// Call 2 (shard 1 again): in gap MUST refuse (502); at startup
+				// may only repeat shard 1's own answer or refuse -- NEVER steal shard 2.
+				stA2, bA2 := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v1/reports",
+					map[string]string{"Content-Type": "application/json"},
+					fmt.Sprintf(`{"shard":1,"ts":%q}`, now.Add(time.Second).Format(time.RFC3339Nano)))
+				if strings.Contains(bA2, `"cursor":"b"`) {
+					t.Fatalf("%s shard A2 stole shard 2's recording: (%d, %q)", phase, stA2, bA2)
+				}
+				if phase == "gap" && stA2 != http.StatusBadGateway {
+					t.Fatalf("gap shard A2 must refuse 502, got (%d, %q)", stA2, bA2)
+				}
+				if phase == "startup" && stA2 != http.StatusBadGateway && (stA2 != http.StatusOK || bA2 != `{"cursor":"a"}`) {
+					t.Fatalf("startup shard A2 must repeat own cursor:a or refuse, got (%d, %q)", stA2, bA2)
+				}
+				// Call 3 (shard 2): MUST still get its own 200 {"cursor":"b"}.
+				if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v1/reports",
+					map[string]string{"Content-Type": "application/json"},
+					fmt.Sprintf(`{"shard":2,"ts":%q}`, now.Add(2*time.Second).Format(time.RFC3339Nano))); st != http.StatusOK || b != `{"cursor":"b"}` {
+					t.Fatalf("%s shard B got (%d, %q), want (200, cursor:b)", phase, st, b)
+				}
+			})
+		}
+	})
+
+	t.Run("equal_answer_2000_heartbeats_linear_cost", func(t *testing.T) {
+		base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+		windows := []models.TestWindow{
+			{TestCase: "test-1", Start: base.Add(10 * time.Minute), End: base.Add(11 * time.Minute)},
+		}
+		t1 := makeOutsidePauseTestMock("t1", "/t/1", `{"t":1}`, base.Add(10*time.Minute+time.Second))
+		pool := make([]*models.Mock, 0, 2000)
+		for i := 0; i < 2000; i++ {
+			m := makeOutsidePauseHTTPMock(
+				fmt.Sprintf("hb-eq-%04d", i),
+				"/v1/ack-hb",
+				fmt.Sprintf(`{"seq":%d,"host":"pod-a"}`, i+1),
+				`{"ack":"accepted"}`,
+				base.Add(time.Duration(i+1)*time.Millisecond),
+			)
+			pool = append(pool, m)
+		}
+		mm, poolNames := setupOutsidePauseStore(t, windows, []*models.Mock{t1}, pool)
+		parser := httpint.New(zap.NewNop())
+		mm.ServeExactPool(models.PoolKeyNone, poolNames)
+
+		t0 := time.Now()
+		st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v1/ack-hb",
+			map[string]string{"Content-Type": "application/json"},
+			`{"seq":9999,"host":"pod-b"}`)
+		dur := time.Since(t0)
+		if st != http.StatusOK || b != `{"ack":"accepted"}` {
+			t.Fatalf("2000 equal-answer heartbeat got (%d, %q), want (200, accepted)", st, b)
+		}
+		t.Logf("EQUAL_ANSWER_2000_COST dur=%v", dur)
+		if dur > 5*time.Second {
+			t.Fatalf("2000 equal-answer heartbeat took %v (quadratic regression?)", dur)
 		}
 	})
 }

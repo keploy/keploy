@@ -4695,6 +4695,11 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 		readOnlyInput := isReadOnlyHTTPInput(input)
 		outsideLoginRoute := outsideCall && !narrowOutsideWrite && h.isOutsideLoginTokenRouteOrBody(input, schemaMatched)
 		soleOutsideLogin := outsideLoginRoute && countDistinctUnreadableLoginsAtRoute(schemaMatched, input) <= 1
+		distinctLoginCount := 0
+		if outsideLoginRoute {
+			distinctLoginCount = countDistinctLoginRecordingsAtRoute(schemaMatched, input)
+		}
+		shapeDataFree := outsideCall && !narrowOutsideWrite && isHTTPShapeDataFreeFromAnswers(input, schemaMatched)
 		for _, m := range schemaMatched {
 			if m == nil {
 				continue
@@ -4734,7 +4739,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 					continue
 				}
 				if outsideLoginRoute {
-					if lf, okCI := h.outsideCISignInFallbackAllowed(ctx, mockDb, input, liveDest, m, strictN, schemaMatched); okCI {
+					if lf, okCI := h.outsideCISignInFallbackAllowedWithCount(ctx, mockDb, input, liveDest, m, strictN, distinctLoginCount); okCI {
 						integrations.RecordUncertainAnswer(mockDb, models.UncertainAnswerNotice{
 							Protocol: "http",
 							Kind:     integrations.UncertainKindChangedValue,
@@ -4750,7 +4755,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 					filtered = append(filtered, m)
 					continue
 				}
-				if isHTTPShapeDataFreeFromAnswers(input, schemaMatched) {
+				if shapeDataFree {
 					filtered = append(filtered, m)
 					continue
 				}
@@ -7250,10 +7255,10 @@ func (h *HTTP) queryParamsMatchCtx(ctx context.Context, mockParams map[string]st
 }
 
 func (h *HTTP) queryParamsMatchWithNoise(ctx context.Context, mockParams map[string]string, reqQuery url.Values, urlNoise, mockNoise []string, mockReqNoise map[string][]string, autoDynamic bool) bool {
-	return h.queryParamsMatchWithNoiseOpts(ctx, mockParams, reqQuery, urlNoise, mockNoise, mockReqNoise, autoDynamic, false, dynamicval.Options{})
+	return h.queryParamsMatchWithNoiseOpts(ctx, mockParams, reqQuery, urlNoise, mockNoise, mockReqNoise, autoDynamic, false, dynamicval.Options{}, nil)
 }
 
-func (h *HTTP) queryParamsMatchWithNoiseOpts(ctx context.Context, mockParams map[string]string, reqQuery url.Values, urlNoise, mockNoise []string, mockReqNoise map[string][]string, autoDynamic, allowOutsideDatedQuery bool, dynOpts dynamicval.Options) bool {
+func (h *HTTP) queryParamsMatchWithNoiseOpts(ctx context.Context, mockParams map[string]string, reqQuery url.Values, urlNoise, mockNoise []string, mockReqNoise map[string][]string, autoDynamic, allowOutsideDatedQuery bool, dynOpts dynamicval.Options, allowSoleAPIKey func() bool) bool {
 	shouldIgnore := func(key string) bool {
 		return strings.HasPrefix(strings.ToLower(key), "keploy")
 	}
@@ -7376,15 +7381,18 @@ func (h *HTTP) queryParamsMatchWithNoiseOpts(ctx context.Context, mockParams map
 					}
 				}
 			}
+			if strong, ambig := isAPIKeyQueryParamName("query." + key); autoDynamic && (strong || ambig) {
+				if isKnownAPIKeyQueryParamValues("query."+key, rv[i], av[i]) && (allowSoleAPIKey == nil || allowSoleAPIKey()) {
+					continue
+				}
+				return false
+			}
 			if c := queryValueTypeClass(rv[i]); autoDynamic && c != "" && c == queryValueTypeClass(av[i]) {
 				// The param's name and the class only: its values are
 				// the application's content (a rotating token, most often).
 				if ce := h.Logger.Check(zap.DebugLevel, "http query: value treated as auto-detected dynamic"); ce != nil {
 					ce.Write(zap.String("param", models.KeyShape(key)), zap.String("type class", c))
 				}
-				continue
-			}
-			if autoDynamic && isKnownAPIKeyQueryParam("query."+key) && rv[i] != "" && av[i] != "" {
 				continue
 			}
 			return false
@@ -7444,6 +7452,19 @@ func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*m
 	if out, pinned := outsideTestPinned(ctx); pinned && out && (input.method == "GET" || input.method == "HEAD") {
 		allowOutsideDatedQuery = true
 	}
+	// Lazily evaluate whether the route carries at most one recorded API key
+	// so queryParamsMatchWithNoiseOpts only relaxes credential-shaped API-key
+	// parameters when a single key was recorded at this route (O(N) once).
+	soleAPIKeyComputed := false
+	soleAPIKeyOK := false
+	allowSoleAPIKey := func() bool {
+		if !soleAPIKeyComputed {
+			soleAPIKeyOK = soleAPIKeyRecordedAtRoute(db, unfilteredMocks, input)
+			soleAPIKeyComputed = true
+		}
+		return soleAPIKeyOK
+	}
+
 	for _, mock := range unfilteredMocks {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -7535,7 +7556,7 @@ func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*m
 		// When URLParams recorded a repeated key as a single redacted joined
 		// string while URL holds the individual redacted values, fall back to
 		// the parsed URL query parameters.
-		if !h.queryParamsMatchWithNoiseOpts(ctx, mock.Spec.HTTPReq.URLParams, reqQuery, urlNoise, mock.Noise, mock.Spec.ReqBodyNoise, autoDynamic, allowOutsideDatedQuery, pathDynOpts) {
+		if !h.queryParamsMatchWithNoiseOpts(ctx, mock.Spec.HTTPReq.URLParams, reqQuery, urlNoise, mock.Noise, mock.Spec.ReqBodyNoise, autoDynamic, allowOutsideDatedQuery, pathDynOpts, allowSoleAPIKey) {
 			matchedViaURLQuery := false
 			if (len(mock.Spec.HTTPReq.URLParams) == 0 || len(mock.Noise) > 0) && hasURLRedaction() && len(reqQuery) > 0 {
 				if recU, pErr := parseRecordedURL(mock.Spec.HTTPReq.URL); pErr == nil && recU.RawQuery != "" {
@@ -7544,7 +7565,7 @@ func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*m
 						for k, vs := range recURLQuery {
 							joined[k] = strings.Join(vs, ", ")
 						}
-						matchedViaURLQuery = h.queryParamsMatchWithNoiseOpts(ctx, joined, reqQuery, urlNoise, mock.Noise, mock.Spec.ReqBodyNoise, autoDynamic, allowOutsideDatedQuery, pathDynOpts)
+						matchedViaURLQuery = h.queryParamsMatchWithNoiseOpts(ctx, joined, reqQuery, urlNoise, mock.Noise, mock.Spec.ReqBodyNoise, autoDynamic, allowOutsideDatedQuery, pathDynOpts, allowSoleAPIKey)
 					}
 				}
 			}
@@ -9898,19 +9919,20 @@ func isOutsideWriteEntityQueryKey(diffPath string) bool {
 	return false
 }
 
-func isOutsideWriteTenantOrIdentityBodyKey(diffPath string) bool {
-	trimmed := strings.TrimPrefix(strings.ToLower(diffPath), "body.")
+// isOutsideWriteExplicitIdentityBodyKey reports whether any segment of a body.*
+// diff path is an explicit whole-name tenant/org/account/user/customer/role/scope
+// field (without substring matching such as idempotency_key, dedup_key, or key).
+func isOutsideWriteExplicitIdentityBodyKey(diffPath string) bool {
+	low := strings.ToLower(strings.TrimSpace(diffPath))
+	if !strings.HasPrefix(low, "body.") {
+		return false
+	}
+	trimmed := strings.TrimPrefix(low, "body.")
 	for _, part := range strings.Split(trimmed, ".") {
 		if br := strings.IndexByte(part, '['); br >= 0 {
 			part = part[:br]
 		}
 		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		if mismatch.IsSensitiveKey(part) {
-			return true
-		}
 		switch part {
 		case "tenant", "tenant_id", "tenantid",
 			"org", "org_id", "orgid", "organization", "organization_id",
@@ -9922,6 +9944,58 @@ func isOutsideWriteTenantOrIdentityBodyKey(diffPath string) bool {
 		}
 	}
 	return false
+}
+
+func isOutsideWriteRoutingBodyKey(diffPath string) bool {
+	low := strings.ToLower(strings.TrimSpace(diffPath))
+	if !strings.HasPrefix(low, "body.") {
+		return false
+	}
+	trimmed := strings.TrimPrefix(low, "body.")
+	for _, part := range strings.Split(trimmed, ".") {
+		if br := strings.IndexByte(part, '['); br >= 0 {
+			part = part[:br]
+		}
+		switch strings.TrimSpace(part) {
+		case "table", "topic", "queue", "operation", "action", "kind":
+			return true
+		}
+	}
+	return false
+}
+
+// outsideIdentityBodyDiffBlocked asks dynamicval before refusing an explicit
+// identity body key on an outside-of-test write, blocking only when dynamicval
+// judges the pair VerdictDifferent (never blocking app-made UUIDs/tokens or
+// Unclear values).
+func outsideIdentityBodyDiffBlocked(mockDb integrations.MockMemDb, m *models.Mock, d strictField) bool {
+	if !isOutsideWriteExplicitIdentityBodyKey(d.diff.Path) {
+		return false
+	}
+	recVal := strings.TrimSpace(unquoteStrictDiffVal(d.diff.Expected))
+	liveVal := strings.TrimSpace(unquoteStrictDiffVal(d.diff.Actual))
+	if recVal == "" || liveVal == "" {
+		return true
+	}
+	opts := dynamicval.Options{
+		FieldName:  d.diff.Path,
+		RecordedAt: recordedTimestampOf(m),
+		Now:        integrations.AppClockNow(mockDb, time.Now()),
+	}
+	v, _, _ := dynamicval.MatchFieldValueVerdict(d.diff.Path, recVal, liveVal, opts)
+	return v == dynamicval.VerdictDifferent
+}
+
+// outsideProtectedBodyDiffBlocked reports whether a body.* diff should block
+// outside-of-test receipt fallback or second look: blocks routing/operation
+// keys verbatim and explicit identity keys only when dynamicval judges them
+// VerdictDifferent (never blocking idempotency_key, dedup_key, key, or
+// app-made UUIDs in user_id/userId).
+func outsideProtectedBodyDiffBlocked(mockDb integrations.MockMemDb, m *models.Mock, d strictField) bool {
+	if isOutsideWriteRoutingBodyKey(d.diff.Path) {
+		return true
+	}
+	return outsideIdentityBodyDiffBlocked(mockDb, m, d)
 }
 
 func isOutsideWriteProtectedBodyKey(diffPath string) bool {
@@ -10486,7 +10560,7 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 			continue
 		}
 		if fastProtectedSkip && len(m.Noise) == 0 && len(m.Spec.ReqBodyNoise) == 0 && len(m.Spec.Clocks) == 0 {
-			if diffKey, differed := plainFlatJSONFirstDiffKey(recordedBody(m.Spec.HTTPReq), input.body); differed && diffKey != "" && isOutsideWriteProtectedBodyKey("body."+diffKey) {
+			if diffKey, differed := plainFlatJSONFirstDiffKey(recordedBody(m.Spec.HTTPReq), input.body); differed && diffKey != "" && isOutsideWriteRoutingBodyKey("body."+diffKey) {
 				continue
 			}
 		}
@@ -10546,7 +10620,7 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 		pureReceipt := !m.HasSpilledResponse() && isHTTPPureReceiptResponse(m.Spec.HTTPResp)
 		allAllowedValueChanges := true
 		for _, d := range diffs {
-			if d.diff.Kind != models.DiffKindValueChanged || isOutsideWriteProtectedBodyKey(d.diff.Path) || (isOutsideWriteEnvOrServiceBodyKey(d.diff.Path) && outsideEnvOrServiceDiffBlocked(mockDb, m, cands, d)) {
+			if d.diff.Kind != models.DiffKindValueChanged || outsideProtectedBodyDiffBlocked(mockDb, m, d) || (isOutsideWriteEnvOrServiceBodyKey(d.diff.Path) && outsideEnvOrServiceDiffBlocked(mockDb, m, cands, d)) {
 				allAllowedValueChanges = false
 				break
 			}

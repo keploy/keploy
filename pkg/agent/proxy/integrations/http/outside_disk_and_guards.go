@@ -212,7 +212,7 @@ func allowHTTPChangedDiffInPhase(
 	if isReadOnlyHTTPInput(input) && (integrations.OutsideTestView(mockDb) || isTrackerAheadStore(mockDb)) {
 		allReadOK := len(diffs) > 0
 		for _, d := range diffs {
-			if !outsideReadDiffValueAllowed(input, m, d, !cand.anyUnclear) {
+			if !outsideReadDiffValueAllowed(mockDb, nil, input, m, d, !cand.anyUnclear) {
 				allReadOK = false
 				break
 			}
@@ -554,20 +554,77 @@ func isHTTPShapeDataFreeFromAnswers(input *req, shapeCands []*models.Mock) bool 
 	return true
 }
 
-func isKnownAPIKeyQueryParam(fieldPath string) bool {
+func isAPIKeyQueryParamName(fieldPath string) (strong bool, ambiguous bool) {
 	low := strings.ToLower(strings.TrimSpace(fieldPath))
 	if !strings.HasPrefix(low, "query.") {
-		return false
+		return false, false
 	}
 	param := strings.TrimPrefix(low, "query.")
 	switch param {
-	case "key", "api_key", "apikey", "api-key",
-		"access_key", "accesskey", "app_id", "appid", "app_key", "appkey",
+	case "api_key", "apikey", "api-key",
+		"access_key", "accesskey", "app_key", "appkey",
 		"subscription-key", "subscription_key", "x-api-key",
-		"token", "access_token", "auth_token":
+		"access_token", "auth_token":
+		return true, false
+	case "key", "token", "app_id", "appid":
+		return false, true
+	}
+	return false, false
+}
+
+func looksLikeAPIKeyCredentialValue(v string) bool {
+	v = strings.TrimSpace(v)
+	if len(v) < 8 {
+		return false
+	}
+	if queryValueTypeClass(v) != "" {
 		return true
 	}
-	return false
+	hasDigit := false
+	hasSep := false
+	hasUpper := false
+	hasLower := false
+	hasOther := false
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		switch {
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		case c >= 'a' && c <= 'z':
+			hasLower = true
+		case c >= 'A' && c <= 'Z':
+			hasUpper = true
+		case c == '-' || c == '_' || c == '.' || c == ':':
+			hasSep = true
+		default:
+			hasOther = true
+		}
+	}
+	// Plain words (only ASCII letters, e.g. "alice", "bob", "administrator")
+	// are identifiers/usernames, never API keys.
+	if !hasDigit && !hasSep && !hasOther && !(hasUpper && hasLower) {
+		return false
+	}
+	if len(v) >= 12 && (hasDigit || hasOther || (hasSep && (hasUpper || hasLower))) {
+		return true
+	}
+	return len(v) >= 16 && hasUpper && hasLower
+}
+
+func isKnownAPIKeyQueryParamValues(fieldPath, recVal, liveVal string) bool {
+	strong, ambig := isAPIKeyQueryParamName(fieldPath)
+	if !strong && !ambig {
+		return false
+	}
+	recVal = strings.TrimSpace(recVal)
+	liveVal = strings.TrimSpace(liveVal)
+	if recVal == "" || liveVal == "" {
+		return false
+	}
+	if c := queryValueTypeClass(recVal); c != "" && c == queryValueTypeClass(liveVal) {
+		return true
+	}
+	return looksLikeAPIKeyCredentialValue(recVal) && looksLikeAPIKeyCredentialValue(liveVal)
 }
 
 func allDiffsKnownAPIKeyQueryOnly(diffs []strictField) bool {
@@ -583,7 +640,9 @@ func allDiffsKnownAPIKeyQueryOnly(diffs []strictField) bool {
 		if d.diff.Kind != models.DiffKindValueChanged {
 			return false
 		}
-		if isKnownAPIKeyQueryParam(p) {
+		recVal := unquoteStrictDiffVal(d.diff.Expected)
+		liveVal := unquoteStrictDiffVal(d.diff.Actual)
+		if isKnownAPIKeyQueryParamValues(p, recVal, liveVal) {
 			sawKey = true
 			continue
 		}
@@ -621,7 +680,8 @@ func soleAPIKeyRecordedAtRoute(mockDb integrations.MockMemDb, pool []*models.Moc
 		recQ := recordedCleanQuery(m.Spec.HTTPReq.URL, m.Spec.HTTPReq.URLParams)
 		var sig strings.Builder
 		for k, vs := range recQ {
-			if isKnownAPIKeyQueryParam("query." + k) {
+			strong, ambig := isAPIKeyQueryParamName("query." + k)
+			if strong || ambig {
 				sig.WriteString(strings.ToLower(k))
 				sig.WriteByte('=')
 				sig.WriteString(strings.Join(vs, ","))
@@ -644,7 +704,8 @@ func emitAPIKeyQueryNotice(mockDb integrations.MockMemDb, m *models.Mock, diffs 
 	}
 	field := "query.key"
 	for _, d := range diffs {
-		if isKnownAPIKeyQueryParam(d.diff.Path) {
+		strong, ambig := isAPIKeyQueryParamName(d.diff.Path)
+		if strong || ambig {
 			field = d.diff.Path
 			break
 		}

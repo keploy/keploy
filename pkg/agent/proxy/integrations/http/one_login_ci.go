@@ -707,10 +707,22 @@ func (h *HTTP) outsideCISignInFallbackAllowed(
 	n strictNoise,
 	pool []*models.Mock,
 ) (string, bool) {
+	return h.outsideCISignInFallbackAllowedWithCount(ctx, mockDb, input, live, m, n, countDistinctLoginRecordingsAtRoute(pool, input))
+}
+
+func (h *HTTP) outsideCISignInFallbackAllowedWithCount(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	input *req,
+	live destination,
+	m *models.Mock,
+	n strictNoise,
+	distinctLoginCount int,
+) (string, bool) {
 	if input == nil || m == nil || m.Spec.HTTPReq == nil || !isOutsideLoginBodyRoute(input) {
 		return "", false
 	}
-	if countDistinctLoginRecordingsAtRoute(pool, input) > 1 {
+	if distinctLoginCount > 1 {
 		return "", false
 	}
 	if hasSeenRecordedBodyPrincipalLive(mockDb, input, m) {

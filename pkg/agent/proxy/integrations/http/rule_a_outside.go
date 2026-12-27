@@ -586,13 +586,13 @@ func outsideRuleAWorkloadTokenDiff(m *models.Mock, input *req, d strictField) bo
 	return models.BothWorkloadTokens(rv, lv)
 }
 
-func outsideRuleAProtectedBodyDiff(ctx context.Context, mockDb integrations.MockMemDb, input *req, live destination, m *models.Mock, n strictNoise, cands []*models.Mock) bool {
+func outsideRuleAProtectedBodyDiff(ctx context.Context, mockDb integrations.MockMemDb, input *req, live destination, m *models.Mock, n strictNoise, cands []*models.Mock, distinctLoginCount int) bool {
 	if input == nil || m == nil || len(input.body) == 0 {
 		return false
 	}
 	diffs := strictDiff(ctx, input, live, m, n)
 	soleCISignIn := isOutsideLoginBodyRoute(input) &&
-		countDistinctLoginRecordingsAtRoute(cands, input) <= 1 &&
+		distinctLoginCount <= 1 &&
 		!hasSeenRecordedBodyPrincipalLive(mockDb, input, m)
 	for _, d := range diffs {
 		if leaf, ok := outsideLoginLeafKey(d.diff.Path); ok {
@@ -605,7 +605,7 @@ func outsideRuleAProtectedBodyDiff(ctx context.Context, mockDb integrations.Mock
 		if soleCISignIn && isOutsideCISignInBodyField(d.diff.Path) {
 			continue
 		}
-		if isOutsideWriteProtectedBodyKey(d.diff.Path) {
+		if outsideProtectedBodyDiffBlocked(mockDb, m, d) {
 			return true
 		}
 		if isOutsideWriteEnvOrServiceBodyKey(d.diff.Path) && outsideEnvOrServiceDiffBlocked(mockDb, m, cands, d) {
@@ -743,11 +743,23 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 		return true
 	}
 
+	distinctLoginComputed := false
+	distinctLoginCount := 0
+	getDistinctLoginCount := func() int {
+		if !distinctLoginComputed {
+			if isOutsideLoginBodyRoute(input) {
+				distinctLoginCount = countDistinctLoginRecordingsAtRoute(cands, input)
+			}
+			distinctLoginComputed = true
+		}
+		return distinctLoginCount
+	}
+
 	passesWall := func(m *models.Mock) bool {
 		if !passesRouteAndAuthWall(m) {
 			return false
 		}
-		if outsideRuleAProtectedBodyDiff(ctx, mockDb, input, live, m, n, cands) {
+		if outsideRuleAProtectedBodyDiff(ctx, mockDb, input, live, m, n, cands, getDistinctLoginCount()) {
 			return false
 		}
 		return true
