@@ -279,6 +279,53 @@ func TestGeneric_OutsideGapAfterTest1_AnswersUnclearAndAppMadeReadsBesideRelease
 		runReleasedAndExact(t, "tds-text-minute-no-sec", rec, live, []byte("ORDERS-EMPTY"))
 	})
 
+	t.Run("tds_gap_select_unclear_date_spellings_answered_like_released", func(t *testing.T) {
+		// Any date/time spelling judged VerdictUnclear in a between-tests read
+		// is answered where released v3.13.23 answers it (no brittle layout list).
+		cases := []struct {
+			name string
+			rec  string
+			live string
+		}{
+			{name: "us-slash-date", rec: "12/20/2026", live: "12/21/2026"},
+			{name: "compact-date-with-time", rec: "20261220 00:00:00", live: "20261221 00:00:00"},
+			{name: "us-slash-ampm-time", rec: "12/20/2026 10:00:00 AM", live: "12/21/2026 10:00:00 AM"},
+		}
+		prevLiveNow := liveNow
+		liveNow = recAt.Add(28*time.Hour + 30*time.Minute)
+		defer func() { liveNow = prevLiveNow }()
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				runReleasedAndExact(t, "tds-"+tc.name,
+					mkTDSCompactDateLiteralGapSelect(tc.rec),
+					mkTDSCompactDateLiteralGapSelect(tc.live),
+					[]byte("ORDERS-EMPTY"))
+			})
+		}
+	})
+
+	t.Run("tds_gap_select_with_different_entity_id_still_refused_after_test_1", func(t *testing.T) {
+		// VerdictDifferent (distinct short int ID or plain word name) MUST stay refused.
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		defer mm.Close()
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mOwn := mkFinalReviewBinMock("test1-own", []byte("TEST1-OWN-REQ-PAYLOAD"), []byte("TEST1-OWN-RESP"), recAt.Add(time.Second), models.LifetimePerTest)
+		mInt := mkFinalReviewBinMock("gap-tds-int-id", mkTDSIntegerDateKeyGapSelect(7), []byte("ROW-7"), recAt.Add(4*time.Second), models.LifetimeSession)
+		mWord := mkFinalReviewBinMock("gap-tds-word-id", mkTDSCompactDateLiteralGapSelect("alice"), []byte("ROW-ALICE"), recAt.Add(5*time.Second), models.LifetimeSession)
+		mm.SetMocksWithWindow([]*models.Mock{mOwn}, []*models.Mock{mInt, mWord}, recAt.Add(-time.Minute), recAt.Add(time.Hour))
+		mm.ServeExactPool(models.PoolKeyNone, []string{mInt.Name, mWord.Name})
+		mm.ServeExactTest("test-1", []*models.Mock{mOwn})
+		mm.ServeExactPool("after-test-1", []string{mInt.Name, mWord.Name})
+
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkTDSIntegerDateKeyGapSelect(9)}, mm); err == nil && ok {
+			t.Fatalf("TDS gap SELECT with different short int ID 9 vs 7 MUST be refused, got resp=%+v", resp)
+		}
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkTDSCompactDateLiteralGapSelect("bob")}, mm); err == nil && ok {
+			t.Fatalf("TDS gap SELECT with different plain word bob vs alice MUST be refused, got resp=%+v", resp)
+		}
+	})
+
 	t.Run("tds_gap_select_with_different_uuid_still_refused_after_test_1", func(t *testing.T) {
 		guidA := [16]byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x47, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01}
 		guidB := [16]byte{0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x43, 0x92, 0x11, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x02}

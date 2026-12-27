@@ -27,39 +27,28 @@ var (
 	ruleADateRe    = regexp.MustCompile(`(^|[^0-9])(?:19|20)\d{2}[-_/]?(?:0[1-9]|1[0-2])[-_/]?(?:0[1-9]|[12]\d|3[01])($|[^0-9])`)
 	ruleAUUIDRe    = regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
 	ruleALongHexRe = regexp.MustCompile(`(?i)(?:^|[:/_-])([0-9a-f]{8,})\b`)
-
-	tdsDateOrTimeSlotLayouts = []string{
-		time.RFC3339Nano,
-		"2006-01-02",
-		"20060102",
-		"2006-01",
-		"2006-01-02 15:04:05.999999999",
-		"2006-01-02T15:04:05.999999999",
-		"2006-01-02 15:04:05.999999999Z07:00",
-		"2006-01-02 15:04:05.999999999 -07:00",
-		"2006-01-02 15:04",
-		"2006-01-02T15:04",
-		"2006-01-02 15:04Z07:00",
-		"2006-01-02T15:04Z07:00",
-		"2006-01-02 15:04 -07:00",
-		"01-02-2006 15:04:05.999999999",
-		"01-02-2006",
-		"15:04:05.999999999",
-	}
 )
 
-func isTDSDateOrTimeSlotValue(s string) bool {
-	s = strings.TrimSpace(s)
-	if len(s) < 7 || len(s) > 64 {
+// isOutsideShortEntityID reports whether s is a short letter-prefixed entity
+// code (1-3 ASCII letters followed by digits, len <= 8, e.g. U7, U11, C42)
+// so SQL Server gap reads for another customer code never cross onto U7's row.
+func isOutsideShortEntityID(s string) bool {
+	if len(s) < 2 || len(s) > 8 {
 		return false
 	}
-	for _, layout := range tdsDateOrTimeSlotLayouts {
-		if _, err := time.Parse(layout, s); err == nil {
-			return true
+	i := 0
+	for i < len(s) && ((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z')) {
+		i++
+	}
+	if i == 0 || i > 3 || i == len(s) {
+		return false
+	}
+	for ; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
 		}
 	}
-	_, _, ok := dynamicval.ParseExtraDateForm(s)
-	return ok
+	return true
 }
 
 // tryGenericOutsideExactDiskMock checks the on-disk app-start index for an
@@ -2095,9 +2084,13 @@ func outsideRuleAViolatesReadFilterOnlyOneGuard(mockDb integrations.MockMemDb, c
 			!integrations.AllowOutsideRecordingChangedValueWithKind(mockDb, cand, v, k, false, false) {
 			return true
 		}
+		// Any between-tests read whose changed value is judged AppMinted or
+		// Unclear is answered where v3.13.23 answers it (one notice per shape),
+		// regardless of date/time spelling; VerdictDifferent (distinct
+		// customer/entity IDs), short TDS entity codes (e.g. U7 vs U11), and
+		// TDS foreign UUIDs above stay refused.
 		if v != dynamicval.VerdictDifferent &&
-			(!isTDSSlot || v != dynamicval.VerdictUnclear ||
-				(isTDSDateOrTimeSlotValue(recSlots[i].val) && isTDSDateOrTimeSlotValue(liveSlots[i].val))) {
+			(!isTDSSlot || !isOutsideShortEntityID(recSlots[i].val) || !isOutsideShortEntityID(liveSlots[i].val)) {
 			continue
 		}
 		diffIdxs = append(diffIdxs, i)
