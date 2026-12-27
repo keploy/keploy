@@ -7826,8 +7826,8 @@ func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock, t
 		}
 	} else if updatedNewKind {
 		m.bumpRevisionKind(newK)
-		cleanPayload := !promotedUnf && old.Name == new.Name && old.TestModeInfo.IsFiltered == new.TestModeInfo.IsFiltered &&
-			sameMockPayloadExceptSortAndFilter(old, new)
+		samePayload := !promotedUnf && old.Name == new.Name && sameMockPayloadExceptSortAndFilter(old, new)
+		cleanPayload := samePayload && old.TestModeInfo.IsFiltered == new.TestModeInfo.IsFiltered
 		if cleanPayload {
 			m.bumpSessionCleanUpdateKind(newK)
 		} else {
@@ -7839,7 +7839,7 @@ func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock, t
 			} else {
 				m.bumpOutsidePoolRevisionKind(newK)
 			}
-		} else if !cleanPayload {
+		} else if !samePayload {
 			m.bumpOutsidePoolRevisionKind(newK)
 		}
 	}

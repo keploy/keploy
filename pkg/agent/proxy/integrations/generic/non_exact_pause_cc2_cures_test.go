@@ -172,6 +172,9 @@ func (w *slowPathMockManager) BaseMockDb() integrations.MockMemDb { return w.Moc
 func (w *slowPathMockManager) StagingGenerationByKind(models.Kind) uint64 {
 	return 0
 }
+func (w *slowPathMockManager) OutsideTestPool(models.Kind) ([]*models.Mock, bool) {
+	return nil, false
+}
 
 // TestB1_ClosedWindowAsyncInWindowWriteServed_RealMockManager verifies that in
 // default mode (ExactServing == false, ExactMatching == true), an async write

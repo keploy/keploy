@@ -157,6 +157,9 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 				if snap == nil {
 					return false, nil, nil
 				}
+				if attempt == 1 {
+					genericStagedSnapHits.Add(1)
+				}
 
 				// 1. Ahead recordings (next-test owned): literal byte-for-byte
 				// exact match only, single-use via delete door.
@@ -249,6 +252,35 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					if !outsideClockDate && (matched == nil || (exactIsUsed && !pause0Repeat)) {
 						if respDisk, okDisk := tryGenericOutsideExactDiskMock(ctx, logger, mockDb, reqBuff, sentReq, false); okDisk {
 							return true, respDisk, nil
+						}
+					}
+					// Default mode right after CloseActiveTestWindow: a late
+					// async write from the test that just ended still gets its
+					// own unused in-window recording before the gap pause guard
+					// runs, matching the non-exact slow path.
+					if matched == nil && genericIsNonExactWindowClosed(mockDb) && len(snap.pool) > 0 {
+						var closedOwn []*models.Mock
+						for _, m := range snap.pool {
+							if m == nil || isRefusedMock(refused, m) || cache.isUsed(m.Name) {
+								continue
+							}
+							if isNonExactClosedWindowOwnCandidate(mockDb, m) {
+								closedOwn = append(closedOwn, m)
+							}
+						}
+						if len(closedOwn) > 0 {
+							if !dynBaseOptsReady {
+								dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
+								dynBaseOptsReady = true
+							}
+							dynOut := findDynamicValMatchOutcomeWithOpts(ctx, closedOwn, reqBuff, mockDb, dynBaseOpts, logger)
+							if dynOut.index != -1 {
+								matched = closedOwn[dynOut.index]
+								outsideBindings = dynOut.bindings
+								outsideScopeKey = dynOut.scopeKey
+								outsideHasScope = dynOut.hasScope
+								changedOutsideMatch = true
+							}
 						}
 					}
 					// If the only exact literal match is already used, check
