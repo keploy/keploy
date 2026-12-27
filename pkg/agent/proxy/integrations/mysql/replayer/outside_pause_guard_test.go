@@ -1639,7 +1639,7 @@ func TestMySQL_OutsidePauseGuard_OpenTestUUIDStatusOnlyCrossPauseAndInboundFilte
 		}
 		close(start)
 		wg.Wait()
-		if !((ids[0] == 701 && ids[1] == 702) || (ids[0] == 702 && ids[1] == 701)) {
+		if (ids[0] != 701 || ids[1] != 702) && (ids[0] != 702 || ids[1] != 701) {
 			t.Fatalf("scoped mock replay concurrent inserts must claim distinct ids {701,702}, got %v", ids)
 		}
 	})
