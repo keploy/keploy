@@ -4,6 +4,8 @@ import (
 	"context"
 	"strconv"
 	"testing"
+
+	"go.keploy.io/server/v3/pkg/models/mysql"
 )
 
 func sqsJSONMock(name, target string, status int, respBody string) *Mock {
@@ -436,3 +438,290 @@ func (noopDeliveryPayloadSource) LoadPayload(context.Context, PayloadAt) (*Mock,
 }
 func (noopDeliveryPayloadSource) SetPayloadMutator(PayloadMutator) {}
 func (noopDeliveryPayloadSource) PayloadMutator() PayloadMutator   { return nil }
+
+func mysqlQueryDeliveryMock(name, query string) *Mock {
+	m := &Mock{
+		Version: "api.keploy.io/v1beta1",
+		Name:    name,
+		Kind:    MySQL,
+		Spec: MockSpec{
+			Metadata: map[string]string{
+				"type":             "mocks",
+				"requestOperation": "COM_QUERY",
+				"lifetime":         MetadataLifetimePerTest,
+			},
+			MySQLRequests: []mysql.Request{
+				{
+					PacketBundle: mysql.PacketBundle{
+						Header:  &mysql.PacketInfo{Type: "COM_QUERY"},
+						Message: &mysql.QueryPacket{Query: query},
+					},
+				},
+			},
+		},
+	}
+	m.DeriveLifetime()
+	return m
+}
+
+func mysqlExecDeliveryMock(name, storedQuery string, byValue bool) *Mock {
+	var msg any = &mysql.StmtExecutePacket{StatementID: 1}
+	if byValue {
+		msg = mysql.StmtExecutePacket{StatementID: 1}
+	}
+	req := mysql.Request{
+		PacketBundle: mysql.PacketBundle{
+			Header:  &mysql.PacketInfo{Type: "COM_STMT_EXECUTE"},
+			Message: msg,
+		},
+	}
+	if storedQuery != "" {
+		req.SetStoredQuery(storedQuery)
+	}
+	m := &Mock{
+		Version: "api.keploy.io/v1beta1",
+		Name:    name,
+		Kind:    MySQL,
+		Spec: MockSpec{
+			Metadata: map[string]string{
+				"type":             "mocks",
+				"requestOperation": "COM_STMT_EXECUTE",
+				"lifetime":         MetadataLifetimePerTest,
+			},
+			MySQLRequests: []mysql.Request{req},
+		},
+	}
+	m.DeriveLifetime()
+	return m
+}
+
+func TestIsMessageDelivery_MySQLSkipLocked(t *testing.T) {
+	cases := []struct {
+		name string
+		mock *Mock
+		want bool
+	}{
+		{
+			name: "COM_QUERY FOR UPDATE SKIP LOCKED",
+			mock: mysqlQueryDeliveryMock("my-for-upd", "SELECT id, payload FROM jobs WHERE status = 'pending' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED"),
+			want: true,
+		},
+		{
+			name: "COM_QUERY FOR SHARE SKIP LOCKED",
+			mock: mysqlQueryDeliveryMock("my-for-share", "SELECT id FROM jobs WHERE status = 'pending' LIMIT 1 FOR SHARE SKIP LOCKED"),
+			want: true,
+		},
+		{
+			name: "COM_QUERY lowercase FOR UPDATE OF tbl SKIP LOCKED",
+			mock: mysqlQueryDeliveryMock("my-of-tbl", "select id from jobs for update of jobs skip locked"),
+			want: true,
+		},
+		{
+			name: "COM_QUERY FOR SHARE OF qualified tables SKIP LOCKED",
+			mock: mysqlQueryDeliveryMock("my-of-multi", "SELECT j.id FROM db.jobs j JOIN tasks t ON t.job_id = j.id FOR SHARE OF db.jobs, `tasks` SKIP LOCKED"),
+			want: true,
+		},
+		{
+			name: "COM_QUERY multiline with block and dash comments inside locking clause",
+			mock: mysqlQueryDeliveryMock("my-comments", "SELECT id\nFROM jobs\nFOR /* lock */ UPDATE -- row lock\nSKIP /* non-blocking */ LOCKED"),
+			want: true,
+		},
+		{
+			name: "COM_QUERY hash comment inside locking clause",
+			mock: mysqlQueryDeliveryMock("my-hash-comment", "SELECT id FROM jobs FOR UPDATE # hash comment\nSKIP LOCKED"),
+			want: true,
+		},
+		{
+			name: "COM_QUERY executable comment SKIP LOCKED",
+			mock: mysqlQueryDeliveryMock("my-exec-comment", "SELECT id FROM jobs FOR UPDATE /*!80001 SKIP LOCKED */"),
+			want: true,
+		},
+		{
+			name: "COM_QUERY MariaDB LOCK IN SHARE MODE SKIP LOCKED",
+			mock: mysqlQueryDeliveryMock("my-mariadb-share", "SELECT id FROM jobs LIMIT 1 LOCK IN SHARE MODE SKIP LOCKED"),
+			want: true,
+		},
+		{
+			name: "COM_QUERY CTE with FOR UPDATE SKIP LOCKED",
+			mock: mysqlQueryDeliveryMock("my-cte", "WITH next_job AS (SELECT id FROM jobs WHERE status='new' LIMIT 1 FOR UPDATE SKIP LOCKED) SELECT * FROM next_job"),
+			want: true,
+		},
+		{
+			name: "COM_QUERY subquery with FOR UPDATE SKIP LOCKED",
+			mock: mysqlQueryDeliveryMock("my-subq", "DELETE FROM jobs WHERE id IN (SELECT id FROM jobs LIMIT 1 FOR UPDATE SKIP LOCKED)"),
+			want: true,
+		},
+		{
+			name: "COM_QUERY escaped backslash before closing quote then FOR UPDATE SKIP LOCKED",
+			mock: mysqlQueryDeliveryMock("my-esc-bs", `SELECT '\\' FROM jobs LIMIT 1 FOR UPDATE SKIP LOCKED`),
+			want: true,
+		},
+		{
+			name: "COM_QUERY LegacyQuery fallback FOR UPDATE SKIP LOCKED",
+			mock: func() *Mock {
+				m := mysqlQueryDeliveryMock("my-legacy", "")
+				m.Spec.MySQLRequests[0].Message = &mysql.QueryPacket{LegacyQuery: "SELECT id FROM jobs LIMIT 1 FOR UPDATE SKIP LOCKED"}
+				m.DeriveLifetime()
+				return m
+			}(),
+			want: true,
+		},
+		{
+			name: "COM_STMT_EXECUTE pointer FOR UPDATE SKIP LOCKED",
+			mock: mysqlExecDeliveryMock("my-exec-upd", "SELECT id FROM jobs WHERE queue = ? LIMIT 1 FOR UPDATE SKIP LOCKED", false),
+			want: true,
+		},
+		{
+			name: "COM_STMT_EXECUTE pointer FOR SHARE SKIP LOCKED",
+			mock: mysqlExecDeliveryMock("my-exec-share", "SELECT id FROM jobs WHERE queue = ? LIMIT 1 FOR SHARE SKIP LOCKED", false),
+			want: true,
+		},
+		{
+			name: "COM_STMT_EXECUTE value FOR UPDATE SKIP LOCKED",
+			mock: mysqlExecDeliveryMock("my-exec-val", "SELECT id FROM jobs LIMIT 1 FOR UPDATE SKIP LOCKED", true),
+			want: true,
+		},
+		// Negative cases
+		{
+			name: "plain SELECT without locking clause",
+			mock: mysqlQueryDeliveryMock("my-plain-select", "SELECT id FROM jobs WHERE status = 'pending' LIMIT 1"),
+			want: false,
+		},
+		{
+			name: "plain FOR UPDATE without SKIP LOCKED",
+			mock: mysqlQueryDeliveryMock("my-plain-for-upd", "SELECT id FROM jobs WHERE id = 1 FOR UPDATE"),
+			want: false,
+		},
+		{
+			name: "plain FOR SHARE without SKIP LOCKED",
+			mock: mysqlQueryDeliveryMock("my-plain-for-share", "SELECT id FROM jobs WHERE id = 1 FOR SHARE"),
+			want: false,
+		},
+		{
+			name: "FOR UPDATE NOWAIT is not SKIP LOCKED",
+			mock: mysqlQueryDeliveryMock("my-nowait", "SELECT id FROM jobs WHERE id = 1 FOR UPDATE NOWAIT"),
+			want: false,
+		},
+		{
+			name: "LOCK IN SHARE MODE without SKIP LOCKED",
+			mock: mysqlQueryDeliveryMock("my-lock-share-mode", "SELECT id FROM jobs WHERE id = 1 LOCK IN SHARE MODE"),
+			want: false,
+		},
+		{
+			name: "single-quoted string literal containing FOR UPDATE SKIP LOCKED",
+			mock: mysqlQueryDeliveryMock("my-str-single", "SELECT 'FOR UPDATE SKIP LOCKED' FROM jobs"),
+			want: false,
+		},
+		{
+			name: "escaped single-quoted string literal containing FOR UPDATE SKIP LOCKED",
+			mock: mysqlQueryDeliveryMock("my-str-escaped", `SELECT 'it\'s FOR UPDATE SKIP LOCKED' FROM jobs`),
+			want: false,
+		},
+		{
+			name: "double-quoted string literal containing FOR UPDATE SKIP LOCKED",
+			mock: mysqlQueryDeliveryMock("my-str-double", `SELECT "FOR UPDATE SKIP LOCKED" FROM jobs`),
+			want: false,
+		},
+		{
+			name: "backtick identifier containing FOR UPDATE SKIP LOCKED",
+			mock: mysqlQueryDeliveryMock("my-backtick", "SELECT `FOR UPDATE SKIP LOCKED` FROM jobs"),
+			want: false,
+		},
+		{
+			name: "block comment containing FOR UPDATE SKIP LOCKED",
+			mock: mysqlQueryDeliveryMock("my-blk-comment", "SELECT id FROM jobs /* FOR UPDATE SKIP LOCKED */"),
+			want: false,
+		},
+		{
+			name: "dash line comment containing FOR UPDATE SKIP LOCKED",
+			mock: mysqlQueryDeliveryMock("my-dash-comment", "SELECT id FROM jobs -- FOR UPDATE SKIP LOCKED"),
+			want: false,
+		},
+		{
+			name: "hash line comment containing FOR UPDATE SKIP LOCKED",
+			mock: mysqlQueryDeliveryMock("my-hash-only", "SELECT id FROM jobs # FOR UPDATE SKIP LOCKED"),
+			want: false,
+		},
+		{
+			name: "identifier skip_locked with plain FOR UPDATE",
+			mock: mysqlQueryDeliveryMock("my-ident-skip", "SELECT skip_locked FROM jobs FOR UPDATE"),
+			want: false,
+		},
+		{
+			name: "semicolon separates FOR UPDATE from SKIP LOCKED identifiers",
+			mock: mysqlQueryDeliveryMock("my-semi", "SELECT id FROM jobs FOR UPDATE; SELECT skip, locked FROM t"),
+			want: false,
+		},
+		{
+			name: "COM_STMT_PREPARE with FOR UPDATE SKIP LOCKED is not delivery",
+			mock: func() *Mock {
+				m := &Mock{
+					Version: "api.keploy.io/v1beta1",
+					Name:    "my-prepare",
+					Kind:    MySQL,
+					Spec: MockSpec{
+						Metadata: map[string]string{
+							"type":             "mocks",
+							"requestOperation": "COM_STMT_PREPARE",
+							"lifetime":         MetadataLifetimePerTest,
+						},
+						MySQLRequests: []mysql.Request{
+							{
+								PacketBundle: mysql.PacketBundle{
+									Header:  &mysql.PacketInfo{Type: "COM_STMT_PREPARE"},
+									Message: &mysql.StmtPreparePacket{Query: "SELECT id FROM jobs LIMIT 1 FOR UPDATE SKIP LOCKED"},
+								},
+							},
+						},
+					},
+				}
+				m.DeriveLifetime()
+				return m
+			}(),
+			want: false,
+		},
+		{
+			name: "COM_STMT_EXECUTE plain SELECT is not delivery",
+			mock: mysqlExecDeliveryMock("my-exec-plain", "SELECT id FROM jobs WHERE id = ?", false),
+			want: false,
+		},
+		{
+			name: "COM_STMT_EXECUTE without stored query is not delivery",
+			mock: mysqlExecDeliveryMock("my-exec-empty", "", false),
+			want: false,
+		},
+		{
+			name: "LifetimeSession MySQL SKIP LOCKED is not delivery",
+			mock: func() *Mock {
+				m := mysqlQueryDeliveryMock("my-session", "SELECT id FROM jobs LIMIT 1 FOR UPDATE SKIP LOCKED")
+				m.TestModeInfo.Lifetime = LifetimeSession
+				return m
+			}(),
+			want: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsMessageDelivery(tc.mock); got != tc.want {
+				t.Fatalf("IsMessageDelivery(%s) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+
+	// On-disk / IndexEntryFrom must preserve MySQL SKIP LOCKED delivery flag.
+	src := noopDeliveryPayloadSource{}
+	onDiskYes := mysqlQueryDeliveryMock("my-ondisk-yes", "SELECT id FROM jobs LIMIT 1 FOR UPDATE SKIP LOCKED")
+	onDiskYes.LeavePayloadOnDisk(src, PayloadAt{Name: onDiskYes.Name})
+	if !IsMessageDelivery(onDiskYes) {
+		t.Fatal("on-disk MySQL SKIP LOCKED delivery must preserve IsMessageDelivery=true after LeavePayloadOnDisk")
+	}
+	if !IsMessageDelivery(onDiskYes.IndexEntryFrom(src)) {
+		t.Fatal("IndexEntryFrom copy of MySQL SKIP LOCKED delivery must preserve IsMessageDelivery=true")
+	}
+	onDiskNo := mysqlQueryDeliveryMock("my-ondisk-no", "SELECT id FROM jobs LIMIT 1")
+	onDiskNo.LeavePayloadOnDisk(src, PayloadAt{Name: onDiskNo.Name})
+	if IsMessageDelivery(onDiskNo) {
+		t.Fatal("on-disk plain MySQL SELECT must remain IsMessageDelivery=false")
+	}
+}

@@ -5,6 +5,8 @@ import (
 	"encoding/xml"
 	"net/url"
 	"strings"
+
+	"go.keploy.io/server/v3/pkg/models/mysql"
 )
 
 // RegisterMessageDelivery declares, for mocks of kind, which per-test mocks
@@ -57,6 +59,15 @@ func (m *Mock) cacheMessageDeliveryState() {
 		}
 	case KAFKA:
 		// Always cache Kafka mocks so hot consume paths never re-parse JSON frames.
+	case MySQL:
+		// Only cache positive MySQL SKIP LOCKED deliveries so ordinary MySQL
+		// mocks keep TestModeInfo.messageDeliveryState at deliveryUnknown (0)
+		// while SKIP LOCKED deliveries are preserved across on-disk elision.
+		if !isMySQLSkipLockedDelivery(m) {
+			return
+		}
+		m.TestModeInfo.messageDeliveryState = deliveryYes
+		return
 	default:
 		return
 	}
@@ -128,8 +139,308 @@ func isBuiltInMessageDelivery(m *Mock) (isDelivery bool, cacheable bool) {
 		), true
 	case KAFKA:
 		return isKafkaFetchDelivery(m)
+	case MySQL:
+		return isMySQLSkipLockedDelivery(m), true
 	default:
 		return false, true
+	}
+}
+
+// isMySQLSkipLockedDelivery reports whether m is a recorded MySQL query or
+// prepared-statement execution carrying a SKIP LOCKED row-locking clause
+// (e.g. SELECT ... FOR UPDATE SKIP LOCKED, FOR SHARE SKIP LOCKED, WITH ...
+// (SELECT ... FOR UPDATE SKIP LOCKED) ..., or MariaDB LOCK IN SHARE MODE
+// SKIP LOCKED). Matching PostgreSQL's isRecordedLockingRead semantics, plain
+// FOR UPDATE / FOR SHARE / NOWAIT and COM_STMT_PREPARE return false.
+func isMySQLSkipLockedDelivery(m *Mock) bool {
+	if m == nil || m.Kind != MySQL || len(m.Spec.MySQLRequests) == 0 {
+		return false
+	}
+	for i := range m.Spec.MySQLRequests {
+		req := &m.Spec.MySQLRequests[i]
+		var query string
+		switch qp := req.Message.(type) {
+		case *mysql.QueryPacket:
+			if qp == nil {
+				continue
+			}
+			query = qp.Query
+			if query == "" {
+				query = qp.LegacyQuery
+			}
+		case mysql.QueryPacket:
+			query = qp.Query
+			if query == "" {
+				query = qp.LegacyQuery
+			}
+		case *mysql.StmtExecutePacket:
+			if qp == nil {
+				continue
+			}
+			query = req.StoredQuery()
+		case mysql.StmtExecutePacket:
+			query = req.StoredQuery()
+		default:
+			continue
+		}
+		if mysqlSQLHasSkipLocked(query) {
+			return true
+		}
+	}
+	return false
+}
+
+// mysqlSQLHasSkipLocked scans a MySQL SQL statement for a SKIP LOCKED locking
+// clause (FOR {UPDATE|SHARE} [OF tbl [, tbl]...] SKIP LOCKED or MariaDB
+// LOCK IN SHARE MODE SKIP LOCKED), ignoring string literals, quoted
+// identifiers, and comments while unwrapping MySQL /*! ... */ executable
+// comments. Single-pass O(N) with zero allocations.
+func mysqlSQLHasSkipLocked(sql string) bool {
+	if !containsASCIIFold(sql, "skip") {
+		return false
+	}
+	const (
+		tokEOF uint8 = iota
+		tokWord
+		tokIdent
+		tokString
+		tokPunct
+	)
+	const (
+		stNone uint8 = iota
+		stFor
+		stForMode
+		stOfExpectTbl
+		stOfAfterTbl
+		stOfExpectQual
+		stOfAfterQual
+		stLock
+		stLockIn
+		stLockInShare
+		stLockInShareMode
+		stSkip
+	)
+
+	n := len(sql)
+	i := 0
+	nextTok := func() (kind uint8, word string, punct byte) {
+		for i < n {
+			ch := sql[i]
+			if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f' || ch == '\v' {
+				i++
+				continue
+			}
+			// Hash line comment: # ... \n
+			if ch == '#' {
+				if nl := strings.IndexByte(sql[i+1:], '\n'); nl < 0 {
+					i = n
+				} else {
+					i += nl + 2
+				}
+				continue
+			}
+			// MySQL dash line comment: -- followed by whitespace/control or EOF.
+			if ch == '-' && i+1 < n && sql[i+1] == '-' && (i+2 >= n || isMySQLDashCommentDelim(sql[i+2])) {
+				if nl := strings.IndexByte(sql[i+2:], '\n'); nl < 0 {
+					i = n
+				} else {
+					i += nl + 3
+				}
+				continue
+			}
+			// Block comment /* ... */ or MySQL executable comment /*!80001 ... */.
+			if ch == '/' && i+1 < n && sql[i+1] == '*' {
+				if i+2 < n && sql[i+2] == '!' {
+					i += 3
+					for i < n && sql[i] >= '0' && sql[i] <= '9' {
+						i++
+					}
+					continue
+				}
+				end := strings.Index(sql[i+2:], "*/")
+				if end < 0 {
+					i = n
+					return tokEOF, "", 0
+				}
+				i += end + 4
+				continue
+			}
+			// Closing delimiter of an unwrapped MySQL executable comment.
+			if ch == '*' && i+1 < n && sql[i+1] == '/' {
+				i += 2
+				continue
+			}
+			// Single-quoted string literal.
+			if ch == '\'' {
+				i++
+				for i < n {
+					if sql[i] == '\\' && i+1 < n {
+						i += 2
+						continue
+					}
+					if sql[i] == '\'' {
+						if i+1 < n && sql[i+1] == '\'' {
+							i += 2
+							continue
+						}
+						i++
+						break
+					}
+					i++
+				}
+				return tokString, "", 0
+			}
+			// Double-quoted string literal or ANSI identifier.
+			if ch == '"' {
+				i++
+				for i < n {
+					if sql[i] == '\\' && i+1 < n {
+						i += 2
+						continue
+					}
+					if sql[i] == '"' {
+						if i+1 < n && sql[i+1] == '"' {
+							i += 2
+							continue
+						}
+						i++
+						break
+					}
+					i++
+				}
+				return tokIdent, "", 0
+			}
+			// Backtick-quoted identifier.
+			if ch == '`' {
+				i++
+				for i < n {
+					if sql[i] == '`' {
+						if i+1 < n && sql[i+1] == '`' {
+							i += 2
+							continue
+						}
+						i++
+						break
+					}
+					i++
+				}
+				return tokIdent, "", 0
+			}
+			// Unquoted keyword or identifier.
+			if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' {
+				start := i
+				i++
+				for i < n {
+					c := sql[i]
+					if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' {
+						i++
+						continue
+					}
+					break
+				}
+				return tokWord, sql[start:i], 0
+			}
+			i++
+			return tokPunct, "", ch
+		}
+		return tokEOF, "", 0
+	}
+
+	restart := func(kind uint8, word string) uint8 {
+		if kind == tokWord {
+			if strings.EqualFold(word, "FOR") {
+				return stFor
+			}
+			if strings.EqualFold(word, "LOCK") {
+				return stLock
+			}
+		}
+		return stNone
+	}
+
+	state := stNone
+	for {
+		kind, word, punct := nextTok()
+		if kind == tokEOF {
+			return false
+		}
+		switch state {
+		case stNone:
+			state = restart(kind, word)
+		case stFor:
+			if kind == tokWord && (strings.EqualFold(word, "UPDATE") || strings.EqualFold(word, "SHARE")) {
+				state = stForMode
+			} else {
+				state = restart(kind, word)
+			}
+		case stForMode:
+			if kind == tokWord && strings.EqualFold(word, "SKIP") {
+				state = stSkip
+			} else if kind == tokWord && strings.EqualFold(word, "OF") {
+				state = stOfExpectTbl
+			} else {
+				state = restart(kind, word)
+			}
+		case stOfExpectTbl:
+			if kind == tokWord || kind == tokIdent {
+				state = stOfAfterTbl
+			} else {
+				state = restart(kind, word)
+			}
+		case stOfAfterTbl:
+			if kind == tokPunct && punct == '.' {
+				state = stOfExpectQual
+			} else if kind == tokPunct && punct == ',' {
+				state = stOfExpectTbl
+			} else if kind == tokWord && strings.EqualFold(word, "SKIP") {
+				state = stSkip
+			} else {
+				state = restart(kind, word)
+			}
+		case stOfExpectQual:
+			if kind == tokWord || kind == tokIdent {
+				state = stOfAfterQual
+			} else {
+				state = restart(kind, word)
+			}
+		case stOfAfterQual:
+			if kind == tokPunct && punct == ',' {
+				state = stOfExpectTbl
+			} else if kind == tokWord && strings.EqualFold(word, "SKIP") {
+				state = stSkip
+			} else {
+				state = restart(kind, word)
+			}
+		case stLock:
+			if kind == tokWord && strings.EqualFold(word, "IN") {
+				state = stLockIn
+			} else {
+				state = restart(kind, word)
+			}
+		case stLockIn:
+			if kind == tokWord && strings.EqualFold(word, "SHARE") {
+				state = stLockInShare
+			} else {
+				state = restart(kind, word)
+			}
+		case stLockInShare:
+			if kind == tokWord && strings.EqualFold(word, "MODE") {
+				state = stLockInShareMode
+			} else {
+				state = restart(kind, word)
+			}
+		case stLockInShareMode:
+			if kind == tokWord && strings.EqualFold(word, "SKIP") {
+				state = stSkip
+			} else {
+				state = restart(kind, word)
+			}
+		case stSkip:
+			if kind == tokWord && strings.EqualFold(word, "LOCKED") {
+				return true
+			}
+			state = restart(kind, word)
+		}
 	}
 }
 
