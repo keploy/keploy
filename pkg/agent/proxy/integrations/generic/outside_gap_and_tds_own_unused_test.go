@@ -72,6 +72,40 @@ func mkTDSTVPInsert(guid [16]byte) []byte {
 	return mkCand2TDSMultiPacket(0x03, body, 4096)
 }
 
+func mkTDSGapDateTime2Param(paramName string, t time.Time) []byte {
+	t = t.UTC()
+	var b []byte
+	nameU16 := mkCand2UTF16LE(paramName)
+	b = append(b, byte(len(nameU16)/2))
+	b = append(b, nameU16...)
+	b = append(b, 0x00) // StatusFlags
+	b = append(b, 0x2a) // DATETIME2TYPE
+	b = append(b, 7)    // scale = 7 (100ns ticks)
+	b = append(b, 8)    // actLen = 5 bytes time + 3 bytes days
+	midnight := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
+	ticks := uint64(t.Sub(midnight).Nanoseconds() / 100)
+	b = append(b,
+		byte(ticks),
+		byte(ticks>>8),
+		byte(ticks>>16),
+		byte(ticks>>24),
+		byte(ticks>>32),
+	)
+	// Days from 0001-01-01 to 1970-01-01 is 719162 (avoids time.Duration 292y overflow).
+	days := uint32(719162 + midnight.Unix()/86400)
+	b = append(b, byte(days), byte(days>>8), byte(days>>16))
+	return b
+}
+
+func mkTDSDateTime2GapSelect(col string, t time.Time) []byte {
+	body := mkCand2RPCProcHeader(10) // sp_executesql
+	sql := "SELECT id, job_name, payload_digest, status_flag FROM dbo.scheduled_jobs WHERE tenant_scope = N'prod-us-east' AND " + col + " >= @p0"
+	body = append(body, mkCand2RPCNVarCharParam(sql)...)
+	body = append(body, mkCand2RPCNVarCharParam("@p0 datetime2")...)
+	body = append(body, mkTDSGapDateTime2Param("@p0", t)...)
+	return mkCand2TDSMultiPacket(0x03, body, 4096)
+}
+
 func mkTDSQuartzTicksPoll(ticks int64) []byte {
 	body := mkCand2RPCProcHeader(10)
 	body = append(body, mkCand2RPCNVarCharParam("SELECT TOP (10) TRIGGER_NAME, TRIGGER_GROUP, NEXT_FIRE_TIME, PRIORITY FROM dbo.QRTZ_TRIGGERS WHERE SCHED_NAME = N'DefaultQuartzScheduler' AND TRIGGER_STATE = N'WAITING' AND NEXT_FIRE_TIME <= @p1 ORDER BY NEXT_FIRE_TIME ASC")...)
@@ -160,6 +194,33 @@ func TestGeneric_OutsideGapAfterTest1_AnswersUnclearAndAppMadeReadsBesideRelease
 		rec := mkTDSQuartzTicksPoll(639024264000000000)
 		live := mkTDSQuartzTicksPoll(639024264450000000)
 		runReleasedAndExact(t, "quartz-ticks", rec, live, []byte("QRTZ-EMPTY"))
+	})
+
+	t.Run("tds_gap_select_date_add_days_minus_7_another_day", func(t *testing.T) {
+		// ASP.NET Core / EF Core BackgroundService polling WHERE CreatedAt >= @p0
+		// with DateTime.UtcNow.Date.AddDays(-7), replayed on another day (verdict Unclear).
+		recParam := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+		liveParam := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)
+		rec := mkTDSDateTime2GapSelect("CreatedAt", recParam)
+		live := mkTDSDateTime2GapSelect("CreatedAt", liveParam)
+		prevLiveNow := liveNow
+		liveNow = recAt.Add(28*time.Hour + 30*time.Minute)
+		defer func() { liveNow = prevLiveNow }()
+		runReleasedAndExact(t, "tds-date-add-days-minus-7", rec, live, []byte("JOBS-EMPTY"))
+	})
+
+	t.Run("tds_gap_select_minute_rounded_time_40s_later", func(t *testing.T) {
+		// EF Core BackgroundService polling WHERE NextRunAt <= @p0 with time cut
+		// to the minute: recorded at second 5 (10:00:05 -> 10:00:00), replayed at
+		// second 45 (10:02:45 -> 10:02:00, >10s behind live clock, verdict Unclear).
+		recParam := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+		liveParam := time.Date(2026, 12, 27, 10, 2, 0, 0, time.UTC)
+		rec := mkTDSDateTime2GapSelect("NextRunAt", recParam)
+		live := mkTDSDateTime2GapSelect("NextRunAt", liveParam)
+		prevLiveNow := liveNow
+		liveNow = time.Date(2026, 12, 27, 10, 2, 45, 0, time.UTC)
+		defer func() { liveNow = prevLiveNow }()
+		runReleasedAndExact(t, "tds-minute-rounded-time", rec, live, []byte("JOBS-EMPTY"))
 	})
 
 	t.Run("tds_gap_select_with_different_uuid_still_refused_after_test_1", func(t *testing.T) {

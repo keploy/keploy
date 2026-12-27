@@ -27,7 +27,31 @@ var (
 	ruleADateRe    = regexp.MustCompile(`(^|[^0-9])(?:19|20)\d{2}[-_/]?(?:0[1-9]|1[0-2])[-_/]?(?:0[1-9]|[12]\d|3[01])($|[^0-9])`)
 	ruleAUUIDRe    = regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
 	ruleALongHexRe = regexp.MustCompile(`(?i)(?:^|[:/_-])([0-9a-f]{8,})\b`)
+
+	tdsDateOrTimeSlotLayouts = []string{
+		time.RFC3339Nano,
+		"2006-01-02",
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02T15:04:05.999999999",
+		"2006-01-02 15:04:05.999999999Z07:00",
+		"2006-01-02 15:04:05.999999999 -07:00",
+		"15:04:05.999999999",
+	}
 )
+
+func isTDSDateOrTimeSlotValue(s string) bool {
+	s = strings.TrimSpace(s)
+	if len(s) < 8 || len(s) > 64 {
+		return false
+	}
+	for _, layout := range tdsDateOrTimeSlotLayouts {
+		if _, err := time.Parse(layout, s); err == nil {
+			return true
+		}
+	}
+	_, _, ok := dynamicval.ParseExtraDateForm(s)
+	return ok
+}
 
 // tryGenericOutsideExactDiskMock checks the on-disk app-start index for an
 // exact outside recording before falling back to in-memory used repeats.
@@ -2062,7 +2086,9 @@ func outsideRuleAViolatesReadFilterOnlyOneGuard(mockDb integrations.MockMemDb, c
 			!integrations.AllowOutsideRecordingChangedValueWithKind(mockDb, cand, v, k, false, false) {
 			return true
 		}
-		if v != dynamicval.VerdictDifferent && (!isTDSSlot || v != dynamicval.VerdictUnclear) {
+		if v != dynamicval.VerdictDifferent &&
+			(!isTDSSlot || v != dynamicval.VerdictUnclear ||
+				(isTDSDateOrTimeSlotValue(recSlots[i].val) && isTDSDateOrTimeSlotValue(liveSlots[i].val))) {
 			continue
 		}
 		diffIdxs = append(diffIdxs, i)

@@ -2364,7 +2364,7 @@ func tdsSetUUIDBelongsToOtherMock(db integrations.MockMemDb, echo *genericDynami
 	echo.mu.Unlock()
 	if !scanned {
 		built := make(map[string]string, 64)
-		_, _ = integrations.RangeAllRecordedSetRequestsOnly(db, func(name string, load func() (*models.Mock, error)) bool {
+		whole, rangeErr := integrations.RangeAllRecordedSetRequestsOnly(db, func(name string, load func() (*models.Mock, error)) bool {
 			if len(built) >= maxTDSSetUUIDOwners {
 				return false
 			}
@@ -2393,7 +2393,7 @@ func tdsSetUUIDBelongsToOtherMock(db integrations.MockMemDb, echo *genericDynami
 			return true
 		})
 		echo.mu.Lock()
-		if echo.epoch == echoEpoch {
+		if echo.epoch == echoEpoch && whole && rangeErr == nil {
 			if !echo.tdsSetUUIDScanned {
 				echo.tdsSetUUIDOwners = built
 				echo.tdsSetUUIDScanned = true
