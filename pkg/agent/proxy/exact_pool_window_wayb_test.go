@@ -721,7 +721,7 @@ func wayBServeCall(
 			t.Fatalf("DeleteFilteredMock(%s) returned false", picked.Name)
 		}
 	} else {
-		mm.MarkMockAsUsed(picked.Name, models.MockState{Name: picked.Name})
+		mm.MarkMockAsUsed(*picked)
 	}
 	return picked.Name, true
 }
