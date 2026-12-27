@@ -4490,7 +4490,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	carryAttr := newCarryOverAttribution(testCases)
 	carryAttr.bootListed = len(setupBoot) > 0
 	if r.exact != nil {
-		carryAttr.isWorker = r.exact.isWorker
+		carryAttr.isIdleWorker = r.exact.isIdleWorker
 	}
 	// stoppedEarly records that a cycle exited before every test it intended to
 	// run had produced a verdict. The counters cannot express this on their own:

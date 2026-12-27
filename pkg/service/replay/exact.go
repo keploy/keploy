@@ -878,6 +878,11 @@ func (p *exactPlan) isWorker(name string) bool {
 	return ok
 }
 
+// isIdleWorker reports whether name is an idle worker-scope mock (models.IsIdleAnswer).
+func (p *exactPlan) isIdleWorker(name string) bool {
+	return p != nil && p.idle[name]
+}
+
 // takeWorker moves, of the mocks consumed before the set's first test that
 // partitionInitialConsumed would re-arm (rearm), the worker-scope ones into
 // counted (the startup consumption, counted as consumed): the agent spent
@@ -1702,6 +1707,12 @@ func (p *exactPlan) promoteSyncStartupPool(cutoff time.Time, testCases []*models
 			p.workerSet = make(map[string]struct{})
 		}
 		p.workerSet[name] = struct{}{}
+		if models.IsIdleAnswer(mk) {
+			if p.idle == nil {
+				p.idle = make(map[string]bool)
+			}
+			p.idle[name] = true
+		}
 		if p.optional == nil {
 			p.optional = make(map[string]bool)
 		}
