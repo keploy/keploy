@@ -600,11 +600,28 @@ func (w *ExactPoolWindow) StreamOffHeapCohort(m *MockManager, kind models.Kind, 
 // call's read view) for deferred giant cohorts in bounded chunks without
 // inserting them into m.startup.
 func (w *ExactPoolWindow) StreamOffHeapCohortIn(m *MockManager, v *exactView, kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
+	_, _, err := w.streamOffHeapCohortPrimaryIn(m, v, kind, keys, chunkSize, nil, visit)
+	return err
+}
+
+// streamOffHeapCohortPrimaryIn streams non-deferred off-heap outside-pool mocks
+// visible in v (the call's read view) in bounded chunks while recording the
+// exact global indexes of any mocks whose metadata name matches deferName
+// without decoding them.
+func (w *ExactPoolWindow) streamOffHeapCohortPrimaryIn(
+	m *MockManager,
+	v *exactView,
+	kind models.Kind,
+	keys []string,
+	chunkSize int,
+	deferName func(name string) bool,
+	visit func(chunk []*models.Mock) bool,
+) ([]uint32, bool, error) {
 	if !w.isActiveFor(m) || len(keys) == 0 || !ExactPoolKeyPagedKind(kind) {
-		return nil
+		return nil, false, nil
 	}
 	if v == nil {
-		return nil
+		return nil, false, nil
 	}
 	if chunkSize <= 0 {
 		chunkSize = 2048
@@ -612,7 +629,7 @@ func (w *ExactPoolWindow) StreamOffHeapCohortIn(m *MockManager, v *exactView, ki
 	w.mu.Lock()
 	if !w.isActiveFor(m) || w.pinnedKinds[kind] {
 		w.mu.Unlock()
-		return nil
+		return nil, false, nil
 	}
 	setGen := m.setGen.Load()
 	pubGen := w.publishGen.Load()
@@ -628,7 +645,7 @@ func (w *ExactPoolWindow) StreamOffHeapCohortIn(m *MockManager, v *exactView, ki
 	}
 	w.mu.Unlock()
 	if len(missingKeys) == 0 {
-		return nil
+		return nil, false, nil
 	}
 
 	useReqKeys := !ExactPoolWindowKeyKind(kind) && integrations.ExactPoolRequestKeyKind(kind)
@@ -636,20 +653,20 @@ func (w *ExactPoolWindow) StreamOffHeapCohortIn(m *MockManager, v *exactView, ki
 	if useReqKeys {
 		idxs, err := w.store.LookupRequestKeyGlobalIdxs(kind, missingKeys)
 		if err != nil {
-			return err
+			return nil, false, err
 		}
 		unionIdxs = idxs
 	} else {
 		for _, k := range missingKeys {
 			idxs, err := w.store.LookupWindowKeyGlobalIdxs(k)
 			if err != nil {
-				return err
+				return nil, false, err
 			}
 			unionIdxs = append(unionIdxs, idxs...)
 		}
 	}
 	if len(unionIdxs) == 0 {
-		return nil
+		return nil, false, nil
 	}
 	if len(unionIdxs) > 1 {
 		slices.Sort(unionIdxs)
@@ -665,17 +682,18 @@ func (w *ExactPoolWindow) StreamOffHeapCohortIn(m *MockManager, v *exactView, ki
 	}
 	w.mu.Unlock()
 	if len(offIdxs) == 0 {
-		return nil
+		return nil, false, nil
 	}
 
 	var batch []uint32
+	var deferred []uint32
 	for _, g := range offIdxs {
 		if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
-			return nil
+			return nil, false, nil
 		}
 		meta, ok, err := w.store.LookupEntryMetaAt(int(g))
 		if err != nil {
-			return err
+			return nil, false, err
 		}
 		if !ok || meta.Kind != kind || !w.hasPoolEntry(meta.Name, meta.PlaceTsNano) {
 			continue
@@ -686,15 +704,19 @@ func (w *ExactPoolWindow) StreamOffHeapCohortIn(m *MockManager, v *exactView, ki
 		if startupHasName(m, meta.Name) {
 			continue
 		}
+		if deferName != nil && meta.Name != "" && deferName(meta.Name) {
+			deferred = append(deferred, g)
+			continue
+		}
 		batch = append(batch, g)
 		if len(batch) >= chunkSize {
 			decoded, err := w.store.LoadGlobalIdxsWithIdx(batch)
 			batch = batch[:0]
 			if err != nil {
-				return err
+				return nil, false, err
 			}
 			if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
-				return nil
+				return nil, false, nil
 			}
 			chunk := make([]*models.Mock, 0, len(decoded))
 			for _, im := range decoded {
@@ -705,17 +727,17 @@ func (w *ExactPoolWindow) StreamOffHeapCohortIn(m *MockManager, v *exactView, ki
 				chunk = append(chunk, im.Mock)
 			}
 			if len(chunk) > 0 && !visit(chunk) {
-				return nil
+				return deferred, true, nil
 			}
 		}
 	}
 	if len(batch) > 0 {
 		decoded, err := w.store.LoadGlobalIdxsWithIdx(batch)
 		if err != nil {
-			return err
+			return nil, false, err
 		}
 		if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
-			return nil
+			return nil, false, nil
 		}
 		chunk := make([]*models.Mock, 0, len(decoded))
 		for _, im := range decoded {
@@ -725,11 +747,58 @@ func (w *ExactPoolWindow) StreamOffHeapCohortIn(m *MockManager, v *exactView, ki
 			stampPoolWindowMock(im.Mock, im.GlobalIdx, setGen)
 			chunk = append(chunk, im.Mock)
 		}
-		if len(chunk) > 0 {
-			visit(chunk)
+		if len(chunk) > 0 && !visit(chunk) {
+			return deferred, true, nil
 		}
 	}
-	return nil
+	return deferred, false, nil
+}
+
+// streamOffHeapCohortIdxs decodes and yields only the specific off-heap global
+// indexes deferred by streamOffHeapCohortPrimaryIn in bounded chunks.
+func (w *ExactPoolWindow) streamOffHeapCohortIdxs(
+	m *MockManager,
+	kind models.Kind,
+	idxs []uint32,
+	chunkSize int,
+	visit func(chunk []*models.Mock) bool,
+) (bool, error) {
+	if !w.isActiveFor(m) || len(idxs) == 0 || !ExactPoolKeyPagedKind(kind) {
+		return false, nil
+	}
+	if chunkSize <= 0 {
+		chunkSize = 2048
+	}
+	setGen := m.setGen.Load()
+	pubGen := w.publishGen.Load()
+	for pos := 0; pos < len(idxs); pos += chunkSize {
+		if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
+			return false, nil
+		}
+		end := pos + chunkSize
+		if end > len(idxs) {
+			end = len(idxs)
+		}
+		decoded, err := w.store.LoadGlobalIdxsWithIdx(idxs[pos:end])
+		if err != nil {
+			return false, err
+		}
+		if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
+			return false, nil
+		}
+		chunk := make([]*models.Mock, 0, len(decoded))
+		for _, im := range decoded {
+			if im.Mock == nil || im.Mock.Kind != kind {
+				continue
+			}
+			stampPoolWindowMock(im.Mock, im.GlobalIdx, setGen)
+			chunk = append(chunk, im.Mock)
+		}
+		if len(chunk) > 0 && !visit(chunk) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // AdmitServedMock inserts one giant-cohort served mock into m.startup so
