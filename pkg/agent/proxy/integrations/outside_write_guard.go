@@ -2168,15 +2168,22 @@ func DecideOutsideChangedCallStreamWithFallback[T any](
 			if mk == nil {
 				return
 			}
-			if sawLost != nil && mk.Name != "" {
+			isLost := false
+			if lostByName != nil && mk.Name != "" {
 				if _, tracked := lostByName[mk.Name]; tracked {
-					sawLost[mk.Name] = struct{}{}
+					isLost = true
+					if sawLost != nil {
+						sawLost[mk.Name] = struct{}{}
+					}
 				}
 			}
 			if col != nil {
 				col.Add(cand)
 			}
-			if trackReleased && (fb.Eligible == nil || fb.Eligible(cand)) {
+			// Never re-select a candidate that already lost an atomic claim on
+			// an earlier attempt for bestReleased (even if fb.Better does not
+			// filter IsUsed), while keeping it in col.Add for shape classification.
+			if !isLost && trackReleased && (fb.Eligible == nil || fb.Eligible(cand)) {
 				if !hasBestReleased || fb.Better(cand, bestReleased) {
 					bestReleased = cand
 					hasBestReleased = true
@@ -2262,12 +2269,15 @@ func unwrapResidentOutsideStagedRanger(db MockMemDb) ResidentOutsideStagedRanger
 			return r
 		}
 		var next MockMemDb
-		if u, ok := db.(rootMockMemDbUnwrapper); ok {
-			next = u.RootMockMemDb()
+		// Peel one wrapper layer at a time (BaseMockDb before RootMockMemDb)
+		// so scopedMockDb and heldScope are never bypassed by jumping straight
+		// to the root MockManager.
+		if bp, ok := db.(baseProvider); ok {
+			next = bp.BaseMockDb()
 		}
 		if next == nil || next == db {
-			if bp, ok := db.(baseProvider); ok {
-				next = bp.BaseMockDb()
+			if u, ok := db.(rootMockMemDbUnwrapper); ok {
+				next = u.RootMockMemDb()
 			}
 		}
 		if next == nil || next == db {
@@ -2278,14 +2288,25 @@ func unwrapResidentOutsideStagedRanger(db MockMemDb) ResidentOutsideStagedRanger
 	return nil
 }
 
+// RangeResidentOutsideStaged invokes ResidentOutsideStagedRanger on db (if
+// implemented by db or an immediate wrapper) without promoting off-heap mocks.
+func RangeResidentOutsideStaged(db MockMemDb, kind models.Kind, visit func(*models.Mock) bool) {
+	if visit == nil {
+		return
+	}
+	if ranger := unwrapResidentOutsideStagedRanger(db); ranger != nil {
+		ranger.RangeResidentOutsideStaged(kind, visit)
+	}
+}
+
 // StreamWindowOutsideChangedCall is the single shared off-heap fallback walk
 // for all request-key-paged parsers when a changed write fits no exact
 // recording on a giant (>4,096) differing cohort. It feeds any already-resident
 // candidates first (plus any staged resident recordings omitted as spent by
 // OutsideTestPool via ResidentOutsideStagedRanger), then streams the remaining
 // off-heap staged cohort via StreamWindowOffHeapCohortStaged in bounded chunks
-// (keeping O(1) fallback memory: at most one released winner plus
-// OutsidePauseCollector's bounded slots) and applies
+// (keeping O(1) fallback memory: at most one released winner, O(resident) dedup
+// map, plus OutsidePauseCollector's bounded slots) and applies
 // DecideOutsideChangedCallStreamWithFallback.
 func StreamWindowOutsideChangedCall[T any](
 	db MockMemDb,
@@ -2309,29 +2330,34 @@ func StreamWindowOutsideChangedCall[T any](
 	}
 	ranger := unwrapResidentOutsideStagedRanger(db)
 	return DecideOutsideChangedCallStreamWithFallback(db, inOpenTest, req, fb, func(add func(T)) error {
-		var seen map[string]struct{}
-		markSeen := func(name string) bool {
+		// residentSeen tracks ONLY the small O(resident) set (resident +
+		// RangeResidentOutsideStaged). Off-heap chunks only check membership
+		// without inserting into residentSeen so giant 6,000-30,000 off-heap
+		// cohorts keep strict O(1) extra memory (StreamWindowOffHeapCohortStaged
+		// already deduplicates global indexes via slices.Compact).
+		var residentSeen map[string]struct{}
+		markResidentSeen := func(name string) bool {
 			if name == "" {
 				return false
 			}
-			if seen == nil {
-				seen = make(map[string]struct{}, len(resident)+8)
+			if residentSeen == nil {
+				residentSeen = make(map[string]struct{}, len(resident)+8)
 			}
-			if _, dup := seen[name]; dup {
+			if _, dup := residentSeen[name]; dup {
 				return true
 			}
-			seen[name] = struct{}{}
+			residentSeen[name] = struct{}{}
 			return false
 		}
 		for i := range resident {
 			if mk := req.MockOf(resident[i]); mk != nil && mk.Name != "" {
-				markSeen(mk.Name)
+				markResidentSeen(mk.Name)
 			}
 			add(resident[i])
 		}
 		if ranger != nil {
 			ranger.RangeResidentOutsideStaged(kind, func(mk *models.Mock) bool {
-				if mk == nil || markSeen(mk.Name) {
+				if mk == nil || markResidentSeen(mk.Name) {
 					return true
 				}
 				if cand, ok := wrap(mk); ok {
@@ -2345,8 +2371,13 @@ func StreamWindowOutsideChangedCall[T any](
 		}
 		return StreamWindowOffHeapCohortStaged(db, kind, keys, chunkSize, func(chunk []*models.Mock) bool {
 			for _, mk := range chunk {
-				if mk == nil || markSeen(mk.Name) {
+				if mk == nil {
 					continue
+				}
+				if residentSeen != nil && mk.Name != "" {
+					if _, dup := residentSeen[mk.Name]; dup {
+						continue
+					}
 				}
 				if cand, ok := wrap(mk); ok {
 					add(cand)

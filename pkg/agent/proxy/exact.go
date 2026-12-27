@@ -8166,11 +8166,17 @@ func (m *MockManager) rangeResidentOutsideStagedIn(v *exactView, kind models.Kin
 	var held map[string]struct{}
 	seenName := make(map[string]struct{}, 16)
 	var seenPtr map[*models.Mock]struct{}
+	isPerTestMock := func(mk *models.Mock) bool {
+		return mk.TestModeInfo.IsFiltered || mk.TestModeInfo.Lifetime == models.LifetimePerTest
+	}
 	emit := func(mk *models.Mock, checkServes bool) bool {
 		if mk == nil || (kind != "" && mk.Kind != kind) {
 			return true
 		}
 		if v == nil {
+			if isPerTestMock(mk) {
+				return true
+			}
 			if checkServes && stTree != nil && !stTree.serves(mk) {
 				if mk.Name != "" {
 					if held == nil {
@@ -8188,6 +8194,9 @@ func (m *MockManager) rangeResidentOutsideStagedIn(v *exactView, kind models.Kin
 				return true
 			}
 			if v.atAppStart {
+				if isPerTestMock(mk) && !mk.IsProtocolPhase() && !v.isWorker(mk.Name) && !v.isReusableWorkerMock(mk) && (v.bg == nil || !v.bg.inPool(mk.Name)) {
+					return true
+				}
 				if checkServes && stTree != nil && !stTree.serves(mk) {
 					if mk.Name != "" {
 						if held == nil {
@@ -8235,9 +8244,14 @@ func (m *MockManager) rangeResidentOutsideStagedIn(v *exactView, kind models.Kin
 			}
 		}
 	}
-	for _, mk := range m.treeValues(m.filteredTree(), kind) {
-		if !emit(mk, false) {
-			return
+	// Never scan filteredTree in default unscoped mode (v == nil) or at app
+	// start (v.atAppStart): filteredTree holds per-test LifetimePerTest
+	// recordings that must never leak into outside-of-test fallback walks.
+	if v != nil && !v.atAppStart {
+		for _, mk := range m.treeValues(m.filteredTree(), kind) {
+			if !emit(mk, false) {
+				return
+			}
 		}
 	}
 	for _, mk := range m.treeValues(m.unfilteredTree(), kind) {

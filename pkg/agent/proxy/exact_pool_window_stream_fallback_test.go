@@ -819,3 +819,166 @@ func TestStreamWindowOutsideChangedCall_ConcurrentCallers_NoDoubleMark(t *testin
 	}
 	t.Logf("STREAM_FALLBACK_CONCURRENT callers=%d unique=%d errs=0", callers, len(seen))
 }
+
+// TestStreamWindowOutsideChangedCall_NeverLeaksPerTestFilteredMocks proves
+// R1-B1: per-test LifetimePerTest / IsFiltered recordings in m.filteredTree()
+// are NEVER emitted by RangeResidentOutsideStaged or served by
+// StreamWindowOutsideChangedCall in default unscoped mode (v == nil) OR in
+// exact mode at app start (v.atAppStart), between tests (gap), or inside an
+// open test.
+func TestStreamWindowOutsideChangedCall_NeverLeaksPerTestFilteredMocks(t *testing.T) {
+	base := time.Date(2026, 12, 27, 11, 0, 0, 0, time.UTC)
+	t1Start := base.Add(1 * time.Minute)
+	t1End := base.Add(2 * time.Minute)
+	t2Start := base.Add(5 * time.Minute)
+	t2End := base.Add(6 * time.Minute)
+
+	outsideMock := makeStreamFallbackWriteMock(
+		"out-pool-1", "k:leak-check", "login-a", "db-1", "req=out", "OK", base.Add(5*time.Second),
+	)
+	perTest1 := makeStreamFallbackWriteMock(
+		"test1-filtered-secret", "k:leak-check", "login-a", "db-1", "req=t1", `{"secret":"t1"}`, t1Start.Add(time.Second),
+	)
+	perTest1.TestModeInfo.IsFiltered = true
+	perTest1.TestModeInfo.Lifetime = models.LifetimePerTest
+
+	perTest2 := makeStreamFallbackWriteMock(
+		"test2-filtered-secret", "k:leak-check", "login-a", "db-1", "req=t2", `{"secret":"t2"}`, t2Start.Add(time.Second),
+	)
+	perTest2.TestModeInfo.IsFiltered = true
+	perTest2.TestModeInfo.Lifetime = models.LifetimePerTest
+
+	collectNames := func(db integrations.MockMemDb) map[string]bool {
+		got := make(map[string]bool)
+		integrations.RangeResidentOutsideStaged(db, models.GENERIC, func(mk *models.Mock) bool {
+			if mk != nil {
+				got[mk.Name] = true
+			}
+			return true
+		})
+		return got
+	}
+
+	// 1. Default unscoped mode (v == nil): filteredTree mocks must NEVER leak.
+	mmUnscoped := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mmUnscoped.Close)
+	mmUnscoped.SetMocksWithWindow([]*models.Mock{perTest1, perTest2}, []*models.Mock{outsideMock}, models.BaseTime, t2End.Add(time.Hour))
+	gotUnscoped := collectNames(mmUnscoped)
+	if gotUnscoped["test1-filtered-secret"] || gotUnscoped["test2-filtered-secret"] {
+		t.Fatalf("v==nil leaked per-test filtered mocks: %v", gotUnscoped)
+	}
+	if !gotUnscoped["out-pool-1"] {
+		t.Fatalf("v==nil missed outside pool mock: %v", gotUnscoped)
+	}
+
+	// 2. Exact serving: app-start (v.atAppStart), gap, and open test.
+	mmExact := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mmExact.Close)
+	mmExact.SeedRecordedWindows([]models.TestWindow{
+		{TestCase: "test-1", Start: t1Start, End: t1End},
+		{TestCase: "test-2", Start: t2Start, End: t2End},
+	})
+	mmExact.SetMocksWithWindow([]*models.Mock{perTest1, perTest2}, []*models.Mock{outsideMock}, models.BaseTime, t2End.Add(time.Hour))
+	mmExact.ServeExactBackground(models.RecordedWithS12Routing, []string{"out-pool-1"}, nil)
+	mmExact.ServeExactPoolAtStart("app-start", []string{"out-pool-1"})
+
+	for _, phase := range []struct {
+		name string
+		prep func()
+	}{
+		{"atAppStart", func() {}},
+		{"openTest", func() { mmExact.ServeExactTest("test-1", []string{"test1-filtered-secret"}) }},
+		{"gap", func() { mmExact.ServeExactPool("gap-1", []string{"out-pool-1"}) }},
+	} {
+		phase.prep()
+		got := collectNames(mmExact)
+		if got["test1-filtered-secret"] || got["test2-filtered-secret"] {
+			t.Fatalf("exact %s leaked per-test filtered mocks: %v", phase.name, got)
+		}
+		if !got["out-pool-1"] {
+			t.Fatalf("exact %s missed outside pool mock: %v", phase.name, got)
+		}
+	}
+	t.Logf("STREAM_FALLBACK_B1_NO_FILTERED_LEAK ok=true")
+}
+
+// TestStreamWindowOutsideChangedCall_ScopedMockDbAndLostClaimRetry proves:
+//  1. R1-B2: scopedMockDb implements ResidentOutsideStagedRanger (honoring
+//     passThrough/heldScope AND unscoped worker isolation without jumping
+//     straight to root MockManager).
+//  2. R1-FA1: a candidate that loses an atomic claim in AdmitAndMark is never
+//     re-selected for bestReleased on retry attempts even when fb.Better does
+//     not filter IsUsed, while staying visible to OutsidePauseCollector for
+//     shape classification.
+func TestStreamWindowOutsideChangedCall_ScopedMockDbAndLostClaimRetry(t *testing.T) {
+	base := time.Date(2026, 12, 27, 11, 30, 0, 0, time.UTC)
+	m1 := makeStreamFallbackWriteMock("rec-01", "k:fa1", "login-a", "db-1", "a=1", "OK", base.Add(1*time.Second))
+	m2 := makeStreamFallbackWriteMock("rec-02", "k:fa1", "login-a", "db-1", "a=2", "OK", base.Add(2*time.Second))
+
+	// Part 1 (B2): scopedMockDb isolation when a worker has an open test
+	// (outside=false -> RangeResidentOutsideStaged yields 0 mocks) vs
+	// passThrough exact-serving mode (preserves wrapped store).
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SetMocksWithWindow(nil, []*models.Mock{m1, m2}, models.BaseTime, base.Add(time.Hour))
+	mm.ArmExactMatching(true)
+	scoped := workerScoped(t, mm, []string{"rec-01"}, []string{"rec-01", "rec-02"})
+	var openWorkerSeen int
+	integrations.RangeResidentOutsideStaged(scoped, models.GENERIC, func(*models.Mock) bool {
+		openWorkerSeen++
+		return true
+	})
+	if openWorkerSeen != 0 {
+		t.Fatalf("scopedMockDb with open worker scope leaked %d outside mocks, want 0", openWorkerSeen)
+	}
+	mm.ServeExactPool("gap-0", []string{"rec-01", "rec-02"})
+	var passThroughSeen int
+	integrations.RangeResidentOutsideStaged(scoped, models.GENERIC, func(*models.Mock) bool {
+		passThroughSeen++
+		return true
+	})
+	if passThroughSeen != 2 {
+		t.Fatalf("scopedMockDb passThrough saw %d mocks, want 2", passThroughSeen)
+	}
+
+	// Part 2 (FA1): naive fb.Better ignores IsUsed (always prefers lower name),
+	// while AdmitAndMark refuses rec-01 as already claimed. Helper must skip
+	// rec-01 from bestReleased on retry and serve rec-02 on attempt 2.
+	attempts := 0
+	req := integrations.OutsideChangedCallRequest[*models.Mock]{
+		ShapeKey:    "k:fa1",
+		Diffs:       []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictDifferent}},
+		State:       integrations.NewOutsidePauseState(),
+		MockOf:      func(m *models.Mock) *models.Mock { return m },
+		Fits:        func(*models.Mock) bool { return false },
+		AnswerBytes: streamFallbackRespBody,
+	}
+	fb := integrations.OutsideReleasedFallback[*models.Mock]{
+		Better: func(cand, best *models.Mock) bool {
+			// Intentionally naive: ignores IsUsed and always prefers lower name.
+			return cand.Name < best.Name
+		},
+		AdmitAndMark: func(dec integrations.OutsidePauseDecision[*models.Mock]) bool {
+			attempts++
+			return dec.Mock != nil && dec.Mock.Name != "rec-01"
+		},
+	}
+	dec, err := integrations.DecideOutsideChangedCallStreamWithFallback(
+		mm, false, req, fb,
+		func(add func(*models.Mock)) error {
+			add(m1)
+			add(m2)
+			return nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("DecideOutsideChangedCallStreamWithFallback: %v", err)
+	}
+	if dec.Action != integrations.OutsidePauseAsToday || dec.Mock == nil || dec.Mock.Name != "rec-02" {
+		t.Fatalf("FA1 retry picked action=%v mock=%v, want AsToday + rec-02", dec.Action, dec.Mock)
+	}
+	if attempts != 2 {
+		t.Fatalf("FA1 expected 2 AdmitAndMark attempts (lose rec-01, win rec-02), got %d", attempts)
+	}
+	t.Logf("STREAM_FALLBACK_B2_FA1_OK passThrough=%d attempts=%d winner=%s", passThroughSeen, attempts, dec.Mock.Name)
+}
