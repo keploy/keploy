@@ -350,3 +350,135 @@ func TestGeneric_TwoID_ConcurrentTwoCallers_Race(t *testing.T) {
 		}
 	}
 }
+
+// TestGeneric_TwoID_SpentUUID_And_ExactMatchingSuppressed_NoEndlessLoop
+// proves with a strict 2-second deadline that when every recording belonging
+// to UUID A is already spent in the store (both data-carrying and status-only
+// shapes, and also after a PII-masked answer activates ExactMatchingSuppressed),
+// the outside write matching loop terminates immediately without spinning.
+func TestGeneric_TwoID_SpentUUID_And_ExactMatchingSuppressed_NoEndlessLoop(t *testing.T) {
+	logger := zap.NewNop()
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	liveBase := base.Add(2*time.Hour + 30*time.Minute)
+
+	const (
+		uuidA = "11111111-1111-4111-8111-111111111111"
+		uuidB = "22222222-2222-4222-8222-222222222222"
+	)
+	sql := "INSERT INTO twoid_spent_log(worker_id, ts, seq) OUTPUT INSERTED.n VALUES (@p1, @p2, @p3)"
+	mkReq := func(uid string, ts time.Time, seq int64) []byte {
+		return mkTDSExecSQLThreeParams(sql, false, 0, uid, ts.Format(time.RFC3339), seq)
+	}
+	runWithDeadline := func(t *testing.T, label string, req []byte, mm *proxy.MockManager) (bool, []models.Payload, error) {
+		t.Helper()
+		type res struct {
+			ok   bool
+			resp []models.Payload
+			err  error
+		}
+		done := make(chan res, 1)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		go func() {
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{req}, mm)
+			done <- res{ok: ok, resp: resp, err: err}
+		}()
+		select {
+		case r := <-done:
+			if ctx.Err() != nil {
+				t.Fatalf("%s: hit 2s deadline (possible endless loop): %v", label, ctx.Err())
+			}
+			return r.ok, r.resp, r.err
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s: exceeded 2s deadline (endless loop on spent UUID)", label)
+			return false, nil, nil
+		}
+	}
+
+	t.Run("all_uuid_a_spent_in_store_data_and_status_within_2s", func(t *testing.T) {
+		a1 := mkFinalReviewBinMock("spent-a1", mkReq(uuidA, base.Add(1*time.Second), 101), mkTwoIDRowResp("A-1"), base.Add(1*time.Second), models.LifetimeSession)
+		a2 := mkFinalReviewBinMock("spent-a2", mkReq(uuidA, base.Add(2*time.Second), 102), mkTwoIDRowResp("A-2"), base.Add(2*time.Second), models.LifetimeSession)
+		b1 := mkFinalReviewBinMock("spent-b1", mkReq(uuidB, base.Add(3*time.Second), 103), mkTwoIDRowResp("B-1"), base.Add(3*time.Second), models.LifetimeSession)
+		t1Own := mkFinalReviewBinMock("t1-own", []byte("SELECT 1\n"), []byte("1"), base.Add(12*time.Second), models.LifetimePerTest)
+		t1Own.TestModeInfo.IsFiltered = true
+
+		mm := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveBase, true })
+		seedGenericPauseSchedule(mm, base, []time.Duration{10 * time.Second}, 5*time.Second)
+		mm.SetMocksWithWindow([]*models.Mock{t1Own}, []*models.Mock{a1, a2, b1}, models.BaseTime, base.Add(3*time.Hour))
+		mm.ServeExactPool(models.PoolKeyNone, []string{a1.Name, a2.Name, b1.Name})
+		// Spend both UUID A recordings directly in the store.
+		if !mm.MarkMockAsUsed(*a1) || !mm.MarkMockAsUsed(*a2) {
+			t.Fatal("failed to pre-spend a1/a2 in store")
+		}
+
+		// Pause-0 repeat-last for spent UUID A must terminate within 2s and never steal B.
+		ok0, resp0, err0 := runWithDeadline(t, "startup_spent_uuid_a", mkReq(uuidA, liveBase.Add(time.Second), 5001), mm)
+		if err0 != nil {
+			t.Fatalf("startup spent UUID A err: %v", err0)
+		}
+		if ok0 && strings.Contains(decodeGenericRespData(t, resp0), "B-1") {
+			t.Fatalf("spent UUID A stole UUID B recording: %q", decodeGenericRespData(t, resp0))
+		}
+
+		// Pause-1 (between tests) with data-carrying spent UUID A must refuse within 2s.
+		p1A1 := mkFinalReviewBinMock("p1-spent-a1", mkReq(uuidA, base.Add(20*time.Second), 201), mkTwoIDRowResp("P1-A-1"), base.Add(20*time.Second), models.LifetimeSession)
+		p1B1 := mkFinalReviewBinMock("p1-spent-b1", mkReq(uuidB, base.Add(21*time.Second), 202), mkTwoIDRowResp("P1-B-1"), base.Add(21*time.Second), models.LifetimeSession)
+		mmGap := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mmGap.Close)
+		mmGap.SetExactMatching(true)
+		mmGap.SetAppClock(func(time.Time) (time.Time, bool) { return liveBase, true })
+		seedGenericPauseSchedule(mmGap, base, []time.Duration{10 * time.Second, 30 * time.Second}, 5*time.Second)
+		mmGap.SetMocksWithWindow([]*models.Mock{t1Own}, []*models.Mock{p1A1, p1B1}, models.BaseTime, base.Add(3*time.Hour))
+		mmGap.ServeExactTest("test-1", []*models.Mock{t1Own})
+		mmGap.ServeExactPool(models.PoolKeyNone, []string{p1A1.Name, p1B1.Name})
+		if !mmGap.MarkMockAsUsed(*p1A1) {
+			t.Fatal("failed to pre-spend p1A1 in store")
+		}
+		ok1, resp1, err1 := runWithDeadline(t, "gap_spent_uuid_a", mkReq(uuidA, liveBase.Add(2*time.Second), 5002), mmGap)
+		if err1 != nil {
+			t.Fatalf("gap spent UUID A err: %v", err1)
+		}
+		if ok1 {
+			t.Fatalf("gap spent UUID A must refuse without stealing B, got %q", decodeGenericRespData(t, resp1))
+		}
+	})
+
+	t.Run("after_masked_answer_exact_matching_suppressed_within_2s", func(t *testing.T) {
+		piiMock := mkFinalReviewBinMock("pii-masked-1", []byte("GET pii:user\n"), []byte("MASKED-VAL"), base.Add(12*time.Second), models.LifetimePerTest)
+		piiMock.TestModeInfo.IsFiltered = true
+		piiMock.Spec.Metadata[models.PIIFieldsMetadataKey] = "email"
+
+		a1 := mkFinalReviewBinMock("sup-a1", mkReq(uuidA, base.Add(20*time.Second), 301), mkTwoIDRowResp("SUP-A-1"), base.Add(20*time.Second), models.LifetimeSession)
+		b1 := mkFinalReviewBinMock("sup-b1", mkReq(uuidB, base.Add(21*time.Second), 302), mkTwoIDRowResp("SUP-B-1"), base.Add(21*time.Second), models.LifetimeSession)
+
+		mm := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveBase, true })
+		seedGenericPauseSchedule(mm, base, []time.Duration{10 * time.Second, 30 * time.Second}, 5*time.Second)
+		mm.SetMocksWithWindow([]*models.Mock{piiMock}, []*models.Mock{a1, b1}, models.BaseTime, base.Add(3*time.Hour))
+		mm.ServeExactTest("test-1", []*models.Mock{piiMock})
+
+		// Serve the PII-masked recording inside test-1 to trigger ExactMatchingSuppressed.
+		okPII, _, errPII := runWithDeadline(t, "serve_pii_masked", []byte("GET pii:user\n"), mm)
+		if errPII != nil || !okPII {
+			t.Fatalf("serve PII-masked recording failed: ok=%v err=%v", okPII, errPII)
+		}
+		if !mm.ExactMatchingSuppressed() {
+			t.Fatal("expected ExactMatchingSuppressed() == true after serving PII-masked answer")
+		}
+
+		// Enter pause 1 with a1 already spent in the store; call must finish well within 2s.
+		mm.ServeExactPool(models.PoolKeyNone, []string{a1.Name, b1.Name})
+		if !mm.MarkMockAsUsed(*a1) {
+			t.Fatal("failed to pre-spend a1 after PII-masked answer")
+		}
+		_, _, errSup := runWithDeadline(t, "suppressed_spent_uuid_a", mkReq(uuidA, liveBase.Add(3*time.Second), 5003), mm)
+		if errSup != nil {
+			t.Fatalf("spent UUID A after ExactMatchingSuppressed err: %v", errSup)
+		}
+	})
+}

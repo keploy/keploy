@@ -53,56 +53,27 @@ import (
 // MarkMockAsUsed for reusable startup mocks under ExactMatching (and under
 // ExactServing as fallback) so a valid match neither misses nor spins.
 func consumeGenericMock(serving, mockDb integrations.MockMemDb, matched, updated *models.Mock, useOutsidePool, isAheadCall bool) bool {
-	if useOutsidePool && !isAheadCall {
-		// Filtered/startup outside-pool recordings reside outside m.unfiltered;
-		// settle directly through the keeping door MarkMockAsUsed first so
-		// concurrent filtered-pool bursts skip a guaranteed UpdateUnFilteredMock
-		// miss and never delete reusable startup/pause recordings.
-		if matched != nil && matched.TestModeInfo.IsFiltered {
-			if serving.MarkMockAsUsed(*matched) {
-				return true
-			}
-			// Retry once on transient learnEnded / concurrent transition.
-			if serving.MarkMockAsUsed(*matched) {
-				return true
-			}
-			if serving.UpdateUnFilteredMock(matched, updated) {
-				return true
-			}
-			if matched.Name == "" {
-				if serving.DeleteFilteredMock(*matched) {
-					return true
-				}
-				if serving.DeleteStartupMock(*matched) {
-					return true
-				}
-			}
-			return false
-		}
-		if serving.UpdateUnFilteredMock(matched, updated) {
-			return true
-		}
-		if serving.MarkMockAsUsed(*matched) {
-			return true
-		}
-		if serving.MarkMockAsUsed(*matched) {
-			return true
-		}
-		if matched != nil && matched.Name == "" && (matched.TestModeInfo.IsFiltered || matched.TestModeInfo.Lifetime == models.LifetimePerTest) {
-			if serving.DeleteFilteredMock(*matched) {
-				return true
-			}
-			if serving.DeleteStartupMock(*matched) {
-				return true
-			}
-		}
-		return false
-	}
 	if serving.UpdateUnFilteredMock(matched, updated) {
 		return true
 	}
 	if !useOutsidePool {
 		return false
+	}
+	if !isAheadCall {
+		// Outside-test pool recordings residing in m.filtered or m.startup
+		// (where UpdateUnFilteredMock cannot find them), or after a concurrent
+		// unfiltered SortOrder update, settle through the keeping door
+		// MarkMockAsUsed (retrying once on transient learnEnded flip) and
+		// never permanently delete named reusable recordings.
+		if serving.MarkMockAsUsed(*matched) {
+			return true
+		}
+		if serving.MarkMockAsUsed(*matched) {
+			return true
+		}
+		if matched != nil && matched.Name != "" {
+			return false
+		}
 	}
 	if matched.TestModeInfo.IsFiltered || matched.TestModeInfo.Lifetime == models.LifetimePerTest {
 		if serving.DeleteFilteredMock(*matched) {

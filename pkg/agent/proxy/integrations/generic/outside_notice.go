@@ -104,6 +104,7 @@ type genericOutsideCache struct {
 	stagingEpoch uint64
 	hasRev       bool
 	rev          uint64
+	beforeFirst  bool
 	outside      bool
 	snap         *genericOutsideSnapshot
 	inFlight     map[uint64]*genericOutsideBuildCall
@@ -124,6 +125,7 @@ func (c *genericOutsideCache) dropAll() {
 	c.stagingEpoch = 0
 	c.hasRev = false
 	c.rev = 0
+	c.beforeFirst = false
 	c.outside = false
 	c.snap = nil
 	c.used = nil
@@ -426,6 +428,10 @@ func getGenericOutsideSnapshot(db integrations.MockMemDb) (*genericOutsideSnapsh
 		return nil, false, nil
 	}
 	rev, hasRev := integrations.OutsidePoolRevision(db, models.GENERIC)
+	beforeFirst := true
+	if b, ok := db.(integrations.BeforeFirstTestChecker); ok {
+		beforeFirst = b.BeforeFirstTest()
+	}
 	canCache := hasRev && rev != 0 && integrations.KeptGeneration(rev) && integrations.ExactServing(db)
 	var cache *genericOutsideCache
 	if canCache {
@@ -434,7 +440,7 @@ func getGenericOutsideSnapshot(db integrations.MockMemDb) (*genericOutsideSnapsh
 		}); ok {
 			cache = kept.(*genericOutsideCache)
 			cache.mu.Lock()
-			if cache.hasRev && cache.rev == rev {
+			if cache.hasRev && cache.rev == rev && cache.beforeFirst == beforeFirst {
 				snap, outside := cache.snap, cache.outside
 				cache.mu.Unlock()
 				return snap, outside, cache
@@ -472,7 +478,7 @@ func getGenericOutsideSnapshot(db integrations.MockMemDb) (*genericOutsideSnapsh
 			var snap *genericOutsideSnapshot
 			var storeUsed map[string]struct{}
 			if ok {
-				if !integrations.MockReplaySession(db) {
+				if !integrations.MockReplaySession(db) && !beforeFirst {
 					pool = filterOutsideNoTestOwned(db, pool)
 				}
 				snap = buildGenericOutsideSnapshot(pool, ahead, true, nil)
@@ -515,6 +521,7 @@ func getGenericOutsideSnapshot(db integrations.MockMemDb) (*genericOutsideSnapsh
 				}
 				cache.hasRev = true
 				cache.rev = rev
+				cache.beforeFirst = beforeFirst
 				cache.outside = ok
 				cache.snap = snap
 				cache.bucketCursor = nil
@@ -538,7 +545,7 @@ func getGenericOutsideSnapshot(db integrations.MockMemDb) (*genericOutsideSnapsh
 	pool, ahead, ok := integrations.OutsideTestPool(db, models.GENERIC)
 	var snap *genericOutsideSnapshot
 	if ok {
-		if !integrations.MockReplaySession(db) {
+		if !integrations.MockReplaySession(db) && !beforeFirst {
 			pool = filterOutsideNoTestOwned(db, pool)
 		}
 		snap = buildGenericOutsideSnapshot(pool, ahead, true, func(name string) bool {

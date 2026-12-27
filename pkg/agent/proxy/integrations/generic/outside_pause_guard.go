@@ -402,7 +402,8 @@ func isStaticTDSShapeDiscriminator(s string) bool {
 		return false
 	}
 	c0 := s[0]
-	if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')) {
+	isAlpha0 := (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')
+	if !isAlpha0 {
 		return false
 	}
 	allHex := true
@@ -417,7 +418,8 @@ func isStaticTDSShapeDiscriminator(s string) bool {
 		if isDigit {
 			hasDigit = true
 		}
-		if !isDigit && !((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+		isHexAlpha := (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !isDigit && !isHexAlpha {
 			allHex = false
 		}
 	}

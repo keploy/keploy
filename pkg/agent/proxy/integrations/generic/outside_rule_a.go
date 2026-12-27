@@ -221,9 +221,6 @@ func outsideRuleASecondLookWithMeta(
 		if cand == nil {
 			return false
 		}
-		if outsideMockOwnedByTest(mockDb, cand) {
-			return false
-		}
 		if !isRead && !isGenericOutsideHandshakeOrLogin(liveRaw) &&
 			integrations.S12Background(mockDb) &&
 			cand.Spec.Metadata[models.MetadataLifetimeKey] == models.MetadataLifetimePerTest &&
@@ -272,10 +269,9 @@ func outsideRuleASecondLookWithMeta(
 				recSec = m.Spec.ReqTimestampMock.UTC().Unix()
 			}
 			return outsideReadRejectKey{
-				outside:     integrations.IsOutsideEveryTestRecording(mockDb, m),
-				ownedByTest: outsideMockOwnedByTest(mockDb, m),
-				recSecUTC:   recSec,
-				resp:        respSig,
+				outside:   integrations.IsOutsideEveryTestRecording(mockDb, m),
+				recSecUTC: recSec,
+				resp:      respSig,
 			}, true
 		}
 	}
@@ -577,10 +573,9 @@ func findExactMatchOutcomeFilteredWithHit(tcsMocks []*models.Mock, reqBuffs [][]
 }
 
 type outsideReadRejectKey struct {
-	outside     bool
-	ownedByTest bool
-	recSecUTC   int64
-	resp        genericReqPayloadSig
+	outside   bool
+	recSecUTC int64
+	resp      genericReqPayloadSig
 }
 
 type binaryFilteredEval struct {
