@@ -837,7 +837,44 @@ func tokenizeTDSSQL(sql string) ([]tdsSQLTok, bool) {
 			toks = append(toks, tdsSQLTok{kind: tdsSQLTokWord, text: sql[start:i]})
 			continue
 		}
-		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '@' || c == '#' || c == '$' || c == '.' {
+		// Unary signed numeric literal (e.g. -0.003, +12, -9.5e-05) when
+		// preceded by start-of-SQL, a non-')' operator/punctuation token, or a
+		// SQL keyword (so binary subtraction like "a - 1" stays three tokens).
+		if (c == '-' || c == '+') && i+1 < n && ((sql[i+1] >= '0' && sql[i+1] <= '9') || (sql[i+1] == '.' && i+2 < n && sql[i+2] >= '0' && sql[i+2] <= '9')) {
+			unaryOK := len(toks) == 0
+			if !unaryOK {
+				prev := toks[len(toks)-1]
+				if prev.kind == tdsSQLTokPunct && prev.text != ")" {
+					unaryOK = true
+				} else if prev.kind == tdsSQLTokWord && isTDSSQLKeyword(prev.text) {
+					unaryOK = true
+				}
+			}
+			if unaryOK {
+				start := i
+				i++ // skip sign
+				i = scanTDSSQLNumericTail(sql, i)
+				toks = append(toks, tdsSQLTok{kind: tdsSQLTokWord, text: sql[start:i]})
+				continue
+			}
+		}
+		if (c >= '0' && c <= '9') || (c == '.' && i+1 < n && sql[i+1] >= '0' && sql[i+1] <= '9') {
+			start := i
+			i = scanTDSSQLNumericTail(sql, i)
+			// If immediately followed by identifier characters (e.g. 2026_12_27 or 0x1a),
+			// keep scanning as a normal word token.
+			for i < n {
+				ch := sql[i]
+				if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '@' || ch == '#' || ch == '$' || ch == '.' {
+					i++
+					continue
+				}
+				break
+			}
+			toks = append(toks, tdsSQLTok{kind: tdsSQLTokWord, text: sql[start:i]})
+			continue
+		}
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '@' || c == '#' || c == '$' || c == '.' {
 			start := i
 			i++
 			for i < n {
@@ -855,6 +892,88 @@ func tokenizeTDSSQL(sql string) ([]tdsSQLTok, bool) {
 		i++
 	}
 	return toks, len(toks) > 0
+}
+
+// scanTDSSQLNumericTail consumes digits, an optional decimal fraction, and an
+// optional scientific-notation exponent ([eE][+-]?[0-9]+) starting at pos.
+func scanTDSSQLNumericTail(sql string, pos int) int {
+	n := len(sql)
+	i := pos
+	for i < n && sql[i] >= '0' && sql[i] <= '9' {
+		i++
+	}
+	if i < n && sql[i] == '.' {
+		i++
+		for i < n && sql[i] >= '0' && sql[i] <= '9' {
+			i++
+		}
+	}
+	if i < n && (sql[i] == 'e' || sql[i] == 'E') {
+		j := i + 1
+		if j < n && (sql[j] == '+' || sql[j] == '-') {
+			j++
+		}
+		expStart := j
+		for j < n && sql[j] >= '0' && sql[j] <= '9' {
+			j++
+		}
+		isIdentAfter := j < n && ((sql[j] >= 'a' && sql[j] <= 'z') || (sql[j] >= 'A' && sql[j] <= 'Z') || sql[j] == '_')
+		if j > expStart && !isIdentAfter {
+			i = j
+		}
+	}
+	return i
+}
+
+// isTDSSQLNumericLiteral reports whether s is a plain, signed, decimal, or
+// scientific-notation SQL numeric literal (e.g. 42, -0.003, 9.5e-05).
+func isTDSSQLNumericLiteral(s string) bool {
+	if isPlainNumericWord(s) {
+		return true
+	}
+	if len(s) == 0 || len(s) > 40 {
+		return false
+	}
+	i := 0
+	if s[0] == '-' || s[0] == '+' {
+		i = 1
+		if i >= len(s) {
+			return false
+		}
+	}
+	mantDigits := 0
+	dots := 0
+	for i < len(s) {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			mantDigits++
+			i++
+		} else if c == '.' && dots == 0 {
+			dots++
+			i++
+		} else {
+			break
+		}
+	}
+	if mantDigits == 0 {
+		return false
+	}
+	if i == len(s) {
+		return true
+	}
+	if s[i] != 'e' && s[i] != 'E' {
+		return false
+	}
+	i++
+	if i < len(s) && (s[i] == '+' || s[i] == '-') {
+		i++
+	}
+	expDigits := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		expDigits++
+		i++
+	}
+	return expDigits > 0 && i == len(s)
 }
 
 func stripTDSSQLQuotes(s string) string {
@@ -1612,11 +1731,21 @@ func extractTDSPreparedParamCols(raw []byte) ([]string, bool) {
 }
 
 func matchTDSParamOrNumber(sess *dynamicMatchSession, fieldName, recVal, liveVal string, hasRealCol, hasSQLText bool) genericMatchVerdict {
-	if hasSQLText && !hasRealCol && isPlainNumericWord(recVal) && isPlainNumericWord(liveVal) &&
+	if hasSQLText && !hasRealCol && isTDSSQLNumericLiteral(recVal) && isTDSSQLNumericLiteral(liveVal) &&
 		isUnnamedPlainNumberAllowed(sess, recVal, liveVal) {
 		return sess.markUnclear(fieldName, "tds_unnamed_num")
 	}
 	v := matchTDSBoundParamValue(sess, fieldName, recVal, liveVal)
+	if v.isRefused() && hasSQLText && hasRealCol &&
+		len(recVal) > 1 && len(liveVal) > 1 && recVal[0] == '-' && liveVal[0] == '-' &&
+		isTDSSQLNumericLiteral(recVal) && isTDSSQLNumericLiteral(liveVal) {
+		// Same-sign negative SQL literals (e.g. duration_ms -12 -> -15): check
+		// unsigned magnitude so duration columns keep matching while non-dynamic
+		// columns (e.g. amount -500 -> -999) remain refused.
+		if uv := matchTDSBoundParamValue(sess, fieldName, recVal[1:], liveVal[1:]); !uv.isRefused() {
+			return uv
+		}
+	}
 	if v.isRefused() && v.fromUnclearWrite && isTDSPrefixedRandomCodePair(recVal, liveVal, sess.opts) {
 		return sess.markUnclear(fieldName, "prefixed_random_code_unclear")
 	}
@@ -1670,7 +1799,7 @@ func matchTDSSQLStatement(sess *dynamicMatchSession, recSQL, liveSQL string) gen
 					sess.noteEqualLeaf("tds_sql", lt.text)
 					continue
 				}
-				if isPlainNumericWord(rt.text) && isPlainNumericWord(lt.text) {
+				if isTDSSQLNumericLiteral(rt.text) && isTDSSQLNumericLiteral(lt.text) {
 					valueIdxs = append(valueIdxs, i)
 					continue
 				}

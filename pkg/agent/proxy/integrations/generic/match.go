@@ -338,7 +338,10 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					return false, nil, nil
 				}
 				if outsideClockDate && len(snap.filtered) > 0 {
-					ordered := filterOutsideNoTestOwned(mockDb, orderOutsideGenericCandidates(snap.filtered, refused, cache, 1, appStartCutoff))
+					ordered := orderOutsideGenericCandidates(snap.filtered, refused, cache, 1, appStartCutoff)
+					if !mockReplayOutside {
+						ordered = filterOutsideNoTestOwned(mockDb, ordered)
+					}
 					if len(ordered) > 0 {
 						if !dynBaseOptsReady {
 							dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
@@ -352,10 +355,16 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						}
 					}
 				}
+				var skipOwnedInPause func(*models.Mock) bool
+				if !mockReplayOutside && !genericBeforeFirstTest(mockDb) {
+					skipOwnedInPause = func(m *models.Mock) bool {
+						return outsideMockOwnedByTest(mockDb, m)
+					}
+				}
 				if matched == nil {
-					matched = pickOutsideGenericExact(snap, snap.filteredByKey[reqKey], sentReq, refused, cache, 1, appStartCutoff)
+					matched = pickOutsideGenericExact(snap, snap.filteredByKey[reqKey], sentReq, refused, cache, 1, appStartCutoff, skipOwnedInPause)
 					if matched == nil && len(snap.unkeyedFiltered) > 0 {
-						matched = pickOutsideGenericExact(snap, snap.unkeyedFiltered, sentReq, refused, cache, 1, appStartCutoff)
+						matched = pickOutsideGenericExact(snap, snap.unkeyedFiltered, sentReq, refused, cache, 1, appStartCutoff, skipOwnedInPause)
 					}
 				}
 				if matched != nil {
@@ -397,7 +406,9 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 							ordered = append(ordered, promoted...)
 						}
 					}
-					ordered = filterOutsideNoTestOwned(mockDb, ordered)
+					if !mockReplayOutside {
+						ordered = filterOutsideNoTestOwned(mockDb, ordered)
+					}
 					if len(ordered) > 0 {
 						if !dynBaseOptsReady {
 							dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
@@ -412,15 +423,15 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					}
 				}
 				if matched == nil {
-					matched = pickOutsideGenericExact(snap, snap.unfilteredByKey[reqKey], sentReq, refused, cache, 0, appStartCutoff)
+					matched = pickOutsideGenericExact(snap, snap.unfilteredByKey[reqKey], sentReq, refused, cache, 0, appStartCutoff, skipOwnedInPause)
 					if matched == nil && len(snap.filteredByKey[reqKey]) > 0 {
-						matched = pickOutsideGenericExact(snap, snap.filteredByKey[reqKey], sentReq, refused, cache, 2, appStartCutoff)
+						matched = pickOutsideGenericExact(snap, snap.filteredByKey[reqKey], sentReq, refused, cache, 2, appStartCutoff, skipOwnedInPause)
 					}
 					if matched == nil && len(snap.unkeyedUnfiltered) > 0 {
-						matched = pickOutsideGenericExact(snap, snap.unkeyedUnfiltered, sentReq, refused, cache, 0, appStartCutoff)
+						matched = pickOutsideGenericExact(snap, snap.unkeyedUnfiltered, sentReq, refused, cache, 0, appStartCutoff, skipOwnedInPause)
 					}
 					if matched == nil && len(snap.unkeyedFiltered) > 0 {
-						matched = pickOutsideGenericExact(snap, snap.unkeyedFiltered, sentReq, refused, cache, 2, appStartCutoff)
+						matched = pickOutsideGenericExact(snap, snap.unkeyedFiltered, sentReq, refused, cache, 2, appStartCutoff, skipOwnedInPause)
 					}
 				}
 				matchedUsed := matched != nil && (cache.isUsed(matched.Name) || integrations.IsRecordingUsed(mockDb, matched))
@@ -2884,20 +2895,18 @@ func earlierRecordedGeneric(a, b *models.Mock) bool {
 	return a.Name < b.Name
 }
 
-// genericOutsideMockBelongsToNoTest reports whether m belongs to no test,
-// neither by mapping/filter/test-ownership nor by its recorded test window.
-// Real app-startup Generic writes (MQTT PUBLISH / STOMP SEND on exchange n>=1)
-// carry MetadataLifetimePerTest from exchangeLifetime(n) and are placed in the
-// worker scope (ServeExactWorker) by replay's newExactPlan because no test's
-// mapping lists them: they are allowed when recorded test windows, pool
-// membership, or worker scope proves m lies outside every test (with
-// OwnedByTest and InRecordedTestWindow always acting as strict vetoes so
-// test-owned mocks and skipped-test reads in ServeExactWorkerSkipped stay
-// refused); otherwise IsFiltered / perTest metadata / LifetimePerTest fail
-// closed.
-// outsideMockOwnedByTest reports whether m is proven owned by a recorded test
-// (via skipped-worker, TestOwnership, or recorded test window containment) so
-// nothing belonging to a test is ever offered to a pause between tests.
+func genericBeforeFirstTest(db integrations.MockMemDb) bool {
+	if b, ok := db.(integrations.BeforeFirstTestChecker); ok {
+		return b.BeforeFirstTest()
+	}
+	return true
+}
+
+// outsideMockOwnedByTest reports whether m is owned by a recorded test (via
+// skipped-worker, TestOwnership, or recorded test window containment). Explicit
+// worker/background/startup recordings, stated session recordings, and
+// connection handshakes/logins are never classified as test-owned even when
+// recorded inside a test window.
 func outsideMockOwnedByTest(mockDb integrations.MockMemDb, m *models.Mock) bool {
 	if m == nil || mockDb == nil {
 		return false
@@ -2905,6 +2914,17 @@ func outsideMockOwnedByTest(mockDb integrations.MockMemDb, m *models.Mock) bool 
 	root := unwrapGenericRootDB(mockDb)
 	if integrations.IsSkippedWorkerMock(mockDb, m.Name) || integrations.IsSkippedWorkerMock(root, m.Name) {
 		return true
+	}
+	if m.Name != "" && (integrations.IsWorkerScopeMock(mockDb, m.Name) || integrations.IsWorkerScopeMock(root, m.Name) ||
+		integrations.InBackground(mockDb, m.Name) || integrations.InBackground(root, m.Name) ||
+		integrations.IsExplicitWorkerOrStartupFor(mockDb, m.Name) || integrations.IsExplicitWorkerOrStartupFor(root, m.Name)) {
+		return false
+	}
+	if m.Spec.Metadata[models.MetadataLifetimeKey] == models.MetadataLifetimeSession {
+		return false
+	}
+	if raw, ok := mockRecordedRawBounded(m); ok && isGenericOutsideHandshakeOrLogin(raw) {
+		return false
 	}
 	if to, ok := mockDb.(integrations.TestOwnership); ok {
 		if owned, known := to.OwnedByTest(m); known && owned {
@@ -2952,6 +2972,17 @@ func filterOutsideNoTestOwned(mockDb integrations.MockMemDb, list []*models.Mock
 	return list
 }
 
+// genericOutsideMockBelongsToNoTest reports whether m belongs to no test,
+// neither by mapping/filter/test-ownership nor by its recorded test window.
+// Real app-startup Generic writes (MQTT PUBLISH / STOMP SEND on exchange n>=1)
+// carry MetadataLifetimePerTest from exchangeLifetime(n) and are placed in the
+// worker scope (ServeExactWorker) by replay's newExactPlan because no test's
+// mapping lists them: they are allowed when recorded test windows, pool
+// membership, or worker scope proves m lies outside every test (with
+// OwnedByTest and InRecordedTestWindow always acting as strict vetoes so
+// test-owned mocks and skipped-test reads in ServeExactWorkerSkipped stay
+// refused); otherwise IsFiltered / perTest metadata / LifetimePerTest fail
+// closed.
 func genericOutsideMockBelongsToNoTest(mockDb integrations.MockMemDb, m *models.Mock) bool {
 	if m == nil {
 		return false

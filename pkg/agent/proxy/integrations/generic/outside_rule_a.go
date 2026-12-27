@@ -287,9 +287,36 @@ func outsideRuleASecondLookWithMeta(
 	liveLoginKind := genericOutsideLoginKind(liveRaw)
 	_, liveIsAMQPTgt := extractAMQPOutsideTarget(liveRaw)
 	canFuseReleasedCheck := !outsideRuleABypassFastPathForTest.Load() && !liveIsCHQ && liveLoginKind == "" && !liveIsAMQPTgt
+	// Order non-test-owned recordings before any remaining in-window
+	// recordings so outside-every-test recordings always win first while
+	// in-window config heartbeats can still answer non-consumingly last.
+	deferTestOwnedToBack := func(list []*models.Mock) []*models.Mock {
+		if len(list) < 2 || mockDb == nil {
+			return list
+		}
+		var owned []*models.Mock
+		var clean []*models.Mock
+		for i, m := range list {
+			if outsideMockOwnedByTest(mockDb, m) {
+				if clean == nil {
+					clean = make([]*models.Mock, 0, len(list))
+					clean = append(clean, list[:i]...)
+				}
+				owned = append(owned, m)
+				continue
+			}
+			if clean != nil {
+				clean = append(clean, m)
+			}
+		}
+		if len(owned) == 0 {
+			return list
+		}
+		return append(clean, owned...)
+	}
 	if canFuseReleasedCheck {
-		orderedFilt := echo.secondLookOrder(echoEp, filtered)
-		orderedUnf := echo.secondLookOrder(echoEp, appendConfigFiltered(unfiltered, filtered))
+		orderedFilt := deferTestOwnedToBack(echo.secondLookOrder(echoEp, filtered))
+		orderedUnf := deferTestOwnedToBack(echo.secondLookOrder(echoEp, appendConfigFiltered(unfiltered, filtered)))
 		if len(orderedFilt) > 0 {
 			if idx := findExactMatchOutcomeFilteredWithHit(orderedFilt, reqBuff, accept, &releasedHit); idx != -1 {
 				matched = orderedFilt[idx]
@@ -321,8 +348,8 @@ func outsideRuleASecondLookWithMeta(
 			}
 		}
 		if releasedHit {
-			orderedFilt := echo.secondLookOrder(echoEp, filtered)
-			orderedUnf := echo.secondLookOrder(echoEp, unfilteredOrConfig)
+			orderedFilt := deferTestOwnedToBack(echo.secondLookOrder(echoEp, filtered))
+			orderedUnf := deferTestOwnedToBack(echo.secondLookOrder(echoEp, unfilteredOrConfig))
 			if len(orderedFilt) > 0 {
 				if idx := findExactMatchOutcomeFiltered(orderedFilt, reqBuff, accept); idx != -1 {
 					matched = orderedFilt[idx]

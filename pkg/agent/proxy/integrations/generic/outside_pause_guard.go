@@ -9,7 +9,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -447,11 +449,21 @@ func normalizeTDSSQLForShapeKey(sqlText string) string {
 	cleaned := stripSQLCommentsPreserveQuotedIdents(sqlText, true)
 	cleaned = ruleADateRe.ReplaceAllString(cleaned, "${1}<date>${2}")
 	cleaned = ruleAYearMonthRe.ReplaceAllString(cleaned, "${1}<ym>${2}")
+	var keepStrLit []bool
+	if toks, okTok := tokenizeTDSSQL(cleaned); okTok {
+		_, tokCols := extractTDSSQLParamColumnMap(toks)
+		for idx, tk := range toks {
+			if tk.kind == tdsSQLTokString {
+				keepStrLit = append(keepStrLit, isTDSShapeDiscriminatorColumn(tokCols[idx]) && isStaticTDSShapeDiscriminator(tk.text))
+			}
+		}
+	}
 	var b strings.Builder
 	b.Grow(len(cleaned))
 	inBracket := false
 	inDQuote := false
 	lastSpace := true
+	strLitIdx := 0
 	n := len(cleaned)
 	for i := 0; i < n; {
 		ch := cleaned[i]
@@ -499,6 +511,8 @@ func normalizeTDSSQLForShapeKey(sqlText string) string {
 		}
 		// Single-quoted SQL string literal (including N'...').
 		if ch == '\'' || ((ch == 'N' || ch == 'n') && i+1 < n && cleaned[i+1] == '\'') {
+			keepThisLit := strLitIdx < len(keepStrLit) && keepStrLit[strLitIdx]
+			strLitIdx++
 			if ch != '\'' {
 				i++
 			}
@@ -514,17 +528,15 @@ func normalizeTDSSQLForShapeKey(sqlText string) string {
 					}
 					litEnd := i
 					i++
-					if !hasEscaped {
+					if keepThisLit && !hasEscaped {
 						lit := cleaned[litStart:litEnd]
-						if isStaticTDSShapeDiscriminator(lit) {
-							b.WriteByte('\'')
-							for k := 0; k < len(lit); k++ {
-								b.WriteByte(asciiLowerByte(lit[k]))
-							}
-							b.WriteByte('\'')
-							lastSpace = false
-							goto nextChar
+						b.WriteByte('\'')
+						for k := 0; k < len(lit); k++ {
+							b.WriteByte(asciiLowerByte(lit[k]))
 						}
+						b.WriteByte('\'')
+						lastSpace = false
+						goto nextChar
 					}
 					break
 				}
@@ -1134,24 +1146,68 @@ func matchOutsideChangedWrite(
 	//     intact.
 	var ownerDecided bool
 	var ownerAllowed map[*models.Mock]bool
-	liveOwnerFields, liveOwnerFieldNames := extractGenericOutsideOwnerFields(liveRaw)
-	if len(liveOwnerFields) > 0 && len(shapeCands) >= 2 {
+	liveOwnerFieldsOrig, liveOwnerFieldNames := livePrep.outsideOwnerFields()
+	if len(shapeCands) >= 2 {
 		curPause, sched, hasSched := integrations.CurrentPauseIndex(root)
 		appStartCutoff := genericAppStartCutoff(mockDb)
+		// Copy liveOwnerFields so omitted-field augmentation never mutates livePrep's cached map.
+		liveOwnerFields := make(map[string]string, len(liveOwnerFieldsOrig)+2)
+		for k, v := range liveOwnerFieldsOrig {
+			liveOwnerFields[k] = v
+		}
+		fieldNames := make(map[string]string, len(liveOwnerFieldNames)+2)
+		for k, v := range liveOwnerFieldNames {
+			fieldNames[k] = v
+		}
 		fieldCache := make(map[*models.Mock]map[string]string, len(shapeCands))
-		valueAt := func(m *models.Mock, path string) (string, bool) {
+		getCandFields := func(m *models.Mock) (map[string]string, map[string]string) {
 			if m == nil {
-				return "", false
+				return nil, nil
 			}
-			fm, ok := fieldCache[m]
-			if !ok {
-				if raw, okR := mockRecordedRawBounded(m); okR {
-					fm, _ = extractGenericOutsideOwnerFields(raw)
+			if fm, ok := fieldCache[m]; ok {
+				return fm, nil
+			}
+			var fm, fn map[string]string
+			if recPrep := echo.getOrPrepareCandidate(m, echoEpoch); recPrep != nil {
+				fm, fn = recPrep.outsideOwnerFields()
+			} else if raw, okR := mockRecordedRawBounded(m); okR {
+				fm, fn = extractGenericOutsideOwnerFields(raw)
+			}
+			fieldCache[m] = fm
+			return fm, fn
+		}
+		// Any scalar key present in a candidate that the live call omitted
+		// (e.g. JSON omitempty for partition=0 / flag=false / empty) is added
+		// as a weak absent key ("") so live matches candidates that also omit
+		// it instead of swapping onto partition=1 / flag=true.
+		var absentOnLive map[string]bool
+		augmentAbsent := func(pool []*models.Mock) {
+			for _, m := range pool {
+				fm, fn := getCandFields(m)
+				for k := range fm {
+					if _, present := liveOwnerFields[k]; present {
+						continue
+					}
+					if absentOnLive == nil {
+						absentOnLive = make(map[string]bool, 4)
+					}
+					absentOnLive[k] = true
+					liveOwnerFields[k] = ""
+					if fn != nil && fn[k] != "" {
+						fieldNames[k] = fn[k]
+					}
 				}
-				fieldCache[m] = fm
 			}
-			v, exists := fm[path]
-			return v, exists
+		}
+		valueAt := func(m *models.Mock, path string) (string, bool) {
+			fm, _ := getCandFields(m)
+			if v, exists := fm[path]; exists {
+				return v, true
+			}
+			if absentOnLive[path] {
+				return "", true
+			}
+			return "", false
 		}
 		makeServable := func(pool []*models.Mock) func(*models.Mock) bool {
 			hasPause0 := false
@@ -1168,7 +1224,21 @@ func matchOutsideChangedWrite(
 					return false
 				}
 				if inOpenTest {
-					return true
+					if !hasSched || sched == nil || curPause < 0 {
+						return true
+					}
+					pIdx, okP := integrations.RecordingPauseIndex(sched, m)
+					if okP && pIdx == curPause {
+						return true
+					}
+					if okP && curPause < sched.Len() {
+						win := sched.Window(curPause)
+						at := models.PlaceOf(m)
+						if !win.Start.IsZero() && !win.End.IsZero() && !at.Before(win.Start) && !at.After(win.End) {
+							return true
+						}
+					}
+					return false
 				}
 				if !appStartCutoff.IsZero() && hasPause0 {
 					return isBeforeAppStartCutoff(m, appStartCutoff)
@@ -1186,14 +1256,20 @@ func matchOutsideChangedWrite(
 				noiseCheckers = append(noiseCheckers, util.NewNoiseChecker(m.Noise))
 			}
 		}
+		liveClockRef := baseOpts.Now
+		if liveClockRef.IsZero() {
+			liveClockRef = integrations.AppClockNow(mockDb, time.Now())
+		}
 		exempt := func(path string) bool {
 			val := liveOwnerFields[path]
-			if isGenericOutsideOwnerFieldExempt(path, liveOwnerFieldNames[path], val) {
+			if isGenericOutsideOwnerFieldExempt(path, fieldNames[path], val, liveClockRef) {
 				return true
 			}
-			for _, nc := range noiseCheckers {
-				if nc.IsNoisy(val) {
-					return true
+			if val != "" {
+				for _, nc := range noiseCheckers {
+					if nc.IsNoisy(val) {
+						return true
+					}
 				}
 			}
 			return false
@@ -1207,21 +1283,24 @@ func matchOutsideChangedWrite(
 				}
 			}
 			if len(ownerCands) >= 2 {
-				oFits, decided := integrations.FilterOutsideFieldOwners(ownerCands, valueAt, makeServable(ownerCands), liveOwnerFields, exempt)
-				if decided {
-					ownerDecided = true
-					ownerAllowed = make(map[*models.Mock]bool, len(ownerCands))
-					for i, m := range ownerCands {
-						ownerAllowed[m] = oFits[i]
-					}
-					if len(preferredUnused) > 0 {
-						kept := preferredUnused[:0]
-						for _, m := range preferredUnused {
-							if ownerAllowed[m] {
-								kept = append(kept, m)
-							}
+				augmentAbsent(ownerCands)
+				if len(liveOwnerFields) > 0 {
+					oFits, decided := integrations.FilterOutsideFieldOwners(ownerCands, valueAt, makeServable(ownerCands), liveOwnerFields, exempt)
+					if decided {
+						ownerDecided = true
+						ownerAllowed = make(map[*models.Mock]bool, len(ownerCands))
+						for i, m := range ownerCands {
+							ownerAllowed[m] = oFits[i]
 						}
-						preferredUnused = kept
+						if len(preferredUnused) > 0 {
+							kept := preferredUnused[:0]
+							for _, m := range preferredUnused {
+								if ownerAllowed[m] {
+									kept = append(kept, m)
+								}
+							}
+							preferredUnused = kept
+						}
 					}
 				}
 			}
@@ -1233,19 +1312,22 @@ func matchOutsideChangedWrite(
 				}
 			}
 			if len(nonFitEligible) >= 2 {
-				oFits, decided := integrations.FilterOutsideFieldOwners(nonFitEligible, valueAt, makeServable(nonFitEligible), liveOwnerFields, exempt)
-				if decided {
-					for i, m := range nonFitEligible {
-						if !oFits[i] {
-							if nonFitBlocked == nil {
-								nonFitBlocked = make(map[*models.Mock]bool, len(nonFitEligible))
+				augmentAbsent(nonFitEligible)
+				if len(liveOwnerFields) > 0 {
+					oFits, decided := integrations.FilterOutsideFieldOwners(nonFitEligible, valueAt, makeServable(nonFitEligible), liveOwnerFields, exempt)
+					if decided {
+						for i, m := range nonFitEligible {
+							if !oFits[i] {
+								if nonFitBlocked == nil {
+									nonFitBlocked = make(map[*models.Mock]bool, len(nonFitEligible))
+								}
+								nonFitBlocked[m] = true
 							}
-							nonFitBlocked[m] = true
 						}
-					}
-					if len(nonFitBlocked) > 0 {
-						reqIsUsed = func(m *models.Mock) bool {
-							return isUsed(m) || nonFitBlocked[m]
+						if len(nonFitBlocked) > 0 {
+							reqIsUsed = func(m *models.Mock) bool {
+								return isUsed(m) || nonFitBlocked[m]
+							}
 						}
 					}
 				}
@@ -1475,6 +1557,16 @@ func matchOutsideChangedWrite(
 	}
 }
 
+func (p *preparedGenericPayload) outsideOwnerFields() (map[string]string, map[string]string) {
+	if p == nil {
+		return nil, nil
+	}
+	p.ownerFieldsOnce.Do(func() {
+		p.ownerFields, p.ownerFieldNames = extractGenericOutsideOwnerFields(p.raw)
+	})
+	return p.ownerFields, p.ownerFieldNames
+}
+
 func extractGenericOutsideOwnerFields(raw []byte) (map[string]string, map[string]string) {
 	if len(raw) == 0 {
 		return nil, nil
@@ -1483,7 +1575,7 @@ func extractGenericOutsideOwnerFields(raw []byte) (map[string]string, map[string
 		vals := make(map[string]string, len(tds.slots))
 		names := make(map[string]string, len(tds.slots))
 		for _, sl := range tds.slots {
-			if sl.key == "" || sl.val == "" {
+			if sl.key == "" {
 				continue
 			}
 			vals[sl.key] = sl.val
@@ -1521,10 +1613,11 @@ func extractGenericOutsideOwnerFields(raw []byte) (map[string]string, map[string
 						sv = strings.TrimSpace(tv)
 					case json.Number:
 						sv = strings.TrimSpace(tv.String())
+					case bool:
+						sv = strconv.FormatBool(tv)
+					case nil:
+						sv = "null"
 					default:
-						continue
-					}
-					if sv == "" {
 						continue
 					}
 					pk := "json:" + k
@@ -1544,7 +1637,7 @@ func extractGenericOutsideOwnerFields(raw []byte) (map[string]string, map[string
 	vals := make(map[string]string, len(slots))
 	names := make(map[string]string, len(slots))
 	for _, sl := range slots {
-		if sl.key == "" || sl.val == "" {
+		if sl.key == "" {
 			continue
 		}
 		vals[sl.key] = sl.val
@@ -1555,11 +1648,8 @@ func extractGenericOutsideOwnerFields(raw []byte) (map[string]string, map[string
 	return vals, names
 }
 
-func isGenericOutsideOwnerFieldExempt(path, fieldName, val string) bool {
-	if val == "" {
-		return true
-	}
-	if ruleADateRe.MatchString(val) || ruleAYearMonthRe.MatchString(val) {
+func isGenericOutsideOwnerFieldExempt(path, fieldName, val string, refTime time.Time) bool {
+	if val != "" && integrations.IsOutsideOwnerClockValue(val, refTime) {
 		return true
 	}
 	name := strings.ToLower(strings.TrimSpace(fieldName))

@@ -104,7 +104,6 @@ type genericOutsideCache struct {
 	stagingEpoch uint64
 	hasRev       bool
 	rev          uint64
-	beforeFirst  bool
 	outside      bool
 	snap         *genericOutsideSnapshot
 	inFlight     map[uint64]*genericOutsideBuildCall
@@ -125,7 +124,6 @@ func (c *genericOutsideCache) dropAll() {
 	c.stagingEpoch = 0
 	c.hasRev = false
 	c.rev = 0
-	c.beforeFirst = false
 	c.outside = false
 	c.snap = nil
 	c.used = nil
@@ -428,10 +426,6 @@ func getGenericOutsideSnapshot(db integrations.MockMemDb) (*genericOutsideSnapsh
 		return nil, false, nil
 	}
 	rev, hasRev := integrations.OutsidePoolRevision(db, models.GENERIC)
-	beforeFirst := true
-	if b, ok := db.(integrations.BeforeFirstTestChecker); ok {
-		beforeFirst = b.BeforeFirstTest()
-	}
 	canCache := hasRev && rev != 0 && integrations.KeptGeneration(rev) && integrations.ExactServing(db)
 	var cache *genericOutsideCache
 	if canCache {
@@ -440,7 +434,7 @@ func getGenericOutsideSnapshot(db integrations.MockMemDb) (*genericOutsideSnapsh
 		}); ok {
 			cache = kept.(*genericOutsideCache)
 			cache.mu.Lock()
-			if cache.hasRev && cache.rev == rev && cache.beforeFirst == beforeFirst {
+			if cache.hasRev && cache.rev == rev {
 				snap, outside := cache.snap, cache.outside
 				cache.mu.Unlock()
 				return snap, outside, cache
@@ -478,9 +472,6 @@ func getGenericOutsideSnapshot(db integrations.MockMemDb) (*genericOutsideSnapsh
 			var snap *genericOutsideSnapshot
 			var storeUsed map[string]struct{}
 			if ok {
-				if !integrations.MockReplaySession(db) && !beforeFirst {
-					pool = filterOutsideNoTestOwned(db, pool)
-				}
 				snap = buildGenericOutsideSnapshot(pool, ahead, true, nil)
 				for _, m := range pool {
 					if m != nil && (integrations.IsOutsidePoolUsed(db, m.Name) || integrations.PoolOwnedClaimed(db, m.Name)) {
@@ -521,7 +512,6 @@ func getGenericOutsideSnapshot(db integrations.MockMemDb) (*genericOutsideSnapsh
 				}
 				cache.hasRev = true
 				cache.rev = rev
-				cache.beforeFirst = beforeFirst
 				cache.outside = ok
 				cache.snap = snap
 				cache.bucketCursor = nil
@@ -545,9 +535,6 @@ func getGenericOutsideSnapshot(db integrations.MockMemDb) (*genericOutsideSnapsh
 	pool, ahead, ok := integrations.OutsideTestPool(db, models.GENERIC)
 	var snap *genericOutsideSnapshot
 	if ok {
-		if !integrations.MockReplaySession(db) && !beforeFirst {
-			pool = filterOutsideNoTestOwned(db, pool)
-		}
 		snap = buildGenericOutsideSnapshot(pool, ahead, true, func(name string) bool {
 			return integrations.IsOutsidePoolUsed(db, name) || integrations.PoolOwnedClaimed(db, name)
 		})
@@ -831,7 +818,7 @@ func pickOutsideGenericLiteralExact(snap *genericOutsideSnapshot, bucket []*mode
 // released mock.Noise skipped pieces) from a bucket sorted ascending by
 // (ReqTimestampMock, SortOrder, Name): unused recordings first in ascending
 // order; once all matching recordings are used, the newest recording repeats.
-func pickOutsideGenericExact(snap *genericOutsideSnapshot, bucket []*models.Mock, req *sentRequest, refused map[any]struct{}, cache *genericOutsideCache, promotedMode int, appStartCutoff time.Time) *models.Mock {
+func pickOutsideGenericExact(snap *genericOutsideSnapshot, bucket []*models.Mock, req *sentRequest, refused map[any]struct{}, cache *genericOutsideCache, promotedMode int, appStartCutoff time.Time, skip func(*models.Mock) bool) *models.Mock {
 	if len(bucket) == 0 {
 		return nil
 	}
@@ -846,7 +833,10 @@ func pickOutsideGenericExact(snap *genericOutsideSnapshot, bucket []*models.Mock
 		if m == nil || cache.isDeleted(m.Name) {
 			return false
 		}
-		if _, skip := refused[genericRefusedKey(m)]; skip {
+		if skip != nil && skip(m) {
+			return false
+		}
+		if _, skipRef := refused[genericRefusedKey(m)]; skipRef {
 			return false
 		}
 		if promotedMode != 0 {
@@ -935,14 +925,8 @@ func pickOutsideGenericExact(snap *genericOutsideSnapshot, bucket []*models.Mock
 			continue
 		}
 		advancing = false
-		if _, skip := refused[genericRefusedKey(m)]; skip {
+		if !eligible(m) {
 			continue
-		}
-		if promotedMode != 0 {
-			prom := cache.isPromoted(m.Name)
-			if (promotedMode == 1 && prom) || (promotedMode == 2 && !prom) {
-				continue
-			}
 		}
 		if matchExact(m) {
 			if newStart > start {

@@ -238,12 +238,13 @@ func TestGeneric_TwoID_StrongUUIDExhausted_And_WeakPartitionFallback(t *testing.
 			return mkTDSExecSQLThreeParams(sql, true, part, "", ts.Format(time.RFC3339), seq)
 		}
 		a1 := mkFinalReviewBinMock("p0-p-a1", mkReq(1, base.Add(1*time.Second), 101), mkTwoIDRowResp("part-1-row"), base.Add(1*time.Second), models.LifetimeSession)
-		b1 := mkFinalReviewBinMock("p0-p-b1", mkReq(2, base.Add(2*time.Second), 102), mkTwoIDRowResp("part-2-row"), base.Add(2*time.Second), models.LifetimeSession)
+		b1 := mkFinalReviewBinMock("p0-p-b1", mkReq(2, base.Add(2*time.Second), 102), mkTwoIDRowResp("part-2-row-1"), base.Add(2*time.Second), models.LifetimeSession)
+		b2 := mkFinalReviewBinMock("p0-p-b2", mkReq(2, base.Add(3*time.Second), 103), mkTwoIDRowResp("part-2-row-2"), base.Add(3*time.Second), models.LifetimeSession)
 		t1Own := mkFinalReviewBinMock("t1-own", []byte("SELECT 1\n"), []byte("1"), base.Add(12*time.Second), models.LifetimePerTest)
 		t1Own.TestModeInfo.IsFiltered = true
 
-		pool := []*models.Mock{a1, b1}
-		names := []string{a1.Name, b1.Name}
+		pool := []*models.Mock{a1, b1, b2}
+		names := []string{a1.Name, b1.Name, b2.Name}
 
 		mm := proxy.NewMockManager(nil, nil, logger)
 		t.Cleanup(mm.Close)
@@ -263,6 +264,56 @@ func TestGeneric_TwoID_StrongUUIDExhausted_And_WeakPartitionFallback(t *testing.
 		ok2, _, err2 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkReq(1, liveBase.Add(2*time.Second), 5002)}, mm)
 		if err2 != nil || !ok2 {
 			t.Fatalf("extra weak partition call MUST NOT be refused by weak owner filter: ok=%v err=%v", ok2, err2)
+		}
+		// Third call for worker B (d2) after d1, d1 still receives an answer.
+		ok3, _, err3 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkReq(2, liveBase.Add(3*time.Second), 5003)}, mm)
+		if err3 != nil || !ok3 {
+			t.Fatalf("worker B call after d1, d1 must still be answered: ok=%v err=%v", ok3, err3)
+		}
+	})
+
+	t.Run("not_held_in_open_test_weak_partition_ignores_other_pauses", func(t *testing.T) {
+		sql := "INSERT INTO twoid_notheld(partition_id, ts) OUTPUT INSERTED.n VALUES (@p1, @p2)"
+		mkReq := func(part string, ts time.Time) []byte {
+			return mkTDSExecSQLTwoNVarParams(sql, part, ts.Format(time.RFC3339))
+		}
+		// Pause 0 (before test-1) and Pause 2 (after test-2) hold unused partition_id=1;
+		// Pause 1 (curPause during open test-2) holds spent partition_id=1 + unused partition_id=2.
+		p0A := mkFinalReviewBinMock("nh-p0-a", mkReq("1", base.Add(1*time.Second)), mkTwoIDRowResp("P0-A"), base.Add(1*time.Second), models.LifetimeSession)
+		p1A := mkFinalReviewBinMock("nh-p1-a", mkReq("1", base.Add(16*time.Second)), mkTwoIDRowResp("P1-A"), base.Add(16*time.Second), models.LifetimeSession)
+		p1B := mkFinalReviewBinMock("nh-p1-b", mkReq("2", base.Add(17*time.Second)), mkTwoIDRowResp("P1-B"), base.Add(17*time.Second), models.LifetimeSession)
+		p1B.Noise = []string{"2"}
+		p2A := mkFinalReviewBinMock("nh-p2-a", mkReq("1", base.Add(36*time.Second)), mkTwoIDRowResp("P2-A"), base.Add(36*time.Second), models.LifetimeSession)
+		t1Own := mkFinalReviewBinMock("nh-t1", []byte("SELECT 1\n"), []byte("1"), base.Add(12*time.Second), models.LifetimePerTest)
+		t1Own.TestModeInfo.IsFiltered = true
+		t2Own := mkFinalReviewBinMock("nh-t2", []byte("SELECT 2\n"), []byte("2"), base.Add(22*time.Second), models.LifetimePerTest)
+		t2Own.TestModeInfo.IsFiltered = true
+
+		mm := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveBase, true })
+		// test-1: [10s, 15s], pause 1: (15s, 20s), test-2: [20s, 25s], pause 2: (25s, ...)
+		seedGenericPauseSchedule(mm, base, []time.Duration{10 * time.Second, 20 * time.Second}, 5*time.Second)
+		mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, []*models.Mock{p0A, p1A, p1B, p2A}, models.BaseTime, base.Add(3*time.Hour))
+		mm.ServeExactWorker([]string{p0A.Name, p1A.Name, p1B.Name, p2A.Name})
+		mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+		mm.ServeExactTest("test-2", []*models.Mock{t2Own})
+		// First call for partition_id=1 during open test-2 consumes curPause's P1-A.
+		ok1, resp1, err1 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkReq("1", liveBase.Add(time.Second))}, mm)
+		if err1 != nil || !ok1 || !strings.Contains(decodeGenericRespData(t, resp1), "P1-A") {
+			t.Fatalf("first not-held partition_id=1 call want P1-A, got ok=%v resp=%q err=%v", ok1, decodeGenericRespData(t, resp1), err1)
+		}
+		// Second partition_id=1 call during open test-2 (not held): curPause's P1-A
+		// is now spent while Pause 0 & Pause 2 still hold unused partition_id=1.
+		// Must see 0 servable partition_id=1 in curPause, abstain, and serve
+		// curPause's unused P1-B instead of falsely refusing.
+		ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkReq("1", liveBase.Add(2*time.Second))}, mm)
+		if err != nil || !ok {
+			t.Fatalf("not-held open-test weak partition call must not falsely refuse: ok=%v err=%v", ok, err)
+		}
+		if got := decodeGenericRespData(t, resp); !strings.Contains(got, "P1-B") {
+			t.Fatalf("not-held open-test weak partition call got %q, want curPause P1-B", got)
 		}
 	})
 }
@@ -444,6 +495,11 @@ func TestGeneric_TwoID_SpentUUID_And_ExactMatchingSuppressed_NoEndlessLoop(t *te
 		if ok1 {
 			t.Fatalf("gap spent UUID A must refuse without stealing B, got %q", decodeGenericRespData(t, resp1))
 		}
+		// UUID B still gets its own P1-B-1 recording after exhausted UUID A is refused.
+		okB, respB, errB := runWithDeadline(t, "gap_uuid_b_after_spent_a", mkReq(uuidB, liveBase.Add(3*time.Second), 5003), mmGap)
+		if errB != nil || !okB || !strings.Contains(decodeGenericRespData(t, respB), "P1-B-1") {
+			t.Fatalf("gap UUID B after spent A want P1-B-1: ok=%v resp=%q err=%v", okB, decodeGenericRespData(t, respB), errB)
+		}
 	})
 
 	t.Run("after_masked_answer_exact_matching_suppressed_within_2s", func(t *testing.T) {
@@ -481,4 +537,177 @@ func TestGeneric_TwoID_SpentUUID_And_ExactMatchingSuppressed_NoEndlessLoop(t *te
 			t.Fatalf("spent UUID A after ExactMatchingSuppressed err: %v", errSup)
 		}
 	})
+}
+
+// TestGeneric_TwoID_ZeroFalseEmptyOmitted_Vs_One verifies that zero, false,
+// empty-string, and omitted owner fields distinguish worker 0 from worker 1
+// without swapping recordings.
+func TestGeneric_TwoID_ZeroFalseEmptyOmitted_Vs_One(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	liveBase := base.Add(2*time.Hour + 30*time.Minute)
+
+	t.Run("tds_partition_0_vs_1", func(t *testing.T) {
+		sql := "INSERT INTO twoid_zero(partition_id, ts, seq) OUTPUT INSERTED.n VALUES (@p1, @p2, @p3)"
+		mkReq := func(part int64, ts time.Time, seq int64) []byte {
+			return mkTDSExecSQLThreeParams(sql, true, part, "", ts.Format(time.RFC3339), seq)
+		}
+		p0 := mkFinalReviewBinMock("z-p0", mkReq(0, base.Add(1*time.Second), 101), mkTwoIDRowResp("PART-0"), base.Add(1*time.Second), models.LifetimeSession)
+		p1 := mkFinalReviewBinMock("z-p1", mkReq(1, base.Add(2*time.Second), 102), mkTwoIDRowResp("PART-1"), base.Add(2*time.Second), models.LifetimeSession)
+		t1 := mkFinalReviewBinMock("z-t1", []byte("SELECT 1\n"), []byte("1"), base.Add(12*time.Second), models.LifetimePerTest)
+		t1.TestModeInfo.IsFiltered = true
+
+		mm := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveBase, true })
+		seedGenericPauseSchedule(mm, base, []time.Duration{10 * time.Second}, 5*time.Second)
+		mm.SetMocksWithWindow([]*models.Mock{t1}, []*models.Mock{p0, p1}, models.BaseTime, base.Add(3*time.Hour))
+		mm.ServeExactPool(models.PoolKeyNone, []string{p0.Name, p1.Name})
+
+		// Ask partition 1 first, then partition 0: neither may swap.
+		ok1, r1, err1 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkReq(1, liveBase.Add(time.Second), 5001)}, mm)
+		if err1 != nil || !ok1 || !strings.Contains(decodeGenericRespData(t, r1), "PART-1") {
+			t.Fatalf("partition 1 want PART-1, got ok=%v resp=%q err=%v", ok1, decodeGenericRespData(t, r1), err1)
+		}
+		ok0, r0, err0 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkReq(0, liveBase.Add(2*time.Second), 5002)}, mm)
+		if err0 != nil || !ok0 || !strings.Contains(decodeGenericRespData(t, r0), "PART-0") {
+			t.Fatalf("partition 0 want PART-0, got ok=%v resp=%q err=%v", ok0, decodeGenericRespData(t, r0), err0)
+		}
+	})
+
+	t.Run("json_false_vs_true_and_omitted_vs_1", func(t *testing.T) {
+		mkJSON := func(body string) []byte { return []byte("POST /sync\n" + body) }
+		fFalse := mkFinalReviewBinMock("j-false", mkJSON(`{"op":"sync","flag":false,"ts":"2026-12-27T10:00:01Z"}`), []byte(`{"row":"FLAG-FALSE"}`), base.Add(1*time.Second), models.LifetimeSession)
+		fTrue := mkFinalReviewBinMock("j-true", mkJSON(`{"op":"sync","flag":true,"ts":"2026-12-27T10:00:02Z"}`), []byte(`{"row":"FLAG-TRUE"}`), base.Add(2*time.Second), models.LifetimeSession)
+		t1 := mkFinalReviewBinMock("j-t1", []byte("SELECT 1\n"), []byte("1"), base.Add(12*time.Second), models.LifetimePerTest)
+		t1.TestModeInfo.IsFiltered = true
+
+		mm := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveBase, true })
+		seedGenericPauseSchedule(mm, base, []time.Duration{10 * time.Second}, 5*time.Second)
+		mm.SetMocksWithWindow([]*models.Mock{t1}, []*models.Mock{fFalse, fTrue}, models.BaseTime, base.Add(3*time.Hour))
+		mm.ServeExactPool(models.PoolKeyNone, []string{fFalse.Name, fTrue.Name})
+
+		okT, rT, errT := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkJSON(`{"op":"sync","flag":true,"ts":"2026-12-27T12:30:01Z"}`)}, mm)
+		if errT != nil || !okT || !strings.Contains(decodeGenericRespData(t, rT), "FLAG-TRUE") {
+			t.Fatalf("flag=true want FLAG-TRUE, got ok=%v resp=%q err=%v", okT, decodeGenericRespData(t, rT), errT)
+		}
+		okF, rF, errF := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkJSON(`{"op":"sync","flag":false,"ts":"2026-12-27T12:30:02Z"}`)}, mm)
+		if errF != nil || !okF || !strings.Contains(decodeGenericRespData(t, rF), "FLAG-FALSE") {
+			t.Fatalf("flag=false want FLAG-FALSE, got ok=%v resp=%q err=%v", okF, decodeGenericRespData(t, rF), errF)
+		}
+
+		// Omitted partition field on live vs partition=1 in candidate.
+		omZero := mkFinalReviewBinMock("j-om0", mkJSON(`{"op":"emit","ts":"2026-12-27T10:00:01Z"}`), []byte(`{"row":"OMIT-0"}`), base.Add(1*time.Second), models.LifetimeSession)
+		omOne := mkFinalReviewBinMock("j-om1", mkJSON(`{"op":"emit","partition":1,"ts":"2026-12-27T10:00:02Z"}`), []byte(`{"row":"PART-1"}`), base.Add(2*time.Second), models.LifetimeSession)
+		mm2 := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mm2.Close)
+		mm2.SetExactMatching(true)
+		mm2.SetAppClock(func(time.Time) (time.Time, bool) { return liveBase, true })
+		seedGenericPauseSchedule(mm2, base, []time.Duration{10 * time.Second}, 5*time.Second)
+		mm2.SetMocksWithWindow([]*models.Mock{t1}, []*models.Mock{omOne, omZero}, models.BaseTime, base.Add(3*time.Hour))
+		mm2.ServeExactPool(models.PoolKeyNone, []string{omOne.Name, omZero.Name})
+
+		// Ask omitted-partition first (even though omOne was recorded before omZero in pool order).
+		okOm, rOm, errOm := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkJSON(`{"op":"emit","ts":"2026-12-27T12:30:01Z"}`)}, mm2)
+		if errOm != nil || !okOm || !strings.Contains(decodeGenericRespData(t, rOm), "OMIT-0") {
+			t.Fatalf("omitted partition want OMIT-0, got ok=%v resp=%q err=%v", okOm, decodeGenericRespData(t, rOm), errOm)
+		}
+		okP1, rP1, errP1 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkJSON(`{"op":"emit","partition":1,"ts":"2026-12-27T12:30:02Z"}`)}, mm2)
+		if errP1 != nil || !okP1 || !strings.Contains(decodeGenericRespData(t, rP1), "PART-1") {
+			t.Fatalf("partition=1 want PART-1, got ok=%v resp=%q err=%v", okP1, decodeGenericRespData(t, rP1), errP1)
+		}
+	})
+
+	t.Run("tds_empty_string_vs_1", func(t *testing.T) {
+		sql := "INSERT INTO twoid_empty(worker, ts) OUTPUT INSERTED.n VALUES (@p1, @p2)"
+		mkReq := func(w string, ts time.Time) []byte {
+			return mkTDSExecSQLTwoNVarParams(sql, w, ts.Format(time.RFC3339))
+		}
+		m1 := mkFinalReviewBinMock("e-one", mkReq("1", base.Add(1*time.Second)), mkTwoIDRowResp("W-ONE"), base.Add(1*time.Second), models.LifetimeSession)
+		mEmpty := mkFinalReviewBinMock("e-empty", mkReq("", base.Add(2*time.Second)), mkTwoIDRowResp("W-EMPTY"), base.Add(2*time.Second), models.LifetimeSession)
+		t1 := mkFinalReviewBinMock("e-t1", []byte("SELECT 1\n"), []byte("1"), base.Add(12*time.Second), models.LifetimePerTest)
+		t1.TestModeInfo.IsFiltered = true
+
+		mm := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveBase, true })
+		seedGenericPauseSchedule(mm, base, []time.Duration{10 * time.Second}, 5*time.Second)
+		mm.SetMocksWithWindow([]*models.Mock{t1}, []*models.Mock{m1, mEmpty}, models.BaseTime, base.Add(3*time.Hour))
+		mm.ServeExactPool(models.PoolKeyNone, []string{m1.Name, mEmpty.Name})
+
+		// Ask empty string first even though m1 precedes mEmpty in pool order.
+		okE, rE, errE := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkReq("", liveBase.Add(time.Second))}, mm)
+		if errE != nil || !okE || !strings.Contains(decodeGenericRespData(t, rE), "W-EMPTY") {
+			t.Fatalf("empty worker want W-EMPTY, got ok=%v resp=%q err=%v", okE, decodeGenericRespData(t, rE), errE)
+		}
+		ok1, r1, err1 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkReq("1", liveBase.Add(2*time.Second))}, mm)
+		if err1 != nil || !ok1 || !strings.Contains(decodeGenericRespData(t, r1), "W-ONE") {
+			t.Fatalf("worker 1 want W-ONE, got ok=%v resp=%q err=%v", ok1, decodeGenericRespData(t, r1), err1)
+		}
+	})
+}
+
+// TestGeneric_TwoID_NumericAndDateShapedAccountIDs_AAB verifies that account
+// IDs formatted as 10-digit numbers, 13-digit numbers (starting with 1 or 2),
+// or YYYYMMDD strings far from the call clock are NOT misclassified as clocks
+// and dropped by the owner filter: under A, A, B ordering, victim B always
+// receives its own recording.
+func TestGeneric_TwoID_NumericAndDateShapedAccountIDs_AAB(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	liveBase := base.Add(2*time.Hour + 30*time.Minute)
+
+	cases := []struct {
+		name  string
+		acctA string
+		acctB string
+	}{
+		{name: "10_digit_text_1_and_2", acctA: "1987654321", acctB: "2123456789"},
+		{name: "13_digit_text_1_and_2", acctA: "1700000000123", acctB: "2700000000456"},
+		{name: "yyyymmdd_account_id", acctA: "20260114", acctB: "20260219"},
+	}
+
+	sql := "INSERT INTO twoid_acct_events(account_id, ts) OUTPUT INSERTED.n VALUES (@p1, @p2)"
+	mkReq := func(acct string, ts time.Time) []byte {
+		return mkTDSExecSQLTwoNVarParams(sql, acct, ts.Format(time.RFC3339))
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a1 := mkFinalReviewBinMock("acct-a1-"+tc.name, mkReq(tc.acctA, base.Add(1*time.Second)), mkTwoIDRowResp("ACCT-A-1"), base.Add(1*time.Second), models.LifetimeSession)
+			a2 := mkFinalReviewBinMock("acct-a2-"+tc.name, mkReq(tc.acctA, base.Add(2*time.Second)), mkTwoIDRowResp("ACCT-A-2"), base.Add(2*time.Second), models.LifetimeSession)
+			b1 := mkFinalReviewBinMock("acct-b1-"+tc.name, mkReq(tc.acctB, base.Add(3*time.Second)), mkTwoIDRowResp("ACCT-B-1"), base.Add(3*time.Second), models.LifetimeSession)
+			t1 := mkFinalReviewBinMock("acct-t1-"+tc.name, []byte("SELECT 1\n"), []byte("1"), base.Add(12*time.Second), models.LifetimePerTest)
+			t1.TestModeInfo.IsFiltered = true
+
+			mm := proxy.NewMockManager(nil, nil, logger)
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveBase, true })
+			seedGenericPauseSchedule(mm, base, []time.Duration{10 * time.Second}, 5*time.Second)
+			mm.SetMocksWithWindow([]*models.Mock{t1}, []*models.Mock{b1, a1, a2}, models.BaseTime, base.Add(3*time.Hour))
+			mm.ServeExactPool(models.PoolKeyNone, []string{b1.Name, a1.Name, a2.Name})
+
+			// Send A, A, B (even though b1 is first in pool order): A takes A1 & A2, victim B gets ACCT-B-1.
+			okA1, rA1, errA1 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkReq(tc.acctA, liveBase.Add(1*time.Second))}, mm)
+			if errA1 != nil || !okA1 || !strings.Contains(decodeGenericRespData(t, rA1), "ACCT-A-1") {
+				t.Fatalf("call 1 (A=%s) want ACCT-A-1, got ok=%v resp=%q err=%v", tc.acctA, okA1, decodeGenericRespData(t, rA1), errA1)
+			}
+			okA2, rA2, errA2 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkReq(tc.acctA, liveBase.Add(2*time.Second))}, mm)
+			if errA2 != nil || !okA2 || !strings.Contains(decodeGenericRespData(t, rA2), "ACCT-A-2") {
+				t.Fatalf("call 2 (A=%s) want ACCT-A-2, got ok=%v resp=%q err=%v", tc.acctA, okA2, decodeGenericRespData(t, rA2), errA2)
+			}
+			okB, rB, errB := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkReq(tc.acctB, liveBase.Add(3*time.Second))}, mm)
+			if errB != nil || !okB || !strings.Contains(decodeGenericRespData(t, rB), "ACCT-B-1") {
+				t.Fatalf("call 3 (victim B=%s) want ACCT-B-1, got ok=%v resp=%q err=%v", tc.acctB, okB, decodeGenericRespData(t, rB), errB)
+			}
+		})
+	}
 }
