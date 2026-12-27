@@ -1207,3 +1207,66 @@ func TestStartHerdMiss_NonExactPhaseAndWindowIsolation(t *testing.T) {
 		t.Fatalf("untimed non-exact in-test must bypass cache (2 probes), got %d", probes.Load())
 	}
 }
+
+// TestStartHerdMiss_FoundWithConcurrentCtxCancel_PreservesFound verifies that
+// when probe finds a recording (found==true, err==nil) and ctx cancels right
+// before probe returns, RunStartHerdMiss returns (false, nil) so the caller
+// never discards an already-claimed recording.
+func TestStartHerdMiss_FoundWithConcurrentCtxCancel_PreservesFound(t *testing.T) {
+	db := newStubStartHerdDB()
+	key := StartHerdMissKey{Kind: models.Mongo, CallShape: "db=app|col=orders|find"}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	miss, err := RunStartHerdMiss(ctx, db, key, func(context.Context) (bool, error) {
+		cancel()
+		return true, nil
+	})
+	if err != nil || miss {
+		t.Fatalf("found recording with concurrent ctx cancel must return (false, nil), got miss=%v err=%v", miss, err)
+	}
+}
+
+// TestStartHerdMiss_OversizedCallShape_HashedAndBounded verifies that call
+// shapes larger than 4 KiB are hashed via SHA-256 so raw multi-KB keys are
+// never retained in c.misses while distinct large shapes never collide.
+func TestStartHerdMiss_OversizedCallShape_HashedAndBounded(t *testing.T) {
+	db := newStubStartHerdDB()
+	prefix := make([]byte, 8192)
+	for i := range prefix {
+		prefix[i] = 'a'
+	}
+	shapeA := string(prefix) + "1"
+	shapeB := string(prefix) + "2"
+
+	var probesA, probesB atomic.Int32
+	for i := 0; i < 2; i++ {
+		miss, err := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: models.HTTP, CallShape: shapeA}, func(context.Context) (bool, error) {
+			probesA.Add(1)
+			return false, nil
+		})
+		if err != nil || !miss {
+			t.Fatalf("shapeA iter %d failed: miss=%v err=%v", i, miss, err)
+		}
+	}
+	if probesA.Load() != 1 {
+		t.Fatalf("oversized shapeA must coalesce to 1 probe, got %d", probesA.Load())
+	}
+
+	missB, errB := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: models.HTTP, CallShape: shapeB}, func(context.Context) (bool, error) {
+		probesB.Add(1)
+		return true, nil
+	})
+	if errB != nil || missB || probesB.Load() != 1 {
+		t.Fatalf("distinct oversized shapeB must not collide with shapeA: miss=%v err=%v probes=%d", missB, errB, probesB.Load())
+	}
+
+	c, _ := startHerdCacheFor(db)
+	c.mu.Lock()
+	for k := range c.misses {
+		if len(k.shape) > 80 {
+			c.mu.Unlock()
+			t.Fatalf("expected oversized shape to be hashed (<=80 bytes), got len=%d", len(k.shape))
+		}
+	}
+	c.mu.Unlock()
+}

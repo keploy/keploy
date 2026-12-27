@@ -2,6 +2,8 @@ package integrations
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -12,6 +14,7 @@ import (
 const (
 	maxStartHerdMissEntries     = 8192
 	maxStartHerdSnapshotRetries = 4
+	maxStartHerdRawShapeBytes   = 4096
 )
 
 // StartHerdMissKey identifies a single call shape for RunStartHerdMiss.
@@ -53,6 +56,7 @@ type startHerdSnapshot struct {
 	hasOutRev    bool
 	outsideRev   uint64
 	rewinds      uint64
+	suppressed   bool
 	invSeq       uint64
 	kindInv      uint64
 }
@@ -320,6 +324,15 @@ func startHerdSnapshotOf(db, root MockMemDb, kind models.Kind, c *startHerdMissC
 		}
 	}
 
+	var suppressed bool
+	if sr, ok := db.(ExactMatchingSuppressedReader); ok {
+		suppressed = sr.ExactMatchingSuppressed()
+	} else if root != nil {
+		if sr, ok := root.(ExactMatchingSuppressedReader); ok {
+			suppressed = sr.ExactMatchingSuppressed()
+		}
+	}
+
 	invSeq, kindInv := c.currentInv(kind)
 
 	return startHerdSnapshot{
@@ -335,9 +348,18 @@ func startHerdSnapshotOf(db, root MockMemDb, kind models.Kind, c *startHerdMissC
 		hasOutRev:    hasOutRev,
 		outsideRev:   outsideRev,
 		rewinds:      rewinds,
+		suppressed:   suppressed,
 		invSeq:       invSeq,
 		kindInv:      kindInv,
 	}, true
+}
+
+func normalizeStartHerdShape(shape string) string {
+	if len(shape) <= maxStartHerdRawShapeBytes {
+		return shape
+	}
+	sum := sha256.Sum256([]byte(shape))
+	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
 // InvalidateStartHerdMiss empties all cached "nothing there" entries for db
@@ -419,6 +441,7 @@ func RunStartHerdMiss(
 		return !found, nil
 	}
 
+	shapeKey := normalizeStartHerdShape(key.CallShape)
 	snapshotRetries := 0
 	for {
 		if ctx != nil && ctx.Err() != nil {
@@ -435,7 +458,7 @@ func RunStartHerdMiss(
 		ck := startHerdCacheKey{
 			snap:  snap,
 			kind:  key.Kind,
-			shape: key.CallShape,
+			shape: shapeKey,
 		}
 
 		c.mu.Lock()
@@ -543,15 +566,19 @@ func RunStartHerdMiss(
 				close(flight.done)
 			}()
 			found, perr = probe(ctx)
-			if perr != nil || (ctx != nil && ctx.Err() != nil) {
-				if perr == nil {
-					perr = ctx.Err()
-				}
+			if perr != nil {
 				outcome = startHerdHandover
 				return
 			}
 			if found {
+				// Return the caller's own found recording even if ctx expired
+				// concurrently so an already-claimed mock is never discarded.
 				outcome = startHerdFoundOnce
+				return
+			}
+			if ctx != nil && ctx.Err() != nil {
+				perr = ctx.Err()
+				outcome = startHerdHandover
 				return
 			}
 			if after, okAfter := startHerdSnapshotOf(db, root, key.Kind, c); okAfter && after == snap {
