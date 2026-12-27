@@ -132,12 +132,15 @@ func NewExactPoolWindow(store *DiskMocks, budgetBytes int64, poolNames []string,
 	if preCutoffOffHeap && !cutoff.IsZero() {
 		cutNano = cutoff.UnixNano()
 	}
+	totalCount := store.Len()
+	maxSort := poolWindowMaxSortOrder(store.MaxFullSortOrder(), totalCount)
+	pkg.UpdateSortCounterIfHigher(maxSort)
 	return &ExactPoolWindow{
 		store:            store,
 		budgetBytes:      budgetBytes,
 		logger:           logger,
-		totalCount:       store.Len(),
-		maxFullSortOrder: store.MaxFullSortOrder(),
+		totalCount:       totalCount,
+		maxFullSortOrder: maxSort,
 		bootEpochs:       store.bootEpochSnapshot(),
 		preCutoffOffHeap: preCutoffOffHeap,
 		cutoffNano:       cutNano,
@@ -320,6 +323,33 @@ func startupHasName(m *MockManager, name string) bool {
 	return st.findByName(name) != nil
 }
 
+// poolWindowMaxSortOrder computes an upper bound on every SortOrder that
+// stampPoolWindowMock can assign to entries in a store with raw max sort order
+// rawMax and totalCount entries. Advancing pkg.SortCounter to this bound keeps
+// pkg.GetNextSortNum strictly above every lazily admitted or streamed mock so
+// ConsumeReuse updates move served mocks to the back of m.startup instead of
+// inverting them to the front.
+func poolWindowMaxSortOrder(rawMax int64, totalCount int) int64 {
+	minBase := poolWindowSortBase + int64(totalCount)
+	if rawMax <= 0 {
+		return minBase
+	}
+	if rawMax < poolWindowSortBase {
+		if shifted := poolWindowSortBase + rawMax; shifted > minBase {
+			return shifted
+		}
+		return minBase
+	}
+	// A store with rawMax >= poolWindowSortBase may still contain entries with
+	// raw SortOrder just below poolWindowSortBase that stampPoolWindowMock
+	// shifts up to at most 2*poolWindowSortBase - 1.
+	maxVal := max(rawMax, minBase)
+	if shiftedCap := 2*poolWindowSortBase - 1; shiftedCap > maxVal {
+		return shiftedCap
+	}
+	return maxVal
+}
+
 func stampPoolWindowMock(mk *models.Mock, globalIdx int, setGen uint64) {
 	mk.TestModeInfo.StagedSet = setGen
 	mk.TestModeInfo.ID = poolWindowIDBase + globalIdx
@@ -367,6 +397,7 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 	if v == nil {
 		return nil
 	}
+	pkg.UpdateSortCounterIfHigher(w.maxFullSortOrder)
 	w.mu.Lock()
 	if !w.isActiveFor(m) || w.pinnedKinds[kind] {
 		w.mu.Unlock()
@@ -633,6 +664,7 @@ func (w *ExactPoolWindow) streamOffHeapCohortPrimaryIn(
 	if v == nil {
 		return nil, 0, 0, false, nil
 	}
+	pkg.UpdateSortCounterIfHigher(w.maxFullSortOrder)
 	if chunkSize <= 0 {
 		chunkSize = 2048
 	}
@@ -831,6 +863,7 @@ func (w *ExactPoolWindow) AdmitServedMock(m *MockManager, mk *models.Mock) error
 	if g < 0 || g >= w.totalCount {
 		return nil
 	}
+	pkg.UpdateSortCounterIfHigher(w.maxFullSortOrder)
 	ug := uint32(g)
 	w.mu.Lock()
 	if !w.isActiveFor(m) {
@@ -996,6 +1029,7 @@ func (w *ExactPoolWindow) PinKind(m *MockManager, kind models.Kind, reason strin
 	if !w.isActiveFor(m) {
 		return nil
 	}
+	pkg.UpdateSortCounterIfHigher(w.maxFullSortOrder)
 	w.mu.Lock()
 	if !w.isActiveFor(m) || w.pinnedKinds[kind] {
 		w.mu.Unlock()
