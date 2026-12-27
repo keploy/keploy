@@ -2599,3 +2599,53 @@ func TestRunTestSetLeavesATestWithAnUnattributedCarryOverAsRecorded(t *testing.T
 		}
 	}
 }
+
+// A passing test whose drain catches only a worker-scope mock (such as a Kafka
+// consumer's idle empty Fetch poll recorded after the last test ended) must
+// still count as having consumed nothing of its own, so a replay without
+// mappings.yaml writes the file instead of holding it for passingTestsWithNoEntry.
+func TestWorkerScopeMockInTestDrainDoesNotHoldMappings(t *testing.T) {
+	t.Setenv("KEPLOY_PROVEN", "")
+	core, logs := observer.New(zap.InfoLevel)
+	h := newMappingRunHarness(t, 2)
+	pinWindows(h)
+	h.replayer.logger = zap.New(core)
+	// test-1 owns mock-1 inside its window [1000ms, 1100ms].
+	// worker-after is recorded at 2500ms (after test-2's window [2000ms, 2100ms])
+	// and is placed in the set's worker scope by DeriveWindowMappings.
+	m1 := &models.Mock{
+		Version: models.GetVersion(), Name: "mock-1", Kind: models.Mongo,
+		Spec: models.MockSpec{
+			Metadata:         map[string]string{"type": "mocks"},
+			ReqTimestampMock: attrAt(1010),
+			ResTimestampMock: attrAt(1020),
+		},
+	}
+	mWorker := &models.Mock{
+		Version: models.GetVersion(), Name: "worker-after", Kind: models.Mongo,
+		Spec: models.MockSpec{
+			Metadata:         map[string]string{"type": "mocks"},
+			ReqTimestampMock: attrAt(2500),
+			ResTimestampMock: attrAt(2510),
+		},
+	}
+	h.mocks.filtered = []*models.Mock{m1, mWorker}
+	db := mappingFile(t, h, nil)
+	h.replayer.hookImpl = prHooks{consumedFor: drainedByWindow(h, map[string][]models.MockState{
+		"test-1": {mongoAt("mock-1", 1010)},
+		"test-2": {mongoAt("worker-after", 2500)},
+	})}
+	_ = h.run(t)
+
+	got := entriesOnDisk(t, db)
+	if got == nil {
+		t.Fatalf("mappings.yaml was not written; logs=%+v", logs.FilterMessage("not writing mappings.yaml").All())
+	}
+	want := map[string][]string{"test-1": {"mock-1"}, "test-2": {}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("mappings.yaml = %v; want %v", got, want)
+	}
+	if held := logs.FilterMessage("not writing mappings.yaml").All(); len(held) != 0 {
+		t.Fatalf("unexpected not writing mappings.yaml log: %+v", held)
+	}
+}

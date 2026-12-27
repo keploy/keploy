@@ -69,6 +69,12 @@ type carryOverAttribution struct {
 	// bootListed: the startup section lists startup traffic of the app's
 	// (bootBand), which it writes in recorded order (sortByRecordedTime).
 	bootListed bool
+	// isWorker reports whether a mock name belongs to the set's worker scope
+	// (exactPlan.worker: idle consumer polls, background loops, worker rules).
+	// Worker-scope mocks belong to no test window, so catching one in a test's
+	// drain must not mark that test as having consumed an unattributable
+	// test-owned mock (consumedSome).
+	isWorker func(name string) bool
 }
 
 func newCarryOverAttribution(testCases []*models.TestCase) *carryOverAttribution {
@@ -370,12 +376,19 @@ func (a *carryOverAttribution) mapConsumed(mapping *models.Mapping, running stri
 	// othersFlagged counts the flagged mocks of consumed that another test
 	// owns by the release rule, and the mocks credited to another test's
 	// call: theirs, not the running test's consumption.
+	// workerSkipped counts worker-scope mocks (exactPlan.worker: idle polls,
+	// background loops) that belong to no test window.
 	othersFlagged := 0
+	workerSkipped := 0
 	for _, st := range consumed {
 		if st.ReadThrough {
 			// Read-through mocks are reusable session-scoped cache warmers,
 			// never owned by a single test in mappings.yaml.
 			startup = append(startup, st)
+			continue
+		}
+		if a.isWorker != nil && a.isWorker(st.Name) {
+			workerSkipped++
 			continue
 		}
 		if creditedElsewhere(st, running) {
@@ -416,10 +429,11 @@ func (a *carryOverAttribution) mapConsumed(mapping *models.Mapping, running stri
 		startup = append(startup, boot...)
 		a.bootListed = true
 	}
-	// startup and the flagged mocks other tests own are parts of consumed,
-	// apart, each mock once (bootBand takes no flagged mock): a consumed mock
-	// outside both is the running test's own (consumedNothing).
-	if len(consumed) > len(startup)+othersFlagged {
+	// startup, worker-scope mocks, and the flagged mocks other tests own are
+	// parts of consumed, apart, each mock once (bootBand takes no flagged
+	// mock): a consumed mock outside all three is the running test's own
+	// (consumedNothing).
+	if len(consumed) > len(startup)+othersFlagged+workerSkipped {
 		a.consumedSome[running] = struct{}{}
 	}
 	if othersFlagged > 0 {
