@@ -1288,8 +1288,10 @@ func TestGeneric_SharedOutsidePauseGuard_AllFourRowsTDSAndConcurrent(t *testing.
 			t.Run("between_tests_pause1_nonfit_workerB_not_served_when_pause2_workerA_fits", func(t *testing.T) {
 				// Pause 1 has an UNUSED recording for worker-B (does NOT fit worker-A).
 				// Pause 2 has an UNUSED recording for worker-A (fits dynamically).
-				// Live in Pause 1 sends worker-A: MUST refuse (never serve worker-B from
-				// Pause 1 and never steal worker-A from Pause 2).
+				// Under approved shared cure 3e6973018e + FallbackReleased, Pause 1
+				// worker-A answers with worker-A's own recording (orderId:201) WITHOUT
+				// consuming Pause 2's recording and NEVER serving worker-B (orderId:101);
+				// Pause 1 worker-B still gets 101 and Pause 2 worker-A still gets 201.
 				p1WrongWorker := mkFinalReviewBinMock("q19-p1-workerB",
 					mkOrder("worker-B", "PAID", "11111111-1111-4111-8111-111111111101", "2026-12-27T10:00:15Z"),
 					[]byte(`{"orderId":101,"worker":"worker-B"}`), baseTS.Add(15*time.Second), models.LifetimeSession)
@@ -1297,6 +1299,7 @@ func TestGeneric_SharedOutsidePauseGuard_AllFourRowsTDSAndConcurrent(t *testing.
 					mkOrder("worker-A", "PAID", "11111111-1111-4111-8111-111111111102", "2026-12-27T10:00:35Z"),
 					[]byte(`{"orderId":201,"worker":"worker-A"}`), baseTS.Add(35*time.Second), models.LifetimeSession)
 				t1Own := mkFinalReviewBinMock("q19-t1-own-a", []byte("TEST1-OWN-Q19-A"), []byte("T1-OK"), baseTS.Add(5*time.Second), models.LifetimePerTest)
+				t2Own := mkFinalReviewBinMock("q19-t2-own-a", []byte("TEST2-OWN-Q19-A"), []byte("T2-OK"), baseTS.Add(25*time.Second), models.LifetimePerTest)
 
 				pool := []*models.Mock{p1WrongWorker, p2RightWorker}
 				names := []string{p1WrongWorker.Name, p2RightWorker.Name}
@@ -1306,13 +1309,31 @@ func TestGeneric_SharedOutsidePauseGuard_AllFourRowsTDSAndConcurrent(t *testing.
 				mm.SetExactMatching(true)
 				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
 				seedGenericPauseSchedule(mm, baseTS, []time.Duration{5 * time.Second, 25 * time.Second}, 5*time.Second)
-				mm.SetMocksWithWindow([]*models.Mock{t1Own}, pool, models.BaseTime, baseTS.Add(time.Hour))
+				mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, pool, models.BaseTime, baseTS.Add(time.Hour))
 				mm.ServeExactTest("test-1", []*models.Mock{t1Own})
 				mm.ServeExactPool("after-test-1", names)
 
 				live := mkOrder("worker-A", "PAID", "99999999-9999-4999-8999-999999999901", "2026-12-27T11:00:15Z")
-				if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{live}, mm); err == nil && ok {
-					t.Fatalf("Q19: Pause 1 worker-B recording MUST NOT be served to worker-A (and Pause 2 must not be stolen), got %q", decodeGenericRespData(t, resp))
+				ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{live}, mm)
+				if err != nil || !ok {
+					t.Fatalf("Q19: Pause 1 worker-A MUST answer with worker-A's own recording via FallbackReleased: ok=%v err=%v", ok, err)
+				}
+				if got := decodeGenericRespData(t, resp); got != `{"orderId":201,"worker":"worker-A"}` {
+					t.Fatalf("Q19: Pause 1 worker-A MUST get orderId:201 (NEVER worker-B 101), got %q", got)
+				}
+				// Pause 1 worker-B MUST still get its own unused recording (101).
+				liveB := mkOrder("worker-B", "PAID", "99999999-9999-4999-8999-999999999902", "2026-12-27T11:00:16Z")
+				okB, respB, errB := generic.FuzzyMatchForTest(ctx, logger, [][]byte{liveB}, mm)
+				if errB != nil || !okB || decodeGenericRespData(t, respB) != `{"orderId":101,"worker":"worker-B"}` {
+					t.Fatalf("Q19: Pause 1 worker-B MUST still get orderId:101, got ok=%v resp=%q err=%v", okB, decodeGenericRespData(t, respB), errB)
+				}
+				// Pause 2 MUST still have p2RightWorker unused (not consumed by Pause 1).
+				mm.ServeExactTest("test-2", []*models.Mock{t2Own})
+				mm.ServeExactPool("after-test-2", names)
+				liveA2 := mkOrder("worker-A", "PAID", "99999999-9999-4999-8999-999999999903", "2026-12-27T11:00:35Z")
+				okA2, respA2, errA2 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{liveA2}, mm)
+				if errA2 != nil || !okA2 || decodeGenericRespData(t, respA2) != `{"orderId":201,"worker":"worker-A"}` {
+					t.Fatalf("Q19: Pause 2 worker-A MUST still get orderId:201, got ok=%v resp=%q err=%v", okA2, decodeGenericRespData(t, respA2), errA2)
 				}
 			})
 
