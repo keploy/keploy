@@ -1239,3 +1239,282 @@ func TestMySQL_BetweenTestsDataWriteChangedValues_TwoWorkersAndRowKey(t *testing
 		})
 	}
 }
+
+// TestMySQL_OutsidePauseNarrowingAndGapRepeat verifies outside-pause owner
+// narrowing, spent-recording gap repeat, per-candidate known-value skipping,
+// and two-recording same-key row-key refusal (text and prepared, gap and app
+// start):
+//  1. A changing field matching a later gap's recording must not empty the
+//     present pause's unused recording (metrics with workers=3 vs workers=4).
+//  2. A single registration recording used up at app start must still repeat
+//     once per subsequent gap via lookupMySQLOutsideWriteGapRepeat (and refuse
+//     a second call in the same gap).
+//  3. When the oldest recording is flagged knownValRejected and a second
+//     unflagged recording in the present pause fits, the second must be served.
+//  4. Two recordings of id=1 with different notes must still refuse a live
+//     UPDATE targeting id=2 (text, prepared, and reordered SET).
+func TestMySQL_OutsidePauseNarrowingAndGapRepeat(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	liveBase := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	startTS := recBase.Add(1 * time.Second)
+	p1TS := recBase.Add(15 * time.Second)
+	p2TS := recBase.Add(35 * time.Second)
+
+	setupAtPhaseWithKnown := func(t *testing.T, atStart bool, mocks []*models.Mock, knownVals ...string) *proxy.MockManager {
+		t.Helper()
+		names := make([]string, len(mocks))
+		for i, m := range mocks {
+			m.Spec.Metadata["type"] = "mocks"
+			names[i] = m.Name
+		}
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveBase, true })
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "T1", Start: recBase.Add(8 * time.Second), End: recBase.Add(12 * time.Second)},
+			{TestCase: "T2", Start: recBase.Add(28 * time.Second), End: recBase.Add(32 * time.Second)},
+			{TestCase: "T3", Start: recBase.Add(48 * time.Second), End: recBase.Add(52 * time.Second)},
+		})
+		mm.SetMocksWithWindow(nil, mocks, models.BaseTime, recBase.Add(time.Hour))
+		if atStart {
+			mm.ServeExactPool(models.PoolKeyNone, names)
+		} else {
+			mm.ServeExactTest("T1", nil)
+			mm.ReleaseExactTest("T1", recBase.Add(12*time.Second))
+			mm.ServeExactPool("gap-1", names)
+		}
+		ks := dynamicval.NewKnownSet()
+		for _, kv := range knownVals {
+			ks.Add(kv)
+		}
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+		return mm
+	}
+	setupAtPhase := func(t *testing.T, atStart bool, mocks []*models.Mock) *proxy.MockManager {
+		t.Helper()
+		return setupAtPhaseWithKnown(t, atStart, mocks)
+	}
+
+	okLastIDOf := func(resp *mysql.Response) uint64 {
+		if resp == nil {
+			return 0
+		}
+		if okP, ok := resp.Message.(*mysql.OKPacket); ok && okP != nil {
+			return okP.LastInsertID
+		}
+		return 0
+	}
+
+	// Case 1: metrics worker with workers=4 matching later gap must still
+	// serve present pause's unused recording (101), text and prepared, gap and app start.
+	for _, atStart := range []bool{false, true} {
+		phase := "gap"
+		curTS, nextTS := p1TS, p2TS
+		if atStart {
+			phase = "app_start"
+			curTS, nextTS = startTS, p1TS
+		}
+		for _, isText := range []bool{true, false} {
+			proto := "prepared"
+			if isText {
+				proto = "text"
+			}
+			t.Run("metrics_later_gap_workers/"+phase+"/"+proto, func(t *testing.T) {
+				const sql = "INSERT INTO metrics (name, value, workers) VALUES (?, ?, ?)"
+				var r1, r2 *models.Mock
+				if isText {
+					r1 = mkPauseQueryMock("m-cur", "INSERT INTO metrics (name, value, workers) VALUES ('cpu', 12.5, 3)", 101, 1, 0x0002, curTS, nil)
+					r2 = mkPauseQueryMock("m-next", "INSERT INTO metrics (name, value, workers) VALUES ('cpu', 13.9, 4)", 102, 1, 0x0002, nextTS, nil)
+				} else {
+					r1 = mkPauseExecMock("m-cur", sql, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeString), Value: "cpu"},
+						{Type: uint16(mysql.FieldTypeDouble), Value: float64(12.5)},
+						{Type: uint16(mysql.FieldTypeLongLong), Value: int64(3)},
+					}, 101, 1, 0x0002, curTS, nil)
+					r2 = mkPauseExecMock("m-next", sql, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeString), Value: "cpu"},
+						{Type: uint16(mysql.FieldTypeDouble), Value: float64(13.9)},
+						{Type: uint16(mysql.FieldTypeLongLong), Value: int64(4)},
+					}, 102, 1, 0x0002, nextTS, nil)
+				}
+				mm := setupAtPhase(t, atStart, []*models.Mock{r1, r2})
+				var (
+					resp *mysql.Response
+					ok   bool
+					miss string
+					err  error
+				)
+				if isText {
+					req, dc := mkPauseQueryLive("INSERT INTO metrics (name, value, workers) VALUES ('cpu', 12.9, 4)")
+					resp, ok, miss, err = replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+				} else {
+					req, dc := mkPauseExecLive(sql, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeString), Value: "cpu"},
+						{Type: uint16(mysql.FieldTypeDouble), Value: float64(12.9)},
+						{Type: uint16(mysql.FieldTypeLongLong), Value: int64(4)},
+					})
+					resp, ok, miss, err = replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+				}
+				if err != nil || !ok || resp == nil || okLastIDOf(resp) != 101 {
+					t.Fatalf("metrics (%s/%s) must serve present pause 101, got ok=%v id=%d err=%v miss=%s", phase, proto, ok, okLastIDOf(resp), err, miss)
+				}
+			})
+		}
+	}
+
+	// Case 2: single registration write recorded once at app start with
+	// version 1.4.2; live sends 1.4.3 at app start (answered 101), then 1.4.3
+	// in gap 1 (answered 101 once per gap), then 1.4.3 again in gap 1 (refused).
+	for _, isText := range []bool{true, false} {
+		proto := "prepared"
+		if isText {
+			proto = "text"
+		}
+		t.Run("registration_repeat_next_gap/"+proto, func(t *testing.T) {
+			const sql = "INSERT INTO service_registry (name, version) VALUES (?, ?) ON DUPLICATE KEY UPDATE version = VALUES(version)"
+			var r1 *models.Mock
+			if isText {
+				r1 = mkPauseQueryMock("reg-1", "INSERT INTO service_registry (name, version) VALUES ('svc', '1.4.2') ON DUPLICATE KEY UPDATE version = VALUES(version)", 101, 1, 0x0002, startTS, nil)
+			} else {
+				r1 = mkPauseExecMock("reg-1", sql, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: "svc"},
+					{Type: uint16(mysql.FieldTypeString), Value: "1.4.2"},
+				}, 101, 1, 0x0002, startTS, nil)
+			}
+			mm := setupAtPhase(t, true, []*models.Mock{r1})
+
+			callReg := func(ver string) (*mysql.Response, bool, string, error) {
+				if isText {
+					req, dc := mkPauseQueryLive(fmt.Sprintf("INSERT INTO service_registry (name, version) VALUES ('svc', '%s') ON DUPLICATE KEY UPDATE version = VALUES(version)", ver))
+					return replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+				}
+				req, dc := mkPauseExecLive(sql, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: "svc"},
+					{Type: uint16(mysql.FieldTypeString), Value: ver},
+				})
+				return replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+			}
+
+			resp0, ok0, miss0, err0 := callReg("1.4.3")
+			if err0 != nil || !ok0 || resp0 == nil || okLastIDOf(resp0) != 101 {
+				t.Fatalf("app-start registration (%s) must answer 101, got ok=%v id=%d err=%v miss=%s", proto, ok0, okLastIDOf(resp0), err0, miss0)
+			}
+			mm.ServeExactTest("T1", nil)
+			mm.ReleaseExactTest("T1", recBase.Add(12*time.Second))
+			mm.ServeExactPool("gap-1", []string{r1.Name})
+
+			resp1, ok1, miss1, err1 := callReg("1.4.3")
+			if err1 != nil || !ok1 || resp1 == nil || okLastIDOf(resp1) != 101 {
+				t.Fatalf("gap-1 registration (%s) must repeat caller's own answer 101 once per gap, got ok=%v id=%d err=%v miss=%s", proto, ok1, okLastIDOf(resp1), err1, miss1)
+			}
+			resp2, ok2, _, err2 := callReg("1.4.3")
+			if err2 != nil || (ok2 && resp2 != nil) {
+				t.Fatalf("second gap-1 registration (%s) in same gap must be refused, got ok=%v id=%d err=%v", proto, ok2, okLastIDOf(resp2), err2)
+			}
+		})
+	}
+
+	// Case 3: oldest recording ('cpu_load', 12.5, 'idle') -> 101 is flagged
+	// knownValRejected when live sends ('mem_load', 41.9, 'idle'); second unflagged
+	// recording ('mem_load', 40.1, 'busy') -> 102 must be served (text & prepared, gap & app start).
+	for _, atStart := range []bool{false, true} {
+		phase := "gap"
+		ts1, ts2 := p1TS, p1TS.Add(time.Second)
+		if atStart {
+			phase = "app_start"
+			ts1, ts2 = startTS, startTS.Add(time.Second)
+		}
+		for _, isText := range []bool{true, false} {
+			proto := "prepared"
+			if isText {
+				proto = "text"
+			}
+			t.Run("oldest_flagged_second_fits/"+phase+"/"+proto, func(t *testing.T) {
+				const sql = "INSERT INTO metrics (name, value, state) VALUES (?, ?, ?)"
+				var r1, r2 *models.Mock
+				if isText {
+					r1 = mkPauseQueryMock("ms-cpu", "INSERT INTO metrics (name, value, state) VALUES ('cpu_load', 12.5, 'idle')", 101, 1, 0x0002, ts1, nil)
+					r2 = mkPauseQueryMock("ms-mem", "INSERT INTO metrics (name, value, state) VALUES ('mem_load', 40.1, 'busy')", 102, 1, 0x0002, ts2, nil)
+				} else {
+					r1 = mkPauseExecMock("ms-cpu", sql, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeString), Value: "cpu_load"},
+						{Type: uint16(mysql.FieldTypeDouble), Value: float64(12.5)},
+						{Type: uint16(mysql.FieldTypeString), Value: "idle"},
+					}, 101, 1, 0x0002, ts1, nil)
+					r2 = mkPauseExecMock("ms-mem", sql, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeString), Value: "mem_load"},
+						{Type: uint16(mysql.FieldTypeDouble), Value: float64(40.1)},
+						{Type: uint16(mysql.FieldTypeString), Value: "busy"},
+					}, 102, 1, 0x0002, ts2, nil)
+				}
+				mm := setupAtPhaseWithKnown(t, atStart, []*models.Mock{r1, r2}, "mem_load")
+				var (
+					resp *mysql.Response
+					ok   bool
+					miss string
+					err  error
+				)
+				if isText {
+					req, dc := mkPauseQueryLive("INSERT INTO metrics (name, value, state) VALUES ('mem_load', 41.9, 'idle')")
+					resp, ok, miss, err = replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+				} else {
+					req, dc := mkPauseExecLive(sql, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeString), Value: "mem_load"},
+						{Type: uint16(mysql.FieldTypeDouble), Value: float64(41.9)},
+						{Type: uint16(mysql.FieldTypeString), Value: "idle"},
+					})
+					resp, ok, miss, err = replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+				}
+				if err != nil || !ok || resp == nil || okLastIDOf(resp) != 102 {
+					t.Fatalf("oldest flagged (%s/%s) must serve second unflagged 102, got ok=%v id=%d err=%v miss=%s", phase, proto, ok, okLastIDOf(resp), err, miss)
+				}
+			})
+		}
+	}
+
+	// Case 4: two recordings of id=1 with different notes; live UPDATE for
+	// id=2 must be refused (text, prepared, reordered SET).
+	t.Run("two_same_id_row_key_mismatch/text", func(t *testing.T) {
+		r1 := mkPauseQueryMock("r2-1", "UPDATE cust_notes SET note = 'alpha' WHERE id = 1", 11, 1, 0x0002, p1TS, nil)
+		r2 := mkPauseQueryMock("r2-2", "UPDATE cust_notes SET note = 'beta' WHERE id = 1", 12, 1, 0x0002, p1TS.Add(time.Second), nil)
+		mm := setupAtPhase(t, false, []*models.Mock{r1, r2})
+		req, dc := mkPauseQueryLive("UPDATE cust_notes SET note = 'gamma' WHERE id = 2")
+		resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+		if err != nil || (ok && resp != nil) {
+			t.Fatalf("two-rec UPDATE id=2 must be refused, got ok=%v id=%d err=%v", ok, okLastIDOf(resp), err)
+		}
+	})
+	t.Run("two_same_id_row_key_mismatch/prepared", func(t *testing.T) {
+		const sql = "UPDATE cust_notes SET note = ? WHERE id = ?"
+		r1 := mkPauseExecMock("rp2-1", sql, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "alpha"},
+			{Type: uint16(mysql.FieldTypeLongLong), Value: int64(1)},
+		}, 11, 1, 0x0002, p1TS, nil)
+		r2 := mkPauseExecMock("rp2-2", sql, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "beta"},
+			{Type: uint16(mysql.FieldTypeLongLong), Value: int64(1)},
+		}, 12, 1, 0x0002, p1TS.Add(time.Second), nil)
+		mm := setupAtPhase(t, false, []*models.Mock{r1, r2})
+		req, dc := mkPauseExecLive(sql, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "gamma"},
+			{Type: uint16(mysql.FieldTypeLongLong), Value: int64(2)},
+		})
+		resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+		if err != nil || (ok && resp != nil) {
+			t.Fatalf("two-rec prepared UPDATE id=2 must be refused, got ok=%v id=%d err=%v", ok, okLastIDOf(resp), err)
+		}
+	})
+	t.Run("two_same_id_row_key_mismatch/reordered_set", func(t *testing.T) {
+		r1 := mkPauseQueryMock("rr2-1", "UPDATE cust_notes SET tag = 'x', note = 'alpha' WHERE id = 1", 11, 1, 0x0002, p1TS, nil)
+		r2 := mkPauseQueryMock("rr2-2", "UPDATE cust_notes SET tag = 'x', note = 'beta' WHERE id = 1", 12, 1, 0x0002, p1TS.Add(time.Second), nil)
+		mm := setupAtPhase(t, false, []*models.Mock{r1, r2})
+		req, dc := mkPauseQueryLive("UPDATE cust_notes SET note = 'gamma', tag = 'x' WHERE id = 2")
+		resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+		if err != nil || (ok && resp != nil) {
+			t.Fatalf("two-rec reordered-SET UPDATE id=2 must be refused, got ok=%v id=%d err=%v", ok, okLastIDOf(resp), err)
+		}
+	})
+}

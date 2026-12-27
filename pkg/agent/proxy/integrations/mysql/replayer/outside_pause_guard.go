@@ -1712,23 +1712,40 @@ func decideMySQLOutsidePauseMock(
 							recPause, okPause := integrations.RecordingPauseIndex(sched, c.mock)
 							return okPause && recPause == curPause
 						}
+						hasUnusedPresent := func(group []mysqlOutsidePauseCand) bool {
+							for i := range group {
+								c := group[i]
+								if c.mock == nil || c.knownValRejected || isUsedSnap(c.mock) || !presentAny(c) {
+									continue
+								}
+								return true
+							}
+							return false
+						}
+						narrowGroup := func(base []mysqlOutsidePauseCand, fits []bool, allowEmptyPresent bool) []mysqlOutsidePauseCand {
+							narrowed := make([]mysqlOutsidePauseCand, 0, len(base))
+							for i := range base {
+								if i < len(fits) && fits[i] {
+									narrowed = append(narrowed, base[i])
+								}
+							}
+							if !allowEmptyPresent && hasUnusedPresent(base) && !hasUnusedPresent(narrowed) {
+								return base
+							}
+							return narrowed
+						}
 						nfGroup := authElig
+						presentOwnerDecided := false
 						if len(nfLiveFields) > 0 {
 							ownerFits, ownerDecided := integrations.FilterOutsideFieldOwners(authElig, nfValueAt, presentAny, nfLiveFields, nfExemptPath)
-							if !ownerDecided {
-								ownerFits, ownerDecided = integrations.FilterOutsideFieldOwners(authElig, nfValueAt, func(mysqlOutsidePauseCand) bool { return true }, nfLiveFields, nfExemptPath)
-							}
 							if ownerDecided {
-								narrowed := make([]mysqlOutsidePauseCand, 0, len(authElig))
-								for i := range authElig {
-									if i < len(ownerFits) && ownerFits[i] {
-										narrowed = append(narrowed, authElig[i])
-									}
-								}
-								if len(narrowed) == 0 {
+								presentOwnerDecided = true
+								nfGroup = narrowGroup(authElig, ownerFits, true)
+								if len(nfGroup) == 0 {
 									return nil, refusedOutcome
 								}
-								nfGroup = narrowed
+							} else if ownerFitsAll, ownerDecidedAll := integrations.FilterOutsideFieldOwners(authElig, nfValueAt, func(mysqlOutsidePauseCand) bool { return true }, nfLiveFields, nfExemptPath); ownerDecidedAll {
+								nfGroup = narrowGroup(authElig, ownerFitsAll, false)
 							}
 						}
 						hasAllowedCand := false
@@ -1750,7 +1767,7 @@ func decideMySQLOutsidePauseMock(
 							// stealing from earlier or later pauses.
 							Diffs:  []integrations.OutsideWriteDiff{{MarkedOrMasked: true}},
 							MockOf: func(c mysqlOutsidePauseCand) *models.Mock { return c.mock },
-							IsUsed: func(c mysqlOutsidePauseCand) bool { return isUsedSnap(c.mock) },
+							IsUsed: func(c mysqlOutsidePauseCand) bool { return isUsedSnap(c.mock) || c.knownValRejected },
 							Fits:   func(mysqlOutsidePauseCand) bool { return false },
 							AnswerBytes: func(c mysqlOutsidePauseCand) []byte {
 								return mysqlCanonicalAnswerBytes(c.mock)
@@ -1778,7 +1795,9 @@ func decideMySQLOutsidePauseMock(
 						case integrations.OutsidePauseFallbackReleased, integrations.OutsidePauseAsToday:
 							// Single remaining owner recording (len < 2 -> FallbackReleased)
 							// or identical-ID upsert (AsToday): serve and claim the oldest
-							// unused recording of nfGroup in the present pause.
+							// unused recording of nfGroup in the present pause. When none is
+							// left and no known other owner was proven in this pause, return
+							// no-match so once-per-gap caller repeat (match.go:1058) can run.
 							var bestIdx = -1
 							var bestAt time.Time
 							for i := range nfGroup {
@@ -1799,7 +1818,10 @@ func decideMySQLOutsidePauseMock(
 								}
 							}
 							if bestIdx < 0 {
-								return nil, refusedOutcome
+								if presentOwnerDecided {
+									return nil, refusedOutcome
+								}
+								return nil, mysqlOutsidePauseNoMatch
 							}
 							cand := nfGroup[bestIdx]
 							if claimMySQLOutsideChangedMock(mockDb, cand.mock.Name) {

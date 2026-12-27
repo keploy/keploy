@@ -5307,10 +5307,11 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 		}
 	}
 	if req.Header.Type == sCOM_QUERY && !queryMatched && matchedMock == nil && len(deferredOpenOutQueryCands) > 0 && sameStatementOnly && !opts.exactOnly {
+		_, _, hasDeferredPauseSched := integrations.CurrentPauseIndex(mockDb)
 		if pm, outcome := decideMySQLOutsidePauseMock(ctx, mockDb, gate, deferredOpenOutQueryCands, liveStatement, req, -1, decodeCtx, mysqlCommandIsWrite(req, decodeCtx), true, opts.outsideSecondLookEval); outcome == mysqlOutsidePauseServed && pm != nil {
 			matchedResp, matchedMock, queryMatched = &pm.Spec.MySQLResponses[0], pm, true
 			outsideWriteClaimed = true
-		} else if outcome == mysqlOutsidePauseRefused {
+		} else if outcome == mysqlOutsidePauseRefused && hasDeferredPauseSched {
 			openTestOutsidePauseRefused = true
 			if opts.outsidePauseRefused != nil {
 				*opts.outsidePauseRefused = true
@@ -6036,10 +6037,11 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 						}
 					}
 					if matchedMock == nil && len(deferredOpenOutExecCands) > 0 && sameStatementOnly && !opts.exactOnly {
+						_, _, hasDeferredPauseSched := integrations.CurrentPauseIndex(mockDb)
 						if pm, outcome := decideMySQLOutsidePauseMock(ctx, mockDb, gate, deferredOpenOutExecCands, liveStmtQuery, req, liveStatementParams, decodeCtx, mysqlCommandIsWrite(req, decodeCtx), true, opts.outsideSecondLookEval); outcome == mysqlOutsidePauseServed && pm != nil {
 							matchedResp, matchedMock = recordedResponse(pm), pm
 							outsideWriteClaimed = true
-						} else if outcome == mysqlOutsidePauseRefused {
+						} else if outcome == mysqlOutsidePauseRefused && hasDeferredPauseSched {
 							openTestOutsidePauseRefused = true
 							if opts.outsidePauseRefused != nil {
 								*opts.outsidePauseRefused = true
