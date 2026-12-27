@@ -1445,9 +1445,19 @@ func (snap *genericStagedSnapshot) pickMasked(byPiece map[uint64][]genericMasked
 	return bestMock
 }
 
+type genericEchoReadySnap struct {
+	epoch    uint64
+	fromGen  bool
+	hasScope bool
+	scopeKey genericDynamicScopeKey
+}
+
 type genericDynamicEchoState struct {
 	mu                            sync.Mutex
+	readySnap                     atomic.Pointer[genericEchoReadySnap]
 	hasAnyBindings                atomic.Bool
+	hasServedBg                   atomic.Bool
+	hasWholeConsumedOwn           atomic.Bool
 	epoch                         uint64
 	epochFromGen                  bool
 	parsed                        map[*models.Mock]*preparedGenericPayload
@@ -1640,13 +1650,14 @@ func (s *genericDynamicEchoState) markWholeOwnConsumed(epoch uint64, name string
 		}
 		if len(s.wholeConsumedOwn) < 8192 {
 			s.wholeConsumedOwn[name] = struct{}{}
+			s.hasWholeConsumedOwn.Store(true)
 		}
 	}
 	s.mu.Unlock()
 }
 
 func (s *genericDynamicEchoState) isWholeOwnConsumed(epoch uint64, name string) bool {
-	if s == nil || name == "" {
+	if s == nil || name == "" || !s.hasWholeConsumedOwn.Load() {
 		return false
 	}
 	s.mu.Lock()
@@ -2052,9 +2063,12 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 	// check (restageEvent == false), drop ONLY if the epoch actually moved so
 	// concurrent calls on the same epoch are never wiped.
 	if restageEvent {
+		s.readySnap.Store(nil)
 		s.scopes = nil
 		s.scopeOrder = nil
 		s.hasAnyBindings.Store(false)
+		s.hasServedBg.Store(false)
+		s.hasWholeConsumedOwn.Store(false)
 		s.amqpUnitUsed = nil
 		s.stagedSnaps = nil
 		s.stagedSnapOrder = nil
@@ -2108,6 +2122,7 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 	if !hasEpoch || curEpoch == 0 || !integrations.KeptGeneration(curEpoch) || (s.epoch != 0 && (curEpoch != s.epoch || curFromGen != s.epochFromGen)) {
 		s.epoch = 0
 		s.epochFromGen = false
+		s.readySnap.Store(nil)
 		s.parsed = nil
 		s.parsedBySig = nil
 		s.parsedBytes = 0
@@ -2115,6 +2130,8 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 		s.scopes = nil
 		s.scopeOrder = nil
 		s.hasAnyBindings.Store(false)
+		s.hasServedBg.Store(false)
+		s.hasWholeConsumedOwn.Store(false)
 		s.amqpUnitUsed = nil
 		s.stagedSnaps = nil
 		s.stagedSnapOrder = nil
@@ -2204,6 +2221,9 @@ func getGenericDynamicEcho(db integrations.MockMemDb) (*genericDynamicEchoState,
 		return nil, epoch, scopeKey, false
 	}
 	st := kept.(*genericDynamicEchoState)
+	if snap := st.readySnap.Load(); snap != nil && snap.epoch == epoch && snap.fromGen == fromGen && snap.hasScope == hasScope && (!hasScope || snap.scopeKey == scopeKey) {
+		return st, epoch, scopeKey, hasScope
+	}
 	needArm := false
 	st.mu.Lock()
 	if st.epoch != 0 && st.epochFromGen == fromGen && epoch < st.epoch {
@@ -2211,6 +2231,7 @@ func getGenericDynamicEcho(db integrations.MockMemDb) (*genericDynamicEchoState,
 		return nil, 0, genericDynamicScopeKey{}, false
 	}
 	if st.parsed == nil || st.epochFromGen != fromGen || epoch > st.epoch {
+		st.readySnap.Store(nil)
 		st.epoch = epoch
 		st.epochFromGen = fromGen
 		st.parsed = make(map[*models.Mock]*preparedGenericPayload)
@@ -2219,6 +2240,9 @@ func getGenericDynamicEcho(db integrations.MockMemDb) (*genericDynamicEchoState,
 		st.noiseCheckers = nil
 		st.scopes = nil
 		st.scopeOrder = nil
+		st.hasAnyBindings.Store(false)
+		st.hasServedBg.Store(false)
+		st.hasWholeConsumedOwn.Store(false)
 		st.amqpUnitUsed = nil
 		st.stagedSnaps = nil
 		st.stagedSnapOrder = nil
@@ -2286,6 +2310,12 @@ func getGenericDynamicEcho(db integrations.MockMemDb) (*genericDynamicEchoState,
 			st.scopeOrder = append(st.scopeOrder, scopeKey)
 		}
 	}
+	st.readySnap.Store(&genericEchoReadySnap{
+		epoch:    epoch,
+		fromGen:  fromGen,
+		hasScope: hasScope,
+		scopeKey: scopeKey,
+	})
 	st.mu.Unlock()
 	if needArm {
 		st.armWhenRestaged(db)
@@ -4332,7 +4362,7 @@ func wasBgMockServed(db integrations.MockMemDb, m *models.Mock) bool {
 		return false
 	}
 	st, epoch, scopeKey, ok := getGenericDynamicEcho(db)
-	if !ok || st == nil {
+	if !ok || st == nil || !st.hasServedBg.Load() {
 		return false
 	}
 	st.mu.Lock()
@@ -4371,6 +4401,7 @@ func noteBgServeAndCheckRepeat(db integrations.MockMemDb, m *models.Mock) bool {
 	}
 	if len(sc.servedBgOnce) < 4096 {
 		sc.servedBgOnce[key] = struct{}{}
+		st.hasServedBg.Store(true)
 	}
 	return false
 }
@@ -4668,6 +4699,7 @@ func (s *genericDynamicEchoState) evictOldestScopeLocked() {
 		oldest := s.scopeOrder[0]
 		s.scopeOrder = s.scopeOrder[1:]
 		delete(s.scopes, oldest)
+		s.readySnap.Store(nil)
 	}
 }
 
@@ -5309,11 +5341,24 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 	liveIsHandshake := isGenericOutsideHandshakeOrLogin(liveBytes)
 	workLimitHit := false
 	useRefuseSigDedup := !outsideRuleABypassFastPathForTest.Load() && len(tcsMocks) >= 16 && !liveOversized
+	inTestForGuard := !integrations.OutsideTestView(db)
+	beforeFirstForGuard := !inTestForGuard && genericBeforeFirstTest(db)
+	canDedupGuardRefusal := func(mk *models.Mock) bool {
+		if mk == nil || isWriteReq() || beforeFirstForGuard {
+			return false
+		}
+		if !inTestForGuard {
+			return true
+		}
+		return servedFn != nil && !integrations.OwnedByOpenTest(db, mk) && integrations.InBackground(db, mk.Name)
+	}
 	type dynRefuseSigKey struct {
 		sig       genericReqPayloadSig
 		recBucket int64
 	}
 	var seenRefusedSig map[dynRefuseSigKey]struct{}
+	var seenClockRefusedSig map[dynRefuseSigKey]struct{}
+	var seenGuardRefusedSig map[dynRefuseSigKey]struct{}
 	if useRefuseSigDedup {
 		seenRefusedSig = make(map[dynRefuseSigKey]struct{}, 16)
 	}
@@ -5332,22 +5377,34 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 			return true, false
 		}
 		var refuseKey dynRefuseSigKey
+		var clockRefuseKey dynRefuseSigKey
 		hasRefuseKey := false
 		if useRefuseSigDedup && len(mock.Noise) == 0 {
 			if sig, okSig := genericSingleReqSig(mock); okSig {
-				var recBucket int64
+				var recBucket, recSec int64
 				if !mock.Spec.ReqTimestampMock.IsZero() {
-					u := mock.Spec.ReqTimestampMock.UTC().Unix()
+					recSec = mock.Spec.ReqTimestampMock.UTC().Unix()
 					if liveHasClockDate {
-						recBucket = u
+						recBucket = recSec
 					} else {
-						recBucket = u / 86400
+						recBucket = recSec / 86400
 					}
 				}
 				refuseKey = dynRefuseSigKey{sig: sig, recBucket: recBucket}
+				clockRefuseKey = dynRefuseSigKey{sig: sig, recBucket: recSec}
 				hasRefuseKey = true
 				if _, refused := seenRefusedSig[refuseKey]; refused {
 					return false, false
+				}
+				if len(seenClockRefusedSig) > 0 {
+					if _, refused := seenClockRefusedSig[clockRefuseKey]; refused {
+						return false, false
+					}
+				}
+				if len(seenGuardRefusedSig) > 0 {
+					if _, refused := seenGuardRefusedSig[refuseKey]; refused && canDedupGuardRefusal(mock) {
+						return false, false
+					}
 				}
 			}
 		}
@@ -5578,6 +5635,12 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 		// outside recordings).
 		if !allowOutside && servedFn != nil && res.matched {
 			if genericOutsideToInsideClockMismatch(recPrep, candLivePrep, mock.Spec.ReqTimestampMock, opts.Now, opts) {
+				if hasRefuseKey && !res.echoConflict && !workLimitHit && !wholeMaskedFallback && tdsReadAllow == nil {
+					if seenClockRefusedSig == nil {
+						seenClockRefusedSig = make(map[dynRefuseSigKey]struct{}, 16)
+					}
+					seenClockRefusedSig[clockRefuseKey] = struct{}{}
+				}
 				return false, false
 			}
 		}
@@ -5615,6 +5678,32 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 		fitUnclearCount := res.unclearCount
 		if strippedWholePiece {
 			fitUnclearCount++
+		}
+		markedOnly := false
+		r4Verdict := dynamicval.VerdictAppMinted
+		r4Kind := dynamicval.KindTimestamp
+		if !res.exactLiteral {
+			if anyUnclear {
+				markedOnly = ((strippedWholePiece || wholeBinMasked || wholeMaskedFallback) && !res.anyUnclear) ||
+					(res.unclearCount > 0 && res.maskedInlineCount == res.unclearCount)
+				r4Verdict = dynamicval.VerdictUnclear
+				r4Kind = dynamicval.KindNone
+				if res.unclearCount > 0 && res.echoAppMadeCount > 0 && res.echoAppMadeCount+res.maskedInlineCount == res.unclearCount {
+					r4Verdict = dynamicval.VerdictAppMinted
+					r4Kind = dynamicval.KindUUID
+				}
+			} else if res.nonTimestampAppMadeInt || len(res.nonDateAppMadeStrHashes) > 0 || res.nonDateAppMadeOverflow || res.usedDynamicKeyRename {
+				r4Kind = dynamicval.KindUUID
+			}
+			if !liveIsHandshake && genericExactMatching(db) && !genericAllowChangedValue(db, mock, r4Verdict, r4Kind, markedOnly, isWriteReq()) {
+				if hasRefuseKey && !res.echoConflict && !workLimitHit && !wholeMaskedFallback && tdsReadAllow == nil && canDedupGuardRefusal(mock) {
+					if seenGuardRefusedSig == nil {
+						seenGuardRefusedSig = make(map[dynRefuseSigKey]struct{}, 16)
+					}
+					seenGuardRefusedSig[refuseKey] = struct{}{}
+				}
+				return false, false
+			}
 		}
 		fit := genericDynamicFit{
 			idx:                       idx,
@@ -5660,28 +5749,8 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 			clockZonePin:              opts.ClockZonePin,
 			wholeBinaryMasked:         wholeBinMasked,
 			idMatchScore:              idScore,
-		}
-		if !res.exactLiteral {
-			markedOnly := false
-			r4Verdict := dynamicval.VerdictAppMinted
-			r4Kind := dynamicval.KindTimestamp
-			if anyUnclear {
-				markedOnly = ((strippedWholePiece || wholeBinMasked || wholeMaskedFallback) && !res.anyUnclear) ||
-					(res.unclearCount > 0 && res.maskedInlineCount == res.unclearCount)
-				r4Verdict = dynamicval.VerdictUnclear
-				r4Kind = dynamicval.KindNone
-				if res.unclearCount > 0 && res.echoAppMadeCount > 0 && res.echoAppMadeCount+res.maskedInlineCount == res.unclearCount {
-					r4Verdict = dynamicval.VerdictAppMinted
-					r4Kind = dynamicval.KindUUID
-				}
-			} else if res.nonTimestampAppMadeInt || len(res.nonDateAppMadeStrHashes) > 0 || res.nonDateAppMadeOverflow || res.usedDynamicKeyRename {
-				r4Kind = dynamicval.KindUUID
-			}
-			fit.markedOnly = markedOnly
-			fit.r4Verdict = r4Verdict
-			if !liveIsHandshake && genericExactMatching(db) && !genericAllowChangedValue(db, mock, r4Verdict, r4Kind, markedOnly, isWriteReq()) {
-				return false, false
-			}
+			markedOnly:                markedOnly,
+			r4Verdict:                 r4Verdict,
 		}
 		if anyUnclear {
 			unclearFits = append(unclearFits, fit)

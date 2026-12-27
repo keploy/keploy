@@ -477,20 +477,24 @@ func TestGeneric_200NeverRecordedPlainReads_6000Equal_FastEqualsFull(t *testing.
 	}
 	const nPerKind = 6000
 	bg := make([]*models.Mock, 0, 2*nPerKind+2)
+	bgNames := make([]string, 0, 2*nPerKind)
 	readReq := []byte("READ own 1500001\n")
 	readResp := []byte("own-1500001\n")
 	writeReq := []byte("WRITE log 1600001\n")
 	writeResp := []byte("wrote-1600001\n")
 	for i := 0; i < nPerKind; i++ {
 		ts := recDay.Add(18*time.Second + time.Duration(i)*time.Millisecond)
+		rName := fmt.Sprintf("gen-read-%d", i)
+		wName := fmt.Sprintf("gen-write-%d", i)
+		bgNames = append(bgNames, rName, wName)
 		bg = append(bg, makeTDSGenericMock(
-			fmt.Sprintf("gen-read-%d", i),
+			rName,
 			readReq, readResp, ts,
 			map[string]string{"type": "config", "connID": "1", models.MetadataLifetimeKey: models.MetadataLifetimePerTest},
 			models.LifetimePerTest,
 		))
 		bg = append(bg, makeTDSGenericMock(
-			fmt.Sprintf("gen-write-%d", i),
+			wName,
 			writeReq, writeResp, ts,
 			map[string]string{"type": "config", "connID": "1", models.MetadataLifetimeKey: models.MetadataLifetimePerTest},
 			models.LifetimePerTest,
@@ -513,6 +517,7 @@ func TestGeneric_200NeverRecordedPlainReads_6000Equal_FastEqualsFull(t *testing.
 	mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveDay, true })
 	mm.SeedRecordedWindows(windows)
 	mm.SetMocksWithWindow(nil, bg, models.BaseTime, liveDay.Add(time.Hour))
+	mm.ServeExactBackground(models.RecordedWithS12Routing, bgNames, nil)
 	mm.ServeExactTest("test-2", nil)
 
 	// 1. Parity: fast path vs bypass full path on a single never-recorded read.
@@ -571,6 +576,9 @@ func TestGeneric_200NeverRecordedPlainReads_6000Equal_FastEqualsFull(t *testing.
 		t.Fatalf("want 0/200 answered, got %d", answered.Load())
 	}
 	t.Logf("200 concurrent plain Generic reads + FindStagedNotOwned over 12000 mocks finished in %v", elapsed)
+	if maxWall := sqlServerSharedScanMaxWall(); elapsed > maxWall {
+		t.Fatalf("200 concurrent plain Generic reads over 12000 background mocks took %s (want <= %s)", elapsed, maxWall)
+	}
 
 	// 3. Exact match on other-test per-test mock is still named once.
 	otherB64 := base64.StdEncoding.EncodeToString(otherReq)
