@@ -107,6 +107,23 @@ func mysqlWriteWordSkeletonMock(m *models.Mock, reqType string, expectedLen int)
 // Only skips when a background write of the same SQL shape is recorded in the
 // set so an isolated transactional test whose live InTx drifted (e.g. from a
 // session-scoped @@session read) still answers with its own write.
+func mysqlMockIsWriteCmd(m *models.Mock) bool {
+	if m == nil || len(m.Spec.MySQLRequests) == 0 || m.Spec.MySQLRequests[0].Header == nil {
+		return false
+	}
+	r := m.Spec.MySQLRequests[0]
+	switch r.Header.Type {
+	case comQuery:
+		qp, _ := r.Message.(*mysql.QueryPacket)
+		return qp != nil && qp.Query != "" && !sqlIsReadOnly(qp.Query)
+	case comStmtExecute:
+		q := r.StoredQuery()
+		return q == "" || !sqlIsReadOnly(q)
+	default:
+		return false
+	}
+}
+
 func mysqlNonTxWriteBlocksInTxOwn(
 	ctx context.Context,
 	mockDb integrations.MockMemDb,
@@ -120,7 +137,7 @@ func mysqlNonTxWriteBlocksInTxOwn(
 	if decodeCtx == nil || decodeCtx.InTx || m == nil || txControlOf(req) != txNone {
 		return false
 	}
-	if !mysqlCommandIsWrite(req, decodeCtx) {
+	if !mysqlCommandIsWrite(req, decodeCtx) || !mysqlMockIsWriteCmd(m) {
 		return false
 	}
 	status, known := answeredStatus(m)
@@ -155,6 +172,9 @@ func mysqlBgWordSkeletonBlocksOwnWrite(
 	m *models.Mock,
 ) bool {
 	if mockDb == nil || m == nil || req.Header == nil || liveSQL == "" || sqlIsReadOnly(liveSQL) {
+		return false
+	}
+	if !mysqlMockIsWriteCmd(m) {
 		return false
 	}
 	if req.Header.Type != comQuery && req.Header.Type != comStmtExecute {

@@ -2,6 +2,8 @@ package replayer
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"strconv"
 	"strings"
 	"sync"
@@ -106,10 +108,17 @@ func pickMySQLSoleUnusedOwnCall(
 	}
 
 	var baseOpts dynamicval.Options
-	if probed {
-		baseOpts = newMySQLDynamicValBaseOpts(nil, mockDb)
-	} else {
-		baseOpts = newMySQLDynamicValBaseOpts(logger, mockDb)
+	baseOptsReady := false
+	getBaseOpts := func() dynamicval.Options {
+		if !baseOptsReady {
+			if probed {
+				baseOpts = newMySQLDynamicValBaseOpts(nil, mockDb)
+			} else {
+				baseOpts = newMySQLDynamicValBaseOpts(logger, mockDb)
+			}
+			baseOptsReady = true
+		}
+		return baseOpts
 	}
 	var spentMemo mysqlSpentClockWriteMemo
 
@@ -152,7 +161,7 @@ func pickMySQLSoleUnusedOwnCall(
 		if authField, _, _ := mysqlOwnAuthRefusalDiffForCall(mockDb, m, decodeCtx, &req, liveSQL); authField != "" {
 			continue
 		}
-		if isWrite && mysqlCandidateHasClockDistanceMismatch(mockDb, m, gate, liveSQL, req, baseOpts, true, false, false, &spentMemo) {
+		if isWrite && mysqlCandidateHasClockDistanceMismatch(mockDb, m, gate, liveSQL, req, getBaseOpts(), true, false, false, &spentMemo) {
 			continue
 		}
 		ownUnused = append(ownUnused, m)
@@ -221,7 +230,7 @@ func pickMySQLSoleUnusedOwnCall(
 	// WasAnsweredBefore, IsInboundFieldValue, etc.) active while clearing only
 	// set-wide recorded-request membership, because knownWrite implies the live
 	// value appeared in another test's recorded write request.
-	evalOpts := baseOpts
+	evalOpts := getBaseOpts()
 	evalOpts.RecordedAt = cand.Spec.ReqTimestampMock
 	evalOpts.IsKnownRecordedValue = nil
 	evalOpts.IsKnownRecordedPhrase = nil
@@ -559,6 +568,176 @@ func loadMySQLSolePeerRows(mockDb integrations.MockMemDb) map[mysqlWriteShapeKey
 	return byShape
 }
 
+const maxMySQLSolePeerShapeCacheEntries = 1024
+
+type mysqlSolePeerShapeCacheSlot struct{}
+
+type mysqlSolePeerShapeCache struct {
+	mu       sync.Mutex
+	armed    bool
+	builtKey uint64
+	byShape  map[mysqlWriteShapeKey][]mysqlSoleSlotRow
+}
+
+const (
+	maxMySQLSoleSlotCachedLen = 4096
+	mysqlSoleHashedPrefix     = "\x00h:"
+)
+
+func compactMySQLSoleSlotValue(txt string) string {
+	if len(txt) <= maxMySQLSoleSlotCachedLen {
+		return txt
+	}
+	sum := sha256.Sum256([]byte(txt))
+	jsonFlag := "0"
+	if isJSONContainerString(txt) {
+		jsonFlag = "1"
+	}
+	prefix := txt
+	if len(prefix) > 64 {
+		prefix = prefix[:64]
+	}
+	return mysqlSoleHashedPrefix + hex.EncodeToString(sum[:]) + ":" + strconv.Itoa(len(txt)) + ":" + jsonFlag + ":" + prefix
+}
+
+func unpackMySQLSoleSlotValue(v string) (raw string, isHashed bool, isJSON bool) {
+	if !strings.HasPrefix(v, mysqlSoleHashedPrefix) {
+		return v, false, false
+	}
+	rest := v[len(mysqlSoleHashedPrefix):]
+	// format: <64-hex-sha256>:<len>:<0|1>:<prefix64>
+	p1 := strings.IndexByte(rest, ':')
+	if p1 < 0 {
+		return "", true, false
+	}
+	rest2 := rest[p1+1:]
+	p2 := strings.IndexByte(rest2, ':')
+	if p2 < 0 {
+		return "", true, false
+	}
+	rest3 := rest2[p2+1:]
+	p3 := strings.IndexByte(rest3, ':')
+	if p3 < 0 {
+		return "", true, false
+	}
+	return rest3[p3+1:], true, rest3[:p3] == "1"
+}
+
+func loadMySQLSolePeerRowsForShape(mockDb integrations.MockMemDb, shapeKey mysqlWriteShapeKey) ([]mysqlSoleSlotRow, bool) {
+	if mockDb == nil || shapeKey.reqType != comStmtExecute || shapeKey.shape == "" {
+		return nil, false
+	}
+	setKey, hasSet := mysqlKnownSetKey(mockDb)
+	cacheable := hasSet && setKey != 0 && integrations.KeptGeneration(setKey)
+	var st *mysqlSolePeerShapeCache
+	if cacheable {
+		if v, kept := integrations.Keep(mockDb, mysqlSolePeerShapeCacheSlot{}, func() any {
+			return &mysqlSolePeerShapeCache{}
+		}); kept {
+			st, _ = v.(*mysqlSolePeerShapeCache)
+			if st != nil {
+				st.mu.Lock()
+				if st.builtKey == setKey && st.byShape != nil {
+					if cached, hit := st.byShape[shapeKey]; hit {
+						st.mu.Unlock()
+						return cached, true
+					}
+				}
+				st.mu.Unlock()
+			}
+		}
+	}
+	keys := []string{keyExecute + shapeKey.shape, keyExecute + "<unnamed>", integrations.KeylessRequestKey}
+	var rows []mysqlSoleSlotRow
+	seen := make(map[string]struct{}, 16)
+	addMock := func(m *models.Mock) {
+		if m == nil || m.Kind != models.MySQL || len(m.Spec.MySQLRequests) == 0 {
+			return
+		}
+		if m.Name != "" {
+			if _, dup := seen[m.Name]; dup {
+				return
+			}
+			seen[m.Name] = struct{}{}
+		}
+		r0 := m.Spec.MySQLRequests[0]
+		if r0.Header == nil || r0.Header.Type != comStmtExecute {
+			return
+		}
+		ep, ok := r0.Message.(*mysql.StmtExecutePacket)
+		if !ok || ep == nil || len(ep.Parameters) == 0 || mysqlExecAllRecordedParamsNull(ep) {
+			return
+		}
+		q := r0.StoredQuery()
+		if q == "" {
+			return
+		}
+		id := sqlStatementIdentity(q)
+		if id == "" || readsQueryAttributes(id) || foldKey(id) != shapeKey.shape {
+			return
+		}
+		nParams := len(ep.Parameters)
+		if ep.ParameterCount > 0 && ep.ParameterCount < nParams {
+			nParams = ep.ParameterCount
+		}
+		slots := make([]string, nParams)
+		for i := 0; i < nParams; i++ {
+			txt, sOK := rawMySQLParamScalarText(ep.Parameters[i].Value)
+			if !sOK {
+				return
+			}
+			slots[i] = compactMySQLSoleSlotValue(txt)
+		}
+		rows = append(rows, mysqlSoleSlotRow{mockName: m.Name, slots: slots})
+	}
+	loadErr := false
+	usedIdx, err := integrations.RangeRecordedSetByKeys(mockDb, models.MySQL, keys, func(_ string, load func() (*models.Mock, error)) bool {
+		m, lerr := load()
+		if lerr != nil {
+			loadErr = true
+			return true
+		}
+		if m != nil {
+			addMock(m)
+		}
+		return true
+	})
+	if !usedIdx || err != nil {
+		return nil, false
+	}
+	if st != nil && cacheable && !loadErr {
+		if afterKey, afterOK := mysqlKnownSetKey(mockDb); afterOK && afterKey == setKey {
+			shouldArm := false
+			st.mu.Lock()
+			if st.builtKey != setKey {
+				st.builtKey = setKey
+				st.byShape = make(map[mysqlWriteShapeKey][]mysqlSoleSlotRow, 16)
+			}
+			if st.byShape == nil {
+				st.byShape = make(map[mysqlWriteShapeKey][]mysqlSoleSlotRow, 16)
+			}
+			if len(st.byShape) < maxMySQLSolePeerShapeCacheEntries {
+				st.byShape[shapeKey] = rows
+			}
+			if !st.armed {
+				st.armed = true
+				shouldArm = true
+			}
+			st.mu.Unlock()
+			if shouldArm {
+				integrations.WhenRestaged(mockDb, mysqlSolePeerShapeCacheSlot{}, func() {
+					st.mu.Lock()
+					st.armed = false
+					st.builtKey = 0
+					st.byShape = nil
+					st.mu.Unlock()
+				})
+			}
+		}
+	}
+	return rows, true
+}
+
 func mysqlSetHasPeerDiffOnlyAtSlot(
 	mockDb integrations.MockMemDb,
 	shapeKey mysqlWriteShapeKey,
@@ -570,8 +749,16 @@ func mysqlSetHasPeerDiffOnlyAtSlot(
 	if mockDb == nil || len(candSlots) == 0 || diffIdx < 0 || diffIdx >= len(candSlots) {
 		return false
 	}
-	byShape := loadMySQLSolePeerRows(mockDb)
-	rows := byShape[shapeKey]
+	rows, keyedOK := loadMySQLSolePeerRowsForShape(mockDb, shapeKey)
+	if !keyedOK {
+		byShape := loadMySQLSolePeerRows(mockDb)
+		rows = byShape[shapeKey]
+	}
+	compactCand := make([]string, len(candSlots))
+	for k, v := range candSlots {
+		compactCand[k] = compactMySQLSoleSlotValue(v)
+	}
+	compactRec := compactMySQLSoleSlotValue(recVal)
 	for i := range rows {
 		row := &rows[i]
 		if row.mockName != "" && row.mockName == candName {
@@ -585,7 +772,7 @@ func mysqlSetHasPeerDiffOnlyAtSlot(
 			if k == diffIdx {
 				continue
 			}
-			if row.slots[k] != candSlots[k] {
+			if row.slots[k] != compactCand[k] {
 				sameOthers = false
 				break
 			}
@@ -594,8 +781,17 @@ func mysqlSetHasPeerDiffOnlyAtSlot(
 			continue
 		}
 		otherVal := row.slots[diffIdx]
-		if otherVal == "" || otherVal == recVal {
+		if otherVal == "" || otherVal == compactRec {
 			continue
+		}
+		if otherPrefix, isHashed, isJSON := unpackMySQLSoleSlotValue(otherVal); isHashed {
+			if isJSON {
+				continue
+			}
+			if mysqlSoleCallHasChangedIdentityPrefix(recVal, otherPrefix) {
+				continue
+			}
+			return true
 		}
 		if isJSONContainerString(otherVal) || isMySQLPlainNumber(otherVal) {
 			continue
@@ -963,7 +1159,7 @@ func mysqlSoleWriteValueKnownFromOrigin(
 					return false
 				}
 				if inbound.FromOutside(v) || inbound.HasOutsideWordOrPhrase(v) ||
-					inbound.HasAnyInboundFieldValue(v) || inbound.Contains(v) {
+					inbound.Contains(v) {
 					return true
 				}
 				if colName != "" && inbound.HasInboundFieldValue(colName, v) {
@@ -971,7 +1167,7 @@ func mysqlSoleWriteValueKnownFromOrigin(
 				}
 				if low := strings.ToLower(v); low != v {
 					if inbound.FromOutside(low) || inbound.HasOutsideWordOrPhrase(low) ||
-						inbound.HasAnyInboundFieldValue(low) || inbound.Contains(low) {
+						inbound.Contains(low) {
 						return true
 					}
 					if colName != "" && inbound.HasInboundFieldValue(colName, low) {

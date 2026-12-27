@@ -87,13 +87,17 @@ func TestMySQL_SpentReadCrossDayRefusal(t *testing.T) {
 				info := fmt.Sprintf("night-%d", i)
 				ts := recNow.Add(time.Duration(i+1) * time.Second)
 				if prepared {
-					own = append(own, mkTestMySQLExecMock(t, fmt.Sprintf("nf2-p-%d", i), prepSQL, []mysql.Parameter{
+					mk := mkTestMySQLExecMock(t, fmt.Sprintf("nf2-p-%d", i), prepSQL, []mysql.Parameter{
 						{Type: uint16(mysql.FieldTypeString), Value: uid},
 						{Type: uint16(mysql.FieldTypeString), Value: day},
-					}, info, ts, nil))
+					}, info, ts, nil)
+					mk.Spec.ReqBodyNoise = map[string][]string{"body.parameters.0.value": {}}
+					own = append(own, mk)
 				} else {
 					q := fmt.Sprintf("SELECT stay_day FROM nightsfix2 WHERE req_id = '%s' AND stay_day = '%s'", uid, day)
-					own = append(own, mkTestMySQLQueryMock(t, fmt.Sprintf("nf2-q-%d", i), q, info, ts, nil, nil))
+					mk := mkTestMySQLQueryMock(t, fmt.Sprintf("nf2-q-%d", i), q, info, ts, nil, nil)
+					mk.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}}
+					own = append(own, mk)
 				}
 			}
 			mm := stageOwn(t, "nightsfix2-"+mode, own, recNow, replayNow, nil)
@@ -286,21 +290,23 @@ func TestMySQL_SpentReadCrossDayRefusal(t *testing.T) {
 
 			var own []*models.Mock
 			if prepared {
-				own = []*models.Mock{
-					mkTestMySQLExecMock(t, "rq-p-0", prepSQL, []mysql.Parameter{
-						{Type: uint16(mysql.FieldTypeString), Value: "55555555-5555-4555-8555-555555555501"},
-						{Type: uint16(mysql.FieldTypeString), Value: reqDay},
-					}, "own", recNow.Add(1*time.Second), nil),
-					mkTestMySQLExecMock(t, "rq-p-1", prepSQL, []mysql.Parameter{
-						{Type: uint16(mysql.FieldTypeString), Value: "55555555-5555-4555-8555-555555555502"},
-						{Type: uint16(mysql.FieldTypeString), Value: otherDay},
-					}, "other", recNow.Add(2*time.Second), nil),
-				}
+				m0 := mkTestMySQLExecMock(t, "rq-p-0", prepSQL, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: "55555555-5555-4555-8555-555555555501"},
+					{Type: uint16(mysql.FieldTypeString), Value: reqDay},
+				}, "own", recNow.Add(1*time.Second), nil)
+				m0.Spec.ReqBodyNoise = map[string][]string{"body.parameters.0.value": {}}
+				m1 := mkTestMySQLExecMock(t, "rq-p-1", prepSQL, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: "55555555-5555-4555-8555-555555555502"},
+					{Type: uint16(mysql.FieldTypeString), Value: otherDay},
+				}, "other", recNow.Add(2*time.Second), nil)
+				m1.Spec.ReqBodyNoise = map[string][]string{"body.parameters.0.value": {}}
+				own = []*models.Mock{m0, m1}
 			} else {
-				own = []*models.Mock{
-					mkTestMySQLQueryMock(t, "rq-q-0", fmt.Sprintf("SELECT val FROM reqonce_items WHERE req_id = '55555555-5555-4555-8555-555555555501' AND report_day = '%s'", reqDay), "own", recNow.Add(1*time.Second), nil, nil),
-					mkTestMySQLQueryMock(t, "rq-q-1", fmt.Sprintf("SELECT val FROM reqonce_items WHERE req_id = '55555555-5555-4555-8555-555555555502' AND report_day = '%s'", otherDay), "other", recNow.Add(2*time.Second), nil, nil),
-				}
+				m0 := mkTestMySQLQueryMock(t, "rq-q-0", fmt.Sprintf("SELECT val FROM reqonce_items WHERE req_id = '55555555-5555-4555-8555-555555555501' AND report_day = '%s'", reqDay), "own", recNow.Add(1*time.Second), nil, nil)
+				m0.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}}
+				m1 := mkTestMySQLQueryMock(t, "rq-q-1", fmt.Sprintf("SELECT val FROM reqonce_items WHERE req_id = '55555555-5555-4555-8555-555555555502' AND report_day = '%s'", otherDay), "other", recNow.Add(2*time.Second), nil, nil)
+				m1.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}}
+				own = []*models.Mock{m0, m1}
 			}
 			mm := stageOwn(t, "reqonce-"+mode, own, recNow, replayNow, []string{reqDay})
 			var dc *wire.DecodeContext
@@ -341,21 +347,23 @@ func TestMySQL_SpentReadCrossDayRefusal(t *testing.T) {
 
 			var own []*models.Mock
 			if prepared {
-				own = []*models.Mock{
-					mkTestMySQLExecMock(t, "poll-p-0", prepSQL, []mysql.Parameter{
-						{Type: uint16(mysql.FieldTypeString), Value: "77777777-7777-4777-8777-777777777701"},
-						{Type: uint16(mysql.FieldTypeString), Value: "2026-12-24 10:00:00"},
-					}, "poll-0", recNow, nil),
-					mkTestMySQLExecMock(t, "poll-p-1", prepSQL, []mysql.Parameter{
-						{Type: uint16(mysql.FieldTypeString), Value: "77777777-7777-4777-8777-777777777702"},
-						{Type: uint16(mysql.FieldTypeString), Value: "2026-12-24 10:00:05"},
-					}, "poll-1", recNow.Add(5*time.Second), nil),
-				}
+				m0 := mkTestMySQLExecMock(t, "poll-p-0", prepSQL, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: "77777777-7777-4777-8777-777777777701"},
+					{Type: uint16(mysql.FieldTypeString), Value: "2026-12-24 10:00:00"},
+				}, "poll-0", recNow, nil)
+				m0.Spec.ReqBodyNoise = map[string][]string{"body.parameters.0.value": {}}
+				m1 := mkTestMySQLExecMock(t, "poll-p-1", prepSQL, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: "77777777-7777-4777-8777-777777777702"},
+					{Type: uint16(mysql.FieldTypeString), Value: "2026-12-24 10:00:05"},
+				}, "poll-1", recNow.Add(5*time.Second), nil)
+				m1.Spec.ReqBodyNoise = map[string][]string{"body.parameters.0.value": {}}
+				own = []*models.Mock{m0, m1}
 			} else {
-				own = []*models.Mock{
-					mkTestMySQLQueryMock(t, "poll-q-0", "SELECT status FROM poll_jobs WHERE req_id = '77777777-7777-4777-8777-777777777701' AND seen_at <= '2026-12-24 10:00:00'", "poll-0", recNow, nil, nil),
-					mkTestMySQLQueryMock(t, "poll-q-1", "SELECT status FROM poll_jobs WHERE req_id = '77777777-7777-4777-8777-777777777702' AND seen_at <= '2026-12-24 10:00:05'", "poll-1", recNow.Add(5*time.Second), nil, nil),
-				}
+				m0 := mkTestMySQLQueryMock(t, "poll-q-0", "SELECT status FROM poll_jobs WHERE req_id = '77777777-7777-4777-8777-777777777701' AND seen_at <= '2026-12-24 10:00:00'", "poll-0", recNow, nil, nil)
+				m0.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}}
+				m1 := mkTestMySQLQueryMock(t, "poll-q-1", "SELECT status FROM poll_jobs WHERE req_id = '77777777-7777-4777-8777-777777777702' AND seen_at <= '2026-12-24 10:00:05'", "poll-1", recNow.Add(5*time.Second), nil, nil)
+				m1.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}}
+				own = []*models.Mock{m0, m1}
 			}
 			mm := stageOwn(t, "sameday-poll-"+mode, own, recNow, replayNow, nil)
 			var dc *wire.DecodeContext
@@ -2727,10 +2735,11 @@ func TestMySQL_BackgroundWriteDuringTestEqualReceiptAndGuard(t *testing.T) {
 	liveExecInt := func(n int64) mysql.Request {
 		return mysql.Request{
 			PacketBundle: mysql.PacketBundle{
-				Header: &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 10}, Type: "COM_STMT_EXECUTE"},
+				Header: &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 24}, Type: "COM_STMT_EXECUTE"},
 				Message: &mysql.StmtExecutePacket{
 					StatementID: 1,
 					Parameters: []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeString), Value: "pulse-worker"},
 						{Type: uint16(mysql.FieldTypeLongLong), Value: n},
 					},
 				},
@@ -2740,17 +2749,18 @@ func TestMySQL_BackgroundWriteDuringTestEqualReceiptAndGuard(t *testing.T) {
 
 	recBase := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
 	replayNow := recBase.Add(24 * time.Hour)
-	const prepPulse = "INSERT INTO pulse_events (seq_no) VALUES (?)"
+	const prepPulse = "INSERT INTO pulse_events (worker_id, seq_no) VALUES (?, ?)"
 
 	mkPulseMock := func(t *testing.T, prepared bool, name string, seq int64, affected, lastID uint64, warnings, status uint16, info string, ts time.Time) *models.Mock {
 		t.Helper()
 		var m *models.Mock
 		if prepared {
 			m = mkTestMySQLExecMock(t, name, prepPulse, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeString), Value: "pulse-worker"},
 				{Type: uint16(mysql.FieldTypeLongLong), Value: seq},
 			}, info, ts, nil)
 		} else {
-			m = mkTestMySQLQueryMock(t, name, fmt.Sprintf("INSERT INTO pulse_events (seq_no) VALUES (%d)", seq), info, ts, nil, nil)
+			m = mkTestMySQLQueryMock(t, name, fmt.Sprintf("INSERT INTO pulse_events (worker_id, seq_no) VALUES ('pulse-worker', %d)", seq), info, ts, nil, nil)
 		}
 		if okp, ok := m.Spec.MySQLResponses[0].Message.(*mysql.OKPacket); ok && okp != nil {
 			okp.AffectedRows = affected
@@ -2765,7 +2775,7 @@ func TestMySQL_BackgroundWriteDuringTestEqualReceiptAndGuard(t *testing.T) {
 		if prepared {
 			return liveExecInt(seq)
 		}
-		return liveQ(fmt.Sprintf("INSERT INTO pulse_events (seq_no) VALUES (%d)", seq))
+		return liveQ(fmt.Sprintf("INSERT INTO pulse_events (worker_id, seq_no) VALUES ('pulse-worker', %d)", seq))
 	}
 
 	setupTestMM := func(t *testing.T, all, own, worker []*models.Mock, windows []models.TestWindow) *proxy.MockManager {

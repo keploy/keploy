@@ -488,3 +488,22 @@ func SetMySQLUserViewProofForTest(fn func(mockDb integrations.MockMemDb, questio
 		mysqlUserViewProofFn = prev
 	}
 }
+
+// SessionShapeFastRejectCountForTest returns the cumulative number of in-test
+// COM_QUERY calls handled by the session-shape fast-reject path.
+func SessionShapeFastRejectCountForTest() uint64 {
+	return mysqlSessionShapeFastRejectCount.Load()
+}
+
+// InTestRefusalCacheStatsForTest returns the current cached entry count and
+// cumulative hit count of the per-test MySQL refusal cache kept on db.
+func InTestRefusalCacheStatsForTest(db integrations.MockMemDb) (entries int, hits int64) {
+	c := getMySQLInTestRefusalCache(db)
+	if c == nil {
+		return 0, 0
+	}
+	c.mu.Lock()
+	entries = c.total
+	c.mu.Unlock()
+	return entries, c.hits.Load()
+}
