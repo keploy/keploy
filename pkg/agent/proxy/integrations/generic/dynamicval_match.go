@@ -13,7 +13,6 @@ import (
 	"math"
 	"net/url"
 	"reflect"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -131,6 +130,8 @@ func (v genericMatchVerdict) isRefused() bool {
 }
 
 var genericDynamicLiveJSONDecodeCount atomic.Int64
+var genericStagedSnapHits atomic.Int64
+var genericStagedOwnLeafBuilds atomic.Int64
 
 type compiledJSONObjEntry struct {
 	key string
@@ -144,37 +145,40 @@ type compiledJSONObj struct {
 }
 
 type preparedGenericPayload struct {
-	raw            []byte
-	tdsConnID      string
-	isUTF8         bool
-	isJSON         bool
-	jsonKind       uint8 // 0=none, 1=object, 2=array, 3=other
-	jsonLen        int
-	jsonVal        any
-	linesOnce      sync.Once
-	lines          []textLinePart
-	amqpOnce       sync.Once
-	amqpFrames     []amqp091Frame
-	amqpOK         bool
-	amqpBodyMu     sync.Mutex
-	amqpBodyPreps  map[int]*preparedGenericPayload
-	boltOnce       sync.Once
-	boltMsgs       []packStreamStruct
-	boltOK         bool
-	boltMemBytes   int
-	boltCharged    atomic.Bool
-	mqttOnce       sync.Once
-	pauseShapeOnce sync.Once
-	pauseShapeKey  string
-	mqttPkt        mqttPublishPacket
-	mqttOK         bool
-	mqttBodyPrep   *preparedGenericPayload
-	stompOnce      sync.Once
-	stompFrame     stompSendFrame
-	stompOK        bool
-	stompBodyPrep  *preparedGenericPayload
-	owner          *genericDynamicEchoState
-	approxBytes    int
+	raw             []byte
+	tdsConnID       string
+	isUTF8          bool
+	isJSON          bool
+	jsonKind        uint8 // 0=none, 1=object, 2=array, 3=other
+	jsonLen         int
+	jsonVal         any
+	linesOnce       sync.Once
+	lines           []textLinePart
+	amqpOnce        sync.Once
+	amqpFrames      []amqp091Frame
+	amqpOK          bool
+	amqpBodyMu      sync.Mutex
+	amqpBodyPreps   map[int]*preparedGenericPayload
+	boltOnce        sync.Once
+	boltMsgs        []packStreamStruct
+	boltOK          bool
+	boltMemBytes    int
+	ownerFieldsOnce sync.Once
+	ownerFields     map[string]string
+	ownerFieldNames map[string]string
+	boltCharged     atomic.Bool
+	mqttOnce        sync.Once
+	pauseShapeOnce  sync.Once
+	pauseShapeKey   string
+	mqttPkt         mqttPublishPacket
+	mqttOK          bool
+	mqttBodyPrep    *preparedGenericPayload
+	stompOnce       sync.Once
+	stompFrame      stompSendFrame
+	stompOK         bool
+	stompBodyPrep   *preparedGenericPayload
+	owner           *genericDynamicEchoState
+	approxBytes     int
 }
 
 func estimatePackStreamValueBytes(v any, depth int) int {
@@ -520,6 +524,7 @@ type genericDynamicScopeBindings struct {
 	bgLeafFirst         *models.Mock
 	bgLeafLast          *models.Mock
 	bgLeafIdx           *genericBucketLeafIndex
+	bgLeafBuilding      chan struct{}
 	tdsOwnMockInfo      map[*models.Mock]*tdsOwnMockSummary
 	tdsReadUnboundMemo  map[tdsReadUnboundKey]bool
 	noticed             bool
@@ -602,8 +607,151 @@ type genericStagedSnapshot struct {
 	firstBgUnf    int
 	multiCursor   map[uint64]int
 
-	ownLeafMu  sync.Mutex
-	ownLeafIdx *genericBucketLeafIndex
+	ownLeafMu       sync.Mutex
+	ownLeafIdx      *genericBucketLeafIndex
+	ownLeafBuilding chan struct{}
+
+	nonExactOutsideOnce sync.Once
+	nonExactOutsideSet  map[*models.Mock]bool
+	nonExactOutsideList []*models.Mock
+
+	sameCallOnce sync.Once
+	sameCallIdx  *genericSameCallIndex
+
+	// Non-exact consume carryover guards: when ExactServing is off, each
+	// UpdateUnFilteredMock/DeleteFilteredMock bumps StagingGeneration by
+	// 1-2 without changing OutsidePoolRevision or WindowSnapshot. Tracking
+	// own consumes on the echo state lets concurrent callers share one build
+	// while any external restage or window change misses immediately.
+	nonExact             bool
+	nonExactBaseGen      uint64
+	nonExactBaseConsumes uint64
+	nonExactOutRev       uint64
+	nonExactWinSig       genericWindowSig
+}
+
+// nonExactOutsidePartition partitions ALL recordings in s.ownAll (from index 0,
+// including already-used entries before firstOwnAll) once per snapshot into the
+// set and slice of recordings belonging to no test window. Keeping this cached
+// on the snapshot avoids per-call ownership recomputation and lets default-mode
+// writes keep ownLeafHint active via skipFn while giving the pause guard the
+// complete outside history.
+func (s *genericStagedSnapshot) nonExactOutsidePartition(db integrations.MockMemDb) (map[*models.Mock]bool, []*models.Mock) {
+	if s == nil {
+		return nil, nil
+	}
+	s.nonExactOutsideOnce.Do(func() {
+		var out []*models.Mock
+		var outSet map[*models.Mock]bool
+		for _, m := range s.ownAll {
+			if m == nil {
+				continue
+			}
+			if genericOutsideMockBelongsToNoTest(db, m) {
+				if outSet == nil {
+					outSet = make(map[*models.Mock]bool)
+				}
+				outSet[m] = true
+				out = append(out, m)
+			}
+		}
+		s.nonExactOutsideSet = outSet
+		s.nonExactOutsideList = out
+	})
+	return s.nonExactOutsideSet, s.nonExactOutsideList
+}
+
+type genericSameCallSlot struct {
+	idx  int
+	mock *models.Mock
+}
+
+type genericSameCallIndex struct {
+	seed   maphash.Seed
+	byRaw  map[uint64][]genericSameCallSlot
+	byNorm map[uint64][]genericSameCallSlot
+}
+
+type genericWindowSig struct {
+	active         bool
+	firstTestFired bool
+	reached        int
+}
+
+func genericWindowSigOf(db integrations.MockMemDb) genericWindowSig {
+	if db == nil {
+		return genericWindowSig{}
+	}
+	root := unwrapGenericBaseDB(db)
+	if root == nil {
+		root = db
+	}
+	ws := root.WindowSnapshot()
+	sig := genericWindowSig{
+		active:         ws.Active,
+		firstTestFired: ws.FirstTestFired,
+	}
+	if rp, ok := root.(integrations.RunPlacer); ok {
+		sig.reached = rp.RunPlace().Reached
+	}
+	return sig
+}
+
+func (s *genericDynamicEchoState) beginNonExactConsume() func(ok bool) {
+	if s == nil {
+		return func(bool) {}
+	}
+	s.nonExactConsumeInFlight.Add(1)
+	return func(ok bool) {
+		if ok {
+			s.nonExactConsumes.Add(1)
+		}
+		s.nonExactConsumeInFlight.Add(-1)
+	}
+}
+
+func (s *genericStagedSnapshot) nonExactGenAllowed(gen uint64, echo *genericDynamicEchoState) bool {
+	if s == nil || echo == nil || !s.nonExact {
+		return false
+	}
+	cur := echo.nonExactConsumes.Load()
+	inFlight := echo.nonExactConsumeInFlight.Load()
+	if inFlight < 0 {
+		inFlight = 0
+	}
+	var delta uint64
+	if cur > s.nonExactBaseConsumes {
+		delta = cur - s.nonExactBaseConsumes
+	}
+	// Each consume on MockManager bumps stagedByKind by at most 2.
+	// Callers that sampled gen before a concurrent consume bumped postGen
+	// (gen < nonExactBaseGen) still match the same (scope, outRev, winSig)
+	// snapshot and reuse this strictly fresher build.
+	allowed := s.nonExactBaseGen + (delta+uint64(inFlight))*2
+	return gen <= allowed
+}
+
+func (s *genericDynamicEchoState) waitInFlightLiveTakes(maxWait time.Duration) bool {
+	if s == nil || s.inFlightLiveTakes.Load() <= 0 {
+		return false
+	}
+	deadline := time.Now().Add(maxWait)
+	for s.inFlightLiveTakes.Load() > 0 && time.Now().Before(deadline) {
+		time.Sleep(500 * time.Microsecond)
+	}
+	return true
+}
+
+type genericStagedBuildCall struct {
+	done chan struct{}
+	snap *genericStagedSnapshot
+	err  error
+}
+
+type genericNonExactSnapKey struct {
+	scope  genericDynamicScopeKey
+	outRev uint64
+	winSig genericWindowSig
 }
 
 func (s *genericStagedSnapshot) ownLeafHint(baseOffset int, echo *genericDynamicEchoState, echoEpoch uint64) *genericLeafIndexHint {
@@ -619,24 +767,43 @@ func (s *genericStagedSnapshot) ownLeafHint(baseOffset int, echo *genericDynamic
 			return idx
 		},
 		getOrBuild: func(ctx context.Context) *genericBucketLeafIndex {
-			s.ownLeafMu.Lock()
-			if s.ownLeafIdx != nil {
+			for {
+				s.ownLeafMu.Lock()
+				if s.ownLeafIdx != nil {
+					idx := s.ownLeafIdx
+					s.ownLeafMu.Unlock()
+					return idx
+				}
+				if ch := s.ownLeafBuilding; ch != nil {
+					s.ownLeafMu.Unlock()
+					if ctx != nil {
+						select {
+						case <-ch:
+						case <-ctx.Done():
+							return nil
+						}
+					} else {
+						<-ch
+					}
+					continue
+				}
+				ch := make(chan struct{})
+				s.ownLeafBuilding = ch
+				s.ownLeafMu.Unlock()
+				built, ok := buildGenericBucketLeafIndex(ctx, s.ownAll, echo, echoEpoch)
+				s.ownLeafMu.Lock()
+				if ok && built != nil && s.ownLeafIdx == nil {
+					s.ownLeafIdx = built
+					genericStagedOwnLeafBuilds.Add(1)
+				}
 				idx := s.ownLeafIdx
+				if s.ownLeafBuilding == ch {
+					s.ownLeafBuilding = nil
+				}
+				close(ch)
 				s.ownLeafMu.Unlock()
 				return idx
 			}
-			s.ownLeafMu.Unlock()
-			built, ok := buildGenericBucketLeafIndex(ctx, s.ownAll, echo, echoEpoch)
-			if !ok || built == nil {
-				return nil
-			}
-			s.ownLeafMu.Lock()
-			if s.ownLeafIdx == nil {
-				s.ownLeafIdx = built
-			}
-			idx := s.ownLeafIdx
-			s.ownLeafMu.Unlock()
-			return idx
 		},
 	}
 }
@@ -785,6 +952,287 @@ func (snap *genericStagedSnapshot) cursors() (ff, fo, fa, fb int) {
 	ff, fo, fa, fb = snap.firstFiltered, snap.firstOwnUnf, snap.firstOwnAll, snap.firstBgUnf
 	snap.mu.Unlock()
 	return ff, fo, fa, fb
+}
+
+func hashTaggedSameCallBytes(seed maphash.Seed, tag byte, extra int, b []byte) uint64 {
+	var h maphash.Hash
+	h.SetSeed(seed)
+	var hdr [5]byte
+	hdr[0] = tag
+	binary.LittleEndian.PutUint32(hdr[1:5], uint32(extra))
+	_, _ = h.Write(hdr[:])
+	_, _ = h.Write(b)
+	return h.Sum64()
+}
+
+func (snap *genericStagedSnapshot) getOrBuildSameCallIndex() *genericSameCallIndex {
+	snap.sameCallOnce.Do(func() {
+		idx := &genericSameCallIndex{
+			seed:   maphash.MakeSeed(),
+			byRaw:  make(map[uint64][]genericSameCallSlot, len(snap.ownAll)),
+			byNorm: make(map[uint64][]genericSameCallSlot, len(snap.ownAll)),
+		}
+		for i, cand := range snap.ownAll {
+			if cand == nil || len(cand.Spec.GenericRequests) == 0 || len(cand.Spec.GenericResponses) == 0 || models.IsMessageDelivery(cand) {
+				continue
+			}
+			raw, okRaw := recordedPayloadsBytes(cand.Spec.GenericRequests, 64*1024)
+			if !okRaw || len(raw) == 0 {
+				continue
+			}
+			slot := genericSameCallSlot{idx: i, mock: cand}
+			rk := maphash.Bytes(idx.seed, raw)
+			idx.byRaw[rk] = append(idx.byRaw[rk], slot)
+			if norm, ok := normalizeAMQPSetupForColdCache(raw); ok {
+				k := hashTaggedSameCallBytes(idx.seed, 1, 0, norm)
+				idx.byNorm[k] = append(idx.byNorm[k], slot)
+			}
+			if norm, ts, ok := normalizeCQLForColdCache(raw); ok {
+				k := hashTaggedSameCallBytes(idx.seed, 2, len(ts), norm)
+				idx.byNorm[k] = append(idx.byNorm[k], slot)
+			}
+			if op, okOp := parseLDAPBERRequestOp(raw); okOp && (op == 0x60 || op == 0x63 || op == 0x6e) {
+				if norm, ok := normalizeLDAPMessageID(raw); ok {
+					k := hashTaggedSameCallBytes(idx.seed, 3, 0, norm)
+					idx.byNorm[k] = append(idx.byNorm[k], slot)
+				}
+			}
+			if norm, ok := normalizeClickHouseQueryForColdCache(raw); ok {
+				k := hashTaggedSameCallBytes(idx.seed, 4, 0, norm)
+				idx.byNorm[k] = append(idx.byNorm[k], slot)
+			}
+			if norm, ok := normalizeBoltBookmarksForColdCache(raw); ok {
+				k := hashTaggedSameCallBytes(idx.seed, 5, 0, norm)
+				idx.byNorm[k] = append(idx.byNorm[k], slot)
+			}
+			if norm, ok := normalizeTDSForColdCache(raw); ok {
+				k := hashTaggedSameCallBytes(idx.seed, 6, 0, norm)
+				idx.byNorm[k] = append(idx.byNorm[k], slot)
+			}
+			if norm, ok := normalizeMemcachedBinaryReadForColdCache(raw); ok {
+				k := hashTaggedSameCallBytes(idx.seed, 7, 0, norm)
+				idx.byNorm[k] = append(idx.byNorm[k], slot)
+			}
+		}
+		snap.sameCallIdx = idx
+	})
+	return snap.sameCallIdx
+}
+
+func (snap *genericStagedSnapshot) findNextUnusedSameRecordedCall(answered *models.Mock, fa int, refused map[any]struct{}) *models.Mock {
+	if snap == nil || answered == nil || len(answered.Spec.GenericRequests) == 0 || fa >= len(snap.ownAll) {
+		return nil
+	}
+	if len(snap.ownAll) <= 32 {
+		return findNextUnusedSameRecordedCall(answered, snap.ownAll[fa:], func(m *models.Mock) bool {
+			return snap.isGone(m) || isRefusedMock(refused, m)
+		})
+	}
+	ansRaw, okAns := recordedPayloadsBytes(answered.Spec.GenericRequests, 64*1024)
+	if !okAns || len(ansRaw) == 0 {
+		return nil
+	}
+	idx := snap.getOrBuildSameCallIndex()
+	if idx == nil {
+		return nil
+	}
+	bestIdx := len(snap.ownAll)
+	var bestMock *models.Mock
+	checkBucket := func(bucket []genericSameCallSlot, verify func(candRaw []byte) bool) {
+		for _, sl := range bucket {
+			if sl.idx < fa {
+				continue
+			}
+			if sl.idx >= bestIdx {
+				break
+			}
+			cand := sl.mock
+			if cand == nil || cand == answered || snap.isGone(cand) || isRefusedMock(refused, cand) {
+				continue
+			}
+			candRaw, okC := recordedPayloadsBytes(cand.Spec.GenericRequests, 64*1024)
+			if !okC || len(candRaw) == 0 {
+				continue
+			}
+			if verify(candRaw) {
+				bestIdx = sl.idx
+				bestMock = cand
+				break
+			}
+		}
+	}
+	checkBucket(idx.byRaw[maphash.Bytes(idx.seed, ansRaw)], func(candRaw []byte) bool {
+		return bytes.Equal(ansRaw, candRaw)
+	})
+	if ansNorm, ok := normalizeAMQPSetupForColdCache(ansRaw); ok {
+		k := hashTaggedSameCallBytes(idx.seed, 1, 0, ansNorm)
+		checkBucket(idx.byNorm[k], func(candRaw []byte) bool {
+			cn, okC := normalizeAMQPSetupForColdCache(candRaw)
+			return okC && bytes.Equal(ansNorm, cn)
+		})
+	}
+	if ansNorm, ansTS, ok := normalizeCQLForColdCache(ansRaw); ok {
+		k := hashTaggedSameCallBytes(idx.seed, 2, len(ansTS), ansNorm)
+		checkBucket(idx.byNorm[k], func(candRaw []byte) bool {
+			cn, cts, okC := normalizeCQLForColdCache(candRaw)
+			return okC && len(cts) == len(ansTS) && bytes.Equal(ansNorm, cn)
+		})
+	}
+	if op, okOp := parseLDAPBERRequestOp(ansRaw); okOp && (op == 0x60 || op == 0x63 || op == 0x6e) {
+		if ansNorm, ok := normalizeLDAPMessageID(ansRaw); ok {
+			k := hashTaggedSameCallBytes(idx.seed, 3, 0, ansNorm)
+			checkBucket(idx.byNorm[k], func(candRaw []byte) bool {
+				cn, okC := normalizeLDAPMessageID(candRaw)
+				return okC && bytes.Equal(ansNorm, cn)
+			})
+		}
+	}
+	if ansNorm, ok := normalizeClickHouseQueryForColdCache(ansRaw); ok {
+		k := hashTaggedSameCallBytes(idx.seed, 4, 0, ansNorm)
+		checkBucket(idx.byNorm[k], func(candRaw []byte) bool {
+			cn, okC := normalizeClickHouseQueryForColdCache(candRaw)
+			return okC && bytes.Equal(ansNorm, cn)
+		})
+	}
+	if ansNorm, ok := normalizeBoltBookmarksForColdCache(ansRaw); ok {
+		k := hashTaggedSameCallBytes(idx.seed, 5, 0, ansNorm)
+		checkBucket(idx.byNorm[k], func(candRaw []byte) bool {
+			cn, okC := normalizeBoltBookmarksForColdCache(candRaw)
+			return okC && bytes.Equal(ansNorm, cn)
+		})
+	}
+	if ansNorm, ok := normalizeTDSForColdCache(ansRaw); ok {
+		k := hashTaggedSameCallBytes(idx.seed, 6, 0, ansNorm)
+		checkBucket(idx.byNorm[k], func(candRaw []byte) bool {
+			cn, okC := normalizeTDSForColdCache(candRaw)
+			return okC && bytes.Equal(ansNorm, cn)
+		})
+	}
+	if ansNorm, ok := normalizeMemcachedBinaryReadForColdCache(ansRaw); ok {
+		k := hashTaggedSameCallBytes(idx.seed, 7, 0, ansNorm)
+		checkBucket(idx.byNorm[k], func(candRaw []byte) bool {
+			cn, okC := normalizeMemcachedBinaryReadForColdCache(candRaw)
+			return okC && bytes.Equal(ansNorm, cn)
+		})
+	}
+	return bestMock
+}
+
+func (snap *genericStagedSnapshot) findNormalizedReadMatch(reqBuff [][]byte, fa int, baseOpts dynamicval.Options, refused map[any]struct{}) (*models.Mock, bool) {
+	if snap == nil || fa >= len(snap.ownAll) {
+		return nil, false
+	}
+	if len(snap.ownAll) <= 32 {
+		return findNormalizedReadMatch(snap.ownAll[fa:], reqBuff, baseOpts, func(m *models.Mock) bool {
+			return snap.isGone(m) || isRefusedMock(refused, m)
+		})
+	}
+	probe, ok := prepareNormalizedLiveReadProbe(reqBuff)
+	if !ok || (!probe.hasAMQPNorm && !probe.hasCQLNorm && !probe.hasLDAPNorm && !probe.hasBoltNorm && !probe.hasCHNorm && !probe.hasTDSNorm && !probe.hasMCBinNorm) {
+		return nil, false
+	}
+	idx := snap.getOrBuildSameCallIndex()
+	if idx == nil {
+		return nil, false
+	}
+	bestIdx := len(snap.ownAll)
+	var bestMock *models.Mock
+	firstIdx := len(snap.ownAll)
+	var firstMock *models.Mock
+	scanBucket := func(bucket []genericSameCallSlot) {
+		for _, sl := range bucket {
+			if sl.idx < fa {
+				continue
+			}
+			if sl.idx >= bestIdx {
+				break
+			}
+			m := sl.mock
+			if m == nil || len(m.Spec.GenericRequests) == 0 || len(m.Spec.GenericResponses) == 0 ||
+				len(m.Noise) > 0 || models.IsMessageDelivery(m) ||
+				snap.isGone(m) || isRefusedMock(refused, m) {
+				continue
+			}
+			recRaw, okRec := recordedPayloadsBytes(m.Spec.GenericRequests, 64*1024)
+			if !okRec {
+				continue
+			}
+			if probe.matchesRaw(recRaw, m.Spec.ReqTimestampMock, baseOpts) {
+				if !probe.hasCQLNorm || fitIDMatchScore(recRaw, probe.raw) == 4 {
+					bestIdx = sl.idx
+					bestMock = m
+					break
+				}
+				if sl.idx < firstIdx {
+					firstIdx = sl.idx
+					firstMock = m
+				}
+			}
+		}
+	}
+	if probe.hasAMQPNorm {
+		scanBucket(idx.byNorm[hashTaggedSameCallBytes(idx.seed, 1, 0, probe.amqpNorm)])
+	}
+	if probe.hasCQLNorm {
+		scanBucket(idx.byNorm[hashTaggedSameCallBytes(idx.seed, 2, len(probe.cqlTS), probe.cqlNorm)])
+	}
+	if probe.hasLDAPNorm {
+		scanBucket(idx.byNorm[hashTaggedSameCallBytes(idx.seed, 3, 0, probe.ldapNorm)])
+	}
+	if probe.hasCHNorm {
+		scanBucket(idx.byNorm[hashTaggedSameCallBytes(idx.seed, 4, 0, probe.chNorm)])
+	}
+	if probe.hasBoltNorm {
+		scanBucket(idx.byNorm[hashTaggedSameCallBytes(idx.seed, 5, 0, probe.boltNorm)])
+	}
+	if probe.hasTDSNorm {
+		scanBucket(idx.byNorm[hashTaggedSameCallBytes(idx.seed, 6, 0, probe.tdsNorm)])
+	}
+	if probe.hasMCBinNorm {
+		scanBucket(idx.byNorm[hashTaggedSameCallBytes(idx.seed, 7, 0, probe.mcBinNorm)])
+	}
+	if bestMock != nil {
+		return bestMock, true
+	}
+	if firstMock != nil {
+		return firstMock, true
+	}
+	return nil, false
+}
+
+func (snap *genericStagedSnapshot) pickLiteralByRecorded(single map[uint64]genericStagedSlot, multi map[uint64][]genericStagedSlot, recKey uint64, target *models.Mock, refused map[any]struct{}) *models.Mock {
+	if target == nil || (len(single) == 0 && len(multi) == 0) {
+		return nil
+	}
+	if s, ok := single[recKey]; ok && s.mock != nil && s.mock != target {
+		snap.mu.Lock()
+		g := snap.gone[s.slot]
+		snap.mu.Unlock()
+		if !g && (refused == nil || !isRefusedMock(refused, s.mock)) {
+			if sameRequests(s.mock.Spec.GenericRequests, target.Spec.GenericRequests) {
+				return s.mock
+			}
+		}
+	}
+	if multi == nil {
+		return nil
+	}
+	bucket := multi[recKey]
+	for _, s := range bucket {
+		if s.mock == nil || s.mock == target || (refused != nil && isRefusedMock(refused, s.mock)) {
+			continue
+		}
+		snap.mu.Lock()
+		g := snap.gone[s.slot]
+		snap.mu.Unlock()
+		if g {
+			continue
+		}
+		if sameRequests(s.mock.Spec.GenericRequests, target.Spec.GenericRequests) {
+			return s.mock
+		}
+	}
+	return nil
 }
 
 func (snap *genericStagedSnapshot) pickLiteral(single map[uint64]genericStagedSlot, multi map[uint64][]genericStagedSlot, reqKey uint64, req *sentRequest, refused map[any]struct{}) *models.Mock {
@@ -1007,6 +1455,12 @@ type genericDynamicEchoState struct {
 	amqpUnitUsed                  map[string][]bool
 	stagedSnaps                   map[genericStagedSnapKey]*genericStagedSnapshot
 	stagedSnapOrder               []genericStagedSnapKey
+	stagedSnapInFlight            map[genericStagedSnapKey]*genericStagedBuildCall
+	nonExactSnaps                 map[genericNonExactSnapKey]*genericStagedSnapshot
+	nonExactSnapOrder             []genericNonExactSnapKey
+	nonExactInFlight              map[genericNonExactSnapKey]*genericStagedBuildCall
+	nonExactConsumes              atomic.Uint64
+	nonExactConsumeInFlight       atomic.Int64
 	preparedSelectIDs             map[string]struct{}
 	preparedSelectScanned         bool
 	preparedSelectGen             uint64
@@ -1071,36 +1525,58 @@ func (s *genericDynamicEchoState) bgLeafHint(bg []*models.Mock, baseOffset int, 
 			return idx
 		},
 		getOrBuild: func(ctx context.Context) *genericBucketLeafIndex {
-			s.mu.Lock()
-			sameEp := s.epoch == echoEpoch
-			sc := s.scopes[scopeKey]
-			s.mu.Unlock()
-			if !sameEp || sc == nil {
-				return nil
-			}
-			s.bgLeafMu.Lock()
-			if sc.bgLeafIdx != nil && sc.bgLeafLen == n && sc.bgLeafFirst == first && sc.bgLeafLast == last {
-				idx := sc.bgLeafIdx
+			for {
+				s.mu.Lock()
+				sameEp := s.epoch == echoEpoch
+				sc := s.scopes[scopeKey]
+				s.mu.Unlock()
+				if !sameEp || sc == nil {
+					return nil
+				}
+				s.bgLeafMu.Lock()
+				if sc.bgLeafIdx != nil && sc.bgLeafLen == n && sc.bgLeafFirst == first && sc.bgLeafLast == last {
+					idx := sc.bgLeafIdx
+					s.bgLeafMu.Unlock()
+					return idx
+				}
+				if ch := sc.bgLeafBuilding; ch != nil {
+					s.bgLeafMu.Unlock()
+					if ctx != nil {
+						select {
+						case <-ch:
+						case <-ctx.Done():
+							return nil
+						}
+					} else {
+						<-ch
+					}
+					continue
+				}
+				ch := make(chan struct{})
+				sc.bgLeafBuilding = ch
+				s.bgLeafMu.Unlock()
+				built, ok := buildGenericBucketLeafIndex(ctx, bg, s, echoEpoch)
+				s.mu.Lock()
+				stillSame := s.epoch == echoEpoch && s.scopes[scopeKey] == sc
+				s.mu.Unlock()
+				s.bgLeafMu.Lock()
+				var idx *genericBucketLeafIndex
+				if stillSame && ok && built != nil {
+					sc.bgLeafLen = n
+					sc.bgLeafFirst = first
+					sc.bgLeafLast = last
+					sc.bgLeafIdx = built
+					idx = built
+				} else if sc.bgLeafIdx != nil && sc.bgLeafLen == n && sc.bgLeafFirst == first && sc.bgLeafLast == last {
+					idx = sc.bgLeafIdx
+				}
+				if sc.bgLeafBuilding == ch {
+					sc.bgLeafBuilding = nil
+				}
+				close(ch)
 				s.bgLeafMu.Unlock()
 				return idx
 			}
-			s.bgLeafMu.Unlock()
-			built, ok := buildGenericBucketLeafIndex(ctx, bg, s, echoEpoch)
-			if !ok || built == nil {
-				return nil
-			}
-			s.mu.Lock()
-			stillSame := s.epoch == echoEpoch && s.scopes[scopeKey] == sc
-			s.mu.Unlock()
-			if stillSame {
-				s.bgLeafMu.Lock()
-				sc.bgLeafLen = n
-				sc.bgLeafFirst = first
-				sc.bgLeafLast = last
-				sc.bgLeafIdx = built
-				s.bgLeafMu.Unlock()
-			}
-			return built
 		},
 	}
 }
@@ -1250,6 +1726,59 @@ func (s *genericDynamicEchoState) claimOutsideWriteNotice(epoch uint64, shapeKey
 		s.outsideWriteNoticed[shapeKey] = struct{}{}
 	}
 	return true
+}
+
+func (s *genericDynamicEchoState) secondLookPickExact(epoch uint64, bucket []*models.Mock, match func(*models.Mock) bool) *models.Mock {
+	if len(bucket) == 0 {
+		return nil
+	}
+	if s == nil {
+		for _, m := range bucket {
+			if m != nil && match(m) {
+				return m
+			}
+		}
+		return nil
+	}
+	s.mu.Lock()
+	hasAnswered := s.epoch == epoch && len(s.secondLookAnswered) > 0
+	var answeredCopy map[any]uint64
+	if hasAnswered {
+		answeredCopy = make(map[any]uint64, len(s.secondLookAnswered))
+		for k, v := range s.secondLookAnswered {
+			answeredCopy[k] = v
+		}
+	}
+	s.mu.Unlock()
+	if !hasAnswered {
+		for _, m := range bucket {
+			if m != nil && match(m) {
+				return m
+			}
+		}
+		return nil
+	}
+	var bestAnswered *models.Mock
+	var bestSeq uint64
+	for _, m := range bucket {
+		if m == nil {
+			continue
+		}
+		seq := answeredCopy[genericRefusedKey(m)]
+		if seq == 0 {
+			if match(m) {
+				return m
+			}
+			continue
+		}
+		if bestAnswered == nil || seq > bestSeq {
+			if match(m) {
+				bestAnswered = m
+				bestSeq = seq
+			}
+		}
+	}
+	return bestAnswered
 }
 
 func (s *genericDynamicEchoState) secondLookOrder(epoch uint64, cands []*models.Mock) []*models.Mock {
@@ -1512,6 +2041,8 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 		s.amqpUnitUsed = nil
 		s.stagedSnaps = nil
 		s.stagedSnapOrder = nil
+		s.nonExactSnaps = nil
+		s.nonExactSnapOrder = nil
 		curGen, hasGen := integrations.RecordedSetGenOf(db)
 		if !hasGen || !s.preparedSelectHasGen || curGen != s.preparedSelectGen {
 			s.preparedSelectIDs = nil
@@ -1568,6 +2099,8 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 		s.amqpUnitUsed = nil
 		s.stagedSnaps = nil
 		s.stagedSnapOrder = nil
+		s.nonExactSnaps = nil
+		s.nonExactSnapOrder = nil
 		curGen, hasGen := integrations.RecordedSetGenOf(db)
 		if !hasGen || !s.preparedSelectHasGen || curGen != s.preparedSelectGen {
 			s.preparedSelectIDs = nil
@@ -1657,6 +2190,8 @@ func getGenericDynamicEcho(db integrations.MockMemDb) (*genericDynamicEchoState,
 		st.amqpUnitUsed = nil
 		st.stagedSnaps = nil
 		st.stagedSnapOrder = nil
+		st.nonExactSnaps = nil
+		st.nonExactSnapOrder = nil
 		curGen, hasGen := integrations.RecordedSetGenOf(db)
 		if !hasGen || !st.preparedSelectHasGen || curGen != st.preparedSelectGen {
 			st.preparedSelectIDs = nil
@@ -2416,22 +2951,142 @@ func genericStoreViewKept(db integrations.MockMemDb) bool {
 // generic snapshot (partitioned into filtered / ownUnf / ownAll / bgUnf + O(1)
 // literal and masked indexes) for db, building it ONCE per (scopeKey,
 // StagingGeneration) outside locks.
-func (s *genericDynamicEchoState) getOrBuildStagedSnapshot(db integrations.MockMemDb, scopeKey genericDynamicScopeKey, gen uint64) (*genericStagedSnapshot, error) {
+func (s *genericDynamicEchoState) getOrBuildStagedSnapshot(ctx context.Context, db integrations.MockMemDb, scopeKey genericDynamicScopeKey, gen uint64) (*genericStagedSnapshot, error) {
 	if s == nil || gen == 0 || !integrations.KeptGeneration(gen) || !genericStoreViewKept(db) {
 		return nil, nil
 	}
-	sKey := genericStagedSnapKey{scope: scopeKey, gen: gen}
-	s.mu.Lock()
-	if s.stagedSnaps != nil {
-		if snap, ok := s.stagedSnaps[sKey]; ok {
-			s.mu.Unlock()
-			return snap, nil
+	var neKey genericNonExactSnapKey
+	var sKey genericStagedSnapKey
+	useNonExactKey := false
+	var neCall *genericStagedBuildCall
+	var exCall *genericStagedBuildCall
+	retry := false
+	for {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 		}
+		if retry {
+			if freshGen, okG := integrations.StagingGenerationOf(db, models.GENERIC); okG && freshGen != 0 && integrations.KeptGeneration(freshGen) {
+				gen = freshGen
+			}
+		}
+		nonExact := !integrations.ExactServing(db)
+		useNonExactKey = false
+		if nonExact {
+			if outRev, hasOutRev := integrations.OutsidePoolRevision(db, models.GENERIC); hasOutRev && outRev != 0 && integrations.KeptGeneration(outRev) {
+				neKey = genericNonExactSnapKey{
+					scope:  scopeKey,
+					outRev: outRev,
+					winSig: genericWindowSigOf(db),
+				}
+				useNonExactKey = true
+			}
+		}
+		sKey = genericStagedSnapKey{scope: scopeKey, gen: gen}
+		s.mu.Lock()
+		if useNonExactKey {
+			if snap, ok := s.nonExactSnaps[neKey]; ok && snap.nonExactGenAllowed(gen, s) {
+				s.mu.Unlock()
+				return snap, nil
+			}
+			if inflight := s.nonExactInFlight[neKey]; inflight != nil {
+				s.mu.Unlock()
+				if ctx != nil {
+					select {
+					case <-inflight.done:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				} else {
+					<-inflight.done
+				}
+				if inflight.err != nil {
+					return nil, inflight.err
+				}
+				if inflight.snap == nil {
+					return nil, nil
+				}
+				if inflight.snap.nonExactGenAllowed(gen, s) {
+					return inflight.snap, nil
+				}
+				retry = true
+				continue
+			}
+			neCall = &genericStagedBuildCall{done: make(chan struct{})}
+			if s.nonExactInFlight == nil {
+				s.nonExactInFlight = make(map[genericNonExactSnapKey]*genericStagedBuildCall, 4)
+			}
+			s.nonExactInFlight[neKey] = neCall
+			s.mu.Unlock()
+			break
+		}
+		if s.stagedSnaps != nil {
+			if snap, ok := s.stagedSnaps[sKey]; ok {
+				s.mu.Unlock()
+				return snap, nil
+			}
+		}
+		if inflight := s.stagedSnapInFlight[sKey]; inflight != nil {
+			s.mu.Unlock()
+			if ctx != nil {
+				select {
+				case <-inflight.done:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			} else {
+				<-inflight.done
+			}
+			if inflight.err != nil {
+				return nil, inflight.err
+			}
+			if inflight.snap == nil {
+				return nil, nil
+			}
+			if inflight.snap.gen == gen {
+				return inflight.snap, nil
+			}
+			retry = true
+			continue
+		}
+		exCall = &genericStagedBuildCall{done: make(chan struct{})}
+		if s.stagedSnapInFlight == nil {
+			s.stagedSnapInFlight = make(map[genericStagedSnapKey]*genericStagedBuildCall, 4)
+		}
+		s.stagedSnapInFlight[sKey] = exCall
+		s.mu.Unlock()
+		break
 	}
-	s.mu.Unlock()
 
+	var builtSnap *genericStagedSnapshot
+	var builtErr error
+	defer func() {
+		s.mu.Lock()
+		if neCall != nil {
+			if s.nonExactInFlight[neKey] == neCall {
+				delete(s.nonExactInFlight, neKey)
+			}
+			neCall.snap = builtSnap
+			neCall.err = builtErr
+			close(neCall.done)
+		}
+		if exCall != nil {
+			if s.stagedSnapInFlight[sKey] == exCall {
+				delete(s.stagedSnapInFlight, sKey)
+			}
+			exCall.snap = builtSnap
+			exCall.err = builtErr
+			close(exCall.done)
+		}
+		s.mu.Unlock()
+	}()
+
+	baseConsumes := s.nonExactConsumes.Load()
 	mocks, err := db.GetSessionMocks() //nolint:staticcheck // built once per (scopeKey, StagingGeneration)
 	if err != nil {
+		builtErr = err
 		return nil, err
 	}
 	postGen, okPost := integrations.StagingGenerationOf(db, models.GENERIC)
@@ -2445,11 +3100,13 @@ func (s *genericDynamicEchoState) getOrBuildStagedSnapshot(db integrations.MockM
 	}
 	classified := make([]classifiedMock, 0, len(mocks))
 	nFilt, nOwn, nBg := 0, 0, 0
+	mockReplay := integrations.MockReplaySession(db)
+	inOpenTest := !integrations.OutsideTestView(db)
 	for _, m := range mocks {
 		if m == nil || m.Kind != models.GENERIC {
 			continue
 		}
-		if integrations.InBackground(db, m.Name) {
+		if integrations.InBackground(db, m.Name) || (!m.TestModeInfo.IsFiltered && !mockReplay && inOpenTest && integrations.IsOutsideEveryTestRecording(db, m)) {
 			nBg++
 			classified = append(classified, classifiedMock{mock: m, kind: 1})
 		} else if m.TestModeInfo.IsFiltered {
@@ -2547,7 +3204,31 @@ func (s *genericDynamicEchoState) getOrBuildStagedSnapshot(db integrations.MockM
 	snap.ownAll = append(snap.ownAll, snap.filtered...)
 	snap.ownAll = append(snap.ownAll, snap.ownUnf...)
 
-	if okPost && postGen == gen && integrations.KeptGeneration(postGen) {
+	if useNonExactKey {
+		postOutRev, okPostOut := integrations.OutsidePoolRevision(db, models.GENERIC)
+		postWin := genericWindowSigOf(db)
+		if okPost && okPostOut && postOutRev == neKey.outRev && postWin == neKey.winSig && integrations.KeptGeneration(postGen) {
+			snap.nonExact = true
+			snap.nonExactBaseGen = postGen
+			snap.nonExactBaseConsumes = baseConsumes
+			snap.nonExactOutRev = postOutRev
+			snap.nonExactWinSig = postWin
+			s.mu.Lock()
+			if s.nonExactSnaps == nil {
+				s.nonExactSnaps = make(map[genericNonExactSnapKey]*genericStagedSnapshot, 4)
+			}
+			if _, exists := s.nonExactSnaps[neKey]; !exists {
+				for len(s.nonExactSnaps) >= maxGenericDynamicScopes && len(s.nonExactSnapOrder) > 0 {
+					oldest := s.nonExactSnapOrder[0]
+					s.nonExactSnapOrder = s.nonExactSnapOrder[1:]
+					delete(s.nonExactSnaps, oldest)
+				}
+				s.nonExactSnapOrder = append(s.nonExactSnapOrder, neKey)
+			}
+			s.nonExactSnaps[neKey] = snap
+			s.mu.Unlock()
+		}
+	} else if okPost && postGen == gen && integrations.KeptGeneration(postGen) {
 		s.mu.Lock()
 		if s.stagedSnaps == nil {
 			s.stagedSnaps = make(map[genericStagedSnapKey]*genericStagedSnapshot, 4)
@@ -2565,6 +3246,7 @@ func (s *genericDynamicEchoState) getOrBuildStagedSnapshot(db integrations.MockM
 		}
 		s.mu.Unlock()
 	}
+	builtSnap = snap
 	return snap, nil
 }
 
@@ -2579,6 +3261,18 @@ func (s *genericDynamicEchoState) invalidateStagedSnapshot(scopeKey genericDynam
 			s.stagedSnapOrder = nil
 		} else {
 			delete(s.stagedSnaps, genericStagedSnapKey{scope: scopeKey, gen: gen})
+		}
+	}
+	if s.nonExactSnaps != nil {
+		if gen == 0 {
+			s.nonExactSnaps = nil
+			s.nonExactSnapOrder = nil
+		} else {
+			for k := range s.nonExactSnaps {
+				if k.scope == scopeKey {
+					delete(s.nonExactSnaps, k)
+				}
+			}
 		}
 	}
 	s.mu.Unlock()
@@ -3181,11 +3875,7 @@ func lookupAnsweredOwnLive(db integrations.MockMemDb, reqBuff [][]byte, reqKey u
 		return m, true
 	}
 	st.mu.Unlock()
-	if st.inFlightLiveTakes.Load() > 0 {
-		deadline := time.Now().Add(10 * time.Millisecond)
-		for st.inFlightLiveTakes.Load() > 0 && time.Now().Before(deadline) {
-			runtime.Gosched()
-		}
+	if st.waitInFlightLiveTakes(50 * time.Millisecond) {
 		st.mu.Lock()
 		m, ok := findLocked()
 		st.mu.Unlock()
@@ -3228,11 +3918,7 @@ func lookupAnsweredOwnRecorded(db integrations.MockMemDb, reqBuff [][]byte, reqK
 		return m, true
 	}
 	st.mu.Unlock()
-	if st.inFlightLiveTakes.Load() > 0 {
-		deadline := time.Now().Add(10 * time.Millisecond)
-		for st.inFlightLiveTakes.Load() > 0 && time.Now().Before(deadline) {
-			runtime.Gosched()
-		}
+	if st.waitInFlightLiveTakes(50 * time.Millisecond) {
 		st.mu.Lock()
 		m, ok := findLocked()
 		st.mu.Unlock()
@@ -3691,6 +4377,9 @@ func findNormalizedAnsweredOwnReadAfter(db integrations.MockMemDb, reqBuff [][]b
 	if st == nil || !hasScope {
 		return nil, false
 	}
+	// If another goroutine is mid-consume on an own read, wait briefly so a
+	// concurrent normalized read sees its answered entry rather than missing.
+	st.waitInFlightLiveTakes(50 * time.Millisecond)
 	st.mu.Lock()
 	sc := st.scopes[scopeKey]
 	var entries []genericAnsweredOwnEntry
@@ -3776,95 +4465,104 @@ func findAnsweredOwnDynamicRead(ctx context.Context, db integrations.MockMemDb, 
 	if st == nil || !hasScope {
 		return nil, genericDynamicMatchOutcome{}, false
 	}
-	st.mu.Lock()
-	sc := st.scopes[scopeKey]
-	var orig []*models.Mock
-	var liveCands []*models.Mock
-	var largeCQLEntries []genericAnsweredOwnEntry
-	if sc != nil && len(sc.answeredOwnMocks) > 0 {
-		seen := make(map[*models.Mock]struct{}, len(sc.answeredOwnMocks))
-		for i := len(sc.answeredOwnMocks) - 1; i >= 0; i-- {
-			entry := sc.answeredOwnMocks[i]
-			m := entry.mock
-			if m == nil || models.IsMessageDelivery(m) || (allowUnclear && hasGenericMorePagesMark(m.Spec.GenericResponses)) {
-				continue
-			}
-			if _, dup := seen[m]; dup {
-				continue
-			}
-			seen[m] = struct{}{}
-			if entry.liveMock != nil {
-				orig = append(orig, m)
-				liveCands = append(liveCands, entry.liveMock)
-			} else if entry.hasCQLNorm || entry.hasLDAPNorm || entry.hasBoltNorm || entry.hasCHNorm {
-				largeCQLEntries = append(largeCQLEntries, entry)
+	tryOnce := func() (*models.Mock, genericDynamicMatchOutcome, bool) {
+		st.mu.Lock()
+		sc := st.scopes[scopeKey]
+		var orig []*models.Mock
+		var liveCands []*models.Mock
+		var largeCQLEntries []genericAnsweredOwnEntry
+		if sc != nil && len(sc.answeredOwnMocks) > 0 {
+			seen := make(map[*models.Mock]struct{}, len(sc.answeredOwnMocks))
+			for i := len(sc.answeredOwnMocks) - 1; i >= 0; i-- {
+				entry := sc.answeredOwnMocks[i]
+				m := entry.mock
+				if m == nil || models.IsMessageDelivery(m) || (allowUnclear && hasGenericMorePagesMark(m.Spec.GenericResponses)) {
+					continue
+				}
+				if _, dup := seen[m]; dup {
+					continue
+				}
+				seen[m] = struct{}{}
+				if entry.liveMock != nil {
+					orig = append(orig, m)
+					liveCands = append(liveCands, entry.liveMock)
+				} else if entry.hasCQLNorm || entry.hasLDAPNorm || entry.hasBoltNorm || entry.hasCHNorm {
+					largeCQLEntries = append(largeCQLEntries, entry)
+				}
 			}
 		}
-	}
-	st.mu.Unlock()
-	if len(largeCQLEntries) > 0 {
-		if total := totalBytes(reqBuff); total > 4096 && total <= 64*1024 {
-			liveRaw := joinChunksBounded(reqBuff, total)
-			if looksLikeCQLQueryOrExecutePrefix(reqBuff) {
-				if liveNorm, liveTS, ok := normalizeCQLForColdCache(liveRaw); ok && len(liveNorm) > 0 {
+		st.mu.Unlock()
+		if len(largeCQLEntries) > 0 {
+			if total := totalBytes(reqBuff); total > 4096 && total <= 64*1024 {
+				liveRaw := joinChunksBounded(reqBuff, total)
+				if looksLikeCQLQueryOrExecutePrefix(reqBuff) {
+					if liveNorm, liveTS, ok := normalizeCQLForColdCache(liveRaw); ok && len(liveNorm) > 0 {
+						liveDigest := sha256.Sum256(liveNorm)
+						for _, entry := range largeCQLEntries {
+							if !entry.hasCQLNorm || entry.cqlNormLen != len(liveNorm) || entry.cqlNormDigest != liveDigest {
+								continue
+							}
+							tsOK := len(entry.cqlNormTS) == len(liveTS)
+							if tsOK && len(entry.cqlNormTS) == 8 && !bytes.Equal(entry.cqlNormTS, liveTS) {
+								tsOpts := baseOpts
+								tsOpts.RecordedAt = entry.cqlAnsweredAt
+								tsOpts.ClockZonePin = baseOpts.ClockZonePin.Clone()
+								tsOpts = normalizeGenericClockOpts(tsOpts)
+								_, _, tsOK = isBinaryEpochWindowValid(entry.cqlNormTS, liveTS, true, tsOpts)
+							}
+							if tsOK {
+								return entry.mock, genericDynamicMatchOutcome{index: 0}, true
+							}
+						}
+					}
+				} else if op, okOp := parseLDAPBERRequestOp(liveRaw); okOp && (op == 0x60 || op == 0x63 || op == 0x6e) {
+					if liveNorm, okL := normalizeLDAPMessageID(liveRaw); okL && len(liveNorm) > 0 {
+						liveDigest := sha256.Sum256(liveNorm)
+						for _, entry := range largeCQLEntries {
+							if entry.hasLDAPNorm && entry.ldapNormLen == len(liveNorm) && entry.ldapNormDigest == liveDigest {
+								return entry.mock, genericDynamicMatchOutcome{index: 0}, true
+							}
+						}
+					}
+				} else if liveNorm, okB := normalizeBoltBookmarksForColdCache(liveRaw); okB && len(liveNorm) > 0 {
 					liveDigest := sha256.Sum256(liveNorm)
 					for _, entry := range largeCQLEntries {
-						if !entry.hasCQLNorm || entry.cqlNormLen != len(liveNorm) || entry.cqlNormDigest != liveDigest {
-							continue
-						}
-						tsOK := len(entry.cqlNormTS) == len(liveTS)
-						if tsOK && len(entry.cqlNormTS) == 8 && !bytes.Equal(entry.cqlNormTS, liveTS) {
-							tsOpts := baseOpts
-							tsOpts.RecordedAt = entry.cqlAnsweredAt
-							tsOpts.ClockZonePin = baseOpts.ClockZonePin.Clone()
-							tsOpts = normalizeGenericClockOpts(tsOpts)
-							_, _, tsOK = isBinaryEpochWindowValid(entry.cqlNormTS, liveTS, true, tsOpts)
-						}
-						if tsOK {
-							return entry.mock, genericDynamicMatchOutcome{index: 0}, true
+						if entry.hasBoltNorm && entry.boltNormLen == len(liveNorm) && entry.boltNormDigest == liveDigest {
+							return entry.mock, genericDynamicMatchOutcome{index: 0, softBoltBookmarks: true}, true
 						}
 					}
-				}
-			} else if op, okOp := parseLDAPBERRequestOp(liveRaw); okOp && (op == 0x60 || op == 0x63 || op == 0x6e) {
-				if liveNorm, okL := normalizeLDAPMessageID(liveRaw); okL && len(liveNorm) > 0 {
+				} else if liveNorm, okCH := normalizeClickHouseQueryForColdCache(liveRaw); okCH && len(liveNorm) > 0 {
 					liveDigest := sha256.Sum256(liveNorm)
 					for _, entry := range largeCQLEntries {
-						if entry.hasLDAPNorm && entry.ldapNormLen == len(liveNorm) && entry.ldapNormDigest == liveDigest {
-							return entry.mock, genericDynamicMatchOutcome{index: 0}, true
+						if entry.hasCHNorm && entry.chNormLen == len(liveNorm) && entry.chNormDigest == liveDigest {
+							return entry.mock, genericDynamicMatchOutcome{index: 0, softCHClientMeta: true}, true
 						}
-					}
-				}
-			} else if liveNorm, okB := normalizeBoltBookmarksForColdCache(liveRaw); okB && len(liveNorm) > 0 {
-				liveDigest := sha256.Sum256(liveNorm)
-				for _, entry := range largeCQLEntries {
-					if entry.hasBoltNorm && entry.boltNormLen == len(liveNorm) && entry.boltNormDigest == liveDigest {
-						return entry.mock, genericDynamicMatchOutcome{index: 0, softBoltBookmarks: true}, true
-					}
-				}
-			} else if liveNorm, okCH := normalizeClickHouseQueryForColdCache(liveRaw); okCH && len(liveNorm) > 0 {
-				liveDigest := sha256.Sum256(liveNorm)
-				for _, entry := range largeCQLEntries {
-					if entry.hasCHNorm && entry.chNormLen == len(liveNorm) && entry.chNormDigest == liveDigest {
-						return entry.mock, genericDynamicMatchOutcome{index: 0, softCHClientMeta: true}, true
 					}
 				}
 			}
 		}
-	}
-	if len(liveCands) == 0 {
-		return nil, genericDynamicMatchOutcome{}, false
-	}
-	out := findDynamicValMatchOutcomeInternal(ctx, liveCands, reqBuff, db, baseOpts, logger, true, allowUnclear)
-	if out.index == -1 {
-		origOut := findDynamicValMatchOutcomeInternal(ctx, orig, reqBuff, db, baseOpts, logger, true, allowUnclear)
-		if origOut.index != -1 && (allowUnclear || (!origOut.unclear && !origOut.softDateUnclear)) {
-			out = origOut
+		if len(liveCands) == 0 {
+			return nil, genericDynamicMatchOutcome{}, false
 		}
+		out := findDynamicValMatchOutcomeInternal(ctx, liveCands, reqBuff, db, baseOpts, logger, true, allowUnclear)
+		if out.index == -1 {
+			origOut := findDynamicValMatchOutcomeInternal(ctx, orig, reqBuff, db, baseOpts, logger, true, allowUnclear)
+			if origOut.index != -1 && (allowUnclear || (!origOut.unclear && !origOut.softDateUnclear)) {
+				out = origOut
+			}
+		}
+		if out.index == -1 {
+			return nil, genericDynamicMatchOutcome{}, false
+		}
+		return orig[out.index], out, true
 	}
-	if out.index == -1 {
-		return nil, genericDynamicMatchOutcome{}, false
+	if m, out, ok := tryOnce(); ok {
+		return m, out, true
 	}
-	return orig[out.index], out, true
+	if st.waitInFlightLiveTakes(50 * time.Millisecond) {
+		return tryOnce()
+	}
+	return nil, genericDynamicMatchOutcome{}, false
 }
 
 func recordGenericDynamicBindings(db integrations.MockMemDb, out genericDynamicMatchOutcome) {
@@ -12935,7 +13633,7 @@ func parseRESPLineStructure(lines []textLinePart) (cmds []string, lenMask []bool
 }
 
 func isUnnamedPlainNumberAllowed(sess *dynamicMatchSession, rTok, lTok string) bool {
-	if !isPlainNumericWord(rTok) || !isPlainNumericWord(lTok) {
+	if !isTDSSQLNumericLiteral(rTok) || !isTDSSQLNumericLiteral(lTok) {
 		return false
 	}
 	isKnownNum := (sess.opts.IsKnownValue != nil && (sess.opts.IsKnownValue(rTok) || sess.opts.IsKnownValue(lTok))) ||

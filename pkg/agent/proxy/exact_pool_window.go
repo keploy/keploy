@@ -1761,7 +1761,7 @@ func (w *ExactPoolWindow) UpdateAdmitted(m *MockManager, old, new *models.Mock) 
 		}
 		if st := m.exact.outside.cur.Load(); st != nil && st.epoch == m.stagingEpoch.Load() && new.Name != "" {
 			if st.staged[new.Name] == nil {
-				st.admitted.Store(new.Name, new)
+				st.storeAdmitted(new.Name, new)
 			}
 		}
 	}

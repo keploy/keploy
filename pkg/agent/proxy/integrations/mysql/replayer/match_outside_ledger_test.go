@@ -596,6 +596,10 @@ func TestMySQL_OutsideRefusedWriteLatencyAndSecondLookReuse(t *testing.T) {
 	})
 	mm.SetMocksWithWindow(nil, all, models.BaseTime, t0.Add(time.Hour))
 	mm.ServeExactBackground(models.RecordedWithS12Routing, bgNames, nil)
+	// Advance past tc-0 so the replay is in a between-tests gap (Pause 1+)
+	// where mock-ins-1..300 live rather than at app start.
+	mm.ServeExactTest("tc-0", nil)
+	mm.ReleaseExactTest("tc-0", t0.Add(25*time.Millisecond))
 	mm.ServeExactPool(models.PoolKeyNone, bgNames)
 
 	dc := &wire.DecodeContext{Database: "shop", Username: "root", StmtIDToQuery: map[uint32]string{1: insSQL}}

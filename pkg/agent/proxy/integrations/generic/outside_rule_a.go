@@ -176,7 +176,7 @@ func outsideRuleASecondLook(
 	baseOpts dynamicval.Options,
 	isRead bool,
 ) ([]models.Payload, bool) {
-	return outsideRuleASecondLookWithMeta(ctx, logger, mockDb, reqBuff, filtered, unfiltered, baseOpts, isRead, nil)
+	return outsideRuleASecondLookWithMeta(ctx, logger, mockDb, reqBuff, filtered, unfiltered, baseOpts, isRead, nil, nil)
 }
 
 func outsideRuleASecondLookWithMeta(
@@ -189,6 +189,7 @@ func outsideRuleASecondLookWithMeta(
 	baseOpts dynamicval.Options,
 	isRead bool,
 	cachedPoolMeta *outsideRuleAPoolMetaCache,
+	snap *genericOutsideSnapshot,
 ) ([]models.Payload, bool) {
 	if ctx != nil && ctx.Err() != nil {
 		return nil, false
@@ -212,24 +213,99 @@ func outsideRuleASecondLookWithMeta(
 	if baseOpts.Now.IsZero() {
 		baseOpts.Now = integrations.AppClockNow(mockDb, time.Now())
 	}
-	allCands := make([]*models.Mock, 0, len(filtered)+len(unfiltered))
-	allCands = append(allCands, filtered...)
-	allCands = append(allCands, unfiltered...)
+	var allCands []*models.Mock
+	allCandsReady := false
+	getAllCands := func() []*models.Mock {
+		if allCandsReady {
+			return allCands
+		}
+		allCandsReady = true
+		switch {
+		case len(filtered) == 0:
+			allCands = unfiltered
+		case len(unfiltered) == 0:
+			allCands = filtered
+		default:
+			allCands = make([]*models.Mock, 0, len(filtered)+len(unfiltered))
+			allCands = append(allCands, filtered...)
+			allCands = append(allCands, unfiltered...)
+		}
+		return allCands
+	}
 	echo, echoEp, _, _ := getGenericDynamicEcho(mockDb)
 	poolCache := cachedPoolMeta
+	sentReq := newSentRequest(reqBuff)
+	isRootSnap := snap != nil && mockDb != nil && mockDb == unwrapGenericRootDB(mockDb)
 	accept := func(cand *models.Mock) bool {
 		if cand == nil {
 			return false
 		}
-		if !isRead && !isGenericOutsideHandshakeOrLogin(liveRaw) &&
+		recRaw, okRec := mockRecordedRawBounded(cand)
+		isEqualOrMasked := okRec && len(liveRaw) > 0 && bytes.Equal(recRaw, liveRaw)
+		if !isEqualOrMasked && len(cand.Noise) > 0 {
+			nc := util.NewNoiseChecker(cand.Noise)
+			isEqualOrMasked = sentReq.isRecorded(cand.Spec.GenericRequests, nc, false) ||
+				sentReq.isRecordedMasked(cand.Spec.GenericRequests, nc)
+		}
+		if !isEqualOrMasked && !isRead && !isGenericOutsideHandshakeOrLogin(liveRaw) &&
 			integrations.S12Background(mockDb) &&
 			cand.Spec.Metadata[models.MetadataLifetimeKey] == models.MetadataLifetimePerTest &&
 			integrations.IsRecordingUsed(mockDb, cand) {
 			return false
 		}
+		if isEqualOrMasked {
+			return true
+		}
 		candOpts := baseOpts
 		candOpts.RecordedAt = cand.Spec.ReqTimestampMock
-		return outsideRuleACandidateAllowed(mockDb, cand, liveRaw, allCands, &poolCache, candOpts, isRead)
+		return outsideRuleACandidateAllowed(mockDb, cand, sentReq, liveRaw, getAllCands(), &poolCache, candOpts, isRead)
+	}
+	// Config-typed outside-every-test filtered recordings (which v3.13.23
+	// placed in unfiltered at threshold 0.4) remain eligible at the 0.4 tier
+	// after 0.9 so between-test MS-TDS SELECTs with a fresh unbound UUID and
+	// moved timestamp match just like v3.13.23.
+	appendConfigFiltered := func(unf, filt []*models.Mock) []*models.Mock {
+		if len(filt) == 0 {
+			return unf
+		}
+		if isRootSnap && len(snap.getRootConfigFilteredOutside(mockDb)) == 0 {
+			return unf
+		}
+		var extra []*models.Mock
+		for _, m := range filt {
+			if m == nil || m.Spec.Metadata["type"] != "config" {
+				continue
+			}
+			if snap.isOwnedByTest(mockDb, m) || !integrations.IsOutsideEveryTestRecording(mockDb, m) {
+				continue
+			}
+			extra = append(extra, m)
+		}
+		if len(extra) == 0 {
+			return unf
+		}
+		merged := make([]*models.Mock, 0, len(unf)+len(extra))
+		merged = append(merged, unf...)
+		merged = append(merged, extra...)
+		return merged
+	}
+	var rejectKeyFn func(*models.Mock) (outsideReadRejectKey, bool)
+	if isRead {
+		rejectKeyFn = func(m *models.Mock) (outsideReadRejectKey, bool) {
+			respSig, okResp := genericSingleRespSig(m)
+			if !okResp {
+				return outsideReadRejectKey{}, false
+			}
+			recSec := int64(0)
+			if !m.Spec.ReqTimestampMock.IsZero() {
+				recSec = m.Spec.ReqTimestampMock.UTC().Unix()
+			}
+			return outsideReadRejectKey{
+				outside:   integrations.IsOutsideEveryTestRecording(mockDb, m),
+				recSecUTC: recSec,
+				resp:      respSig,
+			}, true
+		}
 	}
 
 	var matched *models.Mock
@@ -243,24 +319,87 @@ func outsideRuleASecondLookWithMeta(
 	liveLoginKind := genericOutsideLoginKind(liveRaw)
 	_, liveIsAMQPTgt := extractAMQPOutsideTarget(liveRaw)
 	canFuseReleasedCheck := !outsideRuleABypassFastPathForTest.Load() && !liveIsCHQ && liveLoginKind == "" && !liveIsAMQPTgt
+	// Order non-test-owned recordings before any remaining in-window
+	// recordings so outside-every-test recordings always win first while
+	// in-window config heartbeats can still answer non-consumingly last.
+	deferTestOwnedToBack := func(list []*models.Mock) []*models.Mock {
+		if len(list) < 2 || mockDb == nil {
+			return list
+		}
+		if isRootSnap {
+			rootOwned := snap.getRootOwned(mockDb)
+			if len(rootOwned) == 0 || len(rootOwned) == len(snap.pool) {
+				return list
+			}
+		}
+		var owned []*models.Mock
+		var clean []*models.Mock
+		for i, m := range list {
+			if snap.isOwnedByTest(mockDb, m) {
+				if clean == nil {
+					clean = make([]*models.Mock, 0, len(list))
+					clean = append(clean, list[:i]...)
+				}
+				owned = append(owned, m)
+				continue
+			}
+			if clean != nil {
+				clean = append(clean, m)
+			}
+		}
+		if len(owned) == 0 || len(clean) == 0 {
+			return list
+		}
+		return append(clean, owned...)
+	}
 	if canFuseReleasedCheck {
-		orderedFilt := echo.secondLookOrder(echoEp, filtered)
-		orderedUnf := echo.secondLookOrder(echoEp, unfiltered)
+		orderedFilt := deferTestOwnedToBack(echo.secondLookOrder(echoEp, filtered))
 		if len(orderedFilt) > 0 {
 			if idx := findExactMatchOutcomeFilteredWithHit(orderedFilt, reqBuff, accept, &releasedHit); idx != -1 {
 				matched = orderedFilt[idx]
-			} else if idx := findBinaryMatchFilteredWithHit(orderedFilt, reqBuff, liveRaw, 0.9, accept, &releasedHit); idx != -1 {
+			} else if idx := findBinaryMatchFilteredWithHit(orderedFilt, reqBuff, liveRaw, 0.9, accept, &releasedHit, rejectKeyFn); idx != -1 {
 				matched = orderedFilt[idx]
 			}
 		}
-		if matched == nil && len(orderedUnf) > 0 {
-			if idx := findExactMatchOutcomeFilteredWithHit(orderedUnf, reqBuff, accept, &releasedHit); idx != -1 {
-				matched = orderedUnf[idx]
-			} else if idx := findBinaryMatchFilteredWithHit(orderedUnf, reqBuff, liveRaw, 0.4, accept, &releasedHit); idx != -1 {
-				matched = orderedUnf[idx]
+		if matched == nil && isRootSnap && cachedPoolMeta != nil &&
+			len(unfiltered) >= 64 && len(unfiltered) == len(snap.unfiltered) &&
+			&unfiltered[0] == &snap.unfiltered[0] &&
+			len(snap.unfilteredByKey) > 0 && len(snap.unkeyedUnfiltered) == 0 &&
+			len(snap.getRootConfigFilteredOutside(mockDb)) == 0 {
+			if bucket := snap.unfilteredByKey[sentKey(reqBuff)]; len(bucket) > 0 {
+				matchBucketExact := func(m *models.Mock) bool {
+					if !sentReq.isRecorded(m.Spec.GenericRequests, nil, true) {
+						return false
+					}
+					releasedHit = true
+					return accept(m)
+				}
+				nb, filteredOwned := snap.filterNonOwnedBucket(mockDb, bucket)
+				if len(nb) > 0 {
+					matched = echo.secondLookPickExact(echoEp, nb, matchBucketExact)
+				}
+				if matched == nil && filteredOwned {
+					matched = echo.secondLookPickExact(echoEp, bucket, func(m *models.Mock) bool {
+						if !snap.isOwnedByTest(mockDb, m) {
+							return false
+						}
+						return matchBucketExact(m)
+					})
+				}
+			}
+		}
+		if matched == nil {
+			orderedUnf := deferTestOwnedToBack(echo.secondLookOrder(echoEp, appendConfigFiltered(unfiltered, filtered)))
+			if len(orderedUnf) > 0 {
+				if idx := findExactMatchOutcomeFilteredWithHit(orderedUnf, reqBuff, accept, &releasedHit); idx != -1 {
+					matched = orderedUnf[idx]
+				} else if idx := findBinaryMatchFilteredWithHit(orderedUnf, reqBuff, liveRaw, 0.4, accept, &releasedHit, rejectKeyFn); idx != -1 {
+					matched = orderedUnf[idx]
+				}
 			}
 		}
 	} else {
+		unfilteredOrConfig := appendConfigFiltered(unfiltered, filtered)
 		if len(filtered) > 0 {
 			if idx, _ := findExactMatchOutcome(filtered, reqBuff, false); idx != -1 {
 				releasedHit = true
@@ -268,16 +407,16 @@ func outsideRuleASecondLookWithMeta(
 				releasedHit = true
 			}
 		}
-		if !releasedHit && len(unfiltered) > 0 {
-			if idx, _ := findExactMatchOutcome(unfiltered, reqBuff, false); idx != -1 {
+		if !releasedHit && len(unfilteredOrConfig) > 0 {
+			if idx, _ := findExactMatchOutcome(unfilteredOrConfig, reqBuff, false); idx != -1 {
 				releasedHit = true
-			} else if findBinaryMatch(unfiltered, reqBuff, 0.4) != -1 {
+			} else if findBinaryMatch(unfilteredOrConfig, reqBuff, 0.4) != -1 {
 				releasedHit = true
 			}
 		}
 		if releasedHit {
-			orderedFilt := echo.secondLookOrder(echoEp, filtered)
-			orderedUnf := echo.secondLookOrder(echoEp, unfiltered)
+			orderedFilt := deferTestOwnedToBack(echo.secondLookOrder(echoEp, filtered))
+			orderedUnf := deferTestOwnedToBack(echo.secondLookOrder(echoEp, unfilteredOrConfig))
 			if len(orderedFilt) > 0 {
 				if idx := findExactMatchOutcomeFiltered(orderedFilt, reqBuff, accept); idx != -1 {
 					matched = orderedFilt[idx]
@@ -365,7 +504,7 @@ func outsideRuleAStreamRecordedSetFallback(
 	var bestUnfMock *models.Mock
 	spentReader, hasSpentReader := mockDb.(integrations.StagingGenerations)
 	hadLoadErr := false
-	whole, err := integrations.RangeRecordedSet(mockDb, models.GENERIC, func(name string, load func() (*models.Mock, error)) bool {
+	whole, err := integrations.RangeRecordedSetForAppStart(mockDb, models.GENERIC, func(name string, load func() (*models.Mock, error)) bool {
 		if ctx != nil && ctx.Err() != nil {
 			return false
 		}
@@ -397,10 +536,10 @@ func outsideRuleAStreamRecordedSetFallback(
 			if len(cands) == 0 {
 				cands = []*models.Mock{m}
 			}
-			return outsideRuleACandidateAllowed(mockDb, m, liveRaw, cands, poolCache, candOpts, isRead)
+			return outsideRuleACandidateAllowed(mockDb, m, req, liveRaw, cands, poolCache, candOpts, isRead)
 		}
 		if m.TestModeInfo.IsFiltered {
-			if req.isRecorded(m.Spec.GenericRequests, nc, false) {
+			if req.isRecorded(m.Spec.GenericRequests, nc, false) || (len(m.Noise) > 0 && req.isRecordedMasked(m.Spec.GenericRequests, nc)) {
 				if checkAllowed() {
 					bestFiltMock = m
 					return false
@@ -421,7 +560,7 @@ func outsideRuleAStreamRecordedSetFallback(
 			}
 			return true
 		}
-		if req.isRecorded(m.Spec.GenericRequests, nc, false) {
+		if req.isRecorded(m.Spec.GenericRequests, nc, false) || (len(m.Noise) > 0 && req.isRecordedMasked(m.Spec.GenericRequests, nc)) {
 			if bestUnfExact == nil && checkAllowed() {
 				bestUnfExact = m
 			}
@@ -513,7 +652,7 @@ func findExactMatchOutcomeFilteredWithHit(tcsMocks []*models.Mock, reqBuffs [][]
 			}
 		}
 		nc := util.NewNoiseChecker(mock.Noise)
-		if req.isRecorded(mock.Spec.GenericRequests, nc, false) {
+		if req.isRecorded(mock.Spec.GenericRequests, nc, false) || (len(mock.Noise) > 0 && req.isRecordedMasked(mock.Spec.GenericRequests, nc)) {
 			if anyHit != nil {
 				*anyHit = true
 			}
@@ -527,18 +666,26 @@ func findExactMatchOutcomeFilteredWithHit(tcsMocks []*models.Mock, reqBuffs [][]
 	return -1
 }
 
+type outsideReadRejectKey struct {
+	outside   bool
+	recSecUTC int64
+	resp      genericReqPayloadSig
+}
+
 type binaryFilteredEval struct {
-	sim       float64
-	slotScore int
-	hasSlot   bool
-	accepted  bool
+	sim          float64
+	slotScore    int
+	hasSlot      bool
+	accepted     bool
+	hasRejectKey bool
+	rejectKey    outsideReadRejectKey
 }
 
 func findBinaryMatchFiltered(tcsMocks []*models.Mock, reqBuffs [][]byte, liveRaw []byte, mxSim float64, accept func(*models.Mock) bool) int {
-	return findBinaryMatchFilteredWithHit(tcsMocks, reqBuffs, liveRaw, mxSim, accept, nil)
+	return findBinaryMatchFilteredWithHit(tcsMocks, reqBuffs, liveRaw, mxSim, accept, nil, nil)
 }
 
-func findBinaryMatchFilteredWithHit(tcsMocks []*models.Mock, reqBuffs [][]byte, liveRaw []byte, mxSim float64, accept func(*models.Mock) bool, anyHit *bool) int {
+func findBinaryMatchFilteredWithHit(tcsMocks []*models.Mock, reqBuffs [][]byte, liveRaw []byte, mxSim float64, accept func(*models.Mock) bool, anyHit *bool, rejectKeyFn func(*models.Mock) (outsideReadRejectKey, bool)) int {
 	baseThreshold := mxSim
 	mxIdx := -1
 	mxSlotScore := -1 << 30
@@ -564,6 +711,9 @@ func findBinaryMatchFilteredWithHit(tcsMocks []*models.Mock, reqBuffs [][]byte, 
 		var hasSig bool
 		var prevEv binaryFilteredEval
 		var hasPrevEv bool
+		var curRejectKey outsideReadRejectKey
+		hasCurRejectKey := false
+		curRejectChecked := false
 		if useDedup {
 			sig, hasSig = genericSingleReqSig(mock)
 			if hasSig {
@@ -577,6 +727,16 @@ func findBinaryMatchFilteredWithHit(tcsMocks []*models.Mock, reqBuffs [][]byte, 
 					// mxSlotScore are monotonically non-decreasing, this
 					// duplicate can never beat the current best.
 					continue
+				}
+				if hasPrevEv && !prevEv.accepted && prevEv.hasRejectKey && rejectKeyFn != nil {
+					curRejectKey, hasCurRejectKey = rejectKeyFn(mock)
+					curRejectChecked = true
+					if hasCurRejectKey && curRejectKey == prevEv.rejectKey {
+						if prevEv.sim > baseThreshold && anyHit != nil {
+							*anyHit = true
+						}
+						continue
+					}
 				}
 			}
 		}
@@ -696,7 +856,17 @@ func findBinaryMatchFilteredWithHit(tcsMocks []*models.Mock, reqBuffs [][]byte, 
 		}
 		if accept != nil && !accept(mock) {
 			if hasSig && !hasPrevEv {
-				seenEval[sig] = binaryFilteredEval{sim: sim, slotScore: slotScore, hasSlot: len(liveSlots) > 0, accepted: false}
+				ev := binaryFilteredEval{sim: sim, slotScore: slotScore, hasSlot: len(liveSlots) > 0, accepted: false}
+				if rejectKeyFn != nil {
+					if !curRejectChecked {
+						curRejectKey, hasCurRejectKey = rejectKeyFn(mock)
+					}
+					if hasCurRejectKey {
+						ev.hasRejectKey = true
+						ev.rejectKey = curRejectKey
+					}
+				}
+				seenEval[sig] = ev
 			}
 			continue
 		}
@@ -784,7 +954,11 @@ func mockRecordedRawBounded(cand *models.Mock) ([]byte, bool) {
 	return recPrefix, true
 }
 
-func outsideRuleACandidateAllowed(mockDb integrations.MockMemDb, cand *models.Mock, liveRaw []byte, allCands []*models.Mock, poolCache **outsideRuleAPoolMetaCache, baseOpts dynamicval.Options, isRead bool) bool {
+func outsideRuleACandidateAllowed(mockDb integrations.MockMemDb, cand *models.Mock, sentReq *sentRequest, liveRaw []byte, allCands []*models.Mock, poolCache **outsideRuleAPoolMetaCache, baseOpts dynamicval.Options, isRead bool) bool {
+	return outsideRuleACandidateAllowedWithMode(mockDb, cand, sentReq, liveRaw, allCands, poolCache, baseOpts, isRead, false)
+}
+
+func outsideRuleACandidateAllowedWithMode(mockDb integrations.MockMemDb, cand *models.Mock, sentReq *sentRequest, liveRaw []byte, allCands []*models.Mock, poolCache **outsideRuleAPoolMetaCache, baseOpts dynamicval.Options, isRead bool, maskInlineNumbers bool) bool {
 	if len(liveRaw) == 0 {
 		return false
 	}
@@ -794,6 +968,12 @@ func outsideRuleACandidateAllowed(mockDb integrations.MockMemDb, cand *models.Mo
 	}
 	if bytes.Equal(recRaw, liveRaw) {
 		return true
+	}
+	if len(cand.Noise) > 0 && sentReq != nil {
+		nc := util.NewNoiseChecker(cand.Noise)
+		if sentReq.isRecorded(cand.Spec.GenericRequests, nc, false) || sentReq.isRecordedMasked(cand.Spec.GenericRequests, nc) {
+			return true
+		}
 	}
 	if outsideRuleAViolatesSameThingGuard(recRaw, liveRaw, baseOpts, isRead) {
 		return false
@@ -806,7 +986,7 @@ func outsideRuleACandidateAllowed(mockDb integrations.MockMemDb, cand *models.Mo
 		return false
 	}
 	_, isSTOMPSub := parseSTOMPSubscribeFrame(liveRaw)
-	if (isRead || isSTOMPSub) && outsideRuleAViolatesReadFilterOnlyOneGuard(mockDb, cand, recRaw, liveRaw, allCands, poolCache, baseOpts) {
+	if (isRead || isSTOMPSub) && outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb, cand, recRaw, liveRaw, allCands, poolCache, baseOpts, maskInlineNumbers) {
 		return false
 	}
 	return true
@@ -2030,15 +2210,81 @@ type outsideRuleAPoolMetaEntry struct {
 	target        outsideTarget
 	hasTgt        bool
 	tmpl          string
+	tmplNumMasked string
 	slots         []outsideReadFilterSlot
 	recAt         time.Time
 	respDigest    [32]byte
 	hasRespDigest bool
 	isErrResp     bool
+	isTDSErrResp  bool
+}
+
+type outsideRuleAPoolBucketKey struct {
+	kind      string
+	verb      string
+	tmpl      string
+	slotCount int
 }
 
 type outsideRuleAPoolMetaCache struct {
-	entries []outsideRuleAPoolMetaEntry
+	entries        []outsideRuleAPoolMetaEntry
+	byKey          map[outsideRuleAPoolBucketKey][]int
+	byKeyNumMasked map[outsideRuleAPoolBucketKey][]int
+}
+
+// maskTDSComparedNumbersInSQL replaces ONLY inline numeric literals that map
+// to a compared SQL column in extractTDSSQLParamColumnMap (matching the exact
+// numeric slots emitted by extractTDSOutsideReadMeta). Unmapped numbers such
+// as IN (1001, 1002), BETWEEN 1 AND 1000, modulo expressions, or COALESCE
+// defaults stay verbatim in the template so differing literal lists are never
+// merged across workers.
+func maskTDSComparedNumbersInSQL(sql string) string {
+	if sql == "" {
+		return ""
+	}
+	toks, ok := tokenizeTDSSQL(sql)
+	if !ok || len(toks) == 0 {
+		return sql
+	}
+	_, tokCols := extractTDSSQLParamColumnMap(toks)
+	if len(tokCols) == 0 {
+		return sql
+	}
+	var b strings.Builder
+	b.Grow(len(sql))
+	last := 0
+	replaced := false
+	for i, tk := range toks {
+		if tk.kind != tdsSQLTokWord || !isPlainNumericWord(tk.text) || tokCols[i] == "" {
+			continue
+		}
+		if tk.start < last || tk.end > len(sql) || tk.start >= tk.end {
+			continue
+		}
+		b.WriteString(sql[last:tk.start])
+		b.WriteString("<n>")
+		last = tk.end
+		replaced = true
+	}
+	if !replaced {
+		return sql
+	}
+	b.WriteString(sql[last:])
+	return b.String()
+}
+
+func extractOutsideReadSQLTemplateMaskedComparedNumbers(raw []byte) string {
+	if tds, ok := extractTDSOutsideReadMeta(raw); ok && tds.sql != "" {
+		maskedSQL := maskTDSComparedNumbersInSQL(tds.sql)
+		cleaned := stripSQLCommentsPreserveQuotedIdents(maskedSQL, true)
+		stripped := stripSQLTableQualifiersForTemplate(cleaned)
+		return maskOutsideTargetName(stripped)
+	}
+	return extractOutsideReadSQLTemplate(raw)
+}
+
+func isTDSErrorResponseBytes(rb []byte) bool {
+	return len(rb) > 8 && rb[0] == 0x04 && rb[8] == 0xaa
 }
 
 func outsideResponseBytesLookLikeError(rb []byte) bool {
@@ -2074,6 +2320,42 @@ func outsideResponseLooksLikeError(resps []models.Payload) bool {
 	return outsideResponseBytesLookLikeError(rb)
 }
 
+func canonicalOutsideRuleARespBytes(m *models.Mock, rb []byte) []byte {
+	if len(rb) >= 8 && rb[0] == 0x04 {
+		validTDS := true
+		off := 0
+		for off < len(rb) {
+			if off+8 > len(rb) || rb[off] != 0x04 {
+				validTDS = false
+				break
+			}
+			pktLen := int(binary.BigEndian.Uint16(rb[off+2 : off+4]))
+			if pktLen < 8 || off+pktLen > len(rb) {
+				validTDS = false
+				break
+			}
+			off += pktLen
+		}
+		if validTDS && off == len(rb) {
+			out := make([]byte, len(rb))
+			copy(out, rb)
+			for pos := 0; pos < len(out); {
+				pktLen := int(binary.BigEndian.Uint16(out[pos+2 : pos+4]))
+				out[pos+4] = 0
+				out[pos+5] = 0
+				out[pos+6] = 0
+				out[pos+7] = 0
+				pos += pktLen
+			}
+			if m != nil && isTDSPrepareOrPrepExecMock(m) {
+				zeroTDSPreparedHandleInResponse(out)
+			}
+			return out
+		}
+	}
+	return rb
+}
+
 func getOutsideRuleAPoolMeta(allCands []*models.Mock, cachePtr **outsideRuleAPoolMetaCache) *outsideRuleAPoolMetaCache {
 	if cachePtr != nil && *cachePtr != nil {
 		return *cachePtr
@@ -2082,16 +2364,18 @@ func getOutsideRuleAPoolMeta(allCands []*models.Mock, cachePtr **outsideRuleAPoo
 		entries: make([]outsideRuleAPoolMetaEntry, 0, len(allCands)),
 	}
 	type parsedReqMeta struct {
-		ok     bool
-		target outsideTarget
-		hasTgt bool
-		tmpl   string
-		slots  []outsideReadFilterSlot
+		ok            bool
+		target        outsideTarget
+		hasTgt        bool
+		tmpl          string
+		tmplNumMasked string
+		slots         []outsideReadFilterSlot
 	}
 	type parsedRespMeta struct {
 		respDigest    [32]byte
 		hasRespDigest bool
 		isErrResp     bool
+		isTDSErrResp  bool
 	}
 	useDedup := !outsideRuleABypassFastPathForTest.Load() && len(allCands) >= 8
 	var reqMemo map[genericReqPayloadSig]parsedReqMeta
@@ -2110,11 +2394,12 @@ func getOutsideRuleAPoolMeta(allCands []*models.Mock, cachePtr **outsideRuleAPoo
 					if mRaw, ok := mockRecordedRawBounded(m); ok {
 						mT, okT := extractOutsideTarget(mRaw)
 						rMeta = parsedReqMeta{
-							ok:     true,
-							target: mT,
-							hasTgt: okT,
-							tmpl:   extractOutsideReadSQLTemplate(mRaw),
-							slots:  extractOutsideReadFilterSlots(mRaw),
+							ok:            true,
+							target:        mT,
+							hasTgt:        okT,
+							tmpl:          extractOutsideReadSQLTemplate(mRaw),
+							tmplNumMasked: extractOutsideReadSQLTemplateMaskedComparedNumbers(mRaw),
+							slots:         extractOutsideReadFilterSlots(mRaw),
 						}
 					}
 					reqMemo[rSig] = rMeta
@@ -2122,21 +2407,23 @@ func getOutsideRuleAPoolMeta(allCands []*models.Mock, cachePtr **outsideRuleAPoo
 			} else if mRaw, ok := mockRecordedRawBounded(m); ok {
 				mT, okT := extractOutsideTarget(mRaw)
 				rMeta = parsedReqMeta{
-					ok:     true,
-					target: mT,
-					hasTgt: okT,
-					tmpl:   extractOutsideReadSQLTemplate(mRaw),
-					slots:  extractOutsideReadFilterSlots(mRaw),
+					ok:            true,
+					target:        mT,
+					hasTgt:        okT,
+					tmpl:          extractOutsideReadSQLTemplate(mRaw),
+					tmplNumMasked: extractOutsideReadSQLTemplateMaskedComparedNumbers(mRaw),
+					slots:         extractOutsideReadFilterSlots(mRaw),
 				}
 			}
 		} else if mRaw, ok := mockRecordedRawBounded(m); ok {
 			mT, okT := extractOutsideTarget(mRaw)
 			rMeta = parsedReqMeta{
-				ok:     true,
-				target: mT,
-				hasTgt: okT,
-				tmpl:   extractOutsideReadSQLTemplate(mRaw),
-				slots:  extractOutsideReadFilterSlots(mRaw),
+				ok:            true,
+				target:        mT,
+				hasTgt:        okT,
+				tmpl:          extractOutsideReadSQLTemplate(mRaw),
+				tmplNumMasked: extractOutsideReadSQLTemplateMaskedComparedNumbers(mRaw),
+				slots:         extractOutsideReadFilterSlots(mRaw),
 			}
 		}
 		if !rMeta.ok {
@@ -2153,21 +2440,27 @@ func getOutsideRuleAPoolMeta(allCands []*models.Mock, cachePtr **outsideRuleAPoo
 							respM = cached
 						} else {
 							if rb, okR := recordedPayloadsBytes(m.Spec.GenericResponses, 64*1024); okR && len(rb) > 0 {
-								respM.respDigest = sha256.Sum256(rb)
+								canon := canonicalOutsideRuleARespBytes(m, rb)
+								respM.respDigest = sha256.Sum256(canon)
 								respM.hasRespDigest = true
 								respM.isErrResp = outsideResponseBytesLookLikeError(rb)
+								respM.isTDSErrResp = isTDSErrorResponseBytes(rb)
 							}
 							respMemo[respSig] = respM
 						}
 					} else if rb, okR := recordedPayloadsBytes(m.Spec.GenericResponses, 64*1024); okR && len(rb) > 0 {
-						respM.respDigest = sha256.Sum256(rb)
+						canon := canonicalOutsideRuleARespBytes(m, rb)
+						respM.respDigest = sha256.Sum256(canon)
 						respM.hasRespDigest = true
 						respM.isErrResp = outsideResponseBytesLookLikeError(rb)
+						respM.isTDSErrResp = isTDSErrorResponseBytes(rb)
 					}
 				} else if rb, okR := recordedPayloadsBytes(m.Spec.GenericResponses, 64*1024); okR && len(rb) > 0 {
-					respM.respDigest = sha256.Sum256(rb)
+					canon := canonicalOutsideRuleARespBytes(m, rb)
+					respM.respDigest = sha256.Sum256(canon)
 					respM.hasRespDigest = true
 					respM.isErrResp = outsideResponseBytesLookLikeError(rb)
+					respM.isTDSErrResp = isTDSErrorResponseBytes(rb)
 				}
 			}
 		}
@@ -2175,12 +2468,38 @@ func getOutsideRuleAPoolMeta(allCands []*models.Mock, cachePtr **outsideRuleAPoo
 			target:        rMeta.target,
 			hasTgt:        rMeta.hasTgt,
 			tmpl:          rMeta.tmpl,
+			tmplNumMasked: rMeta.tmplNumMasked,
 			slots:         rMeta.slots,
 			recAt:         recAt,
 			respDigest:    respM.respDigest,
 			hasRespDigest: respM.hasRespDigest,
 			isErrResp:     respM.isErrResp,
+			isTDSErrResp:  respM.isTDSErrResp,
 		})
+	}
+	if !outsideRuleABypassFastPathForTest.Load() && len(c.entries) >= 8 {
+		c.byKey = make(map[outsideRuleAPoolBucketKey][]int, 16)
+		c.byKeyNumMasked = make(map[outsideRuleAPoolBucketKey][]int, 16)
+		for idx := range c.entries {
+			e := &c.entries[idx]
+			if !e.hasTgt {
+				continue
+			}
+			k := outsideRuleAPoolBucketKey{
+				kind:      e.target.kind,
+				verb:      e.target.verb,
+				tmpl:      e.tmpl,
+				slotCount: len(e.slots),
+			}
+			c.byKey[k] = append(c.byKey[k], idx)
+			kn := outsideRuleAPoolBucketKey{
+				kind:      e.target.kind,
+				verb:      e.target.verb,
+				tmpl:      e.tmplNumMasked,
+				slotCount: len(e.slots),
+			}
+			c.byKeyNumMasked[kn] = append(c.byKeyNumMasked[kn], idx)
+		}
 	}
 	if cachePtr != nil {
 		*cachePtr = c
@@ -2243,7 +2562,7 @@ func outsideRuleAWriteSkipsKnownCustomerGuard(cand *models.Mock, liveRaw []byte,
 	if !okResp || len(candResp) == 0 {
 		return false
 	}
-	wantDigest := sha256.Sum256(candResp)
+	wantDigest := sha256.Sum256(canonicalOutsideRuleARespBytes(cand, candResp))
 	sameTargetCount := 0
 	for _, entry := range meta.entries {
 		if !entry.hasTgt || entry.target.kind != liveT.kind || entry.target.verb != liveT.verb {
@@ -2443,6 +2762,10 @@ func outsideTDSInListEqualKeys(recRaw, liveRaw []byte) map[string]bool {
 //     (IsKnownRecordedValue), AND the pool must hold just ONE distinct
 //     recorded value at place i across recordings of this statement template.
 func outsideRuleAViolatesReadFilterOnlyOneGuard(mockDb integrations.MockMemDb, cand *models.Mock, recRaw, liveRaw []byte, allCands []*models.Mock, poolCache **outsideRuleAPoolMetaCache, baseOpts dynamicval.Options) bool {
+	return outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb, cand, recRaw, liveRaw, allCands, poolCache, baseOpts, false)
+}
+
+func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.MockMemDb, cand *models.Mock, recRaw, liveRaw []byte, allCands []*models.Mock, poolCache **outsideRuleAPoolMetaCache, baseOpts dynamicval.Options, maskInlineNumbers bool) bool {
 	if isGenericOutsideHandshakeOrLogin(liveRaw) {
 		return false
 	}
@@ -2537,48 +2860,116 @@ func outsideRuleAViolatesReadFilterOnlyOneGuard(mockDb integrations.MockMemDb, c
 			}
 		}
 	}
+	// Check whether every differing slot is a plain numeric TDS counter (e.g.
+	// BIGINT/INT counter in WHERE ... AND cnt <> @p1). When multiple values
+	// were recorded for such a counter, allow the read ONLY if every matching
+	// pool recording returns one and the same non-error canonical answer; any
+	// distinct answers (e.g. entity/customer ID lookups) stay refused.
+	allPlainTDSNum := true
+	for _, di := range diffIdxs {
+		if !strings.HasPrefix(liveSlots[di].key, "tds_") ||
+			!isPlainNumericWord(recSlots[di].val) ||
+			!isPlainNumericWord(liveSlots[di].val) {
+			allPlainTDSNum = false
+			break
+		}
+	}
+	sameAnswerOK := false
+	var distinctResps map[[32]byte]struct{}
+	if allPlainTDSNum && cand != nil && len(cand.Spec.GenericResponses) > 0 {
+		if rb, okR := recordedPayloadsBytes(cand.Spec.GenericResponses, 64*1024); okR && len(rb) > 0 && !outsideResponseBytesLookLikeError(rb) && !isTDSErrorResponseBytes(rb) {
+			canon := canonicalOutsideRuleARespBytes(cand, rb)
+			distinctResps = map[[32]byte]struct{}{sha256.Sum256(canon): {}}
+			sameAnswerOK = true
+		}
+	}
 	// Check per-place distinct recorded values at each differing place di
 	// across pre-parsed pool recordings for this statement/table/key template.
-	liveTmpl := extractOutsideReadSQLTemplate(liveRaw)
+	liveKeyTmpl := extractOutsideReadSQLTemplate(liveRaw)
+	if maskInlineNumbers {
+		liveKeyTmpl = extractOutsideReadSQLTemplateMaskedComparedNumbers(liveRaw)
+	}
 	perPlace := make([]map[string]struct{}, len(diffIdxs))
 	for k, di := range diffIdxs {
 		perPlace[k] = map[string]struct{}{recSlots[di].val: {}}
 	}
 	meta := getOutsideRuleAPoolMeta(allCands, poolCache)
-	for _, entry := range meta.entries {
+	checkEntry := func(entry *outsideRuleAPoolMetaEntry) bool {
 		if !entry.hasTgt || entry.target.kind != liveT.kind || entry.target.verb != liveT.verb {
-			continue
+			return false
 		}
 		mOpts := baseOpts
 		mOpts.RecordedAt = entry.recAt
 		if !outsideTargetsMatch(entry.target.targets, liveT.targets, liveT.kind, mOpts) {
-			continue
+			return false
 		}
-		if liveTmpl != "" && entry.tmpl != liveTmpl {
-			continue
-		}
-		if len(entry.slots) != len(liveSlots) {
-			continue
-		}
-		keysMatch := true
-		for i := range liveSlots {
-			if entry.slots[i].key != liveSlots[i].key {
-				keysMatch = false
-				break
+		if liveKeyTmpl != "" {
+			entryTmpl := entry.tmpl
+			if maskInlineNumbers {
+				entryTmpl = entry.tmplNumMasked
+			}
+			if entryTmpl != liveKeyTmpl {
+				return false
 			}
 		}
-		if !keysMatch {
-			continue
+		if len(entry.slots) != len(liveSlots) {
+			return false
+		}
+		for i := range liveSlots {
+			if entry.slots[i].key != liveSlots[i].key {
+				return false
+			}
+		}
+		if sameAnswerOK {
+			if !entry.hasRespDigest || entry.isErrResp || entry.isTDSErrResp {
+				sameAnswerOK = false
+			} else {
+				distinctResps[entry.respDigest] = struct{}{}
+				if len(distinctResps) > 1 {
+					sameAnswerOK = false
+				}
+			}
 		}
 		for k, di := range diffIdxs {
 			perPlace[k][entry.slots[di].val] = struct{}{}
-			if len(perPlace[k]) > 1 {
+			if len(perPlace[k]) > 1 && !sameAnswerOK {
+				return true
+			}
+		}
+		return false
+	}
+	var bucketMap map[outsideRuleAPoolBucketKey][]int
+	if !outsideRuleABypassFastPathForTest.Load() {
+		if maskInlineNumbers {
+			bucketMap = meta.byKeyNumMasked
+		} else {
+			bucketMap = meta.byKey
+		}
+	}
+	if bucketMap != nil && liveKeyTmpl != "" {
+		bKey := outsideRuleAPoolBucketKey{
+			kind:      liveT.kind,
+			verb:      liveT.verb,
+			tmpl:      liveKeyTmpl,
+			slotCount: len(liveSlots),
+		}
+		for _, idx := range bucketMap[bKey] {
+			if checkEntry(&meta.entries[idx]) {
+				return true
+			}
+		}
+	} else {
+		for idx := range meta.entries {
+			if checkEntry(&meta.entries[idx]) {
 				return true
 			}
 		}
 	}
 	for k := range diffIdxs {
 		if len(perPlace[k]) > 1 {
+			if sameAnswerOK && len(distinctResps) == 1 {
+				return false
+			}
 			return true
 		}
 	}

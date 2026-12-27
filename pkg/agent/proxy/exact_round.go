@@ -1255,7 +1255,7 @@ func (s *roundScope) DeleteFilteredMock(mock models.Mock) bool {
 }
 
 func (s *roundScope) deleteFilteredMockTracked(mock models.Mock, outside, suiteScoped bool, mode unscopedRelaxMode) bool {
-	return s.deleteFilteredMockWithTrack(mock, &s.g, outside && (suiteScoped || s.exact.scopedSuite.Load()), mode)
+	return s.deleteFilteredMockWithTrack(mock, &s.g, outside && s.isOutsideTestUnscoped(suiteScoped), mode)
 }
 
 func (s *roundScope) DeleteUnFilteredMock(mock models.Mock) bool {
@@ -1263,7 +1263,7 @@ func (s *roundScope) DeleteUnFilteredMock(mock models.Mock) bool {
 }
 
 func (s *roundScope) deleteUnFilteredMockTracked(mock models.Mock, outside, suiteScoped bool, mode unscopedRelaxMode) bool {
-	return s.deleteUnFilteredMockWithTrack(mock, &s.g, outside && (suiteScoped || s.exact.scopedSuite.Load()), mode)
+	return s.deleteUnFilteredMockWithTrack(mock, &s.g, outside && s.isOutsideTestUnscoped(suiteScoped), mode)
 }
 
 func (s *roundScope) DeleteStartupMock(mock models.Mock) bool {
@@ -1271,7 +1271,7 @@ func (s *roundScope) DeleteStartupMock(mock models.Mock) bool {
 }
 
 func (s *roundScope) deleteStartupMockTracked(mock models.Mock, outside, suiteScoped bool, mode unscopedRelaxMode) bool {
-	return s.deleteStartupMockWithTrack(mock, &s.g, true, outside && (suiteScoped || s.exact.scopedSuite.Load()), mode)
+	return s.deleteStartupMockWithTrack(mock, &s.g, true, outside && s.isOutsideTestUnscoped(suiteScoped), mode)
 }
 
 func (s *roundScope) UpdateUnFilteredMock(old, new *models.Mock) bool {
@@ -1279,7 +1279,7 @@ func (s *roundScope) UpdateUnFilteredMock(old, new *models.Mock) bool {
 }
 
 func (s *roundScope) updateUnFilteredMockTracked(old, new *models.Mock, outside, suiteScoped bool, mode unscopedRelaxMode) bool {
-	return s.updateUnFilteredMockWithTrack(old, new, &s.g, outside && (suiteScoped || s.exact.scopedSuite.Load()), mode)
+	return s.updateUnFilteredMockWithTrack(old, new, &s.g, outside && s.isOutsideTestUnscoped(suiteScoped), mode)
 }
 
 func (s *roundScope) MarkMockAsUsed(mock models.Mock) bool {
@@ -1287,7 +1287,7 @@ func (s *roundScope) MarkMockAsUsed(mock models.Mock) bool {
 }
 
 func (s *roundScope) markMockAsUsedTracked(mock models.Mock, outside, suiteScoped bool, mode unscopedRelaxMode) bool {
-	return s.markMockAsUsedWithTrack(mock, &s.g, outside && (suiteScoped || s.exact.scopedSuite.Load()), mode)
+	return s.markMockAsUsedWithTrack(mock, &s.g, outside && s.isOutsideTestUnscoped(suiteScoped), mode)
 }
 
 // RecordUncertainAnswer implements integrations.UncertainAnswerRecorder on
@@ -1650,17 +1650,14 @@ func (h *heldScope) noteStartRead() {
 }
 
 func (h *heldScope) StagingGeneration() uint64 {
-	h.noteStartRead()
 	return h.generation(h.MockManager.StagingGeneration())
 }
 
 func (h *heldScope) StagingGenerationByKind(kind models.Kind) uint64 {
-	h.noteStartRead()
 	return h.generation(h.MockManager.StagingGenerationByKind(kind))
 }
 
 func (h *heldScope) Revision() uint64 {
-	h.noteStartRead()
 	return h.generation(h.MockManager.Revision())
 }
 
@@ -2269,7 +2266,6 @@ var _ integrations.IsOutsideTestReader = (*heldScope)(nil)
 // staging has moved, and an integrations.ElsewhereGeneration-range value once
 // the held view has been replaced (via h.generation).
 func (h *heldScope) OutsidePoolRevision(kind models.Kind) uint64 {
-	h.noteStartRead()
 	if h.g.at.Epoch == 0 {
 		return h.MockManager.OutsidePoolRevision(kind)
 	}
@@ -2299,6 +2295,7 @@ var _ integrations.StagedStartupReader = (*heldScope)(nil)
 // walk stops once the staging moved, or the call's view was replaced
 // (viewGone).
 func (h *heldScope) RangeSessionMocksWithKey(ix *integrations.MockIndex, key string, fn func(*models.Mock) bool) error {
+	h.noteStartRead()
 	if h.moved() {
 		return nil
 	}
@@ -2312,10 +2309,12 @@ func (h *heldScope) GetConnectionMocks(connID string) ([]*models.Mock, error) {
 }
 
 func (h *heldScope) GetFilteredMocksByKind(kind models.Kind) ([]*models.Mock, error) {
+	h.noteStartRead()
 	return h.held(h.getFilteredMocksByKindIn(h.readView(), kind))
 }
 
 func (h *heldScope) GetUnFilteredMocksByKind(kind models.Kind) ([]*models.Mock, error) {
+	h.noteStartRead()
 	return h.held(h.getUnFilteredMocksByKindIn(h.readView(), kind))
 }
 
