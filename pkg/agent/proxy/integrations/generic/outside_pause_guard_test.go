@@ -1008,65 +1008,61 @@ func TestGeneric_SharedOutsidePauseGuard_AllFourRowsTDSAndConcurrent(t *testing.
 
 		t.Run("used_better_fit_never_hides_unused_recordings_of_same_shape_q16", func(t *testing.T) {
 			t.Run("data_bearing_used_fewer_diffs_does_not_hide_unused_in_pause", func(t *testing.T) {
-				stmt := "INSERT INTO [dbo].[OutboxItems] ([CreatedAt], [JobKey]) VALUES (@P1, @P2)"
-				mkOutbox := func(ts time.Time, jobKey int32) []byte {
-					return mkSpPrepExec(stmt, ts, jobKey)
+				mkOutbox := func(ts time.Time, reqID string) []byte {
+					return []byte(fmt.Sprintf("PUBLISH outbox/items {\"createdAt\":\"%s\",\"requestId\":\"%s\",\"worker\":\"alpha\"}\n", ts.UTC().Format(time.RFC3339), reqID))
 				}
-				// Pause 1 has 2 data-bearing recordings (distinct returned IDs 101, 102);
-				// Pause 2 has 1 recording (ID 201) that Pause 1 must never steal.
-				p1a := mkFinalReviewBinMock("q16-p1-1", mkOutbox(baseTS.Add(15*time.Second), 1), mkSpPrepExecHandleResp(1, 101, true), baseTS.Add(15*time.Second), models.LifetimeSession)
-				p1b := mkFinalReviewBinMock("q16-p1-2", mkOutbox(baseTS.Add(16*time.Second), 2), mkSpPrepExecHandleResp(2, 102, true), baseTS.Add(16*time.Second), models.LifetimeSession)
-				p2a := mkFinalReviewBinMock("q16-p2-1", mkOutbox(baseTS.Add(35*time.Second), 3), mkSpPrepExecHandleResp(3, 201, true), baseTS.Add(35*time.Second), models.LifetimeSession)
-				t1Own := mkFinalReviewBinMock("q16-t1-own", []byte("TEST1-OWN-Q16-PAYLOAD"), []byte("T1-OK"), baseTS.Add(5*time.Second), models.LifetimePerTest)
+				// Pause 1 has 2 fitting data-bearing recordings (IDs 101, 102):
+				// p1a shares requestId with live (1 diff: createdAt); p1b differs in
+				// both createdAt and requestId (2 diffs). Pause 2 has 1 recording (201).
+				reqID1 := "11111111-1111-4111-8111-111111111101"
+				reqID2 := "22222222-2222-4222-8222-222222222202"
+				reqID3 := "33333333-3333-4333-8333-333333333303"
+				p1a := mkFinalReviewBinMock("q16-p1-1", mkOutbox(baseTS.Add(15*time.Second), reqID1), []byte(`{"id":101}`), baseTS.Add(15*time.Second), models.LifetimeSession)
+				p1b := mkFinalReviewBinMock("q16-p1-2", mkOutbox(baseTS.Add(16*time.Second), reqID2), []byte(`{"id":102}`), baseTS.Add(16*time.Second), models.LifetimeSession)
+				p2a := mkFinalReviewBinMock("q16-p2-1", mkOutbox(baseTS.Add(35*time.Second), reqID3), []byte(`{"id":201}`), baseTS.Add(35*time.Second), models.LifetimeSession)
+				t1Own := mkFinalReviewBinMock("q16-t1-own", []byte("SELECT id FROM accounts WHERE code = 't1'\n"), []byte("T1-OK"), baseTS.Add(5*time.Second), models.LifetimePerTest)
 
 				pool := []*models.Mock{p1a, p1b, p2a}
 				names := []string{p1a.Name, p1b.Name, p2a.Name}
-				all := append([]*models.Mock{t1Own}, pool...)
 
 				mm := proxy.NewMockManager(nil, nil, logger)
 				t.Cleanup(mm.Close)
 				mm.SetExactMatching(true)
 				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
-				mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
-					for _, m := range all {
-						cp := m.DeepCopy()
-						if !visit(cp.Name, func() (*models.Mock, error) { return cp, nil }) {
-							break
-						}
-					}
-					return nil
-				})
 				seedGenericPauseSchedule(mm, baseTS, []time.Duration{5 * time.Second, 25 * time.Second}, 5*time.Second)
 				mm.SetMocksWithWindow([]*models.Mock{t1Own}, pool, models.BaseTime, baseTS.Add(time.Hour))
 				mm.ServeExactPool(models.PoolKeyNone, names)
 				mm.ServeExactTest("test-1", []*models.Mock{t1Own})
 				mm.ServeExactPool("after-test-1", names)
 
-				// Call 1: JobKey=1 matches p1a (1 diff on CreatedAt) -> serves ID 101; p1a is now USED.
-				ok1, resp1, err1 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkOutbox(liveNow, 1)}, mm)
-				if err1 != nil || !ok1 || len(resp1) == 0 || resp1[0].Message[0].Data != base64.StdEncoding.EncodeToString(mkSpPrepExecHandleResp(1, 101, true)) {
-					t.Fatalf("call 1 must serve p1a (101): ok=%v err=%v", ok1, err1)
+				// Call 1: reqID1 matches p1a (1 diff on createdAt) -> serves 101; p1a is now USED.
+				ok1, resp1, err1 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkOutbox(liveNow, reqID1)}, mm)
+				if err1 != nil || !ok1 || decodeGenericRespData(t, resp1) != `{"id":101}` {
+					t.Fatalf("call 1 must serve p1a (101): ok=%v resp=%q err=%v", ok1, decodeGenericRespData(t, resp1), err1)
 				}
-				// Call 2: JobKey=1 again -> USED p1a fits better (1 diff) than UNUSED p1b (JobKey=2);
+				// Call 2: reqID1 again -> USED p1a fits better (1 diff) than UNUSED p1b (2 diffs);
 				// USED p1a must NOT hide UNUSED p1b of the same shape in Pause 1!
-				ok2, resp2, err2 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkOutbox(liveNow.Add(time.Second), 1)}, mm)
-				if err2 != nil || !ok2 || len(resp2) == 0 || resp2[0].Message[0].Data != base64.StdEncoding.EncodeToString(mkSpPrepExecHandleResp(2, 102, true)) {
-					t.Fatalf("call 2 must serve unused p1b (102), not be hidden by used p1a: ok=%v err=%v", ok2, err2)
+				ok2, resp2, err2 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkOutbox(liveNow.Add(time.Second), reqID1)}, mm)
+				if err2 != nil || !ok2 || decodeGenericRespData(t, resp2) != `{"id":102}` {
+					t.Fatalf("call 2 must serve unused p1b (102), not be hidden by used p1a: ok=%v resp=%q err=%v", ok2, decodeGenericRespData(t, resp2), err2)
 				}
 				// Call 3: Pause 1 is now exhausted (data-bearing) -> must refuse, never steal Pause 2 (201).
-				if ok3, resp3, err3 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkOutbox(liveNow.Add(2*time.Second), 1)}, mm); err3 == nil && ok3 {
-					t.Fatalf("call 3 in exhausted Pause 1 must be refused, got resp=%+v", resp3)
+				if ok3, resp3, err3 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkOutbox(liveNow.Add(2*time.Second), reqID1)}, mm); err3 == nil && ok3 {
+					t.Fatalf("call 3 in exhausted Pause 1 must be refused, got resp=%q", decodeGenericRespData(t, resp3))
 				}
 			})
 
-			t.Run("status_only_used_exact_does_not_hide_unused_plain_number_120_121_122", func(t *testing.T) {
-				stmt := "INSERT INTO [dbo].[WorkerProgress] ([Worker], [Seq]) VALUES (N'alpha', @P2)"
-				mkProg := func(seq int32) []byte {
-					return mkSpPrepExec(stmt, baseTS, seq)
+			t.Run("status_only_used_exact_does_not_hide_unused_fitting_siblings", func(t *testing.T) {
+				stmt := "INSERT INTO [dbo].[WorkerProgress] ([Worker], [UpdatedAt], [Seq]) VALUES (N'alpha', @P1, @P2)"
+				mkProg := func(ts time.Time) []byte {
+					return mkSpPrepExec(stmt, ts, 120)
 				}
-				b1 := mkFinalReviewBinMock("q16-prog-120", mkProg(120), mkSpPrepExecHandleResp(1, 0, false), baseTS.Add(1*time.Second), models.LifetimeSession)
-				b2 := mkFinalReviewBinMock("q16-prog-121", mkProg(121), mkSpPrepExecHandleResp(2, 0, false), baseTS.Add(2*time.Second), models.LifetimeSession)
-				b3 := mkFinalReviewBinMock("q16-prog-122", mkProg(122), mkSpPrepExecHandleResp(3, 0, false), baseTS.Add(3*time.Second), models.LifetimeSession)
+				t1 := baseTS.Add(1 * time.Second)
+				t2 := baseTS.Add(2 * time.Second)
+				t3 := baseTS.Add(3 * time.Second)
+				b1 := mkFinalReviewBinMock("q16-prog-1", mkProg(t1), mkSpPrepExecHandleResp(1, 0, false), t1, models.LifetimeSession)
+				b2 := mkFinalReviewBinMock("q16-prog-2", mkProg(t2), mkSpPrepExecHandleResp(2, 0, false), t2, models.LifetimeSession)
+				b3 := mkFinalReviewBinMock("q16-prog-3", mkProg(t3), mkSpPrepExecHandleResp(3, 0, false), t3, models.LifetimeSession)
 				pool := []*models.Mock{b1, b2, b3}
 				names := []string{b1.Name, b2.Name, b3.Name}
 
@@ -1074,26 +1070,353 @@ func TestGeneric_SharedOutsidePauseGuard_AllFourRowsTDSAndConcurrent(t *testing.
 				t.Cleanup(mm.Close)
 				mm.SetExactMatching(true)
 				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
-				mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
-					for _, m := range pool {
-						cp := m.DeepCopy()
-						if !visit(cp.Name, func() (*models.Mock, error) { return cp, nil }) {
-							break
-						}
-					}
-					return nil
-				})
 				seedGenericPauseSchedule(mm, baseTS, []time.Duration{20 * time.Second}, 5*time.Second)
 				mm.SetMocksWithWindow(nil, pool, models.BaseTime, baseTS.Add(time.Hour))
 				mm.ServeExactPool(models.PoolKeyNone, names)
 
-				// Live sends 118, 119, 120: 118 takes b1 (handle 1), 119 takes b2 (handle 2),
-				// and 120 (exact bytes of USED b1!) must take UNUSED b3 (handle 3), never refuse or hide b3.
-				for i, seq := range []int32{118, 119, 120} {
-					ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkProg(seq)}, mm)
+				// Sending b1's exact bytes 3 times consumes b1 (handle 1), then UNUSED fitting b2 (handle 2),
+				// then UNUSED fitting b3 (handle 3) without letting USED exact b1 hide b2/b3.
+				for i := 0; i < 3; i++ {
+					ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkProg(t1)}, mm)
 					want := base64.StdEncoding.EncodeToString(mkSpPrepExecHandleResp(int32(i+1), 0, false))
 					if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != want {
-						t.Fatalf("call %d (seq=%d): want unused handle %d, got ok=%v err=%v", i+1, seq, i+1, ok, err)
+						t.Fatalf("call %d: want unused handle %d, got ok=%v err=%v", i+1, i+1, ok, err)
+					}
+				}
+			})
+		})
+
+		t.Run("equal_write_repeat_never_steals_sibling_or_refuses_b1", func(t *testing.T) {
+			mkRange := func(name string) []byte {
+				return []byte(fmt.Sprintf("UPDATE NumberRange SET NextValue = NextValue + 1 OUTPUT inserted.NextValue WHERE RangeName = '%s'\n", name))
+			}
+			for _, placement := range []string{"same_pause", "earlier_pause", "later_pause"} {
+				t.Run(placement, func(t *testing.T) {
+					orderAt := baseTS.Add(15 * time.Second) // Pause 1
+					invAt := baseTS.Add(16 * time.Second)   // Pause 1
+					switch placement {
+					case "earlier_pause":
+						invAt = baseTS.Add(2 * time.Second) // Pause 0
+					case "later_pause":
+						invAt = baseTS.Add(35 * time.Second) // Pause 2
+					}
+					mOrder := mkFinalReviewBinMock("b1-order", mkRange("order"), []byte("101"), orderAt, models.LifetimeSession)
+					mInv := mkFinalReviewBinMock("b1-invoice", mkRange("invoice"), []byte("501"), invAt, models.LifetimeSession)
+					t1Own := mkFinalReviewBinMock("b1-t1", []byte("SELECT 1 FROM accounts WHERE id = 1\n"), []byte("T1"), baseTS.Add(6*time.Second), models.LifetimePerTest)
+
+					pool := []*models.Mock{mOrder, mInv}
+					names := []string{mOrder.Name, mInv.Name}
+
+					mm := proxy.NewMockManager(nil, nil, logger)
+					t.Cleanup(mm.Close)
+					mm.SetExactMatching(true)
+					mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+					seedGenericPauseSchedule(mm, baseTS, []time.Duration{5 * time.Second, 25 * time.Second}, 5*time.Second)
+					mm.SetMocksWithWindow([]*models.Mock{t1Own}, pool, models.BaseTime, baseTS.Add(time.Hour))
+					mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+					mm.ServeExactPool("after-test-1", names)
+
+					// Call 1: order -> 101.
+					if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkRange("order")}, mm); err != nil || !ok || decodeGenericRespData(t, resp) != "101" {
+						t.Fatalf("%s call 1 order: want 101, got ok=%v resp=%q err=%v", placement, ok, decodeGenericRespData(t, resp), err)
+					}
+					// Call 2: equal order repeat -> MUST repeat 101 (never steal invoice=501 and never refuse!).
+					if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkRange("order")}, mm); err != nil || !ok || decodeGenericRespData(t, resp) != "101" {
+						t.Fatalf("%s call 2 equal order repeat: want 101, got ok=%v resp=%q err=%v", placement, ok, decodeGenericRespData(t, resp), err)
+					}
+					// Call 3: invoice -> 501 (still unused and intact).
+					if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkRange("invoice")}, mm); err != nil || !ok || decodeGenericRespData(t, resp) != "501" {
+						t.Fatalf("%s call 3 invoice: want 501, got ok=%v resp=%q err=%v", placement, ok, decodeGenericRespData(t, resp), err)
+					}
+				})
+			}
+		})
+
+		t.Run("between_tests_n_plus_1_write_then_select_new_uuid_answers_b3", func(t *testing.T) {
+			mkBatch := func(sqlText string) []byte {
+				var utf16 []byte
+				for _, r := range sqlText {
+					utf16 = append(utf16, byte(r), byte(r>>8))
+				}
+				return mkCand2TDSMultiPacket(0x01, utf16, 4096)
+			}
+			recID := "11111111-1111-4111-8111-111111111111"
+			live1 := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+			live2 := "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+			mkIns := func(id string) []byte {
+				return mkBatch(fmt.Sprintf("EXEC sp_executesql N'INSERT INTO [dbo].[Jobs] ([Id], [State]) VALUES (@0, ''queued'')', N'@0 uniqueidentifier', @0 = '%s'", id))
+			}
+			mkSel := func(id string) []byte {
+				return mkBatch(fmt.Sprintf("EXEC sp_executesql N'SELECT [Id], [State] FROM [dbo].[Jobs] WHERE [Id] = @0', N'@0 uniqueidentifier', @0 = '%s'", id))
+			}
+			for _, phase := range []string{"startup", "after_test_1"} {
+				t.Run(phase, func(t *testing.T) {
+					mIns := mkFinalReviewBinMock("b3-ins", mkIns(recID), []byte("INS-OK"), baseTS.Add(1*time.Second), models.LifetimeSession)
+					mSel := mkFinalReviewBinMock("b3-sel", mkSel(recID), []byte("JOB-ROW"), baseTS.Add(2*time.Second), models.LifetimeSession)
+					t1Own := mkFinalReviewBinMock("b3-t1", []byte("SELECT id FROM accounts WHERE code = 'b3'\n"), []byte("T1"), baseTS.Add(10*time.Second), models.LifetimePerTest)
+
+					pool := []*models.Mock{mIns, mSel}
+					names := []string{mIns.Name, mSel.Name}
+
+					mm := proxy.NewMockManager(nil, nil, logger)
+					t.Cleanup(mm.Close)
+					mm.SetExactMatching(true)
+					seedGenericPauseSchedule(mm, baseTS, []time.Duration{8 * time.Second}, 5*time.Second)
+					mm.SetMocksWithWindow([]*models.Mock{t1Own}, pool, models.BaseTime, baseTS.Add(time.Hour))
+					if phase == "startup" {
+						mm.ServeExactPool(models.PoolKeyNone, names)
+					} else {
+						mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+						mm.ServeExactPool("after-test-1", names)
+					}
+					// Cycle 1: INSERT L1 binds R1->L1, SELECT L1 answers.
+					if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkIns(live1)}, mm); err != nil || !ok {
+						t.Fatalf("%s cycle 1 INSERT L1 failed: ok=%v err=%v", phase, ok, err)
+					}
+					if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkSel(live1)}, mm); err != nil || !ok || decodeGenericRespData(t, resp) != "JOB-ROW" {
+						t.Fatalf("%s cycle 1 SELECT L1 failed: ok=%v resp=%q err=%v", phase, ok, decodeGenericRespData(t, resp), err)
+					}
+					// Cycle 2 (N+1): INSERT L2 repeats R1 (unbound), SELECT L2 MUST STILL ANSWER (not refused by R1->L1 forward binding!).
+					if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkIns(live2)}, mm); err != nil || !ok {
+						t.Fatalf("%s cycle 2 INSERT L2 failed: ok=%v err=%v", phase, ok, err)
+					}
+					if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkSel(live2)}, mm); err != nil || !ok || decodeGenericRespData(t, resp) != "JOB-ROW" {
+						t.Fatalf("%s cycle 2 SELECT L2 (N+1) MUST answer, got ok=%v resp=%q err=%v", phase, ok, decodeGenericRespData(t, resp), err)
+					}
+				})
+			}
+		})
+
+		t.Run("open_test_not_held_background_writes_obey_pause_guard_b2", func(t *testing.T) {
+			mkBeat := func(worker string, ts time.Time) []byte {
+				return []byte(fmt.Sprintf("PUBLISH more/beat {\"worker\":\"%s\",\"ts\":\"%s\"}\n", worker, ts.UTC().Format(time.RFC3339)))
+			}
+			// Pause 0 (before test-1) has 2 data-bearing beat recordings (IDs 1, 2);
+			// Pause 1 (after test-1) has 2 data-bearing beat recordings (IDs 3, 4).
+			p0a := mkFinalReviewBinMock("b2-p0-1", mkBeat("mailer", baseTS.Add(1*time.Second)), []byte(`{"n":1}`), baseTS.Add(1*time.Second), models.LifetimeSession)
+			p0b := mkFinalReviewBinMock("b2-p0-2", mkBeat("mailer", baseTS.Add(2*time.Second)), []byte(`{"n":2}`), baseTS.Add(2*time.Second), models.LifetimeSession)
+			p1a := mkFinalReviewBinMock("b2-p1-1", mkBeat("mailer", baseTS.Add(15*time.Second)), []byte(`{"n":3}`), baseTS.Add(15*time.Second), models.LifetimeSession)
+			p1b := mkFinalReviewBinMock("b2-p1-2", mkBeat("mailer", baseTS.Add(16*time.Second)), []byte(`{"n":4}`), baseTS.Add(16*time.Second), models.LifetimeSession)
+			t1Own := mkFinalReviewBinMock("b2-t1-own", []byte("SELECT id FROM accounts WHERE code = 'open-b2'\n"), []byte("T1"), baseTS.Add(7*time.Second), models.LifetimePerTest)
+
+			pool := []*models.Mock{p0a, p0b, p1a, p1b}
+			names := []string{p0a.Name, p0b.Name, p1a.Name, p1b.Name}
+
+			mm := proxy.NewMockManager(nil, nil, logger)
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+			seedGenericPauseSchedule(mm, baseTS, []time.Duration{5 * time.Second, 25 * time.Second}, 5*time.Second)
+			mm.SetMocksWithWindow([]*models.Mock{t1Own}, pool, models.BaseTime, baseTS.Add(time.Hour))
+			mm.ServeExactWorker(names)
+			// NOT-held mode: test-1 opens BEFORE Pause 0's background writes arrive!
+			mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+
+			// Calls 1 & 2 serve Pause 0's own recordings 1 & 2 in order.
+			for i, want := range []string{`{"n":1}`, `{"n":2}`} {
+				ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkBeat("mailer", liveNow.Add(time.Duration(i)*time.Second))}, mm)
+				if err != nil || !ok || decodeGenericRespData(t, resp) != want {
+					t.Fatalf("NOT-held open-test beat #%d: want %s, got ok=%v resp=%q err=%v", i+1, want, ok, decodeGenericRespData(t, resp), err)
+				}
+			}
+			// Call 3 (extra) MUST refuse (never repeat 1/2 and never steal Pause 1's 3/4!).
+			if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkBeat("mailer", liveNow.Add(3*time.Second))}, mm); err == nil && ok {
+				t.Fatalf("NOT-held open-test extra beat #3 MUST refuse, got %q", decodeGenericRespData(t, resp))
+			}
+		})
+
+		t.Run("outside_pause_shape_key_and_exact_used_differential_q17", func(t *testing.T) {
+			mkCmd := func(topic, worker, id string) []byte {
+				return []byte(fmt.Sprintf("PUBLISH %s {\"worker\":\"%s\",\"id\":\"%s\"}\n", topic, worker, id))
+			}
+			// Two distinct shapes (topicA, topicB), 2 recordings each in Pause 0,
+			// compared against an oracle run with only the target topic's recordings.
+			runSeq := func(includeNoiseShape bool) (results []string) {
+				a1 := mkFinalReviewBinMock("q17-a1", mkCmd("topicA", "w1", "11111111-1111-4111-8111-111111111101"), []byte("A1"), baseTS.Add(1*time.Second), models.LifetimeSession)
+				a2 := mkFinalReviewBinMock("q17-a2", mkCmd("topicA", "w1", "11111111-1111-4111-8111-111111111102"), []byte("A2"), baseTS.Add(2*time.Second), models.LifetimeSession)
+				pool := []*models.Mock{a1, a2}
+				if includeNoiseShape {
+					b1 := mkFinalReviewBinMock("q17-b1", mkCmd("topicB", "w1", "22222222-2222-4222-8222-222222222201"), []byte("B1"), baseTS.Add(3*time.Second), models.LifetimeSession)
+					b2 := mkFinalReviewBinMock("q17-b2", mkCmd("topicB", "w2", "22222222-2222-4222-8222-222222222202"), []byte("B2"), baseTS.Add(4*time.Second), models.LifetimeSession)
+					pool = append(pool, b1, b2)
+				}
+				names := make([]string, len(pool))
+				for i, m := range pool {
+					names[i] = m.Name
+				}
+				mm := proxy.NewMockManager(nil, nil, logger)
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+				seedGenericPauseSchedule(mm, baseTS, []time.Duration{20 * time.Second}, 5*time.Second)
+				mm.SetMocksWithWindow(nil, pool, models.BaseTime, baseTS.Add(time.Hour))
+				mm.ServeExactPool(models.PoolKeyNone, names)
+
+				calls := [][]byte{
+					mkCmd("topicA", "w1", "11111111-1111-4111-8111-111111111101"), // exact a1
+					mkCmd("topicA", "w1", "11111111-1111-4111-8111-111111111101"), // used exact a1 -> unused fitting a2
+					mkCmd("topicA", "w1", "99999999-9999-4999-8999-999999999903"), // exhausted -> refuse
+					mkCmd("topicA", "w1", "11111111-1111-4111-8111-111111111101"), // equal repeat after exhausted -> A1
+					mkCmd("topicA", "w2", "99999999-9999-4999-8999-999999999904"), // non-fitting worker -> refuse
+				}
+				for _, c := range calls {
+					ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{c}, mm)
+					if err != nil || !ok {
+						results = append(results, "REFUSE")
+					} else {
+						results = append(results, decodeGenericRespData(t, resp))
+					}
+				}
+				return results
+			}
+			gotWithNoise := runSeq(true)
+			gotOracle := runSeq(false)
+			want := []string{"A1", "A2", "REFUSE", "A1", "REFUSE"}
+			for i := range want {
+				if gotWithNoise[i] != want[i] || gotOracle[i] != want[i] {
+					t.Fatalf("Q17 differential step %d: want=%s gotWithNoise=%v gotOracle=%v", i+1, want[i], gotWithNoise, gotOracle)
+				}
+			}
+		})
+
+		t.Run("q19_non_fitting_shape_sibling_never_served_silently", func(t *testing.T) {
+			mkOrder := func(worker, status, id, ts string) []byte {
+				return []byte(fmt.Sprintf("PUBLISH orders/create {\"worker\":\"%s\",\"status\":\"%s\",\"id\":\"%s\",\"ts\":\"%s\"}\n", worker, status, id, ts))
+			}
+
+			t.Run("between_tests_pause1_nonfit_workerB_not_served_when_pause2_workerA_fits", func(t *testing.T) {
+				// Pause 1 has an UNUSED recording for worker-B (does NOT fit worker-A).
+				// Pause 2 has an UNUSED recording for worker-A (fits dynamically).
+				// Live in Pause 1 sends worker-A: MUST refuse (never serve worker-B from
+				// Pause 1 and never steal worker-A from Pause 2).
+				p1WrongWorker := mkFinalReviewBinMock("q19-p1-workerB",
+					mkOrder("worker-B", "PAID", "11111111-1111-4111-8111-111111111101", "2026-12-27T10:00:15Z"),
+					[]byte(`{"orderId":101,"worker":"worker-B"}`), baseTS.Add(15*time.Second), models.LifetimeSession)
+				p2RightWorker := mkFinalReviewBinMock("q19-p2-workerA",
+					mkOrder("worker-A", "PAID", "11111111-1111-4111-8111-111111111102", "2026-12-27T10:00:35Z"),
+					[]byte(`{"orderId":201,"worker":"worker-A"}`), baseTS.Add(35*time.Second), models.LifetimeSession)
+				t1Own := mkFinalReviewBinMock("q19-t1-own-a", []byte("TEST1-OWN-Q19-A"), []byte("T1-OK"), baseTS.Add(5*time.Second), models.LifetimePerTest)
+
+				pool := []*models.Mock{p1WrongWorker, p2RightWorker}
+				names := []string{p1WrongWorker.Name, p2RightWorker.Name}
+
+				mm := proxy.NewMockManager(nil, nil, logger)
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+				seedGenericPauseSchedule(mm, baseTS, []time.Duration{5 * time.Second, 25 * time.Second}, 5*time.Second)
+				mm.SetMocksWithWindow([]*models.Mock{t1Own}, pool, models.BaseTime, baseTS.Add(time.Hour))
+				mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+				mm.ServeExactPool("after-test-1", names)
+
+				live := mkOrder("worker-A", "PAID", "99999999-9999-4999-8999-999999999901", "2026-12-27T11:00:15Z")
+				if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{live}, mm); err == nil && ok {
+					t.Fatalf("Q19: Pause 1 worker-B recording MUST NOT be served to worker-A (and Pause 2 must not be stolen), got %q", decodeGenericRespData(t, resp))
+				}
+			})
+
+			t.Run("between_tests_pause1_earlier_nonfit_refunded_skipped_for_fitting_paid", func(t *testing.T) {
+				// Pause 1 has an earlier non-fitting REFUNDED recording and a later
+				// fitting PAID recording of the same shape. Live sends PAID: MUST serve
+				// the fitting PAID recording (102), never the earlier non-fitting REFUNDED (101).
+				p1Refund := mkFinalReviewBinMock("q19-p1-refund",
+					mkOrder("worker-A", "REFUNDED", "11111111-1111-4111-8111-111111111111", "2026-12-27T10:00:14Z"),
+					[]byte(`{"orderId":101,"status":"REFUNDED"}`), baseTS.Add(14*time.Second), models.LifetimeSession)
+				p1Paid := mkFinalReviewBinMock("q19-p1-paid",
+					mkOrder("worker-A", "PAID", "11111111-1111-4111-8111-111111111112", "2026-12-27T10:00:16Z"),
+					[]byte(`{"orderId":102,"status":"PAID"}`), baseTS.Add(16*time.Second), models.LifetimeSession)
+				t1Own := mkFinalReviewBinMock("q19-t1-own-b", []byte("TEST1-OWN-Q19-B"), []byte("T1-OK"), baseTS.Add(5*time.Second), models.LifetimePerTest)
+
+				pool := []*models.Mock{p1Refund, p1Paid}
+				names := []string{p1Refund.Name, p1Paid.Name}
+
+				mm := proxy.NewMockManager(nil, nil, logger)
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+				seedGenericPauseSchedule(mm, baseTS, []time.Duration{5 * time.Second, 25 * time.Second}, 5*time.Second)
+				mm.SetMocksWithWindow([]*models.Mock{t1Own}, pool, models.BaseTime, baseTS.Add(time.Hour))
+				mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+				mm.ServeExactPool("after-test-1", names)
+
+				live := mkOrder("worker-A", "PAID", "99999999-9999-4999-8999-999999999912", "2026-12-27T11:00:16Z")
+				ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{live}, mm)
+				if err != nil || !ok || decodeGenericRespData(t, resp) != `{"orderId":102,"status":"PAID"}` {
+					t.Fatalf("Q19: Pause 1 fitting PAID must be served, not earlier non-fitting REFUNDED: ok=%v resp=%q err=%v", ok, decodeGenericRespData(t, resp), err)
+				}
+			})
+
+			t.Run("open_test_nonfit_sibling_in_shape_never_served_silently", func(t *testing.T) {
+				// While test-1 is OPEN, a late background write arrives for status=PAID.
+				// Pause 0 holds a USED PAID recording and an UNUSED non-fitting REFUNDED
+				// recording of the same shape (with Jaccard > 0.4). With a test open, the
+				// non-fitting REFUNDED sibling MUST be reported as used and refused.
+				p0PaidUsed := mkFinalReviewBinMock("q19-open-p0-paid",
+					mkOrder("worker-A", "PAID", "11111111-1111-4111-8111-111111111121", "2026-12-27T10:00:01Z"),
+					[]byte(`{"orderId":301,"status":"PAID"}`), baseTS.Add(1*time.Second), models.LifetimeSession)
+				p0RefundUnused := mkFinalReviewBinMock("q19-open-p0-refund",
+					mkOrder("worker-A", "REFUNDED", "11111111-1111-4111-8111-111111111122", "2026-12-27T10:00:02Z"),
+					[]byte(`{"orderId":302,"status":"REFUNDED"}`), baseTS.Add(2*time.Second), models.LifetimeSession)
+				t1Own := mkFinalReviewBinMock("q19-t1-own-c", []byte("SELECT id, name FROM accounts WHERE account_code = 'acct-test-1'\n"), []byte("T1-OK"), baseTS.Add(10*time.Second), models.LifetimePerTest)
+
+				pool := []*models.Mock{p0PaidUsed, p0RefundUnused}
+				names := []string{p0PaidUsed.Name, p0RefundUnused.Name}
+
+				mm := proxy.NewMockManager(nil, nil, logger)
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+				seedGenericPauseSchedule(mm, baseTS, []time.Duration{8 * time.Second, 25 * time.Second}, 5*time.Second)
+				mm.SetMocksWithWindow([]*models.Mock{t1Own}, pool, models.BaseTime, baseTS.Add(time.Hour))
+				mm.ServeExactWorker(names)
+				mm.ServeExactPool(models.PoolKeyNone, names)
+				// Consume p0PaidUsed in Pause 0 first.
+				firstPaid := mkOrder("worker-A", "PAID", "99999999-9999-4999-8999-999999999921", "2026-12-27T11:00:01Z")
+				if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{firstPaid}, mm); err != nil || !ok || decodeGenericRespData(t, resp) != `{"orderId":301,"status":"PAID"}` {
+					t.Fatalf("setup call 1 must consume p0PaidUsed: ok=%v resp=%q err=%v", ok, decodeGenericRespData(t, resp), err)
+				}
+				// Now open test-1 and send a late background PAID write -> MUST NOT serve p0RefundUnused!
+				mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+				latePaid := mkOrder("worker-A", "PAID", "99999999-9999-4999-8999-999999999922", "2026-12-27T11:00:10Z")
+				if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{latePaid}, mm); err == nil && ok {
+					t.Fatalf("Q19: with test-1 open, non-fitting REFUNDED recording MUST NOT be served to PAID write, got %q", decodeGenericRespData(t, resp))
+				}
+			})
+
+			t.Run("open_test_ok_heartbeat_two_workers_same_address_answered", func(t *testing.T) {
+				// INBOX 13:51 #2: "ok" heartbeat, two workers, same address, test open = answered.
+				mkHB := func(worker, ts string) []byte {
+					return []byte(fmt.Sprintf("PUBLISH hb/cluster-nodes {\"worker\":\"%s\",\"ts\":\"%s\",\"state\":\"alive\"}\n", worker, ts))
+				}
+				hb1 := mkFinalReviewBinMock("hb-open-w1", mkHB("worker-alpha", "2026-12-27T10:00:01Z"), []byte("ok"), baseTS.Add(1*time.Second), models.LifetimeSession)
+				hb2 := mkFinalReviewBinMock("hb-open-w2", mkHB("worker-bravo", "2026-12-27T10:00:02Z"), []byte("ok"), baseTS.Add(2*time.Second), models.LifetimeSession)
+				t1Own := mkFinalReviewBinMock("hb-open-t1", []byte("SELECT id FROM accounts WHERE code = 'hb-open'\n"), []byte("T1"), baseTS.Add(10*time.Second), models.LifetimePerTest)
+
+				pool := []*models.Mock{hb1, hb2}
+				names := []string{hb1.Name, hb2.Name}
+
+				mm := proxy.NewMockManager(nil, nil, logger)
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+				seedGenericPauseSchedule(mm, baseTS, []time.Duration{8 * time.Second, 25 * time.Second}, 5*time.Second)
+				mm.SetMocksWithWindow([]*models.Mock{t1Own}, pool, models.BaseTime, baseTS.Add(time.Hour))
+				mm.ServeExactWorker(names)
+				mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+
+				// Worker 1 calls twice (2nd call after hb1 is used while worker-bravo's hb2 is unused),
+				// then Worker 2 calls twice: all 4 open-test "ok" heartbeats MUST be answered.
+				for i, tc := range []struct {
+					worker string
+					offset time.Duration
+				}{
+					{"worker-alpha", 0},
+					{"worker-alpha", time.Second},
+					{"worker-bravo", 2 * time.Second},
+					{"worker-bravo", 3 * time.Second},
+				} {
+					if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkHB(tc.worker, liveNow.Add(tc.offset).UTC().Format(time.RFC3339))}, mm); err != nil || !ok || decodeGenericRespData(t, resp) != "ok" {
+						t.Fatalf("open-test %s ok heartbeat #%d MUST answer: ok=%v resp=%q err=%v", tc.worker, i+1, ok, decodeGenericRespData(t, resp), err)
 					}
 				}
 			})

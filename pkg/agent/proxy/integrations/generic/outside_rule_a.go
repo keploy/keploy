@@ -2030,14 +2030,8 @@ func outsideRuleAWriteSkipsKnownCustomerGuard(cand *models.Mock, liveRaw []byte,
 	return sameTargetCount >= 2
 }
 
-// outsideRuleAViolatesReadFilterOnlyOneGuard checks read filter/parameter
-// values by position after Guard (c) confirms the same statement/table/key:
-//   - If all differing places are app-made/dynamic per dynamicval
-//     (timestamps, epochs, UUIDs, NanoIDs, durations), allowed.
-//   - Otherwise, for every differing place i that dynamicval calls different:
-//     the live value must NOT be known from another recording
-//     (IsKnownRecordedValue), AND the pool must hold just ONE distinct
-//     recorded value at place i across recordings of this statement template.
+// recordOutsideRuleAWriteUUIDBindings records recorded->live UUID bindings
+// from a served outside write so subsequent gap reads follow them.
 func recordOutsideRuleAWriteUUIDBindings(mockDb integrations.MockMemDb, matched *models.Mock, liveRaw []byte) {
 	if mockDb == nil || matched == nil || len(liveRaw) == 0 {
 		return
@@ -2074,22 +2068,17 @@ func outsideTDSUUIDSlotConflict(mockDb integrations.MockMemDb, cand *models.Mock
 	}
 	echo, echoEp, scopeKey, hasScope := getGenericDynamicEcho(mockDb)
 	if echo != nil && hasScope {
-		recLow := strings.ToLower(recVal)
+		// Refuse only when the live UUID itself is already reverse-bound to a
+		// different recorded UUID; a forward binding of recVal to an earlier
+		// live cycle must not refuse a fresh unknown live UUID after an N+1
+		// repeated write.
 		liveLow := strings.ToLower(liveVal)
-		if boundLive, ok := echo.lookup(scopeKey, hasScope, recVal); ok {
-			return !strings.EqualFold(boundLive, liveVal)
-		}
-		if recLow != recVal {
-			if boundLive, ok := echo.lookup(scopeKey, hasScope, recLow); ok {
-				return !strings.EqualFold(boundLive, liveLow)
-			}
-		}
 		if boundRec, ok := echo.lookupReverse(scopeKey, hasScope, liveVal); ok {
 			return !strings.EqualFold(boundRec, recVal)
 		}
 		if liveLow != liveVal {
 			if boundRec, ok := echo.lookupReverse(scopeKey, hasScope, liveLow); ok {
-				return !strings.EqualFold(boundRec, recLow)
+				return !strings.EqualFold(boundRec, recVal)
 			}
 		}
 	}
@@ -2213,6 +2202,14 @@ func outsideTDSInListEqualKeys(recRaw, liveRaw []byte) map[string]bool {
 	return out
 }
 
+// outsideRuleAViolatesReadFilterOnlyOneGuard checks read filter/parameter
+// values by position after Guard (c) confirms the same statement/table/key:
+//   - If all differing places are app-made/dynamic per dynamicval
+//     (timestamps, epochs, UUIDs, NanoIDs, durations), allowed.
+//   - Otherwise, for every differing place i that dynamicval calls different:
+//     the live value must NOT be known from another recording
+//     (IsKnownRecordedValue), AND the pool must hold just ONE distinct
+//     recorded value at place i across recordings of this statement template.
 func outsideRuleAViolatesReadFilterOnlyOneGuard(mockDb integrations.MockMemDb, cand *models.Mock, recRaw, liveRaw []byte, allCands []*models.Mock, poolCache **outsideRuleAPoolMetaCache, baseOpts dynamicval.Options) bool {
 	if isGenericOutsideHandshakeOrLogin(liveRaw) {
 		return false
@@ -2521,6 +2518,7 @@ func isOutsideWHOKey(name string) bool {
 		"team", "teamid",
 		"actor", "actorid",
 		"principal", "principalid",
+		"worker", "workerid", "workername",
 		"email", "emailaddress":
 		return true
 	}
@@ -2713,7 +2711,27 @@ func extractOutsideWHOFields(raw []byte) (map[string]*outsideWHOEntry, bool) {
 		addJSON(pkt.payload)
 		return out, truncated
 	}
+	if len(raw) >= 8 && raw[0] == 0x03 {
+		if _, payload, ok := reassembleTDSPacket(raw); ok {
+			if rpc, okR := parseTDSRPCRequest(payload); okR {
+				for _, p := range rpc.params {
+					if truncated {
+						break
+					}
+					if !p.isNull && len(p.val) >= 2 {
+						addJSON([]byte(p.val))
+					}
+				}
+				return out, truncated
+			}
+		}
+	}
 	addJSON(raw)
+	if len(out) == 0 && !truncated {
+		if idx := bytes.IndexByte(raw, '{'); idx > 0 && idx < len(raw) {
+			addJSON(raw[idx:])
+		}
+	}
 	return out, truncated
 }
 

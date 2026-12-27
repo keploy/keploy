@@ -905,12 +905,13 @@ func TestGenericStrict_ProtocolRulesAndRanking(t *testing.T) {
 	// 10. 1 own + 1,000 background look-alikes serves own & bg fast.
 	t.Run("Background_1000_lookalikes_timing", func(t *testing.T) {
 		const nBg = 1000
-		own := mkGenericTextMock("own-async", `{"op":"publish","id":"11111111-1111-4111-8111-111111111111","queue":"jobs"}`, "own-ok", models.LifetimePerTest, true, yesterday)
+		own := mkGenericTextMock("own-async", fmt.Sprintf(`{"op":"publish","ts":"%s","queue":"jobs"}`, yesterday.UTC().Format(time.RFC3339)), "own-ok", models.LifetimePerTest, true, yesterday)
 		bgMocks := make([]*models.Mock, 0, nBg)
 		bgNames := make([]string, 0, nBg)
 		for i := 0; i < nBg; i++ {
 			name := fmt.Sprintf("bg-la-%04d", i)
-			req := fmt.Sprintf(`{"op":"publish","id":"22222222-2222-4222-8222-%012d","queue":"jobs"}`, i+1)
+			ts := yesterday.Add(-time.Hour + time.Duration(i)*time.Second).UTC().Format(time.RFC3339)
+			req := fmt.Sprintf(`{"op":"publish","ts":"%s","queue":"jobs"}`, ts)
 			m := mkGenericTextMock(name, req, fmt.Sprintf("bg-ok-%d", i), models.LifetimePerTest, false, yesterday.Add(-time.Hour+time.Duration(i)*time.Millisecond))
 			bgMocks = append(bgMocks, m)
 			bgNames = append(bgNames, name)
@@ -923,11 +924,11 @@ func TestGenericStrict_ProtocolRulesAndRanking(t *testing.T) {
 		mm.ServeExactTest("T-bg-1k", []*models.Mock{own})
 
 		start := time.Now()
-		ok, r1, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(`{"op":"publish","id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1","queue":"jobs"}`)}, mm)
+		ok, r1, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(fmt.Sprintf(`{"op":"publish","ts":"%s","queue":"jobs"}`, now.Add(time.Second).UTC().Format(time.RFC3339)))}, mm)
 		if err != nil || !ok || string(decodeMockRespBytes(t, r1)) != "own-ok" {
 			t.Fatalf("1k bg call 1 want own-ok: ok=%v got=%q err=%v", ok, string(decodeMockRespBytes(t, r1)), err)
 		}
-		ok, r2, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(`{"op":"publish","id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2","queue":"jobs"}`)}, mm)
+		ok, r2, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(fmt.Sprintf(`{"op":"publish","ts":"%s","queue":"jobs"}`, now.Add(2*time.Second).UTC().Format(time.RFC3339)))}, mm)
 		if err != nil || !ok || string(decodeMockRespBytes(t, r2)) != "bg-ok-0" {
 			t.Fatalf("1k bg call 2 want bg-ok-0: ok=%v got=%q err=%v", ok, string(decodeMockRespBytes(t, r2)), err)
 		}
