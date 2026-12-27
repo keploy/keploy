@@ -1313,45 +1313,370 @@ func TestStartHerdMiss_DoNotShareResult_NeverCachesAndReleasesWaiters(t *testing
 	}
 }
 
-// TestStartHerdMiss_WaiterTimeoutCap300ms_RunsOwnProbe verifies the 300 ms
-// waiter cap: a slow/stalled leader never blocks a waiter past the cap, and
-// the waiter runs its own probe directly once the cap elapses.
-func TestStartHerdMiss_WaiterTimeoutCap300ms_RunsOwnProbe(t *testing.T) {
-	if defaultStartHerdWaitCap != 300*time.Millisecond {
-		t.Fatalf("defaultStartHerdWaitCap = %v, want 300ms", defaultStartHerdWaitCap)
+// TestStartHerdMiss_LeaderTakeoverOnTimeout_TotalDeadline_AndHangingFlight
+// verifies the takeover cap, total caller deadline, hanging-flight eviction,
+// miss-map re-check + direct-probe commit, and pre-wait round check.
+func TestStartHerdMiss_LeaderTakeoverOnTimeout_TotalDeadline_AndHangingFlight(t *testing.T) {
+	if defaultStartHerdWaitCap != 1*time.Second {
+		t.Fatalf("defaultStartHerdWaitCap = %v, want 1s", defaultStartHerdWaitCap)
 	}
-	db := newStubStartHerdDB()
-	key := StartHerdMissKey{Kind: models.Mongo, CallShape: "db=app|col=slow|find"}
+	if defaultStartHerdTotalCap != 2*time.Second {
+		t.Fatalf("defaultStartHerdTotalCap = %v, want 2s", defaultStartHerdTotalCap)
+	}
 
-	leaderIn := make(chan struct{})
-	releaseLeader := make(chan struct{})
-	var leaderWg sync.WaitGroup
-	leaderWg.Add(1)
-	go func() {
-		defer leaderWg.Done()
-		_, _ = RunStartHerdMiss(context.Background(), db, key, func(context.Context) (StartHerdProbeResult, error) {
-			close(leaderIn)
-			<-releaseLeader
+	t.Run("slow_leader_over_wait_cap_one_waiter_takes_over_rest_wait_on", func(t *testing.T) {
+		origWait, origTotal := startHerdWaitCap, startHerdTotalCap
+		startHerdWaitCap = 45 * time.Millisecond
+		startHerdTotalCap = 800 * time.Millisecond
+		defer func() {
+			startHerdWaitCap = origWait
+			startHerdTotalCap = origTotal
+		}()
+
+		db := newStubStartHerdDB()
+		key := StartHerdMissKey{Kind: models.Mongo, CallShape: "db=app|col=slow30k|find"}
+
+		const callers = 25
+		var probes atomic.Int32
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		errs := make(chan error, callers)
+		for i := 0; i < callers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				miss, err := RunStartHerdMiss(context.Background(), db, key, func(context.Context) (StartHerdProbeResult, error) {
+					n := probes.Add(1)
+					if n == 1 {
+						time.Sleep(110 * time.Millisecond)
+					} else {
+						time.Sleep(180 * time.Millisecond)
+					}
+					return StartHerdNothingThere, nil
+				})
+				if err != nil {
+					errs <- err
+					return
+				}
+				if !miss {
+					errs <- fmt.Errorf("expected miss=true")
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatal(err)
+		}
+		if got := probes.Load(); got < 2 || got > 3 {
+			t.Fatalf("slow leader over waitCap must trigger takeover (2..3 probes), not thundering herd; got %d", got)
+		}
+	})
+
+	t.Run("hanging_flight_older_than_cap_not_waited_for_by_new_callers", func(t *testing.T) {
+		origWait, origTotal := startHerdWaitCap, startHerdTotalCap
+		startHerdWaitCap = 50 * time.Millisecond
+		startHerdTotalCap = 500 * time.Millisecond
+		defer func() {
+			startHerdWaitCap = origWait
+			startHerdTotalCap = origTotal
+		}()
+
+		db := newStubStartHerdDB()
+		key := StartHerdMissKey{Kind: models.Mongo, CallShape: "db=app|col=hung|find"}
+
+		leaderIn := make(chan struct{})
+		releaseHang := make(chan struct{})
+		var leaderWg sync.WaitGroup
+		leaderWg.Add(1)
+		go func() {
+			defer leaderWg.Done()
+			_, _ = RunStartHerdMiss(context.Background(), db, key, func(context.Context) (StartHerdProbeResult, error) {
+				close(leaderIn)
+				<-releaseHang
+				return StartHerdNothingThere, nil
+			})
+		}()
+		<-leaderIn
+		// Let the hanging flight age past startHerdWaitCap.
+		time.Sleep(70 * time.Millisecond)
+
+		var probes atomic.Int32
+		t0 := time.Now()
+		miss, err := RunStartHerdMiss(context.Background(), db, key, func(context.Context) (StartHerdProbeResult, error) {
+			probes.Add(1)
 			return StartHerdNothingThere, nil
 		})
-	}()
-	<-leaderIn
+		elapsed := time.Since(t0)
+		if err != nil || !miss || probes.Load() != 1 {
+			close(releaseHang)
+			leaderWg.Wait()
+			t.Fatalf("new caller behind aged hanging flight must take over and return miss: miss=%v err=%v probes=%d", miss, err, probes.Load())
+		}
+		if elapsed > 35*time.Millisecond {
+			close(releaseHang)
+			leaderWg.Wait()
+			t.Fatalf("new caller behind aged hanging flight must not wait another cap; elapsed=%v", elapsed)
+		}
 
-	var waiterProbes atomic.Int32
-	start := time.Now()
-	miss, err := RunStartHerdMiss(context.Background(), db, key, func(context.Context) (StartHerdProbeResult, error) {
-		waiterProbes.Add(1)
-		return StartHerdFound, nil
+		// Subsequent caller hits the cached miss stored by the takeover leader.
+		miss2, err2 := RunStartHerdMiss(context.Background(), db, key, func(context.Context) (StartHerdProbeResult, error) {
+			probes.Add(1)
+			return StartHerdFound, nil
+		})
+		close(releaseHang)
+		leaderWg.Wait()
+		if err2 != nil || !miss2 || probes.Load() != 1 {
+			t.Fatalf("subsequent caller must hit cached miss from takeover leader: miss=%v err=%v probes=%d", miss2, err2, probes.Load())
+		}
 	})
-	elapsed := time.Since(start)
-	close(releaseLeader)
-	leaderWg.Wait()
 
-	if err != nil || miss || waiterProbes.Load() != 1 {
-		t.Fatalf("waiter after 300ms cap must run own probe and return found: miss=%v err=%v probes=%d", miss, err, waiterProbes.Load())
+	t.Run("total_deadline_direct_probe_commits_miss_and_prewait_round_limit", func(t *testing.T) {
+		origWait, origTotal := startHerdWaitCap, startHerdTotalCap
+		startHerdWaitCap = 30 * time.Millisecond
+		startHerdTotalCap = 75 * time.Millisecond
+		defer func() {
+			startHerdWaitCap = origWait
+			startHerdTotalCap = origTotal
+		}()
+
+		db := newStubStartHerdDB()
+		key := StartHerdMissKey{Kind: models.Mongo, CallShape: "db=app|col=deadline|find"}
+
+		// Leader 1 hangs, Waiter 2 takes over at 30ms and hangs, Waiter 3
+		// takes over at 60ms and hangs; Waiter 4 hits totalDeadline at 75ms,
+		// runs a direct probe returning NothingThere, and stores it in misses.
+		releaseAll := make(chan struct{})
+		var hangWg sync.WaitGroup
+		var directRan atomic.Bool
+		var totalProbes atomic.Int32
+
+		start := make(chan struct{})
+		doneDirect := make(chan error, 4)
+		for i := 0; i < 4; i++ {
+			hangWg.Add(1)
+			go func() {
+				defer hangWg.Done()
+				<-start
+				var ranDirect bool
+				miss, err := RunStartHerdMiss(context.Background(), db, key, func(context.Context) (StartHerdProbeResult, error) {
+					n := totalProbes.Add(1)
+					if n <= 3 {
+						<-releaseAll
+						return StartHerdNothingThereDoNotShare, nil
+					}
+					ranDirect = true
+					directRan.Store(true)
+					return StartHerdNothingThere, nil
+				})
+				if ranDirect {
+					if err != nil || !miss {
+						doneDirect <- fmt.Errorf("expected miss=true err=nil, got miss=%v err=%v", miss, err)
+					} else {
+						doneDirect <- nil
+					}
+				}
+			}()
+		}
+		close(start)
+
+		select {
+		case err := <-doneDirect:
+			if err != nil {
+				close(releaseAll)
+				hangWg.Wait()
+				t.Fatal(err)
+			}
+		case <-time.After(1 * time.Second):
+			close(releaseAll)
+			hangWg.Wait()
+			t.Fatal("timed out waiting for totalDeadline caller")
+		}
+
+		if !directRan.Load() {
+			close(releaseAll)
+			hangWg.Wait()
+			t.Fatal("expected totalDeadline caller to run direct probe")
+		}
+		// Clean direct NothingThere under unchanged snapshot must be stored so
+		// the next caller hits the miss cache with 0 extra probes.
+		before := totalProbes.Load()
+		missAfter, errAfter := RunStartHerdMiss(context.Background(), db, key, func(context.Context) (StartHerdProbeResult, error) {
+			totalProbes.Add(1)
+			return StartHerdFound, nil
+		})
+		close(releaseAll)
+		hangWg.Wait()
+		if errAfter != nil || !missAfter || totalProbes.Load() != before {
+			t.Fatalf("direct probe clean miss must be cached for subsequent caller: miss=%v err=%v probes=%d->%d", missAfter, errAfter, before, totalProbes.Load())
+		}
+	})
+
+	t.Run("handover_round_count_checked_before_waiting_at_most_two_waits", func(t *testing.T) {
+		origWait, origTotal := startHerdWaitCap, startHerdTotalCap
+		startHerdWaitCap = 200 * time.Millisecond
+		startHerdTotalCap = 2 * time.Second
+		defer func() {
+			startHerdWaitCap = origWait
+			startHerdTotalCap = origTotal
+		}()
+
+		db := newStubStartHerdDB()
+		key := StartHerdMissKey{Kind: models.Mongo, CallShape: "db=app|col=rounds|find"}
+
+		// Run 2 handover leaders back-to-back, then hold leader 3 open: the
+		// waiter must park at most maxStartHerdWaiterRounds (2) times and run
+		// its own probe immediately on round 3 without parking a 3rd time.
+		c, _ := startHerdCacheFor(db)
+		snap1, ok := startHerdSnapshotOf(db, db, key.Kind, c)
+		if !ok {
+			t.Fatal("expected valid snapshot")
+		}
+		shapeHash := sha256.Sum256([]byte(key.CallShape))
+		ck1 := startHerdCacheKey{snap: snap1, kind: key.Kind, shape: shapeHash}
+		f1 := &startHerdFlight{startedAt: time.Now(), done: make(chan struct{}), missReady: make(chan struct{})}
+		c.mu.Lock()
+		c.inFlight = map[startHerdCacheKey]*startHerdFlight{ck1: f1}
+		c.mu.Unlock()
+
+		var waiterProbes atomic.Int32
+		waiterDone := make(chan struct{})
+		go func() {
+			defer close(waiterDone)
+			_, _ = RunStartHerdMiss(context.Background(), db, key, func(context.Context) (StartHerdProbeResult, error) {
+				waiterProbes.Add(1)
+				return StartHerdNothingThere, nil
+			})
+		}()
+
+		// Give waiter time to park on f1 (wait #1), then release f1 as Handover
+		// with f2 already installed on the next stageGen (wait #2).
+		time.Sleep(15 * time.Millisecond)
+		db.mu.Lock()
+		db.stageGen++
+		db.mu.Unlock()
+		snap2, _ := startHerdSnapshotOf(db, db, key.Kind, c)
+		ck2 := startHerdCacheKey{snap: snap2, kind: key.Kind, shape: shapeHash}
+		f2 := &startHerdFlight{startedAt: time.Now(), done: make(chan struct{}), missReady: make(chan struct{})}
+		c.mu.Lock()
+		c.inFlight[ck2] = f2
+		delete(c.inFlight, ck1)
+		f1.outcome = startHerdHandover
+		c.mu.Unlock()
+		close(f1.done)
+
+		// Give waiter time to park on f2 (wait #2), then release f2 as Handover
+		// with f3 held open forever on stageGen+2: waiter must NOT park a 3rd time!
+		time.Sleep(15 * time.Millisecond)
+		db.mu.Lock()
+		db.stageGen++
+		db.mu.Unlock()
+		snap3, _ := startHerdSnapshotOf(db, db, key.Kind, c)
+		ck3 := startHerdCacheKey{snap: snap3, kind: key.Kind, shape: shapeHash}
+		f3 := &startHerdFlight{startedAt: time.Now(), done: make(chan struct{}), missReady: make(chan struct{})}
+		c.mu.Lock()
+		c.inFlight[ck3] = f3
+		delete(c.inFlight, ck2)
+		f2.outcome = startHerdHandover
+		c.mu.Unlock()
+		close(f2.done)
+
+		select {
+		case <-waiterDone:
+		case <-time.After(120 * time.Millisecond):
+			t.Fatal("waiter parked a 3rd time instead of checking round limit before waiting")
+		}
+		if waiterProbes.Load() != 1 {
+			t.Fatalf("expected waiter to run its own probe after 2 handover waits, got %d", waiterProbes.Load())
+		}
+	})
+}
+
+// TestStartHerdProbeResultFromPauseDecision_AllActionsAndReasons verifies that
+// EVERY OutsidePauseRefuseEarlierUnused refusal (including with empty TickedOff)
+// maps to StartHerdNothingThereDoNotShare and is never cached.
+func TestStartHerdProbeResultFromPauseDecision_AllActionsAndReasons(t *testing.T) {
+	mk := &models.Mock{Name: "m-1"}
+	cases := []struct {
+		name string
+		dec  OutsidePauseDecision[*models.Mock]
+		want StartHerdProbeResult
+	}{
+		{"serve_non_nil", OutsidePauseDecision[*models.Mock]{Action: OutsidePauseServe, Mock: mk}, StartHerdFound},
+		{"serve_nil_mock_fail_closed", OutsidePauseDecision[*models.Mock]{Action: OutsidePauseServe}, StartHerdNothingThereDoNotShare},
+		{"earlier_unused_with_tickoff", OutsidePauseDecision[*models.Mock]{Action: OutsidePauseRefuse, Reason: OutsidePauseRefuseEarlierUnused, TickedOff: "r1"}, StartHerdNothingThereDoNotShare},
+		{"earlier_unused_empty_tickoff", OutsidePauseDecision[*models.Mock]{Action: OutsidePauseRefuse, Reason: OutsidePauseRefuseEarlierUnused, TickedOff: ""}, StartHerdNothingThereDoNotShare},
+		{"all_used_shareable", OutsidePauseDecision[*models.Mock]{Action: OutsidePauseRefuse, Reason: OutsidePauseRefuseAllUsed}, StartHerdNothingThere},
+		{"no_present_pause_shareable", OutsidePauseDecision[*models.Mock]{Action: OutsidePauseRefuse, Reason: OutsidePauseRefuseNoPresentPause}, StartHerdNothingThere},
+		{"in_open_test_fail_closed", OutsidePauseDecision[*models.Mock]{Action: OutsidePauseRefuse, Reason: OutsidePauseRefuseInOpenTestDisallowed}, StartHerdNothingThereDoNotShare},
+		{"as_today_fail_closed", OutsidePauseDecision[*models.Mock]{Action: OutsidePauseAsToday}, StartHerdNothingThereDoNotShare},
+		{"fallback_released_fail_closed", OutsidePauseDecision[*models.Mock]{Action: OutsidePauseFallbackReleased}, StartHerdNothingThereDoNotShare},
 	}
-	if elapsed < 250*time.Millisecond || elapsed > 2*time.Second {
-		t.Fatalf("expected waiter to wait ~300ms cap before own probe, elapsed=%v", elapsed)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := StartHerdProbeResultFromPauseDecision(tc.dec); got != tc.want {
+				t.Fatalf("StartHerdProbeResultFromPauseDecision(%+v) = %v, want %v", tc.dec, got, tc.want)
+			}
+		})
+	}
+
+	// Verify EarlierUnused with empty TickedOff is never cached by RunStartHerdMiss.
+	db := newStubStartHerdDB()
+	key := StartHerdMissKey{Kind: models.PostgresV3, CallShape: "db=shop|POST|/jobs"}
+	var probes atomic.Int32
+	for i := 0; i < 2; i++ {
+		miss, err := RunStartHerdMiss(context.Background(), db, key, func(context.Context) (StartHerdProbeResult, error) {
+			probes.Add(1)
+			return StartHerdProbeResultFromPauseDecision(OutsidePauseDecision[*models.Mock]{
+				Action:    OutsidePauseRefuse,
+				Reason:    OutsidePauseRefuseEarlierUnused,
+				TickedOff: "",
+			}), nil
+		})
+		if err != nil || !miss {
+			t.Fatalf("call %d failed: miss=%v err=%v", i, miss, err)
+		}
+	}
+	if probes.Load() != 2 {
+		t.Fatalf("EarlierUnused with empty TickedOff must never share (want 2 probes), got %d", probes.Load())
+	}
+}
+
+// TestStartHerdMiss_EmptyOrUnstagedKind_DisablesSharing verifies that empty
+// Kind or stageGen == 0 refuses to share misses.
+func TestStartHerdMiss_EmptyOrUnstagedKind_DisablesSharing(t *testing.T) {
+	db := newStubStartHerdDB()
+	var probes atomic.Int32
+	for i := 0; i < 2; i++ {
+		miss, err := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: "", CallShape: "op=x"}, func(context.Context) (StartHerdProbeResult, error) {
+			probes.Add(1)
+			return StartHerdNothingThere, nil
+		})
+		if err != nil || !miss {
+			t.Fatalf("empty kind call %d failed: miss=%v err=%v", i, miss, err)
+		}
+	}
+	if probes.Load() != 2 {
+		t.Fatalf("empty Kind must not share, got %d probes", probes.Load())
+	}
+
+	db.mu.Lock()
+	db.stageGen = 0
+	db.mu.Unlock()
+	probes.Store(0)
+	for i := 0; i < 2; i++ {
+		miss, err := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: models.GRPC_EXPORT, CallShape: "svc/Method"}, func(context.Context) (StartHerdProbeResult, error) {
+			probes.Add(1)
+			return StartHerdNothingThere, nil
+		})
+		if err != nil || !miss {
+			t.Fatalf("stageGen=0 call %d failed: miss=%v err=%v", i, miss, err)
+		}
+	}
+	if probes.Load() != 2 {
+		t.Fatalf("stageGen==0 must not share, got %d probes", probes.Load())
 	}
 }
 
