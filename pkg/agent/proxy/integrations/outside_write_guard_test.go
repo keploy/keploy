@@ -2230,3 +2230,238 @@ func TestOutsideServerReceiptRegistry_AllProtocolsAndDataPreserved(t *testing.T)
 		}
 	})
 }
+
+func TestDecideOutsideChangedCallStreamWithFallback_MidStreamClaimFlipRetries(t *testing.T) {
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	t1Start := base.Add(1 * time.Minute)
+	t1End := base.Add(2 * time.Minute)
+	sched := models.NewWindowSchedule([]models.TestWindow{{TestCase: "t1", Start: t1Start, End: t1End}})
+	diffDiff := []OutsideWriteDiff{{Verdict: dynamicval.VerdictDifferent}}
+	timeDiff := []OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}}
+	plainOKFields := func(*models.Mock) map[string]any { return map[string]any{"status": 0} }
+	betterByUnusedThenTime := func(isUsed func(*models.Mock) bool) func(a, b *models.Mock) bool {
+		return func(a, b *models.Mock) bool {
+			au, bu := isUsed(a), isUsed(b)
+			if au != bu {
+				return !au
+			}
+			if !au {
+				return a.Spec.ReqTimestampMock.Before(b.Spec.ReqTimestampMock)
+			}
+			return b.Spec.ReqTimestampMock.Before(a.Spec.ReqTimestampMock)
+		}
+	}
+
+	t.Run("mid_stream_flip_as_today_claims_next_unused", func(t *testing.T) {
+		// Reproduces the exact skipMark race on OutsidePauseAsToday: r0 is
+		// unused when streamed, then another caller claims r0 mid-stream before
+		// AdmitAndMark runs.
+		db := newStubOutsideWriteDB(sched, 0, true, true)
+		cl := NewOutsidePauseClaimSet(&struct{}{})
+		r0 := makeGenericMock("ast-0", base.Add(10*time.Millisecond), "")
+		r1 := makeGenericMock("ast-1", base.Add(20*time.Millisecond), "")
+		isUsed := func(m *models.Mock) bool { return cl.IsClaimed(db, m.Name) || db.IsRecordingUsed(m) }
+		req := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey:     "shape:ast",
+			AnswerKind:   OutsideAnswerKindAerospike,
+			Diffs:        diffDiff,
+			MockOf:       func(m *models.Mock) *models.Mock { return m },
+			IsUsed:       isUsed,
+			Fits:         func(*models.Mock) bool { return false },
+			AnswerFields: plainOKFields,
+		}
+		var admitCalls int
+		fb := OutsideReleasedFallback[*models.Mock]{
+			Better: betterByUnusedThenTime(isUsed),
+			AdmitAndMark: func(dec OutsidePauseDecision[*models.Mock]) bool {
+				admitCalls++
+				if dec.Mock == nil || !cl.TryClaim(db, dec.Mock.Name) {
+					return false
+				}
+				db.markUsed(dec.Mock.Name)
+				return true
+			},
+		}
+		passes := 0
+		dec, err := DecideOutsideChangedCallStreamWithFallback(db, false, req, fb, func(add func(*models.Mock)) error {
+			passes++
+			add(r0)
+			add(r1)
+			if passes == 1 {
+				// Simulate another concurrent caller claiming r0 mid-stream.
+				cl.TryClaim(db, r0.Name)
+				db.markUsed(r0.Name)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if dec.Mock == nil || dec.Mock.Name != r1.Name {
+			t.Fatalf("loser duplicated mid-stream claimed r0 instead of claiming r1: got=%v passes=%d admitCalls=%d", dec.Mock, passes, admitCalls)
+		}
+		if admitCalls != 1 || passes < 2 {
+			t.Fatalf("expected retry claiming r1 via AdmitAndMark: passes=%d admitCalls=%d", passes, admitCalls)
+		}
+	})
+
+	t.Run("mid_stream_flip_fallback_released_fits_claims_next_unused", func(t *testing.T) {
+		db := newStubOutsideWriteDB(sched, 1, true, true)
+		cl := NewOutsidePauseClaimSet(&struct{}{})
+		p1a := makeGenericMock("fb-p1-0", t1End.Add(10*time.Millisecond), "")
+		p1b := makeGenericMock("fb-p1-1", t1End.Add(20*time.Millisecond), "")
+		isUsed := func(m *models.Mock) bool { return cl.IsClaimed(db, m.Name) || db.IsRecordingUsed(m) }
+		req := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey:     "shape:fb",
+			AnswerKind:   OutsideAnswerKindAerospike,
+			Diffs:        timeDiff,
+			MockOf:       func(m *models.Mock) *models.Mock { return m },
+			IsUsed:       isUsed,
+			Fits:         func(*models.Mock) bool { return true },
+			AnswerFields: plainOKFields,
+		}
+		var admitCalls int
+		fb := OutsideReleasedFallback[*models.Mock]{
+			Better: betterByUnusedThenTime(isUsed),
+			AdmitAndMark: func(dec OutsidePauseDecision[*models.Mock]) bool {
+				admitCalls++
+				if dec.Mock == nil || !cl.TryClaim(db, dec.Mock.Name) {
+					return false
+				}
+				db.markUsed(dec.Mock.Name)
+				return true
+			},
+		}
+		passes := 0
+		dec, err := DecideOutsideChangedCallStreamWithFallback(db, false, req, fb, func(add func(*models.Mock)) error {
+			passes++
+			add(p1a)
+			add(p1b)
+			if passes == 1 {
+				cl.TryClaim(db, p1a.Name)
+				db.markUsed(p1a.Name)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if dec.Mock == nil || dec.Mock.Name != p1b.Name {
+			t.Fatalf("FallbackReleased loser duplicated p1a instead of claiming p1b: got=%v passes=%d admitCalls=%d", dec.Mock, passes, admitCalls)
+		}
+	})
+
+	t.Run("mid_stream_flip_8_concurrent_callers_exhaust_then_repeat", func(t *testing.T) {
+		for _, copies := range []int{8, 2} {
+			t.Run(fmt.Sprintf("copies_%d", copies), func(t *testing.T) {
+				db := newStubOutsideWriteDB(sched, 0, true, true)
+				cl := NewOutsidePauseClaimSet(&struct{}{})
+				recs := make([]*models.Mock, copies)
+				for i := 0; i < copies; i++ {
+					recs[i] = makeGenericMock(fmt.Sprintf("c%d-%d", copies, i), base.Add(time.Duration(10+i*5)*time.Millisecond), "")
+				}
+				const callers = 8
+				var pass0Ready atomic.Int32
+				allSawPass0 := make(chan struct{})
+				picked := make([]string, callers)
+				var wg sync.WaitGroup
+				for c := 0; c < callers; c++ {
+					wg.Add(1)
+					go func(idx int) {
+						defer wg.Done()
+						isUsed := func(m *models.Mock) bool { return cl.IsClaimed(db, m.Name) || db.IsRecordingUsed(m) }
+						req := OutsideChangedCallRequest[*models.Mock]{
+							ShapeKey:     fmt.Sprintf("shape:conc-%d", copies),
+							AnswerKind:   OutsideAnswerKindAerospike,
+							Diffs:        diffDiff,
+							MockOf:       func(m *models.Mock) *models.Mock { return m },
+							IsUsed:       isUsed,
+							Fits:         func(*models.Mock) bool { return false },
+							AnswerFields: plainOKFields,
+						}
+						fb := OutsideReleasedFallback[*models.Mock]{
+							Better: betterByUnusedThenTime(isUsed),
+							AdmitAndMark: func(dec OutsidePauseDecision[*models.Mock]) bool {
+								if dec.Mock == nil || !cl.TryClaim(db, dec.Mock.Name) {
+									return false
+								}
+								db.markUsed(dec.Mock.Name)
+								return true
+							},
+						}
+						firstPass := true
+						dec, err := DecideOutsideChangedCallStreamWithFallback(db, false, req, fb, func(add func(*models.Mock)) error {
+							for _, r := range recs {
+								add(r)
+							}
+							if firstPass {
+								firstPass = false
+								if pass0Ready.Add(1) == callers {
+									close(allSawPass0)
+								}
+								<-allSawPass0
+							}
+							return nil
+						})
+						if err != nil || dec.Mock == nil {
+							return
+						}
+						picked[idx] = dec.Mock.Name
+					}(c)
+				}
+				wg.Wait()
+				seen := make(map[string]int, copies)
+				for i, nm := range picked {
+					if nm == "" {
+						t.Fatalf("copies=%d caller %d refused: picked=%v", copies, i, picked)
+					}
+					seen[nm]++
+				}
+				for _, r := range recs {
+					if seen[r.Name] == 0 {
+						t.Fatalf("copies=%d unused recording %s was never claimed among 8 concurrent callers: picked=%v", copies, r.Name, picked)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("already_used_before_stream_repeats_in_single_pass", func(t *testing.T) {
+		db := newStubOutsideWriteDB(sched, 0, true, true)
+		r0 := makeGenericMock("rep-0", base.Add(10*time.Millisecond), "")
+		r1 := makeGenericMock("rep-1", base.Add(20*time.Millisecond), "")
+		db.markUsed(r0.Name)
+		db.markUsed(r1.Name)
+		isUsed := func(m *models.Mock) bool { return db.IsRecordingUsed(m) }
+		req := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey:     "shape:repeat-once",
+			AnswerKind:   OutsideAnswerKindAerospike,
+			Diffs:        diffDiff,
+			MockOf:       func(m *models.Mock) *models.Mock { return m },
+			IsUsed:       isUsed,
+			Fits:         func(*models.Mock) bool { return false },
+			AnswerFields: plainOKFields,
+		}
+		var admitCalls int
+		fb := OutsideReleasedFallback[*models.Mock]{
+			Better: betterByUnusedThenTime(isUsed),
+			AdmitAndMark: func(OutsidePauseDecision[*models.Mock]) bool {
+				admitCalls++
+				return true
+			},
+		}
+		passes := 0
+		dec, err := DecideOutsideChangedCallStreamWithFallback(db, false, req, fb, func(add func(*models.Mock)) error {
+			passes++
+			add(r0)
+			add(r1)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if dec.Mock == nil || dec.Mock.Name != r1.Name || passes != 1 || admitCalls != 0 {
+			t.Fatalf("expected single-pass repeat of r1 without AdmitAndMark: mock=%v passes=%d admitCalls=%d", dec.Mock, passes, admitCalls)
+		}
+	})
+}
