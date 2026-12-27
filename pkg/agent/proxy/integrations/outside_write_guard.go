@@ -2245,13 +2245,48 @@ func DecideOutsideChangedCallStreamWithFallback[T any](
 	}, nil
 }
 
+// ResidentOutsideStagedRanger visits all staged resident outside-pool
+// recordings of kind (including already-used recordings, and including
+// background-pool / worker recordings visible inside an open test) without
+// promoting off-heap recordings into memory. StreamWindowOutsideChangedCall
+// uses it so resident or previously admitted recordings that OutsideTestPool
+// omits as spent are never lost from shape classification or fallback walks.
+type ResidentOutsideStagedRanger interface {
+	RangeResidentOutsideStaged(kind models.Kind, visit func(*models.Mock) bool)
+}
+
+func unwrapResidentOutsideStagedRanger(db MockMemDb) ResidentOutsideStagedRanger {
+	type baseProvider interface{ BaseMockDb() MockMemDb }
+	for depth := 0; db != nil && depth < maxPauseUnwrapDepth; depth++ {
+		if r, ok := db.(ResidentOutsideStagedRanger); ok {
+			return r
+		}
+		var next MockMemDb
+		if u, ok := db.(rootMockMemDbUnwrapper); ok {
+			next = u.RootMockMemDb()
+		}
+		if next == nil || next == db {
+			if bp, ok := db.(baseProvider); ok {
+				next = bp.BaseMockDb()
+			}
+		}
+		if next == nil || next == db {
+			return nil
+		}
+		db = next
+	}
+	return nil
+}
+
 // StreamWindowOutsideChangedCall is the single shared off-heap fallback walk
 // for all request-key-paged parsers when a changed write fits no exact
 // recording on a giant (>4,096) differing cohort. It feeds any already-resident
-// candidates first, then streams the remaining off-heap staged cohort via
-// StreamWindowOffHeapCohortStaged in bounded chunks (keeping O(1) fallback
-// memory: at most one released winner plus OutsidePauseCollector's bounded
-// slots) and applies DecideOutsideChangedCallStreamWithFallback.
+// candidates first (plus any staged resident recordings omitted as spent by
+// OutsideTestPool via ResidentOutsideStagedRanger), then streams the remaining
+// off-heap staged cohort via StreamWindowOffHeapCohortStaged in bounded chunks
+// (keeping O(1) fallback memory: at most one released winner plus
+// OutsidePauseCollector's bounded slots) and applies
+// DecideOutsideChangedCallStreamWithFallback.
 func StreamWindowOutsideChangedCall[T any](
 	db MockMemDb,
 	kind models.Kind,
@@ -2272,31 +2307,46 @@ func StreamWindowOutsideChangedCall[T any](
 	if chunkSize <= 0 {
 		chunkSize = 256
 	}
-	var residentSeen map[string]struct{}
-	if len(resident) > 0 {
-		residentSeen = make(map[string]struct{}, len(resident))
+	ranger := unwrapResidentOutsideStagedRanger(db)
+	return DecideOutsideChangedCallStreamWithFallback(db, inOpenTest, req, fb, func(add func(T)) error {
+		var seen map[string]struct{}
+		markSeen := func(name string) bool {
+			if name == "" {
+				return false
+			}
+			if seen == nil {
+				seen = make(map[string]struct{}, len(resident)+8)
+			}
+			if _, dup := seen[name]; dup {
+				return true
+			}
+			seen[name] = struct{}{}
+			return false
+		}
 		for i := range resident {
 			if mk := req.MockOf(resident[i]); mk != nil && mk.Name != "" {
-				residentSeen[mk.Name] = struct{}{}
+				markSeen(mk.Name)
 			}
-		}
-	}
-	return DecideOutsideChangedCallStreamWithFallback(db, inOpenTest, req, fb, func(add func(T)) error {
-		for i := range resident {
 			add(resident[i])
+		}
+		if ranger != nil {
+			ranger.RangeResidentOutsideStaged(kind, func(mk *models.Mock) bool {
+				if mk == nil || markSeen(mk.Name) {
+					return true
+				}
+				if cand, ok := wrap(mk); ok {
+					add(cand)
+				}
+				return true
+			})
 		}
 		if len(keys) == 0 {
 			return nil
 		}
 		return StreamWindowOffHeapCohortStaged(db, kind, keys, chunkSize, func(chunk []*models.Mock) bool {
 			for _, mk := range chunk {
-				if mk == nil {
+				if mk == nil || markSeen(mk.Name) {
 					continue
-				}
-				if residentSeen != nil && mk.Name != "" {
-					if _, dup := residentSeen[mk.Name]; dup {
-						continue
-					}
 				}
 				if cand, ok := wrap(mk); ok {
 					add(cand)
