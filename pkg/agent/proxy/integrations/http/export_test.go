@@ -6,3 +6,9 @@ package http
 func SetCompareBypassFastPathsForTest(bypass bool) {
 	httpCompareBypassFastPaths.Store(bypass)
 }
+
+// StrictVisitCountForTest returns the monotonic strictVisits counter for
+// external http_test verification.
+func StrictVisitCountForTest() int64 {
+	return strictVisits.Load()
+}

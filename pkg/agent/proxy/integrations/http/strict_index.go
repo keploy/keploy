@@ -735,8 +735,9 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 		return printSum, printOK
 	}
 	if !h.verifying() && !envActive {
-		if sr, hasSR := db.(integrations.SharedReads); hasSR && !integrations.SharedHasVariables(db) && !h.strictIx.shared.hasCached(base, db, urlNoiseKey(n.url), sharedKey) {
-			if served, retry, fErr := h.tryStrictOwnedFast(ctx, input, db, base, sr, owner.OwnedByOpenTest, sieve, n, envActive, declaresSources, livePrintFn, statefulMocks, mayAdmit, hasTurn, setTurn); fErr != nil || retry || served != nil {
+		if sr, hasSR := db.(integrations.SharedReads); hasSR && !integrations.SharedHasVariables(db) {
+			sharedCached := h.strictIx.shared.hasCached(base, db, urlNoiseKey(n.url), sharedKey)
+			if served, retry, fErr := h.tryStrictOwnedFast(ctx, input, db, base, sr, owner.OwnedByOpenTest, sieve, n, envActive, declaresSources, livePrintFn, statefulMocks, mayAdmit, sharedCached, hasTurn, setTurn); fErr != nil || retry || served != nil {
 				return outCtx, served, retry, 0, 0, fErr
 			}
 		}
@@ -1163,7 +1164,7 @@ func (h *HTTP) tryStrictOwnedFast(
 	n strictNoise,
 	envActive, declaresSources bool,
 	livePrintFn func() (uint64, bool),
-	statefulMocks, mayAdmit bool,
+	statefulMocks, mayAdmit, sharedCached bool,
 	hasTurn func() bool,
 	setTurn func(context.Context, func()),
 ) (*models.Mock, bool, error) {
@@ -1173,6 +1174,9 @@ func (h *HTTP) tryStrictOwnedFast(
 	}
 	var cands []*models.Mock
 	if len(owned) == 1 {
+		if sharedCached {
+			return nil, false, nil
+		}
 		m := owned[0]
 		if m == nil || m.Kind != models.HTTP || isOpenAtStop(m) || isExpectContinueRefused(m) || hasVariables(m) || m.Spec.HTTPReq == nil {
 			return nil, false, nil
@@ -1203,6 +1207,22 @@ func (h *HTTP) tryStrictOwnedFast(
 		at, err := ownIx.atBody(ctx, sieve, curOwned, input, n, envActive, declaresSources, livePrintFn)
 		if err != nil || len(at) == 0 {
 			return nil, false, err
+		}
+		if !httpCompareBypassFastPaths.Load() &&
+			len(at) > 1 &&
+			len(ownIx.vars) == 0 &&
+			len(ownIx.byURL[sieve.method]) == 0 &&
+			!isDryMatch(ctx) &&
+			!(!n.noiseStrict && requestHasClockDateOrTime(input)) {
+			served, retry, handled, pErr := h.tryPickOwnedExactUnbeatable(
+				ctx, input, db, sr, ownIx, curView, curOwned, at, own, n, statefulMocks, mayAdmit, hasTurn, setTurn,
+			)
+			if handled {
+				return served, retry, pErr
+			}
+		}
+		if sharedCached {
+			return nil, false, nil
 		}
 		liveIdx, okLive := sr.OwnedUnansweredAt(curView, at)
 		if !okLive || len(liveIdx) == 0 {
@@ -1274,6 +1294,159 @@ func (h *HTTP) tryStrictOwnedFast(
 		return nil, false, nil
 	}
 	return nil, false, nil
+}
+
+// tryPickOwnedExactUnbeatable claims the first unbeatable, unused, zero-noise,
+// same-host, exact-login recording owned by the open test in O(1) using
+// strictOwned's per-slice monotonic cursor and in-flight reservation map.
+// Concurrent callers reserve distinct indices instead of copying/scanning all
+// N own recordings and colliding on mock 0, and lost claims retry the next
+// index in place instead of poisoning matchCascade's reread flag. Any
+// non-trivial candidate (noise marks, redacted URL, login diff, cross-host,
+// ConsumeCursorSaturate, absent-header-only fit, or >=8 mismatches) returns
+// handled=false so the full path runs unchanged.
+func (h *HTTP) tryPickOwnedExactUnbeatable(
+	ctx context.Context,
+	input *req,
+	db integrations.MockMemDb,
+	sr integrations.SharedReads,
+	ownIx *strictOwned,
+	curView uint64,
+	curOwned []*models.Mock,
+	at []int,
+	own func(*models.Mock) bool,
+	n strictNoise,
+	statefulMocks, mayAdmit bool,
+	hasTurn func() bool,
+	setTurn func(context.Context, func()),
+) (served *models.Mock, retry bool, handled bool, err error) {
+	if own == nil || len(at) == 0 {
+		return nil, false, false, nil
+	}
+	mockSpent, spent := mockSpentOf(db), spentReaderOf(db)
+	live := liveDestination(ctx, input)
+	ctx = context.WithValue(ctx, ownedKey{}, own)
+	nNoAbsent := n
+	nNoAbsent.absent = nil
+	nNoAbsent.absentVerdict = nil
+	nNoAbsent.absentNames = nil
+	nNoAbsent.absentBucket = models.RequestHeaderAbsentNoise{}
+	hasAbsent := n.absent != nil || n.absentNames != nil
+	redacting := hasURLRedaction()
+	startupCutoff := integrations.StartupCutoffOf(db)
+	ck := ownedSliceKey{first: &at[0], length: len(at)}
+
+	const (
+		maxMismatches = 8
+		maxClaimRetry = 32
+	)
+	scanIdx := 0
+	mismatches := 0
+	retries := 0
+	skippedMismatch := false
+	skippedBusy := false
+
+	for scanIdx < len(at) {
+		if ctx.Err() != nil {
+			return nil, false, true, ctx.Err()
+		}
+		candIdx, candPos, candMock, busy, ok := ownIx.reserveNextOwnedExact(
+			ck, at, curOwned, scanIdx, !skippedMismatch && !skippedBusy, mockSpent, spent,
+		)
+		if busy {
+			skippedBusy = true
+		}
+		if !ok {
+			return nil, false, false, nil
+		}
+		// Single-index check in curView: O(1) without allocating or scanning all N.
+		liveIdx, okLive := sr.OwnedUnansweredAt(curView, at[candIdx:candIdx+1])
+		if !okLive || len(liveIdx) == 0 {
+			ownIx.releaseOwnedExact(ck, candIdx, candPos, !skippedMismatch && !skippedBusy)
+			scanIdx = candIdx + 1
+			continue
+		}
+		if hasVariables(candMock) ||
+			candMock.TestModeInfo.Consume == models.ConsumeCursorSaturate ||
+			!own(candMock) ||
+			hasAnyNoiseMarks(candMock, n) {
+			ownIx.releaseOwnedExact(ck, candIdx, candPos, false)
+			return nil, false, false, nil
+		}
+		if mayAdmit && !hasTurn() {
+			if weight := int64(len(input.body)) + int64(len(recordedBody(candMock.Spec.HTTPReq))); weight > heavyCallBytes {
+				turn, end, aErr := admit(ctx, input.client, weight)
+				if aErr != nil {
+					ownIx.releaseOwnedExact(ck, candIdx, candPos, false)
+					return nil, false, true, aErr
+				}
+				setTurn(turn, end)
+				ctx = context.WithValue(turn, ownedKey{}, own)
+			}
+		}
+		if !strictFitsMock(ctx, input, live, candMock, nNoAbsent) {
+			// If this earlier recording would match via absent-header excusal,
+			// preserve recorded order by falling back to the full path.
+			if hasAbsent && strictFitsMock(ctx, input, live, candMock, n) {
+				ownIx.releaseOwnedExact(ck, candIdx, candPos, false)
+				return nil, false, false, nil
+			}
+			ownIx.releaseOwnedExact(ck, candIdx, candPos, false)
+			skippedMismatch = true
+			mismatches++
+			if mismatches >= maxMismatches {
+				return nil, false, false, nil
+			}
+			scanIdx = candIdx + 1
+			continue
+		}
+		if !sameDestination(live, recordedDestination(candMock)) ||
+			len(loginHeaderDiffsFor(input, candMock, n)) > 0 ||
+			(n.noiseEngine != nil && !hasExactHostAndLoginFit([]*models.Mock{candMock}, input, live, n)) ||
+			(!startupCutoff.IsZero() && candMock.Spec.Metadata[models.BootEpochMetadataKey] != "") ||
+			(redacting && (pathHasRedactedSegment(candMock) || mockMayHaveMaskedURL(candMock))) {
+			ownIx.releaseOwnedExact(ck, candIdx, candPos, false)
+			return nil, false, false, nil
+		}
+		if !integrations.CanStopExactWalk(integrations.ExactWalkStopInput{
+			ExactMatch:            true,
+			Unused:                true,
+			BestScope:             true,
+			RecordedOrder:         true,
+			LoginSatisfied:        true,
+			ConnectionSatisfied:   true,
+			WholeWalkRequired:     httpCompareBypassFastPaths.Load(),
+			LaterTieBreakerActive: false,
+		}) {
+			ownIx.releaseOwnedExact(ck, candIdx, candPos, false)
+			return nil, false, false, nil
+		}
+		strictVisits.Add(1)
+		sv, answered, claimRetry, sErr := h.strictServeFitsMode(ctx, input, live, []*models.Mock{candMock}, own, db, n, statefulMocks, true)
+		if sErr != nil {
+			ownIx.releaseOwnedExact(ck, candIdx, candPos, false)
+			return nil, false, true, sErr
+		}
+		if sv != nil {
+			ownIx.releaseOwnedExact(ck, candIdx, candPos, !skippedMismatch && !skippedBusy)
+			return sv, false, true, nil
+		}
+		if claimRetry {
+			ownIx.releaseOwnedExact(ck, candIdx, candPos, !skippedMismatch && !skippedBusy)
+			retries++
+			if retries < maxClaimRetry {
+				scanIdx = candIdx + 1
+				continue
+			}
+			return nil, true, true, nil
+		}
+		ownIx.releaseOwnedExact(ck, candIdx, candPos, false)
+		if answered != nil {
+			return nil, false, false, nil
+		}
+		return nil, false, false, nil
+	}
+	return nil, false, false, nil
 }
 
 // sameRecordedHTTPPlainRequest reports whether a and b have identical

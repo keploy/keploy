@@ -217,6 +217,96 @@ type strictOwned struct {
 	// equalLeaf caches per-route raw equal-leaf inverted buckets (single-flight,
 	// ctx-aware) over fixed recording pointers.
 	equalLeaf equalLeafBucketCache
+	// ownedExactMu guards ownedExactCursor and ownedInFlight for O(1)
+	// non-colliding exact-match reservation across concurrent in-test callers
+	// on immutable curOwned slices (scoped to one open test view).
+	ownedExactMu     sync.Mutex
+	ownedExactCursor map[ownedSliceKey]int
+	ownedInFlight    map[int]struct{}
+}
+
+type ownedSliceKey struct {
+	first  *int
+	length int
+}
+
+// reserveNextOwnedExact finds the earliest non-spent, non-in-flight position
+// in at starting from max(startIdx, cursor), reserves its curOwned index in
+// ownedInFlight, and advances the monotonic cursor past any confirmed-spent
+// prefix so concurrent callers claim distinct indices in O(1) without racing
+// on mock 0.
+func (o *strictOwned) reserveNextOwnedExact(
+	ck ownedSliceKey,
+	at []int,
+	owned []*models.Mock,
+	startIdx int,
+	allowAdvance bool,
+	mockSpent func(string) bool,
+	spent func(*models.Mock) bool,
+) (idx int, pos int, m *models.Mock, skippedBusy bool, ok bool) {
+	o.ownedExactMu.Lock()
+	defer o.ownedExactMu.Unlock()
+	cur := o.ownedExactCursor[ck]
+	if cur < 0 || cur > len(at) {
+		cur = 0
+	}
+	i := startIdx
+	if i < cur {
+		i = cur
+	}
+	advancing := allowAdvance && i == cur
+	for i < len(at) {
+		p := at[i]
+		cand := owned[p]
+		if cand == nil || mockSpent(cand.Name) || spent(cand) {
+			i++
+			if advancing {
+				cur = i
+			}
+			continue
+		}
+		if _, busy := o.ownedInFlight[p]; busy {
+			skippedBusy = true
+			advancing = false
+			i++
+			continue
+		}
+		if advancing && cur > o.ownedExactCursor[ck] {
+			if o.ownedExactCursor == nil {
+				o.ownedExactCursor = make(map[ownedSliceKey]int, 4)
+			}
+			o.ownedExactCursor[ck] = cur
+		}
+		if o.ownedInFlight == nil {
+			o.ownedInFlight = make(map[int]struct{}, 8)
+		}
+		o.ownedInFlight[p] = struct{}{}
+		return i, p, cand, skippedBusy, true
+	}
+	if advancing && cur > o.ownedExactCursor[ck] {
+		if o.ownedExactCursor == nil {
+			o.ownedExactCursor = make(map[ownedSliceKey]int, 4)
+		}
+		o.ownedExactCursor[ck] = cur
+	}
+	return i, -1, nil, skippedBusy, false
+}
+
+// releaseOwnedExact releases pos from ownedInFlight and, when advanceCursor is
+// true (the recording was confirmed answered or spent with no skipped entries
+// ahead of idx), advances ownedExactCursor[ck] past idx.
+func (o *strictOwned) releaseOwnedExact(ck ownedSliceKey, idx, pos int, advanceCursor bool) {
+	o.ownedExactMu.Lock()
+	delete(o.ownedInFlight, pos)
+	if advanceCursor {
+		if o.ownedExactCursor == nil {
+			o.ownedExactCursor = make(map[ownedSliceKey]int, 4)
+		}
+		if idx+1 > o.ownedExactCursor[ck] {
+			o.ownedExactCursor[ck] = idx + 1
+		}
+	}
+	o.ownedExactMu.Unlock()
 }
 
 func (o *strictOwned) queryBucketFor(key string, entries []*models.Mock, exact []int, urlNoise []*regexp.Regexp) *queryBucket {
