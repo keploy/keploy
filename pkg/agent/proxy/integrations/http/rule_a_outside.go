@@ -19,6 +19,48 @@ import (
 	"go.uber.org/zap"
 )
 
+// httpRuleAWriteDiffHasPlainEntityOrEcho reports whether any dynamicval-different
+// diff in diffs (plain numbers or words, excluding UUIDs, long hex, random
+// tokens, timestamps, clock-shifted dates, JSON-RPC root id, counters, and
+// non-entity ephemeral fields) either names a plain entity ID field or has its
+// recorded value echoed in m's response body.
+func httpRuleAWriteDiffHasPlainEntityOrEcho(mockDb integrations.MockMemDb, input *req, m *models.Mock, diffs []strictField) bool {
+	if len(diffs) == 0 {
+		return false
+	}
+	opts := integrations.DynamicValOptions(mockDb, recordedTimestampOf(m))
+	if opts.Now.IsZero() {
+		opts.Now = integrations.AppClockNow(mockDb, time.Now())
+	}
+	jsonRPCChecked := false
+	jsonRPCBoth := false
+	for _, f := range diffs {
+		single := []strictField{f}
+		if allDiffsAreNonEntityEphemeral(single) || isOutsideCounterFieldPath(f.diff.Path) {
+			continue
+		}
+		rec := strings.TrimSpace(unquoteStrictDiffVal(f.diff.Expected))
+		live := strings.TrimSpace(unquoteStrictDiffVal(f.diff.Actual))
+		fieldOpts := opts
+		fieldOpts.FieldName = f.diff.Path
+		if f.diff.Path == "body.id" {
+			if !jsonRPCChecked {
+				jsonRPCChecked = true
+				jsonRPCBoth = bodiesAreJSONRPCObjects(m.Spec.HTTPReq, input)
+			}
+			fieldOpts.JSONRPCRootID = jsonRPCBoth
+		}
+		v, _, _ := dynamicval.MatchFieldValueVerdict(f.diff.Path, rec, live, fieldOpts)
+		if v != dynamicval.VerdictDifferent || dynamicval.SameClockDistance(rec, live, fieldOpts) {
+			continue
+		}
+		if anyDiffIsPlainEntityIDField(single) || responseEchoesRecordedDiffValue(m, single) {
+			return true
+		}
+	}
+	return false
+}
+
 // filterSameRecordedBody returns the subset of fits whose recorded request body
 // is byte-equal to chosen's recorded request body, preserving slice order.
 func filterSameRecordedBody(fits []*models.Mock, chosen *models.Mock) []*models.Mock {
@@ -1137,6 +1179,11 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 			enforceSingle := isReadOnlyCall || !exactURL
 			if !h.allowOutsideChangedValueForMockWithPoolAndDataFree(ctx, mockDb, input, live, m, n, servedTracker, enforceSingle, cands, shapeDataFree, readMemo) {
 				continue
+			}
+			if isNarrowOutsideHTTPWrite(input) && len(chosenTier) > 1 && !shapeDataFree && !isHTTPDataFreeWrite(input, m) {
+				if diffs := strictDiff(ctx, input, live, m, n); httpRuleAWriteDiffHasPlainEntityOrEcho(mockDb, input, m, diffs) {
+					continue
+				}
 			}
 			filteredTier = append(filteredTier, m)
 		}

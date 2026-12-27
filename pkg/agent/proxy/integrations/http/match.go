@@ -4165,7 +4165,19 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 							if (outsideCall || isTrackerAheadStore(mockDb)) && hasOutsideGuardPhaseInfo(mockDb) {
 								if isReadOnlyHTTPInput(input) || isReadOnlyHTTPMock(m) {
 									if !h.outsideDiffsAllowedForReadInGapWithMemo(ctx, mockDb, input, liveDest, m, strictN, schemaMatched, readMemo) {
-										continue
+										recPath, hasRecPath := recordedURLPath(m.Spec.HTTPReq.URL)
+										allowSole := hasRecPath && input.url != nil && recPath != input.url.Path &&
+											solePathValue &&
+											soleOutsideCandidateForSingleValue(mockDb, m, true) &&
+											integrations.AllowSingleRecordedOutsideValue(mockDb, m)
+										if allowSole {
+											if exactInSet, _ := findExactHTTPMatchInRecordedSet(mockDb, input, liveDest); exactInSet {
+												allowSole = false
+											}
+										}
+										if !allowSole {
+											continue
+										}
 									}
 								} else if isNarrowOutsideHTTPWrite(input) && !exactMatchingForCtx(ctx, mockDb) {
 									// Let filterOutsideChangedWriteCandidatesWithPause ->
