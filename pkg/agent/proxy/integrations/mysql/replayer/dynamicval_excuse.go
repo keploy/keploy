@@ -1607,6 +1607,7 @@ func unclaimMySQLOutsideChangedMock(mockDb integrations.MockMemDb, mockName stri
 	state.mu.Lock()
 	delete(state.outsideChangedUsed, mockName)
 	state.mu.Unlock()
+	releaseMySQLStartWriteInOpenTest(mockDb, mockName)
 }
 
 // noteMySQLOutsideLastRead remembers the last response served to an exact read

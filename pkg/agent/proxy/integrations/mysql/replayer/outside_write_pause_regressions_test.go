@@ -3,6 +3,7 @@ package replayer_test
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"testing"
 	"time"
 
@@ -706,5 +707,535 @@ func TestMySQL_StartHeartbeatOncePreparedAndText(t *testing.T) {
 				}
 			})
 		}
+	}
+
+	// B3 regressions: 13-digit ms epoch (int64 + string) and nomap (!hasSched).
+	type hbFormat struct {
+		name      string
+		isText    bool
+		isInt64MS bool
+		nomap     bool
+	}
+	extraCases := []hbFormat{
+		{name: "ms_epoch_int64/prepared", isText: false, isInt64MS: true, nomap: false},
+		{name: "ms_epoch_string/prepared", isText: false, isInt64MS: false, nomap: false},
+		{name: "ms_epoch/text", isText: true, isInt64MS: true, nomap: false},
+		{name: "nomap_ms_epoch_int64/prepared", isText: false, isInt64MS: true, nomap: true},
+		{name: "nomap_iso/prepared", isText: false, isInt64MS: false, nomap: true},
+		{name: "nomap_ms_epoch/text", isText: true, isInt64MS: true, nomap: true},
+	}
+	for _, tc := range extraCases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			recMS := startTS.UnixMilli()
+			recMSStr := strconv.FormatInt(recMS, 10)
+			var startMock *models.Mock
+			switch {
+			case tc.isText:
+				startMock = mkPauseQueryMock(
+					"hb-start-extra",
+					fmt.Sprintf("UPDATE hb_ms SET seen_at = %d, n = n + 1 WHERE app = 'a1'", recMS),
+					0, 1, 0x0002, startTS, nil,
+				)
+			case tc.isInt64MS:
+				startMock = mkPauseExecMock(
+					"hb-start-extra",
+					prepSQL,
+					[]mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeLongLong), Value: recMS},
+						{Type: uint16(mysql.FieldTypeString), Value: "a1"},
+					},
+					0, 1, 0x0002, startTS, nil,
+				)
+			case tc.nomap:
+				startMock = mkPauseExecMock(
+					"hb-start-extra",
+					prepSQL,
+					[]mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeString), Value: recNow},
+						{Type: uint16(mysql.FieldTypeString), Value: "a1"},
+					},
+					0, 1, 0x0002, startTS, nil,
+				)
+			default:
+				startMock = mkPauseExecMock(
+					"hb-start-extra",
+					prepSQL,
+					[]mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeString), Value: recMSStr},
+						{Type: uint16(mysql.FieldTypeString), Value: "a1"},
+					},
+					0, 1, 0x0002, startTS, nil,
+				)
+			}
+			startMock.Spec.Metadata["type"] = "mocks"
+
+			tests := make([]*models.Mock, 4)
+			windows := make([]models.TestWindow, 4)
+			all := []*models.Mock{startMock}
+			for i := 0; i < 4; i++ {
+				ws := recBase.Add(time.Duration(10+i*20) * time.Second)
+				we := ws.Add(4 * time.Second)
+				tm := mkAutoLearnQueryMock(fmt.Sprintf("own-extra-t%d", i+1), fmt.Sprintf("SELECT %d", i+1), 1, ws.Add(time.Second))
+				tm.Spec.Metadata["database"] = "shop"
+				tm.TestModeInfo.Lifetime = models.LifetimePerTest
+				tests[i] = tm
+				windows[i] = models.TestWindow{TestCase: fmt.Sprintf("T%d", i+1), Start: ws, End: we}
+				all = append(all, tm)
+			}
+
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveBase, true })
+			if !tc.nomap {
+				mm.SeedRecordedWindows(windows)
+			}
+			mm.SetMocksWithWindow(nil, all, models.BaseTime, recBase.Add(time.Hour))
+			mm.ServeExactPool(models.PoolKeyNone, []string{startMock.Name})
+			ks := dynamicval.NewKnownSet()
+			ks.Freeze()
+			mm.SetInboundOrigin(ks, false)
+
+			callHB := func(offsetSec int, app string) (*mysql.Response, bool, string, error) {
+				ts := liveBase.Add(time.Duration(offsetSec) * time.Second)
+				switch {
+				case tc.isText:
+					req, dc := mkPauseQueryLive(fmt.Sprintf("UPDATE hb_ms SET seen_at = %d, n = n + 1 WHERE app = '%s'", ts.UnixMilli(), app))
+					return replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+				case tc.isInt64MS:
+					req, dc := mkPauseExecLive(prepSQL, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeLongLong), Value: ts.UnixMilli()},
+						{Type: uint16(mysql.FieldTypeString), Value: app},
+					})
+					return replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+				case tc.nomap:
+					req, dc := mkPauseExecLive(prepSQL, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeString), Value: ts.Format("2006-01-02 15:04:05.000")},
+						{Type: uint16(mysql.FieldTypeString), Value: app},
+					})
+					return replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+				default:
+					req, dc := mkPauseExecLive(prepSQL, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeString), Value: strconv.FormatInt(ts.UnixMilli(), 10)},
+						{Type: uint16(mysql.FieldTypeString), Value: app},
+					})
+					return replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+				}
+			}
+
+			if resp, ok, miss, err := callHB(1, "a1"); err != nil || !ok || resp == nil {
+				t.Fatalf("app-start heartbeat must be answered: ok=%v err=%v miss=%s", ok, err, miss)
+			}
+			for i := 0; i < 4; i++ {
+				tName := fmt.Sprintf("T%d", i+1)
+				mm.ServeExactWorker([]string{startMock.Name})
+				mm.ServeExactTest(tName, []*models.Mock{tests[i]})
+
+				resp, ok, miss, err := callHB(10+i*10, "a1")
+				if err != nil || !ok || resp == nil {
+					t.Fatalf("%s first heartbeat must be answered: ok=%v err=%v miss=%s", tName, ok, err, miss)
+				}
+				if badResp, badOK, _, badErr := callHB(11+i*10, "other-app"); badErr != nil || (badOK && badResp != nil) {
+					t.Fatalf("%s different app value must be refused: ok=%v err=%v", tName, badOK, badErr)
+				}
+				if dupResp, dupOK, _, dupErr := callHB(12+i*10, "a1"); dupErr != nil || (dupOK && dupResp != nil) {
+					t.Fatalf("%s second heartbeat in same test must not answer more than once: ok=%v err=%v", tName, dupOK, dupErr)
+				}
+				mm.ReleaseExactTest(tName, windows[i].End)
+			}
+		})
+	}
+}
+
+// TestMySQL_BetweenTestsDataWriteChangedValues_TwoWorkersAndRowKey verifies:
+//   - Two workers/tenants sharing a between-tests UPDATE/INSERT shape do not
+//     poison each other via a call-wide known-value flag (orders' own call
+//     still answers with orders' recording while a known recorded value on the
+//     differing payload slot stays refused).
+//   - An UPDATE whose SET slot and WHERE row-key slot both differ (including
+//     reordered SET assignments) MUST be refused rather than serving another
+//     row's recording.
+func TestMySQL_BetweenTestsDataWriteChangedValues_TwoWorkersAndRowKey(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	liveBase := recBase.Add(24 * time.Hour)
+	p1TS := recBase.Add(15 * time.Second)
+
+	setupPause1 := func(t *testing.T, mocks []*models.Mock) *proxy.MockManager {
+		t.Helper()
+		names := make([]string, len(mocks))
+		for i, m := range mocks {
+			m.Spec.Metadata["type"] = "mocks"
+			names[i] = m.Name
+		}
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveBase, true })
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "T1", Start: recBase.Add(8 * time.Second), End: recBase.Add(12 * time.Second)},
+			{TestCase: "T2", Start: recBase.Add(28 * time.Second), End: recBase.Add(32 * time.Second)},
+		})
+		mm.SetMocksWithWindow(nil, mocks, models.BaseTime, recBase.Add(time.Hour))
+		mm.ServeExactTest("T1", nil)
+		mm.ReleaseExactTest("T1", recBase.Add(12*time.Second))
+		mm.ServeExactPool("gap-1", names)
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+		return mm
+	}
+
+	t.Run("two_workers_update/text", func(t *testing.T) {
+		r1 := mkPauseQueryMock("w-billing", "UPDATE worker_stats SET note = 'alpha' WHERE worker = 'billing'", 101, 1, 0x0002, p1TS, nil)
+		r2 := mkPauseQueryMock("w-orders", "UPDATE worker_stats SET note = 'beta' WHERE worker = 'orders'", 202, 1, 0x0002, p1TS.Add(time.Second), nil)
+		mm := setupPause1(t, []*models.Mock{r1, r2})
+
+		// Orders sends a new plain word: must NOT be poisoned by billing's row
+		// differing on worker='orders' (which is in the known value set).
+		req, dc := mkPauseQueryLive("UPDATE worker_stats SET note = 'gamma' WHERE worker = 'orders'")
+		resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+		if err != nil || !ok || resp == nil {
+			t.Fatalf("orders changed-value UPDATE must be answered, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+		if got := okLastIDOf(resp); got != 202 {
+			t.Fatalf("expected orders recording LastInsertID=202, got %d", got)
+		}
+	})
+
+	t.Run("two_workers_update/prepared", func(t *testing.T) {
+		const sql = "UPDATE worker_stats SET note = ? WHERE worker = ?"
+		r1 := mkPauseExecMock("wp-billing", sql, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "alpha"},
+			{Type: uint16(mysql.FieldTypeString), Value: "billing"},
+		}, 101, 1, 0x0002, p1TS, nil)
+		r2 := mkPauseExecMock("wp-orders", sql, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "beta"},
+			{Type: uint16(mysql.FieldTypeString), Value: "orders"},
+		}, 202, 1, 0x0002, p1TS.Add(time.Second), nil)
+		mm := setupPause1(t, []*models.Mock{r1, r2})
+
+		req, dc := mkPauseExecLive(sql, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "gamma"},
+			{Type: uint16(mysql.FieldTypeString), Value: "orders"},
+		})
+		resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+		if err != nil || !ok || resp == nil {
+			t.Fatalf("orders prepared UPDATE must be answered, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+		if got := okLastIDOf(resp); got != 202 {
+			t.Fatalf("expected orders recording LastInsertID=202, got %d", got)
+		}
+	})
+
+	t.Run("two_workers_insert/text", func(t *testing.T) {
+		r1 := mkPauseQueryMock("i-billing", "INSERT INTO events (svc, note) VALUES ('billing', 'alpha')", 301, 1, 0x0002, p1TS, nil)
+		r2 := mkPauseQueryMock("i-orders", "INSERT INTO events (svc, note) VALUES ('orders', 'beta')", 302, 1, 0x0002, p1TS.Add(time.Second), nil)
+		mm := setupPause1(t, []*models.Mock{r1, r2})
+
+		req, dc := mkPauseQueryLive("INSERT INTO events (svc, note) VALUES ('orders', 'gamma')")
+		resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+		if err != nil || !ok || resp == nil {
+			t.Fatalf("orders changed-value INSERT must be answered, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+		if got := okLastIDOf(resp); got != 302 {
+			t.Fatalf("expected orders recording LastInsertID=302, got %d", got)
+		}
+	})
+
+	t.Run("two_workers_insert/prepared", func(t *testing.T) {
+		const sql = "INSERT INTO events (svc, note) VALUES (?, ?)"
+		r1 := mkPauseExecMock("ip-billing", sql, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "billing"},
+			{Type: uint16(mysql.FieldTypeString), Value: "alpha"},
+		}, 301, 1, 0x0002, p1TS, nil)
+		r2 := mkPauseExecMock("ip-orders", sql, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "orders"},
+			{Type: uint16(mysql.FieldTypeString), Value: "beta"},
+		}, 302, 1, 0x0002, p1TS.Add(time.Second), nil)
+		mm := setupPause1(t, []*models.Mock{r1, r2})
+
+		req, dc := mkPauseExecLive(sql, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "orders"},
+			{Type: uint16(mysql.FieldTypeString), Value: "gamma"},
+		})
+		resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+		if err != nil || !ok || resp == nil {
+			t.Fatalf("orders prepared INSERT must be answered, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+		if got := okLastIDOf(resp); got != 302 {
+			t.Fatalf("expected orders recording LastInsertID=302, got %d", got)
+		}
+	})
+
+	t.Run("row_key_mismatch_after_set_diff/text", func(t *testing.T) {
+		r1 := mkPauseQueryMock("row-1", "UPDATE cust_notes SET note = 'alpha' WHERE id = 1", 11, 1, 0x0002, p1TS, nil)
+		mm := setupPause1(t, []*models.Mock{r1})
+
+		req, dc := mkPauseQueryLive("UPDATE cust_notes SET note = 'gamma' WHERE id = 2")
+		resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+		if err != nil || (ok && resp != nil) {
+			t.Fatalf("UPDATE with different WHERE id=2 must be refused (must not serve id=1), got ok=%v err=%v", ok, err)
+		}
+	})
+
+	t.Run("row_key_mismatch_after_set_diff/prepared", func(t *testing.T) {
+		const sql = "UPDATE cust_notes SET note = ? WHERE id = ?"
+		r1 := mkPauseExecMock("rowp-1", sql, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "alpha"},
+			{Type: uint16(mysql.FieldTypeLongLong), Value: int64(1)},
+		}, 11, 1, 0x0002, p1TS, nil)
+		mm := setupPause1(t, []*models.Mock{r1})
+
+		req, dc := mkPauseExecLive(sql, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "gamma"},
+			{Type: uint16(mysql.FieldTypeLongLong), Value: int64(2)},
+		})
+		resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+		if err != nil || (ok && resp != nil) {
+			t.Fatalf("prepared UPDATE with different WHERE id=2 must be refused, got ok=%v err=%v", ok, err)
+		}
+	})
+
+	t.Run("row_key_mismatch_reordered_set/text", func(t *testing.T) {
+		r1 := mkPauseQueryMock("rowr-1", "UPDATE cust_notes SET tag = 'x', note = 'alpha' WHERE id = 1", 11, 1, 0x0002, p1TS, nil)
+		mm := setupPause1(t, []*models.Mock{r1})
+
+		req, dc := mkPauseQueryLive("UPDATE cust_notes SET note = 'gamma', tag = 'x' WHERE id = 2")
+		resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+		if err != nil || (ok && resp != nil) {
+			t.Fatalf("reordered-SET UPDATE with different WHERE id=2 must be refused, got ok=%v err=%v", ok, err)
+		}
+	})
+
+	// cc2 B1: 1 recording left per owner (cpu/mem), single recording, and
+	// upsert with identical LastInsertID (AsToday), in gap and at app start.
+	for _, atStart := range []bool{false, true} {
+		phase := "gap"
+		recTS := p1TS
+		if atStart {
+			phase = "app_start"
+			recTS = recBase.Add(1 * time.Second)
+		}
+		setupPhase := func(t *testing.T, mocks []*models.Mock) *proxy.MockManager {
+			t.Helper()
+			names := make([]string, len(mocks))
+			for i, m := range mocks {
+				m.Spec.Metadata["type"] = "mocks"
+				names[i] = m.Name
+			}
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveBase, true })
+			mm.SeedRecordedWindows([]models.TestWindow{
+				{TestCase: "T1", Start: recBase.Add(8 * time.Second), End: recBase.Add(12 * time.Second)},
+				{TestCase: "T2", Start: recBase.Add(28 * time.Second), End: recBase.Add(32 * time.Second)},
+			})
+			mm.SetMocksWithWindow(nil, mocks, models.BaseTime, recBase.Add(time.Hour))
+			if atStart {
+				mm.ServeExactPool(models.PoolKeyNone, names)
+			} else {
+				mm.ServeExactTest("T1", nil)
+				mm.ReleaseExactTest("T1", recBase.Add(12*time.Second))
+				mm.ServeExactPool("gap-1", names)
+			}
+			ks := dynamicval.NewKnownSet()
+			ks.Freeze()
+			mm.SetInboundOrigin(ks, false)
+			return mm
+		}
+
+		t.Run("one_left_cpu_mem/"+phase+"/text", func(t *testing.T) {
+			rCPU := mkPauseQueryMock("m-cpu", "INSERT INTO metrics (name, value) VALUES ('cpu', 12.5)", 101, 1, 0x0002, recTS, nil)
+			rMem := mkPauseQueryMock("m-mem", "INSERT INTO metrics (name, value) VALUES ('mem', 40.1)", 102, 1, 0x0002, recTS.Add(time.Second), nil)
+			mm := setupPhase(t, []*models.Mock{rCPU, rMem})
+
+			req1, dc1 := mkPauseQueryLive("INSERT INTO metrics (name, value) VALUES ('cpu', 13.7)")
+			resp1, ok1, miss1, err1 := replayer.MatchForTest(ctx, zap.NewNop(), req1, mm, dc1)
+			if err1 != nil || !ok1 || resp1 == nil || okLastIDOf(resp1) != 101 {
+				t.Fatalf("cpu must get 101, got ok=%v id=%d err=%v miss=%s", ok1, okLastIDOf(resp1), err1, miss1)
+			}
+			req2, dc2 := mkPauseQueryLive("INSERT INTO metrics (name, value) VALUES ('mem', 41.9)")
+			resp2, ok2, miss2, err2 := replayer.MatchForTest(ctx, zap.NewNop(), req2, mm, dc2)
+			if err2 != nil || !ok2 || resp2 == nil || okLastIDOf(resp2) != 102 {
+				t.Fatalf("mem must get 102, got ok=%v id=%d err=%v miss=%s", ok2, okLastIDOf(resp2), err2, miss2)
+			}
+		})
+
+		t.Run("one_left_cpu_mem/"+phase+"/prepared", func(t *testing.T) {
+			const sql = "INSERT INTO metrics (name, value) VALUES (?, ?)"
+			rCPU := mkPauseExecMock("mp-cpu", sql, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeString), Value: "cpu"},
+				{Type: uint16(mysql.FieldTypeDouble), Value: float64(12.5)},
+			}, 101, 1, 0x0002, recTS, nil)
+			rMem := mkPauseExecMock("mp-mem", sql, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeString), Value: "mem"},
+				{Type: uint16(mysql.FieldTypeDouble), Value: float64(40.1)},
+			}, 102, 1, 0x0002, recTS.Add(time.Second), nil)
+			mm := setupPhase(t, []*models.Mock{rCPU, rMem})
+
+			req1, dc1 := mkPauseExecLive(sql, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeString), Value: "cpu"},
+				{Type: uint16(mysql.FieldTypeDouble), Value: float64(13.7)},
+			})
+			resp1, ok1, miss1, err1 := replayer.MatchForTest(ctx, zap.NewNop(), req1, mm, dc1)
+			if err1 != nil || !ok1 || resp1 == nil || okLastIDOf(resp1) != 101 {
+				t.Fatalf("cpu prepared must get 101, got ok=%v id=%d err=%v miss=%s", ok1, okLastIDOf(resp1), err1, miss1)
+			}
+			req2, dc2 := mkPauseExecLive(sql, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeString), Value: "mem"},
+				{Type: uint16(mysql.FieldTypeDouble), Value: float64(41.9)},
+			})
+			resp2, ok2, miss2, err2 := replayer.MatchForTest(ctx, zap.NewNop(), req2, mm, dc2)
+			if err2 != nil || !ok2 || resp2 == nil || okLastIDOf(resp2) != 102 {
+				t.Fatalf("mem prepared must get 102, got ok=%v id=%d err=%v miss=%s", ok2, okLastIDOf(resp2), err2, miss2)
+			}
+		})
+
+		t.Run("single_rec_and_same_id_upsert/"+phase+"/text", func(t *testing.T) {
+			r1 := mkPauseQueryMock("s-1", "INSERT INTO metrics_one (name, value) VALUES ('cpu', 12.5)", 101, 1, 0x0002, recTS, nil)
+			mm1 := setupPhase(t, []*models.Mock{r1})
+			req1, dc1 := mkPauseQueryLive("INSERT INTO metrics_one (name, value) VALUES ('cpu', 13.7)")
+			resp1, ok1, miss1, err1 := replayer.MatchForTest(ctx, zap.NewNop(), req1, mm1, dc1)
+			if err1 != nil || !ok1 || resp1 == nil || okLastIDOf(resp1) != 101 {
+				t.Fatalf("single rec must get 101, got ok=%v id=%d err=%v miss=%s", ok1, okLastIDOf(resp1), err1, miss1)
+			}
+
+			u1 := mkPauseQueryMock("u-1", "INSERT INTO metrics_up (name, value) VALUES ('cpu', 12.5) ON DUPLICATE KEY UPDATE value = 12.5", 501, 1, 0x0002, recTS, nil)
+			u2 := mkPauseQueryMock("u-2", "INSERT INTO metrics_up (name, value) VALUES ('cpu', 14.2) ON DUPLICATE KEY UPDATE value = 14.2", 501, 1, 0x0002, recTS.Add(time.Second), nil)
+			mm2 := setupPhase(t, []*models.Mock{u1, u2})
+			req2, dc2 := mkPauseQueryLive("INSERT INTO metrics_up (name, value) VALUES ('cpu', 13.7) ON DUPLICATE KEY UPDATE value = 13.7")
+			resp2, ok2, miss2, err2 := replayer.MatchForTest(ctx, zap.NewNop(), req2, mm2, dc2)
+			if err2 != nil || !ok2 || resp2 == nil || okLastIDOf(resp2) != 501 {
+				t.Fatalf("same-id upsert must get 501, got ok=%v id=%d err=%v miss=%s", ok2, okLastIDOf(resp2), err2, miss2)
+			}
+		})
+	}
+
+	// cc2 B2: A, A, B in gap 1 (with gap 2 recordings also staged) -- second A
+	// must NOT steal B's recording, and B must then receive its own recording.
+	t.Run("aab_second_a_does_not_steal_b/text", func(t *testing.T) {
+		p2TS := recBase.Add(35 * time.Second)
+		mocks := []*models.Mock{
+			mkPauseQueryMock("a1", "INSERT INTO metrics_aab (name, value) VALUES ('cpu', 12.5)", 101, 1, 0x0002, p1TS, nil),
+			mkPauseQueryMock("b1", "INSERT INTO metrics_aab (name, value) VALUES ('mem', 40.1)", 102, 1, 0x0002, p1TS.Add(time.Second), nil),
+			mkPauseQueryMock("a2", "INSERT INTO metrics_aab (name, value) VALUES ('cpu', 14.2)", 201, 1, 0x0002, p2TS, nil),
+			mkPauseQueryMock("b2", "INSERT INTO metrics_aab (name, value) VALUES ('mem', 42.3)", 202, 1, 0x0002, p2TS.Add(time.Second), nil),
+		}
+		mm := setupPause1(t, mocks)
+
+		reqA1, dcA1 := mkPauseQueryLive("INSERT INTO metrics_aab (name, value) VALUES ('cpu', 13.7)")
+		respA1, okA1, missA1, errA1 := replayer.MatchForTest(ctx, zap.NewNop(), reqA1, mm, dcA1)
+		if errA1 != nil || !okA1 || respA1 == nil || okLastIDOf(respA1) != 101 {
+			t.Fatalf("first A must get 101, got ok=%v id=%d err=%v miss=%s", okA1, okLastIDOf(respA1), errA1, missA1)
+		}
+		reqA2, dcA2 := mkPauseQueryLive("INSERT INTO metrics_aab (name, value) VALUES ('cpu', 13.9)")
+		respA2, okA2, _, errA2 := replayer.MatchForTest(ctx, zap.NewNop(), reqA2, mm, dcA2)
+		if errA2 != nil || (okA2 && respA2 != nil) {
+			t.Fatalf("second A must NOT steal B's recording (must refuse), got ok=%v id=%d err=%v", okA2, okLastIDOf(respA2), errA2)
+		}
+		reqB, dcB := mkPauseQueryLive("INSERT INTO metrics_aab (name, value) VALUES ('mem', 41.9)")
+		respB, okB, missB, errB := replayer.MatchForTest(ctx, zap.NewNop(), reqB, mm, dcB)
+		if errB != nil || !okB || respB == nil || okLastIDOf(respB) != 102 {
+			t.Fatalf("B must still get 102 after second A, got ok=%v id=%d err=%v miss=%s", okB, okLastIDOf(respB), errB, missB)
+		}
+	})
+
+	t.Run("aab_second_a_does_not_steal_b/prepared", func(t *testing.T) {
+		const sql = "INSERT INTO metrics_aab (name, value) VALUES (?, ?)"
+		p2TS := recBase.Add(35 * time.Second)
+		mocks := []*models.Mock{
+			mkPauseExecMock("ap1", sql, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "cpu"}, {Type: uint16(mysql.FieldTypeDouble), Value: float64(12.5)}}, 101, 1, 0x0002, p1TS, nil),
+			mkPauseExecMock("bp1", sql, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "mem"}, {Type: uint16(mysql.FieldTypeDouble), Value: float64(40.1)}}, 102, 1, 0x0002, p1TS.Add(time.Second), nil),
+			mkPauseExecMock("ap2", sql, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "cpu"}, {Type: uint16(mysql.FieldTypeDouble), Value: float64(14.2)}}, 201, 1, 0x0002, p2TS, nil),
+			mkPauseExecMock("bp2", sql, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "mem"}, {Type: uint16(mysql.FieldTypeDouble), Value: float64(42.3)}}, 202, 1, 0x0002, p2TS.Add(time.Second), nil),
+		}
+		mm := setupPause1(t, mocks)
+
+		reqA1, dcA1 := mkPauseExecLive(sql, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "cpu"}, {Type: uint16(mysql.FieldTypeDouble), Value: float64(13.7)}})
+		respA1, okA1, missA1, errA1 := replayer.MatchForTest(ctx, zap.NewNop(), reqA1, mm, dcA1)
+		if errA1 != nil || !okA1 || respA1 == nil || okLastIDOf(respA1) != 101 {
+			t.Fatalf("first A prepared must get 101, got ok=%v id=%d err=%v miss=%s", okA1, okLastIDOf(respA1), errA1, missA1)
+		}
+		reqA2, dcA2 := mkPauseExecLive(sql, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "cpu"}, {Type: uint16(mysql.FieldTypeDouble), Value: float64(13.9)}})
+		respA2, okA2, _, errA2 := replayer.MatchForTest(ctx, zap.NewNop(), reqA2, mm, dcA2)
+		if errA2 != nil || (okA2 && respA2 != nil) {
+			t.Fatalf("second A prepared must NOT steal B's recording, got ok=%v id=%d err=%v", okA2, okLastIDOf(respA2), errA2)
+		}
+		reqB, dcB := mkPauseExecLive(sql, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "mem"}, {Type: uint16(mysql.FieldTypeDouble), Value: float64(41.9)}})
+		respB, okB, missB, errB := replayer.MatchForTest(ctx, zap.NewNop(), reqB, mm, dcB)
+		if errB != nil || !okB || respB == nil || okLastIDOf(respB) != 102 {
+			t.Fatalf("B prepared must still get 102, got ok=%v id=%d err=%v miss=%s", okB, okLastIDOf(respB), errB, missB)
+		}
+	})
+
+	// cc2 B3: worker write recorded inside open test T1's own window with new
+	// UUID must be served during T1 (not refused as a future-pause recording).
+	for _, isText := range []bool{true, false} {
+		proto := "prepared"
+		if isText {
+			proto = "text"
+		}
+		t.Run("worker_write_inside_open_test_own_window/"+proto, func(t *testing.T) {
+			const sql = "UPDATE jobs SET lock_token = ? WHERE queue = ?"
+			t1Start := recBase.Add(8 * time.Second)
+			t1End := recBase.Add(12 * time.Second)
+			var w1, w2 *models.Mock
+			if isText {
+				w1 = mkPauseQueryMock("wk-1", "UPDATE jobs SET lock_token = '11111111-1111-4111-8111-111111111111' WHERE queue = 'default'", 0, 1, 0x0002, t1Start.Add(1*time.Second), nil)
+				w2 = mkPauseQueryMock("wk-2", "UPDATE jobs SET lock_token = '22222222-2222-4222-8222-222222222222' WHERE queue = 'default'", 0, 1, 0x0002, t1Start.Add(2*time.Second), nil)
+			} else {
+				w1 = mkPauseExecMock("wk-1", sql, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: "11111111-1111-4111-8111-111111111111"},
+					{Type: uint16(mysql.FieldTypeString), Value: "default"},
+				}, 0, 1, 0x0002, t1Start.Add(1*time.Second), nil)
+				w2 = mkPauseExecMock("wk-2", sql, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: "22222222-2222-4222-8222-222222222222"},
+					{Type: uint16(mysql.FieldTypeString), Value: "default"},
+				}, 0, 1, 0x0002, t1Start.Add(2*time.Second), nil)
+			}
+			w1.Spec.Metadata["type"] = "mocks"
+			w2.Spec.Metadata["type"] = "mocks"
+			ownT1 := mkAutoLearnQueryMock("own-t1-wk", "SELECT 1", 1, t1Start.Add(500*time.Millisecond))
+			ownT1.Spec.Metadata["database"] = "shop"
+			ownT1.TestModeInfo.Lifetime = models.LifetimePerTest
+
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveBase, true })
+			mm.SeedRecordedWindows([]models.TestWindow{
+				{TestCase: "T1", Start: t1Start, End: t1End},
+				{TestCase: "T2", Start: recBase.Add(28 * time.Second), End: recBase.Add(32 * time.Second)},
+			})
+			mm.SetMocksWithWindow(nil, []*models.Mock{w1, w2, ownT1}, models.BaseTime, recBase.Add(time.Hour))
+			mm.ServeExactWorker([]string{w1.Name, w2.Name})
+			mm.ServeExactTest("T1", []*models.Mock{ownT1})
+			ks := dynamicval.NewKnownSet()
+			ks.Freeze()
+			mm.SetInboundOrigin(ks, false)
+
+			var (
+				resp *mysql.Response
+				ok   bool
+				miss string
+				err  error
+			)
+			if isText {
+				req, dc := mkPauseQueryLive("UPDATE jobs SET lock_token = '33333333-3333-4333-8333-333333333333' WHERE queue = 'default'")
+				resp, ok, miss, err = replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+			} else {
+				req, dc := mkPauseExecLive(sql, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: "33333333-3333-4333-8333-333333333333"},
+					{Type: uint16(mysql.FieldTypeString), Value: "default"},
+				})
+				resp, ok, miss, err = replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+			}
+			if err != nil || !ok || resp == nil {
+				t.Fatalf("worker write recorded inside T1's own window must be served during T1, got ok=%v err=%v miss=%s", ok, err, miss)
+			}
+		})
 	}
 }
