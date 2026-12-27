@@ -1287,10 +1287,21 @@ func TestExactPoolWindow_WayB_6003_MemoryAndLatencyComparison(t *testing.T) {
 //     the exact next unused recording (Way B ON == OFF).
 func TestExactPoolWindow_WayB_EvictionWholeOrNothing_PreservesOrder(t *testing.T) {
 	t.Cleanup(func() { SetWayBEqualGiantDisabledForTest(false) })
-	unregH2 := integrations.RegisterExactPoolRequestKeyKind(models.HTTP2)
-	t.Cleanup(unregH2)
-	unregGRPC := integrations.RegisterExactPoolRequestKeyKind(models.GRPC_EXPORT)
-	t.Cleanup(unregGRPC)
+	t.Cleanup(models.RegisterRequestKeys(models.HTTP2, func(m *models.Mock) []string {
+		if m == nil || m.Spec.HTTP2Req == nil {
+			return nil
+		}
+		return []string{"@call:" + m.Spec.HTTP2Req.URL}
+	}))
+	t.Cleanup(integrations.RegisterExactPoolRequestKeyKind(models.HTTP2))
+	t.Cleanup(models.RegisterRequestKeys(models.GRPC_EXPORT, func(m *models.Mock) []string {
+		if m == nil || m.Spec.GRPCReq == nil {
+			return nil
+		}
+		p := m.Spec.GRPCReq.Headers.PseudoHeaders[":path"]
+		return []string{"@call:" + p + ":" + m.Spec.GRPCReq.Body.DecodedData, "@m:" + p}
+	}))
+	t.Cleanup(integrations.RegisterExactPoolRequestKeyKind(models.GRPC_EXPORT))
 
 	base := time.Date(2026, 12, 27, 6, 0, 0, 0, time.UTC)
 	bootTs := base.Add(10 * time.Second)
@@ -1430,6 +1441,11 @@ func TestExactPoolWindow_WayB_EvictionWholeOrNothing_PreservesOrder(t *testing.T
 					}
 				}
 
+				matchPoll := func(m *models.Mock) bool {
+					_, ok := pollNameSet[m.Name]
+					return ok
+				}
+
 				// Step 1 (App start): load othA, equal giant polls, and othB.
 				mm.ServeExactPool("boot", poolNames)
 				if err := pw.EnsureCohortIn(mm, mm.activeReadView(), sp.kind, sp.othKey("A")); err != nil {
@@ -1451,7 +1467,7 @@ func TestExactPoolWindow_WayB_EvictionWholeOrNothing_PreservesOrder(t *testing.T
 				mm.ServeExactPool("gap-1", poolNames)
 				served := make([]string, 0, 50)
 				for i := 0; i < 40; i++ {
-					nm, ok := wayBServeCall(t, mm, sp.kind, sp.pollKey, func(*models.Mock) bool { return true }, false)
+					nm, ok := wayBServeCall(t, mm, sp.kind, sp.pollKey, matchPoll, false)
 					if !ok {
 						t.Fatalf("gap-1 poll %d missed (wayBOff=%v)", i, wayBOff)
 					}
@@ -1480,7 +1496,7 @@ func TestExactPoolWindow_WayB_EvictionWholeOrNothing_PreservesOrder(t *testing.T
 
 				// Step 7 (Gap 2): serve 10 more polls -> MUST get poll-00040..poll-00049.
 				for i := 0; i < 10; i++ {
-					nm, ok := wayBServeCall(t, mm, sp.kind, sp.pollKey, func(*models.Mock) bool { return true }, false)
+					nm, ok := wayBServeCall(t, mm, sp.kind, sp.pollKey, matchPoll, false)
 					if !ok {
 						t.Fatalf("gap-2 poll %d missed (wayBOff=%v)", i, wayBOff)
 					}
@@ -1566,8 +1582,11 @@ func TestExactPoolWindow_WayB_EvictionWholeOrNothing_PreservesOrder(t *testing.T
 		if err := pw.EnsureCohortIn(mm, mm.activeReadView(), models.GRPC_EXPORT, pollKey); err != nil {
 			t.Fatal(err)
 		}
+		matchPBPoll := func(m *models.Mock) bool {
+			return strings.HasPrefix(m.Name, "pb-poll-")
+		}
 		for i := 0; i < 5; i++ {
-			nm, ok := wayBServeCall(t, mm, models.GRPC_EXPORT, pollKey, func(*models.Mock) bool { return true }, false)
+			nm, ok := wayBServeCall(t, mm, models.GRPC_EXPORT, pollKey, matchPBPoll, false)
 			if !ok || nm != fmt.Sprintf("pb-poll-%05d", i) {
 				t.Fatalf("pre-evict poll %d got (%q,%v)", i, nm, ok)
 			}
@@ -1581,7 +1600,7 @@ func TestExactPoolWindow_WayB_EvictionWholeOrNothing_PreservesOrder(t *testing.T
 		if grpcRes != 0 || eqKey != "" || eqBytes != 0 {
 			t.Fatalf("Phase B must evict entire equal-giant group atomically: grpcRes=%d eqKey=%q eqBytes=%d", grpcRes, eqKey, eqBytes)
 		}
-		nm, ok := wayBServeCall(t, mm, models.GRPC_EXPORT, pollKey, func(*models.Mock) bool { return true }, false)
+		nm, ok := wayBServeCall(t, mm, models.GRPC_EXPORT, pollKey, matchPBPoll, false)
 		if !ok || nm != "pb-poll-00005" {
 			t.Fatalf("post-Phase-B-evict poll got (%q,%v), want pb-poll-00005", nm, ok)
 		}
