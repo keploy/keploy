@@ -1431,7 +1431,12 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 	}()
 	envActive := envrewrite.Active(ctx)
 	piiSuppressed := !exactMatch && httpExactMatchingSuppressed(mockDb)
+	attempts := 0
 	for {
+		attempts++
+		if attempts > 1 {
+			noteHTTPStartHerdNonShareable(ctx)
+		}
 		if ctx.Err() != nil {
 			return false, nil, nil, ctx.Err()
 		}

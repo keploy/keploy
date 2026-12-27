@@ -537,7 +537,11 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// exactForCall holds the ONE exact-vs-released decision taken
 				// once at call start on the held store and handed down across
 				// matching, excusals, and mismatch reporting.
-				exactForCall = httpStoreExactMatching(mockDb)
+				exactForCall           = httpStoreExactMatching(mockDb)
+				outsideForCall         bool
+				ambiguousRedacted      bool
+				ranHerdPath            bool
+				sharedHerdMissFollower bool
 			)
 			switch {
 			case provenswitch.ExactMatching() && opts.Learn && !integrations.LearnEnded(mockDb):
@@ -654,7 +658,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					// to be answered with, and misses saying so.
 					db, restaged = integrations.HoldToRound(mockDb, call)
 				}
-				outsideForCall := h.isHTTPOutsideTestWithCache(db, mockDb)
+				outsideForCall = h.isHTTPOutsideTestWithCache(db, mockDb)
 				exactForCall = httpStoreExactMatching(db) && !outsideForCall
 				reqCtx = withExactMatching(withOutsideTest(reqCtx, outsideForCall), exactForCall)
 				if !exactForCall {
@@ -701,51 +705,181 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 						}
 					}
 				}
-				if !ok && err == nil {
-					// Under the switch a learned correlation is never switched
-					// off; --mock-noise-detection (and legacy
-					// --schema-noise-detection) is honored by strict matching
-					// for self-generated dynamic fields while still refusing
-					// changed business values.
+				runOutsideFallbackAndMatch := func(pCtx context.Context) error {
 					detect, correlate := opts.NoiseDetection(), !opts.DisableMockCorrelation
 					if exactForCall {
 						correlate = true
 					}
-					// With the switch off a call served the recording of
-					// another call (a path that differs at an id segment,
-					// or the closest of several bodies) is reported as
-					// answered so (reportServedAnother), never as its own.
-					// how holds such an answer only for a call a pass
-					// served (each pass notes it as it returns the
-					// recording), and under the switch, where the matcher
-					// serves only a call's own recording, no pass notes
-					// one: a miss, an error and a call served its own are
-					// reported nothing. The report carries the call's
-					// round where the call was marked (call), as its miss
-					// would.
 					how = servedAs{}
-					ok, stub, diag, err = h.matchServing(reqCtx, &how, input, db, mockDb, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, detect, opts.NoiseStrict(), !opts.DisableStatefulMocks, correlate) // calling match function to match mocks
-					reportServedAnother(reqCtx, input, stub, how, call, urlNoise)
-					// A call that missed before the background could answer
-					// it asks now whether it is one of the open test's own
-					// (integrations.OwnRepeat): one is matched again as it
-					// reads the store, with the background hidden, so its
-					// miss is diagnosed as one call more than the test
-					// recorded, never against the background.
+					ok, stub, diag, err = h.matchServing(pCtx, &how, input, db, mockDb, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, detect, opts.NoiseStrict(), !opts.DisableStatefulMocks, correlate) // calling match function to match mocks
+					reportServedAnother(pCtx, input, stub, how, call, urlNoise)
 					if exactForCall && !ok && err == nil && integrations.OwnRepeat(db) {
-						ok, stub, diag, err = h.matchOf(reqCtx, input, db, mockDb, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, false, opts.NoiseStrict(), !opts.DisableStatefulMocks, correlate)
+						ok, stub, diag, err = h.matchOf(pCtx, input, db, mockDb, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, false, opts.NoiseStrict(), !opts.DisableStatefulMocks, correlate)
 					}
-					// Rule A (outside every test, after strict refusal under
-					// KEPLOY_PROVEN=1): take a non-consuming second look with
-					// 3.13.23's selection over visible HTTP recordings without
-					// marking any recording used or advancing any cursor.
-					// Never override an exhausted cursor walk (diag.answered != nil),
-					// a variable mismatch (diag.variable != nil), or a retry cycle
-					// of a learn round (integrations.LearnEnded).
 					if (exactForCall || (httpStoreExactMatching(db) && outsideForCall && (!integrations.ExactServing(db) || integrations.RecordedWindowScheduleOf(db) != nil))) && !ok && err == nil && (diag == nil || (diag.answered == nil && diag.variable == nil)) && !integrations.LearnEnded(db) && !integrations.MockReplaySession(db) && !hasURLRedaction() && (!provenswitch.On() || integrations.ExactServing(db) || integrations.RecordedWindowScheduleOf(db) != nil) && h.isHTTPOutsideTestAnyMode(db, mockDb) {
-						strictN := h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db)
-						if picked := h.selectOutsideRuleASecondLookFromStore(reqCtx, input, liveDestination(reqCtx, input), db, strictN, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic); picked != nil {
+						strictN := h.newStrictNoiseFor(pCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db)
+						if picked := h.selectOutsideRuleASecondLookFromStore(pCtx, input, liveDestination(pCtx, input), db, strictN, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic); picked != nil {
 							ok, stub, diag = true, picked, nil
+						}
+					}
+					if errors.Is(err, errAmbiguousRedactedURL) {
+						ambiguousRedacted = true
+						ok, stub, err = false, nil, nil
+					}
+					if err != nil {
+						return err
+					}
+					if !ok && !ambiguousRedacted {
+						if extra < 0 {
+							extra, extraAt, extraMatched = h.extraCallOf(pCtx, input, db, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, opts.NoiseDetection(), opts.NoiseStrict(), !opts.DisableMockCorrelation)
+						}
+						if again, yes := integrations.AnswerRepeatRead(db, extraMatched); yes {
+							h.Logger.Info("answered a repeated read once more than its test recorded it: the test's mapping names it a read recorded at least twice, every time with one answer",
+								zap.String("test", again.Test), zap.String("call", shapeSummary(request)), utils.PathTagField(models.URLPathTag(ctx, request.Method, request.URL)), zap.String("read", again.Mock.TestModeInfo.ReadMark().Name), zap.Int("recorded", again.Recorded), zap.String("mock", again.Mock.Name))
+							stub, ok, diag, lmiss, repeat = again.Mock, true, nil, nil, true
+						}
+						if !ok && !provenswitch.On() && extra > 0 && len(extraMatched) > 0 && pCtx.Err() == nil &&
+							isReadOnlyHTTPInput(input) {
+							repeatNoise := h.newStrictNoiseFor(pCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db)
+							liveDest := liveDestination(pCtx, input)
+							for _, requireSameHost := range []bool{true, false} {
+								for i := len(extraMatched) - 1; i >= 0; i-- {
+									cand := extraMatched[i]
+									if cand == nil || cand.Spec.HTTPResp == nil || models.IsMessageDelivery(cand) {
+										continue
+									}
+									sameHost := sameDestination(liveDest, recordedDestination(cand))
+									if requireSameHost != sameHost {
+										continue
+									}
+									if !cand.StatesLifetime() && !sameHost {
+										continue
+									}
+									if !hasVariables(cand) && len(strictDiff(pCtx, input, liveDest, cand, repeatNoise)) != 0 {
+										continue
+									}
+									stub, ok, diag, lmiss, repeat = cand, true, nil, nil, true
+									break
+								}
+								if ok {
+									break
+								}
+							}
+						}
+						if !ok && exactForCall && !opts.NoiseStrict() && pCtx.Err() == nil &&
+							(input.method == http.MethodGet || input.method == http.MethodHead) {
+							liveDest := liveDestination(pCtx, input)
+							if exactPrev := lookupExactLiveReadRepeat(input, liveDest, db); exactPrev != nil {
+								stub, ok, diag, lmiss, repeat = exactPrev, true, nil, nil, true
+							} else if !integrations.MockReplaySession(db) {
+								repeatNoise := h.newStrictNoiseFor(pCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db)
+								if appPrev, hit := h.lookupAppMadeLiveReadRepeat(pCtx, input, liveDest, db, repeatNoise); hit && appPrev.answered != nil {
+									remPool, _ := db.GetPerTestMocksInWindow()
+									if h.selectNextUnusedAppMadeRepeatMock(pCtx, appPrev.rec, FilterHTTPMocks(remPool), nil, db, repeatNoise) == nil {
+										if hydrated, herr := withResponse(appPrev.answered); herr == nil && hydrated != nil {
+											stub, ok, diag, lmiss, repeat = hydrated, true, nil, nil, true
+										}
+									}
+								}
+							}
+						}
+						if !ok && exactForCall && !provenswitch.On() && !integrations.MockReplaySession(db) && !opts.NoiseStrict() && pCtx.Err() == nil &&
+							(input.method == http.MethodGet || input.method == http.MethodHead) {
+							repeatNoise := h.newStrictNoiseFor(pCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db)
+							if dynStub := h.strictDynamicRepeatRead(pCtx, input, db, repeatNoise); dynStub != nil {
+								stub, ok, diag, lmiss, repeat = dynStub, true, nil, nil, true
+							}
+						}
+						if !ok && extra == 0 && !restaged() && integrations.UnheldWhy(db) == "" {
+							if rt, hit := h.tryReadThrough(pCtx, input, db, diag, lmiss); hit {
+								stub, ok, diag, lmiss, repeat = rt, true, nil, nil, true
+							}
+						}
+						if !ok && (exactForCall || httpExactMatchingSuppressed(db)) && !ambiguousRedacted && extra == 0 && !restaged() && integrations.UnheldWhy(db) == "" {
+							if cc, hit := h.tryColdCacheRead(pCtx, input, request, db, headerNoise, bodyNoise, urlNoise, diag, lmiss, restaged); hit {
+								stub, ok, diag, lmiss, repeat = cc, true, nil, nil, true
+							}
+						}
+						if !ok && (lmiss == nil || !lmiss.moved) && h.hasOpenAtStopHTTPMocks(db) {
+							openCtx := context.WithValue(pCtx, openAtStopOnlyKey{}, true)
+							oOK, oStub, _, oErr := h.matchOf(openCtx, input, db, nil, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, detect, opts.NoiseStrict(), !opts.DisableStatefulMocks, correlate)
+							if errors.Is(oErr, errAmbiguousRedactedURL) {
+								ambiguousRedacted = true
+								oErr = nil
+							}
+							if oErr != nil {
+								return oErr
+							}
+							if oOK && oStub != nil {
+								stub, ok, diag, lmiss = oStub, true, nil, nil
+							}
+						}
+						if !ok && !ambiguousRedacted && lmiss == nil && extra == 0 && !restaged() && integrations.UnheldWhy(db) == "" && canRunAbsentHeaderFallbackCtx(pCtx, diag, db) {
+							fbCtx := context.WithValue(pCtx, absentHeaderFallbackOnlyKey{}, true)
+							fbHow := servedAs{}
+							fbOK, fbStub, _, fbErr := h.matchServing(fbCtx, &fbHow, input, db, mockDb, headerNoise, bodyNoise, urlNoise, false, false, opts.NoiseStrict(), !opts.DisableStatefulMocks, !opts.DisableMockCorrelation)
+							if errors.Is(fbErr, errAmbiguousRedactedURL) {
+								ambiguousRedacted = true
+								fbErr = nil
+							}
+							if fbErr != nil {
+								return fbErr
+							}
+							if fbOK && fbStub != nil {
+								stub, ok, diag, lmiss = fbStub, true, nil, nil
+								if len(fbHow.toleratedAbsentKeys) > 0 {
+									reportHeaderAbsentTolerated(pCtx, input, stub, fbHow.toleratedAbsentKeys, call)
+								}
+							}
+						}
+					}
+					return nil
+				}
+
+				if !ok && err == nil {
+					if h.canUseHTTPStartHerdMiss(reqCtx, input, db, mockDb, follow.Next, opts) {
+						ranHerdPath = true
+						shape := buildHTTPStartHerdCallShape(reqCtx, input, db, exactForCall, outsideForCall, headerNoise, bodyNoise, urlNoise, opts)
+						var (
+							ranProbe  bool
+							herdTrack httpStartHerdTrack
+						)
+						sharedMiss, herdErr := integrations.RunStartHerdMiss(
+							reqCtx,
+							db,
+							integrations.StartHerdMissKey{Kind: models.HTTP, CallShape: shape},
+							func(pCtx context.Context) (integrations.StartHerdProbeResult, error) {
+								ranProbe = true
+								httpStartHerdProbeCount.Add(1)
+								if pErr := runOutsideFallbackAndMatch(withHTTPStartHerdTrack(pCtx, &herdTrack)); pErr != nil {
+									return 0, pErr
+								}
+								return classifyHTTPStartHerdResult(ok, stub, ambiguousRedacted, lmiss, diag, extra, restaged, db, &herdTrack), nil
+							},
+						)
+						if herdErr != nil {
+							err = herdErr
+						} else if !ok && sharedMiss && !ranProbe {
+							sharedHerdMissFollower = true
+						}
+					} else {
+						// Standard (non-herd) match path: primary matching runs here;
+						// the shared fallback block below runs identically.
+						detect, correlate := opts.NoiseDetection(), !opts.DisableMockCorrelation
+						if exactForCall {
+							correlate = true
+						}
+						how = servedAs{}
+						ok, stub, diag, err = h.matchServing(reqCtx, &how, input, db, mockDb, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, detect, opts.NoiseStrict(), !opts.DisableStatefulMocks, correlate) // calling match function to match mocks
+						reportServedAnother(reqCtx, input, stub, how, call, urlNoise)
+						if exactForCall && !ok && err == nil && integrations.OwnRepeat(db) {
+							ok, stub, diag, err = h.matchOf(reqCtx, input, db, mockDb, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, false, opts.NoiseStrict(), !opts.DisableStatefulMocks, correlate)
+						}
+						if (exactForCall || (httpStoreExactMatching(db) && outsideForCall && (!integrations.ExactServing(db) || integrations.RecordedWindowScheduleOf(db) != nil))) && !ok && err == nil && (diag == nil || (diag.answered == nil && diag.variable == nil)) && !integrations.LearnEnded(db) && !integrations.MockReplaySession(db) && !hasURLRedaction() && (!provenswitch.On() || integrations.ExactServing(db) || integrations.RecordedWindowScheduleOf(db) != nil) && h.isHTTPOutsideTestAnyMode(db, mockDb) {
+							strictN := h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db)
+							if picked := h.selectOutsideRuleASecondLookFromStore(reqCtx, input, liveDestination(reqCtx, input), db, strictN, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic); picked != nil {
+								ok, stub, diag = true, picked, nil
+							}
 						}
 					}
 				}
@@ -757,7 +891,6 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				errCh <- io.EOF
 				return
 			}
-			ambiguousRedacted := false
 			if errors.Is(err, errAmbiguousRedactedURL) {
 				ambiguousRedacted = true
 				ok, stub, err = false, nil, nil
@@ -778,7 +911,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 			// whose view moved is told neither (-1) and matches none: no
 			// recording of a list that may be of another view answers it
 			// again.
-			if !ok && !ambiguousRedacted {
+			if !ok && !ambiguousRedacted && !ranHerdPath {
 				if extra < 0 {
 					extra, extraAt, extraMatched = h.extraCallOf(reqCtx, input, db, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, opts.NoiseDetection(), opts.NoiseStrict(), !opts.DisableMockCorrelation)
 				}
@@ -939,6 +1072,16 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 			}
 
 			if !ok {
+				if sharedHerdMissFollower {
+					if integrations.HasCallOutcomeRecorder(db) {
+						integrations.RecordCallOutcome(db, integrations.CallOutcomeEvent{
+							Kind:    models.HTTP,
+							Matched: false,
+						})
+					}
+					diag = &matchDiag{phase: models.MatchPhaseNoMocks, pool: []*models.Mock{}}
+					extra = 0
+				}
 				// Build mismatch report for the user (surfaced in the mismatch
 				// table, the report yaml and `keploy report`). Every read of
 				// it is of the view the call was read in: a full-round call,
@@ -947,7 +1090,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// begin or end replaced it, so the miss names no recording of
 				// another test's view, or the pool's, as its closest.
 				db = integrations.DiagnoseInCallView(db)
-				if !ambiguousRedacted && lmiss == nil && exactForCall && bytes.IndexByte(input.body, '[') >= 0 {
+				if !sharedHerdMissFollower && !ambiguousRedacted && lmiss == nil && exactForCall && bytes.IndexByte(input.body, '[') >= 0 {
 					// A call that came with an array in another order is
 					// unstable_order in every round, not only the full one.
 					// input.body is already decompressed per Content-Encoding
@@ -975,12 +1118,12 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// installed new and never again, so a hold that saw its
 				// view move sees it moved from then on.
 				n, nAt := extra, extraAt
-				if ambiguousRedacted {
+				if ambiguousRedacted || sharedHerdMissFollower {
 					n = 0
 				} else if n < 0 {
 					n, nAt = h.extraCall(reqCtx, input, db, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, opts.NoiseDetection(), opts.NoiseStrict(), !opts.DisableMockCorrelation)
 				}
-				if !ambiguousRedacted && n == 0 && lmiss == nil {
+				if !sharedHerdMissFollower && !ambiguousRedacted && n == 0 && lmiss == nil {
 					// (A learn-step miss names the candidate it refused.)
 					diag = h.answeredDiag(reqCtx, input, db, diag, headerNoise, bodyNoise, urlNoise)
 				}
@@ -988,7 +1131,11 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				if noise.HasAbsentHeaderBucket() {
 					missCtx = withAbsentHeaderBucket(missCtx, noise.absentBucket())
 				}
-				report, hint := h.buildHTTPMismatchReportHinted(missCtx, request, input.body, db, nil, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, diag)
+				var diagMocks []*models.Mock
+				if sharedHerdMissFollower {
+					diagMocks = []*models.Mock{}
+				}
+				report, hint := h.buildHTTPMismatchReportHinted(missCtx, request, input.body, db, diagMocks, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, diag)
 				if hint != "" {
 					report.NextSteps = strings.TrimSpace(report.NextSteps + " " + hint)
 				}
@@ -1016,7 +1163,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// cannot place the test's own (nAt zero).
 				var elsewhere *models.Mock
 				staged := false
-				if !ambiguousRedacted && report != nil && exactForCall && (n == 0 || !nAt.IsZero()) {
+				if !sharedHerdMissFollower && !ambiguousRedacted && report != nil && exactForCall && (n == 0 || !nAt.IsZero()) {
 					elsewhere, staged = notOwnedRecordingBefore(reqCtx, input, db, h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db), call, nAt)
 				} else if report != nil {
 					// A call no lookup is asked for (its view moved, or
