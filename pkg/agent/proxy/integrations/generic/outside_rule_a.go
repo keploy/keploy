@@ -2138,19 +2138,28 @@ type outsideRuleAPoolMetaEntry struct {
 	respDigest    [32]byte
 	hasRespDigest bool
 	isErrResp     bool
+	isTDSErrResp  bool
+}
+
+type outsideRuleAPoolBucketKey struct {
+	kind      string
+	verb      string
+	tmpl      string
+	slotCount int
 }
 
 type outsideRuleAPoolMetaCache struct {
 	entries []outsideRuleAPoolMetaEntry
+	byKey   map[outsideRuleAPoolBucketKey][]int
+}
+
+func isTDSErrorResponseBytes(rb []byte) bool {
+	return len(rb) > 8 && rb[0] == 0x04 && rb[8] == 0xaa
 }
 
 func outsideResponseBytesLookLikeError(rb []byte) bool {
 	if len(rb) == 0 {
 		return false
-	}
-	// MS-TDS 0x04 tabular result packet starting with ERROR token (0xAA).
-	if len(rb) > 8 && rb[0] == 0x04 && rb[8] == 0xaa {
-		return true
 	}
 	// ClickHouse Native Server Exception packet (code 0x02, non-zero LE error code).
 	if len(rb) >= 6 && rb[0] == 0x02 && binary.LittleEndian.Uint32(rb[1:5]) != 0 {
@@ -2235,6 +2244,7 @@ func getOutsideRuleAPoolMeta(allCands []*models.Mock, cachePtr **outsideRuleAPoo
 		respDigest    [32]byte
 		hasRespDigest bool
 		isErrResp     bool
+		isTDSErrResp  bool
 	}
 	useDedup := !outsideRuleABypassFastPathForTest.Load() && len(allCands) >= 8
 	var reqMemo map[genericReqPayloadSig]parsedReqMeta
@@ -2300,6 +2310,7 @@ func getOutsideRuleAPoolMeta(allCands []*models.Mock, cachePtr **outsideRuleAPoo
 								respM.respDigest = sha256.Sum256(canon)
 								respM.hasRespDigest = true
 								respM.isErrResp = outsideResponseBytesLookLikeError(rb)
+								respM.isTDSErrResp = isTDSErrorResponseBytes(rb)
 							}
 							respMemo[respSig] = respM
 						}
@@ -2308,12 +2319,14 @@ func getOutsideRuleAPoolMeta(allCands []*models.Mock, cachePtr **outsideRuleAPoo
 						respM.respDigest = sha256.Sum256(canon)
 						respM.hasRespDigest = true
 						respM.isErrResp = outsideResponseBytesLookLikeError(rb)
+						respM.isTDSErrResp = isTDSErrorResponseBytes(rb)
 					}
 				} else if rb, okR := recordedPayloadsBytes(m.Spec.GenericResponses, 64*1024); okR && len(rb) > 0 {
 					canon := canonicalOutsideRuleARespBytes(m, rb)
 					respM.respDigest = sha256.Sum256(canon)
 					respM.hasRespDigest = true
 					respM.isErrResp = outsideResponseBytesLookLikeError(rb)
+					respM.isTDSErrResp = isTDSErrorResponseBytes(rb)
 				}
 			}
 		}
@@ -2326,7 +2339,24 @@ func getOutsideRuleAPoolMeta(allCands []*models.Mock, cachePtr **outsideRuleAPoo
 			respDigest:    respM.respDigest,
 			hasRespDigest: respM.hasRespDigest,
 			isErrResp:     respM.isErrResp,
+			isTDSErrResp:  respM.isTDSErrResp,
 		})
+	}
+	if len(c.entries) >= 8 {
+		c.byKey = make(map[outsideRuleAPoolBucketKey][]int, 16)
+		for idx := range c.entries {
+			e := &c.entries[idx]
+			if !e.hasTgt {
+				continue
+			}
+			k := outsideRuleAPoolBucketKey{
+				kind:      e.target.kind,
+				verb:      e.target.verb,
+				tmpl:      e.tmpl,
+				slotCount: len(e.slots),
+			}
+			c.byKey[k] = append(c.byKey[k], idx)
+		}
 	}
 	if cachePtr != nil {
 		*cachePtr = c
@@ -2389,7 +2419,7 @@ func outsideRuleAWriteSkipsKnownCustomerGuard(cand *models.Mock, liveRaw []byte,
 	if !okResp || len(candResp) == 0 {
 		return false
 	}
-	wantDigest := sha256.Sum256(candResp)
+	wantDigest := sha256.Sum256(canonicalOutsideRuleARespBytes(cand, candResp))
 	sameTargetCount := 0
 	for _, entry := range meta.entries {
 		if !entry.hasTgt || entry.target.kind != liveT.kind || entry.target.verb != liveT.verb {
@@ -2700,7 +2730,7 @@ func outsideRuleAViolatesReadFilterOnlyOneGuard(mockDb integrations.MockMemDb, c
 	sameAnswerOK := false
 	var distinctResps map[[32]byte]struct{}
 	if allPlainTDSNum && cand != nil && len(cand.Spec.GenericResponses) > 0 {
-		if rb, okR := recordedPayloadsBytes(cand.Spec.GenericResponses, 64*1024); okR && len(rb) > 0 && !outsideResponseBytesLookLikeError(rb) {
+		if rb, okR := recordedPayloadsBytes(cand.Spec.GenericResponses, 64*1024); okR && len(rb) > 0 && !outsideResponseBytesLookLikeError(rb) && !isTDSErrorResponseBytes(rb) {
 			canon := canonicalOutsideRuleARespBytes(cand, rb)
 			distinctResps = map[[32]byte]struct{}{sha256.Sum256(canon): {}}
 			sameAnswerOK = true
@@ -2714,33 +2744,28 @@ func outsideRuleAViolatesReadFilterOnlyOneGuard(mockDb integrations.MockMemDb, c
 		perPlace[k] = map[string]struct{}{recSlots[di].val: {}}
 	}
 	meta := getOutsideRuleAPoolMeta(allCands, poolCache)
-	for _, entry := range meta.entries {
+	checkEntry := func(entry *outsideRuleAPoolMetaEntry) bool {
 		if !entry.hasTgt || entry.target.kind != liveT.kind || entry.target.verb != liveT.verb {
-			continue
+			return false
 		}
 		mOpts := baseOpts
 		mOpts.RecordedAt = entry.recAt
 		if !outsideTargetsMatch(entry.target.targets, liveT.targets, liveT.kind, mOpts) {
-			continue
+			return false
 		}
 		if liveTmpl != "" && entry.tmpl != liveTmpl {
-			continue
+			return false
 		}
 		if len(entry.slots) != len(liveSlots) {
-			continue
+			return false
 		}
-		keysMatch := true
 		for i := range liveSlots {
 			if entry.slots[i].key != liveSlots[i].key {
-				keysMatch = false
-				break
+				return false
 			}
 		}
-		if !keysMatch {
-			continue
-		}
 		if sameAnswerOK {
-			if !entry.hasRespDigest || entry.isErrResp {
+			if !entry.hasRespDigest || entry.isErrResp || entry.isTDSErrResp {
 				sameAnswerOK = false
 			} else {
 				distinctResps[entry.respDigest] = struct{}{}
@@ -2752,6 +2777,26 @@ func outsideRuleAViolatesReadFilterOnlyOneGuard(mockDb integrations.MockMemDb, c
 		for k, di := range diffIdxs {
 			perPlace[k][entry.slots[di].val] = struct{}{}
 			if len(perPlace[k]) > 1 && !sameAnswerOK {
+				return true
+			}
+		}
+		return false
+	}
+	if meta.byKey != nil && liveTmpl != "" {
+		bKey := outsideRuleAPoolBucketKey{
+			kind:      liveT.kind,
+			verb:      liveT.verb,
+			tmpl:      liveTmpl,
+			slotCount: len(liveSlots),
+		}
+		for _, idx := range meta.byKey[bKey] {
+			if checkEntry(&meta.entries[idx]) {
+				return true
+			}
+		}
+	} else {
+		for idx := range meta.entries {
+			if checkEntry(&meta.entries[idx]) {
 				return true
 			}
 		}

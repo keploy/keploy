@@ -1050,10 +1050,28 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 										}
 									}
 								} else if fb < len(snap.bgUnf) {
-									if genericExactMatching(mockDb) && isReadReq() && !outside && !integrations.OutsideTestView(mockDb) && !mockReplay && isTDSReadPacketBuf(reqBuff) {
+									if genericExactMatching(mockDb) && isReadReq() && !outside && !integrations.OutsideTestView(mockDb) && !mockReplay && isTDSReadPacketBuf(reqBuff) && hasOpenTestPresentPauseSchedule(mockDb) {
 										readCands := collectOpenTestOutsideReadCandidates(mockDb, snap.bgUnf[fb:], snap.ownUnf)
-										if respRead, chosenRead, okRead := matchOpenTestOutsideChangedRead(ctx, logger, mockDb, reqBuff, readCands, dynBaseOpts, true); okRead {
-											stateServed(ctx, chosenRead, reqBuff)
+										if respRead, chosenRead, shapeKeyRead, shouldConsumeRead, markSecondLookRead, okRead := matchOpenTestOutsideChangedRead(ctx, logger, mockDb, reqBuff, readCands, refused, dynBaseOpts, true); okRead {
+											if shouldConsumeRead {
+												if err := ctx.Err(); err != nil {
+													return false, nil, err
+												}
+												updatedRead := *chosenRead
+												updatedRead.TestModeInfo.IsFiltered = false
+												updatedRead.TestModeInfo.SortOrder = pkg.GetNextSortNum()
+												if !consumeGenericMock(serving, mockDb, chosenRead, &updatedRead, useOutsidePool, false) {
+													echo.invalidateStagedSnapshot(snapScopeKey, gen)
+													markRefused(&refused, chosenRead)
+													continue
+												}
+												if shouldMarkBgGoneInSnap(mockDb, chosenRead) {
+													snap.markGone(chosenRead)
+												}
+												markOutsideServedOnDB(mockDb, chosenRead)
+												noteGenericBgServed(logger, mockDb, chosenRead)
+											}
+											finalizeOpenTestOutsideReadServe(ctx, logger, mockDb, reqBuff, chosenRead, shapeKeyRead, markSecondLookRead)
 											return true, respRead, nil
 										}
 									}
@@ -1861,10 +1879,24 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 							}
 						}
 					} else if len(bgUnfiltered) > 0 {
-						if genericExactMatching(mockDb) && isReadReq() && !outside && !integrations.OutsideTestView(mockDb) && !mockReplay && isTDSReadPacketBuf(reqBuff) {
+						if genericExactMatching(mockDb) && isReadReq() && !outside && !integrations.OutsideTestView(mockDb) && !mockReplay && isTDSReadPacketBuf(reqBuff) && hasOpenTestPresentPauseSchedule(mockDb) {
 							readCands := collectOpenTestOutsideReadCandidates(mockDb, bgUnfiltered, ownUnfiltered)
-							if respRead, chosenRead, okRead := matchOpenTestOutsideChangedRead(ctx, logger, mockDb, reqBuff, readCands, dynBaseOpts, true); okRead {
-								stateServed(ctx, chosenRead, reqBuff)
+							if respRead, chosenRead, shapeKeyRead, shouldConsumeRead, markSecondLookRead, okRead := matchOpenTestOutsideChangedRead(ctx, logger, mockDb, reqBuff, readCands, refused, dynBaseOpts, true); okRead {
+								if shouldConsumeRead {
+									if err := ctx.Err(); err != nil {
+										return false, nil, err
+									}
+									updatedRead := *chosenRead
+									updatedRead.TestModeInfo.IsFiltered = false
+									updatedRead.TestModeInfo.SortOrder = pkg.GetNextSortNum()
+									if !consumeGenericMock(serving, mockDb, chosenRead, &updatedRead, useOutsidePool, false) {
+										markRefused(&refused, chosenRead)
+										continue
+									}
+									markOutsideServedOnDB(mockDb, chosenRead)
+									noteGenericBgServed(logger, mockDb, chosenRead)
+								}
+								finalizeOpenTestOutsideReadServe(ctx, logger, mockDb, reqBuff, chosenRead, shapeKeyRead, markSecondLookRead)
 								return true, respRead, nil
 							}
 						}
@@ -2103,8 +2135,22 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						}
 						if !mockReplay && genericExactMatching(mockDb) && isTDSReadPacketBuf(reqBuff) {
 							readCands := collectOpenTestOutsideReadCandidates(mockDb, bgUnfiltered, ownUnfiltered)
-							if respRead, chosenRead, okRead := matchOpenTestOutsideChangedRead(ctx, logger, mockDb, reqBuff, readCands, dynBaseOpts, false); okRead {
-								stateServed(ctx, chosenRead, reqBuff)
+							if respRead, chosenRead, shapeKeyRead, shouldConsumeRead, markSecondLookRead, okRead := matchOpenTestOutsideChangedRead(ctx, logger, mockDb, reqBuff, readCands, refused, dynBaseOpts, false); okRead {
+								if shouldConsumeRead {
+									if err := ctx.Err(); err != nil {
+										return false, nil, err
+									}
+									updatedRead := *chosenRead
+									updatedRead.TestModeInfo.IsFiltered = false
+									updatedRead.TestModeInfo.SortOrder = pkg.GetNextSortNum()
+									if !consumeGenericMock(serving, mockDb, chosenRead, &updatedRead, useOutsidePool, false) {
+										markRefused(&refused, chosenRead)
+										continue
+									}
+									markOutsideServedOnDB(mockDb, chosenRead)
+									noteGenericBgServed(logger, mockDb, chosenRead)
+								}
+								finalizeOpenTestOutsideReadServe(ctx, logger, mockDb, reqBuff, chosenRead, shapeKeyRead, markSecondLookRead)
 								return true, respRead, nil
 							}
 						}
