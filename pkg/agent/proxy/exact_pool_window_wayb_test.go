@@ -232,11 +232,11 @@ func TestExactPoolWindow_WayB_EqualGiantInMemory_DistinctOnDisk(t *testing.T) {
 		if lookups := pw.keyLookupCount.Load() - k0; lookups != 2 {
 			t.Fatalf("lookups=%d, want 2 across 200 concurrent callers", lookups)
 		}
-		if got := pw.ResidentEqualGiantKey(); got != string(models.HTTP2)+"\x00"+exactKey {
-			t.Fatalf("exact equal-giant key must be admitted in memory: ResidentEqualGiantKey=%q", got)
+		if pw.HasDeferredGiantCohort(models.HTTP2, exactKey) {
+			t.Fatalf("exact equal-giant key must be resident (HasDeferredGiantCohort=false)")
 		}
-		if !pw.HasDeferredGiantCohort(models.HTTP2, exactKey) {
-			t.Fatalf("resident equal-giant key must still signal HasDeferredGiantCohort=true")
+		if !pw.HasGiantCohort(models.HTTP2, exactKey) {
+			t.Fatalf("resident equal-giant key must signal HasGiantCohort=true")
 		}
 		if !pw.HasDeferredGiantCohort(models.HTTP2, coarseKey) {
 			t.Fatalf("mixed coarse path key must stay deferred on disk")
@@ -288,11 +288,11 @@ func TestExactPoolWindow_WayB_EqualGiantInMemory_DistinctOnDisk(t *testing.T) {
 		if err := pw.EnsureCohortIn(mm, mm.activeReadView(), models.GRPC_EXPORT, k1); err != nil {
 			t.Fatal(err)
 		}
-		if got := pw.ResidentEqualGiantKey(); got != string(models.GRPC_EXPORT)+"\x00"+k1 {
-			t.Fatalf("first equal-giant gRPC cohort must be resident: ResidentEqualGiantKey=%q", got)
+		if pw.HasDeferredGiantCohort(models.GRPC_EXPORT, k1) {
+			t.Fatalf("first equal-giant gRPC cohort must be resident (HasDeferredGiantCohort=false)")
 		}
-		if !pw.HasDeferredGiantCohort(models.GRPC_EXPORT, k1) {
-			t.Fatalf("resident equal-giant gRPC cohort must still signal HasDeferredGiantCohort=true")
+		if !pw.HasGiantCohort(models.GRPC_EXPORT, k1) {
+			t.Fatalf("resident equal-giant gRPC cohort must signal HasGiantCohort=true")
 		}
 		if err := pw.EnsureCohortIn(mm, mm.activeReadView(), models.GRPC_EXPORT, k2); err != nil {
 			t.Fatal(err)
@@ -325,11 +325,11 @@ func TestExactPoolWindow_WayB_EqualGiantInMemory_DistinctOnDisk(t *testing.T) {
 		if err := pwEq.EnsureCohortIn(mmEq, mmEq.activeReadView(), models.PostgresV3, "sqlb:hash-sel:1500001"); err != nil {
 			t.Fatal(err)
 		}
-		if got := pwEq.ResidentEqualGiantKey(); got != string(models.PostgresV3)+"\x00sqlb:hash-sel:1500001" {
-			t.Fatalf("equal-giant PG bind cohort must be resident: ResidentEqualGiantKey=%q", got)
+		if pwEq.HasDeferredGiantCohort(models.PostgresV3, "sqlb:hash-sel:1500001") {
+			t.Fatalf("equal-giant PG bind cohort must be resident (HasDeferredGiantCohort=false)")
 		}
-		if !pwEq.HasDeferredGiantCohort(models.PostgresV3, "sqlb:hash-sel:1500001") {
-			t.Fatalf("resident equal-giant PG bind cohort must still signal HasDeferredGiantCohort=true")
+		if !pwEq.HasGiantCohort(models.PostgresV3, "sqlb:hash-sel:1500001") {
+			t.Fatalf("resident equal-giant PG bind cohort must signal HasGiantCohort=true")
 		}
 		pwEq.mu.Lock()
 		resEq := len(pwEq.resident)
@@ -442,11 +442,11 @@ func TestExactPoolWindow_WayB_EqualGiantInMemory_DistinctOnDisk(t *testing.T) {
 				if err := pwEq.EnsureCohortIn(mmEq, mmEq.activeReadView(), k, "eq:get k1500001\r\n"); err != nil {
 					t.Fatal(err)
 				}
-				if got := pwEq.ResidentEqualGiantKey(); got != string(k)+"\x00eq:get k1500001\r\n" {
-					t.Fatalf("%s equal giant cohort must stay in memory: ResidentEqualGiantKey=%q", k, got)
+				if pwEq.HasDeferredGiantCohort(k, "eq:get k1500001\r\n") {
+					t.Fatalf("%s equal giant cohort must stay in memory (HasDeferredGiantCohort=false)", k)
 				}
-				if !pwEq.HasDeferredGiantCohort(k, "eq:get k1500001\r\n") {
-					t.Fatalf("%s resident equal giant cohort must still signal HasDeferredGiantCohort=true", k)
+				if !pwEq.HasGiantCohort(k, "eq:get k1500001\r\n") {
+					t.Fatalf("%s resident equal giant cohort must signal HasGiantCohort=true", k)
 				}
 				pwEq.mu.Lock()
 				resEq := len(pwEq.resident)
@@ -574,11 +574,13 @@ func TestExactPoolWindow_WayB_Concurrent20Groups200Callers_ExactlyOneSlotAndRead
 		resCount := len(pw.resident)
 		eqKey := pw.equalGiantKey
 		eqRes := pw.equalGiantReserved
-		deferredCount := len(pw.giantKeys)
-		pw.mu.Unlock()
+		deferredCount := 0
 		giantSignaled := 0
 		for _, k := range keys {
 			if pw.HasDeferredGiantCohort(models.HTTP2, k) {
+				deferredCount++
+			}
+			if pw.HasGiantCohort(models.HTTP2, k) {
 				giantSignaled++
 			}
 		}
@@ -592,7 +594,7 @@ func TestExactPoolWindow_WayB_Concurrent20Groups200Callers_ExactlyOneSlotAndRead
 			t.Fatalf("deferred giant groups=%d, want %d of %d", deferredCount, nGroups-1, nGroups)
 		}
 		if giantSignaled != nGroups {
-			t.Fatalf("HasDeferredGiantCohort signaled=%d, want all %d giant groups", giantSignaled, nGroups)
+			t.Fatalf("HasGiantCohort signaled=%d, want all %d giant groups", giantSignaled, nGroups)
 		}
 		t.Logf("WAYB_20X4200_CONCURRENT callers=%d resident=%d admittedGroup=%q deferred=%d/%d", callers, resCount, eqKey, deferredCount, nGroups)
 	})
@@ -732,10 +734,10 @@ func TestExactPoolWindow_WayB_Concurrent20Groups200Callers_ExactlyOneSlotAndRead
 		res := len(pw.resident)
 		eqKey := pw.equalGiantKey
 		pw.mu.Unlock()
-		if res != nEqual || eqKey == "" || !pw.HasDeferredGiantCohort(models.HTTP2, key) {
-			t.Fatalf("Way B equal-giant disabled with enterprise hooks armed: resident=%d eqKey=%q giantSignal=%v", res, eqKey, pw.HasDeferredGiantCohort(models.HTTP2, key))
+		if res != nEqual || eqKey == "" || pw.HasDeferredGiantCohort(models.HTTP2, key) || !pw.HasGiantCohort(models.HTTP2, key) {
+			t.Fatalf("Way B equal-giant disabled with enterprise hooks armed: resident=%d eqKey=%q deferred=%v giant=%v", res, eqKey, pw.HasDeferredGiantCohort(models.HTTP2, key), pw.HasGiantCohort(models.HTTP2, key))
 		}
-		t.Logf("WAYB_ENTERPRISE_HOOKS_ARMED resident=%d eqKey=%q giantSignal=true", res, eqKey)
+		t.Logf("WAYB_ENTERPRISE_HOOKS_ARMED resident=%d eqKey=%q deferred=false giant=true", res, eqKey)
 	})
 }
 
@@ -1027,11 +1029,11 @@ func TestExactPoolWindow_WayB_Question17_RandomParity_AllSixKinds(t *testing.T) 
 						served[nm] = mm.IsOutsidePoolUsed(nm)
 					}
 				}
-				giantResident := pw.ResidentEqualGiantKey() == string(sp.kind)+"\x00"+sp.keyOf("giant-a")
-				if !pw.HasDeferredGiantCohort(sp.kind, sp.keyOf("giant-a")) {
-					t.Fatalf("%s HasDeferredGiantCohort(giant-a)=false (disableWayB=%v), want true", sp.kind, disableWayB)
+				giantDeferred := pw.HasDeferredGiantCohort(sp.kind, sp.keyOf("giant-a"))
+				if !pw.HasGiantCohort(sp.kind, sp.keyOf("giant-a")) {
+					t.Fatalf("%s HasGiantCohort(giant-a)=false (disableWayB=%v), want true", sp.kind, disableWayB)
 				}
-				return results, served, !giantResident
+				return results, served, giantDeferred
 			}
 
 			onRes, onUsed, onDeferred := runMode(false)

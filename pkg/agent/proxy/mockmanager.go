@@ -5632,6 +5632,24 @@ func (m *MockManager) HasDeferredGiantCohort(kind models.Kind, keys ...string) b
 	return m.hasDeferredGiantCohortIn(m.activeReadView(), kind, keys...)
 }
 
+func (m *MockManager) hasGiantCohortIn(v *exactView, kind models.Kind, keys ...string) bool {
+	if uw := m.activeUnfilteredWindow(); uw != nil && uw.HasDeferredGiantCohort(kind, keys...) {
+		return true
+	}
+	if pw := m.activeExactPoolWindow(); pw != nil && pw.HasGiantCohort(kind, keys...) {
+		if v != nil && v.test != "" && len(v.pool) == 0 && v.workerCount() == 0 && v.bg == nil && v.declared == nil && !pw.preCutoffOffHeap {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+// HasGiantCohort implements integrations.GiantCohortDetector.
+func (m *MockManager) HasGiantCohort(kind models.Kind, keys ...string) bool {
+	return m.hasGiantCohortIn(m.activeReadView(), kind, keys...)
+}
+
 // filterWindowChunkIn applies exact-view visibility filtering to transient
 // giant-cohort chunks streamed off-heap. Under default mode (!provenswitch.On())
 // during app startup before the first test, match outsideTestPoolIn's boot-pool

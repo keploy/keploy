@@ -35,10 +35,6 @@ const (
 	// preventing many giant groups from accumulating simultaneously in RAM.
 	maxWayBEqualGiantCohort        = 32768
 	maxWayBEqualGiantResidentBytes = 128 << 20
-
-	// maxKnownNonGiantKeys caps ExactPoolWindow's negative cache of non-giant
-	// key probes so repeated distinct unknown keys cannot grow RAM unboundedly.
-	maxKnownNonGiantKeys = 16384
 )
 
 type equalGiantRef struct {
@@ -117,8 +113,6 @@ type ExactPoolWindow struct {
 	admitOrder                        []uint32
 	completeKeys                      map[string]struct{}
 	giantKeys                         map[string]struct{}
-	knownGiantKeys                    map[string]struct{}
-	knownNonGiantKeys                 map[string]struct{}
 	equalGiantKey                     string
 	equalGiantReserved                bool
 	equalGiantResGen                  uint64
@@ -192,8 +186,6 @@ func NewExactPoolWindow(store *DiskMocks, budgetBytes int64, poolNames []string,
 		residentByKind:         make(map[models.Kind]int),
 		completeKeys:           make(map[string]struct{}),
 		giantKeys:              make(map[string]struct{}),
-		knownGiantKeys:         make(map[string]struct{}),
-		knownNonGiantKeys:      make(map[string]struct{}),
 		rejectedEqualGiantKeys: make(map[string]struct{}),
 	}, nil
 }
@@ -317,24 +309,17 @@ func (w *ExactPoolWindow) ResidentEqualGiantKey() string {
 	return w.equalGiantKey
 }
 
-// HasDeferredGiantCohort reports whether any of keys for kind belongs to a
-// giant cohort (> giantCohortThreshold outside-pool entries) -- whether still
-// off-heap, resident via Way B equal-giant admission, or evicted at a view
-// boundary. When a key has not yet been classified in memory, consults the
-// immutable disk index summary (O(log N), zero slice allocation for non-giant
-// keys) and caches the result with a bounded negative cache.
+// HasDeferredGiantCohort reports whether any of keys for kind is currently
+// deferred off-heap (exceeded giantCohortThreshold and is NOT resident via
+// Way B, including cohorts evicted by Phase B). Never returns true for a
+// resident Way B equal-giant cohort or for a key never probed by EnsureCohort.
 func (w *ExactPoolWindow) HasDeferredGiantCohort(kind models.Kind, keys ...string) bool {
 	if !w.published.Load() || len(keys) == 0 || !ExactPoolKeyPagedKind(kind) {
 		return false
 	}
-	type probeKey struct {
-		raw string
-		ck  string
-	}
-	var toProbe []probeKey
 	w.mu.Lock()
+	defer w.mu.Unlock()
 	if w.pinnedKinds[kind] {
-		w.mu.Unlock()
 		return false
 	}
 	for _, k := range keys {
@@ -343,80 +328,37 @@ func (w *ExactPoolWindow) HasDeferredGiantCohort(kind models.Kind, keys ...strin
 		}
 		ck := string(kind) + "\x00" + k
 		if _, giant := w.giantKeys[ck]; giant {
-			w.mu.Unlock()
+			return true
+		}
+	}
+	return false
+}
+
+// HasGiantCohort reports whether any of keys for kind belongs to a known giant
+// cohort (> giantCohortThreshold) that is EITHER deferred/evicted off-heap OR
+// currently held resident in memory by Way B equal-giant admission. Never
+// probes keys that have not been seen by EnsureCohort, so never-loaded keys
+// (such as gRPC method keys) keep answering false.
+func (w *ExactPoolWindow) HasGiantCohort(kind models.Kind, keys ...string) bool {
+	if !w.published.Load() || len(keys) == 0 || !ExactPoolKeyPagedKind(kind) {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.pinnedKinds[kind] {
+		return false
+	}
+	for _, k := range keys {
+		if k == "" {
+			continue
+		}
+		ck := string(kind) + "\x00" + k
+		if _, giant := w.giantKeys[ck]; giant {
 			return true
 		}
 		if w.equalGiantKey == ck && !w.equalGiantReserved {
-			w.mu.Unlock()
 			return true
 		}
-		if _, known := w.knownGiantKeys[ck]; known {
-			w.mu.Unlock()
-			return true
-		}
-		if _, done := w.completeKeys[ck]; done {
-			continue
-		}
-		if _, small := w.knownNonGiantKeys[ck]; small {
-			continue
-		}
-		toProbe = append(toProbe, probeKey{raw: k, ck: ck})
-	}
-	w.mu.Unlock()
-	if len(toProbe) == 0 {
-		return false
-	}
-	useReqKeys := !ExactPoolWindowKeyKind(kind) && integrations.ExactPoolRequestKeyKind(kind)
-	for _, pk := range toProbe {
-		var sum KeyCohortSummary
-		var err error
-		if useReqKeys {
-			sum, err = w.store.RequestKeySummary(kind, pk.raw)
-		} else {
-			sum, err = w.store.WindowKeySummary(pk.raw)
-		}
-		if err != nil {
-			continue
-		}
-		isGiant := false
-		if sum.TotalCount > giantCohortThreshold && (len(w.poolNames) > 0 || w.preCutoffOffHeap) {
-			var idxs []uint32
-			if useReqKeys {
-				idxs, err = w.store.LookupRequestKeyGlobalIdxs(kind, []string{pk.raw})
-			} else {
-				idxs, err = w.store.LookupWindowKeyGlobalIdxs(pk.raw)
-			}
-			if err != nil {
-				continue
-			}
-			poolCount := 0
-			for _, g := range idxs {
-				meta, ok, mErr := w.store.LookupEntryMetaAt(int(g))
-				if mErr != nil {
-					poolCount = 0
-					break
-				}
-				if !ok || meta.Kind != kind || !w.hasPoolEntry(meta.Name, meta.PlaceTsNano) {
-					continue
-				}
-				poolCount++
-				if poolCount > giantCohortThreshold {
-					isGiant = true
-					break
-				}
-			}
-		}
-		w.mu.Lock()
-		if isGiant {
-			w.knownGiantKeys[pk.ck] = struct{}{}
-			w.mu.Unlock()
-			return true
-		}
-		if len(w.knownNonGiantKeys) >= maxKnownNonGiantKeys {
-			clear(w.knownNonGiantKeys)
-		}
-		w.knownNonGiantKeys[pk.ck] = struct{}{}
-		w.mu.Unlock()
 	}
 	return false
 }
@@ -754,7 +696,6 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 					continue
 				}
 				w.giantKeys[ck] = struct{}{}
-				w.knownGiantKeys[ck] = struct{}{}
 			}
 		}
 		w.mu.Unlock()
@@ -865,7 +806,6 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 		m.bumpOutsidePoolRevisionKind(kind)
 	}
 	if admittedEqualGiant != "" {
-		w.knownGiantKeys[admittedEqualGiant] = struct{}{}
 		if dropEqualGiant {
 			if _, done := w.completeKeys[admittedEqualGiant]; !done {
 				w.giantKeys[admittedEqualGiant] = struct{}{}
@@ -1425,7 +1365,7 @@ func (w *ExactPoolWindow) streamOffHeapCohortPrimaryIn(
 		}
 	}
 	if len(unionIdxs) == 0 {
-		return nil, 0, 0, false, nil
+		return deferred, setGen, pubGen, false, nil
 	}
 	if len(unionIdxs) > 1 {
 		slices.Sort(unionIdxs)
@@ -1441,7 +1381,7 @@ func (w *ExactPoolWindow) streamOffHeapCohortPrimaryIn(
 	}
 	w.mu.Unlock()
 	if len(offIdxs) == 0 {
-		return nil, 0, 0, false, nil
+		return deferred, setGen, pubGen, false, nil
 	}
 
 	var batch []uint32
@@ -2243,7 +2183,6 @@ func (w *ExactPoolWindow) EvictOverBudget(m *MockManager) {
 		if evictedGiant {
 			if w.equalGiantKey != "" {
 				w.giantKeys[w.equalGiantKey] = struct{}{}
-				w.knownGiantKeys[w.equalGiantKey] = struct{}{}
 			}
 			w.equalGiantKey = ""
 			w.equalGiantBytes = 0

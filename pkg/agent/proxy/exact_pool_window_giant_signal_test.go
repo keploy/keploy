@@ -11,25 +11,28 @@ import (
 	"go.uber.org/zap"
 )
 
-// TestExactPoolWindow_WayB_GiantSignalPreservedResidentEvictedAndUnprobed
-// verifies INBOX 10:20 #3:
-//  1. Before EnsureWindowCohort ever runs, HasDeferredGiantCohort consults the
-//     immutable disk index summary and returns true for >4,096 outside-pool
-//     keys while keeping its negative cache bounded under 20,000 unknown keys.
-//  2. While a Way B equal-giant cohort is RESIDENT in memory,
-//     HasDeferredGiantCohort keeps answering true AND
-//     StreamWindowOffHeapCohortPartitioned serves the first unused (and phase-2
-//     reusable) mock directly from resident RAM with ZERO disk loads.
-//  3. After non-giant EvictOverBudget at a test-close boundary, both resident
-//     equal-giant and deferred distinct-giant keys keep answering
-//     HasDeferredGiantCohort=true.
+// TestExactPoolWindow_WayB_TwoQuestionGiantSignalAndZeroDiskResidentStream
+// verifies INBOX 12:46 #2 + cc2 strict/mem on f1721e9a:
+//  1. Never-loaded keys (e.g. gRPC method key before EnsureWindowCohort) return
+//     false on BOTH HasDeferredGiantCohort and HasGiantCohort (cc2 mem B1).
+//  2. While a Way B equal-giant cohort is RESIDENT in memory:
+//     - HasDeferredGiantCohort returns FALSE (MC/CB/Mongo/Aerospike stay on
+//     their resident index path, cc2 strict B1/F2/F3/F4).
+//     - HasGiantCohort returns TRUE (HTTP/2, gRPC, PostgreSQL use the
+//     partitioned stream that stops at the first unused recording).
+//     - StreamWindowOffHeapCohortPartitioned serves primary AND phase-2 reuse
+//     directly from resident RAM with ZERO disk loads, and preserves deferred
+//     indices even when a second key in keys has nothing on disk (F6).
+//  3. After non-giant EvictOverBudget, deferred giant keys keep returning true
+//     on both HasDeferredGiantCohort and HasGiantCohort.
 //  4. After Phase B atomic eviction of the equal-giant group under pinned
-//     pressure, HasDeferredGiantCohort STILL answers true immediately in the
-//     gap (before any EnsureWindowCohort) and StreamWindowOffHeapCohortPartitioned
-//     serves the next unused mock from disk.
+//     pressure, BOTH HasDeferredGiantCohort and HasGiantCohort return true
+//     immediately in the gap (before any EnsureWindowCohort) and partitioned
+//     streaming seamlessly yields the next unused mock from disk.
 //  5. Inside a pure open test view (empty pool/worker/bg/declared,
-//     !preCutoffOffHeap), MockManager.HasDeferredGiantCohort still returns false.
-func TestExactPoolWindow_WayB_GiantSignalPreservedResidentEvictedAndUnprobed(t *testing.T) {
+//     !preCutoffOffHeap), BOTH HasDeferredGiantCohort and HasGiantCohort return
+//     false.
+func TestExactPoolWindow_WayB_TwoQuestionGiantSignalAndZeroDiskResidentStream(t *testing.T) {
 	t.Cleanup(func() { SetWayBEqualGiantDisabledForTest(false) })
 	t.Cleanup(models.RegisterRequestKeys(models.HTTP2, func(m *models.Mock) []string {
 		if m == nil || m.Spec.HTTP2Req == nil {
@@ -109,28 +112,18 @@ func TestExactPoolWindow_WayB_GiantSignalPreservedResidentEvictedAndUnprobed(t *
 	mm.ServeExactPool("gap-0", poolNames)
 
 	const (
-		eqKey   = `@call:/svc.Job/Poll:1: "same"`
-		distKey = `@m:/svc.Item/Get`
+		eqKey        = `@call:/svc.Job/Poll:1: "same"`
+		neverLoadedK = `@m:/svc.Job/Poll`
+		distKey      = `@m:/svc.Item/Get`
 	)
 
-	// 1. Unprobed (BEFORE any EnsureWindowCohort): disk index summary reports true.
-	if !mm.HasDeferredGiantCohort(models.GRPC_EXPORT, eqKey) {
-		t.Fatalf("unprobed eqKey: HasDeferredGiantCohort=false, want true")
+	// 1. Never-loaded keys (e.g. gRPC method key) must answer FALSE on BOTH
+	// questions before EnsureCohortIn (cc2 mem B1).
+	if integrations.HasDeferredGiantCohort(mm, models.GRPC_EXPORT, neverLoadedK) {
+		t.Fatalf("never-loaded method key: HasDeferredGiantCohort=true, want false")
 	}
-	if !mm.HasDeferredGiantCohort(models.GRPC_EXPORT, distKey) {
-		t.Fatalf("unprobed distKey: HasDeferredGiantCohort=false, want true")
-	}
-	// Bounded negative cache under 20,000 distinct unknown keys.
-	for i := 0; i < 20000; i++ {
-		if mm.HasDeferredGiantCohort(models.GRPC_EXPORT, fmt.Sprintf("@call:/svc.Unknown/%d", i)) {
-			t.Fatalf("unknown key %d reported giant=true", i)
-		}
-	}
-	pw.mu.Lock()
-	negLen := len(pw.knownNonGiantKeys)
-	pw.mu.Unlock()
-	if negLen > maxKnownNonGiantKeys {
-		t.Fatalf("knownNonGiantKeys=%d exceeded cap %d", negLen, maxKnownNonGiantKeys)
+	if integrations.HasGiantCohort(mm, models.GRPC_EXPORT, neverLoadedK) {
+		t.Fatalf("never-loaded method key: HasGiantCohort=true, want false")
 	}
 
 	// 2. Admit Way B equal-giant into resident RAM + defer distinct giant on disk.
@@ -143,8 +136,22 @@ func TestExactPoolWindow_WayB_GiantSignalPreservedResidentEvictedAndUnprobed(t *
 	if got := pw.ResidentEqualGiantKey(); got != string(models.GRPC_EXPORT)+"\x00"+eqKey {
 		t.Fatalf("expected eqKey resident via Way B, got ResidentEqualGiantKey=%q", got)
 	}
-	if !mm.HasDeferredGiantCohort(models.GRPC_EXPORT, eqKey) {
-		t.Fatalf("resident Way B eqKey: HasDeferredGiantCohort=false, want true")
+	// Two-question contract while eqKey is resident via Way B:
+	if integrations.HasDeferredGiantCohort(mm, models.GRPC_EXPORT, eqKey) {
+		t.Fatalf("resident Way B eqKey: HasDeferredGiantCohort=true, want false (cc2 strict B1)")
+	}
+	if !integrations.HasGiantCohort(mm, models.GRPC_EXPORT, eqKey) {
+		t.Fatalf("resident Way B eqKey: HasGiantCohort=false, want true")
+	}
+	// Never-loaded method key still false after eqKey loaded:
+	if integrations.HasDeferredGiantCohort(mm, models.GRPC_EXPORT, neverLoadedK) ||
+		integrations.HasGiantCohort(mm, models.GRPC_EXPORT, neverLoadedK) {
+		t.Fatalf("never-loaded method key unexpectedly flipped true")
+	}
+	// Deferred distinct key true on both questions:
+	if !integrations.HasDeferredGiantCohort(mm, models.GRPC_EXPORT, distKey) ||
+		!integrations.HasGiantCohort(mm, models.GRPC_EXPORT, distKey) {
+		t.Fatalf("deferred distKey must return true on both HasDeferredGiantCohort and HasGiantCohort")
 	}
 
 	// StreamWindowOffHeapCohortPartitioned while resident must skip deferred
@@ -174,21 +181,21 @@ func TestExactPoolWindow_WayB_GiantSignalPreservedResidentEvictedAndUnprobed(t *
 	); err != nil {
 		t.Fatalf("resident partitioned stream primary: %v", err)
 	}
-	loadsDelta := disk.DiskLoads() - loadsBefore
 	if pickedPrimary == nil || pickedPrimary.Name != "eq-grpc-00003" {
 		t.Fatalf("resident partitioned stream picked %v, want eq-grpc-00003", pickedPrimary)
 	}
-	if loadsDelta != 0 {
-		t.Fatalf("resident partitioned stream caused %d disk loads, want 0", loadsDelta)
+	if got := disk.DiskLoads() - loadsBefore; got != 0 {
+		t.Fatalf("resident partitioned stream caused %d disk loads, want 0", got)
 	}
 
-	// Phase-2 reuse (all deferred, between() == true) must also resolve from RAM with 0 disk loads.
+	// F6: Phase-2 reuse with TWO keys (eqKey + missing empty key) must NOT lose
+	// deferred entries from eqKey and must still resolve from RAM with 0 disk loads.
 	loadsBeforeP2 := disk.DiskLoads()
 	var pickedPhase2 *models.Mock
 	if err := integrations.StreamWindowOffHeapCohortPartitioned(
 		mm,
 		models.GRPC_EXPORT,
-		[]string{eqKey},
+		[]string{eqKey, "@call:/svc.Empty/NoMocks"},
 		8,
 		func(name string) bool { return true },
 		func(chunk []*models.Mock) bool { return true },
@@ -201,10 +208,10 @@ func TestExactPoolWindow_WayB_GiantSignalPreservedResidentEvictedAndUnprobed(t *
 			return true
 		},
 	); err != nil {
-		t.Fatalf("resident partitioned stream phase2: %v", err)
+		t.Fatalf("resident partitioned stream phase2 (F6): %v", err)
 	}
 	if pickedPhase2 == nil || pickedPhase2.Name != "eq-grpc-00000" {
-		t.Fatalf("resident partitioned stream phase2 picked %v, want eq-grpc-00000", pickedPhase2)
+		t.Fatalf("F6 phase2 with second empty key picked %v, want eq-grpc-00000", pickedPhase2)
 	}
 	if got := disk.DiskLoads() - loadsBeforeP2; got != 0 {
 		t.Fatalf("resident partitioned stream phase2 caused %d disk loads, want 0", got)
@@ -218,17 +225,18 @@ func TestExactPoolWindow_WayB_GiantSignalPreservedResidentEvictedAndUnprobed(t *
 	if got := pw.ResidentEqualGiantKey(); got != "" {
 		t.Fatalf("after Phase B eviction ResidentEqualGiantKey=%q, want empty", got)
 	}
-	// Both evicted eqKey and deferred distKey must STILL answer HasDeferredGiantCohort=true
+	// Both evicted eqKey and deferred distKey now return true on BOTH questions
 	// immediately in the gap before any EnsureWindowCohort call.
-	if !mm.HasDeferredGiantCohort(models.GRPC_EXPORT, eqKey) {
-		t.Fatalf("after Phase B eviction eqKey: HasDeferredGiantCohort=false, want true")
+	if !integrations.HasDeferredGiantCohort(mm, models.GRPC_EXPORT, eqKey) ||
+		!integrations.HasGiantCohort(mm, models.GRPC_EXPORT, eqKey) {
+		t.Fatalf("after Phase B eviction eqKey must return true on both questions")
 	}
-	if !mm.HasDeferredGiantCohort(models.GRPC_EXPORT, distKey) {
-		t.Fatalf("after EvictOverBudget distKey: HasDeferredGiantCohort=false, want true")
+	if !integrations.HasDeferredGiantCohort(mm, models.GRPC_EXPORT, distKey) ||
+		!integrations.HasGiantCohort(mm, models.GRPC_EXPORT, distKey) {
+		t.Fatalf("after EvictOverBudget distKey must return true on both questions")
 	}
 
-	// Partitioned stream after Phase B eviction must seamlessly stream from disk
-	// and yield the exact next unused mock (eq-grpc-00003).
+	// Partitioned stream after Phase B eviction seamlessly streams from disk.
 	var pickedAfterEvict *models.Mock
 	if err := integrations.StreamWindowOffHeapCohortPartitioned(
 		mm,
@@ -253,11 +261,12 @@ func TestExactPoolWindow_WayB_GiantSignalPreservedResidentEvictedAndUnprobed(t *
 	}
 
 	// 4. Inside a pure open test view (no pool/worker/bg/declared, !preCutoffOffHeap),
-	// HasDeferredGiantCohort still returns false.
+	// both HasDeferredGiantCohort and HasGiantCohort return false.
 	mm.ServeExactTest("test-1", nil)
-	if mm.HasDeferredGiantCohort(models.GRPC_EXPORT, eqKey) {
-		t.Fatalf("inside pure open test view HasDeferredGiantCohort=true, want false")
+	if integrations.HasDeferredGiantCohort(mm, models.GRPC_EXPORT, eqKey) ||
+		integrations.HasGiantCohort(mm, models.GRPC_EXPORT, eqKey) {
+		t.Fatalf("inside pure open test view giant signals must return false")
 	}
-	t.Logf("GIANT_SIGNAL_OK negCache=%d resLoads=0 primary=%s phase2=%s afterEvict=%s",
-		negLen, pickedPrimary.Name, pickedPhase2.Name, pickedAfterEvict.Name)
+	t.Logf("TWO_QUESTION_GIANT_SIGNAL_OK resLoads=0 primary=%s phase2F6=%s afterEvict=%s",
+		pickedPrimary.Name, pickedPhase2.Name, pickedAfterEvict.Name)
 }
