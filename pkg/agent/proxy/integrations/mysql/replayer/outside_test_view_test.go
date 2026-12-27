@@ -1372,10 +1372,11 @@ func TestMySQLOutsideTestPool_Differential1000Sequences_MixedCorpus(t *testing.T
 			ans := "<not-found>"
 			if ok && resp != nil {
 				ans = resp.Payload
-				if ans == "ok-pt-ins-admin" {
+				switch ans {
+				case "ok-pt-ins-admin":
 					consumedPerTest++
 					adminUsed = true
-				} else if ans == "ok-pt-ins-user" {
+				case "ok-pt-ins-user":
 					consumedPerTest++
 					userUsed = true
 				}
