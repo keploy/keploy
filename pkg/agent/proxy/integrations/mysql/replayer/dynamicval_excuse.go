@@ -1557,7 +1557,7 @@ func unclaimMySQLOutsideChangedMock(mockDb integrations.MockMemDb, mockName stri
 // outside every test so polling reads whose recordings are all spent repeat
 // the last recorded answer instead of refusing.
 func noteMySQLOutsideLastRead(mockDb integrations.MockMemDb, req mysql.Request, decodeCtx *wire.DecodeContext, resp *mysql.Response) {
-	if mockDb == nil || resp == nil || req.Header == nil || isProbeMockDb(mockDb) {
+	if mockDb == nil || resp == nil || req.Header == nil || isProbeMockDb(mockDb) || !integrations.ExactServing(mockDb) {
 		return
 	}
 	if req.Header.Type != comQuery && req.Header.Type != comStmtExecute {
@@ -1607,7 +1607,7 @@ func noteMySQLOutsideLastRead(mockDb integrations.MockMemDb, req mysql.Request, 
 }
 
 func lookupMySQLOutsideLastRead(mockDb integrations.MockMemDb, req mysql.Request, decodeCtx *wire.DecodeContext) *mysql.Response {
-	if mockDb == nil || req.Header == nil {
+	if mockDb == nil || req.Header == nil || !integrations.ExactServing(mockDb) {
 		return nil
 	}
 	if req.Header.Type != comQuery && req.Header.Type != comStmtExecute {
@@ -1806,7 +1806,7 @@ func noteMySQLWorkerInTestServed(mockDb integrations.MockMemDb, mockName string)
 // and between tests) so later outside-of-test polls never step backwards to
 // an older recording, even an unused leftover from an earlier test or gap.
 func noteMySQLReadHighWater(mockDb integrations.MockMemDb, req mysql.Request, decodeCtx *wire.DecodeContext, mock *models.Mock, resp *mysql.Response, fromOutside bool) {
-	if mockDb == nil || mock == nil || resp == nil || req.Header == nil || isProbeMockDb(mockDb) {
+	if mockDb == nil || mock == nil || resp == nil || req.Header == nil || isProbeMockDb(mockDb) || !integrations.ExactServing(mockDb) {
 		return
 	}
 	if req.Header.Type != comQuery && req.Header.Type != comStmtExecute {
@@ -1872,7 +1872,7 @@ func noteMySQLReadHighWater(mockDb integrations.MockMemDb, req mysql.Request, de
 }
 
 func lookupMySQLReadHighWater(mockDb integrations.MockMemDb, req mysql.Request, decodeCtx *wire.DecodeContext) (time.Time, *mysql.Response, bool, bool) {
-	if mockDb == nil || req.Header == nil {
+	if mockDb == nil || req.Header == nil || !integrations.ExactServing(mockDb) {
 		return time.Time{}, nil, false, false
 	}
 	if req.Header.Type != comQuery && req.Header.Type != comStmtExecute {

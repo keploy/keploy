@@ -539,7 +539,7 @@ type matchOptions struct {
 // with, nor compared with, and misses saying so (restagedCommandNote). A
 // store that marks the command's round but cannot hold it reads nothing for
 // it, and the miss says why (integrations.UnheldWhy).
-func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mockDb integrations.MockMemDb, decodeCtx *wire.DecodeContext, noiseEngine *schemanoise.Engine, userBodyNoise map[string][]string) (*mysql.Response, bool, *mockMiss, error) {
+func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mockDb integrations.MockMemDb, decodeCtx *wire.DecodeContext, noiseEngine *mocknoise.Engine, userBodyNoise map[string][]string) (retResp *mysql.Response, retOK bool, retMiss *mockMiss, retErr error) {
 	call := integrations.MarkCallRound(mockDb)
 	db, restaged := integrations.HoldToRound(mockDb, call)
 	// A command one of the open test's own recordings is, answered or not,
@@ -552,6 +552,11 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 	// test's own recordings answer never asks.
 	var own []*models.Mock
 	held := db
+	defer func() {
+		if retOK && retResp != nil {
+			bumpMySQLInTestRefusalEpoch(held)
+		}
+	}()
 	// Hide start-up/background copies on the primary pass ONLY when the open
 	// test already answered this exact LIVE call (Door b) OR owns an unused
 	// EXACTLY equal recording (Door a). A spent own recording taken by another
@@ -594,6 +599,25 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 				cachedMiss.call = call
 			}
 			return nil, false, cachedMiss, nil
+		}
+	}
+	noiseStrict := noiseEngine != nil && noiseEngine.StrictEnabled()
+	canUseInTestRefusalCache := !outside && integrations.ExactServing(held) && mysqlExactMatching(held) &&
+		!integrations.MockReplaySession(held) && !isMySQLLearnRound(ctx) &&
+		(noiseEngine == nil || !noiseEngine.DetectionEnabled()) && len(userBodyNoise) == 0 &&
+		(restaged == nil || !restaged())
+	var inTestRefusalKey mysqlInTestRefusalKey
+	var inTestRefusalView mysqlInTestViewKey
+	var hasInTestRefusalKey bool
+	if canUseInTestRefusalCache {
+		if k, vk, okKey := buildMySQLInTestRefusalKey(held, call, req, decodeCtx, noiseStrict); okKey {
+			inTestRefusalKey, inTestRefusalView, hasInTestRefusalKey = k, vk, true
+			if cachedMiss, hit := lookupMySQLInTestRefusal(held, k, vk); hit {
+				if cachedMiss != nil {
+					cachedMiss.call = call
+				}
+				return nil, false, cachedMiss, nil
+			}
 		}
 	}
 	var isAheadFn func(string) bool
@@ -1062,6 +1086,8 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 		decodeCtx.UpdateDatabaseFromCommand(&req.PacketBundle, &resp.PacketBundle)
 	} else if !ok && err == nil && canUseOutsideRefusalCache && hasRefusalKey && !hidden && (restaged == nil || !restaged()) && (miss == nil || !miss.restaged) {
 		storeMySQLOutsideRefusal(held, req, decodeCtx, outsideAtAppStart, refusalKey, miss)
+	} else if !ok && err == nil && hasInTestRefusalKey && (restaged == nil || !restaged()) && (miss == nil || !miss.restaged) {
+		storeMySQLInTestRefusal(held, call, req, decodeCtx, noiseStrict, inTestRefusalKey, inTestRefusalView, miss)
 	}
 	return resp, ok, miss, err
 }
