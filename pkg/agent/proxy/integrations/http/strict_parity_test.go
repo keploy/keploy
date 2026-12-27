@@ -370,6 +370,7 @@ func TestStrictParity_ReadOrderNoiseAndClockSoundness(t *testing.T) {
 	// or masked prints; a stale timestamp outside the live window MUST be refused.
 	t.Run("body_clock_never_bypassed", func(t *testing.T) {
 		verifyOff(t)
+		t.Setenv("KEPLOY_PROVEN", "1")
 		now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
 		recTS := "2020-01-01T00:00:00Z"
 		clocked := postItem("clocked", "application/json", `{"id":"c1","ts":"`+recTS+`"}`, 0)

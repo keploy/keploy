@@ -435,6 +435,7 @@ func TestStrictHTTP_AbsentHeaderFallbackReportsEnvRewriteExcusals(t *testing.T) 
 //   - a 64-bit JSON integer (>2^53) change with Mock.Noise alongside an absent
 //     tolerated header is refused (no float64 rounding).
 func TestStrictHTTP_AbsentHeaderFallbackUsesFullStrictDiff(t *testing.T) {
+	t.Setenv("KEPLOY_PROVEN", "1")
 	installPass1TestPolicy(t)
 	t0 := time.Date(2026, 12, 24, 6, 0, 0, 0, time.UTC)
 	u, _ := url.Parse("http://api.local/v1/items")
