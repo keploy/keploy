@@ -375,6 +375,7 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 		missingComposite []string
 		ownedInflight    []string
 		doneCh           chan struct{}
+		waitedOnce       bool
 	)
 	for {
 		w.mu.Lock()
@@ -398,15 +399,18 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 			if _, giant := w.giantKeys[ck]; giant {
 				continue
 			}
-			ik := ck + "\x00" + v.test
-			if ch, busy := w.inflightKeys[ik]; busy {
-				waitCh = ch
-				break
+			if !waitedOnce {
+				ik := ck + "\x00" + v.test
+				if ch, busy := w.inflightKeys[ik]; busy {
+					waitCh = ch
+					break
+				}
 			}
 			missingKeys = append(missingKeys, k)
 			missingComposite = append(missingComposite, ck)
 		}
 		if waitCh != nil {
+			waitedOnce = true
 			w.mu.Unlock()
 			<-waitCh
 			continue
@@ -415,31 +419,39 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 			w.mu.Unlock()
 			return nil
 		}
-		if w.inflightKeys == nil {
-			w.inflightKeys = make(map[string]chan struct{}, 8)
-		}
-		doneCh = make(chan struct{})
-		ownedInflight = make([]string, 0, len(missingComposite))
-		for _, ck := range missingComposite {
-			ik := ck + "\x00" + v.test
-			if _, exists := w.inflightKeys[ik]; !exists {
-				w.inflightKeys[ik] = doneCh
-				ownedInflight = append(ownedInflight, ik)
+		// Only register inflightKeys on the first pass; a caller that already
+		// waited once and still finds missing keys (e.g. a partly visible key
+		// inside an open test that cannot be marked complete) scans directly as
+		// base does so concurrent callers never serialize one behind another.
+		if !waitedOnce {
+			if w.inflightKeys == nil {
+				w.inflightKeys = make(map[string]chan struct{}, 8)
+			}
+			doneCh = make(chan struct{})
+			ownedInflight = make([]string, 0, len(missingComposite))
+			for _, ck := range missingComposite {
+				ik := ck + "\x00" + v.test
+				if _, exists := w.inflightKeys[ik]; !exists {
+					w.inflightKeys[ik] = doneCh
+					ownedInflight = append(ownedInflight, ik)
+				}
 			}
 		}
 		w.mu.Unlock()
 		break
 	}
-	defer func() {
-		w.mu.Lock()
-		for _, ik := range ownedInflight {
-			if w.inflightKeys[ik] == doneCh {
-				delete(w.inflightKeys, ik)
+	if doneCh != nil {
+		defer func() {
+			w.mu.Lock()
+			for _, ik := range ownedInflight {
+				if w.inflightKeys[ik] == doneCh {
+					delete(w.inflightKeys, ik)
+				}
 			}
-		}
-		w.mu.Unlock()
-		close(doneCh)
-	}()
+			w.mu.Unlock()
+			close(doneCh)
+		}()
+	}
 
 	useReqKeys := !ExactPoolWindowKeyKind(kind) && integrations.ExactPoolRequestKeyKind(kind)
 	var unionIdxs []uint32

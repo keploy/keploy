@@ -1378,6 +1378,7 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 		missingComposite []string
 		ownedInflight    []string
 		doneCh           chan struct{}
+		waitedOnce       bool
 	)
 	for {
 		w.mu.Lock()
@@ -1399,14 +1400,17 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 			if _, giant := w.giantKeys[ck]; giant {
 				continue
 			}
-			if ch, busy := w.inflightKeys[ck]; busy {
-				waitCh = ch
-				break
+			if !waitedOnce {
+				if ch, busy := w.inflightKeys[ck]; busy {
+					waitCh = ch
+					break
+				}
 			}
 			missingKeys = append(missingKeys, k)
 			missingComposite = append(missingComposite, ck)
 		}
 		if waitCh != nil {
+			waitedOnce = true
 			w.mu.Unlock()
 			<-waitCh
 			continue
@@ -1415,30 +1419,34 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 			w.mu.Unlock()
 			return nil
 		}
-		if w.inflightKeys == nil {
-			w.inflightKeys = make(map[string]chan struct{}, 8)
-		}
-		doneCh = make(chan struct{})
-		ownedInflight = make([]string, 0, len(missingComposite))
-		for _, ck := range missingComposite {
-			if _, exists := w.inflightKeys[ck]; !exists {
-				w.inflightKeys[ck] = doneCh
-				ownedInflight = append(ownedInflight, ck)
+		if !waitedOnce {
+			if w.inflightKeys == nil {
+				w.inflightKeys = make(map[string]chan struct{}, 8)
+			}
+			doneCh = make(chan struct{})
+			ownedInflight = make([]string, 0, len(missingComposite))
+			for _, ck := range missingComposite {
+				if _, exists := w.inflightKeys[ck]; !exists {
+					w.inflightKeys[ck] = doneCh
+					ownedInflight = append(ownedInflight, ck)
+				}
 			}
 		}
 		w.mu.Unlock()
 		break
 	}
-	defer func() {
-		w.mu.Lock()
-		for _, ck := range ownedInflight {
-			if w.inflightKeys[ck] == doneCh {
-				delete(w.inflightKeys, ck)
+	if doneCh != nil {
+		defer func() {
+			w.mu.Lock()
+			for _, ck := range ownedInflight {
+				if w.inflightKeys[ck] == doneCh {
+					delete(w.inflightKeys, ck)
+				}
 			}
-		}
-		w.mu.Unlock()
-		close(doneCh)
-	}()
+			w.mu.Unlock()
+			close(doneCh)
+		}()
+	}
 
 	// Evaluate each missing key independently using O(log bucket) WindowKeySummary
 	// first: small/normal cohorts (<= giantCohortThreshold) are admitted into

@@ -2238,6 +2238,7 @@ func (h *heldScope) OutsidePoolRevision(kind models.Kind) uint64 {
 var _ integrations.OutsidePoolRevisionReader = (*heldScope)(nil)
 
 func (h *heldScope) OutsidePoolStructuralRevision(kind models.Kind) uint64 {
+	h.noteStartRead()
 	if h.g.at.Epoch == 0 {
 		return h.MockManager.OutsidePoolStructuralRevision(kind)
 	}

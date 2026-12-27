@@ -7480,7 +7480,8 @@ func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock, t
 				}
 			}
 			m.noteKeptAnswer(new)
-			if old.Kind == new.Kind && old.Name == new.Name && old.TestModeInfo.IsFiltered == new.TestModeInfo.IsFiltered {
+			if old.Kind == new.Kind && old.Name == new.Name && old.TestModeInfo.IsFiltered == new.TestModeInfo.IsFiltered &&
+				(old == new || sameMockPayloadExceptSortAndFilter(old, new)) {
 				m.bumpSessionCleanUpdateKind(new.Kind)
 			} else {
 				m.bumpSessionKind(new.Kind)
@@ -7701,13 +7702,19 @@ func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock, t
 		}
 	} else if updatedNewKind {
 		m.bumpRevisionKind(newK)
-		if !promotedUnf && old.Name == new.Name && old.TestModeInfo.IsFiltered == new.TestModeInfo.IsFiltered {
+		cleanPayload := !promotedUnf && old.Name == new.Name && old.TestModeInfo.IsFiltered == new.TestModeInfo.IsFiltered &&
+			sameMockPayloadExceptSortAndFilter(old, new)
+		if cleanPayload {
 			m.bumpSessionCleanUpdateKind(newK)
 		} else {
 			m.bumpSessionKind(newK)
 		}
 		if updatedPoolWindow {
-			m.bumpOutsidePoolAdmitKind(newK)
+			if cleanPayload {
+				m.bumpOutsidePoolAdmitKind(newK)
+			} else {
+				m.bumpOutsidePoolRevisionKind(newK)
+			}
 		}
 	}
 	if updatedGlobal {

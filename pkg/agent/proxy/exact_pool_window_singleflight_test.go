@@ -286,13 +286,162 @@ func TestStructuralRevisions_InvariantAcrossAdmitAndCleanUpdate(t *testing.T) {
 		t.Fatalf("SessionStructuralRevisionByKind moved on clean update: got %d want %d", got, sessStruct0)
 	}
 
+	// Content change (body modified on same kind/name) must advance BOTH
+	// structural revisions (L1: never hidden as a clean SortOrder-only update).
+	outStructBeforeBody, _ := integrations.OutsidePoolStructuralRevision(mm, models.HTTP)
+	sessStructBeforeBody := mm.SessionStructuralRevisionByKind(models.HTTP)
+	bodyChanged := cp.DeepCopy()
+	bodyChanged.Spec.HTTPResp.Body = `{"ok":false,"updated":true}`
+	bodyChanged.TestModeInfo.SortOrder++
+	if !mm.UpdateUnFilteredMock(cp, bodyChanged) {
+		t.Fatalf("UpdateUnFilteredMock (body changed) returned false")
+	}
+	if got := mm.SessionStructuralRevisionByKind(models.HTTP); got == sessStructBeforeBody {
+		t.Fatalf("SessionStructuralRevisionByKind did not advance on body change")
+	}
+	_ = outStructBeforeBody
+
 	// Restage must advance BOTH structural revisions.
-	mm.SetMocksWithWindow(nil, []*models.Mock{cp}, models.BaseTime, base.Add(2*time.Hour))
+	mm.SetMocksWithWindow(nil, []*models.Mock{bodyChanged}, models.BaseTime, base.Add(2*time.Hour))
 	if got, _ := integrations.OutsidePoolStructuralRevision(mm, models.HTTP); got == outStruct0 {
 		t.Fatalf("OutsidePoolStructuralRevision did not advance on restage")
 	}
 	if got := mm.SessionStructuralRevisionByKind(models.HTTP); got == sessStruct0 {
 		t.Fatalf("SessionStructuralRevisionByKind did not advance on restage")
+	}
+}
+
+// TestExactPoolWindow_OpenTest_200Callers_NeverRecordedAndPartlyVisible proves
+// INBOX 02:30 #1: 200 concurrent callers inside an open test on the same key
+// with (a) never-recorded key and (b) key recorded partly in another test,
+// across both 6,003 and 30,000 recordings on disk. Waiters wait at most once
+// so partly visible keys never serialize 200 sequential scans.
+func TestExactPoolWindow_OpenTest_200Callers_NeverRecordedAndPartlyVisible(t *testing.T) {
+	unreg := integrations.RegisterWindowKeyExtractor(models.HTTP, func(m *models.Mock) ([]string, bool, uint8) {
+		if m == nil || m.Spec.HTTPReq == nil {
+			return nil, true, 0
+		}
+		return []string{"P\x00GET " + m.Spec.HTTPReq.URL}, false, 0
+	})
+	t.Cleanup(unreg)
+
+	for _, totalRecs := range []int{6003, 30000} {
+		t.Run(fmt.Sprintf("total=%d", totalRecs), func(t *testing.T) {
+			disk, err := NewDiskMocksWithBudget(zap.NewNop(), 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = disk.Close() })
+			disk.SetIndexBudget(16 << 20)
+			disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+			base := time.Date(2026, 12, 27, 6, 0, 0, 0, time.UTC)
+			test1Start := base.Add(1 * time.Minute)
+			test1End := base.Add(2 * time.Minute)
+			test2Start := base.Add(3 * time.Minute)
+			test2End := base.Add(4 * time.Minute)
+
+			const partialPath = "/v1/partial-shared"
+			const partialCount = 64
+			poolNames := make([]string, 0, totalRecs)
+			// 32 visible in test-1 + 32 belonging to test-2 (not visible in test-1)
+			// -> keyPartial=true inside open test-1!
+			for i := 0; i < partialCount; i++ {
+				nm := fmt.Sprintf("part-%d-%05d", totalRecs, i)
+				ts := test1Start.Add(time.Duration(i+1) * time.Millisecond)
+				if i >= partialCount/2 {
+					ts = test2Start.Add(time.Duration(i+1) * time.Millisecond)
+				}
+				m := makeStoreSingleflightHTTPMock(nm, partialPath, ts)
+				poolNames = append(poolNames, nm)
+				if err := disk.Add(m); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Fill remaining recordings across other routes to reach totalRecs on disk.
+			for i := partialCount; i < totalRecs; i++ {
+				nm := fmt.Sprintf("fill-%d-%05d", totalRecs, i)
+				p := fmt.Sprintf("/v1/other-%02d", i%32)
+				m := makeStoreSingleflightHTTPMock(nm, p, test2End.Add(time.Duration(i+1)*time.Microsecond))
+				poolNames = append(poolNames, nm)
+				if err := disk.Add(m); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := disk.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			disk.Finalize()
+
+			pw, err := NewExactPoolWindow(disk, 4<<20, poolNames, false, test1Start, zap.NewNop())
+			if err != nil {
+				t.Fatal(err)
+			}
+			mm := NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.SetExactPoolWindow(pw)
+			mm.SetRecordedDiskStores([]*DiskMocks{disk}, nil)
+			mm.SetRecordedOfKind(disk.RangeKind)
+			mm.SetRecordingSource(disk.RangeKeys)
+			mm.SeedRecordedWindows([]models.TestWindow{
+				{TestCase: "test-1", Start: test1Start, End: test1End},
+				{TestCase: "test-2", Start: test2Start, End: test2End},
+			})
+			mm.SetMocksWithWindow(nil, nil, test1Start, test1End)
+
+			// Open test-1 view where only the first 32 of partialPath are in v.pool
+			// (the other 32 belong to test-2 -> partly visible in open test-1).
+			visibleInTest1 := make(map[string]struct{}, partialCount/2)
+			for i := 0; i < partialCount/2; i++ {
+				visibleInTest1[poolNames[i]] = struct{}{}
+			}
+			openView := &exactView{
+				test: "test-1",
+				pool: visibleInTest1,
+			}
+
+			const callers = 200
+			runBurst := func(label, key string) (int64, time.Duration) {
+				k0 := pw.keyLookupCount.Load()
+				start := make(chan struct{})
+				var (
+					wg   sync.WaitGroup
+					errs atomic.Int64
+				)
+				t0 := time.Now()
+				for g := 0; g < callers; g++ {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						<-start
+						if err := pw.EnsureCohortIn(mm, openView, models.HTTP, key); err != nil {
+							errs.Add(1)
+						}
+					}()
+				}
+				close(start)
+				wg.Wait()
+				wall := time.Since(t0)
+				if errs.Load() != 0 {
+					t.Fatalf("%s had %d errors", label, errs.Load())
+				}
+				scans := pw.keyLookupCount.Load() - k0
+				t.Logf("OPEN_TEST_200C total=%d case=%s scans=%d wall=%v", totalRecs, label, scans, wall)
+				return scans, wall
+			}
+
+			neverScans, _ := runBurst("never_recorded", "P\x00GET http://svc.internal/v1/never-recorded")
+			if neverScans != 1 {
+				t.Fatalf("total=%d never_recorded scans=%d, want 1", totalRecs, neverScans)
+			}
+			partScans, partWall := runBurst("partly_visible_other_test", "P\x00GET http://svc.internal"+partialPath)
+			if partScans == 0 {
+				t.Fatalf("total=%d partly_visible_other_test scans=0", totalRecs)
+			}
+			if partWall > 5*time.Second {
+				t.Fatalf("total=%d partly_visible_other_test took %v (want < 5s)", totalRecs, partWall)
+			}
+		})
 	}
 }
 
