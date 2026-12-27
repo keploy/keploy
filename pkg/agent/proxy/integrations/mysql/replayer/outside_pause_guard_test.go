@@ -2380,17 +2380,24 @@ func TestMySQL_OutsidePauseGuard_OwnerFilterTwoIDAndConcurrentRace(t *testing.T)
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
+				// Weak owner field A, A, B with B placed between A1 and A2:
+				// A1 gets 701, A2 skips B (702) and gets 703, victim B gets 702.
 				pool := []*models.Mock{
-					mkPauseExecMock("ow-a", sqlText, []mysql.Parameter{
+					mkPauseExecMock("ow-a1", sqlText, []mysql.Parameter{
 						tc.paramA,
 						{Type: uint16(mysql.FieldTypeString), Value: p1TS.Format(time.RFC3339)},
 						{Type: uint16(mysql.FieldTypeLongLong), Value: int64(1)},
 					}, 701, 1, 0x0002, p1TS, nil),
-					mkPauseExecMock("ow-b", sqlText, []mysql.Parameter{
+					mkPauseExecMock("ow-b1", sqlText, []mysql.Parameter{
 						tc.paramB,
 						{Type: uint16(mysql.FieldTypeString), Value: p1TS.Add(time.Second).Format(time.RFC3339)},
 						{Type: uint16(mysql.FieldTypeLongLong), Value: int64(2)},
 					}, 702, 2, 0x0002, p1TS.Add(time.Second), nil),
+					mkPauseExecMock("ow-a2", sqlText, []mysql.Parameter{
+						tc.paramA,
+						{Type: uint16(mysql.FieldTypeString), Value: p1TS.Add(2 * time.Second).Format(time.RFC3339)},
+						{Type: uint16(mysql.FieldTypeLongLong), Value: int64(3)},
+					}, 703, 3, 0x0002, p1TS.Add(2*time.Second), nil),
 				}
 				mm, t1, _ := setupPauseManager(t, true, recBase, pool)
 				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveBase, true })
@@ -2408,15 +2415,39 @@ func TestMySQL_OutsidePauseGuard_OwnerFilterTwoIDAndConcurrentRace(t *testing.T)
 					}
 					return ok, okLastIDOf(resp)
 				}
-				// A, A, B: A1 claims 701, A2 must NOT steal 702, victim B gets 702.
 				if ok, id := call(tc.paramA, 11); !ok || id != 701 {
 					t.Fatalf("A1: want id=701, got ok=%v id=%d", ok, id)
 				}
-				if ok, id := call(tc.paramA, 12); ok && id == 702 {
-					t.Fatalf("A2 STOLE B's recording id=702")
+				if ok, id := call(tc.paramA, 12); !ok || id != 703 {
+					t.Fatalf("A2: want own id=703 (never steal B=702), got ok=%v id=%d", ok, id)
 				}
 				if ok, id := call(tc.paramB, 13); !ok || id != 702 {
 					t.Fatalf("B1: want own id=702, got ok=%v id=%d", ok, id)
+				}
+
+				// B-first ordering: B1 precedes A1, live A must still pick A1.
+				poolBFirst := []*models.Mock{
+					mkPauseExecMock("bf-b1", sqlText, []mysql.Parameter{
+						tc.paramB,
+						{Type: uint16(mysql.FieldTypeString), Value: p1TS.Format(time.RFC3339)},
+						{Type: uint16(mysql.FieldTypeLongLong), Value: int64(1)},
+					}, 712, 1, 0x0002, p1TS, nil),
+					mkPauseExecMock("bf-a1", sqlText, []mysql.Parameter{
+						tc.paramA,
+						{Type: uint16(mysql.FieldTypeString), Value: p1TS.Add(time.Second).Format(time.RFC3339)},
+						{Type: uint16(mysql.FieldTypeLongLong), Value: int64(2)},
+					}, 711, 2, 0x0002, p1TS.Add(time.Second), nil),
+				}
+				mmBF, t1BF, _ := setupPauseManager(t, true, recBase, poolBFirst)
+				mmBF.SetAppClock(func(time.Time) (time.Time, bool) { return liveBase, true })
+				advanceToPause1(mmBF, true, t1BF, poolBFirst, recBase)
+				reqBF, dcBF := mkPauseExecLive(sqlText, []mysql.Parameter{
+					tc.paramA,
+					{Type: uint16(mysql.FieldTypeString), Value: liveBase.Add(14 * time.Second).Format(time.RFC3339)},
+					{Type: uint16(mysql.FieldTypeLongLong), Value: int64(14)},
+				})
+				if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), reqBF, mmBF, dcBF); err != nil || !ok || okLastIDOf(resp) != 711 {
+					t.Fatalf("B-first A1: want id=711, got ok=%v id=%d err=%v miss=%s", ok, okLastIDOf(resp), err, miss)
 				}
 			})
 		}
@@ -2468,17 +2499,24 @@ func TestMySQL_OutsidePauseGuard_OwnerFilterTwoIDAndConcurrentRace(t *testing.T)
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
+				// Weak owner field A, A, B with B placed between A1 and A2:
+				// A1 gets 801, A2 skips B (802) and gets 803, victim B gets 802.
 				pool := []*models.Mock{
-					mkPauseExecMock("ac-a", sqlText, []mysql.Parameter{
+					mkPauseExecMock("ac-a1", sqlText, []mysql.Parameter{
 						tc.paramA,
 						{Type: uint16(mysql.FieldTypeString), Value: p1TS.Format(time.RFC3339)},
 						{Type: uint16(mysql.FieldTypeLongLong), Value: int64(1)},
 					}, 801, 1, 0x0002, p1TS, nil),
-					mkPauseExecMock("ac-b", sqlText, []mysql.Parameter{
+					mkPauseExecMock("ac-b1", sqlText, []mysql.Parameter{
 						tc.paramB,
 						{Type: uint16(mysql.FieldTypeString), Value: p1TS.Add(time.Second).Format(time.RFC3339)},
 						{Type: uint16(mysql.FieldTypeLongLong), Value: int64(2)},
 					}, 802, 2, 0x0002, p1TS.Add(time.Second), nil),
+					mkPauseExecMock("ac-a2", sqlText, []mysql.Parameter{
+						tc.paramA,
+						{Type: uint16(mysql.FieldTypeString), Value: p1TS.Add(2 * time.Second).Format(time.RFC3339)},
+						{Type: uint16(mysql.FieldTypeLongLong), Value: int64(3)},
+					}, 803, 3, 0x0002, p1TS.Add(2*time.Second), nil),
 				}
 				mm, t1, _ := setupPauseManager(t, true, recBase, pool)
 				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveBase, true })
@@ -2496,15 +2534,39 @@ func TestMySQL_OutsidePauseGuard_OwnerFilterTwoIDAndConcurrentRace(t *testing.T)
 					}
 					return ok, okLastIDOf(resp)
 				}
-				// A, A, B: A1 claims 801, A2 must NOT steal 802, victim B gets 802.
 				if ok, id := call(tc.paramA, 21); !ok || id != 801 {
 					t.Fatalf("A1: want id=801, got ok=%v id=%d", ok, id)
 				}
-				if ok, id := call(tc.paramA, 22); ok && id == 802 {
-					t.Fatalf("A2 STOLE B's recording id=802")
+				if ok, id := call(tc.paramA, 22); !ok || id != 803 {
+					t.Fatalf("A2: want own id=803 (never steal B=802), got ok=%v id=%d", ok, id)
 				}
 				if ok, id := call(tc.paramB, 23); !ok || id != 802 {
 					t.Fatalf("B1: want own id=802, got ok=%v id=%d", ok, id)
+				}
+
+				// B-first ordering: B1 precedes A1, live A must still pick A1.
+				poolBFirst := []*models.Mock{
+					mkPauseExecMock("ac-bf-b1", sqlText, []mysql.Parameter{
+						tc.paramB,
+						{Type: uint16(mysql.FieldTypeString), Value: p1TS.Format(time.RFC3339)},
+						{Type: uint16(mysql.FieldTypeLongLong), Value: int64(1)},
+					}, 812, 1, 0x0002, p1TS, nil),
+					mkPauseExecMock("ac-bf-a1", sqlText, []mysql.Parameter{
+						tc.paramA,
+						{Type: uint16(mysql.FieldTypeString), Value: p1TS.Add(time.Second).Format(time.RFC3339)},
+						{Type: uint16(mysql.FieldTypeLongLong), Value: int64(2)},
+					}, 811, 2, 0x0002, p1TS.Add(time.Second), nil),
+				}
+				mmBF, t1BF, _ := setupPauseManager(t, true, recBase, poolBFirst)
+				mmBF.SetAppClock(func(time.Time) (time.Time, bool) { return liveBase, true })
+				advanceToPause1(mmBF, true, t1BF, poolBFirst, recBase)
+				reqBF, dcBF := mkPauseExecLive(sqlText, []mysql.Parameter{
+					tc.paramA,
+					{Type: uint16(mysql.FieldTypeString), Value: liveBase.Add(24 * time.Second).Format(time.RFC3339)},
+					{Type: uint16(mysql.FieldTypeLongLong), Value: int64(24)},
+				})
+				if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), reqBF, mmBF, dcBF); err != nil || !ok || okLastIDOf(resp) != 811 {
+					t.Fatalf("B-first A1: want id=811, got ok=%v id=%d err=%v miss=%s", ok, okLastIDOf(resp), err, miss)
 				}
 			})
 		}
@@ -2693,6 +2755,336 @@ func TestMySQL_OutsidePauseGuard_OwnerFilterTwoIDAndConcurrentRace(t *testing.T)
 			if err != nil || !ok || okLastIDOf(resp) != 7201 {
 				t.Fatalf("run %d (order=%d): want first owner recording id=7201, got ok=%v id=%d err=%v miss=%s",
 					run, run%2, ok, okLastIDOf(resp), err, miss)
+			}
+		}
+	})
+}
+
+func TestMySQL_OutsidePauseGuard_CrossedUnclearWeakOpenSafetyAndSpill(t *testing.T) {
+	ctx := context.WithValue(context.Background(), models.ClientConnectionIDKey, "c1")
+	recBase := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	liveBase := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	p1TS := recBase.Add(15 * time.Second)
+
+	t.Run("crossed_unclear_columns_never_refuse_text_and_prepared", func(t *testing.T) {
+		const prepSQL = "INSERT INTO app_logs(thread_name, message) VALUES (?, ?)"
+		for _, isText := range []bool{true, false} {
+			mode := "prepared"
+			if isText {
+				mode = "text"
+			}
+			t.Run(mode, func(t *testing.T) {
+				mk := func(name, thread, msg string, id uint64, ts time.Time) *models.Mock {
+					if isText {
+						q := fmt.Sprintf("INSERT INTO app_logs(thread_name, message) VALUES ('%s', '%s')", thread, msg)
+						return mkPauseQueryMock(name, q, id, 1, 0x0002, ts, nil)
+					}
+					return mkPauseExecMock(name, prepSQL, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeString), Value: thread},
+						{Type: uint16(mysql.FieldTypeString), Value: msg},
+					}, id, 1, 0x0002, ts, nil)
+				}
+				pool := []*models.Mock{
+					mk("log-1", "pool-1-thread-1", "Loaded twelve pricing rules from catalog", 101, p1TS),
+					mk("log-2", "pool-1-thread-2", "Opened connection pool for reporting schema", 102, p1TS.Add(time.Second)),
+				}
+				mm, t1, _ := setupPauseManager(t, true, recBase, pool)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveBase, true })
+				advanceToPause1(mm, true, t1, pool, recBase)
+
+				var req mysql.Request
+				var dc *wire.DecodeContext
+				if isText {
+					req, dc = mkPauseQueryLive("INSERT INTO app_logs(thread_name, message) VALUES ('pool-1-thread-1', 'Opened connection pool for reporting schema')")
+				} else {
+					req, dc = mkPauseExecLive(prepSQL, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeString), Value: "pool-1-thread-1"},
+						{Type: uint16(mysql.FieldTypeString), Value: "Opened connection pool for reporting schema"},
+					})
+				}
+				resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+				if err != nil || !ok || (okLastIDOf(resp) != 101 && okLastIDOf(resp) != 102) {
+					t.Fatalf("%s crossed unclear write must answer unused recording (101 or 102), got ok=%v id=%d err=%v miss=%s",
+						mode, ok, okLastIDOf(resp), err, miss)
+				}
+			})
+		}
+	})
+
+	t.Run("weak_field_sequential_and_concurrent_never_refuse", func(t *testing.T) {
+		const sqlText = "INSERT INTO retry_jobs(worker, retry_count, ts) VALUES (?, ?, ?)"
+		// Sequential: r1=('w1', 1, T1) used -> live ('w1', 1, L2) must claim unused r2=('w1', 2, T2).
+		poolSeq := []*models.Mock{
+			mkPauseExecMock("rj-1", sqlText, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeString), Value: "w1"},
+				{Type: uint16(mysql.FieldTypeLongLong), Value: int64(1)},
+				{Type: uint16(mysql.FieldTypeString), Value: p1TS.Format(time.RFC3339)},
+			}, 101, 1, 0x0002, p1TS, nil),
+			mkPauseExecMock("rj-2", sqlText, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeString), Value: "w1"},
+				{Type: uint16(mysql.FieldTypeLongLong), Value: int64(2)},
+				{Type: uint16(mysql.FieldTypeString), Value: p1TS.Add(time.Second).Format(time.RFC3339)},
+			}, 102, 2, 0x0002, p1TS.Add(time.Second), nil),
+		}
+		mmSeq, t1Seq, _ := setupPauseManager(t, true, recBase, poolSeq)
+		mmSeq.SetAppClock(func(time.Time) (time.Time, bool) { return liveBase, true })
+		advanceToPause1(mmSeq, true, t1Seq, poolSeq, recBase)
+
+		req1, dc1 := mkPauseExecLive(sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "w1"},
+			{Type: uint16(mysql.FieldTypeLongLong), Value: int64(1)},
+			{Type: uint16(mysql.FieldTypeString), Value: liveBase.Add(time.Second).Format(time.RFC3339)},
+		})
+		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req1, mmSeq, dc1); err != nil || !ok || okLastIDOf(resp) != 101 {
+			t.Fatalf("sequential call 1: want id=101, got ok=%v id=%d err=%v miss=%s", ok, okLastIDOf(resp), err, miss)
+		}
+		req2, dc2 := mkPauseExecLive(sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "w1"},
+			{Type: uint16(mysql.FieldTypeLongLong), Value: int64(1)},
+			{Type: uint16(mysql.FieldTypeString), Value: liveBase.Add(2 * time.Second).Format(time.RFC3339)},
+		})
+		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req2, mmSeq, dc2); err != nil || !ok || okLastIDOf(resp) != 102 {
+			t.Fatalf("sequential call 2 on weak retry_count must claim unused r2 (102), got ok=%v id=%d err=%v miss=%s", ok, okLastIDOf(resp), err, miss)
+		}
+
+		// Concurrent under -race: two callers with ('w1', 1) race -> both succeed with distinct IDs {101, 102}.
+		for round := 0; round < 10; round++ {
+			poolConc := []*models.Mock{
+				mkPauseExecMock("rjc-1", sqlText, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: "w1"},
+					{Type: uint16(mysql.FieldTypeLongLong), Value: int64(1)},
+					{Type: uint16(mysql.FieldTypeString), Value: p1TS.Format(time.RFC3339)},
+				}, 101, 1, 0x0002, p1TS, nil),
+				mkPauseExecMock("rjc-2", sqlText, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: "w1"},
+					{Type: uint16(mysql.FieldTypeLongLong), Value: int64(2)},
+					{Type: uint16(mysql.FieldTypeString), Value: p1TS.Add(time.Second).Format(time.RFC3339)},
+				}, 102, 2, 0x0002, p1TS.Add(time.Second), nil),
+			}
+			mmC, t1C, _ := setupPauseManager(t, true, recBase, poolConc)
+			mmC.SetAppClock(func(time.Time) (time.Time, bool) { return liveBase, true })
+			advanceToPause1(mmC, true, t1C, poolConc, recBase)
+
+			var wg sync.WaitGroup
+			start := make(chan struct{})
+			ids := make([]uint64, 2)
+			oks := make([]bool, 2)
+			errs := make([]error, 2)
+			for g := 0; g < 2; g++ {
+				wg.Add(1)
+				go func(idx int) {
+					defer wg.Done()
+					cCtx := context.WithValue(context.Background(), models.ClientConnectionIDKey, fmt.Sprintf("c%d", idx+1))
+					req, dc := mkPauseExecLive(sqlText, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeString), Value: "w1"},
+						{Type: uint16(mysql.FieldTypeLongLong), Value: int64(1)},
+						{Type: uint16(mysql.FieldTypeString), Value: liveBase.Add(time.Duration(idx+1) * time.Second).Format(time.RFC3339)},
+					})
+					<-start
+					resp, ok, _, err := replayer.MatchForTest(cCtx, zap.NewNop(), req, mmC, dc)
+					oks[idx] = ok
+					errs[idx] = err
+					ids[idx] = okLastIDOf(resp)
+				}(g)
+			}
+			close(start)
+			wg.Wait()
+			if errs[0] != nil || errs[1] != nil || !oks[0] || !oks[1] {
+				t.Fatalf("round %d concurrent weak race refused: oks=%v ids=%v errs=%v", round, oks, ids, errs)
+			}
+			if (ids[0] == ids[1]) || (ids[0] != 101 && ids[0] != 102) || (ids[1] != 101 && ids[1] != 102) {
+				t.Fatalf("round %d concurrent weak race duplicate/wrong ids=%v, want {101,102}", round, ids)
+			}
+		}
+	})
+
+	t.Run("open_test_plain_ok_refuses_expiry_rowkey_never_int_third_word_and_const_date_id", func(t *testing.T) {
+		openWith := func(t *testing.T, pool []*models.Mock) *proxy.MockManager {
+			t.Helper()
+			mm, t1, t2 := setupPauseManager(t, true, recBase, pool)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveBase, true })
+			advanceToPause1(mm, true, t1, pool, recBase)
+			openTest2(mm, true, t2, recBase)
+			return mm
+		}
+
+		// (a) Expiry-column clock mismatch inside open test must REFUSE.
+		const expSQL = "UPDATE tokens_ot SET expires_at=? WHERE kind='session'"
+		mmExp := openWith(t, []*models.Mock{
+			mkPauseExecMock("exp-1", expSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "2026-12-26 10:00:01"}}, 0, 1, 0x0002, recBase.Add(time.Second), nil),
+			mkPauseExecMock("exp-2", expSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "2026-12-26 10:00:15"}}, 0, 2, 0x0002, p1TS, nil),
+		})
+		reqExp, dcExp := mkPauseExecLive(expSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "2099-01-01 00:00:00"}})
+		if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), reqExp, mmExp, dcExp); err != nil || ok {
+			t.Fatalf("open-test expiry clock mismatch must refuse, got ok=%v err=%v", ok, err)
+		}
+
+		// (b) WHERE row-key change inside open test must REFUSE.
+		const rkSQL = "UPDATE sessions_ot SET seen_at=? WHERE id=?"
+		mmRK := openWith(t, []*models.Mock{
+			mkPauseExecMock("rk-1", rkSQL, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeString), Value: "2026-12-26 10:00:01"},
+				{Type: uint16(mysql.FieldTypeLongLong), Value: int64(1)},
+			}, 0, 1, 0x0002, recBase.Add(time.Second), nil),
+			mkPauseExecMock("rk-2", rkSQL, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeString), Value: "2026-12-26 10:00:15"},
+				{Type: uint16(mysql.FieldTypeLongLong), Value: int64(2)},
+			}, 0, 2, 0x0002, p1TS, nil),
+		})
+		reqRK, dcRK := mkPauseExecLive(rkSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "2026-12-27 10:00:01"},
+			{Type: uint16(mysql.FieldTypeLongLong), Value: int64(999)},
+		})
+		if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), reqRK, mmRK, dcRK); err != nil || ok {
+			t.Fatalf("open-test WHERE row-key change must refuse, got ok=%v err=%v", ok, err)
+		}
+
+		// (c) Never-recorded single-column plain-int INSERT with real pause schedule must REFUSE inside open test.
+		const logSQL = "INSERT INTO log_ot(id) VALUES (?)"
+		mmLog := openWith(t, []*models.Mock{
+			mkPauseExecMock("log-1", logSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeLongLong), Value: int64(1600001)}}, 0, 1, 0x0002, recBase.Add(time.Second), nil),
+			mkPauseExecMock("log-2", logSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeLongLong), Value: int64(1600002)}}, 0, 2, 0x0002, p1TS, nil),
+		})
+		reqLog, dcLog := mkPauseExecLive(logSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeLongLong), Value: int64(8000001)}})
+		if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), reqLog, mmLog, dcLog); err != nil || ok {
+			t.Fatalf("open-test never-recorded plain-int INSERT must refuse, got ok=%v err=%v", ok, err)
+		}
+
+		// (d) Arbitrary third non-clock string mutation inside open test must REFUSE.
+		const wordSQL = "INSERT INTO audit_ot(actor, action) VALUES (?, ?)"
+		mmWord := openWith(t, []*models.Mock{
+			mkPauseExecMock("w-1", wordSQL, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeString), Value: "bg"},
+				{Type: uint16(mysql.FieldTypeString), Value: "alpha"},
+			}, 0, 1, 0x0002, recBase.Add(time.Second), nil),
+			mkPauseExecMock("w-2", wordSQL, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeString), Value: "bg"},
+				{Type: uint16(mysql.FieldTypeString), Value: "beta"},
+			}, 0, 2, 0x0002, p1TS, nil),
+		})
+		reqWord, dcWord := mkPauseExecLive(wordSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "bg"},
+			{Type: uint16(mysql.FieldTypeString), Value: "unrecorded-test-mutation"},
+		})
+		if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), reqWord, mmWord, dcWord); err != nil || ok {
+			t.Fatalf("open-test third arbitrary word mutation must refuse, got ok=%v err=%v", ok, err)
+		}
+
+		// (e) Constant YYYYMMDD account ID mismatch inside open test must REFUSE.
+		const acctSQL = "UPDATE acct_ot SET seen_at=? WHERE acct_code=?"
+		mmAcct := openWith(t, []*models.Mock{
+			mkPauseExecMock("ac-1", acctSQL, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeString), Value: "2026-12-26 10:00:01"},
+				{Type: uint16(mysql.FieldTypeString), Value: "20260114"},
+			}, 0, 1, 0x0002, recBase.Add(time.Second), nil),
+			mkPauseExecMock("ac-2", acctSQL, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeString), Value: "2026-12-26 10:00:15"},
+				{Type: uint16(mysql.FieldTypeString), Value: "20260114"},
+			}, 0, 2, 0x0002, p1TS, nil),
+		})
+		reqAcct, dcAcct := mkPauseExecLive(acctSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "2026-12-27 10:00:01"},
+			{Type: uint16(mysql.FieldTypeString), Value: "20260115"},
+		})
+		if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), reqAcct, mmAcct, dcAcct); err != nil || ok {
+			t.Fatalf("open-test constant YYYYMMDD account ID mismatch must refuse, got ok=%v err=%v", ok, err)
+		}
+	})
+
+	t.Run("open_test_bg_heartbeat_before_unused_own_same_shape_data_mock", func(t *testing.T) {
+		const prepSQL = "INSERT INTO bg_interleave(worker, seen_at, seq) VALUES (?, ?, ?)"
+		for _, isText := range []bool{true, false} {
+			mode := "prepared"
+			if isText {
+				mode = "text"
+			}
+			t.Run(mode, func(t *testing.T) {
+				mkRec := func(name, worker, tsStr string, seq int64, id uint64, ts time.Time) *models.Mock {
+					if isText {
+						q := fmt.Sprintf("INSERT INTO bg_interleave(worker, seen_at, seq) VALUES ('%s', '%s', %d)", worker, tsStr, seq)
+						return mkPauseQueryMock(name, q, id, 1, 0x0002, ts, nil)
+					}
+					return mkPauseExecMock(name, prepSQL, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeString), Value: worker},
+						{Type: uint16(mysql.FieldTypeString), Value: tsStr},
+						{Type: uint16(mysql.FieldTypeLongLong), Value: seq},
+					}, id, 1, 0x0002, ts, nil)
+				}
+				mkLive := func(worker, tsStr string, seq int64) (mysql.Request, *wire.DecodeContext) {
+					if isText {
+						return mkPauseQueryLive(fmt.Sprintf("INSERT INTO bg_interleave(worker, seen_at, seq) VALUES ('%s', '%s', %d)", worker, tsStr, seq))
+					}
+					return mkPauseExecLive(prepSQL, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeString), Value: worker},
+						{Type: uint16(mysql.FieldTypeString), Value: tsStr},
+						{Type: uint16(mysql.FieldTypeLongLong), Value: seq},
+					})
+				}
+
+				hb1 := mkRec("il-hb-1", "bg-main", recBase.Add(time.Second).Format(time.RFC3339), 1, 0, recBase.Add(time.Second))
+				hb2 := mkRec("il-hb-2", "bg-main", p1TS.Format(time.RFC3339), 2, 0, p1TS)
+				ownTS := recBase.Add(29 * time.Second).Format(time.RFC3339)
+				ownData := mkRec("il-t2-own", "test-own", ownTS, 10, 999, recBase.Add(29*time.Second))
+				ownData.TestModeInfo.Lifetime = models.LifetimePerTest
+				ownData.TestModeInfo.IsFiltered = true
+
+				pool := []*models.Mock{hb1, hb2}
+				mm, t1, _ := setupPauseManager(t, true, recBase, pool)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveBase, true })
+				advanceToPause1(mm, true, t1, pool, recBase)
+				openTest2(mm, true, ownData, recBase)
+
+				// Send background heartbeat FIRST while ownData is still UNUSED.
+				reqHB, dcHB := mkLive("bg-main", liveBase.Add(5*time.Second).Format(time.RFC3339), 9)
+				if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), reqHB, mm, dcHB); err != nil || !ok || resp == nil || okLastIDOf(resp) != 0 {
+					t.Fatalf("%s bg heartbeat before unused ownData must answer plain OK: ok=%v id=%d err=%v miss=%s",
+						mode, ok, okLastIDOf(resp), err, miss)
+				}
+				// Own test's same-shape data-bearing mock must remain intact and serve id=999.
+				reqOwn, dcOwn := mkLive("test-own", ownTS, 10)
+				if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), reqOwn, mm, dcOwn); err != nil || !ok || okLastIDOf(resp) != 999 {
+					t.Fatalf("%s own data-bearing call after bg heartbeat: want id=999, got ok=%v id=%d err=%v miss=%s",
+						mode, ok, okLastIDOf(resp), err, miss)
+				}
+			})
+		}
+	})
+
+	t.Run("strict_bypass_preserves_owner_order_when_all_spent", func(t *testing.T) {
+		const (
+			uuidA = "11111111-aaaa-4111-8111-111111111111"
+			uuidB = "22222222-bbbb-4222-8222-222222222222"
+			sqlT  = "INSERT INTO strict_ord_jobs(tenant_uuid, ts, seq) VALUES (?, ?, ?)"
+		)
+		pool := []*models.Mock{
+			mkPauseExecMock("sord-b", sqlT, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeString), Value: uuidB},
+				{Type: uint16(mysql.FieldTypeString), Value: p1TS.Format(time.RFC3339)},
+				{Type: uint16(mysql.FieldTypeLongLong), Value: int64(2)},
+			}, 902, 1, 0x0002, p1TS, nil),
+			mkPauseExecMock("sord-a", sqlT, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeString), Value: uuidA},
+				{Type: uint16(mysql.FieldTypeString), Value: p1TS.Add(time.Second).Format(time.RFC3339)},
+				{Type: uint16(mysql.FieldTypeLongLong), Value: int64(1)},
+			}, 901, 2, 0x0002, p1TS.Add(time.Second), nil),
+		}
+		mm, t1, _ := setupPauseManager(t, true, recBase, pool)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveBase, true })
+		advanceToPause1(mm, true, t1, pool, recBase)
+		mm.SetStrictMockWindowOptedOut(true)
+
+		for seq := int64(1); seq <= 3; seq++ {
+			req, dc := mkPauseExecLive(sqlT, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeString), Value: uuidA},
+				{Type: uint16(mysql.FieldTypeString), Value: liveBase.Add(time.Duration(seq) * time.Second).Format(time.RFC3339)},
+				{Type: uint16(mysql.FieldTypeLongLong), Value: seq},
+			})
+			resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+			if err != nil || !ok || resp == nil {
+				t.Fatalf("strict-off call %d refused: ok=%v err=%v miss=%s", seq, ok, err, miss)
+			}
+			if seq == 3 && okLastIDOf(resp) != 901 {
+				t.Fatalf("strict-off call 3 (all spent) must preserve matching owner uuidA (901), got id=%d", okLastIDOf(resp))
 			}
 		}
 	})

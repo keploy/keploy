@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -4837,11 +4838,8 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 		} else if pauseRef && opts.outsidePauseRefused != nil {
 			*opts.outsidePauseRefused = true
 		} else if isMySQLOutsideStrictBypassed(mockDb) && len(pauseQueryCands) > 0 {
-			for _, qc := range pauseQueryCands {
-				if qc != nil && len(qc.Spec.MySQLResponses) > 0 {
-					matchedResp, matchedMock = &qc.Spec.MySQLResponses[0], qc
-					break
-				}
+			if picked := pickMySQLStrictBypassWriteCand(mockDb, pauseQueryCands, liveStatement, req, -1); picked != nil {
+				matchedResp, matchedMock = &picked.Spec.MySQLResponses[0], picked
 			}
 		}
 	}
@@ -4904,7 +4902,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 				}
 			}
 		}
-		if _, _, hasPauseSched := integrations.CurrentPauseIndex(mockDb); hasPauseSched && !hasOwnQueryCand {
+		if _, _, hasPauseSched := integrations.CurrentPauseIndex(mockDb); hasPauseSched {
 			spentExactOwn := false
 			if opts.probed == nil && opts.checkSpentExactOwn != nil {
 				_, _, spentExactOwn, _ = opts.checkSpentExactOwn(nil, testsOwn, liveStatement)
@@ -4936,7 +4934,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 				if pm, outcome := decideMySQLOutsidePauseMock(ctx, mockDb, gate, openOutQueryCands, liveStatement, req, -1, decodeCtx, mysqlCommandIsWrite(req, decodeCtx), true, opts.outsideSecondLookEval); outcome == mysqlOutsidePauseServed && pm != nil {
 					matchedResp, matchedMock, queryMatched = &pm.Spec.MySQLResponses[0], pm, true
 					outsideWriteClaimed = true
-				} else if outcome == mysqlOutsidePauseRefused {
+				} else if outcome == mysqlOutsidePauseRefused && !hasOwnQueryCand {
 					openTestOutsidePauseRefused = true
 					if opts.outsidePauseRefused != nil {
 						*opts.outsidePauseRefused = true
@@ -5593,7 +5591,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 					}
 				}
 			}
-			if _, _, hasPauseSched := integrations.CurrentPauseIndex(mockDb); hasPauseSched && !hasOwnExecCand {
+			if _, _, hasPauseSched := integrations.CurrentPauseIndex(mockDb); hasPauseSched {
 				spentExactOwn := false
 				if opts.probed == nil && opts.checkSpentExactOwn != nil {
 					_, _, spentExactOwn, _ = opts.checkSpentExactOwn(nil, testsOwn, liveStmtQuery)
@@ -5622,7 +5620,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 					if pm, outcome := decideMySQLOutsidePauseMock(ctx, mockDb, gate, openOutCands, liveStmtQuery, req, liveStatementParams, decodeCtx, mysqlCommandIsWrite(req, decodeCtx), true, opts.outsideSecondLookEval); outcome == mysqlOutsidePauseServed && pm != nil {
 						chosenResp, chosenMock = recordedResponse(pm), pm
 						outsideWriteClaimed = true
-					} else if outcome == mysqlOutsidePauseRefused {
+					} else if outcome == mysqlOutsidePauseRefused && !hasOwnExecCand {
 						openTestOutsidePauseRefused = true
 						if opts.outsidePauseRefused != nil {
 							*opts.outsidePauseRefused = true
@@ -5662,7 +5660,9 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			} else if pauseRef && opts.outsidePauseRefused != nil {
 				*opts.outsidePauseRefused = true
 			} else if isMySQLOutsideStrictBypassed(mockDb) {
-				if fbAny := fallbacks.anyPick(); fbAny != nil {
+				if picked := pickMySQLStrictBypassWriteCand(mockDb, execOutCands, liveStmtQuery, req, liveStatementParams); picked != nil {
+					chosenResp, chosenMock = recordedResponse(picked), picked
+				} else if fbAny := fallbacks.anyPick(); fbAny != nil {
 					chosenResp, chosenMock = recordedResponse(fbAny), fbAny
 				}
 			}
@@ -6943,6 +6943,17 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 				logger.Info("mysql replay notice: in-test inequality-filter read served from outside recording",
 					zap.String("mock", matchedMock.Name))
 			}
+		} else if outsideWriteClaimed {
+			servedSQL := liveStatement
+			servedParams := -1
+			if req.Header.Type == sCOM_STMT_EXEC {
+				servedSQL = liveStmtQuery
+				servedParams = liveStatementParams
+			}
+			liveDB, liveUser := mysqlLiveDBAndUser(decodeCtx)
+			noticeKey := req.Header.Type + ":" + sqlLogShape(servedSQL) + ":" + strconv.Itoa(servedParams) + ":" + liveDB + ":" + liveUser
+			field := mysqlFirstDifferingFieldForBgNotice(req, servedSQL, servedParams, matchedMock)
+			noticeMySQLBgWriteShapeOnce(logger, mockDb, noticeKey, field, sqlLogShape(servedSQL))
 		}
 	}
 

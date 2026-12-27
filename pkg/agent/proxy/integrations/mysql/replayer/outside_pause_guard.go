@@ -324,7 +324,7 @@ func mysqlAllOpenTestOutsideDiffsAllowed(diffs []integrations.OutsideWriteDiff) 
 		if d.MarkedOrMasked || d.ListOrderOnly {
 			continue
 		}
-		if d.Verdict == dynamicval.VerdictAppMinted && d.Kind == dynamicval.KindTimestamp {
+		if d.Verdict == dynamicval.VerdictAppMinted && (d.Kind == dynamicval.KindTimestamp || d.Kind == dynamicval.KindID) {
 			continue
 		}
 		return false
@@ -443,6 +443,7 @@ func mysqlClassifyOutsideSlotDiff(
 	rv, lv string,
 	cOpts dynamicval.Options,
 	allowSingle bool,
+	allowOpenPlainInt bool,
 	singleSlot func() bool,
 	slotVaries func() bool,
 ) (integrations.OutsideWriteDiff, bool) {
@@ -460,7 +461,10 @@ func mysqlClassifyOutsideSlotDiff(
 			return integrations.OutsideWriteDiff{}, false
 		}
 		if isWrite {
-			if slotRole == mysqlSlotRoleRowKey && !isInsert {
+			if slotRole == mysqlSlotRoleRowKey && (!isInsert || inOpenTest) {
+				return integrations.OutsideWriteDiff{}, false
+			}
+			if inOpenTest && (!allowOpenPlainInt || slotVaries == nil || !slotVaries()) {
 				return integrations.OutsideWriteDiff{}, false
 			}
 			return integrations.OutsideWriteDiff{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindID}, true
@@ -478,10 +482,10 @@ func mysqlClassifyOutsideSlotDiff(
 		return integrations.OutsideWriteDiff{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindUUID}, true
 	}
 	cOpts.FieldName = colName
-	recIsDigitsOrEmbedded := mysqlAllDigitsASCII(strings.TrimSpace(rv)) || len(findMySQLDelimitedEmbeddedDateSpans(rv)) > 0
-	liveIsDigitsOrEmbedded := mysqlAllDigitsASCII(strings.TrimSpace(lv)) || len(findMySQLDelimitedEmbeddedDateSpans(lv)) > 0
+	recIsPlainDigits := mysqlAllDigitsASCII(strings.TrimSpace(rv))
+	liveIsPlainDigits := mysqlAllDigitsASCII(strings.TrimSpace(lv))
 	bothClockForm := mysqlValueLooksLikeClockDateOrTime(rv) && mysqlValueLooksLikeClockDateOrTime(lv)
-	if bothClockForm && ((!recIsDigitsOrEmbedded && !liveIsDigitsOrEmbedded) || (integrations.IsOutsideOwnerClockValue(rv, cOpts.RecordedAt) && integrations.IsOutsideOwnerClockValue(lv, cOpts.Now))) {
+	if bothClockForm && ((!recIsPlainDigits && !liveIsPlainDigits) || (integrations.IsOutsideOwnerClockValue(rv, cOpts.RecordedAt) && integrations.IsOutsideOwnerClockValue(lv, cOpts.Now))) {
 		if isWrite && (!inOpenTest || cOpts.Now.IsZero()) {
 			return integrations.OutsideWriteDiff{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}, true
 		}
@@ -865,6 +869,22 @@ func decideMySQLOutsidePauseMock(
 								candSlotExempt[k] = true
 							}
 						}
+						hasAnchorOrClock := equalCount > 0 || (!isInsertSQL && hasRowKey)
+						if !hasAnchorOrClock {
+							for j := range liveShape.literals {
+								if candSlotExempt[j] {
+									hasAnchorOrClock = true
+									break
+								}
+								lj := unquoteSQLLiteral(liveShape.literals[j])
+								rj := candSlotVals[j]
+								if !mysqlAllDigitsASCII(strings.TrimSpace(rj)) && !mysqlAllDigitsASCII(strings.TrimSpace(lj)) &&
+									mysqlValueLooksLikeClockDateOrTime(rj) && mysqlValueLooksLikeClockDateOrTime(lj) {
+									hasAnchorOrClock = true
+									break
+								}
+							}
+						}
 						okSlots := true
 						for k := range liveShape.literals {
 							lv := unquoteSQLLiteral(liveShape.literals[k])
@@ -887,7 +907,7 @@ func decideMySQLOutsidePauseMock(
 							}
 							allowSingle := !isWrite || !isMySQLPlainNumber(rv) || !isMySQLPlainNumber(lv) ||
 								(atAppStart && equalCount > 0 && len(rv) >= 9 && len(lv) >= 9)
-							d, ok := mysqlClassifyOutsideSlotDiff(ctx, mockDb, m, true, k, colName, role, hasRowKey, isWrite, isInsertSQL, inOpenTest, atAppStart, colObservedChanging(bOpts, colName), rv, lv, cOpts, allowSingle, func() bool {
+							d, ok := mysqlClassifyOutsideSlotDiff(ctx, mockDb, m, true, k, colName, role, hasRowKey, isWrite, isInsertSQL, inOpenTest, atAppStart, colObservedChanging(bOpts, colName), rv, lv, cOpts, allowSingle, hasAnchorOrClock, func() bool {
 								return slEval.singleRecordedSlot(m, k)
 							}, func() bool {
 								return slotVariesFn(k)
@@ -953,7 +973,7 @@ func decideMySQLOutsidePauseMock(
 							if k < len(lc.litCols) {
 								colName = lc.litCols[k]
 							}
-							d, ok := mysqlClassifyOutsideSlotDiff(ctx, mockDb, m, true, k, colName, mysqlSlotRolePayload, false, isWrite, isInsertSQL, inOpenTest, atAppStart, colObservedChanging(bOpts, colName), rv, lv, cOpts, false, nil, nil)
+							d, ok := mysqlClassifyOutsideSlotDiff(ctx, mockDb, m, true, k, colName, mysqlSlotRolePayload, false, isWrite, isInsertSQL, inOpenTest, atAppStart, colObservedChanging(bOpts, colName), rv, lv, cOpts, false, false, nil, nil)
 							if !ok {
 								okSlots = false
 								break
@@ -1040,6 +1060,24 @@ func decideMySQLOutsidePauseMock(
 					candSlotExempt[k] = true
 				}
 			}
+			hasAnchorOrClock := equalCount > 0 || (!isInsertSQL && hasRowKey)
+			if !hasAnchorOrClock {
+				for j := range liveParams {
+					if candSlotExempt[j] {
+						hasAnchorOrClock = true
+						break
+					}
+					if candSlotValid[j] {
+						rj := candSlotVals[j]
+						if lj, lOK := rawMySQLParamOwnerText(liveParams[j].Value); lOK &&
+							!mysqlAllDigitsASCII(strings.TrimSpace(rj)) && !mysqlAllDigitsASCII(strings.TrimSpace(lj)) &&
+							mysqlValueLooksLikeClockDateOrTime(rj) && mysqlValueLooksLikeClockDateOrTime(lj) {
+							hasAnchorOrClock = true
+							break
+						}
+					}
+				}
+			}
 			okSlots := true
 			for k := range liveParams {
 				rp, lp := recParams[k], liveParams[k]
@@ -1067,7 +1105,7 @@ func decideMySQLOutsidePauseMock(
 				}
 				allowSingle := !isWrite || !isMySQLPlainNumber(rs) || !isMySQLPlainNumber(ls) ||
 					(atAppStart && equalCount > 0 && len(rs) >= 9 && len(ls) >= 9)
-				d, ok := mysqlClassifyOutsideSlotDiff(ctx, mockDb, m, false, k, colName, role, hasRowKey, isWrite, isInsertSQL, inOpenTest, atAppStart, colObservedChanging(bOpts, colName), rs, ls, cOpts, allowSingle, func() bool {
+				d, ok := mysqlClassifyOutsideSlotDiff(ctx, mockDb, m, false, k, colName, role, hasRowKey, isWrite, isInsertSQL, inOpenTest, atAppStart, colObservedChanging(bOpts, colName), rs, ls, cOpts, allowSingle, hasAnchorOrClock, func() bool {
 					return slEval.singleRecordedSlot(m, k)
 				}, func() bool {
 					return slotVariesFn(k)
@@ -1148,19 +1186,17 @@ func decideMySQLOutsidePauseMock(
 		})
 	}
 
-	// Rule (a): outside a test, a write whose recorded answers carry NO data
-	// (plain OK, affected rows, no LastInsertID) is never refused (prepared or
-	// text), before any look at numbers, times, or slots. Order among workers
-	// via exact-slot isolation + FilterOutsideFieldOwners and prefer fewest
-	// differing slots before repeating the latest fitting OK.
+	// Rule (a): outside a test (!inOpenTest), a write whose recorded answers
+	// carry NO data (plain OK, affected rows, no LastInsertID) is never refused
+	// (prepared or text), before any look at numbers, times, or slots. Order
+	// among workers via exact-slot isolation + FilterOutsideFieldOwners and
+	// prefer fewest differing slots before repeating the closest fitting OK.
 	//
-	// Inside an open test (inOpenTest), keep the strict background-write
-	// requirements: at least 2 outside recordings, identical canonical no-data
-	// answers, and no mismatch on any constant non-exempt slot (such as a fixed
-	// tenant or worker literal), so single (<2), differing-answer, or
-	// wrong-tenant writes inside an open test stay refused while repeated
-	// background heartbeats (text and prepared) answer OK.
-	if isWrite && len(noDataShapeCands) > 0 && !anyDataShapeCand && (gate == nil || gate.engine == nil || !gate.engine.StrictEnabled()) {
+	// Inside an open test (inOpenTest), every candidate MUST pass candOK and
+	// DecideInOpenTestOutsideChangedCall so expiry-column clock guards, WHERE
+	// row-key guards, constant-value checks, and open-test diff rules always
+	// hold.
+	if !inOpenTest && isWrite && len(noDataShapeCands) > 0 && !anyDataShapeCand && (gate == nil || gate.engine == nil || !gate.engine.StrictEnabled()) {
 		bestNoDataAuth := noDataShapeCands[0].authRank
 		for i := 1; i < len(noDataShapeCands); i++ {
 			if noDataShapeCands[i].authRank < bestNoDataAuth {
@@ -1173,8 +1209,7 @@ func decideMySQLOutsidePauseMock(
 				ndAuth = append(ndAuth, noDataShapeCands[i])
 			}
 		}
-		openTestNoDataAllowed := !inOpenTest || (len(ndAuth) >= 2 && mysqlAllSameCanonicalNoDataAnswer(ndAuth))
-		if len(ndAuth) > 0 && openTestNoDataAllowed {
+		if len(ndAuth) > 0 {
 			ndMode := ndAuth[0].slotMode
 			var ndLiveVals []string
 			var ndLiveValid []bool
@@ -1232,127 +1267,91 @@ func decideMySQLOutsidePauseMock(
 					}
 				}
 			}
-			// Inside an open test, reject the Rule (a) shortcut if any slot
-			// that was constant across all outside recordings disagrees with
-			// live on a non-exempt non-clock value (e.g. tenant_id='system'
-			// vs live 'victim', or U7 vs U11).
-			openTestConstMismatch := false
-			if inOpenTest {
-				for k := range ndLiveVals {
-					if !ndLiveValid[k] || ndExempt[k] {
-						continue
-					}
-					firstVal := ""
-					haveFirst := false
-					allSame := true
-					for i := range ndAuth {
-						c := &ndAuth[i]
-						if c.slotMode != ndMode || k >= len(c.slotVals) || !c.slotValid[k] {
-							allSame = false
-							break
-						}
-						if !haveFirst {
-							firstVal = c.slotVals[k]
-							haveFirst = true
-						} else if c.slotVals[k] != firstVal {
-							allSame = false
-							break
-						}
-					}
-					if haveFirst && allSame && firstVal != ndLiveVals[k] &&
-						(!mysqlValueLooksLikeClockDateOrTime(firstVal) || !mysqlValueLooksLikeClockDateOrTime(ndLiveVals[k])) {
-						openTestConstMismatch = true
-						break
+			ndValueAt := func(c mysqlOutsidePauseCand, path string) (string, bool) {
+				if c.slotMode != ndMode {
+					return "", false
+				}
+				idx, ok := ndPathToSlot[path]
+				if !ok || idx < 0 || idx >= len(c.slotVals) || !c.slotValid[idx] {
+					return "", false
+				}
+				return c.slotVals[idx], true
+			}
+			ndExemptPath := func(path string) bool {
+				idx, ok := ndPathToSlot[path]
+				if !ok || idx < 0 || idx >= len(ndExempt) {
+					return false
+				}
+				return ndExempt[idx]
+			}
+			ndSlotHasExact := make([]bool, len(ndLiveVals))
+			for i := range ndAuth {
+				c := &ndAuth[i]
+				if c.slotMode != ndMode {
+					continue
+				}
+				for k := 0; k < len(ndLiveVals) && k < len(c.slotVals); k++ {
+					if ndLiveValid[k] && c.slotValid[k] && c.slotVals[k] == ndLiveVals[k] {
+						ndSlotHasExact[k] = true
 					}
 				}
 			}
-			if !openTestConstMismatch {
-				ndValueAt := func(c mysqlOutsidePauseCand, path string) (string, bool) {
-					if c.slotMode != ndMode {
-						return "", false
+			ndWorkerFiltered := make([]mysqlOutsidePauseCand, 0, len(ndAuth))
+			for i := range ndAuth {
+				c := ndAuth[i]
+				rejectWorker := false
+				if c.slotMode == ndMode {
+					for k := 0; k < len(ndSlotHasExact); k++ {
+						if !ndSlotHasExact[k] || ndExempt[k] || !ndLiveValid[k] || k >= len(c.slotVals) || !c.slotValid[k] || c.slotVals[k] == ndLiveVals[k] {
+							continue
+						}
+						if (k < len(c.slotUnclearDif) && c.slotUnclearDif[k]) || (k < len(c.slotRowKeyDif) && c.slotRowKeyDif[k]) {
+							rejectWorker = true
+							break
+						}
+						lv, rv := ndLiveVals[k], c.slotVals[k]
+						if !looksLikeMySQLUUID36(lv) && !looksLikeMySQLUUID36(rv) &&
+							!looksLikeMySQLRawBinary16(lv) && !looksLikeMySQLRawBinary16(rv) &&
+							!isMySQLPlainNumber(lv) && !isMySQLPlainNumber(rv) &&
+							!mysqlValueLooksLikeClockDateOrTime(lv) && !mysqlValueLooksLikeClockDateOrTime(rv) {
+							rejectWorker = true
+							break
+						}
 					}
-					idx, ok := ndPathToSlot[path]
-					if !ok || idx < 0 || idx >= len(c.slotVals) || !c.slotValid[idx] {
-						return "", false
-					}
-					return c.slotVals[idx], true
 				}
-				ndExemptPath := func(path string) bool {
-					idx, ok := ndPathToSlot[path]
-					if !ok || idx < 0 || idx >= len(ndExempt) {
-						return false
-					}
-					return ndExempt[idx]
+				if !rejectWorker {
+					ndWorkerFiltered = append(ndWorkerFiltered, c)
 				}
-				ndSlotHasExact := make([]bool, len(ndLiveVals))
+			}
+			if len(ndWorkerFiltered) > 0 {
+				ndAuth = ndWorkerFiltered
+			}
+			curPause, sched, hasSched := integrations.CurrentPauseIndex(mockDb)
+			ndServable := func(c mysqlOutsidePauseCand) bool {
+				if c.mock == nil || isMySQLOutsideMockUnavailable(mockDb, c.mock.Name) {
+					return false
+				}
+				if !hasSched {
+					return true
+				}
+				recPause, okPause := integrations.RecordingPauseIndex(sched, c.mock)
+				return okPause && recPause == curPause
+			}
+			ndFits, ndDecided := integrations.FilterOutsideFieldOwners(ndAuth, ndValueAt, ndServable, ndLiveFields, ndExemptPath)
+			ndGroup := ndAuth
+			if ndDecided {
+				filtered := make([]mysqlOutsidePauseCand, 0, len(ndAuth))
 				for i := range ndAuth {
-					c := &ndAuth[i]
-					if c.slotMode != ndMode {
-						continue
-					}
-					for k := 0; k < len(ndLiveVals) && k < len(c.slotVals); k++ {
-						if ndLiveValid[k] && c.slotValid[k] && c.slotVals[k] == ndLiveVals[k] {
-							ndSlotHasExact[k] = true
-						}
+					if i < len(ndFits) && ndFits[i] {
+						filtered = append(filtered, ndAuth[i])
 					}
 				}
-				ndWorkerFiltered := make([]mysqlOutsidePauseCand, 0, len(ndAuth))
-				for i := range ndAuth {
-					c := ndAuth[i]
-					rejectWorker := false
-					if c.slotMode == ndMode {
-						for k := 0; k < len(ndSlotHasExact); k++ {
-							if !ndSlotHasExact[k] || ndExempt[k] || !ndLiveValid[k] || k >= len(c.slotVals) || !c.slotValid[k] || c.slotVals[k] == ndLiveVals[k] {
-								continue
-							}
-							if (k < len(c.slotUnclearDif) && c.slotUnclearDif[k]) || (k < len(c.slotRowKeyDif) && c.slotRowKeyDif[k]) {
-								rejectWorker = true
-								break
-							}
-							lv, rv := ndLiveVals[k], c.slotVals[k]
-							if !looksLikeMySQLUUID36(lv) && !looksLikeMySQLUUID36(rv) &&
-								!looksLikeMySQLRawBinary16(lv) && !looksLikeMySQLRawBinary16(rv) &&
-								!isMySQLPlainNumber(lv) && !isMySQLPlainNumber(rv) &&
-								!mysqlValueLooksLikeClockDateOrTime(lv) && !mysqlValueLooksLikeClockDateOrTime(rv) {
-								rejectWorker = true
-								break
-							}
-						}
-					}
-					if !rejectWorker {
-						ndWorkerFiltered = append(ndWorkerFiltered, c)
-					}
+				if len(filtered) > 0 {
+					ndGroup = filtered
 				}
-				if len(ndWorkerFiltered) > 0 {
-					ndAuth = ndWorkerFiltered
-				}
-				curPause, sched, hasSched := integrations.CurrentPauseIndex(mockDb)
-				ndServable := func(c mysqlOutsidePauseCand) bool {
-					if c.mock == nil || isMySQLOutsideMockUnavailable(mockDb, c.mock.Name) {
-						return false
-					}
-					if !hasSched {
-						return true
-					}
-					recPause, okPause := integrations.RecordingPauseIndex(sched, c.mock)
-					return okPause && recPause == curPause
-				}
-				ndFits, ndDecided := integrations.FilterOutsideFieldOwners(ndAuth, ndValueAt, ndServable, ndLiveFields, ndExemptPath)
-				ndGroup := ndAuth
-				if ndDecided {
-					filtered := make([]mysqlOutsidePauseCand, 0, len(ndAuth))
-					for i := range ndAuth {
-						if i < len(ndFits) && ndFits[i] {
-							filtered = append(filtered, ndAuth[i])
-						}
-					}
-					if len(filtered) > 0 {
-						ndGroup = filtered
-					}
-				}
-				if picked := pickMySQLNoDataOutsideRepeatMock(mockDb, ndGroup, ndMode, ndLiveVals, ndLiveValid, getBaseOpts().ClockZonePin); picked != nil {
-					return picked, mysqlOutsidePauseServed
-				}
+			}
+			if picked := pickMySQLNoDataOutsideRepeatMock(mockDb, ndGroup, ndMode, ndLiveVals, ndLiveValid, getBaseOpts().ClockZonePin); picked != nil {
+				return picked, mysqlOutsidePauseServed
 			}
 		}
 	}
@@ -1460,43 +1459,26 @@ func decideMySQLOutsidePauseMock(
 		}
 	}
 
-	// Enforce parser-level fixed owner isolation before FilterOutsideFieldOwners:
-	//  - For VerdictUnclear / WHERE row-key diffs (e.g. worker="api" vs "billing"
-	//    or WHERE id=1 vs 2), any exact-matching candidate excludes mismatched ones.
-	//  - For non-exempt owner/account/partition slots (including 0/false/""/NULL
-	//    vs 1 and clock-like account IDs such as 10/13-digit numbers or YYYYMMDD),
-	//    prefer exact matches in the present pause (falling back to unused
-	//    cross-pause recordings only when the present pause has none for that
-	//    slot) and apply the narrowing only when at least one candidate survives
-	//    (never wiping the pool on contradicting slots).
-	curPauseInit, schedInit, hasSchedInit := integrations.CurrentPauseIndex(mockDb)
+	// Enforce parser-level fixed worker isolation before FilterOutsideFieldOwners:
+	// for VerdictUnclear / WHERE row-key diffs (e.g. worker="api" vs "billing"
+	// or WHERE id=1 vs 2), any exact-matching candidate excludes mismatched ones,
+	// ONLY when at least one candidate survives (crossed unclear columns never
+	// wipe the pool). All STRONG and WEAK owner-field isolation is then enforced
+	// strictly by integrations.FilterOutsideFieldOwners inside the retry loop.
 	slotHasExact := make([]bool, len(liveSlotVals))
-	slotHasExactCurPause := make([]bool, len(liveSlotVals))
-	slotHasExactAvailOther := make([]bool, len(liveSlotVals))
 	for i := range authRaw {
 		c := &authRaw[i]
 		if c.slotMode != domMode {
 			continue
 		}
-		inCurPause := !hasSchedInit
-		if hasSchedInit && c.mock != nil {
-			if rp, okP := integrations.RecordingPauseIndex(schedInit, c.mock); okP && rp == curPauseInit {
-				inCurPause = true
-			}
-		}
-		isAvail := c.mock != nil && !isMySQLOutsideMockUnavailable(mockDb, c.mock.Name)
 		for k := 0; k < len(liveSlotVals) && k < len(c.slotVals); k++ {
 			if liveSlotValid[k] && c.slotValid[k] && c.slotVals[k] == liveSlotVals[k] {
 				slotHasExact[k] = true
-				if inCurPause {
-					slotHasExactCurPause[k] = true
-				} else if isAvail {
-					slotHasExactAvailOther[k] = true
-				}
 			}
 		}
 	}
-	authGroup := make([]mysqlOutsidePauseCand, 0, len(authRaw))
+	keptFixed := make([]mysqlOutsidePauseCand, 0, len(authRaw))
+	droppedFixed := make([]mysqlOutsidePauseCand, 0, len(authRaw))
 	for i := range authRaw {
 		c := authRaw[i]
 		rejectFixedWorker := false
@@ -1512,62 +1494,15 @@ func decideMySQLOutsidePauseMock(
 			}
 		}
 		if rejectFixedWorker {
-			baseNonFit = append(baseNonFit, mysqlOutsidePauseCand{mock: c.mock, fits: false})
+			droppedFixed = append(droppedFixed, mysqlOutsidePauseCand{mock: c.mock, fits: false})
 		} else {
-			authGroup = append(authGroup, c)
+			keptFixed = append(keptFixed, c)
 		}
 	}
-	if len(authGroup) == 0 {
-		return nil, refusedOutcome
-	}
-	// Apply present-pause exact-slot owner isolation (falling back to cross-pause
-	// unused exact matches only when no present-pause slot matched at all) when
-	// at least one candidate in authGroup survives without contradiction.
-	useCurPauseSlots := false
-	for k := range slotHasExactCurPause {
-		if !slotExemptAll[k] && slotHasExactCurPause[k] {
-			useCurPauseSlots = true
-			break
-		}
-	}
-	ownerMask := slotHasExactCurPause
-	if !useCurPauseSlots {
-		ownerMask = slotHasExactAvailOther
-	}
-	hasOwnerMask := false
-	for k := range ownerMask {
-		if !slotExemptAll[k] && ownerMask[k] {
-			hasOwnerMask = true
-			break
-		}
-	}
-	if hasOwnerMask {
-		kept := make([]mysqlOutsidePauseCand, 0, len(authGroup))
-		dropped := make([]mysqlOutsidePauseCand, 0, len(authGroup))
-		for i := range authGroup {
-			c := authGroup[i]
-			mismatch := false
-			if c.slotMode == domMode {
-				for k := 0; k < len(ownerMask); k++ {
-					if slotExemptAll[k] || !ownerMask[k] {
-						continue
-					}
-					if liveSlotValid[k] && k < len(c.slotVals) && c.slotValid[k] && c.slotVals[k] != liveSlotVals[k] {
-						mismatch = true
-						break
-					}
-				}
-			}
-			if mismatch {
-				dropped = append(dropped, mysqlOutsidePauseCand{mock: c.mock, fits: false})
-			} else {
-				kept = append(kept, c)
-			}
-		}
-		if len(kept) > 0 && len(dropped) > 0 {
-			authGroup = kept
-			baseNonFit = append(baseNonFit, dropped...)
-		}
+	authGroup := authRaw
+	if len(keptFixed) > 0 && len(droppedFixed) > 0 {
+		authGroup = keptFixed
+		baseNonFit = append(baseNonFit, droppedFixed...)
 	}
 
 	liveFields := make(map[string]string, len(liveSlotVals))
@@ -1609,17 +1544,35 @@ func decideMySQLOutsidePauseMock(
 	// failedClaims and restart with a fresh FilterOutsideFieldOwners + group.
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		curPause, sched, hasSched := integrations.CurrentPauseIndex(mockDb)
-		isUsedCand := func(m *models.Mock) bool {
+		// Snapshot used/unavailable state once per attempt so owner filtering,
+		// diff-count narrowing, and DecideOutsideChangedCall all see one
+		// consistent view; if another goroutine claims the chosen mock first,
+		// claimMySQLOutsideChangedMock fails and the next attempt re-snapshots.
+		usedByName := make(map[string]bool, len(authGroup)+len(baseNonFit))
+		isUsedSnap := func(m *models.Mock) bool {
 			if m == nil {
 				return true
 			}
-			if _, failed := failedClaims[m.Name]; failed {
-				return true
+			if u, ok := usedByName[m.Name]; ok {
+				return u
 			}
-			return isMySQLOutsideMockUnavailable(mockDb, m.Name)
+			u := false
+			if _, failed := failedClaims[m.Name]; failed {
+				u = true
+			} else {
+				u = isMySQLOutsideMockUnavailable(mockDb, m.Name)
+			}
+			usedByName[m.Name] = u
+			return u
+		}
+		for i := range authGroup {
+			isUsedSnap(authGroup[i].mock)
+		}
+		for i := range baseNonFit {
+			isUsedSnap(baseNonFit[i].mock)
 		}
 		servable := func(c mysqlOutsidePauseCand) bool {
-			if isUsedCand(c.mock) {
+			if isUsedSnap(c.mock) {
 				return false
 			}
 			if !hasSched {
@@ -1707,7 +1660,7 @@ func decideMySQLOutsidePauseMock(
 			Diffs:    repDiffs,
 			MockOf:   func(c mysqlOutsidePauseCand) *models.Mock { return c.mock },
 			IsUsed: func(c mysqlOutsidePauseCand) bool {
-				return isUsedCand(c.mock)
+				return isUsedSnap(c.mock)
 			},
 			Fits: func(c mysqlOutsidePauseCand) bool { return c.fits },
 			AnswerBytes: func(c mysqlOutsidePauseCand) []byte {
@@ -1835,6 +1788,105 @@ func isMySQLOutsideStrictBypassed(db integrations.MockMemDb) bool {
 		return true
 	}
 	return false
+}
+
+// pickMySQLStrictBypassWriteCand selects the best same-shape candidate when
+// strict mock-window containment is opted out or relaxed after a masked answer
+// and all recordings are already spent, preserving owner-field ordering
+// (matching strong/weak slots and outside ownership before falling back).
+func pickMySQLStrictBypassWriteCand(
+	mockDb integrations.MockMemDb,
+	cands []*models.Mock,
+	liveSQL string,
+	req mysql.Request,
+	liveStatementParams int,
+) *models.Mock {
+	if len(cands) == 0 || req.Header == nil {
+		return nil
+	}
+	reqType := req.Header.Type
+	var liveVals []string
+	var liveValid []bool
+	switch reqType {
+	case comQuery:
+		if ls := extractQueryShape(liveSQL); ls != nil && ls.ok {
+			liveVals = make([]string, len(ls.literals))
+			liveValid = make([]bool, len(ls.literals))
+			for k := range ls.literals {
+				liveVals[k] = unquoteSQLLiteral(ls.literals[k])
+				liveValid[k] = true
+			}
+		}
+	case comStmtExecute:
+		if actExec, _ := req.Message.(*mysql.StmtExecutePacket); actExec != nil {
+			lps := executeOwnParameters(actExec, liveStatementParams)
+			liveVals = make([]string, len(lps))
+			liveValid = make([]bool, len(lps))
+			for k := range lps {
+				if s, ok := rawMySQLParamOwnerText(lps[k].Value); ok {
+					liveVals[k] = s
+					liveValid[k] = true
+				}
+			}
+		}
+	}
+	var best *models.Mock
+	bestBelongsToTest := true
+	bestStrongMatches := -1
+	bestTotalMatches := -1
+	for _, m := range cands {
+		if m == nil || len(m.Spec.MySQLResponses) == 0 {
+			continue
+		}
+		belongsToTest := mysqlOutsideWriteBelongsToAnyTest(mockDb, m)
+		strongMatches := 0
+		totalMatches := 0
+		if len(liveVals) > 0 {
+			switch reqType {
+			case comQuery:
+				if rs := extractQueryShape(queryMockSQL(m)); rs != nil && rs.ok && len(rs.literals) == len(liveVals) {
+					for k := range liveVals {
+						if !liveValid[k] {
+							continue
+						}
+						if unquoteSQLLiteral(rs.literals[k]) == liveVals[k] {
+							totalMatches++
+							if looksLikeMySQLUUID36(liveVals[k]) || looksLikeMySQLRawBinary16(liveVals[k]) {
+								strongMatches++
+							}
+						}
+					}
+				}
+			case comStmtExecute:
+				for j := range m.Spec.MySQLRequests {
+					if ep, ok := m.Spec.MySQLRequests[j].Message.(*mysql.StmtExecutePacket); ok && ep != nil && len(ep.Parameters) >= len(liveVals) {
+						for k := range liveVals {
+							if !liveValid[k] {
+								continue
+							}
+							if rv, rOK := rawMySQLParamOwnerText(ep.Parameters[k].Value); rOK && rv == liveVals[k] {
+								totalMatches++
+								if looksLikeMySQLUUID36(liveVals[k]) || looksLikeMySQLRawBinary16(liveVals[k]) {
+									strongMatches++
+								}
+							}
+						}
+						break
+					}
+				}
+			}
+		}
+		if best == nil ||
+			(!belongsToTest && bestBelongsToTest) ||
+			(belongsToTest == bestBelongsToTest && strongMatches > bestStrongMatches) ||
+			(belongsToTest == bestBelongsToTest && strongMatches == bestStrongMatches && totalMatches > bestTotalMatches) {
+			best = m
+			bestBelongsToTest = belongsToTest
+			bestStrongMatches = strongMatches
+			bestTotalMatches = totalMatches
+		}
+	}
+	return best
 }
 
 // mysqlAllSameCanonicalNoDataAnswer reports whether every candidate in group

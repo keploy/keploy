@@ -261,6 +261,9 @@ func TestMySQL_OutsidePauseGuard_TenRowsParityTable(t *testing.T) {
 					mkRec("p1-hb", "2026-12-27 11:30:15", 2, 0, recWall.Add(15*time.Second)),
 				}
 				mm, tm1, tm2 := setupPauseManager(t, true, recWall, mocks)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) {
+					return time.Date(2026, 12, 27, 12, 20, 0, 0, time.UTC), true
+				})
 				advanceToPause1(mm, true, tm1, mocks, recWall)
 				openTest2(mm, true, tm2, recWall)
 
