@@ -165,9 +165,6 @@ func findAllExactHTTPMatchesInRecordedSetCtx(ctx context.Context, mockDb integra
 		if rm == nil || rm.Kind != models.HTTP || rm.Spec.HTTPReq == nil || !hasHTTPResponseOrSpilled(rm) {
 			return
 		}
-		if integrations.IsAppStartHidden(mockDb, rm) {
-			return
-		}
 		if rm.Name != "" {
 			if _, dup := seenMatch[rm.Name]; dup {
 				return
@@ -840,7 +837,7 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 				}
 			}
 			exactWall = append(exactWall, em)
-			if isHTTPOutsideSafeExactMock(mockDb, em) {
+			if !integrations.IsAppStartHidden(mockDb, em) && isHTTPOutsideSafeExactMock(mockDb, em) {
 				safeExact = append(safeExact, em)
 			}
 		}

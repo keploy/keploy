@@ -1178,7 +1178,7 @@ func TestHTTP_OutsideQueryIndex_FastMatchesFullWalk_RandomRestageAndLoadError(t 
 				rawPath = "/v1/records/?customer_id=" + uid
 			}
 			if i%4 == 2 {
-				rawPath = "/v1/records?customer_id=" + uid + "&cursor=cur_" + fmt.Sprintf("%016d", i)
+				rawPath = "/v1/records?customer_id=" + uid + "&tag=a&tag=b&cursor=cur_" + fmt.Sprintf("%016d", i)
 			}
 			resp := fmt.Sprintf(`{"mock":%q}`, name)
 			m := makeDynHTTPMock(name, http.MethodGet, "api.local", rawPath, "", "", resp, t0.Add(time.Duration(4000+i*10)*time.Millisecond))
@@ -1325,7 +1325,7 @@ func TestHTTP_OutsideQueryIndex_FastMatchesFullWalk_RandomRestageAndLoadError(t 
 	hFull := httpint.New(zap.NewNop())
 	rng := rand.New(rand.NewSource(20261227))
 
-	assertParityCall := func(phase string, step int, rawPath string, allMocks []*models.Mock) {
+	assertParityCall := func(phase string, step int, rawPath string, allMocks []*models.Mock) int {
 		raw := makeRawReq(http.MethodGet, "api.local", rawPath, "", "", nil)
 		stFast, bFast, errFast := sendDynamicRawHTTPWithDeadline(t, hFast, fastDB, raw, 3*time.Second)
 		stFull, bFull, errFull := sendDynamicRawHTTPWithDeadline(t, hFull, fullDB, raw, 3*time.Second)
@@ -1345,6 +1345,7 @@ func TestHTTP_OutsideQueryIndex_FastMatchesFullWalk_RandomRestageAndLoadError(t 
 				t.Fatalf("%s step %d (%s): used mark mismatch for %s fast=%v full=%v", phase, step, rawPath, m.Name, uFast, uFull)
 			}
 		}
+		return stFast
 	}
 
 	// Phase 1: 40 random calls on staged set 1 (clean build).
@@ -1366,9 +1367,11 @@ func TestHTTP_OutsideQueryIndex_FastMatchesFullWalk_RandomRestageAndLoadError(t 
 	}
 
 	var fastLoadsAfterBuild int64
+	var sawPerTestRefused, sawFreshServed bool
 	for step := 0; step < 40; step++ {
 		var uid string
-		switch rng.Intn(4) {
+		cat := rng.Intn(4)
+		switch cat {
 		case 0:
 			// Recorded per-test ID on same route: MUST be known (refused cross-serve).
 			uid = perTestIDs1[rng.Intn(len(perTestIDs1))]
@@ -1387,22 +1390,39 @@ func TestHTTP_OutsideQueryIndex_FastMatchesFullWalk_RandomRestageAndLoadError(t 
 			pathPrefix = "/v1/records/"
 		}
 		rawPath := pathPrefix + "?customer_id=" + uid
-		if rng.Intn(3) == 0 {
+		if cat == 0 {
+			// Always carry a differing cursor on recorded per-test IDs so the
+			// exact-match lookup cannot hide a false "not known" from the index.
+			rawPath += fmt.Sprintf("&cursor=cur_live_%012d", step)
+		} else if rng.Intn(3) == 0 {
 			rawPath += fmt.Sprintf("&cursor=cur_live_%012d", step)
 		}
-		assertParityCall("phase1", step, rawPath, all1)
+		stChk := assertParityCall("phase1", step, rawPath, all1)
+		if cat == 0 {
+			if stChk == http.StatusBadGateway {
+				sawPerTestRefused = true
+			}
+		} else if cat == 3 {
+			if stChk == http.StatusOK {
+				sawFreshServed = true
+			}
+		}
 		if step == 5 {
 			fastLoadsAfterBuild = fastDB.reqOnlyLoads.Load()
 		}
 	}
+	if !sawPerTestRefused || !sawFreshServed {
+		t.Fatalf("phase1: vacuous parity check (sawPerTestRefused=%v sawFreshServed=%v)", sawPerTestRefused, sawFreshServed)
+	}
+	phase1FullLoads := fullDB.reqOnlyLoads.Load()
 	if fastLoadsAfterBuild == 0 {
 		t.Fatalf("phase1: fastDB never built query index (reqOnlyLoads=0)")
 	}
 	if delta := fastDB.reqOnlyLoads.Load() - fastLoadsAfterBuild; delta != 0 {
 		t.Fatalf("phase1: fastDB did %d extra loads after index build, want 0", delta)
 	}
-	if fullDB.reqOnlyLoads.Load() <= fastDB.reqOnlyLoads.Load() {
-		t.Fatalf("phase1: expected fullDB loads (%d) > fastDB loads (%d)", fullDB.reqOnlyLoads.Load(), fastDB.reqOnlyLoads.Load())
+	if phase1FullLoads <= fastDB.reqOnlyLoads.Load() {
+		t.Fatalf("phase1: expected fullDB loads (%d) > fastDB loads (%d)", phase1FullLoads, fastDB.reqOnlyLoads.Load())
 	}
 
 	// Phase 2: Restage with brand-new set 2 (old IDs removed, new IDs added).
@@ -1480,6 +1500,110 @@ func TestHTTP_OutsideQueryIndex_FastMatchesFullWalk_RandomRestageAndLoadError(t 
 	for e := range errs {
 		t.Fatal(e)
 	}
-	t.Logf("Q17_QUERY_INDEX_PARITY phase1FastLoads=%d phase1FullLoads=%d phase2FastPostRestageDelta=0 phase3LoadErrAndConcOK=1",
-		fastLoadsAfterBuild, fullDB.reqOnlyLoads.Load())
+	t.Logf("Q17_QUERY_INDEX_PARITY phase1FastLoads=%d phase1FullLoads=%d allPhasesFullLoads=%d phase2FastPostRestageDelta=0 phase3LoadErrAndConcOK=1",
+		fastLoadsAfterBuild, phase1FullLoads, fullDB.reqOnlyLoads.Load())
+}
+
+// TestHTTP_OutsideGapFreshCustomerID_DamagedSetBoundsWalksPerPoll verifies that
+// even when one recording in a 6,000-mock set fails to load (keeping the
+// per-set query index disabled), a fresh-ID poll against 60 route candidates
+// caches "not known" for the call and performs at most 2 set walks per poll
+// instead of walking once per candidate.
+func TestHTTP_OutsideGapFreshCustomerID_DamagedSetBoundsWalksPerPoll(t *testing.T) {
+	t0 := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	const routeCount = 60
+	const totalCount = 6000
+	const damagedIdx = 3000
+
+	routeMocks := make([]*models.Mock, 0, routeCount)
+	allMocks := make([]*models.Mock, 0, totalCount)
+	names := make([]string, 0, routeCount)
+	for i := 0; i < routeCount; i++ {
+		uid := deterministicTestUUIDv4("dmg-6k-route", i+1)
+		m := makeDynHTTPMock(fmt.Sprintf("dmg-notif-%04d", i), http.MethodGet, "api.local", "/notifications?user_id="+uid, "", "", `{"items":[]}`, t0.Add(time.Duration(i+1)*time.Millisecond))
+		m.Spec.HTTPReq.URLParams = map[string]string{"user_id": uid}
+		m.TestModeInfo.IsFiltered = false
+		m.TestModeInfo.Lifetime = models.LifetimeSession
+		m.TestModeInfo.Consume = models.ConsumeReuse
+		m.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+		routeMocks = append(routeMocks, m)
+		allMocks = append(allMocks, m)
+		names = append(names, m.Name)
+	}
+	for i := routeCount; i < totalCount; i++ {
+		m := makeDynHTTPMock(fmt.Sprintf("dmg-other-%04d", i), http.MethodGet, "svc.local", fmt.Sprintf("/item/%d", i), "", "", `{"ok":true}`, t0.Add(time.Duration(i+1)*time.Millisecond))
+		m.TestModeInfo.IsFiltered = true
+		m.TestModeInfo.Lifetime = models.LifetimePerTest
+		m.TestModeInfo.LifetimeDerived = true
+		m.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+		allMocks = append(allMocks, m)
+	}
+
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SetExactMatching(true)
+	mm.SetAppClock(func(time.Time) (time.Time, bool) { return t0.Add(5 * time.Second), true })
+	mm.ResetForReplaySession()
+	mm.ArmSetFence()
+	mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+		for i, m := range allMocks {
+			mc := m
+			idx := i
+			if !visit(mc.Name, func() (*models.Mock, error) {
+				if idx == damagedIdx {
+					return nil, errors.New("simulated spill corruption")
+				}
+				return mc, nil
+			}) {
+				break
+			}
+		}
+		return nil
+	})
+	mm.SetRecordedOfKind(func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error {
+		for i, m := range allMocks {
+			if m == nil || m.Kind != kind {
+				continue
+			}
+			mc := m
+			idx := i
+			if !visit(mc.Name, func() (*models.Mock, error) {
+				if idx == damagedIdx {
+					return nil, errors.New("simulated spill corruption")
+				}
+				return mc, nil
+			}) {
+				break
+			}
+		}
+		return nil
+	})
+	mm.SeedRecordedWindows([]models.TestWindow{
+		{TestCase: "tc-1", Start: t0.Add(2 * time.Second), End: t0.Add(3 * time.Second)},
+		{TestCase: "tc-2", Start: t0.Add(8 * time.Second), End: t0.Add(9 * time.Second)},
+	})
+	mm.SetMocksWithWindow(allMocks[routeCount:routeCount+1], routeMocks, models.BaseTime, t0.Add(10*time.Second))
+	mm.ServeExactTest("tc-1", allMocks[routeCount:routeCount+1])
+	mm.CloseActiveTestWindow()
+	mm.ServeExactPool(models.PoolKeyNone, names)
+
+	cdb := &countingRecordedSetDB{MockManager: mm}
+	h := httpint.New(zap.NewNop())
+
+	// Poll 1 builds origin index (1 walk) + attempts query index build (1 walk,
+	// fails on damagedIdx and caches negative for the rest of this call).
+	// Poll 2 does at most 1 query walk (cached for all 60 candidates).
+	for p := 1; p <= 2; p++ {
+		before := cdb.reqOnlyLoads.Load()
+		uid := deterministicTestUUIDv4("dmg-6k-live", 90000+p)
+		st, b, err := sendDynamicRawHTTPWithDeadline(t, h, cdb, makeRawReq(http.MethodGet, "api.local", "/notifications?user_id="+uid, "", "", nil), 5*time.Second)
+		if err != nil || st != http.StatusOK || b != `{"items":[]}` {
+			t.Fatalf("damaged-set poll #%d failed: status=%d body=%q err=%v", p, st, b, err)
+		}
+		delta := cdb.reqOnlyLoads.Load() - before
+		if delta > 2*totalCount {
+			t.Fatalf("damaged-set poll #%d did %d reqOnlyLoads (> %d = 2 walks across %d mocks)", p, delta, 2*totalCount, totalCount)
+		}
+		t.Logf("DAMAGED_SET_BOUNDED poll=%d candidates=%d set=%d reqOnlyLoadsDelta=%d", p, routeCount, totalCount, delta)
+	}
 }

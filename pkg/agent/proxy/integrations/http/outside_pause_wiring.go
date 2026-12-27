@@ -2347,11 +2347,13 @@ func (h *HTTP) matchGiantOutsidePause(
 // tenant, or a known value recorded elsewhere in the set.
 type outsideReadQueryCacheCtxKey struct{}
 
-// outsideRecordedSetQueryCache caches whole-set query-value lookups across a
-// single live call. It never caches per-candidate-list owner tables, and never
-// caches an incomplete/load-error miss.
+// outsideRecordedSetQueryCache caches whole-set query-value lookups (and the
+// empty-pool soleAPIKey check) across a single live call. It never caches
+// per-candidate-list owner tables, and never caches a canceled lookup.
 type outsideRecordedSetQueryCache struct {
-	byKey map[string]bool
+	byKey               map[string]bool
+	emptySoleAPIKeyDone bool
+	emptySoleAPIKeyOK   bool
 }
 
 func withOutsideReadQueryCache(ctx context.Context, cache *outsideRecordedSetQueryCache) context.Context {
@@ -2422,8 +2424,8 @@ func (memo *outsideReadPoolMemo) queryValInRecordedSet(ctx context.Context, mock
 			return found
 		}
 	}
-	found, complete := hasQueryParamValueInRecordedSetOnly(ctx, mockDb, method, livePath, key, liveVal)
-	if sc != nil && (found || complete) {
+	found, cacheable := hasQueryParamValueInRecordedSetOnly(ctx, mockDb, method, livePath, key, liveVal)
+	if sc != nil && (found || cacheable) {
 		if sc.byKey == nil {
 			sc.byKey = make(map[string]bool, 2)
 		}
@@ -2434,6 +2436,13 @@ func (memo *outsideReadPoolMemo) queryValInRecordedSet(ctx context.Context, mock
 
 func (memo *outsideReadPoolMemo) soleAPIKey(mockDb integrations.MockMemDb, pool []*models.Mock, input *req) bool {
 	if !memo.bindPool(pool) {
+		if memo != nil && memo.setQueryCache != nil && len(pool) == 0 {
+			if !memo.setQueryCache.emptySoleAPIKeyDone {
+				memo.setQueryCache.emptySoleAPIKeyOK = soleAPIKeyRecordedAtRoute(mockDb, nil, input)
+				memo.setQueryCache.emptySoleAPIKeyDone = true
+			}
+			return memo.setQueryCache.emptySoleAPIKeyOK
+		}
 		return soleAPIKeyRecordedAtRoute(mockDb, pool, input)
 	}
 	if !memo.soleAPIKeyDone {

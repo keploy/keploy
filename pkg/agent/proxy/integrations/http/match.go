@@ -4127,7 +4127,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 				liveDest := liveDestination(ctx, input)
 				if outsideCall && !exactMatchingForCtx(ctx, mockDb) && !integrations.ExactServing(mockDb) {
 					if exactInSet, exactMock := findExactHTTPMatchInRecordedSet(mockDb, input, liveDest); exactInSet {
-						if exactMock != nil && isHTTPOutsideSafeExactMock(mockDb, exactMock) {
+						if exactMock != nil && !integrations.IsAppStartHidden(mockDb, exactMock) && isHTTPOutsideSafeExactMock(mockDb, exactMock) {
 							// Serve exactMock as a non-consuming copy directly:
 							// it may be an already-served per-test recording
 							// outside the between-tests view, so passing it
