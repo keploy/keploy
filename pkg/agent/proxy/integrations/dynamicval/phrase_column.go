@@ -213,19 +213,19 @@ func phraseOriginBit(isInbound, isAnswer, isRequest bool) uint8 {
 }
 
 type phraseHashBatch struct {
-	words [32]uint64
-	recs  [8]uint64
-	seen  [32]uint64
-	nw    int
-	nr    int
-	bit   uint8
+	words  [32]uint64
+	recs   [8]uint64
+	seen   [32]uint64
+	nw     int
+	nr     int
+	bit    uint8
+	locked bool
 }
 
-func (b *phraseHashBatch) flush(s *KnownSet) {
+func (b *phraseHashBatch) flushLocked(s *KnownSet) {
 	if b.nw == 0 && b.nr == 0 {
 		return
 	}
-	s.mu.Lock()
 	if !s.frozen.Load() {
 		if b.nw > 0 {
 			if s.phraseWordFlags == nil {
@@ -244,9 +244,21 @@ func (b *phraseHashBatch) flush(s *KnownSet) {
 			}
 		}
 	}
-	s.mu.Unlock()
 	b.nw = 0
 	b.nr = 0
+}
+
+func (b *phraseHashBatch) flush(s *KnownSet) {
+	if b.nw == 0 && b.nr == 0 {
+		return
+	}
+	if b.locked {
+		b.flushLocked(s)
+		return
+	}
+	s.mu.Lock()
+	b.flushLocked(s)
+	s.mu.Unlock()
 }
 
 func (b *phraseHashBatch) addWord(s *KnownSet, h uint64) {

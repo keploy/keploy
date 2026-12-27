@@ -425,6 +425,98 @@ func TestNonExact_SeedConsumedRewinds_PreservesCarryOver(t *testing.T) {
 	r.wantCarry("W1 after SeedConsumedRewinds (same-start non-exact retry)", "s1")
 }
 
+func TestExactServing_CarryOver_StaleTest1CopyRefusedWhileCarriedCopyServed(t *testing.T) {
+	const kind = models.Kind("ExactCarryStaleServedInKind")
+	t.Cleanup(models.RegisterCarryOver(kind, func(m *models.Mock) bool {
+		return m != nil && strings.HasPrefix(m.Name, "carry-")
+	}))
+
+	for _, mode := range []struct {
+		name   string
+		proven string
+	}{
+		{name: "M0", proven: ""},
+		{name: "M1", proven: "1"},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			t.Setenv("KEPLOY_PROVEN", mode.proven)
+			base := time.Date(2026, 12, 27, 11, 0, 0, 0, time.UTC)
+
+			for _, door := range []string{"DeleteFilteredMock", "MarkMockAsUsed"} {
+				t.Run(door, func(t *testing.T) {
+					carryT1 := makeExactCarryMock("carry-t1", kind, base)
+					carryT2 := makeExactCarryMock("carry-t2", kind, base.Add(100*time.Millisecond))
+					poolMock := makeExactCarryMock("pool-cfg", kind, base.Add(-time.Minute))
+					poolMock.TestModeInfo.IsFiltered = false
+					poolMock.TestModeInfo.Lifetime = models.LifetimeSession
+
+					mm := NewMockManager(nil, nil, zap.NewNop())
+					t.Cleanup(mm.Close)
+					mm.SetMocksWithWindow(nil, []*models.Mock{poolMock}, models.BaseTime, base.Add(time.Second))
+					mm.ServeExactPool(models.PoolKeyNone, []string{"pool-cfg"})
+
+					// Test 1 opens owning carry-t1; caller reads carry-t1 while test 1 is open
+					// (so staleCopy carries test-1's non-zero ServedIn generation) but does not consume it yet.
+					mm.ServeExactTest("test-1", []*models.Mock{carryT1})
+					callBeforeT2 := mm.MarkCallRound()
+					heldBeforeT2, _ := mm.HoldToRound(callBeforeT2)
+					readT1, err := heldBeforeT2.GetPerTestMocksInWindow()
+					if err != nil || len(readT1) != 1 || readT1[0].TestModeInfo.ServedIn == 0 {
+						t.Fatalf("readT1 = %v (err=%v), want 1 mock with non-zero ServedIn", carryMockNames(readT1), err)
+					}
+					staleCopy := *readT1[0]
+
+					// Test 2 opens before the caller attempts to consume staleCopy.
+					mm.ServeExactTest("test-2", []*models.Mock{carryT2})
+
+					consume := func(db interface {
+						DeleteFilteredMock(models.Mock) bool
+						MarkMockAsUsed(models.Mock) bool
+					}, mk models.Mock) bool {
+						if door == "DeleteFilteredMock" {
+							return db.DeleteFilteredMock(mk)
+						}
+						return db.MarkMockAsUsed(mk)
+					}
+
+					// Stale copy read in test 1 MUST be refused in test 2 (via both heldScope and direct MockManager).
+					if consume(heldBeforeT2, staleCopy) {
+						t.Fatalf("%s(staleCopy) via heldScope = true, want false (must not consume test-1 copy in test-2)", door)
+					}
+					if consume(mm, staleCopy) {
+						t.Fatalf("%s(staleCopy) via MockManager = true, want false (must not consume test-1 copy in test-2)", door)
+					}
+
+					// Test 2's own mock must still be served normally.
+					readT2, err := mm.GetPerTestMocksInWindow()
+					if err != nil || len(readT2) != 1 || readT2[0].Name != "carry-t2" {
+						t.Fatalf("readT2 = %v (err=%v), want [carry-t2]", carryMockNames(readT2), err)
+					}
+					if !consume(mm, *readT2[0]) {
+						t.Fatalf("%s(carry-t2) = false, want true", door)
+					}
+
+					// Rightly carried-over carry-t1 (read via GetCarryOverMocksByKind, ServedIn == 0)
+					// MUST still be served once in test 2, and refused on a second attempt.
+					carried, err := mm.GetCarryOverMocksByKind(kind)
+					if err != nil || len(carried) != 1 || carried[0].Name != "carry-t1" {
+						t.Fatalf("GetCarryOverMocksByKind = %v (err=%v), want [carry-t1]", carryMockNames(carried), err)
+					}
+					if carried[0].TestModeInfo.ServedIn != 0 {
+						t.Fatalf("carried copy ServedIn = %d, want 0", carried[0].TestModeInfo.ServedIn)
+					}
+					if !consume(mm, *carried[0]) {
+						t.Fatalf("%s(carried carry-t1) = false, want true (rightly carried over to test-2)", door)
+					}
+					if consume(mm, *carried[0]) {
+						t.Fatalf("second %s(carried carry-t1) = true, want false", door)
+					}
+				})
+			}
+		})
+	}
+}
+
 func carryMockNames(ms []*models.Mock) []string {
 	out := make([]string, len(ms))
 	for i, m := range ms {
