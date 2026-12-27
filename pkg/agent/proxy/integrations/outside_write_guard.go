@@ -1113,12 +1113,16 @@ func (s *OutsidePauseClaimSet) Release(db MockMemDb, name string) {
 		return
 	}
 	st.mu.Lock()
-	defer st.mu.Unlock()
 	if root != nil {
 		ep, hasEp := StagingEpochOf(root)
 		st.syncEpochLocked(ep, hasEp)
 	}
+	_, existed := st.claimed[name]
 	delete(st.claimed, name)
+	st.mu.Unlock()
+	if existed && root != nil {
+		InvalidateStartHerdMiss(root)
+	}
 }
 
 const (

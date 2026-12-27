@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
@@ -60,10 +61,10 @@ func TestStartHerdMiss_WithRealMockManager_LoadPhaseGiveBackAndNextSet(t *testin
 		go func() {
 			defer wg.Done()
 			<-start
-			miss, err := integrations.RunStartHerdMiss(context.Background(), mm, integrations.StartHerdMissKey{Kind: models.Mongo, CallShape: shape}, func(context.Context) (bool, error) {
+			miss, err := integrations.RunStartHerdMiss(context.Background(), mm, integrations.StartHerdMissKey{Kind: models.Mongo, CallShape: shape}, func(context.Context) (integrations.StartHerdProbeResult, error) {
 				probes.Add(1)
 				time.Sleep(10 * time.Millisecond)
-				return false, nil
+				return integrations.StartHerdNothingThere, nil
 			})
 			if err != nil {
 				errs <- err
@@ -84,34 +85,44 @@ func TestStartHerdMiss_WithRealMockManager_LoadPhaseGiveBackAndNextSet(t *testin
 		t.Fatalf("200 equal callers on real MockManager must probe ONCE, got %d", got)
 	}
 
-	// Phase move into test-0 -> must NOT reuse app-start miss.
+	// Phase move into test-0 -> NO sharing inside a test (2 direct probes).
 	mm.ServeExactTest("test-0", []*models.Mock{mTest0})
-	missInTest, err := integrations.RunStartHerdMiss(context.Background(), mm, integrations.StartHerdMissKey{Kind: models.Mongo, CallShape: shape}, func(context.Context) (bool, error) {
-		probes.Add(1)
-		return false, nil
-	})
-	if err != nil || !missInTest || probes.Load() != 2 {
-		t.Fatalf("test-0 phase must re-probe: miss=%v err=%v probes=%d", missInTest, err, probes.Load())
+	for i := 0; i < 2; i++ {
+		missInTest, err := integrations.RunStartHerdMiss(context.Background(), mm, integrations.StartHerdMissKey{Kind: models.Mongo, CallShape: shape}, func(context.Context) (integrations.StartHerdProbeResult, error) {
+			probes.Add(1)
+			return integrations.StartHerdNothingThere, nil
+		})
+		if err != nil || !missInTest {
+			t.Fatalf("test-0 phase call %d failed: miss=%v err=%v", i, missInTest, err)
+		}
+	}
+	if got := probes.Load(); got != 3 {
+		t.Fatalf("test-0 must never share (want 3 total probes), got %d", got)
 	}
 
-	// Phase move to gap pause 1 -> must NOT reuse test-0 or app-start miss.
+	// Phase move to gap pause 1 -> must NOT reuse app-start miss; coalesces within pause 1.
 	mm.ServeExactPoolWithTrailing("p1", []string{mStartup.Name}, nil, nil)
-	missInGap, err := integrations.RunStartHerdMiss(context.Background(), mm, integrations.StartHerdMissKey{Kind: models.Mongo, CallShape: shape}, func(context.Context) (bool, error) {
-		probes.Add(1)
-		return false, nil
-	})
-	if err != nil || !missInGap || probes.Load() != 3 {
-		t.Fatalf("pause-1 gap phase must re-probe: miss=%v err=%v probes=%d", missInGap, err, probes.Load())
+	for i := 0; i < 2; i++ {
+		missInGap, err := integrations.RunStartHerdMiss(context.Background(), mm, integrations.StartHerdMissKey{Kind: models.Mongo, CallShape: shape}, func(context.Context) (integrations.StartHerdProbeResult, error) {
+			probes.Add(1)
+			return integrations.StartHerdNothingThere, nil
+		})
+		if err != nil || !missInGap {
+			t.Fatalf("pause-1 gap phase call %d failed: miss=%v err=%v", i, missInGap, err)
+		}
+	}
+	if got := probes.Load(); got != 4 {
+		t.Fatalf("pause-1 gap phase must probe once then hit cache (want 4 total), got %d", got)
 	}
 
 	// Load next set via SetMocksWithWindow -> WhenRestaged empties cache and next call sees new recording.
 	mm.SetMocksWithWindow([]*models.Mock{mTest0}, []*models.Mock{mStartup}, models.BaseTime, base.Add(2*time.Hour))
 	mm.ServeExactPool(models.PoolKeyNone, []string{mStartup.Name})
-	missNextSet, err := integrations.RunStartHerdMiss(context.Background(), mm, integrations.StartHerdMissKey{Kind: models.Mongo, CallShape: shape}, func(context.Context) (bool, error) {
+	missNextSet, err := integrations.RunStartHerdMiss(context.Background(), mm, integrations.StartHerdMissKey{Kind: models.Mongo, CallShape: shape}, func(context.Context) (integrations.StartHerdProbeResult, error) {
 		probes.Add(1)
-		return true, nil
+		return integrations.StartHerdFound, nil
 	})
-	if err != nil || missNextSet || probes.Load() != 4 {
+	if err != nil || missNextSet || probes.Load() != 5 {
 		t.Fatalf("next set must empty cache and find newly loaded recording: miss=%v err=%v probes=%d", missNextSet, err, probes.Load())
 	}
 }
@@ -192,12 +203,12 @@ func runRealStoreMatch(db integrations.MockMemDb, reqKey string) (mockName strin
 }
 
 // TestStartHerdMiss_RealMockManager_FastPathEqualsFullPath_SeededDifferential
-// runs 260 deterministic seeded calls across two identical real MockManagers
-// (one using RunStartHerdMiss, one running direct full-path matching) over
-// startup, test-0 with a real PII-masked answer flipping ExactMatchingSuppressed,
-// gap pause 1, test-1 with A/A/B recordings, held views (HoldToRound), and next
-// set restaging, asserting 100% parity on matched mock name, miss verdict, and
-// consumed set at every single step.
+// runs deterministic seeded calls across two identical real MockManagers
+// (one using RunStartHerdMiss, one running direct full-path matching) starting
+// in the REAL app-start phase (before ServeExactTest sets fired), then through
+// test-0 (with PII-masked ExactMatchingSuppressed and A/A/B), gap pause 1,
+// test-1, held views (HoldToRound), and next-set restaging, asserting 100%
+// parity on matched mock name, miss verdict, and consumed set at every step.
 func TestStartHerdMiss_RealMockManager_FastPathEqualsFullPath_SeededDifferential(t *testing.T) {
 	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
 	windows := []models.TestWindow{
@@ -259,11 +270,14 @@ func TestStartHerdMiss_RealMockManager_FastPathEqualsFullPath_SeededDifferential
 			context.Background(),
 			dbFast,
 			integrations.StartHerdMissKey{Kind: models.HTTP, CallShape: "GET|/" + reqKey},
-			func(context.Context) (bool, error) {
+			func(context.Context) (integrations.StartHerdProbeResult, error) {
 				fastProbes++
 				n, ok := runRealStoreMatch(dbFast, reqKey)
 				fastName, fastMatched = n, ok
-				return ok, nil
+				if ok {
+					return integrations.StartHerdFound, nil
+				}
+				return integrations.StartHerdNothingThere, nil
 			},
 		)
 		if err != nil {
@@ -283,10 +297,32 @@ func TestStartHerdMiss_RealMockManager_FastPathEqualsFullPath_SeededDifferential
 		}
 	}
 
-	// 1) Explicit regression scenario: inside test-0, "relaxed-hit" misses and
-	// caches its miss while exact matching is active; then "t0-pii" serves a
-	// PII-masked recording flipping ExactMatchingSuppressed() from false->true;
-	// then "relaxed-hit" runs again and MUST NOT get the stale cached miss.
+	rngState := uint64(0x20261227a5a5c3c3)
+	nextRand := func(n int) int {
+		rngState ^= rngState << 13
+		rngState ^= rngState >> 7
+		rngState ^= rngState << 17
+		return int(rngState % uint64(n))
+	}
+
+	// 1) REAL app-start phase BEFORE ServeExactTest("test-0") sets fired:
+	// explicit A, A, B (start-a, start-a, start-b) plus 60 seeded steps.
+	if mmFast.HasFirstTestFired() || mmFull.HasFirstTestFired() {
+		t.Fatalf("precondition: first test must not have fired yet")
+	}
+	step("appstart-aab-a1", "start-a", false)
+	step("appstart-aab-a2-misses", "start-a", false)
+	step("appstart-aab-b1", "start-b", false)
+	appStartKeys := []string{"start-a", "start-b", "absent-1", "absent-2", "absent-3", "absent-4"}
+	for i := 0; i < 60; i++ {
+		step(fmt.Sprintf("appstart-seed-%d", i), appStartKeys[nextRand(len(appStartKeys))], nextRand(3) == 0)
+	}
+	if fastProbes >= fullCalls/2 {
+		t.Fatalf("expected strong coalescing in app-start phase: fastProbes=%d fullCalls=%d", fastProbes, fullCalls)
+	}
+
+	// 2) Inside test-0: PII-masked answer flips ExactMatchingSuppressed and
+	// A, A, B (d1, d1, d2).
 	mmFull.ServeExactTest("test-0", t0Full)
 	mmFast.ServeExactTest("test-0", t0Fast)
 	step("t0-before-pii-miss-1", "relaxed-hit", false)
@@ -303,38 +339,26 @@ func TestStartHerdMiss_RealMockManager_FastPathEqualsFullPath_SeededDifferential
 	if usedFast["m-t0-relax"] != 1 {
 		t.Fatalf("expected m-t0-relax to be served after ExactMatchingSuppressed flipped true, usedFast=%v", usedFast)
 	}
-
-	// 2) Explicit A, A, B row (d1, d1, d2 recorded once each): d1 hits, second d1
-	// misses (never steals d2), d2 hits.
 	step("aab-d1-first", "d1", false)
 	step("aab-d1-second-misses", "d1", false)
 	step("aab-d2-hits", "d2", false)
 
-	// 3) Seeded deterministic differential walk across startup, test-0, gap,
-	// test-1, and a restaged next set (250 seeded operations).
-	rngState := uint64(0x20261227a5a5c3c3)
-	nextRand := func(n int) int {
-		rngState ^= rngState << 13
-		rngState ^= rngState >> 7
-		rngState ^= rngState << 17
-		return int(rngState % uint64(n))
-	}
+	// 3) Seeded walk across gap pause 1, test-1, pause 2, and a restaged next set (200 steps).
 	keys := []string{"start-a", "start-b", "gap-c", "t1-a", "t1-b", "absent-1", "absent-2", "absent-3", "absent-4"}
 	poolNames := []string{poolFull[0].Name, poolFull[1].Name, poolFull[2].Name}
 
-	mmFull.ServeExactPool(models.PoolKeyNone, poolNames)
-	mmFast.ServeExactPool(models.PoolKeyNone, poolNames)
+	mmFull.ServeExactPoolWithTrailing("p1", poolNames, nil, nil)
+	mmFast.ServeExactPoolWithTrailing("p1", poolNames, nil, nil)
 
-	for i := 0; i < 250; i++ {
+	for i := 0; i < 200; i++ {
 		switch i {
-		case 60:
+		case 50:
 			mmFull.ServeExactTest("test-1", t1Full)
 			mmFast.ServeExactTest("test-1", t1Fast)
-		case 120:
-			mmFull.ServeExactPoolWithTrailing("p1", poolNames, nil, nil)
-			mmFast.ServeExactPoolWithTrailing("p1", poolNames, nil, nil)
-		case 180:
-			// Restage next set cleanly on both stores.
+		case 100:
+			mmFull.ServeExactPoolWithTrailing("p2", poolNames, nil, nil)
+			mmFast.ServeExactPoolWithTrailing("p2", poolNames, nil, nil)
+		case 150:
 			nextPoolFull := []*models.Mock{
 				makeStartHerdTestMock("m-set2-a", base.Add(40*time.Second), models.LifetimeSession, "absent-1", false),
 			}
@@ -354,7 +378,6 @@ func TestStartHerdMiss_RealMockManager_FastPathEqualsFullPath_SeededDifferential
 	if fastProbes >= fullCalls {
 		t.Fatalf("expected RunStartHerdMiss to coalesce repeated misses: fastProbes=%d fullCalls=%d", fastProbes, fullCalls)
 	}
-	// Sanity-check deterministic sorted used keys match.
 	var fullNames, fastNames []string
 	for k := range usedFull {
 		fullNames = append(fullNames, k)
@@ -390,24 +413,24 @@ func TestStartHerdMiss_RealScopedWorkers_NeverCrossShare(t *testing.T) {
 	workerB := &scopedMockDb{MockMemDb: mm, src: p, chain: []uint32{1002}}
 
 	key := integrations.StartHerdMissKey{Kind: models.HTTP, CallShape: "GET|/shared-op"}
-	hasSharedOp := func(db integrations.MockMemDb) (bool, error) {
+	hasSharedOp := func(db integrations.MockMemDb) (integrations.StartHerdProbeResult, error) {
 		startup, err := db.GetStartupMocks()
 		if err != nil {
-			return false, err
+			return integrations.StartHerdNothingThereDoNotShare, err
 		}
 		filtered, err := db.GetPerTestMocksInWindow()
 		if err != nil {
-			return false, err
+			return integrations.StartHerdNothingThereDoNotShare, err
 		}
 		for _, m := range append(startup, filtered...) {
 			if m != nil && m.Spec.Metadata["req_key"] == "shared-op" {
-				return true, nil
+				return integrations.StartHerdFound, nil
 			}
 		}
-		return false, nil
+		return integrations.StartHerdNothingThere, nil
 	}
 	var probesA, probesB atomic.Int32
-	missA, errA := integrations.RunStartHerdMiss(context.Background(), workerA, key, func(context.Context) (bool, error) {
+	missA, errA := integrations.RunStartHerdMiss(context.Background(), workerA, key, func(context.Context) (integrations.StartHerdProbeResult, error) {
 		probesA.Add(1)
 		return hasSharedOp(workerA)
 	})
@@ -415,11 +438,292 @@ func TestStartHerdMiss_RealScopedWorkers_NeverCrossShare(t *testing.T) {
 		t.Fatalf("workerA expected miss with 1 probe, got miss=%v err=%v probes=%d", missA, errA, probesA.Load())
 	}
 
-	missB, errB := integrations.RunStartHerdMiss(context.Background(), workerB, key, func(context.Context) (bool, error) {
+	missB, errB := integrations.RunStartHerdMiss(context.Background(), workerB, key, func(context.Context) (integrations.StartHerdProbeResult, error) {
 		probesB.Add(1)
 		return hasSharedOp(workerB)
 	})
 	if errB != nil || missB || probesB.Load() != 1 {
-		t.Fatalf("workerB was poisoned by workerA's miss! miss=%v err=%v probes=%d", missB, errB, probesB.Load())
+		t.Fatalf("workerB must NOT share workerA's miss: got miss=%v err=%v probes=%d", missB, errB, probesB.Load())
 	}
+}
+
+// TestStartHerdMiss_RealMockManager_R4Cures proves all three final-review R4
+// cures on a real MockManager and real DecideOutsideChangedCall:
+//   - F1: two pauses (R1 in pause 1, R2 in pause 2), two equal changed calls in
+//     pause 2: call 1 ticks off R1 and returns StartHerdNothingThereDoNotShare,
+//     and call 2 receives R2.
+//   - F2: inside an open test (no sharing), B misses before A binds parser
+//     state, A binds it, and a second equal B runs its probe and hits.
+//   - F3b: 200 concurrent connections at app start while another start-up
+//     consume moves StagingGenerationByKind mid-probe -> leader probes once,
+//     total scans across all 200 callers <= 2.
+//   - F3a: N equal recordings at app start consumed via DeleteStartupMock
+//     (moving StagingGenerationByKind on each hit) -> parked waiters release in
+//     parallel and overlap concurrently instead of serializing 1-by-1.
+func TestStartHerdMiss_RealMockManager_R4Cures(t *testing.T) {
+	t.Run("F1_real_pause_tickoff_two_pauses_second_gets_R2", func(t *testing.T) {
+		base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+		windows := []models.TestWindow{
+			{TestCase: "test-0", Start: base.Add(10 * time.Second), End: base.Add(15 * time.Second)},
+			{TestCase: "test-1", Start: base.Add(25 * time.Second), End: base.Add(30 * time.Second)},
+		}
+		r1 := makeStartHerdTestMock("r1-pause1", base.Add(18*time.Second), models.LifetimeSession, "poll", false)
+		r2 := makeStartHerdTestMock("r2-pause2", base.Add(35*time.Second), models.LifetimeSession, "poll", false)
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetMocksWithWindow(nil, []*models.Mock{r1, r2}, models.BaseTime, base.Add(time.Hour))
+		mm.SeedRecordedWindows(windows)
+		mm.ServeExactTest("test-0", nil)
+		mm.ServeExactTest("test-1", nil)
+		mm.ServeExactPoolWithTrailing("p2", []string{r1.Name, r2.Name}, nil, nil)
+
+		cohort := []*models.Mock{r1, r2}
+		used := map[string]bool{}
+		req := integrations.OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey:   "http:POST:/jobs/claim",
+			Diffs:      []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindUUID}},
+			MockOf:     func(m *models.Mock) *models.Mock { return m },
+			IsUsed:     func(m *models.Mock) bool { return used[m.Name] },
+			Fits:       func(*models.Mock) bool { return true },
+			AnswerKind: integrations.OutsideAnswerKindHTTP,
+			AnswerFields: func(m *models.Mock) map[string]any {
+				return map[string]any{"job_id": m.Name}
+			},
+		}
+
+		callOnce := func() *models.Mock {
+			var picked *models.Mock
+			_, err := integrations.RunStartHerdMiss(
+				context.Background(),
+				mm,
+				integrations.StartHerdMissKey{Kind: models.HTTP, CallShape: "POST|/jobs/claim|worker=pod-new"},
+				func(context.Context) (integrations.StartHerdProbeResult, error) {
+					dec := integrations.DecideOutsideChangedCall(mm, req, cohort)
+					if dec.Action == integrations.OutsidePauseServe && dec.Mock != nil {
+						used[dec.Mock.Name] = true
+						picked = dec.Mock
+						return integrations.StartHerdFound, nil
+					}
+					if dec.TickedOff != "" {
+						return integrations.StartHerdNothingThereDoNotShare, nil
+					}
+					return integrations.StartHerdNothingThere, nil
+				},
+			)
+			if err != nil {
+				t.Fatalf("unexpected err: %v", err)
+			}
+			return picked
+		}
+
+		if got1 := callOnce(); got1 != nil {
+			t.Fatalf("call 1 expected refuse+tick-off of R1, got %s", got1.Name)
+		}
+		got2 := callOnce()
+		if got2 == nil || got2.Name != r2.Name {
+			t.Fatalf("call 2 expected %s after R1 tick-off, got %v", r2.Name, got2)
+		}
+	})
+
+	t.Run("F2_no_sharing_inside_test_B_A_B_second_B_hits", func(t *testing.T) {
+		base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+		mA := makeStartHerdTestMock("m-t0-a", base.Add(11*time.Second), models.LifetimePerTest, "bind-a", false)
+		mB := makeStartHerdTestMock("m-t0-b", base.Add(12*time.Second), models.LifetimePerTest, "use-b", false)
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetMocksWithWindow([]*models.Mock{mA, mB}, nil, models.BaseTime, base.Add(time.Hour))
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "test-0", Start: base.Add(10 * time.Second), End: base.Add(15 * time.Second)},
+		})
+		mm.ServeExactTest("test-0", []*models.Mock{mA, mB})
+
+		var bound atomic.Bool
+		keyB := integrations.StartHerdMissKey{Kind: models.HTTP, CallShape: "GET|/use-b|id=new-1"}
+		probeB := func(context.Context) (integrations.StartHerdProbeResult, error) {
+			if bound.Load() {
+				return integrations.StartHerdFound, nil
+			}
+			return integrations.StartHerdNothingThere, nil
+		}
+
+		// First B arrives before A binds parser-local variable -> misses.
+		miss1, err1 := integrations.RunStartHerdMiss(context.Background(), mm, keyB, probeB)
+		if err1 != nil || !miss1 {
+			t.Fatalf("first B expected miss, got miss=%v err=%v", miss1, err1)
+		}
+		// A runs and binds parser-local variable without moving any store counter.
+		bound.Store(true)
+		// Second B with identical bytes MUST run probe and hit (never cached inside a test).
+		miss2, err2 := integrations.RunStartHerdMiss(context.Background(), mm, keyB, probeB)
+		if err2 != nil || miss2 {
+			t.Fatalf("second B after bind must hit (miss=false), got miss=%v err=%v", miss2, err2)
+		}
+	})
+
+	t.Run("F3b_200_conns_app_start_moving_gen_scans_le_2", func(t *testing.T) {
+		base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+		m1 := makeStartHerdTestMock("m-start-other-1", base.Add(1*time.Second), models.LifetimePerTest, "other-1", false)
+		m1.Kind = models.Mongo
+		m2 := makeStartHerdTestMock("m-start-other-2", base.Add(2*time.Second), models.LifetimePerTest, "other-2", false)
+		m2.Kind = models.Mongo
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetMocksWithWindow([]*models.Mock{m1, m2}, nil, models.BaseTime, base.Add(time.Hour))
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "test-0", Start: base.Add(10 * time.Second), End: base.Add(15 * time.Second)},
+		})
+		mm.ServeExactPool(models.PoolKeyNone, []string{m1.Name, m2.Name})
+		genBefore := mm.StagingGenerationByKind(models.Mongo)
+
+		const callers = 200
+		var probes atomic.Int32
+		leaderIn := make(chan struct{}, 1)
+		releaseLeader := make(chan struct{})
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		errs := make(chan error, callers)
+		for i := 0; i < callers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				miss, err := integrations.RunStartHerdMiss(
+					context.Background(),
+					mm,
+					integrations.StartHerdMissKey{Kind: models.Mongo, CallShape: "db=app|col=absent|op=find"},
+					func(context.Context) (integrations.StartHerdProbeResult, error) {
+						n := probes.Add(1)
+						if n == 1 {
+							select {
+							case leaderIn <- struct{}{}:
+							default:
+							}
+							<-releaseLeader
+							// Another start-up call consumes m1 while leader 1 scans,
+							// moving Mongo's StagingGenerationByKind once.
+							_ = mm.DeleteStartupMock(*m1)
+						} else {
+							time.Sleep(10 * time.Millisecond)
+						}
+						return integrations.StartHerdNothingThere, nil
+					},
+				)
+				if err != nil {
+					errs <- err
+					return
+				}
+				if !miss {
+					errs <- fmt.Errorf("expected miss=true")
+				}
+			}()
+		}
+		close(start)
+		<-leaderIn
+		time.Sleep(15 * time.Millisecond)
+		close(releaseLeader)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatal(err)
+		}
+		if genAfter := mm.StagingGenerationByKind(models.Mongo); genAfter == genBefore {
+			t.Fatalf("precondition failed: DeleteStartupMock(Mongo) did not move StagingGenerationByKind (%d)", genBefore)
+		}
+		if got := probes.Load(); got > 2 {
+			t.Fatalf("200 connections at app start with 1 concurrent gen move must scan <= 2 times, got %d", got)
+		}
+	})
+
+	t.Run("F3a_moving_gen_hit_releases_waiters_in_parallel", func(t *testing.T) {
+		base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+		const nRecs = 8
+		recs := make([]*models.Mock, nRecs)
+		names := make([]string, nRecs)
+		for i := 0; i < nRecs; i++ {
+			recs[i] = makeStartHerdTestMock(fmt.Sprintf("m-par-%d", i), base.Add(time.Duration(i+1)*time.Millisecond), models.LifetimePerTest, "par-op", false)
+			recs[i].Kind = models.Mongo
+			names[i] = recs[i].Name
+		}
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetMocksWithWindow(recs, nil, models.BaseTime, base.Add(time.Hour))
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "test-0", Start: base.Add(10 * time.Second), End: base.Add(15 * time.Second)},
+		})
+		mm.ServeExactPool(models.PoolKeyNone, names)
+		genBefore := mm.StagingGenerationByKind(models.Mongo)
+
+		var nextIdx atomic.Int32
+		var active atomic.Int32
+		var maxActive atomic.Int32
+		leaderIn := make(chan struct{}, 1)
+		releaseLeader := make(chan struct{})
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		errs := make(chan error, nRecs)
+		for i := 0; i < nRecs; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				miss, err := integrations.RunStartHerdMiss(
+					context.Background(),
+					mm,
+					integrations.StartHerdMissKey{Kind: models.Mongo, CallShape: "db=app|col=par|op=find"},
+					func(context.Context) (integrations.StartHerdProbeResult, error) {
+						cur := active.Add(1)
+						for {
+							prev := maxActive.Load()
+							if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+								break
+							}
+						}
+						defer active.Add(-1)
+
+						idx := int(nextIdx.Add(1)) - 1
+						if idx == 0 {
+							select {
+							case leaderIn <- struct{}{}:
+							default:
+							}
+							<-releaseLeader
+						} else {
+							time.Sleep(25 * time.Millisecond)
+						}
+						if idx >= 0 && idx < len(recs) {
+							_ = mm.DeleteStartupMock(*recs[idx])
+							return integrations.StartHerdFound, nil
+						}
+						return integrations.StartHerdNothingThere, nil
+					},
+				)
+				if err != nil {
+					errs <- err
+					return
+				}
+				if miss {
+					errs <- fmt.Errorf("expected hit (miss=false)")
+				}
+			}()
+		}
+		close(start)
+		<-leaderIn
+		time.Sleep(15 * time.Millisecond)
+		close(releaseLeader)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatal(err)
+		}
+		if genAfter := mm.StagingGenerationByKind(models.Mongo); genAfter == genBefore {
+			t.Fatalf("precondition failed: DeleteStartupMock(Mongo) did not move StagingGenerationByKind (%d)", genBefore)
+		}
+		if got := maxActive.Load(); got < 2 {
+			t.Fatalf("moving-gen hit must release parked waiters in parallel (maxActive >= 2), got %d", got)
+		}
+	})
 }

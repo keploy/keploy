@@ -2,6 +2,7 @@ package integrations
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"sync"
@@ -111,12 +112,19 @@ func (s *stubStartHerdDB) WindowRewinds() (uint64, time.Time) {
 
 func (s *stubStartHerdDB) Keep(slot any, mk func() any) (any, bool) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if v, ok := s.kept[slot]; ok {
+		s.mu.Unlock()
 		return v, true
 	}
+	s.mu.Unlock()
 	v := mk()
+	s.mu.Lock()
+	if cur, ok := s.kept[slot]; ok {
+		s.mu.Unlock()
+		return cur, true
+	}
 	s.kept[slot] = v
+	s.mu.Unlock()
 	return v, true
 }
 
@@ -186,14 +194,14 @@ func TestStartHerdMiss_200Equal_SharesOnlyNothingThere(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			sharedMiss, err := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: models.Mongo, CallShape: shape}, func(context.Context) (bool, error) {
+			sharedMiss, err := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: models.Mongo, CallShape: shape}, func(context.Context) (StartHerdProbeResult, error) {
 				probeCalls.Add(1)
 				select {
 				case leaderIn <- struct{}{}:
 				default:
 				}
 				<-gate
-				return false, nil
+				return StartHerdNothingThere, nil
 			})
 			if err != nil {
 				errs <- fmt.Errorf("unexpected err: %w", err)
@@ -219,9 +227,9 @@ func TestStartHerdMiss_200Equal_SharesOnlyNothingThere(t *testing.T) {
 
 	// Second wave of 200 equal calls hits cached miss with 0 extra probes.
 	for i := 0; i < callers; i++ {
-		sharedMiss, err := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: models.Mongo, CallShape: shape}, func(context.Context) (bool, error) {
+		sharedMiss, err := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: models.Mongo, CallShape: shape}, func(context.Context) (StartHerdProbeResult, error) {
 			probeCalls.Add(1)
-			return false, nil
+			return StartHerdNothingThere, nil
 		})
 		if err != nil || !sharedMiss {
 			t.Fatalf("cached wave call %d: sharedMiss=%v err=%v", i, sharedMiss, err)
@@ -245,7 +253,7 @@ func TestStartHerdMiss_200Equal_SharesOnlyNothingThere(t *testing.T) {
 		go func() {
 			defer wg2.Done()
 			<-start2
-			sharedMiss, err := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: models.Mongo, CallShape: foundShape}, func(context.Context) (bool, error) {
+			sharedMiss, err := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: models.Mongo, CallShape: foundShape}, func(context.Context) (StartHerdProbeResult, error) {
 				if foundProbes.Add(1) == 1 {
 					select {
 					case foundLeaderIn <- struct{}{}:
@@ -253,14 +261,14 @@ func TestStartHerdMiss_200Equal_SharesOnlyNothingThere(t *testing.T) {
 					}
 					<-foundGate
 				}
-				return true, nil
+				return StartHerdFound, nil
 			})
 			if err != nil {
 				errs2 <- err
 				return
 			}
 			if sharedMiss {
-				errs2 <- errors.New("found=true must NEVER return sharedMiss=true")
+				errs2 <- errors.New("StartHerdFound must NEVER return sharedMiss=true")
 			}
 		}()
 	}
@@ -274,12 +282,12 @@ func TestStartHerdMiss_200Equal_SharesOnlyNothingThere(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := foundProbes.Load(); got != callers {
-		t.Fatalf("found=true must never share a recording: want %d independent probes, got %d", callers, got)
+		t.Fatalf("StartHerdFound must never share a recording: want %d independent probes, got %d", callers, got)
 	}
 
-	// One recording that fits + 199 misses: caller 1 gets the 1 recording,
-	// caller 2 probes once and sees nothing left, and the remaining 198
-	// callers coalesce onto that single miss (2 probes total, not 200!).
+	// One recording that fits (non-moving hit) + 199 misses: caller 1 gets the
+	// 1 recording, caller 2 probes once and sees nothing left, and the
+	// remaining 198 callers coalesce onto that single miss (2 probes total).
 	oneShape := "cmd=insert|db=app|user=alice|coll=one-rec"
 	var oneLeft atomic.Int32
 	oneLeft.Store(1)
@@ -296,7 +304,7 @@ func TestStartHerdMiss_200Equal_SharesOnlyNothingThere(t *testing.T) {
 		go func() {
 			defer wg3.Done()
 			<-start3
-			sharedMiss, err := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: models.Mongo, CallShape: oneShape}, func(context.Context) (bool, error) {
+			sharedMiss, err := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: models.Mongo, CallShape: oneShape}, func(context.Context) (StartHerdProbeResult, error) {
 				n := oneProbes.Add(1)
 				if n == 1 {
 					select {
@@ -306,10 +314,10 @@ func TestStartHerdMiss_200Equal_SharesOnlyNothingThere(t *testing.T) {
 					<-oneGate
 				}
 				if oneLeft.Add(-1) >= 0 {
-					return true, nil
+					return StartHerdFound, nil
 				}
 				time.Sleep(10 * time.Millisecond)
-				return false, nil
+				return StartHerdNothingThere, nil
 			})
 			if err != nil {
 				errs3 <- err
@@ -351,13 +359,14 @@ func TestStartHerdMiss_200Different_IndependentAndIsolated(t *testing.T) {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			// Distinct call shapes (distinct login/db/headers/shape).
 			shape := fmt.Sprintf("cmd=select|db=db%d|user=u%d|hdr=t%d", id%4, id, id)
 			<-start
-			sharedMiss, err := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: models.PostgresV2, CallShape: shape}, func(context.Context) (bool, error) {
+			sharedMiss, err := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: models.PostgresV2, CallShape: shape}, func(context.Context) (StartHerdProbeResult, error) {
 				probeCalls.Add(1)
-				// Only id==77 has a recorded match; other users' misses must never hide it.
-				return id == 77, nil
+				if id == 77 {
+					return StartHerdFound, nil
+				}
+				return StartHerdNothingThere, nil
 			})
 			if err != nil {
 				errs <- err
@@ -393,11 +402,11 @@ func TestStartHerdMiss_CancelledLeader_HandsOverToWaiter(t *testing.T) {
 	var leaderErr error
 	go func() {
 		defer leaderDone.Done()
-		_, leaderErr = RunStartHerdMiss(leaderCtx, db, StartHerdMissKey{Kind: models.REDIS, CallShape: shape}, func(pctx context.Context) (bool, error) {
+		_, leaderErr = RunStartHerdMiss(leaderCtx, db, StartHerdMissKey{Kind: models.REDIS, CallShape: shape}, func(pctx context.Context) (StartHerdProbeResult, error) {
 			totalProbes.Add(1)
 			close(leaderStarted)
 			<-pctx.Done()
-			return false, pctx.Err()
+			return StartHerdNothingThere, pctx.Err()
 		})
 	}()
 
@@ -411,11 +420,11 @@ func TestStartHerdMiss_CancelledLeader_HandsOverToWaiter(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			sharedMiss, err := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: models.REDIS, CallShape: shape}, func(context.Context) (bool, error) {
+			sharedMiss, err := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: models.REDIS, CallShape: shape}, func(context.Context) (StartHerdProbeResult, error) {
 				waiterProbes.Add(1)
 				totalProbes.Add(1)
 				time.Sleep(10 * time.Millisecond)
-				return false, nil
+				return StartHerdNothingThere, nil
 			})
 			if err != nil {
 				errs <- fmt.Errorf("live waiter must not fail on leader cancel: %w", err)
@@ -427,7 +436,6 @@ func TestStartHerdMiss_CancelledLeader_HandsOverToWaiter(t *testing.T) {
 		}()
 	}
 
-	// Give waiters a moment to park on the leader's flight, then cancel leader.
 	time.Sleep(15 * time.Millisecond)
 	cancelLeader()
 
@@ -447,7 +455,7 @@ func TestStartHerdMiss_CancelledLeader_HandsOverToWaiter(t *testing.T) {
 		t.Fatalf("want 2 total probes (1 cancelled leader + 1 handover leader), got %d", got)
 	}
 
-	// Also verify a single waiter cancelling does not affect the live leader.
+	// A single waiter cancelling does not affect the live leader.
 	shape2 := "cmd=get|db=0|key=waiter-cancel"
 	l2Start := make(chan struct{})
 	l2Release := make(chan struct{})
@@ -457,10 +465,10 @@ func TestStartHerdMiss_CancelledLeader_HandsOverToWaiter(t *testing.T) {
 	var l2Err error
 	go func() {
 		defer l2Wg.Done()
-		l2Miss, l2Err = RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: models.REDIS, CallShape: shape2}, func(context.Context) (bool, error) {
+		l2Miss, l2Err = RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: models.REDIS, CallShape: shape2}, func(context.Context) (StartHerdProbeResult, error) {
 			close(l2Start)
 			<-l2Release
-			return false, nil
+			return StartHerdNothingThere, nil
 		})
 	}()
 	<-l2Start
@@ -470,9 +478,9 @@ func TestStartHerdMiss_CancelledLeader_HandsOverToWaiter(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 		wCancel()
 	}()
-	if _, err := RunStartHerdMiss(wCtx, db, StartHerdMissKey{Kind: models.REDIS, CallShape: shape2}, func(context.Context) (bool, error) {
+	if _, err := RunStartHerdMiss(wCtx, db, StartHerdMissKey{Kind: models.REDIS, CallShape: shape2}, func(context.Context) (StartHerdProbeResult, error) {
 		t.Error("cancelled waiter must not run probe")
-		return false, nil
+		return StartHerdNothingThere, nil
 	}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled waiter want context.Canceled, got %v", err)
 	}
@@ -484,31 +492,42 @@ func TestStartHerdMiss_CancelledLeader_HandsOverToWaiter(t *testing.T) {
 }
 
 func TestStartHerdMiss_LoadedOrGivenBackMeanwhile_EmptiesCache(t *testing.T) {
-	// Subtest A: recording loaded while leader is mid-probe -> stale miss MUST NOT be cached.
-	t.Run("loaded_mid_probe_not_cached", func(t *testing.T) {
+	// Subtest A: recording loaded while leader is mid-probe -> leader ALWAYS
+	// returns its own finished miss once (never probes twice!) and MUST NOT
+	// cache/share the stale miss, so the next caller finds the recording.
+	t.Run("loaded_mid_probe_leader_returns_once_not_cached", func(t *testing.T) {
 		db := newStubStartHerdDB()
 		shape := "cmd=find|db=app|coll=loaded-mid"
 		var hasRecording atomic.Bool
 		var probes atomic.Int32
 
-		sharedMiss, err := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: models.Mongo, CallShape: shape}, func(context.Context) (bool, error) {
-			n := probes.Add(1)
-			if n == 1 {
-				// Recording arrives in store while attempt 1 is scanning old state.
-				hasRecording.Store(true)
-				db.bumpLoad()
-				return false, nil
-			}
-			return hasRecording.Load(), nil
+		sharedMiss, err := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: models.Mongo, CallShape: shape}, func(context.Context) (StartHerdProbeResult, error) {
+			probes.Add(1)
+			// Recording arrives in store while leader is scanning old state.
+			hasRecording.Store(true)
+			db.bumpLoad()
+			return StartHerdNothingThere, nil
 		})
 		if err != nil {
 			t.Fatalf("unexpected err: %v", err)
 		}
-		if sharedMiss {
-			t.Fatalf("mid-probe load must retry and find recording (sharedMiss=false), got sharedMiss=true")
+		if !sharedMiss {
+			t.Fatalf("leader must return its own finished miss (sharedMiss=true), got false")
 		}
-		if got := probes.Load(); got != 2 {
-			t.Fatalf("want 2 probes (stale miss + fresh hit), got %d", got)
+		if got := probes.Load(); got != 1 {
+			t.Fatalf("leader must run probe AT MOST ONCE when snapshot moves mid-probe, got %d", got)
+		}
+
+		// Subsequent caller must NOT see a stale cached miss and must find the recording.
+		sharedMiss2, err2 := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: models.Mongo, CallShape: shape}, func(context.Context) (StartHerdProbeResult, error) {
+			probes.Add(1)
+			if hasRecording.Load() {
+				return StartHerdFound, nil
+			}
+			return StartHerdNothingThere, nil
+		})
+		if err2 != nil || sharedMiss2 || probes.Load() != 2 {
+			t.Fatalf("next caller after mid-probe load must find recording: miss=%v err=%v probes=%d", sharedMiss2, err2, probes.Load())
 		}
 	})
 
@@ -518,9 +537,13 @@ func TestStartHerdMiss_LoadedOrGivenBackMeanwhile_EmptiesCache(t *testing.T) {
 		shape := "cmd=find|db=app|coll=loaded-after"
 		var hasRec atomic.Bool
 
-		miss, err := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: models.Mongo, CallShape: shape}, func(context.Context) (bool, error) {
-			return hasRec.Load(), nil
-		})
+		probe := func(context.Context) (StartHerdProbeResult, error) {
+			if hasRec.Load() {
+				return StartHerdFound, nil
+			}
+			return StartHerdNothingThere, nil
+		}
+		miss, err := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: models.Mongo, CallShape: shape}, probe)
 		if err != nil || !miss {
 			t.Fatalf("initial miss want true, got miss=%v err=%v", miss, err)
 		}
@@ -528,9 +551,7 @@ func TestStartHerdMiss_LoadedOrGivenBackMeanwhile_EmptiesCache(t *testing.T) {
 		hasRec.Store(true)
 		db.bumpLoad()
 
-		miss2, err := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: models.Mongo, CallShape: shape}, func(context.Context) (bool, error) {
-			return hasRec.Load(), nil
-		})
+		miss2, err := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: models.Mongo, CallShape: shape}, probe)
 		if err != nil || miss2 {
 			t.Fatalf("after load want sharedMiss=false (found), got miss=%v err=%v", miss2, err)
 		}
@@ -541,37 +562,33 @@ func TestStartHerdMiss_LoadedOrGivenBackMeanwhile_EmptiesCache(t *testing.T) {
 		db := newStubStartHerdDB()
 		shape := "cmd=query|db=app|sql=select-1"
 		var available atomic.Bool
+		probe := func(context.Context) (StartHerdProbeResult, error) {
+			if available.Load() {
+				return StartHerdFound, nil
+			}
+			return StartHerdNothingThere, nil
+		}
 
-		miss, err := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: models.PostgresV2, CallShape: shape}, func(context.Context) (bool, error) {
-			return available.Load(), nil
-		})
+		miss, err := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: models.PostgresV2, CallShape: shape}, probe)
 		if err != nil || !miss {
 			t.Fatalf("initial miss want true, got miss=%v err=%v", miss, err)
 		}
 
-		// Case C1: given back via explicit InvalidateStartHerdMissKind.
 		available.Store(true)
 		InvalidateStartHerdMissKind(db, models.PostgresV2)
-		miss2, err := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: models.PostgresV2, CallShape: shape}, func(context.Context) (bool, error) {
-			return available.Load(), nil
-		})
+		miss2, err := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: models.PostgresV2, CallShape: shape}, probe)
 		if err != nil || miss2 {
 			t.Fatalf("after InvalidateStartHerdMissKind want found (sharedMiss=false), got miss=%v err=%v", miss2, err)
 		}
 
-		// Case C2: miss again, then given back via WindowRewinds bump.
 		available.Store(false)
-		miss3, err := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: models.PostgresV2, CallShape: shape}, func(context.Context) (bool, error) {
-			return available.Load(), nil
-		})
+		miss3, err := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: models.PostgresV2, CallShape: shape}, probe)
 		if err != nil || !miss3 {
 			t.Fatalf("second miss want true, got miss=%v err=%v", miss3, err)
 		}
 		available.Store(true)
 		db.bumpRewind()
-		miss4, err := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: models.PostgresV2, CallShape: shape}, func(context.Context) (bool, error) {
-			return available.Load(), nil
-		})
+		miss4, err := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: models.PostgresV2, CallShape: shape}, probe)
 		if err != nil || miss4 {
 			t.Fatalf("after rewind give-back want found (sharedMiss=false), got miss=%v err=%v", miss4, err)
 		}
@@ -585,9 +602,9 @@ func TestStartHerdMiss_NextSetAndPhaseTransitions_EmptiesCache(t *testing.T) {
 
 	runMiss := func() {
 		t.Helper()
-		miss, err := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: models.HTTP2, CallShape: shape}, func(context.Context) (bool, error) {
+		miss, err := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: models.HTTP2, CallShape: shape}, func(context.Context) (StartHerdProbeResult, error) {
 			probes.Add(1)
-			return false, nil
+			return StartHerdNothingThere, nil
 		})
 		if err != nil || !miss {
 			t.Fatalf("want miss=true err=nil, got miss=%v err=%v", miss, err)
@@ -601,19 +618,20 @@ func TestStartHerdMiss_NextSetAndPhaseTransitions_EmptiesCache(t *testing.T) {
 		t.Fatalf("app start: want 1 probe, got %d", got)
 	}
 
-	// Phase 2: open test-0 (must NOT reuse app-start miss).
+	// Phase 2: open test-0 -> NO sharing inside a test at all (2 direct probes).
 	db.setPhase(false, false, "test-0")
 	runMiss()
 	runMiss()
-	if got := probes.Load(); got != 2 {
-		t.Fatalf("open test-0: want 2 probes, got %d", got)
+	if got := probes.Load(); got != 3 {
+		t.Fatalf("open test-0 must never share misses (2 direct probes): want 3 total, got %d", got)
 	}
 
-	// Phase 3: gap between tests (must NOT reuse test-0 or app-start miss).
+	// Phase 3: gap between tests (must NOT reuse app-start miss; caches within gap).
 	db.setPhase(true, false, "")
 	runMiss()
-	if got := probes.Load(); got != 3 {
-		t.Fatalf("gap phase: want 3 probes, got %d", got)
+	runMiss()
+	if got := probes.Load(); got != 4 {
+		t.Fatalf("gap phase: want 4 probes, got %d", got)
 	}
 
 	// Next set (WhenRestaged + setGen++): cache emptied, probes fresh.
@@ -627,8 +645,8 @@ func TestStartHerdMiss_NextSetAndPhaseTransitions_EmptiesCache(t *testing.T) {
 		t.Fatalf("WhenRestaged must empty cached misses, still had %d", cachedAfterRestage)
 	}
 	runMiss()
-	if got := probes.Load(); got != 4 {
-		t.Fatalf("next set: want 4 probes, got %d", got)
+	if got := probes.Load(); got != 5 {
+		t.Fatalf("next set: want 5 probes, got %d", got)
 	}
 
 	// Non-kept generation (RestagedGeneration / ElsewhereGeneration) bypasses cache.
@@ -637,7 +655,7 @@ func TestStartHerdMiss_NextSetAndPhaseTransitions_EmptiesCache(t *testing.T) {
 	db.mu.Unlock()
 	runMiss()
 	runMiss()
-	if got := probes.Load(); got != 6 {
+	if got := probes.Load(); got != 7 {
 		t.Fatalf("non-kept ElsewhereGeneration must bypass cache (2 direct probes), got %d", got)
 	}
 }
@@ -659,14 +677,18 @@ func TestStartHerdMiss_ConcurrentMixedStorm_Race(t *testing.T) {
 					ctx, cancel = context.WithTimeout(ctx, 2*time.Millisecond)
 				}
 				shape := fmt.Sprintf("shape-%d", (id+it)%6)
-				_, _ = RunStartHerdMiss(ctx, db, StartHerdMissKey{Kind: models.Mongo, CallShape: shape}, func(pctx context.Context) (bool, error) {
+				_, _ = RunStartHerdMiss(ctx, db, StartHerdMissKey{Kind: models.Mongo, CallShape: shape}, func(pctx context.Context) (StartHerdProbeResult, error) {
 					if pctx.Err() != nil {
-						return false, pctx.Err()
+						return StartHerdNothingThere, pctx.Err()
 					}
-					if (id+it)%7 == 0 {
-						return true, nil
+					switch (id + it) % 9 {
+					case 0:
+						return StartHerdFound, nil
+					case 1:
+						return StartHerdNothingThereDoNotShare, nil
+					default:
+						return StartHerdNothingThere, nil
 					}
-					return false, nil
 				})
 				if cancel != nil {
 					cancel()
@@ -687,7 +709,7 @@ func TestStartHerdMiss_ConcurrentMixedStorm_Race(t *testing.T) {
 // the window between a leader confirming after==snap and acquiring c.mu in
 // defer: a concurrent InvalidateStartHerdMiss (plus a newer-gen miss) must NOT
 // let the stale leader regress invSeq, wipe the newer miss, or store a stale
-// miss for waiters.
+// miss for waiters, while the leader still returns its own finished miss once.
 func TestStartHerdMiss_MidCommitInvalidationRace_NoStaleStoreOrRegression(t *testing.T) {
 	db := newStubStartHerdDB()
 	keyA := StartHerdMissKey{Kind: models.Mongo, CallShape: "db=shop|col=orders|op=find|a"}
@@ -704,14 +726,10 @@ func TestStartHerdMiss_MidCommitInvalidationRace_NoStaleStoreOrRegression(t *tes
 	c.mu.Lock()
 	c.beforeCommit = func(k StartHerdMissKey) {
 		if k == keyA && hookFired.CompareAndSwap(false, true) {
-			// A recording is loaded/given back right after leader checked after==snap
-			// and right before defer acquires c.mu!
 			recordAvailable.Store(true)
 			InvalidateStartHerdMiss(db)
-			// Also store a brand-new miss under the new invSeq to prove the stale
-			// leader cannot wipe newer misses or regress invSeq.
-			missB, errB := RunStartHerdMiss(context.Background(), db, keyB, func(context.Context) (bool, error) {
-				return false, nil
+			missB, errB := RunStartHerdMiss(context.Background(), db, keyB, func(context.Context) (StartHerdProbeResult, error) {
+				return StartHerdNothingThere, nil
 			})
 			if errB != nil || !missB {
 				t.Errorf("fresh missB during hook failed: miss=%v err=%v", missB, errB)
@@ -732,14 +750,11 @@ func TestStartHerdMiss_MidCommitInvalidationRace_NoStaleStoreOrRegression(t *tes
 	var leaderErr error
 	go func() {
 		defer wg.Done()
-		leaderMiss, leaderErr = RunStartHerdMiss(context.Background(), db, keyA, func(context.Context) (bool, error) {
-			n := leaderProbes.Add(1)
-			if n == 1 {
-				close(inProbe)
-				<-releaseProbe
-				return false, nil
-			}
-			return recordAvailable.Load(), nil
+		leaderMiss, leaderErr = RunStartHerdMiss(context.Background(), db, keyA, func(context.Context) (StartHerdProbeResult, error) {
+			leaderProbes.Add(1)
+			close(inProbe)
+			<-releaseProbe
+			return StartHerdNothingThere, nil
 		})
 	}()
 
@@ -748,13 +763,15 @@ func TestStartHerdMiss_MidCommitInvalidationRace_NoStaleStoreOrRegression(t *tes
 	var waiterErr error
 	go func() {
 		defer wg.Done()
-		waiterMiss, waiterErr = RunStartHerdMiss(context.Background(), db, keyA, func(context.Context) (bool, error) {
+		waiterMiss, waiterErr = RunStartHerdMiss(context.Background(), db, keyA, func(context.Context) (StartHerdProbeResult, error) {
 			waiterProbes.Add(1)
-			return recordAvailable.Load(), nil
+			if recordAvailable.Load() {
+				return StartHerdFound, nil
+			}
+			return StartHerdNothingThere, nil
 		})
 	}()
 
-	// Wait until waiter is parked on flight.
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		c.mu.Lock()
@@ -772,25 +789,24 @@ func TestStartHerdMiss_MidCommitInvalidationRace_NoStaleStoreOrRegression(t *tes
 	if leaderErr != nil || waiterErr != nil {
 		t.Fatalf("unexpected errors: leaderErr=%v waiterErr=%v", leaderErr, waiterErr)
 	}
-	// Both leader (via retry after handover) and waiter must see the newly
-	// loaded recording (sharedMiss == false), NEVER a stale cached miss.
-	if leaderMiss || waiterMiss {
-		t.Fatalf("stale miss poisoned caller after mid-commit invalidation: leaderMiss=%v waiterMiss=%v", leaderMiss, waiterMiss)
+	// Leader returns its own finished miss once without probing again; waiter
+	// does NOT receive a stale cached miss and sees the newly loaded recording.
+	if !leaderMiss || leaderProbes.Load() != 1 {
+		t.Fatalf("leader must return its own finished miss once: miss=%v probes=%d", leaderMiss, leaderProbes.Load())
 	}
-	if waiterProbes.Load() < 1 {
-		t.Fatalf("waiter should have probed the newly loaded recording, got %d probes", waiterProbes.Load())
+	if waiterMiss || waiterProbes.Load() != 1 {
+		t.Fatalf("waiter must probe and find newly loaded recording: miss=%v probes=%d", waiterMiss, waiterProbes.Load())
 	}
 
-	// Verify keyB's newer-generation miss was NOT wiped by the stale leader!
+	// keyB's newer-generation miss must NOT be wiped by the stale leader.
 	var probesB atomic.Int32
-	missB2, errB2 := RunStartHerdMiss(context.Background(), db, keyB, func(context.Context) (bool, error) {
+	missB2, errB2 := RunStartHerdMiss(context.Background(), db, keyB, func(context.Context) (StartHerdProbeResult, error) {
 		probesB.Add(1)
-		return false, nil
+		return StartHerdNothingThere, nil
 	})
 	if errB2 != nil || !missB2 || probesB.Load() != 0 {
 		t.Fatalf("newer-gen keyB miss was wiped! miss=%v err=%v probes=%d", missB2, errB2, probesB.Load())
 	}
-	// Verify invSeq never regressed below 1.
 	c.mu.Lock()
 	gotInv := c.invSeq
 	c.mu.Unlock()
@@ -815,9 +831,6 @@ type goneStubWrapper struct {
 func (g *goneStubWrapper) CallViewGoneWhy() string  { return g.why }
 func (g *goneStubWrapper) RootMockMemDb() MockMemDb { return g.stubStartHerdDB }
 
-// TestStartHerdMiss_UnheldFailClosedView_NeverPoisonsSharedCache verifies that
-// a fail-closed unheld view (UnheldWhy(db) != "") or a moved/gone held view
-// bypasses the shared cache and can never poison subsequent real held callers.
 func TestStartHerdMiss_UnheldFailClosedView_NeverPoisonsSharedCache(t *testing.T) {
 	root := newStubStartHerdDB()
 	key := StartHerdMissKey{Kind: models.Mongo, CallShape: "db=prod|col=users|op=find"}
@@ -825,9 +838,9 @@ func TestStartHerdMiss_UnheldFailClosedView_NeverPoisonsSharedCache(t *testing.T
 	unheld := &unheldStubWrapper{stubStartHerdDB: root, why: UnheldNote}
 	var unheldProbes atomic.Int32
 	for i := 0; i < 2; i++ {
-		miss, err := RunStartHerdMiss(context.Background(), unheld, key, func(context.Context) (bool, error) {
+		miss, err := RunStartHerdMiss(context.Background(), unheld, key, func(context.Context) (StartHerdProbeResult, error) {
 			unheldProbes.Add(1)
-			return false, nil
+			return StartHerdNothingThere, nil
 		})
 		if err != nil || !miss {
 			t.Fatalf("unheld call %d: want miss=true err=nil, got miss=%v err=%v", i, miss, err)
@@ -837,32 +850,26 @@ func TestStartHerdMiss_UnheldFailClosedView_NeverPoisonsSharedCache(t *testing.T
 		t.Fatalf("unheld view must bypass cache (2 direct probes), got %d", unheldProbes.Load())
 	}
 
-	// Gone held view must also bypass cache.
 	gone := &goneStubWrapper{stubStartHerdDB: root, why: "view moved"}
 	var goneProbes atomic.Int32
-	miss, err := RunStartHerdMiss(context.Background(), gone, key, func(context.Context) (bool, error) {
+	miss, err := RunStartHerdMiss(context.Background(), gone, key, func(context.Context) (StartHerdProbeResult, error) {
 		goneProbes.Add(1)
-		return false, nil
+		return StartHerdNothingThere, nil
 	})
 	if err != nil || !miss || goneProbes.Load() != 1 {
 		t.Fatalf("gone view must bypass cache: miss=%v err=%v probes=%d", miss, err, goneProbes.Load())
 	}
 
-	// Real held caller on root MUST NOT see a poisoned cached miss -- its probe
-	// must run and find the recording.
 	var realProbes atomic.Int32
-	miss, err = RunStartHerdMiss(context.Background(), root, key, func(context.Context) (bool, error) {
+	miss, err = RunStartHerdMiss(context.Background(), root, key, func(context.Context) (StartHerdProbeResult, error) {
 		realProbes.Add(1)
-		return true, nil
+		return StartHerdFound, nil
 	})
 	if err != nil || miss || realProbes.Load() != 1 {
 		t.Fatalf("real held caller was poisoned! miss=%v err=%v probes=%d", miss, err, realProbes.Load())
 	}
 }
 
-// TestStartHerdMiss_InvalidateKind_PreservesOtherKindsWithZeroDeadKeys proves
-// InvalidateStartHerdMissKind invalidates only the target kind while keeping
-// other kinds cached with zero dead map keys.
 func TestStartHerdMiss_InvalidateKind_PreservesOtherKindsWithZeroDeadKeys(t *testing.T) {
 	db := newStubStartHerdDB()
 	mongoKey := StartHerdMissKey{Kind: models.Mongo, CallShape: "db=app|col=items|find"}
@@ -876,9 +883,9 @@ func TestStartHerdMiss_InvalidateKind_PreservesOtherKindsWithZeroDeadKeys(t *tes
 		{mongoKey, &mongoProbes},
 		{pgKey, &pgProbes},
 	} {
-		miss, err := RunStartHerdMiss(context.Background(), db, tc.key, func(context.Context) (bool, error) {
+		miss, err := RunStartHerdMiss(context.Background(), db, tc.key, func(context.Context) (StartHerdProbeResult, error) {
 			tc.probes.Add(1)
-			return false, nil
+			return StartHerdNothingThere, nil
 		})
 		if err != nil || !miss {
 			t.Fatalf("seed %v failed: miss=%v err=%v", tc.key.Kind, miss, err)
@@ -887,7 +894,6 @@ func TestStartHerdMiss_InvalidateKind_PreservesOtherKindsWithZeroDeadKeys(t *tes
 
 	InvalidateStartHerdMissKind(db, models.Mongo)
 
-	// PostgresV2 must still be a cached hit (0 extra probes) and cache size == 1 (zero dead keys).
 	c, _ := startHerdCacheFor(db)
 	c.mu.Lock()
 	cacheLen := len(c.misses)
@@ -896,18 +902,17 @@ func TestStartHerdMiss_InvalidateKind_PreservesOtherKindsWithZeroDeadKeys(t *tes
 		t.Fatalf("want exactly 1 live miss entry (PostgresV2), got %d", cacheLen)
 	}
 
-	miss, err := RunStartHerdMiss(context.Background(), db, pgKey, func(context.Context) (bool, error) {
+	miss, err := RunStartHerdMiss(context.Background(), db, pgKey, func(context.Context) (StartHerdProbeResult, error) {
 		pgProbes.Add(1)
-		return false, nil
+		return StartHerdNothingThere, nil
 	})
 	if err != nil || !miss || pgProbes.Load() != 1 {
 		t.Fatalf("PostgresV2 should stay cached after Mongo invalidation: miss=%v err=%v probes=%d", miss, err, pgProbes.Load())
 	}
 
-	// Mongo must re-probe and see the newly loaded recording.
-	miss, err = RunStartHerdMiss(context.Background(), db, mongoKey, func(context.Context) (bool, error) {
+	miss, err = RunStartHerdMiss(context.Background(), db, mongoKey, func(context.Context) (StartHerdProbeResult, error) {
 		mongoProbes.Add(1)
-		return true, nil
+		return StartHerdFound, nil
 	})
 	if err != nil || miss || mongoProbes.Load() != 2 {
 		t.Fatalf("Mongo must re-probe after kind invalidation: miss=%v err=%v probes=%d", miss, err, mongoProbes.Load())
@@ -936,18 +941,15 @@ func (w *thinNoRewindWrapper) CurrentTestWindow() (time.Time, time.Time) {
 }
 func (w *thinNoRewindWrapper) RootMockMemDb() MockMemDb { return w.root }
 
-// TestStartHerdMiss_WindowRewindsRootFallback_EmptiesCache verifies that even
-// through a thin wrapper that does not itself implement WindowRewinds(), a
-// root WindowRewinds() bump invalidates cached misses.
 func TestStartHerdMiss_WindowRewindsRootFallback_EmptiesCache(t *testing.T) {
 	root := newStubStartHerdDB()
 	wrap := &thinNoRewindWrapper{root: root}
 	key := StartHerdMissKey{Kind: models.REDIS, CallShape: "db=0|cmd=GET|k=cfg"}
 
 	var probes atomic.Int32
-	miss, err := RunStartHerdMiss(context.Background(), wrap, key, func(context.Context) (bool, error) {
+	miss, err := RunStartHerdMiss(context.Background(), wrap, key, func(context.Context) (StartHerdProbeResult, error) {
 		probes.Add(1)
-		return false, nil
+		return StartHerdNothingThere, nil
 	})
 	if err != nil || !miss || probes.Load() != 1 {
 		t.Fatalf("initial probe failed: miss=%v err=%v probes=%d", miss, err, probes.Load())
@@ -955,18 +957,15 @@ func TestStartHerdMiss_WindowRewindsRootFallback_EmptiesCache(t *testing.T) {
 
 	root.bumpRewind()
 
-	miss, err = RunStartHerdMiss(context.Background(), wrap, key, func(context.Context) (bool, error) {
+	miss, err = RunStartHerdMiss(context.Background(), wrap, key, func(context.Context) (StartHerdProbeResult, error) {
 		probes.Add(1)
-		return true, nil
+		return StartHerdFound, nil
 	})
 	if err != nil || miss || probes.Load() != 2 {
 		t.Fatalf("root WindowRewinds bump must invalidate through thin wrapper: miss=%v err=%v probes=%d", miss, err, probes.Load())
 	}
 }
 
-// TestStartHerdMiss_ShapeDiffersOnlyInLoginDatabaseOrTenant_NeverShares verifies
-// that callers whose CallShape differs ONLY in login, database, or tenant never
-// share a cached miss.
 func TestStartHerdMiss_ShapeDiffersOnlyInLoginDatabaseOrTenant_NeverShares(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -999,19 +998,17 @@ func TestStartHerdMiss_ShapeDiffersOnlyInLoginDatabaseOrTenant_NeverShares(t *te
 			db := newStubStartHerdDB()
 			var probesA, probesB atomic.Int32
 
-			// Caller A misses and caches its miss.
-			missA, errA := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: tc.kind, CallShape: tc.shapeA}, func(context.Context) (bool, error) {
+			missA, errA := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: tc.kind, CallShape: tc.shapeA}, func(context.Context) (StartHerdProbeResult, error) {
 				probesA.Add(1)
-				return false, nil
+				return StartHerdNothingThere, nil
 			})
 			if errA != nil || !missA || probesA.Load() != 1 {
 				t.Fatalf("caller A miss failed: miss=%v err=%v probes=%d", missA, errA, probesA.Load())
 			}
 
-			// Caller B (differs only in login/db/tenant) MUST probe and find its recording.
-			missB, errB := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: tc.kind, CallShape: tc.shapeB}, func(context.Context) (bool, error) {
+			missB, errB := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: tc.kind, CallShape: tc.shapeB}, func(context.Context) (StartHerdProbeResult, error) {
 				probesB.Add(1)
-				return true, nil
+				return StartHerdFound, nil
 			})
 			if errB != nil || missB || probesB.Load() != 1 {
 				t.Fatalf("caller B shared caller A's miss! miss=%v err=%v probes=%d", missB, errB, probesB.Load())
@@ -1020,9 +1017,6 @@ func TestStartHerdMiss_ShapeDiffersOnlyInLoginDatabaseOrTenant_NeverShares(t *te
 	}
 }
 
-// TestStartHerdMiss_PanickingLeader_HandsOverWithoutDeadlock verifies that if
-// a leader panics inside probe, inFlight is cleaned up, flight.done is closed,
-// and a waiting follower takes over cleanly without deadlocking.
 func TestStartHerdMiss_PanickingLeader_HandsOverWithoutDeadlock(t *testing.T) {
 	db := newStubStartHerdDB()
 	key := StartHerdMissKey{Kind: models.HTTP2, CallShape: "GET|/v2/health"}
@@ -1041,7 +1035,7 @@ func TestStartHerdMiss_PanickingLeader_HandsOverWithoutDeadlock(t *testing.T) {
 				panicCaught.Store(true)
 			}
 		}()
-		_, _ = RunStartHerdMiss(context.Background(), db, key, func(context.Context) (bool, error) {
+		_, _ = RunStartHerdMiss(context.Background(), db, key, func(context.Context) (StartHerdProbeResult, error) {
 			close(leaderEntered)
 			<-releasePanic
 			panic("boom in leader probe")
@@ -1054,9 +1048,9 @@ func TestStartHerdMiss_PanickingLeader_HandsOverWithoutDeadlock(t *testing.T) {
 	var waiterErr error
 	go func() {
 		defer wg.Done()
-		waiterMiss, waiterErr = RunStartHerdMiss(context.Background(), db, key, func(context.Context) (bool, error) {
+		waiterMiss, waiterErr = RunStartHerdMiss(context.Background(), db, key, func(context.Context) (StartHerdProbeResult, error) {
 			waiterProbes.Add(1)
-			return false, nil
+			return StartHerdNothingThere, nil
 		})
 	}()
 
@@ -1087,6 +1081,7 @@ type stubNonExactDB struct {
 	mu         sync.Mutex
 	setGen     uint64
 	stageGen   uint64
+	outsideRev uint64
 	active     bool
 	firstFired bool
 	winStart   time.Time
@@ -1105,6 +1100,12 @@ func (s *stubNonExactDB) StagingGenerationByKind(models.Kind) uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.stageGen
+}
+func (s *stubNonExactDB) MockSpent(string) bool { return false }
+func (s *stubNonExactDB) OutsidePoolRevision(models.Kind) uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.outsideRev
 }
 func (s *stubNonExactDB) IsTestWindowActive() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.active }
 func (s *stubNonExactDB) HasFirstTestFired() bool {
@@ -1139,17 +1140,17 @@ func (s *stubNonExactDB) WhenRestaged(slot any, release func()) {
 	s.restaged[slot] = release
 }
 
-// TestStartHerdMiss_NonExactPhaseAndWindowIsolation verifies that in legacy
-// non-exact mode (no SequenceView), appStart vs gap vs distinct test windows
-// never share cached misses, and untimed/worker-scoped in-test views bypass.
-func TestStartHerdMiss_NonExactPhaseAndWindowIsolation(t *testing.T) {
-	db := &stubNonExactDB{setGen: 1, stageGen: 1}
+// TestStartHerdMiss_NonExactPhaseIsolation_NoInTestSharing verifies that in
+// legacy non-exact mode (no SequenceView), appStart and gap share independently
+// while any active test window never shares.
+func TestStartHerdMiss_NonExactPhaseIsolation_NoInTestSharing(t *testing.T) {
+	db := &stubNonExactDB{setGen: 1, stageGen: 1, outsideRev: 1}
 	key := StartHerdMissKey{Kind: models.HTTP, CallShape: "GET|/legacy"}
 	var probes atomic.Int32
 	run := func() {
-		miss, err := RunStartHerdMiss(context.Background(), db, key, func(context.Context) (bool, error) {
+		miss, err := RunStartHerdMiss(context.Background(), db, key, func(context.Context) (StartHerdProbeResult, error) {
 			probes.Add(1)
-			return false, nil
+			return StartHerdNothingThere, nil
 		})
 		if err != nil || !miss {
 			t.Fatalf("unexpected result: miss=%v err=%v", miss, err)
@@ -1163,7 +1164,7 @@ func TestStartHerdMiss_NonExactPhaseAndWindowIsolation(t *testing.T) {
 		t.Fatalf("non-exact appStart: want 1 probe, got %d", probes.Load())
 	}
 
-	// 2) gap (!active && firstFired): must NOT share appStart miss.
+	// 2) gap (!active && firstFired): must NOT share appStart miss; caches within gap.
 	db.mu.Lock()
 	db.firstFired = true
 	db.mu.Unlock()
@@ -1173,7 +1174,7 @@ func TestStartHerdMiss_NonExactPhaseAndWindowIsolation(t *testing.T) {
 		t.Fatalf("non-exact gap: want 2 probes, got %d", probes.Load())
 	}
 
-	// 3) inTest window 1: must NOT share gap miss.
+	// 3) inTest (active == true): NO sharing inside a test at all!
 	t0 := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
 	db.mu.Lock()
 	db.active = true
@@ -1182,91 +1183,322 @@ func TestStartHerdMiss_NonExactPhaseAndWindowIsolation(t *testing.T) {
 	db.mu.Unlock()
 	run()
 	run()
-	if probes.Load() != 3 {
-		t.Fatalf("non-exact win1: want 3 probes, got %d", probes.Load())
-	}
-
-	// 4) inTest window 2: must NOT share win1 miss.
-	db.mu.Lock()
-	db.winStart = t0.Add(2 * time.Second)
-	db.winEnd = t0.Add(3 * time.Second)
-	db.mu.Unlock()
-	run()
 	if probes.Load() != 4 {
-		t.Fatalf("non-exact win2: want 4 probes, got %d", probes.Load())
-	}
-
-	// 5) untimed / worker-scoped in-test view (active && zero window): bypasses cache.
-	db.mu.Lock()
-	db.winStart = time.Time{}
-	db.winEnd = time.Time{}
-	db.mu.Unlock()
-	run()
-	run()
-	if probes.Load() != 6 {
-		t.Fatalf("untimed non-exact in-test must bypass cache (2 probes), got %d", probes.Load())
+		t.Fatalf("non-exact in-test must never share (2 direct probes), got %d", probes.Load())
 	}
 }
 
-// TestStartHerdMiss_FoundWithConcurrentCtxCancel_PreservesFound verifies that
-// when probe finds a recording (found==true, err==nil) and ctx cancels right
-// before probe returns, RunStartHerdMiss returns (false, nil) so the caller
-// never discards an already-claimed recording.
 func TestStartHerdMiss_FoundWithConcurrentCtxCancel_PreservesFound(t *testing.T) {
 	db := newStubStartHerdDB()
 	key := StartHerdMissKey{Kind: models.Mongo, CallShape: "db=app|col=orders|find"}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	miss, err := RunStartHerdMiss(ctx, db, key, func(context.Context) (bool, error) {
+	miss, err := RunStartHerdMiss(ctx, db, key, func(context.Context) (StartHerdProbeResult, error) {
 		cancel()
-		return true, nil
+		return StartHerdFound, nil
 	})
 	if err != nil || miss {
 		t.Fatalf("found recording with concurrent ctx cancel must return (false, nil), got miss=%v err=%v", miss, err)
 	}
 }
 
-// TestStartHerdMiss_OversizedCallShape_HashedAndBounded verifies that call
-// shapes larger than 4 KiB are hashed via SHA-256 so raw multi-KB keys are
-// never retained in c.misses while distinct large shapes never collide.
-func TestStartHerdMiss_OversizedCallShape_HashedAndBounded(t *testing.T) {
+// TestStartHerdMiss_AlwaysSHA256AndPrunesOldPhase verifies that EVERY CallShape
+// (short or large) is stored exclusively as its 32-byte SHA-256 digest and old
+// phase entries are pruned on phase transition.
+func TestStartHerdMiss_AlwaysSHA256AndPrunesOldPhase(t *testing.T) {
 	db := newStubStartHerdDB()
-	prefix := make([]byte, 8192)
-	for i := range prefix {
-		prefix[i] = 'a'
-	}
-	shapeA := string(prefix) + "1"
-	shapeB := string(prefix) + "2"
+	secretShape := "login=alice|pass=s3cr3t|GET|/v1/private"
+	wantDigest := sha256.Sum256([]byte(secretShape))
 
-	var probesA, probesB atomic.Int32
+	var probesA atomic.Int32
 	for i := 0; i < 2; i++ {
-		miss, err := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: models.HTTP, CallShape: shapeA}, func(context.Context) (bool, error) {
+		miss, err := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: models.HTTP, CallShape: secretShape}, func(context.Context) (StartHerdProbeResult, error) {
 			probesA.Add(1)
-			return false, nil
+			return StartHerdNothingThere, nil
 		})
 		if err != nil || !miss {
-			t.Fatalf("shapeA iter %d failed: miss=%v err=%v", i, miss, err)
+			t.Fatalf("secretShape iter %d failed: miss=%v err=%v", i, miss, err)
 		}
 	}
 	if probesA.Load() != 1 {
-		t.Fatalf("oversized shapeA must coalesce to 1 probe, got %d", probesA.Load())
-	}
-
-	missB, errB := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: models.HTTP, CallShape: shapeB}, func(context.Context) (bool, error) {
-		probesB.Add(1)
-		return true, nil
-	})
-	if errB != nil || missB || probesB.Load() != 1 {
-		t.Fatalf("distinct oversized shapeB must not collide with shapeA: miss=%v err=%v probes=%d", missB, errB, probesB.Load())
+		t.Fatalf("secretShape must coalesce to 1 probe, got %d", probesA.Load())
 	}
 
 	c, _ := startHerdCacheFor(db)
 	c.mu.Lock()
+	if len(c.misses) != 1 {
+		c.mu.Unlock()
+		t.Fatalf("expected 1 miss entry, got %d", len(c.misses))
+	}
 	for k := range c.misses {
-		if len(k.shape) > 80 {
+		if k.shape != wantDigest {
 			c.mu.Unlock()
-			t.Fatalf("expected oversized shape to be hashed (<=80 bytes), got len=%d", len(k.shape))
+			t.Fatalf("expected SHA-256 digest %x, got %x", wantDigest, k.shape)
 		}
 	}
 	c.mu.Unlock()
+
+	// Move from app-start to gap phase: old app-start entry must be pruned.
+	db.setPhase(true, false, "")
+	missGap, errGap := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: models.HTTP, CallShape: "GET|/gap-only"}, func(context.Context) (StartHerdProbeResult, error) {
+		return StartHerdNothingThere, nil
+	})
+	if errGap != nil || !missGap {
+		t.Fatalf("gap miss failed: miss=%v err=%v", missGap, errGap)
+	}
+	c.mu.Lock()
+	for k := range c.misses {
+		if k.snap.phase != startHerdPhaseGap {
+			c.mu.Unlock()
+			t.Fatalf("stale app-start entry survived phase transition into gap: %+v", k.snap)
+		}
+	}
+	c.mu.Unlock()
+}
+
+// TestStartHerdMiss_DoNotShareResult_NeverCachesAndReleasesWaiters verifies
+// StartHerdNothingThereDoNotShare (and zero-value fail-safe) never caches a
+// miss, never retries the leader, and releases waiters to run their own probe.
+func TestStartHerdMiss_DoNotShareResult_NeverCachesAndReleasesWaiters(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		res  StartHerdProbeResult
+	}{
+		{"explicit_do_not_share", StartHerdNothingThereDoNotShare},
+		{"zero_value_fails_safe", StartHerdProbeResult(0)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newStubStartHerdDB()
+			key := StartHerdMissKey{Kind: models.HTTP, CallShape: "POST|/jobs/claim|" + tc.name}
+
+			leaderIn := make(chan struct{})
+			releaseLeader := make(chan struct{})
+			var probes atomic.Int32
+
+			var wg sync.WaitGroup
+			wg.Add(2)
+			var m1, m2 bool
+			var e1, e2 error
+			go func() {
+				defer wg.Done()
+				m1, e1 = RunStartHerdMiss(context.Background(), db, key, func(context.Context) (StartHerdProbeResult, error) {
+					probes.Add(1)
+					close(leaderIn)
+					<-releaseLeader
+					return tc.res, nil
+				})
+			}()
+			<-leaderIn
+			go func() {
+				defer wg.Done()
+				m2, e2 = RunStartHerdMiss(context.Background(), db, key, func(context.Context) (StartHerdProbeResult, error) {
+					probes.Add(1)
+					return StartHerdFound, nil
+				})
+			}()
+			time.Sleep(15 * time.Millisecond)
+			close(releaseLeader)
+			wg.Wait()
+
+			if e1 != nil || !m1 {
+				t.Fatalf("leader expected (true, nil), got (%v, %v)", m1, e1)
+			}
+			if e2 != nil || m2 {
+				t.Fatalf("waiter expected (false, nil) via own probe, got (%v, %v)", m2, e2)
+			}
+			if probes.Load() != 2 {
+				t.Fatalf("expected 2 probes (leader + waiter), got %d", probes.Load())
+			}
+		})
+	}
+}
+
+// TestStartHerdMiss_WaiterTimeoutCap300ms_RunsOwnProbe verifies the 300 ms
+// waiter cap: a slow/stalled leader never blocks a waiter past the cap, and
+// the waiter runs its own probe directly once the cap elapses.
+func TestStartHerdMiss_WaiterTimeoutCap300ms_RunsOwnProbe(t *testing.T) {
+	if defaultStartHerdWaitCap != 300*time.Millisecond {
+		t.Fatalf("defaultStartHerdWaitCap = %v, want 300ms", defaultStartHerdWaitCap)
+	}
+	db := newStubStartHerdDB()
+	key := StartHerdMissKey{Kind: models.Mongo, CallShape: "db=app|col=slow|find"}
+
+	leaderIn := make(chan struct{})
+	releaseLeader := make(chan struct{})
+	var leaderWg sync.WaitGroup
+	leaderWg.Add(1)
+	go func() {
+		defer leaderWg.Done()
+		_, _ = RunStartHerdMiss(context.Background(), db, key, func(context.Context) (StartHerdProbeResult, error) {
+			close(leaderIn)
+			<-releaseLeader
+			return StartHerdNothingThere, nil
+		})
+	}()
+	<-leaderIn
+
+	var waiterProbes atomic.Int32
+	start := time.Now()
+	miss, err := RunStartHerdMiss(context.Background(), db, key, func(context.Context) (StartHerdProbeResult, error) {
+		waiterProbes.Add(1)
+		return StartHerdFound, nil
+	})
+	elapsed := time.Since(start)
+	close(releaseLeader)
+	leaderWg.Wait()
+
+	if err != nil || miss || waiterProbes.Load() != 1 {
+		t.Fatalf("waiter after 300ms cap must run own probe and return found: miss=%v err=%v probes=%d", miss, err, waiterProbes.Load())
+	}
+	if elapsed < 250*time.Millisecond || elapsed > 2*time.Second {
+		t.Fatalf("expected waiter to wait ~300ms cap before own probe, elapsed=%v", elapsed)
+	}
+}
+
+type missingStageGenWrapper struct {
+	MockMemDb
+	root *stubStartHerdDB
+}
+
+func (w *missingStageGenWrapper) RecordedSetGen() uint64 { return w.root.RecordedSetGen() }
+func (w *missingStageGenWrapper) OutsidePoolRevision(k models.Kind) uint64 {
+	return w.root.OutsidePoolRevision(k)
+}
+func (w *missingStageGenWrapper) OutsideTestView() (bool, bool)      { return w.root.OutsideTestView() }
+func (w *missingStageGenWrapper) MarkCallRound() CallRound           { return w.root.MarkCallRound() }
+func (w *missingStageGenWrapper) SequenceView() (SequenceView, bool) { return w.root.SequenceView() }
+func (w *missingStageGenWrapper) HasFirstTestFired() bool            { return w.root.HasFirstTestFired() }
+func (w *missingStageGenWrapper) RootMockMemDb() MockMemDb           { return w.root }
+
+type missingOutRevWrapper struct {
+	MockMemDb
+	root *stubStartHerdDB
+}
+
+func (w *missingOutRevWrapper) RecordedSetGen() uint64    { return w.root.RecordedSetGen() }
+func (w *missingOutRevWrapper) StagingGeneration() uint64 { return w.root.StagingGeneration() }
+func (w *missingOutRevWrapper) StagingGenerationByKind(k models.Kind) uint64 {
+	return w.root.StagingGenerationByKind(k)
+}
+func (w *missingOutRevWrapper) OutsideTestView() (bool, bool)      { return w.root.OutsideTestView() }
+func (w *missingOutRevWrapper) MarkCallRound() CallRound           { return w.root.MarkCallRound() }
+func (w *missingOutRevWrapper) SequenceView() (SequenceView, bool) { return w.root.SequenceView() }
+func (w *missingOutRevWrapper) HasFirstTestFired() bool            { return w.root.HasFirstTestFired() }
+func (w *missingOutRevWrapper) RootMockMemDb() MockMemDb           { return w.root }
+
+// TestStartHerdMiss_MissingCounters_DisablesSharing verifies that a store
+// wrapper lacking StagingGenerationOf or OutsidePoolRevision never shares.
+func TestStartHerdMiss_MissingCounters_DisablesSharing(t *testing.T) {
+	root := newStubStartHerdDB()
+	key := StartHerdMissKey{Kind: models.Mongo, CallShape: "db=app|col=x|find"}
+
+	for _, tc := range []struct {
+		name string
+		db   MockMemDb
+	}{
+		{"missing_stage_gen", &missingStageGenWrapper{root: root}},
+		{"missing_outside_rev", &missingOutRevWrapper{root: root}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var probes atomic.Int32
+			for i := 0; i < 2; i++ {
+				miss, err := RunStartHerdMiss(context.Background(), tc.db, key, func(context.Context) (StartHerdProbeResult, error) {
+					probes.Add(1)
+					return StartHerdNothingThere, nil
+				})
+				if err != nil || !miss {
+					t.Fatalf("iter %d failed: miss=%v err=%v", i, miss, err)
+				}
+			}
+			if probes.Load() != 2 {
+				t.Fatalf("%s must disable sharing (2 direct probes), got %d", tc.name, probes.Load())
+			}
+		})
+	}
+}
+
+type syncOnceRestageStub struct {
+	*stubStartHerdDB
+	armCalls atomic.Int32
+	fireOnce atomic.Bool
+}
+
+func (s *syncOnceRestageStub) WhenRestaged(slot any, release func()) {
+	s.armCalls.Add(1)
+	if s.fireOnce.CompareAndSwap(false, true) {
+		// Simulate callback firing synchronously while arm() is still in flight.
+		release()
+		return
+	}
+	s.stubStartHerdDB.WhenRestaged(slot, release)
+}
+
+// TestStartHerdMiss_WhenRestagedFiredDuringArm_RearmsAndClosedStoreDoesNotSpin
+// verifies L5: if WhenRestaged fires while arm() is running, arm() re-arms so
+// subsequent restages still invalidate, while an already-closed store terminates
+// cleanly without spinning.
+func TestStartHerdMiss_WhenRestagedFiredDuringArm_RearmsAndClosedStoreDoesNotSpin(t *testing.T) {
+	// Case 1: callback fires during first arm -> must re-arm and catch next restage.
+	live := &syncOnceRestageStub{stubStartHerdDB: newStubStartHerdDB()}
+	key := StartHerdMissKey{Kind: models.Mongo, CallShape: "db=app|col=rearm|find"}
+	var probes atomic.Int32
+	miss, err := RunStartHerdMiss(context.Background(), live, key, func(context.Context) (StartHerdProbeResult, error) {
+		probes.Add(1)
+		return StartHerdNothingThere, nil
+	})
+	if err != nil || !miss || probes.Load() != 1 {
+		t.Fatalf("initial probe failed: miss=%v err=%v probes=%d", miss, err, probes.Load())
+	}
+	if live.armCalls.Load() < 2 {
+		t.Fatalf("expected re-arm after callback fired during arming, got armCalls=%d", live.armCalls.Load())
+	}
+	live.fireRestage(2)
+	c, _ := startHerdCacheFor(live)
+	c.mu.Lock()
+	remaining := len(c.misses)
+	c.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("re-armed callback must empty cache on next restage, still had %d", remaining)
+	}
+
+	// Case 2: already-closed store (fires synchronously every time) must terminate cleanly.
+	closedDB := newStubStartHerdDB()
+	closedDB.closed = true
+	missClosed, errClosed := RunStartHerdMiss(context.Background(), closedDB, key, func(context.Context) (StartHerdProbeResult, error) {
+		return StartHerdNothingThere, nil
+	})
+	if errClosed != nil || !missClosed {
+		t.Fatalf("closed store call failed: miss=%v err=%v", missClosed, errClosed)
+	}
+}
+
+// TestStartHerdMiss_OutsidePauseClaimRelease_InvalidatesCache verifies L1:
+// releasing a claim held beside the store invalidates cached misses cleanly.
+func TestStartHerdMiss_OutsidePauseClaimRelease_InvalidatesCache(t *testing.T) {
+	db := newStubStartHerdDB()
+	type testClaimSlot struct{}
+	claims := NewOutsidePauseClaimSet(testClaimSlot{})
+	if !claims.TryClaim(db, "m-claim-1") {
+		t.Fatalf("expected TryClaim to succeed")
+	}
+
+	key := StartHerdMissKey{Kind: models.HTTP, CallShape: "POST|/jobs/claim"}
+	var probes atomic.Int32
+	miss, err := RunStartHerdMiss(context.Background(), db, key, func(context.Context) (StartHerdProbeResult, error) {
+		probes.Add(1)
+		return StartHerdNothingThere, nil
+	})
+	if err != nil || !miss || probes.Load() != 1 {
+		t.Fatalf("seed miss failed: miss=%v err=%v probes=%d", miss, err, probes.Load())
+	}
+
+	claims.Release(db, "m-claim-1")
+
+	miss2, err2 := RunStartHerdMiss(context.Background(), db, key, func(context.Context) (StartHerdProbeResult, error) {
+		probes.Add(1)
+		return StartHerdFound, nil
+	})
+	if err2 != nil || miss2 || probes.Load() != 2 {
+		t.Fatalf("after OutsidePauseClaimSet.Release, next caller must re-probe and find recording: miss=%v err=%v probes=%d", miss2, err2, probes.Load())
+	}
 }

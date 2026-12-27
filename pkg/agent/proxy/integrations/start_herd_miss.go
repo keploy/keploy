@@ -3,7 +3,6 @@ package integrations
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -12,17 +11,51 @@ import (
 )
 
 const (
-	maxStartHerdMissEntries     = 8192
-	maxStartHerdSnapshotRetries = 4
-	maxStartHerdRawShapeBytes   = 4096
+	maxStartHerdMissEntries  = 8192
+	maxStartHerdWaiterRounds = 2
+	defaultStartHerdWaitCap  = 300 * time.Millisecond
+	maxStartHerdArmRetries   = 4
+)
+
+// startHerdWaitCap bounds how long a waiting follower waits on an in-flight
+// leader before running its own probe directly. Variable only for unit tests
+// that verify timeout behavior without sleeping 300 ms; production uses
+// defaultStartHerdWaitCap (300 ms).
+var startHerdWaitCap = defaultStartHerdWaitCap
+
+// StartHerdProbeResult is the explicit three-way outcome a RunStartHerdMiss
+// probe must return. Making this its own type forces every wirer to decide
+// whether a miss is safe to share.
+type StartHerdProbeResult uint8
+
+const (
+	// StartHerdFound reports that the probe found and handled a recording.
+	StartHerdFound StartHerdProbeResult = iota + 1
+
+	// StartHerdNothingThere reports a pure "nothing there" miss that mutated
+	// no external state (no pause-guard tick-offs), skipped no in-flight
+	// claims, and depends solely on the store snapshot and key.CallShape.
+	// Safe to remember and share within the same snapshot (app start and
+	// between-test pauses only).
+	StartHerdNothingThere
+
+	// StartHerdNothingThereDoNotShare reports a miss that must NOT be
+	// remembered or shared with later callers -- for example a pause-guard
+	// refusal that ticked off an earlier pause recording, a miss that depends
+	// on mutable parser-local state (bound variables, learn tracker, open
+	// cursors), or a miss that skipped an in-flight claim. The leader returns
+	// its own finished miss immediately without probing again, and any parked
+	// waiters run their own probes directly.
+	StartHerdNothingThereDoNotShare
 )
 
 // StartHerdMissKey identifies a single call shape for RunStartHerdMiss.
 //
 // Callers MUST include in CallShape every field that the parser's own full
 // matching path compares (command/method/route/table/collection, login/user,
-// database, tenant, relevant headers, and request shape/values) so one
-// caller's miss can never hide another caller's recording.
+// database, tenant, relevant headers, and request shape/values) AND any
+// parser-local state that can turn a miss into a hit (unless such misses
+// return StartHerdNothingThereDoNotShare).
 type StartHerdMissKey struct {
 	// Kind is the protocol recording kind (e.g. models.Mongo, models.PostgresV2,
 	// models.REDIS, models.HTTP, models.HTTP2, models.GRPC).
@@ -30,6 +63,8 @@ type StartHerdMissKey struct {
 
 	// CallShape is the parser's canonical full-comparison key for this call.
 	// An empty CallShape disables sharing and runs probe directly.
+	// Always hashed with SHA-256 before storing so raw credentials/headers
+	// never stay in cache memory.
 	CallShape string
 }
 
@@ -40,31 +75,36 @@ type startHerdPhase uint8
 const (
 	startHerdPhaseAppStart startHerdPhase = 1
 	startHerdPhaseGap      startHerdPhase = 2
-	startHerdPhaseInTest   startHerdPhase = 3
 )
 
 type startHerdSnapshot struct {
-	setGenSrc    uint8
-	setGen       uint64
-	phase        startHerdPhase
-	curPause     int
-	testName     string
-	winStartNano int64
-	winEndNano   int64
-	hasStage     bool
-	stageGen     uint64
-	hasOutRev    bool
-	outsideRev   uint64
-	rewinds      uint64
-	suppressed   bool
-	invSeq       uint64
-	kindInv      uint64
+	setGenSrc  uint8
+	setGen     uint64
+	phase      startHerdPhase
+	curPause   int
+	stageGen   uint64
+	outsideRev uint64
+	rewinds    uint64
+	suppressed bool
+	invSeq     uint64
+	kindInv    uint64
 }
 
 type startHerdCacheKey struct {
 	snap  startHerdSnapshot
 	kind  models.Kind
-	shape string
+	shape [32]byte
+}
+
+// startHerdHitKey tracks consecutive non-moving hits by set, phase, pause,
+// kind, and shape hash (excluding moving generations).
+type startHerdHitKey struct {
+	setGenSrc uint8
+	setGen    uint64
+	phase     startHerdPhase
+	curPause  int
+	kind      models.Kind
+	shape     [32]byte
 }
 
 type startHerdOutcome uint8
@@ -72,6 +112,7 @@ type startHerdOutcome uint8
 const (
 	startHerdPending startHerdOutcome = iota
 	startHerdMiss
+	startHerdDoNotShare
 	startHerdFoundOnce
 	startHerdFoundParallel
 	startHerdHandover
@@ -90,9 +131,11 @@ type startHerdMissCache struct {
 	kindInv      map[models.Kind]uint64
 	setGenSrc    uint8
 	setGen       uint64
+	curPhase     startHerdPhase
+	curPause     int
 	misses       map[startHerdCacheKey]struct{}
 	inFlight     map[startHerdCacheKey]*startHerdFlight
-	foundSeq     map[startHerdCacheKey]int
+	foundSeq     map[startHerdHitKey]int
 	beforeCommit func(StartHerdMissKey)
 }
 
@@ -133,15 +176,23 @@ func startHerdCacheFor(db MockMemDb) (*startHerdMissCache, MockMemDb) {
 }
 
 func (c *startHerdMissCache) arm(root MockMemDb) {
-	var inArm atomic.Bool
-	inArm.Store(true)
-	WhenRestaged(root, startHerdMissSlot{}, func() {
-		c.invalidateAll()
-		if !inArm.Load() {
+	for tries := 0; tries < maxStartHerdArmRetries; tries++ {
+		var inArm atomic.Bool
+		var firedWhileArming atomic.Bool
+		inArm.Store(true)
+		WhenRestaged(root, startHerdMissSlot{}, func() {
+			c.invalidateAll()
+			if inArm.Load() {
+				firedWhileArming.Store(true)
+				return
+			}
 			c.arm(root)
+		})
+		inArm.Store(false)
+		if !firedWhileArming.Load() {
+			return
 		}
-	})
-	inArm.Store(false)
+	}
 }
 
 func (c *startHerdMissCache) currentInv(kind models.Kind) (uint64, uint64) {
@@ -193,20 +244,40 @@ func (c *startHerdMissCache) isStaleLocked(snap startHerdSnapshot, kind models.K
 	return false
 }
 
-func (c *startHerdMissCache) pruneIfMovedLocked(src uint8, gen uint64) {
+func (c *startHerdMissCache) pruneIfMovedLocked(snap startHerdSnapshot) {
 	if c.setGen == 0 {
-		c.setGenSrc = src
-		c.setGen = gen
+		c.setGenSrc = snap.setGenSrc
+		c.setGen = snap.setGen
+		c.curPhase = snap.phase
+		c.curPause = snap.curPause
 		return
 	}
-	if c.setGenSrc == src && gen < c.setGen {
+	if c.setGenSrc == snap.setGenSrc && snap.setGen < c.setGen {
 		return
 	}
-	if c.setGenSrc != src || c.setGen != gen {
-		c.setGenSrc = src
-		c.setGen = gen
+	if c.setGenSrc != snap.setGenSrc || c.setGen != snap.setGen {
+		c.setGenSrc = snap.setGenSrc
+		c.setGen = snap.setGen
+		c.curPhase = snap.phase
+		c.curPause = snap.curPause
 		c.misses = nil
 		c.foundSeq = nil
+		return
+	}
+	// Drop stale entries from an earlier phase or pause within the same set.
+	if c.curPhase != snap.phase || c.curPause != snap.curPause {
+		c.curPhase = snap.phase
+		c.curPause = snap.curPause
+		for k := range c.misses {
+			if k.snap.phase != snap.phase || k.snap.curPause != snap.curPause {
+				delete(c.misses, k)
+			}
+		}
+		for k := range c.foundSeq {
+			if k.phase != snap.phase || k.curPause != snap.curPause {
+				delete(c.foundSeq, k)
+			}
+		}
 	}
 }
 
@@ -214,7 +285,7 @@ func (c *startHerdMissCache) recordMissLocked(key startHerdCacheKey) {
 	if c.isStaleLocked(key.snap, key.kind) {
 		return
 	}
-	c.pruneIfMovedLocked(key.snap.setGenSrc, key.snap.setGen)
+	c.pruneIfMovedLocked(key.snap)
 	if c.misses == nil {
 		c.misses = make(map[startHerdCacheKey]struct{})
 	}
@@ -222,7 +293,18 @@ func (c *startHerdMissCache) recordMissLocked(key startHerdCacheKey) {
 		clear(c.misses)
 	}
 	c.misses[key] = struct{}{}
-	delete(c.foundSeq, key)
+	delete(c.foundSeq, startHerdHitKeyOf(key))
+}
+
+func startHerdHitKeyOf(ck startHerdCacheKey) startHerdHitKey {
+	return startHerdHitKey{
+		setGenSrc: ck.snap.setGenSrc,
+		setGen:    ck.snap.setGen,
+		phase:     ck.snap.phase,
+		curPause:  ck.snap.curPause,
+		kind:      ck.kind,
+		shape:     ck.shape,
+	}
 }
 
 func startHerdSnapshotOf(db, root MockMemDb, kind models.Kind, c *startHerdMissCache) (startHerdSnapshot, bool) {
@@ -243,43 +325,34 @@ func startHerdSnapshotOf(db, root MockMemDb, kind models.Kind, c *startHerdMissC
 		return startHerdSnapshot{}, false
 	}
 
+	// Both counters MUST be present and kept on db; a wrapper that omits
+	// either cannot observe late batches or give-backs, so never share on it.
 	stageGen, hasStage := StagingGenerationOf(db, kind)
-	if hasStage && !KeptGeneration(stageGen) {
+	if !hasStage || !KeptGeneration(stageGen) {
 		return startHerdSnapshot{}, false
 	}
 	outsideRev, hasOutRev := OutsidePoolRevision(db, kind)
-	if hasOutRev && !KeptGeneration(outsideRev) {
+	if !hasOutRev || !KeptGeneration(outsideRev) {
 		return startHerdSnapshot{}, false
 	}
 
+	// Sharing is restricted strictly to app start and between-test pauses:
+	// NEVER share inside an open test (eliminates in-test variable-binding /
+	// revision-only staleness by construction).
 	var phase startHerdPhase
-	var testName string
-	var winStartNano, winEndNano int64
-	if sv, exact := SequenceViewOf(db); exact {
-		if OutsideTestView(db) {
-			call := MarkCallRound(db)
-			if call.BeforeFirstTest() {
-				phase = startHerdPhaseAppStart
-			} else if call.Read() {
-				phase = startHerdPhaseGap
-			} else if !db.HasFirstTestFired() {
-				phase = startHerdPhaseAppStart
-			} else {
-				phase = startHerdPhaseGap
-			}
+	if _, exact := SequenceViewOf(db); exact {
+		if !OutsideTestView(db) {
+			return startHerdSnapshot{}, false
+		}
+		call := MarkCallRound(db)
+		if call.BeforeFirstTest() {
+			phase = startHerdPhaseAppStart
+		} else if call.Read() {
+			phase = startHerdPhaseGap
+		} else if !db.HasFirstTestFired() {
+			phase = startHerdPhaseAppStart
 		} else {
-			if sv.Test == "" {
-				// Transient TrackerAhead / opening-test handoff: never share.
-				return startHerdSnapshot{}, false
-			}
-			phase = startHerdPhaseInTest
-			testName = sv.Test
-			if !sv.Start.IsZero() {
-				winStartNano = sv.Start.UnixNano()
-			}
-			if !sv.End.IsZero() {
-				winEndNano = sv.End.UnixNano()
-			}
+			phase = startHerdPhaseGap
 		}
 	} else {
 		if t, ok := db.(TrackerAheadTeller); ok && t.TrackerAhead() {
@@ -291,22 +364,13 @@ func startHerdSnapshotOf(db, root MockMemDb, kind models.Kind, c *startHerdMissC
 				outside = ov
 			}
 		}
-		if outside {
-			if !db.HasFirstTestFired() {
-				phase = startHerdPhaseAppStart
-			} else {
-				phase = startHerdPhaseGap
-			}
+		if !outside {
+			return startHerdSnapshot{}, false
+		}
+		if !db.HasFirstTestFired() {
+			phase = startHerdPhaseAppStart
 		} else {
-			ws, we := db.CurrentTestWindow()
-			if ws.IsZero() && we.IsZero() {
-				// Non-exact view with no test name and no window bounds
-				// (e.g. per-worker scopedMockDb): never share across scopes.
-				return startHerdSnapshot{}, false
-			}
-			phase = startHerdPhaseInTest
-			winStartNano = ws.UnixNano()
-			winEndNano = we.UnixNano()
+			phase = startHerdPhaseGap
 		}
 	}
 
@@ -336,30 +400,28 @@ func startHerdSnapshotOf(db, root MockMemDb, kind models.Kind, c *startHerdMissC
 	invSeq, kindInv := c.currentInv(kind)
 
 	return startHerdSnapshot{
-		setGenSrc:    setGen.src,
-		setGen:       setGen.gen,
-		phase:        phase,
-		curPause:     curPause,
-		testName:     testName,
-		winStartNano: winStartNano,
-		winEndNano:   winEndNano,
-		hasStage:     hasStage,
-		stageGen:     stageGen,
-		hasOutRev:    hasOutRev,
-		outsideRev:   outsideRev,
-		rewinds:      rewinds,
-		suppressed:   suppressed,
-		invSeq:       invSeq,
-		kindInv:      kindInv,
+		setGenSrc:  setGen.src,
+		setGen:     setGen.gen,
+		phase:      phase,
+		curPause:   curPause,
+		stageGen:   stageGen,
+		outsideRev: outsideRev,
+		rewinds:    rewinds,
+		suppressed: suppressed,
+		invSeq:     invSeq,
+		kindInv:    kindInv,
 	}, true
 }
 
-func normalizeStartHerdShape(shape string) string {
-	if len(shape) <= maxStartHerdRawShapeBytes {
-		return shape
+func runStartHerdDirect(
+	ctx context.Context,
+	probe func(ctx context.Context) (StartHerdProbeResult, error),
+) (sharedMiss bool, err error) {
+	res, perr := probe(ctx)
+	if perr != nil {
+		return false, perr
 	}
-	sum := sha256.Sum256([]byte(shape))
-	return "sha256:" + hex.EncodeToString(sum[:])
+	return res != StartHerdFound, nil
 }
 
 // InvalidateStartHerdMiss empties all cached "nothing there" entries for db
@@ -373,7 +435,7 @@ func InvalidateStartHerdMiss(db MockMemDb) {
 }
 
 // InvalidateStartHerdMissKind empties cached "nothing there" entries for kind
-// on db and invalidates in-flight miss probes for db.
+// on db and invalidates in-flight miss probes for kind on db.
 func InvalidateStartHerdMissKind(db MockMemDb, kind models.Kind) {
 	c, _ := startHerdCacheFor(db)
 	if c != nil {
@@ -382,42 +444,49 @@ func InvalidateStartHerdMissKind(db MockMemDb, kind models.Kind) {
 }
 
 // RunStartHerdMiss coalesces concurrent cold-miss probes across callers that
-// share the same (set + phase + key) so a herd of identical unrecorded calls
-// scans the store ONCE instead of N times.
+// share the same (set + start/pause phase + key) so a herd of identical
+// unrecorded calls scans the store ONCE instead of N times.
 //
 // Contract:
-//   - Shares ONLY the finding "nothing there" (found == false && err == nil).
-//     It NEVER stores or shares a recording or its answer.
-//   - key.CallShape MUST include everything the parser's full matching path
-//     compares (command/method/route/table/collection, login/user, database,
-//     tenant, relevant headers, and request shape/values) so one caller's miss
-//     can never hide another caller's recording.
-//   - When probe finds a recording (found == true), no miss is cached and
-//     every waiting follower runs its own probe against the store (never
-//     sharing the leader's recording). After a single hit, one follow-up probe
-//     coalesces so a 1-recording + 199-miss herd still scans at most twice;
-//     after consecutive hits, waiters run directly in parallel.
-//   - When the leader's ctx cancels (or probe returns an error), no miss is
-//     cached and leadership is handed over to the next live waiter.
-//   - Cached misses are scoped to (set, phase, pause/test, staging generation,
-//     outside pool revision, window rewinds, invalidation sequence) and are
-//     emptied whenever the set restages (WhenRestaged / next set), the phase
-//     changes, a recording is loaded or given back, or InvalidateStartHerdMiss
-//     is called. Map size is bounded to 8192 entries per store.
+//   - Shares ONLY the pure finding "nothing there" (StartHerdNothingThere with
+//     err == nil) at app start and in pauses between tests. It NEVER shares
+//     inside an open test, and NEVER stores or shares a recording or answer.
+//   - Probes MUST return one of three explicit StartHerdProbeResult values:
+//   - StartHerdFound: probe found and handled a recording; returns (false, nil).
+//   - StartHerdNothingThere: pure miss with no external state mutation, no
+//     skipped live claims, and no mutable parser-local dependency; cached
+//     and shared ONLY if the store snapshot did not move while probing.
+//   - StartHerdNothingThereDoNotShare: miss that ticked off an earlier pause
+//     recording, depended on mutable parser state (bound variables, learn
+//     tracker, open cursor), or skipped an in-flight claim; NEVER cached or
+//     shared, and waiters run their own probes directly.
+//   - A leader ALWAYS runs probe AT MOST ONCE and ALWAYS returns its own
+//     finished miss even when the store snapshot moved during the probe (a
+//     moved snapshot only stops caching/sharing).
+//   - When a leader returns StartHerdFound and the hit moved the snapshot,
+//     parked waiters are released to run in parallel immediately. For
+//     non-moving hits, one follow-up probe coalesces so a 1-recording + N-miss
+//     herd scans at most twice, and consecutive hits switch to parallel.
+//   - Waiters wait at most 300 ms for an in-flight leader (and at most two
+//     waiter rounds), then run their own probe directly.
+//   - key.CallShape is always stored as a SHA-256 digest (32 bytes) so raw
+//     credentials/headers never remain in cache memory. Cached misses are
+//     dropped on restage (WhenRestaged), phase/pause transition, store counter
+//     movement, OutsidePauseClaimSet.Release, or InvalidateStartHerdMiss*.
+//     Wrappers lacking StagingGenerationOf or OutsidePoolRevision never share.
 //
-// What the caller (leader or waiter) gets back:
-//   - (sharedMiss == true, err == nil): confirmed "nothing there" for this
-//     key in the current set/phase/revision; take the normal no-match path
-//     without repeating the scan.
-//   - (sharedMiss == false, err == nil): this caller's own probe found a
-//     recording (handled/captured inside probe).
+// Return values:
+//   - (sharedMiss == true, err == nil): confirmed "nothing there" (either this
+//     caller's own finished miss or a shared cached miss for the same snapshot).
+//   - (sharedMiss == false, err == nil): this caller's own probe returned
+//     StartHerdFound.
 //   - (sharedMiss == false, err != nil): this caller's ctx was cancelled while
 //     waiting, or probe returned an error.
 func RunStartHerdMiss(
 	ctx context.Context,
 	db MockMemDb,
 	key StartHerdMissKey,
-	probe func(ctx context.Context) (found bool, err error),
+	probe func(ctx context.Context) (StartHerdProbeResult, error),
 ) (sharedMiss bool, err error) {
 	if probe == nil {
 		return false, nil
@@ -426,55 +495,39 @@ func RunStartHerdMiss(
 		return false, ctx.Err()
 	}
 	if key.CallShape == "" {
-		found, perr := probe(ctx)
-		if perr != nil {
-			return false, perr
-		}
-		return !found, nil
+		return runStartHerdDirect(ctx, probe)
 	}
 	c, root := startHerdCacheFor(db)
 	if c == nil {
-		found, perr := probe(ctx)
-		if perr != nil {
-			return false, perr
-		}
-		return !found, nil
+		return runStartHerdDirect(ctx, probe)
 	}
 
-	shapeKey := normalizeStartHerdShape(key.CallShape)
-	snapshotRetries := 0
+	shapeHash := sha256.Sum256([]byte(key.CallShape))
+	waitRounds := 0
 	for {
 		if ctx != nil && ctx.Err() != nil {
 			return false, ctx.Err()
 		}
 		snap, ok := startHerdSnapshotOf(db, root, key.Kind, c)
 		if !ok {
-			found, perr := probe(ctx)
-			if perr != nil {
-				return false, perr
-			}
-			return !found, nil
+			return runStartHerdDirect(ctx, probe)
 		}
 		ck := startHerdCacheKey{
 			snap:  snap,
 			kind:  key.Kind,
-			shape: shapeKey,
+			shape: shapeHash,
 		}
 
 		c.mu.Lock()
 		if c.isStaleLocked(snap, key.Kind) {
 			c.mu.Unlock()
-			snapshotRetries++
-			if snapshotRetries > maxStartHerdSnapshotRetries {
-				found, perr := probe(ctx)
-				if perr != nil {
-					return false, perr
-				}
-				return !found, nil
+			waitRounds++
+			if waitRounds > maxStartHerdWaiterRounds {
+				return runStartHerdDirect(ctx, probe)
 			}
 			continue
 		}
-		c.pruneIfMovedLocked(snap.setGenSrc, snap.setGen)
+		c.pruneIfMovedLocked(snap)
 		if _, hit := c.misses[ck]; hit {
 			c.mu.Unlock()
 			return true, nil
@@ -482,42 +535,66 @@ func RunStartHerdMiss(
 		if existing := c.inFlight[ck]; existing != nil {
 			done := existing.done
 			c.mu.Unlock()
+
+			waitCap := startHerdWaitCap
+			if waitCap <= 0 {
+				waitCap = defaultStartHerdWaitCap
+			}
+			timer := time.NewTimer(waitCap)
+			timedOut := false
 			if ctx != nil {
 				select {
 				case <-done:
+				case <-timer.C:
+					timedOut = true
 				case <-ctx.Done():
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
 					return false, ctx.Err()
 				}
 			} else {
-				<-done
+				select {
+				case <-done:
+				case <-timer.C:
+					timedOut = true
+				}
 			}
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			if timedOut {
+				return runStartHerdDirect(ctx, probe)
+			}
+
 			switch existing.outcome {
 			case startHerdMiss:
 				if after, okAfter := startHerdSnapshotOf(db, root, key.Kind, c); okAfter && after == snap {
 					return true, nil
 				}
-				snapshotRetries++
-				if snapshotRetries > maxStartHerdSnapshotRetries {
-					found, perr := probe(ctx)
-					if perr != nil {
-						return false, perr
-					}
-					return !found, nil
+				waitRounds++
+				if waitRounds > maxStartHerdWaiterRounds {
+					return runStartHerdDirect(ctx, probe)
 				}
 				continue
-			case startHerdFoundParallel:
-				// Multiple/repeatable recordings exist: run this caller's own
-				// probe directly in parallel (never share a recording).
-				found, perr := probe(ctx)
-				if perr != nil {
-					return false, perr
-				}
-				return !found, nil
+			case startHerdFoundParallel, startHerdDoNotShare:
+				// Hit moved snapshot / consecutive hits / unshareable miss:
+				// run this caller's own probe directly in parallel at once.
+				return runStartHerdDirect(ctx, probe)
 			default:
-				// startHerdFoundOnce (check whether remaining callers hit a
-				// miss after the single recording was taken) or
-				// startHerdHandover (leader cancelled/errored/snapshot moved):
-				// loop to re-check cache or elect a new leader.
+				// startHerdFoundOnce or startHerdHandover: bounded re-check
+				// so a single recording + N misses still coalesces at most
+				// twice while never looping unboundedly.
+				waitRounds++
+				if waitRounds > maxStartHerdWaiterRounds {
+					return runStartHerdDirect(ctx, probe)
+				}
 				continue
 			}
 		}
@@ -530,7 +607,7 @@ func RunStartHerdMiss(
 		c.mu.Unlock()
 
 		outcome := startHerdHandover
-		var found bool
+		var res StartHerdProbeResult
 		var perr error
 		func() {
 			defer func() {
@@ -547,14 +624,15 @@ func RunStartHerdMiss(
 					}
 				case startHerdFoundOnce:
 					if !c.isStaleLocked(ck.snap, ck.kind) {
+						hk := startHerdHitKeyOf(ck)
 						if c.foundSeq == nil {
-							c.foundSeq = make(map[startHerdCacheKey]int)
+							c.foundSeq = make(map[startHerdHitKey]int)
 						}
 						if len(c.foundSeq) >= maxStartHerdMissEntries {
 							clear(c.foundSeq)
 						}
-						n := c.foundSeq[ck] + 1
-						c.foundSeq[ck] = n
+						n := c.foundSeq[hk] + 1
+						c.foundSeq[hk] = n
 						flight.consecFound = n
 						if n >= 2 {
 							outcome = startHerdFoundParallel
@@ -565,51 +643,62 @@ func RunStartHerdMiss(
 				c.mu.Unlock()
 				close(flight.done)
 			}()
-			found, perr = probe(ctx)
+
+			res, perr = probe(ctx)
 			if perr != nil {
 				outcome = startHerdHandover
 				return
 			}
-			if found {
+			switch res {
+			case StartHerdFound:
 				// Return the caller's own found recording even if ctx expired
-				// concurrently so an already-claimed mock is never discarded.
-				outcome = startHerdFoundOnce
-				return
-			}
-			if ctx != nil && ctx.Err() != nil {
-				perr = ctx.Err()
-				outcome = startHerdHandover
-				return
-			}
-			if after, okAfter := startHerdSnapshotOf(db, root, key.Kind, c); okAfter && after == snap {
-				outcome = startHerdMiss
-				c.mu.Lock()
-				hook := c.beforeCommit
-				c.mu.Unlock()
-				if hook != nil {
-					hook(key)
+				// concurrently. If this hit moved the snapshot (e.g. a
+				// start-up delete door bumped StagingGenerationByKind), release
+				// parked waiters in parallel at once so N recordings never
+				// serialize 1-by-1.
+				if after, okAfter := startHerdSnapshotOf(db, root, key.Kind, c); !okAfter || after != snap {
+					outcome = startHerdFoundParallel
+				} else {
+					outcome = startHerdFoundOnce
 				}
-			} else {
-				outcome = startHerdHandover
+			case StartHerdNothingThere:
+				if ctx != nil && ctx.Err() != nil {
+					perr = ctx.Err()
+					outcome = startHerdHandover
+					return
+				}
+				if after, okAfter := startHerdSnapshotOf(db, root, key.Kind, c); okAfter && after == snap {
+					outcome = startHerdMiss
+					c.mu.Lock()
+					hook := c.beforeCommit
+					c.mu.Unlock()
+					if hook != nil {
+						hook(key)
+					}
+				} else {
+					// Snapshot moved while probing: do NOT cache or share this
+					// miss with waiters, but the leader STILL returns its own
+					// finished miss immediately without probing a second time.
+					outcome = startHerdHandover
+				}
+			default:
+				// StartHerdNothingThereDoNotShare (or uninitialized zero
+				// value): never cache or share; waiters run their own probes
+				// directly, and leader returns its finished miss once.
+				if ctx != nil && ctx.Err() != nil {
+					perr = ctx.Err()
+					outcome = startHerdHandover
+					return
+				}
+				outcome = startHerdDoNotShare
 			}
 		}()
 
+		// Leader ALWAYS returns its own finished result and NEVER loops back
+		// to invoke probe(ctx) a second time.
 		if perr != nil {
 			return false, perr
 		}
-		if outcome == startHerdMiss {
-			return true, nil
-		}
-		if outcome == startHerdFoundOnce || outcome == startHerdFoundParallel {
-			return false, nil
-		}
-		snapshotRetries++
-		if snapshotRetries > maxStartHerdSnapshotRetries {
-			found, perr := probe(ctx)
-			if perr != nil {
-				return false, perr
-			}
-			return !found, nil
-		}
+		return res != StartHerdFound, nil
 	}
 }
