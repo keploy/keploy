@@ -726,6 +726,7 @@ func TestStrictHTTP_SlashDateQueryParamNotSplitAsPath(t *testing.T) {
 // recording matches every non-clock field and fails solely on a declared clock
 // rule, strictLastDoorServe does not bypass the refusal.
 func TestStrictHTTP_ClockRuleOnlyDiffNotBypassedByLastDoor(t *testing.T) {
+	t.Setenv("KEPLOY_PROVEN", "1")
 	t0 := time.Date(2026, 12, 25, 4, 0, 0, 0, time.UTC)
 	m := makeHTTPUnitMock("clock-strict", nethttp.MethodPost, "http://api.local/v1/tick",
 		map[string]string{"Host": "api.local", "Content-Type": "application/json"},

@@ -440,7 +440,7 @@ type strictKnown struct {
 // application's clock (MockSpec.Clocks), under the proven switch; none
 // without it, which compares as before it.
 func clocksOf(m *models.Mock) map[string]models.ClockOffset {
-	if m == nil || !provenswitch.ExactMatching() {
+	if m == nil || !provenswitch.On() {
 		return nil
 	}
 	return m.Spec.Clocks

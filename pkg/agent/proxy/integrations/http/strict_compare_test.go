@@ -1170,14 +1170,15 @@ func TestARefusedClockReadsFieldIsNamedByItsShape(t *testing.T) {
 	}
 }
 
-// With strict matching enabled by default on strict/keploy, learned clock
-// offsets are read in both KEPLOY_PROVEN="" and KEPLOY_PROVEN=1.
+// Learned clock offsets (Spec.Clocks) are only read when KEPLOY_PROVEN=1;
+// with the switch off, clocksOf returns nil so replay compares as before the
+// learning (v3.13.23 contract).
 func TestNoClockIsReadWithTheSwitchOff(t *testing.T) {
 	m := httpMock("m", "GET", "/v1")
 	m.Spec.Clocks = map[string]models.ClockOffset{"body.since": {Res: time.Second}}
 	t.Setenv("KEPLOY_PROVEN", "")
-	if clocksOf(m) == nil {
-		t.Fatal("no clock read in default strict mode")
+	if clocksOf(m) != nil {
+		t.Fatal("clock read with the switch off")
 	}
 	t.Setenv("KEPLOY_PROVEN", "1")
 	if clocksOf(m) == nil {
