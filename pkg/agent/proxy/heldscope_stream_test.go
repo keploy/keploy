@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -449,4 +450,147 @@ func TestIsMessageDelivery_CachedNoAndCustomHookPreserved(t *testing.T) {
 	var _ integrations.RecordedSetKeyRanger = (*heldScope)(nil)
 	var _ integrations.AllRecordedSetKeyRanger = (*heldScope)(nil)
 	var _ integrations.AppStartKeyRanger = (*heldScope)(nil)
+}
+
+func TestHeldScope_RangeAppStartByKeys_SingleColdProber_200Callers(t *testing.T) {
+	registerTestH2RequestKeys(t)
+	base := time.Date(2026, 12, 27, 14, 0, 0, 0, time.UTC)
+	windows := []models.TestWindow{
+		{TestCase: "t1", Start: base.Add(10 * time.Minute), End: base.Add(11 * time.Minute)},
+	}
+
+	t.Run("giant_6000_single_prober", func(t *testing.T) {
+		const (
+			n       = 6000
+			callers = 200
+		)
+		mocks, names := makeHeldScopeStreamMocks(n, base)
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SeedRecordedWindows(windows)
+
+		var srcVisits atomic.Int64
+		mm.SetAppStartDiskSource(func(kind models.Kind, keys []string, isResident func(string) bool, visit func(name string, load func() (*models.Mock, error)) bool) error {
+			for _, mk := range mocks {
+				srcVisits.Add(1)
+				cur := mk
+				if !visit(cur.Name, func() (*models.Mock, error) { return cur, nil }) {
+					return nil
+				}
+			}
+			return nil
+		}, true)
+		mm.SetMocksWithWindow(mocks, nil, models.BaseTime, base.Add(time.Hour))
+		mm.ServeExactPool(models.PoolKeyNone, names)
+
+		startGate := make(chan struct{})
+		var ready atomic.Int32
+		var matched atomic.Int64
+		var failed atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(callers)
+		for c := 0; c < callers; c++ {
+			go func() {
+				defer wg.Done()
+				ready.Add(1)
+				<-startGate
+				heldDB, release := integrations.HoldToRound(mm, integrations.MarkCallRound(mm))
+				defer release()
+				h := heldDB.(*heldScope)
+				used, err := h.RangeAppStartByKeys(h, models.HTTP2, []string{"exact:GET:/items"}, func(name string, _ func() (*models.Mock, error)) bool {
+					if name == mocks[0].Name {
+						matched.Add(1)
+						return false
+					}
+					return true
+				})
+				if err != nil || !used {
+					failed.Add(1)
+				}
+			}()
+		}
+		for ready.Load() < callers {
+			time.Sleep(time.Millisecond)
+		}
+		close(startGate)
+		wg.Wait()
+
+		if failed.Load() != 0 || matched.Load() != callers {
+			t.Fatalf("failed=%d matched=%d want 0/%d", failed.Load(), matched.Load(), callers)
+		}
+		// Exactly ONE cold prober may buffer maxAppStartDiskKeySliceLen+1
+		// entries (4097) before setting overflow; all other 199 callers must
+		// stream directly and stop on entry 0 (1 visit each).
+		wantMax := int64(maxAppStartDiskKeySliceLen+1) + int64(callers-1)
+		if got := srcVisits.Load(); got > wantMax {
+			t.Fatalf("cold herd started multiple probes: src_visits=%d want <= %d (single prober)", got, wantMax)
+		}
+	})
+
+	t.Run("error_releases_probe_and_small_key_caches", func(t *testing.T) {
+		mocks, names := makeHeldScopeStreamMocks(32, base)
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SeedRecordedWindows(windows)
+
+		var failFirst atomic.Bool
+		failFirst.Store(true)
+		var srcCalls atomic.Int64
+		mm.SetAppStartDiskSource(func(kind models.Kind, keys []string, isResident func(string) bool, visit func(name string, load func() (*models.Mock, error)) bool) error {
+			srcCalls.Add(1)
+			if failFirst.Swap(false) {
+				return context.Canceled
+			}
+			for _, mk := range mocks {
+				cur := mk
+				if !visit(cur.Name, func() (*models.Mock, error) { return cur, nil }) {
+					return nil
+				}
+			}
+			return nil
+		}, true)
+		mm.SetMocksWithWindow(mocks, nil, models.BaseTime, base.Add(time.Hour))
+		mm.ServeExactPool(models.PoolKeyNone, names)
+
+		heldDB, release := integrations.HoldToRound(mm, integrations.MarkCallRound(mm))
+		defer release()
+		h := heldDB.(*heldScope)
+
+		// First call fails mid-probe; defer must release the probing claim.
+		if _, err := h.RangeAppStartByKeys(h, models.HTTP2, []string{"exact:GET:/items"}, func(string, func() (*models.Mock, error)) bool {
+			return true
+		}); err == nil {
+			t.Fatalf("expected first probe to return error")
+		}
+
+		// Second call must re-claim the probe and populate the cache.
+		var count int
+		used, err := h.RangeAppStartByKeys(h, models.HTTP2, []string{"exact:GET:/items"}, func(string, func() (*models.Mock, error)) bool {
+			count++
+			return true
+		})
+		if err != nil || !used || count != len(mocks) {
+			t.Fatalf("second probe failed: used=%v err=%v count=%d want %d", used, err, count, len(mocks))
+		}
+
+		// Third call must hit appStartDiskKeyCache without invoking diskSrc.
+		hitsBefore := appStartDiskKeyCacheHits.Load()
+		srcBefore := srcCalls.Load()
+		count = 0
+		used, err = h.RangeAppStartByKeys(h, models.HTTP2, []string{"exact:GET:/items"}, func(string, func() (*models.Mock, error)) bool {
+			count++
+			return true
+		})
+		if err != nil || !used || count != len(mocks) {
+			t.Fatalf("cached call failed: used=%v err=%v count=%d", used, err, count)
+		}
+		if appStartDiskKeyCacheHits.Load() <= hitsBefore || srcCalls.Load() != srcBefore {
+			t.Fatalf("expected cache hit without diskSrc call: hits %d->%d srcCalls %d->%d",
+				hitsBefore, appStartDiskKeyCacheHits.Load(), srcBefore, srcCalls.Load())
+		}
+	})
 }
