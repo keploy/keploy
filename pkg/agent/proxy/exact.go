@@ -5309,6 +5309,17 @@ func (v *exactView) isCand(i int) bool {
 	return i < len(v.cand) && v.cand[i]
 }
 
+// isConcurrentCandName reports whether name is held in this open test view
+// solely as a shared Concurrent candidate (v.cand[pos] == true), not directly
+// owned by v.test.
+func (v *exactView) isConcurrentCandName(name string) bool {
+	if v == nil || v.test == "" || name == "" {
+		return false
+	}
+	pos, ok := v.index[name]
+	return ok && v.isCand(pos)
+}
+
 // takenValid reports whether the install-time v.taken snapshot is still valid
 // for the current staging epoch (false once stagingEpoch advances).
 func (v *exactView) takenValid() bool {

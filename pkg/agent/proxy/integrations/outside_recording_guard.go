@@ -1,6 +1,8 @@
 package integrations
 
 import (
+	"time"
+
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/models"
 )
@@ -42,6 +44,122 @@ type RecordingUsedChecker interface {
 // keeps the legacy matching completely and bypasses this guard entrance.
 type StrictMockWindowOptOutChecker interface {
 	StrictMockWindowOptedOut() bool
+}
+
+// OpenTestConcurrentCandidateChecker is an optional MockMemDb capability
+// reporting whether mk is present in the currently open test's view solely as a
+// shared Concurrent candidate (ExactServing.Concurrent, not directly owned by
+// the open test). Implemented by MockManager, heldScope, and scopedMockDb.
+type OpenTestConcurrentCandidateChecker interface {
+	IsOpenTestConcurrentCandidate(mk *models.Mock) bool
+}
+
+// OpenTestWindowIndexChecker is an optional MockMemDb capability reporting the
+// open test's recorded window index (equal to its present pause index) and
+// recorded window end time pinned to the call's read view.
+type OpenTestWindowIndexChecker interface {
+	OpenTestPauseContext() (pauseIdx int, winEnd time.Time, ok bool)
+}
+
+// IsOpenTestConcurrentCandidate reports whether mk is present in db's open test
+// view solely as a shared Concurrent candidate (not directly owned by the open
+// test). Unwraps BaseMockDb wrappers when needed.
+func IsOpenTestConcurrentCandidate(db MockMemDb, mk *models.Mock) bool {
+	if db == nil || mk == nil {
+		return false
+	}
+	for cur := db; cur != nil; {
+		if c, ok := cur.(OpenTestConcurrentCandidateChecker); ok {
+			return c.IsOpenTestConcurrentCandidate(mk)
+		}
+		b, ok := cur.(interface{ BaseMockDb() MockMemDb })
+		if !ok {
+			break
+		}
+		next := b.BaseMockDb()
+		if next == cur {
+			break
+		}
+		cur = next
+	}
+	return mk.TestModeInfo.Concurrent && inOpenTestForOutsideGuard(db)
+}
+
+func openTestPauseContextOf(db MockMemDb) (pauseIdx int, winEnd time.Time, sched *models.WindowSchedule, ok bool) {
+	if db == nil {
+		return -1, time.Time{}, nil, false
+	}
+	_, sched, hasSched := CurrentPauseIndex(db)
+	if !hasSched || sched == nil || sched.Len() == 0 {
+		return -1, time.Time{}, nil, false
+	}
+	for cur := db; cur != nil; {
+		if c, has := cur.(OpenTestWindowIndexChecker); has {
+			if idx, end, okCtx := c.OpenTestPauseContext(); okCtx {
+				return idx, end, sched, true
+			}
+			break
+		}
+		b, hasBase := cur.(interface{ BaseMockDb() MockMemDb })
+		if !hasBase {
+			break
+		}
+		next := b.BaseMockDb()
+		if next == cur {
+			break
+		}
+		cur = next
+	}
+	curPause, _, okCur := CurrentPauseIndex(db)
+	if !okCur {
+		return -1, time.Time{}, nil, false
+	}
+	var end time.Time
+	if curPause >= 0 && curPause < sched.Len() {
+		end = sched.Window(curPause).End
+	}
+	return curPause, end, sched, true
+}
+
+// IsLaterPauseConcurrentCandidate reports whether mk is present in db's open
+// test view solely as a shared Concurrent candidate (not directly owned by the
+// open test) AND its recorded place lies in a pause strictly later than the
+// open test's recorded window.
+func IsLaterPauseConcurrentCandidate(db MockMemDb, mk *models.Mock) bool {
+	if db == nil || mk == nil {
+		return false
+	}
+	if !inOpenTestForOutsideGuard(db) || !IsOpenTestConcurrentCandidate(db, mk) {
+		return false
+	}
+	curPause, winEnd, sched, ok := openTestPauseContextOf(db)
+	if !ok {
+		return false
+	}
+	recPause, placed := RecordingPauseIndex(sched, mk)
+	if !placed || recPause <= curPause {
+		return false
+	}
+	if !winEnd.IsZero() && !models.PlaceOf(mk).After(winEnd) {
+		return false
+	}
+	return true
+}
+
+// RefuseLaterPauseConcurrentChangedWrite reports whether a CHANGED WRITE
+// arriving inside an open test must skip candidate mk because mk is only staged
+// in the open test via ExactServing.Concurrent (not directly owned), belongs to
+// a pause strictly later than the present one, and carries data rather than
+// only a server receipt. Callers skip mk and continue searching other
+// candidates; this never refuses the live call on its own.
+func RefuseLaterPauseConcurrentChangedWrite(db MockMemDb, mk *models.Mock) bool {
+	if mk == nil || db == nil || outsideGuardBypassed(db) {
+		return false
+	}
+	if !IsLaterPauseConcurrentCandidate(db, mk) {
+		return false
+	}
+	return !isReceiptOnlyWriteMock(mk)
 }
 
 func outsideGuardBypassed(db MockMemDb) bool {
@@ -271,13 +389,16 @@ func AllowOutsideRecordingChangedValueWithKind(
 	isWrite bool,
 	writePolicy ...OutsideRecordingWritePolicy,
 ) bool {
-	if markedNoise {
-		return true
-	}
 	if mk == nil || db == nil {
 		return true
 	}
 	if outsideGuardBypassed(db) {
+		return true
+	}
+	if isWrite && RefuseLaterPauseConcurrentChangedWrite(db, mk) {
+		return false
+	}
+	if markedNoise {
 		return true
 	}
 	inTest := inOpenTestForOutsideGuard(db)

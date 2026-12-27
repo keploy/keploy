@@ -91,7 +91,8 @@ func strictNoiseDetectFits(ctx context.Context, input *req, live destination, po
 		opts.RecordedAt = recordedTimestampOf(m)
 		opts.ClockZonePin = baseOpts.ClockZonePin.Clone()
 		allowMeasured := allowHTTPOutsideRecordingChangedValue(mockDb, input, m)
-		allowAppMintedID := !hasOutsideGuardPhaseInfo(mockDb) ||
+		laterPauseConcurrentWrite := !isReadOnlyOrLookupHTTPInput(input) && !isReadOnlyHTTPMock(m) && integrations.RefuseLaterPauseConcurrentChangedWrite(mockDb, m)
+		allowAppMintedID := !laterPauseConcurrentWrite && (!hasOutsideGuardPhaseInfo(mockDb) ||
 			integrations.AllowOutsideRecordingChangedValueWithKind(
 				mockDb,
 				m,
@@ -100,7 +101,7 @@ func strictNoiseDetectFits(ctx context.Context, input *req, live destination, po
 				false,
 				isHTTPDataFreeWrite(input, m),
 				integrations.OutsideRecordingWriteRefuse,
-			)
+			))
 		detected, ok := strictNoiseDetectMatchesMock(ctx, input, live, m, n, opts, allowMeasured, allowAppMintedID)
 		if !ok {
 			continue
@@ -605,7 +606,8 @@ func (h *HTTP) strictServeNoiseDetectFits(ctx context.Context, input *req, live 
 		opts.RecordedAt = recordedTimestampOf(m)
 		opts.ClockZonePin = baseOpts.ClockZonePin.Clone()
 		allowMeasured := allowHTTPOutsideRecordingChangedValue(mockDb, input, m)
-		allowAppMintedID := !hasOutsideGuardPhaseInfo(mockDb) ||
+		laterPauseConcurrentWrite := !isReadOnlyOrLookupHTTPInput(input) && !isReadOnlyHTTPMock(m) && integrations.RefuseLaterPauseConcurrentChangedWrite(mockDb, m)
+		allowAppMintedID := !laterPauseConcurrentWrite && (!hasOutsideGuardPhaseInfo(mockDb) ||
 			integrations.AllowOutsideRecordingChangedValueWithKind(
 				mockDb,
 				m,
@@ -614,7 +616,7 @@ func (h *HTTP) strictServeNoiseDetectFits(ctx context.Context, input *req, live 
 				false,
 				isHTTPDataFreeWrite(input, m),
 				integrations.OutsideRecordingWriteRefuse,
-			)
+			))
 		_, ok := strictNoiseDetectMatchesMock(ctx, input, live, m, n, opts, allowMeasured, allowAppMintedID)
 		return ok
 	}

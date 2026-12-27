@@ -16,6 +16,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/models/mysql"
 )
 
 // OutsideWriteDiff describes one difference observed between a live call and a
@@ -3153,6 +3154,216 @@ func mocksAnswerEqualApartFromTimes(a, b *models.Mock) bool {
 		kind = ""
 	}
 	return mocksAnswerEqualApartFromTimesForKind(kind, a, b)
+}
+
+// isReceiptOnlyWriteMock reports whether mk's recorded write response carries
+// ONLY a server acknowledgement/receipt (no application data such as an ID,
+// counter, sequential path, or payload). Fails closed (returns false) on
+// spilled responses, faults, non-2xx statuses, unknown binary payloads, or any
+// non-receipt field.
+func isReceiptOnlyWriteMock(mk *models.Mock) bool {
+	if mk == nil || mk.HasSpilledResponse() || mk.Spec.Fault != nil {
+		return false
+	}
+	at := models.PlaceOf(mk)
+	kind := OutsideAnswerKindForMock(mk)
+	if mk.Spec.HTTPResp != nil {
+		resp := mk.Spec.HTTPResp
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return false
+		}
+		return isReceiptOnlyTextBody(kind, []byte(resp.Body), at)
+	}
+	if mk.Spec.HTTP2Resp != nil {
+		resp := mk.Spec.HTTP2Resp
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return false
+		}
+		return isReceiptOnlyTextBody(kind, []byte(resp.Body), at)
+	}
+	if mk.Spec.GRPCResp != nil {
+		resp := mk.Spec.GRPCResp
+		if st := strings.TrimSpace(resp.Headers.PseudoHeaders["grpc-status"]); st != "" && st != "0" {
+			return false
+		}
+		if st := strings.TrimSpace(resp.Headers.OrdinaryHeaders["grpc-status"]); st != "" && st != "0" {
+			return false
+		}
+		return isReceiptOnlyTextBody(kind, []byte(resp.Body.DecodedData), at)
+	}
+	if len(mk.Spec.MySQLResponses) == 1 {
+		switch pkt := mk.Spec.MySQLResponses[0].Message.(type) {
+		case *mysql.OKPacket:
+			return pkt != nil && pkt.LastInsertID == 0
+		case mysql.OKPacket:
+			return pkt.LastInsertID == 0
+		}
+		return false
+	}
+	if mk.Spec.PostgresV3 != nil && mk.Spec.PostgresV3.Query != nil && mk.Spec.PostgresV3.Query.Response != nil {
+		resp := mk.Spec.PostgresV3.Query.Response
+		return resp.CommandComplete != "" && resp.Error == nil && resp.CopyOut == nil &&
+			len(resp.RowDescription) == 0 && len(resp.Rows) == 0
+	}
+	if len(mk.Spec.MongoResponses) == 1 {
+		if opMsg, ok := mongoOpMessageValue(mk.Spec.MongoResponses[0].Message); ok && len(opMsg.Sections) == 1 {
+			return isMongoReceiptOnlySection(opMsg.Sections[0], at)
+		}
+		return false
+	}
+	if len(mk.Spec.GenericResponses) == 1 && len(mk.Spec.GenericResponses[0].Message) == 1 {
+		msg := mk.Spec.GenericResponses[0].Message[0]
+		if msg.Type == models.String {
+			switch kind {
+			case OutsideAnswerKindRedis:
+				return msg.Data == "+OK\r\n"
+			case OutsideAnswerKindMemcached:
+				return msg.Data == "STORED\r\n" || msg.Data == "DELETED\r\n" || msg.Data == "TOUCHED\r\n"
+			}
+		}
+	}
+	return false
+}
+
+func isMongoReceiptOnlySection(sec string, at time.Time) bool {
+	i := strings.Index(sec, "{")
+	j := strings.LastIndex(sec, "}")
+	if i < 0 || j <= i {
+		return false
+	}
+	inner := sec[i : j+1]
+	// Unwrap "{ SectionSingle msg: { ... } }" wrapper if present.
+	if strings.Contains(inner, "SectionSingle msg:") {
+		if k := strings.Index(inner, "SectionSingle msg:"); k >= 0 {
+			sub := strings.TrimSpace(inner[k+len("SectionSingle msg:"):])
+			sub = strings.TrimSuffix(strings.TrimSpace(sub), "}")
+			inner = strings.TrimSpace(sub)
+		}
+	}
+	if len(inner) == 0 || len(inner) > maxAnswerCompareBytes || inner[0] != '{' {
+		return false
+	}
+	jv, ok := decodeJSONNumberValue([]byte(inner))
+	if !ok {
+		return false
+	}
+	obj, ok := jv.(map[string]any)
+	if !ok || len(obj) == 0 {
+		return false
+	}
+	if hasPayloadReceiptFields(OutsideAnswerKindMongo) {
+		if stripped, okMap := stripServerReceiptFields(OutsideAnswerKindMongo, obj).(map[string]any); okMap {
+			obj = stripped
+		}
+	}
+	hasAck := false
+	for k, val := range obj {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		switch lk {
+		case "ok", "acknowledged":
+			hasAck = true
+		case "n", "nmodified", "updatedexisting":
+			// Plain row-count / modified flag receipt fields.
+		default:
+			if !jsonValueCarriesOnlyReceipt(val, at, 1) {
+				return false
+			}
+		}
+	}
+	return hasAck
+}
+
+func isReceiptOnlyTextBody(kind OutsideAnswerKind, body []byte, at time.Time) bool {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return true
+	}
+	if len(trimmed) > maxAnswerCompareBytes || !utf8.Valid(trimmed) || hasBinaryControlByte(trimmed) {
+		return false
+	}
+	s := string(trimmed)
+	lower := strings.ToLower(s)
+	switch lower {
+	case "ok", "accepted", "created", "true", "{}", "null":
+		return true
+	}
+	if strings.HasPrefix(lower, "ok ") {
+		rest := strings.TrimSpace(s[3:])
+		if rest != "" && isReceiptTimestampString(rest, at) {
+			return true
+		}
+	}
+	if trimmed[0] == '{' {
+		if jv, ok := decodeJSONNumberValue(trimmed); ok {
+			if hasPayloadReceiptFields(kind) {
+				jv = stripServerReceiptFields(kind, jv)
+			}
+			return jsonValueCarriesOnlyReceipt(jv, at, 0)
+		}
+	}
+	if kind == OutsideAnswerKindSQS && trimmed[0] == '<' {
+		stripped := stripXMLReceiptElements(kind, s)
+		if strings.Contains(stripped, "<SendMessageResponse") || strings.Contains(stripped, "<DeleteMessageResponse") {
+			return !strings.Contains(stripped, "<Error")
+		}
+	}
+	return false
+}
+
+func jsonValueCarriesOnlyReceipt(v any, at time.Time, depth int) bool {
+	if depth > 8 {
+		return false
+	}
+	switch tv := v.(type) {
+	case map[string]any:
+		for k, val := range tv {
+			lk := strings.ToLower(strings.TrimSpace(k))
+			if isOutsideUserDataContainerKey(lk) {
+				return false
+			}
+			switch sv := val.(type) {
+			case string:
+				lsv := strings.ToLower(strings.TrimSpace(sv))
+				if lsv == "" || lsv == "ok" || lsv == "accepted" || lsv == "created" || lsv == "success" {
+					if lk == "status" || lk == "ok" || lk == "result" || lk == "state" || lk == "message" {
+						continue
+					}
+				}
+				if isReceiptTimestampString(sv, at) {
+					continue
+				}
+				return false
+			case bool:
+				if lk == "ok" || lk == "success" || lk == "accepted" {
+					continue
+				}
+				return false
+			case map[string]any:
+				if !jsonValueCarriesOnlyReceipt(sv, at, depth+1) {
+					return false
+				}
+			default:
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func isReceiptTimestampString(s string, at time.Time) bool {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return false
+	}
+	if isExplicitFormattedTimestamp(s) {
+		return true
+	}
+	if !at.IsZero() && isClockTimestampDiff("", s, at, at.UTC().Format(time.RFC3339Nano), at) {
+		return true
+	}
+	return false
 }
 
 func mocksAnswerEqualApartFromTimesForKind(kind OutsideAnswerKind, a, b *models.Mock) bool {
