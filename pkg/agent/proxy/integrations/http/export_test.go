@@ -12,3 +12,13 @@ func SetCompareBypassFastPathsForTest(bypass bool) {
 func StrictVisitCountForTest() int64 {
 	return strictVisits.Load()
 }
+
+// SetBeforeOwnedExactClaimForTest installs an optional synchronization hook
+// fired after fit checks pass and right before claimOwnedInFlight.
+func SetBeforeOwnedExactClaimForTest(fn func(pos int)) {
+	if fn == nil {
+		testBeforeOwnedExactClaim.Store(nil)
+		return
+	}
+	testBeforeOwnedExactClaim.Store(&fn)
+}

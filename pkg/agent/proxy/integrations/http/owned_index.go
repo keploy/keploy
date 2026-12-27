@@ -217,12 +217,13 @@ type strictOwned struct {
 	// equalLeaf caches per-route raw equal-leaf inverted buckets (single-flight,
 	// ctx-aware) over fixed recording pointers.
 	equalLeaf equalLeafBucketCache
-	// ownedExactMu guards ownedExactCursor and ownedInFlight for O(1)
-	// non-colliding exact-match reservation across concurrent in-test callers
-	// on immutable curOwned slices (scoped to one open test view).
-	ownedExactMu     sync.Mutex
-	ownedExactCursor map[ownedSliceKey]int
-	ownedInFlight    map[int]struct{}
+	// ownedExactMu guards ownedExactCursor, ownedInFlight, and ownedReleaseEpoch
+	// for O(1) non-colliding exact-match claiming across concurrent in-test
+	// callers on immutable curOwned slices (scoped to one open test view).
+	ownedExactMu      sync.Mutex
+	ownedExactCursor  map[ownedSliceKey]int
+	ownedInFlight     map[int]struct{}
+	ownedReleaseEpoch uint64
 }
 
 type ownedSliceKey struct {
@@ -230,31 +231,44 @@ type ownedSliceKey struct {
 	length int
 }
 
-// reserveNextOwnedExact finds the earliest non-spent, non-in-flight position
-// in at starting from max(startIdx, cursor), reserves its curOwned index in
-// ownedInFlight, and advances the monotonic cursor past any confirmed-spent
-// prefix so concurrent callers claim distinct indices in O(1) without racing
-// on mock 0.
-func (o *strictOwned) reserveNextOwnedExact(
+// peekNextOwnedExact returns the earliest non-spent, non-in-flight position in
+// at starting from max(startIdx, cursor) WITHOUT reserving it in ownedInFlight.
+// Callers must run all fit and header-ranking guards first and only then call
+// claimOwnedInFlight so a non-matching caller never blocks or skips another
+// caller's recording. When useCursor is true and unansweredAt reports the
+// entry immediately before the cursor is live again (e.g. ReleaseExactTest
+// give-back in the same view), the cursor resets to 0.
+func (o *strictOwned) peekNextOwnedExact(
 	ck ownedSliceKey,
+	useCursor bool,
 	at []int,
 	owned []*models.Mock,
 	startIdx int,
 	allowAdvance bool,
 	mockSpent func(string) bool,
 	spent func(*models.Mock) bool,
-) (idx int, pos int, m *models.Mock, skippedBusy bool, ok bool) {
+	unansweredAt func([]int) ([]int, bool),
+) (idx int, pos int, m *models.Mock, skippedBusy bool, epoch uint64, ok bool) {
 	o.ownedExactMu.Lock()
 	defer o.ownedExactMu.Unlock()
-	cur := o.ownedExactCursor[ck]
-	if cur < 0 || cur > len(at) {
-		cur = 0
+	cur := 0
+	if useCursor {
+		cur = o.ownedExactCursor[ck]
+		if cur < 0 || cur > len(at) {
+			cur = 0
+		}
+		if cur > 0 && unansweredAt != nil {
+			if livePrev, okPrev := unansweredAt(at[cur-1 : cur]); okPrev && len(livePrev) > 0 {
+				cur = 0
+				o.ownedExactCursor[ck] = 0
+			}
+		}
 	}
 	i := startIdx
-	if i < cur {
+	if useCursor && i < cur {
 		i = cur
 	}
-	advancing := allowAdvance && i == cur
+	advancing := useCursor && allowAdvance && i == cur
 	for i < len(at) {
 		p := at[i]
 		cand := owned[p]
@@ -277,11 +291,7 @@ func (o *strictOwned) reserveNextOwnedExact(
 			}
 			o.ownedExactCursor[ck] = cur
 		}
-		if o.ownedInFlight == nil {
-			o.ownedInFlight = make(map[int]struct{}, 8)
-		}
-		o.ownedInFlight[p] = struct{}{}
-		return i, p, cand, skippedBusy, true
+		return i, p, cand, skippedBusy, o.ownedReleaseEpoch, true
 	}
 	if advancing && cur > o.ownedExactCursor[ck] {
 		if o.ownedExactCursor == nil {
@@ -289,16 +299,50 @@ func (o *strictOwned) reserveNextOwnedExact(
 		}
 		o.ownedExactCursor[ck] = cur
 	}
-	return i, -1, nil, skippedBusy, false
+	return i, -1, nil, skippedBusy, o.ownedReleaseEpoch, false
 }
 
-// releaseOwnedExact releases pos from ownedInFlight and, when advanceCursor is
-// true (the recording was confirmed answered or spent with no skipped entries
-// ahead of idx), advances ownedExactCursor[ck] past idx.
-func (o *strictOwned) releaseOwnedExact(ck ownedSliceKey, idx, pos int, advanceCursor bool) {
+// claimOwnedInFlight marks pos as in-flight ONLY after the caller has verified
+// that cand fits and is unbeatable. If skippedBusy is true and another caller
+// released a skipped earlier recording without serving it (ownedReleaseEpoch
+// changed since startEpoch), epochChanged is returned true so the caller
+// declines to the full path instead of silently serving a later recording.
+func (o *strictOwned) claimOwnedInFlight(
+	pos int,
+	skippedBusy bool,
+	startEpoch uint64,
+	cand *models.Mock,
+	mockSpent func(string) bool,
+	spent func(*models.Mock) bool,
+) (claimed bool, epochChanged bool) {
+	o.ownedExactMu.Lock()
+	defer o.ownedExactMu.Unlock()
+	if skippedBusy && o.ownedReleaseEpoch != startEpoch {
+		return false, true
+	}
+	if cand == nil || mockSpent(cand.Name) || spent(cand) {
+		return false, false
+	}
+	if _, busy := o.ownedInFlight[pos]; busy {
+		return false, false
+	}
+	if o.ownedInFlight == nil {
+		o.ownedInFlight = make(map[int]struct{}, 8)
+	}
+	o.ownedInFlight[pos] = struct{}{}
+	return true, false
+}
+
+// releaseOwnedExact releases pos from ownedInFlight. When served is false,
+// ownedReleaseEpoch is incremented so any concurrent caller that skipped pos
+// as busy declines to the full path. When served, useCursor, and advanceCursor
+// are all true, ownedExactCursor[ck] advances past idx.
+func (o *strictOwned) releaseOwnedExact(ck ownedSliceKey, useCursor bool, idx, pos int, advanceCursor, served bool) {
 	o.ownedExactMu.Lock()
 	delete(o.ownedInFlight, pos)
-	if advanceCursor {
+	if !served {
+		o.ownedReleaseEpoch++
+	} else if useCursor && advanceCursor {
 		if o.ownedExactCursor == nil {
 			o.ownedExactCursor = make(map[ownedSliceKey]int, 4)
 		}
@@ -410,8 +454,18 @@ func (ix *strictOwned) at(s strictSieve) []int {
 // of the view's list owned, which the index is of. Single-recording buckets
 // skip printing so a large exact-byte match avoids scanning the body twice.
 func (ix *strictOwned) atBody(ctx context.Context, s strictSieve, owned []*models.Mock, input *req, n strictNoise, envActive, declaresSources bool, livePrintFn func() (uint64, bool)) ([]int, error) {
+	at, _, err := ix.atBodyWithStability(ctx, s, owned, input, n, envActive, declaresSources, livePrintFn)
+	return at, err
+}
+
+// atBodyWithStability returns the candidate positions and reports whether the
+// returned slice is a stable, cached slice owned by ix (true) rather than a
+// freshly allocated merged slice (false). Callers only cache cursors in
+// ownedExactCursor for stable slices so mixed buckets never grow the map.
+func (ix *strictOwned) atBodyWithStability(ctx context.Context, s strictSieve, owned []*models.Mock, input *req, n strictNoise, envActive, declaresSources bool, livePrintFn func() (uint64, bool)) ([]int, bool, error) {
 	key := s.method + " " + s.masked
 	exact := ix.byKey[key]
+	stable := true
 	liveBody := input.body
 	if len(exact) > 1 {
 		if body, printed := livePrintFn(); printed {
@@ -422,11 +476,12 @@ func (ix *strictOwned) atBody(ctx context.Context, s strictSieve, owned []*model
 				},
 			)
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			exact = b.ofMasked(body, func(mask *bodyNoiseMask) (uint64, bool) {
 				return streamBodyPrintMasked(liveBody, mask)
 			})
+			stable = len(b.masked) == 0 && (len(b.rest) == 0 || len(b.byPrint[body]) == 0)
 		} else if !envActive && !declaresSources && !n.body.Empty() && len(liveBody) > 0 {
 			if bKey, ok := bodyNoiseCacheKey(n); ok && !headerContentTypeNoisy(n) {
 				mt := mediaTypeKey(input.header.Get("Content-Type"))
@@ -436,9 +491,10 @@ func (ix *strictOwned) atBody(ctx context.Context, s strictSieve, owned []*model
 							func(p int) (uint64, bool) { return recordedBodyNoisePrint(owned[p], n) },
 						)
 						if err != nil {
-							return nil, err
+							return nil, false, err
 						}
 						exact = b.of(liveSum)
+						stable = len(b.masked) == 0 && (len(b.rest) == 0 || len(b.byPrint[liveSum]) == 0)
 					}
 				}
 			}
@@ -447,10 +503,15 @@ func (ix *strictOwned) atBody(ctx context.Context, s strictSieve, owned []*model
 			if cq, cqOK := canonicalQueryStringForFP(input.url.RawQuery, n.url); cqOK {
 				qb := ix.queryBucketFor(key, owned, ix.byKey[key], n.url)
 				exact = qb.of(cq)
+				stable = len(qb.rest) == 0 || len(qb.byQuery[cq]) == 0
 			}
 		}
 	}
-	return ix.join(exact, ix.byURL[s.method]), nil
+	wide := ix.byURL[s.method]
+	if len(wide) > 0 || len(ix.vars) > 0 {
+		stable = false
+	}
+	return ix.join(exact, wide), stable, nil
 }
 
 // join is exact and wide, in the list's order, then those that declare
