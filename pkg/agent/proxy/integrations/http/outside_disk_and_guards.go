@@ -1689,11 +1689,11 @@ func outsideReadCannotMatchDifferentPath(ctx context.Context, mockDb integration
 		if cm == nil {
 			return false
 		}
-		// In gaps between tests, outside reads run clock-only (path UUID/
-		// ObjectId/ULID/32-hex diffs are never excused unless the cohort holds
-		// clocks, noise-marked/redacted URLs, or login/receipt markers).
+		// In gaps between tests, outside reads still allow app-minted path
+		// segments (UUID/ObjectId/ULID/32-hex/long token), clocks,
+		// noise-marked/redacted URLs, or login/receipt markers.
 		if isOutsideCallInGap(mockDb) {
-			return (cm.flags & (httpCohortHasClock | httpCohortHasNoiseOrRedacted | httpCohortHasDataFreeOrLogin)) == 0
+			return (cm.flags & (httpCohortHasAppMintedPath | httpCohortHasClock | httpCohortHasNoiseOrRedacted | httpCohortHasDataFreeOrLogin)) == 0
 		}
 		// Before the first test, if the coarse cohort holds >=2 distinct
 		// paths and zero recordings carry app-minted ID segments, clocks,
