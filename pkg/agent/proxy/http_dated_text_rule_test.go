@@ -536,3 +536,159 @@ func TestHTTP_DatedText_EpochRandomSuffixes_ZeroRefusals(t *testing.T) {
 		})
 	}
 }
+
+// TestHTTP_DatedText_CustomerAfterEpochRefused27Cells verifies that customer,
+// region, and tenant suffixes directly after a near-ref Unix millisecond epoch
+// (report-<ms>-acme.pdf vs globex.pdf, <ms>-us-east-1 vs us-east-2,
+// export_<ms>_tenant-7 vs tenant-8) are refused across all 27 cells
+// (path, query, body x open_test, gap, app_start) in both M0 and M1.
+func TestHTTP_DatedText_CustomerAfterEpochRefused27Cells(t *testing.T) {
+	tRec := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	tLive := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	recMs := tRec.UnixMilli()
+	liveMs := tLive.UnixMilli()
+
+	pairs := []struct {
+		name string
+		rec  string
+		live string
+	}{
+		{
+			name: "report_acme_vs_globex",
+			rec:  fmt.Sprintf("report-%d-acme.pdf", recMs),
+			live: fmt.Sprintf("report-%d-globex.pdf", liveMs),
+		},
+		{
+			name: "region_us_east_1_vs_2",
+			rec:  fmt.Sprintf("%d-us-east-1", recMs),
+			live: fmt.Sprintf("%d-us-east-2", liveMs),
+		},
+		{
+			name: "export_tenant_7_vs_8",
+			rec:  fmt.Sprintf("export_%d_tenant-7", recMs),
+			live: fmt.Sprintf("export_%d_tenant-8", liveMs),
+		},
+	}
+	surfaces := []string{"path", "query", "body"}
+	phases := []string{"open_test", "gap", "app_start"}
+
+	buildMock := func(name, surface, val, phase string) *models.Mock {
+		method := http.MethodGet
+		path := "/v1/files/" + val
+		ct := ""
+		body := ""
+		switch surface {
+		case "query":
+			path = "/v1/files?file=" + val
+		case "body":
+			method = http.MethodPost
+			path = "/v1/files"
+			ct = "application/json"
+			body = fmt.Sprintf(`{"file":%q}`, val)
+		}
+		ts := tRec.Add(1 * time.Second)
+		switch phase {
+		case "open_test":
+			ts = tRec.Add(30 * time.Second)
+		case "gap":
+			ts = tRec.Add(60 * time.Second)
+		}
+		m := makeDynHTTPMock(name, method, "api.local", path, ct, body, `{"ok":true}`, ts)
+		if u, err := url.Parse("http://api.local" + path); err == nil && u.RawQuery != "" {
+			params := make(map[string]string, len(u.Query()))
+			for k, vs := range u.Query() {
+				params[k] = strings.Join(vs, ", ")
+			}
+			m.Spec.HTTPReq.URLParams = params
+		}
+		if phase == "open_test" {
+			m.TestModeInfo.IsFiltered = true
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			m.TestModeInfo.LifetimeDerived = true
+			m.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+		} else {
+			m.TestModeInfo.IsFiltered = false
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+			m.TestModeInfo.LifetimeDerived = true
+			m.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+		}
+		return m
+	}
+
+	buildReq := func(surface, val string) []byte {
+		switch surface {
+		case "path":
+			return makeRawReq(http.MethodGet, "api.local", "/v1/files/"+val, "", "", nil)
+		case "query":
+			return makeRawReq(http.MethodGet, "api.local", "/v1/files?file="+val, "", "", nil)
+		default:
+			return makeRawReq(http.MethodPost, "api.local", "/v1/files", "application/json", fmt.Sprintf(`{"file":%q}`, val), nil)
+		}
+	}
+
+	t1Sent := makeDynHTTPMock("tc1-sentinel", http.MethodGet, "api.local", "/tc1-sentinel", "", "", `{"tc":1}`, tRec.Add(30*time.Second))
+	t1Sent.TestModeInfo.IsFiltered = true
+	t1Sent.TestModeInfo.Lifetime = models.LifetimePerTest
+	t1Sent.TestModeInfo.LifetimeDerived = true
+	t1Sent.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+
+	for _, mode := range []struct {
+		name   string
+		proven bool
+	}{
+		{name: "default_proven0", proven: false},
+		{name: "proven1", proven: true},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			provenswitch.Pin(mode.proven)
+			t.Cleanup(provenswitch.Unpin)
+
+			for _, pr := range pairs {
+				for _, surf := range surfaces {
+					for _, phase := range phases {
+						cell := pr.name + "/" + surf + "/" + phase
+						t.Run(cell, func(t *testing.T) {
+							mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+							t.Cleanup(mm.Close)
+							mm.SetExactMatching(true)
+							mm.SetAppClock(func(time.Time) (time.Time, bool) { return tLive, true })
+							mm.ResetForReplaySession()
+
+							mk := buildMock("m-cell", surf, pr.rec, phase)
+							switch phase {
+							case "open_test":
+								mm.SeedRecordedWindows([]models.TestWindow{
+									{TestCase: "tc-1", Start: tRec.Add(20 * time.Second), End: tRec.Add(40 * time.Second)},
+								})
+								mm.SetMocksWithWindow([]*models.Mock{mk}, nil, models.BaseTime, tRec.Add(200*time.Second))
+								mm.ServeExactTest("tc-1", []*models.Mock{mk})
+							case "gap":
+								mm.SeedRecordedWindows([]models.TestWindow{
+									{TestCase: "tc-1", Start: tRec.Add(20 * time.Second), End: tRec.Add(40 * time.Second)},
+									{TestCase: "tc-2", Start: tRec.Add(120 * time.Second), End: tRec.Add(140 * time.Second)},
+								})
+								mm.SetMocksWithWindow([]*models.Mock{t1Sent}, []*models.Mock{mk}, models.BaseTime, tRec.Add(200*time.Second))
+								mm.ServeExactTest("tc-1", []*models.Mock{t1Sent})
+								mm.CloseActiveTestWindow()
+								mm.ServeExactPool(models.PoolKeyNone, []string{"m-cell"})
+							case "app_start":
+								mm.SeedRecordedWindows([]models.TestWindow{
+									{TestCase: "tc-1", Start: tRec.Add(60 * time.Second), End: tRec.Add(80 * time.Second)},
+								})
+								mm.SetMocksWithWindow([]*models.Mock{t1Sent}, []*models.Mock{mk}, models.BaseTime, tRec.Add(200*time.Second))
+								mm.ServeExactPool(models.PoolKeyNone, []string{"m-cell"})
+							}
+
+							h := httpint.New(zap.NewNop())
+							st, body, err := sendDynamicRawHTTPWithDeadline(t, h, mm, buildReq(surf, pr.live), 5*time.Second)
+							if err != nil || st != http.StatusBadGateway {
+								t.Fatalf("cell %s (%s): %q -> %q was answered: st=%d body=%q err=%v, want 502",
+									cell, mode.name, pr.rec, pr.live, st, body, err)
+							}
+						})
+					}
+				}
+			}
+		})
+	}
+}

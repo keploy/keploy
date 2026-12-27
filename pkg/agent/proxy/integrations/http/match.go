@@ -4949,6 +4949,9 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 			if m == nil {
 				continue
 			}
+			if hasDatedTextDiffMismatch(ctx, mockDb, input, liveDest, m, strictN) {
+				continue
+			}
 			var appOrClock, hasAppOrClock bool
 			if integrations.BorrowedByChangedCall(mockDb, m.Name, dynamicval.VerdictUnclear) {
 				appOrClock = h.outsideDiffsAllowedWithPolicy(ctx, mockDb, input, liveDest, m, strictN, false)
@@ -6752,12 +6755,12 @@ func pathMatchesModuloDynamicSegmentsWithOpts(mockPath, reqPath string, dynOpts 
 			}
 		}
 		if !dynOpts.RecordedAt.IsZero() && !dynOpts.Now.IsZero() {
-			if isEpochRandomSuffixPair(ms[i], dynOpts.RecordedAt, rs[i], dynOpts.Now) {
+			if dv, isDated, _ := dynamicval.MatchDatedTextVerdict(ms[i], rs[i], dynOpts); isDated {
+				if dv == dynamicval.VerdictDifferent {
+					return false
+				}
 				differed = true
 				continue
-			}
-			if hasDatedTextNonDateMismatch(ms[i], dynOpts.RecordedAt, rs[i], dynOpts.Now) {
-				return false
 			}
 			if !isClockDateOrTimePair(ms[i], dynOpts.RecordedAt, rs[i], dynOpts.Now) &&
 				isOutsidePlainNumberedID(ms[i]) && isOutsidePlainNumberedID(rs[i]) {
@@ -7757,16 +7760,20 @@ func (h *HTTP) queryParamsMatchWithNoiseOpts(ctx context.Context, mockParams map
 				if moved, _ := isMovedClockTimePairExact("query."+key, rv[i], av[i], dynOpts); moved {
 					continue
 				}
+				if dv, isDated, _ := dynamicval.MatchDatedTextVerdict(rv[i], av[i], dynOpts); isDated {
+					if dv == dynamicval.VerdictDifferent {
+						return false
+					}
+					if allowOutsideDatedQuery {
+						continue
+					}
+				}
 				if allowOutsideDatedQuery {
 					if v, isCal := matchHTTPDatedPathSegment(rv[i], av[i], dynOpts); isCal && v != dynamicval.VerdictDifferent {
 						continue
 					}
-					if isClockDateOrTimePair(rv[i], dynOpts.RecordedAt, av[i], dynOpts.Now) ||
-						isEpochRandomSuffixPair(rv[i], dynOpts.RecordedAt, av[i], dynOpts.Now) {
+					if isClockDateOrTimePair(rv[i], dynOpts.RecordedAt, av[i], dynOpts.Now) {
 						continue
-					}
-					if hasDatedTextNonDateMismatch(rv[i], dynOpts.RecordedAt, av[i], dynOpts.Now) {
-						return false
 					}
 					if !isClockDateOrTimePair(rv[i], dynOpts.RecordedAt, av[i], dynOpts.Now) &&
 						isOutsidePlainNumberedID(rv[i]) && isOutsidePlainNumberedID(av[i]) {
@@ -10860,12 +10867,16 @@ func outsideWriteDynamicPathSegmentsOK(recPath, livePath string, opts dynamicval
 			}
 			continue
 		}
-		if isClockDateOrTimePair(rs[i], opts.RecordedAt, ls[i], opts.Now) ||
-			isEpochRandomSuffixPair(rs[i], opts.RecordedAt, ls[i], opts.Now) {
+		if isClockDateOrTimePair(rs[i], opts.RecordedAt, ls[i], opts.Now) {
 			continue
 		}
-		if hasDatedTextNonDateMismatch(rs[i], opts.RecordedAt, ls[i], opts.Now) ||
-			(isOutsidePlainNumberedID(rs[i]) && isOutsidePlainNumberedID(ls[i])) {
+		if dv, isDated, _ := dynamicval.MatchDatedTextVerdict(rs[i], ls[i], opts); isDated {
+			if dv == dynamicval.VerdictDifferent {
+				return false
+			}
+			continue
+		}
+		if isOutsidePlainNumberedID(rs[i]) && isOutsidePlainNumberedID(ls[i]) {
 			return false
 		}
 		rc := urlSegmentTypeClass(rs[i])
@@ -11338,6 +11349,12 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 				break
 			}
 			if strings.HasPrefix(d.diff.Path, "body.") {
+				recVal := unquoteStrictDiffVal(d.diff.Expected)
+				liveVal := unquoteStrictDiffVal(d.diff.Actual)
+				if hasDatedTextNonDateMismatch(recVal, recordedTimestampOf(m), liveVal, liveNow) {
+					allAllowedValueChanges = false
+					break
+				}
 				continue
 			}
 			if d.diff.Path == "body" && pureReceipt {
@@ -11361,7 +11378,7 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 				liveVal := unquoteStrictDiffVal(d.diff.Actual)
 				recAt := recordedTimestampOf(m)
 				if isClockDateOrTimePair(recVal, recAt, liveVal, liveNow) ||
-					isEpochRandomSuffixPair(recVal, recAt, liveVal, liveNow) ||
+					isDatedTextAllowedPair(recVal, recAt, liveVal, liveNow) ||
 					(!hasDatedTextNonDateMismatch(recVal, recAt, liveVal, liveNow) &&
 						(!isOutsidePlainNumberedID(recVal) || !isOutsidePlainNumberedID(liveVal)) &&
 						queryValueTypeClass(recVal) != "" && queryValueTypeClass(recVal) == queryValueTypeClass(liveVal)) {

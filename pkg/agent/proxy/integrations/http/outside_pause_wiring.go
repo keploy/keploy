@@ -578,6 +578,9 @@ func (h *HTTP) httpOutsideWriteDiffsForMock(
 				return nil, 0, false
 			}
 		}
+		if hasDatedTextDiffsList(input, m, maskedDiffs, recAt, now) {
+			return nil, 0, false
+		}
 		if isHTTPDataFreeWrite(input, m) || shapeDataFree {
 			return []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictUnclear}}, len(maskedDiffs), true
 		}
@@ -2778,7 +2781,7 @@ func outsideReadDiffValueAllowed(ctx context.Context, mockDb integrations.MockMe
 		recAt := recordedTimestampOf(m)
 		liveNow := integrations.AppClockNow(mockDb, time.Now())
 		if isClockDateOrTimePair(recVal, recAt, liveVal, liveNow) ||
-			isEpochRandomSuffixPair(recVal, recAt, liveVal, liveNow) {
+			isDatedTextAllowedPair(recVal, recAt, liveVal, liveNow) {
 			return true
 		}
 		if hasDatedTextNonDateMismatch(recVal, recAt, liveVal, liveNow) ||
@@ -2817,7 +2820,7 @@ func outsideReadDiffValueAllowed(ctx context.Context, mockDb integrations.MockMe
 				return false
 			}
 			if isClockDateOrTimePair(rSegs[i], recAt, lSegs[i], liveNow) ||
-				isEpochRandomSuffixPair(rSegs[i], recAt, lSegs[i], liveNow) {
+				isDatedTextAllowedPair(rSegs[i], recAt, lSegs[i], liveNow) {
 				continue
 			}
 			if hasDatedTextNonDateMismatch(rSegs[i], recAt, lSegs[i], liveNow) ||
@@ -2860,7 +2863,7 @@ func outsideReadDiffValueAllowed(ctx context.Context, mockDb integrations.MockMe
 		recAt := recordedTimestampOf(m)
 		liveNow := integrations.AppClockNow(mockDb, time.Now())
 		if isClockDateOrTimePair(recS, recAt, liveS, liveNow) ||
-			isEpochRandomSuffixPair(recS, recAt, liveS, liveNow) {
+			isDatedTextAllowedPair(recS, recAt, liveS, liveNow) {
 			return true
 		}
 		if hasDatedTextNonDateMismatch(recS, recAt, liveS, liveNow) ||
@@ -3629,7 +3632,7 @@ func outsideBodyLeafValueAllowed(liveBody []byte, recBody, dotPath string, recAt
 		return false
 	}
 	if isClockDateOrTimePair(rs, recAt, ls, liveNow) ||
-		isEpochRandomSuffixPair(rs, recAt, ls, liveNow) {
+		isDatedTextAllowedPair(rs, recAt, ls, liveNow) {
 		return true
 	}
 	if hasDatedTextNonDateMismatch(rs, recAt, ls, liveNow) ||

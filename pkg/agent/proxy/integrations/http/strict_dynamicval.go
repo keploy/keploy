@@ -5278,11 +5278,8 @@ func isPathUUIDOrAppMintedPair(fieldPath, recVal, liveVal string, opts dynamicva
 		return sameClockDistanceAcrossZonesHTTP(recVal, opts.RecordedAt, liveVal, opts.Now) ||
 			isSamePeriodStartDateHTTP(recVal, liveVal, opts.RecordedAt, opts.Now)
 	}
-	if isEpochRandomSuffixPair(recVal, opts.RecordedAt, liveVal, opts.Now) {
-		return true
-	}
-	if hasDatedTextNonDateMismatch(recVal, opts.RecordedAt, liveVal, opts.Now) {
-		return false
+	if dv, isDated, _ := dynamicval.MatchDatedTextVerdict(recVal, liveVal, opts); isDated {
+		return dv != dynamicval.VerdictDifferent
 	}
 	if !isClockDateOrTimePair(recVal, opts.RecordedAt, liveVal, opts.Now) &&
 		isOutsidePlainNumberedID(recVal) && isOutsidePlainNumberedID(liveVal) {
@@ -5332,12 +5329,11 @@ func isQueryLongTokenOrAppMintedPair(fieldPath, recVal, liveVal string, opts dyn
 	if reSegLongHex.MatchString(recVal) && reSegLongHex.MatchString(liveVal) {
 		return true
 	}
-	if isClockDateOrTimePair(recVal, opts.RecordedAt, liveVal, opts.Now) ||
-		isEpochRandomSuffixPair(recVal, opts.RecordedAt, liveVal, opts.Now) {
+	if isClockDateOrTimePair(recVal, opts.RecordedAt, liveVal, opts.Now) {
 		return true
 	}
-	if hasDatedTextNonDateMismatch(recVal, opts.RecordedAt, liveVal, opts.Now) {
-		return false
+	if dv, isDated, _ := dynamicval.MatchDatedTextVerdict(recVal, liveVal, opts); isDated {
+		return dv != dynamicval.VerdictDifferent
 	}
 	if isHighEntropyOpaqueToken(recVal) && isHighEntropyOpaqueToken(liveVal) {
 		return true
@@ -6704,6 +6700,13 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 		if leaf, ok := outsideLoginLeafKey(fieldPath); ok {
 			if leaf == "rolearn" || leaf == "role_arn" ||
 				(leaf == "role" && kind != dynamicval.KindMeasured && !strings.ContainsAny(recVal, " \t\r\n") && !strings.ContainsAny(liveVal, " \t\r\n")) {
+				return s.refuse(refuseDynamicValDifferent, fieldPath)
+			}
+		}
+		if fieldPath == "path" || strings.HasPrefix(fieldPath, "path.") ||
+			strings.HasPrefix(fieldPath, "query.") ||
+			fieldPath == "body" || strings.HasPrefix(fieldPath, "body.") {
+			if dv, isDated, _ := dynamicval.MatchDatedTextVerdict(recVal, liveVal, opts); isDated && dv == dynamicval.VerdictDifferent {
 				return s.refuse(refuseDynamicValDifferent, fieldPath)
 			}
 		}

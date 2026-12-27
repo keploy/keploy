@@ -1152,6 +1152,9 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 		shapeDataFree := !isReadOnlyCall && isHTTPShapeDataFreeFromAnswers(input, cands)
 		readMemo := newOutsideReadPoolMemo(ctx)
 		for _, m := range chosenTier {
+			if hasDatedTextDiffMismatch(ctx, mockDb, input, live, m, n) {
+				continue
+			}
 			exactURL := mockMatchesExactPathAndQuery(input, m)
 			if multiExactURLPollWrite && exactURL && !h.outsideDiffsHaveIDOrEcho(ctx, mockDb, input, live, m, n) {
 				filteredTier = append(filteredTier, m)

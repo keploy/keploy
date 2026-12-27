@@ -432,145 +432,115 @@ func isMovedFractionalEpochPair(recVal string, recAt time.Time, liveVal string, 
 	return diff <= 5*time.Minute
 }
 
-// datedSkeletonRest reconstructs the non-date text remaining after cutting out
-// parsed date/time placeholders ('\x00') from a DatedTextStaticSkeleton.
-func datedSkeletonRest(skel string) string {
-	trimmed := strings.Trim(skel, "\x00")
-	if trimmed == "" {
-		return ""
-	}
-	if !strings.ContainsRune(trimmed, 0) {
-		return trimmed
-	}
-	return strings.ReplaceAll(trimmed, "\x00", "-")
-}
-
-// hasEmbeddedEpochToken reports whether s contains a bare 10-digit Unix
-// seconds or 13-digit Unix milliseconds token within 48h of ref.
-func hasEmbeddedEpochToken(s string, ref time.Time) bool {
-	if ref.IsZero() || len(s) < 10 {
+// isDatedTextAllowedPair reports whether recVal (at recAt) and liveVal (at
+// liveNow) are dated text values accepted (VerdictAppMinted or VerdictUnclear)
+// by dynamicval.MatchDatedTextVerdict.
+func isDatedTextAllowedPair(recVal string, recAt time.Time, liveVal string, liveNow time.Time) bool {
+	if recVal == liveVal {
 		return false
 	}
-	lo := ref.Add(-48 * time.Hour)
-	hi := ref.Add(48 * time.Hour)
-	for i := 0; i < len(s); {
-		if s[i] < '0' || s[i] > '9' {
-			i++
+	v, isDated, _ := dynamicval.MatchDatedTextVerdict(recVal, liveVal, dynamicval.Options{
+		RecordedAt: recAt,
+		Now:        liveNow,
+	})
+	return isDated && v != dynamicval.VerdictDifferent
+}
+
+// hasDatedTextNonDateMismatch delegates dated-text evaluation to
+// dynamicval.MatchDatedTextVerdict, returning true only when both sides carry
+// parsed date/time tokens and the shared judge returns VerdictDifferent.
+func hasDatedTextNonDateMismatch(recVal string, recAt time.Time, liveVal string, liveNow time.Time) bool {
+	if recVal == liveVal {
+		return false
+	}
+	v, isDated, _ := dynamicval.MatchDatedTextVerdict(recVal, liveVal, dynamicval.Options{
+		RecordedAt: recAt,
+		Now:        liveNow,
+	})
+	return isDated && v == dynamicval.VerdictDifferent
+}
+
+// hasDatedTextDiffsList reports whether any value diff in diffs on path,
+// query, or body is rejected (VerdictDifferent) by
+// dynamicval.MatchDatedTextVerdict.
+func hasDatedTextDiffsList(
+	input *req,
+	m *models.Mock,
+	diffs []strictField,
+	recAt, liveNow time.Time,
+) bool {
+	if input == nil || m == nil || m.Spec.HTTPReq == nil || len(diffs) == 0 {
+		return false
+	}
+	for _, d := range diffs {
+		if d.diff.Kind != models.DiffKindValueChanged {
 			continue
 		}
-		j := i
-		for j < len(s) && s[j] >= '0' && s[j] <= '9' {
-			j++
-		}
-		switch j - i {
-		case 10:
-			if sec, err := strconv.ParseInt(s[i:j], 10, 64); err == nil {
-				t := time.Unix(sec, 0).UTC()
-				if !t.Before(lo) && !t.After(hi) {
+		p := strings.ToLower(strings.TrimSpace(d.diff.Path))
+		if p == "path" || strings.HasPrefix(p, "path.") || strings.HasPrefix(p, "url.path") {
+			if input.url == nil {
+				continue
+			}
+			recPath, ok := recordedURLPath(m.Spec.HTTPReq.URL)
+			if !ok {
+				continue
+			}
+			rSegs := strings.Split(strings.Trim(recPath, "/"), "/")
+			lSegs := strings.Split(strings.Trim(input.url.Path, "/"), "/")
+			if len(rSegs) != len(lSegs) {
+				continue
+			}
+			for i := range rSegs {
+				if rSegs[i] == lSegs[i] {
+					continue
+				}
+				if hasDatedTextNonDateMismatch(rSegs[i], recAt, lSegs[i], liveNow) {
 					return true
 				}
 			}
-		case 13:
-			if ms, err := strconv.ParseInt(s[i:j], 10, 64); err == nil {
-				t := time.UnixMilli(ms).UTC()
-				if !t.Before(lo) && !t.After(hi) {
-					return true
-				}
+			continue
+		}
+		if strings.HasPrefix(p, "query.") || p == "body" || strings.HasPrefix(p, "body.") {
+			recVal := unquoteStrictDiffVal(d.diff.Expected)
+			liveVal := unquoteStrictDiffVal(d.diff.Actual)
+			if hasDatedTextNonDateMismatch(recVal, recAt, liveVal, liveNow) {
+				return true
 			}
 		}
-		i = j
 	}
 	return false
 }
 
-// hasMixedAlphaDigitToken reports whether tok (ignoring an optional file
-// extension like ".jpg") contains at least 6 ASCII alnum characters with both
-// a letter and a digit.
-func hasMixedAlphaDigitToken(tok string) bool {
-	if dot := strings.LastIndexByte(tok, '.'); dot > 0 && len(tok)-dot <= 6 {
-		tok = tok[:dot]
-	}
-	alnum := 0
-	hasAlpha, hasDigit := false, false
-	for i := 0; i < len(tok); i++ {
-		c := tok[i]
-		switch {
-		case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'):
-			alnum++
-			hasAlpha = true
-		case c >= '0' && c <= '9':
-			alnum++
-			hasDigit = true
-		}
-	}
-	return alnum >= 6 && hasAlpha && hasDigit
-}
-
-// isEpochRandomSuffixPair reports whether recVal (at recAt) and liveVal (at
-// liveNow) are >=16-byte identifiers carrying the same prefix before an
-// embedded Unix epoch (10-digit sec or 13-digit ms within 48h of each side's
-// own clock) followed by a non-empty suffix (such as "<ms>-<base36>.jpg",
-// "<ms>-<hex8>", "ORD-<ms>-<rand3>", or "<ms>-<nanoid>.png").
-func isEpochRandomSuffixPair(recVal string, recAt time.Time, liveVal string, liveNow time.Time) bool {
-	if recVal == liveVal || len(recVal) < 16 || len(liveVal) < 16 {
+// hasDatedTextDiffMismatch reports whether any unmasked path, query, or body
+// value diff between input and m is rejected (VerdictDifferent) by
+// dynamicval.MatchDatedTextVerdict while honoring marked noise fields.
+func hasDatedTextDiffMismatch(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	input *req,
+	live destination,
+	m *models.Mock,
+	n strictNoise,
+) bool {
+	if input == nil || m == nil || m.Spec.HTTPReq == nil {
 		return false
 	}
-	if !hasEmbeddedEpochToken(recVal, recAt) || !hasEmbeddedEpochToken(liveVal, liveNow) {
+	hasDateHint := bytes.IndexByte(input.body, '1') >= 0 ||
+		bytes.IndexByte(input.body, '2') >= 0 ||
+		bytes.IndexByte(input.body, ':') >= 0
+	if !hasDateHint && input.url != nil {
+		hasDateHint = strings.IndexByte(input.url.Path, '1') >= 0 ||
+			strings.IndexByte(input.url.Path, '2') >= 0 ||
+			strings.IndexByte(input.url.Path, ':') >= 0 ||
+			strings.IndexByte(input.url.RawQuery, '1') >= 0 ||
+			strings.IndexByte(input.url.RawQuery, '2') >= 0 ||
+			strings.IndexByte(input.url.RawQuery, ':') >= 0
+	}
+	if !hasDateHint {
 		return false
 	}
-	sa, okA := dynamicval.DatedTextStaticSkeleton(recVal, recAt)
-	sb, okB := dynamicval.DatedTextStaticSkeleton(liveVal, liveNow)
-	if !okA || !okB {
-		return false
-	}
-	preA, sufA, hasA := strings.Cut(sa, "\x00")
-	preB, sufB, hasB := strings.Cut(sb, "\x00")
-	return hasA && hasB && preA == preB && sufA != "" && sufB != ""
-}
-
-// hasDatedTextNonDateMismatch cuts parsed date/time tokens from recVal (at
-// recAt) and liveVal (at liveNow) and delegates the remaining non-date text to
-// the shared dynamicval judge. Only VerdictDifferent refuses; VerdictAppMinted,
-// VerdictUnclear, pure timestamps/fractional epochs, and "<epoch>-<random>"
-// suffixes return false so the date helper's false is never a refusal on its
-// own.
-func hasDatedTextNonDateMismatch(recVal string, recAt time.Time, liveVal string, liveNow time.Time) bool {
-	if recVal == liveVal || (len(recVal) < 7 && len(liveVal) < 7) {
-		return false
-	}
-	sa, okA := dynamicval.DatedTextStaticSkeleton(recVal, recAt)
-	sb, okB := dynamicval.DatedTextStaticSkeleton(liveVal, liveNow)
-	if !okA || !okB || sa == sb {
-		return false
-	}
-	if (sa == "\x00" || isPureFractionalEpochSkeleton(sa)) &&
-		(sb == "\x00" || isPureFractionalEpochSkeleton(sb)) {
-		return false
-	}
-	restA := datedSkeletonRest(sa)
-	restB := datedSkeletonRest(sb)
-	opts := dynamicval.Options{RecordedAt: recAt, Now: liveNow}
-	if restA != "" && restB != "" {
-		if v, _ := dynamicval.MatchTableNameVerdict(restA, restB, opts); v != dynamicval.VerdictDifferent {
-			return false
-		}
-	}
-	if v, _ := dynamicval.MatchTableNameVerdict(recVal, liveVal, opts); v != dynamicval.VerdictDifferent {
-		return false
-	}
-	if hasEmbeddedEpochToken(recVal, recAt) && hasEmbeddedEpochToken(liveVal, liveNow) {
-		preA, sufA, hasA := strings.Cut(sa, "\x00")
-		preB, sufB, hasB := strings.Cut(sb, "\x00")
-		if hasA && hasB && sufA != "" && sufB != "" {
-			if preA == preB {
-				return false
-			}
-			if sufA != sufB && (hasMixedAlphaDigitToken(sufA) || hasMixedAlphaDigitToken(sufB)) {
-				return false
-			}
-		}
-	}
-	return true
+	diffs := strictDiff(ctx, input, live, m, n)
+	return hasDatedTextDiffsList(input, m, diffs, recordedTimestampOf(m), integrations.AppClockNow(mockDb, time.Now()))
 }
 
 // isOutsidePlainNumberedID reports whether s has the form "<label><sep><digits>"
