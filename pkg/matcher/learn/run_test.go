@@ -143,12 +143,11 @@ func TestTheRunsVariableTakesNoTestsName(t *testing.T) {
 	}
 }
 
-// Only what the start-up served, before the first test began, is the run's.
-// A request of a test answered after it ended, or between it and the next,
-// is that test's, forgotten by the next Begin (without the proven switch:
-// with it, ranCalls keeps its drifted request places, as
-// TestAnEarlierTestsCallIsAPlaceOfTheRun shows); a start-up exchange that
-// did not drift is kept until the first test begins.
+// Only what the start-up served, before the first test began, is the run's
+// initially; under default exact matching (provenswitch.ExactMatching),
+// ranCalls keeps an earlier test's drifted own request places across Begin
+// even when KEPLOY_PROVEN=0, while a non-drifted start-up exchange is kept
+// only until the first test begins and NewSet drops prior-set stragglers.
 func TestOnlyTheStartUpsExchangesAreTheRuns(t *testing.T) {
 	t.Setenv(provenswitch.Env, "0")
 	tr := NewTracker()
@@ -170,8 +169,8 @@ func TestOnlyTheStartUpsExchangesAreTheRuns(t *testing.T) {
 		t.Fatalf("a late exchange of the ended test is not its own: %+v", earlier)
 	}
 	tr.Begin()
-	if _, earlier, _, _ := tr.Test(); len(earlier) != 0 {
-		t.Fatalf("the next test sees the previous test's late exchange: %+v", earlier)
+	if _, earlier, _, _ := tr.Test(); len(earlier) != 1 || earlier[0].Mock != "mock-4" || !earlier[0].Run {
+		t.Fatalf("under default exact matching, the next test should keep the previous test's drifted exchange as a run place: %+v", earlier)
 	}
 	tr.End()
 	if !tr.Begun() {
@@ -1322,9 +1321,9 @@ func TestAnEarlierTestsCallToldAfterTheNextBeganIsAPlaceOfTheRun(t *testing.T) {
 	}
 }
 
-// Without the proven switch nothing learns variables, and what a test's
-// calls sent is forgotten as the next test begins, as it was before the run
-// kept them; one told after the next began is dropped.
+// Under default exact matching (provenswitch.ExactMatching), tracker keeps
+// an earlier test's drifted request places (including one told after the next
+// test began) as run places even when KEPLOY_PROVEN=0.
 func TestWithoutTheSwitchATestsCallsAreNoPlaceOfTheNext(t *testing.T) {
 	t.Setenv(provenswitch.Env, "0")
 	tr := NewTracker()
@@ -1335,17 +1334,16 @@ func TestWithoutTheSwitchATestsCallsAreNoPlaceOfTheNext(t *testing.T) {
 	tr.End()
 	tr.Begin()
 	tr.Served(a, ranCall("mock-late", t0, "o-2", "o-8"))
-	if _, earlier, _, _ := tr.Test(); len(earlier) != 0 {
-		t.Fatalf("with the switch off test B reads test A's calls: %+v", earlier)
+	if _, earlier, _, _ := tr.Test(); len(earlier) != 2 || !earlier[0].Run || earlier[0].Mock != "mock-a" || !earlier[1].Run || earlier[1].Mock != "mock-late" {
+		t.Fatalf("under default exact matching with KEPLOY_PROVEN=0, test B got %+v; want mock-a and mock-late as run places", earlier)
 	}
 }
 
-// Without the proven switch a value the set's start-up sent, which a test's
-// call sends again, is learned as it was before the run kept variables: the
-// start-up's variable (Place.Run), which every plan refuses at a test's call.
-// The run's rule (ofRun) does not make it the call's own read of the clock,
-// whatever its shape, its distance, its call's window, or what the start-up's
-// place learned.
+// Under default exact matching (provenswitch.ExactMatching), ofRun applies
+// even when KEPLOY_PROVEN=0: a start-up clock value within the call's own
+// window (or without a window) becomes KindClockRead, while one 9s later with
+// a window is refused when the start-up's place was a clock read and stays
+// mock-s's run variable otherwise.
 func TestWithoutTheSwitchAStartUpsValueStaysItsVariable(t *testing.T) {
 	t.Setenv(provenswitch.Env, "0")
 	boot := time.Date(2026, 10, 30, 18, 40, 58, 579_000_000, time.UTC)
@@ -1373,8 +1371,19 @@ func TestWithoutTheSwitchAStartUpsValueStaysItsVariable(t *testing.T) {
 						dc := clockedDrifts()
 						dc.zone = ist
 						ln := ClassifyIn(dc, []string{"body.v"}, strLeaf("body.v", shape.text(boot.Add(FullRoundLead))), strLeaf("body.v", shape.text(boot)), call, earlier, nil, nil, w)[0]
-						if ln.Kind != KindVariable || ln.From.Mock != "mock-s" || !ln.From.Run || ln.Read != nil {
-							t.Fatalf("learned %s from %+v (read %v), want the start-up's variable", ln.Kind, ln.From, ln.Read != nil)
+						switch {
+						case after == 8*time.Millisecond || !win:
+							if ln.Kind != KindClockRead || ln.Read == nil {
+								t.Fatalf("learned %s from %+v (read %v), want KindClockRead under default exact matching", ln.Kind, ln.From, ln.Read != nil)
+							}
+						case clock:
+							if ln.Kind != KindUnaccounted || ln.Read != nil {
+								t.Fatalf("learned %s from %+v (read %v), want KindUnaccounted refusal under default exact matching", ln.Kind, ln.From, ln.Read != nil)
+							}
+						default:
+							if ln.Kind != KindVariable || ln.From.Mock != "mock-s" || !ln.From.Run || ln.Read != nil {
+								t.Fatalf("learned %s from %+v (read %v), want the start-up's variable", ln.Kind, ln.From, ln.Read != nil)
+							}
 						}
 					})
 				}
@@ -1728,7 +1737,7 @@ func TestAClockWordMeetsTheRunsVariableAsTheUsesOwnReadOrARefusal(t *testing.T) 
 			switch {
 			case row.wantWordRead && (o.Word != word.at(t, bRec) || !o.Plain() || ln.From != (Place{}) || ln.Recorded.Value != bRec):
 				t.Fatalf("test B's word read is %+v from %+v, the leaf %q; want a plain read of the word in the whole text, no place to bind at", o, ln.From, ln.Recorded.Value)
-			case row.want == KindUnaccounted && (strings.Contains(ln.Why, "mock-a at body.job, an earlier test's call,") == row.switchOff || strings.Contains(ln.Why, alone(aRead)) || strings.Contains(ln.Why, alone(aRead.Add(FullRoundLead))) || ln.From != (Place{})):
+			case row.want == KindUnaccounted && (!strings.Contains(ln.Why, "mock-a at body.job, an earlier test's call,") || strings.Contains(ln.Why, alone(aRead)) || strings.Contains(ln.Why, alone(aRead.Add(FullRoundLead))) || ln.From != (Place{})):
 				t.Fatalf("the refusal names %q from %+v; want the earlier call and its place, never the value, and no place to bind at", ln.Why, ln.From)
 			case row.want == KindVariable && ln.From.Mock != "mock-a":
 				t.Fatalf("test B's copy follows %+v; want mock-a's text", ln.From)
