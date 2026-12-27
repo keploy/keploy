@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -333,26 +334,79 @@ func sleepStoreMocksBackoff(ctx context.Context, attempt int) error {
 	}
 }
 
+type preparedStoreMocksBatch struct {
+	seq        int
+	wireBytes  []byte
+	rawBytes   int64
+	readBack   int64
+	largeBatch bool
+	err        error
+}
+
+// prepareStoreMocksBatch hydrates and encodes one bounded storemocks batch.
+// When hasMore is true and the batch is small/medium (<= 8 MiB), it reuses
+// *batchZW across consecutive batches; for large batches it releases *batchZW
+// before hydration so the 16 MiB encoder history buffer never overlaps with
+// large payload hydration in RAM.
+func prepareStoreMocksBatch(
+	ctx context.Context,
+	seq int,
+	chunk []*models.Mock,
+	hasMore bool,
+	encoding string,
+	batchZW **zstd.Encoder,
+	releaseBatchZW func(),
+) preparedStoreMocksBatch {
+	largeBatch := estimateBatchBytes(chunk) > storeMocksZstdReuseMaxBatchBytes
+	if largeBatch {
+		releaseBatchZW()
+	}
+	hydrated, rb, err := models.WithPayloads(ctx, chunk)
+	if err != nil {
+		return preparedStoreMocksBatch{seq: seq, readBack: rb, largeBatch: largeBatch, err: err}
+	}
+
+	var useZW *zstd.Encoder
+	if encoding == models.MockStreamEncodingZstd && !largeBatch {
+		if *batchZW == nil && hasMore {
+			zw, zerr := newStoreMocksBatchZstdWriter()
+			if zerr != nil {
+				return preparedStoreMocksBatch{
+					seq:        seq,
+					readBack:   rb,
+					largeBatch: largeBatch,
+					err:        fmt.Errorf("start zstd encoder: %w", zerr),
+				}
+			}
+			*batchZW = zw
+		}
+		useZW = *batchZW
+	}
+
+	wireBytes, rawBytes, err := encodeStoreMocksBatch(seq, hydrated, encoding, useZW)
+	if err != nil {
+		return preparedStoreMocksBatch{seq: seq, readBack: rb, largeBatch: largeBatch, err: err}
+	}
+	if rawBytes > storeMocksZstdReuseMaxBatchBytes {
+		releaseBatchZW()
+		largeBatch = true
+	}
+	return preparedStoreMocksBatch{
+		seq:        seq,
+		wireBytes:  wireBytes,
+		rawBytes:   rawBytes,
+		readBack:   rb,
+		largeBatch: largeBatch,
+	}
+}
+
 func (a *AgentClient) storeMocksBatched(ctx context.Context, filtered []*models.Mock, unFiltered []*models.Mock, caps storeMocksCaps) error {
 	start := time.Now()
 	all := make([]*models.Mock, 0, len(filtered)+len(unFiltered))
 	all = append(all, filtered...)
 	all = append(all, unFiltered...)
 
-	// Reuse at most ONE zstd encoder (8 MiB window / 16 MiB history buffer)
-	// across consecutive small/medium batches (<= 8 MiB) via Reset onto a fresh
-	// per-batch send buffer. For large batches (> 8 MiB) or single-batch uploads
-	// we drop the reusable encoder so its 16 MiB history buffer never overlaps
-	// with large payload hydration in RAM.
-	var batchZW *zstd.Encoder
-	releaseBatchZW := func() {
-		if batchZW != nil {
-			_ = batchZW.Close()
-			batchZW.Reset(nil)
-			batchZW = nil
-		}
-	}
-	defer releaseBatchZW()
+	hasMultipleBatches := len(all) > 0 && len(nextStoreMocksBatch(all)) < len(all)
 
 	var lastRestartReason string
 	for restart := 0; restart < storeMocksMaxRestarts; restart++ {
@@ -383,72 +437,144 @@ func (a *AgentClient) storeMocksBatched(ctx context.Context, filtered []*models.
 		var batchesSent, retriesUsed int
 		needRestart := false
 
-		for pos, seq := 0, 0; pos < len(all); seq++ {
-			if err := ctx.Err(); err != nil {
-				a.abortStoreMocksBestEffort(stagingID)
-				return err
-			}
-			chunk := nextStoreMocksBatch(all[pos:])
-			largeBatch := estimateBatchBytes(chunk) > storeMocksZstdReuseMaxBatchBytes
-			if largeBatch {
-				// Release any reusable zstd encoder before hydrating a large
-				// batch so its 16 MiB history buffer is not pinned alongside
-				// the hydrated payload.
-				releaseBatchZW()
-			}
-			hydrated, rb, err := models.WithPayloads(ctx, chunk)
-			if rb > 0 {
-				totalReadBack += rb
-			}
-			if err != nil {
-				a.abortStoreMocksBestEffort(stagingID)
-				return fmt.Errorf("failed to send the mocks to the agent: %w", err)
-			}
-
-			var useZW *zstd.Encoder
-			if caps.encoding == models.MockStreamEncodingZstd && !largeBatch {
-				if batchZW == nil && pos+len(chunk) < len(all) {
-					var zerr error
-					batchZW, zerr = newStoreMocksBatchZstdWriter()
-					if zerr != nil {
-						a.abortStoreMocksBestEffort(stagingID)
-						return fmt.Errorf("failed to send the mocks to the agent: start zstd encoder: %w", zerr)
+		if !hasMultipleBatches {
+			if len(all) > 0 {
+				if err := ctx.Err(); err != nil {
+					a.abortStoreMocksBestEffort(stagingID)
+					return err
+				}
+				var singleZW *zstd.Encoder
+				releaseSingleZW := func() {
+					if singleZW != nil {
+						_ = singleZW.Close()
+						singleZW.Reset(nil)
+						singleZW = nil
 					}
 				}
-				useZW = batchZW
+				item := prepareStoreMocksBatch(ctx, 0, all, false, caps.encoding, &singleZW, releaseSingleZW)
+				releaseSingleZW()
+				totalReadBack += item.readBack
+				if item.err != nil {
+					a.abortStoreMocksBestEffort(stagingID)
+					return fmt.Errorf("failed to send the mocks to the agent: %w", item.err)
+				}
+				wireLen := int64(len(item.wireBytes))
+				restartReason, retries, err := a.sendStoreMocksBatch(ctx, stagingID, item.seq, item.wireBytes, caps.encoding, instanceID)
+				item.wireBytes = nil
+				retriesUsed += retries
+				if restartReason != "" {
+					lastRestartReason = restartReason
+					needRestart = true
+				} else if err != nil {
+					a.abortStoreMocksBestEffort(stagingID)
+					return err
+				} else {
+					totalRaw += item.rawBytes
+					totalWire += wireLen
+					batchesSent++
+				}
+			}
+		} else {
+			// Pipeline batch preparation 1 batch ahead of HTTP upload so
+			// runner YAML hydration + gob/zstd encoding overlaps with agent
+			// ingest. An unbuffered channel caps in-flight prefetch to at most
+			// 1 compressed batch; large (> 8 MiB) batches wait for upload
+			// completion before hydrating the next batch so peak RSS stays
+			// bounded identically to sequential upload.
+			prepCtx, cancelPrep := context.WithCancel(ctx)
+			ready := make(chan preparedStoreMocksBatch)
+			largeDone := make(chan struct{})
+			var prepWG sync.WaitGroup
+			prepWG.Add(1)
+			go func() {
+				defer prepWG.Done()
+				defer close(ready)
+				var batchZW *zstd.Encoder
+				releaseBatchZW := func() {
+					if batchZW != nil {
+						_ = batchZW.Close()
+						batchZW.Reset(nil)
+						batchZW = nil
+					}
+				}
+				defer releaseBatchZW()
+
+				for pos, seq := 0, 0; pos < len(all); seq++ {
+					if err := prepCtx.Err(); err != nil {
+						return
+					}
+					chunk := nextStoreMocksBatch(all[pos:])
+					hasMore := pos+len(chunk) < len(all)
+					item := prepareStoreMocksBatch(prepCtx, seq, chunk, hasMore, caps.encoding, &batchZW, releaseBatchZW)
+					select {
+					case ready <- item:
+					case <-prepCtx.Done():
+						return
+					}
+					if item.err != nil {
+						return
+					}
+					if item.largeBatch && hasMore {
+						select {
+						case <-largeDone:
+						case <-prepCtx.Done():
+							return
+						}
+					}
+					pos += len(chunk)
+				}
+			}()
+			stopPrep := func() {
+				cancelPrep()
+				prepWG.Wait()
 			}
 
-			wireBytes, rawBytes, err := encodeStoreMocksBatch(seq, hydrated, caps.encoding, useZW)
-			hydrated = nil
-			if err != nil {
+			for item := range ready {
+				totalReadBack += item.readBack
+				if item.err != nil {
+					stopPrep()
+					a.abortStoreMocksBestEffort(stagingID)
+					if ctxErr := ctx.Err(); ctxErr != nil {
+						return ctxErr
+					}
+					return fmt.Errorf("failed to send the mocks to the agent: %w", item.err)
+				}
+				if err := ctx.Err(); err != nil {
+					stopPrep()
+					a.abortStoreMocksBestEffort(stagingID)
+					return err
+				}
+				wireLen := int64(len(item.wireBytes))
+				restartReason, retries, err := a.sendStoreMocksBatch(ctx, stagingID, item.seq, item.wireBytes, caps.encoding, instanceID)
+				item.wireBytes = nil
+				retriesUsed += retries
+				if restartReason != "" {
+					lastRestartReason = restartReason
+					needRestart = true
+					stopPrep()
+					break
+				}
+				if err != nil {
+					stopPrep()
+					a.abortStoreMocksBestEffort(stagingID)
+					return err
+				}
+				if item.largeBatch {
+					select {
+					case largeDone <- struct{}{}:
+					case <-prepCtx.Done():
+					}
+				}
+				totalRaw += item.rawBytes
+				totalWire += wireLen
+				batchesSent++
+			}
+			stopPrep()
+			if !needRestart && ctx.Err() != nil {
 				a.abortStoreMocksBestEffort(stagingID)
-				return fmt.Errorf("failed to send the mocks to the agent: %w", err)
+				return ctx.Err()
 			}
-			if rawBytes > storeMocksZstdReuseMaxBatchBytes {
-				releaseBatchZW()
-			}
-
-			wireLen := int64(len(wireBytes))
-			restartReason, retries, err := a.sendStoreMocksBatch(ctx, stagingID, seq, wireBytes, caps.encoding, instanceID)
-			wireBytes = nil
-			retriesUsed += retries
-			if restartReason != "" {
-				lastRestartReason = restartReason
-				needRestart = true
-				break
-			}
-			if err != nil {
-				a.abortStoreMocksBestEffort(stagingID)
-				return err
-			}
-
-			totalRaw += rawBytes
-			totalWire += wireLen
-			batchesSent++
-			pos += len(chunk)
 		}
-
-		releaseBatchZW()
 
 		if needRestart {
 			continue

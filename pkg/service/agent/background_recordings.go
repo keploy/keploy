@@ -251,6 +251,67 @@ func streamRecordedMerged(resident [][]*models.Mock, disks []*proxyPkg.DiskMocks
 			active = append(active, d)
 		}
 	}
+	// When merging multiple disk stores where all but at most one store are
+	// tiny (e.g. 4 unfiltered session mocks beside 30,000 per-test mocks), fold
+	// the tiny stores into sorted slices before/after the surviving disk so we
+	// avoid 30,000+ iter.Pull coroutine switches while preserving exact
+	// equal-timestamp tie-break order (res -> earlier disk -> later disk).
+	var resAfter []*models.Mock
+	if len(active) > 1 {
+		const tinyDiskFoldLimit = 64
+		largeIdx := -1
+		canFold := true
+		for i, d := range active {
+			if d.Len() > tinyDiskFoldLimit {
+				if largeIdx >= 0 {
+					canFold = false
+					break
+				}
+				largeIdx = i
+			}
+		}
+		if canFold {
+			foldedBefore := false
+			foldedAfter := false
+			for i, d := range active {
+				if i == largeIdx {
+					continue
+				}
+				dst := &res
+				if largeIdx >= 0 && i > largeIdx {
+					dst = &resAfter
+				}
+				if err := d.StreamRecordedRequestsOnly(func(dm *models.Mock) bool {
+					if dm != nil {
+						*dst = append(*dst, dm)
+					}
+					return true
+				}); err != nil {
+					return err
+				}
+				if dst == &res {
+					foldedBefore = true
+				} else {
+					foldedAfter = true
+				}
+			}
+			if foldedBefore {
+				slices.SortStableFunc(res, func(a, b *models.Mock) int {
+					return a.Spec.ReqTimestampMock.Compare(b.Spec.ReqTimestampMock)
+				})
+			}
+			if foldedAfter {
+				slices.SortStableFunc(resAfter, func(a, b *models.Mock) int {
+					return a.Spec.ReqTimestampMock.Compare(b.Spec.ReqTimestampMock)
+				})
+			}
+			if largeIdx >= 0 {
+				active = []*proxyPkg.DiskMocks{active[largeIdx]}
+			} else {
+				active = nil
+			}
+		}
+	}
 
 	if len(active) == 0 {
 		for _, mk := range res {
@@ -262,18 +323,37 @@ func streamRecordedMerged(resident [][]*models.Mock, disks []*proxyPkg.DiskMocks
 	}
 
 	if len(active) == 1 {
-		ri := 0
+		ri, ai := 0, 0
 		stopped := false
+		emitBefore := func(limit time.Time) bool {
+			for ri < len(res) || ai < len(resAfter) {
+				rOK := ri < len(res) && !res[ri].Spec.ReqTimestampMock.After(limit)
+				aOK := ai < len(resAfter) && resAfter[ai].Spec.ReqTimestampMock.Before(limit)
+				if !rOK && !aOK {
+					return true
+				}
+				if rOK && (!aOK || !res[ri].Spec.ReqTimestampMock.After(resAfter[ai].Spec.ReqTimestampMock)) {
+					if !visit(res[ri]) {
+						stopped = true
+						return false
+					}
+					ri++
+				} else {
+					if !visit(resAfter[ai]) {
+						stopped = true
+						return false
+					}
+					ai++
+				}
+			}
+			return true
+		}
 		err := active[0].StreamRecordedRequestsOnly(func(dm *models.Mock) bool {
 			if dm == nil {
 				return true
 			}
-			for ri < len(res) && !res[ri].Spec.ReqTimestampMock.After(dm.Spec.ReqTimestampMock) {
-				if !visit(res[ri]) {
-					stopped = true
-					return false
-				}
-				ri++
+			if !emitBefore(dm.Spec.ReqTimestampMock) {
+				return false
 			}
 			if !visit(dm) {
 				stopped = true
@@ -287,9 +367,17 @@ func streamRecordedMerged(resident [][]*models.Mock, disks []*proxyPkg.DiskMocks
 		if stopped {
 			return nil
 		}
-		for ; ri < len(res); ri++ {
-			if !visit(res[ri]) {
-				return nil
+		for ri < len(res) || ai < len(resAfter) {
+			if ri < len(res) && (ai >= len(resAfter) || !res[ri].Spec.ReqTimestampMock.After(resAfter[ai].Spec.ReqTimestampMock)) {
+				if !visit(res[ri]) {
+					return nil
+				}
+				ri++
+			} else {
+				if !visit(resAfter[ai]) {
+					return nil
+				}
+				ai++
 			}
 		}
 		return nil
