@@ -1775,4 +1775,104 @@ func TestMySQL_OutsidePauseGuard_OpenTestUUIDStatusOnlyCrossPauseAndInboundFilte
 			t.Fatalf("non-inbound filter value 50099 must answer, got ok=%v resp=%v err=%v", ok, resp, err)
 		}
 	})
+
+	t.Run("single_recording_plain_ok_update_with_mysql_status_info_repeats_in_own_pause", func(t *testing.T) {
+		mkUpdateMock := func(name, dbName string, jobID int, info string, lastID uint64, ts time.Time) *models.Mock {
+			q := fmt.Sprintf("UPDATE worker_jobs_single SET seen_at = '%s' WHERE job_id = %d",
+				ts.Format("2006-01-02 15:04:05"), jobID)
+			m := &models.Mock{
+				Version: models.GetVersion(),
+				Name:    name,
+				Kind:    models.MySQL,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						"connID":   "c-" + dbName,
+						"database": dbName,
+					},
+					MySQLRequests: []mysql.Request{nbQueryReq(q)},
+					MySQLResponses: []mysql.Response{{
+						PacketBundle: mysql.PacketBundle{
+							Header: &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 48, SequenceID: 1}, Type: "OK"},
+							Message: &mysql.OKPacket{
+								AffectedRows: 1,
+								LastInsertID: lastID,
+								StatusFlags:  0x0002,
+								Info:         info,
+							},
+						},
+					}},
+					ReqTimestampMock: ts,
+					ResTimestampMock: ts.Add(time.Millisecond),
+				},
+				TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest},
+			}
+			return m
+		}
+
+		for _, mode := range []struct {
+			name   string
+			proven bool
+		}{
+			{name: "default", proven: false},
+			{name: "proven", proven: true},
+		} {
+			t.Run(mode.name, func(t *testing.T) {
+				if mode.proven {
+					t.Setenv(provenswitch.Env, "1")
+				} else {
+					t.Setenv(provenswitch.Env, "")
+				}
+				recA := mkUpdateMock("upd-shop-a", "shop_a", 10, "Rows matched: 1  Changed: 1  Warnings: 0", 0, recBase.Add(2*time.Second))
+				recB := mkUpdateMock("upd-shop-b", "shop_b", 20, "Rows matched: 1  Changed: 1  Warnings: 0", 0, recBase.Add(2*time.Second+50*time.Millisecond))
+				// Negative control 1: non-zero LastInsertID carries data -> must NOT repeat.
+				recDataID := mkUpdateMock("upd-data-id", "shop_c", 30, "Rows matched: 1  Changed: 1  Warnings: 0", 101, recBase.Add(2*time.Second+100*time.Millisecond))
+				// Negative control 2: arbitrary non-status Info -> must NOT repeat.
+				recCustomInfo := mkUpdateMock("upd-custom-info", "shop_d", 40, "custom-payload-token", 0, recBase.Add(2*time.Second+150*time.Millisecond))
+
+				outside := []*models.Mock{recA, recB, recDataID, recCustomInfo}
+				mm, _, _ := setupPauseManager(t, true, recBase, outside)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+
+				send := func(dbName string, jobID int, ts time.Time) (*mysql.Response, bool) {
+					q := fmt.Sprintf("UPDATE worker_jobs_single SET seen_at = '%s' WHERE job_id = %d",
+						ts.Format("2006-01-02 15:04:05"), jobID)
+					dc := &wire.DecodeContext{Database: dbName}
+					resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), nbQueryReq(q), mm, dc)
+					if err != nil {
+						t.Fatalf("db=%s job=%d err=%v", dbName, jobID, err)
+					}
+					return resp, ok
+				}
+
+				if resp, ok := send("shop_a", 10, liveNow); !ok || resp == nil {
+					t.Fatalf("shop_a call 1: want ok, got ok=%v", ok)
+				}
+				if resp, ok := send("shop_b", 20, liveNow); !ok || resp == nil {
+					t.Fatalf("shop_b call 1: want ok, got ok=%v", ok)
+				}
+				// Extra call on shop_a in the same pause must repeat plain-OK (matches v3.13.23).
+				if resp, ok := send("shop_a", 10, liveNow.Add(time.Second)); !ok || resp == nil {
+					t.Fatalf("shop_a extra call 2 (MySQL Rows matched Info): want ok repeat, got ok=%v", ok)
+				}
+				// Wrong job_id on shop_a must still refuse.
+				if _, ok := send("shop_a", 99, liveNow.Add(2*time.Second)); ok {
+					t.Fatalf("shop_a unrecorded job_id=99 must refuse")
+				}
+				// LastInsertID != 0 answers once, refuses extra.
+				if resp, ok := send("shop_c", 30, liveNow); !ok || okLastIDOf(resp) != 101 {
+					t.Fatalf("shop_c call 1: want id=101, got ok=%v id=%d", ok, okLastIDOf(resp))
+				}
+				if _, ok := send("shop_c", 30, liveNow.Add(time.Second)); ok {
+					t.Fatalf("shop_c extra call 2 (LastInsertID=101) must refuse")
+				}
+				// Non-status custom Info answers once, refuses extra.
+				if _, ok := send("shop_d", 40, liveNow); !ok {
+					t.Fatalf("shop_d call 1: want ok")
+				}
+				if _, ok := send("shop_d", 40, liveNow.Add(time.Second)); ok {
+					t.Fatalf("shop_d extra call 2 (custom non-status Info) must refuse")
+				}
+			})
+		}
+	})
 }

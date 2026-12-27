@@ -272,8 +272,69 @@ func mysqlMockIsPlainOKNoData(m *models.Mock) bool {
 	if m == nil || len(m.Spec.MySQLResponses) != 1 || m.HasSpilledResponse() {
 		return false
 	}
-	okp, ok := m.Spec.MySQLResponses[0].Message.(*mysql.OKPacket)
-	return ok && okp != nil && okp.LastInsertID == 0 && okp.Info == ""
+	var lastID uint64
+	var info string
+	switch okp := m.Spec.MySQLResponses[0].Message.(type) {
+	case *mysql.OKPacket:
+		if okp == nil {
+			return false
+		}
+		lastID = okp.LastInsertID
+		info = okp.Info
+	case mysql.OKPacket:
+		lastID = okp.LastInsertID
+		info = okp.Info
+	default:
+		return false
+	}
+	return lastID == 0 && isMySQLPlainOKStatusInfo(info)
+}
+
+// isMySQLPlainOKStatusInfo reports whether info is empty or a standard MySQL
+// DML OK_Packet counter summary (e.g. "Rows matched: 1  Changed: 1  Warnings: 0"
+// or "Records: 2  Duplicates: 0  Warnings: 0"), carrying only row-count status
+// and never application row data.
+func isMySQLPlainOKStatusInfo(info string) bool {
+	if info == "" {
+		return true
+	}
+	s := strings.TrimSpace(info)
+	if !strings.HasPrefix(s, "Rows matched:") && !strings.HasPrefix(s, "Records:") {
+		return false
+	}
+	prefixes := [...]string{
+		"Rows matched:",
+		"Changed:",
+		"Warnings:",
+		"Records:",
+		"Duplicates:",
+		"Deleted:",
+		"Skipped:",
+	}
+	pairs := 0
+	for len(s) > 0 {
+		matched := false
+		for _, p := range prefixes {
+			if strings.HasPrefix(s, p) {
+				s = strings.TrimLeft(s[len(p):], " ")
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+		digits := 0
+		for digits < len(s) && s[digits] >= '0' && s[digits] <= '9' {
+			digits++
+		}
+		if digits == 0 {
+			return false
+		}
+		s = strings.TrimLeft(s[digits:], " ")
+		pairs++
+	}
+	return pairs >= 2
 }
 
 func mysqlClassifyOutsideSlotDiff(
