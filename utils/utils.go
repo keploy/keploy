@@ -689,11 +689,26 @@ func Recover(logger *zap.Logger) {
 }
 
 // GenerateGithubActions generates a GitHub Actions workflow file for Keploy in
-// .github/workflows of the current folder. A workflow already there is kept:
+// .github/workflows of the git repository keploy runs in, where GitHub reads
+// it, or of the current folder outside one. A workflow already there is kept:
 // every run with the flag set comes through here.
 func GenerateGithubActions(logger *zap.Logger, appCmd string) {
 	// Determine the path based on the alias "keploy"
 	logger.Debug("Generating GitHub Actions workflow file")
+	dir, err := WorkingDirectory()
+	if err != nil {
+		logger.Error("Error finding the folder for GitHub Actions workflow file", zap.Error(err))
+		return
+	}
+	top, _, _, ok := findGitRepository(dir, homeFolders())
+	if !ok {
+		top = dir
+	}
+	workDir := "./"
+	// top is dir or a folder above it, so Rel cannot fail.
+	if rel, _ := filepath.Rel(top, dir); rel != "." {
+		workDir += filepath.ToSlash(rel)
+	}
 	// Define the content of the GitHub Actions workflow file
 	actionsFileContent := `name: Keploy
 on:
@@ -711,13 +726,13 @@ jobs:
       - name: Test-Report
         uses: keploy/testgpt@main
         with:
-          working-directory: ./
+          working-directory: ` + strconv.Quote(workDir) + `
           keploy-path: ./
           command: ` + strconv.Quote(appCmd) + `
 `
 
 	// Define the file path where the GitHub Actions workflow file will be saved
-	filePath := filepath.Join(".github", "workflows", "keploy.yml")
+	filePath := filepath.Join(top, ".github", "workflows", "keploy.yml")
 
 	//create the file path
 	if err := MkdirAllForUser(logger, filepath.Dir(filePath), 0o755); err != nil {
