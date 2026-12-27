@@ -13,6 +13,16 @@ func StrictVisitCountForTest() int64 {
 	return strictVisits.Load()
 }
 
+// SetAfterOwnedExactPeekForTest installs an optional synchronization hook
+// fired right after peekNextOwnedExact and before fit checks.
+func SetAfterOwnedExactPeekForTest(fn func(pos int)) {
+	if fn == nil {
+		testAfterOwnedExactPeek.Store(nil)
+		return
+	}
+	testAfterOwnedExactPeek.Store(&fn)
+}
+
 // SetBeforeOwnedExactClaimForTest installs an optional synchronization hook
 // fired after fit checks pass and right before claimOwnedInFlight.
 func SetBeforeOwnedExactClaimForTest(fn func(pos int)) {
@@ -21,4 +31,10 @@ func SetBeforeOwnedExactClaimForTest(fn func(pos int)) {
 		return
 	}
 	testBeforeOwnedExactClaim.Store(&fn)
+}
+
+// OwnedExactFastHitsForTest returns how many calls were served by
+// tryPickOwnedExactUnbeatable.
+func OwnedExactFastHitsForTest() int64 {
+	return ownedExactFastHits.Load()
 }

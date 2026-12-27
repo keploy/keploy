@@ -243,13 +243,18 @@ func TestHTTPSame6000_InTest_ConcurrentDifferentCalls_NoOutOfOrderSkip(t *testin
 			mm.ServeExactTest("test-stock", owned)
 			h := httpparser.New(zap.NewNop())
 
-			// On round 0 install a tiny yield hook right before claimOwnedInFlight
-			// to widen the interleaving window deterministically.
+			// On round 0 install a tiny yield hook right after peekNextOwnedExact
+			// (before fit check) and right before claimOwnedInFlight to widen both
+			// interleaving windows deterministically.
 			if round == 0 {
+				httpparser.SetAfterOwnedExactPeekForTest(func(_ int) {
+					time.Sleep(time.Millisecond)
+				})
 				httpparser.SetBeforeOwnedExactClaimForTest(func(_ int) {
-					time.Sleep(2 * time.Millisecond)
+					time.Sleep(time.Millisecond)
 				})
 			} else {
+				httpparser.SetAfterOwnedExactPeekForTest(nil)
 				httpparser.SetBeforeOwnedExactClaimForTest(nil)
 			}
 
@@ -272,6 +277,7 @@ func TestHTTPSame6000_InTest_ConcurrentDifferentCalls_NoOutOfOrderSkip(t *testin
 			}()
 			close(start)
 			wg.Wait()
+			httpparser.SetAfterOwnedExactPeekForTest(nil)
 			httpparser.SetBeforeOwnedExactClaimForTest(nil)
 			mm.Close()
 
@@ -503,6 +509,151 @@ func TestHTTPSame6000_InTest_HeaderRankingCookieAABAndNPlusOne(t *testing.T) {
 			t.Fatalf("ConsumeReuse N+1 divergence:\nfast=%v used=%v\nfull=%v used=%v", fastN, fastNUsed, fullN, fullNUsed)
 		}
 	})
+
+	t.Run("changed_user_agent_uniform_6000_1c_and_200c", func(t *testing.T) {
+		const total = 6000
+		rawURL := "http://same6000.internal/own/ua-changed"
+		owned := make([]*models.Mock, total)
+		for i := 0; i < total; i++ {
+			m := makeSame6000InTestOwnMock(
+				fmt.Sprintf("ua-%04d", i),
+				rawURL,
+				fmt.Sprintf(`{"idx":%d}`, i),
+				baseAt.Add(time.Duration(i)*time.Microsecond),
+			)
+			m.Spec.HTTPReq.Header["User-Agent"] = "okhttp/4.12"
+			owned[i] = m
+		}
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SetExactMatching(true)
+		mm.SetMocksWithWindow(owned, nil, baseAt.Add(-time.Second), baseAt.Add(time.Hour))
+		mm.ServeExactTest("test-ua", owned)
+		h := httpparser.New(zap.NewNop())
+
+		liveHdr := map[string]string{"User-Agent": "okhttp/5.0"}
+		v0 := httpparser.StrictVisitCountForTest()
+		hits0 := httpparser.OwnedExactFastHitsForTest()
+		for i := 0; i < 20; i++ {
+			st, nm, _ := sendSame6000HTTPWithHeaders(t, h, mm, "GET", rawURL, "", liveHdr)
+			want := fmt.Sprintf("ua-%04d", i)
+			if st != 200 || nm != want {
+				t.Fatalf("UA-changed 1c call %d: got (%d %q), want (200 %s)", i, st, nm, want)
+			}
+		}
+		visits1c := httpparser.StrictVisitCountForTest() - v0
+		if visits1c > 40 {
+			t.Fatalf("UA-changed 1c scanned %d strictVisits; want <= 40", visits1c)
+		}
+
+		const conns = 200
+		startGate := make(chan struct{})
+		var (
+			wg    sync.WaitGroup
+			okCnt atomic.Int64
+			mu    sync.Mutex
+			seen  = make(map[string]int, conns)
+		)
+		v200 := httpparser.StrictVisitCountForTest()
+		for c := 0; c < conns; c++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-startGate
+				st, nm, _ := sendSame6000HTTPWithHeaders(t, h, mm, "GET", rawURL, "", liveHdr)
+				if st == 200 && nm != "" {
+					okCnt.Add(1)
+					mu.Lock()
+					seen[nm]++
+					mu.Unlock()
+				}
+			}()
+		}
+		close(startGate)
+		wg.Wait()
+		visits200c := httpparser.StrictVisitCountForTest() - v200
+		fastHits := httpparser.OwnedExactFastHitsForTest() - hits0
+		if okCnt.Load() != conns || len(seen) != conns {
+			t.Fatalf("UA-changed 200c: ok=%d/%d distinct=%d", okCnt.Load(), conns, len(seen))
+		}
+		if visits200c > 600 {
+			t.Fatalf("UA-changed 200c scanned %d strictVisits; want <= 600", visits200c)
+		}
+		if fastHits < 220 {
+			t.Fatalf("UA-changed fastHits=%d; want >= 220", fastHits)
+		}
+		t.Logf("IN_TEST_UA_CHANGED_6000: 1c_visits=%d 200c_visits=%d distinct=%d fast_hits=%d",
+			visits1c, visits200c, len(seen), fastHits)
+
+		// Verify parity with full path on a small uniform set with changed User-Agent.
+		runUA := func(bypass bool) ([]string, []string) {
+			httpparser.SetCompareBypassFastPathsForTest(bypass)
+			defer httpparser.SetCompareBypassFastPathsForTest(false)
+			sm := make([]*models.Mock, 6)
+			for i := 0; i < 6; i++ {
+				m := makeSame6000InTestOwnMock(fmt.Sprintf("uap-%d", i), rawURL, fmt.Sprintf(`{"i":%d}`, i), baseAt.Add(time.Duration(i)*time.Millisecond))
+				m.Spec.HTTPReq.Header["User-Agent"] = "okhttp/4.12"
+				sm[i] = m
+			}
+			mmP := proxy.NewMockManager(nil, nil, zap.NewNop())
+			defer mmP.Close()
+			mmP.ResetForReplaySession()
+			mmP.ArmSetFence()
+			mmP.SetExactMatching(true)
+			mmP.SetMocksWithWindow(sm, nil, baseAt.Add(-time.Second), baseAt.Add(time.Hour))
+			mmP.ServeExactTest("test-ua-par", sm)
+			hP := httpparser.New(zap.NewNop())
+			out := make([]string, 0, 6)
+			for i := 0; i < 6; i++ {
+				st, nm, b := sendSame6000HTTPWithHeaders(t, hP, mmP, "GET", rawURL, "", liveHdr)
+				out = append(out, fmt.Sprintf("%d|%s|%s", st, nm, b))
+			}
+			return out, consumedNamesSorted(mmP)
+		}
+		fOut, fUsed := runUA(false)
+		rOut, rUsed := runUA(true)
+		if !slices.Equal(fOut, rOut) || !slices.Equal(fUsed, rUsed) {
+			t.Fatalf("UA-changed parity divergence:\nfast=%v used=%v\nfull=%v used=%v", fOut, fUsed, rOut, rUsed)
+		}
+	})
+
+	t.Run("release_exact_test_giveback_resets_cursor", func(t *testing.T) {
+		rawURL := "http://same6000.internal/own/giveback"
+		owned := []*models.Mock{
+			makeSame6000InTestOwnMock("gb-0", rawURL, `{"i":0}`, baseAt),
+			makeSame6000InTestOwnMock("gb-1", rawURL, `{"i":1}`, baseAt.Add(time.Millisecond)),
+			makeSame6000InTestOwnMock("gb-2", rawURL, `{"i":2}`, baseAt.Add(2*time.Millisecond)),
+		}
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SetExactMatching(true)
+		mm.SetMocksWithWindow(owned, nil, baseAt.Add(-time.Second), baseAt.Add(time.Hour))
+		mm.ServeExactTest("test-gb", owned)
+		h := httpparser.New(zap.NewNop())
+
+		// Serve gb-0 before cutoff, then sleep briefly, mark cutoff, serve gb-1 after cutoff.
+		st0, nm0, _ := sendSame6000HTTP(t, h, mm, "GET", rawURL, "")
+		if st0 != 200 || nm0 != "gb-0" {
+			t.Fatalf("call 0 got (%d %q), want (200 gb-0)", st0, nm0)
+		}
+		time.Sleep(15 * time.Millisecond)
+		cutoff := time.Now()
+		time.Sleep(15 * time.Millisecond)
+		st1, nm1, _ := sendSame6000HTTP(t, h, mm, "GET", rawURL, "")
+		if st1 != 200 || nm1 != "gb-1" {
+			t.Fatalf("call 1 got (%d %q), want (200 gb-1)", st1, nm1)
+		}
+		// ReleaseExactTest reclaims gb-0 (consumed before cutoff) while gb-1 stays consumed.
+		mm.ReleaseExactTest("test-gb", cutoff)
+		st2, nm2, _ := sendSame6000HTTP(t, h, mm, "GET", rawURL, "")
+		if st2 != 200 || nm2 != "gb-0" {
+			t.Fatalf("after giveback got (%d %q), want (200 gb-0) rather than skipping to gb-2", st2, nm2)
+		}
+	})
 }
 
 // TestHTTPSame6000_InTestFastEqualsFull_Parity verifies that the in-test owned
@@ -633,6 +784,8 @@ func TestHTTPSame6000_InTestFastEqualsFull_RandomParity(t *testing.T) {
 
 	sizes := []int{2, 5, 16, 40, 120, 300}
 	totalCalls := 0
+	mismatches := 0
+	var totalFastHits int64
 	baseAt := time.Date(2026, 12, 27, 9, 45, 0, 0, time.UTC)
 
 	for si, sz := range sizes {
@@ -743,19 +896,253 @@ func TestHTTPSame6000_InTestFastEqualsFull_RandomParity(t *testing.T) {
 				return out, consumedNamesSorted(mm)
 			}
 
+			hitsBefore := httpparser.OwnedExactFastHitsForTest()
 			fastOut, fastUsed := run(false)
+			sizeFastHits := httpparser.OwnedExactFastHitsForTest() - hitsBefore
+			totalFastHits += sizeFastHits
 			fullOut, fullUsed := run(true)
 			for i := range fastOut {
 				if fastOut[i] != fullOut[i] {
+					mismatches++
 					t.Fatalf("size=%d call=%d (%s hdr=%v) divergence:\nfast=%q\nfull=%q",
 						sz, i, calls[i].url, calls[i].headers, fastOut[i], fullOut[i])
 				}
 			}
 			if !slices.Equal(fastUsed, fullUsed) {
+				mismatches++
 				t.Fatalf("size=%d consumed set divergence:\nfast=%v\nfull=%v", sz, fastUsed, fullUsed)
 			}
+			if sz >= 16 && sizeFastHits == 0 {
+				t.Fatalf("size=%d: shortcut served 0 calls; want > 0", sz)
+			}
+			t.Logf("size=%d calls=%d fast_hits=%d", sz, len(calls), sizeFastHits)
 			totalCalls += len(calls)
 		})
 	}
-	t.Logf("IN_TEST_RANDOM_FAST_VS_FULL total_calls=%d mismatches=0 sizes=%v", totalCalls, sizes)
+	if totalFastHits == 0 {
+		t.Fatalf("random parity served 0 fast hits across all sizes")
+	}
+	t.Logf("IN_TEST_RANDOM_FAST_VS_FULL total_calls=%d fast_hits=%d mismatches=%d sizes=%v", totalCalls, totalFastHits, mismatches, sizes)
+}
+
+// TestHTTPSame6000_InTest_RefusalListNonEqualCases verifies that every added
+// decline/guard in the R1-R3 delta (strict_index.go and owned_index.go) never
+// introduces a new refusal or changes an answer relative to the unchanged full
+// path across non-equal calls: a fresh NEW UUID, a moved wall-clock time
+// (Date header and timestamp query), one call MORE than recorded (N+1), and
+// mixed-header / login-diff / boot-epoch calls across all three replay scopes
+// (at startup, between tests, and inside an open test).
+func TestHTTPSame6000_InTest_RefusalListNonEqualCases(t *testing.T) {
+	prevVerify := integrations.ExactViewVerify.Swap(false)
+	t.Cleanup(func() { integrations.ExactViewVerify.Store(prevVerify) })
+
+	baseAt := time.Date(2025, 4, 1, 10, 0, 0, 0, time.UTC)
+
+	type liveCall struct {
+		label   string
+		url     string
+		headers map[string]string
+	}
+	type scopeSpec struct {
+		name           string
+		openTest       bool
+		seedStartup    bool
+		withBootEpochs bool
+	}
+
+	scopes := []scopeSpec{
+		{name: "open_test", openTest: true},
+		{name: "open_test_with_startup_cutoff_and_boot_epoch", openTest: true, seedStartup: true, withBootEpochs: true},
+		{name: "between_tests", openTest: false},
+		{name: "at_startup", openTest: false, seedStartup: true, withBootEpochs: true},
+	}
+
+	calls := []liveCall{
+		// Exact equal baseline call to verify fast path engages in open_test.
+		{
+			label: "equal_baseline_1",
+			url:   "http://pay.local/v1/items?sku=alpha",
+			headers: map[string]string{
+				"User-Agent": "okhttp/4.12",
+				"X-Currency": "USD",
+			},
+		},
+		// Changed ordinary header (User-Agent after library upgrade).
+		{
+			label: "changed_user_agent",
+			url:   "http://pay.local/v1/items?sku=alpha",
+			headers: map[string]string{
+				"User-Agent": "okhttp/5.0",
+				"X-Currency": "USD",
+			},
+		},
+		// Fresh NEW UUID in path and header (never recorded).
+		{
+			label: "new_uuid_in_path_and_header",
+			url:   "http://pay.local/v1/orders/9f4a8e2c-7b1d-4e3a-9c5f-123456789abc",
+			headers: map[string]string{
+				"User-Agent":   "okhttp/4.12",
+				"X-Request-Id": "7c2e1a9d-3f4b-4a8e-8d1c-9876543210fe",
+			},
+		},
+		// Fresh NEW UUID on the recorded route (query param + custom header).
+		{
+			label: "new_uuid_on_recorded_route",
+			url:   "http://pay.local/v1/items?sku=alpha&req=9f4a8e2c-7b1d-4e3a-9c5f-123456789abc",
+			headers: map[string]string{
+				"User-Agent": "okhttp/4.12",
+				"X-Order-Id": "11111111-2222-4333-8444-555555555555",
+			},
+		},
+		// Moved wall-clock time (Date header + query timestamp moved >1 year).
+		{
+			label: "moved_time_date_header_and_query",
+			url:   "http://pay.local/v1/items?sku=alpha&ts=2026-12-27T16:00:00Z",
+			headers: map[string]string{
+				"User-Agent": "okhttp/4.12",
+				"Date":       "Sun, 27 Dec 2026 16:00:00 GMT",
+				"X-Currency": "USD",
+			},
+		},
+		// Moved wall-clock Date header on identical recorded URL (exercises strict_index.go:1218).
+		{
+			label: "moved_time_date_header_same_url",
+			url:   "http://pay.local/v1/items?sku=alpha",
+			headers: map[string]string{
+				"User-Agent": "okhttp/4.12",
+				"Date":       "Sun, 27 Dec 2026 16:00:00 GMT",
+				"X-Currency": "USD",
+			},
+		},
+		// Login header diff (declines fast path cleanly to full path).
+		{
+			label: "changed_login_bearer",
+			url:   "http://pay.local/v1/items?sku=alpha",
+			headers: map[string]string{
+				"User-Agent":    "okhttp/4.12",
+				"Authorization": "Bearer rotated-live-token",
+				"X-Currency":    "USD",
+			},
+		},
+		// One call MORE than recorded (N+1 exhaustion on /v1/nplus1 where N=2).
+		{
+			label: "nplus1_call_1",
+			url:   "http://pay.local/v1/nplus1",
+			headers: map[string]string{
+				"User-Agent": "okhttp/4.12",
+			},
+		},
+		{
+			label: "nplus1_call_2",
+			url:   "http://pay.local/v1/nplus1",
+			headers: map[string]string{
+				"User-Agent": "okhttp/4.12",
+			},
+		},
+		{
+			label: "nplus1_call_3_one_more_than_recorded",
+			url:   "http://pay.local/v1/nplus1",
+			headers: map[string]string{
+				"User-Agent": "okhttp/4.12",
+			},
+		},
+	}
+
+	buildMocks := func(sc scopeSpec) ([]*models.Mock, []*models.Mock) {
+		var owned, shared []*models.Mock
+		mk := func(name, rawURL, resp string, hdr map[string]string, off time.Duration, epoch string) *models.Mock {
+			var m *models.Mock
+			if sc.openTest {
+				m = makeSame6000InTestOwnMock(name, rawURL, resp, baseAt.Add(off))
+			} else {
+				m = makeSame6000HTTPMock(name, "GET", rawURL, "", resp, baseAt.Add(off), models.ConsumeReuse)
+				m.TestModeInfo.Lifetime = models.LifetimeSession
+				m.TestModeInfo.LifetimeDerived = true
+			}
+			for k, v := range hdr {
+				m.Spec.HTTPReq.Header[k] = v
+			}
+			if sc.withBootEpochs && epoch != "" {
+				if m.Spec.Metadata == nil {
+					m.Spec.Metadata = map[string]string{}
+				}
+				m.Spec.Metadata[models.BootEpochMetadataKey] = epoch
+			}
+			return m
+		}
+
+		// 3 recordings on /v1/items?sku=alpha (mixed X-Currency + Date recorded in 2025).
+		items := []*models.Mock{
+			mk("item-usd-0", "http://pay.local/v1/items?sku=alpha", "usd-0", map[string]string{
+				"User-Agent": "okhttp/4.12", "X-Currency": "USD", "Date": "Tue, 01 Apr 2025 10:00:00 GMT",
+			}, 1*time.Millisecond, "1"),
+			mk("item-eur-1", "http://pay.local/v1/items?sku=alpha", "eur-1", map[string]string{
+				"User-Agent": "okhttp/4.12", "X-Currency": "EUR", "Date": "Tue, 01 Apr 2025 10:00:01 GMT",
+			}, 2*time.Millisecond, "2"),
+			mk("item-usd-2", "http://pay.local/v1/items?sku=alpha", "usd-2", map[string]string{
+				"User-Agent": "okhttp/4.12", "X-Currency": "USD", "Date": "Tue, 01 Apr 2025 10:00:02 GMT",
+			}, 3*time.Millisecond, "1"),
+			mk("order-rec-0", "http://pay.local/v1/orders/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", "ord-0", map[string]string{
+				"User-Agent": "okhttp/4.12",
+			}, 4*time.Millisecond, "1"),
+			mk("nplus1-0", "http://pay.local/v1/nplus1", "np-0", map[string]string{
+				"User-Agent": "okhttp/4.12",
+			}, 5*time.Millisecond, "1"),
+			mk("nplus1-1", "http://pay.local/v1/nplus1", "np-1", map[string]string{
+				"User-Agent": "okhttp/4.12",
+			}, 6*time.Millisecond, "1"),
+		}
+		if sc.openTest {
+			owned = items
+		} else {
+			shared = items
+		}
+		return owned, shared
+	}
+
+	totalChecked := 0
+	for _, sc := range scopes {
+		sc := sc
+		t.Run(sc.name, func(t *testing.T) {
+			run := func(bypass bool) ([]string, []string) {
+				httpparser.SetCompareBypassFastPathsForTest(bypass)
+				defer httpparser.SetCompareBypassFastPathsForTest(false)
+
+				owned, shared := buildMocks(sc)
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				defer mm.Close()
+				mm.ResetForReplaySession()
+				mm.ArmSetFence()
+				mm.SetExactMatching(true)
+				if sc.seedStartup {
+					mm.SeedStartupCutoff(baseAt.Add(10 * time.Millisecond))
+				}
+				mm.SetMocksWithWindow(owned, shared, baseAt.Add(-time.Second), baseAt.Add(time.Hour))
+				if sc.openTest {
+					mm.ServeExactTest("test-refusal-list", owned)
+				}
+
+				h := httpparser.New(zap.NewNop())
+				out := make([]string, 0, len(calls))
+				for _, c := range calls {
+					st, nm, body := sendSame6000HTTPWithHeaders(t, h, mm, "GET", c.url, "", c.headers)
+					out = append(out, fmt.Sprintf("%s=>%d|%s|%s", c.label, st, nm, body))
+				}
+				return out, consumedNamesSorted(mm)
+			}
+
+			fastOut, fastUsed := run(false)
+			fullOut, fullUsed := run(true)
+			for i := range fastOut {
+				if fastOut[i] != fullOut[i] {
+					t.Fatalf("scope=%s call=%s divergence:\nfast=%q\nfull=%q", sc.name, calls[i].label, fastOut[i], fullOut[i])
+				}
+			}
+			if !slices.Equal(fastUsed, fullUsed) {
+				t.Fatalf("scope=%s consumed set divergence:\nfast=%v\nfull=%v", sc.name, fastUsed, fullUsed)
+			}
+			totalChecked += len(calls)
+		})
+	}
+	t.Logf("IN_TEST_REFUSAL_LIST_NON_EQUAL scopes=%d calls=%d mismatches=0", len(scopes), totalChecked)
 }
