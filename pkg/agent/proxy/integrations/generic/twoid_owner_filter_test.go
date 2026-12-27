@@ -1,0 +1,352 @@
+package generic_test
+
+import (
+	"context"
+	"encoding/binary"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"go.keploy.io/server/v3/pkg/agent/proxy"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/generic"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
+)
+
+// mkTDSExecSQLThreeParams builds a real MS-TDS RPC (0x03) sp_executesql packet
+// with 3 parameters (@p1 int or nvarchar, @p2 nvarchar timestamp, @p3 int seq),
+// matching the go-mssqldb wire layout used by twoid.
+func mkTDSExecSQLThreeParams(sqlText string, p1IsInt bool, p1Int int64, p1Str, p2TS string, p3Seq int64) []byte {
+	encodeU16 := func(s string) []byte {
+		out := make([]byte, 0, len(s)*2)
+		for _, r := range s {
+			out = append(out, byte(r), byte(r>>8))
+		}
+		return out
+	}
+	appendNVar := func(dst []byte, name, val string) []byte {
+		dst = append(dst, byte(len(name)))
+		dst = append(dst, encodeU16(name)...)
+		dst = append(dst, 0x00, 0xe7)
+		u := encodeU16(val)
+		var ml [2]byte
+		binary.LittleEndian.PutUint16(ml[:], 4000)
+		dst = append(dst, ml[:]...)
+		dst = append(dst, 0x09, 0x04, 0xd0, 0x00, 0x34)
+		var vl [2]byte
+		binary.LittleEndian.PutUint16(vl[:], uint16(len(u)))
+		dst = append(dst, vl[:]...)
+		return append(dst, u...)
+	}
+	appendInt64 := func(dst []byte, name string, val int64) []byte {
+		dst = append(dst, byte(len(name)))
+		dst = append(dst, encodeU16(name)...)
+		dst = append(dst, 0x00, 0x26, 0x08, 0x08) // INTNTYPE max=8 len=8
+		var buf [8]byte
+		binary.LittleEndian.PutUint64(buf[:], uint64(val))
+		return append(dst, buf[:]...)
+	}
+
+	body := make([]byte, 22)
+	binary.LittleEndian.PutUint32(body[0:4], 22)
+	binary.LittleEndian.PutUint32(body[4:8], 18)
+	binary.LittleEndian.PutUint16(body[8:10], 2)
+	body = append(body, 0xff, 0xff, 0x0a, 0x00, 0x00, 0x00) // sp_executesql (10)
+	body = appendNVar(body, "", sqlText)
+	decl := "@p1 nvarchar(4000),@p2 nvarchar(4000),@p3 bigint"
+	if p1IsInt {
+		decl = "@p1 bigint,@p2 nvarchar(4000),@p3 bigint"
+	}
+	body = appendNVar(body, "", decl)
+	if p1IsInt {
+		body = appendInt64(body, "@p1", p1Int)
+	} else {
+		body = appendNVar(body, "@p1", p1Str)
+	}
+	body = appendNVar(body, "@p2", p2TS)
+	body = appendInt64(body, "@p3", p3Seq)
+
+	pkt := make([]byte, 8+len(body))
+	pkt[0] = 0x03
+	pkt[1] = 0x01
+	binary.BigEndian.PutUint16(pkt[2:4], uint16(len(pkt)))
+	pkt[6] = 0x01
+	copy(pkt[8:], body)
+	return pkt
+}
+
+func mkTwoIDRowResp(tag string) []byte {
+	return append([]byte{0x04, 0x01, 0x00, 0x18, 0x00, 0x33, 0x01, 0x00, 0x81, 0x01, 0x00, 0xD1}, []byte(tag)...)
+}
+
+// TestGeneric_TwoID_StartWrite_PartAndUUID_NoSwaps reproduces the exact twoid
+// SQL Server start.{part,uuid}.write swap (recorded A,A,B,B; replayed B,A,A,B
+// with moved timestamp and fresh seq) and verifies 0 swaps once wired to
+// integrations.FilterOutsideFieldOwners.
+func TestGeneric_TwoID_StartWrite_PartAndUUID_NoSwaps(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	liveBase := base.Add(2*time.Hour + 30*time.Minute)
+
+	const (
+		uuidA = "4a7e1c2b-9f3d-4b8a-81e5-2c6d9a0f4b11"
+		uuidB = "8d3f5a9c-2e7b-4c1f-9a4e-7b2c5d8e1a22"
+	)
+
+	for _, mode := range []struct {
+		name  string
+		sql   string
+		isInt bool
+		aInt  int64
+		bInt  int64
+		aStr  string
+		bStr  string
+	}{
+		{
+			name:  "start_part_write_BAAB",
+			sql:   "INSERT INTO twoid_part_log(partition_id, ts, seq) OUTPUT INSERTED.n VALUES (@p1, @p2, @p3)",
+			isInt: true,
+			aInt:  1,
+			bInt:  2,
+		},
+		{
+			name:  "start_uuid_write_BAAB",
+			sql:   "INSERT INTO twoid_uuid_log(tenant, ts, seq) OUTPUT INSERTED.n VALUES (@p1, @p2, @p3)",
+			isInt: false,
+			aStr:  uuidA,
+			bStr:  uuidB,
+		},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			mkReq := func(worker string, ts time.Time, seq int64) []byte {
+				pInt, pStr := mode.aInt, mode.aStr
+				if worker == "B" {
+					pInt, pStr = mode.bInt, mode.bStr
+				}
+				return mkTDSExecSQLThreeParams(mode.sql, mode.isInt, pInt, pStr, ts.Format(time.RFC3339), seq)
+			}
+			// Recorded in Pause 0 in order A, A, B, B with seq 105..108.
+			a1 := mkFinalReviewBinMock("p0-a1", mkReq("A", base.Add(1*time.Second), 105), mkTwoIDRowResp("worker-A-1"), base.Add(1*time.Second), models.LifetimeSession)
+			a2 := mkFinalReviewBinMock("p0-a2", mkReq("A", base.Add(2*time.Second), 106), mkTwoIDRowResp("worker-A-2"), base.Add(2*time.Second), models.LifetimeSession)
+			b1 := mkFinalReviewBinMock("p0-b1", mkReq("B", base.Add(3*time.Second), 107), mkTwoIDRowResp("worker-B-1"), base.Add(3*time.Second), models.LifetimeSession)
+			b2 := mkFinalReviewBinMock("p0-b2", mkReq("B", base.Add(4*time.Second), 108), mkTwoIDRowResp("worker-B-2"), base.Add(4*time.Second), models.LifetimeSession)
+			t1Own := mkFinalReviewBinMock("t1-own", []byte("SELECT 1\n"), []byte("1"), base.Add(12*time.Second), models.LifetimePerTest)
+			t1Own.TestModeInfo.IsFiltered = true
+
+			pool := []*models.Mock{a1, a2, b1, b2}
+			names := []string{a1.Name, a2.Name, b1.Name, b2.Name}
+
+			mm := proxy.NewMockManager(nil, nil, logger)
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveBase, true })
+			seedGenericPauseSchedule(mm, base, []time.Duration{10 * time.Second}, 5*time.Second)
+			mm.SetMocksWithWindow([]*models.Mock{t1Own}, pool, models.BaseTime, base.Add(3*time.Hour))
+			mm.ServeExactPool(models.PoolKeyNone, names)
+
+			// Replayed in order B, A, A, B with moved ts and fresh seq 5005..5008.
+			steps := []struct {
+				worker string
+				want   string
+				seq    int64
+			}{
+				{worker: "B", want: "worker-B-1", seq: 5005},
+				{worker: "A", want: "worker-A-1", seq: 5006},
+				{worker: "A", want: "worker-A-2", seq: 5007},
+				{worker: "B", want: "worker-B-2", seq: 5008},
+			}
+			for i, st := range steps {
+				live := mkReq(st.worker, liveBase.Add(time.Duration(i+1)*time.Second), st.seq)
+				ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{live}, mm)
+				if err != nil || !ok {
+					t.Fatalf("step %d (%s): expected serve, got ok=%v err=%v", i, st.worker, ok, err)
+				}
+				got := decodeGenericRespData(t, resp)
+				if !strings.Contains(got, st.want) {
+					t.Fatalf("step %d (%s): SWAP! got %q, want substring %q", i, st.worker, got, st.want)
+				}
+			}
+		})
+	}
+}
+
+// TestGeneric_TwoID_StrongUUIDExhausted_And_WeakPartitionFallback verifies:
+//   - Two tenants with constant UUIDs (STRONG): once tenant A's recordings are
+//     used up, an extra call for tenant A does NOT steal tenant B's unused
+//     recording.
+//   - Two workers with numbers (WEAK): once worker A's recordings are used up,
+//     weak filtering abstains and does NOT manufacture a refusal when worker B
+//     has an unused recording (known limit B).
+func TestGeneric_TwoID_StrongUUIDExhausted_And_WeakPartitionFallback(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	liveBase := base.Add(2*time.Hour + 30*time.Minute)
+
+	const (
+		uuidA = "4a7e1c2b-9f3d-4b8a-81e5-2c6d9a0f4b11"
+		uuidB = "8d3f5a9c-2e7b-4c1f-9a4e-7b2c5d8e1a22"
+	)
+
+	t.Run("strong_uuid_own_used_up_does_not_steal_other_tenant", func(t *testing.T) {
+		sql := "INSERT INTO twoid_uuid_log(tenant, ts, seq) OUTPUT INSERTED.n VALUES (@p1, @p2, @p3)"
+		mkReq := func(u string, ts time.Time, seq int64) []byte {
+			return mkTDSExecSQLThreeParams(sql, false, 0, u, ts.Format(time.RFC3339), seq)
+		}
+		a1 := mkFinalReviewBinMock("p0-u-a1", mkReq(uuidA, base.Add(1*time.Second), 101), mkTwoIDRowResp("tenant-A-1"), base.Add(1*time.Second), models.LifetimeSession)
+		b1 := mkFinalReviewBinMock("p0-u-b1", mkReq(uuidB, base.Add(2*time.Second), 102), mkTwoIDRowResp("tenant-B-1"), base.Add(2*time.Second), models.LifetimeSession)
+		t1Own := mkFinalReviewBinMock("t1-own", []byte("SELECT 1\n"), []byte("1"), base.Add(12*time.Second), models.LifetimePerTest)
+		t1Own.TestModeInfo.IsFiltered = true
+
+		pool := []*models.Mock{a1, b1}
+		names := []string{a1.Name, b1.Name}
+
+		mm := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveBase, true })
+		seedGenericPauseSchedule(mm, base, []time.Duration{10 * time.Second}, 5*time.Second)
+		mm.SetMocksWithWindow([]*models.Mock{t1Own}, pool, models.BaseTime, base.Add(3*time.Hour))
+		mm.ServeExactPool(models.PoolKeyNone, names)
+
+		// First A gets tenant-A-1.
+		ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkReq(uuidA, liveBase.Add(1*time.Second), 5001)}, mm)
+		if err != nil || !ok || !strings.Contains(decodeGenericRespData(t, resp), "tenant-A-1") {
+			t.Fatalf("first A failed: ok=%v resp=%q err=%v", ok, decodeGenericRespData(t, resp), err)
+		}
+		// Second A (own used up, B still unused): MUST NOT get tenant-B-1!
+		ok2, resp2, err2 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkReq(uuidA, liveBase.Add(2*time.Second), 5002)}, mm)
+		if err2 != nil {
+			t.Fatalf("second A error: %v", err2)
+		}
+		if ok2 && strings.Contains(decodeGenericRespData(t, resp2), "tenant-B-1") {
+			t.Fatalf("exhausted strong UUID tenant A MUST NOT steal tenant B's recording, got %q", decodeGenericRespData(t, resp2))
+		}
+		// B still gets tenant-B-1.
+		ok3, resp3, err3 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkReq(uuidB, liveBase.Add(3*time.Second), 5003)}, mm)
+		if err3 != nil || !ok3 || !strings.Contains(decodeGenericRespData(t, resp3), "tenant-B-1") {
+			t.Fatalf("B after exhausted A MUST still get tenant-B-1: ok=%v resp=%q err=%v", ok3, decodeGenericRespData(t, resp3), err3)
+		}
+	})
+
+	t.Run("weak_partition_own_used_up_never_refuses_while_unused_exists", func(t *testing.T) {
+		sql := "INSERT INTO twoid_part_log(partition_id, ts, seq) OUTPUT INSERTED.n VALUES (@p1, @p2, @p3)"
+		mkReq := func(part int64, ts time.Time, seq int64) []byte {
+			return mkTDSExecSQLThreeParams(sql, true, part, "", ts.Format(time.RFC3339), seq)
+		}
+		a1 := mkFinalReviewBinMock("p0-p-a1", mkReq(1, base.Add(1*time.Second), 101), mkTwoIDRowResp("part-1-row"), base.Add(1*time.Second), models.LifetimeSession)
+		b1 := mkFinalReviewBinMock("p0-p-b1", mkReq(2, base.Add(2*time.Second), 102), mkTwoIDRowResp("part-2-row"), base.Add(2*time.Second), models.LifetimeSession)
+		t1Own := mkFinalReviewBinMock("t1-own", []byte("SELECT 1\n"), []byte("1"), base.Add(12*time.Second), models.LifetimePerTest)
+		t1Own.TestModeInfo.IsFiltered = true
+
+		pool := []*models.Mock{a1, b1}
+		names := []string{a1.Name, b1.Name}
+
+		mm := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveBase, true })
+		seedGenericPauseSchedule(mm, base, []time.Duration{10 * time.Second}, 5*time.Second)
+		mm.SetMocksWithWindow([]*models.Mock{t1Own}, pool, models.BaseTime, base.Add(3*time.Hour))
+		mm.ServeExactPool(models.PoolKeyNone, names)
+
+		// First A gets part-1-row.
+		ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkReq(1, liveBase.Add(1*time.Second), 5001)}, mm)
+		if err != nil || !ok || !strings.Contains(decodeGenericRespData(t, resp), "part-1-row") {
+			t.Fatalf("first part-1 failed: ok=%v resp=%q err=%v", ok, decodeGenericRespData(t, resp), err)
+		}
+		// Extra A when own recordings are used up: WEAK filter abstains so it
+		// never manufactures a refusal while an unused recording remains.
+		ok2, _, err2 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkReq(1, liveBase.Add(2*time.Second), 5002)}, mm)
+		if err2 != nil || !ok2 {
+			t.Fatalf("extra weak partition call MUST NOT be refused by weak owner filter: ok=%v err=%v", ok2, err2)
+		}
+	})
+}
+
+// TestGeneric_TwoID_ConcurrentTwoCallers_Race exercises two concurrent callers
+// at the exact same moment under -race (both A+B concurrently and two A callers
+// racing for A1/A2 with lost-claim fresh-list retry).
+func TestGeneric_TwoID_ConcurrentTwoCallers_Race(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	liveBase := base.Add(2*time.Hour + 30*time.Minute)
+
+	sql := "INSERT INTO twoid_part_log(partition_id, ts, seq) OUTPUT INSERTED.n VALUES (@p1, @p2, @p3)"
+	mkReq := func(part int64, ts time.Time, seq int64) []byte {
+		return mkTDSExecSQLThreeParams(sql, true, part, "", ts.Format(time.RFC3339), seq)
+	}
+
+	a1 := mkFinalReviewBinMock("c-a1", mkReq(1, base.Add(1*time.Second), 101), mkTwoIDRowResp("worker-A-1"), base.Add(1*time.Second), models.LifetimeSession)
+	a2 := mkFinalReviewBinMock("c-a2", mkReq(1, base.Add(2*time.Second), 102), mkTwoIDRowResp("worker-A-2"), base.Add(2*time.Second), models.LifetimeSession)
+	b1 := mkFinalReviewBinMock("c-b1", mkReq(2, base.Add(3*time.Second), 103), mkTwoIDRowResp("worker-B-1"), base.Add(3*time.Second), models.LifetimeSession)
+	b2 := mkFinalReviewBinMock("c-b2", mkReq(2, base.Add(4*time.Second), 104), mkTwoIDRowResp("worker-B-2"), base.Add(4*time.Second), models.LifetimeSession)
+	t1Own := mkFinalReviewBinMock("t1-own", []byte("SELECT 1\n"), []byte("1"), base.Add(12*time.Second), models.LifetimePerTest)
+	t1Own.TestModeInfo.IsFiltered = true
+
+	pool := []*models.Mock{a1, a2, b1, b2}
+	names := []string{a1.Name, a2.Name, b1.Name, b2.Name}
+
+	mm := proxy.NewMockManager(nil, nil, logger)
+	t.Cleanup(mm.Close)
+	mm.SetExactMatching(true)
+	mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveBase, true })
+	seedGenericPauseSchedule(mm, base, []time.Duration{10 * time.Second}, 5*time.Second)
+	mm.SetMocksWithWindow([]*models.Mock{t1Own}, pool, models.BaseTime, base.Add(3*time.Hour))
+	mm.ServeExactPool(models.PoolKeyNone, names)
+
+	type callSpec struct {
+		part int64
+		seq  int64
+		want string
+	}
+	specs := []callSpec{
+		{part: 2, seq: 5001, want: "worker-B-"},
+		{part: 1, seq: 5002, want: "worker-A-"},
+		{part: 1, seq: 5003, want: "worker-A-"},
+		{part: 2, seq: 5004, want: "worker-B-"},
+	}
+
+	start := make(chan struct{})
+	results := make([]string, len(specs))
+	errs := make([]error, len(specs))
+	var wg sync.WaitGroup
+	for i, sp := range specs {
+		wg.Add(1)
+		go func(idx int, s callSpec) {
+			defer wg.Done()
+			<-start
+			live := mkReq(s.part, liveBase.Add(time.Duration(idx+1)*time.Second), s.seq)
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{live}, mm)
+			if err != nil {
+				errs[idx] = err
+				return
+			}
+			if !ok {
+				errs[idx] = fmt.Errorf("caller %d (part=%d) refused", idx, s.part)
+				return
+			}
+			results[idx] = decodeGenericRespData(t, resp)
+		}(i, sp)
+	}
+	close(start)
+	wg.Wait()
+
+	seen := make(map[string]int, len(specs))
+	for i, sp := range specs {
+		if errs[i] != nil {
+			t.Fatalf("caller %d error: %v", i, errs[i])
+		}
+		if !strings.Contains(results[i], sp.want) {
+			t.Fatalf("caller %d (part=%d): SWAP! got %q, want %q", i, sp.part, results[i], sp.want)
+		}
+		seen[results[i]]++
+		if seen[results[i]] > 1 {
+			t.Fatalf("caller %d: duplicate recording served: %q", i, results[i])
+		}
+	}
+}

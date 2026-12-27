@@ -7,9 +7,11 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"sort"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
@@ -1039,6 +1041,149 @@ func matchOutsideChangedWrite(
 		}
 	}
 
+	parserFits := func(m *models.Mock) bool {
+		if !fitSet[m] {
+			return false
+		}
+		if inOpenTest && hasCleanFit {
+			sc := scoredByMock[m]
+			return sc.byNoise || sc.res.unclearCount == 0
+		}
+		return true
+	}
+
+	// Shared exact-field-owner filter (integrations.FilterOutsideFieldOwners):
+	//   - When parser-fit candidates >= 2, pass ONLY parser-fitting recordings
+	//     and narrow Fits(c) = parserFits(c) && (!ownerDecided || ownerFit[c]).
+	//   - Between tests when len(fits) == 0 and >= 2 non-blocked shape
+	//     candidates exist (e.g. a moving counter prevented dynamic fit while
+	//     partition/tenant IDs distinguish workers), run the same filter so
+	//     worker A never swaps with worker B while keeping weak-field abstain
+	//     intact.
+	var ownerDecided bool
+	var ownerAllowed map[*models.Mock]bool
+	liveOwnerFields, liveOwnerFieldNames := extractGenericOutsideOwnerFields(liveRaw)
+	if len(liveOwnerFields) > 0 && len(shapeCands) >= 2 {
+		curPause, sched, hasSched := integrations.CurrentPauseIndex(root)
+		appStartCutoff := genericAppStartCutoff(mockDb)
+		fieldCache := make(map[*models.Mock]map[string]string, len(shapeCands))
+		valueAt := func(m *models.Mock, path string) (string, bool) {
+			if m == nil {
+				return "", false
+			}
+			fm, ok := fieldCache[m]
+			if !ok {
+				if raw, okR := mockRecordedRawBounded(m); okR {
+					fm, _ = extractGenericOutsideOwnerFields(raw)
+				}
+				fieldCache[m] = fm
+			}
+			v, exists := fm[path]
+			return v, exists
+		}
+		makeServable := func(pool []*models.Mock) func(*models.Mock) bool {
+			hasPause0 := false
+			if !inOpenTest && !appStartCutoff.IsZero() {
+				for _, m := range pool {
+					if m != nil && isBeforeAppStartCutoff(m, appStartCutoff) {
+						hasPause0 = true
+						break
+					}
+				}
+			}
+			return func(m *models.Mock) bool {
+				if m == nil || isUsed(m) {
+					return false
+				}
+				if inOpenTest {
+					return true
+				}
+				if !appStartCutoff.IsZero() && hasPause0 {
+					return isBeforeAppStartCutoff(m, appStartCutoff)
+				}
+				if hasSched && sched != nil && curPause >= 0 {
+					pIdx, okP := integrations.RecordingPauseIndex(sched, m)
+					return okP && pIdx == curPause
+				}
+				return true
+			}
+		}
+		var noiseCheckers []*util.NoiseChecker
+		for _, m := range shapeCands {
+			if m != nil && len(m.Noise) > 0 {
+				noiseCheckers = append(noiseCheckers, util.NewNoiseChecker(m.Noise))
+			}
+		}
+		exempt := func(path string) bool {
+			val := liveOwnerFields[path]
+			if isGenericOutsideOwnerFieldExempt(path, liveOwnerFieldNames[path], val) {
+				return true
+			}
+			for _, nc := range noiseCheckers {
+				if nc.IsNoisy(val) {
+					return true
+				}
+			}
+			return false
+		}
+
+		if len(fits) >= 2 {
+			ownerCands := make([]*models.Mock, 0, len(fits))
+			for _, m := range shapeCands {
+				if parserFits(m) {
+					ownerCands = append(ownerCands, m)
+				}
+			}
+			if len(ownerCands) >= 2 {
+				oFits, decided := integrations.FilterOutsideFieldOwners(ownerCands, valueAt, makeServable(ownerCands), liveOwnerFields, exempt)
+				if decided {
+					ownerDecided = true
+					ownerAllowed = make(map[*models.Mock]bool, len(ownerCands))
+					for i, m := range ownerCands {
+						ownerAllowed[m] = oFits[i]
+					}
+					if len(preferredUnused) > 0 {
+						kept := preferredUnused[:0]
+						for _, m := range preferredUnused {
+							if ownerAllowed[m] {
+								kept = append(kept, m)
+							}
+						}
+						preferredUnused = kept
+					}
+				}
+			}
+		} else if !inOpenTest && len(fits) == 0 {
+			nonFitEligible := make([]*models.Mock, 0, len(shapeCands))
+			for _, m := range shapeCands {
+				if !nonFitBlocked[m] {
+					nonFitEligible = append(nonFitEligible, m)
+				}
+			}
+			if len(nonFitEligible) >= 2 {
+				oFits, decided := integrations.FilterOutsideFieldOwners(nonFitEligible, valueAt, makeServable(nonFitEligible), liveOwnerFields, exempt)
+				if decided {
+					for i, m := range nonFitEligible {
+						if !oFits[i] {
+							if nonFitBlocked == nil {
+								nonFitBlocked = make(map[*models.Mock]bool, len(nonFitEligible))
+							}
+							nonFitBlocked[m] = true
+						}
+					}
+					if len(nonFitBlocked) > 0 {
+						reqIsUsed = func(m *models.Mock) bool {
+							return isUsed(m) || nonFitBlocked[m]
+						}
+					}
+				}
+			}
+		}
+	}
+	fitAllowed := func(m *models.Mock) bool {
+		return !ownerDecided || ownerAllowed[m]
+	}
+
 	shapeKey := liveShapeKey
 	req := integrations.OutsideChangedCallRequest[*models.Mock]{
 		ShapeKey: shapeKey,
@@ -1046,14 +1191,7 @@ func matchOutsideChangedWrite(
 		MockOf:   func(m *models.Mock) *models.Mock { return m },
 		IsUsed:   reqIsUsed,
 		Fits: func(m *models.Mock) bool {
-			if !fitSet[m] {
-				return false
-			}
-			if inOpenTest && hasCleanFit {
-				sc := scoredByMock[m]
-				return sc.byNoise || sc.res.unclearCount == 0
-			}
-			return true
+			return parserFits(m) && fitAllowed(m)
 		},
 		AnswerBytes: genericCanonicalAnswerBytesForPause,
 	}
@@ -1083,7 +1221,7 @@ func matchOutsideChangedWrite(
 			}
 			if !inPreferred {
 				for _, p := range preferredUnused {
-					if isUsed(p) || !fitSet[p] {
+					if isUsed(p) || !fitSet[p] || !fitAllowed(p) {
 						continue
 					}
 					if hasSched && sched != nil && dec.CurrentPause >= 0 {
@@ -1120,7 +1258,7 @@ func matchOutsideChangedWrite(
 			checked := make(map[*models.Mock]bool, len(fits))
 			for i := len(fits) - 1; i >= 0; i-- {
 				m := fits[i].m
-				if inCurPause(m) && !checked[m] {
+				if fitAllowed(m) && inCurPause(m) && !checked[m] {
 					checked[m] = true
 					if genericReleasedWouldAnswer(m, reqBuff) {
 						noteLimit(m)
@@ -1130,7 +1268,7 @@ func matchOutsideChangedWrite(
 			}
 			for i := len(fits) - 1; i >= 0; i-- {
 				m := fits[i].m
-				if !checked[m] {
+				if fitAllowed(m) && !checked[m] {
 					checked[m] = true
 					if genericReleasedWouldAnswer(m, reqBuff) {
 						noteLimit(m)
@@ -1148,24 +1286,29 @@ func matchOutsideChangedWrite(
 		return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 	case integrations.OutsidePauseAsToday:
 		for _, m := range preferredUnused {
-			if !reqIsUsed(m) && fitSet[m] {
+			if !reqIsUsed(m) && fitSet[m] && fitAllowed(m) {
 				noteLimit(m)
 				sc := scoredByMock[m]
 				return m, false, false, !dec.AnswersHasData || exactRepeatSwitchAllowed(sc), bindingsByMock[m], scopeKey, hasScope
 			}
 		}
 		for _, m := range shapeCands {
-			if !reqIsUsed(m) && fitSet[m] {
+			if !reqIsUsed(m) && fitSet[m] && fitAllowed(m) {
 				noteLimit(m)
 				sc := scoredByMock[m]
 				return m, false, false, !dec.AnswersHasData || exactRepeatSwitchAllowed(sc), bindingsByMock[m], scopeKey, hasScope
 			}
 		}
 		if len(fits) > 0 {
-			last := fits[len(fits)-1].m
-			if genericReleasedWouldAnswer(last, reqBuff) {
-				noteLimit(last)
-				return last, true, false, false, bindingsByMock[last], scopeKey, hasScope
+			for i := len(fits) - 1; i >= 0; i-- {
+				last := fits[i].m
+				if !fitAllowed(last) {
+					continue
+				}
+				if genericReleasedWouldAnswer(last, reqBuff) {
+					noteLimit(last)
+					return last, true, false, false, bindingsByMock[last], scopeKey, hasScope
+				}
 			}
 		}
 		if !dec.AnswersHasData {
@@ -1206,14 +1349,14 @@ func matchOutsideChangedWrite(
 				return okP && pIdx == curPause
 			}
 			for _, m := range preferredUnused {
-				if !isUsed(m) && fitSet[m] && inCurPause(m) {
+				if !isUsed(m) && fitSet[m] && fitAllowed(m) && inCurPause(m) {
 					noteLimit(m)
 					sc := scoredByMock[m]
 					return m, false, false, !dec.AnswersHasData || exactRepeatSwitchAllowed(sc), bindingsByMock[m], scopeKey, hasScope
 				}
 			}
 			for _, m := range shapeCands {
-				if !isUsed(m) && fitSet[m] && inCurPause(m) {
+				if !isUsed(m) && fitSet[m] && fitAllowed(m) && inCurPause(m) {
 					noteLimit(m)
 					sc := scoredByMock[m]
 					return m, false, false, !dec.AnswersHasData || exactRepeatSwitchAllowed(sc), bindingsByMock[m], scopeKey, hasScope
@@ -1222,7 +1365,7 @@ func matchOutsideChangedWrite(
 			checked := make(map[*models.Mock]bool, len(fits))
 			for i := len(fits) - 1; i >= 0; i-- {
 				m := fits[i].m
-				if inCurPause(m) && !checked[m] {
+				if fitAllowed(m) && inCurPause(m) && !checked[m] {
 					checked[m] = true
 					if genericReleasedWouldAnswer(m, reqBuff) {
 						noteLimit(m)
@@ -1231,7 +1374,7 @@ func matchOutsideChangedWrite(
 				}
 			}
 			for _, m := range preferredUnused {
-				if fitSet[m] && !checked[m] {
+				if fitSet[m] && fitAllowed(m) && !checked[m] {
 					checked[m] = true
 					if genericReleasedWouldAnswer(m, reqBuff) {
 						noteLimit(m)
@@ -1241,7 +1384,7 @@ func matchOutsideChangedWrite(
 			}
 			for i := len(fits) - 1; i >= 0; i-- {
 				m := fits[i].m
-				if !checked[m] {
+				if fitAllowed(m) && !checked[m] {
 					checked[m] = true
 					if genericReleasedWouldAnswer(m, reqBuff) {
 						noteLimit(m)
@@ -1258,6 +1401,108 @@ func matchOutsideChangedWrite(
 	default:
 		return nil, false, false, false, nil, genericDynamicScopeKey{}, false
 	}
+}
+
+func extractGenericOutsideOwnerFields(raw []byte) (map[string]string, map[string]string) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	if tds, ok := extractTDSOutsideReadMeta(raw); ok && len(tds.slots) > 0 {
+		vals := make(map[string]string, len(tds.slots))
+		names := make(map[string]string, len(tds.slots))
+		for _, sl := range tds.slots {
+			if sl.key == "" || sl.val == "" {
+				continue
+			}
+			vals[sl.key] = sl.val
+			if sl.field != "" {
+				names[sl.key] = sl.field
+			}
+		}
+		if len(vals) > 0 {
+			return vals, names
+		}
+	}
+	if utf8.Valid(raw) {
+		trimmed := bytes.TrimSpace(raw)
+		jsonBody := trimmed
+		if len(jsonBody) > 0 && jsonBody[0] != '{' {
+			if idx := bytes.IndexByte(jsonBody, '{'); idx > 0 {
+				jsonBody = bytes.TrimSpace(jsonBody[idx:])
+			}
+		}
+		if len(jsonBody) >= 2 && jsonBody[0] == '{' && jsonBody[len(jsonBody)-1] == '}' {
+			dec := json.NewDecoder(bytes.NewReader(jsonBody))
+			dec.UseNumber()
+			var obj map[string]any
+			if dec.Decode(&obj) == nil && len(obj) > 0 {
+				vals := make(map[string]string, len(obj))
+				names := make(map[string]string, len(obj))
+				for k, v := range obj {
+					switch strings.ToLower(k) {
+					case "op", "action", "method", "cmd", "table", "collection", "key", "path", "topic", "index", "entity", "resource":
+						continue
+					}
+					var sv string
+					switch tv := v.(type) {
+					case string:
+						sv = strings.TrimSpace(tv)
+					case json.Number:
+						sv = strings.TrimSpace(tv.String())
+					default:
+						continue
+					}
+					if sv == "" {
+						continue
+					}
+					pk := "json:" + k
+					vals[pk] = sv
+					names[pk] = k
+				}
+				if len(vals) > 0 {
+					return vals, names
+				}
+			}
+		}
+	}
+	slots := extractOutsideReadFilterSlots(raw)
+	if len(slots) == 0 {
+		return nil, nil
+	}
+	vals := make(map[string]string, len(slots))
+	names := make(map[string]string, len(slots))
+	for _, sl := range slots {
+		if sl.key == "" || sl.val == "" {
+			continue
+		}
+		vals[sl.key] = sl.val
+		if sl.field != "" {
+			names[sl.key] = sl.field
+		}
+	}
+	return vals, names
+}
+
+func isGenericOutsideOwnerFieldExempt(path, fieldName, val string) bool {
+	if val == "" {
+		return true
+	}
+	if ruleADateRe.MatchString(val) || ruleAYearMonthRe.MatchString(val) {
+		return true
+	}
+	name := strings.ToLower(strings.TrimSpace(fieldName))
+	if name == "" {
+		if _, after, ok := strings.Cut(path, ":"); ok {
+			name = strings.ToLower(strings.TrimSpace(after))
+		}
+	}
+	norm := strings.NewReplacer("_", "", "-", "").Replace(name)
+	switch norm {
+	case "ts", "timestamp", "time", "createdat", "updatedat", "sentat", "date", "now", "when",
+		"etag", "receipt", "nonce", "msgid", "messageid", "requestid", "traceid", "traceparent", "correlationid":
+		return true
+	}
+	return false
 }
 
 func genericAllowChangedValue(
