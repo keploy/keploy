@@ -1408,6 +1408,9 @@ func (w *ExactPoolWindow) streamOffHeapCohortPrimaryIn(
 			if mk == nil {
 				continue
 			}
+			if v.test != "" && !v.showsStaticTo(mk, true) {
+				continue
+			}
 			if !v.isReusableWorkerMock(mk) && v.isLaterPauseAtAppStart(mk) {
 				continue
 			}
@@ -1613,6 +1616,9 @@ func (w *ExactPoolWindow) streamOffHeapCohortIdxs(
 				mk = diskByIdx[g]
 			}
 			if mk == nil || mk.Kind != kind {
+				continue
+			}
+			if v != nil && v.test != "" && !v.showsStaticTo(mk, true) {
 				continue
 			}
 			if v != nil && !v.isReusableWorkerMock(mk) && v.isLaterPauseAtAppStart(mk) {

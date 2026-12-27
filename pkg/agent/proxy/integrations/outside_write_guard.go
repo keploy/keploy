@@ -499,8 +499,12 @@ type OutsideChangedCallRequest[T any] struct {
 	// omitted in NewOutsidePauseCollector.
 	MockOf func(T) *models.Mock
 
-	// IsUsed optionally reports parser-local usage in addition to the store's
-	// IsRecordingUsed(db, mk) check. May be nil.
+	// IsUsed optionally reports parser-local usage (including any parser-local
+	// concurrent claims) in addition to the store's IsRecordingUsed(db, mk)
+	// check. Parsers using DecideOutsideChangedCallStreamWithFallback or
+	// StreamWindowOutsideChangedCall must report parser-local claims here so a
+	// lost claim race retries rather than being treated as a store refusal.
+	// May be nil.
 	IsUsed func(T) bool
 
 	// Fits reports whether this specific recorded candidate fits the live call
@@ -2158,15 +2162,33 @@ func DecideOutsideChangedCallStreamWithFallback[T any](
 		}, nil
 	}
 	bypass := outsideGuardBypassed(db) || len(req.Diffs) == 0
+	isUsedCand := func(c T, mk *models.Mock) bool {
+		return (req.IsUsed != nil && req.IsUsed(c)) || IsRecordingUsed(db, mk)
+	}
 	var lostByName map[string]T
 	for attempt := 0; attempt <= maxStreamRacedTickRetries; attempt++ {
 		outsideChangedCallStreamWalks.Add(1)
+		var (
+			curFitsKnown bool
+			curFitsVal   bool
+		)
+		evalFits := func(c T) bool {
+			if !curFitsKnown {
+				curFitsVal = req.Fits(c)
+				curFitsKnown = true
+			}
+			return curFitsVal
+		}
+		colReq := req
+		if req.Fits != nil {
+			colReq.Fits = evalFits
+		}
 		var col *OutsidePauseCollector[T]
 		if !bypass {
 			if inOpenTest {
-				col = NewInOpenTestOutsidePauseCollector(db, req)
+				col = NewInOpenTestOutsidePauseCollector(db, colReq)
 			} else {
-				col = NewOutsidePauseCollector(db, req)
+				col = NewOutsidePauseCollector(db, colReq)
 			}
 		}
 		var (
@@ -2204,6 +2226,8 @@ func DecideOutsideChangedCallStreamWithFallback[T any](
 			if RefusesAnswer(db, mk) {
 				return
 			}
+			curFitsKnown = false
+			curFitsVal = false
 			isLost := false
 			if lostByName != nil && mk.Name != "" {
 				if _, tracked := lostByName[mk.Name]; tracked {
@@ -2229,7 +2253,7 @@ func DecideOutsideChangedCallStreamWithFallback[T any](
 						bestReleased = cand
 						hasBestReleased = true
 					}
-				} else if req.IsUsed != nil && req.IsUsed(cand) {
+				} else if isUsedCand(cand, mk) {
 					// Fallback ONLY when no non-lost candidate exists (e.g. two
 					// callers racing on a sole recording of an AsToday or
 					// Fits=false FallbackReleased shape): lets the loser repeat
@@ -2239,9 +2263,9 @@ func DecideOutsideChangedCallStreamWithFallback[T any](
 						hasBestLostUsedReleased = true
 					}
 				}
-				if req.Fits != nil && req.Fits(cand) {
+				if col != nil && !col.inTestRefuse && req.Fits != nil && evalFits(cand) {
 					anyFittingSeen = true
-					if !isLost || (req.IsUsed != nil && req.IsUsed(cand)) {
+					if !isLost || isUsedCand(cand, mk) {
 						if !hasBestFittingReleased || fb.Better(cand, bestFittingReleased) {
 							bestFittingReleased = cand
 							hasBestFittingReleased = true
@@ -2280,7 +2304,6 @@ func DecideOutsideChangedCallStreamWithFallback[T any](
 		if racedTick && attempt < maxStreamRacedTickRetries {
 			continue
 		}
-		hasAnyFit := anyFittingSeen || (col != nil && col.hasAnyFitInShape)
 		pickedOtherPauseFit := false
 		switch dec.Action {
 		case OutsidePauseRefuse:
@@ -2294,11 +2317,11 @@ func DecideOutsideChangedCallStreamWithFallback[T any](
 				dec.Mock = req.MockOf(bestLostUsedReleased)
 			}
 		case OutsidePauseFallbackReleased:
-			if hasAnyFit {
-				// Fits-only choice: when any recording in the shape fits, never
-				// fall back to a non-fitting sibling (e.g. worker B during A, A, B).
-				// Prefer a fitting recording from the present pause first so later
-				// pauses retain their own unused recordings.
+			if anyFittingSeen {
+				// Fits-only choice: when any eligible recording in the shape
+				// fits, never fall back to a non-fitting sibling (e.g. worker B
+				// during A, A, B). Prefer a fitting recording from the present
+				// pause first so later pauses retain their own unused recordings.
 				if hasBestPresentFitting {
 					dec.Candidate = bestPresentFittingReleased
 					dec.Mock = req.MockOf(bestPresentFittingReleased)
@@ -2325,15 +2348,16 @@ func DecideOutsideChangedCallStreamWithFallback[T any](
 			// cross-pause fitting repeat on a scheduled multi-recording shape)
 			// answers directly without calling AdmitAndMark so nothing is
 			// claimed or double-retried.
-			alreadyUsed := req.IsUsed != nil && req.IsUsed(dec.Candidate)
+			alreadyUsed := isUsedCand(dec.Candidate, dec.Mock)
 			skipMark := (dec.Action == OutsidePauseAsToday || dec.Action == OutsidePauseFallbackReleased) &&
 				(alreadyUsed || pickedOtherPauseFit)
 			if !skipMark && fb.AdmitAndMark != nil && !fb.AdmitAndMark(dec) {
 				// Distinguish a genuine lost race (another caller claimed/used
-				// dec.Candidate, or req.IsUsed is nil) from a store refusal of an
-				// unused recording (e.g. hidden background or settled mid-call
-				// test open). Never loop 65 full walks on a refused unused mock.
-				if req.IsUsed != nil && !req.IsUsed(dec.Candidate) {
+				// dec.Candidate via parser-local IsUsed or store IsRecordingUsed,
+				// or req.IsUsed is nil) from a store refusal of an unused
+				// recording (e.g. hidden background or settled mid-call test
+				// open). Never loop 65 full walks on a refused unused mock.
+				if req.IsUsed != nil && !isUsedCand(dec.Candidate, dec.Mock) {
 					return OutsidePauseDecision[T]{
 						Action:         OutsidePauseAsToday,
 						AnswersHasData: dec.AnswersHasData,

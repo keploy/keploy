@@ -1896,3 +1896,417 @@ func TestStreamWindowOutsideChangedCall_ConcurrentMidStreamAdmit_AndOpenTestAsyn
 		t.Logf("STREAM_FALLBACK_F4_OPEN_TEST_ASYNC_HIDDEN_OK ok=true")
 	})
 }
+
+// TestStreamWindowOutsideChangedCall_FA1_FA2_FA3_AndEqualGiant6000ResidentOpenTest
+// proves INBOX 17:52 #1 (a)-(d):
+//
+//	(a) FA1: req.IsUsed(c) || IsRecordingUsed(db, mk) at all four sites so a
+//	    lost race where another caller marked the mock in the store (unseen by
+//	    a parser-local IsUsed) retries and serves the next unused mock instead
+//	    of ending as a miss, and a repeat with nil IsUsed skips AdmitAndMark.
+//	(b) FA3: only anyFittingSeen (eligible fits) gates FallbackReleased, so
+//	    when the only fitting recording belongs to another login (ineligible),
+//	    the caller still falls back to its own login's eligible recording.
+//	(c) FA2: req.Fits is judged at most once per candidate (never twice), and
+//	    0 times when col == nil (equal/bypass) or col.inTestRefuse.
+//	(d) 3b72ff3d5e merge: equal giant group of 6,000 resident recordings with
+//	    a test open, one held (v.holds) and one async (IsAsync) recording ->
+//	    residentEqEntries (primary) AND resNames (deferred) match memory 100%.
+func TestStreamWindowOutsideChangedCall_FA1_FA2_FA3_AndEqualGiant6000ResidentOpenTest(t *testing.T) {
+	t.Cleanup(models.RegisterRequestKeys(models.GENERIC, func(m *models.Mock) []string {
+		if m == nil {
+			return nil
+		}
+		if k := m.Spec.Metadata["sf_key"]; k != "" {
+			return []string{k}
+		}
+		return nil
+	}))
+	t.Cleanup(integrations.RegisterExactPoolRequestKeyKind(models.GENERIC))
+
+	base := time.Date(2026, 12, 27, 15, 0, 0, 0, time.UTC)
+	t1Start := base.Add(1 * time.Minute)
+	t1End := base.Add(2 * time.Minute)
+	gap1Start := base.Add(3 * time.Minute)
+
+	t.Run("fa1_store_marked_race_retries_and_nil_isused_repeats", func(t *testing.T) {
+		m1 := makeStreamFallbackWriteMock("fa1-01", "k:fa1-race", "login-a", "db-1", "x=1", "OK", gap1Start.Add(1*time.Second))
+		m2 := makeStreamFallbackWriteMock("fa1-02", "k:fa1-race", "login-a", "db-1", "x=2", "OK", gap1Start.Add(2*time.Second))
+
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "test-1", Start: t1Start, End: t1End}})
+		mm.SetMocksWithWindow(nil, []*models.Mock{m1, m2}, models.BaseTime, gap1Start.Add(time.Hour))
+		mm.ServeExactBackground(models.RecordedWithS12Routing, []string{m1.Name, m2.Name}, nil)
+		mm.ServeExactTest("test-1", nil)
+		mm.ServeExactPool("gap-1", []string{m1.Name, m2.Name})
+
+		// Parser-local map does NOT know about another caller's store mark on fa1-01.
+		localUsed := map[string]bool{}
+		racedOnce := false
+		attempts := 0
+		req := integrations.OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey:    "k:fa1-race|login-a|db-1",
+			Diffs:       []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictDifferent}},
+			State:       integrations.NewOutsidePauseState(),
+			MockOf:      func(m *models.Mock) *models.Mock { return m },
+			IsUsed:      func(m *models.Mock) bool { return localUsed[m.Name] },
+			Fits:        func(*models.Mock) bool { return false },
+			AnswerBytes: streamFallbackRespBody,
+		}
+		fb := integrations.OutsideReleasedFallback[*models.Mock]{
+			Better: func(cand, best *models.Mock) bool {
+				cu := localUsed[cand.Name] || mm.IsOutsidePoolUsed(cand.Name)
+				bu := localUsed[best.Name] || mm.IsOutsidePoolUsed(best.Name)
+				if cu != bu {
+					return !cu
+				}
+				return cand.Name < best.Name
+			},
+			AdmitAndMark: func(dec integrations.OutsidePauseDecision[*models.Mock]) bool {
+				attempts++
+				if dec.Mock == nil {
+					return false
+				}
+				if !racedOnce && dec.Mock.Name == m1.Name {
+					racedOnce = true
+					// Concurrent caller wins fa1-01 in the store ONLY (not in localUsed).
+					mm.MarkMockAsUsed(*m1)
+					return false
+				}
+				localUsed[dec.Mock.Name] = true
+				mm.MarkMockAsUsed(*dec.Mock)
+				return true
+			},
+		}
+		stream := func(add func(*models.Mock)) error {
+			add(m1)
+			add(m2)
+			return nil
+		}
+		dec, err := integrations.DecideOutsideChangedCallStreamWithFallback(mm, false, req, fb, stream)
+		if err != nil {
+			t.Fatalf("FA1 race error: %v", err)
+		}
+		if dec.Action != integrations.OutsidePauseAsToday || dec.Mock == nil || dec.Mock.Name != m2.Name {
+			t.Fatalf("FA1 store-marked race ended as (%v, %v), want AsToday %s (retry instead of miss)", dec.Action, dec.Mock, m2.Name)
+		}
+		if attempts != 2 {
+			t.Fatalf("FA1 store-marked race expected 2 attempts, got %d", attempts)
+		}
+
+		// With nil req.IsUsed and both recordings already marked in the store,
+		// a repeat must skip AdmitAndMark (even if AdmitAndMark returns false
+		// for used mocks) and answer immediately in 1 walk.
+		reqNilUsed := req
+		reqNilUsed.IsUsed = nil
+		repeatMarkCalls := 0
+		fbStrict := integrations.OutsideReleasedFallback[*models.Mock]{
+			Better: func(cand, best *models.Mock) bool { return cand.Name > best.Name },
+			AdmitAndMark: func(integrations.OutsidePauseDecision[*models.Mock]) bool {
+				repeatMarkCalls++
+				return false
+			},
+		}
+		decRep, err := integrations.DecideOutsideChangedCallStreamWithFallback(mm, false, reqNilUsed, fbStrict, stream)
+		if err != nil {
+			t.Fatalf("FA1 nil IsUsed repeat error: %v", err)
+		}
+		if decRep.Action != integrations.OutsidePauseAsToday || decRep.Mock == nil || decRep.Mock.Name != m2.Name {
+			t.Fatalf("FA1 nil IsUsed repeat got (%v, %v), want AsToday %s", decRep.Action, decRep.Mock, m2.Name)
+		}
+		if repeatMarkCalls != 0 {
+			t.Fatalf("FA1 nil IsUsed repeat called AdmitAndMark %d times, want 0", repeatMarkCalls)
+		}
+		t.Logf("STREAM_FALLBACK_FA1_OK attempts=%d winner=%s nilIsUsedRepeat=%s", attempts, dec.Mock.Name, decRep.Mock.Name)
+	})
+
+	t.Run("fa3_only_fit_belongs_to_another_login_still_serves_own_login", func(t *testing.T) {
+		otherLoginFit := makeStreamFallbackWriteMock("other-fit", "k:fa3", "login-other", "db-1", "payload=fit", `{"gen":1}`, gap1Start.Add(1*time.Second))
+		ownLoginRec := makeStreamFallbackWriteMock("own-rec", "k:fa3", "login-a", "db-1", "payload=other", `{"gen":2}`, gap1Start.Add(2*time.Second))
+
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "test-1", Start: t1Start, End: t1End}})
+		mm.SetMocksWithWindow(nil, []*models.Mock{otherLoginFit, ownLoginRec}, models.BaseTime, gap1Start.Add(time.Hour))
+		mm.ServeExactBackground(models.RecordedWithS12Routing, []string{otherLoginFit.Name, ownLoginRec.Name}, nil)
+		mm.ServeExactTest("test-1", nil)
+		mm.ServeExactPool("gap-1", []string{otherLoginFit.Name, ownLoginRec.Name})
+
+		// Mark other-fit used so OutsidePauseCollector sees hasAnyFitInShape=true
+		// (since req.Fits checks payload without login) and own-rec unused ->
+		// returns OutsidePauseFallbackReleased. Because other-fit is ineligible
+		// for login-a (anyFittingSeen==false), helper must serve own-rec.
+		used := map[string]bool{otherLoginFit.Name: true}
+		isUsed := func(m *models.Mock) bool { return used[m.Name] }
+		req := integrations.OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey:    "k:fa3",
+			Diffs:       []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictDifferent}},
+			State:       integrations.NewOutsidePauseState(),
+			MockOf:      func(m *models.Mock) *models.Mock { return m },
+			IsUsed:      isUsed,
+			Fits:        func(m *models.Mock) bool { return m != nil && m.Name == otherLoginFit.Name },
+			AnswerBytes: streamFallbackRespBody,
+		}
+		fb := integrations.OutsideReleasedFallback[*models.Mock]{
+			Eligible: func(m *models.Mock) bool { return m.Spec.Metadata["sf_login"] == "login-a" },
+			Better:   releasedFallbackBetter(isUsed),
+			AdmitAndMark: func(dec integrations.OutsidePauseDecision[*models.Mock]) bool {
+				if dec.Mock == nil {
+					return false
+				}
+				used[dec.Mock.Name] = true
+				return true
+			},
+		}
+		dec, err := integrations.DecideOutsideChangedCallStreamWithFallback(
+			mm, false, req, fb,
+			func(add func(*models.Mock)) error {
+				add(otherLoginFit)
+				add(ownLoginRec)
+				return nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("FA3 error: %v", err)
+		}
+		if dec.Action != integrations.OutsidePauseFallbackReleased || dec.Mock == nil || dec.Mock.Name != ownLoginRec.Name {
+			t.Fatalf("FA3 ineligible fit blocked released choice: got (%v, %v), want FallbackReleased %s",
+				dec.Action, dec.Mock, ownLoginRec.Name)
+		}
+		t.Logf("STREAM_FALLBACK_FA3_OK winner=%s", dec.Mock.Name)
+	})
+
+	t.Run("fa2_fits_judged_once_and_zero_when_nil_or_inTestRefuse", func(t *testing.T) {
+		m1 := makeStreamFallbackWriteMock("fa2-01", "k:fa2", "login-a", "db-1", "a=1", `{"v":1}`, gap1Start.Add(1*time.Second))
+		m2 := makeStreamFallbackWriteMock("fa2-02", "k:fa2", "login-a", "db-1", "a=2", `{"v":2}`, gap1Start.Add(2*time.Second))
+
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "test-1", Start: t1Start, End: t1End}})
+		mm.SetMocksWithWindow(nil, []*models.Mock{m1, m2}, models.BaseTime, gap1Start.Add(time.Hour))
+		mm.ServeExactBackground(models.RecordedWithS12Routing, []string{m1.Name, m2.Name}, nil)
+		mm.ServeExactTest("test-1", nil)
+		mm.ServeExactPool("gap-1", []string{m1.Name, m2.Name})
+
+		stream := func(add func(*models.Mock)) error {
+			add(m1)
+			add(m2)
+			return nil
+		}
+
+		// 1. Normal gap call: Fits must run at most once per candidate (<= 2, never 4).
+		fitsCalls := 0
+		req := integrations.OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey:    "k:fa2",
+			Diffs:       []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictDifferent}},
+			State:       integrations.NewOutsidePauseState(),
+			MockOf:      func(m *models.Mock) *models.Mock { return m },
+			IsUsed:      func(*models.Mock) bool { return false },
+			Fits:        func(m *models.Mock) bool { fitsCalls++; return m.Name == m1.Name },
+			AnswerBytes: streamFallbackRespBody,
+		}
+		fb := integrations.OutsideReleasedFallback[*models.Mock]{
+			Better: releasedFallbackBetter(req.IsUsed),
+		}
+		if _, err := integrations.DecideOutsideChangedCallStreamWithFallback(mm, false, req, fb, stream); err != nil {
+			t.Fatalf("FA2 normal call: %v", err)
+		}
+		if fitsCalls > 2 {
+			t.Fatalf("FA2 normal gap call evaluated Fits %d times for 2 candidates (want <= 2, judged once)", fitsCalls)
+		}
+
+		// 2. Equal call (len(Diffs) == 0 -> col == nil): Fits must run 0 times.
+		fitsEqual := 0
+		reqEq := req
+		reqEq.Diffs = nil
+		reqEq.Fits = func(*models.Mock) bool { fitsEqual++; return true }
+		if _, err := integrations.DecideOutsideChangedCallStreamWithFallback(mm, false, reqEq, fb, stream); err != nil {
+			t.Fatalf("FA2 equal call: %v", err)
+		}
+		if fitsEqual != 0 {
+			t.Fatalf("FA2 equal call (col==nil) evaluated Fits %d times, want 0", fitsEqual)
+		}
+
+		// 3. Open test with VerdictDifferent (col.inTestRefuse == true): Fits must run 0 times.
+		fitsRefuse := 0
+		reqRef := req
+		reqRef.Fits = func(*models.Mock) bool { fitsRefuse++; return true }
+		decRef, err := integrations.DecideOutsideChangedCallStreamWithFallback(mm, true, reqRef, fb, stream)
+		if err != nil {
+			t.Fatalf("FA2 open-test refuse call: %v", err)
+		}
+		if decRef.Action != integrations.OutsidePauseRefuse {
+			t.Fatalf("FA2 open-test VerdictDifferent got action=%v, want Refuse", decRef.Action)
+		}
+		if fitsRefuse != 0 {
+			t.Fatalf("FA2 open-test inTestRefuse evaluated Fits %d times, want 0", fitsRefuse)
+		}
+		t.Logf("STREAM_FALLBACK_FA2_OK normalFits=%d equalFits=%d refuseFits=%d", fitsCalls, fitsEqual, fitsRefuse)
+	})
+
+	t.Run("equal_giant_6000_resident_open_test_held_and_async_memory_equals_disk", func(t *testing.T) {
+		const totalRecs = 6000
+		const heldIdx = 0
+		const asyncIdx = totalRecs - 1
+		heldName := fmt.Sprintf("eq6k-%05d", heldIdx)
+		asyncName := fmt.Sprintf("eq6k-%05d", asyncIdx)
+		deferVisName := "eq6k-00001"
+
+		allMocks := make([]*models.Mock, 0, totalRecs)
+		poolNames := make([]string, 0, totalRecs)
+		var heldMock *models.Mock
+		for i := 0; i < totalRecs; i++ {
+			nm := fmt.Sprintf("eq6k-%05d", i)
+			poolNames = append(poolNames, nm)
+			// Identical request payload across all 6,000 recordings so
+			// ExactPoolWindow admits the whole cohort as equalGiantEntries.
+			mk := makeStreamFallbackWriteMock(
+				nm, "k:eq-6000-open", "login-a", "db-1", "same-equal-payload", "OK",
+				base.Add(time.Duration(i+1)*time.Millisecond),
+			)
+			if i == asyncIdx {
+				mk.Spec.Async = &models.AsyncMeta{}
+			}
+			if i == heldIdx {
+				cp := *mk
+				cp.TestModeInfo.IsFiltered = true
+				cp.TestModeInfo.Lifetime = models.LifetimePerTest
+				heldMock = &cp
+			}
+			allMocks = append(allMocks, mk)
+		}
+
+		// Memory MockManager.
+		memCopies := make([]*models.Mock, len(allMocks))
+		for i, m := range allMocks {
+			cp := *m
+			memCopies[i] = &cp
+		}
+		mmMem := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mmMem.Close)
+		mmMem.SeedRecordedWindows([]models.TestWindow{{TestCase: "test-1", Start: t1Start, End: t1End}})
+		mmMem.SetMocksWithWindow([]*models.Mock{heldMock}, memCopies, models.BaseTime, gap1Start.Add(time.Hour))
+		mmMem.ServeExactBackground(models.RecordedWithS12Routing, poolNames, nil)
+		mmMem.ServeExactPool("gap-0", poolNames)
+		mmMem.ServeExactTest("test-1", []*models.Mock{heldMock})
+
+		// Disk / ExactPoolWindow MockManager with all 6,000 equal recordings resident.
+		disk, err := NewDiskMocksWithBudget(zap.NewNop(), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(16 << 20)
+		for _, m := range allMocks {
+			if err := disk.Add(m); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := disk.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		disk.Finalize()
+
+		pw, err := NewExactPoolWindow(disk, 64<<20, poolNames, false, t1Start, zap.NewNop())
+		if err != nil {
+			t.Fatal(err)
+		}
+		mmDisk := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mmDisk.Close)
+		mmDisk.SetExactPoolWindow(pw)
+		mmDisk.SetRecordedDiskStores([]*DiskMocks{disk}, nil)
+		mmDisk.SetRecordedOfKind(disk.RangeKind)
+		mmDisk.SetRecordingSource(disk.RangeKeys)
+		mmDisk.SeedRecordedWindows([]models.TestWindow{{TestCase: "test-1", Start: t1Start, End: t1End}})
+		mmDisk.SetMocksWithWindow(nil, nil, models.BaseTime, gap1Start.Add(time.Hour))
+		mmDisk.ServeExactBackground(models.RecordedWithS12Routing, poolNames, nil)
+		mmDisk.ServeExactPool("gap-0", poolNames)
+
+		// Admit equal giant cohort into memory (equalGiantEntries) in gap-0, then open test-1.
+		if err := integrations.EnsureWindowCohort(mmDisk, models.GENERIC, "k:eq-6000-open"); err != nil {
+			t.Fatal(err)
+		}
+		pw.mu.Lock()
+		eqKey := pw.equalGiantKey
+		eqLen := len(pw.equalGiantEntries)
+		pw.mu.Unlock()
+		if eqKey == "" || eqLen != totalRecs {
+			t.Fatalf("precondition failed: expected resident equalGiantEntries=%d, got key=%q len=%d", totalRecs, eqKey, eqLen)
+		}
+		mmDisk.ServeExactTest("test-1", []*models.Mock{heldMock})
+
+		// Collect memory visible outside-staged set for test-1.
+		memSeen := make(map[string]struct{}, totalRecs)
+		integrations.RangeResidentOutsideStaged(mmMem, models.GENERIC, func(mk *models.Mock) bool {
+			if mk != nil && mk.Spec.Metadata["sf_key"] == "k:eq-6000-open" {
+				memSeen[mk.Name] = struct{}{}
+			}
+			return true
+		})
+		if _, ok := memSeen[heldName]; ok {
+			t.Fatalf("memory precondition failed: held mock %q should be hidden in open test", heldName)
+		}
+		if _, ok := memSeen[asyncName]; ok {
+			t.Fatalf("memory precondition failed: async mock %q should be hidden in open test", asyncName)
+		}
+		if len(memSeen) != totalRecs-2 {
+			t.Fatalf("memory precondition failed: got %d visible mocks, want %d", len(memSeen), totalRecs-2)
+		}
+
+		// 1. Primary residentEqEntries walk (StreamWindowOffHeapCohortStaged).
+		diskPrimary := make(map[string]struct{}, totalRecs)
+		if err := integrations.StreamWindowOffHeapCohortStaged(mmDisk, models.GENERIC, []string{"k:eq-6000-open"}, 256, func(chunk []*models.Mock) bool {
+			for _, mk := range chunk {
+				if mk != nil {
+					diskPrimary[mk.Name] = struct{}{}
+				}
+			}
+			return true
+		}); err != nil {
+			t.Fatalf("StreamWindowOffHeapCohortStaged: %v", err)
+		}
+		if _, leaked := diskPrimary[heldName]; leaked {
+			t.Fatalf("residentEqEntries leaked held mock %q inside open test (memory hides it)", heldName)
+		}
+		if _, leaked := diskPrimary[asyncName]; leaked {
+			t.Fatalf("residentEqEntries leaked async mock %q inside open test (memory hides it)", asyncName)
+		}
+		if len(diskPrimary) != len(memSeen) {
+			t.Fatalf("residentEqEntries count mismatch: disk=%d mem=%d", len(diskPrimary), len(memSeen))
+		}
+
+		// 2. Partitioned walk exercising streamOffHeapCohortIdxs resNames for
+		//    deferred resident entries (deferring held, async, and 1 visible mock).
+		deferredGot := make(map[string]struct{})
+		if err := mmDisk.StreamWindowOffHeapCohortPartitioned(
+			models.GENERIC, []string{"k:eq-6000-open"}, 256,
+			func(name string) bool {
+				return name == heldName || name == asyncName || name == deferVisName
+			},
+			func(chunk []*models.Mock) bool { return true },
+			nil,
+			func(chunk []*models.Mock) bool {
+				for _, mk := range chunk {
+					if mk != nil {
+						deferredGot[mk.Name] = struct{}{}
+					}
+				}
+				return true
+			},
+		); err != nil {
+			t.Fatalf("StreamWindowOffHeapCohortPartitioned: %v", err)
+		}
+		if _, leaked := deferredGot[heldName]; leaked {
+			t.Fatalf("streamOffHeapCohortIdxs resNames leaked held mock %q inside open test", heldName)
+		}
+		if _, leaked := deferredGot[asyncName]; leaked {
+			t.Fatalf("streamOffHeapCohortIdxs resNames leaked async mock %q inside open test", asyncName)
+		}
+		if _, ok := deferredGot[deferVisName]; !ok {
+			t.Fatalf("streamOffHeapCohortIdxs resNames missed visible mock %q", deferVisName)
+		}
+		t.Logf("STREAM_FALLBACK_EQ6000_OPEN_OK mem=%d diskPrimary=%d deferredVis=%d heldLeaked=0 asyncLeaked=0",
+			len(memSeen), len(diskPrimary), len(deferredGot))
+	})
+}
