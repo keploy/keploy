@@ -1139,12 +1139,18 @@ func TestStrictHTTP_RealMockManager_PartialBootGapAndMultiTreeOrder(t *testing.T
 	t0 := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
 
 	t.Run("partial_boot_one_used_gap_serves_remaining_unused", func(t *testing.T) {
+		hbResp1 := `{"ok":true,"serverTime":"2026-12-24T09:59:30Z"}`
+		hbResp2 := `{"ok":true,"serverTime":"2026-12-24T09:59:40Z"}`
+		hbResp3 := `{"ok":true,"serverTime":"2026-12-24T09:59:50Z"}`
 		p1 := makeRealStoreHTTPMock("pb-1", http.MethodPost, "hb.local", "/poll",
-			map[string]string{"Content-Type": "application/json"}, `{"n":"aaaa"}`, `{"ack":1}`, t0.Add(-30*time.Second))
+			map[string]string{"Content-Type": "application/json"}, `{"n":"aaaa"}`, hbResp1, t0.Add(-30*time.Second))
+		p1.Spec.HTTPResp.Header["X-Request-Id"] = "pb-req-1"
 		p2 := makeRealStoreHTTPMock("pb-2", http.MethodPost, "hb.local", "/poll",
-			map[string]string{"Content-Type": "application/json"}, `{"n":"bbbb"}`, `{"ack":2}`, t0.Add(-20*time.Second))
+			map[string]string{"Content-Type": "application/json"}, `{"n":"bbbb"}`, hbResp2, t0.Add(-20*time.Second))
+		p2.Spec.HTTPResp.Header["X-Request-Id"] = "pb-req-2"
 		p3 := makeRealStoreHTTPMock("pb-3", http.MethodPost, "hb.local", "/poll",
-			map[string]string{"Content-Type": "application/json"}, `{"n":"cccc"}`, `{"ack":3}`, t0.Add(-10*time.Second))
+			map[string]string{"Content-Type": "application/json"}, `{"n":"cccc"}`, hbResp3, t0.Add(-10*time.Second))
+		p3.Spec.HTTPResp.Header["X-Request-Id"] = "pb-req-3"
 		for _, m := range []*models.Mock{p1, p2, p3} {
 			m.Spec.Metadata["type"] = "mocks"
 			m.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
@@ -1164,15 +1170,15 @@ func TestStrictHTTP_RealMockManager_PartialBootGapAndMultiTreeOrder(t *testing.T
 		// Only 1 poll at app start -> uses pb-1.
 		st, body := sendRealStoreHTTPWithOpts(t, parser, mm, opts, http.MethodPost, "hb.local", "/poll",
 			map[string]string{"Content-Type": "application/json"}, `{"n":"xxxx"}`)
-		if st != http.StatusOK || body != `{"ack":1}` {
-			t.Fatalf("boot poll 1 got (%d, %q), want (200, ack:1)", st, body)
+		if st != http.StatusOK || body != hbResp1 {
+			t.Fatalf("boot poll 1 got (%d, %q), want (200, %s)", st, body, hbResp1)
 		}
 
 		// Test runs, then gap opens with pb-2 and pb-3 STILL UNUSED.
 		mm.ServeExactTest("tc-pb", []*models.Mock{t1})
 		mm.ServeExactPool(models.PoolKeyNone, []string{"pb-1", "pb-2", "pb-3"})
 
-		wants := []string{`{"ack":2}`, `{"ack":3}`, `{"ack":3}`}
+		wants := []string{hbResp2, hbResp3, hbResp3}
 		nonces := []string{"yyyy", "zzzz", "wwww"}
 		for i, want := range wants {
 			st, body := sendRealStoreHTTPWithOpts(t, parser, mm, opts, http.MethodPost, "hb.local", "/poll",

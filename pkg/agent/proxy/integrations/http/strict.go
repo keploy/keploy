@@ -281,7 +281,36 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 		if ndFits, ndErr := strictNoiseDetectFits(ctx, input, live, pool, mockDb, n); ndErr != nil {
 			return nil, nil, false, ndErr
 		} else if better := betterNoiseDetectCandidatesForWeakStrictFits(fits, ndFits, input, live, n); len(better) > 0 {
-			served, answered, retry, err := h.strictServeNoiseDetectFits(ctx, input, live, better, ownedBy(ctx), mockDb, n, statefulMocks, nil)
+			own := ownedBy(ctx)
+			betterMocks := make([]*models.Mock, 0, len(better))
+			for _, bc := range better {
+				if bc.mock != nil {
+					betterMocks = append(betterMocks, bc.mock)
+				}
+			}
+			if h.shouldEnforceHTTPOutsidePauseInStrict(mockDb, input, own, betterMocks, pool) {
+				if pAct, pPicked, handled := h.decideHTTPOutsidePauseForStrict(ctx, input, live, pool, own, mockDb, n, betterMocks); handled {
+					if pAct == integrations.OutsidePauseRefuse {
+						return nil, &matchDiag{phase: models.MatchPhaseStrict, candidates: len(comparedPool), pool: comparedPool, live: &live, outsidePauseRefused: true}, false, nil
+					}
+					if pAct == integrations.OutsidePauseServe && pPicked != nil {
+						sv, claimed, cErr := h.claim(ctx, pPicked, mockDb, nil, nil)
+						if cErr != nil {
+							outsidePauseClaimsFor(mockDb).unreserve(pPicked.Name)
+							return nil, nil, false, cErr
+						}
+						if !claimed {
+							outsidePauseClaimsFor(mockDb).unreserve(pPicked.Name)
+							return nil, nil, true, nil
+						}
+						if st := servedInReplayFor(mockDb); st != nil {
+							st.recordServedByLookalikeWithDateSig(pPicked.Name, liveReadDateSignature(input))
+						}
+						return sv, nil, false, nil
+					}
+				}
+			}
+			served, answered, retry, err := h.strictServeNoiseDetectFits(ctx, input, live, better, own, mockDb, n, statefulMocks, nil)
 			if answered != nil {
 				return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: answered}, false, nil
 			}
@@ -578,7 +607,36 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 			if ndFits, ndErr := strictNoiseDetectFits(ctx, input, live, pool, mockDb, n); ndErr != nil {
 				return nil, nil, false, ndErr
 			} else if len(ndFits) > 0 && !isKnownElsewhere() {
-				served, answered, retry, err := h.strictServeNoiseDetectFits(ctx, input, live, ndFits, ownedBy(ctx), mockDb, n, statefulMocks, nil)
+				own := ownedBy(ctx)
+				ndMocks := make([]*models.Mock, 0, len(ndFits))
+				for _, nc := range ndFits {
+					if nc.mock != nil {
+						ndMocks = append(ndMocks, nc.mock)
+					}
+				}
+				if h.shouldEnforceHTTPOutsidePauseInStrict(mockDb, input, own, ndMocks, pool) {
+					if pAct, pPicked, handled := h.decideHTTPOutsidePauseForStrict(ctx, input, live, pool, own, mockDb, n, ndMocks); handled {
+						if pAct == integrations.OutsidePauseRefuse {
+							return nil, &matchDiag{phase: models.MatchPhaseStrict, candidates: len(comparedPool), pool: comparedPool, live: &live, outsidePauseRefused: true}, false, nil
+						}
+						if pAct == integrations.OutsidePauseServe && pPicked != nil {
+							sv, claimed, cErr := h.claim(ctx, pPicked, mockDb, nil, nil)
+							if cErr != nil {
+								outsidePauseClaimsFor(mockDb).unreserve(pPicked.Name)
+								return nil, nil, false, cErr
+							}
+							if !claimed {
+								outsidePauseClaimsFor(mockDb).unreserve(pPicked.Name)
+								return nil, nil, true, nil
+							}
+							if st := servedInReplayFor(mockDb); st != nil {
+								st.recordServedByLookalikeWithDateSig(pPicked.Name, liveReadDateSignature(input))
+							}
+							return sv, nil, false, nil
+						}
+					}
+				}
+				served, answered, retry, err := h.strictServeNoiseDetectFits(ctx, input, live, ndFits, own, mockDb, n, statefulMocks, nil)
 				if answered != nil {
 					return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: answered}, false, nil
 				}
@@ -1180,6 +1238,7 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 	}
 	if st := servedInReplayFor(mockDb); st != nil {
 		st.recordServedWithDateSig(picked.Name, liveReadDateSignature(input))
+		st.recordServedOwnExact(picked.Name)
 		st.recordWordClaim(ctx, mockDb, input, picked)
 	}
 	if tr := h.oneLoginCITrackerFor(mockDb); tr != nil {

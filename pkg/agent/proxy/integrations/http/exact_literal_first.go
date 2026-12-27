@@ -402,6 +402,7 @@ evaluateMatched:
 	}
 	if servedTracker != nil {
 		servedTracker.recordServedWithDateSig(picked.Name, liveReadDateSignature(input))
+		servedTracker.recordServedOwnExact(picked.Name)
 	}
 	return loaded, false, nil
 }

@@ -103,7 +103,7 @@ func (h *HTTP) keyedExactBody(ctx context.Context, input *req, mockDb integratio
 	// this method and segment count carries a secret-redacted URL path segment,
 	// defer to matchCascade/keyedLaxRead so redacted-path tiering, ambiguity
 	// checks, and open-at-stop rearm all observe it consistently.
-	if hasURLRedaction() {
+	if httpSetMayHaveRedactedURL(mockDb) {
 		redKey := redactedPathKey(input.method, strings.Count(input.url.EscapedPath(), "/"))
 		var redactedKeyed []*models.Mock
 		addRedacted := func(mk *models.Mock) bool {
@@ -184,7 +184,7 @@ func (h *HTTP) keyedExactBody(ctx context.Context, input *req, mockDb integratio
 	if len(byteEq) < len(schemaMatched) {
 		schemaMatched = byteEq
 	}
-	if hasURLRedaction() {
+	if httpSetMayHaveRedactedURL(mockDb) {
 		// If the best byte-equal hit still relies on URL redaction (>0 slots),
 		// defer to keyedLaxRead/laxPasses so any 0-slot literal-URL mock on the
 		// same (method, path) matching via ReqBodyNoise/userBodyNoise/Correlations/

@@ -97,6 +97,9 @@ func responseEchoesRecordedDiffValue(m *models.Mock, diffs []strictField) bool {
 		return false
 	}
 	for _, f := range diffs {
+		if isOutsideCounterFieldPath(f.diff.Path) {
+			continue
+		}
 		rec := strings.TrimSpace(unquoteStrictDiffVal(f.diff.Expected))
 		if len(rec) < 2 {
 			continue
@@ -171,6 +174,17 @@ func allowHTTPChangedDiffInPhase(
 	}
 
 	if !cand.anyUnclear {
+		if isReadOnlyHTTPInput(input) && (integrations.OutsideTestView(mockDb) || isTrackerAheadStore(mockDb)) {
+			if st := servedInReplayFor(mockDb); st != nil && st.wasServedOwnExact(m.Name) {
+				for _, d := range diffs {
+					p := strings.ToLower(strings.TrimSpace(d.diff.Path))
+					if (strings.HasPrefix(p, "query.") && isOutsideWriteEntityQueryKey(p)) ||
+						(strings.HasPrefix(p, "body.") && isOutsideWriteProtectedBodyKey(p)) {
+						return false
+					}
+				}
+			}
+		}
 		kind := dynamicval.KindID
 		if clockOnly {
 			kind = dynamicval.KindTimestamp
@@ -611,8 +625,8 @@ func looksLikeAPIKeyCredentialValue(v string) bool {
 	return len(v) >= 16 && hasUpper && hasLower
 }
 
-// looksLikeBareKeyAPIKey implements the INBOX 14:40 #1 ruling for a query
-// parameter named bare "key": ordinary values (such as "alice",
+// looksLikeBareKeyAPIKey reports whether a query parameter named bare "key"
+// holds an API-key-shaped value: ordinary values (such as "alice",
 // "JIRAUSER10100", or "invoices/alice.pdf") are NOT API keys; bare "key"
 // counts as an API key ONLY when the value proves it:
 //   - "AIza" followed by 35 characters (39 chars total), or
@@ -1413,7 +1427,7 @@ func (h *HTTP) allowOutsideChangedValueForMockWithPoolAndDataFree(
 	}
 	if inGap && !dataFree {
 		clockOnly := integrations.IsRecordingUsed(mockDb, m) ||
-			(servedTracker != nil && servedTracker.wasServedInReplay(m.Name))
+			(servedTracker != nil && (servedTracker.wasServedInReplay(m.Name) || servedTracker.wasServedOwnExact(m.Name)))
 		return h.outsideDiffsAllowedWithPolicyAndPool(ctx, mockDb, input, live, m, n, clockOnly, pool)
 	}
 	return h.allowOutsideChangedValueForMockPrechecked(
@@ -1466,7 +1480,7 @@ func (h *HTTP) allowOutsideChangedValueForMockPrechecked(
 	// decided by DecideOutsideChangedCall.
 	if inGap && !dataFree {
 		clockOnly := integrations.IsRecordingUsed(mockDb, m) ||
-			(servedTracker != nil && servedTracker.wasServedInReplay(m.Name))
+			(servedTracker != nil && (servedTracker.wasServedInReplay(m.Name) || servedTracker.wasServedOwnExact(m.Name)))
 		return h.outsideDiffsAllowedWithPolicy(ctx, mockDb, input, live, m, n, clockOnly)
 	}
 	if !enforceSingleValueRule {
@@ -2056,6 +2070,7 @@ func (h *HTTP) tryFindExactAppStartDiskMock(
 	}
 	if st := servedInReplayFor(mockDb); st != nil && hit.Name != "" {
 		st.recordServedWithDateSig(hit.Name, liveReadDateSignature(input))
+		st.recordServedOwnExact(hit.Name)
 	}
 	h.recordServedLoginResponseCookies(ctx, input, live, mockDb, served, headerNoise)
 	return served, nil

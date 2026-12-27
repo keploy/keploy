@@ -1673,9 +1673,105 @@ func (w *UnfilteredWindow) streamOffHeapCohortPrimary(
 			replacedCopy[k] = v
 		}
 	}
+	hasOverlays := len(w.overlay) > 0
 	w.mu.Unlock()
 	if len(offIdxs) == 0 {
 		return nil, false, nil
+	}
+	setGen := m.setGen.Load()
+
+	// Fast lazy single-pass path (matches ExactPoolWindow): when every entry in
+	// offIdxs belongs to a single canonical SortOrder pass (either mapping mode
+	// or timestamp mode with zero pass-1 filtered-partition candidates), stream
+	// lazily chunk-by-chunk so early-stopping callers only inspect O(chunkSize)
+	// metadata entries instead of scanning all 6,000+ entries up front.
+	singlePass := applyMapping
+	singleFilterPass := 0
+	if !singlePass && !tsStart.IsZero() && !tsEnd.IsZero() && !models.WindowBound(kind) {
+		hasPass1, err := w.store.HasAnyPass1Candidate(
+			offIdxs, tsStart.UnixNano(), tsEnd.UnixNano(), !tsFirstStart.IsZero(), tsFirstStart.UnixNano(), hasOverlays,
+		)
+		if err != nil {
+			return nil, false, err
+		}
+		if !hasPass1 {
+			singlePass = true
+			singleFilterPass = 2
+		}
+	}
+	if singlePass {
+		batch := make([]uint32, 0, chunkSize)
+		var deferredIdxs []uint32
+		flushBatch := func() (bool, error) {
+			if len(batch) == 0 {
+				return false, nil
+			}
+			decoded, err := w.store.LoadGlobalIdxsWithIdx(batch)
+			batch = batch[:0]
+			if err != nil {
+				return false, err
+			}
+			chunk := make([]*models.Mock, 0, len(decoded))
+			w.mu.Lock()
+			for _, im := range decoded {
+				if im.Mock == nil || im.Mock.Kind != kind || w.replacedNames[im.Mock.Name] {
+					continue
+				}
+				mk, _, _, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, mappingCopy, tsStart, tsEnd, tsFirstStart, tsStrict, true)
+				if !ok {
+					continue
+				}
+				if singleFilterPass == 2 && mk.TestModeInfo.SortOrder < 0 {
+					continue
+				}
+				chunk = append(chunk, mk)
+			}
+			w.mu.Unlock()
+			if len(chunk) > 0 && !visit(chunk) {
+				return true, nil
+			}
+			return false, nil
+		}
+		for _, g := range offIdxs {
+			if deferName != nil {
+				meta, ok, err := w.store.LookupEntryMetaAt(int(g))
+				if err != nil {
+					return nil, false, err
+				}
+				if !ok || meta.Kind != kind || replacedCopy[meta.Name] {
+					continue
+				}
+				if meta.Name != "" && deferName(meta.Name) {
+					deferredIdxs = append(deferredIdxs, g)
+					continue
+				}
+			}
+			batch = append(batch, g)
+			if len(batch) >= chunkSize {
+				stopped, err := flushBatch()
+				if err != nil || stopped {
+					return nil, stopped, err
+				}
+			}
+		}
+		stopped, err := flushBatch()
+		if err != nil || stopped {
+			return nil, stopped, err
+		}
+		var defState *unfilteredDeferredStream
+		if len(deferredIdxs) > 0 {
+			defState = &unfilteredDeferredStream{
+				idxs:         deferredIdxs,
+				setGen:       setGen,
+				applyMapping: applyMapping,
+				mappingCopy:  mappingCopy,
+				tsStart:      tsStart,
+				tsEnd:        tsEnd,
+				tsFirstStart: tsFirstStart,
+				tsStrict:     tsStrict,
+			}
+		}
+		return defState, false, nil
 	}
 
 	primaryIdxs := offIdxs
@@ -1697,7 +1793,6 @@ func (w *UnfilteredWindow) streamOffHeapCohortPrimary(
 			primaryIdxs = append(primaryIdxs, g)
 		}
 	}
-	setGen := m.setGen.Load()
 	var defState *unfilteredDeferredStream
 	if len(deferredIdxs) > 0 {
 		defState = &unfilteredDeferredStream{
@@ -1747,13 +1842,13 @@ func (w *UnfilteredWindow) streamOffHeapIdxs(
 	if chunkSize <= 0 {
 		chunkSize = 2048
 	}
-	streamPass := func(filterPass int) (bool, error) {
-		for pos := 0; pos < len(idxs); pos += chunkSize {
+	streamPass := func(passIdxs []uint32, filterPass int) (bool, error) {
+		for pos := 0; pos < len(passIdxs); pos += chunkSize {
 			end := pos + chunkSize
-			if end > len(idxs) {
-				end = len(idxs)
+			if end > len(passIdxs) {
+				end = len(passIdxs)
 			}
-			decoded, err := w.store.LoadGlobalIdxsWithIdx(idxs[pos:end])
+			decoded, err := w.store.LoadGlobalIdxsWithIdx(passIdxs[pos:end])
 			if err != nil {
 				return false, err
 			}
@@ -1783,17 +1878,60 @@ func (w *UnfilteredWindow) streamOffHeapIdxs(
 		return false, nil
 	}
 	if applyMapping {
-		return streamPass(0)
+		return streamPass(idxs, 0)
 	}
 	// In timestamp mode, filtered-partition mocks carry negative SortOrder
 	// (g - N) and sort strictly ahead of unfiltered-partition mocks (g + 1).
-	// Stream in two O(chunkSize) passes so callers (MySQL giant-cohort merge,
-	// DNS giant-cohort cap) observe exact canonical (SortOrder, ID) order.
-	stopped, err := streamPass(1)
-	if err != nil || stopped {
-		return stopped, err
+	// Pre-filter pass-1 candidates from in-memory EntryMeta before decoding so
+	// giant outside-of-test cohorts (where every recording lies outside
+	// [tsStart, tsEnd] and >= tsFirstStart) skip decoding 6,000+ mocks in
+	// pass 1 and proceed directly to pass 2 in O(chunkSize) loads.
+	pass1Idxs := idxs
+	if !tsStart.IsZero() && !tsEnd.IsZero() && !models.WindowBound(kind) {
+		tsStartNano := tsStart.UnixNano()
+		tsEndNano := tsEnd.UnixNano()
+		hasFirstStart := !tsFirstStart.IsZero()
+		tsFirstStartNano := tsFirstStart.UnixNano()
+		w.mu.Lock()
+		hasOverlays := len(w.overlay) > 0
+		var overlayNames map[string]struct{}
+		if hasOverlays {
+			overlayNames = make(map[string]struct{}, len(w.overlay))
+			for nm := range w.overlay {
+				overlayNames[nm] = struct{}{}
+			}
+		}
+		w.mu.Unlock()
+		pass1Idxs = make([]uint32, 0)
+		for _, g := range idxs {
+			meta, ok, err := w.store.LookupEntryMetaAt(int(g))
+			if err != nil || !ok {
+				pass1Idxs = append(pass1Idxs, g)
+				continue
+			}
+			if meta.PreSetSortOrder < 0 || meta.Pinned || meta.ReqTsNano == 0 || meta.ResTsNano == 0 {
+				pass1Idxs = append(pass1Idxs, g)
+				continue
+			}
+			if hasOverlays && meta.Name != "" {
+				if _, ov := overlayNames[meta.Name]; ov {
+					pass1Idxs = append(pass1Idxs, g)
+					continue
+				}
+			}
+			if (meta.PlaceTsNano >= tsStartNano && meta.PlaceTsNano <= tsEndNano) ||
+				(hasFirstStart && meta.PlaceTsNano < tsFirstStartNano) {
+				pass1Idxs = append(pass1Idxs, g)
+			}
+		}
 	}
-	return streamPass(2)
+	if len(pass1Idxs) > 0 {
+		stopped, err := streamPass(pass1Idxs, 1)
+		if err != nil || stopped {
+			return stopped, err
+		}
+	}
+	return streamPass(idxs, 2)
 }
 
 // AdmitServedMock inserts ONE served mock (selected from a transient

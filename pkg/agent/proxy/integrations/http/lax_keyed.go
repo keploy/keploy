@@ -208,7 +208,7 @@ func (h *HTTP) keyedLaxReadCtx(ctx context.Context, input *req, mockDb integrati
 	if err != nil {
 		return laxRead{}, nil, false
 	}
-	if hasURLRedaction() {
+	if httpSetMayHaveRedactedURL(mockDb) {
 		redKey := redactedPathKey(method, strings.Count(input.url.EscapedPath(), "/"))
 		if len(urlNoise) > 0 {
 			redKey = redactedNoiseKey(method)

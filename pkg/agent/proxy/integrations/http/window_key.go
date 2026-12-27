@@ -1006,10 +1006,12 @@ func mockOrderLess(a, b *models.Mock) bool {
 func outsideUsedOf(db integrations.MockMemDb) func(string) bool {
 	type outsideUsedReader interface{ OutsideUsed(string) bool }
 	type baseProvider interface{ BaseMockDb() integrations.MockMemDb }
+	var baseFn func(string) bool
 	cur := db
 	for cur != nil {
 		if ou, ok := cur.(outsideUsedReader); ok {
-			return ou.OutsideUsed
+			baseFn = ou.OutsideUsed
+			break
 		}
 		bp, ok := cur.(baseProvider)
 		if !ok {
@@ -1021,7 +1023,22 @@ func outsideUsedOf(db integrations.MockMemDb) func(string) bool {
 		}
 		cur = next
 	}
-	return mockSpentOf(db)
+	if baseFn == nil {
+		baseFn = mockSpentOf(db)
+	}
+	if sv, hasSV := integrations.SequenceViewOf(db); hasSV && sv.Test == "" && sv.Cursor != nil {
+		cursor := sv.Cursor
+		return func(name string) bool {
+			if name == "" {
+				return false
+			}
+			if baseFn != nil && baseFn(name) {
+				return true
+			}
+			return cursor.MockCursorIndex("served\x00"+name, 2) > 0
+		}
+	}
+	return baseFn
 }
 
 // mergeHTTPGiantChunks yields bounded canonical chunks (size <= chunkSize) for
@@ -1420,6 +1437,137 @@ func mergeHTTPGiantStagedByReqTime(mockDb integrations.MockMemDb, perTest []*mod
 	}
 	if !stopped {
 		flush()
+	}
+	return nil
+}
+
+// mergeHTTPGiantStagedByReqTimePartitioned streams only non-deferred (unserved)
+// staged HTTP mocks for a giant cohort in exact recordedBefore order without
+// decoding any off-heap mock whose name satisfies deferName. Callers use it as
+// Phase 1 of streamExactSequenceWalk when no test window is open: if Phase 1
+// finds the first live unserved member in O(chunkSize) loads, served recordings
+// are never decoded; if Phase 1 finds none, the caller falls back to the full
+// mergeHTTPGiantStagedByReqTime walk for saturation/exhaustion.
+func mergeHTTPGiantStagedByReqTimePartitioned(
+	mockDb integrations.MockMemDb,
+	perTest []*models.Mock,
+	keys []string,
+	chunkSize int,
+	deferName func(name string) bool,
+	visit func(chunk []*models.Mock) bool,
+) error {
+	if chunkSize <= 0 {
+		chunkSize = 64
+	}
+	startup, err := mockDb.GetStartupMocks()
+	if err != nil {
+		return err
+	}
+	resSession, err := mockDb.GetSessionScopedMocks()
+	if err != nil {
+		return err
+	}
+	if otPool, _, isOT := integrations.OutsideTestPool(mockDb, models.HTTP); isOT && len(otPool) > 0 {
+		resSession = otPool
+	}
+	stagedRes := stagedOf(mockDb)
+
+	seenInMem := make(map[string]struct{}, len(perTest)+len(startup)+len(resSession)+len(stagedRes))
+	inMem := make([]*models.Mock, 0, len(perTest)+len(startup)+len(resSession)+len(stagedRes))
+	addInMem := func(list []*models.Mock) {
+		for _, m := range list {
+			if m == nil || m.Kind != models.HTTP {
+				continue
+			}
+			if m.Name != "" {
+				if _, dup := seenInMem[m.Name]; dup {
+					continue
+				}
+				seenInMem[m.Name] = struct{}{}
+				if deferName != nil && deferName(m.Name) {
+					continue
+				}
+			}
+			inMem = append(inMem, m)
+		}
+	}
+	addInMem(perTest)
+	addInMem(startup)
+	addInMem(resSession)
+	addInMem(stagedRes)
+	sort.SliceStable(inMem, func(i, j int) bool {
+		return recordedBefore(inMem[i], inMem[j])
+	})
+
+	buf := make([]*models.Mock, 0, chunkSize)
+	stopped := false
+	flush := func() bool {
+		if len(buf) == 0 {
+			return true
+		}
+		ok := visit(buf)
+		buf = buf[:0]
+		if !ok {
+			stopped = true
+		}
+		return ok
+	}
+	push := func(m *models.Mock) bool {
+		if m == nil {
+			return true
+		}
+		buf = append(buf, m)
+		if len(buf) >= chunkSize {
+			return flush()
+		}
+		return true
+	}
+
+	ri := 0
+	if err := integrations.StreamWindowOffHeapCohortPartitioned(
+		mockDb,
+		models.HTTP,
+		keys,
+		chunkSize,
+		deferName,
+		func(offChunk []*models.Mock) bool {
+			for _, om := range offChunk {
+				if om != nil && om.Name != "" {
+					if _, dup := seenInMem[om.Name]; dup {
+						continue
+					}
+					if deferName != nil && deferName(om.Name) {
+						continue
+					}
+				}
+				for ri < len(inMem) && !recordedBefore(om, inMem[ri]) {
+					if !push(inMem[ri]) {
+						return false
+					}
+					ri++
+				}
+				if !push(om) {
+					return false
+				}
+			}
+			return true
+		},
+		func() bool {
+			for !stopped && ri < len(inMem) {
+				if !push(inMem[ri]) {
+					break
+				}
+				ri++
+			}
+			if !stopped {
+				flush()
+			}
+			// Never decode deferred (already-served) mocks in Phase 1.
+			return false
+		},
+		nil,
+	); err != nil {
+		return err
 	}
 	return nil
 }

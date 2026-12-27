@@ -175,7 +175,17 @@ func (h *HTTP) ownCall(ctx context.Context, input *req, db, base integrations.Mo
 	// Do not hide a strictly more specific (literal) background/session
 	// recording when the open test's own recordings only match via URL
 	// redaction (covering both plain strict fits and Spec.Variables mocks).
-	if hasURLRedaction() {
+	if httpSetMayHaveRedactedURL(db) {
+		anyOwnNoise := false
+		for _, m := range mocks {
+			if m != nil && len(m.Noise) > 0 {
+				anyOwnNoise = true
+				break
+			}
+		}
+		if !anyOwnNoise {
+			return true
+		}
 		live := liveDestination(ctx, input)
 		minPoolSlots := func(pool []*models.Mock) int {
 			minSlots := -1

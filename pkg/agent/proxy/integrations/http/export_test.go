@@ -7,6 +7,11 @@ func SetCompareBypassFastPathsForTest(bypass bool) {
 	httpCompareBypassFastPaths.Store(bypass)
 }
 
+// IsRaceOnForTest reports whether the test binary was built with -race.
+func IsRaceOnForTest() bool {
+	return raceOn
+}
+
 // StrictVisitCountForTest returns the monotonic strictVisits counter for
 // external http_test verification.
 func StrictVisitCountForTest() int64 {

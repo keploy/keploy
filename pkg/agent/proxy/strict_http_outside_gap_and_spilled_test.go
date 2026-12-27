@@ -1155,60 +1155,147 @@ func TestStrictHTTP_OutsideGapDiskSpilledNeighbourAndInsideGuard(t *testing.T) {
 				}
 			})
 
-			// 13. Customer UUID in query parameter recorded between two tests
-			// and asked there too: recorded customer A returns 200, then never-
-			// recorded customer B returns 502 (never A's answer), even when
-			// bodies are both empty GETs. Also verify before-first-test plain
-			// numeric query ID refuses a second unrecorded ID after use.
+			// 13. Customer UUID / plain numeric ID in a READ between tests
+			// (Ruling HTTP B1):
+			//  - Fresh customer/user ID (UUID or plain numeric) when mA's own
+			//    ID was NOT asked live and live ID is NOT known from another
+			//    recording is answered as 3.13.23 (200 A) with one notice.
+			//  - Refused (502) only if:
+			//    (a) live ID is known from another recording in the set, OR
+			//    (b) the recording's own ID was itself asked live in this replay.
 			t.Run("outside_gap_query_uuid_refuses_second_customer_after_first", func(t *testing.T) {
 				const uuidA = "f47ac10b-58cc-4372-a567-0e02b2c3d479"
 				const uuidB = "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"
+				const uuidFresh1 = "11111111-2222-4333-8444-555555555555"
+				const uuidFresh2 = "66666666-7777-4888-8999-aaaaaaaaaaaa"
 
 				cases := []struct {
-					name  string
-					inGap bool
-					valA  string
-					valB  string
+					name   string
+					inGap  bool
+					valA   string
+					valB   string
+					fresh1 string
+					fresh2 string
 				}{
-					{name: "between_tests_gap_uuid", inGap: true, valA: uuidA, valB: uuidB},
-					{name: "before_first_test_after_used_id", inGap: false, valA: "7001", valB: "9002"},
+					{name: "between_tests_gap_uuid", inGap: true, valA: uuidA, valB: uuidB, fresh1: uuidFresh1, fresh2: uuidFresh2},
+					{name: "before_first_test_plain_numeric_id", inGap: false, valA: "7001", valB: "9002", fresh1: "8001", fresh2: "8002"},
 				}
 				for _, tc := range cases {
-					h := httpint.New(zap.NewNop())
-					mA := makeDynHTTPMock("gap-q-uuid-a-"+tc.name, http.MethodGet, "api.local", "/account?customer_id="+tc.valA, "", "", `{"customer":"A"}`, t0.Add(3*time.Second))
-					mA.Spec.HTTPReq.URLParams = map[string]string{"customer_id": tc.valA}
-					mA.TestModeInfo.IsFiltered = false
-					mA.TestModeInfo.Lifetime = models.LifetimeSession
-					mA.TestModeInfo.Consume = models.ConsumeReuse
-					mA.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+					// Fresh IDs when mA's own ID was NOT asked live -> 200 A (as 3.13.23).
+					t.Run(tc.name+"_fresh_answered", func(t *testing.T) {
+						h := httpint.New(zap.NewNop())
+						mA := makeDynHTTPMock("gap-q-fresh-a-"+tc.name, http.MethodGet, "api.local", "/account?customer_id="+tc.valA, "", "", `{"customer":"A"}`, t0.Add(3*time.Second))
+						mA.Spec.HTTPReq.URLParams = map[string]string{"customer_id": tc.valA}
+						mA.TestModeInfo.IsFiltered = false
+						mA.TestModeInfo.Lifetime = models.LifetimeSession
+						mA.TestModeInfo.Consume = models.ConsumeReuse
+						mA.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
 
-					mT1 := makeDynHTTPMock("gap-q-t1-"+tc.name, http.MethodGet, "svc.local", "/health", "", "", `{"ok":true}`, t0.Add(time.Second))
-					mT1.TestModeInfo.IsFiltered = true
-					mT1.TestModeInfo.Lifetime = models.LifetimePerTest
-					mT1.TestModeInfo.LifetimeDerived = true
-					mT1.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+						mT1 := makeDynHTTPMock("gap-q-fresh-t1-"+tc.name, http.MethodGet, "svc.local", "/health", "", "", `{"ok":true}`, t0.Add(time.Second))
+						mT1.TestModeInfo.IsFiltered = true
+						mT1.TestModeInfo.Lifetime = models.LifetimePerTest
+						mT1.TestModeInfo.LifetimeDerived = true
+						mT1.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
 
-					mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
-					t.Cleanup(mm.Close)
-					mm.SetExactMatching(proven == "1")
-					mm.SetAppClock(func(time.Time) (time.Time, bool) { return t0.Add(5 * time.Second), true })
-					mm.ResetForReplaySession()
-					mm.ArmSetFence()
-					wireRecordedAllForTest(mm, []*models.Mock{mT1, mA})
-					mm.SetMocksWithWindow([]*models.Mock{mT1}, []*models.Mock{mA}, models.BaseTime, t0.Add(10*time.Second))
-					if tc.inGap {
-						mm.ServeExactTest("tc-q-1", []*models.Mock{mT1})
-					}
-					mm.ServeExactPool(models.PoolKeyNone, []string{mA.Name})
+						mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+						t.Cleanup(mm.Close)
+						mm.SetExactMatching(proven == "1")
+						mm.SetAppClock(func(time.Time) (time.Time, bool) { return t0.Add(5 * time.Second), true })
+						mm.ResetForReplaySession()
+						mm.ArmSetFence()
+						wireRecordedAllForTest(mm, []*models.Mock{mT1, mA})
+						mm.SetMocksWithWindow([]*models.Mock{mT1}, []*models.Mock{mA}, models.BaseTime, t0.Add(10*time.Second))
+						if tc.inGap {
+							mm.ServeExactTest("tc-q-fresh-1", []*models.Mock{mT1})
+						}
+						mm.ServeExactPool(models.PoolKeyNone, []string{mA.Name})
 
-					stA, bA := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "api.local", "/account?customer_id="+tc.valA, "", "", nil)
-					if stA != http.StatusOK || !strings.Contains(bA, `"customer":"A"`) {
-						t.Fatalf("%s recorded customer A want 200 A, got status=%d body=%q", tc.name, stA, bA)
-					}
-					stB, bB := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "api.local", "/account?customer_id="+tc.valB, "", "", nil)
-					if stB != http.StatusBadGateway {
-						t.Fatalf("%s never-recorded customer B in query must refuse 502, got status=%d body=%q", tc.name, stB, bB)
-					}
+						st1, b1 := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "api.local", "/account?customer_id="+tc.fresh1, "", "", nil)
+						if st1 != http.StatusOK || !strings.Contains(b1, `"customer":"A"`) {
+							t.Fatalf("%s fresh1 want 200 A, got status=%d body=%q", tc.name, st1, b1)
+						}
+						st2, b2 := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "api.local", "/account?customer_id="+tc.fresh2, "", "", nil)
+						if st2 != http.StatusOK || !strings.Contains(b2, `"customer":"A"`) {
+							t.Fatalf("%s fresh2 (own id never asked) want 200 A, got status=%d body=%q", tc.name, st2, b2)
+						}
+					})
+
+					// Condition (a): live ID known from another recording -> 502 refused.
+					t.Run(tc.name+"_known_other_recording_refused", func(t *testing.T) {
+						h := httpint.New(zap.NewNop())
+						mA := makeDynHTTPMock("gap-q-known-a-"+tc.name, http.MethodGet, "api.local", "/account?customer_id="+tc.valA, "", "", `{"customer":"A"}`, t0.Add(3*time.Second))
+						mA.Spec.HTTPReq.URLParams = map[string]string{"customer_id": tc.valA}
+						mA.TestModeInfo.IsFiltered = false
+						mA.TestModeInfo.Lifetime = models.LifetimeSession
+						mA.TestModeInfo.Consume = models.ConsumeReuse
+						mA.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+
+						mOther := makeDynHTTPMock("gap-q-known-other-"+tc.name, http.MethodGet, "api.local", "/account?customer_id="+tc.valB, "", "", `{"customer":"B"}`, t0.Add(time.Second))
+						mOther.Spec.HTTPReq.URLParams = map[string]string{"customer_id": tc.valB}
+						mOther.TestModeInfo.IsFiltered = true
+						mOther.TestModeInfo.Lifetime = models.LifetimePerTest
+						mOther.TestModeInfo.LifetimeDerived = true
+						mOther.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+
+						mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+						t.Cleanup(mm.Close)
+						mm.SetExactMatching(proven == "1")
+						mm.SetAppClock(func(time.Time) (time.Time, bool) { return t0.Add(5 * time.Second), true })
+						mm.ResetForReplaySession()
+						mm.ArmSetFence()
+						wireRecordedAllForTest(mm, []*models.Mock{mOther, mA})
+						if tc.inGap {
+							mm.SetMocksWithWindow([]*models.Mock{mOther}, []*models.Mock{mA}, models.BaseTime, t0.Add(10*time.Second))
+							mm.ServeExactTest("tc-q-known-1", []*models.Mock{mOther})
+						} else {
+							mm.SetMocksWithWindow(nil, []*models.Mock{mA}, models.BaseTime, t0.Add(10*time.Second))
+						}
+						mm.ServeExactPool(models.PoolKeyNone, []string{mA.Name})
+
+						stB, bB := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "api.local", "/account?customer_id="+tc.valB, "", "", nil)
+						if stB != http.StatusBadGateway {
+							t.Fatalf("%s live id known from another recording must refuse 502, got status=%d body=%q", tc.name, stB, bB)
+						}
+					})
+
+					// Condition (b): recording's own ID asked live -> later different ID refused 502.
+					t.Run(tc.name+"_own_id_asked_live_refuses_other", func(t *testing.T) {
+						h := httpint.New(zap.NewNop())
+						mA := makeDynHTTPMock("gap-q-uuid-a-"+tc.name, http.MethodGet, "api.local", "/account?customer_id="+tc.valA, "", "", `{"customer":"A"}`, t0.Add(3*time.Second))
+						mA.Spec.HTTPReq.URLParams = map[string]string{"customer_id": tc.valA}
+						mA.TestModeInfo.IsFiltered = false
+						mA.TestModeInfo.Lifetime = models.LifetimeSession
+						mA.TestModeInfo.Consume = models.ConsumeReuse
+						mA.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+
+						mT1 := makeDynHTTPMock("gap-q-t1-"+tc.name, http.MethodGet, "svc.local", "/health", "", "", `{"ok":true}`, t0.Add(time.Second))
+						mT1.TestModeInfo.IsFiltered = true
+						mT1.TestModeInfo.Lifetime = models.LifetimePerTest
+						mT1.TestModeInfo.LifetimeDerived = true
+						mT1.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+
+						mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+						t.Cleanup(mm.Close)
+						mm.SetExactMatching(proven == "1")
+						mm.SetAppClock(func(time.Time) (time.Time, bool) { return t0.Add(5 * time.Second), true })
+						mm.ResetForReplaySession()
+						mm.ArmSetFence()
+						wireRecordedAllForTest(mm, []*models.Mock{mT1, mA})
+						mm.SetMocksWithWindow([]*models.Mock{mT1}, []*models.Mock{mA}, models.BaseTime, t0.Add(10*time.Second))
+						if tc.inGap {
+							mm.ServeExactTest("tc-q-1", []*models.Mock{mT1})
+						}
+						mm.ServeExactPool(models.PoolKeyNone, []string{mA.Name})
+
+						stA, bA := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "api.local", "/account?customer_id="+tc.valA, "", "", nil)
+						if stA != http.StatusOK || !strings.Contains(bA, `"customer":"A"`) {
+							t.Fatalf("%s recorded customer A want 200 A, got status=%d body=%q", tc.name, stA, bA)
+						}
+						stB, bB := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "api.local", "/account?customer_id="+tc.valB, "", "", nil)
+						if stB != http.StatusBadGateway {
+							t.Fatalf("%s after own id asked live, other customer B must refuse 502, got status=%d body=%q", tc.name, stB, bB)
+						}
+					})
 				}
 			})
 
