@@ -869,3 +869,97 @@ func TestFilterOutsideFieldOwners_Scale11000Recordings200ChangedWritesBudget(t *
 		})
 	}
 }
+
+func TestIsOutsideOwnerClockValue(t *testing.T) {
+	now := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	recThreeMonthsAgo := time.Date(2026, 9, 27, 10, 0, 0, 0, time.UTC)
+	ist := time.FixedZone("IST", 5*3600+30*60)
+	nowIST := now.In(ist)
+
+	cases := []struct {
+		name string
+		val  string
+		ref  time.Time
+		want bool
+	}{
+		// 10-digit Unix seconds
+		{name: "10_digit_near", val: strconv.FormatInt(now.Add(5*time.Minute).Unix(), 10), ref: now, want: true},
+		{name: "10_digit_far_past_acct_id", val: "1002003004", ref: now, want: false},
+		{name: "10_digit_far_future_acct_id", val: "1987654321", ref: now, want: false},
+		{name: "10_digit_float_near", val: strconv.FormatInt(now.Unix(), 10) + ".123456", ref: now, want: true},
+		{name: "10_digit_float_far", val: "1987654321.123", ref: now, want: false},
+
+		// 13-digit Unix milliseconds
+		{name: "13_digit_near", val: strconv.FormatInt(now.Add(-2*time.Hour).UnixMilli(), 10), ref: now, want: true},
+		{name: "13_digit_far_acct_id", val: "1500000001000", ref: now, want: false},
+		{name: "13_digit_far_future_acct_id", val: "1987654321000", ref: now, want: false},
+
+		// 16-digit Unix microseconds
+		{name: "16_digit_near", val: strconv.FormatInt(now.Add(30*time.Second).UnixMicro(), 10), ref: now, want: true},
+		{name: "16_digit_far", val: "1500000001000000", ref: now, want: false},
+
+		// 19-digit Unix nanoseconds / Snowflake IDs
+		{name: "19_digit_near", val: strconv.FormatInt(now.Add(-10*time.Second).UnixNano(), 10), ref: now, want: true},
+		{name: "19_digit_far_snowflake", val: "2141234567890123456", ref: now, want: false},
+
+		// Compact YYYYMMDD
+		{name: "yyyymmdd_near", val: "20261227", ref: now, want: true},
+		{name: "yyyymmdd_far_jan", val: "20260114", ref: now, want: false},
+		{name: "yyyymmdd_birthday", val: "19900515", ref: now, want: false},
+
+		// ISO-8601 / RFC3339 with and without timezone
+		{name: "iso_utc_near", val: "2026-12-27T10:05:00Z", ref: now, want: true},
+		{name: "iso_nano_offset_near", val: "2026-12-27T15:30:05.123456789+05:30", ref: now, want: true},
+		{name: "iso_offset_far", val: "2026-10-01T10:00:00-07:00", ref: now, want: false},
+		{name: "iso_no_zone_near_utc", val: "2026-12-27T10:00:05", ref: now, want: true},
+		{name: "iso_no_zone_near_local", val: "2026-12-27 15:30:00.250", ref: nowIST, want: true},
+		{name: "iso_no_zone_far", val: "2026-11-15T10:00:00", ref: now, want: false},
+		{name: "sql_date_near", val: "2026-12-27", ref: now, want: true},
+		{name: "http_rfc1123_near", val: "Sun, 27 Dec 2026 10:00:00 GMT", ref: now, want: true},
+		{name: "http_rfc1123_far", val: "Sun, 27 Sep 2026 10:00:00 GMT", ref: now, want: false},
+
+		// UUIDs (including date-prefixed UUID) and prefixed IDs
+		{name: "uuid_standard", val: "c9f4b2a1-7e3d-4c8b-9a51-2f6e8d4c1b73", ref: now, want: false},
+		{name: "uuid_date_prefixed", val: "20261227-1234-4abc-9def-0123456789ab", ref: now, want: false},
+		{name: "prefixed_acct_far", val: "acct-1987654321", ref: now, want: false},
+		{name: "prefixed_acct_near_epoch", val: "acct-" + strconv.FormatInt(now.Unix(), 10), ref: now, want: false},
+
+		// Birthday and 1-year expiry
+		{name: "birthday_iso", val: "1990-05-15", ref: now, want: false},
+		{name: "expiry_one_year_ahead_iso", val: "2027-12-27T10:00:00Z", ref: now, want: false},
+		{name: "expiry_one_year_ahead_date", val: "2027-12-27", ref: now, want: false},
+
+		// Three-month-old recording checked against its own reference vs live clock
+		{name: "three_month_old_rec_against_rec_clock", val: "2026-09-27T10:00:05Z", ref: recThreeMonthsAgo, want: true},
+		{name: "three_month_old_rec_epoch_against_rec_clock", val: strconv.FormatInt(recThreeMonthsAgo.Add(time.Minute).Unix(), 10), ref: recThreeMonthsAgo, want: true},
+		{name: "three_month_old_rec_against_live_clock", val: "2026-09-27T10:00:05Z", ref: now, want: false},
+		{name: "live_value_against_three_month_old_rec_clock", val: "2026-12-27T10:00:05Z", ref: recThreeMonthsAgo, want: false},
+		{name: "far_acct_id_against_three_month_old_rec_clock", val: "1987654321", ref: recThreeMonthsAgo, want: false},
+
+		// Zero reference time = never a clock
+		{name: "zero_ref_iso", val: "2026-12-27T10:00:00Z", ref: time.Time{}, want: false},
+		{name: "zero_ref_epoch", val: strconv.FormatInt(now.Unix(), 10), ref: time.Time{}, want: false},
+		{name: "zero_ref_yyyymmdd", val: "20261227", ref: time.Time{}, want: false},
+
+		// Exact 48h boundaries
+		{name: "boundary_plus_48h_exact", val: now.Add(48 * time.Hour).Format(time.RFC3339), ref: now, want: true},
+		{name: "boundary_plus_48h_plus_1s", val: now.Add(48*time.Hour + time.Second).Format(time.RFC3339), ref: now, want: false},
+		{name: "boundary_minus_48h_exact", val: now.Add(-48 * time.Hour).Format(time.RFC3339), ref: now, want: true},
+		{name: "boundary_minus_48h_minus_1s", val: now.Add(-48*time.Hour - time.Second).Format(time.RFC3339), ref: now, want: false},
+
+		// Non-clock edge values
+		{name: "empty", val: "", ref: now, want: false},
+		{name: "small_number", val: "42", ref: now, want: false},
+		{name: "leading_zero_10_digits", val: "0123456789", ref: now, want: false},
+		{name: "plain_word", val: "worker-alpha", ref: now, want: false},
+		{name: "trailing_garbage", val: "2026-12-27T10:00:00Z extra", ref: now, want: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsOutsideOwnerClockValue(tc.val, tc.ref); got != tc.want {
+				t.Fatalf("IsOutsideOwnerClockValue(%q, %v) = %v, want %v", tc.val, tc.ref, got, tc.want)
+			}
+		})
+	}
+}
