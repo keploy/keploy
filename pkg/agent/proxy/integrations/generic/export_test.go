@@ -142,3 +142,10 @@ func ReleasedOutsideMatchForTest(filtered, unfiltered []*models.Mock, reqBuff []
 	}
 	return false
 }
+
+// SetOutsideRuleABypassFastPathForTest toggles the outside Rule A fast-path
+// bypass so differential tests can compare the optimized path against the
+// un-shortcutted full scan on identical inputs.
+func SetOutsideRuleABypassFastPathForTest(bypass bool) bool {
+	return outsideRuleABypassFastPathForTest.Swap(bypass)
+}

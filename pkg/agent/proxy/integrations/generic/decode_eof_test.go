@@ -41,6 +41,8 @@ func (s eofStore) GetSessionMocks() ([]*models.Mock, error) { return s.mocks, ni
 
 func (s eofStore) UpdateUnFilteredMock(_, _ *models.Mock) bool { return true }
 
+func (eofStore) WindowSnapshot() models.WindowSnapshot { return models.WindowSnapshot{} }
+
 // recordedExchange is a generic exchange: req answered with resp.
 func recordedExchange(name, req, resp string) *models.Mock {
 	m := &models.Mock{Name: name, Kind: models.GENERIC}
