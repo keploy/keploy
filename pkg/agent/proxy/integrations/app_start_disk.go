@@ -445,6 +445,13 @@ func FindExactAppStartDiskMock(db MockMemDb, opts AppStartDiskLookup) (*models.M
 		}
 	}
 
+	var skippedLiveClaim bool
+	defer func() {
+		if skippedLiveClaim {
+			InvalidateStartHerdMissKind(db, opts.Kind)
+		}
+	}()
+
 	claimer, hasClaimer := db.(AppStartDiskClaimer)
 	if !hasClaimer && cache != nil {
 		// Serialize scan-and-mark on custom MockMemDb implementations that do
@@ -570,7 +577,11 @@ func FindExactAppStartDiskMock(db MockMemDb, opts AppStartDiskLookup) (*models.M
 				return true
 			}
 			// Another concurrent call just claimed mk; treat it as used and
-			// continue walking to the next unused equal recording.
+			// continue walking to the next unused equal recording, and
+			// invalidate start-herd misses for opts.Kind once locks release so
+			// this call cannot share a miss while the rival claim may still
+			// fail and release mk.
+			skippedLiveClaim = true
 			if repeat {
 				lastUsed = mk
 			}

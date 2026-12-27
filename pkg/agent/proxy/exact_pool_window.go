@@ -564,6 +564,12 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 			m.startup.enableNameIndex()
 		}
 		m.startup.insertBatchIncremental(newEntries)
+		if kind != "" {
+			if m.startupKinds == nil {
+				m.startupKinds = make(map[models.Kind]bool, 4)
+			}
+			m.startupKinds[kind] = true
+		}
 		if kind == models.DNS {
 			for _, e := range newEntries {
 				m.appendStatelessDNSLocked(e.mk)
@@ -888,6 +894,12 @@ func (w *ExactPoolWindow) AdmitServedMock(m *MockManager, mk *models.Mock) error
 		m.startup.enableNameIndex()
 	}
 	m.startup.insertBatchIncremental(entry)
+	if mk.Kind != "" {
+		if m.startupKinds == nil {
+			m.startupKinds = make(map[models.Kind]bool, 4)
+		}
+		m.startupKinds[mk.Kind] = true
+	}
 	if mk.Kind == models.DNS {
 		m.appendStatelessDNSLocked(mk)
 	}
@@ -1055,6 +1067,12 @@ func (w *ExactPoolWindow) PinKind(m *MockManager, kind models.Kind, reason strin
 			m.startup.enableNameIndex()
 		}
 		m.startup.insertBatchIncremental(newEntries)
+		if kind != "" {
+			if m.startupKinds == nil {
+				m.startupKinds = make(map[models.Kind]bool, 4)
+			}
+			m.startupKinds[kind] = true
+		}
 		if kind == models.DNS {
 			for _, e := range newEntries {
 				m.appendStatelessDNSLocked(e.mk)

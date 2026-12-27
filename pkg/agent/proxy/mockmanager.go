@@ -215,6 +215,7 @@ type MockManager struct {
 	treesMu             sync.RWMutex
 	filteredByKind      map[models.Kind]*TreeDb
 	unfilteredByKind    map[models.Kind]*TreeDb
+	startupKinds        map[models.Kind]bool
 	stagedStartupByKind map[models.Kind][]*models.Mock
 	stagedStartupGen    uint64
 	readThrough         readThroughStore
@@ -3574,6 +3575,7 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 		m.treesMu.Lock()
 		m.startup = NewTreeDb(customComparator)
 		m.startupKeys = nil
+		m.startupKinds = nil
 		m.unfiltered = NewTreeDb(customComparator)
 		m.unfilteredByKind = make(map[models.Kind]*TreeDb)
 		m.statelessUnfiltered = make(map[models.Kind]map[string][]*models.Mock)
@@ -6255,6 +6257,41 @@ func (m *MockManager) SessionMockHitCounts() map[string]uint64 {
 }
 
 // NEW: kind-scoped getters used by Redis matcher
+// HasStagedKind reports whether the current staging holds at least one
+// recording of kind across the resident tiers, background recordings, open
+// exact view, or active disk-backed pool/unfiltered windows. O(1) and safe for
+// concurrent callers.
+func (m *MockManager) HasStagedKind(kind models.Kind) bool {
+	if m == nil || kind == "" {
+		return false
+	}
+	m.treesMu.RLock()
+	has := m.filteredByKind[kind] != nil ||
+		m.unfilteredByKind[kind] != nil ||
+		m.startupKinds[kind]
+	m.treesMu.RUnlock()
+	if has {
+		return true
+	}
+	if pw := m.activeExactPoolWindow(); pw != nil && pw.store != nil && pw.store.CountByKind(kind) > 0 {
+		return true
+	}
+	if uw := m.activeUnfilteredWindow(); uw != nil && uw.store != nil && uw.store.CountByKind(kind) > 0 {
+		return true
+	}
+	if bg := m.background.Load(); bg != nil && len(bg.byKind[kind]) > 0 {
+		return true
+	}
+	if v := m.exactView(); v != nil {
+		for _, mk := range v.owned {
+			if mk != nil && mk.Kind == kind {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // HasMocksByKind reports whether any loaded mock of the given kind satisfies
 // match, across all tiers (unfiltered, filtered, startup, carry-over). It
 // reads the live trees on every call — no caching — so it stays correct as
@@ -6607,14 +6644,25 @@ func (m *MockManager) publishStartupLocked(newStartup *TreeDb, newStartupKeys ma
 	m.startupNames.Store(&startupNames)
 	m.startupShared.Store(shared)
 	var piiStartup map[string]struct{}
+	var startupKinds map[models.Kind]bool
 	for mk := range newStartupKeys {
-		if mk != nil && mk.Name != "" && models.MockHasPIIMaskedValues(mk) {
+		if mk == nil {
+			continue
+		}
+		if mk.Kind != "" {
+			if startupKinds == nil {
+				startupKinds = make(map[models.Kind]bool, 4)
+			}
+			startupKinds[mk.Kind] = true
+		}
+		if mk.Name != "" && models.MockHasPIIMaskedValues(mk) {
 			if piiStartup == nil {
 				piiStartup = make(map[string]struct{})
 			}
 			piiStartup[mk.Name] = struct{}{}
 		}
 	}
+	m.startupKinds = startupKinds
 	if len(piiStartup) > 0 {
 		m.exact.piiMaskedStartup.Store(&piiStartup)
 	} else {
@@ -7226,11 +7274,17 @@ func (m *MockManager) updateUnFilteredMockWithTrack(old *models.Mock, new *model
 		served = old
 	}
 	oldHasPII := models.MockHasPIIMaskedValues(old)
-	return m.consumeAtOptEpoch(served, false, restoreDoorUpdate, g, epochAtEntry, oldHasPII, mode,
+	var rolledBackUnscoped bool
+	var rolledBackKind models.Kind
+	ok := m.consumeAtOptEpoch(served, false, restoreDoorUpdate, g, epochAtEntry, oldHasPII, mode,
 		func(piiRelaxed bool, piiTest string) bool {
-			return m.updateUnFilteredTier(old, new, trackUnscoped, piiRelaxed, piiTest)
+			return m.updateUnFilteredTier(old, new, trackUnscoped, piiRelaxed, piiTest, &rolledBackUnscoped, &rolledBackKind)
 		},
 		func() { m.observeServed(new, g.flight()) })
+	if rolledBackUnscoped {
+		integrations.InvalidateStartHerdMissKind(m, rolledBackKind)
+	}
+	return ok
 }
 
 // sameOutsideMockValue reports whether new carries the exact same mock content,
@@ -7308,7 +7362,7 @@ func sameOutsideMockValue(old, new *models.Mock) bool {
 
 // updateUnFilteredTier files new over old in the session tier, and reports
 // whether it was consumed. It may run holding the round lock (consumeAt).
-func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock, trackUnscoped, piiRelaxed bool, piiTest string) bool {
+func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock, trackUnscoped, piiRelaxed bool, piiTest string, rolledBackUnscoped *bool, rolledBackKind *models.Kind) bool {
 	if old != nil && m.stalePooled(old) {
 		return false
 	}
@@ -7535,6 +7589,16 @@ func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock, t
 
 	if !updatedGlobal && claimUnscoped {
 		m.unmarkUnscopedSpent(new.Name)
+		if rolledBackUnscoped != nil {
+			*rolledBackUnscoped = true
+		}
+		if rolledBackKind != nil {
+			k := newK
+			if k == "" {
+				k = oldK
+			}
+			*rolledBackKind = k
+		}
 	}
 	// One of the pool's, of any lifetime, answered a call, which a test's
 	// view may hide (noteKeptAnswer).
@@ -8904,9 +8968,14 @@ func (m *MockManager) markMockAsUsedWithTrack(mock models.Mock, g *roundGuard, t
 	} else if v := m.exactView(); v != nil && v.test == "" {
 		m.prepareOutside()
 	}
-	return m.consumeValueAtOptEpoch(mock, false, restoreDoorUsage, g, epochAtEntry, true, mode, func(mk models.Mock, piiRelaxed bool, piiTest string) bool {
-		return m.markUsedTierWithTrack(mk, trackUnscoped, learnEndedAtEntry, piiRelaxed, piiTest)
+	var rolledBackUnscoped bool
+	ok := m.consumeValueAtOptEpoch(mock, false, restoreDoorUsage, g, epochAtEntry, true, mode, func(mk models.Mock, piiRelaxed bool, piiTest string) bool {
+		return m.markUsedTierWithTrackUnmark(mk, trackUnscoped, learnEndedAtEntry, piiRelaxed, piiTest, &rolledBackUnscoped)
 	})
+	if rolledBackUnscoped {
+		integrations.InvalidateStartHerdMissKind(m, mock.Kind)
+	}
+	return ok
 }
 
 // markUsedTier records mock's use, and reports whether it was consumed. It
@@ -8918,6 +8987,10 @@ func (m *MockManager) markUsedTier(mock models.Mock) bool {
 }
 
 func (m *MockManager) markUsedTierWithTrack(mock models.Mock, trackUnscoped, learnEndedAtEntry, piiRelaxed bool, piiTest string) bool {
+	return m.markUsedTierWithTrackUnmark(mock, trackUnscoped, learnEndedAtEntry, piiRelaxed, piiTest, nil)
+}
+
+func (m *MockManager) markUsedTierWithTrackUnmark(mock models.Mock, trackUnscoped, learnEndedAtEntry, piiRelaxed bool, piiTest string, rolledBackUnscoped *bool) bool {
 	if mock.Name == "" {
 		return false
 	}
@@ -8973,6 +9046,9 @@ func (m *MockManager) markUsedTierWithTrack(mock models.Mock, trackUnscoped, lea
 	}, mock.TestModeInfo.StagedSet); err != nil {
 		if claimUnscoped {
 			m.unmarkUnscopedSpent(mock.Name)
+			if rolledBackUnscoped != nil {
+				*rolledBackUnscoped = true
+			}
 		}
 		if m.logger != nil {
 			m.logger.Error("failed to flag mock as used", zap.Error(err))
