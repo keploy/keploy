@@ -509,7 +509,7 @@ func (h *HTTP) httpOutsideWriteDiffsForMock(
 		}
 		return nil, 0, false
 	}
-	if cand.anyUnclear && !(cand.allUnclearIndexIncomp && !cheapCand.anyUnclear) {
+	if cand.anyUnclear && (!cand.allUnclearIndexIncomp || cheapCand.anyUnclear) {
 		if cand.allMaskedURLUnclear && !provenswitch.On() {
 			return []integrations.OutsideWriteDiff{{
 				Verdict:        dynamicval.VerdictAppMinted,
@@ -1920,7 +1920,6 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 	if len(cleanFittingSet) > 0 && len(cleanFittingSet) < len(fittingSet) {
 		shapeCands = cleanShapeCands
 		baseFittingSet = cleanBaseFittingSet
-		fittingSet = cleanFittingSet
 		combinedDiffs = cleanCombinedDiffs
 	}
 	if len(shapeCands) == 0 {

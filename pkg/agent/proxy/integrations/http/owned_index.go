@@ -380,7 +380,6 @@ func (o *strictOwned) peekNextOwnedExact(
 			cur = 0
 		}
 	}
-	epoch = o.ownedReleaseEpoch
 	o.ownedExactMu.Unlock()
 
 	i := startIdx
