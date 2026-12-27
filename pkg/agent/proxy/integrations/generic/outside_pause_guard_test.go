@@ -1253,8 +1253,9 @@ func TestGeneric_SharedOutsidePauseGuard_AllFourRowsTDSAndConcurrent(t *testing.
 				mm.ServeExactPool(models.PoolKeyNone, names)
 
 				calls := [][]byte{
-					mkCmd("topicA", "w1", "11111111-1111-4111-8111-111111111101"), // exact a1
-					mkCmd("topicA", "w1", "11111111-1111-4111-8111-111111111101"), // used exact a1 -> unused fitting a2
+					mkCmd("topicA", "w1", "11111111-1111-4111-8111-111111111101"), // exact a1 -> A1
+					mkCmd("topicA", "w1", "11111111-1111-4111-8111-111111111101"), // equal UUID repeat -> stays A1 (never steals a2)
+					mkCmd("topicA", "w1", "99999999-9999-4999-8999-999999999902"), // new UUID -> unused fitting a2 -> A2
 					mkCmd("topicA", "w1", "99999999-9999-4999-8999-999999999903"), // exhausted -> refuse
 					mkCmd("topicA", "w1", "11111111-1111-4111-8111-111111111101"), // equal repeat after exhausted -> A1
 					mkCmd("topicA", "w2", "99999999-9999-4999-8999-999999999904"), // non-fitting worker -> refuse
@@ -1271,7 +1272,7 @@ func TestGeneric_SharedOutsidePauseGuard_AllFourRowsTDSAndConcurrent(t *testing.
 			}
 			gotWithNoise := runSeq(true)
 			gotOracle := runSeq(false)
-			want := []string{"A1", "A2", "REFUSE", "A1", "REFUSE"}
+			want := []string{"A1", "A1", "A2", "REFUSE", "A1", "REFUSE"}
 			for i := range want {
 				if gotWithNoise[i] != want[i] || gotOracle[i] != want[i] {
 					t.Fatalf("Q17 differential step %d: want=%s gotWithNoise=%v gotOracle=%v", i+1, want[i], gotWithNoise, gotOracle)

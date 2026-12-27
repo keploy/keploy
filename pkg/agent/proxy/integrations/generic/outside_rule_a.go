@@ -2518,7 +2518,6 @@ func isOutsideWHOKey(name string) bool {
 		"team", "teamid",
 		"actor", "actorid",
 		"principal", "principalid",
-		"worker", "workerid", "workername",
 		"email", "emailaddress":
 		return true
 	}

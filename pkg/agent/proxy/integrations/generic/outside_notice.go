@@ -94,6 +94,7 @@ type genericOutsideCache struct {
 	servedNames  map[string]struct{}
 	deleted      map[string]struct{}
 	promoted     map[string]struct{}
+	bucketCursor map[*models.Mock]int
 	builds       int64
 }
 
@@ -112,6 +113,7 @@ func (c *genericOutsideCache) dropAll() {
 	c.servedNames = nil
 	c.deleted = nil
 	c.promoted = nil
+	c.bucketCursor = nil
 	c.mu.Unlock()
 }
 
@@ -478,12 +480,14 @@ func getGenericOutsideSnapshot(db integrations.MockMemDb) (*genericOutsideSnapsh
 					cache.used = storeUsed
 					cache.deleted = nil
 					cache.promoted = nil
+					cache.bucketCursor = nil
 					cache.stagingEpoch = epoch
 				}
 				cache.hasRev = true
 				cache.rev = rev
 				cache.outside = ok
 				cache.snap = snap
+				cache.bucketCursor = nil
 				if ok {
 					cache.builds++
 				}
@@ -599,13 +603,77 @@ func orderOutsideGenericCandidates(sorted []*models.Mock, refused map[any]struct
 // reusing a spent recording for a noisy/masked write: unused recordings first
 // in ascending order; once all literal-identical recordings are used, repeats
 // only for exact literal unchanged non-noisy writes.
+func (c *genericOutsideCache) getBucketCursor(key *models.Mock) int {
+	if c == nil || key == nil {
+		return 0
+	}
+	c.mu.Lock()
+	n := c.bucketCursor[key]
+	c.mu.Unlock()
+	return n
+}
+
+func (c *genericOutsideCache) advanceBucketCursor(key *models.Mock, idx int) {
+	if c == nil || key == nil || idx <= 0 {
+		return
+	}
+	c.mu.Lock()
+	if c.bucketCursor == nil {
+		c.bucketCursor = make(map[*models.Mock]int, 8)
+	}
+	if idx > c.bucketCursor[key] {
+		c.bucketCursor[key] = idx
+	}
+	c.mu.Unlock()
+}
+
 func pickOutsideGenericLiteralExact(bucket []*models.Mock, req *sentRequest, refused map[any]struct{}, cache *genericOutsideCache, promotedMode int) *models.Mock {
 	if len(bucket) == 0 {
 		return nil
 	}
-	var lastUsed *models.Mock
-	for _, m := range bucket {
-		if m == nil {
+	// Pass 1: O(1) amortized scan for the earliest unused literal exact match,
+	// advancing the per-bucket monotonic cursor past leading deleted/used
+	// recordings before running byte comparisons.
+	cursorKey := bucket[0]
+	start := cache.getBucketCursor(cursorKey)
+	if start > len(bucket) {
+		start = len(bucket)
+	}
+	advancing := true
+	newStart := start
+	for i := start; i < len(bucket); i++ {
+		m := bucket[i]
+		if m == nil || cache.isDeleted(m.Name) || cache.isUsed(m.Name) {
+			if advancing {
+				newStart = i + 1
+			}
+			continue
+		}
+		advancing = false
+		if _, skip := refused[genericRefusedKey(m)]; skip {
+			continue
+		}
+		if promotedMode != 0 {
+			prom := cache.isPromoted(m.Name)
+			if (promotedMode == 1 && prom) || (promotedMode == 2 && !prom) {
+				continue
+			}
+		}
+		if req.isRecorded(m.Spec.GenericRequests, nil, true) {
+			if newStart > start {
+				cache.advanceBucketCursor(cursorKey, newStart)
+			}
+			return m
+		}
+	}
+	if newStart > start {
+		cache.advanceBucketCursor(cursorKey, newStart)
+	}
+	// Pass 2: all matching recordings are used; scan backward from the end to
+	// return the latest used literal match (O(1) when all entries are identical).
+	for i := len(bucket) - 1; i >= 0; i-- {
+		m := bucket[i]
+		if m == nil || len(m.Noise) > 0 {
 			continue
 		}
 		if _, skip := refused[genericRefusedKey(m)]; skip {
@@ -620,17 +688,11 @@ func pickOutsideGenericLiteralExact(bucket []*models.Mock, req *sentRequest, ref
 				continue
 			}
 		}
-		if !req.isRecorded(m.Spec.GenericRequests, nil, true) {
-			continue
-		}
-		if !cache.isUsed(m.Name) {
+		if req.isRecorded(m.Spec.GenericRequests, nil, true) {
 			return m
 		}
-		if len(m.Noise) == 0 {
-			lastUsed = m
-		}
 	}
-	return lastUsed
+	return nil
 }
 
 // pickOutsideGenericExact picks the next exact-matching recording (including
@@ -641,8 +703,50 @@ func pickOutsideGenericExact(bucket []*models.Mock, req *sentRequest, refused ma
 	if len(bucket) == 0 {
 		return nil
 	}
-	var lastUsed *models.Mock
-	for _, m := range bucket {
+	matchExact := func(m *models.Mock) bool {
+		if len(m.Noise) > 0 {
+			nc := util.NewNoiseChecker(m.Noise)
+			return req.isRecorded(m.Spec.GenericRequests, nc, false) || req.isRecordedMasked(m.Spec.GenericRequests, nc)
+		}
+		return req.isRecorded(m.Spec.GenericRequests, nil, true)
+	}
+	cursorKey := bucket[0]
+	start := cache.getBucketCursor(cursorKey)
+	if start > len(bucket) {
+		start = len(bucket)
+	}
+	advancing := true
+	newStart := start
+	for i := start; i < len(bucket); i++ {
+		m := bucket[i]
+		if m == nil || cache.isDeleted(m.Name) || cache.isUsed(m.Name) {
+			if advancing {
+				newStart = i + 1
+			}
+			continue
+		}
+		advancing = false
+		if _, skip := refused[genericRefusedKey(m)]; skip {
+			continue
+		}
+		if promotedMode != 0 {
+			prom := cache.isPromoted(m.Name)
+			if (promotedMode == 1 && prom) || (promotedMode == 2 && !prom) {
+				continue
+			}
+		}
+		if matchExact(m) {
+			if newStart > start {
+				cache.advanceBucketCursor(cursorKey, newStart)
+			}
+			return m
+		}
+	}
+	if newStart > start {
+		cache.advanceBucketCursor(cursorKey, newStart)
+	}
+	for i := len(bucket) - 1; i >= 0; i-- {
+		m := bucket[i]
 		if m == nil {
 			continue
 		}
@@ -658,20 +762,11 @@ func pickOutsideGenericExact(bucket []*models.Mock, req *sentRequest, refused ma
 				continue
 			}
 		}
-		if len(m.Noise) > 0 {
-			nc := util.NewNoiseChecker(m.Noise)
-			if !req.isRecorded(m.Spec.GenericRequests, nc, false) && !req.isRecordedMasked(m.Spec.GenericRequests, nc) {
-				continue
-			}
-		} else if !req.isRecorded(m.Spec.GenericRequests, nil, true) {
-			continue
-		}
-		if !cache.isUsed(m.Name) {
+		if matchExact(m) {
 			return m
 		}
-		lastUsed = m
 	}
-	return lastUsed
+	return nil
 }
 
 type genericOutsideNoticeSlot struct{}

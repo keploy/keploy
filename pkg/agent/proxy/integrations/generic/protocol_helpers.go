@@ -1628,9 +1628,13 @@ func tryMatchMQTTOrSTOMPJoinedPublish(
 			recUnits, ok = splitSTOMPSendUnits(rp.raw)
 		}
 		minUnits := 2
-		if !crossTest && len(liveUnits) >= 2 {
+		isNoReplyBg := inBg && allLiveNoReply &&
+			((protoKind == 1 && isMQTTResponsePingRespOrEmpty(m.Spec.GenericResponses)) ||
+				(protoKind == 2 && isMQTTResponsePingRespOrEmpty(m.Spec.GenericResponses)))
+		if !crossTest && (len(liveUnits) >= 2 || isNoReplyBg) {
 			// Reverse gluing: singly-recorded own/bg publishes ([P1], [P2] or
-			// [S1], [S2]) arriving coalesced ([P1, P2] or [S1, S2]) at replay.
+			// [S1], [S2]) arriving coalesced ([P1, P2] or [S1, S2]) at replay,
+			// or single-unit background no-reply QoS 0 / STOMP publishes.
 			minUnits = 1
 		}
 		if !ok || len(recUnits) < minUnits {
@@ -1957,10 +1961,13 @@ func tryMatchMQTTOrSTOMPJoinedPublish(
 				if len(liveUnits) >= 2 || !targetInCands || !allLiveNoReply || hasUnusedOwnPublish("") {
 					return amqpNoReplyRefused, nil
 				}
-				// Check whether any remaining unused unit on the same target
+				// Check whether any remaining unused OWN unit on the same target
 				// really differed (so PAID -> REFUNDED is refused instead of
 				// silently ignored).
 				for ci, c := range cands {
+					if c.inBg || c.crossTest {
+						continue
+					}
 					for ui, ru := range c.units {
 						if tentative[ci][ui] {
 							continue
@@ -1992,7 +1999,14 @@ func tryMatchMQTTOrSTOMPJoinedPublish(
 		}
 
 		if len(chosen) == 0 {
-			if allLiveNoReply && !hasUnusedOwnPublish("") && allLiveTargetsInCands() && allLiveUnitsMatchAnyCandUnit() {
+			hasBgNoReplyTarget := false
+			for _, c := range cands {
+				if c.inBg && c.emptyReply {
+					hasBgNoReplyTarget = true
+					break
+				}
+			}
+			if allLiveNoReply && !hasUnusedOwnPublish("") && allLiveTargetsInCands() && (allLiveUnitsMatchAnyCandUnit() || hasBgNoReplyTarget) {
 				noteGenericMQTTNoReplyExhausted(logger, mockDb, protoLabel)
 				if protoKind == 1 && liveHasPingReq {
 					return amqpNoReplyExhausted, bytesPayload([]byte{0xd0, 0x00})

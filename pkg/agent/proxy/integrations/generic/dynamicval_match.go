@@ -809,45 +809,69 @@ func (snap *genericStagedSnapshot) pickLiteral(single map[uint64]genericStagedSl
 		return nil
 	}
 	// Advance a per-bucket cursor past leading gone slots so N identical literal
-	// recordings run in O(1) amortized instead of O(N^2). Every staged mock has
-	// a unique slot index across filtered/ownUnf/bgUnf, so bucket[0].slot
-	// uniquely identifies this bucket with zero collisions.
+	// recordings run in O(1) amortized instead of O(N^2), holding snap.mu once
+	// per call to find the first non-gone, non-refused candidate. Every staged
+	// mock has a unique slot index across filtered/ownUnf/bgUnf, so
+	// bucket[0].slot uniquely identifies this bucket with zero collisions.
 	cursorKey := uint64(bucket[0].slot)
-	snap.mu.Lock()
-	start := snap.multiCursor[cursorKey]
-	if start > len(bucket) {
-		start = 0
-	}
-	for start < len(bucket) && (bucket[start].mock == nil || snap.gone[bucket[start].slot]) {
-		start++
-	}
-	if start > 0 {
-		if snap.multiCursor == nil {
-			snap.multiCursor = make(map[uint64]int, 8)
-		}
-		snap.multiCursor[cursorKey] = start
-	}
-	snap.mu.Unlock()
-
-	for i := start; i < len(bucket); i++ {
-		s := bucket[i]
-		if s.mock == nil {
-			continue
-		}
-		if refused != nil && isRefusedMock(refused, s.mock) {
-			continue
-		}
+	for {
 		snap.mu.Lock()
-		g := snap.gone[s.slot]
+		start := snap.multiCursor[cursorKey]
+		if start > len(bucket) {
+			start = 0
+		}
+		for start < len(bucket) && (bucket[start].mock == nil || snap.gone[bucket[start].slot]) {
+			start++
+		}
+		if start > 0 {
+			if snap.multiCursor == nil {
+				snap.multiCursor = make(map[uint64]int, 8)
+			}
+			snap.multiCursor[cursorKey] = start
+		}
+		var cand *models.Mock
+		nextIdx := start
+		for nextIdx < len(bucket) {
+			s := bucket[nextIdx]
+			nextIdx++
+			if s.mock == nil || snap.gone[s.slot] {
+				continue
+			}
+			if refused != nil && isRefusedMock(refused, s.mock) {
+				continue
+			}
+			cand = s.mock
+			break
+		}
 		snap.mu.Unlock()
-		if g {
-			continue
+		if cand == nil {
+			return nil
 		}
-		if req.isRecorded(s.mock.Spec.GenericRequests, nil, true) {
-			return s.mock
+		if req.isRecorded(cand.Spec.GenericRequests, nil, true) {
+			return cand
 		}
+		// Rare hash-key collision: continue checking the remaining entries in
+		// this bucket sequentially without mutating the shared cursor.
+		for i := nextIdx; i < len(bucket); i++ {
+			s := bucket[i]
+			if s.mock == nil {
+				continue
+			}
+			if refused != nil && isRefusedMock(refused, s.mock) {
+				continue
+			}
+			snap.mu.Lock()
+			g := snap.gone[s.slot]
+			snap.mu.Unlock()
+			if g {
+				continue
+			}
+			if req.isRecorded(s.mock.Spec.GenericRequests, nil, true) {
+				return s.mock
+			}
+		}
+		return nil
 	}
-	return nil
 }
 
 func chunksHeadTail8(reqBuff [][]byte) (head [8]byte, headN int, tail [8]byte, tailN int) {
