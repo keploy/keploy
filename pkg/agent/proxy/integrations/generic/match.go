@@ -223,18 +223,34 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					changedOutsideMatch := false
 					outsideExhausted := false
 					outsideRefusePause := false
-					if !outsideClockDate && (matched == nil || cache.isUsed(matched.Name) || integrations.IsRecordingUsed(mockDb, matched)) {
+					var outsideBindings []genericDynamicBinding
+					var outsideScopeKey genericDynamicScopeKey
+					var outsideHasScope bool
+					exactIsUsed := matched != nil && (cache.isUsed(matched.Name) || integrations.IsRecordingUsed(mockDb, matched) || isOutsideServedOnDB(mockDb, matched))
+					if !outsideClockDate && (matched == nil || exactIsUsed) {
 						if respDisk, okDisk := tryGenericOutsideExactDiskMock(ctx, logger, mockDb, reqBuff, sentReq, false); okDisk {
 							return true, respDisk, nil
 						}
 					}
-					if matched == nil && len(snap.pool) > 0 {
+					// If the only exact literal match is already used, ask the
+					// shared pause guard first so a used exact recording never
+					// hides remaining unused recordings of the same shape.
+					if (matched == nil || exactIsUsed) && len(snap.pool) > 0 {
 						if !dynBaseOptsReady {
 							dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
 							dynBaseOptsReady = true
 						}
-						matched, outsideExhausted, outsideRefusePause = matchOutsideChangedWrite(ctx, mockDb, reqBuff, snap.pool, refused, cache, dynBaseOpts)
-						changedOutsideMatch = matched != nil
+						altMatched, altExhausted, altRefusePause, altBindings, altScope, altHasScope := matchOutsideChangedWrite(ctx, mockDb, reqBuff, snap.pool, refused, cache, dynBaseOpts)
+						if altRefusePause {
+							outsideRefusePause = true
+						} else if altMatched != nil && (!exactIsUsed || !altExhausted) {
+							matched = altMatched
+							outsideExhausted = altExhausted
+							outsideBindings = altBindings
+							outsideScopeKey = altScope
+							outsideHasScope = altHasScope
+							changedOutsideMatch = true
+						}
 					}
 					if outsideRefusePause {
 						return false, nil, nil
@@ -273,6 +289,9 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						}
 						stateServed(ctx, matched, reqBuff)
 						if changedOutsideMatch {
+							if !outsideExhausted && claimEcho != nil && outsideHasScope && len(outsideBindings) > 0 {
+								claimEcho.recordBindings(claimEp, outsideScopeKey, outsideBindings)
+							}
 							noteGenericOutsideWriteServe(logger, mockDb, genericOutsideWriteShape(reqBuff), updatedMock.Name)
 						}
 						return true, responseMock, nil
@@ -1436,7 +1455,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 								dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
 								dynBaseOptsReady = true
 							}
-							matched, exhausted, refusePause := matchOutsideChangedWrite(ctx, mockDb, reqBuff, poolCands, refused, nil, dynBaseOpts)
+							matched, exhausted, refusePause, outsideBindings, outsideScopeKey, outsideHasScope := matchOutsideChangedWrite(ctx, mockDb, reqBuff, poolCands, refused, nil, dynBaseOpts)
 							if refusePause {
 								return false, nil, nil
 							}
@@ -1469,6 +1488,9 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 									markOutsideServedOnDB(mockDb, matched)
 								}
 								stateServed(ctx, matched, reqBuff)
+								if !exhausted && claimEcho != nil && outsideHasScope && len(outsideBindings) > 0 {
+									claimEcho.recordBindings(claimEp, outsideScopeKey, outsideBindings)
+								}
 								noteGenericBgServed(logger, mockDb, matched)
 								noteGenericOutsideWriteServe(logger, mockDb, genericOutsideWriteShape(reqBuff), updatedMock.Name)
 								return true, responseMock, nil
@@ -1976,12 +1998,16 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 				changedOutsideMatch := false
 				outsideExhausted := false
 				outsideRefusePause := false
-				if matched == nil && !outsideClockDate {
+				var outsideBindings []genericDynamicBinding
+				var outsideScopeKey genericDynamicScopeKey
+				var outsideHasScope bool
+				exactIsUsed := matched != nil && (integrations.IsRecordingUsed(mockDb, matched) || isOutsideServedOnDB(mockDb, matched) || wasBgMockServed(mockDb, matched))
+				if (matched == nil || exactIsUsed) && !outsideClockDate {
 					if respDisk, okDisk := tryGenericOutsideExactDiskMock(ctx, logger, mockDb, reqBuff, newSentRequest(reqBuff), false); okDisk {
 						return true, respDisk, nil
 					}
 				}
-				if matched == nil {
+				if matched == nil || exactIsUsed {
 					poolCands := make([]*models.Mock, 0, len(filteredMocks)+len(unfilteredMocks))
 					poolCands = append(poolCands, filteredMocks...)
 					poolCands = append(poolCands, unfilteredMocks...)
@@ -1990,8 +2016,17 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 							dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
 							dynBaseOptsReady = true
 						}
-						matched, outsideExhausted, outsideRefusePause = matchOutsideChangedWrite(ctx, mockDb, reqBuff, poolCands, refused, nil, dynBaseOpts)
-						changedOutsideMatch = matched != nil
+						altMatched, altExhausted, altRefusePause, altBindings, altScope, altHasScope := matchOutsideChangedWrite(ctx, mockDb, reqBuff, poolCands, refused, nil, dynBaseOpts)
+						if altRefusePause {
+							outsideRefusePause = true
+						} else if altMatched != nil && (!exactIsUsed || !altExhausted) {
+							matched = altMatched
+							outsideExhausted = altExhausted
+							outsideBindings = altBindings
+							outsideScopeKey = altScope
+							outsideHasScope = altHasScope
+							changedOutsideMatch = true
+						}
 					}
 				}
 				if outsideRefusePause {
@@ -2028,6 +2063,9 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					stateServed(ctx, matched, reqBuff)
 					noteGenericBgServed(logger, mockDb, matched)
 					if changedOutsideMatch {
+						if !outsideExhausted && claimEcho != nil && outsideHasScope && len(outsideBindings) > 0 {
+							claimEcho.recordBindings(claimEp, outsideScopeKey, outsideBindings)
+						}
 						noteGenericOutsideWriteServe(logger, mockDb, genericOutsideWriteShape(reqBuff), updatedMock.Name)
 					}
 					return true, responseMock, nil

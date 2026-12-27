@@ -157,6 +157,22 @@ func zeroTDSPreparedHandleInResponse(out []byte) {
 //     PUBCOMP 0x70): bytes 2..3 (Packet Identifier).
 //   - AMQP 0-9-1 frames (ending with 0xCE): bytes 1..2 (channel) and, on
 //     Basic.Ack (class 60, method 80), bytes 11..18 (delivery-tag).
+func isTDSPrepareOrPrepExecMock(m *models.Mock) bool {
+	if m == nil || len(m.Spec.GenericRequests) == 0 {
+		return false
+	}
+	raw, ok := recordedPayloadsBytes(m.Spec.GenericRequests, 64*1024)
+	if !ok || len(raw) < 8 || raw[0] != 0x03 {
+		return false
+	}
+	_, payload, okP := reassembleTDSPacket(raw)
+	if !okP {
+		return false
+	}
+	procID, _, okStmt := extractTDSRPCStatementText(payload)
+	return okStmt && (procID == 11 || procID == 13)
+}
+
 func genericCanonicalAnswerBytesForPause(m *models.Mock) []byte {
 	if m == nil || len(m.Spec.GenericResponses) == 0 {
 		return nil
@@ -209,7 +225,9 @@ func genericCanonicalAnswerBytesForPause(m *models.Mock) []byte {
 				out[pos+7] = 0
 				pos += pktLen
 			}
-			zeroTDSPreparedHandleInResponse(out)
+			if isTDSPrepareOrPrepExecMock(m) {
+				zeroTDSPreparedHandleInResponse(out)
+			}
 			return out
 		}
 	}
@@ -540,18 +558,18 @@ func matchOutsideChangedWrite(
 	refused map[any]struct{},
 	cache *genericOutsideCache,
 	baseOpts dynamicval.Options,
-) (matched *models.Mock, exhausted bool, refusePause bool) {
+) (matched *models.Mock, exhausted bool, refusePause bool, bindings []genericDynamicBinding, outScope genericDynamicScopeKey, outHasScope bool) {
 	if len(candidates) == 0 || (ctx != nil && ctx.Err() != nil) {
-		return nil, false, false
+		return nil, false, false, nil, genericDynamicScopeKey{}, false
 	}
 	total := totalBytes(reqBuff)
 	if total == 0 || total > maxGenericDynamicValBytes {
-		return nil, false, false
+		return nil, false, false, nil, genericDynamicScopeKey{}, false
 	}
 	liveRaw := joinChunksBounded(reqBuff, total)
 	livePrep := getOrPrepareLivePayload(ctx, liveRaw)
 	if livePrep == nil {
-		return nil, false, false
+		return nil, false, false, nil, genericDynamicScopeKey{}, false
 	}
 	liveShapeKey := livePrep.outsidePauseShapeKey()
 	sentReq := newSentRequest(reqBuff)
@@ -584,13 +602,15 @@ func matchOutsideChangedWrite(
 		byNoise bool
 	}
 	var fits []scoredCand
+	var allShape []*models.Mock
+	bindingsByMock := make(map[*models.Mock][]genericDynamicBinding, 4)
 	work := 0
 	for i, m := range candidates {
 		if i&63 == 0 && ctx != nil && ctx.Err() != nil {
-			return nil, false, false
+			return nil, false, false, nil, genericDynamicScopeKey{}, false
 		}
 		if work >= genericDynamicTotalNodesLimit {
-			return nil, false, false
+			return nil, false, false, nil, genericDynamicScopeKey{}, false
 		}
 		if m == nil || len(m.Spec.GenericRequests) == 0 {
 			continue
@@ -602,6 +622,9 @@ func matchOutsideChangedWrite(
 		if len(m.Noise) > 0 {
 			candNoise = util.NewNoiseChecker(m.Noise)
 			if sentReq.isRecorded(m.Spec.GenericRequests, candNoise, false) {
+				if liveShapeKey != "" {
+					allShape = append(allShape, m)
+				}
 				fits = append(fits, scoredCand{m: m, byNoise: true})
 				continue
 			}
@@ -611,110 +634,194 @@ func matchOutsideChangedWrite(
 			continue
 		}
 		if liveShapeKey != "" {
-			if candKey := recPrep.outsidePauseShapeKey(); candKey != "" && candKey != liveShapeKey {
+			candKey := recPrep.outsidePauseShapeKey()
+			if candKey != "" && candKey != liveShapeKey {
 				continue
+			}
+			if candKey == liveShapeKey {
+				allShape = append(allShape, m)
 			}
 		}
 		opts := baseOpts
 		opts.RecordedAt = m.Spec.ReqTimestampMock
 		res := matchGenericDynamicPreparedWithWriteLookup(ctx, recPrep, livePrep, opts, echo, scopeKey, hasScope, true, candNoise, nil, &work)
 		if res.aborted {
-			return nil, false, false
+			return nil, false, false, nil, genericDynamicScopeKey{}, false
 		}
 		if !res.matched || res.opaqueBinaryDiff || res.unclearReason == "binary_frame_diff" || res.unclearReason == "token_count_unclear" {
 			continue
 		}
+		if len(res.bindings) > 0 {
+			bindingsByMock[m] = res.bindings
+		}
 		fits = append(fits, scoredCand{m: m, res: res})
 	}
-	if len(fits) == 0 {
-		return nil, false, false
-	}
 
-	// Keep candidates matching the best structural shape (no echo conflict if
-	// any clean fit exists, and minimum differing-slot count so a more-specific
-	// 1-diff recording beats a looser 2-diff recording while equal-shape
-	// recordings stay together in recorded order).
-	hasNoConflict := false
+	hasUnusedFit := false
 	for _, f := range fits {
-		if !f.res.echoConflict {
-			hasNoConflict = true
+		if !isUsed(f.m) {
+			hasUnusedFit = true
 			break
 		}
 	}
-	shapeFits := make([]scoredCand, 0, len(fits))
-	for _, f := range fits {
-		if hasNoConflict && f.res.echoConflict {
-			continue
-		}
-		shapeFits = append(shapeFits, f)
-	}
-	if len(shapeFits) == 0 {
-		shapeFits = fits
-	}
-	// Prefer same-clock-distance matches over wrong-distance literal matches
-	// (matching matchGenericDynamicVal), then narrow to minimum differing-slot
-	// count so a more-specific 1-diff recording beats a looser 2-diff recording
-	// while equal-shape recordings stay together in recorded order.
-	maxSameDist := 0
-	for _, f := range shapeFits {
-		if f.res.sameDistDateCount > maxSameDist {
-			maxSameDist = f.res.sameDistDateCount
-		}
-	}
-	if maxSameDist > 0 && len(shapeFits) > 1 {
-		narrowed := make([]scoredCand, 0, len(shapeFits))
-		for _, f := range shapeFits {
-			if f.res.sameDistDateCount == maxSameDist {
-				narrowed = append(narrowed, f)
+
+	// Narrow fitting candidates only over unused fits when any unused fit
+	// exists, so a better-fitting used recording can never hide unused
+	// recordings of the same shape.
+	bestUnusedFits := func() []scoredCand {
+		var pool []scoredCand
+		for _, f := range fits {
+			if !isUsed(f.m) {
+				pool = append(pool, f)
 			}
 		}
-		if len(narrowed) > 0 {
-			shapeFits = narrowed
+		if len(pool) <= 1 {
+			return pool
 		}
-	}
-	minDiffs := -1
-	for _, f := range shapeFits {
-		d := 0
-		if !f.byNoise {
-			d = f.res.dynCount + f.res.unclearCount
+		hasNoConflict := false
+		for _, f := range pool {
+			if !f.res.echoConflict {
+				hasNoConflict = true
+				break
+			}
 		}
-		if minDiffs < 0 || d < minDiffs {
-			minDiffs = d
+		if hasNoConflict {
+			tmp := make([]scoredCand, 0, len(pool))
+			for _, f := range pool {
+				if !f.res.echoConflict {
+					tmp = append(tmp, f)
+				}
+			}
+			if len(tmp) > 0 {
+				pool = tmp
+			}
 		}
-	}
-	if minDiffs >= 0 && len(shapeFits) > 1 {
-		narrowed := make([]scoredCand, 0, len(shapeFits))
-		for _, f := range shapeFits {
+		maxSameDist := 0
+		for _, f := range pool {
+			if f.res.sameDistDateCount > maxSameDist {
+				maxSameDist = f.res.sameDistDateCount
+			}
+		}
+		if maxSameDist > 0 && len(pool) > 1 {
+			tmp := make([]scoredCand, 0, len(pool))
+			for _, f := range pool {
+				if f.res.sameDistDateCount == maxSameDist {
+					tmp = append(tmp, f)
+				}
+			}
+			if len(tmp) > 0 {
+				pool = tmp
+			}
+		}
+		minDiffs := -1
+		for _, f := range pool {
 			d := 0
 			if !f.byNoise {
 				d = f.res.dynCount + f.res.unclearCount
 			}
-			if d == minDiffs {
-				narrowed = append(narrowed, f)
+			if minDiffs < 0 || d < minDiffs {
+				minDiffs = d
 			}
 		}
-		if len(narrowed) > 0 {
-			shapeFits = narrowed
+		if minDiffs >= 0 && len(pool) > 1 {
+			tmp := make([]scoredCand, 0, len(pool))
+			for _, f := range pool {
+				d := 0
+				if !f.byNoise {
+					d = f.res.dynCount + f.res.unclearCount
+				}
+				if d == minDiffs {
+					tmp = append(tmp, f)
+				}
+			}
+			if len(tmp) > 0 {
+				pool = tmp
+			}
+		}
+		sort.SliceStable(pool, func(i, j int) bool {
+			return earlierRecordedGeneric(pool[i].m, pool[j].m)
+		})
+		return pool
+	}
+
+	var shapeCands []*models.Mock
+	var preferredUnused []*models.Mock
+	var diffs []integrations.OutsideWriteDiff
+
+	if liveShapeKey != "" && len(allShape) > 0 {
+		// Pass all recordings of the shape (used and unused) in recorded order
+		// to DecideOutsideChangedCall so a better-fitting used recording never
+		// hides remaining unused recordings of the same shape.
+		sort.SliceStable(allShape, func(i, j int) bool {
+			return earlierRecordedGeneric(allShape[i], allShape[j])
+		})
+		if hasUnusedFit {
+			best := bestUnusedFits()
+			preferredUnused = make([]*models.Mock, len(best))
+			for i, f := range best {
+				preferredUnused[i] = f.m
+				diffs = appendGenericOutsideWriteDiffs(diffs, f.res, f.byNoise)
+			}
+			shapeCands = allShape
+		} else {
+			// No unused recording fit dynamically (either all fits are already
+			// used, or changed plain numbers/words gave VerdictDifferent).
+			// Keep same-shape recordings that pass the changed-WHO guard and
+			// v3.13.23 similarity bar (Guard 0) so remaining unused recordings
+			// of the shape reach DecideOutsideChangedCall without bypassing
+			// Guard 0 on business changes.
+			guardShape := make([]*models.Mock, 0, len(allShape))
+			hasUnusedShape := false
+			for _, m := range allShape {
+				if recRaw, okR := mockRecordedRawBounded(m); okR && outsideRuleAViolatesChangedWHOGuard(recRaw, liveRaw, baseOpts) {
+					continue
+				}
+				if !isUsed(m) && !genericReleasedWouldAnswer(m, reqBuff) {
+					continue
+				}
+				guardShape = append(guardShape, m)
+				if !isUsed(m) {
+					hasUnusedShape = true
+				}
+			}
+			if len(guardShape) == 0 || (len(fits) == 0 && !hasUnusedShape) {
+				return nil, false, false, nil, genericDynamicScopeKey{}, false
+			}
+			shapeCands = guardShape
+			if hasUnusedShape || len(fits) == 0 {
+				diffs = []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictDifferent}}
+			} else {
+				for _, f := range fits {
+					diffs = appendGenericOutsideWriteDiffs(diffs, f.res, f.byNoise)
+				}
+			}
+		}
+	} else {
+		if len(fits) == 0 {
+			return nil, false, false, nil, genericDynamicScopeKey{}, false
+		}
+		sort.SliceStable(fits, func(i, j int) bool {
+			return earlierRecordedGeneric(fits[i].m, fits[j].m)
+		})
+		shapeCands = make([]*models.Mock, len(fits))
+		for i, f := range fits {
+			shapeCands[i] = f.m
+		}
+		if hasUnusedFit {
+			best := bestUnusedFits()
+			preferredUnused = make([]*models.Mock, len(best))
+			for i, f := range best {
+				preferredUnused[i] = f.m
+				diffs = appendGenericOutsideWriteDiffs(diffs, f.res, f.byNoise)
+			}
+		} else {
+			for _, f := range fits {
+				diffs = appendGenericOutsideWriteDiffs(diffs, f.res, f.byNoise)
+			}
 		}
 	}
 
-	sort.SliceStable(shapeFits, func(i, j int) bool {
-		return earlierRecordedGeneric(shapeFits[i].m, shapeFits[j].m)
-	})
-	shapeCands := make([]*models.Mock, len(shapeFits))
-	for i, f := range shapeFits {
-		shapeCands[i] = f.m
-	}
-
-	// Aggregate diff classes across all fitting shape candidates so mixed
-	// diffs (e.g. timestamp + UUID) and candidate-specific diffs are never
-	// collapsed or silently dropped.
-	var diffs []integrations.OutsideWriteDiff
-	for _, f := range shapeFits {
-		diffs = appendGenericOutsideWriteDiffs(diffs, f.res, f.byNoise)
-	}
 	shapeKey := liveShapeKey
-
 	req := integrations.OutsideChangedCallRequest[*models.Mock]{
 		ShapeKey:    shapeKey,
 		Diffs:       diffs,
@@ -725,34 +832,72 @@ func matchOutsideChangedWrite(
 	dec := integrations.DecideOutsideChangedCall(root, req, shapeCands)
 	switch dec.Action {
 	case integrations.OutsidePauseServe:
-		return dec.Mock, false, false
+		chosen := dec.Mock
+		if len(preferredUnused) > 0 {
+			curPause, sched, hasSched := integrations.CurrentPauseIndex(root)
+			inPreferred := false
+			for _, p := range preferredUnused {
+				if p == chosen {
+					inPreferred = true
+					break
+				}
+			}
+			if !inPreferred {
+				for _, p := range preferredUnused {
+					if isUsed(p) {
+						continue
+					}
+					if hasSched && sched != nil && dec.CurrentPause >= 0 {
+						pIdx, okP := integrations.RecordingPauseIndex(sched, p)
+						if !okP || pIdx != curPause {
+							continue
+						}
+					}
+					chosen = p
+					break
+				}
+			}
+		}
+		return chosen, false, false, bindingsByMock[chosen], scopeKey, hasScope
 	case integrations.OutsidePauseRefuse:
-		return nil, false, true
+		return nil, false, true, nil, genericDynamicScopeKey{}, false
 	case integrations.OutsidePauseAsToday:
+		for _, m := range preferredUnused {
+			if !isUsed(m) {
+				return m, false, false, bindingsByMock[m], scopeKey, hasScope
+			}
+		}
 		for _, m := range shapeCands {
 			if !isUsed(m) {
-				return m, false, false
+				return m, false, false, bindingsByMock[m], scopeKey, hasScope
 			}
 		}
 		last := shapeCands[len(shapeCands)-1]
 		if genericReleasedWouldAnswer(last, reqBuff) {
-			return last, true, false
+			return last, true, false, nil, scopeKey, hasScope
 		}
-		return nil, false, true
+		return nil, false, true, nil, genericDynamicScopeKey{}, false
 	case integrations.OutsidePauseFallbackReleased:
 		// Single recorded answer for this shape: follow v3.13.23 behavior
 		// (serve unused regardless of pause; repeat when released similarity
 		// matches; otherwise let the second look decide).
-		m := shapeCands[0]
-		if !isUsed(m) {
-			return m, false, false
+		for _, m := range preferredUnused {
+			if !isUsed(m) {
+				return m, false, false, bindingsByMock[m], scopeKey, hasScope
+			}
 		}
+		for _, m := range shapeCands {
+			if !isUsed(m) {
+				return m, false, false, bindingsByMock[m], scopeKey, hasScope
+			}
+		}
+		m := shapeCands[len(shapeCands)-1]
 		if genericReleasedWouldAnswer(m, reqBuff) {
-			return m, true, false
+			return m, true, false, nil, scopeKey, hasScope
 		}
-		return nil, false, false
+		return nil, false, false, nil, genericDynamicScopeKey{}, false
 	default:
-		return nil, false, false
+		return nil, false, false, nil, genericDynamicScopeKey{}, false
 	}
 }
 

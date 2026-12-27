@@ -188,10 +188,7 @@ func outsideRuleASecondLook(
 		}
 		candOpts := baseOpts
 		candOpts.RecordedAt = cand.Spec.ReqTimestampMock
-		allowOnlyOne := integrations.AllowSingleRecordedOutsideValue(mockDb, cand) &&
-			!isOutsideServedOnDB(mockDb, cand) &&
-			!echo.wasSecondLookAnswered(echoEp, cand)
-		return outsideRuleACandidateAllowed(mockDb, cand, liveRaw, allCands, &poolCache, candOpts, isRead, allowOnlyOne)
+		return outsideRuleACandidateAllowed(mockDb, cand, liveRaw, allCands, &poolCache, candOpts, isRead)
 	}
 
 	var matched *models.Mock
@@ -247,6 +244,9 @@ func outsideRuleASecondLook(
 	}
 
 	echo.markSecondLookAnswered(echoEp, matched)
+	if !isRead {
+		recordOutsideRuleAWriteUUIDBindings(mockDb, matched, liveRaw)
+	}
 	responseMock := make([]models.Payload, len(matched.Spec.GenericResponses))
 	copy(responseMock, matched.Spec.GenericResponses)
 	responseMock = rewriteAMQP091ResponseChannel(matched.Spec.GenericRequests, reqBuff, responseMock)
@@ -331,8 +331,7 @@ func outsideRuleAStreamRecordedSetFallback(
 			if len(cands) == 0 {
 				cands = []*models.Mock{m}
 			}
-			allowOnlyOne := integrations.AllowSingleRecordedOutsideValue(mockDb, m) && !isOutsideServedOnDB(mockDb, m)
-			return outsideRuleACandidateAllowed(mockDb, m, liveRaw, cands, poolCache, candOpts, isRead, allowOnlyOne)
+			return outsideRuleACandidateAllowed(mockDb, m, liveRaw, cands, poolCache, candOpts, isRead)
 		}
 		if m.TestModeInfo.IsFiltered {
 			if req.isRecorded(m.Spec.GenericRequests, nc, false) {
@@ -631,7 +630,7 @@ func mockRecordedRawBounded(cand *models.Mock) ([]byte, bool) {
 	return recPrefix, true
 }
 
-func outsideRuleACandidateAllowed(mockDb integrations.MockMemDb, cand *models.Mock, liveRaw []byte, allCands []*models.Mock, poolCache **outsideRuleAPoolMetaCache, baseOpts dynamicval.Options, isRead, allowOnlyOne bool) bool {
+func outsideRuleACandidateAllowed(mockDb integrations.MockMemDb, cand *models.Mock, liveRaw []byte, allCands []*models.Mock, poolCache **outsideRuleAPoolMetaCache, baseOpts dynamicval.Options, isRead bool) bool {
 	if len(liveRaw) == 0 {
 		return false
 	}
@@ -653,7 +652,7 @@ func outsideRuleACandidateAllowed(mockDb integrations.MockMemDb, cand *models.Mo
 		return false
 	}
 	_, isSTOMPSub := parseSTOMPSubscribeFrame(liveRaw)
-	if (isRead || isSTOMPSub) && outsideRuleAViolatesReadFilterOnlyOneGuard(mockDb, cand, recRaw, liveRaw, allCands, poolCache, baseOpts, allowOnlyOne) {
+	if (isRead || isSTOMPSub) && outsideRuleAViolatesReadFilterOnlyOneGuard(mockDb, cand, recRaw, liveRaw, allCands, poolCache, baseOpts) {
 		return false
 	}
 	return true
@@ -2039,7 +2038,182 @@ func outsideRuleAWriteSkipsKnownCustomerGuard(cand *models.Mock, liveRaw []byte,
 //     the live value must NOT be known from another recording
 //     (IsKnownRecordedValue), AND the pool must hold just ONE distinct
 //     recorded value at place i across recordings of this statement template.
-func outsideRuleAViolatesReadFilterOnlyOneGuard(mockDb integrations.MockMemDb, cand *models.Mock, recRaw, liveRaw []byte, allCands []*models.Mock, poolCache **outsideRuleAPoolMetaCache, baseOpts dynamicval.Options, allowOnlyOne bool) bool {
+func recordOutsideRuleAWriteUUIDBindings(mockDb integrations.MockMemDb, matched *models.Mock, liveRaw []byte) {
+	if mockDb == nil || matched == nil || len(liveRaw) == 0 {
+		return
+	}
+	recRaw, ok := mockRecordedRawBounded(matched)
+	if !ok {
+		return
+	}
+	recSlots := extractOutsideReadFilterSlots(recRaw)
+	liveSlots := extractOutsideReadFilterSlots(liveRaw)
+	if len(recSlots) == 0 || len(recSlots) != len(liveSlots) {
+		return
+	}
+	var bindings []genericDynamicBinding
+	for i := range liveSlots {
+		if recSlots[i].key != liveSlots[i].key || recSlots[i].val == liveSlots[i].val {
+			continue
+		}
+		if strings.HasPrefix(liveSlots[i].key, "tds_") && isTDSReadUUIDPair(dynamicval.KindNone, recSlots[i].val, liveSlots[i].val) {
+			bindings = append(bindings, genericDynamicBinding{rec: recSlots[i].val, live: liveSlots[i].val})
+		}
+	}
+	if len(bindings) == 0 {
+		return
+	}
+	if echo, echoEp, scopeKey, hasScope := getGenericDynamicEcho(mockDb); echo != nil && hasScope {
+		echo.recordBindings(echoEp, scopeKey, bindings)
+	}
+}
+
+func outsideTDSUUIDSlotConflict(mockDb integrations.MockMemDb, cand *models.Mock, recVal, liveVal string, baseOpts dynamicval.Options) bool {
+	if mockDb != nil && cand != nil && !integrations.IsOutsideEveryTestRecording(mockDb, cand) {
+		return true
+	}
+	echo, echoEp, scopeKey, hasScope := getGenericDynamicEcho(mockDb)
+	if echo != nil && hasScope {
+		recLow := strings.ToLower(recVal)
+		liveLow := strings.ToLower(liveVal)
+		if boundLive, ok := echo.lookup(scopeKey, hasScope, recVal); ok {
+			return !strings.EqualFold(boundLive, liveVal)
+		}
+		if recLow != recVal {
+			if boundLive, ok := echo.lookup(scopeKey, hasScope, recLow); ok {
+				return !strings.EqualFold(boundLive, liveLow)
+			}
+		}
+		if boundRec, ok := echo.lookupReverse(scopeKey, hasScope, liveVal); ok {
+			return !strings.EqualFold(boundRec, recVal)
+		}
+		if liveLow != liveVal {
+			if boundRec, ok := echo.lookupReverse(scopeKey, hasScope, liveLow); ok {
+				return !strings.EqualFold(boundRec, recLow)
+			}
+		}
+	}
+	liveNeedles := buildTDSUUIDNeedles(liveVal, false)
+	if liveNeedles == nil {
+		return false
+	}
+	if baseOpts.IsKnownRecordedValue != nil {
+		knownLive := false
+		for _, ks := range liveNeedles.knownStrings {
+			if baseOpts.IsKnownRecordedValue(ks) {
+				knownLive = true
+				break
+			}
+		}
+		if knownLive {
+			if cand == nil || echo == nil {
+				return true
+			}
+			candSum := echo.getOrBuildTDSOwnSummary(scopeKey, hasScope, cand)
+			if !tdsBytesContainUUID(candSum.reqRaw, liveNeedles) && !tdsBytesContainUUID(candSum.respRaw, liveNeedles) {
+				return true
+			}
+		}
+	}
+	if cand != nil && tdsSetUUIDBelongsToOtherMock(mockDb, echo, echoEp, cand.Name, liveNeedles) {
+		return true
+	}
+	return false
+}
+
+func outsideTDSInListEqualKeys(recRaw, liveRaw []byte) map[string]bool {
+	if len(recRaw) < 8 || len(liveRaw) < 8 || recRaw[0] != liveRaw[0] {
+		return nil
+	}
+	pktType, recPayload, okR := reassembleTDSPacket(recRaw)
+	_, livePayload, okL := reassembleTDSPacket(liveRaw)
+	if !okR || !okL {
+		return nil
+	}
+	if pktType == 0x01 {
+		rSQL, ok1 := decodeUTF16LEString(skipTDSAllHeaders(recPayload))
+		lSQL, ok2 := decodeUTF16LEString(skipTDSAllHeaders(livePayload))
+		if !ok1 || !ok2 {
+			return nil
+		}
+		rToks, okT1 := tokenizeTDSSQL(rSQL)
+		lToks, okT2 := tokenizeTDSSQL(lSQL)
+		if !okT1 || !okT2 || len(rToks) != len(lToks) {
+			return nil
+		}
+		litEq := collectTDSSQLInLiteralEqualIdxs(rToks, lToks)
+		if len(litEq) == 0 {
+			return nil
+		}
+		_, stmtCols := extractTDSSQLParamColumnMap(lToks)
+		out := make(map[string]bool, len(litEq))
+		pos := 0
+		for i, tk := range lToks {
+			if tk.kind == tdsSQLTokString || (tk.kind == tdsSQLTokWord && isPlainNumericWord(tk.text) && stmtCols[i] != "") {
+				if litEq[i] {
+					out["tds_sql#"+strconv.Itoa(pos)] = true
+				}
+				pos++
+			}
+		}
+		return out
+	}
+	if pktType != 0x03 {
+		return nil
+	}
+	recRPC, ok1 := parseTDSRPCRequest(recPayload)
+	liveRPC, ok2 := parseTDSRPCRequest(livePayload)
+	if !ok1 || !ok2 || recRPC.procID != liveRPC.procID || len(recRPC.params) != len(liveRPC.params) {
+		return nil
+	}
+	stmtIdx, declIdx, boundStart := -1, -1, 0
+	switch recRPC.procID {
+	case 10:
+		if len(recRPC.params) >= 1 {
+			stmtIdx = 0
+		}
+		if len(recRPC.params) >= 2 {
+			declIdx = 1
+		}
+		boundStart = 2
+	case 11, 13:
+		if len(recRPC.params) >= 2 {
+			declIdx = 1
+		}
+		if len(recRPC.params) >= 3 {
+			stmtIdx = 2
+		}
+		boundStart = 3
+	default:
+		return nil
+	}
+	if stmtIdx < 0 || stmtIdx >= len(liveRPC.params) || liveRPC.params[stmtIdx].isNull {
+		return nil
+	}
+	stmtToks, okTok := tokenizeTDSSQL(liveRPC.params[stmtIdx].val)
+	if !okTok {
+		return nil
+	}
+	inGroups := extractTDSSQLInParamGroups(stmtToks)
+	if len(inGroups) == 0 {
+		return nil
+	}
+	var declNames []string
+	if declIdx >= 0 && declIdx < len(liveRPC.params) && !liveRPC.params[declIdx].isNull {
+		declNames = parseTDSParamDeclNames(liveRPC.params[declIdx].val)
+	}
+	eqIdxs := collectTDSRPCInUUIDEqualIdxs(recRPC, liveRPC, stmtIdx, declIdx, boundStart, declNames, inGroups)
+	if len(eqIdxs) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(eqIdxs))
+	for idx := range eqIdxs {
+		out["tds_rpc#"+strconv.Itoa(idx)] = true
+	}
+	return out
+}
+
+func outsideRuleAViolatesReadFilterOnlyOneGuard(mockDb integrations.MockMemDb, cand *models.Mock, recRaw, liveRaw []byte, allCands []*models.Mock, poolCache **outsideRuleAPoolMetaCache, baseOpts dynamicval.Options) bool {
 	if isGenericOutsideHandshakeOrLogin(liveRaw) {
 		return false
 	}
@@ -2059,6 +2233,8 @@ func outsideRuleAViolatesReadFilterOnlyOneGuard(mockDb integrations.MockMemDb, c
 	if cand != nil && len(cand.Noise) > 0 {
 		nc = util.NewNoiseChecker(cand.Noise)
 	}
+	var tdsInEqual map[string]bool
+	tdsInChecked := false
 	var diffIdxs []int
 	for i := range liveSlots {
 		if recSlots[i].key != liveSlots[i].key {
@@ -2080,16 +2256,25 @@ func outsideRuleAViolatesReadFilterOnlyOneGuard(mockDb integrations.MockMemDb, c
 			}
 		}
 		v, k, _ := dynamicval.MatchFieldValueVerdict(liveSlots[i].field, recSlots[i].val, liveSlots[i].val, baseOpts)
-		if isTDSSlot && isTDSReadUUIDPair(k, recSlots[i].val, liveSlots[i].val) &&
-			!integrations.AllowOutsideRecordingChangedValueWithKind(mockDb, cand, v, k, false, false) {
-			return true
+		if isTDSSlot && isTDSReadUUIDPair(k, recSlots[i].val, liveSlots[i].val) {
+			if !tdsInChecked {
+				tdsInChecked = true
+				tdsInEqual = outsideTDSInListEqualKeys(recRaw, liveRaw)
+			}
+			if tdsInEqual[liveSlots[i].key] {
+				continue
+			}
+			if outsideTDSUUIDSlotConflict(mockDb, cand, recSlots[i].val, liveSlots[i].val, baseOpts) {
+				return true
+			}
+			continue
 		}
 		// Any between-tests read whose changed value is judged AppMinted or
 		// Unclear is answered where v3.13.23 answers it (one notice per shape),
-		// regardless of date/time spelling; VerdictDifferent (distinct
-		// customer/entity IDs), short TDS entity codes (e.g. U7 vs U11, unless
-		// SameClockDistance proves a moving calendar period such as Q4 -> Q1),
-		// and TDS foreign UUIDs above stay refused.
+		// regardless of date/time spelling; VerdictDifferent and short TDS
+		// entity codes (unless SameClockDistance proves a moving calendar
+		// period such as Q4 -> Q1) fall through to the base's single-recorded-
+		// value and known-recorded-value checks below.
 		shortEntityDiff := false
 		if v == dynamicval.VerdictUnclear && isTDSSlot && isOutsideShortEntityID(recSlots[i].val) && isOutsideShortEntityID(liveSlots[i].val) {
 			sdOpts := baseOpts
@@ -2107,7 +2292,10 @@ func outsideRuleAViolatesReadFilterOnlyOneGuard(mockDb integrations.MockMemDb, c
 	if len(diffIdxs) == 0 {
 		return false
 	}
-	if !allowOnlyOne {
+	// Never apply "only one value" to a per-test recording owned by a test
+	// (e.g. a cold-cache per-test mock visible in a gap): only true outside-
+	// every-test recordings follow the single-recorded-value rule.
+	if mockDb != nil && cand != nil && !integrations.IsOutsideEveryTestRecording(mockDb, cand) {
 		return true
 	}
 	// Never apply "only one value" when any differing live value is known from

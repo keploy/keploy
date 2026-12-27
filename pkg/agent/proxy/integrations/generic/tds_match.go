@@ -1632,6 +1632,10 @@ func matchTDSSQLStatement(sess *dynamicMatchSession, recSQL, liveSQL string) gen
 	lToks, okL := tokenizeTDSSQL(liveSQL)
 	if okR && okL && len(rToks) == len(lToks) {
 		_, tokCols := extractTDSSQLParamColumnMap(lToks)
+		var inLitEqual map[int]bool
+		if sess.tdsReadCommand {
+			inLitEqual = collectTDSSQLInLiteralEqualIdxs(rToks, lToks)
+		}
 		for i := range rToks {
 			if sess.canceled() {
 				return genericMatchVerdict{}
@@ -1640,7 +1644,7 @@ func matchTDSSQLStatement(sess *dynamicMatchSession, recSQL, liveSQL string) gen
 			if rt.kind != lt.kind {
 				return refuseGeneric(reasonKeyMismatch, "tds_sql")
 			}
-			if rt.text == lt.text {
+			if rt.text == lt.text || inLitEqual[i] {
 				if rt.kind != tdsSQLTokPunct {
 					sess.noteEqualLeaf("tds_sql", lt.text)
 				}
@@ -1890,10 +1894,12 @@ func matchTDSPackets(sess *dynamicMatchSession, recRaw, liveRaw []byte) (bool, g
 			}
 		}
 	}
+	var inParamGroups [][]string
 	if stmtIdx >= 0 && stmtIdx < len(liveRPC.params) && !liveRPC.params[stmtIdx].isNull {
 		stmtSQL := liveRPC.params[stmtIdx].val
 		if stmtToks, okTok := tokenizeTDSSQL(stmtSQL); okTok {
 			paramCols, _ = extractTDSSQLParamColumnMap(stmtToks)
+			inParamGroups = extractTDSSQLInParamGroups(stmtToks)
 		}
 		if recRPC.procID != 11 {
 			if hasSel, hasWrite := tdsSQLTextHasSelectAndNoWrites(stmtSQL); hasWrite {
@@ -1906,6 +1912,10 @@ func matchTDSPackets(sess *dynamicMatchSession, recRaw, liveRaw []byte) (bool, g
 		// sp_execute (12) and named stored procedures (0) carry no inline SQL
 		// text, so bound customer/payer string changes stay strictly judged.
 		sess.strictWriteCommand = true
+	}
+	var inListEqualIdx map[int]bool
+	if sess.tdsReadCommand && len(inParamGroups) > 0 {
+		inListEqualIdx = collectTDSRPCInUUIDEqualIdxs(recRPC, liveRPC, stmtIdx, declIdx, boundStartIdx, declParamNames, inParamGroups)
 	}
 	for i := range recRPC.params {
 		if sess.canceled() {
@@ -1992,7 +2002,7 @@ func matchTDSPackets(sess *dynamicMatchSession, recRaw, liveRaw []byte) (bool, g
 		if rp.isNull && lp.isNull {
 			continue
 		}
-		if rp.val == lp.val {
+		if rp.val == lp.val || inListEqualIdx[i] {
 			sess.noteEqualLeaf(judgeField, lp.val)
 			continue
 		}
@@ -2080,6 +2090,248 @@ func isTDSReadUUIDPair(kind dynamicval.Kind, recVal, liveVal string) bool {
 		(isCanonicalUUID36(recVal) && isCanonicalUUID36(liveVal)) ||
 		(dynamicval.IsUUID(recVal) && dynamicval.IsUUID(liveVal)) ||
 		(dynamicval.IsUUIDNoDash(recVal) && dynamicval.IsUUIDNoDash(liveVal))
+}
+
+func normalizeTDSUUIDKey(val string, isGUID bool) (string, bool) {
+	v := strings.TrimSpace(val)
+	if v == "" {
+		return "", false
+	}
+	if isGUID && len(v) == 32 {
+		if b, err := hex.DecodeString(v); err == nil && len(b) == 16 {
+			return formatTDSGUID(b), true
+		}
+	}
+	if isCanonicalUUID36(v) || dynamicval.IsUUID(v) {
+		return strings.ToLower(v), true
+	}
+	if dynamicval.IsUUIDNoDash(v) && len(v) == 32 {
+		low := strings.ToLower(v)
+		return low[0:8] + "-" + low[8:12] + "-" + low[12:16] + "-" + low[16:20] + "-" + low[20:32], true
+	}
+	return "", false
+}
+
+// extractTDSSQLInParamGroups finds every `IN (@p0, @p1, ...)` parameter list
+// with at least 2 distinct parameters where each parameter appears solely
+// inside that IN list in the SQL statement.
+func extractTDSSQLInParamGroups(toks []tdsSQLTok) [][]string {
+	n := len(toks)
+	if n < 6 {
+		return nil
+	}
+	paramCount := make(map[string]int, 8)
+	for _, tk := range toks {
+		if tk.kind == tdsSQLTokWord && strings.HasPrefix(tk.text, "@") && len(tk.text) > 1 {
+			paramCount[strings.ToLower(tk.text[1:])]++
+		}
+	}
+	var groups [][]string
+	for i := 0; i+5 < n; i++ {
+		if toks[i].kind != tdsSQLTokWord || !strings.EqualFold(toks[i].text, "IN") {
+			continue
+		}
+		if toks[i+1].kind != tdsSQLTokPunct || toks[i+1].text != "(" {
+			continue
+		}
+		var names []string
+		seen := make(map[string]struct{}, 4)
+		k := i + 2
+		valid := true
+		for k < n {
+			tk := toks[k]
+			if tk.kind != tdsSQLTokWord || !strings.HasPrefix(tk.text, "@") || len(tk.text) <= 1 {
+				valid = false
+				break
+			}
+			pn := strings.ToLower(tk.text[1:])
+			if paramCount[pn] != 1 {
+				valid = false
+				break
+			}
+			if _, dup := seen[pn]; dup {
+				valid = false
+				break
+			}
+			seen[pn] = struct{}{}
+			names = append(names, pn)
+			k++
+			if k >= n || toks[k].kind != tdsSQLTokPunct {
+				valid = false
+				break
+			}
+			if toks[k].text == "," {
+				k++
+				continue
+			}
+			if toks[k].text == ")" {
+				break
+			}
+			valid = false
+			break
+		}
+		if valid && k < n && toks[k].kind == tdsSQLTokPunct && toks[k].text == ")" && len(names) >= 2 {
+			groups = append(groups, names)
+			i = k
+		}
+	}
+	return groups
+}
+
+// collectTDSRPCInUUIDEqualIdxs compares UUID parameters of each SQL IN list as
+// a multiset; when both sides carry the exact same set of UUIDs in any order,
+// every RPC parameter index in that IN list is returned as equal.
+func collectTDSRPCInUUIDEqualIdxs(
+	recRPC, liveRPC tdsRPCRequest,
+	stmtIdx, declIdx, boundStartIdx int,
+	declParamNames []string,
+	inGroups [][]string,
+) map[int]bool {
+	if len(inGroups) == 0 {
+		return nil
+	}
+	idxByName := make(map[string]int, len(recRPC.params))
+	for i := range recRPC.params {
+		if i == stmtIdx || i == declIdx {
+			continue
+		}
+		if (recRPC.procID == 11 || recRPC.procID == 12 || recRPC.procID == 13 || recRPC.procID == 15) && i == 0 {
+			continue
+		}
+		name := strings.TrimPrefix(liveRPC.params[i].name, "@")
+		if name == "" {
+			name = strings.TrimPrefix(recRPC.params[i].name, "@")
+		}
+		if name == "" && boundStartIdx > 0 && i >= boundStartIdx {
+			if bi := i - boundStartIdx; bi < len(declParamNames) {
+				name = declParamNames[bi]
+			}
+		}
+		if name != "" {
+			idxByName[strings.ToLower(name)] = i
+		}
+	}
+	var equal map[int]bool
+	for _, group := range inGroups {
+		idxs := make([]int, 0, len(group))
+		counts := make(map[string]int, len(group))
+		ok := true
+		for _, pn := range group {
+			idx, exists := idxByName[pn]
+			if !exists {
+				ok = false
+				break
+			}
+			rp, lp := recRPC.params[idx], liveRPC.params[idx]
+			if rp.isNull || lp.isNull {
+				ok = false
+				break
+			}
+			rNorm, okR := normalizeTDSUUIDKey(rp.val, rp.isGUID)
+			lNorm, okL := normalizeTDSUUIDKey(lp.val, lp.isGUID)
+			if !okR || !okL {
+				ok = false
+				break
+			}
+			counts[rNorm]++
+			counts[lNorm]--
+			idxs = append(idxs, idx)
+		}
+		if !ok {
+			continue
+		}
+		allZero := true
+		for _, c := range counts {
+			if c != 0 {
+				allZero = false
+				break
+			}
+		}
+		if !allZero {
+			continue
+		}
+		if equal == nil {
+			equal = make(map[int]bool, len(idxs))
+		}
+		for _, idx := range idxs {
+			equal[idx] = true
+		}
+	}
+	return equal
+}
+
+// collectTDSSQLInLiteralEqualIdxs compares inline SQL string UUID literals
+// inside each `IN ('uuid1', 'uuid2', ...)` list as a multiset; when both sides
+// hold the exact same UUIDs in any order, those token indices are marked equal.
+func collectTDSSQLInLiteralEqualIdxs(rToks, lToks []tdsSQLTok) map[int]bool {
+	n := len(rToks)
+	if n != len(lToks) || n < 6 {
+		return nil
+	}
+	var equal map[int]bool
+	for i := 0; i+5 < n; i++ {
+		if rToks[i].kind != tdsSQLTokWord || lToks[i].kind != tdsSQLTokWord ||
+			!strings.EqualFold(rToks[i].text, "IN") || !strings.EqualFold(lToks[i].text, "IN") {
+			continue
+		}
+		if rToks[i+1].kind != tdsSQLTokPunct || rToks[i+1].text != "(" ||
+			lToks[i+1].kind != tdsSQLTokPunct || lToks[i+1].text != "(" {
+			continue
+		}
+		var idxs []int
+		counts := make(map[string]int, 4)
+		k := i + 2
+		valid := true
+		for k < n {
+			if rToks[k].kind != tdsSQLTokString || lToks[k].kind != tdsSQLTokString {
+				valid = false
+				break
+			}
+			rNorm, okR := normalizeTDSUUIDKey(rToks[k].text, false)
+			lNorm, okL := normalizeTDSUUIDKey(lToks[k].text, false)
+			if !okR || !okL {
+				valid = false
+				break
+			}
+			counts[rNorm]++
+			counts[lNorm]--
+			idxs = append(idxs, k)
+			k++
+			if k >= n || rToks[k].kind != tdsSQLTokPunct || lToks[k].kind != tdsSQLTokPunct || rToks[k].text != lToks[k].text {
+				valid = false
+				break
+			}
+			if rToks[k].text == "," {
+				k++
+				continue
+			}
+			if rToks[k].text == ")" {
+				break
+			}
+			valid = false
+			break
+		}
+		if !valid || k >= n || rToks[k].text != ")" || len(idxs) < 2 {
+			continue
+		}
+		allZero := true
+		for _, c := range counts {
+			if c != 0 {
+				allZero = false
+				break
+			}
+		}
+		if allZero {
+			if equal == nil {
+				equal = make(map[int]bool, len(idxs))
+			}
+			for _, idx := range idxs {
+				equal[idx] = true
+			}
+		}
+		i = k
+	}
+	return equal
 }
 
 func formatBigEndianUUID(b []byte) string {

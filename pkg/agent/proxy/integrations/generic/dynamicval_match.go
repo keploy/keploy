@@ -1251,16 +1251,6 @@ func (s *genericDynamicEchoState) secondLookOrder(epoch uint64, cands []*models.
 	return out
 }
 
-func (s *genericDynamicEchoState) wasSecondLookAnswered(epoch uint64, m *models.Mock) bool {
-	if s == nil || m == nil {
-		return false
-	}
-	key := genericRefusedKey(m)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.epoch == epoch && s.secondLookAnswered != nil && s.secondLookAnswered[key] > 0
-}
-
 func (s *genericDynamicEchoState) markSecondLookAnswered(epoch uint64, m *models.Mock) {
 	if s == nil || m == nil {
 		return

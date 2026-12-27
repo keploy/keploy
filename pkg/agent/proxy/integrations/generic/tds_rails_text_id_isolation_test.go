@@ -282,19 +282,21 @@ func TestGeneric_TDSRailsAndRPCTextIDIsolation(t *testing.T) {
 			t.Run(modeLabel, func(t *testing.T) {
 				t.Setenv("KEPLOY_PROVEN", proven)
 				reqNum7 := buildTDSRailsSQLBatch(0x09, "EXEC sp_executesql N'SELECT [uaccounts].* FROM [uaccounts] WHERE [uaccounts].[id] = @0', N'@0 int', @0 = 7")
+				reqNum8 := buildTDSRailsSQLBatch(0x09, "EXEC sp_executesql N'SELECT [uaccounts].* FROM [uaccounts] WHERE [uaccounts].[id] = @0', N'@0 int', @0 = 8")
 				reqNum9 := buildTDSRailsSQLBatch(0x09, "EXEC sp_executesql N'SELECT [uaccounts].* FROM [uaccounts] WHERE [uaccounts].[id] = @0', N'@0 int', @0 = 9")
 				reqTSRec := buildTDSRailsSQLBatch(0x09, "EXEC sp_executesql N'SELECT [uaccounts].* FROM [uaccounts] WHERE [uaccounts].[updated_at] >= @0', N'@0 nvarchar(4000)', @0 = N'2026-12-26T10:00:00Z'")
 				reqTSLive := buildTDSRailsSQLBatch(0x09, "EXEC sp_executesql N'SELECT [uaccounts].* FROM [uaccounts] WHERE [uaccounts].[updated_at] >= @0', N'@0 nvarchar(4000)', @0 = N'2026-12-26T11:00:00Z'")
 
 				meta := map[string]string{"connID": "0", "destAddr": "127.0.0.1:1433", "lifetime": "session", "type": "config"}
 				mNum7 := makeTDSGenericMock("mock-num-7", reqNum7, []byte("ROW_7"), recAt, meta, models.LifetimeSession)
+				mNum8 := makeTDSGenericMock("mock-num-8", reqNum8, []byte("ROW_8"), recAt.Add(time.Second), meta, models.LifetimeSession)
 				mTS := makeTDSGenericMock("mock-ts", reqTSRec, []byte("ROW_TS"), recAt, meta, models.LifetimeSession)
 				tsRespB64 := base64.StdEncoding.EncodeToString([]byte("ROW_TS"))
 
 				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
 				t.Cleanup(mm.Close)
 				mm.SetExactMatching(true)
-				allRec := []*models.Mock{mNum7, mTS}
+				allRec := []*models.Mock{mNum7, mNum8, mTS}
 				mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
 					for _, m := range allRec {
 						cp := m.DeepCopy()
@@ -306,9 +308,9 @@ func TestGeneric_TDSRailsAndRPCTextIDIsolation(t *testing.T) {
 				})
 				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveAt, true })
 				mm.SetMocksWithWindow(nil, allRec, models.BaseTime, recAt.Add(2*time.Hour))
-				mm.ServeExactBackground("", []string{mNum7.Name, mTS.Name}, nil)
+				mm.ServeExactBackground("", []string{mNum7.Name, mNum8.Name, mTS.Name}, nil)
 				mm.ServeExactTest("get-item-by-id-1", nil)
-				mm.ServeExactPool("gap-after-t1", []string{mNum7.Name, mTS.Name})
+				mm.ServeExactPool("gap-after-t1", []string{mNum7.Name, mNum8.Name, mTS.Name})
 				ks := dynamicval.NewKnownSet()
 				ks.Freeze()
 				mm.SetInboundOrigin(ks, false)

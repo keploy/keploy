@@ -304,45 +304,171 @@ func TestGeneric_OutsideGapAfterTest1_AnswersUnclearAndAppMadeReadsBesideRelease
 		}
 	})
 
-	t.Run("tds_gap_select_with_different_entity_id_still_refused_after_test_1", func(t *testing.T) {
-		// VerdictDifferent (distinct short int ID or plain word name) MUST stay refused.
-		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
-		defer mm.Close()
-		mm.SetExactMatching(true)
-		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
-		mOwn := mkFinalReviewBinMock("test1-own", []byte("TEST1-OWN-REQ-PAYLOAD"), []byte("TEST1-OWN-RESP"), recAt.Add(time.Second), models.LifetimePerTest)
-		mInt := mkFinalReviewBinMock("gap-tds-int-id", mkTDSIntegerDateKeyGapSelect(7), []byte("ROW-7"), recAt.Add(4*time.Second), models.LifetimeSession)
-		mWord := mkFinalReviewBinMock("gap-tds-word-id", mkTDSCompactDateLiteralGapSelect("alice"), []byte("ROW-ALICE"), recAt.Add(5*time.Second), models.LifetimeSession)
-		mm.SetMocksWithWindow([]*models.Mock{mOwn}, []*models.Mock{mInt, mWord}, recAt.Add(-time.Minute), recAt.Add(time.Hour))
-		mm.ServeExactPool(models.PoolKeyNone, []string{mInt.Name, mWord.Name})
-		mm.ServeExactTest("test-1", []*models.Mock{mOwn})
-		mm.ServeExactPool("after-test-1", []string{mInt.Name, mWord.Name})
+	t.Run("tds_gap_select_single_value_answered_while_multi_or_known_refused_after_test_1", func(t *testing.T) {
+		// G2: between tests after test 1, a single recorded value at a slot with
+		// a live value known nowhere is answered beside released v3.13.23, while
+		// a pool with >1 distinct recorded value OR a live value known from
+		// another recording is refused.
+		t.Run("single_recorded_value_known_nowhere_answered_beside_released", func(t *testing.T) {
+			runReleasedAndExact(t, "tds-env-single",
+				mkTDSCompactDateLiteralGapSelect("staging"),
+				mkTDSCompactDateLiteralGapSelect("ci"),
+				[]byte("JOBS-ENV-ROW"))
+			runReleasedAndExact(t, "tds-pagesize-single",
+				mkTDSIntegerDateKeyGapSelect(20),
+				mkTDSIntegerDateKeyGapSelect(50),
+				[]byte("METRICS-PAGE-ROW"))
+			runReleasedAndExact(t, "ch-env-single",
+				mkClickHouseQuery("q-env-1", "default", "[::ffff:127.0.0.1]:50000", "app", "worker-1", "ClickHouse",
+					"SELECT job_id, queue_name, payload_digest, attempt_count FROM dbo.worker_jobs WHERE cluster_name = 'prod-core' AND env = 'staging' ORDER BY job_id ASC"),
+				mkClickHouseQuery("q-env-2", "default", "[::ffff:127.0.0.1]:50000", "app", "worker-1", "ClickHouse",
+					"SELECT job_id, queue_name, payload_digest, attempt_count FROM dbo.worker_jobs WHERE cluster_name = 'prod-core' AND env = 'ci' ORDER BY job_id ASC"),
+				[]byte("CH-ENV-ROW"))
+		})
 
-		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkTDSIntegerDateKeyGapSelect(9)}, mm); err == nil && ok {
-			t.Fatalf("TDS gap SELECT with different short int ID 9 vs 7 MUST be refused, got resp=%+v", resp)
-		}
-		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkTDSCompactDateLiteralGapSelect("bob")}, mm); err == nil && ok {
-			t.Fatalf("TDS gap SELECT with different plain word bob vs alice MUST be refused, got resp=%+v", resp)
-		}
+		t.Run("multi_distinct_recorded_values_refused_after_test_1", func(t *testing.T) {
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			defer mm.Close()
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+			mOwn := mkFinalReviewBinMock("test1-own", []byte("TEST1-OWN-REQ-PAYLOAD"), []byte("TEST1-OWN-RESP"), recAt.Add(time.Second), models.LifetimePerTest)
+			mInt1 := mkFinalReviewBinMock("gap-tds-int-7", mkTDSIntegerDateKeyGapSelect(7), []byte("ROW-7"), recAt.Add(4*time.Second), models.LifetimeSession)
+			mInt2 := mkFinalReviewBinMock("gap-tds-int-8", mkTDSIntegerDateKeyGapSelect(8), []byte("ROW-8"), recAt.Add(5*time.Second), models.LifetimeSession)
+			mWord1 := mkFinalReviewBinMock("gap-tds-word-alice", mkTDSCompactDateLiteralGapSelect("alice"), []byte("ROW-ALICE"), recAt.Add(6*time.Second), models.LifetimeSession)
+			mWord2 := mkFinalReviewBinMock("gap-tds-word-carol", mkTDSCompactDateLiteralGapSelect("carol"), []byte("ROW-CAROL"), recAt.Add(7*time.Second), models.LifetimeSession)
+			mm.SetMocksWithWindow([]*models.Mock{mOwn}, []*models.Mock{mInt1, mInt2, mWord1, mWord2}, recAt.Add(-time.Minute), recAt.Add(time.Hour))
+			mm.ServeExactPool(models.PoolKeyNone, []string{mInt1.Name, mInt2.Name, mWord1.Name, mWord2.Name})
+			mm.ServeExactTest("test-1", []*models.Mock{mOwn})
+			mm.ServeExactPool("after-test-1", []string{mInt1.Name, mInt2.Name, mWord1.Name, mWord2.Name})
+
+			if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkTDSIntegerDateKeyGapSelect(9)}, mm); err == nil && ok {
+				t.Fatalf("TDS gap SELECT with >1 distinct recorded int values (7,8) asked with 9 MUST be refused, got resp=%+v", resp)
+			}
+			if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkTDSCompactDateLiteralGapSelect("bob")}, mm); err == nil && ok {
+				t.Fatalf("TDS gap SELECT with >1 distinct recorded words (alice,carol) asked with bob MUST be refused, got resp=%+v", resp)
+			}
+		})
+
+		t.Run("single_recorded_value_with_known_other_live_value_refused_after_test_1", func(t *testing.T) {
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			defer mm.Close()
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+			mOwn := mkFinalReviewBinMock("test1-own", []byte("TEST1-OWN-REQ-PAYLOAD"), []byte("TEST1-OWN-RESP"), recAt.Add(time.Second), models.LifetimePerTest)
+			mWord := mkFinalReviewBinMock("gap-tds-word-alice", mkTDSCompactDateLiteralGapSelect("customer-alice"), []byte("ROW-ALICE"), recAt.Add(5*time.Second), models.LifetimeSession)
+			mOtherBob := mkFinalReviewBinMock("other-bob", []byte(`{"customer":"customer-bob","role":"member"}`), []byte(`{"ok":true}`), recAt.Add(8*time.Second), models.LifetimePerTest)
+			mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+				for _, m := range []*models.Mock{mOwn, mWord, mOtherBob} {
+					cp := m.DeepCopy()
+					if !visit(cp.Name, func() (*models.Mock, error) { return cp, nil }) {
+						break
+					}
+				}
+				return nil
+			})
+			mm.SetMocksWithWindow([]*models.Mock{mOwn, mOtherBob}, []*models.Mock{mWord}, models.BaseTime, recAt.Add(time.Hour))
+			mm.ServeExactPool(models.PoolKeyNone, []string{mWord.Name})
+			mm.ServeExactTest("test-1", []*models.Mock{mOwn})
+			mm.ServeExactPool("after-test-1", []string{mWord.Name})
+
+			if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkTDSCompactDateLiteralGapSelect("customer-bob")}, mm); err == nil && ok {
+				t.Fatalf("TDS gap SELECT with live value customer-bob known in another recording MUST be refused, got resp=%+v", resp)
+			}
+		})
 	})
 
-	t.Run("tds_gap_select_with_different_uuid_still_refused_after_test_1", func(t *testing.T) {
+	t.Run("tds_gap_select_with_different_uuid_after_test_1", func(t *testing.T) {
 		guidA := [16]byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x47, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01}
 		guidB := [16]byte{0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x43, 0x92, 0x11, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x02}
-		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
-		defer mm.Close()
-		mm.SetExactMatching(true)
-		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
-		mOwn := mkFinalReviewBinMock("test1-own", []byte("TEST1-OWN-REQ-PAYLOAD"), []byte("TEST1-OWN-RESP"), recAt.Add(time.Second), models.LifetimePerTest)
-		mGap := mkFinalReviewBinMock("gap-tds-uuid", mkTDSSelectLongGUID(guidA), []byte("CUST-A"), recAt.Add(5*time.Second), models.LifetimeSession)
-		mm.SetMocksWithWindow([]*models.Mock{mOwn}, []*models.Mock{mGap}, recAt.Add(-time.Minute), recAt.Add(time.Hour))
-		mm.ServeExactPool(models.PoolKeyNone, []string{mGap.Name})
-		mm.ServeExactTest("test-1", []*models.Mock{mOwn})
-		mm.ServeExactPool("after-test-1", []string{mGap.Name})
+		guidC := [16]byte{0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x49, 0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6, 0x07, 0x03}
+		guidLive1 := [16]byte{0xaa, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x48, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x11}
+		guidLive2 := [16]byte{0xbb, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x49, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x22}
 
-		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkTDSSelectLongGUID(guidB)}, mm); err == nil && ok {
-			t.Fatalf("TDS gap SELECT with foreign UUID after test 1 MUST be refused, got resp=%+v", resp)
-		}
+		t.Run("live_uuid_known_nowhere_answered_beside_released", func(t *testing.T) {
+			runReleasedAndExact(t, "tds-gap-uuid-fresh",
+				mkTDSSelectLongGUID(guidA),
+				mkTDSSelectLongGUID(guidB),
+				[]byte("CUST-A"))
+		})
+
+		t.Run("live_uuid_known_in_another_recording_refused", func(t *testing.T) {
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			defer mm.Close()
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+			mOwn := mkFinalReviewBinMock("test1-own", mkTDSInsertLongGUID(guidB), []byte("INS-B-OK"), recAt.Add(time.Second), models.LifetimePerTest)
+			mGap := mkFinalReviewBinMock("gap-tds-uuid", mkTDSSelectLongGUID(guidA), []byte("CUST-A"), recAt.Add(5*time.Second), models.LifetimeSession)
+			mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+				for _, m := range []*models.Mock{mOwn, mGap} {
+					cp := m.DeepCopy()
+					if !visit(cp.Name, func() (*models.Mock, error) { return cp, nil }) {
+						break
+					}
+				}
+				return nil
+			})
+			mm.SetMocksWithWindow([]*models.Mock{mOwn}, []*models.Mock{mGap}, models.BaseTime, recAt.Add(time.Hour))
+			mm.ServeExactPool(models.PoolKeyNone, []string{mGap.Name})
+			mm.ServeExactTest("test-1", []*models.Mock{mOwn})
+			mm.ServeExactPool("after-test-1", []string{mGap.Name})
+
+			if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkTDSSelectLongGUID(guidB)}, mm); err == nil && ok {
+				t.Fatalf("TDS gap SELECT with UUID known from another recording MUST be refused, got resp=%+v", resp)
+			}
+		})
+
+		t.Run("between_tests_insert_binds_id_pair_for_subsequent_read", func(t *testing.T) {
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			defer mm.Close()
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+			mOwn := mkFinalReviewBinMock("test1-own", []byte("TEST1-OWN-REQ-PAYLOAD"), []byte("TEST1-OWN-RESP"), recAt.Add(time.Second), models.LifetimePerTest)
+			mIns1 := mkFinalReviewBinMock("gap-ins-1", mkTDSInsertLongGUID(guidA), []byte("INS-1-OK"), recAt.Add(4*time.Second), models.LifetimeSession)
+			mIns2 := mkFinalReviewBinMock("gap-ins-2", mkTDSInsertLongGUID(guidC), []byte("INS-2-OK"), recAt.Add(5*time.Second), models.LifetimeSession)
+			mSel1 := mkFinalReviewBinMock("gap-sel-1", mkTDSSelectLongGUID(guidA), []byte("ROW-1"), recAt.Add(6*time.Second), models.LifetimeSession)
+			mSel2 := mkFinalReviewBinMock("gap-sel-2", mkTDSSelectLongGUID(guidC), []byte("ROW-2"), recAt.Add(7*time.Second), models.LifetimeSession)
+			pool := []*models.Mock{mIns1, mIns2, mSel1, mSel2}
+			names := []string{mIns1.Name, mIns2.Name, mSel1.Name, mSel2.Name}
+			allSet := append([]*models.Mock{mOwn}, pool...)
+			mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+				for _, m := range allSet {
+					cp := m.DeepCopy()
+					if !visit(cp.Name, func() (*models.Mock, error) { return cp, nil }) {
+						break
+					}
+				}
+				return nil
+			})
+			mm.SetMocksWithWindow([]*models.Mock{mOwn}, pool, models.BaseTime, recAt.Add(time.Hour))
+			mm.ServeExactPool(models.PoolKeyNone, names)
+			mm.ServeExactTest("test-1", []*models.Mock{mOwn})
+			mm.ServeExactPool("after-test-1", names)
+
+			// Write 1 binds guidA <-> guidLive1; Write 2 binds guidC <-> guidLive2.
+			ok1, resp1, err1 := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkTDSInsertLongGUID(guidLive1)}, mm)
+			if err1 != nil || !ok1 || resp1[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("INS-1-OK")) {
+				t.Fatalf("gap INSERT 1 failed: ok=%v err=%v", ok1, err1)
+			}
+			ok2, resp2, err2 := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkTDSInsertLongGUID(guidLive2)}, mm)
+			if err2 != nil || !ok2 || resp2[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("INS-2-OK")) {
+				t.Fatalf("gap INSERT 2 failed: ok=%v err=%v", ok2, err2)
+			}
+			// Ask for guidLive2 FIRST: must route to gap-sel-2 (ROW-2), NOT gap-sel-1 (ROW-1)!
+			okS2, respS2, errS2 := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkTDSSelectLongGUID(guidLive2)}, mm)
+			if errS2 != nil || !okS2 || respS2[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("ROW-2")) {
+				got := ""
+				if len(respS2) > 0 && len(respS2[0].Message) > 0 {
+					if raw, derr := base64.StdEncoding.DecodeString(respS2[0].Message[0].Data); derr == nil {
+						got = string(raw)
+					}
+				}
+				t.Fatalf("gap SELECT for guidLive2 MUST follow write binding to ROW-2, got ok=%v err=%v data=%q", okS2, errS2, got)
+			}
+			okS1, respS1, errS1 := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkTDSSelectLongGUID(guidLive1)}, mm)
+			if errS1 != nil || !okS1 || respS1[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("ROW-1")) {
+				t.Fatalf("gap SELECT for guidLive1 MUST follow write binding to ROW-1, got ok=%v err=%v", okS1, errS1)
+			}
+		})
 	})
 }
 
@@ -571,5 +697,137 @@ func TestGeneric_TDSOwnUnusedSelect_AllowsUnboundInsertAndNonRFCUUID_WhileRefusi
 		}
 		stop.Store(true)
 		wg.Wait()
+	})
+}
+
+func mkTDSInsertLongGUID(guid [16]byte) []byte {
+	body := mkCand2RPCProcHeader(10) // sp_executesql
+	body = append(body, mkCand2RPCNVarCharParam("INSERT INTO dbo.customer_accounts (id, tenant_scope, account_tier, billing_region, status_flag) VALUES (@p1, N'prod-us-east', N'enterprise', N'us-east-1', N'ACTIVE')")...)
+	body = append(body, mkCand2RPCNVarCharParam("@p1 uniqueidentifier")...)
+	body = append(body, mkTDSGUIDParam("@p1", guid)...)
+	return mkCand2TDSMultiPacket(0x03, body, 4096)
+}
+
+func mkTDSSelectInGUIDs(procID uint16, guids ...[16]byte) []byte {
+	body := mkCand2RPCProcHeader(procID)
+	sql := "SELECT id, customer_name, account_tier, billing_region, status_flag FROM dbo.customer_accounts WHERE tenant_scope = N'prod-us-east' AND id IN ("
+	decl := ""
+	for i := range guids {
+		if i > 0 {
+			sql += ", "
+			decl += ", "
+		}
+		p := "@p" + string(rune('0'+i))
+		sql += p
+		decl += p + " uniqueidentifier"
+	}
+	sql += ")"
+	if procID == 13 {
+		// sp_prepexec: @handle OUT, @params, @stmt, bound params...
+		body = append(body, 0x00, 0x01, 0x26, 0x04, 0x00) // NULL INTN OUT handle
+		body = append(body, mkCand2RPCNVarCharParam(decl)...)
+		body = append(body, mkCand2RPCNVarCharParam(sql)...)
+	} else {
+		body = append(body, mkCand2RPCNVarCharParam(sql)...)
+		body = append(body, mkCand2RPCNVarCharParam(decl)...)
+	}
+	for i, g := range guids {
+		p := "@p" + string(rune('0'+i))
+		body = append(body, mkTDSGUIDParam(p, g)...)
+	}
+	return mkCand2TDSMultiPacket(0x03, body, 4096)
+}
+
+func mkTDSBatchSelectInUUIDs(u1, u2 string) []byte {
+	sql := "SELECT id, customer_name, account_tier, billing_region, status_flag FROM dbo.customer_accounts WHERE tenant_scope = N'prod-us-east' AND id IN ('" + u1 + "', '" + u2 + "')"
+	return mkCand2TDSMultiPacket(0x01, mkCand2UTF16LE(sql), 4096)
+}
+
+// TestGeneric_TDSInListUUIDSetEquality_SameIDsDifferentOrder verifies G4:
+// a SELECT with several UUIDs in one IN list treats both sides as equal when
+// they hold the same set of IDs in a different order (even when those IDs are
+// known from other recordings in the set), while still refusing different IDs
+// and preserving ROW 217 for single-UUID reads inside a test.
+func TestGeneric_TDSInListUUIDSetEquality_SameIDsDifferentOrder(t *testing.T) {
+	ctx := context.Background()
+	recAt := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+
+	guidA := [16]byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x47, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01}
+	guidB := [16]byte{0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x43, 0x92, 0x11, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x02}
+	guidC := [16]byte{0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x49, 0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6, 0x07, 0x03}
+	uuidStrA := "44332211-6655-4777-8899-aabbccddee01"
+	uuidStrB := "66778899-4455-4333-9211-fedcba987602"
+
+	setupWithKnownOthers := func(t *testing.T, name string, own []*models.Mock, others []*models.Mock) *proxy.MockManager {
+		t.Helper()
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return recAt.Add(time.Minute), true })
+		all := append(append([]*models.Mock(nil), own...), others...)
+		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			for _, m := range all {
+				cp := m.DeepCopy()
+				if !visit(cp.Name, func() (*models.Mock, error) { return cp, nil }) {
+					break
+				}
+			}
+			return nil
+		})
+		mm.SetMocksWithWindow(all, nil, models.BaseTime, recAt.Add(time.Hour))
+		mm.ServeExactTest(name, own)
+		return mm
+	}
+
+	otherA := mkFinalReviewBinMock("other-sel-a", mkTDSSelectLongGUID(guidA), []byte("OTHER-A"), recAt.Add(10*time.Second), models.LifetimePerTest)
+	otherB := mkFinalReviewBinMock("other-sel-b", mkTDSSelectLongGUID(guidB), []byte("OTHER-B"), recAt.Add(11*time.Second), models.LifetimePerTest)
+	otherC := mkFinalReviewBinMock("other-sel-c", mkTDSSelectLongGUID(guidC), []byte("OTHER-C"), recAt.Add(12*time.Second), models.LifetimePerTest)
+
+	t.Run("rpc_sp_executesql_in_list_reordered_known_uuids_equal", func(t *testing.T) {
+		mIn := mkFinalReviewBinMock("own-in-execsql", mkTDSSelectInGUIDs(10, guidA, guidB), []byte("ROWS-AB"), recAt, models.LifetimePerTest)
+		mm := setupWithKnownOthers(t, "t-in-execsql", []*models.Mock{mIn}, []*models.Mock{otherA, otherB, otherC})
+
+		ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkTDSSelectInGUIDs(10, guidB, guidA)}, mm)
+		if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("ROWS-AB")) {
+			t.Fatalf("sp_executesql IN (B, A) vs recorded (A, B) MUST answer as equal: ok=%v err=%v", ok, err)
+		}
+	})
+
+	t.Run("rpc_sp_prepexec_in_list_reordered_known_uuids_equal", func(t *testing.T) {
+		mIn := mkFinalReviewBinMock("own-in-prepexec", mkTDSSelectInGUIDs(13, guidA, guidB, guidC), []byte("ROWS-ABC"), recAt, models.LifetimePerTest)
+		mm := setupWithKnownOthers(t, "t-in-prepexec", []*models.Mock{mIn}, []*models.Mock{otherA, otherB, otherC})
+
+		ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkTDSSelectInGUIDs(13, guidC, guidA, guidB)}, mm)
+		if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("ROWS-ABC")) {
+			t.Fatalf("sp_prepexec IN (C, A, B) vs recorded (A, B, C) MUST answer as equal: ok=%v err=%v", ok, err)
+		}
+	})
+
+	t.Run("sql_batch_in_list_literal_reordered_known_uuids_equal", func(t *testing.T) {
+		mIn := mkFinalReviewBinMock("own-in-batch", mkTDSBatchSelectInUUIDs(uuidStrA, uuidStrB), []byte("ROWS-BATCH-AB"), recAt, models.LifetimePerTest)
+		mm := setupWithKnownOthers(t, "t-in-batch", []*models.Mock{mIn}, []*models.Mock{otherA, otherB, otherC})
+
+		ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkTDSBatchSelectInUUIDs(uuidStrB, uuidStrA)}, mm)
+		if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("ROWS-BATCH-AB")) {
+			t.Fatalf("SQL batch IN ('B','A') vs recorded ('A','B') MUST answer as equal: ok=%v err=%v", ok, err)
+		}
+	})
+
+	t.Run("in_list_with_different_known_uuid_still_refused", func(t *testing.T) {
+		mIn := mkFinalReviewBinMock("own-in-diff", mkTDSSelectInGUIDs(10, guidA, guidB), []byte("ROWS-AB"), recAt, models.LifetimePerTest)
+		mm := setupWithKnownOthers(t, "t-in-diff", []*models.Mock{mIn}, []*models.Mock{otherA, otherB, otherC})
+
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkTDSSelectInGUIDs(10, guidB, guidC)}, mm); err == nil && ok {
+			t.Fatalf("IN (B, C) vs recorded (A, B) with known C MUST stay refused, got resp=%+v", resp)
+		}
+	})
+
+	t.Run("inside_test_row217_single_uuid_b_before_a_still_refused", func(t *testing.T) {
+		mA := mkFinalReviewBinMock("own-sel-a", mkTDSSelectLongGUID(guidA), []byte("ROW-A"), recAt, models.LifetimePerTest)
+		mm := setupWithKnownOthers(t, "t-row217", []*models.Mock{mA}, []*models.Mock{otherB})
+
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkTDSSelectLongGUID(guidB)}, mm); err == nil && ok {
+			t.Fatalf("ROW 217 inside test: single-UUID SELECT with known B on A MUST stay refused, got resp=%+v", resp)
+		}
 	})
 }
