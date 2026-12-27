@@ -139,7 +139,9 @@ type OutgoingOptions struct {
 	Rules         []BypassRule
 	MongoPassword string
 	TLSPrivateKey string
-	// TODO: role of SQLDelay should be mentioned in the comments.
+	// SQLDelay is the time to wait before replaying a SQL response, to keep
+	// the application's connection timing close to what was recorded (it is
+	// the same value as the application delay). This is the same as Application delay.
 	SQLDelay time.Duration // This is the same as Application delay.
 	// Synchronous sits with Mocking and SwapIDs, in one word: the word it
 	// took alone before SQLDelay holds LearnTests.
