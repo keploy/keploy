@@ -602,7 +602,7 @@ func looksLikeAPIKeyCredentialValue(v string) bool {
 	}
 	// Plain words (only ASCII letters, e.g. "alice", "bob", "administrator")
 	// are identifiers/usernames, never API keys.
-	if !hasDigit && !hasSep && !hasOther && !(hasUpper && hasLower) {
+	if !hasDigit && !hasSep && !hasOther && (!hasUpper || !hasLower) {
 		return false
 	}
 	if len(v) >= 12 && (hasDigit || hasOther || (hasSep && (hasUpper || hasLower))) {

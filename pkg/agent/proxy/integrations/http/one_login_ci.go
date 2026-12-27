@@ -698,18 +698,6 @@ func hasSeenRecordedBodyPrincipalLive(mockDb integrations.MockMemDb, input *req,
 	return false
 }
 
-func (h *HTTP) outsideCISignInFallbackAllowed(
-	ctx context.Context,
-	mockDb integrations.MockMemDb,
-	input *req,
-	live destination,
-	m *models.Mock,
-	n strictNoise,
-	pool []*models.Mock,
-) (string, bool) {
-	return h.outsideCISignInFallbackAllowedWithCount(ctx, mockDb, input, live, m, n, countDistinctLoginRecordingsAtRoute(pool, input))
-}
-
 func (h *HTTP) outsideCISignInFallbackAllowedWithCount(
 	ctx context.Context,
 	mockDb integrations.MockMemDb,

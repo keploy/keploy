@@ -7383,6 +7383,11 @@ func (h *HTTP) queryParamsMatchWithNoiseOpts(ctx context.Context, mockParams map
 			}
 			if strong, ambig := isAPIKeyQueryParamName("query." + key); autoDynamic && (strong || ambig) {
 				if isKnownAPIKeyQueryParamValues("query."+key, rv[i], av[i]) && (allowSoleAPIKey == nil || allowSoleAPIKey()) {
+					if c := queryValueTypeClass(rv[i]); c != "" && c == queryValueTypeClass(av[i]) {
+						if ce := h.Logger.Check(zap.DebugLevel, "http query: value treated as auto-detected dynamic"); ce != nil {
+							ce.Write(zap.String("param", models.KeyShape(key)), zap.String("type class", c))
+						}
+					}
 					continue
 				}
 				return false
