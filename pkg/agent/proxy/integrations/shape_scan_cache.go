@@ -53,6 +53,14 @@ const (
 	DefaultShapeScanMaxConcurrentStream = 4
 
 	maxShapeScanWaitRetries = 2
+
+	// minShapeScanItemBytes floors per-emitted-item byte accounting so even
+	// compact or 0-byte items cannot bypass MaxBytes / MaxTotalBytes.
+	minShapeScanItemBytes int64 = 64
+
+	// approxMockMinHeapBytes matches UnfilteredWindow / DiskMocks' conservative
+	// Go-heap estimate (~3 KiB minimum or 4.5x stored record size).
+	approxMockMinHeapBytes int64 = 3072
 )
 
 // ShapeScanKey identifies one cached scan bucket within a store snapshot.
@@ -88,6 +96,13 @@ type ShapeScanLimits struct {
 	MaxBytes      int64
 	MaxBuckets    int
 	MaxTotalBytes int64
+
+	// UseStructuralOutsideRevision keys per-Kind invalidation on
+	// OutsidePoolStructuralRevision instead of OutsidePoolRevision so pure
+	// off-heap admits do not wipe cached cohort scans that do not depend on
+	// admit-only mutations. Leave false (default) for callers whose scanned
+	// view changes on outside-pool admits.
+	UseStructuralOutsideRevision bool
 }
 
 func (l ShapeScanLimits) normalized() ShapeScanLimits {
@@ -195,6 +210,13 @@ type shapeScanGlobalSnap struct {
 	hasPause bool
 }
 
+// shapeScanKindKey separates per-Kind snapshots between full OutsidePoolRevision
+// callers and structural-only callers so neither wipes the other's buckets.
+type shapeScanKindKey struct {
+	kind       models.Kind
+	structural bool
+}
+
 // shapeScanKindSnap captures per-Kind snapshot coordinates whose advance prunes
 // only that Kind's buckets without thrashing other Kinds' warm buckets.
 type shapeScanKindSnap struct {
@@ -203,17 +225,18 @@ type shapeScanKindSnap struct {
 }
 
 type shapeScanInternalKey struct {
-	typeTag     any
-	globalSnap  shapeScanGlobalSnap
-	kindSnap    shapeScanKindSnap
-	inOpenTest  bool
-	openTest    string
-	beforeFirst bool
-	kind        models.Kind
-	subKind     uint8
-	maxItems    int
-	maxBytes    int64
-	shapeHash   [32]byte
+	typeTag       any
+	globalSnap    shapeScanGlobalSnap
+	kindSnap      shapeScanKindSnap
+	inOpenTest    bool
+	openTest      string
+	beforeFirst   bool
+	kind          models.Kind
+	structuralRev bool
+	subKind       uint8
+	maxItems      int
+	maxBytes      int64
+	shapeHash     [32]byte
 }
 
 type shapeScanStoredEntry struct {
@@ -235,7 +258,7 @@ type shapeScanStore struct {
 	hooked           bool
 	hasGlobal        bool
 	globalSnap       shapeScanGlobalSnap
-	kindSnaps        map[models.Kind]shapeScanKindSnap
+	kindSnaps        map[shapeScanKindKey]shapeScanKindSnap
 	buckets          map[shapeScanInternalKey]shapeScanStoredEntry
 	order            []shapeScanInternalKey
 	totalBytes       int64
@@ -333,8 +356,8 @@ func (s *shapeScanStore) isOlderGlobalLocked(g shapeScanGlobalSnap) bool {
 	return false
 }
 
-func (s *shapeScanStore) isOlderKindLocked(kind models.Kind, ks shapeScanKindSnap) bool {
-	cur, ok := s.kindSnaps[kind]
+func (s *shapeScanStore) isOlderKindLocked(kk shapeScanKindKey, ks shapeScanKindSnap) bool {
+	cur, ok := s.kindSnaps[kk]
 	if !ok {
 		return false
 	}
@@ -354,14 +377,14 @@ func (s *shapeScanStore) resetAllLocked(g shapeScanGlobalSnap) {
 	s.inFlight = nil
 }
 
-func (s *shapeScanStore) resetKindLocked(kind models.Kind, ks shapeScanKindSnap) {
+func (s *shapeScanStore) resetKindLocked(kk shapeScanKindKey, ks shapeScanKindSnap) {
 	if s.kindSnaps == nil {
-		s.kindSnaps = make(map[models.Kind]shapeScanKindSnap, 4)
+		s.kindSnaps = make(map[shapeScanKindKey]shapeScanKindSnap, 4)
 	}
-	s.kindSnaps[kind] = ks
+	s.kindSnaps[kk] = ks
 	if len(s.buckets) > 0 {
 		for k, entry := range s.buckets {
-			if k.kind == kind {
+			if k.kind == kk.kind && k.structuralRev == kk.structural {
 				s.totalBytes -= entry.totalBytes
 				delete(s.buckets, k)
 			}
@@ -373,7 +396,7 @@ func (s *shapeScanStore) resetKindLocked(kind models.Kind, ks shapeScanKindSnap)
 	if len(s.order) > 0 {
 		kept := s.order[:0]
 		for _, k := range s.order {
-			if k.kind != kind {
+			if k.kind != kk.kind || k.structuralRev != kk.structural {
 				kept = append(kept, k)
 			}
 		}
@@ -388,7 +411,7 @@ func (s *shapeScanStore) resetKindLocked(kind models.Kind, ks shapeScanKindSnap)
 	}
 	if len(s.inFlight) > 0 {
 		for k := range s.inFlight {
-			if k.kind == kind {
+			if k.kind == kk.kind && k.structuralRev == kk.structural {
 				delete(s.inFlight, k)
 			}
 		}
@@ -503,8 +526,20 @@ func captureShapeScanKey[T, S any](db, base MockMemDb, key ShapeScanKey, lim Sha
 	if !hasRec || recGen == 0 || !KeptGeneration(recGen) {
 		return shapeScanInternalKey{}, false
 	}
-	stageGen, _ := StagingGenerationOf(db, key.Kind)
-	outsideRev, _ := OutsidePoolRevision(db, key.Kind)
+	stageGen, hasStage := StagingGenerationOf(db, key.Kind)
+	if hasStage && !KeptGeneration(stageGen) {
+		return shapeScanInternalKey{}, false
+	}
+	var outsideRev uint64
+	var hasOutRev bool
+	if lim.UseStructuralOutsideRevision {
+		outsideRev, hasOutRev = OutsidePoolStructuralRevision(db, key.Kind)
+	} else {
+		outsideRev, hasOutRev = OutsidePoolRevision(db, key.Kind)
+	}
+	if hasOutRev && (outsideRev == 0 || !KeptGeneration(outsideRev)) {
+		return shapeScanInternalKey{}, false
+	}
 	curPause, _, hasPause := CurrentPauseIndex(db)
 	if !hasPause {
 		curPause = -1
@@ -527,14 +562,15 @@ func captureShapeScanKey[T, S any](db, base MockMemDb, key ShapeScanKey, lim Sha
 			stageGen:   stageGen,
 			outsideRev: outsideRev,
 		},
-		inOpenTest:  inOpenTest,
-		openTest:    openTest,
-		beforeFirst: MarkCallRound(db).BeforeFirstTest(),
-		kind:        key.Kind,
-		subKind:     key.SubKind,
-		maxItems:    lim.MaxItems,
-		maxBytes:    lim.MaxBytes,
-		shapeHash:   sha256.Sum256([]byte(key.Shape)),
+		inOpenTest:    inOpenTest,
+		openTest:      openTest,
+		beforeFirst:   MarkCallRound(db).BeforeFirstTest(),
+		kind:          key.Kind,
+		structuralRev: lim.UseStructuralOutsideRevision,
+		subKind:       key.SubKind,
+		maxItems:      lim.MaxItems,
+		maxBytes:      lim.MaxBytes,
+		shapeHash:     sha256.Sum256([]byte(key.Shape)),
 	}, true
 }
 
@@ -560,8 +596,8 @@ func runShapeScanBuildCore[T, S any](
 		if truncated {
 			return false
 		}
-		if approxBytes < 0 {
-			approxBytes = 0
+		if approxBytes < minShapeScanItemBytes {
+			approxBytes = minShapeScanItemBytes
 		}
 		sawAny = true
 		if len(items) >= lim.MaxItems || totalBytes+approxBytes > lim.MaxBytes {
@@ -647,6 +683,11 @@ func runShapeScanLeaderCore[T, S any](
 	postKey, postOK := captureShapeScanKey[T, S](db, base, key, lim)
 	samePost := postOK && postKey == internalKey
 
+	// Never report Complete=true if the snapshot moved mid-scan or limits hit.
+	if !samePost || res.Truncated {
+		res.Complete = false
+	}
+
 	// Share/cache ONLY when build succeeded with at least one observed item
 	// (either non-empty Items or an over-MaxBytes Truncated marker where
 	// sawAny==true). Never cache or share errors, cancellations, or
@@ -656,17 +697,15 @@ func runShapeScanLeaderCore[T, S any](
 		samePost &&
 		len(res.Items) <= lim.MaxItems &&
 		res.TotalBytes <= lim.MaxBytes
-	if shareable && res.Truncated {
-		res.Complete = false
-	}
 	nothingFound := err == nil && !sawAny
 
+	kk := shapeScanKindKey{kind: internalKey.kind, structural: internalKey.structuralRev}
 	store.mu.Lock()
 	if shareable &&
 		store.hasGlobal &&
 		store.globalSnap == internalKey.globalSnap &&
 		store.kindSnaps != nil &&
-		store.kindSnaps[internalKey.kind] == internalKey.kindSnap {
+		store.kindSnaps[kk] == internalKey.kindSnap {
 		store.putBucketLocked(internalKey, shapeScanStoredEntry{
 			value:      res,
 			totalBytes: res.TotalBytes,
@@ -682,6 +721,37 @@ func runShapeScanLeaderCore[T, S any](
 	store.mu.Unlock()
 	close(call.done)
 
+	return res, false, err
+}
+
+func runShapeScanDirectWithSlot[T, S any](
+	ctx context.Context,
+	store *shapeScanStore,
+	lim ShapeScanLimits,
+	build shapeScanCoreBuilder[T, S],
+) (PreparedShapeScanResult[T, S], bool, error) {
+	if ctx != nil {
+		select {
+		case store.leaderSem <- struct{}{}:
+		case <-ctx.Done():
+			return PreparedShapeScanResult[T, S]{}, false, ctx.Err()
+		}
+	} else {
+		store.leaderSem <- struct{}{}
+	}
+	store.mu.Lock()
+	store.activeBuilds++
+	if store.activeBuilds > store.peakActiveBuilds {
+		store.peakActiveBuilds = store.activeBuilds
+	}
+	store.mu.Unlock()
+	defer func() {
+		store.mu.Lock()
+		store.activeBuilds--
+		store.mu.Unlock()
+		<-store.leaderSem
+	}()
+	res, _, err := runShapeScanBuildCore(ctx, lim, build)
 	return res, false, err
 }
 
@@ -721,38 +791,35 @@ func runSharedShapeScanCore[T, S any](
 	for waitRound := 0; waitRound <= maxShapeScanWaitRetries; waitRound++ {
 		internalKey, okKey := captureShapeScanKey[T, S](db, base, key, lim)
 		if !okKey {
-			res, _, err := runShapeScanBuildCore(ctx, lim, build)
-			return res, false, err
+			return runShapeScanDirectWithSlot(ctx, store, lim, build)
 		}
 
+		kk := shapeScanKindKey{kind: internalKey.kind, structural: internalKey.structuralRev}
 		store.mu.Lock()
 		if store.isOlderGlobalLocked(internalKey.globalSnap) {
 			// A straggling heldScope from an older set/rules/pause must not
-			// wipe the newer generation's warm cache; run directly instead.
+			// wipe the newer generation's warm cache; run directly under slot cap.
 			store.mu.Unlock()
-			res, _, err := runShapeScanBuildCore(ctx, lim, build)
-			return res, false, err
+			return runShapeScanDirectWithSlot(ctx, store, lim, build)
 		}
 		if !store.hasGlobal || store.globalSnap != internalKey.globalSnap {
 			store.resetAllLocked(internalKey.globalSnap)
 		}
-		if store.isOlderKindLocked(internalKey.kind, internalKey.kindSnap) {
+		if store.isOlderKindLocked(kk, internalKey.kindSnap) {
 			// A straggling heldScope from an older stageGen/outsideRev for this
-			// Kind must not wipe this Kind's newer buckets; run directly.
+			// Kind must not wipe this Kind's newer buckets; run directly under slot cap.
 			store.mu.Unlock()
-			res, _, err := runShapeScanBuildCore(ctx, lim, build)
-			return res, false, err
+			return runShapeScanDirectWithSlot(ctx, store, lim, build)
 		}
-		if curKS, hasKS := store.kindSnaps[internalKey.kind]; !hasKS || curKS != internalKey.kindSnap {
-			store.resetKindLocked(internalKey.kind, internalKey.kindSnap)
+		if curKS, hasKS := store.kindSnaps[kk]; !hasKS || curKS != internalKey.kindSnap {
+			store.resetKindLocked(kk, internalKey.kindSnap)
 		}
 		if cached, exists := store.buckets[internalKey]; exists {
 			store.mu.Unlock()
 			if typed, okType := cached.value.(PreparedShapeScanResult[T, S]); okType {
 				return typed, true, nil
 			}
-			res, _, err := runShapeScanBuildCore(ctx, lim, build)
-			return res, false, err
+			return runShapeScanDirectWithSlot(ctx, store, lim, build)
 		}
 		if inFlight := store.inFlight[internalKey]; inFlight != nil {
 			store.mu.Unlock()
@@ -775,9 +842,8 @@ func runSharedShapeScanCore[T, S any](
 			}
 			if inFlight.nothingFound {
 				// Leader found nothing: never cache or share "nothing found",
-				// and avoid serializing waiters in an empty singleflight loop.
-				res, _, err := runShapeScanBuildCore(ctx, lim, build)
-				return res, false, err
+				// and bound concurrent direct scans with leaderSem.
+				return runShapeScanDirectWithSlot(ctx, store, lim, build)
 			}
 			// Leader errored, panicked, or was cancelled: retry so a healthy
 			// waiter becomes leader (bounded by maxShapeScanWaitRetries).
@@ -794,9 +860,8 @@ func runSharedShapeScanCore[T, S any](
 		return runShapeScanLeaderCore(ctx, db, base, store, call, key, internalKey, lim, build)
 	}
 
-	// Exhausted retries after repeated leader failures: run directly once.
-	res, _, err := runShapeScanBuildCore(ctx, lim, build)
-	return res, false, err
+	// Exhausted retries after repeated leader failures: run directly under slot cap.
+	return runShapeScanDirectWithSlot(ctx, store, lim, build)
 }
 
 // RunSharedShapeScan runs a per-(store, generation, pause, kind, subKind,
@@ -863,8 +928,12 @@ func RunSharedShapeScan[T any](
 // filters out every recording (0 kept items), nothing is cached or shared.
 // Whenever MaxItems or MaxBytes is exceeded, stream stops immediately and
 // Truncated=true, Complete=false is returned (never proving "never recorded").
+// stream MUST return a non-nil error whenever the underlying iterator stopped
+// early without the visitor requesting stop (for example when
+// RangeAllRecordedSet returns whole=false); returning nil after an incomplete
+// stream would otherwise report Complete=true.
 // stream/prepare must not recursively call RunSharedShapeScan /
-// RunSharedPreparedShapeScan on the same store.
+// RunSharedPreparedShapeScan or AcquireShapeScanStreamSlot on the same store.
 func RunSharedPreparedShapeScan[T, S any](
 	ctx context.Context,
 	db MockMemDb,
@@ -954,63 +1023,87 @@ func AcquireShapeScanStreamSlot(
 	return func() { <-sem }, true
 }
 
-// ApproxMockBytes estimates the in-memory footprint of m for ShapeScanLimits
-// byte accounting. Prefers m.StoredSize() when populated.
+// ApproxMockBytes estimates the in-memory Go-heap footprint of m for
+// ShapeScanLimits byte accounting, matching DiskMocks / UnfilteredWindow's
+// conservative 4.5x stored-size / 3 KiB minimum rule.
 func ApproxMockBytes(m *models.Mock) int64 {
 	if m == nil {
 		return 0
 	}
 	if sz := m.StoredSize(); sz > 0 {
-		return sz
+		est := (sz * 9) / 2
+		if est < approxMockMinHeapBytes {
+			return approxMockMinHeapBytes
+		}
+		return est
 	}
-	var n int64 = 512
+	var raw int64 = 512
 	if m.Spec.HTTPReq != nil {
-		n += int64(len(m.Spec.HTTPReq.URL) + len(m.Spec.HTTPReq.Body))
+		raw += int64(len(m.Spec.HTTPReq.URL) + len(m.Spec.HTTPReq.Body))
 		for k, v := range m.Spec.HTTPReq.Header {
-			n += int64(len(k) + len(v) + 16)
+			raw += int64(len(k) + len(v) + 16)
 		}
 	}
 	if m.Spec.HTTPResp != nil {
-		n += int64(len(m.Spec.HTTPResp.Body))
+		raw += int64(len(m.Spec.HTTPResp.Body))
 		for k, v := range m.Spec.HTTPResp.Header {
-			n += int64(len(k) + len(v) + 16)
+			raw += int64(len(k) + len(v) + 16)
+		}
+	}
+	if m.Spec.HTTP2Req != nil {
+		raw += int64(len(m.Spec.HTTP2Req.URL) + len(m.Spec.HTTP2Req.Authority) + len(m.Spec.HTTP2Req.Scheme) + len(m.Spec.HTTP2Req.Body))
+		for k, v := range m.Spec.HTTP2Req.Headers {
+			raw += int64(len(k) + len(v) + 16)
+		}
+	}
+	if m.Spec.HTTP2Resp != nil {
+		raw += int64(len(m.Spec.HTTP2Resp.Body))
+		for k, v := range m.Spec.HTTP2Resp.Headers {
+			raw += int64(len(k) + len(v) + 16)
+		}
+		for k, v := range m.Spec.HTTP2Resp.Trailers {
+			raw += int64(len(k) + len(v) + 16)
 		}
 	}
 	if m.Spec.GRPCReq != nil {
-		n += int64(len(m.Spec.GRPCReq.Body.DecodedData))
+		raw += int64(len(m.Spec.GRPCReq.Body.DecodedData))
 		for k, v := range m.Spec.GRPCReq.Headers.PseudoHeaders {
-			n += int64(len(k) + len(v) + 16)
+			raw += int64(len(k) + len(v) + 16)
 		}
 		for k, v := range m.Spec.GRPCReq.Headers.OrdinaryHeaders {
-			n += int64(len(k) + len(v) + 16)
+			raw += int64(len(k) + len(v) + 16)
 		}
 	}
 	if m.Spec.GRPCResp != nil {
-		n += int64(len(m.Spec.GRPCResp.Body.DecodedData))
+		raw += int64(len(m.Spec.GRPCResp.Body.DecodedData))
 	}
 	for i := range m.Spec.MongoRequests {
 		if m.Spec.MongoRequests[i].Header != nil && m.Spec.MongoRequests[i].Header.Length > 0 {
-			n += int64(m.Spec.MongoRequests[i].Header.Length)
+			raw += int64(m.Spec.MongoRequests[i].Header.Length)
 		} else {
-			n += 256
+			raw += 256
 		}
 	}
 	for i := range m.Spec.MongoResponses {
 		if m.Spec.MongoResponses[i].Header != nil && m.Spec.MongoResponses[i].Header.Length > 0 {
-			n += int64(m.Spec.MongoResponses[i].Header.Length)
+			raw += int64(m.Spec.MongoResponses[i].Header.Length)
 		} else {
-			n += 256
+			raw += 256
 		}
 	}
 	for i := range m.Spec.GenericRequests {
 		for j := range m.Spec.GenericRequests[i].Message {
-			n += int64(len(m.Spec.GenericRequests[i].Message[j].Data))
+			raw += int64(len(m.Spec.GenericRequests[i].Message[j].Data))
 		}
 	}
 	for i := range m.Spec.GenericResponses {
 		for j := range m.Spec.GenericResponses[i].Message {
-			n += int64(len(m.Spec.GenericResponses[i].Message[j].Data))
+			raw += int64(len(m.Spec.GenericResponses[i].Message[j].Data))
 		}
 	}
-	return n
+	est := (raw * 9) / 2
+	if est < approxMockMinHeapBytes {
+		return approxMockMinHeapBytes
+	}
+	return est
 }

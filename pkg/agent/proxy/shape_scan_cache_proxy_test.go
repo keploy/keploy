@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -129,8 +130,21 @@ func TestRunSharedShapeScan_RealMockManager_200CallersAndLifecycle(t *testing.T)
 					integrations.ShapeScanLimits{}, // default 4 MiB cap governs compact T
 					func(_ context.Context, visit func(string, func() (*models.Mock, error)) bool) error {
 						streamCalls.Add(1)
-						_, rErr := integrations.RangeAllRecordedSet(held, visit)
-						return rErr
+						stoppedEarly := false
+						whole, rErr := integrations.RangeAllRecordedSet(held, func(name string, load func() (*models.Mock, error)) bool {
+							if !visit(name, load) {
+								stoppedEarly = true
+								return false
+							}
+							return true
+						})
+						if rErr != nil {
+							return rErr
+						}
+						if !whole && !stoppedEarly {
+							return errTestIncompleteRecordedSet
+						}
+						return nil
 					},
 					func(m *models.Mock) (testPreparedHTTPEntry, int64, bool) {
 						prepareCalls.Add(1)
@@ -207,14 +221,30 @@ func TestRunSharedShapeScan_RealMockManager_200CallersAndLifecycle(t *testing.T)
 					lim,
 					func(_ context.Context, emit func(*models.Mock, int64) bool) error {
 						scanCount.Add(1)
-						_, rErr := integrations.RangeAllRecordedSet(held, func(_ string, load func() (*models.Mock, error)) bool {
+						var loadErr error
+						stoppedEarly := false
+						whole, rErr := integrations.RangeAllRecordedSet(held, func(_ string, load func() (*models.Mock, error)) bool {
 							mk, lErr := load()
 							if lErr != nil {
-								return true
+								loadErr = lErr
+								return false
 							}
-							return emit(mk, integrations.ApproxMockBytes(mk))
+							if !emit(mk, integrations.ApproxMockBytes(mk)) {
+								stoppedEarly = true
+								return false
+							}
+							return true
 						})
-						return rErr
+						if loadErr != nil {
+							return loadErr
+						}
+						if rErr != nil {
+							return rErr
+						}
+						if !whole && !stoppedEarly {
+							return errTestIncompleteRecordedSet
+						}
+						return nil
 					},
 				)
 				if runErr != nil {
@@ -361,6 +391,428 @@ func TestRunSharedShapeScan_RealMockManager_200CallersAndLifecycle(t *testing.T)
 		mm2.SetMocksWithWindow(nil, nil, models.BaseTime, t0.Add(time.Hour))
 		if after := integrations.InspectShapeScanStoreStats(mm2); after.TotalBytes != 0 || after.Buckets != 0 {
 			t.Fatalf("post-restage stats = %+v, want 0 bytes / 0 buckets", after)
+		}
+	})
+}
+
+var errTestIncompleteRecordedSet = errors.New("incomplete recorded set stream")
+
+// TestRunSharedShapeScan_RealMockManager_HeldViewBoundaryAndWorkerViews
+// reproduces and guards against cc2 strict/mem B1, F1, and F4 on a real
+// MockManager + DiskMocks + HoldToRound + scopedMockDb worker views:
+//  1. A late heldScope from before a test opens reports non-kept generations
+//     (ElsewhereGeneration >= 2^62). It MUST bypass caching without wiping
+//     warm buckets or forcing 200 normal callers onto uncached scans.
+//  2. Distinct scopedMockDb worker views (live/parallel workers with 2^62+
+//     revisions) MUST NOT wipe warm normal buckets and MUST stay bounded by
+//     DefaultShapeScanMaxConcurrentBuilds.
+//  3. 200 concurrent "nothing found" callers MUST stay bounded by
+//     DefaultShapeScanMaxConcurrentBuilds.
+//  4. Mid-scan snapshot mutation (!samePost) MUST report Complete=false.
+func TestRunSharedShapeScan_RealMockManager_HeldViewBoundaryAndWorkerViews(t *testing.T) {
+	t0 := time.Date(2026, 12, 28, 4, 15, 0, 0, time.UTC)
+	disk, err := NewDiskMocksWithBudget(zap.NewNop(), 1)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetSortByReqTime()
+
+	const nTotal = 600
+	poolNames := make([]string, 0, nTotal)
+	for i := 0; i < nTotal; i++ {
+		ts := t0.Add(16*time.Second + time.Duration(i)*time.Microsecond)
+		m := &models.Mock{
+			Version: models.GetVersion(),
+			Name:    fmt.Sprintf("bnd-%05d", i),
+			Kind:    models.HTTP,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{
+					"type": "HTTP_CLIENT",
+					"name": fmt.Sprintf("bnd-%05d", i),
+				},
+				HTTPReq: &models.HTTPReq{
+					Method:     models.Method("POST"),
+					ProtoMajor: 1,
+					ProtoMinor: 1,
+					URL:        "http://127.0.0.1:8097/orders",
+					Header:     map[string]string{"Host": "127.0.0.1:8097"},
+					Body:       fmt.Sprintf(`{"id":%d}`, i),
+				},
+				HTTPResp: &models.HTTPResp{
+					StatusCode: 200,
+					Body:       fmt.Sprintf(`{"ok":%d}`, i),
+				},
+				ReqTimestampMock: ts,
+				ResTimestampMock: ts.Add(time.Millisecond),
+			},
+			TestModeInfo: models.TestModeInfo{
+				Lifetime: models.LifetimePerTest,
+			},
+		}
+		poolNames = append(poolNames, m.Name)
+		if err := disk.Add(m); err != nil {
+			t.Fatalf("disk.Add %d: %v", i, err)
+		}
+	}
+	if err := disk.Flush(); err != nil {
+		t.Fatalf("disk.Flush: %v", err)
+	}
+	disk.Finalize()
+
+	newMM := func(t *testing.T) *MockManager {
+		t.Helper()
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SetRecordedDiskStores([]*DiskMocks{disk})
+		mm.SetRecordedAll(disk.RangeAll)
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "test-1", Start: t0.Add(10 * time.Second), End: t0.Add(15 * time.Second)},
+			{TestCase: "test-2", Start: t0.Add(25 * time.Second), End: t0.Add(30 * time.Second)},
+		})
+		mm.SetMocksWithWindow(nil, nil, models.BaseTime, t0.Add(time.Hour))
+		mm.ServeExactPool(models.PoolKeyNone, poolNames)
+		return mm
+	}
+
+	const callers = 200
+
+	// B1(a): Warm cache inside open test-1, run late heldScope captured in
+	// pause before test-1 opened (elsewhereGen >= 2^62), then verify 200
+	// concurrent normal callers still hit the warm bucket (total 1 stream,
+	// nTotal prepares, 0 extra disk loads for the 200 callers).
+	t.Run("held_view_across_boundary_preserves_warm_cache_and_single_scan_for_200_callers", func(t *testing.T) {
+		mm := newMM(t)
+
+		// Capture late call in pause BEFORE test-1 opens.
+		lateRound := mm.MarkCallRound()
+		heldLate, _ := mm.HoldToRound(lateRound)
+
+		// Open test-1: heldLate now sees ElsewhereGeneration (>= 2^62).
+		mm.ServeExactTest("test-1", nil)
+		if rev, ok := integrations.OutsidePoolRevision(heldLate, models.HTTP); !ok || integrations.KeptGeneration(rev) {
+			t.Fatalf("expected non-kept OutsidePoolRevision on late heldScope after test open, got (%d, %v)", rev, ok)
+		}
+
+		keyWarm := integrations.ShapeScanKey{Kind: models.HTTP, SubKind: 10, Shape: "POST /orders warm-boundary"}
+		var normalStreams atomic.Int32
+		var normalPrepares atomic.Int64
+
+		runOne := func(view integrations.MockMemDb, key integrations.ShapeScanKey, countNormal bool) (integrations.PreparedShapeScanResult[testPreparedHTTPEntry, testPreparedHTTPSummary], bool, error) {
+			return integrations.RunSharedPreparedShapeScan(
+				context.Background(),
+				view,
+				key,
+				integrations.ShapeScanLimits{},
+				func(_ context.Context, visit func(string, func() (*models.Mock, error)) bool) error {
+					if countNormal {
+						normalStreams.Add(1)
+					}
+					stoppedEarly := false
+					whole, rErr := integrations.RangeAllRecordedSet(view, func(name string, load func() (*models.Mock, error)) bool {
+						if !visit(name, load) {
+							stoppedEarly = true
+							return false
+						}
+						return true
+					})
+					if rErr != nil {
+						return rErr
+					}
+					if !whole && !stoppedEarly {
+						return errTestIncompleteRecordedSet
+					}
+					return nil
+				},
+				func(m *models.Mock) (testPreparedHTTPEntry, int64, bool) {
+					if countNormal {
+						normalPrepares.Add(1)
+					}
+					if m == nil || m.Kind != models.HTTP {
+						return testPreparedHTTPEntry{}, 0, false
+					}
+					return testPreparedHTTPEntry{name: m.Name, reqTime: m.Spec.ReqTimestampMock}, 128, true
+				},
+				func(sum *testPreparedHTTPSummary, item testPreparedHTTPEntry, _ int64) {
+					sum.count++
+				},
+			)
+		}
+
+		// Warm inside test-1 via real HoldToRound view.
+		warmRound := mm.MarkCallRound()
+		heldWarm, _ := mm.HoldToRound(warmRound)
+		warmRes, warmHit, warmErr := runOne(heldWarm, keyWarm, true)
+		if warmErr != nil || warmHit || !warmRes.Complete || len(warmRes.Items) != nTotal {
+			t.Fatalf("warm scan failed: res=%+v hit=%v err=%v", warmRes, warmHit, warmErr)
+		}
+
+		// Run the late heldScope call from the previous pause.
+		lateRes, lateHit, lateErr := runOne(heldLate, keyWarm, false)
+		if lateErr != nil || lateHit || !lateRes.Complete || len(lateRes.Items) != nTotal {
+			t.Fatalf("late heldScope scan failed: res=%+v hit=%v err=%v", lateRes, lateHit, lateErr)
+		}
+
+		// Now 200 concurrent normal callers inside test-1 via real HoldToRound:
+		// warm bucket MUST still hit (0 extra reads, 0 extra prepares).
+		loadsBefore := disk.DiskLoads()
+		var wg sync.WaitGroup
+		errs := make(chan error, callers)
+		for i := 0; i < callers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				r := mm.MarkCallRound()
+				hv, _ := mm.HoldToRound(r)
+				res, hit, runErr := runOne(hv, keyWarm, true)
+				if runErr != nil {
+					errs <- runErr
+					return
+				}
+				if !hit || !res.Complete || len(res.Items) != nTotal || res.Summary.count != nTotal {
+					errs <- fmt.Errorf("normal caller after late heldScope: hit=%v complete=%v len=%d sum=%d", hit, res.Complete, len(res.Items), res.Summary.count)
+				}
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for e := range errs {
+			t.Fatal(e)
+		}
+		if got := normalStreams.Load(); got != 1 {
+			t.Fatalf("normal streams = %d, want 1 (late heldScope wiped warm cache)", got)
+		}
+		if got := normalPrepares.Load(); got != nTotal {
+			t.Fatalf("normal prepares = %d, want %d (single prepare pass)", got, nTotal)
+		}
+		if got := disk.DiskLoads() - loadsBefore; got != 0 {
+			t.Fatalf("disk loads across 200 warm callers = %d, want 0", got)
+		}
+
+		// Cold key AFTER late heldScope already ran: 200 concurrent normal
+		// callers via real HoldToRound MUST coalesce into EXACTLY 1 reading
+		// and 1 preparing (NOT 200 uncached scans).
+		keyCold := integrations.ShapeScanKey{Kind: models.HTTP, SubKind: 11, Shape: "POST /orders cold-after-late"}
+		normalStreams.Store(0)
+		normalPrepares.Store(0)
+		loadsBeforeCold := disk.DiskLoads()
+		var wg2 sync.WaitGroup
+		errs2 := make(chan error, callers)
+		for i := 0; i < callers; i++ {
+			wg2.Add(1)
+			go func() {
+				defer wg2.Done()
+				r := mm.MarkCallRound()
+				hv, _ := mm.HoldToRound(r)
+				res, _, runErr := runOne(hv, keyCold, true)
+				if runErr != nil {
+					errs2 <- runErr
+					return
+				}
+				if !res.Complete || len(res.Items) != nTotal || res.Summary.count != nTotal {
+					errs2 <- fmt.Errorf("cold normal caller after late heldScope: complete=%v len=%d sum=%d", res.Complete, len(res.Items), res.Summary.count)
+				}
+			}()
+		}
+		wg2.Wait()
+		close(errs2)
+		for e := range errs2 {
+			t.Fatal(e)
+		}
+		if got := normalStreams.Load(); got != 1 {
+			t.Fatalf("200 concurrent normal callers after late heldScope ran %d streams, want 1", got)
+		}
+		if got := normalPrepares.Load(); got != nTotal {
+			t.Fatalf("200 concurrent normal callers after late heldScope ran %d prepares, want %d", got, nTotal)
+		}
+		if got := disk.DiskLoads() - loadsBeforeCold; got != nTotal {
+			t.Fatalf("200 concurrent normal callers disk loads = %d, want %d", got, nTotal)
+		}
+	})
+
+	// B1(b): Two distinct scopedMockDb worker views (live=true -> distinct
+	// 2^62+ revisions) MUST NOT wipe warm cache on mm and MUST respect
+	// DefaultShapeScanMaxConcurrentBuilds when running uncached.
+	t.Run("two_worker_views_do_not_wipe_and_respect_build_cap", func(t *testing.T) {
+		mm := newMM(t)
+		key := integrations.ShapeScanKey{Kind: models.HTTP, SubKind: 12, Shape: "POST /orders worker-views"}
+		var normalBuilds atomic.Int32
+		warmRes, warmHit, warmErr := integrations.RunSharedShapeScan(
+			context.Background(), mm, key, integrations.ShapeScanLimits{},
+			func(_ context.Context, emit func(string, int64) bool) error {
+				normalBuilds.Add(1)
+				emit("normal-warm", 128)
+				return nil
+			},
+		)
+		if warmErr != nil || warmHit || len(warmRes.Items) != 1 {
+			t.Fatalf("warm normal failed: res=%+v hit=%v err=%v", warmRes, warmHit, warmErr)
+		}
+
+		w1 := &scopedMockDb{MockMemDb: mm, live: true}
+		w2 := &scopedMockDb{MockMemDb: mm, live: true}
+		var activeWorker atomic.Int32
+		var peakWorker atomic.Int32
+		var wg sync.WaitGroup
+		errs := make(chan error, 32)
+		for i := 0; i < 32; i++ {
+			view := w1
+			if i%2 == 1 {
+				view = w2
+			}
+			wg.Add(1)
+			go func(v integrations.MockMemDb) {
+				defer wg.Done()
+				_, hit, runErr := integrations.RunSharedShapeScan(
+					context.Background(), v, key, integrations.ShapeScanLimits{},
+					func(_ context.Context, emit func(string, int64) bool) error {
+						cur := activeWorker.Add(1)
+						for {
+							prev := peakWorker.Load()
+							if cur <= prev || peakWorker.CompareAndSwap(prev, cur) {
+								break
+							}
+						}
+						time.Sleep(10 * time.Millisecond)
+						activeWorker.Add(-1)
+						emit("worker-item", 128)
+						return nil
+					},
+				)
+				if runErr != nil {
+					errs <- runErr
+					return
+				}
+				if hit {
+					errs <- fmt.Errorf("worker view with non-kept rev unexpectedly hit shared cache")
+				}
+			}(view)
+		}
+		wg.Wait()
+		close(errs)
+		for e := range errs {
+			t.Fatal(e)
+		}
+		if got := peakWorker.Load(); got > integrations.DefaultShapeScanMaxConcurrentBuilds {
+			t.Fatalf("uncached worker view peak concurrent builds = %d, want <= %d", got, integrations.DefaultShapeScanMaxConcurrentBuilds)
+		}
+		// Warm cache on mm MUST still hit.
+		afterRes, afterHit, afterErr := integrations.RunSharedShapeScan(
+			context.Background(), mm, key, integrations.ShapeScanLimits{},
+			func(_ context.Context, emit func(string, int64) bool) error {
+				normalBuilds.Add(1)
+				emit("should-not-rebuild", 128)
+				return nil
+			},
+		)
+		if afterErr != nil || !afterHit || len(afterRes.Items) != 1 || afterRes.Items[0] != "normal-warm" || normalBuilds.Load() != 1 {
+			t.Fatalf("worker views wiped warm normal cache: res=%+v hit=%v err=%v builds=%d", afterRes, afterHit, afterErr, normalBuilds.Load())
+		}
+	})
+
+	// F4: 200 concurrent callers of a "nothing found" shape MUST stay bounded
+	// by DefaultShapeScanMaxConcurrentBuilds (never 199 parallel uncached scans).
+	t.Run("nothing_found_waiters_bounded_by_leader_sem", func(t *testing.T) {
+		mm := newMM(t)
+		key := integrations.ShapeScanKey{Kind: models.HTTP, SubKind: 13, Shape: "POST /never-recorded"}
+		var active atomic.Int32
+		var peak atomic.Int32
+		var wg sync.WaitGroup
+		const n = 40
+		for i := 0; i < n; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, _, _ = integrations.RunSharedShapeScan(
+					context.Background(), mm, key, integrations.ShapeScanLimits{},
+					func(_ context.Context, _ func(string, int64) bool) error {
+						cur := active.Add(1)
+						for {
+							prev := peak.Load()
+							if cur <= prev || peak.CompareAndSwap(prev, cur) {
+								break
+							}
+						}
+						time.Sleep(15 * time.Millisecond)
+						active.Add(-1)
+						return nil // emits 0 items -> nothingFound
+					},
+				)
+			}()
+		}
+		wg.Wait()
+		if got := peak.Load(); got > integrations.DefaultShapeScanMaxConcurrentBuilds {
+			t.Fatalf("nothing-found peak concurrent scans = %d, want <= %d", got, integrations.DefaultShapeScanMaxConcurrentBuilds)
+		}
+	})
+
+	// F1: Mid-scan snapshot mutation (!samePost) MUST report Complete=false.
+	t.Run("mid_scan_mutation_reports_complete_false", func(t *testing.T) {
+		mm := newMM(t)
+		key := integrations.ShapeScanKey{Kind: models.HTTP, SubKind: 14, Shape: "POST /mid-scan-mutate"}
+		res, hit, runErr := integrations.RunSharedShapeScan(
+			context.Background(), mm, key, integrations.ShapeScanLimits{},
+			func(_ context.Context, emit func(string, int64) bool) error {
+				emit("partial", 128)
+				mm.bumpOutsidePoolAdmitKind(models.HTTP)
+				return nil
+			},
+		)
+		if runErr != nil || hit {
+			t.Fatalf("mid-scan mutate: hit=%v err=%v", hit, runErr)
+		}
+		if res.Complete {
+			t.Fatalf("mid-scan mutation returned Complete=true, want false")
+		}
+	})
+
+	// F2: UseStructuralOutsideRevision survives pure off-heap admits without
+	// wiping or being wiped by full OutsidePoolRevision callers.
+	t.Run("structural_outside_revision_survives_admit", func(t *testing.T) {
+		mm := newMM(t)
+		key := integrations.ShapeScanKey{Kind: models.HTTP, SubKind: 15, Shape: "POST /orders structural-rev"}
+		limStruct := integrations.ShapeScanLimits{UseStructuralOutsideRevision: true}
+		limFull := integrations.ShapeScanLimits{UseStructuralOutsideRevision: false}
+
+		var structBuilds, fullBuilds atomic.Int32
+		rS1, hS1, eS1 := integrations.RunSharedShapeScan(context.Background(), mm, key, limStruct, func(_ context.Context, emit func(string, int64) bool) error {
+			structBuilds.Add(1)
+			emit("struct-v1", 128)
+			return nil
+		})
+		if eS1 != nil || hS1 || !rS1.Complete {
+			t.Fatalf("struct warm failed: res=%+v hit=%v err=%v", rS1, hS1, eS1)
+		}
+		rF1, hF1, eF1 := integrations.RunSharedShapeScan(context.Background(), mm, key, limFull, func(_ context.Context, emit func(string, int64) bool) error {
+			fullBuilds.Add(1)
+			emit("full-v1", 128)
+			return nil
+		})
+		if eF1 != nil || hF1 || !rF1.Complete {
+			t.Fatalf("full warm failed: res=%+v hit=%v err=%v", rF1, hF1, eF1)
+		}
+
+		// Off-heap admit advances OutsidePoolRevision only, NOT OutsidePoolStructuralRevision.
+		mm.bumpOutsidePoolAdmitKind(models.HTTP)
+
+		rF2, hF2, eF2 := integrations.RunSharedShapeScan(context.Background(), mm, key, limFull, func(_ context.Context, emit func(string, int64) bool) error {
+			fullBuilds.Add(1)
+			emit("full-v2", 128)
+			return nil
+		})
+		if eF2 != nil || hF2 || len(rF2.Items) != 1 || rF2.Items[0] != "full-v2" {
+			t.Fatalf("full OutsidePoolRevision must invalidate on admit: res=%+v hit=%v err=%v", rF2, hF2, eF2)
+		}
+		rS2, hS2, eS2 := integrations.RunSharedShapeScan(context.Background(), mm, key, limStruct, func(_ context.Context, emit func(string, int64) bool) error {
+			structBuilds.Add(1)
+			emit("struct-v2-unexpected", 128)
+			return nil
+		})
+		if eS2 != nil || !hS2 || len(rS2.Items) != 1 || rS2.Items[0] != "struct-v1" || structBuilds.Load() != 1 {
+			t.Fatalf("UseStructuralOutsideRevision must survive admit and not be wiped by full rev: res=%+v hit=%v err=%v builds=%d", rS2, hS2, eS2, structBuilds.Load())
 		}
 	})
 }

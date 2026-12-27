@@ -32,6 +32,7 @@ func newFakeShapeScanStore(recGen uint64) *fakeShapeScanStore {
 		kept:       make(map[any]any),
 		restageCbs: make(map[any]func()),
 		recGen:     recGen,
+		outsideRev: 1,
 		curPause:   0,
 		hasPause:   true,
 	}
@@ -513,7 +514,7 @@ func TestRunSharedShapeScan_InvalidationMidBuildHeldScopeAndEviction(t *testing.
 	}
 
 	// Straggling heldScope pinned to older stageGen=1 MUST NOT wipe stageGen=2 cache.
-	oldHeld := &fakeHeldView{root: db, recGen: 20, stageGen: 1, outsideRev: 0, curPause: 0, hasPause: true}
+	oldHeld := &fakeHeldView{root: db, recGen: 20, stageGen: 1, outsideRev: 1, curPause: 0, hasPause: true}
 	rOld, hitOld := run(oldHeld, key, "old-held")
 	if hitOld || rOld.Items[0] != "old-held" {
 		t.Fatalf("old heldScope must bypass cache: r=%+v hit=%v", rOld, hitOld)
@@ -521,6 +522,20 @@ func TestRunSharedShapeScan_InvalidationMidBuildHeldScopeAndEviction(t *testing.
 	rWarm, hitWarm := run(db, key, "should-not-rebuild")
 	if !hitWarm || rWarm.Items[0] != "v2" {
 		t.Fatalf("old heldScope must NOT wipe newer warm cache: r=%+v hit=%v", rWarm, hitWarm)
+	}
+
+	// Non-kept generation (>= ElsewhereGeneration) or zero outsideRev on heldScope
+	// MUST bypass cache without wiping newer warm cache.
+	elsewhereHeld := &fakeHeldView{root: db, recGen: 20, stageGen: ElsewhereGeneration + 7, outsideRev: ElsewhereGeneration + 7, curPause: 0, hasPause: true}
+	if _, hitElse := run(elsewhereHeld, key, "elsewhere"); hitElse {
+		t.Fatal("non-kept heldScope must bypass cache")
+	}
+	zeroRevHeld := &fakeHeldView{root: db, recGen: 20, stageGen: 2, outsideRev: 0, curPause: 0, hasPause: true}
+	if _, hitZero := run(zeroRevHeld, key, "zero-rev"); hitZero {
+		t.Fatal("zero outsideRev must bypass cache")
+	}
+	if rStillWarm, hitStillWarm := run(db, key, "should-not-rebuild-2"); !hitStillWarm || rStillWarm.Items[0] != "v2" {
+		t.Fatalf("non-kept / zero-rev heldScope must NOT wipe warm cache: r=%+v hit=%v", rStillWarm, hitStillWarm)
 	}
 
 	// Advance pause index (0 -> 1) -> invalidates cache cleanly.
@@ -534,7 +549,7 @@ func TestRunSharedShapeScan_InvalidationMidBuildHeldScopeAndEviction(t *testing.
 
 	// Advance outsideRev -> invalidates cache.
 	db.mu.Lock()
-	db.outsideRev = 1
+	db.outsideRev = 2
 	db.mu.Unlock()
 	r, hit = run(db, key, "v3")
 	if hit || r.Items[0] != "v3" {
@@ -545,7 +560,7 @@ func TestRunSharedShapeScan_InvalidationMidBuildHeldScopeAndEviction(t *testing.
 	db.mu.Lock()
 	db.recGen = 21
 	db.stageGen = 0
-	db.outsideRev = 0
+	db.outsideRev = 1
 	db.curPause = 0
 	db.mu.Unlock()
 	r, hit = run(db, key, "set2")
@@ -556,7 +571,8 @@ func TestRunSharedShapeScan_InvalidationMidBuildHeldScopeAndEviction(t *testing.
 		t.Fatal("new recGen bucket must be cached")
 	}
 
-	// Mid-build mutation guard: if outsideRev advances during build, result MUST NOT be cached.
+	// Mid-build mutation guard: if outsideRev advances during build, result MUST NOT be cached
+	// and MUST report Complete=false.
 	keyMid := ShapeScanKey{Kind: models.HTTP, SubKind: 1, Shape: "POST /mid-mutate"}
 	rMid, hitMid, errMid := RunSharedShapeScan(context.Background(), db, keyMid, lim, func(_ context.Context, emit func(string, int64) bool) error {
 		emit("stale-mid", 128)
@@ -565,8 +581,8 @@ func TestRunSharedShapeScan_InvalidationMidBuildHeldScopeAndEviction(t *testing.
 		db.mu.Unlock()
 		return nil
 	})
-	if errMid != nil || hitMid || len(rMid.Items) != 1 {
-		t.Fatalf("mid-mutate call failed: r=%+v hit=%v err=%v", rMid, hitMid, errMid)
+	if errMid != nil || hitMid || rMid.Complete || len(rMid.Items) != 1 {
+		t.Fatalf("mid-mutate call failed (want Complete=false): r=%+v hit=%v err=%v", rMid, hitMid, errMid)
 	}
 	rAfterMid, hitAfterMid := run(db, keyMid, "fresh-post")
 	if hitAfterMid || rAfterMid.Items[0] != "fresh-post" {
@@ -679,12 +695,26 @@ func TestApproxMockBytes(t *testing.T) {
 			HTTPResp: &models.HTTPResp{Body: `{"ok":true}`},
 		},
 	}
-	if got := ApproxMockBytes(m); got <= 512 {
-		t.Fatalf("http mock bytes = %d, want > 512", got)
+	if got := ApproxMockBytes(m); got < approxMockMinHeapBytes {
+		t.Fatalf("http mock bytes = %d, want >= %d", got, approxMockMinHeapBytes)
+	}
+	m.SetStoredSize(100)
+	if got := ApproxMockBytes(m); got != approxMockMinHeapBytes {
+		t.Fatalf("small storedSize mock bytes = %d, want %d (3 KiB floor)", got, approxMockMinHeapBytes)
 	}
 	m.SetStoredSize(12345)
-	if got := ApproxMockBytes(m); got != 12345 {
-		t.Fatalf("storedSize mock bytes = %d, want 12345", got)
+	if want := int64((12345 * 9) / 2); ApproxMockBytes(m) != want {
+		t.Fatalf("storedSize mock bytes = %d, want %d (4.5x)", ApproxMockBytes(m), want)
+	}
+	h2 := &models.Mock{
+		Kind: models.HTTP2,
+		Spec: models.MockSpec{
+			HTTP2Req:  &models.HTTP2Req{URL: "/rpc", Authority: "api.local", Body: string(make([]byte, 2000))},
+			HTTP2Resp: &models.HTTP2Resp{Body: string(make([]byte, 2000))},
+		},
+	}
+	if got := ApproxMockBytes(h2); got <= approxMockMinHeapBytes {
+		t.Fatalf("http2 mock bytes = %d, want > %d", got, approxMockMinHeapBytes)
 	}
 }
 
