@@ -28,6 +28,15 @@ type WindowIngestAccumulator interface {
 	Result() any
 }
 
+// MergeableWindowMeta is optionally implemented by a WindowIngestAccumulator
+// result so multi-store staging (per-test DiskMocks, session DiskMocks, and
+// resident off-disk mocks) can combine immutable per-store metadata into a
+// single authoritative whole-set snapshot.
+type MergeableWindowMeta interface {
+	MergeWindowMeta(other any) any
+	WithExtraMocks(mocks []*models.Mock) any
+}
+
 // RegisterWindowKeyExtractor registers the Pass-2 unfiltered window key
 // extractor for kind. Kinds without a registered extractor stay fully resident
 // (pinned) by default whenever the unfiltered window is active.

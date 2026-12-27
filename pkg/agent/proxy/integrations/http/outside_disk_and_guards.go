@@ -447,21 +447,20 @@ func (h *HTTP) outsideDiffsHaveIDOrEcho(
 	return cand.unclearInURL || cand.unclearInPath || cand.unclearInQuery
 }
 
-// isHTTPDataFreeWrite reports whether (input, m) is a mutating HTTP write
-// whose recorded answer carries no entity/customer data (empty, "{}", "true",
-// or trivial {"ok":true} acks without returned ids, balances, or rows).
-func isHTTPDataFreeWrite(input *req, m *models.Mock) bool {
-	if isHTTPStatusOnlyWrite(input, m) {
+// isHTTPDataFreeResp reports whether m's recorded HTTP response carries no
+// entity/customer data (2xx with empty body, "{}", "true", or trivial ok/status/
+// success acks, and no spilled response). Shared by isHTTPDataFreeWrite and
+// httpWindowMetaAccumulator so the gap-body shortcut and base matching use the
+// exact same definition.
+func isHTTPDataFreeResp(m *models.Mock) bool {
+	if m == nil || m.HasSpilledResponse() || m.Spec.HTTPResp == nil {
+		return false
+	}
+	if isHTTPPureReceiptResponse(m.Spec.HTTPResp) {
 		return true
 	}
-	if input == nil || m == nil || m.HasSpilledResponse() {
-		return false
-	}
-	if input.method == http.MethodGet || input.method == http.MethodHead || isReadOnlyHTTPInput(input) || isReadOnlyHTTPMock(m) {
-		return false
-	}
 	resp := m.Spec.HTTPResp
-	if resp == nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return false
 	}
 	b := strings.TrimSpace(resp.EffectiveBody())
@@ -471,6 +470,22 @@ func isHTTPDataFreeWrite(input *req, m *models.Mock) bool {
 		return true
 	}
 	return false
+}
+
+// isHTTPDataFreeWrite reports whether (input, m) is a mutating HTTP write
+// whose recorded answer carries no entity/customer data (empty, "{}", "true",
+// or trivial {"ok":true} acks without returned ids, balances, or rows).
+func isHTTPDataFreeWrite(input *req, m *models.Mock) bool {
+	if isHTTPStatusOnlyWrite(input, m) {
+		return true
+	}
+	if input == nil || m == nil {
+		return false
+	}
+	if input.method == http.MethodGet || input.method == http.MethodHead || isReadOnlyHTTPInput(input) || isReadOnlyHTTPMock(m) {
+		return false
+	}
+	return isHTTPDataFreeResp(m)
 }
 
 // countDistinctUnreadableLoginsAtRoute counts distinct recorded login requests
@@ -744,8 +759,11 @@ func requestHasOutsideLoginOrEphemeralKey(input *req) bool {
 	if bodyHasLoginOrSTSContext(input.body) {
 		return true
 	}
-	if len(input.body) > 0 {
-		low := strings.ToLower(string(input.body))
+	hasEphemeralNeedle := func(s string) bool {
+		if len(s) == 0 {
+			return false
+		}
+		low := strings.ToLower(s)
 		for _, needle := range []string{
 			"nonce", "request_id", "requestid", "req_id", "reqid",
 			"trace_id", "traceid", "correlation_id", "correlationid",
@@ -756,6 +774,13 @@ func requestHasOutsideLoginOrEphemeralKey(input *req) bool {
 				return true
 			}
 		}
+		return false
+	}
+	if len(input.body) > 0 && hasEphemeralNeedle(string(input.body)) {
+		return true
+	}
+	if input.url != nil && len(input.url.RawQuery) > 0 && hasEphemeralNeedle(input.url.RawQuery) {
+		return true
 	}
 	for k := range input.header {
 		lk := strings.ToLower(k)
@@ -1452,16 +1477,38 @@ func distinctRecordedPathsAtMostOne(cands []*models.Mock) bool {
 // no URL redaction). Used to skip O(N) resident scans and >4,096 off-heap disk
 // cohort streams on never-recorded calls in O(1) with 0 disk decodes.
 func outsideReadCannotMatchDifferentPath(ctx context.Context, mockDb integrations.MockMemDb, input *req, urlNoise []string) bool {
-	if input == nil || input.url == nil || !hasOutsideGuardPhaseInfo(mockDb) {
+	if input == nil || input.url == nil || !hasOutsideGuardPhaseInfo(mockDb) || httpCompareBypassFastPaths.Load() {
 		return false
 	}
 	if input.method != http.MethodGet && input.method != http.MethodHead && !isReadOnlyHTTPInput(input) {
 		return false
 	}
-	if envrewrite.Active(ctx) || len(urlNoise) > 0 || hasURLRedaction() {
+	if envrewrite.Active(ctx) || len(urlNoise) > 0 || httpSetMayHaveRedactedURL(mockDb) {
 		return false
 	}
-	if requestHasClockDateOrTime(input) || pathHasAppMintedIDSegment(input.url.Path) || queryHasAppMintedIDValue(input.url.RawQuery) {
+	if requestHasClockDateOrTime(input) || requestHasOutsideLoginOrEphemeralKey(input) || queryHasAppMintedIDValue(input.url.RawQuery) {
+		return false
+	}
+	if pathHasAppMintedIDSegment(input.url.Path) {
+		cm := httpCohortMetaOf(mockDb, httpWindowCoarseKey(input.method, input.url.Path))
+		if cm == nil {
+			return false
+		}
+		// In gaps between tests, outside reads run clock-only (path UUID/
+		// ObjectId/ULID/32-hex diffs are never excused unless the cohort holds
+		// clocks, noise-marked/redacted URLs, or login/receipt markers).
+		if isOutsideCallInGap(mockDb) {
+			return (cm.flags & (httpCohortHasClock | httpCohortHasNoiseOrRedacted | httpCohortHasDataFreeOrLogin)) == 0
+		}
+		// Before the first test, if the coarse cohort holds >=2 distinct
+		// paths and zero recordings carry app-minted ID segments, clocks,
+		// noise/redacted URLs, or login/receipt markers (e.g. plain numeric
+		// IDs /items/100001..130000), a live UUID/ULID/ObjectId cannot match
+		// any different-path recording in that cohort.
+		if cm.distinctExactPaths >= 2 &&
+			(cm.flags&(httpCohortHasAppMintedPath|httpCohortHasClock|httpCohortHasNoiseOrRedacted|httpCohortHasDataFreeOrLogin)) == 0 {
+			return true
+		}
 		return false
 	}
 	return true
