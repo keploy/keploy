@@ -617,14 +617,16 @@ var (
 // (heldScope.readView, heldScope.SequenceView, windowed); nil when they are
 // made in the view in force (heldScope.readView says when).
 type roundGuard struct {
-	at       integrations.RoundAt
-	moved    string
-	in       *learn.Flight
-	free     bool
-	staging  bool
-	restaged bool
-	readIn   *exactView
-	callAt   time.Time
+	at              integrations.RoundAt
+	moved           string
+	in              *learn.Flight
+	free            bool
+	staging         bool
+	restaged        bool
+	readIn          *exactView
+	callAt          time.Time
+	startKeepSeq    uint64
+	hasStartKeepSeq bool
 }
 
 // readAtAppStart reports whether the call guarded by g was read before the
@@ -1341,7 +1343,16 @@ const restagedWhy = "the staging moved: the test set was staged again"
 func (m *MockManager) HoldToRound(call integrations.CallRound) (integrations.MockMemDb, func() bool) {
 	callAt := call.At()
 	h := &heldScope{
-		roundScope:    roundScope{MockManager: m, g: roundGuard{at: integrations.RoundAt{Epoch: call.Epoch()}, staging: true, callAt: callAt}},
+		roundScope: roundScope{
+			MockManager: m,
+			g: roundGuard{
+				at:              integrations.RoundAt{Epoch: call.Epoch()},
+				staging:         true,
+				callAt:          callAt,
+				startKeepSeq:    m.exact.startKeepSeq.Load(),
+				hasStartKeepSeq: true,
+			},
+		},
 		heldIn:        m.activeReadView(),
 		loginPairsGen: m.loginPairsGen.Load(),
 		trackerAhead:  call.TrackerAhead(),
@@ -1633,15 +1644,25 @@ func (h *heldScope) moved() bool {
 // force's, so a parser must neither answer the call from its index of the
 // view in force, nor file what h read under that view's generation for the
 // view's own calls to be answered from.
+func (h *heldScope) noteStartRead() {
+	h.g.startKeepSeq = h.exact.startKeepSeq.Load()
+	h.g.hasStartKeepSeq = true
+}
+
 func (h *heldScope) StagingGeneration() uint64 {
+	h.noteStartRead()
 	return h.generation(h.MockManager.StagingGeneration())
 }
 
 func (h *heldScope) StagingGenerationByKind(kind models.Kind) uint64 {
+	h.noteStartRead()
 	return h.generation(h.MockManager.StagingGenerationByKind(kind))
 }
 
-func (h *heldScope) Revision() uint64 { return h.generation(h.MockManager.Revision()) }
+func (h *heldScope) Revision() uint64 {
+	h.noteStartRead()
+	return h.generation(h.MockManager.Revision())
+}
 
 // AbsentOK implements integrations.AbsentPropagatedMatcher on heldScope,
 // failing closed (returning nil) once the staging has moved.
@@ -1952,18 +1973,22 @@ func (h *heldScope) ServingFor(f *learn.Flight) integrations.MockMemDb {
 }
 
 func (h *heldScope) GetFilteredMocks() ([]*models.Mock, error) {
+	h.noteStartRead()
 	return h.held(h.getFilteredMocksIn(h.readView()))
 }
 
 func (h *heldScope) GetFilteredMocksInWindow() ([]*models.Mock, error) {
+	h.noteStartRead()
 	return h.held(h.getFilteredMocksInWindowIn(h.readView()))
 }
 
 func (h *heldScope) GetUnFilteredMocks() ([]*models.Mock, error) {
+	h.noteStartRead()
 	return h.held(h.getUnFilteredMocksIn(h.readView()))
 }
 
 func (h *heldScope) GetPerTestMocksInWindow() ([]*models.Mock, error) {
+	h.noteStartRead()
 	return h.held(h.getPerTestMocksInWindowIn(h.readView()))
 }
 
@@ -1971,6 +1996,7 @@ func (h *heldScope) GetPerTestMocksInWindow() ([]*models.Mock, error) {
 // (integrations.PerTestRanger), each mock checked after it is read: the walk
 // stops once the staging moved, or the call's view was replaced (viewGone).
 func (h *heldScope) RangePerTestMocksInWindow(fn func(*models.Mock) bool) error {
+	h.noteStartRead()
 	if h.moved() {
 		return nil
 	}
@@ -2005,6 +2031,7 @@ func (h *heldScope) HasDeferredGiantCohort(kind models.Kind, keys ...string) boo
 // StreamWindowOffHeapCohort implements integrations.WindowBackstop against
 // h.readView so giant-cohort streaming matches the view the call reads.
 func (h *heldScope) StreamWindowOffHeapCohort(kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
+	h.noteStartRead()
 	return h.streamWindowOffHeapCohortIn(h.readView(), kind, keys, chunkSize, visit)
 }
 
@@ -2020,35 +2047,72 @@ func (h *heldScope) StreamWindowOffHeapCohortPartitioned(
 	between func() bool,
 	visitDeferred func(chunk []*models.Mock) bool,
 ) error {
+	h.noteStartRead()
 	return h.streamWindowOffHeapCohortPartitionedIn(h.readView(), kind, keys, chunkSize, deferName, visitPrimary, between, visitDeferred)
+}
+
+// BackgroundRecordings filters the current set's background recordings against
+// h.readView so app-start filtering stays pinned even if test 1 opens mid-call.
+func (h *heldScope) BackgroundRecordings(kind models.Kind) []models.BackgroundRecording {
+	h.noteStartRead()
+	return h.backgroundRecordingsInView(h.readView(), kind)
+}
+
+// BackgroundRecordingsIn pins app-start background filtering to h.readView.
+func (h *heldScope) BackgroundRecordingsIn(call integrations.CallRound, kind models.Kind) []models.BackgroundRecording {
+	h.noteStartRead()
+	return h.backgroundRecordingsIn(h.readView(), call, kind)
+}
+
+// StreamBackgroundRecordingsForKeysIn pins app-start keyed background streaming
+// to h.readView.
+func (h *heldScope) StreamBackgroundRecordingsForKeysIn(ctx context.Context, call integrations.CallRound, kind models.Kind, keys []string, chunkSize int, visit func([]models.BackgroundRecording) bool) {
+	h.noteStartRead()
+	h.streamBackgroundRecordingsForKeysIn(h.readView(), ctx, call, kind, keys, chunkSize, visit)
+}
+
+// InPool evaluates pool membership against h.readView so app-start callers
+// (including whole-set fallback checks) never treat later-pause per-test
+// recordings as part of the app-start pool.
+func (h *heldScope) InPool(mk *models.Mock) (pool, known bool) {
+	return h.inPoolIn(h.readView(), mk)
 }
 
 var (
 	_ integrations.WindowBackstop                   = (*heldScope)(nil)
 	_ integrations.WindowOffHeapPartitionedStreamer = (*heldScope)(nil)
+	_ integrations.RoundBackgroundReader            = (*heldScope)(nil)
+	_ integrations.RoundKeyedBackgroundReader       = (*heldScope)(nil)
+	_ integrations.PoolMembership                   = (*heldScope)(nil)
 )
 
 func (h *heldScope) GetSessionMocks() ([]*models.Mock, error) {
+	h.noteStartRead()
 	return h.held(h.getSessionMocksIn(h.readView()))
 }
 
 func (h *heldScope) GetSessionMocksInWindow(start, end time.Time) ([]*models.Mock, error) {
+	h.noteStartRead()
 	return h.held(h.getSessionMocksInWindowIn(h.readView(), start, end))
 }
 
 func (h *heldScope) GetSessionScopedMocks() ([]*models.Mock, error) {
+	h.noteStartRead()
 	return h.held(h.getSessionScopedMocksIn(h.readView()))
 }
 
 func (h *heldScope) GetStartupMocks() ([]*models.Mock, error) {
+	h.noteStartRead()
 	return h.held(h.getStartupMocksIn(h.readView()))
 }
 
 func (h *heldScope) GetStartupMocksByKind(kind models.Kind) ([]*models.Mock, error) {
+	h.noteStartRead()
 	return h.held(h.getStartupMocksByKindIn(h.readView(), kind))
 }
 
 func (h *heldScope) GetStagedStartupMocksByKind(kind models.Kind) ([]*models.Mock, error) {
+	h.noteStartRead()
 	return h.held(h.MockManager.GetStagedStartupMocksByKind(kind))
 }
 
@@ -2057,6 +2121,7 @@ func (h *heldScope) GetStagedStartupMocksByKind(kind models.Kind) ([]*models.Moc
 // life even if a test opens mid-call, and delegating armed non-view
 // mock-replay stores (v == nil) cleanly.
 func (h *heldScope) OutsideTestPool(kind models.Kind) (pool, ahead []*models.Mock, ok bool) {
+	h.noteStartRead()
 	v := h.readView()
 	if v != nil && v.test != "" {
 		return nil, nil, false
@@ -2163,6 +2228,7 @@ var _ integrations.IsOutsideTestReader = (*heldScope)(nil)
 // staging has moved, and an integrations.ElsewhereGeneration-range value once
 // the held view has been replaced (via h.generation).
 func (h *heldScope) OutsidePoolRevision(kind models.Kind) uint64 {
+	h.noteStartRead()
 	if h.g.at.Epoch == 0 {
 		return h.MockManager.OutsidePoolRevision(kind)
 	}

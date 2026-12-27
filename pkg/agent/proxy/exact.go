@@ -133,6 +133,11 @@ type exactView struct {
 	// pool view (test == "") installed before the first test has fired,
 	// so a heldScope holding this view keeps one rule even if test-1 opens mid-call.
 	atAppStart bool
+	// startSchedule is stamped once alongside atAppStart with the manager's
+	// recorded test window schedule (nil when atAppStart is false or no
+	// windows were seeded): immutable for the life of the view so app-start
+	// reads never offer later-pause or test-window data recordings.
+	startSchedule *models.WindowSchedule
 	// scope is the number of the variable scope in force while the view
 	// serves (variables.Table.InScope), scoped whether it was stamped (a
 	// view installed by serveExactTest or ServeExactPool): a test's view,
@@ -622,6 +627,14 @@ type exactState struct {
 	// is called with each view as installExact is about to publish it in
 	// view: it sees the view as a reader loading view first will.
 	beforePublish func(*exactView)
+	// startKeepSeq advances monotonically each time an app-start recording is
+	// first kept via a delete door (consumeOutsideOptAtStartSeq), after
+	// bumpGapOrder and bumpOutsidePoolRevisionKind have moved so parallel
+	// callers racing on the same first recording lose and advance to the next
+	// unused recording. lastBareReadSeq tracks startKeepSeq observed by direct
+	// (non-heldScope) MockManager read doors at app start.
+	startKeepSeq    atomic.Uint64
+	lastBareReadSeq atomic.Uint64
 	// afterPublish, set only by tests and before the install it is to see,
 	// is called with each view as installExact's last step before it
 	// returns: the view published, the view before it closed, every kind's
@@ -1406,6 +1419,11 @@ type outsideState struct {
 	// so StagingGeneration stays flat across outside-test keeping uses.
 	keptBetween  sync.Map
 	keptBetweenN atomic.Int64
+	// keptAtSeq records the startKeepSeq value when a recording was first kept
+	// via an app-start delete door (guarded by spendMu; lazy-allocated). Any
+	// concurrent caller whose read predates keptAtSeq[name] is refused so it
+	// re-reads and takes the next unused Pause 0 recording.
+	keptAtSeq map[string]uint64
 	// usedAfterStart holds the names of recordings consumed outside any test
 	// after the first test opened (atAppStart == false), and usedAfterStartN
 	// counts them. Pre-first-test (app start / readiness gate) consumes do not
@@ -2112,14 +2130,75 @@ func (m *MockManager) consumeOutsideOpt(mk *models.Mock, inTest bool, door outsi
 }
 
 func (m *MockManager) consumeOutsideOptAtStart(mk *models.Mock, inTest bool, door outsideRestoreDoor, atAppStart bool) (exactVerdict, bool) {
+	verdict, firstWindow, _, _ := m.consumeOutsideOptAtStartSeq(mk, inTest, door, atAppStart, false, false, 0)
+	return verdict, firstWindow
+}
+
+// isSQSAppStartRefusedWrite reports whether mk is a non-send AWS SQS write
+// over HTTP/HTTP2. SendMessage and SendMessageBatch return receipts without
+// application data and stay answered at start per policy; other SQS writes
+// (e.g. DeleteMessage, PurgeQueue, SetQueueAttributes) refuse extra repeats.
+func isSQSAppStartRefusedWrite(mk *models.Mock) bool {
+	if mk == nil {
+		return false
+	}
+	if key := models.MockCallKey(mk); strings.HasPrefix(key, "sqs|") {
+		if strings.HasPrefix(key, "sqs|sendmessage|") || strings.HasPrefix(key, "sqs|sendmessagebatch|") {
+			return false
+		}
+		return true
+	}
+	var headers map[string]string
+	if mk.Spec.HTTPReq != nil {
+		headers = mk.Spec.HTTPReq.Header
+	} else if mk.Spec.HTTP2Req != nil {
+		headers = mk.Spec.HTTP2Req.Headers
+	}
+	for k, v := range headers {
+		if strings.EqualFold(strings.TrimSpace(k), "x-amz-target") {
+			val := strings.TrimSpace(v)
+			if strings.HasPrefix(val, "AmazonSQS.") {
+				op := strings.TrimPrefix(val, "AmazonSQS.")
+				return op != "SendMessage" && op != "SendMessageBatch"
+			}
+		}
+	}
+	return false
+}
+
+// isAppStartRefusedWrite reports whether mk is a known write on one of the
+// protocols that refuses an extra repeat at app start (matching v3.13.23:
+// MySQL, MongoDB, PostgreSQL, gRPC, ZooKeeper, and non-send SQS writes).
+// Reads, unknown-class calls (including HTTP POST /login), SQS send receipts,
+// and writes on repeat protocols (HTTP/1.1 non-SQS, HTTP/2 non-SQS, Redis,
+// Memcached, Couchbase, Aerospike, Generic/SQL Server, Kafka) return false so
+// Pause 0 repeats its own last answer once all Pause 0 copies have been used.
+func isAppStartRefusedWrite(st *outsideState, mk *models.Mock) bool {
+	if mk == nil {
+		return true
+	}
+	if st.classifyOutside(mk) != models.OutsideCallWrite {
+		return false
+	}
+	switch mk.Kind {
+	case models.MySQL, models.Mongo, models.Postgres, models.PostgresV2, models.PostgresV3, models.GRPC_EXPORT, models.Kind("ZooKeeper"):
+		return true
+	case models.HTTP, models.HTTP2:
+		return isSQSAppStartRefusedWrite(mk)
+	default:
+		return false
+	}
+}
+
+func (m *MockManager) consumeOutsideOptAtStartSeq(mk *models.Mock, inTest bool, door outsideRestoreDoor, atAppStart, repeatAtStart, hasCallerSeq bool, callerSeq uint64) (exactVerdict, bool, bool, uint64) {
 	st := m.outsideNow()
 	if st == nil {
-		return exactRefused, false
+		return exactRefused, false, false, 0
 	}
 	staged := m.resolveOutsideStaged(st, mk)
 	if staged == nil || staged.Kind != mk.Kind || !staged.Spec.ReqTimestampMock.Equal(mk.Spec.ReqTimestampMock) ||
 		!staged.Spec.ResTimestampMock.Equal(mk.Spec.ResTimestampMock) {
-		return exactRefused, false
+		return exactRefused, false, false, 0
 	}
 	// Evaluate the exact same spent predicate used by reads (outsideSpent)
 	// under spendMu and commit spend sets ONLY once the verdict is served, so
@@ -2132,7 +2211,24 @@ func (m *MockManager) consumeOutsideOptAtStart(mk *models.Mock, inTest bool, doo
 	st.spendMu.Lock()
 	if outsideSpent(st, series, trails, mk.Name, inTest, inTest) {
 		st.spendMu.Unlock()
-		return exactRefused, false
+		return exactRefused, false, false, 0
+	}
+	firstKept := false
+	var nextKeepSeq uint64
+	if !inTest && repeatAtStart && !once && !deliv && !isBootSingleConsume(staged) && !isAppStartRefusedWrite(st, staged) {
+		if keptSeq, wasKept := st.keptAtSeq[mk.Name]; wasKept {
+			if hasCallerSeq && callerSeq < keptSeq {
+				st.spendMu.Unlock()
+				return exactRefused, false, false, 0
+			}
+		} else {
+			nextKeepSeq = m.exact.startKeepSeq.Load() + 1
+			if st.keptAtSeq == nil {
+				st.keptAtSeq = make(map[string]uint64, 8)
+			}
+			st.keptAtSeq[mk.Name] = nextKeepSeq
+			firstKept = true
+		}
 	}
 	if once {
 		st.markTrailUsed(mk.Name)
@@ -2146,7 +2242,11 @@ func (m *MockManager) consumeOutsideOptAtStart(mk *models.Mock, inTest bool, doo
 			st.countRepeat(series.of[mk.Name].id)
 		}
 	} else {
-		st.markSpent(mk.Name)
+		if repeatAtStart && !once && !deliv && !isBootSingleConsume(staged) && !isAppStartRefusedWrite(st, staged) {
+			st.markKeptBetween(mk.Name)
+		} else {
+			st.markSpent(mk.Name)
+		}
 		if !atAppStart {
 			st.markUsedAfterStart(mk.Name)
 		}
@@ -2179,7 +2279,7 @@ func (m *MockManager) consumeOutsideOptAtStart(mk *models.Mock, inTest bool, doo
 		}
 	}
 	st.spendMu.Unlock()
-	return exactServed, firstWindow
+	return exactServed, firstWindow, firstKept, nextKeepSeq
 }
 
 // isStartupBandMock reports whether mk belongs to the set's reusable startup
@@ -2286,6 +2386,10 @@ func (m *MockManager) restoreStartupOutsideLocked() {
 // per-test recordings in recorded order and repeats the last answer. It fails
 // closed when outside state is absent or does not match mk's kind/timestamps.
 func (m *MockManager) checkOutsideKeeping(mk *models.Mock, atAppStart bool) (verdict exactVerdict, commit func(advanceGapOrder bool) bool) {
+	return m.checkOutsideKeepingSeq(mk, atAppStart, false, 0)
+}
+
+func (m *MockManager) checkOutsideKeepingSeq(mk *models.Mock, atAppStart, hasCallerSeq bool, callerSeq uint64) (verdict exactVerdict, commit func(advanceGapOrder bool) bool) {
 	st := m.outsideNow()
 	if st == nil || mk == nil || mk.Name == "" {
 		return exactRefused, nil
@@ -2303,6 +2407,12 @@ func (m *MockManager) checkOutsideKeeping(mk *models.Mock, atAppStart bool) (ver
 	if outsideSpent(st, series, trails, mk.Name, true, false) {
 		st.spendMu.Unlock()
 		return exactRefused, nil
+	}
+	if hasCallerSeq {
+		if keptSeq, ok := st.keptAtSeq[mk.Name]; ok && callerSeq < keptSeq {
+			st.spendMu.Unlock()
+			return exactRefused, nil
+		}
 	}
 	st.spendMu.Unlock()
 	name := mk.Name
@@ -2505,7 +2615,7 @@ func (o *outsideAnswers) usedAfterStartForOrder(name string, epoch uint64) bool 
 }
 
 func (v *exactView) gapOrder(in []*models.Mock) []*models.Mock {
-	return v.orderUsedLastWithCursorHint(in, false, true)
+	return v.orderUsedLastWithCursorHint(in, v.atAppStart && v.startSchedule.Len() > 0, true)
 }
 
 func (v *exactView) outsidePoolOrder(in []*models.Mock) []*models.Mock {
@@ -2550,6 +2660,61 @@ func (v *exactView) orderUsedLast(in []*models.Mock, includeKept bool) []*models
 }
 
 func (v *exactView) orderUsedLastWithCursorHint(in []*models.Mock, includeKept bool, mayHaveCursor bool) []*models.Mock {
+	if len(in) < 2 || v.epoch == nil {
+		return in
+	}
+	if v.atAppStart && v.startSchedule.Len() > 0 {
+		// Fast O(1) check: when nothing has been used/claimed yet, recordings
+		// are already in ascending recorded order (Pause 0 before Test 1 /
+		// Pause 1+), so skip the split with zero scans and zero allocations.
+		e := v.epoch.Load()
+		hasUsed := false
+		if v.outside != nil {
+			if st := v.outside.cur.Load(); st != nil && st.epoch == e {
+				if st.betweenN.Load() > 0 || (includeKept && st.keptBetweenN.Load() > 0) {
+					hasUsed = true
+				}
+			}
+		}
+		if !hasUsed && v.installed.Epoch == e && (len(v.undatedClaimed) > 0 || len(v.poolOwnedClaimed) > 0) {
+			hasUsed = true
+		}
+		if !hasUsed {
+			return in
+		}
+		hasPause0, hasLater := false, false
+		for _, mk := range in {
+			if v.isPostStartAtAppStart(mk) {
+				hasLater = true
+			} else {
+				hasPause0 = true
+			}
+			if hasPause0 && hasLater {
+				break
+			}
+		}
+		if hasPause0 && hasLater {
+			pause0 := make([]*models.Mock, 0, len(in))
+			var later []*models.Mock
+			for _, mk := range in {
+				if v.isPostStartAtAppStart(mk) {
+					later = append(later, mk)
+				} else {
+					pause0 = append(pause0, mk)
+				}
+			}
+			p0 := v.orderUsedLastBand(pause0, includeKept, mayHaveCursor)
+			l1 := v.orderUsedLastBand(later, includeKept, mayHaveCursor)
+			out := make([]*models.Mock, 0, len(p0)+len(l1))
+			out = append(out, p0...)
+			out = append(out, l1...)
+			return out
+		}
+	}
+	return v.orderUsedLastBand(in, includeKept, mayHaveCursor)
+}
+
+func (v *exactView) orderUsedLastBand(in []*models.Mock, includeKept bool, mayHaveCursor bool) []*models.Mock {
 	if len(in) < 2 || v.epoch == nil {
 		return in
 	}
@@ -5366,11 +5531,18 @@ func (m *MockManager) isPoolRecording(v *exactView, name string) bool {
 // mock is named once in a recording, and the table is the running
 // recording's.
 func (m *MockManager) InPool(mk *models.Mock) (pool, known bool) {
+	return m.inPoolIn(m.activeReadView(), mk)
+}
+
+func (m *MockManager) inPoolIn(v *exactView, mk *models.Mock) (pool, known bool) {
 	set := m.exact.poolNames.Load()
 	if set == nil || mk == nil {
 		return false, false
 	}
 	_, pool = (*set)[mk.Name]
+	if pool && v != nil && !v.isReusableWorkerMock(mk) && v.isLaterPauseAtAppStart(mk) {
+		return false, true
+	}
 	return pool, true
 }
 
@@ -5860,6 +6032,13 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 	if bg, _ := m.servedBackground(v); bg != nil {
 		v.bg = bg
 	}
+	// Sample the set's app-start window schedule before lockRound so swapMu
+	// always precedes round.mu (exact_round.go lock order). Mock replay
+	// (non-default poolKey) and strictMockWindow opt-out leave startSchedule nil.
+	var startSched *models.WindowSchedule
+	if !m.exact.fired.Load() && ((v.test == "" && isDefaultPoolKey(v.poolKey)) || v.preSendPool != nil) && !m.StrictMockWindowOptedOut() {
+		startSched = m.startPlaceSchedule(v.preSendPool != nil)
+	}
 	// The generation moves, and the learn tracker's open test is bound to a
 	// test's view, before the view is visible: holding the round lock, which
 	// every snapshot reads under.
@@ -5868,6 +6047,9 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 	r.boundary("a view was installed")
 	wasFired := m.exact.fired.Load()
 	v.atAppStart = v.test == "" && !wasFired
+	if v.atAppStart && isDefaultPoolKey(v.poolKey) {
+		v.startSchedule = startSched
+	}
 	v.round = r.gen
 	v.viewID = nextExactViewID.Add(1)
 	v.pass = r.pass
@@ -5900,6 +6082,9 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 		psp.round, psp.installed = v.round, v.installed
 		psp.scope, psp.scoped = v.scope, v.scoped
 		psp.atAppStart = !wasFired
+		if psp.atAppStart && isDefaultPoolKey(psp.poolKey) {
+			psp.startSchedule = startSched
+		}
 		if len(psp.owned) > 0 {
 			psp.taken = m.exact.claims.snapshotTaken(v.installed.Epoch, "", psp.owned, nil)
 		}
@@ -8022,6 +8207,12 @@ func (m *MockManager) outsideTestPoolUnscoped(kind models.Kind, suiteScoped bool
 	return m.unscopedOutsidePool(kind), true
 }
 
+func (m *MockManager) noteBareStartRead(v *exactView) {
+	if v != nil && v.atAppStart && v.startSchedule.Len() > 0 {
+		m.exact.lastBareReadSeq.Store(m.exact.startKeepSeq.Load())
+	}
+}
+
 // outsideTestPoolIn computes OutsideTestPool against v (the view in force, or
 // the call's held view in heldScope).
 func (m *MockManager) outsideTestPoolIn(v *exactView, kind models.Kind) (pool, ahead []*models.Mock, ok bool) {
@@ -8032,6 +8223,7 @@ func (m *MockManager) outsideTestPoolIn(v *exactView, kind models.Kind) (pool, a
 	if v.test != "" {
 		return nil, nil, false
 	}
+	m.noteBareStartRead(v)
 	ahead = v.unanswered(kind)
 	if v.atAppStart {
 		// App startup before the first test: match the released initial
@@ -8067,8 +8259,21 @@ func (m *MockManager) outsideTestPoolIn(v *exactView, kind models.Kind) (pool, a
 		}
 		var seenPtr map[*models.Mock]struct{}
 		pool = make([]*models.Mock, 0, est)
+		var startCutoff time.Time
+		var hasSessionCalls, hasStagedAtStaging, hasCarryOver, hasReusable bool
+		if v.startSchedule.Len() > 0 {
+			startCutoff = v.startSchedule.Window(0).Start
+			hasSessionCalls = models.SessionCallsDeclared()
+			hasStagedAtStaging = models.StagedAtStagingRegistered()
+			hasCarryOver = models.CarryOverRegistered()
+			hasReusable = len(v.reusableWorker) > 0 || len(v.reusableWorkerRules) > 0
+		}
 		appendBoot := func(mk *models.Mock, checkServes bool) {
 			if mk == nil || (kind != "" && mk.Kind != kind) {
+				return
+			}
+			if !startCutoff.IsZero() && (!hasReusable || !v.isReusableWorkerMock(mk)) &&
+				isLaterPauseAtCutoffFast(mk, startCutoff, hasSessionCalls, hasStagedAtStaging, hasCarryOver) {
 				return
 			}
 			if checkServes && stTree != nil && !stTree.serves(mk) {
@@ -8278,10 +8483,112 @@ func (m *MockManager) orderUnscopedUsedLast(in []*models.Mock) []*models.Mock {
 	return rest
 }
 
+// isDefaultPoolKey reports whether key is the default (non-mock-replay) pool
+// key (either empty or models.PoolKeyNone).
+func isDefaultPoolKey(key string) bool {
+	return key == "" || key == models.PoolKeyNone
+}
+
+// isLaterPauseAtCutoffFast is isLaterPauseAtCutoff with pre-hoisted global
+// registry flags so hot loops avoid acquiring global RWMutex locks per mock.
+func isLaterPauseAtCutoffFast(mk *models.Mock, firstWindowStart time.Time, hasSessionCalls, hasStagedAtStaging, hasCarryOver bool) bool {
+	if mk == nil || firstWindowStart.IsZero() {
+		return false
+	}
+	if mk.TestModeInfo.Lifetime != models.LifetimePerTest || mk.IsProtocolPhase() {
+		return false
+	}
+	if f := mk.Spec.Fault; f != nil && f.OpenAtStop {
+		return false
+	}
+	// Fast path before consulting hook registries or session-call rules:
+	// untimed mocks and mocks whose req+res timestamps both precede
+	// firstWindowStart can never be placed at or after firstWindowStart.
+	reqT := mk.Spec.ReqTimestampMock
+	resT := mk.Spec.ResTimestampMock
+	if reqT.IsZero() && resT.IsZero() {
+		return false
+	}
+	if !reqT.IsZero() && reqT.Before(firstWindowStart) && (resT.IsZero() || resT.Before(firstWindowStart)) {
+		return false
+	}
+	if hasSessionCalls && mk.ServedAsSessionCall() {
+		return false
+	}
+	if hasStagedAtStaging && models.IsStagedAtStaging(mk) {
+		return false
+	}
+	if hasCarryOver && models.IsCarryOver(mk) {
+		return false
+	}
+	if !reqT.IsZero() && !reqT.Before(firstWindowStart) && !resT.IsZero() && !resT.Before(firstWindowStart) {
+		return true
+	}
+	at := models.PlaceOf(mk)
+	if at.IsZero() {
+		return false
+	}
+	return !at.Before(firstWindowStart)
+}
+
+// isLaterPauseAtCutoff reports whether mk is a timed per-test data recording
+// placed at or after firstWindowStart that v3.13.23 does not load at app start.
+// Exempts protocol-phase, non-per-test lifetimes (connection/session), declared
+// sessionCalls, staged-at-staging recordings (such as OpenAtStop boot watches),
+// carry-over recordings (such as Pulsar sends near startup), and untimed mocks.
+func isLaterPauseAtCutoff(mk *models.Mock, firstWindowStart time.Time) bool {
+	if mk == nil || firstWindowStart.IsZero() {
+		return false
+	}
+	return isLaterPauseAtCutoffFast(mk, firstWindowStart,
+		models.SessionCallsDeclared(),
+		models.StagedAtStagingRegistered(),
+		models.CarryOverRegistered())
+}
+
+// isLaterPauseAtAppStart reports whether mk is a timed per-test data recording
+// placed at or after the first recorded test window's start while v is the
+// app-start view (before any test has opened). Under v3.13.23 initial staging,
+// per-test mocks at or after the first test window are never staged at app
+// start, while protocol-phase, connection-lifetime, session-lifetime (such as
+// Generic/SQL Server and Pulsar), declared sessionCalls, OpenAtStop watches,
+// carry-over mocks, untimed legacy mocks, Pause 0 recordings, lax-window sets,
+// mock-replay sessions, and sets without a recorded window schedule remain
+// visible so startonlylater never refuses more than v3.13.23.
+func (v *exactView) isLaterPauseAtAppStart(mk *models.Mock) bool {
+	if v == nil || !v.atAppStart || mk == nil || v.startSchedule.Len() == 0 {
+		return false
+	}
+	return isLaterPauseAtCutoff(mk, v.startSchedule.Window(0).Start)
+}
+
+// isPostStartAtAppStart reports whether mk is a timed non-protocol-phase
+// recording placed at or after the first recorded test window's start while v
+// is the app-start view (regardless of lifetime). Used to keep Pause 0
+// recordings (unused and used) strictly ahead of later-pause and test-window
+// session recordings at app start so startagain repeats Pause 0 while
+// startonlylater still finds later session recordings as in v3.13.23.
+func (v *exactView) isPostStartAtAppStart(mk *models.Mock) bool {
+	if v == nil || !v.atAppStart || mk == nil || v.startSchedule.Len() == 0 {
+		return false
+	}
+	if mk.IsProtocolPhase() || mk.TestModeInfo.Lifetime == models.LifetimeConnection || mk.ServedAsSessionCall() {
+		return false
+	}
+	at := models.PlaceOf(mk)
+	if at.IsZero() {
+		return false
+	}
+	return !at.Before(v.startSchedule.Window(0).Start)
+}
+
 // isBootOffered reports whether OutsideTestPool explicitly offered mk on
 // this app-start view.
 func (v *exactView) isBootOffered(mk *models.Mock) bool {
 	if v == nil || mk == nil || mk.Name == "" || !v.atAppStart {
+		return false
+	}
+	if !v.isReusableWorkerMock(mk) && v.isLaterPauseAtAppStart(mk) {
 		return false
 	}
 	v.bootOfferedMu.RLock()
@@ -8343,6 +8650,9 @@ func (m *MockManager) bootStagedVisible(v *exactView, mk *models.Mock) bool {
 	if v == nil || !v.atAppStart || mk == nil {
 		return false
 	}
+	if !v.isReusableWorkerMock(mk) && v.isLaterPauseAtAppStart(mk) {
+		return false
+	}
 	if !v.isBootOffered(mk) {
 		return false
 	}
@@ -8373,6 +8683,9 @@ func (m *MockManager) bootStagedVisible(v *exactView, mk *models.Mock) bool {
 // st.admitted.
 func (m *MockManager) resolveAppStartDiskMock(v *exactView, st *outsideState, mk *models.Mock) *models.Mock {
 	if v == nil || !v.atAppStart || mk == nil || mk.Name == "" || mk.Kind == "" {
+		return nil
+	}
+	if !v.isReusableWorkerMock(mk) && v.isLaterPauseAtAppStart(mk) {
 		return nil
 	}
 	if mk.TestModeInfo.Lifetime == models.LifetimePerTest || m.activeUnfilteredWindow() != nil {
@@ -8759,6 +9072,13 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 		}
 		return exactServed, nil, nil
 	}
+	readV := v
+	if g != nil && g.readIn != nil {
+		readV = g.readIn
+	}
+	if readV.atAppStart && !readV.holds(mk.Name) && !readV.isReusableWorkerMock(mk) && readV.isLaterPauseAtAppStart(mk) {
+		return exactRefused, nil, nil
+	}
 	// The open test's mocks, or a pool view's ahead (the next test's mocks
 	// in flight when it began): each answers once.
 	if len(v.owned) > 0 {
@@ -9062,7 +9382,16 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 				v.mu.Unlock()
 				return exactRefused, wait, nil
 			}
-			verdict, commit := m.checkOutsideKeeping(mk, g.readAtAppStart(v))
+			hasCallerSeq := false
+			var callerSeq uint64
+			if g != nil && g.hasStartKeepSeq {
+				hasCallerSeq = true
+				callerSeq = g.startKeepSeq
+			} else if readV.atAppStart && isDefaultPoolKey(readV.poolKey) && readV.startSchedule.Len() > 0 {
+				hasCallerSeq = true
+				callerSeq = m.exact.lastBareReadSeq.Load()
+			}
+			verdict, commit := m.checkOutsideKeepingSeq(mk, g.readAtAppStart(v), hasCallerSeq, callerSeq)
 			v.mu.Unlock()
 			if verdict != exactServed {
 				return verdict, nil, nil
@@ -9179,10 +9508,28 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 		if !windowed && !v.spendsAsPool(mk) {
 			outsideDoor = door
 		}
-		verdict, firstWindow := m.consumeOutsideOptAtStart(mk, false, outsideDoor, g.readAtAppStart(v))
+		repeatAtStart := readV.atAppStart && isDefaultPoolKey(readV.poolKey) && readV.startSchedule.Len() > 0
+		hasCallerSeq := false
+		var callerSeq uint64
+		if g != nil && g.hasStartKeepSeq {
+			hasCallerSeq = true
+			callerSeq = g.startKeepSeq
+		} else if repeatAtStart {
+			hasCallerSeq = true
+			callerSeq = m.exact.lastBareReadSeq.Load()
+		}
+		verdict, firstWindow, firstKept, nextKeepSeq := m.consumeOutsideOptAtStartSeq(mk, false, outsideDoor, readV.atAppStart, repeatAtStart, hasCallerSeq, callerSeq)
 		v.mu.Unlock()
 		if verdict != exactServed {
 			return verdict, nil, nil
+		}
+		if firstKept {
+			// Advance gap order and outside-pool revisions BEFORE publishing
+			// startKeepSeq so no concurrent reader can observe the new sequence
+			// with a stale cached pool order.
+			m.bumpGapOrder(mk.Kind)
+			m.bumpOutsidePoolRevisionKind(mk.Kind)
+			m.exact.startKeepSeq.Store(nextKeepSeq)
 		}
 		m.takeLocked(integrations.Take{Mock: m.stagedRecording(mk), How: integrations.TakeSpent, Gen: v.round, Test: v.test})
 		return verdict, nil, func() {

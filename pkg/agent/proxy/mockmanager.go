@@ -1987,6 +1987,7 @@ func (m *MockManager) GetFilteredMocks() ([]*models.Mock, error) {
 // getFilteredMocksIn is GetFilteredMocks read in v: the view in force, or the view a call held to
 // its mark was read in (heldScope.readView); nil with exact serving off.
 func (m *MockManager) getFilteredMocksIn(v *exactView) ([]*models.Mock, error) {
+	m.noteBareStartRead(v)
 	m.treesMu.RLock()
 	tree := m.filtered
 	m.treesMu.RUnlock()
@@ -4018,6 +4019,7 @@ func (m *MockManager) GetUnFilteredMocks() ([]*models.Mock, error) {
 // getUnFilteredMocksIn is GetUnFilteredMocks read in v: the view in force, or the view a call held to
 // its mark was read in (heldScope.readView); nil with exact serving off.
 func (m *MockManager) getUnFilteredMocksIn(v *exactView) ([]*models.Mock, error) {
+	m.noteBareStartRead(v)
 	m.treesMu.RLock()
 	tree := m.unfiltered
 	m.treesMu.RUnlock()
@@ -4112,6 +4114,7 @@ func (m *MockManager) GetSessionMocks() ([]*models.Mock, error) {
 // getSessionMocksIn is GetSessionMocks read in v: the view in force, or the view a call held to
 // its mark was read in (heldScope.readView); nil with exact serving off.
 func (m *MockManager) getSessionMocksIn(v *exactView) ([]*models.Mock, error) {
+	m.noteBareStartRead(v)
 	startup, err := m.getStartupMocksIn(v)
 	if err != nil {
 		return nil, err
@@ -4956,6 +4959,7 @@ func (m *MockManager) GetStartupMocks() ([]*models.Mock, error) {
 // getStartupMocksIn is GetStartupMocks read in v: the view in force, or the view a call held to
 // its mark was read in (heldScope.readView); nil with exact serving off.
 func (m *MockManager) getStartupMocksIn(v *exactView) ([]*models.Mock, error) {
+	m.noteBareStartRead(v)
 	m.treesMu.RLock()
 	tree := m.startup
 	m.treesMu.RUnlock()
@@ -4995,6 +4999,7 @@ func (m *MockManager) GetStartupMocksByKind(kind models.Kind) ([]*models.Mock, e
 // getStartupMocksByKindIn is GetStartupMocksByKind read in v: the view in force, or the view a call held to
 // its mark was read in (heldScope.readView); nil with exact serving off.
 func (m *MockManager) getStartupMocksByKindIn(v *exactView, kind models.Kind) ([]*models.Mock, error) {
+	m.noteBareStartRead(v)
 	m.treesMu.RLock()
 	tree := m.startup
 	m.treesMu.RUnlock()
@@ -5065,6 +5070,7 @@ func (m *MockManager) GetSessionScopedMocks() ([]*models.Mock, error) {
 // getSessionScopedMocksIn is GetSessionScopedMocks read in v: the view in force, or the view a call held to
 // its mark was read in (heldScope.readView); nil with exact serving off.
 func (m *MockManager) getSessionScopedMocksIn(v *exactView) ([]*models.Mock, error) {
+	m.noteBareStartRead(v)
 	return m.getUnFilteredMocksIn(v)
 }
 
@@ -5512,6 +5518,9 @@ func (m *MockManager) filterWindowChunkIn(v *exactView, chunk []*models.Mock) []
 			if mk == nil {
 				continue
 			}
+			if !v.isReusableWorkerMock(mk) && v.isLaterPauseAtAppStart(mk) {
+				continue
+			}
 			if mk.Name != "" {
 				if v.holds(mk.Name) {
 					continue
@@ -5573,9 +5582,35 @@ func mergeCanonicalMocks(a, b []*models.Mock) []*models.Mock {
 	return out
 }
 
+func filterChunkAtAppStart(v *exactView, chunk []*models.Mock) []*models.Mock {
+	if v == nil || !v.atAppStart || v.startSchedule.Len() == 0 || len(chunk) == 0 {
+		return chunk
+	}
+	var out []*models.Mock
+	for i, mk := range chunk {
+		if mk != nil && !v.isReusableWorkerMock(mk) && v.isLaterPauseAtAppStart(mk) {
+			if out == nil {
+				out = append(make([]*models.Mock, 0, len(chunk)-1), chunk[:i]...)
+			}
+			continue
+		}
+		if out != nil {
+			out = append(out, mk)
+		}
+	}
+	if out != nil {
+		return out
+	}
+	return chunk
+}
+
 func (m *MockManager) streamWindowOffHeapCohortIn(v *exactView, kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
 	stopped := false
 	wrap := func(chunk []*models.Mock) bool {
+		chunk = filterChunkAtAppStart(v, chunk)
+		if len(chunk) == 0 {
+			return true
+		}
 		if !visit(chunk) {
 			stopped = true
 			return false
@@ -5616,6 +5651,10 @@ func (m *MockManager) streamWindowOffHeapCohortPartitionedIn(
 ) error {
 	stopped := false
 	wrapPrimary := func(chunk []*models.Mock) bool {
+		chunk = filterChunkAtAppStart(v, chunk)
+		if len(chunk) == 0 {
+			return true
+		}
 		if !visitPrimary(chunk) {
 			stopped = true
 			return false
@@ -5648,6 +5687,10 @@ func (m *MockManager) streamWindowOffHeapCohortPartitionedIn(
 		return nil
 	}
 	wrapDeferred := func(chunk []*models.Mock) bool {
+		chunk = filterChunkAtAppStart(v, chunk)
+		if len(chunk) == 0 {
+			return true
+		}
 		if !visitDeferred(chunk) {
 			stopped = true
 			return false
@@ -5662,7 +5705,7 @@ func (m *MockManager) streamWindowOffHeapCohortPartitionedIn(
 		}
 	}
 	if pw != nil && len(pwDef) > 0 {
-		if _, err := pw.streamOffHeapCohortIdxs(m, pwSetGen, pwPubGen, kind, pwDef, chunkSize, wrapDeferred); err != nil {
+		if _, err := pw.streamOffHeapCohortIdxs(m, v, pwSetGen, pwPubGen, kind, pwDef, chunkSize, wrapDeferred); err != nil {
 			return err
 		}
 	}
@@ -8344,12 +8387,54 @@ func (m *MockManager) installBackgroundLocked(byKind map[models.Kind][]models.Ba
 	m.background.Store(in)
 }
 
+func filterBackgroundAtAppStart(v *exactView, recs []models.BackgroundRecording) []models.BackgroundRecording {
+	if v == nil || !v.atAppStart || v.startSchedule.Len() == 0 || len(recs) == 0 {
+		return recs
+	}
+	var filtered []models.BackgroundRecording
+	for i, rec := range recs {
+		if rec.Mock != nil && !v.isReusableWorkerMock(rec.Mock) && v.isLaterPauseAtAppStart(rec.Mock) {
+			if filtered == nil {
+				filtered = append(make([]models.BackgroundRecording, 0, len(recs)-1), recs[:i]...)
+			}
+			continue
+		}
+		if filtered != nil {
+			filtered = append(filtered, rec)
+		}
+	}
+	if filtered != nil {
+		return filtered
+	}
+	return recs
+}
+
+func (m *MockManager) backgroundRecordingsInView(v *exactView, kind models.Kind) []models.BackgroundRecording {
+	return filterBackgroundAtAppStart(v, m.background.Load().of(kind))
+}
+
 // BackgroundRecordings returns the current set's background recordings of
 // kind (integrations.BackgroundRecordingReader), in recorded order, whatever
 // the open view shows; nil when the set has none. The slice and its mocks
 // are shared: a caller reads them and changes nothing.
 func (m *MockManager) BackgroundRecordings(kind models.Kind) []models.BackgroundRecording {
-	return m.background.Load().of(kind)
+	return m.backgroundRecordingsInView(m.activeReadView(), kind)
+}
+
+func (m *MockManager) backgroundRecordingsIn(v *exactView, call integrations.CallRound, kind models.Kind) []models.BackgroundRecording {
+	in := m.background.Load()
+	if !call.Read() {
+		return filterBackgroundAtAppStart(v, in.of(kind))
+	}
+	in = in.at(call.Epoch())
+	if call.InTest() && provenswitch.ExactMatching() && in != nil && len(in.startup) > 0 {
+		return in.ofLeavingOut(kind, in.startup)
+	}
+	recs := in.of(kind)
+	if !call.InTest() {
+		return filterBackgroundAtAppStart(v, recs)
+	}
+	return recs
 }
 
 // BackgroundRecordingsIn returns the background recordings of kind of the
@@ -8365,23 +8450,10 @@ func (m *MockManager) BackgroundRecordings(kind models.Kind) []models.Background
 // (models.BackgroundRecording.Startup): such a call is the test's own, and
 // its miss counts against the test (testOwnsStartupAt).
 func (m *MockManager) BackgroundRecordingsIn(call integrations.CallRound, kind models.Kind) []models.BackgroundRecording {
-	in := m.background.Load()
-	if !call.Read() {
-		return in.of(kind)
-	}
-	in = in.at(call.Epoch())
-	if call.InTest() && provenswitch.ExactMatching() && in != nil && len(in.startup) > 0 {
-		return in.ofLeavingOut(kind, in.startup)
-	}
-	return in.of(kind)
+	return m.backgroundRecordingsIn(m.activeReadView(), call, kind)
 }
 
-// StreamBackgroundRecordingsForKeysIn implements
-// integrations.RoundKeyedBackgroundReader: when ExactPoolWindow is active for
-// the call's set epoch and kind is key-paged, it streams matching off-heap
-// background recordings in bounded chunks (filtered to explicit worker/startup
-// names and respecting plain startup: ownership under the proven switch).
-func (m *MockManager) StreamBackgroundRecordingsForKeysIn(ctx context.Context, call integrations.CallRound, kind models.Kind, keys []string, chunkSize int, visit func([]models.BackgroundRecording) bool) {
+func (m *MockManager) streamBackgroundRecordingsForKeysIn(v *exactView, ctx context.Context, call integrations.CallRound, kind models.Kind, keys []string, chunkSize int, visit func([]models.BackgroundRecording) bool) {
 	if !ExactPoolKeyPagedKind(kind) || visit == nil || (ctx != nil && ctx.Err() != nil) {
 		return
 	}
@@ -8394,6 +8466,16 @@ func (m *MockManager) StreamBackgroundRecordingsForKeysIn(ctx context.Context, c
 		return
 	}
 	hideStartup := call.Read() && call.InTest() && provenswitch.ExactMatching() && in != nil && len(in.startup) > 0
+	outVisit := visit
+	if (!call.Read() || !call.InTest()) && v != nil && v.atAppStart && v.startSchedule.Len() > 0 {
+		outVisit = func(chunk []models.BackgroundRecording) bool {
+			filtered := filterBackgroundAtAppStart(v, chunk)
+			if len(filtered) == 0 {
+				return true
+			}
+			return visit(filtered)
+		}
+	}
 	pw.StreamBackgroundRecordingsByKeys(ctx, kind, keys, chunkSize, func(name string) bool {
 		if !m.IsExplicitWorkerOrStartup(name) {
 			return false
@@ -8402,7 +8484,16 @@ func (m *MockManager) StreamBackgroundRecordingsForKeysIn(ctx context.Context, c
 			return false
 		}
 		return true
-	}, visit)
+	}, outVisit)
+}
+
+// StreamBackgroundRecordingsForKeysIn implements
+// integrations.RoundKeyedBackgroundReader: when ExactPoolWindow is active for
+// the call's set epoch and kind is key-paged, it streams matching off-heap
+// background recordings in bounded chunks (filtered to explicit worker/startup
+// names and respecting plain startup: ownership under the proven switch).
+func (m *MockManager) StreamBackgroundRecordingsForKeysIn(ctx context.Context, call integrations.CallRound, kind models.Kind, keys []string, chunkSize int, visit func([]models.BackgroundRecording) bool) {
+	m.streamBackgroundRecordingsForKeysIn(m.activeReadView(), ctx, call, kind, keys, chunkSize, visit)
 }
 
 var _ integrations.RoundKeyedBackgroundReader = (*MockManager)(nil)

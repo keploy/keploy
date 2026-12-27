@@ -453,7 +453,7 @@ func getOrBuildWordSkelRouteSnap(ctx context.Context, mockDb integrations.MockMe
 	}
 
 	var rangeCount int
-	whole, rangeErr := integrations.RangeRecordedSet(mockDb, models.HTTP, func(_ string, load func() (*models.Mock, error)) bool {
+	visitWordOrder := func(_ string, load func() (*models.Mock, error)) bool {
 		if rangeCount&63 == 0 && ctx != nil && ctx.Err() != nil {
 			return false
 		}
@@ -464,7 +464,14 @@ func getOrBuildWordSkelRouteSnap(ctx context.Context, mockDb integrations.MockMe
 		}
 		addMock(m)
 		return true
-	})
+	}
+	var whole bool
+	var rangeErr error
+	if c, ok := mockDb.(integrations.BeforeFirstTestChecker); ok && c.BeforeFirstTest() {
+		whole, rangeErr = integrations.RangeAllRecordedSetRequestsOnly(mockDb, visitWordOrder)
+	} else {
+		whole, rangeErr = integrations.RangeRecordedSetRequestsOnly(mockDb, models.HTTP, visitWordOrder)
+	}
 	if ctx != nil && ctx.Err() != nil {
 		return nil
 	}

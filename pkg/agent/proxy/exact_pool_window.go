@@ -727,6 +727,9 @@ func (w *ExactPoolWindow) streamOffHeapCohortPrimaryIn(
 				if im.Mock == nil || im.Mock.Kind != kind {
 					continue
 				}
+				if !v.isReusableWorkerMock(im.Mock) && v.isLaterPauseAtAppStart(im.Mock) {
+					continue
+				}
 				stampPoolWindowMock(im.Mock, im.GlobalIdx, setGen)
 				chunk = append(chunk, im.Mock)
 			}
@@ -748,6 +751,9 @@ func (w *ExactPoolWindow) streamOffHeapCohortPrimaryIn(
 			if im.Mock == nil || im.Mock.Kind != kind {
 				continue
 			}
+			if !v.isReusableWorkerMock(im.Mock) && v.isLaterPauseAtAppStart(im.Mock) {
+				continue
+			}
 			stampPoolWindowMock(im.Mock, im.GlobalIdx, setGen)
 			chunk = append(chunk, im.Mock)
 		}
@@ -763,6 +769,7 @@ func (w *ExactPoolWindow) streamOffHeapCohortPrimaryIn(
 // cleanly if the window becomes inactive or setGen/pubGen moved since phase 1.
 func (w *ExactPoolWindow) streamOffHeapCohortIdxs(
 	m *MockManager,
+	v *exactView,
 	setGen, pubGen uint64,
 	kind models.Kind,
 	idxs []uint32,
@@ -793,6 +800,9 @@ func (w *ExactPoolWindow) streamOffHeapCohortIdxs(
 		chunk := make([]*models.Mock, 0, len(decoded))
 		for _, im := range decoded {
 			if im.Mock == nil || im.Mock.Kind != kind {
+				continue
+			}
+			if v != nil && !v.isReusableWorkerMock(im.Mock) && v.isLaterPauseAtAppStart(im.Mock) {
 				continue
 			}
 			stampPoolWindowMock(im.Mock, im.GlobalIdx, setGen)
