@@ -9447,6 +9447,9 @@ func tryMySQLAppStartRecordedSetMiss(
 		if m == nil || m.Kind != models.MySQL || len(m.Spec.MySQLRequests) == 0 || len(m.Spec.MySQLResponses) == 0 {
 			return -1, false
 		}
+		if integrations.IsAppStartHidden(mockDb, m) {
+			return -1, false
+		}
 		if m.TestModeInfo.Lifetime == models.LifetimePerTest && !m.TestModeInfo.LifetimeDerived {
 			return -1, false
 		}

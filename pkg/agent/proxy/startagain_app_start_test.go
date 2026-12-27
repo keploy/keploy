@@ -693,12 +693,15 @@ func TestAppStartS12WritePolicyOpenAtStopLaxAndBoundary(t *testing.T) {
 		p0SQSDel := startAgainHTTPMock("p0-sqs-del", http.MethodPost, "/123/orders", `{"QueueUrl":"https://sqs.us-east-1.amazonaws.com/123/orders","ReceiptHandle":"r1"}`, `{}`, 145*time.Millisecond, map[string]string{
 			"X-Amz-Target": "AmazonSQS.DeleteMessage",
 		})
+		p0SQSPurge := startAgainHTTPMock("p0-sqs-purge", http.MethodPost, "/123/orders", `{"QueueUrl":"https://sqs.us-east-1.amazonaws.com/123/orders"}`, `{}`, 148*time.Millisecond, map[string]string{
+			"X-Amz-Target": "AmazonSQS.PurgeQueue",
+		})
 		p0GRPCWrite := startAgainMock("p0-grpc-write", models.GRPC_EXPORT, 150*time.Millisecond, models.LifetimePerTest, nil)
 		p0GRPCWrite.Spec.GRPCReq = &models.GrpcReq{
 			Headers: models.GrpcHeaders{PseudoHeaders: map[string]string{":path": "/svc.Orders/CreateOrder"}},
 		}
 
-		all := []*models.Mock{p0MySQLRead, p0HTTPLogin, p0HTTPPut, p0H2Put, p0SQSSend, p0SQSDel, p0GRPCWrite}
+		all := []*models.Mock{p0MySQLRead, p0HTTPLogin, p0HTTPPut, p0H2Put, p0SQSSend, p0SQSDel, p0SQSPurge, p0GRPCWrite}
 		names := mockNamesOf(all)
 
 		mm := NewMockManager(nil, nil, zap.NewNop())
@@ -723,8 +726,9 @@ func TestAppStartS12WritePolicyOpenAtStopLaxAndBoundary(t *testing.T) {
 		if !mm.DeleteFilteredMock(*p0MySQLRead) {
 			t.Fatal("S12-armed Pause 0 MySQL READ must repeat on call 2")
 		}
-		// HTTP/1.1 POST /login (Unknown), HTTP/1.1 PUT, HTTP/2 PUT, and SQS SendMessage receipt repeat on call 2.
-		for _, mk := range []*models.Mock{p0HTTPLogin, p0HTTPPut, p0H2Put, p0SQSSend} {
+		// HTTP/1.1 POST /login (Unknown), HTTP/1.1 PUT, HTTP/2 PUT, SQS SendMessage,
+		// and data-free SQS DeleteMessage ack repeat on call 2.
+		for _, mk := range []*models.Mock{p0HTTPLogin, p0HTTPPut, p0H2Put, p0SQSSend, p0SQSDel} {
 			if !mm.DeleteFilteredMock(*mk) {
 				t.Fatalf("Pause 0 %s call 1 failed", mk.Name)
 			}
@@ -735,8 +739,8 @@ func TestAppStartS12WritePolicyOpenAtStopLaxAndBoundary(t *testing.T) {
 				t.Fatalf("Pause 0 %s must repeat on call 2", mk.Name)
 			}
 		}
-		// Non-send SQS write (DeleteMessage) & gRPC write refuse on call 2.
-		for _, mk := range []*models.Mock{p0SQSDel, p0GRPCWrite} {
+		// Queue-mutating SQS write (PurgeQueue) & gRPC write refuse on call 2.
+		for _, mk := range []*models.Mock{p0SQSPurge, p0GRPCWrite} {
 			if !mm.DeleteFilteredMock(*mk) {
 				t.Fatalf("Pause 0 %s call 1 failed", mk.Name)
 			}
@@ -923,7 +927,8 @@ func TestAppStartS12WritePolicyOpenAtStopLaxAndBoundary(t *testing.T) {
 		call := integrations.MarkCallRound(mm)
 		held, _ := integrations.HoldToRound(mm, call)
 
-		// Serving RangeRecordedSet at app start hides t1, p1, and disk-p1.
+		// Serving RangeRecordedSet at app start hides t1, p1, and disk-p1,
+		// and reports whole=false so set-wide indexes never cache a partial set.
 		var servingGot []string
 		whole, err := integrations.RangeRecordedSet(held, models.HTTP, func(_ string, load func() (*models.Mock, error)) bool {
 			mk, lerr := load()
@@ -932,14 +937,15 @@ func TestAppStartS12WritePolicyOpenAtStopLaxAndBoundary(t *testing.T) {
 			}
 			return true
 		})
-		if !whole || err != nil {
-			t.Fatalf("RangeRecordedSet(held): whole=%v err=%v", whole, err)
+		if whole || err != nil {
+			t.Fatalf("RangeRecordedSet(held): whole=%v err=%v (want whole=false)", whole, err)
 		}
 		if len(servingGot) != 1 || servingGot[0] != "rrs-p0" {
 			t.Fatalf("RangeRecordedSet(held) at app start = %v; want [rrs-p0]", servingGot)
 		}
 
-		// Request-only RangeRecordedSetRequestsOnly also hides later-pause recordings at app start.
+		// Request-only RangeRecordedSetRequestsOnly also hides later-pause recordings
+		// at app start and reports whole=false.
 		var reqOnlyGot []string
 		wholeReq, errReq := integrations.RangeRecordedSetRequestsOnly(held, models.HTTP, func(_ string, load func() (*models.Mock, error)) bool {
 			mk, lerr := load()
@@ -948,26 +954,26 @@ func TestAppStartS12WritePolicyOpenAtStopLaxAndBoundary(t *testing.T) {
 			}
 			return true
 		})
-		if !wholeReq || errReq != nil {
-			t.Fatalf("RangeRecordedSetRequestsOnly(held): whole=%v err=%v", wholeReq, errReq)
+		if wholeReq || errReq != nil {
+			t.Fatalf("RangeRecordedSetRequestsOnly(held): whole=%v err=%v (want whole=false)", wholeReq, errReq)
 		}
 		if len(reqOnlyGot) != 1 || reqOnlyGot[0] != "rrs-p0" {
 			t.Fatalf("RangeRecordedSetRequestsOnly(held) at app start = %v; want [rrs-p0]", reqOnlyGot)
 		}
 
-		// Once Test 1 opens, RangeRecordedSet on mm sees all 4 again, while the
-		// pinned heldScope stays filtered to Pause 0.
+		// Once Test 1 opens, RangeRecordedSet on mm sees all 4 again with whole=true,
+		// while the pinned heldScope stays filtered to Pause 0 with whole=false.
 		mm.ServeExactTest("test-1", []*models.Mock{t1})
 		var openGot []string
-		_, _ = integrations.RangeRecordedSet(mm, models.HTTP, func(_ string, load func() (*models.Mock, error)) bool {
+		wholeOpen, errOpen := integrations.RangeRecordedSet(mm, models.HTTP, func(_ string, load func() (*models.Mock, error)) bool {
 			mk, lerr := load()
 			if lerr == nil && mk != nil {
 				openGot = append(openGot, mk.Name)
 			}
 			return true
 		})
-		if len(openGot) != 4 {
-			t.Fatalf("RangeRecordedSet(mm) after test-1 opened = %v; want all 4 mocks", openGot)
+		if !wholeOpen || errOpen != nil || len(openGot) != 4 {
+			t.Fatalf("RangeRecordedSet(mm) after test-1 opened: whole=%v err=%v got=%v; want whole=true and all 4 mocks", wholeOpen, errOpen, openGot)
 		}
 		var stillPinned []string
 		_, _ = integrations.RangeRecordedSet(held, models.HTTP, func(_ string, load func() (*models.Mock, error)) bool {

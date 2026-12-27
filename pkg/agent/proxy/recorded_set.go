@@ -50,6 +50,40 @@ func (m *MockManager) RangeRecordedSet(kind models.Kind, visit func(name string,
 	return m.rangeRecordedSetIn(m.activeReadView(), kind, visit, false)
 }
 
+// RangeRecordedSetForAppStart implements integrations.RecordedSetAppStartRanger:
+// hides later-pause timed per-test recordings at app start just like
+// RangeRecordedSet, while returning scannedToEnd=true whenever the underlying
+// source completed cleanly without error so app-start serving and miss-memo
+// callers neither rescan nor fall back to unfiltered RangeAllRecordedSet.
+func (m *MockManager) RangeRecordedSetForAppStart(self integrations.MockMemDb, kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	if self != nil && self != integrations.MockMemDb(m) {
+		return integrations.RangeRecordedSet(self, kind, visit)
+	}
+	var skipped atomic.Bool
+	return m.rangeRecordedSetTracked(m.activeReadView(), kind, visit, false, &skipped)
+}
+
+// IsAppStartHidden implements integrations.AppStartHiddenChecker.
+func (m *MockManager) IsAppStartHidden(mk *models.Mock) bool {
+	if m == nil || mk == nil {
+		return false
+	}
+	return m.isAppStartHiddenIn(m.activeReadView(), mk)
+}
+
+func (m *MockManager) isAppStartHiddenIn(v *exactView, mk *models.Mock) bool {
+	if m == nil || v == nil || mk == nil || !v.atAppStart || v.startSchedule.Len() == 0 {
+		return false
+	}
+	check := mk
+	if check.Spec.ReqTimestampMock.IsZero() && check.Spec.ResTimestampMock.IsZero() && check.Name != "" {
+		if resolved := m.resolveMockForAppStartCheck(v, check); resolved != nil {
+			check = resolved
+		}
+	}
+	return !v.isReusableWorkerMock(check) && v.isLaterPauseAtAppStart(check)
+}
+
 // RangeRecordedSetRequestsOnly implements integrations.RecordedSetRequestsOnlyRanger.
 func (m *MockManager) RangeRecordedSetRequestsOnly(self integrations.MockMemDb, kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
 	if self != nil && self != integrations.MockMemDb(m) {
@@ -60,20 +94,21 @@ func (m *MockManager) RangeRecordedSetRequestsOnly(self integrations.MockMemDb, 
 
 // RangeRecordedSetPinned implements integrations.RecordedSetPinnedRanger:
 // visits every resident mock of kind followed by every on-disk mock of kind
-// marked pinned by WindowKeyExtractor, skipping off-heap key-paged records.
+// marked pinned by WindowKeyExtractor (protocol metadata such as MySQL
+// handshakes, InitDB, ChangeUser, and StmtPrepare), skipping off-heap
+// key-paged data mocks without decoding them. Because this is a set-wide
+// metadata index ranger (never a serving door), it does not hide later-pause
+// pinned metadata at app start.
 func (m *MockManager) RangeRecordedSetPinned(self integrations.MockMemDb, kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
 	if self != nil && self != integrations.MockMemDb(m) {
 		return false, nil
 	}
-	return m.rangeRecordedSetPinnedIn(m.activeReadView(), kind, visit)
+	return m.rangeRecordedSetPinnedIn(kind, visit)
 }
 
-func (m *MockManager) rangeRecordedSetPinnedIn(v *exactView, kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+func (m *MockManager) rangeRecordedSetPinnedIn(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
 	if m.closed.Load() || !diskListsKind(kind) {
 		return false, nil
-	}
-	skipAtAppStart := func(mk *models.Mock) bool {
-		return v != nil && mk != nil && !v.isReusableWorkerMock(mk) && v.isLaterPauseAtAppStart(mk)
 	}
 	m.swapMu.RLock()
 	m.exact.ofKind.mu.Lock()
@@ -96,31 +131,18 @@ func (m *MockManager) rangeRecordedSetPinnedIn(v *exactView, kind models.Kind, v
 		seen[mk.Name] = true
 	}
 	var diskItems []item
-	usedIdx, err := src(kind, func(name string, load func() (*models.Mock, error)) bool {
+	usedIdx, srcErr := src(kind, func(name string, load func() (*models.Mock, error)) bool {
 		if seen[name] {
 			return true
 		}
 		seen[name] = true
-		wrappedLoad := load
-		if v != nil && v.atAppStart && v.startSchedule.Len() > 0 {
-			wrappedLoad = func() (*models.Mock, error) {
-				mk, lerr := load()
-				if lerr == nil && mk != nil && skipAtAppStart(mk) {
-					return nil, nil
-				}
-				return mk, lerr
-			}
-		}
-		diskItems = append(diskItems, item{name: name, load: wrappedLoad})
+		diskItems = append(diskItems, item{name: name, load: load})
 		return true
 	})
-	if err != nil || !usedIdx {
-		return false, err
+	if srcErr != nil || !usedIdx {
+		return false, srcErr
 	}
 	for _, mk := range staged {
-		if skipAtAppStart(mk) {
-			continue
-		}
 		if !visit(mk.Name, func() (*models.Mock, error) { return mk, nil }) {
 			return true, nil
 		}
@@ -134,6 +156,12 @@ func (m *MockManager) rangeRecordedSetPinnedIn(v *exactView, kind models.Kind, v
 }
 
 func (m *MockManager) rangeRecordedSetIn(v *exactView, kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool, requestsOnly bool) (bool, error) {
+	var skipped atomic.Bool
+	sourceOK, err := m.rangeRecordedSetTracked(v, kind, visit, requestsOnly, &skipped)
+	return sourceOK && !skipped.Load(), err
+}
+
+func (m *MockManager) rangeRecordedSetTracked(v *exactView, kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool, requestsOnly bool, skipped *atomic.Bool) (bool, error) {
 	if m.closed.Load() || !diskListsKind(kind) {
 		return false, nil
 	}
@@ -160,6 +188,7 @@ func (m *MockManager) rangeRecordedSetIn(v *exactView, kind models.Kind, visit f
 	for _, mk := range staged {
 		seen[mk.Name] = true
 		if skipAtAppStart(mk) {
+			skipped.Store(true)
 			continue
 		}
 		if !visit(mk.Name, func() (*models.Mock, error) { return mk, nil }) {
@@ -177,6 +206,7 @@ func (m *MockManager) rangeRecordedSetIn(v *exactView, kind models.Kind, visit f
 				mk, lerr := load()
 				if lerr == nil && mk != nil {
 					if skipAtAppStart(mk) {
+						skipped.Store(true)
 						return nil, nil
 					}
 					if !requestsOnly {
@@ -363,6 +393,39 @@ func (h *heldScope) RangeRecordedSet(kind models.Kind, visit func(name string, l
 	return h.rangeRecordedSetIn(h.readView(), kind, visit, false)
 }
 
+func (h *heldScope) RangeRecordedSetForAppStart(self integrations.MockMemDb, kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	if self != nil && self != integrations.MockMemDb(h) {
+		return integrations.RangeRecordedSet(self, kind, visit)
+	}
+	h.noteStartRead()
+	type seen struct {
+		name string
+		load func() (*models.Mock, error)
+	}
+	var all []seen
+	var skipped atomic.Bool
+	sourceOK, err := h.rangeRecordedSetTracked(h.readView(), kind, func(name string, load func() (*models.Mock, error)) bool {
+		all = append(all, seen{name, load})
+		return true
+	}, false, &skipped)
+	if !sourceOK || h.moved() {
+		return false, err
+	}
+	for _, s := range all {
+		if !visit(s.name, s.load) {
+			break
+		}
+	}
+	return !h.moved(), nil
+}
+
+func (h *heldScope) IsAppStartHidden(mk *models.Mock) bool {
+	if h == nil || h.MockManager == nil || mk == nil {
+		return false
+	}
+	return h.isAppStartHiddenIn(h.readView(), mk)
+}
+
 func (h *heldScope) RangeRecordedSetRequestsOnly(self integrations.MockMemDb, kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
 	if self != nil && self != integrations.MockMemDb(h) {
 		return integrations.RangeRecordedSet(self, kind, visit)
@@ -374,13 +437,12 @@ func (h *heldScope) RangeRecordedSetPinned(self integrations.MockMemDb, kind mod
 	if self != nil && self != integrations.MockMemDb(h) {
 		return false, nil
 	}
-	h.noteStartRead()
 	type seen struct {
 		name string
 		load func() (*models.Mock, error)
 	}
 	var all []seen
-	whole, err := h.rangeRecordedSetPinnedIn(h.readView(), kind, func(name string, load func() (*models.Mock, error)) bool {
+	whole, err := h.rangeRecordedSetPinnedIn(kind, func(name string, load func() (*models.Mock, error)) bool {
 		all = append(all, seen{name, load})
 		return true
 	})
@@ -392,7 +454,7 @@ func (h *heldScope) RangeRecordedSetPinned(self integrations.MockMemDb, kind mod
 			break
 		}
 	}
-	return true, nil
+	return !h.moved(), nil
 }
 
 func (h *heldScope) rangeRecordedSetIn(v *exactView, kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool, requestsOnly bool) (bool, error) {
@@ -401,12 +463,13 @@ func (h *heldScope) rangeRecordedSetIn(v *exactView, kind models.Kind, visit fun
 		load func() (*models.Mock, error)
 	}
 	var all []seen
-	whole, err := h.MockManager.rangeRecordedSetIn(v, kind, func(name string, load func() (*models.Mock, error)) bool {
+	var skipped atomic.Bool
+	sourceOK, err := h.rangeRecordedSetTracked(v, kind, func(name string, load func() (*models.Mock, error)) bool {
 		all = append(all, seen{name, load})
 		return true
-	}, requestsOnly)
+	}, requestsOnly, &skipped)
 	// The manager tells no whole set whenever its source failed.
-	if !whole || h.moved() {
+	if !sourceOK || h.moved() {
 		return false, err
 	}
 	for _, s := range all {
@@ -414,7 +477,7 @@ func (h *heldScope) rangeRecordedSetIn(v *exactView, kind models.Kind, visit fun
 			break
 		}
 	}
-	return true, nil
+	return !skipped.Load() && !h.moved(), nil
 }
 
 // RangeAllRecordedSet forwards to MockManager while h's staging epoch has not
@@ -532,8 +595,37 @@ func (s *scopedMockDb) RootMockMemDb() integrations.MockMemDb {
 // RangeRecordedSet forwards the wrapped store's: a recording of the set is
 // what decides another's place in it, and the view's reads, not this, say
 // what answers the worker's calls.
+func (s *roundScope) RangeRecordedSetForAppStart(self integrations.MockMemDb, kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	if self != nil && self != integrations.MockMemDb(s) {
+		return integrations.RangeRecordedSet(self, kind, visit)
+	}
+	if s == nil || s.MockManager == nil {
+		return false, nil
+	}
+	var skipped atomic.Bool
+	return s.rangeRecordedSetTracked(s.activeReadView(), kind, visit, false, &skipped)
+}
+
+func (s *roundScope) IsAppStartHidden(mk *models.Mock) bool {
+	if s == nil || s.MockManager == nil || mk == nil {
+		return false
+	}
+	return s.isAppStartHiddenIn(s.activeReadView(), mk)
+}
+
 func (s *scopedMockDb) RangeRecordedSet(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
 	return integrations.RangeRecordedSet(s.MockMemDb, kind, visit)
+}
+
+func (s *scopedMockDb) RangeRecordedSetForAppStart(self integrations.MockMemDb, kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	if self != nil && self != integrations.MockMemDb(s) {
+		return integrations.RangeRecordedSet(self, kind, visit)
+	}
+	return integrations.RangeRecordedSetForAppStart(s.MockMemDb, kind, visit)
+}
+
+func (s *scopedMockDb) IsAppStartHidden(mk *models.Mock) bool {
+	return integrations.IsAppStartHidden(s.MockMemDb, mk)
 }
 
 func (s *scopedMockDb) RangeRecordedSetRequestsOnly(self integrations.MockMemDb, kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
@@ -594,6 +686,14 @@ var (
 	_ integrations.RecordedSetRanger            = (*MockManager)(nil)
 	_ integrations.RecordedSetRanger            = (*heldScope)(nil)
 	_ integrations.RecordedSetRanger            = (*scopedMockDb)(nil)
+	_ integrations.RecordedSetAppStartRanger    = (*MockManager)(nil)
+	_ integrations.RecordedSetAppStartRanger    = (*heldScope)(nil)
+	_ integrations.RecordedSetAppStartRanger    = (*roundScope)(nil)
+	_ integrations.RecordedSetAppStartRanger    = (*scopedMockDb)(nil)
+	_ integrations.AppStartHiddenChecker        = (*MockManager)(nil)
+	_ integrations.AppStartHiddenChecker        = (*heldScope)(nil)
+	_ integrations.AppStartHiddenChecker        = (*roundScope)(nil)
+	_ integrations.AppStartHiddenChecker        = (*scopedMockDb)(nil)
 	_ integrations.AllRecordedSetRanger         = (*MockManager)(nil)
 	_ integrations.AllRecordedSetRanger         = (*heldScope)(nil)
 	_ integrations.AllRecordedSetRanger         = (*scopedMockDb)(nil)

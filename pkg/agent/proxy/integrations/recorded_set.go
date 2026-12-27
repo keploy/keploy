@@ -35,6 +35,48 @@ func RangeRecordedSet(db MockMemDb, kind models.Kind, visit func(name string, lo
 	return false, nil
 }
 
+// RecordedSetAppStartRanger is an optional MockMemDb capability for app-start
+// serving and miss-memo callers. Like RecordedSetRanger, it hides later-pause
+// timed per-test recordings while at app start, but returns scannedToEnd=true
+// whenever the underlying recorded set was scanned cleanly to completion
+// without store error or staging drift -- even when later-pause recordings
+// were omitted -- so callers can safely memoize misses without falling back to
+// unfiltered RangeAllRecordedSet.
+//
+// self is the outer MockMemDb passed by the caller so structs that embed
+// *MockManager and override RangeRecordedSet are never bypassed by method
+// promotion.
+type RecordedSetAppStartRanger interface {
+	RangeRecordedSetForAppStart(self MockMemDb, kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (scannedToEnd bool, err error)
+}
+
+// RangeRecordedSetForAppStart calls db's app-start-filtered recorded-set
+// ranger when implemented, falling back to RangeRecordedSet otherwise.
+func RangeRecordedSetForAppStart(db MockMemDb, kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (scannedToEnd bool, err error) {
+	if r, ok := db.(RecordedSetAppStartRanger); ok {
+		return r.RangeRecordedSetForAppStart(db, kind, visit)
+	}
+	return RangeRecordedSet(db, kind, visit)
+}
+
+// AppStartHiddenChecker is an optional MockMemDb capability reporting whether
+// mk is a later-pause timed per-test recording hidden from app-start serving
+// on db's active read view.
+type AppStartHiddenChecker interface {
+	IsAppStartHidden(mk *models.Mock) bool
+}
+
+// IsAppStartHidden reports whether mk is hidden from app-start serving on db.
+func IsAppStartHidden(db MockMemDb, mk *models.Mock) bool {
+	if db == nil || mk == nil {
+		return false
+	}
+	if c, ok := db.(AppStartHiddenChecker); ok {
+		return c.IsAppStartHidden(mk)
+	}
+	return false
+}
+
 // RecordedSetRequestsOnlyRanger is an explicit opt-in counterpart to
 // RecordedSetRanger for multi-recording scan/index/proof callers that inspect
 // requests or hydrate one ShallowCopy at a time, allowing on-disk stores to
