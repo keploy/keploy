@@ -1797,6 +1797,21 @@ func (h *HTTP) shouldEnforceHTTPOutsidePauseInStrict(
 	return true
 }
 
+// allFitsNonWorkerOutside reports whether fits is non-empty and none of its
+// candidates is a ServeExactWorker background heartbeat (which legitimately
+// shares a route with an open test's own recordings).
+func allFitsNonWorkerOutside(mockDb integrations.MockMemDb, fits []*models.Mock) bool {
+	if len(fits) == 0 || mockDb == nil {
+		return false
+	}
+	for _, m := range fits {
+		if m == nil || integrations.InBackground(mockDb, m.Name) {
+			return false
+		}
+	}
+	return true
+}
+
 func shouldSkipUnbeatableStopForOutsidePause(
 	mockDb integrations.MockMemDb,
 	input *req,
@@ -1897,9 +1912,16 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 	hasOwnRouteCand := false
 	if own != nil {
 		for _, m := range pool {
-			if m != nil && m.Kind == models.HTTP && m.Spec.HTTPReq != nil &&
-				string(m.Spec.HTTPReq.Method) == input.method && own(m) &&
-				(mockMatchesExactPathAndQuery(input, m) || mayFitDynamicRoute(livePath, liveQuery, m, n)) {
+			if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil ||
+				string(m.Spec.HTTPReq.Method) != input.method || !own(m) {
+				continue
+			}
+			if len(exactRoute) > 0 {
+				if mockMatchesExactPathAndQuery(input, m) {
+					hasOwnRouteCand = true
+					break
+				}
+			} else if mockMatchesExactPathAndQuery(input, m) || mayFitDynamicRoute(livePath, liveQuery, m, n) {
 				hasOwnRouteCand = true
 				break
 			}
@@ -2072,7 +2094,8 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 	if len(shapeCands) == 0 {
 		if integrations.ExactServing(mockDb) && integrations.RecordedWindowScheduleOf(mockDb) != nil &&
 			!integrations.OutsideTestView(mockDb) && !isTrackerAheadStore(mockDb) &&
-			isNarrowOutsideHTTPWrite(input) && len(routeCands) > 0 && !hasOwnRouteCand {
+			isNarrowOutsideHTTPWrite(input) && len(routeCands) > 0 &&
+			(!hasOwnRouteCand || allFitsNonWorkerOutside(mockDb, fits)) {
 			return integrations.OutsidePauseRefuse, nil, true
 		}
 		return integrations.OutsidePauseAsToday, nil, false
