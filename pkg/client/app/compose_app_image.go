@@ -4,17 +4,164 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/docker/docker/api/types/image"
 	"github.com/docker/docker/client"
 	"go.keploy.io/server/v3/pkg/platform/docker"
+	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
+
+const (
+	maxComposeImageTailLines = 20
+	maxComposeImageTailBytes = 8 << 10
+	maxComposeImageLineBytes = 1024
+)
+
+// composeImageTail keeps a bounded, mutex-protected ring of the trailing
+// non-empty lines emitted by `docker compose build` / `pull` so failures can
+// report the last lines alongside the exit error while live output streams to
+// the console.
+type composeImageTail struct {
+	mu         sync.Mutex
+	maxLines   int
+	maxBytes   int
+	lines      []string
+	totalBytes int
+	streams    []*composeImageTailStream
+}
+
+type composeImageTailStream struct {
+	parent  *composeImageTail
+	partial []byte
+}
+
+func newComposeImageTail(maxLines, maxBytes int) *composeImageTail {
+	return &composeImageTail{
+		maxLines: maxLines,
+		maxBytes: maxBytes,
+	}
+}
+
+func (t *composeImageTail) newStreamWriter() io.Writer {
+	s := &composeImageTailStream{parent: t}
+	t.mu.Lock()
+	t.streams = append(t.streams, s)
+	t.mu.Unlock()
+	return s
+}
+
+func (s *composeImageTailStream) Write(p []byte) (int, error) {
+	t := s.parent
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	rest := p
+	for len(rest) > 0 {
+		idx := bytes.IndexAny(rest, "\r\n")
+		if idx < 0 {
+			if room := maxComposeImageLineBytes - len(s.partial); room > 0 {
+				if len(rest) > room {
+					s.partial = append(s.partial, rest[:room]...)
+				} else {
+					s.partial = append(s.partial, rest...)
+				}
+			}
+			break
+		}
+		if room := maxComposeImageLineBytes - len(s.partial); room > 0 {
+			seg := rest[:idx]
+			if len(seg) > room {
+				seg = seg[:room]
+			}
+			s.partial = append(s.partial, seg...)
+		}
+		t.pushLocked(string(s.partial))
+		s.partial = s.partial[:0]
+		rest = rest[idx+1:]
+	}
+	return len(p), nil
+}
+
+func (t *composeImageTail) pushLocked(raw string) {
+	line := strings.TrimSpace(raw)
+	if line == "" {
+		return
+	}
+	if len(line) > maxComposeImageLineBytes {
+		line = line[:maxComposeImageLineBytes]
+	}
+	t.lines = append(t.lines, line)
+	t.totalBytes += len(line)
+	for len(t.lines) > t.maxLines || (len(t.lines) > 1 && t.totalBytes > t.maxBytes) {
+		t.totalBytes -= len(t.lines[0])
+		t.lines[0] = ""
+		t.lines = t.lines[1:]
+	}
+}
+
+func (t *composeImageTail) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	snap := make([]string, 0, len(t.lines)+len(t.streams))
+	total := 0
+	appendLine := func(raw string) {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			return
+		}
+		if len(line) > maxComposeImageLineBytes {
+			line = line[:maxComposeImageLineBytes]
+		}
+		snap = append(snap, line)
+		total += len(line)
+		for len(snap) > t.maxLines || (len(snap) > 1 && total > t.maxBytes) {
+			total -= len(snap[0])
+			snap = snap[1:]
+		}
+	}
+	for _, line := range t.lines {
+		appendLine(line)
+	}
+	for _, s := range t.streams {
+		if len(s.partial) > 0 {
+			appendLine(string(s.partial))
+		}
+	}
+	return strings.Join(snap, "\n")
+}
+
+func runComposeImagePrepareCmd(cmd *exec.Cmd, subcmd, serviceName string) error {
+	tail := newComposeImageTail(maxComposeImageTailLines, maxComposeImageTailBytes)
+	console, consoleErr := utils.SetChildConsoleTee(cmd, tail.newStreamWriter)
+	if consoleErr != nil {
+		return fmt.Errorf("compose %s %s failed: %w", subcmd, serviceName, consoleErr)
+	}
+	startErr := cmd.Start()
+	console.Started()
+	if startErr != nil {
+		console.Exited()
+		return fmt.Errorf("compose %s %s failed: %w", subcmd, serviceName, startErr)
+	}
+	waitErr := cmd.Wait()
+	console.Exited()
+	if waitErr != nil {
+		if summary := tail.String(); summary != "" {
+			return fmt.Errorf("compose %s %s failed: %w (%s)", subcmd, serviceName, waitErr, summary)
+		}
+		return fmt.Errorf("compose %s %s failed: %w", subcmd, serviceName, waitErr)
+	}
+	return nil
+}
 
 type dockerImageInspector interface {
 	HasDockerDaemon() bool
@@ -157,6 +304,15 @@ func (a *App) ensureComposeAppImage(
 		env = composeEnvWithInline(scope.Env)
 	}
 
+	if a.logger != nil {
+		switch subcmd {
+		case "build":
+			a.logger.Info("Building your app's image...", zap.String("service", serviceName))
+		case "pull":
+			a.logger.Info("Pulling your app's image...", zap.String("service", serviceName), zap.String("image", spec.Image))
+		}
+	}
+
 	var err error
 	if a.composePrepareImageFn != nil {
 		err = a.composePrepareImageFn(ctx, args, env, inMemory)
@@ -168,11 +324,7 @@ func (a *App) ensureComposeAppImage(
 		if len(inMemory) > 0 {
 			cmd.Stdin = bytes.NewReader(inMemory)
 		}
-		var out []byte
-		out, err = cmd.CombinedOutput()
-		if err != nil {
-			err = fmt.Errorf("compose %s %s failed: %w (%s)", subcmd, serviceName, err, strings.TrimSpace(string(out)))
-		}
+		err = runComposeImagePrepareCmd(cmd, subcmd, serviceName)
 	}
 	if err != nil && a.logger != nil {
 		a.logger.Warn("could not prepare app container image before trust-store extraction; app trust roots may not be merged with Keploy CA",
