@@ -244,7 +244,7 @@ func deriveRecordedWindowExpected(
 	if len(windowed) == 0 {
 		return nil
 	}
-	derived := models.DeriveWindowMappings(windows, windowed)
+	derived := models.DeriveWindowMappingsWith(windows, windowed, models.DeriveOptions{OmitFormattedTimestamps: true})
 	out := make(map[string][]models.MockEntry, len(derived.Tests))
 	for _, tc := range derived.Tests {
 		var unambiguous []models.MockEntry

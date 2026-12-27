@@ -3349,7 +3349,11 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				}
 				r.exact.promoteSyncStartupPool(syncCutoff, testCases, startupMockNames, passThroughMockNames, filtered, unfiltered)
 			}
-			r.exact.noteAhead(servingMappings, testCases)
+			if fromWindows {
+				r.exact.noteAhead(servingMappings, testCases, filtered, unfiltered)
+			} else {
+				r.exact.noteAhead(servingMappings, testCases)
+			}
 			r.exact.noteWindowOverlaps(testCases, filtered, unfiltered)
 			r.exact.order, r.exact.mainPass = passOrder(testCases)
 			if r.exact.share, err = newSharePlan(ctx, conc, workerScope, filtered, unfiltered); err != nil {
