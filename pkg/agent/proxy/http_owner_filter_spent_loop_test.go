@@ -1398,11 +1398,12 @@ func TestHTTP_OutsideQueryIndex_FastMatchesFullWalk_RandomRestageAndLoadError(t 
 			rawPath += fmt.Sprintf("&cursor=cur_live_%012d", step)
 		}
 		stChk := assertParityCall("phase1", step, rawPath, all1)
-		if cat == 0 {
+		switch cat {
+		case 0:
 			if stChk == http.StatusBadGateway {
 				sawPerTestRefused = true
 			}
-		} else if cat == 3 {
+		case 3:
 			if stChk == http.StatusOK {
 				sawFreshServed = true
 			}
