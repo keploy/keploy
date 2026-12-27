@@ -34,7 +34,8 @@ func (s *slowPathOnlyMockDB) GetSessionMocks() ([]*models.Mock, error) {
 	if s.getSessHits != nil {
 		s.getSessHits.Add(1)
 	}
-	return s.MockManager.GetSessionMocks()
+	var reader integrations.MockReader = s.MockManager
+	return reader.GetSessionMocks()
 }
 func (s *slowPathOnlyMockDB) OutsideTestPool(models.Kind) ([]*models.Mock, []*models.Mock, bool) {
 	return nil, nil, false
@@ -498,7 +499,8 @@ func TestGeneric_OutsideAndOpenTest_FastVsSlow_Differential_Q17(t *testing.T) {
 		var used []string
 		// Check both IsRecordingUsed / IsOutsidePoolUsed and remaining mocks in session.
 		present := make(map[string]bool)
-		if mocks, err := mm.GetSessionMocks(); err == nil {
+		var reader integrations.MockReader = mm
+		if mocks, err := reader.GetSessionMocks(); err == nil {
 			for _, m := range mocks {
 				if m != nil {
 					present[m.Name] = true
