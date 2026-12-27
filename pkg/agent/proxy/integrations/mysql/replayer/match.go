@@ -580,8 +580,13 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 		!integrations.MockReplaySession(held) && !isMySQLLearnRound(ctx) &&
 		(noiseEngine == nil || !noiseEngine.DetectionEnabled()) && len(userBodyNoise) == 0 &&
 		(restaged == nil || !restaged())
+	var refusalKey mysqlOutsideRefusalKey
+	var hasRefusalKey bool
 	if canUseOutsideRefusalCache {
-		if cachedMiss, hit := lookupMySQLOutsideRefusal(held, req, decodeCtx, outsideAtAppStart); hit {
+		var cachedMiss *mockMiss
+		var hit bool
+		cachedMiss, hit, refusalKey, hasRefusalKey = lookupMySQLOutsideRefusal(held, req, decodeCtx, outsideAtAppStart)
+		if hit {
 			if cachedMiss != nil {
 				cachedMiss.call = call
 			}
@@ -1051,8 +1056,8 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 			}
 		}
 		decodeCtx.UpdateDatabaseFromCommand(&req.PacketBundle, &resp.PacketBundle)
-	} else if !ok && err == nil && canUseOutsideRefusalCache && !hidden && (restaged == nil || !restaged()) && (miss == nil || !miss.restaged) {
-		storeMySQLOutsideRefusal(held, req, decodeCtx, outsideAtAppStart, miss)
+	} else if !ok && err == nil && canUseOutsideRefusalCache && hasRefusalKey && !hidden && (restaged == nil || !restaged()) && (miss == nil || !miss.restaged) {
+		storeMySQLOutsideRefusal(held, req, decodeCtx, outsideAtAppStart, refusalKey, miss)
 	}
 	return resp, ok, miss, err
 }
@@ -4439,7 +4444,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 					}
 				}
 			}
-			if !useShapeCands && exactServing && mysqlExactMatching(mockDb) && windowPass && !outsideKeyedPass && !outside &&
+			if !useShapeCands && exactServing && mysqlExactMatching(mockDb) && keyedPass && mockDb.IsTestWindowActive() && !outsideKeyedPass && !outside &&
 				req.Header.Type == sCOM_QUERY && !opts.fullScan && !opts.wholeWalk &&
 				opts.probed == nil && opts.examined == nil && strictExact && !opts.exactOnly {
 				if qp, _ := req.Message.(*mysql.QueryPacket); qp != nil && !readsLegacy(qp) {
@@ -4458,6 +4463,10 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 						if useShapeCands {
 							sessionShapeSnap = sessSnap
 							usedSessionShapePass = true
+							if len(shapeMocks) == 0 {
+								mysqlSessionShapeFastRejectCount.Add(1)
+							}
+							sg, hasSG := mockDb.(integrations.StagingGenerations)
 							candidates = func(yield func(*models.Mock) bool) {
 								stopped := false
 								if ranges {
@@ -4480,6 +4489,9 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 								}
 								for _, mk := range shapeMocks {
 									if mk == nil {
+										continue
+									}
+									if hasSG && isConsumablePerTestMock(mk) && sg.MockSpent(mk.Name) {
 										continue
 									}
 									if !yield(mk) {
@@ -4785,6 +4797,9 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 					if len(excCands) > 0 {
 						if pick := pickExcusedMySQLMockWithOpts(ctx, excLogger, mockDb, gate, &gate.literalVerdicts, literalsLeftOut, excCands, excOwn, sqlText, req, excAppOnly, opts.probed != nil || outside); pick.mock != nil && (!outside || pick.verdict == dynamicval.VerdictAppMinted) {
 							matchedResp, matchedMock, queryMatched = &pick.mock.Spec.MySQLResponses[0], pick.mock, true
+							if outside {
+								outsideChangedPicked = true
+							}
 						}
 					}
 				}
@@ -4822,7 +4837,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 							if wantOwnNoise && !testsOwn(cand) {
 								continue
 							}
-							if outsideWriteNoise && (isMySQLOutsideMockUsed(mockDb, cand.Name) || mysqlOutsideWriteBelongsToAnyTest(mockDb, cand)) {
+							if outsideWriteNoise && (isMySQLOutsideUsedByEitherLedger(mockDb, cand.Name) || mysqlOutsideWriteBelongsToAnyTest(mockDb, cand)) {
 								continue
 							}
 							r := mysqlBuildNoiseAdmittedRank(mockDb, req, cand, liveStatement, -1, noiseOpts, idx)
@@ -4844,7 +4859,8 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 						if !outsideWriteNoise || bestNoiseMock == nil {
 							break
 						}
-						if claimMySQLOutsideMock(mockDb, bestNoiseMock.Name) {
+						if claimMySQLOutsideChangedMock(mockDb, bestNoiseMock.Name) {
+							outsideWriteClaimed = true
 							break
 						}
 					}
@@ -6375,7 +6391,13 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			if req.Header.Type == sCOM_STMT_EXEC {
 				servedSQL = liveStmtQuery
 			}
-			markMySQLMockServedInReplay(mockDb, matchedMock, servedSQL != "" && !sqlIsReadOnly(servedSQL), outside || !testsOwn(matchedMock), outside)
+			isServedWrite := servedSQL != "" && !sqlIsReadOnly(servedSQL)
+			markMySQLMockServedInReplay(mockDb, matchedMock, isServedWrite, outside || !testsOwn(matchedMock), outside)
+			if !outside && !testsOwn(matchedMock) && isServedWrite {
+				if _, pureOK := mysqlPureOKReceipt(matchedMock); !pureOK {
+					markMySQLOutsideChangedUsed(mockDb, matchedMock.Name)
+				}
+			}
 			markMySQLMockServedByCtx(mockDb, matchedMock.Name, decodeCtx)
 			if exactServing && !outside && testsOwn(matchedMock) {
 				noteMySQLOwnWriteServedWords(mockDb, req, servedSQL, liveStatementParams, matchedMock)

@@ -2708,23 +2708,18 @@ func pickExcusedMySQLMockWithOpts(
 	}
 
 	// Fast outside-of-test plain-integer reject before building the set-wide
-	// origin index: when every candidate is already used and differs from a
-	// live COM_QUERY read solely in plain non-date integers (no dates, UUIDs,
-	// JSON, or observed changing provider), dynamicval cannot return
-	// VerdictAppMinted and Tier 3 cannot serve a unique unused VerdictUnclear.
-	if req.Header != nil && req.Header.Type == comQuery && integrations.IsOutsideTest(mockDb) && sqlIsReadOnly(sqlText) {
+	// origin index: when appMadeOrOrderOnly is set (outside-of-test calls only
+	// accept VerdictAppMinted, never VerdictUnclear) and every candidate
+	// differs from a live COM_QUERY read solely in plain non-date integers
+	// (no dates, UUIDs, JSON, noise marks, or observed changing provider),
+	// dynamicval cannot return VerdictAppMinted.
+	if appMadeOrOrderOnly && req.Header != nil && req.Header.Type == comQuery && integrations.IsOutsideTest(mockDb) && sqlIsReadOnly(sqlText) {
 		if _, hasOCP := mockDb.(integrations.DynamicValObservedChangingProvider); !hasOCP {
 			if ls := extractQueryShape(sqlText); ls != nil && ls.ok && len(ls.literals) > 0 {
 				allPlainIntOnly := true
-				unusedPlainInt := 0
 				for _, m := range cands {
 					if m == nil || len(m.Spec.MySQLRequests) == 0 {
 						continue
-					}
-					if !mysqlOutsideSnapshotUsed(mockDb, m.Name) {
-						unusedPlainInt++
-						allPlainIntOnly = false
-						break
 					}
 					if len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 {
 						allPlainIntOnly = false
@@ -2748,13 +2743,24 @@ func pickExcusedMySQLMockWithOpts(
 							allPlainIntOnly = false
 							break
 						}
+						if (len(rv) <= 2 && len(lv) <= 2) || (len(rv) == 4 && len(lv) == 4) || (len(rv) == 6 && len(lv) == 6) {
+							fn := getFNames()
+							col := ""
+							if k < len(fn.litCols) {
+								col = fn.litCols[k]
+							}
+							if mysqlPlainIntPairMayBeCalendarUnit(rv, lv, col) {
+								allPlainIntOnly = false
+								break
+							}
+						}
 					}
 					if !allPlainIntOnly || !sawDiff {
 						allPlainIntOnly = false
 						break
 					}
 				}
-				if allPlainIntOnly && unusedPlainInt == 0 {
+				if allPlainIntOnly {
 					return mysqlExcusedPick{}
 				}
 			}
@@ -2939,14 +2945,14 @@ func pickExcusedMySQLMockWithOpts(
 			}
 			isOutsideCand := integrations.IsOutsideTest(mockDb) || !wantOwn || mysqlMockIsOutsideTest(mockDb, m, wantOwn)
 			if isOutsideWrite {
-				if isMySQLOutsideMockUsed(mockDb, m.Name) || mysqlOutsideWriteBelongsToAnyTest(mockDb, m) {
+				if isMySQLOutsideUsedByEitherLedger(mockDb, m.Name) || mysqlOutsideWriteBelongsToAnyTest(mockDb, m) {
 					continue
 				}
 			} else if isWrite && !wantOwn && mysqlIsInOpenTest(mockDb) {
-				if isMySQLOutsideMockUsed(mockDb, m.Name) || isMySQLMockServedInReplay(mockDb, m.Name) {
+				if isMySQLOutsideUsedByEitherLedger(mockDb, m.Name) || isMySQLMockServedInReplay(mockDb, m.Name) {
 					continue
 				}
-			} else if isWrite && mysqlMockIsOutsideTest(mockDb, m, wantOwn) && isMySQLMockServedInReplay(mockDb, m.Name) {
+			} else if isWrite && mysqlMockIsOutsideTest(mockDb, m, wantOwn) && (isMySQLOutsideUsedByEitherLedger(mockDb, m.Name) || isMySQLMockServedInReplay(mockDb, m.Name)) {
 				continue
 			}
 			candOpts := baseOpts
@@ -3549,10 +3555,10 @@ func pickExcusedMySQLExecDynamicTableMock(
 					continue
 				}
 			} else if isDynWrite && !wantOwn && mysqlIsInOpenTest(mockDb) {
-				if isMySQLOutsideMockUsed(mockDb, m.Name) || mysqlOutsideWriteBelongsToAnyTest(mockDb, m) || isMySQLMockServedInReplay(mockDb, m.Name) {
+				if isMySQLOutsideUsedByEitherLedger(mockDb, m.Name) || mysqlOutsideWriteBelongsToAnyTest(mockDb, m) || isMySQLMockServedInReplay(mockDb, m.Name) {
 					continue
 				}
-			} else if isDynWrite && mysqlMockIsOutsideTest(mockDb, m, wantOwn) && isMySQLMockServedInReplay(mockDb, m.Name) {
+			} else if isDynWrite && mysqlMockIsOutsideTest(mockDb, m, wantOwn) && (isMySQLOutsideUsedByEitherLedger(mockDb, m.Name) || isMySQLMockServedInReplay(mockDb, m.Name)) {
 				continue
 			}
 			candOpts := baseOpts

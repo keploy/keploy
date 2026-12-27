@@ -1344,6 +1344,14 @@ func getMySQLOutsideSnapshot(db integrations.MockMemDb) (*mysqlOutsideSnapshot, 
 
 type mysqlSessionShapeCacheSlot struct{}
 
+var mysqlSessionShapeFastRejectCount atomic.Uint64
+
+// SessionShapeFastRejectCountForTest returns the cumulative number of in-test
+// COM_QUERY calls settled via the session query-shape fast-reject path.
+func SessionShapeFastRejectCountForTest() uint64 {
+	return mysqlSessionShapeFastRejectCount.Load()
+}
+
 type mysqlSessionShapeCache struct {
 	mu     sync.Mutex
 	armed  bool
@@ -1357,6 +1365,7 @@ func (c *mysqlSessionShapeCache) dropAll() {
 		return
 	}
 	c.mu.Lock()
+	c.armed = false
 	c.hasGen = false
 	c.gen = integrations.SharedGen{}
 	c.snap = nil
@@ -1373,7 +1382,7 @@ func getMySQLSessionShapeSnapshot(db integrations.MockMemDb) *mysqlOutsideSnapsh
 		return nil
 	}
 	gen, hasGen := integrations.SharedGenerationOf(db, models.MySQL)
-	canCache := hasGen && gen.Store != 0 && integrations.KeptGeneration(gen.Store)
+	canCache := hasGen && (gen.View != 0 || gen.Store != 0)
 	var cache *mysqlSessionShapeCache
 	if canCache {
 		if kept, ok := integrations.Keep(db, mysqlSessionShapeCacheSlot{}, func() any {
@@ -1431,6 +1440,16 @@ func getMySQLSessionShapeSnapshot(db integrations.MockMemDb) *mysqlOutsideSnapsh
 			}
 			sess = append(sess, m)
 		}
+	}
+	hasSessionMock := false
+	for _, m := range sess {
+		if m != nil && m.Kind == models.MySQL && m.TestModeInfo.Lifetime != models.LifetimeConnection && !isConsumablePerTestMock(m) {
+			hasSessionMock = true
+			break
+		}
+	}
+	if !hasSessionMock {
+		return nil
 	}
 	snap := buildMySQLOutsideSnapshot(sess, nil, false, nil)
 	if cache != nil && canCache {
@@ -1517,6 +1536,7 @@ func mysqlSetHasWholeMockNoise(mockDb integrations.MockMemDb) (hasNoise bool, ke
 			if shouldArm {
 				integrations.WhenRestaged(mockDb, mysqlWholeNoiseSlot{}, func() {
 					st.mu.Lock()
+					st.armed = false
 					st.built = false
 					st.builtKey = 0
 					st.hasNoise = false
@@ -1859,26 +1879,26 @@ func lookupMySQLOutsideRefusal(
 	req mysql.Request,
 	decodeCtx *wire.DecodeContext,
 	atAppStart bool,
-) (*mockMiss, bool) {
+) (*mockMiss, bool, mysqlOutsideRefusalKey, bool) {
 	k, ok := buildMySQLOutsideRefusalKey(db, req, decodeCtx, atAppStart)
 	if !ok {
-		return nil, false
+		return nil, false, mysqlOutsideRefusalKey{}, false
 	}
 	c := getMySQLOutsideRefusalCache(db)
 	if c == nil {
-		return nil, false
+		return nil, false, mysqlOutsideRefusalKey{}, false
 	}
 	c.mu.Lock()
 	m, hit := c.entries[k]
 	c.mu.Unlock()
 	if !hit {
-		return nil, false
+		return nil, false, k, true
 	}
 	if m == nil {
-		return nil, true
+		return nil, true, k, true
 	}
 	cp := *m
-	return &cp, true
+	return &cp, true, k, true
 }
 
 func storeMySQLOutsideRefusal(
@@ -1886,10 +1906,11 @@ func storeMySQLOutsideRefusal(
 	req mysql.Request,
 	decodeCtx *wire.DecodeContext,
 	atAppStart bool,
+	preKey mysqlOutsideRefusalKey,
 	miss *mockMiss,
 ) {
-	k, ok := buildMySQLOutsideRefusalKey(db, req, decodeCtx, atAppStart)
-	if !ok {
+	curKey, ok := buildMySQLOutsideRefusalKey(db, req, decodeCtx, atAppStart)
+	if !ok || curKey != preKey {
 		return
 	}
 	c := getMySQLOutsideRefusalCache(db)
@@ -1903,13 +1924,17 @@ func storeMySQLOutsideRefusal(
 	}
 	shouldArm := false
 	c.mu.Lock()
+	if c.stateEpoch.Load() != preKey.stateEpoch {
+		c.mu.Unlock()
+		return
+	}
 	if c.entries == nil {
 		c.entries = make(map[mysqlOutsideRefusalKey]*mockMiss, 16)
 	}
 	if len(c.entries) >= maxMySQLOutsideRefusalEntries {
 		clear(c.entries)
 	}
-	c.entries[k] = stored
+	c.entries[preKey] = stored
 	if !c.armed {
 		c.armed = true
 		shouldArm = true
@@ -1923,6 +1948,7 @@ func storeMySQLOutsideRefusal(
 		integrations.WhenRestaged(root, mysqlOutsideRefusalSlot{}, func() {
 			c.stateEpoch.Add(1)
 			c.mu.Lock()
+			c.armed = false
 			c.entries = nil
 			c.mu.Unlock()
 		})

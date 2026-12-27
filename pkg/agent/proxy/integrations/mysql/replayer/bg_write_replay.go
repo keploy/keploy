@@ -1074,7 +1074,7 @@ func pickMySQLInTestBackgroundWrite(
 	lruSeq := ^uint64(0)
 	for _, m := range outside {
 		seq, tracked := idx.usedSeq[m.Name]
-		used := tracked || isMySQLMockServedInReplay(mockDb, m.Name) || isMySQLOutsideMockUsed(mockDb, m.Name)
+		used := tracked || isMySQLMockServedInReplay(mockDb, m.Name) || isMySQLOutsideUsedByEitherLedger(mockDb, m.Name)
 		if !used {
 			if unusedPick == nil {
 				unusedPick = m

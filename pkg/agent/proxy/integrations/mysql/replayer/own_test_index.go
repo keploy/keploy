@@ -2780,6 +2780,7 @@ func lookupOrBuildMySQLExecExactStmtEntry(
 			if shouldArm {
 				integrations.WhenRestaged(mockDb, mysqlExecExactStmtSlot{}, func() {
 					st.mu.Lock()
+					st.armed = false
 					st.builtKey = 0
 					st.byStmt = nil
 					st.mu.Unlock()

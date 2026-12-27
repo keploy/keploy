@@ -2346,6 +2346,9 @@ func (ev *mysqlOutsideSecondLookEval) quickRejectPlainIntMismatch(m *models.Mock
 	if ev == nil || m == nil || ev.req.Header == nil || ev.req.Header.Type != comQuery {
 		return false
 	}
+	if len(m.Spec.ReqBodyNoise) > 0 || len(m.Noise) > 0 {
+		return false
+	}
 	if !ev.isWrite && isMySQLAtAppStart(ev.mockDb) &&
 		!isMySQLOutsideUsedByEitherLedger(ev.mockDb, m.Name) &&
 		!isMySQLMockServedInReplay(ev.mockDb, m.Name) {
@@ -2369,6 +2372,8 @@ func (ev *mysqlOutsideSecondLookEval) quickRejectPlainIntMismatch(m *models.Mock
 	}
 	roles, hasRowKey, rolesOK := classifyMySQLOutsideSlotRoles(ev.liveSQL, false)
 	atAppStart := isMySQLAtAppStart(ev.mockDb)
+	var fnames sqlFieldNames
+	fnamesLoaded := false
 	sawDiff := false
 	for k := range ev.liveShape.literals {
 		lv := unquoteSQLLiteral(ev.liveShape.literals[k])
@@ -2390,8 +2395,57 @@ func (ev *mysqlOutsideSecondLookEval) quickRejectPlainIntMismatch(m *models.Mock
 		if !isMySQLPlainNonDateInt(rv) || !isMySQLPlainNonDateInt(lv) {
 			return false
 		}
+		if (len(rv) <= 2 && len(lv) <= 2) || (len(rv) == 4 && len(lv) == 4) || (len(rv) == 6 && len(lv) == 6) {
+			if !fnamesLoaded {
+				fnames = extractSQLValueFieldNames(ev.liveSQL)
+				fnamesLoaded = true
+			}
+			col := ""
+			if k < len(fnames.litCols) {
+				col = fnames.litCols[k]
+			}
+			if mysqlPlainIntPairMayBeCalendarUnit(rv, lv, col) {
+				return false
+			}
+		}
 	}
 	return sawDiff
+}
+
+// mysqlPlainIntPairMayBeCalendarUnit reports whether two plain integer literal
+// values (rec, live) could represent a calendar/clock unit (bare weekday, hour,
+// month, day, week, quarter, minute, 4-digit year, or compact YYYYMM/YYYYWW)
+// so fast plain-integer rejection yields to clock-distance matching.
+func mysqlPlainIntPairMayBeCalendarUnit(rv, lv, col string) bool {
+	if len(rv) <= 2 && len(lv) <= 2 {
+		if col == "" {
+			return true
+		}
+		low := strings.ToLower(col)
+		for _, tok := range []string{
+			"weekday", "dow", "week", "wk", "month", "mon",
+			"hour", "hr", "minute", "min", "day", "quarter", "qtr",
+			"year", "yr", "time", "date", "period",
+		} {
+			if strings.Contains(low, tok) {
+				return true
+			}
+		}
+		return false
+	}
+	isPlausibleYearPrefix := func(s string) bool {
+		if len(s) < 4 {
+			return false
+		}
+		return (s[0] == '1' && s[1] == '9') || (s[0] == '2' && (s[1] == '0' || s[1] == '1'))
+	}
+	if len(rv) == 4 && len(lv) == 4 && isPlausibleYearPrefix(rv) && isPlausibleYearPrefix(lv) {
+		return true
+	}
+	if len(rv) == 6 && len(lv) == 6 && isPlausibleYearPrefix(rv) && isPlausibleYearPrefix(lv) {
+		return true
+	}
+	return false
 }
 
 func (ev *mysqlOutsideSecondLookEval) allowedUncached(ctx context.Context, m *models.Mock) bool {

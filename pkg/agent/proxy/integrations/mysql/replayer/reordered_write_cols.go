@@ -6126,20 +6126,6 @@ func pickMySQLClockDistanceMockWithOutsideCore(
 	if len(cands) == 0 || liveSQL == "" || req.Header == nil || isMySQLLearnRound(ctx) || integrations.MockReplaySession(mockDb) {
 		return nil
 	}
-	if req.Header.Type == comQuery {
-		if ls := extractQueryShape(liveSQL); ls != nil && ls.ok && len(ls.literals) > 0 {
-			allPlainInt := true
-			for _, lit := range ls.literals {
-				if !isMySQLPlainNonDateInt(unquoteSQLLiteral(lit)) {
-					allPlainInt = false
-					break
-				}
-			}
-			if allPlainInt {
-				return nil
-			}
-		}
-	}
 	dryProbe := probed || isProbeMockDb(mockDb)
 	baseOpts := newMySQLDynamicValBaseOpts(nil, mockDb)
 	baseOpts.AppZone = mysqlAppZoneOf(ctx)
@@ -6214,7 +6200,7 @@ func pickMySQLClockDistanceMockWithOutsideCore(
 				if m == nil || (testsOwn != nil && testsOwn(m) != wantOwn) {
 					continue
 				}
-				if isWrite && (isOutsideWrite || mysqlMockIsOutsideTest(mockDb, m, wantOwn)) && isMySQLOutsideMockUsed(mockDb, m.Name) {
+				if isWrite && (isOutsideWrite || mysqlMockIsOutsideTest(mockDb, m, wantOwn)) && isMySQLOutsideUsedByEitherLedger(mockDb, m.Name) {
 					continue
 				}
 				if isOutsideWrite && mysqlOutsideWriteBelongsToAnyTest(mockDb, m) {
@@ -6285,7 +6271,7 @@ func pickMySQLClockDistanceMockWithOutsideCore(
 			candOpts.AppZone = mysqlAppZoneOf(ctx)
 			candOpts.ClockZonePin = baseOpts.ClockZonePin.Clone()
 			if isWrite && !wantOwn && mysqlIsInOpenTest(mockDb) {
-				if isMySQLOutsideMockUsed(mockDb, m.Name) || isMySQLMockServedInReplay(mockDb, m.Name) {
+				if isMySQLOutsideUsedByEitherLedger(mockDb, m.Name) || isMySQLMockServedInReplay(mockDb, m.Name) {
 					continue
 				}
 				if mysqlCandidateHasClockDistanceMismatch(mockDb, m, gate, liveSQL, req, candOpts, true, true, true, nil) {
