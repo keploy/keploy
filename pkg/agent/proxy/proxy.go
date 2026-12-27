@@ -2344,23 +2344,6 @@ func (p *Proxy) replayLiveHasHTTP2Mock(sniHost string, port uint32) bool {
 	})
 }
 
-func (p *Proxy) replayLiveHasHTTP2MockAtPort(host string, port uint32) bool {
-	if host == "" || port == 0 {
-		return false
-	}
-	m := p.getMockManager()
-	if m == nil {
-		return false
-	}
-	return m.HasMocksByKind(models.HTTP2, func(mk *models.Mock) bool {
-		if mk.Spec.HTTP2Req == nil {
-			return false
-		}
-		h, pt := hostPortFromAuthority(mk.Spec.HTTP2Req.Authority, mk.Spec.HTTP2Req.Scheme)
-		return h != "" && pt > 0 && pt <= math.MaxUint16 && int64(pt) == int64(port) && sameHostName(h, host)
-	})
-}
-
 // replayPortFallbackHasHTTP2Mock decides the port-level h2 fallback for a
 // client that names no host (no CONNECT host, no SNI). The fallback is allowed
 // only when the port is unambiguous (no recorded HTTP/1 destination exists on
@@ -2386,7 +2369,54 @@ func (p *Proxy) replayUnrecordedSNIPortFallbackHasHTTP2Mock(port uint32) bool {
 		return true
 	}
 	m := p.getMockManager()
-	return (m == nil || !m.HasFirstTestFired()) && p.recordedH2.has("", port)
+	if m == nil || !m.HasFirstTestFired() {
+		if p.recordedH2.has("", port) {
+			return true
+		}
+		if m != nil {
+			return m.HasRecordedKind(models.HTTP2, func(mk *models.Mock) bool {
+				if mk.Spec.HTTP2Req == nil {
+					return false
+				}
+				h, pt := hostPortFromAuthority(mk.Spec.HTTP2Req.Authority, mk.Spec.HTTP2Req.Scheme)
+				return http2DestMatches(strings.ToLower(h), pt, "", port)
+			})
+		}
+	}
+	return false
+}
+
+// decideDualProtocolH2 picks the ALPN offer for a destination known to have
+// spoken both HTTP/2 and HTTP/1 in the test set (KNOWING, not SERVING):
+//   - when an open test directly owns recordings of this destination:
+//   - only HTTP/1 -> false (http/1.1, even if already answered, so retries stay on it),
+//   - only HTTP/2 -> true (h2),
+//   - both        -> the protocol it still has unanswered (h2 if H2 is still
+//     unanswered, http/1.1 if only H1 is still unanswered,
+//     h2 if both are already answered);
+//   - otherwise (app start, between tests, or an open test without this
+//     destination) -> true (h2), never downgraded by a background HTTP/1 mock.
+func decideDualProtocolH2(m *MockManager, matchH2, matchH1 func(*models.Mock) bool) bool {
+	if m == nil {
+		return true
+	}
+	ownsH2, ownsH1, liveH2, liveH1 := m.OpenTestOwnedProtocols(matchH2, matchH1)
+	if ownsH1 && !ownsH2 {
+		return false
+	}
+	if ownsH2 && !ownsH1 {
+		return true
+	}
+	if ownsH2 && ownsH1 {
+		if liveH2 {
+			return true
+		}
+		if liveH1 {
+			return false
+		}
+		return true
+	}
+	return true
 }
 
 // replayOffersH2 reports whether the replay MITM offers h2 to a client that
@@ -2394,24 +2424,28 @@ func (p *Proxy) replayUnrecordedSNIPortFallbackHasHTTP2Mock(port uint32) bool {
 // IP) whose CONNECT request named connectHost, or whose ClientHello named
 // serverName (SNI); "" when it named none.
 //
+// Protocol knowledge is KNOWING, not SERVING: whole-set destination indexes
+// (and un-narrowed manager trees when not seeded) tell whether a destination
+// spoke HTTP/2, HTTP/1, or both across the full set, even when app-start
+// serving hides later-pause recordings.
+//
 // Decision order for a named host:
 //  1. Whole-set h2-only fast path (recordedH2 has host/dstIP and seeded
 //     recordedH1 does not) -> h2 without walking live HTTP/1 mocks.
-//  2. Live HTTP/2 mock for this host (or dstIP) in the open test/window -> h2.
-//  3. Live HTTP/1 mock for this host in the open test/window -> http/1.1
-//     (preserves a dual-protocol host whose open test recorded HTTP/1.1).
-//  4. Whole-set HTTP/2 destination index for this host (or dstIP) -> h2.
-//  5. Whole-set HTTP/1 destination index for this host -> http/1.1
-//     (keeps an HTTP/1-only host on HTTP/1 even when another host shares the
-//     same port over HTTP/2).
-//  6. Reject an unrecorded CONNECT host; otherwise fall back to port-level h2
-//     for an unrecorded SNI (live h2 on port, or whole-set h2 on port before
+//  2. Dual-protocol host (known in both HTTP/2 and HTTP/1 lists) ->
+//     decideDualProtocolH2 (open test's own recordings decide; otherwise h2,
+//     never downgraded by a background HTTP/1 recording).
+//  3. HTTP/2-only host -> h2.
+//  4. HTTP/1-only host -> http/1.1 (keeps an HTTP/1-only host on HTTP/1 even
+//     when another host shares the same port over HTTP/2).
+//  5. Reject an unrecorded CONNECT host; otherwise fall back to port-level h2
+//     for an unrecorded SNI (live h2 on port, or full-set h2 on port before
 //     the first test fires) so clients behind a load balancer keep h2 at boot
 //     even when another host on that port spoke HTTP/1.
 //
-// When no host is named (IP-literal dial: no CONNECT host, no SNI), decide by
-// dstIP against both whole-set indexes and live mocks before the port-level
-// fallback, which stays off when any HTTP/1 destination was recorded on port.
+// When no host is named (IP-literal dial: no CONNECT host, no SNI), apply the
+// same KNOWING/dual-protocol rule by dstIP before the port-level fallback,
+// which stays off when any HTTP/1 destination was recorded on port.
 func (p *Proxy) replayOffersH2(connectHost, serverName string, dstIP net.IP, port uint32) bool {
 	host := connectHost
 	if host == "" {
@@ -2423,16 +2457,30 @@ func (p *Proxy) replayOffersH2(connectHost, serverName string, dstIP net.IP, por
 		if h2InSet && h1Seeded && !h1InSet {
 			return true
 		}
-		if p.replayLiveHasHTTP2Mock(host, port) || (dstIP != nil && p.replayLiveHasHTTP2Mock(dstIP.String(), port)) {
+		m := p.getMockManager()
+		matchH2 := func(mk *models.Mock) bool {
+			if mk.Spec.HTTP2Req == nil {
+				return false
+			}
+			h, pt := hostPortFromAuthority(mk.Spec.HTTP2Req.Authority, mk.Spec.HTTP2Req.Scheme)
+			lh := strings.ToLower(h)
+			if http2DestMatches(lh, pt, host, port) {
+				return true
+			}
+			return dstIP != nil && http2DestMatches(lh, pt, dstIP.String(), port)
+		}
+		matchH1 := func(mk *models.Mock) bool {
+			return httpMockCalled(mk, host, port)
+		}
+		h2Known := h2InSet || (m != nil && m.HasRecordedKind(models.HTTP2, matchH2))
+		h1Known := h1InSet || (!h1Seeded && m != nil && m.HasRecordedKind(models.HTTP, matchH1))
+		if h2Known && h1Known {
+			return decideDualProtocolH2(m, matchH2, matchH1)
+		}
+		if h2Known {
 			return true
 		}
-		if p.replayTargetHasHTTPMock(host, port) {
-			return false
-		}
-		if h2InSet {
-			return true
-		}
-		if h1InSet {
+		if h1Known {
 			return false
 		}
 		if connectHost != "" {
@@ -2447,16 +2495,26 @@ func (p *Proxy) replayOffersH2(connectHost, serverName string, dstIP net.IP, por
 		if h2InSet && h1Seeded && !h1InSet {
 			return true
 		}
-		if p.replayLiveHasHTTP2MockAtPort(ipStr, port) {
+		m := p.getMockManager()
+		matchH2 := func(mk *models.Mock) bool {
+			if mk.Spec.HTTP2Req == nil {
+				return false
+			}
+			h, pt := hostPortFromAuthority(mk.Spec.HTTP2Req.Authority, mk.Spec.HTTP2Req.Scheme)
+			return h != "" && pt > 0 && pt <= math.MaxUint16 && int64(pt) == int64(port) && sameHostName(h, ipStr)
+		}
+		matchH1 := func(mk *models.Mock) bool {
+			return httpMockCalled(mk, ipStr, port)
+		}
+		h2Known := h2InSet || (m != nil && m.HasRecordedKind(models.HTTP2, matchH2))
+		h1Known := h1InSet || (!h1Seeded && m != nil && m.HasRecordedKind(models.HTTP, matchH1))
+		if h2Known && h1Known {
+			return decideDualProtocolH2(m, matchH2, matchH1)
+		}
+		if h2Known {
 			return true
 		}
-		if p.replayTargetHasHTTPMock(ipStr, port) {
-			return false
-		}
-		if h2InSet {
-			return true
-		}
-		if h1InSet {
+		if h1Known {
 			return false
 		}
 	}
