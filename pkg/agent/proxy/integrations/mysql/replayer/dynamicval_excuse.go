@@ -2490,6 +2490,41 @@ func mysqlOutsideChangedAllowed(
 	return true
 }
 
+// mysqlChangedWriteAllowedBySharedGuard routes non-exact write candidates
+// through integrations.AllowOutsideRecordingChangedValueWithKind so own-tier
+// MySQL paths (clock-distance, noise/masked, order-only, sole-own) never
+// bypass shared open-test write rules.
+func mysqlChangedWriteAllowedBySharedGuard(
+	mockDb integrations.MockMemDb,
+	m *models.Mock,
+	verdict dynamicval.Verdict,
+	kind dynamicval.Kind,
+	markedNoise bool,
+	isWrite bool,
+) bool {
+	if !isWrite {
+		return true
+	}
+	return integrations.AllowOutsideRecordingChangedValueWithKind(mockDb, m, verdict, kind, markedNoise, true)
+}
+
+// isSingleUsedMySQLOutsideCand reports whether cands contains exactly one
+// distinct recording (by non-empty Name) and that recording is already used.
+func isSingleUsedMySQLOutsideCand(mockDb integrations.MockMemDb, cands []*models.Mock) bool {
+	soleName := ""
+	for _, m := range cands {
+		if m == nil || m.Name == "" {
+			return false
+		}
+		if soleName == "" {
+			soleName = m.Name
+		} else if m.Name != soleName {
+			return false
+		}
+	}
+	return soleName != "" && isMySQLOutsideMockUnavailable(mockDb, soleName)
+}
+
 func (t *mysqlUnclearTracker) note(v dynamicval.Verdict, kind dynamicval.Kind) {
 	if t == nil || v != dynamicval.VerdictUnclear {
 		return

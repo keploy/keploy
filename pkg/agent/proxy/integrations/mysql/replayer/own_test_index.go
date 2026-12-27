@@ -1724,6 +1724,10 @@ func tryMySQLOwnTestIndexFastPath(
 		if mysqlBgWordSkeletonBlocksOwnWrite(ctx, mockDb, gate, req, bgCheckSQL, liveStatementParams, decodeCtx, m) {
 			return mysqlFastPathResult{}, false
 		}
+		if mysqlCommandIsWrite(req, decodeCtx) &&
+			!mysqlChangedWriteAllowedBySharedGuard(mockDb, m, dynamicval.VerdictAppMinted, dynamicval.KindNone, true, true) {
+			return mysqlFastPathResult{}, false
+		}
 
 		// Auth rank check: if this mock has a worse auth rank than
 		// the test's minimum, remember the best fallback and keep scanning for

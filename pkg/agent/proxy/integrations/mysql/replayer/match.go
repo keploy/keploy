@@ -3845,6 +3845,10 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 										}
 									}
 								}
+								if sameStatementOnly && !outside && mysqlCommandIsWrite(req, decodeCtx) &&
+									!mysqlChangedWriteAllowedBySharedGuard(mockDb, mock, dynamicval.VerdictAppMinted, dynamicval.KindNone, true, true) {
+									continue
+								}
 								if len(queryLiteralCands) < maxUniqueFitCandidates || testsOwn(mock) {
 									queryLiteralCands = append(queryLiteralCands, mock)
 								} else if len(queryLiteralCands) < maxUniqueFitCandidates*8 {
@@ -3914,6 +3918,10 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 							// keep the first noise-admitted recording only as a
 							// fallback if leaf-judged ranking yields no pick.
 							if sameStatementOnly && !opts.exactOnly && !usedMask && !isMySQLLearnRound(ctx) {
+								if !outside && mysqlCommandIsWrite(req, decodeCtx) &&
+									!mysqlChangedWriteAllowedBySharedGuard(mockDb, mock, dynamicval.VerdictAppMinted, dynamicval.KindNone, true, true) {
+									continue
+								}
 								if len(queryLiteralCands) < maxUniqueFitCandidates || testsOwn(mock) {
 									queryLiteralCands = append(queryLiteralCands, mock)
 								}
@@ -3926,6 +3934,10 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 								continue
 							}
 							scoreTop = max(scoreTop, c)
+							if sameStatementOnly && !outside && usedMask && mysqlCommandIsWrite(req, decodeCtx) &&
+								!mysqlChangedWriteAllowedBySharedGuard(mockDb, mock, dynamicval.VerdictAppMinted, dynamicval.KindNone, true, true) {
+								continue
+							}
 							candOwn := testsOwn(mock)
 							if sameStatementOnly && usedMask {
 								if candOwn {
@@ -4000,10 +4012,18 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 								outsideWriteQueryCandsCapped = true
 							}
 						} else if (sameStatementOnly || (strictExact && outside && !outsideWriteStrict)) && !opts.exactOnly && !isAhead(mock) && sqlCouldDifferInDynamicTable(recordedIdentity, live.identity) {
+							if sameStatementOnly && !outside && mysqlCommandIsWrite(req, decodeCtx) &&
+								!mysqlChangedWriteAllowedBySharedGuard(mockDb, mock, dynamicval.VerdictAppMinted, dynamicval.KindNone, true, true) {
+								continue
+							}
 							if len(queryLiteralCands) < maxUniqueFitCandidates || testsOwn(mock) {
 								queryLiteralCands = append(queryLiteralCands, mock)
 							}
 						} else if sameStatementOnly && !opts.exactOnly && !isAhead(mock) && sqlCouldDifferInReorderedWriteCols(recordedIdentity, live.identity) {
+							if !outside && mysqlCommandIsWrite(req, decodeCtx) &&
+								!mysqlChangedWriteAllowedBySharedGuard(mockDb, mock, dynamicval.VerdictAppMinted, dynamicval.KindNone, true, true) {
+								continue
+							}
 							if len(queryReorderedCands) < maxUniqueFitCandidates || testsOwn(mock) {
 								queryReorderedCands = append(queryReorderedCands, mock)
 							} else if len(queryReorderedCands) < maxUniqueFitCandidates*8 {
@@ -4215,6 +4235,10 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 							if opts.exactOnly {
 								continue
 							}
+							if !outside && mysqlCommandIsWrite(req, decodeCtx) &&
+								!mysqlChangedWriteAllowedBySharedGuard(mockDb, mock, dynamicval.VerdictAppMinted, dynamicval.KindNone, true, true) {
+								continue
+							}
 							// Defer masked-parameter EXECUTE matches so literal
 							// matches take priority across tiers; among multiple
 							// masked look-alike recordings in the same ownership
@@ -4378,6 +4402,10 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 						// (sameStatementOnly). The strict gate decides on
 						// them after the walk, when the selection reads its
 						// pick (execFallbacks).
+						if sameStatementOnly && !outside && mysqlCommandIsWrite(req, decodeCtx) &&
+							!mysqlChangedWriteAllowedBySharedGuard(mockDb, mock, dynamicval.VerdictAppMinted, dynamicval.KindNone, true, true) {
+							continue
+						}
 						if !opts.exactOnly && !isAhead(mock) && (!sameStatementOnly || !ev.rejectedMask) && (queryExact || c > 0) {
 							fallbacks.add(mock, c, queryExact)
 						}
@@ -4955,7 +4983,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 				}
 			}
 			if len(openOutQueryCands) > 0 && (mysqlCommandIsWrite(req, decodeCtx) || len(maskedQueryPoolCands) > 0) &&
-				(hasPauseSched || (len(openOutQueryCands) == 1 && isMySQLOutsideMockUnavailable(mockDb, openOutQueryCands[0].Name))) {
+				(hasPauseSched || isSingleUsedMySQLOutsideCand(mockDb, openOutQueryCands)) {
 				if hasOwnQueryCand {
 					// Own test recordings always take precedence over outside
 					// recordings; defer the outside decision until own matching
@@ -5658,7 +5686,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 					}
 				}
 				if len(openOutCands) > 0 && (mysqlCommandIsWrite(req, decodeCtx) || len(maskedExecPoolCands) > 0) &&
-					(hasPauseSched || (len(openOutCands) == 1 && isMySQLOutsideMockUnavailable(mockDb, openOutCands[0].Name))) {
+					(hasPauseSched || isSingleUsedMySQLOutsideCand(mockDb, openOutCands)) {
 					if hasOwnExecCand {
 						// Own test recordings always take precedence over
 						// outside recordings; defer the outside decision until
