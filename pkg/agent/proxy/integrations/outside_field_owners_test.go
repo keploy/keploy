@@ -1,13 +1,29 @@
 package integrations
 
 import (
+	"fmt"
+	"runtime/debug"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/models"
 )
+
+func outsideFieldOwnersRaceDetectorOn() bool {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return false
+	}
+	for _, s := range info.Settings {
+		if s.Key == "-race" && s.Value == "true" {
+			return true
+		}
+	}
+	return false
+}
 
 func TestFilterOutsideFieldOwners_Table(t *testing.T) {
 	type recCand struct {
@@ -26,14 +42,17 @@ func TestFilterOutsideFieldOwners_Table(t *testing.T) {
 		hexB     = "f0e1d2c3b4a5968778695a4b"
 		recTimeA = "2026-12-26T10:00:00Z"
 		recTimeB = "2026-12-26T10:01:00Z"
+		recTimeC = "2026-12-26T10:02:00Z"
+		recTimeD = "2026-12-26T10:03:00Z"
 	)
 
 	cases := []struct {
-		name       string
-		cands      []recCand
-		liveFields map[string]string
-		exempt     func(string) bool
-		wantFits   []bool
+		name        string
+		cands       []recCand
+		liveFields  map[string]string
+		exempt      func(string) bool
+		wantFits    []bool
+		wantDecided bool
 	}{
 		{
 			name: "partition_1_2",
@@ -41,9 +60,10 @@ func TestFilterOutsideFieldOwners_Table(t *testing.T) {
 				{name: "p1", fields: map[string]string{"partition": "1", "ts": recTimeA}},
 				{name: "p2", fields: map[string]string{"partition": "2", "ts": recTimeB}},
 			},
-			liveFields: map[string]string{"partition": "2", "ts": "2026-12-27T10:01:00Z"},
-			exempt:     func(p string) bool { return p == "ts" },
-			wantFits:   []bool{false, true},
+			liveFields:  map[string]string{"partition": "2", "ts": "2026-12-27T10:01:00Z"},
+			exempt:      func(p string) bool { return p == "ts" },
+			wantFits:    []bool{false, true},
+			wantDecided: true,
 		},
 		{
 			name: "constant_uuid",
@@ -51,9 +71,23 @@ func TestFilterOutsideFieldOwners_Table(t *testing.T) {
 				{name: "tA", fields: map[string]string{"tenant_id": uuidA, "ts": recTimeA}},
 				{name: "tB", fields: map[string]string{"tenant_id": uuidB, "ts": recTimeB}},
 			},
-			liveFields: map[string]string{"tenant_id": uuidA, "ts": "2026-12-27T10:00:00Z"},
-			exempt:     func(p string) bool { return p == "ts" },
-			wantFits:   []bool{true, false},
+			liveFields:  map[string]string{"tenant_id": uuidA, "ts": "2026-12-27T10:00:00Z"},
+			exempt:      func(p string) bool { return p == "ts" },
+			wantFits:    []bool{true, false},
+			wantDecided: true,
+		},
+		{
+			name: "constant_uuid_with_overlapping_counter",
+			cands: []recCand{
+				{name: "uA1", fields: map[string]string{"tenant_id": uuidA, "jobs": "1", "ts": recTimeA}},
+				{name: "uA2", fields: map[string]string{"tenant_id": uuidA, "jobs": "2", "ts": recTimeB}},
+				{name: "uB3", fields: map[string]string{"tenant_id": uuidB, "jobs": "3", "ts": recTimeC}},
+				{name: "uB4", fields: map[string]string{"tenant_id": uuidB, "jobs": "4", "ts": recTimeD}},
+			},
+			liveFields:  map[string]string{"tenant_id": uuidA, "jobs": "3", "ts": "2026-12-27T10:05:00Z"},
+			exempt:      func(p string) bool { return p == "ts" },
+			wantFits:    []bool{true, true, false, false},
+			wantDecided: true,
 		},
 		{
 			name: "hex_id",
@@ -61,8 +95,9 @@ func TestFilterOutsideFieldOwners_Table(t *testing.T) {
 				{name: "hA", fields: map[string]string{"shard_hex": hexA}},
 				{name: "hB", fields: map[string]string{"shard_hex": hexB}},
 			},
-			liveFields: map[string]string{"shard_hex": hexB},
-			wantFits:   []bool{false, true},
+			liveFields:  map[string]string{"shard_hex": hexB},
+			wantFits:    []bool{false, true},
+			wantDecided: true,
 		},
 		{
 			name: "raw_16_bytes",
@@ -70,8 +105,9 @@ func TestFilterOutsideFieldOwners_Table(t *testing.T) {
 				{name: "bA", fields: map[string]string{"digest": raw16A}},
 				{name: "bB", fields: map[string]string{"digest": raw16B}},
 			},
-			liveFields: map[string]string{"digest": raw16B},
-			wantFits:   []bool{false, true},
+			liveFields:  map[string]string{"digest": raw16B},
+			wantFits:    []bool{false, true},
+			wantDecided: true,
 		},
 		{
 			name: "plain_word",
@@ -79,8 +115,9 @@ func TestFilterOutsideFieldOwners_Table(t *testing.T) {
 				{name: "wA", fields: map[string]string{"worker": "mailer", "seq": "1"}},
 				{name: "wB", fields: map[string]string{"worker": "billing", "seq": "2"}},
 			},
-			liveFields: map[string]string{"worker": "mailer", "seq": "99"},
-			wantFits:   []bool{true, false},
+			liveFields:  map[string]string{"worker": "mailer", "seq": "99"},
+			wantFits:    []bool{true, false},
+			wantDecided: true,
 		},
 		{
 			name: "moved_time_exempt_even_on_coincident_value",
@@ -88,9 +125,10 @@ func TestFilterOutsideFieldOwners_Table(t *testing.T) {
 				{name: "m1", fields: map[string]string{"worker": "mailer", "ts": recTimeA}},
 				{name: "m2", fields: map[string]string{"worker": "mailer", "ts": recTimeB}},
 			},
-			liveFields: map[string]string{"worker": "mailer", "ts": recTimeA},
-			exempt:     func(p string) bool { return p == "ts" },
-			wantFits:   []bool{true, true},
+			liveFields:  map[string]string{"worker": "mailer", "ts": recTimeA},
+			exempt:      func(p string) bool { return p == "ts" },
+			wantFits:    []bool{true, true},
+			wantDecided: false,
 		},
 		{
 			name: "new_id_nobody_has_does_not_exclude",
@@ -98,8 +136,9 @@ func TestFilterOutsideFieldOwners_Table(t *testing.T) {
 				{name: "j1", fields: map[string]string{"job_id": uuidA}},
 				{name: "j2", fields: map[string]string{"job_id": uuidB}},
 			},
-			liveFields: map[string]string{"job_id": uuidNew},
-			wantFits:   []bool{true, true},
+			liveFields:  map[string]string{"job_id": uuidNew},
+			wantFits:    []bool{true, true},
+			wantDecided: false,
 		},
 		{
 			name: "marked_field_exempt_does_not_exclude",
@@ -107,9 +146,10 @@ func TestFilterOutsideFieldOwners_Table(t *testing.T) {
 				{name: "mk1", fields: map[string]string{"trace_id": "trace-1", "worker": "mailer"}},
 				{name: "mk2", fields: map[string]string{"trace_id": "trace-2", "worker": "mailer"}},
 			},
-			liveFields: map[string]string{"trace_id": "trace-1", "worker": "mailer"},
-			exempt:     func(p string) bool { return p == "trace_id" },
-			wantFits:   []bool{true, true},
+			liveFields:  map[string]string{"trace_id": "trace-1", "worker": "mailer"},
+			exempt:      func(p string) bool { return p == "trace_id" },
+			wantFits:    []bool{true, true},
+			wantDecided: false,
 		},
 		{
 			name: "receipt_field_exempt_does_not_exclude",
@@ -117,9 +157,10 @@ func TestFilterOutsideFieldOwners_Table(t *testing.T) {
 				{name: "rc1", fields: map[string]string{"etag": "v1", "key": "cfg"}},
 				{name: "rc2", fields: map[string]string{"etag": "v2", "key": "cfg"}},
 			},
-			liveFields: map[string]string{"etag": "v1", "key": "cfg"},
-			exempt:     func(p string) bool { return p == "etag" },
-			wantFits:   []bool{true, true},
+			liveFields:  map[string]string{"etag": "v1", "key": "cfg"},
+			exempt:      func(p string) bool { return p == "etag" },
+			wantFits:    []bool{true, true},
+			wantDecided: false,
 		},
 		{
 			name: "value_equal_in_two_recordings_both_fit_third_excluded",
@@ -128,48 +169,216 @@ func TestFilterOutsideFieldOwners_Table(t *testing.T) {
 				{name: "b1", fields: map[string]string{"partition": "2", "seq": "11"}},
 				{name: "a2", fields: map[string]string{"partition": "1", "seq": "12"}},
 			},
-			liveFields: map[string]string{"partition": "1", "seq": "99"},
-			wantFits:   []bool{true, false, true},
+			liveFields:  map[string]string{"partition": "1", "seq": "99"},
+			wantFits:    []bool{true, false, true},
+			wantDecided: true,
 		},
 		{
-			name: "single_candidate_always_fits",
+			name: "single_candidate_always_fits_without_reading",
 			cands: []recCand{
 				{name: "only", fields: map[string]string{"partition": "1"}},
 			},
-			liveFields: map[string]string{"partition": "2"},
-			wantFits:   []bool{true},
+			liveFields:  map[string]string{"partition": "2"},
+			wantFits:    []bool{true},
+			wantDecided: false,
+		},
+		{
+			name: "overlapping_counter_with_moving_time_exempt",
+			cands: []recCand{
+				{name: "p1_j1", fields: map[string]string{"partition": "1", "jobs": "1", "ts": recTimeA}},
+				{name: "p1_j2", fields: map[string]string{"partition": "1", "jobs": "2", "ts": recTimeB}},
+				{name: "p2_j3", fields: map[string]string{"partition": "2", "jobs": "3", "ts": recTimeC}},
+				{name: "p2_j4", fields: map[string]string{"partition": "2", "jobs": "4", "ts": recTimeD}},
+			},
+			liveFields:  map[string]string{"partition": "1", "jobs": "3", "ts": "2026-12-27T10:00:00Z"},
+			exempt:      func(p string) bool { return p == "ts" },
+			wantFits:    []bool{true, true, false, false},
+			wantDecided: true,
+		},
+		{
+			name: "overlapping_counter_with_unexempt_moving_time_coinciding_p2",
+			cands: []recCand{
+				{name: "p1_j1", fields: map[string]string{"partition": "1", "jobs": "1", "ts": recTimeA}},
+				{name: "p1_j2", fields: map[string]string{"partition": "1", "jobs": "2", "ts": recTimeB}},
+				{name: "p2_j3", fields: map[string]string{"partition": "2", "jobs": "3", "ts": recTimeC}},
+				{name: "p2_j4", fields: map[string]string{"partition": "2", "jobs": "4", "ts": recTimeD}},
+			},
+			liveFields:  map[string]string{"partition": "1", "jobs": "3", "ts": recTimeC},
+			wantFits:    []bool{true, true, false, false},
+			wantDecided: true,
+		},
+		{
+			name: "A_A_B_overlapping_counter_live_A_hits_B_counter",
+			cands: []recCand{
+				{name: "a1", fields: map[string]string{"partition": "1", "jobs": "1"}},
+				{name: "a2", fields: map[string]string{"partition": "1", "jobs": "2"}},
+				{name: "b1", fields: map[string]string{"partition": "2", "jobs": "3"}},
+			},
+			liveFields:  map[string]string{"partition": "1", "jobs": "3"},
+			wantFits:    []bool{true, true, false},
+			wantDecided: true,
+		},
+		{
+			name: "A_A_B_overlapping_counter_live_B_hits_A_counter",
+			cands: []recCand{
+				{name: "a1", fields: map[string]string{"partition": "1", "jobs": "1"}},
+				{name: "a2", fields: map[string]string{"partition": "1", "jobs": "2"}},
+				{name: "b1", fields: map[string]string{"partition": "2", "jobs": "3"}},
+			},
+			liveFields:  map[string]string{"partition": "2", "jobs": "1"},
+			wantFits:    []bool{false, false, true},
+			wantDecided: true,
+		},
+		{
+			name: "A_A_B_duplicate_counter_abstain_never_refuses",
+			cands: []recCand{
+				{name: "a1", fields: map[string]string{"partition": "1", "jobs": "1"}},
+				{name: "a2", fields: map[string]string{"partition": "1", "jobs": "2"}},
+				{name: "b1", fields: map[string]string{"partition": "2", "jobs": "2"}},
+			},
+			liveFields:  map[string]string{"partition": "2", "jobs": "1"},
+			wantFits:    []bool{true, true, true},
+			wantDecided: false,
+		},
+		{
+			name: "one_recording_per_worker_overlapping_counter_not_decided",
+			cands: []recCand{
+				{name: "p1", fields: map[string]string{"partition": "1", "jobs": "1"}},
+				{name: "p2", fields: map[string]string{"partition": "2", "jobs": "2"}},
+			},
+			liveFields:  map[string]string{"partition": "1", "jobs": "2"},
+			wantFits:    []bool{true, true},
+			wantDecided: false,
+		},
+		{
+			name: "one_recording_per_worker_overlapping_counter_with_shared_const_not_decided",
+			cands: []recCand{
+				{name: "p1", fields: map[string]string{"env": "prod", "partition": "1", "jobs": "1"}},
+				{name: "p2", fields: map[string]string{"env": "prod", "partition": "2", "jobs": "2"}},
+			},
+			liveFields:  map[string]string{"env": "prod", "partition": "1", "jobs": "2"},
+			wantFits:    []bool{true, true},
+			wantDecided: false,
+		},
+		{
+			name: "parser_pre_filtered_non_fitting_worker_excluded_upstream",
+			cands: []recCand{
+				// Only recordings that already fit by the parser's own rules
+				// (worker=mailer) enter the filter; another worker's recording
+				// carrying jobs=3 is excluded upstream and never owns jobs=3.
+				{name: "mailer1", fields: map[string]string{"worker": "mailer", "jobs": "1"}},
+				{name: "mailer2", fields: map[string]string{"worker": "mailer", "jobs": "2"}},
+			},
+			liveFields:  map[string]string{"worker": "mailer", "jobs": "3"},
+			wantFits:    []bool{true, true},
+			wantDecided: false,
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			readCounts := make([]int, len(tc.cands))
-			byName := make(map[string]int, len(tc.cands))
-			for i, c := range tc.cands {
-				byName[c.name] = i
-			}
-			got := FilterOutsideFieldOwners(
+			queriedPaths := make(map[string]int)
+			got, decided := FilterOutsideFieldOwners(
 				tc.cands,
-				func(c recCand) map[string]string {
-					readCounts[byName[c.name]]++
-					return c.fields
+				func(c recCand, path string) (string, bool) {
+					queriedPaths[path]++
+					v, ok := c.fields[path]
+					return v, ok
 				},
 				tc.liveFields,
 				tc.exempt,
 			)
+			if decided != tc.wantDecided {
+				t.Fatalf("FilterOutsideFieldOwners(%s) decided=%v, want %v (fits=%v)", tc.name, decided, tc.wantDecided, got)
+			}
 			if !slices.Equal(got, tc.wantFits) {
-				t.Fatalf("FilterOutsideFieldOwners(%s) = %v, want %v", tc.name, got, tc.wantFits)
+				t.Fatalf("FilterOutsideFieldOwners(%s) fits=%v, want %v", tc.name, got, tc.wantFits)
 			}
-			maxExpectedReads := 1
-			if len(tc.cands) <= 1 {
-				maxExpectedReads = 0
+			if len(tc.cands) < 2 && len(queriedPaths) > 0 {
+				t.Fatalf("valueAt called for len(cands)=%d: %v", len(tc.cands), queriedPaths)
 			}
-			for i, cnt := range readCounts {
-				if cnt > maxExpectedReads {
-					t.Fatalf("candidate %d (%s) fieldsOf called %d times, want <= %d", i, tc.cands[i].name, cnt, maxExpectedReads)
+			for p := range queriedPaths {
+				if _, inLive := tc.liveFields[p]; !inLive {
+					t.Fatalf("valueAt queried non-live path %q", p)
+				}
+				if tc.exempt != nil && tc.exempt(p) {
+					t.Fatalf("valueAt queried exempt path %q", p)
 				}
 			}
 		})
+	}
+}
+
+func TestFilterOutsideFieldOwners_OverlappingCounterAllOrders(t *testing.T) {
+	type recCand struct {
+		partition string
+		jobs      string
+		ts        string
+	}
+	base := []recCand{
+		{partition: "1", jobs: "1", ts: "2026-12-26T10:00:00Z"},
+		{partition: "1", jobs: "2", ts: "2026-12-26T10:01:00Z"},
+		{partition: "2", jobs: "3", ts: "2026-12-26T10:02:00Z"},
+		{partition: "2", jobs: "4", ts: "2026-12-26T10:03:00Z"},
+	}
+
+	// Generate all 24 permutations of the 4 recordings.
+	var perms [][]int
+	var permute func([]int, int)
+	permute = func(a []int, k int) {
+		if k == len(a) {
+			cp := make([]int, len(a))
+			copy(cp, a)
+			perms = append(perms, cp)
+			return
+		}
+		for i := k; i < len(a); i++ {
+			a[k], a[i] = a[i], a[k]
+			permute(a, k+1)
+			a[k], a[i] = a[i], a[k]
+		}
+	}
+	permute([]int{0, 1, 2, 3}, 0)
+	if len(perms) != 24 {
+		t.Fatalf("expected 24 permutations, got %d", len(perms))
+	}
+
+	for _, withTime := range []bool{false, true} {
+		for pi, perm := range perms {
+			ordered := make([]recCand, len(perm))
+			wantFits := make([]bool, len(perm))
+			for i, idx := range perm {
+				ordered[i] = base[idx]
+				wantFits[i] = base[idx].partition == "1"
+			}
+			live := map[string]string{"partition": "1", "jobs": "3"}
+			var exempt func(string) bool
+			if withTime {
+				live["ts"] = "2026-12-27T10:05:00Z"
+				exempt = func(p string) bool { return p == "ts" }
+			}
+			got, decided := FilterOutsideFieldOwners(
+				ordered,
+				func(c recCand, path string) (string, bool) {
+					switch path {
+					case "partition":
+						return c.partition, true
+					case "jobs":
+						return c.jobs, true
+					case "ts":
+						return c.ts, true
+					default:
+						return "", false
+					}
+				},
+				live,
+				exempt,
+			)
+			if !decided || !slices.Equal(got, wantFits) {
+				t.Fatalf("withTime=%v perm#%d (%v): got=(%v, %v), want=(%v, true)",
+					withTime, pi, perm, got, decided, wantFits)
+			}
+		}
 	}
 }
 
@@ -200,60 +409,61 @@ func TestFilterOutsideFieldOwners_OrderBAAB_WithDecideOutsideChangedCall(t *test
 	} {
 		t.Run(mode.name, func(t *testing.T) {
 			db := newStubOutsideWriteDB(sched, 0, true, true)
+			// Recorded: A has jobs 1, 2; B has jobs 3, 4.
 			cohort := []stagedRec{
 				{
 					mk:     makeKindDataMock(mode.name+"-a1", base.Add(1*time.Second), `{"worker":"A","n":1}`),
-					fields: map[string]string{mode.key: mode.valA, "ts": base.Add(1 * time.Second).Format(time.RFC3339), "seq": "1"},
+					fields: map[string]string{mode.key: mode.valA, "ts": base.Add(1 * time.Second).Format(time.RFC3339), "jobs": "1"},
 				},
 				{
 					mk:     makeKindDataMock(mode.name+"-b1", base.Add(2*time.Second), `{"worker":"B","n":1}`),
-					fields: map[string]string{mode.key: mode.valB, "ts": base.Add(2 * time.Second).Format(time.RFC3339), "seq": "2"},
+					fields: map[string]string{mode.key: mode.valB, "ts": base.Add(2 * time.Second).Format(time.RFC3339), "jobs": "3"},
 				},
 				{
 					mk:     makeKindDataMock(mode.name+"-a2", base.Add(3*time.Second), `{"worker":"A","n":2}`),
-					fields: map[string]string{mode.key: mode.valA, "ts": base.Add(3 * time.Second).Format(time.RFC3339), "seq": "3"},
+					fields: map[string]string{mode.key: mode.valA, "ts": base.Add(3 * time.Second).Format(time.RFC3339), "jobs": "2"},
 				},
 				{
 					mk:     makeKindDataMock(mode.name+"-b2", base.Add(4*time.Second), `{"worker":"B","n":2}`),
-					fields: map[string]string{mode.key: mode.valB, "ts": base.Add(4 * time.Second).Format(time.RFC3339), "seq": "4"},
+					fields: map[string]string{mode.key: mode.valB, "ts": base.Add(4 * time.Second).Format(time.RFC3339), "jobs": "4"},
 				},
 			}
 			used := make(map[string]bool)
 
-			// Call order: B, A, A, B (plus 1 extra A and 1 extra B that must refuse).
+			// Call order: B, A, A, B with counters that overlap the OTHER
+			// worker's recorded counter values (B sends jobs=1, A sends jobs=3),
+			// plus 1 extra A and 1 extra B that must refuse.
 			steps := []struct {
 				val      string
+				jobs     string
 				wantMock string
 				wantRef  bool
 			}{
-				{val: mode.valB, wantMock: mode.name + "-b1"},
-				{val: mode.valA, wantMock: mode.name + "-a1"},
-				{val: mode.valA, wantMock: mode.name + "-a2"},
-				{val: mode.valB, wantMock: mode.name + "-b2"},
-				{val: mode.valA, wantRef: true},
-				{val: mode.valB, wantRef: true},
+				{val: mode.valB, jobs: "1", wantMock: mode.name + "-b1"},
+				{val: mode.valA, jobs: "3", wantMock: mode.name + "-a1"},
+				{val: mode.valA, jobs: "4", wantMock: mode.name + "-a2"},
+				{val: mode.valB, jobs: "2", wantMock: mode.name + "-b2"},
+				{val: mode.valA, jobs: "3", wantRef: true},
+				{val: mode.valB, jobs: "1", wantRef: true},
 			}
 
 			for stepIdx, st := range steps {
-				reads := make(map[string]int, len(cohort))
 				live := map[string]string{
 					mode.key: st.val,
 					"ts":     base.Add(24*time.Hour + time.Duration(stepIdx)*time.Second).Format(time.RFC3339),
-					"seq":    "900" + string(rune('0'+stepIdx)),
+					"jobs":   st.jobs,
 				}
-				fits := FilterOutsideFieldOwners(
+				fits, decided := FilterOutsideFieldOwners(
 					cohort,
-					func(c stagedRec) map[string]string {
-						reads[c.mk.Name]++
-						return c.fields
+					func(c stagedRec, path string) (string, bool) {
+						v, ok := c.fields[path]
+						return v, ok
 					},
 					live,
 					func(p string) bool { return p == "ts" },
 				)
-				for _, c := range cohort {
-					if reads[c.mk.Name] != 1 {
-						t.Fatalf("step %d: candidate %s read %d times, want 1", stepIdx, c.mk.Name, reads[c.mk.Name])
-					}
+				if !decided {
+					t.Fatalf("step %d (%s): expected decided=true, got false", stepIdx, st.val)
 				}
 				fitByName := make(map[string]bool, len(cohort))
 				for i, c := range cohort {
@@ -284,45 +494,156 @@ func TestFilterOutsideFieldOwners_OrderBAAB_WithDecideOutsideChangedCall(t *test
 	}
 }
 
-func TestFilterOutsideFieldOwners_LinearSingleReadAndEdgeCases(t *testing.T) {
-	if got := FilterOutsideFieldOwners[int](nil, nil, map[string]string{"a": "1"}, nil); got != nil {
-		t.Fatalf("empty candidates: got %v, want nil", got)
+func TestFilterOutsideFieldOwners_WideFieldsOver64AndEdgeCases(t *testing.T) {
+	if got, dec := FilterOutsideFieldOwners[int](nil, nil, map[string]string{"a": "1"}, nil); got != nil || dec {
+		t.Fatalf("empty candidates: got (%v, %v), want (nil, false)", got, dec)
 	}
-	if got := FilterOutsideFieldOwners([]int{1, 2}, nil, map[string]string{"a": "1"}, nil); !slices.Equal(got, []bool{true, true}) {
-		t.Fatalf("nil fieldsOf: got %v, want [true true]", got)
+	if got, dec := FilterOutsideFieldOwners([]int{1, 2}, nil, map[string]string{"a": "1"}, nil); !slices.Equal(got, []bool{true, true}) || dec {
+		t.Fatalf("nil valueAt: got (%v, %v), want ([true true], false)", got, dec)
 	}
-	if got := FilterOutsideFieldOwners([]int{1, 2}, func(int) map[string]string { t.Fatal("must not read when all liveFields exempt"); return nil }, map[string]string{"ts": "now"}, func(p string) bool { return p == "ts" }); !slices.Equal(got, []bool{true, true}) {
-		t.Fatalf("all exempt: got %v, want [true true]", got)
+	if got, dec := FilterOutsideFieldOwners(
+		[]int{1, 2},
+		func(int, string) (string, bool) {
+			t.Fatal("must not read when all liveFields exempt")
+			return "", false
+		},
+		map[string]string{"ts": "now"},
+		func(p string) bool { return p == "ts" },
+	); !slices.Equal(got, []bool{true, true}) || dec {
+		t.Fatalf("all exempt: got (%v, %v), want ([true true], false)", got, dec)
 	}
 
-	const n = 2000
-	cands := make([]int, n)
-	reads := make([]int, n)
-	for i := range cands {
-		cands[i] = i
+	// Wide path (> 64 active live fields): verify Pass 1 and Pass 2 fallback.
+	type wideRec struct {
+		partition string
+		jobs      string
 	}
-	got := FilterOutsideFieldOwners(
+	cands := []wideRec{
+		{partition: "1", jobs: "1"},
+		{partition: "1", jobs: "2"},
+		{partition: "2", jobs: "3"},
+		{partition: "2", jobs: "4"},
+	}
+	live := make(map[string]string, 70)
+	for i := 0; i < 68; i++ {
+		live[fmt.Sprintf("k%02d", i)] = "common"
+	}
+	live["partition"] = "1"
+	live["jobs"] = "3"
+
+	got, dec := FilterOutsideFieldOwners(
 		cands,
-		func(i int) map[string]string {
-			reads[i]++
-			if i%2 == 0 {
-				return map[string]string{"partition": "1", "ts": "old"}
+		func(c wideRec, path string) (string, bool) {
+			switch path {
+			case "partition":
+				return c.partition, true
+			case "jobs":
+				return c.jobs, true
+			default:
+				return "common", true
 			}
-			return map[string]string{"partition": "2", "ts": "old"}
 		},
-		map[string]string{"partition": "2", "ts": "new"},
-		func(p string) bool { return p == "ts" },
+		live,
+		nil,
 	)
-	if len(got) != n {
-		t.Fatalf("len(got) = %d, want %d", len(got), n)
+	want := []bool{true, true, false, false}
+	if !dec || !slices.Equal(got, want) {
+		t.Fatalf("wide (>64 fields) Pass 2: got (%v, %v), want (%v, true)", got, dec, want)
 	}
-	for i := 0; i < n; i++ {
-		if reads[i] != 1 {
-			t.Fatalf("candidate %d read %d times, want 1", i, reads[i])
+}
+
+func TestFilterOutsideFieldOwners_Scale11000Recordings200ChangedWritesBudget(t *testing.T) {
+	const (
+		nRecordings = 11000
+		nCalls      = 200
+	)
+	type rec struct {
+		partition string
+		jobs      string
+		ts        string
+	}
+	cands := make([]rec, nRecordings)
+	for i := 0; i < nRecordings; i++ {
+		p := "1"
+		if i%2 == 1 {
+			p = "2"
 		}
-		want := i%2 == 1
-		if got[i] != want {
-			t.Fatalf("got[%d] = %v, want %v", i, got[i], want)
+		cands[i] = rec{
+			partition: p,
+			jobs:      strconv.Itoa(i + 1),
+			ts:        "2026-12-26T10:00:00Z",
 		}
+	}
+	valueAt := func(c rec, path string) (string, bool) {
+		switch path {
+		case "partition":
+			return c.partition, true
+		case "jobs":
+			return c.jobs, true
+		case "ts":
+			return c.ts, true
+		default:
+			return "", false
+		}
+	}
+	exempt := func(p string) bool { return p == "ts" }
+
+	calls := make([]map[string]string, nCalls)
+	for i := 0; i < nCalls; i++ {
+		p := "1"
+		if i%2 == 1 {
+			p = "2"
+		}
+		calls[i] = map[string]string{
+			"partition": p,
+			"jobs":      strconv.Itoa(nRecordings + 1000 + i),
+			"ts":        "2026-12-27T10:00:00Z",
+		}
+	}
+
+	// Baseline without the owner filter (plain scan over candidates).
+	baseStart := time.Now()
+	baseKept := 0
+	for i := 0; i < nCalls; i++ {
+		for j := range cands {
+			if cands[j].partition != "" {
+				baseKept++
+			}
+		}
+	}
+	baseDur := time.Since(baseStart)
+
+	// With FilterOutsideFieldOwners (200 changed writes at 11,000 recordings).
+	filtStart := time.Now()
+	filtKept := 0
+	for i := 0; i < nCalls; i++ {
+		fits, decided := FilterOutsideFieldOwners(cands, valueAt, calls[i], exempt)
+		if !decided {
+			t.Fatalf("call %d: expected decided=true", i)
+		}
+		wantParity := i % 2
+		for j, ok := range fits {
+			if ok != (j%2 == wantParity) {
+				t.Fatalf("call %d cand %d: got %v, want %v", i, j, ok, j%2 == wantParity)
+			}
+			if ok {
+				filtKept++
+			}
+		}
+	}
+	filtDur := time.Since(filtStart)
+	if baseKept == 0 || filtKept != nCalls*(nRecordings/2) {
+		t.Fatalf("unexpected kept counts: base=%d filt=%d", baseKept, filtKept)
+	}
+
+	basePerCall := baseDur / nCalls
+	filtPerCall := filtDur / nCalls
+	deltaPerCall := filtPerCall - basePerCall
+	t.Logf("11000 recs x 200 changed writes: baseline=%v/call with_filter=%v/call delta=%v/call (race=%v)",
+		basePerCall, filtPerCall, deltaPerCall, outsideFieldOwnersRaceDetectorOn())
+
+	if !outsideFieldOwnersRaceDetectorOn() && deltaPerCall > 200*time.Microsecond {
+		t.Fatalf("owner filter overhead %v/call exceeds 200us budget (baseline=%v/call with_filter=%v/call)",
+			deltaPerCall, basePerCall, filtPerCall)
 	}
 }
