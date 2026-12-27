@@ -218,8 +218,9 @@ func (db *TreeDb) noteBootMetaLocked(key interface{}, obj interface{}) {
 			mk.IsProtocolPhase() ||
 			isAppStartNoDataAck(mk) ||
 			(mk.Spec.Fault != nil && mk.Spec.Fault.OpenAtStop) ||
+			models.IsStagedAtStaging(mk) ||
+			models.IsCarryOver(mk) ||
 			reqT.IsZero() ||
-			(resT.IsZero() && models.IsAnswerPlaced(mk)) ||
 			(!resT.IsZero() && resT.Before(reqT)) {
 			db.bootHasExempt = true
 		}

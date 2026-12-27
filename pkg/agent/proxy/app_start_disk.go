@@ -106,21 +106,22 @@ type appStartDiskKeyEntry struct {
 }
 
 type appStartDiskKeyCache struct {
-	mu      sync.RWMutex
-	epoch   uint64
-	setGen  uint64
-	entries map[appStartDiskKeyCacheKey][]appStartDiskKeyEntry
+	mu          sync.RWMutex
+	epoch       uint64
+	setGen      uint64
+	admittedGen uint64
+	entries     map[appStartDiskKeyCacheKey][]appStartDiskKeyEntry
 }
 
 // appStartDiskKeyCacheHits counts O(1) cached RangeAppStartByKeys hits for
 // unit tests and benchmarks.
 var appStartDiskKeyCacheHits atomic.Uint64
 
-func (m *MockManager) lookupAppStartDiskKeyCache(epoch, setGen uint64, key appStartDiskKeyCacheKey) ([]appStartDiskKeyEntry, bool) {
+func (m *MockManager) lookupAppStartDiskKeyCache(epoch, setGen, admittedGen uint64, key appStartDiskKeyCacheKey) ([]appStartDiskKeyEntry, bool) {
 	m.exact.recorded.mu.Lock()
 	cache := m.exact.recorded.diskKeyCache
 	m.exact.recorded.mu.Unlock()
-	if cache == nil || cache.epoch != epoch || cache.setGen != setGen {
+	if cache == nil || cache.epoch != epoch || cache.setGen != setGen || cache.admittedGen != admittedGen {
 		return nil, false
 	}
 	cache.mu.RLock()
@@ -129,17 +130,18 @@ func (m *MockManager) lookupAppStartDiskKeyCache(epoch, setGen uint64, key appSt
 	return entries, ok
 }
 
-func (m *MockManager) storeAppStartDiskKeyCache(epoch, setGen uint64, key appStartDiskKeyCacheKey, entries []appStartDiskKeyEntry) {
+func (m *MockManager) storeAppStartDiskKeyCache(epoch, setGen, admittedGen uint64, key appStartDiskKeyCacheKey, entries []appStartDiskKeyEntry) {
 	if len(entries) > maxAppStartDiskKeySliceLen {
 		return
 	}
 	m.exact.recorded.mu.Lock()
 	cache := m.exact.recorded.diskKeyCache
-	if cache == nil || cache.epoch != epoch || cache.setGen != setGen {
+	if cache == nil || cache.epoch != epoch || cache.setGen != setGen || cache.admittedGen != admittedGen {
 		cache = &appStartDiskKeyCache{
-			epoch:   epoch,
-			setGen:  setGen,
-			entries: make(map[appStartDiskKeyCacheKey][]appStartDiskKeyEntry, 16),
+			epoch:       epoch,
+			setGen:      setGen,
+			admittedGen: admittedGen,
+			entries:     make(map[appStartDiskKeyCacheKey][]appStartDiskKeyEntry, 16),
 		}
 		m.exact.recorded.diskKeyCache = cache
 	}
@@ -661,6 +663,7 @@ func (m *MockManager) rangeAppStartByKeysIn(v *exactView, kind models.Kind, keys
 		if st == nil || st.epoch != epoch {
 			return false, nil
 		}
+		admittedGen := st.admittedGen.Load()
 		useFast := !bootEarlyStopDisabled.Load()
 		canCache := useFast && len(cleanKeys) <= 4 && (!hasReusable || (v != nil && v.viewID != 0))
 		var cacheKey appStartDiskKeyCacheKey
@@ -680,7 +683,7 @@ func (m *MockManager) rangeAppStartByKeysIn(v *exactView, kind models.Kind, keys
 			if hasReusable && v != nil {
 				cacheKey.reusableViewID = v.viewID
 			}
-			if cached, ok := m.lookupAppStartDiskKeyCache(epoch, setGen, cacheKey); ok {
+			if cached, ok := m.lookupAppStartDiskKeyCache(epoch, setGen, admittedGen, cacheKey); ok {
 				appStartDiskKeyCacheHits.Add(1)
 				for _, entry := range cached {
 					if entry.resLoad != nil {
@@ -796,7 +799,9 @@ func (m *MockManager) rangeAppStartByKeysIn(v *exactView, kind models.Kind, keys
 				return false, nil
 			}
 			if !overflow {
-				m.storeAppStartDiskKeyCache(epoch, setGen, cacheKey, collected)
+				if st.admittedGen.Load() == admittedGen {
+					m.storeAppStartDiskKeyCache(epoch, setGen, admittedGen, cacheKey, collected)
+				}
 				for _, entry := range collected {
 					if !emitEntry(entry) {
 						break
@@ -995,11 +1000,11 @@ func (m *MockManager) appStartPreAdmit(v *exactView, st *outsideState, mk *model
 		if meta.ReqTsNano != 0 && mk.Spec.ReqTimestampMock.UnixNano() != meta.ReqTsNano {
 			return false
 		}
-		st.admitted.LoadOrStore(mk.Name, mk)
+		st.loadOrStoreAdmitted(mk.Name, mk)
 		return true
 	}
 	if st.matchDiskVerified(mk) {
-		st.admitted.LoadOrStore(mk.Name, mk)
+		st.loadOrStoreAdmitted(mk.Name, mk)
 		return true
 	}
 	return m.resolveAppStartDiskMock(v, st, mk) != nil

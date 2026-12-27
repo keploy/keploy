@@ -165,8 +165,6 @@ func (db *TreeDb) bootAppStartValues(
 		!db.bootHasExempt &&
 		db.bootMetaRulesGen == rulesGen &&
 		!hasSessionCalls &&
-		!hasStagedAtStaging &&
-		!hasCarryOver &&
 		isReusable == nil
 	snapGen := db.gen
 	snapDelGen := db.delGen

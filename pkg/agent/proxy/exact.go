@@ -1351,8 +1351,9 @@ type outsideState struct {
 	// in admitted so a subsequent late commit after that recording leaves the
 	// live trees still resolves in this epoch (a mid-epoch addition removed
 	// before anything resolved it is refused, matching the epoch-snapshot rule).
-	staged   map[string]*models.Mock
-	admitted sync.Map
+	staged      map[string]*models.Mock
+	admitted    sync.Map
+	admittedGen atomic.Uint64
 	// verifiedDisk caches lightweight immutable metadata (no payload pointers)
 	// for non-LifetimePerTest recordings decoded by MockManager's own on-disk
 	// rangers during this staging epoch, so app-start admission verifies in
@@ -1802,6 +1803,35 @@ func (st *outsideState) lookupStaged(name string) *models.Mock {
 	return nil
 }
 
+func (st *outsideState) storeAdmitted(name string, mk *models.Mock) {
+	if st == nil || name == "" || mk == nil {
+		return
+	}
+	if prev, loaded := st.admitted.Swap(name, mk); !loaded || prev != mk {
+		st.admittedGen.Add(1)
+	}
+}
+
+func (st *outsideState) loadOrStoreAdmitted(name string, mk *models.Mock) (*models.Mock, bool) {
+	if st == nil || name == "" || mk == nil {
+		return mk, false
+	}
+	actual, loaded := st.admitted.LoadOrStore(name, mk)
+	if !loaded {
+		st.admittedGen.Add(1)
+	}
+	return actual.(*models.Mock), loaded
+}
+
+func (st *outsideState) deleteAdmitted(name string) {
+	if st == nil || name == "" {
+		return
+	}
+	if _, loaded := st.admitted.LoadAndDelete(name); loaded {
+		st.admittedGen.Add(1)
+	}
+}
+
 // noteWindowAdmitted registers mocks inserted into m.unfiltered by
 // UnfilteredWindow (Slide, EnsureCohort, PinKind, AdmitServedMock) into the
 // current staging epoch's admitted set so late commits after a window slide
@@ -1820,7 +1850,7 @@ func (m *MockManager) noteWindowAdmitted(entries []treeBatchEntry) {
 			continue
 		}
 		if st.staged[e.mk.Name] == nil {
-			st.admitted.LoadOrStore(e.mk.Name, e.mk)
+			st.loadOrStoreAdmitted(e.mk.Name, e.mk)
 		}
 	}
 }
@@ -1841,7 +1871,7 @@ func (m *MockManager) notePoolWindowAdmitted(entries []treeBatchEntry) {
 			continue
 		}
 		if st.staged[e.mk.Name] == nil {
-			st.admitted.LoadOrStore(e.mk.Name, e.mk)
+			st.loadOrStoreAdmitted(e.mk.Name, e.mk)
 		}
 	}
 }
@@ -1860,7 +1890,7 @@ func (m *MockManager) forgetPoolWindowAdmitted(names []string) {
 	}
 	for _, name := range names {
 		if name != "" {
-			st.admitted.Delete(name)
+			st.deleteAdmitted(name)
 		}
 	}
 }
@@ -1932,7 +1962,7 @@ func (m *MockManager) resolveOutsideStagedIn(v *exactView, st *outsideState, mk 
 	}
 	if live := m.lookupLiveOutsideMock(mk); live != nil {
 		if st != nil && st.staged[live.Name] == nil {
-			st.admitted.Store(live.Name, live)
+			st.storeAdmitted(live.Name, live)
 		}
 		return live
 	}
@@ -1956,13 +1986,13 @@ func (m *MockManager) resolveOutsideStagedIn(v *exactView, st *outsideState, mk 
 			(v == nil || !v.atAppStart || ((meta.OrigLifetime != models.LifetimePerTest || meta.GlobalIdx < 0) && mk.TestModeInfo.Lifetime != models.LifetimePerTest)) &&
 			(meta.ReqTsNano == 0 || mk.Spec.ReqTimestampMock.UnixNano() == meta.ReqTsNano) {
 			if st != nil && st.matchDiskVerified(mk) {
-				actual, _ := st.admitted.LoadOrStore(mk.Name, mk)
-				return actual.(*models.Mock)
+				actual, _ := st.loadOrStoreAdmitted(mk.Name, mk)
+				return actual
 			}
 			if decoded, decErr := w.store.DecodeOffHeapMeta(meta); decErr == nil && decoded != nil {
 				if st != nil {
-					actual, _ := st.admitted.LoadOrStore(decoded.Name, decoded)
-					return actual.(*models.Mock)
+					actual, _ := st.loadOrStoreAdmitted(decoded.Name, decoded)
+					return actual
 				}
 				return decoded
 			}
@@ -1971,8 +2001,8 @@ func (m *MockManager) resolveOutsideStagedIn(v *exactView, st *outsideState, mk 
 	if pw := m.activeExactPoolWindow(); pw != nil {
 		if decoded, ok := pw.ResolveOffHeap(mk); ok {
 			if st != nil {
-				actual, _ := st.admitted.LoadOrStore(decoded.Name, decoded)
-				return actual.(*models.Mock)
+				actual, _ := st.loadOrStoreAdmitted(decoded.Name, decoded)
+				return actual
 			}
 			return decoded
 		}
@@ -8856,8 +8886,8 @@ func (m *MockManager) resolveAppStartDiskMock(v *exactView, st *outsideState, mk
 		return nil
 	}
 	if st != nil && st.matchDiskVerified(mk) {
-		actual, _ := st.admitted.LoadOrStore(mk.Name, mk)
-		return actual.(*models.Mock)
+		actual, _ := st.loadOrStoreAdmitted(mk.Name, mk)
+		return actual
 	}
 	m.exact.ofKind.mu.Lock()
 	src := m.exact.ofKind.staged
@@ -8895,8 +8925,8 @@ func (m *MockManager) resolveAppStartDiskMock(v *exactView, st *outsideState, mk
 		return nil
 	}
 	if st != nil {
-		actual, _ := st.admitted.LoadOrStore(found.Name, found)
-		return actual.(*models.Mock)
+		actual, _ := st.loadOrStoreAdmitted(found.Name, found)
+		return actual
 	}
 	return found
 }
