@@ -547,10 +547,11 @@ func TestStreamWindowOutsideChangedCall_RandomParity_TwoLogins_TwoDatabases_Memo
 
 	for step := 0; step < totalSteps; step++ {
 		inOpenTest := false
-		if step == 25 {
+		switch step {
+		case 25:
 			mmMem.ServeExactTest("test-2", nil)
 			mmDisk.ServeExactTest("test-2", nil)
-		} else if step == 42 {
+		case 42:
 			mmMem.ServeExactPool("gap-2", poolNames)
 			mmDisk.ServeExactPool("gap-2", poolNames)
 		}
