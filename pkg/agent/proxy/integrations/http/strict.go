@@ -381,7 +381,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 					}
 				}
 				if !isReadOnlyOrLookupHTTPInput(input) {
-					kept := fits[:0]
+					kept := make([]*models.Mock, 0, len(fits))
 					for _, fm := range fits {
 						if skipLaterPauseConcurrentHTTPWrite(mockDb, input, fm) {
 							continue

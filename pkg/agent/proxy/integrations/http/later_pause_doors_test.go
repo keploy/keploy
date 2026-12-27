@@ -3,7 +3,10 @@ package http
 import (
 	"bytes"
 	"context"
+	"fmt"
 	nethttp "net/http"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,10 +23,59 @@ import (
 // later test window [t2Start..t2End].
 type laterPauseDoorsMockDb struct {
 	soleOwnWriteTestMockDb
+	mu         sync.Mutex
 	sched      *models.WindowSchedule
 	curPause   int
 	winEnd     time.Time
 	concurrent map[string]bool
+	stagingGen uint64
+}
+
+func (db *laterPauseDoorsMockDb) GetFilteredMocks() ([]*models.Mock, error) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	var out []*models.Mock
+	for _, m := range db.filtered {
+		if !db.consumed[m.Name] {
+			out = append(out, m)
+		}
+	}
+	return out, nil
+}
+func (db *laterPauseDoorsMockDb) DeleteFilteredMock(m models.Mock) bool {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if db.consumed == nil {
+		db.consumed = make(map[string]bool)
+	}
+	if db.consumed[m.Name] {
+		return false
+	}
+	db.consumed[m.Name] = true
+	return true
+}
+func (db *laterPauseDoorsMockDb) MarkMockAsUsed(m models.Mock) bool {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if db.consumed == nil {
+		db.consumed = make(map[string]bool)
+	}
+	if db.consumed[m.Name] {
+		return false
+	}
+	db.consumed[m.Name] = true
+	return true
+}
+func (db *laterPauseDoorsMockDb) StagingGeneration() uint64 {
+	return db.stagingGen
+}
+func (db *laterPauseDoorsMockDb) StagingGenerationByKind(models.Kind) uint64 {
+	return db.stagingGen
+}
+func (db *laterPauseDoorsMockDb) MockSpent(name string) bool {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	return db.consumed[name]
 }
 
 func (db *laterPauseDoorsMockDb) ExactServing() bool { return true }
@@ -487,4 +539,150 @@ func TestHTTPLaterPauseDoors_FastIndexDynamicSkipsLaterConcurrent(t *testing.T) 
 		t.Fatalf("fast-index dynamic: got served=%v retry=%v err=%v, want %s", served, retry, err, ownDyn.Name)
 	}
 	_ = integrations.RefuseLaterPauseConcurrentChangedWrite
+}
+
+// TestHTTPLaterPauseDoors_UniformPlainCachedSliceNotMutated proves that
+// filtering later-pause Concurrent writes out of marked fits in strict.go
+// never mutates the cached uniformSorted slice shared across calls: 20 equal
+// recordings with a global body noise field and the middle recording from a
+// later pause, across 3 sequential calls and 2 concurrent calls under -race,
+// leave the cached slice identical in length, order, and elements.
+func TestHTTPLaterPauseDoors_UniformPlainCachedSliceNotMutated(t *testing.T) {
+	h, db, t1Start, _, t2Start, _, ownFn := newLaterPauseDoorsFixture(t)
+	h.verify = &atomic.Bool{}
+	db.stagingGen = 1
+
+	const total = 20
+	const midIdx = 10
+	pool := make([]*models.Mock, 0, total)
+	for i := 0; i < total; i++ {
+		name := fmt.Sprintf("uniform-write-%02d", i)
+		var ts time.Time
+		concurrent := false
+		switch {
+		case i < midIdx:
+			ts = t1Start.Add(time.Duration(i+1) * 10 * time.Millisecond)
+			db.ownNames[name] = true
+		case i == midIdx:
+			ts = t2Start.Add(2 * time.Second)
+			concurrent = true
+			db.concurrent[name] = true
+		default:
+			ts = t2Start.Add(3*time.Second + time.Duration(i)*10*time.Millisecond)
+			db.ownNames[name] = true
+		}
+		m := makeDoorMock(
+			name, nethttp.MethodPost, "http://127.0.0.1:8097/orders",
+			"application/json", `{"traceId":"rec-0","item":"pen"}`,
+			200, `{"id":"ok"}`, ts, concurrent,
+		)
+		pool = append(pool, m)
+	}
+	db.filtered = pool
+	db.allMocks = pool
+
+	if !integrations.RefuseLaterPauseConcurrentChangedWrite(db, pool[midIdx]) {
+		t.Fatalf("fixture sanity: middle mock must be a refused later-pause Concurrent write")
+	}
+
+	ctx := context.WithValue(context.WithValue(context.Background(), ownedKey{}, ownFn), storeKey{}, db)
+	bodyNoise := map[string][]string{"traceId": {".*"}}
+	warmReq := makeDoorHTTPReq(t, nethttp.MethodPost, "http://127.0.0.1:8097/orders", "application/json", []byte(`{"traceId":"live-warm","item":"pen"}`))
+	n := h.newStrictNoiseFor(ctx, warmReq, nil, bodyNoise, nil).withSources(db)
+	if !hasGlobalNoiseMarkings(n) {
+		t.Fatalf("fixture sanity: hasGlobalNoiseMarkings(n) must be true")
+	}
+	if !strictFitsMock(ctx, warmReq, liveDestination(ctx, warmReq), pool[0], n) {
+		t.Fatalf("fixture sanity: global body noise traceId must make warmReq fit pool[0]")
+	}
+	if strictFitsMock(ctx, warmReq, liveDestination(ctx, warmReq), pool[0], unmaskedStrictNoise(n)) {
+		t.Fatalf("fixture sanity: unmasked warmReq must NOT fit pool[0]")
+	}
+	if !skipLaterPauseConcurrentHTTPWrite(db, warmReq, pool[midIdx]) {
+		t.Fatalf("fixture sanity: skipLaterPauseConcurrentHTTPWrite must be true for middle mock")
+	}
+	if h.verifying() || isDryMatch(ctx) || n.noiseStrict || n.absent != nil || n.absentNames != nil {
+		t.Fatalf("fixture sanity: unexpected strict fast-path blocker verifying=%v dry=%v strict=%v absent=%v/%v", h.verifying(), isDryMatch(ctx), n.noiseStrict, n.absent != nil, n.absentNames != nil)
+	}
+
+	dynIx := h.dynPoolIx.get(db, pool, n)
+	if dynIx == nil {
+		t.Fatalf("expected cached dynamicPoolBucketIndex")
+	}
+	pk, _ := dynIx.exactPathBucket(nethttp.MethodPost, "/orders", n)
+	cachedBefore, ok := dynIx.uniformPlainBucket(pk)
+	if !ok || len(cachedBefore) != total {
+		t.Fatalf("expected uniformPlainBucket of %d mocks, got ok=%v len=%d", total, ok, len(cachedBefore))
+	}
+	wantNames := make([]string, len(cachedBefore))
+	for i, m := range cachedBefore {
+		wantNames[i] = m.Name
+	}
+	if wantNames[midIdx] != pool[midIdx].Name {
+		t.Fatalf("expected middle mock %s at cached index %d, got %s", pool[midIdx].Name, midIdx, wantNames[midIdx])
+	}
+
+	checkCachedUnchanged := func(stage string) {
+		t.Helper()
+		cachedNow, okNow := dynIx.uniformPlainBucket(pk)
+		if !okNow || len(cachedNow) != len(wantNames) {
+			t.Fatalf("%s: cached uniformPlainBucket ok=%v len=%d, want %d", stage, okNow, len(cachedNow), len(wantNames))
+		}
+		for i, want := range wantNames {
+			if cachedNow[i] == nil || cachedNow[i].Name != want {
+				got := "<nil>"
+				if cachedNow[i] != nil {
+					got = cachedNow[i].Name
+				}
+				t.Fatalf("%s: cached[%d] = %s, want %s (middle mock vanished or tail duplicated)", stage, i, got, want)
+			}
+		}
+	}
+
+	// Three sequential calls differing only in the global noise field.
+	for call := 1; call <= 3; call++ {
+		liveReq := makeDoorHTTPReq(
+			t, nethttp.MethodPost, "http://127.0.0.1:8097/orders", "application/json",
+			[]byte(fmt.Sprintf(`{"traceId":"live-seq-%d","item":"pen"}`, call)),
+		)
+		callN := h.newStrictNoiseFor(ctx, liveReq, nil, bodyNoise, nil).withSources(db)
+		served, _, _, err := h.strictServeKnown(ctx, liveReq, pool, pool, db, callN, true, false, false, true)
+		if err != nil {
+			t.Fatalf("seq call %d: err=%v", call, err)
+		}
+		if served != nil && served.Name == pool[midIdx].Name {
+			t.Fatalf("seq call %d: served later-pause Concurrent mock %s", call, served.Name)
+		}
+		checkCachedUnchanged(fmt.Sprintf("after seq call %d", call))
+	}
+
+	// Two concurrent calls under -race.
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for g := 0; g < 2; g++ {
+		g := g
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			liveReq := makeDoorHTTPReq(
+				t, nethttp.MethodPost, "http://127.0.0.1:8097/orders", "application/json",
+				[]byte(fmt.Sprintf(`{"traceId":"live-conc-%d","item":"pen"}`, g)),
+			)
+			callN := h.newStrictNoiseFor(ctx, liveReq, nil, bodyNoise, nil).withSources(db)
+			served, _, _, err := h.strictServeKnown(ctx, liveReq, pool, pool, db, callN, true, false, false, true)
+			if err != nil {
+				errs <- fmt.Errorf("conc call %d: err=%v", g, err)
+				return
+			}
+			if served != nil && served.Name == pool[midIdx].Name {
+				errs <- fmt.Errorf("conc call %d: served later-pause Concurrent mock %s", g, served.Name)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	checkCachedUnchanged("after concurrent calls")
 }
