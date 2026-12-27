@@ -1720,9 +1720,10 @@ func (m *MockManager) bumpOutsidePoolRevisionKind(kind models.Kind) {
 }
 
 // OutsidePoolRevision implements integrations.OutsidePoolRevisionReader:
-// returns a monotonic non-zero revision for kind that advances only when
-// recordings of kind (or all kinds) are staged/added, restored, or an
-// outside-test view phase changes — never on individual call consumes.
+// returns a monotonic non-zero revision for kind that advances when
+// recordings of kind (or all kinds) are staged/added, restored, an
+// outside-test view phase changes, or an app-start recording is first kept
+// so concurrent callers re-order it behind unused equal start recordings.
 func (m *MockManager) OutsidePoolRevision(kind models.Kind) uint64 {
 	if m.outsidePoolSwapping.Load() > 0 {
 		return integrations.RestagedGeneration

@@ -476,8 +476,14 @@ func getOrBuildWordSkelRouteSnap(ctx context.Context, mockDb integrations.MockMe
 		return nil
 	}
 	if !whole || rangeErr != nil {
-		for _, m := range stagedOf(mockDb) {
-			addMock(m)
+		wholeAll, allErr := integrations.RangeAllRecordedSetRequestsOnly(mockDb, visitWordOrder)
+		if ctx != nil && ctx.Err() != nil {
+			return nil
+		}
+		if !wholeAll || allErr != nil {
+			for _, m := range stagedOf(mockDb) {
+				addMock(m)
+			}
 		}
 	}
 	if len(byRouteMocks) == 0 {

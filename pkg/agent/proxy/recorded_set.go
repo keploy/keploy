@@ -69,8 +69,13 @@ func (m *MockManager) RangeRecordedSetPinned(self integrations.MockMemDb, kind m
 }
 
 func (m *MockManager) rangeRecordedSetPinnedIn(v *exactView, kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	sourceOK, skippedLater, err := m.rangeRecordedSetPinnedTracked(v, kind, visit)
+	return sourceOK && !skippedLater, err
+}
+
+func (m *MockManager) rangeRecordedSetPinnedTracked(v *exactView, kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (sourceOK, skippedLater bool, err error) {
 	if m.closed.Load() || !diskListsKind(kind) {
-		return false, nil
+		return false, false, nil
 	}
 	skipAtAppStart := func(mk *models.Mock) bool {
 		return v != nil && mk != nil && !v.isReusableWorkerMock(mk) && v.isLaterPauseAtAppStart(mk)
@@ -85,7 +90,7 @@ func (m *MockManager) rangeRecordedSetPinnedIn(v *exactView, kind models.Kind, v
 	}
 	m.swapMu.RUnlock()
 	if src == nil {
-		return false, nil
+		return false, false, nil
 	}
 	type item struct {
 		name string
@@ -96,7 +101,7 @@ func (m *MockManager) rangeRecordedSetPinnedIn(v *exactView, kind models.Kind, v
 		seen[mk.Name] = true
 	}
 	var diskItems []item
-	usedIdx, err := src(kind, func(name string, load func() (*models.Mock, error)) bool {
+	usedIdx, srcErr := src(kind, func(name string, load func() (*models.Mock, error)) bool {
 		if seen[name] {
 			return true
 		}
@@ -106,6 +111,7 @@ func (m *MockManager) rangeRecordedSetPinnedIn(v *exactView, kind models.Kind, v
 			wrappedLoad = func() (*models.Mock, error) {
 				mk, lerr := load()
 				if lerr == nil && mk != nil && skipAtAppStart(mk) {
+					skippedLater = true
 					return nil, nil
 				}
 				return mk, lerr
@@ -114,26 +120,33 @@ func (m *MockManager) rangeRecordedSetPinnedIn(v *exactView, kind models.Kind, v
 		diskItems = append(diskItems, item{name: name, load: wrappedLoad})
 		return true
 	})
-	if err != nil || !usedIdx {
-		return false, err
+	if srcErr != nil || !usedIdx {
+		return false, skippedLater, srcErr
 	}
 	for _, mk := range staged {
 		if skipAtAppStart(mk) {
+			skippedLater = true
 			continue
 		}
 		if !visit(mk.Name, func() (*models.Mock, error) { return mk, nil }) {
-			return true, nil
+			return true, skippedLater, nil
 		}
 	}
 	for _, it := range diskItems {
 		if !visit(it.name, it.load) {
-			return true, nil
+			return true, skippedLater, nil
 		}
 	}
-	return true, nil
+	return true, skippedLater, nil
 }
 
 func (m *MockManager) rangeRecordedSetIn(v *exactView, kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool, requestsOnly bool) (bool, error) {
+	var skipped atomic.Bool
+	sourceOK, err := m.rangeRecordedSetTracked(v, kind, visit, requestsOnly, &skipped)
+	return sourceOK && !skipped.Load(), err
+}
+
+func (m *MockManager) rangeRecordedSetTracked(v *exactView, kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool, requestsOnly bool, skipped *atomic.Bool) (bool, error) {
 	if m.closed.Load() || !diskListsKind(kind) {
 		return false, nil
 	}
@@ -160,6 +173,7 @@ func (m *MockManager) rangeRecordedSetIn(v *exactView, kind models.Kind, visit f
 	for _, mk := range staged {
 		seen[mk.Name] = true
 		if skipAtAppStart(mk) {
+			skipped.Store(true)
 			continue
 		}
 		if !visit(mk.Name, func() (*models.Mock, error) { return mk, nil }) {
@@ -177,6 +191,7 @@ func (m *MockManager) rangeRecordedSetIn(v *exactView, kind models.Kind, visit f
 				mk, lerr := load()
 				if lerr == nil && mk != nil {
 					if skipAtAppStart(mk) {
+						skipped.Store(true)
 						return nil, nil
 					}
 					if !requestsOnly {
@@ -380,19 +395,31 @@ func (h *heldScope) RangeRecordedSetPinned(self integrations.MockMemDb, kind mod
 		load func() (*models.Mock, error)
 	}
 	var all []seen
-	whole, err := h.rangeRecordedSetPinnedIn(h.readView(), kind, func(name string, load func() (*models.Mock, error)) bool {
+	sourceOK, skippedLater, err := h.rangeRecordedSetPinnedTracked(h.readView(), kind, func(name string, load func() (*models.Mock, error)) bool {
 		all = append(all, seen{name, load})
 		return true
 	})
-	if !whole || h.moved() {
+	if !sourceOK || h.moved() {
 		return false, err
 	}
+	var diskSkipped bool
 	for _, s := range all {
-		if !visit(s.name, s.load) {
+		wrapped := s.load
+		if !skippedLater {
+			orig := s.load
+			wrapped = func() (*models.Mock, error) {
+				mk, lerr := orig()
+				if lerr == nil && mk == nil {
+					diskSkipped = true
+				}
+				return mk, lerr
+			}
+		}
+		if !visit(s.name, wrapped) {
 			break
 		}
 	}
-	return true, nil
+	return !skippedLater && !diskSkipped && !h.moved(), nil
 }
 
 func (h *heldScope) rangeRecordedSetIn(v *exactView, kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool, requestsOnly bool) (bool, error) {
@@ -401,12 +428,13 @@ func (h *heldScope) rangeRecordedSetIn(v *exactView, kind models.Kind, visit fun
 		load func() (*models.Mock, error)
 	}
 	var all []seen
-	whole, err := h.MockManager.rangeRecordedSetIn(v, kind, func(name string, load func() (*models.Mock, error)) bool {
+	var skipped atomic.Bool
+	sourceOK, err := h.rangeRecordedSetTracked(v, kind, func(name string, load func() (*models.Mock, error)) bool {
 		all = append(all, seen{name, load})
 		return true
-	}, requestsOnly)
+	}, requestsOnly, &skipped)
 	// The manager tells no whole set whenever its source failed.
-	if !whole || h.moved() {
+	if !sourceOK || h.moved() {
 		return false, err
 	}
 	for _, s := range all {
@@ -414,7 +442,7 @@ func (h *heldScope) rangeRecordedSetIn(v *exactView, kind models.Kind, visit fun
 			break
 		}
 	}
-	return true, nil
+	return !skipped.Load() && !h.moved(), nil
 }
 
 // RangeAllRecordedSet forwards to MockManager while h's staging epoch has not

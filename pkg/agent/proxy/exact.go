@@ -2129,8 +2129,13 @@ func (m *MockManager) consumeOutsideOpt(mk *models.Mock, inTest bool, door outsi
 	return verdict
 }
 
+// startKeepBeforeBumpHook is a test-only seam invoked on app-start first-keep
+// right before bumpGapOrder so concurrency tests can deterministically force
+// out-of-order publication across concurrent first-keepers.
+var startKeepBeforeBumpHook atomic.Pointer[func(string)]
+
 func (m *MockManager) consumeOutsideOptAtStart(mk *models.Mock, inTest bool, door outsideRestoreDoor, atAppStart bool) (exactVerdict, bool) {
-	verdict, firstWindow, _, _ := m.consumeOutsideOptAtStartSeq(mk, inTest, door, atAppStart, false, false, 0)
+	verdict, firstWindow, _ := m.consumeOutsideOptAtStartSeq(mk, inTest, door, atAppStart, false, false, 0)
 	return verdict, firstWindow
 }
 
@@ -2190,15 +2195,15 @@ func isAppStartRefusedWrite(st *outsideState, mk *models.Mock) bool {
 	}
 }
 
-func (m *MockManager) consumeOutsideOptAtStartSeq(mk *models.Mock, inTest bool, door outsideRestoreDoor, atAppStart, repeatAtStart, hasCallerSeq bool, callerSeq uint64) (exactVerdict, bool, bool, uint64) {
+func (m *MockManager) consumeOutsideOptAtStartSeq(mk *models.Mock, inTest bool, door outsideRestoreDoor, atAppStart, repeatAtStart, hasCallerSeq bool, callerSeq uint64) (exactVerdict, bool, *outsideState) {
 	st := m.outsideNow()
 	if st == nil {
-		return exactRefused, false, false, 0
+		return exactRefused, false, nil
 	}
 	staged := m.resolveOutsideStaged(st, mk)
 	if staged == nil || staged.Kind != mk.Kind || !staged.Spec.ReqTimestampMock.Equal(mk.Spec.ReqTimestampMock) ||
 		!staged.Spec.ResTimestampMock.Equal(mk.Spec.ResTimestampMock) {
-		return exactRefused, false, false, 0
+		return exactRefused, false, nil
 	}
 	// Evaluate the exact same spent predicate used by reads (outsideSpent)
 	// under spendMu and commit spend sets ONLY once the verdict is served, so
@@ -2211,23 +2216,24 @@ func (m *MockManager) consumeOutsideOptAtStartSeq(mk *models.Mock, inTest bool, 
 	st.spendMu.Lock()
 	if outsideSpent(st, series, trails, mk.Name, inTest, inTest) {
 		st.spendMu.Unlock()
-		return exactRefused, false, false, 0
+		return exactRefused, false, nil
 	}
-	firstKept := false
-	var nextKeepSeq uint64
+	var keptSt *outsideState
 	if !inTest && repeatAtStart && !once && !deliv && !isBootSingleConsume(staged) && !isAppStartRefusedWrite(st, staged) {
 		if keptSeq, wasKept := st.keptAtSeq[mk.Name]; wasKept {
-			if hasCallerSeq && callerSeq < keptSeq {
+			if keptSeq == 0 || (hasCallerSeq && callerSeq < keptSeq) {
 				st.spendMu.Unlock()
-				return exactRefused, false, false, 0
+				return exactRefused, false, nil
 			}
 		} else {
-			nextKeepSeq = m.exact.startKeepSeq.Load() + 1
 			if st.keptAtSeq == nil {
 				st.keptAtSeq = make(map[string]uint64, 8)
 			}
-			st.keptAtSeq[mk.Name] = nextKeepSeq
-			firstKept = true
+			// Sentinel 0 blocks repeats until bumpGapOrder +
+			// bumpOutsidePoolRevisionKind finish and publish a monotonic
+			// sequence via startKeepSeq.Add(1).
+			st.keptAtSeq[mk.Name] = 0
+			keptSt = st
 		}
 	}
 	if once {
@@ -2279,7 +2285,7 @@ func (m *MockManager) consumeOutsideOptAtStartSeq(mk *models.Mock, inTest bool, 
 		}
 	}
 	st.spendMu.Unlock()
-	return exactServed, firstWindow, firstKept, nextKeepSeq
+	return exactServed, firstWindow, keptSt
 }
 
 // isStartupBandMock reports whether mk belongs to the set's reusable startup
@@ -2408,8 +2414,8 @@ func (m *MockManager) checkOutsideKeepingSeq(mk *models.Mock, atAppStart, hasCal
 		st.spendMu.Unlock()
 		return exactRefused, nil
 	}
-	if hasCallerSeq {
-		if keptSeq, ok := st.keptAtSeq[mk.Name]; ok && callerSeq < keptSeq {
+	if keptSeq, ok := st.keptAtSeq[mk.Name]; ok {
+		if keptSeq == 0 || (hasCallerSeq && callerSeq < keptSeq) {
 			st.spendMu.Unlock()
 			return exactRefused, nil
 		}
@@ -2664,9 +2670,17 @@ func (v *exactView) orderUsedLastWithCursorHint(in []*models.Mock, includeKept b
 		return in
 	}
 	if v.atAppStart && v.startSchedule.Len() > 0 {
-		// Fast O(1) check: when nothing has been used/claimed yet, recordings
-		// are already in ascending recorded order (Pause 0 before Test 1 /
-		// Pause 1+), so skip the split with zero scans and zero allocations.
+		hasPause0, hasLater, misordered := false, false, false
+		for _, mk := range in {
+			if v.isPostStartAtAppStart(mk) {
+				hasLater = true
+			} else {
+				hasPause0 = true
+				if hasLater {
+					misordered = true
+				}
+			}
+		}
 		e := v.epoch.Load()
 		hasUsed := false
 		if v.outside != nil {
@@ -2679,19 +2693,10 @@ func (v *exactView) orderUsedLastWithCursorHint(in []*models.Mock, includeKept b
 		if !hasUsed && v.installed.Epoch == e && (len(v.undatedClaimed) > 0 || len(v.poolOwnedClaimed) > 0) {
 			hasUsed = true
 		}
-		if !hasUsed {
+		// Fast O(1)-alloc return ONLY when nothing is used/claimed AND no
+		// post-start exempt mock precedes a Pause-0 mock.
+		if !hasUsed && !misordered {
 			return in
-		}
-		hasPause0, hasLater := false, false
-		for _, mk := range in {
-			if v.isPostStartAtAppStart(mk) {
-				hasLater = true
-			} else {
-				hasPause0 = true
-			}
-			if hasPause0 && hasLater {
-				break
-			}
 		}
 		if hasPause0 && hasLater {
 			pause0 := make([]*models.Mock, 0, len(in))
@@ -2709,6 +2714,9 @@ func (v *exactView) orderUsedLastWithCursorHint(in []*models.Mock, includeKept b
 			out = append(out, p0...)
 			out = append(out, l1...)
 			return out
+		}
+		if !hasUsed {
+			return in
 		}
 	}
 	return v.orderUsedLastBand(in, includeKept, mayHaveCursor)
@@ -7322,7 +7330,7 @@ func (v *exactView) keepPerTestFromShown(staged, teardown []*models.Mock, teardo
 	hasOutsideSpent := st.anySpent()
 	hasLearned := v.kept != nil && v.kept.cur.Load() != nil
 	if !hasSpent && !hasOutsideSpent && !hasLearned {
-		res := v.orderUsedLastWithCursorHint(all, false, mayHaveCursor)
+		res := v.orderUsedLastWithCursorHint(all, v.atAppStart && v.startSchedule.Len() > 0, mayHaveCursor)
 		if cloneForCaller && len(res) > 0 && ((len(staged) > 0 && &res[0] == &staged[0]) || (len(teardown) > 0 && &res[0] == &teardown[0])) {
 			cp := make([]*models.Mock, len(res))
 			copy(cp, res)
@@ -7369,7 +7377,7 @@ func (v *exactView) keepPerTestFromShown(staged, teardown []*models.Mock, teardo
 	if useSpentMap {
 		v.spentMu.RUnlock()
 	}
-	return v.orderUsedLastWithCursorHint(out, false, mayHaveCursor)
+	return v.orderUsedLastWithCursorHint(out, v.atAppStart && v.startSchedule.Len() > 0, mayHaveCursor)
 }
 
 // afterTests reports whether a per-test read in v reads the set's teardown
@@ -8024,7 +8032,7 @@ func (v *exactView) reusableWithMode(kind models.Kind, out []*models.Mock, show 
 							stagedRes = filtered
 						}
 					}
-					res := v.orderUsedLastWithCursorHint(stagedRes, false, mayHaveCursor)
+					res := v.orderUsedLastWithCursorHint(stagedRes, v.atAppStart && v.startSchedule.Len() > 0, mayHaveCursor)
 					if len(out) > 0 {
 						return append(out, res...)
 					}
@@ -8079,7 +8087,7 @@ func (v *exactView) reusableWithMode(kind models.Kind, out []*models.Mock, show 
 				if useSpentMap {
 					v.spentMu.RUnlock()
 				}
-				res := v.orderUsedLastWithCursorHint(stagedOut, false, mayHaveCursor)
+				res := v.orderUsedLastWithCursorHint(stagedOut, v.atAppStart && v.startSchedule.Len() > 0, mayHaveCursor)
 				if len(out) > 0 {
 					return append(out, res...)
 				}
@@ -9514,21 +9522,32 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 			hasCallerSeq = true
 			callerSeq = m.exact.lastBareReadSeq.Load()
 		}
-		verdict, firstWindow, firstKept, nextKeepSeq := m.consumeOutsideOptAtStartSeq(mk, false, outsideDoor, readV.atAppStart, repeatAtStart, hasCallerSeq, callerSeq)
+		verdict, firstWindow, keptSt := m.consumeOutsideOptAtStartSeq(mk, false, outsideDoor, readV.atAppStart, repeatAtStart, hasCallerSeq, callerSeq)
 		v.mu.Unlock()
 		if verdict != exactServed {
 			return verdict, nil, nil
 		}
-		if firstKept {
-			// Advance gap order and outside-pool revisions BEFORE publishing
-			// startKeepSeq so no concurrent reader can observe the new sequence
-			// with a stale cached pool order.
-			m.bumpGapOrder(mk.Kind)
-			m.bumpOutsidePoolRevisionKind(mk.Kind)
-			m.exact.startKeepSeq.Store(nextKeepSeq)
-		}
 		m.takeLocked(integrations.Take{Mock: m.stagedRecording(mk), How: integrations.TakeSpent, Gen: v.round, Test: v.test})
 		return verdict, nil, func() {
+			if keptSt != nil {
+				if hook := startKeepBeforeBumpHook.Load(); hook != nil {
+					(*hook)(mk.Name)
+				}
+				// Advance gap order and outside-pool revisions BEFORE publishing
+				// startKeepSeq so no concurrent reader can observe the new
+				// sequence with a stale cached pool order. Allocating pubSeq
+				// via Add(1) under spendMu guarantees strictly monotonic
+				// startKeepSeq (never regresses) and strict happens-before of
+				// bumpGapOrder before any caller can repeat mk.
+				m.bumpGapOrder(mk.Kind)
+				m.bumpOutsidePoolRevisionKind(mk.Kind)
+				keptSt.spendMu.Lock()
+				pubSeq := m.exact.startKeepSeq.Add(1)
+				if cur, ok := keptSt.keptAtSeq[mk.Name]; ok && cur == 0 {
+					keptSt.keptAtSeq[mk.Name] = pubSeq
+				}
+				keptSt.spendMu.Unlock()
+			}
 			m.noteExactSpentRelaxed(mk, false, "")
 			if firstWindow {
 				m.bumpWindowOrder(mk.Kind)
