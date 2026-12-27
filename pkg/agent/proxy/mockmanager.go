@@ -198,18 +198,20 @@ type MockManager struct {
 	// (guarded by revMu) tracks single-kind changes such as unfiltered window
 	// loads or kind-scoped startup restores so another kind's index is not
 	// rebuilt unnecessarily.
-	outsidePoolRev       uint64
-	outsidePoolSwapping  atomic.Int32
-	outsidePoolRevByKind map[models.Kind]*uint64
+	outsidePoolRev         uint64
+	outsidePoolSwapping    atomic.Int32
+	outsidePoolRevByKind   map[models.Kind]*uint64
+	outsidePoolAdmitByKind map[models.Kind]*uint64
 
 	// NEW: per-kind revisions; stagedByKind is revByKind less the moves a
 	// consume under exact serving makes (StagingGenerationByKind), and
 	// storedByKind stagedByKind less the moves an exact view's install makes.
-	revMu            sync.RWMutex
-	revByKind        map[models.Kind]*uint64
-	stagedByKind     map[models.Kind]*uint64
-	storedByKind     map[models.Kind]*uint64
-	sessionRevByKind map[models.Kind]*uint64
+	revMu              sync.RWMutex
+	revByKind          map[models.Kind]*uint64
+	stagedByKind       map[models.Kind]*uint64
+	storedByKind       map[models.Kind]*uint64
+	sessionRevByKind   map[models.Kind]*uint64
+	sessionCleanByKind map[models.Kind]*uint64
 
 	// NEW: per-kind trees (guarded by treesMu)
 	treesMu             sync.RWMutex
@@ -1728,6 +1730,82 @@ func (m *MockManager) bumpOutsidePoolRevisionKind(kind models.Kind) {
 	atomic.AddUint64(ptr, 1)
 }
 
+// bumpOutsidePoolAdmitKind advances OutsidePoolRevision for kind when an
+// already-served off-heap giant recording is admitted into the resident tree,
+// while recording the admit bump separately so OutsidePoolStructuralRevision
+// stays invariant across off-heap serves and still advances on every restage,
+// restore, view transition, or phase flip.
+func (m *MockManager) bumpOutsidePoolAdmitKind(kind models.Kind) {
+	if kind == "" {
+		m.bumpOutsidePoolRevision()
+		return
+	}
+	m.revMu.Lock()
+	if m.outsidePoolRevByKind == nil {
+		m.outsidePoolRevByKind = make(map[models.Kind]*uint64)
+	}
+	rptr := m.outsidePoolRevByKind[kind]
+	if rptr == nil {
+		rptr = new(uint64)
+		m.outsidePoolRevByKind[kind] = rptr
+	}
+	if m.outsidePoolAdmitByKind == nil {
+		m.outsidePoolAdmitByKind = make(map[models.Kind]*uint64)
+	}
+	aptr := m.outsidePoolAdmitByKind[kind]
+	if aptr == nil {
+		aptr = new(uint64)
+		m.outsidePoolAdmitByKind[kind] = aptr
+	}
+	// Increment admit first (or both under revMu) so structural rev =
+	// (base + rev - admit) never observes a transient +1 bump during admit.
+	atomic.AddUint64(aptr, 1)
+	atomic.AddUint64(rptr, 1)
+	m.revMu.Unlock()
+}
+
+// OutsidePoolStructuralRevision implements integrations.OutsidePoolStructuralRevisionReader:
+// identical to OutsidePoolRevision except off-heap AdmitServedMock promotions
+// do not invalidate giant off-heap chunk caches.
+func (m *MockManager) OutsidePoolStructuralRevision(kind models.Kind) uint64 {
+	if m.outsidePoolSwapping.Load() > 0 {
+		return integrations.RestagedGeneration
+	}
+	base := atomic.LoadUint64(&m.outsidePoolRev) + 1
+	if kind == "" {
+		m.revMu.RLock()
+		var sum, admits uint64
+		for _, ptr := range m.outsidePoolRevByKind {
+			sum += atomic.LoadUint64(ptr)
+		}
+		for _, ptr := range m.outsidePoolAdmitByKind {
+			admits += atomic.LoadUint64(ptr)
+		}
+		m.revMu.RUnlock()
+		if sum >= admits {
+			return base + (sum - admits)
+		}
+		return base
+	}
+	m.revMu.RLock()
+	rptr := m.outsidePoolRevByKind[kind]
+	aptr := m.outsidePoolAdmitByKind[kind]
+	var rval, aval uint64
+	if rptr != nil {
+		rval = atomic.LoadUint64(rptr)
+	}
+	if aptr != nil {
+		aval = atomic.LoadUint64(aptr)
+	}
+	m.revMu.RUnlock()
+	if rval >= aval {
+		return base + (rval - aval)
+	}
+	return base
+}
+
+var _ integrations.OutsidePoolStructuralRevisionReader = (*MockManager)(nil)
+
 // OutsidePoolRevision implements integrations.OutsidePoolRevisionReader:
 // returns a monotonic non-zero revision for kind that advances only when
 // recordings of kind (or all kinds) are staged/added, restored, or an
@@ -1802,6 +1880,56 @@ func (m *MockManager) bumpSessionKind(kind models.Kind) {
 	}
 	m.revMu.Unlock()
 	atomic.AddUint64(ptr, 1)
+}
+
+// bumpSessionCleanUpdateKind advances SessionRevisionByKind for an in-place
+// keeping-door UpdateUnFilteredMock (same kind, same mock name, no promotion
+// or deletion) while keeping SessionStructuralRevisionByKind invariant so
+// concurrent callers sharing a uniform session bucket do not wipe and rebuild
+// their cache on every serve.
+func (m *MockManager) bumpSessionCleanUpdateKind(kind models.Kind) {
+	m.revMu.Lock()
+	if m.sessionRevByKind == nil {
+		m.sessionRevByKind = make(map[models.Kind]*uint64)
+	}
+	rptr := m.sessionRevByKind[kind]
+	if rptr == nil {
+		rptr = new(uint64)
+		m.sessionRevByKind[kind] = rptr
+	}
+	if m.sessionCleanByKind == nil {
+		m.sessionCleanByKind = make(map[models.Kind]*uint64)
+	}
+	cptr := m.sessionCleanByKind[kind]
+	if cptr == nil {
+		cptr = new(uint64)
+		m.sessionCleanByKind[kind] = cptr
+	}
+	atomic.AddUint64(cptr, 1)
+	atomic.AddUint64(rptr, 1)
+	m.revMu.Unlock()
+}
+
+// SessionStructuralRevisionByKind returns SessionRevisionByKind less clean
+// in-place keeping-door UpdateUnFilteredMock SortOrder bumps, so structural
+// changes (restage, delete, promote, admit, kind move, restore) still advance
+// immediately while concurrent in-place session serves stay cache-resident.
+func (m *MockManager) SessionStructuralRevisionByKind(kind models.Kind) uint64 {
+	m.revMu.RLock()
+	rptr := m.sessionRevByKind[kind]
+	cptr := m.sessionCleanByKind[kind]
+	var rval, cval uint64
+	if rptr != nil {
+		rval = atomic.LoadUint64(rptr)
+	}
+	if cptr != nil {
+		cval = atomic.LoadUint64(cptr)
+	}
+	m.revMu.RUnlock()
+	if rval >= cval {
+		return rval - cval
+	}
+	return 0
 }
 
 func (m *MockManager) bumpRevisionKind(kind models.Kind) {
@@ -7406,7 +7534,12 @@ func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock, t
 				}
 			}
 			m.noteKeptAnswer(new)
-			m.bumpSessionKind(new.Kind)
+			if old.Kind == new.Kind && old.Name == new.Name && old.TestModeInfo.IsFiltered == new.TestModeInfo.IsFiltered &&
+				(old == new || sameMockPayloadExceptSortAndFilter(old, new)) {
+				m.bumpSessionCleanUpdateKind(new.Kind)
+			} else {
+				m.bumpSessionKind(new.Kind)
+			}
 			m.bumpConsumed(new.Kind)
 			return true
 		}
@@ -7451,6 +7584,7 @@ func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock, t
 	oldK, newK := old.Kind, new.Kind
 	var updatedOldKind, updatedNewKind bool
 	updatedPoolWindow := false
+	promotedUnf := false
 
 	if !updatedGlobal {
 		if pw := m.activeExactPoolWindow(); pw != nil && pw.UpdateAdmitted(m, old, new) {
@@ -7493,6 +7627,7 @@ func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock, t
 			}
 			unf.insert(new.TestModeInfo, new)
 			updatedNewKind = true
+			promotedUnf = true
 			// Filtered->unfiltered promotion added an entry not present at
 			// initial staging; force full reload on next staging.
 			m.unfilteredDeleted.Store(true)
@@ -7631,8 +7766,20 @@ func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock, t
 		}
 	} else if updatedNewKind {
 		m.bumpRevisionKind(newK)
-		m.bumpSessionKind(newK)
+		cleanPayload := !promotedUnf && old.Name == new.Name && old.TestModeInfo.IsFiltered == new.TestModeInfo.IsFiltered &&
+			sameMockPayloadExceptSortAndFilter(old, new)
+		if cleanPayload {
+			m.bumpSessionCleanUpdateKind(newK)
+		} else {
+			m.bumpSessionKind(newK)
+		}
 		if updatedPoolWindow {
+			if cleanPayload {
+				m.bumpOutsidePoolAdmitKind(newK)
+			} else {
+				m.bumpOutsidePoolRevisionKind(newK)
+			}
+		} else if !cleanPayload {
 			m.bumpOutsidePoolRevisionKind(newK)
 		}
 	}

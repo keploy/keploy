@@ -139,6 +139,7 @@ type UnfilteredWindow struct {
 	admitOrder   []uint32
 	completeKeys map[string]struct{}
 	giantKeys    map[string]struct{}
+	inflightKeys map[string]chan struct{}
 
 	// published is true once this UnfilteredWindow has published its initial
 	// resident trees onto MockManager; a brand-new window (e.g. LoadGen refresh
@@ -1372,30 +1373,79 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 	if !w.published.Load() || len(keys) == 0 || !integrations.WindowKindEvictable(kind) {
 		return nil
 	}
-	w.mu.Lock()
-	if w.pinnedKinds[kind] {
+	var (
+		missingKeys      []string
+		missingComposite []string
+		ownedInflight    []string
+		doneCh           chan struct{}
+		waitedOnce       bool
+	)
+	for {
+		w.mu.Lock()
+		if w.pinnedKinds[kind] {
+			w.mu.Unlock()
+			return nil
+		}
+		missingKeys = missingKeys[:0]
+		missingComposite = missingComposite[:0]
+		var waitCh chan struct{}
+		for _, k := range keys {
+			if k == "" {
+				continue
+			}
+			ck := string(kind) + "\x00" + k
+			if _, done := w.completeKeys[ck]; done {
+				continue
+			}
+			if _, giant := w.giantKeys[ck]; giant {
+				continue
+			}
+			if !waitedOnce {
+				if ch, busy := w.inflightKeys[ck]; busy {
+					waitCh = ch
+					break
+				}
+			}
+			missingKeys = append(missingKeys, k)
+			missingComposite = append(missingComposite, ck)
+		}
+		if waitCh != nil {
+			waitedOnce = true
+			w.mu.Unlock()
+			<-waitCh
+			continue
+		}
+		if len(missingKeys) == 0 {
+			w.mu.Unlock()
+			return nil
+		}
+		if !waitedOnce {
+			if w.inflightKeys == nil {
+				w.inflightKeys = make(map[string]chan struct{}, 8)
+			}
+			doneCh = make(chan struct{})
+			ownedInflight = make([]string, 0, len(missingComposite))
+			for _, ck := range missingComposite {
+				if _, exists := w.inflightKeys[ck]; !exists {
+					w.inflightKeys[ck] = doneCh
+					ownedInflight = append(ownedInflight, ck)
+				}
+			}
+		}
 		w.mu.Unlock()
-		return nil
+		break
 	}
-	var missingKeys []string
-	var missingComposite []string
-	for _, k := range keys {
-		if k == "" {
-			continue
-		}
-		ck := string(kind) + "\x00" + k
-		if _, done := w.completeKeys[ck]; done {
-			continue
-		}
-		if _, giant := w.giantKeys[ck]; giant {
-			continue
-		}
-		missingKeys = append(missingKeys, k)
-		missingComposite = append(missingComposite, ck)
-	}
-	w.mu.Unlock()
-	if len(missingKeys) == 0 {
-		return nil
+	if doneCh != nil {
+		defer func() {
+			w.mu.Lock()
+			for _, ck := range ownedInflight {
+				if w.inflightKeys[ck] == doneCh {
+					delete(w.inflightKeys, ck)
+				}
+			}
+			w.mu.Unlock()
+			close(doneCh)
+		}()
 	}
 
 	// Evaluate each missing key independently using O(log bucket) WindowKeySummary
@@ -2026,7 +2076,7 @@ func (w *UnfilteredWindow) AdmitServedMock(m *MockManager, mk *models.Mock) erro
 	pkg.UpdateSortCounterIfHigher(w.maxFullSortOrder)
 	m.bumpRevisionKind(mk.Kind)
 	m.bumpSessionKind(mk.Kind)
-	m.bumpOutsidePoolRevisionKind(mk.Kind)
+	m.bumpOutsidePoolAdmitKind(mk.Kind)
 	return nil
 }
 
