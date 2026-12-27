@@ -431,12 +431,12 @@ func TestMySQLOutsideClockDoor_ColumnOrderPreScanSessionsAndBookings(t *testing.
 			{Type: uint16(mysql.FieldTypeString), Value: "tok-a1b2c3d4e5f6"},
 			{Type: uint16(mysql.FieldTypeString), Value: "2026-12-25 16:00:03"},
 			{Type: uint16(mysql.FieldTypeString), Value: "2026-12-25 15:30:03"},
-		}, "ok-1", recAt, nil)
+		}, "ok", recAt, nil)
 		m2 := mkTestMySQLExecMock(t, "sess-col-2", prepSQL, []mysql.Parameter{
 			{Type: uint16(mysql.FieldTypeString), Value: "tok-b2c3d4e5f6a1"},
 			{Type: uint16(mysql.FieldTypeString), Value: "2026-12-25 16:00:04"},
 			{Type: uint16(mysql.FieldTypeString), Value: "2026-12-25 15:30:04"},
-		}, "ok-2", recAt.Add(time.Second), nil)
+		}, "ok", recAt.Add(time.Second), nil)
 		mm := setupManager(t, []*models.Mock{m1, m2})
 		dc := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: prepSQL}}
 		liveReq := mysql.Request{PacketBundle: mysql.PacketBundle{

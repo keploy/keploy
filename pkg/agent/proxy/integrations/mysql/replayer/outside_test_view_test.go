@@ -1353,7 +1353,8 @@ func TestMySQLOutsideTestPool_Differential1000Sequences_MixedCorpus(t *testing.T
 		dctx := &wire.DecodeContext{PreparedStatements: map[uint32]*mysql.StmtPrepareOkPacket{}, StmtIDToQuery: map[uint32]string{}, NextStmtID: 100}
 		dctxRel := &wire.DecodeContext{PreparedStatements: map[uint32]*mysql.StmtPrepareOkPacket{}, StmtIDToQuery: map[uint32]string{}, NextStmtID: 100}
 		bootUsed := false
-		roleWritesUsed := 0
+		adminUsed := false
+		userUsed := false
 		for step := 0; step < 6; step++ {
 			pIdx := rng.Intn(len(probes))
 			resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), probes[pIdx], mm, dctx)
@@ -1371,9 +1372,12 @@ func TestMySQLOutsideTestPool_Differential1000Sequences_MixedCorpus(t *testing.T
 			ans := "<not-found>"
 			if ok && resp != nil {
 				ans = resp.Payload
-				if ans == "ok-pt-ins-admin" || ans == "ok-pt-ins-user" {
+				if ans == "ok-pt-ins-admin" {
 					consumedPerTest++
-					roleWritesUsed++
+					adminUsed = true
+				} else if ans == "ok-pt-ins-user" {
+					consumedPerTest++
+					userUsed = true
 				}
 			} else {
 				notFound++
@@ -1388,12 +1392,13 @@ func TestMySQLOutsideTestPool_Differential1000Sequences_MixedCorpus(t *testing.T
 				//  1. the decided outside-pool keeping-door rule (unused first,
 				//     then newest used) on tied drifted query probes[4] AFTER
 				//     boot-tz has already been used in this sequence;
-				//  2. for changed WRITEs outside a test (pIdx=1), strict fewest-
-				//     differing-values picks the matching role (ok-pt-ins-user,
-				//     1 diff) over released's wrong-role pick (ok-pt-ins-admin,
-				//     2 diffs), and refuses ONLY once all 2 unused outside writes
-				//     for roles are spent.
-				writeFewestDiff := pIdx == 1 && ((ok && okRel && (ans == "ok-pt-ins-user" || ans == "ok-pt-ins-admin") && (ansRel == "ok-pt-ins-admin" || ansRel == "ok-pt-ins-user")) || (!ok && okRel && roleWritesUsed >= 2))
+				//  2. for changed WRITEs outside a test (pIdx=0 'admin', pIdx=1
+				//     'user'), strict fewest-differing-values picks the matching
+				//     role (1 diff) over released's wrong-role pick (2 diffs),
+				//     and once that role's own recording is spent refuses rather
+				//     than stealing the other role's recording.
+				writeFewestDiff := (pIdx == 1 && ((ok && okRel && ans == "ok-pt-ins-user" && (ansRel == "ok-pt-ins-admin" || ansRel == "ok-pt-ins-user")) || (!ok && okRel && userUsed) || (ok && !okRel && ans == "ok-pt-ins-user"))) ||
+					(pIdx == 0 && ((!ok && okRel && adminUsed) || (ok && !okRel && ans == "ok-pt-ins-admin")))
 				readUnknownKeyRefused := pIdx == 4 && !ok && okRel
 				if (pIdx == 4 && bootUsed && ok && okRel && ans == "sess-reg" && ansRel == "boot-tz") || writeFewestDiff || readUnknownKeyRefused {
 					gapOrderDiffs++

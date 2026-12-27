@@ -1375,3 +1375,233 @@ func TestMySQL_OutsidePauseGuard_TwoWorkersAABIsolation(t *testing.T) {
 		}
 	}
 }
+
+// TestMySQL_OutsidePauseGuard_OpenTestUUIDStatusOnlyCrossPauseAndInboundFilter
+// covers four edge guards:
+//  1. Open-test new-UUID write on a 2-recording data-bearing shape refuses.
+//  2. Two status-only UUID writes for worker A plus one for worker B never let
+//     A's third call steal B's recording.
+//  3. Cross-pause two-worker shapes never steal a later pause at pause 0 and
+//     refuse+tick-off an unused earlier pause at pause 1 without touching B.
+//  4. Inequality-filter outside reads refuse values known from inbound traffic.
+func TestMySQL_OutsidePauseGuard_OpenTestUUIDStatusOnlyCrossPauseAndInboundFilter(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 26, 6, 30, 0, 0, time.UTC)
+	liveNow := recBase.Add(24 * time.Hour)
+
+	t.Run("open_test_new_uuid_write_on_data_bearing_shape_refused", func(t *testing.T) {
+		sqlText := "INSERT INTO job_runs (worker, run_id) VALUES (?, ?)"
+		p1 := mkPauseExecMock("ot-uuid-p1", sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "mailer"},
+			{Type: uint16(mysql.FieldTypeString), Value: "11111111-1111-4111-8111-111111111101"},
+		}, 101, 1, 0x0002, recBase.Add(15*time.Second), nil)
+		p2 := mkPauseExecMock("ot-uuid-p2", sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "mailer"},
+			{Type: uint16(mysql.FieldTypeString), Value: "11111111-1111-4111-8111-111111111102"},
+		}, 102, 2, 0x0002, recBase.Add(35*time.Second), nil)
+		outside := []*models.Mock{p1, p2}
+		mm, t1, t2 := setupPauseManager(t, true, recBase, outside)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		advanceToPause1(mm, true, t1, outside, recBase)
+		openTest2(mm, true, t2, recBase)
+
+		req, dc := mkPauseExecLive(sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "mailer"},
+			{Type: uint16(mysql.FieldTypeString), Value: "99999999-9999-4999-8999-999999999901"},
+		})
+		resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+		if err != nil {
+			t.Fatalf("err=%v", err)
+		}
+		if ok || resp != nil {
+			t.Fatalf("open-test new-UUID write on data-bearing shape must refuse, got ok=%v id=%d", ok, okLastIDOf(resp))
+		}
+	})
+
+	t.Run("status_only_uuid_write_two_api_one_billing_never_steals_billing", func(t *testing.T) {
+		sqlText := "INSERT INTO pulse_uuid (worker, run_id) VALUES (?, ?)"
+		for _, atGap := range []bool{false, true} {
+			phase := "app_start"
+			recOff := 2 * time.Second
+			if atGap {
+				phase = "between_tests_gap"
+				recOff = 15 * time.Second
+			}
+			t.Run(phase, func(t *testing.T) {
+				api1 := mkPauseExecMock("st-api-1", sqlText, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: "api"},
+					{Type: uint16(mysql.FieldTypeString), Value: "22222222-2222-4222-8222-222222222201"},
+				}, 0, 1, 0x0002, recBase.Add(recOff), nil)
+				api2 := mkPauseExecMock("st-api-2", sqlText, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: "api"},
+					{Type: uint16(mysql.FieldTypeString), Value: "22222222-2222-4222-8222-222222222202"},
+				}, 0, 2, 0x0002, recBase.Add(recOff+time.Second), nil)
+				bill1 := mkPauseExecMock("st-billing-1", sqlText, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: "billing"},
+					{Type: uint16(mysql.FieldTypeString), Value: "22222222-2222-4222-8222-222222222203"},
+				}, 0, 3, 0x0002, recBase.Add(recOff+2*time.Second), nil)
+				outside := []*models.Mock{api1, api2, bill1}
+				mm, t1, _ := setupPauseManager(t, true, recBase, outside)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow.Add(recOff), true })
+				if atGap {
+					advanceToPause1(mm, true, t1, outside, recBase)
+				}
+				call := func(worker, uid string) bool {
+					req, dc := mkPauseExecLive(sqlText, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeString), Value: worker},
+						{Type: uint16(mysql.FieldTypeString), Value: uid},
+					})
+					_, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+					if err != nil {
+						t.Fatalf("worker=%s err=%v", worker, err)
+					}
+					return ok
+				}
+				if !call("api", "33333333-3333-4333-8333-333333333301") {
+					t.Fatalf("api call 1 must succeed")
+				}
+				if !call("api", "33333333-3333-4333-8333-333333333302") {
+					t.Fatalf("api call 2 must succeed")
+				}
+				if call("api", "33333333-3333-4333-8333-333333333303") {
+					t.Fatalf("api call 3 must refuse rather than stealing billing recording")
+				}
+				if !call("billing", "33333333-3333-4333-8333-333333333304") {
+					t.Fatalf("billing call 1 must still succeed with its own recording")
+				}
+			})
+		}
+	})
+
+	t.Run("cross_pause_two_workers_never_steals_later_and_ticks_off_earlier", func(t *testing.T) {
+		sqlText := "INSERT INTO cross_pause_jobs (worker, run_id) VALUES (?, ?)"
+		// Case 1: A recorded in Pause 1 (101), B recorded in Pause 0 (202).
+		// At Pause 0, A must refuse (neither stealing Pause 1 nor B's Pause 0),
+		// B gets 202 at Pause 0, and A gets 101 once Pause 1 begins.
+		t.Run("pause0_never_steals_pause1", func(t *testing.T) {
+			recA := mkPauseExecMock("cp-a-p1", sqlText, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeString), Value: "api"},
+				{Type: uint16(mysql.FieldTypeString), Value: "44444444-4444-4444-8444-444444444401"},
+			}, 101, 1, 0x0002, recBase.Add(15*time.Second), nil)
+			recB := mkPauseExecMock("cp-b-p0", sqlText, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeString), Value: "billing"},
+				{Type: uint16(mysql.FieldTypeString), Value: "44444444-4444-4444-8444-444444444402"},
+			}, 202, 2, 0x0002, recBase.Add(2*time.Second), nil)
+			outside := []*models.Mock{recA, recB}
+			mm, t1, _ := setupPauseManager(t, true, recBase, outside)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+			call := func(worker, uid string) (bool, uint64) {
+				req, dc := mkPauseExecLive(sqlText, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: worker},
+					{Type: uint16(mysql.FieldTypeString), Value: uid},
+				})
+				resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+				if err != nil {
+					t.Fatalf("worker=%s err=%v", worker, err)
+				}
+				if !ok {
+					return false, 0
+				}
+				return true, okLastIDOf(resp)
+			}
+			if ok, id := call("api", "55555555-5555-4555-8555-555555555501"); ok {
+				t.Fatalf("api at pause 0 must refuse (not steal pause 1 or billing), got id=%d", id)
+			}
+			if ok, id := call("billing", "55555555-5555-4555-8555-555555555502"); !ok || id != 202 {
+				t.Fatalf("billing at pause 0: want ok=true id=202, got ok=%v id=%d", ok, id)
+			}
+			advanceToPause1(mm, true, t1, outside, recBase)
+			if ok, id := call("api", "55555555-5555-4555-8555-555555555503"); !ok || id != 101 {
+				t.Fatalf("api at pause 1: want ok=true id=101, got ok=%v id=%d", ok, id)
+			}
+		})
+
+		// Case 2: A recorded in Pause 0 (101, unused), B recorded in Pause 1 (202).
+		// At Pause 1, A must refuse and tick off its unused Pause 0 recording
+		// without touching B; B then gets 202 at Pause 1.
+		t.Run("pause1_refuses_and_ticks_off_unused_pause0_without_touching_b", func(t *testing.T) {
+			recA := mkPauseExecMock("cp2-a-p0", sqlText, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeString), Value: "api"},
+				{Type: uint16(mysql.FieldTypeString), Value: "66666666-6666-4666-8666-666666666601"},
+			}, 101, 1, 0x0002, recBase.Add(2*time.Second), nil)
+			recB := mkPauseExecMock("cp2-b-p1", sqlText, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeString), Value: "billing"},
+				{Type: uint16(mysql.FieldTypeString), Value: "66666666-6666-4666-8666-666666666602"},
+			}, 202, 2, 0x0002, recBase.Add(15*time.Second), nil)
+			outside := []*models.Mock{recA, recB}
+			mm, t1, _ := setupPauseManager(t, true, recBase, outside)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+			advanceToPause1(mm, true, t1, outside, recBase)
+
+			call := func(worker, uid string) (bool, uint64) {
+				req, dc := mkPauseExecLive(sqlText, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: worker},
+					{Type: uint16(mysql.FieldTypeString), Value: uid},
+				})
+				resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+				if err != nil {
+					t.Fatalf("worker=%s err=%v", worker, err)
+				}
+				if !ok {
+					return false, 0
+				}
+				return true, okLastIDOf(resp)
+			}
+			if ok, id := call("api", "77777777-7777-4777-8777-777777777701"); ok {
+				t.Fatalf("api at pause 1 must refuse unused pause 0 recording, got id=%d", id)
+			}
+			if ok, id := call("billing", "77777777-7777-4777-8777-777777777702"); !ok || id != 202 {
+				t.Fatalf("billing at pause 1: want ok=true id=202, got ok=%v id=%d", ok, id)
+			}
+		})
+	})
+
+	t.Run("filter_read_with_inbound_known_value_refused", func(t *testing.T) {
+		rdcSQL := "SELECT n FROM v_more_rdc1 WHERE n = 1 AND cnt <> ?"
+		reqRec := mysql.Request{
+			PacketBundle: mysql.PacketBundle{
+				Header: &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 32, SequenceID: 0}, Type: "COM_STMT_EXECUTE"},
+				Message: &mysql.StmtExecutePacket{
+					Status:            0x17,
+					StatementID:       1,
+					IterationCount:    1,
+					NewParamsBindFlag: 1,
+					ParameterCount:    1,
+					Parameters:        []mysql.Parameter{{Type: uint16(mysql.FieldTypeLongLong), Value: int64(101)}},
+				},
+			},
+		}
+		reqRec.SetStoredQuery(rdcSQL)
+		recM := &models.Mock{
+			Version: models.GetVersion(),
+			Name:    "rdc-inbound-guard",
+			Kind:    models.MySQL,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"connID": "c8", "database": "shop"},
+				MySQLRequests:    []mysql.Request{reqRec},
+				MySQLResponses:   []mysql.Response{nbRowResp("rdc-ok", "1")},
+				ReqTimestampMock: recBase.Add(2 * time.Second),
+				ResTimestampMock: recBase.Add(2*time.Second + time.Millisecond),
+			},
+			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession},
+		}
+		mm, t1, _ := setupPauseManager(t, true, recBase, []*models.Mock{recM})
+		mm.ServeExactWorker([]string{recM.Name})
+		mm.ServeExactTest("T1", []*models.Mock{t1})
+		ks := dynamicval.NewKnownSet()
+		ks.AddInbound("50055")
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+
+		// Inbound-known value 50055 must be refused.
+		reqKnown, dcKnown := mkPauseExecLive(rdcSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeLongLong), Value: int64(50055)}})
+		if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), reqKnown, mm, dcKnown); err != nil || ok || resp != nil {
+			t.Fatalf("inbound-known filter value 50055 must refuse, got ok=%v resp=%v err=%v", ok, resp, err)
+		}
+		// Unknown app-side counter 50099 stays answered.
+		reqUnknown, dcUnknown := mkPauseExecLive(rdcSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeLongLong), Value: int64(50099)}})
+		if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), reqUnknown, mm, dcUnknown); err != nil || !ok || resp == nil || resp.Payload != "rdc-ok" {
+			t.Fatalf("non-inbound filter value 50099 must answer, got ok=%v resp=%v err=%v", ok, resp, err)
+		}
+	})
+}

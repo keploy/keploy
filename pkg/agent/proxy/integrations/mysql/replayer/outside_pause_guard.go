@@ -267,22 +267,6 @@ func mysqlAllOpenTestOutsideDiffsAllowed(diffs []integrations.OutsideWriteDiff) 
 	return true
 }
 
-func mysqlAllDiffsAppMinted(diffs []integrations.OutsideWriteDiff) bool {
-	if len(diffs) == 0 {
-		return false
-	}
-	for _, d := range diffs {
-		if d.MarkedOrMasked || d.ListOrderOnly {
-			continue
-		}
-		if d.Verdict == dynamicval.VerdictAppMinted {
-			continue
-		}
-		return false
-	}
-	return true
-}
-
 func mysqlMockIsPlainOKNoData(m *models.Mock) bool {
 	if m == nil || len(m.Spec.MySQLResponses) != 1 || m.HasSpilledResponse() {
 		return false
@@ -966,29 +950,19 @@ func decideMySQLOutsidePauseMock(
 		}
 	}
 
-	// Inside an open test (late pause-n background call arriving after test n+1
-	// opened): only time-only, marked/masked, and list-order-only changed calls
-	// are permitted, and they serve only unused fitting recordings of present
-	// pause n without ticking off earlier pauses or stealing later pauses.
-	decDiffs := repDiffs
+	// Pass the full SQL shape (fitting recordings with fits=true plus
+	// non-fitting siblings with fits=false) to the shared pause guard under
+	// the whole-shape key (without splitting per worker) both between tests
+	// and inside open tests, with the real observed diffs.
 	fittingGroup := group
-	if inOpenTest {
-		if !mysqlAllOpenTestOutsideDiffsAllowed(repDiffs) {
-			if isWrite && mysqlAllDiffsAppMinted(repDiffs) {
-				return nil, mysqlOutsidePauseAsToday
-			}
-			return nil, mysqlOutsidePauseRefused
-		}
-		decDiffs = []integrations.OutsideWriteDiff{{MarkedOrMasked: true}}
-		if len(nonFitCands) > 0 {
-			group = append(append([]mysqlOutsidePauseCand(nil), group...), nonFitCands...)
-		}
+	if len(nonFitCands) > 0 {
+		group = append(append([]mysqlOutsidePauseCand(nil), group...), nonFitCands...)
 	}
 
-	shapeKey := mysqlOutsidePauseShapeKey(reqType, liveDB, liveNorm, bestFixed)
+	shapeKey := mysqlOutsidePauseShapeKey(reqType, liveDB, liveNorm, "")
 	pauseReq := integrations.OutsideChangedCallRequest[mysqlOutsidePauseCand]{
 		ShapeKey: shapeKey,
-		Diffs:    decDiffs,
+		Diffs:    repDiffs,
 		MockOf:   func(c mysqlOutsidePauseCand) *models.Mock { return c.mock },
 		IsUsed: func(c mysqlOutsidePauseCand) bool {
 			return c.mock == nil || isMySQLOutsideUsedByEitherLedger(mockDb, c.mock.Name)
@@ -1016,10 +990,25 @@ func decideMySQLOutsidePauseMock(
 			// or list-order calls, serve unused fitting recordings first in
 			// recorded order, then repeat the latest fitting recording so N+1
 			// heartbeats answer in "1 2 3 3 3" order. New UUID/ID writes keep
-			// once-per-recording semantics via the caller fallback.
+			// once-per-recording semantics scoped strictly to fitting mocks so
+			// another worker's non-fitting recording is never stolen.
 			if !dec.AnswersHasData && mysqlAllOpenTestOutsideDiffsAllowed(repDiffs) {
 				if picked := pickMySQLNoDataOutsideRepeatMock(mockDb, fittingGroup, getBaseOpts().ClockZonePin); picked != nil {
 					return picked, mysqlOutsidePauseServed
+				}
+			}
+			if !inOpenTest && isWrite && len(fittingGroup) > 0 {
+				fittingOnly := make([]*models.Mock, 0, len(fittingGroup))
+				for i := range fittingGroup {
+					if fittingGroup[i].mock != nil {
+						fittingOnly = append(fittingOnly, fittingGroup[i].mock)
+					}
+				}
+				if pm := pickMySQLOutsideChangedWriteMockWithEval(ctx, mockDb, gate, fittingOnly, liveSQL, req, liveStatementParams, decodeCtx, sharedEval); pm != nil {
+					return pm, mysqlOutsidePauseServed
+				}
+				if len(nonFitCands) > 0 {
+					return nil, mysqlOutsidePauseRefused
 				}
 			}
 			return nil, mysqlOutsidePauseAsToday
@@ -1041,17 +1030,29 @@ func decideMySQLOutsidePauseMock(
 				}
 			}
 			// FallbackReleased with fitting recordings present: released choice
-			// looks ONLY at the fitting recordings (never offering, claiming,
-			// or ticking off another worker's non-fitting recording). When
-			// non-fitting sibling recordings also exist in the shape and none
-			// of the fitting recordings can answer, refuse rather than falling
-			// through to Pass 2 over the whole pool.
+			// looks ONLY at fitting recordings eligible in the current pause
+			// (never offering, claiming, or ticking off another worker's
+			// non-fitting recording and never stealing another pause's
+			// recording in a multi-recording shape). When non-fitting sibling
+			// recordings exist in the shape and none of the eligible fitting
+			// recordings can answer, refuse rather than falling through to
+			// Pass 2 over the whole pool.
 			if !inOpenTest && isWrite && len(fittingGroup) > 0 {
+				curPause, sched, hasSched := integrations.CurrentPauseIndex(mockDb)
+				enforcePause := hasSched && len(group) >= 2
 				fittingOnly := make([]*models.Mock, 0, len(fittingGroup))
 				for i := range fittingGroup {
-					if fittingGroup[i].mock != nil {
-						fittingOnly = append(fittingOnly, fittingGroup[i].mock)
+					fm := fittingGroup[i].mock
+					if fm == nil {
+						continue
 					}
+					if enforcePause {
+						recPause, okPause := integrations.RecordingPauseIndex(sched, fm)
+						if !okPause || recPause != curPause {
+							continue
+						}
+					}
+					fittingOnly = append(fittingOnly, fm)
 				}
 				if pm := pickMySQLOutsideChangedWriteMockWithEval(ctx, mockDb, gate, fittingOnly, liveSQL, req, liveStatementParams, decodeCtx, sharedEval); pm != nil {
 					return pm, mysqlOutsidePauseServed
@@ -1326,11 +1327,88 @@ func mysqlReadOnlyDiffersInFilterWithRowKey(req mysql.Request, m *models.Mock, l
 	return false
 }
 
+// mysqlFilterReadHasInboundKnownLiveVal reports whether any differing
+// inequality-filter slot in live req carries a value already known from an
+// inbound request (which must never be silently matched to an outside
+// recording inside an open test).
+func mysqlFilterReadHasInboundKnownLiveVal(
+	mockDb integrations.MockMemDb,
+	req mysql.Request,
+	m *models.Mock,
+	liveSQL string,
+	baseOpts dynamicval.Options,
+) bool {
+	if mockDb == nil || m == nil || req.Header == nil || liveSQL == "" || len(m.Spec.MySQLRequests) == 0 {
+		return false
+	}
+	inbound, unread := integrations.InboundOriginOf(mockDb)
+	knownLive := func(lv string) bool {
+		if lv == "" {
+			return false
+		}
+		if !unread && inbound != nil && (inbound.Contains(lv) || inbound.FromOutside(lv)) {
+			return true
+		}
+		return mysqlLiveValueKnownFromInbound(mockDb, baseOpts, lv)
+	}
+	switch req.Header.Type {
+	case comQuery:
+		liveShape := extractQueryShape(liveSQL)
+		if liveShape == nil || !liveShape.ok {
+			return false
+		}
+		recSQL := queryMockSQL(m)
+		recShape := extractQueryShape(recSQL)
+		if recShape == nil || !recShape.ok || len(recShape.literals) != len(liveShape.literals) {
+			return false
+		}
+		for k := range liveShape.literals {
+			if liveShape.literals[k] == recShape.literals[k] {
+				continue
+			}
+			if knownLive(unquoteSQLLiteral(liveShape.literals[k])) {
+				return true
+			}
+		}
+	case comStmtExecute:
+		actExec, _ := req.Message.(*mysql.StmtExecutePacket)
+		if actExec == nil || len(actExec.Parameters) == 0 {
+			return false
+		}
+		var expExec *mysql.StmtExecutePacket
+		for j := range m.Spec.MySQLRequests {
+			if ep, ok := m.Spec.MySQLRequests[j].Message.(*mysql.StmtExecutePacket); ok && ep != nil {
+				expExec = ep
+				break
+			}
+		}
+		if expExec == nil {
+			return false
+		}
+		nParams := len(actExec.Parameters)
+		if recordedAttributesFrom(expExec, actExec, true, nParams) != nParams {
+			return false
+		}
+		recParams := expExec.Parameters[:nParams]
+		checkTypes := typesSentByBoth(expExec, actExec)
+		for k := 0; k < nParams; k++ {
+			if sameMySQLParamExact(recParams[k], actExec.Parameters[k], checkTypes) {
+				continue
+			}
+			if ls, ok := rawMySQLParamScalarText(actExec.Parameters[k].Value); ok && knownLive(ls) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // pickMySQLOutsideFilterRead selects an outside-every-test recorded READ whose
 // SQL shape matches liveSQL and whose only differing slots are inequality
 // filters alongside an equality row-key (WHERE n=1 AND uid<>? / cnt<>?).
-// Equality-key reads (WHERE id=? or WHERE uid=?) and changed row-key predicates
-// always return nil so they stay strictly refused.
+// Equality-key reads (WHERE id=? or WHERE uid=?), changed row-key predicates,
+// and filter values known from inbound requests always return nil so they stay
+// strictly refused.
 func pickMySQLOutsideFilterRead(
 	mockDb integrations.MockMemDb,
 	cands []*models.Mock,
@@ -1349,6 +1427,7 @@ func pickMySQLOutsideFilterRead(
 	if !rolesOK || !hasRowKey || len(roles) == 0 {
 		return nil
 	}
+	baseOpts := newMySQLDynamicValBaseOpts(nil, mockDb)
 	var best *models.Mock
 	bestRank := 1 << 30
 	for _, m := range cands {
@@ -1359,6 +1438,9 @@ func pickMySQLOutsideFilterRead(
 			continue
 		}
 		if !mysqlReadOnlyDiffersInFilterWithRowKey(req, m, liveSQL) {
+			continue
+		}
+		if mysqlFilterReadHasInboundKnownLiveVal(mockDb, req, m, liveSQL, baseOpts) {
 			continue
 		}
 		rank := mysqlOwnAuthRankWithMulti(mockDb, m, decodeCtx, true, true)

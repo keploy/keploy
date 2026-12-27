@@ -497,14 +497,39 @@ func TestMySQL_InTestBackgroundWriteRequiresTwoPureOKAndFixedTenant(t *testing.T
 		mkW := func(id, ts string) mysql.Request {
 			return nbQueryReq(fmt.Sprintf("INSERT INTO bg_events (id, at) VALUES ('%s', '%s')", id, ts))
 		}
+		// Unmarked new-UUID write on a data-bearing (LastInsertID 101 vs 102)
+		// outside shape arriving inside an open test is refused by the shared
+		// open-test pause guard.
 		m1 := nbMock("bg-id-1", 1, models.LifetimeSession, map[string]string{"connID": "c1", "scope": "worker"}, recBase, mkW("550e8400-e29b-41d4-a716-446655440001", "2026-12-25 10:00:00"), nbOKResp("ok-id-1", 101))
 		m2 := nbMock("bg-id-2", 2, models.LifetimeSession, map[string]string{"connID": "c1", "scope": "worker"}, recBase.Add(5*time.Second), mkW("6ba7b810-9dad-41d1-80b4-00c04fd430c8", "2026-12-25 10:00:05"), nbOKResp("ok-id-2", 102))
+		mmUnmarked := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(func() { mmUnmarked.Close() })
+		mmUnmarked.SetExactMatching(true)
+		mmUnmarked.SetAppClock(func(time.Time) (time.Time, bool) { return recBase.Add(time.Hour), true })
+		mmUnmarked.SetMocksWithWindow(nil, []*models.Mock{m1, m2}, recBase.Add(10*time.Second), recBase.Add(20*time.Second))
+		mmUnmarked.SeedRecordedWindows([]models.TestWindow{{Start: recBase.Add(10 * time.Second), End: recBase.Add(20 * time.Second)}})
+		mmUnmarked.ServeExactWorker([]string{m1.Name, m2.Name})
+		mmUnmarked.ServeExactTest("T1", nil)
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mmUnmarked.SetInboundOrigin(ks, false)
+		if ru, oku, _, erru := replayer.MatchForTest(ctx, zap.NewNop(), mkW("7c9e6679-7425-40de-944b-e07fc1f90ae7", "2026-12-25 11:00:00"), mmUnmarked, nil); erru != nil || oku || ru != nil {
+			t.Fatalf("unmarked new-UUID open-test data-bearing write must refuse, got ok=%v resp=%v err=%v", oku, ru, erru)
+		}
+
+		// When the UUID literal is marked noise (exempt diff), the two unused
+		// LastInsertID!=0 outside writes consume once each (ok-id-1, ok-id-2)
+		// and a 3rd call refuses rather than repeating an ID.
+		mk1 := nbMock("bg-id-m1", 1, models.LifetimeSession, map[string]string{"connID": "c1", "scope": "worker"}, recBase, mkW("550e8400-e29b-41d4-a716-446655440001", "2026-12-25 10:00:00"), nbOKResp("ok-id-1", 101))
+		mk2 := nbMock("bg-id-m2", 2, models.LifetimeSession, map[string]string{"connID": "c1", "scope": "worker"}, recBase.Add(5*time.Second), mkW("6ba7b810-9dad-41d1-80b4-00c04fd430c8", "2026-12-25 10:00:05"), nbOKResp("ok-id-2", 102))
+		mk1.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": nil}
+		mk2.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": nil}
 		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
 		t.Cleanup(func() { mm.Close() })
 		mm.SetExactMatching(true)
 		mm.SetAppClock(func(time.Time) (time.Time, bool) { return recBase.Add(time.Hour), true })
 		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
-			for _, mk := range []*models.Mock{m1, m2} {
+			for _, mk := range []*models.Mock{mk1, mk2} {
 				m := mk
 				if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
 					return nil
@@ -512,13 +537,11 @@ func TestMySQL_InTestBackgroundWriteRequiresTwoPureOKAndFixedTenant(t *testing.T
 			}
 			return nil
 		})
-		mm.SetMocksWithWindow(nil, []*models.Mock{m1, m2}, models.BaseTime, recBase.Add(20*time.Second))
-		mm.SetMocksWithWindow(nil, []*models.Mock{m1, m2}, recBase.Add(10*time.Second), recBase.Add(20*time.Second))
+		mm.SetMocksWithWindow(nil, []*models.Mock{mk1, mk2}, models.BaseTime, recBase.Add(20*time.Second))
+		mm.SetMocksWithWindow(nil, []*models.Mock{mk1, mk2}, recBase.Add(10*time.Second), recBase.Add(20*time.Second))
 		mm.SeedRecordedWindows([]models.TestWindow{{Start: recBase.Add(10 * time.Second), End: recBase.Add(20 * time.Second)}})
-		mm.ServeExactWorker([]string{m1.Name, m2.Name})
+		mm.ServeExactWorker([]string{mk1.Name, mk2.Name})
 		mm.ServeExactTest("T1", nil)
-		ks := dynamicval.NewKnownSet()
-		ks.Freeze()
 		mm.SetInboundOrigin(ks, false)
 
 		r1, ok1, miss1, err1 := replayer.MatchForTest(ctx, zap.NewNop(), mkW("7c9e6679-7425-40de-944b-e07fc1f90ae7", "2026-12-25 11:00:00"), mm, nil)
