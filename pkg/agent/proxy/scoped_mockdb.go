@@ -2532,6 +2532,12 @@ func (s *scopedMockDb) OutsideUsedBetween(name string) bool {
 	return integrations.OutsideUsedBetween(s.MockMemDb, name)
 }
 
+// PoolOwnedClaimed implements integrations.PoolOwnedClaimedReader by
+// forwarding to the underlying store.
+func (s *scopedMockDb) PoolOwnedClaimed(name string) bool {
+	return integrations.PoolOwnedClaimed(s.MockMemDb, name)
+}
+
 // MockReplaySession implements integrations.MockReplaySessionReader.
 // A live-starts or worker-scoped view belongs to `keploy mock replay` under
 // the proven switch (KEPLOY_PROVEN=1); otherwise pass-through / shipped-default
@@ -2622,5 +2628,6 @@ var (
 	_ integrations.ColdCacheReadPoolReader  = (*scopedMockDb)(nil)
 	_ integrations.ColdCacheReadRecorder    = (*scopedMockDb)(nil)
 	_ integrations.OutsideUsedBetweenReader = (*scopedMockDb)(nil)
+	_ integrations.PoolOwnedClaimedReader   = (*scopedMockDb)(nil)
 	_ integrations.MockReplaySessionReader  = (*scopedMockDb)(nil)
 )

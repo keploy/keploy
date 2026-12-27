@@ -247,6 +247,12 @@ type exactView struct {
 	// gap-pool ordering never copies claims per call and never alters dated
 	// recordings.
 	undatedClaimed map[string]struct{}
+	// poolOwnedClaimed snapshots recordings present in v.pool that were
+	// already claimed by a test when this pool view was installed (nil with
+	// zero allocations on sets whose pool and test-owned recordings are
+	// disjoint). Used by orderUsedLastWithCursorHint so a test-claimed pool
+	// recording is ordered last between tests instead of hidden.
+	poolOwnedClaimed map[string]struct{}
 	// claims is the manager's claims on the shared recordings.
 	claims *exactClaims
 	// follow says which of the view's recordings a parser answered for
@@ -1033,6 +1039,41 @@ func (c *exactClaims) snapshotUndatedClaimed(epoch uint64) map[string]struct{} {
 	out := make(map[string]struct{}, len(c.undated))
 	for name := range c.undated {
 		out[name] = struct{}{}
+	}
+	return out
+}
+
+// snapshotPoolOwnedClaimed returns the subset of pool already claimed by any
+// test in staging epoch, or nil with zero allocations when pool and claims are
+// disjoint (all normal sets). Snapshotted once per pool view under lockRound.
+func (c *exactClaims) snapshotPoolOwnedClaimed(epoch uint64, pool map[string]struct{}) map[string]struct{} {
+	if c == nil || len(pool) == 0 || c.activeEpoch.Load() != epoch {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.epoch != epoch || len(c.by) == 0 {
+		return nil
+	}
+	var out map[string]struct{}
+	if len(c.by) <= len(pool) {
+		for name := range c.by {
+			if _, inPool := pool[name]; inPool {
+				if out == nil {
+					out = make(map[string]struct{}, 4)
+				}
+				out[name] = struct{}{}
+			}
+		}
+	} else {
+		for name := range pool {
+			if _, claimed := c.by[name]; claimed {
+				if out == nil {
+					out = make(map[string]struct{}, 4)
+				}
+				out[name] = struct{}{}
+			}
+		}
 	}
 	return out
 }
@@ -2384,6 +2425,7 @@ func (v *exactView) orderUsedLastWithCursorHint(in []*models.Mock, includeKept b
 	inTest := v.test != ""
 	var hasBetween, hasKept bool
 	var claimed map[string]struct{}
+	var poolClaimed map[string]struct{}
 	if inTest {
 		if st == nil || st.windowUsedN.Load() == 0 {
 			return in
@@ -2395,10 +2437,15 @@ func (v *exactView) orderUsedLastWithCursorHint(in []*models.Mock, includeKept b
 				hasKept = st.keptBetweenN.Load() > 0
 			}
 		}
-		if len(v.undatedClaimed) > 0 && v.installed.Epoch == e {
-			claimed = v.undatedClaimed
+		if v.installed.Epoch == e {
+			if len(v.undatedClaimed) > 0 {
+				claimed = v.undatedClaimed
+			}
+			if len(v.poolOwnedClaimed) > 0 {
+				poolClaimed = v.poolOwnedClaimed
+			}
 		}
-		if !hasBetween && !hasKept && len(claimed) == 0 {
+		if !hasBetween && !hasKept && len(claimed) == 0 && len(poolClaimed) == 0 {
 			return in
 		}
 	}
@@ -2475,6 +2522,9 @@ func (v *exactView) orderUsedLastWithCursorHint(in []*models.Mock, includeKept b
 				}
 				if !used && len(claimed) > 0 {
 					_, used = claimed[mk.Name]
+				}
+				if !used && len(poolClaimed) > 0 {
+					_, used = poolClaimed[mk.Name]
 				}
 			}
 		}
@@ -5563,7 +5613,6 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 	v.startupCutoffFn = m.StartupCutoff
 	v.bgPtr = &m.background
 	if v.test == "" {
-		v.undatedClaimed = m.exact.claims.snapshotUndatedClaimed(m.stagingEpoch.Load())
 		key := v.poolKey
 		m.exact.poolCursor.Store(&key)
 		last := m.exact.lastPool.Load()
@@ -5616,6 +5665,10 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 	if under != nil {
 		under(r)
 	}
+	if v.test == "" {
+		v.undatedClaimed = m.exact.claims.snapshotUndatedClaimed(v.installed.Epoch)
+		v.poolOwnedClaimed = m.exact.claims.snapshotPoolOwnedClaimed(v.installed.Epoch, v.pool)
+	}
 	if psp := v.preSendPool; psp != nil {
 		psp.viewID = nextExactViewID.Add(1)
 		psp.outside, psp.epoch, psp.kept, psp.trails = v.outside, v.epoch, v.kept, v.trails
@@ -5637,6 +5690,7 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 			psp.taken = m.exact.claims.snapshotTaken(v.installed.Epoch, "", psp.owned, nil)
 		}
 		psp.undatedClaimed = m.exact.claims.snapshotUndatedClaimed(v.installed.Epoch)
+		psp.poolOwnedClaimed = m.exact.claims.snapshotPoolOwnedClaimed(v.installed.Epoch, psp.pool)
 	}
 	if m.exact.beforePublish != nil {
 		m.exact.beforePublish(v)
@@ -8043,6 +8097,25 @@ func (m *MockManager) OutsideUsedBetween(name string) bool {
 	}
 	return v.claims != nil && v.claims.isUndatedClaimed(e, name)
 }
+
+// PoolOwnedClaimed implements integrations.PoolOwnedClaimedReader, reporting
+// whether name is in the active pool view's immutable test-claimed snapshot.
+func (m *MockManager) PoolOwnedClaimed(name string) bool {
+	if m == nil || name == "" {
+		return false
+	}
+	v := m.activeReadView()
+	if v == nil || len(v.poolOwnedClaimed) == 0 || v.epoch == nil {
+		return false
+	}
+	if v.installed.Epoch != v.epoch.Load() {
+		return false
+	}
+	_, ok := v.poolOwnedClaimed[name]
+	return ok
+}
+
+var _ integrations.PoolOwnedClaimedReader = (*MockManager)(nil)
 
 // bootStagedVisible reports whether mk is a staged recording explicitly
 // offered at app start (before the first test fires) through OutsideTestPool

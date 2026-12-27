@@ -573,7 +573,7 @@ func getMySQLOutsideSnapshot(db integrations.MockMemDb) (*mysqlOutsideSnapshot, 
 			if ok {
 				snap = buildMySQLOutsideSnapshot(pool, ahead, true, nil)
 				for _, m := range pool {
-					if m != nil && integrations.IsOutsidePoolUsed(db, m.Name) {
+					if m != nil && (integrations.IsOutsidePoolUsed(db, m.Name) || integrations.PoolOwnedClaimed(db, m.Name)) {
 						if storeUsed == nil {
 							storeUsed = make(map[string]struct{})
 						}
@@ -618,7 +618,7 @@ func getMySQLOutsideSnapshot(db integrations.MockMemDb) (*mysqlOutsideSnapshot, 
 	if ok {
 		if _, canCheckUsed := db.(integrations.OutsidePoolUsedChecker); canCheckUsed {
 			snap = buildMySQLOutsideSnapshot(pool, ahead, true, func(name string) bool {
-				return integrations.IsOutsidePoolUsed(db, name)
+				return integrations.IsOutsidePoolUsed(db, name) || integrations.PoolOwnedClaimed(db, name)
 			})
 		} else {
 			snap = buildMySQLOutsideSnapshot(pool, ahead, false, nil)

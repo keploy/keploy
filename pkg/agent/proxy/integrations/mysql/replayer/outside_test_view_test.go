@@ -21,6 +21,7 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mockdb"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -2157,4 +2158,60 @@ func TestMySQLOutsideTestPool_TwoProcessesMockReplayNoCrossProcessMix(t *testing
 			}
 		}
 	})
+}
+
+// TestMySQLRealMockManager_PoolOwnedClaimedOrderedLastInGap verifies that when
+// a test claims a pool-resident MySQL COM_QUERY UPDATE mock via
+// ServeExactTestConcurrent, the real MySQL outside-pool cache serves the
+// remaining unclaimed mock first in the post-test gap (instead of re-sorting
+// claimed m1 ahead of unclaimed m2 by timestamp), never hides the claimed mock,
+// and resets cleanly when a second set stages the same mock names.
+func TestMySQLRealMockManager_PoolOwnedClaimedOrderedLastInGap(t *testing.T) {
+	const sql = "UPDATE users SET last_login = NOW() WHERE id = 1"
+	for _, proven := range []string{"", "1"} {
+		t.Run("proven="+proven, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, proven)
+			ctx := context.WithValue(context.Background(), models.ClientConnectionIDKey, "c1")
+			t0 := time.Date(2026, 12, 27, 9, 0, 0, 0, time.UTC)
+
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			defer mm.Close()
+
+			upd1 := diffMock("upd-1", "c1", []mysql.Request{queryReq(sql)}, t0.Add(40*time.Millisecond), models.LifetimeSession, "mocks")
+			upd1.Spec.MySQLResponses[0].Payload = "upd-1"
+			upd2 := diffMock("upd-2", "c1", []mysql.Request{queryReq(sql)}, t0.Add(90*time.Millisecond), models.LifetimeSession, "mocks")
+			upd2.Spec.MySQLResponses[0].Payload = "upd-2"
+
+			mm.SetMocksWithWindow([]*models.Mock{upd1, upd2}, nil, models.BaseTime, t0.Add(time.Hour))
+			mm.ServeExactPool(models.PoolKeyNone, []string{"upd-1", "upd-2"})
+			mm.ServeExactTestConcurrent("post-signin-1", nil, []*models.Mock{upd1, upd2})
+			if !mm.DeleteFilteredMock(*upd1) {
+				t.Fatal("post-signin-1 failed to claim upd-1")
+			}
+			mm.ServeExactPool(models.PoolKeyNone, []string{"upd-1", "upd-2"})
+
+			dctx := &wire.DecodeContext{PreparedStatements: map[uint32]*mysql.StmtPrepareOkPacket{}, StmtIDToQuery: map[uint32]string{}, NextStmtID: 100}
+			resp1, ok1, _, err1 := replayer.MatchForTest(ctx, zap.NewNop(), queryReq(sql), mm, dctx)
+			if err1 != nil || !ok1 || resp1.Payload != "upd-2" {
+				t.Fatalf("gap call 1: ok=%v resp=%v err=%v, want upd-2 (unclaimed before claimed upd-1)", ok1, resp1, err1)
+			}
+			resp2, ok2, _, err2 := replayer.MatchForTest(ctx, zap.NewNop(), queryReq(sql), mm, dctx)
+			if err2 != nil || !ok2 || (resp2.Payload != "upd-1" && resp2.Payload != "upd-2") {
+				t.Fatalf("gap call 2: ok=%v resp=%v err=%v, want answered (claimed mock never hidden)", ok2, resp2, err2)
+			}
+
+			// Set 2 with identical mock names must start fresh (upd-1 first).
+			upd1s2 := diffMock("upd-1", "c1", []mysql.Request{queryReq(sql)}, t0.Add(40*time.Millisecond), models.LifetimeSession, "mocks")
+			upd1s2.Spec.MySQLResponses[0].Payload = "upd-1-set2"
+			upd2s2 := diffMock("upd-2", "c1", []mysql.Request{queryReq(sql)}, t0.Add(90*time.Millisecond), models.LifetimeSession, "mocks")
+			upd2s2.Spec.MySQLResponses[0].Payload = "upd-2-set2"
+			mm.SetMocksWithWindow([]*models.Mock{upd1s2, upd2s2}, nil, models.BaseTime, t0.Add(time.Hour))
+			mm.ServeExactPool(models.PoolKeyNone, []string{"upd-1", "upd-2"})
+
+			respS2, okS2, _, errS2 := replayer.MatchForTest(ctx, zap.NewNop(), queryReq(sql), mm, dctx)
+			if errS2 != nil || !okS2 || respS2.Payload != "upd-1-set2" {
+				t.Fatalf("set 2 gap call 1: ok=%v resp=%v err=%v, want upd-1-set2 (reset on next set)", okS2, respS2, errS2)
+			}
+		})
+	}
 }

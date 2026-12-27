@@ -325,17 +325,23 @@ func buildOutsidePoolEntry(db, base integrations.MockMemDb, rev uint64, pool, ah
 	if !hasUsedReader && base != nil {
 		usedReader, hasUsedReader = base.(integrations.OutsideUsedBetweenReader)
 	}
+	claimedReader, hasClaimedReader := db.(integrations.PoolOwnedClaimedReader)
+	if !hasClaimedReader && base != nil {
+		claimedReader, hasClaimedReader = base.(integrations.PoolOwnedClaimedReader)
+	}
 	for _, multiByPath := range e.byPathMulti {
 		for _, bucket := range multiByPath {
-			// Seed keptOrder strictly from the store's consumedBetween state
-			// (never inferred from timestamp order) BEFORE sorting bucket in
-			// ascending recordedBefore order. Because gapOrder places
-			// consumedBetween entries newest-used-first, walking backward
-			// assigns the highest keptSeq to the newest-used recording while
-			// leaving every unused recording untouched.
-			if hasUsedReader {
+			// Seed keptOrder strictly from the store's consumedBetween and
+			// poolOwnedClaimed state (never inferred from timestamp order)
+			// BEFORE sorting bucket in ascending recordedBefore order. Because
+			// gapOrder places consumedBetween entries newest-used-first, walking
+			// backward assigns the highest keptSeq to the newest-used recording
+			// while leaving every unused recording untouched.
+			if hasUsedReader || hasClaimedReader {
 				for i := len(bucket) - 1; i >= 0; i-- {
-					if mk := bucket[i]; mk != nil && mk.Name != "" && usedReader.OutsideUsedBetween(mk.Name) {
+					if mk := bucket[i]; mk != nil && mk.Name != "" &&
+						((hasUsedReader && usedReader.OutsideUsedBetween(mk.Name)) ||
+							(hasClaimedReader && claimedReader.PoolOwnedClaimed(mk.Name))) {
 						if e.keptOrder == nil {
 							e.keptOrder = make(map[string]uint64, len(bucket))
 						}
