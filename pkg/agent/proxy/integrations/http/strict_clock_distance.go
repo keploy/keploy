@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -321,6 +322,264 @@ func isClockDateOrTimeToken(s string) bool {
 		return true
 	}
 	return false
+}
+
+// isPureWholeClockDateOrTimeToken reports whether s is a standalone non-numeric
+// calendar date or timestamp token with no surrounding non-date text (excluding
+// all-digit bare numbers, which must go through DatedTextStaticSkeleton's 48h
+// reference check, and excluding colon-delimited composite keys).
+func isPureWholeClockDateOrTimeToken(s string) bool {
+	if len(s) < 7 || len(s) > 48 || isAllASCIIDigits(s) {
+		return false
+	}
+	if _, _, _, ok := parseHTTPYearMonth(s); ok {
+		return true
+	}
+	if _, ok := parseHTTPPlainDate(s); ok {
+		return true
+	}
+	if _, _, ok := dynamicval.ParseExtraDateForm(s); ok {
+		return true
+	}
+	if isTimestampLikeString(s) {
+		return true
+	}
+	if len(s) == 11 && (s[10] == '%' || s[10] == '*') {
+		if _, ok := parseHTTPPlainDate(s[:10]); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// isClockDateOrTimePair reports whether recVal (evaluated against recAt) and
+// liveVal (evaluated against liveNow) both carry date/time tokens whose
+// non-date text and non-date digits are identical once ONLY parsed date/time
+// tokens are cut out via dynamicval.SameDatedTextNonDateParts. Bare 8-, 10-,
+// and 13-digit numeric tokens are cut ONLY within 48h of their own reference
+// clock (recAt for recorded, liveNow for live).
+func isClockDateOrTimePair(recVal string, recAt time.Time, liveVal string, liveNow time.Time) bool {
+	if len(recVal) < 7 && len(liveVal) < 7 {
+		return false
+	}
+	sa, hasA := dynamicval.DatedTextStaticSkeleton(recVal, recAt)
+	sb, hasB := dynamicval.DatedTextStaticSkeleton(liveVal, liveNow)
+	if hasA || hasB {
+		if hasA && hasB && sa == sb {
+			return true
+		}
+		if hasA && hasB && isPureFractionalEpochValue(recVal, sa) && isPureFractionalEpochValue(liveVal, sb) {
+			return true
+		}
+		return false
+	}
+	return isPureWholeClockDateOrTimeToken(recVal) && isPureWholeClockDateOrTimeToken(liveVal)
+}
+
+// isPureFractionalEpochSkeleton reports whether skel is solely a parsed epoch
+// placeholder followed by fractional digits (e.g. "\x00123" or "\x00.123" from
+// "1798394564.123", since DatedTextStaticSkeleton strips the adjacent dot).
+func isPureFractionalEpochSkeleton(skel string) bool {
+	if len(skel) < 2 || skel[0] != 0 {
+		return false
+	}
+	rest := skel[1:]
+	if len(rest) > 0 && rest[0] == '.' {
+		rest = rest[1:]
+	}
+	return len(rest) > 0 && isAllASCIIDigits(rest)
+}
+
+// isPureFractionalEpochValue reports whether val is a bare 10-digit Unix epoch
+// with a dot-separated fractional part (e.g. "1798394564.123") whose skeleton
+// is a pure fractional epoch placeholder.
+func isPureFractionalEpochValue(val, skel string) bool {
+	if !isPureFractionalEpochSkeleton(skel) {
+		return false
+	}
+	s := strings.TrimSpace(val)
+	dot := strings.IndexByte(s, '.')
+	return dot == 10 && dot+1 < len(s) && isAllASCIIDigits(s[:dot]) && isAllASCIIDigits(s[dot+1:])
+}
+
+// isMovedFractionalEpochPair reports whether recVal (at recAt) and liveVal (at
+// liveNow) are bare 10-digit fractional Unix seconds (e.g. "1798394564.123")
+// standing at the same clock distance (within 5 minutes) from their respective
+// clocks.
+func isMovedFractionalEpochPair(recVal string, recAt time.Time, liveVal string, liveNow time.Time) bool {
+	if recAt.IsZero() || liveNow.IsZero() {
+		return false
+	}
+	sa, okA := dynamicval.DatedTextStaticSkeleton(recVal, recAt)
+	if !okA || !isPureFractionalEpochValue(recVal, sa) {
+		return false
+	}
+	sb, okB := dynamicval.DatedTextStaticSkeleton(liveVal, liveNow)
+	if !okB || !isPureFractionalEpochValue(liveVal, sb) {
+		return false
+	}
+	rSec, errR := strconv.ParseInt(strings.TrimSpace(recVal)[:10], 10, 64)
+	lSec, errL := strconv.ParseInt(strings.TrimSpace(liveVal)[:10], 10, 64)
+	if errR != nil || errL != nil {
+		return false
+	}
+	recDelta := time.Unix(rSec, 0).UTC().Sub(recAt)
+	liveDelta := time.Unix(lSec, 0).UTC().Sub(liveNow)
+	diff := recDelta - liveDelta
+	if diff < 0 {
+		diff = -diff
+	}
+	return diff <= 5*time.Minute
+}
+
+// isDatedTextAllowedPair reports whether recVal (at recAt) and liveVal (at
+// liveNow) are dated text values accepted (VerdictAppMinted or VerdictUnclear)
+// by dynamicval.MatchDatedTextVerdict.
+func isDatedTextAllowedPair(recVal string, recAt time.Time, liveVal string, liveNow time.Time) bool {
+	if recVal == liveVal {
+		return false
+	}
+	v, isDated, _ := dynamicval.MatchDatedTextVerdict(recVal, liveVal, dynamicval.Options{
+		RecordedAt: recAt,
+		Now:        liveNow,
+	})
+	return isDated && v != dynamicval.VerdictDifferent
+}
+
+// hasDatedTextNonDateMismatch delegates dated-text evaluation to
+// dynamicval.MatchDatedTextVerdict, returning true only when both sides carry
+// parsed date/time tokens and the shared judge returns VerdictDifferent.
+func hasDatedTextNonDateMismatch(recVal string, recAt time.Time, liveVal string, liveNow time.Time) bool {
+	if recVal == liveVal {
+		return false
+	}
+	v, isDated, _ := dynamicval.MatchDatedTextVerdict(recVal, liveVal, dynamicval.Options{
+		RecordedAt: recAt,
+		Now:        liveNow,
+	})
+	return isDated && v == dynamicval.VerdictDifferent
+}
+
+// hasDatedTextDiffsList reports whether any value diff in diffs on path,
+// query, or body is rejected (VerdictDifferent) by
+// dynamicval.MatchDatedTextVerdict.
+func hasDatedTextDiffsList(
+	input *req,
+	m *models.Mock,
+	diffs []strictField,
+	recAt, liveNow time.Time,
+) bool {
+	if input == nil || m == nil || m.Spec.HTTPReq == nil || len(diffs) == 0 {
+		return false
+	}
+	for _, d := range diffs {
+		if d.diff.Kind != models.DiffKindValueChanged {
+			continue
+		}
+		p := strings.ToLower(strings.TrimSpace(d.diff.Path))
+		if p == "path" || strings.HasPrefix(p, "path.") || strings.HasPrefix(p, "url.path") {
+			if input.url == nil {
+				continue
+			}
+			recPath, ok := recordedURLPath(m.Spec.HTTPReq.URL)
+			if !ok {
+				continue
+			}
+			rSegs := strings.Split(strings.Trim(recPath, "/"), "/")
+			lSegs := strings.Split(strings.Trim(input.url.Path, "/"), "/")
+			if len(rSegs) != len(lSegs) {
+				continue
+			}
+			for i := range rSegs {
+				if rSegs[i] == lSegs[i] {
+					continue
+				}
+				if hasDatedTextNonDateMismatch(rSegs[i], recAt, lSegs[i], liveNow) {
+					return true
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(p, "query.") || p == "body" || strings.HasPrefix(p, "body.") {
+			recVal := unquoteStrictDiffVal(d.diff.Expected)
+			liveVal := unquoteStrictDiffVal(d.diff.Actual)
+			if hasDatedTextNonDateMismatch(recVal, recAt, liveVal, liveNow) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hasDatedTextDiffMismatch reports whether any unmasked path, query, or body
+// value diff between input and m is rejected (VerdictDifferent) by
+// dynamicval.MatchDatedTextVerdict while honoring marked noise fields.
+func hasDatedTextDiffMismatch(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	input *req,
+	live destination,
+	m *models.Mock,
+	n strictNoise,
+) bool {
+	if input == nil || m == nil || m.Spec.HTTPReq == nil {
+		return false
+	}
+	hasDateHint := bytes.IndexByte(input.body, '1') >= 0 ||
+		bytes.IndexByte(input.body, '2') >= 0 ||
+		bytes.IndexByte(input.body, ':') >= 0
+	if !hasDateHint && input.url != nil {
+		hasDateHint = strings.IndexByte(input.url.Path, '1') >= 0 ||
+			strings.IndexByte(input.url.Path, '2') >= 0 ||
+			strings.IndexByte(input.url.Path, ':') >= 0 ||
+			strings.IndexByte(input.url.RawQuery, '1') >= 0 ||
+			strings.IndexByte(input.url.RawQuery, '2') >= 0 ||
+			strings.IndexByte(input.url.RawQuery, ':') >= 0
+	}
+	if !hasDateHint {
+		return false
+	}
+	diffs := strictDiff(ctx, input, live, m, n)
+	return hasDatedTextDiffsList(input, m, diffs, recordedTimestampOf(m), integrations.AppClockNow(mockDb, time.Now()))
+}
+
+// isOutsidePlainNumberedID reports whether s has the form "<label><sep><digits>"
+// where <digits> is an 8-, 10-, or 13-digit bare number (such as
+// "tenant-1712345678", "account_20231105", or "ord-1712345678123"). When its
+// digits are NOT within 48h of its reference clock (so isClockDateOrTimePair
+// returned false), such an identifier must stay a plain numbered ID outside
+// tests rather than being collapsed as an opaque random "token".
+func isOutsidePlainNumberedID(s string) bool {
+	if len(s) < 10 {
+		return false
+	}
+	sep := strings.LastIndexAny(s, "-_:")
+	if sep <= 0 || sep >= len(s)-1 {
+		return false
+	}
+	suffix := s[sep+1:]
+	if (len(suffix) != 8 && len(suffix) != 10 && len(suffix) != 13) || !isAllASCIIDigits(suffix) {
+		return false
+	}
+	if cls := queryValueTypeClass(s); cls == "uuid" || cls == "hex" {
+		return false
+	}
+	prefix := s[:sep]
+	if isUUID36(prefix) {
+		return false
+	}
+	hasAlpha := false
+	for i := 0; i < len(prefix); i++ {
+		c := prefix[i]
+		switch {
+		case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'):
+			hasAlpha = true
+		case (c >= '0' && c <= '9') || c == '-' || c == '_' || c == ':':
+		default:
+			return false
+		}
+	}
+	return hasAlpha
 }
 
 // isNearClockDateOrInstant reports whether val represents a calendar date or

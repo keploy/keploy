@@ -209,9 +209,20 @@ func TestStrictHTTP_OutsideRepeatEnvScopeDiskStreamAndSpilledPerson(t *testing.T
 					"", "", nil); st != http.StatusOK || b != `{"cfg":"from-disk-startup"}` {
 					t.Fatalf("app-start miss must stream un-staged startup mock from disk (200): status=%d body=%q", st, b)
 				}
+				// Before test-1 opens, test-1's LifetimePerTest mock is hidden
+				// at app start by the start-cure contract (502).
+				if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "svc.local", "/v1/meta",
+					"", "", nil); st != http.StatusBadGateway {
+					t.Fatalf("app-start miss must hide future test-1 per-test mock (502): status=%d body=%q", st, b)
+				}
+				// After test-1 has opened and closed (between tests), disk
+				// streaming still locates test-1's mock.
+				mm.ServeExactTest("test-1", []*models.Mock{mTest1})
+				mm.CloseActiveTestWindow()
+				mm.ServeExactPool(models.PoolKeyNone, []string{mBoot.Name})
 				if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "svc.local", "/v1/meta",
 					"", "", nil); st != http.StatusOK || b != `{"meta":"from-test1-disk"}` {
-					t.Fatalf("app-start miss must stream test-1 mock from disk (200): status=%d body=%q", st, b)
+					t.Fatalf("between-tests miss must stream test-1 mock from disk (200): status=%d body=%q", st, b)
 				}
 			})
 

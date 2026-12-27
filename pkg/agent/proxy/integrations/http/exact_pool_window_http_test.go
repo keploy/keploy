@@ -821,9 +821,15 @@ func TestHTTP_DiskStoreChangingPathName_EmbeddedUUIDAndDate(t *testing.T) {
 			if errB36S != nil || !okB36S || gotB36S == nil || gotB36S.Name != "start-ms-base36" {
 				t.Errorf("startup PUT /bucket/<ms>-<base36>.jpg: want start-ms-base36, got ok=%v got=%v phase=%q err=%v", okB36S, gotB36S, phaseB36S, errB36S)
 			}
-			okRecS, gotRecS, phaseRecS, _, errRecS := httpparser.MatchForWindowTest(ctx, "PUT", "http://api.internal/order-receipts/receipts/zara_"+liveMs+"_q9zzz1/"+uMsLiv+".txt", putHdrs, []byte(`{"receipt":1}`), mm, mm, nil, true, true)
+			// Different prefix before epoch (amit_ vs zara_) must stay refused;
+			// identical prefix with epoch + random suffix matches start-s3-receipt.
+			okRecDiff, gotRecDiff, _, _, errRecDiff := httpparser.MatchForWindowTest(ctx, "PUT", "http://api.internal/order-receipts/receipts/zara_"+liveMs+"_q9zzz1/"+uMsLiv+".txt", putHdrs, []byte(`{"receipt":1}`), mm, mm, nil, true, true)
+			if errRecDiff != nil || okRecDiff || gotRecDiff != nil {
+				t.Errorf("startup PUT /order-receipts/receipts/zara_<ms>_<rand>/<uuid>.txt: want refuse (prefix amit_ != zara_), got ok=%v got=%v err=%v", okRecDiff, gotRecDiff, errRecDiff)
+			}
+			okRecS, gotRecS, phaseRecS, _, errRecS := httpparser.MatchForWindowTest(ctx, "PUT", "http://api.internal/order-receipts/receipts/amit_"+liveMs+"_q9zzz1/"+uMsLiv+".txt", putHdrs, []byte(`{"receipt":1}`), mm, mm, nil, true, true)
 			if errRecS != nil || !okRecS || gotRecS == nil || gotRecS.Name != "start-s3-receipt" {
-				t.Errorf("startup PUT /order-receipts/receipts/zara_<ms>_<rand>/<uuid>.txt: want start-s3-receipt, got ok=%v got=%v phase=%q err=%v", okRecS, gotRecS, phaseRecS, errRecS)
+				t.Errorf("startup PUT /order-receipts/receipts/amit_<ms>_<rand>/<uuid>.txt: want start-s3-receipt, got ok=%v got=%v phase=%q err=%v", okRecS, gotRecS, phaseRecS, errRecS)
 			}
 			// 5. Post-test gap PUTs with embedded UUID alone, UUID+epoch ms, and UUID+date on disk.
 			mm.ServeExactTest("tc-embedded-1", nil)
