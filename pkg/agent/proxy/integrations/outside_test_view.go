@@ -69,6 +69,26 @@ func OutsideUsedBetween(db MockMemDb, name string) bool {
 	return false
 }
 
+// PoolOwnedClaimedReader is an optional MockMemDb extension reporting whether
+// a pool recording name was already claimed by a test in the active pool
+// view's staging epoch, so cached outside-pool indexes order it last without
+// hiding it or altering OutsideUsedBetween semantics.
+type PoolOwnedClaimedReader interface {
+	PoolOwnedClaimed(name string) bool
+}
+
+// PoolOwnedClaimed reports whether db's active pool view marks name as claimed
+// by a test in the current staging epoch.
+func PoolOwnedClaimed(db MockMemDb, name string) bool {
+	if db == nil || name == "" {
+		return false
+	}
+	if r, ok := db.(PoolOwnedClaimedReader); ok {
+		return r.PoolOwnedClaimed(name)
+	}
+	return false
+}
+
 // OutsideTestPoolReader is implemented by MockMemDb stores that expose the
 // outside-of-test candidate pool separated from the next test's in-flight
 // ("ahead") recordings.

@@ -1805,11 +1805,31 @@ func (h *heldScope) OutsideUsedBetween(name string) bool {
 	return h.MockManager.OutsideUsedBetween(name)
 }
 
+// PoolOwnedClaimed implements integrations.PoolOwnedClaimedReader using the
+// held view captured at HoldToRound when present.
+func (h *heldScope) PoolOwnedClaimed(name string) bool {
+	if name == "" {
+		return false
+	}
+	if h.heldIn != nil {
+		if len(h.heldIn.poolOwnedClaimed) == 0 || h.heldIn.epoch == nil {
+			return false
+		}
+		if h.heldIn.installed.Epoch != h.heldIn.epoch.Load() {
+			return false
+		}
+		_, ok := h.heldIn.poolOwnedClaimed[name]
+		return ok
+	}
+	return h.MockManager.PoolOwnedClaimed(name)
+}
+
 var (
 	_ integrations.HeaderPreferencePairStore = (*heldScope)(nil)
 	_ integrations.TrackerAheadTeller        = (*heldScope)(nil)
 	_ integrations.OutsideTestViewer         = (*heldScope)(nil)
 	_ integrations.OutsideUsedBetweenReader  = (*heldScope)(nil)
+	_ integrations.PoolOwnedClaimedReader    = (*heldScope)(nil)
 	_ integrations.ExactMatchingReader       = (*heldScope)(nil)
 )
 
