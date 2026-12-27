@@ -1359,12 +1359,11 @@ func isStreamingAnswerMock(m *models.Mock) bool {
 }
 
 func isStreamingContentType(ct string) bool {
-	low := strings.ToLower(ct)
-	return strings.Contains(low, "text/event-stream") ||
-		strings.Contains(low, "application/x-ndjson") ||
-		strings.Contains(low, "application/ndjson") ||
-		strings.Contains(low, "application/stream+json") ||
-		strings.Contains(low, "application/grpc")
+	return containsFoldASCII(ct, "text/event-stream") ||
+		containsFoldASCII(ct, "application/x-ndjson") ||
+		containsFoldASCII(ct, "application/ndjson") ||
+		containsFoldASCII(ct, "application/stream+json") ||
+		containsFoldASCII(ct, "application/grpc")
 }
 
 // indexMockOriginSplit indexes a single mock's request and response fields
@@ -1479,12 +1478,38 @@ func indexMockOriginSplit(reqKS, respKS *dynamicval.KnownSet, m *models.Mock) (b
 	return bodySkipped
 }
 
-func isTimeResponseHeader(name string) bool {
-	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "date", "expires", "last-modified", "if-modified-since", "if-unmodified-since":
-		return true
+func asciiEqualFoldLower(s, lower string) bool {
+	if len(s) != len(lower) {
+		return false
 	}
-	return false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lower[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func isTimeResponseHeader(name string) bool {
+	s := strings.TrimSpace(name)
+	switch len(s) {
+	case 4:
+		return asciiEqualFoldLower(s, "date")
+	case 7:
+		return asciiEqualFoldLower(s, "expires")
+	case 13:
+		return asciiEqualFoldLower(s, "last-modified")
+	case 17:
+		return asciiEqualFoldLower(s, "if-modified-since")
+	case 19:
+		return asciiEqualFoldLower(s, "if-unmodified-since")
+	default:
+		return false
+	}
 }
 
 // indexHTTPRequest indexes req into ks and returns bodySkipped == true iff the
@@ -1494,17 +1519,14 @@ func isTimeResponseHeader(name string) bool {
 func indexHTTPRequest(ks *dynamicval.KnownSet, req *models.HTTPReq) (bodySkipped bool) {
 	ks.AddRequestTokensFromText(req.URL)
 	for _, v := range req.URLParams {
-		ks.AddRequestScalar(v)
-		ks.AddRequestTokensFromText(v)
+		ks.AddRequestScalarAndTokens(v)
 	}
 	for _, v := range req.Header {
-		ks.AddRequestScalar(v)
-		ks.AddRequestTokensFromText(v)
+		ks.AddRequestScalarAndTokens(v)
 	}
 	for _, f := range req.Form {
 		for _, v := range f.Values {
-			ks.AddRequestScalar(v)
-			ks.AddRequestTokensFromText(v)
+			ks.AddRequestScalarAndTokens(v)
 		}
 		for _, fc := range f.FileContents {
 			if len(fc) > 0 {
@@ -1647,8 +1669,7 @@ func indexHTTPResponse(ks *dynamicval.KnownSet, epKey string, resp *models.HTTPR
 	for _, chunk := range resp.StreamBody {
 		for _, field := range chunk.Data {
 			if field.Value != "" {
-				ks.AddAnswerScalar(field.Value)
-				ks.AddAnswerTokensFromText(field.Value)
+				ks.AddAnswerScalarAndTokens(field.Value)
 				indexTokenAnswerJSON(ks, epKey, field.Value)
 			}
 		}
@@ -2583,27 +2604,61 @@ func indexResponseHeaderToken(ks *dynamicval.KnownSet, epKey, headerName, value 
 	if epKey == "" || value == "" {
 		return
 	}
-	low := strings.ToLower(strings.TrimSpace(headerName))
-	switch low {
-	case "set-cookie":
-		// Extract cookie value before the first ';', then after '='.
-		part := value
-		if semi := strings.IndexByte(part, ';'); semi >= 0 {
-			part = part[:semi]
+	h := strings.TrimSpace(headerName)
+	switch len(h) {
+	case 10:
+		if asciiEqualFoldLower(h, "set-cookie") {
+			// Extract cookie value before the first ';', then after '='.
+			part := value
+			if semi := strings.IndexByte(part, ';'); semi >= 0 {
+				part = part[:semi]
+			}
+			if eq := strings.IndexByte(part, '='); eq >= 0 {
+				tok := strings.Trim(strings.TrimSpace(part[eq+1:]), `"`)
+				if len(tok) >= 6 {
+					ks.AddTokenAnswer(epKey, tok)
+				}
+			}
 		}
-		if eq := strings.IndexByte(part, '='); eq >= 0 {
-			tok := strings.Trim(strings.TrimSpace(part[eq+1:]), `"`)
+	case 12:
+		if asciiEqualFoldLower(h, "x-auth-token") {
+			tok := strings.TrimSpace(value)
+			if sp := strings.IndexByte(tok, ' '); sp > 0 {
+				tok = strings.TrimSpace(tok[sp+1:])
+			}
 			if len(tok) >= 6 {
 				ks.AddTokenAnswer(epKey, tok)
 			}
 		}
-	case "authorization", "x-auth-token", "x-session-token", "x-access-token":
-		tok := strings.TrimSpace(value)
-		if sp := strings.IndexByte(tok, ' '); sp > 0 {
-			tok = strings.TrimSpace(tok[sp+1:])
+	case 13:
+		if asciiEqualFoldLower(h, "authorization") {
+			tok := strings.TrimSpace(value)
+			if sp := strings.IndexByte(tok, ' '); sp > 0 {
+				tok = strings.TrimSpace(tok[sp+1:])
+			}
+			if len(tok) >= 6 {
+				ks.AddTokenAnswer(epKey, tok)
+			}
 		}
-		if len(tok) >= 6 {
-			ks.AddTokenAnswer(epKey, tok)
+	case 14:
+		if asciiEqualFoldLower(h, "x-access-token") {
+			tok := strings.TrimSpace(value)
+			if sp := strings.IndexByte(tok, ' '); sp > 0 {
+				tok = strings.TrimSpace(tok[sp+1:])
+			}
+			if len(tok) >= 6 {
+				ks.AddTokenAnswer(epKey, tok)
+			}
+		}
+	case 15:
+		if asciiEqualFoldLower(h, "x-session-token") {
+			tok := strings.TrimSpace(value)
+			if sp := strings.IndexByte(tok, ' '); sp > 0 {
+				tok = strings.TrimSpace(tok[sp+1:])
+			}
+			if len(tok) >= 6 {
+				ks.AddTokenAnswer(epKey, tok)
+			}
 		}
 	}
 }
