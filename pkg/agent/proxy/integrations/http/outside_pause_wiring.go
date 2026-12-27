@@ -211,6 +211,96 @@ func httpIsOutsideWriteMockUsed(
 	return false
 }
 
+// httpOutsideMockRepeatableInStore reports whether m can still be claimed again
+// from mockDb after all unused recordings in its eligible slice are spent.
+// Spend-once recordings (LifetimePerTest outside config/open-at-stop, message
+// deliveries, in-open-test worker writes, or mocks evicted from the live store
+// snapshot) are refused by the store on a second claim; returning them into a
+// retry-on-!claimed loop would spin forever.
+func httpOutsideMockRepeatableInStore(
+	mockDb integrations.MockMemDb,
+	input *req,
+	m *models.Mock,
+	liveSet map[*models.Mock]bool,
+	inOpenTest bool,
+) bool {
+	if m == nil || m.Name == "" {
+		return false
+	}
+	if models.IsMessageDelivery(m) {
+		return false
+	}
+	if inOpenTest && !isReadOnlyHTTPInput(input) && integrations.IsRecordingUsed(mockDb, m) {
+		return false
+	}
+	rawConfig := m.Spec.Metadata != nil && m.Spec.Metadata["type"] == "config"
+	if m.TestModeInfo.Lifetime == models.LifetimePerTest && !rawConfig && !isOpenAtStop(m) {
+		if integrations.IsRecordingUsed(mockDb, m) {
+			return false
+		}
+		if liveSet != nil && !liveSet[m] {
+			return false
+		}
+	}
+	if liveSet != nil && !liveSet[m] && integrations.IsRecordingUsed(mockDb, m) {
+		return false
+	}
+	return true
+}
+
+// pickHTTPOutsideRepeatOrUnspent finishes a repeat-last outside-pause step
+// without ever returning a recording the store has already spent and will
+// refuse to re-consume. When allowBroadUnspent is true (receipt-only shape
+// where every strong-owner survivor is store-spent), it falls through to the
+// earliest unused recording in broader up to curPause (matching v3.13.23) and
+// returns nil only when no unspent or repeatable recording exists.
+func pickHTTPOutsideRepeatOrUnspent(
+	mockDb integrations.MockMemDb,
+	input *req,
+	servedTracker *servedInReplayTracker,
+	oneLoginTr *oneLoginCITracker,
+	claims *httpOutsidePauseClaims,
+	eligible []*models.Mock,
+	broader []*models.Mock,
+	liveSet map[*models.Mock]bool,
+	inOpenTest bool,
+	allowBroadUnspent bool,
+) *models.Mock {
+	for i := len(eligible) - 1; i >= 0; i-- {
+		if httpOutsideMockRepeatableInStore(mockDb, input, eligible[i], liveSet, inOpenTest) {
+			return eligible[i]
+		}
+	}
+	if allowBroadUnspent && len(broader) > 0 {
+		curPause, sched, hasSched := integrations.CurrentPauseIndex(mockDb)
+		var broadUpToCur []*models.Mock
+		for _, m := range broader {
+			if hasSched {
+				if recPause, placed := integrations.RecordingPauseIndex(sched, m); placed && recPause > curPause {
+					continue
+				}
+			}
+			broadUpToCur = append(broadUpToCur, m)
+		}
+		if u := pickHTTPEarliestUnusedInPresentPause(mockDb, servedTracker, oneLoginTr, claims, broadUpToCur); u != nil {
+			return u
+		}
+		for _, m := range broadUpToCur {
+			if !httpIsOutsideWriteMockUsed(mockDb, servedTracker, oneLoginTr, claims, m) {
+				if claims == nil || claims.tryReserve(m.Name) {
+					return m
+				}
+			}
+		}
+		for i := len(broadUpToCur) - 1; i >= 0; i-- {
+			if httpOutsideMockRepeatableInStore(mockDb, input, broadUpToCur[i], liveSet, inOpenTest) {
+				return broadUpToCur[i]
+			}
+		}
+	}
+	return nil
+}
+
 // isOutsideLoginTokenRouteOrBody reports whether input + candidates represent
 // an auth/login/token exchange (e.g. /token, /oauth/token, client_assertion,
 // client_secret, refresh_token, Vault/STS login) which must NEVER go through
@@ -386,6 +476,7 @@ func (h *HTTP) httpOutsideWriteDiffsForMock(
 	now time.Time,
 	fullOpts *dynamicval.Options,
 	fullOptsReady *bool,
+	readMemo *outsideReadPoolMemo,
 ) (diffs []integrations.OutsideWriteDiff, diffCount int, eligible bool) {
 	if input == nil || m == nil || m.Spec.HTTPReq == nil {
 		return nil, 0, false
@@ -407,7 +498,7 @@ func (h *HTTP) httpOutsideWriteDiffsForMock(
 		return nil, 0, true
 	}
 	if allDiffsAreNonEntityEphemeral(maskedDiffs) {
-		if !integrations.OutsideTestView(mockDb) && !isTrackerAheadStore(mockDb) && hasOpenExactTest(mockDb) && integrations.InBackground(mockDb, m.Name) {
+		if !integrations.OutsideTestView(mockDb) && !isTrackerAheadStore(mockDb) && hasOpenExactTest(mockDb) && integrations.InBackground(mockDb, m.Name) && !isHTTPDataFreeResp(m) {
 			return nil, 0, false
 		}
 		return nil, 0, true
@@ -491,7 +582,7 @@ func (h *HTTP) httpOutsideWriteDiffsForMock(
 			}
 			return []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictUnclear}}, len(maskedDiffs), true
 		}
-		if isReadOnlyHTTPInput(input) && h.outsideDiffsAllowedForReadInGap(ctx, mockDb, input, live, m, n, cands) {
+		if isReadOnlyHTTPInput(input) && h.outsideDiffsAllowedForReadInGapWithMemo(ctx, mockDb, input, live, m, n, cands, readMemo) {
 			return []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictUnclear}}, len(maskedDiffs), true
 		}
 		return nil, 0, false
@@ -507,7 +598,7 @@ func (h *HTTP) httpOutsideWriteDiffsForMock(
 	}
 	cand, ok := evalCandidateDynamicDiffs(ctx, input, livePath, liveRawQuery, liveQuery, m, n, maskedDiffs, evalOpts, dynamicBindingSnapshot{})
 	if !ok || cand.hasClockMismatch {
-		if !cand.hasClockMismatch && isReadOnlyHTTPInput(input) && h.outsideDiffsAllowedForReadInGap(ctx, mockDb, input, live, m, n, cands) {
+		if !cand.hasClockMismatch && isReadOnlyHTTPInput(input) && h.outsideDiffsAllowedForReadInGapWithMemo(ctx, mockDb, input, live, m, n, cands, readMemo) {
 			return []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictUnclear}}, len(maskedDiffs), true
 		}
 		return nil, 0, false
@@ -524,7 +615,7 @@ func (h *HTTP) httpOutsideWriteDiffsForMock(
 			return []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictUnclear}}, len(maskedDiffs), true
 		}
 		if isReadOnlyHTTPInput(input) {
-			if h.outsideDiffsAllowedForReadInGap(ctx, mockDb, input, live, m, n, cands) {
+			if h.outsideDiffsAllowedForReadInGapWithMemo(ctx, mockDb, input, live, m, n, cands, readMemo) {
 				return []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictUnclear}}, len(maskedDiffs), true
 			}
 			return nil, 0, false
@@ -549,12 +640,12 @@ func (h *HTTP) httpOutsideWriteDiffsForMock(
 	if isReadOnlyHTTPInput(input) {
 		for _, d := range maskedDiffs {
 			if strings.HasPrefix(d.diff.Path, "body.") && isOutsideWriteProtectedBodyKey(d.diff.Path) {
-				if !outsideReadAppMintedEntityIDAllowed(ctx, mockDb, cands, input, m, d, nil) {
+				if !outsideReadAppMintedEntityIDAllowed(ctx, mockDb, cands, input, m, d, readMemo) {
 					return nil, 0, false
 				}
 			}
 			if strings.HasPrefix(d.diff.Path, "query.") && isOutsideWriteEntityQueryKey(d.diff.Path) {
-				if !outsideReadAppMintedEntityIDAllowed(ctx, mockDb, cands, input, m, d, nil) {
+				if !outsideReadAppMintedEntityIDAllowed(ctx, mockDb, cands, input, m, d, readMemo) {
 					return nil, 0, false
 				}
 			}
@@ -851,6 +942,12 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 	// Gather full outside-every-test cohort (including used mocks still held in
 	// outsidePool's immutable bucket so AnswersHasData sees every recorded answer
 	// of the shape).
+	liveShortSet := make(map[*models.Mock]bool, len(shortListed))
+	for _, m := range shortListed {
+		if m != nil {
+			liveShortSet[m] = true
+		}
+	}
 	allCands := shortListed
 	if outsidePool != nil && input.url != nil {
 		var rawBucket []*models.Mock
@@ -919,7 +1016,11 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 				}
 			}
 		}
-		return exactAll[len(exactAll)-1], false, true
+		inOpenExact := !integrations.OutsideTestView(mockDb) && !isTrackerAheadStore(mockDb) && hasOpenExactTest(mockDb)
+		if rep := pickHTTPOutsideRepeatOrUnspent(mockDb, input, servedTracker, oneLoginTr, claims, exactAll, nil, liveShortSet, inOpenExact, false); rep != nil {
+			return rep, false, true
+		}
+		return nil, true, true
 	}
 
 	// Step 2: Login / token routes NEVER go through DecideOutsideChangedCall.
@@ -957,8 +1058,9 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 	curPause, sched, hasSched := integrations.CurrentPauseIndex(mockDb)
 	minDiffCount := -1
 	curPauseMinDiff := -1
+	readMemo := &outsideReadPoolMemo{}
 	for _, m := range ordered {
-		wDiffs, dCount, ok := h.httpOutsideWriteDiffsForMock(ctx, mockDb, input, live, m, n, ordered, inGap, shapeDataFree, now, &fullOpts, &fullOptsReady)
+		wDiffs, dCount, ok := h.httpOutsideWriteDiffsForMock(ctx, mockDb, input, live, m, n, ordered, inGap, shapeDataFree, now, &fullOpts, &fullOptsReady, readMemo)
 		if !ok {
 			continue
 		}
@@ -1124,7 +1226,10 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 					}
 				}
 			}
-			return eligible[len(eligible)-1], false, true
+			if rep := pickHTTPOutsideRepeatOrUnspent(mockDb, input, servedTracker, oneLoginTr, claims, eligible, ordered, liveShortSet, inOpenTest, true); rep != nil {
+				return rep, false, true
+			}
+			return nil, true, true
 		case integrations.OutsidePauseFallbackReleased:
 			if len(ordered) == 1 {
 				m := ordered[0]
@@ -1154,6 +1259,9 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 				if dryCheck {
 					return nil, false, false
 				}
+				if !httpOutsideMockRepeatableInStore(mockDb, input, m, liveShortSet, inOpenTest) {
+					return nil, true, true
+				}
 				return m, false, true
 			}
 			if dryCheck {
@@ -1178,7 +1286,10 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 			if u := pickHTTPEarliestUnusedInPresentPause(mockDb, servedTracker, oneLoginTr, claims, fallbackCands); u != nil {
 				return u, false, true
 			}
-			return fallbackCands[len(fallbackCands)-1], false, true
+			if rep := pickHTTPOutsideRepeatOrUnspent(mockDb, input, servedTracker, oneLoginTr, claims, fallbackCands, ordered, liveShortSet, inOpenTest, shapeDataFree); rep != nil {
+				return rep, false, true
+			}
+			return nil, true, true
 		}
 	}
 	return nil, true, true
@@ -1333,6 +1444,7 @@ func (h *HTTP) filterOutsideChangedWriteCandidatesWithPause(
 	}
 	shapeDataFree := isHTTPShapeDataFreeFromAnswers(input, allCands)
 	ranked := make([]rankedOutsideCand, 0, len(structEligible))
+	readMemo := &outsideReadPoolMemo{}
 	for _, m := range structEligible {
 		ht := outsideWriteHostTier(live, m, liveHostKnown)
 		lr, changedLogins := outsideWriteLoginRank(input, m, n)
@@ -1359,7 +1471,7 @@ func (h *HTTP) filterOutsideChangedWriteCandidatesWithPause(
 				continue
 			}
 		}
-		wDiffs, dCount, ok := h.httpOutsideWriteDiffsForMock(ctx, mockDb, input, live, m, n, allCands, inGap, shapeDataFree, now, &fullOpts, &fullOptsReady)
+		wDiffs, dCount, ok := h.httpOutsideWriteDiffsForMock(ctx, mockDb, input, live, m, n, allCands, inGap, shapeDataFree, now, &fullOpts, &fullOptsReady, readMemo)
 		if !ok {
 			continue
 		}
@@ -1609,7 +1721,16 @@ func (h *HTTP) filterOutsideChangedWriteCandidatesWithPause(
 			if unused := h.filterOutsideChangedWriteCandidates(ctx, input, live, mockDb, n, fittingOrdered); len(unused) > 0 {
 				return unused, false
 			}
-			return []*models.Mock{fittingOrdered[len(fittingOrdered)-1]}, false
+			liveCandsSet := make(map[*models.Mock]bool, len(cands))
+			for _, m := range cands {
+				if m != nil {
+					liveCandsSet[m] = true
+				}
+			}
+			if rep := pickHTTPOutsideRepeatOrUnspent(mockDb, input, servedTracker, oneLoginTr, claims, fittingOrdered, wholeShape, liveCandsSet, inOpenTest, true); rep != nil {
+				return []*models.Mock{rep}, false
+			}
+			return nil, true
 		}
 	}
 	return nil, true
@@ -1852,6 +1973,7 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 	curPause, sched, hasSched := integrations.CurrentPauseIndex(mockDb)
 	minDiffCount := -1
 	curPauseMinDiff := -1
+	readMemo := &outsideReadPoolMemo{}
 	for _, m := range routeCands {
 		if outsideWriteHostTier(live, m, liveHostKnown) < 0 {
 			continue
@@ -1861,7 +1983,7 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 				continue
 			}
 		}
-		wDiffs, dCount, ok := h.httpOutsideWriteDiffsForMock(ctx, mockDb, input, live, m, n, routeCands, inGap, shapeDataFree, now, &fullOpts, &fullOptsReady)
+		wDiffs, dCount, ok := h.httpOutsideWriteDiffsForMock(ctx, mockDb, input, live, m, n, routeCands, inGap, shapeDataFree, now, &fullOpts, &fullOptsReady, readMemo)
 		if !ok {
 			continue
 		}
@@ -2043,7 +2165,10 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 			if len(eligible) == 0 {
 				return integrations.OutsidePauseRefuse, nil, true
 			}
-			return integrations.OutsidePauseServe, eligible[len(eligible)-1], true
+			if rep := pickHTTPOutsideRepeatOrUnspent(mockDb, input, servedTracker, oneLoginTr, claims, eligible, wholeShape, nil, inOpenTest, true); rep != nil {
+				return integrations.OutsidePauseServe, rep, true
+			}
+			return integrations.OutsidePauseRefuse, nil, true
 		}
 	}
 	return integrations.OutsidePauseRefuse, nil, true
@@ -2133,7 +2258,7 @@ func (h *HTTP) matchGiantOutsidePause(
 						continue
 					}
 				}
-				wDiffs, _, ok := h.httpOutsideWriteDiffsForMock(ctx, mockDb, input, live, m, n, sm, inGap, chunkDataFree, now, &fullOpts, &fullOptsReady)
+				wDiffs, _, ok := h.httpOutsideWriteDiffsForMock(ctx, mockDb, input, live, m, n, sm, inGap, chunkDataFree, now, &fullOpts, &fullOptsReady, nil)
 				fits := ok
 				if fits && len(wDiffs) == 0 {
 					// If unmasked diffs exist (e.g. ephemeral headers like
@@ -2209,10 +2334,31 @@ func (h *HTTP) matchGiantOutsidePause(
 // and known entity-ID values per field) so evaluating outside reads across a
 // large cohort stays O(N) instead of O(N^2).
 type outsideReadPoolMemo struct {
-	soleAPIKeyDone bool
-	soleAPIKeyOK   bool
-	queryValOwners map[string]map[string]*models.Mock
-	bodyValOwners  map[string]map[string]*models.Mock
+	soleAPIKeyDone     bool
+	soleAPIKeyOK       bool
+	queryValOwners     map[string]map[string]*models.Mock
+	bodyValOwners      map[string]map[string]*models.Mock
+	queryInRecordedSet map[string]bool
+}
+
+func (memo *outsideReadPoolMemo) queryValInRecordedSet(ctx context.Context, mockDb integrations.MockMemDb, pool []*models.Mock, method, livePath, key, liveVal string) bool {
+	if mockDb == nil || key == "" || liveVal == "" {
+		return false
+	}
+	cacheKey := method + "\x00" + livePath + "\x00" + key + "\x00" + liveVal
+	if memo != nil && memo.queryInRecordedSet != nil {
+		if found, ok := memo.queryInRecordedSet[cacheKey]; ok {
+			return found
+		}
+	}
+	found := hasQueryParamValueInRecordedSetForOutsideRead(ctx, mockDb, pool, method, livePath, key, liveVal)
+	if memo != nil {
+		if memo.queryInRecordedSet == nil {
+			memo.queryInRecordedSet = make(map[string]bool, 2)
+		}
+		memo.queryInRecordedSet[cacheKey] = found
+	}
+	return found
 }
 
 func (memo *outsideReadPoolMemo) soleAPIKey(mockDb integrations.MockMemDb, pool []*models.Mock, input *req) bool {
@@ -2382,7 +2528,7 @@ func (h *HTTP) outsideDiffsAllowedForReadInGapWithMemo(
 	}
 	if !ok || (!cand.allTimeDiffs && !cand.exactTZTimeDiffs) {
 		for _, d := range diffs {
-			if !outsideReadDiffValueAllowed(mockDb, pool, input, m, d, ok && !cand.anyUnclear, memo) {
+			if !outsideReadDiffValueAllowed(ctx, mockDb, pool, input, m, d, ok && !cand.anyUnclear, memo) {
 				return false
 			}
 		}
@@ -2450,8 +2596,7 @@ func outsideReadAppMintedEntityIDAllowed(ctx context.Context, mockDb integration
 	}
 	rc := queryValueTypeClass(recVal)
 	lc := queryValueTypeClass(liveVal)
-	plainDigits := len(recVal) > 0 && len(liveVal) > 0 && isAllASCIIDigits(recVal) && isAllASCIIDigits(liveVal)
-	if !plainDigits && (rc == "" || rc != lc || (rc != "uuid" && rc != "hex" && rc != "token" && rc != "digits")) {
+	if rc == "" || rc != lc || (rc != "uuid" && rc != "hex" && rc != "token" && rc != "digits") {
 		return false
 	}
 	// (b) Refuse when the recording's own ID was itself asked live in this replay.
@@ -2465,7 +2610,7 @@ func outsideReadAppMintedEntityIDAllowed(ctx context.Context, mockDb integration
 			return false
 		}
 		if mockDb != nil && input != nil && input.url != nil &&
-			hasQueryParamValueInRecordedSet(ctx, mockDb, pool, input.method, input.url.Path, key, liveVal) {
+			memo.queryValInRecordedSet(ctx, mockDb, pool, input.method, input.url.Path, key, liveVal) {
 			return false
 		}
 	} else if isBody {
@@ -2476,7 +2621,7 @@ func outsideReadAppMintedEntityIDAllowed(ctx context.Context, mockDb integration
 	return true
 }
 
-func outsideReadDiffValueAllowed(mockDb integrations.MockMemDb, pool []*models.Mock, input *req, m *models.Mock, d strictField, allAppMinted bool, memo *outsideReadPoolMemo) bool {
+func outsideReadDiffValueAllowed(ctx context.Context, mockDb integrations.MockMemDb, pool []*models.Mock, input *req, m *models.Mock, d strictField, allAppMinted bool, memo *outsideReadPoolMemo) bool {
 	p := strings.ToLower(strings.TrimSpace(d.diff.Path))
 	if strings.HasPrefix(p, "header.") {
 		return true
@@ -2496,11 +2641,8 @@ func outsideReadDiffValueAllowed(mockDb integrations.MockMemDb, pool []*models.M
 				return false
 			}
 			if mockDb != nil && input != nil && input.url != nil &&
-				hasQueryParamValueInRecordedSet(context.Background(), mockDb, pool, input.method, input.url.Path, key, liveVal) {
+				memo.queryValInRecordedSet(ctx, mockDb, pool, input.method, input.url.Path, key, liveVal) {
 				return false
-			}
-			if len(recVal) > 0 && len(liveVal) > 0 && isAllASCIIDigits(recVal) && isAllASCIIDigits(liveVal) {
-				return true
 			}
 		}
 		if c := queryValueTypeClass(recVal); c != "" && c == queryValueTypeClass(liveVal) {

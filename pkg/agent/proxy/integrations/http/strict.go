@@ -294,6 +294,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 						return nil, &matchDiag{phase: models.MatchPhaseStrict, candidates: len(comparedPool), pool: comparedPool, live: &live, outsidePauseRefused: true}, false, nil
 					}
 					if pAct == integrations.OutsidePauseServe && pPicked != nil {
+						wasUsedBeforeClaim := integrations.IsRecordingUsed(mockDb, pPicked)
 						sv, claimed, cErr := h.claim(ctx, pPicked, mockDb, nil, nil)
 						if cErr != nil {
 							outsidePauseClaimsFor(mockDb).unreserve(pPicked.Name)
@@ -301,6 +302,9 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 						}
 						if !claimed {
 							outsidePauseClaimsFor(mockDb).unreserve(pPicked.Name)
+							if wasUsedBeforeClaim {
+								return nil, &matchDiag{phase: models.MatchPhaseStrict, candidates: len(comparedPool), pool: comparedPool, live: &live, outsidePauseRefused: true}, false, nil
+							}
 							return nil, nil, true, nil
 						}
 						if st := servedInReplayFor(mockDb); st != nil {
@@ -558,6 +562,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 						return nil, &matchDiag{phase: models.MatchPhaseStrict, candidates: len(comparedPool), pool: comparedPool, live: &live, outsidePauseRefused: true}, false, nil
 					}
 					if pAct == integrations.OutsidePauseServe && pPicked != nil {
+						wasUsedBeforeClaim := integrations.IsRecordingUsed(mockDb, pPicked)
 						sv, claimed, cErr := h.claim(ctx, pPicked, mockDb, nil, nil)
 						if cErr != nil {
 							outsidePauseClaimsFor(mockDb).unreserve(pPicked.Name)
@@ -565,6 +570,9 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 						}
 						if !claimed {
 							outsidePauseClaimsFor(mockDb).unreserve(pPicked.Name)
+							if wasUsedBeforeClaim {
+								return nil, &matchDiag{phase: models.MatchPhaseStrict, candidates: len(comparedPool), pool: comparedPool, live: &live, outsidePauseRefused: true}, false, nil
+							}
 							return nil, nil, true, nil
 						}
 						if st := servedInReplayFor(mockDb); st != nil {
@@ -620,6 +628,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 							return nil, &matchDiag{phase: models.MatchPhaseStrict, candidates: len(comparedPool), pool: comparedPool, live: &live, outsidePauseRefused: true}, false, nil
 						}
 						if pAct == integrations.OutsidePauseServe && pPicked != nil {
+							wasUsedBeforeClaim := integrations.IsRecordingUsed(mockDb, pPicked)
 							sv, claimed, cErr := h.claim(ctx, pPicked, mockDb, nil, nil)
 							if cErr != nil {
 								outsidePauseClaimsFor(mockDb).unreserve(pPicked.Name)
@@ -627,6 +636,9 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 							}
 							if !claimed {
 								outsidePauseClaimsFor(mockDb).unreserve(pPicked.Name)
+								if wasUsedBeforeClaim {
+									return nil, &matchDiag{phase: models.MatchPhaseStrict, candidates: len(comparedPool), pool: comparedPool, live: &live, outsidePauseRefused: true}, false, nil
+								}
 								return nil, nil, true, nil
 							}
 							if st := servedInReplayFor(mockDb); st != nil {

@@ -142,6 +142,7 @@ func hasOutsideGuardPhaseInfo(mockDb integrations.MockMemDb) bool {
 //     outsideReadDiffValueAllowed while data-bearing writes defer to
 //     DecideOutsideChangedCall.
 func allowHTTPChangedDiffInPhase(
+	ctx context.Context,
 	mockDb integrations.MockMemDb,
 	input *req,
 	m *models.Mock,
@@ -151,6 +152,7 @@ func allowHTTPChangedDiffInPhase(
 	candMarks markedFieldChecker,
 	wordTemplateOK bool,
 	multiExactURLWrite bool,
+	readMemo *outsideReadPoolMemo,
 ) bool {
 	if mockDb == nil || input == nil || m == nil || !hasOutsideGuardPhaseInfo(mockDb) {
 		return true
@@ -226,7 +228,7 @@ func allowHTTPChangedDiffInPhase(
 	if isReadOnlyHTTPInput(input) && (integrations.OutsideTestView(mockDb) || isTrackerAheadStore(mockDb)) {
 		allReadOK := len(diffs) > 0
 		for _, d := range diffs {
-			if !outsideReadDiffValueAllowed(mockDb, nil, input, m, d, !cand.anyUnclear, nil) {
+			if !outsideReadDiffValueAllowed(ctx, mockDb, nil, input, m, d, !cand.anyUnclear, readMemo) {
 				allReadOK = false
 				break
 			}
@@ -1432,7 +1434,7 @@ func (h *HTTP) allowOutsideChangedValueForMockWithPoolAndDataFree(
 	}
 	return h.allowOutsideChangedValueForMockPrechecked(
 		ctx, mockDb, input, live, m, n, servedTracker, h.oneLoginCITrackerFor(mockDb),
-		inGap, enforceSingleValueRule, false, false,
+		inGap, enforceSingleValueRule, false, false, readMemo,
 	)
 }
 
@@ -1448,7 +1450,7 @@ func (h *HTTP) allowOutsideChangedValueForMock(
 ) bool {
 	return h.allowOutsideChangedValueForMockPrechecked(
 		ctx, mockDb, input, live, m, n, servedTracker, h.oneLoginCITrackerFor(mockDb),
-		isOutsideCallInGap(mockDb), enforceSingleValueRule, false, false,
+		isOutsideCallInGap(mockDb), enforceSingleValueRule, false, false, nil,
 	)
 }
 
@@ -1465,13 +1467,14 @@ func (h *HTTP) allowOutsideChangedValueForMockPrechecked(
 	enforceSingleValueRule bool,
 	precheckedAllow bool,
 	hasPrechecked bool,
+	readMemo *outsideReadPoolMemo,
 ) bool {
 	if !hasOutsideGuardPhaseInfo(mockDb) {
 		return true
 	}
 	dataFree := isHTTPDataFreeWrite(input, m)
 	if isReadOnlyHTTPInput(input) || isReadOnlyHTTPMock(m) {
-		if h.outsideDiffsAllowedForReadInGap(ctx, mockDb, input, live, m, n, nil) {
+		if h.outsideDiffsAllowedForReadInGapWithMemo(ctx, mockDb, input, live, m, n, nil, readMemo) {
 			return true
 		}
 	}
