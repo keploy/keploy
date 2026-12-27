@@ -1156,9 +1156,14 @@ type OutsideReleasedFallback[T any] struct {
 	// nil, no released fallback pick is populated on AsToday/FallbackReleased.
 	Better func(cand, best T) bool
 	// AdmitAndMark (optional) atomically claims and marks dec.Mock as used
-	// using the exact same mark rule as the parser's memory path. Returning
-	// false indicates a concurrent caller won that recording first and triggers
-	// a bounded re-stream retry.
+	// using the exact same mark rule as the parser's memory path. On
+	// OutsidePauseAsToday and OutsidePauseFallbackReleased, the helper skips
+	// AdmitAndMark whenever req.IsUsed(dec.Candidate) is already true; parsers
+	// should still return true if AdmitAndMark is called on an already-used
+	// recording. Returning false on an unused recording that became used
+	// indicates a concurrent caller won that recording first and triggers a
+	// bounded re-stream retry; returning false while the recording remains
+	// unused (store refusal) stops without repeating the walk.
 	AdmitAndMark func(dec OutsidePauseDecision[T]) bool
 }
 
@@ -2122,13 +2127,23 @@ func DecideInOpenTestOutsideChangedCallStream[T any](
 // DecideOutsideChangedCallStreamWithFallback evaluates a changed outside write
 // in a single O(1)-memory streaming pass over the whole cohort (gap or open
 // test), applying the unified pause rules for data-carrying answers AND
-// tracking the parser's own released v3.13.23 winner (at most one candidate in
-// memory) for OutsidePauseAsToday and OutsidePauseFallbackReleased.
+// tracking the parser's own released v3.13.23 winner (at most three O(1)
+// candidate slots in memory) for OutsidePauseAsToday and
+// OutsidePauseFallbackReleased. Intended for changed writes only; never use
+// for polls (nothing here waits).
+//
+// On OutsidePauseFallbackReleased, whenever any recording in the shape fits
+// (req.Fits), only fitting recordings may be chosen (preferring the present
+// pause first) so a non-fitting sibling recording (e.g. worker B during A, A, B)
+// is never claimed or marked. Recordings refused by the call's store
+// (RefusesAnswer, e.g. hidden background via HideBackgroundWhen or another
+// test's own recordings after a mid-call test open) are never offered.
 //
 // When a candidate is chosen (Serve, AsToday, or FallbackReleased) and
 // dec.Mock != nil, admits dec.Mock into the resident window via AdmitWindowMock
-// and, if fb.AdmitAndMark is provided, claims/marks it atomically (retrying on
-// a lost claim so concurrent callers never double-mark the same recording).
+// and, when unclaimed, marks it via fb.AdmitAndMark (retrying only on a lost
+// race where another caller claimed it; never fabricating
+// OutsidePauseRefuseAllUsed on retry exhaustion or looping on a store refusal).
 func DecideOutsideChangedCallStreamWithFallback[T any](
 	db MockMemDb,
 	inOpenTest bool,
@@ -2155,10 +2170,25 @@ func DecideOutsideChangedCallStreamWithFallback[T any](
 			}
 		}
 		var (
-			bestReleased    T
-			hasBestReleased bool
+			bestReleased               T
+			hasBestReleased            bool
+			bestLostUsedReleased       T
+			hasBestLostUsedReleased    bool
+			bestFittingReleased        T
+			hasBestFittingReleased     bool
+			bestPresentFittingReleased T
+			hasBestPresentFitting      bool
+			anyFittingSeen             bool
 		)
 		trackReleased := fb.Better != nil
+		curPause := -1
+		var sched *models.WindowSchedule
+		hasSchedule := false
+		if col != nil && col.hasSchedule {
+			curPause = col.curPause
+			sched = col.sched
+			hasSchedule = true
+		}
 		var sawLost map[string]struct{}
 		if len(lostByName) > 0 {
 			sawLost = make(map[string]struct{}, len(lostByName))
@@ -2166,6 +2196,12 @@ func DecideOutsideChangedCallStreamWithFallback[T any](
 		feedCand := func(cand T) {
 			mk := req.MockOf(cand)
 			if mk == nil {
+				return
+			}
+			// Never feed or select recordings refused by the call's store
+			// (e.g. hidden background via HideBackgroundWhen / HideBackgroundForCall
+			// or another test's own recordings after a mid-call test open).
+			if RefusesAnswer(db, mk) {
 				return
 			}
 			isLost := false
@@ -2183,10 +2219,42 @@ func DecideOutsideChangedCallStreamWithFallback[T any](
 			// Never re-select a candidate that already lost an atomic claim on
 			// an earlier attempt for bestReleased (even if fb.Better does not
 			// filter IsUsed), while keeping it in col.Add for shape classification.
-			if !isLost && trackReleased && (fb.Eligible == nil || fb.Eligible(cand)) {
-				if !hasBestReleased || fb.Better(cand, bestReleased) {
-					bestReleased = cand
-					hasBestReleased = true
+			// For fitting fallback slots, allow an already-used lost candidate so
+			// two concurrent callers racing on a worker's sole fitting recording
+			// still let the second caller repeat it via skipMark without claiming
+			// another worker's recording.
+			if trackReleased && (fb.Eligible == nil || fb.Eligible(cand)) {
+				if !isLost {
+					if !hasBestReleased || fb.Better(cand, bestReleased) {
+						bestReleased = cand
+						hasBestReleased = true
+					}
+				} else if req.IsUsed != nil && req.IsUsed(cand) {
+					// Fallback ONLY when no non-lost candidate exists (e.g. two
+					// callers racing on a sole recording of an AsToday or
+					// Fits=false FallbackReleased shape): lets the loser repeat
+					// the now-used sole recording via skipMark instead of nil.
+					if !hasBestLostUsedReleased || fb.Better(cand, bestLostUsedReleased) {
+						bestLostUsedReleased = cand
+						hasBestLostUsedReleased = true
+					}
+				}
+				if req.Fits != nil && req.Fits(cand) {
+					anyFittingSeen = true
+					if !isLost || (req.IsUsed != nil && req.IsUsed(cand)) {
+						if !hasBestFittingReleased || fb.Better(cand, bestFittingReleased) {
+							bestFittingReleased = cand
+							hasBestFittingReleased = true
+						}
+						if hasSchedule && sched != nil && curPause >= 0 {
+							if recPause, placed := RecordingPauseIndex(sched, mk); placed && recPause == curPause {
+								if !hasBestPresentFitting || fb.Better(cand, bestPresentFittingReleased) {
+									bestPresentFittingReleased = cand
+									hasBestPresentFitting = true
+								}
+							}
+						}
+					}
 				}
 			}
 		}
@@ -2212,20 +2280,66 @@ func DecideOutsideChangedCallStreamWithFallback[T any](
 		if racedTick && attempt < maxStreamRacedTickRetries {
 			continue
 		}
+		hasAnyFit := anyFittingSeen || (col != nil && col.hasAnyFitInShape)
+		pickedOtherPauseFit := false
 		switch dec.Action {
 		case OutsidePauseRefuse:
 			return dec, nil
-		case OutsidePauseAsToday, OutsidePauseFallbackReleased:
+		case OutsidePauseAsToday:
 			if hasBestReleased {
 				dec.Candidate = bestReleased
 				dec.Mock = req.MockOf(bestReleased)
+			} else if hasBestLostUsedReleased {
+				dec.Candidate = bestLostUsedReleased
+				dec.Mock = req.MockOf(bestLostUsedReleased)
+			}
+		case OutsidePauseFallbackReleased:
+			if hasAnyFit {
+				// Fits-only choice: when any recording in the shape fits, never
+				// fall back to a non-fitting sibling (e.g. worker B during A, A, B).
+				// Prefer a fitting recording from the present pause first so later
+				// pauses retain their own unused recordings.
+				if hasBestPresentFitting {
+					dec.Candidate = bestPresentFittingReleased
+					dec.Mock = req.MockOf(bestPresentFittingReleased)
+				} else if hasBestFittingReleased {
+					dec.Candidate = bestFittingReleased
+					dec.Mock = req.MockOf(bestFittingReleased)
+					if col != nil && col.totalCount >= 2 && hasSchedule {
+						pickedOtherPauseFit = true
+					}
+				}
+			} else if hasBestReleased {
+				dec.Candidate = bestReleased
+				dec.Mock = req.MockOf(bestReleased)
+			} else if hasBestLostUsedReleased {
+				dec.Candidate = bestLostUsedReleased
+				dec.Mock = req.MockOf(bestLostUsedReleased)
 			}
 		}
 		if dec.Mock != nil {
 			if admErr := AdmitWindowMock(db, dec.Mock); admErr != nil {
 				return OutsidePauseDecision[T]{}, admErr
 			}
-			if fb.AdmitAndMark != nil && !fb.AdmitAndMark(dec) {
+			// On AsToday and FallbackReleased, an already-used repeat (or a
+			// cross-pause fitting repeat on a scheduled multi-recording shape)
+			// answers directly without calling AdmitAndMark so nothing is
+			// claimed or double-retried.
+			alreadyUsed := req.IsUsed != nil && req.IsUsed(dec.Candidate)
+			skipMark := (dec.Action == OutsidePauseAsToday || dec.Action == OutsidePauseFallbackReleased) &&
+				(alreadyUsed || pickedOtherPauseFit)
+			if !skipMark && fb.AdmitAndMark != nil && !fb.AdmitAndMark(dec) {
+				// Distinguish a genuine lost race (another caller claimed/used
+				// dec.Candidate, or req.IsUsed is nil) from a store refusal of an
+				// unused recording (e.g. hidden background or settled mid-call
+				// test open). Never loop 65 full walks on a refused unused mock.
+				if req.IsUsed != nil && !req.IsUsed(dec.Candidate) {
+					return OutsidePauseDecision[T]{
+						Action:         OutsidePauseAsToday,
+						AnswersHasData: dec.AnswersHasData,
+						CurrentPause:   dec.CurrentPause,
+					}, nil
+				}
 				if attempt < maxStreamRacedTickRetries {
 					if dec.Mock.Name != "" {
 						if lostByName == nil {
@@ -2235,9 +2349,14 @@ func DecideOutsideChangedCallStreamWithFallback[T any](
 					}
 					continue
 				}
+				// Retry limit exhausted: never fabricate OutsidePauseRefuseAllUsed
+				// (not on the closed refusal list). Answer AsToday/FallbackReleased
+				// without marking; fall back to empty AsToday on Serve.
+				if dec.Action == OutsidePauseAsToday || dec.Action == OutsidePauseFallbackReleased {
+					return dec, nil
+				}
 				return OutsidePauseDecision[T]{
-					Action:         OutsidePauseRefuse,
-					Reason:         OutsidePauseRefuseAllUsed,
+					Action:         OutsidePauseAsToday,
 					AnswersHasData: dec.AnswersHasData,
 					CurrentPause:   dec.CurrentPause,
 				}, nil
@@ -2246,8 +2365,7 @@ func DecideOutsideChangedCallStreamWithFallback[T any](
 		return dec, nil
 	}
 	return OutsidePauseDecision[T]{
-		Action:       OutsidePauseRefuse,
-		Reason:       OutsidePauseRefuseAllUsed,
+		Action:       OutsidePauseAsToday,
 		CurrentPause: -1,
 	}, nil
 }
@@ -2301,13 +2419,21 @@ func RangeResidentOutsideStaged(db MockMemDb, kind models.Kind, visit func(*mode
 
 // StreamWindowOutsideChangedCall is the single shared off-heap fallback walk
 // for all request-key-paged parsers when a changed write fits no exact
-// recording on a giant (>4,096) differing cohort. It feeds any already-resident
-// candidates first (plus any staged resident recordings omitted as spent by
-// OutsideTestPool via ResidentOutsideStagedRanger), then streams the remaining
-// off-heap staged cohort via StreamWindowOffHeapCohortStaged in bounded chunks
-// (keeping O(1) fallback memory: at most one released winner, O(resident) dedup
-// map, plus OutsidePauseCollector's bounded slots) and applies
-// DecideOutsideChangedCallStreamWithFallback.
+// recording on a giant (>4,096) differing cohort. Intended for changed writes
+// only; never use for polls (nothing here waits).
+//
+// It feeds any already-resident candidates first (plus any staged resident
+// recordings omitted as spent by OutsideTestPool via
+// ResidentOutsideStagedRanger), then streams the remaining off-heap staged
+// cohort via StreamWindowOffHeapCohortStaged in bounded chunks (keeping O(1)
+// fallback memory: bounded released slots, O(resident) dedup map, plus
+// OutsidePauseCollector's fixed slots), and finally re-runs
+// ResidentOutsideStagedRanger once so any recording admitted concurrently by
+// another caller mid-stream is never missed.
+//
+// Caller contract for wrap: RangeResidentOutsideStaged visits every resident
+// staged recording of kind regardless of keys, so wrap MUST reject recordings
+// belonging to other shapes/keys (returning zero, false).
 func StreamWindowOutsideChangedCall[T any](
 	db MockMemDb,
 	kind models.Kind,
@@ -2369,7 +2495,7 @@ func StreamWindowOutsideChangedCall[T any](
 		if len(keys) == 0 {
 			return nil
 		}
-		return StreamWindowOffHeapCohortStaged(db, kind, keys, chunkSize, func(chunk []*models.Mock) bool {
+		if err := StreamWindowOffHeapCohortStaged(db, kind, keys, chunkSize, func(chunk []*models.Mock) bool {
 			for _, mk := range chunk {
 				if mk == nil {
 					continue
@@ -2384,7 +2510,24 @@ func StreamWindowOutsideChangedCall[T any](
 				}
 			}
 			return true
-		})
+		}); err != nil {
+			return err
+		}
+		// Re-run the resident ranger once after the off-heap stream so any
+		// recording admitted by a concurrent caller during the stream (which
+		// StreamWindowOffHeapCohortStaged skips once resident) is still seen.
+		if ranger != nil {
+			ranger.RangeResidentOutsideStaged(kind, func(mk *models.Mock) bool {
+				if mk == nil || markResidentSeen(mk.Name) {
+					return true
+				}
+				if cand, ok := wrap(mk); ok {
+					add(cand)
+				}
+				return true
+			})
+		}
+		return nil
 	})
 }
 

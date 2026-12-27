@@ -1210,6 +1210,9 @@ func (w *ExactPoolWindow) streamOffHeapCohortPrimaryIn(
 				if im.Mock == nil || im.Mock.Kind != kind {
 					continue
 				}
+				if v.test != "" && !v.showsStaticTo(im.Mock, true) {
+					continue
+				}
 				if !v.isReusableWorkerMock(im.Mock) && v.isLaterPauseAtAppStart(im.Mock) {
 					continue
 				}
@@ -1232,6 +1235,9 @@ func (w *ExactPoolWindow) streamOffHeapCohortPrimaryIn(
 		chunk := make([]*models.Mock, 0, len(decoded))
 		for _, im := range decoded {
 			if im.Mock == nil || im.Mock.Kind != kind {
+				continue
+			}
+			if v.test != "" && !v.showsStaticTo(im.Mock, true) {
 				continue
 			}
 			if !v.isReusableWorkerMock(im.Mock) && v.isLaterPauseAtAppStart(im.Mock) {
@@ -1283,6 +1289,9 @@ func (w *ExactPoolWindow) streamOffHeapCohortIdxs(
 		chunk := make([]*models.Mock, 0, len(decoded))
 		for _, im := range decoded {
 			if im.Mock == nil || im.Mock.Kind != kind {
+				continue
+			}
+			if v != nil && v.test != "" && !v.showsStaticTo(im.Mock, true) {
 				continue
 			}
 			if v != nil && !v.isReusableWorkerMock(im.Mock) && v.isLaterPauseAtAppStart(im.Mock) {

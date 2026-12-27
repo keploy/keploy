@@ -2162,15 +2162,21 @@ func (h *heldScope) outsideTestPoolUnscoped(kind models.Kind, suiteScoped bool) 
 var _ integrations.OutsideTestPoolReader = (*heldScope)(nil)
 
 // RangeResidentOutsideStaged implements integrations.ResidentOutsideStagedRanger
-// on the view h's call was read in (readView), stopping immediately if the
-// round moves or its view closes.
+// on the view h's call was read in (readView), honoring h.hides (hidden
+// background / othersOwn) and stopping immediately if the round moves or its
+// view closes.
 func (h *heldScope) RangeResidentOutsideStaged(kind models.Kind, visit func(*models.Mock) bool) {
 	if visit == nil {
 		return
 	}
 	v := h.readView()
 	if v == nil && h.g.at.Epoch == 0 {
-		h.rangeResidentOutsideStagedIn(nil, kind, visit)
+		h.rangeResidentOutsideStagedIn(nil, kind, func(mk *models.Mock) bool {
+			if h.hides(mk) {
+				return true
+			}
+			return visit(mk)
+		})
 		return
 	}
 	if h.moved() || h.viewGone() {
@@ -2179,6 +2185,9 @@ func (h *heldScope) RangeResidentOutsideStaged(kind models.Kind, visit func(*mod
 	h.rangeResidentOutsideStagedIn(v, kind, func(mk *models.Mock) bool {
 		if h.moved() || h.viewGone() {
 			return false
+		}
+		if h.hides(mk) {
+			return true
 		}
 		return visit(mk)
 	})
