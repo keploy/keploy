@@ -65,6 +65,7 @@ func TestIsTimestampOrDateToken_FastMatchesFullOn10kRandomAndAdversarialTokens(t
 	corpus := []string{
 		"", "a", "ab", "jan", "JAN", "Jan", "January", "JANUARY", "september", "WEDNESDAY",
 		"sun", "SUN", "sat", "thursday", "septemberx", "mar\u00e9", "m\u00e4rz", "J\u0130N",
+		"\u015eubat", "Aral\u0131k", "\u0130stanbul", "May\u0131s", "Fr\u0130day", "Apr\u0130l",
 		"2026", "2026-12", "2026-Q4", "2026-W52", "2026-12-27", "2026/12/27",
 		"2026-12-27T10:00:00Z", "Sun, 27 Dec 2026 10:00:00 GMT", "1798368070",
 		"find", "filter", "_id", "$numberInt", "singleBatch", "shop.own", "firstBatch",
@@ -77,6 +78,15 @@ func TestIsTimestampOrDateToken_FastMatchesFullOn10kRandomAndAdversarialTokens(t
 		want := referenceIsTimestampOrDateToken(tok)
 		if got != want {
 			t.Fatalf("corpus token %q: isTimestampOrDateToken=%v, reference=%v", tok, got, want)
+		}
+	}
+	// Verify bytes >= 0x80 fall back to strings.ToLower verbatim (Turkish words).
+	for _, trWord := range []string{"\u015eubat", "Aral\u0131k", "\u0130stanbul"} {
+		var buf [9]byte
+		got, ok := asciiLowerShort(trWord, &buf)
+		want := strings.ToLower(trWord)
+		if !ok || got != want {
+			t.Fatalf("asciiLowerShort(%q) = (%q, %v), want (%q, true)", trWord, got, ok, want)
 		}
 	}
 

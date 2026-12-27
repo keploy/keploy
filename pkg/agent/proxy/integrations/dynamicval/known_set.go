@@ -4501,6 +4501,9 @@ func asciiLowerShort(s string, buf *[9]byte) (string, bool) {
 	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
+		if c >= 0x80 {
+			return strings.ToLower(s), true
+		}
 		if c >= 'A' && c <= 'Z' {
 			c += 'a' - 'A'
 		} else if c < 'a' || c > 'z' {

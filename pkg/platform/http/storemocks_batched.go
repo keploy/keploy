@@ -25,6 +25,12 @@ import (
 const (
 	storeMocksBatchMaxMocks = 500
 	storeMocksBatchMaxBytes = 8 << 20 // 8 MiB uncompressed target per batch
+	// storeMocksPrefetchMaxBatchBytes caps 1-batch-ahead pipelined preparation
+	// to small batches (<= 2 MiB uncompressed). Batches over 2 MiB are never
+	// prepared ahead while a prior batch is uploading and wait for their own
+	// upload to finish before hydrating the next batch so CLI peak RSS stays
+	// bounded on multi-MiB payloads.
+	storeMocksPrefetchMaxBatchBytes = 2 << 20
 	// storeMocksZstdReuseMaxBatchBytes caps reusable zstd encoder lifetime to
 	// small/medium batches. Large batches (> 8 MiB, e.g. 16 MiB gRPC payloads)
 	// use a per-batch encoder dropped on return so its 16 MiB history buffer is
@@ -335,20 +341,22 @@ func sleepStoreMocksBackoff(ctx context.Context, attempt int) error {
 }
 
 type preparedStoreMocksBatch struct {
-	seq           int
-	wireBytes     []byte
-	rawBytes      int64
-	readBack      int64
-	largeBatch    bool
-	waitLargeDone bool
-	err           error
+	seq            int
+	wireBytes      []byte
+	rawBytes       int64
+	readBack       int64
+	largeBatch     bool
+	noPrefetch     bool
+	waitUploadDone bool
+	err            error
 }
 
 // prepareStoreMocksBatch hydrates and encodes one bounded storemocks batch.
 // When hasMore is true and the batch is small/medium (<= 8 MiB), it reuses
-// *batchZW across consecutive batches; for large batches it releases *batchZW
-// before hydration so the 16 MiB encoder history buffer never overlaps with
-// large payload hydration in RAM.
+// *batchZW across consecutive batches; for large batches (> 8 MiB) it releases
+// *batchZW before hydration so the encoder history buffer never overlaps with
+// large payload hydration in RAM. Batches above storeMocksPrefetchMaxBatchBytes
+// (2 MiB) are flagged noPrefetch so the pipeline serializes around them.
 func prepareStoreMocksBatch(
 	ctx context.Context,
 	seq int,
@@ -358,13 +366,15 @@ func prepareStoreMocksBatch(
 	batchZW **zstd.Encoder,
 	releaseBatchZW func(),
 ) preparedStoreMocksBatch {
-	largeBatch := estimateBatchBytes(chunk) > storeMocksZstdReuseMaxBatchBytes
+	estBytes := estimateBatchBytes(chunk)
+	largeBatch := estBytes > storeMocksZstdReuseMaxBatchBytes
+	noPrefetch := estBytes > storeMocksPrefetchMaxBatchBytes
 	if largeBatch {
 		releaseBatchZW()
 	}
 	hydrated, rb, err := models.WithPayloads(ctx, chunk)
 	if err != nil {
-		return preparedStoreMocksBatch{seq: seq, readBack: rb, largeBatch: largeBatch, err: err}
+		return preparedStoreMocksBatch{seq: seq, readBack: rb, largeBatch: largeBatch, noPrefetch: noPrefetch, err: err}
 	}
 
 	var useZW *zstd.Encoder
@@ -376,6 +386,7 @@ func prepareStoreMocksBatch(
 					seq:        seq,
 					readBack:   rb,
 					largeBatch: largeBatch,
+					noPrefetch: noPrefetch,
 					err:        fmt.Errorf("start zstd encoder: %w", zerr),
 				}
 			}
@@ -386,11 +397,14 @@ func prepareStoreMocksBatch(
 
 	wireBytes, rawBytes, err := encodeStoreMocksBatch(seq, hydrated, encoding, useZW)
 	if err != nil {
-		return preparedStoreMocksBatch{seq: seq, readBack: rb, largeBatch: largeBatch, err: err}
+		return preparedStoreMocksBatch{seq: seq, readBack: rb, largeBatch: largeBatch, noPrefetch: noPrefetch, err: err}
 	}
 	if rawBytes > storeMocksZstdReuseMaxBatchBytes {
 		releaseBatchZW()
 		largeBatch = true
+	}
+	if rawBytes > storeMocksPrefetchMaxBatchBytes {
+		noPrefetch = true
 	}
 	return preparedStoreMocksBatch{
 		seq:        seq,
@@ -398,6 +412,7 @@ func prepareStoreMocksBatch(
 		rawBytes:   rawBytes,
 		readBack:   rb,
 		largeBatch: largeBatch,
+		noPrefetch: noPrefetch,
 	}
 }
 
@@ -479,12 +494,13 @@ func (a *AgentClient) storeMocksBatched(ctx context.Context, filtered []*models.
 			// Pipeline batch preparation 1 batch ahead of HTTP upload so
 			// runner YAML hydration + gob/zstd encoding overlaps with agent
 			// ingest. An unbuffered channel caps in-flight prefetch to at most
-			// 1 compressed batch; large (> 8 MiB) batches wait for upload
-			// completion before hydrating the next batch so peak RSS stays
-			// bounded identically to sequential upload.
+			// 1 compressed batch, and prefetch is limited to batches <= 2 MiB:
+			// any batch > 2 MiB waits for the prior upload to finish before
+			// hydrating and waits for its own upload to finish before hydrating
+			// the next batch so CLI peak RSS stays bounded.
 			prepCtx, cancelPrep := context.WithCancel(ctx)
 			ready := make(chan preparedStoreMocksBatch)
-			largeDone := make(chan struct{}, 1)
+			uploadDone := make(chan struct{}, 1)
 			var prepWG sync.WaitGroup
 			prepWG.Add(1)
 			go func() {
@@ -507,7 +523,8 @@ func (a *AgentClient) storeMocksBatched(ctx context.Context, filtered []*models.
 					chunk := nextStoreMocksBatch(all[pos:])
 					hasMore := pos+len(chunk) < len(all)
 					item := prepareStoreMocksBatch(prepCtx, seq, chunk, hasMore, caps.encoding, &batchZW, releaseBatchZW)
-					item.waitLargeDone = item.largeBatch && hasMore
+					nextOverPrefetch := hasMore && estimateBatchBytes(nextStoreMocksBatch(all[pos+len(chunk):])) > storeMocksPrefetchMaxBatchBytes
+					item.waitUploadDone = hasMore && (item.noPrefetch || nextOverPrefetch)
 					select {
 					case ready <- item:
 					case <-prepCtx.Done():
@@ -516,9 +533,9 @@ func (a *AgentClient) storeMocksBatched(ctx context.Context, filtered []*models.
 					if item.err != nil {
 						return
 					}
-					if item.waitLargeDone {
+					if item.waitUploadDone {
 						select {
-						case <-largeDone:
+						case <-uploadDone:
 						case <-prepCtx.Done():
 							return
 						}
@@ -561,9 +578,9 @@ func (a *AgentClient) storeMocksBatched(ctx context.Context, filtered []*models.
 					a.abortStoreMocksBestEffort(stagingID)
 					return err
 				}
-				if item.waitLargeDone {
+				if item.waitUploadDone {
 					select {
-					case largeDone <- struct{}{}:
+					case uploadDone <- struct{}{}:
 					case <-prepCtx.Done():
 					}
 				}

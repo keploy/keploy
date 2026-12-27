@@ -252,23 +252,32 @@ func streamRecordedMerged(resident [][]*models.Mock, disks []*proxyPkg.DiskMocks
 		}
 	}
 	// When merging multiple disk stores where all but at most one store are
-	// tiny (e.g. 4 unfiltered session mocks beside 30,000 per-test mocks), fold
-	// the tiny stores into sorted slices before/after the surviving disk so we
-	// avoid 30,000+ iter.Pull coroutine switches while preserving exact
-	// equal-timestamp tie-break order (res -> earlier disk -> later disk).
+	// tiny (<= 64 mocks AND <= 8 MiB EstimatedDecodedBytes in total), fold the
+	// tiny stores into sorted slices before/after the surviving disk so we
+	// avoid 30,000+ iter.Pull coroutine switches while keeping decoded RAM
+	// strictly bounded and preserving exact equal-timestamp tie-break order
+	// (res -> earlier disk -> later disk).
 	var resAfter []*models.Mock
 	if len(active) > 1 {
 		const tinyDiskFoldLimit = 64
+		const tinyDiskFoldMaxBytes int64 = 8 << 20 // 8 MiB decoded cap
 		largeIdx := -1
 		canFold := true
+		var foldedBytes int64
 		for i, d := range active {
-			if d.Len() > tinyDiskFoldLimit {
+			est := d.EstimatedDecodedBytes()
+			if d.Len() > tinyDiskFoldLimit || est < 0 || est > tinyDiskFoldMaxBytes {
 				if largeIdx >= 0 {
 					canFold = false
 					break
 				}
 				largeIdx = i
+				continue
 			}
+			foldedBytes += est
+		}
+		if canFold && foldedBytes > tinyDiskFoldMaxBytes {
+			canFold = false
 		}
 		if canFold {
 			foldedBefore := false

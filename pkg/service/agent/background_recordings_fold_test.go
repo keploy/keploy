@@ -2,7 +2,9 @@ package agent
 
 import (
 	"fmt"
+	"runtime"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -119,5 +121,118 @@ func TestStreamRecordedMerged_TinyDiskFoldTieBreakParity(t *testing.T) {
 
 	if !slices.Equal(got, want) {
 		t.Fatalf("merged order mismatch:\ngot (%d):  %v\nwant (%d): %v", len(got), got, len(want), want)
+	}
+}
+
+// TestStreamRecordedMerged_60x4MiBPostgresDiskDoesNotFoldIntoRAM verifies
+// that a secondary DiskMocks holding <= 64 large recordings (60 x 4 MiB =
+// ~240 MiB decoded, well over the 8 MiB EstimatedDecodedBytes fold cap) falls
+// back to the streaming merge instead of folding all 60 decoded mocks into
+// RAM at once, while preserving exact timestamp order.
+func TestStreamRecordedMerged_60x4MiBPostgresDiskDoesNotFoldIntoRAM(t *testing.T) {
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+
+	// Store A: 80 small mocks (> 64 count cap).
+	smallDisk, err := proxyPkg.NewDiskMocks(zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewDiskMocks smallDisk: %v", err)
+	}
+	t.Cleanup(func() { _ = smallDisk.Close() })
+	for i := 0; i < 80; i++ {
+		m := &models.Mock{
+			Version: models.GetVersion(),
+			Name:    fmt.Sprintf("small-%03d", i),
+			Kind:    models.Postgres,
+			Spec: models.MockSpec{
+				ReqTimestampMock: base.Add(time.Duration(i*10) * time.Millisecond),
+				ResTimestampMock: base.Add(time.Duration(i*10)*time.Millisecond + time.Microsecond),
+			},
+		}
+		if err := smallDisk.Add(m); err != nil {
+			t.Fatalf("smallDisk.Add %d: %v", i, err)
+		}
+	}
+
+	// Store B: 60 PostgreSQL recordings of 4 MiB each (count 60 <= 64, but
+	// EstimatedDecodedBytes >> 8 MiB).
+	bigDisk, err := proxyPkg.NewDiskMocks(zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewDiskMocks bigDisk: %v", err)
+	}
+	t.Cleanup(func() { _ = bigDisk.Close() })
+	func() {
+		bigPayload := strings.Repeat("P", 4<<20)
+		for i := 0; i < 60; i++ {
+			m := &models.Mock{
+				Version: models.GetVersion(),
+				Name:    fmt.Sprintf("pg4m-%02d", i),
+				Kind:    models.Postgres,
+				Spec: models.MockSpec{
+					GenericRequests: []models.Payload{{
+						Origin:  models.FromClient,
+						Message: []models.OutputBinary{{Type: models.String, Data: bigPayload}},
+					}},
+					ReqTimestampMock: base.Add(time.Duration(i*10+5) * time.Millisecond),
+					ResTimestampMock: base.Add(time.Duration(i*10+5)*time.Millisecond + time.Microsecond),
+				},
+			}
+			if err := bigDisk.Add(m); err != nil {
+				t.Fatalf("bigDisk.Add %d: %v", i, err)
+			}
+		}
+	}()
+	if est := bigDisk.EstimatedDecodedBytes(); est <= 8<<20 {
+		t.Fatalf("bigDisk.EstimatedDecodedBytes() = %d, want > %d", est, 8<<20)
+	}
+
+	runtime.GC()
+	var before, cur runtime.MemStats
+	runtime.ReadMemStats(&before)
+	peakAlloc := before.HeapAlloc
+	peakInuse := before.HeapInuse
+
+	var visited int
+	var prevTS time.Time
+	err = streamRecordedMerged(nil, []*proxyPkg.DiskMocks{smallDisk, bigDisk}, func(m *models.Mock) bool {
+		visited++
+		if !prevTS.IsZero() && m.Spec.ReqTimestampMock.Before(prevTS) {
+			t.Errorf("out-of-order mock %s at %v < %v", m.Name, m.Spec.ReqTimestampMock, prevTS)
+			return false
+		}
+		prevTS = m.Spec.ReqTimestampMock
+		if visited%10 == 0 {
+			runtime.GC()
+			runtime.ReadMemStats(&cur)
+			if cur.HeapAlloc > peakAlloc {
+				peakAlloc = cur.HeapAlloc
+			}
+			if cur.HeapInuse > peakInuse {
+				peakInuse = cur.HeapInuse
+			}
+		}
+		return true
+	})
+	if err != nil {
+		t.Fatalf("streamRecordedMerged 60x4MiB: %v", err)
+	}
+	if visited != 140 {
+		t.Fatalf("visited = %d, want 140", visited)
+	}
+	deltaAllocMB := float64(int64(peakAlloc)-int64(before.HeapAlloc)) / (1024 * 1024)
+	if deltaAllocMB < 0 {
+		deltaAllocMB = 0
+	}
+	t.Logf("DISK_FOLD_60X4MIB visited=%d bigDiskEstMB=%.1f beforeHeapAllocMB=%.1f peakHeapAllocMB=%.1f deltaHeapAllocMB=%.1f peakHeapInuseMB=%.1f",
+		visited,
+		float64(bigDisk.EstimatedDecodedBytes())/(1024*1024),
+		float64(before.HeapAlloc)/(1024*1024),
+		float64(peakAlloc)/(1024*1024),
+		deltaAllocMB,
+		float64(peakInuse)/(1024*1024))
+	// Without the 8 MiB EstimatedDecodedBytes cap, all 60 x 4 MiB recordings
+	// would be folded into RAM simultaneously (> 240 MiB live HeapAlloc).
+	// Streaming one at a time keeps live HeapAlloc delta well below 96 MiB.
+	if deltaAllocMB > 96.0 {
+		t.Fatalf("60x4MiB streamRecordedMerged deltaHeapAllocMB = %.1f MiB, want <= 96 MiB (must not fold >8 MiB disk into RAM)", deltaAllocMB)
 	}
 }

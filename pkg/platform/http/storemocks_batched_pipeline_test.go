@@ -394,3 +394,100 @@ func TestStoreMocks_BatchedPipeline_MidStreamRestartAndCancel(t *testing.T) {
 		t.Fatalf("expected error on cancelled context")
 	}
 }
+
+// TestStoreMocks_BatchedPipeline_PrefetchCappedAt2MiB verifies that batches
+// between 2 MiB and 8 MiB (where prefetch is disabled while zstd reuse remains
+// active) complete cleanly across small->3MiB->small, consecutive 3MiB batches
+// with a 404 restart, and low-estimate 3MiB-header last batches without hang.
+func TestStoreMocks_BatchedPipeline_PrefetchCappedAt2MiB(t *testing.T) {
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	const medSize = (3 << 20) + 1024
+
+	newServer := func(t *testing.T, restartOnSeq int) (*httptest.Server, *atomic.Int32) {
+		t.Helper()
+		cfg := config.New()
+		cfg.Test.StrictMockWindow = true
+		ag := agentsvc.New(zap.NewNop(), nil, nil, nil, nil, cfg)
+		r := chi.NewRouter()
+		routes.DefaultRoutes{}.New(r, ag, zap.NewNop())
+		var failedOnce atomic.Bool
+		var begins atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if req.URL.Path == "/agent/storemocks/begin" {
+				begins.Add(1)
+			}
+			if restartOnSeq >= 0 && req.URL.Path == "/agent/storemocks/batch" &&
+				req.URL.Query().Get("seq") == fmt.Sprintf("%d", restartOnSeq) &&
+				failedOnce.CompareAndSwap(false, true) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.NewEncoder(w).Encode(models.StoreMocksBatchResp{ErrorMsg: "staging expired"})
+				return
+			}
+			r.ServeHTTP(w, req)
+		}))
+		t.Cleanup(srv.Close)
+		return srv, &begins
+	}
+
+	t.Run("small_then_3MiB_then_small", func(t *testing.T) {
+		srv, _ := newServer(t, -1)
+		mocks := []*models.Mock{
+			makeSmallHTTPMock("s-0", 0, base),
+			makeLargeHTTPMock("m-3m", medSize, base.Add(time.Millisecond)),
+			makeSmallHTTPMock("s-2", 2, base.Add(2*time.Millisecond)),
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		c := newClient(t, srv.URL+"/agent")
+		if err := c.StoreMocks(ctx, mocks, nil); err != nil {
+			t.Fatalf("StoreMocks small_then_3MiB_then_small: %v", err)
+		}
+		if got := readAgentLoadedMocks(t, srv.URL); got != len(mocks) {
+			t.Fatalf("agent loaded %d mocks, want %d", got, len(mocks))
+		}
+	})
+
+	t.Run("three_3MiB_batches_with_404_restart", func(t *testing.T) {
+		srv, begins := newServer(t, 1)
+		mocks := []*models.Mock{
+			makeLargeHTTPMock("m-0", medSize, base),
+			makeLargeHTTPMock("m-1", medSize, base.Add(time.Millisecond)),
+			makeLargeHTTPMock("m-2", medSize, base.Add(2*time.Millisecond)),
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		c := newClient(t, srv.URL+"/agent")
+		if err := c.StoreMocks(ctx, mocks, nil); err != nil {
+			t.Fatalf("StoreMocks three_3MiB_batches_with_404_restart: %v", err)
+		}
+		if got := begins.Load(); got != 2 {
+			t.Fatalf("begin count = %d, want 2", got)
+		}
+		if got := readAgentLoadedMocks(t, srv.URL); got != len(mocks) {
+			t.Fatalf("agent loaded %d mocks, want %d", got, len(mocks))
+		}
+	})
+
+	t.Run("low_estimate_3MiB_headers_last", func(t *testing.T) {
+		srv, _ := newServer(t, -1)
+		mocks := make([]*models.Mock, 0, 501)
+		for i := 0; i < 500; i++ {
+			mocks = append(mocks, makeSmallHTTPMock(fmt.Sprintf("s-%03d", i), i, base.Add(time.Duration(i)*time.Millisecond)))
+		}
+		hdrMock := makeSmallHTTPMock("hdr-3m-last", 501, base.Add(600*time.Millisecond))
+		hdrMock.Spec.HTTPResp.Header = map[string]string{
+			"X-Large-Header": strings.Repeat("h", medSize),
+		}
+		mocks = append(mocks, hdrMock)
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		c := newClient(t, srv.URL+"/agent")
+		if err := c.StoreMocks(ctx, mocks, nil); err != nil {
+			t.Fatalf("StoreMocks low_estimate_3MiB_headers_last: %v", err)
+		}
+		if got := readAgentLoadedMocks(t, srv.URL); got != len(mocks) {
+			t.Fatalf("agent loaded %d mocks, want %d", got, len(mocks))
+		}
+	})
+}
