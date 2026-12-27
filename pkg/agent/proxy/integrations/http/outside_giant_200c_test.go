@@ -1599,7 +1599,11 @@ func TestHTTPSame6000_GapGiantExact_ParityAndRefusalRows(t *testing.T) {
 // and A, A, B call patterns, comparing status, served mock name, response body,
 // and cursor/used marks between fast (bypass=false) and full (bypass=true).
 func TestHTTPGiantOutside_RandomFastEqualsFull(t *testing.T) {
-	t.Cleanup(func() { httpparser.SetCompareBypassFastPathsForTest(false) })
+	wasVerify := integrations.ExactViewVerify.Swap(false)
+	t.Cleanup(func() {
+		integrations.ExactViewVerify.Store(wasVerify)
+		httpparser.SetCompareBypassFastPathsForTest(false)
+	})
 
 	// Strictly > 4,096 recordings on BOTH the plain GET route (/v1/feed: 4,200
 	// uniform-header recordings) AND the two-login GET route (/v1/auth-feed:
