@@ -749,8 +749,10 @@ const (
 )
 
 type tdsSQLTok struct {
-	kind tdsSQLTokKind
-	text string
+	kind  tdsSQLTokKind
+	text  string
+	start int
+	end   int
 }
 
 // tokenizeTDSSQL tokenizes a T-SQL statement into words/numbers, unquoted
@@ -793,6 +795,7 @@ func tokenizeTDSSQL(sql string) ([]tdsSQLTok, bool) {
 		}
 		// Unicode string literal N'...' or standard string literal '...'
 		if ((c == 'N' || c == 'n') && i+1 < n && sql[i+1] == '\'') || c == '\'' {
+			start := i
 			if c != '\'' {
 				i++
 			}
@@ -816,7 +819,7 @@ func tokenizeTDSSQL(sql string) ([]tdsSQLTok, bool) {
 			if !closed {
 				return nil, false
 			}
-			toks = append(toks, tdsSQLTok{kind: tdsSQLTokString, text: sb.String()})
+			toks = append(toks, tdsSQLTok{kind: tdsSQLTokString, text: sb.String(), start: start, end: i})
 			continue
 		}
 		// Bracketed or double-quoted identifier [col] / "col"
@@ -834,7 +837,7 @@ func tokenizeTDSSQL(sql string) ([]tdsSQLTok, bool) {
 				return nil, false
 			}
 			i++
-			toks = append(toks, tdsSQLTok{kind: tdsSQLTokWord, text: sql[start:i]})
+			toks = append(toks, tdsSQLTok{kind: tdsSQLTokWord, text: sql[start:i], start: start, end: i})
 			continue
 		}
 		// Unary signed numeric literal (e.g. -0.003, +12, -9.5e-05) when
@@ -854,7 +857,7 @@ func tokenizeTDSSQL(sql string) ([]tdsSQLTok, bool) {
 				start := i
 				i++ // skip sign
 				i = scanTDSSQLNumericTail(sql, i)
-				toks = append(toks, tdsSQLTok{kind: tdsSQLTokWord, text: sql[start:i]})
+				toks = append(toks, tdsSQLTok{kind: tdsSQLTokWord, text: sql[start:i], start: start, end: i})
 				continue
 			}
 		}
@@ -871,7 +874,7 @@ func tokenizeTDSSQL(sql string) ([]tdsSQLTok, bool) {
 				}
 				break
 			}
-			toks = append(toks, tdsSQLTok{kind: tdsSQLTokWord, text: sql[start:i]})
+			toks = append(toks, tdsSQLTok{kind: tdsSQLTokWord, text: sql[start:i], start: start, end: i})
 			continue
 		}
 		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '@' || c == '#' || c == '$' || c == '.' {
@@ -885,10 +888,10 @@ func tokenizeTDSSQL(sql string) ([]tdsSQLTok, bool) {
 				}
 				break
 			}
-			toks = append(toks, tdsSQLTok{kind: tdsSQLTokWord, text: sql[start:i]})
+			toks = append(toks, tdsSQLTok{kind: tdsSQLTokWord, text: sql[start:i], start: start, end: i})
 			continue
 		}
-		toks = append(toks, tdsSQLTok{kind: tdsSQLTokPunct, text: sql[i : i+1]})
+		toks = append(toks, tdsSQLTok{kind: tdsSQLTokPunct, text: sql[i : i+1], start: i, end: i + 1})
 		i++
 	}
 	return toks, len(toks) > 0
