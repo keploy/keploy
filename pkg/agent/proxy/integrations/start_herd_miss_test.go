@@ -93,6 +93,16 @@ func (s *stubStartHerdDB) SequenceView() (SequenceView, bool) {
 	return SequenceView{Test: s.testName}, true
 }
 
+func (s *stubStartHerdDB) HasFirstTestFired() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !s.beforeTest
+}
+
+func (s *stubStartHerdDB) CurrentTestWindow() (time.Time, time.Time) {
+	return time.Time{}, time.Time{}
+}
+
 func (s *stubStartHerdDB) WindowRewinds() (uint64, time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -671,4 +681,529 @@ func TestStartHerdMiss_ConcurrentMixedStorm_Race(t *testing.T) {
 		}(w)
 	}
 	wg.Wait()
+}
+
+// TestStartHerdMiss_MidCommitInvalidationRace_NoStaleStoreOrRegression exercises
+// the window between a leader confirming after==snap and acquiring c.mu in
+// defer: a concurrent InvalidateStartHerdMiss (plus a newer-gen miss) must NOT
+// let the stale leader regress invSeq, wipe the newer miss, or store a stale
+// miss for waiters.
+func TestStartHerdMiss_MidCommitInvalidationRace_NoStaleStoreOrRegression(t *testing.T) {
+	db := newStubStartHerdDB()
+	keyA := StartHerdMissKey{Kind: models.Mongo, CallShape: "db=shop|col=orders|op=find|a"}
+	keyB := StartHerdMissKey{Kind: models.Mongo, CallShape: "db=shop|col=orders|op=find|b"}
+
+	var recordAvailable atomic.Bool
+	var leaderProbes atomic.Int32
+	var waiterProbes atomic.Int32
+	inProbe := make(chan struct{})
+	releaseProbe := make(chan struct{})
+	var hookFired atomic.Bool
+
+	c, _ := startHerdCacheFor(db)
+	c.mu.Lock()
+	c.beforeCommit = func(k StartHerdMissKey) {
+		if k == keyA && hookFired.CompareAndSwap(false, true) {
+			// A recording is loaded/given back right after leader checked after==snap
+			// and right before defer acquires c.mu!
+			recordAvailable.Store(true)
+			InvalidateStartHerdMiss(db)
+			// Also store a brand-new miss under the new invSeq to prove the stale
+			// leader cannot wipe newer misses or regress invSeq.
+			missB, errB := RunStartHerdMiss(context.Background(), db, keyB, func(context.Context) (bool, error) {
+				return false, nil
+			})
+			if errB != nil || !missB {
+				t.Errorf("fresh missB during hook failed: miss=%v err=%v", missB, errB)
+			}
+		}
+	}
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		c.beforeCommit = nil
+		c.mu.Unlock()
+	}()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	var leaderMiss bool
+	var leaderErr error
+	go func() {
+		defer wg.Done()
+		leaderMiss, leaderErr = RunStartHerdMiss(context.Background(), db, keyA, func(context.Context) (bool, error) {
+			n := leaderProbes.Add(1)
+			if n == 1 {
+				close(inProbe)
+				<-releaseProbe
+				return false, nil
+			}
+			return recordAvailable.Load(), nil
+		})
+	}()
+
+	<-inProbe
+	var waiterMiss bool
+	var waiterErr error
+	go func() {
+		defer wg.Done()
+		waiterMiss, waiterErr = RunStartHerdMiss(context.Background(), db, keyA, func(context.Context) (bool, error) {
+			waiterProbes.Add(1)
+			return recordAvailable.Load(), nil
+		})
+	}()
+
+	// Wait until waiter is parked on flight.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		c.mu.Lock()
+		n := len(c.inFlight)
+		c.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(10 * time.Millisecond)
+	close(releaseProbe)
+	wg.Wait()
+
+	if leaderErr != nil || waiterErr != nil {
+		t.Fatalf("unexpected errors: leaderErr=%v waiterErr=%v", leaderErr, waiterErr)
+	}
+	// Both leader (via retry after handover) and waiter must see the newly
+	// loaded recording (sharedMiss == false), NEVER a stale cached miss.
+	if leaderMiss || waiterMiss {
+		t.Fatalf("stale miss poisoned caller after mid-commit invalidation: leaderMiss=%v waiterMiss=%v", leaderMiss, waiterMiss)
+	}
+	if waiterProbes.Load() < 1 {
+		t.Fatalf("waiter should have probed the newly loaded recording, got %d probes", waiterProbes.Load())
+	}
+
+	// Verify keyB's newer-generation miss was NOT wiped by the stale leader!
+	var probesB atomic.Int32
+	missB2, errB2 := RunStartHerdMiss(context.Background(), db, keyB, func(context.Context) (bool, error) {
+		probesB.Add(1)
+		return false, nil
+	})
+	if errB2 != nil || !missB2 || probesB.Load() != 0 {
+		t.Fatalf("newer-gen keyB miss was wiped! miss=%v err=%v probes=%d", missB2, errB2, probesB.Load())
+	}
+	// Verify invSeq never regressed below 1.
+	c.mu.Lock()
+	gotInv := c.invSeq
+	c.mu.Unlock()
+	if gotInv < 1 {
+		t.Fatalf("invSeq regressed: got %d, want >= 1", gotInv)
+	}
+}
+
+type unheldStubWrapper struct {
+	*stubStartHerdDB
+	why string
+}
+
+func (u *unheldStubWrapper) Unheld() string           { return u.why }
+func (u *unheldStubWrapper) RootMockMemDb() MockMemDb { return u.stubStartHerdDB }
+
+type goneStubWrapper struct {
+	*stubStartHerdDB
+	why string
+}
+
+func (g *goneStubWrapper) CallViewGoneWhy() string  { return g.why }
+func (g *goneStubWrapper) RootMockMemDb() MockMemDb { return g.stubStartHerdDB }
+
+// TestStartHerdMiss_UnheldFailClosedView_NeverPoisonsSharedCache verifies that
+// a fail-closed unheld view (UnheldWhy(db) != "") or a moved/gone held view
+// bypasses the shared cache and can never poison subsequent real held callers.
+func TestStartHerdMiss_UnheldFailClosedView_NeverPoisonsSharedCache(t *testing.T) {
+	root := newStubStartHerdDB()
+	key := StartHerdMissKey{Kind: models.Mongo, CallShape: "db=prod|col=users|op=find"}
+
+	unheld := &unheldStubWrapper{stubStartHerdDB: root, why: UnheldNote}
+	var unheldProbes atomic.Int32
+	for i := 0; i < 2; i++ {
+		miss, err := RunStartHerdMiss(context.Background(), unheld, key, func(context.Context) (bool, error) {
+			unheldProbes.Add(1)
+			return false, nil
+		})
+		if err != nil || !miss {
+			t.Fatalf("unheld call %d: want miss=true err=nil, got miss=%v err=%v", i, miss, err)
+		}
+	}
+	if unheldProbes.Load() != 2 {
+		t.Fatalf("unheld view must bypass cache (2 direct probes), got %d", unheldProbes.Load())
+	}
+
+	// Gone held view must also bypass cache.
+	gone := &goneStubWrapper{stubStartHerdDB: root, why: "view moved"}
+	var goneProbes atomic.Int32
+	miss, err := RunStartHerdMiss(context.Background(), gone, key, func(context.Context) (bool, error) {
+		goneProbes.Add(1)
+		return false, nil
+	})
+	if err != nil || !miss || goneProbes.Load() != 1 {
+		t.Fatalf("gone view must bypass cache: miss=%v err=%v probes=%d", miss, err, goneProbes.Load())
+	}
+
+	// Real held caller on root MUST NOT see a poisoned cached miss -- its probe
+	// must run and find the recording.
+	var realProbes atomic.Int32
+	miss, err = RunStartHerdMiss(context.Background(), root, key, func(context.Context) (bool, error) {
+		realProbes.Add(1)
+		return true, nil
+	})
+	if err != nil || miss || realProbes.Load() != 1 {
+		t.Fatalf("real held caller was poisoned! miss=%v err=%v probes=%d", miss, err, realProbes.Load())
+	}
+}
+
+// TestStartHerdMiss_InvalidateKind_PreservesOtherKindsWithZeroDeadKeys proves
+// InvalidateStartHerdMissKind invalidates only the target kind while keeping
+// other kinds cached with zero dead map keys.
+func TestStartHerdMiss_InvalidateKind_PreservesOtherKindsWithZeroDeadKeys(t *testing.T) {
+	db := newStubStartHerdDB()
+	mongoKey := StartHerdMissKey{Kind: models.Mongo, CallShape: "db=app|col=items|find"}
+	pgKey := StartHerdMissKey{Kind: models.PostgresV2, CallShape: "db=app|user=svc|SELECT 1"}
+
+	var mongoProbes, pgProbes atomic.Int32
+	for _, tc := range []struct {
+		key    StartHerdMissKey
+		probes *atomic.Int32
+	}{
+		{mongoKey, &mongoProbes},
+		{pgKey, &pgProbes},
+	} {
+		miss, err := RunStartHerdMiss(context.Background(), db, tc.key, func(context.Context) (bool, error) {
+			tc.probes.Add(1)
+			return false, nil
+		})
+		if err != nil || !miss {
+			t.Fatalf("seed %v failed: miss=%v err=%v", tc.key.Kind, miss, err)
+		}
+	}
+
+	InvalidateStartHerdMissKind(db, models.Mongo)
+
+	// PostgresV2 must still be a cached hit (0 extra probes) and cache size == 1 (zero dead keys).
+	c, _ := startHerdCacheFor(db)
+	c.mu.Lock()
+	cacheLen := len(c.misses)
+	c.mu.Unlock()
+	if cacheLen != 1 {
+		t.Fatalf("want exactly 1 live miss entry (PostgresV2), got %d", cacheLen)
+	}
+
+	miss, err := RunStartHerdMiss(context.Background(), db, pgKey, func(context.Context) (bool, error) {
+		pgProbes.Add(1)
+		return false, nil
+	})
+	if err != nil || !miss || pgProbes.Load() != 1 {
+		t.Fatalf("PostgresV2 should stay cached after Mongo invalidation: miss=%v err=%v probes=%d", miss, err, pgProbes.Load())
+	}
+
+	// Mongo must re-probe and see the newly loaded recording.
+	miss, err = RunStartHerdMiss(context.Background(), db, mongoKey, func(context.Context) (bool, error) {
+		mongoProbes.Add(1)
+		return true, nil
+	})
+	if err != nil || miss || mongoProbes.Load() != 2 {
+		t.Fatalf("Mongo must re-probe after kind invalidation: miss=%v err=%v probes=%d", miss, err, mongoProbes.Load())
+	}
+}
+
+type thinNoRewindWrapper struct {
+	MockMemDb
+	root *stubStartHerdDB
+}
+
+func (w *thinNoRewindWrapper) RecordedSetGen() uint64    { return w.root.RecordedSetGen() }
+func (w *thinNoRewindWrapper) StagingGeneration() uint64 { return w.root.StagingGeneration() }
+func (w *thinNoRewindWrapper) StagingGenerationByKind(k models.Kind) uint64 {
+	return w.root.StagingGenerationByKind(k)
+}
+func (w *thinNoRewindWrapper) OutsidePoolRevision(k models.Kind) uint64 {
+	return w.root.OutsidePoolRevision(k)
+}
+func (w *thinNoRewindWrapper) OutsideTestView() (bool, bool)      { return w.root.OutsideTestView() }
+func (w *thinNoRewindWrapper) MarkCallRound() CallRound           { return w.root.MarkCallRound() }
+func (w *thinNoRewindWrapper) SequenceView() (SequenceView, bool) { return w.root.SequenceView() }
+func (w *thinNoRewindWrapper) HasFirstTestFired() bool            { return w.root.HasFirstTestFired() }
+func (w *thinNoRewindWrapper) CurrentTestWindow() (time.Time, time.Time) {
+	return w.root.CurrentTestWindow()
+}
+func (w *thinNoRewindWrapper) RootMockMemDb() MockMemDb { return w.root }
+
+// TestStartHerdMiss_WindowRewindsRootFallback_EmptiesCache verifies that even
+// through a thin wrapper that does not itself implement WindowRewinds(), a
+// root WindowRewinds() bump invalidates cached misses.
+func TestStartHerdMiss_WindowRewindsRootFallback_EmptiesCache(t *testing.T) {
+	root := newStubStartHerdDB()
+	wrap := &thinNoRewindWrapper{root: root}
+	key := StartHerdMissKey{Kind: models.REDIS, CallShape: "db=0|cmd=GET|k=cfg"}
+
+	var probes atomic.Int32
+	miss, err := RunStartHerdMiss(context.Background(), wrap, key, func(context.Context) (bool, error) {
+		probes.Add(1)
+		return false, nil
+	})
+	if err != nil || !miss || probes.Load() != 1 {
+		t.Fatalf("initial probe failed: miss=%v err=%v probes=%d", miss, err, probes.Load())
+	}
+
+	root.bumpRewind()
+
+	miss, err = RunStartHerdMiss(context.Background(), wrap, key, func(context.Context) (bool, error) {
+		probes.Add(1)
+		return true, nil
+	})
+	if err != nil || miss || probes.Load() != 2 {
+		t.Fatalf("root WindowRewinds bump must invalidate through thin wrapper: miss=%v err=%v probes=%d", miss, err, probes.Load())
+	}
+}
+
+// TestStartHerdMiss_ShapeDiffersOnlyInLoginDatabaseOrTenant_NeverShares verifies
+// that callers whose CallShape differs ONLY in login, database, or tenant never
+// share a cached miss.
+func TestStartHerdMiss_ShapeDiffersOnlyInLoginDatabaseOrTenant_NeverShares(t *testing.T) {
+	cases := []struct {
+		name   string
+		kind   models.Kind
+		shapeA string
+		shapeB string
+	}{
+		{
+			name:   "login_only",
+			kind:   models.PostgresV2,
+			shapeA: "login=alice|db=orders|tenant=acme|sql=SELECT id FROM items",
+			shapeB: "login=bob|db=orders|tenant=acme|sql=SELECT id FROM items",
+		},
+		{
+			name:   "database_only",
+			kind:   models.Mongo,
+			shapeA: "login=svc|db=orders_a|tenant=acme|col=items|op=find",
+			shapeB: "login=svc|db=orders_b|tenant=acme|col=items|op=find",
+		},
+		{
+			name:   "tenant_only",
+			kind:   models.HTTP,
+			shapeA: "login=svc|db=default|tenant=tenant-1|method=GET|path=/v1/cfg",
+			shapeB: "login=svc|db=default|tenant=tenant-2|method=GET|path=/v1/cfg",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newStubStartHerdDB()
+			var probesA, probesB atomic.Int32
+
+			// Caller A misses and caches its miss.
+			missA, errA := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: tc.kind, CallShape: tc.shapeA}, func(context.Context) (bool, error) {
+				probesA.Add(1)
+				return false, nil
+			})
+			if errA != nil || !missA || probesA.Load() != 1 {
+				t.Fatalf("caller A miss failed: miss=%v err=%v probes=%d", missA, errA, probesA.Load())
+			}
+
+			// Caller B (differs only in login/db/tenant) MUST probe and find its recording.
+			missB, errB := RunStartHerdMiss(context.Background(), db, StartHerdMissKey{Kind: tc.kind, CallShape: tc.shapeB}, func(context.Context) (bool, error) {
+				probesB.Add(1)
+				return true, nil
+			})
+			if errB != nil || missB || probesB.Load() != 1 {
+				t.Fatalf("caller B shared caller A's miss! miss=%v err=%v probes=%d", missB, errB, probesB.Load())
+			}
+		})
+	}
+}
+
+// TestStartHerdMiss_PanickingLeader_HandsOverWithoutDeadlock verifies that if
+// a leader panics inside probe, inFlight is cleaned up, flight.done is closed,
+// and a waiting follower takes over cleanly without deadlocking.
+func TestStartHerdMiss_PanickingLeader_HandsOverWithoutDeadlock(t *testing.T) {
+	db := newStubStartHerdDB()
+	key := StartHerdMissKey{Kind: models.HTTP2, CallShape: "GET|/v2/health"}
+
+	leaderEntered := make(chan struct{})
+	releasePanic := make(chan struct{})
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	var panicCaught atomic.Bool
+	go func() {
+		defer wg.Done()
+		defer func() {
+			if r := recover(); r != nil {
+				panicCaught.Store(true)
+			}
+		}()
+		_, _ = RunStartHerdMiss(context.Background(), db, key, func(context.Context) (bool, error) {
+			close(leaderEntered)
+			<-releasePanic
+			panic("boom in leader probe")
+		})
+	}()
+
+	<-leaderEntered
+	var waiterProbes atomic.Int32
+	var waiterMiss bool
+	var waiterErr error
+	go func() {
+		defer wg.Done()
+		waiterMiss, waiterErr = RunStartHerdMiss(context.Background(), db, key, func(context.Context) (bool, error) {
+			waiterProbes.Add(1)
+			return false, nil
+		})
+	}()
+
+	time.Sleep(15 * time.Millisecond)
+	close(releasePanic)
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("deadlock: waiter hung after leader panicked")
+	}
+
+	if !panicCaught.Load() {
+		t.Fatalf("expected leader panic to propagate to leader")
+	}
+	if waiterErr != nil || !waiterMiss || waiterProbes.Load() != 1 {
+		t.Fatalf("waiter handover after panic failed: miss=%v err=%v probes=%d", waiterMiss, waiterErr, waiterProbes.Load())
+	}
+}
+
+type stubNonExactDB struct {
+	MockMemDb
+	mu         sync.Mutex
+	setGen     uint64
+	stageGen   uint64
+	active     bool
+	firstFired bool
+	winStart   time.Time
+	winEnd     time.Time
+	kept       map[any]any
+	restaged   map[any]func()
+}
+
+func (s *stubNonExactDB) RecordedSetGen() uint64 { s.mu.Lock(); defer s.mu.Unlock(); return s.setGen }
+func (s *stubNonExactDB) StagingGeneration() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stageGen
+}
+func (s *stubNonExactDB) StagingGenerationByKind(models.Kind) uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stageGen
+}
+func (s *stubNonExactDB) IsTestWindowActive() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.active }
+func (s *stubNonExactDB) HasFirstTestFired() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.firstFired
+}
+func (s *stubNonExactDB) CurrentTestWindow() (time.Time, time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.winStart, s.winEnd
+}
+func (s *stubNonExactDB) Keep(slot any, mk func() any) (any, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.kept == nil {
+		s.kept = make(map[any]any)
+	}
+	if v, ok := s.kept[slot]; ok {
+		return v, true
+	}
+	v := mk()
+	s.kept[slot] = v
+	return v, true
+}
+func (s *stubNonExactDB) WhenRestaged(slot any, release func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.restaged == nil {
+		s.restaged = make(map[any]func())
+	}
+	s.restaged[slot] = release
+}
+
+// TestStartHerdMiss_NonExactPhaseAndWindowIsolation verifies that in legacy
+// non-exact mode (no SequenceView), appStart vs gap vs distinct test windows
+// never share cached misses, and untimed/worker-scoped in-test views bypass.
+func TestStartHerdMiss_NonExactPhaseAndWindowIsolation(t *testing.T) {
+	db := &stubNonExactDB{setGen: 1, stageGen: 1}
+	key := StartHerdMissKey{Kind: models.HTTP, CallShape: "GET|/legacy"}
+	var probes atomic.Int32
+	run := func() {
+		miss, err := RunStartHerdMiss(context.Background(), db, key, func(context.Context) (bool, error) {
+			probes.Add(1)
+			return false, nil
+		})
+		if err != nil || !miss {
+			t.Fatalf("unexpected result: miss=%v err=%v", miss, err)
+		}
+	}
+
+	// 1) appStart (!active && !firstFired): 1 probe + 1 cache hit.
+	run()
+	run()
+	if probes.Load() != 1 {
+		t.Fatalf("non-exact appStart: want 1 probe, got %d", probes.Load())
+	}
+
+	// 2) gap (!active && firstFired): must NOT share appStart miss.
+	db.mu.Lock()
+	db.firstFired = true
+	db.mu.Unlock()
+	run()
+	run()
+	if probes.Load() != 2 {
+		t.Fatalf("non-exact gap: want 2 probes, got %d", probes.Load())
+	}
+
+	// 3) inTest window 1: must NOT share gap miss.
+	t0 := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	db.mu.Lock()
+	db.active = true
+	db.winStart = t0
+	db.winEnd = t0.Add(time.Second)
+	db.mu.Unlock()
+	run()
+	run()
+	if probes.Load() != 3 {
+		t.Fatalf("non-exact win1: want 3 probes, got %d", probes.Load())
+	}
+
+	// 4) inTest window 2: must NOT share win1 miss.
+	db.mu.Lock()
+	db.winStart = t0.Add(2 * time.Second)
+	db.winEnd = t0.Add(3 * time.Second)
+	db.mu.Unlock()
+	run()
+	if probes.Load() != 4 {
+		t.Fatalf("non-exact win2: want 4 probes, got %d", probes.Load())
+	}
+
+	// 5) untimed / worker-scoped in-test view (active && zero window): bypasses cache.
+	db.mu.Lock()
+	db.winStart = time.Time{}
+	db.winEnd = time.Time{}
+	db.mu.Unlock()
+	run()
+	run()
+	if probes.Load() != 6 {
+		t.Fatalf("untimed non-exact in-test must bypass cache (2 probes), got %d", probes.Load())
+	}
 }

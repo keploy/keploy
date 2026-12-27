@@ -41,17 +41,20 @@ const (
 )
 
 type startHerdSnapshot struct {
-	setGenSrc  uint8
-	setGen     uint64
-	phase      startHerdPhase
-	curPause   int
-	testName   string
-	hasStage   bool
-	stageGen   uint64
-	hasOutRev  bool
-	outsideRev uint64
-	rewinds    uint64
-	invSeq     uint64
+	setGenSrc    uint8
+	setGen       uint64
+	phase        startHerdPhase
+	curPause     int
+	testName     string
+	winStartNano int64
+	winEndNano   int64
+	hasStage     bool
+	stageGen     uint64
+	hasOutRev    bool
+	outsideRev   uint64
+	rewinds      uint64
+	invSeq       uint64
+	kindInv      uint64
 }
 
 type startHerdCacheKey struct {
@@ -77,19 +80,28 @@ type startHerdFlight struct {
 }
 
 type startHerdMissCache struct {
-	armOnce   sync.Once
-	mu        sync.Mutex
-	invSeq    atomic.Uint64
-	setGenSrc uint8
-	setGen    uint64
-	lastInv   uint64
-	misses    map[startHerdCacheKey]struct{}
-	inFlight  map[startHerdCacheKey]*startHerdFlight
-	foundSeq  map[startHerdCacheKey]int
+	armOnce      sync.Once
+	mu           sync.Mutex
+	invSeq       uint64
+	kindInv      map[models.Kind]uint64
+	setGenSrc    uint8
+	setGen       uint64
+	misses       map[startHerdCacheKey]struct{}
+	inFlight     map[startHerdCacheKey]*startHerdFlight
+	foundSeq     map[startHerdCacheKey]int
+	beforeCommit func(StartHerdMissKey)
 }
 
 type startHerdWindowRewindReader interface {
 	WindowRewinds() (uint64, time.Time)
+}
+
+type startHerdCallViewGoneTeller interface {
+	CallViewGoneWhy() string
+}
+
+type startHerdRoundMovedTeller interface {
+	Moved() string
 }
 
 func startHerdCacheFor(db MockMemDb) (*startHerdMissCache, MockMemDb) {
@@ -128,10 +140,17 @@ func (c *startHerdMissCache) arm(root MockMemDb) {
 	inArm.Store(false)
 }
 
-func (c *startHerdMissCache) invalidateAll() {
-	seq := c.invSeq.Add(1)
+func (c *startHerdMissCache) currentInv(kind models.Kind) (uint64, uint64) {
 	c.mu.Lock()
-	c.lastInv = seq
+	inv := c.invSeq
+	kInv := c.kindInv[kind]
+	c.mu.Unlock()
+	return inv, kInv
+}
+
+func (c *startHerdMissCache) invalidateAll() {
+	c.mu.Lock()
+	c.invSeq++
 	c.misses = nil
 	c.foundSeq = nil
 	c.mu.Unlock()
@@ -142,9 +161,11 @@ func (c *startHerdMissCache) invalidateKind(kind models.Kind) {
 		c.invalidateAll()
 		return
 	}
-	seq := c.invSeq.Add(1)
 	c.mu.Lock()
-	c.lastInv = seq
+	if c.kindInv == nil {
+		c.kindInv = make(map[models.Kind]uint64)
+	}
+	c.kindInv[kind]++
 	for k := range c.misses {
 		if k.kind == kind {
 			delete(c.misses, k)
@@ -158,18 +179,38 @@ func (c *startHerdMissCache) invalidateKind(kind models.Kind) {
 	c.mu.Unlock()
 }
 
-func (c *startHerdMissCache) pruneIfMovedLocked(src uint8, gen, inv uint64) {
-	if c.setGenSrc != src || c.setGen != gen || c.lastInv != inv {
+func (c *startHerdMissCache) isStaleLocked(snap startHerdSnapshot, kind models.Kind) bool {
+	if snap.invSeq != c.invSeq || snap.kindInv != c.kindInv[kind] {
+		return true
+	}
+	if c.setGen != 0 && snap.setGenSrc == c.setGenSrc && snap.setGen < c.setGen {
+		return true
+	}
+	return false
+}
+
+func (c *startHerdMissCache) pruneIfMovedLocked(src uint8, gen uint64) {
+	if c.setGen == 0 {
 		c.setGenSrc = src
 		c.setGen = gen
-		c.lastInv = inv
+		return
+	}
+	if c.setGenSrc == src && gen < c.setGen {
+		return
+	}
+	if c.setGenSrc != src || c.setGen != gen {
+		c.setGenSrc = src
+		c.setGen = gen
 		c.misses = nil
 		c.foundSeq = nil
 	}
 }
 
 func (c *startHerdMissCache) recordMissLocked(key startHerdCacheKey) {
-	c.pruneIfMovedLocked(key.snap.setGenSrc, key.snap.setGen, key.snap.invSeq)
+	if c.isStaleLocked(key.snap, key.kind) {
+		return
+	}
+	c.pruneIfMovedLocked(key.snap.setGenSrc, key.snap.setGen)
 	if c.misses == nil {
 		c.misses = make(map[startHerdCacheKey]struct{})
 	}
@@ -180,8 +221,17 @@ func (c *startHerdMissCache) recordMissLocked(key startHerdCacheKey) {
 	delete(c.foundSeq, key)
 }
 
-func startHerdSnapshotOf(db MockMemDb, kind models.Kind, c *startHerdMissCache) (startHerdSnapshot, bool) {
+func startHerdSnapshotOf(db, root MockMemDb, kind models.Kind, c *startHerdMissCache) (startHerdSnapshot, bool) {
 	if db == nil || c == nil {
+		return startHerdSnapshot{}, false
+	}
+	if UnheldWhy(db) != "" {
+		return startHerdSnapshot{}, false
+	}
+	if gone, ok := db.(startHerdCallViewGoneTeller); ok && gone.CallViewGoneWhy() != "" {
+		return startHerdSnapshot{}, false
+	}
+	if moved, ok := db.(startHerdRoundMovedTeller); ok && moved.Moved() != "" {
 		return startHerdSnapshot{}, false
 	}
 	setGen, hasSetGen := appStartDiskSetGen(db)
@@ -200,16 +250,59 @@ func startHerdSnapshotOf(db MockMemDb, kind models.Kind, c *startHerdMissCache) 
 
 	var phase startHerdPhase
 	var testName string
-	if OutsideTestView(db) {
-		if MarkCallRound(db).BeforeFirstTest() {
-			phase = startHerdPhaseAppStart
+	var winStartNano, winEndNano int64
+	if sv, exact := SequenceViewOf(db); exact {
+		if OutsideTestView(db) {
+			call := MarkCallRound(db)
+			if call.BeforeFirstTest() {
+				phase = startHerdPhaseAppStart
+			} else if call.Read() {
+				phase = startHerdPhaseGap
+			} else if !db.HasFirstTestFired() {
+				phase = startHerdPhaseAppStart
+			} else {
+				phase = startHerdPhaseGap
+			}
 		} else {
-			phase = startHerdPhaseGap
+			if sv.Test == "" {
+				// Transient TrackerAhead / opening-test handoff: never share.
+				return startHerdSnapshot{}, false
+			}
+			phase = startHerdPhaseInTest
+			testName = sv.Test
+			if !sv.Start.IsZero() {
+				winStartNano = sv.Start.UnixNano()
+			}
+			if !sv.End.IsZero() {
+				winEndNano = sv.End.UnixNano()
+			}
 		}
 	} else {
-		phase = startHerdPhaseInTest
-		if sv, exact := SequenceViewOf(db); exact {
-			testName = sv.Test
+		if t, ok := db.(TrackerAheadTeller); ok && t.TrackerAhead() {
+			return startHerdSnapshot{}, false
+		}
+		outside := !db.IsTestWindowActive()
+		if v, ok := db.(OutsideTestViewer); ok {
+			if ov, decided := v.OutsideTestView(); decided {
+				outside = ov
+			}
+		}
+		if outside {
+			if !db.HasFirstTestFired() {
+				phase = startHerdPhaseAppStart
+			} else {
+				phase = startHerdPhaseGap
+			}
+		} else {
+			ws, we := db.CurrentTestWindow()
+			if ws.IsZero() && we.IsZero() {
+				// Non-exact view with no test name and no window bounds
+				// (e.g. per-worker scopedMockDb): never share across scopes.
+				return startHerdSnapshot{}, false
+			}
+			phase = startHerdPhaseInTest
+			winStartNano = ws.UnixNano()
+			winEndNano = we.UnixNano()
 		}
 	}
 
@@ -221,20 +314,29 @@ func startHerdSnapshotOf(db MockMemDb, kind models.Kind, c *startHerdMissCache) 
 	var rewinds uint64
 	if rw, ok := db.(startHerdWindowRewindReader); ok {
 		rewinds, _ = rw.WindowRewinds()
+	} else if root != nil {
+		if rw, ok := root.(startHerdWindowRewindReader); ok {
+			rewinds, _ = rw.WindowRewinds()
+		}
 	}
 
+	invSeq, kindInv := c.currentInv(kind)
+
 	return startHerdSnapshot{
-		setGenSrc:  setGen.src,
-		setGen:     setGen.gen,
-		phase:      phase,
-		curPause:   curPause,
-		testName:   testName,
-		hasStage:   hasStage,
-		stageGen:   stageGen,
-		hasOutRev:  hasOutRev,
-		outsideRev: outsideRev,
-		rewinds:    rewinds,
-		invSeq:     c.invSeq.Load(),
+		setGenSrc:    setGen.src,
+		setGen:       setGen.gen,
+		phase:        phase,
+		curPause:     curPause,
+		testName:     testName,
+		winStartNano: winStartNano,
+		winEndNano:   winEndNano,
+		hasStage:     hasStage,
+		stageGen:     stageGen,
+		hasOutRev:    hasOutRev,
+		outsideRev:   outsideRev,
+		rewinds:      rewinds,
+		invSeq:       invSeq,
+		kindInv:      kindInv,
 	}, true
 }
 
@@ -308,7 +410,7 @@ func RunStartHerdMiss(
 		}
 		return !found, nil
 	}
-	c, _ := startHerdCacheFor(db)
+	c, root := startHerdCacheFor(db)
 	if c == nil {
 		found, perr := probe(ctx)
 		if perr != nil {
@@ -322,7 +424,7 @@ func RunStartHerdMiss(
 		if ctx != nil && ctx.Err() != nil {
 			return false, ctx.Err()
 		}
-		snap, ok := startHerdSnapshotOf(db, key.Kind, c)
+		snap, ok := startHerdSnapshotOf(db, root, key.Kind, c)
 		if !ok {
 			found, perr := probe(ctx)
 			if perr != nil {
@@ -337,7 +439,19 @@ func RunStartHerdMiss(
 		}
 
 		c.mu.Lock()
-		c.pruneIfMovedLocked(snap.setGenSrc, snap.setGen, snap.invSeq)
+		if c.isStaleLocked(snap, key.Kind) {
+			c.mu.Unlock()
+			snapshotRetries++
+			if snapshotRetries > maxStartHerdSnapshotRetries {
+				found, perr := probe(ctx)
+				if perr != nil {
+					return false, perr
+				}
+				return !found, nil
+			}
+			continue
+		}
+		c.pruneIfMovedLocked(snap.setGenSrc, snap.setGen)
 		if _, hit := c.misses[ck]; hit {
 			c.mu.Unlock()
 			return true, nil
@@ -356,7 +470,7 @@ func RunStartHerdMiss(
 			}
 			switch existing.outcome {
 			case startHerdMiss:
-				if after, okAfter := startHerdSnapshotOf(db, key.Kind, c); okAfter && after == snap {
+				if after, okAfter := startHerdSnapshotOf(db, root, key.Kind, c); okAfter && after == snap {
 					return true, nil
 				}
 				snapshotRetries++
@@ -403,19 +517,25 @@ func RunStartHerdMiss(
 				}
 				switch outcome {
 				case startHerdMiss:
-					c.recordMissLocked(ck)
+					if c.isStaleLocked(ck.snap, ck.kind) {
+						outcome = startHerdHandover
+					} else {
+						c.recordMissLocked(ck)
+					}
 				case startHerdFoundOnce:
-					if c.foundSeq == nil {
-						c.foundSeq = make(map[startHerdCacheKey]int)
-					}
-					if len(c.foundSeq) >= maxStartHerdMissEntries {
-						clear(c.foundSeq)
-					}
-					n := c.foundSeq[ck] + 1
-					c.foundSeq[ck] = n
-					flight.consecFound = n
-					if n >= 2 {
-						outcome = startHerdFoundParallel
+					if !c.isStaleLocked(ck.snap, ck.kind) {
+						if c.foundSeq == nil {
+							c.foundSeq = make(map[startHerdCacheKey]int)
+						}
+						if len(c.foundSeq) >= maxStartHerdMissEntries {
+							clear(c.foundSeq)
+						}
+						n := c.foundSeq[ck] + 1
+						c.foundSeq[ck] = n
+						flight.consecFound = n
+						if n >= 2 {
+							outcome = startHerdFoundParallel
+						}
 					}
 				}
 				flight.outcome = outcome
@@ -434,8 +554,14 @@ func RunStartHerdMiss(
 				outcome = startHerdFoundOnce
 				return
 			}
-			if after, okAfter := startHerdSnapshotOf(db, key.Kind, c); okAfter && after == snap {
+			if after, okAfter := startHerdSnapshotOf(db, root, key.Kind, c); okAfter && after == snap {
 				outcome = startHerdMiss
+				c.mu.Lock()
+				hook := c.beforeCommit
+				c.mu.Unlock()
+				if hook != nil {
+					hook(key)
+				}
 			} else {
 				outcome = startHerdHandover
 			}
