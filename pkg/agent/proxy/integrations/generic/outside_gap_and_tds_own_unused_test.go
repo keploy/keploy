@@ -106,6 +106,29 @@ func mkTDSDateTime2GapSelect(col string, t time.Time) []byte {
 	return mkCand2TDSMultiPacket(0x03, body, 4096)
 }
 
+func mkTDSCompactDateLiteralGapSelect(dateLiteral string) []byte {
+	sql := "SELECT id, order_code, payload_digest, status_flag FROM dbo.daily_orders WHERE tenant_scope = N'prod-us-east' AND OrderDate >= '" + dateLiteral + "' ORDER BY id ASC"
+	return mkCand2TDSMultiPacket(0x01, mkCand2UTF16LE(sql), 4096)
+}
+
+func mkTDSIntegerDateKeyGapSelect(dateKey int32) []byte {
+	body := mkCand2RPCProcHeader(10) // sp_executesql
+	sql := "SELECT id, metric_name, payload_digest, status_flag FROM dbo.fact_daily_metrics WHERE tenant_scope = N'prod-us-east' AND DateKey >= @p0 ORDER BY id ASC"
+	body = append(body, mkCand2RPCNVarCharParam(sql)...)
+	body = append(body, mkCand2RPCNVarCharParam("@p0 int")...)
+	name := mkCand2UTF16LE("@p0")
+	body = append(body, byte(len(name)/2))
+	body = append(body, name...)
+	body = append(body, 0x00) // status flags
+	body = append(body, 0x26) // INTNTYPE
+	body = append(body, 0x04) // max len 4
+	body = append(body, 0x04) // actual len 4
+	var buf [4]byte
+	binary.LittleEndian.PutUint32(buf[:], uint32(dateKey))
+	body = append(body, buf[:]...)
+	return mkCand2TDSMultiPacket(0x03, body, 4096)
+}
+
 func mkTDSQuartzTicksPoll(ticks int64) []byte {
 	body := mkCand2RPCProcHeader(10)
 	body = append(body, mkCand2RPCNVarCharParam("SELECT TOP (10) TRIGGER_NAME, TRIGGER_GROUP, NEXT_FIRE_TIME, PRIORITY FROM dbo.QRTZ_TRIGGERS WHERE SCHED_NAME = N'DefaultQuartzScheduler' AND TRIGGER_STATE = N'WAITING' AND NEXT_FIRE_TIME <= @p1 ORDER BY NEXT_FIRE_TIME ASC")...)
@@ -221,6 +244,39 @@ func TestGeneric_OutsideGapAfterTest1_AnswersUnclearAndAppMadeReadsBesideRelease
 		liveNow = time.Date(2026, 12, 27, 10, 2, 45, 0, time.UTC)
 		defer func() { liveNow = prevLiveNow }()
 		runReleasedAndExact(t, "tds-minute-rounded-time", rec, live, []byte("JOBS-EMPTY"))
+	})
+
+	t.Run("tds_gap_select_compact_date_literal_yyyymmdd_another_day", func(t *testing.T) {
+		// ADO.NET / Dapper worker polling WHERE OrderDate >= '20261220'
+		// (ToString("yyyyMMdd"), 7 days before record) replayed on another day.
+		rec := mkTDSCompactDateLiteralGapSelect("20261220")
+		live := mkTDSCompactDateLiteralGapSelect("20261221")
+		prevLiveNow := liveNow
+		liveNow = recAt.Add(28*time.Hour + 30*time.Minute)
+		defer func() { liveNow = prevLiveNow }()
+		runReleasedAndExact(t, "tds-compact-date-literal", rec, live, []byte("ORDERS-EMPTY"))
+	})
+
+	t.Run("tds_gap_select_integer_datekey_yyyymmdd_another_day", func(t *testing.T) {
+		// Reporting worker polling WHERE DateKey >= @p0 with integer 20261220
+		// replayed on another day as 20261221 (verdict Unclear).
+		rec := mkTDSIntegerDateKeyGapSelect(20261220)
+		live := mkTDSIntegerDateKeyGapSelect(20261221)
+		prevLiveNow := liveNow
+		liveNow = recAt.Add(28*time.Hour + 30*time.Minute)
+		defer func() { liveNow = prevLiveNow }()
+		runReleasedAndExact(t, "tds-int-datekey", rec, live, []byte("METRICS-EMPTY"))
+	})
+
+	t.Run("tds_gap_select_text_minute_without_seconds_40s_later", func(t *testing.T) {
+		// SQL text literal cut to the minute without seconds ('2026-12-27 10:00'
+		// vs '2026-12-27 10:02' at second 45, >10s behind live clock).
+		rec := mkTDSCompactDateLiteralGapSelect("2026-12-27 10:00")
+		live := mkTDSCompactDateLiteralGapSelect("2026-12-27 10:02")
+		prevLiveNow := liveNow
+		liveNow = time.Date(2026, 12, 27, 10, 2, 45, 0, time.UTC)
+		defer func() { liveNow = prevLiveNow }()
+		runReleasedAndExact(t, "tds-text-minute-no-sec", rec, live, []byte("ORDERS-EMPTY"))
 	})
 
 	t.Run("tds_gap_select_with_different_uuid_still_refused_after_test_1", func(t *testing.T) {

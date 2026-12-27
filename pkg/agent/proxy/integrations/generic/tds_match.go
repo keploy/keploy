@@ -2364,12 +2364,19 @@ func tdsSetUUIDBelongsToOtherMock(db integrations.MockMemDb, echo *genericDynami
 	echo.mu.Unlock()
 	if !scanned {
 		built := make(map[string]string, 64)
+		loadErr := false
+		// Capping at maxTDSSetUUIDOwners still marks the walk scanned on a
+		// whole, error-free pass so giant sets do not re-walk on every call.
 		whole, rangeErr := integrations.RangeAllRecordedSetRequestsOnly(db, func(name string, load func() (*models.Mock, error)) bool {
 			if len(built) >= maxTDSSetUUIDOwners {
 				return false
 			}
 			mk, err := load()
-			if err != nil || mk == nil || mk.Kind != models.GENERIC || len(mk.Spec.GenericRequests) == 0 {
+			if err != nil {
+				loadErr = true
+				return true
+			}
+			if mk == nil || mk.Kind != models.GENERIC || len(mk.Spec.GenericRequests) == 0 {
 				return true
 			}
 			raw, ok := recordedPayloadsBytes(mk.Spec.GenericRequests, maxGenericDynamicValBytes)
@@ -2393,7 +2400,7 @@ func tdsSetUUIDBelongsToOtherMock(db integrations.MockMemDb, echo *genericDynami
 			return true
 		})
 		echo.mu.Lock()
-		if echo.epoch == echoEpoch && whole && rangeErr == nil {
+		if echo.epoch == echoEpoch && whole && rangeErr == nil && !loadErr {
 			if !echo.tdsSetUUIDScanned {
 				echo.tdsSetUUIDOwners = built
 				echo.tdsSetUUIDScanned = true
