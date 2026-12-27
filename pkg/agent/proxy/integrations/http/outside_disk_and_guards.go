@@ -744,8 +744,11 @@ func requestHasOutsideLoginOrEphemeralKey(input *req) bool {
 	if bodyHasLoginOrSTSContext(input.body) {
 		return true
 	}
-	if len(input.body) > 0 {
-		low := strings.ToLower(string(input.body))
+	hasEphemeralNeedle := func(s string) bool {
+		if len(s) == 0 {
+			return false
+		}
+		low := strings.ToLower(s)
 		for _, needle := range []string{
 			"nonce", "request_id", "requestid", "req_id", "reqid",
 			"trace_id", "traceid", "correlation_id", "correlationid",
@@ -756,6 +759,13 @@ func requestHasOutsideLoginOrEphemeralKey(input *req) bool {
 				return true
 			}
 		}
+		return false
+	}
+	if len(input.body) > 0 && hasEphemeralNeedle(string(input.body)) {
+		return true
+	}
+	if input.url != nil && len(input.url.RawQuery) > 0 && hasEphemeralNeedle(input.url.RawQuery) {
+		return true
 	}
 	for k := range input.header {
 		lk := strings.ToLower(k)
@@ -1221,23 +1231,26 @@ func outsideReadCannotMatchDifferentPath(ctx context.Context, mockDb integration
 	if envrewrite.Active(ctx) || len(urlNoise) > 0 || httpSetMayHaveRedactedURL(mockDb) {
 		return false
 	}
-	if requestHasClockDateOrTime(input) {
+	if requestHasClockDateOrTime(input) || requestHasOutsideLoginOrEphemeralKey(input) || queryHasAppMintedIDValue(input.url.RawQuery) {
 		return false
 	}
-	if pathHasAppMintedIDSegment(input.url.Path) || queryHasAppMintedIDValue(input.url.RawQuery) {
-		// In gaps between tests, outside reads run clock-only (UUID/ObjectId/
-		// ULID/32-hex path or query diffs are never excused without a clock
-		// diff, URL noise, or redacted URL slot).
+	if pathHasAppMintedIDSegment(input.url.Path) {
+		cm := httpCohortMetaOf(mockDb, httpWindowCoarseKey(input.method, input.url.Path))
+		if cm == nil {
+			return false
+		}
+		// In gaps between tests, outside reads run clock-only (path UUID/
+		// ObjectId/ULID/32-hex diffs are never excused unless the cohort holds
+		// clocks, noise-marked/redacted URLs, or login/receipt markers).
 		if isOutsideCallInGap(mockDb) {
-			return true
+			return (cm.flags & (httpCohortHasClock | httpCohortHasNoiseOrRedacted | httpCohortHasDataFreeOrLogin)) == 0
 		}
 		// Before the first test, if the coarse cohort holds >=2 distinct
 		// paths and zero recordings carry app-minted ID segments, clocks,
 		// noise/redacted URLs, or login/receipt markers (e.g. plain numeric
 		// IDs /items/100001..130000), a live UUID/ULID/ObjectId cannot match
 		// any different-path recording in that cohort.
-		cm := httpCohortMetaOf(mockDb, httpWindowCoarseKey(input.method, input.url.Path))
-		if cm != nil && cm.distinctExactPaths >= 2 &&
+		if cm.distinctExactPaths >= 2 &&
 			(cm.flags&(httpCohortHasAppMintedPath|httpCohortHasClock|httpCohortHasNoiseOrRedacted|httpCohortHasDataFreeOrLogin)) == 0 {
 			return true
 		}

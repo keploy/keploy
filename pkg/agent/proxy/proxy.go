@@ -7518,6 +7518,13 @@ func (p *Proxy) SetExactPoolWindow(w *ExactPoolWindow) error {
 	return p.stageOn("exactPoolWindow", func(m *MockManager) { m.SetExactPoolWindow(w) })
 }
 
+// SetRecordedSetGlobalMeta installs (or clears when meta == nil) the
+// authoritative whole-set WindowIngestAccumulator metadata merged across every
+// disk store and resident slice of the staged test set.
+func (p *Proxy) SetRecordedSetGlobalMeta(meta map[models.Kind]any) error {
+	return p.stageOn("recordedSetGlobalMeta", func(m *MockManager) { m.SetRecordedSetGlobalMeta(meta) })
+}
+
 // ResetExactPoolWindowForKeptLearning clears lazily admitted pool mocks on the
 // active MockManager so retry cycles re-decode through disk.SetOnLoad(kept.Into)
 // without detaching ExactPoolWindow.

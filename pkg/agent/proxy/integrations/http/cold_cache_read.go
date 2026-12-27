@@ -961,9 +961,14 @@ func (h *HTTP) hasRoutePathInRecordedSet(input *req, livePath string, mockDb int
 			target := strings.Join(input.header.Values(amzTargetHeader), ",")
 			reqKeys := RequestKeysOf(input.method, livePath, target, false)
 			found := false
+			loadFailed := false
 			usedIdx, rErr := integrations.RangeRecordedSetByKeys(mockDb, models.HTTP, reqKeys, func(_ string, load func() (*models.Mock, error)) bool {
 				m, loadErr := load()
-				if loadErr != nil || m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil {
+				if loadErr != nil {
+					loadFailed = true
+					return false
+				}
+				if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil {
 					return true
 				}
 				if string(m.Spec.HTTPReq.Method) != input.method {
@@ -975,7 +980,7 @@ func (h *HTTP) hasRoutePathInRecordedSet(input *req, livePath string, mockDb int
 				}
 				return true
 			})
-			if usedIdx && rErr == nil {
+			if usedIdx && rErr == nil && !loadFailed {
 				return found
 			}
 		}

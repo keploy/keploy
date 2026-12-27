@@ -36,6 +36,8 @@ type httpCohortMeta struct {
 	distinctExactPaths uint8
 	flags              uint8
 	firstExactPath     string
+	hasKeyOrderSig     bool
+	keyOrderSig        uint64
 	bodyHashesComplete bool
 	bodyHashes         map[uint64]struct{}
 }
@@ -120,29 +122,18 @@ func httpPathOrQueryMayMatchAppMintedID(path, rawQuery string) bool {
 	return false
 }
 
-// canonicalPlainBodyHash returns a deterministic FNV-1a-64 digest for empty
-// bodies, non-JSON plain bodies (trimmed), and flat JSON objects (sorting
-// key-value pairs so key-order permutations hash identically). Nested JSON
-// objects/arrays, escapes, floats, or bodies over httpWindowMaxBodyKeyBytes
-// return (0, false) so callers stay fail-closed.
-func canonicalPlainBodyHash(body []byte) (uint64, bool) {
+// canonicalPlainBodyHash returns a deterministic FNV-1a-64 digest and an exact
+// ordered-key signature ONLY for flat JSON objects (no nested objects/arrays,
+// no escapes, no floats, <= httpWindowMaxBodyKeyBytes). Every non-JSON body
+// (multipart, form, XML, plain text, empty) returns (0, 0, false) so callers
+// stay strictly fail-closed and match plainFlatJSONObjectDiffers semantics.
+func canonicalPlainBodyHash(body []byte) (bodyHash uint64, keyOrderSig uint64, ok bool) {
 	if len(body) > httpWindowMaxBodyKeyBytes {
-		return 0, false
+		return 0, 0, false
 	}
 	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) == 0 {
-		return 0, true
-	}
-	if trimmed[0] == '[' {
-		return 0, false
-	}
-	if trimmed[0] != '{' {
-		h := fnv.New64a()
-		_, _ = h.Write(trimmed)
-		return h.Sum64(), true
-	}
-	if len(trimmed) < 2 || trimmed[len(trimmed)-1] != '}' {
-		return 0, false
+	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
+		return 0, 0, false
 	}
 	i := 1
 	skipWS := func() {
@@ -190,41 +181,45 @@ func canonicalPlainBodyHash(body []byte) (uint64, bool) {
 		}
 		return trimmed[start:i], true
 	}
-	type kv struct {
-		k []byte
-		v []byte
-	}
-	var pairs []kv
+	bh := fnv.New64a()
+	kh := fnv.New64a()
+	pairCount := 0
 	for {
 		skipWS()
 		if i >= len(trimmed) {
-			return 0, false
+			return 0, 0, false
 		}
 		if trimmed[i] == '}' {
 			i++
 			if i != len(trimmed) {
-				return 0, false
+				return 0, 0, false
 			}
 			break
 		}
 		k, okK := readQuoted()
 		if !okK {
-			return 0, false
+			return 0, 0, false
 		}
 		skipWS()
 		if i >= len(trimmed) || trimmed[i] != ':' {
-			return 0, false
+			return 0, 0, false
 		}
 		i++
 		skipWS()
 		v, okV := readPlainScalar()
 		if !okV {
-			return 0, false
+			return 0, 0, false
 		}
-		pairs = append(pairs, kv{k: k, v: v})
+		pairCount++
+		_, _ = kh.Write(k)
+		_, _ = kh.Write([]byte{0})
+		_, _ = bh.Write(k)
+		_, _ = bh.Write([]byte{':'})
+		_, _ = bh.Write(v)
+		_, _ = bh.Write([]byte{0})
 		skipWS()
 		if i >= len(trimmed) {
-			return 0, false
+			return 0, 0, false
 		}
 		if trimmed[i] == ',' {
 			i++
@@ -233,23 +228,16 @@ func canonicalPlainBodyHash(body []byte) (uint64, bool) {
 		if trimmed[i] == '}' {
 			i++
 			if i != len(trimmed) {
-				return 0, false
+				return 0, 0, false
 			}
 			break
 		}
-		return 0, false
+		return 0, 0, false
 	}
-	sort.Slice(pairs, func(a, b int) bool {
-		return bytes.Compare(pairs[a].k, pairs[b].k) < 0
-	})
-	h := fnv.New64a()
-	for _, p := range pairs {
-		_, _ = h.Write(p.k)
-		_, _ = h.Write([]byte{':'})
-		_, _ = h.Write(p.v)
-		_, _ = h.Write([]byte{0})
+	if pairCount == 0 {
+		return 0, 0, false
 	}
-	return h.Sum64(), true
+	return bh.Sum64(), kh.Sum64(), true
 }
 
 func (a *httpWindowMetaAccumulator) recordCohort(key, normExactPath string, flags uint8, trackBody bool, body []byte) {
@@ -271,15 +259,24 @@ func (a *httpWindowMetaAccumulator) recordCohort(key, normExactPath string, flag
 	} else if cm.distinctExactPaths == 1 && cm.firstExactPath != normExactPath {
 		cm.distinctExactPaths = 2
 		cm.firstExactPath = ""
+		cm.bodyHashesComplete = false
+		cm.bodyHashes = nil
 	}
 	cm.count++
 	cm.flags |= flags
 	if trackBody && cm.bodyHashesComplete {
-		bh, okBH := canonicalPlainBodyHash(body)
+		bh, kSig, okBH := canonicalPlainBodyHash(body)
 		if !okBH {
 			cm.bodyHashesComplete = false
 			cm.bodyHashes = nil
+		} else if cm.hasKeyOrderSig && cm.keyOrderSig != kSig {
+			cm.bodyHashesComplete = false
+			cm.bodyHashes = nil
 		} else {
+			if !cm.hasKeyOrderSig {
+				cm.hasKeyOrderSig = true
+				cm.keyOrderSig = kSig
+			}
 			if cm.bodyHashes == nil {
 				cm.bodyHashes = make(map[uint64]struct{}, 8)
 			}
@@ -337,7 +334,7 @@ func (a *httpWindowMetaAccumulator) Add(m *models.Mock) {
 	if len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 || mockHasRedactedURLSlot(m) || mockMayHaveMaskedURL(m) || hasVariables(m) {
 		flags |= httpCohortHasNoiseOrRedacted
 	}
-	if isHTTPPureReceiptResponse(m.Spec.HTTPResp) || mockHasOutsideLoginHeader(m) || bodyHasLoginOrSTSContext([]byte(m.Spec.HTTPReq.Body)) {
+	if isHTTPPureReceiptResponse(m.Spec.HTTPResp) || mockHasOutsideLoginHeader(m) || (len(m.Spec.HTTPReq.Body) > 0 && bodyHasLoginOrSTSContextFast(m.Spec.HTTPReq.Body)) {
 		flags |= httpCohortHasDataFreeOrLogin
 	}
 	normExact := normalizeExactPath(path)
@@ -356,11 +353,18 @@ func (a *httpWindowMetaAccumulator) Add(m *models.Mock) {
 	a.recordCohort(coarseKey, normExact, flags, trackBody, []byte(m.Spec.HTTPReq.Body))
 }
 
+func isUUIDShaped36(s string) bool {
+	return len(s) == 36 && s[8] == '-' && s[13] == '-' && s[18] == '-' && s[23] == '-'
+}
+
 func pathHasClockOrDateHint(path string) bool {
 	if strings.ContainsRune(path, ':') {
 		return true
 	}
 	for _, seg := range pathSegments(path) {
+		if isAppMintedIDToken(seg) || isUUIDShaped36(seg) {
+			continue
+		}
 		if len(seg) >= 8 && strings.ContainsRune(seg, '-') {
 			digits := 0
 			for i := 0; i < len(seg); i++ {
@@ -434,8 +438,231 @@ func mockHasOutsideLoginHeader(m *models.Mock) bool {
 	return false
 }
 
+func asciiContainsFold(s, needleLower string) bool {
+	nl := len(needleLower)
+	if nl == 0 || len(s) < nl {
+		return false
+	}
+	first := needleLower[0]
+	firstUpper := first
+	if first >= 'a' && first <= 'z' {
+		firstUpper = first - ('a' - 'A')
+	}
+	limit := len(s) - nl
+	for i := 0; i <= limit; i++ {
+		c := s[i]
+		if c != first && c != firstUpper {
+			continue
+		}
+		match := true
+		for j := 1; j < nl; j++ {
+			b := s[i+j]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if b != needleLower[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+// bodyHasLoginOrSTSContextFast performs a zero-allocation ASCII case-insensitive
+// check for login/OAuth/STS body keywords during DiskMocks.Add.
+func bodyHasLoginOrSTSContextFast(body string) bool {
+	if len(body) < 5 {
+		return false
+	}
+	for _, kw := range []string{
+		"grant_type", "client_secret", "refresh_token", "access_token",
+		"id_token", "password", "assertion", "webidentitytoken",
+		"assumerole", "sessiontoken", "token", "secret", "credential",
+		"nonce", "csrf", "request_id", "requestid", "trace_id", "traceid",
+	} {
+		if asciiContainsFold(body, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *httpWindowMetaAccumulator) Result() any {
 	return &a.meta
+}
+
+func cloneHTTPGlobalPoolMeta(src *httpGlobalPoolMeta) *httpGlobalPoolMeta {
+	if src == nil {
+		return &newHTTPWindowMetaAccumulator().meta
+	}
+	cp := &httpGlobalPoolMeta{
+		hasRedactedURL:  src.hasRedactedURL,
+		hasLoginWall:    src.hasLoginWall,
+		hostsComplete:   src.hostsComplete,
+		cohortsComplete: src.cohortsComplete,
+		exactSketch:     src.exactSketch,
+	}
+	if src.hostsComplete && len(src.hosts) > 0 {
+		cp.hosts = make(map[string]struct{}, len(src.hosts))
+		for h := range src.hosts {
+			cp.hosts[h] = struct{}{}
+		}
+	} else if src.hostsComplete {
+		cp.hosts = make(map[string]struct{}, 4)
+	}
+	if src.cohortsComplete && len(src.cohorts) > 0 {
+		cp.cohorts = make(map[string]*httpCohortMeta, len(src.cohorts))
+		for k, cm := range src.cohorts {
+			if cm == nil {
+				continue
+			}
+			cmCp := &httpCohortMeta{
+				count:              cm.count,
+				distinctExactPaths: cm.distinctExactPaths,
+				flags:              cm.flags,
+				firstExactPath:     cm.firstExactPath,
+				hasKeyOrderSig:     cm.hasKeyOrderSig,
+				keyOrderSig:        cm.keyOrderSig,
+				bodyHashesComplete: cm.bodyHashesComplete,
+			}
+			if cm.bodyHashesComplete && len(cm.bodyHashes) > 0 {
+				cmCp.bodyHashes = make(map[uint64]struct{}, len(cm.bodyHashes))
+				for bh := range cm.bodyHashes {
+					cmCp.bodyHashes[bh] = struct{}{}
+				}
+			}
+			cp.cohorts[k] = cmCp
+		}
+	} else if src.cohortsComplete {
+		cp.cohorts = make(map[string]*httpCohortMeta, 8)
+	}
+	return cp
+}
+
+// MergeWindowMeta implements integrations.MergeableWindowMeta, returning a new
+// immutable *httpGlobalPoolMeta combining m with other across two DiskMocks
+// stores (per-test + session).
+func (m *httpGlobalPoolMeta) MergeWindowMeta(other any) any {
+	o, ok := other.(*httpGlobalPoolMeta)
+	if !ok || o == nil {
+		return cloneHTTPGlobalPoolMeta(m)
+	}
+	out := cloneHTTPGlobalPoolMeta(m)
+	out.hasRedactedURL = out.hasRedactedURL || o.hasRedactedURL
+	out.hasLoginWall = out.hasLoginWall || o.hasLoginWall
+	for i := range out.exactSketch {
+		sum := int(out.exactSketch[i]) + int(o.exactSketch[i])
+		if sum > 255 {
+			sum = 255
+		}
+		out.exactSketch[i] = uint8(sum)
+	}
+	if !out.hostsComplete || !o.hostsComplete {
+		out.hostsComplete = false
+		out.hosts = nil
+	} else {
+		for h := range o.hosts {
+			if _, exists := out.hosts[h]; !exists {
+				if len(out.hosts) >= httpMetaMaxHosts {
+					out.hostsComplete = false
+					out.hosts = nil
+					break
+				}
+				out.hosts[h] = struct{}{}
+			}
+		}
+	}
+	if !out.cohortsComplete || !o.cohortsComplete {
+		out.cohortsComplete = false
+		out.cohorts = nil
+	} else {
+		for k, ocm := range o.cohorts {
+			if ocm == nil {
+				continue
+			}
+			ecm, exists := out.cohorts[k]
+			if !exists {
+				if len(out.cohorts) >= httpMetaMaxCohorts {
+					out.cohortsComplete = false
+					out.cohorts = nil
+					break
+				}
+				cmCp := &httpCohortMeta{
+					count:              ocm.count,
+					distinctExactPaths: ocm.distinctExactPaths,
+					flags:              ocm.flags,
+					firstExactPath:     ocm.firstExactPath,
+					hasKeyOrderSig:     ocm.hasKeyOrderSig,
+					keyOrderSig:        ocm.keyOrderSig,
+					bodyHashesComplete: ocm.bodyHashesComplete,
+				}
+				if ocm.bodyHashesComplete && len(ocm.bodyHashes) > 0 {
+					cmCp.bodyHashes = make(map[uint64]struct{}, len(ocm.bodyHashes))
+					for bh := range ocm.bodyHashes {
+						cmCp.bodyHashes[bh] = struct{}{}
+					}
+				}
+				out.cohorts[k] = cmCp
+				continue
+			}
+			ecm.count += ocm.count
+			ecm.flags |= ocm.flags
+			if ecm.distinctExactPaths >= 2 || ocm.distinctExactPaths >= 2 || ecm.firstExactPath != ocm.firstExactPath {
+				ecm.distinctExactPaths = 2
+				ecm.firstExactPath = ""
+				ecm.bodyHashesComplete = false
+				ecm.bodyHashes = nil
+			} else if ecm.bodyHashesComplete {
+				if !ocm.bodyHashesComplete || (ecm.hasKeyOrderSig && ocm.hasKeyOrderSig && ecm.keyOrderSig != ocm.keyOrderSig) {
+					ecm.bodyHashesComplete = false
+					ecm.bodyHashes = nil
+				} else {
+					if !ecm.hasKeyOrderSig && ocm.hasKeyOrderSig {
+						ecm.hasKeyOrderSig = true
+						ecm.keyOrderSig = ocm.keyOrderSig
+					}
+					for bh := range ocm.bodyHashes {
+						if ecm.bodyHashes == nil {
+							ecm.bodyHashes = make(map[uint64]struct{}, len(ocm.bodyHashes))
+						}
+						if _, has := ecm.bodyHashes[bh]; !has {
+							if len(ecm.bodyHashes) >= httpMetaMaxBodyHashes {
+								ecm.bodyHashesComplete = false
+								ecm.bodyHashes = nil
+								break
+							}
+							ecm.bodyHashes[bh] = struct{}{}
+						}
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+// WithExtraMocks implements integrations.MergeableWindowMeta, returning a new
+// immutable *httpGlobalPoolMeta incorporating resident off-disk HTTP mocks.
+func (m *httpGlobalPoolMeta) WithExtraMocks(mocks []*models.Mock) any {
+	hasHTTP := false
+	for _, mk := range mocks {
+		if mk != nil && mk.Kind == models.HTTP && mk.Spec.HTTPReq != nil {
+			hasHTTP = true
+			break
+		}
+	}
+	if !hasHTTP {
+		return m
+	}
+	acc := &httpWindowMetaAccumulator{meta: *cloneHTTPGlobalPoolMeta(m)}
+	for _, mk := range mocks {
+		acc.Add(mk)
+	}
+	return &acc.meta
 }
 
 func httpGlobalPoolMetaOf(mockDb integrations.MockMemDb) (*httpGlobalPoolMeta, bool) {
@@ -514,8 +741,8 @@ func httpGapExactBodyDefinitelyAbsent(ctx context.Context, mockDb integrations.M
 	if (em.flags & (httpCohortHasClock | httpCohortHasNoiseOrRedacted | httpCohortHasDataFreeOrLogin)) != 0 {
 		return false
 	}
-	bh, okBH := canonicalPlainBodyHash(input.body)
-	if !okBH {
+	bh, kSig, okBH := canonicalPlainBodyHash(input.body)
+	if !okBH || !em.hasKeyOrderSig || em.keyOrderSig != kSig {
 		return false
 	}
 	_, exists := em.bodyHashes[bh]

@@ -51,6 +51,7 @@ type httpRefusalCache struct {
 func (c *httpRefusalCache) clear() {
 	c.mutVer.Add(1)
 	c.mu.Lock()
+	c.hooked = false
 	c.entries = nil
 	c.emptyCohorts = nil
 	c.mu.Unlock()

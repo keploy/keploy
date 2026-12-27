@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -140,6 +141,7 @@ func mountNeverRecordedSet(t *testing.T, mm *proxy.MockManager, disk *proxy.Disk
 		t.Fatal(err)
 	}
 	mm.SetExactPoolWindow(pw)
+	mm.SetRecordedDiskStores([]*proxy.DiskMocks{disk}, pinnedMocks)
 	mm.SetRecordedOfKind(disk.RangeKind)
 	mm.SetRecordingSource(disk.RangeKeys)
 	mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
@@ -465,13 +467,410 @@ func TestHTTPNeverRecorded_NeverRecorded_RefusalReportParityAndSetReset(t *testi
 
 	// 2. Stage set 2 on the SAME MockManager with identical rec-00000.. names,
 	//    this time containing /v1/items/999888 -> cache MUST have cleared on
-	//    restage so /v1/items/999888 now answers 200.
+	//    1st restage so /v1/items/999888 now answers 200.
 	disk2, poolNames2, pinned2, wins2, ts2, te2 := buildNeverRecordedDiskAndPool(t, 6000, false, "/v1/items/999888")
 	mountNeverRecordedSet(t, mm, disk2, poolNames2, pinned2, wins2, ts2, te2, "set2-gap-0")
 	stSet2, _ := sendHTTPWireNeverRecorded(t, h, mm, http.MethodGet, "http://api.internal/v1/items/999888", "")
 	if stSet2 != http.StatusOK {
 		t.Fatalf("set 2 call for newly recorded /v1/items/999888 got status=%d, want 200 (stale refusal cache!)", stSet2)
 	}
+	// Trigger a refusal in set 2 so the refusal cache re-arms WhenRestaged.
+	if stMiss2, _ := sendHTTPWireNeverRecorded(t, h, mm, http.MethodGet, "http://api.internal/v1/items/999777", ""); stMiss2 == http.StatusOK {
+		t.Fatalf("set 2 never-recorded /v1/items/999777 unexpectedly answered 200")
+	}
+
+	// 3. Stage set 3 (2nd restage on the SAME MockManager) containing
+	//    /v1/items/999777 -> WhenRestaged MUST fire again (not one-shot) and
+	//    answer 200.
+	disk3, poolNames3, pinned3, wins3, ts3, te3 := buildNeverRecordedDiskAndPool(t, 6000, false, "/v1/items/999777")
+	mountNeverRecordedSet(t, mm, disk3, poolNames3, pinned3, wins3, ts3, te3, "set3-gap-0")
+	stSet3, _ := sendHTTPWireNeverRecorded(t, h, mm, http.MethodGet, "http://api.internal/v1/items/999777", "")
+	if stSet3 != http.StatusOK {
+		t.Fatalf("set 3 (2nd restage) call for /v1/items/999777 got status=%d, want 200 (one-shot WhenRestaged leak!)", stSet3)
+	}
+}
+
+func TestHTTPNeverRecorded_TwoStoreMergedMeta(t *testing.T) {
+	httpparser.SetURLRedaction(func(site httpparser.URLRedactionSite, live string) (string, bool) {
+		if live == "two-store-secret" {
+			return "REDACT:two-store-secret", true
+		}
+		return "", false
+	})
+	t.Cleanup(func() { httpparser.SetURLRedaction(nil) })
+
+	base := time.Date(2026, 12, 27, 2, 0, 0, 0, time.UTC)
+	testStart := base.Add(10 * time.Minute)
+	testEnd := testStart.Add(10 * time.Minute)
+
+	// Per-test disk store holds billing host, login-wall header, and a
+	// redacted URL recording.
+	diskPT, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = diskPT.Close() })
+	diskPT.SetIndexBudget(8 << 20)
+	diskPT.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+	billingMock := makeHTTPWindowMock("pt-billing-1", "POST", "http://billing.internal/charge", `{"charged":true}`, testStart.Add(time.Second))
+	billingMock.Spec.HTTPReq.Header = map[string]string{
+		"Host":          "billing.internal",
+		"Authorization": "Bearer user-alice",
+		"Content-Type":  "application/json",
+	}
+	billingMock.Spec.HTTPReq.Body = `{"amount":10}`
+	billingMock.Spec.HTTPResp.Header = map[string]string{"Content-Length": "16", "Content-Type": "application/json"}
+	billingMock.TestModeInfo.Lifetime = models.LifetimePerTest
+	if err := diskPT.Add(billingMock); err != nil {
+		t.Fatal(err)
+	}
+	redactedMock := makeHTTPWindowMock("pt-redacted-1", "GET", "http://audit.internal/items/REDACT:two-store-secret", `{"redacted":true}`, testStart.Add(2*time.Second))
+	redactedMock.Spec.HTTPReq.Header = map[string]string{"Host": "audit.internal"}
+	redactedMock.Spec.HTTPResp.Header = map[string]string{"Content-Length": "17", "Content-Type": "application/json"}
+	redactedMock.Noise = []string{"^REDACT:two-store-secret$"}
+	redactedMock.TestModeInfo.Lifetime = models.LifetimePerTest
+	if err := diskPT.Add(redactedMock); err != nil {
+		t.Fatal(err)
+	}
+	if err := diskPT.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	diskPT.Finalize()
+
+	// Session disk store holds ONLY audit.internal outside-every-test POST /events
+	// (no billing host, no login-wall header, no redacted URLs).
+	diskSess, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = diskSess.Close() })
+	diskSess.SetIndexBudget(8 << 20)
+	diskSess.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+	auditMock := makeHTTPWindowMock("sess-audit-1", "POST", "http://audit.internal/events", `{"audit":"ok"}`, base.Add(time.Second))
+	auditMock.Spec.HTTPReq.Header = map[string]string{"Host": "audit.internal", "Content-Type": "application/json"}
+	auditMock.Spec.HTTPReq.Body = `{"event_id":"11111111-1111-4111-8111-111111111111"}`
+	auditMock.Spec.HTTPResp.Header = map[string]string{"Content-Length": "14", "Content-Type": "application/json"}
+	auditMock.TestModeInfo.Lifetime = models.LifetimeSession
+	auditMock.TestModeInfo.Consume = models.ConsumeReuse
+	if err := diskSess.Add(auditMock); err != nil {
+		t.Fatal(err)
+	}
+	if err := diskSess.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	diskSess.Finalize()
+
+	twoStoreKind := func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error {
+		stopped := false
+		if err := diskPT.RangeKind(kind, func(name string, load func() (*models.Mock, error)) bool {
+			if !visit(name, load) {
+				stopped = true
+				return false
+			}
+			return true
+		}); err != nil || stopped {
+			return err
+		}
+		return diskSess.RangeKind(kind, visit)
+	}
+
+	// Case A: external two-store SetRecordedOfKind wired WITHOUT
+	// SetRecordedDiskStores -> WindowGlobalPoolMeta MUST fail closed (nil),
+	// never treating diskSess alone as the complete set.
+	pwUnmerged, err := proxy.NewExactPoolWindow(diskSess, 16<<20, []string{"sess-audit-1"}, false, testStart, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mmUnmerged := proxy.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mmUnmerged.Close)
+	mmUnmerged.SetExactPoolWindow(pwUnmerged)
+	mmUnmerged.SetRecordedOfKind(twoStoreKind)
+	mmUnmerged.SetMocksWithWindow(nil, nil, models.BaseTime, testEnd.Add(time.Hour))
+	if meta := mmUnmerged.WindowGlobalPoolMeta(models.HTTP); meta != nil {
+		t.Fatalf("expected fail-closed nil WindowGlobalPoolMeta when external two-store source lacks SetRecordedDiskStores, got %T", meta)
+	}
+
+	// Case B: both stores merged via SetRecordedDiskStores -> billing.internal
+	// from diskPT is KNOWN, so a gap POST http://billing.internal/events with a
+	// new UUID MUST NOT steal audit.internal's POST /events recording.
+	pwMerged, err := proxy.NewExactPoolWindow(diskSess, 16<<20, []string{"sess-audit-1"}, false, testStart, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SetExactPoolWindow(pwMerged)
+	mm.SetRecordedDiskStores([]*proxy.DiskMocks{diskPT, diskSess})
+	mm.SetRecordedOfKind(twoStoreKind)
+	mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "test-1", Start: testStart, End: testEnd}})
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, testEnd.Add(time.Hour))
+	mm.ServeExactTest("test-1", nil)
+	mm.ServeExactPool("gap-1", []string{"sess-audit-1"})
+
+	h := httpparser.New(zap.NewNop())
+	clientConn, serverConn := net.Pipe()
+	deadline := time.Now().Add(5 * time.Second)
+	_ = clientConn.SetDeadline(deadline)
+	_ = serverConn.SetDeadline(deadline)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ctx = context.WithValue(ctx, models.ClientConnectionIDKey, "ts-c")
+	ctx = context.WithValue(ctx, models.DestConnectionIDKey, "ts-d")
+	done := make(chan error, 1)
+	go func() {
+		done <- h.MockOutgoing(ctx, serverConn, &models.ConditionalDstCfg{Addr: "billing.internal:80"}, mm, models.OutgoingOptions{})
+		_ = serverConn.Close()
+	}()
+	tr := &http.Transport{
+		DisableCompression: true,
+		DisableKeepAlives:  true,
+		DialContext:        func(context.Context, string, string) (net.Conn, error) { return clientConn, nil },
+	}
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://billing.internal/events", strings.NewReader(`{"event_id":"22222222-2222-4222-8222-222222222222"}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp, _ := (&http.Client{Transport: tr, Timeout: 5 * time.Second}).Do(req)
+	status := 0
+	if resp != nil {
+		status = resp.StatusCode
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}
+	_ = clientConn.Close()
+	<-done
+	if status == http.StatusOK {
+		t.Fatalf("POST http://billing.internal/events stole audit.internal's recording across two stores (got 200, want refusal)")
+	}
+}
+
+func TestHTTPNeverRecorded_GapNonJSONAndKeyOrderPreserved(t *testing.T) {
+	base := time.Date(2026, 12, 27, 2, 0, 0, 0, time.UTC)
+	testStart := base.Add(10 * time.Minute)
+	testEnd := testStart.Add(10 * time.Minute)
+
+	disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetIndexBudget(8 << 20)
+	disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+	// 1. Multipart upload recorded inside test-1 (boundary-rec).
+	mpRecBody := "--boundary-rec\r\nContent-Disposition: form-data; name=\"files\"; filename=\"index.html\"\r\nContent-Type: text/html\r\n\r\n<h1>hi</h1>\r\n--boundary-rec--\r\n"
+	mpMock := makeHTTPWindowMock("mp-1", "POST", "http://gotenberg.internal/forms/chromium/convert/html", "%PDF-1.4-ok", testStart.Add(time.Second))
+	mpMock.Spec.HTTPReq.Header = map[string]string{
+		"Host":         "gotenberg.internal",
+		"Content-Type": "multipart/form-data; boundary=boundary-rec",
+	}
+	mpMock.Spec.HTTPReq.Body = mpRecBody
+	mpMock.Spec.HTTPResp.Header = map[string]string{"Content-Length": "11", "Content-Type": "application/pdf"}
+	mpMock.TestModeInfo.Lifetime = models.LifetimePerTest
+	if err := disk.Add(mpMock); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2a. Data-free receipt form POST recorded inside test-1 (status=ok&attempt=1).
+	formReceiptMock := makeHTTPWindowMock("form-receipt-1", "POST", "http://api.internal/track-receipt", `{"ok":true}`, testStart.Add(2*time.Second))
+	formReceiptMock.Spec.HTTPReq.Header = map[string]string{
+		"Host":         "api.internal",
+		"Content-Type": "application/x-www-form-urlencoded",
+	}
+	formReceiptMock.Spec.HTTPReq.Body = "status=ok&attempt=1"
+	formReceiptMock.Spec.HTTPResp.Header = map[string]string{"Content-Length": "11", "Content-Type": "application/json"}
+	formReceiptMock.TestModeInfo.Lifetime = models.LifetimePerTest
+	if err := disk.Add(formReceiptMock); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2b. Data-bearing form POST recorded inside test-1 (status=ok&attempt=1).
+	formDataMock := makeHTTPWindowMock("form-data-1", "POST", "http://api.internal/track", `{"id":42,"status":"accepted"}`, testStart.Add(2500*time.Millisecond))
+	formDataMock.Spec.HTTPReq.Header = map[string]string{
+		"Host":         "api.internal",
+		"Content-Type": "application/x-www-form-urlencoded",
+	}
+	formDataMock.Spec.HTTPReq.Body = "status=ok&attempt=1"
+	formDataMock.Spec.HTTPResp.Header = map[string]string{"Content-Length": "29", "Content-Type": "application/json"}
+	formDataMock.TestModeInfo.Lifetime = models.LifetimePerTest
+	if err := disk.Add(formDataMock); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2c. XML POST recorded inside test-1 with compact spacing.
+	xmlMock := makeHTTPWindowMock("xml-1", "POST", "http://api.internal/soap", `{"ok":true}`, testStart.Add(2800*time.Millisecond))
+	xmlMock.Spec.HTTPReq.Header = map[string]string{
+		"Host":         "api.internal",
+		"Content-Type": "application/xml",
+	}
+	xmlMock.Spec.HTTPReq.Body = `<req><ok>1</ok></req>`
+	xmlMock.Spec.HTTPResp.Header = map[string]string{"Content-Length": "11", "Content-Type": "application/json"}
+	xmlMock.TestModeInfo.Lifetime = models.LifetimePerTest
+	if err := disk.Add(xmlMock); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Flat JSON recorded inside test-1 with key order {"a":1,"b":2}.
+	jsonMock := makeHTTPWindowMock("json-1", "POST", "http://api.internal/kv-order", `{"ok":true}`, testStart.Add(3*time.Second))
+	jsonMock.Spec.HTTPReq.Header = map[string]string{
+		"Host":         "api.internal",
+		"Content-Type": "application/json",
+	}
+	jsonMock.Spec.HTTPReq.Body = `{"a":1,"b":2}`
+	jsonMock.Spec.HTTPResp.Header = map[string]string{"Content-Length": "11", "Content-Type": "application/json"}
+	jsonMock.TestModeInfo.Lifetime = models.LifetimePerTest
+	if err := disk.Add(jsonMock); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Session GET with ephemeral 16-hex nonce query param (cc2 strict Fix-Along #5:
+	// match.go:4014 MUST NOT be skipped by outsideReadCannotMatchDifferentPath).
+	nonceMock := makeHTTPWindowMock("nonce-1", "GET", "http://api.internal/v1/auth/check?nonce=9f8e7d6c5b4a3210", `{"ok":true}`, base.Add(4*time.Second))
+	nonceMock.Spec.HTTPReq.URLParams = map[string]string{"nonce": "9f8e7d6c5b4a3210"}
+	nonceMock.Spec.HTTPReq.Header = map[string]string{"Host": "api.internal"}
+	nonceMock.Spec.HTTPResp.Header = map[string]string{"Content-Length": "11", "Content-Type": "application/json"}
+	nonceMock.TestModeInfo.Lifetime = models.LifetimeSession
+	if err := disk.Add(nonceMock); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed a dummy pool mock so ExactPoolWindow is active.
+	bootMock := makeHTTPWindowMock("boot-0", "GET", "http://api.internal/boot", `{"ok":true}`, base.Add(time.Second))
+	bootMock.Spec.HTTPReq.Header = map[string]string{"Host": "api.internal"}
+	bootMock.Spec.HTTPResp.Header = map[string]string{"Content-Length": "11"}
+	bootMock.TestModeInfo.Lifetime = models.LifetimeSession
+	if err := disk.Add(bootMock); err != nil {
+		t.Fatal(err)
+	}
+	if err := disk.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	disk.Finalize()
+
+	pw, err := proxy.NewExactPoolWindow(disk, 16<<20, []string{"boot-0", "nonce-1"}, false, testStart, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SetExactPoolWindow(pw)
+	mm.SetRecordedDiskStores([]*proxy.DiskMocks{disk})
+	mm.SetRecordedOfKind(disk.RangeKind)
+	mm.SetRecordingSource(disk.RangeKeys)
+	mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "test-1", Start: testStart, End: testEnd}})
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, testEnd.Add(time.Hour))
+	mm.ServeExactTest("test-1", nil)
+	mm.ServeExactPool("gap-1", []string{"boot-0", "nonce-1"})
+
+	h := httpparser.New(zap.NewNop())
+	sendCustom := func(method, host, rawURL, ct, body string) (int, *models.MockMismatchReport) {
+		clientConn, serverConn := net.Pipe()
+		deadline := time.Now().Add(5 * time.Second)
+		_ = clientConn.SetDeadline(deadline)
+		_ = serverConn.SetDeadline(deadline)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		ctx = context.WithValue(ctx, models.ClientConnectionIDKey, "gap-c")
+		ctx = context.WithValue(ctx, models.DestConnectionIDKey, "gap-d")
+		var reported error
+		ctx = models.WithMockMismatchReporter(ctx, func(err error) { reported = err })
+		done := make(chan error, 1)
+		go func() {
+			done <- h.MockOutgoing(ctx, serverConn, &models.ConditionalDstCfg{Addr: host + ":80"}, mm, models.OutgoingOptions{})
+			_ = serverConn.Close()
+		}()
+		tr := &http.Transport{
+			DisableCompression: true,
+			DisableKeepAlives:  true,
+			DialContext:        func(context.Context, string, string) (net.Conn, error) { return clientConn, nil },
+		}
+		var bodyReader io.Reader
+		if body != "" {
+			bodyReader = strings.NewReader(body)
+		}
+		req, _ := http.NewRequestWithContext(ctx, method, rawURL, bodyReader)
+		if ct != "" {
+			req.Header.Set("Content-Type", ct)
+		}
+		req.Header.Set("User-Agent", "")
+		resp, _ := (&http.Client{Transport: tr, Timeout: 5 * time.Second}).Do(req)
+		st := 0
+		if resp != nil {
+			st = resp.StatusCode
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}
+		_ = clientConn.Close()
+		<-done
+		var withReport interface {
+			MismatchReport() *models.MockMismatchReport
+		}
+		var rep *models.MockMismatchReport
+		if reported != nil && errors.As(reported, &withReport) {
+			rep = withReport.MismatchReport()
+		}
+		return st, rep
+	}
+
+	// A. Multipart upload with a new boundary between tests MUST still answer 200.
+	mpLiveBody := "--boundary-live-999\r\nContent-Disposition: form-data; name=\"files\"; filename=\"index.html\"\r\nContent-Type: text/html\r\n\r\n<h1>hi</h1>\r\n--boundary-live-999--\r\n"
+	if st, rep := sendCustom(http.MethodPost, "gotenberg.internal", "http://gotenberg.internal/forms/chromium/convert/html", "multipart/form-data; boundary=boundary-live-999", mpLiveBody); st != http.StatusOK {
+		t.Fatalf("between-tests multipart upload with new boundary got status=%d rep=%+v, want 200", st, rep)
+	}
+
+	// B1. Data-free receipt form POST with changed field (attempt=2) MUST still answer 200.
+	if st, rep := sendCustom(http.MethodPost, "api.internal", "http://api.internal/track-receipt", "application/x-www-form-urlencoded", "status=ok&attempt=2"); st != http.StatusOK {
+		t.Fatalf("between-tests receipt form POST got status=%d rep=%+v, want 200", st, rep)
+	}
+
+	// B2. Data-bearing form POST with reordered identical fields MUST still answer 200.
+	if st, rep := sendCustom(http.MethodPost, "api.internal", "http://api.internal/track", "application/x-www-form-urlencoded", "attempt=1&status=ok"); st != http.StatusOK {
+		t.Fatalf("between-tests reordered form POST got status=%d rep=%+v, want 200", st, rep)
+	}
+
+	// B3. Data-bearing form POST with changed non-clock field MUST stay refused (parity with base).
+	if st, _ := sendCustom(http.MethodPost, "api.internal", "http://api.internal/track", "application/x-www-form-urlencoded", "status=ok&attempt=2"); st != http.StatusBadGateway {
+		t.Fatalf("between-tests changed data-bearing form POST got status=%d, want 502", st)
+	}
+
+	// B4. XML POST with different whitespace MUST still answer 200.
+	if st, rep := sendCustom(http.MethodPost, "api.internal", "http://api.internal/soap", "application/xml", "<req>\n  <ok>1</ok>\n</req>"); st != http.StatusOK {
+		t.Fatalf("between-tests XML POST got status=%d rep=%+v, want 200", st, rep)
+	}
+
+	// C1. Flat JSON with reordered keys {"b":2,"a":1} MUST still answer 200.
+	if st, rep := sendCustom(http.MethodPost, "api.internal", "http://api.internal/kv-order", "application/json", `{"b":2,"a":1}`); st != http.StatusOK {
+		t.Fatalf("between-tests reordered flat JSON POST got status=%d rep=%+v, want 200", st, rep)
+	}
+
+	// C2. Flat JSON with different key set {"a":1,"c":2} stays refused (parity with base).
+	if st, _ := sendCustom(http.MethodPost, "api.internal", "http://api.internal/kv-order", "application/json", `{"a":1,"c":2}`); st != http.StatusBadGateway {
+		t.Fatalf("between-tests different-keyset flat JSON POST got status=%d, want 502", st)
+	}
+
+	// D. Between-tests GET with changed 16-hex nonce query param MUST still answer 200 (Fix-Along #5).
+	if st, rep := sendCustom(http.MethodGet, "api.internal", "http://api.internal/v1/auth/check?nonce=1a2b3c4d5e6f7890", "", ""); st != http.StatusOK {
+		t.Fatalf("between-tests nonce query GET got status=%d rep=%+v, want 200", st, rep)
+	}
+}
+
+func TestHTTPNeverRecorded_LoadCost30k(t *testing.T) {
+	if os.Getenv("RUN_HTTP_30K_PROFILE") == "" {
+		t.Skip("set RUN_HTTP_30K_PROFILE=1 to measure 30k DiskMocks load cost")
+	}
+	runtime.GC()
+	var mBefore, mAfter runtime.MemStats
+	runtime.ReadMemStats(&mBefore)
+	t0 := time.Now()
+	disk, _, _, _, _, _ := buildNeverRecordedDiskAndPool(t, 30000, false, "")
+	dur := time.Since(t0)
+	runtime.GC()
+	runtime.ReadMemStats(&mAfter)
+	var heapDeltaMB float64
+	if mAfter.HeapAlloc > mBefore.HeapAlloc {
+		heapDeltaMB = float64(mAfter.HeapAlloc-mBefore.HeapAlloc) / (1024 * 1024)
+	}
+	t.Logf("LOAD_COST_30K dur=%v heapDelta=%.2fMiB diskLen=%d", dur, heapDeltaMB, disk.Len())
 }
 
 func TestHTTPNeverRecorded_NeverRecorded_ConcurrentRaceAndRestage(t *testing.T) {

@@ -695,6 +695,12 @@ type MockManager struct {
 	// outside-test pool exceeds the residency budget.
 	poolWin atomic.Pointer[ExactPoolWindow]
 
+	// recordedSetMeta holds authoritative whole-set WindowIngestAccumulator
+	// results merged across every backing disk store and resident slice of
+	// the staged test set (installed via SetRecordedSetGlobalMeta /
+	// SetRecordedDiskStores).
+	recordedSetMeta atomic.Pointer[map[models.Kind]any]
+
 	// callOutcomeSeq and callOutcomeObs record every matcher serve/miss outcome
 	// in exact call order when an observer is installed (differential gates).
 	callOutcomeSeq atomic.Uint64
@@ -5612,19 +5618,160 @@ func (m *MockManager) WindowTotalByKind(kind models.Kind) int {
 	return total
 }
 
+// SetRecordedSetGlobalMeta installs (or clears when meta == nil) the
+// authoritative whole-set WindowIngestAccumulator results merged across every
+// backing disk store and resident slice of the staged set.
+func (m *MockManager) SetRecordedSetGlobalMeta(meta map[models.Kind]any) {
+	if len(meta) == 0 {
+		m.recordedSetMeta.Store(nil)
+		return
+	}
+	cp := make(map[models.Kind]any, len(meta))
+	for k, v := range meta {
+		if v != nil {
+			cp[k] = v
+		}
+	}
+	m.recordedSetMeta.Store(&cp)
+}
+
+// SetRecordedDiskStores merges WindowIngestAccumulator results across stores
+// and optional extra resident slices into recordedSetMeta so callers wiring
+// multiple DiskMocks stores directly onto MockManager get complete whole-set
+// metadata.
+func (m *MockManager) SetRecordedDiskStores(stores []*DiskMocks, extra ...[]*models.Mock) {
+	merged := MergeDiskStoresGlobalPoolMeta(stores, extra...)
+	m.SetRecordedSetGlobalMeta(merged)
+}
+
+// MergeDiskStoresGlobalPoolMeta merges MergeableWindowMeta results across all
+// non-nil DiskMocks stores and extra resident mock slices into one immutable
+// per-kind map.
+func MergeDiskStoresGlobalPoolMeta(stores []*DiskMocks, extra ...[]*models.Mock) map[models.Kind]any {
+	fresh := integrations.NewWindowIngestAccumulators()
+	if len(fresh) == 0 {
+		return nil
+	}
+	out := make(map[models.Kind]any, len(fresh))
+	for kind, emptyAcc := range fresh {
+		if _, mergeable := emptyAcc.Result().(integrations.MergeableWindowMeta); !mergeable {
+			continue
+		}
+		var cur any
+		missing := false
+		for _, st := range stores {
+			if st == nil {
+				continue
+			}
+			sm := st.GlobalPoolMeta(kind)
+			if sm == nil {
+				if st.Len() > 0 {
+					missing = true
+					break
+				}
+				continue
+			}
+			if cur == nil {
+				cur = sm
+			} else if mm, ok := cur.(integrations.MergeableWindowMeta); ok {
+				cur = mm.MergeWindowMeta(sm)
+			}
+		}
+		if missing {
+			continue
+		}
+		if cur == nil {
+			cur = emptyAcc.Result()
+		}
+		if mm, ok := cur.(integrations.MergeableWindowMeta); ok {
+			for _, list := range extra {
+				if len(list) > 0 {
+					cur = mm.WithExtraMocks(list)
+					mm, _ = cur.(integrations.MergeableWindowMeta)
+				}
+			}
+		}
+		if cur != nil {
+			out[kind] = cur
+		}
+	}
+	return out
+}
+
+func (m *MockManager) hasExternalRecordedSetSource() bool {
+	m.exact.ofKind.mu.Lock()
+	has := m.exact.ofKind.staged != nil || m.exact.ofKind.reqOnlyStaged != nil ||
+		m.exact.ofKind.allStaged != nil || m.exact.ofKind.allReqOnlyStaged != nil
+	m.exact.ofKind.mu.Unlock()
+	return has
+}
+
+func (m *MockManager) nonWindowResidentMocksOfKind(kind models.Kind) []*models.Mock {
+	staged := m.stagedOfKind(kind)
+	if len(staged) == 0 {
+		return nil
+	}
+	var out []*models.Mock
+	for _, mk := range staged {
+		if mk == nil || mk.Kind != kind || mk.TestModeInfo.ID >= poolWindowIDBase {
+			continue
+		}
+		out = append(out, mk)
+	}
+	return out
+}
+
 // WindowGlobalPoolMeta implements integrations.WindowBackstop.
 func (m *MockManager) WindowGlobalPoolMeta(kind models.Kind) any {
-	if uw := m.activeUnfilteredWindow(); uw != nil {
-		if meta := uw.store.GlobalPoolMeta(kind); meta != nil {
+	if whole := m.recordedSetMeta.Load(); whole != nil {
+		if meta, ok := (*whole)[kind]; ok && meta != nil {
 			return meta
 		}
 	}
-	if pw := m.activeExactPoolWindow(); pw != nil {
-		if meta := pw.store.GlobalPoolMeta(kind); meta != nil {
-			return meta
+	uw := m.activeUnfilteredWindow()
+	pw := m.activeExactPoolWindow()
+	var uMeta, pMeta any
+	if uw != nil {
+		uMeta = uw.store.GlobalPoolMeta(kind)
+		if uMeta == nil && uw.store.Len() > 0 {
+			return nil
 		}
 	}
-	return nil
+	if pw != nil && (uw == nil || pw.store != uw.store) {
+		pMeta = pw.store.GlobalPoolMeta(kind)
+		if pMeta == nil && pw.store.Len() > 0 {
+			return nil
+		}
+	}
+	primary := uMeta
+	if primary == nil {
+		primary = pMeta
+	}
+	if primary == nil {
+		return nil
+	}
+	if _, mergeable := primary.(integrations.MergeableWindowMeta); !mergeable {
+		return primary
+	}
+	// For whole-set mergeable metadata (e.g. HTTP), never trust a single
+	// window's disk store as the complete recorded set when an external
+	// SetRecordedOfKind / SetRecordedAll source is wired without
+	// SetRecordedSetGlobalMeta / SetRecordedDiskStores.
+	if m.hasExternalRecordedSetSource() {
+		return nil
+	}
+	cur := primary
+	if uMeta != nil && pMeta != nil {
+		if mm, ok := cur.(integrations.MergeableWindowMeta); ok {
+			cur = mm.MergeWindowMeta(pMeta)
+		}
+	}
+	if extra := m.nonWindowResidentMocksOfKind(kind); len(extra) > 0 {
+		if mm, ok := cur.(integrations.MergeableWindowMeta); ok {
+			cur = mm.WithExtraMocks(extra)
+		}
+	}
+	return cur
 }
 
 // PinWindowKind implements integrations.WindowBackstop.

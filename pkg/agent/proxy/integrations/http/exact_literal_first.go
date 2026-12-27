@@ -175,16 +175,22 @@ func (h *HTTP) tryServeExactLiteralFromSet(
 	if !lit.loose() && httpExactPathCohortSmallOrZero(mockDb, input.method, input.url.Path) {
 		target := strings.Join(input.header.Values(amzTargetHeader), ",")
 		reqKeys := RequestKeysOf(input.method, input.url.Path, target, false)
+		loadFailed := false
 		usedIdx, rErr := integrations.RangeRecordedSetByKeys(mockDb, models.HTTP, reqKeys, func(_ string, load func() (*models.Mock, error)) bool {
 			if ctx.Err() != nil {
 				return false
 			}
-			if m, loadErr := load(); loadErr == nil && m != nil {
+			m, loadErr := load()
+			if loadErr != nil {
+				loadFailed = true
+				return false
+			}
+			if m != nil {
 				consider(m)
 			}
 			return true
 		})
-		if usedIdx && rErr == nil {
+		if usedIdx && rErr == nil && !loadFailed {
 			goto evaluateMatched
 		}
 		matched = matched[:0]

@@ -76,6 +76,8 @@ type ClientMockStorage struct {
 	// FilterConfigMocksMapping (half-timed or read-through mocks).
 	unfilteredWindowSensitive bool
 	unfilteredModeSensitive   bool
+	globalPoolMetaOnce        sync.Once
+	globalPoolMeta            map[models.Kind]any
 	mu                        sync.RWMutex
 	// refused names the mocks this store refused under the proven switch
 	// (variables this keploy cannot follow, followable): each was logged as

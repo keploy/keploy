@@ -195,13 +195,17 @@ func findAllExactHTTPMatchesInRecordedSet(mockDb integrations.MockMemDb, input *
 	if httpExactPathCohortSmallOrZero(mockDb, input.method, input.url.Path) {
 		target := strings.Join(input.header.Values(amzTargetHeader), ",")
 		reqKeys := RequestKeysOf(input.method, input.url.Path, target, false)
+		loadFailed := false
 		usedIdx, rErr := integrations.RangeRecordedSetByKeys(mockDb, models.HTTP, reqKeys, func(_ string, load func() (*models.Mock, error)) bool {
-			if rm, loadErr := load(); loadErr == nil {
-				consider(rm)
+			rm, loadErr := load()
+			if loadErr != nil {
+				loadFailed = true
+				return false
 			}
+			consider(rm)
 			return true
 		})
-		if usedIdx && rErr == nil {
+		if usedIdx && rErr == nil && !loadFailed {
 			if len(matches) > 1 {
 				sort.SliceStable(matches, func(i, j int) bool {
 					return recordedBefore(matches[i], matches[j])
