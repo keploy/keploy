@@ -1503,7 +1503,11 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			hasOTPool bool
 		)
 		if outsideTest && !fallbackOnly {
-			otSnap = h.outsidePoolIx.lookup(base, mockDb)
+			if exactGiant {
+				otSnap = h.outsidePoolIx.lookupStructural(base, mockDb)
+			} else {
+				otSnap = h.outsidePoolIx.lookup(base, mockDb)
+			}
 			if otSnap != nil && otSnap.ok {
 				otPool = otSnap.allRaw
 				otAhead = otSnap.ahead
@@ -1567,23 +1571,46 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		// answered from the recordings of that request alone (keyedExactBody),
 		// as the exact-body pass below would answer it; any other reads the
 		// whole pool. Never bypass OutsideTestPool or noteOutsideTestServe.
-		if !openOnly && !refusedOnly && !fallbackOnly && !exactGiant && !outsideTest && !hasOTPool && !provenswitch.On() {
-			kh, err := h.keyedExactBody(ctx, input, mockDb, headerNoise, urlNoise, statefulMocks, endTurn == nil)
-			if kh.end != nil {
-				endTurn = kh.end
-			}
-			ctx = kh.ctx
-			if err != nil {
-				return false, nil, nil, err
-			}
-			if kh.holdRearm {
-				return false, nil, nil, nil
-			}
-			if kh.found {
-				if kh.served == nil {
-					continue
+		if !openOnly && !refusedOnly && !fallbackOnly && !exactGiant && !hasOTPool && !provenswitch.On() {
+			if !outsideTest {
+				kh, err := h.keyedExactBody(ctx, input, mockDb, headerNoise, urlNoise, statefulMocks, endTurn == nil)
+				if kh.end != nil {
+					endTurn = kh.end
 				}
-				return true, kh.served, nil, nil
+				ctx = kh.ctx
+				if err != nil {
+					return false, nil, nil, err
+				}
+				if kh.holdRearm {
+					return false, nil, nil, nil
+				}
+				if kh.found {
+					if kh.served == nil {
+						continue
+					}
+					return true, kh.served, nil, nil
+				}
+			} else if isReadOnlyHTTPInput(input) && !isNarrowOutsideHTTPWrite(input) && !isOutsideLoginBodyRoute(input) &&
+				!httpCompareBypassFastPaths.Load() && !h.verifying() && !isDryMatch(ctx) &&
+				!envActive && len(urlNoise) == 0 && !exactMatchingForCtx(ctx, mockDb) && !integrations.ExactServing(mockDb) {
+				kh, err := h.keyedExactBodyOutsideFast(ctx, input, mockDb, base, headerNoise, statefulMocks)
+				if kh.end != nil {
+					endTurn = kh.end
+				}
+				ctx = kh.ctx
+				if err != nil {
+					return false, nil, nil, err
+				}
+				if kh.holdRearm {
+					return false, nil, nil, nil
+				}
+				if kh.found {
+					if kh.served == nil {
+						continue
+					}
+					h.noteOutsideTestServe(ctx, input, mockDb, kh.served, headerNoise, userBodyNoise, urlNoise, false)
+					return true, kh.served, nil, nil
+				}
 			}
 		}
 
@@ -1782,10 +1809,10 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			// without copying or sorting the whole bucket on every call.
 			if len(rawPathBucket) > 16 && !otSnap.hasOpenAtStop && !otSnap.hasMultiBootEpoch &&
 				!httpCompareBypassFastPaths.Load() &&
-				len(headerNoise) == 0 && len(userBodyNoise) == 0 &&
+				len(userBodyNoise) == 0 &&
 				!schemaNoiseStrict && !h.verifying() && !isDryMatch(ctx) {
 				if fastMatched, fastServed, fastRetry, fastErr := h.tryFastExactOutsideBucket(
-					matchCtx, how, input, mockDb, otSnap, rawPathBucket, method, path, statefulMocks,
+					matchCtx, how, input, mockDb, otSnap, rawPathBucket, method, path, headerNoise, statefulMocks,
 				); fastErr != nil {
 					if errors.Is(fastErr, errClaimPreempted) {
 						return false, nil, nil, nil
@@ -1920,6 +1947,58 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 					continue
 				}
 				return okBg, servedBg, diagBg, errBg
+			}
+		}
+
+		// Fast pre-pool-copy giant outside-of-test path: when exactGiant is
+		// true AND otSnap already indexed the resident outside-of-test pool
+		// (e.g. legacy no-lifetime sets where 6,003 filler writes sit in
+		// otPool alongside a deferred 6,003-mock read cohort), serve directly
+		// from the O(1) giant exact bucket + otSnap.pathBucket(method, path)
+		// BEFORE copying/filtering all N mocks of otPool into combined.
+		if hasOTPool && otSnap != nil && otSnap.indexed && exactGiant && !openOnly && !refusedOnly && !fallbackOnly && !envActive &&
+			len(urlNoise) == 0 && len(userBodyNoise) == 0 && !schemaNoiseStrict && !exactMatch &&
+			!httpCompareBypassFastPaths.Load() && !h.verifying() && !isDryMatch(ctx) &&
+			!otSnap.hasOpenAtStop && !otSnap.hasMultiBootEpoch && len(otSnap.unparsed) == 0 &&
+			(!hasURLRedaction() || len(otSnap.byRedacted) == 0) && input.url != nil {
+			own := openTestOwner(mockDb, nil)
+			matchCtx := context.WithValue(context.WithValue(ctx, ownedKey{}, own), storeKey{}, mockDb)
+			liveDest := liveDestination(matchCtx, input)
+			hostScoped := liveDest.host != "" || liveDest.key != ""
+			residentBucket := otSnap.pathBucket(input.method, input.url.Path)
+			filterFastChunk := func(raw []*models.Mock, sameHostOnly bool, sawOtherHost *bool) []*models.Mock {
+				ch := filterHTTPPrimary(integrations.WithoutSpent(mockDb, raw))
+				if !sameHostOnly || len(ch) == 0 {
+					return ch
+				}
+				same := make([]*models.Mock, 0, len(ch))
+				for _, m := range ch {
+					if sameDestination(liveDest, recordedDestination(m)) {
+						same = append(same, m)
+					} else if sawOtherHost != nil {
+						*sawOtherHost = true
+					}
+				}
+				return same
+			}
+			if fMatched, fServed, fRetry, fErr := h.tryGiantExactOutsideFastWithBucket(
+				matchCtx, how, input, mockDb, nil, exactWinKey, hostScoped, liveDest, nil, own, headerNoise, nil, statefulMocks, filterFastChunk, residentBucket, true,
+			); fErr != nil {
+				if errors.Is(fErr, errClaimPreempted) {
+					return false, nil, nil, nil
+				}
+				return false, nil, nil, fErr
+			} else if fRetry {
+				continue
+			} else if fMatched {
+				if fServed != nil {
+					nonConsuming := how != nil && how.nonConsumingRuleA
+					if !nonConsuming {
+						otSnap.noteKeepingServe(mockDb, fServed)
+					}
+					h.noteOutsideTestServe(matchCtx, input, mockDb, fServed, headerNoise, userBodyNoise, urlNoise, nonConsuming)
+				}
+				return true, fServed, nil, nil
 			}
 		}
 
@@ -2506,18 +2585,43 @@ func (h *HTTP) matchGiantStrict(
 		}
 		return out
 	}
+	if !openOnly && len(perTestMocks) == 0 && len(strict.url) == 0 && strict.body.Empty() &&
+		!strict.noiseStrict && strict.absent == nil && strict.absentVerdict == nil && strict.absentNames == nil &&
+		strict.noiseEngine == nil && !envrewrite.Active(ctx) && !httpCompareBypassFastPaths.Load() {
+		strictCopy := strict
+		fMatched, fServed, fRetry, fErr := h.tryGiantExactOutsideFast(
+			ctx, nil, input, mockDb, nil, exactWinKey, true, live, nil, own, nil, &strictCopy, statefulMocks,
+			func(raw []*models.Mock, _ bool, _ *bool) []*models.Mock {
+				return filterStrictChunk(raw)
+			},
+		)
+		if fErr != nil {
+			return false, nil, nil, false, fErr
+		}
+		if fRetry {
+			return false, nil, nil, true, nil
+		}
+		if fMatched {
+			return true, fServed, nil, false, nil
+		}
+	}
 	var (
-		bootInit      bool
-		startupCutoff time.Time
-		maxBootEpoch  int
-		maxBootKnown  bool
-		firstFit      *models.Mock
-		bestSlots     = -1
-		bestTier      []*models.Mock
-		loginCands    []*models.Mock
-		hasLoginDiff  bool
-		bestNear      nearest
-		streamErr     error
+		bootInit         bool
+		startupCutoff    time.Time
+		maxBootEpoch     int
+		maxBootKnown     bool
+		firstFit         *models.Mock
+		bestSlots        = -1
+		bestTier         []*models.Mock
+		loginCands       []*models.Mock
+		hasLoginDiff     bool
+		bestNear         nearest
+		streamErr        error
+		coarseStrictKey  = httpCoarseKeyFromWindowKey(exactWinKey)
+		liveHStrict      = buildLiveHeaderLower(input.header)
+		singleLoginStop  = len(perTestMocks) == 0 && !httpSetMayHaveRedactedURL(mockDb) && httpCohortSingleOrNoLogin(mockDb, coarseStrictKey)
+		liveLoginAbsent  bool
+		liveLoginChecked bool
 	)
 	strictGiantChunkSize := 32
 	if httpCompareBypassFastPaths.Load() {
@@ -2616,6 +2720,16 @@ func (h *HTTP) matchGiantStrict(
 				loginCands = append(loginCands, fits...)
 				if firstFit == nil {
 					firstFit = fits[0]
+				}
+				if singleLoginStop && maxBootKnown && maxBootEpoch <= 0 {
+					if !liveLoginChecked {
+						inCohort, auth := httpCohortContainsLiveLogin(mockDb, coarseStrictKey, liveHStrict)
+						liveLoginAbsent = auth && !inCohort
+						liveLoginChecked = true
+					}
+					if liveLoginAbsent {
+						return false
+					}
 				}
 				return true
 			}
@@ -3022,12 +3136,26 @@ func (h *HTTP) matchGiantLax(
 	// mergeHTTPGiantByReqTime in O(1) RAM so cursor indices advance cleanly
 	// across all chunks and never drop SortOrder-bumped resident mocks.
 	streamExactBody := func(streamKeys []string, dynID bool, sameHostOnly bool, sawOtherHost *bool, sawAnyEligible *bool) (matched bool, served *models.Mock, diag *matchDiag, retry bool, sawSchema bool, err error) {
+		if exactGiant && !dynID && !openOnly &&
+			len(urlNoise) == 0 && len(userBodyNoise) == 0 && !schemaNoiseStrict &&
+			len(streamKeys) == 1 && streamKeys[0] == exactWinKey {
+			if fMatched, fServed, fRetry, fErr := h.tryGiantExactOutsideFast(
+				ctx, how, input, mockDb, perTestMocks, exactWinKey, sameHostOnly, liveDestGiant, sawOtherHost, own, headerNoise, nil, statefulMocks, filterChunk,
+			); fErr != nil {
+				return false, nil, nil, false, false, fErr
+			} else if fRetry {
+				return false, nil, nil, true, false, nil
+			} else if fMatched {
+				return true, fServed, nil, false, true, nil
+			}
+		}
 		var (
 			bootInit         bool
 			startupCutoff    time.Time
 			maxBootEpoch     int
 			maxBootKnown     bool
 			best             *models.Mock
+			bestExactLogin   bool
 			bestSlots        = -1
 			bestFromPass1    bool
 			bestTier         []*models.Mock
@@ -3038,6 +3166,17 @@ func (h *HTTP) matchGiantLax(
 			urlResBuilt      bool
 			streamErr        error
 		)
+		liveHStream := buildLiveHeaderLower(input.header)
+		liveHasPersonStream := models.RequestPersonIdentity(liveHStream, string(input.body)) != ""
+		liveHasLoginStream := liveHasOutsideLoginHeader(input.header) || liveHasPersonStream
+		wantExactLoginStream := liveHasLoginStream
+		if wantExactLoginStream && len(perTestMocks) == 0 {
+			if inCohort, auth := httpCohortContainsLiveLogin(mockDb, coarseWinKey, liveHStream); auth && !inCohort {
+				wantExactLoginStream = false
+			} else if !auth && liveHasSigV4Authorization(liveHStream) {
+				wantExactLoginStream = false
+			}
+		}
 		exactGiantChunkSize := 32
 		if httpCompareBypassFastPaths.Load() {
 			exactGiantChunkSize = 2048
@@ -3145,10 +3284,20 @@ func (h *HTTP) matchGiantLax(
 				if !maxBootKnown || maxBootEpoch > 0 {
 					chunkBest = preferLatestStartupBoot(chunkBest, own, startupCutoff)
 				}
-				if best == nil || betterStartupBootCandidate(best, chunkBest[0], own, startupCutoff) {
+				if wantExactLoginStream {
+					if exactLoginCands := filterExactLoginFits(chunkBest, liveHStream); len(exactLoginCands) > 0 {
+						chunkBest = exactLoginCands
+						if !bestExactLogin || best == nil || betterStartupBootCandidate(best, chunkBest[0], own, startupCutoff) {
+							best = chunkBest[0]
+							bestExactLogin = true
+						}
+					} else if !bestExactLogin && (best == nil || betterStartupBootCandidate(best, chunkBest[0], own, startupCutoff)) {
+						best = chunkBest[0]
+					}
+				} else if best == nil || betterStartupBootCandidate(best, chunkBest[0], own, startupCutoff) {
 					best = chunkBest[0]
 				}
-				if bestFromPass1 && bestSlots == 0 && ((maxBootKnown && maxBootEpoch <= 0) || giantFitFinal(best, own, startupCutoff, maxBootEpoch, maxBootKnown)) {
+				if (!wantExactLoginStream || bestExactLogin) && bestFromPass1 && bestSlots == 0 && ((maxBootKnown && maxBootEpoch <= 0) || giantFitFinal(best, own, startupCutoff, maxBootEpoch, maxBootKnown)) {
 					return false
 				}
 				return true
@@ -3158,6 +3307,34 @@ func (h *HTTP) matchGiantLax(
 			}
 			okB, cand := h.exactBodyMatch(input.body, sm, heldFn)
 			if !okB {
+				return true
+			}
+			if wantExactLoginStream {
+				candExact := anyFitHasExactLogin([]*models.Mock{cand}, liveHStream)
+				if !candExact {
+					if byteEq := h.byteEqualBodyMatches(input.body, sm); len(byteEq) > 0 {
+						if exactLoginCands := filterExactLoginFits(byteEq, liveHStream); len(exactLoginCands) > 0 {
+							cand = exactLoginCands[0]
+							candExact = true
+						}
+					}
+				}
+				if candExact {
+					if !bestExactLogin || betterStartupBootCandidate(best, cand, own, startupCutoff) {
+						best = cand
+						bestExactLogin = true
+					}
+					if maxBootKnown && maxBootEpoch <= 0 {
+						return false
+					}
+					if giantFitFinal(best, own, startupCutoff, maxBootEpoch, maxBootKnown) {
+						return false
+					}
+					return true
+				}
+				if !bestExactLogin && (best == nil || betterStartupBootCandidate(best, cand, own, startupCutoff)) {
+					best = cand
+				}
 				return true
 			}
 			if maxBootKnown && maxBootEpoch <= 0 {
@@ -3201,7 +3378,11 @@ func (h *HTTP) matchGiantLax(
 		if statefulMocks && best.TestModeInfo.Consume == models.ConsumeCursorSaturate && best.Spec.HTTPReq != nil {
 			var cErr error
 			best, commitCursor, answered, cErr = h.resolveGiantLaxCursor(ctx, input, best, perTestMocks, streamKeys, func(raw []*models.Mock) []*models.Mock {
-				return filterChunk(raw, sameHostOnly, nil)
+				ch := filterChunk(raw, sameHostOnly, nil)
+				if bestExactLogin {
+					ch = filterExactLoginFits(ch, liveHStream)
+				}
+				return ch
 			}, own, mockDb, headerNoise, urlNoise, dynID)
 			if cErr != nil {
 				return false, nil, nil, false, sawSchema, cErr
@@ -10150,6 +10331,7 @@ func (h *HTTP) tryFastExactOutsideBucket(
 	otSnap *outsidePoolEntry,
 	rawBucket []*models.Mock,
 	method, path string,
+	headerNoise map[string][]string,
 	statefulMocks bool,
 ) (matched bool, served *models.Mock, retry bool, err error) {
 	if input == nil || input.url == nil || otSnap == nil || len(rawBucket) <= 16 {
@@ -10157,6 +10339,16 @@ func (h *HTTP) tryFastExactOutsideBucket(
 	}
 	liveH := buildLiveHeaderLower(input.header)
 	if models.RequestPersonIdentity(liveH, string(input.body)) != "" {
+		return false, nil, false, nil
+	}
+	if liveHasOutsideLoginHeader(input.header) {
+		return false, nil, false, nil
+	}
+	bucketKey := method + "\x00" + path
+	if !otSnap.hasUniformConsumeMode(bucketKey, rawBucket) {
+		return false, nil, false, nil
+	}
+	if len(headerNoise) > 0 && !otSnap.hasUniformRankingHeaders(bucketKey, rawBucket) {
 		return false, nil, false, nil
 	}
 	liveDest := liveDestination(matchCtx, input)
@@ -10260,127 +10452,149 @@ func (h *HTTP) tryFastExactOutsideBucket(
 		if !h.queryParamsMatchWithNoiseOpts(matchCtx, m.Spec.HTTPReq.URLParams, reqQuery, nil, nil, nil, false, false, dynamicval.Options{}, nil) {
 			return false, false
 		}
-		if okH, _ := h.headersContainKeysWithAbsentCtx(matchCtx, m.Spec.HTTPReq.Header, input.header, nil, m.Spec.Metadata, nil, nil, models.RequestHeaderAbsentNoise{}, liveDest.host); !okH {
+		if okH, _ := h.headersContainKeysWithAbsentCtx(matchCtx, m.Spec.HTTPReq.Header, input.header, headerNoise, m.Spec.Metadata, nil, nil, models.RequestHeaderAbsentNoise{}, liveDest.host); !okH {
 			return false, false
 		}
 		return true, false
 	}
 
-	var (
-		picked     *models.Mock
-		pickedIdx  = -1
-		aborted    bool
-		nonMatches int
-	)
-	integrations.WalkExactKey(cur, rawBucket, isUsed, integrations.UsedNone, false, func(m *models.Mock, idx int, unused bool, allUnusedExhausted bool) integrations.ExactWalkAction {
-		okExact, bail := checkExact(m)
-		if bail {
-			aborted = true
-			return integrations.WalkStop
-		}
-		if !okExact {
-			nonMatches++
-			if nonMatches > 32 {
+	for attempt := 0; attempt < 8; attempt++ {
+		var (
+			picked     *models.Mock
+			pickedIdx  = -1
+			aborted    bool
+			nonMatches int
+		)
+		integrations.WalkExactKey(cur, rawBucket, isUsed, integrations.UsedNone, false, func(m *models.Mock, idx int, unused bool, allUnusedExhausted bool) integrations.ExactWalkAction {
+			if unused && otSnap.isExactIdxInFlight(bucketKey, idx) {
+				return integrations.WalkContinue
+			}
+			okExact, bail := checkExact(m)
+			if bail {
 				aborted = true
 				return integrations.WalkStop
 			}
-			return integrations.WalkContinue
-		}
-		if integrations.CanStopExactWalk(integrations.ExactWalkStopInput{
-			ExactMatch:          true,
-			Unused:              unused,
-			AllUnusedExhausted:  allUnusedExhausted,
-			BestScope:           true,
-			RecordedOrder:       true,
-			LoginSatisfied:      true,
-			ConnectionSatisfied: true,
-			WholeWalkRequired:   httpCompareBypassFastPaths.Load(),
-		}) {
-			picked = m
-			pickedIdx = idx
-			return integrations.WalkStop
-		}
-		return integrations.WalkMatchKeep
-	})
-	if aborted {
-		return false, nil, false, nil
-	}
-	fromUnusedPhase := picked != nil
-
-	// Phase 2 (all recordings in bucket used): for repeatable outside reads,
-	// repeat the newest-used / newest-recorded exact match in O(1) without ever
-	// hiding ConsumeCursorSaturate or LifetimeSession recordings.
-	if picked == nil && nonMatches == 0 && isReadOnly {
-		cand := otSnap.lastKeptForBucket(method, path)
-		if cand == nil || isDeleteSpent(cand) {
-			for i := len(rawBucket) - 1; i >= 0; i-- {
-				if !isDeleteSpent(rawBucket[i]) {
-					cand = rawBucket[i]
-					break
+			if !okExact {
+				nonMatches++
+				if nonMatches > 32 {
+					aborted = true
+					return integrations.WalkStop
 				}
-			}
-		}
-		if cand != nil {
-			okExact, bail := checkExact(cand)
-			if bail || !okExact {
-				return false, nil, false, nil
+				return integrations.WalkContinue
 			}
 			if integrations.CanStopExactWalk(integrations.ExactWalkStopInput{
 				ExactMatch:          true,
-				Unused:              false,
-				AllUnusedExhausted:  true,
+				Unused:              unused,
+				AllUnusedExhausted:  allUnusedExhausted,
 				BestScope:           true,
 				RecordedOrder:       true,
 				LoginSatisfied:      true,
 				ConnectionSatisfied: true,
 				WholeWalkRequired:   httpCompareBypassFastPaths.Load(),
 			}) {
-				picked = cand
+				if unused {
+					if !otSnap.tryReserveExactIdx(bucketKey, idx) {
+						return integrations.WalkContinue
+					}
+					if isUsed(m) {
+						otSnap.releaseExactIdx(bucketKey, idx)
+						return integrations.WalkContinue
+					}
+				}
+				picked = m
+				pickedIdx = idx
+				return integrations.WalkStop
 			}
+			return integrations.WalkMatchKeep
+		})
+		if aborted {
+			return false, nil, false, nil
 		}
-	}
-	if picked == nil {
-		return false, nil, false, nil
-	}
+		fromUnusedPhase := picked != nil
 
-	sv, claimed, cErr := h.claim(context.WithValue(matchCtx, keepForRepeatsKey{}, true), picked, mockDb, nil, nil)
-	if cErr != nil {
-		if fromUnusedPhase && pickedIdx >= 0 {
-			cur.RewindTo(pickedIdx)
-		}
-		return false, nil, false, cErr
-	}
-	if !claimed {
-		if fromUnusedPhase && pickedIdx >= 0 {
-			cur.RewindTo(pickedIdx)
-		}
-		return false, nil, true, nil
-	}
-	if sv != nil {
-		nonConsuming := how != nil && how.nonConsumingRuleA
-		if !nonConsuming {
-			if isReadOnly && servedTracker != nil && picked.Name != "" {
-				servedTracker.recordServedWithDateSig(picked.Name, liveReadDateSignature(input))
-				servedTracker.recordServedOwnExact(picked.Name)
-			}
-			if mc := cursorForMock(picked); mc != nil {
-				key := servedKey(picked)
-				if mc.MockCursorIndex(key, 2) == 0 {
-					mc.AdvanceMockCursor(key, 0, 2)
+		// Phase 2 (all recordings in bucket used): for repeatable outside reads,
+		// repeat the newest-used / newest-recorded exact match in O(1) without ever
+		// hiding ConsumeCursorSaturate or LifetimeSession recordings.
+		if picked == nil && nonMatches == 0 && isReadOnly {
+			cand := otSnap.lastKeptForBucket(method, path)
+			if cand == nil || isDeleteSpent(cand) {
+				for i := len(rawBucket) - 1; i >= 0; i-- {
+					if !isDeleteSpent(rawBucket[i]) {
+						cand = rawBucket[i]
+						break
+					}
 				}
 			}
-			if isReadOnly && tr != nil && picked.Name != "" {
-				tr.markRuleAServed(picked.Name)
-			}
-			otSnap.noteKeepingServe(mockDb, picked)
-			if fromUnusedPhase && pickedIdx >= 0 {
-				cur.MarkUsedAt(pickedIdx)
+			if cand != nil {
+				okExact, bail := checkExact(cand)
+				if bail || !okExact {
+					return false, nil, false, nil
+				}
+				if integrations.CanStopExactWalk(integrations.ExactWalkStopInput{
+					ExactMatch:          true,
+					Unused:              false,
+					AllUnusedExhausted:  true,
+					BestScope:           true,
+					RecordedOrder:       true,
+					LoginSatisfied:      true,
+					ConnectionSatisfied: true,
+					WholeWalkRequired:   httpCompareBypassFastPaths.Load(),
+				}) {
+					picked = cand
+				}
 			}
 		}
-		noteServedAs(how, false, false)
-		h.noteOutsideTestServe(matchCtx, input, mockDb, sv, nil, nil, nil, nonConsuming)
+		if picked == nil {
+			return false, nil, false, nil
+		}
+
+		sv, claimed, cErr := h.claim(context.WithValue(matchCtx, keepForRepeatsKey{}, true), picked, mockDb, nil, nil)
+		if cErr != nil {
+			if fromUnusedPhase && pickedIdx >= 0 {
+				cur.RewindTo(pickedIdx)
+				otSnap.releaseExactIdx(bucketKey, pickedIdx)
+			}
+			return false, nil, false, cErr
+		}
+		if !claimed {
+			if fromUnusedPhase && pickedIdx >= 0 {
+				cur.RewindTo(pickedIdx)
+				otSnap.releaseExactIdx(bucketKey, pickedIdx)
+				continue
+			}
+			return false, nil, true, nil
+		}
+		if sv != nil {
+			nonConsuming := how != nil && how.nonConsumingRuleA
+			if !nonConsuming {
+				recordServedAbsentExcusedForHTTP(matchCtx, mockDb, picked, input, headerNoise, false)
+				if isReadOnly && servedTracker != nil && picked.Name != "" {
+					servedTracker.recordServedWithDateSig(picked.Name, liveReadDateSignature(input))
+					servedTracker.recordServedOwnExact(picked.Name)
+				}
+				if mc := cursorForMock(picked); mc != nil {
+					key := servedKey(picked)
+					if mc.MockCursorIndex(key, 2) == 0 {
+						mc.AdvanceMockCursor(key, 0, 2)
+					}
+				}
+				if isReadOnly && tr != nil && picked.Name != "" {
+					tr.markRuleAServed(picked.Name)
+				}
+				otSnap.noteKeepingServe(mockDb, picked)
+				if fromUnusedPhase && pickedIdx >= 0 {
+					cur.MarkUsedAt(pickedIdx)
+				}
+			}
+			noteServedAs(how, false, false)
+			h.noteOutsideTestServe(matchCtx, input, mockDb, sv, headerNoise, nil, nil, nonConsuming)
+		}
+		if fromUnusedPhase && pickedIdx >= 0 {
+			otSnap.releaseExactIdx(bucketKey, pickedIdx)
+		}
+		return true, sv, false, nil
 	}
-	return true, sv, false, nil
+	return false, nil, false, nil
 }
 
 // isOutsideWriteTenantBodyKey reports whether any segment of a body.* diff

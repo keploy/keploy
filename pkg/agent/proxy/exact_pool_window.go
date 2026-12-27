@@ -83,6 +83,7 @@ type ExactPoolWindow struct {
 	admitOrder                        []uint32
 	completeKeys                      map[string]struct{}
 	giantKeys                         map[string]struct{}
+	inflightKeys                      map[string]chan struct{}
 }
 
 // ExactPoolWindowKeyKind reports whether kind uses WindowKeyExtractor
@@ -367,33 +368,78 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 	if v == nil {
 		return nil
 	}
-	w.mu.Lock()
-	if !w.isActiveFor(m) || w.pinnedKinds[kind] {
+	var (
+		setGen           uint64
+		pubGen           uint64
+		missingKeys      []string
+		missingComposite []string
+		ownedInflight    []string
+		doneCh           chan struct{}
+	)
+	for {
+		w.mu.Lock()
+		if !w.isActiveFor(m) || w.pinnedKinds[kind] {
+			w.mu.Unlock()
+			return nil
+		}
+		setGen = m.setGen.Load()
+		pubGen = w.publishGen.Load()
+		missingKeys = missingKeys[:0]
+		missingComposite = missingComposite[:0]
+		var waitCh chan struct{}
+		for _, k := range keys {
+			if k == "" {
+				continue
+			}
+			ck := string(kind) + "\x00" + k
+			if _, done := w.completeKeys[ck]; done {
+				continue
+			}
+			if _, giant := w.giantKeys[ck]; giant {
+				continue
+			}
+			ik := ck + "\x00" + v.test
+			if ch, busy := w.inflightKeys[ik]; busy {
+				waitCh = ch
+				break
+			}
+			missingKeys = append(missingKeys, k)
+			missingComposite = append(missingComposite, ck)
+		}
+		if waitCh != nil {
+			w.mu.Unlock()
+			<-waitCh
+			continue
+		}
+		if len(missingKeys) == 0 {
+			w.mu.Unlock()
+			return nil
+		}
+		if w.inflightKeys == nil {
+			w.inflightKeys = make(map[string]chan struct{}, 8)
+		}
+		doneCh = make(chan struct{})
+		ownedInflight = make([]string, 0, len(missingComposite))
+		for _, ck := range missingComposite {
+			ik := ck + "\x00" + v.test
+			if _, exists := w.inflightKeys[ik]; !exists {
+				w.inflightKeys[ik] = doneCh
+				ownedInflight = append(ownedInflight, ik)
+			}
+		}
 		w.mu.Unlock()
-		return nil
+		break
 	}
-	setGen := m.setGen.Load()
-	pubGen := w.publishGen.Load()
-	var missingKeys []string
-	var missingComposite []string
-	for _, k := range keys {
-		if k == "" {
-			continue
+	defer func() {
+		w.mu.Lock()
+		for _, ik := range ownedInflight {
+			if w.inflightKeys[ik] == doneCh {
+				delete(w.inflightKeys, ik)
+			}
 		}
-		ck := string(kind) + "\x00" + k
-		if _, done := w.completeKeys[ck]; done {
-			continue
-		}
-		if _, giant := w.giantKeys[ck]; giant {
-			continue
-		}
-		missingKeys = append(missingKeys, k)
-		missingComposite = append(missingComposite, ck)
-	}
-	w.mu.Unlock()
-	if len(missingKeys) == 0 {
-		return nil
-	}
+		w.mu.Unlock()
+		close(doneCh)
+	}()
 
 	useReqKeys := !ExactPoolWindowKeyKind(kind) && integrations.ExactPoolRequestKeyKind(kind)
 	var unionIdxs []uint32
@@ -910,7 +956,7 @@ func (w *ExactPoolWindow) AdmitServedMock(m *MockManager, mk *models.Mock) error
 	pkg.UpdateSortCounterIfHigher(w.maxFullSortOrder)
 	m.bumpRevisionKind(mk.Kind)
 	m.bumpSessionKind(mk.Kind)
-	m.bumpOutsidePoolRevisionKind(mk.Kind)
+	m.bumpOutsidePoolAdmitKind(mk.Kind)
 	return nil
 }
 

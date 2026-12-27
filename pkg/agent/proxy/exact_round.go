@@ -2233,6 +2233,15 @@ func (h *heldScope) OutsidePoolRevision(kind models.Kind) uint64 {
 
 var _ integrations.OutsidePoolRevisionReader = (*heldScope)(nil)
 
+func (h *heldScope) OutsidePoolStructuralRevision(kind models.Kind) uint64 {
+	if h.g.at.Epoch == 0 {
+		return h.MockManager.OutsidePoolStructuralRevision(kind)
+	}
+	return h.generation(h.MockManager.OutsidePoolStructuralRevision(kind))
+}
+
+var _ integrations.OutsidePoolStructuralRevisionReader = (*heldScope)(nil)
+
 func (h *heldScope) StagedStartupGeneration() uint64 {
 	return h.generation(h.MockManager.StagedStartupGeneration())
 }

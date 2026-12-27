@@ -423,6 +423,16 @@ func anyFitHasExactLogin(fits []*models.Mock, liveH map[string]string) bool {
 	return false
 }
 
+func filterExactLoginFits(fits []*models.Mock, liveH map[string]string) []*models.Mock {
+	var out []*models.Mock
+	for _, m := range fits {
+		if anyFitHasExactLogin([]*models.Mock{m}, liveH) {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
 func httpAppZoneOf(ctx context.Context) *time.Location {
 	if pz := learn.ProcZoneOf(ctx); pz.Loc != nil {
 		return pz.Loc

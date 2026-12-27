@@ -101,6 +101,21 @@ type HTTP struct {
 	// integrations.OutsidePoolRevision(models.HTTP), ordered by recordedBefore,
 	// so start-up and gap calls do not scan the whole pool on every call.
 	outsidePoolIx outsidePoolCache
+	// giantExact caches lazy-loaded off-heap giant-cohort chunks and monotonic
+	// non-colliding exact-pick cursors outside of a test so 200 concurrent
+	// callers decode at most one copy per recording instead of one per caller.
+	giantExact giantExactCache
+	// keyedExactInFlight tracks mock names currently being claimed by
+	// tryFastKeyedExactEarlyStop so concurrent callers on large legacy
+	// (!ExactServing) buckets pick distinct recordings without colliding on
+	// h.claim or scanning all N recordings in SchemaMatch.
+	keyedExactMu       sync.Mutex
+	keyedExactInFlight map[string]struct{}
+	// uniformExactOutside caches singleflight-built uniform legacy session
+	// buckets (including ConsumeCursorSaturate from DeriveLifetime rule #5)
+	// keyed by (store, requestKey, SessionStructuralRevisionByKind) so 200
+	// concurrent outsideold callers pick in O(1) with zero per-call copies.
+	uniformExactOutside uniformExactOutsideCache
 	// ownBodies is each recording's request body as sameCallBodies read it.
 	ownBodies ownBodies
 	// personCache caches RequestPersonIdentity per recorded mock so repeated
