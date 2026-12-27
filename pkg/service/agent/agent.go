@@ -269,6 +269,12 @@ type Agent struct {
 	// knows the holder's end will never come.
 	clockHeldStart string
 
+	// workerSendMu serializes serveWorkerExactly proxy deliveries so two
+	// overlapping stagings never deliver ServeExactWorker / AddExactWorker
+	// updates out of order. Always acquired strictly outside provenMu and
+	// scopeMu.
+	workerSendMu sync.Mutex
+
 	// scope state backs the /agent/scope/* and /agent/mock/stats API that a
 	// user's test runner (pytest / go test / jest / glue-code) calls to mark
 	// per-test boundaries. In record mode it collects the agent-clock window for
