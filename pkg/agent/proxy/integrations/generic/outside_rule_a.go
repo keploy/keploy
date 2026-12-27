@@ -2159,36 +2159,55 @@ type outsideRuleAPoolMetaCache struct {
 	byKeyNumMasked map[outsideRuleAPoolBucketKey][]int
 }
 
-func maskOutsideTemplatePlainNumbers(tmpl string) string {
-	if tmpl == "" {
+// maskTDSComparedNumbersInSQL replaces ONLY inline numeric literals that map
+// to a compared SQL column in extractTDSSQLParamColumnMap (matching the exact
+// numeric slots emitted by extractTDSOutsideReadMeta). Unmapped numbers such
+// as IN (1001, 1002), BETWEEN 1 AND 1000, modulo expressions, or COALESCE
+// defaults stay verbatim in the template so differing literal lists are never
+// merged across workers.
+func maskTDSComparedNumbersInSQL(sql string) string {
+	if sql == "" {
 		return ""
 	}
-	isIdent := func(b byte) bool {
-		return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
-			(b >= '0' && b <= '9') || b == '_' || b == '@'
+	toks, ok := tokenizeTDSSQL(sql)
+	if !ok || len(toks) == 0 {
+		return sql
+	}
+	_, tokCols := extractTDSSQLParamColumnMap(toks)
+	if len(tokCols) == 0 {
+		return sql
 	}
 	var b strings.Builder
-	b.Grow(len(tmpl))
-	for i := 0; i < len(tmpl); {
-		if tmpl[i] >= '0' && tmpl[i] <= '9' {
-			j := i
-			for j < len(tmpl) && tmpl[j] >= '0' && tmpl[j] <= '9' {
-				j++
-			}
-			prevIdent := i > 0 && isIdent(tmpl[i-1])
-			nextIdent := j < len(tmpl) && isIdent(tmpl[j])
-			if !prevIdent && !nextIdent {
-				b.WriteString("<n>")
-			} else {
-				b.WriteString(tmpl[i:j])
-			}
-			i = j
+	b.Grow(len(sql))
+	last := 0
+	replaced := false
+	for i, tk := range toks {
+		if tk.kind != tdsSQLTokWord || !isPlainNumericWord(tk.text) || tokCols[i] == "" {
 			continue
 		}
-		b.WriteByte(tmpl[i])
-		i++
+		if tk.start < last || tk.end > len(sql) || tk.start >= tk.end {
+			continue
+		}
+		b.WriteString(sql[last:tk.start])
+		b.WriteString("<n>")
+		last = tk.end
+		replaced = true
 	}
+	if !replaced {
+		return sql
+	}
+	b.WriteString(sql[last:])
 	return b.String()
+}
+
+func extractOutsideReadSQLTemplateMaskedComparedNumbers(raw []byte) string {
+	if tds, ok := extractTDSOutsideReadMeta(raw); ok && tds.sql != "" {
+		maskedSQL := maskTDSComparedNumbersInSQL(tds.sql)
+		cleaned := stripSQLCommentsPreserveQuotedIdents(maskedSQL, true)
+		stripped := stripSQLTableQualifiersForTemplate(cleaned)
+		return maskOutsideTargetName(stripped)
+	}
+	return extractOutsideReadSQLTemplate(raw)
 }
 
 func isTDSErrorResponseBytes(rb []byte) bool {
@@ -2272,11 +2291,12 @@ func getOutsideRuleAPoolMeta(allCands []*models.Mock, cachePtr **outsideRuleAPoo
 		entries: make([]outsideRuleAPoolMetaEntry, 0, len(allCands)),
 	}
 	type parsedReqMeta struct {
-		ok     bool
-		target outsideTarget
-		hasTgt bool
-		tmpl   string
-		slots  []outsideReadFilterSlot
+		ok            bool
+		target        outsideTarget
+		hasTgt        bool
+		tmpl          string
+		tmplNumMasked string
+		slots         []outsideReadFilterSlot
 	}
 	type parsedRespMeta struct {
 		respDigest    [32]byte
@@ -2301,11 +2321,12 @@ func getOutsideRuleAPoolMeta(allCands []*models.Mock, cachePtr **outsideRuleAPoo
 					if mRaw, ok := mockRecordedRawBounded(m); ok {
 						mT, okT := extractOutsideTarget(mRaw)
 						rMeta = parsedReqMeta{
-							ok:     true,
-							target: mT,
-							hasTgt: okT,
-							tmpl:   extractOutsideReadSQLTemplate(mRaw),
-							slots:  extractOutsideReadFilterSlots(mRaw),
+							ok:            true,
+							target:        mT,
+							hasTgt:        okT,
+							tmpl:          extractOutsideReadSQLTemplate(mRaw),
+							tmplNumMasked: extractOutsideReadSQLTemplateMaskedComparedNumbers(mRaw),
+							slots:         extractOutsideReadFilterSlots(mRaw),
 						}
 					}
 					reqMemo[rSig] = rMeta
@@ -2313,21 +2334,23 @@ func getOutsideRuleAPoolMeta(allCands []*models.Mock, cachePtr **outsideRuleAPoo
 			} else if mRaw, ok := mockRecordedRawBounded(m); ok {
 				mT, okT := extractOutsideTarget(mRaw)
 				rMeta = parsedReqMeta{
-					ok:     true,
-					target: mT,
-					hasTgt: okT,
-					tmpl:   extractOutsideReadSQLTemplate(mRaw),
-					slots:  extractOutsideReadFilterSlots(mRaw),
+					ok:            true,
+					target:        mT,
+					hasTgt:        okT,
+					tmpl:          extractOutsideReadSQLTemplate(mRaw),
+					tmplNumMasked: extractOutsideReadSQLTemplateMaskedComparedNumbers(mRaw),
+					slots:         extractOutsideReadFilterSlots(mRaw),
 				}
 			}
 		} else if mRaw, ok := mockRecordedRawBounded(m); ok {
 			mT, okT := extractOutsideTarget(mRaw)
 			rMeta = parsedReqMeta{
-				ok:     true,
-				target: mT,
-				hasTgt: okT,
-				tmpl:   extractOutsideReadSQLTemplate(mRaw),
-				slots:  extractOutsideReadFilterSlots(mRaw),
+				ok:            true,
+				target:        mT,
+				hasTgt:        okT,
+				tmpl:          extractOutsideReadSQLTemplate(mRaw),
+				tmplNumMasked: extractOutsideReadSQLTemplateMaskedComparedNumbers(mRaw),
+				slots:         extractOutsideReadFilterSlots(mRaw),
 			}
 		}
 		if !rMeta.ok {
@@ -2372,7 +2395,7 @@ func getOutsideRuleAPoolMeta(allCands []*models.Mock, cachePtr **outsideRuleAPoo
 			target:        rMeta.target,
 			hasTgt:        rMeta.hasTgt,
 			tmpl:          rMeta.tmpl,
-			tmplNumMasked: maskOutsideTemplatePlainNumbers(rMeta.tmpl),
+			tmplNumMasked: rMeta.tmplNumMasked,
 			slots:         rMeta.slots,
 			recAt:         recAt,
 			respDigest:    respM.respDigest,
@@ -2789,10 +2812,9 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 	}
 	// Check per-place distinct recorded values at each differing place di
 	// across pre-parsed pool recordings for this statement/table/key template.
-	liveTmpl := extractOutsideReadSQLTemplate(liveRaw)
-	liveKeyTmpl := liveTmpl
+	liveKeyTmpl := extractOutsideReadSQLTemplate(liveRaw)
 	if maskInlineNumbers {
-		liveKeyTmpl = maskOutsideTemplatePlainNumbers(liveTmpl)
+		liveKeyTmpl = extractOutsideReadSQLTemplateMaskedComparedNumbers(liveRaw)
 	}
 	perPlace := make([]map[string]struct{}, len(diffIdxs))
 	for k, di := range diffIdxs {

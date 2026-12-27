@@ -1178,4 +1178,261 @@ func TestMSSQLChangedReads_R3_BlockersAndParity(t *testing.T) {
 			t.Fatalf("F4 consuming Stage 1 concurrency expected 8 distinct recordings consumed, got %d (%v)", len(seenF4), seenF4)
 		}
 	})
+
+	t.Run("r4_n3_unmapped_in_and_between_lists_isolated_and_a1_8_callers_3_recordings", func(t *testing.T) {
+		// N3: Unmapped numbers in IN (...) and BETWEEN ... AND ... must NOT be
+		// masked in the SQL template, so two workers with different ID lists
+		// get their own rows in both B,A and A,A,B orders when only the time changes.
+		efCols := "SELECT o.Id, o.TenantId, o.CustomerId, o.Status, o.Priority, o.TotalAmount, o.CurrencyCode, o.WarehouseCode, o.CreatedAt, o.DueAt FROM dbo.Orders AS o WHERE o.Status = 'pending' AND "
+		batchInA := efCols + "o.Id IN (1001, 1002) AND o.DueAt <= '2026-12-27T12:00:17Z'"
+		batchInB := efCols + "o.Id IN (2001, 2002) AND o.DueAt <= '2026-12-27T12:00:18Z'"
+		liveBatchInA1 := efCols + "o.Id IN (1001, 1002) AND o.DueAt <= '2026-12-27T13:00:01Z'"
+		liveBatchInA2 := efCols + "o.Id IN (1001, 1002) AND o.DueAt <= '2026-12-27T13:00:02Z'"
+		liveBatchInB := efCols + "o.Id IN (2001, 2002) AND o.DueAt <= '2026-12-27T13:00:03Z'"
+
+		rpcInStmtA := efCols + "o.Id IN (1001, 1002) AND o.DueAt <= @now"
+		rpcInStmtB := efCols + "o.Id IN (2001, 2002) AND o.DueAt <= @now"
+
+		batchBetA := efCols + "o.Id BETWEEN 1 AND 1000 AND o.DueAt <= '2026-12-27T12:00:17Z'"
+		batchBetB := efCols + "o.Id BETWEEN 2001 AND 3000 AND o.DueAt <= '2026-12-27T12:00:18Z'"
+		liveBatchBetA := efCols + "o.Id BETWEEN 1 AND 1000 AND o.DueAt <= '2026-12-27T13:00:04Z'"
+		liveBatchBetB := efCols + "o.Id BETWEEN 2001 AND 3000 AND o.DueAt <= '2026-12-27T13:00:05Z'"
+
+		runOrder := func(name string, recA, recB *models.Mock, calls []struct {
+			req  []byte
+			want string
+		}) {
+			t.Run(name, func(t *testing.T) {
+				pool := []*models.Mock{recA, recB}
+				poolNames := []string{recA.Name, recB.Name}
+				mm := proxy.NewMockManager(nil, nil, logger)
+				defer mm.Close()
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+				mm.StageExactBackground(models.RecordedWithS12Routing)
+				mm.SeedRecordedWindows(windows)
+				mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, pool, models.BaseTime, liveNow.Add(time.Hour))
+				mm.ServeExactBackground(models.RecordedWithS12Routing, poolNames, poolNames)
+				mm.ServeExactPool(models.PoolKeyNone, poolNames)
+				mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+				mm.ServeExactPool(models.PoolKeyNone, poolNames)
+				mm.ServeExactTest("test-2", []*models.Mock{t2Own})
+
+				for idx, c := range calls {
+					ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{c.req}, mm)
+					if err != nil || !ok {
+						t.Fatalf("%s step %d failed: ok=%v err=%v", name, idx+1, ok, err)
+					}
+					if got := decodeTDSPauseResp(resp); len(got) < 8 || got[8:] != c.want {
+						t.Fatalf("%s step %d: got %q, want %q", name, idx+1, got, c.want)
+					}
+				}
+			})
+		}
+
+		// SQL_BATCH IN: B, A and A, A, B.
+		mkBatchIn := func() (*models.Mock, *models.Mock) {
+			return makeTDSGenericMock("n3-batch-in-a", buildTDSSQLBatch(batchInA), buildTDSTabularResp(101, 1, "rows-A"), base.Add(17*time.Second), meta, models.LifetimeSession),
+				makeTDSGenericMock("n3-batch-in-b", buildTDSSQLBatch(batchInB), buildTDSTabularResp(102, 2, "rows-B"), base.Add(18*time.Second), meta, models.LifetimeSession)
+		}
+		a1, b1 := mkBatchIn()
+		runOrder("sql_batch_in_B_then_A", a1, b1, []struct {
+			req  []byte
+			want string
+		}{
+			{buildTDSSQLBatch(liveBatchInB), "rows-B"},
+			{buildTDSSQLBatch(liveBatchInA1), "rows-A"},
+		})
+		a2, b2 := mkBatchIn()
+		runOrder("sql_batch_in_A_A_B", a2, b2, []struct {
+			req  []byte
+			want string
+		}{
+			{buildTDSSQLBatch(liveBatchInA1), "rows-A"},
+			{buildTDSSQLBatch(liveBatchInA2), "rows-A"},
+			{buildTDSSQLBatch(liveBatchInB), "rows-B"},
+		})
+
+		// RPC IN: B, A and A, A, B.
+		mkRPCIn := func() (*models.Mock, *models.Mock) {
+			return makeTDSGenericMock("n3-rpc-in-a",
+					buildTDSPauseRPC(rpcInStmtA, "@now nvarchar(4000)", []string{"@now"}, []string{"2026-12-27T12:00:17Z"}),
+					buildTDSTabularResp(103, 1, "rpc-rows-A"), base.Add(17*time.Second), meta, models.LifetimeSession),
+				makeTDSGenericMock("n3-rpc-in-b",
+					buildTDSPauseRPC(rpcInStmtB, "@now nvarchar(4000)", []string{"@now"}, []string{"2026-12-27T12:00:18Z"}),
+					buildTDSTabularResp(104, 2, "rpc-rows-B"), base.Add(18*time.Second), meta, models.LifetimeSession)
+		}
+		ra1, rb1 := mkRPCIn()
+		runOrder("rpc_in_B_then_A", ra1, rb1, []struct {
+			req  []byte
+			want string
+		}{
+			{buildTDSPauseRPC(rpcInStmtB, "@now nvarchar(4000)", []string{"@now"}, []string{"2026-12-27T13:00:03Z"}), "rpc-rows-B"},
+			{buildTDSPauseRPC(rpcInStmtA, "@now nvarchar(4000)", []string{"@now"}, []string{"2026-12-27T13:00:01Z"}), "rpc-rows-A"},
+		})
+		ra2, rb2 := mkRPCIn()
+		runOrder("rpc_in_A_A_B", ra2, rb2, []struct {
+			req  []byte
+			want string
+		}{
+			{buildTDSPauseRPC(rpcInStmtA, "@now nvarchar(4000)", []string{"@now"}, []string{"2026-12-27T13:00:01Z"}), "rpc-rows-A"},
+			{buildTDSPauseRPC(rpcInStmtA, "@now nvarchar(4000)", []string{"@now"}, []string{"2026-12-27T13:00:02Z"}), "rpc-rows-A"},
+			{buildTDSPauseRPC(rpcInStmtB, "@now nvarchar(4000)", []string{"@now"}, []string{"2026-12-27T13:00:03Z"}), "rpc-rows-B"},
+		})
+
+		// SQL_BATCH BETWEEN: B, A with new time.
+		betA := makeTDSGenericMock("n3-bet-a", buildTDSSQLBatch(batchBetA), buildTDSTabularResp(105, 1, "bet-rows-A"), base.Add(17*time.Second), meta, models.LifetimeSession)
+		betB := makeTDSGenericMock("n3-bet-b", buildTDSSQLBatch(batchBetB), buildTDSTabularResp(106, 2, "bet-rows-B"), base.Add(18*time.Second), meta, models.LifetimeSession)
+		runOrder("sql_batch_between_B_then_A", betA, betB, []struct {
+			req  []byte
+			want string
+		}{
+			{buildTDSSQLBatch(liveBatchBetB), "bet-rows-B"},
+			{buildTDSSQLBatch(liveBatchBetA), "bet-rows-A"},
+		})
+
+		// Direct matchOpenTestOutsideChangedRead N3 proof (new UUID so
+		// findNormalizedReadMatch does not pre-match): on 21bcf927fc the
+		// over-broad number mask merges IN (1001, 1002) with IN (2001, 2002)
+		// and BETWEEN 1 AND 1000 with BETWEEN 2001 AND 3000, serving rows-A
+		// to worker B and letting the second A steal B's recording.
+		mkUUIDBatchIn := func() (*models.Mock, *models.Mock) {
+			return makeTDSGenericMock("n3-uuid-batch-a",
+					buildTDSSQLBatch(efCols+"o.Id IN (1001, 1002) AND o.ReqId <> '11111111-1111-4111-8111-000000000001'"),
+					buildTDSTabularResp(121, 1, "rows-A"), base.Add(17*time.Second), meta, models.LifetimeSession),
+				makeTDSGenericMock("n3-uuid-batch-b",
+					buildTDSSQLBatch(efCols+"o.Id IN (2001, 2002) AND o.ReqId <> '11111111-1111-4111-8111-000000000002'"),
+					buildTDSTabularResp(122, 2, "rows-B"), base.Add(18*time.Second), meta, models.LifetimeSession)
+		}
+		ua1, ub1 := mkUUIDBatchIn()
+		runOrder("sql_batch_in_uuid_B_then_A", ua1, ub1, []struct {
+			req  []byte
+			want string
+		}{
+			{buildTDSSQLBatch(efCols + "o.Id IN (2001, 2002) AND o.ReqId <> '22222222-2222-4222-8222-000000000001'"), "rows-B"},
+			{buildTDSSQLBatch(efCols + "o.Id IN (1001, 1002) AND o.ReqId <> '22222222-2222-4222-8222-000000000002'"), "rows-A"},
+		})
+		ua2, ub2 := mkUUIDBatchIn()
+		runOrder("sql_batch_in_uuid_A_A_B", ua2, ub2, []struct {
+			req  []byte
+			want string
+		}{
+			{buildTDSSQLBatch(efCols + "o.Id IN (1001, 1002) AND o.ReqId <> '22222222-2222-4222-8222-000000000011'"), "rows-A"},
+			{buildTDSSQLBatch(efCols + "o.Id IN (1001, 1002) AND o.ReqId <> '22222222-2222-4222-8222-000000000012'"), "rows-A"},
+			{buildTDSSQLBatch(efCols + "o.Id IN (2001, 2002) AND o.ReqId <> '22222222-2222-4222-8222-000000000013'"), "rows-B"},
+		})
+
+		rpcUUIDInA := efCols + "o.Id IN (1001, 1002) AND o.ReqId <> @reqId"
+		rpcUUIDInB := efCols + "o.Id IN (2001, 2002) AND o.ReqId <> @reqId"
+		mkUUIDRPCIn := func() (*models.Mock, *models.Mock) {
+			return makeTDSGenericMock("n3-uuid-rpc-a",
+					buildTDSPauseRPC(rpcUUIDInA, "@reqId nvarchar(4000)", []string{"@reqId"}, []string{"33333333-3333-4333-8333-000000000001"}),
+					buildTDSTabularResp(123, 1, "rpc-rows-A"), base.Add(17*time.Second), meta, models.LifetimeSession),
+				makeTDSGenericMock("n3-uuid-rpc-b",
+					buildTDSPauseRPC(rpcUUIDInB, "@reqId nvarchar(4000)", []string{"@reqId"}, []string{"33333333-3333-4333-8333-000000000002"}),
+					buildTDSTabularResp(124, 2, "rpc-rows-B"), base.Add(18*time.Second), meta, models.LifetimeSession)
+		}
+		ura1, urb1 := mkUUIDRPCIn()
+		runOrder("rpc_in_uuid_B_then_A", ura1, urb1, []struct {
+			req  []byte
+			want string
+		}{
+			{buildTDSPauseRPC(rpcUUIDInB, "@reqId nvarchar(4000)", []string{"@reqId"}, []string{"44444444-4444-4444-8444-000000000001"}), "rpc-rows-B"},
+			{buildTDSPauseRPC(rpcUUIDInA, "@reqId nvarchar(4000)", []string{"@reqId"}, []string{"44444444-4444-4444-8444-000000000002"}), "rpc-rows-A"},
+		})
+		ura2, urb2 := mkUUIDRPCIn()
+		runOrder("rpc_in_uuid_A_A_B", ura2, urb2, []struct {
+			req  []byte
+			want string
+		}{
+			{buildTDSPauseRPC(rpcUUIDInA, "@reqId nvarchar(4000)", []string{"@reqId"}, []string{"44444444-4444-4444-8444-000000000011"}), "rpc-rows-A"},
+			{buildTDSPauseRPC(rpcUUIDInA, "@reqId nvarchar(4000)", []string{"@reqId"}, []string{"44444444-4444-4444-8444-000000000012"}), "rpc-rows-A"},
+			{buildTDSPauseRPC(rpcUUIDInB, "@reqId nvarchar(4000)", []string{"@reqId"}, []string{"44444444-4444-4444-8444-000000000013"}), "rpc-rows-B"},
+		})
+
+		uBetA := makeTDSGenericMock("n3-uuid-bet-a",
+			buildTDSSQLBatch(efCols+"o.Id BETWEEN 1 AND 1000 AND o.ReqId <> '55555555-5555-4555-8555-000000000001'"),
+			buildTDSTabularResp(125, 1, "bet-rows-A"), base.Add(17*time.Second), meta, models.LifetimeSession)
+		uBetB := makeTDSGenericMock("n3-uuid-bet-b",
+			buildTDSSQLBatch(efCols+"o.Id BETWEEN 2001 AND 3000 AND o.ReqId <> '55555555-5555-4555-8555-000000000002'"),
+			buildTDSTabularResp(126, 2, "bet-rows-B"), base.Add(18*time.Second), meta, models.LifetimeSession)
+		runOrder("sql_batch_between_uuid_B_then_A", uBetA, uBetB, []struct {
+			req  []byte
+			want string
+		}{
+			{buildTDSSQLBatch(efCols + "o.Id BETWEEN 2001 AND 3000 AND o.ReqId <> '66666666-6666-4666-8666-000000000001'"), "bet-rows-B"},
+			{buildTDSSQLBatch(efCols + "o.Id BETWEEN 1 AND 1000 AND o.ReqId <> '66666666-6666-4666-8666-000000000002'"), "bet-rows-A"},
+		})
+
+		// A1: 8 concurrent callers contending for 3 present-pause recordings under -race.
+		// All 8 callers MUST be answered (zero misses when a caller loses a claim).
+		t.Run("a1_8_callers_3_recordings_no_miss_on_lost_claim", func(t *testing.T) {
+			a1Stmt := "SELECT val FROM dbo.a1_contend WHERE req_id = @p1"
+			var pool []*models.Mock
+			var poolNames []string
+			for j := 1; j <= 3; j++ {
+				m := makeTDSGenericMock(fmt.Sprintf("a1-r%d", j),
+					buildTDSPauseRPC(a1Stmt, "@p1 nvarchar(4000)", []string{"@p1"}, []string{fmt.Sprintf("eeeeeeee-eeee-4eee-8eee-0000000000%02d", j)}),
+					buildTDSTabularResp(uint16(110+j), byte(j), fmt.Sprintf("a1-v%d", j)), base.Add(time.Duration(16+j)*time.Second), meta, models.LifetimeSession)
+				pool = append(pool, m)
+				poolNames = append(poolNames, m.Name)
+			}
+
+			mm := proxy.NewMockManager(nil, nil, logger)
+			defer mm.Close()
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+			mm.StageExactBackground(models.RecordedWithS12Routing)
+			mm.SeedRecordedWindows(windows)
+			mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, pool, models.BaseTime, liveNow.Add(time.Hour))
+			mm.ServeExactBackground(models.RecordedWithS12Routing, poolNames, poolNames)
+			mm.ServeExactPool(models.PoolKeyNone, poolNames)
+			mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+			mm.ServeExactPool(models.PoolKeyNone, poolNames)
+			mm.ServeExactTest("test-2", []*models.Mock{t2Own})
+
+			startGate := make(chan struct{})
+			var wg sync.WaitGroup
+			gotVals := make(chan string, 8)
+			errCh := make(chan error, 8)
+			for g := 0; g < 8; g++ {
+				wg.Add(1)
+				go func(id int) {
+					defer wg.Done()
+					<-startGate
+					req := buildTDSPauseRPC(a1Stmt, "@p1 nvarchar(4000)", []string{"@p1"}, []string{fmt.Sprintf("ffffffff-ffff-4fff-8fff-0000000000%02d", id+1)})
+					ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{req}, mm)
+					if err != nil || !ok {
+						errCh <- fmt.Errorf("A1 goroutine %d missed: ok=%v err=%v", id, ok, err)
+						return
+					}
+					raw := decodeTDSPauseResp(resp)
+					if len(raw) < 8 {
+						errCh <- fmt.Errorf("A1 goroutine %d short resp %q", id, raw)
+						return
+					}
+					gotVals <- raw[8:]
+				}(g)
+			}
+			close(startGate)
+			wg.Wait()
+			close(errCh)
+			close(gotVals)
+			for cerr := range errCh {
+				t.Fatal(cerr)
+			}
+			seen := make(map[string]int, 3)
+			total := 0
+			for v := range gotVals {
+				seen[v]++
+				total++
+			}
+			if total != 8 {
+				t.Fatalf("A1 expected all 8 callers answered, got %d (%v)", total, seen)
+			}
+			if len(seen) != 3 {
+				t.Fatalf("A1 expected all 3 recordings served across 8 callers, got %d (%v)", len(seen), seen)
+			}
+		})
+	})
 }

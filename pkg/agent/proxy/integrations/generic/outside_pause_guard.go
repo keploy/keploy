@@ -2128,7 +2128,7 @@ func matchOpenTestOutsideChangedRead(
 	}
 
 	liveT, hasLiveT := extractOutsideTarget(liveRaw)
-	liveTmplNumMasked := maskOutsideTemplatePlainNumbers(extractOutsideReadSQLTemplate(liveRaw))
+	liveTmplNumMasked := extractOutsideReadSQLTemplateMaskedComparedNumbers(liveRaw)
 	liveSlots := extractOutsideReadFilterSlots(liveRaw)
 	if len(liveSlots) == 0 {
 		return nil, nil, "", false, false, false

@@ -1058,7 +1058,6 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 													return false, nil, err
 												}
 												if !tryClaimOutsideServedOnDB(mockDb, chosenRead) {
-													markRefused(&refused, chosenRead)
 													continue
 												}
 												updatedRead := *chosenRead
@@ -1891,7 +1890,6 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 										return false, nil, err
 									}
 									if !tryClaimOutsideServedOnDB(mockDb, chosenRead) {
-										markRefused(&refused, chosenRead)
 										continue
 									}
 									updatedRead := *chosenRead
@@ -2149,7 +2147,6 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 										return false, nil, err
 									}
 									if !tryClaimOutsideServedOnDB(mockDb, chosenRead) {
-										markRefused(&refused, chosenRead)
 										continue
 									}
 									updatedRead := *chosenRead
