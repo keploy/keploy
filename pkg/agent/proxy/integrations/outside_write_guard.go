@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -76,9 +77,13 @@ const (
 	OutsidePauseFallbackReleased
 
 	// OutsidePauseServe means the shared rule selected Mock (the next unused,
-	// non-ticked-off recording in the present pause in recorded order, or in
-	// ReleasedAnswersCrossPause mode the next unused recording). Callers must
-	// mark Mock used through the store's consume door so every path sees it.
+	// non-ticked-off recording in the present pause in recorded order).
+	//
+	// Caller contract: "serve" only counts once the store has marked the
+	// recording as used; if another call was faster and claimed Mock first,
+	// ask the function again (at most as often as there are candidates) and
+	// never hand the same recording out twice. Every protocol wiring should
+	// cover two equal-shaped concurrent calls under -race.
 	OutsidePauseServe
 
 	// OutsidePauseRefuse means the call must be refused (never reusing a used
@@ -140,12 +145,6 @@ type OutsideChangedCallRequest[T any] struct {
 	// once-per-shape "differs in more than times" classification. When nil,
 	// the built-in protocol-aware mock answer comparator is used.
 	AnswerBytes func(T) []byte
-
-	// ReleasedAnswersCrossPause enables the per-protocol measured override
-	// (such as MySQL or any protocol where released v3.13.23 answers changed
-	// writes with data): a used recording is STILL never given again, while
-	// unused recordings may answer even across pauses.
-	ReleasedAnswersCrossPause bool
 
 	// State optionally supplies caller-owned per-staging state when db does
 	// not implement ParserKeep (minimal unit-test stubs). Ignored whenever db
@@ -241,6 +240,29 @@ func isNonExactWindowClosed(db MockMemDb) bool {
 	return false
 }
 
+// nonExactActiveWindowPause resolves the active window's pause index from
+// CurrentTestWindow() on a real root store (implements ParserKeep). This
+// closes the brief window-opening gap in SetMocksWithWindow where the new
+// window is already active before placeWindowAt advances RunPlace.Reached.
+func nonExactActiveWindowPause(db MockMemDb, w *models.WindowSchedule) (int, bool) {
+	root := unwrapPauseStoreRoot(db)
+	if root == nil {
+		return -1, false
+	}
+	if _, ok := root.(ParserKeep); !ok || !root.IsTestWindowActive() {
+		return -1, false
+	}
+	winStart, _ := root.CurrentTestWindow()
+	if winStart.IsZero() || winStart.Equal(models.BaseTime) {
+		return -1, false
+	}
+	idx := w.CurrentIndex(winStart)
+	if idx < 0 {
+		return -1, false
+	}
+	return idx, true
+}
+
 func CurrentPauseIndex(db MockMemDb) (pause int, sched *models.WindowSchedule, ok bool) {
 	if db == nil {
 		return -1, nil, false
@@ -258,13 +280,15 @@ func CurrentPauseIndex(db MockMemDb) (pause int, sched *models.WindowSchedule, o
 	if p.SetEnd {
 		return n, w, true
 	}
-	if p.Reached <= 0 {
-		return 0, w, true
+	cur := 0
+	if p.Reached > 0 {
+		cur = p.Reached / 2
 	}
-	cur := p.Reached / 2
-	if p.Reached%2 == 1 {
-		if _, exact := SequenceViewOf(db); !exact && isNonExactWindowClosed(db) {
+	if _, exact := SequenceViewOf(db); !exact {
+		if p.Reached > 0 && p.Reached%2 == 1 && isNonExactWindowClosed(db) {
 			cur = (p.Reached + 1) / 2
+		} else if idx, hasWin := nonExactActiveWindowPause(db, w); hasWin && idx > cur {
+			cur = idx
 		}
 	}
 	if cur > n {
@@ -528,7 +552,8 @@ type trackedEarlierMock[T any] struct {
 // OutsidePauseCollector evaluates the unified outside-write and pause guard in a
 // single O(1)-memory streaming pass over a shape's recorded outside-of-test
 // candidates (including off-heap giant cohorts streamed via
-// StreamWindowOffHeapCohort on disk).
+// StreamWindowOffHeapCohortStaged on disk so both used and unused mocks are
+// observed).
 type OutsidePauseCollector[T any] struct {
 	db    MockMemDb
 	req   OutsideChangedCallRequest[T]
@@ -758,6 +783,12 @@ func earlierRecording(atA time.Time, nameA string, atB time.Time, nameB string) 
 
 // Decide finalizes the verdict after all recorded candidates of the shape have
 // been fed via Add.
+//
+// Caller contract: an OutsidePauseServe verdict only counts once the store has
+// marked the recording as used; if another call was faster and claimed Mock
+// first, ask the function again (at most as often as there are candidates) and
+// never hand the same recording out twice. Every wiring should cover two
+// equal-shaped concurrent calls under -race.
 func (c *OutsidePauseCollector[T]) Decide() OutsidePauseDecision[T] {
 	dec, _ := c.decideInternal()
 	return dec
@@ -870,20 +901,10 @@ func (c *OutsidePauseCollector[T]) decideInternal() (OutsidePauseDecision[T], bo
 		}, false
 	}
 
-	// No seeded WindowSchedule (e.g. keploy mock replay without test windows)
-	// or protocol-measured cross-pause allowance (e.g. MySQL): still never
-	// reuse a used recording, prefer present-pause unused when available, else
-	// next unused in recorded order.
-	if !c.hasSchedule || c.req.ReleasedAnswersCrossPause {
-		if c.hasPresent {
-			return OutsidePauseDecision[T]{
-				Action:         OutsidePauseServe,
-				Candidate:      c.oldestPresent,
-				Mock:           c.oldestPresentMk,
-				AnswersHasData: true,
-				CurrentPause:   c.curPause,
-			}, false
-		}
+	// No seeded WindowSchedule (e.g. keploy mock replay without test windows):
+	// still never reuse a used recording; serve the next unused recording in
+	// recorded order.
+	if !c.hasSchedule {
 		return OutsidePauseDecision[T]{
 			Action:         OutsidePauseServe,
 			Candidate:      c.oldestAnyUnused,
@@ -957,9 +978,15 @@ func (c *OutsidePauseCollector[T]) decideInternal() (OutsidePauseDecision[T], bo
 }
 
 // DecideOutsideChangedCallStream runs OutsidePauseCollector over a streaming
-// cohort (such as StreamWindowOffHeapCohort on disk), automatically retrying
-// if concurrent goroutines exhaust all bounded tracked earlier-pause
-// candidates during a single streaming pass.
+// cohort (such as StreamWindowOffHeapCohortStaged on disk, including both used
+// and unused recordings), automatically retrying if concurrent goroutines
+// exhaust all bounded tracked earlier-pause candidates during a single pass.
+//
+// Caller contract: an OutsidePauseServe verdict only counts once the store has
+// marked the recording as used; if another call was faster and claimed Mock
+// first, ask the function again (at most as often as there are candidates) and
+// never hand the same recording out twice. Every wiring should cover two
+// equal-shaped concurrent calls under -race.
 func DecideOutsideChangedCallStream[T any](
 	db MockMemDb,
 	req OutsideChangedCallRequest[T],
@@ -995,6 +1022,12 @@ func DecideOutsideChangedCallStream[T any](
 // Pass ALL recorded outside-of-test candidates of req.ShapeKey (both used and
 // unused) without pre-filtering out used ones so the shape's recorded answers
 // can be classified accurately. The candidates slice is never mutated in place.
+//
+// Caller contract: an OutsidePauseServe verdict only counts once the store has
+// marked the recording as used; if another call was faster and claimed Mock
+// first, ask the function again (at most as often as there are candidates) and
+// never hand the same recording out twice. Every wiring should cover two
+// equal-shaped concurrent calls under -race.
 func DecideOutsideChangedCall[T any](
 	db MockMemDb,
 	req OutsideChangedCallRequest[T],
@@ -1128,7 +1161,7 @@ func jsonValuesEqualApartFromTimes(field string, a any, tA time.Time, b any, tB 
 		}
 		return true
 	default:
-		return false
+		return reflect.DeepEqual(a, b)
 	}
 }
 
@@ -1242,7 +1275,7 @@ func typedValuesEqualApartFromTimes(field string, a any, tA time.Time, b any, tB
 		}
 		return true
 	default:
-		return false
+		return reflect.DeepEqual(a, b)
 	}
 }
 
@@ -1468,10 +1501,16 @@ func mocksAnswerEqualApartFromTimes(a, b *models.Mock) bool {
 	}
 	// Disk-spilled responses elide inline payload fields; fail safe as
 	// carrying data rather than comparing empty inline fields as equal.
-	// Fault mocks carry injected error behavior and cannot be treated as
-	// identical no-data heartbeats.
-	if a.HasSpilledResponse() || b.HasSpilledResponse() || a.Spec.Fault != nil || b.Spec.Fault != nil {
+	if a.HasSpilledResponse() || b.HasSpilledResponse() {
 		return false
+	}
+	// Compare injected Fault specs ignoring the human-readable Observed text
+	// so identical connection-reset/timeout endpoints stay equal while
+	// differing faults count as data.
+	if a.Spec.Fault != nil || b.Spec.Fault != nil {
+		if !faultEqualApartFromObserved(a.Spec.Fault, b.Spec.Fault) {
+			return false
+		}
 	}
 	tA, tB := models.PlaceOf(a), models.PlaceOf(b)
 
@@ -1495,7 +1534,8 @@ func mocksAnswerEqualApartFromTimes(a, b *models.Mock) bool {
 	if a.Spec.PostgresV3 != nil || b.Spec.PostgresV3 != nil {
 		return postgresV3EqualApartFromTimes(a.Spec.PostgresV3, tA, b.Spec.PostgresV3, tB)
 	}
-	// MongoDB (compare Message only, ignoring wire Header IDs and ReadDelay).
+	// MongoDB (compare Message only, ignoring wire Header IDs, ReadDelay, and
+	// replica-set volatile metadata keys).
 	if len(a.Spec.MongoResponses) > 0 || len(b.Spec.MongoResponses) > 0 {
 		return mongoRespEqualApartFromTimes(a.Spec.MongoResponses, tA, b.Spec.MongoResponses, tB)
 	}
@@ -1508,15 +1548,147 @@ func mocksAnswerEqualApartFromTimes(a, b *models.Mock) bool {
 	return AnswersEqualApartFromTimes(ba, tA, bb, tB)
 }
 
+func faultEqualApartFromObserved(a, b *models.Fault) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	ca, cb := *a, *b
+	ca.Observed = ""
+	cb.Observed = ""
+	return ca == cb
+}
+
+var mongoVolatileResponseKeys = map[string]struct{}{
+	"$clusterTime":  {},
+	"operationTime": {},
+	"opTime":        {},
+	"electionId":    {},
+}
+
+func stripMongoVolatileKeys(v any) any {
+	switch tv := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(tv))
+		for k, val := range tv {
+			if _, volatile := mongoVolatileResponseKeys[k]; volatile {
+				continue
+			}
+			out[k] = stripMongoVolatileKeys(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(tv))
+		for i := range tv {
+			out[i] = stripMongoVolatileKeys(tv[i])
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func unwrapMongoSectionEnvelope(sec string) (string, []byte, bool) {
+	s := strings.TrimSpace(sec)
+	if len(s) >= 2 && s[0] == '{' && s[len(s)-1] == '}' {
+		inner := strings.TrimSpace(s[1 : len(s)-1])
+		for _, prefix := range []string{"SectionSingle msg:", `"SectionSingle msg":`} {
+			if strings.HasPrefix(inner, prefix) {
+				body := strings.TrimSpace(inner[len(prefix):])
+				return "SectionSingle msg", []byte(body), true
+			}
+		}
+	}
+	return "", []byte(s), false
+}
+
+func mongoSectionEqualApartFromTimes(a string, tA time.Time, b string, tB time.Time) bool {
+	if a == b {
+		return true
+	}
+	pa, ba, okA := unwrapMongoSectionEnvelope(a)
+	pb, bb, okB := unwrapMongoSectionEnvelope(b)
+	if okA != okB || pa != pb {
+		return false
+	}
+	if ja, okJA := decodeJSONNumberValue(ba); okJA {
+		if jb, okJB := decodeJSONNumberValue(bb); okJB {
+			return jsonValuesEqualApartFromTimes("", stripMongoVolatileKeys(ja), tA, stripMongoVolatileKeys(jb), tB)
+		}
+	}
+	return AnswersEqualApartFromTimes(ba, tA, bb, tB)
+}
+
+func mongoOpMessageValue(m any) (models.MongoOpMessage, bool) {
+	switch v := m.(type) {
+	case *models.MongoOpMessage:
+		if v == nil {
+			return models.MongoOpMessage{}, false
+		}
+		return *v, true
+	case models.MongoOpMessage:
+		return v, true
+	default:
+		return models.MongoOpMessage{}, false
+	}
+}
+
+func mongoOpReplyValue(m any) (models.MongoOpReply, bool) {
+	switch v := m.(type) {
+	case *models.MongoOpReply:
+		if v == nil {
+			return models.MongoOpReply{}, false
+		}
+		return *v, true
+	case models.MongoOpReply:
+		return v, true
+	default:
+		return models.MongoOpReply{}, false
+	}
+}
+
 func mongoRespEqualApartFromTimes(a []models.MongoResponse, tA time.Time, b []models.MongoResponse, tB time.Time) bool {
 	if len(a) != len(b) {
 		return false
 	}
 	for i := range a {
+		if ma, okA := mongoOpMessageValue(a[i].Message); okA {
+			mb, okB := mongoOpMessageValue(b[i].Message)
+			if !okB || ma.FlagBits != mb.FlagBits || len(ma.Sections) != len(mb.Sections) {
+				return false
+			}
+			for j := range ma.Sections {
+				if !mongoSectionEqualApartFromTimes(ma.Sections[j], tA, mb.Sections[j], tB) {
+					return false
+				}
+			}
+			continue
+		}
+		if ra, okA := mongoOpReplyValue(a[i].Message); okA {
+			rb, okB := mongoOpReplyValue(b[i].Message)
+			if !okB || ra.ResponseFlags != rb.ResponseFlags || ra.CursorID != rb.CursorID ||
+				ra.StartingFrom != rb.StartingFrom || ra.NumberReturned != rb.NumberReturned ||
+				len(ra.Documents) != len(rb.Documents) {
+				return false
+			}
+			for j := range ra.Documents {
+				if !mongoSectionEqualApartFromTimes(ra.Documents[j], tA, rb.Documents[j], tB) {
+					return false
+				}
+			}
+			continue
+		}
 		ba, errA := json.Marshal(a[i].Message)
 		bb, errB := json.Marshal(b[i].Message)
 		if errA != nil || errB != nil {
 			return false
+		}
+		if ja, okJA := decodeJSONNumberValue(ba); okJA {
+			if jb, okJB := decodeJSONNumberValue(bb); okJB {
+				if !jsonValuesEqualApartFromTimes("", stripMongoVolatileKeys(ja), tA, stripMongoVolatileKeys(jb), tB) {
+					return false
+				}
+				continue
+			}
 		}
 		if !AnswersEqualApartFromTimes(ba, tA, bb, tB) {
 			return false
@@ -1601,15 +1773,49 @@ func postgresV3RespEqualApartFromTimes(a *models.PostgresV3Response, tA time.Tim
 	return true
 }
 
+// isOutsideReceiptResponseHeader is the closed shared list of transport/trace
+// receipt response headers ignored when deciding whether multiple recorded
+// HTTP/1.1, HTTP/2, or gRPC answers carry data (union of HTTP/1.1, HTTP/2, and
+// gRPC receipt lists plus standard proxy/rate-limit timing receipt headers).
+func isOutsideReceiptResponseHeader(lowerKey string) bool {
+	switch lowerKey {
+	case "content-length",
+		"date",
+		"request-id",
+		"x-request-id",
+		"x-correlation-id",
+		"x-trace-id",
+		"traceparent",
+		"tracestate",
+		"x-amzn-requestid",
+		"x-amz-request-id",
+		"x-amz-id-2",
+		"x-b3-traceid",
+		"x-b3-spanid",
+		"x-cloud-trace-context",
+		"age",
+		"x-served-by",
+		"grpc-server-stats-bin",
+		"x-runtime",
+		"server-timing",
+		"x-envoy-upstream-service-time",
+		"cf-ray",
+		"x-ratelimit-remaining",
+		"x-ratelimit-reset":
+		return true
+	}
+	return false
+}
+
 func httpHeadersEqualApartFromTimes(a map[string]string, tA time.Time, b map[string]string, tB time.Time) bool {
 	norm := func(m map[string]string) map[string]string {
 		out := make(map[string]string, len(m))
 		for k, v := range m {
-			lk := strings.ToLower(k)
-			if lk == "content-length" {
+			lk := strings.ToLower(strings.TrimSpace(k))
+			if isOutsideReceiptResponseHeader(lk) {
 				continue
 			}
-			out[lk] = v
+			out[lk] = strings.TrimSpace(v)
 		}
 		return out
 	}

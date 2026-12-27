@@ -520,11 +520,11 @@ func TestDecideOutsideChangedCall_FullPauseAndTickOffRules(t *testing.T) {
 	}
 
 	// 2. Marked/masked or list-order-only diff on a data-bearing shape
-	// counts as equal-like with one limit -- never takes
-	// a recording of a LATER pause. Serves the next unused recording of the
-	// present pause (m1a, ignoring earlier unused m0!), and once the present
-	// pause is exhausted returns OutsidePauseEqualExhausted with the pause's
-	// last recording (m1b) rather than stealing m2a.
+	// counts as equal-like with one limit -- never takes a recording of a
+	// LATER pause. Serves the next unused recording of the present pause
+	// (m1a, ignoring earlier unused m0!), and once the present pause is
+	// exhausted returns OutsidePauseRefuse rather than stealing m2a or
+	// reusing a used recording.
 	eqLikeDB := newStubOutsideWriteDB(sched, models.RunEnd(0), true, true)
 	for _, eqLike := range []OutsideWriteDiff{
 		{Verdict: dynamicval.VerdictDifferent, MarkedOrMasked: true},
@@ -651,7 +651,7 @@ func TestDecideOutsideChangedCall_FullPauseAndTickOffRules(t *testing.T) {
 		t.Fatalf("all used got %+v, want Refuse(AllUsed)", dec6)
 	}
 
-	// Backing slice must never be mutated (Q9).
+	// Backing slice must never be mutated.
 	if !slices.Equal(cands, origSnapshot) {
 		t.Fatal("candidates slice was mutated in place")
 	}
@@ -663,7 +663,7 @@ func TestDecideOutsideChangedCall_FullPauseAndTickOffRules(t *testing.T) {
 	}
 }
 
-func TestDecideOutsideChangedCall_HeartbeatSingleAndMySQLOverride(t *testing.T) {
+func TestDecideOutsideChangedCall_HeartbeatSingleAndStartupOnly(t *testing.T) {
 	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
 	sched := models.NewWindowSchedule([]models.TestWindow{
 		{TestCase: "t0", Start: base.Add(10 * time.Second), End: base.Add(15 * time.Second)},
@@ -716,35 +716,7 @@ func TestDecideOutsideChangedCall_HeartbeatSingleAndMySQLOverride(t *testing.T) 
 		t.Fatalf("delete-door shrunk-to-1 used got %+v, want Refuse(AllUsed)", dec)
 	}
 
-	// 4. MySQL / measured cross-pause override (08:32 #5, 08:39 #5):
-	// answers unused even when earlier pause has unused, but NEVER reuses used!
-	my0 := makeGenericMock("my0", base.Add(2*time.Second), `{"insert_id":1}`)
-	my1 := makeGenericMock("my1", base.Add(18*time.Second), `{"insert_id":2}`)
-	myReq := OutsideChangedCallRequest[*models.Mock]{
-		ShapeKey:                  "mysql:INSERT INTO jobs",
-		Diffs:                     []OutsideWriteDiff{{Verdict: dynamicval.VerdictDifferent}},
-		MockOf:                    func(m *models.Mock) *models.Mock { return m },
-		ReleasedAnswersCrossPause: true,
-	}
-	// Present pause (Pause 1) has my1 -> serves my1 first.
-	decMy1 := DecideOutsideChangedCall(db, myReq, []*models.Mock{my0, my1})
-	if decMy1.Action != OutsidePauseServe || decMy1.Mock != my1 {
-		t.Fatalf("mysql cross-pause 1 got %+v, want Serve(my1)", decMy1)
-	}
-	db.markUsed("my1")
-	// Present pause empty, earlier pause still has unused my0 -> serves my0.
-	decMy2 := DecideOutsideChangedCall(db, myReq, []*models.Mock{my0, my1})
-	if decMy2.Action != OutsidePauseServe || decMy2.Mock != my0 {
-		t.Fatalf("mysql cross-pause 2 got %+v, want Serve(my0)", decMy2)
-	}
-	db.markUsed("my0")
-	// All used -> MUST refuse (never gives a used recording again).
-	decMy3 := DecideOutsideChangedCall(db, myReq, []*models.Mock{my0, my1})
-	if decMy3.Action != OutsidePauseRefuse || decMy3.Reason != OutsidePauseRefuseAllUsed {
-		t.Fatalf("mysql all-used got %+v, want Refuse(AllUsed)", decMy3)
-	}
-
-	// 5. Shape recorded ONLY at start-up (Pause 0) and asked between tests
+	// 4. Shape recorded ONLY at start-up (Pause 0) and asked between tests
 	// (Pause 1, e.g. HTTP/1.1): NEVER answered from start-up -- refused every
 	// time (ticks off start-up recordings for changed calls only, then AllUsed).
 	st1 := makeHTTPMock("http-boot-1", base.Add(2*time.Second), 201, nil, `{"id":1}`)
@@ -814,12 +786,10 @@ func TestDecideOutsideChangedCall_SliceMatchesStreamingCollector_Differential(t 
 		case 4:
 			diffs = []OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindUUID}}
 		}
-		cross := rng.Intn(4) == 0
 		req := OutsideChangedCallRequest[*models.Mock]{
-			ShapeKey:                  fmt.Sprintf("shape-%d", trial),
-			Diffs:                     diffs,
-			MockOf:                    func(m *models.Mock) *models.Mock { return m },
-			ReleasedAnswersCrossPause: cross,
+			ShapeKey: fmt.Sprintf("shape-%d", trial),
+			Diffs:    diffs,
+			MockOf:   func(m *models.Mock) *models.Mock { return m },
 		}
 
 		d1 := DecideOutsideChangedCall(dbSlice, req, cands)
@@ -985,26 +955,41 @@ func TestMocksAnswerEqualApartFromTimes_SpilledAndFaultFailSafe(t *testing.T) {
 		t.Fatalf("spilled mocks must fail safe as data-bearing: got %+v, want Serve(spilled-1) with AnswersHasData=true", dec)
 	}
 
-	// Fault mocks carry injected error behavior and must also fail safe.
+	// Fault mocks with identical Fault specs (ignoring Observed text) stay
+	// equal (no data), while differing Fault specs count as carrying data.
 	f1 := &models.Mock{
 		Name: "fault-1",
 		Spec: models.MockSpec{
 			ReqTimestampMock: base.Add(18 * time.Second),
-			Fault:            &models.Fault{Kind: models.FaultReset},
+			Fault:            &models.Fault{Kind: models.FaultReset, Observed: "read: connection reset by peer"},
 		},
 	}
 	f2 := &models.Mock{
 		Name: "fault-2",
 		Spec: models.MockSpec{
 			ReqTimestampMock: base.Add(19 * time.Second),
-			Fault:            &models.Fault{Kind: models.FaultReset},
+			Fault:            &models.Fault{Kind: models.FaultReset, Observed: "EOF"},
 		},
 	}
-	reqFault := req
-	reqFault.ShapeKey = "http:POST:/fault"
-	decF := DecideOutsideChangedCall(db, reqFault, []*models.Mock{f1, f2})
-	if decF.Action != OutsidePauseServe || !decF.AnswersHasData || decF.Mock != f1 {
-		t.Fatalf("fault mocks must fail safe as data-bearing: got %+v, want Serve(fault-1) with AnswersHasData=true", decF)
+	reqFaultEq := req
+	reqFaultEq.ShapeKey = "http:POST:/fault-equal"
+	decFEq := DecideOutsideChangedCall(db, reqFaultEq, []*models.Mock{f1, f2})
+	if decFEq.Action != OutsidePauseAsToday || decFEq.AnswersHasData {
+		t.Fatalf("identical faults differing only in Observed got %+v, want AsToday(AnswersHasData=false)", decFEq)
+	}
+
+	fDiff := &models.Mock{
+		Name: "fault-diff",
+		Spec: models.MockSpec{
+			ReqTimestampMock: base.Add(20 * time.Second),
+			Fault:            &models.Fault{Kind: models.FaultTimeout},
+		},
+	}
+	reqFaultDiff := req
+	reqFaultDiff.ShapeKey = "http:POST:/fault-diff"
+	decFDiff := DecideOutsideChangedCall(db, reqFaultDiff, []*models.Mock{f1, fDiff})
+	if decFDiff.Action != OutsidePauseServe || !decFDiff.AnswersHasData || decFDiff.Mock != f1 {
+		t.Fatalf("differing fault kinds must count as data-bearing: got %+v, want Serve(fault-1) with AnswersHasData=true", decFDiff)
 	}
 }
 
@@ -1015,49 +1000,67 @@ func TestMocksAnswerEqualApartFromTimes_MongoHeaderAndReadDelayIgnored(t *testin
 	})
 	db := newStubOutsideWriteDB(sched, models.RunEnd(0), true, true)
 
-	// Two Mongo heartbeat replies with different wire Header IDs and ReadDelay
-	// and a clock-moved serverTime in Message -> equal apart from times (no data).
-	hb1 := &models.Mock{
-		Name: "mongo-hb-1",
+	// Two real recorded MongoOpMessage replica-set replies carrying different
+	// wire Header IDs, ReadDelay, Checksum, $clusterTime (with auth signature),
+	// operationTime, opTime, and electionId -> equal apart from times (no data).
+	rs1 := &models.Mock{
+		Name: "mongo-rs-hb-1",
 		Spec: models.MockSpec{
 			ReqTimestampMock: base.Add(16 * time.Second),
 			MongoResponses: []models.MongoResponse{{
-				Header:    &models.MongoHeader{Length: 100, RequestID: 11, ResponseTo: 10, Opcode: 2013},
+				Header:    &models.MongoHeader{Length: 312, RequestID: 11, ResponseTo: 10, Opcode: models.OpCodeMsg},
 				ReadDelay: 5,
-				Message:   map[string]any{"ok": 1, "localTime": "2026-12-27T10:00:16Z"},
+				Message: &models.MongoOpMessage{
+					FlagBits: 0,
+					Checksum: 111111,
+					Sections: []string{
+						`{ SectionSingle msg: {"n":1,"nModified":1,"ok":1,"$clusterTime":{"clusterTime":{"$timestamp":{"t":1798365616,"i":1}},"signature":{"hash":{"$binary":{"base64":"AAAAAAAAAAAAAAAAAAAAAAAAAAA=","subType":"00"}},"keyId":{"$numberLong":"7451234567890123456"}}},"operationTime":{"$timestamp":{"t":1798365616,"i":1}},"opTime":{"ts":{"$timestamp":{"t":1798365616,"i":1}},"t":{"$numberLong":"4"}},"electionId":{"$oid":"7fffffff0000000000000004"}} }`,
+					},
+				},
 			}},
 		},
 	}
-	hb2 := &models.Mock{
-		Name: "mongo-hb-2",
+	rs2 := &models.Mock{
+		Name: "mongo-rs-hb-2",
 		Spec: models.MockSpec{
 			ReqTimestampMock: base.Add(26 * time.Second),
 			MongoResponses: []models.MongoResponse{{
-				Header:    &models.MongoHeader{Length: 104, RequestID: 29, ResponseTo: 28, Opcode: 2013},
+				Header:    &models.MongoHeader{Length: 316, RequestID: 29, ResponseTo: 28, Opcode: models.OpCodeMsg},
 				ReadDelay: 42,
-				Message:   map[string]any{"ok": 1, "localTime": "2026-12-27T10:00:26Z"},
+				Message: &models.MongoOpMessage{
+					FlagBits: 0,
+					Checksum: 999999,
+					Sections: []string{
+						`{ SectionSingle msg: {"n":1,"nModified":1,"ok":1,"$clusterTime":{"clusterTime":{"$timestamp":{"t":1798365626,"i":3}},"signature":{"hash":{"$binary":{"base64":"BBBBBBBBBBBBBBBBBBBBBBBBBBB=","subType":"00"}},"keyId":{"$numberLong":"7451234567890123499"}}},"operationTime":{"$timestamp":{"t":1798365626,"i":3}},"opTime":{"ts":{"$timestamp":{"t":1798365626,"i":3}},"t":{"$numberLong":"5"}},"electionId":{"$oid":"7fffffff0000000000000005"}} }`,
+					},
+				},
 			}},
 		},
 	}
 	reqHB := OutsideChangedCallRequest[*models.Mock]{
-		ShapeKey: "mongo:hello",
+		ShapeKey: "mongo:update:workers",
 		Diffs:    []OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}},
 		MockOf:   func(m *models.Mock) *models.Mock { return m },
 	}
-	decHB := DecideOutsideChangedCall(db, reqHB, []*models.Mock{hb1, hb2})
+	decHB := DecideOutsideChangedCall(db, reqHB, []*models.Mock{rs1, rs2})
 	if decHB.Action != OutsidePauseAsToday || decHB.AnswersHasData {
-		t.Fatalf("mongo heartbeat with distinct Header/ReadDelay got %+v, want AsToday(AnswersHasData=false)", decHB)
+		t.Fatalf("mongo replica-set OpMessage heartbeat got %+v, want AsToday(AnswersHasData=false)", decHB)
 	}
 
-	// Two Mongo replies with different Message payload -> carries data.
+	// Two real recorded MongoOpMessage replies with differing business payload
+	// inside SectionSingle msg -> carries data.
 	d1 := &models.Mock{
 		Name: "mongo-data-1",
 		Spec: models.MockSpec{
 			ReqTimestampMock: base.Add(16 * time.Second),
 			MongoResponses: []models.MongoResponse{{
-				Header:    &models.MongoHeader{RequestID: 31, ResponseTo: 30},
+				Header:    &models.MongoHeader{RequestID: 31, ResponseTo: 30, Opcode: models.OpCodeMsg},
 				ReadDelay: 1,
-				Message:   map[string]any{"ok": 1, "insertedId": "ord-101"},
+				Message: &models.MongoOpMessage{
+					Sections: []string{
+						`{ SectionSingle msg: {"ok":1,"insertedId":"ord-101","operationTime":{"$timestamp":{"t":1798365616,"i":1}}} }`,
+					},
+				},
 			}},
 		},
 	}
@@ -1066,9 +1069,13 @@ func TestMocksAnswerEqualApartFromTimes_MongoHeaderAndReadDelayIgnored(t *testin
 		Spec: models.MockSpec{
 			ReqTimestampMock: base.Add(18 * time.Second),
 			MongoResponses: []models.MongoResponse{{
-				Header:    &models.MongoHeader{RequestID: 33, ResponseTo: 32},
+				Header:    &models.MongoHeader{RequestID: 33, ResponseTo: 32, Opcode: models.OpCodeMsg},
 				ReadDelay: 2,
-				Message:   map[string]any{"ok": 1, "insertedId": "ord-102"},
+				Message: &models.MongoOpMessage{
+					Sections: []string{
+						`{ SectionSingle msg: {"ok":1,"insertedId":"ord-102","operationTime":{"$timestamp":{"t":1798365618,"i":2}}} }`,
+					},
+				},
 			}},
 		},
 	}
@@ -1076,7 +1083,188 @@ func TestMocksAnswerEqualApartFromTimes_MongoHeaderAndReadDelayIgnored(t *testin
 	reqData.ShapeKey = "mongo:insert:orders"
 	decData := DecideOutsideChangedCall(db, reqData, []*models.Mock{d1, d2})
 	if decData.Action != OutsidePauseServe || !decData.AnswersHasData || decData.Mock != d1 {
-		t.Fatalf("mongo insert carrying distinct insertedId got %+v, want Serve(mongo-data-1) with AnswersHasData=true", decData)
+		t.Fatalf("mongo OpMessage insert carrying distinct insertedId got %+v, want Serve(mongo-data-1) with AnswersHasData=true", decData)
+	}
+}
+
+func TestValuesEqualApartFromTimes_EqualArbitraryTypesAndReceiptHeaders(t *testing.T) {
+	tA := time.Date(2026, 12, 27, 10, 0, 16, 0, time.UTC)
+	tB := time.Date(2026, 12, 27, 10, 0, 26, 0, time.UTC)
+
+	// Equal arbitrary value types (such as pgtype.Numeric / Interval / custom
+	// structs) must compare equal rather than defaulting to false.
+	type numericLike struct {
+		Digits int64
+		Exp    int32
+		Valid  bool
+	}
+	if !ValuesEqualApartFromTimes(numericLike{Digits: 1250, Exp: -2, Valid: true}, tA, numericLike{Digits: 1250, Exp: -2, Valid: true}, tB) {
+		t.Fatal("identical numericLike values must compare equal")
+	}
+	if ValuesEqualApartFromTimes(numericLike{Digits: 1250, Exp: -2, Valid: true}, tA, numericLike{Digits: 1300, Exp: -2, Valid: true}, tB) {
+		t.Fatal("distinct numericLike values must not compare equal")
+	}
+
+	// PostgresV3 response with identical custom-typed cells compares as no-data.
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	sched := models.NewWindowSchedule([]models.TestWindow{
+		{TestCase: "t0", Start: base.Add(10 * time.Second), End: base.Add(15 * time.Second)},
+		{TestCase: "t1", Start: base.Add(25 * time.Second), End: base.Add(30 * time.Second)},
+	})
+	db := newStubOutsideWriteDB(sched, models.RunEnd(0), true, true)
+	pgNum1 := &models.Mock{
+		Name: "pg-num-1",
+		Spec: models.MockSpec{
+			ReqTimestampMock: tA,
+			PostgresV3: &models.PostgresV3Spec{
+				Type: "query",
+				Query: &models.PostgresV3QuerySpec{
+					Response: &models.PostgresV3Response{
+						CommandComplete: "UPDATE 1",
+						RowDescription:  []models.PostgresV3ColumnDescriptor{{Name: "balance", TypeOID: 1700}},
+						Rows:            []models.PostgresV3Cells{{{Value: numericLike{Digits: 5000, Exp: -2, Valid: true}}}},
+					},
+				},
+			},
+		},
+	}
+	pgNum2 := &models.Mock{
+		Name: "pg-num-2",
+		Spec: models.MockSpec{
+			ReqTimestampMock: tB,
+			PostgresV3: &models.PostgresV3Spec{
+				Type: "query",
+				Query: &models.PostgresV3QuerySpec{
+					Response: &models.PostgresV3Response{
+						CommandComplete: "UPDATE 1",
+						RowDescription:  []models.PostgresV3ColumnDescriptor{{Name: "balance", TypeOID: 1700}},
+						Rows:            []models.PostgresV3Cells{{{Value: numericLike{Digits: 5000, Exp: -2, Valid: true}}}},
+					},
+				},
+			},
+		},
+	}
+	pgReq := OutsideChangedCallRequest[*models.Mock]{
+		ShapeKey: "pg:UPDATE wallet RETURNING balance",
+		Diffs:    []OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}},
+		MockOf:   func(m *models.Mock) *models.Mock { return m },
+	}
+	if dec := DecideOutsideChangedCall(db, pgReq, []*models.Mock{pgNum1, pgNum2}); dec.Action != OutsidePauseAsToday || dec.AnswersHasData {
+		t.Fatalf("identical pg numeric cells got %+v, want AsToday(AnswersHasData=false)", dec)
+	}
+
+	// Receipt headers (X-Request-Id, X-Runtime, Server-Timing, CF-Ray,
+	// X-Envoy-Upstream-Service-Time, X-RateLimit-Remaining/Reset, etc.) do NOT
+	// turn an identical {"ok":true} heartbeat into data: 3 recorded (all used),
+	// 4th sent -> OutsidePauseAsToday.
+	hb1 := makeHTTPMock("hb-hdr-1", base.Add(16*time.Second), 200, map[string]string{
+		"Content-Type":                  "application/json",
+		"X-Request-Id":                  "req-aaa-111",
+		"X-Runtime":                     "0.004123",
+		"Server-Timing":                 "app;dur=4.1",
+		"X-Envoy-Upstream-Service-Time": "3",
+		"CF-Ray":                        "8f1a00001-DEL",
+		"X-RateLimit-Remaining":         "99",
+		"X-RateLimit-Reset":             "1798365660",
+	}, `{"ok":true}`)
+	hb2 := makeHTTPMock("hb-hdr-2", base.Add(18*time.Second), 200, map[string]string{
+		"Content-Type":                  "application/json",
+		"X-Request-Id":                  "req-bbb-222",
+		"X-Runtime":                     "0.009876",
+		"Server-Timing":                 "app;dur=9.8",
+		"X-Envoy-Upstream-Service-Time": "8",
+		"CF-Ray":                        "8f1a00002-DEL",
+		"X-RateLimit-Remaining":         "98",
+		"X-RateLimit-Reset":             "1798365662",
+	}, `{"ok":true}`)
+	hb3 := makeHTTPMock("hb-hdr-3", base.Add(20*time.Second), 200, map[string]string{
+		"Content-Type":                  "application/json",
+		"X-Request-Id":                  "req-ccc-333",
+		"X-Runtime":                     "0.002001",
+		"Server-Timing":                 "app;dur=2.0",
+		"X-Envoy-Upstream-Service-Time": "1",
+		"CF-Ray":                        "8f1a00003-DEL",
+		"X-RateLimit-Remaining":         "97",
+		"X-RateLimit-Reset":             "1798365664",
+	}, `{"ok":true}`)
+	db.markUsed(hb1.Name)
+	db.markUsed(hb2.Name)
+	db.markUsed(hb3.Name)
+	hbHdrReq := OutsideChangedCallRequest[*models.Mock]{
+		ShapeKey: "http:POST:/health-ping",
+		Diffs:    []OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}},
+		MockOf:   func(m *models.Mock) *models.Mock { return m },
+	}
+	if dec := DecideOutsideChangedCall(db, hbHdrReq, []*models.Mock{hb1, hb2, hb3}); dec.Action != OutsidePauseAsToday || dec.AnswersHasData {
+		t.Fatalf("3-recorded 4th-sent receipt-header heartbeat got %+v, want AsToday(AnswersHasData=false)", dec)
+	}
+
+	// Same receipt headers with a differing body -> carries data -> 4th call
+	// after all 3 used MUST be refused.
+	bd1 := makeHTTPMock("bd-hdr-1", base.Add(16*time.Second), 200, map[string]string{"X-Request-Id": "req-1"}, `{"ok":true,"id":1}`)
+	bd2 := makeHTTPMock("bd-hdr-2", base.Add(18*time.Second), 200, map[string]string{"X-Request-Id": "req-2"}, `{"ok":true,"id":2}`)
+	bd3 := makeHTTPMock("bd-hdr-3", base.Add(20*time.Second), 200, map[string]string{"X-Request-Id": "req-3"}, `{"ok":true,"id":3}`)
+	db.markUsed(bd1.Name)
+	db.markUsed(bd2.Name)
+	db.markUsed(bd3.Name)
+	bdHdrReq := hbHdrReq
+	bdHdrReq.ShapeKey = "http:POST:/orders-hdr"
+	if dec := DecideOutsideChangedCall(db, bdHdrReq, []*models.Mock{bd1, bd2, bd3}); dec.Action != OutsidePauseRefuse || dec.Reason != OutsidePauseRefuseAllUsed || !dec.AnswersHasData {
+		t.Fatalf("3-recorded 4th-sent differing-body with receipt headers got %+v, want Refuse(AllUsed, AnswersHasData=true)", dec)
+	}
+
+	// Non-receipt header differing (e.g. X-Session-Token) STILL counts as data.
+	tok1 := makeHTTPMock("tok-hdr-1", base.Add(16*time.Second), 200, map[string]string{"X-Session-Token": "tok-1"}, `{"ok":true}`)
+	tok2 := makeHTTPMock("tok-hdr-2", base.Add(18*time.Second), 200, map[string]string{"X-Session-Token": "tok-2"}, `{"ok":true}`)
+	db.markUsed(tok1.Name)
+	db.markUsed(tok2.Name)
+	tokReq := hbHdrReq
+	tokReq.ShapeKey = "http:POST:/session-hdr"
+	if dec := DecideOutsideChangedCall(db, tokReq, []*models.Mock{tok1, tok2}); dec.Action != OutsidePauseRefuse || !dec.AnswersHasData {
+		t.Fatalf("differing non-receipt header must count as data: got %+v", dec)
+	}
+
+	// HTTP/2 & gRPC union receipt headers (x-cloud-trace-context, age,
+	// x-served-by, grpc-server-stats-bin, traceparent, x-b3-traceid) also
+	// stay no-data.
+	grpc1 := &models.Mock{
+		Name: "grpc-hb-1",
+		Spec: models.MockSpec{
+			ReqTimestampMock: tA,
+			GRPCResp: &models.GrpcResp{
+				Headers: models.GrpcHeaders{
+					OrdinaryHeaders: map[string]string{
+						"content-type":          "application/grpc",
+						"x-cloud-trace-context": "abc/1;o=1",
+						"grpc-server-stats-bin": "AAAA",
+						"x-b3-traceid":          "1111",
+					},
+				},
+				Body: models.GrpcLengthPrefixedMessage{DecodedData: `{"ok":true}`},
+			},
+		},
+	}
+	grpc2 := &models.Mock{
+		Name: "grpc-hb-2",
+		Spec: models.MockSpec{
+			ReqTimestampMock: tB,
+			GRPCResp: &models.GrpcResp{
+				Headers: models.GrpcHeaders{
+					OrdinaryHeaders: map[string]string{
+						"content-type":          "application/grpc",
+						"x-cloud-trace-context": "def/2;o=1",
+						"grpc-server-stats-bin": "BBBB",
+						"x-b3-traceid":          "2222",
+					},
+				},
+				Body: models.GrpcLengthPrefixedMessage{DecodedData: `{"ok":true}`},
+			},
+		},
+	}
+	grpcReq := hbHdrReq
+	grpcReq.ShapeKey = "grpc:/health.Check"
+	if dec := DecideOutsideChangedCall(db, grpcReq, []*models.Mock{grpc1, grpc2}); dec.Action != OutsidePauseAsToday || dec.AnswersHasData {
+		t.Fatalf("grpc receipt-header heartbeat got %+v, want AsToday(AnswersHasData=false)", dec)
 	}
 }
 

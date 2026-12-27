@@ -416,6 +416,19 @@ func TestOutsideWriteGuard_NonExactCloseAnnounceOpenThreeMoments(t *testing.T) {
 		t.Fatalf("non-exact announced-not-open extra call got %+v, want Refuse(NoPresentPause) at pause 1", dec2Extra)
 	}
 
+	// Moment 2b: Brief window-opening gap in SetMocksWithWindow where the new
+	// test-1 window is already active (SetCurrentTestWindow sets [t1s, t1e])
+	// BEFORE placeWindowAt(t1s) advances RunPlace.Reached from RunOpen(0)==1 to
+	// RunOpen(1)==3 -> CurrentPauseIndex MUST stay at Pause 1 (from active
+	// window start), NEVER jumping backwards to Pause 0!
+	mm.SetCurrentTestWindow(t1s, t1e)
+	if !mm.IsTestWindowActive() {
+		t.Fatal("expected IsTestWindowActive()==true during test-1 window-opening gap")
+	}
+	if p, _, ok := integrations.CurrentPauseIndex(mm); !ok || p != 1 {
+		t.Fatalf("window-opening gap CurrentPauseIndex got (%d, %v), want (1, true)", p, ok)
+	}
+
 	// Moment 3: Open test-1 -> Reached == RunOpen(1) == 3, IsTestWindowActive()==true
 	// -> STILL Pause 1 (the pause just before test-1).
 	mm.SetMocksWithWindow([]*models.Mock{mT1}, allPool, t1s, t1e)
