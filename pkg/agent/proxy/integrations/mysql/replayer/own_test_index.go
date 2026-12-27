@@ -1725,7 +1725,7 @@ func tryMySQLOwnTestIndexFastPath(
 			return mysqlFastPathResult{}, false
 		}
 		if mysqlCommandIsWrite(req, decodeCtx) &&
-			!mysqlChangedWriteAllowedBySharedGuard(mockDb, m, dynamicval.VerdictAppMinted, dynamicval.KindNone, true, true) {
+			!mysqlChangedWriteAllowedBySharedGuard(mockDb, m, true) {
 			return mysqlFastPathResult{}, false
 		}
 

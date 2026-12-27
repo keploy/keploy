@@ -143,7 +143,7 @@ func pickMySQLSoleUnusedOwnCall(
 		if !testsOwn(m) {
 			continue
 		}
-		if isWrite && !mysqlChangedWriteAllowedBySharedGuard(mockDb, m, dynamicval.VerdictAppMinted, dynamicval.KindNone, false, true) {
+		if isWrite && !mysqlChangedWriteAllowedBySharedGuard(mockDb, m, true) {
 			continue
 		}
 		if isAhead != nil && isAhead(m) {

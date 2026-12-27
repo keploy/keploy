@@ -2131,7 +2131,9 @@ func wasMySQLMockServedByOtherConn(mockDb integrations.MockMemDb, mockName strin
 	if target == nil {
 		return false
 	}
-	v, ok := integrations.Keep(target, mysqlDynamicNoticeSlot{}, nil)
+	v, ok := integrations.Keep(target, mysqlDynamicNoticeSlot{}, func() any {
+		return &mysqlDynamicNoticeState{}
+	})
 	if !ok {
 		return false
 	}
@@ -2493,22 +2495,22 @@ func mysqlOutsideChangedAllowed(
 	return true
 }
 
-// mysqlChangedWriteAllowedBySharedGuard routes non-exact write candidates
-// through integrations.AllowOutsideRecordingChangedValueWithKind so own-tier
-// MySQL paths (clock-distance, noise/masked, order-only, sole-own) never
-// bypass shared open-test write rules.
+// mysqlChangedWriteAllowedBySharedGuard reports whether a non-exact MySQL
+// write candidate m may be considered inside an open test. It delegates
+// directly to integrations.RefuseLaterPauseConcurrentChangedWrite so own-tier
+// MySQL paths (match.go, reordered_write_cols.go, json_unique_fit.go,
+// own_test_index.go, sole_own_write.go) skip later-pause ExactServing.Concurrent
+// data-returning writes while keeping reads, equal calls, receipt-only writes,
+// and own/same-window recordings untouched.
 func mysqlChangedWriteAllowedBySharedGuard(
 	mockDb integrations.MockMemDb,
 	m *models.Mock,
-	verdict dynamicval.Verdict,
-	kind dynamicval.Kind,
-	markedNoise bool,
 	isWrite bool,
 ) bool {
 	if !isWrite {
 		return true
 	}
-	return integrations.AllowOutsideRecordingChangedValueWithKind(mockDb, m, verdict, kind, markedNoise, true)
+	return !integrations.RefuseLaterPauseConcurrentChangedWrite(mockDb, m)
 }
 
 // isSingleUsedMySQLOutsideCand reports whether cands contains exactly one

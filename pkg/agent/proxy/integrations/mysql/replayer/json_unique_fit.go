@@ -2678,7 +2678,7 @@ func pickExcusedMySQLMockWithOpts(
 				if rejectEmptyMaskedQuery(m) {
 					return false
 				}
-				if isLearnWrite && !mysqlChangedWriteAllowedBySharedGuard(mockDb, m, dynamicval.VerdictAppMinted, dynamicval.KindNone, false, true) {
+				if isLearnWrite && !mysqlChangedWriteAllowedBySharedGuard(mockDb, m, true) {
 					return false
 				}
 				fit, v, _, _ := gate.allowsExcusedDriftVerdict(ctx, m, verdicts, leftOut, true, false, nil, nil, nil)
@@ -2704,7 +2704,7 @@ func pickExcusedMySQLMockWithOpts(
 					if rejectEmptyMaskedQuery(m) {
 						return false
 					}
-					if isLearnWrite && !mysqlChangedWriteAllowedBySharedGuard(mockDb, m, dynamicval.VerdictAppMinted, dynamicval.KindNone, false, true) {
+					if isLearnWrite && !mysqlChangedWriteAllowedBySharedGuard(mockDb, m, true) {
 						return false
 					}
 					fit, v, _, _ := gate.allowsExcusedDriftVerdict(ctx, m, verdicts, leftOut, mayHaveJSON, true, inPtr, nil, nil)
@@ -3111,7 +3111,10 @@ func pickExcusedMySQLMockWithOpts(
 			datesSatisfied := !candRank.served && candRank.unclear == 0 && candRank.knownReqDateEqual >= liveReqDateSlots && clockRankDone
 			switch v {
 			case dynamicval.VerdictAppMinted:
-				if tracker.diffLeaves > 0 || isWrite {
+				if isWrite && !mysqlChangedWriteAllowedBySharedGuard(mockDb, m, true) {
+					continue
+				}
+				if tracker.diffLeaves > 0 {
 					markedNoise := gate.explicitNoiseAllowsMock(m)
 					if !mysqlOutsideChangedAllowed(mockDb, m, dynamicval.VerdictAppMinted, tracker.outsideGuardKind(), markedNoise, isWrite) {
 						continue
@@ -3751,7 +3754,10 @@ func pickExcusedMySQLExecDynamicTableMock(
 			datesSatisfied := !candRank.served && candRank.unclear == 0 && candRank.knownReqDateEqual >= liveReqDateSlots && clockRankDone
 			switch overall {
 			case dynamicval.VerdictAppMinted:
-				if tracker.diffLeaves > 0 || isDynWrite {
+				if isDynWrite && !mysqlChangedWriteAllowedBySharedGuard(mockDb, m, true) {
+					continue
+				}
+				if tracker.diffLeaves > 0 {
 					markedNoise := gate.explicitNoiseAllowsMock(m)
 					if !mysqlOutsideChangedAllowed(mockDb, m, dynamicval.VerdictAppMinted, tracker.outsideGuardKind(), markedNoise, isDynWrite) {
 						continue

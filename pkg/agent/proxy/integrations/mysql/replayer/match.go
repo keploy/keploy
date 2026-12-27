@@ -3849,8 +3849,8 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 										}
 									}
 								}
-								if sameStatementOnly && !outside && mysqlCommandIsWrite(req, decodeCtx) &&
-									!mysqlChangedWriteAllowedBySharedGuard(mockDb, mock, dynamicval.VerdictAppMinted, dynamicval.KindNone, true, true) {
+								if !outside && mysqlCommandIsWrite(req, decodeCtx) &&
+									!mysqlChangedWriteAllowedBySharedGuard(mockDb, mock, true) {
 									continue
 								}
 								if len(queryLiteralCands) < maxUniqueFitCandidates || testsOwn(mock) {
@@ -3923,7 +3923,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 							// fallback if leaf-judged ranking yields no pick.
 							if sameStatementOnly && !opts.exactOnly && !usedMask && !isMySQLLearnRound(ctx) {
 								if !outside && mysqlCommandIsWrite(req, decodeCtx) &&
-									!mysqlChangedWriteAllowedBySharedGuard(mockDb, mock, dynamicval.VerdictAppMinted, dynamicval.KindNone, true, true) {
+									!mysqlChangedWriteAllowedBySharedGuard(mockDb, mock, true) {
 									continue
 								}
 								if len(queryLiteralCands) < maxUniqueFitCandidates || testsOwn(mock) {
@@ -3937,11 +3937,11 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 								}
 								continue
 							}
-							scoreTop = max(scoreTop, c)
-							if sameStatementOnly && !outside && usedMask && mysqlCommandIsWrite(req, decodeCtx) &&
-								!mysqlChangedWriteAllowedBySharedGuard(mockDb, mock, dynamicval.VerdictAppMinted, dynamicval.KindNone, true, true) {
+							if !outside && mysqlCommandIsWrite(req, decodeCtx) &&
+								!mysqlChangedWriteAllowedBySharedGuard(mockDb, mock, true) {
 								continue
 							}
+							scoreTop = max(scoreTop, c)
 							candOwn := testsOwn(mock)
 							if sameStatementOnly && usedMask {
 								if candOwn {
@@ -4016,8 +4016,8 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 								outsideWriteQueryCandsCapped = true
 							}
 						} else if (sameStatementOnly || (strictExact && outside && !outsideWriteStrict)) && !opts.exactOnly && !isAhead(mock) && sqlCouldDifferInDynamicTable(recordedIdentity, live.identity) {
-							if sameStatementOnly && !outside && mysqlCommandIsWrite(req, decodeCtx) &&
-								!mysqlChangedWriteAllowedBySharedGuard(mockDb, mock, dynamicval.VerdictAppMinted, dynamicval.KindNone, true, true) {
+							if !outside && mysqlCommandIsWrite(req, decodeCtx) &&
+								!mysqlChangedWriteAllowedBySharedGuard(mockDb, mock, true) {
 								continue
 							}
 							if len(queryLiteralCands) < maxUniqueFitCandidates || testsOwn(mock) {
@@ -4025,7 +4025,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 							}
 						} else if sameStatementOnly && !opts.exactOnly && !isAhead(mock) && sqlCouldDifferInReorderedWriteCols(recordedIdentity, live.identity) {
 							if !outside && mysqlCommandIsWrite(req, decodeCtx) &&
-								!mysqlChangedWriteAllowedBySharedGuard(mockDb, mock, dynamicval.VerdictAppMinted, dynamicval.KindNone, true, true) {
+								!mysqlChangedWriteAllowedBySharedGuard(mockDb, mock, true) {
 								continue
 							}
 							if len(queryReorderedCands) < maxUniqueFitCandidates || testsOwn(mock) {
@@ -4240,7 +4240,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 								continue
 							}
 							if !outside && mysqlCommandIsWrite(req, decodeCtx) &&
-								!mysqlChangedWriteAllowedBySharedGuard(mockDb, mock, dynamicval.VerdictAppMinted, dynamicval.KindNone, true, true) {
+								!mysqlChangedWriteAllowedBySharedGuard(mockDb, mock, true) {
 								continue
 							}
 							// Defer masked-parameter EXECUTE matches so literal
@@ -4406,8 +4406,8 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 						// (sameStatementOnly). The strict gate decides on
 						// them after the walk, when the selection reads its
 						// pick (execFallbacks).
-						if sameStatementOnly && !outside && mysqlCommandIsWrite(req, decodeCtx) &&
-							!mysqlChangedWriteAllowedBySharedGuard(mockDb, mock, dynamicval.VerdictAppMinted, dynamicval.KindNone, true, true) {
+						if !outside && mysqlCommandIsWrite(req, decodeCtx) &&
+							!mysqlChangedWriteAllowedBySharedGuard(mockDb, mock, true) {
 							continue
 						}
 						if !opts.exactOnly && !isAhead(mock) && (!sameStatementOnly || !ev.rejectedMask) && (queryExact || c > 0) {
@@ -5102,7 +5102,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 						noticeMySQLClockDistanceOnce(logger, mockDb, sqlLogShape(liveStatement))
 					}
 					matchedResp, matchedMock, queryMatched = &m.Spec.MySQLResponses[0], m, true
-				} else if m := pickMySQLOrderOnlyOwnMock(ctx, gate, &gate.literalVerdicts, literalsLeftOut, orderedCands, testsOwn, liveStatement, req); m != nil {
+				} else if m := pickMySQLOrderOnlyOwnMock(ctx, mockDb, gate, &gate.literalVerdicts, literalsLeftOut, orderedCands, testsOwn, liveStatement, req); m != nil {
 					matchedResp, matchedMock, queryMatched = &m.Spec.MySQLResponses[0], m, true
 				} else if calCands := filterOwnCalendarDateCands(ctx, gate, orderedCands, testsOwn, liveStatement, req, false, false); len(calCands) > 0 {
 					if pick := pickExcusedMySQLMockWithOpts(ctx, logger, mockDb, gate, &gate.literalVerdicts, literalsLeftOut, calCands, testsOwn, sqlText, req, false, opts.probed != nil); pick.mock != nil {
@@ -5892,7 +5892,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 									noticeMySQLClockDistanceOnce(logger, mockDb, sqlLogShape(liveStmtQuery))
 								}
 								matchedResp, matchedMock = recordedResponse(m), m
-							} else if m := pickMySQLOrderOnlyOwnMock(ctx, gate, &gate.driftVerdicts, nil, orderedCands, testsOwn, liveStmtQuery, req); m != nil {
+							} else if m := pickMySQLOrderOnlyOwnMock(ctx, mockDb, gate, &gate.driftVerdicts, nil, orderedCands, testsOwn, liveStmtQuery, req); m != nil {
 								matchedResp, matchedMock = recordedResponse(m), m
 							} else if calCands := filterOwnCalendarDateCands(ctx, gate, orderedCands, testsOwn, liveStmtQuery, req, false, false); len(calCands) > 0 {
 								if pick := pickExcusedMySQLMockWithOpts(ctx, logger, mockDb, gate, &gate.driftVerdicts, nil, calCands, testsOwn, liveStmtQuery, req, false, opts.probed != nil); pick.mock != nil {
