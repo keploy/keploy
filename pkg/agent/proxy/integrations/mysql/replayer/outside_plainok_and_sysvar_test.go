@@ -121,11 +121,11 @@ func TestMySQL_OutsidePlainOKWriteMatchesReleasedBehavior(t *testing.T) {
 		mm.SeedRecordedWindows(windows)
 		mm.ServeExactPool("startup", []string{m1.Name, m2.Name})
 
-		// Startup: both recorded copies answer; a 3rd startup call is refused.
-		for i := 1; i <= 2; i++ {
+		// Startup: both recorded copies answer in order; a 3rd startup call is refused.
+		for i, want := range []string{"ok-1", "ok-2"} {
 			r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), nbQueryReq(q), mm, nil)
-			if err != nil || !ok || r == nil {
-				t.Fatalf("startup call %d: want answered, got ok=%v resp=%v err=%v miss=%s", i, ok, r, err, miss)
+			if err != nil || !ok || r == nil || r.Payload != want {
+				t.Fatalf("startup call %d: want %s, got ok=%v resp=%v err=%v miss=%s", i+1, want, ok, r, err, miss)
 			}
 		}
 		if r3, ok3, _, err3 := replayer.MatchForTest(ctx, zap.NewNop(), nbQueryReq(q), mm, nil); err3 != nil || ok3 || r3 != nil {
@@ -140,11 +140,11 @@ func TestMySQL_OutsidePlainOKWriteMatchesReleasedBehavior(t *testing.T) {
 		}
 		mm.ServeExactPool("gap-3", []string{m1.Name, m2.Name})
 
-		// Pause after T3: BOTH workers tick in the same pause -> both answered; 3rd refused.
-		for i := 1; i <= 2; i++ {
+		// Pause after T3: BOTH workers tick in the same pause -> both answered in order; 3rd refused.
+		for i, want := range []string{"ok-1", "ok-2"} {
 			r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), nbQueryReq(q), mm, nil)
-			if err != nil || !ok || r == nil {
-				t.Fatalf("pause-3 call %d: want answered (2 copies restored), got ok=%v resp=%v err=%v miss=%s", i, ok, r, err, miss)
+			if err != nil || !ok || r == nil || r.Payload != want {
+				t.Fatalf("pause-3 call %d: want %s (2 copies restored), got ok=%v resp=%v err=%v miss=%s", i+1, want, ok, r, err, miss)
 			}
 		}
 		if r3, ok3, _, err3 := replayer.MatchForTest(ctx, zap.NewNop(), nbQueryReq(q), mm, nil); err3 != nil || ok3 || r3 != nil {
@@ -155,11 +155,70 @@ func TestMySQL_OutsidePlainOKWriteMatchesReleasedBehavior(t *testing.T) {
 		mm.ServeExactTest("T4", nil)
 		mm.ReleaseExactTest("T4", windows[3].Start.Add(time.Second))
 		mm.ServeExactPool("gap-4", []string{m1.Name, m2.Name})
-		for i := 1; i <= 2; i++ {
+		for i, want := range []string{"ok-1", "ok-2"} {
 			r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), nbQueryReq(q), mm, nil)
-			if err != nil || !ok || r == nil {
-				t.Fatalf("pause-4 call %d: want answered after T4 restore, got ok=%v resp=%v err=%v miss=%s", i, ok, r, err, miss)
+			if err != nil || !ok || r == nil || r.Payload != want {
+				t.Fatalf("pause-4 call %d: want %s after T4 restore, got ok=%v resp=%v err=%v miss=%s", i+1, want, ok, r, err, miss)
 			}
+		}
+	})
+
+	t.Run("two_startup_worker_scope_plain_ok_refuses_third_at_startup_repeats_in_gap", func(t *testing.T) {
+		const q = "INSERT INTO job_log (k, payload) VALUES ('boot', 'init')"
+		for _, tc := range []struct {
+			name     string
+			lifetime models.Lifetime
+			metaLife string
+			derive   bool
+		}{
+			{name: "per_test", lifetime: models.LifetimePerTest, metaLife: models.MetadataLifetimePerTest},
+			{name: "no_lifetime", lifetime: models.LifetimePerTest, metaLife: "", derive: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				meta := map[string]string{"connID": "c1", "type": "mocks"}
+				if tc.metaLife != "" {
+					meta[models.MetadataLifetimeKey] = tc.metaLife
+				}
+				w1 := nbMock("w-boot-1", 1, tc.lifetime, meta, recBase, nbQueryReq(q), nbOKResp("W1", 0))
+				w2 := nbMock("w-boot-2", 2, tc.lifetime, meta, recBase.Add(time.Millisecond), nbQueryReq(q), nbOKResp("W2", 0))
+				if tc.derive {
+					w1.TestModeInfo.Lifetime = 0
+					w1.TestModeInfo.LifetimeDerived = false
+					w1.DeriveLifetime()
+					w2.TestModeInfo.Lifetime = 0
+					w2.TestModeInfo.LifetimeDerived = false
+					w2.DeriveLifetime()
+				}
+				t1m := nbMock("t1-read", 3, models.LifetimePerTest, map[string]string{"connID": "c1", "type": "mocks"}, recBase.Add(15*time.Second), nbQueryReq("SELECT 1"), nbOKResp("T1", 0))
+
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(func() { mm.Close() })
+				mm.SetExactMatching(true)
+				mm.SetMocksWithWindow(nil, []*models.Mock{w1, w2, t1m}, recBase.Add(10*time.Second), recBase.Add(20*time.Second))
+				mm.SeedRecordedWindows([]models.TestWindow{{Start: recBase.Add(10 * time.Second), End: recBase.Add(20 * time.Second)}})
+				mm.ServeExactWorker([]string{w1.Name, w2.Name})
+				mm.ServeExactPool("startup", nil)
+
+				// Startup: W1, then W2, then 3rd equal write MUST be refused.
+				for i, want := range []string{"W1", "W2"} {
+					r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), nbQueryReq(q), mm, nil)
+					if err != nil || !ok || r == nil || r.Payload != want {
+						t.Fatalf("startup call %d: want %s, got ok=%v resp=%v err=%v miss=%s", i+1, want, ok, r, err, miss)
+					}
+				}
+				if r3, ok3, _, err3 := replayer.MatchForTest(ctx, zap.NewNop(), nbQueryReq(q), mm, nil); err3 != nil || ok3 || r3 != nil {
+					t.Fatalf("startup call 3: worker-scope non-session write must refuse 3rd startup call, got ok=%v resp=%v err=%v", ok3, r3, err3)
+				}
+
+				// Gap after test-1: equal write repeats W2 once in the gap.
+				mm.ServeExactTest("T1", []*models.Mock{t1m})
+				mm.ReleaseExactTest("T1", recBase.Add(20*time.Second))
+				mm.ServeExactPool("", nil)
+				rg, okg, missg, errg := replayer.MatchForTest(ctx, zap.NewNop(), nbQueryReq(q), mm, nil)
+				if errg != nil || !okg || rg == nil || rg.Payload != "W2" {
+					t.Fatalf("gap call: want W2 repeat, got ok=%v resp=%v err=%v miss=%s", okg, rg, errg, missg)
+				}
+			})
 		}
 	})
 

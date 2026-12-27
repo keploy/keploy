@@ -1437,9 +1437,6 @@ func getMySQLSessionShapeSnapshot(db integrations.MockMemDb, openTestName string
 			return nil
 		}
 	} else {
-		if canCache {
-			return nil
-		}
 		startup, err := db.GetStartupMocks()
 		if err != nil {
 			return nil

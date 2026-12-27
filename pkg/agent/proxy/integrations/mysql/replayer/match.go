@@ -3296,7 +3296,13 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 					isMySQLMockServedInReplay(mockDb, mock.Name) ||
 					mysqlStoreOutsideUsed(mockDb, mock.Name)) &&
 				models.ClassifyOutsideCall(mock) == models.OutsideCallWrite {
-				if _, isPureOK := mysqlPureOKReceipt(mock); !isPureOK {
+				allowPureOKRepeat := false
+				if _, isPureOK := mysqlPureOKReceipt(mock); isPureOK {
+					isExplicitSession := mock.RecordedAsState() ||
+						(mock.TestModeInfo.Lifetime == models.LifetimeSession && mock.Spec.Metadata["type"] != "mocks")
+					allowPureOKRepeat = !mysqlStoreIsWorkerScope(mockDb, mock.Name) || isExplicitSession
+				}
+				if !allowPureOKRepeat {
 					continue
 				}
 			}
