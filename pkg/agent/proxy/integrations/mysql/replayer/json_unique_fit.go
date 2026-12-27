@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -2105,6 +2106,9 @@ func (g *strictGate) allowsExcusedExecDirectFastPath(
 			if isMySQLStructuralUnclearReason(fr) {
 				tracker.noteNonMeasured()
 			}
+			if fr != "noise_mark" && tracker != nil && isMySQLBodyPathNoisy(mock, g, path, rs, ls) {
+				tracker.markedNoiseUnclear++
+			}
 			if overall != dynamicval.VerdictUnclear {
 				overall = dynamicval.VerdictUnclear
 				uPath = path
@@ -2115,8 +2119,21 @@ func (g *strictGate) allowsExcusedExecDirectFastPath(
 	return true, true, overall, uPath, uReason
 }
 
-// Returns (fit, overallVerdict, unclearPath, unclearReason). Missing fields,
-// extra fields, type changes, or structural template changes are NEVER excused.
+// explicitNoiseAllowsMock reports whether explicit ReqBodyNoise, user body
+// noise, or sibling shape noise admits mock for the live command.
+func (g *strictGate) explicitNoiseAllowsMock(mock *models.Mock) bool {
+	if g == nil || mock == nil {
+		return false
+	}
+	if len(mock.Spec.ReqBodyNoise) == 0 && len(g.userBodyNoise) == 0 && len(g.shapeNoise()) == 0 {
+		return false
+	}
+	if g.live != nil && g.live.Header != nil && g.live.Header.Type == comQuery {
+		return g.allowsLiterals(mock) && g.allows(mock)
+	}
+	return g.allowsDrift(mock)
+}
+
 func (g *strictGate) allowsExcusedDriftVerdict(ctx context.Context, mock *models.Mock, verdicts *map[*models.Mock]gateVerdict, leftOut []string, allowJSON, allowUnorderedArrays bool, inGroups *sqlFieldNames, leafEval mysqlLeafEvaluator, tracker *mysqlUnclearTracker) (bool, dynamicval.Verdict, string, string) {
 	if !g.hasLiveBody() || mock == nil {
 		return false, dynamicval.VerdictDifferent, "", ""
@@ -2351,6 +2368,8 @@ func (g *strictGate) allowsExcusedDriftVerdict(ctx context.Context, mock *models
 					} else {
 						return false, false
 					}
+				} else if tv == dynamicval.VerdictUnclear && tracker != nil && isMySQLBodyPathNoisy(mock, g, litPath, rTxt, lTxt) {
+					tracker.markedNoiseUnclear++
 				}
 				if tv == dynamicval.VerdictUnclear && fv != dynamicval.VerdictUnclear {
 					fv = dynamicval.VerdictUnclear
@@ -2469,6 +2488,13 @@ func (g *strictGate) allowsExcusedDriftVerdict(ctx context.Context, mock *models
 		if fv == dynamicval.VerdictUnclear {
 			if isMySQLStructuralUnclearReason(fr) {
 				tracker.noteNonMeasured()
+			}
+			if fr != "noise_mark" && tracker != nil {
+				rStr, _ := rv.(string)
+				lStr, _ := lv.(string)
+				if isMySQLBodyPathNoisy(mock, g, path, rStr, lStr) {
+					tracker.markedNoiseUnclear++
+				}
 			}
 			if overall != dynamicval.VerdictUnclear {
 				overall = dynamicval.VerdictUnclear
@@ -2682,6 +2708,190 @@ func pickExcusedMySQLMockWithOpts(
 		return mysqlExcusedPick{}
 	}
 
+	// Fast plain-integer reject before building the set-wide origin index:
+	// when every candidate differs from a live COM_QUERY or COM_STMT_EXECUTE
+	// solely in plain non-date integers outside calendar-unit, measured,
+	// INTERVAL, or RAND() slots (with no noise marks, observed-changing
+	// provider, or unread/inbound-bound origin), ask the shared dynamicval
+	// judge per pair (without building the set-wide origin index) and fast-
+	// reject only when dynamicval returns VerdictDifferent. Inside a test,
+	// restrict strictly to single-slot named-column queries so IN-lists,
+	// tuple swaps, and multi-slot JSON/seed expressions always run full
+	// Tier 2/3 evaluation.
+	isOutsideView := integrations.IsOutsideTest(mockDb)
+	if req.Header != nil && (req.Header.Type == comQuery || req.Header.Type == comStmtExecute) &&
+		!integrations.MockReplaySession(mockDb) &&
+		(!isOutsideView || (appMadeOrOrderOnly && sqlIsReadOnly(sqlText))) {
+		if _, hasOCP := mockDb.(integrations.DynamicValObservedChangingProvider); !hasOCP {
+			inbound, unread := integrations.InboundOriginOf(mockDb)
+			lowSQL := strings.ToLower(sqlText)
+			inTestUnsafeSQL := !isOutsideView && (strings.Contains(lowSQL, "interval") || strings.Contains(lowSQL, "rand(") || strings.Contains(lowSQL, "json_"))
+			if (isOutsideView || !unread) && !inTestUnsafeSQL {
+				judgeNow := integrations.AppClockNow(mockDb, time.Now())
+				canReject := false
+				if req.Header.Type == comQuery {
+					if ls := extractQueryShape(sqlText); ls != nil && ls.ok && len(ls.literals) > 0 && (isOutsideView || len(ls.literals) == 1) {
+						fn := getFNames()
+						allPlainIntOnly := true
+						if !isOutsideView && (len(fn.litCols) == 0 || fn.litCols[0] == "" || (len(fn.litWriteCol) > 0 && fn.litWriteCol[0])) {
+							allPlainIntOnly = false
+						}
+						for _, m := range cands {
+							if !allPlainIntOnly {
+								break
+							}
+							if m == nil || len(m.Spec.MySQLRequests) == 0 {
+								continue
+							}
+							if len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 {
+								allPlainIntOnly = false
+								break
+							}
+							recSQL := queryMockSQL(m)
+							rs := extractQueryShape(recSQL)
+							if rs == nil || !rs.ok || rs.template != ls.template || len(rs.literals) != len(ls.literals) {
+								allPlainIntOnly = false
+								break
+							}
+							sawDiff := false
+							for k := range ls.literals {
+								lv := unquoteSQLLiteral(ls.literals[k])
+								rv := unquoteSQLLiteral(rs.literals[k])
+								if lv == rv {
+									continue
+								}
+								sawDiff = true
+								if !isMySQLPlainNonDateInt(rv) || !isMySQLPlainNonDateInt(lv) {
+									allPlainIntOnly = false
+									break
+								}
+								if !isOutsideView && inbound != nil && (inbound.FromOutside(lv) || len(inbound.LookupInboundRecHashes(lv)) > 0) {
+									allPlainIntOnly = false
+									break
+								}
+								if !isOutsideView && k < len(fn.litCols) && (dynamicval.IsMeasuredEqualValue(fn.litCols[k], lv) || dynamicval.IsMeasuredEqualValue(fn.litCols[k], rv)) {
+									allPlainIntOnly = false
+									break
+								}
+								if mysqlPlainIntSlotMayBeCalendarUnit(sqlText, false, k, rv, lv) {
+									allPlainIntOnly = false
+									break
+								}
+								if !isOutsideView {
+									colName := ""
+									if k < len(fn.litCols) {
+										colName = fn.litCols[k]
+									}
+									jOpts := dynamicval.Options{
+										RecordedAt: m.Spec.ReqTimestampMock,
+										Now:        judgeNow,
+										FieldName:  colName,
+									}
+									if v, _, _ := dynamicval.MatchFieldValueVerdict(colName, rv, lv, jOpts); v != dynamicval.VerdictDifferent {
+										allPlainIntOnly = false
+										break
+									}
+								}
+							}
+							if !allPlainIntOnly || !sawDiff {
+								allPlainIntOnly = false
+								break
+							}
+						}
+						canReject = allPlainIntOnly
+					}
+				} else if ae, ok := req.Message.(*mysql.StmtExecutePacket); ok && ae != nil {
+					lps := executeOwnParameters(ae, -1)
+					liveNorm := sqlStatementIdentity(sqlText)
+					if len(lps) == 1 && liveNorm != "" {
+						fn := getFNames()
+						allPlainIntOnly := true
+						if !isOutsideView && (len(fn.paramCols) == 0 || fn.paramCols[0] == "" || (len(fn.paramWriteCol) > 0 && fn.paramWriteCol[0])) {
+							allPlainIntOnly = false
+						}
+						for _, m := range cands {
+							if !allPlainIntOnly {
+								break
+							}
+							if m == nil || len(m.Spec.MySQLRequests) == 0 {
+								continue
+							}
+							if len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 {
+								allPlainIntOnly = false
+								break
+							}
+							var expExec *mysql.StmtExecutePacket
+							recSQL := ""
+							for j := range m.Spec.MySQLRequests {
+								if ep, ok2 := m.Spec.MySQLRequests[j].Message.(*mysql.StmtExecutePacket); ok2 && ep != nil {
+									expExec = ep
+									recSQL = m.Spec.MySQLRequests[j].StoredQuery()
+									break
+								}
+							}
+							if expExec == nil || recSQL == "" || !strings.EqualFold(sqlStatementIdentity(recSQL), liveNorm) || len(expExec.Parameters) != len(lps) {
+								allPlainIntOnly = false
+								break
+							}
+							sawDiff := false
+							for k := range lps {
+								lv, lOK := rawMySQLParamScalarText(lps[k].Value)
+								rv, rOK := rawMySQLParamScalarText(expExec.Parameters[k].Value)
+								if !lOK || !rOK {
+									allPlainIntOnly = false
+									break
+								}
+								if lv == rv {
+									continue
+								}
+								sawDiff = true
+								if !isMySQLPlainNonDateInt(rv) || !isMySQLPlainNonDateInt(lv) {
+									allPlainIntOnly = false
+									break
+								}
+								if !isOutsideView && inbound != nil && (inbound.FromOutside(lv) || len(inbound.LookupInboundRecHashes(lv)) > 0) {
+									allPlainIntOnly = false
+									break
+								}
+								if !isOutsideView && k < len(fn.paramCols) && (dynamicval.IsMeasuredEqualValue(fn.paramCols[k], lv) || dynamicval.IsMeasuredEqualValue(fn.paramCols[k], rv)) {
+									allPlainIntOnly = false
+									break
+								}
+								if mysqlPlainIntSlotMayBeCalendarUnit(liveNorm, true, k, rv, lv) {
+									allPlainIntOnly = false
+									break
+								}
+								if !isOutsideView {
+									colName := ""
+									if k < len(fn.paramCols) {
+										colName = fn.paramCols[k]
+									}
+									jOpts := dynamicval.Options{
+										RecordedAt: m.Spec.ReqTimestampMock,
+										Now:        judgeNow,
+										FieldName:  colName,
+									}
+									if v, _, _ := dynamicval.MatchFieldValueVerdict(colName, rv, lv, jOpts); v != dynamicval.VerdictDifferent {
+										allPlainIntOnly = false
+										break
+									}
+								}
+							}
+							if !allPlainIntOnly || !sawDiff {
+								allPlainIntOnly = false
+								break
+							}
+						}
+						canReject = allPlainIntOnly
+					}
+				}
+				if canReject {
+					return mysqlExcusedPick{}
+				}
+			}
+		}
+	}
+
 	// Tier 3 (dynamicval three-way Verdict): build baseOpts ONCE per call on
 	// the held store so Now and origin index are pinned across all candidates.
 	var baseOpts dynamicval.Options
@@ -2860,14 +3070,14 @@ func pickExcusedMySQLMockWithOpts(
 			}
 			isOutsideCand := integrations.IsOutsideTest(mockDb) || !wantOwn || mysqlMockIsOutsideTest(mockDb, m, wantOwn)
 			if isOutsideWrite {
-				if isMySQLOutsideMockUsed(mockDb, m.Name) || mysqlOutsideWriteBelongsToAnyTest(mockDb, m) {
+				if isMySQLOutsideUsedByEitherLedger(mockDb, m.Name) || mysqlOutsideWriteBelongsToAnyTest(mockDb, m) {
 					continue
 				}
 			} else if isWrite && !wantOwn && mysqlIsInOpenTest(mockDb) {
-				if isMySQLOutsideMockUsed(mockDb, m.Name) || isMySQLMockServedInReplay(mockDb, m.Name) {
+				if isMySQLOutsideUsedByEitherLedger(mockDb, m.Name) || isMySQLMockServedInReplay(mockDb, m.Name) {
 					continue
 				}
-			} else if isWrite && mysqlMockIsOutsideTest(mockDb, m, wantOwn) && isMySQLMockServedInReplay(mockDb, m.Name) {
+			} else if isWrite && mysqlMockIsOutsideTest(mockDb, m, wantOwn) && (isMySQLOutsideUsedByEitherLedger(mockDb, m.Name) || isMySQLMockServedInReplay(mockDb, m.Name)) {
 				continue
 			}
 			candOpts := baseOpts
@@ -2889,6 +3099,17 @@ func pickExcusedMySQLMockWithOpts(
 			datesSatisfied := !candRank.served && candRank.unclear == 0 && candRank.knownReqDateEqual >= liveReqDateSlots && clockRankDone
 			switch v {
 			case dynamicval.VerdictAppMinted:
+				if tracker.diffLeaves > 0 {
+					markedNoise := gate.explicitNoiseAllowsMock(m)
+					if !mysqlOutsideChangedAllowed(mockDb, m, dynamicval.VerdictAppMinted, tracker.outsideGuardKind(), markedNoise, isWrite) {
+						continue
+					}
+					if !isWrite && !markedNoise && isOutsideCand && tracker.outsideGuardKind() != dynamicval.KindTimestamp &&
+						!mysqlReadOnlyDiffersInFilterWithRowKey(req, m, sqlText) &&
+						mysqlOutsideNonTimeReadHasMultipleDistinctRecordedValues(evalCands, req, sqlText) {
+						continue
+					}
+				}
 				appMintedCount++
 				if litMatch {
 					if kc == 0 && km > bestLitKnownAppScore {
@@ -2963,6 +3184,18 @@ func pickExcusedMySQLMockWithOpts(
 					}
 				}
 			case dynamicval.VerdictUnclear:
+				unmarkedUnclear := tracker.unclearLeaves - tracker.markedNoiseUnclear
+				markedNoise := unmarkedUnclear <= 0 && (uReason == "noise_mark" || tracker.markedNoiseUnclear > 0)
+				effVerdict := v
+				if (unmarkedUnclear <= 0 || uReason == "incomplete_origin_index") && (tracker.strictClockDates > 0 || tracker.sameMonthDates > 0) {
+					effVerdict = dynamicval.VerdictAppMinted
+				}
+				if !mysqlOutsideChangedAllowed(mockDb, m, effVerdict, tracker.outsideGuardKind(), markedNoise, isWrite) {
+					continue
+				}
+				if !markedNoise && integrations.BorrowedByChangedCall(mockDb, m.Name, effVerdict) {
+					continue
+				}
 				measuredOnly := tracker.onlyMeasured()
 				if (isWrite && isOutsideCand && tracker.sawShortUnrecognizedCode) || (appMadeOrOrderOnly && !measuredOnly) {
 					continue
@@ -3452,10 +3685,10 @@ func pickExcusedMySQLExecDynamicTableMock(
 					continue
 				}
 			} else if isDynWrite && !wantOwn && mysqlIsInOpenTest(mockDb) {
-				if isMySQLOutsideMockUsed(mockDb, m.Name) || mysqlOutsideWriteBelongsToAnyTest(mockDb, m) || isMySQLMockServedInReplay(mockDb, m.Name) {
+				if isMySQLOutsideUsedByEitherLedger(mockDb, m.Name) || mysqlOutsideWriteBelongsToAnyTest(mockDb, m) || isMySQLMockServedInReplay(mockDb, m.Name) {
 					continue
 				}
-			} else if isDynWrite && mysqlMockIsOutsideTest(mockDb, m, wantOwn) && isMySQLMockServedInReplay(mockDb, m.Name) {
+			} else if isDynWrite && mysqlMockIsOutsideTest(mockDb, m, wantOwn) && (isMySQLOutsideUsedByEitherLedger(mockDb, m.Name) || isMySQLMockServedInReplay(mockDb, m.Name)) {
 				continue
 			}
 			candOpts := baseOpts
@@ -3506,6 +3739,12 @@ func pickExcusedMySQLExecDynamicTableMock(
 			datesSatisfied := !candRank.served && candRank.unclear == 0 && candRank.knownReqDateEqual >= liveReqDateSlots && clockRankDone
 			switch overall {
 			case dynamicval.VerdictAppMinted:
+				if tracker.diffLeaves > 0 {
+					markedNoise := gate.explicitNoiseAllowsMock(m)
+					if !mysqlOutsideChangedAllowed(mockDb, m, dynamicval.VerdictAppMinted, tracker.outsideGuardKind(), markedNoise, isDynWrite) {
+						continue
+					}
+				}
 				appMintedCount++
 				if litMatch {
 					if kc == 0 && km > bestLitKnownAppScore {
@@ -3577,6 +3816,18 @@ func pickExcusedMySQLExecDynamicTableMock(
 					}
 				}
 			case dynamicval.VerdictUnclear:
+				unmarkedUnclear := tracker.unclearLeaves - tracker.markedNoiseUnclear
+				markedNoise := unmarkedUnclear <= 0 && (uReason == "noise_mark" || tracker.markedNoiseUnclear > 0)
+				effVerdict := overall
+				if (unmarkedUnclear <= 0 || uReason == "incomplete_origin_index") && (tracker.strictClockDates > 0 || tracker.sameMonthDates > 0) {
+					effVerdict = dynamicval.VerdictAppMinted
+				}
+				if !mysqlOutsideChangedAllowed(mockDb, m, effVerdict, tracker.outsideGuardKind(), markedNoise, isDynWrite) {
+					continue
+				}
+				if !markedNoise && integrations.BorrowedByChangedCall(mockDb, m.Name, effVerdict) {
+					continue
+				}
 				if (isDynWrite && isOutsideDyn && tracker.sawShortUnrecognizedCode) || (appMadeOrOrderOnly && !measuredOnly) {
 					continue
 				}

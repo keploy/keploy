@@ -202,17 +202,28 @@ func TestMySQL_OriginIndexBudgetCap_OutsideClockPollsAndUUIDReads(t *testing.T) 
 
 		execDC := &wire.DecodeContext{Database: "shop", StmtIDToQuery: map[uint32]string{1: execSQL}}
 		queryDC := &wire.DecodeContext{Database: "shop"}
-		for i := 0; i < 3; i++ {
-			liveID := "6ba7b810-9dad-41d1-80b4-" + strconv.FormatInt(400000000000+int64(i), 10)
-			re, oke, misse, erre := replayer.MatchCommandForTest(ctx, zap.NewNop(), nbExecReq(execSQL, liveID, "click"), mm, execDC, nil, false)
-			if erre != nil || !oke || re == nil || re.Payload != "exec-hit" {
-				t.Fatalf("capped outside prepared uuid %d: want exec-hit, got ok=%v resp=%v err=%v miss=%s", i+1, oke, re, erre, misse)
-			}
-			qLive := fmt.Sprintf("SELECT id FROM events WHERE req_id = '%s' AND kind = 'click'", liveID)
-			rq, okq, missq, errq := replayer.MatchCommandForTest(ctx, zap.NewNop(), nbQueryReq(qLive), mm, queryDC, nil, false)
-			if errq != nil || !okq || rq == nil || rq.Payload != "query-hit" {
-				t.Fatalf("capped outside query uuid %d: want query-hit, got ok=%v resp=%v err=%v miss=%s", i+1, okq, rq, errq, missq)
-			}
+		const recUUID = "550e8400-e29b-41d4-a716-446655440000"
+		const liveID1 = "6ba7b810-9dad-41d1-80b4-400000000000"
+		const liveID2 = "6ba7b810-9dad-41d1-80b4-400000000001"
+		// Before the first test, an unused recording serves the first changed UUID.
+		if re, oke, misse, erre := replayer.MatchCommandForTest(ctx, zap.NewNop(), nbExecReq(execSQL, liveID1, "click"), mm, execDC, nil, false); erre != nil || !oke || re == nil || re.Payload != "exec-hit" {
+			t.Fatalf("capped outside prepared uuid 1 (unused at start): want exec-hit, got ok=%v resp=%v err=%v miss=%s", oke, re, erre, misse)
+		}
+		if rq, okq, missq, errq := replayer.MatchCommandForTest(ctx, zap.NewNop(), nbQueryReq(fmt.Sprintf("SELECT id FROM events WHERE req_id = '%s' AND kind = 'click'", liveID1)), mm, queryDC, nil, false); errq != nil || !okq || rq == nil || rq.Payload != "query-hit" {
+			t.Fatalf("capped outside query uuid 1 (unused at start): want query-hit, got ok=%v resp=%v err=%v miss=%s", okq, rq, errq, missq)
+		}
+		// Once used, a second different changed UUID is refused, while the recorded UUID still matches exactly.
+		if re, oke, _, erre := replayer.MatchCommandForTest(ctx, zap.NewNop(), nbExecReq(execSQL, liveID2, "click"), mm, execDC, nil, false); erre != nil || oke || re != nil {
+			t.Fatalf("capped outside prepared uuid 2 (already used): want refused, got ok=%v resp=%v err=%v", oke, re, erre)
+		}
+		if rq, okq, _, errq := replayer.MatchCommandForTest(ctx, zap.NewNop(), nbQueryReq(fmt.Sprintf("SELECT id FROM events WHERE req_id = '%s' AND kind = 'click'", liveID2)), mm, queryDC, nil, false); errq != nil || okq || rq != nil {
+			t.Fatalf("capped outside query uuid 2 (already used): want refused, got ok=%v resp=%v err=%v", okq, rq, errq)
+		}
+		if re, oke, misse, erre := replayer.MatchCommandForTest(ctx, zap.NewNop(), nbExecReq(execSQL, recUUID, "click"), mm, execDC, nil, false); erre != nil || !oke || re == nil || re.Payload != "exec-hit" {
+			t.Fatalf("capped outside prepared recorded uuid: want exec-hit, got ok=%v resp=%v err=%v miss=%s", oke, re, erre, misse)
+		}
+		if rq, okq, missq, errq := replayer.MatchCommandForTest(ctx, zap.NewNop(), nbQueryReq(fmt.Sprintf("SELECT id FROM events WHERE req_id = '%s' AND kind = 'click'", recUUID)), mm, queryDC, nil, false); errq != nil || !okq || rq == nil || rq.Payload != "query-hit" {
+			t.Fatalf("capped outside query recorded uuid: want query-hit, got ok=%v resp=%v err=%v miss=%s", okq, rq, errq, missq)
 		}
 
 		// Known customer UUID found in the frozen partial prefix must STILL be refused.

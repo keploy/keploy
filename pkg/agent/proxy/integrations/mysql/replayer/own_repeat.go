@@ -3,6 +3,8 @@ package replayer
 import (
 	"bytes"
 	"context"
+	"strconv"
+	"strings"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
@@ -354,3 +356,118 @@ func (answeredOnly) DeleteFilteredMock(models.Mock) bool                  { retu
 func (answeredOnly) DeleteUnFilteredMock(models.Mock) bool                { return false }
 func (answeredOnly) DeleteStartupMock(models.Mock) bool                   { return false }
 func (answeredOnly) MarkMockAsUsed(models.Mock) bool                      { return false }
+
+// ownNoiseMarkedRepeats returns own recordings whose request matches req
+// strictly except for fields explicitly marked as noise on the recording
+// (ReqBodyNoise) or in userBodyNoise. Used for spent own read fallbacks so
+// unmarked changed values remain refused while noise-marked fields stay served.
+func ownNoiseMarkedRepeats(req mysql.Request, own []*models.Mock, decodeCtx *wire.DecodeContext, userBodyNoise map[string][]string) []*models.Mock {
+	if req.Header == nil || len(own) == 0 {
+		return nil
+	}
+	slotNoisy := func(m *models.Mock, isQuery bool, k int) bool {
+		if mysqlMockSlotMarkedNoise(m, isQuery, k) {
+			return true
+		}
+		if len(userBodyNoise) == 0 {
+			return false
+		}
+		idx := strconv.Itoa(k)
+		var paths []string
+		if isQuery {
+			paths = []string{"body.query.literals." + idx, "query.literals." + idx}
+		} else {
+			paths = []string{"body.params." + idx, "params." + idx, "body.parameters." + idx + ".value", "parameters." + idx + ".value"}
+		}
+		for _, p := range paths {
+			if _, ok := userBodyNoise[p]; ok {
+				return true
+			}
+		}
+		return false
+	}
+	var out []*models.Mock
+	switch req.Header.Type {
+	case comQuery:
+		act, _ := req.Message.(*mysql.QueryPacket)
+		if act == nil || act.Query == "" {
+			return nil
+		}
+		liveShape := extractQueryShape(sqlStatementIdentity(act.Query))
+		if liveShape == nil || !liveShape.ok {
+			return nil
+		}
+		for _, mk := range own {
+			if mk == nil || len(mk.Spec.MySQLRequests) == 0 || (len(mk.Spec.ReqBodyNoise) == 0 && len(userBodyNoise) == 0) {
+				continue
+			}
+			exp, _ := mk.Spec.MySQLRequests[0].Message.(*mysql.QueryPacket)
+			if exp == nil || exp.Query == "" {
+				continue
+			}
+			recShape := extractQueryShape(sqlStatementIdentity(exp.Query))
+			if recShape == nil || !recShape.ok || recShape.template != liveShape.template || recShape.comments != liveShape.comments || len(recShape.literals) != len(liveShape.literals) {
+				continue
+			}
+			ok := true
+			for k := range liveShape.literals {
+				if recShape.literals[k] == liveShape.literals[k] {
+					continue
+				}
+				if !slotNoisy(mk, true, k) {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				out = append(out, mk)
+			}
+		}
+	case comStmtExecute:
+		act, _ := req.Message.(*mysql.StmtExecutePacket)
+		if act == nil {
+			return nil
+		}
+		liveSQL := ""
+		if decodeCtx != nil {
+			liveSQL = decodeCtx.StmtIDToQuery[act.StatementID]
+		}
+		if liveSQL == "" {
+			liveSQL = req.StoredQuery()
+		}
+		liveNorm := sqlStatementIdentity(liveSQL)
+		liveParams := executeOwnParameters(act, -1)
+		for _, mk := range own {
+			if mk == nil || len(mk.Spec.MySQLRequests) == 0 || (len(mk.Spec.ReqBodyNoise) == 0 && len(userBodyNoise) == 0) {
+				continue
+			}
+			exp, _ := mk.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket)
+			if exp == nil {
+				continue
+			}
+			recNorm := sqlStatementIdentity(mk.Spec.MySQLRequests[0].StoredQuery())
+			if liveNorm != "" && recNorm != "" && !strings.EqualFold(liveNorm, recNorm) {
+				continue
+			}
+			recParams := exp.Parameters[:recordedAttributesFrom(exp, act, true, len(liveParams))]
+			if len(recParams) != len(liveParams) {
+				continue
+			}
+			checkTypes := typesSentByBoth(exp, act)
+			ok := true
+			for k := range liveParams {
+				if sameMySQLParamExact(recParams[k], liveParams[k], checkTypes) {
+					continue
+				}
+				if !slotNoisy(mk, false, k) {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				out = append(out, mk)
+			}
+		}
+	}
+	return out
+}

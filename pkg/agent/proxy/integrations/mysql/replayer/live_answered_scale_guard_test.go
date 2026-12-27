@@ -16,16 +16,17 @@ import (
 type scaleGuardMockDb struct {
 	integrations.MockMemDb
 
-	mu               sync.Mutex
-	gen              uint64
-	rev              uint64
-	appNow           time.Time
-	mysqlMocks       []*models.Mock
-	allMocks         []*models.Mock
-	disableKindRange bool
-	knownValues      map[string]bool
-	bucket           map[any]any
-	restagedHook     map[any]func()
+	mu                   sync.Mutex
+	gen                  uint64
+	rev                  uint64
+	appNow               time.Time
+	mysqlMocks           []*models.Mock
+	allMocks             []*models.Mock
+	disableKindRange     bool
+	exactServingDisabled bool
+	knownValues          map[string]bool
+	bucket               map[any]any
+	restagedHook         map[any]func()
 
 	mysqlScans atomic.Int64
 	allScans   atomic.Int64
@@ -37,6 +38,11 @@ func (s *scaleGuardMockDb) RecordedSetGen() uint64 {
 	defer s.mu.Unlock()
 	return s.gen
 }
+
+func (s *scaleGuardMockDb) ExactServing() bool                            { return !s.exactServingDisabled }
+func (s *scaleGuardMockDb) BeforeFirstTest() bool                         { return true }
+func (s *scaleGuardMockDb) OutsideTestView() (bool, bool)                 { return true, true }
+func (s *scaleGuardMockDb) IsOutsideEveryTestRecording(*models.Mock) bool { return true }
 
 func (s *scaleGuardMockDb) setGen(g uint64) {
 	s.mu.Lock()
@@ -612,6 +618,50 @@ func TestMySQL_LiveAnsweredScaleGuard_OutsideSecondLookLiveValueKnownChecksBaseO
 		unknownReq := scaleGuardExecReq(stmtSQL, mysql.Parameter{Type: 0xfd, Value: "tenant-fresh"})
 		if mysqlOutsideSecondLookLiveValueKnown(stub, unknownReq, stmtSQL, 1, m) {
 			t.Fatal("expected unknown prepared param not to be flagged")
+		}
+	})
+}
+
+func TestMySQL_LiveAnsweredScaleGuard_OutsideReadHelpersRequireExactServing(t *testing.T) {
+	at := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	req := scaleGuardQueryReq("SELECT v FROM cfg WHERE k = 'mode'")
+	dc := &wire.DecodeContext{Database: "shop", Username: "app"}
+	mock := scaleGuardQueryMock("m-hw", "shop", "SELECT v FROM cfg WHERE k = 'mode'", at)
+	resp := mysql.Response{Payload: "exact-only-answer"}
+
+	t.Run("note_helpers_noop_when_exact_serving_false", func(t *testing.T) {
+		stub := &scaleGuardMockDb{gen: 1, exactServingDisabled: true}
+		noteMySQLOutsideLastRead(stub, req, dc, &resp)
+		noteMySQLReadHighWater(stub, req, dc, mock, &resp, false)
+
+		// Even if ExactServing is later enabled, nothing should have been recorded.
+		stub.exactServingDisabled = false
+		if got := lookupMySQLOutsideLastRead(stub, req, dc); got != nil {
+			t.Fatalf("noteMySQLOutsideLastRead must be a no-op when ExactServing=false, got %+v", got)
+		}
+		if _, hwResp, _, ok := lookupMySQLReadHighWater(stub, req, dc); ok || hwResp != nil {
+			t.Fatalf("noteMySQLReadHighWater must be a no-op when ExactServing=false, got ok=%v resp=%+v", ok, hwResp)
+		}
+	})
+
+	t.Run("lookup_helpers_noop_when_exact_serving_false", func(t *testing.T) {
+		stub := &scaleGuardMockDb{gen: 1}
+		noteMySQLOutsideLastRead(stub, req, dc, &resp)
+		noteMySQLReadHighWater(stub, req, dc, mock, &resp, false)
+
+		if got := lookupMySQLOutsideLastRead(stub, req, dc); got == nil || got.Payload != "exact-only-answer" {
+			t.Fatalf("precondition: expected outsideLastRead hit with ExactServing=true, got %+v", got)
+		}
+		if _, hwResp, _, ok := lookupMySQLReadHighWater(stub, req, dc); !ok || hwResp == nil || hwResp.Payload != "exact-only-answer" {
+			t.Fatalf("precondition: expected readHighWater hit with ExactServing=true, got ok=%v resp=%+v", ok, hwResp)
+		}
+
+		stub.exactServingDisabled = true
+		if got := lookupMySQLOutsideLastRead(stub, req, dc); got != nil {
+			t.Fatalf("lookupMySQLOutsideLastRead must return nil when ExactServing=false, got %+v", got)
+		}
+		if _, hwResp, _, ok := lookupMySQLReadHighWater(stub, req, dc); ok || hwResp != nil {
+			t.Fatalf("lookupMySQLReadHighWater must return false when ExactServing=false, got ok=%v resp=%+v", ok, hwResp)
 		}
 	})
 }

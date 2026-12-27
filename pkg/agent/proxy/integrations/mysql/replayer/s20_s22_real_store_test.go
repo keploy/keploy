@@ -1145,17 +1145,20 @@ func TestMySQL_RealMockManager_ListOrderLookAlikesMaskedAndOwnRepeatRerun(t *tes
 		}
 		d300 := time.Since(start300)
 
-		// 5,000 sequential read calls with new UUIDs against 1 reusable outside-test
-		// recording (changed WRITEs outside a test only consume unused recordings).
-		const readSQL5k = "SELECT id FROM events WHERE req_id = ? AND kind = ?"
+		// 5,000 sequential read calls with moved timestamps against 1 reusable
+		// outside-test recording (non-timestamp changed UUID reads on an
+		// already-used outside recording are refused under exact matching).
+		const readSQL5k = "SELECT id FROM events WHERE created_at = ? AND kind = ?"
 		sessMock := mkMySQLExecMock("la-5k-base", readSQL5k, []mysql.Parameter{
-			{Type: uint16(mysql.FieldTypeVarString), Value: "550e8400-e29b-41d4-a716-446655440000"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: t0.Format("2006-01-02 15:04:05")},
 			{Type: uint16(mysql.FieldTypeVarString), Value: "click"},
 		}, 1, t0)
 		sessMock.TestModeInfo.Lifetime = models.LifetimeSession
 		sessMock.TestModeInfo.IsFiltered = false
 		mm5k := proxy.NewMockManager(nil, nil, zap.NewNop())
 		t.Cleanup(mm5k.Close)
+		replayBase5k := t0.Add(24 * time.Hour)
+		mm5k.SetAppClock(func(time.Time) (time.Time, bool) { return replayBase5k, true })
 		mm5k.ServeExactPool(models.PoolKeyNone, nil)
 		mm5k.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
 			visit(sessMock.Name, func() (*models.Mock, error) { return sessMock, nil })
@@ -1165,9 +1168,9 @@ func TestMySQL_RealMockManager_ListOrderLookAlikesMaskedAndOwnRepeatRerun(t *tes
 		mm5k.ServeExactPool(models.PoolKeyNone, []string{sessMock.Name})
 		start5k := time.Now()
 		for i := 0; i < 5000; i++ {
-			liveID := "6ba7b810-9dad-41d1-80b4-" + strconv.FormatInt(300000000000+int64(i), 10)
+			liveTS := replayBase5k.Add(time.Duration(i%3) * time.Second).Format("2006-01-02 15:04:05")
 			req, dctx := mkMySQLExecLive(1, readSQL5k, []mysql.Parameter{
-				{Type: uint16(mysql.FieldTypeVarString), Value: liveID},
+				{Type: uint16(mysql.FieldTypeVarString), Value: liveTS},
 				{Type: uint16(mysql.FieldTypeVarString), Value: "click"},
 			})
 			if _, ok, miss, err := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), req, mm5k, dctx, nil, false); err != nil || !ok {

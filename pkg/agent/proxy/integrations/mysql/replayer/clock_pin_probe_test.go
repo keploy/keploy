@@ -202,12 +202,13 @@ func TestMySQLClockZonePin_ProbeAndLookAheadNeverMutateSharedPin(t *testing.T) {
 	})
 
 	t.Run("outside_changed_write_picks_winner_cleanly", func(t *testing.T) {
+		nowOutside := time.Date(2026, 12, 26, 10, 1, 5, 0, time.UTC)
 		mLoser := mkQueryMockForPinProbe("out-loser", "INSERT INTO audits (at, code) VALUES ('2026-12-25 11:01:03', 'ab12')", recAt, models.LifetimeSession)
 		mWinner := mkQueryMockForPinProbe("out-winner", "INSERT INTO audits (at, code) VALUES ('2026-12-25 15:31:03', 'xy99')", recAt, models.LifetimeSession)
 		liveSQL := "INSERT INTO audits (at, code) VALUES ('2026-12-26 10:01:05', 'xy99')"
 		liveReq := mkLiveQueryReqForPinProbe(liveSQL)
 		cands := []*models.Mock{mLoser, mWinner}
-		db := newClockPinProbeDb(nil, cands, now)
+		db := newClockPinProbeDb(nil, cands, nowOutside)
 
 		picked := pickMySQLOutsideChangedWriteMock(ctx, db, nil, cands, liveSQL, liveReq, -1, nil)
 		if picked == nil || picked.Name != "out-winner" {
