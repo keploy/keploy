@@ -1548,12 +1548,37 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 	return nil
 }
 
+// unfilteredDeferredStream holds the exact global indexes and window snapshot
+// deferred during phase 1 of a partitioned UnfilteredWindow stream.
+type unfilteredDeferredStream struct {
+	idxs         []uint32
+	setGen       uint64
+	applyMapping bool
+	mappingCopy  map[string]bool
+	tsStart      time.Time
+	tsEnd        time.Time
+	tsFirstStart time.Time
+	tsStrict     bool
+}
+
 // StreamOffHeapCohort streams off-heap mocks for keys in bounded chunks of
 // chunkSize as transient matcher input (never inserted into m.unfiltered) when
 // EnsureCohort deferred a giant cohort (> giantCohortThreshold).
 func (w *UnfilteredWindow) StreamOffHeapCohort(m *MockManager, kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
+	_, _, err := w.streamOffHeapCohortPrimary(m, kind, keys, chunkSize, nil, visit)
+	return err
+}
+
+func (w *UnfilteredWindow) streamOffHeapCohortPrimary(
+	m *MockManager,
+	kind models.Kind,
+	keys []string,
+	chunkSize int,
+	deferName func(name string) bool,
+	visit func(chunk []*models.Mock) bool,
+) (*unfilteredDeferredStream, bool, error) {
 	if !w.published.Load() || len(keys) == 0 || !integrations.WindowKindEvictable(kind) {
-		return nil
+		return nil, false, nil
 	}
 	if chunkSize <= 0 {
 		chunkSize = 2048
@@ -1561,7 +1586,7 @@ func (w *UnfilteredWindow) StreamOffHeapCohort(m *MockManager, kind models.Kind,
 	w.mu.Lock()
 	if w.pinnedKinds[kind] {
 		w.mu.Unlock()
-		return nil
+		return nil, false, nil
 	}
 	var missingKeys []string
 	for _, k := range keys {
@@ -1575,19 +1600,19 @@ func (w *UnfilteredWindow) StreamOffHeapCohort(m *MockManager, kind models.Kind,
 	}
 	w.mu.Unlock()
 	if len(missingKeys) == 0 {
-		return nil
+		return nil, false, nil
 	}
 
 	var unionIdxs []uint32
 	for _, k := range missingKeys {
 		idxs, err := w.store.LookupWindowKeyGlobalIdxs(k)
 		if err != nil {
-			return err
+			return nil, false, err
 		}
 		unionIdxs = append(unionIdxs, idxs...)
 	}
 	if len(unionIdxs) == 0 {
-		return nil
+		return nil, false, nil
 	}
 	if len(unionIdxs) > 1 {
 		slices.Sort(unionIdxs)
@@ -1610,18 +1635,94 @@ func (w *UnfilteredWindow) StreamOffHeapCohort(m *MockManager, kind models.Kind,
 			mappingCopy[k] = v
 		}
 	}
+	var replacedCopy map[string]bool
+	if deferName != nil && len(w.replacedNames) > 0 {
+		replacedCopy = make(map[string]bool, len(w.replacedNames))
+		for k, v := range w.replacedNames {
+			replacedCopy[k] = v
+		}
+	}
 	w.mu.Unlock()
 	if len(offIdxs) == 0 {
-		return nil
+		return nil, false, nil
+	}
+
+	primaryIdxs := offIdxs
+	var deferredIdxs []uint32
+	if deferName != nil {
+		primaryIdxs = make([]uint32, 0, len(offIdxs))
+		for _, g := range offIdxs {
+			meta, ok, err := w.store.LookupEntryMetaAt(int(g))
+			if err != nil {
+				return nil, false, err
+			}
+			if !ok || meta.Kind != kind || replacedCopy[meta.Name] {
+				continue
+			}
+			if meta.Name != "" && deferName(meta.Name) {
+				deferredIdxs = append(deferredIdxs, g)
+				continue
+			}
+			primaryIdxs = append(primaryIdxs, g)
+		}
 	}
 	setGen := m.setGen.Load()
-	streamPass := func(filterPass int) (stopped bool, err error) {
-		for pos := 0; pos < len(offIdxs); pos += chunkSize {
+	var defState *unfilteredDeferredStream
+	if len(deferredIdxs) > 0 {
+		defState = &unfilteredDeferredStream{
+			idxs:         deferredIdxs,
+			setGen:       setGen,
+			applyMapping: applyMapping,
+			mappingCopy:  mappingCopy,
+			tsStart:      tsStart,
+			tsEnd:        tsEnd,
+			tsFirstStart: tsFirstStart,
+			tsStrict:     tsStrict,
+		}
+	}
+	stopped, err := w.streamOffHeapIdxs(kind, primaryIdxs, chunkSize, setGen, applyMapping, mappingCopy, tsStart, tsEnd, tsFirstStart, tsStrict, visit)
+	if err != nil {
+		return nil, false, err
+	}
+	return defState, stopped, nil
+}
+
+func (w *UnfilteredWindow) streamOffHeapCohortDeferred(
+	kind models.Kind,
+	def *unfilteredDeferredStream,
+	chunkSize int,
+	visit func(chunk []*models.Mock) bool,
+) (bool, error) {
+	if !w.published.Load() || def == nil || len(def.idxs) == 0 || !integrations.WindowKindEvictable(kind) {
+		return false, nil
+	}
+	return w.streamOffHeapIdxs(kind, def.idxs, chunkSize, def.setGen, def.applyMapping, def.mappingCopy, def.tsStart, def.tsEnd, def.tsFirstStart, def.tsStrict, visit)
+}
+
+func (w *UnfilteredWindow) streamOffHeapIdxs(
+	kind models.Kind,
+	idxs []uint32,
+	chunkSize int,
+	setGen uint64,
+	applyMapping bool,
+	mappingCopy map[string]bool,
+	tsStart, tsEnd, tsFirstStart time.Time,
+	tsStrict bool,
+	visit func(chunk []*models.Mock) bool,
+) (bool, error) {
+	if len(idxs) == 0 {
+		return false, nil
+	}
+	if chunkSize <= 0 {
+		chunkSize = 2048
+	}
+	streamPass := func(filterPass int) (bool, error) {
+		for pos := 0; pos < len(idxs); pos += chunkSize {
 			end := pos + chunkSize
-			if end > len(offIdxs) {
-				end = len(offIdxs)
+			if end > len(idxs) {
+				end = len(idxs)
 			}
-			decoded, err := w.store.LoadGlobalIdxsWithIdx(offIdxs[pos:end])
+			decoded, err := w.store.LoadGlobalIdxsWithIdx(idxs[pos:end])
 			if err != nil {
 				return false, err
 			}
@@ -1651,8 +1752,7 @@ func (w *UnfilteredWindow) StreamOffHeapCohort(m *MockManager, kind models.Kind,
 		return false, nil
 	}
 	if applyMapping {
-		_, err := streamPass(0)
-		return err
+		return streamPass(0)
 	}
 	// In timestamp mode, filtered-partition mocks carry negative SortOrder
 	// (g - N) and sort strictly ahead of unfiltered-partition mocks (g + 1).
@@ -1660,10 +1760,9 @@ func (w *UnfilteredWindow) StreamOffHeapCohort(m *MockManager, kind models.Kind,
 	// DNS giant-cohort cap) observe exact canonical (SortOrder, ID) order.
 	stopped, err := streamPass(1)
 	if err != nil || stopped {
-		return err
+		return stopped, err
 	}
-	_, err = streamPass(2)
-	return err
+	return streamPass(2)
 }
 
 // AdmitServedMock inserts ONE served mock (selected from a transient

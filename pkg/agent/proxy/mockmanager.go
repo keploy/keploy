@@ -5556,6 +5556,76 @@ func (m *MockManager) StreamWindowOffHeapCohort(kind models.Kind, keys []string,
 	return nil
 }
 
+var _ integrations.WindowOffHeapPartitionedStreamer = (*MockManager)(nil)
+
+// StreamWindowOffHeapCohortPartitioned implements
+// integrations.WindowOffHeapPartitionedStreamer so callers can stream
+// non-deferred off-heap mocks first, yield resident tiers in between, and then
+// decode only the exact deferred global indexes from phase 1 (<= 1x decode per
+// off-heap recording).
+func (m *MockManager) StreamWindowOffHeapCohortPartitioned(
+	kind models.Kind,
+	keys []string,
+	chunkSize int,
+	deferName func(name string) bool,
+	visitPrimary func(chunk []*models.Mock) bool,
+	between func() bool,
+	visitDeferred func(chunk []*models.Mock) bool,
+) error {
+	stopped := false
+	wrapPrimary := func(chunk []*models.Mock) bool {
+		if !visitPrimary(chunk) {
+			stopped = true
+			return false
+		}
+		return true
+	}
+	uw := m.activeUnfilteredWindow()
+	var uwDef *unfilteredDeferredStream
+	if uw != nil {
+		var err error
+		uwDef, stopped, err = uw.streamOffHeapCohortPrimary(m, kind, keys, chunkSize, deferName, wrapPrimary)
+		if err != nil || stopped {
+			return err
+		}
+	}
+	pw := m.activeExactPoolWindow()
+	var pwDef []uint32
+	if pw != nil {
+		var err error
+		pwDef, stopped, err = pw.streamOffHeapCohortPrimary(m, kind, keys, chunkSize, deferName, wrapPrimary)
+		if err != nil || stopped {
+			return err
+		}
+	}
+	if between != nil && !between() {
+		return nil
+	}
+	if uwDef == nil && len(pwDef) == 0 {
+		return nil
+	}
+	wrapDeferred := func(chunk []*models.Mock) bool {
+		if !visitDeferred(chunk) {
+			stopped = true
+			return false
+		}
+		return true
+	}
+	if uw != nil && uwDef != nil {
+		var err error
+		stopped, err = uw.streamOffHeapCohortDeferred(kind, uwDef, chunkSize, wrapDeferred)
+		if err != nil || stopped {
+			return err
+		}
+	}
+	if pw != nil && len(pwDef) > 0 {
+		if _, err := pw.streamOffHeapCohortIdxs(m, kind, pwDef, chunkSize, wrapDeferred); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // AdmitWindowMock implements integrations.WindowBackstop.
 func (m *MockManager) AdmitWindowMock(mk *models.Mock) error {
 	if uw := m.activeUnfilteredWindow(); uw != nil {

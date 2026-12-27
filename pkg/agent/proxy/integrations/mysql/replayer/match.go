@@ -1946,11 +1946,17 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 		if giantMySQL {
 			return func(yield func(*models.Mock) bool) {
 				sg, hasSG := mockDb.(integrations.StagingGenerations)
-				isGiantOutsideUsed := func(mk *models.Mock) bool {
-					if !outside || mk == nil || mk.Name == "" {
+				isGiantOutsideUsedName := func(name string) bool {
+					if !outside || name == "" {
 						return false
 					}
-					return isMySQLOutsideUsedByEitherLedger(mockDb, mk.Name) || (hasSG && sg.MockSpent(mk.Name))
+					return isMySQLOutsideUsedByEitherLedger(mockDb, name) || (hasSG && sg.MockSpent(name))
+				}
+				isGiantOutsideUsed := func(mk *models.Mock) bool {
+					if mk == nil {
+						return false
+					}
+					return isGiantOutsideUsedName(mk.Name)
 				}
 				for _, mk := range perTestTier {
 					if !yield(mk) {
@@ -2001,7 +2007,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 				}
 				si := 0
 				stopped := false
-				skippedUsedOffHeap := false
+				betweenRan := false
 				orderLess := func(a, b *models.Mock) bool {
 					if a == nil || b == nil {
 						return a != nil
@@ -2011,56 +2017,36 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 					}
 					return a.TestModeInfo.ID < b.TestModeInfo.ID
 				}
-				if err := integrations.StreamWindowOffHeapCohort(mockDb, models.MySQL, mysqlWinKeys, 2048, func(chunk []*models.Mock) bool {
-					for _, om := range chunk {
-						if om == nil {
-							continue
+				yieldRemainingAndResidentUsed := func() bool {
+					betweenRan = true
+					for ; si < len(unusedRes); si++ {
+						if !yield(unusedRes[si]) {
+							stopped = true
+							return false
 						}
-						if om.Name != "" {
-							if _, dup := seenResident[om.Name]; dup {
-								continue
-							}
-						}
-						for si < len(unusedRes) && orderLess(unusedRes[si], om) {
-							rm := unusedRes[si]
-							si++
-							if !yield(rm) {
-								stopped = true
-								return false
-							}
-						}
-						if isGiantOutsideUsed(om) {
-							// Never buffer streamed off-heap mocks in RAM;
-							// re-stream used off-heap entries below only if
-							// the walk did not settle on any unused mock.
-							skippedUsedOffHeap = true
-							continue
-						}
-						if !yield(om) {
+					}
+					for _, dm := range deferredUsed {
+						if !yield(dm) {
 							stopped = true
 							return false
 						}
 					}
 					return true
-				}); err != nil {
-					walkErr = err
-					return
 				}
-				if stopped {
-					return
-				}
-				for ; si < len(unusedRes); si++ {
-					if !yield(unusedRes[si]) {
-						return
-					}
-				}
-				for _, dm := range deferredUsed {
-					if !yield(dm) {
-						return
-					}
-				}
-				if skippedUsedOffHeap {
-					if err := integrations.StreamWindowOffHeapCohort(mockDb, models.MySQL, mysqlWinKeys, 2048, func(chunk []*models.Mock) bool {
+				// Partition off-heap streaming by metadata name before decode:
+				// phase 1 decodes only unused off-heap mocks while saving the
+				// exact uint32 global indexes of used off-heap entries (4 bytes
+				// each, zero decoded mock buffering), then yields remaining
+				// unused residents and resident used mocks, and phase 2 decodes
+				// only those deferred indexes so each off-heap mock is decoded
+				// at most once.
+				if err := integrations.StreamWindowOffHeapCohortPartitioned(
+					mockDb,
+					models.MySQL,
+					mysqlWinKeys,
+					2048,
+					isGiantOutsideUsedName,
+					func(chunk []*models.Mock) bool {
 						for _, om := range chunk {
 							if om == nil {
 								continue
@@ -2070,8 +2056,13 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 									continue
 								}
 							}
-							if !isGiantOutsideUsed(om) {
-								continue
+							for si < len(unusedRes) && orderLess(unusedRes[si], om) {
+								rm := unusedRes[si]
+								si++
+								if !yield(rm) {
+									stopped = true
+									return false
+								}
 							}
 							if !yield(om) {
 								stopped = true
@@ -2079,13 +2070,34 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 							}
 						}
 						return true
-					}); err != nil {
-						walkErr = err
-						return
-					}
-					if stopped {
-						return
-					}
+					},
+					yieldRemainingAndResidentUsed,
+					func(chunk []*models.Mock) bool {
+						for _, om := range chunk {
+							if om == nil {
+								continue
+							}
+							if om.Name != "" {
+								if _, dup := seenResident[om.Name]; dup {
+									continue
+								}
+							}
+							if !yield(om) {
+								stopped = true
+								return false
+							}
+						}
+						return true
+					},
+				); err != nil {
+					walkErr = err
+					return
+				}
+				if stopped {
+					return
+				}
+				if !betweenRan && !yieldRemainingAndResidentUsed() {
+					return
 				}
 				for _, mk := range connectionTier {
 					if !yield(mk) {

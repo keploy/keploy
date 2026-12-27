@@ -169,15 +169,22 @@ func mkDiskStorePrepMock(name, dbName string, stmtID uint32, sqlText string, num
 }
 
 type diskVsMemoryPair struct {
-	memMM  *proxy.MockManager
-	diskMM *proxy.MockManager
-	pw     *proxy.ExactPoolWindow
+	memMM     *proxy.MockManager
+	diskMM    *proxy.MockManager
+	pw        *proxy.ExactPoolWindow
+	disk      *proxy.DiskMocks
+	poolNames []string
 }
 
 // setupMySQLDiskVsMemoryBetweenTests stages the exact same poolMocks twice:
 // once resident in memory and once off-heap via ExactPoolWindow, and enters
 // gap1 (after test-1) so calls run between tests (no app-start fallback).
 func setupMySQLDiskVsMemoryBetweenTests(t *testing.T, recBase, liveAt time.Time, poolMocks []*models.Mock) *diskVsMemoryPair {
+	t.Helper()
+	return setupMySQLDiskVsMemoryBetweenTestsWithBudget(t, recBase, liveAt, 32<<20, poolMocks)
+}
+
+func setupMySQLDiskVsMemoryBetweenTestsWithBudget(t *testing.T, recBase, liveAt time.Time, budgetBytes int64, poolMocks []*models.Mock) *diskVsMemoryPair {
 	t.Helper()
 	w1Start := recBase.Add(-30 * time.Second)
 	w1End := recBase.Add(-20 * time.Second)
@@ -232,7 +239,7 @@ func setupMySQLDiskVsMemoryBetweenTests(t *testing.T, recBase, liveAt time.Time,
 	}
 	disk.Finalize()
 
-	pw, err := proxy.NewExactPoolWindow(disk, 32<<20, poolNames, false, recBase, zap.NewNop())
+	pw, err := proxy.NewExactPoolWindow(disk, budgetBytes, poolNames, false, recBase, zap.NewNop())
 	if err != nil {
 		t.Fatalf("NewExactPoolWindow: %v", err)
 	}
@@ -264,7 +271,7 @@ func setupMySQLDiskVsMemoryBetweenTests(t *testing.T, recBase, liveAt time.Time,
 	if startupRes, _ := diskMM.GetStartupMocks(); len(startupRes) >= len(poolMocks) {
 		t.Fatalf("precondition: expected recordings to start off-heap, got resident=%d total=%d", len(startupRes), len(poolMocks))
 	}
-	return &diskVsMemoryPair{memMM: memMM, diskMM: diskMM, pw: pw}
+	return &diskVsMemoryPair{memMM: memMM, diskMM: diskMM, pw: pw, disk: disk, poolNames: poolNames}
 }
 
 // TestMySQLDiskStore_F1_NamedQueryAttributeBetweenTests verifies that a
@@ -799,5 +806,104 @@ func TestMySQLDiskStore_F5_GiantCohortUnusedBeforeUsed(t *testing.T) {
 				t.Fatalf("disk changed call: want %s (matching memory) got ok=%v resp=%v miss=%s err=%v", tc.wantFirst, dOK, dResp, dMiss, dErr)
 			}
 		})
+	}
+}
+
+// TestMySQLDiskStore_F5_EvictedUsedGiantCohortSingleDecode verifies that once
+// served giant-cohort mocks have been evicted back off-heap across a test
+// boundary, subsequent between-tests queries (1) still match memory on both a
+// changed-value unused call and a repeat of an evicted used mock (proving the
+// deferred off-heap pass actually executes), and (2) decode at most one full
+// cohort pass (<= off-heap count), never decoding the giant cohort twice.
+func TestMySQLDiskStore_F5_EvictedUsedGiantCohortSingleDecode(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	recBase := time.Date(2026, 4, 2, 10, 0, 0, 0, time.UTC)
+
+	const totalGiant = 4200
+	const usedPrefix = 20
+
+	uuidOf := func(i int) string {
+		h := sha256.Sum256([]byte(fmt.Sprintf("evict-queue-%d", i)))
+		return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", h[0:4], h[4:6], h[6:8], h[8:10], h[10:16])
+	}
+
+	const sqlFmt = "SELECT val FROM job_queue_poll WHERE req_id = '%s'"
+	pool := make([]*models.Mock, 0, totalGiant)
+	for i := 0; i < totalGiant; i++ {
+		nm := fmt.Sprintf("g-%04d", i)
+		m := mkDiskStoreQueryMock(
+			nm, "shop",
+			fmt.Sprintf(sqlFmt, uuidOf(i)),
+			nm,
+			recBase.Add(time.Duration(i+1)*time.Millisecond),
+		)
+		m.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": nil}
+		pool = append(pool, m)
+	}
+
+	pair := setupMySQLDiskVsMemoryBetweenTestsWithBudget(t, recBase, recBase.Add(time.Hour), 1, pool)
+	dc := &wire.DecodeContext{Database: "shop", Username: "app"}
+
+	// Serve 20 equal calls so those 20 recordings are admitted to memory and
+	// marked used in the outside ledger.
+	for i := 0; i < usedPrefix; i++ {
+		req := mkDiskStoreQueryReq(fmt.Sprintf(sqlFmt, uuidOf(i)))
+		want := fmt.Sprintf("g-%04d", i)
+		mResp, mOK, mMiss, mErr := replayer.MatchForTest(ctx, logger, req, pair.memMM, dc)
+		if mErr != nil || !mOK || mResp == nil || mResp.Payload != want {
+			t.Fatalf("mem equal call %d: want %s got ok=%v resp=%v miss=%s err=%v", i, want, mOK, mResp, mMiss, mErr)
+		}
+		dResp, dOK, dMiss, dErr := replayer.MatchForTest(ctx, logger, req, pair.diskMM, dc)
+		if dErr != nil || !dOK || dResp == nil || dResp.Payload != want {
+			t.Fatalf("disk equal call %d: want %s got ok=%v resp=%v miss=%s err=%v", i, want, dOK, dResp, dMiss, dErr)
+		}
+	}
+
+	// Cross a test boundary with budgetBytes=1 so EvictOverBudget evicts every
+	// admitted used mock back off-heap while keeping outside-used tracking.
+	pair.memMM.ServeExactTest("t2", nil)
+	pair.memMM.ServeExactPool("gap2", pair.poolNames)
+	pair.diskMM.ServeExactTest("t2", nil)
+	pair.diskMM.ServeExactPool("gap2", pair.poolNames)
+
+	if startupRes, _ := pair.diskMM.GetStartupMocks(); len(startupRes) != 0 {
+		t.Fatalf("precondition: expected all %d used mocks evicted off-heap, got resident=%d", usedPrefix, len(startupRes))
+	}
+
+	// 1) Changed-value call: must pick first unused g-0020 matching memory,
+	// with <= totalGiant disk decodes (never 2x).
+	changedReq := mkDiskStoreQueryReq(fmt.Sprintf(sqlFmt, uuidOf(999999)))
+	mResp, mOK, mMiss, mErr := replayer.MatchForTest(ctx, logger, changedReq, pair.memMM, dc)
+	loadsBeforeChanged := pair.disk.DiskLoads()
+	dResp, dOK, dMiss, dErr := replayer.MatchForTest(ctx, logger, changedReq, pair.diskMM, dc)
+	decodesChanged := pair.disk.DiskLoads() - loadsBeforeChanged
+	wantUnused := fmt.Sprintf("g-%04d", usedPrefix)
+	if mErr != nil || !mOK || mResp == nil || mResp.Payload != wantUnused {
+		t.Fatalf("mem changed after eviction: want %s got ok=%v resp=%v miss=%s err=%v", wantUnused, mOK, mResp, mMiss, mErr)
+	}
+	if dErr != nil || !dOK || dResp == nil || dResp.Payload != wantUnused {
+		t.Fatalf("disk changed after eviction: want %s got ok=%v resp=%v miss=%s err=%v", wantUnused, dOK, dResp, dMiss, dErr)
+	}
+	if decodesChanged > int64(totalGiant) {
+		t.Fatalf("changed call decoded %d off-heap mocks (> %d single-pass limit; double decode)", decodesChanged, totalGiant)
+	}
+
+	// 2) Repeat an evicted used recording (g-0005, strictly off-heap): must
+	// still be reached via the deferred off-heap pass and win exact match
+	// (matching memory), again decoding <= totalGiant mocks total.
+	repeatReq := mkDiskStoreQueryReq(fmt.Sprintf(sqlFmt, uuidOf(5)))
+	mResp, mOK, mMiss, mErr = replayer.MatchForTest(ctx, logger, repeatReq, pair.memMM, dc)
+	loadsBeforeRepeat := pair.disk.DiskLoads()
+	dResp, dOK, dMiss, dErr = replayer.MatchForTest(ctx, logger, repeatReq, pair.diskMM, dc)
+	decodesRepeat := pair.disk.DiskLoads() - loadsBeforeRepeat
+	if mErr != nil || !mOK || mResp == nil || mResp.Payload != "g-0005" {
+		t.Fatalf("mem repeat evicted used g-0005: want g-0005 got ok=%v resp=%v miss=%s err=%v", mOK, mResp, mMiss, mErr)
+	}
+	if dErr != nil || !dOK || dResp == nil || dResp.Payload != "g-0005" {
+		t.Fatalf("disk repeat evicted used g-0005: want g-0005 (via deferred off-heap pass) got ok=%v resp=%v miss=%s err=%v", dOK, dResp, dMiss, dErr)
+	}
+	if decodesRepeat > int64(totalGiant) {
+		t.Fatalf("repeat call decoded %d off-heap mocks (> %d single-pass limit; double decode)", decodesRepeat, totalGiant)
 	}
 }

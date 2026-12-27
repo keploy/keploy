@@ -553,12 +553,27 @@ func (w *ExactPoolWindow) EnsureCohort(m *MockManager, kind models.Kind, keys ..
 // cohorts (or coarse-key fallback scans) in bounded chunks without inserting
 // them into m.startup.
 func (w *ExactPoolWindow) StreamOffHeapCohort(m *MockManager, kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
+	_, _, err := w.streamOffHeapCohortPrimary(m, kind, keys, chunkSize, nil, visit)
+	return err
+}
+
+// streamOffHeapCohortPrimary streams non-deferred off-heap outside-pool mocks
+// in bounded chunks while recording the exact global indexes of any mocks whose
+// metadata name matches deferName without decoding them.
+func (w *ExactPoolWindow) streamOffHeapCohortPrimary(
+	m *MockManager,
+	kind models.Kind,
+	keys []string,
+	chunkSize int,
+	deferName func(name string) bool,
+	visit func(chunk []*models.Mock) bool,
+) ([]uint32, bool, error) {
 	if !w.published.Load() || len(keys) == 0 || !ExactPoolKeyPagedKind(kind) {
-		return nil
+		return nil, false, nil
 	}
 	v := m.exactView()
 	if v == nil {
-		return nil
+		return nil, false, nil
 	}
 	if chunkSize <= 0 {
 		chunkSize = 2048
@@ -566,7 +581,7 @@ func (w *ExactPoolWindow) StreamOffHeapCohort(m *MockManager, kind models.Kind, 
 	w.mu.Lock()
 	if w.pinnedKinds[kind] {
 		w.mu.Unlock()
-		return nil
+		return nil, false, nil
 	}
 	var missingKeys []string
 	for _, k := range keys {
@@ -580,7 +595,7 @@ func (w *ExactPoolWindow) StreamOffHeapCohort(m *MockManager, kind models.Kind, 
 	}
 	w.mu.Unlock()
 	if len(missingKeys) == 0 {
-		return nil
+		return nil, false, nil
 	}
 
 	useReqKeys := !ExactPoolWindowKeyKind(kind) && integrations.ExactPoolRequestKeyKind(kind)
@@ -588,20 +603,20 @@ func (w *ExactPoolWindow) StreamOffHeapCohort(m *MockManager, kind models.Kind, 
 	if useReqKeys {
 		idxs, err := w.store.LookupRequestKeyGlobalIdxs(kind, missingKeys)
 		if err != nil {
-			return err
+			return nil, false, err
 		}
 		unionIdxs = idxs
 	} else {
 		for _, k := range missingKeys {
 			idxs, err := w.store.LookupWindowKeyGlobalIdxs(k)
 			if err != nil {
-				return err
+				return nil, false, err
 			}
 			unionIdxs = append(unionIdxs, idxs...)
 		}
 	}
 	if len(unionIdxs) == 0 {
-		return nil
+		return nil, false, nil
 	}
 	if len(unionIdxs) > 1 {
 		slices.Sort(unionIdxs)
@@ -617,15 +632,16 @@ func (w *ExactPoolWindow) StreamOffHeapCohort(m *MockManager, kind models.Kind, 
 	}
 	w.mu.Unlock()
 	if len(offIdxs) == 0 {
-		return nil
+		return nil, false, nil
 	}
 
 	setGen := m.setGen.Load()
 	var batch []uint32
+	var deferred []uint32
 	for _, g := range offIdxs {
 		meta, ok, err := w.store.LookupEntryMetaAt(int(g))
 		if err != nil {
-			return err
+			return nil, false, err
 		}
 		if !ok || meta.Kind != kind || !w.hasPoolEntry(meta.Name, meta.PlaceTsNano) {
 			continue
@@ -636,12 +652,16 @@ func (w *ExactPoolWindow) StreamOffHeapCohort(m *MockManager, kind models.Kind, 
 		if startupHasName(m, meta.Name) {
 			continue
 		}
+		if deferName != nil && meta.Name != "" && deferName(meta.Name) {
+			deferred = append(deferred, g)
+			continue
+		}
 		batch = append(batch, g)
 		if len(batch) >= chunkSize {
 			decoded, err := w.store.LoadGlobalIdxsWithIdx(batch)
 			batch = batch[:0]
 			if err != nil {
-				return err
+				return nil, false, err
 			}
 			chunk := make([]*models.Mock, 0, len(decoded))
 			for _, im := range decoded {
@@ -652,14 +672,14 @@ func (w *ExactPoolWindow) StreamOffHeapCohort(m *MockManager, kind models.Kind, 
 				chunk = append(chunk, im.Mock)
 			}
 			if len(chunk) > 0 && !visit(chunk) {
-				return nil
+				return deferred, true, nil
 			}
 		}
 	}
 	if len(batch) > 0 {
 		decoded, err := w.store.LoadGlobalIdxsWithIdx(batch)
 		if err != nil {
-			return err
+			return nil, false, err
 		}
 		chunk := make([]*models.Mock, 0, len(decoded))
 		for _, im := range decoded {
@@ -669,11 +689,51 @@ func (w *ExactPoolWindow) StreamOffHeapCohort(m *MockManager, kind models.Kind, 
 			stampPoolWindowMock(im.Mock, im.GlobalIdx, setGen)
 			chunk = append(chunk, im.Mock)
 		}
-		if len(chunk) > 0 {
-			visit(chunk)
+		if len(chunk) > 0 && !visit(chunk) {
+			return deferred, true, nil
 		}
 	}
-	return nil
+	return deferred, false, nil
+}
+
+// streamOffHeapCohortIdxs decodes and yields only the specific off-heap global
+// indexes deferred by streamOffHeapCohortPrimary in bounded chunks.
+func (w *ExactPoolWindow) streamOffHeapCohortIdxs(
+	m *MockManager,
+	kind models.Kind,
+	idxs []uint32,
+	chunkSize int,
+	visit func(chunk []*models.Mock) bool,
+) (bool, error) {
+	if !w.published.Load() || len(idxs) == 0 || !ExactPoolKeyPagedKind(kind) {
+		return false, nil
+	}
+	if chunkSize <= 0 {
+		chunkSize = 2048
+	}
+	setGen := m.setGen.Load()
+	for pos := 0; pos < len(idxs); pos += chunkSize {
+		end := pos + chunkSize
+		if end > len(idxs) {
+			end = len(idxs)
+		}
+		decoded, err := w.store.LoadGlobalIdxsWithIdx(idxs[pos:end])
+		if err != nil {
+			return false, err
+		}
+		chunk := make([]*models.Mock, 0, len(decoded))
+		for _, im := range decoded {
+			if im.Mock == nil || im.Mock.Kind != kind {
+				continue
+			}
+			stampPoolWindowMock(im.Mock, im.GlobalIdx, setGen)
+			chunk = append(chunk, im.Mock)
+		}
+		if len(chunk) > 0 && !visit(chunk) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // AdmitServedMock inserts one giant-cohort served mock into m.startup so
