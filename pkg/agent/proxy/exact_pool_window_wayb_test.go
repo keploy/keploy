@@ -1029,7 +1029,7 @@ func TestExactPoolWindow_WayB_Question17_RandomParity_AllSixKinds(t *testing.T) 
 				}
 				giantResident := pw.ResidentEqualGiantKey() == string(sp.kind)+"\x00"+sp.keyOf("giant-a")
 				if !pw.HasDeferredGiantCohort(sp.kind, sp.keyOf("giant-a")) {
-					t.Fatalf("%s HasDeferredGiantCohort(giant-a)=false (wayBOff=%v), want true", sp.kind, wayBOff)
+					t.Fatalf("%s HasDeferredGiantCohort(giant-a)=false (disableWayB=%v), want true", sp.kind, disableWayB)
 				}
 				return results, served, !giantResident
 			}
