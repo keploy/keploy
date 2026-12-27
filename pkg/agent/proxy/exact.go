@@ -1423,12 +1423,18 @@ type outsideState struct {
 	trailUsed  sync.Map
 	trailUsedN atomic.Int64
 	// deliveryUsed holds the names of non-series broker message deliveries
-	// that answered once in the staging. Kept separate from trailUsed so a
-	// non-delivery once-series or trail recording that is later dropped from
-	// its series/trails (SetPoolSeries / SetPoolTrails) is not falsely hidden
-	// or refused, and without consulting staged snapshots on reads.
-	deliveryUsed  sync.Map
-	deliveryUsedN atomic.Int64
+	// that answered once in the staging (either consumed outside a test or
+	// claimed by a test as a pool/candidate delivery). Values are deliveryMark
+	// so lock-free readers can distinguish outside-consumed deliveries from a
+	// specific test's claim, and retries only unmark deliveries owned by that
+	// test's claim (never an outside pause consume). Kept separate from
+	// trailUsed so a non-delivery once-series or trail recording that is later
+	// dropped from its series/trails (SetPoolSeries / SetPoolTrails) is not
+	// falsely hidden or refused, and without consulting staged snapshots on reads.
+	deliveryUsed       sync.Map
+	deliveryUsedN      atomic.Int64
+	deliveryOutside    map[string]struct{} // guarded by spendMu
+	deliveryClaimOwner map[string]string   // guarded by spendMu: mock name -> claiming test name ("" for pool-ahead)
 	// seriesRepeats counts, by series (poolSeries), the calls in the
 	// windows its last-placed recording answered again once every recording
 	// of the series had answered there (seriesIndex.againIn): each a
@@ -1557,15 +1563,145 @@ func (st *outsideState) unmarkTrailUsed(name string) {
 	}
 }
 
+type deliveryMark struct {
+	outside bool
+	owner   string
+}
+
+// markDeliveryUsed records an outside-of-test consume of delivery name.
+// Caller holds st.spendMu.
 func (st *outsideState) markDeliveryUsed(name string) {
-	if _, was := st.deliveryUsed.LoadOrStore(name, true); !was {
+	if st.deliveryOutside == nil {
+		st.deliveryOutside = make(map[string]struct{}, 4)
+	}
+	st.deliveryOutside[name] = struct{}{}
+	delete(st.deliveryClaimOwner, name)
+	_, existed := st.deliveryUsed.Load(name)
+	st.deliveryUsed.Store(name, deliveryMark{outside: true})
+	if !existed {
 		st.deliveryUsedN.Add(1)
 	}
 }
 
+// unmarkDeliveryUsed clears any deliveryUsed mark (outside or test-claim) for
+// name. Caller holds st.spendMu (used by RestartExactKey).
 func (st *outsideState) unmarkDeliveryUsed(name string) {
+	delete(st.deliveryOutside, name)
+	delete(st.deliveryClaimOwner, name)
 	if _, was := st.deliveryUsed.LoadAndDelete(name); was {
 		st.deliveryUsedN.Add(-1)
+	}
+}
+
+// deliveryUsedByOther reports whether name is held in deliveryUsed by an
+// outside pause consume or by a test other than test. Lock-free.
+func (st *outsideState) deliveryUsedByOther(name, test string) bool {
+	if st == nil || name == "" || st.deliveryUsedN.Load() == 0 {
+		return false
+	}
+	raw, ok := st.deliveryUsed.Load(name)
+	if !ok {
+		return false
+	}
+	if mk, isMark := raw.(deliveryMark); isMark {
+		if !mk.outside && test != "" && mk.owner == test {
+			return false
+		}
+	}
+	return true
+}
+
+// claimDeliveryUsed atomically records that test claimed delivery name in st's
+// epoch, refusing if an outside pause or another test already holds it.
+func (st *outsideState) claimDeliveryUsed(name, test string) bool {
+	if st == nil || name == "" {
+		return true
+	}
+	st.spendMu.Lock()
+	defer st.spendMu.Unlock()
+	if _, outside := st.deliveryOutside[name]; outside {
+		return false
+	}
+	if owner, claimed := st.deliveryClaimOwner[name]; claimed {
+		return test != "" && owner == test
+	}
+	if raw, exists := st.deliveryUsed.Load(name); exists {
+		if mk, isMark := raw.(deliveryMark); !isMark || mk.outside || test == "" || mk.owner != test {
+			return false
+		}
+		return true
+	}
+	if st.deliveryClaimOwner == nil {
+		st.deliveryClaimOwner = make(map[string]string, 4)
+	}
+	st.deliveryClaimOwner[name] = test
+	st.deliveryUsed.Store(name, deliveryMark{owner: test})
+	st.deliveryUsedN.Add(1)
+	return true
+}
+
+// releaseDeliveryUsedByTest removes deliveryUsed marks owned solely by test's
+// claims (on test retry). Never clears a mark set by an outside pause consume
+// or by another test. Returns true if any mark was removed.
+func (st *outsideState) releaseDeliveryUsedByTest(test string) bool {
+	if st == nil || test == "" || st.deliveryUsedN.Load() == 0 {
+		return false
+	}
+	st.spendMu.Lock()
+	defer st.spendMu.Unlock()
+	released := false
+	for name, owner := range st.deliveryClaimOwner {
+		if owner != test {
+			continue
+		}
+		delete(st.deliveryClaimOwner, name)
+		if _, outside := st.deliveryOutside[name]; !outside {
+			if _, was := st.deliveryUsed.LoadAndDelete(name); was {
+				st.deliveryUsedN.Add(-1)
+				released = true
+			}
+		}
+	}
+	return released
+}
+
+// releaseDeliveryUsedByName removes the deliveryUsed mark for name if owned
+// solely by test's claim (e.g. ReleaseExactTest pre-send reclaim). Never
+// clears an outside pause consume. Returns true if removed.
+func (st *outsideState) releaseDeliveryUsedByName(name, test string) bool {
+	if st == nil || name == "" || test == "" || st.deliveryUsedN.Load() == 0 {
+		return false
+	}
+	st.spendMu.Lock()
+	defer st.spendMu.Unlock()
+	owner, ok := st.deliveryClaimOwner[name]
+	if !ok || owner != test {
+		return false
+	}
+	delete(st.deliveryClaimOwner, name)
+	if _, outside := st.deliveryOutside[name]; !outside {
+		if _, was := st.deliveryUsed.LoadAndDelete(name); was {
+			st.deliveryUsedN.Add(-1)
+			return true
+		}
+	}
+	return false
+}
+
+// transferDeliveryClaimOwner moves an unowned pool-ahead delivery claim ("")
+// to test when ServeExactTest carries that ahead answer into test.
+func (st *outsideState) transferDeliveryClaimOwner(name, test string) {
+	if st == nil || name == "" || test == "" || st.deliveryUsedN.Load() == 0 {
+		return
+	}
+	st.spendMu.Lock()
+	defer st.spendMu.Unlock()
+	if _, outside := st.deliveryOutside[name]; outside {
+		return
+	}
+	if owner, ok := st.deliveryClaimOwner[name]; ok && owner == "" {
+		st.deliveryClaimOwner[name] = test
+		st.deliveryUsed.Store(name, deliveryMark{owner: test})
 	}
 }
 
@@ -4324,8 +4460,10 @@ func (m *MockManager) ReleaseExactTest(test string, notBefore time.Time) {
 		m.outsidePoolSwapping.Add(-1)
 	}
 	var reclaimed []string
+	var reclaimedDelivery bool
 	if !notBefore.IsZero() && len(v.consumedAt) == len(v.owned) {
 		epoch := v.installed.Epoch
+		st := m.outsideNow()
 		v.mu.Lock()
 		for i, mk := range v.owned {
 			if !v.consumed[i] || mk == nil || mk.Name == "" || v.carried[mk.Name] {
@@ -4336,6 +4474,9 @@ func (m *MockManager) ReleaseExactTest(test string, notBefore time.Time) {
 				v.consumed[i] = false
 				v.consumedAt[i] = time.Time{}
 				m.exact.claims.releaseName(epoch, mk.Name, v.test)
+				if st != nil && st.releaseDeliveryUsedByName(mk.Name, v.test) {
+					reclaimedDelivery = true
+				}
 				delete(r.log.taken, mk.Name)
 				reclaimed = append(reclaimed, mk.Name)
 			}
@@ -4352,6 +4493,9 @@ func (m *MockManager) ReleaseExactTest(test string, notBefore time.Time) {
 		r.bump("test request released")
 	}
 	r.mu.Unlock()
+	if reclaimedDelivery {
+		m.bumpOutsidePoolRevision()
+	}
 	if len(reclaimed) > 0 {
 		m.unflagConsumed(reclaimed)
 	}
@@ -4535,6 +4679,10 @@ func (m *MockManager) serveExactTestWithPreSend(test string, owned, cands []*mod
 			v.stamp = m.exact.stampTest(m.openTestEpoch.Load(), test)
 			epoch := v.installed.Epoch
 			m.exact.claims.release(epoch, test)
+			st := m.outsideNow()
+			if st != nil && st.releaseDeliveryUsedByTest(test) {
+				m.bumpOutsidePoolRevision()
+			}
 			var rolledBack bool
 			for _, a := range answered {
 				if v.carried[a.owned.Name] {
@@ -4544,6 +4692,8 @@ func (m *MockManager) serveExactTestWithPreSend(test string, owned, cands []*mod
 						}
 						delete(v.carried, a.owned.Name)
 						rolledBack = true
+					} else if st != nil {
+						st.transferDeliveryClaimOwner(a.owned.Name, test)
 					}
 				} else {
 					m.exact.claims.claimOwned(epoch, a.owned.Name, "")
@@ -4713,13 +4863,40 @@ func (v *exactView) takenValid() bool {
 }
 
 // takenByOther reports whether owned position i was already consumed by
-// another test in the current staging. Checks the install-time snapshot first
-// (lock-free while the staging epoch matches install), then live claims.
+// another test in the current staging, or is a non-series message delivery
+// already spent in outsideState.deliveryUsed (by an earlier pause or another
+// test's claim). Checks the install-time snapshot first (lock-free while the
+// staging epoch matches install), then live claims and deliveryUsed.
 func (v *exactView) takenByOther(i int) bool {
 	if v.takenValid() && i >= 0 && i < len(v.taken) && v.taken[i] {
 		return true
 	}
-	return v.epoch != nil && v.claims.takenByOther(v.epoch.Load(), v.owned[i].Name, v.test, v.isCand(i))
+	if v.epoch != nil && v.claims.takenByOther(v.epoch.Load(), v.owned[i].Name, v.test, v.isCand(i)) {
+		return true
+	}
+	return v.deliveryTakenOutside(i)
+}
+
+// deliveryTakenOutside reports whether owned position i is a non-series
+// message delivery already held in outsideState.deliveryUsed by an outside
+// pause consume or by another test's claim in the current staging epoch.
+func (v *exactView) deliveryTakenOutside(i int) bool {
+	if i < 0 || i >= len(v.owned) || v.outside == nil || v.epoch == nil {
+		return false
+	}
+	e := v.epoch.Load()
+	st := v.outside.cur.Load()
+	if st == nil || st.epoch != e || st.deliveryUsedN.Load() == 0 {
+		return false
+	}
+	mk := v.owned[i]
+	if mk == nil || mk.Name == "" || !models.IsMessageDelivery(mk) {
+		return false
+	}
+	if v.series != nil && v.series.Load().has(mk.Name) {
+		return false
+	}
+	return st.deliveryUsedByOther(mk.Name, v.test)
 }
 
 // add files mocks into v as the mocks it answers, each at most once: the
@@ -5147,6 +5324,37 @@ func trailIn(s scopeTrails, mock string) learn.Trail {
 type poolTests struct {
 	lists map[string][]string
 	of    map[string][]string
+}
+
+// isPoolRecording reports whether name belongs to any pool or worker slice
+// known to m or v (SetPoolNames, lastPool, v.pool, v.preSendPool.pool, or
+// v.workerSrc).
+func (m *MockManager) isPoolRecording(v *exactView, name string) bool {
+	if name == "" {
+		return false
+	}
+	if set := m.exact.poolNames.Load(); set != nil {
+		if _, ok := (*set)[name]; ok {
+			return true
+		}
+	}
+	if last := m.exact.lastPool.Load(); last != nil && last.has(name) {
+		return true
+	}
+	if v != nil {
+		if _, ok := v.pool[name]; ok {
+			return true
+		}
+		if v.preSendPool != nil {
+			if _, ok := v.preSendPool.pool[name]; ok {
+				return true
+			}
+		}
+		if v.workerSrc.has(name) {
+			return true
+		}
+	}
+	return false
 }
 
 // InPool reports whether mk is the pool's by the scope table SetPoolNames
@@ -8365,7 +8573,21 @@ func (m *MockManager) exactConsumeAtOpt(mk *models.Mock, evicts bool, door outsi
 		if target := relaxationTarget(v, g); target != nil {
 			checkView = target
 		}
-		if v != nil && mk != nil && (openAtStop || evicts || sameEpochOutside || (v.atAppStart && v.isBootOffered(mk)) || checkView.spendsInTests(mk, g.windowed(v)) || checkView.spendsBetween(mk, g.windowed(v)) || checkView.spendsAsPool(mk) || (v.test == "" && !mk.IsProtocolPhase() && models.IsMessageDelivery(mk))) {
+		ownPoolDeliv := false
+		if v != nil && mk != nil && len(v.owned) > 0 {
+			if idx, own := v.index[mk.Name]; own {
+				if (models.IsMessageDelivery(mk) || models.IsMessageDelivery(v.owned[idx])) &&
+					(v.isCand(idx) || m.isPoolRecording(v, mk.Name)) {
+					ownPoolDeliv = true
+				}
+			}
+		}
+		if ownPoolDeliv {
+			// Prepare outsideState before taking round.mu so claiming a pool
+			// or candidate message delivery can mark outsideState.deliveryUsed
+			// under round.mu without violating swapMu -> round.mu lock order.
+			m.prepareOutside()
+		} else if v != nil && mk != nil && (openAtStop || evicts || sameEpochOutside || (v.atAppStart && v.isBootOffered(mk)) || checkView.spendsInTests(mk, g.windowed(v)) || checkView.spendsBetween(mk, g.windowed(v)) || checkView.spendsAsPool(mk) || (v.test == "" && !mk.IsProtocolPhase() && models.IsMessageDelivery(mk))) {
 			_, own := v.index[mk.Name]
 			_, tr := v.trailingIndex[mk.Name]
 			if (!own && !tr) || (openAtStop && provenswitch.ExactMatching() && m.exact.learnEnded.Load()) {
@@ -8551,14 +8773,32 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 			}
 			// A recording shared across overlapping tests answers once in the
 			// staging: for whichever test (listed owner, overlapping sibling, or
-			// pool-view Ahead call) makes its call first.
+			// pool-view Ahead call) makes its call first. When a non-series
+			// message delivery is also in the pool or served as a candidate,
+			// coordinate with outsideState.deliveryUsed so pause-first and
+			// test-first never double-deliver.
+			owned := v.owned[i]
 			epoch := m.stagingEpoch.Load()
+			series := m.exact.poolSeries.Load()
+			isDelivery := !series.has(mk.Name) && (models.IsMessageDelivery(owned) || models.IsMessageDelivery(mk))
+			trackDelivery := isDelivery && (v.isCand(i) || m.isPoolRecording(v, mk.Name))
+			var st *outsideState
+			if isDelivery {
+				st = m.outsideNow()
+				if st != nil && st.deliveryUsedByOther(mk.Name, v.test) {
+					v.mu.Unlock()
+					return exactRefused, nil, nil
+				}
+			}
+			claimedByTest := false
+			claimedByPreSend := false
 			if v.isCand(i) {
 				if !m.exact.claims.claim(epoch, mk.Name, v.test) {
 					v.mu.Unlock()
 					return exactRefused, nil, nil
 				}
-				if v.owned[i].Spec.ReqTimestampMock.IsZero() {
+				claimedByTest = true
+				if owned.Spec.ReqTimestampMock.IsZero() {
 					m.exact.claims.markUndated(epoch, mk.Name)
 				}
 			} else if v.test != "" {
@@ -8566,7 +8806,8 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 					v.mu.Unlock()
 					return exactRefused, nil, nil
 				}
-				if v.owned[i].Spec.ReqTimestampMock.IsZero() {
+				claimedByTest = true
+				if owned.Spec.ReqTimestampMock.IsZero() {
 					m.exact.claims.markUndated(epoch, mk.Name)
 				}
 			} else if v.isPreSendPool {
@@ -8574,12 +8815,26 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 					v.mu.Unlock()
 					return exactRefused, nil, nil
 				}
-				if v.owned[i].Spec.ReqTimestampMock.IsZero() {
+				claimedByPreSend = true
+				if owned.Spec.ReqTimestampMock.IsZero() {
 					m.exact.claims.markUndated(epoch, mk.Name)
 				}
 			} else if m.exact.claims.isClaimed(epoch, mk.Name) {
 				v.mu.Unlock()
 				return exactRefused, nil, nil
+			}
+			markedDelivery := false
+			if trackDelivery && st != nil {
+				if !st.claimDeliveryUsed(mk.Name, v.test) {
+					if claimedByTest {
+						m.exact.claims.releaseName(epoch, mk.Name, v.test)
+					} else if claimedByPreSend {
+						m.exact.claims.releaseName(epoch, mk.Name, "")
+					}
+					v.mu.Unlock()
+					return exactRefused, nil, nil
+				}
+				markedDelivery = true
 			}
 			v.consumed[i] = true
 			if i < len(v.consumedAt) {
@@ -8590,7 +8845,6 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 				}
 			}
 			v.order = append(v.order, i)
-			owned := v.owned[i]
 			if v.test == "" {
 				// A pool view's ahead: its consume is flagged as the
 				// next test opens (ServeExactTest), not now, so the
@@ -8598,7 +8852,12 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 				v.served[i] = mk.ShallowCopy()
 				v.mu.Unlock()
 				m.takeLocked(integrations.Take{Mock: owned, How: integrations.TakeConsumed, Gen: v.round, Ahead: true})
-				return exactServed, nil, func() { m.bumpConsumed(owned.Kind) }
+				return exactServed, nil, func() {
+					if markedDelivery {
+						m.bumpOutsidePoolRevision()
+					}
+					m.bumpConsumed(owned.Kind)
+				}
 			}
 			v.mu.Unlock()
 			m.takeLocked(integrations.Take{Mock: owned, How: integrations.TakeConsumed, Gen: v.round, Test: v.test})
@@ -8608,6 +8867,9 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 			}
 			ownedTest := piiRelaxedTestIf(ownedRelax, v.test)
 			return exactServed, nil, func() {
+				if markedDelivery {
+					m.bumpOutsidePoolRevision()
+				}
 				m.noteExactServedRelaxed(owned, mk, ownedRelax, ownedTest)
 			}
 		}
