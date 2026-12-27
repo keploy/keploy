@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -27,7 +28,33 @@ var (
 	ruleADateRe    = regexp.MustCompile(`(^|[^0-9])(?:19|20)\d{2}[-_/]?(?:0[1-9]|1[0-2])[-_/]?(?:0[1-9]|[12]\d|3[01])($|[^0-9])`)
 	ruleAUUIDRe    = regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
 	ruleALongHexRe = regexp.MustCompile(`(?i)(?:^|[:/_-])([0-9a-f]{8,})\b`)
+
+	// outsideRuleABypassFastPathForTest disables the cached pool-meta,
+	// single-pass releasedHit, and identical-payload dedup optimizations so
+	// differential tests can prove bit-for-bit parity against the full scan.
+	outsideRuleABypassFastPathForTest atomic.Bool
 )
+
+type genericReqPayloadSig struct {
+	typ  string
+	data string
+}
+
+func genericSingleReqSig(m *models.Mock) (genericReqPayloadSig, bool) {
+	if m == nil || len(m.Noise) > 0 || len(m.Spec.GenericRequests) != 1 || len(m.Spec.GenericRequests[0].Message) != 1 {
+		return genericReqPayloadSig{}, false
+	}
+	msg := m.Spec.GenericRequests[0].Message[0]
+	return genericReqPayloadSig{typ: msg.Type, data: msg.Data}, true
+}
+
+func genericSingleRespSig(m *models.Mock) (genericReqPayloadSig, bool) {
+	if m == nil || len(m.Spec.GenericResponses) != 1 || len(m.Spec.GenericResponses[0].Message) != 1 {
+		return genericReqPayloadSig{}, false
+	}
+	msg := m.Spec.GenericResponses[0].Message[0]
+	return genericReqPayloadSig{typ: msg.Type, data: msg.Data}, true
+}
 
 // isOutsideShortEntityID reports whether s is a short letter-prefixed entity
 // code (1-3 ASCII letters followed by digits, len <= 8, e.g. U7, U11, C42)
@@ -149,6 +176,20 @@ func outsideRuleASecondLook(
 	baseOpts dynamicval.Options,
 	isRead bool,
 ) ([]models.Payload, bool) {
+	return outsideRuleASecondLookWithMeta(ctx, logger, mockDb, reqBuff, filtered, unfiltered, baseOpts, isRead, nil)
+}
+
+func outsideRuleASecondLookWithMeta(
+	ctx context.Context,
+	logger *zap.Logger,
+	mockDb integrations.MockMemDb,
+	reqBuff [][]byte,
+	filtered []*models.Mock,
+	unfiltered []*models.Mock,
+	baseOpts dynamicval.Options,
+	isRead bool,
+	cachedPoolMeta *outsideRuleAPoolMetaCache,
+) ([]models.Payload, bool) {
 	if ctx != nil && ctx.Err() != nil {
 		return nil, false
 	}
@@ -175,7 +216,7 @@ func outsideRuleASecondLook(
 	allCands = append(allCands, filtered...)
 	allCands = append(allCands, unfiltered...)
 	echo, echoEp, _, _ := getGenericDynamicEcho(mockDb)
-	var poolCache *outsideRuleAPoolMetaCache
+	poolCache := cachedPoolMeta
 	accept := func(cand *models.Mock) bool {
 		if cand == nil {
 			return false
@@ -194,37 +235,62 @@ func outsideRuleASecondLook(
 	var matched *models.Mock
 	// Rule A gate: the second look may ONLY answer when released v3.13.23
 	// read-only selection itself finds a match (zero consumption / zero state
-	// mutation). Check staged filtered/unfiltered first.
+	// mutation). When no protocol-specific similarity boost applies, fuse the
+	// releasedHit check directly into the single ordered scan so large
+	// repetitive pools (e.g. 6,000 SQL Server TDS copies) are never scanned twice.
 	releasedHit := false
-	if len(filtered) > 0 {
-		if idx, _ := findExactMatchOutcome(filtered, reqBuff, false); idx != -1 {
-			releasedHit = true
-		} else if findBinaryMatch(filtered, reqBuff, 0.9) != -1 {
-			releasedHit = true
-		}
-	}
-	if !releasedHit && len(unfiltered) > 0 {
-		if idx, _ := findExactMatchOutcome(unfiltered, reqBuff, false); idx != -1 {
-			releasedHit = true
-		} else if findBinaryMatch(unfiltered, reqBuff, 0.4) != -1 {
-			releasedHit = true
-		}
-	}
-	if releasedHit {
+	_, liveIsCHQ := parseClickHouseNativeQuery(liveRaw)
+	liveLoginKind := genericOutsideLoginKind(liveRaw)
+	_, liveIsAMQPTgt := extractAMQPOutsideTarget(liveRaw)
+	canFuseReleasedCheck := !outsideRuleABypassFastPathForTest.Load() && !liveIsCHQ && liveLoginKind == "" && !liveIsAMQPTgt
+	if canFuseReleasedCheck {
 		orderedFilt := echo.secondLookOrder(echoEp, filtered)
 		orderedUnf := echo.secondLookOrder(echoEp, unfiltered)
 		if len(orderedFilt) > 0 {
-			if idx := findExactMatchOutcomeFiltered(orderedFilt, reqBuff, accept); idx != -1 {
+			if idx := findExactMatchOutcomeFilteredWithHit(orderedFilt, reqBuff, accept, &releasedHit); idx != -1 {
 				matched = orderedFilt[idx]
-			} else if idx := findBinaryMatchFiltered(orderedFilt, reqBuff, liveRaw, 0.9, accept); idx != -1 {
+			} else if idx := findBinaryMatchFilteredWithHit(orderedFilt, reqBuff, liveRaw, 0.9, accept, &releasedHit); idx != -1 {
 				matched = orderedFilt[idx]
 			}
 		}
 		if matched == nil && len(orderedUnf) > 0 {
-			if idx := findExactMatchOutcomeFiltered(orderedUnf, reqBuff, accept); idx != -1 {
+			if idx := findExactMatchOutcomeFilteredWithHit(orderedUnf, reqBuff, accept, &releasedHit); idx != -1 {
 				matched = orderedUnf[idx]
-			} else if idx := findBinaryMatchFiltered(orderedUnf, reqBuff, liveRaw, 0.4, accept); idx != -1 {
+			} else if idx := findBinaryMatchFilteredWithHit(orderedUnf, reqBuff, liveRaw, 0.4, accept, &releasedHit); idx != -1 {
 				matched = orderedUnf[idx]
+			}
+		}
+	} else {
+		if len(filtered) > 0 {
+			if idx, _ := findExactMatchOutcome(filtered, reqBuff, false); idx != -1 {
+				releasedHit = true
+			} else if findBinaryMatch(filtered, reqBuff, 0.9) != -1 {
+				releasedHit = true
+			}
+		}
+		if !releasedHit && len(unfiltered) > 0 {
+			if idx, _ := findExactMatchOutcome(unfiltered, reqBuff, false); idx != -1 {
+				releasedHit = true
+			} else if findBinaryMatch(unfiltered, reqBuff, 0.4) != -1 {
+				releasedHit = true
+			}
+		}
+		if releasedHit {
+			orderedFilt := echo.secondLookOrder(echoEp, filtered)
+			orderedUnf := echo.secondLookOrder(echoEp, unfiltered)
+			if len(orderedFilt) > 0 {
+				if idx := findExactMatchOutcomeFiltered(orderedFilt, reqBuff, accept); idx != -1 {
+					matched = orderedFilt[idx]
+				} else if idx := findBinaryMatchFiltered(orderedFilt, reqBuff, liveRaw, 0.9, accept); idx != -1 {
+					matched = orderedFilt[idx]
+				}
+			}
+			if matched == nil && len(orderedUnf) > 0 {
+				if idx := findExactMatchOutcomeFiltered(orderedUnf, reqBuff, accept); idx != -1 {
+					matched = orderedUnf[idx]
+				} else if idx := findBinaryMatchFiltered(orderedUnf, reqBuff, liveRaw, 0.4, accept); idx != -1 {
+					matched = orderedUnf[idx]
+				}
 			}
 		}
 	}
@@ -422,53 +488,99 @@ func outsideRuleANoticeShape(liveRaw []byte, reqBuff [][]byte) string {
 }
 
 func findExactMatchOutcomeFiltered(tcsMocks []*models.Mock, reqBuffs [][]byte, accept func(*models.Mock) bool) int {
+	return findExactMatchOutcomeFilteredWithHit(tcsMocks, reqBuffs, accept, nil)
+}
+
+func findExactMatchOutcomeFilteredWithHit(tcsMocks []*models.Mock, reqBuffs [][]byte, accept func(*models.Mock) bool, anyHit *bool) int {
 	req := newSentRequest(reqBuffs)
+	useDedup := !outsideRuleABypassFastPathForTest.Load() && len(tcsMocks) >= 8
+	var seenMiss map[genericReqPayloadSig]struct{}
+	if useDedup {
+		seenMiss = make(map[genericReqPayloadSig]struct{}, 16)
+	}
 	for idx, mock := range tcsMocks {
 		if mock == nil {
 			continue
 		}
+		var sig genericReqPayloadSig
+		var hasSig bool
+		if useDedup {
+			sig, hasSig = genericSingleReqSig(mock)
+			if hasSig {
+				if _, missed := seenMiss[sig]; missed {
+					continue
+				}
+			}
+		}
 		nc := util.NewNoiseChecker(mock.Noise)
 		if req.isRecorded(mock.Spec.GenericRequests, nc, false) {
+			if anyHit != nil {
+				*anyHit = true
+			}
 			if accept == nil || accept(mock) {
 				return idx
 			}
+		} else if hasSig {
+			seenMiss[sig] = struct{}{}
 		}
 	}
 	return -1
 }
 
+type binaryFilteredEval struct {
+	sim       float64
+	slotScore int
+	hasSlot   bool
+	accepted  bool
+}
+
 func findBinaryMatchFiltered(tcsMocks []*models.Mock, reqBuffs [][]byte, liveRaw []byte, mxSim float64, accept func(*models.Mock) bool) int {
+	return findBinaryMatchFilteredWithHit(tcsMocks, reqBuffs, liveRaw, mxSim, accept, nil)
+}
+
+func findBinaryMatchFilteredWithHit(tcsMocks []*models.Mock, reqBuffs [][]byte, liveRaw []byte, mxSim float64, accept func(*models.Mock) bool, anyHit *bool) int {
 	baseThreshold := mxSim
 	mxIdx := -1
 	mxSlotScore := -1 << 30
 	req := newSentRequest(reqBuffs)
-	scratch := make([]byte, streamScratchSize)
+	scratchPtr := genericStreamScratchPool.Get().(*[]byte)
+	defer genericStreamScratchPool.Put(scratchPtr)
+	scratch := *scratchPtr
 	var old [][][]byte
 	liveCHQ, liveIsCHQ := parseClickHouseNativeQuery(liveRaw)
 	liveLoginKind := genericOutsideLoginKind(liveRaw)
 	liveAMQPTgt, liveIsAMQPTgt := extractAMQPOutsideTarget(liveRaw)
 	liveSlots := extractOutsideReadFilterSlots(liveRaw)
+	useDedup := !outsideRuleABypassFastPathForTest.Load() && len(tcsMocks) >= 8
+	var seenEval map[genericReqPayloadSig]binaryFilteredEval
+	if useDedup {
+		seenEval = make(map[genericReqPayloadSig]binaryFilteredEval, 16)
+	}
 	for idx, mock := range tcsMocks {
 		if mock == nil {
 			continue
 		}
-		recorded := mock.Spec.GenericRequests
-		nc := util.NewNoiseChecker(mock.Noise)
-		// Pass baseThreshold (not mxSim) when liveSlots is non-empty so tied
-		// candidates (e.g. ClickHouse queries differing only in a numeric
-		// parameter) are never early-pruned before slot tie-breaking.
-		minForRaw := mxSim
-		if len(liveSlots) > 0 {
-			minForRaw = baseThreshold
-		}
-		sim, noisy := bytesSimilarityWithThreshold(recorded, nc, req, minForRaw, scratch)
-		if noisy {
-			if pieces := similarPieceSpans(recorded, reqBuffs, &old); pieces != nil {
-				if s := pieceSimilaritySpans(recorded, nc, pieces, scratch); s > sim {
-					sim = s
+		var sig genericReqPayloadSig
+		var hasSig bool
+		var prevEv binaryFilteredEval
+		var hasPrevEv bool
+		if useDedup {
+			sig, hasSig = genericSingleReqSig(mock)
+			if hasSig {
+				prevEv, hasPrevEv = seenEval[sig]
+				if hasPrevEv && prevEv.accepted {
+					if prevEv.sim > baseThreshold && anyHit != nil {
+						*anyHit = true
+					}
+					// An identical non-noisy request payload already won (or
+					// was accepted and later beaten); since mxSim and
+					// mxSlotScore are monotonically non-decreasing, this
+					// duplicate can never beat the current best.
+					continue
 				}
 			}
 		}
+		var sim float64
 		var recRaw []byte
 		var hasRecRaw bool
 		getRecRaw := func() ([]byte, bool) {
@@ -477,50 +589,55 @@ func findBinaryMatchFiltered(tcsMocks []*models.Mock, reqBuffs [][]byte, liveRaw
 			}
 			return recRaw, hasRecRaw
 		}
-		// ClickHouse native Query packets wrap SQL inside ~60 bytes of varying
-		// client metadata (query_id, addr:port, os_user, hostname). Always
-		// compare SQL on the same scale across every ClickHouse candidate so
-		// tied recordings preserve parameter matching and ordered selection.
-		if liveIsCHQ && liveCHQ.sql != "" {
-			if rr, okR := getRecRaw(); okR {
-				if recQ, okQ := parseClickHouseNativeQuery(rr); okQ && recQ.sql != "" {
-					var s float64
-					if recQ.sql == liveCHQ.sql {
-						s = 1.0
-					} else {
-						recSQL := []byte(recQ.sql)
-						liveSQL := []byte(liveCHQ.sql)
-						s = exactJaccardStreams(len(recSQL), chunksByteStream([][]byte{recSQL}), len(liveSQL), chunksByteStream([][]byte{liveSQL}), minForRaw)
-					}
-					if s > sim {
+		if hasPrevEv {
+			sim = prevEv.sim
+		} else {
+			recorded := mock.Spec.GenericRequests
+			nc := util.NewNoiseChecker(mock.Noise)
+			// Pass baseThreshold (not mxSim) when liveSlots is non-empty so tied
+			// candidates (e.g. ClickHouse queries differing only in a numeric
+			// parameter) are never early-pruned before slot tie-breaking.
+			minForRaw := mxSim
+			if len(liveSlots) > 0 {
+				minForRaw = baseThreshold
+			}
+			var noisy bool
+			sim, noisy = bytesSimilarityWithThreshold(recorded, nc, req, minForRaw, scratch)
+			if noisy {
+				if pieces := similarPieceSpans(recorded, reqBuffs, &old); pieces != nil {
+					if s := pieceSimilaritySpans(recorded, nc, pieces, scratch); s > sim {
 						sim = s
 					}
 				}
 			}
-		}
-		// Same-protocol login/handshake frames outside a test (e.g. CI renamed
-		// ClickHouse Hello, STOMP CONNECT, MQTT CONNECT, Bolt HELLO/LOGON,
-		// LDAP Bind, AMQP start-ok): score every same-protocol login candidate
-		// on the same unfiltered scale so higher byte similarity and ordered
-		// ties stay consistent.
-		if baseThreshold < 0.9 && liveLoginKind != "" {
-			if rr, okR := getRecRaw(); okR && genericOutsideLoginKind(rr) == liveLoginKind {
-				rawSim := exactJaccardStreams(len(rr), chunksByteStream([][]byte{rr}), len(liveRaw), chunksByteStream([][]byte{liveRaw}), 0)
-				boosted := 0.41 + 0.58*rawSim
-				if boosted > sim {
-					sim = boosted
+			// ClickHouse native Query packets wrap SQL inside ~60 bytes of varying
+			// client metadata (query_id, addr:port, os_user, hostname). Always
+			// compare SQL on the same scale across every ClickHouse candidate so
+			// tied recordings preserve parameter matching and ordered selection.
+			if liveIsCHQ && liveCHQ.sql != "" {
+				if rr, okR := getRecRaw(); okR {
+					if recQ, okQ := parseClickHouseNativeQuery(rr); okQ && recQ.sql != "" {
+						var s float64
+						if recQ.sql == liveCHQ.sql {
+							s = 1.0
+						} else {
+							recSQL := []byte(recQ.sql)
+							liveSQL := []byte(liveCHQ.sql)
+							s = exactJaccardStreams(len(recSQL), chunksByteStream([][]byte{recSQL}), len(liveSQL), chunksByteStream([][]byte{liveSQL}), minForRaw)
+						}
+						if s > sim {
+							sim = s
+						}
+					}
 				}
 			}
-		}
-		// AMQP queue.declare / basic.consume / basic.get frames with a short
-		// queue prefix + varying Spring anonymous or K8s pod suffix (8..10-char
-		// RS hash) can shift frame length bytes and dip just under raw 0.40;
-		// score matching same-verb app-made AMQP targets consistently on the
-		// unfiltered bar while keeping distinct plain queue names unboosted.
-		if baseThreshold < 0.9 && liveIsAMQPTgt && liveAMQPTgt.verb != "publish" && len(liveAMQPTgt.targets) == 1 {
-			if rr, okR := getRecRaw(); okR {
-				if recT, okT := extractAMQPOutsideTarget(rr); okT && recT.verb == liveAMQPTgt.verb && len(recT.targets) == 1 &&
-					recT.targets[0] != liveAMQPTgt.targets[0] && matchAMQPAppMadeName(recT.targets[0], liveAMQPTgt.targets[0]) {
+			// Same-protocol login/handshake frames outside a test (e.g. CI renamed
+			// ClickHouse Hello, STOMP CONNECT, MQTT CONNECT, Bolt HELLO/LOGON,
+			// LDAP Bind, AMQP start-ok): score every same-protocol login candidate
+			// on the same unfiltered scale so higher byte similarity and ordered
+			// ties stay consistent.
+			if baseThreshold < 0.9 && liveLoginKind != "" {
+				if rr, okR := getRecRaw(); okR && genericOutsideLoginKind(rr) == liveLoginKind {
 					rawSim := exactJaccardStreams(len(rr), chunksByteStream([][]byte{rr}), len(liveRaw), chunksByteStream([][]byte{liveRaw}), 0)
 					boosted := 0.41 + 0.58*rawSim
 					if boosted > sim {
@@ -528,26 +645,63 @@ func findBinaryMatchFiltered(tcsMocks []*models.Mock, reqBuffs [][]byte, liveRaw
 					}
 				}
 			}
+			// AMQP queue.declare / basic.consume / basic.get frames with a short
+			// queue prefix + varying Spring anonymous or K8s pod suffix (8..10-char
+			// RS hash) can shift frame length bytes and dip just under raw 0.40;
+			// score matching same-verb app-made AMQP targets consistently on the
+			// unfiltered bar while keeping distinct plain queue names unboosted.
+			if baseThreshold < 0.9 && liveIsAMQPTgt && liveAMQPTgt.verb != "publish" && len(liveAMQPTgt.targets) == 1 {
+				if rr, okR := getRecRaw(); okR {
+					if recT, okT := extractAMQPOutsideTarget(rr); okT && recT.verb == liveAMQPTgt.verb && len(recT.targets) == 1 &&
+						recT.targets[0] != liveAMQPTgt.targets[0] && matchAMQPAppMadeName(recT.targets[0], liveAMQPTgt.targets[0]) {
+						rawSim := exactJaccardStreams(len(rr), chunksByteStream([][]byte{rr}), len(liveRaw), chunksByteStream([][]byte{liveRaw}), 0)
+						boosted := 0.41 + 0.58*rawSim
+						if boosted > sim {
+							sim = boosted
+						}
+					}
+				}
+			}
 		}
 		if sim <= baseThreshold {
+			if hasSig && !hasPrevEv {
+				seenEval[sig] = binaryFilteredEval{sim: sim, accepted: true}
+			}
 			continue
+		}
+		if anyHit != nil {
+			*anyHit = true
 		}
 		betterSim := sim > mxSim+1e-12
 		tiedSim := !betterSim && sim >= mxSim-1e-12 && mxIdx != -1 && len(liveSlots) > 0
 		if !betterSim && !tiedSim {
+			if hasSig && !hasPrevEv {
+				seenEval[sig] = binaryFilteredEval{sim: sim, accepted: true}
+			}
 			continue
 		}
 		slotScore := 0
 		if len(liveSlots) > 0 {
-			if rr, okR := getRecRaw(); okR {
+			if hasPrevEv && prevEv.hasSlot {
+				slotScore = prevEv.slotScore
+			} else if rr, okR := getRecRaw(); okR {
 				slotScore = outsideReadFilterSlotMatchScore(extractOutsideReadFilterSlots(rr), liveSlots)
 			}
 		}
 		if tiedSim && slotScore <= mxSlotScore {
+			if hasSig && !hasPrevEv {
+				seenEval[sig] = binaryFilteredEval{sim: sim, slotScore: slotScore, hasSlot: len(liveSlots) > 0, accepted: true}
+			}
 			continue
 		}
 		if accept != nil && !accept(mock) {
+			if hasSig && !hasPrevEv {
+				seenEval[sig] = binaryFilteredEval{sim: sim, slotScore: slotScore, hasSlot: len(liveSlots) > 0, accepted: false}
+			}
 			continue
+		}
+		if hasSig {
+			seenEval[sig] = binaryFilteredEval{sim: sim, slotScore: slotScore, hasSlot: len(liveSlots) > 0, accepted: true}
 		}
 		mxSim = sim
 		mxSlotScore = slotScore
@@ -1886,12 +2040,8 @@ type outsideRuleAPoolMetaCache struct {
 	entries []outsideRuleAPoolMetaEntry
 }
 
-func outsideResponseLooksLikeError(resps []models.Payload) bool {
-	if len(resps) == 0 {
-		return false
-	}
-	rb, ok := recordedPayloadsBytes(resps, 64*1024)
-	if !ok || len(rb) == 0 {
+func outsideResponseBytesLookLikeError(rb []byte) bool {
+	if len(rb) == 0 {
 		return false
 	}
 	// ClickHouse Native Server Exception packet (code 0x02, non-zero LE error code).
@@ -1912,6 +2062,17 @@ func outsideResponseLooksLikeError(resps []models.Payload) bool {
 	return false
 }
 
+func outsideResponseLooksLikeError(resps []models.Payload) bool {
+	if len(resps) == 0 {
+		return false
+	}
+	rb, ok := recordedPayloadsBytes(resps, 64*1024)
+	if !ok || len(rb) == 0 {
+		return false
+	}
+	return outsideResponseBytesLookLikeError(rb)
+}
+
 func getOutsideRuleAPoolMeta(allCands []*models.Mock, cachePtr **outsideRuleAPoolMetaCache) *outsideRuleAPoolMetaCache {
 	if cachePtr != nil && *cachePtr != nil {
 		return *cachePtr
@@ -1919,35 +2080,105 @@ func getOutsideRuleAPoolMeta(allCands []*models.Mock, cachePtr **outsideRuleAPoo
 	c := &outsideRuleAPoolMetaCache{
 		entries: make([]outsideRuleAPoolMetaEntry, 0, len(allCands)),
 	}
+	type parsedReqMeta struct {
+		ok     bool
+		target outsideTarget
+		hasTgt bool
+		tmpl   string
+		slots  []outsideReadFilterSlot
+	}
+	type parsedRespMeta struct {
+		respDigest    [32]byte
+		hasRespDigest bool
+		isErrResp     bool
+	}
+	useDedup := !outsideRuleABypassFastPathForTest.Load() && len(allCands) >= 8
+	var reqMemo map[genericReqPayloadSig]parsedReqMeta
+	var respMemo map[genericReqPayloadSig]parsedRespMeta
+	if useDedup {
+		reqMemo = make(map[genericReqPayloadSig]parsedReqMeta, 16)
+		respMemo = make(map[genericReqPayloadSig]parsedRespMeta, 16)
+	}
 	for _, m := range allCands {
-		mRaw, ok := mockRecordedRawBounded(m)
-		if !ok {
+		var rMeta parsedReqMeta
+		if useDedup {
+			if rSig, okSig := genericSingleReqSig(m); okSig {
+				if cached, hit := reqMemo[rSig]; hit {
+					rMeta = cached
+				} else {
+					if mRaw, ok := mockRecordedRawBounded(m); ok {
+						mT, okT := extractOutsideTarget(mRaw)
+						rMeta = parsedReqMeta{
+							ok:     true,
+							target: mT,
+							hasTgt: okT,
+							tmpl:   extractOutsideReadSQLTemplate(mRaw),
+							slots:  extractOutsideReadFilterSlots(mRaw),
+						}
+					}
+					reqMemo[rSig] = rMeta
+				}
+			} else if mRaw, ok := mockRecordedRawBounded(m); ok {
+				mT, okT := extractOutsideTarget(mRaw)
+				rMeta = parsedReqMeta{
+					ok:     true,
+					target: mT,
+					hasTgt: okT,
+					tmpl:   extractOutsideReadSQLTemplate(mRaw),
+					slots:  extractOutsideReadFilterSlots(mRaw),
+				}
+			}
+		} else if mRaw, ok := mockRecordedRawBounded(m); ok {
+			mT, okT := extractOutsideTarget(mRaw)
+			rMeta = parsedReqMeta{
+				ok:     true,
+				target: mT,
+				hasTgt: okT,
+				tmpl:   extractOutsideReadSQLTemplate(mRaw),
+				slots:  extractOutsideReadFilterSlots(mRaw),
+			}
+		}
+		if !rMeta.ok {
 			continue
 		}
-		mT, okT := extractOutsideTarget(mRaw)
 		var recAt time.Time
-		var respDigest [32]byte
-		hasRespDigest := false
-		isErrResp := false
+		var respM parsedRespMeta
 		if m != nil {
 			recAt = m.Spec.ReqTimestampMock
 			if len(m.Spec.GenericResponses) > 0 {
-				if rb, okR := recordedPayloadsBytes(m.Spec.GenericResponses, 64*1024); okR && len(rb) > 0 {
-					respDigest = sha256.Sum256(rb)
-					hasRespDigest = true
+				if useDedup {
+					if respSig, okSig := genericSingleRespSig(m); okSig {
+						if cached, hit := respMemo[respSig]; hit {
+							respM = cached
+						} else {
+							if rb, okR := recordedPayloadsBytes(m.Spec.GenericResponses, 64*1024); okR && len(rb) > 0 {
+								respM.respDigest = sha256.Sum256(rb)
+								respM.hasRespDigest = true
+								respM.isErrResp = outsideResponseBytesLookLikeError(rb)
+							}
+							respMemo[respSig] = respM
+						}
+					} else if rb, okR := recordedPayloadsBytes(m.Spec.GenericResponses, 64*1024); okR && len(rb) > 0 {
+						respM.respDigest = sha256.Sum256(rb)
+						respM.hasRespDigest = true
+						respM.isErrResp = outsideResponseBytesLookLikeError(rb)
+					}
+				} else if rb, okR := recordedPayloadsBytes(m.Spec.GenericResponses, 64*1024); okR && len(rb) > 0 {
+					respM.respDigest = sha256.Sum256(rb)
+					respM.hasRespDigest = true
+					respM.isErrResp = outsideResponseBytesLookLikeError(rb)
 				}
-				isErrResp = outsideResponseLooksLikeError(m.Spec.GenericResponses)
 			}
 		}
 		c.entries = append(c.entries, outsideRuleAPoolMetaEntry{
-			target:        mT,
-			hasTgt:        okT,
-			tmpl:          extractOutsideReadSQLTemplate(mRaw),
-			slots:         extractOutsideReadFilterSlots(mRaw),
+			target:        rMeta.target,
+			hasTgt:        rMeta.hasTgt,
+			tmpl:          rMeta.tmpl,
+			slots:         rMeta.slots,
 			recAt:         recAt,
-			respDigest:    respDigest,
-			hasRespDigest: hasRespDigest,
-			isErrResp:     isErrResp,
+			respDigest:    respM.respDigest,
+			hasRespDigest: respM.hasRespDigest,
+			isErrResp:     respM.isErrResp,
 		})
 	}
 	if cachePtr != nil {

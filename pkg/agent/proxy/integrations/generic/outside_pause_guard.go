@@ -1140,7 +1140,7 @@ func matchOutsideChangedWrite(
 		if len(fits) > 0 {
 			last := fits[len(fits)-1].m
 			if genericReleasedWouldAnswer(last, reqBuff) {
-				return last, true, false, false, nil, scopeKey, hasScope
+				return last, true, false, false, bindingsByMock[last], scopeKey, hasScope
 			}
 		}
 		if !dec.AnswersHasData {
@@ -1149,7 +1149,7 @@ func matchOutsideChangedWrite(
 			}
 			last := shapeCands[len(shapeCands)-1]
 			if genericReleasedWouldAnswer(last, reqBuff) {
-				return last, true, false, false, nil, scopeKey, hasScope
+				return last, true, false, false, bindingsByMock[last], scopeKey, hasScope
 			}
 		}
 		return nil, false, true, false, nil, genericDynamicScopeKey{}, false
@@ -1221,6 +1221,56 @@ func matchOutsideChangedWrite(
 	default:
 		return nil, false, false, false, nil, genericDynamicScopeKey{}, false
 	}
+}
+
+func genericAllowChangedValue(
+	db integrations.MockMemDb,
+	mk *models.Mock,
+	verdict dynamicval.Verdict,
+	kind dynamicval.Kind,
+	markedNoise bool,
+	isWrite bool,
+) bool {
+	if integrations.AllowOutsideRecordingChangedValueWithKind(
+		db, mk, verdict, kind, markedNoise, isWrite, integrations.OutsideRecordingWriteAllow,
+	) {
+		return true
+	}
+	if db == nil || mk == nil || verdict != dynamicval.VerdictUnclear {
+		return false
+	}
+	// Session/connection recordings (!IsFiltered, !InBackground) recorded
+	// inside the currently open test's window (for example a single-exchange
+	// TCP connection in a set with no mappings.yaml, where DeriveWindowMappings
+	// maps only per-test recordings) have OwnedByOpenTest == false and
+	// IsOutsideEveryTestRecording == false, yet belong to the open test itself
+	// rather than another test. Allow them while unused, matching own reads.
+	if mk.TestModeInfo.IsFiltered || integrations.InBackground(db, mk.Name) || integrations.IsRecordingUsed(db, mk) {
+		return false
+	}
+	if echo, ep, _, _ := getGenericDynamicEcho(db); echo != nil && echo.isWholeOwnConsumed(ep, mk.Name) {
+		return false
+	}
+	sv, exact := integrations.SequenceViewOf(db)
+	if !exact || sv.Test == "" {
+		return false
+	}
+	sched := integrations.RecordedWindowScheduleOf(db)
+	if sched == nil {
+		return false
+	}
+	place := models.PlaceOf(mk)
+	if place.IsZero() {
+		return false
+	}
+	if idx, _, owned := sched.OwnerOf(place, models.MockWindowEdgeSkew); owned && idx >= 0 && idx < sched.Len() {
+		return sched.Window(idx).TestCase == sv.Test
+	}
+	if next := sched.CurrentIndex(place) + 1; next >= 0 && next < sched.Len() &&
+		sched.InFlightInto(mk.Spec.ReqTimestampMock, mk.Spec.ResTimestampMock, sched.Window(next).Start) {
+		return sched.Window(next).TestCase == sv.Test
+	}
+	return false
 }
 
 func collectOpenTestBgWriteCandidates(mockDb integrations.MockMemDb, bgUnf []*models.Mock) []*models.Mock {

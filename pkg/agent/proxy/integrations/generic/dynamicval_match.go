@@ -2449,12 +2449,12 @@ func (s *genericDynamicEchoState) getOrBuildStagedSnapshot(db integrations.MockM
 		if m == nil || m.Kind != models.GENERIC {
 			continue
 		}
-		if m.TestModeInfo.IsFiltered {
-			nFilt++
-			classified = append(classified, classifiedMock{mock: m, kind: 0})
-		} else if integrations.InBackground(db, m.Name) {
+		if integrations.InBackground(db, m.Name) {
 			nBg++
 			classified = append(classified, classifiedMock{mock: m, kind: 1})
+		} else if m.TestModeInfo.IsFiltered {
+			nFilt++
+			classified = append(classified, classifiedMock{mock: m, kind: 0})
 		} else {
 			nOwn++
 			classified = append(classified, classifiedMock{mock: m, kind: 2})
@@ -4584,7 +4584,7 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 				recPrefix = trimIncompleteUTF8Tail(recPrefix, recTotal)
 			}
 			if !decOK {
-				if !allowOutside && !integrations.AllowOutsideRecordingChangedValueWithKind(db, mock, dynamicval.VerdictUnclear, dynamicval.KindNone, false, isWriteReq(), integrations.OutsideRecordingWriteAllow) {
+				if !allowOutside && !genericAllowChangedValue(db, mock, dynamicval.VerdictUnclear, dynamicval.KindNone, false, isWriteReq()) {
 					return false, false
 				}
 				unclearFits = append(unclearFits, genericDynamicFit{
@@ -4628,7 +4628,7 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 			if ovUnclearCount < 1 {
 				ovUnclearCount = 1
 			}
-			if !allowOutside && !liveIsHandshake && genericExactMatching(db) && !integrations.AllowOutsideRecordingChangedValueWithKind(db, mock, dynamicval.VerdictUnclear, dynamicval.KindNone, false, isWriteReq(), integrations.OutsideRecordingWriteAllow) {
+			if !allowOutside && !liveIsHandshake && genericExactMatching(db) && !genericAllowChangedValue(db, mock, dynamicval.VerdictUnclear, dynamicval.KindNone, false, isWriteReq()) {
 				return false, false
 			}
 			unclearFits = append(unclearFits, genericDynamicFit{
@@ -4874,7 +4874,7 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 			}
 			fit.markedOnly = markedOnly
 			fit.r4Verdict = r4Verdict
-			if !liveIsHandshake && genericExactMatching(db) && !integrations.AllowOutsideRecordingChangedValueWithKind(db, mock, r4Verdict, r4Kind, markedOnly, isWriteReq(), integrations.OutsideRecordingWriteAllow) {
+			if !liveIsHandshake && genericExactMatching(db) && !genericAllowChangedValue(db, mock, r4Verdict, r4Kind, markedOnly, isWriteReq()) {
 				return false, false
 			}
 		}

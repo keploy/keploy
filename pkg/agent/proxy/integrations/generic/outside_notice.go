@@ -46,8 +46,24 @@ type genericOutsideSnapshot struct {
 	unkeyedFiltered   []*models.Mock
 	unkeyedUnfiltered []*models.Mock
 
-	prefixOnce  sync.Once
-	prefixSpecs []recordedSpec
+	prefixOnce        sync.Once
+	prefixSpecs       []recordedSpec
+	ruleAPoolMetaOnce sync.Once
+	ruleAPoolMeta     *outsideRuleAPoolMetaCache
+}
+
+func (s *genericOutsideSnapshot) getRuleAPoolMeta() *outsideRuleAPoolMetaCache {
+	if s == nil {
+		return nil
+	}
+	s.ruleAPoolMetaOnce.Do(func() {
+		if len(s.pool) == 0 {
+			return
+		}
+		var meta *outsideRuleAPoolMetaCache
+		s.ruleAPoolMeta = getOutsideRuleAPoolMeta(s.pool, &meta)
+	})
+	return s.ruleAPoolMeta
 }
 
 func (s *genericOutsideSnapshot) getPrefixSpecs() []recordedSpec {
@@ -209,6 +225,16 @@ func (c *genericOutsideCache) isDeleted(name string) bool {
 	_, ok := c.deleted[name]
 	c.mu.Unlock()
 	return ok
+}
+
+func (c *genericOutsideCache) hasAnyDeleted() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	n := len(c.deleted)
+	c.mu.Unlock()
+	return n > 0
 }
 
 func (c *genericOutsideCache) isPromoted(name string) bool {

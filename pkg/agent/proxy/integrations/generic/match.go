@@ -315,7 +315,11 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 								ruleAUnf = append(ruleAUnf, promoted...)
 							}
 						}
-						if respA, okA := outsideRuleASecondLook(ctx, logger, mockDb, reqBuff, ruleAFilt, ruleAUnf, dynBaseOpts, false); okA {
+						var cachedMeta *outsideRuleAPoolMetaCache
+						if !outsideRuleABypassFastPathForTest.Load() && snap != nil && (cache == nil || !cache.hasAnyDeleted()) {
+							cachedMeta = snap.getRuleAPoolMeta()
+						}
+						if respA, okA := outsideRuleASecondLookWithMeta(ctx, logger, mockDb, reqBuff, ruleAFilt, ruleAUnf, dynBaseOpts, false, cachedMeta); okA {
 							return true, respA, nil
 						}
 					}
@@ -462,7 +466,11 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 							ruleAUnf = append(ruleAUnf, promoted...)
 						}
 					}
-					if respA, okA := outsideRuleASecondLook(ctx, logger, mockDb, reqBuff, ruleAFilt, ruleAUnf, dynBaseOpts, isReadReq()); okA {
+					var cachedMeta *outsideRuleAPoolMetaCache
+					if !outsideRuleABypassFastPathForTest.Load() && snap != nil && (cache == nil || !cache.hasAnyDeleted()) {
+						cachedMeta = snap.getRuleAPoolMeta()
+					}
+					if respA, okA := outsideRuleASecondLookWithMeta(ctx, logger, mockDb, reqBuff, ruleAFilt, ruleAUnf, dynBaseOpts, isReadReq(), cachedMeta); okA {
 						return true, respA, nil
 					}
 				}
@@ -940,7 +948,11 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 									bgCands := collectOpenTestBgWriteCandidates(mockDb, snap.bgUnf)
 									if len(bgCands) > 0 {
 										bgMatched, bgExhausted, bgRefusePause, _, bgBindings, bgScope, bgHasScope := matchOutsideChangedWrite(ctx, mockDb, reqBuff, bgCands, refused, nil, dynBaseOpts)
-										if !bgRefusePause && bgMatched != nil {
+										if bgRefusePause {
+											if !isGenericNoReplyPublish(reqBuff, mode.amqpConfirmed) && fa >= len(snap.ownAll) {
+												return false, nil, nil
+											}
+										} else if bgMatched != nil {
 											if err := ctx.Err(); err != nil {
 												return false, nil, err
 											}
@@ -1123,7 +1135,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					activeAhead = append(activeAhead, mock)
 					continue
 				}
-				if mock.TestModeInfo.IsFiltered {
+				if mock.TestModeInfo.IsFiltered && (!exact || !integrations.InBackground(mockDb, mock.Name)) {
 					filteredMocks = append(filteredMocks, mock)
 				} else {
 					unfilteredMocks = append(unfilteredMocks, mock)
@@ -1537,10 +1549,8 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 								if err := ctx.Err(); err != nil {
 									return false, nil, err
 								}
-								var claimEcho *genericDynamicEchoState
-								var claimEp uint64
+								claimEcho, claimEp, _, _ := getGenericDynamicEcho(mockDb)
 								if !exhausted {
-									claimEcho, claimEp, _, _ = getGenericDynamicEcho(mockDb)
 									if claimEcho != nil && !claimEcho.tryClaimOutsideWrite(claimEp, genericRefusedKey(matched)) {
 										markRefused(&refused, matched)
 										continue
@@ -1562,7 +1572,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 									markOutsideServedOnDB(mockDb, matched)
 								}
 								stateServed(ctx, matched, reqBuff)
-								if !exhausted && claimEcho != nil && outsideHasScope && len(outsideBindings) > 0 {
+								if claimEcho != nil && outsideHasScope && len(outsideBindings) > 0 {
 									claimEcho.recordBindings(claimEp, outsideScopeKey, outsideBindings)
 								}
 								noteGenericBgServed(logger, mockDb, matched)
@@ -2031,7 +2041,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					if lastDoorHandshake || !genericExactMatching(mockDb) {
 						return true
 					}
-					return integrations.AllowOutsideRecordingChangedValueWithKind(mockDb, cand, dynamicval.VerdictUnclear, dynamicval.KindNone, false, !isReadReq(), integrations.OutsideRecordingWriteAllow)
+					return genericAllowChangedValue(mockDb, cand, dynamicval.VerdictUnclear, dynamicval.KindNone, false, !isReadReq())
 				}
 				if !mockReplay && len(filteredMocks) > 0 {
 					if idx := findExactMatchOutcomeFiltered(filteredMocks, reqBuff, lastDoorAllowed); idx != -1 {
@@ -3255,7 +3265,25 @@ func findBinaryMatch(tcsMocks []*models.Mock, reqBuffs [][]byte, mxSim float64) 
 	defer genericStreamScratchPool.Put(scratchPtr)
 	scratch := *scratchPtr
 	var old [][][]byte
+	useDedup := !outsideRuleABypassFastPathForTest.Load() && len(tcsMocks) >= 8
+	var seenSim map[genericReqPayloadSig]struct{}
+	if useDedup {
+		seenSim = make(map[genericReqPayloadSig]struct{}, 16)
+	}
 	for idx, mock := range tcsMocks {
+		var sig genericReqPayloadSig
+		var hasSig bool
+		if useDedup {
+			sig, hasSig = genericSingleReqSig(mock)
+			if hasSig {
+				if _, seen := seenSim[sig]; seen {
+					// Since mxSim only increases monotonically, an identical
+					// non-noisy request payload already evaluated earlier can
+					// never strictly exceed mxSim.
+					continue
+				}
+			}
+		}
 		recorded := mock.Spec.GenericRequests
 		nc := util.NewNoiseChecker(mock.Noise)
 		sim, noisy := bytesSimilarityWithThreshold(recorded, nc, req, mxSim, scratch)
@@ -3265,6 +3293,9 @@ func findBinaryMatch(tcsMocks []*models.Mock, reqBuffs [][]byte, mxSim float64) 
 					sim = s
 				}
 			}
+		}
+		if hasSig {
+			seenSim[sig] = struct{}{}
 		}
 		if sim > mxSim {
 			mxSim = sim
