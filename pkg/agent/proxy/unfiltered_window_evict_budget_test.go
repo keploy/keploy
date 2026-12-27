@@ -395,3 +395,116 @@ func TestUnfilteredWindow_EvictOverBudget_PreservesInFlightRunningTestAndUsedSta
 	wg.Wait()
 	mm.ServeExactTest("t-race-done", nil)
 }
+
+// TestUnfilteredWindow_EvictOverBudget_ShrinkPending verifies that when
+// shrinkPending is armed with budget/2 < ResidentBytes <= budget and
+// non-protected cohorts exist in admitOrder:
+//   - without shrinkPending, ServeExactTest takes the under-budget fast exit,
+//   - with shrinkPending armed while an open call is in flight (BeginCall),
+//     eviction defers and shrinkPending stays armed (not prematurely cleared),
+//   - once inFlight == 0, the next exact view boundary shrinks admitted cohorts
+//     toward budget/2, increments BoundaryShrinks, and clears shrinkPending.
+func TestUnfilteredWindow_EvictOverBudget_ShrinkPending(t *testing.T) {
+	registerTestWindowExtractor(t)
+	base := time.Date(2026, 12, 27, 8, 0, 0, 0, time.UTC)
+
+	const (
+		windowBudget = 16 << 20 // 16 MiB (> 8 MiB so shrink halves to 8 MiB)
+		fillMocks    = 9000     // exceeds 16 MiB so bandHi < fillMocks
+		extraMocks   = 40       // small cohort outside band keeping ResidentBytes <= budget
+	)
+	var mocks []*models.Mock
+	for i := 0; i < fillMocks; i++ {
+		meta := map[string]string{
+			"wkey": fmt.Sprintf("fill-%02d", i/500),
+		}
+		m := makeTestWindowMock(fmt.Sprintf("uw-sh-%05d", i), testWindowKind, base.Add(time.Duration(i)*time.Millisecond), meta)
+		m.TestModeInfo.Lifetime = models.LifetimeSession
+		mocks = append(mocks, m)
+	}
+	for i := 0; i < extraMocks; i++ {
+		idx := fillMocks + i
+		meta := map[string]string{
+			"wkey": "shrink-extra",
+		}
+		m := makeTestWindowMock(fmt.Sprintf("uw-sh-%05d", idx), testWindowKind, base.Add(time.Duration(idx)*time.Millisecond), meta)
+		m.TestModeInfo.Lifetime = models.LifetimeSession
+		mocks = append(mocks, m)
+	}
+	d := newTestWindowDisk(t, mocks)
+	uw, err := NewUnfilteredWindow(d, windowBudget, nil, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewUnfilteredWindow: %v", err)
+	}
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SetUnfilteredWindow(uw)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
+	mm.ServeExactPool(models.PoolKeyNone, nil)
+	mm.prepareOutside()
+	mm.ServeExactTest("t-shrink-0", nil)
+
+	// Admit the small off-band cohort so len(admitOrder) == extraMocks while
+	// keeping ResidentBytes <= windowBudget (and > windowBudget/2).
+	uw.mu.Lock()
+	// Give headroom below windowBudget so admitting extraMocks stays <= windowBudget.
+	for g := uw.bandHi - 1; g >= 0 && uw.residentBytes > windowBudget-(512<<10); g-- {
+		ug := uint32(g)
+		if rec, ok := uw.resident[ug]; ok && !rec.isPinned {
+			delete(uw.resident, ug)
+			delete(uw.residentByName, rec.name)
+			uw.residentByKind[rec.kind]--
+			uw.residentBytes -= rec.estBytes
+			uw.bandHi = g
+		}
+	}
+	uw.residentBytesAtom.Store(uw.residentBytes)
+	uw.mu.Unlock()
+
+	if err := integrations.EnsureWindowCohort(mm, testWindowKind, "shrink-extra"); err != nil {
+		t.Fatalf("EnsureWindowCohort(shrink-extra): %v", err)
+	}
+	stBefore := uw.Stats()
+	if stBefore.ResidentBytes <= windowBudget/2 || stBefore.ResidentBytes > windowBudget {
+		t.Fatalf("setup ResidentBytes=%d not in (budget/2=%d, budget=%d]",
+			stBefore.ResidentBytes, windowBudget/2, windowBudget)
+	}
+
+	// 1. Without shrinkPending, under-budget view boundary does NOT evict.
+	mm.ServeExactTest("t-shrink-noop", nil)
+	if uw.Stats().EvictCount != stBefore.EvictCount || uw.Stats().BoundaryShrinks != 0 {
+		t.Fatalf("unexpected eviction when under budget without shrinkPending")
+	}
+
+	// 2. Arm shrinkPending and verify an open call defers shrink without losing the flag.
+	uw.shrinkPending.Store(true)
+	endOpen := uw.BeginCall()
+	mm.ServeExactTest("t-shrink-deferred", nil)
+	stDef := uw.Stats()
+	if stDef.EvictCount != stBefore.EvictCount || stDef.BoundaryShrinks != 0 {
+		t.Fatalf("shrink ran while open call was in flight: evicts=%d->%d shrinks=%d",
+			stBefore.EvictCount, stDef.EvictCount, stDef.BoundaryShrinks)
+	}
+	if stDef.EvictionDeferred == 0 {
+		t.Fatalf("expected EvictionDeferred > 0 when shrinkPending deferred by open call")
+	}
+	if !uw.shrinkPending.Load() {
+		t.Fatalf("shrinkPending was cleared while eviction was deferred by open call")
+	}
+	endOpen()
+
+	// 3. Now with inFlight == 0, the next view boundary must bypass the under-budget
+	//    fast exit, evict the admitted extraMocks cohort, and clear shrinkPending.
+	mm.ServeExactTest("t-shrink-apply", nil)
+	stAfter := uw.Stats()
+	if stAfter.BoundaryShrinks != 1 {
+		t.Fatalf("BoundaryShrinks = %d, want 1", stAfter.BoundaryShrinks)
+	}
+	if stAfter.EvictCount < stBefore.EvictCount+extraMocks {
+		t.Fatalf("expected all %d admitted mocks evicted during boundary shrink, got delta=%d",
+			extraMocks, stAfter.EvictCount-stBefore.EvictCount)
+	}
+	if uw.shrinkPending.Load() {
+		t.Fatalf("shrinkPending should be cleared after shrink applied")
+	}
+}

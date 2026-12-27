@@ -3,6 +3,9 @@ package replayer_test
 import (
 	"context"
 	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -208,5 +211,161 @@ func TestPass2Window_UnreadableSpillFailsClosed(t *testing.T) {
 	}
 	if bDE == nil || len(bD) != 0 {
 		t.Fatalf("DNS failed open on unreadable store: names=%v err=%v (want non-nil error and empty slice)", bD, bDE)
+	}
+}
+
+type coarseGuardSpyMockDb struct {
+	*proxyPkg.MockManager
+	win                *proxyPkg.UnfilteredWindow
+	coarseCalls        atomic.Int64
+	unguardedCoarse    atomic.Int64
+	evictedMidCoarse   atomic.Int64
+	evictTestCounter   atomic.Int64
+	triggerMidEviction bool
+}
+
+func (s *coarseGuardSpyMockDb) EnsureWindowCohort(kind models.Kind, keys ...string) error {
+	isCoarse := false
+	for _, k := range keys {
+		if strings.HasPrefix(k, "QC\x00") || strings.HasPrefix(k, "EC\x00") {
+			isCoarse = true
+			break
+		}
+	}
+	if isCoarse {
+		s.coarseCalls.Add(1)
+		if s.win.Stats().InFlightCalls <= 0 {
+			s.unguardedCoarse.Add(1)
+		}
+		if s.triggerMidEviction {
+			before := s.win.Stats().EvictCount
+			n := s.evictTestCounter.Add(1)
+			s.MockManager.ServeExactTest(fmt.Sprintf("mid-coarse-evict-%d", n), nil)
+			if s.win.Stats().EvictCount > before {
+				s.evictedMidCoarse.Add(1)
+			}
+		}
+	}
+	return s.MockManager.EnsureWindowCohort(kind, keys...)
+}
+
+// TestMySQLCoarseFallbackHoldsWindowGuardAndRaceSafe verifies that MySQL's
+// coarse fallback cohort load in matchCommandWith holds BeginWindowCall across
+// EnsureWindowCohort and retry so exact-view boundary eviction defers rather
+// than evicting mid-load, and passes cleanly under -race.
+func TestMySQLCoarseFallbackHoldsWindowGuardAndRaceSafe(t *testing.T) {
+	base := time.Date(2026, 12, 27, 9, 0, 0, 0, time.UTC)
+
+	var mocks []*models.Mock
+	// Populate enough session MySQL mocks across distinct tables so admitting
+	// several cohorts pushes ResidentBytes well above the 256 KiB budget.
+	for tbl := 0; tbl < 12; tbl++ {
+		for j := 0; j < 200; j++ {
+			sql := fmt.Sprintf("SELECT v FROM rvfill_%02d WHERE id = %d", tbl, j)
+			mk := makeScaleMySQLMock(fmt.Sprintf("fill-%02d-%04d", tbl, j), sql, base.Add(time.Duration(tbl*200+j)*time.Millisecond))
+			mk.TestModeInfo.Lifetime = models.LifetimeSession
+			mocks = append(mocks, mk)
+		}
+	}
+	// Coarse-only fallback target on table rvcoarse: recorded with two WHERE
+	// predicates; live query uses a different predicate shape on the same table
+	// so primary exact/masked keys miss and matchCommandWith triggers QC\x00.
+	coarseRec := makeScaleMySQLMock("coarse-target-0", "SELECT v FROM rvcoarse WHERE a = 1 AND b = 2", base.Add(time.Hour))
+	coarseRec.TestModeInfo.Lifetime = models.LifetimeSession
+	mocks = append(mocks, coarseRec)
+
+	disk, err := proxyPkg.NewDiskMocksWithBudget(zap.NewNop(), 256<<10)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetIndexBudget(8 << 20)
+	disk.SetSortByReqTime()
+	disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+	for _, mk := range mocks {
+		if err := disk.Add(mk); err != nil {
+			t.Fatalf("disk.Add: %v", err)
+		}
+	}
+	disk.Finalize()
+
+	win, err := proxyPkg.NewUnfilteredWindow(disk, 256<<10, nil, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewUnfilteredWindow: %v", err)
+	}
+	mm := proxyPkg.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SetUnfilteredWindow(win)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(2*time.Hour))
+	mm.ServeExactPool(models.PoolKeyNone, nil)
+	mm.ServeExactTest("t-init", nil)
+
+	// Push ResidentBytes > 256 KiB by querying several filler tables first.
+	ctx := context.WithValue(context.Background(), models.ClientConnectionIDKey, "c-coarse")
+	for tbl := 1; tbl <= 5; tbl++ {
+		sql := fmt.Sprintf("SELECT v FROM rvfill_%02d WHERE id = 0", tbl)
+		q := mysql.Request{PacketBundle: mysql.PacketBundle{
+			Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: uint32(len(sql) + 1)}, Type: "COM_QUERY"},
+			Message: &mysql.QueryPacket{Query: sql},
+		}}
+		_, _, _, _ = mysqlreplayer.MatchCommandForTest(ctx, zap.NewNop(), q, mm, &wire.DecodeContext{}, nil, false)
+	}
+	if win.Stats().ResidentBytes <= 256<<10 {
+		t.Fatalf("expected ResidentBytes > 256 KiB before coarse fallback, got %d", win.Stats().ResidentBytes)
+	}
+
+	spy := &coarseGuardSpyMockDb{
+		MockManager:        mm,
+		win:                win,
+		triggerMidEviction: true,
+	}
+	liveCoarseSQL := "SELECT v FROM rvcoarse WHERE c = 999"
+	qCoarse := mysql.Request{PacketBundle: mysql.PacketBundle{
+		Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: uint32(len(liveCoarseSQL) + 1)}, Type: "COM_QUERY"},
+		Message: &mysql.QueryPacket{Query: liveCoarseSQL},
+	}}
+	_, _, _, _ = mysqlreplayer.MatchCommandForTest(ctx, zap.NewNop(), qCoarse, spy, &wire.DecodeContext{}, nil, false)
+
+	if spy.coarseCalls.Load() == 0 {
+		t.Fatalf("expected coarse fallback EnsureWindowCohort (QC\\x00) to be invoked")
+	}
+	if spy.unguardedCoarse.Load() > 0 {
+		t.Fatalf("coarse fallback EnsureWindowCohort ran with InFlightCalls == 0 (%d times)", spy.unguardedCoarse.Load())
+	}
+	if spy.evictedMidCoarse.Load() > 0 {
+		t.Fatalf("EvictOverBudget evicted while MySQL coarse fallback load was in progress (%d times)", spy.evictedMidCoarse.Load())
+	}
+	if win.Stats().InFlightCalls != 0 {
+		t.Fatalf("InFlightCalls leaked after MatchCommandForTest: got %d, want 0", win.Stats().InFlightCalls)
+	}
+
+	// Concurrent -race stress: MySQL coarse fallback queries alongside ServeExactTest evictions.
+	spy.triggerMidEviction = false
+	var wg sync.WaitGroup
+	for g := 0; g < 3; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			cctx := context.WithValue(context.Background(), models.ClientConnectionIDKey, fmt.Sprintf("c-race-%d", id))
+			for i := 0; i < 8; i++ {
+				sql := fmt.Sprintf("SELECT v FROM rvcoarse WHERE c = %d", id*100+i)
+				q := mysql.Request{PacketBundle: mysql.PacketBundle{
+					Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: uint32(len(sql) + 1)}, Type: "COM_QUERY"},
+					Message: &mysql.QueryPacket{Query: sql},
+				}}
+				_, _, _, _ = mysqlreplayer.MatchCommandForTest(cctx, zap.NewNop(), q, spy, &wire.DecodeContext{}, nil, false)
+			}
+		}(g)
+	}
+	for i := 0; i < 12; i++ {
+		mm.ServeExactTest(fmt.Sprintf("t-race-coarse-%d", i), nil)
+	}
+	wg.Wait()
+	mm.ServeExactTest("t-race-coarse-done", nil)
+	if spy.unguardedCoarse.Load() > 0 {
+		t.Fatalf("concurrent coarse fallback observed InFlightCalls == 0 (%d times)", spy.unguardedCoarse.Load())
+	}
+	if win.Stats().InFlightCalls != 0 {
+		t.Fatalf("InFlightCalls leaked after concurrent stress: got %d, want 0", win.Stats().InFlightCalls)
 	}
 }
