@@ -1808,6 +1808,10 @@ func genericAllowChangedValue(
 	) {
 		return true
 	}
+	if db != nil && mk != nil && isWrite && (verdict == dynamicval.VerdictAppMinted || markedNoise) &&
+		genericIsNonExactWindowClosed(db) && isNonExactClosedWindowOwnCandidate(db, mk) {
+		return true
+	}
 	if db == nil || mk == nil || verdict != dynamicval.VerdictUnclear {
 		return false
 	}

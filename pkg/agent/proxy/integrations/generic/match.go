@@ -1811,7 +1811,34 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 								dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
 								dynBaseOptsReady = true
 							}
-							matched, exhausted, refusePause, _, outsideBindings, outsideScopeKey, outsideHasScope := matchOutsideChangedWrite(ctx, logger, mockDb, reqBuff, poolCands, refused, nil, dynBaseOpts)
+							var matched *models.Mock
+							var exhausted, refusePause bool
+							var outsideBindings []genericDynamicBinding
+							var outsideScopeKey genericDynamicScopeKey
+							var outsideHasScope bool
+							if genericIsNonExactWindowClosed(mockDb) {
+								var closedOwn []*models.Mock
+								for _, m := range poolCands {
+									if m == nil || isRefusedMock(refused, m) {
+										continue
+									}
+									if isNonExactClosedWindowOwnCandidate(mockDb, m) {
+										closedOwn = append(closedOwn, m)
+									}
+								}
+								if len(closedOwn) > 0 {
+									dynOut := findDynamicValMatchOutcomeWithOpts(ctx, closedOwn, reqBuff, mockDb, dynBaseOpts, logger)
+									if dynOut.index != -1 {
+										matched = closedOwn[dynOut.index]
+										outsideBindings = dynOut.bindings
+										outsideScopeKey = dynOut.scopeKey
+										outsideHasScope = dynOut.hasScope
+									}
+								}
+							}
+							if matched == nil {
+								matched, exhausted, refusePause, _, outsideBindings, outsideScopeKey, outsideHasScope = matchOutsideChangedWrite(ctx, logger, mockDb, reqBuff, poolCands, refused, nil, dynBaseOpts)
+							}
 							if refusePause {
 								return false, nil, nil
 							}
