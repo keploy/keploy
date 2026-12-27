@@ -1117,6 +1117,70 @@ func mergeHTTPGiantChunks(mockDb integrations.MockMemDb, perTest []*models.Mock,
 	}
 
 	ri := 0
+	if isSpent != nil && !httpCompareBypassFastPaths.Load() {
+		// Skip spent off-heap mock names by metadata BEFORE decoding (PG/MySQL
+		// partitioned streaming): Phase 1 decodes only unused off-heap mocks
+		// merged with unused resident mocks; if Phase 1 stops early on an exact
+		// unused match, Phase 2 never decodes any spent off-heap mock.
+		if err := integrations.StreamWindowOffHeapCohortPartitioned(
+			mockDb,
+			models.HTTP,
+			keys,
+			chunkSize,
+			isSpent,
+			func(offChunk []*models.Mock) bool {
+				for _, om := range offChunk {
+					for ri < len(resHTTP) && mockOrderLess(resHTTP[ri], om) {
+						if !push(resHTTP[ri]) {
+							return false
+						}
+						ri++
+					}
+					if !push(om) {
+						return false
+					}
+				}
+				return true
+			},
+			func() bool {
+				for !stopped && ri < len(resHTTP) {
+					if !push(resHTTP[ri]) {
+						return false
+					}
+					ri++
+				}
+				if !stopped {
+					flush()
+				}
+				if stopped {
+					return false
+				}
+				for _, sm := range deferredSpent {
+					if !push(sm) {
+						return false
+					}
+				}
+				if !stopped {
+					flush()
+				}
+				return !stopped
+			},
+			func(deferredChunk []*models.Mock) bool {
+				for _, om := range deferredChunk {
+					if !push(om) {
+						return false
+					}
+				}
+				return true
+			},
+		); err != nil {
+			return err
+		}
+		if !stopped {
+			flush()
+		}
+		return nil
+	}
 	if err := integrations.StreamWindowOffHeapCohort(mockDb, models.HTTP, keys, chunkSize, func(offChunk []*models.Mock) bool {
 		for _, om := range offChunk {
 			for ri < len(resHTTP) && mockOrderLess(resHTTP[ri], om) {

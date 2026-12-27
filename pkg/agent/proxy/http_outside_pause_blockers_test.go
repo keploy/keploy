@@ -886,4 +886,46 @@ func TestHTTPOutsidePause_ChangedCallsAndFits(t *testing.T) {
 			t.Fatalf("pause 2 batch must serve b2 (not hidden by used pause 1), got (%d, %q)", st, b)
 		}
 	})
+
+	t.Run("startup_extra_sync_never_steals_pause1", func(t *testing.T) {
+		now := time.Now().UTC().Truncate(time.Second)
+		base := now.Add(-24 * time.Hour)
+		windows := []models.TestWindow{
+			{TestCase: "test-1", Start: base.Add(1 * time.Minute), End: base.Add(90 * time.Second)},
+			{TestCase: "test-2", Start: base.Add(3 * time.Minute), End: base.Add(210 * time.Second)},
+		}
+		t1 := makeOutsidePauseTestMock("t1", "/t/1", `{"t":1}`, base.Add(65*time.Second))
+		t2 := makeOutsidePauseTestMock("t2", "/t/2", `{"t":2}`, base.Add(185*time.Second))
+		mP0 := makeOutsidePauseHTTPMock("sync-p0", "/sync",
+			fmt.Sprintf(`{"ts":%q,"worker":"w1"}`, base.Format(time.RFC3339)),
+			`{"pause":0,"tok":"p0-tok"}`, base)
+		mP1 := makeOutsidePauseHTTPMock("sync-p1", "/sync",
+			fmt.Sprintf(`{"ts":%q,"worker":"w1"}`, base.Add(2*time.Minute).Format(time.RFC3339)),
+			`{"pause":1,"tok":"p1-tok"}`, base.Add(2*time.Minute))
+
+		mm, poolNames := setupOutsidePauseStore(t, windows, []*models.Mock{t1, t2}, []*models.Mock{mP0, mP1})
+		parser := httpint.New(zap.NewNop())
+
+		// Pause 0 (startup): Call 1 gets p0-tok; extra Call 2 must NEVER steal p1-tok.
+		mm.ServeExactPool(models.PoolKeyNone, poolNames)
+		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/sync",
+			map[string]string{"Content-Type": "application/json"},
+			fmt.Sprintf(`{"ts":%q,"worker":"w1"}`, now.Format(time.RFC3339))); st != http.StatusOK || b != `{"pause":0,"tok":"p0-tok"}` {
+			t.Fatalf("pause 0 sync call 1 got (%d, %q), want p0-tok", st, b)
+		}
+		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/sync",
+			map[string]string{"Content-Type": "application/json"},
+			fmt.Sprintf(`{"ts":%q,"worker":"w1"}`, now.Add(time.Second).Format(time.RFC3339))); strings.Contains(b, "p1-tok") {
+			t.Fatalf("pause 0 extra sync call 2 stole pause 1's recording: (%d, %q)", st, b)
+		}
+
+		// Pause 1 (between test-1 and test-2): Pause 1's recording must still be intact.
+		mm.ServeExactTest("test-1", []*models.Mock{t1})
+		mm.ServeExactPoolWithTrailing("p1", poolNames, nil, nil)
+		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/sync",
+			map[string]string{"Content-Type": "application/json"},
+			fmt.Sprintf(`{"ts":%q,"worker":"w1"}`, now.Add(2*time.Minute).Format(time.RFC3339))); st != http.StatusOK || b != `{"pause":1,"tok":"p1-tok"}` {
+			t.Fatalf("pause 1 sync call got (%d, %q), want p1-tok", st, b)
+		}
+	})
 }

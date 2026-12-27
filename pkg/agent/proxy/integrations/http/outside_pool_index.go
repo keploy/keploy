@@ -30,27 +30,30 @@ func OutsidePoolIndexBuildCount() int64 { return outsidePoolIndexBuilds.Load() }
 // lifetime (ConsumeCursorSaturate, ConsumeReuse/config, DisableStatefulMocks,
 // and non-exact-body heartbeats).
 type outsidePoolEntry struct {
-	rev           uint64
-	ok            bool
-	allRaw        []*models.Mock
-	ahead         []*models.Mock
-	byPathOne     map[string]map[string]*models.Mock
-	byPathMulti   map[string]map[string][]*models.Mock
-	byRedacted    map[string][]*models.Mock
-	piiMasked     []*models.Mock
-	unparsed      []*models.Mock
-	hasOpenAtStop bool
-	indexed       bool
+	rev               uint64
+	ok                bool
+	allRaw            []*models.Mock
+	ahead             []*models.Mock
+	byPathOne         map[string]map[string]*models.Mock
+	byPathMulti       map[string]map[string][]*models.Mock
+	byRedacted        map[string][]*models.Mock
+	piiMasked         []*models.Mock
+	unparsed          []*models.Mock
+	hasOpenAtStop     bool
+	hasMultiBootEpoch bool
+	indexed           bool
 
 	// keptUsed tracks keeping-door serves (and gapOrder descending suffixes)
 	// so multi-recording buckets serve un-used recordings in recordedBefore
 	// order first, then keeping-door-used recordings newest-served-first
 	// (1, 2, 3, 3... at app start and 3, 3, 3, 3 in gaps). Single-recording
 	// buckets never lock keptMu (zero overhead on 100k distinct start-up paths).
-	keptUsed  atomic.Bool
-	keptMu    sync.RWMutex
-	keptSeq   uint64
-	keptOrder map[string]uint64
+	keptUsed      atomic.Bool
+	keptMu        sync.RWMutex
+	keptSeq       uint64
+	keptOrder     map[string]uint64
+	exactCursors  map[string]map[string]*integrations.ExactKeyCursor
+	lastKeptByKey map[string]map[string]*models.Mock
 
 	idOnce sync.Once
 	byID   map[string][]*models.Mock
@@ -77,8 +80,65 @@ func (e *outsidePoolEntry) noteKeepingServe(db integrations.MockMemDb, m *models
 	}
 	e.keptSeq++
 	e.keptOrder[m.Name] = e.keptSeq
+	if method, path, ok := fastIndexedRequest(m); ok {
+		if e.lastKeptByKey == nil {
+			e.lastKeptByKey = make(map[string]map[string]*models.Mock, 4)
+		}
+		byP := e.lastKeptByKey[method]
+		if byP == nil {
+			byP = make(map[string]*models.Mock, 4)
+			e.lastKeptByKey[method] = byP
+		}
+		byP[path] = m
+	}
 	e.keptMu.Unlock()
 	e.keptUsed.Store(true)
+}
+
+// exactCursorForBucket returns the per-revision ExactKeyCursor bound to the
+// immutable (method, path) slice in e.byPathMulti.
+func (e *outsidePoolEntry) exactCursorForBucket(method, path string) *integrations.ExactKeyCursor {
+	if e == nil {
+		return nil
+	}
+	e.keptMu.RLock()
+	if m := e.exactCursors[method]; m != nil {
+		if cur := m[path]; cur != nil {
+			e.keptMu.RUnlock()
+			return cur
+		}
+	}
+	e.keptMu.RUnlock()
+
+	e.keptMu.Lock()
+	defer e.keptMu.Unlock()
+	if e.exactCursors == nil {
+		e.exactCursors = make(map[string]map[string]*integrations.ExactKeyCursor, 4)
+	}
+	byP := e.exactCursors[method]
+	if byP == nil {
+		byP = make(map[string]*integrations.ExactKeyCursor, 4)
+		e.exactCursors[method] = byP
+	}
+	cur := byP[path]
+	if cur == nil {
+		cur = &integrations.ExactKeyCursor{}
+		byP[path] = cur
+	}
+	return cur
+}
+
+func (e *outsidePoolEntry) lastKeptForBucket(method, path string) *models.Mock {
+	if e == nil || !e.keptUsed.Load() {
+		return nil
+	}
+	e.keptMu.RLock()
+	var m *models.Mock
+	if byP := e.lastKeptByKey[method]; byP != nil {
+		m = byP[path]
+	}
+	e.keptMu.RUnlock()
+	return m
 }
 
 func (e *outsidePoolEntry) wasKeptServed(name string) bool {
@@ -271,6 +331,9 @@ func buildOutsidePoolEntry(db, base integrations.MockMemDb, rev uint64, pool, ah
 	for _, m := range pool {
 		if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil {
 			continue
+		}
+		if ep := m.Spec.Metadata[models.BootEpochMetadataKey]; ep != "" && ep != "0" {
+			e.hasMultiBootEpoch = true
 		}
 		if isOpenAtStop(m) {
 			e.hasOpenAtStop = true

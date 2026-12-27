@@ -1111,6 +1111,18 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 			if len(fittingOrdered) > 0 {
 				fallbackCands = fittingOrdered
 			}
+			if curP, sch, hasS := integrations.CurrentPauseIndex(mockDb); hasS {
+				var eligible []*models.Mock
+				for _, m := range fallbackCands {
+					if recP, placed := integrations.RecordingPauseIndex(sch, m); !placed || recP <= curP {
+						eligible = append(eligible, m)
+					}
+				}
+				if len(eligible) == 0 {
+					return nil, true, true
+				}
+				fallbackCands = eligible
+			}
 			if u := pickHTTPEarliestUnusedInPresentPause(mockDb, servedTracker, oneLoginTr, claims, fallbackCands); u != nil {
 				return u, false, true
 			}
@@ -1512,7 +1524,20 @@ func (h *HTTP) filterOutsideChangedWriteCandidatesWithPause(
 					}
 				}
 			}
-			return h.filterOutsideChangedWriteCandidates(ctx, input, live, mockDb, n, fittingOrdered), false
+			releasedCands := fittingOrdered
+			if curP, sch, hasS := integrations.CurrentPauseIndex(mockDb); hasS {
+				var eligible []*models.Mock
+				for _, m := range releasedCands {
+					if recP, placed := integrations.RecordingPauseIndex(sch, m); !placed || recP <= curP {
+						eligible = append(eligible, m)
+					}
+				}
+				if len(eligible) == 0 {
+					return nil, true
+				}
+				releasedCands = eligible
+			}
+			return h.filterOutsideChangedWriteCandidates(ctx, input, live, mockDb, n, releasedCands), false
 
 		default: // OutsidePauseAsToday (data-free heartbeat / plain ack)
 			if u := pickHTTPEarliestUnusedInPresentPause(mockDb, servedTracker, oneLoginTr, claims, fittingOrdered); u != nil {
