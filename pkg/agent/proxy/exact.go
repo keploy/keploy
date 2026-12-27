@@ -9677,7 +9677,7 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 				// startKeepSeq (never regresses) and strict happens-before of
 				// bumpGapOrder before any caller can repeat mk.
 				m.bumpGapOrder(mk.Kind)
-				m.bumpOutsidePoolRevisionKind(mk.Kind)
+				m.bumpOutsidePoolAdmitKind(mk.Kind)
 				keptSt.spendMu.Lock()
 				pubSeq := m.exact.startKeepSeq.Add(1)
 				if cur, ok := keptSt.keptAtSeq[mk.Name]; ok && cur == 0 {

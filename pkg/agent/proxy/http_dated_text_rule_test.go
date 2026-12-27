@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"fmt"
+	"math/rand"
 	"net/http"
 	"net/url"
 	"strings"
@@ -214,7 +215,7 @@ func TestHTTP_DatedText_OnlyDateCutNonDateDigitsPreserved(t *testing.T) {
 						}
 					})
 
-					// 2. URL path writes & reads: second job FIRST, unknown 3rd refused on read.
+					// 2. URL path writes: second job FIRST, then repeat A, then B (A, A, B).
 					t.Run("path_second_job_first", func(t *testing.T) {
 						for _, tc := range namedCases {
 							t.Run(tc.name, func(t *testing.T) {
@@ -226,6 +227,11 @@ func TestHTTP_DatedText_OnlyDateCutNonDateDigitsPreserved(t *testing.T) {
 								if err != nil || st != http.StatusOK || body != `{"served":"job-2"}` {
 									t.Fatalf("path write second job first: got st=%d body=%q err=%v, want 200 job-2", st, body, err)
 								}
+								// Repeat A (live2 again) MUST NOT steal job-1.
+								st2, body2, err2 := sendDynamicRawHTTPWithDeadline(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/jobs/"+tc.live2, "", "", nil), 5*time.Second)
+								if err2 == nil && st2 == http.StatusOK && body2 == `{"served":"job-1"}` {
+									t.Fatalf("path write repeat of job-2 stole job-1: st=%d body=%q", st2, body2)
+								}
 								st3, body3, err3 := sendDynamicRawHTTPWithDeadline(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/jobs/"+tc.live1, "", "", nil), 5*time.Second)
 								if err3 != nil || st3 != http.StatusOK || body3 != `{"served":"job-1"}` {
 									t.Fatalf("path write first job after second: got st=%d body=%q err=%v, want 200 job-1", st3, body3, err3)
@@ -234,7 +240,7 @@ func TestHTTP_DatedText_OnlyDateCutNonDateDigitsPreserved(t *testing.T) {
 						}
 					})
 
-					// 3. Query param reads: second job FIRST, unknown 3rd job MUST be refused (502).
+					// 3. Query param reads: second job FIRST, repeat A, then B (A, A, B), unknown 3rd refused (502).
 					t.Run("query_read_second_job_first_and_unknown_refused", func(t *testing.T) {
 						for _, tc := range namedCases {
 							t.Run(tc.name, func(t *testing.T) {
@@ -246,11 +252,34 @@ func TestHTTP_DatedText_OnlyDateCutNonDateDigitsPreserved(t *testing.T) {
 								if err != nil || st != http.StatusOK || body != `{"served":"job-2"}` {
 									t.Fatalf("query read second job first: got st=%d body=%q err=%v, want 200 job-2", st, body, err)
 								}
+								// Repeat A (live2 again) MUST NOT steal job-1.
+								st2, body2, err2 := sendDynamicRawHTTPWithDeadline(t, h, mm, makeRawReq(http.MethodGet, "api.local", "/v1/jobs?name="+tc.live2, "", "", nil), 5*time.Second)
+								if err2 == nil && st2 == http.StatusOK && body2 == `{"served":"job-1"}` {
+									t.Fatalf("query read repeat of job-2 stole job-1: st=%d body=%q", st2, body2)
+								}
+								st3, body3, err3 := sendDynamicRawHTTPWithDeadline(t, h, mm, makeRawReq(http.MethodGet, "api.local", "/v1/jobs?name="+tc.live1, "", "", nil), 5*time.Second)
+								if err3 != nil || st3 != http.StatusOK || body3 != `{"served":"job-1"}` {
+									t.Fatalf("query read first job after second: got st=%d body=%q err=%v, want 200 job-1", st3, body3, err3)
+								}
 								stU, bodyU, errU := sendDynamicRawHTTPWithDeadline(t, h, mm, makeRawReq(http.MethodGet, "api.local", "/v1/jobs?name="+tc.live3, "", "", nil), 5*time.Second)
 								if errU != nil || stU != http.StatusBadGateway {
 									t.Fatalf("query read unknown 3rd job %q: got st=%d body=%q err=%v, want 502", tc.live3, stU, bodyU, errU)
 								}
 							})
+						}
+					})
+
+					// 3b. Fractional Unix epoch query (?time=1798394564.123) is a pure
+					// timestamp (skeleton "\x00123"), never a non-date text mismatch.
+					t.Run("fractional_epoch_query_accepted", func(t *testing.T) {
+						recPath := fmt.Sprintf("/v1/ping?time=%d.123", tRec.Unix())
+						livePath := fmt.Sprintf("/v1/ping?time=%d.456", tLive.Unix())
+						m1 := makeOutsideMock("m-frac", http.MethodGet, recPath, "", `{"ok":true}`, baseTS.Add(1*time.Second))
+						mm, h := stageOutside(t, ph.inGap, tLive, []*models.Mock{m1})
+
+						st, body, err := sendDynamicRawHTTPWithDeadline(t, h, mm, makeRawReq(http.MethodGet, "api.local", livePath, "", "", nil), 5*time.Second)
+						if err != nil || st != http.StatusOK || body != `{"ok":true}` {
+							t.Fatalf("fractional epoch query %q -> %q: got st=%d body=%q err=%v, want 200", recPath, livePath, st, body, err)
 						}
 					})
 
@@ -283,6 +312,227 @@ func TestHTTP_DatedText_OnlyDateCutNonDateDigitsPreserved(t *testing.T) {
 					})
 				})
 			}
+		})
+	}
+}
+
+// TestHTTP_DatedText_EpochRandomSuffixes_ZeroRefusals proves 0/1,000 refusals
+// across all five <epoch>-<random> name forms (toString(36).slice(2,8),
+// toString(36).substr(2,9), randomBytes(4) hex, ORD-<ms>-<rand3>, and
+// <ms>-<nanoid>.png) on PUT path and GET query outside a test (app start and
+// between-test gap, both M0 and M1), beside v3.13.23's token-class parity,
+// while dated names with differing fixed words or short numbers stay refused.
+func TestHTTP_DatedText_EpochRandomSuffixes_ZeroRefusals(t *testing.T) {
+	tRec := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	tLive := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+
+	const (
+		b36Alphabet    = "0123456789abcdefghijklmnopqrstuvwxyz"
+		hexAlphabet    = "0123456789abcdef"
+		nanoidAlphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-"
+	)
+	randFrom := func(rng *rand.Rand, alpha string, n int) string {
+		buf := make([]byte, n)
+		for i := range buf {
+			buf[i] = alpha[rng.Intn(len(alpha))]
+		}
+		return string(buf)
+	}
+	v313Token := func(s string) bool {
+		if len(s) < 16 {
+			return false
+		}
+		hasA, hasD := false, false
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if c >= '0' && c <= '9' {
+				hasD = true
+			} else if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+				hasA = true
+			}
+		}
+		return hasA && hasD
+	}
+
+	type suffixForm struct {
+		name string
+		gen  func(rng *rand.Rand, ms int64) string
+	}
+	forms := []suffixForm{
+		{
+			name: "base36_slice6_jpg",
+			gen: func(rng *rand.Rand, ms int64) string {
+				return fmt.Sprintf("%d-%s.jpg", ms, randFrom(rng, b36Alphabet, 6))
+			},
+		},
+		{
+			name: "base36_substr9_jpg",
+			gen: func(rng *rand.Rand, ms int64) string {
+				return fmt.Sprintf("%d-%s.jpg", ms, randFrom(rng, b36Alphabet, 9))
+			},
+		},
+		{
+			name: "random_bytes4_hex",
+			gen:  func(rng *rand.Rand, ms int64) string { return fmt.Sprintf("%d-%s", ms, randFrom(rng, hexAlphabet, 8)) },
+		},
+		{
+			name: "ord_ms_rand3",
+			gen:  func(rng *rand.Rand, ms int64) string { return fmt.Sprintf("ORD-%d-%d", ms, rng.Intn(1000)) },
+		},
+		{
+			name: "ms_nanoid_png",
+			gen: func(rng *rand.Rand, ms int64) string {
+				return fmt.Sprintf("%d-%s.png", ms, randFrom(rng, nanoidAlphabet, 10+rng.Intn(12)))
+			},
+		},
+	}
+
+	makeOutsideMock := func(name, method, path string, ts time.Time) *models.Mock {
+		m := makeDynHTTPMock(name, method, "api.local", path, "", "", `{"ok":true}`, ts)
+		if u, err := url.Parse("http://api.local" + path); err == nil && u.RawQuery != "" {
+			params := make(map[string]string, len(u.Query()))
+			for k, vs := range u.Query() {
+				params[k] = strings.Join(vs, ", ")
+			}
+			m.Spec.HTTPReq.URLParams = params
+		}
+		m.TestModeInfo.IsFiltered = false
+		m.TestModeInfo.Lifetime = models.LifetimeSession
+		m.TestModeInfo.LifetimeDerived = true
+		m.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+		return m
+	}
+
+	// Pre-generate 1,000 deterministic random pairs per form (5,000 total).
+	const pairsPerForm = 1000
+	type pair struct{ rec, live string }
+	allPairs := make([][]pair, len(forms))
+	rng := rand.New(rand.NewSource(2026122801))
+	for fi, form := range forms {
+		ps := make([]pair, pairsPerForm)
+		for i := 0; i < pairsPerForm; i++ {
+			rMs := tRec.UnixMilli() + int64(i*17)
+			lMs := tLive.UnixMilli() + int64(i*17)
+			ps[i] = pair{rec: form.gen(rng, rMs), live: form.gen(rng, lMs)}
+		}
+		allPairs[fi] = ps
+	}
+
+	t1Mock := makeDynHTTPMock("tc1-own", http.MethodGet, "api.local", "/tc1-sentinel", "", "", `{"tc":1}`, tRec.Add(30*time.Second))
+	t1Mock.TestModeInfo.IsFiltered = true
+	t1Mock.TestModeInfo.Lifetime = models.LifetimePerTest
+	t1Mock.TestModeInfo.LifetimeDerived = true
+	t1Mock.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+
+	for _, mode := range []struct {
+		name   string
+		proven bool
+	}{
+		{name: "default_proven0", proven: false},
+		{name: "proven1", proven: true},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			provenswitch.Pin(mode.proven)
+			t.Cleanup(provenswitch.Unpin)
+
+			for fi, form := range forms {
+				t.Run(form.name, func(t *testing.T) {
+					ps := allPairs[fi]
+					mmStart := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+					t.Cleanup(mmStart.Close)
+					mmStart.SetExactMatching(true)
+					mmStart.SetAppClock(func(time.Time) (time.Time, bool) { return tLive, true })
+					mmStart.ResetForReplaySession()
+					mmStart.SeedRecordedWindows([]models.TestWindow{
+						{TestCase: "tc-1", Start: tRec.Add(60 * time.Second), End: tRec.Add(80 * time.Second)},
+					})
+
+					mmGap := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+					t.Cleanup(mmGap.Close)
+					mmGap.SetExactMatching(true)
+					mmGap.SetAppClock(func(time.Time) (time.Time, bool) { return tLive, true })
+					mmGap.ResetForReplaySession()
+					mmGap.SeedRecordedWindows([]models.TestWindow{
+						{TestCase: "tc-1", Start: tRec.Add(20 * time.Second), End: tRec.Add(40 * time.Second)},
+						{TestCase: "tc-2", Start: tRec.Add(120 * time.Second), End: tRec.Add(140 * time.Second)},
+					})
+					h := httpint.New(zap.NewNop())
+
+					refused := 0
+					v313Answered := 0
+					for i, p := range ps {
+						if v313Token(p.rec) && v313Token(p.live) {
+							v313Answered++
+						}
+						inGap := (i/250)%2 == 1
+						isQuery := i >= 500
+						mm := mmStart
+						ts := tRec.Add(1 * time.Second)
+						if inGap {
+							mm = mmGap
+							ts = tRec.Add(60 * time.Second)
+						}
+						method := http.MethodPut
+						recPath := "/bucket/" + p.rec
+						livePath := "/bucket/" + p.live
+						if isQuery {
+							method = http.MethodGet
+							recPath = "/status?rid=" + p.rec
+							livePath = "/status?rid=" + p.live
+						}
+						mName := fmt.Sprintf("m-%d", i)
+						mk := makeOutsideMock(mName, method, recPath, ts)
+						mm.SetMocksWithWindow([]*models.Mock{t1Mock}, []*models.Mock{mk}, models.BaseTime, tRec.Add(200*time.Second))
+						if inGap {
+							mm.ServeExactTest("tc-1", []*models.Mock{t1Mock})
+							mm.CloseActiveTestWindow()
+						}
+						mm.ServeExactPool(models.PoolKeyNone, []string{mName})
+
+						st, _, err := sendDynamicRawHTTPWithDeadline(t, h, mm, makeRawReq(method, "api.local", livePath, "", "", nil), 5*time.Second)
+						if err != nil || st != http.StatusOK {
+							if refused < 5 {
+								t.Errorf("pair %d (%s inGap=%v query=%v): %q -> %q refused: st=%d err=%v",
+									i, form.name, inGap, isQuery, p.rec, p.live, st, err)
+							}
+							refused++
+						}
+					}
+					if refused != 0 {
+						t.Fatalf("%s (%s): %d / %d refusals (v3.13.23 token-class=%d/%d), want 0",
+							form.name, mode.name, refused, len(ps), v313Answered, len(ps))
+					}
+				})
+			}
+
+			// Differing fixed words or short numbers around a calendar date still
+			// refuse through the shared judge (both before and after the date).
+			t.Run("dated_fixed_word_and_short_number_refused", func(t *testing.T) {
+				badPairs := [][2]string{
+					{"backup-us-east-1-2026-12-20", "backup-us-east-2-2026-12-27"},
+					{"orders-2026-12-20", "users-2026-12-27"},
+					{"2026-12-20-orders", "2026-12-27-users"},
+					{"backup-2026-12-20-v1", "backup-2026-12-27-v2"},
+				}
+				for _, bp := range badPairs {
+					mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+					t.Cleanup(mm.Close)
+					mm.SetExactMatching(true)
+					mm.SetAppClock(func(time.Time) (time.Time, bool) { return tLive, true })
+					mm.ResetForReplaySession()
+					mm.SeedRecordedWindows([]models.TestWindow{
+						{TestCase: "tc-1", Start: tRec.Add(60 * time.Second), End: tRec.Add(80 * time.Second)},
+					})
+					mk := makeOutsideMock("m-bad", http.MethodGet, "/status?name="+bp[0], tRec.Add(1*time.Second))
+					mm.SetMocksWithWindow([]*models.Mock{t1Mock}, []*models.Mock{mk}, models.BaseTime, tRec.Add(200*time.Second))
+					mm.ServeExactPool(models.PoolKeyNone, []string{"m-bad"})
+					h := httpint.New(zap.NewNop())
+					st, body, err := sendDynamicRawHTTPWithDeadline(t, h, mm, makeRawReq(http.MethodGet, "api.local", "/status?name="+bp[1], "", "", nil), 5*time.Second)
+					if err != nil || st != http.StatusBadGateway {
+						t.Fatalf("dated mismatch %q -> %q was answered: st=%d body=%q err=%v, want 502", bp[0], bp[1], st, body, err)
+					}
+				}
+			})
 		})
 	}
 }

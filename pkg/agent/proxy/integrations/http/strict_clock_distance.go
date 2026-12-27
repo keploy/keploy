@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -364,31 +365,157 @@ func isClockDateOrTimePair(recVal string, recAt time.Time, liveVal string, liveN
 	sa, hasA := dynamicval.DatedTextStaticSkeleton(recVal, recAt)
 	sb, hasB := dynamicval.DatedTextStaticSkeleton(liveVal, liveNow)
 	if hasA || hasB {
-		return hasA && hasB && sa == sb
+		if hasA && hasB && sa == sb {
+			return true
+		}
+		if hasA && hasB && isPureFractionalEpochValue(recVal, sa) && isPureFractionalEpochValue(liveVal, sb) {
+			return true
+		}
+		return false
 	}
 	return isPureWholeClockDateOrTimeToken(recVal) && isPureWholeClockDateOrTimeToken(liveVal)
 }
 
-// isPureFractionalEpochSkeleton reports whether skel is solely a parsed date/epoch
-// placeholder followed by fractional digits (e.g. "\x00.000100" from
-// "1798394564.000100"), which is a pure timestamp rather than dated text with a
-// differing non-date label.
+// isPureFractionalEpochSkeleton reports whether skel is solely a parsed epoch
+// placeholder followed by fractional digits (e.g. "\x00123" or "\x00.123" from
+// "1798394564.123", since DatedTextStaticSkeleton strips the adjacent dot).
 func isPureFractionalEpochSkeleton(skel string) bool {
-	if len(skel) < 3 || skel[0] != 0 || skel[1] != '.' {
+	if len(skel) < 2 || skel[0] != 0 {
 		return false
 	}
-	return isAllASCIIDigits(skel[2:])
+	rest := skel[1:]
+	if len(rest) > 0 && rest[0] == '.' {
+		rest = rest[1:]
+	}
+	return len(rest) > 0 && isAllASCIIDigits(rest)
 }
 
-// hasDatedTextNonDateMismatch reports whether BOTH recVal (at recAt) and
-// liveVal (at liveNow) contain a parsed date/time token with surrounding
-// non-date text whose remaining non-date text or non-date digits differ (for
-// example "backup-us-east-1-2026-12-20" vs "backup-us-east-2-2026-12-27").
-// Pure standalone dates/timestamps (skeleton "\x00") and fractional epochs
-// ("\x00.<digits>") return false so existing clock-distance and epoch matching
-// rules apply unchanged.
-func hasDatedTextNonDateMismatch(recVal string, recAt time.Time, liveVal string, liveNow time.Time) bool {
-	if recVal == liveVal || (len(recVal) < 7 && len(liveVal) < 7) {
+// isPureFractionalEpochValue reports whether val is a bare 10-digit Unix epoch
+// with a dot-separated fractional part (e.g. "1798394564.123") whose skeleton
+// is a pure fractional epoch placeholder.
+func isPureFractionalEpochValue(val, skel string) bool {
+	if !isPureFractionalEpochSkeleton(skel) {
+		return false
+	}
+	s := strings.TrimSpace(val)
+	dot := strings.IndexByte(s, '.')
+	return dot == 10 && dot+1 < len(s) && isAllASCIIDigits(s[:dot]) && isAllASCIIDigits(s[dot+1:])
+}
+
+// isMovedFractionalEpochPair reports whether recVal (at recAt) and liveVal (at
+// liveNow) are bare 10-digit fractional Unix seconds (e.g. "1798394564.123")
+// standing at the same clock distance (within 5 minutes) from their respective
+// clocks.
+func isMovedFractionalEpochPair(recVal string, recAt time.Time, liveVal string, liveNow time.Time) bool {
+	if recAt.IsZero() || liveNow.IsZero() {
+		return false
+	}
+	sa, okA := dynamicval.DatedTextStaticSkeleton(recVal, recAt)
+	if !okA || !isPureFractionalEpochValue(recVal, sa) {
+		return false
+	}
+	sb, okB := dynamicval.DatedTextStaticSkeleton(liveVal, liveNow)
+	if !okB || !isPureFractionalEpochValue(liveVal, sb) {
+		return false
+	}
+	rSec, errR := strconv.ParseInt(strings.TrimSpace(recVal)[:10], 10, 64)
+	lSec, errL := strconv.ParseInt(strings.TrimSpace(liveVal)[:10], 10, 64)
+	if errR != nil || errL != nil {
+		return false
+	}
+	recDelta := time.Unix(rSec, 0).UTC().Sub(recAt)
+	liveDelta := time.Unix(lSec, 0).UTC().Sub(liveNow)
+	diff := recDelta - liveDelta
+	if diff < 0 {
+		diff = -diff
+	}
+	return diff <= 5*time.Minute
+}
+
+// datedSkeletonRest reconstructs the non-date text remaining after cutting out
+// parsed date/time placeholders ('\x00') from a DatedTextStaticSkeleton.
+func datedSkeletonRest(skel string) string {
+	trimmed := strings.Trim(skel, "\x00")
+	if trimmed == "" {
+		return ""
+	}
+	if !strings.ContainsRune(trimmed, 0) {
+		return trimmed
+	}
+	return strings.ReplaceAll(trimmed, "\x00", "-")
+}
+
+// hasEmbeddedEpochToken reports whether s contains a bare 10-digit Unix
+// seconds or 13-digit Unix milliseconds token within 48h of ref.
+func hasEmbeddedEpochToken(s string, ref time.Time) bool {
+	if ref.IsZero() || len(s) < 10 {
+		return false
+	}
+	lo := ref.Add(-48 * time.Hour)
+	hi := ref.Add(48 * time.Hour)
+	for i := 0; i < len(s); {
+		if s[i] < '0' || s[i] > '9' {
+			i++
+			continue
+		}
+		j := i
+		for j < len(s) && s[j] >= '0' && s[j] <= '9' {
+			j++
+		}
+		switch j - i {
+		case 10:
+			if sec, err := strconv.ParseInt(s[i:j], 10, 64); err == nil {
+				t := time.Unix(sec, 0).UTC()
+				if !t.Before(lo) && !t.After(hi) {
+					return true
+				}
+			}
+		case 13:
+			if ms, err := strconv.ParseInt(s[i:j], 10, 64); err == nil {
+				t := time.UnixMilli(ms).UTC()
+				if !t.Before(lo) && !t.After(hi) {
+					return true
+				}
+			}
+		}
+		i = j
+	}
+	return false
+}
+
+// hasMixedAlphaDigitToken reports whether tok (ignoring an optional file
+// extension like ".jpg") contains at least 6 ASCII alnum characters with both
+// a letter and a digit.
+func hasMixedAlphaDigitToken(tok string) bool {
+	if dot := strings.LastIndexByte(tok, '.'); dot > 0 && len(tok)-dot <= 6 {
+		tok = tok[:dot]
+	}
+	alnum := 0
+	hasAlpha, hasDigit := false, false
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		switch {
+		case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'):
+			alnum++
+			hasAlpha = true
+		case c >= '0' && c <= '9':
+			alnum++
+			hasDigit = true
+		}
+	}
+	return alnum >= 6 && hasAlpha && hasDigit
+}
+
+// isEpochRandomSuffixPair reports whether recVal (at recAt) and liveVal (at
+// liveNow) are >=16-byte identifiers carrying the same prefix before an
+// embedded Unix epoch (10-digit sec or 13-digit ms within 48h of each side's
+// own clock) followed by a non-empty suffix (such as "<ms>-<base36>.jpg",
+// "<ms>-<hex8>", "ORD-<ms>-<rand3>", or "<ms>-<nanoid>.png").
+func isEpochRandomSuffixPair(recVal string, recAt time.Time, liveVal string, liveNow time.Time) bool {
+	if recVal == liveVal || len(recVal) < 16 || len(liveVal) < 16 {
+		return false
+	}
+	if !hasEmbeddedEpochToken(recVal, recAt) || !hasEmbeddedEpochToken(liveVal, liveNow) {
 		return false
 	}
 	sa, okA := dynamicval.DatedTextStaticSkeleton(recVal, recAt)
@@ -396,157 +523,54 @@ func hasDatedTextNonDateMismatch(recVal string, recAt time.Time, liveVal string,
 	if !okA || !okB {
 		return false
 	}
-	if sa == sb {
+	preA, sufA, hasA := strings.Cut(sa, "\x00")
+	preB, sufB, hasB := strings.Cut(sb, "\x00")
+	return hasA && hasB && preA == preB && sufA != "" && sufB != ""
+}
+
+// hasDatedTextNonDateMismatch cuts parsed date/time tokens from recVal (at
+// recAt) and liveVal (at liveNow) and delegates the remaining non-date text to
+// the shared dynamicval judge. Only VerdictDifferent refuses; VerdictAppMinted,
+// VerdictUnclear, pure timestamps/fractional epochs, and "<epoch>-<random>"
+// suffixes return false so the date helper's false is never a refusal on its
+// own.
+func hasDatedTextNonDateMismatch(recVal string, recAt time.Time, liveVal string, liveNow time.Time) bool {
+	if recVal == liveVal || (len(recVal) < 7 && len(liveVal) < 7) {
+		return false
+	}
+	sa, okA := dynamicval.DatedTextStaticSkeleton(recVal, recAt)
+	sb, okB := dynamicval.DatedTextStaticSkeleton(liveVal, liveNow)
+	if !okA || !okB || sa == sb {
 		return false
 	}
 	if (sa == "\x00" || isPureFractionalEpochSkeleton(sa)) &&
 		(sb == "\x00" || isPureFractionalEpochSkeleton(sb)) {
 		return false
 	}
-	if datedSkeletonsDifferOnlyInOpaqueRandom(sa, sb) {
+	restA := datedSkeletonRest(sa)
+	restB := datedSkeletonRest(sb)
+	opts := dynamicval.Options{RecordedAt: recAt, Now: liveNow}
+	if restA != "" && restB != "" {
+		if v, _ := dynamicval.MatchTableNameVerdict(restA, restB, opts); v != dynamicval.VerdictDifferent {
+			return false
+		}
+	}
+	if v, _ := dynamicval.MatchTableNameVerdict(recVal, liveVal, opts); v != dynamicval.VerdictDifferent {
 		return false
+	}
+	if hasEmbeddedEpochToken(recVal, recAt) && hasEmbeddedEpochToken(liveVal, liveNow) {
+		preA, sufA, hasA := strings.Cut(sa, "\x00")
+		preB, sufB, hasB := strings.Cut(sb, "\x00")
+		if hasA && hasB && sufA != "" && sufB != "" {
+			if preA == preB {
+				return false
+			}
+			if sufA != sufB && (hasMixedAlphaDigitToken(sufA) || hasMixedAlphaDigitToken(sufB)) {
+				return false
+			}
+		}
 	}
 	return true
-}
-
-// replaceEmbeddedUUIDsInSkeleton replaces embedded 36-byte UUID substrings in
-// a dated-text skeleton with "\x01" so composite segments like
-// "quota:<uuid>:2026-12-27" or "<ms>-<uuid>.jpg" compare equal on their fixed
-// non-date text while preserving fixed prefix mismatches ("other:" vs "quota:").
-func replaceEmbeddedUUIDsInSkeleton(s string) string {
-	if len(s) < 36 {
-		return s
-	}
-	var b strings.Builder
-	i := 0
-	for i <= len(s)-36 {
-		if s[i+8] == '-' && s[i+13] == '-' && s[i+18] == '-' && s[i+23] == '-' &&
-			isUUID36(s[i:i+36]) &&
-			(i == 0 || !isASCIIAlnumByte(s[i-1])) &&
-			(i+36 == len(s) || !isASCIIAlnumByte(s[i+36])) {
-			if b.Len() == 0 {
-				b.Grow(len(s))
-				b.WriteString(s[:i])
-			}
-			b.WriteByte(1)
-			i += 36
-			continue
-		}
-		if b.Len() > 0 {
-			b.WriteByte(s[i])
-		}
-		i++
-	}
-	if b.Len() == 0 {
-		return s
-	}
-	b.WriteString(s[i:])
-	return b.String()
-}
-
-func isASCIIAlnumByte(c byte) bool {
-	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-}
-
-// splitDatedSkeletonParts splits a dated-text skeleton into alternating runs
-// of non-delimiter characters and single delimiter bytes ('-', '_', ':', '.',
-// '/', '\x00', '\x01') so structure and delimiters stay locked while individual
-// opaque random sub-tokens can be recognized.
-func splitDatedSkeletonParts(s string) []string {
-	var parts []string
-	start := 0
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c == '-' || c == '_' || c == ':' || c == '.' || c == '/' || c == 0 || c == 1 {
-			if i > start {
-				parts = append(parts, s[start:i])
-			}
-			parts = append(parts, s[i:i+1])
-			start = i + 1
-		}
-	}
-	if start < len(s) {
-		parts = append(parts, s[start:])
-	}
-	return parts
-}
-
-// isOpaqueMixedAlnumSubtoken reports whether tok is a random base36/nanoid
-// sub-token (>=6 ASCII alnum chars with at least 2 letter<->digit class
-// transitions, such as "k9x2p4", "47ona3", or "q9zzz1"), excluding short
-// numbered labels like "v1", "v2", "east1", or "shard01".
-func isOpaqueMixedAlnumSubtoken(tok string) bool {
-	if len(tok) < 6 {
-		return false
-	}
-	transitions := 0
-	prevKind := 0 // 1 = letter, 2 = digit
-	for i := 0; i < len(tok); i++ {
-		c := tok[i]
-		var kind int
-		switch {
-		case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'):
-			kind = 1
-		case c >= '0' && c <= '9':
-			kind = 2
-		default:
-			return false
-		}
-		if prevKind != 0 && kind != prevKind {
-			transitions++
-		}
-		prevKind = kind
-	}
-	return transitions >= 2
-}
-
-// datedSkeletonsDifferOnlyInOpaqueRandom reports whether two dated-text
-// skeletons differ only in embedded app-minted UUIDs or random opaque suffixes
-// (such as "avatar-<ms>-482910233.png", "<ms>-k9x2p4.jpg", or S3 receipt keys
-// "<user>_<ms>_<base36>"), never matching numbered/named labels like
-// "east-1"/"east-2", "shard-01"/"shard-02", "v1"/"v2", or "orders"/"users".
-func datedSkeletonsDifferOnlyInOpaqueRandom(sa, sb string) bool {
-	na := replaceEmbeddedUUIDsInSkeleton(sa)
-	nb := replaceEmbeddedUUIDsInSkeleton(sb)
-	if na == nb {
-		return true
-	}
-	pa := splitDatedSkeletonParts(na)
-	pb := splitDatedSkeletonParts(nb)
-	if len(pa) != len(pb) {
-		return false
-	}
-	sawOpaque := false
-	sawMixedAlnum := false
-	nonOpaqueDiff := 0
-	for i := range pa {
-		if pa[i] == pb[i] {
-			continue
-		}
-		if len(pa[i]) == 1 && !isASCIIAlnumByte(pa[i][0]) {
-			return false
-		}
-		if len(pb[i]) == 1 && !isASCIIAlnumByte(pb[i][0]) {
-			return false
-		}
-		if len(pa[i]) >= 7 && len(pb[i]) >= 7 && isAllASCIIDigits(pa[i]) && isAllASCIIDigits(pb[i]) {
-			sawOpaque = true
-			continue
-		}
-		if isOpaqueMixedAlnumSubtoken(pa[i]) && isOpaqueMixedAlnumSubtoken(pb[i]) {
-			sawOpaque = true
-			sawMixedAlnum = true
-			continue
-		}
-		nonOpaqueDiff++
-	}
-	if sawOpaque && nonOpaqueDiff == 0 {
-		return true
-	}
-	if sawMixedAlnum && nonOpaqueDiff == 1 && len(pa) >= 3 {
-		return true
-	}
-	return false
 }
 
 // isOutsidePlainNumberedID reports whether s has the form "<label><sep><digits>"

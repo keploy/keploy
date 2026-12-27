@@ -2754,7 +2754,8 @@ func outsideReadDiffValueAllowed(ctx context.Context, mockDb integrations.MockMe
 		}
 		recAt := recordedTimestampOf(m)
 		liveNow := integrations.AppClockNow(mockDb, time.Now())
-		if isClockDateOrTimePair(recVal, recAt, liveVal, liveNow) {
+		if isClockDateOrTimePair(recVal, recAt, liveVal, liveNow) ||
+			isEpochRandomSuffixPair(recVal, recAt, liveVal, liveNow) {
 			return true
 		}
 		if hasDatedTextNonDateMismatch(recVal, recAt, liveVal, liveNow) ||
@@ -2792,7 +2793,8 @@ func outsideReadDiffValueAllowed(ctx context.Context, mockDb integrations.MockMe
 			if compositeFixedWordMismatch(rSegs[i], lSegs[i]) {
 				return false
 			}
-			if isClockDateOrTimePair(rSegs[i], recAt, lSegs[i], liveNow) {
+			if isClockDateOrTimePair(rSegs[i], recAt, lSegs[i], liveNow) ||
+				isEpochRandomSuffixPair(rSegs[i], recAt, lSegs[i], liveNow) {
 				continue
 			}
 			if hasDatedTextNonDateMismatch(rSegs[i], recAt, lSegs[i], liveNow) ||
@@ -2834,7 +2836,8 @@ func outsideReadDiffValueAllowed(ctx context.Context, mockDb integrations.MockMe
 		liveS := strings.Join(lvs, ", ")
 		recAt := recordedTimestampOf(m)
 		liveNow := integrations.AppClockNow(mockDb, time.Now())
-		if isClockDateOrTimePair(recS, recAt, liveS, liveNow) {
+		if isClockDateOrTimePair(recS, recAt, liveS, liveNow) ||
+			isEpochRandomSuffixPair(recS, recAt, liveS, liveNow) {
 			return true
 		}
 		if hasDatedTextNonDateMismatch(recS, recAt, liveS, liveNow) ||
@@ -3602,11 +3605,12 @@ func outsideBodyLeafValueAllowed(liveBody []byte, recBody, dotPath string, recAt
 	if !lstr || !rstr {
 		return false
 	}
-	if isClockDateOrTimePair(rs, recAt, ls, liveNow) {
+	if isClockDateOrTimePair(rs, recAt, ls, liveNow) ||
+		isEpochRandomSuffixPair(rs, recAt, ls, liveNow) {
 		return true
 	}
 	if hasDatedTextNonDateMismatch(rs, recAt, ls, liveNow) ||
-		isOutsidePlainNumberedID(rs) || isOutsidePlainNumberedID(ls) {
+		(isOutsidePlainNumberedID(rs) && isOutsidePlainNumberedID(ls)) {
 		return false
 	}
 	rc := queryValueTypeClass(rs)

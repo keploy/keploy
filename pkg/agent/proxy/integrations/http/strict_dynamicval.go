@@ -5278,6 +5278,9 @@ func isPathUUIDOrAppMintedPair(fieldPath, recVal, liveVal string, opts dynamicva
 		return sameClockDistanceAcrossZonesHTTP(recVal, opts.RecordedAt, liveVal, opts.Now) ||
 			isSamePeriodStartDateHTTP(recVal, liveVal, opts.RecordedAt, opts.Now)
 	}
+	if isEpochRandomSuffixPair(recVal, opts.RecordedAt, liveVal, opts.Now) {
+		return true
+	}
 	if hasDatedTextNonDateMismatch(recVal, opts.RecordedAt, liveVal, opts.Now) {
 		return false
 	}
@@ -5327,6 +5330,10 @@ func isQueryLongTokenOrAppMintedPair(fieldPath, recVal, liveVal string, opts dyn
 		return true
 	}
 	if reSegLongHex.MatchString(recVal) && reSegLongHex.MatchString(liveVal) {
+		return true
+	}
+	if isClockDateOrTimePair(recVal, opts.RecordedAt, liveVal, opts.Now) ||
+		isEpochRandomSuffixPair(recVal, opts.RecordedAt, liveVal, opts.Now) {
 		return true
 	}
 	if hasDatedTextNonDateMismatch(recVal, opts.RecordedAt, liveVal, opts.Now) {
@@ -5759,6 +5766,9 @@ func isMovedClockTimePairExact(fieldPath, recVal, liveVal string, opts dynamicva
 	// direction, or that crossed a rounded bucket or period boundary, while
 	// continuing to refuse same-clock (shift == 0) or unrelated jumps.
 	shortClockShift := !clockOrZoneMoved(opts.RecordedAt, now)
+	if !shortClockShift && isMovedFractionalEpochPair(recVal, opts.RecordedAt, liveVal, now) {
+		return true, true
+	}
 	if shortClockShift {
 		clockShift := now.Sub(opts.RecordedAt)
 		if clockShift == 0 {
