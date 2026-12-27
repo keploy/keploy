@@ -49,11 +49,12 @@ func SetWayBEqualGiantDisabledForTest(disabled bool) {
 }
 
 type poolWindowRec struct {
-	globalIdx uint32
-	name      string
-	kind      models.Kind
-	key       models.TestModeInfo
-	estBytes  int64
+	globalIdx  uint32
+	name       string
+	kind       models.Kind
+	key        models.TestModeInfo
+	estBytes   int64
+	equalGiant bool
 }
 
 // ExactPoolWindow backs large exact-serving outside-test pools (Exact.Pool and
@@ -105,6 +106,7 @@ type ExactPoolWindow struct {
 	giantKeys                         map[string]struct{}
 	equalGiantKey                     string
 	equalGiantReserved                bool
+	equalGiantResGen                  uint64
 	equalGiantBytes                   int64
 	rejectedEqualGiantKeys            map[string]struct{}
 	inflightKeys                      map[string]chan struct{}
@@ -481,14 +483,16 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 	useReqKeys := !ExactPoolWindowKeyKind(kind) && integrations.ExactPoolRequestKeyKind(kind)
 	var unionIdxs []uint32
 	var preDecoded []IndexedMock
+	var equalGiantEligible []uint32
 	var admittedComposite []string
 	var admittedEqualGiant string
 	var reservedEqualGiantOwned bool
+	var reservedEqualGiantGen uint64
 	var deferredGiant []string
 	defer func() {
 		if reservedEqualGiantOwned && admittedEqualGiant != "" {
 			w.mu.Lock()
-			if w.equalGiantKey == admittedEqualGiant && w.equalGiantReserved {
+			if w.equalGiantKey == admittedEqualGiant && w.equalGiantReserved && w.equalGiantResGen == reservedEqualGiantGen {
 				w.equalGiantKey = ""
 				w.equalGiantReserved = false
 			}
@@ -564,14 +568,16 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 		}
 		if keyGiant {
 			if useReqKeys && admittedEqualGiant == "" {
-				eqDecoded, eqPartial, eqReserved, eqOK, eqErr := w.tryDecodeEqualGiantCohort(m, v, setGen, pubGen, kind, missingComposite[i], idxs)
+				eqDecoded, eqEligible, eqPartial, eqReserved, eqResGen, eqOK, eqErr := w.tryDecodeEqualGiantCohort(m, v, setGen, pubGen, kind, missingComposite[i], idxs)
 				if eqErr != nil {
 					return eqErr
 				}
 				if eqOK {
 					preDecoded = append(preDecoded, eqDecoded...)
+					equalGiantEligible = eqEligible
 					admittedEqualGiant = missingComposite[i]
 					reservedEqualGiantOwned = eqReserved
+					reservedEqualGiantGen = eqResGen
 					if !eqPartial {
 						admittedComposite = append(admittedComposite, missingComposite[i])
 					}
@@ -632,6 +638,10 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 		w.mu.Unlock()
 		return nil
 	}
+	dropEqualGiant := admittedEqualGiant != "" && w.equalGiantKey != "" && w.equalGiantKey != admittedEqualGiant
+	if dropEqualGiant {
+		decoded = decoded[:preDecodedStart]
+	}
 	m.treesMu.Lock()
 	if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
 		m.treesMu.Unlock()
@@ -639,7 +649,6 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 		return nil
 	}
 	var newEntries []treeBatchEntry
-	var equalGiantNewBytes int64
 	for idx, im := range decoded {
 		ug := uint32(im.GlobalIdx)
 		if _, already := w.resident[ug]; already {
@@ -656,11 +665,12 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 		stampPoolWindowMock(im.Mock, im.GlobalIdx, setGen)
 		est := estimateDecodedMockBytes(im.Mock)
 		w.resident[ug] = poolWindowRec{
-			globalIdx: ug,
-			name:      im.Mock.Name,
-			kind:      im.Mock.Kind,
-			key:       im.Mock.TestModeInfo,
-			estBytes:  est,
+			globalIdx:  ug,
+			name:       im.Mock.Name,
+			kind:       im.Mock.Kind,
+			key:        im.Mock.TestModeInfo,
+			estBytes:   est,
+			equalGiant: !dropEqualGiant && idx >= preDecodedStart,
 		}
 		if im.Mock.Name != "" {
 			w.residentByName[im.Mock.Name] = ug
@@ -669,9 +679,6 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 		w.residentBytes += est
 		w.residentBytesAtom.Store(w.residentBytes)
 		w.admitOrder = append(w.admitOrder, ug)
-		if idx >= preDecodedStart {
-			equalGiantNewBytes += est
-		}
 		newEntries = append(newEntries, treeBatchEntry{key: im.Mock.TestModeInfo, mk: im.Mock})
 	}
 	if len(newEntries) > 0 {
@@ -701,14 +708,33 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 		m.bumpOutsidePoolRevisionKind(kind)
 	}
 	if admittedEqualGiant != "" {
-		if w.equalGiantKey == "" || w.equalGiantKey == admittedEqualGiant {
+		if dropEqualGiant {
+			w.giantKeys[admittedEqualGiant] = struct{}{}
+		} else {
+			// Tag every resident recording of the equal-giant group (both newly
+			// decoded and already resident) and recompute exact group bytes so
+			// EvictOverBudget always knows the group's full resident footprint
+			// and evicts it whole or not at all.
+			var totalEqBytes int64
+			for _, ug := range equalGiantEligible {
+				if rec, ok := w.resident[ug]; ok {
+					if !rec.equalGiant {
+						rec.equalGiant = true
+						w.resident[ug] = rec
+					}
+					totalEqBytes += rec.estBytes
+				}
+			}
 			w.equalGiantKey = admittedEqualGiant
 			w.equalGiantReserved = false
-			w.equalGiantBytes += equalGiantNewBytes
+			w.equalGiantBytes = totalEqBytes
 		}
 		reservedEqualGiantOwned = false
 	}
 	for _, ck := range admittedComposite {
+		if dropEqualGiant && ck == admittedEqualGiant {
+			continue
+		}
 		w.completeKeys[ck] = struct{}{}
 	}
 	w.mu.Unlock()
@@ -729,42 +755,38 @@ func (w *ExactPoolWindow) tryDecodeEqualGiantCohort(
 	kind models.Kind,
 	compositeKey string,
 	idxs []uint32,
-) ([]IndexedMock, bool, bool, bool, error) {
+) ([]IndexedMock, []uint32, bool, bool, uint64, bool, error) {
 	if wayBEqualGiantDisabled.Load() {
-		return nil, false, false, false, nil
+		return nil, nil, false, false, 0, false, nil
 	}
 	if len(idxs) > maxWayBEqualGiantCohort {
 		w.mu.Lock()
 		w.rejectedEqualGiantKeys[compositeKey] = struct{}{}
 		w.mu.Unlock()
-		return nil, false, false, false, nil
+		return nil, nil, false, false, 0, false, nil
 	}
 	w.mu.Lock()
 	if _, rejected := w.rejectedEqualGiantKeys[compositeKey]; rejected {
 		w.mu.Unlock()
-		return nil, false, false, false, nil
+		return nil, nil, false, false, 0, false, nil
 	}
 	if w.equalGiantKey != "" && w.equalGiantKey != compositeKey {
 		w.mu.Unlock()
-		return nil, false, false, false, nil
-	}
-	reservedNow := false
-	if w.equalGiantKey == "" {
-		w.equalGiantKey = compositeKey
-		w.equalGiantReserved = true
-		reservedNow = true
+		return nil, nil, false, false, 0, false, nil
 	}
 	w.mu.Unlock()
 
 	admitted := false
 	permanentReject := false
 	markGiantOnErr := false
+	reservedNow := false
+	var myResGen uint64
 	defer func() {
 		if admitted {
 			return
 		}
 		w.mu.Lock()
-		if reservedNow && w.equalGiantKey == compositeKey && w.equalGiantReserved {
+		if reservedNow && w.equalGiantKey == compositeKey && w.equalGiantReserved && w.equalGiantResGen == myResGen {
 			w.equalGiantKey = ""
 			w.equalGiantReserved = false
 		}
@@ -777,10 +799,10 @@ func (w *ExactPoolWindow) tryDecodeEqualGiantCohort(
 		w.mu.Unlock()
 	}()
 
-	// O(1) 4-sample fast reject BEFORE scanning all len(idxs) metadata rows so
-	// distinct coarse-key cohorts (e.g. 30,000 distinct reads on the same
-	// SQL/RPC/path) stay on disk in < 0.5 ms with O(1) metadata lookups and
-	// zero extra memory.
+	// O(1) 4-sample fast reject BEFORE reserving the single equal-giant slot
+	// or scanning all len(idxs) metadata rows so distinct coarse-key cohorts
+	// (e.g. 30,000 distinct reads on the same SQL/RPC/path) stay on disk in
+	// < 0.5 ms without ever transiently locking out a true equal-giant group.
 	sampleIdxs := make([]uint32, 0, 4)
 	nIdx := len(idxs)
 	sampleStarts := []int{0, nIdx / 3, (2 * nIdx) / 3, nIdx - 1}
@@ -802,7 +824,7 @@ func (w *ExactPoolWindow) tryDecodeEqualGiantCohort(
 			meta, ok, mErr := w.store.LookupEntryMetaAt(int(g))
 			if mErr != nil {
 				markGiantOnErr = true
-				return nil, false, false, false, mErr
+				return nil, nil, false, false, 0, false, mErr
 			}
 			if !ok || meta.Kind != kind || !w.hasPoolEntry(meta.Name, meta.PlaceTsNano) {
 				continue
@@ -820,11 +842,11 @@ func (w *ExactPoolWindow) tryDecodeEqualGiantCohort(
 		samples, err := w.store.LoadGlobalIdxsWithIdx(sampleIdxs)
 		if err != nil {
 			markGiantOnErr = true
-			return nil, false, false, false, err
+			return nil, nil, false, false, 0, false, err
 		}
 		if len(samples) < 2 || samples[0].Mock == nil {
 			permanentReject = true
-			return nil, false, false, false, nil
+			return nil, nil, false, false, 0, false, nil
 		}
 		ref = samples[0].Mock
 		var sampleEstSum int64
@@ -835,10 +857,27 @@ func (w *ExactPoolWindow) tryDecodeEqualGiantCohort(
 		for _, s := range samples[1:] {
 			if !sameEqualCohortRequest(ref, s.Mock) {
 				permanentReject = true
-				return nil, false, false, false, nil
+				return nil, nil, false, false, 0, false, nil
 			}
 		}
 	}
+
+	// Atomically reserve the single equal-giant slot under w.mu only AFTER the
+	// O(1) 4-sample check passed, so concurrent 20-group equal loads admit at
+	// most one group while rejected mixed groups never displace an equal group.
+	w.mu.Lock()
+	if w.equalGiantKey != "" && w.equalGiantKey != compositeKey {
+		w.mu.Unlock()
+		return nil, nil, false, false, 0, false, nil
+	}
+	if w.equalGiantKey == "" {
+		w.equalGiantResGen++
+		w.equalGiantKey = compositeKey
+		w.equalGiantReserved = true
+		myResGen = w.equalGiantResGen
+		reservedNow = true
+	}
+	w.mu.Unlock()
 
 	keyPartial := false
 	eligible := make([]uint32, 0, len(idxs))
@@ -847,7 +886,7 @@ func (w *ExactPoolWindow) tryDecodeEqualGiantCohort(
 		meta, ok, mErr := w.store.LookupEntryMetaAt(int(g))
 		if mErr != nil {
 			markGiantOnErr = true
-			return nil, false, false, false, mErr
+			return nil, nil, false, false, 0, false, mErr
 		}
 		if !ok || meta.Kind != kind {
 			continue
@@ -858,7 +897,7 @@ func (w *ExactPoolWindow) tryDecodeEqualGiantCohort(
 		eligible = append(eligible, g)
 		if len(eligible) > maxWayBEqualGiantCohort {
 			permanentReject = true
-			return nil, false, false, false, nil
+			return nil, nil, false, false, 0, false, nil
 		}
 		if v.test != "" && !visibleInOpenTest(v, meta.Name) {
 			keyPartial = true
@@ -870,7 +909,7 @@ func (w *ExactPoolWindow) tryDecodeEqualGiantCohort(
 		toDecode = append(toDecode, g)
 	}
 	if len(eligible) <= giantCohortThreshold || keyPartial {
-		return nil, keyPartial, false, false, nil
+		return nil, nil, keyPartial, false, 0, false, nil
 	}
 	if ref == nil {
 		// Fallback 4-sample check if sparse test-owned entries prevented 2
@@ -886,11 +925,11 @@ func (w *ExactPoolWindow) tryDecodeEqualGiantCohort(
 		samples, err := w.store.LoadGlobalIdxsWithIdx(fbSamples)
 		if err != nil {
 			markGiantOnErr = true
-			return nil, false, false, false, err
+			return nil, nil, false, false, 0, false, err
 		}
 		if len(samples) < 2 || samples[0].Mock == nil {
 			permanentReject = true
-			return nil, false, false, false, nil
+			return nil, nil, false, false, 0, false, nil
 		}
 		ref = samples[0].Mock
 		var sampleEstSum int64
@@ -901,13 +940,13 @@ func (w *ExactPoolWindow) tryDecodeEqualGiantCohort(
 		for _, s := range samples[1:] {
 			if !sameEqualCohortRequest(ref, s.Mock) {
 				permanentReject = true
-				return nil, false, false, false, nil
+				return nil, nil, false, false, 0, false, nil
 			}
 		}
 	}
 	if avgSampleEst > 0 && avgSampleEst*int64(len(eligible)) > maxWayBEqualGiantResidentBytes {
 		permanentReject = true
-		return nil, false, false, false, nil
+		return nil, nil, false, false, 0, false, nil
 	}
 
 	// Filter out indexes already resident before bulk decode, while keeping
@@ -925,7 +964,7 @@ func (w *ExactPoolWindow) tryDecodeEqualGiantCohort(
 
 	if len(missingIdxs) == 0 {
 		admitted = true
-		return nil, keyPartial, reservedNow, true, nil
+		return nil, eligible, keyPartial, reservedNow, myResGen, true, nil
 	}
 	slices.Sort(missingIdxs)
 	missingIdxs = slices.Compact(missingIdxs)
@@ -941,23 +980,23 @@ func (w *ExactPoolWindow) tryDecodeEqualGiantCohort(
 		chunk, cErr := w.store.LoadGlobalIdxsWithIdx(missingIdxs[pos:end])
 		if cErr != nil {
 			markGiantOnErr = true
-			return nil, false, false, false, cErr
+			return nil, nil, false, false, 0, false, cErr
 		}
 		for _, im := range chunk {
 			if !sameEqualCohortRequest(ref, im.Mock) {
 				permanentReject = true
-				return nil, false, false, false, nil
+				return nil, nil, false, false, 0, false, nil
 			}
 			estTotal += estimateDecodedMockBytes(im.Mock)
 			if estTotal > maxWayBEqualGiantResidentBytes {
 				permanentReject = true
-				return nil, false, false, false, nil
+				return nil, nil, false, false, 0, false, nil
 			}
 			decoded = append(decoded, im)
 		}
 	}
 	admitted = true
-	return decoded, keyPartial, reservedNow, true, nil
+	return decoded, eligible, keyPartial, reservedNow, myResGen, true, nil
 }
 
 // sameEqualCohortRequest reports whether a and b carry the exact same
@@ -1540,6 +1579,7 @@ func (w *ExactPoolWindow) resetAdmittedStateLocked() {
 	clear(w.giantKeys)
 	w.equalGiantKey = ""
 	w.equalGiantReserved = false
+	w.equalGiantResGen++
 	w.equalGiantBytes = 0
 	clear(w.pinnedKinds)
 }
@@ -1825,46 +1865,82 @@ func (w *ExactPoolWindow) EvictOverBudget(m *MockManager) {
 	var evictNames []string
 	var evictDNSNames map[string]struct{}
 	touched := make(map[models.Kind]struct{})
+	evictOne := func(g uint32, rec poolWindowRec) {
+		delete(w.resident, g)
+		if curG, ok := w.residentByName[rec.name]; ok && curG == g {
+			delete(w.residentByName, rec.name)
+		}
+		w.residentByKind[rec.kind]--
+		if w.residentByKind[rec.kind] <= 0 {
+			delete(w.residentByKind, rec.kind)
+		}
+		w.residentBytes -= rec.estBytes
+		evictKeys = append(evictKeys, rec.key)
+		if rec.name != "" {
+			evictNames = append(evictNames, rec.name)
+		}
+		if rec.kind == models.DNS && rec.name != "" {
+			if evictDNSNames == nil {
+				evictDNSNames = make(map[string]struct{})
+			}
+			evictDNSNames[rec.name] = struct{}{}
+		}
+		touched[rec.kind] = struct{}{}
+	}
+	// Phase A: evict non-equal-giant entries oldest-first while over budget.
+	// Never cut an equal-giant group in the middle record by record.
 	kept := w.admitOrder[:0]
 	for _, g := range w.admitOrder {
 		rec, alive := w.resident[g]
 		if !alive {
 			continue
 		}
-		if w.residentBytes > targetBudget && !w.pinnedKinds[rec.kind] {
-			delete(w.resident, g)
-			if curG, ok := w.residentByName[rec.name]; ok && curG == g {
-				delete(w.residentByName, rec.name)
-			}
-			w.residentByKind[rec.kind]--
-			if w.residentByKind[rec.kind] <= 0 {
-				delete(w.residentByKind, rec.kind)
-			}
-			w.residentBytes -= rec.estBytes
-			evictKeys = append(evictKeys, rec.key)
-			if rec.name != "" {
-				evictNames = append(evictNames, rec.name)
-			}
-			if rec.kind == models.DNS && rec.name != "" {
-				if evictDNSNames == nil {
-					evictDNSNames = make(map[string]struct{})
-				}
-				evictDNSNames[rec.name] = struct{}{}
-			}
-			touched[rec.kind] = struct{}{}
+		if w.residentBytes > targetBudget && !w.pinnedKinds[rec.kind] && !rec.equalGiant {
+			evictOne(g, rec)
 			continue
 		}
 		kept = append(kept, g)
+	}
+	// Phase B: if still over targetBudget after evicting non-giant entries,
+	// evict the ENTIRE equal-giant group atomically as one unit (whole or not
+	// at all) so parsers never observe a resident tail with an evicted front.
+	evictedGiant := false
+	if w.residentBytes > targetBudget {
+		kept2 := kept[:0]
+		for _, g := range kept {
+			rec, alive := w.resident[g]
+			if !alive {
+				continue
+			}
+			if rec.equalGiant && !w.pinnedKinds[rec.kind] {
+				evictOne(g, rec)
+				evictedGiant = true
+				continue
+			}
+			kept2 = append(kept2, g)
+		}
+		kept = kept2
 	}
 	w.admitOrder = kept
 	w.residentBytesAtom.Store(w.residentBytes)
 	removedFromMgr := false
 	if len(evictKeys) > 0 {
 		w.evictCount.Add(int64(len(evictKeys)))
+		keptGiantKey := ""
+		if !evictedGiant && w.equalGiantKey != "" {
+			if _, wasComplete := w.completeKeys[w.equalGiantKey]; wasComplete {
+				keptGiantKey = w.equalGiantKey
+			}
+		}
 		w.completeKeys = make(map[string]struct{})
+		if keptGiantKey != "" {
+			w.completeKeys[keptGiantKey] = struct{}{}
+		}
 		w.giantKeys = make(map[string]struct{})
-		w.equalGiantKey = ""
-		w.equalGiantBytes = 0
+		if evictedGiant {
+			w.equalGiantKey = ""
+			w.equalGiantBytes = 0
+		}
 		m.treesMu.Lock()
 		if w.isActiveFor(m) {
 			if m.startup != nil {

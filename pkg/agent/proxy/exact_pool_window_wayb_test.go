@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math/rand"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1270,4 +1271,320 @@ func TestExactPoolWindow_WayB_6003_MemoryAndLatencyComparison(t *testing.T) {
 	if ratioVsEager > 1.10 {
 		t.Fatalf("Way B ON heap ratio vs eager baseline = %.2fx (want <= 1.10x)", ratioVsEager)
 	}
+}
+
+// TestExactPoolWindow_WayB_EvictionWholeOrNothing_PreservesOrder proves
+// INBOX 08:26 #1 / store-wayb-r2-strict-cf3f7884.md Blocker 1:
+//   - Counting equalGiantBytes across ALREADY-resident entries preserves full
+//     giant protection across view boundaries.
+//   - EvictOverBudget evicts non-giant cohorts first and evicts an equal-giant
+//     cohort whole or not at all (never record-by-record from the front).
+//   - Across the exact 7-step reviewer sequence (app start -> Test 1 -> gap ->
+//     more others -> Test 2 -> in-test poll -> gap), both gRPC and HTTP/2 serve
+//     the exact first unused recording in recorded order (Way B ON == OFF).
+//   - When pinned entries force Phase B eviction, the entire equal-giant group
+//     is evicted atomically (0/4200 resident) and the next gap poll still serves
+//     the exact next unused recording (Way B ON == OFF).
+func TestExactPoolWindow_WayB_EvictionWholeOrNothing_PreservesOrder(t *testing.T) {
+	t.Cleanup(func() { SetWayBEqualGiantDisabledForTest(false) })
+	unregH2 := integrations.RegisterExactPoolRequestKeyKind(models.HTTP2)
+	t.Cleanup(unregH2)
+	unregGRPC := integrations.RegisterExactPoolRequestKeyKind(models.GRPC_EXPORT)
+	t.Cleanup(unregGRPC)
+
+	base := time.Date(2026, 12, 27, 6, 0, 0, 0, time.UTC)
+	bootTs := base.Add(10 * time.Second)
+	t1Start := base.Add(1 * time.Minute)
+	t1End := base.Add(2 * time.Minute)
+	gap1Start := base.Add(3 * time.Minute)
+	t2Start := base.Add(4 * time.Minute)
+	t2End := base.Add(5 * time.Minute)
+	gap2Start := base.Add(6 * time.Minute)
+
+	type kindSpec struct {
+		name     string
+		kind     models.Kind
+		makePoll func(name string, ts time.Time) *models.Mock
+		makeOth  func(group, name string, payload string, ts time.Time) *models.Mock
+		pollKey  string
+		othKey   func(group string) string
+	}
+	bigPad := strings.Repeat("x", 6000)
+	specs := []kindSpec{
+		{
+			name: "gRPC",
+			kind: models.GRPC_EXPORT,
+			makePoll: func(name string, ts time.Time) *models.Mock {
+				return makeWayBGRPCMock(name, "/svc.Job/GetJobStatus", "1: \"job-1\"", ts)
+			},
+			makeOth: func(group, name, payload string, ts time.Time) *models.Mock {
+				return makeWayBGRPCMock(name, "/svc.Other/"+group, "1: \""+payload+"\"", ts)
+			},
+			pollKey: "@call:/svc.Job/GetJobStatus:1: \"job-1\"",
+			othKey:  func(group string) string { return "@m:/svc.Other/" + group },
+		},
+		{
+			name: "Http2",
+			kind: models.HTTP2,
+			makePoll: func(name string, ts time.Time) *models.Mock {
+				return makeWayBH2Mock(name, "/v1/job-status", ts)
+			},
+			makeOth: func(group, name, payload string, ts time.Time) *models.Mock {
+				m := makeWayBH2Mock(name, "/v1/other/"+group, ts)
+				m.Spec.HTTP2Resp.Body = payload
+				return m
+			},
+			pollKey: "@call:/v1/job-status",
+			othKey:  func(group string) string { return "@call:/v1/other/" + group },
+		},
+	}
+
+	const (
+		nPolls = 4200
+		nOther = 250 // ~1.6 MiB per other group so 3 other groups exceed 2 MiB budget
+	)
+
+	for _, sp := range specs {
+		t.Run(sp.name+"_multi_boundary_whole_or_nothing_parity", func(t *testing.T) {
+			runScenario := func(wayBOff bool) []string {
+				SetWayBEqualGiantDisabledForTest(wayBOff)
+				disk, err := NewDiskMocksWithBudget(zap.NewNop(), 1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = disk.Close() })
+				disk.SetIndexBudget(16 << 20)
+
+				poolNames := make([]string, 0, nPolls+3*nOther)
+				pollNameSet := make(map[string]struct{}, nPolls)
+				for i := 0; i < nOther; i++ {
+					nm := fmt.Sprintf("othA-%04d", i)
+					poolNames = append(poolNames, nm)
+					if err := disk.Add(sp.makeOth("A", nm, bigPad, bootTs.Add(time.Duration(i)*time.Millisecond))); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for i := 0; i < nPolls; i++ {
+					nm := fmt.Sprintf("poll-%05d", i)
+					poolNames = append(poolNames, nm)
+					pollNameSet[nm] = struct{}{}
+					if err := disk.Add(sp.makePoll(nm, gap1Start.Add(time.Duration(i)*time.Millisecond))); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for i := 0; i < nOther; i++ {
+					nm := fmt.Sprintf("othB-%04d", i)
+					poolNames = append(poolNames, nm)
+					if err := disk.Add(sp.makeOth("B", nm, bigPad, gap1Start.Add(10*time.Second+time.Duration(i)*time.Millisecond))); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for i := 0; i < nOther; i++ {
+					nm := fmt.Sprintf("othC-%04d", i)
+					poolNames = append(poolNames, nm)
+					if err := disk.Add(sp.makeOth("C", nm, bigPad, gap2Start.Add(time.Duration(i)*time.Millisecond))); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := disk.Flush(); err != nil {
+					t.Fatal(err)
+				}
+				disk.Finalize()
+
+				// 2 MiB budget so othA + othB + othC (~4.8 MiB) forces repeated
+				// EvictOverBudget runs while the equal giant (~12 MiB) is resident.
+				pw, err := NewExactPoolWindow(disk, 2<<20, poolNames, false, t1Start, zap.NewNop())
+				if err != nil {
+					t.Fatal(err)
+				}
+				mm := NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactPoolWindow(pw)
+				mm.SetRecordedDiskStores([]*DiskMocks{disk}, nil)
+				mm.SetRecordedOfKind(disk.RangeKind)
+				mm.SetRecordingSource(disk.RangeKeys)
+				mm.SeedRecordedWindows([]models.TestWindow{
+					{TestCase: "test-1", Start: t1Start, End: t1End},
+					{TestCase: "test-2", Start: t2Start, End: t2End},
+				})
+				mm.SetMocksWithWindow(nil, nil, models.BaseTime, gap2Start.Add(time.Hour))
+
+				countResidentPolls := func() (int, int64) {
+					pw.mu.Lock()
+					defer pw.mu.Unlock()
+					n := 0
+					for _, rec := range pw.resident {
+						if _, ok := pollNameSet[rec.name]; ok {
+							n++
+						}
+					}
+					return n, pw.equalGiantBytes
+				}
+				assertWholeOrZero := func(stage string) {
+					n, eqB := countResidentPolls()
+					if !wayBOff && n != 0 && n != nPolls {
+						t.Fatalf("%s: equal giant group split! residentPolls=%d (want 0 or %d) equalGiantBytes=%d", stage, n, nPolls, eqB)
+					}
+					if !wayBOff && n == nPolls && eqB <= 0 {
+						t.Fatalf("%s: whole equal giant group has equalGiantBytes=%d (want > 0)", stage, eqB)
+					}
+				}
+
+				// Step 1 (App start): load othA, equal giant polls, and othB.
+				mm.ServeExactPool("boot", poolNames)
+				if err := pw.EnsureCohortIn(mm, mm.activeReadView(), sp.kind, sp.othKey("A")); err != nil {
+					t.Fatal(err)
+				}
+				if err := pw.EnsureCohortIn(mm, mm.activeReadView(), sp.kind, sp.pollKey); err != nil {
+					t.Fatal(err)
+				}
+				if err := pw.EnsureCohortIn(mm, mm.activeReadView(), sp.kind, sp.othKey("B")); err != nil {
+					t.Fatal(err)
+				}
+				assertWholeOrZero("after_app_start_load")
+
+				// Step 2 (Test 1 opens and ends -> EvictOverBudget).
+				pw.EvictOverBudget(mm)
+				assertWholeOrZero("after_test1_evict")
+
+				// Step 3 (Gap 1): serve 40 polls, then load othC (pushes over budget again).
+				mm.ServeExactPool("gap-1", poolNames)
+				served := make([]string, 0, 50)
+				for i := 0; i < 40; i++ {
+					nm, ok := wayBServeCall(t, mm, pw, sp.kind, sp.pollKey)
+					if !ok {
+						t.Fatalf("gap-1 poll %d missed (wayBOff=%v)", i, wayBOff)
+					}
+					served = append(served, nm)
+				}
+				if err := pw.EnsureCohortIn(mm, mm.activeReadView(), sp.kind, sp.othKey("C")); err != nil {
+					t.Fatal(err)
+				}
+				assertWholeOrZero("after_gap1_othC")
+
+				// Step 4 (Test 2 opens -> EvictOverBudget).
+				pw.EvictOverBudget(mm)
+				assertWholeOrZero("after_test2_open_evict")
+
+				// Step 5 (Poll inside Test 2 where outside giant is hidden).
+				mm.ServeExactTest("test-2", nil)
+				if err := pw.EnsureCohortIn(mm, mm.activeReadView(), sp.kind, sp.pollKey); err != nil {
+					t.Fatal(err)
+				}
+				assertWholeOrZero("inside_test2_poll")
+
+				// Step 6 (Test 2 ends -> EvictOverBudget).
+				mm.ServeExactPool("gap-2", poolNames)
+				pw.EvictOverBudget(mm)
+				assertWholeOrZero("after_test2_end_evict")
+
+				// Step 7 (Gap 2): serve 10 more polls -> MUST get poll-00040..poll-00049.
+				for i := 0; i < 10; i++ {
+					nm, ok := wayBServeCall(t, mm, pw, sp.kind, sp.pollKey)
+					if !ok {
+						t.Fatalf("gap-2 poll %d missed (wayBOff=%v)", i, wayBOff)
+					}
+					served = append(served, nm)
+				}
+				return served
+			}
+
+			onServed := runScenario(false)
+			offServed := runScenario(true)
+			if len(onServed) != len(offServed) {
+				t.Fatalf("served count ON=%d != OFF=%d", len(onServed), len(offServed))
+			}
+			for i := range onServed {
+				if onServed[i] != offServed[i] {
+					t.Fatalf("poll %d mismatch: Way B ON=%q != OFF=%q", i, onServed[i], offServed[i])
+				}
+				want := fmt.Sprintf("poll-%05d", i)
+				if onServed[i] != want {
+					t.Fatalf("poll %d out of recorded order: got %q want %q", i, onServed[i], want)
+				}
+			}
+			t.Logf("WAYB_EVICT_WHOLE_OR_NOTHING_%s polls=%d firstAfterGap2=%s parity=EXACT", sp.name, len(onServed), onServed[40])
+		})
+	}
+
+	// Phase B whole-group eviction: when pinned entries alone exceed budgetBytes,
+	// EvictOverBudget must evict ALL 4,200 equal-giant entries atomically (0/4200
+	// resident, equalGiantKey=="", equalGiantBytes==0), and the next gap poll
+	// must still serve the exact next unused recording (Way B ON == OFF).
+	t.Run("phase_b_pinned_pressure_evicts_giant_whole_and_preserves_order", func(t *testing.T) {
+		SetWayBEqualGiantDisabledForTest(false)
+		disk, err := NewDiskMocksWithBudget(zap.NewNop(), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(16 << 20)
+
+		poolNames := make([]string, 0, nPolls+nOther)
+		for i := 0; i < nOther; i++ {
+			nm := fmt.Sprintf("pin-oth-%04d", i)
+			poolNames = append(poolNames, nm)
+			m := makeWayBH2Mock(nm, "/v1/pinned-other", bootTs.Add(time.Duration(i)*time.Millisecond))
+			m.Spec.HTTP2Resp.Body = bigPad
+			if err := disk.Add(m); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for i := 0; i < nPolls; i++ {
+			nm := fmt.Sprintf("pb-poll-%05d", i)
+			poolNames = append(poolNames, nm)
+			if err := disk.Add(makeWayBGRPCMock(nm, "/svc.Job/GetJobStatus", "1: \"job-1\"", gap1Start.Add(time.Duration(i)*time.Millisecond))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := disk.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		disk.Finalize()
+
+		// Tiny budget (512 KiB): pinned HTTP2 (~1.6 MiB) alone exceeds budget,
+		// so residentBytes > budget + equalGiantBytes after Phase A -> Phase B
+		// must evict the entire gRPC giant group atomically.
+		pw, err := NewExactPoolWindow(disk, 512<<10, poolNames, false, t1Start, zap.NewNop())
+		if err != nil {
+			t.Fatal(err)
+		}
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactPoolWindow(pw)
+		mm.SetRecordedDiskStores([]*DiskMocks{disk}, nil)
+		mm.SetRecordedOfKind(disk.RangeKind)
+		mm.SetRecordingSource(disk.RangeKeys)
+		mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "test-1", Start: t1Start, End: t1End}})
+		mm.SetMocksWithWindow(nil, nil, models.BaseTime, gap2Start.Add(time.Hour))
+		mm.ServeExactPool("gap-pb", poolNames)
+
+		if err := pw.PinKind(mm, models.HTTP2, "test_pinned_pressure"); err != nil {
+			t.Fatal(err)
+		}
+		const pollKey = "@call:/svc.Job/GetJobStatus:1: \"job-1\""
+		if err := pw.EnsureCohortIn(mm, mm.activeReadView(), models.GRPC_EXPORT, pollKey); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 5; i++ {
+			nm, ok := wayBServeCall(t, mm, pw, models.GRPC_EXPORT, pollKey)
+			if !ok || nm != fmt.Sprintf("pb-poll-%05d", i) {
+				t.Fatalf("pre-evict poll %d got (%q,%v)", i, nm, ok)
+			}
+		}
+		pw.EvictOverBudget(mm)
+		pw.mu.Lock()
+		grpcRes := pw.residentByKind[models.GRPC_EXPORT]
+		eqKey := pw.equalGiantKey
+		eqBytes := pw.equalGiantBytes
+		pw.mu.Unlock()
+		if grpcRes != 0 || eqKey != "" || eqBytes != 0 {
+			t.Fatalf("Phase B must evict entire equal-giant group atomically: grpcRes=%d eqKey=%q eqBytes=%d", grpcRes, eqKey, eqBytes)
+		}
+		nm, ok := wayBServeCall(t, mm, pw, models.GRPC_EXPORT, pollKey)
+		if !ok || nm != "pb-poll-00005" {
+			t.Fatalf("post-Phase-B-evict poll got (%q,%v), want pb-poll-00005", nm, ok)
+		}
+		t.Logf("WAYB_PHASE_B_WHOLE_EVICT grpcResAfterEvict=%d nextServed=%s", grpcRes, nm)
+	})
 }
