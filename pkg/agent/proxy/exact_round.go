@@ -2028,6 +2028,13 @@ func (h *heldScope) HasDeferredGiantCohort(kind models.Kind, keys ...string) boo
 	return h.hasDeferredGiantCohortIn(h.readView(), kind, keys...)
 }
 
+// HasGiantCohort implements integrations.GiantCohortDetector against
+// h.readView so giant-cohort detection (deferred or resident Way B) matches
+// the view the call reads.
+func (h *heldScope) HasGiantCohort(kind models.Kind, keys ...string) bool {
+	return h.hasGiantCohortIn(h.readView(), kind, keys...)
+}
+
 // StreamWindowOffHeapCohort implements integrations.WindowBackstop against
 // h.readView so giant-cohort streaming matches the view the call reads.
 func (h *heldScope) StreamWindowOffHeapCohort(kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
