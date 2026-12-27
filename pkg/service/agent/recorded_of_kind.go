@@ -34,6 +34,12 @@ func (a *Agent) readKindFromDisk() {
 	if rkr, ok := a.Proxy.(coreAgent.RecordedOfKindRequestsOnlySetter); ok {
 		_ = rkr.SetRecordedOfKindRequestsOnly(a.diskRecordedOfKindRequestsOnly())
 	}
+	type recordedOfKindPinnedSetter interface {
+		SetRecordedOfKindPinned(src func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error)) error
+	}
+	if rkp, ok := a.Proxy.(recordedOfKindPinnedSetter); ok {
+		_ = rkp.SetRecordedOfKindPinned(a.diskRecordedOfKindPinned())
+	}
 	if ra, ok := a.Proxy.(coreAgent.RecordedAllSetter); ok {
 		_ = ra.SetRecordedAll(a.allRecordedForOriginIndex())
 	}

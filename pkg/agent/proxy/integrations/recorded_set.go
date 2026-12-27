@@ -56,6 +56,27 @@ func RangeRecordedSetRequestsOnly(db MockMemDb, kind models.Kind, visit func(nam
 	return RangeRecordedSet(db, kind, visit)
 }
 
+// RecordedSetPinnedRanger is an optional MockMemDb capability that enumerates
+// every resident mock of kind plus every on-disk mock of kind marked pinned
+// by WindowKeyExtractor (such as MySQL handshakes, InitDB, ChangeUser, and
+// StmtPrepare), skipping off-heap key-paged data mocks without decoding them.
+//
+// self is the outer MockMemDb passed by the caller so structs that embed
+// *MockManager and override RangeRecordedSet are never bypassed.
+type RecordedSetPinnedRanger interface {
+	RangeRecordedSetPinned(self MockMemDb, kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (whole bool, err error)
+}
+
+// RangeRecordedSetPinned calls db's pinned-only kind ranger when supported;
+// returns (false, nil) when unavailable so callers fall back to
+// RangeRecordedSet cleanly.
+func RangeRecordedSetPinned(db MockMemDb, kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (whole bool, err error) {
+	if r, ok := db.(RecordedSetPinnedRanger); ok {
+		return r.RangeRecordedSetPinned(db, kind, visit)
+	}
+	return false, nil
+}
+
 // AllRecordedSetRanger is an optional MockMemDb capability that enumerates the
 // COMPLETE staged test set across EVERY kind (both resident and on-disk mocks,
 // each once by name, whatever any test window or consume left in the trees).

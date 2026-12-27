@@ -1,0 +1,1368 @@
+package proxy
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"go.keploy.io/server/v3/pkg"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
+)
+
+// poolWindowSortBase places mocks lazily admitted by ExactPoolWindow strictly
+// after eagerly staged startupInit mocks (which use SortOrder = 1..K) while
+// preserving exact canonical ascending GlobalIdx order and avoiding key/ID
+// collisions in MockManager.startup.
+//
+// poolWindowIDBase places admitted mocks in a disjoint ID range (1<<29 +
+// globalIdx) so TreeDb.idIndex never collides with eager startupInit tier-local
+// IDs (0..K-1) on insert or eviction.
+const (
+	poolWindowSortBase int64 = 1 << 40
+	poolWindowIDBase   int   = 1 << 29
+)
+
+type poolWindowRec struct {
+	globalIdx uint32
+	name      string
+	kind      models.Kind
+	key       models.TestModeInfo
+	estBytes  int64
+}
+
+// ExactPoolWindow backs large exact-serving outside-test pools (Exact.Pool and
+// optional promoted gap workers) stored on the per-test DiskMocks without
+// decoding all recordings into RAM at stage time.
+//
+// Small sets (at or below the residency budget) never construct an
+// ExactPoolWindow and stay on the eager staging path unchanged. When active,
+// only compact metadata (name, key, timestamp, offset) lives in memory and
+// matching cohorts are admitted on demand into MockManager.startup through the
+// shared WindowBackstop door, with boundary LRU eviction whenever admitted
+// decoded bytes exceed budgetBytes and no matcher call is in flight.
+//
+// Lock ordering: w.mu -> m.treesMu -> TreeDb.mu (never acquires swapMu or
+// round.mu while holding w.mu).
+type ExactPoolWindow struct {
+	store            *DiskMocks
+	budgetBytes      int64
+	logger           *zap.Logger
+	totalCount       int
+	maxFullSortOrder int64
+	bootEpochs       *bootEpochIndex
+	preCutoffOffHeap bool
+	cutoffNano       int64
+	poolNames        map[string]struct{}
+
+	inFlight              atomic.Int64
+	published             atomic.Bool
+	publishGen            atomic.Uint64
+	hasPendingReset       atomic.Bool
+	residentBytesAtom     atomic.Int64
+	evictionDeferredCount atomic.Int64
+
+	admitCount     atomic.Int64
+	evictCount     atomic.Int64
+	keyLookupCount atomic.Int64
+
+	mu                                sync.Mutex
+	beforeResetAdmittedBumpLockedHook func() // test-only hook invoked under w.mu before publishGen bump in ResetAdmitted
+	pendingReset                      bool
+	pendingResetMgr                   *MockManager
+	pinnedKinds                       map[models.Kind]bool
+	resident                          map[uint32]poolWindowRec
+	residentByName                    map[string]uint32
+	residentByKind                    map[models.Kind]int
+	residentBytes                     int64
+	admitOrder                        []uint32
+	completeKeys                      map[string]struct{}
+	giantKeys                         map[string]struct{}
+}
+
+// ExactPoolWindowKeyKind reports whether kind uses WindowKeyExtractor
+// window keys for ExactPoolWindow paging (HTTP/1.1, MySQL, DNS).
+func ExactPoolWindowKeyKind(kind models.Kind) bool {
+	if !integrations.WindowKindEvictable(kind) {
+		return false
+	}
+	switch kind {
+	case models.HTTP, models.MySQL, models.DNS:
+		return true
+	default:
+		return false
+	}
+}
+
+// ExactPoolKeyPagedKind reports whether kind may stay lazily off-heap on
+// ExactPoolWindow: either a built-in window-key-paged kind (HTTP, MySQL, DNS)
+// or a kind opted in via integrations.RegisterExactPoolRequestKeyKind whose
+// parser registers models.RegisterRequestKeys and fetches via WindowBackstop
+// using the existing request-key index (no second index).
+func ExactPoolKeyPagedKind(kind models.Kind) bool {
+	if ExactPoolWindowKeyKind(kind) {
+		return true
+	}
+	return integrations.ExactPoolRequestKeyKind(kind) && models.HasRequestKeys(kind)
+}
+
+// NewExactPoolWindow builds a bounded lazy pool window over store for the
+// given outside-test/worker pool names (and optionally pre-cutoff startup
+// entries when preCutoffOffHeap is true). Store is finalized on creation.
+func NewExactPoolWindow(store *DiskMocks, budgetBytes int64, poolNames []string, preCutoffOffHeap bool, cutoff time.Time, logger *zap.Logger) (*ExactPoolWindow, error) {
+	if store == nil {
+		return nil, fmt.Errorf("exact pool window: nil disk store")
+	}
+	store.Finalize()
+	if budgetBytes <= 0 {
+		budgetBytes = 32 << 20
+	}
+	nameSet := make(map[string]struct{}, len(poolNames))
+	for _, n := range poolNames {
+		if n != "" {
+			nameSet[n] = struct{}{}
+		}
+	}
+	var cutNano int64
+	if preCutoffOffHeap && !cutoff.IsZero() {
+		cutNano = cutoff.UnixNano()
+	}
+	return &ExactPoolWindow{
+		store:            store,
+		budgetBytes:      budgetBytes,
+		logger:           logger,
+		totalCount:       store.Len(),
+		maxFullSortOrder: store.MaxFullSortOrder(),
+		bootEpochs:       store.bootEpochSnapshot(),
+		preCutoffOffHeap: preCutoffOffHeap,
+		cutoffNano:       cutNano,
+		poolNames:        nameSet,
+		pinnedKinds:      make(map[models.Kind]bool),
+		resident:         make(map[uint32]poolWindowRec),
+		residentByName:   make(map[string]uint32),
+		residentByKind:   make(map[models.Kind]int),
+		completeKeys:     make(map[string]struct{}),
+		giantKeys:        make(map[string]struct{}),
+	}, nil
+}
+
+// BeginCall acquires the in-flight eviction guard and returns a one-shot
+// release func. When the last in-flight call finishes and a ResetAdmitted
+// call was deferred while calls were in flight, the release drains it.
+func (w *ExactPoolWindow) BeginCall() func() {
+	w.inFlight.Add(1)
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			if w.inFlight.Add(-1) == 0 && w.hasPendingReset.Load() {
+				w.drainPendingReset()
+			}
+		})
+	}
+}
+
+func (w *ExactPoolWindow) drainPendingReset() {
+	w.mu.Lock()
+	if !w.pendingReset || w.inFlight.Load() > 0 {
+		w.mu.Unlock()
+		return
+	}
+	mgr := w.pendingResetMgr
+	w.pendingReset = false
+	w.pendingResetMgr = nil
+	w.hasPendingReset.Store(false)
+	w.mu.Unlock()
+	if mgr != nil {
+		w.ResetAdmitted(mgr)
+	}
+}
+
+// InFlight returns the number of matcher calls holding the in-flight guard.
+func (w *ExactPoolWindow) InFlight() int64 { return w.inFlight.Load() }
+
+// MaxStartupBootEpoch returns the highest positive recorded boot epoch in the
+// backing store before cutoff, lock-free after construction.
+func (w *ExactPoolWindow) MaxStartupBootEpoch(cutoff time.Time, kind models.Kind, keys ...string) int {
+	if w == nil {
+		return 0
+	}
+	return w.bootEpochs.maxBefore(cutoff, kind, keys...)
+}
+
+// Kinds returns the mock kinds present in the backing store.
+func (w *ExactPoolWindow) Kinds() []models.Kind {
+	if w == nil || w.store == nil {
+		return nil
+	}
+	return w.store.KindsPresent()
+}
+
+// KindActive reports whether kind currently has active key-paged on-demand
+// windowing in this pool window.
+func (w *ExactPoolWindow) KindActive(kind models.Kind) bool {
+	if !w.published.Load() || !ExactPoolKeyPagedKind(kind) {
+		return false
+	}
+	if w.store.CountByKind(kind) == 0 {
+		return false
+	}
+	w.mu.Lock()
+	pinned := w.pinnedKinds[kind]
+	w.mu.Unlock()
+	return !pinned
+}
+
+// TotalByKind returns the total number of mocks of kind in the backing store.
+func (w *ExactPoolWindow) TotalByKind(kind models.Kind) int {
+	if w == nil || w.store == nil {
+		return 0
+	}
+	return w.store.CountByKind(kind)
+}
+
+// MissAnnotation reports loaded-vs-total counts when kind still has off-heap
+// mocks in this pool window.
+func (w *ExactPoolWindow) MissAnnotation(kind models.Kind) string {
+	total := w.store.CountByKind(kind)
+	w.mu.Lock()
+	res := w.residentByKind[kind]
+	w.mu.Unlock()
+	if total <= 0 || res >= total {
+		return ""
+	}
+	return fmt.Sprintf("closest among %d loaded of %d pool mocks", res, total)
+}
+
+// MissAnnotationForProtocol resolves protocol (exact models.Kind or
+// case-insensitive match against active window kinds) and returns its
+// loaded-vs-total pool annotation for protocol-agnostic miss logs.
+func (w *ExactPoolWindow) MissAnnotationForProtocol(protocol string) string {
+	if w == nil || w.store == nil || protocol == "" {
+		return ""
+	}
+	if ann := w.MissAnnotation(models.Kind(protocol)); ann != "" {
+		return ann
+	}
+	for _, k := range w.Kinds() {
+		if strings.EqualFold(string(k), protocol) {
+			return w.MissAnnotation(k)
+		}
+	}
+	return ""
+}
+
+// HasDeferredGiantCohort reports whether any of keys for kind was deferred
+// because its cohort exceeded giantCohortThreshold.
+func (w *ExactPoolWindow) HasDeferredGiantCohort(kind models.Kind, keys ...string) bool {
+	if !w.published.Load() || len(keys) == 0 || !ExactPoolKeyPagedKind(kind) {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.pinnedKinds[kind] {
+		return false
+	}
+	for _, k := range keys {
+		if k == "" {
+			continue
+		}
+		ck := string(kind) + "\x00" + k
+		if _, giant := w.giantKeys[ck]; giant {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *ExactPoolWindow) hasPoolEntry(name string, placeTsNano int64) bool {
+	if name != "" {
+		if _, ok := w.poolNames[name]; ok {
+			return true
+		}
+	}
+	if w.preCutoffOffHeap {
+		return placeTsNano == 0 || placeTsNano < w.cutoffNano
+	}
+	return false
+}
+
+func visibleInOpenTest(v *exactView, name string) bool {
+	if v == nil || v.test == "" {
+		return true
+	}
+	if v.isWorker(name) {
+		return true
+	}
+	if v.bg != nil && v.bg.inPool(name) {
+		return true
+	}
+	if v.declared != nil && v.declared.has(name) {
+		return true
+	}
+	return false
+}
+
+func startupHasName(m *MockManager, name string) bool {
+	if name == "" {
+		return false
+	}
+	m.treesMu.RLock()
+	st := m.startup
+	m.treesMu.RUnlock()
+	if st == nil {
+		return false
+	}
+	return st.findByName(name) != nil
+}
+
+func stampPoolWindowMock(mk *models.Mock, globalIdx int, setGen uint64) {
+	mk.TestModeInfo.StagedSet = setGen
+	mk.TestModeInfo.ID = poolWindowIDBase + globalIdx
+	if mk.TestModeInfo.SortOrder == 0 {
+		mk.TestModeInfo.SortOrder = poolWindowSortBase + int64(globalIdx) + 1
+	} else if mk.TestModeInfo.SortOrder < poolWindowSortBase {
+		mk.TestModeInfo.SortOrder += poolWindowSortBase
+	}
+	mk.MarkPooled()
+}
+
+func poolWindowRawGlobalIdx(id int) int {
+	if id >= poolWindowIDBase {
+		return id - poolWindowIDBase
+	}
+	return id
+}
+
+// isActiveFor reports whether w is still the published ExactPoolWindow
+// currently attached to m. Checked before disk I/O and re-verified under
+// m.treesMu.Lock so a detached window from an earlier set can never mutate a
+// newer set's trees or outside-pool state.
+func (w *ExactPoolWindow) isActiveFor(m *MockManager) bool {
+	return w != nil && m != nil && w.published.Load() && m.poolWin.Load() == w
+}
+
+// EnsureCohort admits every off-heap outside-pool mock of kind indexed under
+// keys (up to giantCohortThreshold per key) into MockManager.startup using
+// m.activeReadView(). Cohorts larger than giantCohortThreshold are marked in
+// giantKeys for transient streaming via StreamOffHeapCohort.
+func (w *ExactPoolWindow) EnsureCohort(m *MockManager, kind models.Kind, keys ...string) error {
+	if m == nil {
+		return nil
+	}
+	return w.EnsureCohortIn(m, m.activeReadView(), kind, keys...)
+}
+
+// EnsureCohortIn admits every off-heap outside-pool mock of kind indexed under
+// keys visible in v (the call's read view, such as heldScope.readView() or
+// MockManager.activeReadView()) into MockManager.startup.
+func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind models.Kind, keys ...string) error {
+	if !w.isActiveFor(m) || len(keys) == 0 || !ExactPoolKeyPagedKind(kind) {
+		return nil
+	}
+	if v == nil {
+		return nil
+	}
+	w.mu.Lock()
+	if !w.isActiveFor(m) || w.pinnedKinds[kind] {
+		w.mu.Unlock()
+		return nil
+	}
+	setGen := m.setGen.Load()
+	pubGen := w.publishGen.Load()
+	var missingKeys []string
+	var missingComposite []string
+	for _, k := range keys {
+		if k == "" {
+			continue
+		}
+		ck := string(kind) + "\x00" + k
+		if _, done := w.completeKeys[ck]; done {
+			continue
+		}
+		if _, giant := w.giantKeys[ck]; giant {
+			continue
+		}
+		missingKeys = append(missingKeys, k)
+		missingComposite = append(missingComposite, ck)
+	}
+	w.mu.Unlock()
+	if len(missingKeys) == 0 {
+		return nil
+	}
+
+	useReqKeys := !ExactPoolWindowKeyKind(kind) && integrations.ExactPoolRequestKeyKind(kind)
+	var unionIdxs []uint32
+	var admittedComposite []string
+	var deferredGiant []string
+	for i, k := range missingKeys {
+		w.keyLookupCount.Add(1)
+		var idxs []uint32
+		if useReqKeys {
+			var err error
+			idxs, err = w.store.LookupRequestKeyGlobalIdxs(kind, []string{k})
+			if err != nil {
+				return err
+			}
+			if len(idxs) == 0 {
+				admittedComposite = append(admittedComposite, missingComposite[i])
+				continue
+			}
+		} else {
+			sum, err := w.store.WindowKeySummary(k)
+			if err != nil {
+				return err
+			}
+			if sum.TotalCount == 0 {
+				admittedComposite = append(admittedComposite, missingComposite[i])
+				continue
+			}
+			// Fast path inside an open test when no outside-pool, worker,
+			// background, or declared sessionCall recordings are visible at
+			// all: zero eligible pool entries exist, so never flag giant or
+			// scan disk metadata.
+			if v.test != "" && len(v.pool) == 0 && v.workerCount() == 0 && v.bg == nil && v.declared == nil && !w.preCutoffOffHeap {
+				continue
+			}
+			idxs, err = w.store.LookupWindowKeyGlobalIdxs(k)
+			if err != nil {
+				return err
+			}
+		}
+		// Count only outside-pool entries (never test-owned mocks) against
+		// giantCohortThreshold so large test-owned routes never force the
+		// giant path, while genuine >4,096 outside-pool cohorts defer once in
+		// w.giantKeys without bulk-admitting thousands of gap mocks mid-test.
+		keyPartial := false
+		poolCount := 0
+		keyGiant := false
+		var keyIdxs []uint32
+		for _, g := range idxs {
+			meta, ok, mErr := w.store.LookupEntryMetaAt(int(g))
+			if mErr != nil {
+				return mErr
+			}
+			if !ok || meta.Kind != kind {
+				continue
+			}
+			if !w.hasPoolEntry(meta.Name, meta.PlaceTsNano) {
+				continue
+			}
+			poolCount++
+			if poolCount > giantCohortThreshold {
+				keyGiant = true
+				break
+			}
+			if v.test != "" && !visibleInOpenTest(v, meta.Name) {
+				keyPartial = true
+				continue
+			}
+			if startupHasName(m, meta.Name) {
+				continue
+			}
+			keyIdxs = append(keyIdxs, g)
+		}
+		if keyGiant {
+			deferredGiant = append(deferredGiant, missingComposite[i])
+			continue
+		}
+		unionIdxs = append(unionIdxs, keyIdxs...)
+		if !keyPartial {
+			admittedComposite = append(admittedComposite, missingComposite[i])
+		}
+	}
+
+	if len(deferredGiant) > 0 {
+		w.mu.Lock()
+		if w.isActiveFor(m) && m.setGen.Load() == setGen && w.publishGen.Load() == pubGen {
+			for _, ck := range deferredGiant {
+				w.giantKeys[ck] = struct{}{}
+			}
+		}
+		w.mu.Unlock()
+	}
+	if len(unionIdxs) > 1 {
+		slices.Sort(unionIdxs)
+		unionIdxs = slices.Compact(unionIdxs)
+	}
+
+	w.mu.Lock()
+	if w.pinnedKinds[kind] {
+		w.mu.Unlock()
+		return nil
+	}
+	var toDecode []uint32
+	for _, g := range unionIdxs {
+		if _, ok := w.resident[g]; !ok {
+			toDecode = append(toDecode, g)
+		}
+	}
+	w.mu.Unlock()
+
+	var decoded []IndexedMock
+	if len(toDecode) > 0 {
+		var err error
+		decoded, err = w.store.LoadGlobalIdxsWithIdx(toDecode)
+		if err != nil {
+			return err
+		}
+	}
+
+	w.mu.Lock()
+	if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen || w.pinnedKinds[kind] {
+		w.mu.Unlock()
+		return nil
+	}
+	m.treesMu.Lock()
+	if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
+		m.treesMu.Unlock()
+		w.mu.Unlock()
+		return nil
+	}
+	var newEntries []treeBatchEntry
+	for _, im := range decoded {
+		ug := uint32(im.GlobalIdx)
+		if _, already := w.resident[ug]; already {
+			continue
+		}
+		if im.Mock == nil || im.Mock.Kind != kind {
+			continue
+		}
+		if im.Mock.Name != "" {
+			if _, dup := w.residentByName[im.Mock.Name]; dup {
+				continue
+			}
+		}
+		stampPoolWindowMock(im.Mock, im.GlobalIdx, setGen)
+		est := estimateDecodedMockBytes(im.Mock)
+		w.resident[ug] = poolWindowRec{
+			globalIdx: ug,
+			name:      im.Mock.Name,
+			kind:      im.Mock.Kind,
+			key:       im.Mock.TestModeInfo,
+			estBytes:  est,
+		}
+		if im.Mock.Name != "" {
+			w.residentByName[im.Mock.Name] = ug
+		}
+		w.residentByKind[im.Mock.Kind]++
+		w.residentBytes += est
+		w.residentBytesAtom.Store(w.residentBytes)
+		w.admitOrder = append(w.admitOrder, ug)
+		newEntries = append(newEntries, treeBatchEntry{key: im.Mock.TestModeInfo, mk: im.Mock})
+	}
+	for _, ck := range admittedComposite {
+		w.completeKeys[ck] = struct{}{}
+	}
+	if len(newEntries) > 0 {
+		w.admitCount.Add(int64(len(newEntries)))
+		if m.startup == nil {
+			m.startup = NewTreeDb(customComparator)
+		}
+		if m.tierNameIndexEnabled.Load() {
+			m.startup.enableNameIndex()
+		}
+		m.startup.insertBatchIncremental(newEntries)
+		if kind == models.DNS {
+			for _, e := range newEntries {
+				m.appendStatelessDNSLocked(e.mk)
+			}
+		}
+		m.notePoolWindowAdmitted(newEntries)
+	}
+	m.treesMu.Unlock()
+	w.mu.Unlock()
+
+	if len(newEntries) > 0 {
+		pkg.UpdateSortCounterIfHigher(w.maxFullSortOrder)
+		m.bumpRevisionKind(kind)
+		m.bumpSessionKind(kind)
+		m.bumpOutsidePoolRevisionKind(kind)
+	}
+	return nil
+}
+
+// StreamOffHeapCohort streams off-heap outside-pool mocks for deferred giant
+// cohorts (or coarse-key fallback scans) in bounded chunks using
+// m.activeReadView() without inserting them into m.startup.
+func (w *ExactPoolWindow) StreamOffHeapCohort(m *MockManager, kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
+	if m == nil {
+		return nil
+	}
+	return w.StreamOffHeapCohortIn(m, m.activeReadView(), kind, keys, chunkSize, visit)
+}
+
+// StreamOffHeapCohortIn streams off-heap outside-pool mocks visible in v (the
+// call's read view) for deferred giant cohorts in bounded chunks without
+// inserting them into m.startup.
+func (w *ExactPoolWindow) StreamOffHeapCohortIn(m *MockManager, v *exactView, kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
+	if !w.isActiveFor(m) || len(keys) == 0 || !ExactPoolKeyPagedKind(kind) {
+		return nil
+	}
+	if v == nil {
+		return nil
+	}
+	if chunkSize <= 0 {
+		chunkSize = 2048
+	}
+	w.mu.Lock()
+	if !w.isActiveFor(m) || w.pinnedKinds[kind] {
+		w.mu.Unlock()
+		return nil
+	}
+	setGen := m.setGen.Load()
+	pubGen := w.publishGen.Load()
+	var missingKeys []string
+	for _, k := range keys {
+		if k == "" {
+			continue
+		}
+		ck := string(kind) + "\x00" + k
+		if _, done := w.completeKeys[ck]; !done {
+			missingKeys = append(missingKeys, k)
+		}
+	}
+	w.mu.Unlock()
+	if len(missingKeys) == 0 {
+		return nil
+	}
+
+	useReqKeys := !ExactPoolWindowKeyKind(kind) && integrations.ExactPoolRequestKeyKind(kind)
+	var unionIdxs []uint32
+	if useReqKeys {
+		idxs, err := w.store.LookupRequestKeyGlobalIdxs(kind, missingKeys)
+		if err != nil {
+			return err
+		}
+		unionIdxs = idxs
+	} else {
+		for _, k := range missingKeys {
+			idxs, err := w.store.LookupWindowKeyGlobalIdxs(k)
+			if err != nil {
+				return err
+			}
+			unionIdxs = append(unionIdxs, idxs...)
+		}
+	}
+	if len(unionIdxs) == 0 {
+		return nil
+	}
+	if len(unionIdxs) > 1 {
+		slices.Sort(unionIdxs)
+		unionIdxs = slices.Compact(unionIdxs)
+	}
+
+	w.mu.Lock()
+	var offIdxs []uint32
+	for _, g := range unionIdxs {
+		if _, ok := w.resident[g]; !ok {
+			offIdxs = append(offIdxs, g)
+		}
+	}
+	w.mu.Unlock()
+	if len(offIdxs) == 0 {
+		return nil
+	}
+
+	var batch []uint32
+	for _, g := range offIdxs {
+		if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
+			return nil
+		}
+		meta, ok, err := w.store.LookupEntryMetaAt(int(g))
+		if err != nil {
+			return err
+		}
+		if !ok || meta.Kind != kind || !w.hasPoolEntry(meta.Name, meta.PlaceTsNano) {
+			continue
+		}
+		if v.test != "" && !visibleInOpenTest(v, meta.Name) {
+			continue
+		}
+		if startupHasName(m, meta.Name) {
+			continue
+		}
+		batch = append(batch, g)
+		if len(batch) >= chunkSize {
+			decoded, err := w.store.LoadGlobalIdxsWithIdx(batch)
+			batch = batch[:0]
+			if err != nil {
+				return err
+			}
+			if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
+				return nil
+			}
+			chunk := make([]*models.Mock, 0, len(decoded))
+			for _, im := range decoded {
+				if im.Mock == nil || im.Mock.Kind != kind {
+					continue
+				}
+				stampPoolWindowMock(im.Mock, im.GlobalIdx, setGen)
+				chunk = append(chunk, im.Mock)
+			}
+			if len(chunk) > 0 && !visit(chunk) {
+				return nil
+			}
+		}
+	}
+	if len(batch) > 0 {
+		decoded, err := w.store.LoadGlobalIdxsWithIdx(batch)
+		if err != nil {
+			return err
+		}
+		if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
+			return nil
+		}
+		chunk := make([]*models.Mock, 0, len(decoded))
+		for _, im := range decoded {
+			if im.Mock == nil || im.Mock.Kind != kind {
+				continue
+			}
+			stampPoolWindowMock(im.Mock, im.GlobalIdx, setGen)
+			chunk = append(chunk, im.Mock)
+		}
+		if len(chunk) > 0 {
+			visit(chunk)
+		}
+	}
+	return nil
+}
+
+// AdmitServedMock inserts one giant-cohort served mock into m.startup so
+// consume and tracking match normal resident mocks.
+func (w *ExactPoolWindow) AdmitServedMock(m *MockManager, mk *models.Mock) error {
+	if !w.isActiveFor(m) || mk == nil {
+		return nil
+	}
+	g := poolWindowRawGlobalIdx(mk.TestModeInfo.ID)
+	if g < 0 || g >= w.totalCount {
+		return nil
+	}
+	ug := uint32(g)
+	w.mu.Lock()
+	if !w.isActiveFor(m) {
+		w.mu.Unlock()
+		return nil
+	}
+	setGen := m.setGen.Load()
+	pubGen := w.publishGen.Load()
+	if _, already := w.resident[ug]; already {
+		w.mu.Unlock()
+		return nil
+	}
+	w.mu.Unlock()
+
+	meta, ok, err := w.store.LookupEntryMetaAt(g)
+	if err != nil || !ok || meta.Name != mk.Name || meta.Kind != mk.Kind {
+		return nil
+	}
+	if !w.hasPoolEntry(meta.Name, meta.PlaceTsNano) {
+		return nil
+	}
+
+	w.mu.Lock()
+	if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
+		w.mu.Unlock()
+		return nil
+	}
+	if _, already := w.resident[ug]; already {
+		w.mu.Unlock()
+		return nil
+	}
+	m.treesMu.Lock()
+	if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
+		m.treesMu.Unlock()
+		w.mu.Unlock()
+		return nil
+	}
+	stampPoolWindowMock(mk, g, setGen)
+	est := estimateDecodedMockBytes(mk)
+	w.resident[ug] = poolWindowRec{
+		globalIdx: ug,
+		name:      mk.Name,
+		kind:      mk.Kind,
+		key:       mk.TestModeInfo,
+		estBytes:  est,
+	}
+	if mk.Name != "" {
+		w.residentByName[mk.Name] = ug
+	}
+	w.residentByKind[mk.Kind]++
+	w.residentBytes += est
+	w.residentBytesAtom.Store(w.residentBytes)
+	w.admitOrder = append(w.admitOrder, ug)
+	w.admitCount.Add(1)
+
+	entry := []treeBatchEntry{{key: mk.TestModeInfo, mk: mk}}
+	if m.startup == nil {
+		m.startup = NewTreeDb(customComparator)
+	}
+	if m.tierNameIndexEnabled.Load() {
+		m.startup.enableNameIndex()
+	}
+	m.startup.insertBatchIncremental(entry)
+	if mk.Kind == models.DNS {
+		m.appendStatelessDNSLocked(mk)
+	}
+	m.notePoolWindowAdmitted(entry)
+	m.treesMu.Unlock()
+	w.mu.Unlock()
+
+	pkg.UpdateSortCounterIfHigher(w.maxFullSortOrder)
+	m.bumpRevisionKind(mk.Kind)
+	m.bumpSessionKind(mk.Kind)
+	m.bumpOutsidePoolRevisionKind(mk.Kind)
+	return nil
+}
+
+// UpdateAdmitted updates an ExactPoolWindow-admitted mock in m.startup and
+// refreshes its tracked tree key in w.resident so session-lifetime updates
+// succeed without leaking into m.unfiltered and future evictions stay exact.
+func (w *ExactPoolWindow) UpdateAdmitted(m *MockManager, old, new *models.Mock) bool {
+	if !w.isActiveFor(m) || old == nil || new == nil {
+		return false
+	}
+	g := poolWindowRawGlobalIdx(old.TestModeInfo.ID)
+	if g < 0 || g >= w.totalCount {
+		return false
+	}
+	ug := uint32(g)
+	w.mu.Lock()
+	rec, ok := w.resident[ug]
+	if !ok || rec.name != old.Name {
+		w.mu.Unlock()
+		return false
+	}
+	m.treesMu.Lock()
+	if !w.isActiveFor(m) {
+		m.treesMu.Unlock()
+		w.mu.Unlock()
+		return false
+	}
+	updated := false
+	if m.startup != nil {
+		if m.startup.update(old.TestModeInfo, new.TestModeInfo, new, *old) {
+			updated = true
+		} else if rec.key != old.TestModeInfo && m.startup.update(rec.key, new.TestModeInfo, new, *old) {
+			updated = true
+		}
+	}
+	if updated {
+		rec.key = new.TestModeInfo
+		rec.kind = new.Kind
+		w.resident[ug] = rec
+		if old.Kind == models.DNS {
+			_ = m.swapStatelessDNSLocked(old, new)
+		}
+		if st := m.exact.outside.cur.Load(); st != nil && st.epoch == m.stagingEpoch.Load() && new.Name != "" {
+			if st.staged[new.Name] == nil {
+				st.admitted.Store(new.Name, new)
+			}
+		}
+	}
+	m.treesMu.Unlock()
+	w.mu.Unlock()
+	return updated
+}
+
+// ResolveOffHeap verifies and decodes an off-heap pool mock for
+// resolveOutsideStagedIn when a giant-cohort streamed mock is consumed before
+// AdmitServedMock ran.
+func (w *ExactPoolWindow) ResolveOffHeap(mk *models.Mock) (*models.Mock, bool) {
+	if w == nil || !w.published.Load() || w.store == nil || mk == nil || mk.TestModeInfo.ID < 0 {
+		return nil, false
+	}
+	g := poolWindowRawGlobalIdx(mk.TestModeInfo.ID)
+	meta, ok, err := w.store.LookupEntryMetaAt(g)
+	if err != nil || !ok || meta.Name != mk.Name || meta.Kind != mk.Kind {
+		return nil, false
+	}
+	if !w.hasPoolEntry(meta.Name, meta.PlaceTsNano) {
+		return nil, false
+	}
+	if meta.ReqTsNano != 0 && mk.Spec.ReqTimestampMock.UnixNano() != meta.ReqTsNano {
+		return nil, false
+	}
+	decoded, err := w.store.DecodeOffHeapMeta(meta)
+	if err != nil || decoded == nil {
+		return nil, false
+	}
+	return decoded, true
+}
+
+// PinKind loads all remaining off-heap pool mocks of kind into m.startup and
+// pins kind for the rest of the set (for example when urlNoise or envrewrite
+// is active on HTTP/1).
+func (w *ExactPoolWindow) PinKind(m *MockManager, kind models.Kind, reason string) error {
+	if !w.isActiveFor(m) {
+		return nil
+	}
+	w.mu.Lock()
+	if !w.isActiveFor(m) || w.pinnedKinds[kind] {
+		w.mu.Unlock()
+		return nil
+	}
+	setGen := m.setGen.Load()
+	pubGen := w.publishGen.Load()
+	w.mu.Unlock()
+
+	allKind, err := w.store.LoadKindWithIdx(kind)
+	if err != nil {
+		return err
+	}
+	w.mu.Lock()
+	if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen || w.pinnedKinds[kind] {
+		w.mu.Unlock()
+		return nil
+	}
+	m.treesMu.Lock()
+	if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
+		m.treesMu.Unlock()
+		w.mu.Unlock()
+		return nil
+	}
+	w.pinnedKinds[kind] = true
+	var newEntries []treeBatchEntry
+	for _, im := range allKind {
+		if im.Mock == nil || im.Mock.Kind != kind {
+			continue
+		}
+		if !w.hasPoolEntry(im.Mock.Name, models.PlaceOf(im.Mock).UnixNano()) {
+			continue
+		}
+		ug := uint32(im.GlobalIdx)
+		if _, already := w.resident[ug]; already {
+			continue
+		}
+		if im.Mock.Name != "" {
+			if _, dup := w.residentByName[im.Mock.Name]; dup {
+				continue
+			}
+			if m.startup != nil && m.startup.findByName(im.Mock.Name) != nil {
+				continue
+			}
+		}
+		stampPoolWindowMock(im.Mock, im.GlobalIdx, setGen)
+		est := estimateDecodedMockBytes(im.Mock)
+		w.resident[ug] = poolWindowRec{
+			globalIdx: ug,
+			name:      im.Mock.Name,
+			kind:      im.Mock.Kind,
+			key:       im.Mock.TestModeInfo,
+			estBytes:  est,
+		}
+		if im.Mock.Name != "" {
+			w.residentByName[im.Mock.Name] = ug
+		}
+		w.residentByKind[im.Mock.Kind]++
+		w.residentBytes += est
+		w.residentBytesAtom.Store(w.residentBytes)
+		newEntries = append(newEntries, treeBatchEntry{key: im.Mock.TestModeInfo, mk: im.Mock})
+	}
+	if len(newEntries) > 0 {
+		w.admitCount.Add(int64(len(newEntries)))
+		if m.startup == nil {
+			m.startup = NewTreeDb(customComparator)
+		}
+		if m.tierNameIndexEnabled.Load() {
+			m.startup.enableNameIndex()
+		}
+		m.startup.insertBatchIncremental(newEntries)
+		if kind == models.DNS {
+			for _, e := range newEntries {
+				m.appendStatelessDNSLocked(e.mk)
+			}
+		}
+		m.notePoolWindowAdmitted(newEntries)
+	}
+	m.treesMu.Unlock()
+	if w.logger != nil {
+		w.logger.Info("exact pool window pinned kind resident for rest of set",
+			zap.String("kind", string(kind)),
+			zap.String("reason", reason),
+			zap.Int("admitted", len(newEntries)))
+	}
+	w.mu.Unlock()
+
+	if len(newEntries) > 0 {
+		pkg.UpdateSortCounterIfHigher(w.maxFullSortOrder)
+		m.bumpRevisionKind(kind)
+		m.bumpSessionKind(kind)
+		m.bumpOutsidePoolRevisionKind(kind)
+	}
+	return nil
+}
+
+// resetAdmittedStateLocked clears ExactPoolWindow's resident/key caches and
+// any deferred reset state. Caller must hold w.mu.
+func (w *ExactPoolWindow) resetAdmittedStateLocked() {
+	w.pendingReset = false
+	w.pendingResetMgr = nil
+	w.hasPendingReset.Store(false)
+	clear(w.resident)
+	clear(w.residentByName)
+	clear(w.residentByKind)
+	w.residentBytes = 0
+	w.residentBytesAtom.Store(0)
+	w.admitOrder = w.admitOrder[:0]
+	clear(w.completeKeys)
+	clear(w.giantKeys)
+	clear(w.pinnedKinds)
+}
+
+// ResetAdmittedStateOnly clears ExactPoolWindow's resident/key caches when
+// MockManager replaces m.startup from its initial eager startupInit slice
+// (e.g. RearmAppStart or a fresh BaseTime staging) without touching m.startup.
+func (w *ExactPoolWindow) ResetAdmittedStateOnly() {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	w.resetAdmittedStateLocked()
+	w.publishGen.Add(1)
+	w.mu.Unlock()
+}
+
+// ResetAdmitted drops all lazily admitted mocks from m.startup, DNS
+// statelessUnfiltered, and outsideState.admitted while keeping ExactPoolWindow
+// published and active. Used by loadKeptLearning on retry cycles so subsequent
+// on-demand decodes pick up disk.SetOnLoad(kept.Into) without detaching poolWin.
+//
+// If a matcher call is in flight (w.inFlight > 0), the reset is deferred and
+// drained automatically when the last BeginCall release drops inFlight to 0 so
+// active calls never see admitted mocks disappear mid-match.
+func (w *ExactPoolWindow) ResetAdmitted(m *MockManager) {
+	if !w.isActiveFor(m) {
+		return
+	}
+	w.mu.Lock()
+	if w.inFlight.Load() > 0 {
+		w.pendingReset = true
+		w.pendingResetMgr = m
+		w.hasPendingReset.Store(true)
+		// Re-check after publishing hasPendingReset so a concurrent BeginCall
+		// release that just decremented inFlight to 0 cannot miss the flag.
+		if w.inFlight.Load() > 0 {
+			w.evictionDeferredCount.Add(1)
+			w.mu.Unlock()
+			return
+		}
+		w.pendingReset = false
+		w.pendingResetMgr = nil
+		w.hasPendingReset.Store(false)
+	} else if w.pendingReset {
+		w.pendingReset = false
+		w.pendingResetMgr = nil
+		w.hasPendingReset.Store(false)
+	}
+	var evictKeys []models.TestModeInfo
+	var evictNames []string
+	var evictDNSNames map[string]struct{}
+	touched := make(map[models.Kind]struct{})
+	for _, rec := range w.resident {
+		evictKeys = append(evictKeys, rec.key)
+		if rec.name != "" {
+			evictNames = append(evictNames, rec.name)
+		}
+		if rec.kind == models.DNS && rec.name != "" {
+			if evictDNSNames == nil {
+				evictDNSNames = make(map[string]struct{})
+			}
+			evictDNSNames[rec.name] = struct{}{}
+		}
+		touched[rec.kind] = struct{}{}
+	}
+	if fn := w.beforeResetAdmittedBumpLockedHook; fn != nil {
+		fn()
+	}
+	w.resetAdmittedStateLocked()
+	w.publishGen.Add(1)
+	removedFromMgr := false
+	if len(evictKeys) > 0 && m != nil {
+		m.treesMu.Lock()
+		if w.isActiveFor(m) {
+			if m.startup != nil {
+				m.startup.removeBatchIncremental(evictKeys)
+			}
+			if len(evictDNSNames) > 0 {
+				if km := m.statelessUnfiltered[models.DNS]; km != nil {
+					for dk, list := range km {
+						out := list[:0]
+						for _, mk := range list {
+							if mk == nil {
+								continue
+							}
+							if _, drop := evictDNSNames[mk.Name]; drop {
+								continue
+							}
+							out = append(out, mk)
+						}
+						if len(out) == 0 {
+							delete(km, dk)
+						} else {
+							km[dk] = out
+						}
+					}
+				}
+			}
+			m.forgetPoolWindowAdmitted(evictNames)
+			removedFromMgr = true
+		}
+		m.treesMu.Unlock()
+	}
+	w.mu.Unlock()
+
+	if removedFromMgr {
+		for k := range touched {
+			m.bumpRevisionKind(k)
+			m.bumpSessionKind(k)
+			m.bumpOutsidePoolRevisionKind(k)
+		}
+	}
+}
+
+// defaultKeyedBackgroundChunk is the bounded batch size decoded at a time when
+// streaming off-heap key-paged background recordings for miss classification.
+const defaultKeyedBackgroundChunk = 256
+
+// prevReqTimeBefore returns the request timestamp of the latest prior
+// non-protocol-phase entry in w.store sent strictly before cur and not
+// answered after cur, using only compact metadata (zero disk mock decodes),
+// matching prevCallTracker so BackgroundRecording.From spans stay accurate for
+// overlapping parallel polls and bare-epoch tracking.
+func (w *ExactPoolWindow) prevReqTimeBefore(globalIdx int, cur time.Time) time.Time {
+	if w == nil || w.store == nil || cur.IsZero() || globalIdx <= 0 {
+		return time.Time{}
+	}
+	curNano := cur.UnixNano()
+	for prev := globalIdx - 1; prev >= 0; prev-- {
+		meta, ok, err := w.store.LookupEntryMetaAt(prev)
+		if err != nil || !ok {
+			break
+		}
+		if meta.ProtocolPhase || meta.ReqTsNano == 0 || meta.ReqTsNano >= curNano {
+			continue
+		}
+		if meta.ResTsNano != 0 && meta.ResTsNano > curNano {
+			continue
+		}
+		return time.Unix(0, meta.ReqTsNano).UTC()
+	}
+	return time.Time{}
+}
+
+// StreamBackgroundRecordingsByKeys streams off-heap background recordings of
+// kind matching any of keys (or all off-heap entries of kind when keys is
+// empty, e.g. under urlNoise or envrewrite) whose name passes allowName in
+// bounded chunks of chunkSize (default 256), populating BackgroundRecording.From
+// without mutating MockManager trees or retaining decoded mocks in RAM. Stops
+// immediately when ctx is cancelled or visit returns false.
+func (w *ExactPoolWindow) StreamBackgroundRecordingsByKeys(ctx context.Context, kind models.Kind, keys []string, chunkSize int, allowName func(string) bool, visit func([]models.BackgroundRecording) bool) {
+	if w == nil || w.store == nil || !ExactPoolKeyPagedKind(kind) || visit == nil {
+		return
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
+	if chunkSize <= 0 {
+		chunkSize = defaultKeyedBackgroundChunk
+	}
+	batch := make([]uint32, 0, chunkSize)
+	flush := func() bool {
+		if len(batch) == 0 {
+			return true
+		}
+		if ctx != nil && ctx.Err() != nil {
+			batch = batch[:0]
+			return false
+		}
+		slices.Sort(batch)
+		decoded, err := w.store.LoadGlobalIdxsWithIdx(batch)
+		batch = batch[:0]
+		if err != nil || len(decoded) == 0 {
+			return true
+		}
+		chunk := make([]models.BackgroundRecording, 0, len(decoded))
+		for _, im := range decoded {
+			if im.Mock == nil || im.Mock.Kind != kind {
+				continue
+			}
+			chunk = append(chunk, models.BackgroundRecording{
+				Mock: im.Mock,
+				From: w.prevReqTimeBefore(im.GlobalIdx, im.Mock.Spec.ReqTimestampMock),
+			})
+		}
+		if len(chunk) == 0 {
+			return true
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return false
+		}
+		return visit(chunk)
+	}
+	if len(keys) == 0 {
+		for g := 0; g < w.totalCount; g++ {
+			if ctx != nil && ctx.Err() != nil {
+				return
+			}
+			meta, ok, mErr := w.store.LookupEntryMetaAt(g)
+			if mErr != nil || !ok || meta.Kind != kind {
+				continue
+			}
+			if allowName != nil && !allowName(meta.Name) {
+				continue
+			}
+			batch = append(batch, uint32(g))
+			if len(batch) >= chunkSize {
+				if !flush() {
+					return
+				}
+			}
+		}
+		_ = flush()
+		return
+	}
+	useReqKeys := !ExactPoolWindowKeyKind(kind) && integrations.ExactPoolRequestKeyKind(kind)
+	seenIdx := make(map[uint32]struct{})
+	for _, k := range keys {
+		if ctx != nil && ctx.Err() != nil {
+			return
+		}
+		if k == "" {
+			continue
+		}
+		var idxs []uint32
+		var err error
+		if useReqKeys {
+			idxs, err = w.store.LookupRequestKeyGlobalIdxs(kind, []string{k})
+		} else {
+			idxs, err = w.store.LookupWindowKeyGlobalIdxs(k)
+		}
+		if err != nil || len(idxs) == 0 {
+			continue
+		}
+		for _, g := range idxs {
+			if ctx != nil && ctx.Err() != nil {
+				return
+			}
+			if _, dup := seenIdx[g]; dup {
+				continue
+			}
+			meta, ok, mErr := w.store.LookupEntryMetaAt(int(g))
+			if mErr != nil || !ok || meta.Kind != kind {
+				continue
+			}
+			if allowName != nil && !allowName(meta.Name) {
+				continue
+			}
+			seenIdx[g] = struct{}{}
+			batch = append(batch, g)
+			if len(batch) >= chunkSize {
+				if !flush() {
+					return
+				}
+			}
+		}
+	}
+	_ = flush()
+}
+
+// EvictOverBudget runs at view boundaries (outside round.mu) to LRU-evict
+// admitted pool mocks back down to budgetBytes when no matcher call is in
+// flight. Never evicts eagerly staged boot/pinned mocks or pinned kinds.
+func (w *ExactPoolWindow) EvictOverBudget(m *MockManager) {
+	if !w.isActiveFor(m) || w.residentBytesAtom.Load() <= w.budgetBytes || w.inFlight.Load() > 0 {
+		return
+	}
+	w.mu.Lock()
+	if !w.isActiveFor(m) || w.residentBytes <= w.budgetBytes || w.inFlight.Load() > 0 || len(w.admitOrder) == 0 {
+		w.mu.Unlock()
+		return
+	}
+	var evictKeys []models.TestModeInfo
+	var evictNames []string
+	var evictDNSNames map[string]struct{}
+	touched := make(map[models.Kind]struct{})
+	kept := w.admitOrder[:0]
+	for _, g := range w.admitOrder {
+		rec, alive := w.resident[g]
+		if !alive {
+			continue
+		}
+		if w.residentBytes > w.budgetBytes && !w.pinnedKinds[rec.kind] {
+			delete(w.resident, g)
+			if curG, ok := w.residentByName[rec.name]; ok && curG == g {
+				delete(w.residentByName, rec.name)
+			}
+			w.residentByKind[rec.kind]--
+			if w.residentByKind[rec.kind] <= 0 {
+				delete(w.residentByKind, rec.kind)
+			}
+			w.residentBytes -= rec.estBytes
+			evictKeys = append(evictKeys, rec.key)
+			if rec.name != "" {
+				evictNames = append(evictNames, rec.name)
+			}
+			if rec.kind == models.DNS && rec.name != "" {
+				if evictDNSNames == nil {
+					evictDNSNames = make(map[string]struct{})
+				}
+				evictDNSNames[rec.name] = struct{}{}
+			}
+			touched[rec.kind] = struct{}{}
+			continue
+		}
+		kept = append(kept, g)
+	}
+	w.admitOrder = kept
+	w.residentBytesAtom.Store(w.residentBytes)
+	removedFromMgr := false
+	if len(evictKeys) > 0 {
+		w.evictCount.Add(int64(len(evictKeys)))
+		w.completeKeys = make(map[string]struct{})
+		w.giantKeys = make(map[string]struct{})
+		m.treesMu.Lock()
+		if w.isActiveFor(m) {
+			if m.startup != nil {
+				m.startup.removeBatchIncremental(evictKeys)
+			}
+			if len(evictDNSNames) > 0 {
+				if km := m.statelessUnfiltered[models.DNS]; km != nil {
+					for dk, list := range km {
+						out := list[:0]
+						for _, mk := range list {
+							if mk == nil {
+								continue
+							}
+							if _, drop := evictDNSNames[mk.Name]; drop {
+								continue
+							}
+							out = append(out, mk)
+						}
+						if len(out) == 0 {
+							delete(km, dk)
+						} else {
+							km[dk] = out
+						}
+					}
+				}
+			}
+			m.forgetPoolWindowAdmitted(evictNames)
+			removedFromMgr = true
+		}
+		m.treesMu.Unlock()
+	}
+	w.mu.Unlock()
+
+	if removedFromMgr {
+		for k := range touched {
+			m.bumpRevisionKind(k)
+			m.bumpSessionKind(k)
+			m.bumpOutsidePoolRevisionKind(k)
+		}
+	}
+}

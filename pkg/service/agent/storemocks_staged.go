@@ -320,6 +320,7 @@ func (a *Agent) BeginStoreMocks(_ context.Context, req models.StoreMocksBeginReq
 		} else {
 			d.SetDiskFallbackBudget(diskStoreFallbackMemBudgetBytes(resBudget))
 			d.SetIndexBudget(resBudget.IndexBudgetBytes)
+			d.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
 			if capBytes := resBudget.BudgetBytes / 4; capBytes > 0 && capBytes < (128<<20) {
 				d.SetStartupCacheBudget(capBytes)
 			}

@@ -58,6 +58,65 @@ func (m *MockManager) RangeRecordedSetRequestsOnly(self integrations.MockMemDb, 
 	return m.rangeRecordedSet(kind, visit, true)
 }
 
+// RangeRecordedSetPinned implements integrations.RecordedSetPinnedRanger:
+// visits every resident mock of kind followed by every on-disk mock of kind
+// marked pinned by WindowKeyExtractor, skipping off-heap key-paged records.
+func (m *MockManager) RangeRecordedSetPinned(self integrations.MockMemDb, kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	if self != nil && self != integrations.MockMemDb(m) {
+		return false, nil
+	}
+	return m.rangeRecordedSetPinned(kind, visit)
+}
+
+func (m *MockManager) rangeRecordedSetPinned(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	if m.closed.Load() || !diskListsKind(kind) {
+		return false, nil
+	}
+	m.swapMu.RLock()
+	m.exact.ofKind.mu.Lock()
+	src := m.exact.ofKind.pinnedStaged
+	m.exact.ofKind.mu.Unlock()
+	var staged []*models.Mock
+	if src != nil {
+		staged = m.stagedOfKind(kind)
+	}
+	m.swapMu.RUnlock()
+	if src == nil {
+		return false, nil
+	}
+	type item struct {
+		name string
+		load func() (*models.Mock, error)
+	}
+	seen := make(map[string]bool, len(staged))
+	for _, mk := range staged {
+		seen[mk.Name] = true
+	}
+	var diskItems []item
+	usedIdx, err := src(kind, func(name string, load func() (*models.Mock, error)) bool {
+		if seen[name] {
+			return true
+		}
+		seen[name] = true
+		diskItems = append(diskItems, item{name: name, load: load})
+		return true
+	})
+	if err != nil || !usedIdx {
+		return false, err
+	}
+	for _, mk := range staged {
+		if !visit(mk.Name, func() (*models.Mock, error) { return mk, nil }) {
+			return true, nil
+		}
+	}
+	for _, it := range diskItems {
+		if !visit(it.name, it.load) {
+			return true, nil
+		}
+	}
+	return true, nil
+}
+
 func (m *MockManager) rangeRecordedSet(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool, requestsOnly bool) (bool, error) {
 	if m.closed.Load() || !diskListsKind(kind) {
 		return false, nil
@@ -282,6 +341,30 @@ func (h *heldScope) RangeRecordedSetRequestsOnly(self integrations.MockMemDb, ki
 	return h.rangeRecordedSet(kind, visit, true)
 }
 
+func (h *heldScope) RangeRecordedSetPinned(self integrations.MockMemDb, kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	if self != nil && self != integrations.MockMemDb(h) {
+		return false, nil
+	}
+	type seen struct {
+		name string
+		load func() (*models.Mock, error)
+	}
+	var all []seen
+	whole, err := h.rangeRecordedSetPinned(kind, func(name string, load func() (*models.Mock, error)) bool {
+		all = append(all, seen{name, load})
+		return true
+	})
+	if !whole || h.moved() {
+		return false, err
+	}
+	for _, s := range all {
+		if !visit(s.name, s.load) {
+			break
+		}
+	}
+	return true, nil
+}
+
 func (h *heldScope) rangeRecordedSet(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool, requestsOnly bool) (bool, error) {
 	type seen struct {
 		name string
@@ -428,6 +511,13 @@ func (s *scopedMockDb) RangeRecordedSetRequestsOnly(self integrations.MockMemDb,
 		return integrations.RangeRecordedSet(self, kind, visit)
 	}
 	return integrations.RangeRecordedSetRequestsOnly(s.MockMemDb, kind, visit)
+}
+
+func (s *scopedMockDb) RangeRecordedSetPinned(self integrations.MockMemDb, kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	if self != nil && self != integrations.MockMemDb(s) {
+		return false, nil
+	}
+	return integrations.RangeRecordedSetPinned(s.MockMemDb, kind, visit)
 }
 
 func (s *scopedMockDb) RangeAllRecordedSet(visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {

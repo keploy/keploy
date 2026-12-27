@@ -1084,6 +1084,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	// command's {Q, QM, QS} or {E, EM, ES} keys before Pass-1/Pass-2 reads.
 	var mysqlWinKeys []string
 	var giantMySQL bool
+	var exactGiantMySQL bool
 	if integrations.WindowKindActive(mockDb, models.MySQL) {
 		mysqlWinKeys = liveMySQLWindowKeys(req, decodeCtx)
 		if len(mysqlWinKeys) > 0 {
@@ -1091,6 +1092,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 				return nil, false, nil, err
 			}
 			giantMySQL = integrations.HasDeferredGiantCohort(mockDb, models.MySQL, mysqlWinKeys...)
+			exactGiantMySQL = integrations.HasDeferredGiantCohort(mockDb, models.MySQL, mysqlWinKeys[0])
 		}
 	}
 
@@ -1137,14 +1139,13 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	if !opts.outsideSet {
 		outsideSnap, outsideCache, outside, useOutsidePool = mysqlOutsidePool(mockDb)
 	} else if useOutsidePool {
-		if opts.hasInitOutsideSnap {
+		if opts.hasInitOutsideSnap && len(mysqlWinKeys) == 0 {
 			outsideSnap, outsideCache = opts.outsideSnap, opts.outsideCache
 		} else {
 			outsideSnap, _, outsideCache = getMySQLOutsideSnapshot(mockDb)
 		}
 	}
 	if useOutsidePool {
-		giantMySQL = false
 		if outsideSnap != nil {
 			outsideAheadMocks = outsideSnap.ahead
 			outsideAheadSet = outsideSnap.aheadSet
@@ -1630,7 +1631,18 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 				}
 			}
 			pool = merge(activeAhead, orderedPool, connectionTier)
-			if len(pool) == 0 {
+			if giantMySQL {
+				perTestTier = activeAhead
+				if st, sErr := mockDb.GetStartupMocks(); sErr == nil {
+					startupTier = st
+				}
+				if rs, rErr := mockDb.GetSessionScopedMocks(); rErr == nil {
+					resSessionTier = rs
+				} else {
+					resSessionTier = orderedPool
+				}
+			}
+			if len(pool) == 0 && !giantMySQL {
 				logger.Debug("the mysql mock pool is empty")
 			}
 			return nil
@@ -1787,7 +1799,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	// session tier through it, so that walk computes the keys of its own kind
 	// of command alone, once per staging.
 	keyReader, _ := mockDb.(integrations.SessionKeyReader)
-	if opts.fullScan || giantMySQL || useOutsidePool {
+	if opts.fullScan || exactGiantMySQL || useOutsidePool {
 		keyReader = nil
 	}
 	windowPass := !opts.fullScan && !useOutsidePool && windowActive &&
@@ -1844,7 +1856,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	// outsideKeyedPass uses the OutsidePoolRevision-cached per-command index
 	// so start-up and gap calls do not scan or merge a large pool per call.
 	outsideScanKey, outsideIdxKind := "", mysqlOutsideIdxNone
-	if useOutsidePool && !opts.fullScan && outsideSnap != nil {
+	if useOutsidePool && !opts.fullScan && !exactGiantMySQL && outsideSnap != nil {
 		switch req.Header.Type {
 		case sCOM_STMT_PREP:
 			outsideScanKey, outsideIdxKind = keyPrepare+liveStatement, mysqlOutsideIdxPrepared
@@ -4119,7 +4131,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			// every recording of this exact SQL statement; skip the full pool
 			// scan when no other recorded EXECUTE statement could match via
 			// dynamic table rename or reordered write columns.
-			(outsideKeyedPass && req.Header.Type == sCOM_STMT_EXEC && liveExec.identity != "" &&
+			(outsideKeyedPass && !giantMySQL && req.Header.Type == sCOM_STMT_EXEC && liveExec.identity != "" &&
 				!outsideSnap.hasUnnamedExec(outsideCache) && (mysqlCandidates > 0 || opts.outsideSecondLook) &&
 				!outsideSnap.hasOtherMatchingExecStmt(liveStmtQuery, outsideWriteStrict))
 		if !firstPass || settled {

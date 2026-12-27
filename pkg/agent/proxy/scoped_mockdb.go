@@ -1785,6 +1785,15 @@ func (s *scopedMockDb) BackgroundRecordingsIn(call integrations.CallRound, kind 
 
 var _ integrations.RoundBackgroundReader = (*scopedMockDb)(nil)
 
+// StreamBackgroundRecordingsForKeysIn forwards bounded keyed off-heap
+// background streaming for the set call was marked in
+// (integrations.RoundKeyedBackgroundReader).
+func (s *scopedMockDb) StreamBackgroundRecordingsForKeysIn(ctx context.Context, call integrations.CallRound, kind models.Kind, keys []string, chunkSize int, visit func([]models.BackgroundRecording) bool) {
+	integrations.StreamBackgroundRecordingsForKeysAt(ctx, s.MockMemDb, call, kind, keys, chunkSize, visit)
+}
+
+var _ integrations.RoundKeyedBackgroundReader = (*scopedMockDb)(nil)
+
 // BoundValuesIn is the bound values of the set call was marked in
 // (integrations.RoundBoundReader): the store's, as Variables and TrailOf.
 func (s *scopedMockDb) BoundValuesIn(call integrations.CallRound) integrations.BoundValues {

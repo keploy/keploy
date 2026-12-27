@@ -1354,10 +1354,14 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 			continue
 		}
 		ck := string(kind) + "\x00" + k
-		if _, done := w.completeKeys[ck]; !done {
-			missingKeys = append(missingKeys, k)
-			missingComposite = append(missingComposite, ck)
+		if _, done := w.completeKeys[ck]; done {
+			continue
 		}
+		if _, giant := w.giantKeys[ck]; giant {
+			continue
+		}
+		missingKeys = append(missingKeys, k)
+		missingComposite = append(missingComposite, ck)
 	}
 	w.mu.Unlock()
 	if len(missingKeys) == 0 {
