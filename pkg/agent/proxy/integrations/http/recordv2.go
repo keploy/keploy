@@ -807,7 +807,7 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 		// (the application is not stopped): the read wakes on the stop signal,
 		// as the wait for the first byte does, and the call is recorded open at
 		// the stop after its head (openAtStopAfterHead).
-		frame := &messageFrame{response: true, reqMethod: requestMethod(finalReq), body: chunkedBody{response: true}}
+		frame := &messageFrame{response: true, reqMethod: requestMethod(finalReq), body: chunkedBody{response: true}, onHeadDone: sess.MockHeld}
 		var bodyStop <-chan struct{}
 		if !handledOpenAtStop {
 			bodyStop = sess.RecordingStop(reqTs)
@@ -1522,6 +1522,7 @@ func passUpgradeThrough(sess *supervisor.Session) {
 		if _, err := sess.ClientStream.ReadChunk(); err != nil {
 			break
 		}
+		sess.MockHeld()
 	}
 	<-dest
 }
@@ -2713,6 +2714,7 @@ type messageFrame struct {
 	response      bool
 	reqMethod     string      // a response's request's method
 	body          chunkedBody // frames a chunked body as it arrives
+	onHeadDone    func()      // optional hook called once when final headers finish
 	headInit      bool
 	maxHdr        int
 	headScan      headScanner
@@ -2764,6 +2766,9 @@ func (f *messageFrame) ensureHead(msg []byte) (head []byte, bodyStart, status in
 	f.status = status
 	f.contentLength = contentLength
 	f.chunked = chunked
+	if f.onHeadDone != nil {
+		f.onHeadDone()
+	}
 	return head, bodyStart, status, true, nil
 }
 
