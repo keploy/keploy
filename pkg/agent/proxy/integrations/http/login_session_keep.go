@@ -176,6 +176,9 @@ func (h *HTTP) ruleAPickForCallChecked(
 		if m == nil {
 			continue
 		}
+		if !isReadOnlyCall && integrations.IsRecordingUsed(mockDb, m) {
+			continue
+		}
 		if tr != nil && tr.wasRuleAServed(m.Name) {
 			continue
 		}
@@ -186,6 +189,9 @@ func (h *HTTP) ruleAPickForCallChecked(
 			tr.markRuleAServed(m.Name)
 		}
 		return m
+	}
+	if !isReadOnlyCall && len(pool) == 1 && isOutsideCallInGap(mockDb) && !isHTTPPureReceiptResponse(httpRespOf(pool[0])) {
+		return nil
 	}
 	if canRepeat != nil && canRepeat(pool) {
 		last := pool[len(pool)-1]

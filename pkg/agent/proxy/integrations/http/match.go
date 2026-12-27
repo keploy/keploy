@@ -240,6 +240,7 @@ type matchDiag struct {
 	phase                 string         // models.MatchPhase* constant
 	keptOnly              bool           // exact-URL schema matched only kept-for-repeats recordings (do not fall back to autoURLDynamic)
 	strictSchemaCandidate bool           // ExactMatching miss had >=1 strict SchemaMatch survivor (blocks Pass-1 absent-header fallback)
+	outsidePauseRefused   bool           // shared outside-of-test pause guard hard-refused this call (blocks Rule A second look)
 	candidates            int            // HTTP mocks considered
 	schemaMatched         []*models.Mock // candidates alive after schema match (nil if none)
 	// pool is the FULL set match() walked for this attempt (per-test mocks in
@@ -3150,6 +3151,32 @@ func (h *HTTP) matchGiantLax(
 		isJSON := pkg.IsJSON(input.body)
 		wantCorr := mockCorrelation && !exactMatchingForCtx(ctx, mockDb)
 
+		if outsideCallGiant && isNarrowOutsideHTTPWrite(input) && hasOutsideGuardPhaseInfo(mockDb) {
+			strictN := h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
+			pAct, pPicked, pErr := h.matchGiantOutsidePause(ctx, input, liveDestGiant, mockDb, perTestMocks, streamKeys, func(raw []*models.Mock) []*models.Mock {
+				return filterChunk(raw, sameHostOnly, sawOtherHost)
+			}, headerNoise, urlNoise, strictN, dynID)
+			if pErr != nil {
+				return false, nil, nil, false, pErr
+			}
+			switch pAct {
+			case integrations.OutsidePauseRefuse:
+				return false, nil, &matchDiag{phase: models.MatchPhaseStrict, outsidePauseRefused: true}, false, nil
+			case integrations.OutsidePauseServe:
+				if pPicked != nil {
+					sv, claimed, cErr := h.claim(ctx, pPicked, mockDb, nil, nil)
+					if cErr != nil {
+						return false, nil, nil, false, cErr
+					}
+					if !claimed {
+						return false, nil, nil, true, nil
+					}
+					noteServedAs(how, dynID, false)
+					return true, sv, nil, false, nil
+				}
+			}
+		}
+
 		var (
 			bootInit         bool
 			startupCutoff    time.Time
@@ -4179,8 +4206,14 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 				}
 				filtered = append(filtered, m)
 			}
+			rawBeforeIDFilter := schemaMatched
 			schemaMatched = filtered
 			if len(schemaMatched) == 0 {
+				if outsideCall && !laxExact && hasOutsideGuardPhaseInfo(mockDb) && len(rawBeforeIDFilter) > 0 {
+					if _, pauseRefused, handled := h.resolveOutsideBeforeFuzzy(ctx, input, liveDest, mockDb, strictN, rawBeforeIDFilter, rd.outsidePool, true, false); handled && pauseRefused {
+						return rd.miss(&matchDiag{phase: models.MatchPhaseStrict, outsidePauseRefused: true})
+					}
+				}
 				return rd.miss(&matchDiag{phase: models.MatchPhaseStrict})
 			}
 		}
@@ -4189,7 +4222,11 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 		strictN := h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
 		liveDest := liveDestination(ctx, input)
 		rawOutsideCands := schemaMatched
-		schemaMatched = h.filterOutsideChangedWriteCandidates(ctx, input, liveDest, mockDb, strictN, rawOutsideCands)
+		var pauseRefused bool
+		schemaMatched, pauseRefused = h.filterOutsideChangedWriteCandidatesWithPause(ctx, input, liveDest, mockDb, strictN, rawOutsideCands, rd.outsidePool, true)
+		if pauseRefused {
+			return rd.miss(&matchDiag{phase: models.MatchPhaseStrict, schemaMatched: nil, outsidePauseRefused: true})
+		}
 		if len(schemaMatched) == 0 {
 			if receipt := h.selectOutsideChangedWriteReceiptFallback(ctx, input, liveDest, mockDb, strictN, rawOutsideCands); receipt != nil {
 				noteServedAs(how, false, false)
@@ -4214,7 +4251,25 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 		maskedExactBodySignIn bool
 		exactByteGroup        bool
 	)
-	if hasURLRedaction() {
+	skipExactBodyForOutsideChanged := false
+	if outsideCall && !laxExact && hasOutsideGuardPhaseInfo(mockDb) && !isNarrowOutsideHTTPWrite(input) && len(schemaMatched) > 0 {
+		anyExactURL := false
+		for _, m := range schemaMatched {
+			if m != nil && mockMatchesExactPathAndQuery(input, m) {
+				anyExactURL = true
+				break
+			}
+		}
+		if !anyExactURL {
+			skipExactBodyForOutsideChanged = true
+		}
+	}
+	if skipExactBodyForOutsideChanged {
+		// Changed URL/query on an outside-of-test non-write call (e.g. GET
+		// /poll?ts=<new> or GET /ping?ts=<new>): do not short-circuit on empty
+		// body equality "" == ""; let resolveOutsideBeforeFuzzy apply
+		// DecideOutsideChangedCall (receipt headers vs differing bodies).
+	} else if hasURLRedaction() {
 		matchedBodies := h.exactBodyMatchesForRedactionCtx(ctx, input, urlRes, schemaMatched, heldFn)
 		if len(matchedBodies) > 0 {
 			bestTier, minSlots := preferFewerRedactedURLFits(input, matchedBodies, urlRes)
@@ -4495,6 +4550,12 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 					}
 				}
 			} else if !narrowOutsideWrite {
+				if h.isOutsideLoginTokenRouteOrBody(input, schemaMatched) {
+					if h.outsideLoginTokenCandidateAllowed(ctx, input, liveDest, m, strictN, len(schemaMatched) == 1) {
+						filtered = append(filtered, m)
+					}
+					continue
+				}
 				if multiExactURLPollWrite && !h.outsideDiffsHaveIDOrEcho(ctx, mockDb, input, liveDest, m, strictN) {
 					filtered = append(filtered, m)
 					continue
@@ -4506,8 +4567,14 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 			}
 			filtered = append(filtered, m)
 		}
+		rawBeforeOutsideFilter := schemaMatched
 		schemaMatched = filtered
 		if len(schemaMatched) == 0 {
+			if outsideCall && !narrowOutsideWrite && !laxExact && hasOutsideGuardPhaseInfo(mockDb) && len(rawBeforeOutsideFilter) > 0 {
+				if _, pauseRefused, handled := h.resolveOutsideBeforeFuzzy(ctx, input, liveDest, mockDb, strictN, rawBeforeOutsideFilter, rd.outsidePool, idVaried, false); handled && pauseRefused {
+					return rd.miss(&matchDiag{phase: models.MatchPhaseStrict, outsidePauseRefused: true})
+				}
+			}
 			return rd.miss(&matchDiag{phase: models.MatchPhaseStrict})
 		}
 	}
@@ -4516,7 +4583,11 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 		strictN := h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
 		liveDest := liveDestination(ctx, input)
 		rawOutsideCands := schemaMatched
-		schemaMatched = h.filterOutsideChangedWriteCandidates(ctx, input, liveDest, mockDb, strictN, rawOutsideCands)
+		var pauseRefused bool
+		schemaMatched, pauseRefused = h.filterOutsideChangedWriteCandidatesWithPause(ctx, input, liveDest, mockDb, strictN, rawOutsideCands, rd.outsidePool, false)
+		if pauseRefused {
+			return rd.miss(&matchDiag{phase: models.MatchPhaseStrict, schemaMatched: nil, outsidePauseRefused: true})
+		}
 		if len(schemaMatched) > 0 {
 			outsideWriteVerified = true
 		}
@@ -4687,6 +4758,47 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 			return rd.miss(&matchDiag{phase: models.MatchPhaseStrict, schemaMatched: schemaMatched})
 		}
 		shortListed = held
+	}
+
+	// Between tests, never let performFuzzyMatch pick a used recording or jump
+	// recorded order: enforce exact-first, then login renewal (earliest unused
+	// in present pause -> last token again with one notice), then
+	// DecideOutsideChangedCall (heartbeat with receipt headers vs data-bearing).
+	if outsideCall && !laxExact && hasOutsideGuardPhaseInfo(mockDb) && len(shortListed) > 0 {
+		strictN := h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
+		liveDest := liveDestination(ctx, input)
+		if pickedOutside, pauseRefused, handled := h.resolveOutsideBeforeFuzzy(ctx, input, liveDest, mockDb, strictN, shortListed, rd.outsidePool, idVaried, outsideWriteVerified); handled {
+			if pauseRefused {
+				return rd.miss(&matchDiag{phase: models.MatchPhaseStrict, schemaMatched: nil, outsidePauseRefused: true})
+			}
+			if pickedOutside != nil {
+				var detected map[string][]string
+				if !headerTolerated {
+					detected, _ = noiseEngine.Detect(pickedOutside, input.body, userBodyNoise)
+					if hasExcusedAbsentHeaderNamesForHTTP(ctx, mockDb, pickedOutside, input, headerNoise) {
+						detected = nil
+					}
+				}
+				claimCtx := ctx
+				if h.isOutsideLoginTokenRouteOrBody(input, shortListed) && !provenswitch.On() && !integrations.ExactServing(mockDb) {
+					claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
+				}
+				served, claimed, err := h.claim(claimCtx, pickedOutside, mockDb, detected, nil)
+				if err != nil {
+					return false, nil, nil, false, err
+				}
+				if !claimed {
+					return false, nil, nil, true, nil
+				}
+				recordServedAbsentExcusedForHTTP(ctx, mockDb, pickedOutside, input, headerNoise, false)
+				if headerTolerated {
+					recordPass1ToleratedAbsentHeaders(ctx, how, mockDb, pickedOutside, input, toleratedKeys)
+				}
+				noteServedAs(how, idVaried, false)
+				recordHTTPUnmatchedRedactedURLNotice(mockDb, input, served, urlRes)
+				return true, served, nil, false, nil
+			}
+		}
 	}
 
 	// A recording whose body is the call's outside the noise keploy.yml

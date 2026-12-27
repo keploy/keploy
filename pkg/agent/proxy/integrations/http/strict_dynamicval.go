@@ -1823,9 +1823,10 @@ func (b *dynamicValTestBindings) record(testStamp uint64, pairs []dynamicEchoPai
 }
 
 type dynamicValOutcome struct {
-	clockRefused   bool
-	exactElsewhere bool
-	judged         map[*models.Mock]struct{}
+	clockRefused        bool
+	exactElsewhere      bool
+	outsidePauseRefused bool
+	judged              map[*models.Mock]struct{}
 }
 
 // strictDynamicValServe handles dynamic app-minted HTTP/1.1 value matching on
@@ -2144,6 +2145,9 @@ func (h *HTTP) strictDynamicValServeModeCore(
 		}
 		canUnbeatableStop := func(m *models.Mock, isOwn, cursorUnserved bool, diffCount int, sourceELB *equalLeafBucket) bool {
 			if !allowFastBreak || hasEnvRewrites || liveHasBound || !cursorUnserved || m.TestModeInfo.Concurrent {
+				return false
+			}
+			if shouldSkipUnbeatableStopForOutsidePause(mockDb, input, own, m) {
 				return false
 			}
 			if livePerson != "" && h.cachedMockPerson(m) != livePerson {
@@ -3390,6 +3394,30 @@ func (h *HTTP) strictDynamicValServeModeCore(
 		}
 	}
 	if len(chosen) == 0 {
+		if !appMadeOwnOnly {
+			if pAct, pPicked, handled := h.decideHTTPOutsidePauseForStrict(ctx, input, live, pool, own, mockDb, n, nil); handled {
+				if pAct == integrations.OutsidePauseRefuse {
+					if outcome != nil {
+						outcome.outsidePauseRefused = true
+					}
+					return nil, nil, false, nil
+				}
+				if pAct == integrations.OutsidePauseServe && pPicked != nil {
+					sv, claimed, cErr := h.claim(ctx, pPicked, mockDb, nil, nil)
+					if cErr != nil {
+						return nil, nil, false, cErr
+					}
+					if !claimed {
+						return nil, nil, true, nil
+					}
+					if servedTracker != nil {
+						servedTracker.recordServedByLookalikeWithDateSig(pPicked.Name, liveDateSig)
+						servedTracker.recordWordClaim(ctx, mockDb, input, pPicked)
+					}
+					return sv, nil, false, nil
+				}
+			}
+		}
 		return nil, nil, false, nil
 	}
 
@@ -3594,8 +3622,28 @@ func (h *HTTP) strictDynamicValServeModeCore(
 		picked *models.Mock
 		commit func()
 	)
-	maskedBodySignIn := h.isMaskedBodySignInIndistinguishable(input, fits)
-	if maskedBodySignIn {
+	outsidePausePicked := false
+	if !appMadeOwnOnly {
+		if pAct, pPicked, handled := h.decideHTTPOutsidePauseForStrict(ctx, input, live, pool, own, mockDb, n, fits); handled {
+			if pAct == integrations.OutsidePauseRefuse {
+				if rollbackHeader != nil {
+					rollbackHeader()
+				}
+				if outcome != nil {
+					outcome.outsidePauseRefused = true
+				}
+				return nil, nil, false, nil
+			}
+			if pAct == integrations.OutsidePauseServe && pPicked != nil {
+				picked = pPicked
+				outsidePausePicked = true
+			}
+		}
+	}
+	maskedBodySignIn := !outsidePausePicked && h.isMaskedBodySignInIndistinguishable(input, fits)
+	if outsidePausePicked {
+		// Selected deterministically by DecideOutsideChangedCall or login renewal.
+	} else if maskedBodySignIn {
 		ordered := earliestRecordedSameDest(live, fits)
 		earliest := ordered[0]
 		sameBody := filterSameRecordedBody(ordered, earliest)
