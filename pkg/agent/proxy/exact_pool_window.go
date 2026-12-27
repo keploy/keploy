@@ -3,6 +3,8 @@ package proxy
 import (
 	"context"
 	"fmt"
+	"maps"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -26,6 +28,13 @@ import (
 const (
 	poolWindowSortBase int64 = 1 << 40
 	poolWindowIDBase   int   = 1 << 29
+
+	// Way B bounds for admitting > giantCohortThreshold (4,096) groups of
+	// equal request-key-paged recordings (HTTP/2, gRPC, PostgreSQL) into
+	// resident memory while keeping distinct/mixed giant cohorts on disk and
+	// preventing many giant groups from accumulating simultaneously in RAM.
+	maxWayBEqualGiantCohort        = 32768
+	maxWayBEqualGiantResidentBytes = 128 << 20
 )
 
 type poolWindowRec struct {
@@ -83,6 +92,7 @@ type ExactPoolWindow struct {
 	admitOrder                        []uint32
 	completeKeys                      map[string]struct{}
 	giantKeys                         map[string]struct{}
+	equalGiantKeys                    map[string]struct{}
 	inflightKeys                      map[string]chan struct{}
 }
 
@@ -149,6 +159,7 @@ func NewExactPoolWindow(store *DiskMocks, budgetBytes int64, poolNames []string,
 		residentByKind:   make(map[models.Kind]int),
 		completeKeys:     make(map[string]struct{}),
 		giantKeys:        make(map[string]struct{}),
+		equalGiantKeys:   make(map[string]struct{}),
 	}, nil
 }
 
@@ -455,7 +466,9 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 
 	useReqKeys := !ExactPoolWindowKeyKind(kind) && integrations.ExactPoolRequestKeyKind(kind)
 	var unionIdxs []uint32
+	var preDecoded []IndexedMock
 	var admittedComposite []string
+	var admittedEqualGiant []string
 	var deferredGiant []string
 	for i, k := range missingKeys {
 		w.keyLookupCount.Add(1)
@@ -525,6 +538,20 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 			keyIdxs = append(keyIdxs, g)
 		}
 		if keyGiant {
+			if useReqKeys && len(admittedEqualGiant) == 0 {
+				eqDecoded, eqPartial, eqOK, eqErr := w.tryDecodeEqualGiantCohort(m, v, kind, missingComposite[i], idxs)
+				if eqErr != nil {
+					return eqErr
+				}
+				if eqOK {
+					preDecoded = append(preDecoded, eqDecoded...)
+					admittedEqualGiant = append(admittedEqualGiant, missingComposite[i])
+					if !eqPartial {
+						admittedComposite = append(admittedComposite, missingComposite[i])
+					}
+					continue
+				}
+			}
 			deferredGiant = append(deferredGiant, missingComposite[i])
 			continue
 		}
@@ -568,6 +595,9 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 		if err != nil {
 			return err
 		}
+	}
+	if len(preDecoded) > 0 {
+		decoded = append(decoded, preDecoded...)
 	}
 
 	w.mu.Lock()
@@ -639,11 +669,211 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 		m.bumpSessionKind(kind)
 		m.bumpOutsidePoolRevisionKind(kind)
 	}
+	for _, ck := range admittedEqualGiant {
+		w.equalGiantKeys[ck] = struct{}{}
+	}
 	for _, ck := range admittedComposite {
 		w.completeKeys[ck] = struct{}{}
 	}
 	w.mu.Unlock()
 	return nil
+}
+
+// tryDecodeEqualGiantCohort implements Way B for request-key-paged kinds
+// (HTTP/2, gRPC, PostgreSQL): when a cohort exceeds giantCohortThreshold
+// (4,096) and every recording in the cohort carries the exact same request,
+// decode and admit the cohort into resident memory once (bounded so multiple
+// giant groups never accumulate in RAM simultaneously); otherwise return
+// ok=false so distinct/mixed giant cohorts stay deferred on disk.
+func (w *ExactPoolWindow) tryDecodeEqualGiantCohort(
+	m *MockManager,
+	v *exactView,
+	kind models.Kind,
+	compositeKey string,
+	idxs []uint32,
+) ([]IndexedMock, bool, bool, error) {
+	if len(idxs) > maxWayBEqualGiantCohort {
+		return nil, false, false, nil
+	}
+	w.mu.Lock()
+	_, alreadyTracked := w.equalGiantKeys[compositeKey]
+	if !alreadyTracked && len(w.equalGiantKeys) > 0 {
+		w.mu.Unlock()
+		return nil, false, false, nil
+	}
+	w.mu.Unlock()
+
+	keyPartial := false
+	eligible := make([]uint32, 0, len(idxs))
+	toDecode := make([]uint32, 0, len(idxs))
+	for _, g := range idxs {
+		meta, ok, mErr := w.store.LookupEntryMetaAt(int(g))
+		if mErr != nil {
+			return nil, false, false, mErr
+		}
+		if !ok || meta.Kind != kind {
+			continue
+		}
+		if !w.hasPoolEntry(meta.Name, meta.PlaceTsNano) {
+			continue
+		}
+		eligible = append(eligible, g)
+		if len(eligible) > maxWayBEqualGiantCohort {
+			return nil, false, false, nil
+		}
+		if v.test != "" && !visibleInOpenTest(v, meta.Name) {
+			keyPartial = true
+			continue
+		}
+		if startupHasName(m, meta.Name) {
+			continue
+		}
+		toDecode = append(toDecode, g)
+	}
+	if len(eligible) <= giantCohortThreshold || keyPartial {
+		return nil, keyPartial, false, nil
+	}
+
+	// O(1) 4-sample fast reject before decoding the cohort so distinct
+	// coarse-key cohorts (e.g. 15,000 distinct reads on the same path/RPC/SQL)
+	// stay on disk in < 0.5 ms and zero extra memory.
+	sampleIdxs := []uint32{
+		eligible[0],
+		eligible[1],
+		eligible[len(eligible)/2],
+		eligible[len(eligible)-1],
+	}
+	slices.Sort(sampleIdxs)
+	sampleIdxs = slices.Compact(sampleIdxs)
+	samples, err := w.store.LoadGlobalIdxsWithIdx(sampleIdxs)
+	if err != nil {
+		return nil, false, false, err
+	}
+	if len(samples) < 2 || samples[0].Mock == nil {
+		return nil, false, false, nil
+	}
+	ref := samples[0].Mock
+	for _, s := range samples[1:] {
+		if !sameEqualCohortRequest(ref, s.Mock) {
+			return nil, false, false, nil
+		}
+	}
+
+	// Filter out indexes already resident before bulk decode, while keeping
+	// full request-equality verification on every decoded mock so a mixed
+	// cohort with a different request hidden between sample points still
+	// stays on disk.
+	w.mu.Lock()
+	var missingIdxs []uint32
+	for _, g := range toDecode {
+		if _, ok := w.resident[g]; !ok {
+			missingIdxs = append(missingIdxs, g)
+		}
+	}
+	w.mu.Unlock()
+
+	if len(missingIdxs) == 0 {
+		return nil, keyPartial, true, nil
+	}
+	slices.Sort(missingIdxs)
+	missingIdxs = slices.Compact(missingIdxs)
+
+	const verifyChunk = 1024
+	decoded := make([]IndexedMock, 0, len(missingIdxs))
+	var estTotal int64
+	for pos := 0; pos < len(missingIdxs); pos += verifyChunk {
+		end := pos + verifyChunk
+		if end > len(missingIdxs) {
+			end = len(missingIdxs)
+		}
+		chunk, cErr := w.store.LoadGlobalIdxsWithIdx(missingIdxs[pos:end])
+		if cErr != nil {
+			return nil, false, false, cErr
+		}
+		for _, im := range chunk {
+			if !sameEqualCohortRequest(ref, im.Mock) {
+				return nil, false, false, nil
+			}
+			estTotal += estimateDecodedMockBytes(im.Mock)
+			if estTotal > maxWayBEqualGiantResidentBytes {
+				return nil, false, false, nil
+			}
+			decoded = append(decoded, im)
+		}
+	}
+	return decoded, keyPartial, true, nil
+}
+
+// sameEqualCohortRequest reports whether a and b carry the exact same
+// wire-level request identity for request-key-paged Way B equal-group
+// admission (ignoring mock name and timestamps).
+func sameEqualCohortRequest(a, b *models.Mock) bool {
+	if a == nil || b == nil || a.Kind != b.Kind {
+		return false
+	}
+	switch a.Kind {
+	case models.HTTP2:
+		ra, rb := a.Spec.HTTP2Req, b.Spec.HTTP2Req
+		if ra == nil || rb == nil {
+			return false
+		}
+		return ra.Method == rb.Method &&
+			ra.URL == rb.URL &&
+			ra.Authority == rb.Authority &&
+			ra.Scheme == rb.Scheme &&
+			ra.Body == rb.Body &&
+			maps.Equal(ra.Headers, rb.Headers)
+	case models.GRPC_EXPORT:
+		ra, rb := a.Spec.GRPCReq, b.Spec.GRPCReq
+		if ra == nil || rb == nil {
+			return false
+		}
+		if !maps.Equal(ra.Headers.PseudoHeaders, rb.Headers.PseudoHeaders) ||
+			!maps.Equal(ra.Headers.OrdinaryHeaders, rb.Headers.OrdinaryHeaders) {
+			return false
+		}
+		ma, mb := ra.AllMessages(), rb.AllMessages()
+		if len(ma) != len(mb) {
+			return false
+		}
+		for i := range ma {
+			if ma[i].CompressionFlag != mb[i].CompressionFlag ||
+				ma[i].MessageLength != mb[i].MessageLength ||
+				ma[i].DecodedData != mb[i].DecodedData ||
+				ma[i].Seq != mb[i].Seq {
+				return false
+			}
+		}
+		return true
+	case models.PostgresV3:
+		pa, pb := a.Spec.PostgresV3, b.Spec.PostgresV3
+		if pa == nil || pb == nil || pa.Type != pb.Type || pa.Type != models.PostgresV3TypeQuery || pa.Query == nil || pb.Query == nil {
+			return false
+		}
+		qa, qb := pa.Query, pb.Query
+		return qa.SQLAstHash == qb.SQLAstHash &&
+			qa.SQLNormalized == qb.SQLNormalized &&
+			qa.PrecedingTxState == qb.PrecedingTxState &&
+			slices.Equal(qa.BindFormats, qb.BindFormats) &&
+			reflect.DeepEqual(qa.BindValues, qb.BindValues) &&
+			reflect.DeepEqual(qa.Literals, qb.Literals)
+	default:
+		if len(a.Spec.GenericRequests) == 0 || len(a.Spec.GenericRequests) != len(b.Spec.GenericRequests) {
+			return false
+		}
+		for i := range a.Spec.GenericRequests {
+			if len(a.Spec.GenericRequests[i].Message) != len(b.Spec.GenericRequests[i].Message) {
+				return false
+			}
+			for j := range a.Spec.GenericRequests[i].Message {
+				if a.Spec.GenericRequests[i].Message[j].Type != b.Spec.GenericRequests[i].Message[j].Type ||
+					a.Spec.GenericRequests[i].Message[j].Data != b.Spec.GenericRequests[i].Message[j].Data {
+					return false
+				}
+			}
+		}
+		return true
+	}
 }
 
 // StreamOffHeapCohort streams off-heap outside-pool mocks for deferred giant
@@ -1152,6 +1382,7 @@ func (w *ExactPoolWindow) resetAdmittedStateLocked() {
 	w.admitOrder = w.admitOrder[:0]
 	clear(w.completeKeys)
 	clear(w.giantKeys)
+	clear(w.equalGiantKeys)
 	clear(w.pinnedKinds)
 }
 
@@ -1420,7 +1651,11 @@ func (w *ExactPoolWindow) EvictOverBudget(m *MockManager) {
 		return
 	}
 	w.mu.Lock()
-	if !w.isActiveFor(m) || w.residentBytes <= w.budgetBytes || w.inFlight.Load() > 0 || len(w.admitOrder) == 0 {
+	targetBudget := w.budgetBytes
+	if len(w.equalGiantKeys) == 1 && targetBudget < maxWayBEqualGiantResidentBytes {
+		targetBudget = maxWayBEqualGiantResidentBytes
+	}
+	if !w.isActiveFor(m) || w.residentBytes <= targetBudget || w.inFlight.Load() > 0 || len(w.admitOrder) == 0 {
 		w.mu.Unlock()
 		return
 	}
@@ -1434,7 +1669,7 @@ func (w *ExactPoolWindow) EvictOverBudget(m *MockManager) {
 		if !alive {
 			continue
 		}
-		if w.residentBytes > w.budgetBytes && !w.pinnedKinds[rec.kind] {
+		if w.residentBytes > targetBudget && !w.pinnedKinds[rec.kind] {
 			delete(w.resident, g)
 			if curG, ok := w.residentByName[rec.name]; ok && curG == g {
 				delete(w.residentByName, rec.name)
@@ -1466,6 +1701,7 @@ func (w *ExactPoolWindow) EvictOverBudget(m *MockManager) {
 		w.evictCount.Add(int64(len(evictKeys)))
 		w.completeKeys = make(map[string]struct{})
 		w.giantKeys = make(map[string]struct{})
+		w.equalGiantKeys = make(map[string]struct{})
 		m.treesMu.Lock()
 		if w.isActiveFor(m) {
 			if m.startup != nil {
