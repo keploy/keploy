@@ -272,6 +272,11 @@ func pickHTTPOutsideRepeatOrUnspent(
 		}
 	}
 	for i := len(eligible) - 1; i >= 0; i-- {
+		if (liveSet == nil || liveSet[eligible[i]]) && httpOutsideMockRepeatableInStore(mockDb, eligible[i], liveSet) {
+			return eligible[i]
+		}
+	}
+	for i := len(eligible) - 1; i >= 0; i-- {
 		if httpOutsideMockRepeatableInStore(mockDb, eligible[i], liveSet) {
 			return eligible[i]
 		}
@@ -295,6 +300,11 @@ func pickHTTPOutsideRepeatOrUnspent(
 				if claims == nil || claims.tryReserve(m.Name) {
 					return m
 				}
+			}
+		}
+		for i := len(broadUpToCur) - 1; i >= 0; i-- {
+			if (liveSet == nil || liveSet[broadUpToCur[i]]) && httpOutsideMockRepeatableInStore(mockDb, broadUpToCur[i], liveSet) {
+				return broadUpToCur[i]
 			}
 		}
 		for i := len(broadUpToCur) - 1; i >= 0; i-- {
@@ -935,6 +945,7 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 	idVaried bool,
 	alreadyDecided bool,
 	dryCheck bool,
+	readMemo *outsideReadPoolMemo,
 ) (picked *models.Mock, hardRefuse bool, handled bool) {
 	if len(shortListed) == 0 || !hasOutsideGuardPhaseInfo(mockDb) {
 		return nil, false, false
@@ -1062,7 +1073,9 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 	curPause, sched, hasSched := integrations.CurrentPauseIndex(mockDb)
 	minDiffCount := -1
 	curPauseMinDiff := -1
-	readMemo := &outsideReadPoolMemo{}
+	if readMemo == nil {
+		readMemo = outsideReadMemoOrNew(ctx)
+	}
 	for _, m := range ordered {
 		wDiffs, dCount, ok := h.httpOutsideWriteDiffsForMock(ctx, mockDb, input, live, m, n, ordered, inGap, shapeDataFree, now, &fullOpts, &fullOptsReady, readMemo)
 		if !ok {
@@ -1313,6 +1326,7 @@ func (h *HTTP) filterOutsideChangedWriteCandidatesWithPause(
 	cands []*models.Mock,
 	outsidePool *outsidePoolEntry,
 	idVaried bool,
+	readMemo *outsideReadPoolMemo,
 ) ([]*models.Mock, bool) {
 	if len(cands) == 0 {
 		return nil, false
@@ -1448,7 +1462,9 @@ func (h *HTTP) filterOutsideChangedWriteCandidatesWithPause(
 	}
 	shapeDataFree := isHTTPShapeDataFreeFromAnswers(input, allCands)
 	ranked := make([]rankedOutsideCand, 0, len(structEligible))
-	readMemo := &outsideReadPoolMemo{}
+	if readMemo == nil {
+		readMemo = outsideReadMemoOrNew(ctx)
+	}
 	for _, m := range structEligible {
 		ht := outsideWriteHostTier(live, m, liveHostKnown)
 		lr, changedLogins := outsideWriteLoginRank(input, m, n)
@@ -1977,7 +1993,7 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 	curPause, sched, hasSched := integrations.CurrentPauseIndex(mockDb)
 	minDiffCount := -1
 	curPauseMinDiff := -1
-	readMemo := &outsideReadPoolMemo{}
+	readMemo := outsideReadMemoOrNew(ctx)
 	for _, m := range routeCands {
 		if outsideWriteHostTier(live, m, liveHostKnown) < 0 {
 			continue
@@ -2207,6 +2223,7 @@ func (h *HTTP) matchGiantOutsidePause(
 	now := integrations.AppClockNow(mockDb, time.Now())
 	var fullOpts dynamicval.Options
 	var fullOptsReady bool
+	readMemo := outsideReadMemoOrNew(ctx)
 	isJSONBody := len(input.body) > 0 && pkg.IsJSON(input.body)
 	liveH := buildLiveHeaderLower(input.header)
 	livePerson := models.RequestPersonIdentity(liveH, string(input.body))
@@ -2262,7 +2279,7 @@ func (h *HTTP) matchGiantOutsidePause(
 						continue
 					}
 				}
-				wDiffs, _, ok := h.httpOutsideWriteDiffsForMock(ctx, mockDb, input, live, m, n, sm, inGap, chunkDataFree, now, &fullOpts, &fullOptsReady, nil)
+				wDiffs, _, ok := h.httpOutsideWriteDiffsForMock(ctx, mockDb, input, live, m, n, sm, inGap, chunkDataFree, now, &fullOpts, &fullOptsReady, readMemo)
 				fits := ok
 				if fits && len(wDiffs) == 0 {
 					// If unmasked diffs exist (e.g. ephemeral headers like
@@ -2334,6 +2351,24 @@ func (h *HTTP) matchGiantOutsidePause(
 // app-made IDs (such as UUIDs), and UNCLEAR values (such as a new counter),
 // while refusing values proven Different, clock mismatches, another login or
 // tenant, or a known value recorded elsewhere in the set.
+type outsideReadMemoCtxKey struct{}
+
+func withOutsideReadMemo(ctx context.Context, memo *outsideReadPoolMemo) context.Context {
+	if ctx == nil || memo == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, outsideReadMemoCtxKey{}, memo)
+}
+
+func outsideReadMemoOrNew(ctx context.Context) *outsideReadPoolMemo {
+	if ctx != nil {
+		if memo, ok := ctx.Value(outsideReadMemoCtxKey{}).(*outsideReadPoolMemo); ok && memo != nil {
+			return memo
+		}
+	}
+	return &outsideReadPoolMemo{}
+}
+
 // outsideReadPoolMemo caches per-call pool-wide lookups (sole recorded API key
 // and known entity-ID values per field) so evaluating outside reads across a
 // large cohort stays O(N) instead of O(N^2).
@@ -2868,6 +2903,8 @@ func outsideMockInCurrentOpenWindow(inOpenTest bool, curPause int, sched *models
 // Only parser-fit candidates (cands) are passed in; liveFields are extracted
 // once from the live request (non-timestamp query params and JSON body leaves)
 // and each candidate's JSON body / query is parsed lazily at most once.
+const maxHTTPOutsideOwnerFields = 512
+
 func outsideFilterByExactFieldOwners(
 	mockDb integrations.MockMemDb,
 	input *req,
@@ -2881,8 +2918,9 @@ func outsideFilterByExactFieldOwners(
 	if len(cands) <= 1 || input == nil {
 		return nil
 	}
-	liveFields := extractHTTPOutsideLiveFields(input, n)
-	if len(liveFields) == 0 {
+	liveRefTime := integrations.AppClockNow(mockDb, time.Now())
+	liveFields, liveDropped, liveOverLimit := extractHTTPOutsideLiveFields(input, n, liveRefTime, maxHTTPOutsideOwnerFields)
+	if liveOverLimit {
 		return nil
 	}
 
@@ -2899,20 +2937,154 @@ func outsideFilterByExactFieldOwners(
 	bodyDone := make([]bool, len(cands))
 	parsedQueries := make([]url.Values, len(cands))
 	queryDone := make([]bool, len(cands))
+	ensureCandParsed := func(idx int, m *models.Mock) {
+		if m == nil || m.Spec.HTTPReq == nil {
+			return
+		}
+		if !queryDone[idx] {
+			queryDone[idx] = true
+			if u, err := url.Parse(m.Spec.HTTPReq.URL); err == nil && u != nil {
+				parsedQueries[idx] = u.Query()
+			}
+		}
+		if !bodyDone[idx] {
+			bodyDone[idx] = true
+			rb := recordedBody(m.Spec.HTTPReq)
+			if len(rb) > 0 && pkg.IsJSON(rb) {
+				dec := json.NewDecoder(bytes.NewReader(rb))
+				dec.UseNumber()
+				var doc any
+				if dec.Decode(&doc) == nil {
+					parsedBodies[idx] = doc
+				}
+			}
+		}
+	}
 
-	valueAt := func(c indexedCand, path string) (string, bool) {
+	// Also consider scalar paths that a fitting recording carries and the live
+	// call omitted (e.g. omitempty zero/false/empty fields); absent = zero,
+	// weak only (empty string is never strong in FilterOutsideFieldOwners).
+	// Walk every candidate's query/body fields in fixed sorted path order; if
+	// any recording (or the combined field set) exceeds maxHTTPOutsideOwnerFields,
+	// leave the call undecided (never drop a field at random).
+	var absentInLive map[string]bool
+	overLimit := false
+	addAbsentCandidatePath := func(path, val string, recAt time.Time) bool {
+		if liveFields != nil {
+			if _, ok := liveFields[path]; ok {
+				return true
+			}
+		}
+		if liveDropped != nil && liveDropped[path] {
+			return true
+		}
+		if absentInLive != nil && absentInLive[path] {
+			return true
+		}
+		if integrations.IsOutsideOwnerClockValue(val, recAt) {
+			return true
+		}
+		if len(liveFields) >= maxHTTPOutsideOwnerFields {
+			overLimit = true
+			return false
+		}
+		if liveFields == nil {
+			liveFields = make(map[string]string, 4)
+		}
+		if absentInLive == nil {
+			absentInLive = make(map[string]bool, 4)
+		}
+		liveFields[path] = ""
+		absentInLive[path] = true
+		return true
+	}
+	for i, m := range cands {
+		if m == nil || m.Spec.HTTPReq == nil {
+			continue
+		}
+		ensureCandParsed(i, m)
+		recAt := recordedTimestampOf(m)
+		candCount := 0
+		if q := parsedQueries[i]; q != nil {
+			qKeys := make([]string, 0, len(q))
+			for k := range q {
+				qKeys = append(qKeys, k)
+			}
+			slices.Sort(qKeys)
+			for _, k := range qKeys {
+				vs := q[k]
+				if len(vs) == 0 {
+					continue
+				}
+				candCount++
+				if candCount > maxHTTPOutsideOwnerFields {
+					return nil
+				}
+				p := "query." + k
+				val := strings.Join(vs, ",")
+				if isURLQueryMarkedNoise(k, val, n.url) {
+					continue
+				}
+				if allDiffsAreNonEntityEphemeral([]strictField{{diff: models.MockFieldDiff{Path: p}}}) {
+					continue
+				}
+				if !addAbsentCandidatePath(p, val, recAt) {
+					return nil
+				}
+			}
+		}
+		if m.Spec.HTTPReq.URLParams != nil {
+			uKeys := make([]string, 0, len(m.Spec.HTTPReq.URLParams))
+			for k := range m.Spec.HTTPReq.URLParams {
+				uKeys = append(uKeys, k)
+			}
+			slices.Sort(uKeys)
+			for _, k := range uKeys {
+				val := m.Spec.HTTPReq.URLParams[k]
+				if parsedQueries[i] != nil {
+					if _, dup := parsedQueries[i][k]; dup {
+						continue
+					}
+				}
+				candCount++
+				if candCount > maxHTTPOutsideOwnerFields {
+					return nil
+				}
+				p := "query." + k
+				if isURLQueryMarkedNoise(k, val, n.url) {
+					continue
+				}
+				if allDiffsAreNonEntityEphemeral([]strictField{{diff: models.MockFieldDiff{Path: p}}}) {
+					continue
+				}
+				if !addAbsentCandidatePath(p, val, recAt) {
+					return nil
+				}
+			}
+		}
+		if doc := parsedBodies[i]; doc != nil {
+			if !flattenOutsideJSONFieldsBounded("", doc, n, maxHTTPOutsideOwnerFields, &candCount, func(p, val string) bool {
+				return addAbsentCandidatePath(p, val, recAt)
+			}, nil) {
+				return nil
+			}
+		}
+		if overLimit {
+			return nil
+		}
+	}
+	if len(liveFields) == 0 {
+		return nil
+	}
+
+	rawValueAt := func(c indexedCand, path string) (string, bool) {
 		m := c.mock
 		if m == nil || m.Spec.HTTPReq == nil {
 			return "", false
 		}
+		ensureCandParsed(c.idx, m)
 		if strings.HasPrefix(path, "query.") {
 			key := strings.TrimPrefix(path, "query.")
-			if !queryDone[c.idx] {
-				queryDone[c.idx] = true
-				if u, err := url.Parse(m.Spec.HTTPReq.URL); err == nil && u != nil {
-					parsedQueries[c.idx] = u.Query()
-				}
-			}
 			if q := parsedQueries[c.idx]; q != nil {
 				if vs, ok := q[key]; ok && len(vs) > 0 {
 					return strings.Join(vs, ","), true
@@ -2927,18 +3099,6 @@ func outsideFilterByExactFieldOwners(
 		}
 		if strings.HasPrefix(path, "body.") {
 			dotPath := strings.TrimPrefix(path, "body.")
-			if !bodyDone[c.idx] {
-				bodyDone[c.idx] = true
-				rb := recordedBody(m.Spec.HTTPReq)
-				if len(rb) > 0 && pkg.IsJSON(rb) {
-					dec := json.NewDecoder(bytes.NewReader(rb))
-					dec.UseNumber()
-					var doc any
-					if dec.Decode(&doc) == nil {
-						parsedBodies[c.idx] = doc
-					}
-				}
-			}
 			doc := parsedBodies[c.idx]
 			if doc == nil {
 				return "", false
@@ -2950,6 +3110,20 @@ func outsideFilterByExactFieldOwners(
 			return formatOutsideJSONScalar(v)
 		}
 		return "", false
+	}
+
+	valueAt := func(c indexedCand, path string) (string, bool) {
+		recVal, ok := rawValueAt(c, path)
+		if ok && integrations.IsOutsideOwnerClockValue(recVal, recordedTimestampOf(c.mock)) {
+			return "", false
+		}
+		if absentInLive != nil && absentInLive[path] {
+			if !ok || recVal == "" || recVal == "0" || recVal == "false" {
+				return "", true
+			}
+			return recVal, true
+		}
+		return recVal, ok
 	}
 
 	curPause, sched, hasSched := integrations.CurrentPauseIndex(mockDb)
@@ -2985,35 +3159,57 @@ func outsideFilterByExactFieldOwners(
 	return blocked
 }
 
-func extractHTTPOutsideLiveFields(input *req, n strictNoise) map[string]string {
+func extractHTTPOutsideLiveFields(input *req, n strictNoise, refTime time.Time, maxFields int) (fields map[string]string, dropped map[string]bool, overLimit bool) {
 	if input == nil {
-		return nil
+		return nil, nil, false
 	}
-	var fields map[string]string
-	setField := func(path, val string) {
-		if val == "" || isDateOrTimestampLikePair(val, val) {
-			return
+	seenCount := 0
+	markDropped := func(path string) {
+		if dropped == nil {
+			dropped = make(map[string]bool, 4)
+		}
+		dropped[path] = true
+	}
+	setField := func(path, val string) bool {
+		if integrations.IsOutsideOwnerClockValue(val, refTime) {
+			markDropped(path)
+			return true
 		}
 		if fields == nil {
 			fields = make(map[string]string, 8)
 		}
 		fields[path] = val
+		return true
 	}
 	if input.url != nil && input.url.RawQuery != "" {
 		q := input.url.Query()
-		for k, vs := range q {
+		qKeys := make([]string, 0, len(q))
+		for k := range q {
+			qKeys = append(qKeys, k)
+		}
+		slices.Sort(qKeys)
+		for _, k := range qKeys {
+			vs := q[k]
 			if len(vs) == 0 {
 				continue
+			}
+			seenCount++
+			if maxFields > 0 && seenCount > maxFields {
+				return nil, nil, true
 			}
 			p := "query." + k
 			val := strings.Join(vs, ",")
 			if isURLQueryMarkedNoise(k, val, n.url) {
+				markDropped(p)
 				continue
 			}
 			if allDiffsAreNonEntityEphemeral([]strictField{{diff: models.MockFieldDiff{Path: p}}}) {
+				markDropped(p)
 				continue
 			}
-			setField(p, val)
+			if !setField(p, val) {
+				return nil, nil, true
+			}
 		}
 	}
 	if len(input.body) > 0 && pkg.IsJSON(input.body) {
@@ -3021,10 +3217,12 @@ func extractHTTPOutsideLiveFields(input *req, n strictNoise) map[string]string {
 		dec.UseNumber()
 		var doc any
 		if dec.Decode(&doc) == nil {
-			flattenOutsideJSONFields("", doc, n, setField)
+			if !flattenOutsideJSONFieldsBounded("", doc, n, maxFields, &seenCount, setField, markDropped) {
+				return nil, nil, true
+			}
 		}
 	}
-	return fields
+	return fields, dropped, false
 }
 
 func isURLQueryMarkedNoise(key, val string, urlNoise []*regexp.Regexp) bool {
@@ -3040,32 +3238,52 @@ func isURLQueryMarkedNoise(key, val string, urlNoise []*regexp.Regexp) bool {
 	return false
 }
 
-func flattenOutsideJSONFields(prefix string, v any, n strictNoise, emit func(path, val string)) {
+func flattenOutsideJSONFieldsBounded(prefix string, v any, n strictNoise, maxFields int, count *int, emit func(path, val string) bool, markDropped func(path string)) bool {
 	switch cur := v.(type) {
 	case map[string]any:
-		for k, val := range cur {
+		keys := make([]string, 0, len(cur))
+		for k := range cur {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
 			next := k
 			if prefix != "" {
 				next = prefix + "." + k
 			}
-			flattenOutsideJSONFields(next, val, n, emit)
+			if !flattenOutsideJSONFieldsBounded(next, cur[k], n, maxFields, count, emit, markDropped) {
+				return false
+			}
 		}
+		return true
 	default:
 		if prefix == "" {
-			return
+			return true
 		}
 		s, ok := formatOutsideJSONScalar(cur)
 		if !ok {
-			return
+			return true
+		}
+		if count != nil {
+			*count++
+			if maxFields > 0 && *count > maxFields {
+				return false
+			}
 		}
 		p := "body." + prefix
 		if !n.body.Empty() && (n.body.Covers(p, s, true) || n.body.Covers(prefix, s, true)) {
-			return
+			if markDropped != nil {
+				markDropped(p)
+			}
+			return true
 		}
 		if allDiffsAreNonEntityEphemeral([]strictField{{diff: models.MockFieldDiff{Path: p}}}) {
-			return
+			if markDropped != nil {
+				markDropped(p)
+			}
+			return true
 		}
-		emit(p, s)
+		return emit(p, s)
 	}
 }
 
@@ -3336,7 +3554,12 @@ func (h *HTTP) pickHTTPOutsideChangedReadFallback(
 			}
 		}
 		if picked == nil {
-			picked = eligible[len(eligible)-1]
+			for i := len(eligible) - 1; i >= 0; i-- {
+				if httpOutsideMockRepeatableInStore(mockDb, eligible[i], nil) {
+					picked = eligible[i]
+					break
+				}
+			}
 		}
 	}
 	if picked != nil && h.Logger != nil {

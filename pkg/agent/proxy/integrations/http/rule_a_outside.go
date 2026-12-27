@@ -973,7 +973,7 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 		// GET /ping?ts=<new>) and login token renewals always go through
 		// exact-first -> login renewal -> DecideOutsideChangedCall.
 		if hasOutsideGuardPhaseInfo(mockDb) {
-			if pickedOutside, pauseRefused, handled := h.resolveOutsideBeforeFuzzy(ctx, input, live, mockDb, n, tier, nil, false, false, false); handled {
+			if pickedOutside, pauseRefused, handled := h.resolveOutsideBeforeFuzzy(ctx, input, live, mockDb, n, tier, nil, false, false, false, outsideReadMemoOrNew(ctx)); handled {
 				if pauseRefused {
 					return nil
 				}
@@ -1124,7 +1124,7 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 		multiExactURLPollWrite := !isReadOnlyCall && input.url != nil &&
 			isHTTPOutsidePollHeartbeatPath(input.url.Path) && len(chosenTier) > 1
 		shapeDataFree := !isReadOnlyCall && isHTTPShapeDataFreeFromAnswers(input, cands)
-		readMemo := &outsideReadPoolMemo{}
+		readMemo := outsideReadMemoOrNew(ctx)
 		for _, m := range chosenTier {
 			exactURL := mockMatchesExactPathAndQuery(input, m)
 			if multiExactURLPollWrite && exactURL && !h.outsideDiffsHaveIDOrEcho(ctx, mockDb, input, live, m, n) {
