@@ -780,11 +780,13 @@ type shapeAnswerCacheEntry struct {
 // via WhenRestaged, so it is shared across every wrapper/path of the same
 // store and never leaks across sets.
 type OutsidePauseState struct {
-	mu        sync.Mutex
-	epoch     uint64
-	hasEpoch  bool
-	shapes    map[string]shapeAnswerCacheEntry
-	tickedOff map[string]struct{}
+	mu                  sync.Mutex
+	epoch               uint64
+	hasEpoch            bool
+	shapes              map[string]shapeAnswerCacheEntry
+	tickedOff           map[string]struct{}
+	servedNonFitting    map[string]struct{}
+	hasServedNonFitting atomic.Bool
 }
 
 // NewOutsidePauseState constructs standalone per-staging state for callers or
@@ -798,6 +800,8 @@ func (s *OutsidePauseState) resetLocked(epoch uint64, hasEpoch bool) {
 	s.hasEpoch = hasEpoch
 	s.shapes = nil
 	s.tickedOff = nil
+	s.servedNonFitting = nil
+	s.hasServedNonFitting.Store(false)
 }
 
 func (s *OutsidePauseState) syncEpochLocked(epoch uint64, hasEpoch bool) {
@@ -896,6 +900,29 @@ func (s *OutsidePauseState) isTickedOff(name string) bool {
 	}
 	s.mu.Lock()
 	_, ok := s.tickedOff[name]
+	s.mu.Unlock()
+	return ok
+}
+
+func (s *OutsidePauseState) markServedNonFitting(name string) {
+	if s == nil || name == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.servedNonFitting == nil {
+		s.servedNonFitting = make(map[string]struct{})
+	}
+	s.servedNonFitting[name] = struct{}{}
+	s.hasServedNonFitting.Store(true)
+	s.mu.Unlock()
+}
+
+func (s *OutsidePauseState) wasServedNonFitting(name string) bool {
+	if s == nil || name == "" || !s.hasServedNonFitting.Load() {
+		return false
+	}
+	s.mu.Lock()
+	_, ok := s.servedNonFitting[name]
 	s.mu.Unlock()
 	return ok
 }
@@ -1188,6 +1215,8 @@ type OutsidePauseCollector[T any] struct {
 	oldestAnyUnusedFitEq   T
 	oldestAnyUnusedFitEqMk *models.Mock
 	oldestAnyUnusedFitEqAt time.Time
+
+	hasAnyFitInShape bool
 }
 
 // NewOutsidePauseCollector creates a streaming single-pass collector for
@@ -1344,10 +1373,19 @@ func (c *OutsidePauseCollector[T]) Add(cand T) {
 
 	// Rule 1: a used recording is NEVER given again,
 	// whichever path used it. Unnamed recordings fail closed as used.
-	if mk.Name == "" || (c.req.IsUsed != nil && c.req.IsUsed(cand)) || IsRecordingUsed(c.db, mk) {
+	if mk.Name == "" {
+		return
+	}
+	if (c.req.IsUsed != nil && c.req.IsUsed(cand)) || IsRecordingUsed(c.db, mk) {
+		if !c.inOpenTest && !c.hasAnyFitInShape && !c.state.wasServedNonFitting(mk.Name) && c.req.Fits(cand) {
+			c.hasAnyFitInShape = true
+		}
 		return
 	}
 	fits := c.req.Fits(cand)
+	if fits {
+		c.hasAnyFitInShape = true
+	}
 	if c.inOpenTest && !fits {
 		return
 	}
@@ -1718,10 +1756,92 @@ func (c *OutsidePauseCollector[T]) decideInternal() (OutsidePauseDecision[T], bo
 		}, false
 	}
 
-	// Equal-like calls (marked/masked or list-order-only) never tick off
-	// earlier pauses: if no fitting unused recording stands in the present
-	// pause, serve the oldest unused recording of the present pause (or
-	// overall without a schedule), and refuse once the present pause is empty.
+	// Between tests with data-carrying answers, when no unused fitting
+	// recording stands in the present pause AND at least one recording of the
+	// shape fits this call (used by a fitting caller or unused in another
+	// pause), the caller has recordings of its own: never Serve a non-fitting
+	// recording (another worker's/key's recording) and never tick off another
+	// worker's earlier-pause recording. An earlier pause with an unused
+	// fitting recording still refuses and ticks off as today; otherwise where
+	// the full-shape path would Serve a non-fitting recording, return
+	// OutsidePauseFallbackReleased so nothing is claimed and released v3.13.23
+	// chooses.
+	if c.hasAnyFitInShape {
+		if c.equalLikeOnly {
+			if (!c.hasSchedule && c.hasAnyUnusedEq) || (c.hasSchedule && c.hasPresentEq) {
+				return OutsidePauseDecision[T]{
+					Action:         OutsidePauseFallbackReleased,
+					AnswersHasData: true,
+					CurrentPause:   c.curPause,
+				}, false
+			}
+			if !c.hasAnyUnusedEq {
+				return OutsidePauseDecision[T]{
+					Action:         OutsidePauseRefuse,
+					Reason:         OutsidePauseRefuseAllUsed,
+					AnswersHasData: true,
+					CurrentPause:   c.curPause,
+				}, false
+			}
+			return OutsidePauseDecision[T]{
+				Action:         OutsidePauseRefuse,
+				Reason:         OutsidePauseRefuseNoPresentPause,
+				AnswersHasData: true,
+				CurrentPause:   c.curPause,
+			}, false
+		}
+
+		if c.hasSchedule && len(c.earlierFit) > 0 {
+			for i := range c.earlierFit {
+				name := c.earlierFit[i].mk.Name
+				if c.state.tryTickOff(name) {
+					return OutsidePauseDecision[T]{
+						Action:         OutsidePauseRefuse,
+						Reason:         OutsidePauseRefuseEarlierUnused,
+						TickedOff:      name,
+						AnswersHasData: true,
+						CurrentPause:   c.curPause,
+					}, false
+				}
+			}
+			if c.earlierFitOver {
+				c.racedTick = true
+				return OutsidePauseDecision[T]{
+					Action:         OutsidePauseRefuse,
+					Reason:         OutsidePauseRefuseEarlierUnused,
+					AnswersHasData: true,
+					CurrentPause:   c.curPause,
+				}, true
+			}
+		}
+
+		if (!c.hasSchedule && c.hasAnyUnused) || (c.hasSchedule && c.hasPresent) {
+			return OutsidePauseDecision[T]{
+				Action:         OutsidePauseFallbackReleased,
+				AnswersHasData: true,
+				CurrentPause:   c.curPause,
+			}, false
+		}
+		if !c.hasAnyUnused || !c.hasSchedule || !c.hasLater {
+			return OutsidePauseDecision[T]{
+				Action:         OutsidePauseRefuse,
+				Reason:         OutsidePauseRefuseAllUsed,
+				AnswersHasData: true,
+				CurrentPause:   c.curPause,
+			}, false
+		}
+		return OutsidePauseDecision[T]{
+			Action:         OutsidePauseRefuse,
+			Reason:         OutsidePauseRefuseNoPresentPause,
+			AnswersHasData: true,
+			CurrentPause:   c.curPause,
+		}, false
+	}
+
+	// No recording of the shape fits this call (e.g. changed counter/number,
+	// bare call, or mock replay): apply full-shape pause rules as before,
+	// noting any recording served as a non-fitting fallback so a shifted
+	// sequence (such as a counter running behind) never starves later calls.
 	if c.equalLikeOnly {
 		if !c.hasAnyUnusedEq {
 			return OutsidePauseDecision[T]{
@@ -1732,6 +1852,7 @@ func (c *OutsidePauseCollector[T]) decideInternal() (OutsidePauseDecision[T], bo
 			}, false
 		}
 		if !c.hasSchedule {
+			c.state.markServedNonFitting(c.oldestAnyUnusedEqMk.Name)
 			return OutsidePauseDecision[T]{
 				Action:         OutsidePauseServe,
 				Candidate:      c.oldestAnyUnusedEq,
@@ -1741,6 +1862,7 @@ func (c *OutsidePauseCollector[T]) decideInternal() (OutsidePauseDecision[T], bo
 			}, false
 		}
 		if c.hasPresentEq {
+			c.state.markServedNonFitting(c.oldestPresentEqMk.Name)
 			return OutsidePauseDecision[T]{
 				Action:         OutsidePauseServe,
 				Candidate:      c.oldestPresentEq,
@@ -1771,6 +1893,7 @@ func (c *OutsidePauseCollector[T]) decideInternal() (OutsidePauseDecision[T], bo
 		}, false
 	}
 	if !c.hasSchedule {
+		c.state.markServedNonFitting(c.oldestAnyUnusedMk.Name)
 		return OutsidePauseDecision[T]{
 			Action:         OutsidePauseServe,
 			Candidate:      c.oldestAnyUnused,
@@ -1811,6 +1934,7 @@ func (c *OutsidePauseCollector[T]) decideInternal() (OutsidePauseDecision[T], bo
 		}
 	}
 	if c.hasPresent {
+		c.state.markServedNonFitting(c.oldestPresentMk.Name)
 		return OutsidePauseDecision[T]{
 			Action:         OutsidePauseServe,
 			Candidate:      c.oldestPresent,

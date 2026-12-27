@@ -174,7 +174,7 @@ func TestOutsideChangedCall_FitsAcrossAll16Kinds(t *testing.T) {
 				}
 			})
 
-			t.Run("between_tests_marked_only_mixed_fits_orders_without_earlier_tickoff", func(t *testing.T) {
+			t.Run("between_tests_marked_only_mixed_fits_never_steals_nonfit_and_no_earlier_tickoff", func(t *testing.T) {
 				db := newStubOutsideWriteDB(sched, models.RunEnd(0), true, true)
 				mP0 := makeKindDataMock("mk-p0", base.Add(2*time.Second), `{"row":"p0"}`)
 				mP1NonFit := makeKindDataMock("mk-p1-nonfit", base.Add(17*time.Second), `{"row":"p1-other"}`)
@@ -192,11 +192,11 @@ func TestOutsideChangedCall_FitsAcrossAll16Kinds(t *testing.T) {
 					t.Fatalf("marked mixed call 1: want Serve(mk-p1-fit), got %+v", d1)
 				}
 				db.markUsed(mP1Fit.Name)
-				// Present pause still has mk-p1-nonfit; marked-only call must serve
-				// mk-p1-nonfit directly without ticking off earlier mk-p0.
+				// Caller has its own recording (mk-p1-fit, now used); never Serve
+				// non-fitting mk-p1-nonfit or tick off earlier mk-p0.
 				d2 := DecideOutsideChangedCall(db, req, cohort)
-				if d2.Action != OutsidePauseServe || d2.Mock != mP1NonFit || d2.TickedOff != "" {
-					t.Fatalf("marked mixed call 2: want Serve(mk-p1-nonfit) without tick-off, got %+v", d2)
+				if d2.Action != OutsidePauseFallbackReleased || d2.Mock != nil || d2.TickedOff != "" {
+					t.Fatalf("marked mixed call 2: want FallbackReleased without tick-off, got %+v", d2)
 				}
 				if IsTickedOffForChangedOutsideCalls(db, nil, mP0.Name) {
 					t.Fatalf("marked mixed call must not tick off earlier %s", mP0.Name)
@@ -219,7 +219,7 @@ func TestOutsideChangedCall_FitsAcrossAll16Kinds(t *testing.T) {
 				}
 			})
 
-			t.Run("between_tests_present_pause_unused_fit_first_then_different_rule2", func(t *testing.T) {
+			t.Run("between_tests_present_pause_unused_fit_first_never_steals_nonfit", func(t *testing.T) {
 				db := newStubOutsideWriteDB(sched, models.RunEnd(0), true, true)
 				mP0NonFit := makeKindDataMock("p0-nonfit", base.Add(2*time.Second), `{"row":"p0"}`)
 				mP1NonFit := makeKindDataMock("p1-nonfit", base.Add(17*time.Second), `{"row":"p1-other"}`)
@@ -243,25 +243,25 @@ func TestOutsideChangedCall_FitsAcrossAll16Kinds(t *testing.T) {
 				}
 				db.markUsed(mP1Fit.Name)
 
-				// Call 2: no unused fit left in present pause -> treated as
-				// Different over the full shape: Rule 3 ticks off earlier unused
-				// p0-nonfit and refuses.
+				// Call 2 (slice & stream): caller has its own recordings (p1-fit,
+				// p2-fit); must return FallbackReleased without ticking off
+				// non-fitting p0-nonfit or serving non-fitting p1-nonfit.
 				dec2 := DecideOutsideChangedCall(db, req, cohort)
-				if dec2.Action != OutsidePauseRefuse || dec2.Reason != OutsidePauseRefuseEarlierUnused || dec2.TickedOff != mP0NonFit.Name {
-					t.Fatalf("gap call 2: want Refuse(EarlierUnused, p0-nonfit), got %+v", dec2)
+				if dec2.Action != OutsidePauseFallbackReleased || dec2.Mock != nil || dec2.TickedOff != "" {
+					t.Fatalf("gap call 2 slice: want FallbackReleased (never tick off p0-nonfit or serve p1-nonfit), got %+v", dec2)
+				}
+				dec2S, err := DecideOutsideChangedCallStream(db, req, streamAll(cohort))
+				if err != nil || dec2S.Action != OutsidePauseFallbackReleased || dec2S.Mock != nil || dec2S.TickedOff != "" {
+					t.Fatalf("gap call 2 stream: want FallbackReleased, got %+v err=%v", dec2S, err)
+				}
+				if IsTickedOffForChangedOutsideCalls(db, nil, mP0NonFit.Name) {
+					t.Fatalf("non-fitting earlier recording %s must not be ticked off", mP0NonFit.Name)
 				}
 
-				// Call 3: earlier pause drained, p1-nonfit is unused in present
-				// pause -> Rule 2 serves p1-nonfit (matching released behavior
-				// for changed plain values / unmarked fields in present pause).
-				dec3 := DecideOutsideChangedCall(db, req, cohort)
-				if dec3.Action != OutsidePauseServe || dec3.Mock != mP1NonFit {
-					t.Fatalf("gap call 3 slice: want Serve(p1-nonfit) via Rule 2, got %+v", dec3)
-				}
+				// Once p1-nonfit is also used by its own owner, present pause is
+				// exhausted while p2-fit remains in future Pause 2 -> MUST refuse,
+				// never steal p2-fit.
 				db.markUsed(mP1NonFit.Name)
-
-				// Call 4 (slice & stream): present pause exhausted while p2-fit
-				// remains in future Pause 2 -> MUST refuse, never steal p2-fit.
 				dec4 := DecideOutsideChangedCall(db, req, cohort)
 				if dec4.Action != OutsidePauseRefuse || dec4.Reason != OutsidePauseRefuseNoPresentPause {
 					t.Fatalf("gap call 4 slice: want Refuse(NoPresentPause), got %+v", dec4)
