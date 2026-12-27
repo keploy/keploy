@@ -5503,16 +5503,26 @@ func (m *SyncMockManager) AddMock(mock *models.Mock) MockDrop {
 				switch {
 				case ok && ownerW.keep:
 					if !m.goneLocked(ownerW.recording) {
-						mock.Name = "mock-" + generateRandomString(8)
-						owner = ownerW.testName
-						if ownerW.mapping && ownerW.testName != "" && m.mappingChan != nil {
-							lateCh = m.mappingChan
-							lateEntry = &models.TestMockMapping{
-								TestName:    ownerW.testName,
-								MockIDs:     []string{mock.Name},
-								RequestedAt: at,
+						if m.openClaimLocked(at, nil) {
+							var refs ownerRefs
+							ref := refs.of(ownerW, true)
+							if m.startupClaimedLocked(mock, nil, ref) {
+								mock.Name = "mock-" + generateRandomString(8)
+								noted = m.noteSentClaimedLocked(mock, nil, ref)
+								name = mock.Name
 							}
-							paidLate = m.oweMapping(at)
+						} else {
+							mock.Name = "mock-" + generateRandomString(8)
+							owner = ownerW.testName
+							if ownerW.mapping && ownerW.testName != "" && m.mappingChan != nil {
+								lateCh = m.mappingChan
+								lateEntry = &models.TestMockMapping{
+									TestName:    ownerW.testName,
+									MockIDs:     []string{mock.Name},
+									RequestedAt: at,
+								}
+								paidLate = m.oweMapping(at)
+							}
 						}
 					}
 				case behind:
