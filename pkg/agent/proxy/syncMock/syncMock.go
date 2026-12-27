@@ -500,6 +500,7 @@ type SyncMockManager struct {
 	endSharedLossWipes       atomic.Uint64
 	owedStopLetGo            atomic.Uint64
 	endRecordingBufferDrops  atomic.Uint64
+	endRecordingPreStopDrops atomic.Uint64
 	pressureDroppedCountable atomic.Uint64
 	noRecordingDrops         atomic.Uint64
 	refusedAtStopDrops       atomic.Uint64
@@ -5076,12 +5077,7 @@ const dropNamesMax = 16
 // nameDrop names mock, dropped for why, for its session's summary, while the
 // summary has room. Every drop passes here, an unread answer's too: its parser
 // may have said it kept it, and this is the report of what became of it.
-func (m *SyncMockManager) nameDrop(mock *models.Mock, why string) {
-	m.dropNamesMu.Lock()
-	defer m.dropNamesMu.Unlock()
-	if len(m.dropNames) >= dropNamesMax {
-		return
-	}
+func formatDropName(mock *models.Mock, why string) string {
 	what := string(mock.Kind) + " mock"
 	if q := mock.Spec.DNSReq; q != nil {
 		what += " of question " + dnsQuestion(mock)
@@ -5089,7 +5085,16 @@ func (m *SyncMockManager) nameDrop(mock *models.Mock, why string) {
 	if mock.ConnectionID != "" {
 		what += " of connection " + mock.ConnectionID
 	}
-	m.dropNames = append(m.dropNames, what+", asked at "+mock.Spec.ReqTimestampMock.Format(time.RFC3339Nano)+": "+why)
+	return what + ", asked at " + mock.Spec.ReqTimestampMock.Format(time.RFC3339Nano) + ": " + why
+}
+
+func (m *SyncMockManager) nameDrop(mock *models.Mock, why string) {
+	m.dropNamesMu.Lock()
+	defer m.dropNamesMu.Unlock()
+	if len(m.dropNames) >= dropNamesMax {
+		return
+	}
+	m.dropNames = append(m.dropNames, formatDropName(mock, why))
 }
 
 // dnsQuestion is the question a DNS mock answers, its name and type: a DNS
@@ -7511,15 +7516,26 @@ func (m *SyncMockManager) NoteMockLeftOut() {
 }
 
 // MocksLeftOut returns how many mocks NoteMockLeftOut has counted: the mocks
-// left out because a parser could not record them, over the manager's life,
-// like the drop counters (GetDropStats). The count only grows, so what it grew
-// by over a recording session is that session's: routes/record.go's summary
-// reports that.
+// left out because a parser could not record them, plus any pre-stop buffered
+// mocks discarded when a recording ended without delivering them, over the
+// manager's life, like the drop counters (GetDropStats). The count only grows,
+// so what it grew by over a recording session is that session's:
+// routes/record.go's summary reports that.
 func (m *SyncMockManager) MocksLeftOut() int64 {
 	if m == nil {
 		return 0
 	}
 	return m.leftOut.Load()
+}
+
+// EndRecordingPreStopDrops returns how many non-undelivered pre-stop mocks
+// were still sitting in m.buffer and discarded by EndRecording over the
+// manager's life. Nil-safe.
+func (m *SyncMockManager) EndRecordingPreStopDrops() uint64 {
+	if m == nil {
+		return 0
+	}
+	return m.endRecordingPreStopDrops.Load()
 }
 
 // WasPressureActiveInWindow returns (true, overlapCount) if memory pressure

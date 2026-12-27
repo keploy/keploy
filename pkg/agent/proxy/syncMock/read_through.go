@@ -195,12 +195,21 @@ func (m *SyncMockManager) drainReadThroughPendingLocked(outChanBound bool, mocks
 // so in-flight requests waiting for a keep decision still observe their own
 // pending mocks via bufferPendingInLocked.
 func (m *SyncMockManager) flushUnownedReadThrough() {
+	_ = m.flushUnownedReadThroughMarked()
+}
+
+// flushUnownedReadThroughMarked is flushUnownedReadThrough returning the set of
+// buffer pointers that were rescued (or deduplicated into an already-rescued
+// read-through key) so EndRecording's final pre-stop buffer save does not emit
+// a second copy of a mock already saved via the read-through tier.
+func (m *SyncMockManager) flushUnownedReadThroughMarked() map[*models.Mock]struct{} {
 	var mocksToSend []ownedMock
+	var handled map[*models.Mock]struct{}
 	m.mu.Lock()
 	outChanBound, _ := m.outChanStatus()
 	if !outChanBound {
 		m.mu.Unlock()
-		return
+		return nil
 	}
 	m.drainReadThroughPendingLocked(outChanBound, &mocksToSend)
 	openFrom, open := m.openFromLocked()
@@ -212,7 +221,12 @@ func (m *SyncMockManager) flushUnownedReadThrough() {
 		if open && !mk.Spec.ReqTimestampMock.IsZero() && !mk.Spec.ReqTimestampMock.Before(openFrom) {
 			continue
 		}
-		m.offerReadThroughLocked(mk, outChanBound, &mocksToSend)
+		if m.offerReadThroughLocked(mk, outChanBound, &mocksToSend) {
+			if handled == nil {
+				handled = make(map[*models.Mock]struct{})
+			}
+			handled[mk] = struct{}{}
+		}
 	}
 	m.noteTaken(mocksToSend)
 	rescued, deduped, capped, entries, retainedBytes := m.readThrough.rescued, m.readThrough.deduped, m.readThrough.capped, len(m.readThrough.seen), m.readThrough.bytes
@@ -227,4 +241,5 @@ func (m *SyncMockManager) flushUnownedReadThrough() {
 			zap.Int64("bytes", retainedBytes))
 	}
 	m.sendTaken(mocksToSend)
+	return handled
 }
