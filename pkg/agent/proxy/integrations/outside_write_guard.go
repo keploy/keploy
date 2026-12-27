@@ -808,11 +808,11 @@ func resolveOutsidePauseState(db MockMemDb, fallback *OutsidePauseState) *Outsid
 			return st
 		}); ok {
 			if st, ok := raw.(*OutsidePauseState); ok {
+				st.mu.Lock()
 				if ep, has := StagingEpochOf(root); has {
-					st.mu.Lock()
 					st.syncEpochLocked(ep, true)
-					st.mu.Unlock()
 				}
+				st.mu.Unlock()
 				return st
 			}
 		}
@@ -920,10 +920,17 @@ func (s *outsidePauseClaimState) arm(root MockMemDb, slot any) {
 	// Never hold s.mu across WhenRestaged: a closed store runs the callback
 	// synchronously on the calling goroutine (inArm is still true, stopping
 	// re-arming with zero recursion and zero deadlock).
+	//
+	// Match OutsidePauseState.arm: reset only when the staging epoch advances
+	// (a new test set) or no epoch is exposed, so mid-set CloseActiveTestWindow
+	// and per-test window stagings never wipe active claims within the same set.
 	WhenRestaged(root, slot, func() {
 		curEpoch, hasEpoch := StagingEpochOf(root)
 		s.mu.Lock()
-		s.resetLocked(curEpoch, hasEpoch)
+		cleared := !hasEpoch || !s.hasEpoch || curEpoch != s.epoch
+		if cleared {
+			s.resetLocked(curEpoch, hasEpoch)
+		}
 		s.mu.Unlock()
 		if !inArm.Load() {
 			s.arm(root, slot)
@@ -957,9 +964,9 @@ func NewOutsidePauseClaimSet(slot any) *OutsidePauseClaimSet {
 	return s
 }
 
-func (s *OutsidePauseClaimSet) resolve(db MockMemDb) (*outsidePauseClaimState, uint64, bool) {
+func (s *OutsidePauseClaimSet) resolve(db MockMemDb) (*outsidePauseClaimState, MockMemDb) {
 	if s == nil {
-		return nil, 0, false
+		return nil, nil
 	}
 	slot := s.slot
 	if slot == nil {
@@ -980,12 +987,11 @@ func (s *OutsidePauseClaimSet) resolve(db MockMemDb) (*outsidePauseClaimState, u
 			return st
 		}); ok {
 			if st, ok := raw.(*outsidePauseClaimState); ok {
-				ep, has := StagingEpochOf(root)
-				return st, ep, has
+				return st, root
 			}
 		}
 	}
-	return &s.local, 0, false
+	return &s.local, nil
 }
 
 // TryClaim atomically marks name as claimed in the current staging. Returns
@@ -995,13 +1001,16 @@ func (s *OutsidePauseClaimSet) TryClaim(db MockMemDb, name string) bool {
 	if s == nil || name == "" {
 		return false
 	}
-	st, ep, hasEp := s.resolve(db)
+	st, root := s.resolve(db)
 	if st == nil {
 		return false
 	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	st.syncEpochLocked(ep, hasEp)
+	if root != nil {
+		ep, hasEp := StagingEpochOf(root)
+		st.syncEpochLocked(ep, hasEp)
+	}
 	if _, exists := st.claimed[name]; exists {
 		return false
 	}
@@ -1017,13 +1026,16 @@ func (s *OutsidePauseClaimSet) IsClaimed(db MockMemDb, name string) bool {
 	if s == nil || name == "" {
 		return false
 	}
-	st, ep, hasEp := s.resolve(db)
+	st, root := s.resolve(db)
 	if st == nil {
 		return false
 	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	st.syncEpochLocked(ep, hasEp)
+	if root != nil {
+		ep, hasEp := StagingEpochOf(root)
+		st.syncEpochLocked(ep, hasEp)
+	}
 	_, exists := st.claimed[name]
 	return exists
 }
@@ -1034,13 +1046,16 @@ func (s *OutsidePauseClaimSet) Release(db MockMemDb, name string) {
 	if s == nil || name == "" {
 		return
 	}
-	st, ep, hasEp := s.resolve(db)
+	st, root := s.resolve(db)
 	if st == nil {
 		return
 	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	st.syncEpochLocked(ep, hasEp)
+	if root != nil {
+		ep, hasEp := StagingEpochOf(root)
+		st.syncEpochLocked(ep, hasEp)
+	}
 	delete(st.claimed, name)
 }
 
@@ -1265,16 +1280,28 @@ func (c *OutsidePauseCollector[T]) Add(cand T) {
 		recPause, placed = RecordingPauseIndex(c.sched, mk)
 	}
 
-	// For equal-like calls (marked/masked or list-order-only), recordings
-	// ticked off ONLY for changed calls remain eligible in the present pause
-	// (and overall when no WindowSchedule exists).
+	// For equal-like calls (marked/masked or list-order-only) and open-test
+	// outside writes, recordings ticked off ONLY for changed calls remain
+	// eligible in the present pause (and overall when no WindowSchedule exists).
+	// When a test window n+1 is open (inOpenTest), an unowned worker recording
+	// captured inside open test n+1's own window [Start, End] also belongs to
+	// the present moment rather than a later pause (recordings strictly after
+	// Window(curPause).End remain later-pause and are never stolen).
+	isPresent := placed && recPause == c.curPause
+	if !isPresent && c.inOpenTest && placed && recPause == c.curPause+1 &&
+		c.curPause >= 0 && c.curPause < c.sched.Len() {
+		winEnd := c.sched.Window(c.curPause).End
+		if !winEnd.IsZero() && !at.After(winEnd) {
+			isPresent = true
+		}
+	}
 	if !c.hasAnyUnusedEq || earlierRecording(at, mk.Name, c.oldestAnyUnusedEqAt, c.oldestAnyUnusedEqMk.Name) {
 		c.hasAnyUnusedEq = true
 		c.oldestAnyUnusedEq = cand
 		c.oldestAnyUnusedEqMk = mk
 		c.oldestAnyUnusedEqAt = at
 	}
-	if placed && recPause == c.curPause {
+	if isPresent {
 		if !c.hasPresentEq || earlierRecording(at, mk.Name, c.oldestPresentEqAt, c.oldestPresentEqMk.Name) {
 			c.hasPresentEq = true
 			c.oldestPresentEq = cand
@@ -1653,9 +1680,11 @@ func DecideOutsideChangedCall[T any](
 	return col.Decide()
 }
 
-// DecideInOpenTestOutsideChangedCall evaluates a changed call arriving while
-// test n+1 is already open against outside-of-test recordings (after the open
-// test's own recordings and exact outside-of-test recordings did not match).
+// DecideInOpenTestOutsideChangedCall evaluates a changed outside WRITE arriving
+// while test n+1 is already open against outside-of-test recordings (after the
+// open test's own recordings and exact outside-of-test recordings did not
+// match). Intended for writes only; read-only polls keep their existing read
+// path.
 //
 // Pass ALL recorded outside-of-test candidates of req.ShapeKey (both used and
 // unused) without pre-filtering out used ones.
@@ -1669,7 +1698,7 @@ func DecideInOpenTestOutsideChangedCall[T any](
 	req OutsideChangedCallRequest[T],
 	candidates []T,
 ) OutsidePauseDecision[T] {
-	if outsideGuardBypassed(db) || len(req.Diffs) == 0 {
+	if len(candidates) == 0 || req.MockOf == nil || outsideGuardBypassed(db) || len(req.Diffs) == 0 {
 		return OutsidePauseDecision[T]{
 			Action:       OutsidePauseAsToday,
 			CurrentPause: -1,
@@ -1681,12 +1710,6 @@ func DecideInOpenTestOutsideChangedCall[T any](
 			Action:       OutsidePauseRefuse,
 			Reason:       OutsidePauseRefuseInOpenTestDisallowed,
 			CurrentPause: curPause,
-		}
-	}
-	if len(candidates) == 0 || req.MockOf == nil {
-		return OutsidePauseDecision[T]{
-			Action:       OutsidePauseAsToday,
-			CurrentPause: -1,
 		}
 	}
 	col := NewInOpenTestOutsidePauseCollector(db, req)
@@ -1699,13 +1722,13 @@ func DecideInOpenTestOutsideChangedCall[T any](
 // DecideInOpenTestOutsideChangedCallStream is the streaming companion to
 // DecideInOpenTestOutsideChangedCall for off-heap cohorts streamed from disk
 // (such as StreamWindowOffHeapCohortStaged, including both used and unused
-// outside-of-test recordings).
+// outside-of-test recordings). Intended for writes only.
 func DecideInOpenTestOutsideChangedCallStream[T any](
 	db MockMemDb,
 	req OutsideChangedCallRequest[T],
 	stream func(add func(T)) error,
 ) (OutsidePauseDecision[T], error) {
-	if outsideGuardBypassed(db) || len(req.Diffs) == 0 {
+	if stream == nil || req.MockOf == nil || outsideGuardBypassed(db) || len(req.Diffs) == 0 {
 		return OutsidePauseDecision[T]{
 			Action:       OutsidePauseAsToday,
 			CurrentPause: -1,
@@ -1717,12 +1740,6 @@ func DecideInOpenTestOutsideChangedCallStream[T any](
 			Action:       OutsidePauseRefuse,
 			Reason:       OutsidePauseRefuseInOpenTestDisallowed,
 			CurrentPause: curPause,
-		}, nil
-	}
-	if stream == nil || req.MockOf == nil {
-		return OutsidePauseDecision[T]{
-			Action:       OutsidePauseAsToday,
-			CurrentPause: -1,
 		}, nil
 	}
 	col := NewInOpenTestOutsidePauseCollector(db, req)
@@ -1782,6 +1799,33 @@ func AnswersEqualApartFromTimesForKind(kind OutsideAnswerKind, a []byte, tA time
 	return textEqualApartFromTimes(sa, tA, sb, tB)
 }
 
+// isOutsideUserDataContainerKey reports whether lowerKey names a user
+// application data container inside a structured protocol answer map (for
+// example Aerospike "bins", ZooKeeper "data", Memcached/Couchbase "body", SQL
+// "rows"). Server-receipt stripping NEVER descends into these containers so
+// application fields that happen to share a receipt name (such as an Aerospike
+// bin named "ttl" or a ZooKeeper znode JSON field named "version") stay data.
+func isOutsideUserDataContainerKey(lowerKey string) bool {
+	switch lowerKey {
+	case "bins",
+		"body",
+		"data",
+		"value",
+		"values",
+		"payload",
+		"row",
+		"rows",
+		"message",
+		"result",
+		"document",
+		"documents",
+		"ops",
+		"fields":
+		return true
+	}
+	return false
+}
+
 func stripServerReceiptFields(kind OutsideAnswerKind, v any) any {
 	if !hasPayloadReceiptFields(kind) {
 		return v
@@ -1791,6 +1835,10 @@ func stripServerReceiptFields(kind OutsideAnswerKind, v any) any {
 		out := make(map[string]any, len(tv))
 		for k, val := range tv {
 			if IsOutsideServerReceiptField(kind, k) {
+				continue
+			}
+			if isOutsideUserDataContainerKey(strings.ToLower(strings.TrimSpace(k))) {
+				out[k] = val
 				continue
 			}
 			out[k] = stripServerReceiptFields(kind, val)
@@ -2018,7 +2066,9 @@ func typedValuesEqualApartFromTimesForKind(kind OutsideAnswerKind, field string,
 		if !okB {
 			return false
 		}
-		return AnswersEqualApartFromTimesForKind(kind, ba, tA, bb, tB)
+		// Compare embedded user []byte payloads apart from clock times only
+		// (never stripping protocol server-receipt keys from user JSON bytes).
+		return AnswersEqualApartFromTimes(ba, tA, bb, tB)
 	}
 	if na, okA := formatNumericValue(a); okA {
 		nb, okB := formatNumericValue(b)
@@ -2569,23 +2619,27 @@ func isReadOnlyHTTPMethod(method string) bool {
 }
 
 func httpMethodAllowsWriteReceipts(a, b *models.HTTPReq) bool {
-	if a != nil && isReadOnlyHTTPMethod(string(a.Method)) {
+	if a == nil || b == nil {
 		return false
 	}
-	if b != nil && isReadOnlyHTTPMethod(string(b.Method)) {
+	ma := strings.TrimSpace(string(a.Method))
+	mb := strings.TrimSpace(string(b.Method))
+	if ma == "" || mb == "" {
 		return false
 	}
-	return true
+	return !isReadOnlyHTTPMethod(ma) && !isReadOnlyHTTPMethod(mb)
 }
 
 func http2MethodAllowsWriteReceipts(a, b *models.HTTP2Req) bool {
-	if a != nil && isReadOnlyHTTPMethod(string(a.Method)) {
+	if a == nil || b == nil {
 		return false
 	}
-	if b != nil && isReadOnlyHTTPMethod(string(b.Method)) {
+	ma := strings.TrimSpace(string(a.Method))
+	mb := strings.TrimSpace(string(b.Method))
+	if ma == "" || mb == "" {
 		return false
 	}
-	return true
+	return !isReadOnlyHTTPMethod(ma) && !isReadOnlyHTTPMethod(mb)
 }
 
 func httpHeadersEqualApartFromTimes(includeWriteReceipts bool, a map[string]string, tA time.Time, b map[string]string, tB time.Time) bool {
@@ -2668,6 +2722,13 @@ func grpcRespEqualApartFromTimes(kind OutsideAnswerKind, a *models.GrpcResp, tA 
 		return false
 	}
 	if !httpHeadersEqualApartFromTimes(true, a.Headers.OrdinaryHeaders, tA, b.Headers.OrdinaryHeaders, tB) {
+		return false
+	}
+	ta, tb := a.TrailersAsRead(), b.TrailersAsRead()
+	if !httpHeadersEqualApartFromTimes(true, ta.PseudoHeaders, tA, tb.PseudoHeaders, tB) {
+		return false
+	}
+	if !httpHeadersEqualApartFromTimes(true, ta.OrdinaryHeaders, tA, tb.OrdinaryHeaders, tB) {
 		return false
 	}
 	if a.Body.CompressionFlag != b.Body.CompressionFlag {

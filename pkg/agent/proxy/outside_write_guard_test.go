@@ -654,16 +654,18 @@ func TestOutsidePauseClaimSet_MultiSetSameNamesAndClosedStoreNoDeadlock(t *testi
 
 	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
 
-	// Stage 3 consecutive test sets on the SAME MockManager (exercising both
-	// ResetForReplaySession between sets and repeated SetMocksWithWindow), every
-	// set containing the exact same recording name "mock-5". Claims MUST empty
-	// on EVERY set, not only once per manager.
+	// Stage 3 consecutive test sets on the SAME MockManager (each set starts with
+	// ResetForReplaySession + BaseTime staging so StagingEpoch advances on every
+	// set), every set containing the exact same recording name "mock-5".
+	// Within each set, verify that mid-set CloseActiveTestWindow() and per-test
+	// SetMocksWithWindow do NOT wipe an active claim, while the next set's
+	// staging empties the claim map cleanly every time.
+	t.Setenv("KEPLOY_PROVEN", "")
 	for setIdx := 1; setIdx <= 3; setIdx++ {
-		if setIdx == 2 {
+		if setIdx > 1 {
 			mm.ResetForReplaySession()
 		}
-		tStart := base.Add(time.Duration(setIdx*10) * time.Second)
-		mm.SetMocksWithWindow(nil, []*models.Mock{mk("mock-5")}, tStart, tStart.Add(5*time.Second))
+		mm.SetMocksWithWindow(nil, []*models.Mock{mk("mock-5")}, models.BaseTime, base.Add(time.Hour))
 
 		if claims.IsClaimed(mm, "mock-5") {
 			t.Fatalf("set %d: mock-5 should start unclaimed after restage", setIdx)
@@ -698,6 +700,18 @@ func TestOutsidePauseClaimSet_MultiSetSameNamesAndClosedStoreNoDeadlock(t *testi
 		}
 		if !claims.IsClaimed(mm, "mock-5") {
 			t.Fatalf("set %d: expected mock-5 to be claimed", setIdx)
+		}
+
+		// Mid-set per-test window staging + CloseActiveTestWindow() (same
+		// stagingEpoch) MUST NOT wipe the active claim!
+		tStart := base.Add(time.Duration(setIdx*10) * time.Second)
+		mm.SetMocksWithWindow(nil, []*models.Mock{mk("mock-5")}, tStart, tStart.Add(5*time.Second))
+		if !claims.IsClaimed(mm, "mock-5") {
+			t.Fatalf("set %d: mock-5 claim was wiped mid-set by per-test SetMocksWithWindow", setIdx)
+		}
+		mm.CloseActiveTestWindow()
+		if !claims.IsClaimed(mm, "mock-5") {
+			t.Fatalf("set %d: mock-5 claim was wiped mid-set by CloseActiveTestWindow", setIdx)
 		}
 
 		// Release returns the claim cleanly, then re-claim before staging next set.

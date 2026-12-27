@@ -1661,6 +1661,30 @@ func TestDecideInOpenTestOutsideChangedCall_PauseNWhileTestNPlus1Open(t *testing
 			t.Fatalf("single recording got %+v, want FallbackReleased", dec)
 		}
 	})
+
+	t.Run("unowned_worker_inside_open_test_window_is_present_not_later_pause", func(t *testing.T) {
+		db := newStubOutsideWriteDB(sched, models.RunOpen(1), false, true)
+		// Test 2 window is [25s, 30s]. Unowned worker mock at 27s sits inside
+		// Test 2's window (present); mock at 34s sits in Pause 2 (later, never stolen).
+		mInWin := makeHTTPMock("worker-in-t2", base.Add(27*time.Second), 201, nil, `{"id":10}`)
+		mP2 := makeHTTPMock("worker-p2", base.Add(34*time.Second), 201, nil, `{"id":11}`)
+		req := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey: "http:POST:/worker-in-open-window",
+			Diffs:    []OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}},
+			MockOf:   func(m *models.Mock) *models.Mock { return m },
+		}
+
+		dec1 := DecideInOpenTestOutsideChangedCall(db, req, []*models.Mock{mInWin, mP2})
+		if dec1.Action != OutsidePauseServe || dec1.Mock != mInWin || dec1.CurrentPause != 1 {
+			t.Fatalf("unowned worker inside open test window got %+v, want Serve(worker-in-t2)", dec1)
+		}
+		db.markUsed(mInWin.Name)
+
+		dec2 := DecideInOpenTestOutsideChangedCall(db, req, []*models.Mock{mInWin, mP2})
+		if dec2.Action != OutsidePauseRefuse || dec2.Reason != OutsidePauseRefuseNoPresentPause {
+			t.Fatalf("second call must refuse rather than stealing Pause 2 mock: got %+v", dec2)
+		}
+	})
 }
 
 func TestOutsideServerReceiptRegistry_AllProtocolsAndDataPreserved(t *testing.T) {
@@ -1847,6 +1871,17 @@ func TestOutsideServerReceiptRegistry_AllProtocolsAndDataPreserved(t *testing.T)
 		if dec := DecideOutsideChangedCall(db, ageReq, []*models.Mock{age1, age2}); dec.Action != OutsidePauseRefuse || !dec.AnswersHasData {
 			t.Fatalf("HTTP JSON body field 'age' must carry data: got %+v", dec)
 		}
+
+		// Missing HTTPReq (nil) with differing ETag MUST fail closed as data.
+		nilReq1 := makeHTTPMock("nilreq-etag-1", base.Add(16*time.Second), 200, map[string]string{"ETag": `"v1"`}, "")
+		nilReq2 := makeHTTPMock("nilreq-etag-2", base.Add(18*time.Second), 200, map[string]string{"ETag": `"v2"`}, "")
+		db.markUsed(nilReq1.Name)
+		db.markUsed(nilReq2.Name)
+		nilHTTPReq := putReq
+		nilHTTPReq.ShapeKey = "http:nilreq-etag"
+		if dec := DecideOutsideChangedCall(db, nilHTTPReq, []*models.Mock{nilReq1, nilReq2}); dec.Action != OutsidePauseRefuse || !dec.AnswersHasData {
+			t.Fatalf("nil HTTPReq differing ETag must fail closed as data: got %+v", dec)
+		}
 	})
 
 	// 4. Real server data MUST stay data (AnswersHasData == true -> Refuse(AllUsed)).
@@ -1993,6 +2028,99 @@ func TestOutsideServerReceiptRegistry_AllProtocolsAndDataPreserved(t *testing.T)
 		}
 		if dec := DecideOutsideChangedCall(db, nilReq, []*models.Mock{zk1, zk2}); dec.Action != OutsidePauseRefuse || !dec.AnswersHasData {
 			t.Fatalf("nil AnswerFields must fail safe as carrying data: got %+v", dec)
+		}
+
+		// User-data fields inside nested containers and embedded []byte MUST NOT be
+		// stripped even when their key name matches a protocol server receipt.
+		asBin1 := makeGenericMock("as-userttl-1", base.Add(16*time.Second), "u1")
+		asBin2 := makeGenericMock("as-userttl-2", base.Add(18*time.Second), "u2")
+		db.markUsed(asBin1.Name)
+		db.markUsed(asBin2.Name)
+		asUserTTLFields := map[string]map[string]any{
+			asBin1.Name: {"result_code": 0, "generation": uint16(1), "bins": map[string]any{"ttl": 60}},
+			asBin2.Name: {"result_code": 0, "generation": uint16(2), "bins": map[string]any{"ttl": 3600}},
+		}
+		asUserTTLReq := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey:     "aerospike:user-bin-ttl",
+			AnswerKind:   OutsideAnswerKindAerospike,
+			Diffs:        timeDiff,
+			MockOf:       func(m *models.Mock) *models.Mock { return m },
+			AnswerFields: func(m *models.Mock) map[string]any { return asUserTTLFields[m.Name] },
+		}
+		if dec := DecideOutsideChangedCall(db, asUserTTLReq, []*models.Mock{asBin1, asBin2}); dec.Action != OutsidePauseRefuse || !dec.AnswersHasData {
+			t.Fatalf("Aerospike user bin named 'ttl' must stay data: got %+v", dec)
+		}
+
+		zkData1 := makeGenericMock("zk-userdata-1", base.Add(16*time.Second), "d1")
+		zkData2 := makeGenericMock("zk-userdata-2", base.Add(18*time.Second), "d2")
+		db.markUsed(zkData1.Name)
+		db.markUsed(zkData2.Name)
+		zkUserDataFields := map[string]map[string]any{
+			zkData1.Name: {"err": 0, "zxid": int64(7001), "data": []byte(`{"version":1}`)},
+			zkData2.Name: {"err": 0, "zxid": int64(7002), "data": []byte(`{"version":2}`)},
+		}
+		zkUserDataReq := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey:     "zk:user-data-version",
+			AnswerKind:   OutsideAnswerKindZooKeeper,
+			Diffs:        timeDiff,
+			MockOf:       func(m *models.Mock) *models.Mock { return m },
+			AnswerFields: func(m *models.Mock) map[string]any { return zkUserDataFields[m.Name] },
+		}
+		if dec := DecideOutsideChangedCall(db, zkUserDataReq, []*models.Mock{zkData1, zkData2}); dec.Action != OutsidePauseRefuse || !dec.AnswersHasData {
+			t.Fatalf("ZooKeeper znode JSON data 'version' must stay data: got %+v", dec)
+		}
+
+		mcBody1 := makeGenericMock("mc-userbody-1", base.Add(16*time.Second), "b1")
+		mcBody2 := makeGenericMock("mc-userbody-2", base.Add(18*time.Second), "b2")
+		db.markUsed(mcBody1.Name)
+		db.markUsed(mcBody2.Name)
+		mcUserBodyFields := map[string]map[string]any{
+			mcBody1.Name: {"opcode": 1, "status": 0, "cas": uint64(101), "body": []byte(`{"cas":1}`)},
+			mcBody2.Name: {"opcode": 1, "status": 0, "cas": uint64(102), "body": []byte(`{"cas":2}`)},
+		}
+		mcUserBodyReq := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey:     "memcached:user-body-cas",
+			AnswerKind:   OutsideAnswerKindMemcached,
+			Diffs:        timeDiff,
+			MockOf:       func(m *models.Mock) *models.Mock { return m },
+			AnswerFields: func(m *models.Mock) map[string]any { return mcUserBodyFields[m.Name] },
+		}
+		if dec := DecideOutsideChangedCall(db, mcUserBodyReq, []*models.Mock{mcBody1, mcBody2}); dec.Action != OutsidePauseRefuse || !dec.AnswersHasData {
+			t.Fatalf("Memcached JSON body field 'cas' must stay data: got %+v", dec)
+		}
+
+		// gRPC trailers (grpc-status) differing MUST count as data.
+		gt1 := &models.Mock{
+			Name: "grpc-tr-1",
+			Kind: models.GRPC_EXPORT,
+			Spec: models.MockSpec{
+				ReqTimestampMock: base.Add(16 * time.Second),
+				GRPCResp: &models.GrpcResp{
+					Body:     models.GrpcLengthPrefixedMessage{DecodedData: `{"ok":true}`},
+					Trailers: models.GrpcHeaders{OrdinaryHeaders: map[string]string{"grpc-status": "0"}},
+				},
+			},
+		}
+		gt2 := &models.Mock{
+			Name: "grpc-tr-2",
+			Kind: models.GRPC_EXPORT,
+			Spec: models.MockSpec{
+				ReqTimestampMock: base.Add(18 * time.Second),
+				GRPCResp: &models.GrpcResp{
+					Body:     models.GrpcLengthPrefixedMessage{DecodedData: `{"ok":true}`},
+					Trailers: models.GrpcHeaders{OrdinaryHeaders: map[string]string{"grpc-status": "13"}},
+				},
+			},
+		}
+		db.markUsed(gt1.Name)
+		db.markUsed(gt2.Name)
+		gtReq := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey: "grpc:trailers-status",
+			Diffs:    timeDiff,
+			MockOf:   func(m *models.Mock) *models.Mock { return m },
+		}
+		if dec := DecideOutsideChangedCall(db, gtReq, []*models.Mock{gt1, gt2}); dec.Action != OutsidePauseRefuse || !dec.AnswersHasData {
+			t.Fatalf("gRPC differing grpc-status trailer must count as data: got %+v", dec)
 		}
 	})
 }
