@@ -241,7 +241,7 @@ func canonicalPlainBodyHash(body []byte) (bodyHash uint64, keyOrderSig uint64, o
 }
 
 func (a *httpWindowMetaAccumulator) recordCohort(key, normExactPath string, flags uint8, trackBody bool, body []byte) {
-	if key == "" {
+	if key == "" || !a.meta.cohortsComplete {
 		return
 	}
 	cm, ok := a.meta.cohorts[key]
@@ -334,7 +334,7 @@ func (a *httpWindowMetaAccumulator) Add(m *models.Mock) {
 	if len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 || mockHasRedactedURLSlot(m) || mockMayHaveMaskedURL(m) || hasVariables(m) {
 		flags |= httpCohortHasNoiseOrRedacted
 	}
-	if isHTTPPureReceiptResponse(m.Spec.HTTPResp) || mockHasOutsideLoginHeader(m) || (len(m.Spec.HTTPReq.Body) > 0 && bodyHasLoginOrSTSContextFast(m.Spec.HTTPReq.Body)) {
+	if isHTTPDataFreeResp(m) || isHTTPExtraTrivialAckForMeta(m) || mockHasOutsideLoginHeader(m) || (len(m.Spec.HTTPReq.Body) > 0 && bodyHasLoginOrSTSContextFast(m.Spec.HTTPReq.Body)) {
 		flags |= httpCohortHasDataFreeOrLogin
 	}
 	normExact := normalizeExactPath(path)
@@ -351,6 +351,22 @@ func (a *httpWindowMetaAccumulator) Add(m *models.Mock) {
 	}
 	trackBody := method != http.MethodGet && method != http.MethodHead
 	a.recordCohort(coarseKey, normExact, flags, trackBody, []byte(m.Spec.HTTPReq.Body))
+}
+
+func isHTTPExtraTrivialAckForMeta(m *models.Mock) bool {
+	if m == nil || m.HasSpilledResponse() || m.Spec.HTTPResp == nil {
+		return false
+	}
+	resp := m.Spec.HTTPResp
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return false
+	}
+	b := strings.TrimSpace(resp.EffectiveBody())
+	switch strings.ToLower(b) {
+	case "ok", "pong", `{"status":"up"}`, `{"status": "up"}`, `{"partialsuccess":{}}`, `{"partialsuccess": {}}`:
+		return true
+	}
+	return false
 }
 
 func isUUIDShaped36(s string) bool {
@@ -666,7 +682,7 @@ func (m *httpGlobalPoolMeta) WithExtraMocks(mocks []*models.Mock) any {
 }
 
 func httpGlobalPoolMetaOf(mockDb integrations.MockMemDb) (*httpGlobalPoolMeta, bool) {
-	if mockDb == nil {
+	if mockDb == nil || httpCompareBypassFastPaths.Load() {
 		return nil, false
 	}
 	raw := integrations.WindowGlobalPoolMeta(mockDb, models.HTTP)

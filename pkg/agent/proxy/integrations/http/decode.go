@@ -1038,7 +1038,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 						// A call that came with an array in another order is
 						// unstable_order in every round, not only the full one.
 						// input.body is already decompressed per Content-Encoding
-						// above (the raw wire bytes stay in input.encoded) — the
+						// above (the raw wire bytes stay in input.encoded) -- the
 						// exact decoded bytes orderMiss -> liveParts -> learn.DecodeJSON
 						// reads. A decoded body without '[' holds no JSON array, so
 						// it cannot be unstable_order and needs no learn-scope read.
@@ -1198,6 +1198,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 						report.NextSteps = strings.TrimSpace(report.NextSteps + " " + gone)
 					}
 					if refusalCacheArmed && refusalCache != nil && !staged && gone == "" &&
+						reqCtx.Err() == nil && ctx.Err() == nil &&
 						!restaged() && integrations.UnheldWhy(db) == "" && !integrations.CallViewMoved(db) &&
 						n == 0 && lmiss == nil && !ambiguousRedacted && report != nil &&
 						(diag == nil || (diag.answered == nil && diag.variable == nil)) {

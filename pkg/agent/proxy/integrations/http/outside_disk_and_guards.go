@@ -447,21 +447,20 @@ func (h *HTTP) outsideDiffsHaveIDOrEcho(
 	return cand.unclearInURL || cand.unclearInPath || cand.unclearInQuery
 }
 
-// isHTTPDataFreeWrite reports whether (input, m) is a mutating HTTP write
-// whose recorded answer carries no entity/customer data (empty, "{}", "true",
-// or trivial {"ok":true} acks without returned ids, balances, or rows).
-func isHTTPDataFreeWrite(input *req, m *models.Mock) bool {
-	if isHTTPStatusOnlyWrite(input, m) {
+// isHTTPDataFreeResp reports whether m's recorded HTTP response carries no
+// entity/customer data (2xx with empty body, "{}", "true", or trivial ok/status/
+// success acks, and no spilled response). Shared by isHTTPDataFreeWrite and
+// httpWindowMetaAccumulator so the gap-body shortcut and base matching use the
+// exact same definition.
+func isHTTPDataFreeResp(m *models.Mock) bool {
+	if m == nil || m.HasSpilledResponse() || m.Spec.HTTPResp == nil {
+		return false
+	}
+	if isHTTPPureReceiptResponse(m.Spec.HTTPResp) {
 		return true
 	}
-	if input == nil || m == nil || m.HasSpilledResponse() {
-		return false
-	}
-	if input.method == http.MethodGet || input.method == http.MethodHead || isReadOnlyHTTPInput(input) || isReadOnlyHTTPMock(m) {
-		return false
-	}
 	resp := m.Spec.HTTPResp
-	if resp == nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return false
 	}
 	b := strings.TrimSpace(resp.EffectiveBody())
@@ -471,6 +470,22 @@ func isHTTPDataFreeWrite(input *req, m *models.Mock) bool {
 		return true
 	}
 	return false
+}
+
+// isHTTPDataFreeWrite reports whether (input, m) is a mutating HTTP write
+// whose recorded answer carries no entity/customer data (empty, "{}", "true",
+// or trivial {"ok":true} acks without returned ids, balances, or rows).
+func isHTTPDataFreeWrite(input *req, m *models.Mock) bool {
+	if isHTTPStatusOnlyWrite(input, m) {
+		return true
+	}
+	if input == nil || m == nil {
+		return false
+	}
+	if input.method == http.MethodGet || input.method == http.MethodHead || isReadOnlyHTTPInput(input) || isReadOnlyHTTPMock(m) {
+		return false
+	}
+	return isHTTPDataFreeResp(m)
 }
 
 // countDistinctUnreadableLoginsAtRoute counts distinct recorded login requests
@@ -1222,7 +1237,7 @@ func distinctRecordedPathsAtMostOne(cands []*models.Mock) bool {
 // no URL redaction). Used to skip O(N) resident scans and >4,096 off-heap disk
 // cohort streams on never-recorded calls in O(1) with 0 disk decodes.
 func outsideReadCannotMatchDifferentPath(ctx context.Context, mockDb integrations.MockMemDb, input *req, urlNoise []string) bool {
-	if input == nil || input.url == nil || !hasOutsideGuardPhaseInfo(mockDb) {
+	if input == nil || input.url == nil || !hasOutsideGuardPhaseInfo(mockDb) || httpCompareBypassFastPaths.Load() {
 		return false
 	}
 	if input.method != http.MethodGet && input.method != http.MethodHead && !isReadOnlyHTTPInput(input) {

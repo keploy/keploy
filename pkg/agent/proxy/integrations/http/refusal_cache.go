@@ -72,7 +72,15 @@ func (c *httpRefusalCache) armWhenRestaged(base integrations.MockMemDb) {
 	})
 }
 
+// httpCompareBypassFastPaths is toggled exclusively by differential fast-vs-full
+// tests (via export_test.go) to disable all fast indexes, shortcuts, memos, and
+// refusal caching when running the full-path reference arm.
+var httpCompareBypassFastPaths atomic.Bool
+
 func httpRefusalCacheFor(db integrations.MockMemDb) (*httpRefusalCache, bool) {
+	if httpCompareBypassFastPaths.Load() {
+		return nil, false
+	}
 	base, ok := cacheKeyBase(db)
 	if !ok {
 		return nil, false

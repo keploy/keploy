@@ -1096,6 +1096,7 @@ func (m *MockManager) Close() {
 		m.signalRunPlace()
 		// A parser's data built from this manager's reads goes with it.
 		m.letDerivedGo()
+		m.recordedSetMeta.Store(nil)
 		// Drop cold-cache metadata caches, sources, and stats on Close.
 		m.scopeOwnedMu.Lock()
 		m.scopeOwned = nil
@@ -1163,6 +1164,7 @@ func (m *MockManager) IsClosed() bool {
 // rather than panicking.
 func (m *MockManager) ResetForReplaySession() {
 	m.ClearInboundOrigin()
+	m.recordedSetMeta.Store(nil)
 	m.bootPhase.Store(false)
 	m.resetStartupSummary()
 	m.startupLoggedMu.Lock()

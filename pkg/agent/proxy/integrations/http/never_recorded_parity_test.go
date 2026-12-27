@@ -246,6 +246,7 @@ func TestHTTPNeverRecorded_BaseParityAndLoadCost(t *testing.T) {
 	call("gap_form_data_changed", "POST", "api.internal", "http://api.internal/track", "application/x-www-form-urlencoded", "status=ok&attempt=2")
 	call("gap_xml_whitespace", "POST", "api.internal", "http://api.internal/soap", "application/xml", "<req>\n  <ok>1</ok>\n</req>")
 	call("gap_json_reordered_keys", "POST", "api.internal", "http://api.internal/kv-order", "application/json", `{"b":2,"a":1}`)
+	call("gap_json_receipt_changed_scalar", "POST", "api.internal", "http://api.internal/kv-order", "application/json", `{"a":1,"b":3}`)
 	call("gap_json_diff_keyset", "POST", "api.internal", "http://api.internal/kv-order", "application/json", `{"a":1,"c":2}`)
 	call("gap_nonce_query_changed", "GET", "api.internal", "http://api.internal/v1/auth/check?nonce=live-short-abc", "", "")
 	call("gap_order_diff_body_miss", "POST", "api.internal", "http://api.internal/v1/orders", "application/json", `{"sku":"never-sku","qty":99}`)

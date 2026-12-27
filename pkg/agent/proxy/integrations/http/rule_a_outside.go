@@ -608,7 +608,7 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 	pools, _ := mockDb.(integrations.PoolMembership)
 	owner, _ := mockDb.(integrations.TestOwnership)
 	servedTracker := servedInReplayFor(mockDb)
-	liveHostKnown := recordedSetHasDestination(mockDb, cands, live)
+	liveHostKnown := recordedSetHasDestinationCtx(ctx, mockDb, cands, live)
 	liveH := buildLiveHeaderLower(input.header)
 	liveLoginKnownInCands := anyFitHasExactLogin(cands, liveH)
 	livePerson := models.RequestPersonIdentity(liveH, string(input.body))
@@ -1171,6 +1171,9 @@ func (h *HTTP) selectOutsideRuleASecondLookFromStore(
 	if db == nil || input == nil || input.url == nil || integrations.MockReplaySession(db) {
 		return nil
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil
+	}
 	var raw []*models.Mock
 	seen := make(map[string]struct{}, 32)
 	addMock := func(m *models.Mock) {
@@ -1241,6 +1244,9 @@ func (h *HTTP) selectOutsideRuleASecondLookFromStore(
 		var diskRaw []*models.Mock
 		warnedLoadErr := false
 		visitDisk := func(name string, load func() (*models.Mock, error)) bool {
+			if ctx != nil && ctx.Err() != nil {
+				return false
+			}
 			if name != "" {
 				if _, dup := seen[name]; dup {
 					return true
@@ -1279,7 +1285,7 @@ func (h *HTTP) selectOutsideRuleASecondLookFromStore(
 			usedIdx  bool
 			rangeErr error
 		)
-		if len(urlNoise) == 0 {
+		if len(urlNoise) == 0 && !httpCompareBypassFastPaths.Load() {
 			target := strings.Join(input.header.Values(amzTargetHeader), ",")
 			diskKeys := RequestKeysOf(input.method, input.url.Path, target, false)
 			skipCoarseGiant := outsideReadCannotMatchDifferentPath(ctx, db, input, urlNoise) &&
@@ -1291,12 +1297,15 @@ func (h *HTTP) selectOutsideRuleASecondLookFromStore(
 			}
 			usedIdx, rangeErr = integrations.RangeRecordedSetByKeys(db, models.HTTP, diskKeys, visitDisk)
 		}
-		if !usedIdx && rangeErr == nil {
+		if !usedIdx && rangeErr == nil && (ctx == nil || ctx.Err() == nil) {
 			var whole bool
 			whole, rangeErr = integrations.RangeRecordedSet(db, models.HTTP, visitDisk)
-			if rangeErr == nil && !whole {
+			if rangeErr == nil && !whole && (ctx == nil || ctx.Err() == nil) {
 				_, rangeErr = integrations.RangeAllRecordedSet(db, visitDisk)
 			}
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return nil
 		}
 		if rangeErr != nil && h.Logger != nil {
 			h.Logger.Warn("failed streaming recorded HTTP set during outside second look", zap.Error(rangeErr))

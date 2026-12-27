@@ -516,7 +516,7 @@ func TestHTTPNeverRecorded_TwoStoreMergedMeta(t *testing.T) {
 	billingMock := makeHTTPWindowMock("pt-billing-1", "POST", "http://billing.internal/charge", `{"charged":true}`, testStart.Add(time.Second))
 	billingMock.Spec.HTTPReq.Header = map[string]string{
 		"Host":          "billing.internal",
-		"Authorization": "Bearer user-alice",
+		"Authorization": "Bearer eyJhbGciOiJub25lIn0.eyJzdWIiOiJhbGljZSJ9.sig",
 		"Content-Type":  "application/json",
 	}
 	billingMock.Spec.HTTPReq.Body = `{"amount":10}`
@@ -610,37 +610,114 @@ func TestHTTPNeverRecorded_TwoStoreMergedMeta(t *testing.T) {
 	mm.ServeExactPool("gap-1", []string{"sess-audit-1"})
 
 	h := httpparser.New(zap.NewNop())
-	clientConn, serverConn := net.Pipe()
-	deadline := time.Now().Add(5 * time.Second)
-	_ = clientConn.SetDeadline(deadline)
-	_ = serverConn.SetDeadline(deadline)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	ctx = context.WithValue(ctx, models.ClientConnectionIDKey, "ts-c")
-	ctx = context.WithValue(ctx, models.DestConnectionIDKey, "ts-d")
-	done := make(chan error, 1)
-	go func() {
-		done <- h.MockOutgoing(ctx, serverConn, &models.ConditionalDstCfg{Addr: "billing.internal:80"}, mm, models.OutgoingOptions{})
-		_ = serverConn.Close()
-	}()
-	tr := &http.Transport{
-		DisableCompression: true,
-		DisableKeepAlives:  true,
-		DialContext:        func(context.Context, string, string) (net.Conn, error) { return clientConn, nil },
+	sendTwoStore := func(method, host, rawURL, auth, body string) int {
+		clientConn, serverConn := net.Pipe()
+		deadline := time.Now().Add(5 * time.Second)
+		_ = clientConn.SetDeadline(deadline)
+		_ = serverConn.SetDeadline(deadline)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		ctx = context.WithValue(ctx, models.ClientConnectionIDKey, "ts-c")
+		ctx = context.WithValue(ctx, models.DestConnectionIDKey, "ts-d")
+		done := make(chan error, 1)
+		go func() {
+			done <- h.MockOutgoing(ctx, serverConn, &models.ConditionalDstCfg{Addr: host + ":80"}, mm, models.OutgoingOptions{})
+			_ = serverConn.Close()
+		}()
+		tr := &http.Transport{
+			DisableCompression: true,
+			DisableKeepAlives:  true,
+			DialContext:        func(context.Context, string, string) (net.Conn, error) { return clientConn, nil },
+		}
+		var br io.Reader
+		if body != "" {
+			br = strings.NewReader(body)
+		}
+		req, _ := http.NewRequestWithContext(ctx, method, rawURL, br)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		req.Header.Set("User-Agent", "")
+		resp, _ := (&http.Client{Transport: tr, Timeout: 5 * time.Second}).Do(req)
+		st := 0
+		if resp != nil {
+			st = resp.StatusCode
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}
+		_ = clientConn.Close()
+		<-done
+		return st
 	}
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://billing.internal/events", strings.NewReader(`{"event_id":"22222222-2222-4222-8222-222222222222"}`))
-	req.Header.Set("Content-Type", "application/json")
-	resp, _ := (&http.Client{Transport: tr, Timeout: 5 * time.Second}).Do(req)
-	status := 0
-	if resp != nil {
-		status = resp.StatusCode
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
-	}
-	_ = clientConn.Close()
-	<-done
-	if status == http.StatusOK {
+
+	if status := sendTwoStore(http.MethodPost, "billing.internal", "http://billing.internal/events", "", `{"event_id":"22222222-2222-4222-8222-222222222222"}`); status == http.StatusOK {
 		t.Fatalf("POST http://billing.internal/events stole audit.internal's recording across two stores (got 200, want refusal)")
+	}
+
+	// Case C: redacted URL recording in diskPT MUST be preserved across the
+	// merged two-store metadata (even though diskSess has zero redacted URLs).
+	mm.ServeExactTest("test-1", []*models.Mock{redactedMock})
+	if stRedacted := sendTwoStore(http.MethodGet, "audit.internal", "http://audit.internal/items/two-store-secret", "", ""); stRedacted != http.StatusOK {
+		t.Fatalf("two-store merged metadata failed to preserve diskPT redacted URL recording: got status=%d, want 200", stRedacted)
+	}
+	mm.ServeExactPool("gap-1", []string{"sess-audit-1"})
+
+	// Case D: ResetForReplaySession MUST clear recordedSetMeta so Set 1's
+	// metadata never leaks into Set 2 on a reused MockManager.
+	mm.ResetForReplaySession()
+	if meta := mm.WindowGlobalPoolMeta(models.HTTP); meta != nil {
+		t.Fatalf("expected nil WindowGlobalPoolMeta after ResetForReplaySession, got %T", meta)
+	}
+}
+
+func TestHTTPNeverRecorded_CohortOverflowMergeNoPanic(t *testing.T) {
+	base := time.Date(2026, 12, 27, 2, 0, 0, 0, time.UTC)
+
+	// Layout 1: DiskMocks overflows 4,096 distinct named path groups
+	// (cohortsComplete=false), then merges with 1 resident in-memory HTTP mock
+	// via MergeDiskStoresGlobalPoolMeta / WithExtraMocks. MUST NOT panic.
+	disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetIndexBudget(16 << 20)
+	disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+	residentSlice1 := make([]*models.Mock, 0, 4097)
+	for i := 0; i < 4097; i++ {
+		rawURL := fmt.Sprintf("http://catalog.internal/products/sku-alpha-%d/price", i)
+		m := makeHTTPWindowMock(fmt.Sprintf("cat-%d", i), "GET", rawURL, `{"price":10}`, base.Add(time.Duration(i)*time.Millisecond))
+		m.Spec.HTTPReq.Header = map[string]string{"Host": "catalog.internal"}
+		m.Spec.HTTPResp.Header = map[string]string{"Content-Length": "12"}
+		m.TestModeInfo.Lifetime = models.LifetimePerTest
+		if err := disk.Add(m); err != nil {
+			t.Fatal(err)
+		}
+		residentSlice1 = append(residentSlice1, m)
+	}
+	if err := disk.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	disk.Finalize()
+
+	extraMock := makeHTTPWindowMock("cfg-1", "GET", "http://catalog.internal/config/health", `{"ok":true}`, base)
+	extraMock.Spec.HTTPReq.Header = map[string]string{"Host": "catalog.internal"}
+	extraMock.Spec.HTTPResp.Header = map[string]string{"Content-Length": "11"}
+	extraMock.TestModeInfo.Lifetime = models.LifetimeSession
+
+	mergedDisk := proxy.MergeDiskStoresGlobalPoolMeta([]*proxy.DiskMocks{disk}, []*models.Mock{extraMock})
+	if mergedDisk[models.HTTP] == nil {
+		t.Fatalf("expected non-nil merged HTTP metadata after disk overflow + resident extra mock")
+	}
+
+	// Layout 2: two resident slices (strictMockWindow: false / in-memory path),
+	// slice 1 overflows 4,096 distinct path groups, slice 2 adds 1 HTTP mock.
+	mergedSlices := proxy.MergeDiskStoresGlobalPoolMeta(nil, residentSlice1, []*models.Mock{extraMock})
+	if mergedSlices[models.HTTP] == nil {
+		t.Fatalf("expected non-nil merged HTTP metadata after two-slice overflow merge")
 	}
 }
 
@@ -723,8 +800,8 @@ func TestHTTPNeverRecorded_GapNonJSONAndKeyOrderPreserved(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 4. Session GET with ephemeral 16-hex nonce query param (cc2 strict Fix-Along #5:
-	// match.go:4014 MUST NOT be skipped by outsideReadCannotMatchDifferentPath).
+	// 4. Session GET with ephemeral 16-hex nonce query param (match.go:4014
+	// must not be skipped by outsideReadCannotMatchDifferentPath).
 	nonceMock := makeHTTPWindowMock("nonce-1", "GET", "http://api.internal/v1/auth/check?nonce=9f8e7d6c5b4a3210", `{"ok":true}`, base.Add(4*time.Second))
 	nonceMock.Spec.HTTPReq.URLParams = map[string]string{"nonce": "9f8e7d6c5b4a3210"}
 	nonceMock.Spec.HTTPReq.Header = map[string]string{"Host": "api.internal"}
@@ -843,12 +920,18 @@ func TestHTTPNeverRecorded_GapNonJSONAndKeyOrderPreserved(t *testing.T) {
 		t.Fatalf("between-tests reordered flat JSON POST got status=%d rep=%+v, want 200", st, rep)
 	}
 
-	// C2. Flat JSON with different key set {"a":1,"c":2} stays refused (parity with base).
+	// C2. Flat JSON with same key order and changed scalar value {"a":1,"b":3}
+	// on a data-free receipt answer {"ok":true} MUST still answer 200 (parity with base).
+	if st, rep := sendCustom(http.MethodPost, "api.internal", "http://api.internal/kv-order", "application/json", `{"a":1,"b":3}`); st != http.StatusOK {
+		t.Fatalf("between-tests same-key-order receipt flat JSON POST got status=%d rep=%+v, want 200", st, rep)
+	}
+
+	// C3. Flat JSON with different key set {"a":1,"c":2} stays refused (parity with base).
 	if st, _ := sendCustom(http.MethodPost, "api.internal", "http://api.internal/kv-order", "application/json", `{"a":1,"c":2}`); st != http.StatusBadGateway {
 		t.Fatalf("between-tests different-keyset flat JSON POST got status=%d, want 502", st)
 	}
 
-	// D. Between-tests GET with changed 16-hex nonce query param MUST still answer 200 (Fix-Along #5).
+	// D. Between-tests GET with changed 16-hex nonce query param MUST still answer 200.
 	if st, rep := sendCustom(http.MethodGet, "api.internal", "http://api.internal/v1/auth/check?nonce=1a2b3c4d5e6f7890", "", ""); st != http.StatusOK {
 		t.Fatalf("between-tests nonce query GET got status=%d rep=%+v, want 200", st, rep)
 	}
@@ -906,4 +989,56 @@ func TestHTTPNeverRecorded_NeverRecorded_ConcurrentRaceAndRestage(t *testing.T) 
 		}(g)
 	}
 	wg.Wait()
+}
+
+func TestHTTPNeverRecorded_SecondLookStopsOnCancelledCaller(t *testing.T) {
+	httpparser.SetURLRedaction(func(site httpparser.URLRedactionSite, live string) (string, bool) {
+		return "REDACT:" + live, true
+	})
+	t.Cleanup(func() { httpparser.SetURLRedaction(nil) })
+
+	disk, poolNames, pinned, wins, ts, te := buildNeverRecordedDiskAndPool(t, 5000, false, "")
+	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mountNeverRecordedSet(t, mm, disk, poolNames, pinned, wins, ts, te, "gap-cancel")
+	h := httpparser.New(zap.NewNop())
+
+	// 1. Pre-cancelled caller with fast paths bypassed (worst-case unkeyed disk
+	//    walk): selectOutsideRuleASecondLookFromStore MUST stop immediately
+	//    with 0 disk decodes and MUST NOT poison the refusal cache.
+	httpparser.SetCompareBypassFastPathsForTest(true)
+	loadsBefore := disk.DiskLoads()
+	clientConn, serverConn := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	ctx = context.WithValue(ctx, models.ClientConnectionIDKey, "cancel-c")
+	ctx = context.WithValue(ctx, models.DestConnectionIDKey, "cancel-d")
+	done := make(chan error, 1)
+	go func() {
+		done <- h.MockOutgoing(ctx, serverConn, &models.ConditionalDstCfg{Addr: "api.internal:80"}, mm, models.OutgoingOptions{})
+		_ = serverConn.Close()
+	}()
+	cancel()
+	_, _ = clientConn.Write([]byte("GET /v1/never-cancelled-route HTTP/1.1\r\nHost: api.internal\r\nConnection: close\r\n\r\n"))
+	_ = clientConn.Close()
+	<-done
+	httpparser.SetCompareBypassFastPathsForTest(false)
+	loadsDelta := disk.DiskLoads() - loadsBefore
+	if loadsDelta > 2 {
+		t.Fatalf("cancelled caller decoded %d disk mocks (want <= 2)", loadsDelta)
+	}
+
+	// 2. Subsequent live caller with active context still gets normal fast refusal
+	//    (0 disk loads) and valid known boot still answers 200.
+	stBoot, _ := sendHTTPWireNeverRecorded(t, h, mm, http.MethodGet, "http://api.internal/v1/boot/known", "")
+	if stBoot != http.StatusOK {
+		t.Fatalf("known boot after cancelled caller got status=%d, want 200", stBoot)
+	}
+	lMid := disk.DiskLoads()
+	stMiss, _ := sendHTTPWireNeverRecorded(t, h, mm, http.MethodGet, "http://api.internal/v1/never-cancelled-route", "")
+	if stMiss == http.StatusOK {
+		t.Fatalf("never-recorded call unexpectedly answered 200")
+	}
+	if d := disk.DiskLoads() - lMid; d != 0 {
+		t.Fatalf("subsequent never-recorded call decoded %d disk mocks, want 0", d)
+	}
 }

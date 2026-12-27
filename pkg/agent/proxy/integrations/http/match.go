@@ -3561,12 +3561,12 @@ func (h *HTTP) matchGiantLax(
 				return false, nil, &matchDiag{phase: models.MatchPhaseSchema, candidates: len(comparedPool), pool: comparedPool}, false, nil
 			}
 		}
-		// When !dynID and tryBodyWinKeyFast already checked 100% of exact-body
-		// recordings (bodyWinKey resident, !bodyGiant, no noise/redaction in
-		// the cohort), streamExactBody over 30k off-heap mocks can never find
-		// an exact-body match — run streamLax directly (1 pass instead of 2).
+		// When !dynID, len(perTestMocks) == 0, and tryBodyWinKeyFast already
+		// checked 100% of exact-body recordings (bodyWinKey resident, !bodyGiant,
+		// no noise/redaction in the cohort), streamExactBody over 30k off-heap
+		// mocks can never find an exact-body match -- run streamLax directly.
 		skipExactBodyPass := false
-		if !dynID && bodyWinKey != "" && !bodyGiant && len(input.body) > 0 && len(input.body) <= httpWindowMaxBodyKeyBytes &&
+		if !dynID && len(perTestMocks) == 0 && bodyWinKey != "" && !bodyGiant && len(input.body) > 0 && len(input.body) <= httpWindowMaxBodyKeyBytes &&
 			len(userBodyNoise) == 0 && !envrewrite.Active(ctx) && !redactOnGiant {
 			if em := httpCohortMetaOf(mockDb, coarseWinKey); em != nil && (em.flags&httpCohortHasNoiseOrRedacted) == 0 {
 				skipExactBodyPass = true
@@ -9157,6 +9157,10 @@ func sameOutsideHostPort(a, b destination) bool {
 }
 
 func recordedSetHasDestination(mockDb integrations.MockMemDb, cands []*models.Mock, target destination) bool {
+	return recordedSetHasDestinationCtx(context.Background(), mockDb, cands, target)
+}
+
+func recordedSetHasDestinationCtx(ctx context.Context, mockDb integrations.MockMemDb, cands []*models.Mock, target destination) bool {
 	if strings.TrimSpace(target.host) == "" {
 		return false
 	}
@@ -9168,11 +9172,21 @@ func recordedSetHasDestination(mockDb integrations.MockMemDb, cands []*models.Mo
 	if mockDb == nil {
 		return false
 	}
-	if has, authoritative := httpGlobalPoolHasHost(mockDb, target); authoritative {
-		return has
+	if !target.container {
+		if has, authoritative := httpGlobalPoolHasHost(mockDb, target); authoritative {
+			return has
+		}
+	} else if has, authoritative := httpGlobalPoolHasHost(mockDb, target); authoritative && has {
+		return true
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return false
 	}
 	found := false
 	okAll, errAll := integrations.RangeAllRecordedSet(mockDb, func(_ string, load func() (*models.Mock, error)) bool {
+		if ctx != nil && ctx.Err() != nil {
+			return false
+		}
 		m, err := load()
 		if err != nil || m == nil || m.Kind != models.HTTP {
 			return true
@@ -9186,7 +9200,13 @@ func recordedSetHasDestination(mockDb integrations.MockMemDb, cands []*models.Mo
 	if errAll == nil && okAll {
 		return found
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return found
+	}
 	_, _ = integrations.RangeRecordedSet(mockDb, models.HTTP, func(_ string, load func() (*models.Mock, error)) bool {
+		if ctx != nil && ctx.Err() != nil {
+			return false
+		}
 		m, err := load()
 		if err != nil || m == nil {
 			return true
@@ -9199,6 +9219,9 @@ func recordedSetHasDestination(mockDb integrations.MockMemDb, cands []*models.Mo
 	})
 	if found {
 		return true
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return false
 	}
 	if sess, err := mockDb.GetSessionMocks(); err == nil {
 		for _, m := range sess {
@@ -9281,7 +9304,7 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 	pools, _ := mockDb.(integrations.PoolMembership)
 	owner, _ := mockDb.(integrations.TestOwnership)
 	servedTracker := servedInReplayFor(mockDb)
-	liveHostKnown := recordedSetHasDestination(mockDb, cands, live)
+	liveHostKnown := recordedSetHasDestinationCtx(ctx, mockDb, cands, live)
 	liveH := buildLiveHeaderLower(input.header)
 	liveLoginKnownInCands := anyFitHasExactLogin(cands, liveH)
 	livePerson := models.RequestPersonIdentity(liveH, string(input.body))
@@ -10144,7 +10167,7 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 	windows, _ := mockDb.(integrations.TestWindows)
 	pools, _ := mockDb.(integrations.PoolMembership)
 	owner, _ := mockDb.(integrations.TestOwnership)
-	liveHostKnown := recordedSetHasDestination(mockDb, cands, live)
+	liveHostKnown := recordedSetHasDestinationCtx(ctx, mockDb, cands, live)
 	liveH := buildLiveHeaderLower(input.header)
 	liveLoginKnownInCands := anyFitHasExactLogin(cands, liveH)
 	livePerson := models.RequestPersonIdentity(liveH, string(input.body))
