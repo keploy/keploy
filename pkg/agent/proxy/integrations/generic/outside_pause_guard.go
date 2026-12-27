@@ -3,8 +3,10 @@ package generic
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"sort"
 	"strings"
 	"unicode"
@@ -259,60 +261,160 @@ func genericJSONShapeSuffix(obj map[string]any) string {
 	return disc + strings.Join(keys, ",")
 }
 
-func genericOutsidePauseShapeKey(reqBuff [][]byte, livePrep *preparedGenericPayload) string {
+func asciiLowerByte(ch byte) byte {
+	if ch >= 'A' && ch <= 'Z' {
+		return ch + ('a' - 'A')
+	}
+	return ch
+}
+
+// normalizeTDSSQLForShapeKey normalizes a full SQL Server statement for
+// ShapeKey hashing: preserves all [bracketed] and "quoted" identifiers,
+// table/column names, and prefixes such as SET NOCOUNT ON;, while stripping
+// SQL comments and replacing string/hex/numeric literal values with '?'.
+func normalizeTDSSQLForShapeKey(sqlText string) string {
+	cleaned := stripSQLCommentsPreserveQuotedIdents(sqlText, true)
+	var b strings.Builder
+	b.Grow(len(cleaned))
+	inBracket := false
+	inDQuote := false
+	lastSpace := true
+	n := len(cleaned)
+	for i := 0; i < n; {
+		ch := cleaned[i]
+		if inBracket {
+			b.WriteByte(asciiLowerByte(ch))
+			if ch == ']' {
+				if i+1 < n && cleaned[i+1] == ']' {
+					b.WriteByte(']')
+					i += 2
+					continue
+				}
+				inBracket = false
+			}
+			lastSpace = false
+			i++
+			continue
+		}
+		if inDQuote {
+			b.WriteByte(asciiLowerByte(ch))
+			if ch == '"' {
+				if i+1 < n && cleaned[i+1] == '"' {
+					b.WriteByte('"')
+					i += 2
+					continue
+				}
+				inDQuote = false
+			}
+			lastSpace = false
+			i++
+			continue
+		}
+		if ch == '[' {
+			inBracket = true
+			b.WriteByte('[')
+			lastSpace = false
+			i++
+			continue
+		}
+		if ch == '"' {
+			inDQuote = true
+			b.WriteByte('"')
+			lastSpace = false
+			i++
+			continue
+		}
+		// Single-quoted SQL string literal (including N'...').
+		if ch == '\'' || ((ch == 'N' || ch == 'n') && i+1 < n && cleaned[i+1] == '\'') {
+			if ch != '\'' {
+				i++
+			}
+			i++ // skip opening quote
+			for i < n {
+				if cleaned[i] == '\'' {
+					if i+1 < n && cleaned[i+1] == '\'' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			b.WriteByte('?')
+			lastSpace = false
+			continue
+		}
+		// Hex literal 0x... or standalone numeric literal.
+		if ch >= '0' && ch <= '9' && (i == 0 || (!unicode.IsLetter(rune(cleaned[i-1])) && cleaned[i-1] != '_' && cleaned[i-1] != '@')) {
+			if ch == '0' && i+1 < n && (cleaned[i+1] == 'x' || cleaned[i+1] == 'X') {
+				i += 2
+				for i < n && ((cleaned[i] >= '0' && cleaned[i] <= '9') || (cleaned[i] >= 'a' && cleaned[i] <= 'f') || (cleaned[i] >= 'A' && cleaned[i] <= 'F')) {
+					i++
+				}
+			} else {
+				for i < n && ((cleaned[i] >= '0' && cleaned[i] <= '9') || cleaned[i] == '.') {
+					i++
+				}
+			}
+			b.WriteByte('?')
+			lastSpace = false
+			continue
+		}
+		if unicode.IsSpace(rune(ch)) {
+			if !lastSpace {
+				b.WriteByte(' ')
+				lastSpace = true
+			}
+			i++
+			continue
+		}
+		b.WriteByte(asciiLowerByte(ch))
+		lastSpace = false
+		i++
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func genericOutsidePauseShapeKey(liveRaw []byte, reqBuff [][]byte, livePrep *preparedGenericPayload) string {
 	base := genericOutsideWriteShape(reqBuff)
 	if base == "" {
 		return ""
 	}
-	const maxInspect = 1024
-	var buf []byte
-	for _, ch := range reqBuff {
-		if len(buf) >= maxInspect {
-			break
-		}
-		rem := maxInspect - len(buf)
-		if len(ch) > rem {
-			buf = append(buf, ch[:rem]...)
-			break
-		}
-		buf = append(buf, ch...)
-	}
-	if _, target, ok := extractStrictWriteTarget(buf); ok && target != "" {
+	if _, target, ok := extractStrictWriteTarget(liveRaw); ok && target != "" {
 		return "generic:" + base + ":" + target
 	}
-	if isTDSOutsideWritePacket(buf) {
-		if pktType, payload, ok := reassembleTDSPacket(buf); ok {
-			var sqlText string
-			if pktType == 0x01 {
-				if lSQL, okSQL := decodeUTF16LEString(skipTDSAllHeaders(payload)); okSQL && isPlausibleTDSSQLText(lSQL) {
-					if innerSQL, okInner := extractTDSExecSpExecuteSQLInnerSQL(lSQL); okInner {
-						sqlText = innerSQL
-					} else {
-						sqlText = lSQL
-					}
-				}
-			} else if rpc, okR := parseTDSRPCRequest(payload); okR {
-				for i := 0; i < len(rpc.params) && i < 3; i++ {
-					if s := strings.TrimSpace(rpc.params[i].val); s != "" && isPlausibleTDSSQLText(s) {
-						sqlText = s
-						break
-					}
+	// SQL Server TDS: always parse the FULL request (never truncated at 1024B)
+	// and hash the complete normalized statement with [bracketed] identifiers
+	// preserved. Return "" on unparseable packets rather than a colliding key.
+	if len(liveRaw) >= 8 && (liveRaw[0] == 0x01 || liveRaw[0] == 0x03) && isTDSOutsideWritePacket(liveRaw) {
+		pktType, payload, ok := reassembleTDSPacket(liveRaw)
+		if !ok {
+			return ""
+		}
+		var sqlText string
+		if pktType == 0x01 {
+			if lSQL, okSQL := decodeUTF16LEString(skipTDSAllHeaders(payload)); okSQL && isPlausibleTDSSQLText(lSQL) {
+				if innerSQL, okInner := extractTDSExecSpExecuteSQLInnerSQL(lSQL); okInner {
+					sqlText = innerSQL
+				} else {
+					sqlText = lSQL
 				}
 			}
-			if sqlText != "" {
-				cleaned := stripTDSSQLQuotedIdents(stripSQLCommentsPreserveQuotedIdents(sqlText, true))
-				toks := strings.FieldsFunc(strings.ToLower(cleaned), func(r rune) bool {
-					return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_'
-				})
-				if len(toks) >= 3 && (toks[0] == "insert" || toks[0] == "delete") && (toks[1] == "into" || toks[1] == "from") {
-					return "generic:tds:" + toks[0] + ":" + toks[2]
-				}
-				if len(toks) >= 2 {
-					return "generic:tds:" + toks[0] + ":" + toks[1]
+		} else if rpc, okR := parseTDSRPCRequest(payload); okR {
+			for i := 0; i < len(rpc.params) && i < 3; i++ {
+				if s := strings.TrimSpace(rpc.params[i].val); s != "" && isPlausibleTDSSQLText(s) {
+					sqlText = s
+					break
 				}
 			}
 		}
-		return "generic:tds"
+		norm := normalizeTDSSQLForShapeKey(sqlText)
+		if norm == "" {
+			return ""
+		}
+		sum := sha256.Sum256([]byte(norm))
+		return "generic:tds:" + hex.EncodeToString(sum[:12])
 	}
 	if livePrep != nil && livePrep.isJSON {
 		if cv, ok := livePrep.jsonVal.(*compiledJSONObj); ok && cv != nil {
@@ -320,9 +422,11 @@ func genericOutsidePauseShapeKey(reqBuff [][]byte, livePrep *preparedGenericPayl
 				return "generic:" + base + ":" + suffix
 			}
 		}
+		// Top-level JSON arrays or primitives lack unique object schema keys.
+		return ""
 	}
-	if idx := bytes.IndexByte(buf, '{'); idx >= 0 && idx < len(buf) {
-		if decoded, ok := decodeJSONUseNumber(bytes.TrimSpace(buf[idx:])); ok {
+	if idx := bytes.IndexByte(liveRaw, '{'); idx >= 0 && idx < len(liveRaw) {
+		if decoded, ok := decodeJSONUseNumber(bytes.TrimSpace(liveRaw[idx:])); ok {
 			if obj, okObj := decoded.(map[string]any); okObj {
 				if suffix := genericJSONShapeSuffix(obj); suffix != "" {
 					return "generic:" + base + ":" + suffix
@@ -330,7 +434,9 @@ func genericOutsidePauseShapeKey(reqBuff [][]byte, livePrep *preparedGenericPayl
 			}
 		}
 	}
-	return "generic:" + base
+	// Coarse protocol/binary shapes without a unique endpoint/statement target
+	// return "" so distinct operations never share cached hasData state.
+	return ""
 }
 
 // matchOutsideChangedWrite routes non-exact outside-of-test Generic and SQL
@@ -364,6 +470,7 @@ func matchOutsideChangedWrite(
 	if livePrep == nil {
 		return nil, false, false
 	}
+	liveShapeKey := genericOutsidePauseShapeKey(liveRaw, reqBuff, livePrep)
 	sentReq := newSentRequest(reqBuff)
 	echo, echoEpoch, scopeKey, hasScope := getGenericDynamicEcho(mockDb)
 	root := unwrapGenericRootDB(mockDb)
@@ -420,13 +527,18 @@ func matchOutsideChangedWrite(
 		if recPrep == nil {
 			continue
 		}
+		if liveShapeKey != "" {
+			if candKey := genericOutsidePauseShapeKey(recPrep.raw, [][]byte{recPrep.raw}, recPrep); candKey != "" && candKey != liveShapeKey {
+				continue
+			}
+		}
 		opts := baseOpts
 		opts.RecordedAt = m.Spec.ReqTimestampMock
 		res := matchGenericDynamicPreparedWithWriteLookup(ctx, recPrep, livePrep, opts, echo, scopeKey, hasScope, true, candNoise, nil, &work)
 		if res.aborted {
 			return nil, false, false
 		}
-		if !res.matched || res.opaqueBinaryDiff || res.unclearReason == "binary_frame_diff" {
+		if !res.matched || res.opaqueBinaryDiff || res.unclearReason == "binary_frame_diff" || res.unclearReason == "token_count_unclear" {
 			continue
 		}
 		fits = append(fits, scoredCand{m: m, res: res})
@@ -518,7 +630,7 @@ func matchOutsideChangedWrite(
 	for _, f := range shapeFits {
 		diffs = appendGenericOutsideWriteDiffs(diffs, f.res, f.byNoise)
 	}
-	shapeKey := genericOutsidePauseShapeKey(reqBuff, livePrep)
+	shapeKey := liveShapeKey
 
 	req := integrations.OutsideChangedCallRequest[*models.Mock]{
 		ShapeKey:    shapeKey,

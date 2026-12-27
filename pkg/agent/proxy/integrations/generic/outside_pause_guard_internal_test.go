@@ -44,10 +44,18 @@ func TestGeneric_OutsidePauseGuardHelpers(t *testing.T) {
 	// R1-B2: distinct JSON object shapes produce distinct non-empty shape keys.
 	pA := prepareGenericPayload([]byte(`{"op":"create_order","orderId":"11111111-1111-4111-8111-111111111111"}`), true)
 	pB := prepareGenericPayload([]byte(`{"auditId":"22222222-2222-4222-8222-222222222222","event":"boot"}`), true)
-	kA := genericOutsidePauseShapeKey([][]byte{pA.raw}, pA)
-	kB := genericOutsidePauseShapeKey([][]byte{pB.raw}, pB)
+	kA := genericOutsidePauseShapeKey(pA.raw, [][]byte{pA.raw}, pA)
+	kB := genericOutsidePauseShapeKey(pB.raw, [][]byte{pB.raw}, pB)
 	if kA == "" || kB == "" || kA == kB {
 		t.Fatalf("expected distinct non-empty JSON shape keys, got kA=%q kB=%q", kA, kB)
+	}
+	// Bracketed SQL Server statements on different tables normalize to distinct
+	// shapes while differing literal values on the same table normalize identically.
+	nW1 := normalizeTDSSQLForShapeKey("SET NOCOUNT ON; UPDATE [dbo].[Workers] SET [LastSeen] = '2026-01-01T00:00:01Z' WHERE [Id] = 1")
+	nW2 := normalizeTDSSQLForShapeKey("SET NOCOUNT ON; UPDATE [dbo].[Workers] SET [LastSeen] = '2026-06-01T12:00:02Z' WHERE [Id] = 2")
+	nO1 := normalizeTDSSQLForShapeKey("SET NOCOUNT ON; UPDATE [dbo].[Orders] SET [LastSeen] = '2026-01-01T00:00:01Z' WHERE [Id] = 1")
+	if nW1 == "" || nW1 != nW2 || nW1 == nO1 {
+		t.Fatalf("TDS SQL shape normalization failed: nW1=%q nW2=%q nO1=%q", nW1, nW2, nO1)
 	}
 	// Verify exported diff type stays compatible with shared guard.
 	if !integrations.IsOutsideWriteDiffChanged(integrations.OutsideWriteDiff{

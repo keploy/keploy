@@ -555,4 +555,163 @@ func TestGeneric_SharedOutsidePauseGuard_AllFourRowsTDSAndConcurrent(t *testing.
 			t.Fatalf("multi-shape order call 3 must refuse, got ok=%v err=%v", ok, err)
 		}
 	})
+
+	// Multi-table SQL Server TDS pool with EF Core [bracketed] identifiers,
+	// SET NOCOUNT ON;, and >1024-byte statements: distinct tables must NEVER
+	// share one shapeKey or cross-contaminate "has data" across tables.
+	t.Run("sql_server_tds_bracketed_multi_table_isolated_shape_keys", func(t *testing.T) {
+		mkTDSBatch := func(sqlText string) []byte {
+			var utf16 []byte
+			for _, r := range sqlText {
+				utf16 = append(utf16, byte(r), byte(r>>8))
+			}
+			return mkCand2TDSMultiPacket(0x01, utf16, 4096)
+		}
+		tdsDone := []byte{
+			0x04, 0x01, 0x00, 0x15, 0x00, 0x34, 0x01, 0x00,
+			0xfd, 0x10, 0x00, 0xc3, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		}
+		tdsRowID := func(id byte) []byte {
+			return []byte{
+				0x04, 0x01, 0x00, 0x10, 0x00, 0x34, 0x01, 0x00,
+				0xd1, id, 0x00, 0x00, 0x00, 0xfd, 0x00, 0x00,
+			}
+		}
+
+		runScenario := func(t *testing.T, prefix, pad string, oneHB, hbFirst bool) {
+			t.Helper()
+			hbSQL := func(ts string) string {
+				return fmt.Sprintf("%sUPDATE [dbo].[Workers] SET [LastSeen] = '%s', [Notes] = '%s' WHERE [WorkerName] = 'billing-worker-east-01'", prefix, ts, pad)
+			}
+			insSQL := func(guid string) string {
+				return fmt.Sprintf("%sINSERT INTO [dbo].[JobRuns] ([RunGuid], [Notes]) OUTPUT INSERTED.[Id] VALUES ('%s', '%s')", prefix, guid, pad)
+			}
+			t1Own := mkFinalReviewBinMock("t1-own", []byte("GET /t1"), []byte("t1"), baseTS.Add(15*time.Second), models.LifetimePerTest)
+			hb1 := mkFinalReviewBinMock("tds-hb-1", mkTDSBatch(hbSQL(baseTS.Add(2*time.Second).Format(time.RFC3339))), tdsDone, baseTS.Add(2*time.Second), models.LifetimeSession)
+			hb2 := mkFinalReviewBinMock("tds-hb-2", mkTDSBatch(hbSQL(baseTS.Add(4*time.Second).Format(time.RFC3339))), tdsDone, baseTS.Add(4*time.Second), models.LifetimeSession)
+			ins1 := mkFinalReviewBinMock("tds-ins-1", mkTDSBatch(insSQL("550e8400-e29b-41d4-a716-446655440000")), tdsRowID(101), baseTS.Add(22*time.Second), models.LifetimeSession)
+			ins2 := mkFinalReviewBinMock("tds-ins-2", mkTDSBatch(insSQL("6ba7b810-9dad-41d1-80b4-00c04fd430c8")), tdsRowID(102), baseTS.Add(24*time.Second), models.LifetimeSession)
+
+			pool := []*models.Mock{hb1, ins1, ins2}
+			names := []string{hb1.Name, ins1.Name, ins2.Name}
+			if !oneHB {
+				pool = []*models.Mock{hb1, hb2, ins1, ins2}
+				names = []string{hb1.Name, hb2.Name, ins1.Name, ins2.Name}
+			}
+
+			mm := proxy.NewMockManager(nil, nil, logger)
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+			seedGenericPauseSchedule(mm, baseTS, []time.Duration{10 * time.Second}, 10*time.Second)
+			mm.SetMocksWithWindow([]*models.Mock{t1Own}, pool, models.BaseTime, baseTS.Add(time.Hour))
+			mm.ServeExactPool(models.PoolKeyNone, names)
+
+			// Consume startup heartbeat(s) in Pause 0, then advance past test-1 into Pause 1.
+			if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkTDSBatch(hbSQL(liveNow.Format(time.RFC3339)))}, mm); err != nil || !ok {
+				t.Fatalf("startup heartbeat 1 failed: ok=%v err=%v", ok, err)
+			}
+			if !oneHB {
+				if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkTDSBatch(hbSQL(liveNow.Add(time.Second).Format(time.RFC3339)))}, mm); err != nil || !ok {
+					t.Fatalf("startup heartbeat 2 failed: ok=%v err=%v", ok, err)
+				}
+			}
+			mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+			mm.ServeExactPool("after-test-1", names)
+
+			if hbFirst {
+				// (e) Heartbeats first in Pause 1, then 3 inserts: MUST serve 101, 102, REFUSE 3rd.
+				for i := 1; i <= 2; i++ {
+					if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkTDSBatch(hbSQL(liveNow.Add(time.Duration(10+i) * time.Second).Format(time.RFC3339)))}, mm); err != nil || !ok {
+						t.Fatalf("hbFirst heartbeat %d failed: ok=%v err=%v", i, ok, err)
+					}
+				}
+				ok1, resp1, err1 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkTDSBatch(insSQL("9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"))}, mm)
+				if err1 != nil || !ok1 || decodeGenericRespData(t, resp1) != string(tdsRowID(101)) {
+					t.Fatalf("hbFirst insert 1 expected id 101, got ok=%v err=%v", ok1, err1)
+				}
+				ok2, resp2, err2 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkTDSBatch(insSQL("f47ac10b-58cc-4372-a567-0e02b2c3d479"))}, mm)
+				if err2 != nil || !ok2 || decodeGenericRespData(t, resp2) != string(tdsRowID(102)) {
+					t.Fatalf("hbFirst insert 2 expected id 102, got ok=%v err=%v", ok2, err2)
+				}
+				if ok3, _, err3 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkTDSBatch(insSQL("7c9e6679-7425-40de-944b-e07fc1f90ae7"))}, mm); err3 != nil || ok3 {
+					t.Fatalf("hbFirst insert 3 MUST refuse (no reuse of data-bearing id), got ok=%v err=%v", ok3, err3)
+				}
+				return
+			}
+
+			// (a)-(d) Insert first in Pause 1, then 3 heartbeats: ALL MUST serve!
+			ok1, resp1, err1 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkTDSBatch(insSQL("9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"))}, mm)
+			if err1 != nil || !ok1 || decodeGenericRespData(t, resp1) != string(tdsRowID(101)) {
+				t.Fatalf("insert 1 expected id 101, got ok=%v err=%v", ok1, err1)
+			}
+			for i := 1; i <= 3; i++ {
+				if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkTDSBatch(hbSQL(liveNow.Add(time.Duration(20+i) * time.Second).Format(time.RFC3339)))}, mm); err != nil || !ok {
+					t.Fatalf("Pause 1 heartbeat %d/3 after data-bearing insert MUST serve, got ok=%v err=%v", i, ok, err)
+				}
+			}
+		}
+
+		padBytes := make([]byte, 700)
+		for i := range padBytes {
+			padBytes[i] = 'a' + byte(i%26)
+		}
+		longPad := string(padBytes) // >1400 bytes in UTF-16LE (>1024B packet)
+
+		t.Run("a_two_hb_then_insert_then_three_hb", func(t *testing.T) {
+			runScenario(t, "", "short-pad", false, false)
+		})
+		t.Run("b_one_hb_then_insert_then_three_hb", func(t *testing.T) {
+			runScenario(t, "", "short-pad", true, false)
+		})
+		t.Run("c_set_nocount_on_prefix", func(t *testing.T) {
+			runScenario(t, "SET NOCOUNT ON; ", "short-pad", false, false)
+		})
+		t.Run("d_over_1024_bytes_utf16_packet", func(t *testing.T) {
+			runScenario(t, "SET NOCOUNT ON; ", longPad, false, false)
+		})
+		t.Run("e_heartbeats_first_then_three_inserts_101_102_refused", func(t *testing.T) {
+			runScenario(t, "SET NOCOUNT ON; ", "short-pad", false, true)
+		})
+		t.Run("f_two_bracketed_updates_workers_hb_and_orders_data", func(t *testing.T) {
+			workersSQL := func(ts string) string {
+				return fmt.Sprintf("UPDATE [dbo].[Workers] SET [LastSeen] = '%s' WHERE [WorkerName] = 'billing-worker-east-01'", ts)
+			}
+			ordersSQL := func(guid string) string {
+				return fmt.Sprintf("UPDATE [dbo].[Orders] SET [Status] = 'paid', [TraceId] = '%s' OUTPUT INSERTED.[Version] WHERE [OrderNo] = 'ORD-1'", guid)
+			}
+			t1Own := mkFinalReviewBinMock("t1-own", []byte("GET /t1"), []byte("t1"), baseTS.Add(15*time.Second), models.LifetimePerTest)
+			hb1 := mkFinalReviewBinMock("tds-w-hb-1", mkTDSBatch(workersSQL(baseTS.Add(2*time.Second).Format(time.RFC3339))), tdsDone, baseTS.Add(2*time.Second), models.LifetimeSession)
+			hb2 := mkFinalReviewBinMock("tds-w-hb-2", mkTDSBatch(workersSQL(baseTS.Add(4*time.Second).Format(time.RFC3339))), tdsDone, baseTS.Add(4*time.Second), models.LifetimeSession)
+			ord1 := mkFinalReviewBinMock("tds-ord-1", mkTDSBatch(ordersSQL("550e8400-e29b-41d4-a716-446655440000")), tdsRowID(21), baseTS.Add(22*time.Second), models.LifetimeSession)
+			ord2 := mkFinalReviewBinMock("tds-ord-2", mkTDSBatch(ordersSQL("6ba7b810-9dad-41d1-80b4-00c04fd430c8")), tdsRowID(22), baseTS.Add(24*time.Second), models.LifetimeSession)
+
+			mm := proxy.NewMockManager(nil, nil, logger)
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+			seedGenericPauseSchedule(mm, baseTS, []time.Duration{10 * time.Second}, 10*time.Second)
+			names := []string{hb1.Name, hb2.Name, ord1.Name, ord2.Name}
+			mm.SetMocksWithWindow([]*models.Mock{t1Own}, []*models.Mock{hb1, hb2, ord1, ord2}, models.BaseTime, baseTS.Add(time.Hour))
+			mm.ServeExactPool(models.PoolKeyNone, names)
+
+			for i := 0; i < 2; i++ {
+				if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkTDSBatch(workersSQL(liveNow.Add(time.Duration(i) * time.Second).Format(time.RFC3339)))}, mm); err != nil || !ok {
+					t.Fatalf("startup Workers heartbeat %d failed: ok=%v err=%v", i+1, ok, err)
+				}
+			}
+			mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+			mm.ServeExactPool("after-test-1", names)
+
+			// Data-bearing UPDATE [dbo].[Orders] first -> serves 21, then 3 heartbeats on UPDATE [dbo].[Workers] MUST ALL serve!
+			if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkTDSBatch(ordersSQL("9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"))}, mm); err != nil || !ok || decodeGenericRespData(t, resp) != string(tdsRowID(21)) {
+				t.Fatalf("Orders update 1 expected 21, got ok=%v err=%v", ok, err)
+			}
+			for i := 1; i <= 3; i++ {
+				if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkTDSBatch(workersSQL(liveNow.Add(time.Duration(30+i) * time.Second).Format(time.RFC3339)))}, mm); err != nil || !ok {
+					t.Fatalf("Workers heartbeat %d/3 after Orders update MUST serve, got ok=%v err=%v", i, ok, err)
+				}
+			}
+		})
+	})
 }
