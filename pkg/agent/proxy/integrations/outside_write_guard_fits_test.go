@@ -118,7 +118,7 @@ func TestOutsideChangedCall_FitsAcrossAll16Kinds(t *testing.T) {
 				}
 			})
 
-			t.Run("open_test_no_data_shape_refuses_when_nothing_fits_and_allows_when_fit", func(t *testing.T) {
+			t.Run("open_test_no_data_shape_fits_and_mixed_used_fit_vs_unused_nonfit", func(t *testing.T) {
 				db := newStubOutsideWriteDB(sched, models.RunOpen(1), false, true)
 				hb1 := makeKindDataMock("hb-1", base.Add(17*time.Second), `{"ok":true}`)
 				hb2 := makeKindDataMock("hb-2", base.Add(18*time.Second), `{"ok":true}`)
@@ -139,11 +139,56 @@ func TestOutsideChangedCall_FitsAcrossAll16Kinds(t *testing.T) {
 				reqFit := reqDiff
 				reqFit.Fits = func(*models.Mock) bool { return true }
 				if dec := DecideInOpenTestOutsideChangedCall(db, reqFit, cohort); dec.Action != OutsidePauseAsToday {
-					t.Fatalf("open test no-data with fitting hb: want AsToday, got %+v", dec)
+					t.Fatalf("open test no-data with all fitting used hb: want AsToday, got %+v", dec)
+				}
+
+				// Mixed status-only shape inside an open test: hbUsedFit is USED and
+				// fits, while hbUnusedNonFit is UNUSED and does NOT fit -> MUST refuse
+				// so the caller can never serve the non-fitting unused recording.
+				dbMixed := newStubOutsideWriteDB(sched, models.RunOpen(1), false, true)
+				hbUsedFit := makeKindDataMock("hb-used-fit", base.Add(17*time.Second), `{"ok":true}`)
+				hbUnusedNonFit := makeKindDataMock("hb-unused-nonfit", base.Add(18*time.Second), `{"ok":true}`)
+				dbMixed.markUsed(hbUsedFit.Name)
+				reqMixed := OutsideChangedCallRequest[*models.Mock]{
+					ShapeKey:   shape + ":open-hb-mixed",
+					AnswerKind: kind,
+					Diffs:      timeDiff,
+					MockOf:     func(m *models.Mock) *models.Mock { return m },
+					Fits:       func(m *models.Mock) bool { return m == hbUsedFit },
+				}
+				if dec := DecideInOpenTestOutsideChangedCall(dbMixed, reqMixed, []*models.Mock{hbUsedFit, hbUnusedNonFit}); dec.Action != OutsidePauseRefuse {
+					t.Fatalf("open test mixed no-data (used fit + unused non-fit): want Refuse, got %+v", dec)
+				}
+
+				// Mixed status-only shape with an unused fitting recording in present
+				// pause -> serves that fitting recording directly.
+				dbMixedServe := newStubOutsideWriteDB(sched, models.RunOpen(1), false, true)
+				hbUnusedFit := makeKindDataMock("hb-unused-fit", base.Add(17*time.Second), `{"ok":true}`)
+				reqMixedServe := reqMixed
+				reqMixedServe.ShapeKey = shape + ":open-hb-mixed-serve"
+				reqMixedServe.Fits = func(m *models.Mock) bool { return m == hbUnusedFit }
+				if dec := DecideInOpenTestOutsideChangedCall(dbMixedServe, reqMixedServe, []*models.Mock{hbUnusedNonFit, hbUnusedFit}); dec.Action != OutsidePauseServe || dec.Mock != hbUnusedFit {
+					t.Fatalf("open test mixed no-data (unused fit + unused non-fit): want Serve(hb-unused-fit), got %+v", dec)
 				}
 			})
 
-			t.Run("between_tests_present_pause_unused_fit_first_then_different", func(t *testing.T) {
+			t.Run("between_tests_no_data_status_only_always_as_today", func(t *testing.T) {
+				db := newStubOutsideWriteDB(sched, models.RunEnd(0), true, true)
+				s1 := makeKindDataMock("st-1", base.Add(2*time.Second), `{"ok":true}`)
+				s2 := makeKindDataMock("st-2", base.Add(18*time.Second), `{"ok":true}`)
+				req := OutsideChangedCallRequest[*models.Mock]{
+					ShapeKey:   shape + ":gap-status-only",
+					AnswerKind: kind,
+					Diffs:      []OutsideWriteDiff{{Verdict: dynamicval.VerdictDifferent}},
+					MockOf:     func(m *models.Mock) *models.Mock { return m },
+					Fits:       func(*models.Mock) bool { return false },
+				}
+				if dec := DecideOutsideChangedCall(db, req, []*models.Mock{s1, s2}); dec.Action != OutsidePauseAsToday {
+					t.Fatalf("between tests status-only with Fits=false: want AsToday (Rule 4), got %+v", dec)
+				}
+			})
+
+			t.Run("between_tests_present_pause_unused_fit_first_then_different_rule2", func(t *testing.T) {
 				db := newStubOutsideWriteDB(sched, models.RunEnd(0), true, true)
 				mP0NonFit := makeKindDataMock("p0-nonfit", base.Add(2*time.Second), `{"row":"p0"}`)
 				mP1NonFit := makeKindDataMock("p1-nonfit", base.Add(17*time.Second), `{"row":"p1-other"}`)
@@ -159,7 +204,8 @@ func TestOutsideChangedCall_FitsAcrossAll16Kinds(t *testing.T) {
 					Fits:       func(m *models.Mock) bool { return m == mP1Fit || m == mP2Fit },
 				}
 				// Call 1: unused fit stands in present pause (p1-fit); earlier
-				// non-fitting p0-nonfit must not block p1-fit.
+				// non-fitting p0-nonfit must not block p1-fit, and p1-fit wins
+				// ahead of earlier-timestamp p1-nonfit.
 				dec1 := DecideOutsideChangedCall(db, req, cohort)
 				if dec1.Action != OutsidePauseServe || dec1.Mock != mP1Fit {
 					t.Fatalf("gap call 1: want Serve(p1-fit), got %+v", dec1)
@@ -167,26 +213,35 @@ func TestOutsideChangedCall_FitsAcrossAll16Kinds(t *testing.T) {
 				db.markUsed(mP1Fit.Name)
 
 				// Call 2: no unused fit left in present pause -> treated as
-				// Different over the full shape: ticks off earlier unused p0-nonfit
-				// and refuses (never serves p1-nonfit or steals p2-fit).
+				// Different over the full shape: Rule 3 ticks off earlier unused
+				// p0-nonfit and refuses.
 				dec2 := DecideOutsideChangedCall(db, req, cohort)
 				if dec2.Action != OutsidePauseRefuse || dec2.Reason != OutsidePauseRefuseEarlierUnused || dec2.TickedOff != mP0NonFit.Name {
 					t.Fatalf("gap call 2: want Refuse(EarlierUnused, p0-nonfit), got %+v", dec2)
 				}
 
-				// Call 3 (slice & stream): no earlier unused left, only p1-nonfit
-				// and future p2-fit remain -> MUST refuse, never serve p1-nonfit.
+				// Call 3: earlier pause drained, p1-nonfit is unused in present
+				// pause -> Rule 2 serves p1-nonfit (matching released behavior
+				// for changed plain values / unmarked fields in present pause).
 				dec3 := DecideOutsideChangedCall(db, req, cohort)
-				if dec3.Action != OutsidePauseRefuse || dec3.Reason != OutsidePauseRefuseNoPresentPause {
-					t.Fatalf("gap call 3 slice: want Refuse(NoPresentPause), got %+v", dec3)
+				if dec3.Action != OutsidePauseServe || dec3.Mock != mP1NonFit {
+					t.Fatalf("gap call 3 slice: want Serve(p1-nonfit) via Rule 2, got %+v", dec3)
 				}
-				dec3S, err := DecideOutsideChangedCallStream(db, req, streamAll(cohort))
-				if err != nil || dec3S.Action != OutsidePauseRefuse || dec3S.Reason != OutsidePauseRefuseNoPresentPause {
-					t.Fatalf("gap call 3 stream: want Refuse(NoPresentPause), got %+v err=%v", dec3S, err)
+				db.markUsed(mP1NonFit.Name)
+
+				// Call 4 (slice & stream): present pause exhausted while p2-fit
+				// remains in future Pause 2 -> MUST refuse, never steal p2-fit.
+				dec4 := DecideOutsideChangedCall(db, req, cohort)
+				if dec4.Action != OutsidePauseRefuse || dec4.Reason != OutsidePauseRefuseNoPresentPause {
+					t.Fatalf("gap call 4 slice: want Refuse(NoPresentPause), got %+v", dec4)
+				}
+				dec4S, err := DecideOutsideChangedCallStream(db, req, streamAll(cohort))
+				if err != nil || dec4S.Action != OutsidePauseRefuse || dec4S.Reason != OutsidePauseRefuseNoPresentPause {
+					t.Fatalf("gap call 4 stream: want Refuse(NoPresentPause), got %+v err=%v", dec4S, err)
 				}
 			})
 
-			t.Run("between_tests_no_schedule_never_serves_non_fit", func(t *testing.T) {
+			t.Run("between_tests_no_schedule_serves_unused_then_refuses_all_used", func(t *testing.T) {
 				db := newStubOutsideWriteDB(nil, 0, true, true)
 				m1 := makeKindDataMock("ns-1", base.Add(2*time.Second), `{"row":"1"}`)
 				m2 := makeKindDataMock("ns-2", base.Add(3*time.Second), `{"row":"2"}`)
@@ -197,8 +252,19 @@ func TestOutsideChangedCall_FitsAcrossAll16Kinds(t *testing.T) {
 					MockOf:     func(m *models.Mock) *models.Mock { return m },
 					Fits:       func(*models.Mock) bool { return false },
 				}
-				if dec := DecideOutsideChangedCall(db, req, []*models.Mock{m1, m2}); dec.Action != OutsidePauseRefuse {
-					t.Fatalf("no-schedule zero fits: want Refuse, got %+v", dec)
+				dec1 := DecideOutsideChangedCall(db, req, []*models.Mock{m1, m2})
+				if dec1.Action != OutsidePauseServe || dec1.Mock != m1 {
+					t.Fatalf("no-schedule call 1: want Serve(ns-1), got %+v", dec1)
+				}
+				db.markUsed(m1.Name)
+				dec2 := DecideOutsideChangedCall(db, req, []*models.Mock{m1, m2})
+				if dec2.Action != OutsidePauseServe || dec2.Mock != m2 {
+					t.Fatalf("no-schedule call 2: want Serve(ns-2), got %+v", dec2)
+				}
+				db.markUsed(m2.Name)
+				dec3 := DecideOutsideChangedCall(db, req, []*models.Mock{m1, m2})
+				if dec3.Action != OutsidePauseRefuse || dec3.Reason != OutsidePauseRefuseAllUsed {
+					t.Fatalf("no-schedule all used: want Refuse(AllUsed), got %+v", dec3)
 				}
 			})
 
@@ -324,27 +390,69 @@ func findMissingFitsCallers(fset *token.FileSet, filename string, src any) ([]st
 		return false
 	}
 	ast.Inspect(file, func(n ast.Node) bool {
-		cl, ok := n.(*ast.CompositeLit)
-		if !ok || !isOutsideReqType(cl.Type) {
-			return true
-		}
-		hasFits := false
-		for _, elt := range cl.Elts {
-			kv, okKV := elt.(*ast.KeyValueExpr)
-			if !okKV {
-				continue
+		switch node := n.(type) {
+		case *ast.CompositeLit:
+			if !isOutsideReqType(node.Type) {
+				return true
 			}
-			if id, okID := kv.Key.(*ast.Ident); okID && id.Name == "Fits" {
-				if valID, okVal := kv.Value.(*ast.Ident); okVal && valID.Name == "nil" {
+			hasFits := false
+			for _, elt := range node.Elts {
+				kv, okKV := elt.(*ast.KeyValueExpr)
+				if !okKV {
+					continue
+				}
+				if id, okID := kv.Key.(*ast.Ident); okID && id.Name == "Fits" {
+					if valID, okVal := kv.Value.(*ast.Ident); okVal && valID.Name == "nil" {
+						break
+					}
+					hasFits = true
 					break
 				}
-				hasFits = true
-				break
 			}
-		}
-		if !hasFits {
-			pos := fset.Position(cl.Pos())
-			missing = append(missing, fmt.Sprintf("%s:%d", pos.Filename, pos.Line))
+			if !hasFits {
+				pos := fset.Position(node.Pos())
+				missing = append(missing, fmt.Sprintf("%s:%d", pos.Filename, pos.Line))
+			}
+		case *ast.FuncDecl:
+			if node.Body == nil {
+				return true
+			}
+			zeroVars := map[string]token.Pos{}
+			assignedFits := map[string]bool{}
+			ast.Inspect(node.Body, func(inner ast.Node) bool {
+				switch in := inner.(type) {
+				case *ast.ValueSpec:
+					if isOutsideReqType(in.Type) && len(in.Values) == 0 {
+						for _, name := range in.Names {
+							zeroVars[name.Name] = name.Pos()
+						}
+					}
+				case *ast.AssignStmt:
+					for i, lhs := range in.Lhs {
+						sel, okSel := lhs.(*ast.SelectorExpr)
+						if !okSel || sel.Sel == nil || sel.Sel.Name != "Fits" {
+							continue
+						}
+						id, okID := sel.X.(*ast.Ident)
+						if !okID {
+							continue
+						}
+						if i < len(in.Rhs) {
+							if valID, okVal := in.Rhs[i].(*ast.Ident); okVal && valID.Name == "nil" {
+								continue
+							}
+						}
+						assignedFits[id.Name] = true
+					}
+				}
+				return true
+			})
+			for name, p := range zeroVars {
+				if !assignedFits[name] {
+					pos := fset.Position(p)
+					missing = append(missing, fmt.Sprintf("%s:%d", pos.Filename, pos.Line))
+				}
+			}
 		}
 		return true
 	})
@@ -352,8 +460,9 @@ func findMissingFitsCallers(fset *token.FileSet, filename string, src any) ([]st
 }
 
 func TestOutsideChangedCall_EveryCallerSetsFits(t *testing.T) {
-	// 1. Negative self-tests: verify the AST scanner catches both an omitted
-	// Fits field and an explicit Fits: nil.
+	// 1. Negative self-tests: verify the AST scanner catches an omitted Fits
+	// field, an explicit Fits: nil, and a zero-value var declaration that
+	// never assigns Fits.
 	badSrc := `package sample
 func f() {
 	_ = integrations.OutsideChangedCallRequest[*Mock]{
@@ -365,6 +474,8 @@ func f() {
 		MockOf:   func(m *Mock) *Mock { return m },
 		Fits:     nil,
 	}
+	var req integrations.OutsideChangedCallRequest[*Mock]
+	req.ShapeKey = "http:POST:/z"
 }
 `
 	fsetSelf := token.NewFileSet()
@@ -372,11 +483,12 @@ func f() {
 	if err != nil {
 		t.Fatalf("self-test parse error: %v", err)
 	}
-	if len(badHits) != 2 {
-		t.Fatalf("AST guard self-test: want 2 missing-Fits violations, got %d (%v)", len(badHits), badHits)
+	if len(badHits) != 3 {
+		t.Fatalf("AST guard self-test: want 3 missing-Fits violations, got %d (%v)", len(badHits), badHits)
 	}
 
-	// 2. Positive self-test: a caller setting Fits passes with 0 violations.
+	// 2. Positive self-tests: composite literal with Fits and zero-value var
+	// with non-nil req.Fits assignment both pass with 0 violations.
 	goodSrc := `package sample
 func f() {
 	_ = integrations.OutsideChangedCallRequest[*Mock]{
@@ -384,6 +496,9 @@ func f() {
 		MockOf:   func(m *Mock) *Mock { return m },
 		Fits:     func(m *Mock) bool { return true },
 	}
+	var req integrations.OutsideChangedCallRequest[*Mock]
+	req.ShapeKey = "http:POST:/z"
+	req.Fits = func(m *Mock) bool { return true }
 }
 `
 	goodHits, err := findMissingFitsCallers(fsetSelf, "synthetic_good_fits.go", goodSrc)

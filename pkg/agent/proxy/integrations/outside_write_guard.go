@@ -512,8 +512,9 @@ type OutsideChangedCallRequest[T any] struct {
 	// an unchecked recording. With a test open, any candidate with Fits(c) ==
 	// false is never served (and if no recording fits, returns Refuse). Between
 	// tests, an unused fitting recording in the present pause wins first;
-	// otherwise the call is treated as Different (never serving a non-fitting
-	// recording).
+	// otherwise the call is treated as Different over the full shape (applying
+	// Rule 3 earlier-pause tick-off and Rule 2 present-pause serve, and Rule 4
+	// OutsidePauseAsToday for status-only shapes).
 	Fits func(T) bool
 
 	// AnswerKind optionally identifies the protocol kind so the shared guard
@@ -1146,8 +1147,9 @@ type OutsidePauseCollector[T any] struct {
 	hasLater        bool
 	racedTick       bool
 
-	hasAnyFit    bool
-	hasAnyNonFit bool
+	hasAnyFit          bool
+	hasAnyNonFit       bool
+	hasAnyUnusedNonFit bool
 
 	hasPresent      bool
 	oldestPresent   T
@@ -1354,8 +1356,11 @@ func (c *OutsidePauseCollector[T]) Add(cand T) {
 	if mk.Name == "" || (c.req.IsUsed != nil && c.req.IsUsed(cand)) || IsRecordingUsed(c.db, mk) {
 		return
 	}
-	if c.inOpenTest && !fits {
-		return
+	if !fits {
+		c.hasAnyUnusedNonFit = true
+		if c.inOpenTest {
+			return
+		}
 	}
 
 	at := models.PlaceOf(mk)
@@ -1570,26 +1575,69 @@ func (c *OutsidePauseCollector[T]) decideInternal() (OutsidePauseDecision[T], bo
 	c.state.recordShape(c.req.ShapeKey, hasData, c.totalCount)
 
 	// Rule 4: answers without data (all equal apart from times, such as
-	// heartbeats) are answered as today when at least one recording in the
-	// shape fits the live call; if zero recordings fit, refuse so a genuinely
-	// different call is never silently served.
+	// heartbeats and status-only writes).
+	// Between tests, Rule 4 returns OutsidePauseAsToday unconditionally.
+	// Inside an open test, a non-fitting unused recording is never served:
+	// - zero fitting recordings -> Refuse;
+	// - every recording fits -> OutsidePauseAsToday;
+	// - mixed shape -> serve an unused fitting recording of the present moment,
+	//   return OutsidePauseAsToday only when all recordings are used and at
+	//   least one fits, and Refuse otherwise.
 	if !hasData {
-		if !c.hasAnyFit {
-			reason := OutsidePauseRefuseNoPresentPause
-			if c.inOpenTest {
-				reason = OutsidePauseRefuseInOpenTestDisallowed
-			} else if !c.hasAnyUnused {
-				reason = OutsidePauseRefuseAllUsed
-			}
+		if !c.inOpenTest {
 			return OutsidePauseDecision[T]{
-				Action:         OutsidePauseRefuse,
-				Reason:         reason,
+				Action:         OutsidePauseAsToday,
 				AnswersHasData: false,
 				CurrentPause:   c.curPause,
 			}, false
 		}
+		if !c.hasAnyFit {
+			return OutsidePauseDecision[T]{
+				Action:         OutsidePauseRefuse,
+				Reason:         OutsidePauseRefuseInOpenTestDisallowed,
+				AnswersHasData: false,
+				CurrentPause:   c.curPause,
+			}, false
+		}
+		if !c.hasAnyNonFit {
+			return OutsidePauseDecision[T]{
+				Action:         OutsidePauseAsToday,
+				AnswersHasData: false,
+				CurrentPause:   c.curPause,
+			}, false
+		}
+		if !c.hasSchedule && c.hasAnyUnusedEq {
+			return OutsidePauseDecision[T]{
+				Action:         OutsidePauseServe,
+				Candidate:      c.oldestAnyUnusedEq,
+				Mock:           c.oldestAnyUnusedEqMk,
+				AnswersHasData: false,
+				CurrentPause:   c.curPause,
+			}, false
+		}
+		if c.hasSchedule && c.hasPresentEq {
+			return OutsidePauseDecision[T]{
+				Action:         OutsidePauseServe,
+				Candidate:      c.oldestPresentEq,
+				Mock:           c.oldestPresentEqMk,
+				AnswersHasData: false,
+				CurrentPause:   c.curPause,
+			}, false
+		}
+		if !c.hasAnyUnusedNonFit && !c.hasAnyUnusedEq {
+			return OutsidePauseDecision[T]{
+				Action:         OutsidePauseAsToday,
+				AnswersHasData: false,
+				CurrentPause:   c.curPause,
+			}, false
+		}
+		reason := OutsidePauseRefuseNoPresentPause
+		if !c.hasAnyUnusedEq {
+			reason = OutsidePauseRefuseAllUsed
+		}
 		return OutsidePauseDecision[T]{
-			Action:         OutsidePauseAsToday,
+			Action:         OutsidePauseRefuse,
+			Reason:         reason,
 			AnswersHasData: false,
 			CurrentPause:   c.curPause,
 		}, false
@@ -1760,7 +1808,10 @@ func (c *OutsidePauseCollector[T]) decideInternal() (OutsidePauseDecision[T], bo
 	}
 
 	// No unused fitting recording stands in the present pause -> treat as
-	// Different over the full shape: never serve a non-fitting recording.
+	// Different over the full shape: Rule 1 (never reuse used), no-schedule
+	// next unused in recorded order, Rule 3 (tick off earlier-pause unused),
+	// Rule 2 (serve oldest unused in the present pause), else refuse so a
+	// later pause is never stolen.
 	if !c.hasAnyUnused {
 		return OutsidePauseDecision[T]{
 			Action:         OutsidePauseRefuse,
@@ -1771,8 +1822,9 @@ func (c *OutsidePauseCollector[T]) decideInternal() (OutsidePauseDecision[T], bo
 	}
 	if !c.hasSchedule {
 		return OutsidePauseDecision[T]{
-			Action:         OutsidePauseRefuse,
-			Reason:         OutsidePauseRefuseAllUsed,
+			Action:         OutsidePauseServe,
+			Candidate:      c.oldestAnyUnused,
+			Mock:           c.oldestAnyUnusedMk,
 			AnswersHasData: true,
 			CurrentPause:   c.curPause,
 		}, false
@@ -1807,6 +1859,15 @@ func (c *OutsidePauseCollector[T]) decideInternal() (OutsidePauseDecision[T], bo
 				CurrentPause:   c.curPause,
 			}, false
 		}
+	}
+	if c.hasPresent {
+		return OutsidePauseDecision[T]{
+			Action:         OutsidePauseServe,
+			Candidate:      c.oldestPresent,
+			Mock:           c.oldestPresentMk,
+			AnswersHasData: true,
+			CurrentPause:   c.curPause,
+		}, false
 	}
 	return OutsidePauseDecision[T]{
 		Action:         OutsidePauseRefuse,
