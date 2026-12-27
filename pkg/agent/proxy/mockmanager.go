@@ -7715,6 +7715,8 @@ func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock, t
 			} else {
 				m.bumpOutsidePoolRevisionKind(newK)
 			}
+		} else if !cleanPayload {
+			m.bumpOutsidePoolRevisionKind(newK)
 		}
 	}
 	if updatedGlobal {

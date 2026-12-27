@@ -272,9 +272,11 @@ func TestStructuralRevisions_InvariantAcrossAdmitAndCleanUpdate(t *testing.T) {
 		t.Fatalf("OutsidePoolStructuralRevision moved on admit: got %d want %d", got, outStruct0)
 	}
 
-	// Clean in-place keeping-door update advances SessionRevisionByKind but keeps SessionStructuralRevisionByKind invariant.
+	// Clean in-place keeping-door update (shallow copy changing only SortOrder)
+	// advances SessionRevisionByKind but keeps SessionStructuralRevisionByKind invariant.
 	sessRevBefore := mm.SessionRevisionByKind(models.HTTP)
-	cp := m0.DeepCopy()
+	cpVal := *m0
+	cp := &cpVal
 	cp.TestModeInfo.SortOrder++
 	if !mm.UpdateUnFilteredMock(m0, cp) {
 		t.Fatalf("UpdateUnFilteredMock returned false")
@@ -296,10 +298,12 @@ func TestStructuralRevisions_InvariantAcrossAdmitAndCleanUpdate(t *testing.T) {
 	if !mm.UpdateUnFilteredMock(cp, bodyChanged) {
 		t.Fatalf("UpdateUnFilteredMock (body changed) returned false")
 	}
-	if got := mm.SessionStructuralRevisionByKind(models.HTTP); got == sessStructBeforeBody {
-		t.Fatalf("SessionStructuralRevisionByKind did not advance on body change")
+	if got := mm.SessionStructuralRevisionByKind(models.HTTP); got <= sessStructBeforeBody {
+		t.Fatalf("SessionStructuralRevisionByKind did not advance on body change: got %d want > %d", got, sessStructBeforeBody)
 	}
-	_ = outStructBeforeBody
+	if got, _ := integrations.OutsidePoolStructuralRevision(mm, models.HTTP); got <= outStructBeforeBody {
+		t.Fatalf("OutsidePoolStructuralRevision did not advance on body change: got %d want > %d", got, outStructBeforeBody)
+	}
 
 	// Restage must advance BOTH structural revisions.
 	mm.SetMocksWithWindow(nil, []*models.Mock{bodyChanged}, models.BaseTime, base.Add(2*time.Hour))
@@ -325,7 +329,7 @@ func TestExactPoolWindow_OpenTest_200Callers_NeverRecordedAndPartlyVisible(t *te
 	})
 	t.Cleanup(unreg)
 
-	for _, totalRecs := range []int{6003, 30000} {
+	for _, totalRecs := range []int{3000, 6003, 30000} {
 		t.Run(fmt.Sprintf("total=%d", totalRecs), func(t *testing.T) {
 			disk, err := NewDiskMocksWithBudget(zap.NewNop(), 1)
 			if err != nil {
@@ -341,28 +345,21 @@ func TestExactPoolWindow_OpenTest_200Callers_NeverRecordedAndPartlyVisible(t *te
 			test2Start := base.Add(3 * time.Minute)
 			test2End := base.Add(4 * time.Minute)
 
+			// Put ALL totalRecs recordings under ONE partly visible key:
+			// half visible in test-1 (v.pool), half belonging to test-2
+			// (invisible in test-1). At 3,000 (<= 4,096) the key is non-giant
+			// and cannot be marked complete in open test-1; at 6,003 and 30,000
+			// (> 4,096) it exercises the giant partly-visible key path.
 			const partialPath = "/v1/partial-shared"
-			const partialCount = 64
+			visibleCount := totalRecs / 2
 			poolNames := make([]string, 0, totalRecs)
-			// 32 visible in test-1 + 32 belonging to test-2 (not visible in test-1)
-			// -> keyPartial=true inside open test-1!
-			for i := 0; i < partialCount; i++ {
+			for i := 0; i < totalRecs; i++ {
 				nm := fmt.Sprintf("part-%d-%05d", totalRecs, i)
-				ts := test1Start.Add(time.Duration(i+1) * time.Millisecond)
-				if i >= partialCount/2 {
-					ts = test2Start.Add(time.Duration(i+1) * time.Millisecond)
+				ts := test1Start.Add(time.Duration(i+1) * time.Microsecond)
+				if i >= visibleCount {
+					ts = test2Start.Add(time.Duration(i+1) * time.Microsecond)
 				}
 				m := makeStoreSingleflightHTTPMock(nm, partialPath, ts)
-				poolNames = append(poolNames, nm)
-				if err := disk.Add(m); err != nil {
-					t.Fatal(err)
-				}
-			}
-			// Fill remaining recordings across other routes to reach totalRecs on disk.
-			for i := partialCount; i < totalRecs; i++ {
-				nm := fmt.Sprintf("fill-%d-%05d", totalRecs, i)
-				p := fmt.Sprintf("/v1/other-%02d", i%32)
-				m := makeStoreSingleflightHTTPMock(nm, p, test2End.Add(time.Duration(i+1)*time.Microsecond))
 				poolNames = append(poolNames, nm)
 				if err := disk.Add(m); err != nil {
 					t.Fatal(err)
@@ -387,12 +384,13 @@ func TestExactPoolWindow_OpenTest_200Callers_NeverRecordedAndPartlyVisible(t *te
 				{TestCase: "test-1", Start: test1Start, End: test1End},
 				{TestCase: "test-2", Start: test2Start, End: test2End},
 			})
-			mm.SetMocksWithWindow(nil, nil, test1Start, test1End)
+			mm.SetMocksWithWindow(nil, nil, models.BaseTime, test2End.Add(time.Hour))
+			mm.ServeExactPool("gap-0", poolNames)
 
-			// Open test-1 view where only the first 32 of partialPath are in v.pool
-			// (the other 32 belong to test-2 -> partly visible in open test-1).
-			visibleInTest1 := make(map[string]struct{}, partialCount/2)
-			for i := 0; i < partialCount/2; i++ {
+			// Open test-1 view where only the first half of partialPath are in v.pool
+			// (the second half belong to test-2 -> partly visible in open test-1).
+			visibleInTest1 := make(map[string]struct{}, visibleCount)
+			for i := 0; i < visibleCount; i++ {
 				visibleInTest1[poolNames[i]] = struct{}{}
 			}
 			openView := &exactView{
@@ -435,7 +433,11 @@ func TestExactPoolWindow_OpenTest_200Callers_NeverRecordedAndPartlyVisible(t *te
 				t.Fatalf("total=%d never_recorded scans=%d, want 1", totalRecs, neverScans)
 			}
 			partScans, partWall := runBurst("partly_visible_other_test", "P\x00GET http://svc.internal"+partialPath)
-			if partScans == 0 {
+			if totalRecs > giantCohortThreshold {
+				if partScans != 1 {
+					t.Fatalf("total=%d partly_visible_other_test scans=%d, want 1 (giant key marked once)", totalRecs, partScans)
+				}
+			} else if partScans == 0 {
 				t.Fatalf("total=%d partly_visible_other_test scans=0", totalRecs)
 			}
 			if partWall > 5*time.Second {
