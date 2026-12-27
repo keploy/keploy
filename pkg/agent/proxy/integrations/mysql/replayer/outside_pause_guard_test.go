@@ -3089,3 +3089,155 @@ func TestMySQL_OutsidePauseGuard_CrossedUnclearWeakOpenSafetyAndSpill(t *testing
 		}
 	})
 }
+
+func okAffectedRowsOf(resp *mysql.Response) uint64 {
+	if resp == nil {
+		return 0
+	}
+	okp, ok := resp.Message.(*mysql.OKPacket)
+	if !ok || okp == nil {
+		return 0
+	}
+	return okp.AffectedRows
+}
+
+// TestMySQL_OutsidePauseGuard_OpenTestOwnWriteWinsOverOutside proves that inside
+// an open test, an unused own write with a moved clock wins over outside-every-test
+// recordings of the same SQL shape (both for affected-row counts and AUTO_INCREMENT
+// insert IDs, text and prepared).
+func TestMySQL_OutsidePauseGuard_OpenTestOwnWriteWinsOverOutside(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	liveBase := recBase.Add(24 * time.Hour)
+	p1TS := recBase.Add(15 * time.Second)
+	t2TS := recBase.Add(29 * time.Second)
+
+	t.Run("run1_outbox_claim_own_affected_rows_wins", func(t *testing.T) {
+		const prepSQL = "UPDATE outbox SET claimed_at = ? WHERE state = 'queued'"
+		for _, isText := range []bool{true, false} {
+			mode := "prepared"
+			if isText {
+				mode = "text"
+			}
+			t.Run(mode, func(t *testing.T) {
+				mkRec := func(name, tsStr string, affected uint64, recAt time.Time) *models.Mock {
+					var m *models.Mock
+					if isText {
+						q := fmt.Sprintf("UPDATE outbox SET claimed_at = '%s' WHERE state = 'queued'", tsStr)
+						m = mkPauseQueryMock(name, q, 0, 1, 0x0002, recAt, nil)
+					} else {
+						m = mkPauseExecMock(name, prepSQL, []mysql.Parameter{
+							{Type: uint16(mysql.FieldTypeString), Value: tsStr},
+						}, 0, 1, 0x0002, recAt, nil)
+					}
+					m.Spec.MySQLResponses[0].Message.(*mysql.OKPacket).AffectedRows = affected
+					return m
+				}
+				mkLive := func(tsStr string) (mysql.Request, *wire.DecodeContext) {
+					if isText {
+						return mkPauseQueryLive(fmt.Sprintf("UPDATE outbox SET claimed_at = '%s' WHERE state = 'queued'", tsStr))
+					}
+					return mkPauseExecLive(prepSQL, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeString), Value: tsStr},
+					})
+				}
+
+				out1 := mkRec("outbox-gap-1", recBase.Add(time.Second).Format("2006-01-02 15:04:05"), 0, recBase.Add(time.Second))
+				out2 := mkRec("outbox-gap-2", p1TS.Format("2006-01-02 15:04:05"), 0, p1TS)
+				own := mkRec("outbox-t2-own", t2TS.Format("2006-01-02 15:04:05"), 1, t2TS)
+				own.TestModeInfo.Lifetime = models.LifetimePerTest
+				own.TestModeInfo.IsFiltered = true
+
+				pool := []*models.Mock{out1, out2}
+				mm, t1, _ := setupPauseManager(t, true, recBase, pool)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveBase, true })
+				advanceToPause1(mm, true, t1, pool, recBase)
+				openTest2(mm, true, own, recBase)
+
+				req, dc := mkLive(liveBase.Add(29 * time.Second).Format("2006-01-02 15:04:05"))
+				resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+				if err != nil || !ok || resp == nil {
+					t.Fatalf("%s outbox claim inside test 2 failed: ok=%v err=%v miss=%s", mode, ok, err, miss)
+				}
+				if got := okAffectedRowsOf(resp); got != 1 {
+					t.Fatalf("%s outbox claim inside test 2: want own AffectedRows=1, got %d (outside recording stole own write)", mode, got)
+				}
+			})
+		}
+	})
+
+	t.Run("run2_job_runs_own_auto_increment_id_wins", func(t *testing.T) {
+		const prepSQL = "INSERT INTO job_runs(job, started_at) VALUES ('sync', ?)"
+		for _, isText := range []bool{true, false} {
+			mode := "prepared"
+			if isText {
+				mode = "text"
+			}
+			t.Run(mode, func(t *testing.T) {
+				mkRec := func(name, tsStr string, lastID uint64, recAt time.Time) *models.Mock {
+					if isText {
+						q := fmt.Sprintf("INSERT INTO job_runs(job, started_at) VALUES ('sync', '%s')", tsStr)
+						return mkPauseQueryMock(name, q, lastID, 1, 0x0002, recAt, nil)
+					}
+					return mkPauseExecMock(name, prepSQL, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeString), Value: tsStr},
+					}, lastID, 1, 0x0002, recAt, nil)
+				}
+				mkLive := func(tsStr string) (mysql.Request, *wire.DecodeContext) {
+					if isText {
+						return mkPauseQueryLive(fmt.Sprintf("INSERT INTO job_runs(job, started_at) VALUES ('sync', '%s')", tsStr))
+					}
+					return mkPauseExecLive(prepSQL, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeString), Value: tsStr},
+					})
+				}
+
+				gap1 := mkRec("jobrun-gap-1", recBase.Add(time.Second).Format("2006-01-02 15:04:05"), 49, recBase.Add(time.Second))
+				gap2 := mkRec("jobrun-gap-2", p1TS.Format("2006-01-02 15:04:05"), 50, p1TS)
+				own := mkRec("jobrun-t2-own", t2TS.Format("2006-01-02 15:04:05"), 51, t2TS)
+				own.TestModeInfo.Lifetime = models.LifetimePerTest
+				own.TestModeInfo.IsFiltered = true
+
+				pool := []*models.Mock{gap1, gap2}
+				mm, t1, _ := setupPauseManager(t, true, recBase, pool)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveBase, true })
+				advanceToPause1(mm, true, t1, pool, recBase)
+				openTest2(mm, true, own, recBase)
+
+				req, dc := mkLive(liveBase.Add(29 * time.Second).Format("2006-01-02 15:04:05"))
+				resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+				if err != nil || !ok || resp == nil {
+					t.Fatalf("%s job_runs insert inside test 2 failed: ok=%v err=%v miss=%s", mode, ok, err, miss)
+				}
+				if got := okLastIDOf(resp); got != 51 {
+					t.Fatalf("%s job_runs insert inside test 2: want own LastInsertID=51, got %d (unused gap recording stole own write)", mode, got)
+				}
+			})
+		}
+	})
+
+	t.Run("spilled_bg_write_served_end_to_end_inside_open_test", func(t *testing.T) {
+		mkSpilled := func(name, tsStr string, recAt time.Time) *models.Mock {
+			m := mkPauseQueryMock(name, fmt.Sprintf("UPDATE bg_spilled SET seen_at = '%s' WHERE worker = 'bg'", tsStr), 0, 1, 0x0002, recAt, nil)
+			m.Spec.MySQLResponses[0].Message.(*mysql.OKPacket).AffectedRows = 0
+			saved := m.Spec.MySQLResponses
+			m.Spec.MySQLResponses = nil
+			m.SetResponsePayloadHydrator(func() (models.SpilledResponse, error) {
+				return models.SpilledResponse{MySQL: saved}, nil
+			})
+			return m
+		}
+		sp1 := mkSpilled("sp-hb-1", recBase.Add(time.Second).Format("2006-01-02 15:04:05"), recBase.Add(time.Second))
+		sp2 := mkSpilled("sp-hb-2", p1TS.Format("2006-01-02 15:04:05"), p1TS)
+		mm, t1, t2 := setupPauseManager(t, true, recBase, []*models.Mock{sp1, sp2})
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveBase, true })
+		advanceToPause1(mm, true, t1, []*models.Mock{sp1, sp2}, recBase)
+		openTest2(mm, true, t2, recBase)
+
+		req, dc := mkPauseQueryLive(fmt.Sprintf("UPDATE bg_spilled SET seen_at = '%s' WHERE worker = 'bg'", liveBase.Add(5*time.Second).Format("2006-01-02 15:04:05")))
+		resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+		if err != nil || !ok || resp == nil {
+			t.Fatalf("spilled bg write inside open test must be served end-to-end: ok=%v err=%v miss=%s", ok, err, miss)
+		}
+	})
+}

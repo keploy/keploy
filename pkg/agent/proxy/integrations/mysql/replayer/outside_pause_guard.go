@@ -1790,6 +1790,22 @@ func isMySQLOutsideStrictBypassed(db integrations.MockMemDb) bool {
 	return false
 }
 
+func isMySQLStrictBypassStrongVal(v string) bool {
+	if looksLikeMySQLUUID36(v) || looksLikeMySQLRawBinary16(v) {
+		return true
+	}
+	if len(v) < 16 {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
 // pickMySQLStrictBypassWriteCand selects the best same-shape candidate when
 // strict mock-window containment is opted out or relaxed after a masked answer
 // and all recordings are already spent, preserving owner-field ordering
@@ -1851,7 +1867,7 @@ func pickMySQLStrictBypassWriteCand(
 						}
 						if unquoteSQLLiteral(rs.literals[k]) == liveVals[k] {
 							totalMatches++
-							if looksLikeMySQLUUID36(liveVals[k]) || looksLikeMySQLRawBinary16(liveVals[k]) {
+							if isMySQLStrictBypassStrongVal(liveVals[k]) {
 								strongMatches++
 							}
 						}
@@ -1866,7 +1882,7 @@ func pickMySQLStrictBypassWriteCand(
 							}
 							if rv, rOK := rawMySQLParamOwnerText(ep.Parameters[k].Value); rOK && rv == liveVals[k] {
 								totalMatches++
-								if looksLikeMySQLUUID36(liveVals[k]) || looksLikeMySQLRawBinary16(liveVals[k]) {
+								if isMySQLStrictBypassStrongVal(liveVals[k]) {
 									strongMatches++
 								}
 							}
