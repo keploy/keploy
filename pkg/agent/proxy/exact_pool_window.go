@@ -769,6 +769,7 @@ func (w *ExactPoolWindow) streamOffHeapCohortPrimaryIn(
 // cleanly if the window becomes inactive or setGen/pubGen moved since phase 1.
 func (w *ExactPoolWindow) streamOffHeapCohortIdxs(
 	m *MockManager,
+	v *exactView,
 	setGen, pubGen uint64,
 	kind models.Kind,
 	idxs []uint32,
@@ -796,7 +797,6 @@ func (w *ExactPoolWindow) streamOffHeapCohortIdxs(
 		if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
 			return false, nil
 		}
-		v := m.activeReadView()
 		chunk := make([]*models.Mock, 0, len(decoded))
 		for _, im := range decoded {
 			if im.Mock == nil || im.Mock.Kind != kind {

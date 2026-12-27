@@ -323,6 +323,10 @@ func (m *MockManager) RangeRecordedSetByKeys(self integrations.MockMemDb, kind m
 }
 
 func (m *MockManager) rangeRecordedSetByKeys(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	return m.rangeRecordedSetByKeysIn(m.activeReadView(), kind, keys, visit)
+}
+
+func (m *MockManager) rangeRecordedSetByKeysIn(v *exactView, kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
 	if m == nil || m.closed.Load() || len(keys) == 0 || !models.HasRequestKeys(kind) || !diskListsKind(kind) {
 		return false, nil
 	}
@@ -339,7 +343,9 @@ func (m *MockManager) rangeRecordedSetByKeys(kind models.Kind, keys []string, vi
 	epoch := m.stagingEpoch.Load()
 	setGen := m.recordedSetGen.Load()
 	st := m.outsideNow()
-	v := m.exact.view.Load()
+	if v == nil {
+		v = m.exact.view.Load()
+	}
 	var resIdx *appStartResidentKindIndex
 	var staged []*models.Mock
 	if src != nil && !allOnDisk {
@@ -385,6 +391,9 @@ func (m *MockManager) rangeRecordedSetByKeys(kind models.Kind, keys []string, vi
 	}
 
 	atAppStart := v != nil && v.atAppStart
+	skipAtAppStart := func(mk *models.Mock) bool {
+		return v != nil && mk != nil && !v.isReusableWorkerMock(mk) && v.isLaterPauseAtAppStart(mk)
+	}
 	seen := make(map[string]struct{})
 	stopped := false
 	err := src(kind, keys, func(name string, load func() (*models.Mock, error)) bool {
@@ -394,6 +403,9 @@ func (m *MockManager) rangeRecordedSetByKeys(kind models.Kind, keys []string, vi
 			}
 			seen[name] = struct{}{}
 			if res := residentByName[name]; res != nil {
+				if skipAtAppStart(res) {
+					return true
+				}
 				cur := res
 				if !visit(cur.Name, func() (*models.Mock, error) { return cur, nil }) {
 					stopped = true
@@ -402,6 +414,9 @@ func (m *MockManager) rangeRecordedSetByKeys(kind models.Kind, keys []string, vi
 				return true
 			}
 			if live := m.lookupLiveMockByName(v, st, epoch, kind, name); live != nil {
+				if skipAtAppStart(live) {
+					return true
+				}
 				cur := live
 				if !visit(cur.Name, func() (*models.Mock, error) { return cur, nil }) {
 					stopped = true
@@ -415,6 +430,9 @@ func (m *MockManager) rangeRecordedSetByKeys(kind models.Kind, keys []string, vi
 			wrappedLoad = func() (*models.Mock, error) {
 				mk, lerr := load()
 				if lerr == nil && mk != nil {
+					if skipAtAppStart(mk) {
+						return nil, nil
+					}
 					m.noteAppStartDiskVerified(mk)
 				}
 				return mk, lerr
@@ -432,6 +450,9 @@ func (m *MockManager) rangeRecordedSetByKeys(kind models.Kind, keys []string, vi
 	if !stopped {
 		for _, mk := range residentMatching {
 			if _, dup := seen[mk.Name]; dup {
+				continue
+			}
+			if skipAtAppStart(mk) {
 				continue
 			}
 			seen[mk.Name] = struct{}{}
@@ -464,6 +485,10 @@ func (m *MockManager) RangeAppStartByKeys(self integrations.MockMemDb, kind mode
 }
 
 func (m *MockManager) rangeAppStartByKeys(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	return m.rangeAppStartByKeysIn(m.activeReadView(), kind, keys, visit)
+}
+
+func (m *MockManager) rangeAppStartByKeysIn(v *exactView, kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
 	if m == nil || m.closed.Load() || len(keys) == 0 || !models.HasRequestKeys(kind) || !diskListsKind(kind) {
 		return false, nil
 	}
@@ -481,7 +506,9 @@ func (m *MockManager) rangeAppStartByKeys(kind models.Kind, keys []string, visit
 	epoch := m.stagingEpoch.Load()
 	setGen := m.recordedSetGen.Load()
 	st := m.outsideNow()
-	v := m.exact.view.Load()
+	if v == nil {
+		v = m.exact.view.Load()
+	}
 	var resIdx *appStartResidentKindIndex
 	var staged []*models.Mock
 	needResidentTail := (src != nil || diskSrc != nil) && !(diskSrc != nil && allOnDisk)
@@ -778,12 +805,13 @@ func (h *heldScope) RangeRecordedSetByKeys(self integrations.MockMemDb, kind mod
 	if h == nil || h.MockManager == nil || h.moved() {
 		return false, nil
 	}
+	h.noteStartRead()
 	type entry struct {
 		name string
 		load func() (*models.Mock, error)
 	}
 	var all []entry
-	used, err := h.MockManager.rangeRecordedSetByKeys(kind, keys, func(name string, load func() (*models.Mock, error)) bool {
+	used, err := h.rangeRecordedSetByKeysIn(h.readView(), kind, keys, func(name string, load func() (*models.Mock, error)) bool {
 		if h.moved() {
 			return false
 		}
@@ -813,12 +841,13 @@ func (h *heldScope) RangeAppStartByKeys(self integrations.MockMemDb, kind models
 	if h == nil || h.MockManager == nil || h.moved() {
 		return false, nil
 	}
+	h.noteStartRead()
 	type entry struct {
 		name string
 		load func() (*models.Mock, error)
 	}
 	var all []entry
-	used, err := h.MockManager.rangeAppStartByKeys(kind, keys, func(name string, load func() (*models.Mock, error)) bool {
+	used, err := h.rangeAppStartByKeysIn(h.readView(), kind, keys, func(name string, load func() (*models.Mock, error)) bool {
 		if h.moved() {
 			return false
 		}
@@ -860,7 +889,7 @@ func (s *roundScope) RangeRecordedSetByKeys(self integrations.MockMemDb, kind mo
 	if s == nil || s.MockManager == nil {
 		return false, nil
 	}
-	return s.MockManager.rangeRecordedSetByKeys(kind, keys, visit)
+	return s.rangeRecordedSetByKeysIn(s.activeReadView(), kind, keys, visit)
 }
 
 // RangeAppStartByKeys forwards app-start-only keyed lookup on roundScope
@@ -872,7 +901,7 @@ func (s *roundScope) RangeAppStartByKeys(self integrations.MockMemDb, kind model
 	if s == nil || s.MockManager == nil {
 		return false, nil
 	}
-	return s.MockManager.rangeAppStartByKeys(kind, keys, visit)
+	return s.rangeAppStartByKeysIn(s.activeReadView(), kind, keys, visit)
 }
 
 // ClaimAppStartDiskMock implements integrations.AppStartDiskClaimer on roundScope.

@@ -1204,13 +1204,17 @@ func LoginWallIndexFor(db MockMemDb, kind models.Kind, fallbackPools ...[]*model
 	whole := false
 
 	// Prefer RangeRecordedSet(kind) first so non-matching protocol recordings
-	// are never decoded from disk; fall back to RangeAllRecordedSet only when
-	// no per-kind ranger is wired.
+	// are never decoded from disk; at app start (BeforeFirstTest) prefer
+	// RangeAllRecordedSetRequestsOnly so set-wide login-wall indexes see logins
+	// from later tests and never poison the per-set cache.
 	tryKind := func(target MockMemDb) bool {
 		if target == nil {
 			return false
 		}
-		ok, err := RangeRecordedSet(target, kind, func(_ string, load func() (*models.Mock, error)) bool {
+		if c, ok := target.(BeforeFirstTestChecker); ok && c.BeforeFirstTest() {
+			return false
+		}
+		ok, err := RangeRecordedSetRequestsOnly(target, kind, func(_ string, load func() (*models.Mock, error)) bool {
 			mk, lerr := load()
 			if lerr != nil || mk == nil {
 				return true
@@ -1224,7 +1228,7 @@ func LoginWallIndexFor(db MockMemDb, kind models.Kind, fallbackPools ...[]*model
 		if target == nil {
 			return false
 		}
-		ok, err := RangeAllRecordedSet(target, func(_ string, load func() (*models.Mock, error)) bool {
+		ok, err := RangeAllRecordedSetRequestsOnly(target, func(_ string, load func() (*models.Mock, error)) bool {
 			mk, lerr := load()
 			if lerr != nil || mk == nil || mk.Kind != kind {
 				return true

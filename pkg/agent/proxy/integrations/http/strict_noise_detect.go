@@ -2099,7 +2099,13 @@ func collectSameRouteRecordedHTTPMocks(ctx context.Context, input *req, pool []*
 		}
 		return true
 	}
-	whole, rerr := integrations.RangeRecordedSet(mockDb, models.HTTP, visit)
+	var whole bool
+	var rerr error
+	if c, ok := mockDb.(integrations.BeforeFirstTestChecker); ok && c.BeforeFirstTest() {
+		whole, rerr = integrations.RangeAllRecordedSetRequestsOnly(mockDb, visit)
+	} else {
+		whole, rerr = integrations.RangeRecordedSetRequestsOnly(mockDb, models.HTTP, visit)
+	}
 	if ctx.Err() != nil {
 		return nil, false, ctx.Err()
 	}
