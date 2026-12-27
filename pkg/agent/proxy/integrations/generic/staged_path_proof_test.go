@@ -100,11 +100,25 @@ func TestQ17_StagedPathCounterAndSeededRandomParity(t *testing.T) {
 		slowDB := &slowPathMockManager{MockManager: mmSlow}
 
 		notes := []string{"order-a", "order-b", "bg-sync", "bg-clean", "bg-extra"}
+		fixedGap1 := buildTDSBatchBytes(fmt.Sprintf("INSERT INTO audit_rnd(note, ts) VALUES ('bg-sync', '%s')", t1End.Add(time.Second).Format(time.RFC3339)))
+		fixedGap2 := buildTDSBatchBytes(fmt.Sprintf("INSERT INTO audit_rnd(note, ts) VALUES ('bg-clean', '%s')", t1End.Add(2*time.Second).Format(time.RFC3339)))
 		rng := rand.New(rand.NewSource(20261227))
 		var stagedHitsTotal int64
-		for step := 0; step < 24; step++ {
-			note := notes[rng.Intn(len(notes))]
-			live := buildTDSBatchBytes(fmt.Sprintf("INSERT INTO audit_rnd(note, ts) VALUES ('%s', '%s')", note, base.Add(time.Duration(step)*time.Second).Format(time.RFC3339)))
+		for step := 0; step < 36; step++ {
+			var label string
+			var live []byte
+			switch step % 6 {
+			case 0:
+				label = "literal-eq-gap-1"
+				live = fixedGap1
+			case 3:
+				label = "literal-eq-gap-2"
+				live = fixedGap2
+			default:
+				note := notes[rng.Intn(len(notes))]
+				label = note
+				live = buildTDSBatchBytes(fmt.Sprintf("INSERT INTO audit_rnd(note, ts) VALUES ('%s', '%s')", note, base.Add(time.Duration(step)*time.Second).Format(time.RFC3339)))
+			}
 
 			generic.ResetStagedSnapCountersForTest()
 			okS, respS, errS := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{live}, mmStaged)
@@ -120,7 +134,7 @@ func TestQ17_StagedPathCounterAndSeededRandomParity(t *testing.T) {
 			}
 			bS, bL := decodePayloadBytes(t, respS), decodePayloadBytes(t, respL)
 			if okS != okL || !bytes.Equal(bS, bL) {
-				t.Fatalf("step %d (%s) parity mismatch: staged=(ok=%v resp=%q) slow=(ok=%v resp=%q)", step, note, okS, string(bS), okL, string(bL))
+				t.Fatalf("step %d (%s) parity mismatch: staged=(ok=%v resp=%q) slow=(ok=%v resp=%q)", step, label, okS, string(bS), okL, string(bL))
 			}
 			for i := range mocksStaged {
 				uS := integrations.IsRecordingUsed(mmStaged, mocksStaged[i])
@@ -130,8 +144,8 @@ func TestQ17_StagedPathCounterAndSeededRandomParity(t *testing.T) {
 				}
 			}
 		}
-		if stagedHitsTotal < 24 {
-			t.Fatalf("expected >=24 staged hits across 24 random steps, got %d", stagedHitsTotal)
+		if stagedHitsTotal < 36 {
+			t.Fatalf("expected >=36 staged hits across 36 random+equal steps, got %d", stagedHitsTotal)
 		}
 	})
 

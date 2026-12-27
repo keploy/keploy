@@ -332,7 +332,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						ruleAUnf := orderOutsideGenericCandidates(snap.unfiltered, nil, cache, 0, appStartCutoff)
 						if len(snap.filtered) > 0 {
 							if promoted := orderOutsideGenericCandidates(snap.filtered, nil, cache, 2, appStartCutoff); len(promoted) > 0 {
-								ruleAUnf = append(ruleAUnf, promoted...)
+								ruleAUnf = appendOutsideMocks(ruleAUnf, promoted)
 							}
 						}
 						var cachedMeta *outsideRuleAPoolMetaCache
@@ -426,7 +426,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					if len(snap.filtered) > 0 {
 						promoted := orderOutsideGenericCandidates(snap.filtered, refused, cache, 2, appStartCutoff)
 						if len(promoted) > 0 {
-							ordered = append(ordered, promoted...)
+							ordered = appendOutsideMocks(ordered, promoted)
 						}
 					}
 					if !mockReplayOutside {
@@ -476,7 +476,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						if len(snap.filtered) > 0 {
 							promoted := orderOutsideGenericCandidates(snap.filtered, refused, cache, 2, appStartCutoff)
 							if len(promoted) > 0 {
-								ordered = append(ordered, promoted...)
+								ordered = appendOutsideMocks(ordered, promoted)
 							}
 						}
 						if len(ordered) > 0 {
@@ -520,7 +520,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					ruleAUnf := orderOutsideGenericCandidates(snap.unfiltered, nil, cache, 0, appStartCutoff)
 					if len(snap.filtered) > 0 {
 						if promoted := orderOutsideGenericCandidates(snap.filtered, nil, cache, 2, appStartCutoff); len(promoted) > 0 {
-							ruleAUnf = append(ruleAUnf, promoted...)
+							ruleAUnf = appendOutsideMocks(ruleAUnf, promoted)
 						}
 					}
 					var cachedMeta *outsideRuleAPoolMetaCache
@@ -542,7 +542,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 			if exact && attempt == 0 && !outside && !integrations.OutsideTestView(mockDb) && genericStoreViewKept(mockDb) {
 				if gen, hasGen := integrations.StagingGenerationOf(mockDb, models.GENERIC); hasGen && gen != 0 && integrations.KeptGeneration(gen) {
 					if echo, _, snapScopeKey, _ := getGenericDynamicEcho(mockDb); echo != nil {
-						snap, snapErr := echo.getOrBuildStagedSnapshot(mockDb, snapScopeKey, gen)
+						snap, snapErr := echo.getOrBuildStagedSnapshot(ctx, mockDb, snapScopeKey, gen)
 						if snapErr != nil {
 							return false, nil, fmt.Errorf("error while getting session mocks: %w", snapErr)
 						}
@@ -754,6 +754,23 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 											recordGenericDynamicBindings(mockDb, dynOut)
 										}
 										noteGenericDynamicValServe(logger, mockDb, updatedMock.Name, dynOut)
+										return true, responseMock, nil
+									}
+									// Default mode outside any open test (at
+									// app start or between tests, where the
+									// filtered tier is empty and no test window
+									// is active): an equal write sent once more
+									// than recorded repeats its last own answer
+									// with one notice, matching v3.13.23 and the
+									// slow path. Inside an open test (or on a
+									// filtered-tier store), refusal holds.
+									if snap.nonExact && genericIsNonExactWindowClosed(mockDb) && len(snap.filtered) == 0 {
+										responseMock := make([]models.Payload, len(lastOwn.Spec.GenericResponses))
+										copy(responseMock, lastOwn.Spec.GenericResponses)
+										responseMock = rewriteAMQP091ResponseChannel(lastOwn.Spec.GenericRequests, reqBuff, responseMock)
+										stateServed(ctx, lastOwn, reqBuff)
+										noteGenericOutsideWriteServe(logger, mockDb, genericOutsideWriteShape(reqBuff), lastOwn.Name)
+										logger.Debug("Repeated equal write outside test answered from own last recording", zap.String("Mock", lastOwn.Name))
 										return true, responseMock, nil
 									}
 									// Unconfirmed AMQP no-reply publishes and

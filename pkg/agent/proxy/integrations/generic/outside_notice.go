@@ -723,6 +723,19 @@ func isBeforeAppStartCutoff(m *models.Mock, cutoff time.Time) bool {
 	return place.IsZero() || place.Before(cutoff)
 }
 
+// appendOutsideMocks returns base combined with extra in a newly allocated
+// slice whenever extra is non-empty so callers never mutate a shared snapshot
+// slice's backing array.
+func appendOutsideMocks(base, extra []*models.Mock) []*models.Mock {
+	if len(extra) == 0 {
+		return base
+	}
+	merged := make([]*models.Mock, 0, len(base)+len(extra))
+	merged = append(merged, base...)
+	merged = append(merged, extra...)
+	return merged
+}
+
 // orderOutsideGenericCandidates orders a sorted-ascending slice so unused
 // recordings come first in ascending recorded order and already-used
 // recordings come last in descending recorded order (newest first), skipping
@@ -745,7 +758,7 @@ func orderOutsideGenericCandidates(sorted []*models.Mock, refused map[any]struct
 		hasProm = len(cache.promoted) > 0
 		if len(refused) == 0 && !hasDel && !hasUsed && (promotedMode == 0 || (promotedMode == 1 && !hasProm)) && appStartCutoff.IsZero() {
 			cache.mu.Unlock()
-			return sorted
+			return sorted[:len(sorted):len(sorted)]
 		}
 		if promotedMode == 2 && !hasProm {
 			cache.mu.Unlock()

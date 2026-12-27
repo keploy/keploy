@@ -490,18 +490,23 @@ func TestSQLServer_Chgval_AllFiveDataKinds_10PausesOwnAndKnownRefused(t *testing
 				}
 
 				if ks.name == "cvword" {
-					// Contrast: a value known from another recording MUST stay refused.
+					// Contrast: a WHO or worker identity value known from
+					// another recording MUST stay refused.
 					knownDB := &knownValMockManager{
 						MockManager: mm,
 						known:       map[string]bool{"known-other-tenant": true},
 					}
-					knownPayload := fmt.Sprintf(`{"worker":"%s","note":"known-other-tenant"}`, workers[9])
-					knownDecl := fmt.Sprintf("@p1 nvarchar(%d)", len(knownPayload))
-					knownReq := buildTDSPauseRPC(stmt, knownDecl, []string{"@p1"}, []string{knownPayload})
-					okK, respK, errK := generic.FuzzyMatchForTest(ctx, logger, [][]byte{knownReq}, knownDB)
-					if errK == nil && okK {
-						t.Fatalf("cvword (%s): value known from another recording MUST stay refused, got resp=%q",
-							mode, string(decodePayloadBytes(t, respK)))
+					for _, kp := range []string{
+						fmt.Sprintf(`{"worker":"%s","customer":"known-other-tenant"}`, workers[9]),
+						`{"worker":"known-other-tenant","note":"ok"}`,
+					} {
+						knownDecl := fmt.Sprintf("@p1 nvarchar(%d)", len(kp))
+						knownReq := buildTDSPauseRPC(stmt, knownDecl, []string{"@p1"}, []string{kp})
+						okK, respK, errK := generic.FuzzyMatchForTest(ctx, logger, [][]byte{knownReq}, knownDB)
+						if errK == nil && okK {
+							t.Fatalf("cvword (%s) payload %s: foreign known identity MUST stay refused, got resp=%q",
+								mode, kp, string(decodePayloadBytes(t, respK)))
+						}
 					}
 				}
 			})
@@ -588,4 +593,240 @@ func TestSQLServer_Chgval_CV20OK_ReceiptOnly_10Pauses_GapAndOpenTest(t *testing.
 			}
 		})
 	}
+}
+
+// TestGeneric_DefaultMode_EqualWriteRepeatOutsideTest_StagedAndSlow proves
+// Blocker 1 closed: in default mode (KEPLOY_PROVEN unset), an equal write
+// recorded once (e.g. a lease renewal heartbeat) and sent three times at app
+// start or between tests (window closed) is answered all three times on both
+// the staged snapshot path and the slow path, while an extra equal write
+// inside an open test stays refused (ruling 15).
+func TestGeneric_DefaultMode_EqualWriteRepeatOutsideTest_StagedAndSlow(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	base := time.Now().UTC().Truncate(time.Second)
+	t1Start := base.Add(-20 * time.Second)
+	t1End := base.Add(-15 * time.Second)
+	t2Start := base.Add(-5 * time.Second)
+	t2End := base.Add(5 * time.Second)
+	windows := []models.TestWindow{
+		{TestCase: "test-1", Start: t1Start, End: t1End},
+		{TestCase: "test-2", Start: t2Start, End: t2End},
+	}
+
+	const leaseSQL = "UPDATE leases SET last_seen = SYSUTCDATETIME() WHERE id = 1"
+	liveLease := buildTDSBatchBytes(leaseSQL)
+	receiptResp := buildChgvalTDSReceiptResp(91, 1)
+
+	for _, phase := range []string{"app_start", "between_tests_closed_window"} {
+		t.Run(phase, func(t *testing.T) {
+			recTS := t1Start.Add(-5 * time.Second)
+			if phase == "between_tests_closed_window" {
+				recTS = t1End.Add(2 * time.Second)
+			}
+			buildStore := func() (*proxy.MockManager, *models.Mock) {
+				m := mkFinalReviewBinMock("lease-once", liveLease, receiptResp, recTS, models.LifetimeSession)
+				m.Spec.Metadata["type"] = "config"
+				mm := proxy.NewMockManager(nil, nil, logger)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return base, true })
+				mm.SeedRecordedWindows(windows)
+				mm.SetMocksWithWindow(nil, []*models.Mock{m}, models.BaseTime, models.BaseTime)
+				if phase == "between_tests_closed_window" {
+					mm.SetMocksWithWindow(nil, []*models.Mock{m}, t1Start, t1End)
+					mm.CloseActiveTestWindow()
+				}
+				return mm, m
+			}
+
+			mmStaged, mStaged := buildStore()
+			t.Cleanup(mmStaged.Close)
+			mmSlow, mSlow := buildStore()
+			t.Cleanup(mmSlow.Close)
+			slowDB := &slowPathMockManager{MockManager: mmSlow}
+
+			var stagedHits int64
+			for call := 1; call <= 3; call++ {
+				generic.ResetStagedSnapCountersForTest()
+				okS, respS, errS := generic.FuzzyMatchForTest(ctx, logger, [][]byte{liveLease}, mmStaged)
+				stagedHits += generic.StagedSnapHitsForTest()
+
+				generic.ResetStagedSnapCountersForTest()
+				okL, respL, errL := generic.FuzzyMatchForTest(ctx, logger, [][]byte{liveLease}, slowDB)
+				if slowHits := generic.StagedSnapHitsForTest(); slowHits != 0 {
+					t.Fatalf("%s call %d: slow path must have 0 staged hits, got %d", phase, call, slowHits)
+				}
+				if errS != nil || errL != nil || !okS || !okL {
+					t.Fatalf("%s call %d: want both answered, got staged=(ok=%v err=%v) slow=(ok=%v err=%v)",
+						phase, call, okS, errS, okL, errL)
+				}
+				bS, bL := decodePayloadBytes(t, respS), decodePayloadBytes(t, respL)
+				if !bytes.Equal(bS, receiptResp) || !bytes.Equal(bS, bL) {
+					t.Fatalf("%s call %d: resp mismatch staged=%x slow=%x", phase, call, bS, bL)
+				}
+				if integrations.IsRecordingUsed(mmStaged, mStaged) != integrations.IsRecordingUsed(mmSlow, mSlow) {
+					t.Fatalf("%s call %d: used mismatch", phase, call)
+				}
+			}
+			if stagedHits < 3 {
+				t.Fatalf("%s: expected >=3 staged snapshot hits, got %d", phase, stagedHits)
+			}
+		})
+	}
+
+	t.Run("inside_open_test_extra_equal_write_still_refused", func(t *testing.T) {
+		inTestTS := t1Start.Add(time.Second)
+		// Default mode inside an open test window: staged path answers Call 1
+		// and MUST refuse Call 2 (ruling 15), proving Blocker 1's repeat only
+		// fires when no test window is active.
+		mDef := mkFinalReviewBinMock("in-test-lease-def", liveLease, receiptResp, inTestTS, models.LifetimePerTest)
+		mmDef := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mmDef.Close)
+		mmDef.SetExactMatching(true)
+		mmDef.SetAppClock(func(time.Time) (time.Time, bool) { return base, true })
+		mmDef.SeedRecordedWindows(windows)
+		mmDef.SetMocksWithWindow(nil, []*models.Mock{mDef}, models.BaseTime, models.BaseTime)
+		mmDef.SetMocksWithWindow(nil, []*models.Mock{mDef}, t1Start, t1End)
+
+		generic.ResetStagedSnapCountersForTest()
+		okD1, _, errD1 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{liveLease}, mmDef)
+		if errD1 != nil || !okD1 {
+			t.Fatalf("default-mode open test call 1 must answer: ok=%v err=%v", okD1, errD1)
+		}
+		okD2, _, errD2 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{liveLease}, mmDef)
+		if errD2 == nil && okD2 {
+			t.Fatalf("default-mode open test call 2 MUST stay refused (ruling 15)")
+		}
+		if hits := generic.StagedSnapHitsForTest(); hits < 2 {
+			t.Fatalf("default-mode open test expected >=2 staged hits, got %d", hits)
+		}
+
+		// Exact mode inside an open test: both staged and slow paths answer
+		// Call 1 and refuse Call 2.
+		buildExact := func() *proxy.MockManager {
+			m := mkFinalReviewBinMock("in-test-lease-ex", liveLease, receiptResp, inTestTS, models.LifetimePerTest)
+			mm := proxy.NewMockManager(nil, nil, logger)
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return base, true })
+			mm.SeedRecordedWindows(windows)
+			mm.SetMocksWithWindow(nil, []*models.Mock{m}, models.BaseTime, models.BaseTime)
+			mm.ServeExactTest("test-1", []*models.Mock{m})
+			return mm
+		}
+		mmStaged := buildExact()
+		t.Cleanup(mmStaged.Close)
+		mmSlow := buildExact()
+		t.Cleanup(mmSlow.Close)
+		slowDB := &slowPathMockManager{MockManager: mmSlow}
+
+		okS1, _, errS1 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{liveLease}, mmStaged)
+		okL1, _, errL1 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{liveLease}, slowDB)
+		if errS1 != nil || !okS1 || errL1 != nil || !okL1 {
+			t.Fatalf("exact open test call 1 must answer: staged=(%v,%v) slow=(%v,%v)", okS1, errS1, okL1, errL1)
+		}
+		okS2, _, errS2 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{liveLease}, mmStaged)
+		okL2, _, errL2 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{liveLease}, slowDB)
+		if (errS2 == nil && okS2) || (errL2 == nil && okL2) {
+			t.Fatalf("exact open test call 2 MUST stay refused: staged=(%v,%v) slow=(%v,%v)", okS2, errS2, okL2, errL2)
+		}
+	})
+}
+
+// TestSQLServer_GapWrite_WorkerAndStateSwap_50RunsAlwaysR1 proves Blocker 2
+// closed: non-fit owner isolation and the non-fit known-recorded-value guard
+// apply only to WHO and worker-like identity fields (never non-identity text
+// fields like state) and evaluate deterministically without Go map-order
+// randomness.
+func TestSQLServer_GapWrite_WorkerAndStateSwap_50RunsAlwaysR1(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	base := time.Now().UTC().Truncate(time.Second)
+	t1Start := base.Add(-20 * time.Second)
+	t1End := base.Add(-15 * time.Second)
+	t2Start := base.Add(-5 * time.Second)
+	t2End := base.Add(5 * time.Second)
+	windows := []models.TestWindow{
+		{TestCase: "test-1", Start: t1Start, End: t1End},
+		{TestCase: "test-2", Start: t2Start, End: t2End},
+	}
+
+	const stmt = "INSERT INTO worker_status(payload) OUTPUT INSERTED.id VALUES (@p1)"
+	mkStatusMock := func(name, payload string, rowID int, ts time.Time) *models.Mock {
+		decl := fmt.Sprintf("@p1 nvarchar(%d)", len(payload))
+		req := buildTDSPauseRPC(stmt, decl, []string{"@p1"}, []string{payload})
+		m := mkFinalReviewBinMock(name, req, buildChgvalTDSResp(rowID), ts, models.LifetimePerTest)
+		m.Spec.Metadata["type"] = "config"
+		m.TestModeInfo.IsFiltered = true
+		return m
+	}
+
+	livePayload := `{"worker":"worker-A","state":"idle"}`
+	liveReq := buildTDSPauseRPC(stmt, fmt.Sprintf("@p1 nvarchar(%d)", len(livePayload)), []string{"@p1"}, []string{livePayload})
+	wantR1 := buildChgvalTDSResp(101)
+
+	for _, withKnown := range []bool{true, false} {
+		name := "known_values_unfilled_50_runs"
+		if withKnown {
+			name = "known_values_filled_50_runs"
+		}
+		t.Run(name, func(t *testing.T) {
+			for run := 0; run < 50; run++ {
+				r1 := mkStatusMock("ws-r1", `{"worker":"worker-A","state":"busy"}`, 101, t1End.Add(1*time.Second))
+				r2 := mkStatusMock("ws-r2", `{"worker":"worker-B","state":"idle"}`, 202, t1End.Add(2*time.Second))
+				all := []*models.Mock{r1, r2}
+
+				mm := proxy.NewMockManager(nil, nil, logger)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return base, true })
+				mm.SeedRecordedWindows(windows)
+				mm.SetMocksWithWindow(nil, all, models.BaseTime, models.BaseTime)
+				mm.SetMocksWithWindow(nil, all, t1Start, t1End)
+				mm.CloseActiveTestWindow()
+
+				var db integrations.MockMemDb = mm
+				if withKnown {
+					db = &knownValMockManager{
+						MockManager: mm,
+						known: map[string]bool{
+							"worker-A": true,
+							"worker-B": true,
+							"busy":     true,
+							"idle":     true,
+						},
+					}
+				}
+				ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{liveReq}, db)
+				mm.Close()
+				if err != nil || !ok || !bytes.Equal(decodePayloadBytes(t, resp), wantR1) {
+					t.Fatalf("%s run %d/50: want R1 (101), got ok=%v err=%v resp=%q",
+						name, run+1, ok, err, string(decodePayloadBytes(t, resp)))
+				}
+			}
+		})
+	}
+
+	t.Run("contradicting_identity_fields_abstain_deterministically_30_runs", func(t *testing.T) {
+		contraPayload := `{"worker":"worker-A","tenant":"tenant-2"}`
+		contraReq := buildTDSPauseRPC(stmt, fmt.Sprintf("@p1 nvarchar(%d)", len(contraPayload)), []string{"@p1"}, []string{contraPayload})
+		for run := 0; run < 30; run++ {
+			r1 := mkStatusMock("ct-r1", `{"worker":"worker-A","tenant":"tenant-1"}`, 101, t1End.Add(1*time.Second))
+			r2 := mkStatusMock("ct-r2", `{"worker":"worker-B","tenant":"tenant-2"}`, 202, t1End.Add(2*time.Second))
+			all := []*models.Mock{r1, r2}
+
+			mm := proxy.NewMockManager(nil, nil, logger)
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return base, true })
+			mm.SeedRecordedWindows(windows)
+			mm.SetMocksWithWindow(nil, all, models.BaseTime, models.BaseTime)
+			mm.SetMocksWithWindow(nil, all, t1Start, t1End)
+			mm.CloseActiveTestWindow()
+
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{contraReq}, mm)
+			mm.Close()
+			if err != nil || !ok || !bytes.Equal(decodePayloadBytes(t, resp), wantR1) {
+				t.Fatalf("contradiction run %d/30: want deterministic oldest R1 (101), got ok=%v err=%v resp=%q",
+					run+1, ok, err, string(decodePayloadBytes(t, resp)))
+			}
+		}
+	})
 }

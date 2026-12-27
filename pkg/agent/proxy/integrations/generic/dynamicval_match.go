@@ -2190,6 +2190,8 @@ func getGenericDynamicEcho(db integrations.MockMemDb) (*genericDynamicEchoState,
 		st.amqpUnitUsed = nil
 		st.stagedSnaps = nil
 		st.stagedSnapOrder = nil
+		st.nonExactSnaps = nil
+		st.nonExactSnapOrder = nil
 		curGen, hasGen := integrations.RecordedSetGenOf(db)
 		if !hasGen || !st.preparedSelectHasGen || curGen != st.preparedSelectGen {
 			st.preparedSelectIDs = nil
@@ -2949,7 +2951,7 @@ func genericStoreViewKept(db integrations.MockMemDb) bool {
 // generic snapshot (partitioned into filtered / ownUnf / ownAll / bgUnf + O(1)
 // literal and masked indexes) for db, building it ONCE per (scopeKey,
 // StagingGeneration) outside locks.
-func (s *genericDynamicEchoState) getOrBuildStagedSnapshot(db integrations.MockMemDb, scopeKey genericDynamicScopeKey, gen uint64) (*genericStagedSnapshot, error) {
+func (s *genericDynamicEchoState) getOrBuildStagedSnapshot(ctx context.Context, db integrations.MockMemDb, scopeKey genericDynamicScopeKey, gen uint64) (*genericStagedSnapshot, error) {
 	if s == nil || gen == 0 || !integrations.KeptGeneration(gen) || !genericStoreViewKept(db) {
 		return nil, nil
 	}
@@ -2969,23 +2971,48 @@ func (s *genericDynamicEchoState) getOrBuildStagedSnapshot(db integrations.MockM
 	sKey := genericStagedSnapKey{scope: scopeKey, gen: gen}
 	var neCall *genericStagedBuildCall
 	var exCall *genericStagedBuildCall
-	s.mu.Lock()
-	if useNonExactKey {
-		if snap, ok := s.nonExactSnaps[neKey]; ok && snap.nonExactGenAllowed(gen, s) {
+	for {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		s.mu.Lock()
+		if useNonExactKey {
+			if snap, ok := s.nonExactSnaps[neKey]; ok && snap.nonExactGenAllowed(gen, s) {
+				s.mu.Unlock()
+				return snap, nil
+			}
+			if inflight := s.nonExactInFlight[neKey]; inflight != nil {
+				s.mu.Unlock()
+				if ctx != nil {
+					select {
+					case <-inflight.done:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				} else {
+					<-inflight.done
+				}
+				if inflight.err != nil {
+					return nil, inflight.err
+				}
+				if inflight.snap == nil {
+					return nil, nil
+				}
+				if inflight.snap.nonExactGenAllowed(gen, s) {
+					return inflight.snap, nil
+				}
+				continue
+			}
+			neCall = &genericStagedBuildCall{done: make(chan struct{})}
+			if s.nonExactInFlight == nil {
+				s.nonExactInFlight = make(map[genericNonExactSnapKey]*genericStagedBuildCall, 4)
+			}
+			s.nonExactInFlight[neKey] = neCall
 			s.mu.Unlock()
-			return snap, nil
+			break
 		}
-		if inflight := s.nonExactInFlight[neKey]; inflight != nil {
-			s.mu.Unlock()
-			<-inflight.done
-			return inflight.snap, inflight.err
-		}
-		neCall = &genericStagedBuildCall{done: make(chan struct{})}
-		if s.nonExactInFlight == nil {
-			s.nonExactInFlight = make(map[genericNonExactSnapKey]*genericStagedBuildCall, 4)
-		}
-		s.nonExactInFlight[neKey] = neCall
-	} else {
 		if s.stagedSnaps != nil {
 			if snap, ok := s.stagedSnaps[sKey]; ok {
 				s.mu.Unlock()
@@ -2994,16 +3021,34 @@ func (s *genericDynamicEchoState) getOrBuildStagedSnapshot(db integrations.MockM
 		}
 		if inflight := s.stagedSnapInFlight[sKey]; inflight != nil {
 			s.mu.Unlock()
-			<-inflight.done
-			return inflight.snap, inflight.err
+			if ctx != nil {
+				select {
+				case <-inflight.done:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			} else {
+				<-inflight.done
+			}
+			if inflight.err != nil {
+				return nil, inflight.err
+			}
+			if inflight.snap == nil {
+				return nil, nil
+			}
+			if inflight.snap.gen == gen {
+				return inflight.snap, nil
+			}
+			continue
 		}
 		exCall = &genericStagedBuildCall{done: make(chan struct{})}
 		if s.stagedSnapInFlight == nil {
 			s.stagedSnapInFlight = make(map[genericStagedSnapKey]*genericStagedBuildCall, 4)
 		}
 		s.stagedSnapInFlight[sKey] = exCall
+		s.mu.Unlock()
+		break
 	}
-	s.mu.Unlock()
 
 	var builtSnap *genericStagedSnapshot
 	var builtErr error

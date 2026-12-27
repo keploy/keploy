@@ -1331,28 +1331,29 @@ func matchOutsideChangedWrite(
 							}
 						}
 					}
-					// Isolate recordings matching the caller's exact non-numeric
-					// identifier across ALL eligible candidates (used and unused,
-					// every pause) so weak-field abstention or servable-only Phase 2
-					// narrowing never leaves an earlier pause's or another worker's
-					// recording unblocked (e.g. SQL Server chgval across pauses or A,A,B).
-					exclude := make([]bool, len(nonFitEligible))
-					for i, m := range nonFitEligible {
-						if nonFitBlocked[m] {
-							exclude[i] = true
-						}
-					}
-					narrowed := false
+					// Isolate recordings matching the caller's exact identity
+					// fields (WHO and worker-like keys only) across ALL eligible
+					// candidates (used and unused, every pause). Paths are sorted
+					// for determinism and isolation applies only when the
+					// conjunction across all narrowing identity fields leaves at
+					// least one candidate; on contradiction, abstain cleanly.
+					idPaths := make([]string, 0, len(liveOwnerFields))
 					for path, lv := range liveOwnerFields {
 						lv = strings.TrimSpace(lv)
 						if lv == "" || (lv[0] == '{' && lv[len(lv)-1] == '}') || exempt(path) ||
+							!isOutsideNonFitIdentityField(path, fieldNames[path]) ||
 							isNumericLikeGuardVal(lv) || isOutsideGuardIgnorableToken(lv) {
 							continue
 						}
-						hasMatch := false
-						hasDiff := false
-						for i, m := range nonFitEligible {
-							if exclude[i] {
+						idPaths = append(idPaths, path)
+					}
+					sort.Strings(idPaths)
+					var narrowing []string
+					for _, path := range idPaths {
+						lv := strings.TrimSpace(liveOwnerFields[path])
+						hasMatch, hasDiff := false, false
+						for _, m := range nonFitEligible {
+							if nonFitBlocked[m] {
 								continue
 							}
 							rv, okV := valueAt(m, path)
@@ -1365,38 +1366,38 @@ func matchOutsideChangedWrite(
 								hasDiff = true
 							}
 						}
-						if !hasMatch || !hasDiff {
-							continue
+						if hasMatch && hasDiff {
+							narrowing = append(narrowing, path)
 						}
+					}
+					if len(narrowing) > 0 {
+						matchAll := make([]bool, len(nonFitEligible))
 						kept := 0
 						for i, m := range nonFitEligible {
-							if exclude[i] {
+							if nonFitBlocked[m] {
 								continue
 							}
-							if rv, okV := valueAt(m, path); okV && strings.TrimSpace(rv) == lv {
+							okAll := true
+							for _, path := range narrowing {
+								lv := strings.TrimSpace(liveOwnerFields[path])
+								if rv, okV := valueAt(m, path); !okV || strings.TrimSpace(rv) != lv {
+									okAll = false
+									break
+								}
+							}
+							if okAll {
+								matchAll[i] = true
 								kept++
 							}
 						}
-						if kept == 0 {
-							continue
-						}
-						for i, m := range nonFitEligible {
-							if exclude[i] {
-								continue
-							}
-							if rv, okV := valueAt(m, path); !okV || strings.TrimSpace(rv) != lv {
-								exclude[i] = true
-							}
-						}
-						narrowed = true
-					}
-					if narrowed {
-						for i, m := range nonFitEligible {
-							if exclude[i] && !nonFitBlocked[m] {
-								if nonFitBlocked == nil {
-									nonFitBlocked = make(map[*models.Mock]bool, len(nonFitEligible))
+						if kept > 0 {
+							for i, m := range nonFitEligible {
+								if !nonFitBlocked[m] && !matchAll[i] {
+									if nonFitBlocked == nil {
+										nonFitBlocked = make(map[*models.Mock]bool, len(nonFitEligible))
+									}
+									nonFitBlocked[m] = true
 								}
-								nonFitBlocked[m] = true
 							}
 						}
 					}
@@ -2010,11 +2011,45 @@ func isNumericLikeGuardVal(s string) bool {
 	return digits > 0
 }
 
+// isOutsideNonFitIdentityField reports whether a field extracted from an
+// outside write is a WHO or worker/caller identity key (never a free-form
+// status/state/note field). Used to scope both non-fit owner isolation and
+// the non-fit known-recorded-value guard so non-identity text changes never
+// refuse or cross-route a worker's write.
+func isOutsideNonFitIdentityField(path, fieldName string) bool {
+	name := strings.TrimSpace(fieldName)
+	if name == "" {
+		if idx := strings.LastIndexByte(path, ':'); idx >= 0 && idx+1 < len(path) {
+			name = strings.TrimSpace(path[idx+1:])
+		}
+	}
+	if name == "" {
+		return false
+	}
+	if isOutsideWHOKey(name) {
+		return true
+	}
+	switch normalizeOutsideWHOKey(name) {
+	case "worker", "workerid", "workername",
+		"service", "servicename",
+		"job", "jobname",
+		"client", "clientid", "clientname",
+		"consumer", "consumerid",
+		"producer", "producerid",
+		"agent", "agentid",
+		"sender", "senderid",
+		"source", "partition", "shard",
+		"node", "pod", "instance", "host", "hostname":
+		return true
+	}
+	return false
+}
+
 // outsideNonFitViolatesKnownRecordedValue blocks a non-fitting outside write
-// candidate when a differing non-numeric, non-date scalar value in the live
+// candidate when a differing WHO or worker-like identity value in the live
 // request is known from another recording (IsKnownRecordedValue), enforcing
-// the rule that a value known from another recording stays refused even when
-// no recording of the shape dynamically fits.
+// that a foreign identity stays refused without refusing non-identity text
+// changes (e.g. state or note).
 func outsideNonFitViolatesKnownRecordedValue(recRaw, liveRaw []byte, baseOpts dynamicval.Options) bool {
 	if baseOpts.IsKnownRecordedValue == nil || isGenericOutsideHandshakeOrLogin(liveRaw) {
 		return false
@@ -2033,7 +2068,8 @@ func outsideNonFitViolatesKnownRecordedValue(recRaw, liveRaw []byte, baseOpts dy
 		if rv, ok := recFields[path]; ok && strings.TrimSpace(rv) == lv {
 			continue
 		}
-		if isNumericLikeGuardVal(lv) || isOutsideGuardIgnorableToken(lv) ||
+		if !isOutsideNonFitIdentityField(path, liveNames[path]) ||
+			isNumericLikeGuardVal(lv) || isOutsideGuardIgnorableToken(lv) ||
 			isGenericOutsideOwnerFieldExempt(path, liveNames[path], lv, refTime) {
 			continue
 		}
