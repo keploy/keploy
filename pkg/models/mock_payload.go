@@ -206,6 +206,14 @@ type payloadOnDisk struct {
 	// CLI-side window derivation and background write accounting see the
 	// registered write kind on slim mocks loaded from mocks.yaml.
 	writeKind string
+	// recordedCall caches RecordedCallOf's short shape string for HTTP and
+	// MongoDB mocks before LeavePayloadOnDisk clears Spec, avoiding 30,000+
+	// LoadPayload YAML re-decodes in the test process. recordedCallSealed is
+	// true only when an ENC: seal prevented reading the shape at read time so
+	// a later-registered Enterprise PayloadMutator still decrypts via LoadPayload.
+	recordedCall       RecordedCall
+	recordedCallSealed bool
+	hasRecordedCall    bool
 	// asRead is stateDigest of the mock when its payload was left on disk:
 	// RecordedDocument tells by it whether the mock is still as recorded.
 	asRead uint64
@@ -269,6 +277,10 @@ func (m *Mock) LeavePayloadOnDiskForOverlap(src PayloadSource, at PayloadAt, com
 	d.consumerLoop = consumerLoopHooks.lookup(m)
 	if wk, ok := WriteKindOf(m); ok {
 		d.writeKind = strings.Clone(wk)
+	}
+	if m.Kind == HTTP || m.Kind == Mongo {
+		d.recordedCall, d.recordedCallSealed = recordedCallFromSpec(m)
+		d.hasRecordedCall = true
 	}
 	if m.Kind == HTTP && m.Spec.HTTPReq != nil {
 		// Kept for every HTTP mock, not only a cursor recording: a replay can
