@@ -1246,6 +1246,10 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	if coarseKey == "" {
 		return resp, ok, miss, err
 	}
+	// Hold the open-call window guard across the coarse fallback cohort load
+	// and retry so exact-view boundary eviction cannot race with the load or
+	// evict the cohort before matchCommandWithCore reads it.
+	defer integrations.BeginWindowCall(mockDb)()
 	revBefore := mysqlWindowRevision(mockDb)
 	if ensureErr := integrations.EnsureWindowCohort(mockDb, models.MySQL, coarseKey); ensureErr != nil {
 		return nil, false, nil, ensureErr

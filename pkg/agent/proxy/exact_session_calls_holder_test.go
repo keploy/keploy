@@ -339,7 +339,7 @@ func TestBetweenTestsADeclaredCallIsServedWhileAnotherTestHoldsIt(t *testing.T) 
 			}
 			ratesAnswered(t, mm, "R0", "the first call to the undeclared call between tests")
 			if mode == "" {
-				ratesAnswered(t, mm, "R1", "the second call at start-up from the outside-test startup pool")
+				ratesAnswered(t, mm, "R0", "the second call at start-up repeats Pause 0's own read instead of leaking T0's R1")
 			} else {
 				ratesMissed(t, mm, "the second call, its walk ending on the other test's recording")
 			}

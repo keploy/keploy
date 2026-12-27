@@ -583,72 +583,276 @@ func TestHTTPGiantRoute_OwnDynamicBodyBeatsSameBodyPoolMock(t *testing.T) {
 }
 
 func TestHTTPGiantOutsidePool_MaskedBodyCursorAdvancesPendingToReady(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	httpparser.SetURLRedaction(func(_ httpparser.URLRedactionSite, _ string) (string, bool) {
 		return "", false
 	})
 	t.Cleanup(func() { httpparser.SetURLRedaction(nil) })
 
-	base := time.Date(2026, 12, 27, 5, 0, 0, 0, time.UTC)
-	disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = disk.Close() })
-	disk.SetIndexBudget(8 << 20)
-	disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+	for _, proven := range []string{"", "1"} {
+		t.Run("proven="+proven, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, proven)
+			base := time.Date(2026, 12, 27, 5, 0, 0, 0, time.UTC)
+			disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = disk.Close() })
+			disk.SetIndexBudget(8 << 20)
+			disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
 
-	const totalN = 4500
-	poolNames := make([]string, 0, totalN+2)
-	for i := 0; i < totalN; i++ {
-		nm := fmt.Sprintf("giant-api-%05d", i)
-		mk := makeHTTPWindowMock(nm, "POST", "http://api.internal/api", fmt.Sprintf("other-%d", i), base.Add(time.Duration(i+1)*time.Millisecond))
-		mk.Spec.HTTPReq.Header = map[string]string{"Host": "api.internal", "Content-Type": "application/json"}
-		mk.Spec.HTTPReq.Body = fmt.Sprintf(`{"api_key":"MASKED_OTHER_%d","op":"item-%d"}`, i, i)
-		mk.TestModeInfo.Lifetime = models.LifetimeSession
-		mk.TestModeInfo.LifetimeDerived = true
-		mk.TestModeInfo.Consume = models.ConsumeCursorSaturate
-		if err := disk.Add(mk); err != nil {
-			t.Fatal(err)
-		}
-		poolNames = append(poolNames, nm)
-	}
-	for j, resp := range []string{"pending", "ready"} {
-		nm := fmt.Sprintf("masked-status-%d", j+1)
-		mk := makeHTTPWindowMock(nm, "POST", "http://api.internal/api", resp, base.Add(time.Duration(totalN+10+j)*time.Millisecond))
-		mk.Spec.HTTPReq.Header = map[string]string{"Host": "api.internal", "Content-Type": "application/json"}
-		mk.Spec.HTTPReq.Body = `{"api_key":"MASKED_SECRET_KEY","op":"status"}`
-		mk.Noise = []string{"^MASKED_SECRET_KEY$"}
-		mk.TestModeInfo.Lifetime = models.LifetimeSession
-		mk.TestModeInfo.LifetimeDerived = true
-		mk.TestModeInfo.Consume = models.ConsumeCursorSaturate
-		if err := disk.Add(mk); err != nil {
-			t.Fatal(err)
-		}
-		poolNames = append(poolNames, nm)
-	}
-	if err := disk.Flush(); err != nil {
-		t.Fatal(err)
-	}
-	disk.Finalize()
+			const totalN = 4500
+			poolNames := make([]string, 0, totalN+2)
+			for i := 0; i < totalN; i++ {
+				nm := fmt.Sprintf("giant-api-%05d", i)
+				mk := makeHTTPWindowMock(nm, "POST", "http://api.internal/api", fmt.Sprintf("other-%d", i), base.Add(time.Duration(i+1)*time.Millisecond))
+				mk.Spec.HTTPReq.Header = map[string]string{"Host": "api.internal", "Content-Type": "application/json"}
+				mk.Spec.HTTPReq.Body = fmt.Sprintf(`{"api_key":"MASKED_OTHER_%d","op":"item-%d"}`, i, i)
+				mk.TestModeInfo.Lifetime = models.LifetimeSession
+				mk.TestModeInfo.LifetimeDerived = true
+				mk.TestModeInfo.Consume = models.ConsumeCursorSaturate
+				if err := disk.Add(mk); err != nil {
+					t.Fatal(err)
+				}
+				poolNames = append(poolNames, nm)
+			}
+			for j, resp := range []string{"pending", "ready"} {
+				nm := fmt.Sprintf("masked-status-%d", j+1)
+				mk := makeHTTPWindowMock(nm, "POST", "http://api.internal/api", resp, base.Add(time.Duration(totalN+10+j)*time.Millisecond))
+				mk.Spec.HTTPReq.Header = map[string]string{"Host": "api.internal", "Content-Type": "application/json"}
+				mk.Spec.HTTPReq.Body = `{"api_key":"MASKED_SECRET_KEY","op":"status"}`
+				mk.Noise = []string{"^MASKED_SECRET_KEY$"}
+				mk.TestModeInfo.Lifetime = models.LifetimeSession
+				mk.TestModeInfo.LifetimeDerived = true
+				mk.TestModeInfo.Consume = models.ConsumeCursorSaturate
+				if err := disk.Add(mk); err != nil {
+					t.Fatal(err)
+				}
+				poolNames = append(poolNames, nm)
+			}
+			if err := disk.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			disk.Finalize()
 
-	pw, err := proxy.NewExactPoolWindow(disk, 16<<20, poolNames, false, time.Time{}, zap.NewNop())
-	if err != nil {
-		t.Fatal(err)
-	}
-	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
-	t.Cleanup(mm.Close)
-	mm.SetExactPoolWindow(pw)
-	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
-	mm.ServeExactPool(models.PoolKeyNone, poolNames)
+			pw, err := proxy.NewExactPoolWindow(disk, 16<<20, poolNames, false, time.Time{}, zap.NewNop())
+			if err != nil {
+				t.Fatal(err)
+			}
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.SetExactPoolWindow(pw)
+			mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
+			mm.ServeExactPool(models.PoolKeyNone, poolNames)
 
-	hdrs := http.Header{"Host": {"api.internal"}, "Content-Type": {"application/json"}}
-	liveBody := []byte(`{"api_key":"real-secret-value","op":"status"}`)
-	want := []string{"pending", "ready", "ready"}
-	for idx, wantResp := range want {
-		ok, got, _, _, mErr := httpparser.MatchForWindowTest(context.Background(), "POST", "http://api.internal/api", hdrs, liveBody, mm, mm, nil, true, true)
-		if mErr != nil || !ok || got == nil || bodyOf(got) != wantResp {
-			t.Fatalf("call %d: ok=%v got=%v body=%q err=%v, want %q", idx+1, ok, got, bodyOf(got), mErr, wantResp)
-		}
+			hdrs := http.Header{"Host": {"api.internal"}, "Content-Type": {"application/json"}}
+			liveBody := []byte(`{"api_key":"real-secret-value","op":"status"}`)
+			want := []string{"pending", "ready", "ready"}
+			for idx, wantResp := range want {
+				ok, got, _, _, mErr := httpparser.MatchForWindowTest(context.Background(), "POST", "http://api.internal/api", hdrs, liveBody, mm, mm, nil, true, true)
+				if mErr != nil || !ok || got == nil || bodyOf(got) != wantResp {
+					t.Fatalf("call %d: ok=%v got=%v body=%q err=%v, want %q", idx+1, ok, got, bodyOf(got), mErr, wantResp)
+				}
+			}
+		})
+	}
+}
+
+// TestHTTP_DiskStoreChangingPathName_EmbeddedUUIDAndDate verifies that when
+// the path segment name itself carries an embedded UUID (/idx_<uuid>/_doc) or
+// embedded calendar date (/audit_<YYYY-MM-DD>/_doc) in an off-heap disk-backed
+// ExactPoolWindow, exact-key lookup falls back cleanly to the coarse window
+// key without refusing in either default or explicit proven modes, while a
+// mismatched prefix (/other_<uuid>/_doc) still refuses.
+func TestHTTP_DiskStoreChangingPathName_EmbeddedUUIDAndDate(t *testing.T) {
+	base := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	getHdrs := http.Header{"Host": {"api.internal"}, "Accept": {"application/json"}}
+	putHdrs := http.Header{"Host": {"api.internal"}, "Accept": {"application/json"}, "Content-Type": {"application/json"}}
+
+	const (
+		uRec1   = "3f7c8a14-9b2e-4d51-a803-6c4e19b72f01"
+		uRec2   = "8e4a2c91-5d3f-4b78-9e12-1a6c84f30d02"
+		uPutRec = "c291f4e8-7a6b-4e13-8c54-9d2e7b310a03"
+		uLive1  = "6b1e9d42-3c8a-4f67-b295-4e8a1c7d3b01"
+		uLive2  = "a4d7c218-6f9e-4a35-8b71-2c5f9e4a1802"
+		uPutLiv = "f72b5e94-1d4c-4c89-a638-7b1e3d9a5c03"
+		uBadPre = "5c8e1a37-4b6d-4e92-9f14-8a2c6b4e7d99"
+		uQRec   = "4a91d3c7-2b5e-4f82-9a14-7c3e6b8d2f11"
+		uQLiv   = "9d2c5e81-6a4b-4c73-8f29-1e4a7b3d6c22"
+		uMsRec  = "7b3e9a14-5c2d-4e68-a193-4d7f2c8b5e33"
+		uMsLiv  = "2e6c8b49-1a7f-4d35-9c82-5b1e4a9d3f44"
+		uUmRec  = "5d8a1f36-9e4c-4b27-8d61-3a9c5e2b7d55"
+		uUmLiv  = "8c1f4e72-3b6a-4f95-b428-6d3e9a1c4b66"
+		uUdRec  = "1f4b7d93-8c2e-4a61-9e35-7b2d4c8a6e77"
+		uUdLiv  = "6a9d2c48-4f1b-4e83-a752-2c6b8d1e9f88"
+		uDuRec  = "3e7c9b15-2d8a-4f46-8b19-5a4e2c7d9f10"
+		uDuLiv  = "9b4e1a62-7c3d-4e85-a264-8f1c5b3e7d20"
+	)
+	recMs := fmt.Sprintf("%d", base.UnixMilli())
+	liveMs := fmt.Sprintf("%d", base.Add(24*time.Hour).UnixMilli())
+
+	for _, proven := range []string{"", "1"} {
+		t.Run("proven="+proven, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, proven)
+			disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = disk.Close() })
+			disk.SetIndexBudget(8 << 20)
+			disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+			mIdx1 := makeHTTPWindowMock("start-idx-1", "GET", "http://api.internal/idx_"+uRec1+"/_doc", `{"idx":"one"}`, base.Add(-5*time.Second))
+			mIdx2 := makeHTTPWindowMock("start-idx-2", "GET", "http://api.internal/idx_"+uRec2+"/_doc", `{"idx":"two"}`, base.Add(-4*time.Second))
+			mAudit := makeHTTPWindowMock("start-audit-1", "GET", "http://api.internal/audit_2026-12-26/_doc", `{"audit":"ok"}`, base.Add(-3*time.Second))
+			mPut := makeHTTPWindowMock("gap-idx-put", "PUT", "http://api.internal/idx_"+uPutRec+"/_doc", `{"saved":"idx"}`, base.Add(2*time.Second))
+			mPut.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+			mPut.Spec.HTTPReq.Body = `{"status":"ok"}`
+			mPut.TestModeInfo.Lifetime = models.LifetimePerTest
+			mPut.TestModeInfo.LifetimeDerived = true
+			mPut.TestModeInfo.Consume = models.ConsumeCursorSaturate
+
+			mQuota := makeHTTPWindowMock("start-quota-uuid-date", "POST", "http://api.internal/incr/quota:"+uQRec+":2026-12-26", `{"ok":true}`, base.Add(-2*time.Second))
+			mQuota.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+			mQuota.Spec.HTTPReq.Body = `{}`
+			mMsJpg := makeHTTPWindowMock("start-ms-uuid-jpg", "PUT", "http://api.internal/bucket/"+recMs+"-"+uMsRec+".jpg", `{"ok":true}`, base.Add(-1*time.Second))
+			mMsJpg.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+			mMsJpg.Spec.HTTPReq.Body = `{"upload":1}`
+			mUuidMs := makeHTTPWindowMock("gap-uuid-ms", "PUT", "http://api.internal/items/"+uUmRec+"-"+recMs, `{"ok":true}`, base.Add(3*time.Second))
+			mUuidMs.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+			mUuidMs.Spec.HTTPReq.Body = `{"upload":2}`
+			mUuidMs.TestModeInfo.Lifetime = models.LifetimePerTest
+			mUuidMs.TestModeInfo.LifetimeDerived = true
+			mUuidMs.TestModeInfo.Consume = models.ConsumeCursorSaturate
+			mUuidDate := makeHTTPWindowMock("gap-uuid-date", "PUT", "http://api.internal/logs/"+uUdRec+"_2026-12-26", `{"ok":true}`, base.Add(4*time.Second))
+			mUuidDate.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+			mUuidDate.Spec.HTTPReq.Body = `{"upload":3}`
+			mUuidDate.TestModeInfo.Lifetime = models.LifetimePerTest
+			mUuidDate.TestModeInfo.LifetimeDerived = true
+			mUuidDate.TestModeInfo.Consume = models.ConsumeCursorSaturate
+			mDateUuid := makeHTTPWindowMock("gap-date-uuid-json", "PUT", "http://api.internal/exports/2026-12-26-"+uDuRec+".json", `{"saved":"export"}`, base.Add(5*time.Second))
+			mDateUuid.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+			mDateUuid.Spec.HTTPReq.Body = `{"upload":4}`
+			mDateUuid.TestModeInfo.Lifetime = models.LifetimePerTest
+			mDateUuid.TestModeInfo.LifetimeDerived = true
+			mDateUuid.TestModeInfo.Consume = models.ConsumeCursorSaturate
+			mAvatarStart := makeHTTPWindowMock("start-avatar-ms-rand", "PUT", "http://api.internal/bucket/avatar-"+recMs+"-482910233.png", `{"ok":true}`, base.Add(-1500*time.Millisecond))
+			mAvatarStart.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+			mAvatarStart.Spec.HTTPReq.Body = `{"avatar":1}`
+			mBase36Start := makeHTTPWindowMock("start-ms-base36", "PUT", "http://api.internal/bucket/"+recMs+"-k9x2p4.jpg", `{"ok":true}`, base.Add(-1200*time.Millisecond))
+			mBase36Start.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+			mBase36Start.Spec.HTTPReq.Body = `{"b36":1}`
+			mAvatarGap := makeHTTPWindowMock("gap-avatar-ms-rand", "PUT", "http://api.internal/gap-bucket/avatar-"+recMs+"-482910233.png", `{"ok":true}`, base.Add(6*time.Second))
+			mAvatarGap.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+			mAvatarGap.Spec.HTTPReq.Body = `{"avatar":2}`
+			mAvatarGap.TestModeInfo.Lifetime = models.LifetimePerTest
+			mAvatarGap.TestModeInfo.LifetimeDerived = true
+			mAvatarGap.TestModeInfo.Consume = models.ConsumeCursorSaturate
+			mBase36Gap := makeHTTPWindowMock("gap-ms-base36", "PUT", "http://api.internal/gap-bucket/"+recMs+"-k9x2p4.jpg", `{"ok":true}`, base.Add(7*time.Second))
+			mBase36Gap.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+			mBase36Gap.Spec.HTTPReq.Body = `{"b36":2}`
+			mBase36Gap.TestModeInfo.Lifetime = models.LifetimePerTest
+			mBase36Gap.TestModeInfo.LifetimeDerived = true
+			mBase36Gap.TestModeInfo.Consume = models.ConsumeCursorSaturate
+			mReceiptStart := makeHTTPWindowMock("start-s3-receipt", "PUT", "http://api.internal/order-receipts/receipts/amit_"+recMs+"_47ona3/"+uMsRec+".txt", `{"ok":true}`, base.Add(-1100*time.Millisecond))
+			mReceiptStart.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+			mReceiptStart.Spec.HTTPReq.Body = `{"receipt":1}`
+
+			allMocks := []*models.Mock{mIdx1, mIdx2, mAudit, mPut, mQuota, mMsJpg, mUuidMs, mUuidDate, mDateUuid, mAvatarStart, mBase36Start, mAvatarGap, mBase36Gap, mReceiptStart}
+			poolNames := make([]string, 0, len(allMocks))
+			for _, mk := range allMocks {
+				poolNames = append(poolNames, mk.Name)
+				if err := disk.Add(mk); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := disk.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			disk.Finalize()
+
+			pw, err := proxy.NewExactPoolWindow(disk, 16<<20, poolNames, false, time.Time{}, zap.NewNop())
+			if err != nil {
+				t.Fatal(err)
+			}
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SeedStartupCutoff(base)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return base.Add(24 * time.Hour), true })
+			mm.SetExactPoolWindow(pw)
+			mm.SetRecordedAll(disk.RangeAll)
+			mm.SetRecordedAllRequestsOnly(disk.RangeAllRequestsOnly)
+			mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
+			mm.ServeExactPool(models.PoolKeyNone, poolNames)
+
+			ctx := context.Background()
+			// 1. Two startup reads with embedded UUIDs in the path segment name.
+			for i, liveU := range []string{uLive1, uLive2} {
+				ok, got, phase, _, mErr := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/idx_"+liveU+"/_doc", getHdrs, nil, mm, mm, nil, true, true)
+				if mErr != nil || !ok || got == nil {
+					t.Errorf("startup GET /idx_<uuid>/_doc call %d: want matched, got ok=%v got=%v phase=%q err=%v", i+1, ok, got, phase, mErr)
+				}
+			}
+			// 2. Startup read with embedded calendar date in the path segment name (replayed +1 day).
+			okA, gotA, phaseA, _, errA := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/audit_2026-12-27/_doc", getHdrs, nil, mm, mm, nil, true, true)
+			if errA != nil || !okA || gotA == nil || gotA.Name != "start-audit-1" {
+				t.Errorf("startup GET /audit_2026-12-27/_doc: want start-audit-1, got ok=%v got=%v phase=%q err=%v", okA, gotA, phaseA, errA)
+			}
+			// 3. Mismatched prefix (/other_<uuid>/_doc) must stay refused.
+			okBad, gotBad, _, _, errBad := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/other_"+uBadPre+"/_doc", getHdrs, nil, mm, mm, nil, true, true)
+			if errBad != nil || okBad || gotBad != nil {
+				t.Errorf("startup GET /other_<uuid>/_doc: want refuse, got ok=%v got=%v err=%v", okBad, gotBad, errBad)
+			}
+			// 4. Composite segments combining UUID + date or UUID + epoch ms on disk at startup.
+			okQ, gotQ, phaseQ, _, errQ := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/incr/quota:"+uQLiv+":2026-12-27", putHdrs, []byte(`{}`), mm, mm, nil, true, true)
+			if errQ != nil || !okQ || gotQ == nil || gotQ.Name != "start-quota-uuid-date" {
+				t.Errorf("startup POST /incr/quota:<uuid>:2026-12-27: want start-quota-uuid-date, got ok=%v got=%v phase=%q err=%v", okQ, gotQ, phaseQ, errQ)
+			}
+			okMs, gotMs, phaseMs, _, errMs := httpparser.MatchForWindowTest(ctx, "PUT", "http://api.internal/bucket/"+liveMs+"-"+uMsLiv+".jpg", putHdrs, []byte(`{"upload":1}`), mm, mm, nil, true, true)
+			if errMs != nil || !okMs || gotMs == nil || gotMs.Name != "start-ms-uuid-jpg" {
+				t.Errorf("startup PUT /bucket/<ms>-<uuid>.jpg: want start-ms-uuid-jpg, got ok=%v got=%v phase=%q err=%v", okMs, gotMs, phaseMs, errMs)
+			}
+			// 4b. Epoch + short random suffix names on disk at startup (must share coarse token key).
+			okAvS, gotAvS, phaseAvS, _, errAvS := httpparser.MatchForWindowTest(ctx, "PUT", "http://api.internal/bucket/avatar-"+liveMs+"-719203344.png", putHdrs, []byte(`{"avatar":1}`), mm, mm, nil, true, true)
+			if errAvS != nil || !okAvS || gotAvS == nil || gotAvS.Name != "start-avatar-ms-rand" {
+				t.Errorf("startup PUT /bucket/avatar-<ms>-<rand9>.png: want start-avatar-ms-rand, got ok=%v got=%v phase=%q err=%v", okAvS, gotAvS, phaseAvS, errAvS)
+			}
+			okB36S, gotB36S, phaseB36S, _, errB36S := httpparser.MatchForWindowTest(ctx, "PUT", "http://api.internal/bucket/"+liveMs+"-m3z8q1.jpg", putHdrs, []byte(`{"b36":1}`), mm, mm, nil, true, true)
+			if errB36S != nil || !okB36S || gotB36S == nil || gotB36S.Name != "start-ms-base36" {
+				t.Errorf("startup PUT /bucket/<ms>-<base36>.jpg: want start-ms-base36, got ok=%v got=%v phase=%q err=%v", okB36S, gotB36S, phaseB36S, errB36S)
+			}
+			okRecS, gotRecS, phaseRecS, _, errRecS := httpparser.MatchForWindowTest(ctx, "PUT", "http://api.internal/order-receipts/receipts/zara_"+liveMs+"_q9zzz1/"+uMsLiv+".txt", putHdrs, []byte(`{"receipt":1}`), mm, mm, nil, true, true)
+			if errRecS != nil || !okRecS || gotRecS == nil || gotRecS.Name != "start-s3-receipt" {
+				t.Errorf("startup PUT /order-receipts/receipts/zara_<ms>_<rand>/<uuid>.txt: want start-s3-receipt, got ok=%v got=%v phase=%q err=%v", okRecS, gotRecS, phaseRecS, errRecS)
+			}
+			// 5. Post-test gap PUTs with embedded UUID alone, UUID+epoch ms, and UUID+date on disk.
+			mm.ServeExactTest("tc-embedded-1", nil)
+			mm.ServeExactPool("gap-embedded-1", poolNames)
+			okP, gotP, phaseP, _, errP := httpparser.MatchForWindowTest(ctx, "PUT", "http://api.internal/idx_"+uPutLiv+"/_doc", putHdrs, []byte(`{"status":"ok"}`), mm, mm, nil, true, true)
+			if errP != nil || !okP || gotP == nil || gotP.Name != "gap-idx-put" {
+				t.Errorf("gap PUT /idx_<uuid>/_doc: want gap-idx-put, got ok=%v got=%v phase=%q err=%v", okP, gotP, phaseP, errP)
+			}
+			okUM, gotUM, phaseUM, _, errUM := httpparser.MatchForWindowTest(ctx, "PUT", "http://api.internal/items/"+uUmLiv+"-"+liveMs, putHdrs, []byte(`{"upload":2}`), mm, mm, nil, true, true)
+			if errUM != nil || !okUM || gotUM == nil || gotUM.Name != "gap-uuid-ms" {
+				t.Errorf("gap PUT /items/<uuid>-<ms>: want gap-uuid-ms, got ok=%v got=%v phase=%q err=%v", okUM, gotUM, phaseUM, errUM)
+			}
+			okUD, gotUD, phaseUD, _, errUD := httpparser.MatchForWindowTest(ctx, "PUT", "http://api.internal/logs/"+uUdLiv+"_2026-12-27", putHdrs, []byte(`{"upload":3}`), mm, mm, nil, true, true)
+			if errUD != nil || !okUD || gotUD == nil || gotUD.Name != "gap-uuid-date" {
+				t.Errorf("gap PUT /logs/<uuid>_2026-12-27: want gap-uuid-date, got ok=%v got=%v phase=%q err=%v", okUD, gotUD, phaseUD, errUD)
+			}
+			okDU, gotDU, phaseDU, _, errDU := httpparser.MatchForWindowTest(ctx, "PUT", "http://api.internal/exports/2026-12-27-"+uDuLiv+".json", putHdrs, []byte(`{"upload":4}`), mm, mm, nil, true, true)
+			if errDU != nil || !okDU || gotDU == nil || gotDU.Name != "gap-date-uuid-json" {
+				t.Errorf("gap PUT /exports/2026-12-27-<uuid>.json: want gap-date-uuid-json, got ok=%v got=%v phase=%q err=%v", okDU, gotDU, phaseDU, errDU)
+			}
+			// 5b. Post-test gap PUTs with epoch + short random suffix on disk.
+			okAvG, gotAvG, phaseAvG, _, errAvG := httpparser.MatchForWindowTest(ctx, "PUT", "http://api.internal/gap-bucket/avatar-"+liveMs+"-719203344.png", putHdrs, []byte(`{"avatar":2}`), mm, mm, nil, true, true)
+			if errAvG != nil || !okAvG || gotAvG == nil || gotAvG.Name != "gap-avatar-ms-rand" {
+				t.Errorf("gap PUT /gap-bucket/avatar-<ms>-<rand9>.png: want gap-avatar-ms-rand, got ok=%v got=%v phase=%q err=%v", okAvG, gotAvG, phaseAvG, errAvG)
+			}
+			okB36G, gotB36G, phaseB36G, _, errB36G := httpparser.MatchForWindowTest(ctx, "PUT", "http://api.internal/gap-bucket/"+liveMs+"-m3z8q1.jpg", putHdrs, []byte(`{"b36":2}`), mm, mm, nil, true, true)
+			if errB36G != nil || !okB36G || gotB36G == nil || gotB36G.Name != "gap-ms-base36" {
+				t.Errorf("gap PUT /gap-bucket/<ms>-<base36>.jpg: want gap-ms-base36, got ok=%v got=%v phase=%q err=%v", okB36G, gotB36G, phaseB36G, errB36G)
+			}
+		})
 	}
 }

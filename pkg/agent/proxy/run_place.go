@@ -222,6 +222,39 @@ func (m *MockManager) placeSchedule() *models.WindowSchedule {
 	return m.testWindows.Load()
 }
 
+// startPlaceSchedule returns the recorded window schedule for the set being
+// staged at app start: while boundaryPending is true (between
+// ResetForReplaySession and SetMocksWithWindow), it reads the newly seeded
+// schedule so Set 2 never inherits Set 1's windows. Once a real test window or
+// scope has already fired in the current set (e.g. SetMocksWithWindow with a
+// non-BaseTime window in M0), non-preSend pool views return nil so app-start
+// filtering never hides an open test's recordings; pre-send pool views
+// (forPreSend=true) keep the schedule because Test 1's SetMocksWithWindow runs
+// immediately before ServeExactTestPreSend. Caller must NOT hold
+// m.exact.round.mu (swapMu precedes round.mu).
+func (m *MockManager) startPlaceSchedule(forPreSend bool) *models.WindowSchedule {
+	m.swapMu.RLock()
+	if m.boundaryPending {
+		s := m.placeWindowsSeeded
+		if s.Len() == 0 {
+			s = m.testWindowsSeeded
+		}
+		m.swapMu.RUnlock()
+		return s
+	}
+	alreadyFired := false
+	if !forPreSend {
+		m.windowMu.RLock()
+		alreadyFired = m.testFiredThisSet || m.scopeOpen
+		m.windowMu.RUnlock()
+	}
+	m.swapMu.RUnlock()
+	if alreadyFired {
+		return nil
+	}
+	return m.placeSchedule()
+}
+
 // SeedRunPlaceWindows installs the window of every test of the set a replay
 // serves for the run's place alone: keploy mock replay's, read as
 // models.RunWindows says, as its recorded windows (SeedRecordedWindows, under

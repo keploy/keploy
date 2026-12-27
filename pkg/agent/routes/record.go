@@ -838,6 +838,7 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 	// life. None is ever taken back, so this session's are what that count
 	// grows by from here.
 	mocksLeftOutBefore := syncmgr.Get().MocksLeftOut()
+	endBufDropsBefore := syncmgr.Get().EndRecordingPreStopDrops()
 	// The manager's drop counts are of its life too, and it outlives a
 	// session: what they grow by from here is this session's.
 	dropMark := syncmgr.Get().StartDropSession()
@@ -1455,6 +1456,7 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 			// recording stopped is in the orphan spans above, not
 			// here: it was never parsed into mocks to count.
 			zap.Int64("mocks_left_out", syncmgr.Get().MocksLeftOut()-mocksLeftOutBefore),
+			zap.Uint64("buffered_mocks_let_go", syncmgr.Get().EndRecordingPreStopDrops()-endBufDropsBefore),
 			zap.Int64("mocks_added_successfully", drops.Added),
 			zap.Uint64("mocks_dropped_capacity", drops.Capacity),
 			// Which mocks those two dropped, and why: the session's first

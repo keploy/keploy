@@ -2474,6 +2474,9 @@ func mysqlOutsideChangedAllowed(
 	isWrite bool,
 	writePolicy ...integrations.OutsideRecordingWritePolicy,
 ) bool {
+	if isWrite && integrations.RefuseLaterPauseConcurrentChangedWrite(mockDb, m) {
+		return false
+	}
 	effectiveWrite := isWrite && !mysqlMockResponseCarriesRows(m)
 	if !integrations.AllowOutsideRecordingChangedValueWithKind(mockDb, m, verdict, kind, markedNoise, effectiveWrite, writePolicy...) {
 		return false

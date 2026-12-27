@@ -80,18 +80,13 @@ func idKey(method, path string) string {
 		if i > 0 {
 			b.WriteByte('/')
 		}
-		if c := urlSegmentTypeClass(seg); c == "digits" {
+		if c := urlSegmentTypeClass(seg); c != "" {
 			b.WriteByte(0)
 			b.WriteString(c)
 			continue
 		}
 		if norm := normalizeDatedPathSegment(seg); norm != "" {
 			b.WriteString(norm)
-			continue
-		}
-		if c := urlSegmentTypeClass(seg); c != "" {
-			b.WriteByte(0)
-			b.WriteString(c)
 			continue
 		}
 		b.WriteString(seg)
@@ -213,7 +208,7 @@ func (h *HTTP) keyedLaxReadCtx(ctx context.Context, input *req, mockDb integrati
 	if err != nil {
 		return laxRead{}, nil, false
 	}
-	if hasURLRedaction() {
+	if httpSetMayHaveRedactedURL(mockDb) {
 		redKey := redactedPathKey(method, strings.Count(input.url.EscapedPath(), "/"))
 		if len(urlNoise) > 0 {
 			redKey = redactedNoiseKey(method)

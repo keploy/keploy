@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
@@ -27,6 +28,15 @@ func mockMadeWithPIIMasking(m *models.Mock) bool {
 	}
 	return strings.HasPrefix(m.Spec.Metadata[piiMetadataKey], "v1:") ||
 		strings.TrimSpace(m.Spec.Metadata[piiFieldsMetadataKey]) != ""
+}
+
+func anyMockMayHaveMaskedURL(pool []*models.Mock) bool {
+	for _, m := range pool {
+		if mockMayHaveMaskedURL(m) {
+			return true
+		}
+	}
+	return false
 }
 
 // mockMayHaveMaskedURL reports whether m was recorded with PII masking that
@@ -78,7 +88,7 @@ func isKnownNonURLPIIField(f string) bool {
 // headers, body, clocks, all other segments and query params) matches
 // strictly. Multiple unused look-alike recordings are served in recorded order
 // with one per-set notice.
-func strictMaskedPathUniqueFits(ctx context.Context, input *req, live destination, pool []*models.Mock, own func(*models.Mock) bool, n strictNoise) ([]*models.Mock, bool, error) {
+func strictMaskedPathUniqueFits(ctx context.Context, input *req, live destination, pool []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, n strictNoise) ([]*models.Mock, bool, error) {
 	if input == nil || input.url == nil {
 		return nil, false, nil
 	}
@@ -89,6 +99,9 @@ func strictMaskedPathUniqueFits(ctx context.Context, input *req, live destinatio
 			return nil, false, ctx.Err()
 		}
 		if m == nil || m.Spec.HTTPReq == nil || !mockMayHaveMaskedURL(m) {
+			continue
+		}
+		if integrations.BorrowedByChangedCall(mockDb, m.Name, dynamicval.VerdictUnclear) {
 			continue
 		}
 		if _, dup := seen[m]; dup {

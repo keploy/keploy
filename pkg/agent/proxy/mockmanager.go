@@ -198,18 +198,20 @@ type MockManager struct {
 	// (guarded by revMu) tracks single-kind changes such as unfiltered window
 	// loads or kind-scoped startup restores so another kind's index is not
 	// rebuilt unnecessarily.
-	outsidePoolRev       uint64
-	outsidePoolSwapping  atomic.Int32
-	outsidePoolRevByKind map[models.Kind]*uint64
+	outsidePoolRev         uint64
+	outsidePoolSwapping    atomic.Int32
+	outsidePoolRevByKind   map[models.Kind]*uint64
+	outsidePoolAdmitByKind map[models.Kind]*uint64
 
 	// NEW: per-kind revisions; stagedByKind is revByKind less the moves a
 	// consume under exact serving makes (StagingGenerationByKind), and
 	// storedByKind stagedByKind less the moves an exact view's install makes.
-	revMu            sync.RWMutex
-	revByKind        map[models.Kind]*uint64
-	stagedByKind     map[models.Kind]*uint64
-	storedByKind     map[models.Kind]*uint64
-	sessionRevByKind map[models.Kind]*uint64
+	revMu              sync.RWMutex
+	revByKind          map[models.Kind]*uint64
+	stagedByKind       map[models.Kind]*uint64
+	storedByKind       map[models.Kind]*uint64
+	sessionRevByKind   map[models.Kind]*uint64
+	sessionCleanByKind map[models.Kind]*uint64
 
 	// NEW: per-kind trees (guarded by treesMu)
 	treesMu             sync.RWMutex
@@ -696,6 +698,12 @@ type MockManager struct {
 	poolWin                  atomic.Pointer[ExactPoolWindow]
 	beforePublishStartupHook func() // test-only hook invoked just before publishStartupLocked
 
+	// recordedSetMeta holds authoritative whole-set WindowIngestAccumulator
+	// results merged across every backing disk store and resident slice of
+	// the staged test set (installed via SetRecordedSetGlobalMeta /
+	// SetRecordedDiskStores).
+	recordedSetMeta atomic.Pointer[map[models.Kind]any]
+
 	// callOutcomeSeq and callOutcomeObs record every matcher serve/miss outcome
 	// in exact call order when an observer is installed (differential gates).
 	callOutcomeSeq atomic.Uint64
@@ -1091,6 +1099,7 @@ func (m *MockManager) Close() {
 		m.signalRunPlace()
 		// A parser's data built from this manager's reads goes with it.
 		m.letDerivedGo()
+		m.recordedSetMeta.Store(nil)
 		// Drop cold-cache metadata caches, sources, and stats on Close.
 		m.scopeOwnedMu.Lock()
 		m.scopeOwned = nil
@@ -1158,6 +1167,7 @@ func (m *MockManager) IsClosed() bool {
 // rather than panicking.
 func (m *MockManager) ResetForReplaySession() {
 	m.ClearInboundOrigin()
+	m.recordedSetMeta.Store(nil)
 	m.bootPhase.Store(false)
 	m.resetStartupSummary()
 	m.startupLoggedMu.Lock()
@@ -1719,6 +1729,82 @@ func (m *MockManager) bumpOutsidePoolRevisionKind(kind models.Kind) {
 	atomic.AddUint64(ptr, 1)
 }
 
+// bumpOutsidePoolAdmitKind advances OutsidePoolRevision for kind when an
+// already-served off-heap giant recording is admitted into the resident tree,
+// while recording the admit bump separately so OutsidePoolStructuralRevision
+// stays invariant across off-heap serves and still advances on every restage,
+// restore, view transition, or phase flip.
+func (m *MockManager) bumpOutsidePoolAdmitKind(kind models.Kind) {
+	if kind == "" {
+		m.bumpOutsidePoolRevision()
+		return
+	}
+	m.revMu.Lock()
+	if m.outsidePoolRevByKind == nil {
+		m.outsidePoolRevByKind = make(map[models.Kind]*uint64)
+	}
+	rptr := m.outsidePoolRevByKind[kind]
+	if rptr == nil {
+		rptr = new(uint64)
+		m.outsidePoolRevByKind[kind] = rptr
+	}
+	if m.outsidePoolAdmitByKind == nil {
+		m.outsidePoolAdmitByKind = make(map[models.Kind]*uint64)
+	}
+	aptr := m.outsidePoolAdmitByKind[kind]
+	if aptr == nil {
+		aptr = new(uint64)
+		m.outsidePoolAdmitByKind[kind] = aptr
+	}
+	// Increment admit first (or both under revMu) so structural rev =
+	// (base + rev - admit) never observes a transient +1 bump during admit.
+	atomic.AddUint64(aptr, 1)
+	atomic.AddUint64(rptr, 1)
+	m.revMu.Unlock()
+}
+
+// OutsidePoolStructuralRevision implements integrations.OutsidePoolStructuralRevisionReader:
+// identical to OutsidePoolRevision except off-heap AdmitServedMock promotions
+// do not invalidate giant off-heap chunk caches.
+func (m *MockManager) OutsidePoolStructuralRevision(kind models.Kind) uint64 {
+	if m.outsidePoolSwapping.Load() > 0 {
+		return integrations.RestagedGeneration
+	}
+	base := atomic.LoadUint64(&m.outsidePoolRev) + 1
+	if kind == "" {
+		m.revMu.RLock()
+		var sum, admits uint64
+		for _, ptr := range m.outsidePoolRevByKind {
+			sum += atomic.LoadUint64(ptr)
+		}
+		for _, ptr := range m.outsidePoolAdmitByKind {
+			admits += atomic.LoadUint64(ptr)
+		}
+		m.revMu.RUnlock()
+		if sum >= admits {
+			return base + (sum - admits)
+		}
+		return base
+	}
+	m.revMu.RLock()
+	rptr := m.outsidePoolRevByKind[kind]
+	aptr := m.outsidePoolAdmitByKind[kind]
+	var rval, aval uint64
+	if rptr != nil {
+		rval = atomic.LoadUint64(rptr)
+	}
+	if aptr != nil {
+		aval = atomic.LoadUint64(aptr)
+	}
+	m.revMu.RUnlock()
+	if rval >= aval {
+		return base + (rval - aval)
+	}
+	return base
+}
+
+var _ integrations.OutsidePoolStructuralRevisionReader = (*MockManager)(nil)
+
 // OutsidePoolRevision implements integrations.OutsidePoolRevisionReader:
 // returns a monotonic non-zero revision for kind that advances only when
 // recordings of kind (or all kinds) are staged/added, restored, or an
@@ -1793,6 +1879,56 @@ func (m *MockManager) bumpSessionKind(kind models.Kind) {
 	}
 	m.revMu.Unlock()
 	atomic.AddUint64(ptr, 1)
+}
+
+// bumpSessionCleanUpdateKind advances SessionRevisionByKind for an in-place
+// keeping-door UpdateUnFilteredMock (same kind, same mock name, no promotion
+// or deletion) while keeping SessionStructuralRevisionByKind invariant so
+// concurrent callers sharing a uniform session bucket do not wipe and rebuild
+// their cache on every serve.
+func (m *MockManager) bumpSessionCleanUpdateKind(kind models.Kind) {
+	m.revMu.Lock()
+	if m.sessionRevByKind == nil {
+		m.sessionRevByKind = make(map[models.Kind]*uint64)
+	}
+	rptr := m.sessionRevByKind[kind]
+	if rptr == nil {
+		rptr = new(uint64)
+		m.sessionRevByKind[kind] = rptr
+	}
+	if m.sessionCleanByKind == nil {
+		m.sessionCleanByKind = make(map[models.Kind]*uint64)
+	}
+	cptr := m.sessionCleanByKind[kind]
+	if cptr == nil {
+		cptr = new(uint64)
+		m.sessionCleanByKind[kind] = cptr
+	}
+	atomic.AddUint64(cptr, 1)
+	atomic.AddUint64(rptr, 1)
+	m.revMu.Unlock()
+}
+
+// SessionStructuralRevisionByKind returns SessionRevisionByKind less clean
+// in-place keeping-door UpdateUnFilteredMock SortOrder bumps, so structural
+// changes (restage, delete, promote, admit, kind move, restore) still advance
+// immediately while concurrent in-place session serves stay cache-resident.
+func (m *MockManager) SessionStructuralRevisionByKind(kind models.Kind) uint64 {
+	m.revMu.RLock()
+	rptr := m.sessionRevByKind[kind]
+	cptr := m.sessionCleanByKind[kind]
+	var rval, cval uint64
+	if rptr != nil {
+		rval = atomic.LoadUint64(rptr)
+	}
+	if cptr != nil {
+		cval = atomic.LoadUint64(cptr)
+	}
+	m.revMu.RUnlock()
+	if rval >= cval {
+		return rval - cval
+	}
+	return 0
 }
 
 func (m *MockManager) bumpRevisionKind(kind models.Kind) {
@@ -1979,6 +2115,7 @@ func (m *MockManager) GetFilteredMocks() ([]*models.Mock, error) {
 // getFilteredMocksIn is GetFilteredMocks read in v: the view in force, or the view a call held to
 // its mark was read in (heldScope.readView); nil with exact serving off.
 func (m *MockManager) getFilteredMocksIn(v *exactView) ([]*models.Mock, error) {
+	m.noteBareStartRead(v)
 	m.treesMu.RLock()
 	tree := m.filtered
 	m.treesMu.RUnlock()
@@ -4010,6 +4147,7 @@ func (m *MockManager) GetUnFilteredMocks() ([]*models.Mock, error) {
 // getUnFilteredMocksIn is GetUnFilteredMocks read in v: the view in force, or the view a call held to
 // its mark was read in (heldScope.readView); nil with exact serving off.
 func (m *MockManager) getUnFilteredMocksIn(v *exactView) ([]*models.Mock, error) {
+	m.noteBareStartRead(v)
 	m.treesMu.RLock()
 	tree := m.unfiltered
 	m.treesMu.RUnlock()
@@ -4104,6 +4242,7 @@ func (m *MockManager) GetSessionMocks() ([]*models.Mock, error) {
 // getSessionMocksIn is GetSessionMocks read in v: the view in force, or the view a call held to
 // its mark was read in (heldScope.readView); nil with exact serving off.
 func (m *MockManager) getSessionMocksIn(v *exactView) ([]*models.Mock, error) {
+	m.noteBareStartRead(v)
 	startup, err := m.getStartupMocksIn(v)
 	if err != nil {
 		return nil, err
@@ -4948,6 +5087,7 @@ func (m *MockManager) GetStartupMocks() ([]*models.Mock, error) {
 // getStartupMocksIn is GetStartupMocks read in v: the view in force, or the view a call held to
 // its mark was read in (heldScope.readView); nil with exact serving off.
 func (m *MockManager) getStartupMocksIn(v *exactView) ([]*models.Mock, error) {
+	m.noteBareStartRead(v)
 	m.treesMu.RLock()
 	tree := m.startup
 	m.treesMu.RUnlock()
@@ -4987,6 +5127,7 @@ func (m *MockManager) GetStartupMocksByKind(kind models.Kind) ([]*models.Mock, e
 // getStartupMocksByKindIn is GetStartupMocksByKind read in v: the view in force, or the view a call held to
 // its mark was read in (heldScope.readView); nil with exact serving off.
 func (m *MockManager) getStartupMocksByKindIn(v *exactView, kind models.Kind) ([]*models.Mock, error) {
+	m.noteBareStartRead(v)
 	m.treesMu.RLock()
 	tree := m.startup
 	m.treesMu.RUnlock()
@@ -5057,6 +5198,7 @@ func (m *MockManager) GetSessionScopedMocks() ([]*models.Mock, error) {
 // getSessionScopedMocksIn is GetSessionScopedMocks read in v: the view in force, or the view a call held to
 // its mark was read in (heldScope.readView); nil with exact serving off.
 func (m *MockManager) getSessionScopedMocksIn(v *exactView) ([]*models.Mock, error) {
+	m.noteBareStartRead(v)
 	return m.getUnFilteredMocksIn(v)
 }
 
@@ -5476,7 +5618,7 @@ func (m *MockManager) hasDeferredGiantCohortIn(v *exactView, kind models.Kind, k
 	if uw := m.activeUnfilteredWindow(); uw != nil && uw.HasDeferredGiantCohort(kind, keys...) {
 		return true
 	}
-	if pw := m.activeExactPoolWindow(); pw != nil && pw.HasDeferredGiantCohort(kind, keys...) {
+	if pw := m.activeExactPoolWindow(); pw != nil && pw.HasDeferredGiantCohortIn(v, kind, keys...) {
 		if v != nil && v.test != "" && len(v.pool) == 0 && v.workerCount() == 0 && v.bg == nil && v.declared == nil && !pw.preCutoffOffHeap {
 			return false
 		}
@@ -5488,6 +5630,24 @@ func (m *MockManager) hasDeferredGiantCohortIn(v *exactView, kind models.Kind, k
 // HasDeferredGiantCohort implements integrations.WindowBackstop.
 func (m *MockManager) HasDeferredGiantCohort(kind models.Kind, keys ...string) bool {
 	return m.hasDeferredGiantCohortIn(m.activeReadView(), kind, keys...)
+}
+
+func (m *MockManager) hasGiantCohortIn(v *exactView, kind models.Kind, keys ...string) bool {
+	if uw := m.activeUnfilteredWindow(); uw != nil && uw.HasDeferredGiantCohort(kind, keys...) {
+		return true
+	}
+	if pw := m.activeExactPoolWindow(); pw != nil && pw.HasGiantCohortIn(v, kind, keys...) {
+		if v != nil && v.test != "" && len(v.pool) == 0 && v.workerCount() == 0 && v.bg == nil && v.declared == nil && !pw.preCutoffOffHeap {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+// HasGiantCohort implements integrations.GiantCohortDetector.
+func (m *MockManager) HasGiantCohort(kind models.Kind, keys ...string) bool {
+	return m.hasGiantCohortIn(m.activeReadView(), kind, keys...)
 }
 
 // filterWindowChunkIn applies exact-view visibility filtering to transient
@@ -5502,6 +5662,9 @@ func (m *MockManager) filterWindowChunkIn(v *exactView, chunk []*models.Mock) []
 		out := make([]*models.Mock, 0, len(chunk))
 		for _, mk := range chunk {
 			if mk == nil {
+				continue
+			}
+			if !v.isReusableWorkerMock(mk) && v.isLaterPauseAtAppStart(mk) {
 				continue
 			}
 			if mk.Name != "" {
@@ -5565,9 +5728,35 @@ func mergeCanonicalMocks(a, b []*models.Mock) []*models.Mock {
 	return out
 }
 
+func filterChunkAtAppStart(v *exactView, chunk []*models.Mock) []*models.Mock {
+	if v == nil || !v.atAppStart || v.startSchedule.Len() == 0 || len(chunk) == 0 {
+		return chunk
+	}
+	var out []*models.Mock
+	for i, mk := range chunk {
+		if mk != nil && !v.isReusableWorkerMock(mk) && v.isLaterPauseAtAppStart(mk) {
+			if out == nil {
+				out = append(make([]*models.Mock, 0, len(chunk)-1), chunk[:i]...)
+			}
+			continue
+		}
+		if out != nil {
+			out = append(out, mk)
+		}
+	}
+	if out != nil {
+		return out
+	}
+	return chunk
+}
+
 func (m *MockManager) streamWindowOffHeapCohortIn(v *exactView, kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
 	stopped := false
 	wrap := func(chunk []*models.Mock) bool {
+		chunk = filterChunkAtAppStart(v, chunk)
+		if len(chunk) == 0 {
+			return true
+		}
 		if !visit(chunk) {
 			stopped = true
 			return false
@@ -5608,6 +5797,10 @@ func (m *MockManager) streamWindowOffHeapCohortPartitionedIn(
 ) error {
 	stopped := false
 	wrapPrimary := func(chunk []*models.Mock) bool {
+		chunk = filterChunkAtAppStart(v, chunk)
+		if len(chunk) == 0 {
+			return true
+		}
 		if !visitPrimary(chunk) {
 			stopped = true
 			return false
@@ -5625,9 +5818,10 @@ func (m *MockManager) streamWindowOffHeapCohortPartitionedIn(
 	}
 	pw := m.activeExactPoolWindow()
 	var pwDef []uint32
+	var pwSetGen, pwPubGen uint64
 	if pw != nil {
 		var err error
-		pwDef, stopped, err = pw.streamOffHeapCohortPrimaryIn(m, v, kind, keys, chunkSize, deferName, wrapPrimary)
+		pwDef, pwSetGen, pwPubGen, stopped, err = pw.streamOffHeapCohortPrimaryIn(m, v, kind, keys, chunkSize, deferName, wrapPrimary)
 		if err != nil || stopped {
 			return err
 		}
@@ -5639,6 +5833,10 @@ func (m *MockManager) streamWindowOffHeapCohortPartitionedIn(
 		return nil
 	}
 	wrapDeferred := func(chunk []*models.Mock) bool {
+		chunk = filterChunkAtAppStart(v, chunk)
+		if len(chunk) == 0 {
+			return true
+		}
 		if !visitDeferred(chunk) {
 			stopped = true
 			return false
@@ -5653,7 +5851,7 @@ func (m *MockManager) streamWindowOffHeapCohortPartitionedIn(
 		}
 	}
 	if pw != nil && len(pwDef) > 0 {
-		if _, err := pw.streamOffHeapCohortIdxs(m, kind, pwDef, chunkSize, wrapDeferred); err != nil {
+		if _, err := pw.streamOffHeapCohortIdxs(m, v, pwSetGen, pwPubGen, kind, pwDef, chunkSize, wrapDeferred); err != nil {
 			return err
 		}
 	}
@@ -5735,19 +5933,160 @@ func (m *MockManager) WindowTotalByKind(kind models.Kind) int {
 	return total
 }
 
+// SetRecordedSetGlobalMeta installs (or clears when meta == nil) the
+// authoritative whole-set WindowIngestAccumulator results merged across every
+// backing disk store and resident slice of the staged set.
+func (m *MockManager) SetRecordedSetGlobalMeta(meta map[models.Kind]any) {
+	if len(meta) == 0 {
+		m.recordedSetMeta.Store(nil)
+		return
+	}
+	cp := make(map[models.Kind]any, len(meta))
+	for k, v := range meta {
+		if v != nil {
+			cp[k] = v
+		}
+	}
+	m.recordedSetMeta.Store(&cp)
+}
+
+// SetRecordedDiskStores merges WindowIngestAccumulator results across stores
+// and optional extra resident slices into recordedSetMeta so callers wiring
+// multiple DiskMocks stores directly onto MockManager get complete whole-set
+// metadata.
+func (m *MockManager) SetRecordedDiskStores(stores []*DiskMocks, extra ...[]*models.Mock) {
+	merged := MergeDiskStoresGlobalPoolMeta(stores, extra...)
+	m.SetRecordedSetGlobalMeta(merged)
+}
+
+// MergeDiskStoresGlobalPoolMeta merges MergeableWindowMeta results across all
+// non-nil DiskMocks stores and extra resident mock slices into one immutable
+// per-kind map.
+func MergeDiskStoresGlobalPoolMeta(stores []*DiskMocks, extra ...[]*models.Mock) map[models.Kind]any {
+	fresh := integrations.NewWindowIngestAccumulators()
+	if len(fresh) == 0 {
+		return nil
+	}
+	out := make(map[models.Kind]any, len(fresh))
+	for kind, emptyAcc := range fresh {
+		if _, mergeable := emptyAcc.Result().(integrations.MergeableWindowMeta); !mergeable {
+			continue
+		}
+		var cur any
+		missing := false
+		for _, st := range stores {
+			if st == nil {
+				continue
+			}
+			sm := st.GlobalPoolMeta(kind)
+			if sm == nil {
+				if st.Len() > 0 {
+					missing = true
+					break
+				}
+				continue
+			}
+			if cur == nil {
+				cur = sm
+			} else if mm, ok := cur.(integrations.MergeableWindowMeta); ok {
+				cur = mm.MergeWindowMeta(sm)
+			}
+		}
+		if missing {
+			continue
+		}
+		if cur == nil {
+			cur = emptyAcc.Result()
+		}
+		if mm, ok := cur.(integrations.MergeableWindowMeta); ok {
+			for _, list := range extra {
+				if len(list) > 0 {
+					cur = mm.WithExtraMocks(list)
+					mm, _ = cur.(integrations.MergeableWindowMeta)
+				}
+			}
+		}
+		if cur != nil {
+			out[kind] = cur
+		}
+	}
+	return out
+}
+
+func (m *MockManager) hasExternalRecordedSetSource() bool {
+	m.exact.ofKind.mu.Lock()
+	has := m.exact.ofKind.staged != nil || m.exact.ofKind.reqOnlyStaged != nil ||
+		m.exact.ofKind.allStaged != nil || m.exact.ofKind.allReqOnlyStaged != nil
+	m.exact.ofKind.mu.Unlock()
+	return has
+}
+
+func (m *MockManager) nonWindowResidentMocksOfKind(kind models.Kind) []*models.Mock {
+	staged := m.stagedOfKind(kind)
+	if len(staged) == 0 {
+		return nil
+	}
+	var out []*models.Mock
+	for _, mk := range staged {
+		if mk == nil || mk.Kind != kind || mk.TestModeInfo.ID >= poolWindowIDBase {
+			continue
+		}
+		out = append(out, mk)
+	}
+	return out
+}
+
 // WindowGlobalPoolMeta implements integrations.WindowBackstop.
 func (m *MockManager) WindowGlobalPoolMeta(kind models.Kind) any {
-	if uw := m.activeUnfilteredWindow(); uw != nil {
-		if meta := uw.store.GlobalPoolMeta(kind); meta != nil {
+	if whole := m.recordedSetMeta.Load(); whole != nil {
+		if meta, ok := (*whole)[kind]; ok && meta != nil {
 			return meta
 		}
 	}
-	if pw := m.activeExactPoolWindow(); pw != nil {
-		if meta := pw.store.GlobalPoolMeta(kind); meta != nil {
-			return meta
+	uw := m.activeUnfilteredWindow()
+	pw := m.activeExactPoolWindow()
+	var uMeta, pMeta any
+	if uw != nil {
+		uMeta = uw.store.GlobalPoolMeta(kind)
+		if uMeta == nil && uw.store.Len() > 0 {
+			return nil
 		}
 	}
-	return nil
+	if pw != nil && (uw == nil || pw.store != uw.store) {
+		pMeta = pw.store.GlobalPoolMeta(kind)
+		if pMeta == nil && pw.store.Len() > 0 {
+			return nil
+		}
+	}
+	primary := uMeta
+	if primary == nil {
+		primary = pMeta
+	}
+	if primary == nil {
+		return nil
+	}
+	if _, mergeable := primary.(integrations.MergeableWindowMeta); !mergeable {
+		return primary
+	}
+	// For whole-set mergeable metadata (e.g. HTTP), never trust a single
+	// window's disk store as the complete recorded set when an external
+	// SetRecordedOfKind / SetRecordedAll source is wired without
+	// SetRecordedSetGlobalMeta / SetRecordedDiskStores.
+	if m.hasExternalRecordedSetSource() {
+		return nil
+	}
+	cur := primary
+	if uMeta != nil && pMeta != nil {
+		if mm, ok := cur.(integrations.MergeableWindowMeta); ok {
+			cur = mm.MergeWindowMeta(pMeta)
+		}
+	}
+	if extra := m.nonWindowResidentMocksOfKind(kind); len(extra) > 0 {
+		if mm, ok := cur.(integrations.MergeableWindowMeta); ok {
+			cur = mm.WithExtraMocks(extra)
+		}
+	}
+	return cur
 }
 
 // PinWindowKind implements integrations.WindowBackstop.
@@ -7159,7 +7498,12 @@ func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock, t
 				}
 			}
 			m.noteKeptAnswer(new)
-			m.bumpSessionKind(new.Kind)
+			if old.Kind == new.Kind && old.Name == new.Name && old.TestModeInfo.IsFiltered == new.TestModeInfo.IsFiltered &&
+				(old == new || sameMockPayloadExceptSortAndFilter(old, new)) {
+				m.bumpSessionCleanUpdateKind(new.Kind)
+			} else {
+				m.bumpSessionKind(new.Kind)
+			}
 			m.bumpConsumed(new.Kind)
 			return true
 		}
@@ -7204,6 +7548,7 @@ func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock, t
 	oldK, newK := old.Kind, new.Kind
 	var updatedOldKind, updatedNewKind bool
 	updatedPoolWindow := false
+	promotedUnf := false
 
 	if !updatedGlobal {
 		if pw := m.activeExactPoolWindow(); pw != nil && pw.UpdateAdmitted(m, old, new) {
@@ -7246,6 +7591,7 @@ func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock, t
 			}
 			unf.insert(new.TestModeInfo, new)
 			updatedNewKind = true
+			promotedUnf = true
 			// Filtered->unfiltered promotion added an entry not present at
 			// initial staging; force full reload on next staging.
 			m.unfilteredDeleted.Store(true)
@@ -7374,8 +7720,20 @@ func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock, t
 		}
 	} else if updatedNewKind {
 		m.bumpRevisionKind(newK)
-		m.bumpSessionKind(newK)
+		cleanPayload := !promotedUnf && old.Name == new.Name && old.TestModeInfo.IsFiltered == new.TestModeInfo.IsFiltered &&
+			sameMockPayloadExceptSortAndFilter(old, new)
+		if cleanPayload {
+			m.bumpSessionCleanUpdateKind(newK)
+		} else {
+			m.bumpSessionKind(newK)
+		}
 		if updatedPoolWindow {
+			if cleanPayload {
+				m.bumpOutsidePoolAdmitKind(newK)
+			} else {
+				m.bumpOutsidePoolRevisionKind(newK)
+			}
+		} else if !cleanPayload {
 			m.bumpOutsidePoolRevisionKind(newK)
 		}
 	}
@@ -8194,12 +8552,54 @@ func (m *MockManager) installBackgroundLocked(byKind map[models.Kind][]models.Ba
 	m.background.Store(in)
 }
 
+func filterBackgroundAtAppStart(v *exactView, recs []models.BackgroundRecording) []models.BackgroundRecording {
+	if v == nil || !v.atAppStart || v.startSchedule.Len() == 0 || len(recs) == 0 {
+		return recs
+	}
+	var filtered []models.BackgroundRecording
+	for i, rec := range recs {
+		if rec.Mock != nil && !v.isReusableWorkerMock(rec.Mock) && v.isLaterPauseAtAppStart(rec.Mock) {
+			if filtered == nil {
+				filtered = append(make([]models.BackgroundRecording, 0, len(recs)-1), recs[:i]...)
+			}
+			continue
+		}
+		if filtered != nil {
+			filtered = append(filtered, rec)
+		}
+	}
+	if filtered != nil {
+		return filtered
+	}
+	return recs
+}
+
+func (m *MockManager) backgroundRecordingsInView(v *exactView, kind models.Kind) []models.BackgroundRecording {
+	return filterBackgroundAtAppStart(v, m.background.Load().of(kind))
+}
+
 // BackgroundRecordings returns the current set's background recordings of
 // kind (integrations.BackgroundRecordingReader), in recorded order, whatever
 // the open view shows; nil when the set has none. The slice and its mocks
 // are shared: a caller reads them and changes nothing.
 func (m *MockManager) BackgroundRecordings(kind models.Kind) []models.BackgroundRecording {
-	return m.background.Load().of(kind)
+	return m.backgroundRecordingsInView(m.activeReadView(), kind)
+}
+
+func (m *MockManager) backgroundRecordingsIn(v *exactView, call integrations.CallRound, kind models.Kind) []models.BackgroundRecording {
+	in := m.background.Load()
+	if !call.Read() {
+		return filterBackgroundAtAppStart(v, in.of(kind))
+	}
+	in = in.at(call.Epoch())
+	if call.InTest() && provenswitch.ExactMatching() && in != nil && len(in.startup) > 0 {
+		return in.ofLeavingOut(kind, in.startup)
+	}
+	recs := in.of(kind)
+	if !call.InTest() {
+		return filterBackgroundAtAppStart(v, recs)
+	}
+	return recs
 }
 
 // BackgroundRecordingsIn returns the background recordings of kind of the
@@ -8215,23 +8615,10 @@ func (m *MockManager) BackgroundRecordings(kind models.Kind) []models.Background
 // (models.BackgroundRecording.Startup): such a call is the test's own, and
 // its miss counts against the test (testOwnsStartupAt).
 func (m *MockManager) BackgroundRecordingsIn(call integrations.CallRound, kind models.Kind) []models.BackgroundRecording {
-	in := m.background.Load()
-	if !call.Read() {
-		return in.of(kind)
-	}
-	in = in.at(call.Epoch())
-	if call.InTest() && provenswitch.ExactMatching() && in != nil && len(in.startup) > 0 {
-		return in.ofLeavingOut(kind, in.startup)
-	}
-	return in.of(kind)
+	return m.backgroundRecordingsIn(m.activeReadView(), call, kind)
 }
 
-// StreamBackgroundRecordingsForKeysIn implements
-// integrations.RoundKeyedBackgroundReader: when ExactPoolWindow is active for
-// the call's set epoch and kind is key-paged, it streams matching off-heap
-// background recordings in bounded chunks (filtered to explicit worker/startup
-// names and respecting plain startup: ownership under the proven switch).
-func (m *MockManager) StreamBackgroundRecordingsForKeysIn(ctx context.Context, call integrations.CallRound, kind models.Kind, keys []string, chunkSize int, visit func([]models.BackgroundRecording) bool) {
+func (m *MockManager) streamBackgroundRecordingsForKeysIn(v *exactView, ctx context.Context, call integrations.CallRound, kind models.Kind, keys []string, chunkSize int, visit func([]models.BackgroundRecording) bool) {
 	if !ExactPoolKeyPagedKind(kind) || visit == nil || (ctx != nil && ctx.Err() != nil) {
 		return
 	}
@@ -8244,6 +8631,16 @@ func (m *MockManager) StreamBackgroundRecordingsForKeysIn(ctx context.Context, c
 		return
 	}
 	hideStartup := call.Read() && call.InTest() && provenswitch.ExactMatching() && in != nil && len(in.startup) > 0
+	outVisit := visit
+	if (!call.Read() || !call.InTest()) && v != nil && v.atAppStart && v.startSchedule.Len() > 0 {
+		outVisit = func(chunk []models.BackgroundRecording) bool {
+			filtered := filterBackgroundAtAppStart(v, chunk)
+			if len(filtered) == 0 {
+				return true
+			}
+			return visit(filtered)
+		}
+	}
 	pw.StreamBackgroundRecordingsByKeys(ctx, kind, keys, chunkSize, func(name string) bool {
 		if !m.IsExplicitWorkerOrStartup(name) {
 			return false
@@ -8252,7 +8649,16 @@ func (m *MockManager) StreamBackgroundRecordingsForKeysIn(ctx context.Context, c
 			return false
 		}
 		return true
-	}, visit)
+	}, outVisit)
+}
+
+// StreamBackgroundRecordingsForKeysIn implements
+// integrations.RoundKeyedBackgroundReader: when ExactPoolWindow is active for
+// the call's set epoch and kind is key-paged, it streams matching off-heap
+// background recordings in bounded chunks (filtered to explicit worker/startup
+// names and respecting plain startup: ownership under the proven switch).
+func (m *MockManager) StreamBackgroundRecordingsForKeysIn(ctx context.Context, call integrations.CallRound, kind models.Kind, keys []string, chunkSize int, visit func([]models.BackgroundRecording) bool) {
+	m.streamBackgroundRecordingsForKeysIn(m.activeReadView(), ctx, call, kind, keys, chunkSize, visit)
 }
 
 var _ integrations.RoundKeyedBackgroundReader = (*MockManager)(nil)

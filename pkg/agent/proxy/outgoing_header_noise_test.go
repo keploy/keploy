@@ -598,6 +598,22 @@ func (g *giantCohortTestDB) StreamWindowOffHeapCohort(models.Kind, []string, int
 	return nil
 }
 
+func (g *giantCohortTestDB) StreamWindowOffHeapCohortPartitioned(
+	_ models.Kind,
+	_ []string,
+	_ int,
+	_ func(name string) bool,
+	_ func(chunk []*models.Mock) bool,
+	between func() bool,
+	_ func(chunk []*models.Mock) bool,
+) error {
+	g.streamCalls.Add(1)
+	if between != nil {
+		between()
+	}
+	return nil
+}
+
 func (g *giantCohortTestDB) HoldToRound(call integrations.CallRound) (integrations.MockMemDb, func() bool) {
 	_, moved := g.MockManager.HoldToRound(call)
 	return g, moved

@@ -243,3 +243,22 @@ func OutsidePoolRevision(db MockMemDb, kind models.Kind) (uint64, bool) {
 	}
 	return r.OutsidePoolRevision(kind), true
 }
+
+// OutsidePoolStructuralRevisionReader is an optional store interface returning
+// an OutsidePoolRevision that excludes off-heap AdmitServedMock promotions
+// while still advancing on every restage, restore, view switch, or phase flip.
+type OutsidePoolStructuralRevisionReader interface {
+	OutsidePoolStructuralRevision(kind models.Kind) uint64
+}
+
+// OutsidePoolStructuralRevision returns db's structural outside-pool revision
+// (falling back to OutsidePoolRevision when the store does not separate admits).
+func OutsidePoolStructuralRevision(db MockMemDb, kind models.Kind) (uint64, bool) {
+	if db == nil {
+		return 0, false
+	}
+	if r, has := db.(OutsidePoolStructuralRevisionReader); has {
+		return r.OutsidePoolStructuralRevision(kind), true
+	}
+	return OutsidePoolRevision(db, kind)
+}

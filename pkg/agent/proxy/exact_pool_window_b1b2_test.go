@@ -450,3 +450,52 @@ func TestExactPoolWindow_CallWaitingOnResetAdmittedStillLoadsCohort(t *testing.T
 	}
 	require.True(t, found, "call waiting on ResetAdmitted must still load %s into OutsideTestPool", pollMock.Name)
 }
+
+// TestExactPoolWindow_RevisionBumpedBeforeKeyMarkedComplete verifies that
+// EnsureCohortIn bumps OutsidePoolRevision before marking completeKeys (while
+// w.mu is still held), so a second concurrent caller that observes the key as
+// complete is guaranteed to observe revAfter > revBefore.
+func TestExactPoolWindow_RevisionBumpedBeforeKeyMarkedComplete(t *testing.T) {
+	registerTestHTTPExtractor(t)
+	t0 := time.Date(2026, 12, 27, 8, 0, 0, 0, time.UTC)
+	pollMock := makeTestPoolHTTPMock("rev-order-mock", "GET", "/rev/order", "ok", t0.Add(time.Second))
+	disk := buildTestDiskWithPool(t, []*models.Mock{pollMock})
+
+	pw, err := NewExactPoolWindow(disk, 32<<20, []string{pollMock.Name}, false, time.Time{}, zap.NewNop())
+	require.NoError(t, err)
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SetExactPoolWindow(pw)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, time.Now().Add(time.Hour))
+	mm.ServeExactPool(models.PoolKeyNone, []string{pollMock.Name})
+
+	winKey := testHTTPWindowKey(t, "GET", "/rev/order", t0)
+	for round := 0; round < 50; round++ {
+		pw.ResetAdmitted(mm)
+		revBefore := mm.OutsidePoolRevision(models.HTTP)
+		start := make(chan struct{})
+		errs := make(chan error, 2)
+		var wg sync.WaitGroup
+		for g := 0; g < 2; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				if e := integrations.EnsureWindowCohort(mm, models.HTTP, winKey); e != nil {
+					errs <- e
+					return
+				}
+				if revAfter := mm.OutsidePoolRevision(models.HTTP); revAfter == revBefore {
+					errs <- fmt.Errorf("EnsureWindowCohort returned with unchanged revision %d after admitting %s", revAfter, pollMock.Name)
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		close(errs)
+		for e := range errs {
+			t.Fatalf("round %d: %v", round, e)
+		}
+	}
+}

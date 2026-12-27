@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	nethttp "net/http"
+	"net/url"
 	"reflect"
 	"sort"
 	"strings"
@@ -41,6 +43,7 @@ type oneLoginCITracker struct {
 	servedOrderByLiveLogin map[string][]string
 	keptForOwnLogin        map[string]*models.Mock
 	ruleAServed            map[string]struct{}
+	seenBodyPrincipals     map[string]map[string]struct{}
 	hooked                 bool
 }
 
@@ -67,6 +70,7 @@ func (h *HTTP) oneLoginCITrackerFor(mockDb integrations.MockMemDb) *oneLoginCITr
 					tr.servedOrderByLiveLogin = nil
 					tr.keptForOwnLogin = nil
 					tr.ruleAServed = nil
+					tr.seenBodyPrincipals = nil
 				}
 				needHook := !tr.hooked
 				if needHook {
@@ -83,6 +87,7 @@ func (h *HTTP) oneLoginCITrackerFor(mockDb integrations.MockMemDb) *oneLoginCITr
 						tr.servedOrderByLiveLogin = nil
 						tr.keptForOwnLogin = nil
 						tr.ruleAServed = nil
+						tr.seenBodyPrincipals = nil
 						tr.hooked = false
 						tr.mu.Unlock()
 					})
@@ -226,17 +231,18 @@ func (h *HTTP) recordLiveLoginForCI(ctx context.Context, input *req, live destin
 // in remains unseen). Skipped if the request carried a differing login header
 // from stub so an unseen-login cross-serve never marks the recorded user seen.
 func (h *HTTP) recordServedLoginResponseCookies(ctx context.Context, input *req, live destination, mockDb integrations.MockMemDb, stub *models.Mock, headerNoise map[string][]string) {
-	if input == nil || mockDb == nil || stub == nil || stub.Spec.HTTPResp == nil || isDryMatch(ctx) {
+	if input == nil || mockDb == nil || stub == nil || !hasHTTPResponseOrSpilled(stub) || isDryMatch(ctx) {
 		return
 	}
 	if _, noisy := headerNoise["cookie"]; noisy {
 		return
 	}
-	if len(stub.Spec.HTTPResp.Header) == 0 {
+	resp := httpRespOf(stub)
+	if resp == nil || len(resp.Header) == 0 {
 		return
 	}
 	var setCookies []string
-	for k, v := range stub.Spec.HTTPResp.Header {
+	for k, v := range resp.Header {
 		if strings.EqualFold(strings.TrimSpace(k), "set-cookie") && strings.TrimSpace(v) != "" {
 			setCookies = append(setCookies, v)
 		}
@@ -533,6 +539,200 @@ func (tr *oneLoginCITracker) markRuleAServed(mockName string) {
 	}
 	tr.ruleAServed[mockName] = struct{}{}
 	tr.mu.Unlock()
+}
+
+func (tr *oneLoginCITracker) noteBodyLoginPrincipal(routeKey, principal string) {
+	if tr == nil || routeKey == "" || principal == "" {
+		return
+	}
+	p := strings.ToLower(strings.TrimSpace(principal))
+	if p == "" {
+		return
+	}
+	tr.mu.Lock()
+	if tr.seenBodyPrincipals == nil {
+		tr.seenBodyPrincipals = make(map[string]map[string]struct{}, 4)
+	}
+	if tr.seenBodyPrincipals[routeKey] == nil {
+		tr.seenBodyPrincipals[routeKey] = make(map[string]struct{}, 4)
+	}
+	tr.seenBodyPrincipals[routeKey][p] = struct{}{}
+	tr.mu.Unlock()
+}
+
+func (tr *oneLoginCITracker) hasSeenBodyLoginPrincipal(routeKey, principal string) bool {
+	if tr == nil || routeKey == "" || principal == "" {
+		return false
+	}
+	p := strings.ToLower(strings.TrimSpace(principal))
+	if p == "" {
+		return false
+	}
+	tr.mu.RLock()
+	m := tr.seenBodyPrincipals[routeKey]
+	_, ok := m[p]
+	tr.mu.RUnlock()
+	return ok
+}
+
+func loginBodyRouteKey(input *req) string {
+	if input == nil || input.url == nil {
+		return ""
+	}
+	return input.method + "|" + oneLoginHostKey(liveHost(input)) + "|" + normalizeExactPath(input.url.Path)
+}
+
+func extractLoginBodyPrincipal(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	if looksLikeFormEncoded(string(raw)) {
+		if f, err := url.ParseQuery(string(raw)); err == nil && len(f) > 0 {
+			for _, k := range []string{"username", "user", "email", "client_id", "role_id"} {
+				if v := strings.TrimSpace(f.Get(k)); v != "" {
+					return strings.ToLower(k + "=" + v)
+				}
+			}
+		}
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err == nil && len(obj) > 0 {
+		for _, k := range []string{"username", "user", "email", "client_id", "clientId", "role_id", "roleId"} {
+			if rawV, ok := obj[k]; ok {
+				if s, ok := rawV.(string); ok && strings.TrimSpace(s) != "" {
+					return strings.ToLower(k + "=" + strings.TrimSpace(s))
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func isOutsideLoginBodyRoute(input *req) bool {
+	if input == nil {
+		return false
+	}
+	if input.url != nil {
+		p := strings.ToLower(normalizeExactPath(input.url.Path))
+		if p == "/token" || strings.HasSuffix(p, "/token") ||
+			strings.Contains(p, "/oauth/token") ||
+			strings.Contains(p, "/oauth2/token") ||
+			strings.HasSuffix(p, "/login") ||
+			strings.HasSuffix(p, "/signin") ||
+			strings.HasSuffix(p, "/sign-in") ||
+			strings.HasSuffix(p, "/authenticate") {
+			return true
+		}
+	}
+	if len(input.body) > 0 && bodyHasLoginOrSTSContext(input.body) {
+		return true
+	}
+	return false
+}
+
+func isOutsideCISignInBodyField(diffPath string) bool {
+	if strings.HasPrefix(strings.ToLower(diffPath), "header.") {
+		return true
+	}
+	leaf := strings.ToLower(strings.TrimPrefix(diffPath, "body."))
+	if dot := strings.LastIndexByte(leaf, '.'); dot >= 0 {
+		leaf = leaf[dot+1:]
+	}
+	switch leaf {
+	case "username", "user", "email", "login",
+		"password", "passwd", "pass",
+		"client_id", "clientid", "client_secret", "clientsecret",
+		"role_id", "roleid", "secret_id", "secretid",
+		"scope", "audience", "grant_type",
+		"nonce", "state", "code", "code_verifier",
+		"refresh_token", "access_token":
+		return true
+	}
+	return false
+}
+
+func countDistinctLoginRecordingsAtRoute(pool []*models.Mock, input *req) int {
+	if len(pool) == 0 || input == nil || input.url == nil {
+		return 0
+	}
+	livePath := normalizeExactPath(input.url.Path)
+	seen := make(map[string]struct{}, 4)
+	for _, m := range pool {
+		if m == nil || m.Spec.HTTPReq == nil || string(m.Spec.HTTPReq.Method) != input.method {
+			continue
+		}
+		mp, ok := recordedURLPath(m.Spec.HTTPReq.URL)
+		if !ok || normalizeExactPath(mp) != livePath {
+			continue
+		}
+		recBody := recordedBody(m.Spec.HTTPReq)
+		if p := extractLoginBodyPrincipal(recBody); p != "" {
+			seen[p] = struct{}{}
+		} else {
+			seen[string(recBody)] = struct{}{}
+		}
+		if len(seen) > 1 {
+			return len(seen)
+		}
+	}
+	return len(seen)
+}
+
+func hasSeenRecordedBodyPrincipalLive(mockDb integrations.MockMemDb, input *req, m *models.Mock) bool {
+	if mockDb == nil || input == nil || m == nil || m.Spec.HTTPReq == nil {
+		return false
+	}
+	recP := extractLoginBodyPrincipal(recordedBody(m.Spec.HTTPReq))
+	if recP == "" {
+		return false
+	}
+	liveP := extractLoginBodyPrincipal(input.body)
+	if liveP != "" && liveP == recP {
+		return false
+	}
+	if v, ok := integrations.Keep(mockDb, oneLoginCISlot{}, func() any { return &oneLoginCITracker{} }); ok {
+		if tr, ok := v.(*oneLoginCITracker); ok && tr != nil {
+			return tr.hasSeenBodyLoginPrincipal(loginBodyRouteKey(input), recP)
+		}
+	}
+	return false
+}
+
+func (h *HTTP) outsideCISignInFallbackAllowedWithCount(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	input *req,
+	live destination,
+	m *models.Mock,
+	n strictNoise,
+	distinctLoginCount int,
+) (string, bool) {
+	if input == nil || m == nil || m.Spec.HTTPReq == nil || !isOutsideLoginBodyRoute(input) {
+		return "", false
+	}
+	if distinctLoginCount > 1 {
+		return "", false
+	}
+	if hasSeenRecordedBodyPrincipalLive(mockDb, input, m) {
+		return "", false
+	}
+	diffs := strictDiff(ctx, input, live, m, n)
+	if len(diffs) == 0 {
+		return "", false
+	}
+	firstField := ""
+	for _, d := range diffs {
+		if !isOutsideCISignInBodyField(d.diff.Path) {
+			return "", false
+		}
+		if firstField == "" && strings.HasPrefix(d.diff.Path, "body.") {
+			firstField = d.diff.Path
+		}
+	}
+	if firstField == "" {
+		firstField = diffs[0].diff.Path
+	}
+	return firstField, true
 }
 
 // oneLoginCICrossServeKey reports whether serving picked to input is an
@@ -835,7 +1035,22 @@ func (h *HTTP) pickOutsideReadNoStale(mockDb integrations.MockMemDb, pool []*mod
 // mark immediately (startup polling advances 1, 2, 3, 3, 3; gap polls never
 // step backward to an older leftover recording).
 func (h *HTTP) ruleAPickWithNonConsumingMark(mockDb integrations.MockMemDb, pool []*models.Mock) *models.Mock {
-	picked, commit := h.pickOutsideReadNoStale(mockDb, pool, nil)
+	filtered := pool
+	for _, m := range pool {
+		if m != nil && models.IsMessageDelivery(m) {
+			filtered = make([]*models.Mock, 0, len(pool))
+			for _, cand := range pool {
+				if cand != nil && !models.IsMessageDelivery(cand) {
+					filtered = append(filtered, cand)
+				}
+			}
+			break
+		}
+	}
+	if len(filtered) == 0 {
+		return nil
+	}
+	picked, commit := h.pickOutsideReadNoStale(mockDb, filtered, nil)
 	if commit != nil {
 		commit()
 	}

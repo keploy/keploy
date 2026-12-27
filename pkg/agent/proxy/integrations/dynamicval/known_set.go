@@ -225,28 +225,64 @@ func (s *KnownSet) Reset() {
 		return
 	}
 	s.mu.Lock()
-	clear(s.flags)
-	clear(s.firstMockHash)
-	clear(s.tokenEndpoints)
-	clear(s.firstReqOrder)
-	clear(s.firstRespOrder)
-	clear(s.compactCal)
-	clear(s.answerDates)
-	clear(s.reqDates)
-	clear(s.inboundPairs)
-	clear(s.inboundFieldPairs)
-	clear(s.inboundFields)
-	s.inboundAnyValues = s.inboundAnyValues[:0]
+	if len(s.flags) > 0 {
+		clear(s.flags)
+	}
+	if len(s.firstMockHash) > 0 {
+		clear(s.firstMockHash)
+	}
+	if len(s.tokenEndpoints) > 0 {
+		clear(s.tokenEndpoints)
+	}
+	if len(s.firstReqOrder) > 0 {
+		clear(s.firstReqOrder)
+	}
+	if len(s.firstRespOrder) > 0 {
+		clear(s.firstRespOrder)
+	}
+	if len(s.compactCal) > 0 {
+		clear(s.compactCal)
+	}
+	if len(s.answerDates) > 0 {
+		clear(s.answerDates)
+	}
+	if len(s.reqDates) > 0 {
+		clear(s.reqDates)
+	}
+	if len(s.inboundPairs) > 0 {
+		clear(s.inboundPairs)
+	}
+	if len(s.inboundFieldPairs) > 0 {
+		clear(s.inboundFieldPairs)
+	}
+	if len(s.inboundFields) > 0 {
+		clear(s.inboundFields)
+	}
+	if len(s.inboundAnyValues) > 0 {
+		s.inboundAnyValues = s.inboundAnyValues[:0]
+	}
 	s.inboundAnyTruncated = false
-	clear(s.inboundByRec)
-	clear(s.inboundByLive)
-	clear(s.phraseWordFlags)
-	clear(s.phraseWordFirstResp)
-	clear(s.recordedPhrases)
+	if len(s.inboundByRec) > 0 {
+		clear(s.inboundByRec)
+	}
+	if len(s.inboundByLive) > 0 {
+		clear(s.inboundByLive)
+	}
+	if len(s.phraseWordFlags) > 0 {
+		clear(s.phraseWordFlags)
+	}
+	if len(s.phraseWordFirstResp) > 0 {
+		clear(s.phraseWordFirstResp)
+	}
+	if len(s.recordedPhrases) > 0 {
+		clear(s.recordedPhrases)
+	}
 	s.phraseIndexCut = false
 	s.recordedPhraseCut = false
 	s.phraseCutReason = ""
-	clear(s.inboundDays)
+	if len(s.inboundDays) > 0 {
+		clear(s.inboundDays)
+	}
 	s.recordedAt = time.Time{}
 	s.mergeSeq = 0
 	s.mu.Unlock()
@@ -2561,41 +2597,68 @@ func (s *KnownSet) AddRequestScalar(v string) {
 	s.addRecordedBit(trimmed, originBitRecorded)
 }
 
-// AddAnswerScalarAndTokens combines AddAnswerScalar and AddAnswerTokensFromText
-// for decoded DB cells and headers while running phrase indexing only once.
-func (s *KnownSet) AddAnswerScalarAndTokens(v string) {
+func isPlainPhraseScalar(trimmed string) bool {
+	if trimmed == "" || len(trimmed) > MaxGeneratedPhraseLen {
+		return false
+	}
+	if trimmed[0] == '{' || trimmed[0] == '[' || strings.IndexByte(trimmed, '=') >= 0 || looksLikeURLOrForm(trimmed) || looksLikeSQLWithQuotedLiterals(trimmed) {
+		return false
+	}
+	_, isEncoded := decodeJWTOrBase64JSONPayload(trimmed)
+	return !isEncoded
+}
+
+func (s *KnownSet) addScalarAndTokens(v string, isAnswer bool) {
 	if s == nil || s.frozen.Load() || v == "" {
 		return
 	}
 	trimmed := trimASCIIWhitespace(v)
-	if len(trimmed) >= 6 && len(trimmed) <= MaxJWTLen {
-		s.addRecordedBit(trimmed, originBitOutside|originBitRecorded)
+	plainPhrase := isPlainPhraseScalar(trimmed)
+	bit := originBitRecorded
+	if isAnswer {
+		bit = originBitOutside | originBitRecorded
 	}
-	extractKnownTokensWithSkippedDates(v, true, func(tok string) {
-		s.addRecordedBit(tok, originBitOutside|originBitRecorded)
-	}, func(dateTok string) {
-		s.addAnswerDate(dateTok)
-	})
-	s.addPhraseTextOrScalar(v, false, true, false)
+	s.mu.Lock()
+	if !s.frozen.Load() {
+		if len(trimmed) >= 6 && len(trimmed) <= MaxJWTLen {
+			s.addRecordedBitLocked(trimmed, bit)
+		}
+		if isAnswer {
+			extractKnownTokensWithSkippedDates(v, true, func(tok string) {
+				s.addRecordedBitLocked(tok, bit)
+			}, func(dateTok string) {
+				s.addAnswerDateLocked(dateTok)
+			})
+		} else {
+			extractKnownTokensWithSkippedDates(v, true, func(tok string) {
+				s.addRecordedBitLocked(tok, bit)
+			}, func(dateTok string) {
+				s.addRequestDateLocked(dateTok)
+			})
+		}
+		if plainPhrase {
+			batch := phraseHashBatch{bit: bit, locked: true}
+			s.indexPhraseScalarIntoBatch(trimmed, false, isAnswer, !isAnswer, &batch)
+			batch.flushLocked(s)
+		}
+	}
+	s.mu.Unlock()
+	if !plainPhrase && trimmed != "" {
+		s.addPhraseTextOrScalar(v, false, isAnswer, !isAnswer)
+	}
+}
+
+// AddAnswerScalarAndTokens combines AddAnswerScalar and AddAnswerTokensFromText
+// for decoded DB cells and headers while running phrase indexing only once.
+func (s *KnownSet) AddAnswerScalarAndTokens(v string) {
+	s.addScalarAndTokens(v, true)
 }
 
 // AddRequestScalarAndTokens combines AddRequestScalar and
 // AddRequestTokensFromText for decoded DB cells and headers while running
 // phrase indexing only once.
 func (s *KnownSet) AddRequestScalarAndTokens(v string) {
-	if s == nil || s.frozen.Load() || v == "" {
-		return
-	}
-	trimmed := trimASCIIWhitespace(v)
-	if len(trimmed) >= 6 && len(trimmed) <= MaxJWTLen {
-		s.addRecordedBit(trimmed, originBitRecorded)
-	}
-	extractKnownTokensWithSkippedDates(v, true, func(tok string) {
-		s.addRecordedBit(tok, originBitRecorded)
-	}, func(dateTok string) {
-		s.addRequestDate(dateTok)
-	})
-	s.addPhraseTextOrScalar(v, false, false, true)
+	s.addScalarAndTokens(v, false)
 }
 
 // MergeOutsideFrom merges all FromOutside hashes and directed inbound pairs
@@ -4432,11 +4495,32 @@ func looksLikeJSONObjectOrArray(b []byte) bool {
 		(trimmed[0] == '[' && trimmed[len(trimmed)-1] == ']')
 }
 
-func isEnglishMonthName(s string) bool {
+func asciiLowerShort(s string, buf *[9]byte) (string, bool) {
 	if len(s) < 3 || len(s) > 9 {
+		return "", false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x80 {
+			return strings.ToLower(s), true
+		}
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		} else if c < 'a' || c > 'z' {
+			return "", false
+		}
+		buf[i] = c
+	}
+	return string(buf[:len(s)]), true
+}
+
+func isEnglishMonthName(s string) bool {
+	var buf [9]byte
+	low, ok := asciiLowerShort(s, &buf)
+	if !ok {
 		return false
 	}
-	switch strings.ToLower(s) {
+	switch low {
 	case "jan", "feb", "mar", "apr", "may", "jun",
 		"jul", "aug", "sep", "oct", "nov", "dec",
 		"january", "february", "march", "april", "june", "july",
@@ -4447,10 +4531,12 @@ func isEnglishMonthName(s string) bool {
 }
 
 func isEnglishWeekdayName(s string) bool {
-	if len(s) < 3 || len(s) > 9 {
+	var buf [9]byte
+	low, ok := asciiLowerShort(s, &buf)
+	if !ok {
 		return false
 	}
-	switch strings.ToLower(s) {
+	switch low {
 	case "sun", "mon", "tue", "wed", "thu", "fri", "sat",
 		"sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday":
 		return true
@@ -4467,6 +4553,16 @@ func isBareCalendarYear(s string) bool {
 }
 
 func isTimestampOrDateToken(tok string) bool {
+	hasDigit := false
+	for i := 0; i < len(tok); i++ {
+		if tok[i] >= '0' && tok[i] <= '9' {
+			hasDigit = true
+			break
+		}
+	}
+	if !hasDigit {
+		return isEnglishMonthName(tok) || isEnglishWeekdayName(tok)
+	}
 	if isKnownSetSkippedDate(tok) {
 		return true
 	}
@@ -4479,7 +4575,7 @@ func isTimestampOrDateToken(tok string) bool {
 	if _, _, _, _, ok := parseYearISOWeek(tok); ok {
 		return true
 	}
-	if isEnglishMonthName(tok) || isEnglishWeekdayName(tok) || isBareCalendarYear(tok) {
+	if isBareCalendarYear(tok) {
 		return true
 	}
 	_, fmtKind := parseTimestamp(tok, time.UTC)

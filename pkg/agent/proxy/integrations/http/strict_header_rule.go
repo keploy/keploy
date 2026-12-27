@@ -970,7 +970,7 @@ func (h *HTTP) filterLoginWallFits(
 			return nil, nil, models.LoginReadTierRefused
 		}
 	}
-	idx := integrations.LoginWallIndexFor(mockDb, models.HTTP, fits)
+	idx := httpLoginWallIndexFor(mockDb, fits)
 	if idx == nil {
 		if oneLoginTr != nil {
 			var keptNoIdx []*models.Mock

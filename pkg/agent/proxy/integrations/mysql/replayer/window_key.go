@@ -1,10 +1,12 @@
 package replayer
 
 import (
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	// vitesslog must load before any vitess code logs: see that package.
@@ -27,15 +29,21 @@ const (
 )
 
 const (
-	maxMySQLCoarseWinKeyEntries   = 4096
-	maxMySQLCoarseWinKeyBytes     = 2 << 20
-	maxMySQLCoarseWinKeySingleSQL = 16 << 10
+	maxMySQLWindowParsedEntries   = 4096
+	maxMySQLWindowParsedBytes     = 2 << 20
+	maxMySQLWindowParsedSingleSQL = 16 << 10
 )
 
+type mysqlWindowParsedKeys struct {
+	structSig string
+	coarseKey string
+}
+
 var (
-	mysqlCoarseWinKeyMu    sync.RWMutex
-	mysqlCoarseWinKeyCache = make(map[string]string, 256)
-	mysqlCoarseWinKeyBytes int
+	mysqlWindowParsedMu    sync.RWMutex
+	mysqlWindowParsedCache = make(map[string]mysqlWindowParsedKeys, 256)
+	mysqlWindowParsedBytes int
+	mysqlWindowParseCount  atomic.Int64
 )
 
 func init() {
@@ -119,14 +127,14 @@ func mysqlQueryWindowKeys(query string, includeCoarse bool) []string {
 	keys := make([]string, 0, 4)
 	keys = appendKey(keys, winKeyQueryExact+id)
 	keys = appendKey(keys, winKeyQueryMask+maskSQLLiterals(id))
-	if sqlparser.IsDML(id) {
-		if sig, err := getQueryStructureCached(id); err == nil && sig != "" {
-			keys = appendKey(keys, winKeyQueryStruct+sig)
+	isDML := isDMLIdentity(id)
+	if isDML || includeCoarse {
+		pk := mysqlWindowParsedKeysCached(id, isDML)
+		if isDML && pk.structSig != "" {
+			keys = appendKey(keys, winKeyQueryStruct+pk.structSig)
 		}
-	}
-	if includeCoarse {
-		if coarse := mysqlCoarseWindowKeyCached(id); coarse != "" {
-			keys = appendKey(keys, winKeyQueryCoarse+coarse)
+		if includeCoarse && pk.coarseKey != "" {
+			keys = appendKey(keys, winKeyQueryCoarse+pk.coarseKey)
 		}
 	}
 	return keys
@@ -140,70 +148,216 @@ func mysqlExecWindowKeys(query string, includeCoarse bool) []string {
 	keys := make([]string, 0, 4)
 	keys = appendKey(keys, winKeyExecExact+foldKey(id))
 	keys = appendKey(keys, winKeyExecMask+foldKey(maskSQLLiterals(id)))
-	if sqlparser.IsDML(id) {
-		if sig, err := getQueryStructureCached(id); err == nil && sig != "" {
-			keys = appendKey(keys, winKeyExecStruct+sig)
+	isDML := isDMLIdentity(id)
+	if isDML || includeCoarse {
+		pk := mysqlWindowParsedKeysCached(id, isDML)
+		if isDML && pk.structSig != "" {
+			keys = appendKey(keys, winKeyExecStruct+pk.structSig)
 		}
-	}
-	if includeCoarse {
-		if coarse := mysqlCoarseWindowKeyCached(id); coarse != "" {
-			keys = appendKey(keys, winKeyExecCoarse+coarse)
+		if includeCoarse && pk.coarseKey != "" {
+			keys = appendKey(keys, winKeyExecCoarse+pk.coarseKey)
 		}
 	}
 	return keys
 }
 
-// mysqlCoarseWindowKeyCached returns an order-insensitive, table-name-agnostic,
-// literal-masked window key for SELECT, DML, and DDL (CREATE/DROP/TRUNCATE)
-// statements. Used on disk ingest alongside exact/masked keys, and queried on
-// live calls only as a fallback when the primary exact/masked keys miss.
-func mysqlCoarseWindowKeyCached(id string) string {
+// maskSQLForWindowParse rewrites inline literals in a single lexical pass to
+// parseable constant tokens (1 for numeric literals, empty single-quoted
+// strings for string literals, x'00' for hex string literals, b'0' for bit
+// string literals) so the resulting SQL can be parsed once per masked shape
+// and cached safely. Backquoted identifiers and double-quoted tokens are
+// copied verbatim so tokens like ?n/?s or ANSI_QUOTES identifiers are never
+// altered.
+func maskSQLForWindowParse(sql string) string {
+	var b strings.Builder
+	b.Grow(len(sql))
+	var lastByte byte
+	hasLast := false
+	writeByte := func(c byte) {
+		b.WriteByte(c)
+		lastByte = c
+		hasLast = true
+	}
+	writeString := func(s string) {
+		if len(s) == 0 {
+			return
+		}
+		b.WriteString(s)
+		lastByte = s[len(s)-1]
+		hasLast = true
+	}
+
+	for i := 0; i < len(sql); {
+		c := sql[i]
+		switch {
+		case c == '`':
+			j := scanQuoted(sql, i, '`')
+			writeString(sql[i:j])
+			i = j
+
+		case c == '"':
+			j := scanQuoted(sql, i, '"')
+			if j >= i+2 && sql[j-1] == '"' && precededBySQLKeywordFold(sql[:i], "INFILE") {
+				writeString("''")
+				i = j
+				continue
+			}
+			writeString(sql[i:j])
+			i = j
+
+		case (c == 'x' || c == 'X') && i+1 < len(sql) && sql[i+1] == '\'' && (i == 0 || !isIdentByte(sql[i-1])):
+			i = scanQuoted(sql, i+1, '\'')
+			writeString("x'00'")
+
+		case (c == 'b' || c == 'B') && i+1 < len(sql) && sql[i+1] == '\'' && (i == 0 || !isIdentByte(sql[i-1])):
+			i = scanQuoted(sql, i+1, '\'')
+			writeString("b'0'")
+
+		case c == '\'':
+			i = scanQuoted(sql, i, c)
+			writeString("''")
+
+		case c == '/' && i+1 < len(sql) && sql[i+1] == '*':
+			if closeAt := strings.Index(sql[i+2:], "*/"); closeAt >= 0 {
+				end := i + 2 + closeAt + 2
+				writeString(sql[i:end])
+				i = end
+				continue
+			}
+			writeString(sql[i:])
+			i = len(sql)
+
+		case isLineCommentAt(sql, i):
+			if nl := strings.IndexByte(sql[i:], '\n'); nl >= 0 {
+				writeString(sql[i : i+nl+1])
+				i += nl + 1
+			} else {
+				writeString(sql[i:])
+				i = len(sql)
+			}
+
+		case c == '-' && i+2 < len(sql) && sql[i+1] == '.' && sql[i+2] >= '0' && sql[i+2] <= '9' &&
+			isSignedNumericLiteralStart(sql[max(0, i-16):i+1]+"0", i-max(0, i-16)):
+			j := scanNumericLiteral(sql, i+2)
+			if j < len(sql) && isIdentByte(sql[j]) {
+				writeByte(c)
+				i++
+				continue
+			}
+			if hasLast && isIdentByte(lastByte) {
+				writeByte(' ')
+			}
+			writeByte('1')
+			i = j
+
+		case c == '.' && i+1 < len(sql) && sql[i+1] >= '0' && sql[i+1] <= '9' &&
+			(i == 0 || (!isIdentByte(sql[i-1]) && sql[i-1] != '`' && sql[i-1] != ')')):
+			j := scanNumericLiteral(sql, i+1)
+			if j < len(sql) && isIdentByte(sql[j]) {
+				writeByte(c)
+				i++
+				continue
+			}
+			writeByte('1')
+			i = j
+
+		case isSignedNumericLiteralStart(sql, i):
+			j := scanSignedNumericLiteral(sql, i)
+			if j < len(sql) && isIdentByte(sql[j]) {
+				writeByte(c)
+				i++
+				continue
+			}
+			if hasLast && isIdentByte(lastByte) {
+				writeByte(' ')
+			}
+			writeByte('1')
+			i = j
+
+		default:
+			writeByte(c)
+			i++
+		}
+	}
+	return b.String()
+}
+
+// mysqlWindowParsedKeysCached computes and caches both the DML window
+// structure signature (QS/ES) and the order-insensitive, table-name-agnostic
+// coarse window key (QC/EC) from a SINGLE SQL parse of the parseable-masked
+// statement text. Parse errors are cached under the same masked key so
+// unparseable statements are not re-parsed on every recording.
+func mysqlWindowParsedKeysCached(id string, isDML bool) mysqlWindowParsedKeys {
 	if id == "" {
-		return ""
+		return mysqlWindowParsedKeys{}
 	}
 	switch firstASCIIWordUpper(id) {
 	case "SELECT", "INSERT", "UPDATE", "DELETE", "REPLACE", "CREATE", "DROP", "TRUNCATE", "WITH":
 	default:
-		return ""
+		return mysqlWindowParsedKeys{}
 	}
-	mysqlCoarseWinKeyMu.RLock()
-	if cached, hit := mysqlCoarseWinKeyCache[id]; hit {
-		mysqlCoarseWinKeyMu.RUnlock()
+	masked := maskSQLForWindowParse(id)
+	mysqlWindowParsedMu.RLock()
+	if cached, hit := mysqlWindowParsedCache[masked]; hit {
+		mysqlWindowParsedMu.RUnlock()
 		return cached
 	}
-	mysqlCoarseWinKeyMu.RUnlock()
+	mysqlWindowParsedMu.RUnlock()
 
-	coarse := computeMySQLCoarseWindowKey(id)
-	if len(id) <= maxMySQLCoarseWinKeySingleSQL && len(coarse) <= maxMySQLCoarseWinKeySingleSQL {
-		entryBytes := len(id) + len(coarse) + 64
-		mysqlCoarseWinKeyMu.Lock()
-		if _, exists := mysqlCoarseWinKeyCache[id]; !exists {
-			if len(mysqlCoarseWinKeyCache) >= maxMySQLCoarseWinKeyEntries || mysqlCoarseWinKeyBytes+entryBytes > maxMySQLCoarseWinKeyBytes {
-				mysqlCoarseWinKeyCache = make(map[string]string, 256)
-				mysqlCoarseWinKeyBytes = 0
+	parsed := parseMySQLWindowKeys(masked, isDML)
+	if len(masked) <= maxMySQLWindowParsedSingleSQL &&
+		len(parsed.structSig) <= maxMySQLWindowParsedSingleSQL &&
+		len(parsed.coarseKey) <= maxMySQLWindowParsedSingleSQL {
+		entryBytes := len(masked) + len(parsed.structSig) + len(parsed.coarseKey) + 64
+		mysqlWindowParsedMu.Lock()
+		if _, exists := mysqlWindowParsedCache[masked]; !exists {
+			if len(mysqlWindowParsedCache) >= maxMySQLWindowParsedEntries || mysqlWindowParsedBytes+entryBytes > maxMySQLWindowParsedBytes {
+				mysqlWindowParsedCache = make(map[string]mysqlWindowParsedKeys, 256)
+				mysqlWindowParsedBytes = 0
 			}
-			mysqlCoarseWinKeyCache[id] = coarse
-			mysqlCoarseWinKeyBytes += entryBytes
+			mysqlWindowParsedCache[masked] = parsed
+			mysqlWindowParsedBytes += entryBytes
 		}
-		mysqlCoarseWinKeyMu.Unlock()
+		mysqlWindowParsedMu.Unlock()
 	}
-	return coarse
+	return parsed
 }
 
-func computeMySQLCoarseWindowKey(id string) (key string) {
+func parseMySQLWindowKeys(masked string, isDML bool) (res mysqlWindowParsedKeys) {
 	defer func() {
 		if r := recover(); r != nil {
-			key = ""
+			res = mysqlWindowParsedKeys{}
 		}
 	}()
 	p := getReadOnlyParser()
 	if p == nil {
-		return ""
+		return mysqlWindowParsedKeys{}
 	}
-	stmt, err := p.Parse(id)
+	mysqlWindowParseCount.Add(1)
+	stmt, err := p.Parse(masked)
 	if err != nil {
+		return mysqlWindowParsedKeys{}
+	}
+	if isDML {
+		res.structSig = windowASTStructureSig(stmt)
+	}
+	res.coarseKey = computeMySQLCoarseWindowKeyFromStmt(stmt)
+	return res
+}
+
+func windowASTStructureSig(stmt sqlparser.Statement) string {
+	var parts []string
+	err := sqlparser.Walk(func(node sqlparser.SQLNode) (bool, error) {
+		parts = append(parts, reflect.TypeOf(node).String())
+		return true, nil
+	}, stmt)
+	if err != nil || len(parts) == 0 {
 		return ""
 	}
+	return querySigOf(strings.Join(parts, "->"))
+}
+
+func computeMySQLCoarseWindowKeyFromStmt(stmt sqlparser.Statement) (key string) {
 	if c, isCommented := stmt.(sqlparser.Commented); isCommented {
 		c.SetComments(nil)
 	}
@@ -395,7 +549,7 @@ func liveMySQLCoarseWindowKey(req mysql.Request, decodeCtx *wire.DecodeContext) 
 			return ""
 		}
 		id := sqlStatementIdentity(qp.Query)
-		if coarse := mysqlCoarseWindowKeyCached(id); coarse != "" {
+		if coarse := mysqlWindowParsedKeysCached(id, isDMLIdentity(id)).coarseKey; coarse != "" {
 			return winKeyQueryCoarse + coarse
 		}
 	case comStmtExecute:
@@ -408,7 +562,7 @@ func liveMySQLCoarseWindowKey(req mysql.Request, decodeCtx *wire.DecodeContext) 
 			return ""
 		}
 		id := sqlStatementIdentity(q)
-		if coarse := mysqlCoarseWindowKeyCached(id); coarse != "" {
+		if coarse := mysqlWindowParsedKeysCached(id, isDMLIdentity(id)).coarseKey; coarse != "" {
 			return winKeyExecCoarse + coarse
 		}
 	}

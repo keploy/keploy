@@ -453,7 +453,7 @@ func getOrBuildWordSkelRouteSnap(ctx context.Context, mockDb integrations.MockMe
 	}
 
 	var rangeCount int
-	whole, rangeErr := integrations.RangeRecordedSet(mockDb, models.HTTP, func(_ string, load func() (*models.Mock, error)) bool {
+	visitWordOrder := func(_ string, load func() (*models.Mock, error)) bool {
 		if rangeCount&63 == 0 && ctx != nil && ctx.Err() != nil {
 			return false
 		}
@@ -464,7 +464,14 @@ func getOrBuildWordSkelRouteSnap(ctx context.Context, mockDb integrations.MockMe
 		}
 		addMock(m)
 		return true
-	})
+	}
+	var whole bool
+	var rangeErr error
+	if c, ok := mockDb.(integrations.BeforeFirstTestChecker); ok && c.BeforeFirstTest() {
+		whole, rangeErr = integrations.RangeAllRecordedSetRequestsOnly(mockDb, visitWordOrder)
+	} else {
+		whole, rangeErr = integrations.RangeRecordedSetRequestsOnly(mockDb, models.HTTP, visitWordOrder)
+	}
 	if ctx != nil && ctx.Err() != nil {
 		return nil
 	}
@@ -960,7 +967,7 @@ func (h *HTTP) strictReclaimWordStolenMock(
 	var matching []*models.Mock
 	baseOpts, _, _ := httpDynamicValOptions(mockDb)
 	for _, m := range cands {
-		if m == nil || m.Spec.HTTPReq == nil || m.Spec.HTTPResp == nil || hasVariables(m) || models.IsMessageDelivery(m) {
+		if m == nil || m.Spec.HTTPReq == nil || !hasHTTPResponseOrSpilled(m) || hasVariables(m) || models.IsMessageDelivery(m) {
 			continue
 		}
 		if !own(m) {
@@ -1037,8 +1044,11 @@ func (h *HTTP) strictReclaimWordStolenMock(
 					zap.String("mock", best.Name))
 			}
 		}
-		cp := *best
-		return &cp
+		hydrated, respErr := withResponse(best)
+		if respErr != nil || hydrated == nil {
+			continue
+		}
+		return hydrated
 	}
 	return nil
 }

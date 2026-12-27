@@ -138,10 +138,11 @@ func (h *HTTP) MatchRequestShape(ctx context.Context, live, recorded *models.Moc
 // + body. Volatile response headers (Date, etc.) are not part of the value; the
 // body carries the config version/data, so a real change materially alters it.
 func (h *HTTP) ResponseValueKey(m *models.Mock, _ models.AsyncLane) string {
-	if m == nil || m.Spec.HTTPResp == nil {
+	resp := httpRespOf(m)
+	if resp == nil {
 		return ""
 	}
-	return fmt.Sprintf("%d\n%s", m.Spec.HTTPResp.StatusCode, m.Spec.HTTPResp.EffectiveBody())
+	return fmt.Sprintf("%d\n%s", resp.StatusCode, resp.EffectiveBody())
 }
 
 func hostAndPath(r *models.HTTPReq) (host, p string) {

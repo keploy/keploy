@@ -537,7 +537,11 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// exactForCall holds the ONE exact-vs-released decision taken
 				// once at call start on the held store and handed down across
 				// matching, excusals, and mismatch reporting.
-				exactForCall = httpStoreExactMatching(mockDb)
+				exactForCall      = httpStoreExactMatching(mockDb)
+				cachedMissReport  *models.MockMismatchReport
+				refusalCache      *httpRefusalCache
+				refusalCacheKey   [32]byte
+				refusalCacheArmed bool
 			)
 			switch {
 			case provenswitch.ExactMatching() && opts.Learn && !integrations.LearnEnded(mockDb):
@@ -662,7 +666,19 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					headerNoise, bodyNoise, urlNoise = noise.Header, noise.Body, noise.URL
 					input.headerValueOnly = noise.HeaderValueOnly
 				}
-				if exactForCall {
+				if !opts.Learn && !opts.OnMiss.PassesThroughOnMiss() && !isDryMatch(reqCtx) && !envrewrite.Active(reqCtx) && !integrations.LearnEnded(db) &&
+					(!exactForCall || follow.Next == "") {
+					if rk, rc, okRC := httpRefusalCacheKeyFor(db, input, liveDestination(reqCtx, input), exactForCall, outsideForCall, opts, headerNoise, bodyNoise, urlNoise); okRC {
+						if rep, hit := rc.lookup(rk); hit {
+							cachedMissReport = rep
+						} else {
+							refusalCache, refusalCacheKey, refusalCacheArmed = rc, rk, true
+						}
+					}
+				}
+				if cachedMissReport != nil {
+					ok, stub, diag, err = false, nil, nil, nil
+				} else if exactForCall {
 					// On a connection whose once chain is in progress, the
 					// chain's next recording answers the call first when the
 					// call is that recording, whatever the open test owns of
@@ -701,7 +717,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 						}
 					}
 				}
-				if !ok && err == nil {
+				if !ok && err == nil && cachedMissReport == nil {
 					// Under the switch a learned correlation is never switched
 					// off; --mock-noise-detection (and legacy
 					// --schema-noise-detection) is honored by strict matching
@@ -735,6 +751,21 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					if exactForCall && !ok && err == nil && integrations.OwnRepeat(db) {
 						ok, stub, diag, err = h.matchOf(reqCtx, input, db, mockDb, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, false, opts.NoiseStrict(), !opts.DisableStatefulMocks, correlate)
 					}
+					// App-start exact disk lookup fallback when staged RAM pools
+					// were empty (for example after pruning or for legacy recordings
+					// without a stated lifetime kept on disk at startup). Errors
+					// mean "unknown" and fall through without closing the conn.
+					if !ok && err == nil && (diag == nil || (diag.answered == nil && diag.variable == nil)) &&
+						!integrations.LearnEnded(db) && !integrations.MockReplaySession(db) &&
+						h.isHTTPOutsideTestAnyMode(db, mockDb) {
+						if diskHit, diskErr := h.tryFindExactAppStartDiskMock(reqCtx, db, input, liveDestination(reqCtx, input), headerNoise); diskErr != nil {
+							if h.Logger != nil {
+								h.Logger.Debug("app-start exact disk lookup fell through on error", zap.Error(diskErr))
+							}
+						} else if diskHit != nil {
+							ok, stub, diag = true, diskHit, nil
+						}
+					}
 					// Rule A (outside every test, after strict refusal under
 					// KEPLOY_PROVEN=1): take a non-consuming second look with
 					// 3.13.23's selection over visible HTTP recordings without
@@ -742,7 +773,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					// Never override an exhausted cursor walk (diag.answered != nil),
 					// a variable mismatch (diag.variable != nil), or a retry cycle
 					// of a learn round (integrations.LearnEnded).
-					if (exactForCall || (httpStoreExactMatching(db) && outsideForCall && (!integrations.ExactServing(db) || integrations.RecordedWindowScheduleOf(db) != nil))) && !ok && err == nil && (diag == nil || (diag.answered == nil && diag.variable == nil)) && !integrations.LearnEnded(db) && !integrations.MockReplaySession(db) && !hasURLRedaction() && (!provenswitch.On() || integrations.ExactServing(db) || integrations.RecordedWindowScheduleOf(db) != nil) && h.isHTTPOutsideTestAnyMode(db, mockDb) {
+					if (exactForCall || (httpStoreExactMatching(db) && outsideForCall && (!integrations.ExactServing(db) || integrations.RecordedWindowScheduleOf(db) != nil))) && !ok && err == nil && (diag == nil || (diag.answered == nil && diag.variable == nil && !diag.outsidePauseRefused)) && !integrations.LearnEnded(db) && !integrations.MockReplaySession(db) && (!provenswitch.On() || integrations.ExactServing(db) || integrations.RecordedWindowScheduleOf(db) != nil) && h.isHTTPOutsideTestAnyMode(db, mockDb) {
 						strictN := h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db)
 						if picked := h.selectOutsideRuleASecondLookFromStore(reqCtx, input, liveDestination(reqCtx, input), db, strictN, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic); picked != nil {
 							ok, stub, diag = true, picked, nil
@@ -778,19 +809,21 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 			// whose view moved is told neither (-1) and matches none: no
 			// recording of a list that may be of another view answers it
 			// again.
-			if !ok && !ambiguousRedacted {
+			if !ok && !ambiguousRedacted && cachedMissReport == nil {
 				if extra < 0 {
 					extra, extraAt, extraMatched = h.extraCallOf(reqCtx, input, db, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, opts.NoiseDetection(), opts.NoiseStrict(), !opts.DisableMockCorrelation)
 				}
 				if again, yes := integrations.AnswerRepeatRead(db, extraMatched); yes {
-					// One line per read a replay answers once more, as it
-					// answers it: the test, the read as the replay named
-					// it, and how many times the test recorded it.
-					h.Logger.Info("answered a repeated read once more than its test recorded it: the test's mapping names it a read recorded at least twice, every time with one answer",
-						zap.String("test", again.Test), zap.String("call", shapeSummary(request)), utils.PathTagField(models.URLPathTag(ctx, request.Method, request.URL)), zap.String("read", again.Mock.TestModeInfo.ReadMark().Name), zap.Int("recorded", again.Recorded), zap.String("mock", again.Mock.Name))
-					stub, ok, diag, lmiss, repeat = again.Mock, true, nil, nil, true
+					if hydrated, respErr := withResponse(again.Mock); respErr == nil && hydrated != nil && hydrated.Spec.HTTPResp != nil {
+						// One line per read a replay answers once more, as it
+						// answers it: the test, the read as the replay named
+						// it, and how many times the test recorded it.
+						h.Logger.Info("answered a repeated read once more than its test recorded it: the test's mapping names it a read recorded at least twice, every time with one answer",
+							zap.String("test", again.Test), zap.String("call", shapeSummary(request)), utils.PathTagField(models.URLPathTag(ctx, request.Method, request.URL)), zap.String("read", again.Mock.TestModeInfo.ReadMark().Name), zap.Int("recorded", again.Recorded), zap.String("mock", again.Mock.Name))
+						stub, ok, diag, lmiss, repeat = hydrated, true, nil, nil, true
+					}
 				}
-				if !ok && !provenswitch.On() && extra > 0 && len(extraMatched) > 0 && reqCtx.Err() == nil &&
+				if !ok && (!provenswitch.On() || httpExactMatchingSuppressed(db)) && extra > 0 && len(extraMatched) > 0 && reqCtx.Err() == nil &&
 					isReadOnlyHTTPInput(input) {
 					// In default strict mode, an identical repeat of a READ
 					// (GET/HEAD or proven read-only POST such as GraphQL query,
@@ -804,7 +837,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					for _, requireSameHost := range []bool{true, false} {
 						for i := len(extraMatched) - 1; i >= 0; i-- {
 							cand := extraMatched[i]
-							if cand == nil || cand.Spec.HTTPResp == nil || models.IsMessageDelivery(cand) {
+							if cand == nil || !hasHTTPResponseOrSpilled(cand) || models.IsMessageDelivery(cand) {
 								continue
 							}
 							sameHost := sameDestination(liveDest, recordedDestination(cand))
@@ -817,7 +850,11 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 							if !hasVariables(cand) && len(strictDiff(reqCtx, input, liveDest, cand, repeatNoise)) != 0 {
 								continue
 							}
-							stub, ok, diag, lmiss, repeat = cand, true, nil, nil, true
+							hydrated, respErr := withResponse(cand)
+							if respErr != nil || hydrated == nil || hydrated.Spec.HTTPResp == nil {
+								continue
+							}
+							stub, ok, diag, lmiss, repeat = hydrated, true, nil, nil, true
 							break
 						}
 						if ok {
@@ -838,6 +875,45 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 								if hydrated, herr := withResponse(appPrev.answered); herr == nil && hydrated != nil {
 									stub, ok, diag, lmiss, repeat = hydrated, true, nil, nil, true
 								}
+							}
+						}
+					}
+				}
+				if !ok && exactForCall && reqCtx.Err() == nil && !requestHasClockDateOrTime(input) {
+					// An equal read or data-bearing lookup always gets its own
+					// recording, even when an earlier look-alike call in the same
+					// test already consumed it (extraCallOf skips look-alike
+					// claims from extraMatched).
+					bindingStore, testStamp, _ := dynamicValBindingsFor(db)
+					servedTracker := servedInReplayFor(db)
+					if (bindingStore != nil && testStamp != 0) || servedTracker != nil {
+						repeatNoise := h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db)
+						liveDest := liveDestination(reqCtx, input)
+						if stolen := h.findConsumedExactMatch(reqCtx, input, liveDest, db, newStrictSieve(input, repeatNoise), repeatNoise, func(cm *models.Mock) bool {
+							if !hasHTTPResponseOrSpilled(cm) || models.IsMessageDelivery(cm) {
+								return false
+							}
+							if !isReadOnlyHTTPInput(input) && isHTTPDataFreeWrite(input, cm) {
+								return false
+							}
+							if !liveReadHeadersEqual(input.header, cm.Spec.HTTPReq.Header, repeatNoise) {
+								return false
+							}
+							if bindingStore != nil && testStamp != 0 && bindingStore.wasLookalikeClaim(testStamp, cm.Name) {
+								return true
+							}
+							return servedTracker != nil && servedTracker.wasServedByLookalike(cm.Name)
+						}); stolen != nil {
+							if hydrated, respErr := withResponse(stolen); respErr == nil && hydrated != nil && hydrated.Spec.HTTPResp != nil {
+								if !isReadOnlyHTTPInput(input) {
+									if bindingStore != nil && testStamp != 0 {
+										bindingStore.clearLookalikeClaim(testStamp, stolen.Name)
+									}
+									if servedTracker != nil {
+										servedTracker.clearServedByLookalike(stolen.Name)
+									}
+								}
+								stub, ok, diag, lmiss, repeat = hydrated, true, nil, nil, true
 							}
 						}
 					}
@@ -938,176 +1014,196 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				ce.Write(zap.Bool("isMatched", ok), zap.String("mock name", mockNameOf(stub)), zap.Error(err))
 			}
 
+			if ok {
+				bumpHTTPRefusalCacheVersion(db)
+			}
 			if !ok {
-				// Build mismatch report for the user (surfaced in the mismatch
-				// table, the report yaml and `keploy report`). Every read of
-				// it is of the view the call was read in: a full-round call,
-				// which serves from the view in force, reads its miss only in
-				// the view its learn step read, and nothing once a test's
-				// begin or end replaced it, so the miss names no recording of
-				// another test's view, or the pool's, as its closest.
-				db = integrations.DiagnoseInCallView(db)
-				if !ambiguousRedacted && lmiss == nil && exactForCall && bytes.IndexByte(input.body, '[') >= 0 {
-					// A call that came with an array in another order is
-					// unstable_order in every round, not only the full one.
-					// input.body is already decompressed per Content-Encoding
-					// above (the raw wire bytes stay in input.encoded) — the
-					// exact decoded bytes orderMiss -> liveParts -> learn.DecodeJSON
-					// reads. A decoded body without '[' holds no JSON array, so
-					// it cannot be unstable_order and needs no learn-scope read.
-					lmiss = h.orderMiss(reqCtx, input, db, h.newLearnNoise(opts, bodyNoise, urlNoise).withSources(db))
-				}
-				if lmiss != nil {
-					diag = lmiss.diag()
-				}
-				// Under exact serving: one call more than the test recorded?
-				// Any other miss is diagnosed against the test's answered
-				// recordings too (answeredDiag): they are in no read now.
-				// Both read the request's destination as it came (reqCtx): a
-				// reading now would be a use of its connection's container in
-				// the scope open now, the next test's once a test ended.
-				// Where the full round was told already (extra) it read
-				// this same held store: asking again would repeat that
-				// read. A call told neither (-1, its view moved) misses
-				// plainly: no extra call, no recording made elsewhere and
-				// no repeat note are named for it. Asked again on the
-				// call's one hold, it is told neither again: views are
-				// installed new and never again, so a hold that saw its
-				// view move sees it moved from then on.
-				n, nAt := extra, extraAt
-				if ambiguousRedacted {
-					n = 0
-				} else if n < 0 {
-					n, nAt = h.extraCall(reqCtx, input, db, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, opts.NoiseDetection(), opts.NoiseStrict(), !opts.DisableMockCorrelation)
-				}
-				if !ambiguousRedacted && n == 0 && lmiss == nil {
-					// (A learn-step miss names the candidate it refused.)
-					diag = h.answeredDiag(reqCtx, input, db, diag, headerNoise, bodyNoise, urlNoise)
-				}
-				missCtx := withExactMatching(ctx, exactForCall)
-				if noise.HasAbsentHeaderBucket() {
-					missCtx = withAbsentHeaderBucket(missCtx, noise.absentBucket())
-				}
-				report, hint := h.buildHTTPMismatchReportHinted(missCtx, request, input.body, db, nil, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, diag)
-				if hint != "" {
-					report.NextSteps = strings.TrimSpace(report.NextSteps + " " + hint)
-				}
-				if n > 0 && report != nil {
-					report.MissKind, report.Recorded = models.MissExtraCall, n
-					report.SkippedReads = h.skippedReadsOf(reqCtx, input, db, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, opts.NoiseDetection(), opts.NoiseStrict(), !opts.DisableMockCorrelation)
-				}
-				// The miss was decided where the request first read the
-				// round: whether that read found a staging is told from it.
-				integrations.StampMark(report, call)
-				// A call that is a recording made elsewhere (another test's,
-				// or a worker-scope one not reached yet) is named as that
-				// recording: it did not change, so no learn-step reason
-				// explains it.
-				// It is asked of the round the request's first read found it
-				// made in (notOwnedRecording): never a recording that read
-				// held as its view's own, nor one of a set the replay staged
-				// under the request, which the miss then says. A call one
-				// more than the test recorded is named only as an earlier
-				// test's recording, made before the test's own of it
-				// (notOwnedRecordingBefore): the replay passed that test
-				// without the call, which moved here (its first use, with
-				// that test skipped). It stays an extra call. No later
-				// test's recording is named for it, and none when keploy
-				// cannot place the test's own (nAt zero).
-				var elsewhere *models.Mock
-				staged := false
-				if !ambiguousRedacted && report != nil && exactForCall && (n == 0 || !nAt.IsZero()) {
-					elsewhere, staged = notOwnedRecordingBefore(reqCtx, input, db, h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db), call, nAt)
-				} else if report != nil {
-					// A call no lookup is asked for (its view moved, or
-					// keploy cannot place the test's own recording of it)
-					// names no recording made elsewhere, but whether the
-					// replay staged a set under it is no claim about the
-					// test's answered calls: in record's full round its
-					// hold tells it, after the report's reads. A staging
-					// installs a view, so a call held to the view it was
-					// read in is moved by it too.
-					staged = restaged()
-				}
-				// A call identical to one an earlier test made, whose
-				// recording already answered: the application asked again
-				// where its recording did not (models.RepeatNote). In
-				// record's full round the learn step finds no recorded call
-				// of the test for it (unmocked_call), which the note keeps
-				// as judging's code and explains; a learn reason that names
-				// a recorded call of the test the request changed from is
-				// kept as it is. A call made elsewhere keeps that reason and
-				// its closest and gets the note beside it (markRepeat): at
-				// record a test in between refilled the cache with the same
-				// call, which this replay, inside the cache's span there,
-				// never made, so its recording is what the call matches.
-				var earlier integrations.AnsweredCall
-				repeated := false
-				if !ambiguousRedacted && exactForCall && n == 0 && report != nil && (elsewhere != nil || lmiss == nil || lmiss.res.Reason == models.MissUnmockedCall) {
-					earlier, repeated = repeatNoteOf(reqCtx, input, db, h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db), n)
-				}
-				// A call of the test's own that changed (it is no
-				// recording made elsewhere, nor one call more than the test
-				// recorded) names the latest recording another test made of
-				// its method and path before the test's own
-				// (earlierRecording): judging reads whether the replay
-				// skipped that test, whose write the call's change then
-				// likely follows. The miss stays the test's own.
-				var earlierRec *models.Mock
-				if !ambiguousRedacted && elsewhere == nil && !staged && n == 0 && report != nil && exactForCall {
-					earlierRec = earlierRecording(reqCtx, input, db, h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db), call)
-				}
-				// The call's view went after the call was decided: a
-				// test's begin or end replaced it before the miss was
-				// diagnosed, or while it was, between any two of the
-				// reads above. Asked after every one of them, so a move
-				// during them is told too, and then the miss carries
-				// nothing any of them read (viewless): no closest
-				// recording, no diff, no recording made elsewhere, no
-				// earlier test's recording of its method and path, no
-				// repeat note and no next step of a comparison, whichever
-				// view a read was of. Nor does it get its learn step's
-				// reason (learnMiss.explain): that code is judging's class
-				// of a call compared in its view. It gets view_replaced
-				// (models.MissViewReplaced) with the line that says why,
-				// so judging counts it as a miss and record's reason for
-				// the failed test says why. It keeps its kind, and the
-				// count of an extra call, decided before the move. A learn
-				// step's moved miss tells the move itself, with no code.
-				gone := ""
-				if report != nil {
-					gone = integrations.CallViewGoneWhy(db)
-				}
-				if gone != "" {
-					viewless(report)
-					elsewhere, repeated, earlierRec = nil, false, nil
-				}
-				if earlierRec != nil {
-					report.Earlier = earlierRec.Name
-				}
-				if elsewhere != nil && integrations.OwnsStartup(db, call, elsewhere.Name) {
-					// One of the set's plain startup: recordings, which a
-					// call in a test's window is that test's own call of:
-					// made outside every test, not elsewhere.
-					markOutsideTests(report, elsewhere, hint)
-				} else if elsewhere != nil {
-					markNotOwned(report, elsewhere)
-				} else if lmiss != nil {
-					lmiss.explain(report, gone != "")
-				}
-				if staged {
-					report.NextSteps = strings.TrimSpace(report.NextSteps + " " + restagedNote)
-				} else if why := integrations.UnheldWhy(db); why != "" && report != nil {
-					// The store marked the request's round but could not
-					// hold it: its matcher read nothing (HoldToRound).
-					report.NextSteps = strings.TrimSpace(report.NextSteps + " " + why)
-				}
-				if repeated {
-					markRepeat(report, earlier, madeOutsideTests(db, earlier), hint)
-				}
-				if gone != "" && (lmiss == nil || !lmiss.moved) {
-					report.Reason = models.MissViewReplaced
-					report.NextSteps = strings.TrimSpace(report.NextSteps + " " + gone)
+				var (
+					report *models.MockMismatchReport
+					staged bool
+				)
+				if cachedMissReport != nil {
+					report = cachedMissReport
+					integrations.StampMark(report, call)
+				} else {
+					// Build mismatch report for the user (surfaced in the mismatch
+					// table, the report yaml and `keploy report`). Every read of
+					// it is of the view the call was read in: a full-round call,
+					// which serves from the view in force, reads its miss only in
+					// the view its learn step read, and nothing once a test's
+					// begin or end replaced it, so the miss names no recording of
+					// another test's view, or the pool's, as its closest.
+					db = integrations.DiagnoseInCallView(db)
+					if !ambiguousRedacted && lmiss == nil && exactForCall && bytes.IndexByte(input.body, '[') >= 0 {
+						// A call that came with an array in another order is
+						// unstable_order in every round, not only the full one.
+						// input.body is already decompressed per Content-Encoding
+						// above (the raw wire bytes stay in input.encoded) -- the
+						// exact decoded bytes orderMiss -> liveParts -> learn.DecodeJSON
+						// reads. A decoded body without '[' holds no JSON array, so
+						// it cannot be unstable_order and needs no learn-scope read.
+						lmiss = h.orderMiss(reqCtx, input, db, h.newLearnNoise(opts, bodyNoise, urlNoise).withSources(db))
+					}
+					if lmiss != nil {
+						diag = lmiss.diag()
+					}
+					// Under exact serving: one call more than the test recorded?
+					// Any other miss is diagnosed against the test's answered
+					// recordings too (answeredDiag): they are in no read now.
+					// Both read the request's destination as it came (reqCtx): a
+					// reading now would be a use of its connection's container in
+					// the scope open now, the next test's once a test ended.
+					// Where the full round was told already (extra) it read
+					// this same held store: asking again would repeat that
+					// read. A call told neither (-1, its view moved) misses
+					// plainly: no extra call, no recording made elsewhere and
+					// no repeat note are named for it. Asked again on the
+					// call's one hold, it is told neither again: views are
+					// installed new and never again, so a hold that saw its
+					// view move sees it moved from then on.
+					n, nAt := extra, extraAt
+					if ambiguousRedacted {
+						n = 0
+					} else if n < 0 {
+						n, nAt = h.extraCall(reqCtx, input, db, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, opts.NoiseDetection(), opts.NoiseStrict(), !opts.DisableMockCorrelation)
+					}
+					if !ambiguousRedacted && n == 0 && lmiss == nil {
+						// (A learn-step miss names the candidate it refused.)
+						diag = h.answeredDiag(reqCtx, input, db, diag, headerNoise, bodyNoise, urlNoise)
+					}
+					missCtx := withExactMatching(ctx, exactForCall)
+					if noise.HasAbsentHeaderBucket() {
+						missCtx = withAbsentHeaderBucket(missCtx, noise.absentBucket())
+					}
+					var hint string
+					report, hint = h.buildHTTPMismatchReportHinted(missCtx, request, input.body, db, nil, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, diag)
+					if hint != "" {
+						report.NextSteps = strings.TrimSpace(report.NextSteps + " " + hint)
+					}
+					if n > 0 && report != nil {
+						report.MissKind, report.Recorded = models.MissExtraCall, n
+						report.SkippedReads = h.skippedReadsOf(reqCtx, input, db, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, opts.NoiseDetection(), opts.NoiseStrict(), !opts.DisableMockCorrelation)
+					}
+					// The miss was decided where the request first read the
+					// round: whether that read found a staging is told from it.
+					integrations.StampMark(report, call)
+					// A call that is a recording made elsewhere (another test's,
+					// or a worker-scope one not reached yet) is named as that
+					// recording: it did not change, so no learn-step reason
+					// explains it.
+					// It is asked of the round the request's first read found it
+					// made in (notOwnedRecording): never a recording that read
+					// held as its view's own, nor one of a set the replay staged
+					// under the request, which the miss then says. A call one
+					// more than the test recorded is named only as an earlier
+					// test's recording, made before the test's own of it
+					// (notOwnedRecordingBefore): the replay passed that test
+					// without the call, which moved here (its first use, with
+					// that test skipped). It stays an extra call. No later
+					// test's recording is named for it, and none when keploy
+					// cannot place the test's own (nAt zero).
+					var elsewhere *models.Mock
+					staged = false
+					if !ambiguousRedacted && report != nil && exactForCall && (n == 0 || !nAt.IsZero()) {
+						elsewhere, staged = notOwnedRecordingBefore(reqCtx, input, db, h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db), call, nAt)
+					} else if report != nil {
+						// A call no lookup is asked for (its view moved, or
+						// keploy cannot place the test's own recording of it)
+						// names no recording made elsewhere, but whether the
+						// replay staged a set under it is no claim about the
+						// test's answered calls: in record's full round its
+						// hold tells it, after the report's reads. A staging
+						// installs a view, so a call held to the view it was
+						// read in is moved by it too.
+						staged = restaged()
+					}
+					// A call identical to one an earlier test made, whose
+					// recording already answered: the application asked again
+					// where its recording did not (models.RepeatNote). In
+					// record's full round the learn step finds no recorded call
+					// of the test for it (unmocked_call), which the note keeps
+					// as judging's code and explains; a learn reason that names
+					// a recorded call of the test the request changed from is
+					// kept as it is. A call made elsewhere keeps that reason and
+					// its closest and gets the note beside it (markRepeat): at
+					// record a test in between refilled the cache with the same
+					// call, which this replay, inside the cache's span there,
+					// never made, so its recording is what the call matches.
+					var earlier integrations.AnsweredCall
+					repeated := false
+					if !ambiguousRedacted && exactForCall && n == 0 && report != nil && (elsewhere != nil || lmiss == nil || lmiss.res.Reason == models.MissUnmockedCall) {
+						earlier, repeated = repeatNoteOf(reqCtx, input, db, h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db), n)
+					}
+					// A call of the test's own that changed (it is no
+					// recording made elsewhere, nor one call more than the test
+					// recorded) names the latest recording another test made of
+					// its method and path before the test's own
+					// (earlierRecording): judging reads whether the replay
+					// skipped that test, whose write the call's change then
+					// likely follows. The miss stays the test's own.
+					var earlierRec *models.Mock
+					if !ambiguousRedacted && elsewhere == nil && !staged && n == 0 && report != nil && exactForCall {
+						earlierRec = earlierRecording(reqCtx, input, db, h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db), call)
+					}
+					// The call's view went after the call was decided: a
+					// test's begin or end replaced it before the miss was
+					// diagnosed, or while it was, between any two of the
+					// reads above. Asked after every one of them, so a move
+					// during them is told too, and then the miss carries
+					// nothing any of them read (viewless): no closest
+					// recording, no diff, no recording made elsewhere, no
+					// earlier test's recording of its method and path, no
+					// repeat note and no next step of a comparison, whichever
+					// view a read was of. Nor does it get its learn step's
+					// reason (learnMiss.explain): that code is judging's class
+					// of a call compared in its view. It gets view_replaced
+					// (models.MissViewReplaced) with the line that says why,
+					// so judging counts it as a miss and record's reason for
+					// the failed test says why. It keeps its kind, and the
+					// count of an extra call, decided before the move. A learn
+					// step's moved miss tells the move itself, with no code.
+					gone := ""
+					if report != nil {
+						gone = integrations.CallViewGoneWhy(db)
+					}
+					if gone != "" {
+						viewless(report)
+						elsewhere, repeated, earlierRec = nil, false, nil
+					}
+					if earlierRec != nil {
+						report.Earlier = earlierRec.Name
+					}
+					if elsewhere != nil && integrations.OwnsStartup(db, call, elsewhere.Name) {
+						// One of the set's plain startup: recordings, which a
+						// call in a test's window is that test's own call of:
+						// made outside every test, not elsewhere.
+						markOutsideTests(report, elsewhere, hint)
+					} else if elsewhere != nil {
+						markNotOwned(report, elsewhere)
+					} else if lmiss != nil {
+						lmiss.explain(report, gone != "")
+					}
+					if staged {
+						report.NextSteps = strings.TrimSpace(report.NextSteps + " " + restagedNote)
+					} else if why := integrations.UnheldWhy(db); why != "" && report != nil {
+						// The store marked the request's round but could not
+						// hold it: its matcher read nothing (HoldToRound).
+						report.NextSteps = strings.TrimSpace(report.NextSteps + " " + why)
+					}
+					if repeated {
+						markRepeat(report, earlier, madeOutsideTests(db, earlier), hint)
+					}
+					if gone != "" && (lmiss == nil || !lmiss.moved) {
+						report.Reason = models.MissViewReplaced
+						report.NextSteps = strings.TrimSpace(report.NextSteps + " " + gone)
+					}
+					if refusalCacheArmed && refusalCache != nil && !staged && gone == "" &&
+						reqCtx.Err() == nil && ctx.Err() == nil &&
+						!restaged() && integrations.UnheldWhy(db) == "" && !integrations.CallViewMoved(db) &&
+						n == 0 && lmiss == nil && !ambiguousRedacted && report != nil &&
+						(diag == nil || (diag.answered == nil && diag.variable == nil && !diag.outsidePauseRefused)) {
+						refusalCache.store(refusalCacheKey, report)
+					}
 				}
 				// One path tag names the call in the lines below, the error
 				// and the report the console and the report print: the
@@ -1356,11 +1452,12 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 // the connection to close (Connection: close on HTTP/1.1, or HTTP/1.0 without
 // Connection: keep-alive).
 func mockResponseClosesConn(stub *models.Mock) bool {
-	if stub == nil || stub.Spec.HTTPResp == nil {
+	resp := httpRespOf(stub)
+	if resp == nil {
 		return false
 	}
 	var connVal string
-	for k, v := range stub.Spec.HTTPResp.Header {
+	for k, v := range resp.Header {
 		if strings.EqualFold(k, "connection") {
 			connVal = v
 			break
@@ -1369,7 +1466,7 @@ func mockResponseClosesConn(stub *models.Mock) bool {
 	if hasToken([]byte(connVal), "close") {
 		return true
 	}
-	if stub.Spec.HTTPResp.ProtoMajor == 1 && stub.Spec.HTTPResp.ProtoMinor == 0 && !hasToken([]byte(connVal), "keep-alive") {
+	if resp.ProtoMajor == 1 && resp.ProtoMinor == 0 && !hasToken([]byte(connVal), "keep-alive") {
 		return true
 	}
 	return false

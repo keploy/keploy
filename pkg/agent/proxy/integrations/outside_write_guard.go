@@ -16,6 +16,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/models/mysql"
 )
 
 // OutsideWriteDiff describes one difference observed between a live call and a
@@ -499,8 +500,12 @@ type OutsideChangedCallRequest[T any] struct {
 	// omitted in NewOutsidePauseCollector.
 	MockOf func(T) *models.Mock
 
-	// IsUsed optionally reports parser-local usage in addition to the store's
-	// IsRecordingUsed(db, mk) check. May be nil.
+	// IsUsed optionally reports parser-local usage (including any parser-local
+	// concurrent claims) in addition to the store's IsRecordingUsed(db, mk)
+	// check. Parsers using DecideOutsideChangedCallStreamWithFallback or
+	// StreamWindowOutsideChangedCall must report parser-local claims here so a
+	// lost claim race retries rather than being treated as a store refusal.
+	// May be nil.
 	IsUsed func(T) bool
 
 	// Fits reports whether this specific recorded candidate fits the live call
@@ -1131,6 +1136,41 @@ const (
 	// streaming callers exhaust all tracked earlier-pause entries at once.
 	maxStreamRacedTickRetries = 64
 )
+
+var outsideChangedCallStreamWalks atomic.Int64
+
+// OutsideChangedCallStreamWalks returns the cumulative number of streaming
+// passes executed by DecideOutsideChangedCallStreamWithFallback /
+// StreamWindowOutsideChangedCall (diagnostics/parity receipts).
+func OutsideChangedCallStreamWalks() int64 {
+	return outsideChangedCallStreamWalks.Load()
+}
+
+// OutsideReleasedFallback supplies a parser's own released v3.13.23 selection
+// and mark rules so streamed off-heap giant cohorts pick and mark the exact
+// same recording as the in-memory path whenever OutsidePauseCollector returns
+// OutsidePauseAsToday or OutsidePauseFallbackReleased, keeping at most ONE
+// fallback candidate in RAM per pass (no whole-cohort slice allocation).
+type OutsideReleasedFallback[T any] struct {
+	// Eligible reports whether cand may be selected by the parser's released
+	// v3.13.23 chooser (for example: matching login/tenant/database/visibility).
+	// When nil, every candidate with a non-nil MockOf(cand) is eligible.
+	Eligible func(cand T) bool
+	// Better reports whether cand beats current best under the parser's own
+	// released v3.13.23 ordering (never an order invented by the store). When
+	// nil, no released fallback pick is populated on AsToday/FallbackReleased.
+	Better func(cand, best T) bool
+	// AdmitAndMark (optional) atomically claims and marks dec.Mock as used
+	// using the exact same mark rule as the parser's memory path. On
+	// OutsidePauseAsToday and OutsidePauseFallbackReleased, the helper skips
+	// AdmitAndMark whenever req.IsUsed(dec.Candidate) is already true; parsers
+	// should still return true if AdmitAndMark is called on an already-used
+	// recording. Returning false on an unused recording that became used
+	// indicates a concurrent caller won that recording first and triggers a
+	// bounded re-stream retry; returning false while the recording remains
+	// unused (store refusal) stops without repeating the walk.
+	AdmitAndMark func(dec OutsidePauseDecision[T]) bool
+}
 
 type trackedEarlierMock[T any] struct {
 	cand T
@@ -2089,6 +2129,433 @@ func DecideInOpenTestOutsideChangedCallStream[T any](
 	return col.Decide(), nil
 }
 
+// DecideOutsideChangedCallStreamWithFallback evaluates a changed outside write
+// in a single O(1)-memory streaming pass over the whole cohort (gap or open
+// test), applying the unified pause rules for data-carrying answers AND
+// tracking the parser's own released v3.13.23 winner (at most three O(1)
+// candidate slots in memory) for OutsidePauseAsToday and
+// OutsidePauseFallbackReleased. Intended for changed writes only; never use
+// for polls (nothing here waits).
+//
+// On OutsidePauseFallbackReleased, whenever any recording in the shape fits
+// (req.Fits), only fitting recordings may be chosen (preferring the present
+// pause first) so a non-fitting sibling recording (e.g. worker B during A, A, B)
+// is never claimed or marked. Recordings refused by the call's store
+// (RefusesAnswer, e.g. hidden background via HideBackgroundWhen or another
+// test's own recordings after a mid-call test open) are never offered.
+//
+// When a candidate is chosen (Serve, AsToday, or FallbackReleased) and
+// dec.Mock != nil, admits dec.Mock into the resident window via AdmitWindowMock
+// and, when unclaimed, marks it via fb.AdmitAndMark (retrying only on a lost
+// race where another caller claimed it; never fabricating
+// OutsidePauseRefuseAllUsed on retry exhaustion or looping on a store refusal).
+func DecideOutsideChangedCallStreamWithFallback[T any](
+	db MockMemDb,
+	inOpenTest bool,
+	req OutsideChangedCallRequest[T],
+	fb OutsideReleasedFallback[T],
+	stream func(add func(T)) error,
+) (OutsidePauseDecision[T], error) {
+	if stream == nil || req.MockOf == nil {
+		return OutsidePauseDecision[T]{
+			Action:       OutsidePauseAsToday,
+			CurrentPause: -1,
+		}, nil
+	}
+	bypass := outsideGuardBypassed(db) || len(req.Diffs) == 0
+	isUsedCand := func(c T, mk *models.Mock) bool {
+		return (req.IsUsed != nil && req.IsUsed(c)) || IsRecordingUsed(db, mk)
+	}
+	var lostByName map[string]T
+	for attempt := 0; attempt <= maxStreamRacedTickRetries; attempt++ {
+		outsideChangedCallStreamWalks.Add(1)
+		var (
+			curFitsKnown bool
+			curFitsVal   bool
+		)
+		evalFits := func(c T) bool {
+			if !curFitsKnown {
+				curFitsVal = req.Fits(c)
+				curFitsKnown = true
+			}
+			return curFitsVal
+		}
+		colReq := req
+		if req.Fits != nil {
+			colReq.Fits = evalFits
+		}
+		var col *OutsidePauseCollector[T]
+		if !bypass {
+			if inOpenTest {
+				col = NewInOpenTestOutsidePauseCollector(db, colReq)
+			} else {
+				col = NewOutsidePauseCollector(db, colReq)
+			}
+		}
+		var (
+			bestReleased               T
+			hasBestReleased            bool
+			bestLostUsedReleased       T
+			hasBestLostUsedReleased    bool
+			bestFittingReleased        T
+			hasBestFittingReleased     bool
+			bestPresentFittingReleased T
+			hasBestPresentFitting      bool
+			anyFittingSeen             bool
+		)
+		trackReleased := fb.Better != nil
+		curPause := -1
+		var sched *models.WindowSchedule
+		hasSchedule := false
+		if col != nil && col.hasSchedule {
+			curPause = col.curPause
+			sched = col.sched
+			hasSchedule = true
+		}
+		var sawLost map[string]struct{}
+		if len(lostByName) > 0 {
+			sawLost = make(map[string]struct{}, len(lostByName))
+		}
+		feedCand := func(cand T) {
+			mk := req.MockOf(cand)
+			if mk == nil {
+				return
+			}
+			// Never feed or select recordings refused by the call's store
+			// (e.g. hidden background via HideBackgroundWhen / HideBackgroundForCall
+			// or another test's own recordings after a mid-call test open).
+			if RefusesAnswer(db, mk) {
+				return
+			}
+			curFitsKnown = false
+			curFitsVal = false
+			isLost := false
+			if lostByName != nil && mk.Name != "" {
+				if _, tracked := lostByName[mk.Name]; tracked {
+					isLost = true
+					if sawLost != nil {
+						sawLost[mk.Name] = struct{}{}
+					}
+				}
+			}
+			if col != nil {
+				col.Add(cand)
+			}
+			// Never re-select a candidate that already lost an atomic claim on
+			// an earlier attempt for bestReleased (even if fb.Better does not
+			// filter IsUsed), while keeping it in col.Add for shape classification.
+			// For fitting fallback slots, allow an already-used lost candidate so
+			// two concurrent callers racing on a worker's sole fitting recording
+			// still let the second caller repeat it via skipMark without claiming
+			// another worker's recording.
+			if trackReleased && (fb.Eligible == nil || fb.Eligible(cand)) {
+				if !isLost {
+					if !hasBestReleased || fb.Better(cand, bestReleased) {
+						bestReleased = cand
+						hasBestReleased = true
+					}
+				} else if isUsedCand(cand, mk) {
+					// Fallback ONLY when no non-lost candidate exists (e.g. two
+					// callers racing on a sole recording of an AsToday or
+					// Fits=false FallbackReleased shape): lets the loser repeat
+					// the now-used sole recording via skipMark instead of nil.
+					if !hasBestLostUsedReleased || fb.Better(cand, bestLostUsedReleased) {
+						bestLostUsedReleased = cand
+						hasBestLostUsedReleased = true
+					}
+				}
+				if col != nil && !col.inTestRefuse && req.Fits != nil && evalFits(cand) {
+					anyFittingSeen = true
+					if !isLost || isUsedCand(cand, mk) {
+						if !hasBestFittingReleased || fb.Better(cand, bestFittingReleased) {
+							bestFittingReleased = cand
+							hasBestFittingReleased = true
+						}
+						if hasSchedule && sched != nil && curPause >= 0 {
+							if recPause, placed := RecordingPauseIndex(sched, mk); placed && recPause == curPause {
+								if !hasBestPresentFitting || fb.Better(cand, bestPresentFittingReleased) {
+									bestPresentFittingReleased = cand
+									hasBestPresentFitting = true
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		err := stream(feedCand)
+		if err != nil {
+			return OutsidePauseDecision[T]{}, err
+		}
+		for name, cand := range lostByName {
+			if _, seen := sawLost[name]; !seen {
+				feedCand(cand)
+			}
+		}
+		var dec OutsidePauseDecision[T]
+		racedTick := false
+		if col == nil {
+			dec = OutsidePauseDecision[T]{
+				Action:       OutsidePauseAsToday,
+				CurrentPause: -1,
+			}
+		} else {
+			dec, racedTick = col.decideInternal()
+		}
+		if racedTick && attempt < maxStreamRacedTickRetries {
+			continue
+		}
+		pickedOtherPauseFit := false
+		switch dec.Action {
+		case OutsidePauseRefuse:
+			return dec, nil
+		case OutsidePauseAsToday:
+			if hasBestReleased {
+				dec.Candidate = bestReleased
+				dec.Mock = req.MockOf(bestReleased)
+			} else if hasBestLostUsedReleased {
+				dec.Candidate = bestLostUsedReleased
+				dec.Mock = req.MockOf(bestLostUsedReleased)
+			}
+		case OutsidePauseFallbackReleased:
+			if anyFittingSeen {
+				// Fits-only choice: when any eligible recording in the shape
+				// fits, never fall back to a non-fitting sibling (e.g. worker B
+				// during A, A, B). Prefer a fitting recording from the present
+				// pause first so later pauses retain their own unused recordings.
+				if hasBestPresentFitting {
+					dec.Candidate = bestPresentFittingReleased
+					dec.Mock = req.MockOf(bestPresentFittingReleased)
+				} else if hasBestFittingReleased {
+					dec.Candidate = bestFittingReleased
+					dec.Mock = req.MockOf(bestFittingReleased)
+					if col != nil && col.totalCount >= 2 && hasSchedule {
+						pickedOtherPauseFit = true
+					}
+				}
+			} else if hasBestReleased {
+				dec.Candidate = bestReleased
+				dec.Mock = req.MockOf(bestReleased)
+			} else if hasBestLostUsedReleased {
+				dec.Candidate = bestLostUsedReleased
+				dec.Mock = req.MockOf(bestLostUsedReleased)
+			}
+		}
+		if dec.Mock != nil {
+			if admErr := AdmitWindowMock(db, dec.Mock); admErr != nil {
+				return OutsidePauseDecision[T]{}, admErr
+			}
+			// On AsToday and FallbackReleased, an already-used repeat (or a
+			// cross-pause fitting repeat on a scheduled multi-recording shape)
+			// answers directly without calling AdmitAndMark so nothing is
+			// claimed or double-retried.
+			alreadyUsed := isUsedCand(dec.Candidate, dec.Mock)
+			skipMark := (dec.Action == OutsidePauseAsToday || dec.Action == OutsidePauseFallbackReleased) &&
+				(alreadyUsed || pickedOtherPauseFit)
+			if !skipMark && fb.AdmitAndMark != nil && !fb.AdmitAndMark(dec) {
+				// Distinguish a genuine lost race (another caller claimed/used
+				// dec.Candidate via parser-local IsUsed or store IsRecordingUsed,
+				// or req.IsUsed is nil) from a store refusal of an unused
+				// recording (e.g. hidden background or settled mid-call test
+				// open). Never loop 65 full walks on a refused unused mock.
+				if req.IsUsed != nil && !isUsedCand(dec.Candidate, dec.Mock) {
+					return OutsidePauseDecision[T]{
+						Action:         OutsidePauseAsToday,
+						AnswersHasData: dec.AnswersHasData,
+						CurrentPause:   dec.CurrentPause,
+					}, nil
+				}
+				if attempt < maxStreamRacedTickRetries {
+					if dec.Mock.Name != "" {
+						if lostByName == nil {
+							lostByName = make(map[string]T, 4)
+						}
+						lostByName[dec.Mock.Name] = dec.Candidate
+					}
+					continue
+				}
+				// Retry limit exhausted: never fabricate OutsidePauseRefuseAllUsed
+				// (not on the closed refusal list). Answer AsToday/FallbackReleased
+				// without marking; fall back to empty AsToday on Serve.
+				if dec.Action == OutsidePauseAsToday || dec.Action == OutsidePauseFallbackReleased {
+					return dec, nil
+				}
+				return OutsidePauseDecision[T]{
+					Action:         OutsidePauseAsToday,
+					AnswersHasData: dec.AnswersHasData,
+					CurrentPause:   dec.CurrentPause,
+				}, nil
+			}
+		}
+		return dec, nil
+	}
+	return OutsidePauseDecision[T]{
+		Action:       OutsidePauseAsToday,
+		CurrentPause: -1,
+	}, nil
+}
+
+// ResidentOutsideStagedRanger visits all staged resident outside-pool
+// recordings of kind (including already-used recordings, and including
+// background-pool / worker recordings visible inside an open test) without
+// promoting off-heap recordings into memory. StreamWindowOutsideChangedCall
+// uses it so resident or previously admitted recordings that OutsideTestPool
+// omits as spent are never lost from shape classification or fallback walks.
+type ResidentOutsideStagedRanger interface {
+	RangeResidentOutsideStaged(kind models.Kind, visit func(*models.Mock) bool)
+}
+
+func unwrapResidentOutsideStagedRanger(db MockMemDb) ResidentOutsideStagedRanger {
+	type baseProvider interface{ BaseMockDb() MockMemDb }
+	for depth := 0; db != nil && depth < maxPauseUnwrapDepth; depth++ {
+		if r, ok := db.(ResidentOutsideStagedRanger); ok {
+			return r
+		}
+		var next MockMemDb
+		// Peel one wrapper layer at a time (BaseMockDb before RootMockMemDb)
+		// so scopedMockDb and heldScope are never bypassed by jumping straight
+		// to the root MockManager.
+		if bp, ok := db.(baseProvider); ok {
+			next = bp.BaseMockDb()
+		}
+		if next == nil || next == db {
+			if u, ok := db.(rootMockMemDbUnwrapper); ok {
+				next = u.RootMockMemDb()
+			}
+		}
+		if next == nil || next == db {
+			return nil
+		}
+		db = next
+	}
+	return nil
+}
+
+// RangeResidentOutsideStaged invokes ResidentOutsideStagedRanger on db (if
+// implemented by db or an immediate wrapper) without promoting off-heap mocks.
+func RangeResidentOutsideStaged(db MockMemDb, kind models.Kind, visit func(*models.Mock) bool) {
+	if visit == nil {
+		return
+	}
+	if ranger := unwrapResidentOutsideStagedRanger(db); ranger != nil {
+		ranger.RangeResidentOutsideStaged(kind, visit)
+	}
+}
+
+// StreamWindowOutsideChangedCall is the single shared off-heap fallback walk
+// for all request-key-paged parsers when a changed write fits no exact
+// recording on a giant (>4,096) differing cohort. Intended for changed writes
+// only; never use for polls (nothing here waits).
+//
+// It feeds any already-resident candidates first (plus any staged resident
+// recordings omitted as spent by OutsideTestPool via
+// ResidentOutsideStagedRanger), then streams the remaining off-heap staged
+// cohort via StreamWindowOffHeapCohortStaged in bounded chunks (keeping O(1)
+// fallback memory: bounded released slots, O(resident) dedup map, plus
+// OutsidePauseCollector's fixed slots), and finally re-runs
+// ResidentOutsideStagedRanger once so any recording admitted concurrently by
+// another caller mid-stream is never missed.
+//
+// Caller contract for wrap: RangeResidentOutsideStaged visits every resident
+// staged recording of kind regardless of keys, so wrap MUST reject recordings
+// belonging to other shapes/keys (returning zero, false).
+func StreamWindowOutsideChangedCall[T any](
+	db MockMemDb,
+	kind models.Kind,
+	keys []string,
+	chunkSize int,
+	inOpenTest bool,
+	resident []T,
+	req OutsideChangedCallRequest[T],
+	fb OutsideReleasedFallback[T],
+	wrap func(*models.Mock) (T, bool),
+) (OutsidePauseDecision[T], error) {
+	if req.MockOf == nil || wrap == nil {
+		return OutsidePauseDecision[T]{
+			Action:       OutsidePauseAsToday,
+			CurrentPause: -1,
+		}, nil
+	}
+	if chunkSize <= 0 {
+		chunkSize = 256
+	}
+	ranger := unwrapResidentOutsideStagedRanger(db)
+	return DecideOutsideChangedCallStreamWithFallback(db, inOpenTest, req, fb, func(add func(T)) error {
+		// residentSeen tracks ONLY the small O(resident) set (resident +
+		// RangeResidentOutsideStaged). Off-heap chunks only check membership
+		// without inserting into residentSeen so giant 6,000-30,000 off-heap
+		// cohorts keep strict O(1) extra memory (StreamWindowOffHeapCohortStaged
+		// already deduplicates global indexes via slices.Compact).
+		var residentSeen map[string]struct{}
+		markResidentSeen := func(name string) bool {
+			if name == "" {
+				return false
+			}
+			if residentSeen == nil {
+				residentSeen = make(map[string]struct{}, len(resident)+8)
+			}
+			if _, dup := residentSeen[name]; dup {
+				return true
+			}
+			residentSeen[name] = struct{}{}
+			return false
+		}
+		for i := range resident {
+			if mk := req.MockOf(resident[i]); mk != nil && mk.Name != "" {
+				markResidentSeen(mk.Name)
+			}
+			add(resident[i])
+		}
+		if ranger != nil {
+			ranger.RangeResidentOutsideStaged(kind, func(mk *models.Mock) bool {
+				if mk == nil || markResidentSeen(mk.Name) {
+					return true
+				}
+				if cand, ok := wrap(mk); ok {
+					add(cand)
+				}
+				return true
+			})
+		}
+		if len(keys) == 0 {
+			return nil
+		}
+		if err := StreamWindowOffHeapCohortStaged(db, kind, keys, chunkSize, func(chunk []*models.Mock) bool {
+			for _, mk := range chunk {
+				if mk == nil {
+					continue
+				}
+				if residentSeen != nil && mk.Name != "" {
+					if _, dup := residentSeen[mk.Name]; dup {
+						continue
+					}
+				}
+				if cand, ok := wrap(mk); ok {
+					add(cand)
+				}
+			}
+			return true
+		}); err != nil {
+			return err
+		}
+		// Re-run the resident ranger once after the off-heap stream so any
+		// recording admitted by a concurrent caller during the stream (which
+		// StreamWindowOffHeapCohortStaged skips once resident) is still seen.
+		if ranger != nil {
+			ranger.RangeResidentOutsideStaged(kind, func(mk *models.Mock) bool {
+				if mk == nil || markResidentSeen(mk.Name) {
+					return true
+				}
+				if cand, ok := wrap(mk); ok {
+					add(cand)
+				}
+				return true
+			})
+		}
+		return nil
+	})
+}
+
 // maxAnswerCompareBytes caps structured parsing of huge answers so a 1 MB+
 // payload never causes quadratic work; unequal payloads above this cap fail
 // safe as carrying data.
@@ -2683,6 +3150,216 @@ func mocksAnswerEqualApartFromTimes(a, b *models.Mock) bool {
 		kind = ""
 	}
 	return mocksAnswerEqualApartFromTimesForKind(kind, a, b)
+}
+
+// isReceiptOnlyWriteMock reports whether mk's recorded write response carries
+// ONLY a server acknowledgement/receipt (no application data such as an ID,
+// counter, sequential path, or payload). Fails closed (returns false) on
+// spilled responses, faults, non-2xx statuses, unknown binary payloads, or any
+// non-receipt field.
+func isReceiptOnlyWriteMock(mk *models.Mock) bool {
+	if mk == nil || mk.HasSpilledResponse() || mk.Spec.Fault != nil {
+		return false
+	}
+	at := models.PlaceOf(mk)
+	kind := OutsideAnswerKindForMock(mk)
+	if mk.Spec.HTTPResp != nil {
+		resp := mk.Spec.HTTPResp
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return false
+		}
+		return isReceiptOnlyTextBody(kind, []byte(resp.Body), at)
+	}
+	if mk.Spec.HTTP2Resp != nil {
+		resp := mk.Spec.HTTP2Resp
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return false
+		}
+		return isReceiptOnlyTextBody(kind, []byte(resp.Body), at)
+	}
+	if mk.Spec.GRPCResp != nil {
+		resp := mk.Spec.GRPCResp
+		if st := strings.TrimSpace(resp.Headers.PseudoHeaders["grpc-status"]); st != "" && st != "0" {
+			return false
+		}
+		if st := strings.TrimSpace(resp.Headers.OrdinaryHeaders["grpc-status"]); st != "" && st != "0" {
+			return false
+		}
+		return isReceiptOnlyTextBody(kind, []byte(resp.Body.DecodedData), at)
+	}
+	if len(mk.Spec.MySQLResponses) == 1 {
+		switch pkt := mk.Spec.MySQLResponses[0].Message.(type) {
+		case *mysql.OKPacket:
+			return pkt != nil && pkt.LastInsertID == 0
+		case mysql.OKPacket:
+			return pkt.LastInsertID == 0
+		}
+		return false
+	}
+	if mk.Spec.PostgresV3 != nil && mk.Spec.PostgresV3.Query != nil && mk.Spec.PostgresV3.Query.Response != nil {
+		resp := mk.Spec.PostgresV3.Query.Response
+		return resp.CommandComplete != "" && resp.Error == nil && resp.CopyOut == nil &&
+			len(resp.RowDescription) == 0 && len(resp.Rows) == 0
+	}
+	if len(mk.Spec.MongoResponses) == 1 {
+		if opMsg, ok := mongoOpMessageValue(mk.Spec.MongoResponses[0].Message); ok && len(opMsg.Sections) == 1 {
+			return isMongoReceiptOnlySection(opMsg.Sections[0], at)
+		}
+		return false
+	}
+	if len(mk.Spec.GenericResponses) == 1 && len(mk.Spec.GenericResponses[0].Message) == 1 {
+		msg := mk.Spec.GenericResponses[0].Message[0]
+		if msg.Type == models.String {
+			switch kind {
+			case OutsideAnswerKindRedis:
+				return msg.Data == "+OK\r\n"
+			case OutsideAnswerKindMemcached:
+				return msg.Data == "STORED\r\n" || msg.Data == "DELETED\r\n" || msg.Data == "TOUCHED\r\n"
+			}
+		}
+	}
+	return false
+}
+
+func isMongoReceiptOnlySection(sec string, at time.Time) bool {
+	i := strings.Index(sec, "{")
+	j := strings.LastIndex(sec, "}")
+	if i < 0 || j <= i {
+		return false
+	}
+	inner := sec[i : j+1]
+	// Unwrap "{ SectionSingle msg: { ... } }" wrapper if present.
+	if strings.Contains(inner, "SectionSingle msg:") {
+		if k := strings.Index(inner, "SectionSingle msg:"); k >= 0 {
+			sub := strings.TrimSpace(inner[k+len("SectionSingle msg:"):])
+			sub = strings.TrimSuffix(strings.TrimSpace(sub), "}")
+			inner = strings.TrimSpace(sub)
+		}
+	}
+	if len(inner) == 0 || len(inner) > maxAnswerCompareBytes || inner[0] != '{' {
+		return false
+	}
+	jv, ok := decodeJSONNumberValue([]byte(inner))
+	if !ok {
+		return false
+	}
+	obj, ok := jv.(map[string]any)
+	if !ok || len(obj) == 0 {
+		return false
+	}
+	if hasPayloadReceiptFields(OutsideAnswerKindMongo) {
+		if stripped, okMap := stripServerReceiptFields(OutsideAnswerKindMongo, obj).(map[string]any); okMap {
+			obj = stripped
+		}
+	}
+	hasAck := false
+	for k, val := range obj {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		switch lk {
+		case "ok", "acknowledged":
+			hasAck = true
+		case "n", "nmodified", "updatedexisting":
+			// Plain row-count / modified flag receipt fields.
+		default:
+			if !jsonValueCarriesOnlyReceipt(val, at, 1) {
+				return false
+			}
+		}
+	}
+	return hasAck
+}
+
+func isReceiptOnlyTextBody(kind OutsideAnswerKind, body []byte, at time.Time) bool {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return true
+	}
+	if len(trimmed) > maxAnswerCompareBytes || !utf8.Valid(trimmed) || hasBinaryControlByte(trimmed) {
+		return false
+	}
+	s := string(trimmed)
+	lower := strings.ToLower(s)
+	switch lower {
+	case "ok", "accepted", "created", "true", "{}", "null":
+		return true
+	}
+	if strings.HasPrefix(lower, "ok ") {
+		rest := strings.TrimSpace(s[3:])
+		if rest != "" && isReceiptTimestampString(rest, at) {
+			return true
+		}
+	}
+	if trimmed[0] == '{' {
+		if jv, ok := decodeJSONNumberValue(trimmed); ok {
+			if hasPayloadReceiptFields(kind) {
+				jv = stripServerReceiptFields(kind, jv)
+			}
+			return jsonValueCarriesOnlyReceipt(jv, at, 0)
+		}
+	}
+	if kind == OutsideAnswerKindSQS && trimmed[0] == '<' {
+		stripped := stripXMLReceiptElements(kind, s)
+		if strings.Contains(stripped, "<SendMessageResponse") || strings.Contains(stripped, "<DeleteMessageResponse") {
+			return !strings.Contains(stripped, "<Error")
+		}
+	}
+	return false
+}
+
+func jsonValueCarriesOnlyReceipt(v any, at time.Time, depth int) bool {
+	if depth > 8 {
+		return false
+	}
+	switch tv := v.(type) {
+	case map[string]any:
+		for k, val := range tv {
+			lk := strings.ToLower(strings.TrimSpace(k))
+			if isOutsideUserDataContainerKey(lk) {
+				return false
+			}
+			switch sv := val.(type) {
+			case string:
+				lsv := strings.ToLower(strings.TrimSpace(sv))
+				if lsv == "" || lsv == "ok" || lsv == "accepted" || lsv == "created" || lsv == "success" {
+					if lk == "status" || lk == "ok" || lk == "result" || lk == "state" || lk == "message" {
+						continue
+					}
+				}
+				if isReceiptTimestampString(sv, at) {
+					continue
+				}
+				return false
+			case bool:
+				if lk == "ok" || lk == "success" || lk == "accepted" {
+					continue
+				}
+				return false
+			case map[string]any:
+				if !jsonValueCarriesOnlyReceipt(sv, at, depth+1) {
+					return false
+				}
+			default:
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func isReceiptTimestampString(s string, at time.Time) bool {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return false
+	}
+	if isExplicitFormattedTimestamp(s) {
+		return true
+	}
+	if !at.IsZero() && isClockTimestampDiff("", s, at, at.UTC().Format(time.RFC3339Nano), at) {
+		return true
+	}
+	return false
 }
 
 func mocksAnswerEqualApartFromTimesForKind(kind OutsideAnswerKind, a, b *models.Mock) bool {

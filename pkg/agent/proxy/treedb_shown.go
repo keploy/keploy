@@ -216,15 +216,16 @@ const maxTreeSharedShown = 64
 // subtracting a specific test's own held mocks (v.holds), derived replacements
 // (v.sourcesReplaced), and dynamic spends/uses.
 type treeShownKey struct {
-	kind     string
-	windowed bool
-	worker   *reachedWorker
-	bg       *backgroundState
-	bgIn     *backgroundInstall
-	declared *poolSlice
-	pool     *poolSlice
-	rulesGen uint64
-	proven   bool
+	kind           string
+	windowed       bool
+	worker         *reachedWorker
+	bg             *backgroundState
+	bgIn           *backgroundInstall
+	declared       *poolSlice
+	pool           *poolSlice
+	rulesGen       uint64
+	proven         bool
+	appStartCutoff int64
 }
 
 type treeUnionKey struct {
@@ -461,6 +462,9 @@ func (v *exactView) sharedShownKey(kind string) (treeShownKey, bool) {
 		}
 	} else {
 		k.pool = v.poolSrc
+		if v.atAppStart && v.startSchedule.Len() > 0 {
+			k.appStartCutoff = v.startSchedule.Window(0).Start.UnixNano()
+		}
 	}
 	return k, true
 }
@@ -549,8 +553,31 @@ func (db *TreeDb) buildSharedShownLocked(key treeShownKey) {
 		startupOwned = key.bgIn.startup
 	}
 
+	var appStartCutoff time.Time
+	var hasSessionCalls, hasStagedAtStaging, hasCarryOver bool
+	if key.appStartCutoff != 0 {
+		appStartCutoff = time.Unix(0, key.appStartCutoff)
+		hasSessionCalls = models.SessionCallsDeclared()
+		hasStagedAtStaging = models.StagedAtStagingRegistered()
+		hasCarryOver = models.CarryOverRegistered()
+	}
+	isReusableWorker := func(mk *models.Mock) bool {
+		if mk == nil || key.worker == nil {
+			return false
+		}
+		if _, ok := key.worker.reusable[mk.Name]; ok && !models.IsMessageDelivery(mk) {
+			return true
+		}
+		_, ok := key.worker.reusableRules[mk.Name]
+		return ok && !models.IsMessageDelivery(mk)
+	}
+
 	checkLive := db.hasDeletes
 	sharesRest := func(mk *models.Mock) (shares, isWorker bool) {
+		if !appStartCutoff.IsZero() && !isReusableWorker(mk) &&
+			isLaterPauseAtCutoffFast(mk, appStartCutoff, hasSessionCalls, hasStagedAtStaging, hasCarryOver) {
+			return false, false
+		}
 		if inWorker(mk.Name) {
 			return true, true
 		}
@@ -838,6 +865,9 @@ func (v *exactView) sharesRest(mk *models.Mock) bool {
 // test's derived mocks replace (exactView.sourcesReplaced).
 func (v *exactView) sharesRestTo(mk *models.Mock, windowed bool) bool {
 	if _, gone := v.sourcesReplaced[mk.Name]; gone {
+		return false
+	}
+	if !windowed && !v.isReusableWorkerMock(mk) && v.isLaterPauseAtAppStart(mk) {
 		return false
 	}
 	if v.isWorker(mk.Name) {

@@ -685,6 +685,18 @@ func (s *OriginIndexSnapshot) PhraseCutReason() string {
 	return s.firstPhraseCutReason
 }
 
+type originExtractSlot struct {
+	reqKS       *dynamicval.KnownSet
+	respKS      *dynamicval.KnownSet
+	bodySkipped bool
+	hydrateErr  error
+}
+
+type originBatchWorker struct {
+	memo  *dynamicval.ScalarTokenMemo
+	slots []originExtractSlot
+}
+
 // OriginIndexBuilder incrementally constructs a set-wide origin index as
 // decoded recordings pass through ingest (StoreMocks, StoreMocksStream,
 // StoreMocksBatch/CommitStoreMocks) or a fallback RangeAllRecordedSet scan.
@@ -695,6 +707,8 @@ type OriginIndexBuilder struct {
 	ks                   *dynamicval.KnownSet
 	reqScratch           *dynamicval.KnownSet
 	respScratch          *dynamicval.KnownSet
+	headerMemo           *dynamicval.ScalarTokenMemo
+	batchWorkers         []originBatchWorker
 	seenNames            map[[16]byte]struct{}
 	seq                  int64
 	skippedBodies        []string
@@ -727,6 +741,7 @@ func NewOriginIndexBuilderWithLimit(maxBuildBytes int64) *OriginIndexBuilder {
 		ks:            dynamicval.NewKnownSet(),
 		reqScratch:    dynamicval.NewKnownSet(),
 		respScratch:   dynamicval.NewKnownSet(),
+		headerMemo:    dynamicval.NewScalarTokenMemo(),
 		maxBuildBytes: maxBuildBytes,
 		done:          make(chan struct{}),
 	}
@@ -744,6 +759,9 @@ func (b *OriginIndexBuilder) estimatedBuildBytesLocked() int64 {
 	if b.ks != nil {
 		n += b.ks.EstimatedBuildBytes()
 	}
+	if b.headerMemo != nil {
+		n += b.headerMemo.EstimatedBytes()
+	}
 	n += int64(len(b.seenNames)) * 32
 	n += int64(cap(b.skippedBodies)) * 16
 	return n
@@ -757,6 +775,8 @@ func (b *OriginIndexBuilder) releaseBuildTablesLocked() {
 	b.ks = nil
 	b.reqScratch = nil
 	b.respScratch = nil
+	b.headerMemo = nil
+	b.batchWorkers = nil
 	b.seenNames = nil
 	b.skippedBodies = nil
 }
@@ -769,6 +789,8 @@ func (b *OriginIndexBuilder) tripBudgetExceededLocked() {
 	// known-value checks on values indexed before the cap tripped.
 	b.reqScratch = nil
 	b.respScratch = nil
+	b.headerMemo = nil
+	b.batchWorkers = nil
 	b.seenNames = nil
 	b.skippedBodies = nil
 	if b.ks != nil {
@@ -841,7 +863,7 @@ func (b *OriginIndexBuilder) addMockLocked(m *models.Mock, visitName string) {
 	if name == "" {
 		name = "(unnamed)"
 	}
-	bodySkipped := indexMockOriginSplit(b.reqScratch, b.respScratch, m)
+	bodySkipped := indexMockOriginSplitWithMemo(b.reqScratch, b.respScratch, m, b.headerMemo)
 	b.mergeScratchLocked(m, name, reqOrd, respOrd, bodySkipped, b.reqScratch, b.respScratch)
 	if b.exceedsBuildBudgetLocked() {
 		b.tripBudgetExceededLocked()
@@ -922,15 +944,17 @@ func estimateMockOriginTextBytes(m *models.Mock) int {
 }
 
 const (
-	originParallelMinBatchBytes = 64 * 1024
-	originParallelMaxWorkers    = 4
+	originParallelMinBatchBytes  = 64 * 1024
+	originParallelMaxWorkers     = 4
+	originParallelItemsPerWorker = 16
 )
 
 // AddBatch indexes a slice of decoded mocks in exact input order. When
 // multiple mocks carry >= 64 KiB of payload text and multiple CPUs are
-// available, per-mock token extraction runs in bounded parallel chunks (at
-// most 4 workers) while merging into KnownSet in strict sequential order so
-// the frozen snapshot is bit-for-bit identical to sequential AddMock calls.
+// available, per-mock token extraction runs in bounded parallel windows (at
+// most 4 workers, up to 16 items per worker per barrier) while merging into
+// KnownSet in strict sequential order so the frozen snapshot is bit-for-bit
+// identical to sequential AddMock calls.
 func (b *OriginIndexBuilder) AddBatch(mocks []*models.Mock, visitNames []string) {
 	if b == nil || len(mocks) == 0 {
 		return
@@ -1009,63 +1033,103 @@ func (b *OriginIndexBuilder) AddBatch(mocks []*models.Mock, visitNames []string)
 	if workers > len(items) {
 		workers = len(items)
 	}
+	// Ensure reusable worker scratch pools are sized for this batch. They are
+	// dropped on Freeze/Abort/budget trip so zero memory is retained after build.
+	if len(b.batchWorkers) < workers {
+		prev := len(b.batchWorkers)
+		grown := make([]originBatchWorker, workers)
+		copy(grown, b.batchWorkers)
+		for i := prev; i < workers; i++ {
+			grown[i].memo = dynamicval.NewScalarTokenMemo()
+		}
+		b.batchWorkers = grown
+	}
 
-	type extractRes struct {
-		reqKS       *dynamicval.KnownSet
-		respKS      *dynamicval.KnownSet
-		bodySkipped bool
-		hydrateErr  error
-	}
-	results := make([]extractRes, workers)
-	for i := 0; i < workers; i++ {
-		results[i].reqKS = dynamicval.NewKnownSet()
-		results[i].respKS = dynamicval.NewKnownSet()
-	}
-	for off := 0; off < len(items); off += workers {
-		end := off + workers
+	windowSize := workers * originParallelItemsPerWorker
+	for off := 0; off < len(items); off += windowSize {
+		end := off + windowSize
 		if end > len(items) {
 			end = len(items)
 		}
-		chunk := items[off:end]
-		var wg sync.WaitGroup
-		wg.Add(len(chunk))
-		for j, it := range chunk {
-			go func(slot int, item batchItem) {
-				defer wg.Done()
-				m := item.m
-				if m.HasSpilledResponse() {
-					cp := m.ShallowCopy()
-					if herr := cp.HydrateResponse(); herr != nil {
-						results[slot].hydrateErr = herr
-						return
-					}
-					m = cp
+		win := items[off:end]
+		activeWorkers := workers
+		if activeWorkers > len(win) {
+			activeWorkers = len(win)
+		}
+		perWorker := (len(win) + activeWorkers - 1) / activeWorkers
+		activeWorkers = (len(win) + perWorker - 1) / perWorker
+		for w := 0; w < activeWorkers; w++ {
+			if len(b.batchWorkers[w].slots) < perWorker {
+				prev := len(b.batchWorkers[w].slots)
+				grown := make([]originExtractSlot, perWorker)
+				copy(grown, b.batchWorkers[w].slots)
+				for s := prev; s < perWorker; s++ {
+					grown[s].reqKS = dynamicval.NewKnownSet()
+					grown[s].respKS = dynamicval.NewKnownSet()
 				}
-				results[slot].hydrateErr = nil
-				results[slot].bodySkipped = indexMockOriginSplit(results[slot].reqKS, results[slot].respKS, m)
-			}(j, it)
+				b.batchWorkers[w].slots = grown
+			}
+		}
+
+		var wg sync.WaitGroup
+		wg.Add(activeWorkers)
+		for w := 0; w < activeWorkers; w++ {
+			lo := w * perWorker
+			hi := lo + perWorker
+			if hi > len(win) {
+				hi = len(win)
+			}
+			go func(workerIdx, start, stop int) {
+				defer wg.Done()
+				bw := &b.batchWorkers[workerIdx]
+				for k := start; k < stop; k++ {
+					sl := &bw.slots[k-start]
+					m := win[k].m
+					if m.HasSpilledResponse() {
+						cp := m.ShallowCopy()
+						if herr := cp.HydrateResponse(); herr != nil {
+							sl.hydrateErr = herr
+							continue
+						}
+						m = cp
+					}
+					sl.hydrateErr = nil
+					sl.bodySkipped = indexMockOriginSplitWithMemo(sl.reqKS, sl.respKS, m, bw.memo)
+				}
+			}(w, lo, hi)
 		}
 		wg.Wait()
-		for j, it := range chunk {
-			if results[j].hydrateErr != nil {
-				b.failed = true
-				b.releaseBuildTablesLocked()
-				return
+
+		for w := 0; w < activeWorkers; w++ {
+			lo := w * perWorker
+			hi := lo + perWorker
+			if hi > len(win) {
+				hi = len(win)
 			}
-			b.mergeScratchLocked(it.m, it.name, it.reqOrd, it.respOrd, results[j].bodySkipped, results[j].reqKS, results[j].respKS)
-			if b.exceedsBuildBudgetLocked() {
-				b.tripBudgetExceededLocked()
-				return
-			}
-			if results[j].reqKS.Len()+results[j].reqKS.PhraseLen() > maxScratchKnownSetLen {
-				results[j].reqKS = dynamicval.NewKnownSet()
-			} else {
-				results[j].reqKS.Reset()
-			}
-			if results[j].respKS.Len()+results[j].respKS.PhraseLen() > maxScratchKnownSetLen {
-				results[j].respKS = dynamicval.NewKnownSet()
-			} else {
-				results[j].respKS.Reset()
+			bw := &b.batchWorkers[w]
+			for k := lo; k < hi; k++ {
+				sl := &bw.slots[k-lo]
+				it := win[k]
+				if sl.hydrateErr != nil {
+					b.failed = true
+					b.releaseBuildTablesLocked()
+					return
+				}
+				b.mergeScratchLocked(it.m, it.name, it.reqOrd, it.respOrd, sl.bodySkipped, sl.reqKS, sl.respKS)
+				if b.exceedsBuildBudgetLocked() {
+					b.tripBudgetExceededLocked()
+					return
+				}
+				if sl.reqKS.Len()+sl.reqKS.PhraseLen() > maxScratchKnownSetLen {
+					sl.reqKS = dynamicval.NewKnownSet()
+				} else {
+					sl.reqKS.Reset()
+				}
+				if sl.respKS.Len()+sl.respKS.PhraseLen() > maxScratchKnownSetLen {
+					sl.respKS = dynamicval.NewKnownSet()
+				} else {
+					sl.respKS.Reset()
+				}
 			}
 		}
 	}
@@ -1148,6 +1212,8 @@ func (b *OriginIndexBuilder) Abort() {
 	b.ks = nil
 	b.reqScratch = nil
 	b.respScratch = nil
+	b.headerMemo = nil
+	b.batchWorkers = nil
 	b.seenNames = nil
 	b.skippedBodies = nil
 	snap := &OriginIndexSnapshot{incomplete: true}
@@ -1172,6 +1238,8 @@ func (b *OriginIndexBuilder) Freeze() *OriginIndexSnapshot {
 	// peak memory stays lean.
 	b.reqScratch = nil
 	b.respScratch = nil
+	b.headerMemo = nil
+	b.batchWorkers = nil
 	b.seenNames = nil
 	if b.failed || b.ks == nil {
 		var partial *dynamicval.KnownSet
@@ -1359,12 +1427,11 @@ func isStreamingAnswerMock(m *models.Mock) bool {
 }
 
 func isStreamingContentType(ct string) bool {
-	low := strings.ToLower(ct)
-	return strings.Contains(low, "text/event-stream") ||
-		strings.Contains(low, "application/x-ndjson") ||
-		strings.Contains(low, "application/ndjson") ||
-		strings.Contains(low, "application/stream+json") ||
-		strings.Contains(low, "application/grpc")
+	return containsFoldASCII(ct, "text/event-stream") ||
+		containsFoldASCII(ct, "application/x-ndjson") ||
+		containsFoldASCII(ct, "application/ndjson") ||
+		containsFoldASCII(ct, "application/stream+json") ||
+		containsFoldASCII(ct, "application/grpc")
 }
 
 // indexMockOriginSplit indexes a single mock's request and response fields
@@ -1372,6 +1439,10 @@ func isStreamingContentType(ct string) bool {
 // decoded (skipped body, offloaded BodyRef, or unsupported Content-Encoding);
 // all remaining readable fields on m and on all other mocks are still indexed.
 func indexMockOriginSplit(reqKS, respKS *dynamicval.KnownSet, m *models.Mock) (bodySkipped bool) {
+	return indexMockOriginSplitWithMemo(reqKS, respKS, m, nil)
+}
+
+func indexMockOriginSplitWithMemo(reqKS, respKS *dynamicval.KnownSet, m *models.Mock, memo *dynamicval.ScalarTokenMemo) (bodySkipped bool) {
 	if m == nil {
 		return false
 	}
@@ -1379,33 +1450,33 @@ func indexMockOriginSplit(reqKS, respKS *dynamicval.KnownSet, m *models.Mock) (b
 
 	// 1. HTTP/1.x
 	if req := spec.HTTPReq; req != nil {
-		if indexHTTPRequest(reqKS, req) {
+		if indexHTTPRequestWithMemo(reqKS, req, memo) {
 			bodySkipped = true
 		}
 	}
 	if resp := spec.HTTPResp; resp != nil {
 		epKey := httpEndpointKey(spec.HTTPReq)
-		if indexHTTPResponse(respKS, epKey, resp) {
+		if indexHTTPResponseWithMemo(respKS, epKey, resp, memo) {
 			bodySkipped = true
 		}
 	}
 
 	// 2. HTTP/2
 	if req := spec.HTTP2Req; req != nil {
-		indexHTTP2Request(reqKS, req)
+		indexHTTP2RequestWithMemo(reqKS, req, memo)
 	}
 	if resp := spec.HTTP2Resp; resp != nil {
 		epKey := http2EndpointKey(spec.HTTP2Req)
-		indexHTTP2Response(respKS, epKey, resp)
+		indexHTTP2ResponseWithMemo(respKS, epKey, resp, memo)
 	}
 
 	// 3. gRPC
 	if req := spec.GRPCReq; req != nil {
-		indexGRPCRequest(reqKS, req)
+		indexGRPCRequestWithMemo(reqKS, req, memo)
 	}
 	if resp := spec.GRPCResp; resp != nil {
 		epKey := grpcEndpointKey(spec.GRPCReq)
-		if indexGRPCResponse(respKS, epKey, resp) {
+		if indexGRPCResponseWithMemo(respKS, epKey, resp, memo) {
 			bodySkipped = true
 		}
 	}
@@ -1479,12 +1550,38 @@ func indexMockOriginSplit(reqKS, respKS *dynamicval.KnownSet, m *models.Mock) (b
 	return bodySkipped
 }
 
-func isTimeResponseHeader(name string) bool {
-	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "date", "expires", "last-modified", "if-modified-since", "if-unmodified-since":
-		return true
+func asciiEqualFoldLower(s, lower string) bool {
+	if len(s) != len(lower) {
+		return false
 	}
-	return false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lower[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func isTimeResponseHeader(name string) bool {
+	s := strings.TrimSpace(name)
+	switch len(s) {
+	case 4:
+		return asciiEqualFoldLower(s, "date")
+	case 7:
+		return asciiEqualFoldLower(s, "expires")
+	case 13:
+		return asciiEqualFoldLower(s, "last-modified")
+	case 17:
+		return asciiEqualFoldLower(s, "if-modified-since")
+	case 19:
+		return asciiEqualFoldLower(s, "if-unmodified-since")
+	default:
+		return false
+	}
 }
 
 // indexHTTPRequest indexes req into ks and returns bodySkipped == true iff the
@@ -1492,19 +1589,20 @@ func isTimeResponseHeader(name string) bool {
 // Content-Encoding); URL, query params, headers, and form fields are always
 // indexed.
 func indexHTTPRequest(ks *dynamicval.KnownSet, req *models.HTTPReq) (bodySkipped bool) {
+	return indexHTTPRequestWithMemo(ks, req, nil)
+}
+
+func indexHTTPRequestWithMemo(ks *dynamicval.KnownSet, req *models.HTTPReq, memo *dynamicval.ScalarTokenMemo) (bodySkipped bool) {
 	ks.AddRequestTokensFromText(req.URL)
 	for _, v := range req.URLParams {
-		ks.AddRequestScalar(v)
-		ks.AddRequestTokensFromText(v)
+		memo.AddRequestScalarAndTokens(ks, v)
 	}
 	for _, v := range req.Header {
-		ks.AddRequestScalar(v)
-		ks.AddRequestTokensFromText(v)
+		memo.AddRequestScalarAndTokens(ks, v)
 	}
 	for _, f := range req.Form {
 		for _, v := range f.Values {
-			ks.AddRequestScalar(v)
-			ks.AddRequestTokensFromText(v)
+			memo.AddRequestScalarAndTokens(ks, v)
 		}
 		for _, fc := range f.FileContents {
 			if len(fc) > 0 {
@@ -1637,18 +1735,21 @@ func DecodeAWSChunked(raw []byte) ([]byte, bool) {
 // Content-Encoding; response headers, stream chunks, and binary payloads are
 // always indexed.
 func indexHTTPResponse(ks *dynamicval.KnownSet, epKey string, resp *models.HTTPResp) (bodySkipped bool) {
+	return indexHTTPResponseWithMemo(ks, epKey, resp, nil)
+}
+
+func indexHTTPResponseWithMemo(ks *dynamicval.KnownSet, epKey string, resp *models.HTTPResp, memo *dynamicval.ScalarTokenMemo) (bodySkipped bool) {
 	for k, v := range resp.Header {
 		if isTimeResponseHeader(k) {
 			continue
 		}
-		ks.AddAnswerScalarAndTokens(v)
+		memo.AddAnswerScalarAndTokens(ks, v)
 		indexResponseHeaderToken(ks, epKey, k, v)
 	}
 	for _, chunk := range resp.StreamBody {
 		for _, field := range chunk.Data {
 			if field.Value != "" {
-				ks.AddAnswerScalar(field.Value)
-				ks.AddAnswerTokensFromText(field.Value)
+				ks.AddAnswerScalarAndTokens(field.Value)
 				indexTokenAnswerJSON(ks, epKey, field.Value)
 			}
 		}
@@ -1689,12 +1790,16 @@ func indexHTTPResponse(ks *dynamicval.KnownSet, epKey string, resp *models.HTTPR
 }
 
 func indexHTTP2Request(ks *dynamicval.KnownSet, req *models.HTTP2Req) {
+	indexHTTP2RequestWithMemo(ks, req, nil)
+}
+
+func indexHTTP2RequestWithMemo(ks *dynamicval.KnownSet, req *models.HTTP2Req, memo *dynamicval.ScalarTokenMemo) {
 	ks.AddRequestTokensFromText(req.URL)
 	if req.Authority != "" {
 		ks.AddRequestScalar(req.Authority)
 	}
 	for _, v := range req.Headers {
-		ks.AddRequestScalarAndTokens(v)
+		memo.AddRequestScalarAndTokens(ks, v)
 	}
 	if req.Body != "" {
 		ks.AddRequestTokensFromText(req.Body)
@@ -1702,18 +1807,22 @@ func indexHTTP2Request(ks *dynamicval.KnownSet, req *models.HTTP2Req) {
 }
 
 func indexHTTP2Response(ks *dynamicval.KnownSet, epKey string, resp *models.HTTP2Resp) {
+	indexHTTP2ResponseWithMemo(ks, epKey, resp, nil)
+}
+
+func indexHTTP2ResponseWithMemo(ks *dynamicval.KnownSet, epKey string, resp *models.HTTP2Resp, memo *dynamicval.ScalarTokenMemo) {
 	for k, v := range resp.Headers {
 		if isTimeResponseHeader(k) {
 			continue
 		}
-		ks.AddAnswerScalarAndTokens(v)
+		memo.AddAnswerScalarAndTokens(ks, v)
 		indexResponseHeaderToken(ks, epKey, k, v)
 	}
 	for k, v := range resp.Trailers {
 		if isTimeResponseHeader(k) {
 			continue
 		}
-		ks.AddAnswerScalarAndTokens(v)
+		memo.AddAnswerScalarAndTokens(ks, v)
 		indexResponseHeaderToken(ks, epKey, k, v)
 	}
 	if resp.Body != "" {
@@ -1723,11 +1832,15 @@ func indexHTTP2Response(ks *dynamicval.KnownSet, epKey string, resp *models.HTTP
 }
 
 func indexGRPCRequest(ks *dynamicval.KnownSet, req *models.GrpcReq) {
+	indexGRPCRequestWithMemo(ks, req, nil)
+}
+
+func indexGRPCRequestWithMemo(ks *dynamicval.KnownSet, req *models.GrpcReq, memo *dynamicval.ScalarTokenMemo) {
 	for _, v := range req.Headers.PseudoHeaders {
-		ks.AddRequestScalarAndTokens(v)
+		memo.AddRequestScalarAndTokens(ks, v)
 	}
 	for _, v := range req.Headers.OrdinaryHeaders {
-		ks.AddRequestScalarAndTokens(v)
+		memo.AddRequestScalarAndTokens(ks, v)
 	}
 	if req.Body.DecodedData != "" {
 		ks.AddRequestTokensFromText(req.Body.DecodedData)
@@ -1740,32 +1853,36 @@ func indexGRPCRequest(ks *dynamicval.KnownSet, req *models.GrpcReq) {
 }
 
 func indexGRPCResponse(ks *dynamicval.KnownSet, epKey string, resp *models.GrpcResp) (bodySkipped bool) {
+	return indexGRPCResponseWithMemo(ks, epKey, resp, nil)
+}
+
+func indexGRPCResponseWithMemo(ks *dynamicval.KnownSet, epKey string, resp *models.GrpcResp, memo *dynamicval.ScalarTokenMemo) (bodySkipped bool) {
 	for k, v := range resp.Headers.PseudoHeaders {
 		if isTimeResponseHeader(k) {
 			continue
 		}
-		ks.AddAnswerScalarAndTokens(v)
+		memo.AddAnswerScalarAndTokens(ks, v)
 		indexResponseHeaderToken(ks, epKey, k, v)
 	}
 	for k, v := range resp.Headers.OrdinaryHeaders {
 		if isTimeResponseHeader(k) {
 			continue
 		}
-		ks.AddAnswerScalarAndTokens(v)
+		memo.AddAnswerScalarAndTokens(ks, v)
 		indexResponseHeaderToken(ks, epKey, k, v)
 	}
 	for k, v := range resp.Trailers.PseudoHeaders {
 		if isTimeResponseHeader(k) {
 			continue
 		}
-		ks.AddAnswerScalarAndTokens(v)
+		memo.AddAnswerScalarAndTokens(ks, v)
 		indexResponseHeaderToken(ks, epKey, k, v)
 	}
 	for k, v := range resp.Trailers.OrdinaryHeaders {
 		if isTimeResponseHeader(k) {
 			continue
 		}
-		ks.AddAnswerScalarAndTokens(v)
+		memo.AddAnswerScalarAndTokens(ks, v)
 		indexResponseHeaderToken(ks, epKey, k, v)
 	}
 	if resp.Body.DecodedData != "" {
@@ -2583,27 +2700,61 @@ func indexResponseHeaderToken(ks *dynamicval.KnownSet, epKey, headerName, value 
 	if epKey == "" || value == "" {
 		return
 	}
-	low := strings.ToLower(strings.TrimSpace(headerName))
-	switch low {
-	case "set-cookie":
-		// Extract cookie value before the first ';', then after '='.
-		part := value
-		if semi := strings.IndexByte(part, ';'); semi >= 0 {
-			part = part[:semi]
+	h := strings.TrimSpace(headerName)
+	switch len(h) {
+	case 10:
+		if asciiEqualFoldLower(h, "set-cookie") {
+			// Extract cookie value before the first ';', then after '='.
+			part := value
+			if semi := strings.IndexByte(part, ';'); semi >= 0 {
+				part = part[:semi]
+			}
+			if eq := strings.IndexByte(part, '='); eq >= 0 {
+				tok := strings.Trim(strings.TrimSpace(part[eq+1:]), `"`)
+				if len(tok) >= 6 {
+					ks.AddTokenAnswer(epKey, tok)
+				}
+			}
 		}
-		if eq := strings.IndexByte(part, '='); eq >= 0 {
-			tok := strings.Trim(strings.TrimSpace(part[eq+1:]), `"`)
+	case 12:
+		if asciiEqualFoldLower(h, "x-auth-token") {
+			tok := strings.TrimSpace(value)
+			if sp := strings.IndexByte(tok, ' '); sp > 0 {
+				tok = strings.TrimSpace(tok[sp+1:])
+			}
 			if len(tok) >= 6 {
 				ks.AddTokenAnswer(epKey, tok)
 			}
 		}
-	case "authorization", "x-auth-token", "x-session-token", "x-access-token":
-		tok := strings.TrimSpace(value)
-		if sp := strings.IndexByte(tok, ' '); sp > 0 {
-			tok = strings.TrimSpace(tok[sp+1:])
+	case 13:
+		if asciiEqualFoldLower(h, "authorization") {
+			tok := strings.TrimSpace(value)
+			if sp := strings.IndexByte(tok, ' '); sp > 0 {
+				tok = strings.TrimSpace(tok[sp+1:])
+			}
+			if len(tok) >= 6 {
+				ks.AddTokenAnswer(epKey, tok)
+			}
 		}
-		if len(tok) >= 6 {
-			ks.AddTokenAnswer(epKey, tok)
+	case 14:
+		if asciiEqualFoldLower(h, "x-access-token") {
+			tok := strings.TrimSpace(value)
+			if sp := strings.IndexByte(tok, ' '); sp > 0 {
+				tok = strings.TrimSpace(tok[sp+1:])
+			}
+			if len(tok) >= 6 {
+				ks.AddTokenAnswer(epKey, tok)
+			}
+		}
+	case 15:
+		if asciiEqualFoldLower(h, "x-session-token") {
+			tok := strings.TrimSpace(value)
+			if sp := strings.IndexByte(tok, ' '); sp > 0 {
+				tok = strings.TrimSpace(tok[sp+1:])
+			}
+			if len(tok) >= 6 {
+				ks.AddTokenAnswer(epKey, tok)
+			}
 		}
 	}
 }

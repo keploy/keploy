@@ -28,6 +28,15 @@ type WindowIngestAccumulator interface {
 	Result() any
 }
 
+// MergeableWindowMeta is optionally implemented by a WindowIngestAccumulator
+// result so multi-store staging (per-test DiskMocks, session DiskMocks, and
+// resident off-disk mocks) can combine immutable per-store metadata into a
+// single authoritative whole-set snapshot.
+type MergeableWindowMeta interface {
+	MergeWindowMeta(other any) any
+	WithExtraMocks(mocks []*models.Mock) any
+}
+
 // RegisterWindowKeyExtractor registers the Pass-2 unfiltered window key
 // extractor for kind. Kinds without a registered extractor stay fully resident
 // (pinned) by default whenever the unfiltered window is active.
@@ -254,6 +263,56 @@ func EnsureWindowCohort(db MockMemDb, kind models.Kind, keys ...string) error {
 func HasDeferredGiantCohort(db MockMemDb, kind models.Kind, keys ...string) bool {
 	wb := unwrapWindowBackstop(db)
 	return wb != nil && wb.HasDeferredGiantCohort(kind, keys...)
+}
+
+// GiantCohortDetector is an optional extension of WindowBackstop reporting
+// whether any of keys for kind belongs to a giant cohort (>4,096 outside-pool
+// entries) that is EITHER deferred off-heap OR currently held resident in
+// memory by Way B equal-giant admission (use StreamWindowOffHeapCohortPartitioned
+// to stop at the first unused recording with zero disk loads when resident).
+// Only parsers with partitioned stop-at-first-unused streaming (HTTP/2, gRPC,
+// PostgreSQL) ask HasGiantCohort; parsers that use HasDeferredGiantCohort to
+// decide whether off-heap admission/streaming is needed (Memcached, Couchbase,
+// MongoDB, Redis, Aerospike, HTTP/1.1, MySQL, DNS) keep calling
+// HasDeferredGiantCohort.
+type GiantCohortDetector interface {
+	HasGiantCohort(kind models.Kind, keys ...string) bool
+}
+
+func unwrapGiantCohortDetector(db MockMemDb) GiantCohortDetector {
+	type baseProvider interface{ BaseMockDb() MockMemDb }
+	type unwrapper interface{ UnwrapMockMemDb() MockMemDb }
+	for depth := 0; db != nil && depth < 16; depth++ {
+		if gd, ok := db.(GiantCohortDetector); ok {
+			return gd
+		}
+		var next MockMemDb
+		if bp, ok := db.(baseProvider); ok {
+			next = bp.BaseMockDb()
+		}
+		if next == nil || next == db {
+			if u, ok := db.(unwrapper); ok {
+				next = u.UnwrapMockMemDb()
+			}
+		}
+		if next == nil || next == db {
+			return nil
+		}
+		db = next
+	}
+	return nil
+}
+
+// HasGiantCohort reports whether any of keys for kind belongs to a giant
+// cohort (>4,096 outside-pool entries) that is either deferred/evicted on disk
+// OR resident in memory via Way B equal-giant admission. Never probes never-
+// loaded keys on disk. Falls back to HasDeferredGiantCohort on stubs that do
+// not implement GiantCohortDetector.
+func HasGiantCohort(db MockMemDb, kind models.Kind, keys ...string) bool {
+	if gd := unwrapGiantCohortDetector(db); gd != nil {
+		return gd.HasGiantCohort(kind, keys...)
+	}
+	return HasDeferredGiantCohort(db, kind, keys...)
 }
 
 // StreamWindowOffHeapCohort streams off-heap mocks for a giant cohort
