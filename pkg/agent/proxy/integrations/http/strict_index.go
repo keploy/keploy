@@ -1299,16 +1299,22 @@ func (h *HTTP) tryStrictOwnedFast(
 	return ctx, nil, false, nil
 }
 
-// testBeforeOwnedExactClaim is an optional test-only synchronization hook fired
-// after fit checks pass and right before claimOwnedInFlight, so concurrency
-// tests can deterministically exercise concurrent callers on the same bucket.
-var testBeforeOwnedExactClaim atomic.Pointer[func(pos int)]
+// testAfterOwnedExactPeek and testBeforeOwnedExactClaim are optional test-only
+// synchronization hooks so concurrency tests can deterministically exercise
+// concurrent callers both between peek and fit check and before claim.
+var (
+	testAfterOwnedExactPeek   atomic.Pointer[func(pos int)]
+	testBeforeOwnedExactClaim atomic.Pointer[func(pos int)]
+	ownedExactFastHits        atomic.Int64
+)
 
 // ownedExactHeaderRankUnbeatable reports whether cand satisfies the unbeatable
 // first-fit header-ranking condition of strict_header_rule.go:282 (same host,
-// zero changed ordinary headers, zero login diffs, and exact login match when
-// the live request carries any login wall header).
-func ownedExactHeaderRankUnbeatable(input *req, live destination, cand *models.Mock, n strictNoise) bool {
+// zero login diffs, exact login match when live carries any login wall header,
+// and zero changed ordinary headers -- or uniformHeaders==true when every
+// recording in the bucket carries identical headers so all candidates tie on
+// ordinary-header ranking and the first unused one wins).
+func ownedExactHeaderRankUnbeatable(input *req, live destination, cand *models.Mock, n strictNoise, uniformHeaders bool) bool {
 	if cand == nil || cand.Spec.HTTPReq == nil {
 		return false
 	}
@@ -1324,7 +1330,10 @@ func ownedExactHeaderRankUnbeatable(input *req, live destination, cand *models.M
 			break
 		}
 	}
-	return !c0.HostChanged && c0.ChangedValueCount == 0 && len(c0.LoginDiffs) == 0 && (!liveHasLogin || len(c0.LoginExact) > 0)
+	if c0.HostChanged || len(c0.LoginDiffs) != 0 || (liveHasLogin && len(c0.LoginExact) == 0) {
+		return false
+	}
+	return c0.ChangedValueCount == 0 || uniformHeaders
 }
 
 // tryPickOwnedExactUnbeatable claims the first unbeatable, unused, zero-noise,
@@ -1368,9 +1377,11 @@ func (h *HTTP) tryPickOwnedExactUnbeatable(
 	redacting := hasURLRedaction()
 	startupCutoff := integrations.StartupCutoffOf(db)
 	ck := ownedSliceKey{first: &at[0], length: len(at)}
-	unansweredAt := func(s []int) ([]int, bool) {
-		return sr.OwnedUnansweredAt(curView, s)
+	var stagingGen uint64
+	if sg, ok := db.(integrations.StagingGenerations); ok {
+		stagingGen = sg.StagingGeneration()
 	}
+	uniformHeaders := ownIx.hasUniformHeaders(ck, stable, at, curOwned)
 
 	const (
 		maxMismatches = 8
@@ -1389,7 +1400,7 @@ func (h *HTTP) tryPickOwnedExactUnbeatable(
 			return outCtx, nil, false, true, ctx.Err()
 		}
 		candIdx, candPos, candMock, busy, epoch, ok := ownIx.peekNextOwnedExact(
-			ck, stable, at, curOwned, scanIdx, !skippedMismatch && !skippedBusy, mockSpent, spent, unansweredAt,
+			ck, stable, stagingGen, at, curOwned, scanIdx, !skippedMismatch && !skippedBusy, mockSpent, spent,
 		)
 		if !epochPinned {
 			startEpoch = epoch
@@ -1400,6 +1411,9 @@ func (h *HTTP) tryPickOwnedExactUnbeatable(
 		}
 		if !ok {
 			return outCtx, nil, false, false, nil
+		}
+		if hook := testAfterOwnedExactPeek.Load(); hook != nil && *hook != nil {
+			(*hook)(candPos)
 		}
 		// Single-index check in curView: O(1) without allocating or scanning all N.
 		liveIdx, okLive := sr.OwnedUnansweredAt(curView, at[candIdx:candIdx+1])
@@ -1443,7 +1457,7 @@ func (h *HTTP) tryPickOwnedExactUnbeatable(
 		}
 		if !sameDestination(live, recordedDestination(candMock)) ||
 			len(loginHeaderDiffsFor(input, candMock, n)) > 0 ||
-			!ownedExactHeaderRankUnbeatable(input, live, candMock, n) ||
+			!ownedExactHeaderRankUnbeatable(input, live, candMock, n, uniformHeaders) ||
 			(n.noiseEngine != nil && !hasExactHostAndLoginFit([]*models.Mock{candMock}, input, live, n)) ||
 			(!startupCutoff.IsZero() && candMock.Spec.Metadata[models.BootEpochMetadataKey] != "") ||
 			(redacting && (pathHasRedactedSegment(candMock) || mockMayHaveMaskedURL(candMock))) {
@@ -1476,24 +1490,34 @@ func (h *HTTP) tryPickOwnedExactUnbeatable(
 		strictVisits.Add(1)
 		sv, answered, claimRetry, sErr := h.strictServeFitsMode(ctx, input, live, []*models.Mock{candMock}, own, db, n, statefulMocks, false)
 		if sErr != nil {
-			ownIx.releaseOwnedExact(ck, stable, candIdx, candPos, false, false)
+			ownIx.releaseOwnedExact(ck, stable, stagingGen, candIdx, candPos, false, false, true)
 			return outCtx, nil, false, true, sErr
 		}
 		if sv != nil {
-			ownIx.releaseOwnedExact(ck, stable, candIdx, candPos, !skippedMismatch && !skippedBusy, true)
+			ownedExactFastHits.Add(1)
+			ownIx.releaseOwnedExact(ck, stable, stagingGen, candIdx, candPos, !skippedMismatch && !skippedBusy, true, false)
 			return outCtx, sv, false, true, nil
 		}
 		if claimRetry {
-			ownIx.releaseOwnedExact(ck, stable, candIdx, candPos, false, false)
+			stillUnused := !mockSpent(candMock.Name) && !spent(candMock)
+			if stillUnused {
+				if rem, okRem := sr.OwnedUnansweredAt(curView, at[candIdx:candIdx+1]); !okRem || len(rem) == 0 {
+					stillUnused = false
+				}
+			}
+			ownIx.releaseOwnedExact(ck, stable, stagingGen, candIdx, candPos, false, false, stillUnused)
 			retries++
-			if retries < maxClaimRetry {
+			if retries < maxClaimRetry && !stillUnused {
+				if skippedBusy && ownIx.releaseEpoch() != startEpoch {
+					return outCtx, nil, false, false, nil
+				}
 				skippedBusy = true
 				scanIdx = candIdx + 1
 				continue
 			}
 			return outCtx, nil, true, true, nil
 		}
-		ownIx.releaseOwnedExact(ck, stable, candIdx, candPos, false, false)
+		ownIx.releaseOwnedExact(ck, stable, stagingGen, candIdx, candPos, false, false, true)
 		if answered != nil {
 			return outCtx, nil, false, false, nil
 		}

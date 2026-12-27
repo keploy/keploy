@@ -217,13 +217,16 @@ type strictOwned struct {
 	// equalLeaf caches per-route raw equal-leaf inverted buckets (single-flight,
 	// ctx-aware) over fixed recording pointers.
 	equalLeaf equalLeafBucketCache
-	// ownedExactMu guards ownedExactCursor, ownedInFlight, and ownedReleaseEpoch
-	// for O(1) non-colliding exact-match claiming across concurrent in-test
-	// callers on immutable curOwned slices (scoped to one open test view).
-	ownedExactMu      sync.Mutex
-	ownedExactCursor  map[ownedSliceKey]int
-	ownedInFlight     map[int]struct{}
-	ownedReleaseEpoch uint64
+	// ownedExactMu guards ownedExactCursor, ownedCursorGen, ownedUniformHeaders,
+	// ownedInFlight, and ownedReleaseEpoch for O(1) non-colliding exact-match
+	// claiming across concurrent in-test callers on immutable curOwned slices
+	// (scoped to one open test view).
+	ownedExactMu        sync.Mutex
+	ownedExactCursor    map[ownedSliceKey]int
+	ownedCursorGen      uint64
+	ownedUniformHeaders map[ownedSliceKey]bool
+	ownedInFlight       map[int]struct{}
+	ownedReleaseEpoch   uint64
 }
 
 type ownedSliceKey struct {
@@ -231,82 +234,222 @@ type ownedSliceKey struct {
 	length int
 }
 
+// hasUniformHeaders reports whether every recording in the stable slice at has
+// identical ranking Spec.HTTPReq.Header entries (ignoring non-ranking headers
+// skipped by strict_header_rule.go:170 such as host, content-length, keploy*,
+// request-meaning headers, and per-call trace/request-id headers), computed
+// lazily once per (view, at). When true, all candidates tie on ordinary-header
+// value ranking so the first unused candidate wins even when a live ordinary
+// header (e.g. User-Agent) changed from the recording.
+func (o *strictOwned) hasUniformHeaders(ck ownedSliceKey, useCache bool, at []int, owned []*models.Mock) bool {
+	if !useCache || len(at) <= 1 {
+		return false
+	}
+	o.ownedExactMu.Lock()
+	if v, ok := o.ownedUniformHeaders[ck]; ok {
+		o.ownedExactMu.Unlock()
+		return v
+	}
+	o.ownedExactMu.Unlock()
+
+	uniform := true
+	first := owned[at[0]]
+	if first == nil || first.Spec.HTTPReq == nil {
+		uniform = false
+	} else {
+		h0 := first.Spec.HTTPReq.Header
+		ref := make(map[string]string, len(h0))
+		refEntries := make([]rankingHeaderEntry, 0, len(h0))
+		for k, v := range h0 {
+			lk, ok := isRankingHeaderKey(k)
+			if !ok {
+				continue
+			}
+			if prev, dup := ref[lk]; dup {
+				if prev != v {
+					uniform = false
+					break
+				}
+				continue
+			}
+			ref[lk] = v
+			refEntries = append(refEntries, rankingHeaderEntry{origKey: k, lower: lk, val: v})
+		}
+		if uniform {
+			for _, p := range at[1:] {
+				m := owned[p]
+				if m == nil || m.Spec.HTTPReq == nil || !sameRecordedRankingHeaders(ref, refEntries, m.Spec.HTTPReq.Header) {
+					uniform = false
+					break
+				}
+			}
+		}
+	}
+
+	o.ownedExactMu.Lock()
+	if o.ownedUniformHeaders == nil {
+		o.ownedUniformHeaders = make(map[ownedSliceKey]bool, 4)
+	}
+	o.ownedUniformHeaders[ck] = uniform
+	o.ownedExactMu.Unlock()
+	return uniform
+}
+
+type rankingHeaderEntry struct {
+	origKey string
+	lower   string
+	val     string
+}
+
+func isRankingHeaderKey(hk string) (string, bool) {
+	lk := strings.ToLower(hk)
+	if lk == "host" || lk == "content-length" || strings.HasPrefix(lk, "keploy") || models.IsRequestMeaningHeader(lk) || isNonRankingHeader(lk) {
+		return "", false
+	}
+	return lk, true
+}
+
+func sameRecordedRankingHeaders(ref map[string]string, refEntries []rankingHeaderEntry, b map[string]string) bool {
+	for k, bv := range b {
+		lk, ok := isRankingHeaderKey(k)
+		if !ok {
+			continue
+		}
+		if rv, exists := ref[lk]; !exists || rv != bv {
+			return false
+		}
+	}
+	for _, e := range refEntries {
+		if bv, ok := b[e.origKey]; ok {
+			if bv != e.val {
+				return false
+			}
+			continue
+		}
+		found := false
+		for k, bv := range b {
+			if strings.EqualFold(k, e.lower) {
+				if bv != e.val {
+					return false
+				}
+				found = true
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+func (o *strictOwned) releaseEpoch() uint64 {
+	o.ownedExactMu.Lock()
+	ep := o.ownedReleaseEpoch
+	o.ownedExactMu.Unlock()
+	return ep
+}
+
 // peekNextOwnedExact returns the earliest non-spent, non-in-flight position in
-// at starting from max(startIdx, cursor) WITHOUT reserving it in ownedInFlight.
+// at starting from max(startIdx, cursor) WITHOUT reserving it in ownedInFlight
+// and WITHOUT invoking store callbacks (mockSpent/spent) while holding
+// ownedExactMu (preventing any lock-order inversion with store locks/hooks).
 // Callers must run all fit and header-ranking guards first and only then call
 // claimOwnedInFlight so a non-matching caller never blocks or skips another
-// caller's recording. When useCursor is true and unansweredAt reports the
-// entry immediately before the cursor is live again (e.g. ReleaseExactTest
-// give-back in the same view), the cursor resets to 0.
+// caller's recording. When stagingGen changes (e.g. ReleaseExactTest gave back
+// recordings in the same view), ownedExactCursor is cleared immediately.
 func (o *strictOwned) peekNextOwnedExact(
 	ck ownedSliceKey,
 	useCursor bool,
+	stagingGen uint64,
 	at []int,
 	owned []*models.Mock,
 	startIdx int,
 	allowAdvance bool,
 	mockSpent func(string) bool,
 	spent func(*models.Mock) bool,
-	unansweredAt func([]int) ([]int, bool),
 ) (idx int, pos int, m *models.Mock, skippedBusy bool, epoch uint64, ok bool) {
 	o.ownedExactMu.Lock()
-	defer o.ownedExactMu.Unlock()
+	if stagingGen != 0 && stagingGen != o.ownedCursorGen {
+		clear(o.ownedExactCursor)
+		o.ownedCursorGen = stagingGen
+	}
 	cur := 0
 	if useCursor {
 		cur = o.ownedExactCursor[ck]
 		if cur < 0 || cur > len(at) {
 			cur = 0
 		}
-		if cur > 0 && unansweredAt != nil {
-			if livePrev, okPrev := unansweredAt(at[cur-1 : cur]); okPrev && len(livePrev) > 0 {
-				cur = 0
-				o.ownedExactCursor[ck] = 0
-			}
-		}
 	}
+	epoch = o.ownedReleaseEpoch
+	o.ownedExactMu.Unlock()
+
 	i := startIdx
 	if useCursor && i < cur {
 		i = cur
 	}
 	advancing := useCursor && allowAdvance && i == cur
-	for i < len(at) {
-		p := at[i]
-		cand := owned[p]
-		if cand == nil || mockSpent(cand.Name) || spent(cand) {
-			i++
-			if advancing {
-				cur = i
-			}
-			continue
+	advancedTo := cur
+
+	commitAdvance := func() {
+		if !advancing || advancedTo <= cur {
+			return
 		}
-		if _, busy := o.ownedInFlight[p]; busy {
-			skippedBusy = true
-			advancing = false
-			i++
-			continue
-		}
-		if advancing && cur > o.ownedExactCursor[ck] {
+		o.ownedExactMu.Lock()
+		if stagingGen == 0 || stagingGen == o.ownedCursorGen {
 			if o.ownedExactCursor == nil {
 				o.ownedExactCursor = make(map[ownedSliceKey]int, 4)
 			}
-			o.ownedExactCursor[ck] = cur
+			if advancedTo > o.ownedExactCursor[ck] {
+				o.ownedExactCursor[ck] = advancedTo
+			}
 		}
-		return i, p, cand, skippedBusy, o.ownedReleaseEpoch, true
+		o.ownedExactMu.Unlock()
 	}
-	if advancing && cur > o.ownedExactCursor[ck] {
-		if o.ownedExactCursor == nil {
-			o.ownedExactCursor = make(map[ownedSliceKey]int, 4)
+
+	for i < len(at) {
+		p := at[i]
+		cand := owned[p]
+		// Check store spent state strictly outside ownedExactMu.
+		if cand == nil || mockSpent(cand.Name) || spent(cand) {
+			i++
+			if advancing {
+				advancedTo = i
+			}
+			continue
 		}
-		o.ownedExactCursor[ck] = cur
+		o.ownedExactMu.Lock()
+		_, busy := o.ownedInFlight[p]
+		if !busy {
+			if advancing && advancedTo > cur && (stagingGen == 0 || stagingGen == o.ownedCursorGen) {
+				if o.ownedExactCursor == nil {
+					o.ownedExactCursor = make(map[ownedSliceKey]int, 4)
+				}
+				if advancedTo > o.ownedExactCursor[ck] {
+					o.ownedExactCursor[ck] = advancedTo
+				}
+			}
+			ep := o.ownedReleaseEpoch
+			o.ownedExactMu.Unlock()
+			return i, p, cand, skippedBusy, ep, true
+		}
+		o.ownedExactMu.Unlock()
+		skippedBusy = true
+		advancing = false
+		i++
 	}
-	return i, -1, nil, skippedBusy, o.ownedReleaseEpoch, false
+	commitAdvance()
+	o.ownedExactMu.Lock()
+	ep := o.ownedReleaseEpoch
+	o.ownedExactMu.Unlock()
+	return i, -1, nil, skippedBusy, ep, false
 }
 
 // claimOwnedInFlight marks pos as in-flight ONLY after the caller has verified
-// that cand fits and is unbeatable. If skippedBusy is true and another caller
-// released a skipped earlier recording without serving it (ownedReleaseEpoch
-// changed since startEpoch), epochChanged is returned true so the caller
-// declines to the full path instead of silently serving a later recording.
+// that cand fits and is unbeatable, checking store spent state strictly
+// outside ownedExactMu. If skippedBusy is true and another caller released a
+// skipped earlier recording without serving it (ownedReleaseEpoch changed
+// since startEpoch), epochChanged is returned true so the caller declines to
+// the full path instead of silently serving a later recording.
 func (o *strictOwned) claimOwnedInFlight(
 	pos int,
 	skippedBusy bool,
@@ -315,13 +458,13 @@ func (o *strictOwned) claimOwnedInFlight(
 	mockSpent func(string) bool,
 	spent func(*models.Mock) bool,
 ) (claimed bool, epochChanged bool) {
+	if cand == nil || mockSpent(cand.Name) || spent(cand) {
+		return false, false
+	}
 	o.ownedExactMu.Lock()
 	defer o.ownedExactMu.Unlock()
 	if skippedBusy && o.ownedReleaseEpoch != startEpoch {
 		return false, true
-	}
-	if cand == nil || mockSpent(cand.Name) || spent(cand) {
-		return false, false
 	}
 	if _, busy := o.ownedInFlight[pos]; busy {
 		return false, false
@@ -333,16 +476,20 @@ func (o *strictOwned) claimOwnedInFlight(
 	return true, false
 }
 
-// releaseOwnedExact releases pos from ownedInFlight. When served is false,
+// releaseOwnedExact releases pos from ownedInFlight. When served is false and
+// stillUnused is true (the holder gave back an unused recording),
 // ownedReleaseEpoch is incremented so any concurrent caller that skipped pos
 // as busy declines to the full path. When served, useCursor, and advanceCursor
-// are all true, ownedExactCursor[ck] advances past idx.
-func (o *strictOwned) releaseOwnedExact(ck ownedSliceKey, useCursor bool, idx, pos int, advanceCursor, served bool) {
+// are all true and stagingGen matches ownedCursorGen, ownedExactCursor[ck]
+// advances past idx.
+func (o *strictOwned) releaseOwnedExact(ck ownedSliceKey, useCursor bool, stagingGen uint64, idx, pos int, advanceCursor, served, stillUnused bool) {
 	o.ownedExactMu.Lock()
 	delete(o.ownedInFlight, pos)
 	if !served {
-		o.ownedReleaseEpoch++
-	} else if useCursor && advanceCursor {
+		if stillUnused {
+			o.ownedReleaseEpoch++
+		}
+	} else if useCursor && advanceCursor && (stagingGen == 0 || stagingGen == o.ownedCursorGen) {
 		if o.ownedExactCursor == nil {
 			o.ownedExactCursor = make(map[ownedSliceKey]int, 4)
 		}
