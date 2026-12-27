@@ -167,3 +167,26 @@ func ReleasedOutsideMatchForTest(filtered, unfiltered []*models.Mock, reqBuff []
 func SetOutsideRuleABypassFastPathForTest(bypass bool) bool {
 	return outsideRuleABypassFastPathForTest.Swap(bypass)
 }
+
+// GenericMismatchReportScanCountForTest returns the cumulative number of full
+// mismatch-report scans executed by scanGenericMismatchBest.
+func GenericMismatchReportScanCountForTest() int64 {
+	return genericMismatchReportScanCount()
+}
+
+// GenericMismatchReportCacheHitCountForTest returns the cumulative number of
+// mismatch-report cache and single-flight hits served without rescanning.
+func GenericMismatchReportCacheHitCountForTest() int64 {
+	return genericMismatchReportCacheHitCount()
+}
+
+// GenericMismatchCacheRetainedForTest reports the retained summary entries and
+// cached session pool slice length held on db for WhenRestaged leak checks.
+func GenericMismatchCacheRetainedForTest(db integrations.MockMemDb) (int, int) {
+	return genericMismatchCacheRetained(db)
+}
+
+// GenericMismatchShapeKeyForTest exposes genericMismatchShapeKey for unit tests.
+func GenericMismatchShapeKeyForTest(reqBuffs [][]byte) string {
+	return genericMismatchShapeKey(reqBuffs)
+}

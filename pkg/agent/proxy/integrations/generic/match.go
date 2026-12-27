@@ -19,7 +19,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.uber.org/zap"
 
-	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	pUtil "go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/models"
@@ -3663,84 +3662,7 @@ func buildGenericMismatchReport(ctx context.Context, reqBuffs [][]byte, mockDb i
 }
 
 func buildGenericMismatchReportWithMode(ctx context.Context, reqBuffs [][]byte, mockDb integrations.MockMemDb, answered []*models.Mock, mode genericCallMode) *models.MockMismatchReport {
-	summary := fmt.Sprintf("opaque TCP exchange (%d request buffer(s), first %d bytes)", len(reqBuffs), func() int {
-		if len(reqBuffs) == 0 {
-			return 0
-		}
-		return len(reqBuffs[0])
-	}())
-
-	if ctx.Err() != nil {
-		return mismatch.NewReport(mismatch.ProtocolGeneric, summary).Build()
-	}
-	var mocks []*models.Mock
-	if mode.useOutsidePool {
-		snap := mode.outsideSnap
-		if snap == nil {
-			snap, _, _ = getGenericOutsideSnapshot(mockDb)
-		}
-		if snap != nil {
-			mocks = make([]*models.Mock, 0, len(snap.ahead)+len(snap.pool))
-			mocks = append(mocks, snap.ahead...)
-			mocks = append(mocks, snap.pool...)
-		}
-	} else {
-		var err error
-		mocks, err = mockDb.GetSessionMocks() //nolint:staticcheck // union of startup+session for mismatch report
-		if err != nil {
-			return mismatch.NewReport(mismatch.ProtocolGeneric, summary).Build()
-		}
-	}
-	var genericMocks []*models.Mock
-	for _, m := range mocks {
-		if m != nil && m.Kind == "Generic" {
-			genericMocks = append(genericMocks, m)
-		}
-	}
-	genericMocks = append(genericMocks, answered...)
-	if len(genericMocks) == 0 {
-		return mismatch.NewReport(mismatch.ProtocolGeneric, summary).
-			WithPhase(models.MatchPhaseNoMocks, 0).Build()
-	}
-
-	// The request's bytes are compared with each recording's, wherever reads
-	// cut either (findBinaryMatch), using the same lazy streaming decoder and
-	// bounded exact uint64 shingle matcher so a miss on a multi-MiB body never
-	// allocates multi-GiB shingle maps.
-	req := newSentRequest(reqBuffs)
-	liveStream := chunksByteStream(req.pieces)
-	scratch := make([]byte, streamScratchSize)
-	bestIdx, bestSim := -1, -1.0
-	for idx, mock := range genericMocks {
-		recLen, recStream, comparable := typedPiecesStream(mock.Spec.GenericRequests, scratch)
-		if !comparable {
-			continue
-		}
-		minSim := 0.0
-		if bestSim > 0 {
-			minSim = bestSim
-		}
-		if sim := exactJaccardStreams(recLen, recStream, req.total, liveStream, minSim); sim > bestSim {
-			bestSim = sim
-			bestIdx = idx
-		}
-	}
-
-	b := mismatch.NewReport(mismatch.ProtocolGeneric, summary).
-		WithPhase(models.MatchPhaseExhausted, len(genericMocks))
-	if bestIdx >= 0 {
-		// Under exact serving no similarity serves (fuzzyMatch): the
-		// thresholds would tell a near-miss it should have been answered.
-		served := "thresholds: 0.9 per-test, 0.4 session"
-		if mode.exact {
-			served = "exact serving answers only an identical exchange"
-		}
-		b = b.WithClosest(genericMocks[bestIdx].Name, nil).
-			WithDiff(fmt.Sprintf("closest recorded exchange %q has Jaccard similarity %.2f (%s)", genericMocks[bestIdx].Name, bestSim, served))
-	} else {
-		b = b.WithDiff("no recorded exchange's request could be read to compare")
-	}
-	return b.Build()
+	return buildGenericMismatchReportCached(ctx, reqBuffs, mockDb, answered, mode)
 }
 
 // findBinaryMatch returns the index of the recording most like the request,
