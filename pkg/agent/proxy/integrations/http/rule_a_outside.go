@@ -885,6 +885,24 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 		if len(tier) == 0 {
 			return nil
 		}
+		// Between tests with outside-guard phase info, delegate the full tier
+		// to resolveOutsideBeforeFuzzy BEFORE byteEqualBodyMatches so empty-body
+		// GET calls with changing query/headers (e.g. GET /poll?ts=<new> vs
+		// GET /ping?ts=<new>) and login token renewals always go through
+		// exact-first -> login renewal -> DecideOutsideChangedCall.
+		if hasOutsideGuardPhaseInfo(mockDb) {
+			if pickedOutside, pauseRefused, handled := h.resolveOutsideBeforeFuzzy(ctx, input, live, mockDb, n, tier, nil, false, false, false); handled {
+				if pauseRefused {
+					return nil
+				}
+				if pickedOutside != nil {
+					if tr := h.oneLoginCITrackerFor(mockDb); tr != nil {
+						tr.markRuleAServed(pickedOutside.Name)
+					}
+					return pickedOutside
+				}
+			}
+		}
 		if byteEq := h.byteEqualBodyMatches(input.body, tier); len(byteEq) > 0 {
 			return h.ruleAPickForCallChecked(mockDb, byteEq, isReadOnlyCall, servedTracker, allowRepeatEqual)
 		}
@@ -954,11 +972,27 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 		if len(candPool) == 1 {
 			return h.ruleAPickForCall(mockDb, candPool, isReadOnlyCall, servedTracker)
 		}
-		if okF, fuzzyBest, errF := h.performFuzzyMatch(ctx, candPool, input.body); errF == nil && okF && fuzzyBest != nil {
-			if tr := h.oneLoginCITrackerFor(mockDb); tr != nil {
-				tr.markRuleAServed(fuzzyBest.Name)
+		// Between tests, likeness (performFuzzyMatch) must never pick a used
+		// recording or jump recorded order: check exact byte-equal body first
+		// (skipping already-used non-read-only recordings and reserving
+		// atomically), then pick the earliest unused recording in order.
+		reqBody := string(input.body)
+		claims := outsidePauseClaimsFor(mockDb)
+		tr := h.oneLoginCITrackerFor(mockDb)
+		for _, m := range candPool {
+			if m == nil || m.Spec.HTTPReq == nil || m.Spec.HTTPReq.EffectiveBody() != reqBody {
+				continue
 			}
-			return fuzzyBest
+			if !isReadOnlyCall && httpIsOutsideWriteMockUsed(mockDb, servedTracker, tr, claims, m) {
+				continue
+			}
+			if !isReadOnlyCall && claims != nil && !claims.tryReserve(m.Name) {
+				continue
+			}
+			if tr != nil {
+				tr.markRuleAServed(m.Name)
+			}
+			return m
 		}
 		return h.ruleAPickForCall(mockDb, candPool, isReadOnlyCall, servedTracker)
 	}

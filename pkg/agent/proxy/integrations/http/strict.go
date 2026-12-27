@@ -571,6 +571,9 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 			if served != nil || retry {
 				return served, nil, retry, nil
 			}
+			if dynOut.outsidePauseRefused {
+				return nil, &matchDiag{phase: models.MatchPhaseStrict, candidates: len(comparedPool), pool: comparedPool, live: &live, outsidePauseRefused: true}, false, nil
+			}
 			dynClockRefused = dynOut.clockRefused
 			if !dynOut.clockRefused && !dynOut.exactElsewhere && !isDryMatch(ctx) && !isKnownElsewhere() {
 				if !mockReplay && !h.verifying() {

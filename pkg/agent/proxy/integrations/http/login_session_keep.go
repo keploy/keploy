@@ -172,8 +172,12 @@ func (h *HTTP) ruleAPickForCallChecked(
 		return h.ruleAPickWithNonConsumingMark(mockDb, pool)
 	}
 	tr := h.oneLoginCITrackerFor(mockDb)
+	inGap := isOutsideCallInGap(mockDb)
 	for _, m := range pool {
 		if m == nil {
+			continue
+		}
+		if !isReadOnlyCall && inGap && integrations.IsRecordingUsed(mockDb, m) {
 			continue
 		}
 		if tr != nil && tr.wasRuleAServed(m.Name) {
@@ -186,6 +190,9 @@ func (h *HTTP) ruleAPickForCallChecked(
 			tr.markRuleAServed(m.Name)
 		}
 		return m
+	}
+	if !isReadOnlyCall && len(pool) == 1 && isOutsideCallInGap(mockDb) && !isHTTPPureReceiptResponse(httpRespOf(pool[0])) {
+		return nil
 	}
 	if canRepeat != nil && canRepeat(pool) {
 		last := pool[len(pool)-1]
