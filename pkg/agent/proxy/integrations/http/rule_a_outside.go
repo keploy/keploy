@@ -510,7 +510,7 @@ func outsideRuleAQueryValuesOK(mockDb integrations.MockMemDb, input *req, m *mod
 			continue
 		}
 		if hasDatedTextNonDateMismatch(rv, recAt, lv, liveNow) ||
-			isOutsidePlainNumberedID(rv) || isOutsidePlainNumberedID(lv) {
+			(isOutsidePlainNumberedID(rv) && isOutsidePlainNumberedID(lv)) {
 			return false
 		}
 		if rc := queryValueTypeClass(rv); rc != "" && rc == queryValueTypeClass(lv) {

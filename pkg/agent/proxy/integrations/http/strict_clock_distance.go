@@ -358,43 +358,203 @@ func isPureWholeClockDateOrTimeToken(s string) bool {
 // and 13-digit numeric tokens are cut ONLY within 48h of their own reference
 // clock (recAt for recorded, liveNow for live).
 func isClockDateOrTimePair(recVal string, recAt time.Time, liveVal string, liveNow time.Time) bool {
-	if dynamicval.SameDatedTextNonDateParts(recVal, recAt, liveVal, liveNow) {
-		return true
-	}
-	_, hasA := dynamicval.DatedTextStaticSkeleton(recVal, recAt)
-	_, hasB := dynamicval.DatedTextStaticSkeleton(liveVal, liveNow)
-	if hasA || hasB {
+	if len(recVal) < 7 && len(liveVal) < 7 {
 		return false
+	}
+	sa, hasA := dynamicval.DatedTextStaticSkeleton(recVal, recAt)
+	sb, hasB := dynamicval.DatedTextStaticSkeleton(liveVal, liveNow)
+	if hasA || hasB {
+		return hasA && hasB && sa == sb
 	}
 	return isPureWholeClockDateOrTimeToken(recVal) && isPureWholeClockDateOrTimeToken(liveVal)
 }
 
-// hasDatedTextNonDateMismatch reports whether at least one of recVal (at
-// recAt) or liveVal (at liveNow) contains a parsed date/time token and their
-// remaining non-date text or non-date digits differ (for example
-// "backup-us-east-1-2026-12-20" vs "backup-us-east-2-2026-12-27"). Such pairs
-// must never be collapsed by generic token/container-segment fallbacks.
+// isPureFractionalEpochSkeleton reports whether skel is solely a parsed date/epoch
+// placeholder followed by fractional digits (e.g. "\x00.000100" from
+// "1798394564.000100"), which is a pure timestamp rather than dated text with a
+// differing non-date label.
+func isPureFractionalEpochSkeleton(skel string) bool {
+	if len(skel) < 3 || skel[0] != 0 || skel[1] != '.' {
+		return false
+	}
+	return isAllASCIIDigits(skel[2:])
+}
+
+// hasDatedTextNonDateMismatch reports whether BOTH recVal (at recAt) and
+// liveVal (at liveNow) contain a parsed date/time token with surrounding
+// non-date text whose remaining non-date text or non-date digits differ (for
+// example "backup-us-east-1-2026-12-20" vs "backup-us-east-2-2026-12-27").
+// Pure standalone dates/timestamps (skeleton "\x00") and fractional epochs
+// ("\x00.<digits>") return false so existing clock-distance and epoch matching
+// rules apply unchanged.
 func hasDatedTextNonDateMismatch(recVal string, recAt time.Time, liveVal string, liveNow time.Time) bool {
-	if recVal == liveVal {
+	if recVal == liveVal || (len(recVal) < 7 && len(liveVal) < 7) {
 		return false
 	}
 	sa, okA := dynamicval.DatedTextStaticSkeleton(recVal, recAt)
 	sb, okB := dynamicval.DatedTextStaticSkeleton(liveVal, liveNow)
-	if !okA && !okB {
+	if !okA || !okB {
 		return false
 	}
-	if okA != okB {
+	if sa == sb {
+		return false
+	}
+	if (sa == "\x00" || isPureFractionalEpochSkeleton(sa)) &&
+		(sb == "\x00" || isPureFractionalEpochSkeleton(sb)) {
+		return false
+	}
+	if datedSkeletonsDifferOnlyInOpaqueRandom(sa, sb) {
+		return false
+	}
+	return true
+}
+
+// replaceEmbeddedUUIDsInSkeleton replaces embedded 36-byte UUID substrings in
+// a dated-text skeleton with "\x01" so composite segments like
+// "quota:<uuid>:2026-12-27" or "<ms>-<uuid>.jpg" compare equal on their fixed
+// non-date text while preserving fixed prefix mismatches ("other:" vs "quota:").
+func replaceEmbeddedUUIDsInSkeleton(s string) string {
+	if len(s) < 36 {
+		return s
+	}
+	var b strings.Builder
+	i := 0
+	for i <= len(s)-36 {
+		if s[i+8] == '-' && s[i+13] == '-' && s[i+18] == '-' && s[i+23] == '-' &&
+			isUUID36(s[i:i+36]) &&
+			(i == 0 || !isASCIIAlnumByte(s[i-1])) &&
+			(i+36 == len(s) || !isASCIIAlnumByte(s[i+36])) {
+			if b.Len() == 0 {
+				b.Grow(len(s))
+				b.WriteString(s[:i])
+			}
+			b.WriteByte(1)
+			i += 36
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteByte(s[i])
+		}
+		i++
+	}
+	if b.Len() == 0 {
+		return s
+	}
+	b.WriteString(s[i:])
+	return b.String()
+}
+
+func isASCIIAlnumByte(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+// splitDatedSkeletonParts splits a dated-text skeleton into alternating runs
+// of non-delimiter characters and single delimiter bytes ('-', '_', ':', '.',
+// '/', '\x00', '\x01') so structure and delimiters stay locked while individual
+// opaque random sub-tokens can be recognized.
+func splitDatedSkeletonParts(s string) []string {
+	var parts []string
+	start := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '-' || c == '_' || c == ':' || c == '.' || c == '/' || c == 0 || c == 1 {
+			if i > start {
+				parts = append(parts, s[start:i])
+			}
+			parts = append(parts, s[i:i+1])
+			start = i + 1
+		}
+	}
+	if start < len(s) {
+		parts = append(parts, s[start:])
+	}
+	return parts
+}
+
+// isOpaqueMixedAlnumSubtoken reports whether tok is a random base36/nanoid
+// sub-token (>=6 ASCII alnum chars with at least 2 letter<->digit class
+// transitions, such as "k9x2p4", "47ona3", or "q9zzz1"), excluding short
+// numbered labels like "v1", "v2", "east1", or "shard01".
+func isOpaqueMixedAlnumSubtoken(tok string) bool {
+	if len(tok) < 6 {
+		return false
+	}
+	transitions := 0
+	prevKind := 0 // 1 = letter, 2 = digit
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		var kind int
+		switch {
+		case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'):
+			kind = 1
+		case c >= '0' && c <= '9':
+			kind = 2
+		default:
+			return false
+		}
+		if prevKind != 0 && kind != prevKind {
+			transitions++
+		}
+		prevKind = kind
+	}
+	return transitions >= 2
+}
+
+// datedSkeletonsDifferOnlyInOpaqueRandom reports whether two dated-text
+// skeletons differ only in embedded app-minted UUIDs or random opaque suffixes
+// (such as "avatar-<ms>-482910233.png", "<ms>-k9x2p4.jpg", or S3 receipt keys
+// "<user>_<ms>_<base36>"), never matching numbered/named labels like
+// "east-1"/"east-2", "shard-01"/"shard-02", "v1"/"v2", or "orders"/"users".
+func datedSkeletonsDifferOnlyInOpaqueRandom(sa, sb string) bool {
+	na := replaceEmbeddedUUIDsInSkeleton(sa)
+	nb := replaceEmbeddedUUIDsInSkeleton(sb)
+	if na == nb {
 		return true
 	}
-	return sa != sb
+	pa := splitDatedSkeletonParts(na)
+	pb := splitDatedSkeletonParts(nb)
+	if len(pa) != len(pb) {
+		return false
+	}
+	sawOpaque := false
+	sawMixedAlnum := false
+	nonOpaqueDiff := 0
+	for i := range pa {
+		if pa[i] == pb[i] {
+			continue
+		}
+		if len(pa[i]) == 1 && !isASCIIAlnumByte(pa[i][0]) {
+			return false
+		}
+		if len(pb[i]) == 1 && !isASCIIAlnumByte(pb[i][0]) {
+			return false
+		}
+		if len(pa[i]) >= 7 && len(pb[i]) >= 7 && isAllASCIIDigits(pa[i]) && isAllASCIIDigits(pb[i]) {
+			sawOpaque = true
+			continue
+		}
+		if isOpaqueMixedAlnumSubtoken(pa[i]) && isOpaqueMixedAlnumSubtoken(pb[i]) {
+			sawOpaque = true
+			sawMixedAlnum = true
+			continue
+		}
+		nonOpaqueDiff++
+	}
+	if sawOpaque && nonOpaqueDiff == 0 {
+		return true
+	}
+	if sawMixedAlnum && nonOpaqueDiff == 1 && len(pa) >= 3 {
+		return true
+	}
+	return false
 }
 
 // isOutsidePlainNumberedID reports whether s has the form "<label><sep><digits>"
-// (such as "tenant-1712345678", "account_20231105", or "ord-1712345678123")
-// where a plain-word prefix is followed by a separator and an all-digit ID.
-// When its digits are NOT within 48h of its reference clock (so
-// isClockDateOrTimePair returned false), such an identifier must stay a plain
-// numbered ID rather than being collapsed as an opaque random "token".
+// where <digits> is an 8-, 10-, or 13-digit bare number (such as
+// "tenant-1712345678", "account_20231105", or "ord-1712345678123"). When its
+// digits are NOT within 48h of its reference clock (so isClockDateOrTimePair
+// returned false), such an identifier must stay a plain numbered ID outside
+// tests rather than being collapsed as an opaque random "token".
 func isOutsidePlainNumberedID(s string) bool {
 	if len(s) < 10 {
 		return false
@@ -404,10 +564,16 @@ func isOutsidePlainNumberedID(s string) bool {
 		return false
 	}
 	suffix := s[sep+1:]
-	if len(suffix) < 6 || !isAllASCIIDigits(suffix) {
+	if (len(suffix) != 8 && len(suffix) != 10 && len(suffix) != 13) || !isAllASCIIDigits(suffix) {
+		return false
+	}
+	if cls := queryValueTypeClass(s); cls == "uuid" || cls == "hex" {
 		return false
 	}
 	prefix := s[:sep]
+	if isUUID36(prefix) {
+		return false
+	}
 	hasAlpha := false
 	for i := 0; i < len(prefix); i++ {
 		c := prefix[i]

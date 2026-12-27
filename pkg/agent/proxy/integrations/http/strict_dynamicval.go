@@ -5278,8 +5278,11 @@ func isPathUUIDOrAppMintedPair(fieldPath, recVal, liveVal string, opts dynamicva
 		return sameClockDistanceAcrossZonesHTTP(recVal, opts.RecordedAt, liveVal, opts.Now) ||
 			isSamePeriodStartDateHTTP(recVal, liveVal, opts.RecordedAt, opts.Now)
 	}
-	if hasDatedTextNonDateMismatch(recVal, opts.RecordedAt, liveVal, opts.Now) ||
-		isOutsidePlainNumberedID(recVal) || isOutsidePlainNumberedID(liveVal) {
+	if hasDatedTextNonDateMismatch(recVal, opts.RecordedAt, liveVal, opts.Now) {
+		return false
+	}
+	if !isClockDateOrTimePair(recVal, opts.RecordedAt, liveVal, opts.Now) &&
+		isOutsidePlainNumberedID(recVal) && isOutsidePlainNumberedID(liveVal) {
 		return false
 	}
 	if c := urlSegmentTypeClass(recVal); c != "" && c != "digits" && c == urlSegmentTypeClass(liveVal) {
@@ -5326,8 +5329,7 @@ func isQueryLongTokenOrAppMintedPair(fieldPath, recVal, liveVal string, opts dyn
 	if reSegLongHex.MatchString(recVal) && reSegLongHex.MatchString(liveVal) {
 		return true
 	}
-	if hasDatedTextNonDateMismatch(recVal, opts.RecordedAt, liveVal, opts.Now) ||
-		isOutsidePlainNumberedID(recVal) || isOutsidePlainNumberedID(liveVal) {
+	if hasDatedTextNonDateMismatch(recVal, opts.RecordedAt, liveVal, opts.Now) {
 		return false
 	}
 	if isHighEntropyOpaqueToken(recVal) && isHighEntropyOpaqueToken(liveVal) {
@@ -6578,17 +6580,6 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 		s.workloadClaimDiffs += countWorkloadTokenClaimDiffs(recVal, liveVal)
 		s.addField(fieldPath, recVal)
 		return true
-	}
-	if !s.marks.allowsDiff(fieldPath, recVal, liveVal) &&
-		(fieldPath == "path" || strings.HasPrefix(fieldPath, "path.") || strings.HasPrefix(fieldPath, "query.")) &&
-		!opts.RecordedAt.IsZero() && !opts.Now.IsZero() {
-		if hasDatedTextNonDateMismatch(recVal, opts.RecordedAt, liveVal, opts.Now) {
-			return s.refuse(refuseDynamicValDifferent, fieldPath)
-		}
-		if !isClockDateOrTimePair(recVal, opts.RecordedAt, liveVal, opts.Now) &&
-			isOutsidePlainNumberedID(recVal) && isOutsidePlainNumberedID(liveVal) {
-			return s.refuse(refuseDynamicValDifferent, fieldPath)
-		}
 	}
 	verdict, kind, reason := dynamicval.MatchFieldValueVerdict(fieldPath, recVal, liveVal, opts)
 	switch verdict {
@@ -8662,17 +8653,6 @@ func (s *dynamicEvalState) shouldEvalSlashValueWhole(fieldPath, recVal, liveVal 
 func (s *dynamicEvalState) evalUnparseableURLAsText(fieldPath, recVal, liveVal string, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
 	if isKeyEqualsPlainNumberPair(recVal, liveVal) {
 		return s.refuse(refuseDynamicValDifferent, fieldPath)
-	}
-	if !s.marks.allowsDiff(fieldPath, recVal, liveVal) &&
-		(fieldPath == "path" || strings.HasPrefix(fieldPath, "path.") || strings.HasPrefix(fieldPath, "query.")) &&
-		!opts.RecordedAt.IsZero() && !opts.Now.IsZero() {
-		if hasDatedTextNonDateMismatch(recVal, opts.RecordedAt, liveVal, opts.Now) {
-			return s.refuse(refuseDynamicValDifferent, fieldPath)
-		}
-		if !isClockDateOrTimePair(recVal, opts.RecordedAt, liveVal, opts.Now) &&
-			isOutsidePlainNumberedID(recVal) && isOutsidePlainNumberedID(liveVal) {
-			return s.refuse(refuseDynamicValDifferent, fieldPath)
-		}
 	}
 	verdict, kind, reason := dynamicval.MatchFieldValueVerdict(fieldPath, recVal, liveVal, opts)
 	switch verdict {

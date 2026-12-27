@@ -6752,12 +6752,11 @@ func pathMatchesModuloDynamicSegmentsWithOpts(mockPath, reqPath string, dynOpts 
 			}
 		}
 		if !dynOpts.RecordedAt.IsZero() && !dynOpts.Now.IsZero() {
-			if isClockDateOrTimePair(ms[i], dynOpts.RecordedAt, rs[i], dynOpts.Now) {
-				differed = true
-				continue
+			if hasDatedTextNonDateMismatch(ms[i], dynOpts.RecordedAt, rs[i], dynOpts.Now) {
+				return false
 			}
-			if hasDatedTextNonDateMismatch(ms[i], dynOpts.RecordedAt, rs[i], dynOpts.Now) ||
-				isOutsidePlainNumberedID(ms[i]) || isOutsidePlainNumberedID(rs[i]) {
+			if !isClockDateOrTimePair(ms[i], dynOpts.RecordedAt, rs[i], dynOpts.Now) &&
+				isOutsidePlainNumberedID(ms[i]) && isOutsidePlainNumberedID(rs[i]) {
 				return false
 			}
 		}
@@ -7755,14 +7754,14 @@ func (h *HTTP) queryParamsMatchWithNoiseOpts(ctx context.Context, mockParams map
 					continue
 				}
 				if allowOutsideDatedQuery {
-					if isClockDateOrTimePair(rv[i], dynOpts.RecordedAt, av[i], dynOpts.Now) {
-						continue
-					}
 					if v, isCal := matchHTTPDatedPathSegment(rv[i], av[i], dynOpts); isCal && v != dynamicval.VerdictDifferent {
 						continue
 					}
-					if hasDatedTextNonDateMismatch(rv[i], dynOpts.RecordedAt, av[i], dynOpts.Now) ||
-						isOutsidePlainNumberedID(rv[i]) || isOutsidePlainNumberedID(av[i]) {
+					if hasDatedTextNonDateMismatch(rv[i], dynOpts.RecordedAt, av[i], dynOpts.Now) {
+						return false
+					}
+					if !isClockDateOrTimePair(rv[i], dynOpts.RecordedAt, av[i], dynOpts.Now) &&
+						isOutsidePlainNumberedID(rv[i]) && isOutsidePlainNumberedID(av[i]) {
 						return false
 					}
 				}

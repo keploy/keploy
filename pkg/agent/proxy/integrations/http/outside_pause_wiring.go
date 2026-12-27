@@ -2396,9 +2396,23 @@ type outsideReadPoolMemo struct {
 	poolLen        int
 	soleAPIKeyDone bool
 	soleAPIKeyOK   bool
+	exactInSetDone bool
+	exactInSet     bool
 	queryValOwners map[string]map[string]*models.Mock
 	bodyValOwners  map[string]map[string]*models.Mock
 	setQueryCache  *outsideRecordedSetQueryCache
+}
+
+func (memo *outsideReadPoolMemo) exactMatchInRecordedSet(mockDb integrations.MockMemDb, input *req, live destination) bool {
+	if memo != nil && memo.exactInSetDone {
+		return memo.exactInSet
+	}
+	found, _ := findExactHTTPMatchInRecordedSet(mockDb, input, live)
+	if memo != nil {
+		memo.exactInSetDone = true
+		memo.exactInSet = found
+	}
+	return found
 }
 
 func (memo *outsideReadPoolMemo) bindPool(pool []*models.Mock) bool {
@@ -2621,7 +2635,7 @@ func (h *HTTP) outsideDiffsAllowedForReadInGapWithMemo(
 			}
 		}
 	}
-	if exactInSet, _ := findExactHTTPMatchInRecordedSet(mockDb, input, live); exactInSet {
+	if memo.exactMatchInRecordedSet(mockDb, input, live) {
 		return false
 	}
 	if h.Logger != nil {
@@ -2744,7 +2758,7 @@ func outsideReadDiffValueAllowed(ctx context.Context, mockDb integrations.MockMe
 			return true
 		}
 		if hasDatedTextNonDateMismatch(recVal, recAt, liveVal, liveNow) ||
-			isOutsidePlainNumberedID(recVal) || isOutsidePlainNumberedID(liveVal) {
+			(isOutsidePlainNumberedID(recVal) && isOutsidePlainNumberedID(liveVal)) {
 			return false
 		}
 		if c := queryValueTypeClass(recVal); c != "" && c == queryValueTypeClass(liveVal) {
@@ -2782,7 +2796,7 @@ func outsideReadDiffValueAllowed(ctx context.Context, mockDb integrations.MockMe
 				continue
 			}
 			if hasDatedTextNonDateMismatch(rSegs[i], recAt, lSegs[i], liveNow) ||
-				isOutsidePlainNumberedID(rSegs[i]) || isOutsidePlainNumberedID(lSegs[i]) {
+				(isOutsidePlainNumberedID(rSegs[i]) && isOutsidePlainNumberedID(lSegs[i])) {
 				return false
 			}
 			rc := urlSegmentTypeClass(rSegs[i])
@@ -2824,7 +2838,7 @@ func outsideReadDiffValueAllowed(ctx context.Context, mockDb integrations.MockMe
 			return true
 		}
 		if hasDatedTextNonDateMismatch(recS, recAt, liveS, liveNow) ||
-			isOutsidePlainNumberedID(recS) || isOutsidePlainNumberedID(liveS) {
+			(isOutsidePlainNumberedID(recS) && isOutsidePlainNumberedID(liveS)) {
 			return false
 		}
 		rc := queryValueTypeClass(recS)
