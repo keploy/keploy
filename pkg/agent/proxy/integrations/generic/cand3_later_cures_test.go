@@ -840,12 +840,11 @@ func TestSQLServer_GapWrite_WorkerAndStateSwap_50RunsAlwaysR1(t *testing.T) {
 	})
 }
 
-// TestSQLServer_GapWrite_UnlistedIdentityKey_Device_AAB proves FA1: even when
-// a caller's identity key ("device") is not on the fixed WHO/worker word list,
-// after A's recording is used, A#2 with a changed state never steals B's
-// unused recording, and B#1 still gets B's own row (both data-carrying and
-// receipt-only).
-func TestSQLServer_GapWrite_UnlistedIdentityKey_Device_AAB(t *testing.T) {
+// TestSQLServer_GapWrite_OutcomeSingleWorker_BothWritesAnswered verifies that
+// ordinary non-identity text fields (e.g. outcome) matching a used recording
+// never block an unused recording in the same pause or a later pause: both
+// writes are answered on both staged and slow paths.
+func TestSQLServer_GapWrite_OutcomeSingleWorker_BothWritesAnswered(t *testing.T) {
 	ctx := context.Background()
 	logger := zap.NewNop()
 	base := time.Now().UTC().Truncate(time.Second)
@@ -858,89 +857,96 @@ func TestSQLServer_GapWrite_UnlistedIdentityKey_Device_AAB(t *testing.T) {
 		{TestCase: "test-2", Start: t2Start, End: t2End},
 	}
 
-	const stmtData = "INSERT INTO device_status(payload) OUTPUT INSERTED.id VALUES (@p1)"
-	const stmtReceipt = "INSERT INTO device_status(payload) VALUES (@p1)"
-	mkDev := func(stmt, name, payload string, resp []byte, ts time.Time) *models.Mock {
-		req := buildTDSPauseRPC(stmt, fmt.Sprintf("@p1 nvarchar(%d)", len(payload)), []string{"@p1"}, []string{payload})
-		m := mkFinalReviewBinMock(name, req, resp, ts, models.LifetimePerTest)
+	const stmtJob = "INSERT INTO job_runs(payload) OUTPUT INSERTED.id VALUES (@p1)"
+	mkJob := func(name, payload string, rowID int, ts time.Time) *models.Mock {
+		req := buildTDSPauseRPC(stmtJob, fmt.Sprintf("@p1 nvarchar(%d)", len(payload)), []string{"@p1"}, []string{payload})
+		m := mkFinalReviewBinMock(name, req, buildChgvalTDSResp(rowID), ts, models.LifetimePerTest)
 		m.Spec.Metadata["type"] = "config"
 		m.TestModeInfo.IsFiltered = true
 		return m
 	}
 
-	t.Run("data_carrying_A_A_B_never_steals_B", func(t *testing.T) {
-		rA := mkDev(stmtData, "dev-a", `{"device":"dev-a","state":"busy"}`, buildChgvalTDSResp(101), t1End.Add(1*time.Second))
-		rB := mkDev(stmtData, "dev-b", `{"device":"dev-b","state":"idle"}`, buildChgvalTDSResp(202), t1End.Add(2*time.Second))
-		all := []*models.Mock{rA, rB}
+	p1 := `{"outcome":"ok","state":"ready"}`
+	p2 := `{"outcome":"ok","state":"done"}`
+	req1 := buildTDSPauseRPC(stmtJob, fmt.Sprintf("@p1 nvarchar(%d)", len(p1)), []string{"@p1"}, []string{p1})
+	req2 := buildTDSPauseRPC(stmtJob, fmt.Sprintf("@p1 nvarchar(%d)", len(p2)), []string{"@p1"}, []string{p2})
 
-		mm := proxy.NewMockManager(nil, nil, logger)
-		t.Cleanup(mm.Close)
-		mm.SetExactMatching(true)
-		mm.SetAppClock(func(time.Time) (time.Time, bool) { return base, true })
-		mm.SeedRecordedWindows(windows)
-		mm.SetMocksWithWindow(nil, all, models.BaseTime, models.BaseTime)
-		mm.SetMocksWithWindow(nil, all, t1Start, t1End)
-		mm.CloseActiveTestWindow()
+	t.Run("same_gap_both_writes_answered", func(t *testing.T) {
+		for _, slow := range []bool{false, true} {
+			mode := "staged"
+			if slow {
+				mode = "slow"
+			}
+			t.Run(mode, func(t *testing.T) {
+				r1 := mkJob("job-r1", `{"outcome":"ok","state":"busy"}`, 101, t1End.Add(1*time.Second))
+				r2 := mkJob("job-r2", `{"outcome":"failed","state":"idle"}`, 202, t1End.Add(2*time.Second))
+				all := []*models.Mock{r1, r2}
 
-		pA1 := `{"device":"dev-a","state":"ready"}`
-		pA2 := `{"device":"dev-a","state":"done"}`
-		pB1 := `{"device":"dev-b","state":"done"}`
-		reqA1 := buildTDSPauseRPC(stmtData, fmt.Sprintf("@p1 nvarchar(%d)", len(pA1)), []string{"@p1"}, []string{pA1})
-		reqA2 := buildTDSPauseRPC(stmtData, fmt.Sprintf("@p1 nvarchar(%d)", len(pA2)), []string{"@p1"}, []string{pA2})
-		reqB1 := buildTDSPauseRPC(stmtData, fmt.Sprintf("@p1 nvarchar(%d)", len(pB1)), []string{"@p1"}, []string{pB1})
+				mm := proxy.NewMockManager(nil, nil, logger)
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return base, true })
+				mm.SeedRecordedWindows(windows)
+				mm.SetMocksWithWindow(nil, all, models.BaseTime, models.BaseTime)
+				mm.SetMocksWithWindow(nil, all, t1Start, t1End)
+				mm.CloseActiveTestWindow()
 
-		ok1, resp1, err1 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{reqA1}, mm)
-		if err1 != nil || !ok1 || !bytes.Equal(decodePayloadBytes(t, resp1), buildChgvalTDSResp(101)) {
-			t.Fatalf("A#1 want 101, got ok=%v err=%v resp=%q", ok1, err1, string(decodePayloadBytes(t, resp1)))
-		}
-		ok2, resp2, err2 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{reqA2}, mm)
-		if err2 == nil && ok2 {
-			t.Fatalf("A#2 MUST NOT steal B's unused recording, got resp=%q", string(decodePayloadBytes(t, resp2)))
-		}
-		ok3, resp3, err3 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{reqB1}, mm)
-		if err3 != nil || !ok3 || !bytes.Equal(decodePayloadBytes(t, resp3), buildChgvalTDSResp(202)) {
-			t.Fatalf("B#1 want its own 202, got ok=%v err=%v resp=%q", ok3, err3, string(decodePayloadBytes(t, resp3)))
+				var db integrations.MockMemDb = mm
+				if slow {
+					db = &slowPathMockManager{MockManager: mm}
+				}
+
+				ok1, resp1, err1 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{req1}, db)
+				if err1 != nil || !ok1 || !bytes.Equal(decodePayloadBytes(t, resp1), buildChgvalTDSResp(101)) {
+					t.Fatalf("%s write 1 want 101, got ok=%v err=%v resp=%q", mode, ok1, err1, string(decodePayloadBytes(t, resp1)))
+				}
+				ok2, resp2, err2 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{req2}, db)
+				if err2 != nil || !ok2 || !bytes.Equal(decodePayloadBytes(t, resp2), buildChgvalTDSResp(202)) {
+					t.Fatalf("%s write 2 MUST be answered (want 202, never refuse), got ok=%v err=%v resp=%q",
+						mode, ok2, err2, string(decodePayloadBytes(t, resp2)))
+				}
+			})
 		}
 	})
 
-	t.Run("receipt_only_A_A_B_repeats_A_and_preserves_B", func(t *testing.T) {
-		respA := buildChgvalTDSReceiptResp(71, 1)
-		respB := buildChgvalTDSReceiptResp(72, 2)
-		rA := mkDev(stmtReceipt, "dev-rc-a", `{"device":"dev-a","state":"busy"}`, respA, t1End.Add(1*time.Second))
-		rB := mkDev(stmtReceipt, "dev-rc-b", `{"device":"dev-b","state":"idle"}`, respB, t1End.Add(2*time.Second))
-		all := []*models.Mock{rA, rB}
+	t.Run("cross_pause_gap1_used_does_not_block_gap2_unused", func(t *testing.T) {
+		for _, slow := range []bool{false, true} {
+			mode := "staged"
+			if slow {
+				mode = "slow"
+			}
+			t.Run(mode, func(t *testing.T) {
+				rGap1 := mkJob("job-g1", `{"outcome":"ok","state":"busy"}`, 101, t1End.Add(1*time.Second))
+				rGap2 := mkJob("job-g2", `{"outcome":"failed","state":"idle"}`, 202, t2End.Add(1*time.Second))
+				all := []*models.Mock{rGap1, rGap2}
 
-		mm := proxy.NewMockManager(nil, nil, logger)
-		t.Cleanup(mm.Close)
-		mm.SetExactMatching(true)
-		mm.SetAppClock(func(time.Time) (time.Time, bool) { return base, true })
-		mm.SeedRecordedWindows(windows)
-		mm.SetMocksWithWindow(nil, all, models.BaseTime, models.BaseTime)
-		mm.SetMocksWithWindow(nil, all, t1Start, t1End)
-		mm.CloseActiveTestWindow()
+				mm := proxy.NewMockManager(nil, nil, logger)
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return base, true })
+				mm.SeedRecordedWindows(windows)
+				mm.SetMocksWithWindow(nil, all, models.BaseTime, models.BaseTime)
+				mm.SetMocksWithWindow(nil, all, t1Start, t1End)
+				mm.CloseActiveTestWindow()
 
-		pA1 := `{"device":"dev-a","state":"ready"}`
-		pA2 := `{"device":"dev-a","state":"done"}`
-		pB1 := `{"device":"dev-b","state":"done"}`
-		reqA1 := buildTDSPauseRPC(stmtReceipt, fmt.Sprintf("@p1 nvarchar(%d)", len(pA1)), []string{"@p1"}, []string{pA1})
-		reqA2 := buildTDSPauseRPC(stmtReceipt, fmt.Sprintf("@p1 nvarchar(%d)", len(pA2)), []string{"@p1"}, []string{pA2})
-		reqB1 := buildTDSPauseRPC(stmtReceipt, fmt.Sprintf("@p1 nvarchar(%d)", len(pB1)), []string{"@p1"}, []string{pB1})
+				var db integrations.MockMemDb = mm
+				if slow {
+					db = &slowPathMockManager{MockManager: mm}
+				}
 
-		ok1, got1, err1 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{reqA1}, mm)
-		if err1 != nil || !ok1 || !bytes.Equal(decodePayloadBytes(t, got1), respA) {
-			t.Fatalf("receipt A#1 want respA, got ok=%v err=%v", ok1, err1)
-		}
-		ok2, got2, err2 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{reqA2}, mm)
-		if err2 != nil || !ok2 || !bytes.Equal(decodePayloadBytes(t, got2), respA) {
-			t.Fatalf("receipt A#2 want repeat respA (not B), got ok=%v err=%v matchB=%v",
-				ok2, err2, bytes.Equal(decodePayloadBytes(t, got2), respB))
-		}
-		if integrations.IsRecordingUsed(mm, rB) {
-			t.Fatalf("receipt A#2 MUST NOT mark B's recording used")
-		}
-		ok3, got3, err3 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{reqB1}, mm)
-		if err3 != nil || !ok3 || !bytes.Equal(decodePayloadBytes(t, got3), respB) {
-			t.Fatalf("receipt B#1 want respB, got ok=%v err=%v", ok3, err3)
+				ok1, resp1, err1 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{req1}, db)
+				if err1 != nil || !ok1 || !bytes.Equal(decodePayloadBytes(t, resp1), buildChgvalTDSResp(101)) {
+					t.Fatalf("%s gap1 write want 101, got ok=%v err=%v resp=%q", mode, ok1, err1, string(decodePayloadBytes(t, resp1)))
+				}
+				mm.SetMocksWithWindow(nil, all, t2Start, t2End)
+				mm.CloseActiveTestWindow()
+
+				ok2, resp2, err2 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{req2}, db)
+				if err2 != nil || !ok2 || !bytes.Equal(decodePayloadBytes(t, resp2), buildChgvalTDSResp(202)) {
+					t.Fatalf("%s gap2 write want own gap2 row 202, got ok=%v err=%v resp=%q",
+						mode, ok2, err2, string(decodePayloadBytes(t, resp2)))
+				}
+			})
 		}
 	})
 }

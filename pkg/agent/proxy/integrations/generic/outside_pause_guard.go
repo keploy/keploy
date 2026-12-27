@@ -1401,63 +1401,6 @@ func matchOutsideChangedWrite(
 							}
 						}
 					}
-					// When a used recording of the shape matches at least one
-					// non-exempt, non-numeric live text field and an unused
-					// candidate matches none of them (differing on a field the
-					// used recording matches), block the unused candidate so a
-					// repeated caller whose identity key is not on the fixed
-					// word list (e.g. "device") never steals another caller's
-					// unused recording.
-					textPaths := make([]string, 0, len(liveOwnerFields))
-					for path, lv := range liveOwnerFields {
-						lv = strings.TrimSpace(lv)
-						if lv == "" || (lv[0] == '{' && lv[len(lv)-1] == '}') || exempt(path) ||
-							isNumericLikeGuardVal(lv) || isOutsideGuardIgnorableToken(lv) {
-							continue
-						}
-						textPaths = append(textPaths, path)
-					}
-					sort.Strings(textPaths)
-					if len(textPaths) > 0 {
-						usedMatched := make(map[string]bool, len(textPaths))
-						for _, m := range nonFitEligible {
-							if nonFitBlocked[m] || !isUsed(m) {
-								continue
-							}
-							for _, path := range textPaths {
-								lv := strings.TrimSpace(liveOwnerFields[path])
-								if rv, okV := valueAt(m, path); okV && strings.TrimSpace(rv) == lv {
-									usedMatched[path] = true
-								}
-							}
-						}
-						if len(usedMatched) > 0 {
-							for _, m := range nonFitEligible {
-								if nonFitBlocked[m] || isUsed(m) {
-									continue
-								}
-								matchesAny := false
-								differsOnUsedMatched := false
-								for _, path := range textPaths {
-									lv := strings.TrimSpace(liveOwnerFields[path])
-									rv, okV := valueAt(m, path)
-									if okV && strings.TrimSpace(rv) == lv {
-										matchesAny = true
-										break
-									}
-									if usedMatched[path] && okV && strings.TrimSpace(rv) != "" && strings.TrimSpace(rv) != lv {
-										differsOnUsedMatched = true
-									}
-								}
-								if !matchesAny && differsOnUsedMatched {
-									if nonFitBlocked == nil {
-										nonFitBlocked = make(map[*models.Mock]bool, len(nonFitEligible))
-									}
-									nonFitBlocked[m] = true
-								}
-							}
-						}
-					}
 					if len(nonFitBlocked) > 0 {
 						reqIsUsed = func(m *models.Mock) bool {
 							return isUsed(m) || nonFitBlocked[m]
