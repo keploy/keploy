@@ -1260,12 +1260,14 @@ func (m *MockManager) ResetForReplaySession() {
 	m.SetRecordedOfKindPinned(nil)
 	m.SetRecordedAll(nil)
 	m.SetRecordedAllRequestsOnly(nil)
+	m.SetPrebuiltOriginIndex(nil)
 	m.exact.ofKind.mu.Lock()
 	m.exact.ofKind.staged = nil
 	m.exact.ofKind.reqOnlyStaged = nil
 	m.exact.ofKind.pinnedStaged = nil
 	m.exact.ofKind.allStaged = nil
 	m.exact.ofKind.allReqOnlyStaged = nil
+	m.exact.ofKind.originStaged = nil
 	m.exact.ofKind.mu.Unlock()
 	m.bumpRecordedSetGen()
 	m.resetColdCache()

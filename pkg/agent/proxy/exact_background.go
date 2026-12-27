@@ -284,12 +284,15 @@ func (m *MockManager) SetRecordedOfKindPinned(src func(kind models.Kind, visit f
 
 // SetRecordedAll sets where set-wide scans (RangeAllRecordedSet) read the
 // complete staged test set across all kinds (both resident and on-disk mocks);
-// nil clears it. Installed atomically with the staging in
+// nil clears it. Also clears any pending pre-built origin index source so a
+// caller that replaces SetRecordedAll without calling SetPrebuiltOriginIndex
+// never serves a stale snapshot. Installed atomically with the staging in
 // installRecordedOfKindLocked under swapMu.
 func (m *MockManager) SetRecordedAll(src func(visit func(name string, load func() (*models.Mock, error)) bool) error) {
 	m.exact.ofKind.mu.Lock()
 	defer m.exact.ofKind.mu.Unlock()
 	m.exact.ofKind.allSrc = src
+	m.exact.ofKind.originSrc = nil
 }
 
 // SetRecordedAllRequestsOnly sets the opt-in request-only all-kind reader
@@ -298,6 +301,16 @@ func (m *MockManager) SetRecordedAllRequestsOnly(src func(visit func(name string
 	m.exact.ofKind.mu.Lock()
 	defer m.exact.ofKind.mu.Unlock()
 	m.exact.ofKind.allReqOnlySrc = src
+}
+
+// SetPrebuiltOriginIndex installs the frozen set-wide origin index supplier
+// built during mock ingest; nil clears it so buildOriginIndex falls back to
+// RangeAllRecordedSetRequestsOnly. Installed atomically with the staging in
+// installRecordedOfKindLocked under swapMu.
+func (m *MockManager) SetPrebuiltOriginIndex(src func() (*integrations.OriginIndexSnapshot, integrations.PrebuiltOriginIndexState)) {
+	m.exact.ofKind.mu.Lock()
+	defer m.exact.ofKind.mu.Unlock()
+	m.exact.ofKind.originSrc = src
 }
 
 // recordedOfKindSource is where the pairing reads recordings of a kind the
@@ -319,15 +332,17 @@ type recordedOfKindSource struct {
 	allStaged        func(visit func(name string, load func() (*models.Mock, error)) bool) error
 	allReqOnlySrc    func(visit func(name string, load func() (*models.Mock, error)) bool) error
 	allReqOnlyStaged func(visit func(name string, load func() (*models.Mock, error)) bool) error
+	originSrc        func() (*integrations.OriginIndexSnapshot, integrations.PrebuiltOriginIndexState)
+	originStaged     func() (*integrations.OriginIndexSnapshot, integrations.PrebuiltOriginIndexState)
 }
 
 // installRecordedOfKindLocked makes the source the agent handed last
-// (SetRecordedOfKind / SetRecordedAll) the staging's, holding swapMu, which
-// the staging holds as it changes the trees and moves the staging epoch: a
-// reader of the set as recorded that takes swapMu (RangeRecordedSet /
-// RangeAllRecordedSet) reads one staging's trees and source, never one set's
-// trees with the next set's source, which the agent hands before it stages
-// that set.
+// (SetRecordedOfKind / SetRecordedAll / SetPrebuiltOriginIndex) the staging's,
+// holding swapMu, which the staging holds as it changes the trees and moves
+// the staging epoch: a reader of the set as recorded that takes swapMu
+// (RangeRecordedSet / RangeAllRecordedSet / PrebuiltOriginIndex) reads one
+// staging's trees and source, never one set's trees with the next set's
+// source, which the agent hands before it stages that set.
 func (m *MockManager) installRecordedOfKindLocked() {
 	m.exact.ofKind.mu.Lock()
 	m.exact.ofKind.staged = m.exact.ofKind.src
@@ -335,6 +350,7 @@ func (m *MockManager) installRecordedOfKindLocked() {
 	m.exact.ofKind.pinnedStaged = m.exact.ofKind.pinnedSrc
 	m.exact.ofKind.allStaged = m.exact.ofKind.allSrc
 	m.exact.ofKind.allReqOnlyStaged = m.exact.ofKind.allReqOnlySrc
+	m.exact.ofKind.originStaged = m.exact.ofKind.originSrc
 	m.exact.ofKind.mu.Unlock()
 	m.exact.recorded.mu.Lock()
 	m.exact.recorded.staged = m.exact.recorded.pendingStagedLocked()
@@ -363,6 +379,9 @@ func (m *MockManager) syncRecordedSources() {
 	}
 	if m.exact.ofKind.allReqOnlyStaged == nil && m.exact.ofKind.allReqOnlySrc != nil {
 		m.exact.ofKind.allReqOnlyStaged = m.exact.ofKind.allReqOnlySrc
+	}
+	if m.exact.ofKind.originStaged == nil && m.exact.ofKind.originSrc != nil {
+		m.exact.ofKind.originStaged = m.exact.ofKind.originSrc
 	}
 	m.exact.ofKind.mu.Unlock()
 	m.exact.recorded.mu.Lock()

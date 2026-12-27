@@ -76,6 +76,7 @@ func (a *Agent) stageScopeForTest(ctx context.Context, testName string, names []
 	if err != nil {
 		return err
 	}
+	a.readKindFromDisk()
 	ots, hasOTS := a.Proxy.(coreAgent.ScopeOpenTestSetter)
 	if hasOTS {
 		if open {
