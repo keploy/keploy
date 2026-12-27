@@ -186,11 +186,13 @@ func (s *contract) HTTPDocToOpenAPI(logger *zap.Logger, custom models.HTTPDoc) (
 		return models.OpenAPI{}, err
 	}
 
-	// Extract the URL path
+	// Extract the URL path. A root URL without a trailing slash (e.g.
+	// http://example.com or http://example.com?a=1) parses to an empty path;
+	// OpenAPI represents the root resource as "/", the same as
+	// http://example.com/.
 	parsedURL, hostName := ExtractURLPath(custom.Spec.Request.URL)
 	if parsedURL == "" {
-		utils.LogError(logger, err, "failed to extract URL path")
-		return models.OpenAPI{}, err
+		parsedURL = "/"
 	}
 	// Replace numeric identifiers in the path with dummy names (if exists)
 	parsedURL = ReplacePathIdentifiers(parsedURL, dummyNames)
