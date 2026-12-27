@@ -1168,6 +1168,10 @@ func soleOutsideCandidateForSingleValue(mockDb integrations.MockMemDb, m *models
 // pathHasAppMintedIDSegment reports whether any segment of path is a
 // structured app-minted identifier (UUID, ObjectId, or ULID). Plain numeric
 // entity IDs (e.g. /own/2000000) return false.
+func isASCIIAlnum(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
 func segmentHasEmbeddedAppMintedID(seg string) bool {
 	if isAppMintedIDToken(seg) {
 		return true
@@ -1176,18 +1180,15 @@ func segmentHasEmbeddedAppMintedID(seg string) bool {
 	if n < 24 {
 		return false
 	}
-	isSep := func(b byte) bool {
-		return !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9'))
-	}
 	for i := 0; i < n; i++ {
-		if i > 0 && !isSep(seg[i-1]) {
+		if i > 0 && isASCIIAlnum(seg[i-1]) {
 			continue
 		}
-		if i+36 <= n && (i+36 == n || isSep(seg[i+36])) && dynamicval.IsUUID(seg[i:i+36]) {
+		if i+36 <= n && (i+36 == n || !isASCIIAlnum(seg[i+36])) && dynamicval.IsUUID(seg[i:i+36]) {
 			return true
 		}
 		for _, l := range []int{32, 26, 24} {
-			if i+l <= n && (i+l == n || isSep(seg[i+l])) && isAppMintedIDToken(seg[i:i+l]) {
+			if i+l <= n && (i+l == n || !isASCIIAlnum(seg[i+l])) && isAppMintedIDToken(seg[i:i+l]) {
 				return true
 			}
 		}
@@ -1208,22 +1209,19 @@ func normalizeEmbeddedAppMintedIDSegment(seg string) string {
 	if n < 25 {
 		return ""
 	}
-	isSep := func(b byte) bool {
-		return !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9'))
-	}
 	var b strings.Builder
 	last := 0
 	for i := 0; i < n; {
-		if i > 0 && !isSep(seg[i-1]) {
+		if i > 0 && isASCIIAlnum(seg[i-1]) {
 			i++
 			continue
 		}
 		matchedLen := 0
-		if i+36 <= n && (i+36 == n || isSep(seg[i+36])) && dynamicval.IsUUID(seg[i:i+36]) {
+		if i+36 <= n && (i+36 == n || !isASCIIAlnum(seg[i+36])) && dynamicval.IsUUID(seg[i:i+36]) {
 			matchedLen = 36
 		} else {
 			for _, l := range []int{32, 26, 24} {
-				if i+l <= n && (i+l == n || isSep(seg[i+l])) && isAppMintedIDToken(seg[i:i+l]) {
+				if i+l <= n && (i+l == n || !isASCIIAlnum(seg[i+l])) && isAppMintedIDToken(seg[i:i+l]) {
 					matchedLen = l
 					break
 				}
