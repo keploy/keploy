@@ -454,6 +454,16 @@ func mockHasOutsideLoginHeader(m *models.Mock) bool {
 	return false
 }
 
+func liveHasOutsideLoginHeader(h http.Header) bool {
+	for k := range h {
+		lk := strings.ToLower(k)
+		if models.IsLoginWallHeader(lk) || isOutsideWriteCredentialHeader(lk) {
+			return true
+		}
+	}
+	return false
+}
+
 func asciiContainsFold(s, needleLower string) bool {
 	nl := len(needleLower)
 	if nl == 0 || len(s) < nl {
@@ -1051,23 +1061,51 @@ func outsideUsedOf(db integrations.MockMemDb) func(string) bool {
 //     off-heap giant-cohort mocks (StreamWindowOffHeapCohort, filtered through
 //     WindowChunkFilter) in exact canonical (SortOrder, ID) order.
 func mergeHTTPGiantChunks(mockDb integrations.MockMemDb, perTest []*models.Mock, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
+	return mergeHTTPGiantChunksWithDefer(mockDb, perTest, keys, chunkSize, nil, visit)
+}
+
+func mergeHTTPGiantChunksWithDefer(mockDb integrations.MockMemDb, perTest []*models.Mock, keys []string, chunkSize int, extraDefer func(string) bool, visit func(chunk []*models.Mock) bool) error {
+	return mergeHTTPGiantChunksWithDeferResident(mockDb, perTest, nil, false, keys, chunkSize, extraDefer, visit)
+}
+
+func mergeHTTPGiantChunksWithDeferResident(mockDb integrations.MockMemDb, perTest []*models.Mock, residentOverride []*models.Mock, useResidentOverride bool, keys []string, chunkSize int, extraDefer func(string) bool, visit func(chunk []*models.Mock) bool) error {
 	if chunkSize <= 0 {
 		chunkSize = 2048
 	}
-	startup, err := mockDb.GetStartupMocks()
-	if err != nil {
-		return err
-	}
-	resSession, err := mockDb.GetSessionScopedMocks()
-	if err != nil {
-		return err
-	}
-	isOT := false
-	if otPool, _, ok := integrations.OutsideTestPool(mockDb, models.HTTP); ok && len(otPool) > 0 {
-		resSession = otPool
+	var (
+		startup    []*models.Mock
+		resSession []*models.Mock
+		isOT       bool
+		err        error
+	)
+	if useResidentOverride {
+		resSession = residentOverride
 		isOT = true
+	} else {
+		startup, err = mockDb.GetStartupMocks()
+		if err != nil {
+			return err
+		}
+		resSession, err = mockDb.GetSessionScopedMocks()
+		if err != nil {
+			return err
+		}
+		if otPool, _, ok := integrations.OutsideTestPool(mockDb, models.HTTP); ok && len(otPool) > 0 {
+			resSession = otPool
+			isOT = true
+		}
 	}
-	isSpent := outsideUsedOf(mockDb)
+	baseSpent := outsideUsedOf(mockDb)
+	isSpent := baseSpent
+	if extraDefer != nil {
+		if baseSpent != nil {
+			isSpent = func(name string) bool {
+				return baseSpent(name) || extraDefer(name)
+			}
+		} else {
+			isSpent = extraDefer
+		}
+	}
 
 	buf := make([]*models.Mock, 0, chunkSize)
 	stopped := false
