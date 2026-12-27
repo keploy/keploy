@@ -685,11 +685,6 @@ func (s *OriginIndexSnapshot) PhraseCutReason() string {
 	return s.firstPhraseCutReason
 }
 
-// OriginIndexBuilder incrementally constructs a set-wide origin index as
-// decoded recordings pass through ingest (StoreMocks, StoreMocksStream,
-// StoreMocksBatch/CommitStoreMocks) or a fallback RangeAllRecordedSet scan.
-// Concurrent readers querying Snapshot or Wait never observe the mutable
-// KnownSet before Freeze completes.
 type originExtractSlot struct {
 	reqKS       *dynamicval.KnownSet
 	respKS      *dynamicval.KnownSet
@@ -702,6 +697,11 @@ type originBatchWorker struct {
 	slots []originExtractSlot
 }
 
+// OriginIndexBuilder incrementally constructs a set-wide origin index as
+// decoded recordings pass through ingest (StoreMocks, StoreMocksStream,
+// StoreMocksBatch/CommitStoreMocks) or a fallback RangeAllRecordedSet scan.
+// Concurrent readers querying Snapshot or Wait never observe the mutable
+// KnownSet before Freeze completes.
 type OriginIndexBuilder struct {
 	mu                   sync.Mutex
 	ks                   *dynamicval.KnownSet

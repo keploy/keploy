@@ -335,12 +335,13 @@ func sleepStoreMocksBackoff(ctx context.Context, attempt int) error {
 }
 
 type preparedStoreMocksBatch struct {
-	seq        int
-	wireBytes  []byte
-	rawBytes   int64
-	readBack   int64
-	largeBatch bool
-	err        error
+	seq           int
+	wireBytes     []byte
+	rawBytes      int64
+	readBack      int64
+	largeBatch    bool
+	waitLargeDone bool
+	err           error
 }
 
 // prepareStoreMocksBatch hydrates and encodes one bounded storemocks batch.
@@ -483,7 +484,7 @@ func (a *AgentClient) storeMocksBatched(ctx context.Context, filtered []*models.
 			// bounded identically to sequential upload.
 			prepCtx, cancelPrep := context.WithCancel(ctx)
 			ready := make(chan preparedStoreMocksBatch)
-			largeDone := make(chan struct{})
+			largeDone := make(chan struct{}, 1)
 			var prepWG sync.WaitGroup
 			prepWG.Add(1)
 			go func() {
@@ -506,6 +507,7 @@ func (a *AgentClient) storeMocksBatched(ctx context.Context, filtered []*models.
 					chunk := nextStoreMocksBatch(all[pos:])
 					hasMore := pos+len(chunk) < len(all)
 					item := prepareStoreMocksBatch(prepCtx, seq, chunk, hasMore, caps.encoding, &batchZW, releaseBatchZW)
+					item.waitLargeDone = item.largeBatch && hasMore
 					select {
 					case ready <- item:
 					case <-prepCtx.Done():
@@ -514,7 +516,7 @@ func (a *AgentClient) storeMocksBatched(ctx context.Context, filtered []*models.
 					if item.err != nil {
 						return
 					}
-					if item.largeBatch && hasMore {
+					if item.waitLargeDone {
 						select {
 						case <-largeDone:
 						case <-prepCtx.Done():
@@ -559,7 +561,7 @@ func (a *AgentClient) storeMocksBatched(ctx context.Context, filtered []*models.
 					a.abortStoreMocksBestEffort(stagingID)
 					return err
 				}
-				if item.largeBatch {
+				if item.waitLargeDone {
 					select {
 					case largeDone <- struct{}{}:
 					case <-prepCtx.Done():
