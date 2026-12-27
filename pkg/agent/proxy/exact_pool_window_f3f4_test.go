@@ -576,3 +576,253 @@ func TestExactPoolWindow_WayB_HasGiantCohort_ThroughScopedMockDb(t *testing.T) {
 	}
 	t.Logf("WAYB_SCOPED_Q2_OK Q1=false Q2=true")
 }
+
+// TestExactPoolWindow_DNS_OpenTest_5000_1100_VisibleFound covers the DNS
+// statelessMocksWithErr path when an open test hides 3,900 of 5,000 outside
+// DNS recordings for a host (1,100 visible, INBOX 17:16 #3):
+//   - GetStatelessMocksWithErr captures poolView once and calls
+//     EnsureCohortIn / HasDeferredGiantCohortIn / StreamOffHeapCohortIn with
+//     poolView so the 1,100 visible records are found via the third state,
+//   - when the open test ends, the third-state mark on that view expires and
+//     gap queries see the host cleanly.
+func TestExactPoolWindow_DNS_OpenTest_5000_1100_VisibleFound(t *testing.T) {
+	const (
+		total   = 5000
+		visible = 1100
+		host    = "api.partial.internal."
+	)
+	dnsWinKey := "dns\x00" + host
+	base := time.Date(2026, 12, 27, 14, 0, 0, 0, time.UTC)
+
+	disk, err := NewDiskMocksWithBudget(zap.NewNop(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetIndexBudget(16 << 20)
+	disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+	poolNames := make([]string, 0, total)
+	visibleSet := make(map[string]bool, visible)
+	for i := 0; i < total; i++ {
+		nm := fmt.Sprintf("dns-part-%05d", i)
+		ts := base.Add(time.Duration(i+1) * time.Millisecond)
+		m := &models.Mock{
+			Version: models.GetVersion(),
+			Name:    nm,
+			Kind:    models.DNS,
+			Spec: models.MockSpec{
+				DNSReq:           &models.DNSReq{Name: host, Qtype: 1, Qclass: 1},
+				DNSResp:          &models.DNSResp{Answers: []string{"10.20.0.1"}},
+				ReqTimestampMock: ts,
+				ResTimestampMock: ts.Add(time.Millisecond),
+			},
+			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest},
+		}
+		poolNames = append(poolNames, nm)
+		if i < visible {
+			visibleSet[nm] = true
+		}
+		if err := disk.Add(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := disk.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	disk.Finalize()
+
+	pw, err := NewExactPoolWindow(disk, 32<<20, poolNames, false, base.Add(time.Hour), zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SetExactPoolWindow(pw)
+	mm.SetRecordedDiskStores([]*DiskMocks{disk}, nil)
+	mm.SetRecordedOfKind(disk.RangeKind)
+	mm.SetRecordingSource(disk.RangeKeys)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(2*time.Hour))
+
+	// Open test-1 where only 1,100 of 5,000 DNS records are visible in the
+	// open test's background pool and 3,900 are hidden.
+	mm.ServeExactBackground(models.RecordedWithS12Routing, poolNames[:visible], nil)
+	mm.ServeExactTest("test-dns-1", nil)
+
+	_, unf, err := mm.GetStatelessMocksWithErr(models.DNS, host)
+	if err != nil {
+		t.Fatalf("GetStatelessMocksWithErr(DNS, %q) in open test: %v", host, err)
+	}
+	if len(unf) == 0 {
+		t.Fatalf("DNS open-test 5000/1100: GetStatelessMocksWithErr returned 0 unfiltered mocks, want visible DNS answers via poolView third state")
+	}
+	for _, mk := range unf {
+		if mk != nil && !visibleSet[mk.Name] {
+			t.Fatalf("DNS open-test 5000/1100 exposed hidden record %q", mk.Name)
+		}
+	}
+	v1 := mm.activeReadView()
+	if !pw.HasDeferredGiantCohortIn(v1, models.DNS, dnsWinKey) {
+		t.Fatalf("DNS open-test 5000/1100: HasDeferredGiantCohortIn(v1)=false, want true")
+	}
+	if pw.HasDeferredGiantCohort(models.DNS, dnsWinKey) {
+		t.Fatalf("DNS open-test 5000/1100: nil-view HasDeferredGiantCohort=true, want false (must stay scoped to v1)")
+	}
+	pw.mu.Lock()
+	_, inGiantOpen := pw.giantKeys[string(models.DNS)+"\x00"+dnsWinKey]
+	pw.mu.Unlock()
+	if inGiantOpen {
+		t.Fatalf("DNS open-test 5000/1100 persisted giantKeys while open test hid 3,900 records")
+	}
+
+	// Move to the gap: v1's third-state mark expires automatically.
+	mm.ServeExactBackground(models.RecordedWithS12Routing, poolNames, nil)
+	mm.ServeExactPool("gap-after-dns-1", poolNames)
+	if integrations.HasDeferredGiantCohort(mm, models.DNS, dnsWinKey) {
+		t.Fatalf("DNS gap after test-1: HasDeferredGiantCohort=true before gap EnsureCohort, want false (third state must expire)")
+	}
+	_, unfGap, err := mm.GetStatelessMocksWithErr(models.DNS, host)
+	if err != nil {
+		t.Fatalf("GetStatelessMocksWithErr(DNS, %q) in gap: %v", host, err)
+	}
+	if len(unfGap) == 0 {
+		t.Fatalf("DNS gap after test-1: GetStatelessMocksWithErr returned 0 unfiltered mocks, want visible DNS answers")
+	}
+	t.Logf("WAYB_DNS_5000_1100_OK open_test_found=%d gap_found=%d", len(unf), len(unfGap))
+}
+
+// TestExactPoolWindow_OpenTest_PerViewPartialGiantMarks_NoOverwriteAndReset
+// verifies that open-test third-state marks live on each exactView itself
+// (INBOX 17:16 #3):
+//   - Two distinct open test views (v1 held while v2 opens) mark different
+//     partial-giant keys without overwriting each other.
+//   - ResetAdmitted invalidates every view's marks immediately via publishGen
+//     without ExactPoolWindow retaining any *exactView pointer.
+func TestExactPoolWindow_OpenTest_PerViewPartialGiantMarks_NoOverwriteAndReset(t *testing.T) {
+	t.Cleanup(models.RegisterRequestKeys(models.HTTP2, func(m *models.Mock) []string {
+		if m == nil || m.Spec.Metadata == nil {
+			return nil
+		}
+		if k := m.Spec.Metadata["pv_key"]; k != "" {
+			return []string{k}
+		}
+		return nil
+	}))
+	t.Cleanup(integrations.RegisterExactPoolRequestKeyKind(models.HTTP2))
+
+	const (
+		total   = 4200
+		visible = 1000
+		keyA    = "@call:/v1/per-view-a"
+		keyB    = "@call:/v1/per-view-b"
+	)
+	base := time.Date(2026, 12, 27, 15, 0, 0, 0, time.UTC)
+
+	disk, err := NewDiskMocksWithBudget(zap.NewNop(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetIndexBudget(16 << 20)
+
+	poolNames := make([]string, 0, total*2)
+	namesA := make([]string, 0, total)
+	namesB := make([]string, 0, total)
+	for _, spec := range []struct {
+		prefix string
+		key    string
+		names  *[]string
+	}{
+		{"pva", keyA, &namesA},
+		{"pvb", keyB, &namesB},
+	} {
+		for i := 0; i < total; i++ {
+			nm := fmt.Sprintf("%s-%05d", spec.prefix, i)
+			ts := base.Add(time.Duration(i+1) * time.Millisecond)
+			m := &models.Mock{
+				Version: models.GetVersion(),
+				Name:    nm,
+				Kind:    models.HTTP2,
+				Spec: models.MockSpec{
+					Metadata:         map[string]string{"pv_key": spec.key},
+					HTTP2Req:         &models.HTTP2Req{Method: models.Method("POST"), URL: spec.key, Authority: "svc.internal", Scheme: "https", Body: fmt.Sprintf("body-%d", i)},
+					HTTP2Resp:        &models.HTTP2Resp{StatusCode: 200, Body: "ok"},
+					ReqTimestampMock: ts,
+					ResTimestampMock: ts.Add(time.Millisecond),
+				},
+			}
+			poolNames = append(poolNames, nm)
+			*spec.names = append(*spec.names, nm)
+			if err := disk.Add(m); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := disk.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	disk.Finalize()
+
+	pw, err := NewExactPoolWindow(disk, 32<<20, poolNames, false, base.Add(time.Hour), zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SetExactPoolWindow(pw)
+	mm.SetRecordedDiskStores([]*DiskMocks{disk}, nil)
+	mm.SetRecordedOfKind(disk.RangeKind)
+	mm.SetRecordingSource(disk.RangeKeys)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(2*time.Hour))
+
+	// Open test-1 (only 1,000 of keyA visible in open-test pool, 3,200 hidden)
+	// and capture v1 (simulating a held view).
+	vis1 := append(append([]string(nil), namesA[:visible]...), namesB...)
+	mm.ServeExactBackground(models.RecordedWithS12Routing, vis1, nil)
+	mm.ServeExactTest("test-pv-1", nil)
+	v1 := mm.activeReadView()
+	if err := pw.EnsureCohortIn(mm, v1, models.HTTP2, keyA); err != nil {
+		t.Fatalf("EnsureCohortIn(v1, keyA): %v", err)
+	}
+	if !pw.HasDeferredGiantCohortIn(v1, models.HTTP2, keyA) {
+		t.Fatalf("v1 keyA HasDeferredGiantCohortIn=false, want true")
+	}
+
+	// Open test-2 (only 1,000 of keyB visible in open-test pool, 3,200 hidden)
+	// and capture v2 while v1 is still alive.
+	vis2 := append(append([]string(nil), namesA...), namesB[:visible]...)
+	mm.ServeExactBackground(models.RecordedWithS12Routing, vis2, nil)
+	mm.ServeExactTest("test-pv-2", nil)
+	v2 := mm.activeReadView()
+	if err := pw.EnsureCohortIn(mm, v2, models.HTTP2, keyB); err != nil {
+		t.Fatalf("EnsureCohortIn(v2, keyB): %v", err)
+	}
+	if !pw.HasDeferredGiantCohortIn(v2, models.HTTP2, keyB) {
+		t.Fatalf("v2 keyB HasDeferredGiantCohortIn=false, want true")
+	}
+	pw.mu.Lock()
+	_, giantA := pw.giantKeys[string(models.HTTP2)+"\x00"+keyA]
+	_, giantB := pw.giantKeys[string(models.HTTP2)+"\x00"+keyB]
+	pw.mu.Unlock()
+	if giantA || giantB {
+		t.Fatalf("partial open-test keys leaked into giantKeys: giantA=%v giantB=%v", giantA, giantB)
+	}
+	// v1's mark for keyA MUST NOT have been overwritten by v2 marking keyB!
+	if !pw.HasDeferredGiantCohortIn(v1, models.HTTP2, keyA) {
+		t.Fatalf("v1 keyA mark overwritten by v2 marking keyB (must live per-view on exactView)")
+	}
+	if pw.HasDeferredGiantCohortIn(v1, models.HTTP2, keyB) || pw.HasDeferredGiantCohortIn(v2, models.HTTP2, keyA) {
+		t.Fatalf("cross-view mark bleed: v1(keyB)=%v v2(keyA)=%v, want both false",
+			pw.HasDeferredGiantCohortIn(v1, models.HTTP2, keyB),
+			pw.HasDeferredGiantCohortIn(v2, models.HTTP2, keyA))
+	}
+
+	// ResetAdmitted bumps publishGen and invalidates both v1 and v2 marks in O(1).
+	pw.ResetAdmitted(mm)
+	if pw.HasDeferredGiantCohortIn(v1, models.HTTP2, keyA) || pw.HasDeferredGiantCohortIn(v2, models.HTTP2, keyB) {
+		t.Fatalf("ResetAdmitted failed to invalidate per-view marks: v1=%v v2=%v",
+			pw.HasDeferredGiantCohortIn(v1, models.HTTP2, keyA),
+			pw.HasDeferredGiantCohortIn(v2, models.HTTP2, keyB))
+	}
+	t.Logf("WAYB_PER_VIEW_MARKS_OK v1_keyA=isolated v2_keyB=isolated reset_invalidated=true")
+}

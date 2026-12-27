@@ -309,6 +309,17 @@ type exactView struct {
 	// (skippedReads) that answered a call in its window, in the order they
 	// did (SkippedReadsAnswered). Written under mu.
 	skippedSpent []*models.Mock
+	// partialGiantMu guards partialGiantWin / partialGiantGen / partialGiantKeys
+	// as a strict leaf lock (no other lock is ever acquired while held). These
+	// hold ExactPoolWindow's open-test third-state marks ("on disk, ask by stream")
+	// for keys with >4,096 outside recordings partly hidden by this open test
+	// view v, tagged with partialGiantWin's publishGen so ResetAdmitted
+	// invalidates stale marks in O(1) without ExactPoolWindow retaining *exactView
+	// or overwriting another concurrent view.
+	partialGiantMu   sync.Mutex
+	partialGiantWin  *ExactPoolWindow
+	partialGiantGen  uint64
+	partialGiantKeys map[string]struct{}
 	// stood marks, by position in owned, the open test's own recordings a
 	// read answered from before a write the replay had not made stood in
 	// for (StandIn): each still answers a call made later, once; one none
