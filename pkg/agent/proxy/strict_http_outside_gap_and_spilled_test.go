@@ -1698,6 +1698,7 @@ func TestStrictHTTP_OutsideGapDiskSpilledNeighbourAndInsideGuard(t *testing.T) {
 						mDoc1 := makeDynHTTPMock("start-es-doc-1", http.MethodGet, "es.local", "/products/_doc/"+uRec1, "", "", `{"doc":"one"}`, t0.Add(-5*time.Second))
 						mDoc2 := makeDynHTTPMock("start-es-doc-2", http.MethodGet, "es.local", "/products/_doc/"+uRec2, "", "", `{"doc":"two"}`, t0.Add(-4*time.Second))
 						mQDoc := makeDynHTTPMock("start-es-qdoc", http.MethodGet, "es.local", "/products?id="+uRecQ, "", "", `{"qdoc":"ok"}`, t0.Add(-3*time.Second))
+						mQDoc.Spec.HTTPReq.URLParams = map[string]string{"id": uRecQ}
 						for _, m := range []*models.Mock{mDoc1, mDoc2, mQDoc} {
 							m.TestModeInfo.IsFiltered = false
 							m.TestModeInfo.Lifetime = models.LifetimeSession
@@ -1734,6 +1735,7 @@ func TestStrictHTTP_OutsideGapDiskSpilledNeighbourAndInsideGuard(t *testing.T) {
 						uPostQRec := deterministicTestUUIDv4("es-gap-rec", 802)
 						mPut := makeDynHTTPMock("gap-put-uuid", http.MethodPut, "es.local", "/audit/_doc/"+uPutRec, "application/json", `{"status":"ok"}`, `{"result":"created"}`, t0.Add(2*time.Second))
 						mPostQ := makeDynHTTPMock("gap-post-quuid", http.MethodPost, "es.local", "/events?id="+uPostQRec, "application/json", `{"status":"busy"}`, `{"saved":"evt"}`, t0.Add(3*time.Second))
+						mPostQ.Spec.HTTPReq.URLParams = map[string]string{"id": uPostQRec}
 						mOwn := makeDynHTTPMock("gap-own-1", http.MethodGet, "es.local", "/own/1", "", "", `{"own":1}`, t0.Add(500*time.Millisecond))
 						mOwn.TestModeInfo.IsFiltered = true
 						mOwn.TestModeInfo.Lifetime = models.LifetimePerTest
