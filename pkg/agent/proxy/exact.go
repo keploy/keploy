@@ -1825,6 +1825,18 @@ func (st *outsideState) loadOrStoreAdmitted(name string, mk *models.Mock) (*mode
 	return actual.(*models.Mock), loaded
 }
 
+// loadOrStoreAdmittedExistingDisk admits a non-LifetimePerTest recording that
+// is already indexed on disk (and therefore already listed as a disk entry in
+// diskKeyCache) without bumping admittedGen, avoiding thrashing diskKeyCache on
+// sequential new-recording claims while keeping live used-state checks intact.
+func (st *outsideState) loadOrStoreAdmittedExistingDisk(name string, mk *models.Mock) (*models.Mock, bool) {
+	if st == nil || name == "" || mk == nil {
+		return mk, false
+	}
+	actual, loaded := st.admitted.LoadOrStore(name, mk)
+	return actual.(*models.Mock), loaded
+}
+
 func (st *outsideState) deleteAdmitted(name string) {
 	if st == nil || name == "" {
 		return
@@ -1988,11 +2000,19 @@ func (m *MockManager) resolveOutsideStagedIn(v *exactView, st *outsideState, mk 
 			(v == nil || !v.atAppStart || ((meta.OrigLifetime != models.LifetimePerTest || meta.GlobalIdx < 0) && mk.TestModeInfo.Lifetime != models.LifetimePerTest)) &&
 			(meta.ReqTsNano == 0 || mk.Spec.ReqTimestampMock.UnixNano() == meta.ReqTsNano) {
 			if st != nil && st.matchDiskVerified(mk) {
+				if v != nil && v.atAppStart && mk.TestModeInfo.Lifetime != models.LifetimePerTest {
+					actual, _ := st.loadOrStoreAdmittedExistingDisk(mk.Name, mk)
+					return actual
+				}
 				actual, _ := st.loadOrStoreAdmitted(mk.Name, mk)
 				return actual
 			}
 			if decoded, decErr := w.store.DecodeOffHeapMeta(meta); decErr == nil && decoded != nil {
 				if st != nil {
+					if v != nil && v.atAppStart && decoded.TestModeInfo.Lifetime != models.LifetimePerTest {
+						actual, _ := st.loadOrStoreAdmittedExistingDisk(decoded.Name, decoded)
+						return actual
+					}
 					actual, _ := st.loadOrStoreAdmitted(decoded.Name, decoded)
 					return actual
 				}
@@ -2003,6 +2023,10 @@ func (m *MockManager) resolveOutsideStagedIn(v *exactView, st *outsideState, mk 
 	if pw := m.activeExactPoolWindow(); pw != nil {
 		if decoded, ok := pw.ResolveOffHeap(mk); ok {
 			if st != nil {
+				if v != nil && v.atAppStart && decoded.TestModeInfo.Lifetime != models.LifetimePerTest {
+					actual, _ := st.loadOrStoreAdmittedExistingDisk(decoded.Name, decoded)
+					return actual
+				}
 				actual, _ := st.loadOrStoreAdmitted(decoded.Name, decoded)
 				return actual
 			}
@@ -9042,7 +9066,7 @@ func (m *MockManager) resolveAppStartDiskMock(v *exactView, st *outsideState, mk
 		return nil
 	}
 	if st != nil && st.matchDiskVerified(mk) {
-		actual, _ := st.loadOrStoreAdmitted(mk.Name, mk)
+		actual, _ := st.loadOrStoreAdmittedExistingDisk(mk.Name, mk)
 		return actual
 	}
 	m.exact.ofKind.mu.Lock()
@@ -9081,7 +9105,7 @@ func (m *MockManager) resolveAppStartDiskMock(v *exactView, st *outsideState, mk
 		return nil
 	}
 	if st != nil {
-		actual, _ := st.loadOrStoreAdmitted(found.Name, found)
+		actual, _ := st.loadOrStoreAdmittedExistingDisk(found.Name, found)
 		return actual
 	}
 	return found

@@ -692,8 +692,17 @@ func (m *MockManager) rangeAppStartByKeysIn(v *exactView, kind models.Kind, keys
 						}
 						continue
 					}
+					entryName := entry.name
 					loadFn := entry.load
 					wrappedLoad := func() (*models.Mock, error) {
+						if entryName != "" {
+							if res := lookupResident(entryName); res != nil {
+								if skipAtAppStart(res) {
+									return nil, nil
+								}
+								return res, nil
+							}
+						}
 						mk, lerr := loadFn()
 						if lerr == nil && mk != nil {
 							if skipAtAppStart(mk) {
@@ -1000,11 +1009,11 @@ func (m *MockManager) appStartPreAdmit(v *exactView, st *outsideState, mk *model
 		if meta.ReqTsNano != 0 && mk.Spec.ReqTimestampMock.UnixNano() != meta.ReqTsNano {
 			return false
 		}
-		st.loadOrStoreAdmitted(mk.Name, mk)
+		st.loadOrStoreAdmittedExistingDisk(mk.Name, mk)
 		return true
 	}
 	if st.matchDiskVerified(mk) {
-		st.loadOrStoreAdmitted(mk.Name, mk)
+		st.loadOrStoreAdmittedExistingDisk(mk.Name, mk)
 		return true
 	}
 	return m.resolveAppStartDiskMock(v, st, mk) != nil
