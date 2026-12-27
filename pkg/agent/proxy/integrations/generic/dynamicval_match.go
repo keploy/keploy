@@ -144,37 +144,40 @@ type compiledJSONObj struct {
 }
 
 type preparedGenericPayload struct {
-	raw            []byte
-	tdsConnID      string
-	isUTF8         bool
-	isJSON         bool
-	jsonKind       uint8 // 0=none, 1=object, 2=array, 3=other
-	jsonLen        int
-	jsonVal        any
-	linesOnce      sync.Once
-	lines          []textLinePart
-	amqpOnce       sync.Once
-	amqpFrames     []amqp091Frame
-	amqpOK         bool
-	amqpBodyMu     sync.Mutex
-	amqpBodyPreps  map[int]*preparedGenericPayload
-	boltOnce       sync.Once
-	boltMsgs       []packStreamStruct
-	boltOK         bool
-	boltMemBytes   int
-	boltCharged    atomic.Bool
-	mqttOnce       sync.Once
-	pauseShapeOnce sync.Once
-	pauseShapeKey  string
-	mqttPkt        mqttPublishPacket
-	mqttOK         bool
-	mqttBodyPrep   *preparedGenericPayload
-	stompOnce      sync.Once
-	stompFrame     stompSendFrame
-	stompOK        bool
-	stompBodyPrep  *preparedGenericPayload
-	owner          *genericDynamicEchoState
-	approxBytes    int
+	raw             []byte
+	tdsConnID       string
+	isUTF8          bool
+	isJSON          bool
+	jsonKind        uint8 // 0=none, 1=object, 2=array, 3=other
+	jsonLen         int
+	jsonVal         any
+	linesOnce       sync.Once
+	lines           []textLinePart
+	amqpOnce        sync.Once
+	amqpFrames      []amqp091Frame
+	amqpOK          bool
+	amqpBodyMu      sync.Mutex
+	amqpBodyPreps   map[int]*preparedGenericPayload
+	boltOnce        sync.Once
+	boltMsgs        []packStreamStruct
+	boltOK          bool
+	boltMemBytes    int
+	ownerFieldsOnce sync.Once
+	ownerFields     map[string]string
+	ownerFieldNames map[string]string
+	boltCharged     atomic.Bool
+	mqttOnce        sync.Once
+	pauseShapeOnce  sync.Once
+	pauseShapeKey   string
+	mqttPkt         mqttPublishPacket
+	mqttOK          bool
+	mqttBodyPrep    *preparedGenericPayload
+	stompOnce       sync.Once
+	stompFrame      stompSendFrame
+	stompOK         bool
+	stompBodyPrep   *preparedGenericPayload
+	owner           *genericDynamicEchoState
+	approxBytes     int
 }
 
 func estimatePackStreamValueBytes(v any, depth int) int {
@@ -12935,7 +12938,7 @@ func parseRESPLineStructure(lines []textLinePart) (cmds []string, lenMask []bool
 }
 
 func isUnnamedPlainNumberAllowed(sess *dynamicMatchSession, rTok, lTok string) bool {
-	if !isPlainNumericWord(rTok) || !isPlainNumericWord(lTok) {
+	if !isTDSSQLNumericLiteral(rTok) || !isTDSSQLNumericLiteral(lTok) {
 		return false
 	}
 	isKnownNum := (sess.opts.IsKnownValue != nil && (sess.opts.IsKnownValue(rTok) || sess.opts.IsKnownValue(lTok))) ||

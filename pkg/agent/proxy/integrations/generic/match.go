@@ -61,11 +61,18 @@ func consumeGenericMock(serving, mockDb integrations.MockMemDb, matched, updated
 	}
 	if !isAheadCall {
 		// Outside-test pool recordings residing in m.filtered or m.startup
-		// (where UpdateUnFilteredMock cannot find them) use the keeping door
-		// MarkMockAsUsed so unused recordings answer first in recorded order
-		// and the last answer repeats once all are used.
+		// (where UpdateUnFilteredMock cannot find them), or after a concurrent
+		// unfiltered SortOrder update, settle through the keeping door
+		// MarkMockAsUsed (retrying once on transient learnEnded flip) and
+		// never permanently delete named reusable recordings.
 		if serving.MarkMockAsUsed(*matched) {
 			return true
+		}
+		if serving.MarkMockAsUsed(*matched) {
+			return true
+		}
+		if matched != nil && matched.Name != "" {
+			return false
 		}
 	}
 	if matched.TestModeInfo.IsFiltered || matched.TestModeInfo.Lifetime == models.LifetimePerTest {
@@ -125,6 +132,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 	dynBaseOptsReady := false
 	var refused map[any]struct{}
 	attempt := 0
+	transientConsumeRetries := 0
 	reqKey := sentKey(reqBuff)
 	for {
 		select {
@@ -331,6 +339,9 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 				}
 				if outsideClockDate && len(snap.filtered) > 0 {
 					ordered := orderOutsideGenericCandidates(snap.filtered, refused, cache, 1, appStartCutoff)
+					if !mockReplayOutside {
+						ordered = filterOutsideNoTestOwned(mockDb, ordered)
+					}
 					if len(ordered) > 0 {
 						if !dynBaseOptsReady {
 							dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
@@ -344,10 +355,16 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						}
 					}
 				}
+				var skipOwnedInPause func(*models.Mock) bool
+				if !mockReplayOutside && !genericBeforeFirstTest(mockDb) {
+					skipOwnedInPause = func(m *models.Mock) bool {
+						return outsideMockOwnedByTest(mockDb, m)
+					}
+				}
 				if matched == nil {
-					matched = pickOutsideGenericExact(snap, snap.filteredByKey[reqKey], sentReq, refused, cache, 1, appStartCutoff)
+					matched = pickOutsideGenericExact(snap, snap.filteredByKey[reqKey], sentReq, refused, cache, 1, appStartCutoff, skipOwnedInPause)
 					if matched == nil && len(snap.unkeyedFiltered) > 0 {
-						matched = pickOutsideGenericExact(snap, snap.unkeyedFiltered, sentReq, refused, cache, 1, appStartCutoff)
+						matched = pickOutsideGenericExact(snap, snap.unkeyedFiltered, sentReq, refused, cache, 1, appStartCutoff, skipOwnedInPause)
 					}
 				}
 				if matched != nil {
@@ -360,7 +377,11 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					updatedMock.TestModeInfo.IsFiltered = false
 					updatedMock.TestModeInfo.SortOrder = pkg.GetNextSortNum()
 					if !consumeGenericMock(serving, mockDb, matched, &updatedMock, true, false) {
-						markRefused(&refused, matched)
+						if transientConsumeRetries < 2 {
+							transientConsumeRetries++
+						} else {
+							markRefused(&refused, matched)
+						}
 						continue
 					}
 					cache.markUsed(matched.Name)
@@ -385,6 +406,9 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 							ordered = append(ordered, promoted...)
 						}
 					}
+					if !mockReplayOutside {
+						ordered = filterOutsideNoTestOwned(mockDb, ordered)
+					}
 					if len(ordered) > 0 {
 						if !dynBaseOptsReady {
 							dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
@@ -399,15 +423,15 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					}
 				}
 				if matched == nil {
-					matched = pickOutsideGenericExact(snap, snap.unfilteredByKey[reqKey], sentReq, refused, cache, 0, appStartCutoff)
+					matched = pickOutsideGenericExact(snap, snap.unfilteredByKey[reqKey], sentReq, refused, cache, 0, appStartCutoff, skipOwnedInPause)
 					if matched == nil && len(snap.filteredByKey[reqKey]) > 0 {
-						matched = pickOutsideGenericExact(snap, snap.filteredByKey[reqKey], sentReq, refused, cache, 2, appStartCutoff)
+						matched = pickOutsideGenericExact(snap, snap.filteredByKey[reqKey], sentReq, refused, cache, 2, appStartCutoff, skipOwnedInPause)
 					}
 					if matched == nil && len(snap.unkeyedUnfiltered) > 0 {
-						matched = pickOutsideGenericExact(snap, snap.unkeyedUnfiltered, sentReq, refused, cache, 0, appStartCutoff)
+						matched = pickOutsideGenericExact(snap, snap.unkeyedUnfiltered, sentReq, refused, cache, 0, appStartCutoff, skipOwnedInPause)
 					}
 					if matched == nil && len(snap.unkeyedFiltered) > 0 {
-						matched = pickOutsideGenericExact(snap, snap.unkeyedFiltered, sentReq, refused, cache, 2, appStartCutoff)
+						matched = pickOutsideGenericExact(snap, snap.unkeyedFiltered, sentReq, refused, cache, 2, appStartCutoff, skipOwnedInPause)
 					}
 				}
 				matchedUsed := matched != nil && (cache.isUsed(matched.Name) || integrations.IsRecordingUsed(mockDb, matched))
@@ -449,7 +473,11 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					updatedMock.TestModeInfo.IsFiltered = false
 					updatedMock.TestModeInfo.SortOrder = pkg.GetNextSortNum()
 					if !consumeGenericMock(serving, mockDb, matched, &updatedMock, true, false) {
-						markRefused(&refused, matched)
+						if transientConsumeRetries < 2 {
+							transientConsumeRetries++
+						} else {
+							markRefused(&refused, matched)
+						}
 						continue
 					}
 					cache.markUsed(matched.Name)
@@ -2865,6 +2893,83 @@ func earlierRecordedGeneric(a, b *models.Mock) bool {
 		return a.TestModeInfo.SortOrder < b.TestModeInfo.SortOrder
 	}
 	return a.Name < b.Name
+}
+
+func genericBeforeFirstTest(db integrations.MockMemDb) bool {
+	if b, ok := db.(integrations.BeforeFirstTestChecker); ok {
+		return b.BeforeFirstTest()
+	}
+	return true
+}
+
+// outsideMockOwnedByTest reports whether m is owned by a recorded test (via
+// skipped-worker, TestOwnership, or recorded test window containment). Explicit
+// worker/background/startup recordings, stated session recordings, and
+// connection handshakes/logins are never classified as test-owned even when
+// recorded inside a test window.
+func outsideMockOwnedByTest(mockDb integrations.MockMemDb, m *models.Mock) bool {
+	if m == nil || mockDb == nil {
+		return false
+	}
+	root := unwrapGenericRootDB(mockDb)
+	if integrations.IsSkippedWorkerMock(mockDb, m.Name) || integrations.IsSkippedWorkerMock(root, m.Name) {
+		return true
+	}
+	if m.Name != "" && (integrations.IsWorkerScopeMock(mockDb, m.Name) || integrations.IsWorkerScopeMock(root, m.Name) ||
+		integrations.InBackground(mockDb, m.Name) || integrations.InBackground(root, m.Name) ||
+		integrations.IsExplicitWorkerOrStartupFor(mockDb, m.Name) || integrations.IsExplicitWorkerOrStartupFor(root, m.Name)) {
+		return false
+	}
+	if m.Spec.Metadata[models.MetadataLifetimeKey] == models.MetadataLifetimeSession {
+		return false
+	}
+	if raw, ok := mockRecordedRawBounded(m); ok && isGenericOutsideHandshakeOrLogin(raw) {
+		return false
+	}
+	if to, ok := mockDb.(integrations.TestOwnership); ok {
+		if owned, known := to.OwnedByTest(m); known && owned {
+			return true
+		}
+	} else if to, ok := root.(integrations.TestOwnership); ok {
+		if owned, known := to.OwnedByTest(m); known && owned {
+			return true
+		}
+	}
+	if !m.Spec.ReqTimestampMock.IsZero() {
+		if tw, ok := mockDb.(integrations.TestWindows); ok {
+			if inside, known := tw.InRecordedTestWindow(m.Spec.ReqTimestampMock); known && inside {
+				return true
+			}
+		} else if tw, ok := root.(integrations.TestWindows); ok {
+			if inside, known := tw.InRecordedTestWindow(m.Spec.ReqTimestampMock); known && inside {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func filterOutsideNoTestOwned(mockDb integrations.MockMemDb, list []*models.Mock) []*models.Mock {
+	if len(list) == 0 || mockDb == nil {
+		return list
+	}
+	var out []*models.Mock
+	for i, m := range list {
+		if outsideMockOwnedByTest(mockDb, m) {
+			if out == nil {
+				out = make([]*models.Mock, 0, len(list)-1)
+				out = append(out, list[:i]...)
+			}
+			continue
+		}
+		if out != nil {
+			out = append(out, m)
+		}
+	}
+	if out != nil {
+		return out
+	}
+	return list
 }
 
 // genericOutsideMockBelongsToNoTest reports whether m belongs to no test,

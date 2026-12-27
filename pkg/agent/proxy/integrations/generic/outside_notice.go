@@ -818,7 +818,7 @@ func pickOutsideGenericLiteralExact(snap *genericOutsideSnapshot, bucket []*mode
 // released mock.Noise skipped pieces) from a bucket sorted ascending by
 // (ReqTimestampMock, SortOrder, Name): unused recordings first in ascending
 // order; once all matching recordings are used, the newest recording repeats.
-func pickOutsideGenericExact(snap *genericOutsideSnapshot, bucket []*models.Mock, req *sentRequest, refused map[any]struct{}, cache *genericOutsideCache, promotedMode int, appStartCutoff time.Time) *models.Mock {
+func pickOutsideGenericExact(snap *genericOutsideSnapshot, bucket []*models.Mock, req *sentRequest, refused map[any]struct{}, cache *genericOutsideCache, promotedMode int, appStartCutoff time.Time, skip func(*models.Mock) bool) *models.Mock {
 	if len(bucket) == 0 {
 		return nil
 	}
@@ -833,7 +833,10 @@ func pickOutsideGenericExact(snap *genericOutsideSnapshot, bucket []*models.Mock
 		if m == nil || cache.isDeleted(m.Name) {
 			return false
 		}
-		if _, skip := refused[genericRefusedKey(m)]; skip {
+		if skip != nil && skip(m) {
+			return false
+		}
+		if _, skipRef := refused[genericRefusedKey(m)]; skipRef {
 			return false
 		}
 		if promotedMode != 0 {
@@ -845,13 +848,38 @@ func pickOutsideGenericExact(snap *genericOutsideSnapshot, bucket []*models.Mock
 		return true
 	}
 	if !appStartCutoff.IsZero() {
-		for _, m := range bucket {
-			if !eligible(m) || cache.isUsed(m.Name) || !isBeforeAppStartCutoff(m, appStartCutoff) {
+		cursorKey := bucket[0]
+		start := cache.getBucketCursor(snap, cursorKey)
+		if start > len(bucket) {
+			start = len(bucket)
+		}
+		advancing := true
+		newStart := start
+		for i := start; i < len(bucket); i++ {
+			m := bucket[i]
+			if m == nil || cache.isDeleted(m.Name) || cache.isUsed(m.Name) {
+				if advancing && isBeforeAppStartCutoff(m, appStartCutoff) {
+					newStart = i + 1
+				}
+				continue
+			}
+			if !isBeforeAppStartCutoff(m, appStartCutoff) {
+				advancing = false
+				continue
+			}
+			advancing = false
+			if !eligible(m) {
 				continue
 			}
 			if matchExact(m) {
+				if newStart > start {
+					cache.advanceBucketCursor(snap, cursorKey, newStart)
+				}
 				return m
 			}
+		}
+		if newStart > start {
+			cache.advanceBucketCursor(snap, cursorKey, newStart)
 		}
 		for i := len(bucket) - 1; i >= 0; i-- {
 			m := bucket[i]
@@ -897,14 +925,8 @@ func pickOutsideGenericExact(snap *genericOutsideSnapshot, bucket []*models.Mock
 			continue
 		}
 		advancing = false
-		if _, skip := refused[genericRefusedKey(m)]; skip {
+		if !eligible(m) {
 			continue
-		}
-		if promotedMode != 0 {
-			prom := cache.isPromoted(m.Name)
-			if (promotedMode == 1 && prom) || (promotedMode == 2 && !prom) {
-				continue
-			}
 		}
 		if matchExact(m) {
 			if newStart > start {
