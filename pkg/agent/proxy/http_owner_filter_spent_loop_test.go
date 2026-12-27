@@ -392,3 +392,100 @@ func TestHTTP_OutsideGapFreshCustomerID_ScansRecordedSetOncePerCall(t *testing.T
 		t.Fatalf("expected at most 1 recorded-set walk (<=%d loads) for %d candidates, got %d loads", totalCount, routeCount, loads)
 	}
 }
+
+func TestHTTP_PlainOKHeartbeat_RepeatsAfterExhaustion_BetweenTestsAndInOpenTest(t *testing.T) {
+	t0 := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+
+	mkRecorderHB := func(name, tsStr string, recAt time.Time, session bool) *models.Mock {
+		body := fmt.Sprintf(`{"worker":"mailer","ts":%q}`, tsStr)
+		m := makeDynHTTPMock(name, http.MethodPost, "api.local", "/v1/hb", "application/json", body, `{"ok":true}`, recAt)
+		if session {
+			m.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+		} else {
+			m.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+		}
+		m.DeriveLifetime()
+		return m
+	}
+
+	for _, mode := range []struct {
+		name    string
+		session bool
+	}{
+		{name: "perTest_DeriveLifetime", session: false},
+		{name: "session_DeriveLifetime", session: true},
+	} {
+		t.Run(mode.name+"_two_recorded_three_sent_between_tests", func(t *testing.T) {
+			h := httpint.New(zap.NewNop())
+			mT1 := makeDynHTTPMock("hb-rep-t1", http.MethodGet, "api.local", "/t1", "", "", `{"t":1}`, t0.Add(1*time.Second))
+			mT1.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+			mT1.DeriveLifetime()
+			h1 := mkRecorderHB("hb-gap-1", "2026-12-27T10:00:05Z", t0.Add(5*time.Second), mode.session)
+			h2 := mkRecorderHB("hb-gap-2", "2026-12-27T10:00:06Z", t0.Add(6*time.Second), mode.session)
+
+			mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return t0.Add(60 * time.Second), true })
+			mm.ResetForReplaySession()
+			mm.ArmSetFence()
+			wireRecordedAllForTest(mm, []*models.Mock{mT1, h1, h2})
+			mm.SeedRecordedWindows([]models.TestWindow{
+				{TestCase: "tc-1", Start: t0, End: t0.Add(3 * time.Second)},
+				{TestCase: "tc-2", Start: t0.Add(10 * time.Second), End: t0.Add(15 * time.Second)},
+			})
+			mm.SetMocksWithWindow([]*models.Mock{mT1}, []*models.Mock{h1, h2}, models.BaseTime, t0.Add(15*time.Second))
+			mm.ServeExactTest("tc-1", []*models.Mock{mT1})
+			mm.CloseActiveTestWindow()
+			mm.ServeExactPool(models.PoolKeyNone, []string{h1.Name, h2.Name})
+
+			for i := 1; i <= 3; i++ {
+				body := fmt.Sprintf(`{"worker":"mailer","ts":"2026-12-27T10:01:%02dZ"}`, i)
+				st, resp, err := sendDynamicRawHTTPWithDeadline(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/hb", "application/json", body, nil), 2*time.Second)
+				if err != nil || st != http.StatusOK || resp != `{"ok":true}` {
+					t.Fatalf("between-tests heartbeat #%d: want 200 ok, got status=%d body=%q err=%v", i, st, resp, err)
+				}
+			}
+		})
+
+		t.Run(mode.name+"_two_used_at_startup_then_one_in_open_test", func(t *testing.T) {
+			h := httpint.New(zap.NewNop())
+			mT1 := makeDynHTTPMock("hb-open-t1", http.MethodGet, "api.local", "/t1", "", "", `{"t":1}`, t0.Add(10*time.Second))
+			mT1.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+			mT1.DeriveLifetime()
+			h1 := mkRecorderHB("hb-boot-1", "2026-12-27T10:00:01Z", t0.Add(1*time.Second), mode.session)
+			h2 := mkRecorderHB("hb-boot-2", "2026-12-27T10:00:02Z", t0.Add(2*time.Second), mode.session)
+
+			mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return t0.Add(60 * time.Second), true })
+			mm.ResetForReplaySession()
+			mm.ArmSetFence()
+			wireRecordedAllForTest(mm, []*models.Mock{h1, h2, mT1})
+			mm.SeedRecordedWindows([]models.TestWindow{
+				{TestCase: "tc-1", Start: t0.Add(8 * time.Second), End: t0.Add(15 * time.Second)},
+			})
+			mm.SetMocksWithWindow([]*models.Mock{mT1}, []*models.Mock{h1, h2}, models.BaseTime, t0.Add(15*time.Second))
+			mm.ServeExactWorker([]string{h1.Name, h2.Name})
+			mm.ServeExactPool(models.PoolKeyNone, []string{h1.Name, h2.Name})
+
+			// Use both at startup (before test 1 opens).
+			for i := 1; i <= 2; i++ {
+				body := fmt.Sprintf(`{"worker":"mailer","ts":"2026-12-27T10:01:%02dZ"}`, i)
+				st, resp, err := sendDynamicRawHTTPWithDeadline(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/hb", "application/json", body, nil), 2*time.Second)
+				if err != nil || st != http.StatusOK || resp != `{"ok":true}` {
+					t.Fatalf("startup heartbeat #%d: want 200 ok, got status=%d body=%q err=%v", i, st, resp, err)
+				}
+			}
+
+			// Open test 1 and send a third heartbeat with a new timestamp.
+			mm.ServeExactTest("tc-1", []*models.Mock{mT1})
+			body := `{"worker":"mailer","ts":"2026-12-27T10:01:03Z"}`
+			st, resp, err := sendDynamicRawHTTPWithDeadline(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/hb", "application/json", body, nil), 2*time.Second)
+			if err != nil || st != http.StatusOK || resp != `{"ok":true}` {
+				t.Fatalf("open-test heartbeat after startup uses: want 200 ok, got status=%d body=%q err=%v", st, resp, err)
+			}
+		})
+	}
+}

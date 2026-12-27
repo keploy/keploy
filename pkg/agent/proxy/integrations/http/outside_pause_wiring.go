@@ -213,16 +213,16 @@ func httpIsOutsideWriteMockUsed(
 
 // httpOutsideMockRepeatableInStore reports whether m can still be claimed again
 // from mockDb after all unused recordings in its eligible slice are spent.
-// Spend-once recordings (LifetimePerTest outside config/open-at-stop, message
-// deliveries, in-open-test worker writes, or mocks evicted from the live store
-// snapshot) are refused by the store on a second claim; returning them into a
-// retry-on-!claimed loop would spin forever.
+// Spend-once recordings (plain LifetimePerTest without ConsumeCursorSaturate,
+// message deliveries, or evicted mocks) are refused by the store on a second
+// claim; returning them into a retry-on-!claimed loop would spin forever.
+// Recorder-emitted per-test recordings with ConsumeCursorSaturate (not the
+// open test's own) and LifetimeSession recordings remain repeatable via
+// MarkMockAsUsed / UpdateUnFilteredMock (matching match.go:8533-8541).
 func httpOutsideMockRepeatableInStore(
 	mockDb integrations.MockMemDb,
-	input *req,
 	m *models.Mock,
 	liveSet map[*models.Mock]bool,
-	inOpenTest bool,
 ) bool {
 	if m == nil || m.Name == "" {
 		return false
@@ -230,11 +230,9 @@ func httpOutsideMockRepeatableInStore(
 	if models.IsMessageDelivery(m) {
 		return false
 	}
-	if inOpenTest && !isReadOnlyHTTPInput(input) && integrations.IsRecordingUsed(mockDb, m) {
-		return false
-	}
 	rawConfig := m.Spec.Metadata != nil && m.Spec.Metadata["type"] == "config"
-	if m.TestModeInfo.Lifetime == models.LifetimePerTest && !rawConfig && !isOpenAtStop(m) {
+	cursorKept := m.TestModeInfo.Consume == models.ConsumeCursorSaturate && m.StatesLifetime() && !integrations.OwnedByOpenTest(mockDb, m)
+	if m.TestModeInfo.Lifetime == models.LifetimePerTest && !rawConfig && !isOpenAtStop(m) && !cursorKept {
 		if integrations.IsRecordingUsed(mockDb, m) {
 			return false
 		}
@@ -242,7 +240,7 @@ func httpOutsideMockRepeatableInStore(
 			return false
 		}
 	}
-	if liveSet != nil && !liveSet[m] && integrations.IsRecordingUsed(mockDb, m) {
+	if liveSet != nil && !liveSet[m] && !cursorKept && integrations.IsRecordingUsed(mockDb, m) {
 		return false
 	}
 	return true
@@ -250,24 +248,31 @@ func httpOutsideMockRepeatableInStore(
 
 // pickHTTPOutsideRepeatOrUnspent finishes a repeat-last outside-pause step
 // without ever returning a recording the store has already spent and will
-// refuse to re-consume. When allowBroadUnspent is true (receipt-only shape
-// where every strong-owner survivor is store-spent), it falls through to the
-// earliest unused recording in broader up to curPause (matching v3.13.23) and
-// returns nil only when no unspent or repeatable recording exists.
+// refuse to re-consume. Unused recordings in eligible are always reserved
+// first before falling back to repeat-last. When allowBroadUnspent is true
+// (receipt-only shape where every strong-owner survivor is store-spent), it
+// falls through to the earliest unused recording in broader up to curPause
+// (matching v3.13.23) and returns nil only when no unspent or repeatable
+// recording exists.
 func pickHTTPOutsideRepeatOrUnspent(
 	mockDb integrations.MockMemDb,
-	input *req,
 	servedTracker *servedInReplayTracker,
 	oneLoginTr *oneLoginCITracker,
 	claims *httpOutsidePauseClaims,
 	eligible []*models.Mock,
 	broader []*models.Mock,
 	liveSet map[*models.Mock]bool,
-	inOpenTest bool,
 	allowBroadUnspent bool,
 ) *models.Mock {
+	for _, m := range eligible {
+		if !httpIsOutsideWriteMockUsed(mockDb, servedTracker, oneLoginTr, claims, m) {
+			if claims == nil || claims.tryReserve(m.Name) {
+				return m
+			}
+		}
+	}
 	for i := len(eligible) - 1; i >= 0; i-- {
-		if httpOutsideMockRepeatableInStore(mockDb, input, eligible[i], liveSet, inOpenTest) {
+		if httpOutsideMockRepeatableInStore(mockDb, eligible[i], liveSet) {
 			return eligible[i]
 		}
 	}
@@ -293,7 +298,7 @@ func pickHTTPOutsideRepeatOrUnspent(
 			}
 		}
 		for i := len(broadUpToCur) - 1; i >= 0; i-- {
-			if httpOutsideMockRepeatableInStore(mockDb, input, broadUpToCur[i], liveSet, inOpenTest) {
+			if httpOutsideMockRepeatableInStore(mockDb, broadUpToCur[i], liveSet) {
 				return broadUpToCur[i]
 			}
 		}
@@ -1016,8 +1021,7 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 				}
 			}
 		}
-		inOpenExact := !integrations.OutsideTestView(mockDb) && !isTrackerAheadStore(mockDb) && hasOpenExactTest(mockDb)
-		if rep := pickHTTPOutsideRepeatOrUnspent(mockDb, input, servedTracker, oneLoginTr, claims, exactAll, nil, liveShortSet, inOpenExact, false); rep != nil {
+		if rep := pickHTTPOutsideRepeatOrUnspent(mockDb, servedTracker, oneLoginTr, claims, exactAll, nil, liveShortSet, false); rep != nil {
 			return rep, false, true
 		}
 		return nil, true, true
@@ -1226,7 +1230,7 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 					}
 				}
 			}
-			if rep := pickHTTPOutsideRepeatOrUnspent(mockDb, input, servedTracker, oneLoginTr, claims, eligible, ordered, liveShortSet, inOpenTest, true); rep != nil {
+			if rep := pickHTTPOutsideRepeatOrUnspent(mockDb, servedTracker, oneLoginTr, claims, eligible, ordered, liveShortSet, true); rep != nil {
 				return rep, false, true
 			}
 			return nil, true, true
@@ -1259,7 +1263,7 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 				if dryCheck {
 					return nil, false, false
 				}
-				if !httpOutsideMockRepeatableInStore(mockDb, input, m, liveShortSet, inOpenTest) {
+				if !httpOutsideMockRepeatableInStore(mockDb, m, liveShortSet) {
 					return nil, true, true
 				}
 				return m, false, true
@@ -1286,7 +1290,7 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 			if u := pickHTTPEarliestUnusedInPresentPause(mockDb, servedTracker, oneLoginTr, claims, fallbackCands); u != nil {
 				return u, false, true
 			}
-			if rep := pickHTTPOutsideRepeatOrUnspent(mockDb, input, servedTracker, oneLoginTr, claims, fallbackCands, ordered, liveShortSet, inOpenTest, shapeDataFree); rep != nil {
+			if rep := pickHTTPOutsideRepeatOrUnspent(mockDb, servedTracker, oneLoginTr, claims, fallbackCands, ordered, liveShortSet, shapeDataFree); rep != nil {
 				return rep, false, true
 			}
 			return nil, true, true
@@ -1727,7 +1731,7 @@ func (h *HTTP) filterOutsideChangedWriteCandidatesWithPause(
 					liveCandsSet[m] = true
 				}
 			}
-			if rep := pickHTTPOutsideRepeatOrUnspent(mockDb, input, servedTracker, oneLoginTr, claims, fittingOrdered, wholeShape, liveCandsSet, inOpenTest, true); rep != nil {
+			if rep := pickHTTPOutsideRepeatOrUnspent(mockDb, servedTracker, oneLoginTr, claims, fittingOrdered, wholeShape, liveCandsSet, true); rep != nil {
 				return []*models.Mock{rep}, false
 			}
 			return nil, true
@@ -2165,7 +2169,7 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 			if len(eligible) == 0 {
 				return integrations.OutsidePauseRefuse, nil, true
 			}
-			if rep := pickHTTPOutsideRepeatOrUnspent(mockDb, input, servedTracker, oneLoginTr, claims, eligible, wholeShape, nil, inOpenTest, true); rep != nil {
+			if rep := pickHTTPOutsideRepeatOrUnspent(mockDb, servedTracker, oneLoginTr, claims, eligible, wholeShape, nil, true); rep != nil {
 				return integrations.OutsidePauseServe, rep, true
 			}
 			return integrations.OutsidePauseRefuse, nil, true
