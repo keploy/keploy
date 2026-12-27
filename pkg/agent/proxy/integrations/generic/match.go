@@ -2524,7 +2524,32 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					poolCands := make([]*models.Mock, 0, len(filteredMocks)+len(unfilteredMocks))
 					poolCands = append(poolCands, filteredMocks...)
 					poolCands = append(poolCands, unfilteredMocks...)
-					if len(poolCands) > 0 {
+					if matched == nil && genericIsNonExactWindowClosed(mockDb) && len(poolCands) > 0 {
+						var closedOwn []*models.Mock
+						for _, m := range poolCands {
+							if m == nil || isRefusedMock(refused, m) {
+								continue
+							}
+							if isNonExactClosedWindowOwnCandidate(mockDb, m) {
+								closedOwn = append(closedOwn, m)
+							}
+						}
+						if len(closedOwn) > 0 {
+							if !dynBaseOptsReady {
+								dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
+								dynBaseOptsReady = true
+							}
+							dynOut := findDynamicValMatchOutcomeWithOptsClosedOwn(ctx, closedOwn, reqBuff, mockDb, dynBaseOpts, logger)
+							if dynOut.index != -1 {
+								matched = closedOwn[dynOut.index]
+								outsideBindings = dynOut.bindings
+								outsideScopeKey = dynOut.scopeKey
+								outsideHasScope = dynOut.hasScope
+								changedOutsideMatch = true
+							}
+						}
+					}
+					if (matched == nil || exactIsUsed) && len(poolCands) > 0 {
 						if !dynBaseOptsReady {
 							dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
 							dynBaseOptsReady = true
