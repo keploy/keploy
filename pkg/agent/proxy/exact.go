@@ -8679,11 +8679,15 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 		// Unconsumed carry-over mocks (models.RegisterCarryOver, e.g. delayed
 		// Pulsar SEND follow-ups) filed when an earlier exact test closed stay
 		// consumable once across later tests and gaps while held in m.carry.
+		// Copies filed into m.carry carry ServedIn == 0 (installExactWith);
+		// refuse a stale copy read while the earlier test was still open
+		// (ServedIn != 0) so the parser re-reads the new test's own mocks
+		// before falling back to carry-over.
 		// Settle directly as exactServed under round.mu so both DeleteFilteredMock
 		// and MarkMockAsUsed atomically remove from m.carry, record an exactClaims
 		// entry blocking overlapping siblings, and flag CarryOver: true without
 		// touching m.filtered/m.startup.
-		if !v.staging && !checkView.staging && models.IsCarryOver(mk) && m.carry != nil {
+		if !v.staging && !checkView.staging && mk.TestModeInfo.ServedIn == 0 && models.IsCarryOver(mk) && m.carry != nil {
 			if _, replaced := checkView.sourcesReplaced[mk.Name]; !replaced {
 				if carryOwner, inCarry := m.carry.lookupHeld(mk); inCarry {
 					v.mu.Lock()
