@@ -259,7 +259,7 @@ func buildJUnitSuiteOf(name string, rep *models.TestReport, explained bool) juni
 			// it is the silent-green case the slice exists to expose. It gets
 			// <system-out> so CI shows it without the status flipping;
 			// --assert-dependencies is what turns it into a <failure>.
-			tc.SystemOut = depNonFailureBody(t.Result.DepResult)
+			tc.SystemOut = depNonFailureBody(t.Result.DepResult) + fieldDiffLine(t)
 		}
 
 		cases = append(cases, tc)

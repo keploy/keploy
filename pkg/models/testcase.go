@@ -16,6 +16,7 @@ const (
 	Plain           BodyType = "PLAIN"
 	Utf8            BodyType = "utf-8"
 	Binary          BodyType = "BINARY"
+	Protobuf        BodyType = "PROTOBUF"
 	GrpcCompression BodyType = "GRPC_COMPRESSION"
 	GrpcLength      BodyType = "GRPC_LENGTH"
 	GrpcData        BodyType = "GRPC_DATA"
