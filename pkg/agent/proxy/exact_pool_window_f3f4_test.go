@@ -256,15 +256,15 @@ func TestExactPoolWindow_WayB_F3_F4_AndOpenTestHidden(t *testing.T) {
 //   - 5,000 recordings outside tests: 1,100 from before test 1 (visible in
 //     test 1), 3,900 from after test 1 (hidden in test 1).
 //   - First ask INSIDE test 1 (200 concurrent callers):
-//       * enters the third state ("on disk, ask by stream") scoped strictly to
-//         test 1's *exactView (never written into giantKeys or completeKeys,
-//         never loaded in part: resident == 0),
-//       * scans disk metadata exactly ONCE across 200 callers (scans == 1),
-//       * HasDeferredGiantCohort answers true inside test 1,
-//       * StreamWindowOffHeapCohort FINDS the visible start-up recordings and
-//         NEVER exposes any of the 3,900 hidden post-test recordings,
-//       * when test 1 closes and the gap opens, the third state expires
-//         automatically and the gap looks afresh to admit all 5,000 via Way B.
+//   - enters the third state ("on disk, ask by stream") scoped strictly to
+//     test 1's *exactView (never written into giantKeys or completeKeys,
+//     never loaded in part: resident == 0),
+//   - scans disk metadata exactly ONCE across 200 callers (scans == 1),
+//   - HasDeferredGiantCohort answers true inside test 1,
+//   - StreamWindowOffHeapCohort FINDS the visible start-up recordings and
+//     NEVER exposes any of the 3,900 hidden post-test recordings,
+//   - when test 1 closes and the gap opens, the third state expires
+//     automatically and the gap looks afresh to admit all 5,000 via Way B.
 //   - First ask BEFORE test 1 (app-start) and IN THE GAP: visible recording is
 //     FOUND in both cases.
 func TestExactPoolWindow_WayB_ThirdState_OpenTestPartlyHidden_AllQ1Kinds(t *testing.T) {

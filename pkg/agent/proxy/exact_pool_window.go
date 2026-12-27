@@ -118,16 +118,16 @@ type ExactPoolWindow struct {
 	// are partly hidden by an open test view v (INBOX 15:22). Scoped strictly
 	// to pointer equality with v so the state expires automatically when the
 	// open test ends, and never persisted into giantKeys or completeKeys.
-	openTestPartialGiantView          *exactView
-	openTestPartialGiantKeys          map[string]struct{}
-	equalGiantKey                     string
-	equalGiantReserved                bool
-	equalGiantResGen                  uint64
-	equalGiantResDone                 chan struct{}
-	equalGiantBytes                   int64
-	equalGiantEntries                 []equalGiantRef
-	rejectedEqualGiantKeys            map[string]struct{}
-	inflightKeys                      map[string]chan struct{}
+	openTestPartialGiantView *exactView
+	openTestPartialGiantKeys map[string]struct{}
+	equalGiantKey            string
+	equalGiantReserved       bool
+	equalGiantResGen         uint64
+	equalGiantResDone        chan struct{}
+	equalGiantBytes          int64
+	equalGiantEntries        []equalGiantRef
+	rejectedEqualGiantKeys   map[string]struct{}
+	inflightKeys             map[string]chan struct{}
 }
 
 // ExactPoolWindowKeyKind reports whether kind uses WindowKeyExtractor
