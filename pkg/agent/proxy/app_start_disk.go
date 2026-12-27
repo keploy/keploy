@@ -744,6 +744,7 @@ func (m *MockManager) claimAppStartDiskMock(mk *models.Mock, unusedOnly bool, po
 	}
 	if unusedOnly {
 		st.appStartClaimed.Delete(mk.Name)
+		integrations.InvalidateStartHerdMissKind(m, mk.Kind)
 	}
 	return false, false, true
 }

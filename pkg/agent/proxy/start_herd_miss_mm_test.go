@@ -503,12 +503,8 @@ func TestStartHerdMiss_RealMockManager_R4Cures(t *testing.T) {
 					if dec.Action == integrations.OutsidePauseServe && dec.Mock != nil {
 						used[dec.Mock.Name] = true
 						picked = dec.Mock
-						return integrations.StartHerdFound, nil
 					}
-					if dec.TickedOff != "" {
-						return integrations.StartHerdNothingThereDoNotShare, nil
-					}
-					return integrations.StartHerdNothingThere, nil
+					return integrations.StartHerdProbeResultFromPauseDecision(dec), nil
 				},
 			)
 			if err != nil {
@@ -724,6 +720,255 @@ func TestStartHerdMiss_RealMockManager_R4Cures(t *testing.T) {
 		}
 		if got := maxActive.Load(); got < 2 {
 			t.Fatalf("moving-gen hit must release parked waiters in parallel (maxActive >= 2), got %d", got)
+		}
+	})
+}
+
+// TestStartHerdMiss_RealMockManager_R5Cures proves the R5 cures on a real
+// MockManager:
+//   - Slow scan over 1s cap with 200 concurrent callers triggers leader
+//     takeover (not 200 simultaneous scans), and all 200 return cleanly.
+//   - Wrong / unstaged Kind (PostgresV2 when PostgresV3 is staged, or a kind
+//     that departed in the next set) never shares misses.
+//   - OutsidePauseRefuseEarlierUnused with empty TickedOff maps via
+//     StartHerdProbeResultFromPauseDecision to DoNotShare and is never cached.
+//   - Real-store claim rollbacks (OutsidePauseClaimSet.Release, failed
+//     ClaimAppStartDiskMock, and failed unscoped MarkMockAsUsed) invalidate
+//     cached misses cleanly outside locks.
+func TestStartHerdMiss_RealMockManager_R5Cures(t *testing.T) {
+	t.Run("200_conns_slow_scan_over_cap_takeover_no_thundering_herd", func(t *testing.T) {
+		base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		m := makeStartHerdTestMock("m-mongo-slow", base.Add(1*time.Second), models.LifetimeSession, "slow", false)
+		m.Kind = models.Mongo
+		mm.SetMocksWithWindow(nil, []*models.Mock{m}, models.BaseTime, base.Add(time.Hour))
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "test-0", Start: base.Add(10 * time.Second), End: base.Add(15 * time.Second)},
+		})
+		mm.ServeExactPool(models.PoolKeyNone, []string{m.Name})
+
+		const callers = 200
+		var probes atomic.Int32
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		errs := make(chan error, callers)
+		for i := 0; i < callers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				miss, err := integrations.RunStartHerdMiss(
+					context.Background(),
+					mm,
+					integrations.StartHerdMissKey{Kind: models.Mongo, CallShape: "db=shop|col=absent30k|find"},
+					func(context.Context) (integrations.StartHerdProbeResult, error) {
+						n := probes.Add(1)
+						if n == 1 {
+							time.Sleep(1150 * time.Millisecond)
+						} else {
+							time.Sleep(250 * time.Millisecond)
+						}
+						return integrations.StartHerdNothingThere, nil
+					},
+				)
+				if err != nil {
+					errs <- err
+					return
+				}
+				if !miss {
+					errs <- fmt.Errorf("expected miss=true")
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatal(err)
+		}
+		if got := probes.Load(); got < 2 || got > 3 {
+			t.Fatalf("200 callers behind 620ms scan must coalesce via leader takeover (2..3 probes), got %d", got)
+		}
+	})
+
+	t.Run("unstaged_and_departed_kind_never_share", func(t *testing.T) {
+		base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mPG := makeStartHerdTestMock("m-pg3-1", base.Add(1*time.Second), models.LifetimeSession, "pg3", false)
+		mPG.Kind = models.PostgresV3
+		mm.SetMocksWithWindow(nil, []*models.Mock{mPG}, models.BaseTime, base.Add(time.Hour))
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "test-0", Start: base.Add(10 * time.Second), End: base.Add(15 * time.Second)},
+		})
+		mm.ServeExactPool(models.PoolKeyNone, []string{mPG.Name})
+
+		// Wrong kind PostgresV2 (not staged) must NOT share.
+		var wrongProbes atomic.Int32
+		for i := 0; i < 2; i++ {
+			miss, err := integrations.RunStartHerdMiss(
+				context.Background(),
+				mm,
+				integrations.StartHerdMissKey{Kind: models.PostgresV2, CallShape: "db=shop|SELECT 1"},
+				func(context.Context) (integrations.StartHerdProbeResult, error) {
+					wrongProbes.Add(1)
+					return integrations.StartHerdNothingThere, nil
+				},
+			)
+			if err != nil || !miss {
+				t.Fatalf("wrong-kind call %d failed: miss=%v err=%v", i, miss, err)
+			}
+		}
+		if wrongProbes.Load() != 2 {
+			t.Fatalf("unstaged PostgresV2 must never share, got %d probes", wrongProbes.Load())
+		}
+
+		// Right kind PostgresV3 coalesces cleanly.
+		var rightProbes atomic.Int32
+		for i := 0; i < 2; i++ {
+			miss, err := integrations.RunStartHerdMiss(
+				context.Background(),
+				mm,
+				integrations.StartHerdMissKey{Kind: models.PostgresV3, CallShape: "db=shop|SELECT 1"},
+				func(context.Context) (integrations.StartHerdProbeResult, error) {
+					rightProbes.Add(1)
+					return integrations.StartHerdNothingThere, nil
+				},
+			)
+			if err != nil || !miss {
+				t.Fatalf("right-kind call %d failed: miss=%v err=%v", i, miss, err)
+			}
+		}
+		if rightProbes.Load() != 1 {
+			t.Fatalf("staged PostgresV3 must coalesce to 1 probe, got %d", rightProbes.Load())
+		}
+
+		// Restage Set 2 with only Mongo (PostgresV3 departed): PostgresV3 must
+		// no longer share even though its monotonic counter is > 0 from Set 1.
+		mMongo := makeStartHerdTestMock("m-mongo-set2", base.Add(40*time.Second), models.LifetimeSession, "m2", false)
+		mMongo.Kind = models.Mongo
+		mm.SetMocksWithWindow(nil, []*models.Mock{mMongo}, models.BaseTime, base.Add(2*time.Hour))
+		mm.ServeExactPool(models.PoolKeyNone, []string{mMongo.Name})
+		var departedProbes atomic.Int32
+		for i := 0; i < 2; i++ {
+			miss, err := integrations.RunStartHerdMiss(
+				context.Background(),
+				mm,
+				integrations.StartHerdMissKey{Kind: models.PostgresV3, CallShape: "db=shop|SELECT 1"},
+				func(context.Context) (integrations.StartHerdProbeResult, error) {
+					departedProbes.Add(1)
+					return integrations.StartHerdNothingThere, nil
+				},
+			)
+			if err != nil || !miss {
+				t.Fatalf("departed-kind call %d failed: miss=%v err=%v", i, miss, err)
+			}
+		}
+		if departedProbes.Load() != 2 {
+			t.Fatalf("departed PostgresV3 in Set 2 must not share, got %d probes", departedProbes.Load())
+		}
+	})
+
+	t.Run("real_store_failed_claims_and_release_invalidate_cached_miss", func(t *testing.T) {
+		base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		m := makeStartHerdTestMock("m-claim-real", base.Add(1*time.Second), models.LifetimeSession, "claim-1", false)
+		m.Kind = models.Mongo
+		mm.SetMocksWithWindow(nil, []*models.Mock{m}, models.BaseTime, base.Add(time.Hour))
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "test-0", Start: base.Add(10 * time.Second), End: base.Add(15 * time.Second)},
+		})
+		mm.ServeExactPool(models.PoolKeyNone, []string{m.Name})
+
+		key := integrations.StartHerdMissKey{Kind: models.Mongo, CallShape: "db=shop|col=claims|find"}
+		var probes atomic.Int32
+
+		// 1) OutsidePauseClaimSet.Release on real MockManager invalidates miss.
+		type realClaimSlot struct{}
+		claims := integrations.NewOutsidePauseClaimSet(realClaimSlot{})
+		if !claims.TryClaim(mm, m.Name) {
+			t.Fatal("expected TryClaim to succeed on real MockManager")
+		}
+		miss1, err1 := integrations.RunStartHerdMiss(context.Background(), mm, key, func(context.Context) (integrations.StartHerdProbeResult, error) {
+			probes.Add(1)
+			return integrations.StartHerdNothingThere, nil
+		})
+		if err1 != nil || !miss1 || probes.Load() != 1 {
+			t.Fatalf("seed miss 1 failed: miss=%v err=%v probes=%d", miss1, err1, probes.Load())
+		}
+		claims.Release(mm, m.Name)
+		miss2, err2 := integrations.RunStartHerdMiss(context.Background(), mm, key, func(context.Context) (integrations.StartHerdProbeResult, error) {
+			probes.Add(1)
+			return integrations.StartHerdNothingThere, nil
+		})
+		if err2 != nil || !miss2 || probes.Load() != 2 {
+			t.Fatalf("after Release on real store, next call must re-probe (want 2), got miss=%v err=%v probes=%d", miss2, err2, probes.Load())
+		}
+
+		// 2) Failed ClaimAppStartDiskMock invalidates cached miss on real store.
+		ok, _, refused := mm.claimAppStartDiskMock(m, true, mm, func(models.Mock) bool { return false })
+		if ok || !refused {
+			t.Fatalf("expected failed ClaimAppStartDiskMock, got ok=%v refused=%v", ok, refused)
+		}
+		miss3, err3 := integrations.RunStartHerdMiss(context.Background(), mm, key, func(context.Context) (integrations.StartHerdProbeResult, error) {
+			probes.Add(1)
+			return integrations.StartHerdFound, nil
+		})
+		if err3 != nil || miss3 || probes.Load() != 3 {
+			t.Fatalf("after failed ClaimAppStartDiskMock, next call must re-probe and find recording: miss=%v err=%v probes=%d", miss3, err3, probes.Load())
+		}
+
+		// 3) Failed unscoped UpdateUnFilteredMock (rollback of
+		// unmarkUnscopedSpent when old is absent from unfiltered tree)
+		// invalidates cached miss on real store outside locks.
+		unreg := models.RegisterMessageDelivery(models.Mongo, func(mk *models.Mock) bool {
+			return mk != nil && mk.Name == "m-unscoped-del"
+		})
+		t.Cleanup(unreg)
+		mmUnscoped := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mmUnscoped.Close)
+		mmUnscoped.SetExactMatching(true)
+		mDel := &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.Mongo,
+			Name:    "m-unscoped-del",
+			Spec: models.MockSpec{
+				ReqTimestampMock: base.Add(1 * time.Second),
+				ResTimestampMock: base.Add(1*time.Second + time.Millisecond),
+				Metadata: map[string]string{
+					models.MetadataLifetimeKey: models.MetadataLifetimePerTest,
+				},
+			},
+			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest, IsFiltered: true},
+		}
+		mmUnscoped.SetMocksWithWindow([]*models.Mock{mDel}, nil, models.BaseTime, base.Add(time.Hour))
+		mmUnscoped.exact.scopedSuite.Store(true)
+		keyUnscoped := integrations.StartHerdMissKey{Kind: models.Mongo, CallShape: "db=shop|col=unscoped|find"}
+		var uProbes atomic.Int32
+		uMiss1, uErr1 := integrations.RunStartHerdMiss(context.Background(), mmUnscoped, keyUnscoped, func(context.Context) (integrations.StartHerdProbeResult, error) {
+			uProbes.Add(1)
+			return integrations.StartHerdNothingThere, nil
+		})
+		if uErr1 != nil || !uMiss1 || uProbes.Load() != 1 {
+			t.Fatalf("seed unscoped miss failed: miss=%v err=%v probes=%d", uMiss1, uErr1, uProbes.Load())
+		}
+		// mDel is in filtered, not unfiltered, so UpdateUnFilteredMock claims
+		// unscoped spent, fails to update global unfiltered, rolls back
+		// unmarkUnscopedSpent, and invalidates the start-herd miss cache.
+		if mmUnscoped.UpdateUnFilteredMock(mDel, mDel) {
+			t.Fatal("expected UpdateUnFilteredMock on filtered-only mock to fail and roll back")
+		}
+		uMiss2, uErr2 := integrations.RunStartHerdMiss(context.Background(), mmUnscoped, keyUnscoped, func(context.Context) (integrations.StartHerdProbeResult, error) {
+			uProbes.Add(1)
+			return integrations.StartHerdFound, nil
+		})
+		if uErr2 != nil || uMiss2 || uProbes.Load() != 2 {
+			t.Fatalf("after failed unscoped UpdateUnFilteredMock rollback, next call must re-probe: miss=%v err=%v probes=%d", uMiss2, uErr2, uProbes.Load())
 		}
 	})
 }
