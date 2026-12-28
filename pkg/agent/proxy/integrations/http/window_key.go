@@ -78,6 +78,7 @@ type httpGlobalPoolMeta struct {
 	cohortsComplete          bool
 	cohorts                  map[string]*httpCohortMeta
 	exactSketch              [4096]uint8
+	exactConsumeSketch       [4096]uint8
 }
 
 type httpWindowMetaAccumulator struct {
@@ -795,6 +796,11 @@ func (a *httpWindowMetaAccumulator) Add(m *models.Mock) {
 	if a.meta.exactSketch[slot] < 255 {
 		a.meta.exactSketch[slot]++
 	}
+	if m.TestModeInfo.Consume == models.ConsumeCursorSaturate {
+		a.meta.exactConsumeSketch[slot] |= 1
+	} else {
+		a.meta.exactConsumeSketch[slot] |= 2
+	}
 	trackBody := method != http.MethodGet && method != http.MethodHead &&
 		!m.Spec.HTTPReq.BodyUndecoded &&
 		!isMultipartMediaType(mediaTypeKey(headerValue(m.Spec.HTTPReq.Header, "Content-Type")))
@@ -995,6 +1001,7 @@ func cloneHTTPGlobalPoolMeta(src *httpGlobalPoolMeta) *httpGlobalPoolMeta {
 		hostsComplete:            src.hostsComplete,
 		cohortsComplete:          src.cohortsComplete,
 		exactSketch:              src.exactSketch,
+		exactConsumeSketch:       src.exactConsumeSketch,
 	}
 	if src.hostsComplete && len(src.hosts) > 0 {
 		cp.hosts = make(map[string]struct{}, len(src.hosts))
@@ -1068,6 +1075,7 @@ func (m *httpGlobalPoolMeta) MergeWindowMeta(other any) any {
 			sum = 255
 		}
 		out.exactSketch[i] = uint8(sum)
+		out.exactConsumeSketch[i] |= o.exactConsumeSketch[i]
 	}
 	if !out.hostsComplete || !o.hostsComplete {
 		out.hostsComplete = false
@@ -1366,6 +1374,7 @@ func httpCohortConsumeModeHomogeneous(mockDb integrations.MockMemDb, keys []stri
 	if len(keys) == 0 {
 		return false
 	}
+	meta, hasMeta := httpGlobalPoolMetaOf(mockDb)
 	for _, k := range keys {
 		ck := httpCoarseKeyFromWindowKey(k)
 		cm := httpCohortMetaOf(mockDb, ck)
@@ -1375,6 +1384,18 @@ func httpCohortConsumeModeHomogeneous(mockDb integrations.MockMemDb, keys []stri
 		hasSat := (cm.flags & httpCohortHasConsumeSaturate) != 0
 		hasNonSat := (cm.flags & httpCohortHasConsumeNonSaturate) != 0
 		if hasSat && hasNonSat {
+			// When a coarse route mixes ConsumeModes across distinct exact paths
+			// (e.g. GET /own/1500001 ConsumeCursorSaturate vs GET /own/1000002
+			// ConsumeReuse), check the conservative per-exact-key sketch so an
+			// exact-path cohort that is itself homogeneous still qualifies.
+			if hasMeta && meta != nil && strings.HasPrefix(k, httpWindowExactPrefix) {
+				eh := fnv.New64a()
+				_, _ = eh.Write([]byte(k))
+				bits := meta.exactConsumeSketch[eh.Sum64()&4095]
+				if bits != 0 && (bits&3) != 3 {
+					continue
+				}
+			}
 			return false
 		}
 	}

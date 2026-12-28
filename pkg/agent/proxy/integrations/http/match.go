@@ -2587,12 +2587,13 @@ func (h *HTTP) matchGiantStrict(
 		}
 		return out
 	}
-	if !openOnly && len(perTestMocks) == 0 && len(strict.url) == 0 && strict.body.Empty() &&
-		!strict.noiseStrict && strict.absent == nil && strict.absentVerdict == nil && strict.absentNames == nil &&
-		strict.noiseEngine == nil && !envrewrite.Active(ctx) && !httpCompareBypassFastPaths.Load() {
+	if !openOnly && len(strict.url) == 0 && strict.body.Empty() &&
+		!strict.noiseStrict &&
+		(strict.absentNames == nil || (strict.absentNameOK() == nil && strict.effectiveAbsentBucket(ctx).Empty())) &&
+		!envrewrite.Active(ctx) && !httpCompareBypassFastPaths.Load() {
 		strictCopy := strict
 		fMatched, fServed, fRetry, fErr := h.tryGiantExactOutsideFast(
-			ctx, nil, input, mockDb, nil, exactWinKey, true, live, nil, own, nil, &strictCopy, statefulMocks,
+			ctx, nil, input, mockDb, perTestMocks, exactWinKey, true, live, nil, own, nil, &strictCopy, statefulMocks,
 			func(raw []*models.Mock, _ bool, _ *bool) []*models.Mock {
 				return filterStrictChunk(raw)
 			},
