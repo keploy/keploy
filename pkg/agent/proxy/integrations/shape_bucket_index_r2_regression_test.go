@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/models"
 )
 
@@ -452,14 +453,20 @@ func TestShapeBucketIndex_RejectDateMismatchKeepUnspentAndFA(t *testing.T) {
 		}
 		liveSlots := []ShapeBucketSlot{{FieldName: "day", Value: "2020-01-01", Class: ShapeBucketSlotDate}}
 		opts := ShapeBucketQueryOpts{
-			Now:                now,
-			AppZone:            time.UTC,
-			RejectDateMismatch: true,
-			Stats:              stats,
+			Now:     now,
+			AppZone: time.UTC,
+			Stats:   stats,
 		}
 		q := idx.Query(liveSlots, opts)
 		if !q.GiantBucket {
 			t.Fatalf("expected GiantBucket=true, got %+v", q)
+		}
+
+		// With IsKnownValue proving 2020-01-01 is a known static date, the shared
+		// judge returns VerdictDifferent (asked once per distinct date) -> 0 loads!
+		optsKnown := opts
+		optsKnown.BaseDynamicOpts = dynamicval.Options{
+			IsKnownValue: func(v string) bool { return v == "2020-01-01" },
 		}
 
 		var loads atomic.Int64
@@ -468,20 +475,20 @@ func TestShapeBucketIndex_RejectDateMismatchKeepUnspentAndFA(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				won, _, cErr := idx.ClaimNextOrdered(ctx, q.BucketSig, liveSlots, opts, nil,
+				won, _, cErr := idx.ClaimNextOrdered(ctx, q.BucketSig, liveSlots, optsKnown, nil,
 					func(_ uint32, _ string, _ ShapeBucketRecMeta) (ShapeBucketClaimStatus, error) {
 						loads.Add(1)
 						return ShapeBucketClaimWon, nil
 					})
 				if cErr != nil || won {
-					t.Errorf("impossible date must not match: won=%v err=%v", won, cErr)
+					t.Errorf("known-different date must not match: won=%v err=%v", won, cErr)
 				}
 			}()
 		}
 		wg.Wait()
 
 		if loads.Load() != 0 {
-			t.Fatalf("RejectDateMismatch giant bucket did %d disk loads, want 0", loads.Load())
+			t.Fatalf("shared-judge known-different giant bucket did %d disk loads, want 0", loads.Load())
 		}
 		if stats.Builds.Load() != 1 || stats.RankPasses.Load() != 1 {
 			t.Fatalf("want builds=1 rankPasses=1, got builds=%d rankPasses=%d",
