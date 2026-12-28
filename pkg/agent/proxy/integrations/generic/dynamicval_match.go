@@ -7189,6 +7189,7 @@ type dynamicMatchSession struct {
 	tdsEcho                   *genericDynamicEchoState
 	tdsAllowUnboundReadID     func(recVal, liveVal string, isGUID bool) bool
 	writeRandomCodeLookup     func(fieldName, liveVal string, opts dynamicval.Options) bool
+	tableContext              string
 }
 
 func normalizeGenericClockOpts(opts dynamicval.Options) dynamicval.Options {
@@ -7338,7 +7339,33 @@ func (s *dynamicMatchSession) clone() *dynamicMatchSession {
 		tdsEcho:                   s.tdsEcho,
 		tdsAllowUnboundReadID:     s.tdsAllowUnboundReadID,
 		writeRandomCodeLookup:     s.writeRandomCodeLookup,
+		tableContext:              s.tableContext,
 	}
+}
+
+// extractGenericWriteTableContext extracts a leading table/collection token
+// from a plain-text write command (e.g. "shedlock" from
+// "WRITE shedlock job1 lock_until=... locked_at=... locked_by=...") so
+// bare-receipt admission receives table-qualified column names.
+func extractGenericWriteTableContext(raw []byte) string {
+	line := strings.TrimSpace(string(raw))
+	if nl := strings.IndexByte(line, '\n'); nl >= 0 {
+		line = strings.TrimSpace(line[:nl])
+	}
+	f := strings.Fields(line)
+	if len(f) < 3 {
+		return ""
+	}
+	switch strings.ToUpper(f[0]) {
+	case "WRITE", "UPDATE", "INSERT", "PUT", "UPSERT", "RENEW", "LOCK", "SET", "ACQUIRE":
+	default:
+		return ""
+	}
+	tbl := strings.Trim(f[1], "\"'`[]")
+	if tbl == "" || len(tbl) > 64 || strings.ContainsAny(tbl, "=(),; ") {
+		return ""
+	}
+	return strings.ToLower(tbl)
 }
 
 func (s *dynamicMatchSession) adopt(other *dynamicMatchSession) {
@@ -8119,8 +8146,12 @@ func (s *dynamicMatchSession) bareReceiptScalarAdmitted(fieldName, recVal, liveV
 		return true
 	}
 	opts := s.opts
-	opts.FieldName = fieldName
-	return dynamicval.AdmitBareReceiptWriteDiffWithOptions(fieldName, recVal, liveVal, opts)
+	qualField := fieldName
+	if s.tableContext != "" && qualField != "" && !strings.ContainsAny(qualField, "./:") {
+		qualField = s.tableContext + "." + qualField
+	}
+	opts.FieldName = qualField
+	return dynamicval.AdmitBareReceiptWriteDiffWithOptions(qualField, recVal, liveVal, opts)
 }
 
 func (s *dynamicMatchSession) noteBareReceiptScalarDiff(fieldName, recVal, liveVal string) bool {
@@ -8171,6 +8202,11 @@ func (s *dynamicMatchSession) matchDynamicValue(fieldName, recVal, liveVal strin
 				s.echoAppMadeCount++
 			}
 			return s.markUnclear(fieldName, "echo_conflict")
+		}
+	}
+	if isTDSWeekdayFieldName(fieldName) && recVal != liveVal && !s.opts.Now.IsZero() {
+		if !tdsWeekdayPairFitsDates(recVal, s.opts.RecordedAt, liveVal, s.opts.Now, s.opts.AppZone) {
+			return refuseGeneric(reasonDynamicVal, fieldName)
 		}
 	}
 	verdict, kind, reason := dynamicval.MatchFieldValueVerdict(fieldName, recVal, liveVal, s.opts)
@@ -8506,6 +8542,7 @@ func matchGenericDynamicPreparedWithLookups(ctx context.Context, recPrep, livePr
 		sess.allowUnorderedArrays = allowUnorderedArrays
 		sess.noiseChecker = noiseChecker
 		sess.provenWrite = isGenericProvenWriteRaw(recPrep.raw, len(recPrep.raw)) && isGenericProvenWriteRaw(livePrep.raw, len(livePrep.raw))
+		sess.tableContext = extractGenericWriteTableContext(livePrep.raw)
 		defer func() {
 			if totalWork != nil && sess.budget != nil {
 				*totalWork += *sess.budget + 1

@@ -2981,6 +2981,9 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 	if isGenericOutsideHandshakeOrLogin(liveRaw) {
 		return false
 	}
+	if outsidePlainTextWeekdayReadMismatch(cand, recRaw, liveRaw, baseOpts) {
+		return true
+	}
 	liveT, okL := extractOutsideTarget(liveRaw)
 	if !okL {
 		return false
@@ -3011,6 +3014,22 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 		if markedNoise {
 			continue
 		}
+		// Weekday slots on reads (day_of_week / dow / weekday) must be checked
+		// BEFORE skipping non-TDS plain numbers so Generic weekday reads
+		// (e.g. day_of_week=5 -> 6) are validated consistently with MS-TDS.
+		if isTDSWeekdayFieldName(liveSlots[i].field) {
+			recAt := cand.Spec.ReqTimestampMock
+			nowAt := baseOpts.Now
+			if !tdsWeekdayPairFitsDates(recSlots[i].val, recAt, liveSlots[i].val, nowAt, baseOpts.AppZone) {
+				return true
+			}
+			for j := range liveSlots {
+				if j != i && recSlots[j].val != liveSlots[j].val && (isTDSValueUUIDCandidate(liveSlots[j].val) || dynamicval.IsUUID(liveSlots[j].val)) {
+					return true
+				}
+			}
+			continue
+		}
 		// Skip unnamed pure numbers (e.g. epoch parameters, offsets) unless
 		// bound to a short TDS column/slot (never 18-digit .NET ticks).
 		isTDSSlot := strings.HasPrefix(liveSlots[i].key, "tds_")
@@ -3030,23 +3049,6 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 			}
 			if outsideTDSUUIDSlotConflict(mockDb, cand, recSlots[i].val, liveSlots[i].val, baseOpts) {
 				return true
-			}
-			continue
-		}
-		// Weekday slots on reads (day_of_week / dow / weekday): a weekday
-		// that does not fit the live date is refused everywhere (even when the
-		// shift matches +1 mod 7), and a weekday diff beside a new UUID is also
-		// refused; only a recorded UUID + today + fitting weekday answers.
-		if isTDSWeekdayFieldName(liveSlots[i].field) {
-			recAt := cand.Spec.ReqTimestampMock
-			nowAt := baseOpts.Now
-			if !tdsWeekdayPairFitsDates(recSlots[i].val, recAt, liveSlots[i].val, nowAt, baseOpts.AppZone) {
-				return true
-			}
-			for j := range liveSlots {
-				if j != i && recSlots[j].val != liveSlots[j].val && (isTDSValueUUIDCandidate(liveSlots[j].val) || dynamicval.IsUUID(liveSlots[j].val)) {
-					return true
-				}
 			}
 			continue
 		}
@@ -3766,4 +3768,41 @@ func tdsWeekdayPairFitsDates(recVal string, recAt time.Time, liveVal string, now
 		return false
 	}
 	return tdsWeekdayNameMatches(recVal, rwd) && tdsWeekdayNameMatches(liveVal, nwd)
+}
+
+// outsidePlainTextWeekdayReadMismatch checks key=val weekday tokens (e.g.
+// day_of_week=5 -> day_of_week=6) on plain-text Generic reads so mismatched
+// weekdays are refused identically to MS-TDS reads.
+func outsidePlainTextWeekdayReadMismatch(cand *models.Mock, recRaw, liveRaw []byte, baseOpts dynamicval.Options) bool {
+	if len(recRaw) == 0 || len(liveRaw) == 0 || !utf8.Valid(recRaw) || !utf8.Valid(liveRaw) {
+		return false
+	}
+	if baseOpts.Now.IsZero() {
+		return false
+	}
+	rFields := strings.Fields(string(recRaw))
+	lFields := strings.Fields(string(liveRaw))
+	if len(rFields) != len(lFields) {
+		return false
+	}
+	var recAt time.Time
+	if cand != nil {
+		recAt = cand.Spec.ReqTimestampMock
+	}
+	for i := range lFields {
+		rk, rv, okR := strings.Cut(rFields[i], "=")
+		lk, lv, okL := strings.Cut(lFields[i], "=")
+		if !okR || !okL || rk != lk || !isTDSWeekdayFieldName(lk) {
+			continue
+		}
+		rv = strings.Trim(rv, `"'.,;`)
+		lv = strings.Trim(lv, `"'.,;`)
+		if rv == lv {
+			continue
+		}
+		if !tdsWeekdayPairFitsDates(rv, recAt, lv, baseOpts.Now, baseOpts.AppZone) {
+			return true
+		}
+	}
+	return false
 }

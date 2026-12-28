@@ -924,19 +924,25 @@ func matchOutsideChangedWrite(
 }
 
 // genericOutsideWriteRefusesCandidate reports whether a non-TDS, non-broker
-// Generic outside write must refuse candidate m: bare-receipt writes obey the
-// shared admit list exclusively, and data-bearing writes refuse in every state
-// (including app start) when an unmasked unclear diff is echoed in the answer
-// (e.g. wrote-<other>) or is not admitted by the shared admit list and carries
-// a non-UUID, non-timestamp unclear pair (12-hex, order-N, IP, wrong lock name,
-// plain number).
-func genericOutsideWriteRefusesCandidate(enforceBareReceiptAdmit, _ bool, isBareReceipt bool, cand *models.Mock, res dynamicMatchResult) bool {
-	// Any data-bearing write (including SQL Server INSERT ... OUTPUT) whose
-	// recorded answer echoes a differing unmasked unclear token (e.g.
-	// ret-<other-12-hex>) must refuse rather than returning a foreign ID.
+// Generic outside write must refuse candidate m: at app start ordinary writes
+// follow v3.13.23 while never-recorded lock names stay refused; after app
+// start bare-receipt writes obey the shared admit list exclusively, and
+// data-bearing writes refuse when an unmasked unclear diff is echoed in the
+// answer (e.g. wrote-<other>) or is not admitted by the shared admit list and
+// carries a non-UUID, non-timestamp unclear pair.
+func genericOutsideWriteRefusesCandidate(enforceBareReceiptAdmit, atAppStart bool, isBareReceipt bool, cand *models.Mock, res dynamicMatchResult) bool {
+	// Any data-bearing write (including SQL Server INSERT ... OUTPUT and
+	// Generic wrote-<id>) whose recorded answer echoes a differing unmasked
+	// unclear token must refuse rather than returning a foreign ID.
 	if !isBareReceipt && (res.anyUnclear || res.unclearCount > 0) && res.unclearCount > res.maskedInlineCount &&
 		cand != nil && len(res.unclearRecTokens) > 0 && genericReadMockEchoesUnclearRecToken(cand, res.unclearRecTokens) {
 		return true
+	}
+	if atAppStart {
+		// At app start (before the first test), ordinary bare-receipt writes
+		// match v3.13.23; only a never-recorded lock name on a known lock table
+		// (or an echoed foreign ID above) refuses.
+		return isGenericLockNameWriteRefusal(cand, res)
 	}
 	if !enforceBareReceiptAdmit {
 		return false
@@ -968,6 +974,55 @@ func genericOutsideWriteRefusesCandidate(enforceBareReceiptAdmit, _ bool, isBare
 			if !recOK || !liveOK {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// isGenericLockNameWriteRefusal reports whether a candidate write targets a
+// known distributed lock table (shedlock, qrtz_/quartz_, or a lock/lease table
+// carrying a lock owner/time field) and differs on a non-UUID, non-timestamp
+// unclear token (the lock name/key).
+func isGenericLockNameWriteRefusal(cand *models.Mock, res dynamicMatchResult) bool {
+	if cand == nil || (!res.anyUnclear && res.unclearCount == 0) || res.unclearCount <= res.maskedInlineCount {
+		return false
+	}
+	if !res.bareReceiptWriteRefused {
+		return false
+	}
+	recRaw, ok := mockRecordedRawBounded(cand)
+	if !ok || len(recRaw) == 0 {
+		return false
+	}
+	low := strings.ToLower(string(recRaw))
+	isLockTable := strings.Contains(low, "shedlock") ||
+		strings.Contains(low, "qrtz_") ||
+		strings.Contains(low, "quartz_")
+	if !isLockTable && (strings.Contains(low, "lock") || strings.Contains(low, "lease")) {
+		isLockTable = strings.Contains(low, "locked_by") ||
+			strings.Contains(low, "lock_until") ||
+			strings.Contains(low, "locked_at") ||
+			strings.Contains(low, "holder_identity") ||
+			strings.Contains(low, "renew_time") ||
+			strings.Contains(low, "lease_owner") ||
+			strings.Contains(low, "lock_owner")
+	}
+	if !isLockTable {
+		return false
+	}
+	for i, tok := range res.unclearRecTokens {
+		tr := strings.TrimSpace(tok)
+		if tr == "" {
+			continue
+		}
+		tl := ""
+		if i < len(res.unclearLiveTokens) {
+			tl = strings.TrimSpace(res.unclearLiveTokens[i])
+		}
+		recOK := dynamicval.IsUUID(tr) || isUUIDShapeToken(tr) || isDateOrTimeLeaf(tr)
+		liveOK := tl != "" && (dynamicval.IsUUID(tl) || isUUIDShapeToken(tl) || isDateOrTimeLeaf(tl))
+		if !recOK || !liveOK {
+			return true
 		}
 	}
 	return false

@@ -174,7 +174,8 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 						connEOF = true
 						break
 					}
-					if !hasCarry && len(buffer) > 0 && unreadBytesFn(clientConn) == 0 && isCompleteTDSFramedRequest(genericRequests) {
+					if !hasCarry && len(buffer) > 0 && unreadBytesFn(clientConn) == 0 &&
+						(isCompleteTDSFramedRequest(genericRequests) || isCompleteSingleLineGenericRequest(genericRequests)) {
 						break
 					}
 					if looked {
@@ -475,6 +476,54 @@ func isCompleteTDSFramedRequest(chunks [][]byte) bool {
 	if first == 0x01 || first == 0x03 {
 		info := buildPreparedTDSInfo(raw)
 		return info != nil && info.ok
+	}
+	return true
+}
+
+// isCompleteSingleLineGenericRequest reports whether chunks form one complete
+// LF-terminated single-line ASCII command (e.g. "READ own 1500001 2026-12-27\n")
+// so decodeGeneric avoids sleeping quietWindow (10ms) on single-line text
+// protocols while leaving CRLF (HTTP/RESP/Memcached) and multi-line frames
+// (STOMP/headers) untouched.
+func isCompleteSingleLineGenericRequest(chunks [][]byte) bool {
+	total := totalBytes(chunks)
+	if total < 4 || total > 4096 {
+		return false
+	}
+	lastChunk := chunks[len(chunks)-1]
+	if len(lastChunk) == 0 || lastChunk[len(lastChunk)-1] != '\n' {
+		return false
+	}
+	raw := joinChunksBounded(chunks, total)
+	if len(raw) < 4 || raw[len(raw)-1] != '\n' || raw[len(raw)-2] == '\r' {
+		return false
+	}
+	c0 := raw[0]
+	if !((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z')) {
+		return false
+	}
+	spaceIdx := -1
+	for i := 0; i < len(raw)-1; i++ {
+		b := raw[i]
+		if b == '\n' || b == '\r' || b == 0 || b < 0x20 || b > 0x7e {
+			return false
+		}
+		if b == ' ' && spaceIdx < 0 {
+			spaceIdx = i
+		}
+	}
+	if spaceIdx <= 0 {
+		// Reject single-word commands (e.g. STOMP "CONNECT\n", "SEND\n") that
+		// may be followed by headers/body in a subsequent write.
+		return false
+	}
+	verb := raw[:spaceIdx]
+	switch string(verb) {
+	case "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS",
+		"CONNECT", "STOMP", "SEND", "SUBSCRIBE", "UNSUBSCRIBE",
+		"BEGIN", "COMMIT", "ABORT", "ACK", "NACK", "DISCONNECT",
+		"set", "add", "replace", "append", "prepend", "cas":
+		return false
 	}
 	return true
 }

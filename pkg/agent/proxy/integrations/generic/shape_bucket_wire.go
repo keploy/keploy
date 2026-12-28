@@ -546,7 +546,9 @@ func tryGenericShapeBucketOutsideWrite(
 	// in another pause is never misclassified as NeverRecorded.
 	qOptsAll := makeGenericShapeBucketQueryOpts(ctx, mockDb, baseOpts, live.LoginHash, false)
 	qOptsAll.RefuseUnclear = genericRefuseUnclearMode(mockDb, live, liveRaw)
-	qOptsAll.RefuseUnknownUUID = inOpenTest && !atAppStart && idx.AllAnswersHaveData
+	if live.IsTDS && idx.AllAnswersHaveData && !atAppStart {
+		qOptsAll.RefuseUnclear = integrations.ShapeBucketRefuseUnclearAlways
+	}
 	resAll := idx.Query(live.Slots, qOptsAll)
 	noteGenericShapeBucketQuery(ctx, "outside_write_all", live, resAll)
 	if resAll.UseSlowPath {
@@ -574,17 +576,14 @@ func tryGenericShapeBucketOutsideWrite(
 			return false, nil, false, nil
 		}
 		if res.NeverRecorded {
-			if bigShape {
-				// Big-shape pause wrap: when the present pause has no unused recordings
-				// left for a bare-receipt heartbeat/lock write, wrap from the
-				// front in recorded order instead of refusing because of the
-				// pause window.
-				if !idx.AllAnswersHaveData {
-					qOpts = qOptsAll
-					res = resAll
-				} else {
-					return true, nil, true, nil
-				}
+			if !idx.AllAnswersHaveData {
+				// Pause wrap (small and big sets alike): when the present pause
+				// has no recordings for a bare-receipt heartbeat/lock write,
+				// wrap from the front in recorded order.
+				qOpts = qOptsAll
+				res = resAll
+			} else if bigShape {
+				return true, nil, true, nil
 			} else {
 				// Matching recordings exist in another pause, not in the present
 				// pause; fall through to DecideOutsideChangedCall.
@@ -638,67 +637,118 @@ func tryGenericShapeBucketOutsideWrite(
 				return true, nil, true, nil
 			}
 		}
-		if !bigShape {
+		if !bigShape && idx.AllAnswersHaveData {
 			return false, nil, false, nil
 		}
-		// For big shapes (> 256 recordings), judge only the indexed
-		// small-bucket candidates and decide at once without any pool walk.
-		for _, ri := range res.Candidates {
-			pos := resolveGenericPoolIdxByName(allMocks, &byName, ri, idx.RecName(ri))
-			if pos < 0 {
-				continue
-			}
-			cand := allMocks[pos]
-			if cand == nil || isRefusedMock(refused, cand) || isGloballySpent(cand) || !eligible(cand) {
-				continue
-			}
-			if liveHasDate && genericCandidateDateMismatchesClock(ctx, cand, live, qOpts, baseOpts) {
-				continue
-			}
-			recPrep := echo.getOrPrepareCandidate(cand, echoEpoch)
-			if recPrep == nil {
-				continue
-			}
-			noteGenericCandidateVisitForTest()
-			opts := baseOpts
-			opts.RecordedAt = cand.Spec.ReqTimestampMock
-			work := 0
-			mres := matchGenericDynamicPreparedWithWriteLookup(ctx, recPrep, livePrep, opts, echo, scopeKey, hasScope, true, nil, nil, &work)
-			if mres.aborted {
-				break
-			}
-			candIsBareReceipt := !idx.AllAnswersHaveData && genericMockIsBareReceipt(cand)
-			if mres.verdict.refusedTDSWhereKey || genericOutsideWriteRefusesCandidate(enforceBareReceiptAdmit, atAppStart, candIsBareReceipt, cand, mres) {
-				return true, nil, true, nil
-			}
-			fits := mres.matched && !mres.opaqueBinaryDiff && mres.unclearReason != "binary_frame_diff" && mres.unclearReason != "token_count_unclear"
-			if !fits {
-				continue
-			}
-			if mres.usedUnnamedPlainNumber && (idx.AllAnswersHaveData || !genericReleasedWouldAnswer(cand, reqBuff)) {
-				return true, nil, true, nil
-			}
-			if ctx != nil && ctx.Err() != nil {
-				return true, nil, true, nil
-			}
-			sc := genericShapeBucketStoreClaimOf(ctx)
-			if sc != nil && sc.claim != nil {
-				if !sc.claim(cand) {
+		// Judge the indexed small-bucket candidates (for big shapes and for
+		// small bare-receipt lock/heartbeat shapes so <= 256 and > 256 behave
+		// identically).
+		trySmallBucket := func(cands []uint32, reuseBareReceipt bool) (*models.Mock, []genericDynamicBinding, bool, bool) {
+			sawRefuse := false
+			for _, ri := range cands {
+				pos := resolveGenericPoolIdxByName(allMocks, &byName, ri, idx.RecName(ri))
+				if pos < 0 {
 					continue
 				}
-				sc.claimed = cand
+				cand := allMocks[pos]
+				if cand == nil || isRefusedMock(refused, cand) || (!reuseBareReceipt && isGloballySpent(cand)) || !eligible(cand) {
+					continue
+				}
+				if liveHasDate && genericCandidateDateMismatchesClock(ctx, cand, live, qOpts, baseOpts) {
+					sawRefuse = true
+					continue
+				}
+				recPrep := echo.getOrPrepareCandidate(cand, echoEpoch)
+				if recPrep == nil {
+					continue
+				}
+				noteGenericCandidateVisitForTest()
+				opts := baseOpts
+				opts.RecordedAt = cand.Spec.ReqTimestampMock
+				work := 0
+				mres := matchGenericDynamicPreparedWithWriteLookup(ctx, recPrep, livePrep, opts, echo, scopeKey, hasScope, true, nil, nil, &work)
+				if mres.aborted {
+					break
+				}
+				if mres.verdict.refusedTDSWhereKey {
+					return nil, nil, true, true
+				}
+				candIsBareReceipt := !idx.AllAnswersHaveData && genericMockIsBareReceipt(cand)
+				if genericOutsideWriteRefusesCandidate(enforceBareReceiptAdmit, atAppStart, candIsBareReceipt, cand, mres) {
+					sawRefuse = true
+					continue
+				}
+				fits := mres.matched && !mres.opaqueBinaryDiff && mres.unclearReason != "binary_frame_diff" && mres.unclearReason != "token_count_unclear"
+				if !fits {
+					continue
+				}
+				if mres.usedUnnamedPlainNumber && (idx.AllAnswersHaveData || !genericReleasedWouldAnswer(cand, reqBuff)) {
+					sawRefuse = true
+					continue
+				}
+				if ctx != nil && ctx.Err() != nil {
+					return nil, nil, false, false
+				}
+				if !reuseBareReceipt {
+					sc := genericShapeBucketStoreClaimOf(ctx)
+					if sc != nil && sc.claim != nil {
+						if !sc.claim(cand) {
+							continue
+						}
+						sc.claimed = cand
+					}
+				}
+				return cand, mres.bindings, false, false
 			}
-			return true, cand, false, mres.bindings
+			return nil, nil, sawRefuse, false
 		}
-		// Pause-exhausted wrap: when the present pause had <= 256 recordings
-		// (small bucket) inside a big-shape (> 256) bare-receipt write and
-		// all unused recordings in the present pause are consumed, wrap to
-		// the full recorded set in recorded order instead of refusing.
-		if !(bigShape && !idx.AllAnswersHaveData && presentOnly && resAll.GiantBucket) {
+		if cand, binds, sawRef, hardRef := trySmallBucket(res.Candidates, false); cand != nil {
+			return true, cand, false, binds
+		} else if hardRef {
+			return true, nil, true, nil
+		} else if !idx.AllAnswersHaveData {
+			// Pause-exhausted wrap & bare-receipt reuse (same verdict for <= 256
+			// and > 256 sets): when present pause is exhausted on a bare-receipt
+			// write, try resAll unused first, then repeatable bare-receipt reuse.
+			if presentOnly && resAll.GiantBucket {
+				qOpts = qOptsAll
+				res = resAll
+			} else if presentOnly && len(resAll.Candidates) > 0 {
+				if cand2, binds2, _, hardRef2 := trySmallBucket(resAll.Candidates, false); cand2 != nil {
+					return true, cand2, false, binds2
+				} else if hardRef2 {
+					return true, nil, true, nil
+				}
+				if !sawRef {
+					if cand3, binds3, _, hardRef3 := trySmallBucket(resAll.Candidates, true); cand3 != nil {
+						return true, cand3, false, binds3
+					} else if hardRef3 {
+						return true, nil, true, nil
+					}
+				}
+				if bigShape || sawRef {
+					return true, nil, true, nil
+				}
+				return false, nil, false, nil
+			} else if !sawRef && len(resAll.Candidates) > 0 {
+				if cand3, binds3, _, hardRef3 := trySmallBucket(resAll.Candidates, true); cand3 != nil {
+					return true, cand3, false, binds3
+				} else if hardRef3 {
+					return true, nil, true, nil
+				}
+				if bigShape {
+					return true, nil, true, nil
+				}
+				return false, nil, false, nil
+			} else {
+				if bigShape || sawRef {
+					return true, nil, true, nil
+				}
+				return false, nil, false, nil
+			}
+		} else {
 			return true, nil, true, nil
 		}
-		qOpts = qOptsAll
-		res = resAll
 	}
 
 	// If the live write carries an already-recorded UUID, match its own
@@ -802,8 +852,7 @@ func tryGenericShapeBucketOutsideWrite(
 				return integrations.ShapeBucketClaimSkipCaller, nil
 			}
 			if liveHasDate && genericCandidateDateMismatchesClock(ctx, cand, live, qOpts, baseOpts) {
-				refuseBadDate = true
-				return integrations.ShapeBucketClaimStop, nil
+				return integrations.ShapeBucketClaimSkipCaller, nil
 			}
 			recPrep := echo.getOrPrepareCandidate(cand, echoEpoch)
 			if recPrep == nil {
@@ -817,18 +866,20 @@ func tryGenericShapeBucketOutsideWrite(
 			if mres.aborted {
 				return integrations.ShapeBucketClaimStop, nil
 			}
-			candIsBareReceipt := !idx.AllAnswersHaveData && genericMockIsBareReceipt(cand)
-			if mres.verdict.refusedTDSWhereKey || genericOutsideWriteRefusesCandidate(enforceBareReceiptAdmit, atAppStart, candIsBareReceipt, cand, mres) {
+			if mres.verdict.refusedTDSWhereKey {
 				refuseBareReceipt = true
 				return integrations.ShapeBucketClaimStop, nil
+			}
+			candIsBareReceipt := !idx.AllAnswersHaveData && genericMockIsBareReceipt(cand)
+			if genericOutsideWriteRefusesCandidate(enforceBareReceiptAdmit, atAppStart, candIsBareReceipt, cand, mres) {
+				return integrations.ShapeBucketClaimSkipCaller, nil
 			}
 			fits := mres.matched && !mres.opaqueBinaryDiff && mres.unclearReason != "binary_frame_diff" && mres.unclearReason != "token_count_unclear"
 			if !fits {
 				return integrations.ShapeBucketClaimSkipCaller, nil
 			}
 			if mres.usedUnnamedPlainNumber && (idx.AllAnswersHaveData || !genericReleasedWouldAnswer(cand, reqBuff)) {
-				refuseBareReceipt = true
-				return integrations.ShapeBucketClaimStop, nil
+				return integrations.ShapeBucketClaimSkipCaller, nil
 			}
 			if ctx != nil && ctx.Err() != nil {
 				return integrations.ShapeBucketClaimStop, ctx.Err()
@@ -855,14 +906,15 @@ func tryGenericShapeBucketOutsideWrite(
 	claimRes, err := idx.ClaimNextOrderedDetailed(ctx, res.BucketSig, live.Slots, qOpts, claimOpts, isNameSpent, makeTryClaim(false))
 	if !claimRes.Won && err == nil && !refuseBadDate && !refuseBareReceipt &&
 		claimRes.Outcome != integrations.ShapeBucketClaimOutcomeNotUsable &&
-		bigShape && presentOnly && !idx.AllAnswersHaveData {
-		// Pause-exhausted wrap: when the present pause is exhausted on a
-		// big-shape bare-receipt write, continue from the front in recorded order.
+		claimRes.Outcome != integrations.ShapeBucketClaimOutcomeWindowEnded &&
+		presentOnly && !idx.AllAnswersHaveData {
+		// Pause-exhausted wrap (same verdict for <= 256 and > 256 sets): when
+		// the present pause is exhausted on a bare-receipt write, continue from
+		// the front in recorded order.
 		claimRes, err = idx.ClaimNextOrderedDetailed(ctx, resAll.BucketSig, live.Slots, qOptsAll, claimOpts, isNameSpent, makeTryClaim(false))
 	}
 	if !claimRes.Won && err == nil && !refuseBadDate && !refuseBareReceipt && !idx.AllAnswersHaveData &&
 		(claimRes.Outcome == integrations.ShapeBucketClaimOutcomeAllSpent ||
-			claimRes.Outcome == integrations.ShapeBucketClaimOutcomeSkippedAll ||
 			claimRes.Outcome == integrations.ShapeBucketClaimOutcomeNoCandidates) {
 		// Bare-receipt writes (heartbeats, lock renewals) reuse fitting
 		// recordings once all unused recordings in the shape are spent.
@@ -1170,8 +1222,8 @@ func tryGenericShapeBucketClaimTDSRead(
 			return integrations.ShapeBucketClaimSkipCaller, nil
 		}
 		if liveHasDate && genericCandidateDateMismatchesClock(ctx, cand, live, qOpts, baseOpts) {
-			refuseBadDate = true
-			return integrations.ShapeBucketClaimStop, nil
+			sawRuleAFail = true
+			return integrations.ShapeBucketClaimSkipCaller, nil
 		}
 		candOpts := baseOpts
 		candOpts.RecordedAt = cand.Spec.ReqTimestampMock
@@ -1237,6 +1289,7 @@ func tryGenericShapeBucketSharedReadFallback(
 	res, _, err := integrations.RunShapeBucketSharedFallbackWithOpts[*models.Mock](
 		ctx, mockDb, models.GENERIC, live.ShapeKey, live.Slots, qOpts.Now, qOpts.AppZone, fbOpts, nil,
 		func(fctx context.Context) (*models.Mock, error) {
+			var firstFit *models.Mock
 			for i, cand := range allMocks {
 				if i&63 == 0 && fctx != nil && fctx.Err() != nil {
 					return nil, fctx.Err()
@@ -1247,19 +1300,25 @@ func tryGenericShapeBucketSharedReadFallback(
 				if cand == nil || len(cand.Spec.GenericResponses) == 0 {
 					continue
 				}
+				if recRaw, okR := mockRecordedRawBounded(cand); okR && len(liveRaw) > 0 && len(recRaw) == len(liveRaw) && string(recRaw) == string(liveRaw) {
+					return cand, nil
+				}
+				if firstFit != nil {
+					continue
+				}
 				candOpts := baseOpts
 				candOpts.RecordedAt = cand.Spec.ReqTimestampMock
 				if candOpts.AppZone == nil {
 					candOpts.AppZone = qOpts.AppZone
 				}
 				if outsideRuleACandidateAllowed(mockDb, cand, sentReq, liveRaw, nil, nil, candOpts, true) {
-					return cand, nil
+					firstFit = cand
 				}
 			}
-			return nil, nil
+			return firstFit, nil
 		},
 	)
-	if err != nil {
+	if err != nil || res == nil {
 		return false, nil
 	}
 	return true, res
@@ -1382,7 +1441,8 @@ func tryGenericShapeBucketGapRead(
 						continue
 					}
 					if liveHasDate && genericCandidateDateMismatchesClock(ctx, cand, live, qOpts, baseOpts) {
-						return true, nil
+						sawRuleAFail = true
+						continue
 					}
 					candOpts := baseOpts
 					candOpts.RecordedAt = cand.Spec.ReqTimestampMock
@@ -1529,7 +1589,8 @@ func tryGenericShapeBucketOpenRead(
 				continue
 			}
 			if liveHasDate && genericCandidateDateMismatchesClock(ctx, cand, live, qOptsUse, baseOpts) {
-				return nil, true
+				sawRuleAFail = true
+				continue
 			}
 			candOpts := baseOpts
 			candOpts.RecordedAt = cand.Spec.ReqTimestampMock

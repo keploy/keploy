@@ -239,7 +239,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 				appStartCutoff := genericAppStartCutoff(mockDb)
 				outsideClockDate := reqBuffContainsDateCandidate(reqBuff) &&
 					(poolHasClockShiftedDate(snap.filtered, reqBuff, nowClock) || poolHasClockShiftedDate(snap.unfiltered, reqBuff, nowClock))
-				outsideWrite := genericExactMatching(mockDb) && isGenericOutsideWriteRequest(mockDb, reqBuff)
+				outsideWrite := isGenericOutsideWriteRequest(mockDb, reqBuff)
 				sentReq := newSentRequest(reqBuff)
 				var matched *models.Mock
 				if outsideWrite {
@@ -719,7 +719,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 			// recordings on every call in 2k-10k test sets. Bypassed on retry
 			// (attempt > 0) after any refused consume so a refused consume
 			// always re-reads the store fresh.
-			if exact && attempt == 0 && !outside && !integrations.OutsideTestView(mockDb) && genericStoreViewKept(mockDb) {
+			if attempt == 0 && !outside && !integrations.OutsideTestView(mockDb) && genericStoreViewKept(mockDb) {
 				if gen, hasGen := integrations.StagingGenerationOf(mockDb, models.GENERIC); hasGen && gen != 0 && integrations.KeptGeneration(gen) {
 					if echo, _, snapScopeKey, _ := getGenericDynamicEcho(mockDb); echo != nil {
 						snap, snapErr := echo.getOrBuildStagedSnapshot(ctx, mockDb, snapScopeKey, gen)
@@ -1452,9 +1452,12 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 													}
 													repeatableBgRead := isGenericRepeatableBgRead(chosenRead, true, false)
 													if !tryClaimOutsideServedOnDB(mockDb, chosenRead) {
-														if !repeatableBgRead {
-															continue
+														markRefused(&refused, chosenRead)
+														if snap.nonExact && snapRetries < maxNonExactSnapRetries {
+															snapRetries++
+															attempt = 0
 														}
+														continue
 													} else {
 														updatedRead := *chosenRead
 														updatedRead.TestModeInfo.IsFiltered = false
@@ -2433,9 +2436,8 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 										}
 										repeatableBgRead := isGenericRepeatableBgRead(chosenRead, true, false)
 										if !tryClaimOutsideServedOnDB(mockDb, chosenRead) {
-											if !repeatableBgRead {
-												continue
-											}
+											markRefused(&refused, chosenRead)
+											continue
 										} else {
 											updatedRead := *chosenRead
 											updatedRead.TestModeInfo.IsFiltered = false
@@ -2849,7 +2851,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 				return false, nil, nil
 			}
 
-			if outside && genericExactMatching(mockDb) && isGenericOutsideWriteRequest(mockDb, reqBuff) {
+			if outside && isGenericOutsideWriteRequest(mockDb, reqBuff) {
 				nowClock := integrations.AppClockNow(mockDb, time.Now())
 				appStartCutoff := genericAppStartCutoff(mockDb)
 				outsideClockDate := reqBuffContainsDateCandidate(reqBuff) &&
