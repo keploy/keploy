@@ -93,10 +93,11 @@ const (
 )
 
 type genericMatchVerdict struct {
-	kind             genericVerdictKind
-	reason           genericRefusalReason
-	place            string
-	fromUnclearWrite bool
+	kind               genericVerdictKind
+	reason             genericRefusalReason
+	place              string
+	fromUnclearWrite   bool
+	refusedTDSWhereKey bool
 }
 
 // refuseGeneric is the sole constructor of verdictDifferent in the generic
@@ -457,20 +458,21 @@ type genericDynamicBinding struct {
 }
 
 type genericDynamicMatchOutcome struct {
-	index             int
-	bindings          []genericDynamicBinding
-	echoEpoch         uint64
-	scopeKey          genericDynamicScopeKey
-	hasScope          bool
-	unclear           bool
-	softDateUnclear   bool
-	softBoltBookmarks bool
-	softCHClientMeta  bool
-	exactLiteral      bool
-	hasSameDistDate   bool
-	unclearField      string
-	unclearReason     string
-	lookAlike         bool
+	index                    int
+	bindings                 []genericDynamicBinding
+	echoEpoch                uint64
+	scopeKey                 genericDynamicScopeKey
+	hasScope                 bool
+	unclear                  bool
+	softDateUnclear          bool
+	softBoltBookmarks        bool
+	softCHClientMeta         bool
+	exactLiteral             bool
+	hasSameDistDate          bool
+	unclearField             string
+	unclearReason            string
+	lookAlike                bool
+	shapeBucketNeverRecorded bool
 }
 
 type genericDynamicEchoSlot struct{}
@@ -2398,6 +2400,35 @@ func (s *genericDynamicEchoState) hasBindings(scopeKey genericDynamicScopeKey, h
 	has := sc != nil && len(sc.bound) > 0
 	s.mu.Unlock()
 	return has
+}
+
+func (s *genericDynamicEchoState) hasBoundLiveSlot(scopeKey genericDynamicScopeKey, hasScope bool, slots []integrations.ShapeBucketSlot) bool {
+	if s == nil || !hasScope || !s.hasAnyBindings.Load() {
+		return false
+	}
+	s.mu.Lock()
+	sc := s.scopes[scopeKey]
+	if sc == nil || len(sc.revBound) == 0 {
+		s.mu.Unlock()
+		return false
+	}
+	for _, sl := range slots {
+		if sl.IsNullOrAbsent || sl.Value == "" {
+			continue
+		}
+		if _, ok := sc.revBound[sl.Value]; ok {
+			s.mu.Unlock()
+			return true
+		}
+		if norm := strings.ToLower(strings.TrimSpace(sl.Value)); norm != sl.Value {
+			if _, ok := sc.revBound[norm]; ok {
+				s.mu.Unlock()
+				return true
+			}
+		}
+	}
+	s.mu.Unlock()
+	return false
 }
 
 func genericUnitMockKey(prefix string, m *models.Mock) string {
@@ -5367,6 +5398,22 @@ func findDynamicValMatchOutcomeInternal(ctx context.Context, tcsMocks []*models.
 	return findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx, tcsMocks, reqBuffs, db, baseOpts, logger, useEcho, allowUnclear, false, false, nil, nil, nil)
 }
 
+var (
+	genericCountCandidateVisitsForTest atomic.Bool
+	genericCandidateVisitsForTest      atomic.Int64
+)
+
+func noteGenericCandidateVisitForTest() {
+	if genericCountCandidateVisitsForTest.Load() {
+		genericCandidateVisitsForTest.Add(1)
+	}
+}
+
+func resetGenericCandidateVisitsForTest(enable bool) {
+	genericCountCandidateVisitsForTest.Store(enable)
+	genericCandidateVisitsForTest.Store(0)
+}
+
 func findDynamicValMatchOutcomeInternalSkipping(ctx context.Context, tcsMocks []*models.Mock, reqBuffs [][]byte, db integrations.MockMemDb, baseOpts dynamicval.Options, logger *zap.Logger, useEcho, allowUnclear bool, skipFn func(*models.Mock) bool) genericDynamicMatchOutcome {
 	return findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx, tcsMocks, reqBuffs, db, baseOpts, logger, useEcho, allowUnclear, false, false, skipFn, nil, nil)
 }
@@ -5553,6 +5600,7 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 			workLimitHit = true
 			return true, false
 		}
+		noteGenericCandidateVisitForTest()
 		var refuseKey dynRefuseSigKey
 		var clockRefuseKey dynRefuseSigKey
 		hasRefuseKey := false
@@ -5859,10 +5907,26 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 		markedOnly := false
 		r4Verdict := dynamicval.VerdictAppMinted
 		r4Kind := dynamicval.KindTimestamp
+		if !res.exactLiteral && anyUnclear {
+			markedOnly = ((strippedWholePiece || wholeBinMasked || wholeMaskedFallback) && !res.anyUnclear) ||
+				(res.unclearCount > 0 && res.maskedInlineCount == res.unclearCount)
+		}
+		if !liveIsHandshake && !isWriteReq() && anyUnclear && !res.exactLiteral && !markedOnly &&
+			!res.softDateUnclear && !res.softBoltBookmarks && !res.softCHClientMeta &&
+			genericReadMockEchoesUnclearRecToken(mock, res.unclearRecTokens) {
+			return false, false
+		}
+		if !liveIsHandshake && isWriteReq() && !res.exactLiteral && !markedOnly &&
+			(integrations.InBackground(db, mock.Name) || genericOutsideMockBelongsToNoTest(db, mock)) {
+			enforceAdmit := !isTDSOutsideWritePacket(liveRawForID) &&
+				!isGenericOutsideBrokerProtocolWrite(liveRawForID) &&
+				!isGenericOutsideHandshakeOrLogin(liveRawForID)
+			if genericOutsideWriteRefusesCandidate(enforceAdmit, false, genericMockIsBareReceipt(mock), mock, res) {
+				return false, false
+			}
+		}
 		if !res.exactLiteral {
 			if anyUnclear {
-				markedOnly = ((strippedWholePiece || wholeBinMasked || wholeMaskedFallback) && !res.anyUnclear) ||
-					(res.unclearCount > 0 && res.maskedInlineCount == res.unclearCount)
 				r4Verdict = dynamicval.VerdictUnclear
 				r4Kind = dynamicval.KindNone
 				if res.unclearCount > 0 && res.echoAppMadeCount > 0 && res.echoAppMadeCount+res.maskedInlineCount == res.unclearCount {
@@ -5980,7 +6044,31 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 	}
 
 	stoppedEarly := false
-	if servedFn != nil && !isWriteReq() && !outsideRuleABypassFastPathForTest.Load() && !liveOversized && livePrep != nil && len(tcsMocks) >= 16 && livePrep.isTDSPacket() && echo != nil {
+	if sbeHandled, sbeIdxs := tryGenericShapeBucketDynamicPreFilter(ctx, db, tcsMocks, reqBuffs, liveBytes, livePrep, baseOpts, allowOutside, scopeHasBindings, servedFn); sbeHandled {
+		if len(sbeIdxs) == 0 {
+			none.shapeBucketNeverRecorded = true
+			return none
+		}
+		scannedOutOfOrder = true
+		for _, idx := range sbeIdxs {
+			if idx < 0 || idx >= len(tcsMocks) {
+				continue
+			}
+			stop, ab := evalCand(idx, tcsMocks[idx], false, false)
+			if ab {
+				return none
+			}
+			if stop {
+				break
+			}
+		}
+		if len(orderedAppFits) == 0 && len(reorderedAppFits) == 0 && len(unclearFits) == 0 {
+			none.shapeBucketNeverRecorded = true
+			return none
+		}
+		stoppedEarly = true
+	}
+	if !stoppedEarly && servedFn != nil && !isWriteReq() && !outsideRuleABypassFastPathForTest.Load() && !liveOversized && livePrep != nil && len(tcsMocks) >= 16 && livePrep.isTDSPacket() && echo != nil {
 		if liveTDS := livePrep.getTDS(); liveTDS != nil {
 			if liveShape, okShape := tdsDynShapeKeyOf(liveTDS); okShape {
 				if tdsIdx := echo.getOrBuildSharedTDSDynIndex(ctx, db, echoEpoch, tcsMocks, allowOutside); tdsIdx != nil {
@@ -6350,9 +6438,14 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 				integrations.BorrowedByChangedCall(db, f.mock.Name, f.r4Verdict) {
 				next := make([]genericDynamicFit, 0, len(candUnclear)-1)
 				for _, uf := range candUnclear {
-					if uf.idx != f.idx {
-						next = append(next, uf)
+					if uf.idx == f.idx {
+						continue
 					}
+					if !uf.exactLiteral && !uf.markedOnly && uf.mock != nil &&
+						integrations.BorrowedByChangedCall(db, uf.mock.Name, uf.r4Verdict) {
+						continue
+					}
+					next = append(next, uf)
 				}
 				candUnclear = next
 				ok = false
@@ -7028,6 +7121,9 @@ type dynamicMatchResult struct {
 	opaqueBinaryDiff          bool
 	provenWrite               bool
 	usedUnnamedPlainNumber    bool
+	bareReceiptWriteRefused   bool
+	unclearRecTokens          []string
+	unclearLiveTokens         []string
 	cassExecDiff              bool
 	framedTextDiff            bool
 }
@@ -7079,6 +7175,9 @@ type dynamicMatchSession struct {
 	opaqueBinaryDiff          bool
 	provenWrite               bool
 	usedUnnamedPlainNumber    bool
+	bareReceiptWriteRefused   bool
+	unclearRecTokens          []string
+	unclearLiveTokens         []string
 	cassExecDiff              bool
 	framedTextDiff            bool
 	budget                    *int
@@ -7225,6 +7324,9 @@ func (s *dynamicMatchSession) clone() *dynamicMatchSession {
 		opaqueBinaryDiff:          s.opaqueBinaryDiff,
 		provenWrite:               s.provenWrite,
 		usedUnnamedPlainNumber:    s.usedUnnamedPlainNumber,
+		bareReceiptWriteRefused:   s.bareReceiptWriteRefused,
+		unclearRecTokens:          append([]string(nil), s.unclearRecTokens...),
+		unclearLiveTokens:         append([]string(nil), s.unclearLiveTokens...),
 		cassExecDiff:              s.cassExecDiff,
 		framedTextDiff:            s.framedTextDiff,
 		budget:                    s.budget,
@@ -7279,6 +7381,9 @@ func (s *dynamicMatchSession) adopt(other *dynamicMatchSession) {
 	s.unclearReason = other.unclearReason
 	s.opaqueBinaryDiff = other.opaqueBinaryDiff
 	s.usedUnnamedPlainNumber = other.usedUnnamedPlainNumber
+	s.bareReceiptWriteRefused = other.bareReceiptWriteRefused
+	s.unclearRecTokens = other.unclearRecTokens
+	s.unclearLiveTokens = other.unclearLiveTokens
 	s.cassExecDiff = other.cassExecDiff
 	s.framedTextDiff = other.framedTextDiff
 }
@@ -7461,8 +7566,14 @@ func (s *dynamicMatchSession) markUnclearCore(field, reason string) genericMatch
 	switch reason {
 	case "binary_frame_diff":
 		s.opaqueBinaryDiff = true
+		s.bareReceiptWriteRefused = true
 	case "binary_framed_text":
 		s.framedTextDiff = true
+		s.bareReceiptWriteRefused = true
+	case "token_count_unclear", "unnamed_number_unclear", "token_limit_exceeded",
+		"depth_limit_exceeded", "work_limit_exceeded",
+		"quote_mismatch_unclear", "binary_object_diff":
+		s.bareReceiptWriteRefused = true
 	case genericReasonMostlyDifferentText:
 		s.mostlyDiffTextCount++
 	case genericReasonSameTemplateDiffDates:
@@ -7555,6 +7666,7 @@ func (s *dynamicMatchSession) tryProvenDynamicValue(fieldName, recVal, liveVal s
 	if s.tdsReadCommand && isTDSReadUUIDPair(kind, recVal, liveVal) && !s.allowTDSReadUnboundUUID(recVal, liveVal, false) {
 		return false
 	}
+	s.noteBareReceiptScalarDiff(fieldName, recVal, liveVal)
 	s.usedDyn = true
 	s.dynCount++
 	if kind == dynamicval.KindTimestamp {
@@ -7581,6 +7693,7 @@ func (s *dynamicMatchSession) tryProvenDynamicValue(fieldName, recVal, liveVal s
 			s.nonTimestampAppMadeInt = true
 		}
 	}
+	s.noteBareReceiptScalarDiff(fieldName, recVal, liveVal)
 	return true
 }
 
@@ -7941,6 +8054,83 @@ func (s *dynamicMatchSession) noteEqualScalarLeaf(fieldName, val string) {
 	s.equalLeafCount++
 }
 
+func (s *dynamicMatchSession) noteUnclearRecToken(recVal, liveVal string) {
+	t := strings.TrimSpace(recVal)
+	l := strings.TrimSpace(liveVal)
+	if len(t) < 4 || len(t) > 128 || len(s.unclearRecTokens) >= 16 {
+		return
+	}
+	for i, existing := range s.unclearRecTokens {
+		if existing == t && i < len(s.unclearLiveTokens) && s.unclearLiveTokens[i] == l {
+			return
+		}
+	}
+	s.unclearRecTokens = append(s.unclearRecTokens, t)
+	s.unclearLiveTokens = append(s.unclearLiveTokens, l)
+}
+
+func genericReadMockEchoesUnclearRecToken(m *models.Mock, tokens []string) bool {
+	if m == nil || len(tokens) == 0 || len(m.Spec.GenericResponses) == 0 {
+		return false
+	}
+	const maxRespInspect = 64 * 1024
+	var respBuf []byte
+	for _, p := range m.Spec.GenericResponses {
+		for _, msg := range p.Message {
+			if len(respBuf) >= maxRespInspect {
+				break
+			}
+			var chunk []byte
+			if msg.Type == "binary" || msg.Type == "base64" {
+				if b, err := base64.StdEncoding.DecodeString(msg.Data); err == nil {
+					chunk = b
+				} else {
+					chunk = []byte(msg.Data)
+				}
+			} else {
+				chunk = []byte(msg.Data)
+			}
+			rem := maxRespInspect - len(respBuf)
+			if len(chunk) > rem {
+				chunk = chunk[:rem]
+			}
+			respBuf = append(respBuf, chunk...)
+		}
+	}
+	if len(respBuf) == 0 {
+		return false
+	}
+	for _, tok := range tokens {
+		if len(tok) >= 4 && bytes.Contains(respBuf, []byte(tok)) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *dynamicMatchSession) bareReceiptScalarAdmitted(fieldName, recVal, liveVal string) bool {
+	if recVal == liveVal {
+		return true
+	}
+	if s.noiseChecker != nil && s.noiseChecker.IsNoisy(recVal) {
+		return true
+	}
+	if recVal != "" && liveVal != "" && s.checkExistingBinding(recVal, liveVal) == bindingMatched {
+		return true
+	}
+	opts := s.opts
+	opts.FieldName = fieldName
+	return dynamicval.AdmitBareReceiptWriteDiffWithOptions(fieldName, recVal, liveVal, opts)
+}
+
+func (s *dynamicMatchSession) noteBareReceiptScalarDiff(fieldName, recVal, liveVal string) bool {
+	if s.bareReceiptScalarAdmitted(fieldName, recVal, liveVal) {
+		return true
+	}
+	s.bareReceiptWriteRefused = true
+	return false
+}
+
 func (s *dynamicMatchSession) matchDynamicValue(fieldName, recVal, liveVal string) genericMatchVerdict {
 	if recVal == liveVal {
 		s.noteEqualLeaf(fieldName, liveVal)
@@ -7984,6 +8174,11 @@ func (s *dynamicMatchSession) matchDynamicValue(fieldName, recVal, liveVal strin
 		}
 	}
 	verdict, kind, reason := dynamicval.MatchFieldValueVerdict(fieldName, recVal, liveVal, s.opts)
+	recJSONOuter := looksLikeJSONContainerStr(recVal) && len(recVal) <= maxGenericDynamicValBytes && json.Valid([]byte(recVal))
+	liveJSONOuter := looksLikeJSONContainerStr(liveVal) && len(liveVal) <= maxGenericDynamicValBytes && json.Valid([]byte(liveVal))
+	if !recJSONOuter || !liveJSONOuter {
+		s.noteBareReceiptScalarDiff(fieldName, recVal, liveVal)
+	}
 	switch verdict {
 	case dynamicval.VerdictAppMinted:
 		if s.tdsReadCommand && isTDSReadUUIDPair(kind, recVal, liveVal) && !s.allowTDSReadUnboundUUID(recVal, liveVal, false) {
@@ -8128,6 +8323,7 @@ func (s *dynamicMatchSession) matchDynamicValue(fieldName, recVal, liveVal strin
 		}
 		s.dynCount++
 		s.noteClockDateZoneRank(recVal, liveVal)
+		s.noteUnclearRecToken(recVal, liveVal)
 		// Never bind VerdictUnclear values in local echo maps.
 		return s.markUnclearLeaf(fieldName, reason, liveVal)
 	default:
@@ -8168,8 +8364,9 @@ func makeDynamicMatchResult(sess *dynamicMatchSession, v genericMatchVerdict, is
 	}
 	if v.isRefused() {
 		return dynamicMatchResult{
-			verdict:                v,
-			usedUnnamedPlainNumber: sess.usedUnnamedPlainNumber,
+			verdict:                 v,
+			usedUnnamedPlainNumber:  sess.usedUnnamedPlainNumber,
+			bareReceiptWriteRefused: sess.bareReceiptWriteRefused,
 		}
 	}
 	if v.kind == verdictSame && (sess.anyUnclear || sess.usedDyn) {
@@ -8222,6 +8419,9 @@ func makeDynamicMatchResult(sess *dynamicMatchSession, v genericMatchVerdict, is
 		opaqueBinaryDiff:          sess.opaqueBinaryDiff,
 		provenWrite:               sess.provenWrite,
 		usedUnnamedPlainNumber:    sess.usedUnnamedPlainNumber,
+		bareReceiptWriteRefused:   sess.bareReceiptWriteRefused,
+		unclearRecTokens:          sess.unclearRecTokens,
+		unclearLiveTokens:         sess.unclearLiveTokens,
 		cassExecDiff:              sess.cassExecDiff,
 		framedTextDiff:            sess.framedTextDiff,
 	}
@@ -13023,6 +13223,7 @@ func matchJSONNodes(sess *dynamicMatchSession, fieldName string, recVal, liveVal
 			if _, ok := dynamicval.MatchHeader(fieldName, rv, lv, sess.opts); ok {
 				sess.usedDyn = true
 				sess.dynCount++
+				sess.noteBareReceiptScalarDiff(fieldName, rv, lv)
 				return appMadeVerdict()
 			}
 			return sess.matchDynamicValue(fieldName, rv, lv)
@@ -13103,6 +13304,8 @@ func matchJSONNodes(sess *dynamicMatchSession, fieldName string, recVal, liveVal
 				prevUnclearField := ordered.unclearField
 				prevUnclearReason := ordered.unclearReason
 				prevOpaqueBin := ordered.opaqueBinaryDiff
+				prevBareReceiptRefused := ordered.bareReceiptWriteRefused
+				prevUnclearRecToksLen := len(ordered.unclearRecTokens)
 				prevCassExec := ordered.cassExecDiff
 				prevFramedText := ordered.framedTextDiff
 				v := matchJSONNodes(ordered, elemField, rv[i], lv[i], depth+1)
@@ -13135,6 +13338,11 @@ func matchJSONNodes(sess *dynamicMatchSession, fieldName string, recVal, liveVal
 					ordered.unclearField = prevUnclearField
 					ordered.unclearReason = prevUnclearReason
 					ordered.opaqueBinaryDiff = prevOpaqueBin
+					ordered.bareReceiptWriteRefused = prevBareReceiptRefused
+					ordered.unclearRecTokens = ordered.unclearRecTokens[:prevUnclearRecToksLen]
+					if len(ordered.unclearLiveTokens) > prevUnclearRecToksLen {
+						ordered.unclearLiveTokens = ordered.unclearLiveTokens[:prevUnclearRecToksLen]
+					}
 					ordered.cassExecDiff = prevCassExec
 					ordered.framedTextDiff = prevFramedText
 					if orderedOK {
@@ -14383,6 +14591,7 @@ func matchStructuredLineWithHint(sess *dynamicMatchSession, rl, ll string, isFir
 				if kind, ok := dynamicval.MatchHeader(rName, rVal, lVal, sess.opts); ok {
 					sess.usedDyn = true
 					sess.dynCount++
+					sess.noteBareReceiptScalarDiff(rName, rVal, lVal)
 					if kind != dynamicval.KindTimestamp && dynamicval.IsCorrelationHeader(rName) {
 						switch sess.checkExistingBinding(rVal, lVal) {
 						case bindingMatched:
@@ -14816,6 +15025,8 @@ func (s *dynamicMatchSession) matchInlineMaskedValue(fieldName, rv, lv string) (
 	// clock distance, and equal leaves rank identically to unmarked fields.
 	// Only a refusal is downgraded to unclear.
 	prevUnclear := s.unclearCount
+	prevBareRefused := s.bareReceiptWriteRefused
+	prevUnclearTokens := len(s.unclearRecTokens)
 	probe := s.clone()
 	probe.noiseChecker = nil
 	v := matchTokenOrSegmented(probe, fieldName, rv, lv)
@@ -14823,8 +15034,15 @@ func (s *dynamicMatchSession) matchInlineMaskedValue(fieldName, rv, lv string) (
 		s.aborted = true
 		return true, genericMatchVerdict{}
 	}
+	probe.bareReceiptWriteRefused = prevBareRefused
 	if !v.isRefused() {
 		s.adopt(probe)
+		if len(s.unclearRecTokens) > prevUnclearTokens {
+			s.unclearRecTokens = s.unclearRecTokens[:prevUnclearTokens]
+		}
+		if len(s.unclearLiveTokens) > prevUnclearTokens {
+			s.unclearLiveTokens = s.unclearLiveTokens[:prevUnclearTokens]
+		}
 		if delta := s.unclearCount - prevUnclear; delta > 0 {
 			s.maskedInlineCount += delta
 		}
@@ -15136,6 +15354,7 @@ func guardCutPieceVerdict(sess *dynamicMatchSession, fieldName, wholeRec, wholeL
 		if wholeKind != dynamicval.KindTimestamp {
 			sess.bindLocal(wholeRec, wholeLive, true)
 		}
+		sess.noteBareReceiptScalarDiff(fieldName, wholeRec, wholeLive)
 		return appMadeVerdict()
 	case dynamicval.VerdictUnclear:
 		if dynamicval.SameClockDistance(wholeRec, wholeLive, sess.opts) || sameCrossZoneClock(fieldName, wholeRec, wholeLive, sess.opts) {
@@ -15184,6 +15403,7 @@ func guardCutPieceVerdict(sess *dynamicMatchSession, fieldName, wholeRec, wholeL
 				return cutV
 			}
 		}
+		sess.noteUnclearRecToken(wholeRec, wholeLive)
 		return sess.markUnclear(fieldName, wholeReason)
 	default:
 		if sameCrossZoneClock(fieldName, wholeRec, wholeLive, sess.opts) {
@@ -15239,7 +15459,21 @@ func matchTokenOrSegmented(sess *dynamicMatchSession, fieldName, rv, lv string) 
 	}
 	// Own structural units: URLs and slash-delimited paths/queries.
 	if handled, v := matchURLOrPathStructured(sess, fieldName, rv, lv); handled {
+		if !v.isRefused() && rv != lv {
+			sess.noteBareReceiptScalarDiff(fieldName, rv, lv)
+		}
 		return v
+	}
+	// Check the whole token against the bare-receipt positive admit list BEFORE
+	// any ';', ':', or shared-prefix peeling so wrapped tokens like "sess:<uuid>"
+	// and prefixed codes like "order-N" are judged whole, while an admitted
+	// lock-owner token (e.g. "worker-1 -> worker-2") is not flipped by cut-piece
+	// sub-matching.
+	priorBareRefused := sess.bareReceiptWriteRefused
+	if sess.noteBareReceiptScalarDiff(fieldName, rv, lv) && !priorBareRefused {
+		defer func() {
+			sess.bareReceiptWriteRefused = false
+		}()
 	}
 	// Cut pieces below (';', ':', shared prefix/suffix) are used to find echo
 	// pairs and app-made parts, and guarded by guardCutPieceVerdict.

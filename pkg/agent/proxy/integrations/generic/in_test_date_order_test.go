@@ -10,6 +10,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/generic"
+	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
@@ -22,7 +23,7 @@ import (
 // unused, and still answer an unlearned cross-midnight timezone (+05:30 app
 // beside a UTC agent) rather than refusing it.
 func TestGeneric_InTestReadDateOrder_KnownZoneFirst(t *testing.T) {
-	ctx := context.Background()
+	ctx := learn.WithProcZone(context.Background(), learn.ProcZone{Loc: time.UTC})
 
 	mkReadMock := func(name, req, resp string, at time.Time, asConfig bool) *models.Mock {
 		metaType := "mocks"
@@ -187,8 +188,11 @@ func TestGeneric_InTestReadDateOrder_KnownZoneFirst(t *testing.T) {
 				liveIndia := time.Date(2026, 12, 26, 19, 0, 0, 0, time.UTC)
 				mToday := mkReadMock("india-today", "READ 2026-12-24\n", "ANS TODAY\n", recIndia, false)
 				mm := setupOpenTest(t, proven, recIndia, liveIndia, []*models.Mock{mToday}, false)
-				got := callRead(t, mm, "READ 2026-12-27\n")
-				if got != "ANS TODAY" {
+				okU, respU, errU := generic.FuzzyMatchForTest(context.Background(), zap.NewNop(), [][]byte{[]byte("READ 2026-12-27\n")}, mm)
+				if errU != nil || !okU || len(respU) == 0 || len(respU[0].Message) == 0 {
+					t.Fatalf("unlearned +05:30 across midnight must still answer ANS TODAY, got ok=%v err=%v", okU, errU)
+				}
+				if got := strings.TrimSpace(respU[0].Message[0].Data); got != "ANS TODAY" {
 					t.Fatalf("unlearned +05:30 across midnight must still answer ANS TODAY, got %q", got)
 				}
 			})

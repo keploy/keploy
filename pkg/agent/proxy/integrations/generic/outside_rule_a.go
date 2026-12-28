@@ -294,6 +294,9 @@ func outsideRuleASecondLookWithMeta(
 	}
 	var rejectKeyFn func(*models.Mock) (outsideReadRejectKey, bool)
 	if isRead {
+		if tryGenericShapeBucketReadCanFastRefuse(ctx, mockDb, reqBuff, liveRaw, baseOpts, "rulea", filtered, unfiltered) {
+			return nil, false
+		}
 		liveHasDate := reqBytesContainDateCandidate(liveRaw)
 		if !liveHasDate && len(liveRaw) >= 8 && (liveRaw[0] == 0x01 || liveRaw[0] == 0x03) {
 			var tds *preparedTDSInfo
@@ -697,6 +700,7 @@ func findExactMatchOutcomeFilteredWithHit(tcsMocks []*models.Mock, reqBuffs [][]
 		if mock == nil {
 			continue
 		}
+		noteGenericCandidateVisitForTest()
 		var sig genericReqPayloadSig
 		var hasSig bool
 		if useDedup {
@@ -765,6 +769,9 @@ func genericOutsideDateZoneRank(ctx context.Context, m *models.Mock, liveRaw []b
 	candOpts := baseOpts
 	candOpts.RecordedAt = m.Spec.ReqTimestampMock
 	candOpts.Now = now
+	if candOpts.AppZone == nil && ctx != nil {
+		candOpts.AppZone = integrations.AppZoneOf(ctx)
+	}
 	recPrep := prepareGenericPayload(recRaw, false)
 	livePrep := getOrPrepareLivePayload(ctx, liveRaw)
 	work := 0
@@ -798,6 +805,7 @@ func findBinaryMatchFilteredWithHit(tcsMocks []*models.Mock, reqBuffs [][]byte, 
 		if mock == nil {
 			continue
 		}
+		noteGenericCandidateVisitForTest()
 		var sig genericReqPayloadSig
 		var hasSig bool
 		var prevEv binaryFilteredEval
@@ -3025,6 +3033,23 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 			}
 			continue
 		}
+		// Weekday slots on reads (day_of_week / dow / weekday): a weekday
+		// that does not fit the live date is refused everywhere (even when the
+		// shift matches +1 mod 7), and a weekday diff beside a new UUID is also
+		// refused; only a recorded UUID + today + fitting weekday answers.
+		if isTDSWeekdayFieldName(liveSlots[i].field) {
+			recAt := cand.Spec.ReqTimestampMock
+			nowAt := baseOpts.Now
+			if !tdsWeekdayPairFitsDates(recSlots[i].val, recAt, liveSlots[i].val, nowAt, baseOpts.AppZone) {
+				return true
+			}
+			for j := range liveSlots {
+				if j != i && recSlots[j].val != liveSlots[j].val && (isTDSValueUUIDCandidate(liveSlots[j].val) || dynamicval.IsUUID(liveSlots[j].val)) {
+					return true
+				}
+			}
+			continue
+		}
 		// Any between-tests read whose changed value is judged AppMinted or
 		// Unclear is answered where v3.13.23 answers it (one notice per shape),
 		// regardless of date/time spelling; VerdictDifferent and short TDS
@@ -3672,4 +3697,73 @@ func outsideRuleAViolatesChangedWHOGuard(recRaw, liveRaw []byte, baseOpts dynami
 		}
 	}
 	return false
+}
+
+func isTDSWeekdayFieldName(field string) bool {
+	low := strings.ToLower(strings.TrimSpace(field))
+	if idx := strings.LastIndexAny(low, "./:"); idx >= 0 && idx+1 < len(low) {
+		low = low[idx+1:]
+	}
+	switch low {
+	case "day_of_week", "dayofweek", "weekday", "dow":
+		return true
+	}
+	return false
+}
+
+func tdsWeekdayInZone(t time.Time, zone *time.Location) time.Weekday {
+	if zone != nil {
+		return t.In(zone).Weekday()
+	}
+	return t.UTC().Weekday()
+}
+
+func tdsWeekdayNameMatches(val string, wd time.Weekday) bool {
+	low := strings.ToLower(strings.TrimSpace(val))
+	full := strings.ToLower(wd.String())
+	return low == full || (len(full) >= 3 && low == full[:3])
+}
+
+func tdsWeekdayISO(wd time.Weekday) int {
+	if wd == time.Sunday {
+		return 7
+	}
+	return int(wd)
+}
+
+// tdsWeekdayPairFitsDates reports whether (recVal, liveVal) both fit (recAt,
+// nowAt) in zone under one consistent weekday numbering or naming convention:
+//   - Go/JS 0-indexed (Sunday=0..Saturday=6)
+//   - ISO 1-indexed (Monday=1..Sunday=7)
+//   - SQL Server default DATEFIRST 7 / MySQL DAYOFWEEK (Sunday=1..Saturday=7)
+//   - English full or 3-letter weekday names.
+func tdsWeekdayPairFitsDates(recVal string, recAt time.Time, liveVal string, nowAt time.Time, zone *time.Location) bool {
+	if nowAt.IsZero() {
+		return false
+	}
+	nwd := tdsWeekdayInZone(nowAt, zone)
+	if recAt.IsZero() {
+		if ln, err := strconv.Atoi(strings.TrimSpace(liveVal)); err == nil {
+			return ln == int(nwd) || ln == tdsWeekdayISO(nwd) || ln == int(nwd)+1
+		}
+		return tdsWeekdayNameMatches(liveVal, nwd)
+	}
+	rwd := tdsWeekdayInZone(recAt, zone)
+	rn, rErr := strconv.Atoi(strings.TrimSpace(recVal))
+	ln, lErr := strconv.Atoi(strings.TrimSpace(liveVal))
+	if rErr == nil && lErr == nil {
+		// Consistent convention across recorded and live values:
+		// 0-indexed Sun=0..6, ISO Mon=1..7, or SQL Server DATEFIRST 7 Sun=1..7.
+		if rn == int(rwd) && ln == int(nwd) {
+			return true
+		}
+		if rn == tdsWeekdayISO(rwd) && ln == tdsWeekdayISO(nwd) {
+			return true
+		}
+		if rn == int(rwd)+1 && ln == int(nwd)+1 {
+			return true
+		}
+		return false
+	}
+	return tdsWeekdayNameMatches(recVal, rwd) && tdsWeekdayNameMatches(liveVal, nwd)
 }
