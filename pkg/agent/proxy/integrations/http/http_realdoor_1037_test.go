@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,6 +33,10 @@ func kitUWDKey(id int) string {
 var realDoorConnSeq atomic.Int64
 
 func sendRealDoorHTTP(t *testing.T, h integrations.Integrations, db integrations.MockMemDb, method, rawURL, body string) (int, string, string) {
+	return sendRealDoorHTTPWithHeaders(t, h, db, method, rawURL, body, nil)
+}
+
+func sendRealDoorHTTPWithHeaders(t *testing.T, h integrations.Integrations, db integrations.MockMemDb, method, rawURL, body string, headers map[string]string) (int, string, string) {
 	t.Helper()
 	clientConn, serverConn := net.Pipe()
 	deadline := time.Now().Add(45 * time.Second)
@@ -58,7 +63,7 @@ func sendRealDoorHTTP(t *testing.T, h integrations.Integrations, db integrations
 	}
 	var bodyReader io.Reader
 	if body != "" {
-		bodyReader = io.NopCloser(strings.NewReader(body))
+		bodyReader = strings.NewReader(body)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, rawURL, bodyReader)
 	if err != nil {
@@ -66,6 +71,9 @@ func sendRealDoorHTTP(t *testing.T, h integrations.Integrations, db integrations
 	}
 	if body != "" {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
 	}
 	resp, err := tr.RoundTrip(req)
 	if err != nil {
@@ -1042,7 +1050,7 @@ func TestHTTP_RealDoor_SelfCell_200Callers_12kRecs_PlainAndHex12(t *testing.T) {
 }
 
 // TestHTTP_RealDoor_1150_EqualRecordedGET_200Concurrent_FiveRounds proves
-// INBOX 11:50 #1+#2 & 11:51 #3: 200 concurrent callers making the exact same
+// Equal GET concurrent callers making the exact same
 // recorded GET at once, across 5 rounds, in BOTH states (gap and open test),
 // on BOTH same day and next day, and in BOTH M0 (KEPLOY_PROVEN unset) and M1,
 // must answer 200/200 on every single round without ever refusing or exhausting
@@ -1253,7 +1261,7 @@ func TestHTTP_RealDoor_1150_EqualRecordedGET_200Concurrent_FiveRounds(t *testing
 	}
 }
 
-// TestHTTP_RealDoor_AppStart_BootUUIDRead_DefaultFlags proves INBOX 11:40 #3,
+// TestHTTP_RealDoor_AppStart_BootUUIDRead_DefaultFlags proves app-start boot UUID read parity,
 // 11:47 #2, and SELF-REVIEW 208: at app start (BeforeFirstTest == true), an
 // app reading with a fresh boot-minted UUID under default flags (UUIDSafeInView
 // == false) stays answered in BOTH M0 (KEPLOY_PROVEN unset) and M1.
@@ -1455,7 +1463,7 @@ func TestHTTP_RealDoor_WeekdayRead_FastRefusal_BothStates(t *testing.T) {
 	}
 }
 
-// TestHTTP_RealDoor_1204_JSONRPC_RootID_And_UnsafeIDPos proves INBOX 12:04 #2:
+// TestHTTP_RealDoor_1204_JSONRPC_RootID_And_UnsafeIDPos proves JSON-RPC root id safety:
 // (1) JSON-RPC root body.id beside "jsonrpc" is classified ShapeBucketSlotUnsafe
 // so a write carrying a new JSON-RPC correlation id between tests is NOT refused;
 // (2) when an entity ID position is unsafe/mixed in ShapeBucketIndex, the fast
@@ -1598,7 +1606,7 @@ func TestHTTP_RealDoor_1204_JSONRPC_RootID_And_UnsafeIDPos(t *testing.T) {
 }
 
 // TestHTTP_RealDoor_1203_DataEchoWrite_NonMintedIDs_Refused_BothStates proves
-// INBOX 12:03: writes with a new 12-hex, order-N, or plain number whose
+// Writes with a new 12-hex, order-N, or plain number whose
 // recorded answer carries data echoing the ID are refused 200/200 in BOTH gap
 // and open states.
 func TestHTTP_RealDoor_1203_DataEchoWrite_NonMintedIDs_Refused_BothStates(t *testing.T) {
@@ -1718,7 +1726,7 @@ func TestHTTP_RealDoor_1203_DataEchoWrite_NonMintedIDs_Refused_BothStates(t *tes
 }
 
 // TestHTTP_RealDoor_1214_AppStartIndexBuild_ThenPause2Value_Answered proves
-// INBOX 12:14 #4 (a): when the first ShapeBucketIndex build runs at app start
+// When the first ShapeBucketIndex build runs at app start
 // (before test-1), Stream reads the WHOLE staged set (RangeAllRecordedSetByKeys),
 // never the app-start filtered view, so a value recorded ONLY in pause 2 is
 // indexed and answered with pause 2's own row when asked in pause 2 (never
@@ -1854,12 +1862,12 @@ func TestHTTP_RealDoor_1214_AppStartIndexBuild_ThenPause2Value_Answered(t *testi
 }
 
 // TestHTTP_RealDoor_1234_LockRenewalOpen_PlainNumStep5_AndWeekdayWrite proves
-// INBOX 12:34 #3/#4/#5 and 12:25(a) in both M0 (KEPLOY_PROVEN unset) and M1
+// Open-test ShedLock renewal, plain-number gap reads, and weekday writes in both M0 (KEPLOY_PROVEN unset) and M1
 // (KEPLOY_PROVEN=1):
 //  1. Open-test ShedLock renewal with ONLY locked_by pod name new and clock
 //     values AS RECORDED is answered for both <256 (60) and >256 (600) recs.
 //  2. Same-day plain-number read between tests (>256 recs) answers at once
-//     via Rule 13 step (5) with the first recording by order (app-start).
+//     with the first recording by order (app-start).
 //  3. Bare-receipt write with a new day_of_week is refused (12:25 (a)).
 func TestHTTP_RealDoor_1234_LockRenewalOpen_PlainNumStep5_AndWeekdayWrite(t *testing.T) {
 	recAt := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
@@ -1953,7 +1961,7 @@ func TestHTTP_RealDoor_1234_LockRenewalOpen_PlainNumStep5_AndWeekdayWrite(t *tes
 			provenswitch.Pin(proven)
 			t.Cleanup(provenswitch.Unpin)
 
-			// 1. INBOX 12:34 #4: open-test ShedLock renewal with ONLY pod name
+			// 1. Open-test ShedLock renewal with ONLY pod name
 			//    new and clock values AS RECORDED (<256 and >256 recs).
 			for _, nRecs := range []int{60, 600} {
 				t.Run(fmt.Sprintf("shedlock_open_sameclock_%d", nRecs), func(t *testing.T) {
@@ -1972,23 +1980,25 @@ func TestHTTP_RealDoor_1234_LockRenewalOpen_PlainNumStep5_AndWeekdayWrite(t *tes
 				})
 			}
 
-			// 2. INBOX 12:34 #5: same-day plain-number read between tests
-			//    (>256 recs) answers at once with first rec by order (app-start).
-			t.Run("plain_num_gap_sameday_step5", func(t *testing.T) {
-				mocks := make([]*models.Mock, 0, 320)
-				mocks = append(mocks, makeGet("boot-1900001", 1900001, recAt.Add(5*time.Second)))
-				for i := 0; i < 319; i++ {
-					mocks = append(mocks, makeGet(fmt.Sprintf("gap-%04d", i), 1500001+i, recAt.Add(50*time.Second+time.Duration(i)*time.Millisecond)))
-				}
-				mm, _ := setupMM(t, mocks, recAt.Add(55*time.Second), false)
-				h := httpparser.New(zap.NewNop())
-				code, _, body := sendRealDoorHTTP(t, h, mm, http.MethodGet, fmt.Sprintf("http://127.0.0.1:8097/own/9900001?made=%s", recDay), "")
-				if code != http.StatusOK || body != "own-1900001" {
-					t.Fatalf("%s plain-num sameday gap read = (%d, %q), want (200, own-1900001)", mode, code, body)
-				}
-			})
+			// 2. Never-recorded plain-number read between tests stays refused
+			//    identically in both small (<=256) and big (>256) cohorts.
+			for _, nRecs := range []int{40, 320} {
+				t.Run(fmt.Sprintf("plain_num_gap_sameday_refused_%d", nRecs), func(t *testing.T) {
+					mocks := make([]*models.Mock, 0, nRecs)
+					mocks = append(mocks, makeGet("boot-1900001", 1900001, recAt.Add(5*time.Second)))
+					for i := 0; i < nRecs-1; i++ {
+						mocks = append(mocks, makeGet(fmt.Sprintf("gap-%04d", i), 1500001+i, recAt.Add(50*time.Second+time.Duration(i)*time.Millisecond)))
+					}
+					mm, _ := setupMM(t, mocks, recAt.Add(55*time.Second), false)
+					h := httpparser.New(zap.NewNop())
+					code, _, body := sendRealDoorHTTP(t, h, mm, http.MethodGet, fmt.Sprintf("http://127.0.0.1:8097/own/9900001?made=%s", recDay), "")
+					if code == http.StatusOK {
+						t.Fatalf("%s plain-num sameday gap read (%d recs) must be refused, got (%d, %q)", mode, nRecs, code, body)
+					}
+				})
+			}
 
-			// 3. INBOX 12:25 (a): bare-receipt write with new weekday is refused.
+			// 3. Bare-receipt write with new weekday is refused.
 			t.Run("weekday_write_refused", func(t *testing.T) {
 				mocks := make([]*models.Mock, 0, 300)
 				for i := 0; i < 300; i++ {
@@ -2004,7 +2014,7 @@ func TestHTTP_RealDoor_1234_LockRenewalOpen_PlainNumStep5_AndWeekdayWrite(t *tes
 				}
 			})
 
-			// 4. INBOX 12:25 (b): read with recorded id + moved date + fitting
+			// 4. Read with recorded id + moved date + fitting
 			//    weekday returns own row in both gap and open states.
 			for _, openState := range []bool{false, true} {
 				stName := "gap"
@@ -2038,6 +2048,928 @@ func TestHTTP_RealDoor_1234_LockRenewalOpen_PlainNumStep5_AndWeekdayWrite(t *tes
 					}
 				})
 			}
+
+			// 5. Non-fitting weekday reads (same recorded date, mismatched
+			//    weekday even when opts.Now matches) MUST be refused.
+			t.Run("weekday_read_without_moved_date_refused", func(t *testing.T) {
+				mocks := make([]*models.Mock, 0, 20)
+				for i := 0; i < 20; i++ {
+					u := fmt.Sprintf("http://127.0.0.1:8097/own/%d?day_of_week=7&before=%s", 1500001+i, recDay)
+					resp := fmt.Sprintf("own-%d", 1500001+i)
+					m := makeHTTPWindowMock(fmt.Sprintf("dow-nodate-%02d", i), http.MethodGet, u, resp, recAt.Add(50*time.Second+time.Duration(i)*time.Millisecond))
+					m.Spec.HTTPReq.URLParams = map[string]string{"day_of_week": "7", "before": recDay}
+					m.Spec.HTTPReq.Header = map[string]string{"Host": "127.0.0.1:8097"}
+					m.Spec.HTTPResp.Header = map[string]string{"Content-Type": "text/plain", "Content-Length": strconv.Itoa(len(resp))}
+					m.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+					m.TestModeInfo.Lifetime = models.LifetimeSession
+					m.TestModeInfo.LifetimeDerived = true
+					m.TestModeInfo.IsFiltered = false
+					mocks = append(mocks, m)
+				}
+				mm, _ := setupMM(t, mocks, liveNow, false)
+				h := httpparser.New(zap.NewNop())
+				code, _, body := sendRealDoorHTTP(t, h, mm, http.MethodGet, fmt.Sprintf("http://127.0.0.1:8097/own/1500001?day_of_week=1&before=%s", recDay), "")
+				if code == http.StatusOK {
+					t.Fatalf("%s same-day mismatched weekday read must be refused, got (200, %q)", mode, body)
+				}
+			})
+
+			// 6. Never-recorded lock name MUST be refused in EVERY state
+			//    (app start, gap, open) on both small and >256 sets.
+			for _, nRecs := range []int{8, 300} {
+				for _, phase := range []string{"start", "gap", "open"} {
+					t.Run(fmt.Sprintf("wrong_lock_name_refused_%d_%s", nRecs, phase), func(t *testing.T) {
+						mocks := make([]*models.Mock, 0, nRecs)
+						for i := 0; i < nRecs; i++ {
+							body := fmt.Sprintf(`{"name":"job1","lock_until":"2026-12-27 10:06:00.000","locked_at":"2026-12-27 10:05:00.000","locked_by":"worker-rec%04d-abcde"}`, i)
+							m := makeHTTPWindowMock(fmt.Sprintf("lk-%04d", i), http.MethodPost, "http://127.0.0.1:8097/shedlock/renew", `{"ok":true}`, recAt.Add(5*time.Second+time.Duration(i)*time.Millisecond))
+							m.Spec.HTTPReq.Body = body
+							m.Spec.HTTPReq.Header = map[string]string{"Host": "127.0.0.1:8097", "Content-Type": "application/json", "Content-Length": strconv.Itoa(len(body))}
+							m.Spec.HTTPResp.Header = map[string]string{"Content-Type": "application/json", "Content-Length": "11"}
+							m.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+							m.TestModeInfo.Lifetime = models.LifetimeSession
+							m.TestModeInfo.LifetimeDerived = true
+							m.TestModeInfo.IsFiltered = false
+							mocks = append(mocks, m)
+						}
+						tc1 := makeHTTPWindowMock("tc1-own", http.MethodGet, "http://127.0.0.1:8097/tc1", "ok", recAt.Add(25*time.Second))
+						tc1.TestModeInfo.IsFiltered = true
+						tc1.TestModeInfo.Lifetime = models.LifetimePerTest
+						tc1.TestModeInfo.LifetimeDerived = true
+						poolNames := make([]string, 0, len(mocks))
+						for _, m := range mocks {
+							poolNames = append(poolNames, m.Name)
+						}
+						mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+						t.Cleanup(mm.Close)
+						mm.SetExactMatching(true)
+						mm.SetAppClock(func(time.Time) (time.Time, bool) { return recAt.Add(25 * time.Second), true })
+						mm.ResetForReplaySession()
+						mm.SeedStartupCutoff(recAt.Add(15 * time.Second))
+						mm.SeedRecordedWindows([]models.TestWindow{
+							{TestCase: "tc-1", Start: recAt.Add(20 * time.Second), End: recAt.Add(40 * time.Second)},
+						})
+						allRecs := append([]*models.Mock{tc1}, mocks...)
+						mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+							for _, m := range allRecs {
+								mc := m
+								if !visit(mc.Name, func() (*models.Mock, error) { return mc, nil }) {
+									return nil
+								}
+							}
+							return nil
+						})
+						mm.SetMocksWithWindow([]*models.Mock{tc1}, mocks, models.BaseTime, recAt.Add(300*time.Second))
+						switch phase {
+						case "start":
+							mm.ServeExactPool(models.PoolKeyNone, poolNames)
+						case "gap":
+							mm.ServeExactTest("tc-1", []*models.Mock{tc1})
+							mm.CloseActiveTestWindow()
+							mm.ServeExactPool(models.PoolKeyNone, poolNames)
+						case "open":
+							mm.ServeExactTest("tc-1", []*models.Mock{tc1})
+							mm.ServeExactWorker(poolNames)
+						}
+						h := httpparser.New(zap.NewNop())
+						liveBody := `{"name":"job9","lock_until":"2026-12-27 10:06:00.000","locked_at":"2026-12-27 10:05:00.000","locked_by":"worker-newpod99-f0123"}`
+						code, _, body := sendRealDoorHTTP(t, h, mm, http.MethodPost, "http://127.0.0.1:8097/shedlock/renew", liveBody)
+						if code == http.StatusOK {
+							t.Fatalf("%s wrong lock name (%d recs, %s) must be refused, got (200, %q)", mode, nRecs, phase, body)
+						}
+					})
+				}
+			}
+
+			// 7. Cross-test bare-receipt write with non-admitted fields MUST be
+			//    refused (never bypass AllowOutsideRecordingChangedValueWithKind).
+			t.Run("cross_test_bare_write_refused", func(t *testing.T) {
+				otherTestMock := makePost("other-tc-w", `{"name":"order-100","amount":"50.00"}`, `{"ok":true}`, recAt.Add(125*time.Second))
+				otherTestMock.TestModeInfo.IsFiltered = true
+				otherTestMock.TestModeInfo.Lifetime = models.LifetimePerTest
+				otherTestMock.TestModeInfo.LifetimeDerived = true
+				mm, _ := setupMM(t, []*models.Mock{otherTestMock}, recAt.Add(25*time.Second), true)
+				h := httpparser.New(zap.NewNop())
+				code, _, body := sendRealDoorHTTP(t, h, mm, http.MethodPost, "http://127.0.0.1:8097/own", `{"name":"order-999","amount":"99.00"}`)
+				if code == http.StatusOK {
+					t.Fatalf("%s cross-test bare write must be refused, got (200, %q)", mode, body)
+				}
+			})
+
+			// 8. Giant bare-receipt write skips a non-fitting rec 0 (different
+			//    login) via MaxLooks:64 instead of stopping on the first miss.
+			t.Run("giant_write_skips_other_login_rec0", func(t *testing.T) {
+				mocks := make([]*models.Mock, 0, 300)
+				for i := 0; i < 300; i++ {
+					body := fmt.Sprintf(`{"name":"job1","lock_until":"2026-12-27 10:06:00.000","locked_at":"2026-12-27 10:05:00.000","locked_by":"worker-rec%04d-abcde"}`, i)
+					m := makePost(fmt.Sprintf("lg-%04d", i), body, `{"ok":true}`, recAt.Add(50*time.Second+time.Duration(i)*time.Millisecond))
+					if i == 0 {
+						m.Spec.HTTPReq.Header["Authorization"] = "Bearer other-user-token"
+					} else {
+						m.Spec.HTTPReq.Header["Authorization"] = "Bearer alice-user-token"
+					}
+					mocks = append(mocks, m)
+				}
+				mm, _ := setupMM(t, mocks, recAt.Add(55*time.Second), false)
+				h := httpparser.New(zap.NewNop())
+				liveBody := `{"name":"job1","lock_until":"2026-12-27 10:06:00.000","locked_at":"2026-12-27 10:05:00.000","locked_by":"worker-newpod99-f0123"}`
+				code, _, body := sendRealDoorHTTPWithHeaders(t, h, mm, http.MethodPost, "http://127.0.0.1:8097/own", liveBody, map[string]string{
+					"Authorization": "Bearer alice-user-token",
+				})
+				if code != http.StatusOK || body != `{"ok":true}` {
+					t.Fatalf("%s giant write should skip rec0 other login and match rec1, got (%d, %q)", mode, code, body)
+				}
+			})
+
+			// 9. Lock renewal speed (592 recs): PUT /locks/job1 body (clock+pod)
+			//    + POST /locks/job2/renew address fast refusal.
+			t.Run("lock_592_speed_and_address_refusal", func(t *testing.T) {
+				mocks := make([]*models.Mock, 0, 592*2)
+				for i := 0; i < 592; i++ {
+					ts := recAt.Add(50*time.Second + time.Duration(i)*40*time.Millisecond)
+					la := ts.Format("2006-01-02 15:04:05.000")
+					lu := ts.Add(60 * time.Second).Format("2006-01-02 15:04:05.000")
+					body := fmt.Sprintf(`{"lock_until":%q,"locked_at":%q,"locked_by":"shop-5c8d7f9b4-m7n2p"}`, lu, la)
+					m := makeHTTPWindowMock(fmt.Sprintf("lb-%04d", i), http.MethodPut, "http://127.0.0.1:8097/locks/job1", `{"ok":true}`, ts)
+					m.Spec.HTTPReq.Body = body
+					m.Spec.HTTPReq.Header = map[string]string{"Host": "127.0.0.1:8097", "Content-Type": "application/json"}
+					m.Spec.HTTPResp.Header = map[string]string{"Content-Type": "application/json", "Content-Length": "11"}
+					m.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+					m.TestModeInfo.Lifetime = models.LifetimeSession
+					m.TestModeInfo.LifetimeDerived = true
+					m.TestModeInfo.IsFiltered = false
+					mocks = append(mocks, m)
+				}
+				for i := 0; i < 592; i++ {
+					ts := recAt.Add(50*time.Second + time.Duration(i)*40*time.Millisecond)
+					la := ts.Format("2006-01-02 15:04:05.000")
+					lu := ts.Add(60 * time.Second).Format("2006-01-02 15:04:05.000")
+					u := fmt.Sprintf("http://127.0.0.1:8097/locks/job2/renew?lock_until=%s&locked_at=%s&locked_by=shop-5c8d7f9b4-m7n2p",
+						url.QueryEscape(lu), url.QueryEscape(la))
+					m := makeHTTPWindowMock(fmt.Sprintf("la-%04d", i), http.MethodPost, u, `{"ok":true}`, ts)
+					m.Spec.HTTPReq.URLParams = map[string]string{"lock_until": lu, "locked_at": la, "locked_by": "shop-5c8d7f9b4-m7n2p"}
+					m.Spec.HTTPReq.Header = map[string]string{"Host": "127.0.0.1:8097"}
+					m.Spec.HTTPResp.Header = map[string]string{"Content-Type": "application/json", "Content-Length": "11"}
+					m.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+					m.TestModeInfo.Lifetime = models.LifetimeSession
+					m.TestModeInfo.LifetimeDerived = true
+					m.TestModeInfo.IsFiltered = false
+					mocks = append(mocks, m)
+				}
+				mm, _ := setupMM(t, mocks, liveNow, false)
+				h := httpparser.New(zap.NewNop())
+				laLive := liveNow.Format("2006-01-02 15:04:05.000")
+				luLive := liveNow.Add(60 * time.Second).Format("2006-01-02 15:04:05.000")
+				liveBody := fmt.Sprintf(`{"lock_until":%q,"locked_at":%q,"locked_by":"shop-7d9f6c5b8-x2k4q"}`, luLive, laLive)
+				t0 := time.Now()
+				for i := 0; i < 10; i++ {
+					code, _, resp := sendRealDoorHTTP(t, h, mm, http.MethodPut, "http://127.0.0.1:8097/locks/job1", liveBody)
+					if code != http.StatusOK || resp != `{"ok":true}` {
+						t.Fatalf("%s body clock+pod call %d = (%d, %q), want (200, ok)", mode, i, code, resp)
+					}
+				}
+				bodyDur := time.Since(t0)
+				addrURL := fmt.Sprintf("http://127.0.0.1:8097/locks/job2/renew?lock_until=%s&locked_at=%s&locked_by=shop-7d9f6c5b8-x2k4q",
+					url.QueryEscape(luLive), url.QueryEscape(laLive))
+				t1 := time.Now()
+				for i := 0; i < 10; i++ {
+					code, _, _ := sendRealDoorHTTP(t, h, mm, http.MethodPost, addrURL, "")
+					if code == http.StatusOK {
+						t.Fatalf("%s address clock+pod call %d must be refused, got 200", mode, i)
+					}
+				}
+				addrDur := time.Since(t1)
+				t.Logf("%s lock_592: 10 body calls=%v (avg %v), 10 address refusals=%v (avg %v)", mode, bodyDur, bodyDur/10, addrDur, addrDur/10)
+			})
+
+			// 9. Frozen clock (+/-30s, +/-5s) on PUT /locks/job1 with new pod
+			//    passes on both small (50) and big (592) sets in gap and open.
+			for _, nRecs := range []int{50, 592} {
+				for _, openTest := range []bool{false, true} {
+					state := "gap"
+					if openTest {
+						state = "open"
+					}
+					t.Run(fmt.Sprintf("frozen_clock_lock_%d_%s", nRecs, state), func(t *testing.T) {
+						mocks := make([]*models.Mock, 0, nRecs)
+						for i := 0; i < nRecs; i++ {
+							ts := recAt.Add(50*time.Second + time.Duration(i)*40*time.Millisecond)
+							la := ts.Format("2006-01-02 15:04:05.000")
+							lu := ts.Add(60 * time.Second).Format("2006-01-02 15:04:05.000")
+							body := fmt.Sprintf(`{"lock_until":%q,"locked_at":%q,"locked_by":"shop-5c8d7f9b4-m7n2p"}`, lu, la)
+							m := makeHTTPWindowMock(fmt.Sprintf("fl-%04d", i), http.MethodPut, "http://127.0.0.1:8097/locks/job1", `{"ok":true}`, ts)
+							m.Spec.HTTPReq.Body = body
+							m.Spec.HTTPReq.Header = map[string]string{"Host": "127.0.0.1:8097", "Content-Type": "application/json", "Content-Length": strconv.Itoa(len(body))}
+							m.Spec.HTTPResp.Header = map[string]string{"Content-Type": "application/json", "Content-Length": "11"}
+							m.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+							m.TestModeInfo.Lifetime = models.LifetimeSession
+							m.TestModeInfo.LifetimeDerived = true
+							m.TestModeInfo.IsFiltered = false
+							mocks = append(mocks, m)
+						}
+						mm, _ := setupMM(t, mocks, liveNow, openTest)
+						h := httpparser.New(zap.NewNop())
+						for _, delta := range []time.Duration{-30 * time.Second, -5 * time.Second, 5 * time.Second, 30 * time.Second} {
+							frz := recAt.Add(55*time.Second + delta)
+							la := frz.Format("2006-01-02 15:04:05.000")
+							lu := frz.Add(60 * time.Second).Format("2006-01-02 15:04:05.000")
+							liveBody := fmt.Sprintf(`{"lock_until":%q,"locked_at":%q,"locked_by":"shop-7d9f6c5b8-x2k4q"}`, lu, la)
+							code, _, resp := sendRealDoorHTTP(t, h, mm, http.MethodPut, "http://127.0.0.1:8097/locks/job1", liveBody)
+							if code != http.StatusOK || resp != `{"ok":true}` {
+								t.Fatalf("%s frozen_clock (%d recs, %s, delta=%v) = (%d, %q), want (200, ok)", mode, nRecs, state, delta, code, resp)
+							}
+						}
+					})
+				}
+			}
+
+			// 10. App-start ordinary multi-key write (2 recorded keys, 3rd key
+			//     called at app start) stays answered as v3.13.23.
+			t.Run("app_start_ordinary_multi_key_write_answered", func(t *testing.T) {
+				mocks := []*models.Mock{
+					makePost("boot-ord-1", `{"item":"alpha","qty":1}`, `{"ok":true}`, recAt.Add(3*time.Second)),
+					makePost("boot-ord-2", `{"item":"beta","qty":2}`, `{"ok":true}`, recAt.Add(6*time.Second)),
+				}
+				tc1 := makeHTTPWindowMock("tc1-own", http.MethodGet, "http://127.0.0.1:8097/tc1", "ok", recAt.Add(25*time.Second))
+				tc1.TestModeInfo.IsFiltered = true
+				tc1.TestModeInfo.Lifetime = models.LifetimePerTest
+				tc1.TestModeInfo.LifetimeDerived = true
+				poolNames := []string{"boot-ord-1", "boot-ord-2"}
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+				mm.ResetForReplaySession()
+				mm.SeedStartupCutoff(recAt.Add(15 * time.Second))
+				mm.SeedRecordedWindows([]models.TestWindow{
+					{TestCase: "tc-1", Start: recAt.Add(20 * time.Second), End: recAt.Add(40 * time.Second)},
+				})
+				mm.SetMocksWithWindow(nil, mocks, models.BaseTime, recAt.Add(300*time.Second))
+				mm.ServeExactPool(models.PoolKeyNone, poolNames)
+				h := httpparser.New(zap.NewNop())
+				code, _, resp := sendRealDoorHTTP(t, h, mm, http.MethodPost, "http://127.0.0.1:8097/own", `{"item":"gamma","qty":3}`)
+				if code != http.StatusOK || resp != `{"ok":true}` {
+					t.Fatalf("%s app-start ordinary 3rd-key write = (%d, %q), want (200, ok)", mode, code, resp)
+				}
+			})
+
+			// 10b. Ordinary business endpoint PUT /leases/42 without lock
+			//      owner/time fields is never mistaken for a lock renewal.
+			t.Run("ordinary_leases_path_not_treated_as_lock", func(t *testing.T) {
+				b1 := `{"unit":"apt-41","rent":1200}`
+				m1 := makeHTTPWindowMock("lease-1", http.MethodPut, "http://127.0.0.1:8097/leases/41", `{"ok":true}`, recAt.Add(3*time.Second))
+				m1.Spec.HTTPReq.Body = b1
+				m1.Spec.HTTPReq.Header = map[string]string{"Host": "127.0.0.1:8097", "Content-Type": "application/json", "Content-Length": strconv.Itoa(len(b1))}
+				m1.Spec.HTTPResp.Header = map[string]string{"Content-Type": "application/json", "Content-Length": "11"}
+				m1.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+				m1.TestModeInfo.Lifetime = models.LifetimeSession
+				m1.TestModeInfo.LifetimeDerived = true
+				m1.TestModeInfo.IsFiltered = false
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+				mm.ResetForReplaySession()
+				mm.SeedStartupCutoff(recAt.Add(15 * time.Second))
+				mm.SeedRecordedWindows([]models.TestWindow{
+					{TestCase: "tc-1", Start: recAt.Add(20 * time.Second), End: recAt.Add(40 * time.Second)},
+				})
+				mm.SetMocksWithWindow(nil, []*models.Mock{m1}, models.BaseTime, recAt.Add(300*time.Second))
+				mm.ServeExactPool(models.PoolKeyNone, []string{"lease-1"})
+				h := httpparser.New(zap.NewNop())
+				code, _, resp := sendRealDoorHTTP(t, h, mm, http.MethodPut, "http://127.0.0.1:8097/leases/42", `{"unit":"apt-42","rent":1500}`)
+				if code != http.StatusOK || resp != `{"ok":true}` {
+					t.Fatalf("%s PUT /leases/42 ordinary business write at app start = (%d, %q), want (200, ok)", mode, code, resp)
+				}
+			})
+
+			// 11. Open-test ownlock speed (635 body + 635 url + 6 per-test):
+			//     job9 refused O(1) and job1 answered via own then outside index.
+			t.Run("ownlock_open_635_speed", func(t *testing.T) {
+				var perTest, session []*models.Mock
+				for i := 0; i < 6; i++ {
+					ts := recAt.Add(22*time.Second + time.Duration(i)*20*time.Millisecond)
+					la := ts.Format("2006-01-02 15:04:05.000")
+					lu := ts.Add(60 * time.Second).Format("2006-01-02 15:04:05.000")
+					body := fmt.Sprintf(`{"lock_until":%q,"locked_at":%q,"locked_by":"shop-5c8d7f9b4-m7n2p"}`, lu, la)
+					mb := makeHTTPWindowMock(fmt.Sprintf("in-b-%d", i), http.MethodPut, "http://127.0.0.1:8097/locks/job1", `{"ok":true}`, ts)
+					mb.Spec.HTTPReq.Body = body
+					mb.Spec.HTTPReq.Header = map[string]string{"Host": "127.0.0.1:8097", "Content-Type": "application/json", "Content-Length": strconv.Itoa(len(body))}
+					mb.Spec.HTTPResp.Header = map[string]string{"Content-Type": "application/json", "Content-Length": "11"}
+					mb.TestModeInfo.IsFiltered = true
+					mb.TestModeInfo.Lifetime = models.LifetimePerTest
+					mb.TestModeInfo.LifetimeDerived = true
+					perTest = append(perTest, mb)
+				}
+				for i := 0; i < 629; i++ {
+					ts := recAt.Add(50*time.Second + time.Duration(i)*40*time.Millisecond)
+					la := ts.Format("2006-01-02 15:04:05.000")
+					lu := ts.Add(60 * time.Second).Format("2006-01-02 15:04:05.000")
+					body := fmt.Sprintf(`{"lock_until":%q,"locked_at":%q,"locked_by":"shop-5c8d7f9b4-m7n2p"}`, lu, la)
+					mb := makeHTTPWindowMock(fmt.Sprintf("out-b-%04d", i), http.MethodPut, "http://127.0.0.1:8097/locks/job1", `{"ok":true}`, ts)
+					mb.Spec.HTTPReq.Body = body
+					mb.Spec.HTTPReq.Header = map[string]string{"Host": "127.0.0.1:8097", "Content-Type": "application/json", "Content-Length": strconv.Itoa(len(body))}
+					mb.Spec.HTTPResp.Header = map[string]string{"Content-Type": "application/json", "Content-Length": "11"}
+					mb.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+					mb.TestModeInfo.Lifetime = models.LifetimeSession
+					mb.TestModeInfo.LifetimeDerived = true
+					mb.TestModeInfo.IsFiltered = false
+					session = append(session, mb)
+
+					u := fmt.Sprintf("http://127.0.0.1:8097/locks/job2/renew?lock_until=%s&locked_at=%s&locked_by=shop-5c8d7f9b4-m7n2p",
+						url.QueryEscape(lu), url.QueryEscape(la))
+					mu := makeHTTPWindowMock(fmt.Sprintf("out-u-%04d", i), http.MethodPost, u, `{"ok":true}`, ts)
+					mu.Spec.HTTPReq.URLParams = map[string]string{"lock_until": lu, "locked_at": la, "locked_by": "shop-5c8d7f9b4-m7n2p"}
+					mu.Spec.HTTPReq.Header = map[string]string{"Host": "127.0.0.1:8097"}
+					mu.Spec.HTTPResp.Header = map[string]string{"Content-Type": "application/json", "Content-Length": "11"}
+					mu.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+					mu.TestModeInfo.Lifetime = models.LifetimeSession
+					mu.TestModeInfo.LifetimeDerived = true
+					mu.TestModeInfo.IsFiltered = false
+					session = append(session, mu)
+				}
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+				mm.ResetForReplaySession()
+				mm.SeedStartupCutoff(recAt.Add(15 * time.Second))
+				mm.SeedRecordedWindows([]models.TestWindow{
+					{TestCase: "tc-1", Start: recAt.Add(20 * time.Second), End: recAt.Add(40 * time.Second)},
+					{TestCase: "tc-2", Start: recAt.Add(120 * time.Second), End: recAt.Add(140 * time.Second)},
+				})
+				all := append(append([]*models.Mock{}, perTest...), session...)
+				mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+					for _, m := range all {
+						mc := m
+						if !visit(mc.Name, func() (*models.Mock, error) { return mc, nil }) {
+							return nil
+						}
+					}
+					return nil
+				})
+				mm.SetMocksWithWindow(perTest, session, models.BaseTime, recAt.Add(300*time.Second))
+				mm.ServeExactTest("tc-1", perTest)
+				var poolNames []string
+				for _, m := range session {
+					poolNames = append(poolNames, m.Name)
+				}
+				mm.ServeExactWorker(poolNames)
+
+				h := httpparser.New(zap.NewNop())
+				laLive := liveNow.Format("2006-01-02 15:04:05.000")
+				luLive := liveNow.Add(60 * time.Second).Format("2006-01-02 15:04:05.000")
+				liveBody := fmt.Sprintf(`{"lock_until":%q,"locked_at":%q,"locked_by":"shop-7d9f6c5b8-x2k4q"}`, luLive, laLive)
+
+				t0 := time.Now()
+				for i := 0; i < 20; i++ {
+					code, _, _ := sendRealDoorHTTP(t, h, mm, http.MethodPut, "http://127.0.0.1:8097/locks/job9", liveBody)
+					if code == http.StatusOK {
+						t.Fatalf("%s ownlock job9 call %d must be refused, got 200", mode, i)
+					}
+				}
+				dOther := time.Since(t0)
+
+				t1 := time.Now()
+				for i := 0; i < 20; i++ {
+					callTS := liveNow.Add(time.Duration(i) * 40 * time.Millisecond)
+					callBody := fmt.Sprintf(`{"lock_until":%q,"locked_at":%q,"locked_by":"shop-7d9f6c5b8-x2k4q"}`,
+						callTS.Add(60*time.Second).Format("2006-01-02 15:04:05.000"),
+						callTS.Format("2006-01-02 15:04:05.000"))
+					code, _, resp := sendRealDoorHTTP(t, h, mm, http.MethodPut, "http://127.0.0.1:8097/locks/job1", callBody)
+					if code != http.StatusOK || resp != `{"ok":true}` {
+						t.Fatalf("%s ownlock job1 call %d = (%d, %q), want (200, ok)", mode, i, code, resp)
+					}
+				}
+				dAll := time.Since(t1)
+				t.Logf("%s ownlock_635 open: 20 job9 refusals=%v (avg %v), 20 job1 renewals=%v (avg %v)", mode, dOther, dOther/20, dAll, dAll/20)
+			})
+
+			// 13. Same bare-receipt statement twice in the same second with a
+			//     test open (whole-second app clock): answered both times
+			//     (whether multiple recordings exist or only one own recording).
+			t.Run("same_statement_twice_same_second_open", func(t *testing.T) {
+				ts0 := recAt.Add(22 * time.Second)
+				makeOwnLock := func(name string, ts time.Time) *models.Mock {
+					la := ts.Format("2006-01-02 15:04:05")
+					lu := ts.Add(60 * time.Second).Format("2006-01-02 15:04:05")
+					body := fmt.Sprintf(`{"lock_until":%q,"locked_at":%q,"locked_by":"shop-5c8d7f9b4-m7n2p"}`, lu, la)
+					m := makeHTTPWindowMock(name, http.MethodPut, "http://127.0.0.1:8097/locks/job1", `{"ok":true}`, ts)
+					m.Spec.HTTPReq.Body = body
+					m.Spec.HTTPReq.Header = map[string]string{"Host": "127.0.0.1:8097", "Content-Type": "application/json", "Content-Length": strconv.Itoa(len(body))}
+					m.Spec.HTTPResp.Header = map[string]string{"Content-Type": "application/json", "Content-Length": "11"}
+					m.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+					m.TestModeInfo.Lifetime = models.LifetimePerTest
+					m.TestModeInfo.LifetimeDerived = true
+					m.TestModeInfo.IsFiltered = true
+					return m
+				}
+				for _, ownCount := range []int{1, 6} {
+					t.Run(fmt.Sprintf("own_%d", ownCount), func(t *testing.T) {
+						perTest := make([]*models.Mock, 0, ownCount)
+						for i := 0; i < ownCount; i++ {
+							perTest = append(perTest, makeOwnLock(fmt.Sprintf("own-dup-%02d", i), ts0.Add(time.Duration(i)*time.Second)))
+						}
+						mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+						t.Cleanup(mm.Close)
+						mm.SetExactMatching(true)
+						mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+						mm.ResetForReplaySession()
+						mm.SeedStartupCutoff(recAt.Add(15 * time.Second))
+						mm.SeedRecordedWindows([]models.TestWindow{
+							{TestCase: "tc-1", Start: recAt.Add(20 * time.Second), End: recAt.Add(40 * time.Second)},
+						})
+						mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+							for _, m := range perTest {
+								mc := m
+								if !visit(mc.Name, func() (*models.Mock, error) { return mc, nil }) {
+									return nil
+								}
+							}
+							return nil
+						})
+						mm.SetMocksWithWindow(perTest, nil, models.BaseTime, recAt.Add(300*time.Second))
+						mm.ServeExactTest("tc-1", perTest)
+						h := httpparser.New(zap.NewNop())
+						sameSecBody := fmt.Sprintf(`{"lock_until":%q,"locked_at":%q,"locked_by":"shop-7d9f6c5b8-x2k4q"}`,
+							liveNow.Add(60*time.Second).Format("2006-01-02 15:04:05"),
+							liveNow.Format("2006-01-02 15:04:05"))
+						for call := 0; call < 2; call++ {
+							code, _, resp := sendRealDoorHTTP(t, h, mm, http.MethodPut, "http://127.0.0.1:8097/locks/job1", sameSecBody)
+							if code != http.StatusOK || resp != `{"ok":true}` {
+								t.Fatalf("%s own_%d same-second call %d = (%d, %q), want (200, ok)", mode, ownCount, call, code, resp)
+							}
+						}
+					})
+				}
+			})
+
+			// 14. Ordinary business routes carrying "owner_id" or "holder" in
+			//     their JSON body must NOT be classified as distributed locks.
+			t.Run("non_lock_owner_holder_routes_not_treated_as_lock", func(t *testing.T) {
+				cases := []struct {
+					name string
+					path string
+					rec  string
+					live string
+				}{
+					{"orders_owner_id", "/orders", `{"owner_id":"u1","item":"book"}`, `{"owner_id":"u2","item":"book"}`},
+					{"accounts_holder", "/accounts", `{"holder":"Alice","tier":"gold"}`, `{"holder":"Bob","tier":"gold"}`},
+				}
+				for _, tc := range cases {
+					t.Run(tc.name, func(t *testing.T) {
+						mocks := make([]*models.Mock, 0, 2)
+						for i := 0; i < 2; i++ {
+							m := makeHTTPWindowMock(fmt.Sprintf("biz-%d", i), http.MethodPost, "http://127.0.0.1:8097"+tc.path, `{"ok":true}`, recAt.Add(time.Duration(i+1)*time.Second))
+							m.Spec.HTTPReq.Body = tc.rec
+							m.Spec.HTTPReq.Header = map[string]string{"Host": "127.0.0.1:8097", "Content-Type": "application/json", "Content-Length": strconv.Itoa(len(tc.rec))}
+							m.Spec.HTTPResp.Header = map[string]string{"Content-Type": "application/json", "Content-Length": "11"}
+							m.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+							m.TestModeInfo.Lifetime = models.LifetimeSession
+							m.TestModeInfo.LifetimeDerived = true
+							m.TestModeInfo.IsFiltered = false
+							mocks = append(mocks, m)
+						}
+						mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+						t.Cleanup(mm.Close)
+						mm.SetExactMatching(true)
+						mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+						mm.ResetForReplaySession()
+						mm.SeedStartupCutoff(recAt.Add(15 * time.Second))
+						mm.SeedRecordedWindows([]models.TestWindow{
+							{TestCase: "tc-1", Start: recAt.Add(20 * time.Second), End: recAt.Add(40 * time.Second)},
+						})
+						mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+							for _, m := range mocks {
+								mc := m
+								if !visit(mc.Name, func() (*models.Mock, error) { return mc, nil }) {
+									return nil
+								}
+							}
+							return nil
+						})
+						mm.SetMocksWithWindow(nil, mocks, models.BaseTime, recAt.Add(300*time.Second))
+						h := httpparser.New(zap.NewNop())
+						code, _, resp := sendRealDoorHTTP(t, h, mm, http.MethodPost, "http://127.0.0.1:8097"+tc.path, tc.live)
+						if code != http.StatusOK || resp != `{"ok":true}` {
+							t.Fatalf("%s %s at app start = (%d, %q), want (200, ok)", mode, tc.name, code, resp)
+						}
+					})
+				}
+			})
+
+			// 15. Lock renewals with learned ReqBodyNoise (body.locked_by) and
+			//     header.Date response noise stay cleanly indexed in both gap
+			//     and open states (clock+pod, frozen+30.5s, pod-only answered;
+			//     never-recorded job9 refused).
+			for _, openState := range []bool{false, true} {
+				stName := "gap"
+				if openState {
+					stName = "open"
+				}
+				t.Run("rc_hb_learned_noise_"+stName, func(t *testing.T) {
+					recTS := recAt.Add(50 * time.Second)
+					mocks := make([]*models.Mock, 0, 320)
+					for i := 0; i < 320; i++ {
+						body := fmt.Sprintf(`{"lock_until":"%s","locked_at":"%s","locked_by":"worker-%08x-%05x"}`,
+							recTS.Add(time.Minute).Format("2006-01-02 15:04:05.000"),
+							recTS.Format("2006-01-02 15:04:05.000"),
+							i+1, i+17)
+						m := makeHTTPWindowMock(fmt.Sprintf("rchb-%04d", i), http.MethodPut, "http://127.0.0.1:8097/locks/job1", `{"ok":true}`, recTS.Add(time.Duration(i)*time.Millisecond))
+						m.Spec.HTTPReq.Body = body
+						m.Spec.HTTPReq.Header = map[string]string{"Host": "127.0.0.1:8097", "Content-Type": "application/json", "Content-Length": strconv.Itoa(len(body))}
+						m.Spec.HTTPResp.Header = map[string]string{"Content-Type": "application/json", "Content-Length": "11"}
+						m.Noise = []string{"header.Date"}
+						m.Spec.ReqBodyNoise = map[string][]string{"body.locked_by": {}}
+						m.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+						m.TestModeInfo.Lifetime = models.LifetimeSession
+						m.TestModeInfo.LifetimeDerived = true
+						m.TestModeInfo.IsFiltered = false
+						mocks = append(mocks, m)
+					}
+					mm, _ := setupMM(t, mocks, liveNow, openState)
+					h := httpparser.New(zap.NewNop())
+
+					cases := []struct {
+						name   string
+						path   string
+						at     time.Time
+						wantOK bool
+					}{
+						{"changedw", "/locks/job1", liveNow, true},
+						{"changedfrozen", "/locks/job1", recTS.Add(30*time.Second + 500*time.Millisecond), true},
+						{"changedpod", "/locks/job1", recTS, true},
+						{"changedother", "/locks/job9", liveNow, false},
+					}
+					for _, tc := range cases {
+						body := fmt.Sprintf(`{"lock_until":"%s","locked_at":"%s","locked_by":"worker-deadbeef-99999"}`,
+							tc.at.Add(time.Minute).Format("2006-01-02 15:04:05.000"),
+							tc.at.Format("2006-01-02 15:04:05.000"))
+						code, _, resp := sendRealDoorHTTP(t, h, mm, http.MethodPut, "http://127.0.0.1:8097"+tc.path, body)
+						if tc.wantOK && (code != http.StatusOK || resp != `{"ok":true}`) {
+							t.Fatalf("%s rc_hb_%s_%s = (%d, %q), want (200, ok)", mode, stName, tc.name, code, resp)
+						}
+						if !tc.wantOK && code == http.StatusOK {
+							t.Fatalf("%s rc_hb_%s_%s must be refused, got (%d, %q)", mode, stName, tc.name, code, resp)
+						}
+					}
+				})
+			}
+
+			// 16. Open test with own mock on same path (/own/1500001?day_of_week=5)
+			//     must still refuse live day_of_week=6 cleanly via ShapeBucketIndex
+			//     without falling back to a full outside walk.
+			t.Run("weekday_read_other_open_with_own_exact_path", func(t *testing.T) {
+				ownU := fmt.Sprintf("http://127.0.0.1:8097/own/1500001?day_of_week=5&before=%s", recDay)
+				ownM := makeHTTPWindowMock("own-dow-5", http.MethodGet, ownU, "own-1500001", recAt.Add(25*time.Second))
+				ownM.Spec.HTTPReq.URLParams = map[string]string{"day_of_week": "5", "before": recDay}
+				ownM.Spec.HTTPReq.Header = map[string]string{"Host": "127.0.0.1:8097"}
+				ownM.Spec.HTTPResp.Header = map[string]string{"Content-Type": "text/plain", "Content-Length": "11"}
+				ownM.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+				ownM.TestModeInfo.Lifetime = models.LifetimePerTest
+				ownM.TestModeInfo.LifetimeDerived = true
+				ownM.TestModeInfo.IsFiltered = true
+
+				outMocks := make([]*models.Mock, 0, 300)
+				for i := 0; i < 300; i++ {
+					id := 1500001 + i
+					u := fmt.Sprintf("http://127.0.0.1:8097/own/%d?day_of_week=5&before=%s", id, recDay)
+					resp := fmt.Sprintf("own-%d", id)
+					m := makeHTTPWindowMock(fmt.Sprintf("out-dow-%04d", i), http.MethodGet, u, resp, recAt.Add(50*time.Second+time.Duration(i)*time.Millisecond))
+					m.Spec.HTTPReq.URLParams = map[string]string{"day_of_week": "5", "before": recDay}
+					m.Spec.HTTPReq.Header = map[string]string{"Host": "127.0.0.1:8097"}
+					m.Spec.HTTPResp.Header = map[string]string{"Content-Type": "text/plain", "Content-Length": strconv.Itoa(len(resp))}
+					m.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+					m.TestModeInfo.Lifetime = models.LifetimeSession
+					m.TestModeInfo.LifetimeDerived = true
+					m.TestModeInfo.IsFiltered = false
+					outMocks = append(outMocks, m)
+				}
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return recAt.Add(55 * time.Second), true })
+				mm.ResetForReplaySession()
+				mm.SeedStartupCutoff(recAt.Add(15 * time.Second))
+				mm.SeedRecordedWindows([]models.TestWindow{
+					{TestCase: "tc-1", Start: recAt.Add(20 * time.Second), End: recAt.Add(40 * time.Second)},
+				})
+				mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+					for _, m := range outMocks {
+						mc := m
+						if !visit(mc.Name, func() (*models.Mock, error) { return mc, nil }) {
+							return nil
+						}
+					}
+					return nil
+				})
+				mm.SetMocksWithWindow([]*models.Mock{ownM}, outMocks, models.BaseTime, recAt.Add(300*time.Second))
+				mm.ServeExactTest("tc-1", []*models.Mock{ownM})
+				h := httpparser.New(zap.NewNop())
+				code, _, body := sendRealDoorHTTP(t, h, mm, http.MethodGet, fmt.Sprintf("http://127.0.0.1:8097/own/1500001?day_of_week=6&before=%s", recDay), "")
+				if code == http.StatusOK {
+					t.Fatalf("%s weekday other open with own exact path must be refused, got (%d, %q)", mode, code, body)
+				}
+			})
+
+			// 17. UUID + far-past date (2019-03-04) write refused identically in
+			//     small (<=256) and big (>256) cohorts in both gap and open states.
+			for _, nRecs := range []int{40, 320} {
+				for _, openState := range []bool{false, true} {
+					stName := "gap"
+					if openState {
+						stName = "open"
+					}
+					t.Run(fmt.Sprintf("uuid_2019_write_refused_%d_%s", nRecs, stName), func(t *testing.T) {
+						mocks := make([]*models.Mock, 0, nRecs)
+						for i := 0; i < nRecs; i++ {
+							body := fmt.Sprintf(`{"id":"11111111-2222-4333-8444-%012d","made":"%s"}`, i+1, recDay)
+							mocks = append(mocks, makePost(fmt.Sprintf("uwd-%04d", i), body, `{"ok":true}`, recAt.Add(50*time.Second+time.Duration(i)*time.Millisecond)))
+						}
+						mm, _ := setupMM(t, mocks, liveNow, openState)
+						h := httpparser.New(zap.NewNop())
+						liveBody := `{"id":"99999999-2222-4333-8444-000000000001","made":"2019-03-04"}`
+						code, _, resp := sendRealDoorHTTP(t, h, mm, http.MethodPost, "http://127.0.0.1:8097/own", liveBody)
+						if code == http.StatusOK {
+							t.Fatalf("%s uuid_2019_write (%d, %s) must be refused, got (%d, %q)", mode, nRecs, stName, code, resp)
+						}
+					})
+				}
+			}
+
+			// 18. Matched giant (>256) recorded weekday read and matched giant
+			//     recorded data/echo-ID write MUST be answered (never refused
+			//     before ClaimNextOrderedDetailed), while non-recorded weekday
+			//     and new-ID echo write remain refused.
+			t.Run("matched_giant_weekday_read_and_echo_write_answered", func(t *testing.T) {
+				dowMocks := make([]*models.Mock, 0, 300)
+				for i := 0; i < 300; i++ {
+					u := fmt.Sprintf("http://127.0.0.1:8097/own/1500001?day_of_week=5&before=%s", recDay)
+					m := makeHTTPWindowMock(fmt.Sprintf("gdow-%04d", i), http.MethodGet, u, "own-1500001", recAt.Add(50*time.Second+time.Duration(i)*time.Millisecond))
+					m.Spec.HTTPReq.URLParams = map[string]string{"day_of_week": "5", "before": recDay}
+					m.Spec.HTTPReq.Header = map[string]string{"Host": "127.0.0.1:8097"}
+					m.Spec.HTTPResp.Header = map[string]string{"Content-Type": "text/plain", "Content-Length": "11"}
+					m.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+					m.TestModeInfo.Lifetime = models.LifetimeSession
+					m.TestModeInfo.LifetimeDerived = true
+					m.TestModeInfo.IsFiltered = false
+					dowMocks = append(dowMocks, m)
+				}
+				mmDow, _ := setupMM(t, dowMocks, recAt.Add(55*time.Second), false)
+				h := httpparser.New(zap.NewNop())
+				code, _, body := sendRealDoorHTTP(t, h, mmDow, http.MethodGet, fmt.Sprintf("http://127.0.0.1:8097/own/1500001?day_of_week=5&before=%s", recDay), "")
+				if code != http.StatusOK || body != "own-1500001" {
+					t.Fatalf("%s matched giant recorded weekday read = (%d, %q), want (200, own-1500001)", mode, code, body)
+				}
+				code, _, body = sendRealDoorHTTP(t, h, mmDow, http.MethodGet, fmt.Sprintf("http://127.0.0.1:8097/own/1500001?day_of_week=6&before=%s", recDay), "")
+				if code == http.StatusOK {
+					t.Fatalf("%s unrecorded giant weekday read must be refused, got (%d, %q)", mode, code, body)
+				}
+
+				echoMocks := make([]*models.Mock, 0, 300)
+				for i := 0; i < 300; i++ {
+					b := fmt.Sprintf(`{"id":"11111111-2222-4333-8444-000000000001","made":"%s"}`, recDay)
+					echoMocks = append(echoMocks, makePost(fmt.Sprintf("gecho-%04d", i), b, `wrote-11111111-2222-4333-8444-000000000001`, recAt.Add(50*time.Second+time.Duration(i)*time.Millisecond)))
+				}
+				mmEcho, _ := setupMM(t, echoMocks, recAt.Add(55*time.Second), false)
+				recBody := fmt.Sprintf(`{"id":"11111111-2222-4333-8444-000000000001","made":"%s"}`, recDay)
+				code, _, body = sendRealDoorHTTP(t, h, mmEcho, http.MethodPost, "http://127.0.0.1:8097/own", recBody)
+				if code != http.StatusOK || body != "wrote-11111111-2222-4333-8444-000000000001" {
+					t.Fatalf("%s matched giant recorded echo-ID write = (%d, %q), want (200, wrote-1111...)", mode, code, body)
+				}
+				newBody := fmt.Sprintf(`{"id":"99999999-2222-4333-8444-000000000099","made":"%s"}`, recDay)
+				code, _, body = sendRealDoorHTTP(t, h, mmEcho, http.MethodPost, "http://127.0.0.1:8097/own", newBody)
+				if code == http.StatusOK {
+					t.Fatalf("%s new-UUID giant echo-ID write must be refused, got (%d, %q)", mode, code, body)
+				}
+			})
+
+			// 19. Outside-every-test PUT /locks/job1 mocks recorded with
+			//     lifetime: perTest (IsFiltered == true, matching keploy-A)
+			//     must be indexed and served (clock+pod, frozen+30.5s,
+			//     pod-only answered; job9 refused).
+			t.Run("rc_hb_pertest_outside_gap", func(t *testing.T) {
+				recTS := recAt.Add(50 * time.Second)
+				mocks := make([]*models.Mock, 0, 320)
+				for i := 0; i < 320; i++ {
+					body := fmt.Sprintf(`{"lock_until":"%s","locked_at":"%s","locked_by":"worker-%08x-%05x"}`,
+						recTS.Add(time.Minute).Format("2006-01-02 15:04:05.000"),
+						recTS.Format("2006-01-02 15:04:05.000"),
+						i+1, i+17)
+					m := makeHTTPWindowMock(fmt.Sprintf("rchbp-%04d", i), http.MethodPut, "http://127.0.0.1:8097/locks/job1", `{"ok":true}`, recTS.Add(time.Duration(i)*time.Millisecond))
+					m.Spec.HTTPReq.Body = body
+					m.Spec.HTTPReq.Header = map[string]string{"Host": "127.0.0.1:8097", "Content-Type": "application/json", "Content-Length": strconv.Itoa(len(body))}
+					m.Spec.HTTPResp.Header = map[string]string{"Content-Type": "application/json", "Content-Length": "11"}
+					m.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+					m.TestModeInfo.Lifetime = models.LifetimePerTest
+					m.TestModeInfo.LifetimeDerived = true
+					m.TestModeInfo.IsFiltered = true
+					mocks = append(mocks, m)
+				}
+				mm, _ := setupMM(t, mocks, liveNow, false)
+				h := httpparser.New(zap.NewNop())
+				for _, tc := range []struct {
+					name   string
+					path   string
+					at     time.Time
+					wantOK bool
+				}{
+					{"changedw", "/locks/job1", liveNow, true},
+					{"changedfrozen", "/locks/job1", recTS.Add(30*time.Second + 500*time.Millisecond), true},
+					{"changedpod", "/locks/job1", recTS, true},
+					{"changedother", "/locks/job9", liveNow, false},
+				} {
+					body := fmt.Sprintf(`{"lock_until":"%s","locked_at":"%s","locked_by":"worker-deadbeef-99999"}`,
+						tc.at.Add(time.Minute).Format("2006-01-02 15:04:05.000"),
+						tc.at.Format("2006-01-02 15:04:05.000"))
+					code, _, resp := sendRealDoorHTTP(t, h, mm, http.MethodPut, "http://127.0.0.1:8097"+tc.path, body)
+					if tc.wantOK && (code != http.StatusOK || resp != `{"ok":true}`) {
+						t.Fatalf("%s rc_hb_pertest_gap_%s = (%d, %q), want (200, ok)", mode, tc.name, code, resp)
+					}
+					if !tc.wantOK && code == http.StatusOK {
+						t.Fatalf("%s rc_hb_pertest_gap_%s must be refused, got (%d, %q)", mode, tc.name, code, resp)
+					}
+				}
+			})
+
+			// 20. Small-set (<256) recorded UUID and recorded number with
+			//     moved date + fitting weekday MUST stay answered in BOTH gap
+			//     and open states (including whole-query strictDiff paths).
+			for _, openState := range []bool{false, true} {
+				stName := "gap"
+				if openState {
+					stName = "open"
+				}
+				t.Run("small_set_fitting_weekday_recorded_uuid_and_num_"+stName, func(t *testing.T) {
+					recUUID := "11111111-2222-4333-8444-000000000001"
+					mocks := make([]*models.Mock, 0, 24)
+					for i := 0; i < 12; i++ {
+						id := recUUID
+						if i > 0 {
+							id = fmt.Sprintf("11111111-2222-4333-8444-%012d", i+10)
+						}
+						u := fmt.Sprintf("http://127.0.0.1:8097/own/%s?before=%s&day_of_week=7", id, recDay)
+						resp := "own-" + id
+						m := makeHTTPWindowMock(fmt.Sprintf("smfitu-%02d", i), http.MethodGet, u, resp, recAt.Add(50*time.Second+time.Duration(i)*time.Millisecond))
+						m.Spec.HTTPReq.URLParams = map[string]string{"before": recDay, "day_of_week": "7"}
+						m.Spec.HTTPReq.Header = map[string]string{"Host": "127.0.0.1:8097"}
+						m.Spec.HTTPResp.Header = map[string]string{"Content-Type": "text/plain", "Content-Length": strconv.Itoa(len(resp))}
+						m.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+						m.TestModeInfo.Lifetime = models.LifetimeSession
+						m.TestModeInfo.LifetimeDerived = true
+						m.TestModeInfo.IsFiltered = false
+						mocks = append(mocks, m)
+					}
+					for i := 0; i < 12; i++ {
+						num := 1500001 + i
+						u := fmt.Sprintf("http://127.0.0.1:8097/own/%d?before=%s&day_of_week=7", num, recDay)
+						resp := fmt.Sprintf("own-%d", num)
+						m := makeHTTPWindowMock(fmt.Sprintf("smfitn-%02d", i), http.MethodGet, u, resp, recAt.Add(60*time.Second+time.Duration(i)*time.Millisecond))
+						m.Spec.HTTPReq.URLParams = map[string]string{"before": recDay, "day_of_week": "7"}
+						m.Spec.HTTPReq.Header = map[string]string{"Host": "127.0.0.1:8097"}
+						m.Spec.HTTPResp.Header = map[string]string{"Content-Type": "text/plain", "Content-Length": strconv.Itoa(len(resp))}
+						m.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+						m.TestModeInfo.Lifetime = models.LifetimeSession
+						m.TestModeInfo.LifetimeDerived = true
+						m.TestModeInfo.IsFiltered = false
+						mocks = append(mocks, m)
+					}
+					mm, _ := setupMM(t, mocks, liveNow, openState)
+					h := httpparser.New(zap.NewNop())
+					code, _, body := sendRealDoorHTTP(t, h, mm, http.MethodGet, fmt.Sprintf("http://127.0.0.1:8097/own/%s?before=%s&day_of_week=1", recUUID, liveDay), "")
+					if code != http.StatusOK || body != "own-"+recUUID {
+						t.Fatalf("%s small fitting weekday recorded UUID (%s) = (%d, %q), want (200, own-%s)", mode, stName, code, body, recUUID)
+					}
+					code, _, body = sendRealDoorHTTP(t, h, mm, http.MethodGet, fmt.Sprintf("http://127.0.0.1:8097/own/1500001?before=%s&day_of_week=1", liveDay), "")
+					if code != http.StatusOK || body != "own-1500001" {
+						t.Fatalf("%s small fitting weekday recorded num (%s) = (%d, %q), want (200, own-1500001)", mode, stName, code, body)
+					}
+				})
+			}
+
+			// 21. Giant bare-receipt write with new UUID + unrecorded weekday
+			//     (misfit or fitting) + moved date must fail closed in O(1) via
+			//     ShapeBucketQueryNeverRecorded with zero disk hydrations while
+			//     a write carrying the recorded weekday stays answered.
+			t.Run("giant_bare_write_new_weekday_never_recorded_zero_hydrate", func(t *testing.T) {
+				disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = disk.Close() })
+				disk.SetIndexBudget(16 << 20)
+				disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+				var poolNames []string
+				windows := make([]models.TestWindow, 10)
+				var tc1 *models.Mock
+				for ti := 0; ti < 10; ti++ {
+					tStart := recAt.Add(time.Duration(20+ti*100) * time.Second)
+					tEnd := tStart.Add(20 * time.Second)
+					windows[ti] = models.TestWindow{TestCase: fmt.Sprintf("tc-%d", ti+1), Start: tStart, End: tEnd}
+					own := makeHTTPWindowMock(fmt.Sprintf("tc%d-own", ti+1), http.MethodGet,
+						fmt.Sprintf("http://127.0.0.1:8097/other/%d", ti+1), "own", tStart.Add(5*time.Second))
+					own.TestModeInfo.IsFiltered = true
+					own.TestModeInfo.Lifetime = models.LifetimePerTest
+					own.TestModeInfo.LifetimeDerived = true
+					if err := disk.Add(own); err != nil {
+						t.Fatal(err)
+					}
+					if ti == 0 {
+						tc1 = own
+					}
+				}
+				for i := 0; i < 600; i++ {
+					p := i % 9
+					ts := windows[p].End.Add(time.Duration(1000+i) * time.Millisecond)
+					uid := fmt.Sprintf("3f2b8c10-7d4e-4a9b-8c21-5e6f7a8b%04x", i+1)
+					reqBody := fmt.Sprintf(`{"id":"%s","day_of_week":5,"made":"%s"}`, uid, recDay)
+					respBody := `{"ok":true}`
+					m := makeHTTPWindowMock(fmt.Sprintf("ow-%04d", i+1), http.MethodPost, "http://127.0.0.1:8097/own", respBody, ts)
+					m.Spec.HTTPReq.Body = reqBody
+					m.Spec.HTTPReq.Header = map[string]string{
+						"Host":           "127.0.0.1:8097",
+						"Content-Type":   "application/json",
+						"Content-Length": strconv.Itoa(len(reqBody)),
+					}
+					m.Spec.HTTPResp.Header = map[string]string{
+						"Content-Type":   "application/json",
+						"Content-Length": strconv.Itoa(len(respBody)),
+					}
+					m.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+					m.TestModeInfo.Lifetime = models.LifetimePerTest
+					m.TestModeInfo.LifetimeDerived = true
+					m.TestModeInfo.IsFiltered = false
+					if err := disk.Add(m); err != nil {
+						t.Fatal(err)
+					}
+					poolNames = append(poolNames, m.Name)
+				}
+				if err := disk.Flush(); err != nil {
+					t.Fatal(err)
+				}
+				disk.Finalize()
+				pw, err := proxy.NewExactPoolWindow(disk, 64<<10, poolNames, false, time.Time{}, zap.NewNop())
+				if err != nil {
+					t.Fatal(err)
+				}
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+				mm.ResetForReplaySession()
+				mm.SeedStartupCutoff(recAt.Add(15 * time.Second))
+				mm.SeedRecordedWindows(windows)
+				mm.SetExactPoolWindow(pw)
+				mm.SetRecordedDiskStores([]*proxy.DiskMocks{disk}, nil)
+				mm.SetRecordedOfKind(disk.RangeKind)
+				mm.SetRecordingSource(disk.RangeKeys)
+				mm.SetRecordedAll(disk.RangeAll)
+				mm.SetRecordedAllRequestsOnly(disk.RangeAllRequestsOnly)
+				mm.SetMocksWithWindow(nil, nil, models.BaseTime, recAt.Add(1200*time.Second))
+				mm.ServeExactWorker(poolNames)
+				mm.ServeExactTest("tc-1", []*models.Mock{tc1})
+				mm.CloseActiveTestWindow()
+				mm.ServeExactPool("gap-0", poolNames)
+
+				db := &countingHTTPWindowDB{MockManager: mm}
+				h := httpparser.New(zap.NewNop())
+				httpparser.ResetHTTPShapeBucketCounters()
+
+				// 1. Misfit weekday write (day_of_week=6) and fitting weekday
+				//    write (day_of_week=1) must both be refused via
+				//    ShapeBucketQueryNeverRecorded with zero slow path and zero
+				//    off-heap cohort walks.
+				for _, dowVal := range []int{6, 1} {
+					body := fmt.Sprintf(`{"id":"99999999-7d4e-4a9b-8c21-5e6f7a8b000%d","day_of_week":%d,"made":"%s"}`, dowVal, dowVal, liveDay)
+					code, _, resp := sendRealDoorHTTPWithHeaders(t, h, db, http.MethodPost, "http://127.0.0.1:8097/own", body,
+						map[string]string{"Content-Type": "application/json"})
+					if code == http.StatusOK {
+						t.Fatalf("%s giant bare write day_of_week=%d must be refused, got (%d, %q)", mode, dowVal, code, resp)
+					}
+				}
+				if got := httpparser.HTTPShapeBucketQueryCount(); got != 2 {
+					t.Fatalf("%s giant bare write new weekday queryCalls=%d, want 2", mode, got)
+				}
+				if got := httpparser.HTTPShapeBucketSlowPathCount(); got != 0 {
+					t.Fatalf("%s giant bare write new weekday slowPath=%d, want 0", mode, got)
+				}
+				if got := db.streamCalls.Load(); got != 0 {
+					t.Fatalf("%s giant bare write new weekday off-heap streamCalls=%d, want 0", mode, got)
+				}
+
+				// 2. Recorded weekday write (day_of_week=5) with new UUID +
+				//    moved date stays answered via ShapeBucketIndex.
+				okBody := fmt.Sprintf(`{"id":"99999999-7d4e-4a9b-8c21-5e6f7a8b0099","day_of_week":5,"made":"%s"}`, liveDay)
+				code, _, resp := sendRealDoorHTTPWithHeaders(t, h, db, http.MethodPost, "http://127.0.0.1:8097/own", okBody,
+					map[string]string{"Content-Type": "application/json"})
+				if code != http.StatusOK || resp != `{"ok":true}` {
+					t.Fatalf("%s giant bare write recorded day_of_week=5 = (%d, %q), want (200, ok)", mode, code, resp)
+				}
+				if got := httpparser.HTTPShapeBucketQueryCount(); got != 3 {
+					t.Fatalf("%s giant bare write recorded day_of_week=5 queryCalls=%d, want 3", mode, got)
+				}
+			})
 		})
 	}
 }

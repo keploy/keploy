@@ -1394,7 +1394,12 @@ func (h *HTTP) strictTryRepeat(
 			(prevEntry.rec.TestModeInfo.Consume == models.ConsumeReuse || prevEntry.rec.TestModeInfo.Consume == models.ConsumeCursorSaturate) &&
 			models.ClassifyOutsideCall(prevEntry.rec) != models.OutsideCallWrite &&
 			!models.IsMessageDelivery(prevEntry.rec) && !models.IsMessageDelivery(prevEntry.answered)
-		if ((input.method == "GET" || input.method == "HEAD") && !models.IsMessageDelivery(prevEntry.rec) && !models.IsMessageDelivery(prevEntry.answered)) || isReusableStartup {
+		isReusableBareClockWrite := prevEntry.rec != nil && prevEntry.answered != nil &&
+			!isReadOnlyHTTPInput(input) &&
+			(httpInputIsLockRenewal(input) || requestHasClockDateOrTime(input)) &&
+			isHTTPDataFreeWrite(input, prevEntry.rec) &&
+			!models.IsMessageDelivery(prevEntry.rec) && !models.IsMessageDelivery(prevEntry.answered)
+		if ((input.method == "GET" || input.method == "HEAD") && !models.IsMessageDelivery(prevEntry.rec) && !models.IsMessageDelivery(prevEntry.answered)) || isReusableStartup || isReusableBareClockWrite {
 			hydrated, err := withResponse(prevEntry.answered)
 			if err != nil {
 				return true, nil, nil, false, err

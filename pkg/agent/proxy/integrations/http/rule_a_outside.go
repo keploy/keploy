@@ -50,6 +50,19 @@ func httpWriteAdmitFieldName(input *req, diffPath string) string {
 //  2. Data-carrying writes with a moved clock date: refuse if any other
 //     non-counter, non-ephemeral field differs and is not admitted by the
 //     shared admit list (e.g. UUID + moved date + changed amount/mail/weekday).
+//
+// httpIsLockRenewalWrite reports whether input appears to be a distributed
+// lock/lease renewal write so never-recorded lock names stay refused even at
+// app start. Only explicit ShedLock/Quartz paths count by path name alone;
+// generic /lock or /lease paths require a lock-owner or lock-time field so
+// ordinary business data such as PUT /leases/42 is never mistaken for a lock.
+func httpIsLockRenewalWrite(input *req, m *models.Mock) bool {
+	if input == nil || isReadOnlyHTTPInput(input) || !isHTTPDataFreeWrite(input, m) {
+		return false
+	}
+	return httpInputIsLockRenewal(input)
+}
+
 func httpWriteDiffDisallowed(
 	ctx context.Context,
 	mockDb integrations.MockMemDb,
@@ -61,12 +74,45 @@ func httpWriteDiffDisallowed(
 	if len(diffs) == 0 || m == nil || isReadOnlyHTTPInput(input) {
 		return false
 	}
-	if !hasOutsideGuardPhaseInfo(mockDb) || isHTTPBeforeFirstTest(mockDb) {
+	if !hasOutsideGuardPhaseInfo(mockDb) {
 		return false
 	}
-	if !isOutsideCallInGap(mockDb) && !integrations.IsOutsideEveryTestRecording(mockDb, m) {
+	if isHTTPBeforeFirstTest(mockDb) && !httpIsLockRenewalWrite(input, m) {
 		return false
 	}
+	if !isHTTPBeforeFirstTest(mockDb) && !isOutsideCallInGap(mockDb) && !integrations.IsOutsideEveryTestRecording(mockDb, m) && !httpIsLockRenewalWrite(input, m) {
+		return false
+	}
+	return httpWriteDiffDisallowedCore(ctx, mockDb, input, m, diffs, shapeDataFree)
+}
+
+// httpWriteDiffDisallowedForOutsideBare unconditionally checks every diff on an
+// outside-every-test bare-receipt write through AdmitBareReceiptWriteDiffWithOptions
+// (never skipping on BeforeFirstTest or missing phase info).
+func httpWriteDiffDisallowedForOutsideBare(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	input *req,
+	m *models.Mock,
+	diffs []strictField,
+) bool {
+	if len(diffs) == 0 || m == nil || isReadOnlyHTTPInput(input) {
+		return false
+	}
+	if !integrations.IsOutsideEveryTestRecording(mockDb, m) {
+		return true
+	}
+	return httpWriteDiffDisallowedCore(ctx, mockDb, input, m, diffs, false)
+}
+
+func httpWriteDiffDisallowedCore(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	input *req,
+	m *models.Mock,
+	diffs []strictField,
+	shapeDataFree bool,
+) bool {
 	recAt := recordedTimestampOf(m)
 	opts := integrations.DynamicValOptions(mockDb, recAt)
 	if opts.Now.IsZero() {

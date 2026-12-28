@@ -744,7 +744,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					// were empty (for example after pruning or for legacy recordings
 					// without a stated lifetime kept on disk at startup). Errors
 					// mean "unknown" and fall through without closing the conn.
-					if !ok && err == nil && (diag == nil || (diag.answered == nil && diag.variable == nil)) &&
+					if !ok && err == nil && (diag == nil || (diag.answered == nil && diag.variable == nil && !diag.outsidePauseRefused)) &&
 						!integrations.LearnEnded(db) && !integrations.MockReplaySession(db) &&
 						h.isHTTPOutsideTestAnyMode(db, mockDb) {
 						if diskHit, diskErr := h.tryFindExactAppStartDiskMock(pCtx, db, input, liveDestination(pCtx, input), headerNoise); diskErr != nil {
@@ -776,7 +776,12 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					if err != nil {
 						return err
 					}
-					if !ok && !ambiguousRedacted {
+					if !ok && !ambiguousRedacted && exactForCall && !opts.NoiseStrict() && pCtx.Err() == nil && !isReadOnlyHTTPInput(input) {
+						if exactPrev := lookupExactLiveBareReceiptWriteRepeat(input, liveDestination(pCtx, input), db); exactPrev != nil {
+							stub, ok, diag, lmiss, repeat = exactPrev, true, nil, nil, true
+						}
+					}
+					if !ok && !ambiguousRedacted && (diag == nil || !diag.outsidePauseRefused) {
 						if extra < 0 {
 							extra, extraAt, extraMatched = h.extraCallOf(pCtx, input, db, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, opts.NoiseDetection(), opts.NoiseStrict(), !opts.DisableMockCorrelation)
 						}
@@ -929,7 +934,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 						if exactForCall && !ok && err == nil && integrations.OwnRepeat(db) {
 							ok, stub, diag, err = h.matchOf(reqCtx, input, db, mockDb, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, false, opts.NoiseStrict(), !opts.DisableStatefulMocks, correlate)
 						}
-						if !ok && err == nil && (diag == nil || (diag.answered == nil && diag.variable == nil)) &&
+						if !ok && err == nil && (diag == nil || (diag.answered == nil && diag.variable == nil && !diag.outsidePauseRefused)) &&
 							!integrations.LearnEnded(db) && !integrations.MockReplaySession(db) &&
 							h.isHTTPOutsideTestAnyMode(db, mockDb) {
 							if diskHit, diskErr := h.tryFindExactAppStartDiskMock(reqCtx, db, input, liveDestination(reqCtx, input), headerNoise); diskErr != nil {
@@ -976,6 +981,11 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 			// whose view moved is told neither (-1) and matches none: no
 			// recording of a list that may be of another view answers it
 			// again.
+			if !ok && !ambiguousRedacted && exactForCall && !opts.NoiseStrict() && reqCtx.Err() == nil && !isReadOnlyHTTPInput(input) {
+				if exactPrev := lookupExactLiveBareReceiptWriteRepeat(input, liveDestination(reqCtx, input), db); exactPrev != nil {
+					stub, ok, diag, lmiss, repeat = exactPrev, true, nil, nil, true
+				}
+			}
 			if !ok && !ambiguousRedacted && cachedMissReport == nil && !ranHerdPath && (diag == nil || !diag.outsidePauseRefused) {
 				if extra < 0 {
 					extra, extraAt, extraMatched = h.extraCallOf(reqCtx, input, db, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, opts.NoiseDetection(), opts.NoiseStrict(), !opts.DisableMockCorrelation)

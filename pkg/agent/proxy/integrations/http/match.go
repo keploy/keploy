@@ -1752,6 +1752,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 					}
 					if (bOut == httpBucketNarrowed || bOut == httpBucketNarrowedRepeatableRead) && len(bNarrowed) > 0 {
 						rd.pass1 = bNarrowed
+						rd.pass2 = nil
 						kctx = context.WithValue(kctx, bucketNarrowedKey{}, true)
 						if bOut == httpBucketNarrowedRepeatableRead {
 							kBucketRepeatableRead = true
@@ -1899,6 +1900,9 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			var p2Cached []*models.Mock
 			var p2Loaded bool
 			loadP2 := func() []*models.Mock {
+				if isBucketNarrowed(matchCtx) {
+					return p1
+				}
 				if !p2Loaded {
 					p2Cached = otSnap.orderOutsideBucket(mockDb, otSnap.idBucket(method, path))
 					p2Loaded = true
@@ -2120,7 +2124,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			ctx = context.WithValue(ctx, ownedKey{}, own)
 			ctx = context.WithValue(ctx, storeKey{}, mockDb)
 			if !httpCompareBypassFastPaths.Load() && !openOnly && !refusedOnly && !fallbackOnly &&
-				(exactGiant || (coarseGiant && coarseWinKey != "")) {
+				(exactGiant || (coarseGiant && coarseWinKey != "") || httpInputIsLockRenewal(input)) {
 				outsideForBucket := outsideTest || h.isHTTPOutsideTestAnyMode(mockDb, mockDb)
 				bOut, bNarrowed, preRes := h.tryHTTPShapeBucketLookup(
 					ctx, input, mockDb, nil, perTestMocks, exactWinKey, coarseWinKey,
@@ -5525,6 +5529,11 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 				}
 			}
 			if !outsideCall {
+				if !readOnlyInput && (integrations.IsOutsideEveryTestRecording(mockDb, m) || httpIsLockRenewalWrite(input, m)) {
+					if httpWriteDiffDisallowed(ctx, mockDb, input, m, strictDiff(ctx, input, liveDest, m, strictN), isHTTPDataFreeWrite(input, m)) {
+						continue
+					}
+				}
 				if isTrackerAheadStore(mockDb) && hasOutsideGuardPhaseInfo(mockDb) && (isReadOnlyHTTPInput(input) || isReadOnlyHTTPMock(m)) {
 					if !h.outsideDiffsAllowedForReadInGapWithMemo(ctx, mockDb, input, liveDest, m, strictN, schemaMatched, callReadMemo) {
 						continue
@@ -5560,6 +5569,9 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 					}
 				}
 				if multiExactURLPollWrite && !h.outsideDiffsHaveIDOrEcho(ctx, mockDb, input, liveDest, m, strictN) {
+					if !readOnlyInput && httpWriteDiffDisallowed(ctx, mockDb, input, m, strictDiff(ctx, input, liveDest, m, strictN), true) {
+						continue
+					}
 					filtered = append(filtered, m)
 					continue
 				}
@@ -9306,7 +9318,7 @@ func (h *HTTP) consumeWith(ctx context.Context, matchedMock *models.Mock, mockDb
 		updated := mockDb.UpdateUnFilteredMock(matchedMock, &updatedMock)
 		if !updated && !hasNewNoise && isReadOnlyHTTPMock(matchedMock) && !integrations.OwnedByOpenTest(origDb, matchedMock) {
 			// Concurrent repeatable outside GET losing UpdateUnFilteredMock to
-			// a sibling serving the same recording is never a miss (SR#206).
+			// a sibling serving the same recording is never a miss.
 			// Check origDb (before ServingIn wrapping) for IsRecordingUsed.
 			used := *matchedMock
 			attach(&used.Spec)
@@ -9378,7 +9390,7 @@ func (h *HTTP) consumeWith(ctx context.Context, matchedMock *models.Mock, mockDb
 	if isReadOnlyHTTPMock(matchedMock) && !integrations.OwnedByOpenTest(origDb, matchedMock) && len(updatedMock.Spec.ReqBodyNoise) == len(matchedMock.Spec.ReqBodyNoise) {
 		// Outside-every-test HTTP GET recorded with LifetimePerTest staged in
 		// the unfiltered pool: concurrent repeatable callers racing on the
-		// same recording must never lose their answer (INBOX 11:50 #1, SR#206).
+		// same recording must never lose their answer.
 		// Check origDb (before ServingIn wrapping) for IsRecordingUsed.
 		if mockDb.MarkMockAsUsed(deleteMock) || integrations.IsRecordingUsed(origDb, matchedMock) {
 			return true
