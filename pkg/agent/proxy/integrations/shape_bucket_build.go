@@ -953,7 +953,7 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) bool 
 		})
 		if sawUUID {
 			b.posSawUUID[p] = true
-			if !b.posNotBareIDRefusable[p] && !(safe && cls == shapeBucketSafeClassUUID) && !isShapeBucketBareRefusableID(sl) {
+			if !b.posNotBareIDRefusable[p] && (!safe || cls != shapeBucketSafeClassUUID) && !isShapeBucketBareRefusableID(sl) {
 				b.posNotBareIDRefusable[p] = true
 			}
 		} else {
