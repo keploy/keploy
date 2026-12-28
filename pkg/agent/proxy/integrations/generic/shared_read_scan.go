@@ -799,21 +799,32 @@ func sharedOutsideReadBucketCanFastRefuse(
 	liveSlots []outsideReadFilterSlot,
 	baseOpts dynamicval.Options,
 ) bool {
+	refused, _ := sharedOutsideReadBucketCanFastRefuseKind(b, liveRaw, liveT, liveSlots, baseOpts)
+	return refused
+}
+
+func sharedOutsideReadBucketCanFastRefuseKind(
+	b *sharedOutsideReadBucket,
+	liveRaw []byte,
+	liveT outsideTarget,
+	liveSlots []outsideReadFilterSlot,
+	baseOpts dynamicval.Options,
+) (refused bool, jsonContainerRefused bool) {
 	if b == nil || b.anyNoisy || !b.consistentSlotKeys || !b.allSameTargets || b.sameAnswerAllOK {
-		return false
+		return false, false
 	}
 	if len(liveSlots) != len(b.slotKeys) || len(liveSlots) == 0 {
-		return false
+		return false, false
 	}
 	if !outsideTargetsMatch(b.commonTargets, liveT.targets, liveT.kind, baseOpts) {
-		return false
+		return false, false
 	}
 	if _, exactHit := b.exactByRawDigest[sha256.Sum256(liveRaw)]; exactHit {
-		return false
+		return false, false
 	}
 	for i, sl := range liveSlots {
 		if sl.key != b.slotKeys[i] {
-			return false
+			return false, false
 		}
 	}
 	for i, sl := range liveSlots {
@@ -822,6 +833,16 @@ func sharedOutsideReadBucketCanFastRefuse(
 		}
 		if _, recorded := b.slotDistinctVals[i][sl.val]; recorded {
 			continue
+		}
+		// openTestTDSOutsideReadAllowed never allows a non-equal JSON object/array
+		// parameter in a non-noisy recording (it is neither a weekday, plain
+		// integer, bare UUID, nor calendar timestamp); refuse in O(1) without
+		// scanning every bucket group per caller.
+		if strings.HasPrefix(sl.key, "tds_") && !isTDSWeekdayFieldName(sl.field) {
+			tv := strings.TrimSpace(sl.val)
+			if len(tv) >= 2 && ((tv[0] == '{' && tv[len(tv)-1] == '}') || (tv[0] == '[' && tv[len(tv)-1] == ']')) {
+				return true, true
+			}
 		}
 		if b.slotAnyUUID[i] || b.slotAnyDateOrEpoch[i] || (i < len(b.slotAnyMeasured) && b.slotAnyMeasured[i]) {
 			continue
@@ -864,10 +885,10 @@ func sharedOutsideReadBucketCanFastRefuse(
 			allDifferent = false
 		}
 		if allDifferent {
-			return true
+			return true, false
 		}
 	}
-	return false
+	return false, false
 }
 
 // --- Shared Singleflight TDS Dynamic Scan Index (findDynamicValMatchOutcomeInternal) ---

@@ -496,6 +496,9 @@ func outsideRuleASecondLookWithMeta(
 			t.ServedMock(matched)
 		}
 	}
+	if isRead && !genericBeforeFirstTest(mockDb) && isTDSReadPacketBuf(reqBuff) && !outsideMockOwnedByTest(mockDb, matched) {
+		markGenericAnswerUsedOnStore(integrations.ServingIn(ctx, mockDb), mockDb, matched)
+	}
 	stateServed(ctx, matched, reqBuff)
 	noteGenericOutsideSecondLookServe(logger, mockDb, outsideRuleANoticeShape(liveRaw, reqBuff), matched.Name)
 	return responseMock, true

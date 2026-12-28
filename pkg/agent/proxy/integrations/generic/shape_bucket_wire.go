@@ -521,7 +521,7 @@ func tryGenericShapeBucketDynamicPreFilter(
 		return false, nil
 	}
 	if res.NeverRecorded {
-		if genericBeforeFirstTest(db) && live.IsWrite && !live.IsTDS && !idx.AllAnswersHaveData && !isGenericOrTDSLockShape(liveBytes) {
+		if genericBeforeFirstTest(db) && live.IsWrite && !idx.AllAnswersHaveData && !isGenericOrTDSLockShape(liveBytes) {
 			return false, nil
 		}
 		return true, nil
@@ -622,7 +622,7 @@ func tryGenericShapeBucketOutsideWrite(
 		return false, nil, false, nil
 	}
 	if resAll.NeverRecorded {
-		if idx.NumRecs == 0 || (atAppStart && !idx.AllAnswersHaveData && !live.IsTDS && !isGenericOrTDSLockShape(liveRaw)) {
+		if idx.NumRecs == 0 || (atAppStart && !idx.AllAnswersHaveData && !isGenericOrTDSLockShape(liveRaw)) {
 			return false, nil, false, nil
 		}
 		return true, nil, true, nil

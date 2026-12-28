@@ -3179,8 +3179,27 @@ func finalizeOpenTestOutsideReadServe(
 			t.ServedMock(chosen)
 		}
 	}
+	markGenericAnswerUsedOnStore(integrations.ServingIn(ctx, mockDb), mockDb, chosen)
 	stateServed(ctx, chosen, reqBuff)
 	noteGenericOutsideSecondLookServe(logger, mockDb, shapeKey, chosen.Name)
+}
+
+// markGenericAnswerUsedOnStore records chosen as used on the real store
+// (serving -> mockDb -> unwrapped root store) so GetConsumedMocks always lists
+// every answered recording and --remove-unused-mocks never deletes it.
+func markGenericAnswerUsedOnStore(serving, mockDb integrations.MockMemDb, chosen *models.Mock) {
+	if chosen == nil || chosen.Name == "" {
+		return
+	}
+	if serving != nil && serving.MarkMockAsUsed(*chosen) {
+		return
+	}
+	if mockDb != nil && mockDb != serving && mockDb.MarkMockAsUsed(*chosen) {
+		return
+	}
+	if root := unwrapGenericRootDB(mockDb); root != nil && root != mockDb && root != serving {
+		root.MarkMockAsUsed(*chosen)
+	}
 }
 
 // matchOpenTestOutsideChangedRead answers an outside-of-test MS-TDS read that
@@ -3200,6 +3219,21 @@ func matchOpenTestOutsideChangedRead(
 	refused map[any]struct{},
 	baseOpts dynamicval.Options,
 	presentOnly bool,
+) (resp []models.Payload, chosen *models.Mock, shapeKey string, shouldConsume bool, markSecondLook bool, ok bool) {
+	return matchOpenTestOutsideChangedReadWithRefuse(ctx, logger, mockDb, reqBuff, bgUnf, ownUnf, refused, baseOpts, presentOnly, nil)
+}
+
+func matchOpenTestOutsideChangedReadWithRefuse(
+	ctx context.Context,
+	logger *zap.Logger,
+	mockDb integrations.MockMemDb,
+	reqBuff [][]byte,
+	bgUnf []*models.Mock,
+	ownUnf []*models.Mock,
+	refused map[any]struct{},
+	baseOpts dynamicval.Options,
+	presentOnly bool,
+	fastRefused *bool,
 ) (resp []models.Payload, chosen *models.Mock, shapeKey string, shouldConsume bool, markSecondLook bool, ok bool) {
 	if ctx != nil && ctx.Err() != nil {
 		return nil, nil, "", false, false, false
@@ -3285,8 +3319,13 @@ func matchOpenTestOutsideChangedRead(
 		if sharedBucket == nil && len(sharedIdx.unindexed) == 0 {
 			return nil, nil, "", false, false, false
 		}
-		if len(sharedIdx.unindexed) == 0 && sharedOutsideReadBucketCanFastRefuse(sharedBucket, liveRaw, liveT, liveSlots, baseOpts) {
-			return nil, nil, "", false, false, false
+		if len(sharedIdx.unindexed) == 0 {
+			if refused, jsonRefused := sharedOutsideReadBucketCanFastRefuseKind(sharedBucket, liveRaw, liveT, liveSlots, baseOpts); refused {
+				if jsonRefused && fastRefused != nil {
+					*fastRefused = true
+				}
+				return nil, nil, "", false, false, false
+			}
 		}
 	}
 

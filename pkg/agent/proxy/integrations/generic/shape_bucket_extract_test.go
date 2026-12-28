@@ -767,6 +767,15 @@ func TestGenericAndTDS_ShapeBucket_ChangedValueWithFittingDate_AllStatesRefused(
 				if err != nil {
 					t.Fatalf("unexpected err: %v", err)
 				}
+				// AD-44 (STOPPER YES): bare-receipt non-lock TDS writes at
+				// app_start answer like v3.13.23; between_tests and open_test
+				// stay refused.
+				if pc.name == "tds_write_changed_text_plus_date" && st == "app_start" {
+					if !ok {
+						t.Fatalf("%s/%s: AD-44 bare-receipt app-start TDS write MUST answer", pc.name, st)
+					}
+					return
+				}
 				if ok {
 					t.Fatalf("%s/%s: fitting date excused changed value, got answer %v (want refused)", pc.name, st, resp)
 				}

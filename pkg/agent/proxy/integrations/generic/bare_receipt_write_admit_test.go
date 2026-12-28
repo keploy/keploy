@@ -546,6 +546,137 @@ func TestGenericAppStart_NewWordAndDigitWriteAnswered_LockStillRefused(t *testin
 	}
 }
 
+// TestSQLServerAppStart_NewWordBareReceiptAnswered_AlphaBetaAndLock verifies
+// AD-44 (STOPPER YES): at app start (BeforeFirstTest=true, >=16 recs), a SQL
+// Server TDS bare-receipt INSERT with a new word ("gamma") answers like
+// v3.13.23, leaves recorded "alpha" and "beta" answerable afterwards, and still
+// refuses both a ShedLock write with a new lock key and a data-bearing OUTPUT
+// write with a new word.
+func TestSQLServerAppStart_NewWordBareReceiptAnswered_AlphaBetaAndLock(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	recTS := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	liveNow := recTS.Add(24 * time.Hour)
+
+	mkCfgInsert := func(word, day string) []byte {
+		return buildTDSPauseRPC(
+			"INSERT INTO dbo.cfg(name, day) VALUES (@p1, @p2)",
+			"@p1 nvarchar(4000),@p2 nvarchar(4000)",
+			[]string{"@p1", "@p2"},
+			[]string{word, day},
+		)
+	}
+	bareDone := mkRealTDSDoneOnlyResp(t)
+	t1Own := mkFinalReviewBinMock("t1-own", []byte("GET /t1"), []byte("t1"), recTS.Add(15*time.Second), models.LifetimePerTest)
+	boot := make([]*models.Mock, 0, 20)
+	for i := 0; i < 20; i++ {
+		word := "alpha"
+		if i%2 == 1 {
+			word = "beta"
+		}
+		boot = append(boot, mkFinalReviewBinMock(
+			fmt.Sprintf("tds-boot-%02d", i),
+			mkCfgInsert(word, "2026-12-27"),
+			bareDone,
+			recTS.Add(time.Duration(i+1)*100*time.Millisecond),
+			models.LifetimeSession,
+		))
+	}
+	names := make([]string, len(boot))
+	for i, m := range boot {
+		names[i] = m.Name
+	}
+
+	mm := proxy.NewMockManager(nil, nil, logger)
+	t.Cleanup(mm.Close)
+	mm.SetExactMatching(true)
+	mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+	seedGenericPauseSchedule(mm, recTS, []time.Duration{10 * time.Second}, 10*time.Second)
+	seedRecordedAllForTest(mm, append([]*models.Mock{t1Own}, boot...))
+	mm.SetMocksWithWindow([]*models.Mock{t1Own}, boot, models.BaseTime, recTS.Add(time.Hour))
+	mm.ServeExactPool("startup", names)
+
+	if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkCfgInsert("gamma", "2026-12-28")}, mm); err != nil || !ok {
+		t.Fatalf("AD-44 SQL Server app-start bare-receipt INSERT with new word gamma MUST answer, got ok=%v err=%v", ok, err)
+	}
+	if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkCfgInsert("alpha", "2026-12-28")}, mm); err != nil || !ok {
+		t.Fatalf("SQL Server app-start recorded alpha MUST still answer after gamma, got ok=%v err=%v", ok, err)
+	}
+	if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkCfgInsert("beta", "2026-12-28")}, mm); err != nil || !ok {
+		t.Fatalf("SQL Server app-start recorded beta MUST still answer after gamma, got ok=%v err=%v", ok, err)
+	}
+
+	// ShedLock write at app start with an unrecorded lock name MUST still refuse.
+	mkLockUpdate := func(lockName, day string) []byte {
+		return buildTDSPauseRPC(
+			"UPDATE shedlock SET lock_until = @p1 WHERE name = @p2",
+			"@p1 nvarchar(4000),@p2 nvarchar(4000)",
+			[]string{"@p1", "@p2"},
+			[]string{day, lockName},
+		)
+	}
+	lockBoot := make([]*models.Mock, 0, 20)
+	for i := 0; i < 20; i++ {
+		ln := "lock-a"
+		if i%2 == 1 {
+			ln = "lock-b"
+		}
+		lockBoot = append(lockBoot, mkFinalReviewBinMock(
+			fmt.Sprintf("tds-lock-%02d", i),
+			mkLockUpdate(ln, "2026-12-27"),
+			bareDone,
+			recTS.Add(time.Duration(i+1)*100*time.Millisecond),
+			models.LifetimeSession,
+		))
+	}
+	lockNames := make([]string, len(lockBoot))
+	for i, m := range lockBoot {
+		lockNames[i] = m.Name
+	}
+	mmLock := proxy.NewMockManager(nil, nil, logger)
+	t.Cleanup(mmLock.Close)
+	mmLock.SetExactMatching(true)
+	mmLock.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+	seedGenericPauseSchedule(mmLock, recTS, []time.Duration{10 * time.Second}, 10*time.Second)
+	seedRecordedAllForTest(mmLock, append([]*models.Mock{t1Own}, lockBoot...))
+	mmLock.SetMocksWithWindow([]*models.Mock{t1Own}, lockBoot, models.BaseTime, recTS.Add(time.Hour))
+	mmLock.ServeExactPool("startup", lockNames)
+	if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkLockUpdate("lock-new", "2026-12-28")}, mmLock); err == nil && ok {
+		t.Fatal("SQL Server app-start ShedLock write with new lock name MUST still refuse")
+	}
+
+	// Data-bearing OUTPUT write at app start with an unrecorded word MUST still refuse.
+	dataBoot := make([]*models.Mock, 0, 20)
+	for i := 0; i < 20; i++ {
+		word := "alpha"
+		if i%2 == 1 {
+			word = "beta"
+		}
+		dataBoot = append(dataBoot, mkFinalReviewBinMock(
+			fmt.Sprintf("tds-data-%02d", i),
+			mkCfgInsert(word, "2026-12-27"),
+			mkRealTDSOutputInsertedResp(t, byte(i+1)),
+			recTS.Add(time.Duration(i+1)*100*time.Millisecond),
+			models.LifetimeSession,
+		))
+	}
+	dataNames := make([]string, len(dataBoot))
+	for i, m := range dataBoot {
+		dataNames[i] = m.Name
+	}
+	mmData := proxy.NewMockManager(nil, nil, logger)
+	t.Cleanup(mmData.Close)
+	mmData.SetExactMatching(true)
+	mmData.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+	seedGenericPauseSchedule(mmData, recTS, []time.Duration{10 * time.Second}, 10*time.Second)
+	seedRecordedAllForTest(mmData, append([]*models.Mock{t1Own}, dataBoot...))
+	mmData.SetMocksWithWindow([]*models.Mock{t1Own}, dataBoot, models.BaseTime, recTS.Add(time.Hour))
+	mmData.ServeExactPool("startup", dataNames)
+	if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkCfgInsert("gamma", "2026-12-28")}, mmData); err == nil && ok {
+		t.Fatal("SQL Server app-start data-bearing OUTPUT write with new word gamma MUST still refuse")
+	}
+}
+
 // TestSQLServer_80TestMadeRowsBeforeFirstPause_GapRead1And200Callers verifies
 // that 80 test-made SQL Server rows recorded inside test-1 in front of the
 // first pause row are excluded by fixed-fact IsHidden before entering the
@@ -930,5 +1061,101 @@ func TestSingleDigitBesideDate_UnifiedShapeProofRule(t *testing.T) {
 				t.Fatalf("user {1,2,8} Mon/Tue/Mon live Wed 3 cold 200 callers: ok=%d err=%d, want 0/0 refused", okCnt.Load(), errCnt.Load())
 			}
 		})
+	}
+}
+
+// TestGenericAndSQLServer_AnsweredRecordingAlwaysInGetConsumedMocks verifies
+// Class l (INBOX 16:49 #2): whenever an outside/background recording answers a
+// call (via ShapeBucket gap_read, open_read, or outsideRuleASecondLook), its
+// name MUST appear in GetConsumedMocks on the real store so --remove-unused-mocks
+// never deletes it -- across 1 and 200 callers, small (<16) and big (>256) sets,
+// and both between-tests and open-test states.
+func TestGenericAndSQLServer_AnsweredRecordingAlwaysInGetConsumedMocks(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	recTS := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	liveNow := recTS.Add(24 * time.Hour)
+
+	mkReadRPC := func(idStr, day string) []byte {
+		return buildTDSPauseRPC(
+			"SELECT value FROM own WHERE id = @p1 AND day = @p2",
+			"@p1 nvarchar(4000),@p2 nvarchar(4000)",
+			[]string{"@p1", "@p2"},
+			[]string{idStr, day},
+		)
+	}
+	hasConsumed := func(mm *proxy.MockManager, name string) bool {
+		for _, st := range mm.GetConsumedMocks() {
+			if st.Name == name {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, poolSize := range []int{4, 280} {
+		sizeLabel := "small"
+		if poolSize > 256 {
+			sizeLabel = "big"
+		}
+		for _, openTest := range []bool{false, true} {
+			state := "between_tests"
+			if openTest {
+				state = "open_test"
+			}
+			t.Run(fmt.Sprintf("%s_%d/%s", sizeLabel, poolSize, state), func(t *testing.T) {
+				pool := make([]*models.Mock, 0, poolSize)
+				for i := 0; i < poolSize; i++ {
+					idStr := fmt.Sprintf("%d", 1500001+i)
+					pool = append(pool, mkFinalReviewBinMock(
+						fmt.Sprintf("consumed-rec-%03d", i),
+						mkReadRPC(idStr, "2026-12-28"),
+						[]byte("own-"+idStr),
+						recTS.Add(22*time.Second+time.Duration(i)*time.Millisecond),
+						models.LifetimeSession,
+					))
+				}
+				mm := setupGenericBareReceiptEnv(t, recTS, liveNow, pool, openTest)
+				live := mkReadRPC("1500001", "2026-12-29")
+
+				// 1 caller MUST answer and list consumed-rec-000 in GetConsumedMocks.
+				ok1, resp1, err1 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{live}, mm)
+				if err1 != nil || !ok1 || decodeGenericRespData(t, resp1) != "own-1500001" {
+					t.Fatalf("1 caller MUST answer own-1500001, got ok=%v err=%v resp=%q", ok1, err1, decodeGenericRespData(t, resp1))
+				}
+				if !hasConsumed(mm, "consumed-rec-000") {
+					t.Fatalf("1 caller: answered recording consumed-rec-000 missing from GetConsumedMocks (%d entries)", len(mm.GetConsumedMocks()))
+				}
+
+				// 200 concurrent callers on a fresh store MUST all answer and list consumed-rec-000.
+				mm2 := setupGenericBareReceiptEnv(t, recTS, liveNow, pool, openTest)
+				const callers = 200
+				var okCnt atomic.Int64
+				var wrongCnt atomic.Int64
+				var wg sync.WaitGroup
+				wg.Add(callers)
+				for i := 0; i < callers; i++ {
+					go func() {
+						defer wg.Done()
+						ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{live}, mm2)
+						if err != nil || !ok {
+							return
+						}
+						if decodeGenericRespData(t, resp) != "own-1500001" {
+							wrongCnt.Add(1)
+							return
+						}
+						okCnt.Add(1)
+					}()
+				}
+				wg.Wait()
+				if okCnt.Load() != callers || wrongCnt.Load() != 0 {
+					t.Fatalf("200 callers: ok=%d/%d wrong=%d", okCnt.Load(), callers, wrongCnt.Load())
+				}
+				if !hasConsumed(mm2, "consumed-rec-000") {
+					t.Fatalf("200 callers: answered recording consumed-rec-000 missing from GetConsumedMocks (%d entries)", len(mm2.GetConsumedMocks()))
+				}
+			})
+		}
 	}
 }

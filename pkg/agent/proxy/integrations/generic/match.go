@@ -608,6 +608,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						}
 						responseMock := make([]models.Payload, len(gapChosen.Spec.GenericResponses))
 						copy(responseMock, gapChosen.Spec.GenericResponses)
+						markGenericAnswerUsedOnStore(serving, mockDb, gapChosen)
 						stateServed(ctx, gapChosen, reqBuff)
 						if outside && !isExactOrMaskedMatch(gapChosen, reqBuff) {
 							noteGenericOutsideServe(logger, mockDb, gapChosen.Name)
@@ -1469,7 +1470,8 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 												noteGenericBgServed(logger, mockDb, cand)
 												return true
 											})
-											if respRead, chosenRead, shapeKeyRead, shouldConsumeRead, markSecondLookRead, okRead := matchOpenTestOutsideChangedRead(openReadCtx, logger, mockDb, reqBuff, snap.bgUnf, snap.ownUnf, refused, dynBaseOpts, true); okRead {
+											bgFastRefused := false
+											if respRead, chosenRead, shapeKeyRead, shouldConsumeRead, markSecondLookRead, okRead := matchOpenTestOutsideChangedReadWithRefuse(openReadCtx, logger, mockDb, reqBuff, snap.bgUnf, snap.ownUnf, refused, dynBaseOpts, true, &bgFastRefused); okRead {
 												if sbeReadClaim.claimed != nil && sbeReadClaim.claimed == chosenRead {
 													shouldConsumeRead = false
 												}
@@ -1503,15 +1505,20 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 												finalizeOpenTestOutsideReadServe(ctx, logger, mockDb, reqBuff, chosenRead, shapeKeyRead, markSecondLookRead)
 												return true, respRead, nil
 											}
+											if bgFastRefused {
+												bgReadSnapRefuse = true
+											}
 										}
-										dynOut = findDynamicValMatchOutcomeWithOptsSkippingServedBucket(ctx, snap.bgUnf, reqBuff, mockDb, dynBaseOpts, logger, false, skipFn, func(m *models.Mock) bool {
-											return wasBgMockServed(mockDb, m) || integrations.IsOutsidePoolUsed(mockDb, m.Name) || isOutsideServedOnDB(mockDb, m)
-										}, echoState.bgLeafHint(snap.bgUnf, 0, echoEp, echoScope, echoHasScope))
-										if dynOut.index != -1 {
-											matched = snap.bgUnf[dynOut.index]
-											inBg = true
-										} else if dynOut.shapeBucketNeverRecorded && isReadReq() && !mockReplay && !outside {
-											bgReadSnapRefuse = true
+										if !bgReadSnapRefuse {
+											dynOut = findDynamicValMatchOutcomeWithOptsSkippingServedBucket(ctx, snap.bgUnf, reqBuff, mockDb, dynBaseOpts, logger, false, skipFn, func(m *models.Mock) bool {
+												return wasBgMockServed(mockDb, m) || integrations.IsOutsidePoolUsed(mockDb, m.Name) || isOutsideServedOnDB(mockDb, m)
+											}, echoState.bgLeafHint(snap.bgUnf, 0, echoEp, echoScope, echoHasScope))
+											if dynOut.index != -1 {
+												matched = snap.bgUnf[dynOut.index]
+												inBg = true
+											} else if dynOut.shapeBucketNeverRecorded && isReadReq() && !mockReplay && !outside {
+												bgReadSnapRefuse = true
+											}
 										}
 									}
 								}
@@ -2465,8 +2472,9 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 							}
 						}
 						if !openReadRefused {
+							bgFastRefused := false
 							if genericExactMatching(mockDb) && isReadReq() && !outside && !integrations.OutsideTestView(mockDb) && !mockReplay && isTDSReadPacketBuf(reqBuff) && hasOpenTestPresentPauseSchedule(mockDb) {
-								if respRead, chosenRead, shapeKeyRead, shouldConsumeRead, markSecondLookRead, okRead := matchOpenTestOutsideChangedRead(ctx, logger, mockDb, reqBuff, bgUnfiltered, ownUnfiltered, refused, dynBaseOpts, true); okRead {
+								if respRead, chosenRead, shapeKeyRead, shouldConsumeRead, markSecondLookRead, okRead := matchOpenTestOutsideChangedReadWithRefuse(ctx, logger, mockDb, reqBuff, bgUnfiltered, ownUnfiltered, refused, dynBaseOpts, true, &bgFastRefused); okRead {
 									if shouldConsumeRead {
 										if err := ctx.Err(); err != nil {
 											return false, nil, err
@@ -2494,12 +2502,14 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 									return true, respRead, nil
 								}
 							}
-							dynOut = findDynamicValMatchOutcomeWithOptsServed(ctx, bgUnfiltered, reqBuff, mockDb, dynBaseOpts, logger, false, func(m *models.Mock) bool {
-								return wasBgMockServed(mockDb, m) || integrations.IsOutsidePoolUsed(mockDb, m.Name) || isOutsideServedOnDB(mockDb, m)
-							})
-							if dynOut.index != -1 {
-								matched = bgUnfiltered[dynOut.index]
-								inBg = true
+							if !bgFastRefused {
+								dynOut = findDynamicValMatchOutcomeWithOptsServed(ctx, bgUnfiltered, reqBuff, mockDb, dynBaseOpts, logger, false, func(m *models.Mock) bool {
+									return wasBgMockServed(mockDb, m) || integrations.IsOutsidePoolUsed(mockDb, m.Name) || isOutsideServedOnDB(mockDb, m)
+								})
+								if dynOut.index != -1 {
+									matched = bgUnfiltered[dynOut.index]
+									inBg = true
+								}
 							}
 						}
 					}
