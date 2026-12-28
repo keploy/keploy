@@ -574,15 +574,5 @@ func (d *DiskMocks) loadSharedRecordedAt(e diskEntry, allowKeep bool) (*models.M
 }
 
 func exceedsWholeWalkKeeperBudget(cs []diskKeyCandidate) bool {
-	if len(cs) > maxKeeperWalkCount {
-		return true
-	}
-	var total int64
-	for _, c := range cs {
-		total += estDecodedBytes(c.e)
-		if total > maxWholeWalkKeeperBytes {
-			return true
-		}
-	}
-	return false
+	return len(cs) > maxKeeperWalkCount
 }

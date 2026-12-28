@@ -396,103 +396,54 @@ func TestSharedKeyedDiskLoad_ByteCapEvictionAndCloseDrop(t *testing.T) {
 }
 
 // TestSharedKeyedDiskLoad_GiantWalkDoesNotFloodKeeper verifies that a giant
-// single-key walk (either > maxWholeWalkKeeperBytes on disk OR > maxKeeperWalkCount
-// matching entries, e.g. a 30k shape-index build with compressible payloads)
-// caps keeper retention at maxPerWalkKeeperLoads (64) instead of flooding
-// learn.setDerived.recs with the entire walk, while still delivering every
-// recording accurately.
+// single-key walk (> maxKeeperWalkCount matching entries, e.g. a 10k/30k
+// shape-index build) caps keeper retention at maxPerWalkKeeperLoads (64)
+// instead of flooding learn.setDerived.recs with the entire walk, while still
+// delivering every recording accurately and keeping narrow keyed reads warm.
 func TestSharedKeyedDiskLoad_GiantWalkDoesNotFloodKeeper(t *testing.T) {
 	registerTestColdHTTPKeys(t)
 
 	base := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	url := "http://api.local/giant-count-key"
+	key := "GET " + url
 
-	t.Run("large_bytes_incompressible", func(t *testing.T) {
-		url := "http://api.local/giant-bytes-key"
-		key := "GET " + url
+	disk, err := NewDiskMocksWithBudget(zap.NewNop(), 0)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetIndexBudget(4 << 20)
 
-		disk, err := NewDiskMocksWithBudget(zap.NewNop(), 0)
-		if err != nil {
-			t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	const total = maxKeeperWalkCount + 100
+	for i := range total {
+		mk := makeColdHTTPMock(fmt.Sprintf("giant-c-%04d", i), url, "compressible-json-body", base.Add(time.Duration(i)*time.Millisecond))
+		if err := disk.Add(mk); err != nil {
+			t.Fatalf("Add %d: %v", i, err)
 		}
-		t.Cleanup(func() { _ = disk.Close() })
-		disk.SetIndexBudget(4 << 20)
+	}
+	disk.Finalize()
 
-		const total = 160 // 160 * ~32 KiB incompressible => > 8 MiB maxWholeWalkKeeperBytes
-		for i := range total {
-			mk := makeCommonStoreMock(fmt.Sprintf("giant-b-%03d", i), models.HTTP, base.Add(time.Duration(i)*time.Millisecond), "/giant-bytes-key", 32<<10)
-			mk.Spec.HTTPReq.Method = "GET"
-			mk.Spec.HTTPReq.URL = url
-			if err := disk.Add(mk); err != nil {
-				t.Fatalf("Add %d: %v", i, err)
-			}
-		}
-		disk.Finalize()
+	tr := learn.NewTracker()
+	tr.NewSet()
+	disk.SetRecordingKeeper(tr.KeepRecording)
 
-		tr := learn.NewTracker()
-		tr.NewSet()
-		disk.SetRecordingKeeper(tr.KeepRecording)
-
-		visited := 0
-		if err := disk.RangeKeys(models.HTTP, []string{key}, func(name string, load func() (*models.Mock, error)) bool {
-			mk, lerr := load()
-			if lerr != nil || mk == nil || mk.Name != name {
-				t.Fatalf("giant RangeKeys load(%s) = (%v, %v)", name, mk, lerr)
-			}
-			visited++
-			return true
-		}); err != nil {
-			t.Fatalf("giant RangeKeys: %v", err)
+	visited := 0
+	if err := disk.RangeKeys(models.HTTP, []string{key}, func(name string, load func() (*models.Mock, error)) bool {
+		mk, lerr := load()
+		if lerr != nil || mk == nil || mk.Name != name {
+			t.Fatalf("giant-count RangeKeys load(%s) = (%v, %v)", name, mk, lerr)
 		}
-		if visited != total {
-			t.Fatalf("giant RangeKeys visited %d, want %d", visited, total)
-		}
-		if got := tr.RecordingDecodes(); got > maxPerWalkKeeperLoads {
-			t.Fatalf("giant-bytes RangeKeys flooded keeper with %d decodes, want <= %d", got, maxPerWalkKeeperLoads)
-		}
-	})
-
-	t.Run("large_count_compressible", func(t *testing.T) {
-		url := "http://api.local/giant-count-key"
-		key := "GET " + url
-
-		disk, err := NewDiskMocksWithBudget(zap.NewNop(), 0)
-		if err != nil {
-			t.Fatalf("NewDiskMocksWithBudget: %v", err)
-		}
-		t.Cleanup(func() { _ = disk.Close() })
-		disk.SetIndexBudget(4 << 20)
-
-		const total = maxKeeperWalkCount + 100
-		for i := range total {
-			mk := makeColdHTTPMock(fmt.Sprintf("giant-c-%04d", i), url, "compressible-json-body", base.Add(time.Duration(i)*time.Millisecond))
-			if err := disk.Add(mk); err != nil {
-				t.Fatalf("Add %d: %v", i, err)
-			}
-		}
-		disk.Finalize()
-
-		tr := learn.NewTracker()
-		tr.NewSet()
-		disk.SetRecordingKeeper(tr.KeepRecording)
-
-		visited := 0
-		if err := disk.RangeKeys(models.HTTP, []string{key}, func(name string, load func() (*models.Mock, error)) bool {
-			mk, lerr := load()
-			if lerr != nil || mk == nil || mk.Name != name {
-				t.Fatalf("giant-count RangeKeys load(%s) = (%v, %v)", name, mk, lerr)
-			}
-			visited++
-			return true
-		}); err != nil {
-			t.Fatalf("giant-count RangeKeys: %v", err)
-		}
-		if visited != total {
-			t.Fatalf("giant-count RangeKeys visited %d, want %d", visited, total)
-		}
-		if got := tr.RecordingDecodes(); got > maxPerWalkKeeperLoads {
-			t.Fatalf("giant-count RangeKeys flooded keeper with %d decodes, want <= %d", got, maxPerWalkKeeperLoads)
-		}
-	})
+		visited++
+		return true
+	}); err != nil {
+		t.Fatalf("giant-count RangeKeys: %v", err)
+	}
+	if visited != total {
+		t.Fatalf("giant-count RangeKeys visited %d, want %d", visited, total)
+	}
+	if got := tr.RecordingDecodes(); got > maxPerWalkKeeperLoads {
+		t.Fatalf("giant-count RangeKeys flooded keeper with %d decodes, want <= %d", got, maxPerWalkKeeperLoads)
+	}
 }
 
 // TestSharedKeyedDiskLoad_MultiKeySingleflightAndAddInvalidation verifies
