@@ -70,6 +70,22 @@ func TestReportShowsAFailedProtobufAsFields(t *testing.T) {
 	}
 }
 
+// The text the replay wrote is what a report shows, as its other pages do: its
+// fields in one order, a line each. A body it has none for is still decoded.
+func TestReportShowsTheReplaysProtobufText(t *testing.T) {
+	r := protobufResult("bad", models.TestStatusFailed, false, &models.FieldDiff{Changed: []string{"2"}})
+	r.Result.ProtobufText = &models.ProtobufText{Expected: "1: {\n  2: 200\n}"}
+	for _, full := range []bool{false, true} {
+		out := reportOf(t, full, r)
+		if !strings.Contains(out, "  2: 200") || !strings.Contains(out, "1: {") || !strings.Contains(out, "2: 201") {
+			t.Errorf("full %v:\n%s", full, out)
+		}
+	}
+	if r.Result.BodyResult[0].Expected != "\x10\xc8\x01" {
+		t.Error("the report changed the result it shows")
+	}
+}
+
 func TestReportOfOneTestSaysItsProtobufDifference(t *testing.T) {
 	var sb strings.Builder
 	r := &Report{logger: zap.NewNop(), printer: pp.New(), config: &config.Config{DisableANSI: true}, out: bufio.NewWriter(&sb)}

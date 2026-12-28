@@ -369,3 +369,269 @@ func TestHTTP_DateZoneOrder_SharedWiringAndMultiPageDisk(t *testing.T) {
 		})
 	}
 }
+
+// TestHTTP_DateZoneOrder_GiantLaxFuzzySimilarityBeforeDateZone verifies that
+// giant lax Tier 3 fuzzy matching picks by body similarity BEFORE date-zone
+// rank (so region=EU with other-offset date beats region=US with known-zone
+// date), while still breaking equal-similarity ties by date-zone rank.
+func TestHTTP_DateZoneOrder_GiantLaxFuzzySimilarityBeforeDateZone(t *testing.T) {
+	recAt := time.Date(2026, 12, 24, 1, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 26, 1, 0, 0, 0, time.UTC)
+	hdrs := http.Header{
+		"Host":         {"api.internal"},
+		"Accept":       {"application/json"},
+		"Content-Type": {"application/json"},
+	}
+
+	buildGiantLaxEnv := func(t *testing.T, mocks []*models.Mock) *proxy.MockManager {
+		t.Helper()
+		disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(8 << 20)
+		disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+		poolNames := make([]string, 0, len(mocks))
+		for _, m := range mocks {
+			if err := disk.Add(m); err != nil {
+				t.Fatal(err)
+			}
+			poolNames = append(poolNames, m.Name)
+		}
+		if err := disk.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		disk.Finalize()
+
+		pw, err := proxy.NewExactPoolWindow(disk, 32<<20, poolNames, false, time.Time{}, zap.NewNop())
+		if err != nil {
+			t.Fatal(err)
+		}
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SetExactPoolWindow(pw)
+		mm.SetRecordedAll(disk.RangeAll)
+		mm.SetRecordedAllRequestsOnly(disk.RangeAllRequestsOnly)
+		mm.SetMocksWithWindow(nil, nil, models.BaseTime, recAt.Add(300*time.Second))
+		mm.ServeExactPool(models.PoolKeyNone, poolNames)
+		return mm
+	}
+
+	makeMock := func(name, body, resp string, ts time.Time) *models.Mock {
+		m := makeHTTPWindowMock(name, "POST", "http://api.internal/v1/fuzzy-region/search", resp, ts)
+		m.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+		m.Spec.HTTPReq.Body = body
+		m.TestModeInfo.Lifetime = models.LifetimeSession
+		m.TestModeInfo.LifetimeDerived = true
+		m.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+		m.TestModeInfo.Consume = models.ConsumeReuse
+		return m
+	}
+
+	provenswitch.Pin(false)
+	t.Cleanup(provenswitch.Unpin)
+	ctx := context.Background()
+
+	// Case 1: EU (rank 1, other-offset 2026-12-23) vs US (rank 0, known-zone 2026-12-24).
+	// EU has strictly higher body similarity to live region="EU" -> EU MUST win.
+	mocks := make([]*models.Mock, 0, 4102)
+	mocks = append(mocks,
+		makeMock("rec-us-today", `{"region":"US-WEST-9999","day":"2026-12-24","note":"alpha"}`, `{"ans":"US"}`, recAt.Add(time.Second)),
+		makeMock("rec-eu-yest", `{"region":"EU-CTRL-0001","day":"2026-12-23","note":"alpha"}`, `{"ans":"EU"}`, recAt.Add(2*time.Second)),
+	)
+	for i := 0; i < 4100; i++ {
+		m := makeMock(
+			fmt.Sprintf("fill-%04d", i),
+			fmt.Sprintf(`{"region":"AP-FILL-%04d","day":"2020-01-01","note":"zzzz"}`, i),
+			`{"fill":true}`,
+			recAt.Add(3*time.Second+time.Duration(i)*time.Microsecond),
+		)
+		mocks = append(mocks, m)
+	}
+	mm := buildGiantLaxEnv(t, mocks)
+	// non-exact (exact=false) exercises matchGiantLax Tier 3 fuzzy matching.
+	ok, got, _, _, err := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/v1/fuzzy-region/search", hdrs,
+		[]byte(`{"region":"EU-CTRL-0001","day":"2026-12-26","note":"beta"}`), mm, mm, nil, false, true)
+	if err != nil || !ok || got == nil || got.Name != "rec-eu-yest" {
+		t.Fatalf("giant lax fuzzy similarity-before-date: ok=%v got=%v err=%v, want rec-eu-yest", ok, got, err)
+	}
+
+	// Case 2: Equal similarity (both region=EU-CTRL-0001, only day differs 2026-12-23 vs 2026-12-24) ->
+	// date-zone rank breaks the equal-similarity tie and picks rec-eu-today (rank 0).
+	mocksTie := make([]*models.Mock, 0, 4102)
+	mocksTie = append(mocksTie,
+		makeMock("rec-eu-yest", `{"region":"EU-CTRL-0001","day":"2026-12-23","note":"alpha"}`, `{"ans":"EU_YEST"}`, recAt.Add(time.Second)),
+		makeMock("rec-eu-today", `{"region":"EU-CTRL-0001","day":"2026-12-24","note":"alpha"}`, `{"ans":"EU_TODAY"}`, recAt.Add(2*time.Second)),
+	)
+	mocksTie = append(mocksTie, mocks[2:]...)
+	mmTie := buildGiantLaxEnv(t, mocksTie)
+	okT, gotT, _, _, errT := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/v1/fuzzy-region/search", hdrs,
+		[]byte(`{"region":"EU-CTRL-0001","day":"2026-12-26","note":"beta"}`), mmTie, mmTie, nil, false, true)
+	if errT != nil || !okT || gotT == nil || gotT.Name != "rec-eu-today" {
+		t.Fatalf("giant lax fuzzy equal-similarity tie: ok=%v got=%v err=%v, want rec-eu-today", okT, gotT, errT)
+	}
+
+	// Case 3: Cross-chunk similarity-before-date: US (rank 0) in chunk 0,
+	// EU (rank 1, strictly closer body) in final chunk -> EU MUST win.
+	mocksCross := make([]*models.Mock, 0, 4102)
+	mocksCross = append(mocksCross,
+		makeMock("rec-us-today", `{"region":"US-WEST-9999","day":"2026-12-24","note":"alpha"}`, `{"ans":"US"}`, recAt.Add(time.Second)),
+	)
+	mocksCross = append(mocksCross, mocks[2:]...)
+	mocksCross = append(mocksCross,
+		makeMock("rec-eu-yest-last", `{"region":"EU-CTRL-0001","day":"2026-12-23","note":"alpha"}`, `{"ans":"EU"}`, recAt.Add(10*time.Second)),
+	)
+	mmCross := buildGiantLaxEnv(t, mocksCross)
+	okC, gotC, _, _, errC := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/v1/fuzzy-region/search", hdrs,
+		[]byte(`{"region":"EU-CTRL-0001","day":"2026-12-26","note":"beta"}`), mmCross, mmCross, nil, false, true)
+	if errC != nil || !okC || gotC == nil || gotC.Name != "rec-eu-yest-last" {
+		t.Fatalf("giant lax fuzzy cross-chunk similarity-before-date: ok=%v got=%v err=%v, want rec-eu-yest-last", okC, gotC, errC)
+	}
+
+	// Case 4: Cross-chunk equal-similarity tie: EU yest (rank 1) in chunk 0,
+	// EU today (rank 0) in final chunk -> EU today MUST win.
+	mocksCrossTie := make([]*models.Mock, 0, 4102)
+	mocksCrossTie = append(mocksCrossTie,
+		makeMock("rec-eu-yest-c0", `{"region":"EU-CTRL-0001","day":"2026-12-23","note":"alpha"}`, `{"ans":"EU_YEST"}`, recAt.Add(time.Second)),
+	)
+	mocksCrossTie = append(mocksCrossTie, mocks[2:]...)
+	mocksCrossTie = append(mocksCrossTie,
+		makeMock("rec-eu-today-last", `{"region":"EU-CTRL-0001","day":"2026-12-24","note":"alpha"}`, `{"ans":"EU_TODAY"}`, recAt.Add(10*time.Second)),
+	)
+	mmCrossTie := buildGiantLaxEnv(t, mocksCrossTie)
+	okCT, gotCT, _, _, errCT := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/v1/fuzzy-region/search", hdrs,
+		[]byte(`{"region":"EU-CTRL-0001","day":"2026-12-26","note":"beta"}`), mmCrossTie, mmCrossTie, nil, false, true)
+	if errCT != nil || !okCT || gotCT == nil || gotCT.Name != "rec-eu-today-last" {
+		t.Fatalf("giant lax fuzzy cross-chunk equal-similarity tie: ok=%v got=%v err=%v, want rec-eu-today-last", okCT, gotCT, errCT)
+	}
+}
+
+// TestHTTP_DateZoneOrder_ClockPlus1Day_6000DifferentDatedRecs_RankCallCount
+// measures httpMockDateZoneRank calls with the clock shifted +1 day over 6,000
+// DIFFERENT dated recordings on a never-recorded dated call in both M0 and M1.
+func TestHTTP_DateZoneOrder_ClockPlus1Day_6000DifferentDatedRecs_RankCallCount(t *testing.T) {
+	recAt := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	liveNow := recAt.Add(24 * time.Hour)
+	hdrs := http.Header{
+		"Host":         {"api.internal"},
+		"Accept":       {"application/json"},
+		"Content-Type": {"application/json"},
+	}
+
+	build6kDated := func(t *testing.T, method, urlBase string, bodyFn func(i int) string, urlFn func(i int) string) *proxy.MockManager {
+		t.Helper()
+		disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(16 << 20)
+		disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+		tc1Own := makeHTTPWindowMock("tc1-own", "GET", "http://api.internal/tc1", `{"tc":1}`, recAt.Add(25*time.Second))
+		tc1Own.TestModeInfo.IsFiltered = true
+		tc1Own.TestModeInfo.Lifetime = models.LifetimePerTest
+		tc1Own.TestModeInfo.LifetimeDerived = true
+		tc1Own.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+
+		poolNames := make([]string, 0, 6000)
+		recStart := recAt.Add(50 * time.Second)
+		for i := 0; i < 6000; i++ {
+			u := urlBase
+			if urlFn != nil {
+				u = urlFn(i)
+			}
+			m := makeHTTPWindowMock(fmt.Sprintf("d6k-%04d", i), method, u, fmt.Sprintf(`{"row":%d}`, i), recStart.Add(time.Duration(i)*time.Microsecond))
+			if bodyFn != nil {
+				m.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+				m.Spec.HTTPReq.Body = bodyFn(i)
+			}
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+			m.TestModeInfo.LifetimeDerived = true
+			m.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+			m.TestModeInfo.Consume = models.ConsumeReuse
+			if err := disk.Add(m); err != nil {
+				t.Fatal(err)
+			}
+			poolNames = append(poolNames, m.Name)
+		}
+		if err := disk.Add(tc1Own); err != nil {
+			t.Fatal(err)
+		}
+		if err := disk.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		disk.Finalize()
+
+		pw, err := proxy.NewExactPoolWindow(disk, 32<<20, poolNames, false, time.Time{}, zap.NewNop())
+		if err != nil {
+			t.Fatal(err)
+		}
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SeedStartupCutoff(recAt.Add(20 * time.Second))
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "tc-1", Start: recAt.Add(20 * time.Second), End: recAt.Add(40 * time.Second)},
+		})
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SetExactPoolWindow(pw)
+		mm.SetRecordedAll(disk.RangeAll)
+		mm.SetRecordedAllRequestsOnly(disk.RangeAllRequestsOnly)
+		mm.SetMocksWithWindow(nil, nil, models.BaseTime, recAt.Add(300*time.Second))
+		mm.ServeExactTest("tc-1", []*models.Mock{tc1Own})
+		mm.CloseActiveTestWindow()
+		mm.ServeExactPool(models.PoolKeyNone, poolNames)
+		return mm
+	}
+
+	ctx := context.Background()
+	for _, mode := range []struct {
+		name   string
+		proven bool
+		exact  bool
+	}{
+		{name: "lax_proven0", proven: false, exact: false},
+		{name: "strict_proven1", proven: true, exact: true},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			provenswitch.Pin(mode.proven)
+			t.Cleanup(provenswitch.Unpin)
+
+			mmGet := build6kDated(t, "GET", "", nil, func(i int) string {
+				return fmt.Sprintf("http://api.internal/v1/dated-items?id=%d&day=2026-12-25", 1000+i)
+			})
+			httpparser.ResetHTTPDateZoneRankCallsForTest()
+			t0 := time.Now()
+			_, _, _, _, errG := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/v1/dated-items?id=999999&day=2026-12-26", hdrs, nil, mmGet, mmGet, nil, mode.exact, true)
+			dtG := time.Since(t0)
+			getCalls := httpparser.HTTPDateZoneRankCallsForTest()
+			t.Logf("CLOCK_PLUS1D_6K %s GET: rankCalls=%d wall=%s err=%v", mode.name, getCalls, dtG, errG)
+			if errG != nil {
+				t.Fatalf("GET err: %v", errG)
+			}
+			if getCalls > 16 {
+				t.Fatalf("%s GET 6,000 different dated recs: httpMockDateZoneRank called %d times (want <= 16)", mode.name, getCalls)
+			}
+
+			mmPost := build6kDated(t, "POST", "http://api.internal/v1/dated-items", func(i int) string {
+				return fmt.Sprintf(`{"id":%d,"day":"2026-12-25","tag":"item-%04d"}`, 1000+i, i)
+			}, nil)
+			httpparser.ResetHTTPDateZoneRankCallsForTest()
+			t1 := time.Now()
+			_, _, _, _, errP := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/v1/dated-items", hdrs, []byte(`{"id":999999,"day":"2026-12-26","tag":"item-live"}`), mmPost, mmPost, nil, mode.exact, true)
+			dtP := time.Since(t1)
+			postCalls := httpparser.HTTPDateZoneRankCallsForTest()
+			t.Logf("CLOCK_PLUS1D_6K %s POST: rankCalls=%d wall=%s err=%v", mode.name, postCalls, dtP, errP)
+			if errP != nil {
+				t.Fatalf("POST err: %v", errP)
+			}
+			if postCalls > 16 {
+				t.Fatalf("%s POST 6,000 different dated recs: httpMockDateZoneRank called %d times (want <= 16)", mode.name, postCalls)
+			}
+		})
+	}
+}

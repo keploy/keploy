@@ -1440,11 +1440,10 @@ func (r *Report) renderSingleFailedTest(_ context.Context, sb *strings.Builder, 
 	}
 
 	// Body diffs
-	for _, bodyResult := range test.Result.BodyResult {
+	for _, bodyResult := range readable(test).Result.BodyResult {
 		if bodyResult.Normal {
 			continue
 		}
-		bodyResult = readableBody(bodyResult)
 
 		if bodyResult.Type == models.JSON || bodyResult.Type == models.GrpcData {
 			if pkg.IsJSON([]byte(bodyResult.Expected)) && pkg.IsJSON([]byte(bodyResult.Actual)) {
@@ -1912,11 +1911,10 @@ func (r *Report) addBodyDiffs(_ context.Context, test models.TestResult, logDiff
 		}
 	}
 
-	for _, bodyResult := range test.Result.BodyResult {
+	for _, bodyResult := range readable(test).Result.BodyResult {
 		if !bodyResult.Normal {
 			// The report holds the expected body as the run resolved it:
 			// each placeholder already at the value it was compared with.
-			bodyResult = readableBody(bodyResult)
 			logDiffs.PushBodyDiff(bodyResult.Expected, bodyResult.Actual, nil)
 		}
 	}

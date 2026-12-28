@@ -1595,6 +1595,7 @@ func mysqlOutsideSlotDiffAllowed(
 	if isWrite && !cOpts.Now.IsZero() && mysqlValueLooksLikeClockDateOrTime(rv) && mysqlValueLooksLikeClockDateOrTime(lv) &&
 		(mysqlNearClockExactDistance(rv, lv, cOpts) ||
 			!mysqlValueHasClockDistanceMismatch(mockDb, rv, lv, cOpts, true, true, false) ||
+			mysqlFrozenClockWriteTick(rv, lv, cOpts.RecordedAt) ||
 			(slotRole == mysqlSlotRolePayload && !cOpts.RecordedAt.IsZero() && !dynamicval.OutsideToInsideClockMismatchWithOptions(rv, cOpts.RecordedAt, lv, cOpts.Now, cOpts))) {
 		return mysqlOutsideChangedAllowed(mockDb, m, dynamicval.VerdictAppMinted, dynamicval.KindTimestamp, false, true)
 	}

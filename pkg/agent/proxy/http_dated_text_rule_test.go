@@ -900,9 +900,10 @@ func TestHTTP_DatedText_B1B2_MatrixOrderingAndCronJob(t *testing.T) {
 								liveVal = pr.liveSame
 							}
 							ts := tRec.Add(1 * time.Second)
-							if phase == "open_test" {
+							switch phase {
+							case "open_test":
 								ts = tRec.Add(25 * time.Second)
-							} else if phase == "gap" {
+							case "gap":
 								ts = tRec.Add(60 * time.Second)
 							}
 							cell := pr.name + "/" + surf + "/" + phase + "/" + d.name
@@ -980,9 +981,10 @@ func TestHTTP_DatedText_B1B2_MatrixOrderingAndCronJob(t *testing.T) {
 				liveMin := tLiveOther.Unix() / 60 // 29973240
 				for _, phase := range phases {
 					ts := tRec.Add(1 * time.Second)
-					if phase == "open_test" {
+					switch phase {
+					case "open_test":
 						ts = tRec.Add(25 * time.Second)
-					} else if phase == "gap" {
+					case "gap":
 						ts = tRec.Add(60 * time.Second)
 					}
 					t.Run(phase, func(t *testing.T) {
