@@ -978,6 +978,7 @@ func matchOutsideChangedWritePool(
 	hasSharedReceiptOnly := false
 	sharedShapeReceiptOnly := false
 	prunedPlainNumber := false
+	sawRefusedPlainNumber := false
 	atAppStart := genericIsAtAppStart(mockDb, inOpenTest)
 
 	scanRes, _, attempted, scanErr := runSharedOutsideWriteShapeScan(
@@ -1049,6 +1050,9 @@ func matchOutsideChangedWritePool(
 				break
 			}
 			if !res.matched || res.opaqueBinaryDiff || res.unclearReason == "binary_frame_diff" || res.unclearReason == "token_count_unclear" {
+				if res.usedUnnamedPlainNumber {
+					sawRefusedPlainNumber = true
+				}
 				continue
 			}
 			if len(res.bindings) > 0 {
@@ -1087,6 +1091,9 @@ func matchOutsideChangedWritePool(
 					break
 				}
 				if !res.matched || res.opaqueBinaryDiff || res.unclearReason == "binary_frame_diff" || res.unclearReason == "token_count_unclear" {
+					if res.usedUnnamedPlainNumber && hasSharedReceiptOnly && (!sharedShapeReceiptOnly || !genericReleasedWouldAnswer(g.rep, reqBuff)) {
+						prunedPlainNumber = true
+					}
 					continue
 				}
 				if hasSharedReceiptOnly && res.usedUnnamedPlainNumber && (!sharedShapeReceiptOnly || !genericReleasedWouldAnswer(g.rep, reqBuff)) {
@@ -1123,6 +1130,9 @@ func matchOutsideChangedWritePool(
 					break
 				}
 				if !res.matched || res.opaqueBinaryDiff || res.unclearReason == "binary_frame_diff" || res.unclearReason == "token_count_unclear" {
+					if res.usedUnnamedPlainNumber {
+						sawRefusedPlainNumber = true
+					}
 					continue
 				}
 				if len(res.bindings) > 0 {
@@ -1197,6 +1207,9 @@ func matchOutsideChangedWritePool(
 				break
 			}
 			if !res.matched || res.opaqueBinaryDiff || res.unclearReason == "binary_frame_diff" || res.unclearReason == "token_count_unclear" {
+				if res.usedUnnamedPlainNumber {
+					sawRefusedPlainNumber = true
+				}
 				continue
 			}
 			if len(res.bindings) > 0 {
@@ -1339,6 +1352,9 @@ func matchOutsideChangedWritePool(
 			keptFits = append(keptFits, f)
 		}
 		fits = keptFits
+	}
+	if sawRefusedPlainNumber && !shapeReceiptOnly {
+		prunedPlainNumber = true
 	}
 	if prunedPlainNumber && len(fits) == 0 {
 		return nil, false, true, false, nil, genericDynamicScopeKey{}, false
@@ -1872,9 +1888,6 @@ func matchOutsideChangedWritePool(
 		}
 		return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 	case integrations.OutsidePauseAsToday:
-		if !dec.AnswersHasData && len(shapeCands) > 0 && !shapeReceiptOnly && len(fits) == 0 {
-			return nil, false, true, false, nil, genericDynamicScopeKey{}, false
-		}
 		for _, m := range preferredUnused {
 			if !reqIsUsed(m) && fitSet[m] && fitAllowed(m) {
 				noteLimit(m)

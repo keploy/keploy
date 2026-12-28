@@ -8020,7 +8020,10 @@ func makeDynamicMatchResult(sess *dynamicMatchSession, v genericMatchVerdict, is
 		return dynamicMatchResult{aborted: true}
 	}
 	if v.isRefused() {
-		return dynamicMatchResult{verdict: v}
+		return dynamicMatchResult{
+			verdict:                v,
+			usedUnnamedPlainNumber: sess.usedUnnamedPlainNumber,
+		}
 	}
 	if v.kind == verdictSame && (sess.anyUnclear || sess.usedDyn) {
 		if sess.anyUnclear {

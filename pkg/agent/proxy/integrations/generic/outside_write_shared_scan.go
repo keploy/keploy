@@ -430,10 +430,6 @@ func matchOutsideChangedWriteHomogeneousFast(
 		return nil, false, false, false, nil, genericDynamicScopeKey{}, false
 	}
 	groupFits := res.matched && !res.opaqueBinaryDiff && res.unclearReason != "binary_frame_diff" && res.unclearReason != "token_count_unclear"
-	if !groupFits && liveShapeKey == "" {
-		return nil, false, false, false, nil, genericDynamicScopeKey{}, false
-	}
-
 	shapeCands := g.mocks
 	if len(shapeCands) == 0 {
 		return nil, false, false, false, nil, genericDynamicScopeKey{}, false
@@ -441,8 +437,11 @@ func matchOutsideChangedWriteHomogeneousFast(
 
 	atAppStart := genericIsAtAppStart(mockDb, inOpenTest)
 	shapeReceiptOnly := genericShapeIsReceiptOnly(echo, echoEpoch, liveShapeKey, shapeCands)
-	if groupFits && res.usedUnnamedPlainNumber && (!shapeReceiptOnly || !genericReleasedWouldAnswer(g.rep, reqBuff)) {
+	if res.usedUnnamedPlainNumber && (!shapeReceiptOnly || !genericReleasedWouldAnswer(g.rep, reqBuff)) {
 		return nil, false, true, false, nil, genericDynamicScopeKey{}, false
+	}
+	if !groupFits && liveShapeKey == "" {
+		return nil, false, false, false, nil, genericDynamicScopeKey{}, false
 	}
 
 	var diffs []integrations.OutsideWriteDiff
@@ -545,9 +544,6 @@ func matchOutsideChangedWriteHomogeneousFast(
 		}
 		return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 	case integrations.OutsidePauseAsToday:
-		if !dec.AnswersHasData && !shapeReceiptOnly && !groupFits {
-			return nil, false, true, false, nil, genericDynamicScopeKey{}, false
-		}
 		if groupFits {
 			for _, m := range shapeCands {
 				if !reqIsUsed(m) {
