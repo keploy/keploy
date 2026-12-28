@@ -44,13 +44,21 @@ func TestMySQLGiantExact_Counted200EqualCallersOnePass(t *testing.T) {
 		))
 	}
 	for i := 1; i <= equalCopies; i++ {
-		pool = append(pool, mkDiskStoreQueryMock(
+		m := mkDiskStoreQueryMock(
 			fmt.Sprintf("eq-%04d", i),
 			"shop",
 			equalSQL,
 			fmt.Sprintf("eq-%04d", i),
 			recBase.Add(time.Second+time.Duration(i)*time.Microsecond),
-		))
+		)
+		// SERVER_STATUS_AUTOCOMMIT (0x0002): matches real MySQL autocommit OK responses
+		// so sequential 1c calls on one connection do not flip AutocommitOff/InTx.
+		m.Spec.MySQLResponses[0].PacketBundle.Message = &mysql.OKPacket{
+			AffectedRows: 0,
+			LastInsertID: 0,
+			StatusFlags:  0x0002,
+		}
+		pool = append(pool, m)
 	}
 
 	pair := setupMySQLDiskVsMemoryBetweenTests(t, recBase, liveAt, pool)
@@ -432,6 +440,7 @@ func TestMySQLGiantExact_SafetyAndKeyedCacheParity(t *testing.T) {
 			pool = append(pool, m)
 		}
 		pair := setupMySQLDiskVsMemoryBetweenTests(t, recBase, liveAt, pool)
+		pair.diskMM.SetExactMatching(false)
 
 		// Warm the bucket with a non-tx connection (InTx=false).
 		dcNoTx := &wire.DecodeContext{Database: "shop", Username: "app", InTx: false}
@@ -451,13 +460,19 @@ func TestMySQLGiantExact_SafetyAndKeyedCacheParity(t *testing.T) {
 		replayer.SetMySQLGiantExactBypassForTest(true)
 		defer replayer.SetMySQLGiantExactBypassForTest(false)
 		pairFull := setupMySQLDiskVsMemoryBetweenTests(t, recBase, liveAt, pool)
+		pairFull.diskMM.SetExactMatching(false)
+		dcNoTxFull := &wire.DecodeContext{Database: "shop", Username: "app", InTx: false}
+		if _, okW, _, errW := replayer.MatchForTest(ctx, logger, req, pairFull.diskMM, dcNoTxFull); errW != nil || !okW {
+			t.Fatalf("full non-tx warm call failed: ok=%v err=%v", okW, errW)
+		}
 		dcInTxFull := &wire.DecodeContext{Database: "shop", Username: "app", InTx: true}
 		respFull, okFull, _, errFull := replayer.MatchForTest(ctx, logger, req, pairFull.diskMM, dcInTxFull)
 		if errFull != nil {
 			t.Fatalf("in-tx full call failed: %v", errFull)
 		}
 		if okFast != okFull || (okFast && respFast.Payload != respFull.Payload) {
-			t.Fatalf("B3 regression: M0 InTx parity mismatch fast=(ok=%v) full=(ok=%v)", okFast, okFull)
+			t.Fatalf("B3 regression: M0 InTx parity mismatch fast=(ok=%v,payload=%v) full=(ok=%v,payload=%v)",
+				okFast, respFast, okFull, respFull)
 		}
 	})
 }
