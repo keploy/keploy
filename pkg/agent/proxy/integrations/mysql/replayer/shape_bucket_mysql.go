@@ -3,6 +3,7 @@ package replayer
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"strconv"
@@ -1627,9 +1628,6 @@ func mysqlRunShapeBucketQuery(
 			}
 		}
 		if claimErr != nil {
-			if bigShapeNoWalk {
-				return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}
-			}
 			return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 		}
 		if isWrite && claimRes.Won && served != nil {
@@ -2121,6 +2119,15 @@ func tryMySQLShapeBucketRAM(
 		if usedWhole {
 			return nil
 		}
+		// On stores without SetRecordedAll, an inline-literal COM_STMT_EXECUTE
+		// ramBucket holds only one exact SQL text rather than the full template
+		// shape; fall back to SlowPath so sibling literal variants are never
+		// cached under a partial shape index.
+		if req.Header != nil && req.Header.Type == comStmtExecute {
+			if id := sqlStatementIdentity(liveSQL); id != "" && maskSQLLiterals(id) != id {
+				return errMySQLShapeIncompleteRAM
+			}
+		}
 		for _, m := range ramBucket {
 			if m == nil {
 				continue
@@ -2147,11 +2154,14 @@ func tryMySQLShapeBucketRAM(
 	return mysqlRunShapeBucketQuery(ctx, logger, mockDb, gate, req, liveSQL, liveParams, decodeCtx, isWrite, outside, opts.openTestName, opts.outsideSecondLook, opts.outsideSecondLookEval, subKind, viewTag, streamFn, nil, hydrateOne)
 }
 
+var errMySQLShapeIncompleteRAM = errors.New("mysql shape bucket whole recorded set unavailable")
+
 type mysqlGiantStructNoMatchSlot struct{}
 
 type mysqlGiantStructNoMatchCache struct {
 	mu       sync.Mutex
 	armed    bool
+	gen      uint64
 	entries  map[string]bool
 	inFlight map[string]chan struct{}
 }
@@ -2196,6 +2206,7 @@ func mysqlGiantStructOnlyNoCandidate(
 		rootDb = mockDb
 	}
 	cacheKey := cmdType + "\x00" + foldKey(liveID)
+	genBefore, hasGen := integrations.RecordedSetGenOf(rootDb)
 	var cache *mysqlGiantStructNoMatchCache
 	if v, ok := integrations.Keep(rootDb, mysqlGiantStructNoMatchSlot{}, func() any {
 		return &mysqlGiantStructNoMatchCache{
@@ -2215,6 +2226,8 @@ func mysqlGiantStructOnlyNoCandidate(
 				integrations.WhenRestaged(rootDb, mysqlGiantStructNoMatchSlot{}, func() {
 					c.mu.Lock()
 					clear(c.entries)
+					c.gen = 0
+					c.armed = false
 					c.mu.Unlock()
 				})
 			}
@@ -2225,9 +2238,11 @@ func mysqlGiantStructOnlyNoCandidate(
 	if cache != nil {
 		for {
 			cache.mu.Lock()
-			if noMatch, hit := cache.entries[cacheKey]; hit {
-				cache.mu.Unlock()
-				return noMatch
+			if hasGen && genBefore != 0 && cache.gen == genBefore {
+				if noMatch, hit := cache.entries[cacheKey]; hit {
+					cache.mu.Unlock()
+					return noMatch
+				}
 			}
 			if waitCh, busy := cache.inFlight[cacheKey]; busy {
 				cache.mu.Unlock()
@@ -2247,7 +2262,6 @@ func mysqlGiantStructOnlyNoCandidate(
 		}()
 	}
 
-	genBefore, hasGen := integrations.RecordedSetGenOf(rootDb)
 	canCache := cache != nil && hasGen && genBefore != 0 && integrations.KeptGeneration(genBefore) && !integrations.CallViewMoved(mockDb)
 	publish := func(noMatch bool) {
 		if !canCache || integrations.CallViewMoved(mockDb) {
@@ -2257,7 +2271,10 @@ func mysqlGiantStructOnlyNoCandidate(
 			return
 		}
 		cache.mu.Lock()
-		if len(cache.entries) >= 256 {
+		if cache.gen != genBefore {
+			clear(cache.entries)
+			cache.gen = genBefore
+		} else if len(cache.entries) >= 256 {
 			clear(cache.entries)
 		}
 		cache.entries[cacheKey] = noMatch

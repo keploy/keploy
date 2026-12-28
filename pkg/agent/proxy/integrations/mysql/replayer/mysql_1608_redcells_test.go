@@ -330,3 +330,109 @@ func TestMySQL_Redcells_Shedlock600_GapAndOpen_ShapeBucketFast(t *testing.T) {
 		})
 	}
 }
+
+// TestMySQL_1627_INListRead_ByteEqualAndRecordedUUIDToday verifies that IN-list
+// reads carrying recorded UUIDs serve each caller's own row between tests for
+// both byte-equal recorded date (case b) and moved today date (case d, 200c).
+func TestMySQL_1627_INListRead_ByteEqualAndRecordedUUIDToday(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 27, 17, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 28, 17, 0, 0, 0, time.UTC)
+
+	checkCase := func(t *testing.T, dateStr string, expectShapeIdx bool) {
+		t.Helper()
+		const total = 300
+		all := make([]*models.Mock, 0, total)
+		names := make([]string, 0, total)
+		for i := 0; i < total; i++ {
+			name := fmt.Sprintf("inlist-%03d", i)
+			u1 := kitStartUUID(2000001 + i*2)
+			u2 := kitStartUUID(2000002 + i*2)
+			q := fmt.Sprintf("SELECT value FROM own WHERE id IN ('%s', '%s') AND made<'2026-12-27'", u1, u2)
+			m := mkCountedSelectQueryMock(name, q, fmt.Sprintf("own-in-%03d", i), recBase.Add(time.Duration(i)*time.Millisecond), int64(i+1))
+			m.Spec.Metadata["database"] = "shop"
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			all = append(all, m)
+			names = append(names, name)
+		}
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "T1", Start: recBase.Add(-10 * time.Second), End: recBase.Add(-5 * time.Second)},
+		})
+		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			for _, m := range all {
+				mc := m
+				if !visit(mc.Name, func() (*models.Mock, error) { return mc, nil }) {
+					return nil
+				}
+			}
+			return nil
+		})
+		mm.SetMocksWithWindow(nil, all, models.BaseTime, recBase.Add(time.Hour))
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+		mm.ServeExactTest("T1", nil)
+		mm.ReleaseExactTest("T1", recBase.Add(-5*time.Second))
+		mm.ServeExactPool("gap1", names)
+
+		const workers = 200
+		qBefore := replayer.MySQLShapeBucketQueryCallsForTest()
+		var wg sync.WaitGroup
+		errs := make(chan string, workers)
+		wg.Add(workers)
+		for i := 0; i < workers; i++ {
+			idx := i
+			go func() {
+				defer wg.Done()
+				u1 := kitStartUUID(2000001 + idx*2)
+				u2 := kitStartUUID(2000002 + idx*2)
+				q := fmt.Sprintf("SELECT value FROM own WHERE id IN ('%s', '%s') AND made<'%s'", u1, u2, dateStr)
+				req, dc := mkPauseQueryLive(q)
+				dc.Database = "shop"
+				resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+				if err != nil || !ok || resp == nil {
+					errs <- fmt.Sprintf("caller %d: ok=%v err=%v miss=%s", idx, ok, err, miss)
+					return
+				}
+				want := fmt.Sprintf("own-in-%03d", idx)
+				if got := fmt.Sprintf("%v", resp); !containsBytes(got, want) {
+					errs <- fmt.Sprintf("caller %d: got %s want %s", idx, got, want)
+				}
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for e := range errs {
+			t.Fatal(e)
+		}
+		if expectShapeIdx {
+			if qDelta := replayer.MySQLShapeBucketQueryCallsForTest() - qBefore; qDelta < workers {
+				t.Fatalf("expected ShapeBucketIndex queryCalls >= %d, got %d", workers, qDelta)
+			}
+		}
+	}
+
+	t.Run("b_byte_equal_between_tests_200c", func(t *testing.T) {
+		checkCase(t, "2026-12-27", false)
+	})
+	t.Run("d_recorded_uuid_today_between_tests_200c", func(t *testing.T) {
+		checkCase(t, "2026-12-28", true)
+	})
+}
+
+func containsBytes(haystack, needle string) bool {
+	if len(needle) == 0 {
+		return true
+	}
+	for i := 0; i+len(needle) <= len(haystack); i++ {
+		if haystack[i:i+len(needle)] == needle {
+			return true
+		}
+	}
+	return false
+}
