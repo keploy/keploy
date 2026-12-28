@@ -800,11 +800,9 @@ func mysqlClassifyOutsideSlotDiff(
 		return integrations.OutsideWriteDiff{Verdict: v, Kind: knd}, true
 	}
 	if isWrite && v == dynamicval.VerdictUnclear {
-		if !mysqlMockIsPlainOKNoData(m) {
-			return integrations.OutsideWriteDiff{Verdict: v, Kind: tr.outsideGuardKind()}, true
-		}
-		// Bare-receipt plain-OK write: delegate to the single shared positive
-		// admit list (dynamicval.AdmitBareReceiptWriteDiffWithOptions) with
+		// Delegate unclear write differences (both bare-OK and data-bearing
+		// LastInsertID writes) to the single shared positive admit list
+		// (dynamicval.AdmitBareReceiptWriteDiffWithOptions) with
 		// table-qualified field name, RecordedAt, Now, and AppZone.
 		tbl := ""
 		if m != nil && len(m.Spec.MySQLRequests) > 0 {

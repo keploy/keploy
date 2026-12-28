@@ -329,13 +329,13 @@ func classifyMySQLShapeBucketSlot(
 		return slot
 	}
 	// Data-bearing writes (LastInsertID > 0) allow differing non-row-key
-	// scalars in outside_pause_guard (between tests via VerdictUnclear and
-	// plain ints, and inside an open test for varying non-row-key ints); never
-	// fast-reject them. Only checked on recordings (!isLive) so plain-OK writes
-	// remain SAFE on the live side.
-	if !isLive && isWrite && answerHasData &&
+	// plain ints in outside_pause_guard; keep non-int scalars (such as 12-hex
+	// identifiers) indexed so never-recorded data-bearing writes refuse in
+	// O(log N) in both gap and open states. Only checked on recordings
+	// (!isLive) so plain-OK writes remain SAFE on the live side.
+	if !isLive && isWrite && answerHasData && isMySQLPlainNonDateInt(trimmed) &&
 		((!scope.inOpenTest && (isInsert || role != mysqlSlotRoleRowKey)) ||
-			(scope.inOpenTest && isMySQLPlainNonDateInt(trimmed) && role != mysqlSlotRoleRowKey)) {
+			(scope.inOpenTest && role != mysqlSlotRoleRowKey)) {
 		slot.Class = integrations.ShapeBucketSlotUnsafe
 		return slot
 	}
@@ -974,7 +974,12 @@ func mysqlRunShapeBucketQuery(
 			zap.Bool("write", isWrite),
 		)
 	}
+	const mysqlBigShapeNoWalkMin = 256
+	bigShapeNoWalk := !atAppStart && idx.NumRecs > mysqlBigShapeNoWalkMin && hydrateOne != nil
 	if res.UseSlowPath {
+		if bigShapeNoWalk {
+			return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}
+		}
 		return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 	}
 	if res.NeverRecorded {
@@ -1117,7 +1122,7 @@ func mysqlRunShapeBucketQuery(
 			if !outside && hasCurPause && skippedLaterPause > 0 && hydratedEligible == 0 {
 				return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}
 			}
-			if unspentNoMatch > 0 {
+			if unspentNoMatch > 0 || bigShapeNoWalk {
 				return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}
 			}
 			return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
@@ -1152,104 +1157,118 @@ func mysqlRunShapeBucketQuery(
 		unspentNoMatch := 0
 		skippedLaterPause := 0
 		hydratedEligible := 0
+		tryGiant := func(recIdx uint32, name string, meta integrations.ShapeBucketRecMeta) (integrations.ShapeBucketClaimStatus, error) {
+			if hasCurPause && meta.PauseIdx >= 0 {
+				if outside && int(meta.PauseIdx) != curPause {
+					return integrations.ShapeBucketClaimSkipCaller, nil
+				}
+				// Inside an open test, recordings in T_cur's own window
+				// can share PauseIdx == curPause+1 with the immediately
+				// following pause; skip strictly later pauses (> curPause+1)
+				// without hydration and let decideMySQLOutsidePauseMock
+				// check openWin vs later-pause on PauseIdx == curPause+1.
+				if !outside && int(meta.PauseIdx) > curPause+1 {
+					skippedLaterPause++
+					return integrations.ShapeBucketClaimSkipCaller, nil
+				}
+			}
+			m := hydrateOne(name)
+			if m == nil {
+				return integrations.ShapeBucketClaimSkipCaller, nil
+			}
+			hydratedEligible++
+			if !isWrite {
+				picked = m
+				return integrations.ShapeBucketClaimWonKeepUnspent, nil
+			}
+			if outside && mysqlOutsideWriteBelongsToAnyTest(mockDb, m) {
+				return integrations.ShapeBucketClaimSkipCaller, nil
+			}
+			// Judge with MySQL's own matcher AND win the authoritative store
+			// claim BEFORE returning ShapeBucketClaimWon. Always supply a
+			// same-login witness peer when idx.NumRecs >= 2 so
+			// DecideOutsideChangedCall / DecideInOpenTestOutsideChangedCall
+			// evaluates the real multi-recording pause & no-data rules rather
+			// than returning OutsidePauseFallbackReleased on a singleton slice.
+			cands := []*models.Mock{m}
+			if idx.NumRecs >= 2 {
+				for offset := 1; offset < idx.NumRecs && len(cands) < 2; offset++ {
+					peerIdx := uint32((int(recIdx) + offset) % idx.NumRecs)
+					if pMeta, okP := idx.RecMeta(peerIdx); okP {
+						if pMeta.LoginHash != meta.LoginHash {
+							continue
+						}
+						if hasCurPause && pMeta.PauseIdx >= 0 {
+							if outside && int(pMeta.PauseIdx) != curPause {
+								continue
+							}
+							if !outside && int(pMeta.PauseIdx) > curPause+1 {
+								continue
+							}
+						}
+					}
+					if peer := hydrateOne(idx.RecName(peerIdx)); peer != nil {
+						cands = append(cands, peer)
+					}
+				}
+			}
+			var pm *models.Mock
+			var pauseRef bool
+			if outside {
+				pm, pauseRef = pickMySQLOutsideChangedWriteMockWithPause(
+					ctx, mockDb, gate, cands, liveSQL, req, liveParams, decodeCtx, outsideSecondLookEval,
+				)
+			} else {
+				var outcome mysqlOutsidePauseOutcome
+				pm, outcome = decideMySQLOutsidePauseMock(
+					ctx, mockDb, gate, cands, liveSQL, req, liveParams, decodeCtx, true, true, outsideSecondLookEval,
+				)
+				pauseRef = outcome == mysqlOutsidePauseRefused
+			}
+			if pm != nil {
+				served = pm
+				return integrations.ShapeBucketClaimWon, nil
+			}
+			// Only treat as a deterministic refusal when the candidate was
+			// NOT claimed by a concurrent caller during our check. Cap
+			// unspent non-matches so an Unclear/non-fitting write never
+			// hydrates the entire giant bucket per caller.
+			if !isSpent(name) {
+				if pauseRef {
+					return integrations.ShapeBucketClaimSkipCaller, errShapeBucketWriteRefused
+				}
+				unspentNoMatch++
+				if unspentNoMatch >= 2 {
+					return integrations.ShapeBucketClaimSkipCaller, errShapeBucketWriteRefused
+				}
+			}
+			return integrations.ShapeBucketClaimSkipCaller, nil
+		}
 		won, _, claimErr := idx.ClaimNextOrdered(
 			ctx,
 			res.BucketSig,
 			liveSlots,
 			qOpts,
 			isSpent,
-			func(recIdx uint32, name string, meta integrations.ShapeBucketRecMeta) (integrations.ShapeBucketClaimStatus, error) {
-				if hasCurPause && meta.PauseIdx >= 0 {
-					if outside && int(meta.PauseIdx) != curPause {
-						return integrations.ShapeBucketClaimSkipCaller, nil
-					}
-					// Inside an open test, recordings in T_cur's own window
-					// can share PauseIdx == curPause+1 with the immediately
-					// following pause; skip strictly later pauses (> curPause+1)
-					// without hydration and let decideMySQLOutsidePauseMock
-					// check openWin vs later-pause on PauseIdx == curPause+1.
-					if !outside && int(meta.PauseIdx) > curPause+1 {
-						skippedLaterPause++
-						return integrations.ShapeBucketClaimSkipCaller, nil
-					}
-				}
-				m := hydrateOne(name)
-				if m == nil {
-					return integrations.ShapeBucketClaimSkipCaller, nil
-				}
-				hydratedEligible++
-				if !isWrite {
-					picked = m
-					return integrations.ShapeBucketClaimWonKeepUnspent, nil
-				}
-				if outside && mysqlOutsideWriteBelongsToAnyTest(mockDb, m) {
-					return integrations.ShapeBucketClaimSkipCaller, nil
-				}
-				// Adapter Rule 3: judge with MySQL's own matcher AND win the
-				// authoritative store claim BEFORE returning ShapeBucketClaimWon.
-				// Always supply a same-login witness peer when idx.NumRecs >= 2
-				// so DecideOutsideChangedCall / DecideInOpenTestOutsideChangedCall
-				// evaluates the real multi-recording pause & no-data rules rather
-				// than returning OutsidePauseFallbackReleased on a singleton slice.
-				cands := []*models.Mock{m}
-				if idx.NumRecs >= 2 {
-					for offset := 1; offset < idx.NumRecs && len(cands) < 2; offset++ {
-						peerIdx := uint32((int(recIdx) + offset) % idx.NumRecs)
-						if pMeta, okP := idx.RecMeta(peerIdx); okP {
-							if pMeta.LoginHash != meta.LoginHash {
-								continue
-							}
-							if hasCurPause && pMeta.PauseIdx >= 0 {
-								if outside && int(pMeta.PauseIdx) != curPause {
-									continue
-								}
-								if !outside && int(pMeta.PauseIdx) > curPause+1 {
-									continue
-								}
-							}
-						}
-						if peer := hydrateOne(idx.RecName(peerIdx)); peer != nil {
-							cands = append(cands, peer)
-						}
-					}
-				}
-				var pm *models.Mock
-				var pauseRef bool
-				if outside {
-					pm, pauseRef = pickMySQLOutsideChangedWriteMockWithPause(
-						ctx, mockDb, gate, cands, liveSQL, req, liveParams, decodeCtx, outsideSecondLookEval,
-					)
-				} else {
-					var outcome mysqlOutsidePauseOutcome
-					pm, outcome = decideMySQLOutsidePauseMock(
-						ctx, mockDb, gate, cands, liveSQL, req, liveParams, decodeCtx, true, true, outsideSecondLookEval,
-					)
-					pauseRef = outcome == mysqlOutsidePauseRefused
-				}
-				if pm != nil {
-					served = pm
-					return integrations.ShapeBucketClaimWon, nil
-				}
-				// Only treat as a deterministic refusal when the candidate was
-				// NOT claimed by a concurrent caller during our check. Cap
-				// unspent non-matches so an Unclear/non-fitting write never
-				// hydrates the entire giant bucket per caller.
-				if !isSpent(name) {
-					if pauseRef {
-						return integrations.ShapeBucketClaimSkipCaller, errShapeBucketWriteRefused
-					}
-					unspentNoMatch++
-					if unspentNoMatch >= 2 {
-						return integrations.ShapeBucketClaimSkipCaller, errShapeBucketWriteRefused
-					}
-				}
-				return integrations.ShapeBucketClaimSkipCaller, nil
-			},
+			tryGiant,
 		)
+		if !isWrite && !won && claimErr == nil && picked == nil {
+			won, _, claimErr = idx.ClaimNextOrdered(
+				ctx,
+				res.BucketSig,
+				liveSlots,
+				qOpts,
+				func(string) bool { return false },
+				tryGiant,
+			)
+		}
 		if errors.Is(claimErr, errShapeBucketWriteRefused) {
 			return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}
 		}
 		if claimErr != nil {
+			if bigShapeNoWalk {
+				return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}
+			}
 			return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 		}
 		if isWrite && won && served != nil {
@@ -1261,10 +1280,15 @@ func mysqlRunShapeBucketQuery(
 		if isWrite && !outside && hasCurPause && skippedLaterPause > 0 && hydratedEligible == 0 && !won {
 			return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}
 		}
-		// Never turn won=false (all spent, other pause, held by another caller)
-		// into NeverRecorded: fall back cleanly to the slow path so the shared
-		// pause rule decides as today.
+		if bigShapeNoWalk {
+			return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}
+		}
+		// Small shapes (<= 256) and app start fall back cleanly to the slow
+		// path so every candidate is judged as today.
 		return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
+	}
+	if bigShapeNoWalk {
+		return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}
 	}
 	return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 }
@@ -1583,7 +1607,13 @@ func tryMySQLShapeBucketRAM(
 	viewTag := "out|ram"
 	if !outside {
 		subKind = 3
-		viewTag = "open|ram"
+		if opts.openTestName != "" {
+			viewTag = "open|ram|t=" + opts.openTestName
+		} else {
+			viewTag = "open|ram"
+		}
+	} else if outRev, okRev := integrations.OutsidePoolRevision(mockDb, models.MySQL); okRev {
+		viewTag = fmt.Sprintf("out|ram|r=%d", outRev)
 	}
 	var byName map[string]*models.Mock
 	ensureByName := func() map[string]*models.Mock {

@@ -5856,6 +5856,7 @@ func preferMySQLClockDistanceOverEqual(
 	var firstUnservedPeriodAltPin *dynamicval.ClockZonePin
 	var firstServedAlt *models.Mock
 	var firstServedAltPin *dynamicval.ClockZonePin
+	liveIsWrite := liveSQL != "" && !sqlIsReadOnly(liveSQL)
 
 	for i, m := range cands {
 		if i&0xff == 0 && ctx != nil && ctx.Err() != nil {
@@ -5877,7 +5878,7 @@ func preferMySQLClockDistanceOverEqual(
 		if testsOwn != nil && testsOwn(m) != eqOwn {
 			continue
 		}
-		if liveSQL != "" && !sqlIsReadOnly(liveSQL) && !mysqlChangedWriteAllowedBySharedGuard(mockDb, m, true) {
+		if liveIsWrite && !mysqlChangedWriteAllowedBySharedGuard(mockDb, m, true) {
 			continue
 		}
 		if m.Spec.ReqTimestampMock.IsZero() {

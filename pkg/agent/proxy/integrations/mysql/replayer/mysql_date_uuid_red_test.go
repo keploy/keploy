@@ -3,6 +3,7 @@ package replayer_test
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1369,5 +1370,169 @@ func TestMySQL_AppStart_BootUUIDRead_DefaultFlags(t *testing.T) {
 	}
 	if (okRAM && respRAM != nil) != (okDisk && respDisk != nil) {
 		t.Fatalf("app-start boot-UUID read parity mismatch: unindexed ok=%v vs indexed ok=%v", okRAM && respRAM != nil, okDisk && respDisk != nil)
+	}
+}
+
+func TestMySQL_12HexWriteWithData_RefusedBothStates(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	liveBase := recBase.Add(5 * time.Second)
+	p1TS := recBase.Add(15 * time.Second)
+	const giantN = 4200
+
+	for _, state := range []struct {
+		name     string
+		openTest bool
+	}{
+		{name: "gap", openTest: false},
+		{name: "open", openTest: true},
+	} {
+		state := state
+		t.Run(state.name, func(t *testing.T) {
+			pool := make([]*models.Mock, 0, giantN)
+			names := make([]string, 0, giantN)
+			for i := 0; i < giantN; i++ {
+				hexID := fmt.Sprintf("%012x", 0x100000000000+i)
+				m := mkPauseQueryMock(
+					fmt.Sprintf("hexw-data-%d", i),
+					fmt.Sprintf("INSERT INTO log(id, made) VALUES ('%s', '2026-12-28')", hexID),
+					uint64(7000001+i), 1, 0x0002,
+					p1TS.Add(time.Duration(i)*time.Microsecond),
+					nil,
+				)
+				m.Spec.Metadata["type"] = "mocks"
+				m.TestModeInfo.SortOrder = int64(i + 1)
+				pool = append(pool, m)
+				names = append(names, m.Name)
+			}
+			env := setupCountedGiantMySQL(t, recBase, liveBase, pool, names, state.openTest)
+			env.loads.Store(0)
+			for i := 0; i < 8; i++ {
+				liveHex := fmt.Sprintf("9a1b2c%06x", 0x500000+i)
+				req, dc := mkPauseQueryLive(fmt.Sprintf("INSERT INTO log(id, made) VALUES ('%s', '2026-12-28')", liveHex))
+				resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, env.mm, dc)
+				if err != nil {
+					t.Fatalf("caller %d err: %v", i, err)
+				}
+				if ok && resp != nil {
+					t.Fatalf("%s 12-hex write with LastInsertID data must be refused (0/8), caller %d answered with %v", state.name, i, resp)
+				}
+			}
+			if loads := env.loads.Load(); loads > int64(giantN+64) {
+				t.Fatalf("%s 12-hex write with data loads=%d exceeded budget=%d", state.name, loads, giantN+64)
+			}
+		})
+	}
+}
+
+func TestMySQL_ShapeBucket_AppStartBuildDoesNotHidePause2Value(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	liveBase := recBase.Add(24 * time.Hour)
+
+	pool := make([]*models.Mock, 0, 4201)
+	p0Names := make([]string, 0, 4200)
+	allNames := make([]string, 0, 4201)
+	for i := 0; i < 4200; i++ {
+		name := fmt.Sprintf("p0-%d", i)
+		m := mkCountedSelectQueryMock(
+			name,
+			fmt.Sprintf("SELECT val FROM stage_items WHERE id = %d AND day = '2026-12-25'", 10000+i),
+			fmt.Sprintf("own-%d", 10000+i),
+			recBase.Add(time.Duration(i)*time.Microsecond),
+			int64(i+1),
+		)
+		pool = append(pool, m)
+		p0Names = append(p0Names, name)
+		allNames = append(allNames, name)
+	}
+	p2Only := mkCountedSelectQueryMock(
+		"p2-only-2000099",
+		"SELECT val FROM stage_items WHERE id = 2000099 AND day = '2026-12-25'",
+		"own-2000099",
+		recBase.Add(35*time.Second),
+		4201,
+	)
+	pool = append(pool, p2Only)
+	allNames = append(allNames, p2Only.Name)
+
+	disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetIndexBudget(16 << 20)
+	disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+	for _, m := range pool {
+		if err := disk.Add(m); err != nil {
+			t.Fatalf("disk.Add: %v", err)
+		}
+	}
+	if err := disk.Flush(); err != nil {
+		t.Fatalf("disk.Flush: %v", err)
+	}
+	disk.Finalize()
+	pw, err := proxy.NewExactPoolWindow(disk, 2<<20, allNames, false, recBase, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewExactPoolWindow: %v", err)
+	}
+	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SetExactMatching(true)
+	mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveBase, true })
+	mm.SeedRecordedWindows([]models.TestWindow{
+		{TestCase: "T1", Start: recBase.Add(8 * time.Second), End: recBase.Add(12 * time.Second)},
+		{TestCase: "T2", Start: recBase.Add(20 * time.Second), End: recBase.Add(24 * time.Second)},
+	})
+	mm.SetExactPoolWindow(pw)
+	mm.SetRecordedAll(disk.RangeAll)
+	mm.SetRecordedOfKind(disk.RangeKind)
+	mm.SetRecordingSource(disk.RangeKeys)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, recBase.Add(time.Hour))
+	ks := dynamicval.NewKnownSet()
+	ks.Freeze()
+	mm.SetInboundOrigin(ks, false)
+
+	mm.ServeExactPool(models.PoolKeyNone, p0Names)
+	reqStart, dcStart := mkPauseQueryLive("SELECT val FROM stage_items WHERE id = 10000 AND day = '2026-12-26'")
+	respStart, okStart, _, errStart := replayer.MatchForTest(ctx, zap.NewNop(), reqStart, mm, dcStart)
+	if errStart != nil || !okStart || respStart == nil {
+		t.Fatalf("app-start call failed: ok=%v err=%v", okStart, errStart)
+	}
+
+	mm.ServeExactTest("T1", nil)
+	mm.ReleaseExactTest("T1", recBase.Add(12*time.Second))
+	mm.ServeExactTest("T2", nil)
+	mm.ReleaseExactTest("T2", recBase.Add(24*time.Second))
+	mm.ServeExactPool("gap2", allNames)
+
+	reqP2, dcP2 := mkPauseQueryLive("SELECT val FROM stage_items WHERE id = 2000099 AND day = '2026-12-26'")
+	respP2, okP2, _, errP2 := replayer.MatchForTest(ctx, zap.NewNop(), reqP2, mm, dcP2)
+	if errP2 != nil || !okP2 || respP2 == nil || !strings.Contains(fmt.Sprintf("%v", respP2), "own-2000099") {
+		t.Fatalf("pause-2-only value must not be hidden by app-start index build, got ok=%v err=%v resp=%v", okP2, errP2, respP2)
+	}
+}
+
+func TestMySQL_DayOfWeek_5vs6_SameDay_JudgeAndAdmit(t *testing.T) {
+	recAt := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	sameMinute := dynamicval.Options{
+		FieldName:  "day_of_week",
+		RecordedAt: recAt,
+		Now:        recAt.Add(time.Minute),
+	}
+	v1, _, _ := dynamicval.MatchFieldValueVerdict("day_of_week", "5", "6", sameMinute)
+	if v1 != dynamicval.VerdictDifferent {
+		t.Fatalf("same-minute day_of_week 5->6: got verdict=%s, want different", v1)
+	}
+	if dynamicval.AdmitBareReceiptWriteDiffWithOptions("day_of_week", "5", "6", sameMinute) {
+		t.Fatal("same-minute day_of_week 5->6 must not be admitted on bare-receipt write list")
+	}
+	laterSameDay := dynamicval.Options{
+		FieldName:  "day_of_week",
+		RecordedAt: recAt,
+		Now:        recAt.Add(4 * time.Hour),
+	}
+	if dynamicval.AdmitBareReceiptWriteDiffWithOptions("day_of_week", "5", "6", laterSameDay) {
+		t.Fatal("later same-day day_of_week 5->6 must not be admitted on bare-receipt write list")
 	}
 }

@@ -5026,6 +5026,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 									return
 								}
 								ramCands := shapeMocks
+								shapeNarrowed := false
 								if len(ramCands) > 0 {
 									sbRes := tryMySQLShapeBucketRAM(ctx, logger, mockDb, gate, req, liveStatement, -1, liveReadsAttributes, decodeCtx, noiseEngine, userBodyNoise, opts, false, ramCands)
 									switch sbRes.outcome {
@@ -5046,13 +5047,14 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 										}
 									case mysqlShapeBucketNarrowed:
 										ramCands = sbRes.candidates
+										shapeNarrowed = true
 									}
 								}
 								for _, mk := range ramCands {
 									if mk == nil {
 										continue
 									}
-									if hasSG && sg.MockSpent(mk.Name) {
+									if hasSG && (!shapeNarrowed || isWriteCmd) && sg.MockSpent(mk.Name) {
 										continue
 									}
 									if !yield(mk) {
@@ -5100,6 +5102,8 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 								return
 							}
 							ramCands := execBucket
+							shapeNarrowed := false
+							isExecWrite := mysqlCommandIsWrite(req, decodeCtx)
 							sbRes := tryMySQLShapeBucketRAM(ctx, logger, mockDb, gate, req, liveExec.identity, liveExecParams, false, decodeCtx, noiseEngine, userBodyNoise, opts, false, ramCands)
 							switch sbRes.outcome {
 							case mysqlShapeBucketNeverRecorded:
@@ -5119,12 +5123,13 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 								}
 							case mysqlShapeBucketNarrowed:
 								ramCands = sbRes.candidates
+								shapeNarrowed = true
 							}
 							for _, mk := range ramCands {
 								if mk == nil {
 									continue
 								}
-								if hasSG && sg.MockSpent(mk.Name) {
+								if hasSG && (!shapeNarrowed || isExecWrite) && sg.MockSpent(mk.Name) {
 									continue
 								}
 								if !yield(mk) {
