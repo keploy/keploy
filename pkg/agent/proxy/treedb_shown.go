@@ -120,13 +120,14 @@ func (db *TreeDb) bootAppStartValues(
 	startCutoff time.Time,
 	hasSessionCalls, hasStagedAtStaging, hasCarryOver bool,
 	rulesGen uint64,
-	reusableViewID uint64,
+	viewID uint64,
 	isReusable func(*models.Mock) bool,
+	allowNoDataAck func(*models.Mock) bool,
 ) []*models.Mock {
 	if db == nil {
 		return nil
 	}
-	useCache := isReusable == nil || reusableViewID != 0
+	useCache := (isReusable == nil && allowNoDataAck == nil) || viewID != 0
 	var key treeBootKey
 	if useCache {
 		key = treeBootKey{
@@ -138,8 +139,8 @@ func (db *TreeDb) bootAppStartValues(
 			key.startCutoffSec = startCutoff.Unix()
 			key.startCutoffNSec = int32(startCutoff.Nanosecond())
 		}
-		if isReusable != nil {
-			key.reusableViewID = reusableViewID
+		if isReusable != nil || allowNoDataAck != nil {
+			key.reusableViewID = viewID
 		}
 		db.mu.RLock()
 		if db.bootCache != nil && db.bootCacheDelGen == db.delGen {
@@ -186,7 +187,7 @@ func (db *TreeDb) bootAppStartValues(
 			if kind != "" && mk.Kind != kind {
 				continue
 			}
-			if isLaterPauseAtCutoffFast(mk, startCutoff, false, false, false) {
+			if isLaterPauseAtCutoffWithAck(mk, startCutoff, false, false, false, false) {
 				continue
 			}
 			out = append(out, mk)
@@ -194,8 +195,9 @@ func (db *TreeDb) bootAppStartValues(
 		db.mu.RUnlock()
 	} else {
 		// Snapshot tree pointers under RLock and run all external exemption
-		// hooks (SessionCalls, StagedAtStaging, CarryOver, isReusable) outside
-		// db.mu so no store or rule callback ever runs under a cache lock.
+		// hooks (SessionCalls, StagedAtStaging, CarryOver, isReusable,
+		// allowNoDataAck) outside db.mu so no store or rule callback ever runs
+		// under a cache lock.
 		raw := make([]*models.Mock, 0, db.rbt.Size())
 		it := db.rbt.Iterator()
 		for it.Next() {
@@ -211,8 +213,9 @@ func (db *TreeDb) bootAppStartValues(
 		db.mu.RUnlock()
 		out = make([]*models.Mock, 0, len(raw))
 		for _, mk := range raw {
+			allowAck := allowNoDataAck == nil || allowNoDataAck(mk)
 			if !startCutoff.IsZero() && (isReusable == nil || !isReusable(mk)) &&
-				isLaterPauseAtCutoffFast(mk, startCutoff, hasSessionCalls, hasStagedAtStaging, hasCarryOver) {
+				isLaterPauseAtCutoffWithAck(mk, startCutoff, hasSessionCalls, hasStagedAtStaging, hasCarryOver, allowAck) {
 				continue
 			}
 			out = append(out, mk)
@@ -736,9 +739,17 @@ func (db *TreeDb) buildSharedShownLocked(key treeShownKey) {
 
 	checkLive := db.hasDeletes
 	sharesRest := func(mk *models.Mock) (shares, isWorker bool) {
-		if !appStartCutoff.IsZero() && !isReusableWorker(mk) &&
-			isLaterPauseAtCutoffFast(mk, appStartCutoff, hasSessionCalls, hasStagedAtStaging, hasCarryOver) {
-			return false, false
+		if !appStartCutoff.IsZero() && !isReusableWorker(mk) {
+			allowAck := inWorker(mk.Name)
+			if !allowAck && !key.windowed && poolSet != nil {
+				_, allowAck = poolSet[mk.Name]
+			}
+			if !allowAck && bgPool != nil && !mk.IsAsync() {
+				_, allowAck = bgPool[mk.Name]
+			}
+			if isLaterPauseAtCutoffWithAck(mk, appStartCutoff, hasSessionCalls, hasStagedAtStaging, hasCarryOver, allowAck) {
+				return false, false
+			}
 		}
 		if inWorker(mk.Name) {
 			return true, true

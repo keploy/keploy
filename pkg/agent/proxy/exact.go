@@ -9149,19 +9149,24 @@ func (m *MockManager) outsideTestPoolIn(v *exactView, kind models.Kind) (pool, a
 		if preFiltered {
 			rulesGen := models.MockRulesGeneration()
 			var reusableFn func(*models.Mock) bool
-			var reusableViewID uint64
+			var ackAllowFn func(*models.Mock) bool
+			var bootViewID uint64
 			if hasReusable {
 				reusableFn = v.isReusableWorkerMock
-				reusableViewID = v.viewID
+				bootViewID = v.viewID
+			}
+			if kind == "" || kind == models.HTTP || kind == models.HTTP2 {
+				ackAllowFn = v.allowsAppStartNoDataAck
+				bootViewID = v.viewID
 			}
 			if stTree != nil {
-				stVals = stTree.bootAppStartValues(kind, startCutoff, hasSessionCalls, hasStagedAtStaging, hasCarryOver, rulesGen, reusableViewID, reusableFn)
+				stVals = stTree.bootAppStartValues(kind, startCutoff, hasSessionCalls, hasStagedAtStaging, hasCarryOver, rulesGen, bootViewID, reusableFn, ackAllowFn)
 			}
 			if filtTree != nil {
-				filtVals = filtTree.bootAppStartValues(kind, startCutoff, hasSessionCalls, hasStagedAtStaging, hasCarryOver, rulesGen, reusableViewID, reusableFn)
+				filtVals = filtTree.bootAppStartValues(kind, startCutoff, hasSessionCalls, hasStagedAtStaging, hasCarryOver, rulesGen, bootViewID, reusableFn, ackAllowFn)
 			}
 			if unfiltTree != nil {
-				unfiltVals = unfiltTree.bootAppStartValues(kind, startCutoff, hasSessionCalls, hasStagedAtStaging, hasCarryOver, rulesGen, reusableViewID, reusableFn)
+				unfiltVals = unfiltTree.bootAppStartValues(kind, startCutoff, hasSessionCalls, hasStagedAtStaging, hasCarryOver, rulesGen, bootViewID, reusableFn, ackAllowFn)
 			}
 		} else {
 			if stTree != nil {
@@ -9197,7 +9202,7 @@ func (m *MockManager) outsideTestPoolIn(v *exactView, kind models.Kind) (pool, a
 				return
 			}
 			if !preFiltered && !startCutoff.IsZero() && (!hasReusable || !v.isReusableWorkerMock(mk)) &&
-				isLaterPauseAtCutoffFast(mk, startCutoff, hasSessionCalls, hasStagedAtStaging, hasCarryOver) {
+				isLaterPauseAtCutoffWithAck(mk, startCutoff, hasSessionCalls, hasStagedAtStaging, hasCarryOver, v.allowsAppStartNoDataAck(mk)) {
 				return
 			}
 			if checkServes && stTree != nil && !stTree.serves(mk) {
@@ -9416,6 +9421,13 @@ func isDefaultPoolKey(key string) bool {
 // isLaterPauseAtCutoffFast is isLaterPauseAtCutoff with pre-hoisted global
 // registry flags so hot loops avoid acquiring global RWMutex locks per mock.
 func isLaterPauseAtCutoffFast(mk *models.Mock, firstWindowStart time.Time, hasSessionCalls, hasStagedAtStaging, hasCarryOver bool) bool {
+	return isLaterPauseAtCutoffWithAck(mk, firstWindowStart, hasSessionCalls, hasStagedAtStaging, hasCarryOver, true)
+}
+
+// isLaterPauseAtCutoffWithAck is isLaterPauseAtCutoffFast where allowNoDataAck
+// controls whether a post-cutoff data-free SQS ack (isAppStartNoDataAck) is
+// exempted from later-pause hiding.
+func isLaterPauseAtCutoffWithAck(mk *models.Mock, firstWindowStart time.Time, hasSessionCalls, hasStagedAtStaging, hasCarryOver, allowNoDataAck bool) bool {
 	if mk == nil || firstWindowStart.IsZero() {
 		return false
 	}
@@ -9442,7 +9454,7 @@ func isLaterPauseAtCutoffFast(mk *models.Mock, firstWindowStart time.Time, hasSe
 			return false
 		}
 	}
-	if isAppStartNoDataAck(mk) {
+	if allowNoDataAck && isAppStartNoDataAck(mk) {
 		return false
 	}
 	if hasSessionCalls && mk.ServedAsSessionCall() {
@@ -9455,6 +9467,25 @@ func isLaterPauseAtCutoffFast(mk *models.Mock, firstWindowStart time.Time, hasSe
 		return false
 	}
 	return true
+}
+
+// allowsAppStartNoDataAck reports whether v reaches mk at app start so a
+// post-cutoff data-free SQS ack (isAppStartNoDataAck) may use the app-start
+// exemption. Recordings excluded from the app-start view (such as an unreached
+// placed worker entry whose place test has not opened yet, or a test's own
+// recording) are neither in v.workerSrc nor in v.pool nor in v.bg, so they
+// must remain hidden and refused at app start.
+func (v *exactView) allowsAppStartNoDataAck(mk *models.Mock) bool {
+	if v == nil || mk == nil || mk.Name == "" {
+		return false
+	}
+	if v.isWorker(mk.Name) {
+		return true
+	}
+	if _, ok := v.pool[mk.Name]; ok {
+		return true
+	}
+	return v.bg != nil && v.bg.inPool(mk.Name) && !mk.IsAsync()
 }
 
 // isLaterPauseAtCutoff reports whether mk is a timed per-test data recording
@@ -9485,7 +9516,11 @@ func (v *exactView) isLaterPauseAtAppStart(mk *models.Mock) bool {
 	if v == nil || !v.atAppStart || mk == nil || v.startSchedule.Len() == 0 {
 		return false
 	}
-	return isLaterPauseAtCutoff(mk, v.startSchedule.Window(0).Start)
+	return isLaterPauseAtCutoffWithAck(mk, v.startSchedule.Window(0).Start,
+		models.SessionCallsDeclared(),
+		models.StagedAtStagingRegistered(),
+		models.CarryOverRegistered(),
+		v.allowsAppStartNoDataAck(mk))
 }
 
 // isPostStartAtAppStart reports whether mk is a timed non-protocol-phase
@@ -10435,7 +10470,8 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 		if !windowed && !v.spendsAsPool(mk) {
 			outsideDoor = door
 		}
-		repeatAtStart := readV.atAppStart && isDefaultPoolKey(readV.poolKey) && readV.startSchedule.Len() > 0
+		repeatAtStart := readV.atAppStart && isDefaultPoolKey(readV.poolKey) && readV.startSchedule.Len() > 0 &&
+			(!v.spendsAsPool(mk) || mk.Kind != models.GENERIC)
 		hasCallerSeq := false
 		var callerSeq uint64
 		if g != nil && g.hasStartKeepSeq {

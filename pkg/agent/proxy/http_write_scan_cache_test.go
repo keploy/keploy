@@ -850,6 +850,7 @@ func TestHTTP_NotOwnedRecordingBefore_OpenPreservesExactAndRestage(t *testing.T)
 		t.Fatalf("NewDiskMocksWithBudget: %v", err)
 	}
 	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetIndexBudget(8 << 20)
 	disk.SetSortByReqTime()
 	disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
 
@@ -945,6 +946,7 @@ func TestExactPoolWindow_ExplicitBackgroundIndexParity(t *testing.T) {
 		t.Fatalf("NewDiskMocksWithBudget: %v", err)
 	}
 	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetIndexBudget(8 << 20)
 	disk.SetSortByReqTime()
 	disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
 
@@ -983,12 +985,8 @@ func TestExactPoolWindow_ExplicitBackgroundIndexParity(t *testing.T) {
 	if len(keys) == 0 {
 		t.Fatalf("ExtractWindowKeys returned empty for sample HTTP mock")
 	}
-	collect := func(explicit map[string]struct{}, hideStartup bool, startup map[string]bool, klist []string) []string {
+	collect := func(expPtr *map[string]struct{}, hideStartup bool, startup map[string]bool, klist []string) []string {
 		var out []string
-		var expPtr *map[string]struct{}
-		if explicit != nil {
-			expPtr = &explicit
-		}
 		pw.streamBackgroundRecordingsByKeysWithExplicit(context.Background(), models.HTTP, klist, 32, expPtr, hideStartup, startup, func(chunk []models.BackgroundRecording) bool {
 			for _, r := range chunk {
 				if r.Mock != nil {
@@ -1004,7 +1002,8 @@ func TestExactPoolWindow_ExplicitBackgroundIndexParity(t *testing.T) {
 	if got := collect(nil, false, nil, keys); len(got) != 0 {
 		t.Fatalf("nil explicit set returned %v, want empty", got)
 	}
-	if got := collect(map[string]struct{}{}, false, nil, keys); len(got) != 0 {
+	emptyExplicit := map[string]struct{}{}
+	if got := collect(&emptyExplicit, false, nil, keys); len(got) != 0 {
 		t.Fatalf("empty explicit set returned %v, want empty", got)
 	}
 
@@ -1016,20 +1015,20 @@ func TestExactPoolWindow_ExplicitBackgroundIndexParity(t *testing.T) {
 	}
 	startup := map[string]bool{"post-own-7": true}
 
-	gotAll := collect(explicit, false, startup, keys)
+	gotAll := collect(&explicit, false, startup, keys)
 	wantAll := []string{"post-own-7", "post-own-142"}
 	if len(gotAll) != len(wantAll) || gotAll[0] != wantAll[0] || gotAll[1] != wantAll[1] {
 		t.Fatalf("keyed explicit parity (hideStartup=false): got %v, want %v", gotAll, wantAll)
 	}
 
-	gotHide := collect(explicit, true, startup, keys)
+	gotHide := collect(&explicit, true, startup, keys)
 	wantHide := []string{"post-own-142"}
 	if len(gotHide) != len(wantHide) || gotHide[0] != wantHide[0] {
 		t.Fatalf("keyed explicit parity (hideStartup=true): got %v, want %v", gotHide, wantHide)
 	}
 
 	// 3. Unkeyed (len(keys)==0) scans only explicit recordings in GlobalIdx order.
-	gotUnkeyed := collect(explicit, false, startup, nil)
+	gotUnkeyed := collect(&explicit, false, startup, nil)
 	if len(gotUnkeyed) != len(wantAll) || gotUnkeyed[0] != wantAll[0] || gotUnkeyed[1] != wantAll[1] {
 		t.Fatalf("unkeyed explicit parity: got %v, want %v", gotUnkeyed, wantAll)
 	}

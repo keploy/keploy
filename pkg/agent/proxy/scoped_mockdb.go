@@ -1032,6 +1032,13 @@ func (s *scopedMockDb) InBackground(name string) bool {
 
 var _ integrations.BackgroundMember = (*scopedMockDb)(nil)
 
+// InBackgroundPool implements integrations.BackgroundPoolMember: the store's.
+func (s *scopedMockDb) InBackgroundPool(name string) bool {
+	return integrations.InBackgroundPool(s.MockMemDb, name)
+}
+
+var _ integrations.BackgroundPoolMember = (*scopedMockDb)(nil)
+
 // OwnsStartup forwards the store's integrations.StartupOwner answer.
 func (s *scopedMockDb) OwnsStartup(call integrations.CallRound, name string) bool {
 	return integrations.OwnsStartup(s.MockMemDb, call, name)

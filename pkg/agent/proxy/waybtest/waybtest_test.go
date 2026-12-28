@@ -115,7 +115,7 @@ func newRefAdapter(t *testing.T, faults refFaults) waybtest.Adapter {
 			if p.Kind != waybtest.CallChangedWrite.String() {
 				return false
 			}
-			// Fits=true for same worker; when fault-injecting F1/Q20 stealing,
+			// Fits=true for same worker; when fault-injecting cross-worker stealing,
 			// allow any non-filler worker recording to be stolen on repeat.
 			if faults.stealOtherOnAAB {
 				return p.Worker != "filler-worker"
