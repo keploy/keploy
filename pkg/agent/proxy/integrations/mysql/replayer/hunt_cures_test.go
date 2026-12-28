@@ -1170,13 +1170,22 @@ func TestMySQL_OutsidePureOKWriteWithoutDataServedAcrossClockAndKeyDrift(t *test
 		return mm
 	}
 
-	// All 5 pure-OK outside writes with drifted timestamps/seq/UUIDs MUST serve.
+	// Pure-OK INSERT with never-recorded plain-text payload ('v9' vs 'v1')
+	// must be refused, while clock-only INSERT, heartbeat UPDATE with seq,
+	// clock-moved DELETE, and UUID+clock prepared writes continue to serve.
+	{
+		reqBad, dcBad := mkAutoLearnQueryLive("INSERT INTO audit_events (actor, payload, created_at) VALUES ('svc-a', 'v9', '2026-12-26 12:07:00')")
+		dcBad.Database, dcBad.Username = "shop", "app"
+		if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), reqBad, mkMgr(recIns), dcBad); err != nil || (ok && resp != nil) {
+			t.Fatalf("ins_drifted_ts_payload: plain-OK INSERT with never-recorded text 'v9' must be refused, got ok=%v err=%v", ok, err)
+		}
+	}
 	for _, q := range []struct {
 		name string
 		mock *models.Mock
 		sql  string
 	}{
-		{"ins_drifted_ts_payload", recIns, "INSERT INTO audit_events (actor, payload, created_at) VALUES ('svc-a', 'v9', '2026-12-26 12:07:00')"},
+		{"ins_drifted_ts_only", recIns, "INSERT INTO audit_events (actor, payload, created_at) VALUES ('svc-a', 'v1', '2026-12-26 12:07:00')"},
 		{"upd_drifted_ts_seq", recUpd, "UPDATE worker_leases SET heartbeat_at = '2026-12-26 12:15:00', seq = 17 WHERE worker_id = 'w-1'"},
 		{"del_drifted_ts", recDel, "DELETE FROM stale_tokens WHERE expires_at < '2026-12-26 11:08:00' AND scope = 'boot'"},
 	} {
