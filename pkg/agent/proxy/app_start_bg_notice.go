@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
@@ -21,6 +22,84 @@ import (
 // with thousands of explicit worker mocks cannot trigger an unbounded O(N)
 // disk decode storm at startup.
 const maxAppStartDiskBgScan = 512
+
+// appStartBucketKey partitions app-start hidden background recordings by
+// protocol-native shape within a kind:
+//   - Mongo OP_MSG:  (op, collection)
+//   - Mongo OP_QUERY: ("$query", fullCollectionName)
+//   - HTTP / HTTP2:  (METHOD, path)
+type appStartBucketKey struct {
+	key1 string
+	key2 string
+}
+
+type appStartBgIndex struct {
+	stagingEpoch uint64
+	install      *backgroundInstall
+	view         *exactView
+	byKind       map[models.Kind]*appStartKindIndex
+}
+
+type appStartKindIndex struct {
+	buckets map[appStartBucketKey][]*appStartIndexedRec
+}
+
+type appStartIndexedRec struct {
+	mock *models.Mock
+	dest string
+
+	parseOnce sync.Once
+	parsed    *parsedRecAppStart
+}
+
+type parsedRecAppStart struct {
+	ok bool
+
+	// Mongo fields.
+	mongoOpMsg    bool
+	mongoDB       string
+	mongoOp       string
+	mongoColl     string
+	mongoFullColl string
+	mongoClean    map[string]any
+	mongoDocs     any
+	mongoSeqs     any
+
+	// HTTP / HTTP2 fields.
+	httpMethod     string
+	httpPath       string
+	httpQuery      url.Values
+	httpAuth       map[string]string
+	httpBody       string
+	httpBodyJSON   any
+	httpBodyJSONOK bool
+}
+
+type parsedLiveAppStartMiss struct {
+	kind      models.Kind
+	dest      string
+	bucketKey appStartBucketKey
+
+	// Mongo fields.
+	mongoOpMsg    bool
+	mongoDB       string
+	mongoOp       string
+	mongoColl     string
+	mongoFullColl string
+	mongoClean    map[string]any
+	mongoDocs     any
+	mongoSeqs     any
+
+	// HTTP / HTTP2 fields.
+	httpMethod     string
+	httpTarget     string
+	httpPath       string
+	httpQuery      url.Values
+	httpAuth       map[string]string
+	httpBody       string
+	httpBodyJSON   any
+	httpBodyJSONOK bool
+}
 
 // matchesAppStartHiddenBackground reports whether a miss filed before the
 // set's first test matches one of the set's later-pause background recordings
@@ -52,20 +131,32 @@ func (m *MockManager) matchesAppStartHiddenBackground(ctx context.Context, r *mo
 	}
 	liveNow := integrations.AppClockNow(m, wallNow)
 
+	live, ok := m.parseLiveAppStartMiss(kind, r)
+	if !ok {
+		return false
+	}
+
 	if in := m.background.Load(); in != nil {
-		for _, rec := range in.of(kind) {
-			if rec.Mock == nil || !m.isAppStartHiddenIn(v, rec.Mock) {
-				continue
-			}
-			if appStartHiddenBackgroundMatches(r, rec.Mock, liveNow) {
-				return true
+		if ki := m.getOrBuildAppStartBgKindIndex(v, in, kind); ki != nil {
+			for _, entry := range ki.buckets[live.bucketKey] {
+				if live.dest != "" && entry.dest != "" && !sameAppStartDestinationNormalized(live.dest, entry.dest) {
+					continue
+				}
+				recParsed := entry.loadParsed(m)
+				if recParsed == nil || !recParsed.ok {
+					continue
+				}
+				if appStartParsedMatches(live, entry.mock, recParsed, liveNow) {
+					return true
+				}
 			}
 		}
 	}
 	if pw := m.activeExactPoolWindow(); pw.isActiveFor(m) && ExactPoolKeyPagedKind(kind) {
+		diskKeys := live.diskWindowKeys()
 		matched := false
 		scanned := 0
-		pw.StreamBackgroundRecordingsByKeys(ctx, kind, nil, 64, func(name string) bool {
+		pw.StreamBackgroundRecordingsByKeys(ctx, kind, diskKeys, 64, func(name string) bool {
 			return m.IsExplicitWorkerOrStartup(name)
 		}, func(chunk []models.BackgroundRecording) bool {
 			for _, rec := range chunk {
@@ -76,7 +167,16 @@ func (m *MockManager) matchesAppStartHiddenBackground(ctx context.Context, r *mo
 					continue
 				}
 				scanned++
-				if appStartHiddenBackgroundMatches(r, rec.Mock, liveNow) {
+				recKey, ok := extractRecordedAppStartKey(rec.Mock)
+				if !ok || recKey != live.bucketKey {
+					continue
+				}
+				recDest := normalizeAppStartDest(appStartMockDestination(rec.Mock))
+				if live.dest != "" && recDest != "" && !sameAppStartDestinationNormalized(live.dest, recDest) {
+					continue
+				}
+				recParsed := m.parseRecordedAppStart(rec.Mock)
+				if recParsed != nil && recParsed.ok && appStartParsedMatches(live, rec.Mock, recParsed, liveNow) {
 					matched = true
 					return false
 				}
@@ -86,6 +186,427 @@ func (m *MockManager) matchesAppStartHiddenBackground(ctx context.Context, r *mo
 		return matched
 	}
 	return false
+}
+
+func (m *MockManager) getOrBuildAppStartBgKindIndex(v *exactView, in *backgroundInstall, kind models.Kind) *appStartKindIndex {
+	epoch := m.stagingEpoch.Load()
+	if cur := m.appStartBgIdx.Load(); cur != nil && cur.stagingEpoch == epoch && cur.install == in && cur.view == v {
+		if ki, ok := cur.byKind[kind]; ok {
+			return ki
+		}
+	}
+
+	m.appStartBgIdxMu.Lock()
+	defer m.appStartBgIdxMu.Unlock()
+
+	epoch = m.stagingEpoch.Load()
+	cur := m.appStartBgIdx.Load()
+	if cur != nil && cur.stagingEpoch == epoch && cur.install == in && cur.view == v {
+		if ki, ok := cur.byKind[kind]; ok {
+			return ki
+		}
+	}
+
+	recs := in.of(kind)
+	buckets := make(map[appStartBucketKey][]*appStartIndexedRec)
+	for _, rec := range recs {
+		if rec.Mock == nil || !m.isAppStartHiddenIn(v, rec.Mock) {
+			continue
+		}
+		key, ok := extractRecordedAppStartKey(rec.Mock)
+		if !ok {
+			continue
+		}
+		entry := &appStartIndexedRec{
+			mock: rec.Mock,
+			dest: normalizeAppStartDest(appStartMockDestination(rec.Mock)),
+		}
+		buckets[key] = append(buckets[key], entry)
+	}
+	ki := &appStartKindIndex{buckets: buckets}
+	m.appStartIndexBuilds.Add(1)
+
+	nextByKind := make(map[models.Kind]*appStartKindIndex, 4)
+	if cur != nil && cur.stagingEpoch == epoch && cur.install == in && cur.view == v {
+		for k, existing := range cur.byKind {
+			nextByKind[k] = existing
+		}
+	}
+	nextByKind[kind] = ki
+	m.appStartBgIdx.Store(&appStartBgIndex{
+		stagingEpoch: epoch,
+		install:      in,
+		view:         v,
+		byKind:       nextByKind,
+	})
+	return ki
+}
+
+func (e *appStartIndexedRec) loadParsed(m *MockManager) *parsedRecAppStart {
+	e.parseOnce.Do(func() {
+		e.parsed = m.parseRecordedAppStart(e.mock)
+	})
+	return e.parsed
+}
+
+func (m *MockManager) parseLiveAppStartMiss(kind models.Kind, r *models.MockMismatchReport) (*parsedLiveAppStartMiss, bool) {
+	if r == nil {
+		return nil, false
+	}
+	m.appStartLiveParses.Add(1)
+	dest := normalizeAppStartDest(r.Destination)
+	switch kind {
+	case models.Mongo:
+		raw := strings.TrimSpace(r.MatchBody)
+		if raw == "" {
+			raw = strings.TrimSpace(r.ReceivedReq)
+		}
+		if raw == "" {
+			return nil, false
+		}
+		liveBody, ok := decodeJSONUseNumber([]byte(raw))
+		if !ok {
+			return nil, false
+		}
+		liveMap, ok := liveBody.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		if liveCmd, hasCmd := liveMap["cmd"].(map[string]any); hasCmd {
+			liveClean := cleanMongoCommandMap(liveCmd)
+			liveDB, _ := liveClean["$db"].(string)
+			liveOp, liveColl := extractMongoOpAndCollection(liveClean)
+			if liveDB == "" || liveOp == "" || liveColl == "" || liveColl == "$cmd" {
+				return nil, false
+			}
+			return &parsedLiveAppStartMiss{
+				kind:       models.Mongo,
+				dest:       dest,
+				bucketKey:  appStartBucketKey{key1: liveOp, key2: liveColl},
+				mongoOpMsg: true,
+				mongoDB:    liveDB,
+				mongoOp:    liveOp,
+				mongoColl:  liveColl,
+				mongoClean: liveClean,
+				mongoDocs:  liveMap["docs"],
+				mongoSeqs:  liveMap["seqs"],
+			}, true
+		}
+		if liveFull, hasColl := liveMap["collection"].(string); hasColl {
+			if liveFull == "" || strings.HasSuffix(liveFull, ".$cmd") {
+				return nil, false
+			}
+			return &parsedLiveAppStartMiss{
+				kind:          models.Mongo,
+				dest:          dest,
+				bucketKey:     appStartBucketKey{key1: "$query", key2: liveFull},
+				mongoOpMsg:    false,
+				mongoFullColl: liveFull,
+				mongoClean:    cleanMongoCommandMap(asMap(liveMap["query"])),
+			}, true
+		}
+		return nil, false
+
+	case models.HTTP, models.HTTP2:
+		method, target, ok := parseHTTPMismatchSummary(r.ActualSummary)
+		if !ok {
+			return nil, false
+		}
+		lu, err := url.Parse(strings.TrimSpace(target))
+		if err != nil {
+			return nil, false
+		}
+		// Fail closed when live HTTP headers cannot be extracted from ReceivedReq
+		// so an unverified live call (e.g. carrying an auth/tenant header when
+		// ReceivedReq was not rendered) can never bypass login isolation.
+		liveHeaders, ok := extractLiveHTTPHeaders(r)
+		if !ok {
+			return nil, false
+		}
+		liveAuth := collectAppStartLoginHeaders(liveHeaders)
+		liveBody := extractLiveHTTPBody(r)
+		var liveBodyJSON any
+		var liveBodyJSONOK bool
+		if liveBody != "" {
+			liveBodyJSON, liveBodyJSONOK = decodeJSONUseNumber([]byte(liveBody))
+		}
+		upperMethod := strings.ToUpper(method)
+		return &parsedLiveAppStartMiss{
+			kind:           kind,
+			dest:           dest,
+			bucketKey:      appStartBucketKey{key1: upperMethod, key2: lu.Path},
+			httpMethod:     upperMethod,
+			httpTarget:     target,
+			httpPath:       lu.Path,
+			httpQuery:      lu.Query(),
+			httpAuth:       liveAuth,
+			httpBody:       liveBody,
+			httpBodyJSON:   liveBodyJSON,
+			httpBodyJSONOK: liveBodyJSONOK,
+		}, true
+
+	default:
+		return nil, false
+	}
+}
+
+func (live *parsedLiveAppStartMiss) diskWindowKeys() []string {
+	if live == nil {
+		return nil
+	}
+	var synth *models.Mock
+	switch live.kind {
+	case models.HTTP:
+		synth = &models.Mock{
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				ReqTimestampMock: time.Unix(1, 0),
+				HTTPReq: &models.HTTPReq{
+					Method: models.Method(live.httpMethod),
+					URL:    live.httpTarget,
+				},
+			},
+		}
+	case models.HTTP2:
+		synth = &models.Mock{
+			Kind: models.HTTP2,
+			Spec: models.MockSpec{
+				ReqTimestampMock: time.Unix(1, 0),
+				HTTP2Req: &models.HTTP2Req{
+					Method: models.Method(live.httpMethod),
+					URL:    live.httpTarget,
+				},
+			},
+		}
+	default:
+		return nil
+	}
+	keys, pinned, _ := integrations.ExtractWindowKeys(synth)
+	if pinned || len(keys) == 0 {
+		return nil
+	}
+	return keys
+}
+
+func extractRecordedAppStartKey(rec *models.Mock) (appStartBucketKey, bool) {
+	if rec == nil {
+		return appStartBucketKey{}, false
+	}
+	switch rec.Kind {
+	case models.Mongo:
+		if len(rec.Spec.MongoRequests) != 1 {
+			return appStartBucketKey{}, false
+		}
+		// Fail closed when the recorded MongoDB mock carries an authenticated user
+		// login: MockMismatchReport does not carry the live MongoDB connection user,
+		// so two distinct authenticated logins on the same $db must never collide.
+		if appStartMongoRecordedUser(rec.Spec.Metadata) != "" {
+			return appStartBucketKey{}, false
+		}
+		switch msg := rec.Spec.MongoRequests[0].Message.(type) {
+		case *models.MongoOpMessage:
+			if msg == nil {
+				return appStartBucketKey{}, false
+			}
+			for _, section := range msg.Sections {
+				if !strings.HasPrefix(section, "{ SectionSingle msg:") {
+					continue
+				}
+				payload, ok := extractMongoSectionSingle(section)
+				if !ok {
+					return appStartBucketKey{}, false
+				}
+				op, coll, ok := extractMongoOpCollFromJSON(payload)
+				if !ok {
+					recMap, okFull := extractRecordedMongoCanonical(rec.Spec.MongoRequests)
+					if !okFull {
+						return appStartBucketKey{}, false
+					}
+					recCmd, okCmd := recMap["cmd"].(map[string]any)
+					if !okCmd {
+						return appStartBucketKey{}, false
+					}
+					op, coll = extractMongoOpAndCollection(recCmd)
+				}
+				if op == "" || coll == "" || coll == "$cmd" {
+					return appStartBucketKey{}, false
+				}
+				return appStartBucketKey{key1: op, key2: coll}, true
+			}
+			return appStartBucketKey{}, false
+		case *models.MongoOpQuery:
+			if msg == nil || msg.FullCollectionName == "" || strings.HasSuffix(msg.FullCollectionName, ".$cmd") {
+				return appStartBucketKey{}, false
+			}
+			return appStartBucketKey{key1: "$query", key2: msg.FullCollectionName}, true
+		default:
+			return appStartBucketKey{}, false
+		}
+	case models.HTTP:
+		if rec.Spec.HTTPReq == nil {
+			return appStartBucketKey{}, false
+		}
+		method := strings.ToUpper(strings.TrimSpace(string(rec.Spec.HTTPReq.Method)))
+		path, ok := extractAppStartURLPath(rec.Spec.HTTPReq.URL)
+		if method == "" || !ok {
+			return appStartBucketKey{}, false
+		}
+		return appStartBucketKey{key1: method, key2: path}, true
+	case models.HTTP2:
+		if rec.Spec.HTTP2Req == nil {
+			return appStartBucketKey{}, false
+		}
+		method := strings.ToUpper(strings.TrimSpace(string(rec.Spec.HTTP2Req.Method)))
+		path, ok := extractAppStartURLPath(rec.Spec.HTTP2Req.URL)
+		if method == "" || !ok {
+			return appStartBucketKey{}, false
+		}
+		return appStartBucketKey{key1: method, key2: path}, true
+	default:
+		return appStartBucketKey{}, false
+	}
+}
+
+func (m *MockManager) parseRecordedAppStart(rec *models.Mock) *parsedRecAppStart {
+	if rec == nil {
+		return &parsedRecAppStart{}
+	}
+	m.appStartRecParses.Add(1)
+	switch rec.Kind {
+	case models.Mongo:
+		if len(rec.Spec.MongoRequests) == 0 || appStartMongoRecordedUser(rec.Spec.Metadata) != "" {
+			return &parsedRecAppStart{}
+		}
+		recMap, ok := extractRecordedMongoCanonical(rec.Spec.MongoRequests)
+		if !ok {
+			return &parsedRecAppStart{}
+		}
+		if recCmd, hasCmd := recMap["cmd"].(map[string]any); hasCmd {
+			recClean := cleanMongoCommandMap(recCmd)
+			recDB, _ := recClean["$db"].(string)
+			recOp, recColl := extractMongoOpAndCollection(recClean)
+			if recDB == "" || recOp == "" || recColl == "" || recColl == "$cmd" {
+				return &parsedRecAppStart{}
+			}
+			return &parsedRecAppStart{
+				ok:         true,
+				mongoOpMsg: true,
+				mongoDB:    recDB,
+				mongoOp:    recOp,
+				mongoColl:  recColl,
+				mongoClean: recClean,
+				mongoDocs:  recMap["docs"],
+				mongoSeqs:  recMap["seqs"],
+			}
+		}
+		if recFull, hasColl := recMap["collection"].(string); hasColl {
+			if recFull == "" || strings.HasSuffix(recFull, ".$cmd") {
+				return &parsedRecAppStart{}
+			}
+			return &parsedRecAppStart{
+				ok:            true,
+				mongoOpMsg:    false,
+				mongoFullColl: recFull,
+				mongoClean:    cleanMongoCommandMap(asMap(recMap["query"])),
+			}
+		}
+		return &parsedRecAppStart{}
+
+	case models.HTTP:
+		if rec.Spec.HTTPReq == nil {
+			return &parsedRecAppStart{}
+		}
+		return parseRecordedHTTPFields(
+			string(rec.Spec.HTTPReq.Method),
+			rec.Spec.HTTPReq.URL,
+			rec.Spec.HTTPReq.Header,
+			rec.Spec.HTTPReq.Body,
+		)
+
+	case models.HTTP2:
+		if rec.Spec.HTTP2Req == nil {
+			return &parsedRecAppStart{}
+		}
+		return parseRecordedHTTPFields(
+			string(rec.Spec.HTTP2Req.Method),
+			rec.Spec.HTTP2Req.URL,
+			rec.Spec.HTTP2Req.Headers,
+			rec.Spec.HTTP2Req.Body,
+		)
+
+	default:
+		return &parsedRecAppStart{}
+	}
+}
+
+func parseRecordedHTTPFields(method, rawURL string, headers map[string]string, body string) *parsedRecAppStart {
+	ru, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return &parsedRecAppStart{}
+	}
+	trimmedBody := strings.TrimSpace(body)
+	var bodyJSON any
+	var bodyJSONOK bool
+	if trimmedBody != "" {
+		bodyJSON, bodyJSONOK = decodeJSONUseNumber([]byte(trimmedBody))
+	}
+	return &parsedRecAppStart{
+		ok:             true,
+		httpMethod:     strings.ToUpper(strings.TrimSpace(method)),
+		httpPath:       ru.Path,
+		httpQuery:      ru.Query(),
+		httpAuth:       collectAppStartLoginHeaders(headers),
+		httpBody:       trimmedBody,
+		httpBodyJSON:   bodyJSON,
+		httpBodyJSONOK: bodyJSONOK,
+	}
+}
+
+func appStartParsedMatches(live *parsedLiveAppStartMiss, rec *models.Mock, recParsed *parsedRecAppStart, liveNow time.Time) bool {
+	if live == nil || rec == nil || recParsed == nil || !recParsed.ok {
+		return false
+	}
+	opts := dynamicval.Options{
+		RecordedAt: rec.Spec.ReqTimestampMock,
+		Now:        liveNow,
+	}
+	switch live.kind {
+	case models.Mongo:
+		if live.mongoOpMsg != recParsed.mongoOpMsg {
+			return false
+		}
+		if live.mongoOpMsg {
+			if live.mongoDB != recParsed.mongoDB || live.mongoOp != recParsed.mongoOp || live.mongoColl != recParsed.mongoColl {
+				return false
+			}
+			if !mongoValuesMatchWithClock("", recParsed.mongoClean, live.mongoClean, opts) {
+				return false
+			}
+			if !mongoOptionalSectionMatches("docs", recParsed.mongoDocs, live.mongoDocs, opts) {
+				return false
+			}
+			return mongoOptionalSectionMatches("seqs", recParsed.mongoSeqs, live.mongoSeqs, opts)
+		}
+		if live.mongoFullColl != recParsed.mongoFullColl {
+			return false
+		}
+		return mongoValuesMatchWithClock("", recParsed.mongoClean, live.mongoClean, opts)
+
+	case models.HTTP, models.HTTP2:
+		if live.httpMethod != recParsed.httpMethod || live.httpPath != recParsed.httpPath {
+			return false
+		}
+		if !httpAuthMapsEqual(live.httpAuth, recParsed.httpAuth) {
+			return false
+		}
+		if !httpQueryValuesMatch(live.httpQuery, recParsed.httpQuery, opts) {
+			return false
+		}
+		return httpParsedBodiesMatch(live, recParsed, opts)
+
+	default:
+		return false
+	}
 }
 
 func appStartBackgroundKind(protocol string) (models.Kind, bool) {
@@ -98,31 +619,6 @@ func appStartBackgroundKind(protocol string) (models.Kind, bool) {
 		return models.HTTP2, true
 	default:
 		return "", false
-	}
-}
-
-func appStartHiddenBackgroundMatches(r *models.MockMismatchReport, rec *models.Mock, liveNow time.Time) bool {
-	if r == nil || rec == nil {
-		return false
-	}
-	if recDest := appStartMockDestination(rec); r.Destination != "" && recDest != "" {
-		if !sameAppStartDestination(r.Destination, recDest) {
-			return false
-		}
-	}
-	opts := dynamicval.Options{
-		RecordedAt: rec.Spec.ReqTimestampMock,
-		Now:        liveNow,
-	}
-	switch rec.Kind {
-	case models.Mongo:
-		return appStartHiddenMongoMatches(r, rec, opts)
-	case models.HTTP:
-		return appStartHiddenHTTPMatches(r, rec, opts)
-	case models.HTTP2:
-		return appStartHiddenHTTP2Matches(r, rec, opts)
-	default:
-		return false
 	}
 }
 
@@ -151,9 +647,7 @@ func appStartMockDestination(rec *models.Mock) string {
 	return ""
 }
 
-func sameAppStartDestination(a, b string) bool {
-	na := normalizeAppStartDest(a)
-	nb := normalizeAppStartDest(b)
+func sameAppStartDestinationNormalized(na, nb string) bool {
 	if na == "" || nb == "" {
 		return true
 	}
@@ -210,77 +704,6 @@ func appStartMongoRecordedUser(meta map[string]string) string {
 		}
 	}
 	return ""
-}
-
-func appStartHiddenMongoMatches(r *models.MockMismatchReport, rec *models.Mock, opts dynamicval.Options) bool {
-	if len(rec.Spec.MongoRequests) == 0 {
-		return false
-	}
-	// Fail closed when the recorded MongoDB mock carries an authenticated user
-	// login: MockMismatchReport does not carry the live MongoDB connection user,
-	// so two distinct authenticated logins on the same $db must never collide.
-	if appStartMongoRecordedUser(rec.Spec.Metadata) != "" {
-		return false
-	}
-	raw := strings.TrimSpace(r.MatchBody)
-	if raw == "" {
-		raw = strings.TrimSpace(r.ReceivedReq)
-	}
-	if raw == "" {
-		return false
-	}
-	liveBody, ok := decodeJSONUseNumber([]byte(raw))
-	if !ok {
-		return false
-	}
-	liveMap, ok := liveBody.(map[string]any)
-	if !ok {
-		return false
-	}
-	recMap, ok := extractRecordedMongoCanonical(rec.Spec.MongoRequests)
-	if !ok {
-		return false
-	}
-
-	// OP_MSG shape: {"cmd": {"$db": ..., "<command>": "<collection>", ...}}
-	liveCmd, liveHasCmd := liveMap["cmd"].(map[string]any)
-	recCmd, recHasCmd := recMap["cmd"].(map[string]any)
-	if liveHasCmd && recHasCmd {
-		liveClean := cleanMongoCommandMap(liveCmd)
-		recClean := cleanMongoCommandMap(recCmd)
-		liveDB, _ := liveClean["$db"].(string)
-		recDB, _ := recClean["$db"].(string)
-		if liveDB == "" || recDB == "" || liveDB != recDB {
-			return false
-		}
-		liveOp, liveColl := extractMongoOpAndCollection(liveClean)
-		recOp, recColl := extractMongoOpAndCollection(recClean)
-		if liveOp == "" || liveColl == "" || liveColl == "$cmd" || liveOp != recOp || liveColl != recColl {
-			return false
-		}
-		if !mongoValuesMatchWithClock("", recClean, liveClean, opts) {
-			return false
-		}
-		// Compare optional document sequences (docs / seqs) if present on either side.
-		if !mongoOptionalSectionMatches("docs", recMap["docs"], liveMap["docs"], opts) {
-			return false
-		}
-		if !mongoOptionalSectionMatches("seqs", recMap["seqs"], liveMap["seqs"], opts) {
-			return false
-		}
-		return true
-	}
-
-	// Legacy OP_QUERY shape: {"collection": "<db>.<coll>", "query": {...}}
-	liveFull, liveHasColl := liveMap["collection"].(string)
-	recFull, recHasColl := recMap["collection"].(string)
-	if liveHasColl && recHasColl {
-		if liveFull == "" || liveFull != recFull || strings.HasSuffix(liveFull, ".$cmd") {
-			return false
-		}
-		return mongoValuesMatchWithClock("", cleanMongoCommandMap(asMap(recMap["query"])), cleanMongoCommandMap(asMap(liveMap["query"])), opts)
-	}
-	return false
 }
 
 func asMap(v any) map[string]any {
@@ -449,6 +872,14 @@ var appStartMongoCommands = []string{
 	"create", "drop", "bulkWrite",
 }
 
+var appStartMongoCommandPriority = func() map[string]int {
+	m := make(map[string]int, len(appStartMongoCommands))
+	for i, op := range appStartMongoCommands {
+		m[op] = i
+	}
+	return m
+}()
+
 func extractMongoOpAndCollection(cmd map[string]any) (string, string) {
 	for _, op := range appStartMongoCommands {
 		if v, ok := cmd[op]; ok {
@@ -458,6 +889,196 @@ func extractMongoOpAndCollection(cmd map[string]any) (string, string) {
 		}
 	}
 	return "", ""
+}
+
+// extractMongoOpCollFromJSON extracts the top-level MongoDB command and
+// collection string from an OP_MSG JSON document without allocating maps or
+// decoding nested subdocuments. Respects appStartMongoCommands priority order.
+func extractMongoOpCollFromJSON(raw string) (string, string, bool) {
+	n := len(raw)
+	pos := skipJSONSpaces(raw, 0)
+	if pos >= n || raw[pos] != '{' {
+		return "", "", false
+	}
+	pos++
+	bestOp, bestColl := "", ""
+	bestPrio := -1
+	for {
+		pos = skipJSONSpaces(raw, pos)
+		if pos >= n {
+			return "", "", false
+		}
+		if raw[pos] == '}' {
+			return bestOp, bestColl, bestOp != ""
+		}
+		if raw[pos] == ',' {
+			pos = skipJSONSpaces(raw, pos+1)
+			if pos >= n {
+				return "", "", false
+			}
+		}
+		if raw[pos] != '"' {
+			return "", "", false
+		}
+		key, nextPos, ok := scanJSONStringValue(raw, pos)
+		if !ok {
+			return "", "", false
+		}
+		pos = skipJSONSpaces(raw, nextPos)
+		if pos >= n || raw[pos] != ':' {
+			return "", "", false
+		}
+		pos = skipJSONSpaces(raw, pos+1)
+		if pos >= n {
+			return "", "", false
+		}
+		if prio, isCmd := appStartMongoCommandPriority[key]; isCmd && raw[pos] == '"' {
+			val, vNext, ok := scanJSONStringValue(raw, pos)
+			if !ok {
+				return "", "", false
+			}
+			if val != "" && (bestPrio < 0 || prio < bestPrio) {
+				bestOp, bestColl, bestPrio = key, val, prio
+				if bestPrio == 0 {
+					return bestOp, bestColl, true
+				}
+			}
+			pos = vNext
+			continue
+		}
+		vNext, ok := skipJSONValue(raw, pos)
+		if !ok {
+			return "", "", false
+		}
+		pos = vNext
+	}
+}
+
+func skipJSONSpaces(s string, pos int) int {
+	for pos < len(s) {
+		switch s[pos] {
+		case ' ', '\t', '\r', '\n':
+			pos++
+		default:
+			return pos
+		}
+	}
+	return pos
+}
+
+func scanJSONStringValue(s string, start int) (string, int, bool) {
+	if start >= len(s) || s[start] != '"' {
+		return "", start, false
+	}
+	hasEscape := false
+	for i := start + 1; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			hasEscape = true
+			i++
+			if i >= len(s) {
+				return "", start, false
+			}
+		case '"':
+			if !hasEscape {
+				return s[start+1 : i], i + 1, true
+			}
+			u, err := strconv.Unquote(s[start : i+1])
+			if err != nil {
+				return "", start, false
+			}
+			return u, i + 1, true
+		}
+	}
+	return "", start, false
+}
+
+func skipJSONValue(s string, pos int) (int, bool) {
+	if pos >= len(s) {
+		return pos, false
+	}
+	switch s[pos] {
+	case '"':
+		for i := pos + 1; i < len(s); i++ {
+			switch s[i] {
+			case '\\':
+				i++
+				if i >= len(s) {
+					return pos, false
+				}
+			case '"':
+				return i + 1, true
+			}
+		}
+		return pos, false
+	case '{', '[':
+		depth := 0
+		inStr := false
+		for i := pos; i < len(s); i++ {
+			c := s[i]
+			if inStr {
+				if c == '\\' {
+					i++
+					if i >= len(s) {
+						return pos, false
+					}
+					continue
+				}
+				if c == '"' {
+					inStr = false
+				}
+				continue
+			}
+			switch c {
+			case '"':
+				inStr = true
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					return i + 1, true
+				}
+			}
+		}
+		return pos, false
+	default:
+		i := pos
+		for i < len(s) {
+			switch s[i] {
+			case ',', '}', ']', ' ', '\t', '\r', '\n':
+				if i == pos {
+					return pos, false
+				}
+				return i, true
+			default:
+				i++
+			}
+		}
+		return i, i > pos
+	}
+}
+
+func extractAppStartURLPath(rawURL string) (string, bool) {
+	s := strings.TrimSpace(rawURL)
+	if strings.IndexByte(s, '%') >= 0 {
+		u, err := url.Parse(s)
+		if err != nil {
+			return "", false
+		}
+		return u.Path, true
+	}
+	if i := strings.IndexAny(s, "?#"); i >= 0 {
+		s = s[:i]
+	}
+	if idx := strings.Index(s, "://"); idx >= 0 {
+		rest := s[idx+3:]
+		if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+			return rest[slash:], true
+		}
+		return "", true
+	}
+	return s, true
 }
 
 // appStartNextField propagates the enclosing domain field name across
@@ -643,40 +1264,6 @@ func isAppStartLoginOrCredHeader(lowerKey string) bool {
 	return models.IsLoginWallHeader(lowerKey) || isAppStartCredentialHeader(lowerKey)
 }
 
-func appStartHiddenHTTPMatches(r *models.MockMismatchReport, rec *models.Mock, opts dynamicval.Options) bool {
-	if rec.Spec.HTTPReq == nil {
-		return false
-	}
-	method, target, ok := parseHTTPMismatchSummary(r.ActualSummary)
-	if !ok || !strings.EqualFold(method, string(rec.Spec.HTTPReq.Method)) {
-		return false
-	}
-	if !httpTargetsMatch(target, rec.Spec.HTTPReq.URL, opts) {
-		return false
-	}
-	if !httpAuthHeadersMatch(r, rec.Spec.HTTPReq.Header) {
-		return false
-	}
-	return httpBodiesMatch(r, rec.Spec.HTTPReq.Body, opts)
-}
-
-func appStartHiddenHTTP2Matches(r *models.MockMismatchReport, rec *models.Mock, opts dynamicval.Options) bool {
-	if rec.Spec.HTTP2Req == nil {
-		return false
-	}
-	method, target, ok := parseHTTPMismatchSummary(r.ActualSummary)
-	if !ok || !strings.EqualFold(method, string(rec.Spec.HTTP2Req.Method)) {
-		return false
-	}
-	if !httpTargetsMatch(target, rec.Spec.HTTP2Req.URL, opts) {
-		return false
-	}
-	if !httpAuthHeadersMatch(r, rec.Spec.HTTP2Req.Headers) {
-		return false
-	}
-	return httpBodiesMatch(r, rec.Spec.HTTP2Req.Body, opts)
-}
-
 func parseHTTPMismatchSummary(summary string) (method, target string, ok bool) {
 	s := strings.TrimSpace(summary)
 	m, rest, found := strings.Cut(s, " ")
@@ -694,16 +1281,7 @@ func parseHTTPMismatchSummary(summary string) (method, target string, ok bool) {
 	return m, rest, true
 }
 
-func httpTargetsMatch(liveTarget, recRaw string, opts dynamicval.Options) bool {
-	lu, errL := url.Parse(strings.TrimSpace(liveTarget))
-	ru, errR := url.Parse(strings.TrimSpace(recRaw))
-	if errL != nil || errR != nil {
-		return false
-	}
-	if lu.Path != ru.Path {
-		return false
-	}
-	lq, rq := lu.Query(), ru.Query()
+func httpQueryValuesMatch(lq, rq url.Values, opts dynamicval.Options) bool {
 	if len(lq) != len(rq) {
 		return false
 	}
@@ -725,16 +1303,7 @@ func httpTargetsMatch(liveTarget, recRaw string, opts dynamicval.Options) bool {
 	return true
 }
 
-func httpAuthHeadersMatch(r *models.MockMismatchReport, recHeaders map[string]string) bool {
-	// Fail closed when live HTTP headers cannot be extracted from ReceivedReq
-	// so an unverified live call (e.g. carrying an auth/tenant header when
-	// ReceivedReq was not rendered) can never bypass login isolation.
-	liveHeaders, ok := extractLiveHTTPHeaders(r)
-	if !ok {
-		return false
-	}
-	recNorm := collectAppStartLoginHeaders(recHeaders)
-	liveNorm := collectAppStartLoginHeaders(liveHeaders)
+func httpAuthMapsEqual(liveNorm, recNorm map[string]string) bool {
 	if len(recNorm) != len(liveNorm) {
 		return false
 	}
@@ -852,22 +1421,18 @@ func extractLiveHTTPBody(r *models.MockMismatchReport) string {
 	return ""
 }
 
-func httpBodiesMatch(r *models.MockMismatchReport, recBody string, opts dynamicval.Options) bool {
-	recBody = strings.TrimSpace(recBody)
-	liveBody := extractLiveHTTPBody(r)
-	if recBody == "" {
-		return liveBody == ""
+func httpParsedBodiesMatch(live *parsedLiveAppStartMiss, rec *parsedRecAppStart, opts dynamicval.Options) bool {
+	if rec.httpBody == "" {
+		return live.httpBody == ""
 	}
-	if liveBody == "" {
+	if live.httpBody == "" {
 		return false
 	}
-	if liveBody == recBody {
+	if live.httpBody == rec.httpBody {
 		return true
 	}
-	rb, okRec := decodeJSONUseNumber([]byte(recBody))
-	la, okLive := decodeJSONUseNumber([]byte(liveBody))
-	if okRec && okLive {
-		return mongoValuesMatchWithClock("", rb, la, opts)
+	if rec.httpBodyJSONOK && live.httpBodyJSONOK {
+		return mongoValuesMatchWithClock("", rec.httpBodyJSON, live.httpBodyJSON, opts)
 	}
 	return false
 }

@@ -600,3 +600,255 @@ func TestAppStartHiddenBackgroundNotice_MongoThreeForms(t *testing.T) {
 		})
 	}
 }
+
+func TestAppStartHiddenBackgroundNotice_Scale30kParseCount(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		proven string
+	}{
+		{name: "M0_unset", proven: ""},
+		{name: "M1_proven", proven: "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, tc.proven)
+			t0 := time.Date(2026, 12, 28, 1, 8, 50, 0, time.UTC)
+			recTS := t0.Add(3500 * time.Millisecond)
+			recEpoch := recTS.Unix()
+			liveAt := recTS.Add(62 * time.Second)
+			liveEpoch := liveAt.Unix()
+
+			t.Run("Mongo_30k_200_misses", func(t *testing.T) {
+				const totalRecs = 30000
+				bgMocks := make([]*models.Mock, 0, totalRecs)
+				// 29,999 later-pause hidden recordings spread across 300 distinct collections.
+				for i := 0; i < totalRecs-1; i++ {
+					coll := fmt.Sprintf("bulk_coll_%03d", i%300)
+					section := fmt.Sprintf(
+						`{ SectionSingle msg: {"find":"%s","filter":{"item":%d,"ts":{"$numberLong":"%d"}},"$db":"bgpoll"} }`,
+						coll, i, recEpoch,
+					)
+					bgMocks = append(bgMocks, &models.Mock{
+						Name: fmt.Sprintf("mock-bulk-%05d", i),
+						Kind: models.Mongo,
+						Spec: models.MockSpec{
+							Metadata:         map[string]string{"destAddr": "127.0.0.1:27019"},
+							ReqTimestampMock: recTS,
+							ResTimestampMock: recTS.Add(time.Millisecond),
+							MongoRequests: []models.MongoRequest{
+								{Message: &models.MongoOpMessage{Sections: []string{section}}},
+							},
+						},
+						TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest},
+					})
+				}
+				// 1 target later-pause hidden worker mock on findAndModify / ptw_endpoints.
+				bgMocks = append(bgMocks, bgPollWorkerMongoMock(
+					"mock-worker-target", recTS, "bgpoll", `"tenant":"acme"`, recEpoch,
+				))
+
+				p, mm := setupAppStartHiddenProxy(t, bgMocks)
+
+				// Fire 200 different misses at app start:
+				// - 198 misses for distinct unrecorded (op, collection) buckets -> Background=false
+				// - 1 miss hitting ptw_endpoints with wrong tenant -> Background=false
+				// - 1 miss hitting ptw_endpoints with matching tenant + moving clock -> Background=true
+				for i := 0; i < 198; i++ {
+					rep := &models.MockMismatchReport{
+						Protocol:      "MongoDB",
+						ActualSummary: fmt.Sprintf("find on unseen_coll_%03d", i),
+						Destination:   "127.0.0.1:27019",
+						MatchPhase:    models.MatchPhaseSchema,
+						MatchBody:     fmt.Sprintf(`{"cmd":{"$db":"bgpoll","find":"unseen_coll_%03d","filter":{"k":%d}}}`, i, i),
+						At:            liveAt,
+					}
+					p.BeginTestErrorCapture()
+					p.sendMockNotFoundErrorFrom(context.Background(),
+						models.NewMockMismatchError(fmt.Errorf("%w: %s", models.ErrNoMockMatched, rep.ActualSummary), rep),
+						0, 0, nil)
+					got, err := p.GetMockErrors(context.Background())
+					if err != nil || len(got) != 1 || got[0].Background || !got[0].CountsAgainstTest() {
+						t.Fatalf("unseen miss %d: got=(%+v, %v), want Background=false CountsAgainstTest=true", i, got, err)
+					}
+				}
+
+				repWrongTenant := &models.MockMismatchReport{
+					Protocol:      "MongoDB",
+					ActualSummary: "findAndModify on ptw_endpoints",
+					Destination:   "127.0.0.1:27019",
+					MatchPhase:    models.MatchPhaseSchema,
+					MatchBody:     bgPollLiveMatchBody("bgpoll", `"tenant":"other"`, 0, liveEpoch),
+					At:            liveAt,
+				}
+				p.BeginTestErrorCapture()
+				p.sendMockNotFoundErrorFrom(context.Background(),
+					models.NewMockMismatchError(fmt.Errorf("%w: %s", models.ErrNoMockMatched, repWrongTenant.ActualSummary), repWrongTenant),
+					0, 0, nil)
+				gotWrong, err := p.GetMockErrors(context.Background())
+				if err != nil || len(gotWrong) != 1 || gotWrong[0].Background || !gotWrong[0].CountsAgainstTest() {
+					t.Fatalf("wrong-tenant miss: got=(%+v, %v), want Background=false", gotWrong, err)
+				}
+
+				repMatch := &models.MockMismatchReport{
+					Protocol:      "MongoDB",
+					ActualSummary: "findAndModify on ptw_endpoints",
+					Destination:   "127.0.0.1:27019",
+					MatchPhase:    models.MatchPhaseSchema,
+					MatchBody:     bgPollLiveMatchBody("bgpoll", `"tenant":"acme"`, 0, liveEpoch),
+					At:            liveAt,
+				}
+				p.BeginTestErrorCapture()
+				p.sendMockNotFoundErrorFrom(context.Background(),
+					models.NewMockMismatchError(fmt.Errorf("%w: %s", models.ErrNoMockMatched, repMatch.ActualSummary), repMatch),
+					0, 0, nil)
+				gotMatch, err := p.GetMockErrors(context.Background())
+				if err != nil || len(gotMatch) != 1 || !gotMatch[0].Background || gotMatch[0].CountsAgainstTest() {
+					t.Fatalf("matching miss: got=(%+v, %v), want Background=true CountsAgainstTest=false", gotMatch, err)
+				}
+
+				if builds := mm.appStartIndexBuilds.Load(); builds != 1 {
+					t.Fatalf("Mongo 30k index builds = %d, want 1", builds)
+				}
+				if liveParses := mm.appStartLiveParses.Load(); liveParses != 200 {
+					t.Fatalf("Mongo 30k live parses = %d, want 200 (1 per miss)", liveParses)
+				}
+				if recParses := mm.appStartRecParses.Load(); recParses != 1 {
+					t.Fatalf("Mongo 30k recorded parses = %d, want 1 (only matching bucket, parsed once)", recParses)
+				}
+
+				// Staging a new generation invalidates the previous index so newly
+				// staged recordings are picked up and stale ones are forgotten.
+				nextMock := bgPollWorkerMongoMock("mock-worker-gen2", recTS, "bgpoll", `"tenant":"gen2"`, recEpoch)
+				mm.SeedBackgroundRecordings([]models.BackgroundRecording{{Mock: nextMock, Startup: false}})
+				mm.SetExplicitWorkerStartupMocks([]string{nextMock.Name})
+				mm.SetMocksWithWindow([]*models.Mock{nextMock}, nil, models.BaseTime, time.Now())
+				mm.ServeExactBackground(models.RecordedWithS12Routing, nil, []string{nextMock.Name})
+
+				repGen2 := &models.MockMismatchReport{
+					Protocol:      "MongoDB",
+					ActualSummary: "findAndModify on ptw_endpoints",
+					Destination:   "127.0.0.1:27019",
+					MatchPhase:    models.MatchPhaseSchema,
+					MatchBody:     bgPollLiveMatchBody("bgpoll", `"tenant":"gen2"`, 0, liveEpoch),
+					At:            liveAt,
+				}
+				p.BeginTestErrorCapture()
+				p.sendMockNotFoundErrorFrom(context.Background(),
+					models.NewMockMismatchError(fmt.Errorf("%w: %s", models.ErrNoMockMatched, repGen2.ActualSummary), repGen2),
+					0, 0, nil)
+				gotGen2, err := p.GetMockErrors(context.Background())
+				if err != nil || len(gotGen2) != 1 || !gotGen2[0].Background || gotGen2[0].CountsAgainstTest() {
+					t.Fatalf("gen2 miss: got=(%+v, %v), want Background=true", gotGen2, err)
+				}
+				if builds := mm.appStartIndexBuilds.Load(); builds != 2 {
+					t.Fatalf("Mongo gen2 index builds = %d, want 2", builds)
+				}
+			})
+
+			t.Run("HTTP_30k_200_misses", func(t *testing.T) {
+				const totalRecs = 30000
+				bgMocks := make([]*models.Mock, 0, totalRecs)
+				for i := 0; i < totalRecs-1; i++ {
+					bgMocks = append(bgMocks, &models.Mock{
+						Name: fmt.Sprintf("mock-http-bulk-%05d", i),
+						Kind: models.HTTP,
+						Spec: models.MockSpec{
+							Metadata:         map[string]string{"destAddr": "api.internal:8080"},
+							ReqTimestampMock: recTS,
+							ResTimestampMock: recTS.Add(time.Millisecond),
+							HTTPReq: &models.HTTPReq{
+								Method: models.Method("GET"),
+								URL:    fmt.Sprintf("http://api.internal:8080/bulk/ep-%03d?i=%d", i%300, i),
+								Header: map[string]string{"Host": "api.internal:8080"},
+							},
+						},
+						TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest},
+					})
+				}
+				bgMocks = append(bgMocks, &models.Mock{
+					Name: "mock-http-target",
+					Kind: models.HTTP,
+					Spec: models.MockSpec{
+						Metadata:         map[string]string{"destAddr": "api.internal:8080"},
+						ReqTimestampMock: recTS,
+						ResTimestampMock: recTS.Add(time.Millisecond),
+						HTTPReq: &models.HTTPReq{
+							Method: models.Method("GET"),
+							URL:    fmt.Sprintf("http://api.internal:8080/health?ts=%d", recEpoch),
+							Header: map[string]string{
+								"Host":          "api.internal:8080",
+								"Authorization": "Bearer worker-A",
+							},
+						},
+					},
+					TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest},
+				})
+
+				p, mm := setupAppStartHiddenProxy(t, bgMocks)
+
+				for i := 0; i < 198; i++ {
+					path := fmt.Sprintf("/unseen/path-%03d", i)
+					rep := &models.MockMismatchReport{
+						Protocol:      "HTTP",
+						ActualSummary: "GET " + path,
+						Destination:   "api.internal:8080",
+						MatchPhase:    models.MatchPhaseSchema,
+						ReceivedReq:   fmt.Sprintf("GET %s HTTP/1.1\r\nHost: api.internal:8080\r\n\r\n", path),
+						At:            liveAt,
+					}
+					p.BeginTestErrorCapture()
+					p.sendMockNotFoundErrorFrom(context.Background(),
+						models.NewMockMismatchError(fmt.Errorf("%w: %s", models.ErrNoMockMatched, rep.ActualSummary), rep),
+						0, 0, nil)
+					got, err := p.GetMockErrors(context.Background())
+					if err != nil || len(got) != 1 || got[0].Background || !got[0].CountsAgainstTest() {
+						t.Fatalf("HTTP unseen miss %d: got=(%+v, %v), want Background=false", i, got, err)
+					}
+				}
+
+				repWrongAuth := &models.MockMismatchReport{
+					Protocol:      "HTTP",
+					ActualSummary: fmt.Sprintf("GET /health?ts=%d", liveEpoch),
+					Destination:   "api.internal:8080",
+					MatchPhase:    models.MatchPhaseSchema,
+					ReceivedReq:   fmt.Sprintf("GET /health?ts=%d HTTP/1.1\r\nHost: api.internal:8080\r\nAuthorization: Bearer worker-B\r\n\r\n", liveEpoch),
+					At:            liveAt,
+				}
+				p.BeginTestErrorCapture()
+				p.sendMockNotFoundErrorFrom(context.Background(),
+					models.NewMockMismatchError(fmt.Errorf("%w: %s", models.ErrNoMockMatched, repWrongAuth.ActualSummary), repWrongAuth),
+					0, 0, nil)
+				gotWrong, err := p.GetMockErrors(context.Background())
+				if err != nil || len(gotWrong) != 1 || gotWrong[0].Background || !gotWrong[0].CountsAgainstTest() {
+					t.Fatalf("HTTP wrong-auth miss: got=(%+v, %v), want Background=false", gotWrong, err)
+				}
+
+				repMatch := &models.MockMismatchReport{
+					Protocol:      "HTTP",
+					ActualSummary: fmt.Sprintf("GET /health?ts=%d", liveEpoch),
+					Destination:   "api.internal:8080",
+					MatchPhase:    models.MatchPhaseSchema,
+					ReceivedReq:   fmt.Sprintf("GET /health?ts=%d HTTP/1.1\r\nHost: api.internal:8080\r\nAuthorization: Bearer worker-A\r\n\r\n", liveEpoch),
+					At:            liveAt,
+				}
+				p.BeginTestErrorCapture()
+				p.sendMockNotFoundErrorFrom(context.Background(),
+					models.NewMockMismatchError(fmt.Errorf("%w: %s", models.ErrNoMockMatched, repMatch.ActualSummary), repMatch),
+					0, 0, nil)
+				gotMatch, err := p.GetMockErrors(context.Background())
+				if err != nil || len(gotMatch) != 1 || !gotMatch[0].Background || gotMatch[0].CountsAgainstTest() {
+					t.Fatalf("HTTP matching miss: got=(%+v, %v), want Background=true", gotMatch, err)
+				}
+
+				if builds := mm.appStartIndexBuilds.Load(); builds != 1 {
+					t.Fatalf("HTTP 30k index builds = %d, want 1", builds)
+				}
+				if liveParses := mm.appStartLiveParses.Load(); liveParses != 200 {
+					t.Fatalf("HTTP 30k live parses = %d, want 200 (1 per miss)", liveParses)
+				}
+				if recParses := mm.appStartRecParses.Load(); recParses != 1 {
+					t.Fatalf("HTTP 30k recorded parses = %d, want 1 (only matching bucket, parsed once)", recParses)
+				}
+			})
+		})
+	}
+}
