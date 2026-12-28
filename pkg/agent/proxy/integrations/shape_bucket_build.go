@@ -94,13 +94,15 @@ type ShapeBucketIndex struct {
 	NumSlots           int
 	NumRecs            int
 
-	baseUnixSec        int64
-	nameSlab           string
-	recs               []ShapeBucketRecMeta
-	posUnsafe          []bool
-	posIsDate          []bool
-	posCaseInsensitive []bool
-	posIndexes         []shapeBucketPosIndex
+	baseUnixSec         int64
+	nameSlab            string
+	recs                []ShapeBucketRecMeta
+	posUnsafe           []bool
+	posPreferUUID       []bool
+	posUnclearRefusable []bool
+	posIsDate           []bool
+	posCaseInsensitive  []bool
+	posIndexes          []shapeBucketPosIndex
 
 	// Date positions (indexed by compact dateSlotOrdinal 0..len(datePosMap)-1).
 	datePosOrdinals []int // maps slot p -> ordinal in dateSlots/dateDayIndexes (-1 if not date)
@@ -224,14 +226,15 @@ type shapeBucketBuilder struct {
 	allHasData       bool
 	allEchoID        bool
 
-	nameSlab    strings.Builder
-	recs        []ShapeBucketRecMeta
-	posUnsafe   []bool
-	posIsDate   []bool
-	posSawUUID  []bool
-	posCaseSeen []uint8 // 0=unseen, 1=case-sensitive, 2=case-insensitive, 3=mixed(unsafe)
-	posHashes   [][]uint64
-	posRecIdxs  [][]uint32
+	nameSlab      strings.Builder
+	recs          []ShapeBucketRecMeta
+	posUnsafe     []bool
+	posPreferUUID []bool
+	posIsDate     []bool
+	posSawUUID    []bool
+	posCaseSeen   []uint8 // 0=unseen, 1=case-sensitive, 2=case-insensitive, 3=mixed(unsafe)
+	posHashes     [][]uint64
+	posRecIdxs    [][]uint32
 
 	datePosOrdinals []int
 	dateSlots       [][]ShapeBucketParsedDate
@@ -335,6 +338,7 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) {
 		b.hasSlots = true
 		b.numSlots = nSlots
 		b.posUnsafe = make([]bool, nSlots)
+		b.posPreferUUID = make([]bool, nSlots)
 		b.posIsDate = make([]bool, nSlots)
 		b.posSawUUID = make([]bool, nSlots)
 		b.posCaseSeen = make([]uint8, nSlots)
@@ -371,6 +375,7 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) {
 		if sl.Class == ShapeBucketSlotDate {
 			b.posIsDate[p] = true
 			b.posUnsafe[p] = true
+			b.posPreferUUID[p] = false
 			// Drop any earlier non-date hashes on this slot to reclaim RAM.
 			if len(b.posHashes[p]) > 0 {
 				b.totalBytes -= int64(len(b.posHashes[p])) * 12
@@ -400,7 +405,7 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) {
 			setDateAt(ord, recIdx, pd)
 			continue
 		}
-		if b.posUnsafe[p] {
+		if b.posUnsafe[p] && !b.posPreferUUID[p] {
 			continue
 		}
 		if !sl.IsNullOrAbsent {
@@ -414,6 +419,7 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) {
 				// safely match earlier case-sensitive hashes, so downgrade to
 				// posUnsafe to guarantee Condition (a) parity.
 				b.posUnsafe[p] = true
+				b.posPreferUUID[p] = false
 				if len(b.posHashes[p]) > 0 {
 					b.totalBytes -= int64(len(b.posHashes[p])) * 12
 					b.posHashes[p] = nil
@@ -427,17 +433,28 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) {
 			b.posSawUUID[p] = true
 		}
 		if !safe {
-			b.posUnsafe[p] = true
-			if len(b.posHashes[p]) > 0 {
-				b.totalBytes -= int64(len(b.posHashes[p])) * 12
-				b.posHashes[p] = nil
-				b.posRecIdxs[p] = nil
+			if sawUUID {
+				// Downgraded ONLY because UUID is unsafe in this view (reads
+				// OR writes): keep posUnsafe=true so unknown UUIDs open the
+				// bucket without refusing, while retaining a sorted UUID hash
+				// index so a RECORDED UUID always owns its recordings first.
+				b.posUnsafe[p] = true
+				b.posPreferUUID[p] = true
+			} else {
+				b.posUnsafe[p] = true
+				b.posPreferUUID[p] = false
+				if len(b.posHashes[p]) > 0 {
+					b.totalBytes -= int64(len(b.posHashes[p])) * 12
+					b.posHashes[p] = nil
+					b.posRecIdxs[p] = nil
+				}
+				continue
 			}
-			continue
 		}
 		h, ok := CanonicalShapeBucketHash(sl)
 		if !ok {
 			b.posUnsafe[p] = true
+			b.posPreferUUID[p] = false
 			if len(b.posHashes[p]) > 0 {
 				b.totalBytes -= int64(len(b.posHashes[p])) * 12
 				b.posHashes[p] = nil
@@ -480,20 +497,21 @@ func (b *shapeBucketBuilder) finalize(complete, truncated bool) *ShapeBucketInde
 	}
 
 	// Condition (b) + UUID view safety: retroactively downgrade any position
-	// that saw a UUID/ID token when uuidSafeNow() became false mid-cohort.
+	// that saw a UUID/ID token when uuidSafeNow() became false mid-cohort,
+	// keeping posPreferUUID=true so recorded UUIDs still own their recordings.
 	uuidSafe := b.uuidSafeNow()
 	if !uuidSafe {
 		for p := 0; p < b.numSlots; p++ {
 			if b.posSawUUID[p] && !b.posUnsafe[p] {
 				b.posUnsafe[p] = true
-				b.posHashes[p] = nil
-				b.posRecIdxs[p] = nil
+				b.posPreferUUID[p] = true
 			}
 		}
 	}
 
 	posIndexes := make([]shapeBucketPosIndex, b.numSlots)
 	var posCaseInsensitive []bool
+	var posPreferUUID []bool
 	var finalBytes int64
 	nameSlab := b.nameSlab.String()
 	finalBytes += int64(len(nameSlab))
@@ -501,10 +519,16 @@ func (b *shapeBucketBuilder) finalize(complete, truncated bool) *ShapeBucketInde
 	finalBytes += int64(len(b.undecidedRecs)) * 4
 
 	for p := 0; p < b.numSlots; p++ {
-		if b.posUnsafe[p] || len(b.posHashes[p]) == 0 {
+		if (b.posUnsafe[p] && !b.posPreferUUID[p]) || len(b.posHashes[p]) == 0 {
 			b.posHashes[p] = nil
 			b.posRecIdxs[p] = nil
 			continue
+		}
+		if b.posPreferUUID[p] {
+			if posPreferUUID == nil {
+				posPreferUUID = make([]bool, b.numSlots)
+			}
+			posPreferUUID[p] = true
 		}
 		if b.posCaseSeen[p] == 2 {
 			if posCaseInsensitive == nil {
@@ -573,6 +597,7 @@ func (b *shapeBucketBuilder) finalize(complete, truncated bool) *ShapeBucketInde
 		nameSlab:           nameSlab,
 		recs:               recs,
 		posUnsafe:          b.posUnsafe,
+		posPreferUUID:      posPreferUUID,
 		posIsDate:          b.posIsDate,
 		posCaseInsensitive: posCaseInsensitive,
 		posIndexes:         posIndexes,

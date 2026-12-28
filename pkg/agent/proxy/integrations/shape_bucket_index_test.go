@@ -429,6 +429,7 @@ func TestShapeBucketIndex_CondB_Rule0904PositionSafety(t *testing.T) {
 	// on unknown UUID, while measured/counter/request_id slots stay posUnsafe.
 	dataMocks := []*models.Mock{
 		makeTestRecMock("d-0", baseTS, map[string]string{"id": uuid1, "req": uuid2, "dur": "12ms"}),
+		makeTestRecMock("d-1", baseTS.Add(time.Second), map[string]string{"id": uuid2, "req": uuid1, "dur": "15ms"}),
 	}
 	dbData := newShapeBucketTestDB(dataMocks)
 	idxData, _, err := GetOrBuildShapeBucketIndex(context.Background(), dbData, ShapeBucketConfig{
@@ -658,9 +659,15 @@ func TestShapeBucketIndex_CondC_PerViewAndRandomParity(t *testing.T) {
 		}
 		got := curIdx.Query(live, ShapeBucketQueryOpts{Now: nowTS, AppZone: ist, LoginHash: 1, ExcludeOutside: excludeOut})
 		want := fullWalk(live, excludeOut, hideFn)
-		if len(want) == 0 {
-			if !got.NeverRecorded {
-				t.Fatalf("trial %d (start=%v exOut=%v id=%q email=%q): index did not return NeverRecorded, want empty (got %+v)",
+		wantWhole := fullWalk(live, false, hideFn)
+		if len(wantWhole) == 0 {
+			if !got.NeverRecorded || got.Status != ShapeBucketQueryNeverRecorded {
+				t.Fatalf("trial %d (start=%v exOut=%v id=%q email=%q): whole set empty must return NeverRecorded (got %+v)",
+					trial, useStart, excludeOut, id, email, got)
+			}
+		} else if len(want) == 0 {
+			if got.NeverRecorded || got.Status != ShapeBucketQueryNoneVisible {
+				t.Fatalf("trial %d (start=%v exOut=%v id=%q email=%q): outside-only match must return NoneVisible not NeverRecorded (got %+v)",
 					trial, useStart, excludeOut, id, email, got)
 			}
 		} else {
@@ -1854,21 +1861,17 @@ func TestShapeBucketIndex_CondC_FullRandomParityAllStatesReadsAndWrites(t *testi
 				}
 				live[1].IsNullOrAbsent = live[1].Value == ""
 
-				// Ground-truth full linear walk over visible recordings.
-				wantSet := make(map[string]struct{})
+				// Ground-truth full linear walk over whole set -> D6 UUID ownership -> visibility -> pause.
+				wholeSet := make(map[string]struct{})
+				uuidOwnedSet := make(map[string]struct{})
+				hLiveUUID, _ := CanonicalShapeBucketHash(live[0])
 				for _, m := range activeMocks {
 					if hideFn(m) {
 						continue
 					}
 					r := rowByName[m.Name]
-					if sc.excludeOutside && r.outside {
-						continue
-					}
-					if sc.presentPauseOnly && r.pauseIdx != sc.curPause {
-						continue
-					}
 					if r.undecided {
-						wantSet[m.Name] = struct{}{}
+						wholeSet[m.Name] = struct{}{}
 						continue
 					}
 					recSlots := []ShapeBucketSlot{
@@ -1889,14 +1892,52 @@ func TestShapeBucketIndex_CondC_FullRandomParityAllStatesReadsAndWrites(t *testi
 						}
 					}
 					if okAll {
-						wantSet[m.Name] = struct{}{}
+						wholeSet[m.Name] = struct{}{}
+						if !uuidSafe {
+							hRecUUID, _ := CanonicalShapeBucketHash(recSlots[0])
+							if hRecUUID == hLiveUUID {
+								uuidOwnedSet[m.Name] = struct{}{}
+							}
+						}
 					}
+				}
+				// D6: when live UUID is recorded (even on unsafe-UUID views),
+				// it owns its recordings strictly ahead of other UUIDs.
+				if !uuidSafe && len(uuidOwnedSet) > 0 {
+					wholeSet = uuidOwnedSet
+				}
+
+				visSet := make(map[string]struct{})
+				for nm := range wholeSet {
+					if sc.excludeOutside && rowByName[nm].outside {
+						continue
+					}
+					visSet[nm] = struct{}{}
+				}
+				wantSet := make(map[string]struct{})
+				for nm := range visSet {
+					if sc.presentPauseOnly && rowByName[nm].pauseIdx != sc.curPause {
+						continue
+					}
+					wantSet[nm] = struct{}{}
 				}
 
 				got := idx.Query(live, qOpts)
+				if len(wholeSet) == 0 {
+					if !got.NeverRecorded || got.Status != ShapeBucketQueryNeverRecorded {
+						t.Fatalf("trial %d: whole-set empty expected NeverRecorded, got %+v", trial, got)
+					}
+					continue
+				}
+				if len(visSet) == 0 {
+					if got.NeverRecorded || got.Status != ShapeBucketQueryNoneVisible {
+						t.Fatalf("trial %d: excluded-outside match expected NoneVisible (not NeverRecorded), got %+v", trial, got)
+					}
+					continue
+				}
 				if len(wantSet) == 0 {
-					if !got.NeverRecorded {
-						t.Fatalf("trial %d: expected NeverRecorded, got %+v", trial, got)
+					if got.NeverRecorded || got.Status != ShapeBucketQueryNoneInPresentPause {
+						t.Fatalf("trial %d: other-pause match expected NoneInPresentPause (not NeverRecorded), got %+v", trial, got)
 					}
 					continue
 				}

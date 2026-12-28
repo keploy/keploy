@@ -3,7 +3,6 @@ package integrations
 import (
 	"context"
 	"math"
-	"sort"
 	"sync/atomic"
 )
 
@@ -34,16 +33,15 @@ const (
 // shapeBucketRankKey is a pure value key (zero pointers, zero raw live dates)
 // for a Layer-2 date-ordered giant-bucket claim entry.
 type shapeBucketRankKey struct {
-	bucketSig          [32]byte
-	liveDateHash       uint64
-	liveDayUTC         int32
-	appZoneKey         string
-	loginHash          uint64
-	curPause           int16
-	hasCurPause        bool
-	presentPauseOnly   bool
-	excludeOut         bool
-	rejectDateMismatch bool
+	bucketSig        [32]byte
+	liveDateHash     uint64
+	liveDayUTC       int32
+	appZoneKey       string
+	loginHash        uint64
+	curPause         int16
+	hasCurPause      bool
+	presentPauseOnly bool
+	excludeOut       bool
 }
 
 type shapeBucketRankEntry struct {
@@ -59,63 +57,28 @@ type shapeBucketRankCall struct {
 }
 
 func (idx *ShapeBucketIndex) buildRankEntryCandidates(liveSlots []ShapeBucketSlot, opts ShapeBucketQueryOpts) []uint32 {
-	type matchedRange struct {
-		recIdxs []uint32
+	resolved := idx.resolveWholeSetCandidates(liveSlots, opts)
+	if resolved.wholeSetEmpty {
+		return nil
 	}
-	var ranges []matchedRange
-	for p := 0; p < idx.NumSlots; p++ {
-		if idx.posUnsafe[p] || idx.posIsDate[p] || p >= len(liveSlots) {
-			continue
-		}
-		liveSl := liveSlots[p]
-		safe, _ := isShapeBucketSlotSafe(liveSl, idx.UUIDSafeInView)
-		if !safe {
-			continue
-		}
-		h, ok := idx.canonicalQuerySlotHash(p, liveSl)
-		if !ok {
-			continue
-		}
-		pi := &idx.posIndexes[p]
-		lo, hi := findHashRange(pi.hashes, h)
-		if lo == hi {
-			if len(idx.undecidedRecs) == 0 {
-				return nil
-			}
-			return idx.filterVisibleRecs(idx.undecidedRecs, opts)
-		}
-		ranges = append(ranges, matchedRange{recIdxs: pi.recIdxs[lo:hi]})
-	}
-
 	var cur []uint32
-	if len(ranges) == 0 {
+	if resolved.allRecs {
 		cur = make([]uint32, 0, idx.NumRecs)
 		for i := 0; i < idx.NumRecs; i++ {
-			if !idx.recMatchesOpts(uint32(i), opts) {
-				continue
+			if idx.recMatchesOpts(uint32(i), opts) {
+				cur = append(cur, uint32(i))
 			}
-			cur = append(cur, uint32(i))
 		}
 	} else {
-		sort.Slice(ranges, func(i, j int) bool {
-			return len(ranges[i].recIdxs) < len(ranges[j].recIdxs)
-		})
-		cur = ranges[0].recIdxs
-		for ri := 1; ri < len(ranges) && len(cur) > 0; ri++ {
-			cur = intersectSortedUint32(cur, ranges[ri].recIdxs)
+		cur = make([]uint32, 0, len(resolved.cands))
+		for _, ri := range resolved.cands {
+			if idx.recMatchesOpts(ri, opts) {
+				cur = append(cur, ri)
+			}
 		}
-		if len(idx.undecidedRecs) > 0 {
-			cur = unionSortedUint32(cur, idx.undecidedRecs)
-		}
-		if opts.ExcludeOutside || (opts.PresentPauseOnly && opts.HasCurPause && opts.CurPause >= 0) {
-			cur = idx.filterVisibleRecs(cur, opts)
-		}
-		cp := make([]uint32, len(cur))
-		copy(cp, cur)
-		cur = cp
 	}
 	liveDates := idx.parseLiveDates(liveSlots)
-	cur = idx.filterDateMismatches(cur, liveDates, opts)
+	cur, _ = idx.filterDatesBySharedJudge(cur, liveSlots, liveDates, opts)
 	idx.sortCandidatesInPlace(cur, liveDates, opts)
 	return cur
 }
@@ -133,16 +96,15 @@ func (idx *ShapeBucketIndex) getOrBuildRankEntry(
 		curPause = int16(opts.CurPause)
 	}
 	rk := shapeBucketRankKey{
-		bucketSig:          bucketSig,
-		liveDateHash:       ldHash,
-		liveDayUTC:         liveDay,
-		appZoneKey:         appZoneValueKey(opts.AppZone, opts.Now),
-		loginHash:          opts.LoginHash,
-		curPause:           curPause,
-		hasCurPause:        opts.HasCurPause,
-		presentPauseOnly:   opts.PresentPauseOnly,
-		excludeOut:         opts.ExcludeOutside,
-		rejectDateMismatch: opts.RejectDateMismatch,
+		bucketSig:        bucketSig,
+		liveDateHash:     ldHash,
+		liveDayUTC:       liveDay,
+		appZoneKey:       appZoneValueKey(opts.AppZone, opts.Now),
+		loginHash:        opts.LoginHash,
+		curPause:         curPause,
+		hasCurPause:      opts.HasCurPause,
+		presentPauseOnly: opts.PresentPauseOnly,
+		excludeOut:       opts.ExcludeOutside,
 	}
 
 	idx.rankMu.Lock()
