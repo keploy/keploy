@@ -71,8 +71,7 @@ func (m *MockManager) rangePerTestMocksWithKeyIn(v *exactView, ix *integrations.
 		}
 		return nil
 	}
-	teardown, tdCursor, tdBG := m.exactFromStartupForPerTest(v, "")
-	for _, mk := range v.keepPerTestFromShown(v.shownOf(tree, ""), teardown, tdCursor, tdBG, false) {
+	for _, mk := range m.exactPerTestRestIn(v, "", tree, "") {
 		if under(mk) && !fn(mk) {
 			return nil
 		}
