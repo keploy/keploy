@@ -655,3 +655,93 @@ func TestGeneric_200NeverRecordedPlainReads_6000Equal_FastEqualsFull(t *testing.
 		t.Fatalf("200 concurrent plain Generic reads (unfiltered open-test) took %s (want <= %s)", elapsedUnf, maxWall)
 	}
 }
+
+// TestGeneric_OpenTest_200NeverRecordedReads_DoesNotStealOwnUnused checks
+// that with test 2 open and 5 own unused recordings
+// (READ own 1000002, 1700020..1700023), 200 concurrent never-recorded reads
+// (READ own 8900100..299) MUST all refuse (0/200 answered) and leave all 5 of
+// test 2's own unused recordings intact so test 2's own exact calls still hit.
+func TestGeneric_OpenTest_200NeverRecordedReads_DoesNotStealOwnUnused(t *testing.T) {
+	for _, exactMode := range []bool{true, false} {
+		modeName := "M0_default"
+		if exactMode {
+			modeName = "M1_exact"
+		}
+		t.Run(modeName, func(t *testing.T) {
+			ctx := context.Background()
+			logger := zap.NewNop()
+			recDay := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+			liveDay := time.Date(2026, 12, 27, 14, 0, 0, 0, time.UTC)
+			windows := []models.TestWindow{
+				{TestCase: "test-1", Start: recDay.Add(10 * time.Second), End: recDay.Add(15 * time.Second)},
+				{TestCase: "test-2", Start: recDay.Add(30 * time.Second), End: recDay.Add(35 * time.Second)},
+			}
+			ownIDs := []string{"1000002", "1700020", "1700021", "1700022", "1700023"}
+			ownMocks := make([]*models.Mock, 0, len(ownIDs))
+			for i, id := range ownIDs {
+				m := makeTDSGenericMock(
+					"own-t2-"+id,
+					[]byte("READ own "+id+"\n"),
+					[]byte("own-"+id+"\n"),
+					recDay.Add(31*time.Second+time.Duration(i)*100*time.Millisecond),
+					map[string]string{"type": "mocks", "connID": "1"},
+					models.LifetimePerTest,
+				)
+				m.TestModeInfo.IsFiltered = true
+				ownMocks = append(ownMocks, m)
+			}
+			bg := []*models.Mock{
+				makeTDSGenericMock("bg-r-1", []byte("READ own 1500001\n"), []byte("own-1500001\n"), recDay.Add(18*time.Second), map[string]string{"type": "config", "connID": "1"}, models.LifetimeSession),
+			}
+
+			mm := proxy.NewMockManager(nil, nil, logger)
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(exactMode)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveDay, true })
+			mm.SeedRecordedWindows(windows)
+			mm.SetMocksWithWindow(ownMocks, bg, models.BaseTime, liveDay.Add(time.Hour))
+			if exactMode {
+				mm.ServeExactBackground(models.RecordedWithS12Routing, []string{"bg-r-1"}, nil)
+				mm.ServeExactTest("test-2", ownMocks)
+			}
+
+			const callers = 200
+			var wg sync.WaitGroup
+			var answered, errs atomic.Int32
+			for i := 0; i < callers; i++ {
+				wg.Add(1)
+				go func(id int) {
+					defer wg.Done()
+					live := []byte(fmt.Sprintf("READ own %d\n", 8900100+id))
+					ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{live}, mm)
+					if err != nil {
+						errs.Add(1)
+						return
+					}
+					if ok {
+						answered.Add(1)
+					}
+				}(i)
+			}
+			wg.Wait()
+			if errs.Load() != 0 || answered.Load() != 0 {
+				t.Fatalf("open-test 200 never-recorded reads stole own recordings: answered=%d errs=%d (want 0/0)", answered.Load(), errs.Load())
+			}
+			// Verify all 5 own recordings of test 2 remain intact and answer their exact calls.
+			for _, id := range ownIDs {
+				ok, resps, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("READ own " + id + "\n")}, mm)
+				if err != nil || !ok || len(resps) == 0 {
+					t.Fatalf("test-2 own recording %s lost or unanswered after never-recorded burst: ok=%v err=%v", id, ok, err)
+				}
+				gotBytes, decErr := base64.StdEncoding.DecodeString(resps[0].Message[0].Data)
+				if decErr != nil {
+					gotBytes = []byte(resps[0].Message[0].Data)
+				}
+				want := "own-" + id + "\n"
+				if string(gotBytes) != want {
+					t.Fatalf("test-2 own recording %s got %q, want %q", id, string(gotBytes), want)
+				}
+			}
+		})
+	}
+}
