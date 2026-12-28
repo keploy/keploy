@@ -907,7 +907,7 @@ var _ = fmt.Sprintf
 var mysqlShapeBucketMinRAMBucket atomic.Int32
 
 func init() {
-	mysqlShapeBucketMinRAMBucket.Store(257)
+	mysqlShapeBucketMinRAMBucket.Store(16)
 }
 
 func loadMySQLShapeBucketIndex(ctx context.Context, db integrations.MockMemDb, cfg integrations.ShapeBucketConfig) (*integrations.ShapeBucketIndex, bool) {
@@ -1133,7 +1133,7 @@ func mysqlRunShapeBucketQuery(
 			if m == nil {
 				return true
 			}
-			if m.TestModeInfo.Lifetime == models.LifetimeConnection {
+			if m.TestModeInfo.Lifetime == models.LifetimeSession || m.TestModeInfo.Lifetime == models.LifetimeConnection {
 				return false
 			}
 			at := models.PlaceOf(m)
@@ -1162,7 +1162,12 @@ func mysqlRunShapeBucketQuery(
 	}
 
 	now := integrations.AppClockNow(mockDb, time.Now())
-	curPause, _, hasCurPause := integrations.CurrentPauseIndex(mockDb)
+	curPause, sched, hasCurPause := integrations.CurrentPauseIndex(mockDb)
+	var openWin models.TestWindow
+	hasOpenWin := !outside && hasCurPause && sched != nil && curPause >= 0 && curPause < sched.Len()
+	if hasOpenWin {
+		openWin = sched.Window(curPause)
+	}
 	appZone := integrations.AppZoneOf(ctx)
 	baseOpts := dynamicval.Options{
 		Now:     now,
@@ -1412,8 +1417,12 @@ func mysqlRunShapeBucketQuery(
 	}
 	if res.GiantBucket {
 		if !isWrite {
-			for _, sl := range liveSlots {
-				if sl.Class == integrations.ShapeBucketSlotUnsafe {
+			for p, sl := range liveSlots {
+				if idx.PosDroppedForSize(p) {
+					return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
+				}
+				if (sl.Class == integrations.ShapeBucketSlotUnsafe || idx.PosUnsafe(p)) &&
+					!mysqlGiantReadSlotIsCalendarOrBootUUID(req, liveSQL, liveParams, p, sl, atAppStart) {
 					return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 				}
 			}
@@ -1482,6 +1491,13 @@ func mysqlRunShapeBucketQuery(
 			m := hydrateOne(name)
 			if m == nil {
 				return integrations.ShapeBucketClaimSkipCaller, nil
+			}
+			if !allowAnyPause && !outside && hasCurPause && int(meta.PauseIdx) == curPause+1 {
+				at := models.PlaceOf(m)
+				if !hasOpenWin || openWin.Start.IsZero() || openWin.End.IsZero() || at.IsZero() || at.Before(openWin.Start) || at.After(openWin.End) {
+					skippedLaterPause++
+					return integrations.ShapeBucketClaimSkipCaller, nil
+				}
 			}
 			sawCandidate = true
 			if !isWrite {
@@ -1589,11 +1605,16 @@ func mysqlRunShapeBucketQuery(
 			if !idx.AllAnswersHaveData && !claimRes.Won && claimErr == nil && served == nil &&
 				(claimRes.Outcome == integrations.ShapeBucketClaimOutcomeAllSpent ||
 					claimRes.Outcome == integrations.ShapeBucketClaimOutcomeNoCandidates ||
-					claimRes.Outcome == integrations.ShapeBucketClaimOutcomeSkippedAll) {
-				// Present pause has no matching bare-OK writes left: wrap once
-				// to the front in recorded order via non-consuming repeatable
-				// lookup so lock renewals keep answering past the recorded count.
-				allowAnyPause = true
+					claimRes.Outcome == integrations.ShapeBucketClaimOutcomeSkippedAll ||
+					(!outside && claimRes.Outcome == integrations.ShapeBucketClaimOutcomeWindowEnded && !sawCandidate && skippedLaterPause > 0)) {
+				// Present pause (or pauses <= curPause+1 in an open test) has no
+				// unspent matching bare-OK writes left: wrap once to the front
+				// in recorded order via non-consuming repeatable lookup so lock
+				// renewals keep answering past the recorded count. In an open
+				// test keep allowAnyPause=false so strictly later pauses
+				// (> curPause+1) are never served.
+				allowAnyPause = outside
+				skippedLaterPause = 0
 				claimRes, claimErr = idx.ClaimNextOrderedDetailed(
 					ctx,
 					res.BucketSig,
@@ -2006,6 +2027,46 @@ func tryMySQLShapeBucketGiant(
 	return mysqlRunShapeBucketQuery(ctx, logger, mockDb, gate, req, liveSQL, liveParams, decodeCtx, isWrite, outside, opts.openTestName, opts.outsideSecondLook, opts.outsideSecondLookEval, subKind, viewTag, streamFn, streamResidentFn, hydrateOne)
 }
 
+func mysqlGiantReadSlotIsCalendarOrBootUUID(
+	req mysql.Request,
+	liveSQL string,
+	liveParams int,
+	slotIdx int,
+	sl integrations.ShapeBucketSlot,
+	atAppStart bool,
+) bool {
+	v := strings.TrimSpace(sl.Value)
+	if v == "" {
+		return false
+	}
+	if atAppStart && (looksLikeMySQLUUID36(v) || looksLikeMySQLRawBinary16(v)) {
+		return true
+	}
+	if isMySQLWeekdayName(v) {
+		return true
+	}
+	if !isMySQLPlainNonDateInt(v) {
+		return false
+	}
+	isExec := req.Header != nil && req.Header.Type == comStmtExecute
+	if !isExec {
+		return mysqlPlainIntSlotMayBeCalendarUnit(liveSQL, false, slotIdx, v, v)
+	}
+	nParams := liveParams
+	if ep, ok := req.Message.(*mysql.StmtExecutePacket); ok && ep != nil {
+		if nParams < 0 || nParams > len(ep.Parameters) {
+			nParams = len(ep.Parameters)
+		}
+	}
+	if nParams >= 0 && slotIdx < nParams {
+		return mysqlPlainIntSlotMayBeCalendarUnit(liveSQL, true, slotIdx, v, v)
+	}
+	if nParams >= 0 {
+		return mysqlPlainIntSlotMayBeCalendarUnit(liveSQL, false, slotIdx-nParams, v, v)
+	}
+	return false
+}
+
 func tryMySQLShapeBucketRAM(
 	ctx context.Context,
 	logger *zap.Logger,
@@ -2022,7 +2083,7 @@ func tryMySQLShapeBucketRAM(
 	outside bool,
 	ramBucket []*models.Mock,
 ) mysqlShapeBucketResult {
-	if len(ramBucket) < int(mysqlShapeBucketMinRAMBucket.Load()) {
+	if !integrations.WindowKindActive(mockDb, models.MySQL) && len(ramBucket) < int(mysqlShapeBucketMinRAMBucket.Load()) {
 		return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 	}
 	if !mysqlShapeBucketCommonEligible(mockDb, req, liveReadsAttributes, noiseEngine, userBodyNoise, opts) {
@@ -2035,6 +2096,8 @@ func tryMySQLShapeBucketRAM(
 		subKind = 3
 		viewTag = "open|ram"
 	}
+	shapeKeys := mysqlShapeRecordedSetKeys(req, liveSQL, decodeCtx)
+	winKeys := liveMySQLWindowKeys(req, decodeCtx)
 	var byName map[string]*models.Mock
 	ensureByName := func() map[string]*models.Mock {
 		if byName != nil {
@@ -2051,6 +2114,13 @@ func tryMySQLShapeBucketRAM(
 		return byName
 	}
 	streamFn := func(_ context.Context, shapeKey string, hasRedaction bool, visit func(m *models.Mock) bool) error {
+		usedWhole, rerr := mysqlStreamWholeRecordedSetForShape(mockDb, shapeKeys, shapeKey, hasRedaction, visit)
+		if rerr != nil {
+			return rerr
+		}
+		if usedWhole {
+			return nil
+		}
 		for _, m := range ramBucket {
 			if m == nil {
 				continue
@@ -2064,7 +2134,15 @@ func tryMySQLShapeBucketRAM(
 		return nil
 	}
 	hydrateOne := func(name string) *models.Mock {
-		return ensureByName()[name]
+		if m := ensureByName()[name]; m != nil {
+			return m
+		}
+		if len(winKeys) > 0 {
+			if m, err := integrations.HydrateWindowMockByName(mockDb, models.MySQL, winKeys, name); err == nil && m != nil {
+				return m
+			}
+		}
+		return nil
 	}
 	return mysqlRunShapeBucketQuery(ctx, logger, mockDb, gate, req, liveSQL, liveParams, decodeCtx, isWrite, outside, opts.openTestName, opts.outsideSecondLook, opts.outsideSecondLookEval, subKind, viewTag, streamFn, nil, hydrateOne)
 }
@@ -2072,15 +2150,19 @@ func tryMySQLShapeBucketRAM(
 type mysqlGiantStructNoMatchSlot struct{}
 
 type mysqlGiantStructNoMatchCache struct {
-	mu      sync.Mutex
-	entries map[string]bool
+	mu       sync.Mutex
+	armed    bool
+	entries  map[string]bool
+	inFlight map[string]chan struct{}
 }
 
 // mysqlGiantStructOnlyNoCandidate reports whether a giant off-heap cohort
 // matched ONLY on an AST structure / coarse window key (zero giant cohort on
 // exact or masked SQL) holds zero recordings whose SQL can match liveSQL via
 // masked literals, dynamic table rename, or reordered write columns. Checked
-// at most once per (staging generation, command, liveSQL) across all callers.
+// at most once per (staging generation, command, liveSQL) across all callers,
+// scanning the whole staged cohort (never caller-view filtered) without
+// holding cache.mu across store calls.
 func mysqlGiantStructOnlyNoCandidate(
 	mockDb integrations.MockMemDb,
 	req mysql.Request,
@@ -2109,27 +2191,77 @@ func mysqlGiantStructOnlyNoCandidate(
 	if liveID == "" {
 		return false
 	}
+	rootDb := unwrapMySQLRootMockDb(mockDb)
+	if rootDb == nil {
+		rootDb = mockDb
+	}
 	cacheKey := cmdType + "\x00" + foldKey(liveID)
 	var cache *mysqlGiantStructNoMatchCache
-	if v, ok := integrations.Keep(mockDb, mysqlGiantStructNoMatchSlot{}, func() any {
-		return &mysqlGiantStructNoMatchCache{entries: make(map[string]bool, 16)}
+	if v, ok := integrations.Keep(rootDb, mysqlGiantStructNoMatchSlot{}, func() any {
+		return &mysqlGiantStructNoMatchCache{
+			entries:  make(map[string]bool, 16),
+			inFlight: make(map[string]chan struct{}, 4),
+		}
 	}); ok {
 		if c, okC := v.(*mysqlGiantStructNoMatchCache); okC && c != nil {
-			integrations.WhenRestaged(mockDb, mysqlGiantStructNoMatchSlot{}, func() {
-				c.mu.Lock()
-				clear(c.entries)
-				c.mu.Unlock()
-			})
+			needArm := false
+			c.mu.Lock()
+			if !c.armed {
+				c.armed = true
+				needArm = true
+			}
+			c.mu.Unlock()
+			if needArm {
+				integrations.WhenRestaged(rootDb, mysqlGiantStructNoMatchSlot{}, func() {
+					c.mu.Lock()
+					clear(c.entries)
+					c.mu.Unlock()
+				})
+			}
 			cache = c
 		}
 	}
+	var doneCh chan struct{}
 	if cache != nil {
-		cache.mu.Lock()
-		if noMatch, hit := cache.entries[cacheKey]; hit {
+		for {
+			cache.mu.Lock()
+			if noMatch, hit := cache.entries[cacheKey]; hit {
+				cache.mu.Unlock()
+				return noMatch
+			}
+			if waitCh, busy := cache.inFlight[cacheKey]; busy {
+				cache.mu.Unlock()
+				<-waitCh
+				continue
+			}
+			doneCh = make(chan struct{})
+			cache.inFlight[cacheKey] = doneCh
 			cache.mu.Unlock()
-			return noMatch
+			break
 		}
-		defer cache.mu.Unlock()
+		defer func() {
+			cache.mu.Lock()
+			delete(cache.inFlight, cacheKey)
+			cache.mu.Unlock()
+			close(doneCh)
+		}()
+	}
+
+	genBefore, hasGen := integrations.RecordedSetGenOf(rootDb)
+	canCache := cache != nil && hasGen && genBefore != 0 && integrations.KeptGeneration(genBefore) && !integrations.CallViewMoved(mockDb)
+	publish := func(noMatch bool) {
+		if !canCache || integrations.CallViewMoved(mockDb) {
+			return
+		}
+		if genAfter, okAfter := integrations.RecordedSetGenOf(rootDb); !okAfter || genAfter != genBefore {
+			return
+		}
+		cache.mu.Lock()
+		if len(cache.entries) >= 256 {
+			clear(cache.entries)
+		}
+		cache.entries[cacheKey] = noMatch
+		cache.mu.Unlock()
 	}
 
 	// Fast 0-load check: if neither the shape bucket nor the normalized coarse
@@ -2147,33 +2279,28 @@ func mysqlGiantStructOnlyNoCandidate(
 	}
 	if len(probeKeys) > 0 {
 		anyKeyHit := false
-		usedIdx, rerr := integrations.RangeAllRecordedSetByKeys(mockDb, models.MySQL, probeKeys, func(_ string, _ func() (*models.Mock, error)) bool {
+		usedIdx, rerr := integrations.RangeAllRecordedSetByKeys(rootDb, models.MySQL, probeKeys, func(_ string, _ func() (*models.Mock, error)) bool {
 			anyKeyHit = true
 			return false
 		})
 		if rerr == nil && usedIdx && !anyKeyHit {
-			if cache != nil {
-				if len(cache.entries) >= 256 {
-					clear(cache.entries)
-				}
-				cache.entries[cacheKey] = true
-			}
+			publish(true)
 			return true
 		}
 	}
 
 	// Same column names on a different static table can still share coarseKey;
-	// do ONE shared scan over the structural off-heap keys checking distinct SQL.
+	// do ONE shared scan over the whole staged structural off-heap cohort
+	// (ignoring caller view filters) checking distinct SQL.
 	liveMasked := maskSQLLiterals(liveID)
 	liveFold := foldKey(liveID)
 	seenSQL := make(map[string]struct{}, 16)
 	foundPossible := false
-	sErr := integrations.StreamWindowOffHeapCohortPartitioned(
-		mockDb,
+	sErr := integrations.StreamWindowOffHeapCohortStaged(
+		rootDb,
 		models.MySQL,
 		mysqlWinKeys[2:],
 		256,
-		nil,
 		func(chunk []*models.Mock) bool {
 			for _, m := range chunk {
 				if m == nil || len(m.Spec.MySQLRequests) == 0 {
@@ -2217,15 +2344,10 @@ func mysqlGiantStructOnlyNoCandidate(
 			}
 			return true
 		},
-		nil,
-		nil,
 	)
 	noMatch := sErr == nil && !foundPossible
-	if cache != nil {
-		if len(cache.entries) >= 256 {
-			clear(cache.entries)
-		}
-		cache.entries[cacheKey] = noMatch
+	if sErr == nil {
+		publish(noMatch)
 	}
 	return noMatch
 }

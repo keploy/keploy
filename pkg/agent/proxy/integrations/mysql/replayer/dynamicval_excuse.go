@@ -4138,37 +4138,3 @@ func mysqlReqHasDateTimeWithSeconds(req mysql.Request, liveSQL string) bool {
 	}
 	return false
 }
-
-// mysqlReqHasUUIDSlot reports whether req carries a UUID literal or parameter.
-func mysqlReqHasUUIDSlot(req mysql.Request, liveSQL string) bool {
-	if req.Header == nil {
-		return false
-	}
-	switch req.Header.Type {
-	case comQuery:
-		q := liveSQL
-		if q == "" {
-			if qp, ok := req.Message.(*mysql.QueryPacket); ok && qp != nil {
-				q = qp.Query
-			}
-		}
-		if shape := extractQueryShape(q); shape != nil && shape.ok {
-			for _, lit := range shape.literals {
-				if looksLikeMySQLUUID36(unquoteSQLLiteral(lit)) {
-					return true
-				}
-			}
-		}
-	case comStmtExecute:
-		if ep, ok := req.Message.(*mysql.StmtExecutePacket); ok && ep != nil {
-			for _, param := range ep.Parameters {
-				if s, okS := rawMySQLParamOwnerText(param.Value); okS {
-					if looksLikeMySQLUUID36(s) || looksLikeMySQLRawBinary16(s) {
-						return true
-					}
-				}
-			}
-		}
-	}
-	return false
-}

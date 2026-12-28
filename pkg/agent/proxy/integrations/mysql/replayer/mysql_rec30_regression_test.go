@@ -1047,6 +1047,7 @@ func TestMySQL_BetweenTests_80InTestRowsBeforeFirstPause_1And200Callers(t *testi
 		)
 		m := mkPauseQueryMock(name, q, 0, 1, 0x0002, ts, nil)
 		m.Spec.Metadata["type"] = "mocks"
+		m.TestModeInfo.Lifetime = models.LifetimePerTest
 		m.TestModeInfo.SortOrder = int64(i + 1)
 		all = append(all, m)
 		allNames = append(allNames, name)

@@ -2851,7 +2851,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 						if !hasExactParamHit {
 							if sessSnap := getMySQLSessionShapeSnapshot(mockDb, opts.openTestName); sessSnap != nil && !sessSnap.hasUnnamedExec(nil) {
 								_, execBucket := sessSnap.lookup(mysqlOutsideIdxExecute, keyExecute+foldKey(liveExec.identity), nil)
-								if len(execBucket) >= int(mysqlShapeBucketMinRAMBucket.Load()) {
+								if integrations.WindowKindActive(mockDb, models.MySQL) || len(execBucket) >= int(mysqlShapeBucketMinRAMBucket.Load()) {
 									sessionShapeSnap = sessSnap
 									usedSessionShapePass = true
 									firstPass, windowPass = false, false
@@ -5487,7 +5487,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 				opts.probed == nil && opts.examined == nil && strictExact && !opts.exactOnly {
 				if sessSnap := getMySQLSessionShapeSnapshot(mockDb, opts.openTestName); sessSnap != nil && !sessSnap.hasUnnamedExec(nil) {
 					_, execBucket := sessSnap.lookup(mysqlOutsideIdxExecute, keyExecute+foldKey(liveExec.identity), nil)
-					if len(execBucket) >= int(mysqlShapeBucketMinRAMBucket.Load()) {
+					if integrations.WindowKindActive(mockDb, models.MySQL) || len(execBucket) >= int(mysqlShapeBucketMinRAMBucket.Load()) {
 						sessionShapeSnap = sessSnap
 						usedSessionShapePass = true
 						useShapeCands = true
@@ -6115,8 +6115,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 					excAppOnly := writeRepeatRefused || knownWrite
 					excCands := orderedCands
 					excLogger := logger
-					allowAppStartOrdinary := outside && isMySQLAtAppStart(mockDb) && !isMySQLScopedMockReplayWithoutExactView(mockDb) && !isMySQLLockTableSQL(liveStatement) &&
-						(mysqlCommandIsWrite(req, decodeCtx) || !mysqlReqHasUUIDSlot(req, liveStatement))
+					allowAppStartOrdinary := outside && isMySQLAtAppStart(mockDb) && !isMySQLScopedMockReplayWithoutExactView(mockDb) && !isMySQLLockTableSQL(liveStatement)
 					if outside {
 						excOwn = nil
 						excAppOnly = !allowAppStartOrdinary
@@ -7052,8 +7051,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 								excAppOnly := writeRepeatRefused || knownWrite
 								excCands := orderedCands
 								excLogger := logger
-								allowAppStartOrdinary := outside && isMySQLAtAppStart(mockDb) && !isMySQLScopedMockReplayWithoutExactView(mockDb) && !isMySQLLockTableSQL(liveStmtQuery) &&
-									(mysqlCommandIsWrite(req, decodeCtx) || !mysqlReqHasUUIDSlot(req, liveStmtQuery))
+								allowAppStartOrdinary := outside && isMySQLAtAppStart(mockDb) && !isMySQLScopedMockReplayWithoutExactView(mockDb) && !isMySQLLockTableSQL(liveStmtQuery)
 								if outside {
 									excOwn = nil
 									excAppOnly = !allowAppStartOrdinary
