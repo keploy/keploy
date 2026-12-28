@@ -1,17 +1,18 @@
-// Package waybtest provides a shared test-only harness for verifying Way-B
-// disk-window protocol halves (Aerospike, Kafka, Pulsar, SQS, ZooKeeper)
-// against three mandatory invariants:
-//   - Row (f): 200 changed writes over a >4,096 differing deferred cohort keep
-//     live heap growth flat (catching pointer-keyed decode cache leaks and
-//     full-cohort buffering).
-//   - Row (g): seeded randomized parity across >4,096 differing recordings
-//     comparing memory vs disk on Answered, MockName, Answer bytes, AND the
-//     exact sorted used-name set, while proving the streamed off-heap path
-//     actually executed (DiskMocks decode counter > 0, window kind active,
-//     deferred giant cohort confirmed).
-//   - Row (h): full multi-actor coverage across app start, open tests, and
-//     between-test gaps with 2 logins, 2 databases/namespaces, 2 workers, and
-//     multi-operation batches.
+// Package waybtest provides a shared test-only harness for verifying disk-window
+// protocol integrations (Aerospike, Kafka, Pulsar, SQS, ZooKeeper) against
+// four mandatory invariants:
+//   - Flat live heap: 200 changed writes over a >4,096 differing deferred
+//     cohort keep live heap growth flat (catching pointer-keyed decode cache
+//     leaks and full-cohort buffering).
+//   - Randomized memory-vs-disk parity: seeded parity across >4,096 differing
+//     recordings comparing Answered, MockName, Answer bytes, and exact sorted
+//     used-name sets while proving the streamed off-heap path actually executed
+//     (DiskMocks decode counter > 0, window kind active, deferred giant cohort).
+//   - Multi-actor lifecycle coverage: app start, open tests, and between-test
+//     gaps with 2 logins, 2 databases/namespaces, 2 workers, and multi-op batches.
+//   - Per-worker isolation (A, A, B with Fits=true): repeated calls for worker A
+//     in both app start and a real gap (after test-1 closes, before test-2 is
+//     announced) never steal or mark worker B's recording.
 //
 // Each protocol supplies only its recording encoder, live call executor, and
 // giant-cohort request keys via Adapter.
@@ -158,8 +159,8 @@ type Adapter struct {
 // 2 logins, 2 databases, 2 workers, 200 changed writes, 16 MiB heap bound).
 type Config struct {
 	// DifferingCount is the number of differing recordings placed under the
-	// giant cohort key. Must be > 4096 (defaults to 4200; set 6000 for the
-	// 6,000-differing INBOX 11:34 #1 row).
+	// giant cohort key. Must be > 4096 (defaults to 4200; set 6000 for larger
+	// differing-cohort stress checks).
 	DifferingCount int
 
 	// WindowBudgetBytes is the ExactPoolWindow byte budget for the disk arm.
@@ -264,9 +265,9 @@ type HeapReport struct {
 	Elapsed         time.Duration
 }
 
-// RunParitySuite runs the full memory-vs-disk randomized parity check (rows g
-// and h) and fails t on any divergence, unstreamed execution, pinned kind, or
-// used-name mismatch.
+// RunParitySuite runs the full memory-vs-disk randomized parity check and
+// fails t on any divergence, unstreamed execution, pinned kind, or used-name
+// mismatch.
 func RunParitySuite(t *testing.T, cfg Config, adapter Adapter) ParityReport {
 	t.Helper()
 	rep, err := RunParitySuiteWithError(context.Background(), cfg, adapter)
@@ -281,8 +282,9 @@ func RunParitySuite(t *testing.T, cfg Config, adapter Adapter) ParityReport {
 }
 
 // RunFlatHeap200ChangedWrites runs 200 changed writes against a >4,096
-// differing deferred giant cohort (row f) and fails t if live heap grows
-// beyond MaxLiveHeapGrowthBytes, if the kind pins, or if streaming never runs.
+// differing deferred giant cohort and fails t if post-GC peak or final live
+// heap grows beyond MaxLiveHeapGrowthBytes, if the kind pins, or if streaming
+// never runs.
 func RunFlatHeap200ChangedWrites(t *testing.T, cfg Config, adapter Adapter) HeapReport {
 	t.Helper()
 	rep, err := RunFlatHeap200ChangedWritesWithError(context.Background(), cfg, adapter)
@@ -511,14 +513,23 @@ func stagePair(
 	cfg Config,
 	corpus *builtCorpus,
 	adapter Adapter,
-) (mmMem *proxy.MockManager, mmDisk *proxy.MockManager, pw *proxy.ExactPoolWindow, disk *proxy.DiskMocks, diskLoads *atomic.Int64, cleanup func(), err error) {
+) (mmMem *proxy.MockManager, mmDisk *proxy.MockManager, pw *proxy.ExactPoolWindow, disk *proxy.DiskMocks, diskLoads *atomic.Int64, setClock func(time.Time), cleanup func(), err error) {
 	logger := zap.NewNop()
 	exact := *cfg.ExactMatching
+
+	var clockNano atomic.Int64
+	clockNano.Store(corpus.liveNow.UnixNano())
+	appClock := func(time.Time) (time.Time, bool) {
+		return time.Unix(0, clockNano.Load()).UTC(), true
+	}
+	setClock = func(now time.Time) {
+		clockNano.Store(now.UnixNano())
+	}
 
 	// Memory arm: all recordings resident in RAM.
 	mmMem = proxy.NewMockManager(nil, nil, logger)
 	mmMem.SetExactMatching(exact)
-	mmMem.SetAppClock(func(time.Time) (time.Time, bool) { return corpus.liveNow, true })
+	mmMem.SetAppClock(appClock)
 	mmMem.StageExactBackground(models.RecordedWithS12Routing)
 	mmMem.SeedRecordedWindows(corpus.windows)
 	allOwnMem := append(cloneMockSlice(corpus.t1Own), cloneMockSlice(corpus.t2Own)...)
@@ -531,7 +542,7 @@ func stagePair(
 	disk, err = proxy.NewDiskMocksWithBudget(logger, 1)
 	if err != nil {
 		mmMem.Close()
-		return nil, nil, nil, nil, nil, nil, fmt.Errorf("NewDiskMocksWithBudget: %w", err)
+		return nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("NewDiskMocksWithBudget: %w", err)
 	}
 	disk.SetIndexBudget(16 << 20)
 	allOwnDisk := append(cloneMockSlice(corpus.t1Own), cloneMockSlice(corpus.t2Own)...)
@@ -540,20 +551,20 @@ func stagePair(
 		if addErr := disk.Add(m); addErr != nil {
 			_ = disk.Close()
 			mmMem.Close()
-			return nil, nil, nil, nil, nil, nil, fmt.Errorf("disk.Add(%s): %w", m.Name, addErr)
+			return nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("disk.Add(%s): %w", m.Name, addErr)
 		}
 	}
 	for _, m := range poolDisk {
 		if addErr := disk.Add(m); addErr != nil {
 			_ = disk.Close()
 			mmMem.Close()
-			return nil, nil, nil, nil, nil, nil, fmt.Errorf("disk.Add(%s): %w", m.Name, addErr)
+			return nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("disk.Add(%s): %w", m.Name, addErr)
 		}
 	}
 	if fErr := disk.Flush(); fErr != nil {
 		_ = disk.Close()
 		mmMem.Close()
-		return nil, nil, nil, nil, nil, nil, fmt.Errorf("disk.Flush: %w", fErr)
+		return nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("disk.Flush: %w", fErr)
 	}
 	disk.Finalize()
 
@@ -567,12 +578,12 @@ func stagePair(
 	if err != nil {
 		_ = disk.Close()
 		mmMem.Close()
-		return nil, nil, nil, nil, nil, nil, fmt.Errorf("NewExactPoolWindow: %w", err)
+		return nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("NewExactPoolWindow: %w", err)
 	}
 
 	mmDisk = proxy.NewMockManager(nil, nil, logger)
 	mmDisk.SetExactMatching(exact)
-	mmDisk.SetAppClock(func(time.Time) (time.Time, bool) { return corpus.liveNow, true })
+	mmDisk.SetAppClock(appClock)
 	mmDisk.SetExactPoolWindow(pw)
 	mmDisk.SetRecordedDiskStores([]*proxy.DiskMocks{disk}, nil)
 	mmDisk.SetRecordedOfKind(disk.RangeKind)
@@ -588,7 +599,7 @@ func stagePair(
 		_ = disk.Close()
 		mmMem.Close()
 	}
-	return mmMem, mmDisk, pw, disk, diskLoads, cleanup, nil
+	return mmMem, mmDisk, pw, disk, diskLoads, setClock, cleanup, nil
 }
 
 func collectUsedNames(db *proxy.MockManager, adapter Adapter, allNames []string) string {
@@ -627,7 +638,7 @@ func RunParitySuiteWithError(ctx context.Context, cfg Config, adapter Adapter) (
 	if err != nil {
 		return ParityReport{}, err
 	}
-	mmMem, mmDisk, pw, _, diskLoads, cleanup, err := stagePair(cfg, corpus, adapter)
+	mmMem, mmDisk, pw, _, diskLoads, setClock, cleanup, err := stagePair(cfg, corpus, adapter)
 	if err != nil {
 		return ParityReport{}, err
 	}
@@ -693,6 +704,7 @@ func RunParitySuiteWithError(ctx context.Context, cfg Config, adapter Adapter) (
 		call.TestCase = curTest
 		call.PauseIdx = curPause
 		call.Now = corpus.liveNow.Add(time.Duration(step) * time.Second)
+		setClock(call.Now)
 		call.Worker = cfg.Workers[rng.Intn(len(cfg.Workers))]
 
 		switch step % 5 {
@@ -704,33 +716,33 @@ func RunParitySuiteWithError(ctx context.Context, cfg Config, adapter Adapter) (
 			call.Seq = 900000 + step
 			rep.ChangedWrites++
 		case 1:
-			// Giant cohort no-fit write (plain differing value, INBOX 11:34 #1).
+			// Giant cohort no-fit write (plain differing value across >4,096 recordings).
 			call.Login = gLogin
 			call.Database = gDB
 			call.Kind = CallNoFitWrite
 			call.Seq = 950000 + step
 			rep.NoFitWrites++
 		case 2:
-			// Multi-login x multi-DB batch call.
+			// Multi-login x multi-DB batch call spanning all pauses (app-start, gap-1, gap-2).
 			call.Login = cfg.Logins[rng.Intn(len(cfg.Logins))]
 			call.Database = cfg.Databases[rng.Intn(len(cfg.Databases))]
 			call.Kind = CallBatch
-			call.Seq = 100001 + rng.Intn(50)
-			call.BatchIDs = []int{910000 + step*2, 910001 + step*2}
+			call.Seq = 100001 + rng.Intn(72)
+			call.BatchIDs = []int{call.Seq*10 + 1, call.Seq*10 + 2}
 			rep.BatchCalls++
 		case 3:
-			// Multi-login x multi-DB read.
+			// Multi-login x multi-DB read spanning pauses and test-1/test-2 own mocks.
 			call.Login = cfg.Logins[rng.Intn(len(cfg.Logins))]
 			call.Database = cfg.Databases[rng.Intn(len(cfg.Databases))]
 			call.Kind = CallRead
-			call.Seq = 100001 + rng.Intn(50)
+			call.Seq = 100001 + rng.Intn(88)
 			rep.ReadCalls++
 		default:
-			// Multi-login x multi-DB exact write.
+			// Multi-login x multi-DB exact write spanning all pauses.
 			call.Login = cfg.Logins[rng.Intn(len(cfg.Logins))]
 			call.Database = cfg.Databases[rng.Intn(len(cfg.Databases))]
 			call.Kind = CallExact
-			call.Seq = 100001 + rng.Intn(50)
+			call.Seq = 100001 + rng.Intn(72)
 		}
 
 		memRes := adapter.Execute(ctx, mmMem, call)
@@ -869,7 +881,11 @@ func RunFlatHeap200ChangedWritesWithError(ctx context.Context, cfg Config, adapt
 	mmDisk := proxy.NewMockManager(nil, nil, logger)
 	defer mmDisk.Close()
 	mmDisk.SetExactMatching(*cfg.ExactMatching)
-	mmDisk.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+	var heapClockNano atomic.Int64
+	heapClockNano.Store(liveNow.UnixNano())
+	mmDisk.SetAppClock(func(time.Time) (time.Time, bool) {
+		return time.Unix(0, heapClockNano.Load()).UTC(), true
+	})
 	mmDisk.SetExactPoolWindow(pw)
 	mmDisk.SetRecordedDiskStores([]*proxy.DiskMocks{disk}, nil)
 	mmDisk.SetRecordedOfKind(disk.RangeKind)
@@ -894,6 +910,8 @@ func RunFlatHeap200ChangedWritesWithError(ctx context.Context, cfg Config, adapt
 	}
 
 	runWrite := func(idx int) error {
+		now := liveNow.Add(time.Duration(idx) * time.Second)
+		heapClockNano.Store(now.UnixNano())
 		call := CallSpec{
 			Step:     idx,
 			Phase:    PhaseAppStart,
@@ -903,7 +921,7 @@ func RunFlatHeap200ChangedWritesWithError(ctx context.Context, cfg Config, adapt
 			Worker:   cfg.Workers[idx%len(cfg.Workers)],
 			Kind:     CallChangedWrite,
 			Seq:      800000 + idx,
-			Now:      liveNow.Add(time.Duration(idx) * time.Second),
+			Now:      now,
 		}
 		res := adapter.Execute(ctx, mmDisk, call)
 		if res.Err != nil {
@@ -938,9 +956,13 @@ func RunFlatHeap200ChangedWritesWithError(ctx context.Context, cfg Config, adapt
 		peak = final
 	}
 
+	highWater := final
+	if peak > highWater {
+		highWater = peak
+	}
 	var growth int64
-	if final > baseline {
-		growth = int64(final - baseline)
+	if highWater > baseline {
+		growth = int64(highWater - baseline)
 	}
 	rep.BaselineLiveMB = float64(baseline) / (1 << 20)
 	rep.PeakLiveMB = float64(peak) / (1 << 20)
@@ -964,8 +986,7 @@ func RunFlatHeap200ChangedWritesWithError(ctx context.Context, cfg Config, adapt
 	return rep, nil
 }
 
-// AABReport summarizes a completed RunAABFitsTrueRealGap run (INBOX 15:28 #3,
-// INBOX 16:00 #2c, and stream-fallback-strict F1 / mandatory question 20).
+// AABReport summarizes a completed RunAABFitsTrueRealGap run.
 type AABReport struct {
 	DifferingCount  int
 	AppStartSteps   int
@@ -976,7 +997,7 @@ type AABReport struct {
 	Elapsed         time.Duration
 }
 
-// RunAABFitsTrueRealGap verifies mandatory question 20 (A, A, B with Fits=true)
+// RunAABFitsTrueRealGap verifies per-worker isolation (A, A, B with Fits=true)
 // across a >4,096 differing deferred giant cohort in BOTH app-start (Pause 0)
 // and a real gap (Pause 1: test-1 opened and closed, test-2 NOT yet announced).
 // In both phases, worker A and worker B share the giant cohort key with
@@ -1142,7 +1163,7 @@ func RunAABFitsTrueRealGapWithError(ctx context.Context, cfg Config, adapter Ada
 	corpus.t2Own = []*models.Mock{t2Own}
 	corpus.allNames = append(corpus.allNames, t2Own.Name)
 
-	mmMem, mmDisk, pw, _, diskLoads, cleanup, err := stagePair(cfg, corpus, adapter)
+	mmMem, mmDisk, pw, _, diskLoads, setClock, cleanup, err := stagePair(cfg, corpus, adapter)
 	if err != nil {
 		return AABReport{}, err
 	}
@@ -1161,6 +1182,7 @@ func RunAABFitsTrueRealGapWithError(ctx context.Context, cfg Config, adapter Ada
 	diskLoads.Store(0)
 
 	runStep := func(label string, call CallSpec, wantAnswerSubstr string, forbidMockName string, forbidUsedName string) error {
+		setClock(call.Now)
 		memRes := adapter.Execute(ctx, mmMem, call)
 		if memRes.Err != nil {
 			return fmt.Errorf("%s memory arm error: %w", label, memRes.Err)
@@ -1184,7 +1206,7 @@ func RunAABFitsTrueRealGapWithError(ctx context.Context, cfg Config, adapter Ada
 				label, string(diskRes.Answer), diskRes.MockName, wantAnswerSubstr)
 		}
 		if forbidMockName != "" && diskRes.MockName == forbidMockName {
-			return fmt.Errorf("%s stole other worker's recording %q (Q20/F1 violation)", label, forbidMockName)
+			return fmt.Errorf("%s stole other worker's recording %q", label, forbidMockName)
 		}
 		memUsed := collectUsedNames(mmMem, adapter, corpus.allNames)
 		diskUsed := collectUsedNames(mmDisk, adapter, corpus.allNames)
@@ -1192,13 +1214,13 @@ func RunAABFitsTrueRealGapWithError(ctx context.Context, cfg Config, adapter Ada
 			return fmt.Errorf("%s used-name set mismatch:\n  mem =[%s]\n  disk=[%s]", label, memUsed, diskUsed)
 		}
 		if forbidUsedName != "" && strings.Contains(","+diskUsed+",", ","+forbidUsedName+",") {
-			return fmt.Errorf("%s marked other worker's recording %q as used (Q20/F1 violation; used=[%s])",
+			return fmt.Errorf("%s marked other worker's recording %q as used (used=[%s])",
 				label, forbidUsedName, diskUsed)
 		}
 		return nil
 	}
 
-	// Phase 1: App Start (Pause 0, before test-1 opens) — A, A, B with Fits=true.
+	// Phase 1: App Start (Pause 0, before test-1 opens) - A, A, B with Fits=true.
 	if err := runStep("app_start_step1_A", CallSpec{
 		Step: 0, Phase: PhaseAppStart, PauseIdx: 0,
 		Login: gLogin, Database: gDB, Worker: workerA, Kind: CallChangedWrite,
@@ -1236,7 +1258,7 @@ func RunAABFitsTrueRealGapWithError(ctx context.Context, cfg Config, adapter Ada
 	mmMem.ServeExactPool(models.PoolKeyNone, corpus.poolNames)
 	mmDisk.ServeExactPool(models.PoolKeyNone, corpus.poolNames)
 
-	// Phase 2: Real Gap (Pause 1: test-1 closed, test-2 NOT yet announced) — A, A, B with Fits=true.
+	// Phase 2: Real Gap (Pause 1: test-1 closed, test-2 NOT yet announced) - A, A, B with Fits=true.
 	if err := runStep("real_gap_step1_A", CallSpec{
 		Step: 4, Phase: PhaseGap, PauseIdx: 1,
 		Login: gLogin, Database: gDB, Worker: workerA, Kind: CallChangedWrite,
