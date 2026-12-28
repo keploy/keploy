@@ -618,16 +618,28 @@ func TestSharedKeyedDiskLoad_200ConcurrentWithRecordingKeeperSingleflight(t *tes
 	}
 }
 
+func registerTestColdRedisKeys(t *testing.T) {
+	t.Helper()
+	t.Cleanup(models.RegisterRequestKeys(models.REDIS, func(m *models.Mock) []string {
+		if m == nil || m.Spec.Metadata == nil {
+			return nil
+		}
+		if k := m.Spec.Metadata["redis_key"]; k != "" {
+			return []string{k}
+		}
+		return nil
+	}))
+}
+
 // TestSharedAppStartByKeys_200ConcurrentCachedClosuresGiantKey verifies that
 // 200 concurrent callers hitting cached appStartDiskKeyCache closures on a
 // giant (>1,024-entry) key across two waves have zero data races under -race
 // and zero cross-wave cache decay on entry 0.
 func TestSharedAppStartByKeys_200ConcurrentCachedClosuresGiantKey(t *testing.T) {
-	registerTestColdHTTPKeys(t)
+	registerTestColdRedisKeys(t)
 
 	base := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
-	url := "http://api.local/appstart-giant-cached"
-	key := "GET " + url
+	key := "GET appstart-giant-cached"
 
 	disk, err := NewDiskMocksWithBudget(zap.NewNop(), 0)
 	if err != nil {
@@ -638,7 +650,7 @@ func TestSharedAppStartByKeys_200ConcurrentCachedClosuresGiantKey(t *testing.T) 
 
 	const total = maxKeeperWalkCount + 100
 	for i := range total {
-		mk := makeColdHTTPMock(fmt.Sprintf("as-giant-%04d", i), url, fmt.Sprintf("v-%04d", i), base.Add(time.Duration(i)*time.Millisecond))
+		mk := makeColdRedisMock(fmt.Sprintf("as-giant-%04d", i), key, fmt.Sprintf("v-%04d", i), base.Add(time.Duration(i)*time.Millisecond))
 		mk.TestModeInfo.Lifetime = models.LifetimeSession
 		if err := disk.Add(mk); err != nil {
 			t.Fatalf("Add %d: %v", i, err)
@@ -655,6 +667,8 @@ func TestSharedAppStartByKeys_200ConcurrentCachedClosuresGiantKey(t *testing.T) 
 	}, true)
 	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
 
+	hitsBefore := appStartDiskKeyCacheHits.Load()
+
 	// Wave 1 (200 concurrent callers) + Wave 2 (200 concurrent callers):
 	// both waves hit the cached appStartDiskKeyCache closures concurrently,
 	// exercising entry 0 > 64 times with zero race and zero cross-wave decay.
@@ -669,7 +683,7 @@ func TestSharedAppStartByKeys_200ConcurrentCachedClosuresGiantKey(t *testing.T) 
 				defer wg.Done()
 				<-start
 				var gotName string
-				used, rerr := integrations.RangeAppStartByKeys(mm, models.HTTP, []string{key}, func(name string, load func() (*models.Mock, error)) bool {
+				used, rerr := integrations.RangeAppStartByKeys(mm, models.REDIS, []string{key}, func(name string, load func() (*models.Mock, error)) bool {
 					mk, lerr := load()
 					if lerr != nil || mk == nil || mk.Name != name {
 						errs.Add(1)
@@ -692,6 +706,9 @@ func TestSharedAppStartByKeys_200ConcurrentCachedClosuresGiantKey(t *testing.T) 
 		if got := disk.diskLoads.Load(); got != 1 {
 			t.Fatalf("wave %d: entry 0 caused %d disk reads across %d calls, want 1 (no cross-wave decay)", wave, got, (wave+1)*callers)
 		}
+	}
+	if appStartDiskKeyCacheHits.Load() <= hitsBefore {
+		t.Fatalf("expected appStartDiskKeyCacheHits to advance (>%d), got %d", hitsBefore, appStartDiskKeyCacheHits.Load())
 	}
 }
 
@@ -765,4 +782,282 @@ func TestSharedColdCachePool_GiantKeyDoesNotFloodKeeper(t *testing.T) {
 	if got := tr.RecordingDecodes(); got > maxPerWalkKeeperLoads {
 		t.Fatalf("giant ColdCacheReadPool flooded keeper with %d decodes, want <= %d", got, maxPerWalkKeeperLoads)
 	}
+}
+
+// TestSharedAppStartByKeys_BlockingVisitDoesNotBlockSecondCaller verifies that
+// once the probe leader finishes populating appStartDiskKeyCache (or marking
+// overflow on a giant key), it releases waiting callers BEFORE invoking visit
+// so a slow or blocking visit callback never stalls a second caller of the
+// same key.
+func TestSharedAppStartByKeys_BlockingVisitDoesNotBlockSecondCaller(t *testing.T) {
+	registerTestColdRedisKeys(t)
+
+	for _, tc := range []struct {
+		name  string
+		count int
+	}{
+		{name: "normal_key", count: 10},
+		{name: "giant_overflow_key", count: maxAppStartDiskKeySliceLen + 50},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+			key := "GET appstart-block-" + tc.name
+
+			disk, err := NewDiskMocksWithBudget(zap.NewNop(), 0)
+			if err != nil {
+				t.Fatalf("NewDiskMocksWithBudget: %v", err)
+			}
+			t.Cleanup(func() { _ = disk.Close() })
+			disk.SetIndexBudget(4 << 20)
+
+			for i := range tc.count {
+				mk := makeColdRedisMock(fmt.Sprintf("blk-%s-%05d", tc.name, i), key, "v", base.Add(time.Duration(i)*time.Microsecond))
+				mk.TestModeInfo.Lifetime = models.LifetimeSession
+				if err := disk.Add(mk); err != nil {
+					t.Fatalf("Add %d: %v", i, err)
+				}
+			}
+			disk.Finalize()
+
+			mm := NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			inDiskSrc := make(chan struct{})
+			releaseDiskSrc := make(chan struct{})
+			var diskSrcOnce sync.Once
+			mm.SetAppStartDiskSource(func(kind models.Kind, keys []string, isResident func(string) bool, visit func(string, func() (*models.Mock, error)) bool) error {
+				diskSrcOnce.Do(func() {
+					close(inDiskSrc)
+					<-releaseDiskSrc
+				})
+				return disk.RangeKeysAppStartTimed(kind, keys, true, isResident, func(name string, _ int64, load func() (*models.Mock, error)) bool {
+					return visit(name, load)
+				})
+			}, true)
+			mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
+
+			inVisit := make(chan struct{})
+			unblockVisit := make(chan struct{})
+			caller1Done := make(chan error, 1)
+			go func() {
+				var once sync.Once
+				_, rerr := integrations.RangeAppStartByKeys(mm, models.REDIS, []string{key}, func(_ string, _ func() (*models.Mock, error)) bool {
+					once.Do(func() {
+						close(inVisit)
+						<-unblockVisit
+					})
+					return false
+				})
+				caller1Done <- rerr
+			}()
+
+			// Wait until leader is inside diskSrc holding probing[key].
+			<-inDiskSrc
+
+			// Launch caller 2 so it waits on leader's probing channel.
+			caller2Done := make(chan error, 1)
+			go func() {
+				var got string
+				used, rerr := integrations.RangeAppStartByKeys(mm, models.REDIS, []string{key}, func(name string, _ func() (*models.Mock, error)) bool {
+					got = name
+					return false
+				})
+				if rerr != nil {
+					caller2Done <- rerr
+					return
+				}
+				if !used || got == "" {
+					caller2Done <- fmt.Errorf("second caller got used=%v name=%q", used, got)
+					return
+				}
+				caller2Done <- nil
+			}()
+
+			// Give caller 2 a moment to park on <-waitCh, then let leader finish
+			// scanning and enter its blocking visit callback.
+			time.Sleep(25 * time.Millisecond)
+			close(releaseDiskSrc)
+
+			select {
+			case <-inVisit:
+			case <-time.After(5 * time.Second):
+				close(unblockVisit)
+				t.Fatal("leader never reached visit callback")
+			}
+
+			select {
+			case err2 := <-caller2Done:
+				close(unblockVisit)
+				if err2 != nil {
+					t.Fatalf("second caller error: %v", err2)
+				}
+			case <-time.After(2 * time.Second):
+				close(unblockVisit)
+				<-caller1Done
+				t.Fatalf("second caller blocked behind leader's visit callback (probe not released before visit)")
+			}
+			if err1 := <-caller1Done; err1 != nil {
+				t.Fatalf("leader error: %v", err1)
+			}
+		})
+	}
+}
+
+// TestSharedAppStartByKeys_ReentrantVisitAfterClearDoesNotDeadlock verifies
+// that if a visit callback re-enters RangeAppStartByKeys for the same key
+// after appStartDiskKeyCache.entries/overflow were cleared, it completes
+// without self-deadlocking on its own probing channel.
+func TestSharedAppStartByKeys_ReentrantVisitAfterClearDoesNotDeadlock(t *testing.T) {
+	registerTestColdRedisKeys(t)
+
+	base := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	key := "GET appstart-reentrant"
+
+	disk, err := NewDiskMocksWithBudget(zap.NewNop(), 0)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetIndexBudget(1 << 20)
+
+	for i := range 5 {
+		mk := makeColdRedisMock(fmt.Sprintf("re-%02d", i), key, "v", base.Add(time.Duration(i)*time.Millisecond))
+		mk.TestModeInfo.Lifetime = models.LifetimeSession
+		if err := disk.Add(mk); err != nil {
+			t.Fatalf("Add %d: %v", i, err)
+		}
+	}
+	disk.Finalize()
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SetAppStartDiskSource(func(kind models.Kind, keys []string, isResident func(string) bool, visit func(string, func() (*models.Mock, error)) bool) error {
+		return disk.RangeKeysAppStartTimed(kind, keys, true, isResident, func(name string, _ int64, load func() (*models.Mock, error)) bool {
+			return visit(name, load)
+		})
+	}, true)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
+
+	done := make(chan error, 1)
+	go func() {
+		used, rerr := integrations.RangeAppStartByKeys(mm, models.REDIS, []string{key}, func(_ string, _ func() (*models.Mock, error)) bool {
+			// Simulate 256-key eviction clearing entries/overflow while visit runs.
+			mm.exact.recorded.mu.Lock()
+			cache := mm.exact.recorded.diskKeyCache
+			mm.exact.recorded.mu.Unlock()
+			if cache == nil {
+				done <- fmt.Errorf("expected appStartDiskKeyCache to be active")
+				return false
+			}
+			cache.mu.Lock()
+			clear(cache.entries)
+			clear(cache.overflow)
+			cache.mu.Unlock()
+			// Re-enter RangeAppStartByKeys for the exact same key.
+			var nestedName string
+			nUsed, nErr := integrations.RangeAppStartByKeys(mm, models.REDIS, []string{key}, func(name string, _ func() (*models.Mock, error)) bool {
+				nestedName = name
+				return false
+			})
+			if nErr != nil {
+				done <- nErr
+				return false
+			}
+			if !nUsed || nestedName != "re-00" {
+				done <- fmt.Errorf("nested RangeAppStartByKeys got used=%v name=%q", nUsed, nestedName)
+				return false
+			}
+			return false
+		})
+		if rerr != nil {
+			done <- rerr
+			return
+		}
+		if !used {
+			done <- fmt.Errorf("outer RangeAppStartByKeys used=false")
+			return
+		}
+		done <- nil
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("re-entrant visit failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("re-entrant RangeAppStartByKeys after clear() deadlocked on leader's probing channel")
+	}
+}
+
+// TestSharedAppStartByKeys_GiantKey200Callers verifies 200 concurrent callers
+// on a giant (> maxAppStartDiskKeySliceLen) app-start key complete rapidly
+// with minimal disk reads and zero races.
+func TestSharedAppStartByKeys_GiantKey200Callers(t *testing.T) {
+	registerTestColdRedisKeys(t)
+
+	base := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	key := "GET appstart-giant-5k"
+
+	disk, err := NewDiskMocksWithBudget(zap.NewNop(), 0)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetIndexBudget(8 << 20)
+
+	const total = 5000
+	for i := range total {
+		mk := makeColdRedisMock(fmt.Sprintf("g5k-%05d", i), key, "payload", base.Add(time.Duration(i)*time.Microsecond))
+		mk.TestModeInfo.Lifetime = models.LifetimeSession
+		if err := disk.Add(mk); err != nil {
+			t.Fatalf("Add %d: %v", i, err)
+		}
+	}
+	disk.Finalize()
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SetAppStartDiskSource(func(kind models.Kind, keys []string, isResident func(string) bool, visit func(string, func() (*models.Mock, error)) bool) error {
+		return disk.RangeKeysAppStartTimed(kind, keys, true, isResident, func(name string, _ int64, load func() (*models.Mock, error)) bool {
+			return visit(name, load)
+		})
+	}, true)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
+
+	const callers = 200
+	loads0 := disk.DiskLoads()
+	t0 := time.Now()
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var errs atomic.Int64
+	wg.Add(callers)
+	for range callers {
+		go func() {
+			defer wg.Done()
+			<-start
+			var got string
+			used, rerr := integrations.RangeAppStartByKeys(mm, models.REDIS, []string{key}, func(name string, load func() (*models.Mock, error)) bool {
+				mk, lerr := load()
+				if lerr != nil || mk == nil || mk.Name != name {
+					errs.Add(1)
+					return false
+				}
+				got = name
+				return false
+			})
+			if !used || rerr != nil || got != "g5k-00000" {
+				errs.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	wall := time.Since(t0)
+	if errs.Load() != 0 {
+		t.Fatalf("giant 5k app-start key had %d errors", errs.Load())
+	}
+	if loads := disk.DiskLoads() - loads0; loads > 1 {
+		t.Fatalf("giant 5k app-start key caused %d disk reads across 200 callers, want <= 1", loads)
+	}
+	t.Logf("APPSTART_GIANT_5K_200C wall_ms=%.2f disk_loads=%d", float64(wall.Microseconds())/1000.0, disk.DiskLoads()-loads0)
 }

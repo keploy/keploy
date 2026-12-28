@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
@@ -111,7 +112,7 @@ func (c *diskKeyIndexCache) evictToFitLocked(targetMax int64) {
 }
 
 func estDiskKeyCandidatesBytes(key string, cs []diskKeyCandidate) int64 {
-	est := int64(len(key)) + 96 + int64(len(cs))*88
+	est := int64(len(key)) + 96 + int64(len(cs))*int64(unsafe.Sizeof(diskKeyCandidate{}))
 	for _, item := range cs {
 		est += int64(len(item.name))
 	}
