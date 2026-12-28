@@ -18,11 +18,15 @@ import (
 //     hex such as 12-hex container IDs, all-digit strings, IBANs, deterministic
 //     UUID v3/v5, and denied digest/checksum fields).
 //  4. A timestamp or calendar date fitting the clock shift (recordedAt -> now),
-//     or a measured duration/latency value at a measured field.
+//     including a full timestamp with identical time of day whose date moved by
+//     the exact calendar-day shift, or a measured duration/latency value at a
+//     measured field.
 //  5. A host/container/pod owner value on a known distributed lock-table owner
 //     field (e.g. ShedLock locked_by, Quartz instance_name, k8s holder_identity),
 //     requiring BOTH a known lock-owner field name AND a valid host/container
-//     owner shape on both sides.
+//     owner shape on both sides, or a renewal time column of a known lock table
+//     (field name WITH table) where live and recorded timestamps are at most
+//     10 minutes apart for frozen-clock renewals.
 //
 // Everything else (ordinary numbers, prefixed entity codes such as order-N,
 // 12-hex container IDs outside lock-owner fields, private IPs outside
@@ -66,20 +70,27 @@ func AdmitBareReceiptWriteDiffWithOptions(field, recorded, live string, opts Opt
 	}
 
 	// 4. Clock-anchored timestamp/date fitting recordedAt -> now (including
-	// fixed-offset calendar dates such as today+30d), or a measured
-	// duration/latency pair whose non-measured text matches identically.
-	if !opts.RecordedAt.IsZero() && (MatchTimestamp(recorded, live, opts) || matchBareReceiptClockDateOffset(recorded, live, opts)) {
+	// fixed-offset calendar dates such as today+30d and full timestamps whose
+	// time of day is identical and date moved by the exact calendar-day shift),
+	// or a measured duration/latency pair whose non-measured text matches
+	// identically.
+	if !opts.RecordedAt.IsZero() && (MatchTimestamp(recorded, live, opts) ||
+		matchBareReceiptClockDateOffset(recorded, live, opts) ||
+		matchBareReceiptClockTimestampDateOffset(recorded, live, opts)) {
 		return true
 	}
 	if isBareReceiptMeasuredDiff(opts.FieldName, recorded, live) {
 		return true
 	}
 
-	// 5. Host/container/pod owner of a known distributed lock table (both field
-	// name and host/container shape must match).
+	// 5. Host/container/pod owner or frozen-clock renewal time column (<=10m
+	// apart, field name WITH table) of a known distributed lock table.
 	if isKnownLockOwnerField(opts.FieldName) &&
 		isLockOwnerHostOrContainerShape(recorded) &&
 		isLockOwnerHostOrContainerShape(live) {
+		return true
+	}
+	if !opts.RecordedAt.IsZero() && matchBareReceiptLockTableTime(opts.FieldName, recorded, live, opts.RecordedAt) {
 		return true
 	}
 
@@ -181,6 +192,100 @@ func matchBareReceiptClockDateOffset(recorded, live string, opts Options) bool {
 	return false
 }
 
+const lockTableFrozenClockMaxGap = 10 * time.Minute
+
+func hasExplicitTimestampZone(f tsFormat) bool {
+	return hasExplicitDateTimeZone(f) ||
+		f == tsFormatHTTPDate ||
+		f == tsFormatUnixDate ||
+		f == tsFormatRubyDate
+}
+
+// matchBareReceiptClockTimestampDateOffset admits a full date-time timestamp
+// pair whose time of day (hour, minute, second, sub-second) and zone offset are
+// identical and whose calendar date moved by the exact calendar-day shift
+// between opts.RecordedAt and now (same 400-day bound and timezone rule as
+// matchBareReceiptClockDateOffset).
+func matchBareReceiptClockTimestampDateOffset(recorded, live string, opts Options) bool {
+	if opts.RecordedAt.IsZero() {
+		return false
+	}
+	recTime, recFmt := parseTimestamp(recorded, time.UTC)
+	liveTime, liveFmt := parseTimestamp(live, time.UTC)
+	if recFmt == tsFormatNone || recFmt != liveFmt || isNumericEpochFormat(recFmt) {
+		return false
+	}
+	if recFmt == tsFormatCompactDateTime && isNonCalendarFieldName(opts.FieldName) {
+		return false
+	}
+	if recTime.Hour() != liveTime.Hour() ||
+		recTime.Minute() != liveTime.Minute() ||
+		recTime.Second() != liveTime.Second() ||
+		recTime.Nanosecond() != liveTime.Nanosecond() {
+		return false
+	}
+	recZoneName, recZoneOff := recTime.Zone()
+	liveZoneName, liveZoneOff := liveTime.Zone()
+	if recZoneOff != liveZoneOff || recZoneName != liveZoneName {
+		return false
+	}
+	recDate := time.Date(recTime.Year(), recTime.Month(), recTime.Day(), 0, 0, 0, 0, time.UTC)
+	liveDate := time.Date(liveTime.Year(), liveTime.Month(), liveTime.Day(), 0, 0, 0, 0, time.UTC)
+	if recDate.Equal(liveDate) {
+		return false
+	}
+	now := opts.Now
+	origNowLoc := time.Local
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		origNowLoc = now.Location()
+	}
+	if hasExplicitTimestampZone(recFmt) {
+		return sameCalendarDayDistanceInClock(
+			recDate, liveDate,
+			opts.RecordedAt.In(recTime.Location()),
+			now.In(liveTime.Location()),
+			400,
+		)
+	}
+	if sameCalendarDayDistance(recDate, liveDate, opts.RecordedAt, now, origNowLoc, 400) {
+		return true
+	}
+	if opts.AppZone != nil && sameCalendarDayDistance(recDate, liveDate, opts.RecordedAt, now, opts.AppZone, 400) {
+		return true
+	}
+	return false
+}
+
+// matchBareReceiptLockTableTime admits a frozen-clock timestamp renewal on a
+// known time column of a known distributed lock table (requiring fieldName WITH
+// table) when live and recorded parse as the same timestamp format, stay within
+// MaxRelativeTimeOffset of recordedAt (rejecting fixed birth dates), and are at
+// most 10 minutes apart.
+func matchBareReceiptLockTableTime(fieldName, recorded, live string, recordedAt time.Time) bool {
+	if recordedAt.IsZero() || !isKnownLockTimeField(fieldName) {
+		return false
+	}
+	recTime, recFmt := parseTimestamp(recorded, time.UTC)
+	liveTime, liveFmt := parseTimestamp(live, time.UTC)
+	if recFmt == tsFormatNone || recFmt != liveFmt {
+		return false
+	}
+	if hasExplicitTimestampZone(recFmt) {
+		rName, rOff := recTime.Zone()
+		lName, lOff := liveTime.Zone()
+		if rOff == 0 && lOff == 0 && rName != lName {
+			return false
+		}
+	}
+	if !withinDuration(recTime.Sub(recordedAt), MaxRelativeTimeOffset) ||
+		!withinDuration(liveTime.Sub(recordedAt), MaxRelativeTimeOffset) {
+		return false
+	}
+	return withinDuration(liveTime.Sub(recTime), lockTableFrozenClockMaxGap)
+}
+
 func isPlausibleHistoricalObjectID(s string, opts Options) bool {
 	t, hasTime, valid := extractEmbeddedIDTime(KindObjectID, s)
 	if !hasTime || !valid {
@@ -211,15 +316,10 @@ func isBareReceiptWriteSecretField(fieldName string) bool {
 		strings.Contains(leaf, "secret")
 }
 
-// isKnownLockOwnerField reports whether fieldName identifies the lock/lease
-// owner column of a known distributed lock table (ShedLock, Quartz, Kubernetes
-// Lease, or explicitly named lock/lease owner columns). Generic fields such as
-// "host", "hostname", "ip", or "owner" without a lock-table qualifier return
-// false so ordinary host/IP/12-hex fields are never widened.
-func isKnownLockOwnerField(fieldName string) bool {
+func splitLockTableAndColumn(fieldName string) (lockTable, col string) {
 	raw := strings.ToLower(strings.TrimSpace(fieldName))
 	if raw == "" {
-		return false
+		return "", ""
 	}
 	if idx := strings.IndexByte(raw, '['); idx > 0 {
 		raw = raw[:idx]
@@ -227,19 +327,41 @@ func isKnownLockOwnerField(fieldName string) bool {
 	// Strip quotes/backticks around SQL identifiers (e.g. "shedlock"."locked_by").
 	raw = strings.NewReplacer(`"`, "", "`", "", "'", "").Replace(raw)
 	if raw == "" {
-		return false
+		return "", ""
 	}
 
-	table := ""
-	col := raw
+	col = raw
 	if dot := strings.LastIndexAny(raw, "./"); dot >= 0 {
 		col = raw[dot+1:]
 		prefix := raw[:dot]
-		if dot2 := strings.LastIndexAny(prefix, "./"); dot2 >= 0 {
-			table = prefix[dot2+1:]
-		} else {
-			table = prefix
+		// Scan ancestor prefix segments (split on '.', '/', ':') right-to-left
+		// so SQL schema.table.col, HTTP REST locks/job1.locked_at, KV
+		// shedlock:job1.locked_at, and K8s leases.spec.renew_time all find
+		// their known lock table while ordinary paths stay empty.
+		end := len(prefix)
+		for i := len(prefix) - 1; i >= -1; i-- {
+			if i == -1 || prefix[i] == '.' || prefix[i] == '/' || prefix[i] == ':' {
+				seg := prefix[i+1 : end]
+				if seg != "" && isKnownLockTableName(seg) {
+					lockTable = seg
+					break
+				}
+				end = i
+			}
 		}
+	}
+	return lockTable, col
+}
+
+// isKnownLockOwnerField reports whether fieldName identifies the lock/lease
+// owner column of a known distributed lock table (ShedLock, Quartz, Kubernetes
+// Lease, or explicitly named lock/lease owner columns). Generic fields such as
+// "host", "hostname", "ip", or "owner" without a lock-table qualifier return
+// false so ordinary host/IP/12-hex fields are never widened.
+func isKnownLockOwnerField(fieldName string) bool {
+	lockTable, col := splitLockTableAndColumn(fieldName)
+	if col == "" {
+		return false
 	}
 
 	// Unambiguously lock/lease owner column names (bare or qualified).
@@ -258,8 +380,9 @@ func isKnownLockOwnerField(fieldName string) bool {
 	}
 
 	// Table-qualified lock-table columns (e.g. qrtz_locks.instance_name,
-	// shedlock.owner, distributed_locks.hostname).
-	if table != "" && isKnownLockTableName(table) {
+	// shedlock.owner, distributed_locks.hostname, locks/job1.owner,
+	// leases.spec.owner).
+	if lockTable != "" {
 		switch col {
 		case "instance_name", "instancename",
 			"instance_id", "instanceid",
@@ -268,6 +391,57 @@ func isKnownLockOwnerField(fieldName string) bool {
 			"node", "node_id", "node_name",
 			"worker", "worker_id", "worker_name",
 			"pod", "pod_name", "container_id":
+			return true
+		}
+	}
+	return false
+}
+
+// isKnownLockTimeField reports whether fieldName is a table-qualified time
+// column standing beside the known owner fields of a known distributed lock
+// table (e.g. shedlock.locked_at, shedlock.lock_until, locks/job1.locked_at,
+// shedlock:job1.locked_at, leases.spec.renew_time,
+// qrtz_scheduler_state.last_checkin_time). Unqualified column names and
+// columns on ordinary tables (such as orders.locked_at, orders/job1.locked_at,
+// or own.locked_at) return false.
+func isKnownLockTimeField(fieldName string) bool {
+	lockTable, col := splitLockTableAndColumn(fieldName)
+	if lockTable == "" || col == "" {
+		return false
+	}
+	switch col {
+	case "locked_at", "lockedat",
+		"lock_until", "lockuntil",
+		"lock_time", "locktime",
+		"lock_expires_at", "lockexpiresat",
+		"lock_expiry", "lockexpiry",
+		"last_checkin_time", "lastcheckintime",
+		"checkin_time", "checkintime",
+		"checked_in_at", "checkedinat",
+		"acquire_time", "acquiretime",
+		"acquired_at", "acquiredat",
+		"renew_time", "renewtime",
+		"renewed_at", "renewedat",
+		"lease_until", "leaseuntil",
+		"leased_at", "leasedat",
+		"lease_expires_at", "leaseexpiresat",
+		"lease_expiry", "leaseexpiry",
+		"expires_at", "expiresat",
+		"expire_at", "expireat",
+		"expiration_time", "expirationtime",
+		"heartbeat_at", "heartbeatat",
+		"heartbeat_time", "heartbeattime",
+		"last_heartbeat", "lastheartbeat",
+		"last_heartbeat_at", "lastheartbeatat",
+		"last_heartbeat_time", "lastheartbeattime":
+		return true
+	}
+	if strings.HasPrefix(lockTable, "qrtz_") || strings.HasPrefix(lockTable, "quartz_") {
+		switch col {
+		case "fired_time", "firedtime",
+			"sched_time", "schedtime",
+			"next_fire_time", "nextfiretime",
+			"prev_fire_time", "prevfiretime":
 			return true
 		}
 	}
