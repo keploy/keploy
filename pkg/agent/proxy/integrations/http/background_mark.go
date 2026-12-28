@@ -2,14 +2,18 @@ package http
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"maps"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
 	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
@@ -73,6 +77,236 @@ func collectStrictExcusals(ctx context.Context, input *req, m *models.Mock, n st
 	fieldExc = append(fieldExc, queryExc...)
 	fieldExc = append(fieldExc, bodyExc...)
 	return hdrExc, fieldExc
+}
+
+// isHTTPLockRenewalCall classifies distributed lock/lease renewal writes using
+// the shared two-tier ClassifyLockShape helper (zero false positives on
+// non-lock routes carrying generic "owner_id" or "holder" fields).
+func isHTTPLockRenewalCall(input *req) bool {
+	if input == nil || input.url == nil || isReadOnlyHTTPInput(input) {
+		return false
+	}
+	if integrations.ClassifyLockShape(input.url.Path, string(input.body)) {
+		return true
+	}
+	return input.url.RawQuery != "" && integrations.ClassifyLockShape(input.url.Path, input.url.RawQuery)
+}
+
+type httpLockRenewalWrapSlot struct{}
+
+type httpLockRenewalWrapKey struct {
+	method   string
+	path     string
+	destHost string
+	destKey  string
+	lockName string
+}
+
+// httpLockRenewalWrapCache remembers the last verified outside-every-test
+// bare-receipt lock renewal mock served per exact (method, path, destination,
+// lockName) key within a staging so renewal N+1 can wrap cleanly once all N
+// unused outside lock renewals have been consumed once each in order.
+type httpLockRenewalWrapCache struct {
+	mu    sync.RWMutex
+	root  integrations.MockMemDb
+	armed bool
+	byKey map[httpLockRenewalWrapKey]*models.Mock
+}
+
+func httpLockRenewalWrapCacheFor(db integrations.MockMemDb) *httpLockRenewalWrapCache {
+	if db == nil {
+		return nil
+	}
+	root := unwrapHTTPRootMockDb(db)
+	v, ok := integrations.Keep(root, httpLockRenewalWrapSlot{}, func() any {
+		return &httpLockRenewalWrapCache{root: root}
+	})
+	if !ok {
+		return nil
+	}
+	c, _ := v.(*httpLockRenewalWrapCache)
+	return c
+}
+
+func (c *httpLockRenewalWrapCache) record(key httpLockRenewalWrapKey, m *models.Mock) {
+	if c == nil || m == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.byKey == nil {
+		c.byKey = make(map[httpLockRenewalWrapKey]*models.Mock, 4)
+	}
+	c.byKey[key] = m
+	needArm := !c.armed && c.root != nil
+	if needArm {
+		c.armed = true
+	}
+	root := c.root
+	c.mu.Unlock()
+	if needArm {
+		integrations.WhenRestaged(root, httpLockRenewalWrapSlot{}, func() {
+			c.mu.Lock()
+			c.byKey = nil
+			c.armed = false
+			c.mu.Unlock()
+		})
+	}
+}
+
+func (c *httpLockRenewalWrapCache) lookup(key httpLockRenewalWrapKey) *models.Mock {
+	if c == nil {
+		return nil
+	}
+	c.mu.RLock()
+	m := c.byKey[key]
+	c.mu.RUnlock()
+	return m
+}
+
+func httpLockRenewalWrapKeyFor(input *req, live destination) httpLockRenewalWrapKey {
+	if input == nil || input.url == nil {
+		return httpLockRenewalWrapKey{}
+	}
+	return httpLockRenewalWrapKey{
+		method:   input.method,
+		path:     input.url.Path,
+		destHost: live.host,
+		destKey:  live.key,
+		lockName: extractHTTPLockNameIdentity(input),
+	}
+}
+
+func extractHTTPLockNameIdentity(input *req) string {
+	if input == nil {
+		return ""
+	}
+	var parts []string
+	if input.url != nil && input.url.RawQuery != "" {
+		q := input.url.Query()
+		keys := slices.Sorted(maps.Keys(q))
+		for _, k := range keys {
+			if integrations.IsLockNameField(k) {
+				parts = append(parts, "q:"+k+"="+strings.Join(q[k], ","))
+			}
+		}
+	}
+	if len(input.body) > 0 && len(input.body) <= 16384 && input.body[0] == '{' {
+		var obj map[string]any
+		if json.Unmarshal(input.body, &obj) == nil && len(obj) > 0 {
+			keys := slices.Sorted(maps.Keys(obj))
+			for _, k := range keys {
+				if integrations.IsLockNameField(k) {
+					parts = append(parts, "b:"+k+"="+fmt.Sprint(obj[k]))
+				}
+			}
+		}
+	}
+	return strings.Join(parts, "|")
+}
+
+// tryHTTPOutsideLockRenewalWrap serves renewal N+1 from the staging-scoped
+// wrap cache ONLY after all open-test own and unused outside lock renewals
+// have been consumed once each in order, re-validating every live diff via
+// dynamicval.AdmitBareReceiptWriteDiffWithOptions.
+func (h *HTTP) tryHTTPOutsideLockRenewalWrap(
+	ctx context.Context,
+	input *req,
+	mockDb integrations.MockMemDb,
+	exactMatch bool,
+	strict strictNoise,
+	headerNoise, userBodyNoise map[string][]string,
+	urlNoise []string,
+) (*models.Mock, bool) {
+	if isDryMatch(ctx) || !isHTTPLockRenewalCall(input) {
+		return nil, false
+	}
+	liveDest := liveDestination(ctx, input)
+	wrapKey := httpLockRenewalWrapKeyFor(input, liveDest)
+	wrapMock := httpLockRenewalWrapCacheFor(mockDb).lookup(wrapKey)
+	if wrapMock == nil {
+		return nil, false
+	}
+	checkStrict := strict
+	if !exactMatch {
+		checkStrict = h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
+	}
+	if !httpLockRenewalWrapFitsLive(ctx, mockDb, input, liveDest, wrapMock, checkStrict) {
+		return nil, false
+	}
+	wrapped, err := withResponse(wrapMock)
+	if err != nil || wrapped == nil {
+		return nil, false
+	}
+	return wrapped, true
+}
+
+// httpLockRenewalWrapFitsLive re-validates that every differing body leaf
+// between input and a previously verified outside lock renewal mock m is
+// strictly admitted by the shared dynamicval bare-receipt admit list (never
+// admitting URL/header/lock-name/data-field drift).
+func httpLockRenewalWrapFitsLive(ctx context.Context, mockDb integrations.MockMemDb, input *req, live destination, m *models.Mock, n strictNoise) bool {
+	if input == nil || m == nil || m.Spec.HTTPReq == nil {
+		return false
+	}
+	diffs := strictDiff(ctx, input, live, m, n)
+	if len(diffs) == 0 {
+		return true
+	}
+	opts := integrations.DynamicValOptions(mockDb, recordedTimestampOf(m))
+	if opts.Now.IsZero() {
+		opts.Now = time.Now()
+	}
+	opts.AppZone = httpAppZoneOf(ctx)
+	for _, d := range diffs {
+		if d.clock || d.pattern != nil || d.why != "" {
+			return false
+		}
+		if !strings.HasPrefix(d.diff.Path, "body.") {
+			return false
+		}
+		field := strings.TrimPrefix(d.diff.Path, "body.")
+		if idx := strings.LastIndexByte(field, '.'); idx >= 0 {
+			if integrations.IsLockNameField(field[idx+1:]) {
+				return false
+			}
+		}
+		if integrations.IsLockNameField(field) {
+			return false
+		}
+		recVal := strings.TrimSpace(unquoteStrictDiffVal(d.diff.Expected))
+		liveVal := strings.TrimSpace(unquoteStrictDiffVal(d.diff.Actual))
+		admitField := httpWriteAdmitFieldName(input, d.diff.Path)
+		fieldOpts := opts
+		fieldOpts.FieldName = admitField
+		if !dynamicval.AdmitBareReceiptWriteDiffWithOptions(admitField, recVal, liveVal, fieldOpts) {
+			return false
+		}
+	}
+	return true
+}
+
+// httpCallHasBoundValues reports whether the round carries any bound test
+// values that could rewrite a live token onto a recorded background call.
+func httpCallHasBoundValues(mockDb integrations.MockMemDb, mark integrations.CallRound) bool {
+	bv := integrations.BoundValuesAt(mockDb, mark)
+	return bv != nil && len(bv.Own()) > 0
+}
+
+// isBareEpochDigitString reports whether s could parse as a bare integer Unix
+// epoch in learn.EpochTrack (10, 13, 16, or 19 ASCII digits), avoiding O(N^2)
+// epoch-group scans over non-epoch IDs such as "order-999999".
+func isBareEpochDigitString(s string) bool {
+	switch len(s) {
+	case 10, 13, 16, 19:
+	default:
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // markBackground marks report Background when the call (input) is the same
@@ -375,6 +609,19 @@ func (h *HTTP) backgroundCall(ctx context.Context, input *req, heldDb, mockDb in
 			}
 			places, ok := differingHTTPPlaces(r.Mock, input, firstDiffs[i], leavesOf(i), ll, n, bgLeafTextOrNumber)
 			if !ok {
+				continue
+			}
+			// EpochTrack only matches bare integer Unix epochs (10/13/16/19
+			// digits); skip building O(N^2) epoch groups when any differing
+			// live leaf is not a bare epoch digit string.
+			allLiveEpoch := true
+			for _, p := range places {
+				if !isBareEpochDigitString(ll.leaves[p].Value) {
+					allLiveEpoch = false
+					break
+				}
+			}
+			if !allLiveEpoch {
 				continue
 			}
 			key := strings.Join(places, "\x00")
