@@ -290,3 +290,9 @@ func OutsidePoolStructuralRevision(db MockMemDb, kind models.Kind) (uint64, bool
 	}
 	return OutsidePoolRevision(db, kind)
 }
+
+// StructuralStagingGenerationReader returns a real-staging generation
+// invariant across served-mark admits and order bumps.
+type StructuralStagingGenerationReader interface {
+	StructuralStagingGeneration() uint64
+}
