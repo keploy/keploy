@@ -2185,7 +2185,9 @@ func (h *HTTP) strictDynamicValServeModeCore(
 				return false
 			}
 			if liveHasLogin && !anyFitHasExactLogin([]*models.Mock{m}, liveHLogin) {
-				return false
+				if lr, _ := outsideWriteLoginRank(input, m, n); lr > 0 {
+					return false
+				}
 			}
 			if !n.noiseStrict && len(input.body) > 0 && len(input.body) <= maxWordSkeletonBodyBytes && m != nil && m.Spec.HTTPReq != nil {
 				ls := getLiveWordSkel()

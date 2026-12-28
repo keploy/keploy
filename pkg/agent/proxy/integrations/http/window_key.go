@@ -1817,10 +1817,6 @@ func mergeHTTPGiantChunksCtx(ctx context.Context, mockDb integrations.MockMemDb,
 	return mergeHTTPGiantChunksWithDeferResidentCtx(ctx, mockDb, perTest, nil, false, keys, chunkSize, nil, visit)
 }
 
-func mergeHTTPGiantChunksWithDefer(mockDb integrations.MockMemDb, perTest []*models.Mock, keys []string, chunkSize int, extraDefer func(string) bool, visit func(chunk []*models.Mock) bool) error {
-	return mergeHTTPGiantChunksWithDeferResidentCtx(context.Background(), mockDb, perTest, nil, false, keys, chunkSize, extraDefer, visit)
-}
-
 func mergeHTTPGiantChunksWithDeferResident(mockDb integrations.MockMemDb, perTest []*models.Mock, residentOverride []*models.Mock, useResidentOverride bool, keys []string, chunkSize int, extraDefer func(string) bool, visit func(chunk []*models.Mock) bool) error {
 	return mergeHTTPGiantChunksWithDeferResidentCtx(context.Background(), mockDb, perTest, residentOverride, useResidentOverride, keys, chunkSize, extraDefer, visit)
 }
