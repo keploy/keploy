@@ -159,7 +159,11 @@ type ShapeBucketConfig struct {
 	Kind    models.Kind
 	SubKind uint8
 	// IsWrite distinguishes write shapes from read shapes for UUID safety:
-	//   - Reads (!IsWrite): UUID is SAFE in every state (refused O(1)).
+	//   - Reads (!IsWrite): UUID is SAFE when the parser/3.13.23 refuses that
+	//     read in the same state (e.g. PostgreSQL, MySQL, MongoDB, gRPC).
+	//     Where the parser/3.13.23 answers a new-UUID read in that state
+	//     (e.g. HTTP/1.1, HTTP/2, Redis), set UUIDUnsafeInView = true so the
+	//     index NEVER changes an answer.
 	//   - Writes (IsWrite) with a test open (!OutsideTestView): UUID is SAFE
 	//     when answers carry data, UNSAFE when answers are bare receipts.
 	//   - Writes (IsWrite) between tests (OutsideTestView): UUID is UNSAFE
@@ -167,6 +171,14 @@ type ShapeBucketConfig struct {
 	//     use the cursor in the present pause) unless every recording in the
 	//     cohort echoes the request ID (ShapeBucketRecEchoesID).
 	IsWrite bool
+	// UUIDUnsafeInView marks UUID/ULID/KSUID/ObjectID/HexID slots UNSAFE for
+	// this view regardless of IsWrite or AnswerHasData. The index may never
+	// change an answer: parsers set UUIDUnsafeInView = true whenever the
+	// parser/3.13.23 answers a call differing only in a new UUID in this
+	// state (such as HTTP/1.1 and HTTP/2 reads in both states, and Redis
+	// reads), so Query narrows on all other safe positions and never returns
+	// NeverRecorded on a UUID-only difference.
+	UUIDUnsafeInView bool
 	// Shape is the canonical protocol shape key (method/op/route/table/collection
 	// plus noise/redaction/proven flags). Must NEVER contain a pointer address or
 	// per-call live value.
@@ -959,26 +971,27 @@ func shapeBucketViewShapeKey(db MockMemDb, cfg ShapeBucketConfig) string {
 	b.WriteString(cfg.ViewTag)
 	b.WriteString("\x00ds=")
 	b.WriteString(dynScope)
-	fmt.Fprintf(&b, "\x00ws=%d\x00we=%d\x00out=%v\x00w=%v", ws, we, outsideView, cfg.IsWrite)
+	fmt.Fprintf(&b, "\x00ws=%d\x00we=%d\x00out=%v\x00w=%v\x00u=%v", ws, we, outsideView, cfg.IsWrite, cfg.UUIDUnsafeInView)
 	return b.String()
 }
 
 // shapeBucketBuilder accumulates compact value-only structures during the
 // singleflight leader pass and finalizes into an immutable *ShapeBucketIndex.
 type shapeBucketBuilder struct {
-	curPause      int
-	sched         *models.WindowSchedule
-	hasSched      bool
-	isWrite       bool
-	outsideView   bool
-	baseUnix      int64
-	hasBase       bool
-	numSlots      int
-	hasSlots      bool
-	varArity      bool
-	varArityCount int
-	allHasData    bool
-	allEchoID     bool
+	curPause         int
+	sched            *models.WindowSchedule
+	hasSched         bool
+	isWrite          bool
+	uuidUnsafeInView bool
+	outsideView      bool
+	baseUnix         int64
+	hasBase          bool
+	numSlots         int
+	hasSlots         bool
+	varArity         bool
+	varArityCount    int
+	allHasData       bool
+	allEchoID        bool
 
 	nameSlab    strings.Builder
 	recs        []ShapeBucketRecMeta
@@ -998,26 +1011,32 @@ type shapeBucketBuilder struct {
 	totalBytes     int64
 }
 
-func newShapeBucketBuilder(db MockMemDb, isWrite bool) *shapeBucketBuilder {
+func newShapeBucketBuilder(db MockMemDb, isWrite, uuidUnsafeInView bool) *shapeBucketBuilder {
 	curPause, sched, hasSched := CurrentPauseIndex(db)
 	outsideView := OutsideTestView(db)
 	if sv, ok := SequenceViewOf(db); ok && sv.Test != "" {
 		outsideView = false
 	}
 	return &shapeBucketBuilder{
-		curPause:    curPause,
-		sched:       sched,
-		hasSched:    hasSched,
-		isWrite:     isWrite,
-		outsideView: outsideView,
-		allHasData:  true,
-		allEchoID:   true,
+		curPause:         curPause,
+		sched:            sched,
+		hasSched:         hasSched,
+		isWrite:          isWrite,
+		uuidUnsafeInView: uuidUnsafeInView,
+		outsideView:      outsideView,
+		allHasData:       true,
+		allEchoID:        true,
 	}
 }
 
 func (b *shapeBucketBuilder) uuidSafeNow() bool {
+	if b.uuidUnsafeInView {
+		// Parser/3.13.23 answers new-UUID calls in this view (e.g. HTTP/1.1,
+		// HTTP/2, Redis reads): index must never refuse on a UUID-only diff.
+		return false
+	}
 	if !b.isWrite {
-		// Reads: UUID is SAFE in every state (between tests and test open).
+		// Reads where parser/3.13.23 refuses new UUIDs: SAFE in this view.
 		return true
 	}
 	if b.outsideView {
@@ -1474,7 +1493,7 @@ func GetOrBuildShapeBucketIndex(ctx context.Context, db MockMemDb, cfg ShapeBuck
 		if cfg.Stats != nil {
 			cfg.Stats.Builds.Add(1)
 		}
-		leaderBuilder = newShapeBucketBuilder(db, cfg.IsWrite)
+		leaderBuilder = newShapeBucketBuilder(db, cfg.IsWrite, cfg.UUIDUnsafeInView)
 		batchCount := 0
 		sawRawMocks := 0
 		truncated := false

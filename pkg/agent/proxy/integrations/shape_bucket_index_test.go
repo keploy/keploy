@@ -1922,8 +1922,15 @@ func TestShapeBucketIndex_CondC_FullRandomParityAllStatesReadsAndWrites(t *testi
 //   - Login always ranks ahead of date-zone rank.
 func TestShapeBucketIndex_AppZoneBothOrdersAndNilPreservesOrder(t *testing.T) {
 	ist := time.FixedZone("IST", 5*3600+30*60)
-	recTS := time.Date(2026, 12, 27, 19, 30, 0, 0, time.UTC) // 2026-12-28 01:00 IST
-	nowTS := recTS.Add(24 * time.Hour)                       // 2026-12-29 01:00 IST
+	// Recorded at 2026-12-25 10:00 UTC (2026-12-25 15:30 IST):
+	//   app yesterday = 2026-12-24, app today = 2026-12-25.
+	// Replayed at 2026-12-27 19:30 UTC (2026-12-28 01:00 IST):
+	//   live sends 2026-12-27 (app yesterday in IST, agent today in UTC).
+	// Both recordings satisfy SameClockDistance:
+	//   m-ist-24 (2026-12-24 -> 2026-12-27) fits in IST (-1d -> -1d);
+	//   m-utc-25 (2026-12-25 -> 2026-12-27) fits in UTC (0d -> 0d).
+	recTS := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	nowTS := time.Date(2026, 12, 27, 19, 30, 0, 0, time.UTC)
 
 	for _, tc := range []struct {
 		name  string
@@ -1932,8 +1939,8 @@ func TestShapeBucketIndex_AppZoneBothOrdersAndNilPreservesOrder(t *testing.T) {
 		sec   string
 		d2    string
 	}{
-		{"utc_then_ist", "m-utc-27", "2026-12-27", "m-ist-28", "2026-12-28"},
-		{"ist_then_utc", "m-ist-28", "2026-12-28", "m-utc-27", "2026-12-27"},
+		{"utc_then_ist", "m-utc-25", "2026-12-25", "m-ist-24", "2026-12-24"},
+		{"ist_then_utc", "m-ist-24", "2026-12-24", "m-utc-25", "2026-12-25"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mocks := []*models.Mock{
@@ -1969,13 +1976,13 @@ func TestShapeBucketIndex_AppZoneBothOrdersAndNilPreservesOrder(t *testing.T) {
 			}
 			live := []ShapeBucketSlot{
 				{FieldName: "id", Value: "42"},
-				{FieldName: "day", Value: "2026-12-29", Class: ShapeBucketSlotDate},
+				{FieldName: "day", Value: "2026-12-27", Class: ShapeBucketSlotDate},
 			}
 
-			// Known AppZone=+05:30: m-ist-28 MUST win in BOTH recorded orders.
+			// Known AppZone=+05:30: m-ist-24 MUST win in BOTH recorded orders.
 			qIST := idx.Query(live, ShapeBucketQueryOpts{Now: nowTS, AppZone: ist, LoginHash: 1})
-			if qIST.NeverRecorded || len(qIST.Candidates) != 2 || idx.RecName(qIST.Candidates[0]) != "m-ist-28" {
-				t.Fatalf("known IST AppZone (%s): want m-ist-28 first, got %q (%+v)",
+			if qIST.NeverRecorded || len(qIST.Candidates) != 2 || idx.RecName(qIST.Candidates[0]) != "m-ist-24" {
+				t.Fatalf("known IST AppZone (%s): want m-ist-24 first, got %q (%+v)",
 					tc.name, idx.RecName(qIST.Candidates[0]), qIST)
 			}
 

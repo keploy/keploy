@@ -599,3 +599,103 @@ func TestShapeBucketIndex_RejectDateMismatchKeepUnspentAndFA(t *testing.T) {
 		}
 	})
 }
+
+// TestShapeBucketIndex_ReadUUIDUnsafeNeverChangesAnswer proves that when a
+// protocol/state answers a new-UUID read (e.g. HTTP/1.1 & HTTP/2 in both
+// between-tests and open-test states, or Redis), UUIDUnsafeInView=true keeps
+// UUID positions unsafe so Query narrows on all other safe positions without
+// ever returning NeverRecorded on a UUID-only change, while still refusing or
+// narrowing on a second changed value per the parser's own slot policy.
+func TestShapeBucketIndex_ReadUUIDUnsafeNeverChangesAnswer(t *testing.T) {
+	ctx := context.Background()
+	recTS := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	recUUID := "11111111-1111-4111-8111-111111111111"
+	newUUID := "99999999-9999-4999-8999-999999999999"
+
+	mocks := []*models.Mock{
+		{Name: "http-r1", Kind: models.HTTP, Spec: models.MockSpec{ReqTimestampMock: recTS, Metadata: map[string]string{"order_id": recUUID, "tenant": "acme", "amount": "100"}}},
+		{Name: "http-r2", Kind: models.HTTP, Spec: models.MockSpec{ReqTimestampMock: recTS.Add(time.Second), Metadata: map[string]string{"order_id": "22222222-2222-4222-8222-222222222222", "tenant": "beta", "amount": "200"}}},
+	}
+
+	for _, state := range []struct {
+		name        string
+		outsideView bool
+	}{
+		{"between_tests", true},
+		{"open_test", false},
+	} {
+		t.Run("http_read_"+state.name, func(t *testing.T) {
+			db := newMemtwoBucketTestDB()
+			db.outsideView = state.outsideView
+			cfg := ShapeBucketConfig{
+				Kind:             models.HTTP,
+				Shape:            "GET /v1/orders",
+				IsWrite:          false,
+				UUIDUnsafeInView: true,
+				Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
+					for _, m := range mocks {
+						if !visit(m) {
+							return nil
+						}
+					}
+					return nil
+				},
+				Extract: func(m *models.Mock) ShapeBucketExtracted {
+					return ShapeBucketExtracted{
+						AnswerHasData: true,
+						Slots: []ShapeBucketSlot{
+							{FieldName: "order_id", Value: m.Spec.Metadata["order_id"], Class: ShapeBucketSlotUUID},
+							{FieldName: "tenant", Value: m.Spec.Metadata["tenant"], Class: ShapeBucketSlotPlain},
+							{FieldName: "amount", Value: m.Spec.Metadata["amount"], Class: ShapeBucketSlotPlain},
+						},
+					}
+				},
+			}
+			idx, _, err := GetOrBuildShapeBucketIndex(ctx, db, cfg)
+			if err != nil || !idx.Complete {
+				t.Fatalf("build unsafe-UUID read: err=%v complete=%v", err, idx.Complete)
+			}
+			if idx.UUIDSafeInView || !idx.PosUnsafe(0) {
+				t.Fatalf("want UUIDSafeInView=false and slot 0 posUnsafe=true, got UUIDSafeInView=%v posUnsafe0=%v",
+					idx.UUIDSafeInView, idx.PosUnsafe(0))
+			}
+
+			// 1) New UUID ONLY -> narrowed by tenant+amount to http-r1, NEVER refused.
+			qNewUUID := idx.Query([]ShapeBucketSlot{
+				{FieldName: "order_id", Value: newUUID, Class: ShapeBucketSlotUUID},
+				{FieldName: "tenant", Value: "acme", Class: ShapeBucketSlotPlain},
+				{FieldName: "amount", Value: "100", Class: ShapeBucketSlotPlain},
+			}, ShapeBucketQueryOpts{})
+			if qNewUUID.NeverRecorded || qNewUUID.UseSlowPath || len(qNewUUID.Candidates) != 1 || idx.RecName(qNewUUID.Candidates[0]) != "http-r1" {
+				t.Fatalf("%s new-UUID-only read: want narrowed [http-r1] NeverRecorded=false, got %+v", state.name, qNewUUID)
+			}
+
+			// 2) New UUID + second changed safe value -> NeverRecorded=true (0 loads).
+			qSecondChanged := idx.Query([]ShapeBucketSlot{
+				{FieldName: "order_id", Value: newUUID, Class: ShapeBucketSlotUUID},
+				{FieldName: "tenant", Value: "acme", Class: ShapeBucketSlotPlain},
+				{FieldName: "amount", Value: "999", Class: ShapeBucketSlotPlain},
+			}, ShapeBucketQueryOpts{})
+			if !qSecondChanged.NeverRecorded {
+				t.Fatalf("%s new-UUID + changed safe amount: want NeverRecorded=true, got %+v", state.name, qSecondChanged)
+			}
+
+			// 3) Same DB with UUIDUnsafeInView=false (e.g. PG/MySQL/Mongo/gRPC read)
+			// must NOT share cache with UUIDUnsafeInView=true and must refuse O(1).
+			cfgSafe := cfg
+			cfgSafe.UUIDUnsafeInView = false
+			idxSafe, fromCache, err := GetOrBuildShapeBucketIndex(ctx, db, cfgSafe)
+			if err != nil || !idxSafe.Complete || fromCache {
+				t.Fatalf("safe-UUID read must build distinct index: err=%v complete=%v fromCache=%v", err, idxSafe.Complete, fromCache)
+			}
+			qSafe := idxSafe.Query([]ShapeBucketSlot{
+				{FieldName: "order_id", Value: newUUID, Class: ShapeBucketSlotUUID},
+				{FieldName: "tenant", Value: "acme", Class: ShapeBucketSlotPlain},
+				{FieldName: "amount", Value: "100", Class: ShapeBucketSlotPlain},
+			}, ShapeBucketQueryOpts{})
+			if !qSafe.NeverRecorded {
+				t.Fatalf("safe-UUID read view must return NeverRecorded=true, got %+v", qSafe)
+			}
+		})
+	}
+}
