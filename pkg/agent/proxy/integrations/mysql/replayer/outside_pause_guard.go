@@ -2195,10 +2195,20 @@ func decideMySQLOutsidePauseMock(
 		}
 		switch dec.Action {
 		case integrations.OutsidePauseAsToday:
-			// Inside an open test, a write recorded only in a later pause
-			// (neither in <= curPause nor inside the open test's own window)
-			// must stay refused before any no-data repeat can answer it.
-			if inOpenTest && isWrite && hasSched && len(fittingGroup) > 0 {
+			// Inside an open test, a write with a new app-minted ID/UUID (not
+			// pure clock/date drift) recorded only in a later pause (neither
+			// in <= curPause nor inside the open test's own window) must stay
+			// refused before any no-data repeat can answer it. Pure clock-only
+			// no-data writes (equal-ID dated writes, two-worker heartbeats)
+			// remain repeatable across pauses.
+			hasNonClockDiff := false
+			for _, d := range repDiffs {
+				if !d.MarkedOrMasked && !d.ListOrderOnly && d.Kind != dynamicval.KindTimestamp {
+					hasNonClockDiff = true
+					break
+				}
+			}
+			if inOpenTest && isWrite && hasNonClockDiff && hasSched && len(fittingGroup) > 0 {
 				hasPresentOrEarlier := false
 				var openWin models.TestWindow
 				hasOpenWin := curPause >= 0 && curPause < sched.Len()
