@@ -437,10 +437,14 @@ func matchOutsideChangedWriteHomogeneousFast(
 
 	atAppStart := genericIsAtAppStart(mockDb, inOpenTest)
 	shapeReceiptOnly := genericShapeIsReceiptOnly(echo, echoEpoch, liveShapeKey, shapeCands)
-	if res.usedUnnamedPlainNumber && (!shapeReceiptOnly || !genericReleasedWouldAnswer(g.rep, reqBuff)) {
+	if groupFits && res.usedUnnamedPlainNumber && (!shapeReceiptOnly || !genericReleasedWouldAnswer(g.rep, reqBuff)) {
 		return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 	}
+	refusedPlainNumber := !groupFits && res.usedUnnamedPlainNumber
 	if !groupFits && liveShapeKey == "" {
+		if refusedPlainNumber && !shapeReceiptOnly {
+			return nil, false, true, false, nil, genericDynamicScopeKey{}, false
+		}
 		return nil, false, false, false, nil, genericDynamicScopeKey{}, false
 	}
 
@@ -500,6 +504,9 @@ func matchOutsideChangedWriteHomogeneousFast(
 
 	switch dec.Action {
 	case integrations.OutsidePauseServe:
+		if !groupFits && refusedPlainNumber && !dec.AnswersHasData && !shapeReceiptOnly {
+			return nil, false, true, false, nil, genericDynamicScopeKey{}, false
+		}
 		chosen := dec.Mock
 		if !inOpenTest && !groupFits && echo != nil && chosen != nil {
 			echo.markOutsideWriteServedNonFitting(genericRefusedKey(chosen))
@@ -544,6 +551,9 @@ func matchOutsideChangedWriteHomogeneousFast(
 		}
 		return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 	case integrations.OutsidePauseAsToday:
+		if refusedPlainNumber && !dec.AnswersHasData && !shapeReceiptOnly {
+			return nil, false, true, false, nil, genericDynamicScopeKey{}, false
+		}
 		if groupFits {
 			for _, m := range shapeCands {
 				if !reqIsUsed(m) {

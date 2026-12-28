@@ -1091,8 +1091,8 @@ func matchOutsideChangedWritePool(
 					break
 				}
 				if !res.matched || res.opaqueBinaryDiff || res.unclearReason == "binary_frame_diff" || res.unclearReason == "token_count_unclear" {
-					if res.usedUnnamedPlainNumber && hasSharedReceiptOnly && (!sharedShapeReceiptOnly || !genericReleasedWouldAnswer(g.rep, reqBuff)) {
-						prunedPlainNumber = true
+					if res.usedUnnamedPlainNumber {
+						sawRefusedPlainNumber = true
 					}
 					continue
 				}
@@ -1352,9 +1352,6 @@ func matchOutsideChangedWritePool(
 			keptFits = append(keptFits, f)
 		}
 		fits = keptFits
-	}
-	if sawRefusedPlainNumber && !shapeReceiptOnly {
-		prunedPlainNumber = true
 	}
 	if prunedPlainNumber && len(fits) == 0 {
 		return nil, false, true, false, nil, genericDynamicScopeKey{}, false
@@ -1781,6 +1778,9 @@ func matchOutsideChangedWritePool(
 	}
 	switch dec.Action {
 	case integrations.OutsidePauseServe:
+		if sawRefusedPlainNumber && len(fits) == 0 && !dec.AnswersHasData && !shapeReceiptOnly {
+			return nil, false, true, false, nil, genericDynamicScopeKey{}, false
+		}
 		chosen := dec.Mock
 		if len(preferredUnused) > 0 {
 			curPause, sched, hasSched := integrations.CurrentPauseIndex(root)
@@ -1888,6 +1888,9 @@ func matchOutsideChangedWritePool(
 		}
 		return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 	case integrations.OutsidePauseAsToday:
+		if sawRefusedPlainNumber && len(fits) == 0 && !dec.AnswersHasData && !shapeReceiptOnly {
+			return nil, false, true, false, nil, genericDynamicScopeKey{}, false
+		}
 		for _, m := range preferredUnused {
 			if !reqIsUsed(m) && fitSet[m] && fitAllowed(m) {
 				noteLimit(m)
