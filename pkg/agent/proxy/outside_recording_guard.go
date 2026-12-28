@@ -374,7 +374,7 @@ func (h *heldScope) IsOutsideEveryTestRecording(mk *models.Mock) bool {
 	if h == nil || h.MockManager == nil || mk == nil {
 		return false
 	}
-	return h.MockManager.isOutsideEveryTestRecordingIn(h.readView(), mk)
+	return h.isOutsideEveryTestRecordingIn(h.readView(), mk)
 }
 
 // BeforeFirstTest implements integrations.BeforeFirstTestChecker on heldScope
