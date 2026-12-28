@@ -2000,12 +2000,16 @@ func TestTimelessMocks_PerTestGateStartupKeepsOrderAndBetweenTestsMovesLast(t *t
 		if err != nil {
 			t.Fatalf("GetFilteredMocksByKind: %v", err)
 		}
-		if len(offered) < 2 || offered[0].Name != "deliv-2" {
+		// A message delivery consumed at app start is hidden rather than
+		// re-offered behind unused deliveries (3.13.23 answers empty here
+		// too, row of 28 Dec), so test-1 sees only the remaining unused
+		// delivery deliv-2.
+		if len(offered) != 1 || offered[0].Name != "deliv-2" {
 			names := make([]string, 0, len(offered))
 			for _, mk := range offered {
 				names = append(names, mk.Name)
 			}
-			t.Fatalf("delivery consumed at app start must move behind unused: offered=%v, want deliv-2 first", names)
+			t.Fatalf("delivery consumed at app start must not be re-offered: offered=%v, want [deliv-2]", names)
 		}
 	})
 
