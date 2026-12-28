@@ -2467,4 +2467,108 @@ func TestDecideOutsideChangedCallStreamWithFallback_MidStreamClaimFlipRetries(t 
 			t.Fatalf("expected single-pass repeat of r1 without AdmitAndMark: mock=%v passes=%d admitCalls=%d", dec.Mock, passes, admitCalls)
 		}
 	})
+
+	t.Run("fitting_exhausted_with_non_fitting_fillers_never_steals_filler", func(t *testing.T) {
+		for _, copies := range []int{1, 2} {
+			t.Run(fmt.Sprintf("copies_%d", copies), func(t *testing.T) {
+				db := newStubOutsideWriteDB(sched, 0, true, true)
+				cl := NewOutsideWriteClaimSet()
+				fitSet := make(map[string]bool, copies)
+				recs := make([]*models.Mock, 0, copies+200)
+				for i := 0; i < copies; i++ {
+					name := fmt.Sprintf("fit-%02d", i)
+					fitSet[name] = true
+					recs = append(recs, makeGenericMock(name, base.Add(time.Duration(10+i*5)*time.Millisecond), ""))
+				}
+				for i := 0; i < 200; i++ {
+					recs = append(recs, makeGenericMock(fmt.Sprintf("filler-%03d", i), base.Add(time.Duration(100+i)*time.Millisecond), ""))
+				}
+				const callers = 8
+				var pass0Ready atomic.Int32
+				allSawPass0 := make(chan struct{})
+				picked := make([]string, callers)
+				var wg sync.WaitGroup
+				for c := 0; c < callers; c++ {
+					wg.Add(1)
+					go func(idx int) {
+						defer wg.Done()
+						isUsed := func(m *models.Mock) bool { return cl.IsClaimed(db, m.Name) || db.IsRecordingUsed(m) }
+						tierOf := func(m *models.Mock) int {
+							f := fitSet[m.Name]
+							u := isUsed(m)
+							switch {
+							case f && !u:
+								return 0
+							case f && u:
+								return 1
+							case !u:
+								return 2
+							default:
+								return 3
+							}
+						}
+						req := OutsideChangedCallRequest[*models.Mock]{
+							ShapeKey:     fmt.Sprintf("shape:fit-filler-%d", copies),
+							AnswerKind:   OutsideAnswerKindAerospike,
+							Diffs:        diffDiff,
+							MockOf:       func(m *models.Mock) *models.Mock { return m },
+							IsUsed:       isUsed,
+							Fits:         func(m *models.Mock) bool { return fitSet[m.Name] },
+							AnswerFields: plainOKFields,
+						}
+						fb := OutsideReleasedFallback[*models.Mock]{
+							Better: func(cand, best *models.Mock) bool {
+								ct, bt := tierOf(cand), tierOf(best)
+								if ct != bt {
+									return ct < bt
+								}
+								if ct == 1 || ct == 3 {
+									return cand.Spec.ReqTimestampMock.After(best.Spec.ReqTimestampMock)
+								}
+								return cand.Spec.ReqTimestampMock.Before(best.Spec.ReqTimestampMock)
+							},
+							AdmitAndMark: func(dec OutsidePauseDecision[*models.Mock]) bool {
+								if dec.Mock == nil || !cl.TryClaim(db, dec.Mock.Name) {
+									return false
+								}
+								db.markUsed(dec.Mock.Name)
+								return true
+							},
+						}
+						firstPass := true
+						dec, err := DecideOutsideChangedCallStreamWithFallback(db, false, req, fb, func(add func(*models.Mock)) error {
+							for _, r := range recs {
+								add(r)
+							}
+							if firstPass {
+								firstPass = false
+								if pass0Ready.Add(1) == int32(callers) {
+									close(allSawPass0)
+								}
+								<-allSawPass0
+							}
+							return nil
+						})
+						if err != nil || dec.Mock == nil {
+							return
+						}
+						picked[idx] = dec.Mock.Name
+					}(c)
+				}
+				wg.Wait()
+				seen := make(map[string]int, copies)
+				for i, nm := range picked {
+					if !fitSet[nm] {
+						t.Fatalf("copies=%d caller %d stole non-fitting filler %q: picked=%v", copies, i, nm, picked)
+					}
+					seen[nm]++
+				}
+				for name := range fitSet {
+					if seen[name] == 0 {
+						t.Fatalf("copies=%d fitting recording %s was never claimed among %d concurrent callers: picked=%v", copies, name, callers, picked)
+					}
+				}
+			})
+		}
+	})
 }
