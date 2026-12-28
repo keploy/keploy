@@ -20,6 +20,142 @@ import (
 	"go.uber.org/zap"
 )
 
+// httpWriteAdmitFieldName attaches the HTTP route path to a diff field name
+// (stripping the generic body./query. wrapper) so the shared dynamicval admit
+// list sees both the endpoint/table context and the column name.
+func httpWriteAdmitFieldName(input *req, diffPath string) string {
+	field := strings.TrimSpace(diffPath)
+	for _, pfx := range []string{"body.", "query.", "header."} {
+		if strings.HasPrefix(field, pfx) {
+			field = strings.TrimPrefix(field, pfx)
+			break
+		}
+	}
+	if input != nil && input.url != nil {
+		route := strings.Trim(strings.TrimSpace(input.url.Path), "/")
+		if route != "" && field != "" {
+			return route + "." + field
+		}
+	}
+	return field
+}
+
+// httpWriteDiffDisallowed enforces the frozen shared bare-receipt write admit
+// list (dynamicval.AdmitBareReceiptWriteDiffWithOptions) on HTTP/1.1 writes:
+//  1. Bare or equal-answer receipts (isHTTPDataFreeWrite || shapeDataFree):
+//     refuse every differing value (including non-JSON whole bodies and
+//     added/removed/empty JSON keys) unless admitted by the shared admit list
+//     or by the named HTTP protocol exception (sequence counters and
+//     non-entity ephemeral request/trace IDs).
+//  2. Data-carrying writes with a moved clock date: refuse if any other
+//     non-counter, non-ephemeral field differs and is not admitted by the
+//     shared admit list (e.g. UUID + moved date + changed amount/mail/weekday).
+func httpWriteDiffDisallowed(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	input *req,
+	m *models.Mock,
+	diffs []strictField,
+	shapeDataFree bool,
+) bool {
+	if len(diffs) == 0 || m == nil || isReadOnlyHTTPInput(input) {
+		return false
+	}
+	recAt := recordedTimestampOf(m)
+	opts := integrations.DynamicValOptions(mockDb, recAt)
+	if opts.Now.IsZero() {
+		opts.Now = integrations.AppClockNow(mockDb, time.Now())
+	}
+	if opts.AppZone == nil {
+		opts.AppZone = httpAppZoneOf(ctx)
+	}
+	bareReceipt := isHTTPDataFreeWrite(input, m) || shapeDataFree
+	hasMovedClock := false
+	hasUnadmittedOther := false
+	for _, f := range diffs {
+		single := []strictField{f}
+		// Named HTTP protocol exception (3.13.23): sequence counters and
+		// non-entity ephemeral request/trace headers/fields stay admitted.
+		if isOutsideCounterFieldPath(f.diff.Path) || allDiffsAreNonEntityEphemeral(single) {
+			continue
+		}
+		fieldName := httpWriteAdmitFieldName(input, f.diff.Path)
+		fieldOpts := opts
+		fieldOpts.FieldName = fieldName
+		if f.diff.Path == "path" {
+			rSegs := strings.Split(strings.Trim(strings.TrimSpace(unquoteStrictDiffVal(f.diff.Expected)), "/"), "/")
+			lSegs := strings.Split(strings.Trim(strings.TrimSpace(unquoteStrictDiffVal(f.diff.Actual)), "/"), "/")
+			if len(rSegs) != len(lSegs) {
+				if bareReceipt {
+					return true
+				}
+				hasUnadmittedOther = true
+				continue
+			}
+			for i := range rSegs {
+				rSeg := strings.TrimSpace(rSegs[i])
+				lSeg := strings.TrimSpace(lSegs[i])
+				if rSeg == lSeg || rSeg == "" || lSeg == "" {
+					continue
+				}
+				if len(rSeg) >= 6 && len(lSeg) >= 6 && !fieldOpts.RecordedAt.IsZero() && dynamicval.MatchTimestamp(rSeg, lSeg, fieldOpts) {
+					hasMovedClock = true
+					continue
+				}
+				if dynamicval.AdmitBareReceiptWriteDiffWithOptions(fieldName, rSeg, lSeg, fieldOpts) {
+					continue
+				}
+				if bareReceipt {
+					return true
+				}
+				hasUnadmittedOther = true
+			}
+			continue
+		}
+		if f.diff.Path == "body" {
+			recRaw := strings.TrimSpace(string(recordedBody(m.Spec.HTTPReq)))
+			liveRaw := strings.TrimSpace(string(input.body))
+			if recRaw == liveRaw {
+				continue
+			}
+			if recRaw != "" && liveRaw != "" {
+				if len(recRaw) >= 6 && len(liveRaw) >= 6 && !fieldOpts.RecordedAt.IsZero() && dynamicval.MatchTimestamp(recRaw, liveRaw, fieldOpts) {
+					hasMovedClock = true
+					continue
+				}
+				if dynamicval.AdmitBareReceiptWriteDiffWithOptions(fieldName, recRaw, liveRaw, fieldOpts) {
+					continue
+				}
+			}
+			if bareReceipt {
+				return true
+			}
+			hasUnadmittedOther = true
+			continue
+		}
+		rec := strings.TrimSpace(unquoteStrictDiffVal(f.diff.Expected))
+		live := strings.TrimSpace(unquoteStrictDiffVal(f.diff.Actual))
+		if bareReceipt && (f.diff.Kind != models.DiffKindValueChanged || rec == "" || live == "") {
+			return true
+		}
+		if rec == "" || live == "" || rec == live {
+			continue
+		}
+		if len(rec) >= 6 && len(live) >= 6 && !fieldOpts.RecordedAt.IsZero() && dynamicval.MatchTimestamp(rec, live, fieldOpts) {
+			hasMovedClock = true
+			continue
+		}
+		if dynamicval.AdmitBareReceiptWriteDiffWithOptions(fieldName, rec, live, fieldOpts) {
+			continue
+		}
+		if bareReceipt {
+			return true
+		}
+		hasUnadmittedOther = true
+	}
+	return hasMovedClock && hasUnadmittedOther
+}
+
 // httpRuleAWriteDiffHasPlainEntityOrEcho reports whether any dynamicval-different
 // diff in diffs (plain numbers or words, excluding UUIDs, long hex, random
 // tokens, timestamps, clock-shifted dates, JSON-RPC root id, counters, and
@@ -52,10 +188,16 @@ func httpRuleAWriteDiffHasPlainEntityOrEcho(mockDb integrations.MockMemDb, input
 			fieldOpts.JSONRPCRootID = jsonRPCBoth
 		}
 		v, _, _ := dynamicval.MatchFieldValueVerdict(f.diff.Path, rec, live, fieldOpts)
-		if v != dynamicval.VerdictDifferent || dynamicval.SameClockDistance(rec, live, fieldOpts) {
+		if dynamicval.SameClockDistance(rec, live, fieldOpts) || isClockDateOrTimePair(rec, opts.RecordedAt, live, opts.Now) {
 			continue
 		}
-		if anyDiffIsPlainEntityIDField(single) || responseEchoesRecordedDiffValue(m, single) {
+		if v == dynamicval.VerdictDifferent {
+			if anyDiffIsPlainEntityIDField(single) || responseEchoesNonClockRecordedDiffValue(mockDb, m, single) {
+				return true
+			}
+			continue
+		}
+		if v == dynamicval.VerdictAppMinted && !isReadOnlyHTTPInput(input) && responseEchoesNonClockRecordedDiffValue(mockDb, m, single) {
 			return true
 		}
 	}
@@ -1269,12 +1411,99 @@ func (h *HTTP) selectOutsideRuleASecondLookOpt(
 			if !h.allowOutsideChangedValueForMockWithPoolAndDataFree(ctx, mockDb, input, live, m, n, servedTracker, enforceSingle, cands, shapeDataFree, readMemo) {
 				continue
 			}
-			if isNarrowOutsideHTTPWrite(input) && len(chosenTier) > 1 && !shapeDataFree && !isHTTPDataFreeWrite(input, m) {
-				if diffs := strictDiff(ctx, input, live, m, n); httpRuleAWriteDiffHasPlainEntityOrEcho(mockDb, input, m, diffs) {
+			if isNarrowOutsideHTTPWrite(input) {
+				if diffs := strictDiff(ctx, input, live, m, n); httpWriteDiffDisallowed(ctx, mockDb, input, m, diffs, shapeDataFree) {
 					continue
 				}
 			}
+			if isNarrowOutsideHTTPWrite(input) && !shapeDataFree && !isHTTPDataFreeWrite(input, m) {
+				if len(chosenTier) > 1 {
+					if diffs := strictDiff(ctx, input, live, m, n); httpRuleAWriteDiffHasPlainEntityOrEcho(mockDb, input, m, diffs) {
+						continue
+					}
+				} else if len(m.Spec.Correlations) == 0 {
+					if diffs := strictDiff(ctx, input, live, m, n); responseEchoesNonClockRecordedDiffValue(mockDb, m, diffs) {
+						continue
+					}
+				}
+			}
 			filteredTier = append(filteredTier, m)
+		}
+		if len(filteredTier) > 1 && isReadOnlyCall && input.url != nil {
+			// Equality on path/non-clock identity (e.g. a recorded UUID in path
+			// or query/body) MUST win before date-zone ordering or recorded
+			// timestamp so an earlier/better-dated neighbor UUID never steals a
+			// recorded UUID's call.
+			liveExact := normalizeExactPath(input.url.Path)
+			var exactPathFits []*models.Mock
+			for _, fm := range filteredTier {
+				if fm != nil && fm.Spec.HTTPReq != nil {
+					if mp, okP := recordedURLPath(fm.Spec.HTTPReq.URL); okP && normalizeExactPath(mp) == liveExact {
+						exactPathFits = append(exactPathFits, fm)
+					}
+				}
+			}
+			if len(exactPathFits) > 0 && len(exactPathFits) < len(filteredTier) {
+				filteredTier = exactPathFits
+			}
+			if len(filteredTier) > 1 && requestHasClockDateOrTime(input) {
+				now := integrations.AppClockNow(mockDb, time.Now())
+				var clockOnlyFits []*models.Mock
+				for _, fm := range filteredTier {
+					if fm == nil {
+						continue
+					}
+					diffs := strictDiff(ctx, input, live, fm, n)
+					recAt := recordedTimestampOf(fm)
+					opts := integrations.DynamicValOptions(mockDb, recAt)
+					if opts.Now.IsZero() {
+						opts.Now = now
+					}
+					onlyClock := true
+					for _, d := range diffs {
+						if isOutsideCounterFieldPath(d.diff.Path) || allDiffsAreNonEntityEphemeral([]strictField{d}) {
+							continue
+						}
+						if d.diff.Path == "path" {
+							rSegs := strings.Split(strings.Trim(strings.TrimSpace(unquoteStrictDiffVal(d.diff.Expected)), "/"), "/")
+							lSegs := strings.Split(strings.Trim(strings.TrimSpace(unquoteStrictDiffVal(d.diff.Actual)), "/"), "/")
+							if len(rSegs) != len(lSegs) {
+								onlyClock = false
+								break
+							}
+							for i := range rSegs {
+								if rSegs[i] == lSegs[i] {
+									continue
+								}
+								fo := opts
+								fo.FieldName = "path"
+								if !dynamicval.SameClockDistance(rSegs[i], lSegs[i], fo) && !isClockDateOrTimePair(rSegs[i], recAt, lSegs[i], opts.Now) {
+									onlyClock = false
+									break
+								}
+							}
+							if !onlyClock {
+								break
+							}
+							continue
+						}
+						rv := strings.TrimSpace(unquoteStrictDiffVal(d.diff.Expected))
+						lv := strings.TrimSpace(unquoteStrictDiffVal(d.diff.Actual))
+						fo := opts
+						fo.FieldName = d.diff.Path
+						if !dynamicval.SameClockDistance(rv, lv, fo) && !isClockDateOrTimePair(rv, recAt, lv, opts.Now) {
+							onlyClock = false
+							break
+						}
+					}
+					if onlyClock {
+						clockOnlyFits = append(clockOnlyFits, fm)
+					}
+				}
+				if len(clockOnlyFits) > 0 && len(clockOnlyFits) < len(filteredTier) {
+					filteredTier = clockOnlyFits
+				}
+			}
 		}
 		if len(filteredTier) > 0 {
 			if len(input.body) > 0 && pkg.IsJSON(input.body) {
@@ -1452,32 +1681,34 @@ func (h *HTTP) selectOutsideRuleASecondLookFromStore(
 	}
 	laxCtx := withExactMatching(withOutsideTest(context.WithValue(ctx, storeKey{}, db), true), false)
 	var cands []*models.Mock
+	exactHit := false
 	if len(raw) > 0 {
 		var err error
 		cands, err = h.SchemaMatch(laxCtx, input, raw, headerNoise, urlNoise, false)
 		if err != nil {
 			return nil
 		}
-		if len(cands) == 0 && autoURLDynamic {
+		exactHit = len(cands) > 0
+		if !exactHit && autoURLDynamic {
 			cands, err = h.SchemaMatch(laxCtx, input, raw, headerNoise, urlNoise, true)
 			if err != nil {
 				return nil
 			}
 		}
 	}
-	// If resident pool/session candidates yielded no match (including when 1+
-	// other boot HTTP calls are staged while this call was recorded inside a
-	// test on disk), read path-compatible recordings via the shared singleflight
-	// bounded shape scan cache (integrations.RunSharedShapeScan). When a cohort
-	// exceeds the bounded cache (512 mocks / 4 MiB), the truncated result NEVER
-	// proves "never recorded": callers take a bounded stream slot and stream
-	// the full cohort so mock #5,000 and whole-tier ranking stay exact.
-	if len(cands) == 0 && allowDiskStream && !httpGapExactBodyDefinitelyAbsent(ctx, db, input, urlNoise, n.body.Empty()) {
+	// If resident pool/session candidates yielded no exact-path match
+	// (including when 1+ other boot HTTP calls such as startup-1900001 are
+	// staged while this exact path was recorded on disk), consult the indexed
+	// disk store. When resident candidates already had a coarse match, query
+	// ONLY exact path keys on disk so exact-path recordings are never skipped
+	// and never trigger a coarse or full-store walk.
+	exactOnlyDisk := len(cands) > 0 && !exactHit
+	if (len(cands) == 0 || exactOnlyDisk) && allowDiskStream && !httpGapExactBodyDefinitelyAbsent(ctx, db, input, urlNoise, n.body.Empty()) {
 		liveNorm := idKey(input.method, input.url.Path)
 		liveExact := normalizeExactPath(input.url.Path)
 		amzTarget := strings.Join(input.header.Values(amzTargetHeader), ",")
-		skipCoarseGiant := outsideReadCannotMatchDifferentPath(ctx, db, input, urlNoise) &&
-			integrations.HasDeferredGiantCohort(db, models.HTTP, httpWindowCoarseKey(input.method, input.url.Path))
+		skipCoarseGiant := exactOnlyDisk || (outsideReadCannotMatchDifferentPath(ctx, db, input, urlNoise) &&
+			integrations.HasDeferredGiantCohort(db, models.HTTP, httpWindowCoarseKey(input.method, input.url.Path)))
 
 		runDiskRange := func(rctx context.Context, visit func(name string, load func() (*models.Mock, error)) bool) (wholeDone bool, err error) {
 			stoppedEarly := false
@@ -1494,14 +1725,14 @@ func (h *HTTP) selectOutsideRuleASecondLookFromStore(
 			)
 			if len(urlNoise) == 0 && !httpCompareBypassFastPaths.Load() {
 				diskKeys := RequestKeysOf(input.method, input.url.Path, amzTarget, false)
-				if autoURLDynamic && !skipCoarseGiant {
+				if !exactOnlyDisk && autoURLDynamic && !skipCoarseGiant {
 					if ck := CoarseRequestKeyOf(input.method, input.url.Path); ck != "" {
 						diskKeys = append(diskKeys, ck)
 					}
 				}
 				usedIdx, rangeErr = integrations.RangeRecordedSetByKeys(db, models.HTTP, diskKeys, wrapped)
 			}
-			if usedIdx {
+			if usedIdx || (exactOnlyDisk && len(urlNoise) == 0 && !httpCompareBypassFastPaths.Load()) {
 				return true, rangeErr
 			}
 			if !stoppedEarly && rangeErr == nil && (rctx == nil || rctx.Err() == nil) {
@@ -1613,7 +1844,7 @@ func (h *HTTP) selectOutsideRuleASecondLookFromStore(
 						return errIncompleteHTTPShapeScan
 					}
 					if !stoppedByCap && !wholeDone {
-						return errIncompleteHTTPShapeScan
+						return errNoHTTPDiskRecordedSet
 					}
 					return nil
 				},
@@ -1627,8 +1858,10 @@ func (h *HTTP) selectOutsideRuleASecondLookFromStore(
 			return nil
 		}
 		if scanErr != nil {
-			noteHTTPStartHerdNonShareable(ctx)
-			if !errors.Is(scanErr, errIncompleteHTTPShapeScan) && h.Logger != nil {
+			if !errors.Is(scanErr, errNoHTTPDiskRecordedSet) {
+				noteHTTPStartHerdNonShareable(ctx)
+			}
+			if !errors.Is(scanErr, errIncompleteHTTPShapeScan) && !errors.Is(scanErr, errNoHTTPDiskRecordedSet) && h.Logger != nil {
 				h.Logger.Warn("failed streaming recorded HTTP set during outside second look", zap.Error(scanErr))
 			}
 			// Fall back to direct bounded streaming so a transient load error

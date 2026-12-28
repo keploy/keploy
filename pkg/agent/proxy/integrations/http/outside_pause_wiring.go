@@ -531,6 +531,9 @@ func (h *HTTP) httpOutsideWriteDiffsForMock(
 			return nil, 0, false
 		}
 	}
+	if !isReadOnlyHTTPInput(input) && httpWriteDiffDisallowed(ctx, mockDb, input, m, maskedDiffs, shapeDataFree) {
+		return nil, 0, false
+	}
 	// Answers without data (plain ack, empty 200) on writes are answered before
 	// any clock check (preserving tenant/env/login isolation checked above).
 	// Reads must stay on the read path so masked-URL / entity-ID rules run.
@@ -606,7 +609,7 @@ func (h *HTTP) httpOutsideWriteDiffsForMock(
 			if !inGap && len(cands) > 1 && requestHasClockDateOrTime(input) && !allNonClockDiffsAreSeqCounter(maskedDiffs) {
 				return nil, 0, false
 			}
-			if len(cands) > 1 && (responseEchoesRecordedDiffValue(m, maskedDiffs) || anyDiffIsPlainEntityIDField(maskedDiffs)) {
+			if len(cands) > 1 && (responseEchoesNonClockRecordedDiffValue(mockDb, m, maskedDiffs) || anyDiffIsPlainEntityIDField(maskedDiffs)) {
 				return nil, 0, false
 			}
 			return []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictUnclear}}, len(maskedDiffs), true
@@ -660,6 +663,9 @@ func (h *HTTP) httpOutsideWriteDiffsForMock(
 		if !inGap && len(cands) > 1 && cand.hasTimeDiff && !allNonClockDiffsAreSeqCounter(maskedDiffs) {
 			return nil, 0, false
 		}
+		if !isReadOnlyHTTPInput(input) && len(m.Spec.Correlations) == 0 && responseEchoesNonClockRecordedDiffValue(mockDb, m, maskedDiffs) {
+			return nil, 0, false
+		}
 		// Do not drop unused/unclear write recordings before
 		// DecideOutsideChangedCall; let the shared pause function decide
 		// unused-in-present-pause vs exhausted refusal vs single-recording
@@ -667,6 +673,9 @@ func (h *HTTP) httpOutsideWriteDiffsForMock(
 		return []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictUnclear}}, len(maskedDiffs), true
 	}
 	if isReadOnlyHTTPInput(input) {
+		if hasClockDateDiff(mockDb, m, maskedDiffs) && hasNonClockNonEphemeralReadDiff(mockDb, m, maskedDiffs) {
+			return nil, 0, false
+		}
 		for _, d := range maskedDiffs {
 			if strings.HasPrefix(d.diff.Path, "body.") && isOutsideWriteProtectedBodyKey(d.diff.Path) {
 				if !outsideReadAppMintedEntityIDAllowed(ctx, mockDb, cands, input, m, d, readMemo) {
@@ -686,6 +695,12 @@ func (h *HTTP) httpOutsideWriteDiffsForMock(
 			Verdict: dynamicval.VerdictAppMinted,
 			Kind:    dynamicval.KindTimestamp,
 		}}, len(maskedDiffs), true
+	}
+	// If the recorded write answer repeats/echoes a differing non-clock
+	// request value (e.g. "wrote-<rec-uuid>"), never hand back another
+	// request's echoed ID.
+	if !isReadOnlyHTTPInput(input) && len(m.Spec.Correlations) == 0 && responseEchoesNonClockRecordedDiffValue(mockDb, m, maskedDiffs) {
+		return nil, 0, false
 	}
 	return []integrations.OutsideWriteDiff{{
 		Verdict: dynamicval.VerdictAppMinted,
@@ -3192,6 +3207,13 @@ func (h *HTTP) outsideDiffsAllowedForReadInGapWithMemoOpt(
 	if cand.hasClockMismatch {
 		return false
 	}
+	// A read carrying BOTH a changed date/time AND a changed non-clock,
+	// non-ephemeral value (e.g. a new UUID alongside a new date) must be
+	// refused to match 3.13.23 (UUID-only reads and clock-date + ephemeral/
+	// counter reads stay answered).
+	if hasClockDateDiff(mockDb, m, diffs) && hasNonClockNonEphemeralReadDiff(mockDb, m, diffs) {
+		return false
+	}
 	if hasDatedTextDiffsList(input, m, diffs, recAt, opts.Now) {
 		return false
 	}
@@ -3380,8 +3402,13 @@ func outsideReadDiffValueAllowed(ctx context.Context, mockDb integrations.MockMe
 			}
 			rc := urlSegmentTypeClass(rSegs[i])
 			lc := urlSegmentTypeClass(lSegs[i])
-			if rc == "" || rc != lc || (rc == "digits" && (len(rSegs[i]) < 10 || len(lSegs[i]) < 10)) {
+			if rc == "" || rc != lc {
 				return false
+			}
+			if rc == "digits" && (len(rSegs[i]) < 10 || len(lSegs[i]) < 10) {
+				if !isOutsideCallInGap(mockDb) {
+					return false
+				}
 			}
 		}
 		return anyDiff

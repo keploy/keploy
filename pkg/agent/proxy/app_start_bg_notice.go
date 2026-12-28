@@ -3,7 +3,10 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"hash/fnv"
+	"math/bits"
 	"net"
 	"net/http"
 	"net/url"
@@ -15,6 +18,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // maxAppStartDiskBgScan bounds the number of off-heap explicit worker/startup
@@ -22,6 +26,12 @@ import (
 // with thousands of explicit worker mocks cannot trigger an unbounded O(N)
 // disk decode storm at startup.
 const maxAppStartDiskBgScan = 512
+
+// appStartSmallBucketCap is the bucket size below which a small per-bucket
+// lazy parse cache is kept. Above this threshold (e.g. 30,000 recordings on
+// ONE polling route), the bucket builds an 8-byte shape-key index and discards
+// every parsed tree immediately so live heap stays flat and lookup stays O(1).
+const appStartSmallBucketCap = 8
 
 // appStartBucketKey partitions app-start hidden background recordings by
 // protocol-native shape within a kind:
@@ -41,7 +51,31 @@ type appStartBgIndex struct {
 }
 
 type appStartKindIndex struct {
-	buckets map[appStartBucketKey][]*appStartIndexedRec
+	recs    []models.BackgroundRecording
+	buckets map[appStartBucketKey]*appStartBucket
+}
+
+type appStartBucket struct {
+	large   bool
+	indices []uint32
+
+	// Small-bucket path (len(indices) <= appStartSmallBucketCap).
+	smallOnce sync.Once
+	smallRecs []*appStartIndexedRec
+
+	// Large-bucket path (len(indices) > appStartSmallBucketCap): compact 8-byte
+	// time-erased shape hash -> recording index(es) into kindIndex.recs, with
+	// zero parsed JSON/URL/header trees retained in RAM.
+	shapeOnce    sync.Once
+	byShapeFirst map[uint64]uint32
+	byShapeExtra map[uint64][]uint32
+}
+
+type appStartShapeRepKey struct {
+	shape    uint64
+	dest     string
+	recDay   int64
+	offsetsH uint64
 }
 
 type appStartIndexedRec struct {
@@ -101,6 +135,35 @@ type parsedLiveAppStartMiss struct {
 	httpBodyJSONOK bool
 }
 
+// isAppStartHiddenBackgroundName reports whether name refers to a set
+// background (worker:) recording rather than another test's owned mock.
+// At app start, IsAppStartHidden hides later-pause worker: mocks from the
+// start view, so a parser's NotOwned lookup (FindStagedNotOwned) can match a
+// verbatim startup poll against its own later-pause worker: recording and
+// stamp NotOwned=true. Allowing only background names here lets the app-start
+// notice classify those verbatim later-pause worker hits without ever
+// excusing a call that belongs to another test.
+func (m *MockManager) isAppStartHiddenBackgroundName(name string) bool {
+	if m == nil || name == "" {
+		return false
+	}
+	if m.isBackgroundMockName(name) {
+		return true
+	}
+	if v := m.exactView(); v != nil {
+		if _, own := v.index[name]; own {
+			return false
+		}
+	}
+	if !m.IsExplicitWorkerOrStartup(name) {
+		return false
+	}
+	if in := m.background.Load(); in != nil && len(in.startup) > 0 && in.startup[name] && provenswitch.ExactMatching() {
+		return false
+	}
+	return true
+}
+
 // matchesAppStartHiddenBackground reports whether a miss filed before the
 // set's first test matches one of the set's later-pause background recordings
 // that was hidden solely by IsAppStartHidden.
@@ -119,6 +182,9 @@ func (m *MockManager) matchesAppStartHiddenBackground(ctx context.Context, r *mo
 	}
 	v := m.activeReadView()
 	if v == nil || !v.atAppStart || v.startSchedule.Len() == 0 {
+		if m.appStartBgIdx.Load() != nil {
+			m.appStartBgIdx.Store(nil)
+		}
 		return false
 	}
 	kind, ok := appStartBackgroundKind(r.Protocol)
@@ -138,15 +204,8 @@ func (m *MockManager) matchesAppStartHiddenBackground(ctx context.Context, r *mo
 
 	if in := m.background.Load(); in != nil {
 		if ki := m.getOrBuildAppStartBgKindIndex(v, in, kind); ki != nil {
-			for _, entry := range ki.buckets[live.bucketKey] {
-				if live.dest != "" && entry.dest != "" && !sameAppStartDestinationNormalized(live.dest, entry.dest) {
-					continue
-				}
-				recParsed := entry.loadParsed(m)
-				if recParsed == nil || !recParsed.ok {
-					continue
-				}
-				if appStartParsedMatches(live, entry.mock, recParsed, liveNow) {
+			if b := ki.buckets[live.bucketKey]; b != nil {
+				if b.matchLive(m, ki.recs, live, liveNow) {
 					return true
 				}
 			}
@@ -188,6 +247,120 @@ func (m *MockManager) matchesAppStartHiddenBackground(ctx context.Context, r *mo
 	return false
 }
 
+func (b *appStartBucket) matchLive(m *MockManager, recs []models.BackgroundRecording, live *parsedLiveAppStartMiss, liveNow time.Time) bool {
+	if !b.large {
+		b.smallOnce.Do(func() {
+			list := make([]*appStartIndexedRec, 0, len(b.indices))
+			for _, idx := range b.indices {
+				mk := recs[idx].Mock
+				list = append(list, &appStartIndexedRec{
+					mock: mk,
+					dest: normalizeAppStartDest(appStartMockDestination(mk)),
+				})
+			}
+			b.smallRecs = list
+		})
+		for _, entry := range b.smallRecs {
+			if live.dest != "" && entry.dest != "" && !sameAppStartDestinationNormalized(live.dest, entry.dest) {
+				continue
+			}
+			recParsed := entry.loadParsed(m)
+			if recParsed == nil || !recParsed.ok {
+				continue
+			}
+			if appStartParsedMatches(live, entry.mock, recParsed, liveNow) {
+				return true
+			}
+		}
+		return false
+	}
+
+	b.ensureShapeIndex(m, recs)
+	checkIdx := func(idx uint32) bool {
+		mk := recs[idx].Mock
+		recDest := normalizeAppStartDest(appStartMockDestination(mk))
+		if live.dest != "" && recDest != "" && !sameAppStartDestinationNormalized(live.dest, recDest) {
+			return false
+		}
+		recParsed := m.parseRecordedAppStart(mk)
+		return recParsed != nil && recParsed.ok && appStartParsedMatches(live, mk, recParsed, liveNow)
+	}
+	probeShape := func(shape uint64) bool {
+		firstIdx, ok := b.byShapeFirst[shape]
+		if !ok {
+			return false
+		}
+		if checkIdx(firstIdx) {
+			return true
+		}
+		for _, idx := range b.byShapeExtra[shape] {
+			if checkIdx(idx) {
+				return true
+			}
+		}
+		return false
+	}
+
+	liveShape, sawNearEpoch, sawFarEpoch := live.shapeHash(liveNow, appStartEpochEraseNearAnchor)
+	if probeShape(liveShape) {
+		return true
+	}
+	// Fallback probes preserve exact literal parity across >400-day replay gaps
+	// where an epoch was near one clock anchor and far from the other, without
+	// widening the primary 8-byte shape bucket for far-from-clock entity IDs.
+	if sawFarEpoch {
+		if allShape, _, _ := live.shapeHash(liveNow, appStartEpochEraseAll); allShape != liveShape && probeShape(allShape) {
+			return true
+		}
+	}
+	if sawNearEpoch {
+		if noneShape, _, _ := live.shapeHash(liveNow, appStartEpochEraseNone); noneShape != liveShape && probeShape(noneShape) {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *appStartBucket) ensureShapeIndex(m *MockManager, recs []models.BackgroundRecording) {
+	b.shapeOnce.Do(func() {
+		first := make(map[uint64]uint32, len(b.indices))
+		var extra map[uint64][]uint32
+		seenRep := make(map[appStartShapeRepKey]struct{}, min(len(b.indices), 1024))
+		for _, idx := range b.indices {
+			mk := recs[idx].Mock
+			if mk == nil {
+				continue
+			}
+			shape, offsetsH, ok := hashRecordedAppStartMock(mk)
+			if !ok {
+				continue
+			}
+			repKey := appStartShapeRepKey{
+				shape:    shape,
+				dest:     normalizeAppStartDest(appStartMockDestination(mk)),
+				recDay:   mk.Spec.ReqTimestampMock.UTC().Unix() / 86400,
+				offsetsH: offsetsH,
+			}
+			if _, dup := seenRep[repKey]; dup {
+				continue
+			}
+			seenRep[repKey] = struct{}{}
+			if _, exists := first[shape]; !exists {
+				first[shape] = idx
+			} else {
+				if extra == nil {
+					extra = make(map[uint64][]uint32)
+				}
+				extra[shape] = append(extra[shape], idx)
+			}
+		}
+		b.byShapeFirst = first
+		b.byShapeExtra = extra
+		// Release the raw index list once the compact 8-byte shape map is built.
+		b.indices = nil
+	})
+}
+
 func (m *MockManager) getOrBuildAppStartBgKindIndex(v *exactView, in *backgroundInstall, kind models.Kind) *appStartKindIndex {
 	epoch := m.stagingEpoch.Load()
 	if cur := m.appStartBgIdx.Load(); cur != nil && cur.stagingEpoch == epoch && cur.install == in && cur.view == v {
@@ -208,8 +381,8 @@ func (m *MockManager) getOrBuildAppStartBgKindIndex(v *exactView, in *background
 	}
 
 	recs := in.of(kind)
-	buckets := make(map[appStartBucketKey][]*appStartIndexedRec)
-	for _, rec := range recs {
+	buckets := make(map[appStartBucketKey]*appStartBucket)
+	for i, rec := range recs {
 		if rec.Mock == nil || !m.isAppStartHiddenIn(v, rec.Mock) {
 			continue
 		}
@@ -217,13 +390,17 @@ func (m *MockManager) getOrBuildAppStartBgKindIndex(v *exactView, in *background
 		if !ok {
 			continue
 		}
-		entry := &appStartIndexedRec{
-			mock: rec.Mock,
-			dest: normalizeAppStartDest(appStartMockDestination(rec.Mock)),
+		b := buckets[key]
+		if b == nil {
+			b = &appStartBucket{}
+			buckets[key] = b
 		}
-		buckets[key] = append(buckets[key], entry)
+		b.indices = append(b.indices, uint32(i))
 	}
-	ki := &appStartKindIndex{buckets: buckets}
+	for _, b := range buckets {
+		b.large = len(b.indices) > appStartSmallBucketCap
+	}
+	ki := &appStartKindIndex{recs: recs, buckets: buckets}
 	m.appStartIndexBuilds.Add(1)
 
 	nextByKind := make(map[models.Kind]*appStartKindIndex, 4)
@@ -386,6 +563,453 @@ func (live *parsedLiveAppStartMiss) diskWindowKeys() []string {
 		return nil
 	}
 	return keys
+}
+
+type appStartEpochEraseMode uint8
+
+const (
+	appStartEpochEraseNearAnchor appStartEpochEraseMode = iota
+	appStartEpochEraseAll
+	appStartEpochEraseNone
+)
+
+type appStartShapeState struct {
+	anchor       time.Time
+	recordAnchor bool
+	epochMode    appStartEpochEraseMode
+	offsetsH     *uint64
+	sawNearEpoch bool
+	sawFarEpoch  bool
+}
+
+func (live *parsedLiveAppStartMiss) shapeHash(liveNow time.Time, epochMode appStartEpochEraseMode) (uint64, bool, bool) {
+	st := appStartShapeState{
+		anchor:    liveNow,
+		epochMode: epochMode,
+	}
+	var h uint64
+	switch live.kind {
+	case models.Mongo:
+		if live.mongoOpMsg {
+			h = appStartHashPair(0x6d6f6e676f31, live.mongoDB, live.mongoOp, live.mongoColl)
+			h = mix64(h ^ hashMongoValue("", live.mongoClean, &st))
+			if live.mongoDocs != nil {
+				h = mix64(h ^ mix64(0x646f6373^hashMongoValue("docs", live.mongoDocs, &st)))
+			}
+			if live.mongoSeqs != nil {
+				h = mix64(h ^ mix64(0x73657173^hashMongoValue("seqs", live.mongoSeqs, &st)))
+			}
+		} else {
+			h = appStartHashPair(0x6d6f6e676f32, live.mongoFullColl, "", "")
+			h = mix64(h ^ hashMongoValue("", live.mongoClean, &st))
+		}
+	case models.HTTP, models.HTTP2:
+		h = hashHTTPShape(
+			live.httpMethod,
+			live.httpPath,
+			live.httpQuery,
+			live.httpAuth,
+			live.httpBody,
+			live.httpBodyJSON,
+			live.httpBodyJSONOK,
+			&st,
+		)
+	default:
+		return 0, false, false
+	}
+	return h, st.sawNearEpoch, st.sawFarEpoch
+}
+
+// hashRecordedAppStartMock computes the 8-byte time-erased shape hash and
+// relative-timestamp offset fingerprint of rec without retaining any parsed
+// JSON/URL/header structures in memory.
+func hashRecordedAppStartMock(rec *models.Mock) (shape uint64, offsetsH uint64, ok bool) {
+	if rec == nil {
+		return 0, 0, false
+	}
+	recTS := rec.Spec.ReqTimestampMock
+	st := appStartShapeState{
+		anchor:       recTS,
+		recordAnchor: !recTS.IsZero(),
+		epochMode:    appStartEpochEraseNearAnchor,
+		offsetsH:     &offsetsH,
+	}
+	switch rec.Kind {
+	case models.Mongo:
+		if len(rec.Spec.MongoRequests) != 1 || appStartMongoRecordedUser(rec.Spec.Metadata) != "" {
+			return 0, 0, false
+		}
+		recMap, parsed := extractRecordedMongoCanonical(rec.Spec.MongoRequests)
+		if !parsed {
+			return 0, 0, false
+		}
+		if recCmd, hasCmd := recMap["cmd"].(map[string]any); hasCmd {
+			recDB, _ := recCmd["$db"].(string)
+			recOp, recColl := extractMongoOpAndCollection(recCmd)
+			if recDB == "" || recOp == "" || recColl == "" || recColl == "$cmd" {
+				return 0, 0, false
+			}
+			h := appStartHashPair(0x6d6f6e676f31, recDB, recOp, recColl)
+			h = mix64(h ^ hashMongoCommandMapRaw("", recCmd, &st))
+			if docs := recMap["docs"]; docs != nil {
+				h = mix64(h ^ mix64(0x646f6373^hashMongoValue("docs", docs, &st)))
+			}
+			if seqs := recMap["seqs"]; seqs != nil {
+				h = mix64(h ^ mix64(0x73657173^hashMongoValue("seqs", seqs, &st)))
+			}
+			return h, offsetsH, true
+		}
+		if recFull, hasColl := recMap["collection"].(string); hasColl {
+			if recFull == "" || strings.HasSuffix(recFull, ".$cmd") {
+				return 0, 0, false
+			}
+			h := appStartHashPair(0x6d6f6e676f32, recFull, "", "")
+			h = mix64(h ^ hashMongoCommandMapRaw("", asMap(recMap["query"]), &st))
+			return h, offsetsH, true
+		}
+		return 0, 0, false
+
+	case models.HTTP:
+		if rec.Spec.HTTPReq == nil {
+			return 0, 0, false
+		}
+		return hashRecordedHTTPMock(
+			string(rec.Spec.HTTPReq.Method),
+			rec.Spec.HTTPReq.URL,
+			rec.Spec.HTTPReq.Header,
+			rec.Spec.HTTPReq.Body,
+			&st,
+		)
+
+	case models.HTTP2:
+		if rec.Spec.HTTP2Req == nil {
+			return 0, 0, false
+		}
+		return hashRecordedHTTPMock(
+			string(rec.Spec.HTTP2Req.Method),
+			rec.Spec.HTTP2Req.URL,
+			rec.Spec.HTTP2Req.Headers,
+			rec.Spec.HTTP2Req.Body,
+			&st,
+		)
+
+	default:
+		return 0, 0, false
+	}
+}
+
+func hashRecordedHTTPMock(method, rawURL string, headers map[string]string, body string, st *appStartShapeState) (uint64, uint64, bool) {
+	ru, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return 0, 0, false
+	}
+	trimmedBody := strings.TrimSpace(body)
+	var bodyJSON any
+	var bodyJSONOK bool
+	if trimmedBody != "" {
+		bodyJSON, bodyJSONOK = decodeJSONUseNumber([]byte(trimmedBody))
+	}
+	h := hashHTTPShape(
+		strings.ToUpper(strings.TrimSpace(method)),
+		ru.Path,
+		ru.Query(),
+		collectAppStartLoginHeaders(headers),
+		trimmedBody,
+		bodyJSON,
+		bodyJSONOK,
+		st,
+	)
+	var off uint64
+	if st != nil && st.offsetsH != nil {
+		off = *st.offsetsH
+	}
+	return h, off, true
+}
+
+func hashHTTPShape(
+	method, path string,
+	query url.Values,
+	auth map[string]string,
+	body string,
+	bodyJSON any,
+	bodyJSONOK bool,
+	st *appStartShapeState,
+) uint64 {
+	h := appStartHashPair(0x6874747031, method, path, "")
+	// Auth headers are never time-erased: distinct logins always hash distinctly.
+	if len(auth) > 0 {
+		var sum, xor uint64
+		for k, v := range auth {
+			eh := appStartHashPair(0x61757468, k, v, "")
+			sum += eh
+			xor ^= eh
+		}
+		h = mix64(h ^ mix64(sum) ^ bits.RotateLeft64(xor, 17))
+	}
+	// Query parameters: order-independent across keys, order-preserving per key.
+	if len(query) > 0 {
+		var sum, xor uint64
+		for k, vals := range query {
+			kh := appStartHashString(0x716b, k)
+			vh := uint64(len(vals))
+			for _, v := range vals {
+				vh = mix64(vh ^ hashAppStartScalar(k, v, false, false, st))
+			}
+			eh := mix64(kh ^ bits.RotateLeft64(vh, 13))
+			sum += eh
+			xor ^= eh
+		}
+		h = mix64(h ^ mix64(sum) ^ bits.RotateLeft64(xor, 23))
+	}
+	if body != "" {
+		if bodyJSONOK {
+			h = mix64(h ^ mix64(0x6a626f6479^hashMongoValue("", bodyJSON, st)))
+		} else {
+			h = mix64(h ^ appStartHashString(0x72626f6479, body))
+		}
+	}
+	return h
+}
+
+func hashMongoCommandMapRaw(fieldName string, cmd map[string]any, st *appStartShapeState) uint64 {
+	if len(cmd) == 0 {
+		return mix64(0x6d617030)
+	}
+	_, hasStartTx := cmd["startTransaction"]
+	_, hasAutocommit := cmd["autocommit"]
+	isTxStmt := hasStartTx || hasAutocommit
+	var sum, xor uint64
+	count := uint64(0)
+	for k, v := range cmd {
+		if _, skip := appStartMongoWireMetaKeys[k]; skip {
+			continue
+		}
+		nextField := appStartNextField(fieldName, k)
+		if k == "readConcern" {
+			if isTxStmt {
+				continue
+			}
+			if rc, ok := v.(map[string]any); ok {
+				var rcSum, rcXor uint64
+				rcCount := uint64(0)
+				for rk, rv := range rc {
+					if rk == "afterClusterTime" {
+						continue
+					}
+					rcCount++
+					reh := mix64(appStartHashString(0x6b6579, rk) ^ bits.RotateLeft64(hashMongoValue(appStartNextField(nextField, rk), rv, st), 19))
+					rcSum += reh
+					rcXor ^= reh
+				}
+				if rcCount == 0 {
+					continue
+				}
+				count++
+				rcValH := mix64(0x6d617031 ^ rcCount ^ mix64(rcSum) ^ bits.RotateLeft64(rcXor, 29))
+				eh := mix64(appStartHashString(0x6b6579, k) ^ bits.RotateLeft64(rcValH, 19))
+				sum += eh
+				xor ^= eh
+				continue
+			}
+		}
+		count++
+		eh := mix64(appStartHashString(0x6b6579, k) ^ bits.RotateLeft64(hashMongoValue(nextField, v, st), 19))
+		sum += eh
+		xor ^= eh
+	}
+	return mix64(0x6d617031 ^ count ^ mix64(sum) ^ bits.RotateLeft64(xor, 29))
+}
+
+func hashMongoValue(fieldName string, v any, st *appStartShapeState) uint64 {
+	if s, isDate, isNum, ok := unwrapMongoScalar(v); ok {
+		return hashAppStartScalar(fieldName, s, isDate, isNum, st)
+	}
+	switch x := v.(type) {
+	case nil:
+		return mix64(0x6e696c)
+	case bool:
+		if x {
+			return mix64(0x6274727565)
+		}
+		return mix64(0x6266616c7365)
+	case map[string]any:
+		var sum, xor uint64
+		for k, val := range x {
+			eh := mix64(appStartHashString(0x6b6579, k) ^ bits.RotateLeft64(hashMongoValue(appStartNextField(fieldName, k), val, st), 19))
+			sum += eh
+			xor ^= eh
+		}
+		return mix64(0x6d617031 ^ uint64(len(x)) ^ mix64(sum) ^ bits.RotateLeft64(xor, 29))
+	case []any:
+		h := mix64(0x617272 ^ uint64(len(x)))
+		for _, elem := range x {
+			h = mix64(bits.RotateLeft64(h, 11) ^ hashMongoValue(fieldName, elem, st))
+		}
+		return h
+	default:
+		return mix64(0x6f74686572)
+	}
+}
+
+func appStartEpochNearAnchor(ts dynamicval.TimestampShape, anchor time.Time) bool {
+	if anchor.IsZero() {
+		return false
+	}
+	// MatchTimestamp rejects any timestamp > MaxRelativeTimeOffset (400 days)
+	// from its own clock; add 1 day of timezone slack for naive/compact forms.
+	const maxAnchorSlackSec = int64((dynamicval.MaxRelativeTimeOffset + 24*time.Hour) / time.Second)
+	aSec := anchor.Unix()
+	if d := ts.Sec - aSec; d >= -maxAnchorSlackSec && d <= maxAnchorSlackSec {
+		return true
+	}
+	if ts.HasAltSec {
+		if d := ts.AltSec - aSec; d >= -maxAnchorSlackSec && d <= maxAnchorSlackSec {
+			return true
+		}
+	}
+	return false
+}
+
+func hashAppStartScalar(fieldName, val string, isDate, isNum bool, st *appStartShapeState) uint64 {
+	if isDate {
+		var sec int64
+		hasSec := false
+		if t, err := time.Parse(time.RFC3339Nano, val); err == nil {
+			sec = t.Unix()
+			hasSec = true
+		}
+		if st != nil && st.recordAnchor && st.offsetsH != nil {
+			*st.offsetsH = mix64(*st.offsetsH ^ appStartScalarRepFingerprint(fieldName, val, dynamicval.TimestampShape{
+				KindTag:  0x50000001,
+				Sec:      sec,
+				HasClock: hasSec,
+			}, st.anchor))
+		}
+		return mix64(0x74736572617365 ^ 0x50000001)
+	}
+	if ts, ok := dynamicval.ClassifyTimestampShape(fieldName, val); ok {
+		erase := true
+		if ts.IsEpoch && st != nil {
+			near := appStartEpochNearAnchor(ts, st.anchor)
+			if near {
+				st.sawNearEpoch = true
+			} else {
+				st.sawFarEpoch = true
+			}
+			switch st.epochMode {
+			case appStartEpochEraseNearAnchor:
+				erase = near
+			case appStartEpochEraseAll:
+				erase = true
+			case appStartEpochEraseNone:
+				erase = false
+			}
+		}
+		if erase {
+			if st != nil && st.recordAnchor && st.offsetsH != nil {
+				*st.offsetsH = mix64(*st.offsetsH ^ appStartScalarRepFingerprint(fieldName, val, ts, st.anchor))
+			}
+			var typeMask uint64
+			if isNum {
+				typeMask = 1 << 40
+			}
+			return mix64(0x74736572617365 ^ typeMask ^ uint64(ts.KindTag))
+		}
+	}
+	var seed uint64 = 0x737472
+	if isNum {
+		seed = 0x6e756d
+	}
+	return appStartHashString(seed, val)
+}
+
+// appStartScalarRepFingerprint fingerprints a time-erased scalar for
+// recorded-side representative deduplication (seenRep) without affecting the
+// symmetric shape hash. Genuine moving clock polls hash to their exact 1s
+// offset or today-day offset (so 30,000 identical polls collapse to 1 rep),
+// while static historical dates, far-from-clock epochs, or bare numeric IDs on
+// non-time fields hash literally so distinct recordings are never dropped.
+func appStartScalarRepFingerprint(fieldName, val string, ts dynamicval.TimestampShape, recTS time.Time) uint64 {
+	const maxClockOffSec = int64(dynamicval.MaxRelativeTimeOffset / time.Second)
+	if ts.HasClock {
+		diffSec := ts.Sec - recTS.Unix()
+		// Outside dynamicval.MaxRelativeTimeOffset, or a bare numeric epoch on
+		// a non-time field name (which dynamicval rejects within 1m of recTS):
+		// preserve exact literal identity so distinct IDs/values never collapse.
+		if diffSec < -maxClockOffSec || diffSec > maxClockOffSec || (ts.IsEpoch && !appStartLooksLikeTimeFieldName(fieldName)) {
+			return appStartHashPair(0x6c69747473, fieldName, val, "")
+		}
+		return mix64(appStartHashString(0x6f6666736563, fieldName) ^ (uint64(ts.KindTag) << 32) ^ uint64(diffSec))
+	}
+	// Date-only string/number: dynamicval accepts only "today" in some UTC
+	// offset (-12h..+14h), so dayOff must lie in [-1, +1]. Static calendar
+	// dates (e.g. "2020-01-01" vs "2021-05-05") fall outside [-1, +1] and hash
+	// literally so distinct static dates are never deduplicated away.
+	recDay := recTS.UTC().Unix() / 86400
+	valDay := ts.Sec / 86400
+	dayOff := valDay - recDay
+	if dayOff < -1 || dayOff > 1 {
+		return appStartHashPair(0x6c6974646174, fieldName, val, "")
+	}
+	return mix64(appStartHashString(0x6f6666646179, fieldName) ^ (uint64(ts.KindTag) << 32) ^ uint64(dayOff+2))
+}
+
+// appStartLooksLikeTimeFieldName reports whether fieldName carries a common
+// clock/timestamp/expiry cue (e.g. claimedAt, dirtyAt, created_at, timestamp,
+// ts, since, until, expires, ttl, date, time, epoch).
+func appStartLooksLikeTimeFieldName(fieldName string) bool {
+	if fieldName == "" {
+		return false
+	}
+	low := strings.ToLower(strings.TrimSpace(fieldName))
+	if low == "ts" || low == "at" || low == "now" || low == "exp" || low == "iat" || low == "nbf" || low == "ttl" {
+		return true
+	}
+	for _, tok := range []string{
+		"time", "date", "epoch", "stamp", "since", "until", "expir",
+		"clock", "created", "updated", "modified", "deleted", "claimed",
+		"dirty", "seen", "heartbeat", "deadline", "valid", "start", "end",
+		"after", "before", "from", "when", "moment",
+	} {
+		if strings.Contains(low, tok) {
+			return true
+		}
+	}
+	if strings.HasSuffix(low, "_at") || strings.HasSuffix(low, "_ts") ||
+		(len(fieldName) > 2 && strings.HasSuffix(fieldName, "At")) ||
+		(len(fieldName) > 2 && strings.HasSuffix(fieldName, "Ts")) ||
+		(len(fieldName) > 2 && strings.HasSuffix(fieldName, "TS")) {
+		return true
+	}
+	return false
+}
+
+func appStartHashString(seed uint64, s string) uint64 {
+	h := fnv.New64a()
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(buf[:], seed)
+	_, _ = h.Write(buf[:])
+	_, _ = h.Write([]byte(s))
+	return mix64(h.Sum64())
+}
+
+func appStartHashPair(seed uint64, a, b, c string) uint64 {
+	h := fnv.New64a()
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(buf[:], seed)
+	_, _ = h.Write(buf[:])
+	_, _ = h.Write([]byte(a))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(b))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(c))
+	return mix64(h.Sum64())
+}
+
+func mix64(z uint64) uint64 {
+	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+	z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+	return z ^ (z >> 31)
 }
 
 func extractRecordedAppStartKey(rec *models.Mock) (appStartBucketKey, bool) {

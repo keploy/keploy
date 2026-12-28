@@ -26,11 +26,11 @@ func (p *recordingRuleReusableExactProxy) ServeExactWorkerReusableRules(names, c
 // curated-background entries and forwards them to ServeExactWorkerReusableRules.
 func TestServeWorkerExactlyForwardsWorkerRuleAndCuratedSeparately(t *testing.T) {
 	a := &Agent{}
-	a.testWorker = []models.MockEntry{
+	a.testWorker = compactTestWorkerScope([]models.MockEntry{
 		{Name: "jwks-1", Reason: models.WorkerRuleReason("jwks")},
 		{Name: "curated-get-1", Rule: models.CuratedBackgroundRule},
 		{Name: "poll-1"},
-	}
+	})
 	p := &recordingRuleReusableExactProxy{}
 	if err := a.serveWorkerExactly(p); err != nil {
 		t.Fatalf("serveWorkerExactly: %v", err)

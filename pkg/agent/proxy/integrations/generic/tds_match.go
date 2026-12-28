@@ -1753,6 +1753,9 @@ func matchTDSParamOrNumber(sess *dynamicMatchSession, fieldName, recVal, liveVal
 	if v.isRefused() && v.fromUnclearWrite && isTDSPrefixedRandomCodePair(recVal, liveVal, sess.opts) {
 		return sess.markUnclear(fieldName, "prefixed_random_code_unclear")
 	}
+	if v.isRefused() && hasSQLText && isTDSSQLNumericLiteral(recVal) && isTDSSQLNumericLiteral(liveVal) {
+		sess.usedUnnamedPlainNumber = true
+	}
 	return v
 }
 
