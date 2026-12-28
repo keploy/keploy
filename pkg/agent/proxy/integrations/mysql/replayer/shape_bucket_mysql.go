@@ -33,6 +33,74 @@ func MySQLShapeBucketQueryCallsForTest() int64 {
 type mysqlShapeBucketScope struct {
 	inOpenTest bool
 	atAppStart bool
+	shapeNoise map[string][]string
+}
+
+func mysqlIsValidReqBodyNoiseSlotKey(key string, isExec bool) bool {
+	if !isExec {
+		if rest, ok := strings.CutPrefix(key, "body.query.literals."); ok {
+			return len(rest) > 0 && mysqlAllDigitsASCII(rest)
+		}
+		if rest, ok := strings.CutPrefix(key, "query.literals."); ok {
+			return len(rest) > 0 && mysqlAllDigitsASCII(rest)
+		}
+		return false
+	}
+	if rest, ok := strings.CutPrefix(key, "body.params."); ok {
+		return len(rest) > 0 && mysqlAllDigitsASCII(rest)
+	}
+	if rest, ok := strings.CutPrefix(key, "params."); ok {
+		return len(rest) > 0 && mysqlAllDigitsASCII(rest)
+	}
+	if rest, ok := strings.CutPrefix(key, "body.parameters."); ok {
+		if num, ok2 := strings.CutSuffix(rest, ".value"); ok2 {
+			return len(num) > 0 && mysqlAllDigitsASCII(num)
+		}
+	}
+	if rest, ok := strings.CutPrefix(key, "parameters."); ok {
+		if num, ok2 := strings.CutSuffix(rest, ".value"); ok2 {
+			return len(num) > 0 && mysqlAllDigitsASCII(num)
+		}
+	}
+	return false
+}
+
+func mysqlShapeNoiseHasWholeQueryKey(shapeNoise map[string][]string, isExec bool) bool {
+	for k := range shapeNoise {
+		if !mysqlIsValidReqBodyNoiseSlotKey(k, isExec) {
+			return true
+		}
+	}
+	return false
+}
+
+func mysqlShapeNoiseCoversSlot(shapeNoise map[string][]string, isQuery bool, slotIdx int) bool {
+	if len(shapeNoise) == 0 || slotIdx < 0 {
+		return false
+	}
+	idx := strconv.Itoa(slotIdx)
+	if isQuery {
+		if _, ok := shapeNoise["body.query.literals."+idx]; ok {
+			return true
+		}
+		if _, ok := shapeNoise["query.literals."+idx]; ok {
+			return true
+		}
+		return false
+	}
+	if _, ok := shapeNoise["body.params."+idx]; ok {
+		return true
+	}
+	if _, ok := shapeNoise["params."+idx]; ok {
+		return true
+	}
+	if _, ok := shapeNoise["body.parameters."+idx+".value"]; ok {
+		return true
+	}
+	if _, ok := shapeNoise["parameters."+idx+".value"]; ok {
+		return true
+	}
+	return false
 }
 
 // mysqlShapeBucketKeyForLive builds the canonical, value-free, pointer-free
@@ -518,7 +586,8 @@ func extractMySQLShapeBucketRec(m *models.Mock, scope mysqlShapeBucketScope) int
 				role = roles[k]
 			}
 			rv := rawVals[k]
-			marked := mysqlMockSlotMarkedNoiseWithVal(m, true, k, rv, rv)
+			marked := mysqlMockSlotMarkedNoiseWithVal(m, true, k, rv, rv) ||
+				(!integrations.IsLockNameField(colName) && mysqlShapeNoiseCoversSlot(scope.shapeNoise, true, k))
 			echoes := false
 			if isWrite && !isNulls[k] && mysqlSlotCanEchoID(rv) {
 				needle := rv
@@ -583,7 +652,8 @@ func extractMySQLShapeBucketRec(m *models.Mock, scope mysqlShapeBucketScope) int
 				role = roles[k]
 			}
 			rv := rawVals[k]
-			marked := mysqlMockSlotMarkedNoiseWithVal(m, false, k, rv, rv)
+			marked := mysqlMockSlotMarkedNoiseWithVal(m, false, k, rv, rv) ||
+				(!integrations.IsLockNameField(colName) && mysqlShapeNoiseCoversSlot(scope.shapeNoise, false, k))
 			echoes := false
 			if isWrite && !isNulls[k] && mysqlSlotCanEchoID(rv) {
 				needle := rv
@@ -680,7 +750,7 @@ func extractMySQLShapeBucketLive(
 			slots[k] = classifyMySQLShapeBucketSlot(
 				sqlText, false, k, colName, role, hasRowKey,
 				isWrite, isInsert, hasClock, hasAnchor, hasUUID,
-				true, false, false, false, isNulls[k], false, rawVals[k], scope,
+				true, false, false, !integrations.IsLockNameField(colName) && mysqlShapeNoiseCoversSlot(scope.shapeNoise, true, k), isNulls[k], false, rawVals[k], scope,
 			)
 		}
 		return slots, loginHash, true
@@ -729,7 +799,7 @@ func extractMySQLShapeBucketLive(
 			slots[k] = classifyMySQLShapeBucketSlot(
 				liveSQL, true, k, colName, role, hasRowKey,
 				isWrite, isInsert, hasClock, hasAnchor, hasUUID,
-				true, false, false, false, isNulls[k], isTimes[k], rawVals[k], scope,
+				true, false, false, !integrations.IsLockNameField(colName) && mysqlShapeNoiseCoversSlot(scope.shapeNoise, false, k), isNulls[k], isTimes[k], rawVals[k], scope,
 			)
 		}
 		return slots, loginHash, true
@@ -886,15 +956,21 @@ func mysqlRunShapeBucketQuery(
 		return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 	}
 	// Check per-shape learned request-body noise using the exact same keys
-	// used by match.go / outside_notice.go.
+	// used by match.go / outside_notice.go. For writes, slot-level noise marks
+	// only the covered non-lock-name slot as ShapeBucketSlotUnsafe so row keys
+	// stay indexed in O(1); whole-query noise and reads with req noise keep
+	// the slow path so read refusal behavior never changes.
+	var shapeNoise map[string][]string
 	if req.Header.Type == comQuery {
 		if id := sqlStatementIdentity(liveSQL); id != "" {
-			if len(lookupMySQLShapeReqBodyNoise(mockDb, comQuery, maskSQLLiterals(id), nil)) > 0 {
+			shapeNoise = lookupMySQLShapeReqBodyNoise(mockDb, comQuery, maskSQLLiterals(id), nil)
+			if len(shapeNoise) > 0 && (!isWrite || mysqlShapeNoiseHasWholeQueryKey(shapeNoise, false)) {
 				return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 			}
 		}
 	} else if liveSQL != "" {
-		if len(lookupMySQLShapeReqBodyNoise(mockDb, comStmtExecute, foldKey(liveSQL), nil)) > 0 {
+		shapeNoise = lookupMySQLShapeReqBodyNoise(mockDb, comStmtExecute, foldKey(liveSQL), nil)
+		if len(shapeNoise) > 0 && (!isWrite || mysqlShapeNoiseHasWholeQueryKey(shapeNoise, true)) {
 			return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 		}
 	}
@@ -904,6 +980,7 @@ func mysqlRunShapeBucketQuery(
 	scope := mysqlShapeBucketScope{
 		inOpenTest: !outside,
 		atAppStart: atAppStart,
+		shapeNoise: shapeNoise,
 	}
 	liveSlots, loginHash, liveOK := extractMySQLShapeBucketLive(req, liveSQL, liveParams, decodeCtx, isWrite, scope)
 	if !liveOK || len(liveSlots) == 0 {
@@ -1620,7 +1697,8 @@ func mysqlStreamWholeRecordedSetForShape(
 		}
 		if m.TestModeInfo.Lifetime == models.LifetimePerTest &&
 			!integrations.InBackground(mockDb, m.Name) &&
-			!integrations.IsWorkerScopeMock(mockDb, m.Name) {
+			!integrations.IsWorkerScopeMock(mockDb, m.Name) &&
+			!integrations.IsOutsideEveryTestRecording(mockDb, m) {
 			return true
 		}
 		if rk, ok := mysqlShapeBucketKeyForRec(m, hasRedaction); ok && rk == shapeKey {

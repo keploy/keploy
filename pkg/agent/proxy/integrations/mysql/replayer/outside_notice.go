@@ -1370,11 +1370,18 @@ type mysqlSessionShapeEntry struct {
 	snap *mysqlOutsideSnapshot
 }
 
+type mysqlSessionShapeFlight struct {
+	done chan struct{}
+	gen  integrations.SharedGen
+	snap *mysqlOutsideSnapshot
+}
+
 type mysqlSessionShapeCache struct {
-	mu     sync.Mutex
-	armed  bool
-	byTest map[string]mysqlSessionShapeEntry
-	hooked map[string]bool
+	mu       sync.Mutex
+	armed    bool
+	byTest   map[string]mysqlSessionShapeEntry
+	hooked   map[string]bool
+	inFlight map[string]*mysqlSessionShapeFlight
 }
 
 func (c *mysqlSessionShapeCache) dropTest(testName string) {
@@ -1384,6 +1391,7 @@ func (c *mysqlSessionShapeCache) dropTest(testName string) {
 	c.mu.Lock()
 	delete(c.byTest, testName)
 	delete(c.hooked, testName)
+	delete(c.inFlight, testName)
 	c.mu.Unlock()
 }
 
@@ -1395,6 +1403,7 @@ func (c *mysqlSessionShapeCache) dropAll() {
 	c.armed = false
 	c.byTest = nil
 	c.hooked = nil
+	c.inFlight = nil
 	c.mu.Unlock()
 }
 
@@ -1422,6 +1431,7 @@ func getMySQLSessionShapeSnapshot(db integrations.MockMemDb, openTestName string
 		}
 	}
 	var cache *mysqlSessionShapeCache
+	var myFlight *mysqlSessionShapeFlight
 	if canCache {
 		if kept, ok := integrations.Keep(db, mysqlSessionShapeCacheSlot{}, func() any {
 			return &mysqlSessionShapeCache{}
@@ -1429,24 +1439,42 @@ func getMySQLSessionShapeSnapshot(db integrations.MockMemDb, openTestName string
 			cache = kept.(*mysqlSessionShapeCache)
 			needArm := false
 			needViewHook := false
+			var waitFlight *mysqlSessionShapeFlight
 			cache.mu.Lock()
 			if entry, ok := cache.byTest[openTestName]; ok && entry.snap != nil && entry.gen == gen {
 				snap := entry.snap
 				cache.mu.Unlock()
 				return snap
 			}
-			if !cache.armed {
-				cache.armed = true
-				needArm = true
-			}
-			if !cache.hooked[openTestName] {
-				if cache.hooked == nil {
-					cache.hooked = make(map[string]bool, 4)
+			if f := cache.inFlight[openTestName]; f != nil && f.gen == gen {
+				waitFlight = f
+				cache.mu.Unlock()
+			} else {
+				if !cache.armed {
+					cache.armed = true
+					needArm = true
 				}
-				cache.hooked[openTestName] = true
-				needViewHook = true
+				if !cache.hooked[openTestName] {
+					if cache.hooked == nil {
+						cache.hooked = make(map[string]bool, 4)
+					}
+					cache.hooked[openTestName] = true
+					needViewHook = true
+				}
+				if cache.inFlight == nil {
+					cache.inFlight = make(map[string]*mysqlSessionShapeFlight, 4)
+				}
+				myFlight = &mysqlSessionShapeFlight{
+					done: make(chan struct{}),
+					gen:  gen,
+				}
+				cache.inFlight[openTestName] = myFlight
+				cache.mu.Unlock()
 			}
-			cache.mu.Unlock()
+			if waitFlight != nil {
+				<-waitFlight.done
+				return waitFlight.snap
+			}
 			if needViewHook {
 				if ve, ok := db.(integrations.ViewEnd); ok {
 					if !ve.AtViewEnd(func() { cache.dropTest(openTestName) }) {
@@ -1460,12 +1488,51 @@ func getMySQLSessionShapeSnapshot(db integrations.MockMemDb, openTestName string
 			}
 		}
 	}
+	var builtSnap *mysqlOutsideSnapshot
+	if myFlight != nil {
+		defer func() {
+			myFlight.snap = builtSnap
+			cache.mu.Lock()
+			if cache.inFlight[openTestName] == myFlight {
+				delete(cache.inFlight, openTestName)
+			}
+			cache.mu.Unlock()
+			close(myFlight.done)
+		}()
+	}
 	var sess []*models.Mock
 	if sr, ok := db.(integrations.SharedReads); ok {
-		var sok bool
-		_, sess, sok = sr.SharedMocks()
+		sharedPT, sharedSess, sok := sr.SharedMocks()
 		if !sok {
 			return nil
+		}
+		if len(sharedPT) == 0 {
+			sess = sharedSess
+		} else if len(sharedSess) == 0 {
+			sess = sharedPT
+		} else {
+			seen := make(map[*models.Mock]struct{}, len(sharedPT))
+			sess = make([]*models.Mock, 0, len(sharedPT)+len(sharedSess))
+			for _, m := range sharedPT {
+				if m == nil {
+					continue
+				}
+				if _, dup := seen[m]; dup {
+					continue
+				}
+				seen[m] = struct{}{}
+				sess = append(sess, m)
+			}
+			for _, m := range sharedSess {
+				if m == nil {
+					continue
+				}
+				if _, dup := seen[m]; dup {
+					continue
+				}
+				seen[m] = struct{}{}
+				sess = append(sess, m)
+			}
 		}
 	} else {
 		startup, err := db.GetStartupMocks()
@@ -1508,6 +1575,7 @@ func getMySQLSessionShapeSnapshot(db integrations.MockMemDb, openTestName string
 		return nil
 	}
 	snap := buildMySQLOutsideSnapshot(sess, nil, false, nil)
+	builtSnap = snap
 	if cache != nil && canCache {
 		afterSame := false
 		if hasGen {

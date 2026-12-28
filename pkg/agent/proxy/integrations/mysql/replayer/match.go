@@ -2719,18 +2719,31 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 								sg, hasSG := mockDb.(integrations.StagingGenerations)
 								candidates = func(yield func(*models.Mock) bool) {
 									stopped := false
-									if ranges {
-										if err := ranger.RangePerTestMocksInWindow(func(mk *models.Mock) bool {
-											stopped = !yield(mk)
-											return !stopped
-										}); err != nil {
-											walkErr = err
-											return
+									usedOwnedOnly := false
+									if sr, okSR := mockDb.(integrations.SharedReads); okSR {
+										if owned, okOwn := sr.OwnedUnanswered(); okOwn {
+											usedOwnedOnly = true
+											for _, mk := range owned {
+												if stopped = !yield(mk); stopped {
+													break
+												}
+											}
 										}
-									} else {
-										for _, mk := range perTestTier {
-											if stopped = !yield(mk); stopped {
-												break
+									}
+									if !usedOwnedOnly {
+										if ranges {
+											if err := ranger.RangePerTestMocksInWindow(func(mk *models.Mock) bool {
+												stopped = !yield(mk)
+												return !stopped
+											}); err != nil {
+												walkErr = err
+												return
+											}
+										} else {
+											for _, mk := range perTestTier {
+												if stopped = !yield(mk); stopped {
+													break
+												}
 											}
 										}
 									}
@@ -2819,18 +2832,31 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 									isExecWrite := mysqlCommandIsWrite(req, decodeCtx)
 									candidates = func(yield func(*models.Mock) bool) {
 										stopped := false
-										if ranges {
-											if err := ranger.RangePerTestMocksInWindow(func(mk *models.Mock) bool {
-												stopped = !yield(mk)
-												return !stopped
-											}); err != nil {
-												walkErr = err
-												return
+										usedOwnedOnly := false
+										if sr, okSR := mockDb.(integrations.SharedReads); okSR {
+											if owned, okOwn := sr.OwnedUnanswered(); okOwn {
+												usedOwnedOnly = true
+												for _, mk := range owned {
+													if stopped = !yield(mk); stopped {
+														break
+													}
+												}
 											}
-										} else {
-											for _, mk := range perTestTier {
-												if stopped = !yield(mk); stopped {
-													break
+										}
+										if !usedOwnedOnly {
+											if ranges {
+												if err := ranger.RangePerTestMocksInWindow(func(mk *models.Mock) bool {
+													stopped = !yield(mk)
+													return !stopped
+												}); err != nil {
+													walkErr = err
+													return
+												}
+											} else {
+												for _, mk := range perTestTier {
+													if stopped = !yield(mk); stopped {
+														break
+													}
 												}
 											}
 										}
@@ -5280,18 +5306,31 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 							sg, hasSG := mockDb.(integrations.StagingGenerations)
 							candidates = func(yield func(*models.Mock) bool) {
 								stopped := false
-								if ranges {
-									if err := ranger.RangePerTestMocksInWindow(func(mk *models.Mock) bool {
-										stopped = !yield(mk)
-										return !stopped
-									}); err != nil {
-										walkErr = err
-										return
+								usedOwnedOnly := false
+								if sr, okSR := mockDb.(integrations.SharedReads); okSR {
+									if owned, okOwn := sr.OwnedUnanswered(); okOwn {
+										usedOwnedOnly = true
+										for _, mk := range owned {
+											if stopped = !yield(mk); stopped {
+												break
+											}
+										}
 									}
-								} else {
-									for _, mk := range perTestTier {
-										if stopped = !yield(mk); stopped {
-											break
+								}
+								if !usedOwnedOnly {
+									if ranges {
+										if err := ranger.RangePerTestMocksInWindow(func(mk *models.Mock) bool {
+											stopped = !yield(mk)
+											return !stopped
+										}); err != nil {
+											walkErr = err
+											return
+										}
+									} else {
+										for _, mk := range perTestTier {
+											if stopped = !yield(mk); stopped {
+												break
+											}
 										}
 									}
 								}
@@ -5356,18 +5395,31 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 						sg, hasSG := mockDb.(integrations.StagingGenerations)
 						candidates = func(yield func(*models.Mock) bool) {
 							stopped := false
-							if ranges {
-								if err := ranger.RangePerTestMocksInWindow(func(mk *models.Mock) bool {
-									stopped = !yield(mk)
-									return !stopped
-								}); err != nil {
-									walkErr = err
-									return
+							usedOwnedOnly := false
+							if sr, okSR := mockDb.(integrations.SharedReads); okSR {
+								if owned, okOwn := sr.OwnedUnanswered(); okOwn {
+									usedOwnedOnly = true
+									for _, mk := range owned {
+										if stopped = !yield(mk); stopped {
+											break
+										}
+									}
 								}
-							} else {
-								for _, mk := range perTestTier {
-									if stopped = !yield(mk); stopped {
-										break
+							}
+							if !usedOwnedOnly {
+								if ranges {
+									if err := ranger.RangePerTestMocksInWindow(func(mk *models.Mock) bool {
+										stopped = !yield(mk)
+										return !stopped
+									}); err != nil {
+										walkErr = err
+										return
+									}
+								} else {
+									for _, mk := range perTestTier {
+										if stopped = !yield(mk); stopped {
+											break
+										}
 									}
 								}
 							}
@@ -5485,8 +5537,31 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 		}
 	}
 	if req.Header.Type == sCOM_QUERY && !queryMatched && matchedMock == nil && shapeBucketServed != nil && len(shapeBucketServed.Spec.MySQLResponses) > 0 {
-		matchedResp, matchedMock, queryMatched = &shapeBucketServed.Spec.MySQLResponses[0], shapeBucketServed, true
-		outsideWriteClaimed = true
+		deferToOwn := false
+		if !outside {
+			if len(maskedQueryOwnCands) > 0 || len(queryReorderedCands) > 0 || (noiseQueryFallbackMock != nil && testsOwn(noiseQueryFallbackMock)) {
+				deferToOwn = true
+			} else {
+				for _, qc := range queryLiteralCands {
+					if qc != nil && testsOwn(qc) {
+						deferToOwn = true
+						break
+					}
+				}
+				if !deferToOwn {
+					for _, nc := range noiseQueryFallbackCands {
+						if nc != nil && testsOwn(nc) {
+							deferToOwn = true
+							break
+						}
+					}
+				}
+			}
+		}
+		if !deferToOwn {
+			matchedResp, matchedMock, queryMatched = &shapeBucketServed.Spec.MySQLResponses[0], shapeBucketServed, true
+			outsideWriteClaimed = true
+		}
 	}
 	if req.Header.Type == sCOM_QUERY && !queryMatched && opts.outsideSecondLook && len(outsideSecondLookQueryCands) > 0 {
 		// Second-look order: Step 1 exact (above) -> Step 2 clock-moving dates
@@ -6114,6 +6189,12 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			}
 		}
 	}
+	if req.Header.Type == sCOM_QUERY && !queryMatched && matchedMock == nil && !openTestOutsidePauseRefused && !deferredMaskedQueryRefused && shapeBucketServed != nil && len(shapeBucketServed.Spec.MySQLResponses) > 0 {
+		matchedResp, matchedMock, queryMatched = &shapeBucketServed.Spec.MySQLResponses[0], shapeBucketServed, true
+		outsideWriteClaimed = true
+	} else if req.Header.Type == sCOM_QUERY && shapeBucketServed != nil && matchedMock != nil && matchedMock != shapeBucketServed {
+		unclaimMySQLOutsideChangedMock(mockDb, shapeBucketServed.Name)
+	}
 	if req.Header.Type == sCOM_QUERY && !queryMatched && matchedMock == nil && !openTestOutsidePauseRefused && !deferredMaskedQueryRefused && (opts.shapeIndexNeverRecorded == nil || !*opts.shapeIndexNeverRecorded) && sameStatementOnly && !opts.exactOnly && opts.probed == nil && mysqlCommandIsWrite(req, decodeCtx) && !isMySQLLearnRound(ctx) {
 		bgWriteRepeat := false
 		if opts.checkSpentExactOwn != nil {
@@ -6508,9 +6589,11 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 				}
 			}
 		}
-		if chosenMock == nil && shapeBucketServed != nil && len(shapeBucketServed.Spec.MySQLResponses) > 0 {
+		if chosenMock == nil && len(execReorderedCands) == 0 && len(execDynTableCands) == 0 && shapeBucketServed != nil && len(shapeBucketServed.Spec.MySQLResponses) > 0 {
 			chosenResp, chosenMock = recordedResponse(shapeBucketServed), shapeBucketServed
 			outsideWriteClaimed = true
+		} else if shapeBucketServed != nil && chosenMock != nil && chosenMock != shapeBucketServed {
+			unclaimMySQLOutsideChangedMock(mockDb, shapeBucketServed.Name)
 		}
 		if chosenMock == nil && !openTestOutsidePauseRefused && len(deferredOpenOutExecCands) == 0 && !blockNoiseForKnownExec && sameStatementOnly && len(maskedExecOwnCands) == 0 && len(maskedExecPoolCands) >= 1 {
 			actMsg, _ := req.Message.(*mysql.StmtExecutePacket)
@@ -6968,6 +7051,12 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 								}
 							}
 						}
+					}
+					if matchedMock == nil && !openTestOutsidePauseRefused && !deferredMaskedExecRefused && shapeBucketServed != nil && len(shapeBucketServed.Spec.MySQLResponses) > 0 {
+						matchedResp, matchedMock = recordedResponse(shapeBucketServed), shapeBucketServed
+						outsideWriteClaimed = true
+					} else if shapeBucketServed != nil && matchedMock != nil && matchedMock != shapeBucketServed {
+						unclaimMySQLOutsideChangedMock(mockDb, shapeBucketServed.Name)
 					}
 					if matchedMock == nil && !openTestOutsidePauseRefused && !deferredMaskedExecRefused && (opts.shapeIndexNeverRecorded == nil || !*opts.shapeIndexNeverRecorded) && opts.probed == nil && mysqlCommandIsWrite(req, decodeCtx) && !isMySQLLearnRound(ctx) {
 						if bgMock, consume := pickMySQLInTestBackgroundWrite(ctx, logger, mockDb, gate, req, liveStmtQuery, liveStatementParams, decodeCtx, execDriftCands, testsOwn, writeRepeatRefused); bgMock != nil {

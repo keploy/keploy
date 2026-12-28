@@ -7653,3 +7653,3948 @@ spec:
     reqtimestampmock: 2026-12-27T13:01:51.64382756Z
     restimestampmock: 2026-12-27T13:01:51.644216396Z
 connectionId: "6"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-10
+spec:
+    metadata:
+        connID: "0"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_QUERY
+        responseOperation: TextResultSet
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 142
+                sequence_id: 0
+            packet_type: COM_QUERY
+          message:
+            command: 3
+            parameter_count: 0
+            null_bitmap: []
+            new_params_bind_flag: 0
+            parameters: []
+            query: SELECT CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f')) FROM price WHERE item = 'desk-3' AND since < '2026-12-27 13:01:49.006'
+    responses:
+        - header:
+            header:
+                payload_length: 1
+                sequence_id: 1
+            packet_type: TextResultSet
+          message:
+            columnCount: 1
+            columns:
+                - header:
+                    payload_length: 85
+                    sequence_id: 2
+                  catalog: def
+                  schema: ""
+                  table: ""
+                  org_table: ""
+                  name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                  org_name: ""
+                  fixed_length: 12
+                  character_set: 45
+                  column_length: 200
+                  type: 253
+                  flags: 0
+                  decimals: 31
+                  filler:
+                    - 0
+                    - 0
+                  defaultValue: ""
+            eofAfterColumns:
+                - 5
+                - 0
+                - 0
+                - 3
+                - 254
+                - 0
+                - 0
+                - 2
+                - 0
+            rows:
+                - header:
+                    payload_length: 32
+                    sequence_id: 4
+                  values:
+                    - type: 253
+                      name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                      value: blue-3 recorded 13:01:49.012000
+                      unsigned: false
+            FinalResponse:
+                data:
+                    - 5
+                    - 0
+                    - 0
+                    - 5
+                    - 254
+                    - 0
+                    - 0
+                    - 2
+                    - 0
+                type: EOF
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.01051806Z
+    restimestampmock: 2026-12-27T13:01:49.012170348Z
+connectionId: "0"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-23
+spec:
+    metadata:
+        connID: "0"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_QUERY
+        responseOperation: TextResultSet
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 142
+                sequence_id: 0
+            packet_type: COM_QUERY
+          message:
+            command: 3
+            parameter_count: 0
+            null_bitmap: []
+            new_params_bind_flag: 0
+            parameters: []
+            query: SELECT CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f')) FROM price WHERE item = 'desk-3' AND since < '2026-12-27 13:01:49.037'
+    responses:
+        - header:
+            header:
+                payload_length: 1
+                sequence_id: 1
+            packet_type: TextResultSet
+          message:
+            columnCount: 1
+            columns:
+                - header:
+                    payload_length: 85
+                    sequence_id: 2
+                  catalog: def
+                  schema: ""
+                  table: ""
+                  org_table: ""
+                  name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                  org_name: ""
+                  fixed_length: 12
+                  character_set: 45
+                  column_length: 200
+                  type: 253
+                  flags: 0
+                  decimals: 31
+                  filler:
+                    - 0
+                    - 0
+                  defaultValue: ""
+            eofAfterColumns:
+                - 5
+                - 0
+                - 0
+                - 3
+                - 254
+                - 0
+                - 0
+                - 2
+                - 0
+            rows:
+                - header:
+                    payload_length: 32
+                    sequence_id: 4
+                  values:
+                    - type: 253
+                      name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                      value: blue-3 recorded 13:01:49.037000
+                      unsigned: false
+            FinalResponse:
+                data:
+                    - 5
+                    - 0
+                    - 0
+                    - 5
+                    - 254
+                    - 0
+                    - 0
+                    - 2
+                    - 0
+                type: EOF
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.037677758Z
+    restimestampmock: 2026-12-27T13:01:49.038140934Z
+connectionId: "0"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-36
+spec:
+    metadata:
+        connID: "0"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_QUERY
+        responseOperation: TextResultSet
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 142
+                sequence_id: 0
+            packet_type: COM_QUERY
+          message:
+            command: 3
+            parameter_count: 0
+            null_bitmap: []
+            new_params_bind_flag: 0
+            parameters: []
+            query: SELECT CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f')) FROM price WHERE item = 'desk-3' AND since < '2026-12-27 13:01:49.063'
+    responses:
+        - header:
+            header:
+                payload_length: 1
+                sequence_id: 1
+            packet_type: TextResultSet
+          message:
+            columnCount: 1
+            columns:
+                - header:
+                    payload_length: 85
+                    sequence_id: 2
+                  catalog: def
+                  schema: ""
+                  table: ""
+                  org_table: ""
+                  name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                  org_name: ""
+                  fixed_length: 12
+                  character_set: 45
+                  column_length: 200
+                  type: 253
+                  flags: 0
+                  decimals: 31
+                  filler:
+                    - 0
+                    - 0
+                  defaultValue: ""
+            eofAfterColumns:
+                - 5
+                - 0
+                - 0
+                - 3
+                - 254
+                - 0
+                - 0
+                - 2
+                - 0
+            rows:
+                - header:
+                    payload_length: 32
+                    sequence_id: 4
+                  values:
+                    - type: 253
+                      name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                      value: blue-3 recorded 13:01:49.064000
+                      unsigned: false
+            FinalResponse:
+                data:
+                    - 5
+                    - 0
+                    - 0
+                    - 5
+                    - 254
+                    - 0
+                    - 0
+                    - 2
+                    - 0
+                type: EOF
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.064012253Z
+    restimestampmock: 2026-12-27T13:01:49.064617308Z
+connectionId: "0"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-48
+spec:
+    metadata:
+        connID: "0"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_QUERY
+        responseOperation: TextResultSet
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 142
+                sequence_id: 0
+            packet_type: COM_QUERY
+          message:
+            command: 3
+            parameter_count: 0
+            null_bitmap: []
+            new_params_bind_flag: 0
+            parameters: []
+            query: SELECT CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f')) FROM price WHERE item = 'desk-3' AND since < '2026-12-27 13:01:49.093'
+    responses:
+        - header:
+            header:
+                payload_length: 1
+                sequence_id: 1
+            packet_type: TextResultSet
+          message:
+            columnCount: 1
+            columns:
+                - header:
+                    payload_length: 85
+                    sequence_id: 2
+                  catalog: def
+                  schema: ""
+                  table: ""
+                  org_table: ""
+                  name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                  org_name: ""
+                  fixed_length: 12
+                  character_set: 45
+                  column_length: 200
+                  type: 253
+                  flags: 0
+                  decimals: 31
+                  filler:
+                    - 0
+                    - 0
+                  defaultValue: ""
+            eofAfterColumns:
+                - 5
+                - 0
+                - 0
+                - 3
+                - 254
+                - 0
+                - 0
+                - 2
+                - 0
+            rows:
+                - header:
+                    payload_length: 32
+                    sequence_id: 4
+                  values:
+                    - type: 253
+                      name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                      value: blue-3 recorded 13:01:49.094000
+                      unsigned: false
+            FinalResponse:
+                data:
+                    - 5
+                    - 0
+                    - 0
+                    - 5
+                    - 254
+                    - 0
+                    - 0
+                    - 2
+                    - 0
+                type: EOF
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.093865079Z
+    restimestampmock: 2026-12-27T13:01:49.094410261Z
+connectionId: "0"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-59
+spec:
+    metadata:
+        connID: "0"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_QUERY
+        responseOperation: TextResultSet
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 142
+                sequence_id: 0
+            packet_type: COM_QUERY
+          message:
+            command: 3
+            parameter_count: 0
+            null_bitmap: []
+            new_params_bind_flag: 0
+            parameters: []
+            query: SELECT CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f')) FROM price WHERE item = 'desk-3' AND since < '2026-12-27 13:01:49.119'
+    responses:
+        - header:
+            header:
+                payload_length: 1
+                sequence_id: 1
+            packet_type: TextResultSet
+          message:
+            columnCount: 1
+            columns:
+                - header:
+                    payload_length: 85
+                    sequence_id: 2
+                  catalog: def
+                  schema: ""
+                  table: ""
+                  org_table: ""
+                  name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                  org_name: ""
+                  fixed_length: 12
+                  character_set: 45
+                  column_length: 200
+                  type: 253
+                  flags: 0
+                  decimals: 31
+                  filler:
+                    - 0
+                    - 0
+                  defaultValue: ""
+            eofAfterColumns:
+                - 5
+                - 0
+                - 0
+                - 3
+                - 254
+                - 0
+                - 0
+                - 2
+                - 0
+            rows:
+                - header:
+                    payload_length: 32
+                    sequence_id: 4
+                  values:
+                    - type: 253
+                      name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                      value: blue-3 recorded 13:01:49.120000
+                      unsigned: false
+            FinalResponse:
+                data:
+                    - 5
+                    - 0
+                    - 0
+                    - 5
+                    - 254
+                    - 0
+                    - 0
+                    - 2
+                    - 0
+                type: EOF
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.120134271Z
+    restimestampmock: 2026-12-27T13:01:49.120843584Z
+connectionId: "0"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-73
+spec:
+    metadata:
+        connID: "0"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_QUERY
+        responseOperation: TextResultSet
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 142
+                sequence_id: 0
+            packet_type: COM_QUERY
+          message:
+            command: 3
+            parameter_count: 0
+            null_bitmap: []
+            new_params_bind_flag: 0
+            parameters: []
+            query: SELECT CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f')) FROM price WHERE item = 'desk-3' AND since < '2026-12-27 13:01:49.146'
+    responses:
+        - header:
+            header:
+                payload_length: 1
+                sequence_id: 1
+            packet_type: TextResultSet
+          message:
+            columnCount: 1
+            columns:
+                - header:
+                    payload_length: 85
+                    sequence_id: 2
+                  catalog: def
+                  schema: ""
+                  table: ""
+                  org_table: ""
+                  name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                  org_name: ""
+                  fixed_length: 12
+                  character_set: 45
+                  column_length: 200
+                  type: 253
+                  flags: 0
+                  decimals: 31
+                  filler:
+                    - 0
+                    - 0
+                  defaultValue: ""
+            eofAfterColumns:
+                - 5
+                - 0
+                - 0
+                - 3
+                - 254
+                - 0
+                - 0
+                - 2
+                - 0
+            rows:
+                - header:
+                    payload_length: 32
+                    sequence_id: 4
+                  values:
+                    - type: 253
+                      name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                      value: blue-3 recorded 13:01:49.147000
+                      unsigned: false
+            FinalResponse:
+                data:
+                    - 5
+                    - 0
+                    - 0
+                    - 5
+                    - 254
+                    - 0
+                    - 0
+                    - 2
+                    - 0
+                type: EOF
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.146833567Z
+    restimestampmock: 2026-12-27T13:01:49.147380442Z
+connectionId: "0"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-86
+spec:
+    metadata:
+        connID: "0"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_QUERY
+        responseOperation: TextResultSet
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 142
+                sequence_id: 0
+            packet_type: COM_QUERY
+          message:
+            command: 3
+            parameter_count: 0
+            null_bitmap: []
+            new_params_bind_flag: 0
+            parameters: []
+            query: SELECT CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f')) FROM price WHERE item = 'desk-3' AND since < '2026-12-27 13:01:49.173'
+    responses:
+        - header:
+            header:
+                payload_length: 1
+                sequence_id: 1
+            packet_type: TextResultSet
+          message:
+            columnCount: 1
+            columns:
+                - header:
+                    payload_length: 85
+                    sequence_id: 2
+                  catalog: def
+                  schema: ""
+                  table: ""
+                  org_table: ""
+                  name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                  org_name: ""
+                  fixed_length: 12
+                  character_set: 45
+                  column_length: 200
+                  type: 253
+                  flags: 0
+                  decimals: 31
+                  filler:
+                    - 0
+                    - 0
+                  defaultValue: ""
+            eofAfterColumns:
+                - 5
+                - 0
+                - 0
+                - 3
+                - 254
+                - 0
+                - 0
+                - 2
+                - 0
+            rows:
+                - header:
+                    payload_length: 32
+                    sequence_id: 4
+                  values:
+                    - type: 253
+                      name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                      value: blue-3 recorded 13:01:49.175000
+                      unsigned: false
+            FinalResponse:
+                data:
+                    - 5
+                    - 0
+                    - 0
+                    - 5
+                    - 254
+                    - 0
+                    - 0
+                    - 2
+                    - 0
+                type: EOF
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.173623785Z
+    restimestampmock: 2026-12-27T13:01:49.175500418Z
+connectionId: "0"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-100
+spec:
+    metadata:
+        connID: "0"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_QUERY
+        responseOperation: TextResultSet
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 142
+                sequence_id: 0
+            packet_type: COM_QUERY
+          message:
+            command: 3
+            parameter_count: 0
+            null_bitmap: []
+            new_params_bind_flag: 0
+            parameters: []
+            query: SELECT CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f')) FROM price WHERE item = 'desk-3' AND since < '2026-12-27 13:01:49.201'
+    responses:
+        - header:
+            header:
+                payload_length: 1
+                sequence_id: 1
+            packet_type: TextResultSet
+          message:
+            columnCount: 1
+            columns:
+                - header:
+                    payload_length: 85
+                    sequence_id: 2
+                  catalog: def
+                  schema: ""
+                  table: ""
+                  org_table: ""
+                  name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                  org_name: ""
+                  fixed_length: 12
+                  character_set: 45
+                  column_length: 200
+                  type: 253
+                  flags: 0
+                  decimals: 31
+                  filler:
+                    - 0
+                    - 0
+                  defaultValue: ""
+            eofAfterColumns:
+                - 5
+                - 0
+                - 0
+                - 3
+                - 254
+                - 0
+                - 0
+                - 2
+                - 0
+            rows:
+                - header:
+                    payload_length: 32
+                    sequence_id: 4
+                  values:
+                    - type: 253
+                      name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                      value: blue-3 recorded 13:01:49.202000
+                      unsigned: false
+            FinalResponse:
+                data:
+                    - 5
+                    - 0
+                    - 0
+                    - 5
+                    - 254
+                    - 0
+                    - 0
+                    - 2
+                    - 0
+                type: EOF
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.202257012Z
+    restimestampmock: 2026-12-27T13:01:49.203049101Z
+connectionId: "0"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-112
+spec:
+    metadata:
+        connID: "0"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_QUERY
+        responseOperation: TextResultSet
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 142
+                sequence_id: 0
+            packet_type: COM_QUERY
+          message:
+            command: 3
+            parameter_count: 0
+            null_bitmap: []
+            new_params_bind_flag: 0
+            parameters: []
+            query: SELECT CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f')) FROM price WHERE item = 'desk-3' AND since < '2026-12-27 13:01:49.228'
+    responses:
+        - header:
+            header:
+                payload_length: 1
+                sequence_id: 1
+            packet_type: TextResultSet
+          message:
+            columnCount: 1
+            columns:
+                - header:
+                    payload_length: 85
+                    sequence_id: 2
+                  catalog: def
+                  schema: ""
+                  table: ""
+                  org_table: ""
+                  name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                  org_name: ""
+                  fixed_length: 12
+                  character_set: 45
+                  column_length: 200
+                  type: 253
+                  flags: 0
+                  decimals: 31
+                  filler:
+                    - 0
+                    - 0
+                  defaultValue: ""
+            eofAfterColumns:
+                - 5
+                - 0
+                - 0
+                - 3
+                - 254
+                - 0
+                - 0
+                - 2
+                - 0
+            rows:
+                - header:
+                    payload_length: 32
+                    sequence_id: 4
+                  values:
+                    - type: 253
+                      name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                      value: blue-3 recorded 13:01:49.229000
+                      unsigned: false
+            FinalResponse:
+                data:
+                    - 5
+                    - 0
+                    - 0
+                    - 5
+                    - 254
+                    - 0
+                    - 0
+                    - 2
+                    - 0
+                type: EOF
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.228876136Z
+    restimestampmock: 2026-12-27T13:01:49.229248432Z
+connectionId: "0"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-125
+spec:
+    metadata:
+        connID: "0"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_QUERY
+        responseOperation: TextResultSet
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 142
+                sequence_id: 0
+            packet_type: COM_QUERY
+          message:
+            command: 3
+            parameter_count: 0
+            null_bitmap: []
+            new_params_bind_flag: 0
+            parameters: []
+            query: SELECT CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f')) FROM price WHERE item = 'desk-3' AND since < '2026-12-27 13:01:49.254'
+    responses:
+        - header:
+            header:
+                payload_length: 1
+                sequence_id: 1
+            packet_type: TextResultSet
+          message:
+            columnCount: 1
+            columns:
+                - header:
+                    payload_length: 85
+                    sequence_id: 2
+                  catalog: def
+                  schema: ""
+                  table: ""
+                  org_table: ""
+                  name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                  org_name: ""
+                  fixed_length: 12
+                  character_set: 45
+                  column_length: 200
+                  type: 253
+                  flags: 0
+                  decimals: 31
+                  filler:
+                    - 0
+                    - 0
+                  defaultValue: ""
+            eofAfterColumns:
+                - 5
+                - 0
+                - 0
+                - 3
+                - 254
+                - 0
+                - 0
+                - 2
+                - 0
+            rows:
+                - header:
+                    payload_length: 32
+                    sequence_id: 4
+                  values:
+                    - type: 253
+                      name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                      value: blue-3 recorded 13:01:49.255000
+                      unsigned: false
+            FinalResponse:
+                data:
+                    - 5
+                    - 0
+                    - 0
+                    - 5
+                    - 254
+                    - 0
+                    - 0
+                    - 2
+                    - 0
+                type: EOF
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.25481367Z
+    restimestampmock: 2026-12-27T13:01:49.255430858Z
+connectionId: "0"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-137
+spec:
+    metadata:
+        connID: "0"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_QUERY
+        responseOperation: TextResultSet
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 142
+                sequence_id: 0
+            packet_type: COM_QUERY
+          message:
+            command: 3
+            parameter_count: 0
+            null_bitmap: []
+            new_params_bind_flag: 0
+            parameters: []
+            query: SELECT CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f')) FROM price WHERE item = 'desk-3' AND since < '2026-12-27 13:01:49.281'
+    responses:
+        - header:
+            header:
+                payload_length: 1
+                sequence_id: 1
+            packet_type: TextResultSet
+          message:
+            columnCount: 1
+            columns:
+                - header:
+                    payload_length: 85
+                    sequence_id: 2
+                  catalog: def
+                  schema: ""
+                  table: ""
+                  org_table: ""
+                  name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                  org_name: ""
+                  fixed_length: 12
+                  character_set: 45
+                  column_length: 200
+                  type: 253
+                  flags: 0
+                  decimals: 31
+                  filler:
+                    - 0
+                    - 0
+                  defaultValue: ""
+            eofAfterColumns:
+                - 5
+                - 0
+                - 0
+                - 3
+                - 254
+                - 0
+                - 0
+                - 2
+                - 0
+            rows:
+                - header:
+                    payload_length: 32
+                    sequence_id: 4
+                  values:
+                    - type: 253
+                      name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                      value: blue-3 recorded 13:01:49.282000
+                      unsigned: false
+            FinalResponse:
+                data:
+                    - 5
+                    - 0
+                    - 0
+                    - 5
+                    - 254
+                    - 0
+                    - 0
+                    - 2
+                    - 0
+                type: EOF
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.281669933Z
+    restimestampmock: 2026-12-27T13:01:49.282186541Z
+connectionId: "0"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-151
+spec:
+    metadata:
+        connID: "0"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_QUERY
+        responseOperation: TextResultSet
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 142
+                sequence_id: 0
+            packet_type: COM_QUERY
+          message:
+            command: 3
+            parameter_count: 0
+            null_bitmap: []
+            new_params_bind_flag: 0
+            parameters: []
+            query: SELECT CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f')) FROM price WHERE item = 'desk-3' AND since < '2026-12-27 13:01:49.307'
+    responses:
+        - header:
+            header:
+                payload_length: 1
+                sequence_id: 1
+            packet_type: TextResultSet
+          message:
+            columnCount: 1
+            columns:
+                - header:
+                    payload_length: 85
+                    sequence_id: 2
+                  catalog: def
+                  schema: ""
+                  table: ""
+                  org_table: ""
+                  name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                  org_name: ""
+                  fixed_length: 12
+                  character_set: 45
+                  column_length: 200
+                  type: 253
+                  flags: 0
+                  decimals: 31
+                  filler:
+                    - 0
+                    - 0
+                  defaultValue: ""
+            eofAfterColumns:
+                - 5
+                - 0
+                - 0
+                - 3
+                - 254
+                - 0
+                - 0
+                - 2
+                - 0
+            rows:
+                - header:
+                    payload_length: 32
+                    sequence_id: 4
+                  values:
+                    - type: 253
+                      name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                      value: blue-3 recorded 13:01:49.308000
+                      unsigned: false
+            FinalResponse:
+                data:
+                    - 5
+                    - 0
+                    - 0
+                    - 5
+                    - 254
+                    - 0
+                    - 0
+                    - 2
+                    - 0
+                type: EOF
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.308228113Z
+    restimestampmock: 2026-12-27T13:01:49.308795355Z
+connectionId: "0"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-165
+spec:
+    metadata:
+        connID: "0"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_QUERY
+        responseOperation: TextResultSet
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 142
+                sequence_id: 0
+            packet_type: COM_QUERY
+          message:
+            command: 3
+            parameter_count: 0
+            null_bitmap: []
+            new_params_bind_flag: 0
+            parameters: []
+            query: SELECT CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f')) FROM price WHERE item = 'desk-3' AND since < '2026-12-27 13:01:49.334'
+    responses:
+        - header:
+            header:
+                payload_length: 1
+                sequence_id: 1
+            packet_type: TextResultSet
+          message:
+            columnCount: 1
+            columns:
+                - header:
+                    payload_length: 85
+                    sequence_id: 2
+                  catalog: def
+                  schema: ""
+                  table: ""
+                  org_table: ""
+                  name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                  org_name: ""
+                  fixed_length: 12
+                  character_set: 45
+                  column_length: 200
+                  type: 253
+                  flags: 0
+                  decimals: 31
+                  filler:
+                    - 0
+                    - 0
+                  defaultValue: ""
+            eofAfterColumns:
+                - 5
+                - 0
+                - 0
+                - 3
+                - 254
+                - 0
+                - 0
+                - 2
+                - 0
+            rows:
+                - header:
+                    payload_length: 32
+                    sequence_id: 4
+                  values:
+                    - type: 253
+                      name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                      value: blue-3 recorded 13:01:49.334000
+                      unsigned: false
+            FinalResponse:
+                data:
+                    - 5
+                    - 0
+                    - 0
+                    - 5
+                    - 254
+                    - 0
+                    - 0
+                    - 2
+                    - 0
+                type: EOF
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.334626799Z
+    restimestampmock: 2026-12-27T13:01:49.335067453Z
+connectionId: "0"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-176
+spec:
+    metadata:
+        connID: "0"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_QUERY
+        responseOperation: TextResultSet
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 142
+                sequence_id: 0
+            packet_type: COM_QUERY
+          message:
+            command: 3
+            parameter_count: 0
+            null_bitmap: []
+            new_params_bind_flag: 0
+            parameters: []
+            query: SELECT CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f')) FROM price WHERE item = 'desk-3' AND since < '2026-12-27 13:01:49.361'
+    responses:
+        - header:
+            header:
+                payload_length: 1
+                sequence_id: 1
+            packet_type: TextResultSet
+          message:
+            columnCount: 1
+            columns:
+                - header:
+                    payload_length: 85
+                    sequence_id: 2
+                  catalog: def
+                  schema: ""
+                  table: ""
+                  org_table: ""
+                  name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                  org_name: ""
+                  fixed_length: 12
+                  character_set: 45
+                  column_length: 200
+                  type: 253
+                  flags: 0
+                  decimals: 31
+                  filler:
+                    - 0
+                    - 0
+                  defaultValue: ""
+            eofAfterColumns:
+                - 5
+                - 0
+                - 0
+                - 3
+                - 254
+                - 0
+                - 0
+                - 2
+                - 0
+            rows:
+                - header:
+                    payload_length: 32
+                    sequence_id: 4
+                  values:
+                    - type: 253
+                      name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                      value: blue-3 recorded 13:01:49.361000
+                      unsigned: false
+            FinalResponse:
+                data:
+                    - 5
+                    - 0
+                    - 0
+                    - 5
+                    - 254
+                    - 0
+                    - 0
+                    - 2
+                    - 0
+                type: EOF
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.361284466Z
+    restimestampmock: 2026-12-27T13:01:49.362002065Z
+connectionId: "0"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-189
+spec:
+    metadata:
+        connID: "0"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_QUERY
+        responseOperation: TextResultSet
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 142
+                sequence_id: 0
+            packet_type: COM_QUERY
+          message:
+            command: 3
+            parameter_count: 0
+            null_bitmap: []
+            new_params_bind_flag: 0
+            parameters: []
+            query: SELECT CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f')) FROM price WHERE item = 'desk-3' AND since < '2026-12-27 13:01:49.388'
+    responses:
+        - header:
+            header:
+                payload_length: 1
+                sequence_id: 1
+            packet_type: TextResultSet
+          message:
+            columnCount: 1
+            columns:
+                - header:
+                    payload_length: 85
+                    sequence_id: 2
+                  catalog: def
+                  schema: ""
+                  table: ""
+                  org_table: ""
+                  name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                  org_name: ""
+                  fixed_length: 12
+                  character_set: 45
+                  column_length: 200
+                  type: 253
+                  flags: 0
+                  decimals: 31
+                  filler:
+                    - 0
+                    - 0
+                  defaultValue: ""
+            eofAfterColumns:
+                - 5
+                - 0
+                - 0
+                - 3
+                - 254
+                - 0
+                - 0
+                - 2
+                - 0
+            rows:
+                - header:
+                    payload_length: 32
+                    sequence_id: 4
+                  values:
+                    - type: 253
+                      name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                      value: blue-3 recorded 13:01:49.389000
+                      unsigned: false
+            FinalResponse:
+                data:
+                    - 5
+                    - 0
+                    - 0
+                    - 5
+                    - 254
+                    - 0
+                    - 0
+                    - 2
+                    - 0
+                type: EOF
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.388597233Z
+    restimestampmock: 2026-12-27T13:01:49.389284555Z
+connectionId: "0"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-203
+spec:
+    metadata:
+        connID: "0"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_QUERY
+        responseOperation: TextResultSet
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 142
+                sequence_id: 0
+            packet_type: COM_QUERY
+          message:
+            command: 3
+            parameter_count: 0
+            null_bitmap: []
+            new_params_bind_flag: 0
+            parameters: []
+            query: SELECT CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f')) FROM price WHERE item = 'desk-3' AND since < '2026-12-27 13:01:49.415'
+    responses:
+        - header:
+            header:
+                payload_length: 1
+                sequence_id: 1
+            packet_type: TextResultSet
+          message:
+            columnCount: 1
+            columns:
+                - header:
+                    payload_length: 85
+                    sequence_id: 2
+                  catalog: def
+                  schema: ""
+                  table: ""
+                  org_table: ""
+                  name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                  org_name: ""
+                  fixed_length: 12
+                  character_set: 45
+                  column_length: 200
+                  type: 253
+                  flags: 0
+                  decimals: 31
+                  filler:
+                    - 0
+                    - 0
+                  defaultValue: ""
+            eofAfterColumns:
+                - 5
+                - 0
+                - 0
+                - 3
+                - 254
+                - 0
+                - 0
+                - 2
+                - 0
+            rows:
+                - header:
+                    payload_length: 32
+                    sequence_id: 4
+                  values:
+                    - type: 253
+                      name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                      value: blue-3 recorded 13:01:49.416000
+                      unsigned: false
+            FinalResponse:
+                data:
+                    - 5
+                    - 0
+                    - 0
+                    - 5
+                    - 254
+                    - 0
+                    - 0
+                    - 2
+                    - 0
+                type: EOF
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.415652012Z
+    restimestampmock: 2026-12-27T13:01:49.41626367Z
+connectionId: "0"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-216
+spec:
+    metadata:
+        connID: "0"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_QUERY
+        responseOperation: TextResultSet
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 142
+                sequence_id: 0
+            packet_type: COM_QUERY
+          message:
+            command: 3
+            parameter_count: 0
+            null_bitmap: []
+            new_params_bind_flag: 0
+            parameters: []
+            query: SELECT CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f')) FROM price WHERE item = 'desk-3' AND since < '2026-12-27 13:01:49.442'
+    responses:
+        - header:
+            header:
+                payload_length: 1
+                sequence_id: 1
+            packet_type: TextResultSet
+          message:
+            columnCount: 1
+            columns:
+                - header:
+                    payload_length: 85
+                    sequence_id: 2
+                  catalog: def
+                  schema: ""
+                  table: ""
+                  org_table: ""
+                  name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                  org_name: ""
+                  fixed_length: 12
+                  character_set: 45
+                  column_length: 200
+                  type: 253
+                  flags: 0
+                  decimals: 31
+                  filler:
+                    - 0
+                    - 0
+                  defaultValue: ""
+            eofAfterColumns:
+                - 5
+                - 0
+                - 0
+                - 3
+                - 254
+                - 0
+                - 0
+                - 2
+                - 0
+            rows:
+                - header:
+                    payload_length: 32
+                    sequence_id: 4
+                  values:
+                    - type: 253
+                      name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                      value: blue-3 recorded 13:01:49.442000
+                      unsigned: false
+            FinalResponse:
+                data:
+                    - 5
+                    - 0
+                    - 0
+                    - 5
+                    - 254
+                    - 0
+                    - 0
+                    - 2
+                    - 0
+                type: EOF
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.442293219Z
+    restimestampmock: 2026-12-27T13:01:49.442690851Z
+connectionId: "0"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-231
+spec:
+    metadata:
+        connID: "0"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_QUERY
+        responseOperation: TextResultSet
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 142
+                sequence_id: 0
+            packet_type: COM_QUERY
+          message:
+            command: 3
+            parameter_count: 0
+            null_bitmap: []
+            new_params_bind_flag: 0
+            parameters: []
+            query: SELECT CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f')) FROM price WHERE item = 'desk-3' AND since < '2026-12-27 13:01:49.468'
+    responses:
+        - header:
+            header:
+                payload_length: 1
+                sequence_id: 1
+            packet_type: TextResultSet
+          message:
+            columnCount: 1
+            columns:
+                - header:
+                    payload_length: 85
+                    sequence_id: 2
+                  catalog: def
+                  schema: ""
+                  table: ""
+                  org_table: ""
+                  name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                  org_name: ""
+                  fixed_length: 12
+                  character_set: 45
+                  column_length: 200
+                  type: 253
+                  flags: 0
+                  decimals: 31
+                  filler:
+                    - 0
+                    - 0
+                  defaultValue: ""
+            eofAfterColumns:
+                - 5
+                - 0
+                - 0
+                - 3
+                - 254
+                - 0
+                - 0
+                - 2
+                - 0
+            rows:
+                - header:
+                    payload_length: 32
+                    sequence_id: 4
+                  values:
+                    - type: 253
+                      name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                      value: blue-3 recorded 13:01:49.470000
+                      unsigned: false
+            FinalResponse:
+                data:
+                    - 5
+                    - 0
+                    - 0
+                    - 5
+                    - 254
+                    - 0
+                    - 0
+                    - 2
+                    - 0
+                type: EOF
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.468870173Z
+    restimestampmock: 2026-12-27T13:01:49.471110414Z
+connectionId: "0"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-242
+spec:
+    metadata:
+        connID: "0"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_QUERY
+        responseOperation: TextResultSet
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 142
+                sequence_id: 0
+            packet_type: COM_QUERY
+          message:
+            command: 3
+            parameter_count: 0
+            null_bitmap: []
+            new_params_bind_flag: 0
+            parameters: []
+            query: SELECT CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f')) FROM price WHERE item = 'desk-3' AND since < '2026-12-27 13:01:49.496'
+    responses:
+        - header:
+            header:
+                payload_length: 1
+                sequence_id: 1
+            packet_type: TextResultSet
+          message:
+            columnCount: 1
+            columns:
+                - header:
+                    payload_length: 85
+                    sequence_id: 2
+                  catalog: def
+                  schema: ""
+                  table: ""
+                  org_table: ""
+                  name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                  org_name: ""
+                  fixed_length: 12
+                  character_set: 45
+                  column_length: 200
+                  type: 253
+                  flags: 0
+                  decimals: 31
+                  filler:
+                    - 0
+                    - 0
+                  defaultValue: ""
+            eofAfterColumns:
+                - 5
+                - 0
+                - 0
+                - 3
+                - 254
+                - 0
+                - 0
+                - 2
+                - 0
+            rows:
+                - header:
+                    payload_length: 32
+                    sequence_id: 4
+                  values:
+                    - type: 253
+                      name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                      value: blue-3 recorded 13:01:49.497000
+                      unsigned: false
+            FinalResponse:
+                data:
+                    - 5
+                    - 0
+                    - 0
+                    - 5
+                    - 254
+                    - 0
+                    - 0
+                    - 2
+                    - 0
+                type: EOF
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.496643321Z
+    restimestampmock: 2026-12-27T13:01:49.497793359Z
+connectionId: "0"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-255
+spec:
+    metadata:
+        connID: "0"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_QUERY
+        responseOperation: TextResultSet
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 142
+                sequence_id: 0
+            packet_type: COM_QUERY
+          message:
+            command: 3
+            parameter_count: 0
+            null_bitmap: []
+            new_params_bind_flag: 0
+            parameters: []
+            query: SELECT CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f')) FROM price WHERE item = 'desk-3' AND since < '2026-12-27 13:01:49.523'
+    responses:
+        - header:
+            header:
+                payload_length: 1
+                sequence_id: 1
+            packet_type: TextResultSet
+          message:
+            columnCount: 1
+            columns:
+                - header:
+                    payload_length: 85
+                    sequence_id: 2
+                  catalog: def
+                  schema: ""
+                  table: ""
+                  org_table: ""
+                  name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                  org_name: ""
+                  fixed_length: 12
+                  character_set: 45
+                  column_length: 200
+                  type: 253
+                  flags: 0
+                  decimals: 31
+                  filler:
+                    - 0
+                    - 0
+                  defaultValue: ""
+            eofAfterColumns:
+                - 5
+                - 0
+                - 0
+                - 3
+                - 254
+                - 0
+                - 0
+                - 2
+                - 0
+            rows:
+                - header:
+                    payload_length: 32
+                    sequence_id: 4
+                  values:
+                    - type: 253
+                      name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                      value: blue-3 recorded 13:01:49.523000
+                      unsigned: false
+            FinalResponse:
+                data:
+                    - 5
+                    - 0
+                    - 0
+                    - 5
+                    - 254
+                    - 0
+                    - 0
+                    - 2
+                    - 0
+                type: EOF
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.523754448Z
+    restimestampmock: 2026-12-27T13:01:49.524022855Z
+connectionId: "0"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-268
+spec:
+    metadata:
+        connID: "0"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_QUERY
+        responseOperation: TextResultSet
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 142
+                sequence_id: 0
+            packet_type: COM_QUERY
+          message:
+            command: 3
+            parameter_count: 0
+            null_bitmap: []
+            new_params_bind_flag: 0
+            parameters: []
+            query: SELECT CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f')) FROM price WHERE item = 'desk-3' AND since < '2026-12-27 13:01:49.549'
+    responses:
+        - header:
+            header:
+                payload_length: 1
+                sequence_id: 1
+            packet_type: TextResultSet
+          message:
+            columnCount: 1
+            columns:
+                - header:
+                    payload_length: 85
+                    sequence_id: 2
+                  catalog: def
+                  schema: ""
+                  table: ""
+                  org_table: ""
+                  name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                  org_name: ""
+                  fixed_length: 12
+                  character_set: 45
+                  column_length: 200
+                  type: 253
+                  flags: 0
+                  decimals: 31
+                  filler:
+                    - 0
+                    - 0
+                  defaultValue: ""
+            eofAfterColumns:
+                - 5
+                - 0
+                - 0
+                - 3
+                - 254
+                - 0
+                - 0
+                - 2
+                - 0
+            rows:
+                - header:
+                    payload_length: 32
+                    sequence_id: 4
+                  values:
+                    - type: 253
+                      name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                      value: blue-3 recorded 13:01:49.549000
+                      unsigned: false
+            FinalResponse:
+                data:
+                    - 5
+                    - 0
+                    - 0
+                    - 5
+                    - 254
+                    - 0
+                    - 0
+                    - 2
+                    - 0
+                type: EOF
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.549210259Z
+    restimestampmock: 2026-12-27T13:01:49.549493685Z
+connectionId: "0"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-281
+spec:
+    metadata:
+        connID: "0"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_QUERY
+        responseOperation: TextResultSet
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 142
+                sequence_id: 0
+            packet_type: COM_QUERY
+          message:
+            command: 3
+            parameter_count: 0
+            null_bitmap: []
+            new_params_bind_flag: 0
+            parameters: []
+            query: SELECT CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f')) FROM price WHERE item = 'desk-3' AND since < '2026-12-27 13:01:49.575'
+    responses:
+        - header:
+            header:
+                payload_length: 1
+                sequence_id: 1
+            packet_type: TextResultSet
+          message:
+            columnCount: 1
+            columns:
+                - header:
+                    payload_length: 85
+                    sequence_id: 2
+                  catalog: def
+                  schema: ""
+                  table: ""
+                  org_table: ""
+                  name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                  org_name: ""
+                  fixed_length: 12
+                  character_set: 45
+                  column_length: 200
+                  type: 253
+                  flags: 0
+                  decimals: 31
+                  filler:
+                    - 0
+                    - 0
+                  defaultValue: ""
+            eofAfterColumns:
+                - 5
+                - 0
+                - 0
+                - 3
+                - 254
+                - 0
+                - 0
+                - 2
+                - 0
+            rows:
+                - header:
+                    payload_length: 32
+                    sequence_id: 4
+                  values:
+                    - type: 253
+                      name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                      value: blue-3 recorded 13:01:49.577000
+                      unsigned: false
+            FinalResponse:
+                data:
+                    - 5
+                    - 0
+                    - 0
+                    - 5
+                    - 254
+                    - 0
+                    - 0
+                    - 2
+                    - 0
+                type: EOF
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.576336994Z
+    restimestampmock: 2026-12-27T13:01:49.577681109Z
+connectionId: "0"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-1000
+spec:
+    metadata:
+        connID: "0"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_QUERY
+        responseOperation: TextResultSet
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 142
+                sequence_id: 0
+            packet_type: COM_QUERY
+          message:
+            command: 3
+            parameter_count: 0
+            null_bitmap: []
+            new_params_bind_flag: 0
+            parameters: []
+            query: SELECT CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f')) FROM price WHERE item = 'desk-3' AND since < '2026-12-27 13:01:51.074'
+    responses:
+        - header:
+            header:
+                payload_length: 1
+                sequence_id: 1
+            packet_type: TextResultSet
+          message:
+            columnCount: 1
+            columns:
+                - header:
+                    payload_length: 85
+                    sequence_id: 2
+                  catalog: def
+                  schema: ""
+                  table: ""
+                  org_table: ""
+                  name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                  org_name: ""
+                  fixed_length: 12
+                  character_set: 45
+                  column_length: 200
+                  type: 253
+                  flags: 0
+                  decimals: 31
+                  filler:
+                    - 0
+                    - 0
+                  defaultValue: ""
+            eofAfterColumns:
+                - 5
+                - 0
+                - 0
+                - 3
+                - 254
+                - 0
+                - 0
+                - 2
+                - 0
+            rows:
+                - header:
+                    payload_length: 32
+                    sequence_id: 4
+                  values:
+                    - type: 253
+                      name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                      value: blue-3 recorded 13:01:51.075000
+                      unsigned: false
+            FinalResponse:
+                data:
+                    - 5
+                    - 0
+                    - 0
+                    - 5
+                    - 254
+                    - 0
+                    - 0
+                    - 2
+                    - 0
+                type: EOF
+    created: 1798376511
+    reqtimestampmock: 2026-12-27T13:01:51.074668251Z
+    restimestampmock: 2026-12-27T13:01:51.075234293Z
+noise:
+    req:
+        - body.query.literals.3
+connectionId: "0"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-1013
+spec:
+    metadata:
+        connID: "0"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_QUERY
+        responseOperation: TextResultSet
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 142
+                sequence_id: 0
+            packet_type: COM_QUERY
+          message:
+            command: 3
+            parameter_count: 0
+            null_bitmap: []
+            new_params_bind_flag: 0
+            parameters: []
+            query: SELECT CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f')) FROM price WHERE item = 'desk-3' AND since < '2026-12-27 13:01:51.101'
+    responses:
+        - header:
+            header:
+                payload_length: 1
+                sequence_id: 1
+            packet_type: TextResultSet
+          message:
+            columnCount: 1
+            columns:
+                - header:
+                    payload_length: 85
+                    sequence_id: 2
+                  catalog: def
+                  schema: ""
+                  table: ""
+                  org_table: ""
+                  name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                  org_name: ""
+                  fixed_length: 12
+                  character_set: 45
+                  column_length: 200
+                  type: 253
+                  flags: 0
+                  decimals: 31
+                  filler:
+                    - 0
+                    - 0
+                  defaultValue: ""
+            eofAfterColumns:
+                - 5
+                - 0
+                - 0
+                - 3
+                - 254
+                - 0
+                - 0
+                - 2
+                - 0
+            rows:
+                - header:
+                    payload_length: 32
+                    sequence_id: 4
+                  values:
+                    - type: 253
+                      name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                      value: blue-3 recorded 13:01:51.102000
+                      unsigned: false
+            FinalResponse:
+                data:
+                    - 5
+                    - 0
+                    - 0
+                    - 5
+                    - 254
+                    - 0
+                    - 0
+                    - 2
+                    - 0
+                type: EOF
+    created: 1798376511
+    reqtimestampmock: 2026-12-27T13:01:51.101833039Z
+    restimestampmock: 2026-12-27T13:01:51.102290956Z
+noise:
+    req:
+        - body.query.literals.3
+connectionId: "0"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-1026
+spec:
+    metadata:
+        connID: "0"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_QUERY
+        responseOperation: TextResultSet
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 142
+                sequence_id: 0
+            packet_type: COM_QUERY
+          message:
+            command: 3
+            parameter_count: 0
+            null_bitmap: []
+            new_params_bind_flag: 0
+            parameters: []
+            query: SELECT CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f')) FROM price WHERE item = 'desk-3' AND since < '2026-12-27 13:01:51.128'
+    responses:
+        - header:
+            header:
+                payload_length: 1
+                sequence_id: 1
+            packet_type: TextResultSet
+          message:
+            columnCount: 1
+            columns:
+                - header:
+                    payload_length: 85
+                    sequence_id: 2
+                  catalog: def
+                  schema: ""
+                  table: ""
+                  org_table: ""
+                  name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                  org_name: ""
+                  fixed_length: 12
+                  character_set: 45
+                  column_length: 200
+                  type: 253
+                  flags: 0
+                  decimals: 31
+                  filler:
+                    - 0
+                    - 0
+                  defaultValue: ""
+            eofAfterColumns:
+                - 5
+                - 0
+                - 0
+                - 3
+                - 254
+                - 0
+                - 0
+                - 2
+                - 0
+            rows:
+                - header:
+                    payload_length: 32
+                    sequence_id: 4
+                  values:
+                    - type: 253
+                      name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                      value: blue-3 recorded 13:01:51.128000
+                      unsigned: false
+            FinalResponse:
+                data:
+                    - 5
+                    - 0
+                    - 0
+                    - 5
+                    - 254
+                    - 0
+                    - 0
+                    - 2
+                    - 0
+                type: EOF
+    created: 1798376511
+    reqtimestampmock: 2026-12-27T13:01:51.128623557Z
+    restimestampmock: 2026-12-27T13:01:51.130446308Z
+noise:
+    req:
+        - body.query.literals.3
+connectionId: "0"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-1039
+spec:
+    metadata:
+        connID: "0"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_QUERY
+        responseOperation: TextResultSet
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 142
+                sequence_id: 0
+            packet_type: COM_QUERY
+          message:
+            command: 3
+            parameter_count: 0
+            null_bitmap: []
+            new_params_bind_flag: 0
+            parameters: []
+            query: SELECT CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f')) FROM price WHERE item = 'desk-3' AND since < '2026-12-27 13:01:51.155'
+    responses:
+        - header:
+            header:
+                payload_length: 1
+                sequence_id: 1
+            packet_type: TextResultSet
+          message:
+            columnCount: 1
+            columns:
+                - header:
+                    payload_length: 85
+                    sequence_id: 2
+                  catalog: def
+                  schema: ""
+                  table: ""
+                  org_table: ""
+                  name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                  org_name: ""
+                  fixed_length: 12
+                  character_set: 45
+                  column_length: 200
+                  type: 253
+                  flags: 0
+                  decimals: 31
+                  filler:
+                    - 0
+                    - 0
+                  defaultValue: ""
+            eofAfterColumns:
+                - 5
+                - 0
+                - 0
+                - 3
+                - 254
+                - 0
+                - 0
+                - 2
+                - 0
+            rows:
+                - header:
+                    payload_length: 32
+                    sequence_id: 4
+                  values:
+                    - type: 253
+                      name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                      value: blue-3 recorded 13:01:51.156000
+                      unsigned: false
+            FinalResponse:
+                data:
+                    - 5
+                    - 0
+                    - 0
+                    - 5
+                    - 254
+                    - 0
+                    - 0
+                    - 2
+                    - 0
+                type: EOF
+    created: 1798376511
+    reqtimestampmock: 2026-12-27T13:01:51.155665071Z
+    restimestampmock: 2026-12-27T13:01:51.156147845Z
+noise:
+    req:
+        - body.query.literals.3
+connectionId: "0"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-1047
+spec:
+    metadata:
+        connID: "0"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_QUERY
+        responseOperation: TextResultSet
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 142
+                sequence_id: 0
+            packet_type: COM_QUERY
+          message:
+            command: 3
+            parameter_count: 0
+            null_bitmap: []
+            new_params_bind_flag: 0
+            parameters: []
+            query: SELECT CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f')) FROM price WHERE item = 'desk-3' AND since < '2026-12-27 13:01:51.181'
+    responses:
+        - header:
+            header:
+                payload_length: 1
+                sequence_id: 1
+            packet_type: TextResultSet
+          message:
+            columnCount: 1
+            columns:
+                - header:
+                    payload_length: 85
+                    sequence_id: 2
+                  catalog: def
+                  schema: ""
+                  table: ""
+                  org_table: ""
+                  name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                  org_name: ""
+                  fixed_length: 12
+                  character_set: 45
+                  column_length: 200
+                  type: 253
+                  flags: 0
+                  decimals: 31
+                  filler:
+                    - 0
+                    - 0
+                  defaultValue: ""
+            eofAfterColumns:
+                - 5
+                - 0
+                - 0
+                - 3
+                - 254
+                - 0
+                - 0
+                - 2
+                - 0
+            rows:
+                - header:
+                    payload_length: 32
+                    sequence_id: 4
+                  values:
+                    - type: 253
+                      name: CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%H:%i:%s.%f'))
+                      value: blue-3 recorded 13:01:51.182000
+                      unsigned: false
+            FinalResponse:
+                data:
+                    - 5
+                    - 0
+                    - 0
+                    - 5
+                    - 254
+                    - 0
+                    - 0
+                    - 2
+                    - 0
+                type: EOF
+    created: 1798376511
+    reqtimestampmock: 2026-12-27T13:01:51.182221336Z
+    restimestampmock: 2026-12-27T13:01:51.183187245Z
+noise:
+    req:
+        - body.query.literals.3
+connectionId: "0"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-16
+spec:
+    metadata:
+        connID: "12"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_STMT_EXECUTE
+        responseOperation: OK
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 47
+                sequence_id: 0
+            packet_type: COM_STMT_EXECUTE
+          meta:
+            query: UPDATE stock SET seen_at = ? WHERE sku = ?
+          message:
+            status: 23
+            statement_id: 1
+            flags: 0
+            iteration_count: 1
+            parameter_count: 2
+            null_bitmap:
+                - 0
+            new_params_bind_flag: 1
+            parameters:
+                - type: 254
+                  unsigned: false
+                  value: "2026-12-27 13:01:49.006"
+                - type: 254
+                  unsigned: false
+                  value: lamp-2
+    responses:
+        - header:
+            header:
+                payload_length: 48
+                sequence_id: 1
+            packet_type: OK
+          message:
+            header: 0
+            affected_rows: 1
+            last_insert_id: 0
+            status_flags: 2
+            warnings: 0
+            info: '(Rows matched: 1  Changed: 1  Warnings: 0'
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.012548144Z
+    restimestampmock: 2026-12-27T13:01:49.013384887Z
+connectionId: "12"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-31
+spec:
+    metadata:
+        connID: "12"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_STMT_EXECUTE
+        responseOperation: OK
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 47
+                sequence_id: 0
+            packet_type: COM_STMT_EXECUTE
+          meta:
+            query: UPDATE stock SET seen_at = ? WHERE sku = ?
+          message:
+            status: 23
+            statement_id: 2
+            flags: 0
+            iteration_count: 1
+            parameter_count: 2
+            null_bitmap:
+                - 0
+            new_params_bind_flag: 1
+            parameters:
+                - type: 254
+                  unsigned: false
+                  value: "2026-12-27 13:01:49.039"
+                - type: 254
+                  unsigned: false
+                  value: lamp-2
+    responses:
+        - header:
+            header:
+                payload_length: 48
+                sequence_id: 1
+            packet_type: OK
+          message:
+            header: 0
+            affected_rows: 1
+            last_insert_id: 0
+            status_flags: 2
+            warnings: 0
+            info: '(Rows matched: 1  Changed: 1  Warnings: 0'
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.042213353Z
+    restimestampmock: 2026-12-27T13:01:49.042528651Z
+connectionId: "12"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-44
+spec:
+    metadata:
+        connID: "12"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_STMT_EXECUTE
+        responseOperation: OK
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 47
+                sequence_id: 0
+            packet_type: COM_STMT_EXECUTE
+          meta:
+            query: UPDATE stock SET seen_at = ? WHERE sku = ?
+          message:
+            status: 23
+            statement_id: 3
+            flags: 0
+            iteration_count: 1
+            parameter_count: 2
+            null_bitmap:
+                - 0
+            new_params_bind_flag: 1
+            parameters:
+                - type: 254
+                  unsigned: false
+                  value: "2026-12-27 13:01:49.068"
+                - type: 254
+                  unsigned: false
+                  value: lamp-2
+    responses:
+        - header:
+            header:
+                payload_length: 48
+                sequence_id: 1
+            packet_type: OK
+          message:
+            header: 0
+            affected_rows: 1
+            last_insert_id: 0
+            status_flags: 2
+            warnings: 0
+            info: '(Rows matched: 1  Changed: 1  Warnings: 0'
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.069913945Z
+    restimestampmock: 2026-12-27T13:01:49.070736654Z
+connectionId: "12"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-57
+spec:
+    metadata:
+        connID: "12"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_STMT_EXECUTE
+        responseOperation: OK
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 47
+                sequence_id: 0
+            packet_type: COM_STMT_EXECUTE
+          meta:
+            query: UPDATE stock SET seen_at = ? WHERE sku = ?
+          message:
+            status: 23
+            statement_id: 4
+            flags: 0
+            iteration_count: 1
+            parameter_count: 2
+            null_bitmap:
+                - 0
+            new_params_bind_flag: 1
+            parameters:
+                - type: 254
+                  unsigned: false
+                  value: "2026-12-27 13:01:49.096"
+                - type: 254
+                  unsigned: false
+                  value: lamp-2
+    responses:
+        - header:
+            header:
+                payload_length: 48
+                sequence_id: 1
+            packet_type: OK
+          message:
+            header: 0
+            affected_rows: 1
+            last_insert_id: 0
+            status_flags: 2
+            warnings: 0
+            info: '(Rows matched: 1  Changed: 1  Warnings: 0'
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.096901728Z
+    restimestampmock: 2026-12-27T13:01:49.097482908Z
+connectionId: "12"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-68
+spec:
+    metadata:
+        connID: "12"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_STMT_EXECUTE
+        responseOperation: OK
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 47
+                sequence_id: 0
+            packet_type: COM_STMT_EXECUTE
+          meta:
+            query: UPDATE stock SET seen_at = ? WHERE sku = ?
+          message:
+            status: 23
+            statement_id: 5
+            flags: 0
+            iteration_count: 1
+            parameter_count: 2
+            null_bitmap:
+                - 0
+            new_params_bind_flag: 1
+            parameters:
+                - type: 254
+                  unsigned: false
+                  value: "2026-12-27 13:01:49.122"
+                - type: 254
+                  unsigned: false
+                  value: lamp-2
+    responses:
+        - header:
+            header:
+                payload_length: 48
+                sequence_id: 1
+            packet_type: OK
+          message:
+            header: 0
+            affected_rows: 1
+            last_insert_id: 0
+            status_flags: 2
+            warnings: 0
+            info: '(Rows matched: 1  Changed: 1  Warnings: 0'
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.123009024Z
+    restimestampmock: 2026-12-27T13:01:49.123488602Z
+connectionId: "12"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-81
+spec:
+    metadata:
+        connID: "12"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_STMT_EXECUTE
+        responseOperation: OK
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 47
+                sequence_id: 0
+            packet_type: COM_STMT_EXECUTE
+          meta:
+            query: UPDATE stock SET seen_at = ? WHERE sku = ?
+          message:
+            status: 23
+            statement_id: 6
+            flags: 0
+            iteration_count: 1
+            parameter_count: 2
+            null_bitmap:
+                - 0
+            new_params_bind_flag: 1
+            parameters:
+                - type: 254
+                  unsigned: false
+                  value: "2026-12-27 13:01:49.148"
+                - type: 254
+                  unsigned: false
+                  value: lamp-2
+    responses:
+        - header:
+            header:
+                payload_length: 48
+                sequence_id: 1
+            packet_type: OK
+          message:
+            header: 0
+            affected_rows: 1
+            last_insert_id: 0
+            status_flags: 2
+            warnings: 0
+            info: '(Rows matched: 1  Changed: 1  Warnings: 0'
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.149219914Z
+    restimestampmock: 2026-12-27T13:01:49.149593472Z
+connectionId: "12"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-95
+spec:
+    metadata:
+        connID: "12"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_STMT_EXECUTE
+        responseOperation: OK
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 47
+                sequence_id: 0
+            packet_type: COM_STMT_EXECUTE
+          meta:
+            query: UPDATE stock SET seen_at = ? WHERE sku = ?
+          message:
+            status: 23
+            statement_id: 7
+            flags: 0
+            iteration_count: 1
+            parameter_count: 2
+            null_bitmap:
+                - 0
+            new_params_bind_flag: 1
+            parameters:
+                - type: 254
+                  unsigned: false
+                  value: "2026-12-27 13:01:49.175"
+                - type: 254
+                  unsigned: false
+                  value: lamp-2
+    responses:
+        - header:
+            header:
+                payload_length: 48
+                sequence_id: 1
+            packet_type: OK
+          message:
+            header: 0
+            affected_rows: 1
+            last_insert_id: 0
+            status_flags: 2
+            warnings: 0
+            info: '(Rows matched: 1  Changed: 1  Warnings: 0'
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.177300035Z
+    restimestampmock: 2026-12-27T13:01:49.178237709Z
+connectionId: "12"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-107
+spec:
+    metadata:
+        connID: "12"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_STMT_EXECUTE
+        responseOperation: OK
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 47
+                sequence_id: 0
+            packet_type: COM_STMT_EXECUTE
+          meta:
+            query: UPDATE stock SET seen_at = ? WHERE sku = ?
+          message:
+            status: 23
+            statement_id: 8
+            flags: 0
+            iteration_count: 1
+            parameter_count: 2
+            null_bitmap:
+                - 0
+            new_params_bind_flag: 1
+            parameters:
+                - type: 254
+                  unsigned: false
+                  value: "2026-12-27 13:01:49.203"
+                - type: 254
+                  unsigned: false
+                  value: lamp-2
+    responses:
+        - header:
+            header:
+                payload_length: 48
+                sequence_id: 1
+            packet_type: OK
+          message:
+            header: 0
+            affected_rows: 1
+            last_insert_id: 0
+            status_flags: 2
+            warnings: 0
+            info: '(Rows matched: 1  Changed: 1  Warnings: 0'
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.204832818Z
+    restimestampmock: 2026-12-27T13:01:49.205277411Z
+connectionId: "12"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-119
+spec:
+    metadata:
+        connID: "12"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_STMT_EXECUTE
+        responseOperation: OK
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 47
+                sequence_id: 0
+            packet_type: COM_STMT_EXECUTE
+          meta:
+            query: UPDATE stock SET seen_at = ? WHERE sku = ?
+          message:
+            status: 23
+            statement_id: 9
+            flags: 0
+            iteration_count: 1
+            parameter_count: 2
+            null_bitmap:
+                - 0
+            new_params_bind_flag: 1
+            parameters:
+                - type: 254
+                  unsigned: false
+                  value: "2026-12-27 13:01:49.230"
+                - type: 254
+                  unsigned: false
+                  value: lamp-2
+    responses:
+        - header:
+            header:
+                payload_length: 48
+                sequence_id: 1
+            packet_type: OK
+          message:
+            header: 0
+            affected_rows: 1
+            last_insert_id: 0
+            status_flags: 2
+            warnings: 0
+            info: '(Rows matched: 1  Changed: 1  Warnings: 0'
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.230999967Z
+    restimestampmock: 2026-12-27T13:01:49.231364767Z
+connectionId: "12"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-133
+spec:
+    metadata:
+        connID: "12"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_STMT_EXECUTE
+        responseOperation: OK
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 47
+                sequence_id: 0
+            packet_type: COM_STMT_EXECUTE
+          meta:
+            query: UPDATE stock SET seen_at = ? WHERE sku = ?
+          message:
+            status: 23
+            statement_id: 10
+            flags: 0
+            iteration_count: 1
+            parameter_count: 2
+            null_bitmap:
+                - 0
+            new_params_bind_flag: 1
+            parameters:
+                - type: 254
+                  unsigned: false
+                  value: "2026-12-27 13:01:49.257"
+                - type: 254
+                  unsigned: false
+                  value: lamp-2
+    responses:
+        - header:
+            header:
+                payload_length: 48
+                sequence_id: 1
+            packet_type: OK
+          message:
+            header: 0
+            affected_rows: 1
+            last_insert_id: 0
+            status_flags: 2
+            warnings: 0
+            info: '(Rows matched: 1  Changed: 1  Warnings: 0'
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.257460461Z
+    restimestampmock: 2026-12-27T13:01:49.257975687Z
+connectionId: "12"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-143
+spec:
+    metadata:
+        connID: "12"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_STMT_EXECUTE
+        responseOperation: OK
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 47
+                sequence_id: 0
+            packet_type: COM_STMT_EXECUTE
+          meta:
+            query: UPDATE stock SET seen_at = ? WHERE sku = ?
+          message:
+            status: 23
+            statement_id: 11
+            flags: 0
+            iteration_count: 1
+            parameter_count: 2
+            null_bitmap:
+                - 0
+            new_params_bind_flag: 1
+            parameters:
+                - type: 254
+                  unsigned: false
+                  value: "2026-12-27 13:01:49.285"
+                - type: 254
+                  unsigned: false
+                  value: lamp-2
+    responses:
+        - header:
+            header:
+                payload_length: 48
+                sequence_id: 1
+            packet_type: OK
+          message:
+            header: 0
+            affected_rows: 1
+            last_insert_id: 0
+            status_flags: 2
+            warnings: 0
+            info: '(Rows matched: 1  Changed: 1  Warnings: 0'
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.288491838Z
+    restimestampmock: 2026-12-27T13:01:49.289790537Z
+connectionId: "12"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-159
+spec:
+    metadata:
+        connID: "12"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_STMT_EXECUTE
+        responseOperation: OK
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 47
+                sequence_id: 0
+            packet_type: COM_STMT_EXECUTE
+          meta:
+            query: UPDATE stock SET seen_at = ? WHERE sku = ?
+          message:
+            status: 23
+            statement_id: 12
+            flags: 0
+            iteration_count: 1
+            parameter_count: 2
+            null_bitmap:
+                - 0
+            new_params_bind_flag: 1
+            parameters:
+                - type: 254
+                  unsigned: false
+                  value: "2026-12-27 13:01:49.316"
+                - type: 254
+                  unsigned: false
+                  value: lamp-2
+    responses:
+        - header:
+            header:
+                payload_length: 48
+                sequence_id: 1
+            packet_type: OK
+          message:
+            header: 0
+            affected_rows: 1
+            last_insert_id: 0
+            status_flags: 2
+            warnings: 0
+            info: '(Rows matched: 1  Changed: 1  Warnings: 0'
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.316777217Z
+    restimestampmock: 2026-12-27T13:01:49.317194066Z
+connectionId: "12"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-173
+spec:
+    metadata:
+        connID: "12"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_STMT_EXECUTE
+        responseOperation: OK
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 47
+                sequence_id: 0
+            packet_type: COM_STMT_EXECUTE
+          meta:
+            query: UPDATE stock SET seen_at = ? WHERE sku = ?
+          message:
+            status: 23
+            statement_id: 13
+            flags: 0
+            iteration_count: 1
+            parameter_count: 2
+            null_bitmap:
+                - 0
+            new_params_bind_flag: 1
+            parameters:
+                - type: 254
+                  unsigned: false
+                  value: "2026-12-27 13:01:49.342"
+                - type: 254
+                  unsigned: false
+                  value: lamp-2
+    responses:
+        - header:
+            header:
+                payload_length: 48
+                sequence_id: 1
+            packet_type: OK
+          message:
+            header: 0
+            affected_rows: 1
+            last_insert_id: 0
+            status_flags: 2
+            warnings: 0
+            info: '(Rows matched: 1  Changed: 1  Warnings: 0'
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.343041529Z
+    restimestampmock: 2026-12-27T13:01:49.34355966Z
+connectionId: "12"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-182
+spec:
+    metadata:
+        connID: "12"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_STMT_EXECUTE
+        responseOperation: OK
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 47
+                sequence_id: 0
+            packet_type: COM_STMT_EXECUTE
+          meta:
+            query: UPDATE stock SET seen_at = ? WHERE sku = ?
+          message:
+            status: 23
+            statement_id: 14
+            flags: 0
+            iteration_count: 1
+            parameter_count: 2
+            null_bitmap:
+                - 0
+            new_params_bind_flag: 1
+            parameters:
+                - type: 254
+                  unsigned: false
+                  value: "2026-12-27 13:01:49.369"
+                - type: 254
+                  unsigned: false
+                  value: lamp-2
+    responses:
+        - header:
+            header:
+                payload_length: 48
+                sequence_id: 1
+            packet_type: OK
+          message:
+            header: 0
+            affected_rows: 1
+            last_insert_id: 0
+            status_flags: 2
+            warnings: 0
+            info: '(Rows matched: 1  Changed: 1  Warnings: 0'
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.370404361Z
+    restimestampmock: 2026-12-27T13:01:49.371244622Z
+connectionId: "12"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-196
+spec:
+    metadata:
+        connID: "12"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_STMT_EXECUTE
+        responseOperation: OK
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 47
+                sequence_id: 0
+            packet_type: COM_STMT_EXECUTE
+          meta:
+            query: UPDATE stock SET seen_at = ? WHERE sku = ?
+          message:
+            status: 23
+            statement_id: 15
+            flags: 0
+            iteration_count: 1
+            parameter_count: 2
+            null_bitmap:
+                - 0
+            new_params_bind_flag: 1
+            parameters:
+                - type: 254
+                  unsigned: false
+                  value: "2026-12-27 13:01:49.397"
+                - type: 254
+                  unsigned: false
+                  value: lamp-2
+    responses:
+        - header:
+            header:
+                payload_length: 48
+                sequence_id: 1
+            packet_type: OK
+          message:
+            header: 0
+            affected_rows: 1
+            last_insert_id: 0
+            status_flags: 2
+            warnings: 0
+            info: '(Rows matched: 1  Changed: 1  Warnings: 0'
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.398365667Z
+    restimestampmock: 2026-12-27T13:01:49.39899603Z
+connectionId: "12"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-209
+spec:
+    metadata:
+        connID: "12"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_STMT_EXECUTE
+        responseOperation: OK
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 47
+                sequence_id: 0
+            packet_type: COM_STMT_EXECUTE
+          meta:
+            query: UPDATE stock SET seen_at = ? WHERE sku = ?
+          message:
+            status: 23
+            statement_id: 16
+            flags: 0
+            iteration_count: 1
+            parameter_count: 2
+            null_bitmap:
+                - 0
+            new_params_bind_flag: 1
+            parameters:
+                - type: 254
+                  unsigned: false
+                  value: "2026-12-27 13:01:49.424"
+                - type: 254
+                  unsigned: false
+                  value: lamp-2
+    responses:
+        - header:
+            header:
+                payload_length: 48
+                sequence_id: 1
+            packet_type: OK
+          message:
+            header: 0
+            affected_rows: 1
+            last_insert_id: 0
+            status_flags: 2
+            warnings: 0
+            info: '(Rows matched: 1  Changed: 1  Warnings: 0'
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.425363417Z
+    restimestampmock: 2026-12-27T13:01:49.426248002Z
+connectionId: "12"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-222
+spec:
+    metadata:
+        connID: "12"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_STMT_EXECUTE
+        responseOperation: OK
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 47
+                sequence_id: 0
+            packet_type: COM_STMT_EXECUTE
+          meta:
+            query: UPDATE stock SET seen_at = ? WHERE sku = ?
+          message:
+            status: 23
+            statement_id: 17
+            flags: 0
+            iteration_count: 1
+            parameter_count: 2
+            null_bitmap:
+                - 0
+            new_params_bind_flag: 1
+            parameters:
+                - type: 254
+                  unsigned: false
+                  value: "2026-12-27 13:01:49.453"
+                - type: 254
+                  unsigned: false
+                  value: lamp-2
+    responses:
+        - header:
+            header:
+                payload_length: 48
+                sequence_id: 1
+            packet_type: OK
+          message:
+            header: 0
+            affected_rows: 1
+            last_insert_id: 0
+            status_flags: 2
+            warnings: 0
+            info: '(Rows matched: 1  Changed: 1  Warnings: 0'
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.455592697Z
+    restimestampmock: 2026-12-27T13:01:49.456358476Z
+connectionId: "12"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-237
+spec:
+    metadata:
+        connID: "12"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_STMT_EXECUTE
+        responseOperation: OK
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 47
+                sequence_id: 0
+            packet_type: COM_STMT_EXECUTE
+          meta:
+            query: UPDATE stock SET seen_at = ? WHERE sku = ?
+          message:
+            status: 23
+            statement_id: 18
+            flags: 0
+            iteration_count: 1
+            parameter_count: 2
+            null_bitmap:
+                - 0
+            new_params_bind_flag: 1
+            parameters:
+                - type: 254
+                  unsigned: false
+                  value: "2026-12-27 13:01:49.482"
+                - type: 254
+                  unsigned: false
+                  value: lamp-2
+    responses:
+        - header:
+            header:
+                payload_length: 48
+                sequence_id: 1
+            packet_type: OK
+          message:
+            header: 0
+            affected_rows: 1
+            last_insert_id: 0
+            status_flags: 2
+            warnings: 0
+            info: '(Rows matched: 1  Changed: 1  Warnings: 0'
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.483520749Z
+    restimestampmock: 2026-12-27T13:01:49.484813897Z
+connectionId: "12"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-248
+spec:
+    metadata:
+        connID: "12"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_STMT_EXECUTE
+        responseOperation: OK
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 47
+                sequence_id: 0
+            packet_type: COM_STMT_EXECUTE
+          meta:
+            query: UPDATE stock SET seen_at = ? WHERE sku = ?
+          message:
+            status: 23
+            statement_id: 19
+            flags: 0
+            iteration_count: 1
+            parameter_count: 2
+            null_bitmap:
+                - 0
+            new_params_bind_flag: 1
+            parameters:
+                - type: 254
+                  unsigned: false
+                  value: "2026-12-27 13:01:49.510"
+                - type: 254
+                  unsigned: false
+                  value: lamp-2
+    responses:
+        - header:
+            header:
+                payload_length: 48
+                sequence_id: 1
+            packet_type: OK
+          message:
+            header: 0
+            affected_rows: 1
+            last_insert_id: 0
+            status_flags: 2
+            warnings: 0
+            info: '(Rows matched: 1  Changed: 1  Warnings: 0'
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.511240496Z
+    restimestampmock: 2026-12-27T13:01:49.511664589Z
+connectionId: "12"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-264
+spec:
+    metadata:
+        connID: "12"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_STMT_EXECUTE
+        responseOperation: OK
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 47
+                sequence_id: 0
+            packet_type: COM_STMT_EXECUTE
+          meta:
+            query: UPDATE stock SET seen_at = ? WHERE sku = ?
+          message:
+            status: 23
+            statement_id: 20
+            flags: 0
+            iteration_count: 1
+            parameter_count: 2
+            null_bitmap:
+                - 0
+            new_params_bind_flag: 1
+            parameters:
+                - type: 254
+                  unsigned: false
+                  value: "2026-12-27 13:01:49.537"
+                - type: 254
+                  unsigned: false
+                  value: lamp-2
+    responses:
+        - header:
+            header:
+                payload_length: 48
+                sequence_id: 1
+            packet_type: OK
+          message:
+            header: 0
+            affected_rows: 1
+            last_insert_id: 0
+            status_flags: 2
+            warnings: 0
+            info: '(Rows matched: 1  Changed: 1  Warnings: 0'
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.537904265Z
+    restimestampmock: 2026-12-27T13:01:49.538295025Z
+connectionId: "12"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-277
+spec:
+    metadata:
+        connID: "12"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_STMT_EXECUTE
+        responseOperation: OK
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 47
+                sequence_id: 0
+            packet_type: COM_STMT_EXECUTE
+          meta:
+            query: UPDATE stock SET seen_at = ? WHERE sku = ?
+          message:
+            status: 23
+            statement_id: 21
+            flags: 0
+            iteration_count: 1
+            parameter_count: 2
+            null_bitmap:
+                - 0
+            new_params_bind_flag: 1
+            parameters:
+                - type: 254
+                  unsigned: false
+                  value: "2026-12-27 13:01:49.563"
+                - type: 254
+                  unsigned: false
+                  value: lamp-2
+    responses:
+        - header:
+            header:
+                payload_length: 48
+                sequence_id: 1
+            packet_type: OK
+          message:
+            header: 0
+            affected_rows: 1
+            last_insert_id: 0
+            status_flags: 2
+            warnings: 0
+            info: '(Rows matched: 1  Changed: 1  Warnings: 0'
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.564256534Z
+    restimestampmock: 2026-12-27T13:01:49.565217944Z
+connectionId: "12"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-289
+spec:
+    metadata:
+        connID: "12"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_STMT_EXECUTE
+        responseOperation: OK
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 47
+                sequence_id: 0
+            packet_type: COM_STMT_EXECUTE
+          meta:
+            query: UPDATE stock SET seen_at = ? WHERE sku = ?
+          message:
+            status: 23
+            statement_id: 22
+            flags: 0
+            iteration_count: 1
+            parameter_count: 2
+            null_bitmap:
+                - 0
+            new_params_bind_flag: 1
+            parameters:
+                - type: 254
+                  unsigned: false
+                  value: "2026-12-27 13:01:49.590"
+                - type: 254
+                  unsigned: false
+                  value: lamp-2
+    responses:
+        - header:
+            header:
+                payload_length: 48
+                sequence_id: 1
+            packet_type: OK
+          message:
+            header: 0
+            affected_rows: 1
+            last_insert_id: 0
+            status_flags: 2
+            warnings: 0
+            info: '(Rows matched: 1  Changed: 1  Warnings: 0'
+    created: 1798376509
+    reqtimestampmock: 2026-12-27T13:01:49.591900048Z
+    restimestampmock: 2026-12-27T13:01:49.592623067Z
+connectionId: "12"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-998
+spec:
+    metadata:
+        connID: "12"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_STMT_EXECUTE
+        responseOperation: OK
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 47
+                sequence_id: 0
+            packet_type: COM_STMT_EXECUTE
+          meta:
+            query: UPDATE stock SET seen_at = ? WHERE sku = ?
+          message:
+            status: 23
+            statement_id: 76
+            flags: 0
+            iteration_count: 1
+            parameter_count: 2
+            null_bitmap:
+                - 0
+            new_params_bind_flag: 1
+            parameters:
+                - type: 254
+                  unsigned: false
+                  value: "2026-12-27 13:01:51.066"
+                - type: 254
+                  unsigned: false
+                  value: lamp-2
+    responses:
+        - header:
+            header:
+                payload_length: 48
+                sequence_id: 1
+            packet_type: OK
+          message:
+            header: 0
+            affected_rows: 1
+            last_insert_id: 0
+            status_flags: 2
+            warnings: 0
+            info: '(Rows matched: 1  Changed: 1  Warnings: 0'
+    created: 1798376511
+    reqtimestampmock: 2026-12-27T13:01:51.067560214Z
+    restimestampmock: 2026-12-27T13:01:51.068210355Z
+noise:
+    req:
+        - body.parameters.0.value
+connectionId: "12"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-1010
+spec:
+    metadata:
+        connID: "12"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_STMT_EXECUTE
+        responseOperation: OK
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 47
+                sequence_id: 0
+            packet_type: COM_STMT_EXECUTE
+          meta:
+            query: UPDATE stock SET seen_at = ? WHERE sku = ?
+          message:
+            status: 23
+            statement_id: 77
+            flags: 0
+            iteration_count: 1
+            parameter_count: 2
+            null_bitmap:
+                - 0
+            new_params_bind_flag: 1
+            parameters:
+                - type: 254
+                  unsigned: false
+                  value: "2026-12-27 13:01:51.093"
+                - type: 254
+                  unsigned: false
+                  value: lamp-2
+    responses:
+        - header:
+            header:
+                payload_length: 48
+                sequence_id: 1
+            packet_type: OK
+          message:
+            header: 0
+            affected_rows: 1
+            last_insert_id: 0
+            status_flags: 2
+            warnings: 0
+            info: '(Rows matched: 1  Changed: 1  Warnings: 0'
+    created: 1798376511
+    reqtimestampmock: 2026-12-27T13:01:51.094553708Z
+    restimestampmock: 2026-12-27T13:01:51.095282328Z
+noise:
+    req:
+        - body.parameters.0.value
+connectionId: "12"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-1022
+spec:
+    metadata:
+        connID: "12"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_STMT_EXECUTE
+        responseOperation: OK
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 47
+                sequence_id: 0
+            packet_type: COM_STMT_EXECUTE
+          meta:
+            query: UPDATE stock SET seen_at = ? WHERE sku = ?
+          message:
+            status: 23
+            statement_id: 78
+            flags: 0
+            iteration_count: 1
+            parameter_count: 2
+            null_bitmap:
+                - 0
+            new_params_bind_flag: 1
+            parameters:
+                - type: 254
+                  unsigned: false
+                  value: "2026-12-27 13:01:51.120"
+                - type: 254
+                  unsigned: false
+                  value: lamp-2
+    responses:
+        - header:
+            header:
+                payload_length: 48
+                sequence_id: 1
+            packet_type: OK
+          message:
+            header: 0
+            affected_rows: 1
+            last_insert_id: 0
+            status_flags: 2
+            warnings: 0
+            info: '(Rows matched: 1  Changed: 1  Warnings: 0'
+    created: 1798376511
+    reqtimestampmock: 2026-12-27T13:01:51.121386737Z
+    restimestampmock: 2026-12-27T13:01:51.126235086Z
+noise:
+    req:
+        - body.parameters.0.value
+connectionId: "12"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-1035
+spec:
+    metadata:
+        connID: "12"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_STMT_EXECUTE
+        responseOperation: OK
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 47
+                sequence_id: 0
+            packet_type: COM_STMT_EXECUTE
+          meta:
+            query: UPDATE stock SET seen_at = ? WHERE sku = ?
+          message:
+            status: 23
+            statement_id: 79
+            flags: 0
+            iteration_count: 1
+            parameter_count: 2
+            null_bitmap:
+                - 0
+            new_params_bind_flag: 1
+            parameters:
+                - type: 254
+                  unsigned: false
+                  value: "2026-12-27 13:01:51.151"
+                - type: 254
+                  unsigned: false
+                  value: lamp-2
+    responses:
+        - header:
+            header:
+                payload_length: 48
+                sequence_id: 1
+            packet_type: OK
+          message:
+            header: 0
+            affected_rows: 1
+            last_insert_id: 0
+            status_flags: 2
+            warnings: 0
+            info: '(Rows matched: 1  Changed: 1  Warnings: 0'
+    created: 1798376511
+    reqtimestampmock: 2026-12-27T13:01:51.153747511Z
+    restimestampmock: 2026-12-27T13:01:51.154299115Z
+noise:
+    req:
+        - body.parameters.0.value
+connectionId: "12"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-1051
+spec:
+    metadata:
+        connID: "12"
+        database: shop
+        destAddr: 127.0.0.1:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_STMT_EXECUTE
+        responseOperation: OK
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 47
+                sequence_id: 0
+            packet_type: COM_STMT_EXECUTE
+          meta:
+            query: UPDATE stock SET seen_at = ? WHERE sku = ?
+          message:
+            status: 23
+            statement_id: 80
+            flags: 0
+            iteration_count: 1
+            parameter_count: 2
+            null_bitmap:
+                - 0
+            new_params_bind_flag: 1
+            parameters:
+                - type: 254
+                  unsigned: false
+                  value: "2026-12-27 13:01:51.180"
+                - type: 254
+                  unsigned: false
+                  value: lamp-2
+    responses:
+        - header:
+            header:
+                payload_length: 48
+                sequence_id: 1
+            packet_type: OK
+          message:
+            header: 0
+            affected_rows: 1
+            last_insert_id: 0
+            status_flags: 2
+            warnings: 0
+            info: '(Rows matched: 1  Changed: 1  Warnings: 0'
+    created: 1798376511
+    reqtimestampmock: 2026-12-27T13:01:51.18399249Z
+    restimestampmock: 2026-12-27T13:01:51.184645516Z
+noise:
+    req:
+        - body.parameters.0.value
+connectionId: "12"

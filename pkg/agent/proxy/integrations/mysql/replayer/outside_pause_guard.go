@@ -737,6 +737,27 @@ func mysqlQualifyTableCol(tableName, colName string) string {
 	return tableName + "." + c
 }
 
+func mysqlShapeSlotMarkedNoise(mockDb integrations.MockMemDb, m *models.Mock, isQuery bool, slotIdx int) bool {
+	if mockDb == nil || m == nil || slotIdx < 0 {
+		return false
+	}
+	if isQuery {
+		id := sqlStatementIdentity(queryMockSQL(m))
+		if id == "" {
+			return false
+		}
+		return mysqlShapeNoiseCoversSlot(lookupMySQLShapeReqBodyNoise(mockDb, comQuery, maskSQLLiterals(id), nil), true, slotIdx)
+	}
+	if len(m.Spec.MySQLRequests) == 0 {
+		return false
+	}
+	stored := m.Spec.MySQLRequests[0].StoredQuery()
+	if stored == "" {
+		return false
+	}
+	return mysqlShapeNoiseCoversSlot(lookupMySQLShapeReqBodyNoise(mockDb, comStmtExecute, foldKey(sqlStatementIdentity(stored)), nil), false, slotIdx)
+}
+
 func mysqlClassifyOutsideSlotDiff(
 	ctx context.Context,
 	mockDb integrations.MockMemDb,
@@ -761,7 +782,8 @@ func mysqlClassifyOutsideSlotDiff(
 	singleSlot func() bool,
 	slotVaries func() bool,
 ) (integrations.OutsideWriteDiff, bool) {
-	if mysqlMockSlotMarkedNoiseWithVal(m, isQuery, slotIdx, rv, lv) {
+	if mysqlMockSlotMarkedNoiseWithVal(m, isQuery, slotIdx, rv, lv) ||
+		(!integrations.IsLockNameField(colName) && mysqlShapeSlotMarkedNoise(mockDb, m, isQuery, slotIdx)) {
 		return integrations.OutsideWriteDiff{MarkedOrMasked: true}, true
 	}
 	if mysqlOutsideSlotIsListOrderOnly(ctx, rv, lv) {
