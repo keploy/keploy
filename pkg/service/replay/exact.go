@@ -709,9 +709,29 @@ func (p *exactPlan) noteWindowOverlaps(testCases []*models.TestCase, stored ...[
 // its answer for one placed at its answer (models.PlaceOf): a parser holds
 // such a call until a window brings its recording, so one answered in the
 // window is not in flight, and is not served in the gap.
-func (p *exactPlan) noteAhead(mappings map[string][]models.MockEntry, cases []*models.TestCase) {
+func (p *exactPlan) noteAhead(mappings map[string][]models.MockEntry, cases []*models.TestCase, stored ...[]*models.Mock) {
 	if p == nil {
 		return
+	}
+	var storedByName map[string]*models.Mock
+	lookupStored := func(name string) *models.Mock {
+		if storedByName == nil && len(stored) > 0 {
+			ownedAll := map[string]bool{}
+			for _, tc := range cases {
+				for _, n := range p.owned[tc.Name] {
+					ownedAll[n] = true
+				}
+			}
+			storedByName = make(map[string]*models.Mock, len(ownedAll))
+			for _, list := range stored {
+				for _, mk := range list {
+					if mk != nil && ownedAll[mk.Name] {
+						storedByName[mk.Name] = mk
+					}
+				}
+			}
+		}
+		return storedByName[name]
 	}
 	for _, tc := range cases {
 		start := models.RecordedWindow(tc).Start
@@ -723,12 +743,27 @@ func (p *exactPlan) noteAhead(mappings map[string][]models.MockEntry, cases []*m
 			owned[n] = true
 		}
 		for _, e := range mappings[tc.Name] {
+			if !owned[e.Name] {
+				continue
+			}
 			at := e.ReqTimestampMock
 			if p.answerPlaced[e.Name] {
 				at = e.ResTimestampMock
 			}
-			place, err := models.ParseMockTimestamp(at)
-			if err != nil || place.IsZero() || !place.Before(start) || !owned[e.Name] {
+			var place time.Time
+			if at != "" {
+				var err error
+				place, err = models.ParseMockTimestamp(at)
+				if err != nil {
+					continue
+				}
+			} else if mk := lookupStored(e.Name); mk != nil {
+				place = mk.Spec.ReqTimestampMock
+				if p.answerPlaced[e.Name] {
+					place = mk.Spec.ResTimestampMock
+				}
+			}
+			if place.IsZero() || !place.Before(start) {
 				continue
 			}
 			if p.ahead == nil {
@@ -1366,8 +1401,12 @@ func (r *Replayer) windowOwnershipOf(testSetID string, cases []*models.TestCase,
 	for _, tc := range cases {
 		windows = append(windows, models.RecordedWindow(tc))
 	}
-	var mocks []models.WindowedMock
-	seen := map[string]bool{}
+	capMocks := len(skipped)
+	for _, list := range stored {
+		capMocks += len(list)
+	}
+	mocks := make([]models.WindowedMock, 0, capMocks)
+	seen := make(map[string]bool, capMocks)
 	for _, list := range stored {
 		for _, mk := range list {
 			if mk == nil || mk.Name == "" || seen[mk.Name] || mk.IsReadThrough() {
@@ -1384,7 +1423,7 @@ func (r *Replayer) windowOwnershipOf(testSetID string, cases []*models.TestCase,
 		seen[w.Name] = true
 		mocks = append(mocks, w)
 	}
-	derived := models.DeriveWindowMappings(windows, mocks)
+	derived := models.DeriveWindowMappingsWith(windows, mocks, models.DeriveOptions{OmitFormattedTimestamps: true})
 	out := make(map[string][]models.MockEntry, len(derived.Tests))
 	mapped := 0
 	for _, tc := range derived.Tests {
@@ -1398,13 +1437,25 @@ func (r *Replayer) windowOwnershipOf(testSetID string, cases []*models.TestCase,
 	// for it, and requires it once keploy has stopped the application.
 	// A mock with no place (one built without it) is read by its request
 	// time, as the derivation places it.
-	placed := make(map[string]time.Time, len(mocks))
-	for _, m := range mocks {
-		if !m.Place.IsZero() {
-			placed[m.Name] = m.Place
+	lastEnd := models.LastWindowEnd(windows)
+	if len(derived.Worker) > 0 && !lastEnd.IsZero() {
+		var placed map[string]time.Time
+		for _, m := range mocks {
+			at := m.Place
+			if at.IsZero() {
+				at = m.At
+			}
+			if !at.IsZero() && !at.Before(lastEnd) {
+				if placed == nil {
+					placed = make(map[string]time.Time)
+				}
+				placed[m.Name] = at
+			}
+		}
+		if len(placed) > 0 {
+			models.MarkAtStop(derived.Worker, placed, lastEnd)
 		}
 	}
-	models.MarkAtStop(derived.Worker, placed, models.LastWindowEnd(windows))
 	atStop := 0
 	for _, e := range derived.Worker {
 		if e.AtStop {
