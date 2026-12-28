@@ -406,9 +406,9 @@ func TestHTTP_RealDoor_1108_NonMintedBareWrites_And_GapMixedReads(t *testing.T) 
 				if code, body := sendCure1108HTTP(t, h, mm, http.MethodPost, "http://127.0.0.1:8097/fa1-birth", fmt.Sprintf(`{"birth_date":"1990-04-13","made":"%s"}`, liveDay)); code == http.StatusOK {
 					t.Errorf("[%s] FA1 +1d shifted birth date MUST refuse, got 200 %q", modeName, body)
 				}
-				// B4 same-day plain-number gap read MUST stay answered; next-day MUST refuse
-				if code, body := sendCure1108HTTP(t, h, mm, http.MethodGet, fmt.Sprintf("http://127.0.0.1:8097/num/8900100?before=%s", recDay), ""); code != http.StatusOK || body != "own-1900001" {
-					t.Errorf("[%s] B4 same-day plain-number gap read MUST stay answered (own-1900001), got %d %q", modeName, code, body)
+				// B4 plain-number gap reads (both same-day and next-day) MUST refuse.
+				if code, body := sendCure1108HTTP(t, h, mm, http.MethodGet, fmt.Sprintf("http://127.0.0.1:8097/num/8900100?before=%s", recDay), ""); code == http.StatusOK {
+					t.Errorf("[%s] B4 same-day plain-number gap read MUST refuse, got 200 %q", modeName, body)
 				}
 				if code, body := sendCure1108HTTP(t, h, mm, http.MethodGet, fmt.Sprintf("http://127.0.0.1:8097/num/8900100?before=%s", liveDay), ""); code == http.StatusOK {
 					t.Errorf("[%s] B4 next-day plain-number gap read MUST refuse, got 200 %q", modeName, body)

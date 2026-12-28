@@ -2392,6 +2392,9 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 				}
 				eligible = append(eligible, m)
 			}
+			if len(eligible) == 0 && (httpInputIsLockRenewal(input) || integrations.HasLockOwnerOrTimeField(string(input.body))) && len(orderedShape) > 0 {
+				eligible = orderedShape
+			}
 			if len(eligible) == 0 {
 				return integrations.OutsidePauseRefuse, nil, true
 			}
@@ -3450,10 +3453,8 @@ func outsideReadDiffValueAllowed(ctx context.Context, mockDb integrations.MockMe
 			if rc == "" || rc != lc {
 				return false
 			}
-			if rc == "digits" && (len(rSegs[i]) < 10 || len(lSegs[i]) < 10) {
-				if !isOutsideCallInGap(mockDb) {
-					return false
-				}
+			if rc == "digits" {
+				return false
 			}
 		}
 		return anyDiff
@@ -3949,7 +3950,12 @@ func extractHTTPOutsideLiveFields(input *req, n strictNoise, refTime time.Time, 
 		}
 		dropped[path] = true
 	}
+	isLockInput := httpInputIsLockRenewal(input) || integrations.HasLockOwnerOrTimeField(string(input.body))
 	setField := func(path, val string) bool {
+		if isLockInput && isHTTPBucketLockOwnerFieldName(path) {
+			markDropped(path)
+			return true
+		}
 		norm, skip := normalizeOutsideOwnerFieldValue(val, refTime)
 		if skip {
 			markDropped(path)

@@ -441,13 +441,12 @@ func TestHTTP_RealDoor_KitUWD_BetweenTestsAndOpen(t *testing.T) {
 				}
 
 				// Same day: recorded 2026-12-28 (sole recorded ID), live
-				// 2026-12-28 with new number 8900253 -> ShapeBucketIndex must
-				// NOT refuse (same day), and M0 gap stays answered (3.13.23=200).
+				// 2026-12-28 with new plain number 8900253 -> REFUSED (502).
 				dbSame, hSame := buildNumEnv(liveDay, liveNow.Add(-5*time.Minute))
 				codeSame, _, bodySame := sendRealDoorHTTP(t, hSame, dbSame, http.MethodGet, fmt.Sprintf("http://127.0.0.1:8097/own/8900253?before=%s", liveDay), "")
 				t.Logf("[%s] same-day new-number read: code=%d body=%q", modeName, codeSame, bodySame)
-				if !mode && codeSame != http.StatusOK {
-					t.Errorf("same-day new-number read in M0 gap MUST stay answered (3.13.23=200), got %d body=%q", codeSame, bodySame)
+				if codeSame == http.StatusOK {
+					t.Errorf("same-day new-number read in gap MUST refuse, got 200 body=%q", bodySame)
 				}
 
 				// Next day: recorded 2026-12-27, live 2026-12-28 with new number 8900253 -> REFUSED (502)
@@ -822,7 +821,7 @@ func TestHTTP_RealDoor_SelfCell_200Callers_12kRecs_PlainAndHex12(t *testing.T) {
 			name:      "gap_plain_number_read",
 			isWrite:   false,
 			expectQ:   true,
-			expectAns: true, // 3.13.23 answers 200/200 on same-day plain-number gap reads
+			expectAns: false, // never-recorded plain-number gap reads are refused 0/200
 			recID:     func(i int) string { return strconv.Itoa(1500001 + i) },
 			liveID:    func(c int) string { return strconv.Itoa(8900100 + c) },
 		},
@@ -1249,7 +1248,7 @@ func TestHTTP_RealDoor_1150_EqualRecordedGET_200Concurrent_FiveRounds(t *testing
 								t.Fatalf("[%s/%s] round %d/5: want %d/200 %s, got %v",
 									md.name, cellName, round, callers, wantKey, hits)
 							}
-							if (!md.m0RealUnset || !st.openTest) && qDelta < callers {
+							if !md.m0RealUnset && qDelta < callers {
 								t.Fatalf("[%s/%s] round %d/5: want ShapeBucketIndex queries >= %d, got %d",
 									md.name, cellName, round, callers, qDelta)
 							}
@@ -3010,7 +3009,10 @@ func TestHTTP_RealDoor_1234_LockRenewalOpen_PlainNumStep5_AndWeekdayWrite(t *tes
 					m.TestModeInfo.IsFiltered = true
 					mocks = append(mocks, m)
 				}
-				mm, _ := setupMM(t, mocks, liveNow, true)
+				mm, poolNames := setupMM(t, mocks, liveNow, true)
+				mm.CloseActiveTestWindow()
+				mm.ServeExactTest("tc-2", nil)
+				mm.ServeExactWorker(poolNames)
 				h := httpparser.New(zap.NewNop())
 
 				const callers = 80

@@ -354,6 +354,11 @@ type statefulMocksKey struct{}
 // byte-identical repeats (updateMock).
 type keepForRepeatsKey struct{}
 
+// idVariedKey marks, on a claim's context, that the match bridged a different
+// dynamic URL segment (e.g. a new UUID), so concurrent callers never race to
+// double-serve the same open-test recording via KeepForRepeats.
+type idVariedKey struct{}
+
 // ownedKey carries, on a match's context, whether a per-test recording is the
 // open test's own (openTestOwner), for updateMock.
 type ownedKey struct{}
@@ -1093,6 +1098,13 @@ func (h *HTTP) isHTTPOutsideTestWithCache(db, base integrations.MockMemDb) bool 
 			return outside
 		}
 	}
+	if base != nil {
+		if v, ok := base.(integrations.OutsideTestViewer); ok {
+			if outside, decided := v.OutsideTestView(); decided {
+				return outside
+			}
+		}
+	}
 	if sv, exact := integrations.SequenceViewOf(db); exact {
 		return sv.Test == ""
 	}
@@ -1266,11 +1278,16 @@ func outsideRawRequestExact(input *req, served *models.Mock) bool {
 			if !models.RequestMeaningHeaderEqual(lk, rv, lv) {
 				return false
 			}
+		} else if isHTTPBucketSelectorHeader(lk, nil) {
+			lv := strings.TrimSpace(strings.Join(lvs, ","))
+			if strings.TrimSpace(rv) != lv {
+				return false
+			}
 		}
 	}
 	for k := range input.header {
 		lk := strings.ToLower(k)
-		if !models.IsRequestMeaningHeader(lk) {
+		if !models.IsRequestMeaningHeader(lk) && !isHTTPBucketSelectorHeader(lk, nil) {
 			continue
 		}
 		if !outsideHasHeaderKeyCI(r.Header, lk) {
@@ -1618,8 +1635,8 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		// answered from the recordings of that request alone (keyedExactBody),
 		// as the exact-body pass below would answer it; any other reads the
 		// whole pool. Never bypass OutsideTestPool or noteOutsideTestServe.
-		if !openOnly && !refusedOnly && !fallbackOnly && !exactGiant && !hasOTPool && !provenswitch.On() {
-			if !outsideTest {
+		if !openOnly && !refusedOnly && !fallbackOnly && !exactGiant && !provenswitch.On() {
+			if !outsideTest && !hasOTPool {
 				kh, err := h.keyedExactBody(ctx, input, mockDb, headerNoise, urlNoise, statefulMocks, endTurn == nil)
 				if kh.end != nil {
 					endTurn = kh.end
@@ -1637,7 +1654,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 					}
 					return true, kh.served, nil, nil
 				}
-			} else if isReadOnlyHTTPInput(input) && !isNarrowOutsideHTTPWrite(input) && !isOutsideLoginBodyRoute(input) &&
+			} else if outsideTest && len(otAhead) == 0 && isReadOnlyHTTPInput(input) && !isNarrowOutsideHTTPWrite(input) && !isOutsideLoginBodyRoute(input) &&
 				!httpCompareBypassFastPaths.Load() && !h.verifying() && !isDryMatch(ctx) &&
 				!envActive && len(urlNoise) == 0 && !exactMatchingForCtx(ctx, mockDb) && !integrations.ExactServing(mockDb) {
 				kh, err := h.keyedExactBodyOutsideFast(ctx, input, mockDb, base, headerNoise, statefulMocks)
@@ -1763,7 +1780,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 					noiseEngine = mocknoise.New(h.MockNoise(), schemaNoiseDetection, schemaNoiseStrict)
 				}
 				kBucketRepeatableRead := false
-				if !httpCompareBypassFastPaths.Load() && (len(rd.pass1) >= httpShapeBucketRAMMinMocks || isHTTPLockRenewalCall(input)) {
+				if !httpCompareBypassFastPaths.Load() && len(rd.pass1) >= httpShapeBucketRAMMinMocks {
 					bOut, bNarrowed, preRes := h.tryHTTPShapeBucketLookup(
 						kctx, input, mockDb, rd.pass1, rd.pass1, exactWinKey, coarseWinKey,
 						false, false, false, openOnly, refusedOnly, fallbackOnly, autoURLDynamic,
@@ -2173,8 +2190,39 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			ctx = context.WithValue(ctx, ownedKey{}, own)
 			ctx = context.WithValue(ctx, storeKey{}, mockDb)
 		}
-		if !httpCompareBypassFastPaths.Load() && !openOnly && !refusedOnly && !fallbackOnly &&
-			(exactGiant || (coarseGiant && coarseWinKey != "") || isHTTPLockRenewalCall(input)) {
+		skipBucketForExactBody := false
+		maxBootEpochExactBody, maxBootKnownExactBody := integrations.MaxStartupBootEpochOf(mockDb, integrations.StartupCutoffOf(mockDb), models.HTTP, exactWinKey)
+		bootSafeExactBody := maxBootKnownExactBody && maxBootEpochExactBody == 0
+		if exactGiant && bootSafeExactBody && bodyWinKey != "" && !bodyGiant && len(userBodyNoise) == 0 && input.url != nil {
+			checkResidentExactBody := func(list []*models.Mock) bool {
+				for _, rm := range list {
+					if rm == nil || rm.Kind != models.HTTP || rm.Spec.HTTPReq == nil {
+						continue
+					}
+					if string(rm.Spec.HTTPReq.Method) != input.method {
+						continue
+					}
+					if len(rm.Spec.HTTPReq.Body) == len(input.body) && rm.Spec.HTTPReq.Body == string(input.body) {
+						if recPath, _ := recordedStrictURL(rm); recPath == input.url.Path {
+							return true
+						}
+					}
+				}
+				return false
+			}
+			if hasOTPool {
+				skipBucketForExactBody = checkResidentExactBody(otPool)
+			} else {
+				rootDb := unwrapHTTPRootMockDb(mockDb)
+				if unf, uErr := rootDb.GetSessionScopedMocks(); uErr == nil && checkResidentExactBody(unf) {
+					skipBucketForExactBody = true
+				} else if st, sErr := rootDb.GetStartupMocks(); sErr == nil && checkResidentExactBody(st) {
+					skipBucketForExactBody = true
+				}
+			}
+		}
+		if !skipBucketForExactBody && !httpCompareBypassFastPaths.Load() && !openOnly && !refusedOnly && !fallbackOnly &&
+			(exactGiant || (coarseGiant && coarseWinKey != "") || (isHTTPLockRenewalCall(input) && integrations.WindowKindActive(mockDb, models.HTTP))) {
 			var preResident []*models.Mock
 			// When the route is not off-heap giant (e.g. ~600 lock
 			// renewals inside a 12,000-mock set), pass live resident
@@ -2346,7 +2394,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			unfilteredMocks = sessionMocks
 			comparedPool = sessionMocks
 		}
-		if !preBucketNarrowed && !httpCompareBypassFastPaths.Load() && (exactGiant || (coarseGiant && coarseWinKey != "") || len(unfilteredMocks) >= httpShapeBucketRAMMinMocks) {
+		if !preBucketNarrowed && !skipBucketForExactBody && !httpCompareBypassFastPaths.Load() && (exactGiant || (coarseGiant && coarseWinKey != "") || len(unfilteredMocks) >= httpShapeBucketRAMMinMocks) {
 			outsideForBucket := outsideTest || h.isHTTPOutsideTestAnyMode(mockDb, mockDb)
 			bOut, bNarrowed, preRes := h.tryHTTPShapeBucketLookup(
 				matchCtx, input, mockDb, unfilteredMocks, perTestMocks, exactWinKey, coarseWinKey,
@@ -2407,7 +2455,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 				// to matchGiantStrict otherwise; allowDynamic stays false so
 				// body-filtered candidates never bypass dynamic matching on the
 				// open test's own recordings.
-				if bodyWinKey != "" && !bodyGiant && len(userBodyNoise) == 0 && len(unfilteredMocks) > 0 && !openOnly && !refusedOnly && !isDryMatch(matchCtx) {
+				if bootSafeExactBody && bodyWinKey != "" && !bodyGiant && len(userBodyNoise) == 0 && len(unfilteredMocks) > 0 && !openOnly && !refusedOnly && !isDryMatch(matchCtx) {
 					var (
 						exactBodyPool []*models.Mock
 						urlRes        []*regexp.Regexp
@@ -4620,6 +4668,10 @@ func (h *HTTP) matchGiantLax(
 		if bodyWinKey == "" || bodyGiant || len(userBodyNoise) != 0 || len(unfilteredMocks) == 0 {
 			return false, nil, nil, false, nil
 		}
+		maxEpFast, maxEpKnownFast := integrations.MaxStartupBootEpochOf(mockDb, integrations.StartupCutoffOf(mockDb), models.HTTP, exactWinKey)
+		if !maxEpKnownFast {
+			return false, nil, nil, false, nil
+		}
 		resCh := filterChunk(unfilteredMocks, sameHostOnly, sawOtherHost)
 		if len(resCh) == 0 {
 			return false, nil, nil, false, nil
@@ -4672,6 +4724,9 @@ func (h *HTTP) matchGiantLax(
 		}
 		okB, cand := h.exactBodyMatch(input.body, resSM, heldFn)
 		if !okB || cand == nil {
+			return false, nil, nil, false, nil
+		}
+		if maxEpFast > 0 && (!statefulMocks || cand.TestModeInfo.Consume != models.ConsumeCursorSaturate) {
 			return false, nil, nil, false, nil
 		}
 		var (
@@ -5376,6 +5431,9 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 					return false, nil, nil, false, errAmbiguousRedactedURL
 				}
 				bestTier = preferLatestStartupBoot(bestTier, own, integrations.StartupCutoffOf(mockDb))
+				if len(bestTier) > 1 {
+					bestTier = filterMocksByHTTPSelectorHeaders(input, bestTier, headerNoise)
+				}
 				if httpStoreExactMatching(mockDb) && len(bestTier) > 1 {
 					if personCands, personMatched := h.filterMocksByRequestPerson(input, bestTier); personMatched && len(personCands) > 0 {
 						bestTier = personCands
@@ -5419,6 +5477,9 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 		// never dropped in favor of a different body that shares the login.
 		byteEq := h.byteEqualBodyMatches(input.body, schemaMatched)
 		if len(byteEq) > 0 {
+			if len(byteEq) > 1 {
+				byteEq = filterMocksByHTTPSelectorHeaders(input, byteEq, headerNoise)
+			}
 			if httpStoreExactMatching(mockDb) && len(byteEq) > 1 {
 				if personCands, personMatched := h.filterMocksByRequestPerson(input, byteEq); personMatched && len(personCands) > 0 {
 					byteEq = personCands
@@ -5554,6 +5615,9 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 		claimCtx := ctx
 		if !headerTolerated {
 			claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
+			if idVaried {
+				claimCtx = context.WithValue(claimCtx, idVariedKey{}, true)
+			}
 		}
 		served, claimed, err := h.claim(claimCtx, bestMatch, mockDb, nil, nil)
 		if err != nil {
@@ -9454,13 +9518,18 @@ func (h *HTTP) consumeWith(ctx context.Context, matchedMock *models.Mock, mockDb
 				updated = true
 			}
 		}
-		if !updated && !hasNewNoise && isReadOnlyHTTPMock(matchedMock) && !integrations.OwnedByOpenTest(origDb, matchedMock) {
+		if !updated && !hasNewNoise && isBucketRepeatableRead(ctx) && isReadOnlyHTTPMock(matchedMock) &&
+			!integrations.OwnedByOpenTest(origDb, matchedMock) &&
+			!integrations.OwnRepeat(origDb) &&
+			!integrations.RefusesAnswer(origDb, matchedMock) &&
+			integrations.IsOutsideEveryTestRecording(origDb, matchedMock) {
 			// Concurrent repeatable outside GET losing UpdateUnFilteredMock to
 			// a sibling serving the same recording is never a miss.
 			// Check origDb (before ServingIn wrapping) for IsRecordingUsed.
 			used := *matchedMock
 			attach(&used.Spec)
-			if mockDb.MarkMockAsUsed(used) || integrations.IsRecordingUsed(origDb, matchedMock) {
+			if mockDb.MarkMockAsUsed(used) ||
+				(!integrations.OwnRepeat(origDb) && !integrations.RefusesAnswer(origDb, matchedMock) && integrations.IsRecordingUsed(origDb, matchedMock)) {
 				updated = true
 			}
 		}
@@ -9499,6 +9568,11 @@ func (h *HTTP) consumeWith(ctx context.Context, matchedMock *models.Mock, mockDb
 		// match by any other pass consumes it below, as a per-test mock is.
 		stateful, _ := ctx.Value(statefulMocksKey{}).(bool)
 		if exactBody, _ := ctx.Value(keepForRepeatsKey{}).(bool); stateful && exactBody {
+			if isIDVaried, _ := ctx.Value(idVariedKey{}).(bool); isIDVaried && matchedMock.Name != "" {
+				if claims := httpBucketWriteClaimsFor(origDb); claims != nil && !claims.tryReserve("own-keep:"+matchedMock.Name) {
+					return false
+				}
+			}
 			if !mockDb.MarkMockAsUsed(used) {
 				return false
 			}
@@ -9535,12 +9609,18 @@ func (h *HTTP) consumeWith(ctx context.Context, matchedMock *models.Mock, mockDb
 			return true
 		}
 	}
-	if isReadOnlyHTTPMock(matchedMock) && !integrations.OwnedByOpenTest(origDb, matchedMock) && len(updatedMock.Spec.ReqBodyNoise) == len(matchedMock.Spec.ReqBodyNoise) {
+	if isBucketRepeatableRead(ctx) && isReadOnlyHTTPMock(matchedMock) &&
+		!integrations.OwnedByOpenTest(origDb, matchedMock) &&
+		!integrations.OwnRepeat(origDb) &&
+		!integrations.RefusesAnswer(origDb, matchedMock) &&
+		integrations.IsOutsideEveryTestRecording(origDb, matchedMock) &&
+		len(updatedMock.Spec.ReqBodyNoise) == len(matchedMock.Spec.ReqBodyNoise) {
 		// Outside-every-test HTTP GET recorded with LifetimePerTest staged in
 		// the unfiltered pool: concurrent repeatable callers racing on the
 		// same recording must never lose their answer.
 		// Check origDb (before ServingIn wrapping) for IsRecordingUsed.
-		if mockDb.MarkMockAsUsed(deleteMock) || integrations.IsRecordingUsed(origDb, matchedMock) {
+		if mockDb.MarkMockAsUsed(deleteMock) ||
+			(!integrations.OwnRepeat(origDb) && !integrations.RefusesAnswer(origDb, matchedMock) && integrations.IsRecordingUsed(origDb, matchedMock)) {
 			return true
 		}
 	}
@@ -11111,7 +11191,7 @@ func (h *HTTP) tryFastExactOutsideBucket(
 	if models.RequestPersonIdentity(liveH, string(input.body)) != "" {
 		return false, nil, false, nil
 	}
-	if liveHasOutsideLoginHeader(input.header) {
+	if liveHasOutsideLoginHeader(input.header) || liveHasHTTPSelectorHeader(input.header, headerNoise) {
 		return false, nil, false, nil
 	}
 	bucketKey := method + "\x00" + path

@@ -941,10 +941,11 @@ func TestHTTPNeverRecorded_GapNonJSONAndKeyOrderPreserved(t *testing.T) {
 		t.Fatalf("between-tests reordered flat JSON POST got status=%d rep=%+v, want 200", st, rep)
 	}
 
-	// C2. Flat JSON with same key order and changed scalar value {"a":1,"b":3}
-	// on a data-free receipt answer {"ok":true} MUST still answer 200 (parity with base).
-	if st, rep := sendCustom(http.MethodPost, "api.internal", "http://api.internal/kv-order", "application/json", `{"a":1,"b":3}`); st != http.StatusOK {
-		t.Fatalf("between-tests same-key-order receipt flat JSON POST got status=%d rep=%+v, want 200", st, rep)
+	// C2. Flat JSON with same key order and changed plain number {"a":1,"b":3}
+	// is refused because plain numbers are not on the shared dynamic-value
+	// admit list (even on a bare receipt answer).
+	if st, rep := sendCustom(http.MethodPost, "api.internal", "http://api.internal/kv-order", "application/json", `{"a":1,"b":3}`); st != http.StatusBadGateway {
+		t.Fatalf("between-tests same-key-order receipt flat JSON POST got status=%d rep=%+v, want 502", st, rep)
 	}
 
 	// C3. Flat JSON with different key set {"a":1,"c":2} stays refused (parity with base).

@@ -2663,9 +2663,9 @@ func (h *HTTP) strictDynamicValServeModeCore(
 						return false, nil
 					}
 				}
-				admittedBareOutsideWrite := !isReadReq &&
+				admittedBareOutsideWrite := !isReadOnlyHTTPInput(input) &&
 					integrations.IsOutsideEveryTestRecording(mockDb, m) &&
-					isHTTPDataFreeWrite(input, m) && !cand.hasClockMismatch &&
+					isHTTPDataFreeWrite(input, m) && (!cand.hasClockMismatch || httpInputIsLockRenewal(input)) &&
 					!httpWriteDiffDisallowedForOutsideBare(ctx, mockDb, input, m, diffs)
 				if appMadeOwnOnly && !cand.allUnclearMeasured && !cand.exactTZTimeDiffs && !admittedBareOutsideWrite {
 					return false, nil

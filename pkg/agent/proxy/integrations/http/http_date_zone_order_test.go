@@ -10,6 +10,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	httpparser "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
+	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
@@ -32,7 +33,8 @@ func TestHTTP_DateZoneOrder_SharedWiringAndMultiPageDisk(t *testing.T) {
 	time.Local = time.UTC
 	t.Cleanup(func() { time.Local = origLocal })
 
-	ctx := context.Background()
+	ctx := learn.WithProcZone(context.Background(), learn.ProcZone{Loc: time.UTC, Name: "UTC"})
+	unlearnedCtx := context.Background()
 	hdrs := http.Header{
 		"Host":         {"api.internal"},
 		"Accept":       {"application/json"},
@@ -200,7 +202,7 @@ func TestHTTP_DateZoneOrder_SharedWiringAndMultiPageDisk(t *testing.T) {
 				istLive := time.Date(2026, 12, 26, 18, 15, 0, 0, time.UTC) // 2026-12-26 23:45 +05:30
 				mIST := makeSessionMock("m-ist", "POST", "http://api.internal/v1/ist", `{"day":"2026-12-25"}`, `{"ans":"IST"}`, istRec.Add(60*time.Second), false)
 				mm := buildMemEnv(t, istRec, istLive, []*models.Mock{mIST}, false)
-				ok, got, _, _, err := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/v1/ist", hdrs, []byte(`{"day":"2026-12-26"}`), mm, mm, nil, true, true)
+				ok, got, _, _, err := httpparser.MatchForWindowTest(unlearnedCtx, "POST", "http://api.internal/v1/ist", hdrs, []byte(`{"day":"2026-12-26"}`), mm, mm, nil, true, true)
 				if err != nil || !ok || got == nil || got.Name != "m-ist" {
 					t.Fatalf("unlearned +05:30 across midnight: ok=%v got=%v err=%v, want m-ist", ok, got, err)
 				}
@@ -433,7 +435,7 @@ func TestHTTP_DateZoneOrder_GiantLaxFuzzySimilarityBeforeDateZone(t *testing.T) 
 
 	provenswitch.Pin(false)
 	t.Cleanup(provenswitch.Unpin)
-	ctx := context.Background()
+	ctx := learn.WithProcZone(context.Background(), learn.ProcZone{Loc: time.UTC, Name: "UTC"})
 
 	// Case 1: EU (rank 1, other-offset 2026-12-23) vs US (rank 0, known-zone 2026-12-24).
 	// EU has strictly higher body similarity to live region="EU" -> EU MUST win.

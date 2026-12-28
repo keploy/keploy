@@ -240,7 +240,9 @@ func httpWriteDiffDisallowedCore(
 				if rSeg == lSeg || rSeg == "" || lSeg == "" {
 					continue
 				}
-				if dynamicval.AdmitBareReceiptWriteDiffWithOptions(fieldName, rSeg, lSeg, fieldOpts) {
+				if dynamicval.AdmitBareReceiptWriteDiffWithOptions(fieldName, rSeg, lSeg, fieldOpts) ||
+					isEmbeddedDatedTextSameNonDatePair(rSeg, recAt, lSeg, opts.Now) ||
+					(!isClockDateOrTimeToken(rSeg) && !isClockDateOrTimeToken(lSeg) && isDatedTextAllowedPair(rSeg, recAt, lSeg, opts.Now)) {
 					if !bareReceipt && len(rSeg) >= 6 && len(lSeg) >= 6 && !fieldOpts.RecordedAt.IsZero() && dynamicval.MatchTimestamp(rSeg, lSeg, fieldOpts) {
 						hasMovedClock = true
 					}
@@ -281,7 +283,9 @@ func httpWriteDiffDisallowedCore(
 		if rec == "" || live == "" || rec == live {
 			continue
 		}
-		if dynamicval.AdmitBareReceiptWriteDiffWithOptions(fieldName, rec, live, fieldOpts) {
+		if dynamicval.AdmitBareReceiptWriteDiffWithOptions(fieldName, rec, live, fieldOpts) ||
+			isEmbeddedDatedTextSameNonDatePair(rec, recAt, live, opts.Now) ||
+			(!isClockDateOrTimeToken(rec) && !isClockDateOrTimeToken(live) && isDatedTextAllowedPair(rec, recAt, live, opts.Now)) {
 			if !bareReceipt && len(rec) >= 6 && len(live) >= 6 && !fieldOpts.RecordedAt.IsZero() && dynamicval.MatchTimestamp(rec, live, fieldOpts) {
 				hasMovedClock = true
 			}

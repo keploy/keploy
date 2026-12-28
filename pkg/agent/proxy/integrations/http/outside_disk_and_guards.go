@@ -155,7 +155,8 @@ func responseEchoesNonClockRecordedDiffValue(mockDb integrations.MockMemDb, m *m
 	}
 	for _, f := range diffs {
 		single := []strictField{f}
-		if isOutsideCounterFieldPath(f.diff.Path) || allDiffsAreNonEntityEphemeral(single) {
+		if isOutsideCounterFieldPath(f.diff.Path) || allDiffsAreNonEntityEphemeral(single) ||
+			(strings.EqualFold(f.diff.Path, "body.id") && m.Spec.HTTPReq != nil && strings.Contains(m.Spec.HTTPReq.Body, `"jsonrpc"`)) {
 			continue
 		}
 		fieldOpts := opts
@@ -216,7 +217,8 @@ func hasNonClockNonEphemeralReadDiff(mockDb integrations.MockMemDb, m *models.Mo
 	}
 	for _, f := range diffs {
 		single := []strictField{f}
-		if isOutsideCounterFieldPath(f.diff.Path) || allDiffsAreNonEntityEphemeral(single) {
+		if isOutsideCounterFieldPath(f.diff.Path) || allDiffsAreNonEntityEphemeral(single) ||
+			(strings.EqualFold(f.diff.Path, "body.id") && m.Spec.HTTPReq != nil && strings.Contains(m.Spec.HTTPReq.Body, `"jsonrpc"`)) {
 			continue
 		}
 		fieldOpts := opts
@@ -418,6 +420,12 @@ func allowHTTPChangedDiffInPhase(
 			}
 			allowWrite = true
 		}
+		if !isReadOnlyHTTPInput(input) && dataFreeWrite && httpInputIsLockRenewal(input) &&
+			lockPolicy != integrations.OutsideRecordingWriteRefuseLockName &&
+			integrations.IsOutsideEveryTestRecording(mockDb, m) &&
+			!httpWriteDiffDisallowedForOutsideBare(ctx, mockDb, input, m, diffs) {
+			return true
+		}
 		return integrations.AllowOutsideRecordingChangedValueWithKind(
 			mockDb,
 			m,
@@ -460,7 +468,7 @@ func allowHTTPChangedDiffInPhase(
 		// as-recorded clocks in an open test) pass only when m is an
 		// outside-every-test recording and every differing field is admitted by
 		// dynamicval.AdmitBareReceiptWriteDiffWithOptions.
-		if !isReadOnlyHTTPInput(input) && dataFreeWrite && !cand.hasClockMismatch &&
+		if !isReadOnlyHTTPInput(input) && dataFreeWrite && (!cand.hasClockMismatch || httpInputIsLockRenewal(input)) &&
 			integrations.IsOutsideEveryTestRecording(mockDb, m) &&
 			!httpWriteDiffDisallowedForOutsideBare(ctx, mockDb, input, m, diffs) {
 			return true
@@ -515,7 +523,8 @@ func hasOutsideURLDatedOrPlainNumberedMismatch(
 					return true
 				}
 				if !isClockDateOrTimePair(rSegs[i], recAt, lSegs[i], liveNow) &&
-					isOutsidePlainNumberedID(rSegs[i]) && isOutsidePlainNumberedID(lSegs[i]) {
+					((isOutsidePlainNumberedID(rSegs[i]) && isOutsidePlainNumberedID(lSegs[i])) ||
+						(isReadOnlyHTTPInput(input) && isAllASCIIDigits(rSegs[i]) && isAllASCIIDigits(lSegs[i]))) {
 					return true
 				}
 			}

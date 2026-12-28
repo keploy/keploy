@@ -2,8 +2,10 @@ package http
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -176,31 +178,101 @@ func TestHTTPShapeBucket_ExtractorPositionSafetyTable(t *testing.T) {
 			wantEchoes:  false,
 		},
 		{
-			name:     "array_body_field_downgraded_unsafe",
+			name:     "null_and_empty_body_fields_distinct_plain_slots",
 			method:   "POST",
-			rawURL:   "http://api.internal/v1/batch",
-			reqBody:  `{"tenant":"acme","tags":["a","b"]}`,
+			rawURL:   "http://api.internal/v1/nulls",
+			reqBody:  `{"a":null,"b":""}`,
 			respBody: `{"ok":true}`,
 			wantSlots: []wantSlot{
-				{"body.tags", integrations.ShapeBucketSlotUnsafe},
-				{"body.tenant", integrations.ShapeBucketSlotPlain},
+				{"body.a", integrations.ShapeBucketSlotPlain},
+				{"body.b", integrations.ShapeBucketSlotPlain},
 			},
 			wantHasData: false,
 			wantEchoes:  false,
 		},
 	}
 
+	t.Run("array_body_flattens_small_and_falls_back_large_and_multi_value_query", func(t *testing.T) {
+		ctx := context.Background()
+		arrIn := makeReq("POST", "http://api.internal/v1/batch", `{"tenant":"acme","items":[{"sku":"SKU-1","qty":2}]}`)
+		arrSpec, ok := buildHTTPBucketLiveSpec(arrIn, liveDestination(ctx, arrIn), "POST:/v1/batch", "", true, true, true, nil)
+		if !ok {
+			t.Fatalf("expected small JSON array body to flatten into ShapeBucketIndex slots")
+		}
+		var foundSKU bool
+		for _, sl := range arrSpec.liveSlots {
+			if sl.FieldName == "body.items[0].sku" && sl.Value == "SKU-1" {
+				foundSKU = true
+			}
+		}
+		if !foundSKU {
+			t.Fatalf("expected body.items[0].sku=SKU-1 slot, got %+v", arrSpec.liveSlots)
+		}
+		var bigElems []string
+		for i := 0; i < 17; i++ {
+			bigElems = append(bigElems, fmt.Sprintf(`"item-%02d"`, i))
+		}
+		bigArrIn := makeReq("POST", "http://api.internal/v1/batch", `{"tenant":"acme","tags":[`+strings.Join(bigElems, ",")+`]}`)
+		if _, ok := buildHTTPBucketLiveSpec(bigArrIn, liveDestination(ctx, bigArrIn), "POST:/v1/batch", "", true, true, true, nil); ok {
+			t.Fatalf("expected >16-element JSON array body to fall back (ok=false)")
+		}
+		mqIn := makeReq("GET", "http://api.internal/v1/items?tag=a&tag=b", "")
+		if _, ok := buildHTTPBucketLiveSpec(mqIn, liveDestination(ctx, mqIn), "GET:/v1/items", "", true, true, true, nil); ok {
+			t.Fatalf("expected multi-value query params to fall back (ok=false)")
+		}
+	})
+
+	t.Run("selector_header_and_auth_token_slots", func(t *testing.T) {
+		ctx := context.Background()
+		in := makeReq("GET", "http://api.internal/v1/profile?fields=basic", "")
+		in.header.Set("X-Tenant-Id", "tenant-B")
+		in.header.Set("X-Auth-Token", "tok-B")
+		spec, ok := buildHTTPBucketLiveSpec(in, liveDestination(ctx, in), "GET:/v1/profile", "", true, true, true, nil)
+		if !ok {
+			t.Fatalf("expected ok=true for selector header request")
+		}
+		if spec.loginHash == 0 {
+			t.Fatalf("expected non-zero loginHash for X-Auth-Token")
+		}
+		foundTenant := false
+		for _, sl := range spec.liveSlots {
+			if sl.FieldName == "hdr.x-tenant-id" && sl.Value == "tenant-B" {
+				foundTenant = true
+			}
+		}
+		if !foundTenant {
+			t.Fatalf("expected hdr.x-tenant-id=tenant-B slot, got %+v", spec.liveSlots)
+		}
+		recA := makeRec("m-a", "GET", "http://api.internal/v1/profile?fields=basic", "", `{"tenant":"A"}`)
+		recA.Spec.HTTPReq.Header["X-Tenant-Id"] = "tenant-A"
+		recA.Spec.HTTPReq.Header["X-Auth-Token"] = "tok-A"
+		extA := extractHTTPShapeBucketRecord(recA, spec, nil)
+		if extA.Undecided || extA.LoginHash == spec.loginHash {
+			t.Fatalf("expected distinct LoginHash for tok-A vs tok-B, got undecided=%v hashA=%d hashB=%d", extA.Undecided, extA.LoginHash, spec.loginHash)
+		}
+	})
+
+	t.Run("multi_date_weekday_matches_later_date_slot", func(t *testing.T) {
+		slots := []integrations.ShapeBucketSlot{
+			{FieldName: "query.from", Value: "2026-12-20", Class: integrations.ShapeBucketSlotDate},
+			{FieldName: "query.to", Value: "2026-12-28", Class: integrations.ShapeBucketSlotDate},
+		}
+		if !httpBucketWeekdayMatchesLiveDate("Monday", slots) {
+			t.Fatalf("expected Monday to match second date slot 2026-12-28")
+		}
+	})
+
 	ctx := context.Background()
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			liveIn := makeReq(tc.method, tc.rawURL, tc.reqBody)
 			liveDest := liveDestination(ctx, liveIn)
-			spec, ok := buildHTTPBucketLiveSpec(liveIn, liveDest, tc.method+":"+liveIn.url.Path, "", true, true, true)
+			spec, ok := buildHTTPBucketLiveSpec(liveIn, liveDest, tc.method+":"+liveIn.url.Path, "", true, true, true, nil)
 			if !ok {
 				t.Fatalf("buildHTTPBucketLiveSpec returned ok=false")
 			}
 			rec := makeRec("m-1", tc.method, tc.rawURL, tc.reqBody, tc.respBody)
-			ext := extractHTTPShapeBucketRecord(rec, spec)
+			ext := extractHTTPShapeBucketRecord(rec, spec, nil)
 			if ext.Undecided {
 				t.Fatalf("unexpected Undecided=true")
 			}
