@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"testing"
 	"time"
 
@@ -849,6 +850,466 @@ func TestAppStartHiddenBackgroundNotice_Scale30kParseCount(t *testing.T) {
 					t.Fatalf("HTTP 30k recorded parses = %d, want 1 (only matching bucket, parsed once)", recParses)
 				}
 			})
+
+			t.Run("Mongo_30k_one_group_200_misses", func(t *testing.T) {
+				const totalRecs = 30000
+				bgMocks := make([]*models.Mock, 0, totalRecs)
+				// All 30,000 recordings sit in ONE group (findAndModify on ptw_endpoints):
+				// 29,999 distinct tenant/item payloads + 1 matching polling payload.
+				for i := 0; i < totalRecs-1; i++ {
+					bgMocks = append(bgMocks, bgPollWorkerMongoMock(
+						fmt.Sprintf("mock-onegrp-mongo-%05d", i),
+						recTS,
+						"bgpoll",
+						fmt.Sprintf(`"tenant":"t_%05d"`, i),
+						recEpoch,
+					))
+				}
+				bgMocks = append(bgMocks, bgPollWorkerMongoMock(
+					"mock-onegrp-mongo-target", recTS, "bgpoll", `"tenant":"acme"`, recEpoch,
+				))
+
+				p, mm := setupAppStartHiddenProxy(t, bgMocks)
+
+				runtime.GC()
+				var beforeMS runtime.MemStats
+				runtime.ReadMemStats(&beforeMS)
+
+				start := time.Now()
+				// 199 different unknown start misses on the SAME route (findAndModify / ptw_endpoints)
+				// plus 1 matching time-drifted poll.
+				for i := 0; i < 199; i++ {
+					rep := &models.MockMismatchReport{
+						Protocol:      "MongoDB",
+						ActualSummary: "findAndModify on ptw_endpoints",
+						Destination:   "127.0.0.1:27019",
+						MatchPhase:    models.MatchPhaseSchema,
+						MatchBody:     bgPollLiveMatchBody("bgpoll", fmt.Sprintf(`"tenant":"unseen_%03d"`, i), 0, liveEpoch),
+						At:            liveAt,
+					}
+					p.BeginTestErrorCapture()
+					p.sendMockNotFoundErrorFrom(context.Background(),
+						models.NewMockMismatchError(fmt.Errorf("%w: %s", models.ErrNoMockMatched, rep.ActualSummary), rep),
+						0, 0, nil)
+					got, err := p.GetMockErrors(context.Background())
+					if err != nil || len(got) != 1 || got[0].Background || !got[0].CountsAgainstTest() {
+						t.Fatalf("one-group Mongo unseen miss %d: got=(%+v, %v), want Background=false", i, got, err)
+					}
+				}
+				repMatch := &models.MockMismatchReport{
+					Protocol:      "MongoDB",
+					ActualSummary: "findAndModify on ptw_endpoints",
+					Destination:   "127.0.0.1:27019",
+					MatchPhase:    models.MatchPhaseSchema,
+					MatchBody:     bgPollLiveMatchBody("bgpoll", `"tenant":"acme"`, 0, liveEpoch),
+					At:            liveAt,
+				}
+				p.BeginTestErrorCapture()
+				p.sendMockNotFoundErrorFrom(context.Background(),
+					models.NewMockMismatchError(fmt.Errorf("%w: %s", models.ErrNoMockMatched, repMatch.ActualSummary), repMatch),
+					0, 0, nil)
+				gotMatch, err := p.GetMockErrors(context.Background())
+				if err != nil || len(gotMatch) != 1 || !gotMatch[0].Background || gotMatch[0].CountsAgainstTest() {
+					t.Fatalf("one-group Mongo match miss: got=(%+v, %v), want Background=true", gotMatch, err)
+				}
+				elapsed := time.Since(start)
+
+				runtime.GC()
+				var afterMS runtime.MemStats
+				runtime.ReadMemStats(&afterMS)
+				var liveDelta int64
+				if afterMS.HeapAlloc > beforeMS.HeapAlloc {
+					liveDelta = int64(afterMS.HeapAlloc - beforeMS.HeapAlloc)
+				}
+				t.Logf("Mongo_30k_one_group_200_misses (%s): elapsed=%v liveHeapBefore=%dKB liveHeapAfter=%dKB delta=%dKB liveParses=%d recParses=%d",
+					tc.name, elapsed, beforeMS.HeapAlloc/1024, afterMS.HeapAlloc/1024, liveDelta/1024,
+					mm.appStartLiveParses.Load(), mm.appStartRecParses.Load())
+
+				if mm.appStartIndexBuilds.Load() != 1 {
+					t.Fatalf("one-group Mongo index builds = %d, want 1", mm.appStartIndexBuilds.Load())
+				}
+				if mm.appStartLiveParses.Load() != 200 {
+					t.Fatalf("one-group Mongo live parses = %d, want 200", mm.appStartLiveParses.Load())
+				}
+				if mm.appStartRecParses.Load() != 1 {
+					t.Fatalf("one-group Mongo exact rec parses = %d, want 1 (only shape-matched mock)", mm.appStartRecParses.Load())
+				}
+				if liveDelta > 8<<20 {
+					t.Fatalf("one-group Mongo live heap delta = %d bytes (> 8 MiB); index retained parsed trees?", liveDelta)
+				}
+				if mm.appStartBgIdx.Load() == nil {
+					t.Fatalf("expected appStartBgIdx non-nil while at app start")
+				}
+
+				// Opening the first test MUST drop the app-start index immediately.
+				mm.ServeExactTest("get-quote-eur-1", nil)
+				if mm.appStartBgIdx.Load() != nil {
+					t.Fatalf("expected appStartBgIdx to be dropped when first test opens")
+				}
+			})
+
+			t.Run("Mongo_30k_one_group_identical_polls_200_misses", func(t *testing.T) {
+				const totalRecs = 30000
+				bgMocks := make([]*models.Mock, 0, totalRecs)
+				// 30,000 identical-shape polling recordings on ONE route with advancing timestamps.
+				for i := 0; i < totalRecs; i++ {
+					ts := recTS.Add(time.Duration(i) * time.Millisecond)
+					bgMocks = append(bgMocks, bgPollWorkerMongoMock(
+						fmt.Sprintf("mock-ident-poll-%05d", i),
+						ts,
+						"bgpoll",
+						`"tenant":"acme"`,
+						ts.Unix(),
+					))
+				}
+				p, mm := setupAppStartHiddenProxy(t, bgMocks)
+
+				runtime.GC()
+				var beforeMS runtime.MemStats
+				runtime.ReadMemStats(&beforeMS)
+
+				start := time.Now()
+				// 199 unknown misses with different tenants + 1 static old-date miss hitting same shape!
+				for i := 0; i < 199; i++ {
+					rep := &models.MockMismatchReport{
+						Protocol:      "MongoDB",
+						ActualSummary: "findAndModify on ptw_endpoints",
+						Destination:   "127.0.0.1:27019",
+						MatchPhase:    models.MatchPhaseSchema,
+						MatchBody:     bgPollLiveMatchBody("bgpoll", fmt.Sprintf(`"tenant":"other_%03d"`, i), 0, liveEpoch),
+						At:            liveAt,
+					}
+					p.BeginTestErrorCapture()
+					p.sendMockNotFoundErrorFrom(context.Background(),
+						models.NewMockMismatchError(fmt.Errorf("%w: %s", models.ErrNoMockMatched, rep.ActualSummary), rep),
+						0, 0, nil)
+					got, err := p.GetMockErrors(context.Background())
+					if err != nil || len(got) != 1 || got[0].Background || !got[0].CountsAgainstTest() {
+						t.Fatalf("ident-poll unseen miss %d: got=(%+v, %v), want Background=false", i, got, err)
+					}
+				}
+				repMatch := &models.MockMismatchReport{
+					Protocol:      "MongoDB",
+					ActualSummary: "findAndModify on ptw_endpoints",
+					Destination:   "127.0.0.1:27019",
+					MatchPhase:    models.MatchPhaseSchema,
+					MatchBody:     bgPollLiveMatchBody("bgpoll", `"tenant":"acme"`, 0, liveEpoch),
+					At:            liveAt,
+				}
+				p.BeginTestErrorCapture()
+				p.sendMockNotFoundErrorFrom(context.Background(),
+					models.NewMockMismatchError(fmt.Errorf("%w: %s", models.ErrNoMockMatched, repMatch.ActualSummary), repMatch),
+					0, 0, nil)
+				gotMatch, err := p.GetMockErrors(context.Background())
+				if err != nil || len(gotMatch) != 1 || !gotMatch[0].Background || gotMatch[0].CountsAgainstTest() {
+					t.Fatalf("ident-poll match miss: got=(%+v, %v), want Background=true", gotMatch, err)
+				}
+				elapsed := time.Since(start)
+
+				runtime.GC()
+				var afterMS runtime.MemStats
+				runtime.ReadMemStats(&afterMS)
+				var liveDelta int64
+				if afterMS.HeapAlloc > beforeMS.HeapAlloc {
+					liveDelta = int64(afterMS.HeapAlloc - beforeMS.HeapAlloc)
+				}
+				t.Logf("Mongo_30k_one_group_identical_polls (%s): elapsed=%v delta=%dKB liveParses=%d recParses=%d",
+					tc.name, elapsed, liveDelta/1024, mm.appStartLiveParses.Load(), mm.appStartRecParses.Load())
+				if mm.appStartRecParses.Load() != 1 {
+					t.Fatalf("ident-poll exact rec parses = %d, want 1", mm.appStartRecParses.Load())
+				}
+				if liveDelta > 2<<20 {
+					t.Fatalf("ident-poll live heap delta = %d bytes (> 2 MiB)", liveDelta)
+				}
+			})
+
+			t.Run("HTTP_30k_one_group_200_misses", func(t *testing.T) {
+				const totalRecs = 30000
+				bgMocks := make([]*models.Mock, 0, totalRecs)
+				// All 30,000 HTTP recordings on ONE route (GET /health).
+				for i := 0; i < totalRecs-1; i++ {
+					bgMocks = append(bgMocks, &models.Mock{
+						Name: fmt.Sprintf("mock-onegrp-http-%05d", i),
+						Kind: models.HTTP,
+						Spec: models.MockSpec{
+							Metadata:         map[string]string{"destAddr": "api.internal:8080"},
+							ReqTimestampMock: recTS,
+							ResTimestampMock: recTS.Add(time.Millisecond),
+							HTTPReq: &models.HTTPReq{
+								Method: models.Method("GET"),
+								URL:    fmt.Sprintf("http://api.internal:8080/health?ts=%d&worker=w_%05d", recEpoch, i),
+								Header: map[string]string{
+									"Host":          "api.internal:8080",
+									"Authorization": "Bearer worker-A",
+								},
+							},
+						},
+						TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest},
+					})
+				}
+				bgMocks = append(bgMocks, &models.Mock{
+					Name: "mock-onegrp-http-target",
+					Kind: models.HTTP,
+					Spec: models.MockSpec{
+						Metadata:         map[string]string{"destAddr": "api.internal:8080"},
+						ReqTimestampMock: recTS,
+						ResTimestampMock: recTS.Add(time.Millisecond),
+						HTTPReq: &models.HTTPReq{
+							Method: models.Method("GET"),
+							URL:    fmt.Sprintf("http://api.internal:8080/health?ts=%d&worker=primary", recEpoch),
+							Header: map[string]string{
+								"Host":          "api.internal:8080",
+								"Authorization": "Bearer worker-A",
+							},
+						},
+					},
+					TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest},
+				})
+
+				p, mm := setupAppStartHiddenProxy(t, bgMocks)
+
+				runtime.GC()
+				var beforeMS runtime.MemStats
+				runtime.ReadMemStats(&beforeMS)
+
+				start := time.Now()
+				for i := 0; i < 199; i++ {
+					target := fmt.Sprintf("/health?ts=%d&worker=unseen_%03d", liveEpoch, i)
+					rep := &models.MockMismatchReport{
+						Protocol:      "HTTP",
+						ActualSummary: "GET " + target,
+						Destination:   "api.internal:8080",
+						MatchPhase:    models.MatchPhaseSchema,
+						ReceivedReq:   fmt.Sprintf("GET %s HTTP/1.1\r\nHost: api.internal:8080\r\nAuthorization: Bearer worker-A\r\n\r\n", target),
+						At:            liveAt,
+					}
+					p.BeginTestErrorCapture()
+					p.sendMockNotFoundErrorFrom(context.Background(),
+						models.NewMockMismatchError(fmt.Errorf("%w: %s", models.ErrNoMockMatched, rep.ActualSummary), rep),
+						0, 0, nil)
+					got, err := p.GetMockErrors(context.Background())
+					if err != nil || len(got) != 1 || got[0].Background || !got[0].CountsAgainstTest() {
+						t.Fatalf("one-group HTTP unseen miss %d: got=(%+v, %v), want Background=false", i, got, err)
+					}
+				}
+				targetMatch := fmt.Sprintf("/health?ts=%d&worker=primary", liveEpoch)
+				repMatch := &models.MockMismatchReport{
+					Protocol:      "HTTP",
+					ActualSummary: "GET " + targetMatch,
+					Destination:   "api.internal:8080",
+					MatchPhase:    models.MatchPhaseSchema,
+					ReceivedReq:   fmt.Sprintf("GET %s HTTP/1.1\r\nHost: api.internal:8080\r\nAuthorization: Bearer worker-A\r\n\r\n", targetMatch),
+					At:            liveAt,
+				}
+				p.BeginTestErrorCapture()
+				p.sendMockNotFoundErrorFrom(context.Background(),
+					models.NewMockMismatchError(fmt.Errorf("%w: %s", models.ErrNoMockMatched, repMatch.ActualSummary), repMatch),
+					0, 0, nil)
+				gotMatch, err := p.GetMockErrors(context.Background())
+				if err != nil || len(gotMatch) != 1 || !gotMatch[0].Background || gotMatch[0].CountsAgainstTest() {
+					t.Fatalf("one-group HTTP match miss: got=(%+v, %v), want Background=true", gotMatch, err)
+				}
+				elapsed := time.Since(start)
+
+				runtime.GC()
+				var afterMS runtime.MemStats
+				runtime.ReadMemStats(&afterMS)
+				var liveDelta int64
+				if afterMS.HeapAlloc > beforeMS.HeapAlloc {
+					liveDelta = int64(afterMS.HeapAlloc - beforeMS.HeapAlloc)
+				}
+				t.Logf("HTTP_30k_one_group_200_misses (%s): elapsed=%v liveHeapBefore=%dKB liveHeapAfter=%dKB delta=%dKB liveParses=%d recParses=%d",
+					tc.name, elapsed, beforeMS.HeapAlloc/1024, afterMS.HeapAlloc/1024, liveDelta/1024,
+					mm.appStartLiveParses.Load(), mm.appStartRecParses.Load())
+
+				if mm.appStartIndexBuilds.Load() != 1 {
+					t.Fatalf("one-group HTTP index builds = %d, want 1", mm.appStartIndexBuilds.Load())
+				}
+				if mm.appStartLiveParses.Load() != 200 {
+					t.Fatalf("one-group HTTP live parses = %d, want 200", mm.appStartLiveParses.Load())
+				}
+				if mm.appStartRecParses.Load() != 1 {
+					t.Fatalf("one-group HTTP exact rec parses = %d, want 1", mm.appStartRecParses.Load())
+				}
+				if liveDelta > 8<<20 {
+					t.Fatalf("one-group HTTP live heap delta = %d bytes (> 8 MiB); index retained parsed trees?", liveDelta)
+				}
+				if mm.appStartBgIdx.Load() == nil {
+					t.Fatalf("expected appStartBgIdx non-nil while at app start")
+				}
+
+				// Opening the first test MUST drop the app-start index immediately.
+				mm.ServeExactTest("get-quote-eur-1", nil)
+				if mm.appStartBgIdx.Load() != nil {
+					t.Fatalf("expected appStartBgIdx to be dropped when first test opens")
+				}
+			})
+		})
+	}
+}
+
+// TestAppStartHiddenBackgroundNotice_LargeBucketDistinctIDsAndStaticDates
+// locks in that seenRep deduplication in >8-recording single buckets never
+// drops distinct 10/13-digit non-time IDs (even recorded within 1s or at
+// T/T+1) or distinct static calendar dates, while still refusing unrecorded
+// values.
+func TestAppStartHiddenBackgroundNotice_LargeBucketDistinctIDsAndStaticDates(t *testing.T) {
+	t0 := time.Date(2026, 12, 28, 1, 8, 50, 0, time.UTC)
+	recAt := t0.Add(3500 * time.Millisecond)
+
+	// Build a single >8-rec bucket on (find, accounts) mixing filler recs with:
+	// - 10-digit account_id: 1700000000 (at recAt) and 1700000001 (at recAt+1s)
+	// - 13-digit ms account_id: 1700000000001 and 1700000000002 (at recAt)
+	// - neutral field v with 10-digit non-time IDs: 1700000010 and 1700000011
+	// - static dates: birth_date "2020-01-01" and "2021-05-05"
+	bgMocks := make([]*models.Mock, 0, 16)
+	addRec := func(name, cmdJSON string, ts time.Time) {
+		bgMocks = append(bgMocks, &models.Mock{
+			Version: models.GetVersion(),
+			Name:    name,
+			Kind:    models.Mongo,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"destAddr": "127.0.0.1:27019"},
+				ReqTimestampMock: ts,
+				ResTimestampMock: ts.Add(10 * time.Millisecond),
+				MongoRequests: []models.MongoRequest{{
+					Message: &models.MongoOpMessage{
+						Sections: []string{"{ SectionSingle msg: " + cmdJSON + " }"},
+					},
+				}},
+			},
+			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest},
+		})
+	}
+	for i := 0; i < 8; i++ {
+		addRec(fmt.Sprintf("filler-%d", i), fmt.Sprintf(`{"find":"accounts","$db":"app","filter":{"slot":%d}}`, i), recAt)
+	}
+	addRec("acct-10-a", `{"find":"accounts","$db":"app","filter":{"account_id":{"$numberLong":"1700000000"}}}`, recAt)
+	addRec("acct-10-b", `{"find":"accounts","$db":"app","filter":{"account_id":{"$numberLong":"1700000001"}}}`, recAt.Add(1*time.Second))
+	addRec("acct-13-a", `{"find":"accounts","$db":"app","filter":{"account_id":{"$numberLong":"1700000000001"}}}`, recAt)
+	addRec("acct-13-b", `{"find":"accounts","$db":"app","filter":{"account_id":{"$numberLong":"1700000000002"}}}`, recAt)
+	addRec("neutral-a", `{"find":"accounts","$db":"app","filter":{"v":{"$numberLong":"1700000010"}}}`, recAt)
+	addRec("neutral-b", `{"find":"accounts","$db":"app","filter":{"v":{"$numberLong":"1700000011"}}}`, recAt.Add(1*time.Second))
+	addRec("bday-a", `{"find":"accounts","$db":"app","filter":{"birth_date":"2020-01-01"}}`, recAt)
+	addRec("bday-b", `{"find":"accounts","$db":"app","filter":{"birth_date":"2021-05-05"}}`, recAt)
+
+	for _, tc := range []struct {
+		name   string
+		proven string
+	}{
+		{name: "M0_unset", proven: ""},
+		{name: "M1_proven", proven: "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, tc.proven)
+			_, mm := setupAppStartHiddenProxy(t, bgMocks)
+
+			cases := []struct {
+				name string
+				body string
+				want bool
+			}{
+				{"acct_10_a_verbatim", `{"cmd":{"find":"accounts","$db":"app","filter":{"account_id":{"$numberLong":"1700000000"}}}}`, true},
+				{"acct_10_b_verbatim", `{"cmd":{"find":"accounts","$db":"app","filter":{"account_id":{"$numberLong":"1700000001"}}}}`, true},
+				{"acct_10_unrecorded", `{"cmd":{"find":"accounts","$db":"app","filter":{"account_id":{"$numberLong":"1700000002"}}}}`, false},
+				{"acct_13_a_verbatim", `{"cmd":{"find":"accounts","$db":"app","filter":{"account_id":{"$numberLong":"1700000000001"}}}}`, true},
+				{"acct_13_b_verbatim", `{"cmd":{"find":"accounts","$db":"app","filter":{"account_id":{"$numberLong":"1700000000002"}}}}`, true},
+				{"acct_13_unrecorded", `{"cmd":{"find":"accounts","$db":"app","filter":{"account_id":{"$numberLong":"1700000000003"}}}}`, false},
+				{"neutral_a_verbatim", `{"cmd":{"find":"accounts","$db":"app","filter":{"v":{"$numberLong":"1700000010"}}}}`, true},
+				{"neutral_b_verbatim", `{"cmd":{"find":"accounts","$db":"app","filter":{"v":{"$numberLong":"1700000011"}}}}`, true},
+				{"neutral_unrecorded", `{"cmd":{"find":"accounts","$db":"app","filter":{"v":{"$numberLong":"1700000012"}}}}`, false},
+				{"bday_a_verbatim", `{"cmd":{"find":"accounts","$db":"app","filter":{"birth_date":"2020-01-01"}}}`, true},
+				{"bday_b_verbatim", `{"cmd":{"find":"accounts","$db":"app","filter":{"birth_date":"2021-05-05"}}}`, true},
+				{"bday_unrecorded", `{"cmd":{"find":"accounts","$db":"app","filter":{"birth_date":"2022-06-06"}}}`, false},
+			}
+			for _, c := range cases {
+				rep := &models.MockMismatchReport{
+					Protocol:    "MongoDB",
+					Destination: "127.0.0.1:27019",
+					MatchPhase:  models.MatchPhaseNoMocks,
+					At:          t0,
+				}
+				rep.SetMatchBody(c.body)
+				got := mm.matchesAppStartHiddenBackground(context.Background(), rep)
+				if got != c.want {
+					t.Fatalf("%s: matchesAppStartHiddenBackground = %v, want %v", c.name, got, c.want)
+				}
+			}
+		})
+	}
+}
+
+// TestAppStartHiddenBackgroundNotice_VerbatimWorkerNotOwnedClassified reproduces
+// the confirming-round failure where a startup poll hits its own later-pause
+// worker: recording verbatim, causing the parser's NotOwned lookup to stamp
+// NotOwned=true and ClosestMock="mock-2" even though mock-2 is already in the
+// set's worker: scope and hidden only by IsAppStartHidden. Such calls must be
+// classified as Background=true (NotOwned cleared), whereas a NotOwned hit on
+// another test's owned recording must stay Background=false and NotOwned=true.
+func TestAppStartHiddenBackgroundNotice_VerbatimWorkerNotOwnedClassified(t *testing.T) {
+	t0 := time.Date(2026, 12, 28, 1, 8, 50, 0, time.UTC)
+	recT := t0.Add(3500 * time.Millisecond)
+	pollEpoch := recT.Unix()
+	workerMock := bgPollWorkerMongoMock("mock-2", recT, "bgpoll", "", pollEpoch)
+	liveBody := bgPollLiveMatchBody("bgpoll", "", 0, pollEpoch)
+
+	for _, tc := range []struct {
+		name   string
+		proven string
+	}{
+		{name: "M0_unset", proven: ""},
+		{name: "M1_proven", proven: "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, tc.proven)
+			p, _ := setupAppStartHiddenProxy(t, []*models.Mock{workerMock})
+
+			send := func(rep *models.MockMismatchReport) models.UnmatchedCall {
+				t.Helper()
+				p.BeginTestErrorCapture()
+				p.sendMockNotFoundErrorFrom(
+					context.Background(),
+					models.NewMockMismatchError(fmt.Errorf("%w: %s", models.ErrNoMockMatched, rep.ActualSummary), rep),
+					0, 0, nil,
+				)
+				got, err := p.GetMockErrors(context.Background())
+				if err != nil || len(got) != 1 {
+					t.Fatalf("GetMockErrors = (%+v, %v), want 1 item", got, err)
+				}
+				return got[0]
+			}
+
+			// Case 1: verbatim worker: hit marked NotOwned=true by FindStagedNotOwned.
+			workerCall := send(&models.MockMismatchReport{
+				Protocol:      "MongoDB",
+				ActualSummary: "findAndModify on ptw_endpoints",
+				Destination:   "127.0.0.1:27019",
+				MatchPhase:    models.MatchPhaseNoMocks,
+				ClosestMock:   "mock-2",
+				NotOwned:      true,
+				MatchBody:     liveBody,
+				At:            recT,
+			})
+			if !workerCall.BeforeSet || !workerCall.Background || workerCall.NotOwned || workerCall.CountsAgainstTest() {
+				t.Fatalf("verbatim worker NotOwned miss: BeforeSet=%v Background=%v NotOwned=%v Counts=%v; want true, true, false, false",
+					workerCall.BeforeSet, workerCall.Background, workerCall.NotOwned, workerCall.CountsAgainstTest())
+			}
+
+			// Case 2: NotOwned hit pointing to another test's owned mock (not in worker:).
+			otherCall := send(&models.MockMismatchReport{
+				Protocol:      "MongoDB",
+				ActualSummary: "findAndModify on ptw_endpoints",
+				Destination:   "127.0.0.1:27019",
+				MatchPhase:    models.MatchPhaseNoMocks,
+				ClosestMock:   "mock-other-test-owned",
+				NotOwned:      true,
+				MatchBody:     liveBody,
+				At:            recT,
+			})
+			if !otherCall.BeforeSet || otherCall.Background || !otherCall.NotOwned || !otherCall.CountsAgainstTest() {
+				t.Fatalf("other-test NotOwned miss: BeforeSet=%v Background=%v NotOwned=%v Counts=%v; want true, false, true, true",
+					otherCall.BeforeSet, otherCall.Background, otherCall.NotOwned, otherCall.CountsAgainstTest())
+			}
 		})
 	}
 }

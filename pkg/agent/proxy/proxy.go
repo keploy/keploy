@@ -9533,13 +9533,14 @@ func (p *Proxy) sendMockNotFoundErrorFrom(ctx context.Context, err error, pid, i
 			r.Answer == "" &&
 			!r.Background &&
 			r.TrailsOf == "" &&
-			!r.NotOwned &&
+			(!r.NotOwned || (r.ClosestMock != "" && m.isAppStartHiddenBackgroundName(r.ClosestMock))) &&
 			r.MatchPhase != models.MatchPhaseNoRequest &&
 			r.MissKind != models.MissExtraCall {
 			if m.matchesAppStartHiddenBackground(ctx, r) {
 				stamped := *r
 				stamped.MatchBody = ""
 				stamped.Background = true
+				stamped.NotOwned = false
 				proxyErr.MismatchReport = &stamped
 			}
 		}

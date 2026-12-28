@@ -2264,6 +2264,7 @@ func (m *MockManager) SetCurrentTestWindow(start, end time.Time) {
 	m.exact.piiMaskedServed.Store(false)
 	if !start.IsZero() && !start.Equal(models.BaseTime) {
 		m.bootPhase.Store(false)
+		m.appStartBgIdx.Store(nil)
 	}
 	atomic.StoreUint64(&m.droppedOutOfWindow, 0)
 	m.signalWindowChange()

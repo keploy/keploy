@@ -5389,6 +5389,9 @@ func (m *MockManager) serveExactTestWithPreSend(test string, owned, cands []*mod
 	// Clear any prior test's inbound origin before installing the new test's
 	// view so direct test-to-test transitions never leak stale inbound state.
 	m.ClearInboundOrigin()
+	// Drop any app-start background notice index as soon as a test opens so its
+	// memory is reclaimed for the rest of the run.
+	m.appStartBgIdx.Store(nil)
 	m.exact.follow.opened(m.stagingEpoch.Load(), test)
 	// A derived mock of test's own replaces in it the recording it was
 	// derived from: test is served the derived answer, never the source,
