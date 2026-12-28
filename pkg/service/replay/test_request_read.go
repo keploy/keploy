@@ -982,14 +982,14 @@ func (r *Replayer) resolveExactServingForSet(ctx context.Context, testSetID stri
 			agentVer = strings.TrimSpace(pkg.AgentVersionOf(r.instrumentation))
 		}
 		if probeErr != nil {
-			agentURI := ""
+			rawAgentURI := ""
 			if r.config != nil {
-				agentURI = pkg.ShownAgentURI(r.config.AgentURI())
+				rawAgentURI = r.config.AgentURI()
 			}
 			if r.logger != nil {
 				r.logger.Error("agent exact-serving health probe failed; stopping the run instead of falling back to legacy matching",
 					zap.String("test_set", testSetID),
-					zap.String("agent_uri", agentURI),
+					zap.String("agent_uri", pkg.ShownAgentURI(rawAgentURI)),
 					zap.Int("attempts", attempts),
 					zap.Error(probeErr))
 			}
@@ -1016,13 +1016,13 @@ func (r *Replayer) resolveExactServingForSet(ctx context.Context, testSetID stri
 	}
 	r.exactForSetMu.Unlock()
 	if emitNotice && r.logger != nil {
-		agentURI := ""
+		rawAgentURI := ""
 		if r.config != nil {
-			agentURI = pkg.ShownAgentURI(r.config.AgentURI())
+			rawAgentURI = r.config.AgentURI()
 		}
 		fields := []zap.Field{
 			zap.String("test_set", testSetID),
-			zap.String("agent_uri", agentURI),
+			zap.String("agent_uri", pkg.ShownAgentURI(rawAgentURI)),
 		}
 		if agentVer != "" {
 			fields = append(fields, zap.String("agent_version", agentVer))

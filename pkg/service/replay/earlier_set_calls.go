@@ -227,16 +227,16 @@ func (r *Replayer) takeEarlierSetCalls(read []models.UnmatchedCall) []models.Unm
 		}
 		if !said {
 			sayEarlierSetCall(r.console, c)
-			fields := append(r.outsideFields(c.set, c.call.EarlierSetTest, c.call),
-				zap.String("read-in-test-set", readIn))
 			if fails {
 				msg := "test run failed: an earlier test set made a call that no mock answered, which keploy decided only after that set had ended; it is charged to no test and no set, so it fails the run"
 				if proven {
 					msg += " (" + provenswitch.Env + "=1)"
 				}
-				r.logger.Error(msg, fields...)
+				r.logger.Error(msg, append(r.outsideFields(c.set, c.call.EarlierSetTest, c.call),
+					zap.String("read-in-test-set", readIn))...)
 			} else {
-				r.logger.Info("an earlier test set made a call that no mock answered, which keploy decided only after that set had ended; listed without failing the run", fields...)
+				r.logger.Info("an earlier test set made a call that no mock answered, which keploy decided only after that set had ended; listed without failing the run", append(r.outsideFields(c.set, c.call.EarlierSetTest, c.call),
+					zap.String("read-in-test-set", readIn))...)
 			}
 		}
 		if telling {
