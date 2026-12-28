@@ -294,7 +294,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						}
 						altMatched, altExhausted, altRefusePause, altExactSwitchOK, altBindings, altScope, altHasScope := matchOutsideChangedWrite(ctx, logger, mockDb, reqBuff, snap.pool, refused, cache, dynBaseOpts)
 						crossesAppStart := pause0Repeat && altMatched != nil && !isBeforeAppStartCutoff(altMatched, appStartCutoff)
-						allowExactDataRepeat := !genericAppStartCutoff(mockDb).IsZero() || integrations.IsSingleAnswerBytesReceiptOnly(integrations.OutsideAnswerKindGeneric, genericCanonicalAnswerBytesForPause(matched))
+						allowExactDataRepeat := genericIsAtAppStart(mockDb, false) || integrations.IsSingleAnswerBytesReceiptOnly(integrations.OutsideAnswerKindGeneric, genericCanonicalAnswerBytesForPause(matched))
 						if altRefusePause {
 							if !exactIsUsed || !allowExactDataRepeat {
 								outsideRefusePause = true
@@ -508,9 +508,21 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					}
 				}
 				if matched == nil && !genericExactMatching(mockDb) {
+					var m0OutRaw []byte
+					var m0OutAllow func(*models.Mock) bool
+					if total := totalBytes(reqBuff); total > 0 && total <= maxGenericDynamicValBytes {
+						m0OutRaw = joinChunksBounded(reqBuff, total)
+						m0OutAllow = func(cand *models.Mock) bool {
+							return !m0OpenTestBinaryFallbackBlocked(mockDb, cand, m0OutRaw, reqBuff)
+						}
+					}
 					if len(snap.filtered) > 0 {
 						ordered := orderOutsideGenericCandidates(snap.filtered, refused, cache, 1, appStartCutoff)
-						if idx := findBinaryMatch(ordered, reqBuff, 0.9); idx != -1 {
+						if m0OutAllow != nil {
+							if idx := findBinaryMatchFiltered(ordered, reqBuff, m0OutRaw, 0.9, m0OutAllow); idx != -1 {
+								matched = ordered[idx]
+							}
+						} else if idx := findBinaryMatch(ordered, reqBuff, 0.9); idx != -1 {
 							matched = ordered[idx]
 						}
 					}
@@ -523,7 +535,11 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 							}
 						}
 						if len(ordered) > 0 {
-							if idx := findBinaryMatch(ordered, reqBuff, 0.4); idx != -1 {
+							if m0OutAllow != nil {
+								if idx := findBinaryMatchFiltered(ordered, reqBuff, m0OutRaw, 0.4, m0OutAllow); idx != -1 {
+									matched = ordered[idx]
+								}
+							} else if idx := findBinaryMatch(ordered, reqBuff, 0.4); idx != -1 {
 								matched = ordered[idx]
 							}
 						}
@@ -1257,7 +1273,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 									}
 								}
 							}
-							if matched == nil && bgSnapRefuse && (nonExactClosedWrite || fa >= len(snap.ownAll) || canReturnEarlyOnBgSnapRefuse(mockDb, reqBuff, snap.ownAll[fa:], skipFn, isReadReq())) {
+							if matched == nil && bgSnapRefuse && (nonExactClosedWrite || fa >= len(snap.ownAll) || canReturnEarlyOnBgSnapRefuse(mockDb, reqBuff, snap.ownAll[fa:], ownSkipFn, isReadReq())) {
 								return false, nil, nil
 							}
 							// For known reads (including prepared SELECT EXECUTE), prefer an
@@ -2166,6 +2182,9 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						}
 					}
 				}
+				if matched == nil && bgPausedRefuse && (nonExactClosedWrite || len(ownTestWrites) == 0 || canReturnEarlyOnBgSnapRefuse(mockDb, reqBuff, ownTestWrites, nil, isReadReq())) {
+					return false, nil, nil
+				}
 				// For known reads (including prepared SELECT EXECUTE), prefer
 				// an already-answered own read (checking next unused same
 				// recorded call first so NEW -> PAID -> PAID answers in order)
@@ -2441,6 +2460,9 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					if integrations.BorrowedByChangedCall(mockDb, cand.Name, dynamicval.VerdictUnclear) {
 						return false
 					}
+					if !genericExactMatching(mockDb) && !lastDoorHandshake && m0OpenTestBinaryFallbackBlocked(mockDb, cand, liveRawLD, reqBuff) {
+						return false
+					}
 					if lastDoorHandshake || !genericExactMatching(mockDb) {
 						return true
 					}
@@ -2532,6 +2554,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 
 			if outside && genericExactMatching(mockDb) && isGenericOutsideWriteRequest(mockDb, reqBuff) {
 				nowClock := integrations.AppClockNow(mockDb, time.Now())
+				appStartCutoff := genericAppStartCutoff(mockDb)
 				outsideClockDate := reqBuffContainsDateCandidate(reqBuff) &&
 					(poolHasClockShiftedDate(filteredMocks, reqBuff, nowClock) || poolHasClockShiftedDate(unfilteredMocks, reqBuff, nowClock))
 				var matched *models.Mock
@@ -2549,6 +2572,22 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						}
 					}
 				}
+				var spentBg []*models.Mock
+				if matched == nil {
+					if rawSpent := integrations.SpentBackground(mockDb, models.GENERIC); len(rawSpent) > 0 {
+						for _, m := range rawSpent {
+							if m != nil && !isRefusedMock(refused, m) {
+								spentBg = append(spentBg, m)
+							}
+						}
+						if idx := findLiteralExactMatch(spentBg, reqBuff); idx != -1 {
+							cand := spentBg[idx]
+							if !outsideClockDate || !deferLiteralExactForClockShift(cand, reqBuff, nowClock) {
+								matched = cand
+							}
+						}
+					}
+				}
 				changedOutsideMatch := false
 				outsideExhausted := false
 				outsideRefusePause := false
@@ -2556,15 +2595,48 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 				var outsideScopeKey genericDynamicScopeKey
 				var outsideHasScope bool
 				exactIsUsed := matched != nil && (integrations.IsRecordingUsed(mockDb, matched) || isOutsideServedOnDB(mockDb, matched) || wasBgMockServed(mockDb, matched))
-				if (matched == nil || exactIsUsed) && !outsideClockDate {
+				pause0Repeat := !appStartCutoff.IsZero() && exactIsUsed && isBeforeAppStartCutoff(matched, appStartCutoff)
+				if (matched == nil || (exactIsUsed && !pause0Repeat)) && !outsideClockDate {
 					if respDisk, okDisk := tryGenericOutsideExactDiskMock(ctx, logger, mockDb, reqBuff, newSentRequest(reqBuff), false); okDisk {
 						return true, respDisk, nil
 					}
 				}
 				if matched == nil || exactIsUsed {
-					poolCands := make([]*models.Mock, 0, len(filteredMocks)+len(unfilteredMocks))
-					poolCands = append(poolCands, filteredMocks...)
-					poolCands = append(poolCands, unfilteredMocks...)
+					if spentBg == nil {
+						if rawSpent := integrations.SpentBackground(mockDb, models.GENERIC); len(rawSpent) > 0 {
+							for _, m := range rawSpent {
+								if m != nil && !isRefusedMock(refused, m) {
+									spentBg = append(spentBg, m)
+								}
+							}
+						}
+					}
+					poolCands := make([]*models.Mock, 0, len(filteredMocks)+len(unfilteredMocks)+len(spentBg))
+					var seenPool map[*models.Mock]struct{}
+					if len(spentBg) > 0 {
+						seenPool = make(map[*models.Mock]struct{}, len(filteredMocks)+len(unfilteredMocks)+len(spentBg))
+					}
+					addPoolCand := func(m *models.Mock) {
+						if m == nil {
+							return
+						}
+						if seenPool != nil {
+							if _, dup := seenPool[m]; dup {
+								return
+							}
+							seenPool[m] = struct{}{}
+						}
+						poolCands = append(poolCands, m)
+					}
+					for _, m := range filteredMocks {
+						addPoolCand(m)
+					}
+					for _, m := range unfilteredMocks {
+						addPoolCand(m)
+					}
+					for _, m := range spentBg {
+						addPoolCand(m)
+					}
 					if matched == nil && genericIsNonExactWindowClosed(mockDb) && len(poolCands) > 0 {
 						var closedOwn []*models.Mock
 						for _, m := range poolCands {
@@ -2596,14 +2668,15 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 							dynBaseOptsReady = true
 						}
 						altMatched, altExhausted, altRefusePause, altExactSwitchOK, altBindings, altScope, altHasScope := matchOutsideChangedWrite(ctx, logger, mockDb, reqBuff, poolCands, refused, nil, dynBaseOpts)
-						allowExactDataRepeat := !genericAppStartCutoff(mockDb).IsZero() || integrations.IsSingleAnswerBytesReceiptOnly(integrations.OutsideAnswerKindGeneric, genericCanonicalAnswerBytesForPause(matched))
+						crossesAppStart := pause0Repeat && altMatched != nil && !isBeforeAppStartCutoff(altMatched, appStartCutoff)
+						allowExactDataRepeat := genericIsAtAppStart(mockDb, false) || integrations.IsSingleAnswerBytesReceiptOnly(integrations.OutsideAnswerKindGeneric, genericCanonicalAnswerBytesForPause(matched))
 						if altRefusePause {
 							if !exactIsUsed || !allowExactDataRepeat {
 								outsideRefusePause = true
 							} else {
 								outsideExhausted = true
 							}
-						} else if altMatched != nil && (!exactIsUsed || (!altExhausted && altExactSwitchOK)) {
+						} else if altMatched != nil && !crossesAppStart && (!exactIsUsed || (!altExhausted && altExactSwitchOK)) {
 							matched = altMatched
 							outsideExhausted = altExhausted
 							outsideBindings = altBindings
@@ -2704,12 +2777,10 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 			}
 			var m0LiveRaw []byte
 			var m0Allow func(*models.Mock) bool
-			if !outside && !integrations.OutsideTestView(mockDb) {
-				if total := totalBytes(reqBuff); total > 0 && total <= maxGenericDynamicValBytes {
-					m0LiveRaw = joinChunksBounded(reqBuff, total)
-					m0Allow = func(cand *models.Mock) bool {
-						return !m0OpenTestBinaryFallbackBlocked(mockDb, cand, m0LiveRaw, reqBuff)
-					}
+			if total := totalBytes(reqBuff); total > 0 && total <= maxGenericDynamicValBytes {
+				m0LiveRaw = joinChunksBounded(reqBuff, total)
+				m0Allow = func(cand *models.Mock) bool {
+					return !m0OpenTestBinaryFallbackBlocked(mockDb, cand, m0LiveRaw, reqBuff)
 				}
 			}
 			if index == -1 {

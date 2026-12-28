@@ -484,8 +484,9 @@ func TestGeneric_SharedOutsidePauseGuard_AllFourRowsTDSAndConcurrent(t *testing.
 			}
 		}
 
-		// 3. Single marked-field write in Pause 0 -> 2 calls in Pause 1 MUST both serve.
-		mMark := mkGenericPauseTextMock("single-mark-p0", `POST {"service":"billing-worker-east","region":"us-east-1","nonce":"rec-nonce-1"}`, `{"lease":"lease-single"}`, baseTS.Add(2*time.Second), []string{"rec-nonce-1"})
+		// 3. Single marked-field receipt write in Pause 0 -> 2 calls in Pause 1 MUST both serve;
+		// a single marked-field data-carrying write in Pause 0 MUST NOT repeat in Pause 1.
+		mMark := mkGenericPauseTextMock("single-mark-p0", `POST {"service":"billing-worker-east","region":"us-east-1","nonce":"rec-nonce-1"}`, `OK`, baseTS.Add(2*time.Second), []string{"rec-nonce-1"})
 		mm3 := proxy.NewMockManager(nil, nil, logger)
 		t.Cleanup(mm3.Close)
 		mm3.SetExactMatching(true)
@@ -497,7 +498,7 @@ func TestGeneric_SharedOutsidePauseGuard_AllFourRowsTDSAndConcurrent(t *testing.
 		for i := 1; i <= 2; i++ {
 			ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte(fmt.Sprintf(`POST {"service":"billing-worker-east","region":"us-east-1","nonce":"live-nonce-%d"}`, i))}, mm3)
 			if err != nil || !ok {
-				t.Fatalf("single-recording marked Pause 1 call %d/2 MUST serve, got ok=%v err=%v", i, ok, err)
+				t.Fatalf("single-recording marked receipt Pause 1 call %d/2 MUST serve, got ok=%v err=%v", i, ok, err)
 			}
 		}
 	})
@@ -1120,9 +1121,10 @@ func TestGeneric_SharedOutsidePauseGuard_AllFourRowsTDSAndConcurrent(t *testing.
 					if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkRange("order")}, mm); err != nil || !ok || decodeGenericRespData(t, resp) != "101" {
 						t.Fatalf("%s call 1 order: want 101, got ok=%v resp=%q err=%v", placement, ok, decodeGenericRespData(t, resp), err)
 					}
-					// Call 2: equal order repeat -> MUST repeat 101 (never steal invoice=501 and never refuse!).
-					if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkRange("order")}, mm); err != nil || !ok || decodeGenericRespData(t, resp) != "101" {
-						t.Fatalf("%s call 2 equal order repeat: want 101, got ok=%v resp=%q err=%v", placement, ok, decodeGenericRespData(t, resp), err)
+					// Call 2: equal order repeat with data answer between tests -> MUST refuse
+					// (never repeat data answer 101 and never steal invoice=501).
+					if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkRange("order")}, mm); err != nil || ok {
+						t.Fatalf("%s call 2 equal order repeat with data answer: want refused, got ok=%v resp=%q err=%v", placement, ok, decodeGenericRespData(t, resp), err)
 					}
 					// Call 3: invoice -> 501 (still unused and intact).
 					if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkRange("invoice")}, mm); err != nil || !ok || decodeGenericRespData(t, resp) != "501" {
@@ -1151,7 +1153,7 @@ func TestGeneric_SharedOutsidePauseGuard_AllFourRowsTDSAndConcurrent(t *testing.
 			}
 			for _, phase := range []string{"startup", "after_test_1"} {
 				t.Run(phase, func(t *testing.T) {
-					mIns := mkFinalReviewBinMock("b3-ins", mkIns(recID), []byte("INS-OK"), baseTS.Add(1*time.Second), models.LifetimeSession)
+					mIns := mkFinalReviewBinMock("b3-ins", mkIns(recID), []byte("OK"), baseTS.Add(1*time.Second), models.LifetimeSession)
 					mSel := mkFinalReviewBinMock("b3-sel", mkSel(recID), []byte("JOB-ROW"), baseTS.Add(2*time.Second), models.LifetimeSession)
 					t1Own := mkFinalReviewBinMock("b3-t1", []byte("SELECT id FROM accounts WHERE code = 'b3'\n"), []byte("T1"), baseTS.Add(10*time.Second), models.LifetimePerTest)
 
@@ -1315,11 +1317,8 @@ func TestGeneric_SharedOutsidePauseGuard_AllFourRowsTDSAndConcurrent(t *testing.
 
 				live := mkOrder("worker-A", "PAID", "99999999-9999-4999-8999-999999999901", "2026-12-27T11:00:15Z")
 				ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{live}, mm)
-				if err != nil || !ok {
-					t.Fatalf("Q19: Pause 1 worker-A MUST answer with worker-A's own recording via FallbackReleased: ok=%v err=%v", ok, err)
-				}
-				if got := decodeGenericRespData(t, resp); got != `{"orderId":201,"worker":"worker-A"}` {
-					t.Fatalf("Q19: Pause 1 worker-A MUST get orderId:201 (NEVER worker-B 101), got %q", got)
+				if err != nil || ok {
+					t.Fatalf("Pause 1 worker-A has no unused data recording in Pause 1: want refused (never worker-B 101 or Pause 2 201), got ok=%v resp=%q err=%v", ok, decodeGenericRespData(t, resp), err)
 				}
 				// Pause 1 worker-B MUST still get its own unused recording (101).
 				liveB := mkOrder("worker-B", "PAID", "99999999-9999-4999-8999-999999999902", "2026-12-27T11:00:16Z")

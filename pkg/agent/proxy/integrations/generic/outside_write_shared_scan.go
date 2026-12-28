@@ -61,6 +61,19 @@ type outsideWriteScanSummaryState struct {
 
 	sortOnce  sync.Once
 	allSorted []*models.Mock
+
+	receiptOnce sync.Once
+	receiptOnly bool
+}
+
+func (st *outsideWriteScanSummaryState) isReceiptOnly(echo *genericDynamicEchoState, echoEpoch uint64, liveShapeKey string) bool {
+	if st == nil || len(st.allSorted) == 0 {
+		return false
+	}
+	st.receiptOnce.Do(func() {
+		st.receiptOnly = genericShapeIsReceiptOnly(echo, echoEpoch, liveShapeKey, st.allSorted)
+	})
+	return st.receiptOnly
 }
 
 func (st *outsideWriteScanSummaryState) ensureSorted() {
@@ -426,6 +439,12 @@ func matchOutsideChangedWriteHomogeneousFast(
 		return nil, false, false, false, nil, genericDynamicScopeKey{}, false
 	}
 
+	atAppStart := genericIsAtAppStart(mockDb, inOpenTest)
+	shapeReceiptOnly := genericShapeIsReceiptOnly(echo, echoEpoch, liveShapeKey, shapeCands)
+	if groupFits && res.usedUnnamedPlainNumber && (!shapeReceiptOnly || !genericReleasedWouldAnswer(g.rep, reqBuff)) {
+		return nil, false, true, false, nil, genericDynamicScopeKey{}, false
+	}
+
 	var diffs []integrations.OutsideWriteDiff
 	if groupFits {
 		diffs = appendGenericOutsideWriteDiffs(nil, res, false)
@@ -434,7 +453,7 @@ func matchOutsideChangedWriteHomogeneousFast(
 	}
 
 	exactRepeatAllowed := res.matched && res.unclearCount == 0 && !res.anyUnclear && res.mostlyDiffTextCount == 0 &&
-		!(res.nonDateAppMadeInt || res.nonTimestampAppMadeInt || len(res.nonDateAppMadeStrHashes) > 0 || res.nonDateAppMadeOverflow)
+		!res.nonDateAppMadeInt && !res.nonTimestampAppMadeInt && len(res.nonDateAppMadeStrHashes) == 0 && !res.nonDateAppMadeOverflow
 
 	allFitsServedNonFitting := false
 	if !inOpenTest && groupFits && echo != nil {
@@ -521,11 +540,14 @@ func matchOutsideChangedWriteHomogeneousFast(
 				}
 			}
 		}
-		if !dec.AnswersHasData && !inOpenTest && !groupFits {
+		if !dec.AnswersHasData && !inOpenTest && !groupFits && shapeReceiptOnly {
 			return nil, false, false, false, nil, genericDynamicScopeKey{}, false
 		}
 		return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 	case integrations.OutsidePauseAsToday:
+		if !dec.AnswersHasData && !shapeReceiptOnly && !groupFits {
+			return nil, false, true, false, nil, genericDynamicScopeKey{}, false
+		}
 		if groupFits {
 			for _, m := range shapeCands {
 				if !reqIsUsed(m) {
@@ -555,10 +577,11 @@ func matchOutsideChangedWriteHomogeneousFast(
 		}
 		return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 	case integrations.OutsidePauseFallbackReleased:
-		atAppStart := !inOpenTest && !genericAppStartCutoff(mockDb).IsZero()
 		singleNonReceiptData := false
 		if len(shapeCands) == 1 && !dec.AnswersHasData && !dec.SingleAnswerReceiptOnly && shapeCands[0] != nil {
-			if !atAppStart {
+			if inOpenTest || !atAppStart {
+				singleNonReceiptData = true
+			} else if ans := genericCanonicalAnswerBytesForPause(shapeCands[0]); len(ans) >= 8 && ans[0] == 0x04 {
 				singleNonReceiptData = true
 			}
 		}

@@ -908,3 +908,159 @@ func TestGeneric_OpenTest_NonProvenWrites_NeverStealOwnUnused(t *testing.T) {
 		})
 	}
 }
+
+func TestPlainNumberNeverRecordedWrite_RefusedInAllStates_GenericAndTDS(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	recDay := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	liveDay := recDay.Add(2 * time.Hour)
+	windows := []models.TestWindow{
+		{TestCase: "test-1", Start: recDay.Add(5 * time.Second), End: recDay.Add(10 * time.Second)},
+		{TestCase: "test-2", Start: recDay.Add(30 * time.Second), End: recDay.Add(35 * time.Second)},
+		{TestCase: "test-3", Start: recDay.Add(55 * time.Second), End: recDay.Add(60 * time.Second)},
+	}
+
+	buildTDSBatch := func(sql string) []byte {
+		u16 := make([]byte, 0, len(sql)*2)
+		for _, r := range sql {
+			u16 = append(u16, byte(r), byte(r>>8))
+		}
+		pktLen := 8 + len(u16)
+		hdr := []byte{0x01, 0x01, byte(pktLen >> 8), byte(pktLen), 0x00, 0x00, 0x01, 0x00}
+		return append(hdr, u16...)
+	}
+	tdsReceipt := []byte{
+		0x04, 0x01, 0x00, 0x15, 0x00, 0x34, 0x01, 0x00,
+		0xfd, 0x10, 0x00, 0xc3, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	}
+	buildTDSData := func(val string) []byte {
+		body := []byte{0x81, 0x01, 0x00, 0xd1, byte(len(val)), 0x00}
+		body = append(body, val...)
+		body = append(body, 0xfd, 0x00, 0x00)
+		pktLen := 8 + len(body)
+		hdr := []byte{0x04, 0x01, byte(pktLen >> 8), byte(pktLen), 0x00, 0x34, 0x01, 0x00}
+		return append(hdr, body...)
+	}
+	tdsData := buildTDSData("wrote-1600001")
+
+	type protoCase struct {
+		name      string
+		mkReq     func(id int) []byte
+		resp      []byte
+		wantCount int32
+	}
+	cases := []protoCase{
+		{
+			name:      "generic_plain_write_data_refused",
+			mkReq:     func(id int) []byte { return []byte(fmt.Sprintf("WRITE log %d\n", id)) },
+			resp:      []byte("wrote-1600001\n"),
+			wantCount: 0,
+		},
+		{
+			name: "tds_unnamed_number_data_write_refused",
+			mkReq: func(id int) []byte {
+				return buildTDSBatch(fmt.Sprintf("INSERT INTO log (id) OUTPUT INSERTED.id VALUES (%d)", id))
+			},
+			resp:      tdsData,
+			wantCount: 0,
+		},
+		{
+			name: "tds_unnamed_number_receipt_write_answered",
+			mkReq: func(id int) []byte {
+				return buildTDSBatch(fmt.Sprintf("INSERT INTO log (id) VALUES (%d)", id))
+			},
+			resp:      tdsReceipt,
+			wantCount: 200,
+		},
+	}
+
+	type stateCase struct {
+		name     string
+		exact    bool
+		openTest bool
+		appStart bool
+		recPause int // 1 = present pause (between test-1 and test-2), 2 = next pause (between test-2 and test-3)
+	}
+	states := []stateCase{
+		{name: "app_start_1st_half", exact: true, openTest: false, appStart: true, recPause: 1},
+		{name: "between_tests_present_pause_default", exact: false, openTest: false, recPause: 1},
+		{name: "between_tests_next_pause_default", exact: false, openTest: false, recPause: 2},
+		{name: "between_tests_next_pause_exact", exact: true, openTest: false, recPause: 2},
+		{name: "open_test_default", exact: false, openTest: true, recPause: 1},
+		{name: "open_test_exact", exact: true, openTest: true, recPause: 1},
+	}
+
+	for _, pc := range cases {
+		t.Run(pc.name, func(t *testing.T) {
+			for _, sc := range states {
+				t.Run(sc.name, func(t *testing.T) {
+					recBase := recDay.Add(15 * time.Second)
+					if sc.recPause == 2 {
+						recBase = recDay.Add(40 * time.Second)
+					}
+					bg := make([]*models.Mock, 64)
+					bgNames := make([]string, len(bg))
+					for i := range bg {
+						nm := fmt.Sprintf("bg-w-%d", i)
+						bg[i] = makeTDSGenericMock(
+							nm, pc.mkReq(1600001), pc.resp,
+							recBase.Add(time.Duration(i)*time.Millisecond),
+							map[string]string{"type": "config", "connID": "1"},
+							models.LifetimeSession,
+						)
+						bgNames[i] = nm
+					}
+					t1Own := makeTDSGenericMock("own-t1", []byte("READ own 1000001\n"), []byte("own-1000001\n"), recDay.Add(7*time.Second), map[string]string{"type": "mocks", "connID": "1"}, models.LifetimePerTest)
+					t1Own.TestModeInfo.IsFiltered = true
+					t2Own := makeTDSGenericMock("own-t2", []byte("READ own 1000002\n"), []byte("own-1000002\n"), recDay.Add(32*time.Second), map[string]string{"type": "mocks", "connID": "1"}, models.LifetimePerTest)
+					t2Own.TestModeInfo.IsFiltered = true
+
+					mm := proxy.NewMockManager(nil, nil, logger)
+					t.Cleanup(mm.Close)
+					mm.SetExactMatching(true)
+					mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveDay, true })
+					mm.SeedRecordedWindows(windows)
+					if sc.openTest {
+						mm.SetMocksWithWindow([]*models.Mock{t2Own}, bg, windows[1].Start, windows[1].End)
+						if sc.exact {
+							mm.ServeExactBackground(models.RecordedWithS12Routing, bgNames, nil)
+							mm.ServeExactTest("test-2", []*models.Mock{t2Own})
+						}
+					} else if sc.appStart {
+						mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, bg, models.BaseTime, liveDay.Add(time.Hour))
+						mm.ServeExactPool(models.PoolKeyNone, bgNames)
+					} else {
+						mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, bg, models.BaseTime, liveDay.Add(time.Hour))
+						mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+						mm.ServeExactPool("after-test-1", bgNames)
+					}
+
+					const callers = 200
+					var answered, errs atomic.Int32
+					var wg sync.WaitGroup
+					gate := make(chan struct{})
+					for i := 0; i < callers; i++ {
+						wg.Add(1)
+						go func(id int) {
+							defer wg.Done()
+							<-gate
+							ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{pc.mkReq(8900001 + id)}, mm)
+							if err != nil {
+								errs.Add(1)
+								return
+							}
+							if ok {
+								answered.Add(1)
+							}
+						}(i)
+					}
+					close(gate)
+					wg.Wait()
+					if errs.Load() != 0 || answered.Load() != pc.wantCount {
+						t.Fatalf("%s/%s: answered=%d/200 errs=%d, want %d/0", pc.name, sc.name, answered.Load(), errs.Load(), pc.wantCount)
+					}
+				})
+			}
+		})
+	}
+}

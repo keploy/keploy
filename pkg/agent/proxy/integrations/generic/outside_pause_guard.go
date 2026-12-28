@@ -451,7 +451,7 @@ func appendGenericOutsideWriteDiffs(dst []integrations.OutsideWriteDiff, res dyn
 			})
 		}
 	}
-	if res.unclearCount > 0 {
+	if res.unclearCount > 0 || res.usedUnnamedPlainNumber {
 		add(integrations.OutsideWriteDiff{Verdict: dynamicval.VerdictUnclear})
 	}
 	return dst
@@ -974,6 +974,11 @@ func matchOutsideChangedWritePool(
 	work := 0
 	limitHit := false
 	usedShared := false
+	sharedAllShape := false
+	hasSharedReceiptOnly := false
+	sharedShapeReceiptOnly := false
+	prunedPlainNumber := false
+	atAppStart := genericIsAtAppStart(mockDb, inOpenTest)
 
 	scanRes, _, attempted, scanErr := runSharedOutsideWriteShapeScan(
 		ctx, logger, mockDb, pool, includeSpentBg,
@@ -986,13 +991,21 @@ func matchOutsideChangedWritePool(
 		}
 		st.ensureSorted()
 		liveHasDate := reqBytesContainDateCandidate(liveRaw)
-		if len(st.groups) == 1 && len(st.noisyMocks) == 0 && !(st.groups[0].hasDateCand || liveHasDate) {
+		if len(st.groups) == 1 && len(st.noisyMocks) == 0 && !st.groups[0].hasDateCand && !liveHasDate {
 			return matchOutsideChangedWriteHomogeneousFast(
 				ctx, logger, mockDb, root, reqBuff, liveRaw, livePrep, liveShapeKey,
 				echo, echoEpoch, scopeKey, hasScope, inOpenTest, baseOpts, isUsed, st.groups[0],
 			)
 		}
 		usedShared = true
+		if len(st.noisyMocks) == 0 {
+			sharedShapeReceiptOnly = st.isReceiptOnly(echo, echoEpoch, liveShapeKey)
+			hasSharedReceiptOnly = true
+			if liveShapeKey != "" {
+				allShape = st.allSorted
+				sharedAllShape = true
+			}
+		}
 		fitSet = make(map[*models.Mock]bool, 4)
 		scoredByMock = make(map[*models.Mock]scoredCand, 4)
 		bindingsByMock = make(map[*models.Mock][]genericDynamicBinding, 4)
@@ -1057,10 +1070,10 @@ func matchOutsideChangedWritePool(
 				limitHit = true
 				break
 			}
-			if liveShapeKey != "" {
+			if liveShapeKey != "" && !sharedAllShape {
 				allShape = append(allShape, g.mocks...)
 			}
-			if !(g.hasDateCand || liveHasDate) {
+			if !g.hasDateCand && !liveHasDate {
 				opts := baseOpts
 				if g.rep != nil {
 					opts.RecordedAt = g.rep.Spec.ReqTimestampMock
@@ -1074,6 +1087,10 @@ func matchOutsideChangedWritePool(
 					break
 				}
 				if !res.matched || res.opaqueBinaryDiff || res.unclearReason == "binary_frame_diff" || res.unclearReason == "token_count_unclear" {
+					continue
+				}
+				if hasSharedReceiptOnly && res.usedUnnamedPlainNumber && (!sharedShapeReceiptOnly || !genericReleasedWouldAnswer(g.rep, reqBuff)) {
+					prunedPlainNumber = true
 					continue
 				}
 				for _, m := range g.mocks {
@@ -1296,6 +1313,37 @@ func matchOutsideChangedWritePool(
 		return appendGenericOutsideWriteDiffs(nil, pool[bestIdx].res, pool[bestIdx].byNoise)
 	}
 
+	var shapeReceiptOnly bool
+	if hasSharedReceiptOnly {
+		shapeReceiptOnly = sharedShapeReceiptOnly
+	} else {
+		shapeCheckCands := allShape
+		if len(shapeCheckCands) == 0 && len(fits) > 0 {
+			shapeCheckCands = make([]*models.Mock, len(fits))
+			for i, f := range fits {
+				shapeCheckCands[i] = f.m
+			}
+		}
+		shapeReceiptOnly = len(shapeCheckCands) > 0 && genericShapeIsReceiptOnly(echo, echoEpoch, liveShapeKey, shapeCheckCands)
+	}
+	if len(fits) > 0 {
+		keptFits := make([]scoredCand, 0, len(fits))
+		for _, f := range fits {
+			if !f.byNoise && f.res.usedUnnamedPlainNumber && (!shapeReceiptOnly || !genericReleasedWouldAnswer(f.m, reqBuff)) {
+				prunedPlainNumber = true
+				delete(fitSet, f.m)
+				delete(scoredByMock, f.m)
+				delete(bindingsByMock, f.m)
+				continue
+			}
+			keptFits = append(keptFits, f)
+		}
+		fits = keptFits
+	}
+	if prunedPlainNumber && len(fits) == 0 {
+		return nil, false, true, false, nil, genericDynamicScopeKey{}, false
+	}
+
 	var shapeCands []*models.Mock
 	var preferredUnused []*models.Mock
 	var diffs []integrations.OutsideWriteDiff
@@ -1306,9 +1354,11 @@ func matchOutsideChangedWritePool(
 		// to the shared pause guard with Fits set per recording, so a used
 		// recording never hides remaining unused ones and a non-fitting sibling
 		// is never served silently.
-		sort.SliceStable(allShape, func(i, j int) bool {
-			return earlierRecordedGeneric(allShape[i], allShape[j])
-		})
+		if !sharedAllShape {
+			sort.SliceStable(allShape, func(i, j int) bool {
+				return earlierRecordedGeneric(allShape[i], allShape[j])
+			})
+		}
 		shapeCands = allShape
 		if hasUnusedFit {
 			if best := bestUnusedFits(); len(best) > 0 {
@@ -1328,7 +1378,7 @@ func matchOutsideChangedWritePool(
 		}
 	} else {
 		if len(fits) == 0 {
-			return nil, false, false, false, nil, genericDynamicScopeKey{}, false
+			return nil, false, prunedPlainNumber, false, nil, genericDynamicScopeKey{}, false
 		}
 		sort.SliceStable(fits, func(i, j int) bool {
 			return earlierRecordedGeneric(fits[i].m, fits[j].m)
@@ -1817,11 +1867,14 @@ func matchOutsideChangedWritePool(
 		// Status-only shapes with zero dynamic fits between tests (e.g.
 		// business-field changes on receipt-only broker writes) delegate to
 		// Rule A so Guard 0 and non-consuming broker fallbacks stay intact.
-		if limitHit || (!dec.AnswersHasData && !inOpenTest && len(fits) == 0) {
+		if limitHit || (!dec.AnswersHasData && !inOpenTest && len(fits) == 0 && shapeReceiptOnly) {
 			return nil, false, false, false, nil, genericDynamicScopeKey{}, false
 		}
 		return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 	case integrations.OutsidePauseAsToday:
+		if !dec.AnswersHasData && len(shapeCands) > 0 && !shapeReceiptOnly && len(fits) == 0 {
+			return nil, false, true, false, nil, genericDynamicScopeKey{}, false
+		}
 		for _, m := range preferredUnused {
 			if !reqIsUsed(m) && fitSet[m] && fitAllowed(m) {
 				noteLimit(m)
@@ -1890,10 +1943,11 @@ func matchOutsideChangedWritePool(
 		// between tests (across every protocol: SQL Server, plain-text, AMQP,
 		// JSON, etc.) so a data-carrying answer never repeats outside app
 		// start. Repeating remains allowed only for receipts and at app start.
-		atAppStart := !inOpenTest && !genericAppStartCutoff(mockDb).IsZero()
 		singleNonReceiptData := false
 		if len(shapeCands) == 1 && !dec.AnswersHasData && !dec.SingleAnswerReceiptOnly && shapeCands[0] != nil {
-			if !atAppStart {
+			if inOpenTest || !atAppStart {
+				singleNonReceiptData = true
+			} else if ans := genericCanonicalAnswerBytesForPause(shapeCands[0]); len(ans) >= 8 && ans[0] == 0x04 {
 				singleNonReceiptData = true
 			}
 		}
@@ -2035,7 +2089,7 @@ func matchOutsideChangedWritePool(
 			}
 			return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 		}
-		return nil, false, false, false, nil, genericDynamicScopeKey{}, false
+		return nil, false, prunedPlainNumber, false, nil, genericDynamicScopeKey{}, false
 	default:
 		return nil, false, false, false, nil, genericDynamicScopeKey{}, false
 	}

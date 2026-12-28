@@ -1736,6 +1736,7 @@ func extractTDSPreparedParamCols(raw []byte) ([]string, bool) {
 func matchTDSParamOrNumber(sess *dynamicMatchSession, fieldName, recVal, liveVal string, hasRealCol, hasSQLText bool) genericMatchVerdict {
 	if hasSQLText && !hasRealCol && isTDSSQLNumericLiteral(recVal) && isTDSSQLNumericLiteral(liveVal) &&
 		isUnnamedPlainNumberAllowed(sess, recVal, liveVal) {
+		sess.usedUnnamedPlainNumber = true
 		return sess.markUnclear(fieldName, "tds_unnamed_num")
 	}
 	v := matchTDSBoundParamValue(sess, fieldName, recVal, liveVal)

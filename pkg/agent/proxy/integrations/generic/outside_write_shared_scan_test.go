@@ -690,15 +690,15 @@ func TestBetweenTestsSingleDataAnswer_NeverRepeated_PlainTextAndAMQP(t *testing.
 	logger := zap.NewNop()
 
 	t.Run("plain_text_single_data_write_served_once_then_refused", func(t *testing.T) {
-		m := makePlainLineGenericMock("gap-w1", "WRITE log 1600001\n", "wrote-1600001\n", t0.Add(15*time.Second), false)
+		m := makePlainLineGenericMock("gap-w1", "WRITE log 11111111-1111-4111-8111-111111111101\n", "wrote-1600001\n", t0.Add(15*time.Second), false)
 		db := newSharedWriteScanKeptMockDB(nil, []*models.Mock{m}, map[string]bool{m.Name: true}, sched, 1, true)
 		mode := resolveGenericCallMode(db)
 
-		ok1, resp1, err1 := fuzzyMatchWithMode(context.Background(), logger, [][]byte{[]byte("WRITE log 1600002\n")}, db, mode)
+		ok1, resp1, err1 := fuzzyMatchWithMode(context.Background(), logger, [][]byte{[]byte("WRITE log 22222222-2222-4222-8222-222222222202\n")}, db, mode)
 		if err1 != nil || !ok1 || len(resp1) == 0 {
 			t.Fatalf("first between-tests write should use unused recording: ok=%v err=%v", ok1, err1)
 		}
-		ok2, resp2, err2 := fuzzyMatchWithMode(context.Background(), logger, [][]byte{[]byte("WRITE log 1600003\n")}, db, mode)
+		ok2, resp2, err2 := fuzzyMatchWithMode(context.Background(), logger, [][]byte{[]byte("WRITE log 33333333-3333-4333-8333-333333333303\n")}, db, mode)
 		if err2 != nil {
 			t.Fatalf("second write err: %v", err2)
 		}
@@ -708,7 +708,7 @@ func TestBetweenTestsSingleDataAnswer_NeverRepeated_PlainTextAndAMQP(t *testing.
 	})
 
 	t.Run("plain_text_concurrent_exact_and_changed_served_exactly_once", func(t *testing.T) {
-		m := makePlainLineGenericMock("gap-w1", "WRITE log 1600001\n", "wrote-1600001\n", t0.Add(15*time.Second), false)
+		m := makePlainLineGenericMock("gap-w1", "WRITE log 11111111-1111-4111-8111-111111111101\n", "wrote-1600001\n", t0.Add(15*time.Second), false)
 		db := newSharedWriteScanKeptMockDB(nil, []*models.Mock{m}, map[string]bool{m.Name: true}, sched, 1, true)
 		mode := resolveGenericCallMode(db)
 
@@ -723,9 +723,9 @@ func TestBetweenTestsSingleDataAnswer_NeverRepeated_PlainTextAndAMQP(t *testing.
 				<-gate
 				var req []byte
 				if id == 0 {
-					req = []byte("WRITE log 1600001\n")
+					req = []byte("WRITE log 11111111-1111-4111-8111-111111111101\n")
 				} else {
-					req = []byte(fmt.Sprintf("WRITE log %d\n", 1600002+id))
+					req = []byte(fmt.Sprintf("WRITE log 22222222-2222-4222-8222-%012d\n", id))
 				}
 				ok, _, err := fuzzyMatchWithMode(context.Background(), logger, [][]byte{req}, db, mode)
 				if err != nil {

@@ -302,21 +302,24 @@ type sharedOutsideReadGroup struct {
 }
 
 type sharedOutsideReadBucket struct {
-	presentGroups       []*sharedOutsideReadGroup
-	allGroups           []*sharedOutsideReadGroup
-	exactByRawDigest    map[[32]byte]struct{}
-	slotKeys            []string
-	consistentSlotKeys  bool
-	slotDistinctVals    []map[string]struct{}
-	slotAnyUUID         []bool
-	slotAnyDateOrEpoch  []bool
-	anyNoisy            bool
-	anyErrOrNoResp      bool
-	distinctNonErrResps int
-	firstRespDigest     [32]byte
-	allSameTargets      bool
-	commonTargets       []string
-	sameAnswerAllOK     bool
+	presentGroups        []*sharedOutsideReadGroup
+	allGroups            []*sharedOutsideReadGroup
+	exactByRawDigest     map[[32]byte]struct{}
+	slotKeys             []string
+	consistentSlotKeys   bool
+	slotDistinctVals     []map[string]struct{}
+	slotAnyUUID          []bool
+	slotAnyDateOrEpoch   []bool
+	slotAnyMeasured      []bool
+	slotAllPlainInt      []bool
+	slotPlainIntRepByLen []map[int]string
+	anyNoisy             bool
+	anyErrOrNoResp       bool
+	distinctNonErrResps  int
+	firstRespDigest      [32]byte
+	allSameTargets       bool
+	commonTargets        []string
+	sameAnswerAllOK      bool
 }
 
 type sharedOutsideReadIndex struct {
@@ -616,19 +619,26 @@ func buildSharedOutsideReadIndex(
 		if bb == nil {
 			slotKeys := make([]string, len(e.slots))
 			distinctVals := make([]map[string]struct{}, len(e.slots))
+			allPlainInt := make([]bool, len(e.slots))
+			plainIntRepByLen := make([]map[int]string, len(e.slots))
 			for si, sl := range e.slots {
 				slotKeys[si] = sl.key
 				distinctVals[si] = make(map[string]struct{}, 4)
+				allPlainInt[si] = true
+				plainIntRepByLen[si] = make(map[int]string, 4)
 			}
 			b := &sharedOutsideReadBucket{
-				exactByRawDigest:   make(map[[32]byte]struct{}, 8),
-				slotKeys:           slotKeys,
-				consistentSlotKeys: true,
-				slotDistinctVals:   distinctVals,
-				slotAnyUUID:        make([]bool, len(e.slots)),
-				slotAnyDateOrEpoch: make([]bool, len(e.slots)),
-				allSameTargets:     true,
-				commonTargets:      e.target.targets,
+				exactByRawDigest:     make(map[[32]byte]struct{}, 8),
+				slotKeys:             slotKeys,
+				consistentSlotKeys:   true,
+				slotDistinctVals:     distinctVals,
+				slotAnyUUID:          make([]bool, len(e.slots)),
+				slotAnyDateOrEpoch:   make([]bool, len(e.slots)),
+				slotAnyMeasured:      make([]bool, len(e.slots)),
+				slotAllPlainInt:      allPlainInt,
+				slotPlainIntRepByLen: plainIntRepByLen,
+				allSameTargets:       true,
+				commonTargets:        e.target.targets,
 			}
 			bb = &bucketBuilder{
 				b:          b,
@@ -662,6 +672,16 @@ func buildSharedOutsideReadIndex(
 				}
 				if isTDSValueDateOrEpochCandidate(sl.val) {
 					b.slotAnyDateOrEpoch[si] = true
+				}
+				if dynamicval.IsMeasuredEqualValue(sl.field, sl.val) {
+					b.slotAnyMeasured[si] = true
+				}
+				if b.slotAllPlainInt[si] {
+					if !isPlainNumericWord(sl.val) {
+						b.slotAllPlainInt[si] = false
+					} else if _, hasLen := b.slotPlainIntRepByLen[si][len(sl.val)]; !hasLen {
+						b.slotPlainIntRepByLen[si][len(sl.val)] = sl.val
+					}
 				}
 			}
 		}
@@ -803,7 +823,7 @@ func sharedOutsideReadBucketCanFastRefuse(
 		if _, recorded := b.slotDistinctVals[i][sl.val]; recorded {
 			continue
 		}
-		if b.slotAnyUUID[i] || b.slotAnyDateOrEpoch[i] {
+		if b.slotAnyUUID[i] || b.slotAnyDateOrEpoch[i] || b.slotAnyMeasured[i] {
 			continue
 		}
 		if isTDSValueUUIDCandidate(sl.val) || isTDSValueDateOrEpochCandidate(sl.val) {
@@ -813,22 +833,29 @@ func sharedOutsideReadBucketCanFastRefuse(
 			continue
 		}
 		// Never call a value DIFFERENT without asking the shared judge:
-		// confirm every distinct recorded value in this slot is non-measured
-		// and judged VerdictDifferent against live sl.val.
-		if len(b.slotDistinctVals[i]) > 16 {
-			continue
-		}
+		// for small distinct sets check every recorded value; for large
+		// plain-integer sets (e.g. 6,000+ differing IDs) where every recorded
+		// value was already proven non-measured at bucket build time, check
+		// one representative per digit length.
 		allDifferent := true
-		for rv := range b.slotDistinctVals[i] {
-			if dynamicval.IsMeasuredEqualValue(sl.field, rv) {
-				allDifferent = false
-				break
+		if len(b.slotDistinctVals[i]) <= 16 {
+			for rv := range b.slotDistinctVals[i] {
+				v, _, _ := dynamicval.MatchFieldValueVerdict(sl.field, rv, sl.val, baseOpts)
+				if v != dynamicval.VerdictDifferent {
+					allDifferent = false
+					break
+				}
 			}
-			v, _, _ := dynamicval.MatchFieldValueVerdict(sl.field, rv, sl.val, baseOpts)
-			if v != dynamicval.VerdictDifferent {
-				allDifferent = false
-				break
+		} else if b.slotAllPlainInt[i] && isPlainNumericWord(sl.val) && len(b.slotPlainIntRepByLen[i]) > 0 {
+			for _, rv := range b.slotPlainIntRepByLen[i] {
+				v, _, _ := dynamicval.MatchFieldValueVerdict(sl.field, rv, sl.val, baseOpts)
+				if v != dynamicval.VerdictDifferent {
+					allDifferent = false
+					break
+				}
 			}
+		} else {
+			allDifferent = false
 		}
 		if allDifferent {
 			return true

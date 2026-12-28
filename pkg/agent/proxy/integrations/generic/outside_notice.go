@@ -688,10 +688,11 @@ func genericOutsideCacheRetained(db integrations.MockMemDb) int {
 func resolveGenericCallMode(db integrations.MockMemDb) genericCallMode {
 	if _, has := db.(integrations.OutsideTestPoolReader); has {
 		snap, ok, cache := getGenericOutsideSnapshot(db)
+		outside := ok || integrations.OutsideTestView(db)
 		return genericCallMode{
-			outside:        ok,
+			outside:        outside,
 			useOutsidePool: ok,
-			exact:          genericExactMatching(db) && !ok,
+			exact:          genericExactMatching(db) && !outside,
 			outsideSnap:    snap,
 			outsideCache:   cache,
 		}
@@ -717,6 +718,20 @@ func genericAppStartCutoff(db integrations.MockMemDb) time.Time {
 		return time.Time{}
 	}
 	return sched.Window(0).Start
+}
+
+func genericIsAtAppStart(db integrations.MockMemDb, inOpenTest bool) bool {
+	if inOpenTest {
+		return false
+	}
+	if db == nil {
+		return true
+	}
+	if b, ok := db.(integrations.BeforeFirstTestChecker); ok {
+		return b.BeforeFirstTest()
+	}
+	sched := integrations.RecordedWindowScheduleOf(db)
+	return sched == nil || sched.Len() == 0
 }
 
 func isBeforeAppStartCutoff(m *models.Mock, cutoff time.Time) bool {

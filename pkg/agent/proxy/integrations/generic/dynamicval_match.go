@@ -6944,6 +6944,7 @@ type dynamicMatchResult struct {
 	unclearReason             string
 	opaqueBinaryDiff          bool
 	provenWrite               bool
+	usedUnnamedPlainNumber    bool
 	cassExecDiff              bool
 	framedTextDiff            bool
 }
@@ -6993,6 +6994,7 @@ type dynamicMatchSession struct {
 	unclearReason             string
 	opaqueBinaryDiff          bool
 	provenWrite               bool
+	usedUnnamedPlainNumber    bool
 	cassExecDiff              bool
 	framedTextDiff            bool
 	budget                    *int
@@ -7137,6 +7139,7 @@ func (s *dynamicMatchSession) clone() *dynamicMatchSession {
 		unclearReason:             s.unclearReason,
 		opaqueBinaryDiff:          s.opaqueBinaryDiff,
 		provenWrite:               s.provenWrite,
+		usedUnnamedPlainNumber:    s.usedUnnamedPlainNumber,
 		cassExecDiff:              s.cassExecDiff,
 		framedTextDiff:            s.framedTextDiff,
 		budget:                    s.budget,
@@ -7189,6 +7192,7 @@ func (s *dynamicMatchSession) adopt(other *dynamicMatchSession) {
 	s.unclearField = other.unclearField
 	s.unclearReason = other.unclearReason
 	s.opaqueBinaryDiff = other.opaqueBinaryDiff
+	s.usedUnnamedPlainNumber = other.usedUnnamedPlainNumber
 	s.cassExecDiff = other.cassExecDiff
 	s.framedTextDiff = other.framedTextDiff
 }
@@ -8066,6 +8070,7 @@ func makeDynamicMatchResult(sess *dynamicMatchSession, v genericMatchVerdict, is
 		unclearReason:             sess.unclearReason,
 		opaqueBinaryDiff:          sess.opaqueBinaryDiff,
 		provenWrite:               sess.provenWrite,
+		usedUnnamedPlainNumber:    sess.usedUnnamedPlainNumber,
 		cassExecDiff:              sess.cassExecDiff,
 		framedTextDiff:            sess.framedTextDiff,
 	}
@@ -9479,6 +9484,7 @@ func matchAMQP091BodyWithPrep(sess *dynamicMatchSession, recOwner, liveOwner *pr
 		if !bytes.ContainsAny(recBody, " \t\r\n") && !bytes.ContainsAny(liveBody, " \t\r\n") {
 			v := matchTokenOrSegmented(sess, "body", string(recBody), string(liveBody))
 			if v.isRefused() && isUnnamedPlainNumberAllowed(sess, string(recBody), string(liveBody)) {
+				sess.usedUnnamedPlainNumber = true
 				return sess.markUnclear("body", "unnamed_number_unclear")
 			}
 			return v
@@ -14302,6 +14308,7 @@ func matchStructuredLineWithHint(sess *dynamicMatchSession, rl, ll string, isFir
 		if i == 0 {
 			if v := matchSingleStructuredToken(sess, lineHint, rTok, lTok, isFirstLine && !inBinaryRun); v.isRefused() {
 				if lineHint == "" && isUnnamedPlainNumberAllowed(sess, rTok, lTok) {
+					sess.usedUnnamedPlainNumber = true
 					sess.markUnclear("number", "unnamed_number_unclear")
 					continue
 				}
@@ -14325,6 +14332,7 @@ func matchStructuredLineWithHint(sess *dynamicMatchSession, rl, ll string, isFir
 				continue
 			}
 			if hint == "" && isUnnamedPlainNumberAllowed(sess, rTok, lTok) {
+				sess.usedUnnamedPlainNumber = true
 				sess.markUnclear("number", "unnamed_number_unclear")
 				continue
 			}
