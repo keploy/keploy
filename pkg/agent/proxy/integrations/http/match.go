@@ -70,6 +70,8 @@ type req struct {
 	// strictly enforced (populated from RequestNoise.HeaderValueOnly with zero
 	// extra per-request allocation).
 	headerValueOnly map[string]bool
+	// readOnlyState caches isReadOnlyHTTPInput(req): 0=unset, 1=false, 2=true.
+	readOnlyState int8
 	// written is, for a call of another parser that the learn step decides
 	// (LearnMatch), the answer that parser writes for a recording the learn
 	// step serves it: it may write another one than the learn step gives it
@@ -2626,7 +2628,8 @@ func (h *HTTP) matchGiantStrict(
 		if sample, okSample := h.acquireHTTPGiantHomogeneousSample(
 			ctx, mockDb, exactWinKey, openOnly, input.method, input.url.Path, "", filterStrictChunk,
 		); okSample && len(sample) > 0 && h.hasAnyUnusedHTTPMock(mockDb, sample) {
-			sv, ans, rty, dErr := h.strictDynamicValServeTransient(ctx, input, live, sample, own, mockDb, strict, statefulMocks)
+			evalSample := h.compactHomogeneousEvalSample(mockDb, input, sample, 4)
+			sv, ans, rty, dErr := h.strictDynamicValServeTransient(ctx, input, live, evalSample, own, mockDb, strict, statefulMocks)
 			if dErr != nil {
 				return false, nil, nil, false, dErr
 			}

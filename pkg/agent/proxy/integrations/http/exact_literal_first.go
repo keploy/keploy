@@ -150,6 +150,21 @@ func (h *HTTP) tryServeExactLiteralFromSet(
 	lit := literalStrictNoiseForExact(n)
 	routeKey := input.method + "\x00" + normalizeExactPath(input.url.Path)
 
+	// Fast O(1) plain-body absent check when DiskMocks ingest metadata inspected
+	// 100% of the recorded set with no URL noise/redaction and complete body
+	// hashes: avoids building the full-set exactSetSnapshot (decoding 12k+
+	// recordings under buildMu) on the first miss in open/gap state when no
+	// recording in the set can strictly fit input.body under lit.
+	if !httpCompareBypassFastPaths.Load() {
+		if ep, okEp := integrations.StagingEpochOf(mockDb); okEp {
+			if httpPlainBodyProvablyAbsentInSet(ctx, mockDb, input, lit) {
+				if ep2, okEp2 := integrations.StagingEpochOf(mockDb); okEp2 && ep2 == ep {
+					return nil, false, nil
+				}
+			}
+		}
+	}
+
 	var matched []*models.Mock
 	seenMock := make(map[string]struct{}, 4)
 	consider := func(m *models.Mock) {

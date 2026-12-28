@@ -235,6 +235,20 @@ func findAllExactHTTPMatchesInRecordedSetCtx(ctx context.Context, mockDb integra
 		matches = append(matches, rm)
 	}
 
+	// Fast O(1) plain-body absent check when DiskMocks ingest metadata inspected
+	// 100% of the recorded set with no URL noise/redaction and complete body
+	// hashes: avoids building the full-set exactSetSnapshot (decoding 12k+
+	// recordings under buildMu) when the exact body cannot exist in the set.
+	if !httpCompareBypassFastPaths.Load() {
+		if ep, okEp := integrations.StagingEpochOf(mockDb); okEp {
+			if httpPlainBodyProvablyAbsentInSet(context.Background(), mockDb, input, strictNoise{}) {
+				if ep2, okEp2 := integrations.StagingEpochOf(mockDb); okEp2 && ep2 == ep {
+					return nil
+				}
+			}
+		}
+	}
+
 	// Fast keyed path via RangeRecordedSetByKeys when the exact (method, path)
 	// cohort is small or absent (<=64 recordings, e.g. unknown paths or unseen
 	// entity IDs): avoids building the full-set exactSetSnapshot over 30,000

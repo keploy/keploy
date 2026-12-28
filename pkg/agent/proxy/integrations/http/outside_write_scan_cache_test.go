@@ -2,6 +2,7 @@ package http
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -177,5 +178,32 @@ func TestHTTPCanonicalPlainBodyHash_ScalarTypeTagging(t *testing.T) {
 		if _, _, ok := canonicalPlainBodyHash([]byte(bad)); ok {
 			t.Fatalf("expected canonicalPlainBodyHash(%s) to fail closed (ok=false)", bad)
 		}
+	}
+}
+
+func TestHTTPCompactHomogeneousEvalSample_SingleFieldOnly(t *testing.T) {
+	h := &HTTP{}
+	db := newTestShapeScanDB(1)
+	sample := make([]*models.Mock, 10)
+	for i := range sample {
+		sample[i] = &models.Mock{
+			Name: fmt.Sprintf("m-%d", i),
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{
+					Method: models.Method("POST"),
+					URL:    "http://127.0.0.1:8097/own",
+					Body:   fmt.Sprintf(`{"id":%d}`, 500001+i),
+				},
+			},
+		}
+	}
+	singleIn := &req{method: "POST", body: []byte(`{"id":8900109}`)}
+	if got := h.compactHomogeneousEvalSample(db, singleIn, sample, 4); len(got) != 4 {
+		t.Fatalf("single-field plain JSON should narrow to 4 mocks, got %d", len(got))
+	}
+	multiIn := &req{method: "POST", body: []byte(`{"tenant":"acme","id":8900109}`)}
+	if got := h.compactHomogeneousEvalSample(db, multiIn, sample, 4); len(got) != len(sample) {
+		t.Fatalf("multi-field JSON must keep full sample (%d), got %d", len(sample), len(got))
 	}
 }

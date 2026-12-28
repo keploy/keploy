@@ -937,3 +937,100 @@ func TestHTTP_NotOwnedRecordingBefore_OpenPreservesExactAndRestage(t *testing.T)
 		t.Fatalf("stale epoch FindStagedNotOwnedByKeys: got (%q, %v), want (\"\", true)", name, restaged)
 	}
 }
+
+func TestExactPoolWindow_ExplicitBackgroundIndexParity(t *testing.T) {
+	t0 := time.Date(2026, 12, 28, 1, 0, 0, 0, time.UTC)
+	disk, err := NewDiskMocksWithBudget(zap.NewNop(), 1)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetSortByReqTime()
+	disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+	const nTotal = 200
+	poolNames := make([]string, 0, nTotal)
+	var sampleMock *models.Mock
+	for i := 0; i < nTotal; i++ {
+		name := fmt.Sprintf("post-own-%d", i)
+		m := makeHTTPBetweenMock(
+			name,
+			"POST",
+			"/own",
+			fmt.Sprintf(`{"id":%d}`, 500001+i),
+			fmt.Sprintf(`{"wrote":%d}`, 500001+i),
+			t0.Add(16*time.Second+time.Duration(i)*time.Millisecond),
+		)
+		if i == 0 {
+			sampleMock = m
+		}
+		poolNames = append(poolNames, name)
+		if err := disk.Add(m); err != nil {
+			t.Fatalf("disk.Add %s: %v", name, err)
+		}
+	}
+	if err := disk.Flush(); err != nil {
+		t.Fatalf("disk.Flush: %v", err)
+	}
+	disk.Finalize()
+
+	pw, err := NewExactPoolWindow(disk, 32<<20, poolNames, false, time.Time{}, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewExactPoolWindow: %v", err)
+	}
+
+	keys, _, _ := integrations.ExtractWindowKeys(sampleMock)
+	if len(keys) == 0 {
+		t.Fatalf("ExtractWindowKeys returned empty for sample HTTP mock")
+	}
+	collect := func(explicit map[string]struct{}, hideStartup bool, startup map[string]bool, klist []string) []string {
+		var out []string
+		var expPtr *map[string]struct{}
+		if explicit != nil {
+			expPtr = &explicit
+		}
+		pw.streamBackgroundRecordingsByKeysWithExplicit(context.Background(), models.HTTP, klist, 32, expPtr, hideStartup, startup, func(chunk []models.BackgroundRecording) bool {
+			for _, r := range chunk {
+				if r.Mock != nil {
+					out = append(out, r.Mock.Name)
+				}
+			}
+			return true
+		})
+		return out
+	}
+
+	// 1. Empty/nil explicit set returns 0 recordings immediately.
+	if got := collect(nil, false, nil, keys); len(got) != 0 {
+		t.Fatalf("nil explicit set returned %v, want empty", got)
+	}
+	if got := collect(map[string]struct{}{}, false, nil, keys); len(got) != 0 {
+		t.Fatalf("empty explicit set returned %v, want empty", got)
+	}
+
+	// 2. Small explicit subset out of 200 mocks on same key matches direct scan exactly.
+	explicit := map[string]struct{}{
+		"post-own-7":   {},
+		"post-own-142": {},
+		"not-in-store": {},
+	}
+	startup := map[string]bool{"post-own-7": true}
+
+	gotAll := collect(explicit, false, startup, keys)
+	wantAll := []string{"post-own-7", "post-own-142"}
+	if len(gotAll) != len(wantAll) || gotAll[0] != wantAll[0] || gotAll[1] != wantAll[1] {
+		t.Fatalf("keyed explicit parity (hideStartup=false): got %v, want %v", gotAll, wantAll)
+	}
+
+	gotHide := collect(explicit, true, startup, keys)
+	wantHide := []string{"post-own-142"}
+	if len(gotHide) != len(wantHide) || gotHide[0] != wantHide[0] {
+		t.Fatalf("keyed explicit parity (hideStartup=true): got %v, want %v", gotHide, wantHide)
+	}
+
+	// 3. Unkeyed (len(keys)==0) scans only explicit recordings in GlobalIdx order.
+	gotUnkeyed := collect(explicit, false, startup, nil)
+	if len(gotUnkeyed) != len(wantAll) || gotUnkeyed[0] != wantAll[0] || gotUnkeyed[1] != wantAll[1] {
+		t.Fatalf("unkeyed explicit parity: got %v, want %v", gotUnkeyed, wantAll)
+	}
+}

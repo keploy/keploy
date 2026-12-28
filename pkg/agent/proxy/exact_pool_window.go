@@ -121,6 +121,10 @@ type ExactPoolWindow struct {
 	equalGiantEntries                 []equalGiantRef
 	rejectedEqualGiantKeys            map[string]struct{}
 	inflightKeys                      map[string]chan struct{}
+
+	bgExplicitMu     sync.Mutex
+	bgExplicitSrc    *map[string]struct{}
+	bgExplicitByKind map[models.Kind]map[uint32]string
 }
 
 // ExactPoolWindowKeyKind reports whether kind uses WindowKeyExtractor
@@ -2139,12 +2143,12 @@ func (w *ExactPoolWindow) StreamBackgroundRecordingsByKeys(ctx context.Context, 
 			return true
 		}
 		if ctx != nil && ctx.Err() != nil {
-			batch = batch[:0]
+			batch = nil
 			return false
 		}
 		slices.Sort(batch)
 		decoded, err := w.store.LoadGlobalIdxsWithIdx(batch)
-		batch = batch[:0]
+		batch = nil
 		if err != nil || len(decoded) == 0 {
 			return true
 		}
@@ -2219,6 +2223,202 @@ func (w *ExactPoolWindow) StreamBackgroundRecordingsByKeys(ctx context.Context, 
 				continue
 			}
 			if allowName != nil && !allowName(meta.Name) {
+				continue
+			}
+			seenIdx[g] = struct{}{}
+			batch = append(batch, g)
+			if len(batch) >= chunkSize {
+				if !flush() {
+					return
+				}
+			}
+		}
+	}
+	_ = flush()
+}
+
+func (w *ExactPoolWindow) explicitBgMapForKind(explicitSet *map[string]struct{}, kind models.Kind) (map[uint32]string, bool) {
+	if w == nil || w.store == nil {
+		return nil, false
+	}
+	if explicitSet == nil || len(*explicitSet) == 0 {
+		return nil, true
+	}
+	w.bgExplicitMu.Lock()
+	defer w.bgExplicitMu.Unlock()
+	if w.bgExplicitSrc != explicitSet {
+		byKind := make(map[models.Kind]map[uint32]string)
+		for name := range *explicitSet {
+			meta, ok, err := w.store.LookupEntryMetaByName(name)
+			if err != nil {
+				return nil, false
+			}
+			if !ok {
+				continue
+			}
+			if meta.GlobalIdx < 0 {
+				return nil, false
+			}
+			km := byKind[meta.Kind]
+			if km == nil {
+				km = make(map[uint32]string)
+				byKind[meta.Kind] = km
+			}
+			km[uint32(meta.GlobalIdx)] = name
+		}
+		w.bgExplicitSrc = explicitSet
+		w.bgExplicitByKind = byKind
+	}
+	return w.bgExplicitByKind[kind], true
+}
+
+func (w *ExactPoolWindow) streamBackgroundRecordingsByKeysWithExplicit(
+	ctx context.Context,
+	kind models.Kind,
+	keys []string,
+	chunkSize int,
+	explicitSet *map[string]struct{},
+	hideStartup bool,
+	startup map[string]bool,
+	visit func([]models.BackgroundRecording) bool,
+) {
+	if w == nil || w.store == nil || !ExactPoolKeyPagedKind(kind) || visit == nil {
+		return
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
+	allowedByIdx, ok := w.explicitBgMapForKind(explicitSet, kind)
+	if !ok {
+		w.StreamBackgroundRecordingsByKeys(ctx, kind, keys, chunkSize, func(name string) bool {
+			if explicitSet == nil {
+				return false
+			}
+			if _, okName := (*explicitSet)[name]; !okName {
+				return false
+			}
+			if hideStartup && startup[name] {
+				return false
+			}
+			return true
+		}, visit)
+		return
+	}
+	if len(allowedByIdx) == 0 {
+		return
+	}
+	if chunkSize <= 0 {
+		chunkSize = defaultKeyedBackgroundChunk
+	}
+	batch := make([]uint32, 0, min(chunkSize, len(allowedByIdx)))
+	flush := func() bool {
+		if len(batch) == 0 {
+			return true
+		}
+		if ctx != nil && ctx.Err() != nil {
+			batch = nil
+			return false
+		}
+		slices.Sort(batch)
+		decoded, err := w.store.LoadGlobalIdxsWithIdx(batch)
+		batch = nil
+		if err != nil || len(decoded) == 0 {
+			return true
+		}
+		chunk := make([]models.BackgroundRecording, 0, len(decoded))
+		for _, im := range decoded {
+			if im.Mock == nil || im.Mock.Kind != kind {
+				continue
+			}
+			chunk = append(chunk, models.BackgroundRecording{
+				Mock: im.Mock,
+				From: w.prevReqTimeBefore(im.GlobalIdx, im.Mock.Spec.ReqTimestampMock),
+			})
+		}
+		if len(chunk) == 0 {
+			return true
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return false
+		}
+		return visit(chunk)
+	}
+	if len(keys) == 0 {
+		matched := make([]uint32, 0, len(allowedByIdx))
+		for g, name := range allowedByIdx {
+			if hideStartup && startup[name] {
+				continue
+			}
+			matched = append(matched, g)
+		}
+		slices.Sort(matched)
+		for _, g := range matched {
+			batch = append(batch, g)
+			if len(batch) >= chunkSize {
+				if !flush() {
+					return
+				}
+			}
+		}
+		_ = flush()
+		return
+	}
+	useReqKeys := !ExactPoolWindowKeyKind(kind) && integrations.ExactPoolRequestKeyKind(kind)
+	seenIdx := make(map[uint32]struct{})
+	for _, k := range keys {
+		if ctx != nil && ctx.Err() != nil {
+			return
+		}
+		if k == "" {
+			continue
+		}
+		var idxs []uint32
+		var err error
+		if useReqKeys {
+			idxs, err = w.store.LookupRequestKeyGlobalIdxs(kind, []string{k})
+		} else {
+			idxs, err = w.store.LookupWindowKeyGlobalIdxs(k)
+		}
+		if err != nil || len(idxs) == 0 {
+			continue
+		}
+		if len(allowedByIdx)*8 < len(idxs) && slices.IsSorted(idxs) {
+			var hits []uint32
+			for g, name := range allowedByIdx {
+				if hideStartup && startup[name] {
+					continue
+				}
+				if _, dup := seenIdx[g]; dup {
+					continue
+				}
+				if _, found := slices.BinarySearch(idxs, g); found {
+					seenIdx[g] = struct{}{}
+					hits = append(hits, g)
+				}
+			}
+			slices.Sort(hits)
+			for _, g := range hits {
+				batch = append(batch, g)
+				if len(batch) >= chunkSize {
+					if !flush() {
+						return
+					}
+				}
+			}
+			continue
+		}
+		for _, g := range idxs {
+			if ctx != nil && ctx.Err() != nil {
+				return
+			}
+			if _, dup := seenIdx[g]; dup {
+				continue
+			}
+			name, okName := allowedByIdx[g]
+			if !okName {
+				continue
+			}
+			if hideStartup && startup[name] {
 				continue
 			}
 			seenIdx[g] = struct{}{}

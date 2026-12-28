@@ -125,6 +125,37 @@ func (h *HTTP) hasAnyUnusedHTTPMock(mockDb integrations.MockMemDb, mocks []*mode
 	return false
 }
 
+// compactHomogeneousEvalSample narrows a cached homogeneous cohort sample to at
+// most maxKeep unused mocks when the cohort is proven to have identical single-
+// field flat JSON bodies (every mock in the cohort differs on the exact same
+// single field, so evaluating 4 unused representatives matches evaluating all 32).
+func (h *HTTP) compactHomogeneousEvalSample(mockDb integrations.MockMemDb, input *req, sample []*models.Mock, maxKeep int) []*models.Mock {
+	if len(sample) <= maxKeep || maxKeep < 2 || input == nil {
+		return sample
+	}
+	_, _, pairCount, ok := canonicalPlainBodyHashCount(input.body)
+	if !ok || pairCount != 1 {
+		return sample
+	}
+	servedTracker := servedInReplayFor(mockDb)
+	oneLoginTr := h.oneLoginCITrackerFor(mockDb)
+	claims := outsidePauseClaimsFor(mockDb)
+	out := make([]*models.Mock, 0, maxKeep)
+	for _, m := range sample {
+		if m == nil || httpIsOutsideWriteMockUsed(mockDb, servedTracker, oneLoginTr, claims, m) {
+			continue
+		}
+		out = append(out, m)
+		if len(out) >= maxKeep {
+			break
+		}
+	}
+	if len(out) < 2 {
+		return sample
+	}
+	return out
+}
+
 // acquireHTTPGiantHomogeneousSample fetches a bounded (<=32 mock) sample of a
 // homogeneous giant HTTP write cohort ONCE per (store, snapshot, pause,
 // exactWinKey) via integrations.RunSharedShapeScan. Callers MUST still verify
@@ -224,7 +255,8 @@ func (h *HTTP) tryGiantHomogeneousGapWriteRefusal(
 	if !ok || len(sample) < 2 || !h.hasAnyUnusedHTTPMock(mockDb, sample) {
 		return false, nil
 	}
-	sm, mErr := h.SchemaMatch(ctx, input, sample, headerNoise, urlNoise, false)
+	evalSample := h.compactHomogeneousEvalSample(mockDb, input, sample, 4)
+	sm, mErr := h.SchemaMatch(ctx, input, evalSample, headerNoise, urlNoise, false)
 	if mErr != nil {
 		return false, mErr
 	}

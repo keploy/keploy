@@ -1033,6 +1033,20 @@ func (h *HTTP) hasExactCallElsewhereInSetFiltered(ctx context.Context, input *re
 	target := strings.Join(input.header.Values(amzTargetHeader), ",")
 	reqKeys := RequestKeysOf(input.method, input.url.Path, target, n.loose())
 
+	// Fast O(1) plain-body absent check when DiskMocks ingest metadata inspected
+	// 100% of the recorded set with no URL noise/redaction and complete body
+	// hashes: avoids building the full-set exactSetSnapshot (decoding 12k+
+	// recordings under buildMu) when no recording can strictly fit input under n.
+	if !httpCompareBypassFastPaths.Load() {
+		if ep, okEp := integrations.StagingEpochOf(mockDb); okEp {
+			if httpPlainBodyProvablyAbsentInSet(ctx, mockDb, input, n) {
+				if ep2, okEp2 := integrations.StagingEpochOf(mockDb); okEp2 && ep2 == ep {
+					return false
+				}
+			}
+		}
+	}
+
 	// Direct keyed lookup when exact path cohort is small/absent (<=64 mocks)
 	// and envrewrite/loose URL noise are off: skips building the full-set
 	// exactSetSnapshot over 30,000 recordings on the first inside-test miss.

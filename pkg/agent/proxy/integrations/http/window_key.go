@@ -150,12 +150,17 @@ func httpPathOrQueryMayMatchAppMintedID(path, rawQuery string) bool {
 // (multipart, form, XML, plain text, empty) returns (0, 0, false) so callers
 // stay strictly fail-closed and match plainFlatJSONObjectDiffers semantics.
 func canonicalPlainBodyHash(body []byte) (bodyHash uint64, keyOrderSig uint64, ok bool) {
+	bh, kh, _, ok := canonicalPlainBodyHashCount(body)
+	return bh, kh, ok
+}
+
+func canonicalPlainBodyHashCount(body []byte) (bodyHash uint64, keyOrderSig uint64, pairCount int, ok bool) {
 	if len(body) > httpWindowMaxBodyKeyBytes {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
 	i := 1
 	skipWS := func() {
@@ -226,41 +231,40 @@ func canonicalPlainBodyHash(body []byte) (bodyHash uint64, keyOrderSig uint64, o
 	bh := fnv.New64a()
 	kh := fnv.New64a()
 	var seenKeys [16][]byte
-	pairCount := 0
 	for {
 		skipWS()
 		if i >= len(trimmed) {
-			return 0, 0, false
+			return 0, 0, 0, false
 		}
 		if trimmed[i] == '}' {
 			i++
 			if i != len(trimmed) {
-				return 0, 0, false
+				return 0, 0, 0, false
 			}
 			break
 		}
 		k, okK := readQuoted()
 		if !okK {
-			return 0, 0, false
+			return 0, 0, 0, false
 		}
 		if pairCount >= len(seenKeys) {
-			return 0, 0, false
+			return 0, 0, 0, false
 		}
 		for idx := 0; idx < pairCount; idx++ {
 			if bytes.Equal(seenKeys[idx], k) {
-				return 0, 0, false
+				return 0, 0, 0, false
 			}
 		}
 		seenKeys[pairCount] = k
 		skipWS()
 		if i >= len(trimmed) || trimmed[i] != ':' {
-			return 0, 0, false
+			return 0, 0, 0, false
 		}
 		i++
 		skipWS()
 		v, okV := readPlainScalar()
 		if !okV {
-			return 0, 0, false
+			return 0, 0, 0, false
 		}
 		pairCount++
 		valKind := byte('i')
@@ -280,7 +284,7 @@ func canonicalPlainBodyHash(body []byte) (bodyHash uint64, keyOrderSig uint64, o
 		_, _ = bh.Write([]byte{0})
 		skipWS()
 		if i >= len(trimmed) {
-			return 0, 0, false
+			return 0, 0, 0, false
 		}
 		if trimmed[i] == ',' {
 			i++
@@ -289,16 +293,16 @@ func canonicalPlainBodyHash(body []byte) (bodyHash uint64, keyOrderSig uint64, o
 		if trimmed[i] == '}' {
 			i++
 			if i != len(trimmed) {
-				return 0, 0, false
+				return 0, 0, 0, false
 			}
 			break
 		}
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
 	if pairCount == 0 {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
-	return bh.Sum64(), kh.Sum64(), true
+	return bh.Sum64(), kh.Sum64(), pairCount, true
 }
 
 func httpMockHeaderHostSig(host, rawQuery string, hdr map[string]string, respStatus int) uint64 {
