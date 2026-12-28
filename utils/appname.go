@@ -3,7 +3,6 @@ package utils
 import (
 	"bufio"
 	"io"
-	"net/url"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -212,11 +211,13 @@ func readRegularFile(path string, limit int64) []byte {
 func repoNameFromURL(u string) string {
 	u = strings.TrimSpace(u)
 	separators := `/\:`
-	if scheme, _, ok := strings.Cut(u, "://"); ok {
-		if remote, err := url.Parse(u); err == nil && remote.Scheme != "" && strings.EqualFold(remote.Scheme, scheme) {
-			u = remote.EscapedPath()
-			separators = "/"
+	if scheme, rest, ok := strings.Cut(u, "://"); ok && scheme != "" && !strings.ContainsAny(scheme, `/\:`) {
+		// Keep the original spelling of the path: existing recordings use it as their app name.
+		if end := strings.IndexAny(rest, "?#"); end >= 0 {
+			rest = rest[:end]
 		}
+		_, u, _ = strings.Cut(rest, "/")
+		separators = `/\`
 	}
 	u = strings.TrimRight(u, `/\`)
 	u = strings.TrimRight(strings.TrimSuffix(u, ".git"), `/\`)
