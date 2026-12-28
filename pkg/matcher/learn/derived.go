@@ -144,9 +144,6 @@ type setDerived struct {
 	// more tier on budget, a slot each, let go of by none, so a recording
 	// is measured once for the set, not at each read (keepRecording).
 	refused tier[struct{}]
-	// recReading coalesces concurrent keepRecording decodes of the same key so
-	// 200 concurrent callers share one disk read and one heap measurement.
-	recReading map[string]*recFlight
 	// recDecodes counts the recordings decoded for KeepRecording, for the
 	// rows.
 	recDecodes int

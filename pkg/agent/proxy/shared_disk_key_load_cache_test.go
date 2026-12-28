@@ -532,3 +532,89 @@ func TestSharedKeyedDiskLoad_MultiKeySingleflightAndAddInvalidation(t *testing.T
 		t.Fatal("post-Add RangeKeys did not see newly added mock ma-new (revision drop failed)")
 	}
 }
+
+// TestSharedKeyedDiskLoad_200ConcurrentWithRecordingKeeperSingleflight proves
+// that when an external RecordingKeeper (learn.Tracker.KeepRecording) is
+// attached, 200 concurrent callers coalesce in DiskMocks singleflight into
+// <= 1 disk read per unique recording (not 200x), and NewSet drops the
+// keeper revision cleanly.
+func TestSharedKeyedDiskLoad_200ConcurrentWithRecordingKeeperSingleflight(t *testing.T) {
+	registerTestColdHTTPKeys(t)
+
+	base := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	url := "http://api.local/keeper-shared"
+	key := "GET " + url
+
+	disk, err := NewDiskMocksWithBudget(zap.NewNop(), 0)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetIndexBudget(1 << 20)
+
+	for i := range 10 {
+		if err := disk.Add(makeColdHTTPMock(fmt.Sprintf("kp-%02d", i), url, fmt.Sprintf("body-%02d", i), base.Add(time.Duration(i)*time.Millisecond))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	disk.Finalize()
+
+	tr := learn.NewTracker()
+	tr.NewSet()
+	disk.SetRecordingKeeper(tr.KeepRecording)
+
+	const callers = 200
+	const loadFirst = 3
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var errs atomic.Int64
+	wg.Add(callers)
+	for c := range callers {
+		go func(id int) {
+			defer wg.Done()
+			<-start
+			loaded := 0
+			rerr := disk.RangeKeys(models.HTTP, []string{key}, func(name string, load func() (*models.Mock, error)) bool {
+				mk, lerr := load()
+				if lerr != nil || mk == nil || mk.Name != name {
+					errs.Add(1)
+					return false
+				}
+				mk.TestModeInfo.ID = id + 1
+				loaded++
+				return loaded < loadFirst
+			})
+			if rerr != nil || loaded != loadFirst {
+				errs.Add(1)
+			}
+		}(c)
+	}
+	close(start)
+	wg.Wait()
+
+	if errs.Load() != 0 {
+		t.Fatalf("keeper-backed RangeKeys had %d caller errors", errs.Load())
+	}
+	if got := disk.diskLoads.Load(); got > loadFirst {
+		t.Fatalf("200 concurrent keeper-backed callers caused %d disk reads, want <= %d", got, loadFirst)
+	}
+	if got := tr.RecordingDecodes(); got > loadFirst {
+		t.Fatalf("200 concurrent keeper-backed callers caused %d keeper decodes, want <= %d", got, loadFirst)
+	}
+
+	// NewSet drops the keeper revision -> next read decodes cleanly.
+	prevLoads := disk.diskLoads.Load()
+	tr.NewSet()
+	if err := disk.RangeKeys(models.HTTP, []string{key}, func(_ string, load func() (*models.Mock, error)) bool {
+		mk, lerr := load()
+		if lerr != nil || mk == nil {
+			t.Errorf("post-NewSet load = (%v, %v)", mk, lerr)
+		}
+		return false
+	}); err != nil {
+		t.Fatalf("post-NewSet RangeKeys: %v", err)
+	}
+	if disk.diskLoads.Load() <= prevLoads {
+		t.Fatalf("NewSet did not drop keeper revision: loads=%d, prev=%d", disk.diskLoads.Load(), prevLoads)
+	}
+}

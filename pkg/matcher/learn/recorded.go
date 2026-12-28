@@ -44,18 +44,9 @@ func (t *Tracker) KeepRecording(key string, size int64, decode func() (*models.M
 	return s.keepRecording(key, size, decode)
 }
 
-type recFlight struct {
-	done chan struct{}
-	m    *models.Mock
-	err  error
-}
-
 // keepRecording is KeepRecording on s: size is the least the caller knows
 // the decoded recording holds (its record's bytes and more); the set counts
 // what it measures the recording holds (recordingHeap) where that is more.
-// Concurrent callers requesting the same uncached key coalesce on recReading
-// so only one caller decodes and measures while all waiters receive a
-// ShallowCopy.
 func (s *setDerived) keepRecording(key string, size int64, decode func() (*models.Mock, error)) (*models.Mock, error) {
 	if s == nil {
 		return decode()
@@ -66,33 +57,8 @@ func (s *setDerived) keepRecording(key string, size int64, decode func() (*model
 		s.mu.Unlock()
 		return m.ShallowCopy(), nil
 	}
-	if fl := s.recReading[key]; fl != nil {
-		s.mu.Unlock()
-		<-fl.done
-		if fl.err != nil || fl.m == nil {
-			return fl.m, fl.err
-		}
-		return fl.m.ShallowCopy(), nil
-	}
-	fl := &recFlight{done: make(chan struct{})}
-	if s.recReading == nil {
-		s.recReading = make(map[string]*recFlight, 8)
-	}
-	s.recReading[key] = fl
 	s.mu.Unlock()
-
-	var m *models.Mock
-	var err error
-	defer func() {
-		fl.m = m
-		fl.err = err
-		s.mu.Lock()
-		delete(s.recReading, key)
-		s.mu.Unlock()
-		close(fl.done)
-	}()
-
-	m, err = decode()
+	m, err := decode()
 	if err != nil || m == nil {
 		return m, err
 	}

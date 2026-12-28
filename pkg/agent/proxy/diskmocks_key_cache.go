@@ -530,29 +530,28 @@ func (d *DiskMocks) lookupKeyCandidatesShared(kind models.Kind, keys []string) (
 // loadSharedRecordedAt loads entry e with per-entry singleflight across
 // concurrent callers and byte-bounded caching dropped on revision change:
 //   - when allowKeep is true and an external RecordingKeeper (learn.Tracker)
-//     is attached, it delegates to recordedAt(e, keep) which shares the
-//     set-wide singleflight budget with zero double retention;
+//     is attached, concurrent callers coalesce through singleflight before
+//     calling recordedAt(e, keep) so 200 callers do 1 disk read and 1 heap
+//     measurement, sharing the set-wide budget with zero double retention;
 //   - when allowKeep is true and no keeper is attached, it serves from the
 //     byte-bounded DiskMocks decodedCache under singleflight;
 //   - when allowKeep is false (giant >8 MiB key scan past the first 64 loads),
 //     it still coalesces concurrent in-flight callers via singleflight without
 //     retaining decoded mocks in keeper or decodedCache.
 func (d *DiskMocks) loadSharedRecordedAt(e diskEntry, allowKeep bool) (*models.Mock, error) {
-	if allowKeep {
-		if keep := d.keeper.Load(); keep != nil {
-			return d.recordedAt(e, keep)
-		}
-	}
 	loadGen := d.loadGen.Load()
 	cacheGen := d.currentCacheGen()
 	dk := diskDecodedKey{loadGen: loadGen, cacheGen: cacheGen, off: e.off}
-	if allowKeep {
+	if allowKeep && d.keeper.Load() == nil {
 		if cached, ok := d.decodedCache.get(dk); ok {
 			return cached.ShallowCopy(), nil
 		}
 	}
 	mk, err := d.decodedCache.sf.Do(dk, func() (*models.Mock, error) {
 		if allowKeep {
+			if curKeep := d.keeper.Load(); curKeep != nil {
+				return d.recordedAt(e, curKeep)
+			}
 			if cached, ok := d.decodedCache.get(dk); ok {
 				return cached, nil
 			}
