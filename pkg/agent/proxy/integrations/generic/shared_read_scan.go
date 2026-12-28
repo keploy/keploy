@@ -809,7 +809,30 @@ func sharedOutsideReadBucketCanFastRefuse(
 		if isTDSValueUUIDCandidate(sl.val) || isTDSValueDateOrEpochCandidate(sl.val) {
 			continue
 		}
-		return true
+		if dynamicval.IsMeasuredEqualValue(sl.field, sl.val) {
+			continue
+		}
+		// Never call a value DIFFERENT without asking the shared judge:
+		// confirm every distinct recorded value in this slot is non-measured
+		// and judged VerdictDifferent against live sl.val.
+		if len(b.slotDistinctVals[i]) > 16 {
+			continue
+		}
+		allDifferent := true
+		for rv := range b.slotDistinctVals[i] {
+			if dynamicval.IsMeasuredEqualValue(sl.field, rv) {
+				allDifferent = false
+				break
+			}
+			v, _, _ := dynamicval.MatchFieldValueVerdict(sl.field, rv, sl.val, baseOpts)
+			if v != dynamicval.VerdictDifferent {
+				allDifferent = false
+				break
+			}
+		}
+		if allDifferent {
+			return true
+		}
 	}
 	return false
 }

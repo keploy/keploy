@@ -190,7 +190,46 @@ func genericMismatchShapeKey(reqBuffs [][]byte) string {
 			}
 		}
 	}
-	return genericOutsidePauseShapeKey(liveRaw, reqBuffs, nil)
+	if key := genericOutsidePauseShapeKey(liveRaw, reqBuffs, nil); key != "" {
+		return key
+	}
+	return genericPlainTextMismatchShapeKey(liveRaw)
+}
+
+func genericPlainTextMismatchShapeKey(liveRaw []byte) string {
+	verb := genericPlainTextLeadingVerb(liveRaw)
+	if verb == "" {
+		return ""
+	}
+	fields := strings.Fields(stripLeadingSQLComments(string(liveRaw)))
+	if len(fields) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(liveRaw))
+	for i, tok := range fields {
+		if i > 0 {
+			b.WriteByte(' ')
+		}
+		if i == 0 {
+			b.WriteString(strings.ToLower(tok))
+			continue
+		}
+		hasDigit := false
+		for j := 0; j < len(tok); j++ {
+			if tok[j] >= '0' && tok[j] <= '9' {
+				hasDigit = true
+				break
+			}
+		}
+		if hasDigit {
+			b.WriteByte('#')
+		} else {
+			b.WriteString(strings.ToLower(tok))
+		}
+	}
+	sum := sha256.Sum256([]byte(b.String()))
+	return "generic:text:" + hex.EncodeToString(sum[:12])
 }
 
 func formatGenericMismatchSummary(summary string, res genericMismatchSummary) *models.MockMismatchReport {

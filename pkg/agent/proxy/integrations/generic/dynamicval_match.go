@@ -620,6 +620,9 @@ type genericStagedSnapshot struct {
 	sameCallOnce sync.Once
 	sameCallIdx  *genericSameCallIndex
 
+	prefixExactOnce  sync.Once
+	prefixSpecsExact []recordedSpec
+
 	// Non-exact consume carryover guards: when ExactServing is off, each
 	// UpdateUnFilteredMock/DeleteFilteredMock bumps StagingGeneration by
 	// 1-2 without changing OutsidePoolRevision or WindowSnapshot. Tracking
@@ -965,6 +968,31 @@ func hashTaggedSameCallBytes(seed maphash.Seed, tag byte, extra int, b []byte) u
 	_, _ = h.Write(hdr[:])
 	_, _ = h.Write(b)
 	return h.Sum64()
+}
+
+func (snap *genericStagedSnapshot) getPrefixSpecsExact() []recordedSpec {
+	if snap == nil {
+		return nil
+	}
+	snap.prefixExactOnce.Do(func() {
+		total := len(snap.ownAll) + len(snap.bgUnf)
+		if total == 0 {
+			return
+		}
+		specs := make([]recordedSpec, 0, total)
+		for _, m := range snap.ownAll {
+			if sp, ok := buildRecordedSpec(m, true); ok {
+				specs = append(specs, sp)
+			}
+		}
+		for _, m := range snap.bgUnf {
+			if sp, ok := buildRecordedSpec(m, true); ok {
+				specs = append(specs, sp)
+			}
+		}
+		snap.prefixSpecsExact = specs
+	})
+	return snap.prefixSpecsExact
 }
 
 func (snap *genericStagedSnapshot) getOrBuildSameCallIndex() *genericSameCallIndex {
@@ -1494,9 +1522,7 @@ type genericDynamicEchoState struct {
 	setSpentBgNoticed             bool
 	setPagedBgNoticed             bool
 	wholeConsumedOwn              map[string]struct{}
-	claimedOutsideWrites          map[any]struct{}
-	claimedSetGen                 uint64
-	claimedSetHasGen              bool
+	claimedOutsideWrites          map[any]uint64
 	servedNonFittingOutsideWrites map[any]struct{}
 	outsideWriteNoticed           map[string]struct{}
 	receiptOnlyShapes             map[genericReceiptOnlyShapeKey]bool
@@ -1670,6 +1696,13 @@ func (s *genericDynamicEchoState) isWholeOwnConsumed(epoch uint64, name string) 
 	return ok
 }
 
+func outsideWriteClaimEpoch(db integrations.MockMemDb, fallback uint64) uint64 {
+	if ep := outsideNoticeEpoch(db); ep != 0 {
+		return ep
+	}
+	return fallback
+}
+
 func (s *genericDynamicEchoState) tryClaimOutsideWrite(epoch uint64, key any) bool {
 	if s == nil || key == nil {
 		return true
@@ -1677,15 +1710,14 @@ func (s *genericDynamicEchoState) tryClaimOutsideWrite(epoch uint64, key any) bo
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.claimedOutsideWrites == nil {
-		s.claimedOutsideWrites = make(map[any]struct{}, 16)
+		s.claimedOutsideWrites = make(map[any]uint64, 16)
 	}
-	if _, exists := s.claimedOutsideWrites[key]; exists {
+	if prevEp, exists := s.claimedOutsideWrites[key]; exists && prevEp == epoch {
 		return false
 	}
 	if len(s.claimedOutsideWrites) < 8192 {
-		s.claimedOutsideWrites[key] = struct{}{}
+		s.claimedOutsideWrites[key] = epoch
 	}
-	_ = epoch
 	return true
 }
 
@@ -1695,10 +1727,11 @@ func (s *genericDynamicEchoState) releaseOutsideWriteClaim(epoch uint64, key any
 	}
 	s.mu.Lock()
 	if s.claimedOutsideWrites != nil {
-		delete(s.claimedOutsideWrites, key)
+		if curEp, ok := s.claimedOutsideWrites[key]; ok && curEp == epoch {
+			delete(s.claimedOutsideWrites, key)
+		}
 	}
 	s.mu.Unlock()
-	_ = epoch
 }
 
 func (s *genericDynamicEchoState) isOutsideWriteClaimed(epoch uint64, key any) bool {
@@ -1706,10 +1739,9 @@ func (s *genericDynamicEchoState) isOutsideWriteClaimed(epoch uint64, key any) b
 		return false
 	}
 	s.mu.Lock()
-	_, ok := s.claimedOutsideWrites[key]
+	curEp, ok := s.claimedOutsideWrites[key]
 	s.mu.Unlock()
-	_ = epoch
-	return ok
+	return ok && curEp == epoch
 }
 
 func (s *genericDynamicEchoState) markOutsideWriteServedNonFitting(key any) {
@@ -2097,13 +2129,7 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 		s.setSpentBgNoticed = false
 		s.setPagedBgNoticed = false
 		s.wholeConsumedOwn = nil
-		if hasGen && s.claimedSetHasGen && curGen != s.claimedSetGen {
-			s.claimedOutsideWrites = nil
-			s.claimedSetGen = curGen
-		} else if hasGen && !s.claimedSetHasGen {
-			s.claimedSetGen = curGen
-			s.claimedSetHasGen = true
-		}
+		s.claimedOutsideWrites = nil
 		s.receiptOnlyShapes = nil
 		s.servedNonFittingOutsideWrites = nil
 		s.outsideWriteNoticed = nil
@@ -2167,13 +2193,7 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 		s.setSpentBgNoticed = false
 		s.setPagedBgNoticed = false
 		s.wholeConsumedOwn = nil
-		if hasGen && s.claimedSetHasGen && curGen != s.claimedSetGen {
-			s.claimedOutsideWrites = nil
-			s.claimedSetGen = curGen
-		} else if hasGen && !s.claimedSetHasGen {
-			s.claimedSetGen = curGen
-			s.claimedSetHasGen = true
-		}
+		s.claimedOutsideWrites = nil
 		s.receiptOnlyShapes = nil
 		s.servedNonFittingOutsideWrites = nil
 		s.outsideWriteNoticed = nil
@@ -2285,13 +2305,7 @@ func getGenericDynamicEcho(db integrations.MockMemDb) (*genericDynamicEchoState,
 		st.setSpentBgNoticed = false
 		st.setPagedBgNoticed = false
 		st.wholeConsumedOwn = nil
-		if hasGen && st.claimedSetHasGen && curGen != st.claimedSetGen {
-			st.claimedOutsideWrites = nil
-			st.claimedSetGen = curGen
-		} else if hasGen && !st.claimedSetHasGen {
-			st.claimedSetGen = curGen
-			st.claimedSetHasGen = true
-		}
+		st.claimedOutsideWrites = nil
 		st.receiptOnlyShapes = nil
 		st.servedNonFittingOutsideWrites = nil
 		st.outsideWriteNoticed = nil

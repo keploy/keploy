@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"hash/fnv"
 	"sort"
 	"strconv"
 	"strings"
@@ -183,8 +184,29 @@ func isTDSPrepareOrPrepExecMock(m *models.Mock) bool {
 type genericReceiptOnlyShapeKey struct {
 	shapeKey string
 	n        int
+	digest   uint64
 	first    *models.Mock
 	last     *models.Mock
+}
+
+func hashReceiptShapeCands(shapeCands []*models.Mock) uint64 {
+	h := fnv.New64a()
+	var sep [1]byte
+	for _, c := range shapeCands {
+		if c != nil {
+			_, _ = h.Write([]byte(c.Name))
+			_, _ = h.Write(sep[:])
+			if sig, ok := genericSingleRespSig(c); ok {
+				_, _ = h.Write([]byte(sig.typ))
+				_, _ = h.Write(sep[:])
+				_, _ = h.Write([]byte(sig.data))
+			} else {
+				_, _ = h.Write(genericCanonicalAnswerBytesForPause(c))
+			}
+		}
+		_, _ = h.Write(sep[:])
+	}
+	return h.Sum64()
 }
 
 func genericShapeIsReceiptOnly(echo *genericDynamicEchoState, echoEpoch uint64, shapeKey string, shapeCands []*models.Mock) bool {
@@ -197,6 +219,7 @@ func genericShapeIsReceiptOnly(echo *genericDynamicEchoState, echoEpoch uint64, 
 		key = genericReceiptOnlyShapeKey{
 			shapeKey: shapeKey,
 			n:        len(shapeCands),
+			digest:   hashReceiptShapeCands(shapeCands),
 			first:    shapeCands[0],
 			last:     shapeCands[len(shapeCands)-1],
 		}
@@ -864,7 +887,23 @@ func matchOutsideChangedWrite(
 	cache *genericOutsideCache,
 	baseOpts dynamicval.Options,
 ) (matched *models.Mock, exhausted bool, refusePause bool, exactSwitchOK bool, bindings []genericDynamicBinding, outScope genericDynamicScopeKey, outHasScope bool) {
-	if len(candidates) == 0 || (ctx != nil && ctx.Err() != nil) {
+	return matchOutsideChangedWritePool(ctx, logger, mockDb, reqBuff, candidates, false, "direct", formatDirectPoolTag(candidates), refused, cache, baseOpts)
+}
+
+func matchOutsideChangedWritePool(
+	ctx context.Context,
+	logger *zap.Logger,
+	mockDb integrations.MockMemDb,
+	reqBuff [][]byte,
+	pool []*models.Mock,
+	includeSpentBg bool,
+	scopeTag string,
+	extraTag string,
+	refused map[any]struct{},
+	cache *genericOutsideCache,
+	baseOpts dynamicval.Options,
+) (matched *models.Mock, exhausted bool, refusePause bool, exactSwitchOK bool, bindings []genericDynamicBinding, outScope genericDynamicScopeKey, outHasScope bool) {
+	if (len(pool) == 0 && !includeSpentBg) || (ctx != nil && ctx.Err() != nil) {
 		return nil, false, false, false, nil, genericDynamicScopeKey{}, false
 	}
 	total := totalBytes(reqBuff)
@@ -884,6 +923,7 @@ func matchOutsideChangedWrite(
 		root = mockDb
 	}
 
+	claimEpoch := outsideWriteClaimEpoch(mockDb, echoEpoch)
 	isUsed := func(m *models.Mock) bool {
 		if m == nil {
 			return false
@@ -892,7 +932,7 @@ func matchOutsideChangedWrite(
 		if _, skip := refused[key]; skip {
 			return true
 		}
-		if echo != nil && echo.isOutsideWriteClaimed(echoEpoch, key) {
+		if echo != nil && echo.isOutsideWriteClaimed(claimEpoch, key) {
 			return true
 		}
 		if cache != nil && (cache.isDeleted(m.Name) || cache.isUsed(m.Name)) {
@@ -900,6 +940,13 @@ func matchOutsideChangedWrite(
 		}
 		return integrations.IsRecordingUsed(mockDb, m) || integrations.OutsideUsedBetween(mockDb, m.Name) || integrations.IsOutsidePoolUsed(mockDb, m.Name) || isOutsideServedOnDB(mockDb, m) || wasBgMockServed(mockDb, m)
 	}
+
+	// In non-exact mode (KEPLOY_PROVEN off), CloseActiveTestWindow leaves
+	// OutsideTestView false while clearing IsTestWindowActive on the root
+	// MockManager. Treat that closed window as between-tests so pause-scoped
+	// outside writes still go through DecideOutsideChangedCall.
+	inOpenTest := !integrations.OutsideTestView(mockDb) && !genericIsNonExactWindowClosed(mockDb)
+	nonExact := genericIsNonExactRealStore(mockDb)
 
 	type scoredCand struct {
 		m       *models.Mock
@@ -918,35 +965,46 @@ func matchOutsideChangedWrite(
 			len(res.nonDateAppMadeStrHashes) > 0 || res.nonDateAppMadeOverflow
 		return !hasNonDate
 	}
+
 	var fits []scoredCand
-	fitSet := make(map[*models.Mock]bool, 4)
-	scoredByMock := make(map[*models.Mock]scoredCand, 4)
+	var fitSet map[*models.Mock]bool
+	var scoredByMock map[*models.Mock]scoredCand
 	var allShape []*models.Mock
-	bindingsByMock := make(map[*models.Mock][]genericDynamicBinding, 4)
-	// In non-exact mode (KEPLOY_PROVEN off), CloseActiveTestWindow leaves
-	// OutsideTestView false while clearing IsTestWindowActive on the root
-	// MockManager. Treat that closed window as between-tests so pause-scoped
-	// outside writes still go through DecideOutsideChangedCall.
-	inOpenTest := !integrations.OutsideTestView(mockDb) && !genericIsNonExactWindowClosed(mockDb)
+	var bindingsByMock map[*models.Mock][]genericDynamicBinding
 	work := 0
 	limitHit := false
-	for i, m := range candidates {
-		if i&63 == 0 && ctx != nil && ctx.Err() != nil {
+	usedShared := false
+
+	scanRes, _, attempted, scanErr := runSharedOutsideWriteShapeScan(
+		ctx, logger, mockDb, pool, includeSpentBg,
+		liveRaw, liveShapeKey, inOpenTest, nonExact, scopeTag, extraTag,
+	)
+	if attempted && scanErr == nil && scanRes.Complete {
+		st := scanRes.Summary.state
+		if st == nil || st.totalMocks == 0 {
 			return nil, false, false, false, nil, genericDynamicScopeKey{}, false
 		}
-		if work >= genericDynamicTotalNodesLimit {
-			limitHit = true
-			break
+		st.ensureSorted()
+		liveHasDate := reqBytesContainDateCandidate(liveRaw)
+		if len(st.groups) == 1 && len(st.noisyMocks) == 0 && !(st.groups[0].hasDateCand || liveHasDate) {
+			return matchOutsideChangedWriteHomogeneousFast(
+				ctx, logger, mockDb, root, reqBuff, liveRaw, livePrep, liveShapeKey,
+				echo, echoEpoch, scopeKey, hasScope, inOpenTest, baseOpts, isUsed, st.groups[0],
+			)
 		}
-		if m == nil || len(m.Spec.GenericRequests) == 0 {
-			continue
-		}
-		if !genericOutsideMockBelongsToNoTest(mockDb, m) && (!inOpenTest || !integrations.InBackground(mockDb, m.Name)) {
-			continue
-		}
-		var candNoise *util.NoiseChecker
-		if len(m.Noise) > 0 {
-			candNoise = util.NewNoiseChecker(m.Noise)
+		usedShared = true
+		fitSet = make(map[*models.Mock]bool, 4)
+		scoredByMock = make(map[*models.Mock]scoredCand, 4)
+		bindingsByMock = make(map[*models.Mock][]genericDynamicBinding, 4)
+		for _, m := range st.noisyMocks {
+			if ctx != nil && ctx.Err() != nil {
+				return nil, false, false, false, nil, genericDynamicScopeKey{}, false
+			}
+			if work >= genericDynamicTotalNodesLimit {
+				limitHit = true
+				break
+			}
+			candNoise := util.NewNoiseChecker(m.Noise)
 			if sentReq.isRecorded(m.Spec.GenericRequests, candNoise, false) {
 				if liveShapeKey != "" {
 					allShape = append(allShape, m)
@@ -957,38 +1015,181 @@ func matchOutsideChangedWrite(
 				fits = append(fits, sc)
 				continue
 			}
-		}
-		recPrep := echo.getOrPrepareCandidate(m, echoEpoch)
-		if recPrep == nil {
-			continue
-		}
-		if liveShapeKey != "" {
-			candKey := recPrep.outsidePauseShapeKey()
-			if candKey != liveShapeKey {
+			recPrep := echo.getOrPrepareCandidate(m, echoEpoch)
+			if recPrep == nil {
 				continue
 			}
-			allShape = append(allShape, m)
+			if liveShapeKey != "" {
+				if recPrep.outsidePauseShapeKey() != liveShapeKey {
+					continue
+				}
+				allShape = append(allShape, m)
+			}
+			opts := baseOpts
+			opts.RecordedAt = m.Spec.ReqTimestampMock
+			res := matchGenericDynamicPreparedWithWriteLookup(ctx, recPrep, livePrep, opts, echo, scopeKey, hasScope, true, candNoise, nil, &work)
+			if res.aborted {
+				if ctx != nil && ctx.Err() != nil {
+					return nil, false, false, false, nil, genericDynamicScopeKey{}, false
+				}
+				limitHit = true
+				break
+			}
+			if !res.matched || res.opaqueBinaryDiff || res.unclearReason == "binary_frame_diff" || res.unclearReason == "token_count_unclear" {
+				continue
+			}
+			if len(res.bindings) > 0 {
+				bindingsByMock[m] = res.bindings
+			}
+			sc := scoredCand{m: m, res: res}
+			fitSet[m] = true
+			scoredByMock[m] = sc
+			fits = append(fits, sc)
 		}
-		opts := baseOpts
-		opts.RecordedAt = m.Spec.ReqTimestampMock
-		res := matchGenericDynamicPreparedWithWriteLookup(ctx, recPrep, livePrep, opts, echo, scopeKey, hasScope, true, candNoise, nil, &work)
-		if res.aborted {
+		for _, g := range st.groups {
+			if limitHit {
+				break
+			}
 			if ctx != nil && ctx.Err() != nil {
 				return nil, false, false, false, nil, genericDynamicScopeKey{}, false
 			}
-			limitHit = true
-			break
+			if work >= genericDynamicTotalNodesLimit {
+				limitHit = true
+				break
+			}
+			if liveShapeKey != "" {
+				allShape = append(allShape, g.mocks...)
+			}
+			if !(g.hasDateCand || liveHasDate) {
+				opts := baseOpts
+				if g.rep != nil {
+					opts.RecordedAt = g.rep.Spec.ReqTimestampMock
+				}
+				res := matchGenericDynamicPreparedWithWriteLookup(ctx, g.repPrep, livePrep, opts, echo, scopeKey, hasScope, true, nil, nil, &work)
+				if res.aborted {
+					if ctx != nil && ctx.Err() != nil {
+						return nil, false, false, false, nil, genericDynamicScopeKey{}, false
+					}
+					limitHit = true
+					break
+				}
+				if !res.matched || res.opaqueBinaryDiff || res.unclearReason == "binary_frame_diff" || res.unclearReason == "token_count_unclear" {
+					continue
+				}
+				for _, m := range g.mocks {
+					if len(res.bindings) > 0 {
+						bindingsByMock[m] = res.bindings
+					}
+					sc := scoredCand{m: m, res: res}
+					fitSet[m] = true
+					scoredByMock[m] = sc
+					fits = append(fits, sc)
+				}
+				continue
+			}
+			for j, m := range g.mocks {
+				if j&63 == 0 && ctx != nil && ctx.Err() != nil {
+					return nil, false, false, false, nil, genericDynamicScopeKey{}, false
+				}
+				if work >= genericDynamicTotalNodesLimit {
+					limitHit = true
+					break
+				}
+				opts := baseOpts
+				opts.RecordedAt = m.Spec.ReqTimestampMock
+				res := matchGenericDynamicPreparedWithWriteLookup(ctx, g.repPrep, livePrep, opts, echo, scopeKey, hasScope, true, nil, nil, &work)
+				if res.aborted {
+					if ctx != nil && ctx.Err() != nil {
+						return nil, false, false, false, nil, genericDynamicScopeKey{}, false
+					}
+					limitHit = true
+					break
+				}
+				if !res.matched || res.opaqueBinaryDiff || res.unclearReason == "binary_frame_diff" || res.unclearReason == "token_count_unclear" {
+					continue
+				}
+				if len(res.bindings) > 0 {
+					bindingsByMock[m] = res.bindings
+				}
+				sc := scoredCand{m: m, res: res}
+				fitSet[m] = true
+				scoredByMock[m] = sc
+				fits = append(fits, sc)
+			}
 		}
-		if !res.matched || res.opaqueBinaryDiff || res.unclearReason == "binary_frame_diff" || res.unclearReason == "token_count_unclear" {
-			continue
+	}
+
+	if !usedShared {
+		candidates := pool
+		if includeSpentBg {
+			candidates = collectOpenTestBgWriteCandidates(mockDb, pool)
 		}
-		if len(res.bindings) > 0 {
-			bindingsByMock[m] = res.bindings
+		if len(candidates) == 0 {
+			return nil, false, false, false, nil, genericDynamicScopeKey{}, false
 		}
-		sc := scoredCand{m: m, res: res}
-		fitSet[m] = true
-		scoredByMock[m] = sc
-		fits = append(fits, sc)
+		fitSet = make(map[*models.Mock]bool, 4)
+		scoredByMock = make(map[*models.Mock]scoredCand, 4)
+		bindingsByMock = make(map[*models.Mock][]genericDynamicBinding, 4)
+		for i, m := range candidates {
+			if i&63 == 0 && ctx != nil && ctx.Err() != nil {
+				return nil, false, false, false, nil, genericDynamicScopeKey{}, false
+			}
+			if work >= genericDynamicTotalNodesLimit {
+				limitHit = true
+				break
+			}
+			if m == nil || len(m.Spec.GenericRequests) == 0 {
+				continue
+			}
+			if !genericOutsideMockBelongsToNoTest(mockDb, m) && (!inOpenTest || !integrations.InBackground(mockDb, m.Name)) {
+				continue
+			}
+			var candNoise *util.NoiseChecker
+			if len(m.Noise) > 0 {
+				candNoise = util.NewNoiseChecker(m.Noise)
+				if sentReq.isRecorded(m.Spec.GenericRequests, candNoise, false) {
+					if liveShapeKey != "" {
+						allShape = append(allShape, m)
+					}
+					sc := scoredCand{m: m, byNoise: true}
+					fitSet[m] = true
+					scoredByMock[m] = sc
+					fits = append(fits, sc)
+					continue
+				}
+			}
+			recPrep := echo.getOrPrepareCandidate(m, echoEpoch)
+			if recPrep == nil {
+				continue
+			}
+			if liveShapeKey != "" {
+				candKey := recPrep.outsidePauseShapeKey()
+				if candKey != liveShapeKey {
+					continue
+				}
+				allShape = append(allShape, m)
+			}
+			opts := baseOpts
+			opts.RecordedAt = m.Spec.ReqTimestampMock
+			res := matchGenericDynamicPreparedWithWriteLookup(ctx, recPrep, livePrep, opts, echo, scopeKey, hasScope, true, candNoise, nil, &work)
+			if res.aborted {
+				if ctx != nil && ctx.Err() != nil {
+					return nil, false, false, false, nil, genericDynamicScopeKey{}, false
+				}
+				limitHit = true
+				break
+			}
+			if !res.matched || res.opaqueBinaryDiff || res.unclearReason == "binary_frame_diff" || res.unclearReason == "token_count_unclear" {
+				continue
+			}
+			if len(res.bindings) > 0 {
+				bindingsByMock[m] = res.bindings
+			}
+			sc := scoredCand{m: m, res: res}
+			fitSet[m] = true
+			scoredByMock[m] = sc
+			fits = append(fits, sc)
+		}
 	}
 	if limitHit && len(fits) == 0 {
 		return nil, false, false, false, nil, genericDynamicScopeKey{}, false
@@ -1685,15 +1886,14 @@ func matchOutsideChangedWrite(
 	case integrations.OutsidePauseFallbackReleased:
 		// Single-recording shape whose sole recorded answer is NOT proven to
 		// be a status-only receipt (dec.SingleAnswerReceiptOnly == false):
-		// enforce single-use and pause rules for proven SQL Server TDS 0x04
-		// data/error responses (both between tests and in open tests) and for
-		// any non-receipt single write while a test is open, so a used data
-		// answer never repeats or falls through to Rule A.
+		// enforce single-use and pause rules both while a test is open AND
+		// between tests (across every protocol: SQL Server, plain-text, AMQP,
+		// JSON, etc.) so a data-carrying answer never repeats outside app
+		// start. Repeating remains allowed only for receipts and at app start.
+		atAppStart := !inOpenTest && !genericAppStartCutoff(mockDb).IsZero()
 		singleNonReceiptData := false
 		if len(shapeCands) == 1 && !dec.AnswersHasData && !dec.SingleAnswerReceiptOnly && shapeCands[0] != nil {
-			if inOpenTest {
-				singleNonReceiptData = true
-			} else if ans := genericCanonicalAnswerBytesForPause(shapeCands[0]); len(ans) >= 8 && ans[0] == 0x04 {
+			if !atAppStart {
 				singleNonReceiptData = true
 			}
 		}
@@ -1788,6 +1988,17 @@ func matchOutsideChangedWrite(
 					sc := scoredByMock[m]
 					return m, false, false, !dec.AnswersHasData || exactRepeatSwitchAllowed(sc), bindingsByMock[m], scopeKey, hasScope
 				}
+			}
+			// Between tests and while a test is open, a data-carrying answer
+			// is never repeated once unused recordings of the present pause
+			// are exhausted; repeating is allowed only at app start or for
+			// status-only receipts.
+			allowDataRepeat := atAppStart || (!dec.AnswersHasData && (dec.SingleAnswerReceiptOnly || genericShapeIsReceiptOnly(echo, echoEpoch, shapeKey, shapeCands)))
+			if !allowDataRepeat {
+				if limitHit {
+					return nil, false, false, false, nil, genericDynamicScopeKey{}, false
+				}
+				return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 			}
 			checked := make(map[*models.Mock]bool, len(fits))
 			for i := len(fits) - 1; i >= 0; i-- {

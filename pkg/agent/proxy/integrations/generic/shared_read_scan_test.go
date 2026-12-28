@@ -688,51 +688,74 @@ func TestGeneric_OpenTest_200NeverRecordedReads_DoesNotStealOwnUnused(t *testing
 		makeTDSGenericMock("bg-r-1", []byte("READ own 1500001\n"), []byte("own-1500001\n"), recDay.Add(18*time.Second), map[string]string{"type": "config", "connID": "1"}, models.LifetimeSession),
 	}
 
-	mm := proxy.NewMockManager(nil, nil, logger)
-	t.Cleanup(mm.Close)
-	mm.SetExactMatching(true)
-	mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveDay, true })
-	mm.SeedRecordedWindows(windows)
-	mm.SetMocksWithWindow(ownMocks, bg, models.BaseTime, liveDay.Add(time.Hour))
-	mm.ServeExactBackground(models.RecordedWithS12Routing, []string{"bg-r-1"}, nil)
-	mm.ServeExactTest("test-2", ownMocks)
+	for _, tc := range []struct {
+		name  string
+		exact bool
+	}{
+		{name: "M0_default", exact: false},
+		{name: "M1_exact", exact: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ownCopy := make([]*models.Mock, 0, len(ownMocks))
+			for _, m := range ownMocks {
+				cp := *m
+				ownCopy = append(ownCopy, &cp)
+			}
+			bgCopy := make([]*models.Mock, 0, len(bg))
+			for _, m := range bg {
+				cp := *m
+				bgCopy = append(bgCopy, &cp)
+			}
 
-	const callers = 200
-	var wg sync.WaitGroup
-	var answered, errs atomic.Int32
-	for i := 0; i < callers; i++ {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			live := []byte(fmt.Sprintf("READ own %d\n", 8900100+id))
-			ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{live}, mm)
-			if err != nil {
-				errs.Add(1)
-				return
+			mm := proxy.NewMockManager(nil, nil, logger)
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(tc.exact)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveDay, true })
+			mm.SeedRecordedWindows(windows)
+			mm.SetMocksWithWindow(ownCopy, bgCopy, models.BaseTime, liveDay.Add(time.Hour))
+			if tc.exact {
+				mm.ServeExactBackground(models.RecordedWithS12Routing, []string{"bg-r-1"}, nil)
+				mm.ServeExactTest("test-2", ownCopy)
 			}
-			if ok {
-				answered.Add(1)
+
+			const callers = 200
+			var wg sync.WaitGroup
+			var answered, errs atomic.Int32
+			for i := 0; i < callers; i++ {
+				wg.Add(1)
+				go func(id int) {
+					defer wg.Done()
+					live := []byte(fmt.Sprintf("READ own %d\n", 8900100+id))
+					ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{live}, mm)
+					if err != nil {
+						errs.Add(1)
+						return
+					}
+					if ok {
+						answered.Add(1)
+					}
+				}(i)
 			}
-		}(i)
-	}
-	wg.Wait()
-	if errs.Load() != 0 || answered.Load() != 0 {
-		t.Fatalf("open-test 200 never-recorded reads stole own recordings: answered=%d errs=%d (want 0/0)", answered.Load(), errs.Load())
-	}
-	// Verify all 5 own recordings of test 2 remain intact and answer their exact calls.
-	for _, id := range ownIDs {
-		ok, resps, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("READ own " + id + "\n")}, mm)
-		if err != nil || !ok || len(resps) == 0 {
-			t.Fatalf("test-2 own recording %s lost or unanswered after never-recorded burst: ok=%v err=%v", id, ok, err)
-		}
-		gotBytes, decErr := base64.StdEncoding.DecodeString(resps[0].Message[0].Data)
-		if decErr != nil {
-			gotBytes = []byte(resps[0].Message[0].Data)
-		}
-		want := "own-" + id + "\n"
-		if string(gotBytes) != want {
-			t.Fatalf("test-2 own recording %s got %q, want %q", id, string(gotBytes), want)
-		}
+			wg.Wait()
+			if errs.Load() != 0 || answered.Load() != 0 {
+				t.Fatalf("%s open-test 200 never-recorded reads stole own/bg recordings: answered=%d errs=%d (want 0/0)", tc.name, answered.Load(), errs.Load())
+			}
+			// Verify all 5 own recordings of test 2 remain intact and answer their exact calls.
+			for _, id := range ownIDs {
+				ok, resps, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("READ own " + id + "\n")}, mm)
+				if err != nil || !ok || len(resps) == 0 {
+					t.Fatalf("%s test-2 own recording %s lost or unanswered after never-recorded burst: ok=%v err=%v", tc.name, id, ok, err)
+				}
+				gotBytes, decErr := base64.StdEncoding.DecodeString(resps[0].Message[0].Data)
+				if decErr != nil {
+					gotBytes = []byte(resps[0].Message[0].Data)
+				}
+				want := "own-" + id + "\n"
+				if string(gotBytes) != want {
+					t.Fatalf("%s test-2 own recording %s got %q, want %q", tc.name, id, string(gotBytes), want)
+				}
+			}
+		})
 	}
 }
 
