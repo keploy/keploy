@@ -100,6 +100,23 @@ func responseEchoesRecordedDiffValue(m *models.Mock, diffs []strictField) bool {
 		if isOutsideCounterFieldPath(f.diff.Path) {
 			continue
 		}
+		if f.diff.Path == "path" {
+			rSegs := strings.Split(strings.Trim(strings.TrimSpace(unquoteStrictDiffVal(f.diff.Expected)), "/"), "/")
+			lSegs := strings.Split(strings.Trim(strings.TrimSpace(unquoteStrictDiffVal(f.diff.Actual)), "/"), "/")
+			for i := 0; i < len(rSegs); i++ {
+				seg := strings.TrimSpace(rSegs[i])
+				if len(seg) < 2 {
+					continue
+				}
+				if i < len(lSegs) && seg == strings.TrimSpace(lSegs[i]) {
+					continue
+				}
+				if strings.Contains(body, seg) {
+					return true
+				}
+			}
+			continue
+		}
 		rec := strings.TrimSpace(unquoteStrictDiffVal(f.diff.Expected))
 		if len(rec) < 2 {
 			continue

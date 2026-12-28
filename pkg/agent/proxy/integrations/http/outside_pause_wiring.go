@@ -660,6 +660,9 @@ func (h *HTTP) httpOutsideWriteDiffsForMock(
 		if !inGap && len(cands) > 1 && cand.hasTimeDiff && !allNonClockDiffsAreSeqCounter(maskedDiffs) {
 			return nil, 0, false
 		}
+		if !isReadOnlyHTTPInput(input) && !cand.hasTimeDiff && responseEchoesRecordedDiffValue(m, maskedDiffs) {
+			return nil, 0, false
+		}
 		// Do not drop unused/unclear write recordings before
 		// DecideOutsideChangedCall; let the shared pause function decide
 		// unused-in-present-pause vs exhausted refusal vs single-recording
@@ -686,6 +689,12 @@ func (h *HTTP) httpOutsideWriteDiffsForMock(
 			Verdict: dynamicval.VerdictAppMinted,
 			Kind:    dynamicval.KindTimestamp,
 		}}, len(maskedDiffs), true
+	}
+	// If the recorded write answer repeats/echoes a differing non-clock
+	// request value (e.g. "wrote-<rec-uuid>"), never hand back another
+	// request's echoed ID.
+	if !isReadOnlyHTTPInput(input) && responseEchoesRecordedDiffValue(m, maskedDiffs) {
+		return nil, 0, false
 	}
 	return []integrations.OutsideWriteDiff{{
 		Verdict: dynamicval.VerdictAppMinted,
