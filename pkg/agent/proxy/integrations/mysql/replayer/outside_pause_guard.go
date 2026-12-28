@@ -557,6 +557,39 @@ func mysqlAllDigitsASCII(s string) bool {
 	return true
 }
 
+// mysqlOutsideWriteDateFarFromClock reports whether a between-tests write
+// replaced a recorded clock-near date/timestamp with a live date/timestamp far
+// from the replay clock (e.g., a never-recorded historical date like 2019-01-15)
+// that also fails clock-distance matching. Nearby drifted test timestamps
+// within +-72h of Now remain allowed for between-tests heartbeats and writes.
+func mysqlOutsideWriteDateFarFromClock(mockDb integrations.MockMemDb, rv, lv string, cOpts dynamicval.Options) bool {
+	if cOpts.Now.IsZero() || cOpts.RecordedAt.IsZero() || rv == lv {
+		return false
+	}
+	const maxGapClockDrift = 72 * time.Hour
+	parseClock := func(s string) (time.Time, bool) {
+		if t, ok := parseMySQLCalendarDate(s); ok {
+			return t, true
+		}
+		if t, _, _, ok := parseMySQLFastISODateTime(s); ok {
+			return t, true
+		}
+		return time.Time{}, false
+	}
+	lt, lOK := parseClock(lv)
+	if !lOK {
+		return false
+	}
+	dNow := lt.Sub(cOpts.Now)
+	if dNow < 0 {
+		dNow = -dNow
+	}
+	if dNow <= maxGapClockDrift {
+		return false
+	}
+	return mysqlValueHasClockDistanceMismatch(mockDb, rv, lv, cOpts, true, true, false)
+}
+
 func mysqlClassifyOutsideSlotDiff(
 	ctx context.Context,
 	mockDb integrations.MockMemDb,
@@ -637,7 +670,11 @@ func mysqlClassifyOutsideSlotDiff(
 			integrations.IsOutsideOwnerClockValue(rv, cOpts.RecordedAt) &&
 			integrations.IsOutsideOwnerClockValue(lv, cOpts.Now))
 	if bothClockForm && ((!recIsPlainDigits && !liveIsPlainDigits) || (integrations.IsOutsideOwnerClockValue(rv, cOpts.RecordedAt) && integrations.IsOutsideOwnerClockValue(lv, cOpts.Now))) {
-		if isWrite && (cOpts.Now.IsZero() || cOpts.RecordedAt.IsZero()) {
+		if isWrite && (!inOpenTest || cOpts.Now.IsZero()) {
+			if !cOpts.Now.IsZero() && !cOpts.RecordedAt.IsZero() &&
+				mysqlOutsideWriteDateFarFromClock(mockDb, rv, lv, cOpts) {
+				return integrations.OutsideWriteDiff{}, false
+			}
 			return integrations.OutsideWriteDiff{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}, true
 		}
 		if isWrite && !cOpts.Now.IsZero() && !cOpts.RecordedAt.IsZero() &&

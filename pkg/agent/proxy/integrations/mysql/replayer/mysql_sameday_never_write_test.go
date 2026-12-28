@@ -34,11 +34,11 @@ func TestMySQL_SameDayAndNextDay_NeverRecordedDatedWrites_1kAnd12k(t *testing.T)
 	const nextDay = "2026-12-29"
 	const prepSQL = "INSERT INTO log(id, made) VALUES (?, ?)"
 
-	runCallers := func(callers int, fn func(idx int) (bool, error)) (int64, error) {
+	runCallers := func(callers int, maxConc int, fn func(idx int) (bool, error)) (int64, error) {
 		var ans atomic.Int64
 		var firstErr atomic.Pointer[error]
 		var wg sync.WaitGroup
-		sem := make(chan struct{}, 32)
+		sem := make(chan struct{}, maxConc)
 		for i := 0; i < callers; i++ {
 			wg.Add(1)
 			sem <- struct{}{}
@@ -191,7 +191,7 @@ func TestMySQL_SameDayAndNextDay_NeverRecordedDatedWrites_1kAnd12k(t *testing.T)
 				t.Run("1k_ram/"+stateCase.name+"/"+dayCase.name+"/"+proto.name, func(t *testing.T) {
 					mm := buildRAM(t, 1000, dayCase.liveClock, proto.isPrep, stateCase.openTest)
 					for _, callers := range []int{1, 200} {
-						ans, err := runCallers(callers, func(idx int) (bool, error) {
+						ans, err := runCallers(callers, 16, func(idx int) (bool, error) {
 							id := 9000001 + callers*1000 + idx
 							var req mysql.Request
 							var dc *wire.DecodeContext
@@ -220,7 +220,7 @@ func TestMySQL_SameDayAndNextDay_NeverRecordedDatedWrites_1kAnd12k(t *testing.T)
 			t.Run("12k_disk/"+stateCase.name+"/"+dayCase.name+"/text", func(t *testing.T) {
 				mm := buildDisk(t, 12000, dayCase.liveClock, stateCase.openTest)
 				for _, callers := range []int{1, 200} {
-					ans, err := runCallers(callers, func(idx int) (bool, error) {
+					ans, err := runCallers(callers, 4, func(idx int) (bool, error) {
 						id := 9500001 + callers*1000 + idx
 						req, dc := mkPauseQueryLive(fmt.Sprintf("INSERT INTO log(id, made) VALUES (%d, '%s')", id, dayCase.liveDay))
 						resp, ok, _, err := replayer.MatchForTest(ctx, logger, req, mm, dc)
@@ -249,7 +249,7 @@ func TestMySQL_SameDayAndNextDay_NeverRecordedDatedWrites_1kAnd12k(t *testing.T)
 			t.Run("equal_id_today_date_stays_answered/"+stateCase.name+"/"+proto.name, func(t *testing.T) {
 				mm := buildRAM(t, 64, recBase.Add(24*time.Hour), proto.isPrep, stateCase.openTest)
 				for _, callers := range []int{1, 20} {
-					ans, err := runCallers(callers, func(idx int) (bool, error) {
+					ans, err := runCallers(callers, 8, func(idx int) (bool, error) {
 						id := 1500001 + idx
 						var req mysql.Request
 						var dc *wire.DecodeContext
