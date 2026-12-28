@@ -199,6 +199,57 @@ func responseEchoesNonClockRecordedDiffValue(mockDb integrations.MockMemDb, m *m
 	return false
 }
 
+// hasNonClockNonEphemeralReadDiff reports whether diffs contain at least one
+// differing non-clock, non-counter, non-ephemeral value (checking URL path
+// segment-by-segment so a moved date segment beside an ephemeral header or
+// counter is not treated as an identity mismatch).
+func hasNonClockNonEphemeralReadDiff(mockDb integrations.MockMemDb, m *models.Mock, diffs []strictField) bool {
+	if m == nil || len(diffs) == 0 {
+		return false
+	}
+	recAt := recordedTimestampOf(m)
+	opts := integrations.DynamicValOptions(mockDb, recAt)
+	liveNow := opts.Now
+	if liveNow.IsZero() {
+		liveNow = integrations.AppClockNow(mockDb, time.Now())
+		opts.Now = liveNow
+	}
+	for _, f := range diffs {
+		single := []strictField{f}
+		if isOutsideCounterFieldPath(f.diff.Path) || allDiffsAreNonEntityEphemeral(single) {
+			continue
+		}
+		fieldOpts := opts
+		fieldOpts.FieldName = f.diff.Path
+		if f.diff.Path == "path" {
+			rSegs := strings.Split(strings.Trim(strings.TrimSpace(unquoteStrictDiffVal(f.diff.Expected)), "/"), "/")
+			lSegs := strings.Split(strings.Trim(strings.TrimSpace(unquoteStrictDiffVal(f.diff.Actual)), "/"), "/")
+			if len(rSegs) != len(lSegs) {
+				return true
+			}
+			for i := range rSegs {
+				rSeg := strings.TrimSpace(rSegs[i])
+				lSeg := strings.TrimSpace(lSegs[i])
+				if rSeg == lSeg {
+					continue
+				}
+				if rSeg != "" && lSeg != "" && (dynamicval.SameClockDistance(rSeg, lSeg, fieldOpts) || isClockDateOrTimePair(rSeg, recAt, lSeg, liveNow)) {
+					continue
+				}
+				return true
+			}
+			continue
+		}
+		rec := strings.TrimSpace(unquoteStrictDiffVal(f.diff.Expected))
+		live := strings.TrimSpace(unquoteStrictDiffVal(f.diff.Actual))
+		if rec != "" && live != "" && (dynamicval.SameClockDistance(rec, live, fieldOpts) || isClockDateOrTimePair(rec, recAt, live, liveNow)) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 // hasOutsideGuardPhaseInfo reports whether mockDb carries real store phase
 // and ownership metadata (MockManager, heldScope, scopedMockDb, roundScope).
 // Bare unit-test MockMemDb stubs that implement none of these interfaces have
@@ -248,21 +299,22 @@ func allowHTTPChangedDiffInPhase(
 	if !isReadOnlyOrLookupHTTPInput(input) && !isReadOnlyHTTPMock(m) && integrations.RefuseLaterPauseConcurrentChangedWrite(mockDb, m) {
 		return false
 	}
+	if !integrations.OutsideTestView(mockDb) && !integrations.IsOutsideEveryTestRecording(mockDb, m) {
+		if isOwn || (!integrations.ExactServing(mockDb) && m.TestModeInfo.IsFiltered) {
+			return true
+		}
+	}
 	markedNoise := allDiffsMarkedAsNoise(diffs, candMarks)
 	clockOnly := (cand.allTimeDiffs || cand.exactTZTimeDiffs) && !cand.hasClockMismatch && !cand.hasNonDateOrTimeDiff
 	clockMoved := (cand.allTimeDiffs || cand.exactTZTimeDiffs) && !cand.hasClockMismatch
 	nonEntity := allDiffsAreNonEntityEphemeral(diffs)
 	dataFreeWrite := isHTTPDataFreeWrite(input, m)
-	// A read carrying BOTH a changed date/time AND a changed non-clock value
-	// (such as a new UUID alongside a new date) must be refused in both gap and
-	// open-test states, matching 3.13.23 (UUID-only reads remain answered).
-	if isReadOnlyHTTPInput(input) && !markedNoise && !nonEntity && cand.hasTimeDiff && cand.hasNonDateOrTimeDiff {
+	// Outside/non-own read carrying BOTH a changed date/time AND a changed
+	// non-clock, non-ephemeral value (e.g. a new UUID alongside a new date)
+	// must be refused in both gap and open-test states, matching 3.13.23
+	// (UUID-only reads and open-test own GETs remain answered).
+	if isReadOnlyHTTPInput(input) && !markedNoise && cand.hasTimeDiff && cand.hasNonDateOrTimeDiff && hasNonClockNonEphemeralReadDiff(mockDb, m, diffs) {
 		return false
-	}
-	if !integrations.OutsideTestView(mockDb) && !integrations.IsOutsideEveryTestRecording(mockDb, m) {
-		if isOwn || (!integrations.ExactServing(mockDb) && m.TestModeInfo.IsFiltered) {
-			return true
-		}
 	}
 
 	if cand.hasClockMismatch && isOutsideCallInGap(mockDb) && !markedNoise && !dataFreeWrite {

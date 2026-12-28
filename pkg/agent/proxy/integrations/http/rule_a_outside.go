@@ -52,16 +52,16 @@ func httpRuleAWriteDiffHasPlainEntityOrEcho(mockDb integrations.MockMemDb, input
 			fieldOpts.JSONRPCRootID = jsonRPCBoth
 		}
 		v, _, _ := dynamicval.MatchFieldValueVerdict(f.diff.Path, rec, live, fieldOpts)
-		if dynamicval.SameClockDistance(rec, live, fieldOpts) {
+		if dynamicval.SameClockDistance(rec, live, fieldOpts) || isClockDateOrTimePair(rec, opts.RecordedAt, live, opts.Now) {
 			continue
 		}
 		if v == dynamicval.VerdictDifferent {
-			if anyDiffIsPlainEntityIDField(single) || responseEchoesRecordedDiffValue(m, single) {
+			if anyDiffIsPlainEntityIDField(single) || responseEchoesNonClockRecordedDiffValue(mockDb, m, single) {
 				return true
 			}
 			continue
 		}
-		if v == dynamicval.VerdictAppMinted && !isReadOnlyHTTPInput(input) && responseEchoesRecordedDiffValue(m, single) {
+		if v == dynamicval.VerdictAppMinted && !isReadOnlyHTTPInput(input) && responseEchoesNonClockRecordedDiffValue(mockDb, m, single) {
 			return true
 		}
 	}

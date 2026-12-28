@@ -2588,7 +2588,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 					return false, nil
 				}
 				if cand.allUnclearMeasured && !cand.hasClockMismatch && !cand.anyLiveBound && !cand.anyEarlierAnswerUnclear {
-					if isOutsideCallInGap(mockDb) && !isHTTPDataFreeWrite(input, m) && (!multiExactURLWrite || responseEchoesRecordedDiffValue(m, diffs)) {
+					if isOutsideCallInGap(mockDb) && !isHTTPDataFreeWrite(input, m) && (!multiExactURLWrite || responseEchoesNonClockRecordedDiffValue(mockDb, m, diffs)) {
 						return false, nil
 					}
 					appCands = append(appCands, cand)

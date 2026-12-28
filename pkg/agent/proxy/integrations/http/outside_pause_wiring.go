@@ -606,7 +606,7 @@ func (h *HTTP) httpOutsideWriteDiffsForMock(
 			if !inGap && len(cands) > 1 && requestHasClockDateOrTime(input) && !allNonClockDiffsAreSeqCounter(maskedDiffs) {
 				return nil, 0, false
 			}
-			if len(cands) > 1 && (responseEchoesRecordedDiffValue(m, maskedDiffs) || anyDiffIsPlainEntityIDField(maskedDiffs)) {
+			if len(cands) > 1 && (responseEchoesNonClockRecordedDiffValue(mockDb, m, maskedDiffs) || anyDiffIsPlainEntityIDField(maskedDiffs)) {
 				return nil, 0, false
 			}
 			return []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictUnclear}}, len(maskedDiffs), true
@@ -670,7 +670,7 @@ func (h *HTTP) httpOutsideWriteDiffsForMock(
 		return []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictUnclear}}, len(maskedDiffs), true
 	}
 	if isReadOnlyHTTPInput(input) {
-		if cand.hasTimeDiff && cand.hasNonDateOrTimeDiff {
+		if cand.hasTimeDiff && cand.hasNonDateOrTimeDiff && hasNonClockNonEphemeralReadDiff(mockDb, m, maskedDiffs) {
 			return nil, 0, false
 		}
 		for _, d := range maskedDiffs {
@@ -3206,22 +3206,10 @@ func (h *HTTP) outsideDiffsAllowedForReadInGapWithMemoOpt(
 	}
 	// A read carrying BOTH a changed date/time AND a changed non-clock,
 	// non-ephemeral value (e.g. a new UUID alongside a new date) must be
-	// refused to match 3.13.23 (UUID-only reads without a date change stay
-	// answered).
-	if cand.hasTimeDiff && cand.hasNonDateOrTimeDiff {
-		for _, d := range diffs {
-			if isOutsideCounterFieldPath(d.diff.Path) || allDiffsAreNonEntityEphemeral([]strictField{d}) {
-				continue
-			}
-			rv := strings.TrimSpace(unquoteStrictDiffVal(d.diff.Expected))
-			lv := strings.TrimSpace(unquoteStrictDiffVal(d.diff.Actual))
-			fo := opts
-			fo.FieldName = d.diff.Path
-			if d.diff.Path != "path" && (dynamicval.SameClockDistance(rv, lv, fo) || isClockDateOrTimePair(rv, recAt, lv, opts.Now)) {
-				continue
-			}
-			return false
-		}
+	// refused to match 3.13.23 (UUID-only reads and clock-date + ephemeral/
+	// counter reads stay answered).
+	if cand.hasTimeDiff && cand.hasNonDateOrTimeDiff && hasNonClockNonEphemeralReadDiff(mockDb, m, diffs) {
+		return false
 	}
 	if hasDatedTextDiffsList(input, m, diffs, recAt, opts.Now) {
 		return false

@@ -606,6 +606,127 @@ func TestHTTP_RecordedUUIDWithTodaysDate_200ConcurrentCallers_NeverStealsOtherUU
 					})
 				}
 			})
+
+			// Open test's OWN GET mock with clock-shifted date + UUID/ephemeral header,
+			// and gap GET with clock-shifted date (path or query) + ephemeral header/
+			// counter must stay answered.
+			t.Run("own_get_and_clock_date_with_ephemeral_stay_answered", func(t *testing.T) {
+				ownRecU := makeDeterministicUUID(720001)
+				ownLiveU := makeDeterministicUUID(729999)
+				tc1 := makeHTTPWindowMock("tc1-own", "GET", "http://api.internal/tc1", `{"tc":1}`, recAt.Add(25*time.Second))
+				tc1.TestModeInfo.IsFiltered = true
+				tc1.TestModeInfo.Lifetime = models.LifetimePerTest
+				tc1.TestModeInfo.LifetimeDerived = true
+				tc1.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+
+				tc2Own := makeHTTPWindowMock("tc2-own-dated", "GET", fmt.Sprintf("http://api.internal/v1/own-report?id=%s&day=2026-12-27", ownRecU), `{"own":"ok"}`, recAt.Add(210*time.Second))
+				tc2Own.Spec.HTTPReq.URLParams = map[string]string{"id": ownRecU, "day": "2026-12-27"}
+				tc2Own.Spec.HTTPReq.Header["X-Request-Id"] = "req-rec-1"
+				tc2Own.TestModeInfo.IsFiltered = true
+				tc2Own.TestModeInfo.Lifetime = models.LifetimePerTest
+				tc2Own.TestModeInfo.LifetimeDerived = true
+				tc2Own.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+
+				gapPathRec := makeHTTPWindowMock("gap-path-date", "GET", "http://api.internal/reports/2026-12-27", `{"report":"ok"}`, recAt.Add(50*time.Second))
+				gapPathRec.Spec.HTTPReq.Header["X-Request-Id"] = "req-gap-1"
+				gapPathRec.TestModeInfo.IsFiltered = false
+				gapPathRec.TestModeInfo.Lifetime = models.LifetimeSession
+				gapPathRec.TestModeInfo.LifetimeDerived = true
+				gapPathRec.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+				gapPathRec.TestModeInfo.Consume = models.ConsumeReuse
+
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+				mm.ResetForReplaySession()
+				mm.SeedStartupCutoff(recAt.Add(20 * time.Second))
+				mm.SeedRecordedWindows([]models.TestWindow{
+					{TestCase: "tc-1", Start: recAt.Add(20 * time.Second), End: recAt.Add(40 * time.Second)},
+					{TestCase: "tc-2", Start: recAt.Add(200 * time.Second), End: recAt.Add(220 * time.Second)},
+				})
+				mm.SetMocksWithWindow([]*models.Mock{tc1, tc2Own}, []*models.Mock{gapPathRec}, models.BaseTime, recAt.Add(300*time.Second))
+				mm.ServeExactTest("tc-1", []*models.Mock{tc1})
+				mm.CloseActiveTestWindow()
+				mm.ServeExactPool(models.PoolKeyNone, []string{gapPathRec.Name})
+
+				// Gap GET with clock-shifted path date + ephemeral header must answer.
+				gapHdrs := hdrs.Clone()
+				gapHdrs.Set("X-Request-Id", "req-gap-2")
+				okG, gotG, _, _, errG := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/reports/2026-12-28", gapHdrs, nil, mm, mm, nil, true, true)
+				if errG != nil || !okG || gotG == nil || gotG.Name != gapPathRec.Name {
+					t.Fatalf("(%s) gap clock-date path + ephemeral header GET must answer: ok=%v got=%v err=%v", mode.name, okG, gotG, errG)
+				}
+
+				// Open test's OWN GET mock with clock-shifted date + UUID + ephemeral header must answer.
+				mm.ServeExactTest("tc-2", []*models.Mock{tc2Own})
+				ownHdrs := hdrs.Clone()
+				ownHdrs.Set("X-Request-Id", "req-live-2")
+				okO, gotO, _, _, errO := httpparser.MatchForWindowTest(ctx, "GET", fmt.Sprintf("http://api.internal/v1/own-report?id=%s&day=2026-12-28", ownLiveU), ownHdrs, nil, mm, mm, nil, true, true)
+				if errO != nil || !okO || gotO == nil || gotO.Name != tc2Own.Name {
+					t.Fatalf("(%s) open-test OWN dated+UUID GET must answer: ok=%v got=%v err=%v", mode.name, okO, gotO, errO)
+				}
+			})
+
+			// New UUID + never-recorded old date (2019-03-04) write must refuse in BOTH
+			// gap and open-test states.
+			t.Run("write_new_uuid_and_old_date_2019_refused_both_states", func(t *testing.T) {
+				tsBase := recAt.Add(50 * time.Second)
+				mocks := make([]*models.Mock, 0, 4)
+				for i := 0; i < 4; i++ {
+					u := makeDeterministicUUID(730000 + i)
+					m := makeHTTPWindowMock(fmt.Sprintf("w-old-%02d", i), "POST", "http://api.internal/v1/mixed-log", fmt.Sprintf(`{"seq":%d}`, 7300+i), tsBase.Add(time.Duration(i)*time.Millisecond))
+					m.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+					m.Spec.HTTPReq.Body = fmt.Sprintf(`{"id":"%s","amount":50,"mail":"u1@example.com","made":"2026-12-27"}`, u)
+					m.TestModeInfo.IsFiltered = false
+					m.TestModeInfo.Lifetime = models.LifetimeSession
+					m.TestModeInfo.LifetimeDerived = true
+					m.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+					m.TestModeInfo.Consume = models.ConsumeReuse
+					mocks = append(mocks, m)
+				}
+				tc1 := makeHTTPWindowMock("tc1-own", "GET", "http://api.internal/tc1", `{"tc":1}`, recAt.Add(25*time.Second))
+				tc1.TestModeInfo.IsFiltered = true
+				tc1.TestModeInfo.Lifetime = models.LifetimePerTest
+				tc1.TestModeInfo.LifetimeDerived = true
+				tc1.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+				tc2 := makeHTTPWindowMock("tc2-own", "GET", "http://api.internal/tc2", `{"tc":2}`, recAt.Add(210*time.Second))
+				tc2.TestModeInfo.IsFiltered = true
+				tc2.TestModeInfo.Lifetime = models.LifetimePerTest
+				tc2.TestModeInfo.LifetimeDerived = true
+				tc2.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+
+				for _, state := range []string{"gap", "open_test"} {
+					t.Run(state, func(t *testing.T) {
+						mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+						t.Cleanup(mm.Close)
+						mm.SetExactMatching(true)
+						mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+						mm.ResetForReplaySession()
+						mm.SeedStartupCutoff(recAt.Add(20 * time.Second))
+						mm.SeedRecordedWindows([]models.TestWindow{
+							{TestCase: "tc-1", Start: recAt.Add(20 * time.Second), End: recAt.Add(40 * time.Second)},
+							{TestCase: "tc-2", Start: recAt.Add(200 * time.Second), End: recAt.Add(220 * time.Second)},
+						})
+						mm.SetMocksWithWindow([]*models.Mock{tc1, tc2}, mocks, models.BaseTime, recAt.Add(300*time.Second))
+						mm.ServeExactTest("tc-1", []*models.Mock{tc1})
+						mm.CloseActiveTestWindow()
+						if state == "gap" {
+							mm.ServeExactPool(models.PoolKeyNone, []string{"w-old-00", "w-old-01", "w-old-02", "w-old-03"})
+						} else {
+							mm.ServeExactTest("tc-2", []*models.Mock{tc2})
+						}
+						oldBody := []byte(fmt.Sprintf(`{"id":"%s","amount":50,"mail":"u1@example.com","made":"2019-03-04"}`, makeDeterministicUUID(988001)))
+						ok, got, _, _, err := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/v1/mixed-log", hdrs, oldBody, mm, mm, nil, true, true)
+						if err != nil {
+							t.Fatalf("old-date write err: %v", err)
+						}
+						if ok && got != nil {
+							t.Fatalf("(%s/%s) new UUID + 2019-03-04 write must refuse, got=%s (%q)", mode.name, state, got.Name, got.Spec.HTTPResp.Body)
+						}
+					})
+				}
+			})
 		})
 	}
 }
