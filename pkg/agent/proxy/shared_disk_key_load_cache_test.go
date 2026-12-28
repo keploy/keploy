@@ -1,0 +1,534 @@
+package proxy
+
+import (
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"go.keploy.io/server/v3/pkg/agent"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/matcher/learn"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
+)
+
+// TestSharedKeyedDiskLoad_200ConcurrentRangeKeysSingleDecode verifies that
+// 200 concurrent callers ranging and loading the same keys from DiskMocks
+// decode each on-disk recording ONCE per store revision (not 200 times),
+// share results safely across concurrent callers, and drop cached entries when
+// the store revision changes (SetOnLoad, Add, ShrinkCaches, Close).
+func TestSharedKeyedDiskLoad_200ConcurrentRangeKeysSingleDecode(t *testing.T) {
+	registerTestColdHTTPKeys(t)
+
+	base := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	url := "http://api.local/shared-orders"
+	key := "GET " + url
+
+	disk, err := NewDiskMocksWithBudget(zap.NewNop(), 0)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetIndexBudget(1 << 20)
+
+	const matchingCount = 40
+	const noiseCount = 160
+	for i := range matchingCount {
+		mk := makeColdHTTPMock(fmt.Sprintf("order-%03d", i), url, fmt.Sprintf("payload-%03d", i), base.Add(time.Duration(i)*time.Millisecond))
+		if err := disk.Add(mk); err != nil {
+			t.Fatalf("Add matching %d: %v", i, err)
+		}
+	}
+	for i := range noiseCount {
+		mk := makeColdHTTPMock(fmt.Sprintf("noise-%03d", i), fmt.Sprintf("http://api.local/other/%d", i), "other", base.Add(time.Duration(matchingCount+i)*time.Millisecond))
+		if err := disk.Add(mk); err != nil {
+			t.Fatalf("Add noise %d: %v", i, err)
+		}
+	}
+	disk.Finalize()
+
+	const callers = 200
+	const loadFirst = 5
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var errCount atomic.Int64
+	wg.Add(callers)
+	for c := range callers {
+		go func(id int) {
+			defer wg.Done()
+			<-start
+			loaded := 0
+			rerr := disk.RangeKeys(models.HTTP, []string{key}, func(name string, load func() (*models.Mock, error)) bool {
+				mk, lerr := load()
+				if lerr != nil || mk == nil || mk.Name != name {
+					errCount.Add(1)
+					return false
+				}
+				// Mutate caller-owned ShallowCopy fields to prove race safety.
+				mk.TestModeInfo.ID = id + 1
+				loaded++
+				return loaded < loadFirst
+			})
+			if rerr != nil || loaded != loadFirst {
+				errCount.Add(1)
+			}
+		}(c)
+	}
+	close(start)
+	wg.Wait()
+
+	if errCount.Load() != 0 {
+		t.Fatalf("concurrent RangeKeys had %d caller errors", errCount.Load())
+	}
+	loadsAfterWave1 := disk.diskLoads.Load()
+	if loadsAfterWave1 > loadFirst {
+		t.Fatalf("200 concurrent callers loading %d recordings caused %d disk reads, want <= %d", loadFirst, loadsAfterWave1, loadFirst)
+	}
+
+	// Wave 2 (after wave 1 finishes): must hit the shared decoded cache with 0 extra disk reads.
+	for range 20 {
+		loaded := 0
+		if err := disk.RangeKeys(models.HTTP, []string{key}, func(name string, load func() (*models.Mock, error)) bool {
+			mk, lerr := load()
+			if lerr != nil || mk == nil || mk.Name != name {
+				t.Errorf("wave2 load(%s) = (%v, %v)", name, mk, lerr)
+				return false
+			}
+			loaded++
+			return loaded < loadFirst
+		}); err != nil {
+			t.Fatalf("wave2 RangeKeys: %v", err)
+		}
+	}
+	if got := disk.diskLoads.Load(); got != loadsAfterWave1 {
+		t.Fatalf("wave2 caused extra disk reads: got %d, want %d", got, loadsAfterWave1)
+	}
+
+	// Revision change 1: SetOnLoad bumps loadGen -> decoded cache MUST drop and re-decode with new hook.
+	var stamped atomic.Int64
+	disk.SetOnLoad(func(m *models.Mock) {
+		if m != nil && m.Spec.Metadata != nil {
+			stamped.Add(1)
+		}
+	})
+	if err := disk.RangeKeys(models.HTTP, []string{key}, func(_ string, load func() (*models.Mock, error)) bool {
+		mk, lerr := load()
+		if lerr != nil || mk == nil {
+			t.Errorf("post-SetOnLoad load: (%v, %v)", mk, lerr)
+		}
+		return false
+	}); err != nil {
+		t.Fatalf("post-SetOnLoad RangeKeys: %v", err)
+	}
+	if stamped.Load() == 0 {
+		t.Fatalf("SetOnLoad did not invalidate shared decoded cache (onLoad callback never ran)")
+	}
+	if disk.diskLoads.Load() <= loadsAfterWave1 {
+		t.Fatalf("SetOnLoad did not re-read from disk: loads=%d, prev=%d", disk.diskLoads.Load(), loadsAfterWave1)
+	}
+
+	// Revision change 2: ShrinkCaches drops optional caches -> next read re-decodes cleanly.
+	beforeShrink := disk.diskLoads.Load()
+	disk.ShrinkCaches()
+	if err := disk.RangeKeys(models.HTTP, []string{key}, func(_ string, load func() (*models.Mock, error)) bool {
+		mk, lerr := load()
+		if lerr != nil || mk == nil {
+			t.Errorf("post-ShrinkCaches load: (%v, %v)", mk, lerr)
+		}
+		return false
+	}); err != nil {
+		t.Fatalf("post-ShrinkCaches RangeKeys: %v", err)
+	}
+	if disk.diskLoads.Load() <= beforeShrink {
+		t.Fatalf("ShrinkCaches did not drop shared decoded cache: loads=%d, prev=%d", disk.diskLoads.Load(), beforeShrink)
+	}
+}
+
+// TestSharedColdCachePool_200ConcurrentMultiKeyAndLoadSingleDecode verifies
+// that 200 concurrent callers invoking ColdCacheReadPool with multiple keys
+// AND calling cand.Load() share both the merged candidate list and the disk
+// decodes (<= 1 disk read per unique candidate, not 200x), and drop on
+// revision change.
+func TestSharedColdCachePool_200ConcurrentMultiKeyAndLoadSingleDecode(t *testing.T) {
+	registerTestColdHTTPKeys(t)
+
+	base := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	urlA := "http://api.local/cold-a"
+	urlB := "http://api.local/cold-b"
+	keyA := "GET " + urlA
+	keyB := "GET " + urlB
+
+	disk, err := NewDiskMocksWithBudget(zap.NewNop(), 0)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetIndexBudget(1 << 20)
+
+	for i := range 25 {
+		if err := disk.Add(makeColdHTTPMock(fmt.Sprintf("cold-a-%02d", i), urlA, fmt.Sprintf("va-%02d", i), base.Add(time.Duration(i)*time.Millisecond))); err != nil {
+			t.Fatal(err)
+		}
+		if err := disk.Add(makeColdHTTPMock(fmt.Sprintf("cold-b-%02d", i), urlB, fmt.Sprintf("vb-%02d", i), base.Add(time.Duration(i)*time.Millisecond+500*time.Microsecond))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	disk.Finalize()
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	order := []string{"test-1", "test-2"}
+	mm.SeedRecordedWindows([]models.TestWindow{
+		{TestCase: "test-1", Start: base.Add(time.Minute), End: base.Add(2 * time.Minute)},
+		{TestCase: "test-2", Start: base.Add(3 * time.Minute), End: base.Add(4 * time.Minute)},
+	})
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
+	mm.SetColdCacheSource(disk.RangeKeysMeta)
+	mm.SetColdCacheOwners(map[string]string{"owner-marker": "test-1"}, order, nil, false)
+	mm.ServeExactTest("test-2", nil)
+
+	const callers = 200
+	const loadFirst = 3
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var errCount atomic.Int64
+	wg.Add(callers)
+	for range callers {
+		go func() {
+			defer wg.Done()
+			<-start
+			set, ok := integrations.ColdCacheReadPool(mm, models.HTTP, []string{keyA, keyB})
+			if !ok || len(set.Candidates) != 50 {
+				errCount.Add(1)
+				return
+			}
+			// Clip check: shared slices must be clipped so caller appends cannot mutate.
+			if cap(set.Candidates) != len(set.Candidates) {
+				errCount.Add(1)
+				return
+			}
+			loaded := 0
+			set.ForEachOrdered(func(c integrations.ColdCacheCandidate) bool {
+				mk, lerr := c.Load()
+				if lerr != nil || mk == nil || mk.Name != c.Name {
+					errCount.Add(1)
+					return false
+				}
+				loaded++
+				return loaded < loadFirst
+			})
+			if loaded != loadFirst {
+				errCount.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if errCount.Load() != 0 {
+		t.Fatalf("200 concurrent ColdCacheReadPool callers had %d errors", errCount.Load())
+	}
+	gotLoads := disk.diskLoads.Load()
+	if gotLoads > loadFirst {
+		t.Fatalf("200 concurrent ColdCacheReadPool callers loading %d candidates caused %d disk reads, want <= %d", loadFirst, gotLoads, loadFirst)
+	}
+
+	// Verify revision drop via SetMocksWithWindow invalidates cached cold pool cleanly.
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(2*time.Hour))
+	mm.ServeExactTest("test-2", nil)
+	setAfter, ok := integrations.ColdCacheReadPool(mm, models.HTTP, []string{keyA, keyB})
+	if !ok || len(setAfter.Candidates) != 50 {
+		t.Fatalf("post-revision ColdCacheReadPool = (%d, %v), want (50, true)", len(setAfter.Candidates), ok)
+	}
+}
+
+// TestSharedColdCachePool_Large30kBucketCachedUnderByteBudget verifies that a
+// single key with 20,000 recordings (above the legacy 16,384 entry count cap)
+// is still cached once across 200 concurrent callers under the byte budget.
+func TestSharedColdCachePool_Large30kBucketCachedUnderByteBudget(t *testing.T) {
+	registerTestColdHTTPKeys(t)
+
+	base := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	url := "http://api.local/big-30k-bucket"
+	key := "GET " + url
+
+	const total = 20000
+	var sourceCalls atomic.Int64
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	order := []string{"test-1", "test-2"}
+	mm.SeedRecordedWindows([]models.TestWindow{
+		{TestCase: "test-1", Start: base.Add(time.Hour), End: base.Add(2 * time.Hour)},
+		{TestCase: "test-2", Start: base.Add(3 * time.Hour), End: base.Add(4 * time.Hour)},
+	})
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(4*time.Hour))
+	mm.SetColdCacheSource(func(kind models.Kind, keys []string, visit func(entry agent.ColdCacheEntry) bool) error {
+		sourceCalls.Add(1)
+		for i := range total {
+			if !visit(agent.ColdCacheEntry{
+				Name:       fmt.Sprintf("big-%05d", i),
+				RecordedAt: base.Add(time.Duration(i) * time.Microsecond),
+				Key:        key,
+				Load:       func() (*models.Mock, error) { return nil, nil },
+			}) {
+				break
+			}
+		}
+		return nil
+	})
+	mm.SetColdCacheOwners(map[string]string{"owner-marker": "test-1"}, order, nil, false)
+	mm.ServeExactTest("test-2", nil)
+
+	// Wave 1 (200 concurrent callers) + Wave 2 (10 sequential callers):
+	// the 20,000-entry bucket must be built ONCE and cached (not bypassed on >16384!).
+	const callers = 200
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var errCount atomic.Int64
+	wg.Add(callers)
+	for range callers {
+		go func() {
+			defer wg.Done()
+			<-start
+			set, ok := integrations.ColdCacheReadPool(mm, models.HTTP, []string{key})
+			if !ok || len(set.Candidates) != total {
+				errCount.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	for range 10 {
+		set, ok := integrations.ColdCacheReadPool(mm, models.HTTP, []string{key})
+		if !ok || len(set.Candidates) != total {
+			errCount.Add(1)
+		}
+	}
+	if errCount.Load() != 0 {
+		t.Fatalf("large 20k bucket callers had %d errors", errCount.Load())
+	}
+	if got := sourceCalls.Load(); got != 1 {
+		t.Fatalf("20k-entry ColdCacheReadPool rebuilt source %d times across 210 calls, want 1", got)
+	}
+}
+
+// TestSharedKeyedDiskLoad_ByteCapEvictionAndCloseDrop verifies that both the
+// keyed index cache and decoded-mock cache strictly respect their byte budgets
+// via FIFO eviction, still serve evicted entries accurately, and release all
+// memory on Close.
+func TestSharedKeyedDiskLoad_ByteCapEvictionAndCloseDrop(t *testing.T) {
+	registerTestColdHTTPKeys(t)
+
+	base := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	disk, err := NewDiskMocksWithBudget(zap.NewNop(), 0)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	disk.SetIndexBudget(1 << 20)
+	const (
+		indexBudget   int64 = 4 << 10
+		decodedBudget int64 = 16 << 10
+	)
+	disk.SetKeyCacheBudget(indexBudget, decodedBudget)
+
+	payload := strings.Repeat("x", 2048)
+	var keys []string
+	for k := range 12 {
+		url := fmt.Sprintf("http://api.local/cap-key-%02d", k)
+		keys = append(keys, "GET "+url)
+		for i := range 6 {
+			mk := makeColdHTTPMock(fmt.Sprintf("cap-k%02d-m%02d", k, i), url, payload, base.Add(time.Duration(k*100+i)*time.Millisecond))
+			if err := disk.Add(mk); err != nil {
+				t.Fatalf("Add: %v", err)
+			}
+		}
+	}
+	disk.Finalize()
+
+	for _, k := range keys {
+		count := 0
+		if err := disk.RangeKeys(models.HTTP, []string{k}, func(name string, load func() (*models.Mock, error)) bool {
+			mk, lerr := load()
+			if lerr != nil || mk == nil || mk.Name != name {
+				t.Fatalf("RangeKeys(%s) load(%s) = (%v, %v)", k, name, mk, lerr)
+			}
+			count++
+			return true
+		}); err != nil {
+			t.Fatalf("RangeKeys(%s): %v", k, err)
+		}
+		if count != 6 {
+			t.Fatalf("RangeKeys(%s) visited %d mocks, want 6", k, count)
+		}
+		if used := disk.keyCache.currentUsedBytes(); used > indexBudget {
+			t.Fatalf("keyCache used %d bytes > budget %d", used, indexBudget)
+		}
+		if used := disk.decodedCache.currentUsedBytes(); used > decodedBudget {
+			t.Fatalf("decodedCache used %d bytes > budget %d", used, decodedBudget)
+		}
+	}
+
+	// Re-reading the earliest (evicted) key still returns accurate decoded mocks.
+	gotFirst := 0
+	if err := disk.RangeKeys(models.HTTP, []string{keys[0]}, func(name string, load func() (*models.Mock, error)) bool {
+		mk, lerr := load()
+		if lerr != nil || mk == nil || mk.Name != name || mk.Spec.HTTPResp == nil || mk.Spec.HTTPResp.Body != payload {
+			t.Fatalf("re-read evicted key load(%s) failed: (%v, %v)", name, mk, lerr)
+		}
+		gotFirst++
+		return true
+	}); err != nil || gotFirst != 6 {
+		t.Fatalf("re-read evicted key = (%d, %v), want (6, nil)", gotFirst, err)
+	}
+
+	if err := disk.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if used := disk.keyCache.currentUsedBytes(); used != 0 {
+		t.Fatalf("Close did not drop keyCache: used=%d", used)
+	}
+	if used := disk.decodedCache.currentUsedBytes(); used != 0 {
+		t.Fatalf("Close did not drop decodedCache: used=%d", used)
+	}
+}
+
+// TestSharedKeyedDiskLoad_GiantWalkDoesNotFloodKeeper verifies that a giant
+// single-key walk (> maxWholeWalkKeeperBytes, e.g. 30k shape-index build)
+// caps keeper retention at maxPerWalkKeeperLoads (64) instead of flooding
+// learn.setDerived.recs with the entire walk, while still delivering every
+// recording accurately.
+func TestSharedKeyedDiskLoad_GiantWalkDoesNotFloodKeeper(t *testing.T) {
+	registerTestColdHTTPKeys(t)
+
+	base := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	url := "http://api.local/giant-single-key"
+	key := "GET " + url
+
+	disk, err := NewDiskMocksWithBudget(zap.NewNop(), 0)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetIndexBudget(4 << 20)
+
+	const total = 160 // 160 * ~64 KiB estDecodedBytes > 8 MiB maxWholeWalkKeeperBytes
+	bigBody := strings.Repeat("a", 32<<10)
+	for i := range total {
+		mk := makeColdHTTPMock(fmt.Sprintf("giant-%03d", i), url, bigBody, base.Add(time.Duration(i)*time.Millisecond))
+		if err := disk.Add(mk); err != nil {
+			t.Fatalf("Add %d: %v", i, err)
+		}
+	}
+	disk.Finalize()
+
+	tr := learn.NewTracker()
+	tr.NewSet()
+	disk.SetRecordingKeeper(tr.KeepRecording)
+
+	visited := 0
+	if err := disk.RangeKeys(models.HTTP, []string{key}, func(name string, load func() (*models.Mock, error)) bool {
+		mk, lerr := load()
+		if lerr != nil || mk == nil || mk.Name != name {
+			t.Fatalf("giant RangeKeys load(%s) = (%v, %v)", name, mk, lerr)
+		}
+		visited++
+		return true
+	}); err != nil {
+		t.Fatalf("giant RangeKeys: %v", err)
+	}
+	if visited != total {
+		t.Fatalf("giant RangeKeys visited %d, want %d", visited, total)
+	}
+	if got := tr.RecordingDecodes(); got > maxPerWalkKeeperLoads {
+		t.Fatalf("giant RangeKeys flooded keeper with %d decodes, want <= %d", got, maxPerWalkKeeperLoads)
+	}
+}
+
+// TestSharedKeyedDiskLoad_MultiKeySingleflightAndAddInvalidation verifies
+// 200 concurrent multi-key RangeKeys callers share one index scan/merge and
+// drop cached slices immediately when Add advances the store revision.
+func TestSharedKeyedDiskLoad_MultiKeySingleflightAndAddInvalidation(t *testing.T) {
+	registerTestColdHTTPKeys(t)
+
+	base := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	urlA := "http://api.local/multi-a"
+	urlB := "http://api.local/multi-b"
+	keyA := "GET " + urlA
+	keyB := "GET " + urlB
+
+	disk, err := NewDiskMocksWithBudget(zap.NewNop(), 0)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetIndexBudget(1 << 20)
+
+	for i := range 10 {
+		if err := disk.Add(makeColdHTTPMock(fmt.Sprintf("ma-%02d", i), urlA, "a", base.Add(time.Duration(i*2)*time.Millisecond))); err != nil {
+			t.Fatal(err)
+		}
+		if err := disk.Add(makeColdHTTPMock(fmt.Sprintf("mb-%02d", i), urlB, "b", base.Add(time.Duration(i*2+1)*time.Millisecond))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	disk.Finalize()
+
+	const callers = 200
+	const loadFirst = 4
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var errs atomic.Int64
+	wg.Add(callers)
+	for range callers {
+		go func() {
+			defer wg.Done()
+			<-start
+			loaded := 0
+			rerr := disk.RangeKeys(models.HTTP, []string{keyA, keyB}, func(name string, load func() (*models.Mock, error)) bool {
+				mk, lerr := load()
+				if lerr != nil || mk == nil || mk.Name != name {
+					errs.Add(1)
+					return false
+				}
+				loaded++
+				return loaded < loadFirst
+			})
+			if rerr != nil || loaded != loadFirst {
+				errs.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if errs.Load() != 0 {
+		t.Fatalf("multi-key RangeKeys had %d caller errors", errs.Load())
+	}
+	if got := disk.diskLoads.Load(); got > loadFirst {
+		t.Fatalf("200 concurrent multi-key callers caused %d disk reads, want <= %d", got, loadFirst)
+	}
+	if builds := disk.keyCache.builds.Load(); builds > 2 {
+		t.Fatalf("multi-key index scanned %d times across 200 callers, want <= 2", builds)
+	}
+
+	// Add a new mock -> revision bumps -> cached key slices drop and new mock is visible.
+	if err := disk.Add(makeColdHTTPMock("ma-new", urlA, "new", base.Add(time.Minute))); err != nil {
+		t.Fatal(err)
+	}
+	disk.Finalize()
+	foundNew := false
+	if err := disk.RangeKeys(models.HTTP, []string{keyA, keyB}, func(name string, _ func() (*models.Mock, error)) bool {
+		if name == "ma-new" {
+			foundNew = true
+		}
+		return true
+	}); err != nil {
+		t.Fatalf("post-Add RangeKeys: %v", err)
+	}
+	if !foundNew {
+		t.Fatal("post-Add RangeKeys did not see newly added mock ma-new (revision drop failed)")
+	}
+}

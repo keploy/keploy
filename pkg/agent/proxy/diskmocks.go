@@ -159,6 +159,9 @@ type DiskMocks struct {
 	kindCache      map[models.Kind][]kindCandidate
 	kindCacheBytes int64
 	kindCacheGen   uint64
+	cacheGen       atomic.Uint64
+	keyCache       diskKeyIndexCache
+	decodedCache   diskDecodedCache
 
 	// compact, when non-nil (enabled by SetIndexBudget before Add), replaces
 	// d.entries, d.byName, and the PROVEN auxiliary maps (byKind/kindOf/phase/
@@ -824,6 +827,9 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 	d.kindCache = nil
 	d.kindCacheBytes = 0
 	d.kindCacheGen++
+	d.cacheGen.Store(d.kindCacheGen)
+	d.keyCache.drop(d.kindCacheGen)
+	d.decodedCache.drop()
 	return nil
 }
 
@@ -1197,6 +1203,7 @@ func (d *DiskMocks) SetOnLoad(f func(*models.Mock)) {
 		d.mu.Lock()
 		d.beforeCache = beforeBandCache{}
 		d.mu.Unlock()
+		d.decodedCache.drop()
 	}()
 	if f == nil {
 		d.onLoad.Store(nil)
@@ -2004,118 +2011,32 @@ func (d *DiskMocks) RangeKeysAppStartTimed(kind models.Kind, keys []string, incl
 }
 
 func (d *DiskMocks) rangeKeysAppStartTimed(kind models.Kind, keys []string, includeNonResidentSession, skipNonResidentPerTest bool, isResident func(string) bool, visit func(name string, reqTsNano int64, load func() (*models.Mock, error)) bool) error {
-	type candidate struct {
-		name string
-		gIdx int
-		e    diskEntry
+	cs, err := d.lookupKeyCandidatesShared(kind, keys)
+	if err != nil {
+		return err
 	}
-	var cs []candidate
-	seen := map[string]bool{}
-	d.mu.Lock()
-	if d.closed {
-		d.mu.Unlock()
-		return ErrDiskMocksClosed
-	}
-	if d.compact != nil && !d.finalize {
-		if err := d.finalizeLocked(); err != nil {
-			d.mu.Unlock()
-			return err
-		}
-	}
-	if d.compact != nil {
-		wantKindID, hasKind := d.compact.kindIDOf(kind)
-		if hasKind && d.compact.keyIndex != nil {
-			hasDup := d.compact.hasDupNames()
-			for _, k := range keys {
-				if k == "" {
-					continue
-				}
-				lookupKey := diskKey(kind, k)
-				if k == integrations.KeylessRequestKey {
-					lookupKey = diskKeyless(kind)
-				}
-				idxs, err := d.compact.keyIndex.lookupGlobalIdxs(lookupKey, false)
-				if err != nil {
-					d.mu.Unlock()
-					return err
-				}
-				for _, gIdx := range idxs {
-					name, ce, de, err := d.compact.entryWithNameAt(int(gIdx))
-					if err != nil {
-						d.mu.Unlock()
-						return err
-					}
-					if ce.kindID != wantKindID || seen[name] {
-						continue
-					}
-					seen[name] = true
-					idxOut := int(gIdx)
-					entryCE := ce
-					if hasDup {
-						latIdx, latCE, latest, ok, err := d.compact.findMetaByName(name)
-						if err != nil {
-							d.mu.Unlock()
-							return err
-						}
-						if !ok {
-							continue
-						}
-						de = latest
-						idxOut = latIdx
-						entryCE = latCE
-					}
-					resident := isResident != nil && isResident(name)
-					if !includeNonResidentSession {
-						if !resident {
-							continue
-						}
-					} else if skipNonResidentPerTest && entryCE.origLifetime() == models.LifetimePerTest && !resident {
-						continue
-					}
-					cs = append(cs, candidate{name: name, gIdx: idxOut, e: de})
-				}
-			}
-		}
-	} else {
-		for _, k := range keys {
-			if k == "" {
+	giantWalk := exceedsWholeWalkKeeperBudget(cs)
+	var loadedCount int
+	for _, c := range cs {
+		if !includeNonResidentSession {
+			if isResident == nil || !isResident(c.name) {
 				continue
 			}
-			lookupKey := diskKey(kind, k)
-			if k == integrations.KeylessRequestKey {
-				lookupKey = diskKeyless(kind)
-			}
-			for _, name := range d.byKey[lookupKey] {
-				if seen[name] {
-					continue
-				}
-				seen[name] = true
-				if !includeNonResidentSession && (isResident == nil || !isResident(name)) {
-					continue
-				}
-				e, ok, err := d.findByNameLocked(name)
-				if err != nil {
-					d.mu.Unlock()
-					return err
-				}
-				if ok {
-					cs = append(cs, candidate{name: name, gIdx: -1, e: e})
-				}
+		} else if skipNonResidentPerTest && c.origPerTest {
+			if isResident == nil || !isResident(c.name) {
+				continue
 			}
 		}
-	}
-	d.mu.Unlock()
-	slices.SortFunc(cs, func(a, b candidate) int { return recordedFirst(a.e, b.e, entryRequest) })
-	keep := d.keeper.Load()
-	for _, c := range cs {
 		e := c.e
 		gIdx := c.gIdx
 		if !visit(c.name, e.reqTsNano, func() (*models.Mock, error) {
-			mk, err := d.recordedAt(e, keep)
-			if err == nil && mk != nil && gIdx >= 0 {
+			loadedCount++
+			allowKeep := !giantWalk || loadedCount <= maxPerWalkKeeperLoads
+			mk, lerr := d.loadSharedRecordedAt(e, allowKeep)
+			if lerr == nil && mk != nil && gIdx >= 0 {
 				mk.TestModeInfo.ID = gIdx
 			}
-			return mk, err
+			return mk, lerr
 		}) {
 			return nil
 		}
@@ -2127,131 +2048,76 @@ func (d *DiskMocks) rangeKeysAppStartTimed(kind models.Kind, keys []string, incl
 // on-disk mock of kind indexed under any of keys (models.RequestKeys), in
 // key-index order (callers sort as needed), without decoding any mock body.
 // Excluded recordings (protocol-phase, undelivered, message deliveries, async
-// lanes) are skipped before visit. Each entry's Load decodes that single
-// recording directly via readAt without caching decoded bodies in memory.
+// lanes) are skipped before visit. Each entry's Load decodes through
+// DiskMocks' shared singleflight byte-bounded cache (dropped on revision
+// change or Close).
 func (d *DiskMocks) RangeKeysMeta(kind models.Kind, keys []string, visit func(agent.ColdCacheEntry) bool) error {
-	type candidate struct {
-		name string
-		key  string
-		e    diskEntry
+	if len(keys) == 0 {
+		return nil
 	}
-	var cs []candidate
-	var seen map[string]bool
-	d.mu.Lock()
-	if d.closed {
-		d.mu.Unlock()
-		return fmt.Errorf("disk mocks: store closed")
-	}
-	if d.compact != nil && !d.finalize {
-		if err := d.finalizeLocked(); err != nil {
-			d.mu.Unlock()
+	if len(keys) == 1 {
+		cs, err := d.lookupKeyCandidatesShared(kind, keys)
+		if err != nil {
 			return err
 		}
-	}
-	if d.compact != nil {
-		wantKindID, hasKind := d.compact.kindIDOf(kind)
-		if hasKind && d.compact.keyIndex != nil {
-			hasDup := d.compact.hasDupNames()
-			needSeen := len(keys) > 1 || hasDup
-			if needSeen {
-				seen = map[string]bool{}
-			}
-			for _, k := range keys {
-				if k == "" {
-					continue
-				}
-				lookupKey := diskKey(kind, k)
-				if k == integrations.KeylessRequestKey {
-					lookupKey = diskKeyless(kind)
-				}
-				idxs, err := d.compact.keyIndex.lookupGlobalIdxs(lookupKey, false)
-				if err != nil {
-					d.mu.Unlock()
-					return err
-				}
-				if cs == nil && len(idxs) > 0 {
-					cs = make([]candidate, 0, len(idxs))
-				}
-				if !needSeen && len(idxs) > 1 {
-					needSeen = true
-					seen = make(map[string]bool, len(idxs))
-				}
-				for _, gIdx := range idxs {
-					name, ce, de, err := d.compact.entryWithNameAt(int(gIdx))
-					if err != nil {
-						d.mu.Unlock()
-						return err
-					}
-					if ce.kindID != wantKindID {
-						continue
-					}
-					if needSeen {
-						if seen[name] {
-							continue
-						}
-						seen[name] = true
-					}
-					if hasDup {
-						latest, ok, err := d.findByNameLocked(name)
-						if err != nil {
-							d.mu.Unlock()
-							return err
-						}
-						if !ok {
-							continue
-						}
-						de = latest
-					}
-					if de.coldExcluded {
-						continue
-					}
-					cs = append(cs, candidate{name: name, key: k, e: de})
-				}
-			}
-		}
-	} else {
-		seen = map[string]bool{}
-		for _, k := range keys {
-			if k == "" {
+		k := keys[0]
+		for _, c := range cs {
+			if c.e.coldExcluded {
 				continue
 			}
-			for _, name := range d.byKey[diskKey(kind, k)] {
-				if seen[name] {
-					continue
-				}
-				seen[name] = true
-				if d.kindOf != nil {
-					if k2, ok := d.kindOf[name]; ok && k2 != kind {
-						continue
-					}
-				}
-				e, ok, err := d.findByNameLocked(name)
-				if err != nil {
-					d.mu.Unlock()
-					return err
-				}
-				if ok && !e.coldExcluded {
-					cs = append(cs, candidate{name: name, key: k, e: e})
-				}
+			ref := diskColdEntryRef{d: d, e: c.e}
+			var recAt time.Time
+			if c.e.reqTsNano != 0 {
+				recAt = time.Unix(0, c.e.reqTsNano).UTC()
+			}
+			entry := agent.ColdCacheEntry{
+				Name:         c.name,
+				RecordedAt:   recAt,
+				Key:          k,
+				ColdExcluded: false,
+				Load:         ref.load,
+			}
+			if !visit(entry) {
+				return nil
 			}
 		}
+		return nil
 	}
-	d.mu.Unlock()
-	for _, c := range cs {
-		ref := diskColdEntryRef{d: d, e: c.e}
-		var recAt time.Time
-		if c.e.reqTsNano != 0 {
-			recAt = time.Unix(0, c.e.reqTsNano).UTC()
+	var seen map[string]struct{}
+	for _, k := range keys {
+		if k == "" {
+			continue
 		}
-		entry := agent.ColdCacheEntry{
-			Name:         c.name,
-			RecordedAt:   recAt,
-			Key:          c.key,
-			ColdExcluded: false,
-			Load:         ref.load,
+		cs, err := d.lookupKeyCandidatesShared(kind, []string{k})
+		if err != nil {
+			return err
 		}
-		if !visit(entry) {
-			return nil
+		for _, c := range cs {
+			if c.e.coldExcluded {
+				continue
+			}
+			if seen == nil {
+				seen = make(map[string]struct{}, len(cs))
+			}
+			if _, dup := seen[c.name]; dup {
+				continue
+			}
+			seen[c.name] = struct{}{}
+			ref := diskColdEntryRef{d: d, e: c.e}
+			var recAt time.Time
+			if c.e.reqTsNano != 0 {
+				recAt = time.Unix(0, c.e.reqTsNano).UTC()
+			}
+			entry := agent.ColdCacheEntry{
+				Name:         c.name,
+				RecordedAt:   recAt,
+				Key:          k,
+				ColdExcluded: false,
+				Load:         ref.load,
+			}
+			if !visit(entry) {
+				return nil
+			}
 		}
 	}
 	return nil
@@ -2263,7 +2129,7 @@ type diskColdEntryRef struct {
 }
 
 func (r *diskColdEntryRef) load() (*models.Mock, error) {
-	return r.d.readAt(r.e)
+	return r.d.loadSharedRecordedAt(r.e, true)
 }
 
 // diskListsKind reports whether the on-disk store lists kind's mocks by kind
@@ -3766,6 +3632,9 @@ func (d *DiskMocks) ShrinkCaches() {
 	d.kindCache = nil
 	d.kindCacheBytes = 0
 	d.kindCacheGen++
+	d.cacheGen.Store(d.kindCacheGen)
+	d.keyCache.drop(d.kindCacheGen)
+	d.decodedCache.drop()
 	if d.compact != nil {
 		d.compact.shrinkCache()
 	}
@@ -3832,6 +3701,9 @@ func (d *DiskMocks) Close() error {
 	d.kindCache = nil
 	d.kindCacheBytes = 0
 	d.kindCacheGen++
+	d.cacheGen.Store(d.kindCacheGen)
+	d.keyCache.drop(d.kindCacheGen)
+	d.decodedCache.drop()
 	if d.compact != nil {
 		d.compact.close()
 	}
