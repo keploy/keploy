@@ -1013,7 +1013,7 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 				return asResp, true, nil, nil
 			}
 		}
-		if outside && !outsidePauseRefused && mysqlExactMatching(held) && !integrations.MockReplaySession(held) {
+		if outside && !outsidePauseRefused && !shapeIndexNeverRecorded && mysqlExactMatching(held) && !integrations.MockReplaySession(held) {
 			if noiseEngine == nil || !noiseEngine.StrictEnabled() {
 				slOpts := opts
 				slOpts.outsideSecondLook = true
@@ -1061,7 +1061,7 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 				}
 			}
 		}
-		if outside && !outsidePauseRefused && integrations.ExactServing(held) && !integrations.MockReplaySession(held) &&
+		if outside && !outsidePauseRefused && !shapeIndexNeverRecorded && integrations.ExactServing(held) && !integrations.MockReplaySession(held) &&
 			mysqlCommandIsWrite(req, decodeCtx) && !isMySQLAtAppStart(held) {
 			if gapResp := lookupMySQLOutsideWriteGapRepeat(held, req, decodeCtx); gapResp != nil {
 				return bindPreparedStmtResponse(logger, logger != nil && logger.Core().Enabled(zap.DebugLevel), req, gapResp, decodeCtx), true, nil, nil
@@ -5610,14 +5610,15 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 					excAppOnly := writeRepeatRefused || knownWrite
 					excCands := orderedCands
 					excLogger := logger
+					allowAppStartOrdinary := outside && isMySQLAtAppStart(mockDb) && !isMySQLLockTableSQL(liveStatement)
 					if outside {
 						excOwn = nil
-						excAppOnly = true
+						excAppOnly = !allowAppStartOrdinary
 						excCands = filterMySQLOutsideUnownedCands(mockDb, orderedCands)
 						excLogger = nil
 					}
 					if len(excCands) > 0 {
-						if pick := pickExcusedMySQLMockWithOpts(ctx, excLogger, mockDb, gate, &gate.literalVerdicts, literalsLeftOut, excCands, excOwn, sqlText, req, excAppOnly, opts.probed != nil || outside); pick.mock != nil && (!outside || pick.verdict == dynamicval.VerdictAppMinted) {
+						if pick := pickExcusedMySQLMockWithOpts(ctx, excLogger, mockDb, gate, &gate.literalVerdicts, literalsLeftOut, excCands, excOwn, sqlText, req, excAppOnly, opts.probed != nil || outside); pick.mock != nil && (!outside || pick.verdict == dynamicval.VerdictAppMinted || allowAppStartOrdinary) {
 							matchedResp, matchedMock, queryMatched = &pick.mock.Spec.MySQLResponses[0], pick.mock, true
 							if outside {
 								outsideChangedPicked = true
@@ -6528,14 +6529,15 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 								excAppOnly := writeRepeatRefused || knownWrite
 								excCands := orderedCands
 								excLogger := logger
+								allowAppStartOrdinary := outside && isMySQLAtAppStart(mockDb) && !isMySQLLockTableSQL(liveStmtQuery)
 								if outside {
 									excOwn = nil
-									excAppOnly = true
+									excAppOnly = !allowAppStartOrdinary
 									excCands = filterMySQLOutsideUnownedCands(mockDb, orderedCands)
 									excLogger = nil
 								}
 								if len(excCands) > 0 {
-									if pick := pickExcusedMySQLMockWithOpts(ctx, excLogger, mockDb, gate, &gate.driftVerdicts, nil, excCands, excOwn, liveStmtQuery, req, excAppOnly, opts.probed != nil || outside); pick.mock != nil && (!outside || pick.verdict == dynamicval.VerdictAppMinted) {
+									if pick := pickExcusedMySQLMockWithOpts(ctx, excLogger, mockDb, gate, &gate.driftVerdicts, nil, excCands, excOwn, liveStmtQuery, req, excAppOnly, opts.probed != nil || outside); pick.mock != nil && (!outside || pick.verdict == dynamicval.VerdictAppMinted || allowAppStartOrdinary) {
 										matchedResp, matchedMock = recordedResponse(pick.mock), pick.mock
 									}
 								}

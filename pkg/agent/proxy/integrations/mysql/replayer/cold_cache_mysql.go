@@ -20,12 +20,13 @@ func init() {
 }
 
 const (
-	mysqlConnHSKey         = "conn:hs"
-	mysqlConnInitDBKey     = "conn:initdb"
-	mysqlConnChUserKey     = "conn:chuser"
-	mysqlConnPrepKey       = "conn:prep"
-	mysqlReqBodyNoiseKey   = "meta:reqbodynoise"
-	mysqlWholeMockNoiseKey = "meta:mocknoise"
+	mysqlConnHSKey           = "conn:hs"
+	mysqlConnInitDBKey       = "conn:initdb"
+	mysqlConnChUserKey       = "conn:chuser"
+	mysqlConnPrepKey         = "conn:prep"
+	mysqlReqBodyNoiseKey     = "meta:reqbodynoise"
+	mysqlWholeMockNoiseKey   = "meta:mocknoise"
+	mysqlShapeQueryKeyPrefix = "qshape:"
 )
 
 func isMySQLUseDBQuery(q string) bool {
@@ -57,6 +58,15 @@ func mysqlColdCacheRequestKeysOfMock(m *models.Mock) []string {
 	if len(m.Spec.MySQLRequests) == 1 {
 		r := &m.Spec.MySQLRequests[0]
 		keys, _ = mysqlColdCacheRequestKeys(*r, nil)
+		if r.Header != nil && r.Header.Type == comQuery {
+			if qp, ok := r.Message.(*mysql.QueryPacket); ok && qp != nil {
+				if id := sqlStatementIdentity(qp.Query); id != "" {
+					if masked := maskSQLLiterals(id); masked != "" {
+						keys = appendKey(keys, mysqlShapeQueryKeyPrefix+masked)
+					}
+				}
+			}
+		}
 		if r.Header != nil && r.Header.Type == comStmtExecute {
 			if ep, ok := r.Message.(*mysql.StmtExecutePacket); ok && ep != nil {
 				if q := r.StoredQuery(); q != "" {
@@ -164,6 +174,49 @@ func mysqlColdCacheRequestKeys(req mysql.Request, decodeCtx *wire.DecodeContext)
 		return []string{mysqlConnPrepKey}, "COM_STMT_PREPARE"
 	default:
 		return nil, ""
+	}
+}
+
+// mysqlShapeRecordedSetKeys returns the models.RequestKeys bucket keys that
+// hold every recording of req's SQL shape across the whole staged set.
+func mysqlShapeRecordedSetKeys(req mysql.Request, liveSQL string, decodeCtx *wire.DecodeContext) []string {
+	if req.Header == nil {
+		return nil
+	}
+	switch req.Header.Type {
+	case comQuery:
+		q := liveSQL
+		if q == "" {
+			if qp, ok := req.Message.(*mysql.QueryPacket); ok && qp != nil {
+				q = qp.Query
+			}
+		}
+		id := sqlStatementIdentity(q)
+		if id == "" {
+			return nil
+		}
+		masked := maskSQLLiterals(id)
+		if masked == "" {
+			return nil
+		}
+		return []string{mysqlShapeQueryKeyPrefix + masked}
+	case comStmtExecute:
+		q := liveSQL
+		if q == "" {
+			if ep, ok := req.Message.(*mysql.StmtExecutePacket); ok && ep != nil && decodeCtx != nil {
+				q = decodeCtx.StmtIDToQuery[ep.StatementID]
+			}
+			if q == "" {
+				q = req.StoredQuery()
+			}
+		}
+		id := sqlStatementIdentity(q)
+		if id == "" {
+			return []string{keyExecute + "<unnamed>"}
+		}
+		return []string{keyExecute + foldKey(id), keyExecute + "<unnamed>"}
+	default:
+		return nil
 	}
 }
 

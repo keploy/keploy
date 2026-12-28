@@ -355,9 +355,10 @@ func TestMySQL_ShapeBucketExtractor_Table(t *testing.T) {
 			// Verify end-to-end inside integrations.ShapeBucketIndex so built-in
 			// safety downgrades (redaction, UUID/data) match expectations.
 			idx, _, err := integrations.GetOrBuildShapeBucketIndex(context.Background(), newShapeBucketKeepDbWithOpen(tc.scope.inOpenTest), integrations.ShapeBucketConfig{
-				Kind:    models.MySQL,
-				IsWrite: models.ClassifyOutsideCall(tc.mock) == models.OutsideCallWrite,
-				Shape:   "test:" + tc.name,
+				Kind:           models.MySQL,
+				IsWrite:        models.ClassifyOutsideCall(tc.mock) == models.OutsideCallWrite,
+				UUIDSafeInView: true,
+				Shape:          "test:" + tc.name,
 				Stream: func(_ context.Context, visit func(m *models.Mock) bool) error {
 					visit(tc.mock)
 					return nil
@@ -686,11 +687,11 @@ func TestMySQL_ShapeBucketIndex_EndToEndSemantics(t *testing.T) {
 	}
 }
 
-// TestMySQL_ShapeBucketIndex_R2BlockerRegressions verifies the R2 blocker
+// TestMySQL_ShapeBucketIndex_AdapterRegressions verifies the adapter regressions
 // closures: commented SQL normalization, narrow vs coarse winKeys viewTag
 // isolation, redacted/proven-mask Undecided handling, and dated UUID+amount
 // Plain refusal in 0 candidate loads.
-func TestMySQL_ShapeBucketIndex_R2BlockerRegressions(t *testing.T) {
+func TestMySQL_ShapeBucketIndex_AdapterRegressions(t *testing.T) {
 	ts := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
 	liveNow := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
 	dc := &wire.DecodeContext{Database: "shop", Username: "app"}

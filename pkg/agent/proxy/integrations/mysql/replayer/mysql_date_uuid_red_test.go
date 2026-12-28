@@ -1695,3 +1695,277 @@ func TestMySQL_LockRenewal_FrozenClockOpenAndWrongNameAppStart(t *testing.T) {
 		})
 	}
 }
+
+func TestMySQL_OrderNDataWriteRefused_AndNamedWeekdayReadAnswered(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC) // Monday
+	liveBase := recBase.Add(24 * time.Hour)                   // Tuesday
+	p1TS := recBase.Add(15 * time.Second)
+
+	t.Run("order_n_data_write_refused_both_states", func(t *testing.T) {
+		for _, openTest := range []bool{false, true} {
+			name := "gap"
+			if openTest {
+				name = "open"
+			}
+			t.Run(name, func(t *testing.T) {
+				pool := make([]*models.Mock, 0, 320)
+				names := make([]string, 0, 320)
+				for i := 0; i < 320; i++ {
+					m := mkPauseQueryMock(
+						fmt.Sprintf("ordw-%d", i),
+						fmt.Sprintf("INSERT INTO orders(id, made) VALUES ('order-%06d', '2026-12-28')", 100000+i),
+						uint64(8000001+i), 1, 0x0002,
+						p1TS.Add(time.Duration(i)*time.Microsecond),
+						nil,
+					)
+					m.Spec.Metadata["type"] = "mocks"
+					m.TestModeInfo.SortOrder = int64(i + 1)
+					pool = append(pool, m)
+					names = append(names, m.Name)
+				}
+				env := setupCountedGiantMySQL(t, recBase, recBase.Add(5*time.Second), pool, names, openTest)
+				req, dc := mkPauseQueryLive("INSERT INTO orders(id, made) VALUES ('order-999999', '2026-12-28')")
+				resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, env.mm, dc)
+				if err != nil || (ok && resp != nil) {
+					t.Fatalf("%s order-N data write must be refused, got ok=%v err=%v", name, ok, err)
+				}
+			})
+		}
+	})
+
+	t.Run("named_weekday_read_recorded_uuid_own_row", func(t *testing.T) {
+		pool := make([]*models.Mock, 0, 320)
+		names := make([]string, 0, 320)
+		for i := 0; i < 320; i++ {
+			uid := fmtUUID("aaaaaaaa", i)
+			m := mkCountedSelectQueryMock(
+				fmt.Sprintf("wkday-%d", i),
+				fmt.Sprintf("SELECT v FROM sched WHERE id = '%s' AND day = '2026-12-28' AND weekday = 'Monday'", uid),
+				fmt.Sprintf("own-%d", i),
+				p1TS.Add(time.Duration(i)*time.Microsecond),
+				int64(i+1),
+			)
+			pool = append(pool, m)
+			names = append(names, m.Name)
+		}
+		env := setupCountedGiantMySQL(t, recBase, liveBase, pool, names, false)
+		targetUID := fmtUUID("aaaaaaaa", 42)
+		req, dc := mkPauseQueryLive(fmt.Sprintf("SELECT v FROM sched WHERE id = '%s' AND day = '2026-12-29' AND weekday = 'Tuesday'", targetUID))
+		resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, env.mm, dc)
+		if err != nil || !ok || resp == nil || !strings.Contains(fmt.Sprintf("%v", resp), "own-42") {
+			t.Fatalf("recorded UUID + today + fitting weekday name read must return own-42, got ok=%v err=%v resp=%v miss=%s", ok, err, resp, miss)
+		}
+	})
+
+	t.Run("giant_bucket_maxlooks_64_bounded_loads_on_unmatched_write", func(t *testing.T) {
+		pool := make([]*models.Mock, 0, 400)
+		names := make([]string, 0, 400)
+		for i := 0; i < 400; i++ {
+			uid := fmtUUID("cccccccc", i)
+			m := mkPauseQueryMock(
+				fmt.Sprintf("mlw-%d", i),
+				fmt.Sprintf("INSERT INTO log(id, made) VALUES ('%s', '2026-12-28')", uid),
+				0, 1, 0x0002,
+				p1TS.Add(time.Duration(i)*time.Millisecond),
+				nil,
+			)
+			m.Spec.Metadata["type"] = "mocks"
+			m.TestModeInfo.SortOrder = int64(i + 1)
+			pool = append(pool, m)
+			names = append(names, m.Name)
+		}
+		env := setupCountedGiantMySQL(t, recBase, liveBase, pool, names, false)
+		// Warm index with one matching call, then verify unmatched 2019 date write
+		// stops within the shared MaxLooks=64 window without walking all 400 recs.
+		reqWarm, dcWarm := mkPauseQueryLive(fmt.Sprintf("INSERT INTO log(id, made) VALUES ('%s', '2026-12-29')", fmtUUID("dddddddd", 1)))
+		if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), reqWarm, env.mm, dcWarm); err != nil || !ok {
+			t.Fatalf("warm call must answer, got ok=%v err=%v", ok, err)
+		}
+		env.loads.Store(0)
+		reqOld, dcOld := mkPauseQueryLive(fmt.Sprintf("INSERT INTO log(id, made) VALUES ('%s', '2019-01-15')", fmtUUID("dddddddd", 2)))
+		if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), reqOld, env.mm, dcOld); err == nil && ok {
+			t.Fatal("unmatched 2019 date write must be refused")
+		}
+		if got := env.loads.Load(); got > 140 {
+			t.Fatalf("MaxLooks=64 window should bound loads well below full 400-rec bucket, got loads=%d", got)
+		}
+	})
+}
+
+func TestMySQL_AppStart_OrdinaryTwoKeys_ThirdKeyAnswered_LockRefused(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	liveBase := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	const mysql8OKInfo = "\x28Rows matched: 1  Changed: 1  Warnings: 0"
+
+	mkStartEnv := func(t *testing.T, pool []*models.Mock, poolNames []string) *proxy.MockManager {
+		t.Helper()
+		disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+		if err != nil {
+			t.Fatalf("NewDiskMocksWithBudget: %v", err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(16 << 20)
+		disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+		for _, m := range pool {
+			if err := disk.Add(m); err != nil {
+				t.Fatalf("disk.Add(%s): %v", m.Name, err)
+			}
+		}
+		if err := disk.Flush(); err != nil {
+			t.Fatalf("disk.Flush: %v", err)
+		}
+		disk.Finalize()
+		pw, err := proxy.NewExactPoolWindow(disk, 2<<20, poolNames, false, recBase, zap.NewNop())
+		if err != nil {
+			t.Fatalf("NewExactPoolWindow: %v", err)
+		}
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveBase, true })
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "T1", Start: recBase.Add(8 * time.Second), End: recBase.Add(12 * time.Second)},
+		})
+		mm.SetExactPoolWindow(pw)
+		mm.SetRecordedAll(disk.RangeAll)
+		mm.SetRecordedOfKind(disk.RangeKind)
+		mm.SetRecordingSource(disk.RangeKeys)
+		mm.SetMocksWithWindow(nil, nil, models.BaseTime, recBase.Add(time.Hour))
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+		mm.ServeExactPool(models.PoolKeyNone, poolNames)
+		return mm
+	}
+
+	t.Run("ordinary_write_two_keys_third_answered_each_once", func(t *testing.T) {
+		pool := make([]*models.Mock, 0, 6)
+		names := make([]string, 0, 6)
+		for i := 0; i < 6; i++ {
+			key := "lamp-1"
+			if i%2 == 1 {
+				key = "lamp-2"
+			}
+			m := mkPauseQueryMock(
+				fmt.Sprintf("ord-start-w-%d", i),
+				fmt.Sprintf("UPDATE stock SET qty = 10 WHERE sku = '%s'", key),
+				0, 1, 0x0002,
+				recBase.Add(time.Duration(i)*10*time.Millisecond),
+				nil,
+			)
+			m.Spec.Metadata["type"] = "mocks"
+			m.TestModeInfo.SortOrder = int64(i + 1)
+			m.Spec.MySQLResponses[0].Message.(*mysql.OKPacket).Info = mysql8OKInfo
+			pool = append(pool, m)
+			names = append(names, m.Name)
+		}
+		mm := mkStartEnv(t, pool, names)
+		answered := 0
+		for i := 0; i < 6; i++ {
+			req, dc := mkPauseQueryLive("UPDATE stock SET qty = 10 WHERE sku = 'lamp-9'")
+			resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+			if err != nil {
+				t.Fatalf("call %d unexpected error: %v", i, err)
+			}
+			if ok && resp != nil {
+				answered++
+			}
+		}
+		if answered != 6 {
+			t.Fatalf("app-start ordinary write with 2 recorded keys and new 3rd key: got %d/6 answered, want 6/6", answered)
+		}
+	})
+
+	t.Run("ordinary_read_two_keys_third_answered", func(t *testing.T) {
+		pool := make([]*models.Mock, 0, 4)
+		names := make([]string, 0, 4)
+		for i := 0; i < 4; i++ {
+			key := "lamp-1"
+			if i%2 == 1 {
+				key = "lamp-2"
+			}
+			m := mkCountedSelectQueryMock(
+				fmt.Sprintf("ord-start-r-%d", i),
+				fmt.Sprintf("SELECT v FROM stock WHERE sku = '%s'", key),
+				fmt.Sprintf("val-%d", i),
+				recBase.Add(time.Duration(i)*10*time.Millisecond),
+				int64(i+1),
+			)
+			pool = append(pool, m)
+			names = append(names, m.Name)
+		}
+		mm := mkStartEnv(t, pool, names)
+		req, dc := mkPauseQueryLive("SELECT v FROM stock WHERE sku = 'lamp-9'")
+		resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+		if err != nil || !ok || resp == nil {
+			t.Fatalf("app-start ordinary read with 2 recorded keys and new 3rd key must answer, got ok=%v err=%v", ok, err)
+		}
+	})
+
+	t.Run("prepared_lock_wrong_name_refused_start_and_gap_after_valid_renewal", func(t *testing.T) {
+		const prepSQL = "UPDATE shedlock SET lock_until = ?, locked_at = ?, locked_by = ? WHERE name = ?"
+		const tsFmt = "2006-01-02 15:04:05"
+		pool := make([]*models.Mock, 0, 12)
+		names := make([]string, 0, 12)
+		for i := 0; i < 12; i++ {
+			at := recBase.Add(time.Duration(i) * 10 * time.Millisecond)
+			if i >= 6 {
+				at = recBase.Add(14*time.Second + time.Duration(i-6)*10*time.Millisecond)
+			}
+			until := at.Add(30 * time.Second)
+			params := []mysql.Parameter{
+				{Type: 0xfd, Value: until.Format(tsFmt)},
+				{Type: 0xfd, Value: at.Format(tsFmt)},
+				{Type: 0xfd, Value: "shop-5c8d7f9b4-m7n2p"},
+				{Type: 0xfd, Value: "job1"},
+			}
+			m := mkPauseExecMock(fmt.Sprintf("prep-hb-%02d", i), prepSQL, params, 0, 1, 0x0002, at, nil)
+			m.Spec.Metadata["type"] = "mocks"
+			m.TestModeInfo.SortOrder = int64(i + 1)
+			m.Spec.MySQLResponses[0].Message.(*mysql.OKPacket).Info = mysql8OKInfo
+			pool = append(pool, m)
+			names = append(names, m.Name)
+		}
+		// App start: valid job1 renewal answers, then unknown job9 must be refused 0/4.
+		mmStart := mkStartEnv(t, pool, names[:6])
+		validReq, validDC := mkPauseExecLive(prepSQL, []mysql.Parameter{
+			{Type: 0xfd, Value: liveBase.Add(30 * time.Second).Format(tsFmt)},
+			{Type: 0xfd, Value: liveBase.Format(tsFmt)},
+			{Type: 0xfd, Value: "shop-7d9f6c5b8-x2k4q"},
+			{Type: 0xfd, Value: "job1"},
+		})
+		if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), validReq, mmStart, validDC); err != nil || !ok || resp == nil {
+			t.Fatalf("prepared app-start valid lock renewal must answer, got ok=%v err=%v", ok, err)
+		}
+		for i := 0; i < 4; i++ {
+			badReq, badDC := mkPauseExecLive(prepSQL, []mysql.Parameter{
+				{Type: 0xfd, Value: liveBase.Add(time.Duration(30+i) * time.Second).Format(tsFmt)},
+				{Type: 0xfd, Value: liveBase.Add(time.Duration(i) * time.Second).Format(tsFmt)},
+				{Type: 0xfd, Value: "shop-7d9f6c5b8-x2k4q"},
+				{Type: 0xfd, Value: "job9"},
+			})
+			if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), badReq, mmStart, badDC); err == nil && ok {
+				t.Fatalf("prepared app-start wrong lock name job9 call %d must be refused", i)
+			}
+		}
+		// Gap between tests: valid job1 renewal answers (arming write taker), then
+		// unknown job9 must still be refused 0/5 (never answered by gap repeat).
+		envGap := setupCountedGiantMySQL(t, recBase, liveBase, pool, names, false)
+		if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), validReq, envGap.mm, validDC); err != nil || !ok || resp == nil {
+			t.Fatalf("prepared gap valid lock renewal must answer, got ok=%v err=%v", ok, err)
+		}
+		for i := 0; i < 5; i++ {
+			badReq, badDC := mkPauseExecLive(prepSQL, []mysql.Parameter{
+				{Type: 0xfd, Value: liveBase.Add(time.Duration(40+i) * time.Second).Format(tsFmt)},
+				{Type: 0xfd, Value: liveBase.Add(time.Duration(10+i) * time.Second).Format(tsFmt)},
+				{Type: 0xfd, Value: "shop-7d9f6c5b8-x2k4q"},
+				{Type: 0xfd, Value: "job9"},
+			})
+			if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), badReq, envGap.mm, badDC); err == nil && ok {
+				t.Fatalf("prepared gap wrong lock name job9 call %d must be refused", i)
+			}
+		}
+	})
+}
