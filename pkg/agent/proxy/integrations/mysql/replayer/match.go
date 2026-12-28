@@ -2118,7 +2118,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 	// outsideKeyedPass uses the OutsidePoolRevision-cached per-command index
 	// so start-up and gap calls do not scan or merge a large pool per call.
 	outsideScanKey, outsideIdxKind := "", mysqlOutsideIdxNone
-	if useOutsidePool && !opts.fullScan && !exactGiantMySQL && (!giantMySQL || (!opts.outsideSecondLook && !mysqlCommandIsWrite(req, decodeCtx))) && outsideSnap != nil {
+	if useOutsidePool && !opts.fullScan && !exactGiantMySQL && (!giantMySQL || !opts.outsideSecondLook) && outsideSnap != nil {
 		switch req.Header.Type {
 		case sCOM_STMT_PREP:
 			outsideScanKey, outsideIdxKind = keyPrepare+liveStatement, mysqlOutsideIdxPrepared

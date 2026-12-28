@@ -1858,9 +1858,9 @@ func TestMySQL_OutsidePauseGuard_OpenTestUUIDStatusOnlyCrossPauseAndInboundFilte
 				if resp, ok := send("shop_a", 10, liveNow.Add(time.Second)); !ok || resp == nil {
 					t.Fatalf("shop_a extra call 2 (MySQL Rows matched Info): want ok repeat, got ok=%v", ok)
 				}
-				// Plain-OK UPDATE without data never refuses outside a test.
-				if _, ok := send("shop_a", 99, liveNow.Add(2*time.Second)); !ok {
-					t.Fatalf("shop_a plain-OK update must not refuse")
+				// Never-recorded WHERE job_id = 99 (vs recorded 10) must be refused.
+				if _, ok := send("shop_a", 99, liveNow.Add(2*time.Second)); ok {
+					t.Fatalf("shop_a never-recorded job_id=99 must be refused")
 				}
 				// LastInsertID != 0 answers once, refuses extra.
 				if resp, ok := send("shop_c", 30, liveNow); !ok || okLastIDOf(resp) != 101 {

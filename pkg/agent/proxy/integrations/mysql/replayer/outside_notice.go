@@ -403,6 +403,7 @@ type mysqlOutsideQueryShapeBucket struct {
 
 	hasNoise                bool
 	allNoAttributes         bool
+	allPlainOKNoData        bool
 	uniformRawSlot0         bool
 	prefix0                 string
 	suffix0                 string
@@ -620,6 +621,7 @@ func (s *mysqlOutsideSnapshot) ensureQueryShapes() *mysqlOutsideQueryShapeIndex 
 					sampleMock:              sampleMock,
 					litCount:                litCount,
 					allNoAttributes:         true,
+					allPlainOKNoData:        true,
 					slot0AllPlainNonDateInt: litCount == 1,
 					dbSlotTracker:           make(map[string]*mysqlOutsideQueryShapeDBSlot, 2),
 				}
@@ -740,6 +742,9 @@ func (s *mysqlOutsideSnapshot) ensureQueryShapes() *mysqlOutsideQueryShapeIndex 
 			if len(qPacket.Parameters) > 0 {
 				b.allNoAttributes = false
 			}
+			if b.allPlainOKNoData && !mysqlMockIsPlainOKNoData(m) {
+				b.allPlainOKNoData = false
+			}
 			if b.litCount == 1 {
 				var lit0 string
 				if fastLit0Valid {
@@ -842,7 +847,7 @@ func (b *mysqlOutsideQueryShapeBucket) canFastRejectSameTemplateRead(
 	if b == nil || len(b.mocks) < 16 || !exactByQueryMissed || liveReadsAttributes {
 		return false
 	}
-	if isWrite && (isMySQLAtAppStart(mockDb) || integrations.IsOutsideTest(mockDb)) {
+	if isWrite && !b.allPlainOKNoData {
 		return false
 	}
 	if b.hasNoise || !b.allNoAttributes || b.litCount != 1 || !b.slot0AllPlainNonDateInt || !b.uniformRawSlot0 {
@@ -890,7 +895,7 @@ func (b *mysqlOutsideQueryShapeBucket) canFastRejectSameTemplateRead(
 	if role == mysqlSlotRoleFilter && hasRowKey {
 		return false
 	}
-	if outsideSecondLook && isMySQLAtAppStart(mockDb) {
+	if !isWrite && outsideSecondLook && isMySQLAtAppStart(mockDb) {
 		if !b.allDBsMultiValSlot0 {
 			if liveDB == "" || !liveDBInSet || mysqlSQLAllTablesSchemaQualified(liveID) {
 				return false
@@ -1753,7 +1758,7 @@ func canFastRejectGiantMySQLQuery(
 		return false
 	}
 	atAppStart := isMySQLAtAppStart(mockDb)
-	if isWrite && (atAppStart || integrations.IsOutsideTest(mockDb)) {
+	if isWrite && atAppStart {
 		return false
 	}
 	var liveShape *queryShape
@@ -1973,7 +1978,7 @@ func canFastRejectGiantMySQLExec(
 		return false
 	}
 	atAppStart := isMySQLAtAppStart(mockDb)
-	if isWrite && (atAppStart || integrations.IsOutsideTest(mockDb)) {
+	if isWrite && atAppStart {
 		return false
 	}
 	ep, ok := req.Message.(*mysql.StmtExecutePacket)

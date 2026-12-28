@@ -288,11 +288,11 @@ func TestMySQL_BetweenTestsDataWriteChangedValues(t *testing.T) {
 	})
 }
 
-// TestMySQL_OneIntOutsideWrite16_17_4200 verifies that between-tests writes
-// with one plain integer and plain-OK answers are never rejected by the
-// read-only single-integer fast reject across 16, 17, and 4,200 (giant
-// off-heap cohort) recordings for UPDATE, INSERT, DELETE, and CALL in both
-// text and prepared protocols.
+// TestMySQL_OneIntOutsideWrite16_17_4200 verifies that between-tests single-
+// integer plain-OK writes with a never-recorded number are refused (not
+// answered with a synthetic OK) across 16, 17, and 4,200 (giant off-heap
+// cohort) recordings for UPDATE, INSERT, DELETE, and CALL in both text and
+// prepared protocols.
 func TestMySQL_OneIntOutsideWrite16_17_4200(t *testing.T) {
 	ctx := context.Background()
 	recBase := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
@@ -331,9 +331,9 @@ func TestMySQL_OneIntOutsideWrite16_17_4200(t *testing.T) {
 				advanceToPause1(mm, true, t1, pool, recBase)
 
 				req, dc := mkPauseQueryLive(fmt.Sprintf(sp.textFmt, 99937))
-				resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
-				if err != nil || !ok || resp == nil {
-					t.Fatalf("n=%d %s text between tests must be answered, got ok=%v err=%v miss=%s", count, sp.name, ok, err, miss)
+				resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+				if err != nil || ok || resp != nil {
+					t.Fatalf("n=%d %s text between tests with never-recorded int must be refused, got ok=%v resp=%v err=%v", count, sp.name, ok, resp, err)
 				}
 			})
 
@@ -354,9 +354,9 @@ func TestMySQL_OneIntOutsideWrite16_17_4200(t *testing.T) {
 				advanceToPause1(mm, true, t1, pool, recBase)
 
 				req, dc := mkPauseExecLive(sp.prepSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeLongLong), Value: int64(99937)}})
-				resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
-				if err != nil || !ok || resp == nil {
-					t.Fatalf("n=%d %s prepared between tests must be answered, got ok=%v err=%v miss=%s", count, sp.name, ok, err, miss)
+				resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+				if err != nil || ok || resp != nil {
+					t.Fatalf("n=%d %s prepared between tests with never-recorded int must be refused, got ok=%v resp=%v err=%v", count, sp.name, ok, resp, err)
 				}
 			})
 		}
@@ -387,9 +387,9 @@ func TestMySQL_OneIntOutsideWrite16_17_4200(t *testing.T) {
 			diskMM := setupGiantOffHeapPauseMM(t, recBase, liveBase, pool, poolNames)
 
 			req, dc := mkPauseQueryLive(fmt.Sprintf(sp.textFmt, 99937))
-			resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, diskMM, dc)
-			if err != nil || !ok || resp == nil {
-				t.Fatalf("giant n=%d %s text between tests must be answered, got ok=%v err=%v miss=%s", giantN, sp.name, ok, err, miss)
+			resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, diskMM, dc)
+			if err != nil || ok || resp != nil {
+				t.Fatalf("giant n=%d %s text between tests with never-recorded int must be refused, got ok=%v resp=%v err=%v", giantN, sp.name, ok, resp, err)
 			}
 		})
 
@@ -413,9 +413,9 @@ func TestMySQL_OneIntOutsideWrite16_17_4200(t *testing.T) {
 			diskMM := setupGiantOffHeapPauseMM(t, recBase, liveBase, pool, poolNames)
 
 			req, dc := mkPauseExecLive(sp.prepSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeLongLong), Value: int64(99937)}})
-			resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, diskMM, dc)
-			if err != nil || !ok || resp == nil {
-				t.Fatalf("giant n=%d %s prepared between tests must be answered, got ok=%v err=%v miss=%s", giantN, sp.name, ok, err, miss)
+			resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, diskMM, dc)
+			if err != nil || ok || resp != nil {
+				t.Fatalf("giant n=%d %s prepared between tests with never-recorded int must be refused, got ok=%v resp=%v err=%v", giantN, sp.name, ok, resp, err)
 			}
 		})
 	}
@@ -458,6 +458,8 @@ func setupGiantOffHeapPauseMM(
 		{TestCase: "T2", Start: recBase.Add(28 * time.Second), End: recBase.Add(32 * time.Second)},
 	})
 	mm.SetExactPoolWindow(pw)
+	mm.SetRecordedOfKind(disk.RangeKind)
+	mm.SetRecordingSource(disk.RangeKeys)
 	mm.SetMocksWithWindow(nil, nil, models.BaseTime, recBase.Add(time.Hour))
 	ks := dynamicval.NewKnownSet()
 	ks.Freeze()
