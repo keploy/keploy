@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/models"
 )
 
@@ -72,6 +71,11 @@ func (d *shapeBucketTestDB) SetCurrentTestWindow(s, e time.Time) {
 	d.mu.Lock()
 	d.winStart, d.winEnd = s, e
 	d.mu.Unlock()
+}
+func (d *shapeBucketTestDB) IsTestWindowActive() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.openTest != ""
 }
 func (d *shapeBucketTestDB) ClaimOnce(_ string) bool { return true }
 func (d *shapeBucketTestDB) HasFirstTestFired() bool {
@@ -155,6 +159,25 @@ func (d *shapeBucketTestDB) CurrentPauseIndex() (int, *models.WindowSchedule, bo
 	return d.curPause, d.sched, d.hasPause
 }
 
+func (d *shapeBucketTestDB) RunPlace() models.RunPlace {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.hasPause || d.sched == nil {
+		return models.RunPlace{}
+	}
+	return models.RunPlace{
+		Windows: d.sched,
+		Reached: d.curPause * 2,
+	}
+}
+
+func (d *shapeBucketTestDB) RunPlaceChanged() <-chan struct{} { return nil }
+func (d *shapeBucketTestDB) IdleUntilRunPlaceChanges(_ <-chan struct{}, _ func() func()) (func(), bool) {
+	return nil, false
+}
+func (d *shapeBucketTestDB) OpenTestRecordings() []*models.Mock { return nil }
+func (d *shapeBucketTestDB) ClaimHold(_ string) bool            { return false }
+
 func (d *shapeBucketTestDB) SequenceView() (SequenceView, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -164,10 +187,10 @@ func (d *shapeBucketTestDB) SequenceView() (SequenceView, bool) {
 	return SequenceView{Test: d.openTest}, true
 }
 
-func (d *shapeBucketTestDB) OutsideTestView() bool {
+func (d *shapeBucketTestDB) OutsideTestView() (bool, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.outsideView
+	return d.outsideView, true
 }
 
 func (d *shapeBucketTestDB) DynamicScopeKey() string {
@@ -1332,11 +1355,9 @@ func TestShapeBucketIndex_CondH_AppMintedUUIDReceiptCursorClaim(t *testing.T) {
 	dbRetGap.outsideView = true
 	dbRetGap.hasPause = true
 	dbRetGap.curPause = 0
-	dbRetGap.sched = &models.WindowSchedule{
-		Tests: []models.TestTimeWindow{
-			{Name: "t1", Start: baseTS.Add(5 * time.Minute), End: baseTS.Add(6 * time.Minute)},
-		},
-	}
+	dbRetGap.sched = models.NewWindowSchedule([]models.TestWindow{
+		{TestCase: "t1", Start: baseTS.Add(5 * time.Minute), End: baseTS.Add(6 * time.Minute)},
+	})
 	cfgRetGap := cfgRet
 	cfgRetGap.Shape = "condH-gap-returning-present-pause"
 	cfgRetGap.Stream = func(_ context.Context, visit func(*models.Mock) bool) error {
@@ -1410,5 +1431,626 @@ func TestShapeBucketIndex_CondH_AppMintedUUIDReceiptCursorClaim(t *testing.T) {
 	qEcho := idxEcho.Query(gapLive, ShapeBucketQueryOpts{})
 	if !qEcho.NeverRecorded {
 		t.Fatalf("write whose answer echoes request ID must refuse new UUID O(1) even between tests: got %+v", qEcho)
+	}
+}
+
+// TestShapeBucketIndex_1001Pairs_VolatileBesideKnownSafePosition verifies the
+// 3x3 cross-product of {date, UUID, measured_time} x {number, text, known_uuid}
+// across reads and writes (receipt, data-returning, echo-id) in all three
+// replay states (app_start, open_test, gap). Whenever ONE safe position holds a
+// value no visible recording has, Query MUST return NeverRecorded=true with 0
+// single-mock loads regardless of whether the date, UUID, or measured slot fits.
+func TestShapeBucketIndex_1001Pairs_VolatileBesideKnownSafePosition(t *testing.T) {
+	ist := time.FixedZone("IST", 5*3600+30*60)
+	recTS := time.Date(2026, 12, 27, 19, 30, 0, 0, time.UTC) // 2026-12-28 01:00 IST
+	nowTS := recTS.Add(24 * time.Hour)                       // 2026-12-29 01:00 IST
+
+	type volatileSpec struct {
+		name      string
+		fieldName string
+		class     ShapeBucketSlotClass
+		recVal    string
+		liveVal   string
+	}
+	volatiles := []volatileSpec{
+		{
+			name:      "date",
+			fieldName: "made",
+			class:     ShapeBucketSlotDate,
+			recVal:    "2026-12-28",
+			liveVal:   "2026-12-29",
+		},
+		{
+			name:      "uuid",
+			fieldName: "req_uuid",
+			class:     ShapeBucketSlotUUID,
+			recVal:    "550e8400-e29b-41d4-a716-000000000001",
+			liveVal:   "990e8400-e29b-41d4-a716-000000009999",
+		},
+		{
+			name:      "measured_time",
+			fieldName: "latency_ms",
+			class:     ShapeBucketSlotUnsafe,
+			recVal:    "12ms",
+			liveVal:   "48ms",
+		},
+	}
+
+	type safeSpec struct {
+		name      string
+		fieldName string
+		recVal    string
+		liveMatch string
+		liveMiss  string
+		caseIns   bool
+	}
+	safes := []safeSpec{
+		{
+			name:      "number",
+			fieldName: "account_id",
+			recVal:    "100",
+			liveMatch: "100.0",
+			liveMiss:  "999999",
+		},
+		{
+			name:      "text",
+			fieldName: "email",
+			recVal:    "alice@example.com",
+			liveMatch: "alice@example.com",
+			liveMiss:  "stranger@example.com",
+			caseIns:   true,
+		},
+		{
+			name:      "second_known_uuid",
+			fieldName: "tenant_key",
+			recVal:    "aaaaaaaa-bbbb-4ccc-8ddd-000000000001",
+			liveMatch: "aaaaaaaa-bbbb-4ccc-8ddd-000000000001",
+			liveMiss:  "bbbbbbbb-cccc-4ddd-8eee-999999999999",
+		},
+	}
+
+	type modeSpec struct {
+		name          string
+		isWrite       bool
+		answerHasData bool
+		echoesID      bool
+	}
+	modes := []modeSpec{
+		{name: "read", isWrite: false, answerHasData: true},
+		{name: "write_receipt", isWrite: true, answerHasData: false},
+		{name: "write_data_returning", isWrite: true, answerHasData: true},
+		{name: "write_echo_id", isWrite: true, answerHasData: true, echoesID: true},
+	}
+
+	type stateSpec struct {
+		name             string
+		beforeFirst      bool
+		outsideView      bool
+		openTest         string
+		curPause         int
+		presentPauseOnly bool
+	}
+	states := []stateSpec{
+		{name: "app_start", beforeFirst: true, outsideView: true, curPause: 0, presentPauseOnly: true},
+		{name: "open_test", beforeFirst: false, outsideView: false, openTest: "tc-2"},
+		{name: "gap", beforeFirst: false, outsideView: true, curPause: 1, presentPauseOnly: true},
+	}
+
+	for _, vol := range volatiles {
+		for _, safe := range safes {
+			for _, mode := range modes {
+				for _, st := range states {
+					rowName := fmt.Sprintf("%s_x_%s/%s/%s", vol.name, safe.name, mode.name, st.name)
+					t.Run(rowName, func(t *testing.T) {
+						recA := makeTestRecMock("rec-a", recTS, map[string]string{
+							"v": vol.recVal,
+							"s": safe.recVal,
+						})
+						recB := makeTestRecMock("rec-b", recTS.Add(time.Second), map[string]string{
+							"v": vol.recVal,
+							"s": safe.recVal + "-other",
+						})
+						if safe.name == "number" {
+							recB.Spec.Metadata["s"] = "200"
+						}
+						mocks := []*models.Mock{recA, recB}
+
+						db := newShapeBucketTestDB(mocks)
+						db.beforeFirst = st.beforeFirst
+						db.outsideView = st.outsideView
+						db.openTest = st.openTest
+						db.hasPause = st.outsideView
+						db.curPause = st.curPause
+						if st.curPause == 1 {
+							// Place recordings in pause 1 (after test 1).
+							db.sched = models.NewWindowSchedule([]models.TestWindow{
+								{TestCase: "tc-1", Start: recTS.Add(-5 * time.Minute), End: recTS.Add(-1 * time.Minute)},
+							})
+						} else if st.outsideView {
+							// Place recordings in pause 0 (before test 1).
+							db.sched = models.NewWindowSchedule([]models.TestWindow{
+								{TestCase: "tc-1", Start: recTS.Add(5 * time.Minute), End: recTS.Add(6 * time.Minute)},
+							})
+						}
+
+						var flags ShapeBucketRecFlags
+						if st.outsideView {
+							flags |= ShapeBucketRecOutside
+						}
+						if mode.answerHasData {
+							flags |= ShapeBucketRecHasData
+						}
+						if mode.echoesID {
+							flags |= ShapeBucketRecEchoesID
+						}
+
+						cfg := ShapeBucketConfig{
+							Kind:    models.HTTP,
+							IsWrite: mode.isWrite,
+							Shape:   "pairs-" + rowName,
+							Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
+								for _, m := range mocks {
+									if !visit(m) {
+										break
+									}
+								}
+								return nil
+							},
+							Extract: func(m *models.Mock) ShapeBucketExtracted {
+								return ShapeBucketExtracted{
+									Slots: []ShapeBucketSlot{
+										{
+											FieldName: vol.fieldName,
+											Value:     m.Spec.Metadata["v"],
+											Class:     vol.class,
+										},
+										{
+											FieldName:       safe.fieldName,
+											Value:           m.Spec.Metadata["s"],
+											Class:           ShapeBucketSlotPlain,
+											CaseInsensitive: safe.caseIns,
+										},
+									},
+									AnswerHasData: mode.answerHasData,
+									LoginHash:     1,
+									Flags:         flags,
+								}
+							},
+						}
+
+						idx, _, err := GetOrBuildShapeBucketIndex(context.Background(), db, cfg)
+						if err != nil || idx == nil || !idx.Complete {
+							t.Fatalf("build failed: err=%v idx=%v", err, idx)
+						}
+						uuidSafeInView := !mode.isWrite || (!st.outsideView && mode.answerHasData) || mode.echoesID
+						safePosExpectedSafe := safe.name != "second_known_uuid" || uuidSafeInView
+						if safePosExpectedSafe && idx.PosUnsafe(1) {
+							t.Fatalf("known safe slot %s must stay safe (posUnsafe=false)", safe.name)
+						}
+
+						qOpts := ShapeBucketQueryOpts{
+							Now:              nowTS,
+							AppZone:          ist,
+							LoginHash:        1,
+							CurPause:         st.curPause,
+							HasCurPause:      st.outsideView,
+							PresentPauseOnly: st.presentPauseOnly,
+						}
+
+						// (1) Changed safe value alongside fitting/changed volatile -> ALWAYS NeverRecorded with 0 loads!
+						qMiss := idx.Query([]ShapeBucketSlot{
+							{FieldName: vol.fieldName, Value: vol.liveVal, Class: vol.class},
+							{FieldName: safe.fieldName, Value: safe.liveMiss, Class: ShapeBucketSlotPlain, CaseInsensitive: safe.caseIns},
+						}, qOpts)
+						if safePosExpectedSafe {
+							if !qMiss.NeverRecorded || db.singleLoads.Load() != 0 {
+								t.Fatalf("changed safe %s beside %s must be final NeverRecorded with 0 loads: got %+v loads=%d",
+									safe.name, vol.name, qMiss, db.singleLoads.Load())
+							}
+						}
+
+						// (2) Recorded safe value alongside changed volatile -> check exact policy.
+						qHit := idx.Query([]ShapeBucketSlot{
+							{FieldName: vol.fieldName, Value: vol.liveVal, Class: vol.class},
+							{FieldName: safe.fieldName, Value: safe.liveMatch, Class: ShapeBucketSlotPlain, CaseInsensitive: safe.caseIns},
+						}, qOpts)
+						uuidRefused := vol.class == ShapeBucketSlotUUID && uuidSafeInView
+						if uuidRefused {
+							if !qHit.NeverRecorded || db.singleLoads.Load() != 0 {
+								t.Fatalf("UUID must be safe/refused for %s/%s: got %+v loads=%d",
+									mode.name, st.name, qHit, db.singleLoads.Load())
+							}
+						} else if safePosExpectedSafe {
+							if qHit.NeverRecorded || len(qHit.Candidates) != 1 || idx.RecName(qHit.Candidates[0]) != "rec-a" {
+								t.Fatalf("expected rec-a for matching safe %s beside %s: got %+v",
+									safe.name, vol.name, qHit)
+							}
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+// TestShapeBucketIndex_CondC_FullRandomParityAllStatesReadsAndWrites runs 600
+// randomized differential queries across app_start, open_test, and gap views
+// for both reads and writes (receipt, data-returning, echo-id), verifying zero
+// differences between ShapeBucketIndex.Query and a ground-truth linear walk.
+func TestShapeBucketIndex_CondC_FullRandomParityAllStatesReadsAndWrites(t *testing.T) {
+	ist := time.FixedZone("IST", 5*3600+30*60)
+	baseTS := time.Date(2026, 12, 27, 19, 30, 0, 0, time.UTC)
+	nowTS := baseTS.Add(24 * time.Hour)
+
+	type recRow struct {
+		name      string
+		uuid      string
+		numID     string
+		email     string
+		day       string
+		latency   string
+		outside   bool
+		hidden    bool
+		pauseIdx  int
+		undecided bool
+		login     uint64
+	}
+	rows := []recRow{
+		{"r0-p0-start", "550e8400-e29b-41d4-a716-000000000001", "10", "alice@example.com", "2026-12-28", "5ms", true, false, 0, false, 1},
+		{"r1-p0-null", "550e8400-e29b-41d4-a716-000000000002", "", "bob@example.com", "2026-12-27", "9ms", true, false, 0, false, 1},
+		{"r2-p1-gap", "550e8400-e29b-41d4-a716-000000000003", "10", "alice@example.com", "2026-12-28", "14ms", true, true, 1, false, 2},
+		{"r3-p1-own", "550e8400-e29b-41d4-a716-000000000004", "20", "carol@example.com", "2026-12-28", "7ms", false, false, 1, false, 1},
+		{"r4-p1-gap2", "550e8400-e29b-41d4-a716-000000000005", "20", "carol@example.com", "2026-12-27", "11ms", true, true, 1, false, 1},
+		{"r5-undec", "550e8400-e29b-41d4-a716-000000000006", "30", "dave@example.com", "2026-12-28", "3ms", true, false, 0, true, 1},
+	}
+
+	mocks := make([]*models.Mock, 0, len(rows))
+	rowByName := make(map[string]recRow, len(rows))
+	for i, r := range rows {
+		ts := baseTS.Add(time.Duration(i) * time.Second)
+		if r.pauseIdx == 1 {
+			ts = baseTS.Add(10*time.Minute + time.Duration(i)*time.Second)
+		}
+		m := makeTestRecMock(r.name, ts, map[string]string{
+			"uuid": r.uuid,
+			"num":  r.numID,
+			"mail": r.email,
+			"day":  r.day,
+			"lat":  r.latency,
+		})
+		mocks = append(mocks, m)
+		rowByName[r.name] = r
+	}
+
+	sched := models.NewWindowSchedule([]models.TestWindow{
+		{TestCase: "tc-1", Start: baseTS.Add(5 * time.Minute), End: baseTS.Add(6 * time.Minute)},
+	})
+
+	type scenario struct {
+		name             string
+		isWrite          bool
+		hasData          bool
+		echoesID         bool
+		beforeFirst      bool
+		outsideView      bool
+		openTest         string
+		curPause         int
+		excludeOutside   bool
+		presentPauseOnly bool
+		hideLater        bool
+		includeUndecided bool
+	}
+	scenarios := []scenario{
+		{"start_read", false, true, false, true, true, "", 0, false, false, true, false},
+		{"start_write_rcpt", true, false, false, true, true, "", 0, false, true, true, false},
+		{"open_read_exOut", false, true, false, false, false, "tc-2", 1, true, false, false, false},
+		{"open_write_data", true, true, false, false, false, "tc-2", 1, false, false, false, false},
+		{"open_write_rcpt", true, false, false, false, false, "tc-2", 1, false, false, false, false},
+		{"gap_read", false, true, false, false, true, "", 1, false, false, false, false},
+		{"gap_write_data", true, true, false, false, true, "", 1, false, true, false, false},
+		{"gap_write_echo", true, true, true, false, true, "", 1, false, true, false, false},
+		{"gap_read_with_undec", false, true, false, false, true, "", 0, false, false, false, true},
+	}
+
+	rng := rand.New(rand.NewSource(20261228))
+	uuidPool := []string{
+		"550e8400-e29b-41d4-a716-000000000001",
+		"550e8400-e29b-41d4-a716-000000000003",
+		"550e8400-e29b-41d4-a716-000000000004",
+		"990e8400-e29b-41d4-a716-000000009999",
+	}
+	numPool := []string{"10", "10.0", " 010 ", "20", "", "999"}
+	mailPool := []string{"alice@example.com", "bob@example.com", "carol@example.com", "nobody@example.com"}
+	dayPool := []string{"2026-12-27", "2026-12-28", "2026-12-29"}
+	latPool := []string{"5ms", "99ms"}
+
+	for _, sc := range scenarios {
+		t.Run(sc.name, func(t *testing.T) {
+			var activeMocks []*models.Mock
+			for _, m := range mocks {
+				if !sc.includeUndecided && rowByName[m.Name].undecided {
+					continue
+				}
+				activeMocks = append(activeMocks, m)
+			}
+			db := newShapeBucketTestDB(activeMocks)
+			db.beforeFirst = sc.beforeFirst
+			db.outsideView = sc.outsideView
+			db.openTest = sc.openTest
+			db.hasPause = sc.outsideView
+			db.curPause = sc.curPause
+			db.sched = sched
+
+			hideFn := func(m *models.Mock) bool {
+				return sc.hideLater && rowByName[m.Name].hidden
+			}
+			cfg := ShapeBucketConfig{
+				Kind:     models.HTTP,
+				IsWrite:  sc.isWrite,
+				Shape:    "full-parity-" + sc.name,
+				IsHidden: hideFn,
+				Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
+					for _, m := range activeMocks {
+						if !visit(m) {
+							break
+						}
+					}
+					return nil
+				},
+				Extract: func(m *models.Mock) ShapeBucketExtracted {
+					r := rowByName[m.Name]
+					var fl ShapeBucketRecFlags
+					if r.outside {
+						fl |= ShapeBucketRecOutside
+					}
+					if sc.hasData {
+						fl |= ShapeBucketRecHasData
+					}
+					if sc.echoesID {
+						fl |= ShapeBucketRecEchoesID
+					}
+					return ShapeBucketExtracted{
+						Slots: []ShapeBucketSlot{
+							{FieldName: "req_uuid", Value: r.uuid, Class: ShapeBucketSlotUUID},
+							{FieldName: "num_id", Value: r.numID, IsNullOrAbsent: r.numID == ""},
+							{FieldName: "email", Value: r.email, CaseInsensitive: true},
+							{FieldName: "made", Value: r.day, Class: ShapeBucketSlotDate},
+							{FieldName: "latency_ms", Value: r.latency, Class: ShapeBucketSlotUnsafe},
+						},
+						AnswerHasData: sc.hasData,
+						LoginHash:     r.login,
+						Flags:         fl,
+						Undecided:     r.undecided,
+					}
+				},
+			}
+			idx, _, err := GetOrBuildShapeBucketIndex(context.Background(), db, cfg)
+			if err != nil || idx == nil || !idx.Complete {
+				t.Fatalf("build failed: err=%v idx=%v", err, idx)
+			}
+
+			uuidSafe := !sc.isWrite || (!sc.outsideView && sc.hasData) || sc.echoesID
+			if idx.PosUnsafe(0) == uuidSafe {
+				t.Fatalf("pos0 UUID safety mismatch: posUnsafe=%v want safe=%v", idx.PosUnsafe(0), uuidSafe)
+			}
+
+			qOpts := ShapeBucketQueryOpts{
+				Now:              nowTS,
+				AppZone:          ist,
+				LoginHash:        1,
+				CurPause:         sc.curPause,
+				HasCurPause:      sc.outsideView,
+				PresentPauseOnly: sc.presentPauseOnly,
+				ExcludeOutside:   sc.excludeOutside,
+			}
+
+			for trial := 0; trial < 70; trial++ {
+				live := []ShapeBucketSlot{
+					{FieldName: "req_uuid", Value: uuidPool[rng.Intn(len(uuidPool))], Class: ShapeBucketSlotUUID},
+					{FieldName: "num_id", Value: numPool[rng.Intn(len(numPool))]},
+					{FieldName: "email", Value: mailPool[rng.Intn(len(mailPool))], CaseInsensitive: true},
+					{FieldName: "made", Value: dayPool[rng.Intn(len(dayPool))], Class: ShapeBucketSlotDate},
+					{FieldName: "latency_ms", Value: latPool[rng.Intn(len(latPool))], Class: ShapeBucketSlotUnsafe},
+				}
+				live[1].IsNullOrAbsent = live[1].Value == ""
+
+				// Ground-truth full linear walk over visible recordings.
+				wantSet := make(map[string]struct{})
+				for _, m := range activeMocks {
+					if hideFn(m) {
+						continue
+					}
+					r := rowByName[m.Name]
+					if sc.excludeOutside && r.outside {
+						continue
+					}
+					if sc.presentPauseOnly && r.pauseIdx != sc.curPause {
+						continue
+					}
+					if r.undecided {
+						wantSet[m.Name] = struct{}{}
+						continue
+					}
+					recSlots := []ShapeBucketSlot{
+						{FieldName: "req_uuid", Value: r.uuid, Class: ShapeBucketSlotUUID},
+						{FieldName: "num_id", Value: r.numID, IsNullOrAbsent: r.numID == ""},
+						{FieldName: "email", Value: r.email, CaseInsensitive: true},
+					}
+					okAll := true
+					for p := 0; p < 3; p++ {
+						if p == 0 && !uuidSafe {
+							continue
+						}
+						hR, _ := CanonicalShapeBucketHash(recSlots[p])
+						hL, _ := CanonicalShapeBucketHash(live[p])
+						if hR != hL {
+							okAll = false
+							break
+						}
+					}
+					if okAll {
+						wantSet[m.Name] = struct{}{}
+					}
+				}
+
+				got := idx.Query(live, qOpts)
+				if len(wantSet) == 0 {
+					if !got.NeverRecorded {
+						t.Fatalf("trial %d: expected NeverRecorded, got %+v", trial, got)
+					}
+					continue
+				}
+				if got.NeverRecorded || len(got.Candidates) != len(wantSet) {
+					t.Fatalf("trial %d: candidate count mismatch got=%+v want=%v", trial, got, wantSet)
+				}
+				for _, rIdx := range got.Candidates {
+					nm := idx.RecName(rIdx)
+					if _, ok := wantSet[nm]; !ok {
+						t.Fatalf("trial %d: unexpected candidate %q (want %v)", trial, nm, wantSet)
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestShapeBucketIndex_AppZoneBothOrdersAndNilPreservesOrder verifies that:
+//   - Known AppZone (+05:30 IST) at 01:00 IST (19:30 UTC) picks the right IST
+//     day ("2026-12-28") ahead of the UTC day ("2026-12-27") in BOTH recorded
+//     orders (never letting time.UTC promote the wrong day);
+//   - Unknown AppZone (nil) preserves recorded order in BOTH orders;
+//   - Login always ranks ahead of date-zone rank.
+func TestShapeBucketIndex_AppZoneBothOrdersAndNilPreservesOrder(t *testing.T) {
+	ist := time.FixedZone("IST", 5*3600+30*60)
+	recTS := time.Date(2026, 12, 27, 19, 30, 0, 0, time.UTC) // 2026-12-28 01:00 IST
+	nowTS := recTS.Add(24 * time.Hour)                       // 2026-12-29 01:00 IST
+
+	for _, tc := range []struct {
+		name  string
+		first string
+		d1    string
+		sec   string
+		d2    string
+	}{
+		{"utc_then_ist", "m-utc-27", "2026-12-27", "m-ist-28", "2026-12-28"},
+		{"ist_then_utc", "m-ist-28", "2026-12-28", "m-utc-27", "2026-12-27"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mocks := []*models.Mock{
+				makeTestRecMock(tc.first, recTS, map[string]string{"id": "42", "day": tc.d1}),
+				makeTestRecMock(tc.sec, recTS.Add(time.Second), map[string]string{"id": "42", "day": tc.d2}),
+			}
+			db := newShapeBucketTestDB(mocks)
+			cfg := ShapeBucketConfig{
+				Kind:  models.HTTP,
+				Shape: "appzone-order-" + tc.name,
+				Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
+					for _, m := range mocks {
+						if !visit(m) {
+							break
+						}
+					}
+					return nil
+				},
+				Extract: func(m *models.Mock) ShapeBucketExtracted {
+					return ShapeBucketExtracted{
+						Slots: []ShapeBucketSlot{
+							{FieldName: "id", Value: m.Spec.Metadata["id"]},
+							{FieldName: "day", Value: m.Spec.Metadata["day"], Class: ShapeBucketSlotDate},
+						},
+						AnswerHasData: true,
+						LoginHash:     1,
+					}
+				},
+			}
+			idx, _, err := GetOrBuildShapeBucketIndex(context.Background(), db, cfg)
+			if err != nil || !idx.Complete {
+				t.Fatalf("build failed: %v", err)
+			}
+			live := []ShapeBucketSlot{
+				{FieldName: "id", Value: "42"},
+				{FieldName: "day", Value: "2026-12-29", Class: ShapeBucketSlotDate},
+			}
+
+			// Known AppZone=+05:30: m-ist-28 MUST win in BOTH recorded orders.
+			qIST := idx.Query(live, ShapeBucketQueryOpts{Now: nowTS, AppZone: ist, LoginHash: 1})
+			if qIST.NeverRecorded || len(qIST.Candidates) != 2 || idx.RecName(qIST.Candidates[0]) != "m-ist-28" {
+				t.Fatalf("known IST AppZone (%s): want m-ist-28 first, got %q (%+v)",
+					tc.name, idx.RecName(qIST.Candidates[0]), qIST)
+			}
+
+			// Unknown AppZone=nil: MUST preserve recorded order in BOTH orders.
+			qNil := idx.Query(live, ShapeBucketQueryOpts{Now: nowTS, AppZone: nil, LoginHash: 1})
+			if qNil.NeverRecorded || len(qNil.Candidates) != 2 || idx.RecName(qNil.Candidates[0]) != tc.first {
+				t.Fatalf("nil AppZone (%s): want recorded order %s first, got %q (%+v)",
+					tc.name, tc.first, idx.RecName(qNil.Candidates[0]), qNil)
+			}
+		})
+	}
+}
+
+// TestShapeBucketIndex_UndecidedPrefixDoesNotShiftDateSlots verifies that
+// Undecided recordings placed before dated recordings never shift dateSlots
+// indices for subsequent recordings and never cause false refusals.
+func TestShapeBucketIndex_UndecidedPrefixDoesNotShiftDateSlots(t *testing.T) {
+	ist := time.FixedZone("IST", 5*3600+30*60)
+	recTS := time.Date(2026, 12, 27, 19, 30, 0, 0, time.UTC) // 2026-12-28 01:00 IST
+	nowTS := recTS.Add(24 * time.Hour)
+
+	mocks := []*models.Mock{
+		makeTestRecMock("u-0", recTS, map[string]string{"id": "7", "day": "2020-01-01", "u": "1"}),
+		makeTestRecMock("m-utc-27", recTS.Add(time.Second), map[string]string{"id": "7", "day": "2026-12-27", "u": "0"}),
+		makeTestRecMock("u-2", recTS.Add(2*time.Second), map[string]string{"id": "7", "day": "2020-01-01", "u": "1"}),
+		makeTestRecMock("m-ist-28", recTS.Add(3*time.Second), map[string]string{"id": "7", "day": "2026-12-28", "u": "0"}),
+	}
+	db := newShapeBucketTestDB(mocks)
+	cfg := ShapeBucketConfig{
+		Kind:  models.HTTP,
+		Shape: "undecided-date-alignment",
+		Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
+			for _, m := range mocks {
+				if !visit(m) {
+					break
+				}
+			}
+			return nil
+		},
+		Extract: func(m *models.Mock) ShapeBucketExtracted {
+			if m.Spec.Metadata["u"] == "1" {
+				return ShapeBucketExtracted{Undecided: true, AnswerHasData: true, LoginHash: 1}
+			}
+			return ShapeBucketExtracted{
+				Slots: []ShapeBucketSlot{
+					{FieldName: "id", Value: m.Spec.Metadata["id"]},
+					{FieldName: "day", Value: m.Spec.Metadata["day"], Class: ShapeBucketSlotDate},
+				},
+				AnswerHasData: true,
+				LoginHash:     1,
+			}
+		},
+	}
+	idx, _, err := GetOrBuildShapeBucketIndex(context.Background(), db, cfg)
+	if err != nil || !idx.Complete {
+		t.Fatalf("build failed: %v", err)
+	}
+	q := idx.Query([]ShapeBucketSlot{
+		{FieldName: "id", Value: "7"},
+		{FieldName: "day", Value: "2026-12-29", Class: ShapeBucketSlotDate},
+	}, ShapeBucketQueryOpts{Now: nowTS, AppZone: ist, LoginHash: 1})
+	if q.NeverRecorded || len(q.Candidates) != 4 {
+		t.Fatalf("expected 4 candidates (2 dated + 2 undecided), got %+v", q)
+	}
+	posIST, posUTC := -1, -1
+	for i, rIdx := range q.Candidates {
+		switch idx.RecName(rIdx) {
+		case "m-ist-28":
+			posIST = i
+		case "m-utc-27":
+			posUTC = i
+		}
+	}
+	if posIST < 0 || posUTC < 0 || posIST >= posUTC {
+		t.Fatalf("undecided prefix shifted date slots: m-ist-28 at %d, m-utc-27 at %d (want m-ist-28 before m-utc-27)",
+			posIST, posUTC)
 	}
 }
