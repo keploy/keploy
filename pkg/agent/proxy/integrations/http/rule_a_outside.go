@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/xml"
 	"errors"
+	"io"
 	"net/url"
 	"slices"
 	"sort"
@@ -19,6 +21,92 @@ import (
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
+
+// httpXMLBodiesWhitespaceEqual reports whether two XML payloads have identical
+// token sequences after ignoring inter-tag whitespace so formatted SOAP/XML
+// bodies are never mistaken for changed values on a bare-receipt write.
+func httpXMLBodiesWhitespaceEqual(a, b string) bool {
+	if !strings.HasPrefix(a, "<") || !strings.HasPrefix(b, "<") {
+		return false
+	}
+	nextTok := func(dec *xml.Decoder) (xml.Token, bool, error) {
+		for {
+			tok, err := dec.Token()
+			if errors.Is(err, io.EOF) {
+				return nil, false, nil
+			}
+			if err != nil {
+				return nil, false, err
+			}
+			switch t := tok.(type) {
+			case xml.CharData:
+				if trimmed := bytes.TrimSpace(t); len(trimmed) > 0 {
+					cp := make([]byte, len(trimmed))
+					copy(cp, trimmed)
+					return xml.CharData(cp), true, nil
+				}
+			case xml.Comment:
+				continue
+			case xml.StartElement:
+				return t.Copy(), true, nil
+			case xml.EndElement:
+				return t, true, nil
+			case xml.ProcInst:
+				return t.Copy(), true, nil
+			case xml.Directive:
+				return t.Copy(), true, nil
+			}
+		}
+	}
+	da := xml.NewDecoder(strings.NewReader(a))
+	db := xml.NewDecoder(strings.NewReader(b))
+	sawAny := false
+	for {
+		ta, oka, erra := nextTok(da)
+		tb, okb, errb := nextTok(db)
+		if erra != nil || errb != nil || oka != okb {
+			return false
+		}
+		if !oka {
+			return sawAny
+		}
+		sawAny = true
+		switch x := ta.(type) {
+		case xml.StartElement:
+			y, ok := tb.(xml.StartElement)
+			if !ok || x.Name != y.Name || len(x.Attr) != len(y.Attr) {
+				return false
+			}
+			for i := range x.Attr {
+				if x.Attr[i] != y.Attr[i] {
+					return false
+				}
+			}
+		case xml.EndElement:
+			y, ok := tb.(xml.EndElement)
+			if !ok || x.Name != y.Name {
+				return false
+			}
+		case xml.CharData:
+			y, ok := tb.(xml.CharData)
+			if !ok || !bytes.Equal(x, y) {
+				return false
+			}
+		case xml.ProcInst:
+			y, ok := tb.(xml.ProcInst)
+			if !ok || x.Target != y.Target || !bytes.Equal(x.Inst, y.Inst) {
+				return false
+			}
+		case xml.Directive:
+			y, ok := tb.(xml.Directive)
+			if !ok || !bytes.Equal(x, y) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+}
 
 // httpWriteAdmitFieldName attaches the HTTP route path to a diff field name
 // (stripping the generic body./query. wrapper) so the shared dynamicval admit
@@ -168,7 +256,7 @@ func httpWriteDiffDisallowedCore(
 		if f.diff.Path == "body" {
 			recRaw := strings.TrimSpace(string(recordedBody(m.Spec.HTTPReq)))
 			liveRaw := strings.TrimSpace(string(input.body))
-			if recRaw == liveRaw {
+			if recRaw == liveRaw || httpXMLBodiesWhitespaceEqual(recRaw, liveRaw) {
 				continue
 			}
 			if recRaw != "" && liveRaw != "" {

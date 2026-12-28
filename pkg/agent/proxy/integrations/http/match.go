@@ -1776,11 +1776,17 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 						bucketPreRes = preRes
 					}
 					if bOut == httpBucketRefuse {
+						if !openOnly && !refusedOnly && !fallbackOnly && isHTTPLockRenewalCall(input) {
+							if wrapped, okWrap := h.tryHTTPOutsideLockRenewalWrap(kctx, input, mockDb, exactMatch, strict, headerNoise, userBodyNoise, urlNoise); okWrap {
+								return true, wrapped, nil, nil
+							}
+						}
 						return false, nil, &matchDiag{phase: models.MatchPhaseStrict, outsidePauseRefused: true, shapeBucketRefused: true}, nil
 					}
 					if (bOut == httpBucketNarrowed || bOut == httpBucketNarrowedRepeatableRead) && len(bNarrowed) > 0 {
-						rd.pass1 = bNarrowed
-						rd.pass2 = nil
+						narrowedCopy := bNarrowed
+						rd.pass1 = narrowedCopy
+						rd.pass2 = func() ([]*models.Mock, error) { return narrowedCopy, nil }
 						kctx = context.WithValue(kctx, bucketNarrowedKey{}, true)
 						if bOut == httpBucketNarrowedRepeatableRead {
 							kBucketRepeatableRead = true
@@ -1921,6 +1927,11 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 					bucketPreRes = preRes
 				}
 				if bOut == httpBucketRefuse {
+					if !openOnly && !refusedOnly && !fallbackOnly && isHTTPLockRenewalCall(input) {
+						if wrapped, okWrap := h.tryHTTPOutsideLockRenewalWrap(matchCtx, input, mockDb, exactMatch, strict, headerNoise, userBodyNoise, urlNoise); okWrap {
+							return true, wrapped, nil, nil
+						}
+					}
 					return false, nil, &matchDiag{phase: models.MatchPhaseStrict, outsidePauseRefused: true, shapeBucketRefused: true}, nil
 				}
 				if (bOut == httpBucketNarrowed || bOut == httpBucketNarrowedRepeatableRead) && len(bNarrowed) > 0 {
@@ -2149,9 +2160,6 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			preBucketRepeatableRead bool
 		)
 		if hasOTPool {
-			// Use the store-separated outside-of-test pool alone (never ahead)
-			// so released laxPasses cannot consume next-test recordings.
-			sessionMocks = otPool
 			own = openTestOwner(mockDb, nil)
 			ctx = context.WithValue(ctx, ownedKey{}, own)
 			ctx = context.WithValue(ctx, storeKey{}, mockDb)
@@ -2164,15 +2172,19 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			own = openTestOwner(mockDb, perTestMocks)
 			ctx = context.WithValue(ctx, ownedKey{}, own)
 			ctx = context.WithValue(ctx, storeKey{}, mockDb)
-			if !httpCompareBypassFastPaths.Load() && !openOnly && !refusedOnly && !fallbackOnly &&
-				(exactGiant || (coarseGiant && coarseWinKey != "") || isHTTPLockRenewalCall(input)) {
-				var preResident []*models.Mock
-				// When the route is not off-heap giant (e.g. ~600 lock
-				// renewals inside a 12,000-mock set), pass live resident
-				// TreeDb pointers (unfiltered/session-scoped first, then
-				// startup) so hydrateOne resolves resident mocks directly
-				// with matching tier-local TestModeInfo.ID.
-				if !exactGiant && !coarseGiant {
+		}
+		if !httpCompareBypassFastPaths.Load() && !openOnly && !refusedOnly && !fallbackOnly &&
+			(exactGiant || (coarseGiant && coarseWinKey != "") || isHTTPLockRenewalCall(input)) {
+			var preResident []*models.Mock
+			// When the route is not off-heap giant (e.g. ~600 lock
+			// renewals inside a 12,000-mock set), pass live resident
+			// TreeDb pointers (unfiltered/session-scoped first, then
+			// startup) so hydrateOne resolves resident mocks directly
+			// with matching tier-local TestModeInfo.ID.
+			if !exactGiant && !coarseGiant {
+				if hasOTPool {
+					preResident = otPool
+				} else {
 					rootDb := unwrapHTTPRootMockDb(mockDb)
 					unf, _ := rootDb.GetSessionScopedMocks()
 					startup, _ := rootDb.GetStartupMocks()
@@ -2184,36 +2196,47 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 						preResident = startup
 					}
 				}
-				outsideForBucket := outsideTest || h.isHTTPOutsideTestAnyMode(mockDb, mockDb)
-				bOut, bNarrowed, preRes := h.tryHTTPShapeBucketLookup(
-					ctx, input, mockDb, preResident, perTestMocks, exactWinKey, coarseWinKey,
-					exactGiant, coarseGiant, outsideForBucket, openOnly, refusedOnly, fallbackOnly, autoURLDynamic,
-					schemaNoiseStrict, mockCorrelation, headerNoise, userBodyNoise, urlNoise,
-				)
-				if bucketPreRes != "" && bucketPreRes != preRes {
-					failedBucketPreRes = append(failedBucketPreRes, bucketPreRes)
-				}
-				bucketPreRes = preRes
-				if bOut == httpBucketRefuse {
-					return false, nil, &matchDiag{phase: models.MatchPhaseStrict, outsidePauseRefused: true, shapeBucketRefused: true}, nil
-				}
-				if (bOut == httpBucketNarrowed || bOut == httpBucketNarrowedRepeatableRead) && len(bNarrowed) > 0 {
-					exactGiant = false
-					coarseGiant = false
-					giantHTTP = false
-					sessionMocks = bNarrowed
-					preBucketNarrowed = true
-					ctx = context.WithValue(ctx, bucketNarrowedKey{}, true)
-					if bOut == httpBucketNarrowedRepeatableRead {
-						preBucketRepeatableRead = true
-						ctx = context.WithValue(ctx, bucketRepeatableReadKey{}, true)
-					}
-				} else if bucketPreRes != "" {
-					failedBucketPreRes = append(failedBucketPreRes, bucketPreRes)
-					bucketPreRes = ""
-				}
 			}
-			if !preBucketNarrowed {
+			outsideForBucket := outsideTest || hasOTPool || h.isHTTPOutsideTestAnyMode(mockDb, mockDb)
+			bOut, bNarrowed, preRes := h.tryHTTPShapeBucketLookup(
+				ctx, input, mockDb, preResident, perTestMocks, exactWinKey, coarseWinKey,
+				exactGiant, coarseGiant, outsideForBucket, openOnly, refusedOnly, fallbackOnly, autoURLDynamic,
+				schemaNoiseStrict, mockCorrelation, headerNoise, userBodyNoise, urlNoise,
+			)
+			if bucketPreRes != "" && bucketPreRes != preRes {
+				failedBucketPreRes = append(failedBucketPreRes, bucketPreRes)
+			}
+			bucketPreRes = preRes
+			if bOut == httpBucketRefuse {
+				if !openOnly && !refusedOnly && !fallbackOnly && isHTTPLockRenewalCall(input) {
+					if wrapped, okWrap := h.tryHTTPOutsideLockRenewalWrap(ctx, input, mockDb, exactMatch, strict, headerNoise, userBodyNoise, urlNoise); okWrap {
+						return true, wrapped, nil, nil
+					}
+				}
+				return false, nil, &matchDiag{phase: models.MatchPhaseStrict, outsidePauseRefused: true, shapeBucketRefused: true}, nil
+			}
+			if (bOut == httpBucketNarrowed || bOut == httpBucketNarrowedRepeatableRead) && len(bNarrowed) > 0 {
+				exactGiant = false
+				coarseGiant = false
+				giantHTTP = false
+				sessionMocks = bNarrowed
+				preBucketNarrowed = true
+				ctx = context.WithValue(ctx, bucketNarrowedKey{}, true)
+				if bOut == httpBucketNarrowedRepeatableRead {
+					preBucketRepeatableRead = true
+					ctx = context.WithValue(ctx, bucketRepeatableReadKey{}, true)
+				}
+			} else if bucketPreRes != "" {
+				failedBucketPreRes = append(failedBucketPreRes, bucketPreRes)
+				bucketPreRes = ""
+			}
+		}
+		if !preBucketNarrowed {
+			if hasOTPool {
+				// Use the store-separated outside-of-test pool alone (never ahead)
+				// so released laxPasses cannot consume next-test recordings.
+				sessionMocks = otPool
+			} else {
 				//nolint:staticcheck // SA1019: union of startup + session is the intended reusable pool.
 				sessionMocks, err = mockDb.GetSessionMocks()
 				if err != nil {
@@ -2337,6 +2360,11 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 				bucketPreRes = preRes
 			}
 			if bOut == httpBucketRefuse {
+				if !openOnly && !refusedOnly && !fallbackOnly && isHTTPLockRenewalCall(input) {
+					if wrapped, okWrap := h.tryHTTPOutsideLockRenewalWrap(matchCtx, input, mockDb, exactMatch, strict, headerNoise, userBodyNoise, urlNoise); okWrap {
+						return true, wrapped, nil, nil
+					}
+				}
 				return false, nil, &matchDiag{phase: models.MatchPhaseStrict, outsidePauseRefused: true, shapeBucketRefused: true}, nil
 			}
 			if (bOut == httpBucketNarrowed || bOut == httpBucketNarrowedRepeatableRead) && len(bNarrowed) > 0 {

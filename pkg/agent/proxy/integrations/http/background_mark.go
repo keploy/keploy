@@ -254,7 +254,7 @@ func httpLockRenewalWrapFitsLive(ctx context.Context, mockDb integrations.MockMe
 	}
 	opts := integrations.DynamicValOptions(mockDb, recordedTimestampOf(m))
 	if opts.Now.IsZero() {
-		opts.Now = time.Now()
+		opts.Now = integrations.AppClockNow(mockDb, time.Now())
 	}
 	opts.AppZone = httpAppZoneOf(ctx)
 	for _, d := range diffs {

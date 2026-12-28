@@ -2970,6 +2970,82 @@ func TestHTTP_RealDoor_1234_LockRenewalOpen_PlainNumStep5_AndWeekdayWrite(t *tes
 					t.Fatalf("%s giant bare write recorded day_of_week=5 queryCalls=%d, want 3", mode, got)
 				}
 			})
+
+			// 22. Open-test concurrent lock renewals past the visible pre-test
+			//     outside pause count (e.g. 200 concurrent callers vs fewer
+			//     visible pre-test renewals + later-pause renewals refused by
+			//     RefusesAnswer) must all succeed cleanly via the wrap cache
+			//     while another lock name stays refused.
+			t.Run("rc_hb_open_200_concurrent_past_visible_wraps_cleanly", func(t *testing.T) {
+				var mocks []*models.Mock
+				// 20 outside renewals before tc-2 (visible in tc-2) + 80 in
+				// pauses after tc-2 (refused by RefusesAnswer in tc-2).
+				for i := 0; i < 20; i++ {
+					ts := recAt.Add(time.Duration(45+i) * time.Second)
+					body := fmt.Sprintf(`{"name":"job1","lock_until":"%s","locked_at":"%s","locked_by":"pod-rec-%d"}`,
+						ts.Add(time.Minute).Format("2006-01-02 15:04:05.000"),
+						ts.Format("2006-01-02 15:04:05.000"), i)
+					m := makeHTTPWindowMock(fmt.Sprintf("hbw-pre-%02d", i), http.MethodPut, "http://127.0.0.1:8097/locks/job1", `{"ok":true}`, ts)
+					m.Spec.HTTPReq.Body = body
+					m.Spec.HTTPReq.Header = map[string]string{"Host": "127.0.0.1:8097", "Content-Type": "application/json", "Content-Length": strconv.Itoa(len(body))}
+					m.Spec.HTTPResp.Header = map[string]string{"Content-Type": "application/json", "Content-Length": "11"}
+					m.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+					m.TestModeInfo.Lifetime = models.LifetimePerTest
+					m.TestModeInfo.LifetimeDerived = true
+					m.TestModeInfo.IsFiltered = true
+					mocks = append(mocks, m)
+				}
+				for i := 0; i < 80; i++ {
+					ts := recAt.Add(time.Duration(250+i) * time.Second)
+					body := fmt.Sprintf(`{"name":"job1","lock_until":"%s","locked_at":"%s","locked_by":"pod-later-%d"}`,
+						ts.Add(time.Minute).Format("2006-01-02 15:04:05.000"),
+						ts.Format("2006-01-02 15:04:05.000"), i)
+					m := makeHTTPWindowMock(fmt.Sprintf("hbw-post-%02d", i), http.MethodPut, "http://127.0.0.1:8097/locks/job1", `{"ok":true}`, ts)
+					m.Spec.HTTPReq.Body = body
+					m.Spec.HTTPReq.Header = map[string]string{"Host": "127.0.0.1:8097", "Content-Type": "application/json", "Content-Length": strconv.Itoa(len(body))}
+					m.Spec.HTTPResp.Header = map[string]string{"Content-Type": "application/json", "Content-Length": "11"}
+					m.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+					m.TestModeInfo.Lifetime = models.LifetimePerTest
+					m.TestModeInfo.LifetimeDerived = true
+					m.TestModeInfo.IsFiltered = true
+					mocks = append(mocks, m)
+				}
+				mm, _ := setupMM(t, mocks, liveNow, true)
+				h := httpparser.New(zap.NewNop())
+
+				const callers = 80
+				var (
+					wg  sync.WaitGroup
+					okN atomic.Int64
+				)
+				for c := 0; c < callers; c++ {
+					wg.Add(1)
+					go func(cid int) {
+						defer wg.Done()
+						at := liveNow.Add(time.Duration(cid) * time.Millisecond)
+						body := fmt.Sprintf(`{"name":"job1","lock_until":"%s","locked_at":"%s","locked_by":"pod-live-%d"}`,
+							at.Add(time.Minute).Format("2006-01-02 15:04:05.000"),
+							at.Format("2006-01-02 15:04:05.000"), cid)
+						code, _, resp := sendRealDoorHTTPWithHeaders(t, h, mm, http.MethodPut, "http://127.0.0.1:8097/locks/job1", body,
+							map[string]string{"Content-Type": "application/json"})
+						if code == http.StatusOK && resp == `{"ok":true}` {
+							okN.Add(1)
+						}
+					}(c)
+				}
+				wg.Wait()
+				if got := okN.Load(); got != callers {
+					t.Fatalf("%s rc_hb_open_concurrent_wrap answered %d/%d, want %d/%d", mode, got, callers, callers, callers)
+				}
+				// Wrong lock name must still be refused.
+				badBody := fmt.Sprintf(`{"name":"job9","lock_until":"%s","locked_at":"%s","locked_by":"pod-live-bad"}`,
+					liveNow.Add(time.Minute).Format("2006-01-02 15:04:05.000"),
+					liveNow.Format("2006-01-02 15:04:05.000"))
+				if code, _, resp := sendRealDoorHTTPWithHeaders(t, h, mm, http.MethodPut, "http://127.0.0.1:8097/locks/job9", badBody,
+					map[string]string{"Content-Type": "application/json"}); code == http.StatusOK {
+					t.Fatalf("%s rc_hb_open_concurrent_wrap wrong lock job9 must be refused, got (%d, %q)", mode, code, resp)
+				}
+			})
 		})
 	}
 }

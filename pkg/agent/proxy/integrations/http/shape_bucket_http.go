@@ -72,27 +72,28 @@ func (c *httpResidentByNameCache) lookup(rootDb integrations.MockMemDb, name str
 	}
 	c.mu.RUnlock()
 
-	c.mu.Lock()
-	if !c.built || c.stageGen != curStageGen {
-		builtMap := make(map[string]*models.Mock, 32)
-		add := func(list []*models.Mock) {
-			for _, m := range list {
-				if m != nil && m.Name != "" && httpMockIsOutsideForBucket(rootDb, m) {
-					if _, exists := builtMap[m.Name]; !exists {
-						builtMap[m.Name] = m
-					}
+	builtMap := make(map[string]*models.Mock, 32)
+	add := func(list []*models.Mock) {
+		for _, m := range list {
+			if m != nil && m.Name != "" && httpMockIsOutsideForBucket(rootDb, m) {
+				if _, exists := builtMap[m.Name]; !exists {
+					builtMap[m.Name] = m
 				}
 			}
 		}
-		if otPool, _, okOT := integrations.OutsideTestPool(rootDb, models.HTTP); okOT && len(otPool) > 0 {
-			add(otPool)
-		}
-		if startup, sErr := rootDb.GetStartupMocks(); sErr == nil {
-			add(startup)
-		}
-		if sess, sErr := rootDb.GetSessionScopedMocks(); sErr == nil {
-			add(sess)
-		}
+	}
+	if otPool, _, okOT := integrations.OutsideTestPool(rootDb, models.HTTP); okOT && len(otPool) > 0 {
+		add(otPool)
+	}
+	if startup, sErr := rootDb.GetStartupMocks(); sErr == nil {
+		add(startup)
+	}
+	if sess, sErr := rootDb.GetSessionScopedMocks(); sErr == nil {
+		add(sess)
+	}
+
+	c.mu.Lock()
+	if !c.built || c.stageGen != curStageGen {
 		c.byName = builtMap
 		c.stageGen = curStageGen
 		c.built = true
@@ -1548,6 +1549,10 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 					continue
 				}
 			}
+			if spec.isWrite && liveSl.Class == integrations.ShapeBucketSlotUnsafe &&
+				strings.EqualFold(liveSl.FieldName, "body.id") && bytes.Contains(input.body, []byte(`"jsonrpc"`)) {
+				continue
+			}
 			if !spec.isWrite && ((indexUsable && idx.PosIsDate(p)) || liveSl.Class == integrations.ShapeBucketSlotDate) {
 				continue
 			}
@@ -1622,17 +1627,36 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 		if name == "" {
 			return nil, nil
 		}
+		windowSupported := false
 		if useGiant {
-			return integrations.HydrateWindowMockByName(mockDb, models.HTTP, []string{spec.winKey}, name)
-		}
-		if mk, supported, lErr := integrations.LoadWindowMockByName(mockDb, models.HTTP, name); supported && lErr == nil && mk != nil {
-			return mk, nil
+			if mk, hErr := integrations.HydrateWindowMockByName(mockDb, models.HTTP, []string{spec.winKey}, name); hErr != nil || mk != nil {
+				return mk, hErr
+			}
+			if _, ok := rootDb.(integrations.WindowMockByNameLoader); ok {
+				windowSupported = true
+			}
+		} else {
+			if mk, supported, lErr := integrations.LoadWindowMockByName(mockDb, models.HTTP, name); supported {
+				windowSupported = true
+				if lErr != nil || mk != nil {
+					return mk, lErr
+				}
+			}
 		}
 		if m := lookupResidentByName(name); m != nil {
 			return m, nil
 		}
-		if mk, hErr := integrations.HydrateWindowMockByName(mockDb, models.HTTP, []string{spec.winKey}, name); hErr == nil && mk != nil {
-			return mk, nil
+		// When MockManager's O(1) LoadWindowMockByName returned nil and the
+		// mock is not resident, it is hidden/refused in the current view (e.g.
+		// a later-pause mock while an earlier test is open); never fall back
+		// to an O(N) RangeAllRecordedSet disk scan per candidate.
+		if windowSupported {
+			return nil, nil
+		}
+		if !useGiant {
+			if mk, hErr := integrations.HydrateWindowMockByName(mockDb, models.HTTP, []string{spec.winKey}, name); hErr == nil && mk != nil {
+				return mk, nil
+			}
 		}
 		var fromAll *models.Mock
 		_, _ = integrations.RangeAllRecordedSet(rootDb, func(rName string, load func() (*models.Mock, error)) bool {
@@ -1745,6 +1769,12 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 
 	if !indexUsable || hasDroppedForSize {
 		return runUnusableSharedFallback()
+	}
+	legacyFuzzySmall := !integrations.ExactServing(mockDb) && !httpStoreExactMatching(mockDb) && !provenswitch.On() &&
+		!useGiant && !spec.isLockCall && idx.NumRecs <= httpShapeBucketBigShapeThreshold
+	if legacyFuzzySmall {
+		httpShapeBucketSlowPathCount.Add(1)
+		return httpBucketFallback, nil, ""
 	}
 
 	isLockRenewal := spec.isLockCall
@@ -1941,16 +1971,35 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 					return integrations.ShapeBucketClaimStop, hErr
 				}
 				if m == nil {
+					if isLockRenewal && httpLockRenewalWrapCacheFor(mockDb).lookup(httpLockRenewalWrapKeyFor(input, liveDest)) != nil {
+						return integrations.ShapeBucketClaimStop, nil
+					}
 					return integrations.ShapeBucketClaimSkipCaller, nil
 				}
 				if integrations.IsRecordingUsed(mockDb, m) {
 					return integrations.ShapeBucketClaimAlreadySpent, nil
+				}
+				if integrations.RefusesAnswer(mockDb, m) {
+					if isLockRenewal && httpLockRenewalWrapCacheFor(mockDb).lookup(httpLockRenewalWrapKeyFor(input, liveDest)) != nil {
+						return integrations.ShapeBucketClaimStop, nil
+					}
+					return integrations.ShapeBucketClaimSkipCaller, nil
 				}
 				if !candidateFitsLive(m, false, false) {
 					return integrations.ShapeBucketClaimSkipCaller, nil
 				}
 				if wClaims != nil && !wClaims.tryReserve(name) {
 					return integrations.ShapeBucketClaimSkipCaller, nil
+				}
+				// Prime the lock-renewal wrap cache as soon as a verified
+				// outside-every-test bare-receipt renewal is reserved so
+				// concurrent callers arriving past the visible pause count
+				// (e.g. 200 concurrent callers vs 136 pre-test renewals) can
+				// wrap immediately without racing with consumeWith.
+				if isLockRenewal && !integrations.OwnedByOpenTest(mockDb, m) &&
+					integrations.IsOutsideEveryTestRecording(rootDb, m) &&
+					isHTTPDataFreeWrite(input, m) {
+					httpLockRenewalWrapCacheFor(mockDb).record(httpLockRenewalWrapKeyFor(input, liveDest), m)
 				}
 				candidate = m
 				preResName = name
@@ -1989,6 +2038,10 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 			if outcome == integrations.ShapeBucketClaimOutcomeNotUsable {
 				return runUnusableSharedFallback()
 			}
+		}
+		if isLockRenewal && spec.isWrite && outcome == integrations.ShapeBucketClaimOutcomeStopped &&
+			httpLockRenewalWrapCacheFor(mockDb).lookup(httpLockRenewalWrapKeyFor(input, liveDest)) != nil {
+			return httpBucketRefuse, nil, ""
 		}
 		if claimTerminalRefusal(outcome) && (!beforeFirst || isLockRenewal) {
 			return terminalParityDecision()
