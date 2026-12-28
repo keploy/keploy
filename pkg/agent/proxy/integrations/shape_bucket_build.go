@@ -142,6 +142,7 @@ type ShapeBucketIndex struct {
 	posUnclearRefusable []bool // true when slot p kept VerdictUnclear hashes for opt-in RefuseUnclear
 	posExactOnly        []bool // write-only: hashes kept solely for ProbeSlotValuePresence (never used by Query)
 	posMixed            []bool // true when slot p mixed UUID/structured ID with non-UUID recordings
+	posUnsafePresence   []bool // true when slot p saw an unsafe field name (blocks ProbeSlotValuePresence)
 	posSafeClass        []shapeBucketSlotSafeClass
 	posDroppedForSize   []bool // true when slot p was dropped near maxBytes to stay Complete
 	posIsDate           []bool
@@ -610,6 +611,7 @@ type shapeBucketBuilder struct {
 	posNotUnclearRefusable []bool
 	posExactOnly           []bool
 	posNotExactOnly        []bool
+	posUnsafePresence      []bool
 	posSafeClass           []shapeBucketSlotSafeClass
 	posDroppedForSize      []bool
 	posIsDate              []bool
@@ -854,6 +856,7 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) bool 
 		b.posNotUnclearRefusable = make([]bool, nSlots)
 		b.posExactOnly = make([]bool, nSlots)
 		b.posNotExactOnly = make([]bool, nSlots)
+		b.posUnsafePresence = make([]bool, nSlots)
 		b.posSafeClass = make([]shapeBucketSlotSafeClass, nSlots)
 		b.posDroppedForSize = make([]bool, nSlots)
 		b.posIsDate = make([]bool, nSlots)
@@ -930,6 +933,9 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) bool 
 		if sl.Class == ShapeBucketSlotUnsafe {
 			b.dropSlotHashes(p, false)
 			continue
+		}
+		if isShapeBucketUnsafeFieldForPresence(sl) {
+			b.posUnsafePresence[p] = true
 		}
 		if !sl.IsNullOrAbsent {
 			mode := uint8(1)
@@ -1224,6 +1230,13 @@ func (b *shapeBucketBuilder) finalize(complete, truncated bool) *ShapeBucketInde
 			posMixed[p] = true
 		}
 	}
+	var posUnsafePresence []bool
+	for _, v := range b.posUnsafePresence {
+		if v {
+			posUnsafePresence = b.posUnsafePresence
+			break
+		}
+	}
 	var posSafeClass []shapeBucketSlotSafeClass
 	for _, v := range b.posSafeClass {
 		if v != shapeBucketSafeClassNone {
@@ -1261,6 +1274,7 @@ func (b *shapeBucketBuilder) finalize(complete, truncated bool) *ShapeBucketInde
 		posUnclearRefusable: posUnclearRefusable,
 		posExactOnly:        posExactOnly,
 		posMixed:            posMixed,
+		posUnsafePresence:   posUnsafePresence,
 		posSafeClass:        posSafeClass,
 		posDroppedForSize:   posDroppedForSize,
 		posIsDate:           b.posIsDate,

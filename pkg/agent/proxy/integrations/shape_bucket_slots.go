@@ -284,12 +284,16 @@ func canonicalNumericText(s string) (norm string, isNum bool, uncertain bool) {
 		if expDigStart == i || i != len(s) {
 			return "", false, false
 		}
+		// Bare unpunctuated hex-length strings like 12-hex "123456789e15" or
+		// "123456789e42" (no decimal point, no exponent sign, >=6 mantissa
+		// digits, len>=8) are hex tokens rather than scientific floats; hash
+		// them uniformly as strings so they neither collide with 24-digit
+		// integers nor trigger uncertain=true drops.
+		if len(s) >= 8 && intEnd-intStart >= 6 && fracStart == fracEnd && !expHasSign && s[0] != '+' && s[0] != '-' {
+			return "", false, false
+		}
 		ev, err := strconv.Atoi(s[expDigStart:i])
 		if err != nil || ev > 20 {
-			// Bare unpunctuated hex-length strings like 12-hex "123456789e42"
-			// (no decimal point, no exponent sign, >=2 mantissa digits, len>=8)
-			// are hex tokens rather than overflowing floats; hash as strings so
-			// one hex ID never drops an entire column's hashes.
 			if len(s) >= 8 && intEnd-intStart >= 2 && fracStart == fracEnd && !expHasSign && s[0] != '+' && s[0] != '-' {
 				return "", false, false
 			}

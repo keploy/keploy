@@ -213,12 +213,25 @@ func TestProbeSlotValuePresence_WriteUnclearWeekdayAndWrappedUUID(t *testing.T) 
 	}
 	presRead := readIdx.ProbeSlotValuePresence(liveNew, ShapeBucketQueryOpts{})
 	if presRead.Usable {
-		t.Fatalf("ProbeSlotValuePresence on read index must return Usable=false, got %+v", presRead)
+		t.Fatalf("ProbeSlotValuePresence on read index must return Usable=false by default, got %+v", presRead)
 	}
 	for i, st := range presRead.States {
 		if st != ShapeBucketSlotPresenceUnknown {
 			t.Errorf("read index slot %d: got %v, want Unknown", i, st)
 		}
+	}
+	// Explicit AllowReadPresence opt-in (for parsers that already refuse such
+	// reads) probes existing read hashes without touching PosExactOnly (hour stays Unknown).
+	presReadOpt := readIdx.ProbeSlotValuePresence(liveNew, ShapeBucketQueryOpts{AllowReadPresence: true})
+	if !presReadOpt.Usable {
+		t.Fatalf("ProbeSlotValuePresence(AllowReadPresence: true) expected Usable=true")
+	}
+	if presReadOpt.States[0] != ShapeBucketSlotPresenceAbsent ||
+		presReadOpt.States[1] != ShapeBucketSlotPresenceAbsent ||
+		presReadOpt.States[5] != ShapeBucketSlotPresenceAbsent ||
+		presReadOpt.States[7] != ShapeBucketSlotPresencePresent ||
+		presReadOpt.States[9] != ShapeBucketSlotPresenceUnknown {
+		t.Fatalf("unexpected AllowReadPresence states: %+v", presReadOpt.States)
 	}
 }
 
@@ -238,6 +251,14 @@ func TestProbeSlotValuePresence_UnknownForUnsafeMixedDroppedAndIncomplete(t *tes
 				{FieldName: "mixed_word_first", Value: "alice", Class: ShapeBucketSlotPlain},      // 6: non-UUID then UUID
 				{FieldName: "case_sens_col", Value: "ExactVal", Class: ShapeBucketSlotPlain},      // 7: case-sensitive cohort
 				{FieldName: "clean_order", Value: "order-1001", Class: ShapeBucketSlotPlain},      // 8: clean unclear slot
+				{FieldName: "trace_id", Value: u1, Class: ShapeBucketSlotPlain},                   // 9: unsafe field + bare UUID
+				{FieldName: "nonce", Value: u1, Class: ShapeBucketSlotPlain},                      // 10: unsafe field + bare UUID
+				{FieldName: "request_id", Value: "sess:" + u1, Class: ShapeBucketSlotPlain},       // 11: unsafe field + wrapped UUID
+				{FieldName: "span_id", Value: u1, Class: ShapeBucketSlotPlain},                    // 12: unsafe field + bare UUID
+				{FieldName: "token", Value: u1, Class: ShapeBucketSlotPlain},                      // 13: unsafe field + bare UUID
+				{FieldName: "idempotency_key", Value: u1, Class: ShapeBucketSlotPlain},            // 14: unsafe field + bare UUID
+				{FieldName: "authorization", Value: u1, Class: ShapeBucketSlotPlain},              // 15: credential field + bare UUID
+				{FieldName: "session_id", Value: u1, Class: ShapeBucketSlotPlain},                 // 16: session_id + BARE UUID (must stay Unknown)
 			},
 		},
 		{
@@ -251,34 +272,63 @@ func TestProbeSlotValuePresence_UnknownForUnsafeMixedDroppedAndIncomplete(t *tes
 				{FieldName: "mixed_word_first", Value: "sess:" + u2, Class: ShapeBucketSlotPlain},
 				{FieldName: "case_sens_col", Value: "ExactVal2", Class: ShapeBucketSlotPlain},
 				{FieldName: "clean_order", Value: "order-1002", Class: ShapeBucketSlotPlain},
+				{FieldName: "trace_id", Value: u2, Class: ShapeBucketSlotPlain},
+				{FieldName: "nonce", Value: u2, Class: ShapeBucketSlotPlain},
+				{FieldName: "request_id", Value: "sess:" + u2, Class: ShapeBucketSlotPlain},
+				{FieldName: "span_id", Value: u2, Class: ShapeBucketSlotPlain},
+				{FieldName: "token", Value: u2, Class: ShapeBucketSlotPlain},
+				{FieldName: "idempotency_key", Value: u2, Class: ShapeBucketSlotPlain},
+				{FieldName: "authorization", Value: u2, Class: ShapeBucketSlotPlain},
+				{FieldName: "session_id", Value: u2, Class: ShapeBucketSlotPlain},
 			},
 		},
 	}
 
 	idx := buildPresenceTestIndex(t, true, 0, recs, nil, nil)
+	uNew := "550e8400-e29b-41d4-a716-446655440099"
 	live := []ShapeBucketSlot{
 		{FieldName: "payload", Value: `{"a":9}`, Class: ShapeBucketSlotUnsafe},
 		{FieldName: "trace_id", Value: "deadbeef1234", Class: ShapeBucketSlotPlain},
-		{FieldName: "x-request-id", Value: "550e8400-e29b-41d4-a716-446655440099", Class: ShapeBucketSlotPlain},
+		{FieldName: "x-request-id", Value: uNew, Class: ShapeBucketSlotPlain},
 		{FieldName: "redacted_col", Value: "other", Class: ShapeBucketSlotPlain},
 		{FieldName: "mixed_case", Value: "gamma", Class: ShapeBucketSlotPlain},
 		{FieldName: "mixed_uuid_first", Value: "charlie", Class: ShapeBucketSlotPlain},
 		{FieldName: "mixed_word_first", Value: "charlie", Class: ShapeBucketSlotPlain},
 		{FieldName: "case_sens_col", Value: "exactval", Class: ShapeBucketSlotPlain, CaseInsensitive: true}, // live asks CI on CS cohort
 		{FieldName: "clean_order", Value: "order-9999", Class: ShapeBucketSlotPlain},
+		{FieldName: "", Value: uNew, Class: ShapeBucketSlotPlain}, // even empty live field stays Unknown when recorded was trace_id
+		{FieldName: "nonce", Value: uNew, Class: ShapeBucketSlotPlain},
+		{FieldName: "request_id", Value: "sess:" + uNew, Class: ShapeBucketSlotPlain},
+		{FieldName: "span_id", Value: uNew, Class: ShapeBucketSlotPlain},
+		{FieldName: "token", Value: uNew, Class: ShapeBucketSlotPlain},
+		{FieldName: "idempotency_key", Value: uNew, Class: ShapeBucketSlotPlain},
+		{FieldName: "authorization", Value: uNew, Class: ShapeBucketSlotPlain},
+		{FieldName: "session_id", Value: uNew, Class: ShapeBucketSlotPlain},
 	}
 
 	pres := idx.ProbeSlotValuePresence(live, ShapeBucketQueryOpts{})
 	if !pres.Usable {
 		t.Fatalf("expected Usable=true")
 	}
-	for p := 0; p < 8; p++ {
+	for p := 0; p < len(live); p++ {
+		if p == 8 {
+			if pres.States[p] != ShapeBucketSlotPresenceAbsent {
+				t.Errorf("slot 8 (clean_order): got %v, want Absent", pres.States[p])
+			}
+			continue
+		}
 		if pres.States[p] != ShapeBucketSlotPresenceUnknown {
 			t.Errorf("slot %d (%s): got %v, want Unknown", p, live[p].FieldName, pres.States[p])
 		}
 	}
-	if pres.States[8] != ShapeBucketSlotPresenceAbsent {
-		t.Errorf("slot 8 (clean_order): got %v, want Absent", pres.States[8])
+
+	// Uniform hex hashing: 12-hex "123456789e15" must hash as string, not
+	// collide with the 24-digit decimal integer "123456789000000000000000".
+	hHex, okHex := CanonicalShapeBucketHash(ShapeBucketSlot{FieldName: "hex_id", Value: "123456789e15"})
+	hInt, okInt := CanonicalShapeBucketHash(ShapeBucketSlot{FieldName: "hex_id", Value: "123456789000000000000000"})
+	if !okHex || !okInt || hHex == hInt {
+		t.Fatalf("expected 12-hex 123456789e15 to hash distinctly from 24-digit integer: okHex=%v okInt=%v same=%v",
+			okHex, okInt, hHex == hInt)
 	}
 
 	// Undecided recording forces Usable=false (all Unknown).

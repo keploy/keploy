@@ -82,6 +82,10 @@ type ShapeBucketQueryOpts struct {
 	// positions when idx.AllAnswersHaveData is true (for example, open-test
 	// data-bearing writes sharing a staging-scoped D2 write index).
 	RefuseUnknownUUID bool
+	// AllowReadPresence opts a read index into ProbeSlotValuePresence ONLY for
+	// parsers that already refuse that read class on the slow path (never for
+	// parsers where the release answers such reads). Ignored by Query.
+	AllowReadPresence bool
 	// BaseDynamicOpts supplies shared-judge options (such as IsKnownValue,
 	// RecClearCount, LiveClearCount, MockReplay) for per-distinct-value date
 	// refusal checks and raw/embedded date fallback evaluation.
@@ -1348,20 +1352,58 @@ type ShapeBucketSlotPresenceResult struct {
 	HasRepresentative    bool
 }
 
-// ProbeSlotValuePresence reports, per slot on a WRITE ShapeBucketIndex, whether
-// each live value appears in at least one recording of the indexed shape
-// (Present / Absent / Unknown) in O(log N) RAM with zero disk I/O.
+func isShapeBucketWrappedSessionField(fieldName string) bool {
+	if fieldName == "" {
+		return false
+	}
+	low := strings.ToLower(strings.TrimSpace(fieldName))
+	if idx := strings.LastIndexAny(low, "./:"); idx >= 0 && idx+1 < len(low) {
+		low = low[idx+1:]
+	}
+	switch low {
+	case "session_id", "session-id", "sessionid", "sid":
+		return true
+	}
+	return false
+}
+
+// isShapeBucketUnsafeFieldForPresence reports whether slot carries an unsafe
+// field name that must stay Unknown in ProbeSlotValuePresence. Explicit
+// session-key fields (session_id / session-id / sessionid / sid) carrying a
+// wrapped structured ID (e.g. sess:<uuid>) are exempted; bare UUIDs and all
+// other unsafe fields (trace_id, span_id, request_id, nonce, token,
+// idempotency_key, authorization, correlation headers) stay Unknown.
+func isShapeBucketUnsafeFieldForPresence(slot ShapeBucketSlot) bool {
+	if !isShapeBucketUnsafeFieldName(slot.FieldName) {
+		return false
+	}
+	if isShapeBucketWrappedSessionField(slot.FieldName) && !slot.IsNullOrAbsent {
+		trimmed := strings.TrimSpace(slot.Value)
+		if !dynamicval.IsBareStructuredID(trimmed) && dynamicval.IsWrappedOrBareStructuredID(trimmed) {
+			return false
+		}
+	}
+	return true
+}
+
+// ProbeSlotValuePresence reports, per slot, whether each live value appears in
+// at least one recording of the indexed shape (Present / Absent / Unknown) in
+// O(log N) RAM with zero disk I/O.
 //
-// Reads are untouched: calling ProbeSlotValuePresence on a read index
-// (!idx.IsWrite) always returns Usable=false with all slots Unknown.
-// Slots that are dates, dropped for size, marked unsafe, mixed (case sensitivity
-// or UUID mixed with non-UUID), or non-hashable always return Unknown.
+// By default this runs on WRITE indexes only: calling it on a read index
+// (!idx.IsWrite) returns Usable=false with all slots Unknown unless the caller
+// explicitly opts in via opts.AllowReadPresence (strictly for parsers that
+// already refuse that read class on the slow path).
+// Slots that are dates, dropped for size, marked unsafe, carry unsafe field
+// names (except wrapped session IDs on session_id/sid), are mixed (case
+// sensitivity or UUID mixed with non-UUID), or are non-hashable always return
+// Unknown.
 func (idx *ShapeBucketIndex) ProbeSlotValuePresence(
 	liveSlots []ShapeBucketSlot,
 	opts ShapeBucketQueryOpts,
 ) ShapeBucketSlotPresenceResult {
 	states := make([]ShapeBucketSlotPresenceState, len(liveSlots))
-	if idx == nil || !idx.IsWrite || !idx.Complete || idx.Truncated || idx.HasVariableArity ||
+	if idx == nil || (!idx.IsWrite && !opts.AllowReadPresence) || !idx.Complete || idx.Truncated || idx.HasVariableArity ||
 		idx.NumRecs == 0 || len(idx.undecidedRecs) > 0 || len(liveSlots) != idx.NumSlots {
 		return ShapeBucketSlotPresenceResult{States: states}
 	}
@@ -1377,6 +1419,9 @@ func (idx *ShapeBucketIndex) ProbeSlotValuePresence(
 		if idx.posMixed != nil && p < len(idx.posMixed) && idx.posMixed[p] {
 			continue
 		}
+		if idx.posUnsafePresence != nil && p < len(idx.posUnsafePresence) && idx.posUnsafePresence[p] {
+			continue
+		}
 		if p >= len(idx.posIndexes) {
 			continue
 		}
@@ -1390,15 +1435,7 @@ func (idx *ShapeBucketIndex) ProbeSlotValuePresence(
 		if liveSl.Class == ShapeBucketSlotUnsafe || liveSl.Class == ShapeBucketSlotDate {
 			continue
 		}
-		preferUUID := idx.posPreferUUID != nil && p < len(idx.posPreferUUID) && idx.posPreferUUID[p]
-		if preferUUID {
-			// Correlation headers stay Unknown even if a structured ID appeared
-			// in recordings, while wrapped session/entity IDs (e.g. sess:<uuid>)
-			// remain probeable.
-			if dynamicval.IsCorrelationHeader(liveSl.FieldName) {
-				continue
-			}
-		} else if isShapeBucketUnsafeFieldName(liveSl.FieldName) {
+		if isShapeBucketUnsafeFieldForPresence(liveSl) {
 			continue
 		}
 		if !liveSl.IsNullOrAbsent && isShapeBucketRedactedSentinel(strings.TrimSpace(liveSl.Value)) {
