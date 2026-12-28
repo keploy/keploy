@@ -5629,6 +5629,71 @@ func TestGenericStrict_LargeUTF8BinaryEdgesReadsAndBoltBookmarks(t *testing.T) {
 			})
 		}
 
+		// Overlapping tests A and B with a mapping file and identical recorded
+		// payloads: B's recording is earlier and sits >10s from live clock while
+		// A's recording sits <=10s. Test A must not steal B's recording when
+		// promoting from unclearFits on either app-fit path (single or multi);
+		// A gets its own and B gets its own.
+		for _, tc := range []struct {
+			name        string
+			extraOwnRec bool
+		}{
+			{"overlapping_mapped_tests_single_app_fit", false},
+			{"overlapping_mapped_tests_multi_app_fit", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				recB := mkGenericBinaryMock("bolt-overlap-rec-b", recF, []byte("resp-B"), models.LifetimePerTest, true, recAt)
+				recB.TestModeInfo.Concurrent = true
+				recA1 := mkGenericBinaryMock("bolt-overlap-rec-a1", recF, []byte("resp-A1"), models.LifetimePerTest, true, recAt.Add(3*time.Second))
+				recA1.TestModeInfo.Concurrent = true
+				owners := map[string]string{
+					recB.Name:  "test-B",
+					recA1.Name: "test-A",
+				}
+				allMocks := []*models.Mock{recB, recA1}
+				if tc.extraOwnRec {
+					recA2 := mkGenericBinaryMock("bolt-overlap-rec-a2", recF, []byte("resp-A2"), models.LifetimePerTest, true, recAt.Add(3200*time.Millisecond))
+					recA2.TestModeInfo.Concurrent = true
+					owners[recA2.Name] = "test-A"
+					allMocks = append(allMocks, recA2)
+				}
+
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+					for _, m := range allMocks {
+						cp := m.DeepCopy()
+						if !visit(cp.Name, func() (*models.Mock, error) { return cp, nil }) {
+							break
+						}
+					}
+					return nil
+				})
+				mm.SetColdCacheOwnersWithSource(owners, nil, nil, false, true)
+				mm.SetMocksWithWindow(allMocks, nil, models.BaseTime, time.Now().Add(time.Hour))
+				mm.ServeExactTestConcurrent("test-A", nil, allMocks)
+
+				liveF := buildBoltWrite(recText, liveTS, "FB:kcwQ0002")
+				okA, respA, errA := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveF}, mm)
+				if errA != nil || !okA {
+					t.Fatalf("%s: test A expected serve, got ok=%v err=%v", tc.name, okA, errA)
+				}
+				if gotA := string(decodeMockRespBytes(t, respA)); gotA != "resp-A1" {
+					t.Fatalf("%s: test A must get its own resp-A1, not borrowed %q", tc.name, gotA)
+				}
+
+				// Now open test B with its own recording: B must still get resp-B.
+				mm.ServeExactTest("test-B", []*models.Mock{recB})
+				okB, respB, errB := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveF}, mm)
+				if errB != nil || !okB {
+					t.Fatalf("%s: test B expected serve, got ok=%v err=%v", tc.name, okB, errB)
+				}
+				if gotB := string(decodeMockRespBytes(t, respB)); gotB != "resp-B" {
+					t.Fatalf("%s: test B must get its own resp-B, got %q", tc.name, gotB)
+				}
+			})
+		}
+
 		// Negative control: when an earlier unused recording carries a genuinely
 		// different recorded timestamp (wrong clock distance), same-clock-distance
 		// ranking still picks the recording at the matching clock distance.
