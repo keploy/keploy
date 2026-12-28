@@ -524,15 +524,19 @@ func matchParsedTimestampsInZonePair(recTime, liveTime time.Time, fmtKind tsForm
 	return true
 }
 
+func matchNaiveParsedInZonePair(rWall, lWall time.Time, rFmt tsFormat, recAt, now time.Time, tol time.Duration, fieldName string, z1, z2 int) bool {
+	recTime := rezoneNaiveWall(rWall, fixedQuarterHourZone(z1))
+	liveTime := rezoneNaiveWall(lWall, fixedQuarterHourZone(z2))
+	return matchParsedTimestampsInZonePair(recTime, liveTime, rFmt, recAt, now, tol, fieldName)
+}
+
 func matchNaiveTimestampInZonePair(recVal, liveVal string, recAt, now time.Time, tol time.Duration, fieldName string, z1, z2 int) bool {
-	rLoc := fixedQuarterHourZone(z1)
-	lLoc := fixedQuarterHourZone(z2)
-	recTime, recFmt := parseTimestamp(recVal, rLoc)
-	liveTime, liveFmt := parseTimestamp(liveVal, lLoc)
+	rWall, recFmt := parseTimestamp(recVal, time.UTC)
+	lWall, liveFmt := parseTimestamp(liveVal, time.UTC)
 	if recFmt == tsFormatNone || recFmt != liveFmt || hasExplicitDateTimeZone(recFmt) {
 		return false
 	}
-	return matchParsedTimestampsInZonePair(recTime, liveTime, recFmt, recAt, now, tol, fieldName)
+	return matchNaiveParsedInZonePair(rWall, lWall, recFmt, recAt, now, tol, fieldName, z1, z2)
 }
 
 // matchNaiveTimestampWithZonePin evaluates a zone-less full datetime pair
@@ -584,7 +588,7 @@ func matchNaiveTimestampWithZonePin(recVal, liveVal string, recAt, now time.Time
 
 	// Cross-zone: if already pinned, ONLY the pinned (pz1, pz2) pair fits.
 	if pz1, pz2, pinned := pin.Pair(); pinned {
-		return matchNaiveTimestampInZonePair(recVal, liveVal, recAt, now, tol, fieldName, pz1, pz2)
+		return matchNaiveParsedInZonePair(rWall, lWall, rFmt, recAt, now, tol, fieldName, pz1, pz2)
 	}
 
 	// Unpinned cross-zone or DST transition: window/filter/expiry fields and
@@ -594,7 +598,7 @@ func matchNaiveTimestampWithZonePin(recVal, liveVal string, recAt, now time.Time
 	// IANA DST shift stays allowed without pinning.
 	if pinReadOnly || isWindowOrFilterClockFieldName(fieldName) {
 		if z1, z2, ok := matchPositiveOffsetLookbackNowPair(rWall, lWall, recAt, now, appZone, fieldName); ok &&
-			matchNaiveTimestampInZonePair(recVal, liveVal, recAt, now, tol, fieldName, z1, z2) {
+			matchNaiveParsedInZonePair(rWall, lWall, rFmt, recAt, now, tol, fieldName, z1, z2) {
 			return true
 		}
 		if appZoneOffsetUnchanged(appZone, recAt, now) {

@@ -113,14 +113,32 @@ func parseOptionalFracSec(s string, pos int) (int, int, bool) {
 	return nsec, end, true
 }
 
+// dateWithParsedZone builds a time.Time matching Go stdlib time.Parse zone
+// semantics: literal "Z" uses time.UTC directly; numeric offsets adopt
+// time.Local when time.Local has the same offset at that instant (preserving
+// Zone() names such as "UTC" on TZ=UTC or "IST" on TZ=Asia/Kolkata), and fall
+// back to fixedOffsetLocation(offSec) otherwise. Zero heap allocations for all
+// standard quarter-hour offsets.
+func dateWithParsedZone(y, mo, d, h, mi, sec, nsec, offSec int, isUTC bool) time.Time {
+	if isUTC {
+		return time.Date(y, time.Month(mo), d, h, mi, sec, nsec, time.UTC)
+	}
+	t := time.Date(y, time.Month(mo), d, h, mi, sec, nsec, fixedOffsetLocation(offSec))
+	tl := t.In(time.Local)
+	if _, localOff := tl.Zone(); localOff == offSec {
+		return tl
+	}
+	return t
+}
+
 // parseNumericZoneSuffix parses a numeric timezone offset matching Go's
 // "-07:00", "-0700", "-07", or (when allowZ is true) "Z".
-func parseNumericZoneSuffix(z string, allowZ, allowColon, allowCompact, allowShort bool) (*time.Location, bool) {
+func parseNumericZoneSuffix(z string, allowZ, allowColon, allowCompact, allowShort bool) (offSec int, isUTC bool, ok bool) {
 	if len(z) == 0 {
-		return nil, false
+		return 0, false, false
 	}
 	if allowZ && z == "Z" {
-		return time.UTC, true
+		return 0, true, true
 	}
 	var sign int
 	switch z[0] {
@@ -129,41 +147,41 @@ func parseNumericZoneSuffix(z string, allowZ, allowColon, allowCompact, allowSho
 	case '-':
 		sign = -1
 	default:
-		return nil, false
+		return 0, false, false
 	}
 	switch len(z) {
 	case 6:
 		if !allowColon || z[3] != ':' {
-			return nil, false
+			return 0, false, false
 		}
 		oh, ok1 := parseASCII2(z, 1)
 		om, ok2 := parseASCII2(z, 4)
 		// Go time.Parse allows offset hour up to 24 and minute up to 60.
 		if !ok1 || !ok2 || oh > 24 || om > 60 {
-			return nil, false
+			return 0, false, false
 		}
-		return fixedOffsetLocation(sign * (oh*3600 + om*60)), true
+		return sign * (oh*3600 + om*60), false, true
 	case 5:
 		if !allowCompact {
-			return nil, false
+			return 0, false, false
 		}
 		oh, ok1 := parseASCII2(z, 1)
 		om, ok2 := parseASCII2(z, 3)
 		if !ok1 || !ok2 || oh > 24 || om > 60 {
-			return nil, false
+			return 0, false, false
 		}
-		return fixedOffsetLocation(sign * (oh*3600 + om*60)), true
+		return sign * (oh*3600 + om*60), false, true
 	case 3:
 		if !allowShort {
-			return nil, false
+			return 0, false, false
 		}
 		oh, ok1 := parseASCII2(z, 1)
 		if !ok1 || oh > 24 {
-			return nil, false
+			return 0, false, false
 		}
-		return fixedOffsetLocation(sign * oh * 3600), true
+		return sign * oh * 3600, false, true
 	default:
-		return nil, false
+		return 0, false, false
 	}
 }
 
@@ -318,8 +336,8 @@ func parseISO8601Fast(s string, loc *time.Location) (time.Time, tsFormat) {
 		if cNext == 'z' {
 			return time.Date(y, time.Month(mo), d, h, mi, 0, 0, time.UTC), tsFormatRFC3339
 		}
-		if zloc, okZ := parseNumericZoneSuffix(z, true, true, true, true); okZ {
-			return time.Date(y, time.Month(mo), d, h, mi, 0, 0, zloc), tsFormatRFC3339
+		if offSec, isUTC, okZ := parseNumericZoneSuffix(z, true, true, true, true); okZ {
+			return dateWithParsedZone(y, mo, d, h, mi, 0, 0, offSec, isUTC), tsFormatRFC3339
 		}
 		return time.Time{}, tsFormatNone
 	}
@@ -349,8 +367,8 @@ func parseISO8601Fast(s string, loc *time.Location) (time.Time, tsFormat) {
 	if len(z) == 1 && (z[0] == 'Z' || (z[0] == 'z' && trailingLowerZ)) {
 		return time.Date(y, time.Month(mo), d, h, mi, sec, nsec, time.UTC), tsFormatRFC3339
 	}
-	if zloc, okZ := parseNumericZoneSuffix(z, false, true, true, true); okZ {
-		return time.Date(y, time.Month(mo), d, h, mi, sec, nsec, zloc), tsFormatRFC3339
+	if offSec, isUTC, okZ := parseNumericZoneSuffix(z, false, true, true, true); okZ {
+		return dateWithParsedZone(y, mo, d, h, mi, sec, nsec, offSec, isUTC), tsFormatRFC3339
 	}
 	return time.Time{}, tsFormatNone
 }
@@ -400,8 +418,8 @@ func parseSQLDateTimeFast(s string, loc *time.Location) (time.Time, tsFormat) {
 	tail := clean[pos:]
 	// Attached zone without leading space: "Z", "+07:00", "+0700", "+07".
 	if tail[0] != ' ' {
-		if zloc, okZ := parseNumericZoneSuffix(tail, true, true, true, true); okZ {
-			return time.Date(y, time.Month(mo), d, h, mi, sec, nsec, zloc), tsFormatSQLWithTZ
+		if offSec, isUTC, okZ := parseNumericZoneSuffix(tail, true, true, true, true); okZ {
+			return dateWithParsedZone(y, mo, d, h, mi, sec, nsec, offSec, isUTC), tsFormatSQLWithTZ
 		}
 		return time.Time{}, tsFormatNone
 	}
@@ -419,8 +437,8 @@ func parseSQLDateTimeFast(s string, loc *time.Location) (time.Time, tsFormat) {
 	// or Go time.String() / Ruby: " -0700 MST" or " -0700 -0700".
 	if rest[0] == '+' || rest[0] == '-' {
 		if sp := strings.IndexByte(rest, ' '); sp < 0 {
-			if zloc, okZ := parseNumericZoneSuffix(rest, false, true, true, false); okZ {
-				return time.Date(y, time.Month(mo), d, h, mi, sec, nsec, zloc), tsFormatSQLWithTZ
+			if offSec, isUTC, okZ := parseNumericZoneSuffix(rest, false, true, true, false); okZ {
+				return dateWithParsedZone(y, mo, d, h, mi, sec, nsec, offSec, isUTC), tsFormatSQLWithTZ
 			}
 			// Go's MST layout also accepts signed 0..23 hour tokens (e.g. "+05", "+3").
 			if isGoMSTSignedToken(rest) {

@@ -425,10 +425,57 @@ func assertParsedEqual(t testing.TB, s string, loc *time.Location) {
 	if !gotT.Equal(wantT) {
 		t.Fatalf("parseTimestamp(%q, %v) time=%v, legacy=%v (fmt=%v)", s, loc, gotT, wantT, gotFmt)
 	}
-	_, gotOff := gotT.Zone()
-	_, wantOff := wantT.Zone()
-	if gotOff != wantOff {
-		t.Fatalf("parseTimestamp(%q, %v) zoneOff=%d, legacy=%d (gotT=%v wantT=%v)", s, loc, gotOff, wantOff, gotT, wantT)
+	gotName, gotOff := gotT.Zone()
+	wantName, wantOff := wantT.Zone()
+	if gotOff != wantOff || gotName != wantName {
+		t.Fatalf("parseTimestamp(%q, %v) zone=(%q,%d), legacy=(%q,%d) (gotT=%v wantT=%v)", s, loc, gotName, gotOff, wantName, wantOff, gotT, wantT)
+	}
+}
+
+func TestParseTimestamp_ZoneNameParityWithLocalAndWriteAdmit(t *testing.T) {
+	// Verify numeric-offset zone names match Go time.Parse under the active
+	// process time.Local (e.g. TZ=UTC -> ("UTC",0), TZ=Asia/Kolkata ->
+	// ("IST",+19800)) so write_admit.go zone-name comparisons stay identical.
+	pairs := [][2]string{
+		{"2026-12-27T11:17:06Z", "2026-12-27T11:17:36+00:00"},
+		{"2026-12-27 11:17:06Z", "2026-12-27 11:17:36+00:00"},
+		{"2026-12-27 11:17:06 +0530 IST", "2026-12-28 11:17:06 +0530"},
+		{"2026-12-27T11:17:06+05:30", "2026-12-28T11:17:06+05:30"},
+		{"2026-12-27T11:17:06-05:00", "2026-12-28T11:17:06-05:00"},
+	}
+	for _, p := range pairs {
+		assertParsedEqual(t, p[0], time.UTC)
+		assertParsedEqual(t, p[1], time.UTC)
+	}
+	recAt := time.Date(2026, 12, 27, 11, 17, 6, 0, time.UTC)
+	now := recAt.Add(30 * time.Second)
+	for _, tc := range []struct {
+		rec, live string
+		recAt     time.Time
+		now       time.Time
+	}{
+		{"2026-12-27T11:17:06Z", "2026-12-27T11:17:36+00:00", recAt, now},
+		{"2026-12-27 11:17:06Z", "2026-12-27 11:17:36+00:00", recAt, now},
+		{"2026-12-27 11:17:06 +0530 IST", "2026-12-28 11:17:06 +0530", recAt, recAt.Add(24 * time.Hour)},
+	} {
+		// Compare fast parseTimestamp against legacy on write_admit's exact
+		// zone-name equality check.
+		rFast, _ := parseTimestamp(tc.rec, time.UTC)
+		lFast, _ := parseTimestamp(tc.live, time.UTC)
+		rLeg, _ := parseTimestampLegacy(tc.rec, time.UTC)
+		lLeg, _ := parseTimestampLegacy(tc.live, time.UTC)
+		rnF, roF := rFast.Zone()
+		lnF, loF := lFast.Zone()
+		rnL, roL := rLeg.Zone()
+		lnL, loL := lLeg.Zone()
+		fastSame := roF == loF && rnF == lnF
+		legSame := roL == loL && rnL == lnL
+		if fastSame != legSame {
+			t.Fatalf("zone-name match mismatch for (%q, %q): fast=(%q,%d vs %q,%d) legacy=(%q,%d vs %q,%d)",
+				tc.rec, tc.live, rnF, roF, lnF, loF, rnL, roL, lnL, loL)
+		}
+		_ = matchBareReceiptLockTableTime("locks.locked_at", tc.rec, tc.live, tc.recAt)
+		_ = matchBareReceiptClockTimestampDateOffset(tc.rec, tc.live, Options{RecordedAt: tc.recAt, Now: tc.now})
 	}
 }
 
