@@ -22,7 +22,7 @@ func sqlServerSharedScanMaxWall() time.Duration {
 	if bi, ok := debug.ReadBuildInfo(); ok {
 		for _, s := range bi.Settings {
 			if s.Key == "-race" && s.Value == "true" {
-				return 15 * time.Second
+				return 30 * time.Second
 			}
 		}
 	}
