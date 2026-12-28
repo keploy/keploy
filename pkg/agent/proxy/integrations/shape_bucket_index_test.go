@@ -21,6 +21,7 @@ import (
 // DynamicScopeKey, and WindowBackstop/WindowOffHeapPartitionedStreamer with
 // exact atomic load counters (Condition f).
 type shapeBucketTestDB struct {
+	MockMemDb
 	mu           sync.Mutex
 	kept         map[any]any
 	restageHooks map[any]func()
@@ -62,29 +63,6 @@ func newShapeBucketTestDB(mocks []*models.Mock) *shapeBucketTestDB {
 	}
 }
 
-func (d *shapeBucketTestDB) GetFilteredMocks() ([]*models.Mock, error)   { return nil, nil }
-func (d *shapeBucketTestDB) GetUnFilteredMocks() ([]*models.Mock, error) { return d.mocks, nil }
-func (d *shapeBucketTestDB) UpdateUnFilteredMock(_, _ *models.Mock) bool { return true }
-func (d *shapeBucketTestDB) DeleteFilteredMock(_ models.Mock) bool       { return true }
-func (d *shapeBucketTestDB) DeleteUnFilteredMock(_ models.Mock) bool     { return true }
-func (d *shapeBucketTestDB) GetSessionMocks() ([]*models.Mock, error)    { return nil, nil }
-func (d *shapeBucketTestDB) GetSessionMocksInWindow(_, _ time.Time) ([]*models.Mock, error) {
-	return nil, nil
-}
-func (d *shapeBucketTestDB) GetSessionScopedMocks() ([]*models.Mock, error) { return nil, nil }
-func (d *shapeBucketTestDB) GetStartupMocks() ([]*models.Mock, error)       { return nil, nil }
-func (d *shapeBucketTestDB) GetStartupMocksByKind(_ models.Kind) ([]*models.Mock, error) {
-	return nil, nil
-}
-func (d *shapeBucketTestDB) GetPerTestMocksInWindow(_, _ time.Time) ([]*models.Mock, error) {
-	return nil, nil
-}
-func (d *shapeBucketTestDB) GetMocksInWindow(_, _ time.Time) ([]*models.Mock, error) {
-	return nil, nil
-}
-func (d *shapeBucketTestDB) GetPerTestMocksInWindowByKind(_ models.Kind, _, _ time.Time) ([]*models.Mock, error) {
-	return nil, nil
-}
 func (d *shapeBucketTestDB) CurrentTestWindow() (time.Time, time.Time) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -384,8 +362,9 @@ func TestShapeBucketIndex_CondB_Rule0904PositionSafety(t *testing.T) {
 	}
 	dbRec := newShapeBucketTestDB(receiptMocks)
 	idxRec, _, err := GetOrBuildShapeBucketIndex(context.Background(), dbRec, ShapeBucketConfig{
-		Kind:  models.HTTP,
-		Shape: "condB-receipt",
+		Kind:    models.HTTP,
+		IsWrite: true,
+		Shape:   "condB-receipt",
 		Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
 			for _, m := range receiptMocks {
 				if !visit(m) {
@@ -1220,9 +1199,10 @@ func TestShapeBucketIndex_CondH_AppMintedUUIDReceiptCursorClaim(t *testing.T) {
 	db := newShapeBucketTestDB(mocks)
 	var stats ShapeBucketStats
 	cfg := ShapeBucketConfig{
-		Kind:  models.HTTP,
-		Shape: "condH-12k-uuid-receipt-write",
-		Stats: &stats,
+		Kind:    models.HTTP,
+		IsWrite: true,
+		Shape:   "condH-12k-uuid-receipt-write",
+		Stats:   &stats,
 		Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
 			for _, m := range mocks {
 				if !visit(m) {
@@ -1312,8 +1292,10 @@ func TestShapeBucketIndex_CondH_AppMintedUUIDReceiptCursorClaim(t *testing.T) {
 	}
 
 	// 3. Same write with data in the answer (RETURNING seq -> AnswerHasData=true):
-	// UUID slot stays SAFE -> fresh UUID refused O(1) with 0 loads!
-	dbRet := newShapeBucketTestDB(mocks)
+	//    (a) WITH A TEST OPEN: UUID slot stays SAFE -> fresh UUID refused O(1) with 0 loads!
+	dbRetOpen := newShapeBucketTestDB(mocks)
+	dbRetOpen.outsideView = false
+	dbRetOpen.openTest = "test-2"
 	cfgRet := cfg
 	cfgRet.Shape = "condH-12k-uuid-returning-write"
 	cfgRet.Stats = &ShapeBucketStats{}
@@ -1322,16 +1304,111 @@ func TestShapeBucketIndex_CondH_AppMintedUUIDReceiptCursorClaim(t *testing.T) {
 		ext.AnswerHasData = true
 		return ext
 	}
-	idxRet, _, err := GetOrBuildShapeBucketIndex(context.Background(), dbRet, cfgRet)
-	if err != nil || !idxRet.Complete || idxRet.PosUnsafe(0) {
-		t.Fatalf("returning write build: err=%v complete=%v pos0Unsafe=%v", err, idxRet != nil && idxRet.Complete, idxRet != nil && idxRet.PosUnsafe(0))
+	idxRetOpen, _, err := GetOrBuildShapeBucketIndex(context.Background(), dbRetOpen, cfgRet)
+	if err != nil || !idxRetOpen.Complete || idxRetOpen.PosUnsafe(0) {
+		t.Fatalf("returning open-test write build: err=%v complete=%v pos0Unsafe=%v", err, idxRetOpen != nil && idxRetOpen.Complete, idxRetOpen != nil && idxRetOpen.PosUnsafe(0))
 	}
-	qRet := idxRet.Query([]ShapeBucketSlot{
+	qRetOpen := idxRetOpen.Query([]ShapeBucketSlot{
 		{FieldName: "id", Value: "880e8400-e29b-41d4-a716-000000000001", Class: ShapeBucketSlotUUID},
 		{FieldName: "amount", Value: "42.50"},
 		{FieldName: "name", Value: "widget"},
 	}, ShapeBucketQueryOpts{})
-	if !qRet.NeverRecorded || dbRet.singleLoads.Load() != 0 {
-		t.Fatalf("data-bearing RETURNING write with new UUID must refuse O(1) with 0 loads: got %+v loads=%d", qRet, dbRet.singleLoads.Load())
+	if !qRetOpen.NeverRecorded || dbRetOpen.singleLoads.Load() != 0 {
+		t.Fatalf("data-bearing RETURNING write in open test with new UUID must refuse O(1) with 0 loads: got %+v loads=%d", qRetOpen, dbRetOpen.singleLoads.Load())
+	}
+
+	//    (b) BETWEEN TESTS (OutsideTestView=true): UUID is UNSAFE; PresentPauseOnly=true
+	//        hands out ONLY unused recordings in the PRESENT pause (never steals another
+	//        pause; none left -> won=false -> refused), while a second changed value
+	//        (amount=99.99) still refuses O(1) with 0 loads!
+	pause0TS := baseTS
+	pause1TS := baseTS.Add(10 * time.Minute)
+	pMocks := []*models.Mock{
+		makeTestRecMock("p0-0", pause0TS, map[string]string{"id": "550e8400-e29b-41d4-a716-000000000001", "amount": "42.50", "name": "widget"}),
+		makeTestRecMock("p0-1", pause0TS.Add(time.Second), map[string]string{"id": "550e8400-e29b-41d4-a716-000000000002", "amount": "42.50", "name": "widget"}),
+		makeTestRecMock("p1-0", pause1TS, map[string]string{"id": "550e8400-e29b-41d4-a716-000000000003", "amount": "42.50", "name": "widget"}),
+	}
+	dbRetGap := newShapeBucketTestDB(pMocks)
+	dbRetGap.outsideView = true
+	dbRetGap.hasPause = true
+	dbRetGap.curPause = 0
+	dbRetGap.sched = &models.WindowSchedule{
+		Tests: []models.TestTimeWindow{
+			{Name: "t1", Start: baseTS.Add(5 * time.Minute), End: baseTS.Add(6 * time.Minute)},
+		},
+	}
+	cfgRetGap := cfgRet
+	cfgRetGap.Shape = "condH-gap-returning-present-pause"
+	cfgRetGap.Stream = func(_ context.Context, visit func(*models.Mock) bool) error {
+		for _, m := range pMocks {
+			if !visit(m) {
+				break
+			}
+		}
+		return nil
+	}
+	idxRetGap, _, err := GetOrBuildShapeBucketIndex(context.Background(), dbRetGap, cfgRetGap)
+	if err != nil || !idxRetGap.Complete || !idxRetGap.PosUnsafe(0) || idxRetGap.PosUnsafe(1) {
+		t.Fatalf("returning gap write build: err=%v complete=%v pos0Unsafe=%v pos1Unsafe=%v",
+			err, idxRetGap != nil && idxRetGap.Complete, idxRetGap != nil && idxRetGap.PosUnsafe(0), idxRetGap != nil && idxRetGap.PosUnsafe(1))
+	}
+	gapLive := []ShapeBucketSlot{
+		{FieldName: "id", Value: "990e8400-e29b-41d4-a716-000000000099", Class: ShapeBucketSlotUUID},
+		{FieldName: "amount", Value: "42.50"},
+		{FieldName: "name", Value: "widget"},
+	}
+	gapOpts := ShapeBucketQueryOpts{CurPause: 0, HasCurPause: true, PresentPauseOnly: true}
+	qGap := idxRetGap.Query(gapLive, gapOpts)
+	if qGap.NeverRecorded || len(qGap.Candidates) != 2 {
+		t.Fatalf("expected exactly 2 present-pause candidates (not p1-0), got %+v", qGap)
+	}
+	var gotGapNames []string
+	for call := 0; call < 3; call++ {
+		won, _, cerr := idxRetGap.ClaimNextOrdered(context.Background(), qGap.BucketSig, gapLive, gapOpts, nil,
+			func(_ uint32, name string, _ ShapeBucketRecMeta) (ShapeBucketClaimStatus, error) {
+				gotGapNames = append(gotGapNames, name)
+				return ShapeBucketClaimWon, nil
+			})
+		if cerr != nil {
+			t.Fatalf("call %d err: %v", call, cerr)
+		}
+		if call < 2 && !won {
+			t.Fatalf("call %d expected present-pause claim", call)
+		}
+		if call == 2 && won {
+			t.Fatalf("call 2 must NOT steal p1-0 from another pause")
+		}
+	}
+	if len(gotGapNames) != 2 || gotGapNames[0] != "p0-0" || gotGapNames[1] != "p0-1" {
+		t.Fatalf("expected [p0-0 p0-1] in recorded order, got %v", gotGapNames)
+	}
+	// Second changed value (amount=99.99) next to new UUID between tests -> O(1) NeverRecorded!
+	qGapBadAmt := idxRetGap.Query([]ShapeBucketSlot{
+		{FieldName: "id", Value: "990e8400-e29b-41d4-a716-000000000099", Class: ShapeBucketSlotUUID},
+		{FieldName: "amount", Value: "99.99"},
+		{FieldName: "name", Value: "widget"},
+	}, gapOpts)
+	if !qGapBadAmt.NeverRecorded {
+		t.Fatalf("second changed value next to new UUID between tests must refuse O(1): got %+v", qGapBadAmt)
+	}
+
+	//    (c) Answer ECHOES request ID (ShapeBucketRecEchoesID) between tests:
+	//        UUID stays SAFE -> fresh UUID refused O(1) with 0 loads!
+	dbEcho := newShapeBucketTestDB(pMocks)
+	dbEcho.outsideView = true
+	cfgEcho := cfgRetGap
+	cfgEcho.Shape = "condH-gap-echo-id-write"
+	cfgEcho.Extract = func(m *models.Mock) ShapeBucketExtracted {
+		ext := cfgRet.Extract(m)
+		ext.Flags |= ShapeBucketRecEchoesID
+		return ext
+	}
+	idxEcho, _, err := GetOrBuildShapeBucketIndex(context.Background(), dbEcho, cfgEcho)
+	if err != nil || !idxEcho.Complete || idxEcho.PosUnsafe(0) {
+		t.Fatalf("echo-id write build: err=%v complete=%v pos0Unsafe=%v", err, idxEcho != nil && idxEcho.Complete, idxEcho != nil && idxEcho.PosUnsafe(0))
+	}
+	qEcho := idxEcho.Query(gapLive, ShapeBucketQueryOpts{})
+	if !qEcho.NeverRecorded {
+		t.Fatalf("write whose answer echoes request ID must refuse new UUID O(1) even between tests: got %+v", qEcho)
 	}
 }

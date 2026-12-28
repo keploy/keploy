@@ -65,6 +65,10 @@ const (
 	ShapeBucketRecConfig
 	ShapeBucketRecOpenAtStop
 	ShapeBucketRecOwnedByOpenTest
+	// ShapeBucketRecEchoesID marks a recording whose answer repeats/echoes the
+	// request ID (e.g. "wrote-<uuid>"); a changed UUID never matches it even
+	// on writes between tests.
+	ShapeBucketRecEchoesID
 )
 
 // ShapeBucketExtracted holds the per-recording fields extracted once during
@@ -148,6 +152,15 @@ const (
 type ShapeBucketConfig struct {
 	Kind    models.Kind
 	SubKind uint8
+	// IsWrite distinguishes write shapes from read shapes for UUID safety:
+	//   - Reads (!IsWrite): UUID is SAFE in every state (refused O(1)).
+	//   - Writes (IsWrite) with a test open (!OutsideTestView): UUID is SAFE
+	//     when answers carry data, UNSAFE when answers are bare receipts.
+	//   - Writes (IsWrite) between tests (OutsideTestView): UUID is UNSAFE
+	//     (both bare receipts and data-bearing RETURNING/generated-id writes
+	//     use the cursor in the present pause) unless every recording in the
+	//     cohort echoes the request ID (ShapeBucketRecEchoesID).
+	IsWrite bool
 	// Shape is the canonical protocol shape key (method/op/route/table/collection
 	// plus noise/redaction/proven flags). Must NEVER contain a pointer (%p) or
 	// per-call live value.
@@ -191,6 +204,7 @@ type ShapeBucketIndex struct {
 	Truncated          bool
 	HasVariableArity   bool
 	AllAnswersHaveData bool
+	UUIDSafeInView     bool
 	NumSlots           int
 	NumRecs            int
 
@@ -282,12 +296,13 @@ func (idx *ShapeBucketIndex) PosIsDate(p int) bool {
 
 // ShapeBucketQueryOpts parameterizes one live lookup against ShapeBucketIndex.
 type ShapeBucketQueryOpts struct {
-	Now            time.Time
-	AppZone        *time.Location
-	LoginHash      uint64
-	CurPause       int
-	HasCurPause    bool
-	ExcludeOutside bool
+	Now              time.Time
+	AppZone          *time.Location
+	LoginHash        uint64
+	CurPause         int
+	HasCurPause      bool
+	PresentPauseOnly bool
+	ExcludeOutside   bool
 	// DynamicOpts, when provided with RecordedAt set per candidate, is used
 	// only for raw/embedded date fallback evaluation.
 	BaseDynamicOpts dynamicval.Options
@@ -338,14 +353,15 @@ const (
 // shapeBucketRankKey is a pure value key (zero pointers, zero raw live dates)
 // for a Layer-2 date-ordered giant-bucket claim entry.
 type shapeBucketRankKey struct {
-	bucketSig    [32]byte
-	liveDateHash uint64
-	liveDayUTC   int32
-	appZoneKey   string
-	loginHash    uint64
-	curPause     int16
-	hasCurPause  bool
-	excludeOut   bool
+	bucketSig        [32]byte
+	liveDateHash     uint64
+	liveDayUTC       int32
+	appZoneKey       string
+	loginHash        uint64
+	curPause         int16
+	hasCurPause      bool
+	presentPauseOnly bool
+	excludeOut       bool
 }
 
 type shapeBucketRankEntry struct {
@@ -664,11 +680,12 @@ func shapeBucketValueHasDateHint(s string) bool {
 	return false
 }
 
-// isShapeBucketSlotSafe enforces Condition (a) and Condition (b): returns
-// (safe, sawUUID). Any slot the shared judge allows to differ (measured values,
-// counters, dates, opaque tokens, redacted placeholders, or UUIDs on
-// receipt-only / data-free cohorts) returns safe=false.
-func isShapeBucketSlotSafe(slot ShapeBucketSlot, answerHasData bool) (safe bool, sawUUID bool) {
+// isShapeBucketSlotSafe enforces Condition (a), Condition (b), and UUID view
+// safety: returns (safe, sawUUID). uuidSafeInView is true for reads in every
+// state, for data-bearing writes with a test open, and for writes whose answers
+// echo the request ID; false for bare-receipt writes and for non-echoing writes
+// between tests.
+func isShapeBucketSlotSafe(slot ShapeBucketSlot, uuidSafeInView bool) (safe bool, sawUUID bool) {
 	if slot.Class == ShapeBucketSlotUnsafe || slot.Class == ShapeBucketSlotDate {
 		return false, false
 	}
@@ -693,7 +710,7 @@ func isShapeBucketSlotSafe(slot ShapeBucketSlot, answerHasData bool) (safe bool,
 	}
 	isUUID := slot.Class == ShapeBucketSlotUUID || dynamicval.IsUUID(trimmed) || dynamicval.IsUUIDNoDash(trimmed)
 	if isUUID {
-		if !answerHasData {
+		if !uuidSafeInView {
 			return false, true
 		}
 		return true, true
@@ -703,7 +720,7 @@ func isShapeBucketSlotSafe(slot ShapeBucketSlot, answerHasData bool) (safe bool,
 		dynamicval.IsHighEntropyOpaqueToken(trimmed) || dynamicval.IsBase64Token(trimmed) {
 		return false, false
 	}
-	if !answerHasData && (dynamicval.IsObjectID(trimmed) || dynamicval.IsHexID(trimmed)) {
+	if !uuidSafeInView && (dynamicval.IsObjectID(trimmed) || dynamicval.IsHexID(trimmed)) {
 		return false, true
 	}
 	// Epoch seconds/millis/nanos near modern clocks (10..19 digits starting with 16..20).
@@ -925,22 +942,25 @@ func shapeBucketViewShapeKey(db MockMemDb, cfg ShapeBucketConfig) string {
 	b.WriteString(cfg.ViewTag)
 	b.WriteString("\x00ds=")
 	b.WriteString(dynScope)
-	fmt.Fprintf(&b, "\x00ws=%d\x00we=%d\x00out=%v", ws, we, outsideView)
+	fmt.Fprintf(&b, "\x00ws=%d\x00we=%d\x00out=%v\x00w=%v", ws, we, outsideView, cfg.IsWrite)
 	return b.String()
 }
 
 // shapeBucketBuilder accumulates compact value-only structures during the
 // singleflight leader pass and finalizes into an immutable *ShapeBucketIndex.
 type shapeBucketBuilder struct {
-	curPause   int
-	sched      *models.WindowSchedule
-	hasSched   bool
-	baseUnix   int64
-	hasBase    bool
-	numSlots   int
-	hasSlots   bool
-	varArity   bool
-	allHasData bool
+	curPause    int
+	sched       *models.WindowSchedule
+	hasSched    bool
+	isWrite     bool
+	outsideView bool
+	baseUnix    int64
+	hasBase     bool
+	numSlots    int
+	hasSlots    bool
+	varArity    bool
+	allHasData  bool
+	allEchoID   bool
 
 	nameSlab   []byte
 	recs       []ShapeBucketRecMeta
@@ -959,14 +979,36 @@ type shapeBucketBuilder struct {
 	totalBytes     int64
 }
 
-func newShapeBucketBuilder(db MockMemDb) *shapeBucketBuilder {
+func newShapeBucketBuilder(db MockMemDb, isWrite bool) *shapeBucketBuilder {
 	curPause, sched, hasSched := CurrentPauseIndex(db)
-	return &shapeBucketBuilder{
-		curPause:   curPause,
-		sched:      sched,
-		hasSched:   hasSched,
-		allHasData: true,
+	outsideView := OutsideTestView(db)
+	if sv, ok := SequenceViewOf(db); ok && sv.Test != "" {
+		outsideView = false
 	}
+	return &shapeBucketBuilder{
+		curPause:    curPause,
+		sched:       sched,
+		hasSched:    hasSched,
+		isWrite:     isWrite,
+		outsideView: outsideView,
+		allHasData:  true,
+		allEchoID:   true,
+	}
+}
+
+func (b *shapeBucketBuilder) uuidSafeNow() bool {
+	if !b.isWrite {
+		// Reads: UUID is SAFE in every state (between tests and test open).
+		return true
+	}
+	if b.outsideView {
+		// Writes between tests: UUID is UNSAFE (uses present-pause cursor)
+		// unless every recording in the cohort echoes the request ID.
+		return b.allEchoID
+	}
+	// Writes with a test open: UUID is SAFE when answers carry data, UNSAFE
+	// when answers are bare receipts.
+	return b.allHasData
 }
 
 func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) {
@@ -1000,6 +1042,9 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) {
 		flags |= ShapeBucketRecHasData
 	} else {
 		b.allHasData = false
+	}
+	if flags&ShapeBucketRecEchoesID == 0 {
+		b.allEchoID = false
 	}
 	b.recs = append(b.recs, ShapeBucketRecMeta{
 		NameOff:    nameOff,
@@ -1076,7 +1121,7 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) {
 		if b.posUnsafe[p] {
 			continue
 		}
-		safe, sawUUID := isShapeBucketSlotSafe(sl, ext.AnswerHasData && b.allHasData)
+		safe, sawUUID := isShapeBucketSlotSafe(sl, b.uuidSafeNow())
 		if sawUUID {
 			b.posSawUUID[p] = true
 		}
@@ -1117,9 +1162,10 @@ func (b *shapeBucketBuilder) flushDeltaBytes() int64 {
 }
 
 func (b *shapeBucketBuilder) finalize(complete, truncated bool) *ShapeBucketIndex {
-	// Condition (b): if ANY recording in the cohort had a data-free/receipt-only
-	// answer, retroactively downgrade any position that saw a UUID/ID token.
-	if !b.allHasData {
+	// Condition (b) + UUID view safety: retroactively downgrade any position
+	// that saw a UUID/ID token when uuidSafeNow() became false mid-cohort.
+	uuidSafe := b.uuidSafeNow()
+	if !uuidSafe {
 		for p := 0; p < b.numSlots; p++ {
 			if b.posSawUUID[p] && !b.posUnsafe[p] {
 				b.posUnsafe[p] = true
@@ -1197,6 +1243,7 @@ func (b *shapeBucketBuilder) finalize(complete, truncated bool) *ShapeBucketInde
 		Truncated:          truncated,
 		HasVariableArity:   b.varArity,
 		AllAnswersHaveData: b.allHasData,
+		UUIDSafeInView:     uuidSafe,
 		NumSlots:           b.numSlots,
 		NumRecs:            len(recs),
 		baseUnixSec:        b.baseUnix,
@@ -1353,7 +1400,7 @@ func GetOrBuildShapeBucketIndex(ctx context.Context, db MockMemDb, cfg ShapeBuck
 		if cfg.Stats != nil {
 			cfg.Stats.Builds.Add(1)
 		}
-		leaderBuilder = newShapeBucketBuilder(db)
+		leaderBuilder = newShapeBucketBuilder(db, cfg.IsWrite)
 		batchCount := 0
 		sawRawMocks := 0
 		truncated := false
@@ -1497,7 +1544,7 @@ func (idx *ShapeBucketIndex) Query(liveSlots []ShapeBucketSlot, opts ShapeBucket
 		liveSl := liveSlots[p]
 		// Apply the same Condition (a)/(b) safety check on the live slot so an
 		// uncertain or dynamic live value never triggers a false refusal.
-		safe, _ := isShapeBucketSlotSafe(liveSl, idx.AllAnswersHaveData)
+		safe, _ := isShapeBucketSlotSafe(liveSl, idx.UUIDSafeInView)
 		if !safe {
 			continue
 		}
@@ -1512,7 +1559,7 @@ func (idx *ShapeBucketIndex) Query(liveSlots []ShapeBucketSlot, opts ShapeBucket
 				return ShapeBucketQueryResult{NeverRecorded: true}
 			}
 			// Must still inspect undecided recordings (never falsely refuse).
-			cands := idx.filterVisibleRecs(idx.undecidedRecs, opts.ExcludeOutside)
+			cands := idx.filterVisibleRecs(idx.undecidedRecs, opts)
 			if len(cands) == 0 {
 				return ShapeBucketQueryResult{NeverRecorded: true}
 			}
@@ -1545,7 +1592,7 @@ func (idx *ShapeBucketIndex) Query(liveSlots []ShapeBucketSlot, opts ShapeBucket
 		}
 		all := make([]uint32, 0, idx.NumRecs)
 		for i := 0; i < idx.NumRecs; i++ {
-			if opts.ExcludeOutside && idx.recs[i].Flags&ShapeBucketRecOutside != 0 {
+			if !idx.recMatchesOpts(uint32(i), opts) {
 				continue
 			}
 			all = append(all, uint32(i))
@@ -1578,8 +1625,8 @@ func (idx *ShapeBucketIndex) Query(liveSlots []ShapeBucketSlot, opts ShapeBucket
 	if len(idx.undecidedRecs) > 0 {
 		cur = unionSortedUint32(cur, idx.undecidedRecs)
 	}
-	if opts.ExcludeOutside {
-		cur = idx.filterVisibleRecs(cur, true)
+	if opts.ExcludeOutside || (opts.PresentPauseOnly && opts.HasCurPause && opts.CurPause >= 0) {
+		cur = idx.filterVisibleRecs(cur, opts)
 	}
 	if len(cur) == 0 {
 		return ShapeBucketQueryResult{NeverRecorded: true}
@@ -1598,13 +1645,27 @@ func (idx *ShapeBucketIndex) Query(liveSlots []ShapeBucketSlot, opts ShapeBucket
 	return res
 }
 
-func (idx *ShapeBucketIndex) filterVisibleRecs(in []uint32, excludeOutside bool) []uint32 {
-	if !excludeOutside {
+func (idx *ShapeBucketIndex) recMatchesOpts(ri uint32, opts ShapeBucketQueryOpts) bool {
+	if int(ri) >= len(idx.recs) {
+		return false
+	}
+	r := idx.recs[ri]
+	if opts.ExcludeOutside && r.Flags&ShapeBucketRecOutside != 0 {
+		return false
+	}
+	if opts.PresentPauseOnly && opts.HasCurPause && opts.CurPause >= 0 && int(r.PauseIdx) != opts.CurPause {
+		return false
+	}
+	return true
+}
+
+func (idx *ShapeBucketIndex) filterVisibleRecs(in []uint32, opts ShapeBucketQueryOpts) []uint32 {
+	if !opts.ExcludeOutside && (!opts.PresentPauseOnly || !opts.HasCurPause || opts.CurPause < 0) {
 		return in
 	}
 	var out []uint32
 	for _, ri := range in {
-		if int(ri) < len(idx.recs) && idx.recs[ri].Flags&ShapeBucketRecOutside == 0 {
+		if idx.recMatchesOpts(ri, opts) {
 			out = append(out, ri)
 		}
 	}
@@ -1765,7 +1826,7 @@ func (idx *ShapeBucketIndex) buildRankEntryCandidates(liveSlots []ShapeBucketSlo
 			continue
 		}
 		liveSl := liveSlots[p]
-		safe, _ := isShapeBucketSlotSafe(liveSl, idx.AllAnswersHaveData)
+		safe, _ := isShapeBucketSlotSafe(liveSl, idx.UUIDSafeInView)
 		if !safe {
 			continue
 		}
@@ -1779,7 +1840,7 @@ func (idx *ShapeBucketIndex) buildRankEntryCandidates(liveSlots []ShapeBucketSlo
 			if len(idx.undecidedRecs) == 0 {
 				return nil
 			}
-			return idx.filterVisibleRecs(idx.undecidedRecs, opts.ExcludeOutside)
+			return idx.filterVisibleRecs(idx.undecidedRecs, opts)
 		}
 		ranges = append(ranges, matchedRange{recIdxs: pi.recIdxs[lo:hi]})
 	}
@@ -1788,7 +1849,7 @@ func (idx *ShapeBucketIndex) buildRankEntryCandidates(liveSlots []ShapeBucketSlo
 	if len(ranges) == 0 {
 		cur = make([]uint32, 0, idx.NumRecs)
 		for i := 0; i < idx.NumRecs; i++ {
-			if opts.ExcludeOutside && idx.recs[i].Flags&ShapeBucketRecOutside != 0 {
+			if !idx.recMatchesOpts(uint32(i), opts) {
 				continue
 			}
 			cur = append(cur, uint32(i))
@@ -1804,8 +1865,8 @@ func (idx *ShapeBucketIndex) buildRankEntryCandidates(liveSlots []ShapeBucketSlo
 		if len(idx.undecidedRecs) > 0 {
 			cur = unionSortedUint32(cur, idx.undecidedRecs)
 		}
-		if opts.ExcludeOutside {
-			cur = idx.filterVisibleRecs(cur, true)
+		if opts.ExcludeOutside || (opts.PresentPauseOnly && opts.HasCurPause && opts.CurPause >= 0) {
+			cur = idx.filterVisibleRecs(cur, opts)
 		}
 		cp := make([]uint32, len(cur))
 		copy(cp, cur)
@@ -1829,14 +1890,15 @@ func (idx *ShapeBucketIndex) getOrBuildRankEntry(
 		curPause = int16(opts.CurPause)
 	}
 	rk := shapeBucketRankKey{
-		bucketSig:    bucketSig,
-		liveDateHash: ldHash,
-		liveDayUTC:   liveDay,
-		appZoneKey:   appZoneValueKey(opts.AppZone, opts.Now),
-		loginHash:    opts.LoginHash,
-		curPause:     curPause,
-		hasCurPause:  opts.HasCurPause,
-		excludeOut:   opts.ExcludeOutside,
+		bucketSig:        bucketSig,
+		liveDateHash:     ldHash,
+		liveDayUTC:       liveDay,
+		appZoneKey:       appZoneValueKey(opts.AppZone, opts.Now),
+		loginHash:        opts.LoginHash,
+		curPause:         curPause,
+		hasCurPause:      opts.HasCurPause,
+		presentPauseOnly: opts.PresentPauseOnly,
+		excludeOut:       opts.ExcludeOutside,
 	}
 
 	idx.rankMu.Lock()
