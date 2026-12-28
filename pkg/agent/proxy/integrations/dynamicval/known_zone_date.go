@@ -91,12 +91,18 @@ func SameClockDateInKnownZones(recVal, liveVal string, opts Options) bool {
 	if opts.RecordedAt.IsZero() || opts.Now.IsZero() {
 		return true
 	}
+	if strings.TrimSpace(recVal) == strings.TrimSpace(liveVal) {
+		return true
+	}
 	rt, lt, ok := parseCalendarDayPair(recVal, liveVal)
 	if !ok {
 		return true
 	}
+	if rt.Equal(lt) {
+		return true
+	}
 	if opts.AppZone == nil {
-		return strings.TrimSpace(recVal) == strings.TrimSpace(liveVal) || SameClockDistance(recVal, liveVal, opts)
+		return SameClockDistance(recVal, liveVal, opts)
 	}
 	ry, rm, rd := opts.RecordedAt.In(opts.AppZone).Date()
 	ny, nm, nd := opts.Now.In(opts.AppZone).Date()
