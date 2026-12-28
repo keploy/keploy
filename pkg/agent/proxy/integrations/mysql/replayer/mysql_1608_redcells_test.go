@@ -3,6 +3,7 @@ package replayer_test
 import (
 	"context"
 	"crypto/md5"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -435,4 +436,141 @@ func containsBytes(haystack, needle string) bool {
 		}
 	}
 	return false
+}
+
+// TestMySQL_ClassJ_StreamLoadErrorAndCancelNeverPublishPartialIndex verifies
+// that a transient load error or cancelled context while streaming recordings
+// for ShapeBucketIndex aborts the build without publishing a partial index
+// (no false NeverRecorded refusal on subsequent calls).
+func TestMySQL_ClassJ_StreamLoadErrorAndCancelNeverPublishPartialIndex(t *testing.T) {
+	recBase := time.Date(2026, 12, 27, 17, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 28, 17, 0, 0, 0, time.UTC)
+
+	const total = 300
+	makeMocks := func() ([]*models.Mock, []string) {
+		all := make([]*models.Mock, 0, total)
+		names := make([]string, 0, total)
+		for i := 0; i < total; i++ {
+			name := fmt.Sprintf("clsj-%03d", i)
+			q := fmt.Sprintf("SELECT value FROM own WHERE id='%s' AND made<'2026-12-27'", kitStartUUID(3000001+i))
+			m := mkCountedSelectQueryMock(name, q, fmt.Sprintf("own-clsj-%03d", i), recBase.Add(time.Duration(i)*time.Millisecond), int64(i+1))
+			m.Spec.Metadata["database"] = "shop"
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			all = append(all, m)
+			names = append(names, name)
+		}
+		return all, names
+	}
+
+	t.Run("load_error_aborts_build_no_false_never_recorded", func(t *testing.T) {
+		all, names := makeMocks()
+		var failBuild atomic.Bool
+		failBuild.Store(true)
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "T1", Start: recBase.Add(-10 * time.Second), End: recBase.Add(-5 * time.Second)},
+		})
+		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			for idx, m := range all {
+				mc := m
+				i := idx
+				if !visit(mc.Name, func() (*models.Mock, error) {
+					if i == 150 && failBuild.Load() {
+						return nil, errors.New("injected transient disk load error")
+					}
+					return mc, nil
+				}) {
+					return nil
+				}
+			}
+			return nil
+		})
+		mm.SetMocksWithWindow(nil, all, models.BaseTime, recBase.Add(time.Hour))
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+		mm.ServeExactTest("T1", nil)
+		mm.ReleaseExactTest("T1", recBase.Add(-5*time.Second))
+		mm.ServeExactPool("gap1", names)
+
+		// Row 200 sits after the failed mock 150. While failBuild is true on
+		// call 1, every build attempt aborts cleanly (0 Query calls, SlowPath
+		// answers row 200 without publishing a partial index). Once failBuild
+		// clears before call 2, the index builds completely and answers row 200.
+		liveSQL := fmt.Sprintf("SELECT value FROM own WHERE id='%s' AND made<'2026-12-28'", kitStartUUID(3000001+200))
+		for call := 1; call <= 2; call++ {
+			if call == 2 {
+				failBuild.Store(false)
+			}
+			qBefore := replayer.MySQLShapeBucketQueryCallsForTest()
+			req, dc := mkPauseQueryLive(liveSQL)
+			dc.Database = "shop"
+			resp, ok, miss, err := replayer.MatchForTest(context.Background(), zap.NewNop(), req, mm, dc)
+			if err != nil || !ok || resp == nil {
+				t.Fatalf("call %d: row 200 must be answered (no partial index NeverRecorded), got ok=%v err=%v miss=%s", call, ok, err, miss)
+			}
+			if got := fmt.Sprintf("%v", resp); !containsBytes(got, "own-clsj-200") {
+				t.Fatalf("call %d: got %s want own-clsj-200", call, got)
+			}
+			qDelta := replayer.MySQLShapeBucketQueryCallsForTest() - qBefore
+			if call == 1 && qDelta != 0 {
+				t.Fatalf("call 1: expected aborted build (0 Query calls), got %d", qDelta)
+			}
+			if call == 2 && qDelta == 0 {
+				t.Fatalf("call 2: expected rebuilt complete index (Query calls > 0), got 0")
+			}
+		}
+	})
+
+	t.Run("cancelled_ctx_aborts_build_no_partial_index", func(t *testing.T) {
+		all, names := makeMocks()
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "T1", Start: recBase.Add(-10 * time.Second), End: recBase.Add(-5 * time.Second)},
+		})
+		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			for _, m := range all {
+				mc := m
+				if !visit(mc.Name, func() (*models.Mock, error) { return mc, nil }) {
+					return nil
+				}
+			}
+			return nil
+		})
+		mm.SetMocksWithWindow(nil, all, models.BaseTime, recBase.Add(time.Hour))
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+		mm.ServeExactTest("T1", nil)
+		mm.ReleaseExactTest("T1", recBase.Add(-5*time.Second))
+		mm.ServeExactPool("gap1", names)
+
+		liveSQL := fmt.Sprintf("SELECT value FROM own WHERE id='%s' AND made<'2026-12-28'", kitStartUUID(3000001+200))
+		cctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		req1, dc1 := mkPauseQueryLive(liveSQL)
+		dc1.Database = "shop"
+		_, _, _, _ = replayer.MatchForTest(cctx, zap.NewNop(), req1, mm, dc1)
+
+		qBefore := replayer.MySQLShapeBucketQueryCallsForTest()
+		req2, dc2 := mkPauseQueryLive(liveSQL)
+		dc2.Database = "shop"
+		resp, ok, miss, err := replayer.MatchForTest(context.Background(), zap.NewNop(), req2, mm, dc2)
+		if err != nil || !ok || resp == nil {
+			t.Fatalf("post-cancel call: row 200 must be answered, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+		if got := fmt.Sprintf("%v", resp); !containsBytes(got, "own-clsj-200") {
+			t.Fatalf("post-cancel call: got %s want own-clsj-200", got)
+		}
+		if qDelta := replayer.MySQLShapeBucketQueryCallsForTest() - qBefore; qDelta == 0 {
+			t.Fatalf("post-cancel call: expected complete index build (Query calls > 0), got 0")
+		}
+	})
 }

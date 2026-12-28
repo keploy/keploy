@@ -1735,9 +1735,14 @@ func mysqlSetHasWholeMockNoise(mockDb integrations.MockMemDb) (hasNoise bool, ke
 		st.mu.Unlock()
 	}
 	found := false
+	var loadErr error
 	usedIdx, keyErr := integrations.RangeRecordedSetByKeys(mockDb, models.MySQL, []string{mysqlWholeMockNoiseKey}, func(_ string, load func() (*models.Mock, error)) bool {
 		m, lerr := load()
-		if lerr != nil || m == nil {
+		if lerr != nil {
+			loadErr = lerr
+			return false
+		}
+		if m == nil {
 			return true
 		}
 		if len(m.Noise) > 0 {
@@ -1746,7 +1751,7 @@ func mysqlSetHasWholeMockNoise(mockDb integrations.MockMemDb) (hasNoise bool, ke
 		}
 		return true
 	})
-	if !usedIdx || keyErr != nil {
+	if !usedIdx || keyErr != nil || loadErr != nil {
 		return false, false
 	}
 	if st != nil && curOK && curKey != 0 && integrations.KeptGeneration(curKey) {

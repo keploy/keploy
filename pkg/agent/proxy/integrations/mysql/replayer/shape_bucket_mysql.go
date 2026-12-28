@@ -1712,8 +1712,11 @@ func mysqlSlotCanEchoID(rv string) bool {
 // mysqlStreamWholeRecordedSetForShape streams every non-private recording of
 // shapeKey across the entire staged set using RangeAllRecordedSetByKeys (with
 // RangeAllRecordedSet fallback when the key index is unavailable). Returns
-// usedWhole=true when the store answered via the whole staged set.
+// usedWhole=true when the store answered via the whole staged set. Any context
+// cancellation or per-recording load error aborts the stream and is returned
+// so GetOrBuildShapeBucketIndex never publishes a partial index.
 func mysqlStreamWholeRecordedSetForShape(
+	bctx context.Context,
 	mockDb integrations.MockMemDb,
 	shapeKeys []string,
 	shapeKey string,
@@ -1723,8 +1726,16 @@ func mysqlStreamWholeRecordedSetForShape(
 	if mockDb == nil || shapeKey == "" {
 		return false, nil
 	}
+	if bctx != nil && bctx.Err() != nil {
+		return false, bctx.Err()
+	}
 	seen := make(map[string]struct{}, 64)
+	var loadErr error
 	accept := func(name string, load func() (*models.Mock, error)) bool {
+		if bctx != nil && bctx.Err() != nil {
+			loadErr = bctx.Err()
+			return false
+		}
 		if name != "" {
 			if _, dup := seen[name]; dup {
 				return true
@@ -1732,7 +1743,11 @@ func mysqlStreamWholeRecordedSetForShape(
 			seen[name] = struct{}{}
 		}
 		m, lerr := load()
-		if lerr != nil || m == nil || m.Kind != models.MySQL {
+		if lerr != nil {
+			loadErr = lerr
+			return false
+		}
+		if m == nil || m.Kind != models.MySQL {
 			return true
 		}
 		if m.TestModeInfo.Lifetime == models.LifetimePerTest &&
@@ -1748,16 +1763,28 @@ func mysqlStreamWholeRecordedSetForShape(
 	}
 	if len(shapeKeys) > 0 {
 		usedIdx, rerr := integrations.RangeAllRecordedSetByKeys(mockDb, models.MySQL, shapeKeys, accept)
+		if loadErr != nil {
+			return false, loadErr
+		}
 		if rerr != nil {
 			return false, rerr
+		}
+		if bctx != nil && bctx.Err() != nil {
+			return false, bctx.Err()
 		}
 		if usedIdx {
 			return true, nil
 		}
 	}
 	whole, rerr := integrations.RangeAllRecordedSet(mockDb, accept)
+	if loadErr != nil {
+		return false, loadErr
+	}
 	if rerr != nil {
 		return false, rerr
+	}
+	if bctx != nil && bctx.Err() != nil {
+		return false, bctx.Err()
 	}
 	return whole, nil
 }
@@ -1877,9 +1904,12 @@ func tryMySQLShapeBucketGiantPreparedNeverRecorded(
 			}
 		}
 	}
-	streamResidentFn := func(_ context.Context, sk string, hasRedaction bool, visit func(m *models.Mock) bool) error {
+	streamResidentFn := func(bctx context.Context, sk string, hasRedaction bool, visit func(m *models.Mock) bool) error {
 		seen := make(map[string]struct{}, len(resByName))
 		for _, m := range startupTier {
+			if bctx != nil && bctx.Err() != nil {
+				return bctx.Err()
+			}
 			if m == nil {
 				continue
 			}
@@ -1893,6 +1923,9 @@ func tryMySQLShapeBucketGiantPreparedNeverRecorded(
 			}
 		}
 		for _, m := range resSessionTier {
+			if bctx != nil && bctx.Err() != nil {
+				return bctx.Err()
+			}
 			if m == nil {
 				continue
 			}
@@ -1911,7 +1944,7 @@ func tryMySQLShapeBucketGiantPreparedNeverRecorded(
 		return nil
 	}
 	streamFn := func(bctx context.Context, sk string, hasRedaction bool, visit func(m *models.Mock) bool) error {
-		usedWhole, rerr := mysqlStreamWholeRecordedSetForShape(mockDb, shapeKeys, sk, hasRedaction, visit)
+		usedWhole, rerr := mysqlStreamWholeRecordedSetForShape(bctx, mockDb, shapeKeys, sk, hasRedaction, visit)
 		if rerr != nil {
 			return rerr
 		}
@@ -1969,9 +2002,12 @@ func tryMySQLShapeBucketGiant(
 			}
 		}
 	}
-	streamResidentFn := func(_ context.Context, shapeKey string, hasRedaction bool, visit func(m *models.Mock) bool) error {
+	streamResidentFn := func(bctx context.Context, shapeKey string, hasRedaction bool, visit func(m *models.Mock) bool) error {
 		seen := make(map[string]struct{}, len(resByName))
 		for _, m := range startupTier {
+			if bctx != nil && bctx.Err() != nil {
+				return bctx.Err()
+			}
 			if m == nil {
 				continue
 			}
@@ -1985,6 +2021,9 @@ func tryMySQLShapeBucketGiant(
 			}
 		}
 		for _, m := range resSessionTier {
+			if bctx != nil && bctx.Err() != nil {
+				return bctx.Err()
+			}
 			if m == nil {
 				continue
 			}
@@ -2003,7 +2042,7 @@ func tryMySQLShapeBucketGiant(
 		return nil
 	}
 	streamFn := func(bctx context.Context, shapeKey string, hasRedaction bool, visit func(m *models.Mock) bool) error {
-		usedWhole, rerr := mysqlStreamWholeRecordedSetForShape(mockDb, shapeKeys, shapeKey, hasRedaction, visit)
+		usedWhole, rerr := mysqlStreamWholeRecordedSetForShape(bctx, mockDb, shapeKeys, shapeKey, hasRedaction, visit)
 		if rerr != nil {
 			return rerr
 		}
@@ -2111,8 +2150,8 @@ func tryMySQLShapeBucketRAM(
 		}
 		return byName
 	}
-	streamFn := func(_ context.Context, shapeKey string, hasRedaction bool, visit func(m *models.Mock) bool) error {
-		usedWhole, rerr := mysqlStreamWholeRecordedSetForShape(mockDb, shapeKeys, shapeKey, hasRedaction, visit)
+	streamFn := func(bctx context.Context, shapeKey string, hasRedaction bool, visit func(m *models.Mock) bool) error {
+		usedWhole, rerr := mysqlStreamWholeRecordedSetForShape(bctx, mockDb, shapeKeys, shapeKey, hasRedaction, visit)
 		if rerr != nil {
 			return rerr
 		}
@@ -2129,6 +2168,9 @@ func tryMySQLShapeBucketRAM(
 			}
 		}
 		for _, m := range ramBucket {
+			if bctx != nil && bctx.Err() != nil {
+				return bctx.Err()
+			}
 			if m == nil {
 				continue
 			}
