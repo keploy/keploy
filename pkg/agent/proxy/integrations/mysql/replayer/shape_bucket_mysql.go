@@ -38,30 +38,36 @@ type mysqlShapeBucketScope struct {
 	shapeNoise map[string][]string
 }
 
-func mysqlIsValidReqBodyNoiseSlotKey(key string, isExec bool) bool {
-	if !isExec {
-		if rest, ok := strings.CutPrefix(key, "body.query.literals."); ok {
-			return len(rest) > 0 && mysqlAllDigitsASCII(rest)
-		}
-		if rest, ok := strings.CutPrefix(key, "query.literals."); ok {
-			return len(rest) > 0 && mysqlAllDigitsASCII(rest)
-		}
+func mysqlSlotNoiseKeyPrefixMatches(key, prefix string) bool {
+	rest, ok := strings.CutPrefix(key, prefix)
+	if !ok || rest == "" {
 		return false
 	}
-	if rest, ok := strings.CutPrefix(key, "body.params."); ok {
-		return len(rest) > 0 && mysqlAllDigitsASCII(rest)
+	if dot := strings.IndexByte(rest, '.'); dot >= 0 {
+		return dot > 0 && mysqlAllDigitsASCII(rest[:dot])
 	}
-	if rest, ok := strings.CutPrefix(key, "params."); ok {
-		return len(rest) > 0 && mysqlAllDigitsASCII(rest)
+	return mysqlAllDigitsASCII(rest)
+}
+
+func mysqlIsValidReqBodyNoiseSlotKey(key string, isExec bool) bool {
+	if !isExec {
+		return mysqlSlotNoiseKeyPrefixMatches(key, "body.query.literals.") ||
+			mysqlSlotNoiseKeyPrefixMatches(key, "query.literals.")
+	}
+	if mysqlSlotNoiseKeyPrefixMatches(key, "body.params.") ||
+		mysqlSlotNoiseKeyPrefixMatches(key, "params.") {
+		return true
 	}
 	if rest, ok := strings.CutPrefix(key, "body.parameters."); ok {
-		if num, ok2 := strings.CutSuffix(rest, ".value"); ok2 {
-			return len(num) > 0 && mysqlAllDigitsASCII(num)
+		if dot := strings.IndexByte(rest, '.'); dot > 0 && mysqlAllDigitsASCII(rest[:dot]) {
+			tail := rest[dot+1:]
+			return tail == "value" || strings.HasPrefix(tail, "value.")
 		}
 	}
 	if rest, ok := strings.CutPrefix(key, "parameters."); ok {
-		if num, ok2 := strings.CutSuffix(rest, ".value"); ok2 {
-			return len(num) > 0 && mysqlAllDigitsASCII(num)
+		if dot := strings.IndexByte(rest, '.'); dot > 0 && mysqlAllDigitsASCII(rest[:dot]) {
+			tail := rest[dot+1:]
+			return tail == "value" || strings.HasPrefix(tail, "value.")
 		}
 	}
 	return false
@@ -82,27 +88,111 @@ func mysqlShapeNoiseCoversSlot(shapeNoise map[string][]string, isQuery bool, slo
 	}
 	idx := strconv.Itoa(slotIdx)
 	if isQuery {
-		if _, ok := shapeNoise["body.query.literals."+idx]; ok {
-			return true
-		}
-		if _, ok := shapeNoise["query.literals."+idx]; ok {
-			return true
+		p1 := "body.query.literals." + idx
+		p2 := "query.literals." + idx
+		for k := range shapeNoise {
+			if k == p1 || strings.HasPrefix(k, p1+".") || k == p2 || strings.HasPrefix(k, p2+".") {
+				return true
+			}
 		}
 		return false
 	}
-	if _, ok := shapeNoise["body.params."+idx]; ok {
-		return true
-	}
-	if _, ok := shapeNoise["params."+idx]; ok {
-		return true
-	}
-	if _, ok := shapeNoise["body.parameters."+idx+".value"]; ok {
-		return true
-	}
-	if _, ok := shapeNoise["parameters."+idx+".value"]; ok {
-		return true
+	p1 := "body.params." + idx
+	p2 := "params." + idx
+	p3 := "body.parameters." + idx + ".value"
+	p4 := "parameters." + idx + ".value"
+	for k := range shapeNoise {
+		if k == p1 || strings.HasPrefix(k, p1+".") ||
+			k == p2 || strings.HasPrefix(k, p2+".") ||
+			k == p3 || strings.HasPrefix(k, p3+".") ||
+			k == p4 || strings.HasPrefix(k, p4+".") {
+			return true
+		}
 	}
 	return false
+}
+
+func mysqlMockHasNonDateReqNoise(m *models.Mock, isQuery bool, liveSlots []integrations.ShapeBucketSlot) bool {
+	if m == nil {
+		return false
+	}
+	if len(m.Spec.ReqBodyNoise) > 0 {
+		if mysqlShapeNoiseHasWholeQueryKey(m.Spec.ReqBodyNoise, !isQuery) {
+			return true
+		}
+		for p, sl := range liveSlots {
+			if sl.Class == integrations.ShapeBucketSlotDate {
+				continue
+			}
+			if mysqlShapeNoiseCoversSlot(m.Spec.ReqBodyNoise, isQuery, p) {
+				return true
+			}
+		}
+	}
+	if len(m.Noise) > 0 {
+		noiseMap := make(map[string][]string, len(m.Noise))
+		for _, n := range m.Noise {
+			ln := strings.ToLower(strings.TrimSpace(n))
+			if ln == "" {
+				continue
+			}
+			if ln == "body" || ln == "query" || ln == "body.query" || ln == "request.body" {
+				return true
+			}
+			noiseMap[ln] = nil
+		}
+		for p, sl := range liveSlots {
+			if sl.Class == integrations.ShapeBucketSlotDate {
+				continue
+			}
+			if mysqlShapeNoiseCoversSlot(noiseMap, isQuery, p) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func mysqlMockBelongsToOtherTest(
+	m *models.Mock,
+	outside bool,
+	sched *models.WindowSchedule,
+	hasOpenWin bool,
+	openWin models.TestWindow,
+) bool {
+	if m == nil || sched == nil {
+		return false
+	}
+	if m.TestModeInfo.Lifetime == models.LifetimeSession || m.TestModeInfo.Lifetime == models.LifetimeConnection {
+		return false
+	}
+	at := models.PlaceOf(m)
+	if at.IsZero() || !sched.Contains(at) {
+		return false
+	}
+	if outside {
+		return true
+	}
+	if hasOpenWin {
+		return at.Before(openWin.Start) || at.After(openWin.End)
+	}
+	return false
+}
+
+func mysqlMockBelongsToOtherTestForDB(mockDb integrations.MockMemDb, m *models.Mock, outside bool) bool {
+	if mockDb == nil || m == nil {
+		return false
+	}
+	curPause, sched, hasCurPause := integrations.CurrentPauseIndex(mockDb)
+	if sched == nil {
+		return false
+	}
+	var openWin models.TestWindow
+	hasOpenWin := !outside && hasCurPause && curPause >= 0 && curPause < sched.Len()
+	if hasOpenWin {
+		openWin = sched.Window(curPause)
+	}
+	return mysqlMockBelongsToOtherTest(m, outside, sched, hasOpenWin, openWin)
 }
 
 // mysqlShapeBucketKeyForLive builds the canonical, value-free, pointer-free
@@ -543,10 +633,27 @@ func extractMySQLShapeBucketRec(m *models.Mock, scope mysqlShapeBucketScope) int
 		flags |= integrations.ShapeBucketRecOutside
 	}
 
-	// Whole-query noise disables safe slot bucketing for this recording.
+	// For reads, any individual recording carrying request-body or request-slot
+	// noise stays Undecided in ShapeBucketIndex so a few noise-marked reads
+	// cost only those few extra looks without disabling the index or creating
+	// variable arity for the remaining unmarked cohort.
+	if !isWrite && len(m.Spec.ReqBodyNoise) > 0 {
+		return integrations.ShapeBucketExtracted{
+			AnswerHasData: answerHasData,
+			LoginHash:     loginHash,
+			Flags:         flags,
+			Undecided:     true,
+		}
+	}
+
+	// Whole-query noise (and request-slot noise on reads) disables safe slot
+	// bucketing for this individual recording only.
 	for _, n := range m.Noise {
 		ln := strings.ToLower(strings.TrimSpace(n))
-		if ln == "body" || ln == "query" || ln == "body.query" || ln == "request.body" {
+		if ln == "body" || ln == "query" || ln == "body.query" || ln == "request.body" ||
+			(!isWrite && (strings.HasPrefix(ln, "body.query.") || strings.HasPrefix(ln, "query.literals.") ||
+				strings.HasPrefix(ln, "body.params.") || strings.HasPrefix(ln, "params.") ||
+				strings.HasPrefix(ln, "body.parameters.") || strings.HasPrefix(ln, "parameters."))) {
 			return integrations.ShapeBucketExtracted{
 				AnswerHasData: answerHasData,
 				LoginHash:     loginHash,
@@ -598,9 +705,13 @@ func extractMySQLShapeBucketRec(m *models.Mock, scope mysqlShapeBucketScope) int
 				role = roles[k]
 			}
 			rv := rawVals[k]
-			marked := mysqlMockSlotMarkedNoiseWithVal(m, true, k, rv, rv) ||
-				(!integrations.IsLockNameField(colName) && mysqlShapeNoiseCoversSlot(scope.shapeNoise, true, k))
-			markedArr[k] = marked
+			ownMarked := mysqlMockSlotMarkedNoiseWithVal(m, true, k, rv, rv)
+			if ownMarked && (!isWrite || mysqlSlotValueIsListOrCompound(rv) || looksLikeMySQLUUID36(strings.TrimSpace(rv)) || looksLikeMySQLRawBinary16(rv)) {
+				return integrations.ShapeBucketExtracted{AnswerHasData: answerHasData, LoginHash: loginHash, Flags: flags, Undecided: true}
+			}
+			marked := ownMarked ||
+				(!integrations.IsLockNameField(colName) && !looksLikeMySQLUUID36(strings.TrimSpace(rv)) && !looksLikeMySQLRawBinary16(rv) && mysqlShapeNoiseCoversSlot(scope.shapeNoise, true, k))
+			markedArr[k] = ownMarked
 			echoes := false
 			if isWrite && !isNulls[k] && mysqlSlotCanEchoID(rv) {
 				needle := rv
@@ -689,9 +800,13 @@ func extractMySQLShapeBucketRec(m *models.Mock, scope mysqlShapeBucketScope) int
 				role = roles[k]
 			}
 			rv := rawVals[k]
-			marked := mysqlMockSlotMarkedNoiseWithVal(m, false, k, rv, rv) ||
-				(!integrations.IsLockNameField(colName) && mysqlShapeNoiseCoversSlot(scope.shapeNoise, false, k))
-			markedArr[k] = marked
+			ownMarked := mysqlMockSlotMarkedNoiseWithVal(m, false, k, rv, rv)
+			if ownMarked && (!isWrite || mysqlSlotValueIsListOrCompound(rv) || looksLikeMySQLUUID36(strings.TrimSpace(rv)) || looksLikeMySQLRawBinary16(rv)) {
+				return integrations.ShapeBucketExtracted{AnswerHasData: answerHasData, LoginHash: loginHash, Flags: flags, Undecided: true}
+			}
+			marked := ownMarked ||
+				(!integrations.IsLockNameField(colName) && !looksLikeMySQLUUID36(strings.TrimSpace(rv)) && !looksLikeMySQLRawBinary16(rv) && mysqlShapeNoiseCoversSlot(scope.shapeNoise, false, k))
+			markedArr[k] = ownMarked
 			echoes := false
 			if isWrite && !isNulls[k] && mysqlSlotCanEchoID(rv) {
 				needle := rv
@@ -721,9 +836,13 @@ func extractMySQLShapeBucketRec(m *models.Mock, scope mysqlShapeBucketScope) int
 			}
 			idxPos := len(ep.Parameters) + k
 			rv := rawVals[idxPos]
-			marked := mysqlMockSlotMarkedNoiseWithVal(m, true, k, rv, rv) ||
-				(!integrations.IsLockNameField(colName) && mysqlShapeNoiseCoversSlot(scope.shapeNoise, true, k))
-			markedArr[idxPos] = marked
+			ownMarked := mysqlMockSlotMarkedNoiseWithVal(m, true, k, rv, rv)
+			if ownMarked && (!isWrite || mysqlSlotValueIsListOrCompound(rv) || looksLikeMySQLUUID36(strings.TrimSpace(rv)) || looksLikeMySQLRawBinary16(rv)) {
+				return integrations.ShapeBucketExtracted{AnswerHasData: answerHasData, LoginHash: loginHash, Flags: flags, Undecided: true}
+			}
+			marked := ownMarked ||
+				(!integrations.IsLockNameField(colName) && !looksLikeMySQLUUID36(strings.TrimSpace(rv)) && !looksLikeMySQLRawBinary16(rv) && mysqlShapeNoiseCoversSlot(scope.shapeNoise, true, k))
+			markedArr[idxPos] = ownMarked
 			slots[idxPos] = classifyMySQLShapeBucketSlot(
 				sqlText, false, k, colName, role, litHasRowKey,
 				isWrite, isInsert, hasClock, hasAnchor, hasUUID,
@@ -793,7 +912,6 @@ func extractMySQLShapeBucketLive(
 		hasClock, nonClockCount, hasUUID := mysqlSlotsHaveClock(rawVals, nil)
 		hasAnchor := nonClockCount >= 2
 		slots := make([]integrations.ShapeBucketSlot, len(shape.literals))
-		markedArr := make([]bool, len(shape.literals))
 		for k := range shape.literals {
 			colName := ""
 			if k < len(fnames.litCols) {
@@ -803,8 +921,7 @@ func extractMySQLShapeBucketLive(
 			if rolesOK && k < len(roles) {
 				role = roles[k]
 			}
-			marked := !integrations.IsLockNameField(colName) && mysqlShapeNoiseCoversSlot(scope.shapeNoise, true, k)
-			markedArr[k] = marked
+			marked := !integrations.IsLockNameField(colName) && !looksLikeMySQLUUID36(strings.TrimSpace(rawVals[k])) && !looksLikeMySQLRawBinary16(rawVals[k]) && mysqlShapeNoiseCoversSlot(scope.shapeNoise, true, k)
 			// On the live side (isLive=true), we don't yet know whether recorded
 			// answers carry data; keep UUID as ShapeBucketSlotUUID and plain
 			// integers as ShapeBucketSlotPlain so idx.posUnsafe (built from the
@@ -815,7 +932,7 @@ func extractMySQLShapeBucketLive(
 				true, false, false, marked, isNulls[k], false, rawVals[k], scope,
 			)
 		}
-		slots = appendMySQLCompoundJSONUUIDSlots(slots, rawVals, isNulls, markedArr, nil, isWrite, true, scope, nil, nil)
+		slots = appendMySQLCompoundJSONUUIDSlots(slots, rawVals, isNulls, nil, nil, isWrite, true, scope, nil, nil)
 		return slots, loginHash, true
 
 	case comStmtExecute:
@@ -872,7 +989,6 @@ func extractMySQLShapeBucketLive(
 		hasClock, nonClockCount, hasUUID := mysqlSlotsHaveClock(rawVals, isTimes)
 		hasAnchor := nonClockCount >= 2
 		slots := make([]integrations.ShapeBucketSlot, totalN)
-		markedArr := make([]bool, totalN)
 		for k := 0; k < n; k++ {
 			colName := ""
 			if k < len(fnames.paramCols) {
@@ -882,8 +998,7 @@ func extractMySQLShapeBucketLive(
 			if rolesOK && k < len(roles) {
 				role = roles[k]
 			}
-			marked := !integrations.IsLockNameField(colName) && mysqlShapeNoiseCoversSlot(scope.shapeNoise, false, k)
-			markedArr[k] = marked
+			marked := !integrations.IsLockNameField(colName) && !looksLikeMySQLUUID36(strings.TrimSpace(rawVals[k])) && !looksLikeMySQLRawBinary16(rawVals[k]) && mysqlShapeNoiseCoversSlot(scope.shapeNoise, false, k)
 			slots[k] = classifyMySQLShapeBucketSlot(
 				liveSQL, true, k, colName, role, hasRowKey,
 				isWrite, isInsert, hasClock, hasAnchor, hasUUID,
@@ -900,15 +1015,14 @@ func extractMySQLShapeBucketLive(
 				role = litRoles[k]
 			}
 			idxPos := n + k
-			marked := !integrations.IsLockNameField(colName) && mysqlShapeNoiseCoversSlot(scope.shapeNoise, true, k)
-			markedArr[idxPos] = marked
+			marked := !integrations.IsLockNameField(colName) && !looksLikeMySQLUUID36(strings.TrimSpace(rawVals[idxPos])) && !looksLikeMySQLRawBinary16(rawVals[idxPos]) && mysqlShapeNoiseCoversSlot(scope.shapeNoise, true, k)
 			slots[idxPos] = classifyMySQLShapeBucketSlot(
 				liveSQL, false, k, colName, role, litHasRowKey,
 				isWrite, isInsert, hasClock, hasAnchor, hasUUID,
 				true, false, false, marked, isNulls[idxPos], false, rawVals[idxPos], scope,
 			)
 		}
-		slots = appendMySQLCompoundJSONUUIDSlots(slots, rawVals, isNulls, markedArr, nil, isWrite, true, scope, nil, nil)
+		slots = appendMySQLCompoundJSONUUIDSlots(slots, rawVals, isNulls, nil, nil, isWrite, true, scope, nil, nil)
 		return slots, loginHash, true
 
 	default:
@@ -1084,23 +1198,24 @@ func mysqlRunShapeBucketQuery(
 	if !ok || shapeKey == "" {
 		return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 	}
-	// Check per-shape learned request-body noise using the exact same keys
-	// used by match.go / outside_notice.go. For writes, slot-level noise marks
-	// only the covered non-lock-name slot as ShapeBucketSlotUnsafe so row keys
-	// stay indexed in O(1); whole-query noise and reads with req noise keep
-	// the slow path so read refusal behavior never changes.
+	// Check per-shape learned request-body noise for writes. For reads, any
+	// individual noise-marked recording is kept as Undecided inside
+	// ShapeBucketIndex so a few noise-marked reads cost only those few extra
+	// looks instead of forcing every caller onto the slow path.
 	var shapeNoise map[string][]string
-	if req.Header.Type == comQuery {
-		if id := sqlStatementIdentity(liveSQL); id != "" {
-			shapeNoise = lookupMySQLShapeReqBodyNoise(mockDb, comQuery, maskSQLLiterals(id), nil)
-			if len(shapeNoise) > 0 && (!isWrite || mysqlShapeNoiseHasWholeQueryKey(shapeNoise, false)) {
+	if isWrite {
+		if req.Header.Type == comQuery {
+			if id := sqlStatementIdentity(liveSQL); id != "" {
+				shapeNoise = lookupMySQLShapeReqBodyNoise(mockDb, comQuery, maskSQLLiterals(id), nil)
+				if len(shapeNoise) > 0 && mysqlShapeNoiseHasWholeQueryKey(shapeNoise, false) {
+					return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
+				}
+			}
+		} else if liveSQL != "" {
+			shapeNoise = lookupMySQLShapeReqBodyNoise(mockDb, comStmtExecute, foldKey(liveSQL), nil)
+			if len(shapeNoise) > 0 && mysqlShapeNoiseHasWholeQueryKey(shapeNoise, true) {
 				return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 			}
-		}
-	} else if liveSQL != "" {
-		shapeNoise = lookupMySQLShapeReqBodyNoise(mockDb, comStmtExecute, foldKey(liveSQL), nil)
-		if len(shapeNoise) > 0 && (!isWrite || mysqlShapeNoiseHasWholeQueryKey(shapeNoise, true)) {
-			return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 		}
 	}
 
@@ -1232,6 +1347,15 @@ func mysqlRunShapeBucketQuery(
 		BaseDynamicOpts:   baseOpts,
 	}
 	res := idx.Query(liveSlots, qOpts)
+	if res.NeverRecorded && !isWrite && mysqlLiveHasCalendarSlot(req, liveSQL, liveParams, liveSlots) {
+		// Calendar-unit integers (day_of_week/month/hour) stay Plain so exact
+		// values narrow on Look 1, but a moved-clock value absent from the
+		// recordings (e.g. day_of_week 7 -> 1) must not be refused by
+		// RefuseUnclear before tryGiant checks clock-fit. Update qOpts itself
+		// so giant-bucket ClaimNextOrderedDetailed uses the same mode.
+		qOpts.RefuseUnclear = integrations.ShapeBucketRefuseUnclearOff
+		res = idx.Query(liveSlots, qOpts)
+	}
 	qCalls := mysqlShapeBucketQueryCalls.Add(1)
 	if logger != nil && (qCalls == 1 || qCalls == 10 || qCalls == 100 || qCalls == 200 || qCalls%500 == 0) {
 		outcome := "narrowed"
@@ -1267,7 +1391,44 @@ func mysqlRunShapeBucketQuery(
 		return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 	}
 	if !res.GiantBucket && len(res.Candidates) > 0 {
+		isQueryReq := req.Header != nil && req.Header.Type == comQuery
 		if isWrite {
+			// Partition unmarked exact-slot matches from non-date noise-marked
+			// undecided candidates so a marked recording never hijacks a write
+			// whose ID is recorded elsewhere in the set, and never lets a
+			// marked recording of another test answer while a test is open.
+			candList := make([]uint32, 0, len(res.Candidates))
+			unmarkedWriteCands := make([]uint32, 0, len(res.Candidates))
+			hasMarkedWriteCand := false
+			for _, recIdx := range res.Candidates {
+				name := idx.RecName(recIdx)
+				if name == "" {
+					continue
+				}
+				m := hydrateOne(name)
+				if m == nil {
+					continue
+				}
+				if (len(m.Spec.ReqBodyNoise) > 0 || len(m.Noise) > 0) &&
+					mysqlMockBelongsToOtherTest(m, outside, sched, hasOpenWin, openWin) {
+					continue
+				}
+				candList = append(candList, recIdx)
+				if mysqlMockHasNonDateReqNoise(m, isQueryReq, liveSlots) {
+					hasMarkedWriteCand = true
+				} else {
+					unmarkedWriteCands = append(unmarkedWriteCands, recIdx)
+				}
+			}
+			if len(candList) == 0 {
+				if !atAppStart {
+					return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}
+				}
+				return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
+			}
+			if hasMarkedWriteCand && len(unmarkedWriteCands) > 0 {
+				candList = unmarkedWriteCands
+			}
 			sg, hasSG := mockDb.(integrations.StagingGenerations)
 			isSpent := func(name string) bool {
 				if name == "" {
@@ -1322,7 +1483,7 @@ func mysqlRunShapeBucketQuery(
 			skippedLaterPause := 0
 			sawCandidate := false
 			var otherPauseExact []uint32
-			for _, recIdx := range res.Candidates {
+			for _, recIdx := range candList {
 				meta, okMeta := idx.RecMeta(recIdx)
 				if hasCurPause && okMeta && meta.PauseIdx >= 0 {
 					if outside && int(meta.PauseIdx) != curPause {
@@ -1419,6 +1580,8 @@ func mysqlRunShapeBucketQuery(
 			return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 		}
 		out := make([]*models.Mock, 0, len(res.Candidates))
+		var unmarkedOut []*models.Mock
+		hasMarkedNonDate := false
 		for _, recIdx := range res.Candidates {
 			name := idx.RecName(recIdx)
 			if name == "" {
@@ -1428,7 +1591,31 @@ func mysqlRunShapeBucketQuery(
 			if m == nil {
 				return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 			}
+			// With a test open (or outside), a noise-marked recording belonging
+			// to another test window never answers anything.
+			if (len(m.Spec.ReqBodyNoise) > 0 || len(m.Noise) > 0) &&
+				mysqlMockBelongsToOtherTest(m, outside, sched, hasOpenWin, openWin) {
+				continue
+			}
 			out = append(out, m)
+			if mysqlMockHasNonDateReqNoise(m, isQueryReq, liveSlots) {
+				hasMarkedNonDate = true
+			} else {
+				unmarkedOut = append(unmarkedOut, m)
+			}
+		}
+		if len(out) == 0 {
+			if !atAppStart {
+				return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}
+			}
+			return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
+		}
+		// A noise mark on a non-date/ID slot lets a marked recording answer a
+		// never-recorded ID, never an ID recorded elsewhere in the set. When
+		// exact-slot unmarked candidates exist, drop non-date-marked peers so
+		// the recorded ID gets its own row or is refused as without marks.
+		if hasMarkedNonDate && len(unmarkedOut) > 0 {
+			out = unmarkedOut
 		}
 		return mysqlShapeBucketResult{outcome: mysqlShapeBucketNarrowed, candidates: out}
 	}
@@ -2213,6 +2400,23 @@ func mysqlGiantReadSlotIsCalendarOrBootUUID(
 	return mysqlGiantReadSlotIsCalendar(req, liveSQL, liveParams, slotIdx, sl)
 }
 
+func mysqlLiveHasCalendarSlot(
+	req mysql.Request,
+	liveSQL string,
+	liveParams int,
+	liveSlots []integrations.ShapeBucketSlot,
+) bool {
+	for p, sl := range liveSlots {
+		if sl.IsNullOrAbsent || sl.Class == integrations.ShapeBucketSlotDate || sl.Class == integrations.ShapeBucketSlotUUID {
+			continue
+		}
+		if mysqlGiantReadSlotIsCalendar(req, liveSQL, liveParams, p, sl) {
+			return true
+		}
+	}
+	return false
+}
+
 func mysqlGiantReadCalendarSlotsFit(
 	recSlots []integrations.ShapeBucketSlot,
 	liveSlots []integrations.ShapeBucketSlot,
@@ -2251,7 +2455,7 @@ func mysqlGiantReadCalendarSlotsFit(
 		cOpts.FieldName = liveSlots[p].FieldName
 		cOpts.ClockZonePinReadOnly = true
 		v, _, _ := dynamicval.MatchFieldValueVerdict(cOpts.FieldName, rv, lv, cOpts)
-		if v != dynamicval.VerdictAppMinted {
+		if v == dynamicval.VerdictDifferent {
 			return false
 		}
 	}
@@ -2376,6 +2580,12 @@ func mysqlRunCompoundJSONBatchedFallback(
 	firstMismatchName := make([]string, len(liveReqs))
 	firstMismatchUUID := make([]string, len(liveReqs))
 	sawMultiUUID := make([]bool, len(liveReqs))
+	curPause, sched, hasCurPause := integrations.CurrentPauseIndex(mockDb)
+	var openWin models.TestWindow
+	hasOpenWin := !outside && hasCurPause && sched != nil && curPause >= 0 && curPause < sched.Len()
+	if hasOpenWin {
+		openWin = sched.Window(curPause)
+	}
 	matchFn := func(m *models.Mock) bool {
 		if m == nil {
 			return false
@@ -2387,6 +2597,9 @@ func mysqlRunCompoundJSONBatchedFallback(
 			return false
 		}
 		if len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 {
+			if mysqlMockBelongsToOtherTest(m, outside, sched, hasOpenWin, openWin) {
+				return false
+			}
 			if matchedCount >= capCandidates {
 				capHit = true
 				return false
@@ -2511,12 +2724,15 @@ func isMySQLUnsafeJSONUUIDKey(key string) bool {
 	return false
 }
 
-// appendMySQLCompoundJSONUUIDSlots appends canonical virtual ShapeBucketSlotUUID
-// entries (prefixed by a key-schema guard slot) for any non-noise compound JSON
-// slot whose top-level identity UUIDs are scalar strings or single-element
-// string arrays (e.g. '{"id":"<uuid>","items":[...]}' or '{"ids":["<uuid>"]}').
-// Multi-element UUID arrays are left unindexed so ShapeBucketIndex routes them
-// to mysqlRunCompoundJSONBatchedFallback with full order-insensitive set matching.
+// appendMySQLCompoundJSONUUIDSlots appends a fixed-arity group of 3 virtual
+// slots (key-schema guard, uuid0, uuid1) for every non-null compound JSON slot
+// so mixed payloads (0, 1, 2 UUID keys or multi-element arrays on the same
+// table) never vary slot arity and never disable indexing of sibling columns.
+// Single/dual top-level scalar or single-element array UUIDs (e.g.
+// '{"id":"<uuid>","items":[...]}' or '{"ids":["<uuid>"]}') populate
+// ShapeBucketSlotUUID; 0-UUID, >2-UUID, or multi-element UUID array payloads
+// populate ShapeBucketSlotUnsafe so multi-element arrays route cleanly to
+// mysqlRunCompoundJSONBatchedFallback with order-insensitive set matching.
 func appendMySQLCompoundJSONUUIDSlots(
 	slots []integrations.ShapeBucketSlot,
 	rawVals []string,
@@ -2529,16 +2745,23 @@ func appendMySQLCompoundJSONUUIDSlots(
 	answerHasData *bool,
 	flags *integrations.ShapeBucketRecFlags,
 ) []integrations.ShapeBucketSlot {
+	unsafeVirtual := integrations.ShapeBucketSlot{Class: integrations.ShapeBucketSlotUnsafe}
+	absentVirtual := integrations.ShapeBucketSlot{IsNullOrAbsent: true, Class: integrations.ShapeBucketSlotPlain}
 	for k := 0; k < len(rawVals); k++ {
-		if (k < len(isNulls) && isNulls[k]) || (k < len(markedNoise) && markedNoise[k]) {
+		if k < len(isNulls) && isNulls[k] {
 			continue
 		}
 		trimmed := strings.TrimSpace(rawVals[k])
 		if !mysqlSlotValueIsListOrCompound(trimmed) {
 			continue
 		}
+		if k < len(markedNoise) && markedNoise[k] {
+			slots = append(slots, unsafeVirtual, unsafeVirtual, unsafeVirtual)
+			continue
+		}
 		pairs, multiArr := mysqlExtractCanonicalJSONIdentityUUIDs(trimmed)
-		if multiArr || len(pairs) == 0 {
+		if multiArr || len(pairs) == 0 || len(pairs) > 2 {
+			slots = append(slots, unsafeVirtual, unsafeVirtual, unsafeVirtual)
 			continue
 		}
 		if len(pairs) > 1 {
@@ -2583,6 +2806,9 @@ func appendMySQLCompoundJSONUUIDSlots(
 				TrimBlank:       true,
 			})
 		}
+		if len(pairs) == 1 {
+			slots = append(slots, absentVirtual)
+		}
 	}
 	return slots
 }
@@ -2601,10 +2827,7 @@ func mysqlExtractCanonicalJSONIdentityUUIDs(s string) (pairs [][2]string, multiA
 		}
 		seenKey[k] = len(pairs)
 		pairs = append(pairs, [2]string{k, v})
-		if len(pairs) >= 8 {
-			return false
-		}
-		return true
+		return len(pairs) < 8
 	})
 	if multiArr {
 		return nil, true

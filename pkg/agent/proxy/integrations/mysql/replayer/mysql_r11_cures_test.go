@@ -4,6 +4,9 @@ import (
 	"context"
 	"crypto/md5"
 	"fmt"
+	"math/rand"
+	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,6 +16,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/replayer"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
 	"go.uber.org/zap"
@@ -1066,5 +1070,707 @@ func TestMySQL_JSONContainsArrayUUID_6000Rows_OpenAndGap(t *testing.T) {
 		if answered.Load() != 0 {
 			t.Fatalf("multi-elem unknown 200c: want 0 answered, got %d", answered.Load())
 		}
+
+		// Reordered 3-item and 600-item JSON lists must be forwarded to the
+		// full matcher rather than falsely refused by any never-recorded shortcut.
+		for _, listLen := range []int{3, 600} {
+			t.Run(fmt.Sprintf("reordered_json_list_%d_items", listLen), func(t *testing.T) {
+				var recItems, liveItems []string
+				for k := 0; k < listLen; k++ {
+					u := r11UUID(8800000 + listLen*1000 + k)
+					recItems = append(recItems, fmt.Sprintf(`"%s"`, u))
+				}
+				// Reverse order on the live call.
+				for k := listLen - 1; k >= 0; k-- {
+					liveItems = append(liveItems, recItems[k])
+				}
+				recListJSON := `{"ids":[` + strings.Join(recItems, ",") + `]}`
+				liveListJSON := `{"ids":[` + strings.Join(liveItems, ",") + `]}`
+				const totalList = 300
+				bgList := make([]*models.Mock, 0, totalList)
+				for i := 0; i < totalList; i++ {
+					var q string
+					if i == 150 {
+						q = fmt.Sprintf(`SELECT value FROM own_list WHERE JSON_CONTAINS(tag, '%s') AND made<'2026-12-27'`, recListJSON)
+					} else {
+						uA := r11UUID(8900000 + i*2)
+						uB := r11UUID(8900000 + i*2 + 1)
+						q = fmt.Sprintf(`SELECT value FROM own_list WHERE JSON_CONTAINS(tag, '{"ids":["%s","%s"]}') AND made<'2026-12-27'`, uA, uB)
+					}
+					bgList = append(bgList, r11QueryMock(
+						fmt.Sprintf("rlist-%d-%04d", listLen, i),
+						q,
+						fmt.Sprintf("rlist-val-%04d", i),
+						recBase.Add(time.Duration(i)*time.Millisecond),
+						int64(i+1),
+					))
+				}
+				mmFast := r11BuildWindowManager(t, bgList, recBase, liveNow, nil, nil, nil)
+				bgList2 := make([]*models.Mock, 0, totalList)
+				for i := 0; i < totalList; i++ {
+					var q string
+					if i == 150 {
+						q = fmt.Sprintf(`SELECT value FROM own_list WHERE JSON_CONTAINS(tag, '%s') AND made<'2026-12-27'`, recListJSON)
+					} else {
+						uA := r11UUID(8900000 + i*2)
+						uB := r11UUID(8900000 + i*2 + 1)
+						q = fmt.Sprintf(`SELECT value FROM own_list WHERE JSON_CONTAINS(tag, '{"ids":["%s","%s"]}') AND made<'2026-12-27'`, uA, uB)
+					}
+					bgList2 = append(bgList2, r11QueryMock(
+						fmt.Sprintf("rlist-%d-%04d", listLen, i),
+						q,
+						fmt.Sprintf("rlist-val-%04d", i),
+						recBase.Add(time.Duration(i)*time.Millisecond),
+						int64(i+1),
+					))
+				}
+				mmSlow := r11BuildWindowManager(t, bgList2, recBase, liveNow, nil, nil, nil)
+				liveQ := fmt.Sprintf(`SELECT value FROM own_list WHERE JSON_CONTAINS(tag, '%s') AND made<'2026-12-28'`, liveListJSON)
+				reqF, dcF := mkPauseQueryLive(liveQ)
+				dcF.Database = "shop"
+				reqS, dcS := mkPauseQueryLive(liveQ)
+				dcS.Database = "shop"
+				replayer.SetMySQLGiantExactBypassForTest(false)
+				respF, okF, _, errF := replayer.MatchForTest(ctx, zap.NewNop(), reqF, mmFast, dcF)
+				replayer.SetMySQLGiantExactBypassForTest(true)
+				respS, okS, _, errS := replayer.MatchForTest(ctx, zap.NewNop(), reqS, mmSlow, dcS)
+				replayer.SetMySQLGiantExactBypassForTest(false)
+				if (errF != nil) != (errS != nil) || okF != okS || !okF || firstRowString(respF) != "rlist-val-0150" || firstRowString(respF) != firstRowString(respS) {
+					t.Fatalf("reordered %d-item list parity: fast(ok=%v row=%q err=%v) vs slow(ok=%v row=%q err=%v)",
+						listLen, okF, firstRowString(respF), errF, okS, firstRowString(respS), errS)
+				}
+			})
+		}
 	})
+}
+
+// TestMySQL_RedcellsCell5_WeekdayOfDateMovedClock_6000Rows_GapAndOpen verifies
+// that a big cohort carrying a calendar weekday integer matching the moved
+// replay clock (Sunday day_of_week=7 on 2026-12-27 -> Monday day_of_week=1 on
+// 2026-12-28) answers all 200 callers in both gap and open states instead of
+// being refused by RefuseUnclear.
+func TestMySQL_RedcellsCell5_WeekdayOfDateMovedClock_6000Rows_GapAndOpen(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 27, 17, 0, 0, 0, time.UTC) // Sunday (ISO 7)
+	liveNow := time.Date(2026, 12, 28, 17, 0, 0, 0, time.UTC) // Monday (ISO 1)
+	const total = 6000
+
+	for _, state := range []string{"gap", "open"} {
+		t.Run(state, func(t *testing.T) {
+			bg := make([]*models.Mock, 0, total)
+			for i := 0; i < total; i++ {
+				id := 1500001
+				if i >= 10 {
+					id = 2000000 + i
+				}
+				q := fmt.Sprintf("SELECT value FROM own WHERE id=%d AND day_of_week=7 AND made<'2026-12-27'", id)
+				bg = append(bg, r11QueryMock(
+					fmt.Sprintf("dowfit-%05d", i), q, fmt.Sprintf("own-%d", id),
+					recBase.Add(time.Duration(i)*time.Microsecond), int64(i+1),
+				))
+			}
+			var openOwn []*models.Mock
+			if state == "open" {
+				openOwn = []*models.Mock{}
+			}
+			mm := r11BuildWindowManager(t, bg, recBase, liveNow, openOwn, nil, nil)
+
+			var wg sync.WaitGroup
+			var okCount atomic.Int64
+			for c := 0; c < 200; c++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					q := "SELECT value FROM own WHERE id=1500001 AND day_of_week=1 AND made<'2026-12-28'"
+					req, dc := mkPauseQueryLive(q)
+					dc.Database = "shop"
+					if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc); err == nil && ok && firstRowString(resp) == "own-1500001" {
+						okCount.Add(1)
+					}
+				}()
+			}
+			wg.Wait()
+			if okCount.Load() != 200 {
+				t.Fatalf("%s weekday-of-date moved clock: want 200/200 own-1500001, got %d", state, okCount.Load())
+			}
+		})
+	}
+}
+
+// TestMySQL_FewNoiseMarksOnIndexedJSONField_6000Recs_GapAndOpen verifies that
+// a few noise-marked recordings (5 out of 6,000, carrying ReqBodyNoise on the
+// indexed JSON slot or date slot, or top-level request Noise) stay Undecided
+// inside ShapeBucketIndex and cost only those few extra looks instead of
+// sending 200 callers to the slow path, for both new UUIDs and recorded UUIDs
+// in gap and open states.
+func TestMySQL_FewNoiseMarksOnIndexedJSONField_6000Recs_GapAndOpen(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 27, 17, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 28, 17, 0, 0, 0, time.UTC)
+	const total = 6000
+	const ownCount = 5
+	const prepSQL = "SELECT value FROM own WHERE JSON_CONTAINS(tag, ?) AND made<?"
+
+	for _, noiseKind := range []string{"req_body_noise_param0_value", "req_body_noise_date_slot", "req_body_noise_json_subpath", "mock_noise_param0"} {
+		for _, state := range []string{"gap", "open"} {
+			t.Run(fmt.Sprintf("%s/%s", noiseKind, state), func(t *testing.T) {
+				bg := make([]*models.Mock, 0, total+100)
+				for i := 0; i < total; i++ {
+					uid := r11UUID(4100000 + i)
+					p0 := fmt.Sprintf(`{"ids":["%s"]}`, uid)
+					m := mkCountedSelectExecMock(
+						fmt.Sprintf("nm-%05d", i),
+						prepSQL,
+						[]mysql.Parameter{{Type: 0xfd, Value: p0}, {Type: 0xfd, Value: "2026-12-27"}},
+						fmt.Sprintf("nm-val-%05d", i),
+						recBase.Add(time.Duration(i)*time.Microsecond),
+						int64(i+1),
+					)
+					m.Spec.Metadata["database"] = "shop"
+					m.Spec.Metadata["connID"] = "c1"
+					m.TestModeInfo.Lifetime = models.LifetimePerTest
+					// Mark 5 recordings with noise on the indexed/date field.
+					if i < 5 {
+						switch noiseKind {
+						case "req_body_noise_param0_value":
+							m.Spec.ReqBodyNoise = map[string][]string{"body.parameters.0.value": nil}
+						case "req_body_noise_date_slot":
+							m.Spec.ReqBodyNoise = map[string][]string{"body.params.1": nil}
+						case "req_body_noise_json_subpath":
+							m.Spec.ReqBodyNoise = map[string][]string{"body.params.0.ids.0": nil}
+						case "mock_noise_param0":
+							m.Noise = []string{"body.params.0"}
+						}
+					}
+					bg = append(bg, m)
+				}
+				// Add 100 unmarked recordings in a later pause (pause 2, after
+				// the test window at +5m..+6m) to verify that a noise-marked
+				// recording never hijacks an ID recorded elsewhere in the set.
+				for i := 0; i < 100; i++ {
+					uid := r11UUID(4300000 + i)
+					p0 := fmt.Sprintf(`{"ids":["%s"]}`, uid)
+					m := mkCountedSelectExecMock(
+						fmt.Sprintf("nm-p2-%03d", i),
+						prepSQL,
+						[]mysql.Parameter{{Type: 0xfd, Value: p0}, {Type: 0xfd, Value: "2026-12-27"}},
+						fmt.Sprintf("nm-p2-val-%03d", i),
+						recBase.Add(10*time.Minute+time.Duration(i)*time.Millisecond),
+						int64(total+1000+i),
+					)
+					m.Spec.Metadata["database"] = "shop"
+					m.Spec.Metadata["connID"] = "c1"
+					m.TestModeInfo.Lifetime = models.LifetimePerTest
+					bg = append(bg, m)
+				}
+				var openOwn []*models.Mock
+				if state == "open" {
+					openOwn = make([]*models.Mock, 0, ownCount)
+					for i := 0; i < ownCount; i++ {
+						uid := r11UUID(4200000 + i)
+						p0 := fmt.Sprintf(`{"ids":["%s"]}`, uid)
+						m := mkCountedSelectExecMock(
+							fmt.Sprintf("nm-own-%02d", i),
+							prepSQL,
+							[]mysql.Parameter{{Type: 0xfd, Value: p0}, {Type: 0xfd, Value: "2026-12-27"}},
+							fmt.Sprintf("nm-own-val-%02d", i),
+							recBase.Add(5*time.Minute+time.Duration(i)*time.Millisecond),
+							int64(total+i+1),
+						)
+						m.Spec.Metadata["database"] = "shop"
+						m.Spec.Metadata["connID"] = "c1"
+						m.TestModeInfo.Lifetime = models.LifetimePerTest
+						m.TestModeInfo.IsFiltered = true
+						openOwn = append(openOwn, m)
+					}
+				}
+				var diskLoads atomic.Int64
+				mm := r11BuildWindowManager(t, bg, recBase, liveNow, openOwn, nil, &diskLoads)
+
+				mkExecReq := func(uid, day string) (mysql.Request, *wire.DecodeContext) {
+					p0 := fmt.Sprintf(`{"ids":["%s"]}`, uid)
+					req, dc := mkMySQLExecLive(1, prepSQL, []mysql.Parameter{{Type: 0xfd, Value: p0}, {Type: 0xfd, Value: day}})
+					dc.Database = "shop"
+					return req, dc
+				}
+
+				// 1. Recorded #150 + today's date MUST answer nm-val-00150 in gap
+				// (or own row in open) and prime the index once.
+				req150, dc150 := mkExecReq(r11UUID(4100150), "2026-12-28")
+				resp150, ok150, miss150, err150 := replayer.MatchForTest(ctx, zap.NewNop(), req150, mm, dc150)
+				if err150 != nil || !ok150 || resp150 == nil {
+					t.Fatalf("recorded #150 want ANSWERED, got ok=%v err=%v miss=%s", ok150, err150, miss150)
+				}
+				if state == "gap" && firstRowString(resp150) != "nm-val-00150" {
+					t.Fatalf("recorded #150 got %q want nm-val-00150", firstRowString(resp150))
+				}
+
+				// 2. 200 concurrent callers (100 new UUIDs + 100 UUIDs recorded
+				// in pause 2): never walk all 6,000 recordings, and NONE of the
+				// 100 pause-2 recorded UUIDs may ever be answered by one of the
+				// 5 marked pause-1 recordings (nm-val-00000..nm-val-00004).
+				loadsBefore := diskLoads.Load()
+				var hijacked atomic.Int64
+				var wg sync.WaitGroup
+				for c := 0; c < 100; c++ {
+					wg.Add(2)
+					go func(ci int) {
+						defer wg.Done()
+						req, dc := mkExecReq(r11UUID(9500000+ci), "2026-12-28")
+						_, _, _, _ = replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+					}(c)
+					go func(ci int) {
+						defer wg.Done()
+						req, dc := mkExecReq(r11UUID(4300000+ci), "2026-12-28")
+						resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+						if err == nil && ok && resp != nil {
+							got := firstRowString(resp)
+							if strings.HasPrefix(got, "nm-val-0000") {
+								hijacked.Add(1)
+							}
+						}
+					}(c)
+				}
+				wg.Wait()
+				if hijacked.Load() > 0 {
+					t.Fatalf("%s/%s %d of 100 pause-2 recorded UUIDs were hijacked by a noise-marked recording", noiseKind, state, hijacked.Load())
+				}
+				extraLoads := diskLoads.Load() - loadsBefore
+				// At most a small bounded multiple of the 5 marked recordings
+				// (never 200 * 6,000 = 1,200,000 slow-path scans).
+				if extraLoads > int64(total) {
+					t.Fatalf("%s/%s 200 callers caused %d off-heap loads (want <= %d; fell back to slow path)", noiseKind, state, extraLoads, total)
+				}
+			})
+		}
+	}
+}
+
+// TestMySQL_RandomDifferential_JSONAndCalendarIndexVsSlowPath_GapAndOpen
+// compares ShapeBucketIndex fast path vs full slow path (index bypassed) on a
+// seeded random workload covering 0, 1, and 2 UUID JSON payloads, 1-element
+// and multi-element UUID arrays, mixed-payload arity stability, and calendar
+// columns in both gap and open states, asserting parity on answered/refused,
+// returned row identity, and consumed/used tracking.
+func TestMySQL_RandomDifferential_JSONAndCalendarIndexVsSlowPath_GapAndOpen(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 27, 17, 0, 0, 0, time.UTC) // Sunday (ISO 7)
+	liveNow := time.Date(2026, 12, 28, 17, 0, 0, 0, time.UTC) // Monday (ISO 1)
+	const total = 300
+	sharedTenant := r11UUID(7700001)
+
+	retainedNames := func(mm *proxy.MockManager) string {
+		seen := make(map[string]struct{})
+		for _, ms := range mm.GetConsumedMocks() {
+			if ms.Name != "" {
+				seen[ms.Name] = struct{}{}
+			}
+		}
+		names := make([]string, 0, len(seen))
+		for nm := range seen {
+			names = append(names, nm)
+		}
+		sort.Strings(names)
+		return fmt.Sprintf("%v", names)
+	}
+
+	type scenario struct {
+		name      string
+		buildRec  func(i int) string
+		buildLive func(rng *rand.Rand) string
+	}
+	scenarios := []scenario{
+		{
+			name: "json_0_uuid_mixed_keys",
+			buildRec: func(i int) string {
+				return fmt.Sprintf(`SELECT val FROM evt0 WHERE made='2026-12-27' AND payload='{"kind":"k-%03d","seq":%d}'`, i%40, i)
+			},
+			buildLive: func(rng *rand.Rand) string {
+				if rng.Intn(2) == 0 {
+					idx := rng.Intn(total)
+					day := "2026-12-27"
+					if rng.Intn(2) == 0 {
+						day = "2026-12-28"
+					}
+					return fmt.Sprintf(`SELECT val FROM evt0 WHERE made='%s' AND payload='{"seq":%d,"kind":"k-%03d"}'`, day, idx, idx%40)
+				}
+				return fmt.Sprintf(`SELECT val FROM evt0 WHERE made='2026-12-28' AND payload='{"kind":"k-999","seq":%d}'`, 9000+rng.Intn(500))
+			},
+		},
+		{
+			name: "json_1_uuid_scalar",
+			buildRec: func(i int) string {
+				return fmt.Sprintf(`SELECT val FROM evt1 WHERE made='2026-12-27' AND payload='{"id":"%s","items":[{"sku":"s1","qty":1}]}'`, r11UUID(5100000+i))
+			},
+			buildLive: func(rng *rand.Rand) string {
+				day := "2026-12-28"
+				if rng.Intn(3) == 0 {
+					day = "2026-12-27"
+				}
+				if rng.Intn(2) == 0 {
+					idx := rng.Intn(total)
+					return fmt.Sprintf(`SELECT val FROM evt1 WHERE made='%s' AND payload='{"items":[{"sku":"s1","qty":1}],"id":"%s"}'`, day, r11UUID(5100000+idx))
+				}
+				return fmt.Sprintf(`SELECT val FROM evt1 WHERE made='%s' AND payload='{"id":"%s","items":[{"sku":"s1","qty":1}]}'`, day, r11UUID(9600000+rng.Intn(500)))
+			},
+		},
+		{
+			name: "json_2_uuid_shared_tenant",
+			buildRec: func(i int) string {
+				return fmt.Sprintf(`SELECT val FROM evt2 WHERE made='2026-12-27' AND payload='{"tenant_id":"%s","order_id":"%s","v":1}'`, sharedTenant, r11UUID(5200000+i))
+			},
+			buildLive: func(rng *rand.Rand) string {
+				if rng.Intn(2) == 0 {
+					idx := rng.Intn(total)
+					return fmt.Sprintf(`SELECT val FROM evt2 WHERE made='2026-12-28' AND payload='{"v":1,"order_id":"%s","tenant_id":"%s"}'`, r11UUID(5200000+idx), sharedTenant)
+				}
+				return fmt.Sprintf(`SELECT val FROM evt2 WHERE made='2026-12-28' AND payload='{"tenant_id":"%s","order_id":"%s","v":1}'`, sharedTenant, r11UUID(9700000+rng.Intn(500)))
+			},
+		},
+		{
+			name: "json_1_elem_uuid_array",
+			buildRec: func(i int) string {
+				return fmt.Sprintf(`SELECT val FROM evt_arr1 WHERE JSON_CONTAINS(tag, '{"ids":["%s"]}') AND made<'2026-12-27'`, r11UUID(5300000+i))
+			},
+			buildLive: func(rng *rand.Rand) string {
+				if rng.Intn(2) == 0 {
+					idx := rng.Intn(total)
+					return fmt.Sprintf(`SELECT val FROM evt_arr1 WHERE JSON_CONTAINS(tag, '{"ids":["%s"]}') AND made<'2026-12-28'`, r11UUID(5300000+idx))
+				}
+				return fmt.Sprintf(`SELECT val FROM evt_arr1 WHERE JSON_CONTAINS(tag, '{"ids":["%s"]}') AND made<'2026-12-28'`, r11UUID(9800000+rng.Intn(500)))
+			},
+		},
+		{
+			name: "json_multi_elem_uuid_array",
+			buildRec: func(i int) string {
+				return fmt.Sprintf(`SELECT val FROM evt_arr2 WHERE JSON_CONTAINS(tag, '{"ids":["%s","%s"]}') AND made<'2026-12-27'`, r11UUID(5400000+i), r11UUID(5500000+i))
+			},
+			buildLive: func(rng *rand.Rand) string {
+				if rng.Intn(2) == 0 {
+					idx := rng.Intn(total)
+					u1, u2 := r11UUID(5400000+idx), r11UUID(5500000+idx)
+					if rng.Intn(2) == 0 {
+						u1, u2 = u2, u1
+					}
+					return fmt.Sprintf(`SELECT val FROM evt_arr2 WHERE JSON_CONTAINS(tag, '{"ids":["%s","%s"]}') AND made<'2026-12-28'`, u1, u2)
+				}
+				return fmt.Sprintf(`SELECT val FROM evt_arr2 WHERE JSON_CONTAINS(tag, '{"ids":["%s","%s"]}') AND made<'2026-12-28'`, r11UUID(9900000+rng.Intn(500)), r11UUID(9950000+rng.Intn(500)))
+			},
+		},
+		{
+			name: "mixed_0_1_2_uuid_payloads_fixed_arity",
+			buildRec: func(i int) string {
+				id := r11UUID(5600000 + i)
+				switch i % 3 {
+				case 0:
+					return fmt.Sprintf(`SELECT val FROM outbox WHERE id='%s' AND made='2026-12-27' AND body='{"type":"ping"}'`, id)
+				case 1:
+					return fmt.Sprintf(`SELECT val FROM outbox WHERE id='%s' AND made='2026-12-27' AND body='{"ref":"%s"}'`, id, r11UUID(5700000+i))
+				default:
+					return fmt.Sprintf(`SELECT val FROM outbox WHERE id='%s' AND made='2026-12-27' AND body='{"tenant_id":"%s","ref":"%s"}'`, id, sharedTenant, r11UUID(5700000+i))
+				}
+			},
+			buildLive: func(rng *rand.Rand) string {
+				if rng.Intn(2) == 0 {
+					idx := rng.Intn(total)
+					id := r11UUID(5600000 + idx)
+					switch idx % 3 {
+					case 0:
+						return fmt.Sprintf(`SELECT val FROM outbox WHERE id='%s' AND made='2026-12-28' AND body='{"type":"ping"}'`, id)
+					case 1:
+						return fmt.Sprintf(`SELECT val FROM outbox WHERE id='%s' AND made='2026-12-28' AND body='{"ref":"%s"}'`, id, r11UUID(5700000+idx))
+					default:
+						return fmt.Sprintf(`SELECT val FROM outbox WHERE id='%s' AND made='2026-12-28' AND body='{"ref":"%s","tenant_id":"%s"}'`, id, r11UUID(5700000+idx), sharedTenant)
+					}
+				}
+				return fmt.Sprintf(`SELECT val FROM outbox WHERE id='%s' AND made='2026-12-28' AND body='{"type":"ping"}'`, r11UUID(9980000+rng.Intn(500)))
+			},
+		},
+		{
+			name: "calendar_month_and_weekday",
+			buildRec: func(i int) string {
+				month := (i % 12) + 1
+				return fmt.Sprintf(`SELECT val FROM cal_rep WHERE month=%d AND day_of_week=7 AND made<'2026-12-27'`, month)
+			},
+			buildLive: func(rng *rand.Rand) string {
+				month := (rng.Intn(12)) + 1
+				dows := []int{7, 1, 3}
+				dow := dows[rng.Intn(len(dows))]
+				return fmt.Sprintf(`SELECT val FROM cal_rep WHERE month=%d AND day_of_week=%d AND made<'2026-12-28'`, month, dow)
+			},
+		},
+	}
+
+	for _, sc := range scenarios {
+		for _, state := range []string{"gap", "open"} {
+			t.Run(fmt.Sprintf("%s/%s", sc.name, state), func(t *testing.T) {
+				makePool := func() ([]*models.Mock, []*models.Mock) {
+					bg := make([]*models.Mock, 0, total)
+					for i := 0; i < total; i++ {
+						bg = append(bg, r11QueryMock(
+							fmt.Sprintf("%s-%04d", sc.name, i),
+							sc.buildRec(i),
+							fmt.Sprintf("%s-val-%04d", sc.name, i),
+							recBase.Add(time.Duration(i)*time.Millisecond),
+							int64(i+1),
+						))
+					}
+					var openOwn []*models.Mock
+					if state == "open" {
+						openOwn = []*models.Mock{}
+					}
+					return bg, openOwn
+				}
+
+				bgFast, ownFast := makePool()
+				mmFast := r11BuildWindowManager(t, bgFast, recBase, liveNow, ownFast, nil, nil)
+				bgSlow, ownSlow := makePool()
+				mmSlow := r11BuildWindowManager(t, bgSlow, recBase, liveNow, ownSlow, nil, nil)
+
+				rng := rand.New(rand.NewSource(20261229))
+				for step := 0; step < 20; step++ {
+					liveSQL := sc.buildLive(rng)
+					reqF, dcF := mkPauseQueryLive(liveSQL)
+					dcF.Database = "shop"
+					reqS, dcS := mkPauseQueryLive(liveSQL)
+					dcS.Database = "shop"
+
+					replayer.SetMySQLGiantExactBypassForTest(false)
+					respF, okF, _, errF := replayer.MatchForTest(ctx, zap.NewNop(), reqF, mmFast, dcF)
+					replayer.SetMySQLGiantExactBypassForTest(true)
+					respS, okS, _, errS := replayer.MatchForTest(ctx, zap.NewNop(), reqS, mmSlow, dcS)
+					replayer.SetMySQLGiantExactBypassForTest(false)
+
+					if (errF != nil) != (errS != nil) || okF != okS {
+						t.Fatalf("step=%d sql=%s: fast(ok=%v err=%v) != slow(ok=%v err=%v)", step, liveSQL, okF, errF, okS, errS)
+					}
+					if okF && firstRowString(respF) != firstRowString(respS) {
+						t.Fatalf("step=%d sql=%s: fast row=%q != slow row=%q", step, liveSQL, firstRowString(respF), firstRowString(respS))
+					}
+					if rf, rs := retainedNames(mmFast), retainedNames(mmSlow); rf != rs {
+						t.Fatalf("step=%d sql=%s: retained fast=%s != slow=%s", step, liveSQL, rf, rs)
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestMySQL_FewNoiseMarks_OtherTestMarkedNeverAnswers_OpenAndGap verifies that
+// when test 5 carries 6 noise-marked recordings (body.parameters.0.value on a
+// JSON array prepared statement) and test 2 is open (or in a gap), 200 callers
+// sending recorded outside UUIDs + today and never-recorded UUIDs + today
+// NEVER receive any of test 5's rows, NEVER steal test 2's unmarked rows via
+// smeared shapeNoise, and stay O(1) without walking all 6,000 recordings.
+func TestMySQL_FewNoiseMarks_OtherTestMarkedNeverAnswers_OpenAndGap(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 27, 17, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 28, 17, 0, 0, 0, time.UTC)
+	const total = 6000
+	const prepSQL = "SELECT value FROM own WHERE JSON_CONTAINS(tag, ?) AND made<?"
+
+	for _, state := range []string{"open", "gap"} {
+		t.Run(state, func(t *testing.T) {
+			disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+			if err != nil {
+				t.Fatalf("NewDiskMocksWithBudget: %v", err)
+			}
+			t.Cleanup(func() { _ = disk.Close() })
+			disk.SetIndexBudget(64 << 20)
+			disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+			bgNames := make([]string, 0, total)
+			for i := 0; i < total; i++ {
+				uid := r11UUID(5100000 + i)
+				p0 := fmt.Sprintf(`{"ids":["%s"]}`, uid)
+				m := mkCountedSelectExecMock(
+					fmt.Sprintf("ot-bg-%05d", i),
+					prepSQL,
+					[]mysql.Parameter{{Type: 0xfd, Value: p0}, {Type: 0xfd, Value: "2026-12-27"}},
+					fmt.Sprintf("ot-bg-val-%05d", i),
+					recBase.Add(time.Duration(i)*time.Microsecond),
+					int64(i+1),
+				)
+				m.Spec.Metadata["database"] = "shop"
+				m.Spec.Metadata["connID"] = "c1"
+				m.TestModeInfo.Lifetime = models.LifetimePerTest
+				if err := disk.Add(m); err != nil {
+					t.Fatalf("disk.Add bg %d: %v", i, err)
+				}
+				bgNames = append(bgNames, m.Name)
+			}
+
+			// Test 2 own recordings (unmarked), window at +5m..+5m+2s.
+			t2Own := make([]*models.Mock, 0, 5)
+			for i := 0; i < 5; i++ {
+				uid := r11UUID(5200000 + i)
+				p0 := fmt.Sprintf(`{"ids":["%s"]}`, uid)
+				m := mkCountedSelectExecMock(
+					fmt.Sprintf("ot-t2-%02d", i),
+					prepSQL,
+					[]mysql.Parameter{{Type: 0xfd, Value: p0}, {Type: 0xfd, Value: "2026-12-27"}},
+					fmt.Sprintf("ot-t2-val-%02d", i),
+					recBase.Add(5*time.Minute+time.Duration(i)*time.Millisecond),
+					int64(total+10+i),
+				)
+				m.Spec.Metadata["database"] = "shop"
+				m.Spec.Metadata["connID"] = "c1"
+				m.TestModeInfo.Lifetime = models.LifetimePerTest
+				m.TestModeInfo.IsFiltered = true
+				if err := disk.Add(m); err != nil {
+					t.Fatalf("disk.Add t2 %d: %v", i, err)
+				}
+				t2Own = append(t2Own, m)
+			}
+
+			// Test 5 recordings: 6 marked with body.parameters.0.value, window at +10m..+10m+2s.
+			for i := 0; i < 6; i++ {
+				uid := r11UUID(5500000 + i)
+				p0 := fmt.Sprintf(`{"ids":["%s"]}`, uid)
+				m := mkCountedSelectExecMock(
+					fmt.Sprintf("ot-t5-marked-%02d", i),
+					prepSQL,
+					[]mysql.Parameter{{Type: 0xfd, Value: p0}, {Type: 0xfd, Value: "2026-12-27"}},
+					fmt.Sprintf("ot-t5-val-%02d", i),
+					recBase.Add(10*time.Minute+time.Duration(i)*time.Millisecond),
+					int64(total+100+i),
+				)
+				m.Spec.Metadata["database"] = "shop"
+				m.Spec.Metadata["connID"] = "c1"
+				m.TestModeInfo.Lifetime = models.LifetimePerTest
+				m.TestModeInfo.IsFiltered = true
+				m.Spec.ReqBodyNoise = map[string][]string{"body.parameters.0.value": nil}
+				if err := disk.Add(m); err != nil {
+					t.Fatalf("disk.Add t5 %d: %v", i, err)
+				}
+			}
+
+			if err := disk.Flush(); err != nil {
+				t.Fatalf("disk.Flush: %v", err)
+			}
+			disk.Finalize()
+
+			pw, err := proxy.NewExactPoolWindow(disk, 64<<10, bgNames, false, recBase, zap.NewNop())
+			if err != nil {
+				t.Fatalf("NewExactPoolWindow: %v", err)
+			}
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+			mm.SeedRecordedWindows([]models.TestWindow{
+				{TestCase: "T1", Start: recBase.Add(-10 * time.Second), End: recBase.Add(-5 * time.Second)},
+				{TestCase: "T2", Start: recBase.Add(5 * time.Minute), End: recBase.Add(5*time.Minute + 2*time.Second)},
+				{TestCase: "T5", Start: recBase.Add(10 * time.Minute), End: recBase.Add(10*time.Minute + 2*time.Second)},
+			})
+			mm.SetExactPoolWindow(pw)
+			var diskLoads atomic.Int64
+			countedKeys := func(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error {
+				return disk.RangeKeys(kind, keys, func(name string, load func() (*models.Mock, error)) bool {
+					return visit(name, func() (*models.Mock, error) {
+						diskLoads.Add(1)
+						return load()
+					})
+				})
+			}
+			mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+				return disk.RangeAll(func(name string, load func() (*models.Mock, error)) bool {
+					return visit(name, func() (*models.Mock, error) {
+						diskLoads.Add(1)
+						return load()
+					})
+				})
+			})
+			mm.SetRecordedOfKind(disk.RangeKind)
+			mm.SetRecordingSource(countedKeys)
+			mm.SetMocksWithWindow(nil, nil, models.BaseTime, recBase.Add(time.Hour))
+			ks := dynamicval.NewKnownSet()
+			ks.Freeze()
+			mm.SetInboundOrigin(ks, false)
+			mm.ServeExactTest("T1", nil)
+			mm.ReleaseExactTest("T1", recBase.Add(-5*time.Second))
+			if state == "open" {
+				mm.ServeExactWorker(bgNames)
+				mm.ServeExactTest("T2", t2Own)
+			} else {
+				mm.ServeExactPool("gap1", bgNames)
+			}
+
+			mkReq := func(uid string) (mysql.Request, *wire.DecodeContext) {
+				p0 := fmt.Sprintf(`{"ids":["%s"]}`, uid)
+				req, dc := mkMySQLExecLive(1, prepSQL, []mysql.Parameter{{Type: 0xfd, Value: p0}, {Type: 0xfd, Value: "2026-12-28"}})
+				dc.Database = "shop"
+				return req, dc
+			}
+
+			// Prime index with one recorded outside UUID.
+			req0, dc0 := mkReq(r11UUID(5100050))
+			resp0, ok0, _, err0 := replayer.MatchForTest(ctx, zap.NewNop(), req0, mm, dc0)
+			if err0 != nil || !ok0 || firstRowString(resp0) != "ot-bg-val-00050" {
+				t.Fatalf("%s prime recorded #50: ok=%v row=%q err=%v", state, ok0, firstRowString(resp0), err0)
+			}
+
+			loadsBefore := diskLoads.Load()
+			var gotT5 atomic.Int64
+			var recWrong atomic.Int64
+			var newAnswered atomic.Int64
+			var wg sync.WaitGroup
+			for c := 0; c < 100; c++ {
+				wg.Add(2)
+				// 100 callers with recorded outside UUIDs + today.
+				go func(ci int) {
+					defer wg.Done()
+					idx := 100 + ci
+					req, dc := mkReq(r11UUID(5100000 + idx))
+					resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+					if err != nil || !ok || resp == nil {
+						recWrong.Add(1)
+						return
+					}
+					got := firstRowString(resp)
+					if strings.HasPrefix(got, "ot-t5-val-") {
+						gotT5.Add(1)
+					}
+					want := fmt.Sprintf("ot-bg-val-%05d", idx)
+					if got != want {
+						recWrong.Add(1)
+					}
+				}(c)
+				// 100 callers with NEVER-recorded UUIDs + today.
+				go func(ci int) {
+					defer wg.Done()
+					req, dc := mkReq(r11UUID(9900000 + ci))
+					resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+					if err == nil && ok && resp != nil {
+						got := firstRowString(resp)
+						if strings.HasPrefix(got, "ot-t5-val-") {
+							gotT5.Add(1)
+						}
+						if !strings.HasPrefix(got, "ot-t2-val-") {
+							// In open state, test 2's 5 unmarked own rows may
+							// only be answered if dynamicval allows (never via
+							// test 5's noise mark); in gap nothing may answer.
+							newAnswered.Add(1)
+						}
+						if state == "gap" {
+							newAnswered.Add(1)
+						}
+					}
+				}(c)
+			}
+			wg.Wait()
+			if gotT5.Load() > 0 {
+				t.Fatalf("%s: %d callers received test 5's noise-marked rows", state, gotT5.Load())
+			}
+			if recWrong.Load() > 0 {
+				t.Fatalf("%s: %d of 100 recorded UUID callers got wrong/missing row", state, recWrong.Load())
+			}
+			if newAnswered.Load() > 0 {
+				t.Fatalf("%s: %d never-recorded UUID callers were falsely answered outside test 2 own", state, newAnswered.Load())
+			}
+			if extra := diskLoads.Load() - loadsBefore; extra > int64(total) {
+				t.Fatalf("%s: 200 callers caused %d disk loads (want <= %d)", state, extra, total)
+			}
+		})
+	}
 }

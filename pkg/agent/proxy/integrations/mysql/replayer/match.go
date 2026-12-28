@@ -5731,7 +5731,8 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 		} else {
 			var markedCands []*models.Mock
 			for _, cand := range outsideSecondLookQueryCands {
-				if cand != nil && len(cand.Spec.MySQLResponses) > 0 && (len(cand.Noise) > 0 || len(cand.Spec.ReqBodyNoise) > 0) {
+				if cand != nil && len(cand.Spec.MySQLResponses) > 0 && (len(cand.Noise) > 0 || len(cand.Spec.ReqBodyNoise) > 0) &&
+					!mysqlMockBelongsToOtherTestForDB(mockDb, cand, outside) {
 					markedCands = append(markedCands, cand)
 				}
 			}
@@ -6808,13 +6809,20 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			}
 			if chosenMock == nil && !blockNoiseForKnownExec {
 				if len(outsideExecMaskedCands) > 0 {
-					if picked := pickMySQLOutsideMaskedRead(mockDb, outsideExecMaskedCands); picked != nil {
+					var scopedMasked []*models.Mock
+					for _, cand := range outsideExecMaskedCands {
+						if !mysqlMockBelongsToOtherTestForDB(mockDb, cand, outside) {
+							scopedMasked = append(scopedMasked, cand)
+						}
+					}
+					if picked := pickMySQLOutsideMaskedRead(mockDb, scopedMasked); picked != nil {
 						chosenResp, chosenMock = recordedResponse(picked), picked
 						matchedExecUsedMask = true
 					}
 				} else {
 					for _, cand := range oslCands {
-						if cand != nil && len(cand.Spec.MySQLResponses) > 0 && (len(cand.Noise) > 0 || len(cand.Spec.ReqBodyNoise) > 0) {
+						if cand != nil && len(cand.Spec.MySQLResponses) > 0 && (len(cand.Noise) > 0 || len(cand.Spec.ReqBodyNoise) > 0) &&
+							!mysqlMockBelongsToOtherTestForDB(mockDb, cand, outside) {
 							chosenResp, chosenMock = recordedResponse(cand), cand
 							break
 						}
