@@ -1540,10 +1540,8 @@ func (idx *ShapeBucketIndex) ClaimNextOrderedDetailed(
 	var prefProj *shapeBucketPrefProjection
 	allowUnclearClaim := opts.RefuseUnclear == ShapeBucketRefuseUnclearAlways ||
 		(opts.RefuseUnclear == ShapeBucketRefuseUnclearOnlyWithChangedDate && idx.hasChangedCalendarDateInWholeSet(liveDates))
-	if !allowUnclearClaim {
-		if hitSlices, prefKey, ok := idx.preferredUnclearHitsKey(liveSlots); ok {
-			prefProj = part.getOrBuildPrefProjection(idx.NumRecs, prefKey, hitSlices)
-		}
+	if hitSlices, prefKey, ok := idx.preferredHitsKey(liveSlots, !allowUnclearClaim); ok {
+		prefProj = part.getOrBuildPrefProjection(idx.NumRecs, prefKey, hitSlices)
 	}
 
 	// Repeatable reads take NO in-flight exclusivity and never mark winning

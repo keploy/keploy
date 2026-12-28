@@ -919,12 +919,6 @@ func (idx *ShapeBucketIndex) preferredHitsKey(liveSlots []ShapeBucketSlot, inclu
 	return hitSlices, key, true
 }
 
-// preferredUnclearHitsKey locates every matching pure-preference posting slice
-// for liveSlots (posUnclearRefusable and posPreferNumber) for ClaimNextOrdered.
-func (idx *ShapeBucketIndex) preferredUnclearHitsKey(liveSlots []ShapeBucketSlot) (hitSlices [][]uint32, key [32]byte, ok bool) {
-	return idx.preferredHitsKey(liveSlots, true)
-}
-
 func intersectPrefHitSlices(hitSlices [][]uint32) []uint32 {
 	if len(hitSlices) == 0 {
 		return nil

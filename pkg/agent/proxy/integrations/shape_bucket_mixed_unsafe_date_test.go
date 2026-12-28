@@ -459,15 +459,17 @@ func TestShapeBucketMixedUnsafe_GiantBucketNumberPreferenceClaim(t *testing.T) {
 					q.Status, q.GiantBucket, len(q.Candidates))
 			}
 			var got []string
+			spent := make(map[string]bool)
 			for call := 0; call < 2; call++ {
 				won, _, claimErr := idx.ClaimNextOrdered(
 					ctx,
 					q.BucketSig,
 					live,
 					qopts,
-					func(string) bool { return false },
+					func(name string) bool { return spent[name] },
 					func(_ uint32, recName string, _ ShapeBucketRecMeta) (ShapeBucketClaimStatus, error) {
 						got = append(got, recName)
+						spent[recName] = true
 						return ShapeBucketClaimWon, nil
 					},
 				)
@@ -650,13 +652,20 @@ func TestShapeBucketMixedNumberPurePreferenceNeverCuts(t *testing.T) {
 		if q.Status != ShapeBucketQueryMatched || !q.GiantBucket {
 			t.Fatalf("want GiantBucket matched, got status=%v giant=%v", q.Status, q.GiantBucket)
 		}
-		won1, ri1, err1 := idx.ClaimNextOrdered(ctx, q.BucketSig, live, qopts, func(string) bool { return false },
-			func(_ uint32, _ string, _ ShapeBucketRecMeta) (ShapeBucketClaimStatus, error) { return ShapeBucketClaimWon, nil })
+		spent := make(map[string]bool)
+		won1, ri1, err1 := idx.ClaimNextOrdered(ctx, q.BucketSig, live, qopts, func(name string) bool { return spent[name] },
+			func(_ uint32, name string, _ ShapeBucketRecMeta) (ShapeBucketClaimStatus, error) {
+				spent[name] = true
+				return ShapeBucketClaimWon, nil
+			})
 		if err1 != nil || !won1 || idx.RecName(ri1) != "rec-0-num" {
 			t.Fatalf("caller 1 want rec-0-num, got won=%v name=%q err=%v", won1, idx.RecName(ri1), err1)
 		}
-		won2, ri2, err2 := idx.ClaimNextOrdered(ctx, q.BucketSig, live, qopts, func(string) bool { return false },
-			func(_ uint32, _ string, _ ShapeBucketRecMeta) (ShapeBucketClaimStatus, error) { return ShapeBucketClaimWon, nil })
+		won2, ri2, err2 := idx.ClaimNextOrdered(ctx, q.BucketSig, live, qopts, func(name string) bool { return spent[name] },
+			func(_ uint32, name string, _ ShapeBucketRecMeta) (ShapeBucketClaimStatus, error) {
+				spent[name] = true
+				return ShapeBucketClaimWon, nil
+			})
 		if err2 != nil || !won2 || idx.RecName(ri2) != "rec-01-unsafe" {
 			t.Fatalf("caller 2 must fall through to rec-01-unsafe after rec-0-num spent, got won=%v name=%q err=%v", won2, idx.RecName(ri2), err2)
 		}
