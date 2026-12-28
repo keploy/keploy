@@ -557,12 +557,8 @@ func TestGeneric_200NeverRecordedPlainReads_6000Equal_FastEqualsFull(t *testing.
 				answered.Add(1)
 			}
 			call := mm.MarkCallRound()
-			name, _ := mm.FindStagedNotOwned(models.GENERIC, call, func(mk *models.Mock) bool {
-				return mk != nil && mk.Spec.Metadata[models.MetadataLifetimeKey] == models.MetadataLifetimePerTest &&
-					len(mk.Spec.GenericRequests) == 1 && len(mk.Spec.GenericRequests[0].Message) == 1 &&
-					mk.Spec.GenericRequests[0].Message[0].Data == base64.StdEncoding.EncodeToString(live)
-			})
-			if name != "" {
+			present, known, moved := mm.HasStagedGenericPerTestDigest(call, sha256.Sum256(live))
+			if moved || !known || present {
 				errs.Add(1)
 			}
 		}(i)
