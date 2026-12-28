@@ -191,7 +191,7 @@ func getOrBuildGenericShapeBucketIndex(
 	// Default UUIDSafeInView=false for both SQL Server and Generic so boot and
 	// unknown UUIDs are never refused unless explicitly opted in for recorded-UUID
 	// exact lookup.
-	return getOrBuildGenericShapeBucketIndexMode(ctx, db, viewTag, live, false, false, filterFn, lists...)
+	return getOrBuildGenericShapeBucketIndexMode(ctx, db, viewTag, live, false, filterFn, lists...)
 }
 
 func genericShapeBucketEntryDisabled(db integrations.MockMemDb) bool {
@@ -227,7 +227,7 @@ func genericMockIsFixedTestWindowRow(m *models.Mock, sched *models.WindowSchedul
 			return true
 		}
 	}
-	return m.TestModeInfo.Lifetime == models.LifetimePerTest
+	return m.TestModeInfo.IsFiltered
 }
 
 func getOrBuildGenericShapeBucketIndexMode(
@@ -236,7 +236,6 @@ func getOrBuildGenericShapeBucketIndexMode(
 	viewTag string,
 	live GenericShapeBucketLive,
 	uuidSafeInView bool,
-	outsideOnly bool,
 	filterFn func(*models.Mock) bool,
 	lists ...[]*models.Mock,
 ) (*integrations.ShapeBucketIndex, bool) {
@@ -268,18 +267,11 @@ func getOrBuildGenericShapeBucketIndexMode(
 	sched := integrations.RecordedWindowScheduleOf(rootDb)
 	effectiveTag := viewTag
 	if filterFn == nil && hasWholeSet {
-		switch {
-		case outsideOnly && uuidSafeInView:
-			effectiveTag = "whole:outside:uuidsafe"
-		case outsideOnly:
-			effectiveTag = "whole:outside"
-		case uuidSafeInView:
+		if uuidSafeInView {
 			effectiveTag = "whole:uuidsafe"
-		default:
+		} else {
 			effectiveTag = "whole"
 		}
-	} else if outsideOnly {
-		effectiveTag = "outside:" + viewTag
 	}
 
 	idx, _, err := integrations.GetOrBuildShapeBucketIndex(ctx, db, integrations.ShapeBucketConfig{
@@ -292,17 +284,25 @@ func getOrBuildGenericShapeBucketIndexMode(
 		Stream: func(sctx context.Context, visit func(*models.Mock) bool) error {
 			if filterFn == nil && hasWholeSet {
 				count := 0
+				var loadErr error
 				whole, rerr := integrations.RangeAllRecordedSet(rootDb, func(_ string, load func() (*models.Mock, error)) bool {
 					count++
 					if count&255 == 0 && sctx != nil && sctx.Err() != nil {
 						return false
 					}
 					m, lerr := load()
-					if lerr != nil || m == nil || m.Kind != models.GENERIC {
+					if lerr != nil {
+						loadErr = lerr
+						return false
+					}
+					if m == nil || m.Kind != models.GENERIC {
 						return true
 					}
 					return visit(m)
 				})
+				if loadErr != nil {
+					return loadErr
+				}
 				if rerr != nil {
 					return rerr
 				}
@@ -335,7 +335,7 @@ func getOrBuildGenericShapeBucketIndexMode(
 			if m == nil || m.Kind != models.GENERIC || len(m.Spec.GenericRequests) == 0 {
 				return true
 			}
-			if outsideOnly && genericMockIsFixedTestWindowRow(m, sched) {
+			if genericMockIsFixedTestWindowRow(m, sched) {
 				return true
 			}
 			if live.IsTDS && isTDSNonQueryProtocolMock(m) {
@@ -521,7 +521,7 @@ func tryGenericShapeBucketDynamicPreFilter(
 		return false, nil
 	}
 	if res.NeverRecorded {
-		if genericBeforeFirstTest(db) && live.IsWrite && !live.IsTDS && !isGenericOrTDSLockShape(liveBytes) {
+		if genericBeforeFirstTest(db) && live.IsWrite && !live.IsTDS && !idx.AllAnswersHaveData && !isGenericOrTDSLockShape(liveBytes) {
 			return false, nil
 		}
 		return true, nil
@@ -601,7 +601,7 @@ func tryGenericShapeBucketOutsideWrite(
 	// and check per-candidate eligibility at query/claim time.
 	tag := "ow:" + scopeTag + ":" + extraTag
 	viewTag := formatGenericShapeBucketViewTag(tag, false, pool, spentBg)
-	idx, okIdx := getOrBuildGenericShapeBucketIndexMode(ctx, mockDb, viewTag, live, false, !atAppStart, nil, pool, spentBg)
+	idx, okIdx := getOrBuildGenericShapeBucketIndexMode(ctx, mockDb, viewTag, live, false, nil, pool, spentBg)
 	if !okIdx {
 		return false, nil, false, nil
 	}
@@ -837,7 +837,7 @@ func tryGenericShapeBucketOutsideWrite(
 			return false, nil, false, nil
 		}
 		exactTag := formatGenericShapeBucketViewTag(tag+":exact_uuid", false, pool, spentBg)
-		if idxEx, okEx := getOrBuildGenericShapeBucketIndexMode(ctx, mockDb, exactTag, live, true, !atAppStart, nil, pool, spentBg); okEx && idxEx.NumRecs > 0 {
+		if idxEx, okEx := getOrBuildGenericShapeBucketIndexMode(ctx, mockDb, exactTag, live, true, nil, pool, spentBg); okEx && idxEx.NumRecs > 0 {
 			resEx := idxEx.Query(live.Slots, qOptsAll)
 			noteGenericShapeBucketQuery(ctx, "outside_write_exact_uuid", live, resEx)
 			if !resEx.UseSlowPath && !resEx.NeverRecorded && len(resEx.Candidates) > 0 {
@@ -1383,8 +1383,14 @@ func computeGenericProvenWeekdayProofInto(
 			return true
 		}
 		sh, ext, parsed := extractGenericShapeBucketMockWithShape(m)
-		if !parsed || sh != live.ShapeKey || ext.Undecided || len(ext.Slots) != nSlots {
+		if !parsed || sh != live.ShapeKey {
 			return true
+		}
+		if ext.Undecided || len(ext.Slots) != nSlots {
+			for p := range convMask {
+				convMask[p] = 0
+			}
+			return false
 		}
 		recCount++
 		recDate, recDay, hasRecDate := genericSlotsFirstCalendarDate(ext.Slots)
@@ -1453,6 +1459,7 @@ func computeGenericProvenWeekdayProofInto(
 		}
 		if _, okWhole := rootDb.(integrations.AllRecordedSetRanger); okWhole {
 			count := 0
+			var loadErr error
 			whole, rerr := integrations.RangeAllRecordedSet(rootDb, func(_ string, load func() (*models.Mock, error)) bool {
 				count++
 				if count&255 == 0 && ctx != nil && ctx.Err() != nil {
@@ -1460,12 +1467,16 @@ func computeGenericProvenWeekdayProofInto(
 					return false
 				}
 				m, lerr := load()
-				if lerr != nil || m == nil {
+				if lerr != nil {
+					loadErr = lerr
+					return false
+				}
+				if m == nil {
 					return true
 				}
 				return visitMock(m)
 			})
-			if aborted || rerr != nil || (ctx != nil && ctx.Err() != nil) {
+			if aborted || loadErr != nil || rerr != nil || (ctx != nil && ctx.Err() != nil) {
 				return false
 			}
 			if whole {
@@ -2024,6 +2035,10 @@ func tryGenericShapeBucketSharedReadFallback(
 	res, _, err := integrations.RunShapeBucketSharedFallbackWithOpts[*models.Mock](
 		ctx, mockDb, models.GENERIC, live.ShapeKey, live.Slots, qOpts.Now, qOpts.AppZone, fbOpts, nil,
 		func(fctx context.Context) (*models.Mock, error) {
+			var poolCache *outsideRuleAPoolMetaCache
+			if echo, echoEp, _, _ := getGenericDynamicEcho(mockDb); echo != nil && len(allMocks) >= 16 {
+				poolCache = echo.getOrBuildSharedRuleAPoolMeta(fctx, mockDb, echoEp, allMocks)
+			}
 			var firstFit *models.Mock
 			for i, cand := range allMocks {
 				if i&63 == 0 && fctx != nil && fctx.Err() != nil {
@@ -2046,7 +2061,7 @@ func tryGenericShapeBucketSharedReadFallback(
 				if candOpts.AppZone == nil {
 					candOpts.AppZone = qOpts.AppZone
 				}
-				if outsideRuleACandidateAllowed(mockDb, cand, sentReq, liveRaw, nil, nil, candOpts, true) {
+				if outsideRuleACandidateAllowed(mockDb, cand, sentReq, liveRaw, allMocks, &poolCache, candOpts, true) {
 					firstFit = cand
 				}
 			}
@@ -2125,7 +2140,7 @@ func tryGenericShapeBucketGapRead(
 	// Step 1: exact-UUID / standard safe-slot view (UUIDSafeInView=true when
 	// looking up a recorded UUID, false otherwise).
 	exactTag := formatGenericShapeBucketViewTag(sitePrefix+":exact", false, poolA, poolB)
-	if idxExact, okIdx := getOrBuildGenericShapeBucketIndexMode(ctx, mockDb, exactTag, live, hasUUID, skipOwned && !beforeFirst, nil, poolA, poolB); okIdx && idxExact.NumRecs > 0 {
+	if idxExact, okIdx := getOrBuildGenericShapeBucketIndexMode(ctx, mockDb, exactTag, live, hasUUID, nil, poolA, poolB); okIdx && idxExact.NumRecs > 0 {
 		bigExact = idxExact.NumRecs > genericShapeBucketBigShapeThreshold && !beforeFirst
 		resExact, exactSlots, provenWD := genericQueryReadWithProvenWeekday(ctx, mockDb, idxExact, live, qOpts, poolA, poolB)
 		noteGenericShapeBucketQuery(ctx, sitePrefix+"_exact", live, resExact)
@@ -2217,7 +2232,7 @@ func tryGenericShapeBucketGapRead(
 		return false, nil
 	}
 	wildTag := formatGenericShapeBucketViewTag(sitePrefix+":wild", false, poolA, poolB)
-	idxWild, okWild := getOrBuildGenericShapeBucketIndexMode(ctx, mockDb, wildTag, live, false, skipOwned && !beforeFirst, nil, poolA, poolB)
+	idxWild, okWild := getOrBuildGenericShapeBucketIndexMode(ctx, mockDb, wildTag, live, false, nil, poolA, poolB)
 	if !okWild || idxWild.NumRecs == 0 {
 		if !okWild && !beforeFirst && len(allMocks) > genericShapeBucketBigShapeThreshold && (ctx == nil || ctx.Err() == nil) {
 			return tryGenericShapeBucketSharedReadFallback(ctx, mockDb, reqBuff, liveRaw, live, qOpts, allMocks, baseOpts, sitePrefix+":wild_trunc", candEligible)
@@ -2361,7 +2376,7 @@ func tryGenericShapeBucketOpenRead(
 	// stays identical between fast and full paths.
 	if hasUUID || !live.IsTDS {
 		exactTag := formatGenericShapeBucketViewTag("openread_exact:po="+strconv.FormatBool(presentOnly), false, bgUnf)
-		if idxExact, okEx := getOrBuildGenericShapeBucketIndexMode(ctx, mockDb, exactTag, live, hasUUID, true, nil, bgUnf); okEx && idxExact.NumRecs > 0 {
+		if idxExact, okEx := getOrBuildGenericShapeBucketIndexMode(ctx, mockDb, exactTag, live, hasUUID, nil, bgUnf); okEx && idxExact.NumRecs > 0 {
 			if idxExact.NumRecs > genericShapeBucketBigShapeThreshold {
 				sawBigShape = true
 			}
@@ -2418,7 +2433,7 @@ func tryGenericShapeBucketOpenRead(
 
 	tag := "openread:po=" + strconv.FormatBool(presentOnly)
 	viewTag := formatGenericShapeBucketViewTag(tag, false, bgUnf)
-	idx, okIdx := getOrBuildGenericShapeBucketIndexMode(ctx, mockDb, viewTag, live, false, true, nil, bgUnf)
+	idx, okIdx := getOrBuildGenericShapeBucketIndexMode(ctx, mockDb, viewTag, live, false, nil, bgUnf)
 	openEligible := func(cand *models.Mock) bool {
 		if cand == nil || len(cand.Spec.GenericResponses) == 0 || isRefusedMock(refused, cand) {
 			return false

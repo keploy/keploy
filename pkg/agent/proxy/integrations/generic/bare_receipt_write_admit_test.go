@@ -535,6 +535,12 @@ func TestGenericAppStart_NewWordAndDigitWriteAnswered_LockStillRefused(t *testin
 	if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("WRITE cfg gamma 2026-12-28\n")}, mm); err != nil || !ok {
 		t.Fatalf("app-start ordinary write with new word gamma MUST answer, got ok=%v err=%v resp=%q", ok, err, decodeGenericRespData(t, resp))
 	}
+	if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("WRITE cfg alpha 2026-12-28\n")}, mm); err != nil || !ok {
+		t.Fatalf("app-start recorded alpha MUST still answer after gamma, got ok=%v err=%v resp=%q", ok, err, decodeGenericRespData(t, resp))
+	}
+	if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("WRITE cfg beta 2026-12-28\n")}, mm); err != nil || !ok {
+		t.Fatalf("app-start recorded beta MUST still answer after gamma, got ok=%v err=%v resp=%q", ok, err, decodeGenericRespData(t, resp))
+	}
 	if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("WRITE num 3 2026-12-28\n")}, mm); err != nil || !ok {
 		t.Fatalf("app-start ordinary write with new 1-digit 3 MUST answer, got ok=%v err=%v resp=%q", ok, err, decodeGenericRespData(t, resp))
 	}
@@ -853,9 +859,33 @@ func TestSingleDigitBesideDate_UnifiedShapeProofRule(t *testing.T) {
 			if err1 != nil || !ok1 || decodeGenericRespData(t, resp1) != "sched-1" {
 				t.Fatalf("recorded id=1 Tue wd=2 MUST answer sched-1, got ok=%v err=%v resp=%q", ok1, err1, decodeGenericRespData(t, resp1))
 			}
-			// Unrecorded id=2 with Tue wd=2 MUST refuse (never alias @p1 onto @p2).
-			if ok2, resp2, err2 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkPosSchedRPC("2", "2", "2026-12-29")}, mm); err2 == nil && ok2 {
+			// Unrecorded id=2 with Tue wd=2 MUST refuse (never alias @p1 onto @p2),
+			// for both 1 caller and 200 concurrent callers.
+			liveUnrec := mkPosSchedRPC("2", "2", "2026-12-29")
+			if ok2, resp2, err2 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{liveUnrec}, mm); err2 == nil && ok2 {
 				t.Fatalf("unrecorded id=2 matching live Tue wd=2 MUST refuse, got %q", decodeGenericRespData(t, resp2))
+			}
+			const callers = 200
+			var okCnt atomic.Int64
+			var errCnt atomic.Int64
+			var wg sync.WaitGroup
+			wg.Add(callers)
+			for i := 0; i < callers; i++ {
+				go func() {
+					defer wg.Done()
+					ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{liveUnrec}, mm)
+					if err != nil {
+						errCnt.Add(1)
+						return
+					}
+					if ok {
+						okCnt.Add(1)
+					}
+				}()
+			}
+			wg.Wait()
+			if okCnt.Load() != 0 || errCnt.Load() != 0 {
+				t.Fatalf("200 callers unrecorded id=2 matching live Tue wd=2: ok=%d err=%d, want 0/0 refused", okCnt.Load(), errCnt.Load())
 			}
 		})
 	}

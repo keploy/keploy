@@ -3751,7 +3751,7 @@ func isTDSWeekdayFieldName(field string) bool {
 		low = low[idx+1:]
 	}
 	switch low {
-	case "day_of_week", "dayofweek", "weekday", "dow", "isodow", "wday":
+	case "day_of_week", "dayofweek", "weekday", "dow", "isodow", "wday", "day_name", "dayname":
 		return true
 	}
 	return false
