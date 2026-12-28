@@ -108,6 +108,7 @@ on:
       - '.github/workflows/test_workflow_scripts/test-iid.sh'
       - '.github/workflows/test_workflow_scripts/docker-build-retry.sh'
       - '.github/workflows/test_workflow_scripts/mongo-ci.sh'
+      - '.github/workflows/test_workflow_scripts/mongo-ci.tests.sh'
       - '.github/workflows/test_workflow_scripts/json-pass-helpers.sh'
       - '.github/workflows/test_workflow_scripts/sudo_env.sh'
       - '.github/workflows/test_workflow_scripts/hang_guard.sh'
@@ -150,6 +151,7 @@ on:
       - '.github/workflows/test_workflow_scripts/test-iid.sh'
       - '.github/workflows/test_workflow_scripts/docker-build-retry.sh'
       - '.github/workflows/test_workflow_scripts/mongo-ci.sh'
+      - '.github/workflows/test_workflow_scripts/mongo-ci.tests.sh'
       - '.github/workflows/test_workflow_scripts/json-pass-helpers.sh'
       - '.github/workflows/test_workflow_scripts/sudo_env.sh'
       - '.github/workflows/test_workflow_scripts/hang_guard.sh'
@@ -382,3 +384,13 @@ jobs:
 
       - name: Test OSS release publishes no Windows asset
         run: bash .github/workflows/test_workflow_scripts/release-no-windows-asset.tests.sh
+
+  mongo-ci:
+    # Seven cases against a fake docker binary; under a second.
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Test mongo-ci.sh (60 s ping budget starts after pull and container launch; timeout and early exit report state and logs)
+        run: bash .github/workflows/test_workflow_scripts/mongo-ci.tests.sh

@@ -80,10 +80,15 @@ mongo_ping_said() {
 
 start_mongo() {
   local name="${MONGO_NAME:-mongoDb}" image="${MONGO_IMAGE:-mongo}"
-  local deadline=$((SECONDS + 60)) state
+  local deadline state
+  MONGO_PING_RC=""
+  MONGO_PING_OUTPUT=""
   docker rm -f "$name" >/dev/null 2>&1 || true
   docker_pull_retry "$image"
   docker run -d --name "$name" -p 27017:27017 "$@" "$image" >/dev/null || return 1
+  # Start the 60 s readiness budget only after image pull and container launch
+  # finish so a slow docker pull cannot exhaust the wait before the first ping.
+  deadline=$((SECONDS + 60))
   while [ "$SECONDS" -lt "$deadline" ]; do
     # The probe's own words and exit are kept: while mongod starts they are
     # the only account of what the probe met (ECONNREFUSED, a missing
