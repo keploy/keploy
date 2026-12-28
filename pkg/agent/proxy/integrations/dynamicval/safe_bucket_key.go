@@ -1,0 +1,540 @@
+package dynamicval
+
+import (
+	"hash/fnv"
+	"strings"
+)
+
+// SafeDifferentKeyClass identifies the closed positive-list value class under
+// which SafeDifferentBucketKey proves that any two distinct keys under the
+// same field name and class always receive VerdictDifferent from
+// MatchFieldValueVerdict.
+type SafeDifferentKeyClass uint8
+
+const (
+	// SafeDifferentClassNone indicates that the value or field name is not
+	// guaranteed to produce VerdictDifferent against other values; callers
+	// MUST treat the position as unsafe (never refuse on hash miss).
+	SafeDifferentClassNone SafeDifferentKeyClass = iota
+
+	// SafeDifferentClassNumber covers bounded plain numeric literals (<= 9
+	// integer digits, non-calendar, non-epoch, non-measured, non-code/nonce,
+	// non-PID/port/countdown/timezone) under a non-empty safe field name.
+	SafeDifferentClassNumber
+
+	// SafeDifferentClassWord covers strict plain words and short alpha phrases
+	// (< 5 words, no digits, no weekday/month tokens, no host/timezone/token
+	// field names, no hex/opaque/base64 lookalikes).
+	SafeDifferentClassWord
+
+	// SafeDifferentClassEmail covers strict plain-letter email addresses (zero
+	// digits, no weekday/month alpha runs, non-token/credential field names).
+	SafeDifferentClassEmail
+
+	// SafeDifferentClassIBAN covers valid ISO 13616 IBAN strings without
+	// embedded compact calendar dates.
+	SafeDifferentClassIBAN
+)
+
+// SafeDifferentKeyOptions controls optional canonicalization in
+// SafeDifferentBucketKeyWithOptions.
+type SafeDifferentKeyOptions struct {
+	// CaseInsensitive folds ASCII/Unicode case for word, email, and IBAN keys
+	// so case variants share one bucket (widening candidates, never narrowing).
+	CaseInsensitive bool
+
+	// JSONRPCRootID marks the top-level "id" field of a JSON-RPC object, where
+	// MatchFieldValueVerdict treats 1..19 digit numbers as VerdictUnclear.
+	JSONRPCRootID bool
+}
+
+// SafeDifferentKey is the canonical positive-list bucket key returned by
+// SafeDifferentBucketKey.
+type SafeDifferentKey struct {
+	Class SafeDifferentKeyClass
+	Key   uint64
+}
+
+// GuaranteedDifferent reports whether k and other are guaranteed by the shared
+// dynamicval judge to return VerdictDifferent (same valid class with distinct
+// canonical keys, or either side is a valid IBAN with distinct keys).
+func (k SafeDifferentKey) GuaranteedDifferent(other SafeDifferentKey) bool {
+	if k.Class == SafeDifferentClassNone || other.Class == SafeDifferentClassNone {
+		return false
+	}
+	if k.Key == other.Key && k.Class == other.Class {
+		return false
+	}
+	if k.Class == other.Class {
+		return true
+	}
+	return k.Class == SafeDifferentClassIBAN || other.Class == SafeDifferentClassIBAN
+}
+
+// IsSafeNumericFieldName reports whether fieldName is safe for plain-number
+// inequality refusal by MatchFieldValueVerdict (i.e. non-empty and none of
+// dynamicval's numeric-exception field rules can fire on it).
+func IsSafeNumericFieldName(fieldName string) bool {
+	if strings.TrimSpace(fieldName) == "" {
+		return false
+	}
+	if isUnsafeGeneralFieldName(fieldName) {
+		return false
+	}
+	if isTimeFieldName(fieldName) ||
+		isTimeOrDateWordFieldName(fieldName) ||
+		fieldNameHasClockUnitWord(fieldName, "hour", "hours") ||
+		fieldNameHasClockUnitWord(fieldName, "minute", "minutes") ||
+		isMinuteBucketFieldName(fieldName) {
+		return false
+	}
+	// Check both integer and fractional probes so fields like bare "time" or
+	// "DurationSeconds" (which become measured when either side has a decimal
+	// or exponent) are always excluded regardless of the individual value.
+	if isMeasuredNumberFieldName(fieldName, "1", "2") ||
+		isMeasuredNumberFieldName(fieldName, "1.5", "2.5") {
+		return false
+	}
+	if isProcessIDFieldName(fieldName) ||
+		isClientPortFieldName(fieldName) ||
+		isNumericCodeFieldName(fieldName) ||
+		isNumericNonceFieldName(fieldName) ||
+		isCountdownSecondsFieldName(fieldName) ||
+		isTimezoneFieldName(fieldName) ||
+		bareCalendarUnitFromFieldName(fieldName) != bareCalendarUnitNone ||
+		clockRelativeDaysSign(fieldName) != 0 {
+		return false
+	}
+	return true
+}
+
+func isUnsafeGeneralFieldName(fieldName string) bool {
+	if fieldName == "" {
+		return false
+	}
+	return IsCorrelationHeader(fieldName) ||
+		IsCredentialHeader(fieldName) ||
+		IsOpaqueTokenFieldName(fieldName) ||
+		IsCredentialFieldName(fieldName) ||
+		isCredentialScopeFieldName(fieldName) ||
+		isThreadWorkerFieldName(fieldName) ||
+		isHostIdentityFieldName(fieldName)
+}
+
+// SafeDifferentBucketKey computes a positive-list bucket key for (fieldName,
+// value). It returns ok=false for every value or field name that the shared
+// judge might accept as VerdictAppMinted or VerdictUnclear.
+//
+// Invariant (enforced by FuzzSafeDifferentBucketKey):
+//
+//	If k1, ok1 := SafeDifferentBucketKey(field, a) and
+//	   k2, ok2 := SafeDifferentBucketKey(field, b) satisfy
+//	   ok1 && ok2 && k1.GuaranteedDifferent(k2),
+//	then MatchFieldValueVerdict(field, a, b, opts) == VerdictDifferent
+//	for every clock (RecordedAt, Now, AppZone), IndexIncomplete (false/true),
+//	ObservedChanging (false/true), and KnownSet (without inbound-pair,
+//	credential-rotation, or JSON-RPC root-ID overrides).
+func SafeDifferentBucketKey(fieldName, value string) (SafeDifferentKey, bool) {
+	return SafeDifferentBucketKeyWithOptions(fieldName, value, SafeDifferentKeyOptions{})
+}
+
+// SafeDifferentBucketKeyWithOptions behaves like SafeDifferentBucketKey with
+// explicit options (CaseInsensitive folding and JSONRPCRootID guard).
+func SafeDifferentBucketKeyWithOptions(fieldName, value string, opts SafeDifferentKeyOptions) (SafeDifferentKey, bool) {
+	if value == "" || len(value) > 128 {
+		return SafeDifferentKey{}, false
+	}
+	// MatchFieldValueVerdict does not trim surrounding whitespace; leading or
+	// trailing blanks break isPlainNumber/isStrictPlainWords/isValidIBAN.
+	if value[0] <= ' ' || value[len(value)-1] <= ' ' || strings.TrimSpace(value) != value {
+		return SafeDifferentKey{}, false
+	}
+
+	// 1. Valid ISO 13616 IBANs (Step 5 of matchValueVerdictDepth): always
+	// VerdictDifferent against any distinct value (unless embedded compact
+	// dates could trigger Step 1c template matching).
+	if isValidIBAN(value) && !hasEmbeddedCompactDateDigits(value) && !isUnsafeGeneralFieldName(fieldName) {
+		norm := value
+		if opts.CaseInsensitive {
+			norm = strings.ToLower(norm)
+		}
+		return SafeDifferentKey{
+			Class: SafeDifferentClassIBAN,
+			Key:   fnv64SafeKey('I', norm),
+		}, true
+	}
+
+	// 2. Plain numbers (Step 7 of matchValueVerdictDepth): require a known
+	// safe non-empty field name, bounded length (<= 9 integer digits), and no
+	// calendar-period / compact-date / epoch / JSON-RPC ambiguity.
+	if isPlainNumber(value) {
+		if opts.JSONRPCRootID || !IsSafeNumericFieldName(fieldName) {
+			return SafeDifferentKey{}, false
+		}
+		if !isSafePlainNumberValue(fieldName, value) {
+			return SafeDifferentKey{}, false
+		}
+		norm, ok := canonicalSafeNumericText(value)
+		if !ok {
+			return SafeDifferentKey{}, false
+		}
+		return SafeDifferentKey{
+			Class: SafeDifferentClassNumber,
+			Key:   fnv64SafeKey('#', norm),
+		}, true
+	}
+
+	if isUnsafeGeneralFieldName(fieldName) || isTimezoneFieldName(fieldName) {
+		return SafeDifferentKey{}, false
+	}
+
+	// 3. Strict plain-word emails (Step 8: isStrictPlainWordEmailPair).
+	if strings.IndexByte(value, '@') >= 0 {
+		if !isStrictPlainWordEmailSingle(value) || hasClockWeekdayOrMonthAlphaRun(value) {
+			return SafeDifferentKey{}, false
+		}
+		norm := value
+		if opts.CaseInsensitive {
+			norm = strings.ToLower(norm)
+		}
+		return SafeDifferentKey{
+			Class: SafeDifferentClassEmail,
+			Key:   fnv64SafeKey('E', norm),
+		}, true
+	}
+
+	// 4. Strict plain words / short alpha phrases (Step 8: isStrictPlainWords).
+	if isSafePlainWordValue(value) {
+		norm := value
+		if opts.CaseInsensitive {
+			norm = strings.ToLower(norm)
+		}
+		return SafeDifferentKey{
+			Class: SafeDifferentClassWord,
+			Key:   fnv64SafeKey('W', norm),
+		}, true
+	}
+
+	// Positive-list default: everything else is unknown -> ok=false.
+	return SafeDifferentKey{}, false
+}
+
+func isSafePlainNumberValue(fieldName, value string) bool {
+	u := value
+	if u[0] == '+' || u[0] == '-' {
+		u = u[1:]
+	}
+	if u == "" {
+		return false
+	}
+	dotIdx := strings.IndexByte(u, '.')
+	if dotIdx < 0 {
+		// Reject >= 10 digits: rules out 10-digit YYYYMMDDHH, Liquibase
+		// DEPLOYMENT_ID, 10/13/16/19-digit Unix epochs, 11..14-digit compact
+		// date-hour-minute and date-prefixed counters, and 15+ digit IDs.
+		if len(u) >= 10 {
+			return false
+		}
+		// Reject 8-digit compact calendar dates (YYYYMMDD).
+		if len(u) == 8 {
+			if _, ok := parseCompactCalendarDate(u); ok {
+				return false
+			}
+		}
+		// Reject 6-digit YYYYMM / YYYYWW and 4-digit calendar years unless
+		// fieldName is explicitly non-calendar.
+		if !isNonCalendarFieldName(fieldName) {
+			if len(u) == 6 {
+				if _, _, ok := parseCompactYearMonth(u); ok {
+					return false
+				}
+				if _, _, ok := parseCompactYearWeek(u); ok {
+					return false
+				}
+			}
+			if len(u) == 4 {
+				if _, ok := parseCalendarYear(u); ok {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	// Decimal number: reject >= 10 integer digits (fractional Unix epochs)
+	// and overly long decimals.
+	intPart := u[:dotIdx]
+	fracPart := u[dotIdx+1:]
+	if len(intPart) >= 10 || len(u) > 16 {
+		return false
+	}
+	// Also guard bare ".5" or "5." forms if ambiguous; require digits on both
+	// sides of the decimal point or simple leading-zero decimal.
+	if len(intPart) == 0 || len(fracPart) == 0 {
+		return false
+	}
+	return true
+}
+
+func isSafePlainWordValue(value string) bool {
+	if !isStrictPlainWords(value) {
+		return false
+	}
+	// Never allow sort/filter/comparison punctuation (Step 7c) or multi-word
+	// free-text length (Step 3d triggers at >= 5 words).
+	if strings.ContainsAny(value, ",|:<>=") {
+		return false
+	}
+	if strings.ContainsRune(value, ' ') {
+		if len(strings.Fields(value)) >= 5 {
+			return false
+		}
+	}
+	// Reject English weekday and month names anywhere in the word/phrase
+	// (Steps 1d and 7b).
+	if hasClockWeekdayOrMonthAlphaRun(value) {
+		return false
+	}
+	// Guard against ObservedChanging=true in MatchIDOrToken:
+	// - 16..32 pure-hex alpha-only strings (e.g. "abcdefabcdefabcd") can match
+	//   KindHexID;
+	// - >= 15-char mixed-case or high-entropy alpha strings can match Base64
+	//   or NanoID (Step 8/9 of MatchIDOrToken).
+	if len(value) >= 15 {
+		if isHexToken(value, 15, 128) {
+			return false
+		}
+		if isNamedRandomOpaqueToken(value) || IsHighEntropyOpaqueToken(value) || IsBase64Token(value) {
+			return false
+		}
+		if hasMixedCaseBeyondTitle(value) && !isWordPhrase(value) {
+			return false
+		}
+	}
+	return true
+}
+
+func hasMixedCaseBeyondTitle(s string) bool {
+	hasUpper, hasLower := false, false
+	upperAfterFirst := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			hasUpper = true
+			if i > 0 {
+				upperAfterFirst = true
+			}
+		} else if c >= 'a' && c <= 'z' {
+			hasLower = true
+		}
+	}
+	return hasUpper && hasLower && upperAfterFirst
+}
+
+func isStrictPlainWordEmailSingle(s string) bool {
+	if len(s) > 128 || strings.ContainsAny(s, " \t\r\n") || strings.Count(s, "@") != 1 {
+		return false
+	}
+	local, domain, ok := strings.Cut(s, "@")
+	if !ok || local == "" || !strings.ContainsRune(domain, '.') {
+		return false
+	}
+	localParts := strings.FieldsFunc(local, func(r rune) bool { return r == '.' || r == '_' || r == '-' })
+	if len(localParts) == 0 {
+		return false
+	}
+	for _, p := range localParts {
+		if !isPlainAlphaWord(p) {
+			return false
+		}
+	}
+	domParts := strings.Split(domain, ".")
+	if len(domParts) < 2 {
+		return false
+	}
+	for _, p := range domParts {
+		if !isStrictPlainWords(p) {
+			return false
+		}
+	}
+	return true
+}
+
+func hasClockWeekdayOrMonthAlphaRun(s string) bool {
+	n := len(s)
+	i := 0
+	for i < n {
+		for i < n && !isASCIIAlpha(s[i]) {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		start := i
+		for i < n && isASCIIAlpha(s[i]) {
+			i++
+		}
+		run := s[start:i]
+		if len(run) >= 3 && len(run) <= 9 {
+			if _, _, _, ok := parseEnglishWeekdayName(run); ok {
+				return true
+			}
+			if _, _, _, ok := parseEnglishMonthName(run); ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasEmbeddedCompactDateDigits(s string) bool {
+	n := len(s)
+	for i := 0; i+8 <= n; i++ {
+		allDig := true
+		for j := 0; j < 8; j++ {
+			if s[i+j] < '0' || s[i+j] > '9' {
+				allDig = false
+				break
+			}
+		}
+		if allDig {
+			if _, ok := parseCompactCalendarDate(s[i : i+8]); ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// IsWrappedOrBareStructuredID reports whether value is a bare structured
+// dynamic ID (UUID, dashless UUID, ULID, KSUID, ObjectID, or 16..32-char hex
+// ID) OR contains one wrapped in common key/path delimiters (such as
+// "sess:<uuid>", "/orders/<uuid>", "order:<uuid>", "idem:<uuid>", "{<uuid>}",
+// or "wrote-<uuid>").
+func IsWrappedOrBareStructuredID(value string) bool {
+	s := strings.TrimSpace(value)
+	if len(s) < 16 || len(s) > MaxJWTLen {
+		return false
+	}
+	if isBareStructuredDynamicID(s) {
+		return true
+	}
+	// Check segments split by non-UUID delimiters (keeping '-' intact so dashed
+	// UUIDs stay whole).
+	start := 0
+	for i := 0; i <= len(s); i++ {
+		if i == len(s) || isStructuredWrapperDelim(s[i]) {
+			seg := s[start:i]
+			if len(seg) >= 16 {
+				if isBareStructuredDynamicID(seg) || hasPrefixedOrSuffixedUUID(seg) {
+					return true
+				}
+			}
+			start = i + 1
+		}
+	}
+	return false
+}
+
+func isBareStructuredDynamicID(s string) bool {
+	return IsUUID(s) || IsUUIDNoDash(s) || IsULID(s) || IsKSUID(s) || IsObjectID(s) || IsHexID(s)
+}
+
+func isStructuredWrapperDelim(c byte) bool {
+	switch c {
+	case '/', ':', ';', ',', '|', '{', '}', '(', ')', '[', ']', '=', '?', '&', ' ', '\t', '\r', '\n', '\'', '"', '#':
+		return true
+	}
+	return false
+}
+
+// hasPrefixedOrSuffixedUUID detects a 36-char dashed UUID or 24/26/27/32-char
+// structured ID attached via '_' or '-' (e.g. "wrote-<uuid>", "item_<ulid>").
+func hasPrefixedOrSuffixedUUID(seg string) bool {
+	n := len(seg)
+	if n < 17 {
+		return false
+	}
+	for i := 0; i < n; i++ {
+		if seg[i] != '_' && seg[i] != '-' {
+			continue
+		}
+		tail := seg[i+1:]
+		if len(tail) >= 16 && isBareStructuredDynamicID(tail) {
+			return true
+		}
+		head := seg[:i]
+		if len(head) >= 16 && isBareStructuredDynamicID(head) {
+			return true
+		}
+	}
+	return false
+}
+
+func canonicalSafeNumericText(s string) (string, bool) {
+	if len(s) == 0 {
+		return "", false
+	}
+	i := 0
+	neg := false
+	if s[i] == '+' || s[i] == '-' {
+		neg = s[i] == '-'
+		i++
+		if i == len(s) {
+			return "", false
+		}
+	}
+	intStart := i
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	intEnd := i
+	fracStart, fracEnd := i, i
+	if i < len(s) && s[i] == '.' {
+		i++
+		fracStart = i
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		fracEnd = i
+	}
+	if i != len(s) || (intStart == intEnd && fracStart == fracEnd) {
+		return "", false
+	}
+	intPart := s[intStart:intEnd]
+	fracPart := s[fracStart:fracEnd]
+	// Strip leading zeros on integer part and trailing zeros on fractional part.
+	for len(intPart) > 0 && intPart[0] == '0' {
+		intPart = intPart[1:]
+	}
+	for len(fracPart) > 0 && fracPart[len(fracPart)-1] == '0' {
+		fracPart = fracPart[:len(fracPart)-1]
+	}
+	if len(intPart) == 0 && len(fracPart) == 0 {
+		return "0", true
+	}
+	var b strings.Builder
+	b.Grow(len(intPart) + len(fracPart) + 3)
+	if neg {
+		b.WriteByte('-')
+	}
+	if len(intPart) == 0 {
+		b.WriteByte('0')
+	} else {
+		b.WriteString(intPart)
+	}
+	if len(fracPart) > 0 {
+		b.WriteByte('.')
+		b.WriteString(fracPart)
+	}
+	return b.String(), true
+}
+
+func fnv64SafeKey(domain byte, s string) uint64 {
+	h := fnv.New64a()
+	var d [2]byte
+	d[0] = domain
+	d[1] = ':'
+	_, _ = h.Write(d[:])
+	_, _ = h.Write([]byte(s))
+	return h.Sum64()
+}
