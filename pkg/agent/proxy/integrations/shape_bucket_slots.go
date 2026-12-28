@@ -288,6 +288,17 @@ func canonicalNumericText(s string) (norm string, isNum bool, uncertain bool) {
 		if expDigStart == i || i != len(s) {
 			return "", false, false
 		}
+		// Count exponent digits AFTER leading zeros: real scientific notation
+		// never carries >= 4 significant exponent digits (e.g. 12-hex
+		// md5("1701321")[:12] == "5e1545924886" or "5e0001234"), so treat
+		// >= 4 exponent digits after leading zeros as opaque text.
+		expNZ := expDigStart
+		for expNZ < i && s[expNZ] == '0' {
+			expNZ++
+		}
+		if i-expNZ >= 4 {
+			return "", false, false
+		}
 		// Bare unpunctuated hex-length strings like 12-hex "123456789e15" or
 		// "123456789e42" (no decimal point, no exponent sign, >=6 mantissa
 		// digits, len>=8) are hex tokens rather than scientific floats; hash

@@ -1449,3 +1449,134 @@ func TestShapeBucketD9_PauseTierBeatsEqualDateAndTwoDateTieBreakAndSharedJudgeFi
 		}
 	})
 }
+
+func TestShapeBucketClaim_SpentHintReconcilesStoreGiveBack(t *testing.T) {
+	ctx := context.Background()
+	recAt := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+
+	// >32 recordings so the cohort enters the giant-bucket ClaimNextOrdered path.
+	const n = 48
+	mocks := make([]*models.Mock, n)
+	for i := 0; i < n; i++ {
+		mocks[i] = &models.Mock{
+			Name: fmt.Sprintf("rep-%03d", i),
+			Kind: models.HTTP,
+			Spec: models.MockSpec{ReqTimestampMock: recAt},
+		}
+	}
+	idx := buildTestDateIndex(t, mocks, func(_ *models.Mock) ShapeBucketExtracted {
+		return ShapeBucketExtracted{
+			Slots: []ShapeBucketSlot{
+				{FieldName: "day", Value: "2026-12-27", Class: ShapeBucketSlotDate},
+			},
+			AnswerHasData: false,
+		}
+	}, true)
+
+	live := []ShapeBucketSlot{{FieldName: "day", Value: "2026-12-28", Class: ShapeBucketSlotDate}}
+	opts := ShapeBucketQueryOpts{Now: now, AppZone: time.UTC}
+	q := idx.Query(live, opts)
+	if !q.GiantBucket {
+		t.Fatalf("expected GiantBucket=true for %d recordings, got %+v", n, q)
+	}
+
+	var mu sync.Mutex
+	storeSpent := make(map[string]bool, n)
+	isSpent := func(name string) bool {
+		mu.Lock()
+		v := storeSpent[name]
+		mu.Unlock()
+		return v
+	}
+	claimOne := func(t *testing.T) ShapeBucketClaimResult {
+		t.Helper()
+		res, err := idx.ClaimNextOrderedDetailed(ctx, q.BucketSig, live, opts, ShapeBucketClaimOpts{}, isSpent,
+			func(_ uint32, name string, _ ShapeBucketRecMeta) (ShapeBucketClaimStatus, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				if storeSpent[name] {
+					return ShapeBucketClaimAlreadySpent, nil
+				}
+				storeSpent[name] = true
+				return ShapeBucketClaimWon, nil
+			})
+		if err != nil {
+			t.Fatalf("ClaimNextOrderedDetailed err: %v", err)
+		}
+		return res
+	}
+
+	t.Run("partial_run_then_repeated_test_restarts_from_rec0", func(t *testing.T) {
+		// First test run consumes the first 20 of 48 recordings.
+		for i := 0; i < 20; i++ {
+			res := claimOne(t)
+			if !res.Won || res.RecIdx != uint32(i) {
+				t.Fatalf("run1 step %d: want won rec %d, got %+v", i, i, res)
+			}
+		}
+
+		// Store gives back the test's recordings (e.g. repeated test / ReleaseExactTest)
+		// WITHOUT calling idx.ReleaseClaimed.
+		mu.Lock()
+		clear(storeSpent)
+		mu.Unlock()
+
+		// Repeated test must start again from rec 0, NOT jump to rec 20.
+		for i := 0; i < n; i++ {
+			res := claimOne(t)
+			if !res.Won || res.RecIdx != uint32(i) {
+				t.Fatalf("run2 step %d: want won rec %d, got %+v", i, i, res)
+			}
+		}
+
+		// All 48 are now genuinely spent in the store -> AllSpent.
+		exhausted := claimOne(t)
+		if exhausted.Won || exhausted.Outcome != ShapeBucketClaimOutcomeAllSpent {
+			t.Fatalf("after consuming all %d: want AllSpent, got %+v", n, exhausted)
+		}
+	})
+
+	t.Run("all_spent_then_repeated_test_and_isolated_middle_give_back", func(t *testing.T) {
+		// Store gives back ONLY an isolated middle recording (rec 17) while all 48
+		// spent hint bits are still set (0, 24, 47 remain spent).
+		mu.Lock()
+		delete(storeSpent, "rep-017")
+		mu.Unlock()
+
+		resMid := claimOne(t)
+		if !resMid.Won || resMid.RecIdx != 17 {
+			t.Fatalf("isolated middle give-back: want won rec 17, got %+v", resMid)
+		}
+
+		// Now store gives back ALL 48 recordings (test opened a third time) and
+		// 48 concurrent callers each claim a distinct recording with zero AllSpent.
+		mu.Lock()
+		clear(storeSpent)
+		mu.Unlock()
+
+		var wg sync.WaitGroup
+		seen := make([]atomic.Int32, n)
+		start := make(chan struct{})
+		for c := 0; c < n; c++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				<-start
+				res := claimOne(t)
+				if !res.Won || int(res.RecIdx) >= n {
+					t.Errorf("concurrent rerun caller %d: want won < %d, got %+v", id, n, res)
+					return
+				}
+				seen[res.RecIdx].Add(1)
+			}(c)
+		}
+		close(start)
+		wg.Wait()
+		for i := 0; i < n; i++ {
+			if got := seen[i].Load(); got != 1 {
+				t.Fatalf("concurrent rerun rec %d claimed %d times, want 1", i, got)
+			}
+		}
+	})
+}
