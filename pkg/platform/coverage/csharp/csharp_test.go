@@ -7,7 +7,43 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"go.uber.org/zap"
 )
+
+func TestGetCoverage_ReadsBranchCoverage(t *testing.T) {
+	dir := t.TempDir()
+	reportDir := filepath.Join(dir, "target", "site", "KeployE2E")
+	if err := os.MkdirAll(reportDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cobertura := `<?xml version="1.0" encoding="utf-8"?>
+<coverage line-rate="0.5" branch-rate="0.25">
+  <packages>
+    <package name="p" line-rate="0.5" branch-rate="0.25">
+      <classes>
+        <class name="Calc" filename="Calc.cs" line-rate="0.5" branch-rate="0.25"/>
+      </classes>
+    </package>
+  </packages>
+</coverage>`
+	if err := os.WriteFile(filepath.Join(reportDir, "e2e.cobertura"), []byte(cobertura), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+
+	cs := New(t.Context(), zap.NewNop(), nil, "dotnet test", "", "dotnet")
+	got, err := cs.GetCoverage()
+	if err != nil {
+		t.Fatalf("GetCoverage(): %v", err)
+	}
+	if got.TotalBranchCov != "25.00%" {
+		t.Fatalf("TotalBranchCov = %q, want 25.00%%", got.TotalBranchCov)
+	}
+	if got.FileBranchCov["Calc.cs"] != "25.00%" {
+		t.Fatalf("FileBranchCov[Calc.cs] = %q, want 25.00%%", got.FileBranchCov["Calc.cs"])
+	}
+}
 
 func TestBuildCsharpCoverageCmd(t *testing.T) {
 	tests := []struct {

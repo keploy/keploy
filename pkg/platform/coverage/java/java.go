@@ -96,8 +96,10 @@ func escapePOSIXDoubleQuote(s string) string {
 
 func (j *Java) GetCoverage() (models.TestCoverage, error) {
 	testCov := models.TestCoverage{
-		FileCov:  make(map[string]string),
-		TotalCov: "",
+		FileCov:         make(map[string]string),
+		TotalCov:        "",
+		FileBranchCov:   make(map[string]string),
+		FileFunctionCov: make(map[string]string),
 	}
 
 	// Define the path to the CSV file
@@ -120,11 +122,16 @@ func (j *Java) GetCoverage() (models.TestCoverage, error) {
 	}
 
 	var totalInstructions, coveredInstructions int
+	var totalBranches, coveredBranches int
+	var totalMethods, coveredMethods int
 
 	// Skip header row and process each record
 	for i, record := range records {
 		if i == 0 {
 			continue // Skip header
+		}
+		if len(record) < 13 {
+			return testCov, fmt.Errorf("malformed JaCoCo CSV record: got %d columns, want at least 13", len(record))
 		}
 
 		// Parse instructions coverage data
@@ -136,21 +143,59 @@ func (j *Java) GetCoverage() (models.TestCoverage, error) {
 		if err != nil {
 			return testCov, err
 		}
+		branchesMissed, err := strconv.Atoi(record[5])
+		if err != nil {
+			return testCov, err
+		}
+		branchesCovered, err := strconv.Atoi(record[6])
+		if err != nil {
+			return testCov, err
+		}
+		methodsMissed, err := strconv.Atoi(record[11])
+		if err != nil {
+			return testCov, err
+		}
+		methodsCovered, err := strconv.Atoi(record[12])
+		if err != nil {
+			return testCov, err
+		}
 
 		// Calculate total instructions and covered instructions
 		totalInstructions += instructionsMissed + instructionsCovered
 		coveredInstructions += instructionsCovered
+		totalBranches += branchesMissed + branchesCovered
+		coveredBranches += branchesCovered
+		totalMethods += methodsMissed + methodsCovered
+		coveredMethods += methodsCovered
+
+		classPath := strings.ReplaceAll(record[1], ".", string(os.PathSeparator)) // Replace dots with path separator
+		classKey := filepath.Join(classPath, record[2])                           // Use class path as key
 
 		// Calculate coverage percentage for each class
 		if instructionsCovered > 0 {
 			coverage := float64(instructionsCovered) / float64(instructionsCovered+instructionsMissed) * 100
-			classPath := strings.ReplaceAll(record[1], ".", string(os.PathSeparator))              // Replace dots with path separator
-			testCov.FileCov[filepath.Join(classPath, record[2])] = fmt.Sprintf("%.2f%%", coverage) // Use class path as key
+			testCov.FileCov[classKey] = fmt.Sprintf("%.2f%%", coverage)
+		}
+		if branchesMissed+branchesCovered > 0 {
+			coverage := float64(branchesCovered) / float64(branchesMissed+branchesCovered) * 100
+			testCov.FileBranchCov[classKey] = fmt.Sprintf("%.2f%%", coverage)
+		}
+		if methodsMissed+methodsCovered > 0 {
+			coverage := float64(methodsCovered) / float64(methodsMissed+methodsCovered) * 100
+			testCov.FileFunctionCov[classKey] = fmt.Sprintf("%.2f%%", coverage)
 		}
 	}
 	if totalInstructions > 0 {
 		totalCoverage := float64(coveredInstructions) / float64(totalInstructions) * 100
 		testCov.TotalCov = fmt.Sprintf("%.2f%%", totalCoverage)
+	}
+	if totalBranches > 0 {
+		totalCoverage := float64(coveredBranches) / float64(totalBranches) * 100
+		testCov.TotalBranchCov = fmt.Sprintf("%.2f%%", totalCoverage)
+	}
+	if totalMethods > 0 {
+		totalCoverage := float64(coveredMethods) / float64(totalMethods) * 100
+		testCov.TotalFunctionCov = fmt.Sprintf("%.2f%%", totalCoverage)
 	}
 
 	testCov.Loc = models.Loc{

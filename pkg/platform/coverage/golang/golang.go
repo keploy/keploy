@@ -58,8 +58,10 @@ func (g *Golang) PreProcess(_ bool) (string, error) {
 
 func (g *Golang) GetCoverage() (models.TestCoverage, error) {
 	testCov := models.TestCoverage{
-		FileCov:  make(map[string]string),
-		TotalCov: "",
+		FileCov:         make(map[string]string),
+		TotalCov:        "",
+		FileBranchCov:   make(map[string]string),
+		FileFunctionCov: make(map[string]string),
 	}
 
 	coverageDir := os.Getenv("GOCOVERDIR")
@@ -143,7 +145,71 @@ func (g *Golang) GetCoverage() (models.TestCoverage, error) {
 		Total:   totalLines,
 		Covered: totalCoveredLines,
 	}
+
+	funcCmd := exec.CommandContext(g.ctx, "go", "tool", "covdata", "func", "-i="+os.Getenv("GOCOVERDIR"))
+	funcOutput, err := funcCmd.Output()
+	if err != nil {
+		g.logger.Debug("failed to calculate function coverage", zap.Error(err))
+	} else {
+		fileFunctions, totalFunctions, coveredFunctions := parseFuncCoverage(string(funcOutput))
+		for filename, counts := range fileFunctions {
+			if counts[0] > 0 {
+				testCov.FileFunctionCov[filename] = strconv.FormatFloat(float64(counts[1]*100)/float64(counts[0]), 'f', 2, 64) + "%"
+			}
+		}
+		if totalFunctions > 0 {
+			testCov.TotalFunctionCov = strconv.FormatFloat(float64(coveredFunctions*100)/float64(totalFunctions), 'f', 2, 64) + "%"
+		}
+	}
+
 	return testCov, nil
+}
+
+// parseFuncCoverage reads the output of `go tool covdata func`:
+//
+//	example.com/pkg/file.go:10:	Add		100.0%
+//	total		(statements)	60.0%
+//
+// Each function counts as one, covered when any of its statements ran.
+func parseFuncCoverage(output string) (map[string][2]int, int, int) {
+	perFile := make(map[string][2]int) // filename -> [total functions, covered functions]
+	total, covered := 0, 0
+	for _, line := range strings.Split(output, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "total\t") || line == "total" {
+			continue
+		}
+		fields := strings.Split(line, "\t")
+		nonEmpty := fields[:0]
+		for _, field := range fields {
+			if strings.TrimSpace(field) != "" {
+				nonEmpty = append(nonEmpty, field)
+			}
+		}
+		if len(nonEmpty) < 3 {
+			continue
+		}
+		location := strings.TrimSpace(nonEmpty[0])
+		location = strings.TrimSuffix(location, ":")
+		sep := strings.LastIndex(location, ":")
+		if sep <= 0 {
+			continue
+		}
+		filename := location[:sep]
+		percent, err := strconv.ParseFloat(strings.TrimSuffix(strings.TrimSpace(nonEmpty[len(nonEmpty)-1]), "%"), 64)
+		if err != nil {
+			continue
+		}
+		counts := perFile[filename]
+		counts[0]++
+		total++
+		if percent > 0 {
+			counts[1]++
+			covered++
+		}
+		perFile[filename] = counts
+	}
+	return perFile, total, covered
 }
 
 func (g *Golang) AppendCoverage(coverage *models.TestCoverage, testRunID string) error {
