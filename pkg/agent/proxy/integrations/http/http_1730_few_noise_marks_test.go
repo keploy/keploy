@@ -285,11 +285,12 @@ func TestHTTP_1738_Mix100New100OtherPause_OneMarkedIn15000(t *testing.T) {
 							newUnmarkedWrong.Add(1)
 						}
 					} else {
-						if got == "own-"+c.uid {
+						switch got {
+						case "own-" + c.uid:
 							otherRight.Add(1)
-						} else if got == "own-"+startUID {
+						case "own-" + startUID:
 							otherMarked1900001.Add(1)
-						} else {
+						default:
 							otherWrong.Add(1)
 						}
 					}
@@ -315,7 +316,9 @@ func TestHTTP_1738_Mix100New100OtherPause_OneMarkedIn15000(t *testing.T) {
 				t.Errorf("[%s] 1 marked mock among 15,000 forced giant off-heap walk: streamCalls=%d streamMocks=%d",
 					mode, db.streamCalls.Load(), db.streamMocks.Load())
 			}
-			if elapsed > 1*time.Second {
+			// Under -race we check answers, data races, and streamCalls == 0
+			// rather than wall time; the normal build keeps the exact 1s bound.
+			if !httpTestRaceOn && elapsed > 1*time.Second {
 				t.Errorf("[%s] 200 concurrent callers with 1 marked recording among 15,000 exceeded 1s: wall=%v", mode, elapsed)
 			}
 		})
@@ -472,7 +475,12 @@ func TestHTTP_1748_OpenTest_SixMarkedInOtherTest_NeverAnswer(t *testing.T) {
 					t.Errorf("[%s open tc2 recID 200c] want right=200 tc5Leak=0 wrong=0, got right=%d tc5Leak=%d wrong=%d",
 						mode, right.Load(), tc5Leak.Load(), wrong.Load())
 				}
-				if elapsed > 1*time.Second {
+				if db.streamCalls.Load() > 0 {
+					t.Errorf("[%s open tc2 recID 200c] unexpected off-heap walk: streamCalls=%d", mode, db.streamCalls.Load())
+				}
+				// Under -race we check answers, data races, and streamCalls == 0
+				// rather than wall time; the normal build keeps the exact 1s bound.
+				if !httpTestRaceOn && elapsed > 1*time.Second {
 					t.Errorf("[%s open tc2 recID 200c] exceeded 1s: wall=%v", mode, elapsed)
 				}
 			})
@@ -513,7 +521,12 @@ func TestHTTP_1748_OpenTest_SixMarkedInOtherTest_NeverAnswer(t *testing.T) {
 					t.Errorf("[%s open tc2 newID 200c] want own=5 ref=195 tc5Leak=0 wrong=0, got own=%d ref=%d tc5Leak=%d wrong=%d",
 						mode, ownServed.Load(), refused.Load(), tc5Leak.Load(), wrong.Load())
 				}
-				if elapsed > 1*time.Second {
+				if db.streamCalls.Load() > 0 {
+					t.Errorf("[%s open tc2 newID 200c] unexpected off-heap walk: streamCalls=%d", mode, db.streamCalls.Load())
+				}
+				// Under -race we check answers, data races, and streamCalls == 0
+				// rather than wall time; the normal build keeps the exact 1s bound.
+				if !httpTestRaceOn && elapsed > 1*time.Second {
 					t.Errorf("[%s open tc2 newID 200c] exceeded 1s: wall=%v", mode, elapsed)
 				}
 			})
@@ -672,7 +685,9 @@ func TestHTTP_1730_FewNoiseMarks_PlannableAndList20_1And200Callers(t *testing.T)
 				t.Errorf("[%s open new %dc] want own=5 ref=%d wrong=0, got own=%d ref=%d wrong=%d",
 					mode, callers, callers-5, ownServed.Load(), refused.Load(), wrong.Load())
 			}
-			if db.streamCalls.Load() > 0 || elapsed > 2*time.Second {
+			// Under -race we check answers, data races, and streamCalls == 0
+			// rather than wall time; the normal build keeps the exact 2s bound.
+			if db.streamCalls.Load() > 0 || (!httpTestRaceOn && elapsed > 2*time.Second) {
 				t.Errorf("[%s open new %dc] 5 noise-marked mocks stalled or walked off-heap: wall=%v streamCalls=%d streamMocks=%d",
 					mode, callers, elapsed, db.streamCalls.Load(), db.streamMocks.Load())
 			}
@@ -706,7 +721,9 @@ func TestHTTP_1730_FewNoiseMarks_PlannableAndList20_1And200Callers(t *testing.T)
 				t.Errorf("[%s gap rec150 %dc] want %d/%d right, got right=%d wrong=%d",
 					mode, callers, callers, callers, right.Load(), wrong.Load())
 			}
-			if db.streamCalls.Load() > 0 || elapsed > 1*time.Second {
+			// Under -race we check answers, data races, and streamCalls == 0
+			// rather than wall time; the normal build keeps the exact 1s bound.
+			if db.streamCalls.Load() > 0 || (!httpTestRaceOn && elapsed > 1*time.Second) {
 				t.Errorf("[%s gap rec150 %dc] 5 noise-marked mocks stalled or walked off-heap: wall=%v streamCalls=%d streamMocks=%d",
 					mode, callers, elapsed, db.streamCalls.Load(), db.streamMocks.Load())
 			}

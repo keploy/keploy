@@ -1533,7 +1533,7 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 	spec, specOK := buildHTTPBucketLiveSpec(input, liveDest, exactWinKey, coarseWinKey, exactGiant, autoURLDynamic, exactMatch, headerNoise)
 	isLockInput := httpInputIsLockRenewal(input)
 	useGiant := exactGiant || (coarseGiant && coarseWinKey != "")
-	if outsideTest && !exactGiant && !spec.hasDateSlot && !isLockInput && outsideReadCannotMatchDifferentPath(ctx, mockDb, input, urlNoise) {
+	if outsideTest && !exactGiant && !spec.hasDateSlot && !isLockInput && len(input.body) == 0 && len(residentMocks) <= 256 && outsideReadCannotMatchDifferentPath(ctx, mockDb, input, urlNoise) {
 		return httpBucketFallback, nil, ""
 	}
 	if !useGiant && !integrations.WindowKindActive(rootDb, models.HTTP) && len(residentMocks) <= 256 {
@@ -3635,7 +3635,7 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 				httpShapeBucketSlowPathCount.Add(1)
 				return httpBucketFallback, nil, ""
 			}
-			if m != nil && arrPauseVisible(m, false) && arrMetaFits(m) {
+			if m != nil && arrMetaFits(m) {
 				reordered = append(reordered, m)
 			}
 		}
@@ -3773,7 +3773,7 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 					if wClaims != nil && !wClaims.tryReserve(name) {
 						continue
 					}
-					if advanceTo <= i {
+					if advanceTo == i {
 						advanceTo = i + 1
 					}
 					pool.mu.Lock()

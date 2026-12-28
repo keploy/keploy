@@ -1438,3 +1438,196 @@ func TestHTTP_ArrayBody_ReorderedList_HandedToFullMatcher(t *testing.T) {
 		t.Fatalf("reordered list fast vs full mismatch: fast=(%d, %q) full=(%d, %q)", fastCode, fastBody, fullCode, fullBody)
 	}
 }
+
+// TestHTTP_R3Blockers_CursorPause2ReorderedAndUndatedSearch verifies:
+//   - B1: multi-tenant/header bare-receipt array write cursor never skips
+//     earlier unspent recordings belonging to another header/tenant;
+//   - B2: a Pause-1 reordered JSON list queried during Pause 2 between tests
+//     is forwarded to the full matcher (fast == full);
+//   - B3: an undated POST /_search with >256 resident mocks stays on the
+//     ShapeBucketIndex (slowPathDelta == 0).
+func TestHTTP_R3Blockers_CursorPause2ReorderedAndUndatedSearch(t *testing.T) {
+	provenswitch.Pin(false)
+	t.Cleanup(provenswitch.Unpin)
+
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	wins := []models.TestWindow{
+		{TestCase: "tc-1", Start: base.Add(10 * time.Second), End: base.Add(20 * time.Second)},
+		{TestCase: "tc-2", Start: base.Add(100 * time.Second), End: base.Add(130 * time.Second)},
+	}
+
+	t.Run("B1_bare_write_cursor_preserves_other_tenant", func(t *testing.T) {
+		disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 32<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(16 << 20)
+		disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+		var poolNames []string
+		// Mock 0 belongs to tenant-A; mocks 1..299 belong to tenant-B.
+		for i := 0; i < 300; i++ {
+			uid := fmt.Sprintf("550e8400-e29b-41d4-a716-446655%06x", i+1)
+			m := makePostFind(
+				fmt.Sprintf("b1-w-%04d", i),
+				http.MethodPost,
+				"http://127.0.0.1:8097/b1/write",
+				fmt.Sprintf(`{"id":%q,"tags":["x","y"],"before":"2026-12-27"}`, uid),
+				`{"ok":true}`,
+				base.Add(30*time.Second+time.Duration(i)*time.Millisecond),
+				false,
+			)
+			if i == 0 {
+				m.Spec.HTTPReq.Header["X-Tenant-Id"] = "tenant-a"
+			} else {
+				m.Spec.HTTPReq.Header["X-Tenant-Id"] = "tenant-b"
+			}
+			if err := disk.Add(m); err != nil {
+				t.Fatal(err)
+			}
+			poolNames = append(poolNames, m.Name)
+		}
+		if err := disk.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		disk.Finalize()
+
+		pw, err := proxy.NewExactPoolWindow(disk, 32<<20, poolNames, false, time.Time{}, zap.NewNop())
+		if err != nil {
+			t.Fatal(err)
+		}
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SeedRecordedWindows(wins)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SetExactPoolWindow(pw)
+		mm.SetRecordedDiskStores([]*proxy.DiskMocks{disk}, nil)
+		mm.SetRecordedOfKind(disk.RangeKind)
+		mm.SetRecordingSource(disk.RangeKeys)
+		mm.SetRecordedAll(disk.RangeAll)
+		mm.SetRecordedAllRequestsOnly(disk.RangeAllRequestsOnly)
+		mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(300*time.Second))
+		mm.ServeExactWorker(poolNames)
+		mm.ServeExactTest("tc-1", nil)
+		mm.CloseActiveTestWindow()
+		mm.ServeExactPool("gap-1", poolNames)
+
+		h := httpparser.New(zap.NewNop())
+		// First call for tenant-b claims index 1; cursor must NOT advance past unspent index 0 (tenant-a).
+		c1, _, b1 := sendRealDoorHTTPWithHeaders(t, h, mm, http.MethodPost, "http://127.0.0.1:8097/b1/write",
+			`{"id":"880e8400-e29b-41d4-a716-446655000001","tags":["x","y"],"before":"2026-12-28"}`,
+			map[string]string{"X-Tenant-Id": "tenant-b"})
+		if c1 != http.StatusOK || !strings.Contains(b1, `"ok":true`) {
+			t.Fatalf("tenant-b write: got (%d, %q), want 200 ok", c1, b1)
+		}
+		c2, _, b2 := sendRealDoorHTTPWithHeaders(t, h, mm, http.MethodPost, "http://127.0.0.1:8097/b1/write",
+			`{"id":"880e8400-e29b-41d4-a716-446655000002","tags":["x","y"],"before":"2026-12-28"}`,
+			map[string]string{"X-Tenant-Id": "tenant-a"})
+		if c2 != http.StatusOK || !strings.Contains(b2, `"ok":true`) {
+			t.Fatalf("tenant-a write skipped by cursor: got (%d, %q), want 200 ok", c2, b2)
+		}
+	})
+
+	t.Run("B2_pause1_reordered_list_in_pause2_matches_full", func(t *testing.T) {
+		disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 32<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(16 << 20)
+		disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+		var poolNames []string
+		for i := 0; i < 300; i++ {
+			m := makePostFind(
+				fmt.Sprintf("b2-p1-%04d", i),
+				http.MethodPost,
+				"http://127.0.0.1:8097/b2/_search",
+				fmt.Sprintf(`{"tags":["t-%04d-a","t-%04d-b"]}`, i, i),
+				fmt.Sprintf(`{"row":%d}`, i),
+				base.Add(30*time.Second+time.Duration(i)*time.Millisecond),
+				false,
+			)
+			if err := disk.Add(m); err != nil {
+				t.Fatal(err)
+			}
+			poolNames = append(poolNames, m.Name)
+		}
+		if err := disk.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		disk.Finalize()
+
+		pw, err := proxy.NewExactPoolWindow(disk, 32<<20, poolNames, false, time.Time{}, zap.NewNop())
+		if err != nil {
+			t.Fatal(err)
+		}
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SeedRecordedWindows(wins)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return base.Add(150 * time.Second), true })
+		mm.SetExactPoolWindow(pw)
+		mm.SetRecordedDiskStores([]*proxy.DiskMocks{disk}, nil)
+		mm.SetRecordedOfKind(disk.RangeKind)
+		mm.SetRecordingSource(disk.RangeKeys)
+		mm.SetRecordedAll(disk.RangeAll)
+		mm.SetRecordedAllRequestsOnly(disk.RangeAllRequestsOnly)
+		mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(300*time.Second))
+		mm.ServeExactWorker(poolNames)
+		mm.ServeExactTest("tc-1", nil)
+		mm.CloseActiveTestWindow()
+		mm.ServeExactPool("gap-1", poolNames)
+		mm.ServeExactTest("tc-2", nil)
+		mm.CloseActiveTestWindow()
+		mm.ServeExactPool("gap-2", poolNames)
+
+		h := httpparser.New(zap.NewNop())
+		body := `{"tags":["t-0150-b","t-0150-a"]}`
+		fastCode, _, fastBody := sendRealDoorHTTP(t, h, mm, http.MethodPost, "http://127.0.0.1:8097/b2/_search", body)
+		httpparser.SetCompareBypassFastPathsForTest(true)
+		fullCode, _, fullBody := sendRealDoorHTTP(t, h, mm, http.MethodPost, "http://127.0.0.1:8097/b2/_search", body)
+		httpparser.SetCompareBypassFastPathsForTest(false)
+		if fastCode != fullCode || fastBody != fullBody {
+			t.Fatalf("Pause-1 reordered list in Pause-2 mismatch: fast=(%d, %q) full=(%d, %q)", fastCode, fastBody, fullCode, fullBody)
+		}
+	})
+
+	t.Run("B3_undated_post_search_over_256_uses_index", func(t *testing.T) {
+		pool := make([]*models.Mock, 0, 300)
+		for i := 0; i < 300; i++ {
+			uid := fmt.Sprintf("550e8400-e29b-41d4-a716-446655%06x", i+1)
+			pool = append(pool, makePostFind(
+				fmt.Sprintf("b3-s-%04d", i),
+				http.MethodPost,
+				"http://127.0.0.1:8097/b3/_search",
+				fmt.Sprintf(`{"id":%q}`, uid),
+				fmt.Sprintf(`{"id":%q}`, uid),
+				base.Add(30*time.Second+time.Duration(i)*time.Millisecond),
+				false,
+			))
+		}
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SeedRecordedWindows(wins)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SetMocksWithWindow(nil, pool, models.BaseTime, base.Add(300*time.Second))
+		mm.ServeExactTest("tc-1", nil)
+		mm.CloseActiveTestWindow()
+
+		h := httpparser.New(zap.NewNop())
+		slowBefore := httpparser.HTTPShapeBucketSlowPathCount()
+		code, _, _ := sendRealDoorHTTP(t, h, mm, http.MethodPost, "http://127.0.0.1:8097/b3/_search",
+			`{"id":"99999999-e29b-41d4-a716-446655000001"}`)
+		if code != http.StatusBadGateway {
+			t.Fatalf("undated POST /_search unknown UUID: got %d, want 502", code)
+		}
+		if delta := httpparser.HTTPShapeBucketSlowPathCount() - slowBefore; delta != 0 {
+			t.Fatalf("undated POST /_search over 256 bypassed ShapeBucketIndex: slowPathDelta=%d, want 0", delta)
+		}
+	})
+}
