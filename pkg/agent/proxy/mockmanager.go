@@ -8966,15 +8966,15 @@ func (m *MockManager) streamBackgroundRecordingsForKeysIn(v *exactView, ctx cont
 			return visit(filtered)
 		}
 	}
-	pw.StreamBackgroundRecordingsByKeys(ctx, kind, keys, chunkSize, func(name string) bool {
-		if !m.IsExplicitWorkerOrStartup(name) {
-			return false
-		}
-		if hideStartup && in.startup[name] {
-			return false
-		}
-		return true
-	}, outVisit)
+	explicitSet := m.explicitWorkerStartup.Load()
+	if explicitSet == nil || len(*explicitSet) == 0 {
+		return
+	}
+	var startup map[string]bool
+	if in != nil {
+		startup = in.startup
+	}
+	pw.streamBackgroundRecordingsByKeysWithExplicit(ctx, kind, keys, chunkSize, explicitSet, hideStartup, startup, outVisit)
 }
 
 // StreamBackgroundRecordingsForKeysIn implements

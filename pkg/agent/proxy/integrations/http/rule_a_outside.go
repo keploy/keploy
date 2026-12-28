@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"net/url"
 	"slices"
 	"sort"
@@ -232,6 +233,20 @@ func findAllExactHTTPMatchesInRecordedSetCtx(ctx context.Context, mockDb integra
 			seenMatch[rm.Name] = struct{}{}
 		}
 		matches = append(matches, rm)
+	}
+
+	// Fast O(1) plain-body absent check when DiskMocks ingest metadata inspected
+	// 100% of the recorded set with no URL noise/redaction and complete body
+	// hashes: avoids building the full-set exactSetSnapshot (decoding 12k+
+	// recordings under buildMu) when the exact body cannot exist in the set.
+	if !httpCompareBypassFastPaths.Load() {
+		if ep, okEp := integrations.StagingEpochOf(mockDb); okEp {
+			if httpPlainBodyProvablyAbsentInSet(context.Background(), mockDb, input, strictNoise{}) {
+				if ep2, okEp2 := integrations.StagingEpochOf(mockDb); okEp2 && ep2 == ep {
+					return nil
+				}
+			}
+		}
 	}
 
 	// Fast keyed path via RangeRecordedSetByKeys when the exact (method, path)
@@ -1404,95 +1419,255 @@ func (h *HTTP) selectOutsideRuleASecondLookFromStore(
 	}
 	// If resident pool/session candidates yielded no match (including when 1+
 	// other boot HTTP calls are staged while this call was recorded inside a
-	// test on disk), stream the recorded HTTP set one entry at a time, keeping
-	// only path-compatible recordings.
+	// test on disk), read path-compatible recordings via the shared singleflight
+	// bounded shape scan cache (integrations.RunSharedShapeScan). When a cohort
+	// exceeds the bounded cache (512 mocks / 4 MiB), the truncated result NEVER
+	// proves "never recorded": callers take a bounded stream slot and stream
+	// the full cohort so mock #5,000 and whole-tier ranking stay exact.
 	if len(cands) == 0 && allowDiskStream && !httpGapExactBodyDefinitelyAbsent(ctx, db, input, urlNoise, n.body.Empty()) {
 		liveNorm := idKey(input.method, input.url.Path)
 		liveExact := normalizeExactPath(input.url.Path)
-		var diskRaw []*models.Mock
-		warnedLoadErr := false
-		visitDisk := func(name string, load func() (*models.Mock, error)) bool {
-			if ctx != nil && ctx.Err() != nil {
+		amzTarget := strings.Join(input.header.Values(amzTargetHeader), ",")
+		skipCoarseGiant := outsideReadCannotMatchDifferentPath(ctx, db, input, urlNoise) &&
+			integrations.HasDeferredGiantCohort(db, models.HTTP, httpWindowCoarseKey(input.method, input.url.Path))
+
+		runDiskRange := func(rctx context.Context, visit func(name string, load func() (*models.Mock, error)) bool) (wholeDone bool, err error) {
+			stoppedEarly := false
+			wrapped := func(name string, load func() (*models.Mock, error)) bool {
+				if !visit(name, load) {
+					stoppedEarly = true
+					return false
+				}
+				return true
+			}
+			var (
+				usedIdx  bool
+				rangeErr error
+			)
+			if len(urlNoise) == 0 && !httpCompareBypassFastPaths.Load() {
+				diskKeys := RequestKeysOf(input.method, input.url.Path, amzTarget, false)
+				if autoURLDynamic && !skipCoarseGiant {
+					if ck := CoarseRequestKeyOf(input.method, input.url.Path); ck != "" {
+						diskKeys = append(diskKeys, ck)
+					}
+				}
+				usedIdx, rangeErr = integrations.RangeRecordedSetByKeys(db, models.HTTP, diskKeys, wrapped)
+			}
+			if usedIdx {
+				return true, rangeErr
+			}
+			if !stoppedEarly && rangeErr == nil && (rctx == nil || rctx.Err() == nil) {
+				var whole bool
+				whole, rangeErr = integrations.RangeRecordedSetForAppStart(db, models.HTTP, wrapped)
+				if !stoppedEarly && rangeErr == nil && !whole && (rctx == nil || rctx.Err() == nil) {
+					whole, rangeErr = integrations.RangeAllRecordedSet(db, wrapped)
+				}
+				return whole || stoppedEarly, rangeErr
+			}
+			return stoppedEarly, rangeErr
+		}
+
+		matchesShapeMock := func(m *models.Mock) bool {
+			if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil || !hasHTTPResponseOrSpilled(m) || hasVariables(m) {
 				return false
 			}
-			if name != "" {
-				if _, dup := seen[name]; dup {
-					return true
-				}
-			}
-			m, err := load()
-			if err != nil {
-				noteHTTPStartHerdNonShareable(ctx)
-				if !warnedLoadErr && h.Logger != nil {
-					warnedLoadErr = true
-					h.Logger.Warn("failed loading recorded HTTP mock during outside second look; skipping",
-						zap.String("mock", name), zap.Error(err))
-				}
-				return true
-			}
-			if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil || !hasHTTPResponseOrSpilled(m) || hasVariables(m) {
-				return true
-			}
 			if integrations.IsAppStartHidden(db, m) {
-				return true
+				return false
 			}
 			if string(m.Spec.HTTPReq.Method) != input.method {
-				return true
+				return false
+			}
+			if (provenswitch.On() || hasURLRedaction()) && mockHasRedactedURLSlot(m) {
+				return false
 			}
 			mp, okP := recordedURLPath(m.Spec.HTTPReq.URL)
-			if !okP || (normalizeExactPath(mp) != liveExact && (!autoURLDynamic || idKey(input.method, mp) != liveNorm)) {
-				return true
+			if !okP {
+				return false
 			}
-			if m.Name != "" {
-				if _, dup := seen[m.Name]; dup {
-					return true
-				}
-				seen[m.Name] = struct{}{}
-			}
-			diskRaw = append(diskRaw, m)
-			raw = append(raw, m)
-			return true
-		}
-		var (
-			usedIdx  bool
-			rangeErr error
-		)
-		if len(urlNoise) == 0 && !httpCompareBypassFastPaths.Load() {
-			target := strings.Join(input.header.Values(amzTargetHeader), ",")
-			diskKeys := RequestKeysOf(input.method, input.url.Path, target, false)
-			skipCoarseGiant := outsideReadCannotMatchDifferentPath(ctx, db, input, urlNoise) &&
-				integrations.HasDeferredGiantCohort(db, models.HTTP, httpWindowCoarseKey(input.method, input.url.Path))
 			if autoURLDynamic && !skipCoarseGiant {
-				if ck := CoarseRequestKeyOf(input.method, input.url.Path); ck != "" {
-					diskKeys = append(diskKeys, ck)
-				}
+				return idKey(input.method, mp) == liveNorm
 			}
-			usedIdx, rangeErr = integrations.RangeRecordedSetByKeys(db, models.HTTP, diskKeys, visitDisk)
+			return normalizeExactPath(mp) == liveExact || (autoURLDynamic && idKey(input.method, mp) == liveNorm)
 		}
-		if !usedIdx && rangeErr == nil && (ctx == nil || ctx.Err() == nil) {
-			var whole bool
-			whole, rangeErr = integrations.RangeRecordedSetForAppStart(db, models.HTTP, visitDisk)
-			if rangeErr == nil && !whole && (ctx == nil || ctx.Err() == nil) {
-				_, rangeErr = integrations.RangeAllRecordedSet(db, visitDisk)
-			}
+
+		var (
+			scanRes integrations.ShapeScanResult[*models.Mock]
+			scanErr error
+		)
+		if !httpCompareBypassFastPaths.Load() {
+			shapeStr := buildHTTPRuleASecondLookShapeKey(
+				input.method,
+				liveExact,
+				liveNorm,
+				amzTarget,
+				autoURLDynamic,
+				skipCoarseGiant,
+				strictPoolOnly,
+				provenswitch.On(),
+				hasURLRedaction(),
+				len(urlNoise) == 0,
+			)
+			scanRes, _, scanErr = integrations.RunSharedShapeScan[*models.Mock](
+				ctx,
+				db,
+				integrations.ShapeScanKey{
+					Kind:    models.HTTP,
+					SubKind: httpShapeScanKindRuleASecondLk,
+					Shape:   shapeStr,
+				},
+				httpShapeScanLimits(maxHTTPShapeScanCachedMocks),
+				func(bctx context.Context, emit func(*models.Mock, int64) bool) error {
+					scanSeen := make(map[string]struct{}, 64)
+					warnedLoadErr := false
+					hadLoadErr := false
+					stoppedByCap := false
+					wholeDone, rangeErr := runDiskRange(bctx, func(name string, load func() (*models.Mock, error)) bool {
+						if bctx != nil && bctx.Err() != nil {
+							return false
+						}
+						if name != "" {
+							if _, dup := scanSeen[name]; dup {
+								return true
+							}
+						}
+						m, err := load()
+						if err != nil {
+							hadLoadErr = true
+							if !warnedLoadErr && h.Logger != nil {
+								warnedLoadErr = true
+								h.Logger.Warn("failed loading recorded HTTP mock during outside second look; skipping",
+									zap.String("mock", name), zap.Error(err))
+							}
+							return true
+						}
+						if !matchesShapeMock(m) {
+							return true
+						}
+						if m.Name != "" {
+							if _, dup := scanSeen[m.Name]; dup {
+								return true
+							}
+							scanSeen[m.Name] = struct{}{}
+						}
+						if !emit(m, integrations.ApproxMockBytes(m)) {
+							stoppedByCap = true
+							return false
+						}
+						return true
+					})
+					if bctx != nil && bctx.Err() != nil {
+						return bctx.Err()
+					}
+					if rangeErr != nil {
+						return rangeErr
+					}
+					if hadLoadErr {
+						return errIncompleteHTTPShapeScan
+					}
+					if !stoppedByCap && !wholeDone {
+						return errIncompleteHTTPShapeScan
+					}
+					return nil
+				},
+			)
+		} else {
+			// Bypass mode: stream directly without touching the shared cache.
+			scanRes.Truncated = true
 		}
+
 		if ctx != nil && ctx.Err() != nil {
 			return nil
 		}
-		if rangeErr != nil {
+		if scanErr != nil {
 			noteHTTPStartHerdNonShareable(ctx)
-			if h.Logger != nil {
-				h.Logger.Warn("failed streaming recorded HTTP set during outside second look", zap.Error(rangeErr))
+			if !errors.Is(scanErr, errIncompleteHTTPShapeScan) && h.Logger != nil {
+				h.Logger.Warn("failed streaming recorded HTTP set during outside second look", zap.Error(scanErr))
+			}
+			// Fall back to direct bounded streaming so a transient load error
+			// on one mock still lets healthy recordings answer without caching.
+			scanRes.Truncated = true
+		}
+
+		// Merge resident raw + bounded disk head into one combined slice.
+		// When truncated (>512 mocks or >4 MiB), acquire a concurrency-bounded
+		// stream slot OUTSIDE RunSharedShapeScan (never nested) and gather the
+		// remaining disk candidates so selectOutsideRuleASecondLook always runs
+		// ONCE over the exact whole tier.
+		if scanRes.Truncated {
+			if ctx != nil && ctx.Err() != nil {
+				return nil
+			}
+			releaseSlot, okSlot := acquireHTTPShapeStreamSlot(ctx, db)
+			if !okSlot {
+				return nil
+			}
+			defer releaseSlot()
+		}
+
+		addedDisk := false
+		for _, m := range scanRes.Items {
+			if m == nil {
+				continue
+			}
+			if m.Name != "" {
+				if _, dup := seen[m.Name]; dup {
+					continue
+				}
+				seen[m.Name] = struct{}{}
+			}
+			raw = append(raw, m)
+			addedDisk = true
+		}
+
+		if scanRes.Truncated && (ctx == nil || ctx.Err() == nil) {
+			warnedStreamErr := false
+			_, streamErr := runDiskRange(ctx, func(name string, load func() (*models.Mock, error)) bool {
+				if ctx != nil && ctx.Err() != nil {
+					return false
+				}
+				if name != "" {
+					if _, dup := seen[name]; dup {
+						return true
+					}
+				}
+				m, err := load()
+				if err != nil {
+					if !warnedStreamErr && h.Logger != nil {
+						warnedStreamErr = true
+						h.Logger.Warn("failed loading recorded HTTP mock during truncated outside second look; skipping",
+							zap.String("mock", name), zap.Error(err))
+					}
+					return true
+				}
+				if !matchesShapeMock(m) {
+					return true
+				}
+				if m.Name != "" {
+					if _, dup := seen[m.Name]; dup {
+						return true
+					}
+					seen[m.Name] = struct{}{}
+				}
+				raw = append(raw, m)
+				addedDisk = true
+				return true
+			})
+			if ctx != nil && ctx.Err() != nil {
+				return nil
+			}
+			if streamErr != nil && h.Logger != nil {
+				h.Logger.Warn("failed streaming truncated recorded HTTP set during outside second look", zap.Error(streamErr))
 			}
 		}
-		if len(diskRaw) > 0 {
+
+		if addedDisk {
 			var err error
-			cands, err = h.SchemaMatch(laxCtx, input, diskRaw, headerNoise, urlNoise, false)
+			cands, err = h.SchemaMatch(laxCtx, input, raw, headerNoise, urlNoise, false)
 			if err != nil {
 				return nil
 			}
 			if len(cands) == 0 && autoURLDynamic {
-				cands, err = h.SchemaMatch(laxCtx, input, diskRaw, headerNoise, urlNoise, true)
+				cands, err = h.SchemaMatch(laxCtx, input, raw, headerNoise, urlNoise, true)
 				if err != nil {
 					return nil
 				}

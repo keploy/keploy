@@ -70,6 +70,8 @@ type req struct {
 	// strictly enforced (populated from RequestNoise.HeaderValueOnly with zero
 	// extra per-request allocation).
 	headerValueOnly map[string]bool
+	// readOnlyState caches isReadOnlyHTTPInput(req): 0=unset, 1=false, 2=true.
+	readOnlyState int8
 	// written is, for a call of another parser that the learn step decides
 	// (LearnMatch), the answer that parser writes for a recording the learn
 	// step serves it: it may write another one than the learn step gives it
@@ -2605,6 +2607,70 @@ func (h *HTTP) matchGiantStrict(
 			return true, fServed, nil, false, nil
 		}
 	}
+	// Homogeneous giant plain-write fast path: when DiskMocks ingest meta
+	// inspected 100% of the cohort (bodyHashesComplete && uniform headers/host,
+	// zero clocks/noise/redaction/data-free/login/body-dynamic hints) and
+	// input's canonical plain body hash is provably absent, evaluate the
+	// open-test repeat & dynamicval rules against a singleflight bounded
+	// sample (<=32 mocks) instead of streaming 6,000+ disk mocks per caller.
+	if !isDryMatch(ctx) && !openOnly && !strict.noiseStrict && len(strict.url) == 0 && strict.body.Empty() &&
+		!envrewrite.Active(ctx) && !httpSetMayHaveRedactedURL(mockDb) &&
+		!hasAnyHTTPMockMatchingMethodPath(perTestMocks, own, input.method, input.url.Path) &&
+		httpGiantPlainWriteBodyAbsentInHomogeneousCohort(ctx, mockDb, input, httpCoarseKeyFromWindowKey(exactWinKey), nil, true) {
+		exactN := unmaskedStrictNoise(strict)
+		mockReplay := integrations.MockReplaySession(mockDb)
+		if handled, repServed, repDiag, repRetry, repErr := h.strictTryRepeat(
+			ctx, input, live, residentPool, comparedPool, mockDb, sieve, exactN, strict,
+			statefulMocks, false, true, mockReplay, nil, nil,
+		); handled {
+			return repServed != nil, repServed, repDiag, repRetry, repErr
+		}
+		if sample, okSample := h.acquireHTTPGiantHomogeneousSample(
+			ctx, mockDb, exactWinKey, openOnly, input.method, input.url.Path, "", filterStrictChunk,
+		); okSample && len(sample) > 0 && h.hasAnyUnusedHTTPMock(mockDb, sample) {
+			evalSample := h.compactHomogeneousEvalSample(mockDb, input, sample, 4)
+			sv, ans, rty, dErr := h.strictDynamicValServeTransient(ctx, input, live, evalSample, own, mockDb, strict, statefulMocks)
+			if dErr != nil {
+				return false, nil, nil, false, dErr
+			}
+			if rty {
+				return false, nil, nil, true, nil
+			}
+			if sv != nil {
+				return true, sv, nil, false, nil
+			}
+			if ans != nil {
+				return false, nil, &matchDiag{
+					phase:      models.MatchPhaseExhausted,
+					candidates: len(comparedPool),
+					pool:       comparedPool,
+					live:       &live,
+					answered:   ans,
+				}, false, nil
+			}
+			near, nErr := strictClosest(ctx, input, live, sample[:1], strict, h.verifying())
+			if nErr != nil {
+				return false, nil, nil, false, nErr
+			}
+			phase := models.MatchPhaseStrict
+			if !near.route {
+				phase = models.MatchPhaseSchema
+			}
+			d := &matchDiag{
+				phase:               phase,
+				candidates:          len(comparedPool),
+				pool:                comparedPool,
+				live:                &live,
+				closest:             near.mock,
+				differs:             near.diffs,
+				outsidePauseRefused: true,
+			}
+			if near.mock != nil && near.route {
+				d.schemaMatched = []*models.Mock{near.mock}
+			}
+			return false, nil, d, false, nil
+		}
+	}
 	var (
 		bootInit         bool
 		startupCutoff    time.Time
@@ -2627,7 +2693,7 @@ func (h *HTTP) matchGiantStrict(
 	if httpCompareBypassFastPaths.Load() {
 		strictGiantChunkSize = 2048
 	}
-	if sErr := mergeHTTPGiantChunks(mockDb, perTestMocks, []string{exactWinKey}, strictGiantChunkSize, func(rawChunk []*models.Mock) bool {
+	if sErr := mergeHTTPGiantChunksCtx(ctx, mockDb, perTestMocks, []string{exactWinKey}, strictGiantChunkSize, func(rawChunk []*models.Mock) bool {
 		if !bootInit {
 			// Read cutoff and max boot epoch after mergeHTTPGiantChunks has
 			// snapshotted startup/session tiers so a concurrent staging cannot
@@ -2887,7 +2953,7 @@ func (h *HTTP) matchGiantStrict(
 				dynRetry    bool
 				dynErr      error
 			)
-			streamErr := mergeHTTPGiantChunks(mockDb, perTestMocks, []string{exactWinKey}, 2048, func(rawChunk []*models.Mock) bool {
+			streamErr := mergeHTTPGiantChunksCtx(ctx, mockDb, perTestMocks, []string{exactWinKey}, 2048, func(rawChunk []*models.Mock) bool {
 				if err := ctx.Err(); err != nil {
 					dynErr = err
 					return false
@@ -3181,7 +3247,7 @@ func (h *HTTP) matchGiantLax(
 		if httpCompareBypassFastPaths.Load() {
 			exactGiantChunkSize = 2048
 		}
-		if sErr := mergeHTTPGiantChunks(mockDb, perTestMocks, streamKeys, exactGiantChunkSize, func(raw []*models.Mock) bool {
+		if sErr := mergeHTTPGiantChunksCtx(ctx, mockDb, perTestMocks, streamKeys, exactGiantChunkSize, func(raw []*models.Mock) bool {
 			if !bootInit {
 				startupCutoff = integrations.StartupCutoffOf(mockDb)
 				maxBootEpoch, maxBootKnown = integrations.MaxStartupBootEpochOf(mockDb, startupCutoff, models.HTTP, streamKeys...)
@@ -3424,6 +3490,24 @@ func (h *HTTP) matchGiantLax(
 		isJSON := pkg.IsJSON(input.body)
 		wantCorr := mockCorrelation && !exactMatchingForCtx(ctx, mockDb)
 
+		if outsideCallGiant && !dynID && isNarrowOutsideHTTPWrite(input) && hasOutsideGuardPhaseInfo(mockDb) &&
+			len(streamKeys) == 1 && !hasAnyHTTPMockMatchingMethodPath(perTestMocks, own, input.method, input.url.Path) &&
+			httpGiantPlainWriteBodyAbsentInHomogeneousCohort(ctx, mockDb, input, coarseWinKey, urlNoise, len(userBodyNoise) == 0) {
+			refused, rErr := h.tryGiantHomogeneousGapWriteRefusal(
+				ctx, input, liveDestGiant, mockDb, streamKeys[0], openOnly, sameHostOnly, sawOtherHost,
+				headerNoise, userBodyNoise, urlNoise, filterChunk,
+			)
+			if rErr != nil {
+				return false, nil, nil, false, rErr
+			}
+			if refused {
+				if sawAnyEligible != nil {
+					*sawAnyEligible = true
+				}
+				return false, nil, &matchDiag{phase: models.MatchPhaseStrict, outsidePauseRefused: true}, false, nil
+			}
+		}
+
 		if outsideCallGiant && isNarrowOutsideHTTPWrite(input) && hasOutsideGuardPhaseInfo(mockDb) {
 			strictN := h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
 			claims := outsidePauseClaimsFor(mockDb)
@@ -3495,7 +3579,7 @@ func (h *HTTP) matchGiantLax(
 		if httpCompareBypassFastPaths.Load() {
 			exactGiantChunkSize = 2048
 		}
-		if sErr := mergeHTTPGiantChunks(mockDb, perTestMocks, streamKeys, exactGiantChunkSize, func(raw []*models.Mock) bool {
+		if sErr := mergeHTTPGiantChunksCtx(ctx, mockDb, perTestMocks, streamKeys, exactGiantChunkSize, func(raw []*models.Mock) bool {
 			if !bootInit {
 				startupCutoff = integrations.StartupCutoffOf(mockDb)
 				maxBootEpoch, maxBootKnown = integrations.MaxStartupBootEpochOf(mockDb, startupCutoff, models.HTTP, streamKeys...)
@@ -3858,7 +3942,10 @@ func (h *HTTP) matchGiantLax(
 		// no noise/redaction in the cohort), streamExactBody over 30k off-heap
 		// mocks can never find an exact-body match -- run streamLax directly.
 		skipExactBodyPass := false
-		if !dynID && len(perTestMocks) == 0 && bodyWinKey != "" && !bodyGiant && len(input.body) > 0 && len(input.body) <= httpWindowMaxBodyKeyBytes &&
+		if !dynID && !hasAnyHTTPMockMatchingMethodPath(perTestMocks, own, input.method, input.url.Path) &&
+			httpGiantPlainWriteBodyAbsentInHomogeneousCohort(ctx, mockDb, input, coarseWinKey, urlNoise, len(userBodyNoise) == 0) {
+			skipExactBodyPass = true
+		} else if !dynID && len(perTestMocks) == 0 && bodyWinKey != "" && !bodyGiant && len(input.body) > 0 && len(input.body) <= httpWindowMaxBodyKeyBytes &&
 			len(userBodyNoise) == 0 && !envrewrite.Active(ctx) && !redactOnGiant {
 			if em := httpCohortMetaOf(mockDb, coarseWinKey); em != nil && (em.flags&httpCohortHasNoiseOrRedacted) == 0 {
 				skipExactBodyPass = true
@@ -3899,7 +3986,7 @@ func (h *HTTP) matchGiantLax(
 				}
 			}
 			if !sawOther {
-				if trackEmpty && !sawAnyEligible {
+				if trackEmpty && !sawAnyEligible && (d2 == nil || !d2.outsidePauseRefused) {
 					emptyC.markCohortOutsideEmpty(emptyKey)
 				}
 				if d2 != nil {
@@ -3938,7 +4025,7 @@ func (h *HTTP) matchGiantLax(
 				return okM, sv, d2, rt, lErr
 			}
 		}
-		if trackEmpty && !sawAnyEligible {
+		if trackEmpty && !sawAnyEligible && (d2 == nil || !d2.outsidePauseRefused) {
 			emptyC.markCohortOutsideEmpty(emptyKey)
 		}
 		if d2 != nil {

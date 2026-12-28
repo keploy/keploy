@@ -2418,6 +2418,22 @@ func isReadOnlyHTTPInput(input *req) bool {
 	if input == nil {
 		return false
 	}
+	switch input.readOnlyState {
+	case 1:
+		return false
+	case 2:
+		return true
+	}
+	res := computeIsReadOnlyHTTPInput(input)
+	if res {
+		input.readOnlyState = 2
+	} else {
+		input.readOnlyState = 1
+	}
+	return res
+}
+
+func computeIsReadOnlyHTTPInput(input *req) bool {
 	switch input.method {
 	case http.MethodGet, http.MethodHead:
 		return true
