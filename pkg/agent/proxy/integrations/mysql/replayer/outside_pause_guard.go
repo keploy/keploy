@@ -2156,7 +2156,9 @@ func decideMySQLOutsidePauseMock(
 				}
 			}
 			startupRowKeyUpdate := !inOpenTest && atAppStart && !isInsertSQL && hasRowKey
-			if !inOpenTest && isWrite && len(fittingGroup) > 0 && mysqlMockIsPlainOKNoData(fittingGroup[0].mock) && !singleOKAllowed && !startupRowKeyUpdate {
+			startupSingleAllowed := !inOpenTest && atAppStart && len(group) == 1 && len(fittingGroup) == 1 &&
+				integrations.AllowSingleRecordedOutsideValue(mockDb, fittingGroup[0].mock)
+			if !inOpenTest && isWrite && len(fittingGroup) > 0 && mysqlMockIsPlainOKNoData(fittingGroup[0].mock) && !singleOKAllowed && !startupRowKeyUpdate && !startupSingleAllowed {
 				return nil, refusedOutcome
 			}
 			// FallbackReleased with fitting recordings present: released choice
