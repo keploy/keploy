@@ -674,6 +674,7 @@ func mysqlBgWriteSlotDiffAllowed(
 	validClockPair := bothClockForm && ((!recPlainDigits && !livePlainDigits) ||
 		(integrations.IsOutsideOwnerClockValue(recVal, cOpts.RecordedAt) && integrations.IsOutsideOwnerClockValue(liveVal, cOpts.Now)))
 	if validClockPair && !cOpts.Now.IsZero() && !cOpts.RecordedAt.IsZero() &&
+		!mysqlFrozenClockWriteTick(recVal, liveVal, cOpts.RecordedAt) &&
 		dynamicval.OutsideToInsideClockMismatchWithOptions(recVal, cOpts.RecordedAt, liveVal, cOpts.Now, cOpts) {
 		return false
 	}

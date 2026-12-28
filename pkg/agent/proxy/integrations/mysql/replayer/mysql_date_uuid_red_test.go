@@ -126,7 +126,7 @@ func fmtUUID(prefix string, i int) string {
 // TestMySQL_DateAndUUID_CountedRedRows verifies the load/visit budgets for
 // MySQL date-bearing and UUID-bearing calls on a giant off-heap cohort
 // (4,200 recordings > 4,096 giant threshold), for 200 callers and 1 caller,
-// across reads and writes, between tests and inside an open test — including
+// across reads and writes, between tests and inside an open test - including
 // the open-test new-UUID + new-amount/mail rows.
 func TestMySQL_DateAndUUID_CountedRedRows(t *testing.T) {
 	ctx := context.Background()
@@ -1534,5 +1534,164 @@ func TestMySQL_DayOfWeek_5vs6_SameDay_JudgeAndAdmit(t *testing.T) {
 	}
 	if dynamicval.AdmitBareReceiptWriteDiffWithOptions("day_of_week", "5", "6", laterSameDay) {
 		t.Fatal("later same-day day_of_week 5->6 must not be admitted on bare-receipt write list")
+	}
+}
+
+func TestMySQL_LockRenewal_FrozenClockOpenAndWrongNameAppStart(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	liveBase := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	const tsFmt = "2006-01-02 15:04:05"
+	const mysql8OKInfo = "\x28Rows matched: 1  Changed: 1  Warnings: 0"
+
+	mkLockMock := func(name string, sql string, at time.Time, sortOrd int64) *models.Mock {
+		m := mkPauseQueryMock(name, sql, 0, 1, 0x0002, at, nil)
+		m.Spec.Metadata["type"] = "mocks"
+		m.TestModeInfo.SortOrder = sortOrd
+		okP := m.Spec.MySQLResponses[0].Message.(*mysql.OKPacket)
+		okP.Info = mysql8OKInfo
+		return m
+	}
+
+	for _, totalRecs := range []int{20, 600} {
+		setLabel := fmt.Sprintf("recs_%d", totalRecs)
+		t.Run(setLabel, func(t *testing.T) {
+			mkEnv := func(t *testing.T, state string) (*proxy.MockManager, time.Time) {
+				t.Helper()
+				pool := make([]*models.Mock, 0, totalRecs)
+				poolNames := make([]string, 0, totalRecs)
+				half := totalRecs / 2
+				for i := 0; i < totalRecs; i++ {
+					var at time.Time
+					if i < half {
+						at = recBase.Add(time.Duration(i) * 5 * time.Millisecond)
+					} else {
+						at = recBase.Add(14*time.Second + time.Duration(i-half)*5*time.Millisecond)
+					}
+					until := at.Add(30 * time.Second)
+					sql := fmt.Sprintf(
+						"UPDATE shedlock SET lock_until = '%s', locked_at = '%s', locked_by = 'shop-5c8d7f9b4-m7n2p' WHERE name = 'job1'",
+						until.Format(tsFmt), at.Format(tsFmt),
+					)
+					name := fmt.Sprintf("hb-%d-%04d", totalRecs, i)
+					pool = append(pool, mkLockMock(name, sql, at, int64(i+1)))
+					poolNames = append(poolNames, name)
+				}
+				if state == "start" {
+					disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+					if err != nil {
+						t.Fatalf("NewDiskMocksWithBudget: %v", err)
+					}
+					t.Cleanup(func() { _ = disk.Close() })
+					disk.SetIndexBudget(16 << 20)
+					disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+					for _, m := range pool {
+						if err := disk.Add(m); err != nil {
+							t.Fatalf("disk.Add(%s): %v", m.Name, err)
+						}
+					}
+					if err := disk.Flush(); err != nil {
+						t.Fatalf("disk.Flush: %v", err)
+					}
+					disk.Finalize()
+					pw, err := proxy.NewExactPoolWindow(disk, 2<<20, poolNames, false, recBase, zap.NewNop())
+					if err != nil {
+						t.Fatalf("NewExactPoolWindow: %v", err)
+					}
+					mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+					t.Cleanup(mm.Close)
+					mm.SetExactMatching(true)
+					mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveBase, true })
+					mm.SeedRecordedWindows([]models.TestWindow{
+						{TestCase: "T1", Start: recBase.Add(8 * time.Second), End: recBase.Add(12 * time.Second)},
+						{TestCase: "T2", Start: recBase.Add(28 * time.Second), End: recBase.Add(32 * time.Second)},
+					})
+					mm.SetExactPoolWindow(pw)
+					mm.SetRecordedAll(disk.RangeAll)
+					mm.SetRecordedOfKind(disk.RangeKind)
+					mm.SetRecordingSource(disk.RangeKeys)
+					mm.SetMocksWithWindow(nil, nil, models.BaseTime, recBase.Add(time.Hour))
+					ks := dynamicval.NewKnownSet()
+					ks.Freeze()
+					mm.SetInboundOrigin(ks, false)
+					mm.ServeExactPool(models.PoolKeyNone, poolNames[:half])
+					return mm, recBase
+				}
+				env := setupCountedGiantMySQL(t, recBase, liveBase, pool, poolNames, state == "open")
+				return env.mm, recBase.Add(14 * time.Second)
+			}
+
+			// 1. Frozen clock with a test open & between tests: -30s, -5s, +5s, +30s, +30.5s
+			//    never equal to any recorded value while wall clock is next day (liveBase).
+			frozenOffsets := []time.Duration{
+				-30 * time.Second,
+				-5 * time.Second,
+				5 * time.Second,
+				30 * time.Second,
+				30500 * time.Millisecond,
+			}
+			for _, st := range []string{"gap", "open"} {
+				t.Run("frozen_"+st, func(t *testing.T) {
+					mm, pauseAt := mkEnv(t, st)
+					for idx, off := range frozenOffsets {
+						at := pauseAt.Add(off)
+						until := at.Add(30 * time.Second)
+						fmtStr := tsFmt
+						if off%time.Second != 0 {
+							fmtStr = "2006-01-02 15:04:05.000"
+						}
+						q := fmt.Sprintf(
+							"UPDATE shedlock SET lock_until = '%s', locked_at = '%s', locked_by = 'shop-7d9f6c5b8-x2k%cq' WHERE name = 'job1'",
+							until.Format(fmtStr), at.Format(fmtStr), "456789"[idx%6],
+						)
+						req, dc := mkPauseQueryLive(q)
+						resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+						if err != nil || !ok || resp == nil {
+							t.Fatalf("%s/%s offset=%v: frozen-clock lock renewal must answer, got ok=%v err=%v", setLabel, st, off, ok, err)
+						}
+					}
+				})
+			}
+
+			// 2. Wrong lock name ('job9') must be REFUSED in app start, gap, and open.
+			for _, st := range []string{"start", "gap", "open"} {
+				t.Run("other_lock_"+st, func(t *testing.T) {
+					mm, _ := mkEnv(t, st)
+					for idx := 0; idx < 3; idx++ {
+						at := liveBase.Add(time.Duration(idx) * time.Second)
+						until := at.Add(30 * time.Second)
+						q := fmt.Sprintf(
+							"UPDATE shedlock SET lock_until = '%s', locked_at = '%s', locked_by = 'shop-7d9f6c5b8-x2k%cq' WHERE name = 'job9'",
+							until.Format(tsFmt), at.Format(tsFmt), "456789"[idx%6],
+						)
+						req, dc := mkPauseQueryLive(q)
+						_, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+						if err == nil && ok {
+							t.Fatalf("%s/%s idx=%d: unrecorded lock name 'job9' must be refused", setLabel, st, idx)
+						}
+					}
+				})
+			}
+
+			// 3. Normal clock+pod new renewal must answer in start, gap, and open.
+			for _, st := range []string{"start", "gap", "open"} {
+				t.Run("clock_pod_"+st, func(t *testing.T) {
+					mm, _ := mkEnv(t, st)
+					for idx := 0; idx < 3; idx++ {
+						at := liveBase.Add(time.Duration(idx) * time.Second)
+						until := at.Add(30 * time.Second)
+						q := fmt.Sprintf(
+							"UPDATE shedlock SET lock_until = '%s', locked_at = '%s', locked_by = 'shop-7d9f6c5b8-x2k%cq' WHERE name = 'job1'",
+							until.Format(tsFmt), at.Format(tsFmt), "456789"[idx%6],
+						)
+						req, dc := mkPauseQueryLive(q)
+						resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+						if err != nil || !ok || resp == nil {
+							t.Fatalf("%s/%s idx=%d: normal clock+pod renewal must answer, got ok=%v err=%v", setLabel, st, idx, ok, err)
+						}
+					}
+				})
+			}
+		})
 	}
 }

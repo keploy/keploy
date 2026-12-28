@@ -4242,6 +4242,9 @@ func mysqlReorderedCandidateHasClockDistanceMismatch(
 			isWriteCol := k < len(liveCanon.litPerm) && liveCanon.litPerm[k] >= 0 && liveCanon.litPerm[k] < len(fnames.litWriteCol) && fnames.litWriteCol[liveCanon.litPerm[k]]
 			litOpts.ClockZonePinReadOnly = !isWriteCol
 			litOpts.IsNoisedField = mysqlOutsideFieldNoisedFn(m, gate, litPath, colName, recLit, liveLit)
+			if isWrite && mysqlFrozenClockWriteTick(recLit, liveLit, m.Spec.ReqTimestampMock) {
+				continue
+			}
 			if outsideInTest && dynamicval.OutsideToInsideClockMismatchWithOptions(recLit, m.Spec.ReqTimestampMock, liveLit, now, litOpts) {
 				return true
 			}
@@ -4314,6 +4317,9 @@ func mysqlReorderedCandidateHasClockDistanceMismatch(
 			}
 			paramOpts.ClockZonePinReadOnly = li >= len(fnames.paramWriteCol) || !fnames.paramWriteCol[li]
 			paramOpts.IsNoisedField = mysqlOutsideFieldNoisedFn(m, gate, paramPath, colName, rs, ls)
+			if isWrite && mysqlFrozenClockWriteTick(rs, ls, m.Spec.ReqTimestampMock) {
+				continue
+			}
 			if outsideInTest && dynamicval.OutsideToInsideClockMismatchWithOptions(rs, m.Spec.ReqTimestampMock, ls, now, paramOpts) {
 				return true
 			}
@@ -4528,6 +4534,9 @@ func mysqlCandidateHasClockDistanceMismatch(
 			}
 			litOpts.ClockZonePinReadOnly = k >= len(fnames.litWriteCol) || !fnames.litWriteCol[k]
 			litOpts.IsNoisedField = mysqlOutsideFieldNoisedFn(m, gate, litPath, colName, recLit, liveLit)
+			if isWrite && mysqlFrozenClockWriteTick(recLit, liveLit, m.Spec.ReqTimestampMock) {
+				continue
+			}
 			if outsideInTest && dynamicval.OutsideToInsideClockMismatchWithOptions(
 				recLit,
 				m.Spec.ReqTimestampMock,
@@ -4631,6 +4640,9 @@ func mysqlCandidateHasClockDistanceMismatch(
 			}
 			paramOpts.ClockZonePinReadOnly = k >= len(fnames.paramWriteCol) || !fnames.paramWriteCol[k]
 			paramOpts.IsNoisedField = mysqlOutsideFieldNoisedFn(m, gate, paramPath, colName, rs, ls)
+			if isWrite && mysqlFrozenClockWriteTick(rs, ls, m.Spec.ReqTimestampMock) {
+				continue
+			}
 			if outsideInTest && dynamicval.OutsideToInsideClockMismatchWithOptions(rs, m.Spec.ReqTimestampMock, ls, now, paramOpts) {
 				return true
 			}

@@ -14,6 +14,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	mysqlutils "go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/utils"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/models"
@@ -391,6 +392,14 @@ func isMySQLPlainOKStatusInfo(info string) bool {
 		return true
 	}
 	s := strings.TrimSpace(info)
+	if raw, isNull, n, err := mysqlutils.ReadLengthEncodedString([]byte(info)); err == nil && !isNull {
+		if n == len(info) || (n+1 == len(info) && info[n] == 0x00) {
+			if len(raw) == 0 {
+				return true
+			}
+			s = strings.TrimSpace(string(raw))
+		}
+	}
 	if !strings.HasPrefix(s, "Rows matched:") && !strings.HasPrefix(s, "Records:") {
 		return false
 	}
@@ -682,6 +691,53 @@ func mysqlSQLPrimaryTableName(sqlText string) string {
 	return strings.ToLower(tbl)
 }
 
+func isMySQLWorkerIdentityColName(col string) bool {
+	c := strings.ToLower(strings.Trim(col, "`\" "))
+	switch c {
+	case "worker", "worker_id", "node", "node_id", "instance", "instance_id",
+		"host", "hostname", "pod", "pod_name", "agent", "agent_id":
+		return true
+	}
+	return false
+}
+
+// mysqlFrozenClockWriteTick reports whether rv and lv are full date-time
+// timestamps with seconds belonging to a frozen-clock replay near the
+// recorded wall time (within 15m of rv and with rv within 72h of recAt).
+// Calendar-only dates (such as '2019-01-15') never match because they lack
+// seconds.
+func mysqlFrozenClockWriteTick(rv, lv string, recAt time.Time) bool {
+	rs := strings.TrimSpace(unquoteSQLLiteral(rv))
+	ls := strings.TrimSpace(unquoteSQLLiteral(lv))
+	if rs == "" || ls == "" {
+		return false
+	}
+	rt, _, rHasSec, rOK := parseMySQLFastISODateTime(rs)
+	lt, _, lHasSec, lOK := parseMySQLFastISODateTime(ls)
+	if !rOK || !lOK || !rHasSec || !lHasSec {
+		return false
+	}
+	const maxFrozenTickDiff = 15 * time.Minute
+	dRec := lt.Sub(rt)
+	if dRec < 0 {
+		dRec = -dRec
+	}
+	if dRec > maxFrozenTickDiff {
+		return false
+	}
+	if !recAt.IsZero() {
+		const maxRecordedClockDrift = 72 * time.Hour
+		dRecAt := rt.Sub(recAt)
+		if dRecAt < 0 {
+			dRecAt = -dRecAt
+		}
+		if dRecAt > maxRecordedClockDrift {
+			return false
+		}
+	}
+	return true
+}
+
 func mysqlQualifyTableCol(tableName, colName string) string {
 	c := strings.TrimSpace(colName)
 	if tableName == "" || c == "" || strings.Contains(c, ".") {
@@ -780,6 +836,9 @@ func mysqlClassifyOutsideSlotDiff(
 			}
 			return integrations.OutsideWriteDiff{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}, true
 		}
+		if isWrite && inOpenTest && mysqlFrozenClockWriteTick(rv, lv, cOpts.RecordedAt) {
+			return integrations.OutsideWriteDiff{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}, true
+		}
 		if isWrite && !cOpts.Now.IsZero() && !cOpts.RecordedAt.IsZero() &&
 			dynamicval.OutsideToInsideClockMismatchWithOptions(rv, cOpts.RecordedAt, lv, cOpts.Now, cOpts) {
 			return integrations.OutsideWriteDiff{}, false
@@ -799,11 +858,10 @@ func mysqlClassifyOutsideSlotDiff(
 		}
 		return integrations.OutsideWriteDiff{Verdict: v, Kind: knd}, true
 	}
-	if isWrite && v == dynamicval.VerdictUnclear {
-		// Delegate unclear write differences (both bare-OK and data-bearing
-		// LastInsertID writes) to the single shared positive admit list
-		// (dynamicval.AdmitBareReceiptWriteDiffWithOptions) with
-		// table-qualified field name, RecordedAt, Now, and AppZone.
+	if isWrite && (v == dynamicval.VerdictUnclear || (v == dynamicval.VerdictDifferent && mysqlMockIsPlainOKNoData(m))) {
+		// Delegate unclear or plain-OK write differences to the single shared
+		// positive admit list (dynamicval.AdmitBareReceiptWriteDiffWithOptions)
+		// with table-qualified field name, RecordedAt, Now, and AppZone.
 		tbl := ""
 		if m != nil && len(m.Spec.MySQLRequests) > 0 {
 			if qp, okQ := m.Spec.MySQLRequests[0].Message.(*mysql.QueryPacket); okQ && qp != nil {
@@ -819,7 +877,9 @@ func mysqlClassifyOutsideSlotDiff(
 			return integrations.OutsideWriteDiff{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindID}, true
 		}
 	}
-	if allowSingle && singleSlot != nil && singleSlot() {
+	if allowSingle && singleSlot != nil &&
+		!(isWrite && !isInsert && slotRole == mysqlSlotRoleRowKey && !isMySQLWorkerIdentityColName(colName)) &&
+		singleSlot() {
 		return integrations.OutsideWriteDiff{Verdict: dynamicval.VerdictUnclear, Kind: tr.outsideGuardKind()}, true
 	}
 	return integrations.OutsideWriteDiff{}, false
@@ -1033,6 +1093,19 @@ func decideMySQLOutsidePauseMock(
 	}
 	trimmedLiveSQL := skipLeadingSQLSpaceAndComments(liveSQL)
 	isInsertSQL := hasLeadingKeywordFold(trimmedLiveSQL, "INSERT") || hasLeadingKeywordFold(trimmedLiveSQL, "REPLACE")
+	liveHasWorkerRowKeyCol := false
+	if rolesOK && hasRowKey {
+		colSlice := fnames.litCols
+		if reqType == comStmtExecute {
+			colSlice = fnames.paramCols
+		}
+		for k, r := range roles {
+			if r == mysqlSlotRoleRowKey && k < len(colSlice) && isMySQLWorkerIdentityColName(colSlice[k]) {
+				liveHasWorkerRowKeyCol = true
+				break
+			}
+		}
+	}
 
 	for i, m := range cands {
 		if i&0xff == 0 && ctx != nil && ctx.Err() != nil {
@@ -1240,7 +1313,7 @@ func decideMySQLOutsidePauseMock(
 								okSlots = false
 								break
 							}
-							if lv != "" && bOpts.IsKnownValue != nil && bOpts.IsKnownValue(lv) {
+							if lv != "" && !mysqlValueLooksLikeClockDateOrTime(lv) && bOpts.IsKnownValue != nil && bOpts.IsKnownValue(lv) {
 								candKnownValRejected = true
 							}
 							colName := ""
@@ -1351,7 +1424,7 @@ func decideMySQLOutsidePauseMock(
 								okSlots = false
 								break
 							}
-							if lv != "" && bOpts.IsKnownValue != nil && bOpts.IsKnownValue(lv) {
+							if lv != "" && !mysqlValueLooksLikeClockDateOrTime(lv) && bOpts.IsKnownValue != nil && bOpts.IsKnownValue(lv) {
 								candKnownValRejected = true
 							}
 							colName := ""
@@ -1545,7 +1618,7 @@ func decideMySQLOutsidePauseMock(
 					okSlots = false
 					break
 				}
-				if !looksLikeMySQLRawBinary16(ls) && liveKnownFromOther(bOpts, ls) {
+				if !looksLikeMySQLRawBinary16(ls) && !mysqlValueLooksLikeClockDateOrTime(ls) && liveKnownFromOther(bOpts, ls) {
 					candKnownValRejected = true
 				}
 				colName := ""
@@ -1677,6 +1750,21 @@ func decideMySQLOutsidePauseMock(
 			}
 			dec := integrations.DecideInOpenTestOutsideChangedCall(mockDb, pauseReq, nonFitCands)
 			if dec.Action == integrations.OutsidePauseRefuse {
+				return nil, refusedOutcome
+			}
+		}
+		if atAppStart && !inOpenTest && isWrite && !isInsertSQL && !liveHasWorkerRowKeyCol && len(nonFitCands) > 0 {
+			hasRowKeyRej := false
+			hasOtherNonFit := false
+			for i := range nonFitCands {
+				if nonFitCands[i].rowKeyMismatch {
+					hasRowKeyRej = true
+				} else {
+					hasOtherNonFit = true
+					break
+				}
+			}
+			if hasRowKeyRej && !hasOtherNonFit {
 				return nil, refusedOutcome
 			}
 		}
@@ -2290,7 +2378,7 @@ func decideMySQLOutsidePauseMock(
 						return picked, mysqlOutsidePauseServed
 					}
 				}
-				startupRowKeyUpdate := !inOpenTest && atAppStart && !isInsertSQL && hasRowKey
+				startupRowKeyUpdate := !inOpenTest && atAppStart && !isInsertSQL && liveHasWorkerRowKeyCol
 				if isWrite && !mysqlAllNoDataOutsideDiffsAllowed(repDiffs) && !startupRowKeyUpdate {
 					return nil, refusedOutcome
 				}
@@ -2355,7 +2443,7 @@ func decideMySQLOutsidePauseMock(
 					}
 				}
 			}
-			startupRowKeyUpdate := !inOpenTest && atAppStart && !isInsertSQL && hasRowKey
+			startupRowKeyUpdate := !inOpenTest && atAppStart && !isInsertSQL && liveHasWorkerRowKeyCol
 			if !inOpenTest && isWrite && len(fittingGroup) > 0 && mysqlMockIsPlainOKNoData(fittingGroup[0].mock) && !singleOKAllowed && !startupRowKeyUpdate {
 				return nil, refusedOutcome
 			}
@@ -2387,8 +2475,32 @@ func decideMySQLOutsidePauseMock(
 				if pm := pickMySQLOutsideChangedWriteMockWithEval(ctx, mockDb, gate, fittingOnly, liveSQL, req, liveStatementParams, decodeCtx, sharedEval); pm != nil {
 					return pm, mysqlOutsidePauseServed
 				}
+				if !hasNonFit && mysqlMockIsPlainOKNoData(fittingGroup[0].mock) &&
+					mysqlAllNoDataOutsideDiffsAllowed(repDiffs) && mysqlAllSameCanonicalNoDataAnswer(group) {
+					if picked := pickMySQLNoDataOutsideRepeatMock(mockDb, fittingGroup, domMode, liveSlotVals, liveSlotValid, getBaseOpts().ClockZonePin); picked != nil {
+						return picked, mysqlOutsidePauseServed
+					}
+				}
 				if hasNonFit {
 					return nil, refusedOutcome
+				}
+			}
+			if inOpenTest && isWrite && !dec.AnswersHasData && mysqlAllOpenTestOutsideDiffsAllowed(repDiffs) &&
+				len(fittingGroup) > 0 && mysqlMockIsPlainOKNoData(fittingGroup[0].mock) &&
+				mysqlAllSameCanonicalNoDataAnswer(group) {
+				hasPresentOrEarlier := !hasSched
+				if hasSched {
+					for i := range fittingGroup {
+						if rp, okP := integrations.RecordingPauseIndex(sched, fittingGroup[i].mock); okP && rp <= curPause {
+							hasPresentOrEarlier = true
+							break
+						}
+					}
+				}
+				if hasPresentOrEarlier {
+					if picked := pickMySQLNoDataOutsideRepeatMock(mockDb, fittingGroup, domMode, liveSlotVals, liveSlotValid, getBaseOpts().ClockZonePin); picked != nil {
+						return picked, mysqlOutsidePauseServed
+					}
 				}
 			}
 			return nil, mysqlOutsidePauseFallbackReleased
@@ -2420,6 +2532,11 @@ func decideMySQLOutsidePauseMock(
 					}
 				}
 				if hasPresentOrEarlier {
+					if mysqlAllOpenTestOutsideDiffsAllowed(repDiffs) && mysqlMockIsPlainOKNoData(fittingGroup[0].mock) {
+						if picked := pickMySQLNoDataOutsideRepeatMock(mockDb, fittingGroup, domMode, liveSlotVals, liveSlotValid, getBaseOpts().ClockZonePin); picked != nil {
+							return picked, mysqlOutsidePauseServed
+						}
+					}
 					return nil, mysqlOutsidePauseAsToday
 				}
 			}
