@@ -987,7 +987,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 								updatedMock.TestModeInfo.SortOrder = pkg.GetNextSortNum()
 								repeatableBgRead := isGenericRepeatableBgRead(matched, isReadReq(), false)
 								var consumed bool
-								if !repeatableBgRead || !wasBgMockServed(mockDb, matched) {
+								if !repeatableBgRead || (!snap.nonExact && !wasBgMockServed(mockDb, matched)) {
 									consumed = consumeGenericMock(serving, mockDb, matched, &updatedMock, useOutsidePool, false)
 								}
 								if !consumed && !repeatableBgRead {
@@ -1001,7 +1001,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 									snap.markGone(matched)
 								}
 								stateServed(ctx, matched, reqBuff)
-								if consumed {
+								if consumed || (repeatableBgRead && snap.nonExact && !wasBgMockServed(mockDb, matched)) {
 									noteGenericBgServed(logger, mockDb, matched)
 								}
 								logger.Debug("Background mock found for generic request", zap.String("Mock", updatedMock.Name), zap.Int64("sortOrder", updatedMock.TestModeInfo.SortOrder))

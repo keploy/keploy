@@ -887,6 +887,7 @@ func tryGenericShapeBucketOutsideWrite(
 	// MaxLooks: 64 (no local loop or counter).
 	var wonMock *models.Mock
 	var wonBindings []genericDynamicBinding
+	var sawRealRefusal bool
 
 	isNameSpent := func(name string) bool {
 		if name == "" {
@@ -921,6 +922,7 @@ func tryGenericShapeBucketOutsideWrite(
 				return integrations.ShapeBucketClaimSkipCaller, nil
 			}
 			if liveHasDate && genericCandidateDateMismatchesClock(ctx, cand, live, qOpts, baseOpts) {
+				sawRealRefusal = true
 				return integrations.ShapeBucketClaimSkipCaller, nil
 			}
 			recPrep := echo.getOrPrepareCandidate(cand, echoEpoch)
@@ -936,10 +938,12 @@ func tryGenericShapeBucketOutsideWrite(
 				return integrations.ShapeBucketClaimStop, nil
 			}
 			if mres.verdict.refusedTDSWhereKey {
+				sawRealRefusal = true
 				return integrations.ShapeBucketClaimSkipCaller, nil
 			}
 			candIsBareReceipt := !idx.AllAnswersHaveData && genericMockIsBareReceipt(cand)
 			if genericOutsideWriteRefusesCandidate(enforceBareReceiptAdmit, atAppStart, candIsBareReceipt, cand, mres) {
+				sawRealRefusal = true
 				return integrations.ShapeBucketClaimSkipCaller, nil
 			}
 			fits := mres.matched && !mres.opaqueBinaryDiff && mres.unclearReason != "binary_frame_diff" && mres.unclearReason != "token_count_unclear"
@@ -949,9 +953,11 @@ func tryGenericShapeBucketOutsideWrite(
 				fits = true
 			}
 			if !fits {
+				sawRealRefusal = true
 				return integrations.ShapeBucketClaimSkipCaller, nil
 			}
 			if mres.usedUnnamedPlainNumber && (idx.AllAnswersHaveData || !genericReleasedWouldAnswer(cand, reqBuff)) {
+				sawRealRefusal = true
 				return integrations.ShapeBucketClaimSkipCaller, nil
 			}
 			if reuseBareReceipt && !isLockShape && !genericReleasedWouldAnswer(cand, reqBuff) {
@@ -993,11 +999,15 @@ func tryGenericShapeBucketOutsideWrite(
 	}
 	if !claimRes.Won && err == nil && !idx.AllAnswersHaveData &&
 		(claimRes.Outcome == integrations.ShapeBucketClaimOutcomeAllSpent ||
-			claimRes.Outcome == integrations.ShapeBucketClaimOutcomeNoCandidates) {
+			claimRes.Outcome == integrations.ShapeBucketClaimOutcomeNoCandidates ||
+			(claimRes.Outcome == integrations.ShapeBucketClaimOutcomeWindowEnded && !sawRealRefusal)) {
 		// Bare-receipt writes (heartbeats, lock renewals) reuse fitting
-		// recordings once all unused recordings in the shape are spent.
+		// recordings once all unused recordings in the current view are spent.
 		reuseOpts := integrations.ShapeBucketClaimOpts{RepeatableRead: true, MaxLooks: 64}
-		claimRes, err = idx.ClaimNextOrderedDetailed(ctx, resAll.BucketSig, live.Slots, qOptsAll, reuseOpts, nil, makeTryClaim(true))
+		claimRes, err = idx.ClaimNextOrderedDetailed(ctx, res.BucketSig, live.Slots, qOpts, reuseOpts, nil, makeTryClaim(true))
+		if !claimRes.Won && err == nil && presentOnly {
+			claimRes, err = idx.ClaimNextOrderedDetailed(ctx, resAll.BucketSig, live.Slots, qOptsAll, reuseOpts, nil, makeTryClaim(true))
+		}
 	}
 	if claimRes.Outcome == integrations.ShapeBucketClaimOutcomeNotUsable {
 		return false, nil, false, nil
