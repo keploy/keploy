@@ -650,6 +650,14 @@ type MockManager struct {
 	// (BackgroundRecordingsIn). Stored under swapMu, read lock-free.
 	background       atomic.Pointer[backgroundInstall]
 	backgroundSeeded map[models.Kind][]models.BackgroundRecording
+	// appStartBgIdx caches the per-staging-generation bucket index of
+	// IsAppStartHidden background recordings by (kind, command, collection) or
+	// (kind, method, path) so app-start misses avoid O(N) re-parses.
+	appStartBgIdxMu     sync.Mutex
+	appStartBgIdx       atomic.Pointer[appStartBgIndex]
+	appStartLiveParses  atomic.Int64
+	appStartRecParses   atomic.Int64
+	appStartIndexBuilds atomic.Int64
 	// explicitWorkerStartup holds the set of mock names explicitly listed in
 	// Mapping.Worker and Mapping.Startup for the current test set (never
 	// derived outside-window mocks or unnamed session mocks). Like background,
@@ -1104,6 +1112,7 @@ func (m *MockManager) Close() {
 		// A parser's data built from this manager's reads goes with it.
 		m.letDerivedGo()
 		m.recordedSetMeta.Store(nil)
+		m.appStartBgIdx.Store(nil)
 		// Drop cold-cache metadata caches, sources, and stats on Close.
 		m.scopeOwnedMu.Lock()
 		m.scopeOwned = nil
@@ -1414,6 +1423,7 @@ func (m *MockManager) ResetForReplaySession() {
 	m.testWindowsSeeded = nil
 	m.placeWindowsSeeded = nil
 	m.backgroundSeeded = nil
+	m.appStartBgIdx.Store(nil)
 	m.explicitWorkerStartupSeeded = nil
 	m.explicitWorkerStartup.Store(nil)
 	m.startupBandCutoff = time.Time{}
@@ -8875,6 +8885,7 @@ func (m *MockManager) installBackgroundLocked(byKind map[models.Kind][]models.Ba
 		}
 	}
 	m.background.Store(in)
+	m.appStartBgIdx.Store(nil)
 }
 
 func filterBackgroundAtAppStart(v *exactView, recs []models.BackgroundRecording) []models.BackgroundRecording {
