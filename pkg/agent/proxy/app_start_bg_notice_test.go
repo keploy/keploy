@@ -73,6 +73,8 @@ func setupAppStartHiddenProxy(t *testing.T, bgMocks []*models.Mock) (*Proxy, *Mo
 		bgNames = append(bgNames, mk.Name)
 	}
 	mm.SeedBackgroundRecordings(bgRecs)
+	mm.SetExplicitWorkerStartupMocks(bgNames)
+	mm.SetMocksWithWindow(bgMocks, nil, models.BaseTime, time.Now())
 	mm.ServeExactBackground(models.RecordedWithS12Routing, nil, bgNames)
 	mm.ServeExactPool(models.PoolKeyNone, nil)
 
@@ -133,6 +135,10 @@ func TestAppStartHiddenBackgroundNotice_RowsAndModes(t *testing.T) {
 			}
 			if mm.IsAppStartHidden(pause0Worker) {
 				t.Fatalf("expected pause-0 worker mock to have IsAppStartHidden=false")
+			}
+			visibleMongo := mm.BackgroundRecordings(models.Mongo)
+			if len(visibleMongo) != 1 || visibleMongo[0].Mock.Name != "mock-worker-p0" {
+				t.Fatalf("BackgroundRecordings(Mongo) at app start = %d items, want only mock-worker-p0", len(visibleMongo))
 			}
 
 			send := func(rep *models.MockMismatchReport) models.UnmatchedCall {
