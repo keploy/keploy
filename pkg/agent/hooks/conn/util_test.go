@@ -1030,3 +1030,100 @@ func TestCaptureAndCaptureGRPCDoNotCountFilteredUnderPressure(t *testing.T) {
 		t.Fatalf("included h2c request under pressure counted %d total, want 2", got)
 	}
 }
+
+// failingBody is a body whose read fails.
+type failingBody struct{}
+
+func (failingBody) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+func (failingBody) Close() error             { return nil }
+
+// Without --sync an exchange's calls are handed on as the app makes them, so
+// each way Capture and CaptureGRPC leave one out past that tells its span. One
+// saved, and one the recording's filters exclude, tell none.
+func TestTheCaptureTellsTheSpanOfWhatItLeavesOut(t *testing.T) {
+	origHook := GRPCCaptureHook
+	GRPCCaptureHook = nil
+	defer func() { GRPCCaptureHook = origHook }()
+	start := time.Now()
+	end := start.Add(20 * time.Millisecond)
+	big := strings.Repeat("x", MaxTestCaseSize+1)
+	excluded := models.IncomingOptions{Filters: []models.Filter{{BypassRule: models.BypassRule{Path: "/orders"}, FilterPolicy: models.Exclude}}}
+	httpCase := func(ctx context.Context, queue chan *models.TestCase, body io.ReadCloser, end time.Time, opts models.IncomingOptions) {
+		req := httptest.NewRequest(http.MethodGet, "http://app.local/orders", nil)
+		Capture(ctx, zap.NewNop(), queue, req, &http.Response{StatusCode: 200, Header: http.Header{}, Body: body}, start, end, opts, false, false, 8080)
+	}
+	ok := func() io.ReadCloser { return io.NopCloser(strings.NewReader("ok")) }
+	grpcCase := func(ctx context.Context, queue chan *models.TestCase, data string) {
+		CaptureGRPC(ctx, zap.NewNop(), queue, &pkg.HTTP2Stream{
+			GRPCReq:  &models.GrpcReq{Timestamp: start, Body: models.GrpcLengthPrefixedMessage{DecodedData: data}},
+			GRPCResp: &models.GrpcResp{Timestamp: end},
+		}, 9090, false, false, models.IncomingOptions{})
+	}
+	for _, tc := range []struct {
+		name            string
+		paused, stopped bool
+		run             func(ctx context.Context, queue chan *models.TestCase)
+		want            string
+	}{
+		{name: "saved", run: func(ctx context.Context, q chan *models.TestCase) {
+			httpCase(ctx, q, ok(), end, models.IncomingOptions{})
+		}},
+		{name: "over the size limit", want: models.LeftOutOverSizeLimit, run: func(ctx context.Context, q chan *models.TestCase) {
+			httpCase(ctx, q, io.NopCloser(strings.NewReader(big)), end, models.IncomingOptions{})
+		}},
+		{name: "excluded, over the size limit", run: func(ctx context.Context, q chan *models.TestCase) {
+			httpCase(ctx, q, io.NopCloser(strings.NewReader(big)), end, excluded)
+		}},
+		{name: "unreadable answer", want: models.LeftOutUnreadable, run: func(ctx context.Context, q chan *models.TestCase) {
+			httpCase(ctx, q, failingBody{}, end, models.IncomingOptions{})
+		}},
+		{name: "excluded, unreadable answer", run: func(ctx context.Context, q chan *models.TestCase) {
+			httpCase(ctx, q, failingBody{}, end, excluded)
+		}},
+		{name: "answer dated before its request", want: models.LeftOutInvalidWindow, run: func(ctx context.Context, q chan *models.TestCase) {
+			// Stamps with no monotonic reading, which would repair the order.
+			req := httptest.NewRequest(http.MethodGet, "http://app.local/orders", nil)
+			Capture(ctx, zap.NewNop(), q, req, &http.Response{StatusCode: 200, Header: http.Header{}, Body: ok()}, end.Round(0), start.Round(0), models.IncomingOptions{}, false, false, 8080)
+		}},
+		{name: "paused", paused: true, want: models.LeftOutMemoryPressure, run: func(ctx context.Context, q chan *models.TestCase) {
+			httpCase(ctx, q, ok(), end, models.IncomingOptions{})
+		}},
+		{name: "ingress stopped", stopped: true, want: models.LeftOutNotHandedOn, run: func(ctx context.Context, q chan *models.TestCase) {
+			httpCase(ctx, q, ok(), end, models.IncomingOptions{})
+		}},
+		{name: "gRPC saved", run: func(ctx context.Context, q chan *models.TestCase) { grpcCase(ctx, q, "ok") }},
+		{name: "gRPC over the size limit", want: models.LeftOutOverSizeLimit, run: func(ctx context.Context, q chan *models.TestCase) { grpcCase(ctx, q, big) }},
+		{name: "gRPC paused", paused: true, want: models.LeftOutMemoryPressure, run: func(ctx context.Context, q chan *models.TestCase) { grpcCase(ctx, q, "ok") }},
+		{name: "gRPC ingress stopped", stopped: true, want: models.LeftOutNotHandedOn, run: func(ctx context.Context, q chan *models.TestCase) { grpcCase(ctx, q, "ok") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer memoryguard.SetRecordingPausedForTest(tc.paused)()
+			mgr := syncMock.New(zap.NewNop())
+			mgr.LeftOutWake() // a stream reads the queue
+			ctx, stop := context.WithCancel(syncMock.NewContext(context.Background(), mgr))
+			defer stop()
+			queue := make(chan *models.TestCase, 1)
+			if tc.stopped {
+				stop()
+				queue = make(chan *models.TestCase)
+			}
+			tc.run(ctx, queue)
+			got := mgr.TakeLeftOut()
+			if tc.want == "" {
+				if len(got) != 0 {
+					t.Fatalf("told %+v, want nothing", got)
+				}
+				return
+			}
+			if len(got) != 1 || got[0].Reason != tc.want {
+				t.Fatalf("told %+v, want one %s", got, tc.want)
+			}
+			if len(queue) != 0 {
+				t.Fatal("the exchange was recorded too")
+			}
+			if got[0].Start.After(start) || got[0].End.Before(end) {
+				t.Fatalf("told [%v, %v], want it over [%v, %v]", got[0].Start, got[0].End, start, end)
+			}
+		})
+	}
+}

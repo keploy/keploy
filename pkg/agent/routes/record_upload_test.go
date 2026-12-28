@@ -141,6 +141,9 @@ func TestHandleIncoming_DeletesTheUploadsOfTestCasesLostToABrokenStream(t *testi
 	w := &switchWatermark{} // unsettled: both test cases stay held
 	syncmgr.Get().SetWatermark(w)
 	t.Cleanup(func() { syncmgr.Get().SetWatermark(nil) })
+	// What an earlier test's stream lost would be this one's first write, and
+	// break it before it takes the test cases.
+	syncmgr.Get().TakeLeftOut()
 	dir := t.TempDir()
 	tcs := make(chan *models.TestCase, 2)
 	a := &Agent{logger: zap.NewNop(), svc: incomingSvc{tc: tcs}}
@@ -185,4 +188,9 @@ func TestHandleIncoming_DeletesTheUploadsOfTestCasesLostToABrokenStream(t *testi
 	}
 	waitGone(t, firstPath, "the test case the stream broke on")
 	waitGone(t, secondPath, "a test case let go behind the one the stream broke on")
+	// Their calls were handed on: the next stream tells both.
+	told := syncmgr.Get().TakeLeftOut()
+	if len(told) != 2 || told[0].Reason != models.LeftOutStreamRefused || told[1].Reason != models.LeftOutStreamRefused {
+		t.Fatalf("queued %+v for the next stream, want both test cases", told)
+	}
 }

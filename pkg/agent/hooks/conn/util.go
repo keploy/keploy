@@ -164,7 +164,10 @@ func HandOn(ctx context.Context, t chan<- *models.TestCase, testCase *models.Tes
 	case t <- testCase:
 		return true
 	case <-ctx.Done():
-		syncMock.FromContextOrGlobal(ctx).NoteNotHandedOn()
+		mgr := syncMock.FromContextOrGlobal(ctx)
+		mgr.NoteNotHandedOn()
+		start, end := models.TestCaseWindow(testCase)
+		mgr.TellLeftOut(start, end, models.LeftOutNotHandedOn)
 		return false
 	}
 }
@@ -172,6 +175,16 @@ func HandOn(ctx context.Context, t chan<- *models.TestCase, testCase *models.Tes
 func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, req *http.Request, resp *http.Response, reqTimeTest time.Time, resTimeTest time.Time, opts models.IncomingOptions, synchronous bool, mapping bool, appPort uint16) {
 	if SkipEndedRecording(ctx, req, resp) {
 		return
+	}
+	// tellLeftOut tells the recording's client that this exchange is left out
+	// of it: without --sync the calls it made were handed on as they came.
+	// One the filters exclude is not told. Once they are read below
+	// (recorded), not again: a multipart body's Content-Type is cut by then.
+	recorded := false
+	tellLeftOut := func(reason string) {
+		if recorded || !IsIngressFiltered(logger, req, opts) {
+			syncMock.FromContextOrGlobal(ctx).TellLeftOut(reqTimeTest, resTimeTest, reason)
+		}
 	}
 	if memoryguard.IsRecordingPaused() {
 		if IsIngressFiltered(logger, req, opts) {
@@ -185,6 +198,7 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 			return
 		}
 		if SkipUnderPressure(ctx, req, resp) {
+			tellLeftOut(models.LeftOutMemoryPressure)
 			return
 		}
 	}
@@ -245,9 +259,11 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 					logger.Error("HTTP test case data exceeds 5MB limit, skipping capture",
 						zap.Any("metadata", utils.GetReqMeta(ctx, req)))
 					NoteOverSizeLimit(ctx, logger, req, opts, TestCaseLimit)
+					tellLeftOut(models.LeftOutOverSizeLimit)
 					return
 				}
 				utils.LogError(logger, err, "failed to decode the http request body", zap.Any("metadata", utils.GetReqMeta(ctx, req)))
+				tellLeftOut(models.LeftOutUnreadable)
 				return
 			}
 			reqBodyUndecoded = undecoded
@@ -257,6 +273,7 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		utils.LogError(logger, err, "failed to read the http response body")
+		tellLeftOut(models.LeftOutUnreadable)
 		return
 	}
 
@@ -264,6 +281,7 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 		logger.Debug("The request is a filtered request")
 		return
 	}
+	recorded = true
 	// The request body decoded, before it is taken apart below: what
 	// BodiesDecoded is told the test case holds of it, at most.
 	reqDecoded := len(reqBody)
@@ -302,9 +320,11 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 				// The filters were read above, before a multipart body's
 				// Content-Type was cut to its media type: not again.
 				noteOverSizeLimit(ctx, logger, req, TestCaseLimit)
+				tellLeftOut(models.LeftOutOverSizeLimit)
 				return
 			}
 			utils.LogError(logger, err, "failed to decompress the response body")
+			tellLeftOut(models.LeftOutUnreadable)
 			return
 		}
 		respBodyUndecoded = undecoded
@@ -323,6 +343,7 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 		// read above, before a multipart body's Content-Type was cut to its
 		// media type: not again.
 		noteOverSizeLimit(ctx, logger, req, TestCaseLimit)
+		tellLeftOut(models.LeftOutOverSizeLimit)
 		return
 	}
 
@@ -902,6 +923,7 @@ func CaptureGRPC(ctx context.Context, logger *zap.Logger, t chan *models.TestCas
 	}
 
 	if SkipGRPCUnderPressure(ctx, http2Stream.RequestPaused) {
+		syncMock.FromContextOrGlobal(ctx).TellLeftOut(http2Stream.GRPCReq.Timestamp, http2Stream.GRPCResp.Timestamp, models.LeftOutMemoryPressure)
 		return
 	}
 
@@ -974,6 +996,7 @@ func CaptureGRPC(ctx context.Context, logger *zap.Logger, t chan *models.TestCas
 			utils.PathTagField(models.URLPathTag(ctx, http.MethodPost, u)))
 		// Counted and told as an HTTP call over the limit is (Capture).
 		NoteGRPCOverSizeLimit(ctx, logger, u.Path, TestCaseLimit)
+		mgr.TellLeftOut(reqTime, resTime, models.LeftOutOverSizeLimit)
 		return
 	}
 

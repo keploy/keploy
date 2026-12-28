@@ -131,7 +131,7 @@ func (a *Agent) ReturnHandoffTestCases(remaining []*models.TestCase) {
 
 	for _, tc := range dropped {
 		discardHandoffUpload(a.logger, tc)
-		mgr.NoteNotHandedOn()
+		noteHandoffDrop(mgr, tc)
 	}
 }
 
@@ -220,7 +220,7 @@ func (a *Agent) appendHandoffItem(mgr *syncMock.SyncMockManager, item *models.Te
 	a.handoffMu.Unlock()
 
 	discardHandoffUpload(a.logger, item)
-	mgr.NoteNotHandedOn()
+	noteHandoffDrop(mgr, item)
 }
 
 func (a *Agent) dropHandoffItem(mgr *syncMock.SyncMockManager, item *models.TestCase) {
@@ -229,7 +229,7 @@ func (a *Agent) dropHandoffItem(mgr *syncMock.SyncMockManager, item *models.Test
 	a.handoffMu.Unlock()
 
 	discardHandoffUpload(a.logger, item)
-	mgr.NoteNotHandedOn()
+	noteHandoffDrop(mgr, item)
 }
 
 func (a *Agent) expireHandoffBuffer(mgr *syncMock.SyncMockManager, ttl time.Duration) {
@@ -243,7 +243,7 @@ func (a *Agent) expireHandoffBuffer(mgr *syncMock.SyncMockManager, ttl time.Dura
 
 	for _, item := range expired {
 		discardHandoffUpload(a.logger, item)
-		mgr.NoteNotHandedOn()
+		noteHandoffDrop(mgr, item)
 	}
 	if len(expired) > 0 && a.logger != nil {
 		a.logger.Warn("agent: handoff buffer TTL expired before a replacement incoming stream attached; discarded buffered test cases",
@@ -251,6 +251,15 @@ func (a *Agent) expireHandoffBuffer(mgr *syncMock.SyncMockManager, ttl time.Dura
 			zap.Int64("bytes", expiredBytes),
 			zap.Duration("ttl", ttl))
 	}
+}
+
+// noteHandoffDrop counts tc, dropped by the hand-off buffer, and queues its
+// span for the stream that takes the recording over: the calls it made were
+// handed on already.
+func noteHandoffDrop(mgr *syncMock.SyncMockManager, tc *models.TestCase) {
+	mgr.NoteNotHandedOn()
+	start, end := models.TestCaseWindow(tc)
+	mgr.TellLeftOut(start, end, models.LeftOutNotHandedOn)
 }
 
 func discardHandoffUpload(logger *zap.Logger, tc *models.TestCase) {

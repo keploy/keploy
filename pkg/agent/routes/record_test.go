@@ -2,8 +2,11 @@ package routes
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -757,4 +760,139 @@ func TestHandleIncoming_RevokedPressureWindowNotDoubleCounted(t *testing.T) {
 			}
 		})
 	}
+}
+
+// leftOutOf reads a HandleIncoming stream to its end: the names of the test
+// cases it carried, and the spans of the requests it told as left out.
+func leftOutOf(t *testing.T, resp *http.Response) (names []string, left []models.LeftOutRequest) {
+	t.Helper()
+	_, params, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mr := multipart.NewReader(resp.Body, params["boundary"])
+	for {
+		p, err := mr.NextPart()
+		if err != nil {
+			return names, left
+		}
+		switch p.FormName() {
+		case "metadata":
+			var tc models.TestCase
+			if err := json.NewDecoder(p).Decode(&tc); err != nil {
+				t.Fatal(err)
+			}
+			names = append(names, tc.Name)
+		case models.LeftOutPart:
+			var r models.LeftOutRequest
+			if err := json.NewDecoder(p).Decode(&r); err != nil {
+				t.Fatal(err)
+			}
+			left = append(left, r)
+		}
+	}
+}
+
+// A test case the stream leaves out had its calls handed on already, on the
+// mock stream: its client is told its span, and why, on the test-case stream.
+// One it streams is not told.
+func TestHandleIncoming_TellsTheSpanOfATestCaseItLeavesOut(t *testing.T) {
+	mgr := syncmgr.Get()
+	mgr.SetWatermark(nil)
+	t.Cleanup(func() { mgr.TakeLeftOut() })
+	for _, tc := range []struct {
+		name string
+		lose func(tc *models.TestCase, at time.Time)
+		want string
+	}{
+		{name: "streamed", lose: func(*models.TestCase, time.Time) {}},
+		{name: "a connection it did not record", want: models.LeftOutUnrecordedConnection, lose: func(_ *models.TestCase, at time.Time) {
+			mgr.RecordOrphanWindow(at, at.Add(time.Millisecond))
+		}},
+		{name: "answer dated before its request", want: models.LeftOutInvalidWindow, lose: func(tc *models.TestCase, at time.Time) {
+			tc.HTTPResp.Timestamp = at.Add(-time.Millisecond)
+		}},
+		{name: "a mock of its lost", want: models.LeftOutLostMock, lose: func(tc *models.TestCase, _ time.Time) {
+			tc.Name = "left-out-lost-mock"
+			mgr.RevokeTestCase(tc.Name)
+		}},
+		{name: "a pause of the memory guard", want: models.LeftOutMemoryPressure, lose: func(tc *models.TestCase, _ time.Time) {
+			// On the real clock, after every span an earlier row recorded.
+			tc.HTTPReq.Timestamp = time.Now()
+			mgr.SetMemoryPressure(true)
+			mgr.SetMemoryPressure(false)
+			tc.HTTPResp.Timestamp = time.Now()
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr.TakeLeftOut()
+			at := newStretch()
+			c := httpCaseAt("left-out", at)
+			tc.lose(c, at)
+			from, to := c.HTTPReq.Timestamp, c.HTTPResp.Timestamp
+			tcs := make(chan *models.TestCase, 1)
+			tcs <- c
+			close(tcs)
+			names, left := leftOutOf(t, openStream(t, tcs))
+			if tc.want == "" {
+				if len(names) != 1 || len(left) != 0 {
+					t.Fatalf("streamed %v and told %+v, want it streamed and nothing told", names, left)
+				}
+				return
+			}
+			if len(names) != 0 || len(left) != 1 || left[0].Reason != tc.want || left[0].Version != models.LeftOutVersion {
+				t.Fatalf("streamed %v and told %+v, want nothing streamed and one %s", names, left, tc.want)
+			}
+			if left[0].Start.After(from) || left[0].End.Before(to) {
+				t.Fatalf("told [%v, %v], want it over [%v, %v]", left[0].Start, left[0].End, from, to)
+			}
+		})
+	}
+}
+
+// A test case dropped while no stream was open (the hand-off between two
+// recording owners) is told on the stream that comes next, and one told while
+// a stream is open goes at once, before any test case.
+func TestHandleIncoming_TellsWhatWasLeftOutBetweenStreamsAndAsItComes(t *testing.T) {
+	mgr := syncmgr.Get()
+	mgr.SetWatermark(nil)
+	mgr.LeftOutWake()
+	mgr.TakeLeftOut()
+	at := newStretch()
+	mgr.TellLeftOut(at, at.Add(time.Millisecond), models.LeftOutNotHandedOn)
+	tcs := make(chan *models.TestCase)
+	resp := openStream(t, tcs)
+	_, params, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A span that never comes ends the read, not the test run.
+	bound := time.AfterFunc(streamWait, func() { _ = resp.Body.Close() })
+	defer bound.Stop()
+	mr := multipart.NewReader(resp.Body, params["boundary"])
+	next := func() models.LeftOutRequest {
+		t.Helper()
+		for {
+			p, err := mr.NextPart()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if p.FormName() != models.LeftOutPart {
+				continue
+			}
+			var r models.LeftOutRequest
+			if err := json.NewDecoder(p).Decode(&r); err != nil {
+				t.Fatal(err)
+			}
+			return r
+		}
+	}
+	if r := next(); r.Reason != models.LeftOutNotHandedOn || !r.Start.Equal(at) {
+		t.Fatalf("the next stream told %+v", r)
+	}
+	mgr.TellLeftOut(at.Add(time.Second), at.Add(2*time.Second), models.LeftOutOverSizeLimit)
+	if r := next(); r.Reason != models.LeftOutOverSizeLimit || !r.Start.Equal(at.Add(time.Second)) {
+		t.Fatalf("the open stream told %+v", r)
+	}
+	close(tcs)
 }

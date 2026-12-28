@@ -538,7 +538,7 @@ func TestTheEndsDeleteOfARevokedCaptureLeavesItsWindowAndCountOut(t *testing.T) 
 	require.Equal(t, []string{"login"}, left)
 	tests, _ := lr.shortTotals(&counts)
 	require.Equal(t, 1, tests, "a capture whose delete failed is in the set, short")
-	lr.endDeleted(map[string]struct{}{"login": {}})
+	lr.endDeleted(context.Background(), map[string]struct{}{"login": {}})
 	tests, mocks := lr.shortTotals(&counts)
 	require.Zero(t, tests, "the end deleted the capture, but its short pool is counted (%d mocks)", mocks)
 	windows.mu.Lock()
@@ -803,4 +803,45 @@ func TestARevokeByTheStoresNameDeletesTheSavedTestCase(t *testing.T) {
 	waitAsked(t, td, "post-customers-1")
 	_, _, left := lr.end()
 	require.Empty(t, left)
+}
+
+// A test case the recorder deletes for a lost mock, does not save because the
+// revoke came first, or cannot encode leaves its other calls in the recording:
+// the recording's owner is handed its span. One it saves hands none.
+func TestStart_HandsTheSpanOfEachTestCaseItDoesNotKeep(t *testing.T) {
+	var mu sync.Mutex
+	got := map[string]models.LeftOutRequest{}
+	ctx := models.WithLeftOutReceiver(context.Background(), func(r models.LeftOutRequest) {
+		mu.Lock()
+		defer mu.Unlock()
+		got[r.Start.Sub(win0).String()] = r
+	})
+	run := startRecordingOn(t, ctx, &recMockDB{unencodable: map[string]bool{}}, BaseRecordHooks{}, zap.NewNop(), func(r *Recorder) {
+		r.testDB.(*recTestDB).refuseNames = map[string]bool{"binary": true}
+	})
+	send := func(tc *models.TestCase) {
+		t.Helper()
+		select {
+		case run.f.incoming <- tc:
+		case <-time.After(hangGuard):
+			t.Fatalf("recorder never consumed %s", tc.Name)
+		}
+	}
+	send(winTest("kept", 1000, 1100))
+	send(winTest("login", 2000, 2100))
+	waitForPersistedTestCase(t, run.testDB, "login")
+	run.frame(t, revokeFrame("revoke-frame", "login,early"))
+	run.mock(t, "mock-1") // the frame before it was handled
+	send(winTest("early", 3000, 3100))
+	send(winTest("binary", 4000, 4100))
+	run.stop(t)
+
+	mu.Lock()
+	defer mu.Unlock()
+	want := map[string]string{"2s": models.LeftOutLostMock, "3s": models.LeftOutLostMock, "4s": models.LeftOutEncodeFailed}
+	require.Len(t, got, len(want))
+	for start, reason := range want {
+		require.Equal(t, reason, got[start].Reason, start)
+		require.Equal(t, 100*time.Millisecond, got[start].End.Sub(got[start].Start))
+	}
 }

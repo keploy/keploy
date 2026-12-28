@@ -372,6 +372,12 @@ type recRun struct {
 
 func startRecording(t *testing.T, mockDB MockDB, hooks RecordHooks, logger *zap.Logger, opts ...func(*Recorder)) *recRun {
 	t.Helper()
+	return startRecordingOn(t, context.Background(), mockDB, hooks, logger, opts...)
+}
+
+// startRecordingOn is startRecording on a context of the test's.
+func startRecordingOn(t *testing.T, base context.Context, mockDB MockDB, hooks RecordHooks, logger *zap.Logger, opts ...func(*Recorder)) *recRun {
+	t.Helper()
 	run := &recRun{
 		f: &fakeInstr{
 			mappings: make(chan models.TestMockMapping),
@@ -403,7 +409,7 @@ func startRecording(t *testing.T, mockDB MockDB, hooks RecordHooks, logger *zap.
 		o(run.r)
 	}
 	var ctx context.Context
-	ctx, run.cancel = context.WithCancel(context.Background())
+	ctx, run.cancel = context.WithCancel(base)
 	t.Cleanup(run.cancel)
 	go func() { run.done <- run.r.Start(ctx) }()
 	select {

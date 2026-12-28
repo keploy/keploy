@@ -603,11 +603,38 @@ func (lr *liveRevokes) apply(ctx context.Context) {
 	if n == 0 {
 		return
 	}
+	for _, c := range batch {
+		if _, ok := deletedIn[lr.setOf(c)][c.name]; ok {
+			c.handLeftOut(ctx)
+		}
+	}
 	lr.insertedMu.Lock()
 	*lr.testCount -= n
 	lr.insertedMu.Unlock()
 	lr.logger.Info("removed test cases from the recording as soon as one of their mocks was known to be lost, so no replay runs them",
 		zap.Int("revoked", n), zap.String("testSetID", lr.setID))
+}
+
+// handLeftOut hands the recording's left-out receiver the span of c, a saved
+// test case deleted for a lost mock: its other calls stay in the recording,
+// with no test case of theirs.
+func (c *liveCapture) handLeftOut(ctx context.Context) {
+	if c.req == 0 || c.end == 0 {
+		return
+	}
+	if r, ok := models.NewLeftOutRequest(time.Unix(0, c.req), time.Unix(0, c.end), models.LeftOutLostMock); ok {
+		models.HandLeftOut(ctx, r)
+	}
+}
+
+// handLeftOut hands the recording's left-out receiver (models.HandLeftOut) the
+// span of tc, a test case the recorder did not save for reason: the calls it
+// made are saved all the same.
+func handLeftOut(ctx context.Context, tc *models.TestCase, reason string) {
+	start, end := models.TestCaseWindow(tc)
+	if r, ok := models.NewLeftOutRequest(start, end, reason); ok {
+		models.HandLeftOut(ctx, r)
+	}
 }
 
 // gone marks c deleted: it gives its test window up; with lr.mu held.
@@ -708,7 +735,7 @@ func (lr *liveRevokes) revokedLeft() []*liveCapture {
 
 // endDeleted is told the names the end's own delete took (of those end
 // left): each one's capture is gone. Nil-safe.
-func (lr *liveRevokes) endDeleted(names map[string]struct{}) {
+func (lr *liveRevokes) endDeleted(ctx context.Context, names map[string]struct{}) {
 	if lr == nil || len(names) == 0 {
 		return
 	}
@@ -716,6 +743,7 @@ func (lr *liveRevokes) endDeleted(names map[string]struct{}) {
 	defer lr.mu.Unlock()
 	for _, c := range lr.revokedLeft() {
 		if _, ok := names[c.name]; ok {
+			c.handLeftOut(ctx)
 			lr.gone(c)
 			lr.deleted[c.name] = struct{}{}
 		}

@@ -714,6 +714,9 @@ type SyncMockManager struct {
 	// ingress did not record as test cases (not_recorded.go), for its
 	// stream to tell its client.
 	notRecordedCalls notRecordedFeed
+	// leftOutRequests are the spans of the requests the recording leaves out
+	// (left_out.go), for its stream to tell its client.
+	leftOutRequests leftOutQueue
 
 	// outChanClosedDrops and overflowDrops split dropCount by cause, for what
 	// is said of a drop (sayDrop): the mocks dropped for an output closed or
@@ -4703,6 +4706,7 @@ func (m *SyncMockManager) noteInverted(testName string, request, response time.T
 	if m == nil {
 		return
 	}
+	m.TellLeftOut(request, response, models.LeftOutInvalidWindow)
 	n := m.invertedTestCases.Add(1)
 	m.invertedMu.Lock()
 	for _, t := range m.invertedTallies {

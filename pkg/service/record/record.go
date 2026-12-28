@@ -2480,7 +2480,7 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 				var deletedNow map[string]struct{}
 				for _, in := range live.leftBySet(newTestSetID) {
 					d := deleteRevoked(ctx, r.logger, td, in.set, in.names)
-					live.endDeleted(d)
+					live.endDeleted(ctx, d)
 					if deletedNow == nil {
 						deletedNow = d
 						continue
@@ -3163,6 +3163,7 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 				// fail at replay as if the app had changed. What names its
 				// capture id is left out with it.
 				set.windows.addLostTest(testCase)
+				handLeftOut(ctx, testCase, models.LeftOutLostMock)
 				names.inserted(testCase.CaptureID, "", nil)
 				continue
 			}
@@ -3236,6 +3237,7 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 			if err != nil {
 				set.windows.addLostTest(testCase)
 				if errors.Is(err, models.ErrTestCaseEncode) {
+					handLeftOut(ctx, testCase, models.LeftOutEncodeFailed)
 					// THIS test case's body, not the storage: the store said so
 					// at ERROR, and the next test case may be fine. As for an
 					// unencodable mock, one such body must not end the recording.

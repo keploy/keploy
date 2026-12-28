@@ -152,6 +152,7 @@ func RecordIncoming(ctx context.Context, logger *zap.Logger, clientConn, destCon
 				// as it costs an HTTP/1.x request read then (pausedAtRequest):
 				// its mocks went.
 				if Utils.SkipGRPCUnderPressure(ctx, stream.RequestPaused) {
+					syncMock.FromContextOrGlobal(ctx).TellLeftOut(stream.ReqTime, stream.RespTime, models.LeftOutMemoryPressure)
 					if stream.HTTPReq.Body != nil {
 						_ = stream.HTTPReq.Body.Close()
 					}
@@ -176,6 +177,11 @@ func RecordIncoming(ctx context.Context, logger *zap.Logger, clientConn, destCon
 				return
 			}
 			method := zap.String("method", stream.GRPCReq.Headers.PseudoHeaders[":path"])
+			tellLeftOut := func(reason string) {
+				if stream.GRPCResp != nil {
+					syncMock.FromContextOrGlobal(ctx).TellLeftOut(stream.GRPCReq.Timestamp, stream.GRPCResp.Timestamp, reason)
+				}
+			}
 			if errors.Is(stream.MessageErr, pkg.ErrDecompressedTooLarge) {
 				logger.Error("gRPC test case data exceeds the test-case size limit, skipping capture",
 					method, zap.Error(stream.MessageErr))
@@ -183,10 +189,12 @@ func RecordIncoming(ctx context.Context, logger *zap.Logger, clientConn, destCon
 				// (CaptureGRPC): its messages, inflated or not, a
 				// stream's together, came to more than a test case holds.
 				Utils.NoteGRPCOverSizeLimit(ctx, logger, stream.GRPCReq.Headers.PseudoHeaders[":path"], Utils.TestCaseLimit)
+				tellLeftOut(models.LeftOutOverSizeLimit)
 				return
 			}
 			logger.Warn("Not recording a gRPC call whose compressed message keploy cannot inflate",
 				method, zap.Error(stream.MessageErr))
+			tellLeftOut(models.LeftOutUnreadable)
 			return
 		}
 		Utils.CaptureGRPC(syncMock.WithWindow(windowCtx, win), logger, t, stream, appPort, synchronous, mapping, opts)
