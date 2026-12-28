@@ -652,14 +652,12 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 		}
 	}
 
-	// Preferential unclear-value ranking (when RefuseUnclear is off): a HIT on
-	// posUnclearRefusable (NEVER posExactOnly) is a PURE PREFERENCE, NEVER a
-	// cut. Base candidates stay identical to 7400f5029f so an unclear hit alone
-	// never yields NoneVisible, NoneInPresentPause, AllSpent, or NeverRecorded.
-	var preferredUnclear []uint32
-	if !allowUnclear {
-		preferredUnclear = idx.preferredUnclearRecs(liveSlots)
-	}
+	// Preferential value ranking (PURE PREFERENCE, NEVER a cut):
+	//  - posUnclearRefusable hits (when RefuseUnclear is off; NEVER posExactOnly)
+	//  - posPreferNumber hits on mixed unsafe/date columns (always active)
+	// Base candidates stay identical so a preference hit NEVER yields
+	// NoneVisible, NoneInPresentPause, AllSpent, cross-login drop, or NeverRecorded.
+	preferredUnclear := idx.preferredRecs(liveSlots, !allowUnclear)
 
 	writeUnknownUUIDs := func() {
 		for _, p := range uuidMissPositions {
@@ -858,21 +856,25 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 	}
 }
 
-// preferredUnclearHitsKey locates every matching unclear-column posting slice
-// for liveSlots together with a deterministic SHA-256 key over the matching
-// (position, hash) pairs so callers can look up a cached leaf projection in
-// O(1) without intersecting or scanning posting lists on every call.
-func (idx *ShapeBucketIndex) preferredUnclearHitsKey(liveSlots []ShapeBucketSlot) (hitSlices [][]uint32, key [32]byte, ok bool) {
-	if idx == nil || idx.posUnclearRefusable == nil {
+// preferredHitsKey locates every matching pure-preference posting slice for
+// liveSlots (posUnclearRefusable when includeUnclear is true, plus
+// posPreferNumber on mixed unsafe/date columns) together with a deterministic
+// SHA-256 key over the matching (tag, position, hash) tuples so callers can
+// look up a cached leaf projection in O(1) without cutting base candidates.
+func (idx *ShapeBucketIndex) preferredHitsKey(liveSlots []ShapeBucketSlot, includeUnclear bool) (hitSlices [][]uint32, key [32]byte, ok bool) {
+	if idx == nil || (idx.posUnclearRefusable == nil && idx.posPreferNumber == nil) {
 		return nil, [32]byte{}, false
 	}
-	var hbuf [12]byte
+	var hbuf [13]byte
 	h := sha256.New()
-	for p := 0; p < idx.NumSlots && p < len(idx.posUnclearRefusable) && p < len(liveSlots); p++ {
-		if !idx.posUnclearRefusable[p] || idx.posIsDate[p] || !idx.posUnsafe[p] {
+	for p := 0; p < idx.NumSlots && p < len(liveSlots); p++ {
+		if idx.posIsDate[p] || !idx.posUnsafe[p] {
 			continue
 		}
-		if idx.posPreferUUID != nil && p < len(idx.posPreferUUID) && idx.posPreferUUID[p] {
+		isUnc := includeUnclear && idx.posUnclearRefusable != nil && p < len(idx.posUnclearRefusable) && idx.posUnclearRefusable[p] &&
+			(idx.posPreferUUID == nil || p >= len(idx.posPreferUUID) || !idx.posPreferUUID[p])
+		isNumPref := !isUnc && idx.posPreferNumber != nil && p < len(idx.posPreferNumber) && idx.posPreferNumber[p]
+		if !isUnc && !isNumPref {
 			continue
 		}
 		liveSl := liveSlots[p]
@@ -883,6 +885,11 @@ func (idx *ShapeBucketIndex) preferredUnclearHitsKey(liveSlots []ShapeBucketSlot
 			dynamicval.IsMeasuredEqualValue(liveSl.FieldName, liveSl.Value) ||
 			dynamicval.IsAppMintedOrRuntimeBucketValue(liveSl.FieldName, liveSl.Value) {
 			continue
+		}
+		if isNumPref {
+			if _, isNum, unc := canonicalNumericText(strings.TrimSpace(liveSl.Value)); !isNum || unc {
+				continue
+			}
 		}
 		if p >= len(idx.posIndexes) || len(idx.posIndexes[p].hashes) == 0 {
 			continue
@@ -895,8 +902,13 @@ func (idx *ShapeBucketIndex) preferredUnclearHitsKey(liveSlots []ShapeBucketSlot
 		lo, hi := findHashRange(pi.hashes, vh)
 		if lo < hi {
 			hitSlices = append(hitSlices, pi.recIdxs[lo:hi])
-			binary.LittleEndian.PutUint32(hbuf[0:4], uint32(p))
-			binary.LittleEndian.PutUint64(hbuf[4:12], vh)
+			if isUnc {
+				hbuf[0] = 'U'
+			} else {
+				hbuf[0] = 'N'
+			}
+			binary.LittleEndian.PutUint32(hbuf[1:5], uint32(p))
+			binary.LittleEndian.PutUint64(hbuf[5:13], vh)
 			_, _ = h.Write(hbuf[:])
 		}
 	}
@@ -926,12 +938,12 @@ func intersectPrefHitSlices(hitSlices [][]uint32) []uint32 {
 	return cur
 }
 
-// preferredUnclearRecs returns the sorted recIdxs matching every hitting
-// posUnclearRefusable slot (NEVER posExactOnly, NEVER unsafe/runtime/measured
-// fields). Used strictly as a preference ahead of the base candidate list,
-// never as a cut or refusal.
-func (idx *ShapeBucketIndex) preferredUnclearRecs(liveSlots []ShapeBucketSlot) []uint32 {
-	hitSlices, _, ok := idx.preferredUnclearHitsKey(liveSlots)
+// preferredRecs returns the sorted recIdxs matching every hitting pure-
+// preference slot (posUnclearRefusable when includeUnclear is true, plus
+// posPreferNumber). Used strictly as a preference ahead of the base candidate
+// list, never as a cut or refusal.
+func (idx *ShapeBucketIndex) preferredRecs(liveSlots []ShapeBucketSlot, includeUnclear bool) []uint32 {
+	hitSlices, _, ok := idx.preferredHitsKey(liveSlots, includeUnclear)
 	if !ok {
 		return nil
 	}
@@ -1031,12 +1043,22 @@ func (idx *ShapeBucketIndex) hasExactDayInDateIndex(ord int, dayEpoch int32) boo
 // in the whole shape already carries the live calendar day (or if any date slot
 // contains unparsed/raw dates), so ShapeBucketRefuseUnclearOnlyWithChangedDate
 // never over-refuses same-day calls.
+func (idx *ShapeBucketIndex) canJudgeDateOrd(ord int) bool {
+	if ord < 0 || ord >= len(idx.dateSlots) {
+		return false
+	}
+	if ord < len(idx.dateHasRaw) && idx.dateHasRaw[ord] {
+		return false
+	}
+	return true
+}
+
 func (idx *ShapeBucketIndex) hasChangedCalendarDateInWholeSet(liveDates []ShapeBucketParsedDate) bool {
 	if len(liveDates) == 0 || !idx.canJudgeDateSlots() {
 		return false
 	}
 	for ord, ld := range liveDates {
-		if ld.Kind != shapeDateKindDay {
+		if ld.Kind != shapeDateKindDay || !idx.canJudgeDateOrd(ord) {
 			continue
 		}
 		if !idx.hasExactDayInDateIndex(ord, ld.DayEpoch) {
@@ -1077,7 +1099,7 @@ func (idx *ShapeBucketIndex) datesAllDifferent(cands []uint32, allRecs bool, liv
 	}
 	verdictMemo := make(map[dateJudgeMemoKey]dynamicval.Verdict, 16)
 	for ord, ld := range liveDates {
-		if ld.Kind != shapeDateKindDay || ordLiveISO[ord] == "" || ord >= len(idx.dateSlots) {
+		if ld.Kind != shapeDateKindDay || ordLiveISO[ord] == "" || !idx.canJudgeDateOrd(ord) {
 			continue
 		}
 		if allRecs && idx.hasExactDayInDateIndex(ord, ld.DayEpoch) {
@@ -1142,12 +1164,12 @@ func (idx *ShapeBucketIndex) canJudgeDateSlots() bool {
 	if len(idx.dateSlots) == 0 {
 		return false
 	}
-	for _, raw := range idx.dateHasRaw {
-		if raw {
-			return false
+	for ord := range idx.dateSlots {
+		if idx.canJudgeDateOrd(ord) {
+			return true
 		}
 	}
-	return true
+	return false
 }
 
 type dateJudgeMemoKey struct {
@@ -1204,7 +1226,7 @@ func (idx *ShapeBucketIndex) filterDatesBySharedJudge(
 		recQuarter := recAt.UTC().Unix() / 900
 		drop := false
 		for ord, liveD := range liveDates {
-			if liveD.Kind != shapeDateKindDay {
+			if liveD.Kind != shapeDateKindDay || !idx.canJudgeDateOrd(ord) {
 				continue
 			}
 			if ord >= len(idx.dateSlots) || int(ri) >= len(idx.dateSlots[ord]) {
@@ -1323,6 +1345,15 @@ func (idx *ShapeBucketIndex) candidateDateScore(
 			continue
 		}
 		recD := idx.dateSlots[ord][recIdx]
+		if recD.Kind == shapeDateKindRaw {
+			if nonEq < 15 {
+				nonEq++
+			}
+			if worst < dynamicval.DateZoneRankMismatch {
+				worst = dynamicval.DateZoneRankMismatch
+			}
+			continue
+		}
 		if recD.Kind != shapeDateKindDay {
 			continue
 		}
@@ -1607,6 +1638,9 @@ func (idx *ShapeBucketIndex) ProbeSlotValuePresence(
 			continue
 		}
 		if idx.posUnsafePresence != nil && p < len(idx.posUnsafePresence) && idx.posUnsafePresence[p] {
+			continue
+		}
+		if idx.posPreferNumber != nil && p < len(idx.posPreferNumber) && idx.posPreferNumber[p] {
 			continue
 		}
 		if p >= len(idx.posIndexes) {
