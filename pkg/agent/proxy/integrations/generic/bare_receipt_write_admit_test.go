@@ -1159,6 +1159,31 @@ func TestGenericAndSQLServer_AnsweredRecordingAlwaysInGetConsumedMocks(t *testin
 			})
 		}
 	}
+
+	// Generic text read served via outsideRuleASecondLook on a small (<16) set
+	// after the first test MUST also be marked in GetConsumedMocks.
+	t.Run("generic_text_small_4/between_tests", func(t *testing.T) {
+		pool := make([]*models.Mock, 0, 4)
+		for i := 0; i < 4; i++ {
+			idStr := fmt.Sprintf("%d", 1500001+i)
+			pool = append(pool, mkGenericPauseTextMock(
+				fmt.Sprintf("gen-consumed-%03d", i),
+				fmt.Sprintf("GET item %s 2026-12-28\n", idStr),
+				"item-"+idStr+"\n",
+				recTS.Add(22*time.Second+time.Duration(i)*time.Millisecond),
+				nil,
+			))
+		}
+		mm := setupGenericBareReceiptEnv(t, recTS, liveNow, pool, false)
+		live := []byte("GET item 1500001 2026-12-29\n")
+		ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{live}, mm)
+		if err != nil || !ok || decodeGenericRespData(t, resp) != "item-1500001\n" {
+			t.Fatalf("generic text small between-tests MUST answer item-1500001, got ok=%v err=%v resp=%q", ok, err, decodeGenericRespData(t, resp))
+		}
+		if !hasConsumed(mm, "gen-consumed-000") {
+			t.Fatalf("generic text small between-tests: gen-consumed-000 missing from GetConsumedMocks (%d entries)", len(mm.GetConsumedMocks()))
+		}
+	})
 }
 
 // TestSQLServer_EverydayCell_TwoWindows_OpenTest_NoPauseOrT1Leak verifies
@@ -1437,4 +1462,207 @@ func TestGeneric_EverydayCell_BigSet_OpenTest_DataBearingWritesRefuseAfterOwn(t 
 			}
 		})
 	}
+}
+
+// TestSQLServer_OpenTest_JSONParamMovedTimestamp_C17C18_1And200Callers verifies
+// that a SQL Server sp_executesql read whose JSON parameter differs only by a
+// moved timestamp (ISO-8601 or Unix epoch) is NOT falsely refused by the
+// undated-JSON fast-refuse shortcut, serving c-17's exact row for both 1 caller
+// and 200 concurrent callers across small (2) and big (300) pause pools while
+// keeping undated 20-element JSON list refusals O(1) under 200 callers.
+func TestSQLServer_OpenTest_JSONParamMovedTimestamp_C17C18_1And200Callers(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	recTS := time.Date(2026, 12, 27, 10, 0, 21, 0, time.UTC)
+	liveNow := recTS.Add(24 * time.Hour)
+
+	mkJobRPC := func(payload string) []byte {
+		return buildTDSPauseRPC(
+			"SELECT value FROM jobs WHERE payload = @p1",
+			"@p1 nvarchar(4000)",
+			[]string{"@p1"},
+			[]string{payload},
+		)
+	}
+
+	runC17Case := func(t *testing.T, poolSize int, mkPayload func(cust string, live bool) []byte) {
+		t.Helper()
+		t1Own := mkFinalReviewBinMock("t1-own", []byte("GET /t1"), []byte("t1"), recTS.Add(11*time.Second), models.LifetimePerTest)
+		t1Own.TestModeInfo.IsFiltered = true
+		t2Own := mkFinalReviewBinMock("t2-own", []byte("GET /t2"), []byte("t2"), recTS.Add(31*time.Second), models.LifetimePerTest)
+		t2Own.TestModeInfo.IsFiltered = true
+
+		pauseMocks := make([]*models.Mock, 0, poolSize)
+		pauseNames := make([]string, 0, poolSize)
+		for i := 0; i < poolSize; i++ {
+			cust := fmt.Sprintf("c-%d", 17+i)
+			nm := fmt.Sprintf("pause-job-%03d", i)
+			pauseMocks = append(pauseMocks, mkFinalReviewBinMock(
+				nm,
+				mkPayload(cust, false),
+				[]byte("row-"+cust),
+				recTS.Add(21*time.Second+time.Duration(i)*time.Millisecond),
+				models.LifetimeSession,
+			))
+			pauseNames = append(pauseNames, nm)
+		}
+
+		setupStore := func() *proxy.MockManager {
+			mm := proxy.NewMockManager(nil, nil, logger)
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+			seedGenericPauseSchedule(mm, recTS, []time.Duration{10 * time.Second, 30 * time.Second}, 10*time.Second)
+			all := append([]*models.Mock{t1Own, t2Own}, pauseMocks...)
+			seedRecordedAllForTest(mm, all)
+			mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, pauseMocks, models.BaseTime, liveNow.Add(time.Hour))
+			mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+			mm.ServeExactBackground(models.RecordedWithS12Routing, pauseNames, nil)
+			mm.ServeExactTest("test-2", []*models.Mock{t2Own})
+			return mm
+		}
+
+		livePkt := mkPayload("c-17", true)
+
+		// 1 caller check (timed).
+		mm1 := setupStore()
+		t0 := time.Now()
+		ok1, resp1, err1 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{livePkt}, mm1)
+		d1 := time.Since(t0)
+		if err1 != nil || !ok1 || decodeGenericRespData(t, resp1) != "row-c-17" {
+			t.Fatalf("1 caller: got ok=%v err=%v resp=%q (want row-c-17)", ok1, err1, decodeGenericRespData(t, resp1))
+		}
+
+		// 200 concurrent callers check (timed).
+		mm200 := setupStore()
+		const callers = 200
+		var okCnt atomic.Int64
+		var wrongCnt atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(callers)
+		t200 := time.Now()
+		for c := 0; c < callers; c++ {
+			go func() {
+				defer wg.Done()
+				ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{livePkt}, mm200)
+				if err != nil || !ok {
+					return
+				}
+				if decodeGenericRespData(t, resp) != "row-c-17" {
+					wrongCnt.Add(1)
+					return
+				}
+				okCnt.Add(1)
+			}()
+		}
+		wg.Wait()
+		d200 := time.Since(t200)
+		t.Logf("pool=%d: 1-caller=%v 200-callers=%v ok=%d/%d wrong=%d", poolSize, d1, d200, okCnt.Load(), callers, wrongCnt.Load())
+		if okCnt.Load() != callers || wrongCnt.Load() != 0 {
+			t.Fatalf("200 callers: ok=%d/%d wrong=%d", okCnt.Load(), callers, wrongCnt.Load())
+		}
+	}
+
+	isoPayload := func(cust string, live bool) []byte {
+		ts := "2026-12-27T10:00:21Z"
+		if live {
+			ts = "2026-12-28T10:00:21Z"
+		}
+		return mkJobRPC(fmt.Sprintf(`{"customer":%q,"since":%q}`, cust, ts))
+	}
+	epochPayload := func(cust string, live bool) []byte {
+		ts := recTS.Unix()
+		if live {
+			ts = liveNow.Unix()
+		}
+		return mkJobRPC(fmt.Sprintf(`{"customer":%q,"since_epoch":%d}`, cust, ts))
+	}
+
+	t.Run("iso_small_2", func(t *testing.T) {
+		runC17Case(t, 2, isoPayload)
+	})
+	t.Run("iso_big_300", func(t *testing.T) {
+		runC17Case(t, 300, isoPayload)
+	})
+	t.Run("epoch_small_2", func(t *testing.T) {
+		runC17Case(t, 2, epochPayload)
+	})
+
+	// Undated 20-element JSON list with a new UUID MUST still fast-refuse in
+	// O(1) under 200 concurrent callers across a 300-row pause pool.
+	t.Run("undated_json_list_fast_refuse_300_200c", func(t *testing.T) {
+		t1Own := mkFinalReviewBinMock("t1-own", []byte("GET /t1"), []byte("t1"), recTS.Add(11*time.Second), models.LifetimePerTest)
+		t1Own.TestModeInfo.IsFiltered = true
+		t2Own := mkFinalReviewBinMock("t2-own", []byte("GET /t2"), []byte("t2"), recTS.Add(31*time.Second), models.LifetimePerTest)
+		t2Own.TestModeInfo.IsFiltered = true
+		mkList := func(id, day string) []byte {
+			var lb strings.Builder
+			lb.WriteString(`{"id":`)
+			fmt.Fprintf(&lb, "%q", id)
+			lb.WriteString(`,"items":[`)
+			for j := 0; j < 20; j++ {
+				if j > 0 {
+					lb.WriteByte(',')
+				}
+				fmt.Fprintf(&lb, `{"sku":"sku-%02d","qty":%d}`, j, (j%5)+1)
+			}
+			lb.WriteString(`]}`)
+			return buildTDSPauseRPC(
+				"SELECT value FROM own WHERE day = @p1 AND payload = @p2",
+				"@p1 nvarchar(4000),@p2 nvarchar(4000)",
+				[]string{"@p1", "@p2"},
+				[]string{day, lb.String()},
+			)
+		}
+		const n = 300
+		pauseMocks := make([]*models.Mock, 0, n)
+		pauseNames := make([]string, 0, n)
+		for i := 0; i < n; i++ {
+			nm := fmt.Sprintf("pause-list-%03d", i)
+			uid := fmt.Sprintf("55555555-5e6f-4a7b-8c9d-%012x", 0x102030400000+i)
+			pauseMocks = append(pauseMocks, mkFinalReviewBinMock(
+				nm,
+				mkList(uid, "2026-12-27"),
+				[]byte(fmt.Sprintf("PAUSE_L_%d", i)),
+				recTS.Add(21*time.Second+time.Duration(i)*time.Millisecond),
+				models.LifetimeSession,
+			))
+			pauseNames = append(pauseNames, nm)
+		}
+		mm := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		seedGenericPauseSchedule(mm, recTS, []time.Duration{10 * time.Second, 30 * time.Second}, 10*time.Second)
+		seedRecordedAllForTest(mm, append([]*models.Mock{t1Own, t2Own}, pauseMocks...))
+		mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, pauseMocks, models.BaseTime, liveNow.Add(time.Hour))
+		mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+		mm.ServeExactBackground(models.RecordedWithS12Routing, pauseNames, nil)
+		mm.ServeExactTest("test-2", []*models.Mock{t2Own})
+
+		const callers = 200
+		var answered atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(callers)
+		start := time.Now()
+		for c := 0; c < callers; c++ {
+			uid := fmt.Sprintf("99999999-5e6f-4a7b-8c9d-%012x", 0x900000000000+c)
+			pkt := mkList(uid, "2026-12-28")
+			go func() {
+				defer wg.Done()
+				if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{pkt}, mm); err == nil && ok {
+					answered.Add(1)
+				}
+			}()
+		}
+		wg.Wait()
+		elapsed := time.Since(start)
+		t.Logf("undated_json_list 300-row 200c refuse elapsed=%v answered=%d", elapsed, answered.Load())
+		if answered.Load() != 0 {
+			t.Fatalf("undated JSON list new UUID MUST refuse all 200 callers, answered=%d", answered.Load())
+		}
+		if elapsed > 3*time.Second {
+			t.Fatalf("undated JSON list 300-row 200c fast-refuse too slow: %v (want <= 3s)", elapsed)
+		}
+	})
 }

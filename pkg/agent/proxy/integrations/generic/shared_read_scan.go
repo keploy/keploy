@@ -3,6 +3,8 @@ package generic
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
+	"io"
 	"sort"
 	"strings"
 	"sync"
@@ -102,6 +104,133 @@ func isTDSValueDateOrEpochCandidate(s string) bool {
 		}
 	}
 	return hasDigit && hasColon && len(s) >= 5
+}
+
+func isJSONContainerString(s string) bool {
+	tv := strings.TrimSpace(s)
+	return len(tv) >= 2 && ((tv[0] == '{' && tv[len(tv)-1] == '}') || (tv[0] == '[' && tv[len(tv)-1] == ']'))
+}
+
+func isJSONEpochNumberString(s string) bool {
+	if len(s) < 10 || len(s) > 26 {
+		return false
+	}
+	intPart := s
+	if dot := strings.IndexByte(s, '.'); dot >= 0 {
+		intPart = s[:dot]
+		frac := s[dot+1:]
+		if len(frac) == 0 {
+			return false
+		}
+		for i := 0; i < len(frac); i++ {
+			if frac[i] < '0' || frac[i] > '9' {
+				return false
+			}
+		}
+	}
+	switch len(intPart) {
+	case 10, 13, 16, 19:
+	default:
+		return false
+	}
+	if intPart[0] < '1' || intPart[0] > '9' {
+		return false
+	}
+	for i := 1; i < len(intPart); i++ {
+		if intPart[i] < '0' || intPart[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func hasJSONClockTimeToken(s string) bool {
+	if len(s) < 8 || len(s) > 64 {
+		return false
+	}
+	isDig := func(b byte) bool { return b >= '0' && b <= '9' }
+	for i := 0; i+7 < len(s); i++ {
+		if isDig(s[i]) && isDig(s[i+1]) && s[i+2] == ':' &&
+			isDig(s[i+3]) && isDig(s[i+4]) && s[i+5] == ':' &&
+			isDig(s[i+6]) && isDig(s[i+7]) {
+			return true
+		}
+	}
+	return false
+}
+
+// jsonContainerHasDateOrEpoch reports whether a JSON object/array parameter
+// holds a calendar date, timestamp, clock time, or Unix epoch value. Unlike
+// isTDSValueDateOrEpochCandidate, it does not trigger on JSON key/value colons
+// so undated JSON lists still fast-refuse in O(1) while dated JSON parameters
+// fall through to the field-by-field dynamic matcher.
+func jsonContainerHasDateOrEpoch(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	if reqBytesContainDateCandidate([]byte(s)) {
+		return true
+	}
+	dec := json.NewDecoder(strings.NewReader(s))
+	dec.UseNumber()
+	type frame struct {
+		isObj     bool
+		expectKey bool
+	}
+	var stack []frame
+	for steps := 0; steps < 512; steps++ {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			return false
+		}
+		if err != nil {
+			// Fail safe on malformed JSON so we never fast-refuse it.
+			return true
+		}
+		switch v := tok.(type) {
+		case json.Delim:
+			switch v {
+			case '{':
+				if len(stack) > 0 && stack[len(stack)-1].isObj && !stack[len(stack)-1].expectKey {
+					stack[len(stack)-1].expectKey = true
+				}
+				stack = append(stack, frame{isObj: true, expectKey: true})
+			case '[':
+				if len(stack) > 0 && stack[len(stack)-1].isObj && !stack[len(stack)-1].expectKey {
+					stack[len(stack)-1].expectKey = true
+				}
+				stack = append(stack, frame{isObj: false, expectKey: false})
+			case '}', ']':
+				if len(stack) > 0 {
+					stack = stack[:len(stack)-1]
+				}
+			}
+		case string:
+			if len(stack) > 0 && stack[len(stack)-1].isObj {
+				if stack[len(stack)-1].expectKey {
+					stack[len(stack)-1].expectKey = false
+					continue
+				}
+				stack[len(stack)-1].expectKey = true
+			}
+			if isJSONEpochNumberString(v) || hasJSONClockTimeToken(v) {
+				return true
+			}
+		case json.Number:
+			if len(stack) > 0 && stack[len(stack)-1].isObj {
+				stack[len(stack)-1].expectKey = true
+			}
+			if isJSONEpochNumberString(string(v)) {
+				return true
+			}
+		default:
+			if len(stack) > 0 && stack[len(stack)-1].isObj {
+				stack[len(stack)-1].expectKey = true
+			}
+		}
+	}
+	// Bounded token limit reached: fail safe and let the full matcher decide.
+	return true
 }
 
 func isTDSValueUUIDCandidate(s string) bool {
@@ -302,24 +431,25 @@ type sharedOutsideReadGroup struct {
 }
 
 type sharedOutsideReadBucket struct {
-	presentGroups        []*sharedOutsideReadGroup
-	allGroups            []*sharedOutsideReadGroup
-	exactByRawDigest     map[[32]byte]struct{}
-	slotKeys             []string
-	consistentSlotKeys   bool
-	slotDistinctVals     []map[string]struct{}
-	slotAnyUUID          []bool
-	slotAnyDateOrEpoch   []bool
-	slotAnyMeasured      []bool
-	slotAllPlainInt      []bool
-	slotPlainIntRepByLen []map[int]string
-	anyNoisy             bool
-	anyErrOrNoResp       bool
-	distinctNonErrResps  int
-	firstRespDigest      [32]byte
-	allSameTargets       bool
-	commonTargets        []string
-	sameAnswerAllOK      bool
+	presentGroups          []*sharedOutsideReadGroup
+	allGroups              []*sharedOutsideReadGroup
+	exactByRawDigest       map[[32]byte]struct{}
+	slotKeys               []string
+	consistentSlotKeys     bool
+	slotDistinctVals       []map[string]struct{}
+	slotAnyUUID            []bool
+	slotAnyDateOrEpoch     []bool
+	slotAnyJSONDateOrEpoch []bool
+	slotAnyMeasured        []bool
+	slotAllPlainInt        []bool
+	slotPlainIntRepByLen   []map[int]string
+	anyNoisy               bool
+	anyErrOrNoResp         bool
+	distinctNonErrResps    int
+	firstRespDigest        [32]byte
+	allSameTargets         bool
+	commonTargets          []string
+	sameAnswerAllOK        bool
 }
 
 type sharedOutsideReadIndex struct {
@@ -628,17 +758,18 @@ func buildSharedOutsideReadIndex(
 				plainIntRepByLen[si] = make(map[int]string, 4)
 			}
 			b := &sharedOutsideReadBucket{
-				exactByRawDigest:     make(map[[32]byte]struct{}, 8),
-				slotKeys:             slotKeys,
-				consistentSlotKeys:   true,
-				slotDistinctVals:     distinctVals,
-				slotAnyUUID:          make([]bool, len(e.slots)),
-				slotAnyDateOrEpoch:   make([]bool, len(e.slots)),
-				slotAnyMeasured:      make([]bool, len(e.slots)),
-				slotAllPlainInt:      allPlainInt,
-				slotPlainIntRepByLen: plainIntRepByLen,
-				allSameTargets:       true,
-				commonTargets:        e.target.targets,
+				exactByRawDigest:       make(map[[32]byte]struct{}, 8),
+				slotKeys:               slotKeys,
+				consistentSlotKeys:     true,
+				slotDistinctVals:       distinctVals,
+				slotAnyUUID:            make([]bool, len(e.slots)),
+				slotAnyDateOrEpoch:     make([]bool, len(e.slots)),
+				slotAnyJSONDateOrEpoch: make([]bool, len(e.slots)),
+				slotAnyMeasured:        make([]bool, len(e.slots)),
+				slotAllPlainInt:        allPlainInt,
+				slotPlainIntRepByLen:   plainIntRepByLen,
+				allSameTargets:         true,
+				commonTargets:          e.target.targets,
 			}
 			bb = &bucketBuilder{
 				b:          b,
@@ -672,6 +803,9 @@ func buildSharedOutsideReadIndex(
 				}
 				if isTDSValueDateOrEpochCandidate(sl.val) {
 					b.slotAnyDateOrEpoch[si] = true
+				}
+				if isJSONContainerString(sl.val) && jsonContainerHasDateOrEpoch(sl.val) {
+					b.slotAnyJSONDateOrEpoch[si] = true
 				}
 				if dynamicval.IsMeasuredEqualValue(sl.field, sl.val) {
 					b.slotAnyMeasured[si] = true
@@ -835,13 +969,16 @@ func sharedOutsideReadBucketCanFastRefuseKind(
 			continue
 		}
 		// openTestTDSOutsideReadAllowed never allows a non-equal JSON object/array
-		// parameter in a non-noisy recording (it is neither a weekday, plain
-		// integer, bare UUID, nor calendar timestamp); refuse in O(1) without
-		// scanning every bucket group per caller.
+		// parameter in a non-noisy recording. Signal jsonContainerRefused (which
+		// also skips the subsequent dynamic scan) ONLY when neither the live nor
+		// any recorded JSON in this slot holds a calendar date/timestamp or epoch,
+		// so a moved timestamp inside a JSON parameter still reaches the field-by-field
+		// dynamic matcher while undated JSON lists refuse in O(1).
 		if strings.HasPrefix(sl.key, "tds_") && !isTDSWeekdayFieldName(sl.field) {
-			tv := strings.TrimSpace(sl.val)
-			if len(tv) >= 2 && ((tv[0] == '{' && tv[len(tv)-1] == '}') || (tv[0] == '[' && tv[len(tv)-1] == ']')) {
-				return true, true
+			if isJSONContainerString(sl.val) {
+				hasDateOrEpoch := jsonContainerHasDateOrEpoch(sl.val) ||
+					(i < len(b.slotAnyJSONDateOrEpoch) && b.slotAnyJSONDateOrEpoch[i])
+				return true, !hasDateOrEpoch
 			}
 		}
 		if b.slotAnyUUID[i] || b.slotAnyDateOrEpoch[i] || (i < len(b.slotAnyMeasured) && b.slotAnyMeasured[i]) {

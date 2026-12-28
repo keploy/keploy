@@ -496,7 +496,7 @@ func outsideRuleASecondLookWithMeta(
 			t.ServedMock(matched)
 		}
 	}
-	if isRead && !genericBeforeFirstTest(mockDb) && isTDSReadPacketBuf(reqBuff) && !outsideMockOwnedByTest(mockDb, matched) {
+	if isRead && !genericBeforeFirstTest(mockDb) && !outsideMockOwnedByTest(mockDb, matched) {
 		markGenericAnswerUsedOnStore(integrations.ServingIn(ctx, mockDb), mockDb, matched)
 	}
 	stateServed(ctx, matched, reqBuff)
