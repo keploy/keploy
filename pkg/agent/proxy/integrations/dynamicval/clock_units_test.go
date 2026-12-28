@@ -378,39 +378,44 @@ func TestClockUnits_WeekdayHourMinute(t *testing.T) {
 			{"1415_utc", fri1415, sat1415},
 		}
 		for _, c := range clocks {
-			opts := Options{RecordedAt: c.recAt, Now: c.now}
-			// Run 1: tomorrow ("opens tomorrow at 9") 6 -> 0 and SATURDAY -> SUNDAY.
+			opts := Options{RecordedAt: c.recAt, Now: c.now, AppZone: time.UTC}
+			// Today's weekday (Fri->Sat: 5->6 in Sun=0/Mon=1, 4->5 in Mon=0,
+			// 6->7 in Sun=1, FRIDAY->SATURDAY) fits the clock shift.
+			vTodayNum, _, msgToday := MatchFieldValueVerdict("day_of_week", "5", "6", opts)
+			require.Equal(t, VerdictUnclear, vTodayNum, "%s today 5->6 msg=%q", c.name, msgToday)
+			vTodayWord, _, msgTodayW := MatchFieldValueVerdict("day_of_week", "FRIDAY", "SATURDAY", opts)
+			require.Equal(t, VerdictUnclear, vTodayWord, "%s today FRI->SAT msg=%q", c.name, msgTodayW)
+			// Misfit weekdays (tomorrow 6->0 / SATURDAY->SUNDAY, yesterday
+			// THURSDAY->FRIDAY) do not fit Fri->Sat and must refuse.
 			vNum, _, msgNum := MatchFieldValueVerdict("day_of_week", "6", "0", opts)
-			require.Equal(t, VerdictUnclear, vNum, "%s tomorrow 6->0 msg=%q", c.name, msgNum)
+			require.Equal(t, VerdictDifferent, vNum, "%s misfit tomorrow 6->0 msg=%q", c.name, msgNum)
 			vWord, _, msgWord := MatchFieldValueVerdict("day_of_week", "SATURDAY", "SUNDAY", opts)
-			require.Equal(t, VerdictUnclear, vWord, "%s tomorrow SAT->SUN msg=%q", c.name, msgWord)
-			// Yesterday 4 -> 5 and THURSDAY -> FRIDAY.
-			vYest, _, msgYest := MatchFieldValueVerdict("day_of_week", "4", "5", opts)
-			require.Equal(t, VerdictUnclear, vYest, "%s yesterday 4->5 msg=%q", c.name, msgYest)
+			require.Equal(t, VerdictDifferent, vWord, "%s misfit tomorrow SAT->SUN msg=%q", c.name, msgWord)
 			vYestW, _, msgYestW := MatchFieldValueVerdict("day_of_week", "THURSDAY", "FRIDAY", opts)
-			require.Equal(t, VerdictUnclear, vYestW, "%s yesterday THU->FRI msg=%q", c.name, msgYestW)
+			require.Equal(t, VerdictDifferent, vYestW, "%s misfit yesterday THU->FRI msg=%q", c.name, msgYestW)
 
-			// Run 2: today (5->6) and tomorrow (6->0) parallel queries via SameClockDistance.
+			// Today (5->6) matches SameClockDistance; misfit (6->0, 5->0) does not.
 			optsDOW := opts
 			optsDOW.FieldName = "day_of_week"
 			require.True(t, SameClockDistance("5", "6", optsDOW), "%s today 5->6", c.name)
-			require.True(t, SameClockDistance("6", "0", optsDOW), "%s tomorrow 6->0", c.name)
+			require.False(t, SameClockDistance("6", "0", optsDOW), "%s misfit 6->0", c.name)
 			require.False(t, SameClockDistance("5", "0", optsDOW), "%s mismatch 5->0", c.name)
 			vBadPair, _, _ := MatchFieldValueVerdict("day_of_week", "5", "0", opts)
 			require.Equal(t, VerdictDifferent, vBadPair, "%s mismatch 5->0 must refuse", c.name)
 
-			// Run 3: bare column named "day" holding weekday numbers (5->6, 6->0),
-			// while explicit day-of-month and business day fields stay VerdictDifferent.
+			// Run 3: bare column named "day" holding today's weekday (5->6) fits,
+			// while misfit weekday (6->0) and explicit day-of-month / business day
+			// fields stay VerdictDifferent.
 			for _, dayField := range []string{"day", "t.day", "opening_hours.day", "(day)"} {
 				vDayToday, _, msgDT := MatchFieldValueVerdict(dayField, "5", "6", opts)
 				require.Equal(t, VerdictUnclear, vDayToday, "%s %s 5->6 msg=%q", c.name, dayField, msgDT)
 				vDayTom, _, msgDTom := MatchFieldValueVerdict(dayField, "6", "0", opts)
-				require.Equal(t, VerdictUnclear, vDayTom, "%s %s 6->0 msg=%q", c.name, dayField, msgDTom)
+				require.Equal(t, VerdictDifferent, vDayTom, "%s %s misfit 6->0 msg=%q", c.name, dayField, msgDTom)
 			}
 			optsDay := opts
 			optsDay.FieldName = "day"
 			require.True(t, SameClockDistance("5", "6", optsDay), "%s day SameClockDistance 5->6", c.name)
-			require.True(t, SameClockDistance("6", "0", optsDay), "%s day SameClockDistance 6->0", c.name)
+			require.False(t, SameClockDistance("6", "0", optsDay), "%s day SameClockDistance misfit 6->0", c.name)
 			vDayBad, _, _ := MatchFieldValueVerdict("day", "5", "0", opts)
 			require.Equal(t, VerdictDifferent, vDayBad, "%s day 5->0 must refuse", c.name)
 			for _, nonBareDay := range []string{
