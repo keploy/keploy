@@ -654,16 +654,9 @@ func captureShapeBucketStagingSnap(db, base MockMemDb, kind models.Kind) shapeBu
 	if !hasStageGen && base != nil && base != db {
 		stageGen, hasStageGen = StagingGenerationOf(base, kind)
 	}
-	kept := true
-	if hasRec && (recGen == 0 || !KeptGeneration(recGen)) {
-		kept = false
-	}
-	if hasEpoch && (stageEpoch == 0 || !KeptGeneration(stageEpoch)) {
-		kept = false
-	}
-	if hasStageGen && !KeptGeneration(stageGen) {
-		kept = false
-	}
+	kept := (!hasRec || (recGen != 0 && KeptGeneration(recGen))) &&
+		(!hasEpoch || (stageEpoch != 0 && KeptGeneration(stageEpoch))) &&
+		(!hasStageGen || KeptGeneration(stageGen))
 	if !hasRec && !hasEpoch {
 		return shapeBucketStagingSnap{
 			rulesGen:    models.MockRulesGeneration(),

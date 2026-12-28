@@ -232,9 +232,7 @@ func TestShapeBucketMixedColumns_F1_Random32HexAnd16HexKeepOwnership(t *testing.
 			}
 			// Check first, middle, last, and every v3/v5-like 32-hex ID owns its own row.
 			checkSet := []int{0, 1, n / 2, n - 1}
-			for _, k := range v35Idxs[:5] {
-				checkSet = append(checkSet, k)
-			}
+			checkSet = append(checkSet, v35Idxs[:5]...)
 			for _, k := range checkSet {
 				wantName := fmt.Sprintf("h32-%04d", k)
 				q := idx.Query([]ShapeBucketSlot{
