@@ -437,6 +437,15 @@ func matchOutsideChangedWriteHomogeneousFast(
 
 	atAppStart := genericIsAtAppStart(mockDb, inOpenTest)
 	shapeReceiptOnly := genericShapeIsReceiptOnly(echo, echoEpoch, liveShapeKey, shapeCands)
+	isTDSWrite := isTDSOutsideWritePacket(liveRaw)
+	isBrokerWrite := isGenericOutsideBrokerProtocolWrite(liveRaw)
+	enforceBareReceiptAdmit := !isTDSWrite && !isBrokerWrite && !isGenericOutsideHandshakeOrLogin(liveRaw)
+	if res.verdict.refusedTDSWhereKey {
+		return nil, false, true, false, nil, genericDynamicScopeKey{}, false
+	}
+	if genericOutsideWriteRefusesCandidate(enforceBareReceiptAdmit, atAppStart, shapeReceiptOnly || genericMockIsBareReceipt(g.rep), g.rep, res) {
+		return nil, false, true, false, nil, genericDynamicScopeKey{}, false
+	}
 	if groupFits && res.usedUnnamedPlainNumber && (!shapeReceiptOnly || !genericReleasedWouldAnswer(g.rep, reqBuff)) {
 		return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 	}
@@ -507,6 +516,9 @@ func matchOutsideChangedWriteHomogeneousFast(
 		if !groupFits && refusedPlainNumber && !dec.AnswersHasData && !shapeReceiptOnly {
 			return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 		}
+		if enforceBareReceiptAdmit && !groupFits && !dec.AnswersHasData && shapeReceiptOnly {
+			return nil, false, true, false, nil, genericDynamicScopeKey{}, false
+		}
 		chosen := dec.Mock
 		if !inOpenTest && !groupFits && echo != nil && chosen != nil {
 			echo.markOutsideWriteServedNonFitting(genericRefusedKey(chosen))
@@ -522,36 +534,40 @@ func matchOutsideChangedWriteHomogeneousFast(
 				pIdx, okP := integrations.RecordingPauseIndex(sched, m)
 				return okP && pIdx == curPause
 			}
+			receiptFitOK := !dec.AnswersHasData && enforceBareReceiptAdmit && shapeReceiptOnly
 			for i := len(shapeCands) - 1; i >= 0; i-- {
 				m := shapeCands[i]
-				if inCurPause(m) && genericReleasedWouldAnswer(m, reqBuff) {
+				if inCurPause(m) && (receiptFitOK || genericReleasedWouldAnswer(m, reqBuff)) {
 					return m, true, false, false, outBindings, scopeKey, hasScope
 				}
 			}
 			for i := len(shapeCands) - 1; i >= 0; i-- {
 				m := shapeCands[i]
-				if genericReleasedWouldAnswer(m, reqBuff) {
+				if receiptFitOK || genericReleasedWouldAnswer(m, reqBuff) {
 					return m, true, false, false, outBindings, scopeKey, hasScope
 				}
 			}
 		}
-		if inOpenTest && !dec.AnswersHasData && genericShapeIsReceiptOnly(echo, echoEpoch, liveShapeKey, shapeCands) {
+		if (!enforceBareReceiptAdmit || groupFits) && inOpenTest && !dec.AnswersHasData && genericShapeIsReceiptOnly(echo, echoEpoch, liveShapeKey, shapeCands) {
 			if !outsideRuleAViolatesChangedWHOGuard(g.repPrep.raw, liveRaw, baseOpts) &&
 				!outsideNonFitViolatesKnownRecordedValue(g.repPrep.raw, liveRaw, baseOpts) {
 				for i := len(shapeCands) - 1; i >= 0; i-- {
 					c := shapeCands[i]
-					if c != nil && genericReleasedWouldAnswer(c, reqBuff) {
+					if c != nil && (enforceBareReceiptAdmit || genericReleasedWouldAnswer(c, reqBuff)) {
 						return c, true, false, false, outBindings, scopeKey, hasScope
 					}
 				}
 			}
 		}
-		if !dec.AnswersHasData && !inOpenTest && !groupFits && shapeReceiptOnly {
+		if !enforceBareReceiptAdmit && !dec.AnswersHasData && !inOpenTest && !groupFits && shapeReceiptOnly {
 			return nil, false, false, false, nil, genericDynamicScopeKey{}, false
 		}
 		return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 	case integrations.OutsidePauseAsToday:
 		if refusedPlainNumber && !dec.AnswersHasData && !shapeReceiptOnly {
+			return nil, false, true, false, nil, genericDynamicScopeKey{}, false
+		}
+		if enforceBareReceiptAdmit && !groupFits && !dec.AnswersHasData && shapeReceiptOnly {
 			return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 		}
 		if groupFits {
@@ -567,7 +583,7 @@ func matchOutsideChangedWriteHomogeneousFast(
 				}
 			}
 		}
-		if !dec.AnswersHasData {
+		if !enforceBareReceiptAdmit && !dec.AnswersHasData {
 			if !inOpenTest && integrations.OutsideTestView(mockDb) {
 				return nil, false, false, false, nil, genericDynamicScopeKey{}, false
 			}
@@ -654,21 +670,22 @@ func matchOutsideChangedWriteHomogeneousFast(
 			if !allowDataRepeat {
 				return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 			}
+			receiptFitOK := !dec.AnswersHasData && enforceBareReceiptAdmit && shapeReceiptOnly
 			for i := len(shapeCands) - 1; i >= 0; i-- {
 				m := shapeCands[i]
-				if inCurPause(m) && genericReleasedWouldAnswer(m, reqBuff) {
+				if inCurPause(m) && (receiptFitOK || genericReleasedWouldAnswer(m, reqBuff)) {
 					return m, true, false, false, outBindings, scopeKey, hasScope
 				}
 			}
 			for i := len(shapeCands) - 1; i >= 0; i-- {
 				m := shapeCands[i]
-				if genericReleasedWouldAnswer(m, reqBuff) {
+				if receiptFitOK || genericReleasedWouldAnswer(m, reqBuff) {
 					return m, true, false, false, outBindings, scopeKey, hasScope
 				}
 			}
 			return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 		}
-		return nil, false, false, false, nil, genericDynamicScopeKey{}, false
+		return nil, false, enforceBareReceiptAdmit && shapeReceiptOnly && !dec.AnswersHasData, false, nil, genericDynamicScopeKey{}, false
 	default:
 		return nil, false, false, false, nil, genericDynamicScopeKey{}, false
 	}

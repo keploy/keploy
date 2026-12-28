@@ -174,6 +174,9 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 						connEOF = true
 						break
 					}
+					if !hasCarry && len(buffer) > 0 && unreadBytesFn(clientConn) == 0 && isCompleteTDSFramedRequest(genericRequests) {
+						break
+					}
 					if looked {
 						if readOn += len(buffer); int64(readOn) >= lookTotal+readOnLimit {
 							logger.Warn("a generic request's bytes never paused once its window had passed: the client wrote into the connection as fast as the proxy read it, so the request ends here, after the most the proxy reads past its window, and is matched as read",
@@ -425,4 +428,53 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 	}(errCh, genericRequests)
 
 	return pUtil.JoinParser(ctx, errCh)
+}
+
+// isCompleteTDSFramedRequest reports whether chunks form one complete
+// self-delimited MS-TDS client message ending with EOM (status & 0x01 != 0)
+// so decodeGeneric does not sleep quietWindow (10ms) waiting for EOF on a
+// framed SQL Server request.
+func isCompleteTDSFramedRequest(chunks [][]byte) bool {
+	total := totalBytes(chunks)
+	if total < 8 || total > maxGenericDynamicValBytes {
+		return false
+	}
+	first := chunks[0][0]
+	switch first {
+	case 0x01, 0x03, 0x10, 0x11, 0x12:
+	default:
+		return false
+	}
+	raw := joinChunksBounded(chunks, total)
+	off := 0
+	lastEOM := false
+	for off < len(raw) {
+		if off+8 > len(raw) {
+			return false
+		}
+		if raw[off] != first {
+			return false
+		}
+		status := raw[off+1]
+		if status&^0x09 != 0 {
+			return false
+		}
+		pktLen := int(raw[off+2])<<8 | int(raw[off+3])
+		if pktLen < 8 || off+pktLen > len(raw) {
+			return false
+		}
+		lastEOM = (status & 0x01) != 0
+		off += pktLen
+		if lastEOM {
+			break
+		}
+	}
+	if !lastEOM || off != len(raw) {
+		return false
+	}
+	if first == 0x01 || first == 0x03 {
+		info := buildPreparedTDSInfo(raw)
+		return info != nil && info.ok
+	}
+	return true
 }

@@ -208,3 +208,41 @@ func SharedOutsideReadBuildsForTest() int64 {
 func SharedTDSDynBuildsForTest() int64 {
 	return sharedTDSDynIndexBuilds.Load()
 }
+
+// ResetCandidateVisitCounterForTest enables/disables and zeroes the per-candidate
+// visit counter used by date/UUID index red-row tests.
+func ResetCandidateVisitCounterForTest(enable bool) {
+	resetGenericCandidateVisitsForTest(enable)
+}
+
+// CandidateVisitCountForTest returns the candidate visits observed since reset.
+func CandidateVisitCountForTest() int64 {
+	return genericCandidateVisitsForTest.Load()
+}
+
+// GenericShapeBucketQueryCallsForTest returns the total number of
+// ShapeBucketIndex.Query calls observed across Generic and SQL Server hooks.
+func GenericShapeBucketQueryCallsForTest() int64 {
+	return genericShapeBucketQueryCalls.Load()
+}
+
+// GenericRefusedKeyForTest exposes genericRefusedKey for external package tests.
+func GenericRefusedKeyForTest(m *models.Mock) any {
+	return genericRefusedKey(m)
+}
+
+// TryGenericShapeBucketOpenReadForTest exposes tryGenericShapeBucketOpenRead
+// for unit tests verifying SkipCaller and KeepUnspent semantics.
+func TryGenericShapeBucketOpenReadForTest(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	reqBuff [][]byte,
+	liveRaw []byte,
+	bgUnf []*models.Mock,
+	ownUnf []*models.Mock,
+	refused map[any]struct{},
+	baseOpts dynamicval.Options,
+	presentOnly bool,
+) (handled bool, resp []models.Payload, chosen *models.Mock, shapeKey string) {
+	return tryGenericShapeBucketOpenRead(ctx, mockDb, reqBuff, liveRaw, bgUnf, ownUnf, refused, baseOpts, presentOnly)
+}
