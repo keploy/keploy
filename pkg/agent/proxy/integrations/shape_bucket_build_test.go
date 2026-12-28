@@ -777,3 +777,163 @@ func TestShapeBucketBuild_EmptyNilPauseTimeMarkerAndPosPreferUUID(t *testing.T) 
 		t.Fatalf("HydrateWindowMockByName O(1) loader failed: got=%v err=%v calls=%d", got, err, db.byNameCalls.Load())
 	}
 }
+
+func TestShapeBucketBuild_RestagedGenerationAndMultiAdmitSafetyAndNonRatchet(t *testing.T) {
+	db := newStagingBucketTestDB()
+	t0 := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+
+	// 1) RestagedGeneration on OutsidePoolRevision during swap MUST NOT cache Complete.
+	db.mu.Lock()
+	db.outsideRev = RestagedGeneration
+	db.mu.Unlock()
+	var swapBuilds atomic.Int64
+	swapCfg := ShapeBucketConfig{
+		Kind:  models.HTTP,
+		Shape: "GET /swap-in-flight",
+		Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
+			swapBuilds.Add(1)
+			visit(&models.Mock{Name: "m-swap", Kind: models.HTTP, Spec: models.MockSpec{ReqTimestampMock: t0}})
+			return nil
+		},
+		Extract: func(m *models.Mock) ShapeBucketExtracted {
+			return ShapeBucketExtracted{AnswerHasData: true, Slots: []ShapeBucketSlot{{FieldName: "k", Value: m.Name}}}
+		},
+	}
+	idxSwap, _, err := GetOrBuildShapeBucketIndex(context.Background(), db, swapCfg)
+	if err != nil || idxSwap.Complete {
+		t.Fatalf("RestagedGeneration must return Complete=false: err=%v complete=%v", err, idxSwap.Complete)
+	}
+
+	// Restore normal revision; subsequent build must succeed and cache.
+	db.mu.Lock()
+	db.outsideRev = 10
+	db.mu.Unlock()
+
+	// 2) Second admit during catch-up runs bounded re-catchup (up to 2) and
+	//    succeeds when revision stabilizes; continuous admit storm (>2) returns
+	//    Complete=false instead of caching a partial index.
+	mBase := &models.Mock{Name: "m-base", Kind: models.HTTP, Spec: models.MockSpec{ReqTimestampMock: t0, Metadata: map[string]string{"id": "1"}}}
+	mAdmit1 := &models.Mock{Name: "m-admit-1", Kind: models.HTTP, Spec: models.MockSpec{ReqTimestampMock: t0, Metadata: map[string]string{"id": "2"}}}
+	mAdmit2 := &models.Mock{Name: "m-admit-2", Kind: models.HTTP, Spec: models.MockSpec{ReqTimestampMock: t0, Metadata: map[string]string{"id": "3"}}}
+	var catchupCalls atomic.Int64
+	twoAdmitCfg := ShapeBucketConfig{
+		Kind:  models.HTTP,
+		Shape: "GET /two-admits",
+		Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
+			visit(mBase)
+			db.mu.Lock()
+			db.outsideRev++
+			db.mu.Unlock()
+			return nil
+		},
+		StreamResident: func(_ context.Context, visit func(*models.Mock) bool) error {
+			c := catchupCalls.Add(1)
+			if c == 1 {
+				visit(mAdmit1)
+				// Simulate a 2nd concurrent admit during catch-up #1.
+				db.mu.Lock()
+				db.outsideRev++
+				db.mu.Unlock()
+			} else {
+				visit(mAdmit1)
+				visit(mAdmit2)
+			}
+			return nil
+		},
+		Extract: func(m *models.Mock) ShapeBucketExtracted {
+			return ShapeBucketExtracted{AnswerHasData: true, Slots: []ShapeBucketSlot{{FieldName: "id", Value: m.Spec.Metadata["id"]}}}
+		},
+	}
+	idxTwo, _, err := GetOrBuildShapeBucketIndex(context.Background(), db, twoAdmitCfg)
+	if err != nil || !idxTwo.Complete || idxTwo.NumRecs != 3 || catchupCalls.Load() != 2 {
+		t.Fatalf("two sequential admits must both be caught: err=%v complete=%v recs=%d catchups=%d",
+			err, idxTwo.Complete, idxTwo.NumRecs, catchupCalls.Load())
+	}
+
+	// Continuous admit storm (>2 catchups): must fail closed (Complete=false, uncached).
+	stormCfg := ShapeBucketConfig{
+		Kind:  models.HTTP,
+		Shape: "GET /admit-storm",
+		Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
+			visit(mBase)
+			db.mu.Lock()
+			db.outsideRev++
+			db.mu.Unlock()
+			return nil
+		},
+		StreamResident: func(_ context.Context, visit func(*models.Mock) bool) error {
+			visit(mBase)
+			db.mu.Lock()
+			db.outsideRev++
+			db.mu.Unlock()
+			return nil
+		},
+		Extract: func(m *models.Mock) ShapeBucketExtracted {
+			return ShapeBucketExtracted{AnswerHasData: true, Slots: []ShapeBucketSlot{{FieldName: "id", Value: m.Spec.Metadata["id"]}}}
+		},
+	}
+	idxStorm, _, err := GetOrBuildShapeBucketIndex(context.Background(), db, stormCfg)
+	if err != nil || idxStorm.Complete {
+		t.Fatalf("unbounded admit storm must return Complete=false: err=%v complete=%v", err, idxStorm.Complete)
+	}
+
+	// 3) Small Limits.MaxTotalBytes on one shape MUST NOT permanently ratchet
+	//    down the shared store's maxTotalBytes for other shapes.
+	smallCfg := ShapeBucketConfig{
+		Kind:   models.HTTP,
+		Shape:  "GET /small-total-limit",
+		Limits: ShapeScanLimits{MaxTotalBytes: 256},
+		Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
+			visit(&models.Mock{Name: "s-1", Kind: models.HTTP, Spec: models.MockSpec{ReqTimestampMock: t0}})
+			return nil
+		},
+		Extract: func(m *models.Mock) ShapeBucketExtracted {
+			return ShapeBucketExtracted{AnswerHasData: true, Slots: []ShapeBucketSlot{{FieldName: "k", Value: m.Name}}}
+		},
+	}
+	if idx, _, err := GetOrBuildShapeBucketIndex(context.Background(), db, smallCfg); err != nil || !idx.Complete {
+		t.Fatalf("small-limit build failed: err=%v complete=%v", err, idx.Complete)
+	}
+	st := getShapeBucketStore(db)
+	st.mu.Lock()
+	storeCap := st.maxTotalBytes
+	st.mu.Unlock()
+	if storeCap != DefaultShapeBucketMaxTotalBytes {
+		t.Fatalf("small MaxTotalBytes ratcheted shared store cap to %d (want %d)", storeCap, DefaultShapeBucketMaxTotalBytes)
+	}
+
+	// 4) ShapeBucketRecOwnedByOpenTest MUST force UUIDSafeInView=false (unsafe)
+	//    while retaining posPreferUUID hashes.
+	ownedUUIDCfg := ShapeBucketConfig{
+		Kind:  models.HTTP,
+		Shape: "GET /owned-open-uuid",
+		Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
+			visit(&models.Mock{
+				Name: "own-u1",
+				Kind: models.HTTP,
+				Spec: models.MockSpec{
+					ReqTimestampMock: t0,
+					Metadata:         map[string]string{"uid": "550e8400-e29b-41d4-a716-446655440099"},
+				},
+			})
+			return nil
+		},
+		Extract: func(m *models.Mock) ShapeBucketExtracted {
+			return ShapeBucketExtracted{
+				AnswerHasData: true,
+				Flags:         ShapeBucketRecOwnedByOpenTest,
+				Slots: []ShapeBucketSlot{
+					{FieldName: "order_id", Value: m.Spec.Metadata["uid"], Class: ShapeBucketSlotUUID},
+				},
+			}
+		},
+	}
+	idxOwned, _, err := GetOrBuildShapeBucketIndex(context.Background(), db, ownedUUIDCfg)
+	if err != nil || !idxOwned.Complete {
+		t.Fatalf("owned UUID build failed: err=%v complete=%v", err, idxOwned.Complete)
+	}
+	if !idxOwned.HasOwnedByOpenTest || idxOwned.UUIDSafeInView || !idxOwned.PosUnsafe(0) || !idxOwned.PosPreferUUID(0) {
+		t.Fatalf("ShapeBucketRecOwnedByOpenTest must force UUID unsafe + posPreferUUID: hasOwned=%v uuidSafe=%v unsafe0=%v prefer0=%v",
+			idxOwned.HasOwnedByOpenTest, idxOwned.UUIDSafeInView, idxOwned.PosUnsafe(0), idxOwned.PosPreferUUID(0))
+	}
+}

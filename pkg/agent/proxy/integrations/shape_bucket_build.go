@@ -428,12 +428,12 @@ func (st *shapeBucketStore) storeEntryLocked(key shapeBucketStoreKey, idx *Shape
 	if idx == nil {
 		return
 	}
-	if maxTotalBytes > 0 && maxTotalBytes < st.maxTotalBytes {
-		st.maxTotalBytes = maxTotalBytes
-	}
 	limitTotal := st.maxTotalBytes
 	if limitTotal <= 0 || limitTotal > DefaultShapeBucketMaxTotalBytes {
 		limitTotal = DefaultShapeBucketMaxTotalBytes
+	}
+	if maxTotalBytes > 0 && maxTotalBytes < limitTotal {
+		limitTotal = maxTotalBytes
 	}
 	entryBytes := idx.estBytes
 	if !idx.Complete || idx.Truncated || idx.NumRecs == 0 || entryBytes < shapeBucketMarkerBytes {
@@ -622,7 +622,7 @@ func newShapeBucketBuilder(db MockMemDb, isWrite, uuidUnsafeInView bool, maxByte
 // key or derived strictly from the full staged cohort) -- NEVER on view state
 // like OutsideTestView.
 func (b *shapeBucketBuilder) uuidSafeNow() bool {
-	if b.uuidUnsafeInView {
+	if b.uuidUnsafeInView || b.hasOwnedByOpen {
 		return false
 	}
 	if !b.isWrite {
@@ -632,7 +632,14 @@ func (b *shapeBucketBuilder) uuidSafeNow() bool {
 }
 
 func (b *shapeBucketBuilder) projectedBytes() int64 {
-	return b.totalBytes + int64(len(b.dateSlots))*int64(len(b.recs))*8
+	nRecs := len(b.recs)
+	padBytes := int64(0)
+	for _, ds := range b.dateSlots {
+		if len(ds) < nRecs {
+			padBytes += int64(nRecs-len(ds)) * 12
+		}
+	}
+	return b.totalBytes + padBytes + int64(len(b.dateSlots))*int64(nRecs)*8
 }
 
 func (b *shapeBucketBuilder) hasSeenName(name string) bool {
@@ -1182,6 +1189,11 @@ func runShapeBucketBuildPass(
 	}
 	builder := newShapeBucketBuilder(base, cfg.IsWrite, cfg.UUIDUnsafeInView, maxBytes)
 	revBefore, hasRevBefore := OutsidePoolRevision(base, cfg.Kind)
+	if hasRevBefore && !KeptGeneration(revBefore) {
+		// Outside pool swap in progress (RestagedGeneration / Elsewhere):
+		// do not cache an incomplete snapshot.
+		return &ShapeBucketIndex{Complete: false}, false, nil
+	}
 
 	sawNilMock := false
 	truncated := false
@@ -1225,7 +1237,23 @@ func runShapeBucketBuildPass(
 	// If an off-heap recording moved into memory during Stream
 	// (OutsidePoolRevision advanced), catch up any unseen resident recording
 	// before finalizing so no recording can fall between disk and memory.
-	if revAfter, hasRevAfter := OutsidePoolRevision(base, cfg.Kind); hasRevBefore && hasRevAfter && revAfter != revBefore {
+	// Also refuse to publish Complete if an outside-pool swap was in flight
+	// (!KeptGeneration) or admits keep racing past the bounded catch-up limit.
+	const maxAdmitCatchups = 2
+	for catchup := 0; ; catchup++ {
+		revAfter, hasRevAfter := OutsidePoolRevision(base, cfg.Kind)
+		if hasRevAfter && !KeptGeneration(revAfter) {
+			_ = builder.finalize(false, false)
+			return &ShapeBucketIndex{Complete: false}, false, nil
+		}
+		if !hasRevBefore || !hasRevAfter || revAfter == revBefore {
+			break
+		}
+		if catchup >= maxAdmitCatchups {
+			_ = builder.finalize(false, false)
+			return &ShapeBucketIndex{Complete: false}, false, nil
+		}
+		revBefore = revAfter
 		catchupFn := cfg.StreamResident
 		if catchupFn == nil {
 			catchupFn = cfg.Stream
