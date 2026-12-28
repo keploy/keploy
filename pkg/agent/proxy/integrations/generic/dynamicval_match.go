@@ -5036,9 +5036,9 @@ func pickTieredGenericDynamicFit(cands []genericDynamicFit, liveBytes []byte, re
 
 // preferEarliestSameRecordedPayload ensures the 10s same-clock-distance
 // boundary orders nothing between unused recordings carrying the exact same
-// recorded payload bytes: when every earlier unused candidate across the fit
-// lists has identical recorded bytes (and noise/binding/conflict class) to
-// winner, recorded order wins.
+// recorded payload bytes: among earlier unused candidates in the same
+// noise/binding/conflict class with identical recorded bytes, recorded order
+// wins.
 func preferEarliestSameRecordedPayload(winner genericDynamicFit, lists ...[]genericDynamicFit) genericDynamicFit {
 	if winner.alreadyServed || winner.exactLiteral || winner.recPrep == nil || len(winner.recPrep.raw) == 0 || winner.sameDistDateCount == 0 {
 		return winner
@@ -5051,6 +5051,9 @@ func preferEarliestSameRecordedPayload(winner genericDynamicFit, lists ...[]gene
 	for _, list := range lists {
 		for _, c := range list {
 			if c.idx >= winner.idx || c.alreadyServed {
+				continue
+			}
+			if winner.diffBareDateCount > 0 && !isSameCalendarDayUTC(c.recordedAt, winner.recordedAt) {
 				continue
 			}
 			if c.echoConflict != winner.echoConflict ||
@@ -5068,12 +5071,21 @@ func preferEarliestSameRecordedPayload(winner genericDynamicFit, lists ...[]gene
 				continue
 			}
 			if c.recPrep == nil || !bytes.Equal(c.recPrep.raw, winner.recPrep.raw) {
-				return winner
+				continue
 			}
 			if c.idx < best.idx {
 				best = c
 			}
 		}
+	}
+	if best.idx != winner.idx && !winner.anyUnclear {
+		best.sameDistDateCount = winner.sameDistDateCount
+		best.softDateUnclear = winner.softDateUnclear
+		best.softBoltBookmarks = winner.softBoltBookmarks
+		best.softCHClientMeta = winner.softCHClientMeta
+		best.unclearField = winner.unclearField
+		best.unclearReason = winner.unclearReason
+		best.clockZonePin = winner.clockZonePin
 	}
 	return best
 }

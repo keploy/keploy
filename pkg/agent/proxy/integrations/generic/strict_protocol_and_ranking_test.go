@@ -5587,6 +5587,48 @@ func TestGenericStrict_LargeUTF8BinaryEdgesReadsAndBoltBookmarks(t *testing.T) {
 			})
 		}
 
+		// Earlier unrelated recording ahead of identical bulk recordings must not
+		// disable earliest-identical-payload selection for the bulk cohort.
+		unrelatedRecF := buildBoltWrite(strings.Repeat("distinct unrelated preliminary prose entry without identifiers ", 60), recTS, "")
+		for _, tc := range []struct {
+			name     string
+			liveText string
+		}{
+			{"unrelated_prefix_same_body_ordered_fit", recText},
+			{"unrelated_prefix_diff_prose_unclear_fit", diffText},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mocks := make([]*models.Mock, 21)
+				mocks[0] = mkGenericBinaryMock(
+					fmt.Sprintf("bolt-drift-%s-unrelated-00", tc.name),
+					unrelatedRecF,
+					[]byte("unrelated-00"),
+					models.LifetimePerTest,
+					false,
+					recAt,
+				)
+				for i := 1; i < len(mocks); i++ {
+					mocks[i] = mkGenericBinaryMock(
+						fmt.Sprintf("bolt-drift-%s-%02d", tc.name, i),
+						recF,
+						[]byte(fmt.Sprintf("ok-%02d", i)),
+						models.LifetimePerTest,
+						false,
+						recAt.Add(time.Duration(i)*200*time.Millisecond),
+					)
+				}
+				liveF := buildBoltWrite(tc.liveText, liveTS, "FB:kcwQ0001")
+				mm := setupExactGenericMM(t, mocks)
+				ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveF}, mm)
+				if err != nil || !ok {
+					t.Fatalf("%s: expected serve, got ok=%v err=%v", tc.name, ok, err)
+				}
+				if got := string(decodeMockRespBytes(t, resp)); got != "ok-01" {
+					t.Fatalf("%s: expected earliest identical bulk recording ok-01, got %q", tc.name, got)
+				}
+			})
+		}
+
 		// Negative control: when an earlier unused recording carries a genuinely
 		// different recorded timestamp (wrong clock distance), same-clock-distance
 		// ranking still picks the recording at the matching clock distance.
