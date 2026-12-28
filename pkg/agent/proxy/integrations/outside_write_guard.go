@@ -1139,9 +1139,31 @@ const (
 	// maxStreamRacedTickRetries caps re-stream retries when >16 concurrent
 	// streaming callers exhaust all tracked earlier-pause entries at once.
 	maxStreamRacedTickRetries = 64
+	// maxUnusedReleasedBuffer and maxUnusedReleasedBytes bound per-caller
+	// buffered unused candidates in DecideOutsideChangedCallStreamWithFallback.
+	// The first candidate is always kept; filling stops once held bytes reach
+	// 1 MiB so concurrent callers with large answers stay bounded while the
+	// bounded re-stream loop resolves any remaining claim losers.
+	maxUnusedReleasedBuffer = 32
+	maxUnusedReleasedBytes  = 1 << 20
 )
 
-var outsideChangedCallStreamWalks atomic.Int64
+var (
+	outsideChangedCallStreamWalks atomic.Int64
+	unusedReleasedPeakBytes       atomic.Int64
+)
+
+func recordUnusedReleasedPeakBytes(n int64) {
+	for {
+		cur := unusedReleasedPeakBytes.Load()
+		if n <= cur {
+			return
+		}
+		if unusedReleasedPeakBytes.CompareAndSwap(cur, n) {
+			return
+		}
+	}
+}
 
 // OutsideChangedCallStreamWalks returns the cumulative number of streaming
 // passes executed by DecideOutsideChangedCallStreamWithFallback /
@@ -2170,7 +2192,30 @@ func DecideOutsideChangedCallStreamWithFallback[T any](
 	isUsedCand := func(c T, mk *models.Mock) bool {
 		return (req.IsUsed != nil && req.IsUsed(c)) || IsRecordingUsed(db, mk)
 	}
-	var lostByName map[string]T
+	var (
+		lostNames        map[string]struct{}
+		lostFallback     T
+		lostFallbackName string
+		lostFallbackFits bool
+		hasLostFallback  bool
+	)
+	recordLost := func(cand T, name string, fits bool) {
+		if name == "" {
+			return
+		}
+		if lostNames == nil {
+			lostNames = make(map[string]struct{}, 4)
+		}
+		lostNames[name] = struct{}{}
+		if !hasLostFallback ||
+			(fits && !lostFallbackFits) ||
+			(fits == lostFallbackFits && fb.Better != nil && fb.Better(cand, lostFallback)) {
+			lostFallback = cand
+			lostFallbackName = name
+			lostFallbackFits = fits
+			hasLostFallback = true
+		}
+	}
 	for attempt := 0; attempt <= maxStreamRacedTickRetries; attempt++ {
 		outsideChangedCallStreamWalks.Add(1)
 		var (
@@ -2200,8 +2245,8 @@ func DecideOutsideChangedCallStreamWithFallback[T any](
 			cand         T
 			fits         bool
 			presentPause bool
+			approxBytes  int64
 		}
-		const maxUnusedReleasedBuffer = 32
 		var (
 			bestReleased               T
 			hasBestReleased            bool
@@ -2218,6 +2263,7 @@ func DecideOutsideChangedCallStreamWithFallback[T any](
 			bestPresentFittingUnused   bool
 			anyFittingSeen             bool
 			unusedReleased             []unusedReleasedCand
+			unusedReleasedBytes        int64
 		)
 		trackReleased := fb.Better != nil
 		curPause := -1
@@ -2228,10 +2274,7 @@ func DecideOutsideChangedCallStreamWithFallback[T any](
 			sched = col.sched
 			hasSchedule = true
 		}
-		var sawLost map[string]struct{}
-		if len(lostByName) > 0 {
-			sawLost = make(map[string]struct{}, len(lostByName))
-		}
+		sawLostFallback := false
 		feedCand := func(cand T) {
 			mk := req.MockOf(cand)
 			if mk == nil {
@@ -2246,11 +2289,11 @@ func DecideOutsideChangedCallStreamWithFallback[T any](
 			curFitsKnown = false
 			curFitsVal = false
 			isLost := false
-			if lostByName != nil && mk.Name != "" {
-				if _, tracked := lostByName[mk.Name]; tracked {
+			if lostNames != nil && mk.Name != "" {
+				if _, tracked := lostNames[mk.Name]; tracked {
 					isLost = true
-					if sawLost != nil {
-						sawLost[mk.Name] = struct{}{}
+					if hasLostFallback && mk.Name == lostFallbackName {
+						sawLostFallback = true
 					}
 				}
 			}
@@ -2335,9 +2378,11 @@ func DecideOutsideChangedCallStreamWithFallback[T any](
 					}
 				}
 				// Buffer up to maxUnusedReleasedBuffer unused eligible candidates
-				// so concurrent callers that lose the atomic claim on #0 (or see
-				// #0 flip to used mid-stream) claim the next free recording in
-				// O(1) without re-streaming a giant off-heap cohort N times.
+				// within maxUnusedReleasedBytes (1 MiB per caller, first entry
+				// always kept) so concurrent callers that lose the atomic claim
+				// on #0 (or see #0 flip to used mid-stream) claim the next free
+				// recording in O(1) without holding unbounded decoded payloads;
+				// beyond that cap the bounded re-stream handles remaining callers.
 				if !isLost && !candUsed {
 					candPresent := false
 					if hasSchedule && sched != nil && curPause >= 0 {
@@ -2345,14 +2390,50 @@ func DecideOutsideChangedCallStreamWithFallback[T any](
 							candPresent = true
 						}
 					}
-					entry := unusedReleasedCand{cand: cand, fits: candFits, presentPause: candPresent}
-					if len(unusedReleased) < maxUnusedReleasedBuffer {
+					candBytes := ApproxMockBytes(mk)
+					entry := unusedReleasedCand{
+						cand:         cand,
+						fits:         candFits,
+						presentPause: candPresent,
+						approxBytes:  candBytes,
+					}
+					if len(unusedReleased) == 0 ||
+						(len(unusedReleased) < maxUnusedReleasedBuffer && unusedReleasedBytes < maxUnusedReleasedBytes) {
 						unusedReleased = append(unusedReleased, entry)
+						unusedReleasedBytes += candBytes
+						recordUnusedReleasedPeakBytes(unusedReleasedBytes)
 					} else if candFits || candPresent {
 						for i := range unusedReleased {
 							if (!unusedReleased[i].fits && candFits) ||
 								(unusedReleased[i].fits == candFits && !unusedReleased[i].presentPause && candPresent) {
+								unusedReleasedBytes += candBytes - unusedReleased[i].approxBytes
 								unusedReleased[i] = entry
+								for len(unusedReleased) > 1 && unusedReleasedBytes > maxUnusedReleasedBytes {
+									evict := -1
+									for j := range unusedReleased {
+										if j == i {
+											continue
+										}
+										if evict < 0 ||
+											(!unusedReleased[j].fits && unusedReleased[evict].fits) ||
+											(unusedReleased[j].fits == unusedReleased[evict].fits && !unusedReleased[j].presentPause && unusedReleased[evict].presentPause) {
+											evict = j
+										}
+									}
+									if evict < 0 {
+										break
+									}
+									unusedReleasedBytes -= unusedReleased[evict].approxBytes
+									last := len(unusedReleased) - 1
+									unusedReleased[evict] = unusedReleased[last]
+									var zero unusedReleasedCand
+									unusedReleased[last] = zero
+									unusedReleased = unusedReleased[:last]
+									if i == last {
+										i = evict
+									}
+								}
+								recordUnusedReleasedPeakBytes(unusedReleasedBytes)
 								break
 							}
 						}
@@ -2364,10 +2445,8 @@ func DecideOutsideChangedCallStreamWithFallback[T any](
 		if err != nil {
 			return OutsidePauseDecision[T]{}, err
 		}
-		for name, cand := range lostByName {
-			if _, seen := sawLost[name]; !seen {
-				feedCand(cand)
-			}
+		if hasLostFallback && !sawLostFallback {
+			feedCand(lostFallback)
 		}
 		var dec OutsidePauseDecision[T]
 		racedTick := false
@@ -2384,6 +2463,7 @@ func DecideOutsideChangedCallStreamWithFallback[T any](
 		}
 		pickedOtherPauseFit := false
 		pickedWasUnused := false
+		pickedFits := false
 		pickReleased := func() {
 			if hasBestReleased {
 				if hasBestLostUsedReleased &&
@@ -2391,14 +2471,17 @@ func DecideOutsideChangedCallStreamWithFallback[T any](
 						(!bestReleasedWasUnused && fb.Better(bestLostUsedReleased, bestReleased))) {
 					dec.Candidate = bestLostUsedReleased
 					dec.Mock = req.MockOf(bestLostUsedReleased)
+					pickedFits = bestLostUsedFits
 					return
 				}
 				dec.Candidate = bestReleased
 				dec.Mock = req.MockOf(bestReleased)
 				pickedWasUnused = bestReleasedWasUnused
+				pickedFits = bestReleasedFits
 			} else if hasBestLostUsedReleased {
 				dec.Candidate = bestLostUsedReleased
 				dec.Mock = req.MockOf(bestLostUsedReleased)
+				pickedFits = bestLostUsedFits
 			}
 		}
 		switch dec.Action {
@@ -2416,6 +2499,7 @@ func DecideOutsideChangedCallStreamWithFallback[T any](
 					dec.Candidate = bestPresentFittingReleased
 					dec.Mock = req.MockOf(bestPresentFittingReleased)
 					pickedWasUnused = bestPresentFittingUnused
+					pickedFits = true
 				} else if hasBestFittingReleased {
 					dec.Candidate = bestFittingReleased
 					dec.Mock = req.MockOf(bestFittingReleased)
@@ -2423,6 +2507,7 @@ func DecideOutsideChangedCallStreamWithFallback[T any](
 						pickedOtherPauseFit = true
 					}
 					pickedWasUnused = bestFittingWasUnused && !pickedOtherPauseFit
+					pickedFits = true
 				}
 			} else {
 				pickReleased()
@@ -2491,12 +2576,7 @@ func DecideOutsideChangedCallStreamWithFallback[T any](
 					return won, nil
 				}
 				if attempt < maxStreamRacedTickRetries {
-					if dec.Mock.Name != "" {
-						if lostByName == nil {
-							lostByName = make(map[string]T, 4)
-						}
-						lostByName[dec.Mock.Name] = dec.Candidate
-					}
+					recordLost(dec.Candidate, dec.Mock.Name, pickedFits)
 					continue
 				}
 			}
@@ -2521,12 +2601,7 @@ func DecideOutsideChangedCallStreamWithFallback[T any](
 					}
 				}
 				if attempt < maxStreamRacedTickRetries {
-					if dec.Mock.Name != "" {
-						if lostByName == nil {
-							lostByName = make(map[string]T, 4)
-						}
-						lostByName[dec.Mock.Name] = dec.Candidate
-					}
+					recordLost(dec.Candidate, dec.Mock.Name, pickedFits)
 					continue
 				}
 				// Retry limit exhausted: never fabricate OutsidePauseRefuseAllUsed

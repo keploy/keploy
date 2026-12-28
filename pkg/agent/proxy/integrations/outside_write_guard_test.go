@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math/rand"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -2694,6 +2695,209 @@ func TestDecideOutsideChangedCallStreamWithFallback_MidStreamClaimFlipRetries(t 
 		}
 		if db.IsRecordingUsed(p1b) {
 			t.Fatalf("other pause recording p1-b was wrongly marked used")
+		}
+	})
+
+	t.Run("unused_released_byte_cap_40_callers_64kb_6000_recs", func(t *testing.T) {
+		const (
+			callers   = 40
+			totalRecs = 6000
+		)
+		payload64K := strings.Repeat("x", 64<<10)
+		db := newStubOutsideWriteDB(sched, 0, true, true)
+		recs := make([]*models.Mock, totalRecs)
+		for i := 0; i < totalRecs; i++ {
+			m := makeGenericMock(fmt.Sprintf("big64k-%04d", i), base.Add(time.Duration(i+1)*time.Millisecond), "")
+			m.Spec.GenericResponses = []models.Payload{
+				{
+					Origin: models.FromServer,
+					Message: []models.OutputBinary{
+						{Type: models.String, Data: payload64K},
+						{Type: models.String, Data: m.Name},
+					},
+				},
+			}
+			recs[i] = m
+		}
+		oneRecBytes := ApproxMockBytes(recs[0])
+		if oneRecBytes < (64 << 10) {
+			t.Fatalf("expected 64 KiB mock ApproxMockBytes >= 64 KiB, got %d", oneRecBytes)
+		}
+		isUsed := func(m *models.Mock) bool { return db.IsRecordingUsed(m) }
+		req := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey:   "shape:byte-cap-40c-64kb-6000",
+			AnswerKind: OutsideAnswerKindGeneric,
+			Diffs:      timeDiff,
+			MockOf:     func(m *models.Mock) *models.Mock { return m },
+			IsUsed:     isUsed,
+			Fits:       func(*models.Mock) bool { return true },
+			AnswerFields: func(m *models.Mock) map[string]any {
+				return map[string]any{"row": m.Name}
+			},
+		}
+		var claimMu sync.Mutex
+		fb := OutsideReleasedFallback[*models.Mock]{
+			Better: betterByUnusedThenTime(isUsed),
+			AdmitAndMark: func(dec OutsidePauseDecision[*models.Mock]) bool {
+				if dec.Mock == nil {
+					return false
+				}
+				claimMu.Lock()
+				defer claimMu.Unlock()
+				if db.IsRecordingUsed(dec.Mock) {
+					return false
+				}
+				db.markUsed(dec.Mock.Name)
+				return true
+			},
+		}
+		unusedReleasedPeakBytes.Store(0)
+		var (
+			pass0Ready  atomic.Int32
+			allSawPass0 = make(chan struct{})
+			picked      = make([]string, callers)
+			wg          sync.WaitGroup
+		)
+		wg.Add(callers)
+		for c := 0; c < callers; c++ {
+			go func(idx int) {
+				defer wg.Done()
+				firstPass := true
+				dec, err := DecideOutsideChangedCallStreamWithFallback(db, false, req, fb, func(add func(*models.Mock)) error {
+					for _, r := range recs {
+						add(r)
+					}
+					if firstPass {
+						firstPass = false
+						if pass0Ready.Add(1) == int32(callers) {
+							close(allSawPass0)
+						}
+						<-allSawPass0
+					}
+					return nil
+				})
+				if err != nil || dec.Mock == nil {
+					return
+				}
+				picked[idx] = dec.Mock.Name
+			}(c)
+		}
+		wg.Wait()
+		unique := make(map[string]struct{}, callers)
+		for i, nm := range picked {
+			if nm == "" {
+				t.Fatalf("caller %d got empty answer", i)
+			}
+			unique[nm] = struct{}{}
+		}
+		if len(unique) != callers {
+			t.Fatalf("expected %d distinct answers across %d callers, got %d", callers, callers, len(unique))
+		}
+		peakHeld := unusedReleasedPeakBytes.Load()
+		limit := int64(maxUnusedReleasedBytes) + oneRecBytes
+		if peakHeld <= 0 || peakHeld > limit {
+			t.Fatalf("held bytes per caller out of bounds: peak=%d, limit=%d (1 MiB + one rec %d)", peakHeld, limit, oneRecBytes)
+		}
+		t.Logf("40_callers_64kb_6000_recs: unique=%d oneRecBytes=%d peakHeldBytes=%d limitBytes=%d", len(unique), oneRecBytes, peakHeld, limit)
+	})
+
+	t.Run("unused_released_byte_cap_keeps_first_oversized_entry", func(t *testing.T) {
+		payload2M := strings.Repeat("z", 2<<20)
+		payload64K := strings.Repeat("y", 64<<10)
+		db := newStubOutsideWriteDB(sched, 0, true, true)
+		recs := make([]*models.Mock, 6)
+		for i := range recs {
+			m := makeGenericMock(fmt.Sprintf("over-%02d", i), base.Add(time.Duration(i+1)*time.Millisecond), "")
+			body := payload64K
+			if i == 0 {
+				body = payload2M
+			}
+			m.Spec.GenericResponses = []models.Payload{
+				{
+					Origin: models.FromServer,
+					Message: []models.OutputBinary{
+						{Type: models.String, Data: body},
+						{Type: models.String, Data: m.Name},
+					},
+				},
+			}
+			recs[i] = m
+		}
+		firstBytes := ApproxMockBytes(recs[0])
+		if firstBytes <= maxUnusedReleasedBytes {
+			t.Fatalf("expected first recording ApproxMockBytes > 1 MiB, got %d", firstBytes)
+		}
+		isUsed := func(m *models.Mock) bool { return db.IsRecordingUsed(m) }
+		req := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey:   "shape:byte-cap-first-oversized",
+			AnswerKind: OutsideAnswerKindGeneric,
+			Diffs:      timeDiff,
+			MockOf:     func(m *models.Mock) *models.Mock { return m },
+			IsUsed:     isUsed,
+			Fits:       func(*models.Mock) bool { return true },
+			AnswerFields: func(m *models.Mock) map[string]any {
+				return map[string]any{"row": m.Name}
+			},
+		}
+		var claimMu sync.Mutex
+		fb := OutsideReleasedFallback[*models.Mock]{
+			Better: betterByUnusedThenTime(isUsed),
+			AdmitAndMark: func(dec OutsidePauseDecision[*models.Mock]) bool {
+				if dec.Mock == nil {
+					return false
+				}
+				claimMu.Lock()
+				defer claimMu.Unlock()
+				if db.IsRecordingUsed(dec.Mock) {
+					return false
+				}
+				db.markUsed(dec.Mock.Name)
+				return true
+			},
+		}
+		unusedReleasedPeakBytes.Store(0)
+		var (
+			pass0Ready  atomic.Int32
+			allSawPass0 = make(chan struct{})
+			picked      = make([]string, 3)
+			wg          sync.WaitGroup
+		)
+		wg.Add(3)
+		for c := 0; c < 3; c++ {
+			go func(idx int) {
+				defer wg.Done()
+				firstPass := true
+				dec, err := DecideOutsideChangedCallStreamWithFallback(db, false, req, fb, func(add func(*models.Mock)) error {
+					for _, r := range recs {
+						add(r)
+					}
+					if firstPass {
+						firstPass = false
+						if pass0Ready.Add(1) == 3 {
+							close(allSawPass0)
+						}
+						<-allSawPass0
+					}
+					return nil
+				})
+				if err != nil || dec.Mock == nil {
+					return
+				}
+				picked[idx] = dec.Mock.Name
+			}(c)
+		}
+		wg.Wait()
+		unique := map[string]struct{}{}
+		for _, nm := range picked {
+			if nm != "" {
+				unique[nm] = struct{}{}
+			}
+		}
+		if len(unique) != 3 {
+			t.Fatalf("expected 3 distinct answers, got %v", picked)
+		}
+		if peak := unusedReleasedPeakBytes.Load(); peak != firstBytes {
+			t.Fatalf("expected peak held bytes to equal first oversized recording %d (no 2nd entry added), got %d", firstBytes, peak)
 		}
 	})
 }
