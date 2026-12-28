@@ -20,7 +20,6 @@ const (
 	shapeBucketMaxRankEntries            = 16
 	shapeBucketMaxRankBytes        int64 = 1 << 20
 	shapeBucketSmallCandCutoff           = 32
-	shapeBucketFallbackSlots             = 4
 	shapeBucketMaxConcurrentBuilds       = 4
 	shapeBucketDefaultMaxEntries         = 64
 	shapeBucketMarkerBytes         int64 = 64
@@ -63,11 +62,13 @@ type ShapeBucketConfig struct {
 	SubKind uint8
 	// IsWrite distinguishes write shapes from read shapes.
 	IsWrite bool
-	// UUIDUnsafeInView marks UUID/ULID/KSUID/ObjectID/HexID slots unsafe for
-	// refusal on this shape. UUID hashes are still retained in posIndexes when
-	// posPreferUUID[p] is true so Query can narrow a recorded UUID to its own
-	// row on both reads and writes without refusing new UUIDs.
-	UUIDUnsafeInView bool
+	// UUIDSafeInView opts a shape into refusing unknown bare UUIDs on non-unsafe
+	// fields (default false: new UUIDs are NEVER refused by default, including
+	// at app start, while posPreferUUID still narrows recorded UUIDs to their
+	// own recordings). Parsers should opt in ONLY where v3.13.23 refuses new-UUID
+	// reads between tests (PostgreSQL, MySQL, MongoDB, gRPC). Even when opted in,
+	// Query ignores UUIDSafeInView before the first test (app start).
+	UUIDSafeInView bool
 	// Shape is the canonical protocol shape key (method/op/route/table/collection
 	// plus noise/redaction/proven flags). Must NEVER contain a pointer address,
 	// view coordinate, or per-call live value.
@@ -128,6 +129,7 @@ type ShapeBucketIndex struct {
 	AllEchoID          bool
 	HasOwnedByOpenTest bool
 	UUIDSafeInView     bool
+	IsWrite            bool
 	NumSlots           int
 	NumRecs            int
 
@@ -139,6 +141,9 @@ type ShapeBucketIndex struct {
 	posPreferUUID       []bool // true when slot p kept UUID hashes even if posUnsafe[p] is true
 	posBareIDRefusable  []bool // true when every recorded slot p was a bare structured ID on a non-unsafe field
 	posUnclearRefusable []bool // true when slot p kept VerdictUnclear hashes for opt-in RefuseUnclear
+	posExactOnly        []bool // write-only: hashes kept solely for ProbeSlotValuePresence (never used by Query)
+	posMixed            []bool // true when slot p mixed UUID/structured ID with non-UUID recordings
+	posUnsafePresence   []bool // true when slot p saw an unsafe field name (blocks ProbeSlotValuePresence)
 	posSafeClass        []shapeBucketSlotSafeClass
 	posDroppedForSize   []bool // true when slot p was dropped near maxBytes to stay Complete
 	posIsDate           []bool
@@ -271,6 +276,15 @@ func (idx *ShapeBucketIndex) PosIsDate(p int) bool {
 		return false
 	}
 	return idx.posIsDate[p]
+}
+
+// PosExactOnly reports whether slot position p retains write-only exact hashes
+// solely for ProbeSlotValuePresence (never consulted by Query for refusal).
+func (idx *ShapeBucketIndex) PosExactOnly(p int) bool {
+	if idx == nil || p < 0 || p >= len(idx.posExactOnly) {
+		return false
+	}
+	return idx.posExactOnly[p]
 }
 
 // accountRankBytesDelta updates Layer-2 rank byte accounting inside the
@@ -548,7 +562,7 @@ func shapeBucketStagingShapeHash(cfg ShapeBucketConfig) [32]byte {
 	b.WriteString(cfg.Shape)
 	b.WriteString("\x00v=")
 	b.WriteString(cfg.ViewTag)
-	fmt.Fprintf(&b, "\x00w=%v\x00u=%v", cfg.IsWrite, cfg.UUIDUnsafeInView)
+	fmt.Fprintf(&b, "\x00w=%v\x00u=%v", cfg.IsWrite, cfg.UUIDSafeInView)
 	return sha256.Sum256([]byte(b.String()))
 }
 
@@ -567,24 +581,24 @@ func shapeBucketBypassedOn(db, base MockMemDb) bool {
 // shapeBucketBuilder accumulates compact value-only structures during the
 // singleflight leader pass and finalizes into an immutable *ShapeBucketIndex.
 type shapeBucketBuilder struct {
-	sched            *models.WindowSchedule
-	hasSched         bool
-	isWrite          bool
-	uuidUnsafeInView bool
-	maxBytes         int64
-	baseUnix         int64
-	hasBase          bool
-	numSlots         int
-	hasSlots         bool
-	varArity         bool
-	varArityCount    int
-	allHasData       bool
-	allAnswersEqual  bool
-	hasAnswerHash    bool
-	firstAnswerHash  uint64
-	allEchoID        bool
-	hasOwnedByOpen   bool
-	truncated        bool
+	sched           *models.WindowSchedule
+	hasSched        bool
+	isWrite         bool
+	uuidSafeInView  bool
+	maxBytes        int64
+	baseUnix        int64
+	hasBase         bool
+	numSlots        int
+	hasSlots        bool
+	varArity        bool
+	varArityCount   int
+	allHasData      bool
+	allAnswersEqual bool
+	hasAnswerHash   bool
+	firstAnswerHash uint64
+	allEchoID       bool
+	hasOwnedByOpen  bool
+	truncated       bool
 
 	seenNames     map[string]struct{}
 	nameSlab      strings.Builder
@@ -596,10 +610,14 @@ type shapeBucketBuilder struct {
 	posNotBareIDRefusable  []bool
 	posUnclearRefusable    []bool
 	posNotUnclearRefusable []bool
+	posExactOnly           []bool
+	posNotExactOnly        []bool
+	posUnsafePresence      []bool
 	posSafeClass           []shapeBucketSlotSafeClass
 	posDroppedForSize      []bool
 	posIsDate              []bool
 	posSawUUID             []bool
+	posSawNonUUID          []bool
 	posNonUUIDUnsafe       []bool
 	posCaseSeen            []uint8 // 0=unseen, 1=case-sensitive, 2=case-insensitive, 3=mixed(unsafe)
 	posHashes              [][]uint64
@@ -614,29 +632,29 @@ type shapeBucketBuilder struct {
 	totalBytes int64
 }
 
-func newShapeBucketBuilder(db MockMemDb, isWrite, uuidUnsafeInView bool, maxBytes int64) *shapeBucketBuilder {
+func newShapeBucketBuilder(db MockMemDb, isWrite, uuidSafeInView bool, maxBytes int64) *shapeBucketBuilder {
 	_, sched, hasSched := CurrentPauseIndex(db)
 	if maxBytes <= 0 {
 		maxBytes = DefaultShapeBucketMaxBytes
 	}
 	return &shapeBucketBuilder{
-		sched:            sched,
-		hasSched:         hasSched,
-		isWrite:          isWrite,
-		uuidUnsafeInView: uuidUnsafeInView,
-		maxBytes:         maxBytes,
-		allHasData:       true,
-		allAnswersEqual:  true,
-		allEchoID:        true,
-		seenNames:        make(map[string]struct{}, 64),
+		sched:           sched,
+		hasSched:        hasSched,
+		isWrite:         isWrite,
+		uuidSafeInView:  uuidSafeInView,
+		maxBytes:        maxBytes,
+		allHasData:      true,
+		allAnswersEqual: true,
+		allEchoID:       true,
+		seenNames:       make(map[string]struct{}, 64),
 	}
 }
 
 // uuidSafeNow depends ONLY on staging-immutable properties (in the staging
 // key or derived strictly from the full staged cohort) -- NEVER on view state
-// like OutsideTestView.
+// like OutsideTestView. Opt-in only (default false).
 func (b *shapeBucketBuilder) uuidSafeNow() bool {
-	if b.uuidUnsafeInView || b.hasOwnedByOpen {
+	if !b.uuidSafeInView || b.hasOwnedByOpen {
 		return false
 	}
 	if !b.isWrite {
@@ -675,36 +693,59 @@ func (b *shapeBucketBuilder) dropSlotHashes(p int, forSize bool) {
 	b.posPreferUUID[p] = false
 	b.posNotBareIDRefusable[p] = true
 	b.posUnclearRefusable[p] = false
+	b.posExactOnly[p] = false
 	b.posSafeClass[p] = shapeBucketSafeClassNone
 	if forSize {
 		b.posDroppedForSize[p] = true
 	} else {
 		b.posNonUUIDUnsafe[p] = true
 		b.posNotUnclearRefusable[p] = true
+		b.posNotExactOnly[p] = true
 	}
 }
 
-// dropLowestDistinctPositionsToFit sheds low-selectivity safe positions
-// (fewest distinct hash values first) whenever projectedBytes exceeds maxBytes,
-// keeping high-cardinality ID/email/UUID columns and staying Complete.
+func isShapeBucketExactOnlyEligible(slot ShapeBucketSlot) bool {
+	if slot.Class == ShapeBucketSlotUnsafe || slot.Class == ShapeBucketSlotDate {
+		return false
+	}
+	if isShapeBucketUnsafeFieldName(slot.FieldName) {
+		return false
+	}
+	if slot.IsNullOrAbsent {
+		return true
+	}
+	return !isShapeBucketRedactedSentinel(strings.TrimSpace(slot.Value))
+}
+
+// dropLowestDistinctPositionsToFit sheds write-only posExactOnly slots first,
+// then low-selectivity safe/unclear/UUID positions (fewest distinct hash values
+// first) whenever projectedBytes exceeds maxBytes, keeping high-cardinality
+// ID/email/UUID columns and staying Complete.
 func (b *shapeBucketBuilder) dropLowestDistinctPositionsToFit() bool {
 	for b.projectedBytes() > b.maxBytes {
 		bestP := -1
+		bestExactOnly := false
 		bestDistinct := math.MaxInt
 		bestLen := -1
 		for p := 0; p < b.numSlots; p++ {
 			if b.posIsDate[p] || len(b.posHashes[p]) == 0 {
 				continue
 			}
-			// Drop regular safe and opt-in unclear positions before UUID
-			// positions when cardinality ties; distinct count dominates first.
-			if b.posUnsafe[p] && !b.posPreferUUID[p] && !b.posUnclearRefusable[p] {
+			if b.posUnsafe[p] && !b.posPreferUUID[p] && !b.posUnclearRefusable[p] && !b.posExactOnly[p] {
 				continue
 			}
+			eo := b.posExactOnly[p]
 			d := len(b.posDistinct[p])
 			n := len(b.posHashes[p])
-			if bestP < 0 || d < bestDistinct || (d == bestDistinct && n > bestLen) || (d == bestDistinct && n == bestLen && p > bestP) {
+			better := bestP < 0
+			if !better && eo != bestExactOnly {
+				better = eo
+			} else if !better {
+				better = d < bestDistinct || (d == bestDistinct && n > bestLen) || (d == bestDistinct && n == bestLen && p > bestP)
+			}
+			if better {
 				bestP = p
+				bestExactOnly = eo
 				bestDistinct = d
 				bestLen = n
 			}
@@ -814,10 +855,14 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) bool 
 		b.posNotBareIDRefusable = make([]bool, nSlots)
 		b.posUnclearRefusable = make([]bool, nSlots)
 		b.posNotUnclearRefusable = make([]bool, nSlots)
+		b.posExactOnly = make([]bool, nSlots)
+		b.posNotExactOnly = make([]bool, nSlots)
+		b.posUnsafePresence = make([]bool, nSlots)
 		b.posSafeClass = make([]shapeBucketSlotSafeClass, nSlots)
 		b.posDroppedForSize = make([]bool, nSlots)
 		b.posIsDate = make([]bool, nSlots)
 		b.posSawUUID = make([]bool, nSlots)
+		b.posSawNonUUID = make([]bool, nSlots)
 		b.posNonUUIDUnsafe = make([]bool, nSlots)
 		b.posCaseSeen = make([]uint8, nSlots)
 		b.posHashes = make([][]uint64, nSlots)
@@ -880,11 +925,18 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) bool 
 			setDateAt(ord, recIdx, pd)
 			continue
 		}
-		if b.posDroppedForSize[p] || (b.posNonUUIDUnsafe[p] && !b.posUnclearRefusable[p]) {
+		if b.posDroppedForSize[p] || (b.posNonUUIDUnsafe[p] && !b.posUnclearRefusable[p] && !b.posExactOnly[p]) {
 			continue
 		}
-		if b.posUnsafe[p] && !b.posPreferUUID[p] && !b.posUnclearRefusable[p] {
+		if b.posUnsafe[p] && !b.posPreferUUID[p] && !b.posUnclearRefusable[p] && !b.posExactOnly[p] {
 			continue
+		}
+		if sl.Class == ShapeBucketSlotUnsafe {
+			b.dropSlotHashes(p, false)
+			continue
+		}
+		if isShapeBucketUnsafeFieldForPresence(sl) {
+			b.posUnsafePresence[p] = true
 		}
 		if !sl.IsNullOrAbsent {
 			mode := uint8(1)
@@ -902,11 +954,14 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) bool 
 		})
 		if sawUUID {
 			b.posSawUUID[p] = true
-			if !b.posNotBareIDRefusable[p] && !(safe && cls == shapeBucketSafeClassUUID) && !isShapeBucketBareRefusableID(sl) {
+			if !b.posNotBareIDRefusable[p] && (!safe || cls != shapeBucketSafeClassUUID) && !isShapeBucketBareRefusableID(sl) {
 				b.posNotBareIDRefusable[p] = true
 			}
 		} else {
 			b.posNotBareIDRefusable[p] = true
+			if !sl.IsNullOrAbsent {
+				b.posSawNonUUID[p] = true
+			}
 		}
 		if safe && !sawUUID && cls != shapeBucketSafeClassNone {
 			merged, okMerge := shapeBucketMergeCohortSafeClass(b.posSafeClass[p], cls)
@@ -921,22 +976,41 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) bool 
 			}
 		}
 		if !safe {
-			if sawUUID && !b.posNonUUIDUnsafe[p] && !b.posUnclearRefusable[p] {
+			if sawUUID && !b.posNonUUIDUnsafe[p] && !b.posUnclearRefusable[p] && !b.posExactOnly[p] {
 				// UUID-only downgrade: mark posUnsafe[p]=true so new UUIDs
 				// never falsely refuse, while retaining posPreferUUID[p]=true
 				// and keeping hashes so recorded UUIDs narrow to their own row
 				// on BOTH reads and writes.
 				b.posUnsafe[p] = true
 				b.posPreferUUID[p] = true
-			} else if !sawUUID && !b.posNotUnclearRefusable[p] && !b.posPreferUUID[p] && !b.posSawUUID[p] {
-				_, _, okUnclear, _ := classifyShapeBucketSlot(sl, ShapeBucketSlotSafeOpts{
-					UUIDSafeInView:      b.uuidSafeNow(),
-					AllowUnclearRefusal: true,
-				})
-				if okUnclear {
+			} else if !sawUUID && !b.posPreferUUID[p] && !b.posSawUUID[p] {
+				if !b.posNotUnclearRefusable[p] {
+					_, _, okUnclear, _ := classifyShapeBucketSlot(sl, ShapeBucketSlotSafeOpts{
+						UUIDSafeInView:      b.uuidSafeNow(),
+						AllowUnclearRefusal: true,
+					})
+					if okUnclear {
+						b.posUnsafe[p] = true
+						b.posNonUUIDUnsafe[p] = true
+						b.posUnclearRefusable[p] = true
+						b.posSafeClass[p] = shapeBucketSafeClassNone
+					} else if b.isWrite && !b.posNotExactOnly[p] && isShapeBucketExactOnlyEligible(sl) {
+						// Write-only exact presence: retain hashes solely for
+						// ProbeSlotValuePresence (e.g. weekday numbers/names)
+						// without affecting Query or read indexes.
+						b.posUnsafe[p] = true
+						b.posNonUUIDUnsafe[p] = true
+						b.posUnclearRefusable[p] = false
+						b.posNotUnclearRefusable[p] = true
+						b.posExactOnly[p] = true
+						b.posSafeClass[p] = shapeBucketSafeClassNone
+					} else {
+						b.dropSlotHashes(p, false)
+						continue
+					}
+				} else if b.isWrite && b.posExactOnly[p] && !b.posNotExactOnly[p] && isShapeBucketExactOnlyEligible(sl) {
 					b.posUnsafe[p] = true
 					b.posNonUUIDUnsafe[p] = true
-					b.posUnclearRefusable[p] = true
 					b.posSafeClass[p] = shapeBucketSafeClassNone
 				} else {
 					b.dropSlotHashes(p, false)
@@ -946,16 +1020,17 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) bool 
 				b.dropSlotHashes(p, false)
 				continue
 			}
-		} else if b.posUnclearRefusable[p] {
+		} else if b.posUnclearRefusable[p] || b.posExactOnly[p] {
 			if sawUUID {
-				// Mixing an earlier VerdictUnclear recording with a UUID or
-				// structured ID on slot p disables RefuseUnclear so UUID/ID
-				// traffic can never be falsely refused.
+				// Mixing an earlier VerdictUnclear/exact-only recording with a
+				// UUID or structured ID on slot p drops hashes so mixed slots
+				// stay Unknown and never falsely refuse.
 				b.dropSlotHashes(p, false)
 				continue
 			}
-			// Earlier recordings were VerdictUnclear; keep posUnsafe[p]=true
-			// and continue recording hashes so RefuseUnclear stays complete.
+			// Earlier recordings were VerdictUnclear or exact-only; keep
+			// posUnsafe[p]=true and continue recording hashes so RefuseUnclear
+			// / ProbeSlotValuePresence stays complete.
 			b.posSafeClass[p] = shapeBucketSafeClassNone
 		}
 		h, ok := CanonicalShapeBucketHash(sl)
@@ -1015,6 +1090,7 @@ func (b *shapeBucketBuilder) finalize(complete, truncated bool) *ShapeBucketInde
 			AllAnswersHaveData: true,
 			AllEchoID:          true,
 			UUIDSafeInView:     b.uuidSafeNow(),
+			IsWrite:            b.isWrite,
 			NumRecs:            0,
 			estBytes:           0,
 		}
@@ -1051,11 +1127,12 @@ func (b *shapeBucketBuilder) finalize(complete, truncated bool) *ShapeBucketInde
 	}
 
 	for p := 0; p < b.numSlots; p++ {
-		keepHashes := !b.posUnsafe[p] || b.posPreferUUID[p] || b.posUnclearRefusable[p]
+		keepHashes := !b.posUnsafe[p] || b.posPreferUUID[p] || b.posUnclearRefusable[p] || b.posExactOnly[p]
 		if !keepHashes || b.posIsDate[p] || len(b.posHashes[p]) == 0 {
 			b.posHashes[p] = nil
 			b.posRecIdxs[p] = nil
 			b.posUnclearRefusable[p] = false
+			b.posExactOnly[p] = false
 			continue
 		}
 		if b.posCaseSeen[p] == 2 {
@@ -1136,6 +1213,31 @@ func (b *shapeBucketBuilder) finalize(complete, truncated bool) *ShapeBucketInde
 			break
 		}
 	}
+	var posExactOnly []bool
+	if b.isWrite {
+		for _, v := range b.posExactOnly {
+			if v {
+				posExactOnly = b.posExactOnly
+				break
+			}
+		}
+	}
+	var posMixed []bool
+	for p := 0; p < b.numSlots; p++ {
+		if b.posSawUUID[p] && b.posSawNonUUID[p] {
+			if posMixed == nil {
+				posMixed = make([]bool, b.numSlots)
+			}
+			posMixed[p] = true
+		}
+	}
+	var posUnsafePresence []bool
+	for _, v := range b.posUnsafePresence {
+		if v {
+			posUnsafePresence = b.posUnsafePresence
+			break
+		}
+	}
 	var posSafeClass []shapeBucketSlotSafeClass
 	for _, v := range b.posSafeClass {
 		if v != shapeBucketSafeClassNone {
@@ -1160,6 +1262,7 @@ func (b *shapeBucketBuilder) finalize(complete, truncated bool) *ShapeBucketInde
 		AllEchoID:           b.allEchoID,
 		HasOwnedByOpenTest:  b.hasOwnedByOpen,
 		UUIDSafeInView:      uuidSafe,
+		IsWrite:             b.isWrite,
 		NumSlots:            b.numSlots,
 		NumRecs:             len(recs),
 		baseUnixSec:         b.baseUnix,
@@ -1170,6 +1273,9 @@ func (b *shapeBucketBuilder) finalize(complete, truncated bool) *ShapeBucketInde
 		posPreferUUID:       posPreferUUID,
 		posBareIDRefusable:  posBareIDRefusable,
 		posUnclearRefusable: posUnclearRefusable,
+		posExactOnly:        posExactOnly,
+		posMixed:            posMixed,
+		posUnsafePresence:   posUnsafePresence,
 		posSafeClass:        posSafeClass,
 		posDroppedForSize:   posDroppedForSize,
 		posIsDate:           b.posIsDate,
@@ -1289,7 +1395,7 @@ func runShapeBucketBuildPass(
 	if cfg.Stats != nil {
 		cfg.Stats.Builds.Add(1)
 	}
-	builder := newShapeBucketBuilder(base, cfg.IsWrite, cfg.UUIDUnsafeInView, maxBytes)
+	builder := newShapeBucketBuilder(base, cfg.IsWrite, cfg.UUIDSafeInView, maxBytes)
 	revBefore, hasRevBefore := OutsidePoolRevision(base, cfg.Kind)
 	if hasRevBefore && !KeptGeneration(revBefore) {
 		// Outside pool swap in progress (RestagedGeneration / Elsewhere):

@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
@@ -75,12 +76,22 @@ type ShapeBucketQueryOpts struct {
 	HasCurPause      bool
 	PresentPauseOnly bool
 	ExcludeOutside   bool
+	// BeforeFirstTest marks an app-start query before the first test begins.
+	// Callers must set BeforeFirstTest explicitly (never inferred from
+	// CurPause == 0, because Test 1 also observes CurPause == 0 while open).
+	// When true, opt-in UUIDSafeInView and RefuseUnknownUUID are ignored so
+	// boot-generated instance UUIDs are never refused at app start.
+	BeforeFirstTest bool
 	// RefuseUnclear opts into refusing VerdictUnclear positions (default Off).
 	RefuseUnclear ShapeBucketRefuseUnclearMode
 	// RefuseUnknownUUID opts into refusing unknown UUIDs on posPreferUUID
 	// positions when idx.AllAnswersHaveData is true (for example, open-test
 	// data-bearing writes sharing a staging-scoped D2 write index).
 	RefuseUnknownUUID bool
+	// AllowReadPresence opts a read index into ProbeSlotValuePresence ONLY for
+	// parsers that already refuse that read class on the slow path (never for
+	// parsers where the release answers such reads). Ignored by Query.
+	AllowReadPresence bool
 	// BaseDynamicOpts supplies shared-judge options (such as IsKnownValue,
 	// RecClearCount, LiveClearCount, MockReplay) for per-distinct-value date
 	// refusal checks and raw/embedded date fallback evaluation.
@@ -250,7 +261,7 @@ func (idx *ShapeBucketIndex) Query(liveSlots []ShapeBucketSlot, opts ShapeBucket
 					out = append(out, ri)
 				}
 			}
-			return idx.finalizeSmallCandidates(out, liveSlots, opts, resolved.bucketSig, resolved.ownedByRecordedUUID)
+			return idx.finalizeSmallCandidates(out, liveSlots, opts, resolved.bucketSig, resolved.ownedByRecordedUUID, resolved.preferredUnclear)
 		}
 		if len(idx.undecidedRecs) == 0 && idx.datesAllDifferent(nil, true, liveSlots, opts) {
 			return ShapeBucketQueryResult{
@@ -300,7 +311,7 @@ func (idx *ShapeBucketIndex) Query(liveSlots []ShapeBucketSlot, opts ShapeBucket
 				all = append(all, uint32(i))
 			}
 		}
-		return idx.finalizeSmallCandidates(all, liveSlots, opts, resolved.bucketSig, resolved.ownedByRecordedUUID)
+		return idx.finalizeSmallCandidates(all, liveSlots, opts, resolved.bucketSig, resolved.ownedByRecordedUUID, resolved.preferredUnclear)
 	}
 
 	raw := resolved.cands
@@ -381,13 +392,14 @@ func (idx *ShapeBucketIndex) Query(liveSlots []ShapeBucketSlot, opts ShapeBucket
 			out = append(out, ri)
 		}
 	}
-	return idx.finalizeSmallCandidates(out, liveSlots, opts, resolved.bucketSig, resolved.ownedByRecordedUUID)
+	return idx.finalizeSmallCandidates(out, liveSlots, opts, resolved.bucketSig, resolved.ownedByRecordedUUID, resolved.preferredUnclear)
 }
 
 type shapeBucketWholeSetResolution struct {
 	wholeSetEmpty       bool
 	allRecs             bool
 	cands               []uint32
+	preferredUnclear    []uint32
 	bucketSig           [32]byte
 	ownedByRecordedUUID bool
 }
@@ -412,12 +424,17 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 	case ShapeBucketRefuseUnclearOnlyWithChangedDate:
 		allowUnclear = idx.hasChangedCalendarDateInWholeSet(idx.parseLiveDates(liveSlots))
 	}
+	beforeFirst := opts.BeforeFirstTest
+	uuidSafeAtQuery := idx.UUIDSafeInView && !beforeFirst
 	if allowUnclear {
 		_, _ = sigH.Write([]byte{'R', 1})
 	} else {
 		_, _ = sigH.Write([]byte{'R', 0})
 	}
-	if opts.RefuseUnknownUUID {
+	if beforeFirst {
+		_, _ = sigH.Write([]byte{'B', 1})
+	}
+	if opts.RefuseUnknownUUID && !beforeFirst {
 		_, _ = sigH.Write([]byte{'K', 1})
 	}
 
@@ -438,7 +455,7 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 		liveSl := liveSlots[p]
 		if !isUnclearRefusable {
 			_, liveCls, safe, _ := classifyShapeBucketSlot(liveSl, ShapeBucketSlotSafeOpts{
-				UUIDSafeInView: idx.UUIDSafeInView,
+				UUIDSafeInView: uuidSafeAtQuery,
 			})
 			if !safe {
 				continue
@@ -459,7 +476,7 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 			// and slots.go (never UUIDs, wrapped IDs, runtime numeric/clock
 			// fields, compact datetimes, fractional epochs, JWTs, or tokens).
 			_, _, okUnclear, sawUUID := classifyShapeBucketSlot(liveSl, ShapeBucketSlotSafeOpts{
-				UUIDSafeInView:      idx.UUIDSafeInView,
+				UUIDSafeInView:      uuidSafeAtQuery,
 				AllowUnclearRefusal: true,
 			})
 			if !okUnclear || sawUUID {
@@ -511,9 +528,14 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 	}
 	var uuidHits []uuidProbeHit
 	var uuidMissPositions []int
-	if idx.posPreferUUID != nil {
-		for p := 0; p < idx.NumSlots && p < len(idx.posPreferUUID) && p < len(liveSlots); p++ {
-			if !idx.posPreferUUID[p] {
+	probePreferUUID := idx.posPreferUUID != nil || (beforeFirst && idx.UUIDSafeInView && idx.posSafeClass != nil)
+	if probePreferUUID {
+		for p := 0; p < idx.NumSlots && p < len(liveSlots); p++ {
+			isPrefer := idx.posPreferUUID != nil && p < len(idx.posPreferUUID) && idx.posPreferUUID[p]
+			isAppStartSafeUUID := beforeFirst && idx.UUIDSafeInView &&
+				idx.posSafeClass != nil && p < len(idx.posSafeClass) &&
+				idx.posSafeClass[p] == shapeBucketSafeClassUUID
+			if !isPrefer && !isAppStartSafeUUID {
 				continue
 			}
 			liveSl := liveSlots[p]
@@ -535,6 +557,7 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 				continue
 			}
 			canRefuseBareID := opts.RefuseUnknownUUID &&
+				!beforeFirst &&
 				idx.AllAnswersHaveData &&
 				!idx.HasOwnedByOpenTest &&
 				idx.posBareIDRefusable != nil &&
@@ -564,6 +587,15 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 				uuidMissPositions = append(uuidMissPositions, p)
 			}
 		}
+	}
+
+	// Preferential unclear-value ranking (when RefuseUnclear is off): a HIT on
+	// posUnclearRefusable (NEVER posExactOnly) is a PURE PREFERENCE, NEVER a
+	// cut. Base candidates stay identical to 7400f5029f so an unclear hit alone
+	// never yields NoneVisible, NoneInPresentPause, AllSpent, or NeverRecorded.
+	var preferredUnclear []uint32
+	if !allowUnclear {
+		preferredUnclear = idx.preferredUnclearRecs(liveSlots)
 	}
 
 	writeUnknownUUIDs := func() {
@@ -596,6 +628,7 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 				copy(bsig[:], sigH.Sum(nil))
 				return shapeBucketWholeSetResolution{
 					cands:               narrowed,
+					preferredUnclear:    preferredUnclear,
 					bucketSig:           bsig,
 					ownedByRecordedUUID: true,
 				}
@@ -648,6 +681,7 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 				copy(bsig[:], sigH.Sum(nil))
 				return shapeBucketWholeSetResolution{
 					cands:               bareNarrowed,
+					preferredUnclear:    preferredUnclear,
 					bucketSig:           bsig,
 					ownedByRecordedUUID: true,
 				}
@@ -660,8 +694,9 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 		var bsig [32]byte
 		copy(bsig[:], sigH.Sum(nil))
 		return shapeBucketWholeSetResolution{
-			allRecs:   true,
-			bucketSig: bsig,
+			allRecs:          true,
+			preferredUnclear: preferredUnclear,
+			bucketSig:        bsig,
 		}
 	}
 
@@ -754,9 +789,64 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 	copy(bsig[:], sigH.Sum(nil))
 	return shapeBucketWholeSetResolution{
 		cands:               cur,
+		preferredUnclear:    preferredUnclear,
 		bucketSig:           bsig,
 		ownedByRecordedUUID: ownedByUUID,
 	}
+}
+
+// preferredUnclearRecs returns the sorted recIdxs matching every hitting
+// posUnclearRefusable slot (NEVER posExactOnly, NEVER unsafe/runtime/measured
+// fields). Used strictly as a preference ahead of the base candidate list,
+// never as a cut or refusal.
+func (idx *ShapeBucketIndex) preferredUnclearRecs(liveSlots []ShapeBucketSlot) []uint32 {
+	if idx == nil || idx.posUnclearRefusable == nil {
+		return nil
+	}
+	var hitSlices [][]uint32
+	for p := 0; p < idx.NumSlots && p < len(idx.posUnclearRefusable) && p < len(liveSlots); p++ {
+		if !idx.posUnclearRefusable[p] || idx.posIsDate[p] || !idx.posUnsafe[p] {
+			continue
+		}
+		if idx.posPreferUUID != nil && p < len(idx.posPreferUUID) && idx.posPreferUUID[p] {
+			continue
+		}
+		liveSl := liveSlots[p]
+		if liveSl.IsNullOrAbsent || liveSl.Class == ShapeBucketSlotUnsafe || liveSl.Class == ShapeBucketSlotDate {
+			continue
+		}
+		if isShapeBucketUnsafeFieldName(liveSl.FieldName) ||
+			dynamicval.IsMeasuredEqualValue(liveSl.FieldName, liveSl.Value) ||
+			dynamicval.IsAppMintedOrRuntimeBucketValue(liveSl.FieldName, liveSl.Value) {
+			continue
+		}
+		if p >= len(idx.posIndexes) || len(idx.posIndexes[p].hashes) == 0 {
+			continue
+		}
+		h, ok := idx.canonicalQuerySlotHash(p, liveSl)
+		if !ok {
+			continue
+		}
+		pi := &idx.posIndexes[p]
+		lo, hi := findHashRange(pi.hashes, h)
+		if lo < hi {
+			hitSlices = append(hitSlices, pi.recIdxs[lo:hi])
+		}
+	}
+	if len(hitSlices) == 0 {
+		return nil
+	}
+	if len(hitSlices) == 1 {
+		return hitSlices[0]
+	}
+	sort.Slice(hitSlices, func(i, j int) bool {
+		return len(hitSlices[i]) < len(hitSlices[j])
+	})
+	cur := hitSlices[0]
+	for i := 1; i < len(hitSlices) && len(cur) > 0; i++ {
+		cur = intersectSortedUint32(cur, hitSlices[i])
+	}
+	return cur
 }
 
 type shapeBucketVisCounts struct {
@@ -1070,10 +1160,11 @@ func (idx *ShapeBucketIndex) finalizeSmallCandidates(
 	opts ShapeBucketQueryOpts,
 	bucketSig [32]byte,
 	ownedByUUID bool,
+	preferredUnclear []uint32,
 ) ShapeBucketQueryResult {
 	liveDates := idx.parseLiveDates(liveSlots)
 	if len(cands) > 1 {
-		idx.sortCandidatesInPlace(cands, liveDates, opts)
+		idx.sortCandidatesInPlace(cands, liveDates, opts, preferredUnclear)
 	}
 	return ShapeBucketQueryResult{
 		Status:              ShapeBucketQueryMatched,
@@ -1210,12 +1301,14 @@ func (idx *ShapeBucketIndex) pauseTierOf(recIdx uint32, opts ShapeBucketQueryOpt
 }
 
 // sortCandidatesInPlace orders candidates strictly by:
+//  0. unclear-value preference hit (0 = in preferredUnclear, 1 = other; pure
+//     preference, never drops any candidate from cands)
 //  1. login tier (same known > unknown > other known -- login before zone!)
 //  2. ClockDateZoneRank over CHANGED dates only (known 0 > other 1 > mismatch 2)
 //  3. present pause first
 //  4. equal-date tie-break (fewer non-equal dates / more equal dates wins ties)
 //  5. recorded order (recIdx)
-func (idx *ShapeBucketIndex) sortCandidatesInPlace(cands []uint32, liveDates []ShapeBucketParsedDate, opts ShapeBucketQueryOpts) {
+func (idx *ShapeBucketIndex) sortCandidatesInPlace(cands []uint32, liveDates []ShapeBucketParsedDate, opts ShapeBucketQueryOpts, preferredUnclear []uint32) {
 	if len(cands) <= 1 {
 		return
 	}
@@ -1227,15 +1320,20 @@ func (idx *ShapeBucketIndex) sortCandidatesInPlace(cands []uint32, liveDates []S
 	if len(liveDates) > 0 && !opts.Now.IsZero() {
 		rankMemo = make(map[dateRankMemoKey]uint8, 16)
 	}
+	hasPref := len(preferredUnclear) > 0
 	buf := make([]scored, len(cands))
 	for i, ri := range cands {
+		var pref uint64
+		if hasPref && !containsSortedUint32(preferredUnclear, ri) {
+			pref = 1
+		}
 		lt := uint64(idx.loginTierOf(ri, opts.LoginHash))
 		dz, nonEq := idx.candidateDateScore(ri, liveDates, opts, rankMemo)
 		pt := uint64(idx.pauseTierOf(ri, opts))
-		// Pack (loginTier:2 | dzRank:2 | pauseTier:1 | nonEqualDates:4 | recIdx:32).
+		// Pack (preferUnclear:1 | loginTier:2 | dzRank:2 | pauseTier:1 | nonEqualDates:4 | recIdx:32).
 		buf[i] = scored{
 			recIdx: ri,
-			key:    (lt << 39) | (uint64(dz) << 37) | (pt << 36) | (uint64(nonEq) << 32) | uint64(ri),
+			key:    (pref << 41) | (lt << 39) | (uint64(dz) << 37) | (pt << 36) | (uint64(nonEq) << 32) | uint64(ri),
 		}
 	}
 	sort.Slice(buf, func(i, j int) bool {
@@ -1244,6 +1342,11 @@ func (idx *ShapeBucketIndex) sortCandidatesInPlace(cands []uint32, liveDates []S
 	for i := range buf {
 		cands[i] = buf[i].recIdx
 	}
+}
+
+func containsSortedUint32(sorted []uint32, target uint32) bool {
+	i := sort.Search(len(sorted), func(j int) bool { return sorted[j] >= target })
+	return i < len(sorted) && sorted[i] == target
 }
 
 func liveDateDayDistanceHash(liveDates []ShapeBucketParsedDate, now time.Time, appZone *time.Location) (uint64, int32) {
@@ -1311,6 +1414,176 @@ func (idx *ShapeBucketIndex) ProbeDateDayRangeComplete(slotPos int, minDay, maxD
 func (idx *ShapeBucketIndex) ProbeDateDayRange(slotPos int, minDay, maxDay int32) []uint32 {
 	out, _ := idx.ProbeDateDayRangeComplete(slotPos, minDay, maxDay)
 	return out
+}
+
+// ShapeBucketSlotPresenceState reports whether a live slot's canonical value
+// appears in at least one recording of a write ShapeBucketIndex.
+type ShapeBucketSlotPresenceState uint8
+
+const (
+	// ShapeBucketSlotPresenceUnknown means presence cannot be proved for this
+	// slot (read index, incomplete/truncated/variable-arity index, undecided
+	// recordings present, date slot, dropped for size, unsafe or mixed slot, or
+	// non-hashable live value). Callers MUST treat Unknown conservatively.
+	ShapeBucketSlotPresenceUnknown ShapeBucketSlotPresenceState = iota
+	// ShapeBucketSlotPresencePresent means at least one recording of this shape
+	// carries this slot's canonical value.
+	ShapeBucketSlotPresencePresent
+	// ShapeBucketSlotPresenceAbsent means every recording of this shape was
+	// hashed on this slot and zero recordings carry the live slot's value.
+	ShapeBucketSlotPresenceAbsent
+)
+
+// ShapeBucketSlotPresenceResult is the write-only per-slot presence verdict
+// returned by ProbeSlotValuePresence.
+type ShapeBucketSlotPresenceResult struct {
+	// Usable is true when idx is a complete, fixed-arity, non-empty write index
+	// with zero undecided recordings and len(liveSlots) == idx.NumSlots.
+	Usable bool
+	// States holds one tri-state presence verdict per live slot p.
+	States []ShapeBucketSlotPresenceState
+	// RepresentativeRecIdx identifies one recording of this shape (preferring
+	// matching login and pause/visibility opts when present, else rec 0) so a
+	// write caller can hydrate at most one recording to check differing slots
+	// against the shared admit list.
+	RepresentativeRecIdx uint32
+	HasRepresentative    bool
+}
+
+func isShapeBucketWrappedSessionField(fieldName string) bool {
+	if fieldName == "" {
+		return false
+	}
+	low := strings.ToLower(strings.TrimSpace(fieldName))
+	if idx := strings.LastIndexAny(low, "./:"); idx >= 0 && idx+1 < len(low) {
+		low = low[idx+1:]
+	}
+	switch low {
+	case "session_id", "session-id", "sessionid", "sid":
+		return true
+	}
+	return false
+}
+
+// isShapeBucketUnsafeFieldForPresence reports whether slot carries an unsafe
+// field name that must stay Unknown in ProbeSlotValuePresence. Explicit
+// session-key fields (session_id / session-id / sessionid / sid) carrying a
+// wrapped structured ID (e.g. sess:<uuid>) are exempted; bare UUIDs and all
+// other unsafe fields (trace_id, span_id, request_id, nonce, token,
+// idempotency_key, authorization, correlation headers) stay Unknown.
+func isShapeBucketUnsafeFieldForPresence(slot ShapeBucketSlot) bool {
+	if !isShapeBucketUnsafeFieldName(slot.FieldName) {
+		return false
+	}
+	if isShapeBucketWrappedSessionField(slot.FieldName) && !slot.IsNullOrAbsent {
+		trimmed := strings.TrimSpace(slot.Value)
+		if !dynamicval.IsBareStructuredID(trimmed) && dynamicval.IsWrappedOrBareStructuredID(trimmed) {
+			return false
+		}
+	}
+	return true
+}
+
+// ProbeSlotValuePresence reports, per slot, whether each live value appears in
+// at least one recording of the indexed shape (Present / Absent / Unknown) in
+// O(log N) RAM with zero disk I/O.
+//
+// By default this runs on WRITE indexes only: calling it on a read index
+// (!idx.IsWrite) returns Usable=false with all slots Unknown unless the caller
+// explicitly opts in via opts.AllowReadPresence (strictly for parsers that
+// already refuse that read class on the slow path).
+// Slots that are dates, dropped for size, marked unsafe, carry unsafe field
+// names (except wrapped session IDs on session_id/sid), are mixed (case
+// sensitivity or UUID mixed with non-UUID), or are non-hashable always return
+// Unknown.
+func (idx *ShapeBucketIndex) ProbeSlotValuePresence(
+	liveSlots []ShapeBucketSlot,
+	opts ShapeBucketQueryOpts,
+) ShapeBucketSlotPresenceResult {
+	states := make([]ShapeBucketSlotPresenceState, len(liveSlots))
+	if idx == nil || (!idx.IsWrite && !opts.AllowReadPresence) || !idx.Complete || idx.Truncated || idx.HasVariableArity ||
+		idx.NumRecs == 0 || len(idx.undecidedRecs) > 0 || len(liveSlots) != idx.NumSlots {
+		return ShapeBucketSlotPresenceResult{States: states}
+	}
+
+	repIdx, hasRep := idx.pickPresenceRepresentative(opts)
+	for p := 0; p < idx.NumSlots; p++ {
+		if idx.posIsDate != nil && p < len(idx.posIsDate) && idx.posIsDate[p] {
+			continue
+		}
+		if idx.posDroppedForSize != nil && p < len(idx.posDroppedForSize) && idx.posDroppedForSize[p] {
+			continue
+		}
+		if idx.posMixed != nil && p < len(idx.posMixed) && idx.posMixed[p] {
+			continue
+		}
+		if idx.posUnsafePresence != nil && p < len(idx.posUnsafePresence) && idx.posUnsafePresence[p] {
+			continue
+		}
+		if p >= len(idx.posIndexes) {
+			continue
+		}
+		pi := &idx.posIndexes[p]
+		// Only declare Present/Absent when EVERY recording of this shape
+		// contributed a hash to slot p.
+		if len(pi.hashes) != idx.NumRecs {
+			continue
+		}
+		liveSl := liveSlots[p]
+		if liveSl.Class == ShapeBucketSlotUnsafe || liveSl.Class == ShapeBucketSlotDate {
+			continue
+		}
+		if isShapeBucketUnsafeFieldForPresence(liveSl) {
+			continue
+		}
+		if !liveSl.IsNullOrAbsent && isShapeBucketRedactedSentinel(strings.TrimSpace(liveSl.Value)) {
+			continue
+		}
+		h, ok := idx.canonicalQuerySlotHash(p, liveSl)
+		if !ok {
+			continue
+		}
+		lo, hi := findHashRange(pi.hashes, h)
+		if lo < hi {
+			states[p] = ShapeBucketSlotPresencePresent
+		} else {
+			states[p] = ShapeBucketSlotPresenceAbsent
+		}
+	}
+
+	return ShapeBucketSlotPresenceResult{
+		Usable:               true,
+		States:               states,
+		RepresentativeRecIdx: repIdx,
+		HasRepresentative:    hasRep,
+	}
+}
+
+func (idx *ShapeBucketIndex) pickPresenceRepresentative(opts ShapeBucketQueryOpts) (uint32, bool) {
+	if idx == nil || idx.NumRecs == 0 {
+		return 0, false
+	}
+	var (
+		hasOptMatch bool
+		optMatchIdx uint32
+	)
+	for i := 0; i < idx.NumRecs; i++ {
+		ri := uint32(i)
+		if !idx.recMatchesOpts(ri, opts) {
+			continue
+		}
+		if opts.LoginHash == 0 || idx.recs[ri].LoginHash == opts.LoginHash {
+			return ri, true
+		}
+		if !hasOptMatch {
+			hasOptMatch = true
+			optMatchIdx = ri
+		}
+	}
+	if hasOptMatch {
+		return optMatchIdx, true
+	}
+	return 0, true
 }
 
 func findHashRange(hashes []uint64, target uint64) (lo, hi int) {
