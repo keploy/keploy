@@ -420,6 +420,7 @@ func TestSharedKeyedDiskLoad_GiantWalkDoesNotFloodKeeper(t *testing.T) {
 		const total = 160 // 160 * ~32 KiB incompressible => > 8 MiB maxWholeWalkKeeperBytes
 		for i := range total {
 			mk := makeCommonStoreMock(fmt.Sprintf("giant-b-%03d", i), models.HTTP, base.Add(time.Duration(i)*time.Millisecond), "/giant-bytes-key", 32<<10)
+			mk.Spec.HTTPReq.Method = "GET"
 			mk.Spec.HTTPReq.URL = url
 			if err := disk.Add(mk); err != nil {
 				t.Fatalf("Add %d: %v", i, err)
