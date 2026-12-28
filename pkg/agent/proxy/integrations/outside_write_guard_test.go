@@ -2571,4 +2571,122 @@ func TestDecideOutsideChangedCallStreamWithFallback_MidStreamClaimFlipRetries(t 
 			})
 		}
 	})
+
+	t.Run("filler_before_used_fitting_repeats_fitting_without_stealing_filler", func(t *testing.T) {
+		db := newStubOutsideWriteDB(sched, 0, true, true)
+		filler0 := makeGenericMock("filler-000", base.Add(10*time.Millisecond), "")
+		filler1 := makeGenericMock("filler-001", base.Add(20*time.Millisecond), "")
+		fit0 := makeGenericMock("fit-00", base.Add(30*time.Millisecond), "")
+		db.markUsed(fit0.Name)
+		isUsed := func(m *models.Mock) bool { return db.IsRecordingUsed(m) }
+		tierOf := func(m *models.Mock) int {
+			f := m.Name == fit0.Name
+			u := isUsed(m)
+			switch {
+			case f && !u:
+				return 0
+			case f && u:
+				return 1
+			case !u:
+				return 2
+			default:
+				return 3
+			}
+		}
+		req := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey:     "shape:filler-before-used-fit",
+			AnswerKind:   OutsideAnswerKindAerospike,
+			Diffs:        diffDiff,
+			MockOf:       func(m *models.Mock) *models.Mock { return m },
+			IsUsed:       isUsed,
+			Fits:         func(m *models.Mock) bool { return m.Name == fit0.Name },
+			AnswerFields: plainOKFields,
+		}
+		admitCalls := 0
+		fb := OutsideReleasedFallback[*models.Mock]{
+			Better: func(cand, best *models.Mock) bool {
+				ct, bt := tierOf(cand), tierOf(best)
+				if ct != bt {
+					return ct < bt
+				}
+				return cand.Spec.ReqTimestampMock.Before(best.Spec.ReqTimestampMock)
+			},
+			AdmitAndMark: func(OutsidePauseDecision[*models.Mock]) bool {
+				admitCalls++
+				return true
+			},
+		}
+		passes := 0
+		dec, err := DecideOutsideChangedCallStreamWithFallback(db, false, req, fb, func(add func(*models.Mock)) error {
+			passes++
+			// Unused non-fitting fillers arrive before the already-used fitting
+			// recording (matching both stream order and post-stream resident re-feed).
+			add(filler0)
+			add(filler1)
+			add(fit0)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if dec.Mock == nil || dec.Mock.Name != fit0.Name || admitCalls != 0 || passes != 1 {
+			t.Fatalf("expected single-pass repeat of used fit-00 without stealing filler: mock=%v admitCalls=%d passes=%d", dec.Mock, admitCalls, passes)
+		}
+		if db.IsRecordingUsed(filler0) || db.IsRecordingUsed(filler1) {
+			t.Fatalf("non-fitting filler was wrongly marked used")
+		}
+	})
+
+	t.Run("cross_pause_fallback_mid_stream_flip_never_marks_other_pause", func(t *testing.T) {
+		// Current pause is 1, while both fitting recordings belong to pause 2.
+		// Even if p2-a flips to used mid-stream, pickedOtherPauseFit must keep
+		// skipMark intact with 0 AdmitAndMark calls so p2-b stays unclaimed.
+		db := newStubOutsideWriteDB(sched, 1, true, false)
+		p2a := makeGenericMock("p2-a", base.Add(20*time.Minute), "")
+		p2b := makeGenericMock("p2-b", base.Add(20*time.Minute+5*time.Millisecond), "")
+		isUsed := func(m *models.Mock) bool { return db.IsRecordingUsed(m) }
+		req := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey:     "shape:cross-pause-flip",
+			AnswerKind:   OutsideAnswerKindAerospike,
+			Diffs:        diffDiff,
+			MockOf:       func(m *models.Mock) *models.Mock { return m },
+			IsUsed:       isUsed,
+			Fits:         func(*models.Mock) bool { return true },
+			AnswerFields: plainOKFields,
+		}
+		admitCalls := 0
+		fb := OutsideReleasedFallback[*models.Mock]{
+			Better: betterByUnusedThenTime(isUsed),
+			AdmitAndMark: func(dec OutsidePauseDecision[*models.Mock]) bool {
+				admitCalls++
+				if dec.Mock != nil {
+					db.markUsed(dec.Mock.Name)
+				}
+				return true
+			},
+		}
+		passes := 0
+		dec, err := DecideOutsideChangedCallStreamWithFallback(db, false, req, fb, func(add func(*models.Mock)) error {
+			passes++
+			add(p2a)
+			add(p2b)
+			if passes == 1 {
+				// Simulate concurrent caller marking p2-a mid-stream.
+				db.markUsed(p2a.Name)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if dec.Action != OutsidePauseFallbackReleased || dec.Mock == nil || dec.Mock.Name != p2a.Name {
+			t.Fatalf("expected unmarked cross-pause repeat of p2-a: action=%v mock=%v", dec.Action, dec.Mock)
+		}
+		if admitCalls != 0 || passes != 1 {
+			t.Fatalf("expected 0 AdmitAndMark calls and 1 pass on cross-pause flip: admitCalls=%d passes=%d", admitCalls, passes)
+		}
+		if db.IsRecordingUsed(p2b) {
+			t.Fatalf("other pause recording p2-b was wrongly marked used")
+		}
+	})
 }

@@ -2273,7 +2273,7 @@ func DecideOutsideChangedCallStreamWithFallback[T any](
 						hasBestReleased = true
 						bestReleasedWasUnused = !candUsed
 						bestReleasedFits = candFits
-					} else if (!candUsed || !bestReleasedWasUnused) && fb.Better(cand, bestReleased) {
+					} else if ((!candUsed || !bestReleasedWasUnused) || (candFits && !bestReleasedFits)) && fb.Better(cand, bestReleased) {
 						prevMk := req.MockOf(bestReleased)
 						sameAsBest := mk.Name != "" && prevMk != nil && prevMk.Name == mk.Name
 						bestReleased = cand
@@ -2419,10 +2419,10 @@ func DecideOutsideChangedCallStreamWithFallback[T any](
 				} else if hasBestFittingReleased {
 					dec.Candidate = bestFittingReleased
 					dec.Mock = req.MockOf(bestFittingReleased)
-					pickedWasUnused = bestFittingWasUnused
 					if col != nil && col.totalCount >= 2 && hasSchedule {
 						pickedOtherPauseFit = true
 					}
+					pickedWasUnused = bestFittingWasUnused && !pickedOtherPauseFit
 				}
 			} else {
 				pickReleased()
@@ -2486,7 +2486,7 @@ func DecideOutsideChangedCallStreamWithFallback[T any](
 			// remain.
 			alreadyUsed := isUsedCand(dec.Candidate, dec.Mock)
 			if (dec.Action == OutsidePauseAsToday || dec.Action == OutsidePauseFallbackReleased) &&
-				alreadyUsed && pickedWasUnused {
+				alreadyUsed && pickedWasUnused && !pickedOtherPauseFit {
 				if won, ok := tryClaimBufferedUnused(dec.Mock.Name); ok {
 					return won, nil
 				}
