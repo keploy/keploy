@@ -3,6 +3,7 @@ package generic_test
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1157,5 +1158,283 @@ func TestGenericAndSQLServer_AnsweredRecordingAlwaysInGetConsumedMocks(t *testin
 				}
 			})
 		}
+	}
+}
+
+// TestSQLServer_EverydayCell_TwoWindows_OpenTest_NoPauseOrT1Leak verifies
+// INBOX 17:10 #2 / 16:58 #3 / 17:05: with Test 1 closed (own T1 rows), Pause 1
+// (small 1 row or big 300 rows), and Test 2 open (7 own reads T2_R + 3 own
+// writes T2_W), 8 live reads with new UUID + today (both L=0 no list and L=1
+// JSON list) serve Test 2's 7 own rows first and call 8 repeats a T2_R row
+// (or refuses) -- NEVER leaking PAUSE_R(1500001) or T1_R -- while a recorded
+// pause UUID still returns its own PAUSE_R row.
+func TestSQLServer_EverydayCell_TwoWindows_OpenTest_NoPauseOrT1Leak(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	recTS := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	liveNow := recTS.Add(24 * time.Hour)
+
+	mkRead := func(id, day string, withList bool) []byte {
+		if !withList {
+			return buildTDSPauseRPC(
+				"SELECT value FROM own WHERE id = @p1 AND day = @p2",
+				"@p1 nvarchar(4000),@p2 nvarchar(4000)",
+				[]string{"@p1", "@p2"},
+				[]string{id, day},
+			)
+		}
+		var lb strings.Builder
+		lb.WriteString(`{"id":`)
+		fmt.Fprintf(&lb, "%q", id)
+		lb.WriteString(`,"items":[`)
+		for j := 0; j < 20; j++ {
+			if j > 0 {
+				lb.WriteByte(',')
+			}
+			fmt.Fprintf(&lb, `{"sku":"sku-%02d","qty":%d}`, j, (j%5)+1)
+		}
+		lb.WriteString(`]}`)
+		payload := lb.String()
+		return buildTDSPauseRPC(
+			"SELECT value FROM own WHERE day = @p1 AND payload = @p2",
+			"@p1 nvarchar(4000),@p2 nvarchar(4000)",
+			[]string{"@p1", "@p2"},
+			[]string{day, payload},
+		)
+	}
+	mkUUID := func(prefix string, n int) string {
+		return fmt.Sprintf("%s-5e6f-4a7b-8c9d-%012x", prefix, 0x102030400000+n)
+	}
+
+	for _, pauseN := range []int{1, 300} {
+		sizeTag := "small"
+		if pauseN > 16 {
+			sizeTag = "big"
+		}
+		for _, withList := range []bool{false, true} {
+			listTag := "L0"
+			if withList {
+				listTag = "L1"
+			}
+			t.Run(fmt.Sprintf("%s_%d/%s", sizeTag, pauseN, listTag), func(t *testing.T) {
+				t1Own := make([]*models.Mock, 0, 3)
+				for i := 0; i < 3; i++ {
+					m := mkFinalReviewBinMock(
+						fmt.Sprintf("t1-r-%d", i),
+						mkRead(mkUUID("11111111", i), "2026-12-27", withList),
+						[]byte(fmt.Sprintf("T1_R_%d", i)),
+						recTS.Add(11*time.Second+time.Duration(i)*100*time.Millisecond),
+						models.LifetimePerTest,
+					)
+					m.TestModeInfo.IsFiltered = true
+					t1Own = append(t1Own, m)
+				}
+				pauseMocks := make([]*models.Mock, 0, pauseN)
+				pauseNames := make([]string, 0, pauseN)
+				for i := 0; i < pauseN; i++ {
+					nm := fmt.Sprintf("pause-r-%03d", i)
+					pauseMocks = append(pauseMocks, mkFinalReviewBinMock(
+						nm,
+						mkRead(mkUUID("55555555", i), "2026-12-27", withList),
+						[]byte(fmt.Sprintf("PAUSE_R_%d", 1500001+i)),
+						recTS.Add(21*time.Second+time.Duration(i)*10*time.Millisecond),
+						models.LifetimeSession,
+					))
+					pauseNames = append(pauseNames, nm)
+				}
+				t2Own := make([]*models.Mock, 0, 7)
+				for i := 0; i < 7; i++ {
+					m := mkFinalReviewBinMock(
+						fmt.Sprintf("t2-r-%d", i),
+						mkRead(mkUUID("22222222", i), "2026-12-27", withList),
+						[]byte(fmt.Sprintf("T2_R_%d", i)),
+						recTS.Add(31*time.Second+time.Duration(i)*100*time.Millisecond),
+						models.LifetimePerTest,
+					)
+					m.TestModeInfo.IsFiltered = true
+					t2Own = append(t2Own, m)
+				}
+
+				mm := proxy.NewMockManager(nil, nil, logger)
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+				seedGenericPauseSchedule(mm, recTS, []time.Duration{10 * time.Second, 30 * time.Second}, 10*time.Second)
+				all := make([]*models.Mock, 0, len(t1Own)+len(t2Own)+len(pauseMocks))
+				all = append(all, t1Own...)
+				all = append(all, t2Own...)
+				all = append(all, pauseMocks...)
+				seedRecordedAllForTest(mm, all)
+				filtered := append(append([]*models.Mock(nil), t1Own...), t2Own...)
+				mm.SetMocksWithWindow(filtered, pauseMocks, models.BaseTime, liveNow.Add(time.Hour))
+				mm.ServeExactTest("test-1", t1Own)
+				mm.ServeExactBackground(models.RecordedWithS12Routing, pauseNames, nil)
+				mm.ServeExactTest("test-2", t2Own)
+
+				t2Served := 0
+				for call := 0; call < 8; call++ {
+					pkt := mkRead(mkUUID("99999999", call), "2026-12-28", withList)
+					ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{pkt}, mm)
+					if err != nil {
+						t.Fatalf("call %d err: %v", call+1, err)
+					}
+					if !ok {
+						if call < 7 {
+							t.Fatalf("call %d/8: expected own T2_R answer, got refused", call+1)
+						}
+						continue
+					}
+					got := decodeGenericRespData(t, resp)
+					if strings.HasPrefix(got, "PAUSE_R_") || strings.HasPrefix(got, "T1_R_") {
+						t.Fatalf("call %d/8 LEAKED foreign row %q (must be T2_R or refused)", call+1, got)
+					}
+					if !strings.HasPrefix(got, "T2_R_") {
+						t.Fatalf("call %d/8 unexpected resp %q", call+1, got)
+					}
+					t2Served++
+				}
+				if t2Served < 7 {
+					t.Fatalf("expected at least 7 T2_R answers, got %d", t2Served)
+				}
+
+				// Recorded pause UUID sent while Test 2 is open MUST still get its own PAUSE_R row (L=0).
+				if !withList {
+					recPausePkt := mkRead(mkUUID("55555555", 0), "2026-12-28", false)
+					ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{recPausePkt}, mm)
+					if err != nil || !ok || decodeGenericRespData(t, resp) != "PAUSE_R_1500001" {
+						t.Fatalf("recorded pause UUID MUST return PAUSE_R_1500001, got ok=%v err=%v resp=%q", ok, err, decodeGenericRespData(t, resp))
+					}
+				} else if pauseN == 300 {
+					// INBOX 17:14 #3: 300 recordings, list, recorded id at place 150,
+					// test open, 200 callers MUST return PAUSE_R_1500151 (never capped at 64).
+					rec150Pkt := mkRead(mkUUID("55555555", 150), "2026-12-28", true)
+					const callers = 200
+					var ok150 atomic.Int64
+					var wrong150 atomic.Int64
+					var wg sync.WaitGroup
+					wg.Add(callers)
+					for c := 0; c < callers; c++ {
+						go func() {
+							defer wg.Done()
+							ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{rec150Pkt}, mm)
+							if err != nil || !ok {
+								return
+							}
+							if decodeGenericRespData(t, resp) != "PAUSE_R_1500151" {
+								wrong150.Add(1)
+								return
+							}
+							ok150.Add(1)
+						}()
+					}
+					wg.Wait()
+					if ok150.Load() != callers || wrong150.Load() != 0 {
+						t.Fatalf("INBOX 17:14#3 recorded list at pos 150 (200c): ok=%d/%d wrong=%d", ok150.Load(), callers, wrong150.Load())
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestGeneric_EverydayCell_BigSet_OpenTest_DataBearingWritesRefuseAfterOwn
+// verifies INBOX 17:11 #4: on a big (>256) Generic set with Test 2 open (3 own
+// data-bearing writes T2_W + 300 outside data-bearing writes OUTSIDE_W), 10
+// calls with new UUID + today serve Test 2's 3 own writes and REFUSE the
+// remaining 7 calls -- never leaking OUTSIDE_W (matching small-set parity).
+func TestGeneric_EverydayCell_BigSet_OpenTest_DataBearingWritesRefuseAfterOwn(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	recTS := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	liveNow := recTS.Add(24 * time.Hour)
+
+	mkUUID := func(prefix string, n int) string {
+		return fmt.Sprintf("%s-5e6f-4a7b-8c9d-%012x", prefix, 0x203040500000+n)
+	}
+	mkWrite := func(id, day string, withList bool) string {
+		if !withList {
+			return fmt.Sprintf("WRITE own %s %s\n", id, day)
+		}
+		return fmt.Sprintf("WRITE own %s %s items=sku-00:1,sku-01:2\n", id, day)
+	}
+
+	for _, withList := range []bool{false, true} {
+		listTag := "L0"
+		if withList {
+			listTag = "L1"
+		}
+		t.Run("big_300/"+listTag, func(t *testing.T) {
+			t1Own := mkFinalReviewBinMock("t1-own", []byte("GET /t1"), []byte("t1"), recTS.Add(11*time.Second), models.LifetimePerTest)
+			t1Own.TestModeInfo.IsFiltered = true
+
+			const outN = 300
+			outMocks := make([]*models.Mock, 0, outN)
+			outNames := make([]string, 0, outN)
+			for i := 0; i < outN; i++ {
+				id := mkUUID("66666666", i)
+				nm := fmt.Sprintf("outside-w-%03d", i)
+				outMocks = append(outMocks, mkGenericPauseTextMock(
+					nm,
+					mkWrite(id, "2026-12-27", withList),
+					"wrote-"+id+"\n",
+					recTS.Add(21*time.Second+time.Duration(i)*10*time.Millisecond),
+					nil,
+				))
+				outNames = append(outNames, nm)
+			}
+
+			t2Own := make([]*models.Mock, 0, 3)
+			for i := 0; i < 3; i++ {
+				id := mkUUID("77777777", i)
+				m := mkGenericPauseTextMock(
+					fmt.Sprintf("t2-w-%d", i),
+					mkWrite(id, "2026-12-27", withList),
+					"T2_W_"+id+"\n",
+					recTS.Add(31*time.Second+time.Duration(i)*100*time.Millisecond),
+					nil,
+				)
+				m.TestModeInfo.Lifetime = models.LifetimePerTest
+				m.TestModeInfo.IsFiltered = true
+				t2Own = append(t2Own, m)
+			}
+
+			mm := proxy.NewMockManager(nil, nil, logger)
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+			seedGenericPauseSchedule(mm, recTS, []time.Duration{10 * time.Second, 30 * time.Second}, 10*time.Second)
+			all := make([]*models.Mock, 0, 1+len(t2Own)+len(outMocks))
+			all = append(all, t1Own)
+			all = append(all, t2Own...)
+			all = append(all, outMocks...)
+			seedRecordedAllForTest(mm, all)
+			filtered := append([]*models.Mock{t1Own}, t2Own...)
+			mm.SetMocksWithWindow(filtered, outMocks, models.BaseTime, liveNow.Add(time.Hour))
+			mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+			mm.ServeExactBackground(models.RecordedWithS12Routing, outNames, nil)
+			mm.ServeExactTest("test-2", t2Own)
+
+			t2Served := 0
+			refused := 0
+			for call := 0; call < 10; call++ {
+				req := []byte(mkWrite(mkUUID("88888888", call), "2026-12-28", withList))
+				ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{req}, mm)
+				if err != nil {
+					t.Fatalf("call %d err: %v", call+1, err)
+				}
+				if !ok {
+					refused++
+					continue
+				}
+				got := decodeGenericRespData(t, resp)
+				if !strings.HasPrefix(got, "T2_W_") {
+					t.Fatalf("call %d/10 LEAKED outside write row %q (must refuse after 3 T2_W)", call+1, got)
+				}
+				t2Served++
+			}
+			if t2Served != 3 || refused != 7 {
+				t.Fatalf("Generic big-set open writes: t2Served=%d refused=%d, want 3/7", t2Served, refused)
+			}
+		})
 	}
 }

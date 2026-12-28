@@ -627,6 +627,16 @@ func tryGenericShapeBucketOutsideWrite(
 		}
 		return true, nil, true, nil
 	}
+	// INBOX 17:11 #4 / DecideInOpenTestOutsideChangedCall:
+	// in an open test that has already answered its own writes of this shape,
+	// a data-bearing write shape (>= 2 outside recordings) with a new app-made
+	// UUID must refuse rather than borrowing an outside recording's
+	// data-bearing answer (e.g. wrote-<other-uuid>), matching small-set parity.
+	if inOpenTest && idx.AllAnswersHaveData && idx.NumRecs >= 2 &&
+		genericLiveHasUUIDSlot(live.Slots) && !liveReadHasKnownRecordedUUID(live.Slots, baseOpts) &&
+		genericOpenTestAnsweredOwnShape(mockDb, live.ShapeKey) {
+		return true, nil, true, nil
+	}
 
 	presentOnly := !inOpenTest && !atAppStart
 	qOpts := makeGenericShapeBucketQueryOpts(ctx, mockDb, baseOpts, live.LoginHash, presentOnly)
@@ -2519,4 +2529,23 @@ func tryGenericShapeBucketOpenRead(
 		return true, nil, nil, ""
 	}
 	return false, nil, nil, ""
+}
+
+func genericOpenTestAnsweredOwnShape(mockDb integrations.MockMemDb, shapeKey string) bool {
+	if mockDb == nil || shapeKey == "" {
+		return false
+	}
+	echo, _, scopeKey, hasScope := getGenericDynamicEcho(mockDb)
+	if echo == nil || !hasScope {
+		return false
+	}
+	for _, m := range echo.answeredOwnMocksSnapshot(scopeKey, hasScope) {
+		if m == nil {
+			continue
+		}
+		if recShape, _, ok := extractGenericShapeBucketMockWithShape(m); ok && recShape == shapeKey {
+			return true
+		}
+	}
+	return false
 }

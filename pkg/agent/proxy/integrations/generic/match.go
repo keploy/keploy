@@ -51,6 +51,34 @@ import (
 // DeleteFilteredMock / DeleteStartupMock for single-shot mocks, or
 // MarkMockAsUsed for reusable startup mocks under ExactMatching (and under
 // ExactServing as fallback) so a valid match neither misses nor spins.
+// tryRepeatAnsweredOwnReadBeforeBg repeats an already-answered own read of the
+// open test before borrowing a look-alike outside/pause recording (INBOX 17:10 #2).
+// Known recorded outside IDs and mismatched dates/weekdays fail dynamic matching
+// and fall through to bgUnf so recorded outside rows still resolve normally.
+func tryRepeatAnsweredOwnReadBeforeBg(
+	ctx context.Context,
+	logger *zap.Logger,
+	serving integrations.MockMemDb,
+	mockDb integrations.MockMemDb,
+	reqBuff [][]byte,
+	dynBaseOpts dynamicval.Options,
+) ([]models.Payload, bool) {
+	dynRead, readOut, okRead := findAnsweredOwnDynamicReadMode(ctx, mockDb, reqBuff, dynBaseOpts, logger, true, true)
+	if !okRead || dynRead == nil {
+		return nil, false
+	}
+	responseMock := make([]models.Payload, len(dynRead.Spec.GenericResponses))
+	copy(responseMock, dynRead.Spec.GenericResponses)
+	responseMock = rewriteAMQP091ResponseChannel(dynRead.Spec.GenericRequests, reqBuff, responseMock)
+	markGenericAnswerUsedOnStore(serving, mockDb, dynRead)
+	stateServed(ctx, dynRead, reqBuff)
+	if len(readOut.bindings) > 0 {
+		recordGenericDynamicBindings(mockDb, readOut)
+	}
+	noteGenericDynamicValServe(logger, mockDb, dynRead.Name, readOut)
+	return responseMock, true
+}
+
 func consumeGenericMock(serving, mockDb integrations.MockMemDb, matched, updated *models.Mock, useOutsidePool, isAheadCall bool) (consumed bool) {
 	if mockDb != nil && !integrations.ExactServing(mockDb) {
 		if echo, _, _, _ := getGenericDynamicEcho(mockDb); echo != nil {
@@ -1431,6 +1459,11 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 										}
 									}
 								} else if fb < len(snap.bgUnf) {
+									if isReadReq() && !outside && !integrations.OutsideTestView(mockDb) && !mockReplay && isTDSReadPacketBuf(reqBuff) {
+										if respOwn, okOwn := tryRepeatAnsweredOwnReadBeforeBg(ctx, logger, serving, mockDb, reqBuff, dynBaseOpts); okOwn {
+											return true, respOwn, nil
+										}
+									}
 									openReadRefused := false
 									if isReadReq() && !outside && !integrations.OutsideTestView(mockDb) && !mockReplay && !genericShapeBucketRAMTooSmall(mockDb, len(snap.bgUnf)) {
 										if total := totalBytes(reqBuff); total > 0 && total <= maxGenericDynamicValBytes {
@@ -1481,6 +1514,10 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 													}
 													repeatableBgRead := isGenericRepeatableBgRead(chosenRead, true, genericOutsideMockBelongsToNoTest(mockDb, chosenRead))
 													if !tryClaimOutsideServedOnDB(mockDb, chosenRead) {
+														if repeatableBgRead {
+															finalizeOpenTestOutsideReadServe(ctx, logger, mockDb, reqBuff, chosenRead, shapeKeyRead, markSecondLookRead)
+															return true, respRead, nil
+														}
 														markRefused(&refused, chosenRead)
 														if snap.nonExact && snapRetries < maxNonExactSnapRetries {
 															snapRetries++
@@ -2457,6 +2494,11 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 							}
 						}
 					} else if len(bgUnfiltered) > 0 {
+						if isReadReq() && !outside && !integrations.OutsideTestView(mockDb) && !mockReplay && isTDSReadPacketBuf(reqBuff) {
+							if respOwn, okOwn := tryRepeatAnsweredOwnReadBeforeBg(ctx, logger, serving, mockDb, reqBuff, dynBaseOpts); okOwn {
+								return true, respOwn, nil
+							}
+						}
 						openReadRefused := false
 						if isReadReq() && !outside && !integrations.OutsideTestView(mockDb) && !mockReplay && !genericShapeBucketRAMTooSmall(mockDb, len(bgUnfiltered)) {
 							if total := totalBytes(reqBuff); total > 0 && total <= maxGenericDynamicValBytes {
@@ -2481,6 +2523,10 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 										}
 										repeatableBgRead := isGenericRepeatableBgRead(chosenRead, true, false)
 										if !tryClaimOutsideServedOnDB(mockDb, chosenRead) {
+											if repeatableBgRead {
+												finalizeOpenTestOutsideReadServe(ctx, logger, mockDb, reqBuff, chosenRead, shapeKeyRead, markSecondLookRead)
+												return true, respRead, nil
+											}
 											markRefused(&refused, chosenRead)
 											continue
 										} else {

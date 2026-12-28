@@ -4680,10 +4680,14 @@ func findNormalizedAnsweredOwnReadAfter(db integrations.MockMemDb, reqBuff [][]b
 }
 
 func findAnsweredOwnDynamicRead(ctx context.Context, db integrations.MockMemDb, reqBuff [][]byte, baseOpts dynamicval.Options, logger *zap.Logger, allowUnclear bool) (*models.Mock, genericDynamicMatchOutcome, bool) {
+	return findAnsweredOwnDynamicReadMode(ctx, db, reqBuff, baseOpts, logger, allowUnclear, false)
+}
+
+func findAnsweredOwnDynamicReadMode(ctx context.Context, db integrations.MockMemDb, reqBuff [][]byte, baseOpts dynamicval.Options, logger *zap.Logger, allowUnclear bool, allowUnboundRepeat bool) (*models.Mock, genericDynamicMatchOutcome, bool) {
 	if db == nil || len(reqBuff) == 0 || integrations.OutsideTestView(db) || baseOpts.MockReplay || integrations.MockReplaySession(db) {
 		return nil, genericDynamicMatchOutcome{}, false
 	}
-	st, _, scopeKey, hasScope := getGenericDynamicEcho(db)
+	st, echoEpoch, scopeKey, hasScope := getGenericDynamicEcho(db)
 	if st == nil || !hasScope {
 		return nil, genericDynamicMatchOutcome{}, false
 	}
@@ -4773,6 +4777,17 @@ func findAnsweredOwnDynamicRead(ctx context.Context, db integrations.MockMemDb, 
 				out = origOut
 			}
 		}
+		if out.index == -1 && allowUnboundRepeat {
+			// When every own recording of the open test was already consumed
+			// and echo-bound to earlier fresh UUIDs, repeat the earliest own
+			// recording whose differences from the live call are strictly
+			// app-made (fresh UUID / same-clock-distance date), never known
+			// recorded outside IDs or unclear mismatches (which fall through
+			// to bgUnf).
+			if idx, repeatOut, okRepeat := findRepeatAnsweredOwnAppMinted(ctx, orig, reqBuff, db, st, echoEpoch, scopeKey, baseOpts); okRepeat {
+				return orig[idx], repeatOut, true
+			}
+		}
 		if out.index == -1 {
 			return nil, genericDynamicMatchOutcome{}, false
 		}
@@ -4785,6 +4800,101 @@ func findAnsweredOwnDynamicRead(ctx context.Context, db integrations.MockMemDb, 
 		return tryOnce()
 	}
 	return nil, genericDynamicMatchOutcome{}, false
+}
+
+func findRepeatAnsweredOwnAppMinted(
+	ctx context.Context,
+	orig []*models.Mock,
+	reqBuff [][]byte,
+	db integrations.MockMemDb,
+	st *genericDynamicEchoState,
+	echoEpoch uint64,
+	scopeKey genericDynamicScopeKey,
+	baseOpts dynamicval.Options,
+) (int, genericDynamicMatchOutcome, bool) {
+	if st == nil || len(orig) == 0 || len(reqBuff) == 0 {
+		return -1, genericDynamicMatchOutcome{}, false
+	}
+	total := totalBytes(reqBuff)
+	if total <= 0 || total > maxGenericDynamicValBytes {
+		return -1, genericDynamicMatchOutcome{}, false
+	}
+	liveBytes := joinChunksBounded(reqBuff, total)
+	livePrep := getOrPrepareLivePayload(ctx, liveBytes)
+	if livePrep == nil {
+		return -1, genericDynamicMatchOutcome{}, false
+	}
+	totalWork := 0
+	// orig is newest-first; walk backwards so the earliest own recording
+	// repeats first (matching 3.13.23 order).
+	for i := len(orig) - 1; i >= 0; i-- {
+		m := orig[i]
+		if m == nil || len(m.Noise) > 0 {
+			continue
+		}
+		recPrep := st.getOrPrepareCandidate(m, echoEpoch)
+		if recPrep == nil {
+			continue
+		}
+		opts := baseOpts
+		opts.RecordedAt = m.Spec.ReqTimestampMock
+		opts.ClockZonePin = baseOpts.ClockZonePin.Clone()
+		var tdsReadAllow func(recVal, liveVal string, isGUID bool) bool
+		if len(livePrep.raw) >= 8 && (livePrep.raw[0] == 0x01 || livePrep.raw[0] == 0x03) {
+			candMock := m
+			tdsReadAllow = func(recVal, liveVal string, isGUID bool) bool {
+				if recVal == "" || liveVal == "" {
+					return false
+				}
+				if !opts.IndexIncomplete && opts.IsKnownValue != nil {
+					if recNeedles := buildTDSUUIDNeedles(recVal, isGUID); recNeedles != nil {
+						for _, ks := range recNeedles.knownStrings {
+							if opts.IsKnownValue(ks) {
+								return false
+							}
+						}
+					}
+				}
+				liveNeedles := buildTDSUUIDNeedles(liveVal, isGUID)
+				if liveNeedles != nil {
+					if opts.IsKnownRecordedValue != nil {
+						for _, ks := range liveNeedles.knownStrings {
+							if opts.IsKnownRecordedValue(ks) {
+								return false
+							}
+						}
+					}
+					if tdsSetUUIDBelongsToOtherMock(db, st, echoEpoch, candMock.Name, liveNeedles) {
+						return false
+					}
+				}
+				return true
+			}
+		}
+		res := matchGenericDynamicPreparedWithLookups(ctx, recPrep, livePrep, opts, nil, scopeKey, false, true, nil, nil, tdsReadAllow, &totalWork)
+		if res.aborted {
+			return -1, genericDynamicMatchOutcome{}, false
+		}
+		if !res.matched {
+			continue
+		}
+		if res.anyUnclear && !res.softDateUnclear {
+			continue
+		}
+		baseOpts.ClockZonePin.CommitFrom(opts.ClockZonePin)
+		return i, genericDynamicMatchOutcome{
+			index:           i,
+			bindings:        res.bindings,
+			echoEpoch:       echoEpoch,
+			scopeKey:        scopeKey,
+			hasScope:        true,
+			unclear:         res.softDateUnclear,
+			softDateUnclear: res.softDateUnclear,
+			exactLiteral:    res.exactLiteral,
+			hasSameDistDate: res.sameDistDateCount > 0,
+		}, true
+	}
+	return -1, genericDynamicMatchOutcome{}, false
 }
 
 func recordGenericDynamicBindings(db integrations.MockMemDb, out genericDynamicMatchOutcome) {
