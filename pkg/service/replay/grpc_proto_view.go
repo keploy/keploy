@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"go.keploy.io/server/v3/pkg/matcher"
 	grpcMatcher "go.keploy.io/server/v3/pkg/matcher/grpc"
@@ -497,7 +498,7 @@ func fieldNumberPathOf(md protoreflect.MessageDescriptor, key string) (string, p
 		nums = append(nums, strconv.Itoa(int(fd.Number())))
 		repeated = fd.IsList()
 		switch {
-		case fd.IsMap(), fd.Message() != nil && jsonIsNotItsFields[fd.Message().FullName()]:
+		case fd.IsMap(), fd.Message() != nil && protoschema.JSONIsNotItsFields(fd.Message().FullName()):
 			cur, opaque = nil, true
 		case fd.Message() != nil:
 			cur = fd.Message()
@@ -598,7 +599,7 @@ func (r *Replayer) compareGRPCWithSchemas(tc *models.TestCase, actual *models.Gr
 	}
 	// Assertions replace the comparison: their GrpcData row is their verdict,
 	// not a comparison of the messages.
-	r.showGrpcBodiesDecoded(res, view, tc.GrpcResp.AllMessages(), actual.AllMessages(), !grpcMatcher.AssertionsReplaceComparison(compared))
+	r.showGrpcBodiesDecoded(res, view, tc.GrpcReq.AllMessages(), tc.GrpcResp.AllMessages(), actual.AllMessages(), tc.Noise, !grpcMatcher.AssertionsReplaceComparison(compared))
 	if !pass && emitFailureLogs {
 		r.printGrpcDecodedDiff(tc.Name, res)
 	}
@@ -760,7 +761,7 @@ func walkSchema(md protoreflect.MessageDescriptor) schemaWalk {
 						later = append(later, deferred{v.Message(), np + ".2", depth + 1})
 					}
 				}
-			case fd.Message() != nil && jsonIsNotItsFields[fd.Message().FullName()]:
+			case fd.Message() != nil && protoschema.JSONIsNotItsFields(fd.Message().FullName()):
 				if !mapsOnly {
 					w.opaque = append(w.opaque, nm)
 					w.opaqueNums = append(w.opaqueNums, np)
@@ -874,16 +875,6 @@ func mapFieldPaths(md protoreflect.MessageDescriptor) []string { return walkSche
 // noise path can name whole but not step past (walkSchema).
 func opaqueFieldNames(md protoreflect.MessageDescriptor) []string { return walkSchema(md).opaque }
 
-// jsonIsNotItsFields are the well-known types whose JSON form is not their
-// fields: a Struct is an object of its keys, a Value any JSON value, a
-// ListValue an array, an Any its packed message plus "@type".
-var jsonIsNotItsFields = map[protoreflect.FullName]bool{
-	"google.protobuf.Struct":    true,
-	"google.protobuf.Value":     true,
-	"google.protobuf.ListValue": true,
-	"google.protobuf.Any":       true,
-}
-
 // walkKey names one walk: a schema and a method of it.
 type walkKey struct {
 	schema *protoschema.Schema
@@ -916,11 +907,15 @@ func (g *grpcSchemas) walk(s *protoschema.Schema, method string, md protoreflect
 // learners consume -- are not touched. Both sides are decoded or neither
 // is: a recorded side with no schema leaves both as recorded, with the
 // reason. The console's diff, printed by the comparison,
-// shows the recorded form.
-func (r *Replayer) showGrpcBodiesDecoded(res *models.Result, view *grpcProtoView, expMsgs, actMsgs []models.GrpcLengthPrefixedMessage, bodiesCompared bool) {
+// shows the recorded form. The call's first message (reqMsgs, sent as
+// recorded) is decoded with the recorded side's schema whenever that reads
+// it, even where the response sides are not (showGrpcRecordedDecoded), and
+// so are the names of the noise keys (noise) written by field number.
+func (r *Replayer) showGrpcBodiesDecoded(res *models.Result, view *grpcProtoView, reqMsgs, expMsgs, actMsgs []models.GrpcLengthPrefixedMessage, noise map[string][]string, bodiesCompared bool) {
 	if res == nil || view == nil {
 		return
 	}
+	defer showGrpcRecordedDecoded(res, view, reqMsgs, noise)
 	row := -1
 	if bodiesCompared {
 		idx := 0
@@ -997,6 +992,120 @@ func newResponseNote(reason string) string {
 // why the new response was not decoded. When the recorded side has no schema
 // either, it follows that side's reason after "; ".
 const GrpcNewResponseNote = "no schema for the new response: "
+
+// showGrpcRecordedDecoded sets, with the recorded side's schema, what a
+// report shows of the recorded call without decoding it again later (with
+// whatever proto is uploaded then): Result.GrpcDecode's Request and
+// RequestJSON, the call's first message, else RequestNote, why not; and
+// FieldNumbers, the field names of the test's noise keys written by field
+// number ("body.3" is body.status), read from the schema alone, so bounded by
+// the noise, never by the messages. Nothing when that side has no schema;
+// when it does not define the method, only RequestNote, which says so. Each
+// part only when it reads.
+func showGrpcRecordedDecoded(res *models.Result, view *grpcProtoView, reqMsgs []models.GrpcLengthPrefixedMessage, noise map[string][]string) {
+	if view.expected == nil {
+		return
+	}
+	reqMD, respMD, err := view.expected.MessageTypes(view.method)
+	if err != nil {
+		// The recorded release's schema does not define the method (an RPC
+		// added after that upload): nothing to name, but the request says why.
+		if len(reqMsgs) > 0 {
+			attachGrpcRequestNote(res, view, cutGrpcNote("the recorded release's schema does not define "+view.method+": "+err.Error()))
+		}
+		return
+	}
+	// The request decoded, or why not (RequestNote): the schema is there, so
+	// a report says so rather than leave a reader to guess. A message
+	// recorded past grpcRequestRecordedBytes is not decoded at all: what it
+	// costs each result is bounded, whatever its decode.
+	var reqJSON, reqNote string
+	if len(reqMsgs) > 0 {
+		switch recorded := len(reqMsgs[0].DecodedData); {
+		case recorded > grpcRequestRecordedBytes:
+			reqNote = fmt.Sprintf("the request is recorded at %d bytes, past the %d a report decodes", recorded, grpcRequestRecordedBytes)
+		default:
+			dec, err := view.expected.DecodeProtoscope(reqMD, reqMsgs[0].DecodedData)
+			switch {
+			case err != nil:
+				reqNote = cutGrpcNote("the request did not decode with its schema: " + err.Error())
+			case len(dec.JSON) > grpcRequestJSONBytes:
+				reqNote = fmt.Sprintf("the request decodes to %d bytes, past the %d a report keeps", len(dec.JSON), grpcRequestJSONBytes)
+			default:
+				reqJSON = string(dec.JSON)
+			}
+		}
+	}
+	// The body paths of the noise as the matcher reads them (SplitNoise,
+	// canonical.go): "body.<path>" keys and a "body" key's listed paths, with
+	// "body." and then "decoded_data." before a path ignored.
+	var paths []string
+	for key, values := range noise {
+		key = strings.ToLower(key)
+		if key == "body" {
+			for _, v := range values {
+				paths = append(paths, bodyNoisePath(strings.ToLower(v)))
+			}
+			continue
+		}
+		if p, ok := strings.CutPrefix(key, "body."); ok {
+			paths = append(paths, bodyNoisePath(p))
+		}
+	}
+	sort.Strings(paths)
+	numbers := protoschema.FieldNamesOf(respMD, paths)
+	if reqJSON == "" && reqNote == "" && numbers == nil {
+		return
+	}
+	attachGrpcRequestNote(res, view, reqNote)
+	if reqJSON != "" {
+		res.GrpcDecode.Request, res.GrpcDecode.RequestJSON = view.expectedLabel, reqJSON
+	}
+	res.GrpcDecode.FieldNumbers = numbers
+}
+
+// attachGrpcRequestNote sets the request's note on the result's decode,
+// creating it when the response sides left none: a response with no message
+// has no body to show; the call still does.
+func attachGrpcRequestNote(res *models.Result, view *grpcProtoView, note string) {
+	if res.GrpcDecode == nil {
+		res.GrpcDecode = &models.GrpcDecodeInfo{Note: view.note}
+	}
+	res.GrpcDecode.RequestNote = note
+}
+
+// cutGrpcNote bounds a note that carries a decoder's error, which can quote
+// the message it read.
+func cutGrpcNote(note string) string {
+	const max = 300
+	if len(note) <= max {
+		return note
+	}
+	cut := max
+	for cut > 0 && !utf8.RuneStart(note[cut]) {
+		cut--
+	}
+	return note[:cut] + "…"
+}
+
+// grpcRequestJSONBytes bounds the request message showGrpcRecordedDecoded
+// stores decoded in every gRPC result: a larger one is shown as recorded, by
+// field number, rather than adding its decode to each result.
+const grpcRequestJSONBytes = 64 << 10
+
+// grpcRequestRecordedBytes is the largest recorded (protoscope) request
+// showGrpcRecordedDecoded decodes: a cap on what decoding costs each result
+// (a 3 MB request costs about 400 MB of allocations). Protoscope can be many
+// times its JSON (packed doubles: about 17 bytes a value against 2), so a
+// request past it may have decoded within grpcRequestJSONBytes; it is shown
+// as recorded.
+const grpcRequestRecordedBytes = 4 * grpcRequestJSONBytes
+
+// bodyNoisePath is a body noise path as the matcher reads it: "body." and then
+// "decoded_data." before it ignored (canonical.go).
+func bodyNoisePath(p string) string {
+	return strings.TrimPrefix(strings.TrimPrefix(p, "body."), "decoded_data.")
+}
 
 func decodeResponse(s *protoschema.Schema, method, body string) (*protoschema.Decoded, error) {
 	_, resp, err := s.MessageTypes(method)

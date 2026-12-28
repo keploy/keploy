@@ -48,6 +48,12 @@ func startLiveRecordingWith(t *testing.T, db *recTestDB) *liveRecording {
 // cases db records.
 func startLiveRecordingOn(t *testing.T, store TestDB, db *recTestDB) *liveRecording {
 	t.Helper()
+	return startLiveRecordingWithConfig(t, store, db, &config.Config{}, BaseRecordHooks{})
+}
+
+// startLiveRecordingWithConfig is startLiveRecordingOn with cfg and hooks.
+func startLiveRecordingWithConfig(t *testing.T, store TestDB, db *recTestDB, cfg *config.Config, hooks RecordHooks) *liveRecording {
+	t.Helper()
 	f := &fakeInstr{
 		mappings: make(chan models.TestMockMapping),
 		incoming: make(chan *models.TestCase),
@@ -62,8 +68,8 @@ func startLiveRecordingOn(t *testing.T, store TestDB, db *recTestDB) *liveRecord
 		telemetry:       lr.tele,
 		instrumentation: &blockingInstr{f},
 		testSetConf:     recTestSetConf{},
-		hooks:           BaseRecordHooks{},
-		config:          &config.Config{},
+		hooks:           hooks,
+		config:          cfg,
 	}
 	var ctx context.Context
 	ctx, lr.cancel = context.WithCancel(context.Background())

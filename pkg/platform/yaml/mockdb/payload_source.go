@@ -40,6 +40,7 @@ type payloadSource struct {
 
 var (
 	_ models.PayloadSource             = (*payloadSource)(nil)
+	_ models.DocumentSource            = (*payloadSource)(nil)
 	_ models.BatchPayloadSource        = (*payloadSource)(nil)
 	_ models.BatchPayloadMutatorSource = (*payloadSource)(nil)
 )
@@ -104,6 +105,48 @@ func (s *payloadSource) openVerified(firstMockName string) (*os.File, error) {
 
 // readAndDecodeAt reads the document at from the already-verified open file f
 // using scratch (grown as needed) and decodes it into a single *models.Mock.
+// LoadDocument reads the document at at as the file holds it.
+func (s *payloadSource) LoadDocument(ctx context.Context, at models.PayloadAt) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if at.Length < 0 {
+		return nil, fmt.Errorf("failed to read back mock %q from the mock file %s: negative length %d", at.Name, s.path, at.Length)
+	}
+	f, err := s.openVerified(at.Name)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	data := make([]byte, at.Length)
+	if n, err := f.ReadAt(data, at.Offset); n != at.Length {
+		if err == nil || errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, fmt.Errorf("failed to read back mock %q from the mock file %s: %w", at.Name, s.path, err)
+	}
+	// The file is the one read (openVerified); a document at this place that
+	// is not named exactly the mock (its top-level name, not a substring:
+	// "mock-1" is also in "mock-10" and in bodies) means the file changed in
+	// place, as readAndDecodeAt finds by decoding it.
+	// mockDocHeader reads the name without decoding the document, but
+	// answers only for the plain layout a rewrite may touch: for any other
+	// (ok false) the document is decoded, as readAndDecodeAt does.
+	if name, _, ok := mockDocHeader(data, s.format); ok {
+		if name != at.Name {
+			return nil, fmt.Errorf("the mock file %s changed in place after its mocks were read: mock %q is no longer where it was read from", s.path, at.Name)
+		}
+		return data, nil
+	}
+	if _, err := s.decodeDoc(data, at); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+// DocumentFormat is the file's format, "yaml" or "json".
+func (s *payloadSource) DocumentFormat() string { return s.format.FileExtension() }
+
 func (s *payloadSource) readAndDecodeAt(f *os.File, at models.PayloadAt, scratch *[]byte) (*models.Mock, error) {
 	if at.Length < 0 {
 		return nil, fmt.Errorf("failed to read back mock %q from the mock file %s: negative length %d", at.Name, s.path, at.Length)
@@ -121,6 +164,12 @@ func (s *payloadSource) readAndDecodeAt(f *os.File, at models.PayloadAt, scratch
 
 	// The read that left the payload logged what it had to say about the
 	// document; reading it again says nothing more.
+	return s.decodeDoc(data, at)
+}
+
+// decodeDoc decodes the document data read from at, which must be exactly one
+// mock named at.Name.
+func (s *payloadSource) decodeDoc(data []byte, at models.PayloadAt) (*models.Mock, error) {
 	var mocks []*models.Mock
 	var err error
 	if s.format == yaml.FormatJSON {

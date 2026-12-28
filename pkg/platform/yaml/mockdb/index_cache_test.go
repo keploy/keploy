@@ -1599,3 +1599,30 @@ func TestIndexCacheCountsEmptyFileHeapAndSeenGrowth(t *testing.T) {
 		}
 	})
 }
+
+// A MockYaml with NoIndexCache neither keeps its index reads in the cache nor
+// is answered from it, and reads as one without the cache does.
+func TestIndexCacheSkippedWithNoIndexCache(t *testing.T) {
+	t.Setenv("KEPLOY_MOCK_FORMAT", "")
+	ctx := context.Background()
+	ys := writeTestSetMocks(t, t.TempDir(), "yaml")
+	SetIndexCacheBudget(0)
+	want, err := ys.IndexTestSetMocks(ctx, "set-0", models.BaseTime, time.Now(), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withIndexCache(t, 64<<20)
+	ys.NoIndexCache = true
+	before := MockIndexCacheStats()
+	for i := 0; i < 2; i++ {
+		set, err := ys.IndexTestSetMocks(ctx, "set-0", models.BaseTime, time.Now(), nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sameAsRead(t, set, want)
+	}
+	after := MockIndexCacheStats()
+	if after.SameFileHits != before.SameFileHits || after.ContentHits != before.ContentHits || after.Misses != before.Misses || after.Bytes != 0 {
+		t.Fatalf("a read with NoIndexCache used the cache: before %+v, after %+v", before, after)
+	}
+}

@@ -23,6 +23,7 @@ import (
 	"go.keploy.io/server/v3/pkg/bodydigest"
 	"go.keploy.io/server/v3/pkg/envrewrite"
 	matcherUtils "go.keploy.io/server/v3/pkg/matcher"
+	"go.keploy.io/server/v3/pkg/matcher/protobuf"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
@@ -308,7 +309,38 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 	compareNonJSON := compareAll || provenswitch.On() || kindDiffers
 
 	var jsonComparisonResult matcherUtils.JSONComparisonResult
-	if undecodedBody {
+	var protobufCompared protobuf.Comparison
+	protobufDamaged, isProtobuf := false, false
+	// Protobuf that also reads as JSON (a string of ten digits: LF, LF,
+	// digits) is asserted as that JSON always was.
+	asserted := compareNonJSON || expectedJSON
+	if !undecodedBody && !skipBody && !tc.HTTPResp.BodySkipped {
+		protobufCompared, protobufDamaged, isProtobuf = compareProtobuf(&tc.HTTPResp, actualResponse, bodyNoise, ignoreOrdering, asserted)
+	}
+	if isProtobuf {
+		bodyType = models.Protobuf
+		row := &res.BodyResult[0]
+		row.Type = bodyType
+		switch {
+		case protobufDamaged:
+			row.FieldDiff = &models.FieldDiff{RecordingDamaged: true}
+		case protobufCompared.Equal:
+			bodyActuallyCompared = true
+		default:
+			row.FieldDiff = protobufCompared.FieldDiff(bodyNoise, noise)
+			// Reported, and asserted only where the body was before it was
+			// compared by field: a recording made until then has no noise on
+			// the fields that change on every run.
+			if asserted {
+				bodyActuallyCompared = true
+				pass = false
+			}
+		}
+		if len(protobufCompared.InvalidNoise) > 0 && emitFailureLogs {
+			logger.Warn("these body noise entries have a pattern that does not compile, so they ignore nothing; fix the pattern",
+				zap.String("testcase", tc.Name), zap.Strings("noise", protobufCompared.InvalidNoise))
+		}
+	} else if undecodedBody {
 		if !skipBody && !tc.HTTPResp.BodySkipped {
 			bodyActuallyCompared = true
 			if tc.HTTPResp.BodyUndecoded != actualResponse.BodyUndecoded || !bytes.Equal(tc.HTTPResp.EffectiveBodyBytes(), actualResponse.EffectiveBodyBytes()) {
@@ -459,10 +491,10 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 		}
 	}
 	if !headersMatched {
-		// A header keploy.yml's noise lets vary only within patterns, a
+		// A header the noise applied to this test lets vary only within patterns, a
 		// side's value outside them: why it is compared, legibly.
 		for _, why := range matcherUtils.HeaderPatternWhys(*hRes, headerNoise) {
-			logger.Warn("a keploy.yml noise pattern does not excuse a field", zap.String("testCase", tc.Name), zap.String("reason", why))
+			logger.Warn("a noise pattern does not excuse a field", zap.String("testCase", tc.Name), zap.String("reason", why))
 		}
 
 		// Forgive a VALUE difference on a header the server mints fresh per call.
@@ -685,6 +717,9 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 			if undecodedBody {
 				isBodyMismatch = true
 				logDiffs.PushBodyDiff(fmtSprint234(expDisplay), fmtSprint234(actDisplay), bodyNoise)
+			} else if isProtobuf {
+				isBodyMismatch = true
+				logDiffs.PushBodyDiff(protobufCompared.Expected, protobufCompared.Actual, bodyNoise)
 			} else {
 				if actRespBodyType != expRespBodyType {
 					actRespBodyType = models.UnknownType
@@ -765,7 +800,11 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 		// 3) Body mismatches
 		var bodyAssessment *models.FailureAssessment
 		if isBodyMismatch {
-			if actRespBodyType == models.JSON && expRespBodyType == models.JSON {
+			if assess := protobufCompared.Grade(); isProtobuf && assess != nil {
+				currentRisk = matcherUtils.MaxRisk(currentRisk, assess.Risk)
+				currentCategories = append(currentCategories, assess.Category...)
+				bodyAssessment = assess
+			} else if actRespBodyType == models.JSON && expRespBodyType == models.JSON {
 				if assess, err := matcherUtils.ComputeFailureAssessmentJSON(cleanExp, cleanAct, bodyNoise, ignoreOrdering); err == nil && assess != nil {
 					currentRisk = matcherUtils.MaxRisk(currentRisk, assess.Risk)
 					currentCategories = append(currentCategories, assess.Category...)

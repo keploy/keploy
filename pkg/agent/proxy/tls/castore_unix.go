@@ -9,10 +9,9 @@ import (
 )
 
 // writeKeyFileSecurely writes the CA private key to path with 0600, refusing to
-// follow a symlink and refusing to overwrite an existing file. Under keploy's
-// process-wide umask 0 (main.go) a plain create would be world-readable, so the
-// mode is set explicitly and re-asserted with Chmod in case an ancestor umask
-// still applied.
+// follow a symlink and refusing to overwrite an existing file. The mode is set
+// explicitly and re-asserted with Chmod so it holds even if the caller runs
+// with a permissive or restrictive umask.
 func writeKeyFileSecurely(path string, pem []byte) error {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0600)
 	if err != nil {

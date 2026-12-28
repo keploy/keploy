@@ -16,6 +16,7 @@ import (
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/events"
 	"github.com/docker/docker/api/types/network"
+	"github.com/docker/docker/api/types/volume"
 	"github.com/docker/docker/errdefs"
 	"go.keploy.io/server/v3/pkg/platform/docker"
 	"go.keploy.io/server/v3/utils"
@@ -204,6 +205,13 @@ type inspectRecorder struct {
 	networks   []network.Summary
 	netLabels  []string
 	netRemoved []string
+	// volumes are the volumes VolumeList answers (filtered by requested label
+	// filters); volLabels records its label filters, volRemoved every
+	// VolumeRemove, volForce every force flag passed.
+	volumes    []*volume.Volume
+	volLabels  []string
+	volRemoved []string
+	volForce   []bool
 }
 
 // Events answers as the docker client's does: messages from r.events until
@@ -257,6 +265,42 @@ func (r *inspectRecorder) NetworkRemove(_ context.Context, id string) error {
 	defer r.mu.Unlock()
 	r.netRemoved = append(r.netRemoved, id)
 	return nil
+}
+
+func (r *inspectRecorder) VolumeList(_ context.Context, o volume.ListOptions) (volume.ListResponse, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	wantLabels := o.Filters.Get("label")
+	r.volLabels = append(r.volLabels, wantLabels...)
+	var out []*volume.Volume
+	for _, v := range r.volumes {
+		if volumeMatchesLabelFilters(v, wantLabels) {
+			out = append(out, v)
+		}
+	}
+	return volume.ListResponse{Volumes: out}, nil
+}
+
+func (r *inspectRecorder) VolumeRemove(_ context.Context, volumeID string, force bool) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.volRemoved = append(r.volRemoved, volumeID)
+	r.volForce = append(r.volForce, force)
+	return nil
+}
+
+func volumeMatchesLabelFilters(v *volume.Volume, wantLabels []string) bool {
+	if v == nil {
+		return false
+	}
+	for _, expr := range wantLabels {
+		k, val, hasVal := strings.Cut(expr, "=")
+		got, ok := v.Labels[k]
+		if !ok || (hasVal && got != val) {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *inspectRecorder) ContainerRemove(ctx context.Context, name string, _ container.RemoveOptions) error {

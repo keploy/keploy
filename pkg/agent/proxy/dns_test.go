@@ -509,7 +509,7 @@ func TestTheDNSServersBindIsAStageOfTheAgentsStart(t *testing.T) {
 		assertOneOwnStage(t, begun(), "the DNS servers' bind")
 	})
 	t.Run("tcp cannot bind", func(t *testing.T) {
-		held, err := plaintcp.Listen(context.Background(), "tcp", ":0") // no SO_REUSEPORT: the server cannot share it
+		held, err := plaintcp.Listen(context.Background(), "tcp4", "127.0.0.1:0") // no SO_REUSEPORT: the server cannot share it
 		if err != nil {
 			t.Fatal(err)
 		}

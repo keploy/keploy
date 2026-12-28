@@ -942,3 +942,91 @@ func TestCaptureGRPC_CountsEveryMessageOfAStreamTowardTheLimit(t *testing.T) {
 		t.Fatal("a stream under the test-case limit was not captured")
 	}
 }
+
+func TestCaptureAndCaptureGRPCDoNotCountFilteredUnderPressure(t *testing.T) {
+	mgr := syncMock.New(zap.NewNop())
+	ctx := syncMock.WithIngressConn(syncMock.NewContext(context.Background(), mgr), "10.0.0.1:5000 -> 127.0.0.1:8080")
+	restore := memoryguard.SetRecordingPausedForTest(true)
+	defer restore()
+
+	// 1. Filtered HTTP kubelet probe in Capture while paused: 0 pressure drops, bodies closed.
+	httpOpts := models.IncomingOptions{
+		Filters: []models.Filter{{
+			Headers: map[string]string{"User-Agent": "^kube-probe/"},
+		}},
+	}
+	req, err := http.NewRequest(http.MethodGet, "http://app.local/healthz", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("User-Agent", "kube-probe/1.28")
+	reqBody := &trackCloser{Reader: strings.NewReader("in")}
+	respBody := &trackCloser{Reader: strings.NewReader("ok")}
+	req.Body = reqBody
+	resp := &http.Response{StatusCode: http.StatusOK, Body: respBody}
+	Capture(ctx, zap.NewNop(), make(chan *models.TestCase, 1), req, resp, time.Now(), time.Now().Add(time.Millisecond), httpOpts, false, false, 8080)
+	if !reqBody.closed || !respBody.closed {
+		t.Fatalf("filtered paused HTTP Capture did not close bodies: req=%v resp=%v", reqBody.closed, respBody.closed)
+	}
+	if got := mgr.NotRecordedUnderPressure().Total; got != 0 {
+		t.Fatalf("filtered HTTP probe counted %d under pressure, want 0", got)
+	}
+
+	// 2. Filtered gRPC health check in CaptureGRPC while paused: 0 pressure drops.
+	grpcOpts := models.IncomingOptions{
+		Filters: []models.Filter{{
+			BypassRule: models.BypassRule{Path: `^/grpc\.health\.v1\.Health/`},
+		}},
+	}
+	healthStream := &pkg.HTTP2Stream{
+		RequestPaused: true,
+		GRPCReq: &models.GrpcReq{
+			Headers: models.GrpcHeaders{PseudoHeaders: map[string]string{":path": "/grpc.health.v1.Health/Check"}},
+		},
+		GRPCResp: &models.GrpcResp{},
+	}
+	CaptureGRPC(ctx, zap.NewNop(), make(chan *models.TestCase, 1), healthStream, 9090, false, false, grpcOpts)
+	if got := mgr.NotRecordedUnderPressure().Total; got != 0 {
+		t.Fatalf("filtered gRPC health check counted %d under pressure, want 0", got)
+	}
+
+	// 3. Non-filtered gRPC call in CaptureGRPC while paused: counted once.
+	bizStream := &pkg.HTTP2Stream{
+		RequestPaused: true,
+		GRPCReq: &models.GrpcReq{
+			Headers: models.GrpcHeaders{PseudoHeaders: map[string]string{":path": "/orders.Service/Create"}},
+		},
+		GRPCResp: &models.GrpcResp{},
+	}
+	CaptureGRPC(ctx, zap.NewNop(), make(chan *models.TestCase, 1), bizStream, 9090, false, false, grpcOpts)
+	if got := mgr.NotRecordedUnderPressure().Total; got != 1 {
+		t.Fatalf("non-filtered gRPC call counted %d under pressure, want 1", got)
+	}
+
+	// 4. h2c-shaped HTTP request (Host only on req.Host, unset on Header["Host"])
+	// matching an include Host rule while paused is NOT treated as filtered and
+	// IS counted once under pressure.
+	h2cOpts := models.IncomingOptions{
+		Filters: []models.Filter{{
+			Headers:      map[string]string{"Host": `^public\.app$`},
+			FilterPolicy: models.Include,
+		}},
+	}
+	h2cReq, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://public.app/orders", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2cReq.Host = "public.app"
+	h2cReq.Header.Del("Host")
+	h2cReqBody := &trackCloser{Reader: strings.NewReader("in")}
+	h2cRespBody := &trackCloser{Reader: strings.NewReader("ok")}
+	h2cReq.Body = h2cReqBody
+	h2cResp := &http.Response{StatusCode: http.StatusOK, Body: h2cRespBody}
+	Capture(ctx, zap.NewNop(), make(chan *models.TestCase, 1), h2cReq, h2cResp, time.Now(), time.Now().Add(time.Millisecond), h2cOpts, false, false, 8080)
+	if !h2cReqBody.closed || !h2cRespBody.closed {
+		t.Fatalf("paused h2c Capture did not close bodies: req=%v resp=%v", h2cReqBody.closed, h2cRespBody.closed)
+	}
+	if got := mgr.NotRecordedUnderPressure().Total; got != 2 {
+		t.Fatalf("included h2c request under pressure counted %d total, want 2", got)
+	}
+}

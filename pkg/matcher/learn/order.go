@@ -888,16 +888,18 @@ func stdGroups(rec, live string) bool {
 }
 
 // wholeCopy decides a text whose two runs' words do not pair (a word was
-// added or dropped, or the text between them changed, rd.ChangedShape) as
-// one value where an earlier leaf holds the field whole in both runs: the
-// recorded text whole in R and round F's whole in F (a client_id of
-// base64url parts, sent back as it was given, whose '-' and '_' fall
-// elsewhere in each run). Word by word replay could never write it back;
-// whole, it is that leaf's value in each run, bound at the earliest such
-// leaf of the call's scope placed before it, as a word one place shows in
-// both runs is (wordBy). A text that holds an instant is left to the
-// instant's rules, and one no such leaf holds to the refusals after this:
-// ok is false there.
+// added or dropped, or the text between them changed, rd.ChangedShape), a
+// dotted signed token, or a copied UUID (wholeCopyUUID) as one value where an
+// earlier leaf holds the field whole in both runs: the recorded text whole in
+// R and round F's whole in F (a client_id of base64url parts whose '-' and '_'
+// fall elsewhere in each run, or a UUID of any version whose coinciding hex
+// group would otherwise stay literal or whose time-ordered instant span would
+// hit cannot-check). Word by word replay could never write it back; whole, it
+// is that leaf's value in each run, bound at the earliest such leaf of the
+// call's scope placed before it, as a word one place shows in both runs is
+// (wordBy). Any non-UUID text that holds an instant is left to the instant's
+// rules, and one no such leaf holds to the refusals after this: ok is false
+// there.
 //
 // The leaves read are an exchange's (p.rec and p.live: a recording's place
 // keeps its Raw, never a text), so stateBefore alone places one before the
@@ -907,7 +909,7 @@ func stdGroups(rec, live string) bool {
 // a longer value), so no echo is answered here, as none is for a whole word
 // wordBy binds.
 func (dc *decider) wholeCopy(path string, bare variables.Address, rec, live string, rd textReading) (Decision, bool) {
-	if len(rd.Instants) > 0 || !rd.ChangedShape && !slices.ContainsFunc(rd.Words, func(w readWord) bool { return w.RecIdx < 0 || w.LiveIdx < 0 }) && !dottedSignedToken(rec, live) {
+	if !wholeCopyUUID(rec, live, rd) && (len(rd.Instants) > 0 || !rd.ChangedShape && !slices.ContainsFunc(rd.Words, func(w readWord) bool { return w.RecIdx < 0 || w.LiveIdx < 0 }) && !dottedSignedToken(rec, live)) {
 		return Decision{}, false
 	}
 	var src []evPlace
@@ -920,6 +922,22 @@ func (dc *decider) wholeCopy(path string, bare variables.Address, rec, live stri
 		return Decision{}, false
 	}
 	return dc.bound(path, bare, -1, changedInstant{r: rec, l: live, rec: rec}, src, ", the earliest place before the call that holds it whole in both runs"), true
+}
+
+// wholeCopyUUID reports whether rec and live are both UUIDs (uuidForm, any
+// version) that differ across runs, carry at least one >= chanceBits changed
+// group, and cannot be safely bound word by word: either at least one of their
+// 5 hex groups coincided (leaving fewer changed words than groups, so the
+// coinciding group would stay literal and break replay on the next run) or a
+// time-ordered UUID's unkeyed instant span is present in rd.Instants (which
+// textInstant would otherwise refuse as cannot-check).
+func wholeCopyUUID(rec, live string, rd textReading) bool {
+	if rec == live || !uuidForm(rec) || !uuidForm(live) || len(rd.Words) >= len(rd.RecWords) && len(rd.Instants) == 0 {
+		return false
+	}
+	return slices.ContainsFunc(rd.Words, func(w readWord) bool {
+		return w.RecBits >= chanceBits && w.LiveBits >= chanceBits
+	})
 }
 
 // dottedSignedToken reports whether rec and live are both two-part signed

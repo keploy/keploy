@@ -27,6 +27,8 @@ func TestMemoryPressureKeepsCalmCapturedMocksDropsPressureRequestMocks(t *testin
 	calmTime := time.Now().Add(-10 * time.Second)
 
 	mgr := &SyncMockManager{
+		firstReqSeen:      true,
+		resolvedTestCount: models.StartupMockTestCaseWindow,
 		buffer: []*models.Mock{
 			{Spec: models.MockSpec{ReqTimestampMock: calmTime}},
 			{Spec: models.MockSpec{ReqTimestampMock: calmTime}},
@@ -85,7 +87,8 @@ func TestAPauseCostsTheMocksOfRequestsMadeDuringItWhenEverTheyAreDecoded(t *test
 	ofConnection := func(at time.Time) *models.Mock {
 		return &models.Mock{Spec: models.MockSpec{ReqTimestampMock: at, Metadata: map[string]string{"type": "connection"}}}
 	}
-	mgr := &SyncMockManager{}
+	// Past the startup window so ordinary per-test mocks made during a pause drop.
+	mgr := &SyncMockManager{firstReqSeen: true, resolvedTestCount: models.StartupMockTestCaseWindow}
 
 	mgr.SetMemoryPressure(true)
 	during := time.Now()
@@ -1768,8 +1771,12 @@ func TestSetMemoryPressurePreservesStartupMocks(t *testing.T) {
 		t.Fatalf("expected only the startup mock preserved after memory wipe; buffer=%d", len(mgr.buffer))
 	}
 
-	// New non-startup mocks whose request is during the now-active pressure
-	// are still dropped.
+	// Past the startup window, new non-startup mocks whose request is during
+	// the now-active pressure are still dropped.
+	mgr.mu.Lock()
+	mgr.firstReqSeen = true
+	mgr.resolvedTestCount = models.StartupMockTestCaseWindow
+	mgr.mu.Unlock()
 	mgr.AddMock(&models.Mock{Spec: models.MockSpec{ReqTimestampMock: time.Now()}})
 	if len(mgr.buffer) != 1 {
 		t.Fatalf("new mocks must still be dropped under memory pressure; buffer=%d", len(mgr.buffer))

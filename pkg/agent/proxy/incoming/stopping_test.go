@@ -78,7 +78,7 @@ func TestIngressSaysOtherAppFailuresAtErrorWhileStopping(t *testing.T) {
 func TestIngressSaysADialKeployEndedAtDebug(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err := New(zap.NewNop(), nil, &config.Config{}).dialApp(ctx, testnet.RefusedAddr(t, "tcp"), nil)
+	_, _, err := New(zap.NewNop(), nil, &config.Config{}).dialApp(ctx, testnet.RefusedAddr(t, "tcp"), nil)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("a dial under a canceled context returned %v, want the context's end", err)
 	}

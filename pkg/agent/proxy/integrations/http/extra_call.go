@@ -119,7 +119,50 @@ func (h *HTTP) ownCall(ctx context.Context, input *req, db, base integrations.Mo
 	for i, p := range at {
 		mocks[i] = owned[p]
 	}
-	return h.answeredMatch(ctx, input, db, headerNoise, bodyNoise, urlNoise, autoURLDynamic, false, schemaNoiseStrict, true)(mocks)
+	if !h.answeredMatch(ctx, input, db, headerNoise, bodyNoise, urlNoise, autoURLDynamic, false, schemaNoiseStrict, true)(mocks) {
+		return false
+	}
+	// Do not hide a strictly more specific (literal) background/session
+	// recording when the open test's own recordings only match via URL
+	// redaction (covering both plain strict fits and Spec.Variables mocks).
+	if hasURLRedaction() {
+		live := liveDestination(ctx, input)
+		minPoolSlots := func(pool []*models.Mock) int {
+			minSlots := -1
+			withVars, plain := splitVariableMocks(pool)
+			if len(plain) > 0 {
+				if fits, err := strictFits(ctx, input, live, plain, n, h.verifying()); err == nil && len(fits) > 0 {
+					_, s := preferFewerRedactedURLFits(input, fits, n.url)
+					if minSlots < 0 || s < minSlots {
+						minSlots = s
+					}
+				}
+			}
+			if len(withVars) > 0 && minSlots != 0 {
+				if vHits, _, vErr := h.variablePass(ctx, input, withVars, readVarScope(db), headerNoise, bodyNoise, urlNoise); vErr == nil && len(vHits) > 0 {
+					for _, vh := range vHits {
+						s := httpURLRedactedSlots(input, vh.mock, n.url)
+						if minSlots < 0 || s < minSlots {
+							minSlots = s
+						}
+					}
+				}
+			}
+			return minSlots
+		}
+		if ownMinSlots := minPoolSlots(filterHTTPPrimary(mocks)); ownMinSlots > 0 {
+			//nolint:staticcheck // SA1019: union of startup + session is the intended reusable background pool.
+			if session, sErr := db.GetSessionMocks(); sErr == nil && len(session) > 0 {
+				bgPool := filterHTTPPrimary(integrations.WithoutSpent(db, session))
+				if len(bgPool) > 0 {
+					if bgMinSlots := minPoolSlots(bgPool); bgMinSlots >= 0 && bgMinSlots < ownMinSlots {
+						return false
+					}
+				}
+			}
+		}
+	}
+	return true
 }
 
 // answeredMatch is the dry match extraCall and ownCall read a request

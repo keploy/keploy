@@ -117,6 +117,47 @@ func ReadRecordingFileAnyBounded(ctx context.Context, root, path, name string, p
 	return nil, "", fs.ErrNotExist
 }
 
+// OpenRecordingFileAnyBounded opens a file of the recording at root inside it
+// (the preferred format's file, else the other's) as a regular file via
+// safeyaml.OpenFileIn. When limit > 0, files larger than limit are refused
+// before reading; when limit <= 0, no whole-file size cap is applied so callers
+// can stream arbitrarily large regular files. Only fs.ErrNotExist passes on to
+// the other format; symlinks escaping root and non-regular files are refused.
+func OpenRecordingFileAnyBounded(ctx context.Context, root, path, name string, preferred Format, limit int64) (*os.File, int64, Format, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, "", err
+	}
+	for _, f := range [2]Format{preferred, otherFormat(preferred)} {
+		filePath := filepath.Join(path, name+"."+f.FileExtension())
+		file, size, err := openBounded(root, filePath, limit)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, 0, "", err
+		}
+		return file, size, f, nil
+	}
+	return nil, 0, "", fs.ErrNotExist
+}
+
+func openBounded(root, path string, limit int64) (*os.File, int64, error) {
+	r, rel, err := recordingRoot(root, path)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer func() { _ = r.Close() }()
+	f, size, err := safeyaml.OpenFileIn(r, rel, limit)
+	if err != nil {
+		refused := fmt.Sprintf("the recording's file %q is read only inside its recording %q", rel, root)
+		if out := linkout.Explain(r, root, rel, refused, err); out != nil {
+			return nil, 0, out
+		}
+		return nil, 0, fmt.Errorf("%s: %w", refused, err)
+	}
+	return f, size, nil
+}
+
 // readBounded reads path, a file of the recording at root, inside it, as
 // safeyaml.ReadFileIn reads it.
 func readBounded(root, path string, limit int64) ([]byte, error) {

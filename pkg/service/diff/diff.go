@@ -142,6 +142,32 @@ func ComputeDiff(report1, report2 *models.TestReport) *DiffResult {
 	return result
 }
 
+type reportStreamer interface {
+	StreamReport(ctx context.Context, testRunID string, testSetID string, onTest func(*models.TestResult) error) (*models.TestReport, error)
+}
+
+func (d *Diff) loadReportStatuses(ctx context.Context, runID string, testSetID string) (*models.TestReport, error) {
+	if sr, ok := d.reportDB.(reportStreamer); ok {
+		var tests []models.TestResult
+		head, err := sr.StreamReport(ctx, runID, testSetID, func(tc *models.TestResult) error {
+			tests = append(tests, models.TestResult{
+				TestCaseID: tc.TestCaseID,
+				Status:     tc.Status,
+			})
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		if head == nil {
+			head = &models.TestReport{}
+		}
+		head.Tests = tests
+		return head, nil
+	}
+	return d.reportDB.GetReport(ctx, runID, testSetID)
+}
+
 // Compare computes and prints status changes, additions, and removals across
 // the selected test sets (or test sets common to both runs when testSets is
 // empty).
@@ -161,12 +187,12 @@ func (d *Diff) Compare(ctx context.Context, run1 string, run2 string, testSets [
 	}
 
 	for _, testSetID := range selectedTestSets {
-		report1, err := d.reportDB.GetReport(ctx, run1, testSetID)
+		report1, err := d.loadReportStatuses(ctx, run1, testSetID)
 		if err != nil {
 			return fmt.Errorf("%s failed to load report for run %q and test-set %q: %w", utils.Emoji, run1, testSetID, err)
 		}
 
-		report2, err := d.reportDB.GetReport(ctx, run2, testSetID)
+		report2, err := d.loadReportStatuses(ctx, run2, testSetID)
 		if err != nil {
 			return fmt.Errorf("%s failed to load report for run %q and test-set %q: %w", utils.Emoji, run2, testSetID, err)
 		}

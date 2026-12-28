@@ -1884,6 +1884,34 @@ func DrainsAfterStop(ctx context.Context) bool {
 	return v
 }
 
+// RecordHandoffHeader marks a /graceful-shutdown request sent because the
+// recording control-plane client is handing off ownership (e.g., HA failover or
+// rolling restart) while the recording itself continues and a successor client
+// will reconnect /agent/incoming. Older agents ignore the header and run the
+// plain discard drainer; agents that support it drain tcChan into a bounded
+// handoff buffer (count, bytes, TTL) that the next /agent/incoming stream takes
+// over, dropping and counting overflow/expiry via NoteNotHandedOn without ever
+// blocking ingress.
+const RecordHandoffHeader = "Keploy-Record-Handoff"
+
+type recordHandoffKey struct{}
+
+// WithRecordHandoff marks ctx as a recording-owner handoff (not a terminal
+// recording stop) for AgentClient.NotifyGracefulShutdown and
+// Agent.SetGracefulShutdown.
+func WithRecordHandoff(ctx context.Context) context.Context {
+	return context.WithValue(ctx, recordHandoffKey{}, true)
+}
+
+// IsRecordHandoff reports whether ctx was marked with WithRecordHandoff.
+func IsRecordHandoff(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(recordHandoffKey{}).(bool)
+	return v
+}
+
 // DrainsOnAgentStopHeader marks an agent frame stream (test cases, mocks,
 // mappings) whose client drains it once the agent says a stop signal reached
 // it (StopNoticePath), and closes it then: something else stops this agent

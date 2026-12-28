@@ -146,6 +146,39 @@ never overrides a token the agent was handed (the agent says it is ignored),
 and it does not cover a token file the agent cannot read. No keploy launcher
 sets it. Default: unset.
 
+### `KEPLOY_HOST_NETWORK` — `1` \| `true`
+
+Marks a containerized agent (`--is-docker`) running in the host network
+namespace (`docker run --network host` or a Kubernetes `hostNetwork: true`
+sidecar). Values `1` and `true` (case-insensitive) enable it; default: unset.
+
+**Bind-policy behavior:** Native Keploy runs (`record`, `test`, `agent`) bind
+all internal listeners (proxy, DNS, and the agent control-plane HTTP server)
+to loopback (`127.0.0.1` / `::1`) only, never wildcard `0.0.0.0` / `::`. To
+reach a remote or containerized agent:
+
+- **Docker bridge:** publish the container port (`docker run -p ...`); inside
+  a bridge container Keploy binds its UP non-loopback container interface
+  addresses (skipping any unbindable addresses such as tentative IPv6) plus
+  `127.0.0.1`.
+- **Host-network container / Kubernetes `hostNetwork: true` sidecar:** set
+  `KEPLOY_HOST_NETWORK=1` so the proxy and DNS listeners stay on loopback
+  rather than exposing a host LAN IP, and pair with `KEPLOY_POD_IP` if the
+  control-plane HTTP server must be reachable from outside the pod.
+
+DaemonSet node agents started with `KEPLOY_DAEMONSET_ENABLED=true` keep their
+node/container proxy IP for cross-netns pods and bind no control-plane HTTP
+server.
+
+### `KEPLOY_POD_IP` — concrete IP address
+
+Optional Kubernetes pod IP (typically populated from the downward API
+`status.podIP`) for containerized agents (`--is-docker`). When set to a
+concrete non-wildcard IPv4 or IPv6 literal, the agent control-plane HTTP
+server binds `127.0.0.1` plus `KEPLOY_POD_IP` without opening a wildcard
+`0.0.0.0` listener (and without binding arbitrary host interfaces when
+`KEPLOY_HOST_NETWORK=1` is set). Default: unset.
+
 ## Profiling / diagnostics
 
 ### `PPROF_PORT` — positive integer (keploy OSS)

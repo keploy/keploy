@@ -1,7 +1,9 @@
 package routes
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -641,5 +643,118 @@ func TestHandleIncoming_WallInvertedMonoOrderedTestCaseNotDropped(t *testing.T) 
 	}
 	if models.IsInvertedWindow(grpcTC.GrpcReq.Timestamp, grpcTC.GrpcResp.Timestamp) {
 		t.Fatalf("grpcTC response timestamp was not reconciled: req=%v resp=%v", grpcTC.GrpcReq.Timestamp, grpcTC.GrpcResp.Timestamp)
+	}
+}
+
+// A --sync test case handed onto the stream whose open window is then given up
+// under memory pressure (ResolveKeptIfOpen -> reportLeftOut + RevokeTestCase)
+// must increment SuppressedUnderPressure exactly once, not twice when
+// HandleIncoming pops the revoked test case during an overlapping pressure span.
+func TestHandleIncoming_RevokedPressureWindowNotDoubleCounted(t *testing.T) {
+	mgr := syncmgr.Get()
+	mgr.SetWatermark(nil)
+	mgr.SetOutputChannel(make(chan *models.Mock, 32))
+	mgr.SetMappingChannel(context.Background(), make(chan models.TestMockMapping, 32))
+	mgr.StartRecordSession()
+	mgr.TakeLeftovers()
+	mgr.SetFirstRequestSignaled()
+	mgr.SetMemoryPressure(false)
+	t.Cleanup(func() { mgr.SetMemoryPressure(false) })
+
+	// Advance past the startup-mock rescue window so stale mocks are held for
+	// open windows rather than rescued as startup traffic.
+	warmupBase := time.Now().Add(-30 * time.Second)
+	for i := 0; i < models.StartupMockTestCaseWindow; i++ {
+		wStart := warmupBase.Add(time.Duration(i) * time.Millisecond)
+		mgr.ResolveRange(wStart, wStart.Add(time.Millisecond), fmt.Sprintf("warmup-%d", i), true, true)
+	}
+
+	// Place a per-test mock inside win (>10s old) so ResolveRange moves it into
+	// the hold buffer, then SetMemoryPressure(true) gives up win with
+	// LostToMemoryPressure. Set end after the pressure span so
+	// WasPressureActiveInWindow(start, end) is also true when HandleIncoming
+	// pops the already-handed-on test case, in both arrival orders.
+	for _, tcOrder := range []struct {
+		name                string
+		streamBeforeResolve bool
+	}{
+		{name: "resolve_before_stream", streamBeforeResolve: false},
+		{name: "stream_before_resolve", streamBeforeResolve: true},
+	} {
+		t.Run(tcOrder.name, func(t *testing.T) {
+			start := time.Now().Add(-12 * time.Second)
+			win := mgr.OpenWindow(start, nil)
+			defer win.Close()
+			mockT := start.Add(10 * time.Millisecond)
+			early := &models.Mock{
+				Name:         "mocks",
+				Kind:         models.HTTP,
+				ConnectionID: "sync-pressure-dedup-conn-" + tcOrder.name,
+				Spec: models.MockSpec{
+					ReqTimestampMock: mockT,
+					ResTimestampMock: mockT.Add(50 * time.Millisecond),
+				},
+				TestModeInfo: models.TestModeInfo{
+					Lifetime:        models.LifetimePerTest,
+					LifetimeDerived: true,
+				},
+			}
+			mgr.AddMock(early)
+			staleStart := time.Now().Add(-time.Second)
+			mgr.ResolveRange(staleStart, staleStart.Add(5*time.Millisecond), "stale-sweep", true, true)
+
+			before := mgr.SuppressedUnderPressure()
+			mgr.SetMemoryPressure(true)
+			mgr.SetMemoryPressure(false)
+			end := time.Now().Add(time.Second)
+
+			tcName := models.CaptureIDPrefix + "sync-pressure-dedup-" + tcOrder.name
+			if on, _ := mgr.WasPressureActiveInWindow(start, end); !on {
+				t.Fatal("fixture: expected pressure span to overlap [start, end]")
+			}
+
+			runStream := func() {
+				tcs := make(chan *models.TestCase, 1)
+				resp := openStream(t, tcs)
+				tcs <- &models.TestCase{
+					CaptureID: tcName,
+					Kind:      models.HTTP,
+					HTTPReq:   models.HTTPReq{Timestamp: start},
+					HTTPResp:  models.HTTPResp{Timestamp: end},
+				}
+				close(tcs)
+				if got := streamedNames(t, resp); len(got) != 0 {
+					t.Fatalf("revoked pressure-dropped test case was streamed: %v", got)
+				}
+			}
+			runResolve := func() {
+				if mgr.ResolveKeptIfOpen(win, start, end, tcName, false) {
+					t.Fatal("expected ResolveKeptIfOpen to fail for window given up under memory pressure")
+				}
+				mgr.RevokeTestCase(tcName)
+			}
+
+			if tcOrder.streamBeforeResolve {
+				// Production HandOn -> ResolveKeptIfOpen order: HandleIncoming
+				// suppresses the handed-on test case before ResolveKeptIfOpen runs.
+				runStream()
+				if got := mgr.SuppressedUnderPressure() - before; got != 1 {
+					t.Fatalf("SuppressedUnderPressure delta after HandleIncoming = %d, want 1", got)
+				}
+				runResolve()
+				if got := mgr.SuppressedUnderPressure() - before; got != 1 {
+					t.Fatalf("SuppressedUnderPressure delta after ResolveKeptIfOpen = %d, want 1 (double-counted)", got)
+				}
+			} else {
+				runResolve()
+				if got := mgr.SuppressedUnderPressure() - before; got != 1 {
+					t.Fatalf("SuppressedUnderPressure delta after ResolveKeptIfOpen = %d, want 1", got)
+				}
+				runStream()
+				if got := mgr.SuppressedUnderPressure() - before; got != 1 {
+					t.Fatalf("SuppressedUnderPressure delta after HandleIncoming = %d, want 1 (double-counted)", got)
+				}
+			}
+		})
 	}
 }

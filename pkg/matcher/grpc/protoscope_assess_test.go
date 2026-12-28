@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/protocolbuffers/protoscope"
+	"go.keploy.io/server/v3/pkg/matcher/protobuf"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -201,7 +202,7 @@ func TestMatch_NoSchemaStringsBothReadAsMessages(t *testing.T) {
 		if fi := res.FailureInfo; fi.Risk != models.Medium || fi.Assessment == nil || !slices.Equal(fi.Assessment.ValueChanges, []string{"1"}) {
 			t.Fatalf("%q: graded %s %v, assessment %+v; want MEDIUM, field 1's value changed", live, fi.Risk, fi.Category, fi.Assessment)
 		}
-		if paths, skipped := ProtoscopeNoisePaths(res.BodyResult[2].Expected, res.BodyResult[2].Actual, false); !slices.Equal(paths, []string{"1"}) || len(skipped) != 0 {
+		if paths, skipped := protobuf.NoisePaths(res.BodyResult[2].Expected, res.BodyResult[2].Actual, false); !slices.Equal(paths, []string{"1"}) || len(skipped) != 0 {
 			t.Fatalf("%q: noise paths %v skipped %v; want [1]", live, paths, skipped)
 		}
 	}
@@ -305,7 +306,7 @@ func TestMatch_NoSchemaPrintableSubMessageStaysAMessage(t *testing.T) {
 	if fi := res.FailureInfo; fi.Risk != models.High || fi.Assessment == nil || !slices.Equal(fi.Assessment.RemovedFields, []string{"3.5"}) {
 		t.Fatalf("graded %s %v, assessment %+v; want HIGH, 3.5 removed", fi.Risk, fi.Category, fi.Assessment)
 	}
-	if paths, skipped := ProtoscopeNoisePaths(res.BodyResult[2].Expected, res.BodyResult[2].Actual, false); slices.Contains(paths, "3") || len(skipped) == 0 {
+	if paths, skipped := protobuf.NoisePaths(res.BodyResult[2].Expected, res.BodyResult[2].Actual, false); slices.Contains(paths, "3") || len(skipped) == 0 {
 		t.Fatalf("learned %v, refused %v; want 3.5 refused and 3 never learned", paths, skipped)
 	}
 }
@@ -313,7 +314,7 @@ func TestMatch_NoSchemaPrintableSubMessageStaysAMessage(t *testing.T) {
 // A stream's merged assessment names each category once, and drops a
 // message's reason its field lists no longer bear out.
 func TestMergeAssessmentsKeepsOneOfEach(t *testing.T) {
-	merged := mergeAssessments([]*models.FailureAssessment{
+	merged := protobuf.MergeAssessments([]*models.FailureAssessment{
 		{Risk: models.High, Category: []models.FailureCategory{models.SchemaBroken}, RemovedFields: []string{"2"}, Reasons: []string{"Removed fields: 2"}},
 		{Risk: models.High, Category: []models.FailureCategory{models.InternalFailure}},
 		{Risk: models.High, Category: []models.FailureCategory{models.SchemaBroken}, RemovedFields: []string{"3"}},
@@ -356,9 +357,9 @@ func TestMatch_MarkedBodyIsNotDecoded(t *testing.T) {
 // A message on one side and a value its noise pattern allowed on the other
 // is a changed value, whichever side holds the message.
 func TestProtoscopeAssessment_MarkAgainstAMessage(t *testing.T) {
-	msg, mark := "2: 1\n3: {\n  1: 5\n}", "2: 1\n3: "+noiseMark
+	msg, mark := "2: 1\n3: {\n  1: 5\n}", "2: 1\n3: "+protobuf.NoiseMark
 	for _, sides := range [][2]string{{msg, mark}, {mark, msg}} {
-		a, ok := protoscopeAssessment(sides[0], sides[1])
+		a, ok := protobuf.Assess(sides[0], sides[1])
 		if !ok || a.Risk != models.Medium || !slices.Equal(a.ValueChanges, []string{"3"}) || len(a.AddedFields)+len(a.RemovedFields) != 0 {
 			t.Fatalf("%q -> %q: %v %+v; want MEDIUM, field 3's value changed", sides[0], sides[1], ok, a)
 		}
@@ -407,7 +408,7 @@ func TestMatch_GuardedFieldOfAnotherWireType(t *testing.T) {
 	}
 	// A message too deep to walk is still a length-delimited field.
 	deep := "1: 5"
-	for i := 0; i < maxCanonDepth+3; i++ {
+	for i := 0; i < protobuf.MaxCanonDepth+3; i++ {
 		deep = "1: {\n" + deep + "\n}"
 	}
 	if pass, res := Match(grpcTestCase("2: 1\n3: {\n"+deep+"\n}", map[string][]string{"body.3": {".*"}}), grpcActual("2: 1\n3: {\"abc\"}"),
@@ -432,56 +433,16 @@ func TestMatch_GuardedFieldOfAnotherWireType(t *testing.T) {
 // limit falls: no message past it is read as bytes.
 func TestProtoscopeAssessment_TooDeepHasNoReading(t *testing.T) {
 	wrap := func(s string) string {
-		for i := 0; i < maxCanonDepth+3; i++ {
+		for i := 0; i < protobuf.MaxCanonDepth+3; i++ {
 			s = "1: {\n" + s + "\n}"
 		}
 		return s
 	}
 	exp, act := wrap("2: 5\n3: 1"), wrap("2: 6")
-	if a, ok := protoscopeAssessment(exp, act); ok {
+	if a, ok := protobuf.Assess(exp, act); ok {
 		t.Fatalf("a body too deep was graded: %+v", a)
 	}
-	if paths, skipped := ProtoscopeNoisePaths(exp, act, false); len(paths) != 0 || len(skipped) != 1 || skipped[0].Reason != "STRUCTURAL" {
+	if paths, skipped := protobuf.NoisePaths(exp, act, false); len(paths) != 0 || len(skipped) != 1 || skipped[0].Reason != "STRUCTURAL" {
 		t.Fatalf("a body too deep: paths %v skipped %v; want refused, structural", paths, skipped)
-	}
-}
-
-// Every scalar protoscope writes with no schema has its wire type.
-func TestScalarKind(t *testing.T) {
-	for _, r := range []struct{ rest, kind string }{
-		{"7", kindVarint}, {"-7", kindVarint}, {"long-form:1 7", kindVarint},
-		{"7i32", kindI32}, {"1.5i32", kindI32}, {"inf32", kindI32}, {"-inf32", kindI32},
-		{"7i64", kindI64}, {"1.5  # 0x3ff8000000000000i64", kindI64}, {"0x7ff8000000000001i64", kindI64},
-		{"inf64", kindI64}, {"-inf64", kindI64}, {"1.0e10", kindI64}, {"-0.0", kindI64},
-		{"EGROUP", ""}, {"-", ""}, {"z", ""}, {"inf", ""}, {"nan", ""}, {"long-form:x 7", ""},
-	} {
-		kind, ok := scalarKind(r.rest)
-		if kind != r.kind || ok != (r.kind != "") {
-			t.Errorf("scalarKind(%q) = %q %v, want %q", r.rest, kind, ok, r.kind)
-		}
-	}
-}
-
-// sameLow32 compares only the low 32 bits a 32-bit field reads: a value
-// that differs only above bit 31 reads as the same field value, and a
-// negative value reads as its unsigned low-32 form.
-func TestSameLow32(t *testing.T) {
-	cases := []struct {
-		a, b string
-		want bool
-	}{
-		{"7", "7", true},
-		{"1", "2", false},
-		{"4294967297", "1", true},            // 2^32+1 and 1: same low 32 bits
-		{"18446744073709551615", "-1", true}, // max uint64 and -1
-		{"-1", "4294967295", true},           // sign-extended -1 reads as 0xFFFFFFFF
-		{"long-form:2 5", "5", true},
-		{"4294967296", "1", false},
-		{"x", "1", false},
-	}
-	for _, c := range cases {
-		if got := sameLow32(c.a, c.b); got != c.want {
-			t.Errorf("sameLow32(%q, %q) = %v, want %v", c.a, c.b, got, c.want)
-		}
 	}
 }

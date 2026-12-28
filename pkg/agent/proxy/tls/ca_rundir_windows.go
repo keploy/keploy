@@ -35,3 +35,11 @@ func runEnded(dir string) (release func(), ended bool) {
 // ownedByThisUser is true: the temp directory on Windows is the user's own
 // (%LOCALAPPDATA%\Temp), so every directory in it is.
 func ownedByThisUser(string) bool { return true }
+
+// chmodDirNoFollow is a no-op on Windows, where POSIX directory mode bits do
+// not apply.
+func chmodDirNoFollow(string, os.FileMode) error { return nil }
+
+// chmodExportDir is a no-op on Windows, where POSIX directory mode bits do not
+// apply.
+func chmodExportDir(string, os.FileMode) error { return nil }

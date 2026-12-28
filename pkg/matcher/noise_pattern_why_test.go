@@ -9,7 +9,7 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 )
 
-// patternReasons are the reasons of an assessment that name a keploy.yml
+// patternReasons are the reasons of an assessment that name the test's
 // noise pattern.
 func patternReasons(t *testing.T, exp, act string, noise map[string][]string) []string {
 	t.Helper()
@@ -19,14 +19,14 @@ func patternReasons(t *testing.T, exp, act string, noise map[string][]string) []
 	}
 	var out []string
 	for _, r := range assess.Reasons {
-		if strings.HasPrefix(r, "keploy.yml's noise") {
+		if strings.HasPrefix(r, "the noise applied to this test") {
 			out = append(out, r)
 		}
 	}
 	return out
 }
 
-// A test's response comparison names a field keploy.yml's noise lets vary
+// A test's response comparison names a field the noise applied to this test lets vary
 // only within patterns when a side's value is outside them: the field, the
 // patterns and the side, by its shape and never its text.
 func TestFailureAssessmentNamesTheNoisePatternAndTheSide(t *testing.T) {
@@ -41,28 +41,28 @@ func TestFailureAssessmentNamesTheNoisePatternAndTheSide(t *testing.T) {
 			exp:   `{"id":1,"n":"a"}`,
 			act:   `{"id":22,"n":"a"}`,
 			noise: map[string][]string{"id": {"^1$"}},
-			want:  []string{PatternWhy("id", []string{"^1$"}, "live", "a number of 2 characters")},
+			want:  []string{ResponsePatternWhy("id", []string{"^1$"}, "live", "a number of 2 characters")},
 		},
 		{
 			name:  "the recorded value is outside the pattern",
 			exp:   `{"id":22,"n":"a"}`,
 			act:   `{"id":1,"n":"a"}`,
 			noise: map[string][]string{"id": {"^1$"}},
-			want:  []string{PatternWhy("id", []string{"^1$"}, "recorded", "a number of 2 characters")},
+			want:  []string{ResponsePatternWhy("id", []string{"^1$"}, "recorded", "a number of 2 characters")},
 		},
 		{
 			name:  "the live side lacks the field",
 			exp:   `{"id":1,"n":"a"}`,
 			act:   `{"n":"a"}`,
 			noise: map[string][]string{"id": {"^1$"}},
-			want:  []string{PatternWhy("id", []string{"^1$"}, "live", "absent")},
+			want:  []string{ResponsePatternWhy("id", []string{"^1$"}, "live", "absent")},
 		},
 		{
 			name:  "a string by its length, a second pattern quoted too",
 			exp:   `{"token":"tok-abc"}`,
 			act:   `{"token":"secret"}`,
 			noise: map[string][]string{"token": {"^tok-", "^key-"}},
-			want:  []string{PatternWhy("token", []string{"^tok-", "^key-"}, "live", "a string of 6 bytes")},
+			want:  []string{ResponsePatternWhy("token", []string{"^tok-", "^key-"}, "live", "a string of 6 bytes")},
 		},
 		{
 			name:  "a boolean and null",
@@ -70,8 +70,8 @@ func TestFailureAssessmentNamesTheNoisePatternAndTheSide(t *testing.T) {
 			act:   `{"ok":false,"v":"x"}`,
 			noise: map[string][]string{"ok": {"^true$"}, "v": {"^null$"}},
 			want: []string{
-				PatternWhy("ok", []string{"^true$"}, "live", "a boolean"),
-				PatternWhy("v", []string{"^null$"}, "live", "a string of 1 byte"),
+				ResponsePatternWhy("ok", []string{"^true$"}, "live", "a boolean"),
+				ResponsePatternWhy("v", []string{"^null$"}, "live", "a string of 1 byte"),
 			},
 		},
 		{
@@ -81,21 +81,21 @@ func TestFailureAssessmentNamesTheNoisePatternAndTheSide(t *testing.T) {
 			exp:   `{"n":1}`,
 			act:   `{"n":2,"id":1}`,
 			noise: map[string][]string{"id": {"^1$"}},
-			want:  []string{PatternWhy("id", []string{"^1$"}, "recorded", "absent")},
+			want:  []string{ResponsePatternWhy("id", []string{"^1$"}, "recorded", "absent")},
 		},
 		{
 			name:  "the recorded null is outside the pattern",
 			exp:   `{"v":null}`,
 			act:   `{"v":"x"}`,
 			noise: map[string][]string{"v": {"^x$"}},
-			want:  []string{PatternWhy("v", []string{"^x$"}, "recorded", "null")},
+			want:  []string{ResponsePatternWhy("v", []string{"^x$"}, "recorded", "null")},
 		},
 		{
 			name:  "an array's scalar elements are each held to its pattern",
 			exp:   `{"o":{"tags":["t1"]}}`,
 			act:   `{"o":{"tags":["x1"]}}`,
 			noise: map[string][]string{"o.tags": {"^t"}},
-			want:  []string{PatternWhy("o.tags[]", []string{"^t"}, "live", "a string of 2 bytes")},
+			want:  []string{ResponsePatternWhy("o.tags[]", []string{"^t"}, "live", "a string of 2 bytes")},
 		},
 		{
 			// The comparison accepts every value under an object a dotted
@@ -133,7 +133,7 @@ func TestFailureAssessmentNamesTheNoisePatternAndTheSide(t *testing.T) {
 			exp:   `{"o":{"tags":["t1","t2"]}}`,
 			act:   `{"o":{"tags":["t1","x1"]}}`,
 			noise: map[string][]string{"o.tags": {"^t"}},
-			want:  []string{PatternWhy("o.tags[]", []string{"^t"}, "live", "a string of 2 bytes")},
+			want:  []string{ResponsePatternWhy("o.tags[]", []string{"^t"}, "live", "a string of 2 bytes")},
 		},
 		{
 			// A dot-free entry excuses an array it names whole.
@@ -208,31 +208,31 @@ func TestHeaderPatternWhysNameTheHeaderPatternAndSide(t *testing.T) {
 			name: "the live value is outside the pattern",
 			rec:  http.Header{"X-Req": {"r-1"}},
 			act:  http.Header{"X-Req": {"zz"}},
-			want: []string{PatternWhy("header.X-Req", []string{"^r-"}, "live", "a string of 2 bytes")},
+			want: []string{ResponsePatternWhy("header.X-Req", []string{"^r-"}, "live", "a string of 2 bytes")},
 		},
 		{
 			name: "the recorded value is outside the pattern",
 			rec:  http.Header{"X-Req": {"zzz"}},
 			act:  http.Header{"X-Req": {"r-2"}},
-			want: []string{PatternWhy("header.X-Req", []string{"^r-"}, "recorded", "a string of 3 bytes")},
+			want: []string{ResponsePatternWhy("header.X-Req", []string{"^r-"}, "recorded", "a string of 3 bytes")},
 		},
 		{
 			name: "the live side lacks the header",
 			rec:  http.Header{"X-Req": {"r-1"}},
 			act:  http.Header{},
-			want: []string{PatternWhy("header.X-Req", []string{"^r-"}, "live", "absent")},
+			want: []string{ResponsePatternWhy("header.X-Req", []string{"^r-"}, "live", "absent")},
 		},
 		{
 			name: "the recorded side lacks the header",
 			rec:  http.Header{},
 			act:  http.Header{"X-Req": {"r-1"}},
-			want: []string{PatternWhy("header.X-Req", []string{"^r-"}, "recorded", "absent")},
+			want: []string{ResponsePatternWhy("header.X-Req", []string{"^r-"}, "recorded", "absent")},
 		},
 		{
 			name: "a second live value outside the pattern",
 			rec:  http.Header{"X-Req": {"r-1"}},
 			act:  http.Header{"X-Req": {"r-1", "zz"}},
-			want: []string{PatternWhy("header.X-Req", []string{"^r-"}, "live", "a string of 2 bytes")},
+			want: []string{ResponsePatternWhy("header.X-Req", []string{"^r-"}, "live", "a string of 2 bytes")},
 		},
 		{
 			name: "both inside the pattern, another header differs",
@@ -286,5 +286,20 @@ func TestShapesCountTheirUnits(t *testing.T) {
 		if c.got != c.want {
 			t.Errorf("shape %q; want %q", c.got, c.want)
 		}
+	}
+}
+
+// A test's response comparison names no source of its noise: the test set's
+// and auto-replay's learned noise are merged into keploy.yml's there, so
+// "keploy.yml's noise" would blame a file the user never wrote it in. A
+// mock's match, which reads keploy.yml's alone, still names it.
+func TestResponsePatternWhyNamesNoSource(t *testing.T) {
+	got := ResponsePatternWhy("header.timer", []string{`^-?[0-9]+\.[0-9]+$`}, "live", "a string of 2 bytes")
+	want := `the noise applied to this test lets header.timer vary only within "^-?[0-9]+\\.[0-9]+$"; the live value (a string of 2 bytes) is outside it, so it is compared`
+	if got != want {
+		t.Fatalf("response reason:\n got %s\nwant %s", got, want)
+	}
+	if got := PatternWhy("body.id", []string{"^1$"}, "live", "a number of 2 characters"); !strings.HasPrefix(got, "keploy.yml's noise lets body.id") {
+		t.Fatalf("a mock's reason lost its source: %s", got)
 	}
 }

@@ -79,8 +79,8 @@ func TestOwnedByThisUser(t *testing.T) {
 }
 
 // A run's directory and files keep their modes whatever the process's umask:
-// the app may run as another user (under sudo) and must read them. keploy's
-// main sets umask 0, so only a restrictive umask shows a mode left to it.
+// the app may run as another user (under sudo) and must read them, so a
+// restrictive umask must not strip group/other read or traverse bits.
 func TestSetupCaCertEnv_ModesHoldUnderARestrictiveUmask(t *testing.T) {
 	isolateCertEnv(t)
 	tmp := useTempDir(t)
@@ -111,7 +111,12 @@ func TestSetupCaCertEnv_ModesHoldUnderARestrictiveUmask(t *testing.T) {
 	if dirs := runDirsIn(t, tmp); len(dirs) != 1 || dirs[0] != dir {
 		t.Fatalf("the temp directory holds %q; want this run's one, %q", dirs, dir)
 	}
-	for p, want := range map[string]os.FileMode{dir: 0o755, os.Getenv(envSSLCertFile): 0o644, os.Getenv("NODE_EXTRA_CA_CERTS"): 0o644} {
+	for p, want := range map[string]os.FileMode{
+		dir:                              0o755,
+		os.Getenv(envSSLCertFile):        0o644,
+		os.Getenv("NODE_EXTRA_CA_CERTS"): 0o644,
+		filepath.Join(dir, runJavaTrustStoreFile): 0o644,
+	} {
 		st, err := os.Stat(p)
 		if err != nil {
 			t.Fatal(err)

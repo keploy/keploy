@@ -503,15 +503,11 @@ func (r *Runner) setupTestSet(parentCtx context.Context, testSetID string, backd
 
 	// Disk fetch uses the widest window; per-test containment is
 	// enforced by the agent via UpdateMockParams at step time.
-	filtered, unfiltered, skipped, whole, err := r.loadMocks(gCtx, testSetID, mocksThatHaveMappings, mocksWeNeed)
+	filtered, unfiltered, skipped, err := r.loadMocks(gCtx, testSetID, mocksThatHaveMappings, mocksWeNeed)
 	if err != nil {
 		return nil, err
 	}
 	filtered, unfiltered = models.ServeWorkerScopeAsSession(filtered, unfiltered, workerRuleMocks, curatedMocks)
-	// A per-test read the recording proves stable is served to every step,
-	// as keploy test serves it (models.ServeStableReadsAsSession); not under
-	// the proven switch, where a step is answered only from what it owns.
-	filtered, unfiltered = models.ServeStableReadsAsSession(filtered, unfiltered, whole.AllPerTest, whole.AllSession, r.recordedWindows(gCtx, testSetID))
 
 	var workerMockSet map[string]struct{}
 	if len(workerRuleMocks) > 0 || len(curatedMocks) > 0 {
@@ -636,11 +632,7 @@ func (r *Runner) strictMockWindow() bool {
 // each payload back as it sends the mock to the agent. skipped is the
 // documents the store's decoders skipped (models.TestSetMocks.Skipped), nil
 // from a store that reads one pool per call.
-//
-// whole holds the set's per-test and session mocks before the mapping prune
-// (models.TestSetMocks.AllPerTest, AllSession), from a store that reads them;
-// models.ServeStableReadsAsSession reads its evidence from them.
-func (r *Runner) loadMocks(ctx context.Context, testSetID string, mocksThatHaveMappings, mocksWeNeed map[string]bool) (filtered, unfiltered []*models.Mock, skipped map[string]models.Kind, whole models.TestSetMocks, err error) {
+func (r *Runner) loadMocks(ctx context.Context, testSetID string, mocksThatHaveMappings, mocksWeNeed map[string]bool) (filtered, unfiltered []*models.Mock, skipped map[string]models.Kind, err error) {
 	var set models.TestSetMocks
 	switch reader := r.mockDB.(type) {
 	case keployPkg.TestSetMockIndexReader:
@@ -648,39 +640,13 @@ func (r *Runner) loadMocks(ctx context.Context, testSetID string, mocksThatHaveM
 	case keployPkg.TestSetMocksReader:
 		set, err = reader.GetTestSetMocks(ctx, testSetID, models.BaseTime, time.Now(), mocksThatHaveMappings, mocksWeNeed)
 	default:
-		filtered, unfiltered, skipped, err = r.loadMocksPerPool(ctx, testSetID, mocksThatHaveMappings, mocksWeNeed)
-		return filtered, unfiltered, skipped, models.TestSetMocks{}, err
+		return r.loadMocksPerPool(ctx, testSetID, mocksThatHaveMappings, mocksWeNeed)
 	}
 	if err != nil {
 		// The pass that failed is the one the per-test pool was read in.
-		return nil, nil, nil, models.TestSetMocks{}, fmt.Errorf("failed to get filtered mocks: %w", err)
+		return nil, nil, nil, fmt.Errorf("failed to get filtered mocks: %w", err)
 	}
-	return set.Filtered, set.Unfiltered, set.Skipped, models.TestSetMocks{AllPerTest: set.AllPerTest, AllSession: set.AllSession}, nil
-}
-
-// recordedWindows is the recorded window of each of testSetID's test cases,
-// from a test-case store that reads a set's cases whole; nil from one that
-// does not, or on a read error (the evidence then counts connections only).
-func (r *Runner) recordedWindows(ctx context.Context, testSetID string) []models.TestWindow {
-	reader, ok := r.testCaseDB.(interface {
-		GetTestCases(ctx context.Context, testSetID string) ([]*models.TestCase, error)
-	})
-	if !ok {
-		return nil
-	}
-	tcs, err := reader.GetTestCases(ctx, testSetID)
-	if err != nil {
-		r.logger.Debug("failed to read the test set's test cases for their recorded windows",
-			zap.String("testSetID", testSetID), zap.Error(err))
-		return nil
-	}
-	out := make([]models.TestWindow, 0, len(tcs))
-	for _, tc := range tcs {
-		if w := models.RecordedWindow(tc); !w.Start.IsZero() {
-			out = append(out, w)
-		}
-	}
-	return out
+	return set.Filtered, set.Unfiltered, set.Skipped, nil
 }
 
 // loadMocksPerPool is loadMocks for a store that reads one pool per call.

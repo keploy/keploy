@@ -379,6 +379,13 @@ func RestoreFileOwnership(logger *zap.Logger, path string) {
 	}
 }
 
+// permGeteuid and permFchown are os.Geteuid and (*os.File).Chown; tests swap
+// them in to exercise root ownership handback unprivileged.
+var (
+	permGeteuid = os.Geteuid
+	permFchown  = (*os.File).Chown
+)
+
 // RestoreFileOwnershipOf is RestoreFileOwnership on an OPEN descriptor.
 //
 // os.Chown follows links, so giving a file back by name re-resolves the path
@@ -386,23 +393,26 @@ func RestoreFileOwnership(logger *zap.Logger, path string) {
 // whatever it points at. Running as root, which is when this function does
 // anything at all, that is an arbitrary file's ownership. A descriptor cannot
 // be redirected. `path` is only for the log line.
+//
+// Ownership handback is keyed on SUDO_UID (validated via ParseSudoUID) and
+// optional SUDO_GID (validated via ParseSudoGID, falling back to -1 to keep
+// the existing group) rather than SUDO_USER so a root agent container handed
+// only numeric caller IDs can return files to the host caller.
 func RestoreFileOwnershipOf(logger *zap.Logger, f *os.File, path string) {
-	sudoUser := os.Getenv("SUDO_USER")
-	if sudoUser == "" {
+	if permGeteuid() != 0 {
 		return
 	}
-	uid, gid := os.Getenv("SUDO_UID"), os.Getenv("SUDO_GID")
-	if uid == "" || gid == "" {
+	u, ok := ParseSudoUID(os.Getenv("SUDO_UID"))
+	if !ok {
 		return
 	}
-	u, uErr := strconv.Atoi(uid)
-	g, gErr := strconv.Atoi(gid)
-	if uErr != nil || gErr != nil {
-		return
+	gid := -1
+	if g, ok := ParseSudoGID(os.Getenv("SUDO_GID")); ok {
+		gid = int(g)
 	}
-	if err := f.Chown(u, g); err != nil {
+	if err := permFchown(f, int(u), gid); err != nil && logger != nil {
 		logger.Debug("could not give the generated file back to the invoking user",
-			zap.String("path", path), zap.String("user", sudoUser), zap.Error(err))
+			zap.String("path", path), zap.Uint32("uid", u), zap.Int("gid", gid), zap.Error(err))
 	}
 }
 

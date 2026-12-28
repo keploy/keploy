@@ -196,8 +196,8 @@ func (s *fileStore) tryLoad(logger *zap.Logger, keyPath, certPath string) (*caSt
 	return ca, true
 }
 
-// ensureKeyDir creates dir 0700 under the process-wide umask 0 (main.go), where
-// a bare MkdirAll would leave it world-accessible.
+// ensureKeyDir creates dir with explicit 0700 permissions, even if the caller
+// runs with a permissive umask.
 func ensureKeyDir(dir string) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return fmt.Errorf("failed to create CA key dir: %w", err)

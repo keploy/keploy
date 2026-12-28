@@ -13,6 +13,7 @@ import (
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/utils/bindaddr"
 	"go.uber.org/zap"
 )
 
@@ -61,13 +62,18 @@ func startCanaryProxy(t *testing.T, c agent.ListenerCounter) *Proxy {
 }
 
 // On macOS and Windows the proxy proves its count before it says it is
-// ready, as on Linux: it dials its own listener, and the hooks number that
-// connection, so the count reads 1 at the start.
+// ready, as on Linux: it dials each underlying loopback listener (127.0.0.1
+// and, when IPv6 is available, [::1]), and the hooks number each canary
+// connection.
 func TestWithAShimsCountTheCanaryIsCountedBeforeTheProxyIsReady(t *testing.T) {
 	c := &canaryCounter{}
 	p := startCanaryProxy(t, c)
-	if n, err := p.Accepted(); err != nil || n != 1 {
-		t.Fatalf("Accepted() after the start = %d, %v; want the canary's 1", n, err)
+	want := uint64(1)
+	if ml, ok := p.Listener.(*bindaddr.MultiListener); ok {
+		want = uint64(len(ml.Listeners()))
+	}
+	if n, err := p.Accepted(); err != nil || n != want {
+		t.Fatalf("Accepted() after the start = %d, %v; want %d canary connection(s)", n, err, want)
 	}
 	if !p.CountedFromStart() {
 		t.Fatal("the proxy whose canary was counted is not counted from its start")

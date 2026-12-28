@@ -1172,6 +1172,11 @@ func caSetupNextStep(goos string) string {
 // exercise StartProxy without modifying host trust stores.
 var SkipCAForTest bool
 
+// SkipNsswitchForTest disables /etc/nsswitch.conf modification in Mock and
+// restoration during StartProxy teardown. Package-level seam for callers that
+// manage /etc/nsswitch.conf externally and cross-package integration tests.
+var SkipNsswitchForTest bool
+
 // NoCATLSPassthroughInfo describes an outgoing TLS ClientHello spliced raw to
 // its real upstream (zero MITM, zero CA) while no-CA record capture is active.
 type NoCATLSPassthroughInfo struct {
@@ -2792,6 +2797,15 @@ func (p *Proxy) StartProxy(ctx context.Context, opts agent.ProxyOptions) error {
 	// Create a channel to signal readiness of each server
 	readyChan := make(chan error, 1)
 
+	// Set DNS/proxy override addresses before launching p.start so p.start's
+	// proxyBindTargets() sees the final p.IP4/p.IP6 without a data race.
+	if len(opts.DNSIPv4Addr) != 0 {
+		p.IP4 = opts.DNSIPv4Addr
+	}
+	if len(opts.DNSIPv6Addr) != 0 {
+		p.IP6 = opts.DNSIPv6Addr
+	}
+
 	// start the proxy server. p.start is the sole writer of readyChan:
 	// it sends the startup error (or nil on success) exactly once on
 	// every code path — skipListener, listen failure, and successful
@@ -2808,15 +2822,6 @@ func (p *Proxy) StartProxy(ctx context.Context, opts agent.ProxyOptions) error {
 		}
 		return nil
 	})
-
-	//change the ip4 and ip6 if provided in the opts in case of docker environment
-	if len(opts.DNSIPv4Addr) != 0 {
-		p.IP4 = opts.DNSIPv4Addr
-	}
-
-	if len(opts.DNSIPv6Addr) != 0 {
-		p.IP6 = opts.DNSIPv6Addr
-	}
 
 	if !skipDNS {
 		// Capture the ORIGINAL cluster resolver list from /etc/resolv.conf
@@ -3015,7 +3020,7 @@ func (p *Proxy) start(ctx context.Context, readyChan chan<- error) error {
 		// references drop.
 		utils.TeardownStep()
 		p.nsSwitchMutex.Lock()
-		if string(p.nsswitchData) != "" {
+		if !SkipNsswitchForTest && string(p.nsswitchData) != "" {
 			if err := p.resetNsSwitchConfig(); err != nil {
 				utils.LogError(p.logger, err, "failed to reset the nsswitch config, please retry shutdown or restore the resolver configuration manually from /etc/nsswitch.conf")
 			}
@@ -3040,21 +3045,30 @@ func (p *Proxy) start(ctx context.Context, readyChan chan<- error) error {
 	endListen := beginBootWork("the proxy listener's start")
 	defer endListen() // a panic's path: its thread let go, the stage over
 
-	// It will listen on all the interfaces: on the pre-bound listener when
-	// the agent bound and held it before constructing its hooks (macOS,
-	// Windows), marked for the hooks' count as listen marks its own
-	// (adoptListener), or else on p.Port — moving to a free port where taken
-	// and SetPortMover is installed.
+	// Listen only on the exact concrete redirect targets declared by the hooks
+	// (never wildcard 0.0.0.0 or [::]): either adopt the pre-bound listener
+	// held before hook construction (macOS, Windows) after verifying its bound
+	// targets match the hooks' declared redirect targets, or bind now via
+	// listenTargets (moving to a free port where taken and SetPortMover is
+	// installed).
 	var listener net.Listener
+	targets := p.proxyBindTargets()
 	if pb := PreBoundSocketsFromContext(ctx); pb != nil {
 		if ln := pb.TakeProxyListener(); ln != nil {
+			if err := verifyTargetsCovered("proxy", targets.Proxy, targets.OptionalV6, pb.ProxyTargets); err != nil {
+				_ = ln.Close()
+				p.detachThenRemoveCA(ctx)
+				endListen()
+				readyChan <- err
+				return err
+			}
 			p.Port = pb.ProxyPort
 			listener = p.adoptListener(ln)
 		}
 	}
 	if listener == nil {
 		err := p.bindOrMove("proxy", &p.Port, func(port uint32) error {
-			ln, err := p.listen(ctx, fmt.Sprintf(":%v", port))
+			ln, err := p.listenTargets(ctx, targets.Proxy, uint16(port), targets.OptionalV6)
 			listener = ln
 			return err
 		}, func() { _ = listener.Close() })
@@ -3179,7 +3193,7 @@ func (p *Proxy) start(ctx context.Context, readyChan chan<- error) error {
 		}
 
 		p.nsSwitchMutex.Lock()
-		if string(p.nsswitchData) != "" {
+		if !SkipNsswitchForTest && string(p.nsswitchData) != "" {
 			// reset the hosts config in nsswitch.conf of the system (in test mode)
 			err = p.resetNsSwitchConfig()
 			if err != nil {
@@ -4369,15 +4383,34 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 
 		logger.Debug("Partial HTTP headers detected, reading more data to get complete headers")
 
-		// Read more data from the TCP connection to get the complete HTTP headers.
-		headerBuf, err := util.ReadHTTPHeadersUntilEnd(parserCtx, p.logger, srcConn)
+		// Read more data from the TCP connection to get the complete HTTP headers,
+		// scanning incrementally across the initialBuf boundary and capping at
+		// KEPLOY_HTTP_MAX_HEADER_BYTES. On ErrHTTPHeaderTooLarge, preserve all
+		// buffered bytes and continue to parser dispatch so record mode forwards
+		// live traffic unchanged and replay mode answers 431 + mismatch report.
+		headerBuf, err := util.ReadHTTPHeadersUntilEndWithPrefix(parserCtx, p.logger, srcConn, initialBuf)
 		if err != nil {
-			// Log the error if we fail to read the complete HTTP headers.
-			utils.LogError(logger, err, "failed to read the complete HTTP headers from client")
-			return err
+			if errors.Is(err, util.ErrHTTPHeaderTooLarge) {
+				if rule.Mode == models.MODE_RECORD {
+					logger.Debug("HTTP request header section exceeded KEPLOY_HTTP_MAX_HEADER_BYTES; continuing with bounded prefix",
+						zap.Int("buffered_bytes", len(headerBuf)),
+						zap.Int("limit_bytes", util.MaxHTTPHeaderBytes()))
+				} else {
+					logger.Warn("HTTP request header section exceeded KEPLOY_HTTP_MAX_HEADER_BYTES; continuing with bounded prefix",
+						zap.Int("buffered_bytes", len(headerBuf)),
+						zap.Int("limit_bytes", util.MaxHTTPHeaderBytes()))
+				}
+				initialBuf = headerBuf
+			} else if errors.Is(err, io.EOF) {
+				logger.Debug("client closed connection before completing HTTP headers", zap.Error(err))
+				return io.EOF
+			} else {
+				utils.LogError(logger, err, "failed to read the complete HTTP headers from client")
+				return err
+			}
+		} else {
+			initialBuf = headerBuf
 		}
-		// Append the additional data to the initial buffer.
-		initialBuf = append(initialBuf, headerBuf...)
 	}
 
 	// For HTTP/2 connections, the initial buffer may hold only part of the
@@ -5469,7 +5502,7 @@ func (p *Proxy) Mock(ctx context.Context, opts models.OutgoingOptions) error {
 
 	p.nsSwitchMutex.Lock()
 	defer p.nsSwitchMutex.Unlock()
-	if string(p.nsswitchData) == "" {
+	if !SkipNsswitchForTest && string(p.nsswitchData) == "" {
 		// setup the nsswitch config to redirect the DNS queries to the proxy
 		err := p.setupNsswitchConfig()
 		if err != nil {

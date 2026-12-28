@@ -170,8 +170,23 @@ func HandOn(ctx context.Context, t chan<- *models.TestCase, testCase *models.Tes
 }
 
 func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, req *http.Request, resp *http.Response, reqTimeTest time.Time, resTimeTest time.Time, opts models.IncomingOptions, synchronous bool, mapping bool, appPort uint16) {
-	if SkipEndedRecording(ctx, req, resp) || SkipUnderPressure(ctx, req, resp) {
+	if SkipEndedRecording(ctx, req, resp) {
 		return
+	}
+	if memoryguard.IsRecordingPaused() {
+		if IsIngressFiltered(logger, req, opts) {
+			if req != nil && req.Body != nil {
+				_ = req.Body.Close()
+			}
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			logger.Debug("The request is a filtered request")
+			return
+		}
+		if SkipUnderPressure(ctx, req, resp) {
+			return
+		}
 	}
 
 	// Registered before any early return below (e.g. a decompression
@@ -200,6 +215,9 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 
 	var reqBody []byte
 	var reqBodyUndecoded bool
+	// reqWire is the request body as it came, when a Content-Encoding was
+	// decoded from it: what a binary body is kept as (below).
+	var reqWire []byte
 	if req.Body != nil { // Read
 		var err error
 		reqBody, err = io.ReadAll(req.Body)
@@ -211,6 +229,7 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 
 		if enc := req.Header.Get("Content-Encoding"); enc != "" {
 			var undecoded bool
+			reqWire = reqBody
 			reqBody, undecoded, _, err = pkg.DecodeHTTPBodyReserving(logger, enc, reqBody, MaxTestCaseSize, decodes.reserve())
 			if err != nil {
 				if errors.Is(err, pkg.ErrDecodeRefused) {
@@ -241,7 +260,7 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 		return
 	}
 
-	if IsFiltered(logger, req, opts) {
+	if IsIngressFiltered(logger, req, opts) {
 		logger.Debug("The request is a filtered request")
 		return
 	}
@@ -335,6 +354,21 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 		}
 	}
 
+	// A binary request body is kept as its exact bytes, as one whose
+	// Content-Encoding could not be decoded is (pkg.KeepBodyAsBytes): held as
+	// text, a gzip upload was replayed as a different, broken body. Kept the
+	// same way, too: as it came, still encoded when a Content-Encoding was
+	// decoded from it. BodyUndecoded means wire bytes, and the replay sends
+	// them as they are, under that header. A multipart body was emptied into
+	// its form above, so it is never taken for one. The response is left as
+	// it was: see pkg.KeepBodyAsBytes.
+	if !reqBodyUndecoded && pkg.KeepBodyAsBytes(req.Header.Get("Content-Type"), reqBody) {
+		reqBodyUndecoded = true
+		if reqWire != nil {
+			reqBody = reqWire
+		}
+	}
+
 	var reqBodyText string
 	var reqBodyRaw models.BinaryBytes
 	if reqBodyUndecoded {
@@ -398,8 +432,9 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 			Timestamp:     resTimeTest,
 			StatusMessage: http.StatusText(resp.StatusCode),
 		},
-		Noise:   map[string][]string{},
-		AppPort: appPort,
+		Noise:      map[string][]string{},
+		AppPort:    appPort,
+		ClientAddr: ClientAddrFromContext(ctx),
 		// Mocks: mocks,
 	}
 	// The clock its window start is on (proven switch).
@@ -826,11 +861,11 @@ func InlineFormFiles(logger *zap.Logger, tc *models.TestCase) {
 // the gRPC ingress opened it before the app could read the call's request), as
 // Capture decides an HTTP request's; its ingress ends the window once it has
 // returned, on every path:
-//   - a call a pause of the memory guard costs (SkipGRPCUnderPressure) is left
-//     out and counted before any of the rest;
 //   - a call the recording's ingress filters exclude (IsGrpcFiltered: a
-//     health probe, a user's exclude rule) is left out before the static
-//     deduper sees it, as an HTTP request is;
+//     health probe, a user's exclude rule) is left out before pressure
+//     counting and before the static deduper sees it, as an HTTP request is;
+//   - a non-filtered call a pause of the memory guard costs
+//     (SkipGRPCUnderPressure) is left out and counted before any of the rest;
 //   - GRPCCaptureHook is invoked before any resolve. With --sync every call,
 //     duplicate or not, takes a name of the manager's (test-N): concurrent
 //     duplicates would otherwise share one in the manager's window map;
@@ -857,12 +892,16 @@ func CaptureGRPC(ctx context.Context, logger *zap.Logger, t chan *models.TestCas
 		return
 	}
 
-	if SkipEndedRecording(ctx, nil, nil) || SkipGRPCUnderPressure(ctx, http2Stream.RequestPaused) {
+	if SkipEndedRecording(ctx, nil, nil) {
 		return
 	}
 
 	if IsGrpcFiltered(logger, http2Stream.GRPCReq, opts) {
 		logger.Debug("The gRPC call is a filtered request")
+		return
+	}
+
+	if SkipGRPCUnderPressure(ctx, http2Stream.RequestPaused) {
 		return
 	}
 
@@ -962,16 +1001,17 @@ func CaptureGRPC(ctx context.Context, logger *zap.Logger, t chan *models.TestCas
 	}
 
 	testCase := &models.TestCase{
-		Version:   models.GetVersion(),
-		Name:      testName,
-		Kind:      models.GRPC_EXPORT,
-		Created:   time.Now().Unix(),
-		SourcePod: SourcePodFromContext(ctx),
-		SchemaKey: schemaKey,
-		GrpcReq:   *http2Stream.GRPCReq,
-		GrpcResp:  *http2Stream.GRPCResp,
-		Noise:     map[string][]string{},
-		AppPort:   appPort,
+		Version:    models.GetVersion(),
+		Name:       testName,
+		Kind:       models.GRPC_EXPORT,
+		Created:    time.Now().Unix(),
+		SourcePod:  SourcePodFromContext(ctx),
+		SchemaKey:  schemaKey,
+		GrpcReq:    *http2Stream.GRPCReq,
+		GrpcResp:   *http2Stream.GRPCResp,
+		Noise:      map[string][]string{},
+		AppPort:    appPort,
+		ClientAddr: ClientAddrFromContext(ctx),
 	}
 	testCase.GrpcResp.Timestamp = resTime
 	// The clock its window start is on (proven switch).

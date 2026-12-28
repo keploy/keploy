@@ -462,6 +462,9 @@ func constructRequest(req *PostmanRequest, variables map[string]string) models.H
 	}
 
 	headers := extractHeaders(req.Header)
+	for key, value := range headers {
+		headers[key] = replaceTemplateVars(value, variables)
+	}
 	url := extractURL(req.URL)
 
 	requestSchema := models.HTTPReq{
@@ -473,14 +476,43 @@ func constructRequest(req *PostmanRequest, variables map[string]string) models.H
 	// Process request body based on mode
 	switch req.Body.Mode {
 	case "raw":
-		requestSchema.Body = req.Body.Raw
+		requestSchema.Body = replaceTemplateVars(req.Body.Raw, variables)
 	case "urlencoded":
-		requestSchema.Body = processUrlencodedBody(req.Body.Urlencoded)
+		requestSchema.Body = processUrlencodedBody(resolveItemValues(req.Body.Urlencoded, variables))
 	case "formdata":
-		requestSchema.Form = processFormdataBody(req.Body.Formdata)
+		requestSchema.Form = processFormdataBody(resolveItemValues(req.Body.Formdata, variables))
 	}
 
 	return requestSchema
+}
+
+// resolveItemValues returns a copy of Postman key/value items with variables
+// replaced in their text values. It runs before a body is encoded, because url
+// encoding would turn a placeholder into %7B%7Bname%7D%7D. File sources are
+// left alone.
+func resolveItemValues(items []map[string]interface{}, variables map[string]string) []map[string]interface{} {
+	if len(variables) == 0 {
+		return items
+	}
+	resolved := make([]map[string]interface{}, len(items))
+	for i, item := range items {
+		copied := make(map[string]interface{}, len(item))
+		for k, v := range item {
+			copied[k] = v
+		}
+		if value, ok := item["value"].(string); ok {
+			copied["value"] = replaceTemplateVars(value, variables)
+		}
+		if values := stringValues(item["values"]); len(values) > 0 {
+			out := make([]string, len(values))
+			for j, value := range values {
+				out[j] = replaceTemplateVars(value, variables)
+			}
+			copied["values"] = out
+		}
+		resolved[i] = copied
+	}
+	return resolved
 }
 
 func extractHeaders(headers []map[string]interface{}) map[string]string {

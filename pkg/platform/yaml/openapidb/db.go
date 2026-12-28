@@ -211,7 +211,7 @@ func (ts *OpenAPIYaml) WriteSchema(ctx context.Context, logger *zap.Logger, root
 	}
 	_, err = yaml.StatInRecording(root, outputPath)
 	if os.IsNotExist(err) {
-		err = yaml.MkdirAllInRecording(root, outputPath, os.ModePerm)
+		err = yaml.MkdirAllInRecording(root, outputPath, 0o755)
 		if err != nil {
 			utils.LogError(logger, err, "failed to create directory", zap.String("directory", outputPath))
 			return err

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/volume"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/docker"
 	"go.keploy.io/server/v3/pkg/provenswitch"
@@ -141,6 +142,14 @@ func (exitedInspector) ContainerInspect(context.Context, string) (container.Insp
 }
 
 func (exitedInspector) ContainerRemove(context.Context, string, container.RemoveOptions) error {
+	return nil
+}
+
+func (exitedInspector) VolumeList(context.Context, volume.ListOptions) (volume.ListResponse, error) {
+	return volume.ListResponse{}, nil
+}
+
+func (exitedInspector) VolumeRemove(context.Context, string, bool) error {
 	return nil
 }
 

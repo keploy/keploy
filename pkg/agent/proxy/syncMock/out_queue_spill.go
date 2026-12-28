@@ -139,17 +139,18 @@ type spillInternedMap struct {
 // still attribute drops (ConnectionID, Metadata) and open the exact same
 // per-test or shared orphan leave-out spans as a RAM drop.
 type spillItemMeta struct {
-	owner     string
-	done      func(delivered bool, epoch uint64)
-	kind      models.Kind
-	name      string
-	connID    string
-	md        *spillInternedMap
-	reqTime   time.Time
-	async     *models.AsyncMeta
-	lifetime  models.Lifetime
-	flags     uint8
-	metaBytes int64 // per-item bytes charged (excludes shared md.bytes)
+	owner          string
+	done           func(delivered bool, epoch uint64)
+	kind           models.Kind
+	name           string
+	connID         string
+	md             *spillInternedMap
+	reqTime        time.Time
+	async          *models.AsyncMeta
+	lifetime       models.Lifetime
+	flags          uint8
+	metaBytes      int64 // per-item bytes charged (excludes shared md.bytes)
+	pressureCharge startupCharge
 }
 
 // spillOmitMetaConnID reports whether mock.Spec.Metadata["connID"] can be
@@ -275,12 +276,13 @@ func (im spillItemMeta) hasMetaConnID() bool  { return im.flags&spillFlagHasMeta
 func (im spillItemMeta) connIDFromMeta() bool { return im.flags&spillFlagConnIDFromMeta != 0 }
 func (im spillItemMeta) isAsyncLane() bool    { return im.flags&spillFlagAsyncLane != 0 }
 
-func buildSpillItemMeta(mock *models.Mock, owner string, done func(delivered bool, epoch uint64), md *spillInternedMap, itemBytes int64) spillItemMeta {
+func buildSpillItemMeta(mock *models.Mock, owner string, done func(delivered bool, epoch uint64), md *spillInternedMap, itemBytes int64, pressureCharge startupCharge) spillItemMeta {
 	meta := spillItemMeta{
-		owner:     owner,
-		done:      done,
-		md:        md,
-		metaBytes: itemBytes,
+		owner:          owner,
+		done:           done,
+		md:             md,
+		metaBytes:      itemBytes,
+		pressureCharge: pressureCharge,
 	}
 	if mock != nil {
 		meta.kind = mock.Kind

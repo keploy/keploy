@@ -117,6 +117,9 @@ type dockerIndex struct {
 	// while none is.
 	settleAsked, settled uint64
 	settling             chan struct{}
+	// listeners holds non-blocking change signals registered via OnDockerChange.
+	listeners   map[uint64]chan struct{}
+	listenerSeq uint64
 }
 
 // maxReads is how many containers the index reads from the daemon at once.
@@ -445,6 +448,9 @@ func (r *dockerIndex) watch(ctx context.Context, st *watchState, api dockerAPI) 
 	st.listed = true
 	st.forgetDestroyedLocked()
 	st.once.Do(func() { close(st.synced) })
+	if r.cur == st {
+		r.notifyListenersLocked()
+	}
 	r.mu.Unlock()
 	<-ctx.Done()
 	r.fail(st, ctx.Err()) // the agent stopped: nothing reads this watch as current
@@ -1206,6 +1212,7 @@ func (r *dockerIndex) setChanged(changed chan struct{}) {
 // is held.
 func (r *dockerIndex) notify() {
 	r.changeGen++
+	r.notifyListenersLocked()
 	if r.changed == nil {
 		return
 	}

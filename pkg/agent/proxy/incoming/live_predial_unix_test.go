@@ -116,7 +116,7 @@ func TestDialAppTakesTheHoldsDialOnlyAtItsAddress(t *testing.T) {
 	client, proxied := net.Pipe()
 	defer func() { _ = client.Close() }()
 
-	conn, err := pm.dialApp(ctx, other.Addr().String(), proxied)
+	conn, _, err := pm.dialApp(ctx, other.Addr().String(), proxied)
 	if err != nil {
 		t.Fatalf("dialApp(%s) = %v, want a connection there", other.Addr(), err)
 	}
@@ -124,7 +124,7 @@ func TestDialAppTakesTheHoldsDialOnlyAtItsAddress(t *testing.T) {
 	if pre.Is(conn) || conn.RemoteAddr().String() != other.Addr().String() {
 		t.Fatalf("dialApp(%s) gave a connection to %v; want its own dial of that address, not the hold's dial of %s", other.Addr(), conn.RemoteAddr(), held.Addr())
 	}
-	got, err := pm.dialApp(ctx, held.Addr().String(), proxied)
+	got, _, err := pm.dialApp(ctx, held.Addr().String(), proxied)
 	if err != nil || !pre.Is(got) {
 		t.Fatalf("dialApp(%s) = %v, %v; want the hold's dial of that address, still there for it", held.Addr(), got, err)
 	}
@@ -175,7 +175,7 @@ func TestDialAppHandsOverAHoldDialTheAppAlreadyClosedWithoutRedialing(t *testing
 	client, proxied := net.Pipe()
 	defer func() { _ = client.Close() }()
 
-	got, err := pm.dialApp(ctx, l.Addr().String(), proxied)
+	got, _, err := pm.dialApp(ctx, l.Addr().String(), proxied)
 	if err != nil {
 		t.Fatalf("dialApp = %v, want the closed hold dial handed over", err)
 	}

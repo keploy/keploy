@@ -26,6 +26,7 @@ import (
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/utils/bindaddr"
 	"go.keploy.io/server/v3/utils/plaintcp/plaintcptest"
 )
 
@@ -581,7 +582,7 @@ func TestTheMarkedListenersDropsAreItsOwn(t *testing.T) {
 	cfg := config.New()
 	p := New(zap.NewNop(), plainDestInfo{}, cfg)
 	p.SetListenerCounter(&fakeCounter{})
-	ln, err := p.listen(context.Background(), ":0")
+	ln, err := p.listen(context.Background(), "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -624,7 +625,7 @@ func TestTheMarkedListenersDropsAreItsOwn(t *testing.T) {
 func TestANamespaceCountNotReadIsUnreadNeverNone(t *testing.T) {
 	p := New(zap.NewNop(), plainDestInfo{}, config.New())
 	p.SetListenerCounter(&fakeCounter{})
-	ln, err := p.listen(context.Background(), ":0")
+	ln, err := p.listen(context.Background(), "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -740,6 +741,68 @@ func TestListenerDropsCountsAFullAcceptQueue(t *testing.T) {
 	}
 	if n := drops(other); n != 0 {
 		t.Fatalf("another listener's drops: %d, want 0: they are the full listener's alone", n)
+	}
+}
+
+// TestProxyListenDropsSumsSecondMultiListenerSubListener verifies that
+// Proxy.ListenDrops aggregates sk_drops across every wrapped sub-listener of
+// a *bindaddr.MultiListener, not just sub-listener[0] (in Docker mode apps
+// connect to the container-IP second sub-listener).
+func TestProxyListenDropsSumsSecondMultiListenerSubListener(t *testing.T) {
+	ln1, err := bindaddr.ListenTCP(context.Background(), bindaddr.Loopback4(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln1.Close() }()
+
+	fd2 := listenBacklog0(t)
+	sa, err := unix.Getsockname(fd2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port2 := sa.(*unix.SockaddrInet4).Port
+	for i := 0; i < 4; i++ {
+		connectNoWait(t, port2)
+	}
+	var wantDrops uint64
+	for {
+		n, err := listenerDrops(rawConnOf(fd2))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n > 0 {
+			wantDrops = n
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	dupFD, err := unix.FcntlInt(uintptr(fd2), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f2 := os.NewFile(uintptr(dupFD), "backlog0-sub2")
+	ln2, err := net.FileListener(f2)
+	_ = f2.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln2.Close() }()
+
+	ml, err := bindaddr.NewMultiListener(ln1, ln2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ml.Close() }()
+
+	p := &Proxy{logger: zap.NewNop()}
+	p.noteMark(ml, nil)
+	drops, err := p.ListenDrops()
+	if err != nil {
+		t.Fatalf("Proxy.ListenDrops() on MultiListener failed: %v", err)
+	}
+	if drops.Listener < wantDrops {
+		t.Fatalf("Proxy.ListenDrops().Listener = %d, want >= %d from second sub-listener (must sum all wrapped sub-listeners)", drops.Listener, wantDrops)
 	}
 }
 

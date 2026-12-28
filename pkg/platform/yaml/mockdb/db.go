@@ -100,6 +100,13 @@ type MockYaml struct {
 	// every mock past that point (live_pass.go).
 	reads readMarks
 
+	// NoIndexCache keeps this MockYaml's index reads (IndexTestSetMocks)
+	// out of the process's cache of mock-file indexes: neither answered from
+	// it nor kept in it. For a file read once and then removed or rewritten
+	// (a temporary copy, a file being recorded), whose index would only push
+	// out the kept indexes of the files a replay reads again.
+	NoIndexCache bool
+
 	// OpenMockFile opens a set's mock file to write it, inside the
 	// recording: yaml.OpenFileInRecording when nil. A test stands a disk
 	// that fails behind it.
@@ -1994,6 +2001,16 @@ func (ys *MockYaml) IndexTestSetMocks(ctx context.Context, testSetID string, aft
 
 var _ pkg.TestSetMockIndexReader = (*MockYaml)(nil)
 
+// IndexTestSetMocksObserving is IndexTestSetMocks that also hands observe every
+// mock it reads, whole (its payload still in memory), right after routing it
+// and before its payload is left on disk: a caller that needs a few facts of
+// each payload (a request's method and path) and the index gets both from one
+// read of the file. observe must not keep the mock. The read neither uses nor
+// fills the index cache (a kept index would skip the decode observe needs).
+func (ys *MockYaml) IndexTestSetMocksObserving(ctx context.Context, testSetID string, observe func(m *models.Mock)) (models.TestSetMocks, error) {
+	return ys.readMockPoolsVisiting(ctx, testSetID, time.Time{}, time.Time{}, nil, nil, poolPerTest|poolSession|poolAllSession|poolAllPerTest|payloadsOnDisk, nil, observe)
+}
+
 // WalkTestSetMocks hands visit every mock of the test set's mock file, one at a
 // time as it is decoded, with the pools IndexTestSetMocks returns it in
 // (AllPerTest, AllSession): a mocks.gob mock by mock, a yaml or json file
@@ -2006,7 +2023,7 @@ func (ys *MockYaml) WalkTestSetMocks(ctx context.Context, testSetID string, visi
 	if visit == nil {
 		return nil
 	}
-	_, err := ys.readMockPoolsVisiting(ctx, testSetID, time.Time{}, time.Time{}, nil, nil, poolAllPerTest|poolAllSession, visit)
+	_, err := ys.readMockPoolsVisiting(ctx, testSetID, time.Time{}, time.Time{}, nil, nil, poolAllPerTest|poolAllSession, visit, nil)
 	return err
 }
 
@@ -2032,6 +2049,9 @@ const (
 // mockRouter sorts a mock file's mocks into the candidate lists of the pools
 // readMockPools builds, one mock at a time, as they are decoded.
 type mockRouter struct {
+	// observe, when set, is handed every mock read, whole, after routing
+	// (IndexTestSetMocksObserving).
+	observe               func(*models.Mock)
 	want                  mockPools
 	mocksThatHaveMappings map[string]bool
 	mocksWeNeed           map[string]bool
@@ -2209,7 +2229,7 @@ func (r *mockRouter) sessionPools(ctx context.Context, logger *zap.Logger, after
 // The mapping prune drops a mock that is mapped to a specific test this run
 // does not need; Filtered and Unfiltered apply it.
 func (ys *MockYaml) readMockPools(ctx context.Context, testSetID string, afterTime time.Time, beforeTime time.Time, mocksThatHaveMappings map[string]bool, mocksWeNeed map[string]bool, want mockPools) (models.TestSetMocks, error) {
-	return ys.readMockPoolsVisiting(ctx, testSetID, afterTime, beforeTime, mocksThatHaveMappings, mocksWeNeed, want, nil)
+	return ys.readMockPoolsVisiting(ctx, testSetID, afterTime, beforeTime, mocksThatHaveMappings, mocksWeNeed, want, nil, nil)
 }
 
 // readMockPoolsVisiting is readMockPools that, given visit, hands it each mock
@@ -2217,7 +2237,7 @@ func (ys *MockYaml) readMockPools(ctx context.Context, testSetID string, afterTi
 // lists only the documents the decoders skipped. A visiting read logs
 // nothing: what the replay's own read of the file logs is not logged again
 // (WalkTestSetMocks), and a read or decode error is returned to its caller.
-func (ys *MockYaml) readMockPoolsVisiting(ctx context.Context, testSetID string, afterTime time.Time, beforeTime time.Time, mocksThatHaveMappings map[string]bool, mocksWeNeed map[string]bool, want mockPools, visit func(m *models.Mock, perTest, session bool)) (models.TestSetMocks, error) {
+func (ys *MockYaml) readMockPoolsVisiting(ctx context.Context, testSetID string, afterTime time.Time, beforeTime time.Time, mocksThatHaveMappings map[string]bool, mocksWeNeed map[string]bool, want mockPools, visit func(m *models.Mock, perTest, session bool), observe func(*models.Mock)) (models.TestSetMocks, error) {
 	var out models.TestSetMocks
 	r := &mockRouter{
 		want:                  want,
@@ -2230,6 +2250,8 @@ func (ys *MockYaml) readMockPoolsVisiting(ctx context.Context, testSetID string,
 	if visit != nil {
 		want &^= payloadsOnDisk
 	}
+	r.observe = observe
+	seeWhole := r.observe
 
 	mockFileName := "mocks"
 	if ys.MockName != "" {
@@ -2283,6 +2305,9 @@ func (ys *MockYaml) readMockPoolsVisiting(ctx context.Context, testSetID string,
 				return nil
 			}
 			r.route(mock, true)
+			if seeWhole != nil {
+				seeWhole(mock)
+			}
 			if visit == nil {
 				// After routing, which derives the mock's lifetime unless the
 				// mapping prune drops it first: its links are then read
@@ -2392,7 +2417,9 @@ func (ys *MockYaml) readMockPoolsVisiting(ctx context.Context, testSetID string,
 		builder *indexBuilder
 		kept    *indexedFile
 	)
-	if src != nil && mockIndexCache.on() {
+	// An observing read sees every mock decoded, which an index kept in the
+	// cache would skip: it neither uses nor fills the cache.
+	if src != nil && !ys.NoIndexCache && seeWhole == nil && mockIndexCache.on() {
 		if probe, err = newFileProbe(reader); err == nil {
 			if kept = mockIndexCache.lookup(probe); kept == nil {
 				builder = newIndexBuilder(mockIndexCache.budgetNow())
@@ -2472,12 +2499,18 @@ func (ys *MockYaml) decodeMockDocs(reader *yaml.MockReader, logger *zap.Logger, 
 				connFailures++
 			}
 			r.route(mock, false)
-			if r.visit == nil {
-				deps.Add(mock) // after routing, as the gob reader
+			if r.observe != nil {
+				// The mock whole, before its payload is left on disk.
+				r.observe(mock)
 			}
 			if src != nil {
-				// Last: routing and the links read the payload.
+				// Routing reads the payload, so after it. The links (deps.Add)
+				// are read from what LeavePayloadOnDisk keeps of it, which
+				// works them out once.
 				mock.LeavePayloadOnDisk(src, models.PayloadAt{Offset: doc.off, Length: doc.n, Name: mock.Name})
+			}
+			if r.visit == nil {
+				deps.Add(mock) // after routing, as the gob reader
 			}
 		}
 		if builder != nil {

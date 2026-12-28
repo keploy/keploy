@@ -402,6 +402,9 @@ func TestMemoryPressureGivesUpTheRequestsThatMayOwnWhatItDrops(t *testing.T) {
 	if len(causes) != 1 || causes[0] != LostToMemoryPressure || mgr.KeptRequestsLeftOut() != 1 {
 		t.Fatalf("the loss was not told as memory pressure once: causes %v, left out %d", causes, mgr.KeptRequestsLeftOut())
 	}
+	if got := mgr.SuppressedUnderPressure(); got != 1 {
+		t.Fatalf("SuppressedUnderPressure = %d after a kept window was given up under memory pressure, want 1", got)
+	}
 	if !younger.Keep() {
 		t.Fatal("a request that owned no dropped mock was given up")
 	}

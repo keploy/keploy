@@ -619,8 +619,12 @@ func requireWatchSent(t *testing.T, sent <-chan struct{}) {
 func failedTests(h *prRun) []string {
 	h.report.mu.Lock()
 	defer h.report.mu.Unlock()
+	rows := h.report.results
+	if len(rows) == 0 && h.report.report != nil {
+		rows = h.report.report.Tests
+	}
 	var out []string
-	for _, r := range h.report.results {
+	for _, r := range rows {
 		if r.Status == models.TestStatusFailed {
 			out = append(out, r.TestCaseID)
 		}

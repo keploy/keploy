@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"hash/maphash"
+	"strings"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
@@ -99,6 +100,27 @@ func (h *HTTP) keyedExactBody(ctx context.Context, input *req, mockDb integratio
 	if !ok {
 		return hit, nil
 	}
+	// If a URL redaction callback is registered and any unspent recording for
+	// this method and segment count carries a secret-redacted URL path segment,
+	// defer to matchCascade/keyedLaxRead so redacted-path tiering, ambiguity
+	// checks, and open-at-stop rearm all observe it consistently.
+	if hasURLRedaction() {
+		redKey := redactedPathKey(input.method, strings.Count(input.url.EscapedPath(), "/"))
+		var redactedKeyed []*models.Mock
+		addRedacted := func(mk *models.Mock) bool {
+			redactedKeyed = append(redactedKeyed, mk)
+			return true
+		}
+		if err := pr.RangePerTestMocksWithKey(pathIndex, redKey, addRedacted); err != nil {
+			return hit, nil
+		}
+		if err := sr.RangeSessionMocksWithKey(pathIndex, redKey, addRedacted); err != nil {
+			return hit, nil
+		}
+		if len(integrations.WithoutSpent(mockDb, redactedKeyed)) > 0 {
+			return hit, nil
+		}
+	}
 	key := requestKey(input.method, input.url.Path, maphash.Bytes(requestSeed, input.body))
 	var keyed []*models.Mock
 	add := func(mk *models.Mock) bool {
@@ -137,9 +159,31 @@ func (h *HTTP) keyedExactBody(ctx context.Context, input *req, mockDb integratio
 		return hit, err
 	}
 	schemaMatched = preferLatestStartupBoot(schemaMatched, own, integrations.StartupCutoffOf(mockDb))
+	sortByRedactedURLSlots(input, schemaMatched, nil)
 	best := h.byteEqualBody(input.body, schemaMatched)
 	if best == nil {
 		return hit, nil
+	}
+	if hasURLRedaction() {
+		// If the best byte-equal hit still relies on URL redaction (>0 slots),
+		// defer to keyedLaxRead/laxPasses so any 0-slot literal-URL mock on the
+		// same (method, path) matching via ReqBodyNoise/userBodyNoise/Correlations/
+		// Mock.Noise/canonical JSON can preempt it and ambiguity is checked over
+		// the full pool.
+		if httpURLRedactedSlots(input, best, nil) > 0 {
+			return hit, nil
+		}
+		if len(schemaMatched) > 1 {
+			zeroTier := make([]*models.Mock, 0, len(schemaMatched))
+			for _, m := range schemaMatched {
+				if httpURLRedactedSlots(input, m, nil) == 0 {
+					zeroTier = append(zeroTier, m)
+				}
+			}
+			if len(zeroTier) > 0 {
+				schemaMatched = zeroTier
+			}
+		}
 	}
 	best, commitCursor, answered := h.cursorPick(best, schemaMatched, own, mockDb, statefulMocks)
 	if answered != nil {

@@ -125,7 +125,12 @@ func RegisterConsumerLoop(kind Kind, fn func(*Mock) ConsumerLoopInfo) (unregiste
 }
 
 // ConsumerLoopOf returns the registered consumer-loop classification for m.
+// A mock whose payload is on disk (LeavePayloadOnDisk) answers with what the
+// predicates said of it then.
 func ConsumerLoopOf(m *Mock) ConsumerLoopInfo {
+	if m != nil && m.onDisk != nil {
+		return m.onDisk.consumerLoop
+	}
 	return consumerLoopHooks.lookup(m)
 }
 

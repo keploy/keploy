@@ -68,15 +68,6 @@ func (cs *Csharp) PreProcess(_ bool) (string, error) {
 
 	cs.cmd = buildCsharpCoverageCmd(cs.cmd, cs.executable, runtime.GOOS)
 
-	// download dotnet coverage
-	dotnetPath := filepath.Join(os.TempDir(), "dotnet")
-	err = os.MkdirAll(dotnetPath, 0o755)
-
-	if err != nil {
-		cs.logger.Debug("failed to create dotnet directory: %s", zap.Error(err))
-		return cs.cmd, err
-	}
-
 	err = downloadDotnetCoverage(cs.ctx)
 	if err != nil {
 		cs.logger.Debug("failed to download and extract dotnet binaries: %s", zap.Error(err))

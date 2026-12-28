@@ -109,6 +109,9 @@ record:
   filters: []
   # Skip recording successful GET/HEAD web static asset responses (CSS, JS, fonts, images, audio, video).
   ignoreStaticAssets: false
+  # Leave each test case's client_addr (the caller's ip:port) out of the
+  # test files. The app is still shown its real caller while it is recorded.
+  omitClientAddr: false
   sync: false
   memoryLimit: 0
   testCaseNaming: descriptive
@@ -235,6 +238,10 @@ report:
   # format is how "keploy report" prints a test report: "text", or "junit" for
   # a CI system that consumes JUnit XML. --format overrides it per run.
   format: "text"
+  # maxItemBytes caps a single streamed test-result item read from a report
+  # file in bytes. Zero falls through to the built-in default (128 MiB).
+  # Env var KEPLOY_REPORT_MAX_ITEM_BYTES overrides this value when set.
+  maxItemBytes: 0
 `, models.DefaultIncomingProxyPort)
 
 func GetDefaultConfig() string {

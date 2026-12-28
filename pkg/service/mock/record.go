@@ -1206,12 +1206,12 @@ func (m *mockService) saveSet(name string) (func(keep bool), bool, error) {
 }
 
 // backUpSet copies the set folder name of the recording at root to backup, a
-// folder it makes beside it, as os.CopyFS copies a folder: folders are made
-// 0777 and files 0666 with the set's execute bits, less the umask, and a link
-// is copied as the link it is. Both are opened from the project, and every
-// folder and file is read and made only inside the recording, so a set or a
-// folder in it that links out is refused with why, and nothing where it
-// leads is read. A link out is said plainly (linkout.Error).
+// folder it makes beside it: folders are made 0755 and files 0644 with the
+// set's execute bits, less the umask, and a link is copied as the link it is.
+// Both are opened from the project, and every folder and file is read and made
+// only inside the recording, so a set or a folder in it that links out is
+// refused with why, and nothing where it leads is read. A link out is said
+// plainly (linkout.Error).
 func backUpSet(root, name, backup string) error {
 	r, err := utils.OpenRecordingDir(root)
 	if err != nil {
@@ -1236,7 +1236,7 @@ func backUpSet(root, name, backup string) error {
 			}
 			return r.Symlink(target, to)
 		case d.IsDir():
-			return r.Mkdir(to, 0o777)
+			return r.Mkdir(to, 0o755)
 		}
 		info, err := d.Info()
 		if err != nil {
@@ -1247,7 +1247,7 @@ func backUpSet(root, name, backup string) error {
 			return err
 		}
 		defer func() { _ = from.Close() }()
-		dst, err := r.OpenFile(to, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666|info.Mode()&0o111)
+		dst, err := r.OpenFile(to, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644|info.Mode()&0o111)
 		if err != nil {
 			return err
 		}

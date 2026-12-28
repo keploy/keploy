@@ -75,10 +75,21 @@ const composeCompatibilitySeparator = "_"
 // service sets none, or sets it to a variable that is empty), and any
 // identity/runtime fields set on a resolved `keploy-agent` service that make
 // it conflict with keploy's generated agent service.
+type composeResolvedService struct {
+	image      string
+	hasBuild   bool
+	env        map[string]string
+	envFiles   []string
+	bindMounts []bindMount
+}
+
 type composeIdentity struct {
 	project             string
 	separator           string
+	workingDir          string
+	projectEnv          map[string]string
 	containerNames      map[string]string
+	serviceSpecs        map[string]composeResolvedService
 	agentConflictFields []string
 }
 
@@ -191,12 +202,50 @@ func resolveComposeIdentity(ctx context.Context, paths []string, content []byte,
 	if project.Name == "" {
 		return nil, errors.New("project name can't be empty. Use `--project-name` to set a valid name")
 	}
-	ident := &composeIdentity{project: project.Name, separator: composeContainerSeparator, containerNames: map[string]string{}}
+	ident := &composeIdentity{
+		project:        project.Name,
+		separator:      composeContainerSeparator,
+		workingDir:     project.WorkingDir,
+		projectEnv:     make(map[string]string, len(o.Environment)),
+		containerNames: map[string]string{},
+		serviceSpecs:   map[string]composeResolvedService{},
+	}
+	for k, v := range o.Environment {
+		ident.projectEnv[k] = v
+	}
 	if !scope.InProcess && (scope.Compatibility || composeStringToBool(o.Environment[composeCompatibilityEnv])) {
 		ident.separator = composeCompatibilitySeparator
 	}
 	for name, svc := range project.AllServices() {
 		ident.containerNames[name] = svc.ContainerName
+		resolvedSvc := composeResolvedService{
+			image:    strings.TrimSpace(svc.Image),
+			hasBuild: svc.Build != nil,
+		}
+		if len(svc.Environment) > 0 {
+			resolvedSvc.env = make(map[string]string, len(svc.Environment))
+			for k, v := range svc.Environment {
+				if v != nil {
+					resolvedSvc.env[k] = *v
+				} else if ev, ok := o.Environment[k]; ok {
+					resolvedSvc.env[k] = ev
+				}
+			}
+		}
+		for _, ef := range svc.EnvFiles {
+			if p := strings.TrimSpace(ef.Path); p != "" {
+				resolvedSvc.envFiles = append(resolvedSvc.envFiles, p)
+			}
+		}
+		for _, vol := range svc.Volumes {
+			if (vol.Type == "" || vol.Type == composetypes.VolumeTypeBind) && vol.Source != "" && vol.Target != "" {
+				resolvedSvc.bindMounts = append(resolvedSvc.bindMounts, bindMount{
+					hostPath:      vol.Source,
+					containerPath: vol.Target,
+				})
+			}
+		}
+		ident.serviceSpecs[name] = resolvedSvc
 	}
 	_, hasAgent := ident.containerNames["keploy-agent"]
 	switch {

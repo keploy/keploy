@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/rlimit"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -32,6 +33,7 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/internal/testnet"
+	"go.keploy.io/server/v3/utils/bindaddr"
 	"go.keploy.io/server/v3/utils/plaintcp"
 )
 
@@ -134,6 +136,28 @@ func holdCgroup(t *testing.T) string {
 	}
 	t.Cleanup(func() { _ = os.Remove(cg) })
 	return cg
+}
+
+// attachOwnConnections attaches the main object's k_sockops and
+// k_app_conn_release to cg, as load attaches them in every mode: they note
+// the agent's own connections to the application as each begins and take
+// their entries out as their sockets go (k_ingress_own.h), which the hold's
+// lookup and the getpeername hooks read.
+func attachOwnConnections(t *testing.T, h *Hooks, cg string) {
+	t.Helper()
+	for _, p := range []struct {
+		prog   *ebpf.Program
+		attach ebpf.AttachType
+	}{
+		{h.objects.K_sockops, ebpf.AttachCGroupSockOps},
+		{h.objects.K_appConnRelease, ebpf.AttachCgroupInetSockRelease},
+	} {
+		l, err := link.AttachCgroup(link.CgroupOptions{Path: cg, Attach: p.attach, Program: p.prog})
+		if err != nil {
+			t.Fatalf("attach %v: %v", p.attach, err)
+		}
+		t.Cleanup(func() { _ = l.Close() })
+	}
 }
 
 // armPark puts h's park in the lookup (ArmIngressPark), as the ingress
@@ -273,19 +297,31 @@ func TestAMovedPortIsHeldByTheParkUntilItsForwarderListens(t *testing.T) {
 
 func listenerProtocol(t *testing.T, ln net.Listener) int {
 	t.Helper()
-	rc, err := ln.(*net.TCPListener).SyscallConn()
-	if err != nil {
-		t.Fatal(err)
+	listeners := []net.Listener{ln}
+	if ml, ok := ln.(*bindaddr.MultiListener); ok {
+		listeners = ml.Listeners()
 	}
-	var p int
-	var gerr error
-	if err := rc.Control(func(fd uintptr) { p, gerr = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_PROTOCOL) }); err != nil {
-		t.Fatal(err)
+	var first int
+	for i, l := range listeners {
+		rc, err := l.(*net.TCPListener).SyscallConn()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var p int
+		var gerr error
+		if err := rc.Control(func(fd uintptr) { p, gerr = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_PROTOCOL) }); err != nil {
+			t.Fatal(err)
+		}
+		if gerr != nil {
+			t.Fatal(gerr)
+		}
+		if i == 0 {
+			first = p
+		} else if p != first {
+			t.Fatalf("MultiListener socket %d protocol = %d, want %d", i, p, first)
+		}
 	}
-	if gerr != nil {
-		t.Fatal(gerr)
-	}
-	return p
+	return first
 }
 
 // ingressSockHelperEnv runs the test binary as an app process in the hold's
@@ -729,7 +765,7 @@ func TestStartIngressHoldAvoidsReservedPort(t *testing.T) {
 	t.Run("skips reserved port end-to-end through startIngressHold", func(t *testing.T) {
 		h := ingressHoldAgent(t)
 		reserved := pickFreePort(t)
-		reservedAddr := net.JoinHostPort("::", strconv.Itoa(int(reserved)))
+		reservedAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(reserved)))
 
 		origListen := ingressParkListen
 		t.Cleanup(func() { ingressParkListen = origListen })
@@ -776,7 +812,7 @@ func TestStartIngressHoldAvoidsReservedPort(t *testing.T) {
 		core, logs := observer.New(zapcore.WarnLevel)
 		h.logger = zap.New(core)
 		reserved := pickFreePort(t)
-		reservedAddr := net.JoinHostPort("::", strconv.Itoa(int(reserved)))
+		reservedAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(reserved)))
 
 		origListen := ingressParkListen
 		t.Cleanup(func() { ingressParkListen = origListen })

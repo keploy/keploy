@@ -3,9 +3,13 @@
 package tls
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 // holdRunLock creates dir's lock file and holds an exclusive flock on it until
@@ -53,4 +57,58 @@ func ownedByThisUser(path string) bool {
 	}
 	st, ok := fi.Sys().(*syscall.Stat_t)
 	return ok && int(st.Uid) == os.Geteuid()
+}
+
+// chmodDirNoFollow opens dir with O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC, verifies
+// ownership by the effective user, and applies mode via fchmod on the open
+// descriptor so a symlink at dir is never followed.
+func chmodDirNoFollow(dir string, mode os.FileMode) error {
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unix.Close(fd) }()
+
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return err
+	}
+	if int(st.Uid) != os.Geteuid() {
+		return fmt.Errorf("refusing to chmod directory %q owned by uid %d (expected %d)", dir, st.Uid, os.Geteuid())
+	}
+	return unix.Fchmod(fd, uint32(mode.Perm()))
+}
+
+// chmodExportDir applies mode to a Docker shared-volume export path using
+// fchmod on an open directory descriptor. It tries chmodDirNoFollow first; if
+// dir is a single-hop symlink owned by the current effective user pointing to a
+// real directory also owned by the current effective user, it applies fchmod to
+// that target directory. Symlinks or directories owned by another UID are
+// refused.
+func chmodExportDir(dir string, mode os.FileMode) error {
+	err := chmodDirNoFollow(dir, mode)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, unix.ENOTDIR) && !errors.Is(err, unix.ELOOP) {
+		return err
+	}
+	var lst unix.Stat_t
+	if lerr := unix.Lstat(dir, &lst); lerr != nil {
+		return err
+	}
+	if lst.Mode&unix.S_IFMT != unix.S_IFLNK {
+		return err
+	}
+	if int(lst.Uid) != os.Geteuid() {
+		return fmt.Errorf("refusing to chmod symlink %q owned by uid %d (expected %d)", dir, lst.Uid, os.Geteuid())
+	}
+	target, rerr := os.Readlink(dir)
+	if rerr != nil {
+		return rerr
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(filepath.Dir(dir), target)
+	}
+	return chmodDirNoFollow(target, mode)
 }

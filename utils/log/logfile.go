@@ -7,6 +7,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,7 +17,8 @@ import (
 // LogFilePattern names the log every keploy run keeps beside the console: a
 // file the run creates fresh in the OS temp directory (os.TempDir: TMPDIR on
 // Unix, the per-user temp directory on macOS and Windows), at a name
-// os.CreateTemp picks, and removes at a normal exit.
+// os.CreateTemp picks, kept on disk after exit (up to maxKeptLogFiles) so the
+// `logs:` path printed in the startup banner remains readable after the run.
 //
 // It used to be keploy-logs.txt in the directory keploy ran in, usually the
 // user's project. A run that was killed left it there, where git could commit
@@ -31,12 +33,17 @@ import (
 // (giveLogToSudoUser).
 //
 // The run says where it is beside its version line (the `logs:` line of
-// cli/provider's PrintLogo), so a user who wants it can find it while the
-// run lives.
+// cli/provider's PrintLogo), and keeps the newest maxKeptLogFiles logs in the
+// temp directory so the path stays readable after exit without unbounded temp
+// directory growth.
 //
 // A native agent the CLI starts writes the CLI's log, not one of its own
 // (ClientLogFileFlag): one run, one file.
 const LogFilePattern = "keploy-logs-*.txt"
+
+// maxKeptLogFiles is the maximum number of keploy-logs-*.txt files kept in the
+// temp directory after runs finish; older logs owned by this user are pruned.
+const maxKeptLogFiles = 10
 
 // ClientLogFileFlag is the `keploy agent` flag by which the CLI that starts a
 // native agent names its own log, for the agent to append its lines to. The
@@ -63,7 +70,10 @@ var borrowedLog atomic.Pointer[os.File]
 // a log it holds, and takes it out first, so a second close of the same log
 // is a no-op on every platform. Nothing is asked of a closed file: on
 // Windows, a closed file's Stat is an error of its own, not os.ErrClosed.
-var ownLogs sync.Map // *os.File -> os.FileInfo
+var (
+	ownLogs  sync.Map // *os.File -> os.FileInfo
+	keptLogs sync.Map // *os.File -> struct{}, opted in via KeepLogFile
+)
 
 // openLogFile opens this run's log: the CLI's, for a native agent it names it
 // to (ClientLogFileFlag) when the file passes openClientLogFile's checks, a
@@ -148,7 +158,64 @@ func createLogFile() (f *os.File, notHanded, err error) {
 			return nil, nil, err
 		}
 		ownLogs.Store(f, own)
-		return f, giveLogToSudoUser(f), nil
+		notHanded = giveLogToSudoUser(f)
+		pruneOldLogFiles(dir, maxKeptLogFiles, name)
+		return f, notHanded, nil
+	}
+}
+
+// pruneOldLogFiles removes the oldest regular keploy-logs-*.txt files owned by
+// the invoking user in dir so at most keep files remain. Symlinks, directories,
+// other users' files, and keepPath are never removed. Best-effort: errors on
+// individual files are ignored.
+func pruneOldLogFiles(dir string, keep int, keepPath string) {
+	if keep <= 0 || dir == "" {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	prefix, suffix, _ := strings.Cut(LogFilePattern, "*")
+	type candidate struct {
+		path    string
+		modTime int64
+		info    os.FileInfo
+	}
+	var logs []candidate
+	keepClean := filepath.Clean(keepPath)
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, suffix) || len(name) <= len(prefix)+len(suffix) {
+			continue
+		}
+		full := filepath.Join(dir, name)
+		fi, err := os.Lstat(full)
+		if err != nil || !fi.Mode().IsRegular() || !isOwnLogFileInfo(fi) {
+			continue
+		}
+		logs = append(logs, candidate{path: full, modTime: fi.ModTime().UnixNano(), info: fi})
+	}
+	if len(logs) <= keep {
+		return
+	}
+	sort.Slice(logs, func(i, j int) bool {
+		if logs[i].modTime != logs[j].modTime {
+			return logs[i].modTime > logs[j].modTime
+		}
+		return logs[i].path > logs[j].path
+	})
+	kept := 0
+	for _, c := range logs {
+		if filepath.Clean(c.path) == keepClean {
+			kept++
+			continue
+		}
+		if kept < keep {
+			kept++
+			continue
+		}
+		_ = removeIfStill(c.path, c.info)
 	}
 }
 
@@ -218,11 +285,26 @@ func openOwnLog(f *os.File) (*os.File, error) {
 	return r, nil
 }
 
-// CloseLogFile closes f, this run's log, and removes it (RemoveLogFile). A nil
-// f (a run that keeps no log), an f CloseLogFile already closed, and a file
-// this process did not open as its log are no-ops: it tracks which logs it
-// opened (ownLogs, borrowedLog) rather than ask f. The CLI's log an agent
-// appends to (ClientLogFileFlag) is only closed: it is the CLI's to remove.
+// KeepLogFile marks f (a log file this process created) to be kept on disk
+// when CloseLogFile runs at exit so the `logs:` path printed in the startup
+// banner stays readable after a test or replay run finishes (old logs past
+// maxKeptLogFiles are pruned on creation and close). Commands that never run
+// a test/replay session (such as --help, report, mock record, or failed flag
+// validation) leave this unset so CloseLogFile removes their temp log cleanly.
+func KeepLogFile(f *os.File) {
+	if f == nil || borrowedLog.Load() == f {
+		return
+	}
+	if _, ok := ownLogs.Load(f); ok {
+		keptLogs.Store(f, struct{}{})
+	}
+}
+
+// CloseLogFile closes f, this run's log. If KeepLogFile(f) was called, the
+// file is kept on disk (pruning oldest logs past maxKeptLogFiles) so the
+// banner's `logs:` path stays readable after exit; otherwise it is removed
+// cleanly from disk while its name still refers to f. A nil f, an already
+// closed log, or a file this process did not open as its log is a no-op.
 func CloseLogFile(f *os.File) error {
 	if f == nil {
 		return nil
@@ -235,7 +317,26 @@ func CloseLogFile(f *os.File) error {
 	if !ok {
 		return nil
 	}
+	_, keep := keptLogs.LoadAndDelete(f)
+	if keep {
+		name := f.Name()
+		err := f.Close()
+		if name != "" {
+			pruneOldLogFiles(filepath.Dir(name), maxKeptLogFiles, name)
+		}
+		return err
+	}
 	return errors.Join(f.Close(), removeIfStill(f.Name(), own.(os.FileInfo)))
+}
+
+// DiscardLogFile closes f, this run's log, and always removes it from disk
+// even if KeepLogFile was previously called.
+func DiscardLogFile(f *os.File) error {
+	if f == nil {
+		return nil
+	}
+	keptLogs.Delete(f)
+	return CloseLogFile(f)
 }
 
 // RemoveLogFile removes f, this run's log, by its name, and only while that

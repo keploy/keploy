@@ -151,34 +151,134 @@ func TestAgentBindAddr_NativeModeIsLoopbackOnly(t *testing.T) {
 	}
 }
 
-// TestAgentBindAddr_DockerModeBindsAllInterfaces documents the accepted
-// trade-off in docker mode: the container's internal listener must stay on
-// every interface for the docker proxy to forward the published port in.
-// Host-network exposure is closed at the publish step instead (see
-// GenerateKeployAgentService and agentPortPublish), not here.
-//
-// Asserted by splitting the address rather than by "is not 127.0.0.1:". A
-// negative prefix check passes for every other string, and several of those
-// are wrong in ways that matter: "localhost:%d" binds loopback and would break
-// docker mode under a test named BindsAllInterfaces, and "" binds every
-// interface on a RANDOM port — a silent misbind, which is worse than an error.
-// Splitting also avoids failing on "0.0.0.0:%d", which is byte-identical in
-// effect to ":%d".
-func TestAgentBindAddr_DockerModeBindsAllInterfaces(t *testing.T) {
-	addr := agentBindAddr(12345, true)
+// TestAgentBindAddrs_NeverWildcardAcrossModes verifies that the agent
+// control-plane HTTP server NEVER binds wildcard 0.0.0.0 or [::] in any mode:
+//   - native (!isDocker): 127.0.0.1 only
+//   - docker --network host (isDocker && hostNetwork && podIP == ""): 127.0.0.1 only
+//   - k8s hostNetwork: true (isDocker && hostNetwork && podIP != ""): 127.0.0.1 + podIP
+//   - docker bridge / non-hostNetwork pod (isDocker && !hostNetwork): concrete interface IPs, never wildcard
+func TestAgentBindAddrs_NeverWildcardAcrossModes(t *testing.T) {
+	// 1. Native mode: loopback only (mandatory).
+	native := agentBindAddrs(false, false, "")
+	if len(native) != 1 || native[0].addr.String() != "127.0.0.1" || !native[0].mandatory {
+		t.Fatalf("native mode = %v, want [127.0.0.1(mandatory)]", native)
+	}
 
+	// 2. docker --network host: loopback only (mandatory).
+	dockerHost := agentBindAddrs(true, true, "")
+	if len(dockerHost) != 1 || dockerHost[0].addr.String() != "127.0.0.1" || !dockerHost[0].mandatory {
+		t.Fatalf("docker --network host = %v, want [127.0.0.1(mandatory)]", dockerHost)
+	}
+
+	// 3. k8s hostNetwork: true with KEPLOY_POD_IP: 127.0.0.1 + podIP only (both mandatory).
+	k8sHost := agentBindAddrs(true, true, "10.244.0.15")
+	if len(k8sHost) != 2 || k8sHost[0].addr.String() != "127.0.0.1" || !k8sHost[0].mandatory || k8sHost[1].addr.String() != "10.244.0.15" || !k8sHost[1].mandatory {
+		t.Fatalf("k8s hostNetwork = %v, want [127.0.0.1(mandatory) 10.244.0.15(mandatory)]", k8sHost)
+	}
+
+	// 4. Docker bridge: concrete IPs including 127.0.0.1 and podIP, never wildcard.
+	bridge := agentBindAddrs(true, false, "172.17.0.2")
+	if len(bridge) < 2 || bridge[0].addr.String() != "127.0.0.1" || !bridge[0].mandatory {
+		t.Fatalf("docker bridge = %v, want at least [127.0.0.1(mandatory), 172.17.0.2(mandatory)]", bridge)
+	}
+	for _, a := range bridge {
+		if !a.addr.IsValid() || a.addr.Addr().IsUnspecified() {
+			t.Fatalf("docker bridge returned unspecified/invalid bind addr: %v", a)
+		}
+	}
+
+	// Primary agentBindAddr in docker mode is a concrete IP:port, never ":port".
+	addr := agentBindAddr(12345, true)
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
-		t.Fatalf("agentBindAddr(12345, true) = %q, which is not a valid listen address: %v", addr, err)
+		t.Fatalf("agentBindAddr(12345, true) = %q, invalid listen address: %v", addr, err)
 	}
 	if port != "12345" {
 		t.Errorf("agentBindAddr(12345, true) = %q, want port 12345", addr)
 	}
-	// The unspecified address, however it is spelled.
-	switch host {
-	case "", "0.0.0.0", "::":
-	default:
-		t.Errorf("docker mode must bind every interface inside the container so docker can forward the published port in; got host %q from %q", host, addr)
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		t.Errorf("agentBindAddr(12345, true) = %q must never be wildcard", addr)
+	}
+}
+
+// TestAgentBindAddrs_SkipsDownLoopbackAndLinkLocalInterfaces verifies that
+// container interface enumeration only considers UP non-loopback interfaces and
+// filters out link-local (IPv4 169.254.0.0/16 and IPv6 fe80::/10) and multicast
+// addresses while keeping UP unicast interface addresses optional and explicit
+// 127.0.0.1 / KEPLOY_POD_IP mandatory.
+func TestAgentBindAddrs_SkipsDownLoopbackAndLinkLocalInterfaces(t *testing.T) {
+	origListInterfaces := listInterfaces
+	t.Cleanup(func() { listInterfaces = origListInterfaces })
+
+	listInterfaces = func() ([]netInterface, error) {
+		return []netInterface{
+			{
+				// Simulates a DOWN interface such as kube-ipvs0 holding ClusterIPs.
+				flags: 0,
+				addrs: []net.Addr{
+					&net.IPNet{IP: net.ParseIP("10.96.0.1"), Mask: net.CIDRMask(32, 32)},
+					&net.IPNet{IP: net.ParseIP("2001:db8:dead::1"), Mask: net.CIDRMask(64, 128)},
+				},
+			},
+			{
+				// Loopback interface must not add ::1 or duplicate 127.0.0.1.
+				flags: net.FlagUp | net.FlagLoopback,
+				addrs: []net.Addr{
+					&net.IPNet{IP: net.ParseIP("127.0.0.1"), Mask: net.CIDRMask(8, 32)},
+					&net.IPNet{IP: net.ParseIP("::1"), Mask: net.CIDRMask(128, 128)},
+				},
+			},
+			{
+				// UP non-loopback interface with link-local, multicast, and valid unicast IPs.
+				flags: net.FlagUp,
+				addrs: []net.Addr{
+					&net.IPNet{IP: net.ParseIP("169.254.1.2"), Mask: net.CIDRMask(16, 32)},
+					&net.IPNet{IP: net.ParseIP("fe80::1"), Mask: net.CIDRMask(64, 128)},
+					&net.IPNet{IP: net.ParseIP("224.0.0.1"), Mask: net.CIDRMask(32, 32)},
+					&net.IPNet{IP: net.ParseIP("172.17.0.2"), Mask: net.CIDRMask(16, 32)},
+					&net.IPNet{IP: net.ParseIP("fd00::2"), Mask: net.CIDRMask(64, 128)},
+				},
+			},
+		}, nil
+	}
+
+	got := agentBindAddrs(true, false, "")
+	want := []struct {
+		ip        string
+		mandatory bool
+	}{
+		{"127.0.0.1", true},
+		{"172.17.0.2", false},
+		{"fd00::2", false},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("agentBindAddrs(true, false, \"\") = %v, want %v", got, want)
+	}
+	for i, w := range want {
+		if got[i].addr.String() != w.ip || got[i].mandatory != w.mandatory {
+			t.Fatalf("target[%d] = {%s mandatory=%v}, want {%s mandatory=%v}",
+				i, got[i].addr, got[i].mandatory, w.ip, w.mandatory)
+		}
+	}
+
+	// When KEPLOY_POD_IP matches an interface IP, it stays deduplicated and mandatory.
+	withPod := agentBindAddrs(true, false, "172.17.0.2")
+	wantWithPod := []struct {
+		ip        string
+		mandatory bool
+	}{
+		{"127.0.0.1", true},
+		{"172.17.0.2", true},
+		{"fd00::2", false},
+	}
+	if len(withPod) != len(wantWithPod) {
+		t.Fatalf("agentBindAddrs(true, false, \"172.17.0.2\") = %v, want %v", withPod, wantWithPod)
+	}
+	for i, w := range wantWithPod {
+		if withPod[i].addr.String() != w.ip || withPod[i].mandatory != w.mandatory {
+			t.Fatalf("withPod[%d] = {%s mandatory=%v}, want {%s mandatory=%v}",
+				i, withPod[i].addr, withPod[i].mandatory, w.ip, w.mandatory)
+		}
 	}
 }
 

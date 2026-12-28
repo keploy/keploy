@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"net/netip"
 	"time"
 )
 
@@ -85,12 +86,46 @@ type HookOptions struct {
 	ServerPort    uint32
 }
 
+// IngressEvent matches the 32-byte wire layout of eBPF struct bind_event (and
+// is also emitted by macOS/Windows native shims). BindKind + BindAddr carry
+// the exact address the application bound so the ingress forwarder binds only
+// that address rather than defaulting to wildcard 0.0.0.0/[::].
+//
+// BindKind values:
+//   - 4  (APP_BIND_V4):         IPv4 address in BindAddr[0:4] (0.0.0.0 = wildcard)
+//   - 6  (APP_BIND_V6):         IPv6-only address in BindAddr[0:16] (:: = v6only wildcard)
+//   - 7  (APP_BIND_V6_UNKNOWN): IPv6 :: whose IPV6_V6ONLY could not be read
+//     (e.g., cgroup/bind6 without post_bind attached; incoming.go logs WARN
+//     and starts a dual-stack [::] forwarder rather than leaving a dead port,
+//     which also accepts IPv4 if the app had set IPV6_V6ONLY=1)
+//   - 46 (APP_BIND_V6_DUAL):    IPv6 dual-stack wildcard :: (IPV6_V6ONLY=0)
+//   - 0:                        unspecified/missing (BindAddrNetIP returns ok=false;
+//     incoming.go falls back to StartIngressProxy for
+//     rolling-upgrade compatibility with older peer hooks)
 type IngressEvent struct {
 	PID         uint32
 	Family      uint16
 	OrigAppPort uint16
 	NewAppPort  uint16
-	_           uint16 // Padding
+	BindKind    uint16
+	BindAddr    [16]byte
+	BoundDevIf  uint32 // bound device interface index (0 when unbound)
+}
+
+// BindAddrNetIP decodes BindKind and BindAddr into a netip.Addr. Returns ok=false
+// when BindKind is unset or invalid so callers fail closed rather than guessing
+// a wildcard bind.
+func (e IngressEvent) BindAddrNetIP() (kind uint16, addr netip.Addr, ok bool) {
+	switch e.BindKind {
+	case 4:
+		return 4, netip.AddrFrom4([4]byte(e.BindAddr[0:4])), true
+	case 6:
+		return 6, netip.AddrFrom16(e.BindAddr), true
+	case 46:
+		return 46, netip.IPv6Unspecified(), true
+	default:
+		return 0, netip.Addr{}, false
+	}
 }
 
 // AppListenAddrs is the agent's answer to where the app's sockets listen on one
@@ -517,6 +552,11 @@ type SetupOptions struct {
 	// kernel's count before it listens. Forwarded as --settle-reads.
 	SettleReads       bool
 	GlobalPassthrough bool
+	// SkipTLSTrustEnv omits MITM CA / trust-store environment injection
+	// (JAVA_TOOL_OPTIONS trustStore, SSL_CERT_FILE, REQUESTS_CA_BUNDLE,
+	// CARGO_HTTP_CAINFO, NODE_EXTRA_CA_CERTS) on the app container when the
+	// run performs no TLS MITM (for example, proxyless / passive TLS capture).
+	SkipTLSTrustEnv bool
 	// AllowEgress mirrors config.Test.AllowEgress: what a replay may reach for
 	// real, by the entries models.NormalizeAllowEgress accepts. Forwarded to the
 	// agent as --allow-egress; record ignores it.
@@ -625,6 +665,15 @@ type SetupOptions struct {
 	// environment variables to disk. When non-nil, SetupCompose uses this content
 	// directly instead of reading from a file path extracted from the command.
 	InMemoryCompose []byte
+}
+
+// ShouldSkipTLSTrustEnv reports whether MITM CA / trust-store environment
+// injection should be omitted on the app container for this run.
+// GlobalPassthrough suppresses TLS MITM except when OpportunisticTLSIntercept
+// is enabled (which still intercepts TLS connections and requires the app to
+// trust Keploy's CA).
+func (o SetupOptions) ShouldSkipTLSTrustEnv() bool {
+	return o.SkipTLSTrustEnv || (o.GlobalPassthrough && !o.OpportunisticTLSIntercept)
 }
 
 type RunOptions struct {

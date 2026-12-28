@@ -19,10 +19,12 @@ import (
 	"syscall"
 	"time"
 
+	cerrdefs "github.com/containerd/errdefs"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/events"
 	"github.com/docker/docker/api/types/filters"
 	"github.com/docker/docker/api/types/network"
+	"github.com/docker/docker/api/types/volume"
 	"github.com/docker/docker/errdefs"
 	"github.com/docker/docker/pkg/stdcopy"
 	"go.keploy.io/server/v3/pkg/agent/token"
@@ -140,6 +142,10 @@ type App struct {
 	composeInlineEnv map[string]string // leading inline NAME=value assignments from -c (set during SetupCompose)
 	composeFileEnv   string            // COMPOSE_FILE handed only to a wrapper command's child env (never exported to keploy's own process env)
 	composeContent   []byte            // in-memory compose YAML; set when InMemoryCompose is used
+	// composePrepareImageFn overrides how ensureComposeAppImage runs
+	// `docker compose build/pull <service>` in tests. When nil, it executes
+	// composeCommand directly.
+	composePrepareImageFn func(ctx context.Context, args []string, env []string, stdin []byte) error
 	// composeServices are the service keys of the compose source keploy actually
 	// runs — the user's services plus the injected agent. It is the set
 	// `docker compose down` targets, and the ONLY set the teardown sweep is
@@ -359,15 +365,17 @@ func (a *App) modifyDockerRun(_ context.Context) error {
 	}
 	a.cmd = utils.NewAppCommand(cmd)
 	tlsFlags += runVolumeFlags
-	tlsFlags += fmt.Sprintf("-e NODE_EXTRA_CA_CERTS=%s ", certPath)
-	tlsFlags += fmt.Sprintf("-e REQUESTS_CA_BUNDLE=%s ", certPath)
-	tlsFlags += fmt.Sprintf("-e SSL_CERT_FILE=%s ", certPath)
-	tlsFlags += fmt.Sprintf("-e CARGO_HTTP_CAINFO=%s ", certPath)
-	// For Java, we append to existing options if possible, or just set it.
-	// In CLI args, setting it blindly is usually safe as it overrides or adds.
-	// Ideally we would check if -e JAVA_TOOL_OPTIONS exists, but for now:
-	javaOpts := fmt.Sprintf("-Djavax.net.ssl.trustStore=%s -Djavax.net.ssl.trustStorePassword=changeit", trustStorePath)
-	tlsFlags += fmt.Sprintf("-e JAVA_TOOL_OPTIONS='%s' ", javaOpts)
+	if !a.opts.ShouldSkipTLSTrustEnv() {
+		tlsFlags += fmt.Sprintf("-e NODE_EXTRA_CA_CERTS=%s/keploy-ca.crt ", keployTLSMountPath)
+		tlsFlags += fmt.Sprintf("-e REQUESTS_CA_BUNDLE=%s ", certPath)
+		tlsFlags += fmt.Sprintf("-e SSL_CERT_FILE=%s ", certPath)
+		tlsFlags += fmt.Sprintf("-e CARGO_HTTP_CAINFO=%s ", certPath)
+		// For Java, we append to existing options if possible, or just set it.
+		// In CLI args, setting it blindly is usually safe as it overrides or adds.
+		// Ideally we would check if -e JAVA_TOOL_OPTIONS exists, but for now:
+		javaOpts := fmt.Sprintf("-Djavax.net.ssl.trustStore=%s -Djavax.net.ssl.trustStorePassword=changeit", trustStorePath)
+		tlsFlags += fmt.Sprintf("-e JAVA_TOOL_OPTIONS='%s' ", javaOpts)
+	}
 
 	if a.opts.MockMode && a.opts.AgentPort != 0 {
 		// The app shares the agent's network namespace, so a test can mark its own start and end here.
@@ -443,6 +451,11 @@ func (a *App) SetupCompose(ctx context.Context, extraArgs []string) error {
 	a.composeService = serviceInfo.AppServiceName
 	compose := serviceInfo.Compose
 
+	// Ensure the app image that will actually run is built or pulled before
+	// ModifyComposeForAgent inspects it to merge its trust roots with Keploy's
+	// MITM CA.
+	a.ensureComposeAppImage(ctx, paths, nil, scope, compose, serviceInfo.AppServiceName, composeCommandWantsBuild(a.cmd.WholeUnredacted()))
+
 	// The service is named by its KEY from here on, not by a.container: the
 	// file may write the app's container_name as a variable
 	// (`${APP_CONTAINER:-app}`), which only the resolved model matches.
@@ -451,6 +464,12 @@ func (a *App) SetupCompose(ctx context.Context, extraArgs []string) error {
 		utils.LogError(a.logger, err, "failed to modify compose for keploy integration")
 		return err
 	}
+	setupOK := false
+	defer func() {
+		if !setupOK {
+			compose.CleanupAppTLSDir()
+		}
+	}()
 	if HookImpl != nil {
 		changed, err := HookImpl.BeforeDockerComposeSetup(ctx, compose, serviceInfo.AppServiceName)
 		if err != nil {
@@ -506,6 +525,7 @@ func (a *App) SetupCompose(ctx context.Context, extraArgs []string) error {
 		rewrittenFiles = append(rewrittenFiles, newPath)
 	}
 	a.setComposeSource(newPath, nil, compose, rewrittenFiles...)
+	setupOK = true
 	a.composeInlineEnv = scope.Env
 	a.logger.Debug("Created new temporary docker-compose for keploy internal use", zap.String("path", newPath))
 
@@ -589,11 +609,22 @@ func (a *App) setupComposeInMemory(ctx context.Context, extraArgs []string) erro
 	a.opts.ExtraArgs = extraArgs
 	a.composeService = serviceInfo.AppServiceName
 
+	// Ensure the app image that will actually run is built or pulled before
+	// ModifyComposeForAgent inspects it to merge its trust roots with Keploy's
+	// MITM CA.
+	a.ensureComposeAppImage(ctx, nil, a.opts.InMemoryCompose, scope, compose, serviceInfo.AppServiceName, composeCommandWantsBuild(a.cmd.WholeUnredacted()))
+
 	// By its key, as the files path names it (SetupCompose).
 	if err := a.docker.ModifyComposeForAgent(compose, a.opts, serviceInfo.AppServiceName); err != nil {
 		utils.LogError(a.logger, err, "failed to modify in-memory compose for keploy integration")
 		return err
 	}
+	setupOK := false
+	defer func() {
+		if !setupOK {
+			compose.CleanupAppTLSDir()
+		}
+	}()
 
 	if HookImpl != nil {
 		changed, err := HookImpl.BeforeDockerComposeSetup(ctx, compose, serviceInfo.AppServiceName)
@@ -612,6 +643,7 @@ func (a *App) setupComposeInMemory(ctx context.Context, extraArgs []string) erro
 	}
 	a.composeFileEnv = ""
 	a.setComposeSource("", content, compose)
+	setupOK = true
 	a.composeInlineEnv = scope.Env
 
 	// Ensure the command uses stdin ("-f -"), its abort flags left out,
@@ -981,6 +1013,11 @@ func (a *App) ComposeDown() {
 	// The teardown's drains (utils.DrainErrGroupProgress) wait for it: the down stops
 	// keploy's agent with the stack, an agent's stop in progress
 	// (utils.BeginAgentStop), which ends on its own.
+	defer func() {
+		if a.composeDoc != nil {
+			a.composeDoc.CleanupAppTLSDir()
+		}
+	}()
 	if !a.useComposeLibrary() && len(a.composeContent) == 0 && len(a.composeFiles) == 0 && a.composeFile == "" {
 		return
 	}
@@ -1104,6 +1141,18 @@ func (a *App) ComposeDown() {
 	}
 
 	a.waitContainersRemoved(append([]string{a.keployContainer, a.container}, stragglers...), reapBarrierBudget)
+
+	// Reap Keploy's own ephemeral project volumes (labeled io.keploy.ephemeral=true,
+	// e.g. generated compose keploy-sockets-vol and keploy-tls-certs) once containers
+	// are gone. On Linux with composelib, composelib.Down already handles this on a
+	// clean down; on macOS (darwin), Windows, and non-composelib Linux builds (or
+	// after a cut-short down where a straggler held a volume), `docker compose
+	// down --timeout 1` leaves named volumes behind unless we sweep them here.
+	// User-declared named volumes never carry io.keploy.ephemeral=true and are
+	// untouched.
+	if !a.useComposeLibrary() || !downSucceeded {
+		a.sweepProjectEphemeralVolumes(project)
+	}
 
 	// A down cut short leaves the project's networks too: compose removes
 	// them last, once the containers on them are gone. The sweep above
@@ -1423,6 +1472,46 @@ func (a *App) sweepProjectNetworks(project string) {
 	}
 }
 
+const (
+	ephemeralVolumeLabel      = "io.keploy.ephemeral"
+	ephemeralVolumeLabelValue = "true"
+)
+
+// sweepProjectEphemeralVolumes removes Docker volumes belonging strictly to
+// project that carry io.keploy.ephemeral=true (such as generated compose
+// keploy-sockets-vol and keploy-tls-certs), leaving every user-declared named
+// volume and every other project's volumes untouched.
+func (a *App) sweepProjectEphemeralVolumes(project string) {
+	if project == "" || a.docker == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), projectSweepBudget)
+	defer cancel()
+	list, err := a.docker.VolumeList(ctx, volume.ListOptions{
+		Filters: filters.NewArgs(
+			filters.Arg("label", composeProjectLabelKey+"="+project),
+			filters.Arg("label", ephemeralVolumeLabel+"="+ephemeralVolumeLabelValue),
+		),
+	})
+	if err != nil {
+		a.logger.Warn("could not list the compose project's ephemeral volumes after down",
+			zap.String("project", project), zap.Error(err))
+		return
+	}
+	for _, v := range list.Volumes {
+		if v == nil || v.Name == "" {
+			continue
+		}
+		if v.Labels[composeProjectLabelKey] != project || v.Labels[ephemeralVolumeLabel] != ephemeralVolumeLabelValue {
+			continue
+		}
+		if err := a.docker.VolumeRemove(ctx, v.Name, false); err != nil && !cerrdefs.IsNotFound(err) {
+			a.logger.Warn("could not remove an ephemeral compose volume after down",
+				zap.String("project", project), zap.String("volume", v.Name), zap.Error(err))
+		}
+	}
+}
+
 // setComposeSource records the compose source this run will drive, and the
 // service list that goes with it, in ONE place.
 //
@@ -1436,6 +1525,9 @@ func (a *App) sweepProjectNetworks(project string) {
 // It must be called AFTER ModifyComposeForAgent so the injected agent service
 // is in the set; the sweep is allowed to remove that one.
 func (a *App) setComposeSource(file string, content []byte, compose *docker.Compose, allFiles ...string) {
+	if a.composeDoc != nil && a.composeDoc != compose {
+		a.composeDoc.CleanupAppTLSDir()
+	}
 	a.composeFile = file
 	a.composeFiles = allFiles
 	a.composeContent = content
@@ -1474,29 +1566,7 @@ func (a *App) composeFileArgs() []string {
 // variables (`${VAR:?err}`, `COMPOSE_ENV_FILES`, `COMPOSE_DISABLE_ENV_FILE`,
 // custom network/image vars) that `sh -c` gave `up`.
 func (a *App) composeCommandEnv() []string {
-	inline := a.composeInlineEnv
-	if len(inline) == 0 {
-		return nil
-	}
-	env := os.Environ()
-	out := make([]string, 0, len(env)+len(inline))
-	for _, kv := range env {
-		if k, _, ok := strings.Cut(kv, "="); ok {
-			if _, overridden := inline[k]; overridden {
-				continue
-			}
-		}
-		out = append(out, kv)
-	}
-	keys := make([]string, 0, len(inline))
-	for k := range inline {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		out = append(out, k+"="+inline[k])
-	}
-	return out
+	return composeEnvWithInline(a.composeInlineEnv)
 }
 
 // composeCLICommand builds a compose CLI command (`down`, `ps`) targeting this
@@ -1669,7 +1739,8 @@ func (a *App) forceRemoveContainers(ids []string) {
 // 30s even when the daemon is saturated: the app's stop (StopComposeApp,
 // given up once it has had no news of the app for utils.StopStallBudget),
 // and, once the down ends, 2×forceRemoveBudget + 2×projectSweepBudget + reapBarrierBudget +
-// projectSweepBudget (the network sweep) ≈ 5 + 2×2 + 2×2 + 3 + 2 ≈ 18s with
+// projectSweepBudget (ephemeral volume sweep) + projectSweepBudget (network sweep) ≈
+// 5 + 2×2 + 2×2 + 3 + 2 + 2 ≈ 20s with
 // every single call timed out, the drain's bound starting again at the down's
 // end. The margin
 // matters more than it looks: reaching the SIGKILL is not the end of the

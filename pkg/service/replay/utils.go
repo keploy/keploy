@@ -134,6 +134,54 @@ func httpHealthPoll(ctx context.Context, url string) bool {
 // traffic (an application's own name, a tenant's subdomain): the console and
 // the report name it whole. "" for "", and "<unparseable-url-withheld>" for
 // one that does not parse.
+// localConsoleMu guards localConsoleWriter for concurrent writes and test
+// overrides. Lines written through writeLocalConsoleLine go only to the
+// terminal (os.Stdout by default) — never through zap, never to the log file
+// core, and never to Sentry/SES.
+var (
+	localConsoleMu     sync.Mutex
+	localConsoleWriter io.Writer = os.Stdout
+)
+
+// useClearLocalLogNames reports whether this process is writing to a local
+// developer CLI (explicitly opted in via cfg.LocalCLILogs, not inside a
+// container or CI, and not capturing into a debug bundle or shared/uploaded
+// log). Fails closed (false) when cfg is nil or LocalCLILogs is false (e.g.
+// embedded k8s-proxy replay).
+func useClearLocalLogNames(cfg *config.Config) bool {
+	if cfg == nil || !cfg.LocalCLILogs || cfg.InDocker {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("KEPLOY_INDOCKER")), "true") {
+		return false
+	}
+	if strings.TrimSpace(os.Getenv("KEPLOY_DEBUG_FILE")) != "" {
+		return false
+	}
+	if v := strings.TrimSpace(os.Getenv("KEPLOY_SHAPE_LOGS")); v == "1" || strings.EqualFold(v, "true") {
+		return false
+	}
+	if strings.TrimSpace(os.Getenv("CI")) != "" {
+		return false
+	}
+	return true
+}
+
+// writeLocalConsoleLine prints a clear local-CLI hint directly to the console
+// writer (never through zap or the log file) when useClearLocalLogNames(cfg)
+// is true.
+func writeLocalConsoleLine(cfg *config.Config, format string, args ...any) {
+	if !useClearLocalLogNames(cfg) {
+		return
+	}
+	localConsoleMu.Lock()
+	w := localConsoleWriter
+	if w != nil {
+		_, _ = fmt.Fprintf(w, format, args...)
+	}
+	localConsoleMu.Unlock()
+}
+
 func targetLogName(ctx context.Context, raw string) string {
 	return targetLogNameIn(models.LogKeys(ctx), raw)
 }
@@ -1315,11 +1363,13 @@ func waitForAppReadyStatus(ctx context.Context, logger *zap.Logger, cfg *config.
 	// stays truthful for callers (see replay.go classification of the return).
 	if healthURL != "" {
 		if reason, ok := validateHealthURL(healthURL); !ok {
+			clean := sanitizeHealthURL(healthURL)
 			logger.Error("invalid --health-url; falling back to fixed delay",
-				zap.String("healthUrl", targetLogName(ctx, sanitizeHealthURL(healthURL))),
+				zap.String("healthUrl", targetLogName(ctx, clean)),
 				zap.String("reason", reason),
 				zap.String("next_step", "--health-url must be a full URL with scheme (http:// or https://) and host — fix it or omit to use --delay only"),
 			)
+			writeLocalConsoleLine(cfg, "invalid --health-url (%s): %s\n", clean, reason)
 			healthURL = "" // fall through to the --delay and address-gate branch below
 		}
 	}
@@ -1329,14 +1379,16 @@ func waitForAppReadyStatus(ctx context.Context, logger *zap.Logger, cfg *config.
 		if pollCeiling <= 0 {
 			pollCeiling = config.DefaultHealthPollTimeout
 		}
+		clean := sanitizeHealthURL(healthURL)
 		logger.Info("polling application health endpoint before firing tests",
-			zap.String("healthUrl", targetLogName(ctx, sanitizeHealthURL(healthURL))),
+			zap.String("healthUrl", targetLogName(ctx, clean)),
 			zap.Duration("pollTimeout", pollCeiling),
 		)
+		writeLocalConsoleLine(cfg, "polling application health endpoint: %s (timeout %s)\n", clean, pollCeiling)
 		began := time.Now()
 		if pollHealthURL(ctx, healthURL, pollCeiling) {
 			logger.Debug("health endpoint reported 2xx; proceeding",
-				zap.String("healthUrl", targetLogName(ctx, sanitizeHealthURL(healthURL))),
+				zap.String("healthUrl", targetLogName(ctx, clean)),
 			)
 			return true, "", ""
 		}

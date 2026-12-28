@@ -263,8 +263,9 @@ type tcsInfo struct {
 }
 
 func (ts *TestYaml) InsertTestCase(ctx context.Context, tc *models.TestCase, testSetID string, enableLog bool) error {
-	// Skip curl generation for either form data requests or large body (>1MB)
-	if len(tc.HTTPReq.Body) <= LargeBodyThreshold && len(tc.HTTPReq.Form) == 0 {
+	// Skip curl generation for either form data requests or large body (>1MB),
+	// a body kept as its bytes included
+	if len(tc.HTTPReq.EffectiveBodyBytes()) <= LargeBodyThreshold && len(tc.HTTPReq.Form) == 0 {
 		tc.Curl = pkg.MakeCurlCommand(tc.HTTPReq)
 	}
 	tcsInfo, err := ts.upsert(ctx, testSetID, tc)
@@ -445,6 +446,43 @@ func (ts *TestYaml) testCaseFiles(testSetID string) (dir string, refs []testCase
 	return TestPath, refs, true, nil
 }
 
+// CountTestCases counts the non-empty regular test case files in testSetID
+// without reading or decoding their contents. It returns (0, nil) when the set
+// has no tests directory or only empty files, and returns an error when the
+// tests directory or any candidate file cannot be inspected inside the
+// recording (matching GetTestCases's failure semantics).
+func (ts *TestYaml) CountTestCases(ctx context.Context, testSetID string) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	TestPath, refs, ok, err := ts.testCaseFiles(testSetID)
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return 0, nil
+	}
+	count := 0
+	for _, ref := range refs {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		filePath := filepath.Join(TestPath, ref.name+"."+ref.format.FileExtension())
+		fi, err := yaml.StatInRecording(ts.TcsPath, filePath)
+		if err != nil {
+			return 0, err
+		}
+		if !fi.Mode().IsRegular() {
+			return 0, fmt.Errorf("test case %q is not a regular file", ref.name)
+		}
+		if fi.Size() == 0 {
+			continue
+		}
+		count++
+	}
+	return count, nil
+}
+
 // TestCaseFiles returns the test case files of a test set as they are
 // stored: every file GetTestCases reads and no other (an empty one left out,
 // as it leaves it out), by test case number, then name. It fails as
@@ -576,6 +614,19 @@ func (ts *TestYaml) ReplaceFiles(ctx context.Context, files []yaml.File) error {
 }
 
 func (ts *TestYaml) GetTestCases(ctx context.Context, testSetID string) ([]*models.TestCase, error) {
+	return ts.GetTestCasesKept(ctx, testSetID, nil)
+}
+
+// GetTestCasesKept is GetTestCases keeping, of each test case, what keep
+// returns for it as it is decoded: a reader that needs a few fields of every
+// case (names and times) holds those, not every recorded request and
+// response at once. keep must leave the fields the cases are ordered by:
+// Kind, Name, and HTTPReq, HTTPResp, GrpcReq and GrpcResp's Timestamp. A nil
+// keep keeps each case whole; a nil result drops the case.
+func (ts *TestYaml) GetTestCasesKept(ctx context.Context, testSetID string, keep func(*models.TestCase) *models.TestCase) ([]*models.TestCase, error) {
+	if keep == nil {
+		keep = func(tc *models.TestCase) *models.TestCase { return tc }
+	}
 	tcs := []*models.TestCase{}
 	TestPath, refs, ok, err := ts.testCaseFiles(testSetID)
 	if err != nil {
@@ -611,7 +662,9 @@ func (ts *TestYaml) GetTestCases(ctx context.Context, testSetID string) ([]*mode
 				utils.LogError(ts.logger, err, "failed to decode json testcase", zap.String("testcase name", name))
 				return nil, err
 			}
-			tcs = append(tcs, tc)
+			if kept := keep(tc); kept != nil {
+				tcs = append(tcs, kept)
+			}
 			continue
 		}
 
@@ -631,7 +684,9 @@ func (ts *TestYaml) GetTestCases(ctx context.Context, testSetID string) ([]*mode
 			utils.LogError(ts.logger, err, "failed to decode the testcase")
 			return nil, err
 		}
-		tcs = append(tcs, tc)
+		if kept := keep(tc); kept != nil {
+			tcs = append(tcs, kept)
+		}
 	}
 
 	// Sort test cases by request timestamp, response timestamp, then test name numerically
@@ -1499,16 +1554,38 @@ func (ts *TestYaml) TakeFormPartsLeftOut() (parts []models.FormPartLeftOut, more
 	return parts, more
 }
 
+// contentEncoded reports whether headers name a Content-Encoding other than
+// identity.
+func contentEncoded(headers map[string]string) bool {
+	for k, v := range headers {
+		if strings.EqualFold(k, "Content-Encoding") {
+			v = strings.TrimSpace(v)
+			return v != "" && !strings.EqualFold(v, "identity")
+		}
+	}
+	return false
+}
+
 func (ts *TestYaml) saveAssets(testSetID string, tc *models.TestCase, tcsName string) error {
-	// 1. Offload large request body (>1MB) to assets directory
-	if len(tc.HTTPReq.Body) > LargeBodyThreshold {
+	// 1. Offload large request body (>1MB) to assets directory. A body kept as
+	// its bytes (BodyRaw) is offloaded the same way, as those bytes, and keeps
+	// BodyUndecoded, when its request carries no Content-Encoding: its asset is
+	// then the body the application gets, and the replay sends it as it is
+	// (pkg's prepareHTTPRequest). One still encoded under its Content-Encoding
+	// (one keploy could not decode, or a binary body kept as it came) stays in
+	// BodyRaw, as before: the stores that bring an offloaded body back
+	// (keploy/k8s-proxy storedform.InlineBodyRef, keploy/enterprise's sandbox)
+	// put its bytes in Body and do not read BodyUndecoded, so such a body would
+	// reach them refused, or as an empty body, where BodyRaw replays it.
+	if reqBody := tc.HTTPReq.EffectiveBodyBytes(); len(reqBody) > LargeBodyThreshold &&
+		(!tc.HTTPReq.BodyUndecoded || !contentEncoded(tc.HTTPReq.Header)) {
 		assetDir := filepath.Join(ts.TcsPath, testSetID, "assets", tcsName)
 		if err := yaml.MkdirAllInRecording(ts.TcsPath, assetDir, 0o755); err != nil {
 			utils.LogError(ts.logger, err, "failed to create assets directory for body", zap.String("path", assetDir))
 			return err
 		}
 		bodyPath := filepath.Join(assetDir, "body.txt")
-		bodyBytes := []byte(tc.HTTPReq.Body)
+		bodyBytes := reqBody
 		if err := yaml.WriteFileInRecording(ts.TcsPath, bodyPath, bodyBytes, 0o644); err != nil {
 			utils.LogError(ts.logger, err, "failed to write request body asset", zap.String("path", bodyPath))
 			return err
@@ -1523,6 +1600,7 @@ func (ts *TestYaml) saveAssets(testSetID string, tc *models.TestCase, tcsName st
 			Size: int64(len(bodyBytes)),
 		}
 		tc.HTTPReq.Body = "" // clear the body since it's now stored in assets
+		tc.HTTPReq.BodyRaw = nil
 		ts.logger.Debug("offloaded large request body to assets",
 			zap.String("testcase", tcsName),
 			zap.Int64("size", tc.HTTPReq.BodyRef.Size),
@@ -1668,8 +1746,7 @@ func (ts *TestYaml) saveAssets(testSetID string, tc *models.TestCase, tcsName st
 						// Cleanup temp
 						os.Remove(srcPath)
 					} else {
-						// The capture's copy is named after the part's file
-						// (the app's filename=): named by its folder alone.
+						// Log only the directory of the staged multipart temp path.
 						utils.LogError(ts.logger, fmt.Errorf("asset source file not found: %s", models.FormFilePathLogText(srcPath)), "failed to persist form file - ensure the temp file exists before saving", zap.String("path", models.FormFilePathLogText(srcPath)))
 					}
 				} else if kept, ok := ts.keptAsset(form.Paths, j); ok {

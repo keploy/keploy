@@ -3,12 +3,16 @@ package replay
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/matcher"
@@ -461,7 +465,8 @@ func TestAPassedTestOfAReleaseWithNoSchemaSaysSo(t *testing.T) {
 }
 
 // A passed test whose assertions replaced the comparison, with no message
-// on either side, has no body to show: their row is a verdict, not a message.
+// on either answer side, has no response body to show: their row is a
+// verdict, not a message. Its call still has one, shown decoded.
 func TestAPassedAssertionTestWithNoMessageShowsNoBodies(t *testing.T) {
 	r := protoReplayer(t)
 	tc := ordersCase("", nil)
@@ -475,8 +480,8 @@ func TestAPassedAssertionTestWithNoMessageShowsNoBodies(t *testing.T) {
 	if !pass {
 		t.Fatalf("the status assertion holds; the test failed: %+v", res)
 	}
-	if res.GrpcDecode != nil {
-		t.Fatalf("decoded view of no body: %+v", res.GrpcDecode)
+	if d := res.GrpcDecode; d == nil || d.ExpectedJSON != "" || d.ActualJSON != "" || d.Expected != "" || d.Actual != "" || d.FieldNumbers != nil || d.RequestJSON == "" {
+		t.Fatalf("decoded view of no answer body: %+v", res.GrpcDecode)
 	}
 }
 
@@ -1171,5 +1176,193 @@ message G { string id = 1; }
 	r.SetGrpcSchemaSource(&fakeSchemas{recorded: map[string]*protoschema.Schema{"set-1": ordersSchema(t, ordersProto)}, recordedLabel: "release:app:v1"})
 	if pass, _ := compareWithProtos(r, ordersCase(rec, nil), ordersResp(live)); !pass {
 		t.Error("with the recorded release's schema, a list in another order failed")
+	}
+}
+
+// The call is decoded with the recorded release's schema, which reads the
+// request the replay sent as recorded: alongside the bodies when both sides
+// decode, alone when the new response has no schema or no message, with the
+// recorded names when the new code renamed the field, and not at all without
+// a recorded schema (never with another one). The test's noise written by
+// field number is named with that schema too.
+func TestTheRequestIsDecodedWithTheRecordedSchema(t *testing.T) {
+	withReq := func(body string) *models.TestCase {
+		tc := ordersCase(body, map[string][]string{"body.3": {}})
+		tc.GrpcReq.Body = models.GrpcLengthPrefixedMessage{DecodedData: "1: {\"o-1\"}"}
+		return tc
+	}
+	recorded := map[string]*protoschema.Schema{"set-1": ordersSchema(t, ordersProto)}
+	for _, c := range []struct {
+		name       string
+		src        *fakeSchemas
+		rec, act   string
+		wantBodies bool
+	}{
+		{"both sides", &fakeSchemas{recorded: recorded, recordedLabel: "release:app:v1", target: ordersSchema(t, ordersProto)}, "3: {\"Pending\"}", "3: {\"Shipped\"}", true},
+		{"no new-side schema", &fakeSchemas{recorded: recorded, recordedLabel: "release:app:v1", targetNote: "none"}, "3: {\"Pending\"}", "3: {\"Shipped\"}", false},
+		{"an empty response message", &fakeSchemas{recorded: recorded, recordedLabel: "release:app:v1", target: ordersSchema(t, ordersProto)}, "", "", true},
+		{"the new code renamed the request's field", &fakeSchemas{recorded: recorded, recordedLabel: "release:app:v1", target: ordersSchema(t, strings.Replace(ordersProto, "message ReadReq { string id = 1; }", "message ReadReq { string order_ref = 1; }", 1))}, "3: {\"Pending\"}", "3: {\"Shipped\"}", true},
+	} {
+		r := &Replayer{config: &config.Config{}, logger: zap.NewNop()}
+		r.SetGrpcSchemaSource(c.src)
+		_, res := compareWithProtos(r, withReq(c.rec), ordersResp(c.act))
+		d := res.GrpcDecode
+		if d == nil || d.Request != "release:app:v1" || !sameJSON([]byte(d.RequestJSON), []byte(`{"id":"o-1"}`)) {
+			t.Fatalf("%s: request decode: %+v", c.name, d)
+		}
+		if wantNumbers := map[string]string{"status": "3"}; !reflect.DeepEqual(d.FieldNumbers, wantNumbers) {
+			t.Fatalf("%s: field numbers %v, want %v", c.name, d.FieldNumbers, wantNumbers)
+		}
+		if got := d.ExpectedJSON != "" && d.ActualJSON != ""; got != c.wantBodies {
+			t.Fatalf("%s: bodies decoded %v, want %v: %+v", c.name, got, c.wantBodies, d)
+		}
+	}
+
+	r := protoReplayer(t) // local protos exist, but must not stand in for the recorded release
+	r.SetGrpcSchemaSource(&fakeSchemas{})
+	_, res := compareWithProtos(r, withReq("3: {\"Pending\"}"), ordersResp("3: {\"Shipped\"}"))
+	if d := res.GrpcDecode; d == nil || d.RequestJSON != "" || d.Request != "" || d.FieldNumbers != nil {
+		t.Fatalf("request decoded without the recorded release's schema: %+v", d)
+	}
+}
+
+// A request whose decode would pass grpcRequestJSONBytes is not stored in
+// each result: it is shown as recorded.
+func TestALargeRequestIsNotStoredDecoded(t *testing.T) {
+	r := &Replayer{config: &config.Config{}, logger: zap.NewNop()}
+	r.SetGrpcSchemaSource(&fakeSchemas{
+		recorded:      map[string]*protoschema.Schema{"set-1": ordersSchema(t, ordersProto)},
+		recordedLabel: "release:app:v1",
+		target:        ordersSchema(t, ordersProto),
+	})
+	tc := ordersCase("3: {\"Pending\"}", map[string][]string{"body.3": {}})
+	tc.GrpcReq.Body = models.GrpcLengthPrefixedMessage{DecodedData: "1: {\"" + strings.Repeat("o", grpcRequestJSONBytes) + "\"}"}
+	actual := tc.GrpcResp
+	_, res := compareWithProtos(r, tc, &actual)
+	d := res.GrpcDecode
+	if d == nil || d.RequestJSON != "" || d.Request != "" || d.FieldNumbers["status"] != "3" {
+		t.Fatalf("a %d-byte request stored decoded: request %q, %d bytes; field numbers %v", grpcRequestJSONBytes, d.Request, len(d.RequestJSON), d.FieldNumbers)
+	}
+	// The report says why, so a reader is not left to guess.
+	if !strings.HasPrefix(d.RequestNote, "the request decodes to ") || !strings.Contains(d.RequestNote, "past the 65536 a report keeps") {
+		t.Fatalf("request note %q", d.RequestNote)
+	}
+}
+
+// A request recorded past grpcRequestRecordedBytes is not decoded at all:
+// its decode could not be stored, so each result would pay for it for
+// nothing (a 3 MB request cost 400 MB of allocations per test).
+func TestATooLargeRecordedRequestIsNeverDecoded(t *testing.T) {
+	r := &Replayer{config: &config.Config{}, logger: zap.NewNop()}
+	r.SetGrpcSchemaSource(&fakeSchemas{
+		recorded:      map[string]*protoschema.Schema{"set-1": ordersSchema(t, ordersProto)},
+		recordedLabel: "release:app:v1",
+		target:        ordersSchema(t, ordersProto),
+	})
+	const large = 16 << 20
+	tc := ordersCase("3: {\"Pending\"}", map[string][]string{"body.3": {}})
+	tc.GrpcReq.Body = models.GrpcLengthPrefixedMessage{DecodedData: "1: {\"" + strings.Repeat("o", large) + "\"}"}
+	actual := tc.GrpcResp
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	_, res := compareWithProtos(r, tc, &actual)
+	runtime.ReadMemStats(&after)
+	if d := res.GrpcDecode; d == nil || d.RequestJSON != "" || d.FieldNumbers["status"] != "3" || !strings.HasPrefix(d.RequestNote, "the request is recorded at ") {
+		t.Fatalf("decode %+v", d)
+	}
+	// Decoding it would allocate at least its own size again.
+	if got := after.TotalAlloc - before.TotalAlloc; got > large/2 {
+		t.Fatalf("a %d-byte recorded request allocated %d bytes: it was decoded", large, got)
+	}
+}
+
+// A request the recorded schema cannot read is kept as recorded, and the
+// report says why, also for a call answered with no message, where no other
+// decode carries the note, and with no noise; also when that schema does not
+// define the method at all.
+func TestARequestThatDoesNotDecodeSaysWhy(t *testing.T) {
+	const otherMethodProto = `syntax = "proto3";
+package demo;
+service Orders { rpc List(ReadReq) returns (Order); }
+message ReadReq { string id = 1; }
+message Order { string id = 1; }
+`
+	for _, c := range []struct {
+		name, proto, request, why string
+	}{
+		{"it does not decode", ordersProto, "1: {\"unterminated", "the request did not decode with its schema: "},
+		{"the schema lacks the method", otherMethodProto, "1: {\"o-1\"}", "the recorded release's schema does not define /demo.Orders/Read: "},
+	} {
+		for _, noAnswer := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, answered with no message %v", c.name, noAnswer), func(t *testing.T) {
+				r := &Replayer{config: &config.Config{}, logger: zap.NewNop()}
+				r.SetGrpcSchemaSource(&fakeSchemas{
+					recorded:      map[string]*protoschema.Schema{"set-1": ordersSchema(t, c.proto)},
+					recordedLabel: "release:app:v1",
+					target:        ordersSchema(t, ordersProto),
+				})
+				tc := ordersCase("3: {\"Pending\"}", nil)
+				if noAnswer {
+					tc = ordersCase("", nil)
+					tc.GrpcResp.NoMessages = true
+					tc.GrpcResp.Trailers.OrdinaryHeaders["grpc-status"] = "5"
+				}
+				tc.GrpcReq.Body = models.GrpcLengthPrefixedMessage{DecodedData: c.request}
+				actual := tc.GrpcResp
+				_, res := compareWithProtos(r, tc, &actual)
+				d := res.GrpcDecode
+				if d == nil || d.RequestJSON != "" || !strings.HasPrefix(d.RequestNote, c.why) {
+					t.Fatalf("decode %+v", d)
+				}
+			})
+		}
+	}
+	if long := cutGrpcNote(strings.Repeat("é", 400)); len(long) > 300+len("…") || !utf8.ValidString(long) {
+		t.Fatalf("a long note is cut to %d bytes, valid %v", len(long), utf8.ValidString(long))
+	}
+}
+
+// A call answered with no message (an error status) still shows its
+// request decoded.
+func TestTheRequestIsDecodedForACallAnsweredWithNoMessage(t *testing.T) {
+	r := &Replayer{config: &config.Config{}, logger: zap.NewNop()}
+	r.SetGrpcSchemaSource(&fakeSchemas{
+		recorded:      map[string]*protoschema.Schema{"set-1": ordersSchema(t, ordersProto)},
+		recordedLabel: "release:app:v1",
+		target:        ordersSchema(t, ordersProto),
+	})
+	tc := ordersCase("", nil)
+	tc.GrpcReq.Body = models.GrpcLengthPrefixedMessage{DecodedData: "1: {\"o-1\"}"}
+	tc.GrpcResp.NoMessages = true
+	tc.GrpcResp.Trailers.OrdinaryHeaders["grpc-status"] = "5"
+	actual := tc.GrpcResp
+	_, res := compareWithProtos(r, tc, &actual)
+	d := res.GrpcDecode
+	if d == nil || d.Request != "release:app:v1" || !sameJSON([]byte(d.RequestJSON), []byte(`{"id":"o-1"}`)) || d.ExpectedJSON != "" || d.FieldNumbers != nil {
+		t.Fatalf("request of a call with no answer message: %+v", d)
+	}
+}
+
+// The report names the test's noise keys written by field number from the
+// recorded schema alone, in every form the matcher reads a body path
+// ("body.3", "BODY.8.1", "body.decoded_data.4", a "body" key's list, its
+// paths "body."/"decoded_data." prefixed or not): every
+// prefix of each, a number it lacks by "#n"; name keys and metadata keys are
+// left as they are.
+func TestTheFieldNumbersNameTheNoiseWrittenByNumber(t *testing.T) {
+	r := &Replayer{config: &config.Config{}, logger: zap.NewNop()}
+	r.SetGrpcSchemaSource(&fakeSchemas{
+		recorded:      map[string]*protoschema.Schema{"set-1": ordersSchema(t, ordersProto)},
+		recordedLabel: "release:app:v1",
+		target:        ordersSchema(t, ordersProto),
+	})
+	tc := ordersCase("1: {\"o-1\"}", map[string][]string{"body.3": {}, "BODY.8.1": {}, "body.9": {}, "body.decoded_data.4": {}, "body": {"5", "status", "body.decoded_data.8.2"}, "body.status": {}, "header.=x-trace-id": {}})
+	tc.GrpcResp.AdditionalMessages = []models.GrpcLengthPrefixedMessage{{DecodedData: "3: {\"Paid\"}\n8: {1: 5}"}}
+	actual := tc.GrpcResp
+	_, res := compareWithProtos(r, tc, &actual)
+	want := map[string]string{"status": "3", "created_at": "8", "created_at.seconds": "8.1", "#9": "9", "paid": "4", "flags": "5", "created_at.nanos": "8.2"}
+	if d := res.GrpcDecode; d == nil || !reflect.DeepEqual(d.FieldNumbers, want) {
+		t.Fatalf("field numbers %+v, want %v", d, want)
 	}
 }

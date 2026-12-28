@@ -88,7 +88,7 @@ func markedProxyListener(t *testing.T) (*Proxy, net.Listener, int) {
 	t.Helper()
 	p := New(zap.NewNop(), plainDestInfo{}, config.New())
 	p.SetListenerCounter(&fakeCounter{})
-	ln, err := p.listen(context.Background(), ":0")
+	ln, err := p.listen(context.Background(), "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,7 +239,7 @@ func TestAListenerInAnotherNamespaceHasItsNamespaceCountUnread(t *testing.T) {
 			got <- opened{err: err}
 			return
 		}
-		ln, lerr := p.listen(context.Background(), ":0")
+		ln, lerr := p.listen(context.Background(), "127.0.0.1:0")
 		if err := unix.Setns(back, unix.CLONE_NEWNET); err != nil {
 			if ln != nil {
 				_ = ln.Close()

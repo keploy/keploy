@@ -392,7 +392,11 @@ func (b *bpRun) resultOf(t *testing.T, name string) models.TestResult {
 	t.Helper()
 	b.report.mu.Lock()
 	defer b.report.mu.Unlock()
-	for _, r := range b.report.results {
+	rows := b.report.results
+	if len(rows) == 0 && b.report.report != nil {
+		rows = b.report.report.Tests
+	}
+	for _, r := range rows {
 		if r.TestCaseID == name {
 			return r
 		}

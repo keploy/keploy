@@ -259,9 +259,15 @@ func GetKeployDockerAlias(ctx context.Context, logger *zap.Logger, conf *config.
 	return keployalias, nil
 }
 
+// httpMaxHeaderBytesEnv is forwarded to the agent container when explicitly set
+// on the host CLI so raising the HTTP/1 header-section limit takes effect for
+// docker run and docker compose agent launches too.
+const httpMaxHeaderBytesEnv = "KEPLOY_HTTP_MAX_HEADER_BYTES"
+
 // setAgentEnvs puts on DockerConfig.Envs the variables the agent's container
-// is given (-e): this machine's installation id, and KEPLOY_INTERNAL=1 only
-// when KEPLOY_INTERNAL is explicitly set on the client (telemetry.AgentEnv).
+// is given (-e): this machine's installation id, KEPLOY_INTERNAL=1 only when
+// KEPLOY_INTERNAL is explicitly set on the client (telemetry.AgentEnv), and
+// KEPLOY_HTTP_MAX_HEADER_BYTES when explicitly set on the client.
 func setAgentEnvs(conf *config.Config) {
 	if DockerConfig.Envs == nil {
 		DockerConfig.Envs = map[string]string{}
@@ -272,6 +278,11 @@ func setAgentEnvs(conf *config.Config) {
 		DockerConfig.Envs[k] = v
 	} else {
 		delete(DockerConfig.Envs, telemetry.InternalEnv)
+	}
+	if v := strings.TrimSpace(os.Getenv(httpMaxHeaderBytesEnv)); v != "" {
+		DockerConfig.Envs[httpMaxHeaderBytesEnv] = v
+	} else {
+		delete(DockerConfig.Envs, httpMaxHeaderBytesEnv)
 	}
 }
 

@@ -174,13 +174,13 @@ func requestKeysIn(m *models.Mock, proven bool) []string {
 	if proven {
 		clocks = m.Spec.Clocks
 	}
-	k := strictKnown{learned: m.Spec.ReqBodyNoise, values: util.NewNoiseChecker(m.Noise), clocks: clocks}
+	k := strictKnown{learned: m.Spec.ReqBodyNoise, values: util.NewNoiseChecker(m.Noise), mockNoise: m.Noise, clocks: clocks}
 	learned := hasTarget && (k.learnedAt("header."+strings.ToLower(amzTargetHeader), "") || k.redacted(target))
 	for i := range segs {
 		if learned {
 			break
 		}
-		learned = k.learnedAt("url.path."+strconv.Itoa(i), "")
+		learned = k.learnedAt("url.path."+strconv.Itoa(i), "") || noiseHasURLLiteral(m.Noise, segs[i])
 	}
 	if !learned && hasVariables(m) {
 		learned = variableKeyed(m, len(segs))

@@ -1,6 +1,7 @@
 package models
 
 import (
+	"cmp"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -121,7 +122,7 @@ type TestReport struct {
 	AbsentHeadersNotExcusedReason string `json:"absentHeadersNotExcusedReason,omitempty" yaml:"absentHeadersNotExcusedReason,omitempty"`
 	// AbsentHeaderNamesUnsupported is true when at least one /updatemockparams
 	// ack in this test set lacked X-Keploy-Absent-Header-Names: v1 (older agent).
-	AbsentHeaderNamesUnsupported bool `json:"absentHeaderNamesUnsupported,omitempty" yaml:"absent_header_names_unsupported,omitempty"`
+	AbsentHeaderNamesUnsupported bool `json:"absentHeaderNamesUnsupported,omitempty" yaml:"absent_header_names_unsupported,omitempty" bson:"absentheadernamesunsupported,omitempty"`
 }
 
 // Three-state values for TestReport.DroppedJavaAgentsState.
@@ -278,7 +279,7 @@ type TestResult struct {
 	// ExcusedAbsentHeaderNames lists the absent outgoing request header names
 	// excused during this test case by the per-test list or the requestheader
 	// bucket, attributed at excusal time by open test ID.
-	ExcusedAbsentHeaderNames []ExcusedAbsentHeader `json:"excusedAbsentHeaderNames,omitempty" yaml:"excused_absent_header_names,omitempty"`
+	ExcusedAbsentHeaderNames []ExcusedAbsentHeader `json:"excusedAbsentHeaderNames,omitempty" yaml:"excused_absent_header_names,omitempty" bson:"excusedabsentheadernames,omitempty"`
 	// Answers are the answered calls (UnmatchedCall.Answer) charged to this
 	// test's window, or to the gap before it, as misses are: under the
 	// proven switch a pairing record's full round made and a background
@@ -1603,6 +1604,10 @@ type Result struct {
 	// the verdict is always the field-number comparison. Nil for HTTP and for
 	// a run given no protos at all.
 	GrpcDecode *GrpcDecodeInfo `json:"grpc_decode,omitempty" bson:"grpc_decode,omitempty" yaml:"grpc_decode,omitempty"`
+	// ProtobufText is an HTTP test's protobuf bodies as text: their bytes are
+	// not UTF-8, so a report sent as JSON cannot show them. Display only. Nil
+	// when no body has a text.
+	ProtobufText *ProtobufText `json:"protobuf_text,omitempty" bson:"protobuf_text,omitempty" yaml:"protobuf_text,omitempty"`
 	// DepResult carries per-test DEPENDENCY assertions: ONE ROW PER OUTGOING
 	// DEPENDENCY THAT WENT MISSING — a call the recording says this test
 	// exercised that was NOT observed during the test's window
@@ -1732,6 +1737,10 @@ type BodyResult struct {
 	Type     BodyType `json:"type" bson:"type" yaml:"type"`
 	Expected string   `json:"expected" bson:"expected" yaml:"expected"`
 	Actual   string   `json:"actual" bson:"actual" yaml:"actual"`
+	// FieldDiff is which fields of an HTTP protobuf body differ from the
+	// recording. Normal stays the verdict: with test.compareAll off, a body
+	// that differs is Normal and has a FieldDiff. Nil when none differs.
+	FieldDiff *FieldDiff `json:"field_diff,omitempty" bson:"field_diff,omitempty" yaml:"field_diff,omitempty"`
 	// NotCompared marks a row that is not a comparison of the bodies: a
 	// gRPC test case's assertions replaced the comparison, and this row is
 	// their verdict. A learner of noise learns nothing from it. In-process
@@ -1754,6 +1763,97 @@ type BodyResult struct {
 	// written for every test, HTTP ones too, they may name no field of this
 	// message at all. In-process only.
 	UnplacedNoise []string `json:"-" bson:"-" yaml:"-"`
+}
+
+// ProtobufText is an HTTP test's protobuf bodies written by field number
+// (protoscope: `1: {"cart-42"}`), as a gRPC message is. A body that has none is
+// "": it is no protobuf message, is too large, or lost bytes when recorded. It
+// holds the bodies' values, so it is masked and cut wherever they are.
+type ProtobufText struct {
+	Request  string `json:"request,omitempty" bson:"request,omitempty" yaml:"request,omitempty"`
+	Expected string `json:"expected,omitempty" bson:"expected,omitempty" yaml:"expected,omitempty"`
+	Actual   string `json:"actual,omitempty" bson:"actual,omitempty" yaml:"actual,omitempty"`
+}
+
+// Map is t with f applied to each of its texts, nil for nil.
+func (t *ProtobufText) Map(f func(string) string) *ProtobufText {
+	if t == nil {
+		return nil
+	}
+	return &ProtobufText{Request: f(t.Request), Expected: f(t.Expected), Actual: f(t.Actual)}
+}
+
+// WithProtobufText is r as a report shows it, each protobuf body that has a
+// text by that text. r itself is not changed.
+func (r TestResult) WithProtobufText() TestResult {
+	t := r.Result.ProtobufText
+	if t == nil {
+		return r
+	}
+	if t.Request != "" {
+		r.Req.Body, r.Req.BodyRaw, r.Req.BodyUndecoded = t.Request, nil, false
+	}
+	if t.Actual != "" {
+		r.Res.Body, r.Res.BodyRaw, r.Res.BodyUndecoded = t.Actual, nil, false
+	}
+	if len(r.Result.BodyResult) > 0 {
+		r.Result.BodyResult = slices.Clone(r.Result.BodyResult)
+		row := &r.Result.BodyResult[0]
+		row.Expected, row.Actual = cmp.Or(t.Expected, row.Expected), cmp.Or(t.Actual, row.Actual)
+	}
+	return r
+}
+
+// FieldDiff names the fields of a protobuf body that differ from the
+// recording, by field-number path ("5.9"). It holds no value: a report keeps
+// it where values are masked.
+type FieldDiff struct {
+	Changed     []string `json:"changed,omitempty" bson:"changed,omitempty" yaml:"changed,omitempty"`
+	Added       []string `json:"added,omitempty" bson:"added,omitempty" yaml:"added,omitempty"`
+	Removed     []string `json:"removed,omitempty" bson:"removed,omitempty" yaml:"removed,omitempty"`
+	TypeChanged []string `json:"type_changed,omitempty" bson:"type_changed,omitempty" yaml:"type_changed,omitempty"`
+	// Learnable are the paths a body noise entry may name to excuse a value
+	// that changes on every run.
+	Learnable []string `json:"learnable,omitempty" bson:"learnable,omitempty" yaml:"learnable,omitempty"`
+	// Reordered: only the order of a repeated field's elements differs.
+	Reordered bool `json:"reordered,omitempty" bson:"reordered,omitempty" yaml:"reordered,omitempty"`
+	// RecordingDamaged: the recorded body lost bytes when it was recorded, so
+	// the answer was not compared with it. Recording again fixes it.
+	RecordingDamaged bool `json:"recording_damaged,omitempty" bson:"recording_damaged,omitempty" yaml:"recording_damaged,omitempty"`
+}
+
+// FieldDiff is the protobuf difference the response was not failed on, nil for
+// none.
+func (r Result) FieldDiff() *FieldDiff {
+	for _, b := range r.BodyResult {
+		if b.Normal && b.FieldDiff != nil {
+			return b.FieldDiff
+		}
+	}
+	return nil
+}
+
+// String says the difference in a line, field numbers only.
+func (d *FieldDiff) String() string {
+	if d.RecordingDamaged {
+		return "the recorded body lost bytes when it was recorded, so it was not compared; record again"
+	}
+	var parts []string
+	for _, p := range []struct {
+		fields []string
+		what   string
+	}{{d.Changed, "changed"}, {d.Added, "added"}, {d.Removed, "removed"}, {d.TypeChanged, "of another type"}} {
+		if len(p.fields) > 0 {
+			parts = append(parts, "field "+strings.Join(p.fields, ", ")+" "+p.what)
+		}
+	}
+	if d.Reordered {
+		parts = append(parts, "a repeated field's elements in another order")
+	}
+	if len(parts) == 0 {
+		return "differs"
+	}
+	return strings.Join(parts, "; ")
 }
 
 // NoiseGuard is a noise entry with value patterns that holds a body field
@@ -1814,6 +1914,27 @@ type GrpcDecodeInfo struct {
 	ExpectedJSON string `json:"expected_json,omitempty" bson:"expected_json,omitempty" yaml:"expected_json,omitempty"`
 	ActualJSON   string `json:"actual_json,omitempty" bson:"actual_json,omitempty" yaml:"actual_json,omitempty"`
 	MessageIndex int    `json:"message_index,omitempty" bson:"message_index,omitempty" yaml:"message_index,omitempty"`
+	// Request names the schema the call's first message was decoded with:
+	// the recorded release's, as Expected, since the replay sends the
+	// recorded request. RequestJSON is that message with field names. Set
+	// whenever that schema reads it into at most 64 KiB, whether or not the
+	// response sides could be read, so a report shows the call as this run
+	// read it and never decodes it again later with whatever proto is
+	// uploaded then. Display only.
+	Request     string `json:"request,omitempty" bson:"request,omitempty" yaml:"request,omitempty"`
+	RequestJSON string `json:"request_json,omitempty" bson:"request_json,omitempty" yaml:"request_json,omitempty"`
+	// RequestNote says why the request is not in RequestJSON though the
+	// recorded release's schema was read: it does not define the method, the
+	// request is recorded or decoded past what a report keeps, or it did not
+	// decode. "" when it is there, or when there was no schema (Note says
+	// why). Display only.
+	RequestNote string `json:"request_note,omitempty" bson:"request_note,omitempty" yaml:"request_note,omitempty"`
+	// FieldNumbers names the test's noise keys written by field number
+	// (TestResult.Noise, "body.2.1"): each prefix's dotted path of names
+	// ("items.sku") mapped to its path of field numbers ("2.1"), read from
+	// the recorded side's schema alone, never from the messages, and bounded
+	// (protoschema.FieldNamesOf). How a report names such a key. Display only.
+	FieldNumbers map[string]string `json:"field_numbers,omitempty" bson:"field_numbers,omitempty" yaml:"field_numbers,omitempty"`
 	// ExpectedUnknownFields and ActualUnknownFields count the fields each
 	// side carries that its schema does not define (shown as "#<number>").
 	ExpectedUnknownFields int `json:"expected_unknown_fields,omitempty" bson:"expected_unknown_fields,omitempty" yaml:"expected_unknown_fields,omitempty"`

@@ -408,9 +408,11 @@ func TestMixedRunResponseFailureAndPassingOutgoingDiffs(t *testing.T) {
 		}
 		// Verify tc-fail-resp failed on its response diff (status 200 -> 500).
 		var failRes *models.TestResult
-		for i := range h.report.results {
-			if h.report.results[i].TestCaseID == "tc-fail-resp" {
-				failRes = &h.report.results[i]
+		if h.report.report != nil {
+			for i := range h.report.report.Tests {
+				if h.report.report.Tests[i].TestCaseID == "tc-fail-resp" {
+					failRes = &h.report.report.Tests[i]
+				}
 			}
 		}
 		if failRes == nil || failRes.Status != models.TestStatusFailed || failRes.Result.StatusCode.Normal {

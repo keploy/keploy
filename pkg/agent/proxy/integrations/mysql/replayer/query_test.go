@@ -134,6 +134,9 @@ func TestACommandMissIsAnsweredWithAnErrorAndTheConnectionServesOn(t *testing.T)
 	if errPkt.ErrorCode != missErrCode || errPkt.SQLState != missErrState || errPkt.ErrorMessage != missErrMessage {
 		t.Fatalf("the error is %d (%s) %q; want %d (%s) %q", errPkt.ErrorCode, errPkt.SQLState, errPkt.ErrorMessage, missErrCode, missErrState, missErrMessage)
 	}
+	if errPkt.ErrorCode != 1644 || errPkt.SQLState != "HY000" {
+		t.Fatalf("the wire error is %d (%s); want 1644 (HY000) so connection pools do not evict the connection", errPkt.ErrorCode, errPkt.SQLState)
+	}
 	requireOneMiss(t, sink, "COM_QUERY SELECT 1 AS drifted")
 
 	client.send(0, append([]byte{mysql.COM_QUERY}, "SELECT @@version"...))
@@ -253,4 +256,160 @@ func TestAClosedStatementIsForgottenWhenItsCloseMisses(t *testing.T) {
 	}
 	_ = client.Close()
 	<-done
+}
+
+// A command miss must answer with a MySQL error code and SQLSTATE that no
+// standard connection pool or JDBC/Go driver treats as a fatal connection
+// error. In particular:
+//   - 1105 (ER_UNKNOWN_ERROR) is in HikariCP ProxyConnection.ERROR_CODES,
+//     which evicts the pooled connection on every miss.
+//   - SQLSTATE 45000 falls into the default branch of MariaDB Connector/J
+//     ExceptionFactory.createException, raising SQLTransientConnectionException
+//     and firing fireConnectionErrorOccurred.
+//   - 1644 (ER_SIGNAL_EXCEPTION) with SQLSTATE HY000 fails the single
+//     statement as a plain SQLException / *mysql.MySQLError while keeping the
+//     connection open and healthy across HikariCP, Druid, DBCP2, Tomcat JDBC,
+//     c3p0, and Go database/sql + go-sql-driver/mysql.
+func TestACommandMissUsesNonFatalErrorCodeForConnectionPools(t *testing.T) {
+	// Fatal / connection-evicting codes and states verified across the six
+	// connection pools and MySQL/MariaDB/Go drivers.
+	fatalErrorCodes := map[uint16]string{
+		1105: "HikariCP ProxyConnection.ERROR_CODES",
+		2399: "HikariCP ProxyConnection.ERROR_CODES",
+		1004: "Druid MySqlExceptionSorter",
+		1005: "Druid MySqlExceptionSorter",
+		1015: "Druid MySqlExceptionSorter",
+		1021: "Druid MySqlExceptionSorter",
+		1023: "Druid MySqlExceptionSorter",
+		1037: "Druid MySqlExceptionSorter",
+		1038: "Druid MySqlExceptionSorter",
+		1040: "Druid MySqlExceptionSorter",
+		1041: "Druid MySqlExceptionSorter",
+		1042: "Druid MySqlExceptionSorter",
+		1043: "Druid MySqlExceptionSorter",
+		1045: "Druid MySqlExceptionSorter",
+		1047: "Druid MySqlExceptionSorter",
+		1081: "Druid MySqlExceptionSorter",
+		1129: "Druid MySqlExceptionSorter",
+		1130: "Druid MySqlExceptionSorter",
+		1142: "Druid MySqlExceptionSorter",
+		1227: "Druid MySqlExceptionSorter",
+		1290: "Druid MySqlExceptionSorter / go-sql-driver RejectReadOnly",
+		1792: "go-sql-driver RejectReadOnly",
+		1836: "go-sql-driver RejectReadOnly",
+	}
+	fatalSQLStates := map[string]string{
+		"0A000": "HikariCP ProxyConnection.ERROR_STATES",
+		"57P01": "HikariCP / DBCP2 DISCONNECTION_SQL_CODES",
+		"57P02": "HikariCP / DBCP2 DISCONNECTION_SQL_CODES",
+		"57P03": "HikariCP / DBCP2 DISCONNECTION_SQL_CODES",
+		"01002": "HikariCP / DBCP2 DISCONNECTION_SQL_CODES",
+		"JZ0C0": "HikariCP / DBCP2 DISCONNECTION_SQL_CODES",
+		"JZ0C1": "HikariCP / DBCP2 DISCONNECTION_SQL_CODES",
+		"08001": "c3p0 INVALID_DB_STATES / class 08",
+		"08007": "c3p0 INVALID_DB_STATES / class 08",
+		"45000": "MariaDB Connector/J ExceptionFactory default -> SQLTransientConnectionException",
+	}
+
+	cases := []struct {
+		name    string
+		send    func(t *testing.T, client mysqlClient)
+		summary string
+	}{
+		{
+			name: "COM_QUERY miss",
+			send: func(_ *testing.T, client mysqlClient) {
+				client.send(0, append([]byte{mysql.COM_QUERY}, "SELECT 1 AS drifted"...))
+			},
+			summary: "COM_QUERY SELECT 1 AS drifted",
+		},
+		{
+			name: "COM_STMT_EXECUTE miss",
+			send: func(t *testing.T, client mysqlClient) {
+				// An unrecorded COM_STMT_PREPARE is answered with a synthetic
+				// COM_STMT_PREPARE_OK (stmt id 1); executing that prepared
+				// statement misses and hits answerMiss.
+				client.send(0, append([]byte{mysql.COM_STMT_PREPARE}, "SELECT * FROM items WHERE id = ?"...))
+				prepResp := client.read()
+				if len(prepResp) < 5 || prepResp[0] != 0x00 {
+					t.Fatalf("prepare returned % x; want synthetic COM_STMT_PREPARE_OK", prepResp)
+				}
+				stmtID := binary.LittleEndian.Uint32(prepResp[1:5])
+				// Read the 1 parameter column definition + EOF packet sent by
+				// synthetic COM_STMT_PREPARE_OK for the single '?' placeholder.
+				_ = client.read()
+				_ = client.read()
+				// COM_STMT_EXECUTE: cmd(1) + stmt_id(4) + flags(1) + iter_count(4)
+				// + null_bitmap(1) + new_params_bound_flag(1) + type(2: LONG) + val(4: 42).
+				execPayload := make([]byte, 0, 18)
+				execPayload = append(execPayload, mysql.COM_STMT_EXECUTE)
+				execPayload = binary.LittleEndian.AppendUint32(execPayload, stmtID)
+				execPayload = append(execPayload, 0x00) // flags
+				execPayload = binary.LittleEndian.AppendUint32(execPayload, 1)
+				execPayload = append(execPayload, 0x00, 0x01, byte(mysql.FieldTypeLong), 0x00)
+				execPayload = binary.LittleEndian.AppendUint32(execPayload, 42)
+				client.send(0, execPayload)
+			},
+			summary: "COM_STMT_EXECUTE SELECT * FROM items WHERE id = ? params=[42]",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client, done, sink := loggedIn(t, &fakeMockDb{session: []*models.Mock{nativeHandshake(), versionMock()}})
+
+			tc.send(t, client)
+			var hdr [4]byte
+			if _, err := io.ReadFull(client.c, hdr[:]); err != nil {
+				t.Fatalf("reading ERR header: %v", err)
+			}
+			if hdr[3] != 1 {
+				t.Fatalf("ERR sequence id = %d; want 1", hdr[3])
+			}
+			body := make([]byte, int(binary.LittleEndian.Uint32(append(hdr[:3:3], 0))))
+			if _, err := io.ReadFull(client.c, body); err != nil {
+				t.Fatalf("reading ERR body: %v", err)
+			}
+			errPkt, err := phase.DecodeERR(context.Background(), body, mysql.CLIENT_PROTOCOL_41)
+			if err != nil || errPkt.Header != mysql.ERR {
+				t.Fatalf("decoded % x (%v); want ERR packet", body, err)
+			}
+
+			if errPkt.ErrorCode != 1644 {
+				t.Fatalf("ERR code = %d; want 1644 (ER_SIGNAL_EXCEPTION)", errPkt.ErrorCode)
+			}
+			if errPkt.SQLState != "HY000" {
+				t.Fatalf("ERR SQLSTATE = %q; want %q", errPkt.SQLState, "HY000")
+			}
+			if errPkt.ErrorMessage != "keploy: no recorded mock matches this command" {
+				t.Fatalf("ERR message = %q; want %q", errPkt.ErrorMessage, "keploy: no recorded mock matches this command")
+			}
+			if why, bad := fatalErrorCodes[errPkt.ErrorCode]; bad {
+				t.Fatalf("ERR code %d is treated as fatal by %s", errPkt.ErrorCode, why)
+			}
+			if why, bad := fatalSQLStates[errPkt.SQLState]; bad {
+				t.Fatalf("ERR SQLSTATE %q is treated as fatal by %s", errPkt.SQLState, why)
+			}
+			if len(errPkt.SQLState) >= 2 && (errPkt.SQLState[:2] == "08" || errPkt.SQLState[:2] == "25") {
+				t.Fatalf("ERR SQLSTATE %q uses a connection/transaction-evicting class prefix", errPkt.SQLState)
+			}
+
+			requireOneMiss(t, sink, tc.summary)
+
+			// Verify the TCP/pipe connection remains open and serves subsequent
+			// recorded commands without evicting or re-reporting a miss.
+			client.send(0, append([]byte{mysql.COM_QUERY}, "SELECT @@version"...))
+			if got := client.readResultSet(); !bytes.Contains(got, []byte("8.0.36")) {
+				t.Fatalf("next query returned % x; want recorded row 8.0.36", got)
+			}
+			if n := len(sink.all()); n != 1 {
+				t.Fatalf("reported %d misses after follow-up query; want 1", n)
+			}
+
+			_ = client.c.Close()
+			if err := <-done; errors.Is(err, models.ErrNoMockMatched) {
+				t.Fatalf("Replay returned %v after client close; miss was already reported", err)
+			}
+		})
+	}
 }

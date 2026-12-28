@@ -199,7 +199,11 @@ func TestTheRunMarksThePIDMapsBeforeTheAppStarts(t *testing.T) {
 		if got := instr.appStartedAfter(); got != 1 {
 			t.Fatalf("the agent's refusals had been read %d time(s) when the application was started, want 1: the mark (-1: it never started)", got)
 		}
-		if got := len(h.report.results); got != 3 {
+		rows := h.report.results
+		if len(rows) == 0 && h.report.report != nil {
+			rows = h.report.report.Tests
+		}
+		if got := len(rows); got != 3 {
 			t.Fatalf("recorded %d test results, want 3: the loop did not run every test", got)
 		}
 		if h.report.report == nil || h.report.report.Status != string(models.TestSetStatusFailed) || !strings.HasPrefix(h.report.report.FailureReason, reason) {

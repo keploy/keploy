@@ -131,7 +131,13 @@ func (s *setCalls) take(read []models.UnmatchedCall) []models.UnmatchedCall {
 // (Late), and named under the test read before it when no mark named the
 // test it was made in (MadeIn).
 func (s *setCalls) takeOf(read []models.UnmatchedCall, test string) []models.UnmatchedCall {
-	var rest []models.UnmatchedCall
+	rest, _ := s.takeOfSplit(read, test)
+	return rest
+}
+
+// takeOfSplit is takeOf returning both the test's own calls (rest) and the
+// outside-test calls taken into s (taken).
+func (s *setCalls) takeOfSplit(read []models.UnmatchedCall, test string) (rest, taken []models.UnmatchedCall) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, c := range read {
@@ -158,15 +164,16 @@ func (s *setCalls) takeOf(read []models.UnmatchedCall, test string) []models.Unm
 				}
 			}
 			s.calls = append(s.calls, c)
+			taken = append(taken, c)
 			continue
 		}
 		rest = append(rest, c)
 	}
 	s.last = test
 	if len(rest) == len(read) {
-		return read
+		return read, nil
 	}
-	return rest
+	return rest, taken
 }
 
 // failing is the set's calls that count against it (dataPlaneCalls), in the

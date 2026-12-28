@@ -547,6 +547,10 @@ func unspentOnce(gone func(*models.Mock) bool) func([]*models.Mock) []*models.Mo
 // through an index is compared with the one every candidate of a read
 // gives, as is its owner of each recording of it, and a difference panics.
 func (h *HTTP) learnedGroupOf(ctx context.Context, base, db integrations.MockMemDb, tracker *learn.Tracker, live httpParts, liveShape learn.Shape, n learnNoise, reread bool) ([]*models.Mock, func(*models.Mock) bool, error) {
+	return h.learnedGroupOfLazy(ctx, base, db, tracker, live, func() learn.Shape { return liveShape }, n, reread)
+}
+
+func (h *HTTP) learnedGroupOfLazy(ctx context.Context, base, db integrations.MockMemDb, tracker *learn.Tracker, live httpParts, liveShapeFn func() learn.Shape, n learnNoise, reread bool) ([]*models.Mock, func(*models.Mock) bool, error) {
 	read := func() (scopeReads, error) { return h.learnReads(db, tracker) }
 	var look learnLook
 	indexed := false
@@ -581,11 +585,18 @@ func (h *HTTP) learnedGroupOf(ctx context.Context, base, db integrations.MockMem
 		if err != nil {
 			return nil, nil, err
 		}
-		group, owner := r.learnedGroup(live, liveShape, n, n.learnSieveOf(live))
+		if len(r.perTest) == 0 && len(r.session) == 0 {
+			return nil, nil, nil
+		}
+		group, owner := r.learnedGroup(live, liveShapeFn(), n, n.learnSieveOf(live))
 		return group, owner, nil
 	}
-	r := h.learnRules(db, tracker)
 	verify := h.verifying()
+	if !verify && len(entries) == 0 {
+		return nil, nil, nil
+	}
+	liveShape := liveShapeFn()
+	r := h.learnRules(db, tracker)
 	if verify {
 		r = r.answersOnce()
 	}

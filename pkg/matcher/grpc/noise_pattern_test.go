@@ -22,7 +22,7 @@ func patternReasons(res *models.Result) []string {
 // pattern, the side and the shape, and none of them carries the side's text.
 func wantPatternReason(t *testing.T, res *models.Result, field, pattern, side, shape, secret string) {
 	t.Helper()
-	want := "keploy.yml's noise lets " + field + " vary only within \"" + pattern + "\"; the " + side + " value (" + shape + ") is outside it, so it is compared"
+	want := "the noise applied to this test lets " + field + " vary only within \"" + pattern + "\"; the " + side + " value (" + shape + ") is outside it, so it is compared"
 	reasons := patternReasons(res)
 	found := false
 	for _, r := range reasons {
@@ -326,11 +326,11 @@ func TestGrpcPatternReasonIsWarned(t *testing.T) {
 	if pass {
 		t.Fatal("Match passed a header outside its pattern")
 	}
-	want := "keploy.yml's noise lets header.content-type vary only within \"^application/grpc$\"; the live value (a string of 16 bytes) is outside it, so it is compared"
+	want := "the noise applied to this test lets header.content-type vary only within \"^application/grpc$\"; the live value (a string of 16 bytes) is outside it, so it is compared"
 	if !slices.Contains(patternReasons(res), want) {
 		t.Fatalf("the result's reasons %q lack %q", patternReasons(res), want)
 	}
-	warned := logs.FilterMessage("a keploy.yml noise pattern does not excuse a field").All()
+	warned := logs.FilterMessage("a noise pattern does not excuse a field").All()
 	if len(warned) != 1 || warned[0].ContextMap()["reason"] != want || warned[0].ContextMap()["testCase"] != tc.Name {
 		t.Fatalf("warned %+v; want one warning with reason %q", warned, want)
 	}

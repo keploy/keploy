@@ -404,6 +404,7 @@ func (p provenReadiness) wait(ctx context.Context) (bool, string) {
 				startProbe()
 			} else {
 				p.logger.Warn("keploy's agent cannot tell when the application listens; the health URL alone decides", zap.Error(r.err), zap.String("healthUrl", targetLogName(ctx, sanitizeHealthURL(health))))
+				writeLocalConsoleLine(p.cfg, "waiting for health URL: %s\n", sanitizeHealthURL(health))
 			}
 		case r.err != nil:
 			// No progress seen (a transient failure, the agent
@@ -594,6 +595,7 @@ func (p provenReadiness) sayStillWaiting(health, lastProbe, lastErr string, st m
 		waits = fmt.Sprintf("a listen where the set's first test dials %s (docker has not said which container port that is)", p.keys.HostLogName(net.JoinHostPort(p.host, p.port)))
 	case health != "":
 		waits = targetLogNameIn(p.keys, sanitizeHealthURL(health)) + "'s answer"
+		writeLocalConsoleLine(p.cfg, "still waiting for health URL: %s\n", sanitizeHealthURL(health))
 	case p.dial:
 		waits = p.keys.HostLogName(net.JoinHostPort(p.host, p.port)) + " taking a connect (keploy's agent cannot tell when the application listens)"
 	}
@@ -1187,9 +1189,11 @@ func (r *Replayer) appReady(ctx context.Context, testCases []*models.TestCase, t
 	if u := strings.TrimSpace(r.config.Test.HealthURL); u != "" {
 		if reason, valid := validateHealthURL(u); !valid {
 			r.badHealthURLSaid.Do(func() {
+				clean := sanitizeHealthURL(u)
 				r.logger.Error("invalid --health-url; the application's listen is the event instead",
-					zap.String("healthUrl", targetLogName(ctx, sanitizeHealthURL(u))), zap.String("reason", reason),
+					zap.String("healthUrl", targetLogName(ctx, clean)), zap.String("reason", reason),
 					zap.String("next_step", "--health-url must be a full URL with scheme (http:// or https://) and host"))
+				writeLocalConsoleLine(r.config, "invalid --health-url (%s): %s\n", clean, reason)
 			})
 		}
 	}

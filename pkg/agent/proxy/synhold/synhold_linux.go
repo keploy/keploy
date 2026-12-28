@@ -21,6 +21,7 @@ import (
 	"github.com/google/nftables"
 	"github.com/google/nftables/binaryutil"
 	"github.com/google/nftables/expr"
+	"go.keploy.io/server/v3/utils/bindaddr"
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 )
@@ -239,15 +240,13 @@ func (h *Holder) probe(family int) error {
 		return err
 	}
 	defer unix.Close(fd)
-	var local, remote unix.Sockaddr
+	var remote unix.Sockaddr
 	if family == unix.AF_INET6 {
-		local = &unix.SockaddrInet6{Addr: netip.IPv6Loopback().As16()}
 		remote = &unix.SockaddrInet6{Port: int(h.port), Addr: netip.IPv6Loopback().As16()}
 	} else {
-		local = &unix.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}
 		remote = &unix.SockaddrInet4{Port: int(h.port), Addr: [4]byte{127, 0, 0, 1}}
 	}
-	if err := unix.Bind(fd, local); err != nil {
+	if err := bindaddr.BindLoopbackFD(fd, family); err != nil {
 		if family == unix.AF_INET6 {
 			return errNoLoopback // IPv6 disabled, or no ::1
 		}

@@ -324,7 +324,7 @@ func ReadDir(path string, _ fs.FileMode) (*os.File, error) {
 // way the repository carries as a link that leads out of the project is
 // refused, with why, and nothing is made where it leads.
 func CreateDir(path string, logger *zap.Logger) error {
-	if err := utils.MkdirRecordingDir(path, os.ModePerm); err != nil {
+	if err := utils.MkdirRecordingDir(path, 0o755); err != nil {
 		utils.LogError(logger, err, "failed to create directory", zap.String("directory", path))
 		return err
 	}
@@ -390,7 +390,7 @@ func CopyFile(srcRoot, src, destRoot, dst string, rename bool, logger *zap.Logge
 	if rename {
 		dst = generateSchemaName(dst)
 	}
-	dstFile, err := OpenFileInRecording(destRoot, dst, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o666)
+	dstFile, err := OpenFileInRecording(destRoot, dst, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
 	}
@@ -435,7 +435,7 @@ func CopyDir(srcRoot, srcDir, destRoot, destDir string, rename bool, logger *zap
 		return err
 	}
 	// Ensure the destination directory exists.
-	if err := MkdirAllInRecording(destRoot, destDir, os.ModePerm); err != nil {
+	if err := MkdirAllInRecording(destRoot, destDir, 0o755); err != nil {
 		return err
 	}
 

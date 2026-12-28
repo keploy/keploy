@@ -46,13 +46,17 @@ type fakePortHolder struct {
 	armed  int   // ArmIngressPark's calls
 	armErr error // ArmIngressPark's answer
 
-	steers     bool                              // IngressSteers's answer
-	ownDials   []string                          // the addresses OwnDialControl was given, while steering
-	ownDialErr error                             // OwnDialControl's answer, while steering
-	notedErr   error                             // OwnConnNoted's answer, while steering
-	noted      []string                          // the local addresses OwnConnNoted was asked about, while steering
-	steerTo    map[netip.AddrPort]netip.AddrPort // SteeredDialTarget's answer; the address itself when absent
-	kept       int                               // KeepSteerTable's calls
+	steers           bool                              // IngressSteers's answer
+	ownDials         []string                          // the addresses OwnDialControl was given, while steering
+	ownDialErr       error                             // OwnDialControl's answer, while steering
+	notedErr         error                             // OwnConnNoted's answer, while steering
+	noted            []string                          // the local addresses OwnConnNoted was asked about, while steering
+	callers          []netip.AddrPort                  // the callers NameCaller was given
+	noCallers        bool                              // NamesCallers is false though steering
+	callerFails      bool                              // NameCaller writes no caller (the map full, a cookie it cannot read)
+	callerFailsAfter int                               // when set, NameCaller writes the callers of its first this many calls and no other
+	steerTo          map[netip.AddrPort]netip.AddrPort // SteeredDialTarget's answer; the address itself when absent
+	kept             int                               // KeepSteerTable's calls
 }
 
 func (f *fakePortHolder) IngressParkListener() net.Listener { return f.park }
@@ -88,6 +92,7 @@ func (f *fakePortHolder) AppIPv6Binds(orig uint16) ([]netip.Addr, error) {
 }
 func (f *fakePortHolder) IngressHeld() bool                      { return f.held }
 func (f *fakePortHolder) IngressLookupCounts() map[string]uint64 { return f.lookups }
+func (f *fakePortHolder) IngressCallerCounts() map[string]uint64 { return nil }
 func (f *fakePortHolder) IngressSteers() bool                    { return f.steers }
 func (f *fakePortHolder) ArmIngressPark() error {
 	f.mu.Lock()
@@ -104,6 +109,18 @@ func (f *fakePortHolder) OwnDialControl(_, address string, _ syscall.RawConn) er
 	f.ownDials = append(f.ownDials, address)
 	return f.ownDialErr
 }
+
+func (f *fakePortHolder) NameCaller(_ syscall.RawConn, _ string, caller netip.AddrPort) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.callers = append(f.callers, caller)
+	if f.callerFailsAfter > 0 && len(f.callers) > f.callerFailsAfter {
+		return false
+	}
+	return caller.IsValid() && !f.callerFails
+}
+
+func (f *fakePortHolder) NamesCallers() bool { return f.steers && !f.noCallers }
 
 func (f *fakePortHolder) OwnConnNoted(conn net.Conn) error {
 	f.mu.Lock()

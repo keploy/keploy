@@ -26,6 +26,7 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/engine"
 	"go.keploy.io/server/v3/utils"
+	"go.keploy.io/server/v3/utils/bindaddr"
 	"go.keploy.io/server/v3/utils/log"
 	"go.uber.org/zap"
 
@@ -150,11 +151,21 @@ func start(ctx context.Context) {
 	// Start pprof HTTP server for live profiling if PPROF_PORT is set
 	if pprofPort := os.Getenv("PPROF_PORT"); pprofPort != "" {
 		go func() {
-			addr := "localhost:" + pprofPort
-			logger.Info("pprof server starting", zap.String("addr", addr))
-			if err := http.ListenAndServe(addr, nil); err != nil {
+			p, err := strconv.ParseUint(pprofPort, 10, 16)
+			if err != nil || p == 0 {
+				logger.Error("pprof server failed; PPROF_PORT must be a valid port in 1..65535",
+					zap.String("port", pprofPort), zap.Error(err))
+				return
+			}
+			ln, err := bindaddr.ListenTCP(context.Background(), bindaddr.Loopback4(), uint16(p))
+			if err != nil {
 				logger.Error("pprof server failed; check that PPROF_PORT is a valid port and not already in use, or unset the env var to disable",
 					zap.String("port", pprofPort), zap.Error(err))
+				return
+			}
+			logger.Info("pprof server starting", zap.String("addr", ln.Addr().String()))
+			if err := http.Serve(ln, nil); err != nil {
+				logger.Error("pprof server failed", zap.String("port", pprofPort), zap.Error(err))
 			}
 		}()
 	}
@@ -224,7 +235,7 @@ func start(ctx context.Context) {
 	printEnterpriseUpgradeBanner()
 
 	if cpuProfile := os.Getenv("CPU_PROFILE"); cpuProfile != "" {
-		f, err := os.Create(cpuProfile)
+		f, err := utils.OpenProfileFile(logger, cpuProfile)
 		if err != nil {
 			logger.Error("could not create CPU profile", zap.Error(err))
 		} else {
@@ -245,7 +256,7 @@ func start(ctx context.Context) {
 	if heapProfile := os.Getenv("HEAP_PROFILE"); heapProfile != "" {
 		logger.Info("Heap profiling enabled", zap.String("file", heapProfile))
 		defer func() {
-			f, err := os.Create(heapProfile)
+			f, err := utils.OpenProfileFile(logger, heapProfile)
 			if err != nil {
 				logger.Error("could not create Heap profile", zap.Error(err))
 				return
@@ -271,16 +282,6 @@ func start(ctx context.Context) {
 		}
 	}()
 	defer utils.Recover(logger)
-
-	// The 'umask' command is commonly used in various operating systems to regulate the permissions of newly created files.
-	// These 'umask' values subtract from the permissions assigned by the process, effectively lowering the permissions.
-	// For example, if a file is created with permissions '777' and the 'umask' is '022', the resulting permissions will be '755',
-	// reducing certain permissions for security purposes.
-	// Setting 'umask' to '0' ensures that 'keploy' can precisely control the permissions of the files it creates.
-	// However, it's important to note that this approach may not work in scenarios involving mounted volumes,
-	// as the 'umask' is set by the host system, and cannot be overridden by 'keploy' or individual processes.
-	oldMask := utils.SetUmask()
-	defer utils.RestoreUmask(oldMask)
 
 	// Armed only: the crash-report client starts once the command has read
 	// --disable-tele and keploy.yml, and only with telemetry on

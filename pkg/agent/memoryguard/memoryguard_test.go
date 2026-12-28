@@ -491,9 +491,10 @@ func TestHeldAndNext(t *testing.T) {
 		// The heap grows into its free memory first, then on to the goal.
 		{name: "growth until the next GC is due", ws: mib(600), m: heap(300, 200, 50, 500), wantHeld: mib(450), wantNext: mib(750)},
 		{name: "live memory is held", ws: mib(600), m: heap(400, 400, 0, 800), wantHeld: mib(600), wantNext: mib(1000)},
-		// Active page cache is held, as the working set holds it, but the
-		// kernel reclaims it before the limit: next leaves it out.
-		{name: "active page cache", ws: mib(600), active: mib(40), m: heap(300, 200, 50, 500), wantHeld: mib(450), wantNext: mib(710)},
+		// Active page cache is reclaimable by the kernel before OOM-kill, so
+		// both held and next leave it out (hot thrashing file pages are caught
+		// by the refault-gated ceiling backstop in sample()).
+		{name: "active page cache", ws: mib(600), active: mib(40), m: heap(300, 200, 50, 500), wantHeld: mib(410), wantNext: mib(710)},
 		// Before the first GC nothing has been found live.
 		{name: "no GC yet", ws: mib(300), m: goMemory{objects: mib(200), free: mib(20), goal: mib(4), ok: true}, wantHeld: mib(280), wantNext: mib(300)},
 		{name: "a live figure over the objects", ws: mib(300), m: heap(100, 120, 0, 240), wantHeld: mib(300), wantNext: mib(440)},

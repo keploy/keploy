@@ -46,7 +46,7 @@ func stateServed(ctx context.Context, m *models.Mock, sent [][]byte) {
 
 // sentAsRecorded reports whether sent is m's recorded request byte for
 // byte, in its own pieces or cut where the recorded ones end: each piece the
-// bytes its recorded piece holds (isRecordedBytes), as exact serving
+// bytes its recorded piece holds (isRecordedBytesChunks), as exact serving
 // compares them, never the text the recording stores it in. A live request
 // that is a binary recording's base64 text, or whose bytes' base64 is a
 // text recording, sent other bytes than recorded: stated as recorded, the

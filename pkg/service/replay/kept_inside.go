@@ -45,15 +45,28 @@ type keptDest struct {
 // keptInside is the run's set of destinations kept inside the replay, in the
 // order each was first missed. The zero value is ready to use.
 type keptInside struct {
-	mu    sync.Mutex
-	dests map[string]*keptDest
-	order []string
+	mu               sync.Mutex
+	dests            map[string]*keptDest
+	order            []string
+	inTestCalls      int
+	outsideTestCalls int
 }
 
-// add counts the misses of one read of the agent's misses. An answered call
+// add counts misses made during a test (in-test reads). An answered call
 // (models.UnmatchedCall.Answer, proven switch) is no miss, and a connection
 // that sent nothing (models.MatchPhaseNoRequest) asked for nothing.
 func (k *keptInside) add(read []models.UnmatchedCall) {
+	k.addClassified(read, false)
+}
+
+// addOutsideTest counts misses made outside every test (before first test,
+// between tests, held/late, or after last test) so sayKeptInside can report the
+// exact in-test vs outside-test split alongside logOutsideTestMisses.
+func (k *keptInside) addOutsideTest(read []models.UnmatchedCall) {
+	k.addClassified(read, true)
+}
+
+func (k *keptInside) addClassified(read []models.UnmatchedCall, outsideTest bool) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	for _, c := range read {
@@ -75,6 +88,11 @@ func (k *keptInside) add(read []models.UnmatchedCall) {
 			d.hostTag = c.HostTag
 		}
 		d.calls++
+		if outsideTest {
+			k.outsideTestCalls++
+		} else {
+			k.inTestCalls++
+		}
 	}
 }
 
@@ -100,12 +118,10 @@ func keptDestination(c models.UnmatchedCall) (protocol, dest string, unnamed boo
 	return protocol, "(the " + protocol + " parser did not name the destination)", true
 }
 
-// logName is how a line names d: a host by its shape beside its tag, as the
-// agent's own lines name it (models.TaggedHostLogName): a DNS name as the
-// fully qualified name its question asked for, "{}.{}.{}. #3fa2c1d0e9b8",
-// any other destination with its port, "{}.{}.{}:443 #3fa2c1d0e9b8", an IP
-// address whole. Its shape alone when no miss carried a tag. A destination
-// no parser named is keploy's words (keptDestination), whole.
+// logName is how a zap log line names d: always shaped beside its host tag
+// (models.TaggedHostLogName) so keploy-logs-*.txt, Sentry, and debug bundles
+// never receive clear tenant/customer hostnames. Local CLI runs additionally
+// print clear names to stdout through writeLocalConsoleLine (never zap).
 func (d keptDest) logName() string {
 	switch {
 	case d.unnamed:
@@ -117,15 +133,16 @@ func (d keptDest) logName() string {
 	}
 }
 
-// snapshot returns the destinations in the order each was first missed.
-func (k *keptInside) snapshot() []keptDest {
+// snapshot returns the destinations in the order each was first missed, plus
+// the exact breakdown between in-test and outside-test misses.
+func (k *keptInside) snapshot() (dests []keptDest, inTest, outsideTest int) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	out := make([]keptDest, 0, len(k.order))
 	for _, key := range k.order {
 		out = append(out, *k.dests[key])
 	}
-	return out
+	return out, k.inTestCalls, k.outsideTestCalls
 }
 
 // sayKeptInside logs, once for the run, in one line, each destination the
@@ -133,7 +150,7 @@ func (k *keptInside) snapshot() []keptDest {
 // opened. The line names every one (kept): a destination left out of it is a
 // call the user is never told did not reach its destination.
 func (r *Replayer) sayKeptInside() {
-	dests := r.keptInside.snapshot()
+	dests, inTestCalls, outsideTestCalls := r.keptInside.snapshot()
 	if len(dests) == 0 {
 		return
 	}
@@ -161,13 +178,28 @@ func (r *Replayer) sayKeptInside() {
 	})
 	totalCalls := 0
 	kept := make([]string, 0, len(dests))
+	clearKept := make([]string, 0, len(dests))
 	for _, d := range dests {
 		totalCalls += d.calls
 		kept = append(kept, fmt.Sprintf("%s %s (%d)", d.protocol, d.logName(), d.calls))
+		clearKept = append(clearKept, fmt.Sprintf("%s %s (%d)", d.protocol, d.destination, d.calls))
 	}
-	r.logger.Info(KeptInsidePrefix+"no recorded mock answered the app's calls to these destinations, so keploy answered each call itself and relayed none of them to its destination",
+	msg := KeptInsidePrefix + "no recorded mock answered the app's calls to these destinations, so keploy answered each call itself and relayed none of them to its destination"
+	fields := []zap.Field{
 		zap.Int("destinations", len(dests)),
 		zap.Int("calls", totalCalls),
+	}
+	if inTestCalls > 0 && outsideTestCalls > 0 {
+		msg = fmt.Sprintf("%s (%d total: %d during tests, %d outside tests)", msg, totalCalls, inTestCalls, outsideTestCalls)
+		fields = append(fields,
+			zap.Int("during_tests", inTestCalls),
+			zap.Int("outside_tests", outsideTestCalls),
+		)
+	}
+	fields = append(fields,
 		zap.Strings("kept", kept),
-		zap.String("opt_in", keptInsideOptIn))
+		zap.String("opt_in", keptInsideOptIn),
+	)
+	r.logger.Info(msg, fields...)
+	writeLocalConsoleLine(r.config, "%s%s\n", KeptInsidePrefix, strings.Join(clearKept, ", "))
 }

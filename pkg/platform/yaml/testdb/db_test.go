@@ -524,3 +524,52 @@ func TestAStoredCaseWithNoNoiseMapIsWrittenThroughEveryWriter(t *testing.T) {
 		}
 	}
 }
+
+// GetTestCasesKept gives each case as keep returns it, in GetTestCases' order,
+// and drops a case keep returns nil for.
+func TestGetTestCasesKept(t *testing.T) {
+	ctx := context.Background()
+	ts := New(zap.NewNop(), t.TempDir())
+	base := time.Date(2024, 1, 1, 10, 0, 0, 0, time.UTC)
+	for i, name := range []string{"test-3", "test-1", "test-2"} {
+		tc := &models.TestCase{
+			Version: models.GetVersion(), Kind: models.HTTP, Name: name,
+			HTTPReq:  models.HTTPReq{Method: "GET", URL: "http://app/" + name, Timestamp: base.Add(time.Duration(2-i) * time.Second)},
+			HTTPResp: models.HTTPResp{StatusCode: 200, Body: strings.Repeat("b", 1024), Timestamp: base.Add(time.Duration(2-i)*time.Second + time.Millisecond)},
+		}
+		if err := ts.InsertTestCase(ctx, tc, "set", false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	whole, err := ts.GetTestCases(ctx, "set")
+	if err != nil {
+		t.Fatal(err)
+	}
+	slim := func(tc *models.TestCase) *models.TestCase {
+		if tc.Name == "test-2" {
+			return nil
+		}
+		return &models.TestCase{Kind: tc.Kind, Name: tc.Name,
+			HTTPReq:  models.HTTPReq{Timestamp: tc.HTTPReq.Timestamp},
+			HTTPResp: models.HTTPResp{Timestamp: tc.HTTPResp.Timestamp}}
+	}
+	kept, err := ts.GetTestCasesKept(ctx, "set", slim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wantNames, gotNames []string
+	for _, tc := range whole {
+		if tc.Name != "test-2" {
+			wantNames = append(wantNames, tc.Name)
+		}
+	}
+	for _, tc := range kept {
+		gotNames = append(gotNames, tc.Name)
+		if tc.HTTPResp.Body != "" {
+			t.Errorf("%s kept its body", tc.Name)
+		}
+	}
+	if !reflect.DeepEqual(gotNames, wantNames) {
+		t.Fatalf("kept %v, want %v in GetTestCases' order", gotNames, wantNames)
+	}
+}

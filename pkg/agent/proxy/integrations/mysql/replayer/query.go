@@ -362,11 +362,20 @@ func forgetClosedStatement(logger *zap.Logger, commandPkt *mysql.PacketBundle, d
 }
 
 // The error a command with no matching mock is answered with:
-// ER_UNKNOWN_ERROR, SQLSTATE HY000, the server's generic failure of one
-// statement. A client library raises it as that statement's error and keeps
-// its connection.
+// ER_SIGNAL_EXCEPTION (1644), SQLSTATE HY000 -- MySQL's standard unhandled
+// user-defined exception for a single statement.
+//
+// Do not use 1105 (ER_UNKNOWN_ERROR): HikariCP's ProxyConnection.ERROR_CODES
+// includes 1105, so every mock miss marks the pooled connection as broken and
+// evicts/closes it. Keep SQLSTATE HY000 (not 45000): MariaDB Connector/J's
+// ExceptionFactory maps class "HY" to a plain SQLException, whereas class "45"
+// falls through to SQLTransientConnectionException and triggers
+// fireConnectionErrorOccurred. With (1644, HY000), the statement fails as a
+// plain SQLException / *mysql.MySQLError while the connection stays open and
+// healthy in HikariCP, Alibaba Druid, Apache Commons DBCP2, Tomcat JDBC Pool,
+// c3p0, and Go database/sql + go-sql-driver/mysql.
 const (
-	missErrCode    uint16 = 1105
+	missErrCode    uint16 = 1644
 	missErrState          = "HY000"
 	missErrMessage        = "keploy: no recorded mock matches this command"
 )

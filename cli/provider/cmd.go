@@ -82,7 +82,7 @@ Java
 
 Docker
 	Alias:
-	alias keploy='sudo docker run --name keploy-ebpf -p 16789:16789 --privileged --pid=host -it -v $(pwd):$(pwd) -w $(pwd) -v /sys/fs/cgroup:/sys/fs/cgroup
+	alias keploy='sudo docker run --name keploy-ebpf --privileged --pid=host -it -v $(pwd):$(pwd) -w $(pwd) -v /sys/fs/cgroup:/sys/fs/cgroup
 	-v /sys/kernel/debug:/sys/kernel/debug -v /sys/fs/bpf:/sys/fs/bpf -v /sys/fs/bpf:/run/keploy/host-bpffs -v /var/run/docker.sock:/var/run/docker.sock --rm ghcr.io/keploy/keploy'
 
 	Record:
@@ -808,6 +808,11 @@ func (c *CmdConfigurator) validate(ctx context.Context, cmd *cobra.Command) erro
 		c.logger.Error("failed to validate flags", zap.Error(err))
 		return err
 	}
+
+	// Local interactive CLI runs may print sanitized health URLs and clear
+	// destination host:port on stdout; embedded replay callers (such as
+	// k8s-proxy) and container/CI/debug-bundle runs stay {}-shaped.
+	c.cfg.LocalCLILogs = !c.cfg.InDocker
 
 	// Only a run that records or tests keploy.yml's app writes the name into
 	// it; every other command, the agent and mock record among them, reads it.
@@ -2313,11 +2318,14 @@ func (c *CmdConfigurator) ValidateFlags(ctx context.Context, cmd *cobra.Command)
 				c.cfg.Test.SkipCoverage = true
 			}
 
-			if c.cfg.Test.Delay <= 5 {
+			// Suppress the fixed --delay hint when --health-url gates startup,
+			// and never print an unrelated --trigger example (such as cloud
+			// replay's remote trigger example during local replay).
+			if c.cfg.Test.Delay <= 5 && strings.TrimSpace(c.cfg.Test.HealthURL) == "" {
 				c.logger.Info(fmt.Sprintf("Delay is set to %d seconds, incase your app takes more time to start use --delay to set custom delay", c.cfg.Test.Delay))
 				if c.cfg.InDocker {
 					c.logger.Info(LogExample(DelayExample(utils.CmdType(c.cfg.CommandType))))
-				} else {
+				} else if cmd.Example != "" && !strings.Contains(cmd.Example, "--trigger") {
 					c.logger.Info("Example usage: " + cmd.Example)
 				}
 			}
@@ -2776,6 +2784,10 @@ func (c *CmdConfigurator) ValidateFlags(ctx context.Context, cmd *cobra.Command)
 
 	}
 
+	if cmd.Name() == "test" || cmd.Name() == "replay" {
+		log.KeepLogFile(utils.LogFile)
+	}
+
 	return nil
 }
 
@@ -2888,7 +2900,7 @@ func (c *CmdConfigurator) CreateConfigFile(ctx context.Context, defaultCfg confi
 	}
 
 	// Ensure the config directory exists before creating the file
-	if err := os.MkdirAll(c.cfg.ConfigPath, os.ModePerm); err != nil {
+	if err := utils.MkdirAllForUser(c.logger, c.cfg.ConfigPath, 0o755); err != nil {
 		errMsg := fmt.Sprintf("failed to create config directory: %v", err)
 		utils.LogError(c.logger, err, errMsg)
 		return errors.New(errMsg)

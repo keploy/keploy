@@ -4,6 +4,7 @@ package python
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -41,7 +42,16 @@ func (p *Python) PreProcess(_ bool) (string, error) {
 		p.logger.Info("coverage tool not found, skipping coverage calculation. Please install coverage tool using 'pip install coverage'")
 		return p.cmd, err
 	}
-	createPyCoverageConfig(p.logger)
+	if err := createPyCoverageConfig(p.logger); err != nil {
+		if errors.Is(err, errNonStandaloneCoverageRC) {
+			p.logger.Warn(
+				"skipping .coveragerc update because .coveragerc is a symlink, hardlink, or non-regular file; Python coverage for this run may be empty until .coveragerc is replaced with a regular file",
+				zap.Error(err),
+			)
+		} else {
+			p.logger.Warn("skipping .coveragerc update; Python coverage for this run may be incomplete", zap.Error(err))
+		}
+	}
 
 	// Split the command into parts to handle environment variables and other prefixes
 	parts := strings.Fields(p.cmd)

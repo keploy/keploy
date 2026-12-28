@@ -19,6 +19,7 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/utils"
+	"go.keploy.io/server/v3/utils/bindaddr"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
@@ -37,7 +38,6 @@ func NewHooks(logger *zap.Logger, cfg *config.Config) *Hooks {
 		sess:         agent.NewSessions(),
 		m:            sync.Mutex{},
 		proxyIP4:     "127.0.0.1",
-		proxyIP6:     [4]uint32{0000, 0000, 0000, 0001},
 		proxyPort:    cfg.ProxyPort,
 		dnsPort:      cfg.DNSPort,
 		conf:         cfg,
@@ -158,6 +158,11 @@ type Hooks struct {
 	// while a call uses it.
 	ingressMu sync.RWMutex
 	ingress   *ingressHold
+	// callerHooks is set once the main object's getpeername and connect
+	// hooks are attached, and cleared as the hooks are unloaded: the main
+	// object alone then shows the app the callers keploy names, with the
+	// ingress hold or without it (ingress_steer.go, ownConnMaps).
+	callerHooks atomic.Bool
 	// steering is whether the agent info sent to the kernel has
 	// structs.FlagIngressSteer (sendFinalAgentInfo): the bind hooks move no
 	// bind.
@@ -720,7 +725,8 @@ func (h *Hooks) load(ctx context.Context, opts agent.HookCfg, setupOpts config.A
 	// compare the app's actual responses with the recorded cases. In mock mode the wrapped process is a
 	// test runner, so a failure to attach here only means no requests are recorded; the egress capture
 	// the run depends on goes ahead.
-	if (opts.Mode == models.MODE_RECORD && !setupOpts.MockMode) || (setupOpts.MockMode && setupOpts.RecordRequests && len(agent.GetPortToSendToKernel(ctx, opts.Rules)) > 0) {
+	ingressCaptured := (opts.Mode == models.MODE_RECORD && !setupOpts.MockMode) || (setupOpts.MockMode && setupOpts.RecordRequests && len(agent.GetPortToSendToKernel(ctx, opts.Rules)) > 0)
+	if ingressCaptured {
 		if err := h.attachAndHoldIngress(ctx, cGroupPath, objs, opts, setupOpts, link.AttachCgroup, h.startIngressHold); err != nil {
 			return err
 		}
@@ -773,6 +779,10 @@ func (h *Hooks) load(ctx context.Context, opts agent.HookCfg, setupOpts config.A
 		return err
 	}
 	h.gp6 = gp6
+	// Both families' connect and getpeername hooks are on: where ingress is
+	// captured, the main object names its callers to the app, the ingress
+	// hold up or not (it is best effort).
+	h.callerHooks.Store(ingressCaptured)
 
 	if err := h.attachDNSHooks(cGroupPath, objs, link.AttachCgroup); err != nil {
 		return err
@@ -881,18 +891,59 @@ func (h *Hooks) ProxyIPv4() string {
 }
 
 // ProxyIPv6 is the native IPv6 address the application reaches the proxy at,
-// once Load has returned, or "" when the proxy uses an IPv4-mapped or unset
-// IPv6 address (in which case IPv6 DNS slots fall back to ::1).
+// once Load has returned, or "" when the proxy uses an IPv4-mapped, loopback
+// (::1), or unset IPv6 address (in which case IPv6 DNS slots fall back to ::1).
 func (h *Hooks) ProxyIPv6() string {
 	var b [16]byte
 	for i := 0; i < 4; i++ {
 		binary.BigEndian.PutUint32(b[i*4:], h.proxyIP6[i])
 	}
 	ip := net.IP(b[:])
-	if ip.IsUnspecified() || ip.To4() != nil {
+	if ip.IsUnspecified() || ip.To4() != nil || ip.IsLoopback() {
 		return ""
 	}
 	return ip.String()
+}
+
+// RedirectTargets returns the exact concrete IP addresses for proxy and DNS
+// listeners, derived from the same proxy_info written into the eBPF maps.
+//
+//   - Proxy: 127.0.0.1 in native/hostNetwork mode, {127.0.0.1, containerIP} in
+//     Docker bridge mode (when ProxyIPv4() is a non-loopback container IP), plus
+//     ProxyIPv6() when native IPv6 is configured.
+//   - DNS: IPv4 is ProxyIPv4(); IPv6 is ProxyIPv6() if native IPv6 else ::1
+//     (matching keploy/ebpf/headers/k_tcpv4.h, which always redirects native
+//     IPv6 DNS queries to ProxyIPv6() or ::1 in every mode).
+func (h *Hooks) RedirectTargets() agent.RedirectTargets {
+	v4 := bindaddr.Loopback4()
+	if s := strings.TrimSpace(h.ProxyIPv4()); s != "" {
+		if sa, err := bindaddr.ParseSpecific(s); err == nil {
+			v4 = sa
+		}
+	}
+	v6 := bindaddr.Loopback6()
+	nativeV6 := false
+	if s := strings.TrimSpace(h.ProxyIPv6()); s != "" {
+		if sa, err := bindaddr.ParseSpecific(s); err == nil {
+			v6 = sa
+			nativeV6 = true
+		}
+	}
+	var proxyAddrs []bindaddr.SpecificAddr
+	if v4 != bindaddr.Loopback4() {
+		proxyAddrs = append(proxyAddrs, bindaddr.Loopback4(), v4)
+	} else {
+		proxyAddrs = append(proxyAddrs, v4)
+	}
+	if nativeV6 {
+		proxyAddrs = append(proxyAddrs, v6)
+	}
+	dnsAddrs := []bindaddr.SpecificAddr{v4, v6}
+	return agent.RedirectTargets{
+		Proxy:      proxyAddrs,
+		DNS:        dnsAddrs,
+		OptionalV6: !nativeV6,
+	}
 }
 
 // Compile-time proof that the Linux hooks report where the proxy is reached:
@@ -901,9 +952,13 @@ func (h *Hooks) ProxyIPv6() string {
 var (
 	_ agent.ProxyAddressReporter     = (*Hooks)(nil)
 	_ agent.ProxyIPv6AddressReporter = (*Hooks)(nil)
+	_ agent.RedirectTargetReporter   = (*Hooks)(nil)
 )
 
 func (h *Hooks) unLoad(_ context.Context, opts agent.HookCfg) {
+	// No caller is named from here on: the hooks that show it are going.
+	h.callerHooks.Store(false)
+
 	// closing all events
 	//other
 
@@ -1159,7 +1214,11 @@ func (h *Hooks) GetProxyInfo(ctx context.Context, opts config.Agent, cfg agent.H
 		port = cfg.Port
 	}
 
-	if !opts.IsDocker {
+	// Use 127.0.0.1 for native mode and hostNetwork sidecars (where every
+	// redirected app shares the agent's network namespace). DaemonSet agents
+	// run hostNetwork: true while intercepted pods live in their own network
+	// namespaces, so DaemonSet mode must keep resolving the node/container IP.
+	if !opts.IsDocker || (bindaddr.HostNetworkEnabled() && os.Getenv("KEPLOY_DAEMONSET_ENABLED") != "true") {
 		proxyIP, err := IPv4ToUint32("127.0.0.1")
 		if err != nil {
 			return structs.ProxyInfo{}, err

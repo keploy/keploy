@@ -392,7 +392,11 @@ func TestReplayRunDepLogsWriteNoSecretAtAnyLevel(t *testing.T) {
 				// The persisted rows, as `keploy report` prints them (the
 				// report file, JUnit and NDJSON carry the same names).
 				sawRows := false
-				for _, r := range h.report.results {
+				var persistedRows []models.TestResult
+				if h.report.report != nil {
+					persistedRows = h.report.report.Tests
+				}
+				for _, r := range persistedRows {
 					text := models.FormatDepNotice(r.Result.DepResult) + models.FormatDepResults(r.Result.DepResult)
 					sawRows = sawRows || len(r.Result.DepResult) > 0
 					for _, s := range secrets {

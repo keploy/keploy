@@ -1317,11 +1317,12 @@ func TestLoadCABundle_DiskBundle_LeavesOutKeploysOwnCAs(t *testing.T) {
 // store snapshot so disk-bundle tests remain host-isolated on Windows.
 func withSystemSearch(t *testing.T, paths, dirs []string) {
 	t.Helper()
-	origPaths, origDirs, origWin := systemCABundleSearchPaths, systemCABundleSearchDirs, winStoreSnapshotFn
+	origPaths, origDirs, origWin, origJDK := systemCABundleSearchPaths, systemCABundleSearchDirs, winStoreSnapshotFn, loadLocalJDKCacertsPEMFn
 	systemCABundleSearchPaths, systemCABundleSearchDirs = paths, dirs
 	winStoreSnapshotFn = func(*zap.Logger) winStoreSnapshot { return winStoreSnapshot{enabled: false} }
+	loadLocalJDKCacertsPEMFn = func() []byte { return nil }
 	t.Cleanup(func() {
-		systemCABundleSearchPaths, systemCABundleSearchDirs, winStoreSnapshotFn = origPaths, origDirs, origWin
+		systemCABundleSearchPaths, systemCABundleSearchDirs, winStoreSnapshotFn, loadLocalJDKCacertsPEMFn = origPaths, origDirs, origWin, origJDK
 	})
 }
 

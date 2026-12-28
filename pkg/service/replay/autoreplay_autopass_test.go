@@ -1,13 +1,16 @@
 package replay
 
 import (
+	"errors"
 	"testing"
+	"time"
 
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
 
 	"go.keploy.io/server/v3/config"
+	httpMatcher "go.keploy.io/server/v3/pkg/matcher/http"
 	"go.keploy.io/server/v3/pkg/models"
 )
 
@@ -143,5 +146,82 @@ func TestCompareHTTPRespForReplay_AnArrayChangeBesideAnAddedFieldIsNotAutoPassed
 				}
 			}
 		})
+	}
+}
+
+// A protobuf response that only gained a field auto-passes as a JSON one does,
+// and still says which field; one that also changed a value does not.
+func TestAdditiveAutoPassOfAProtobufResponse(t *testing.T) {
+	answer := func(body string) models.HTTPResp {
+		return models.HTTPResp{StatusCode: 200, Header: map[string]string{"Content-Type": "application/x-protobuf"}, Body: body}
+	}
+	core, logs := observer.New(zapcore.InfoLevel)
+	r := &Replayer{logger: zap.New(core), config: &config.Config{}}
+	for live, want := range map[string]bool{"\x08\x01\x10\x02": true, "\x08\x03\x10\x02": false} {
+		tc, actual := &models.TestCase{Name: "t", HTTPResp: answer("\x08\x01")}, answer(live)
+		pass, result := httpMatcher.Match(tc, &actual, nil, false, true, zap.NewNop(), false)
+		if pass {
+			t.Fatalf("%q: compareAll passed a changed body, so this proves nothing", live)
+		}
+		if got := r.autoPassHTTPResponseSchemaAddition(tc, &actual, "set", nil, result); got != want {
+			t.Errorf("%q: auto-passed %v, want %v", live, got, want)
+		}
+		if d := result.BodyResult[0].FieldDiff; d == nil || len(d.Added) != 1 || d.Added[0] != "2" {
+			t.Errorf("%q: difference %+v, want field 2 added", live, d)
+		}
+	}
+	said := logs.FilterMessageSnippet("Additive response").All()
+	if len(said) != 1 || said[0].ContextMap()["added_fields"] == nil || said[0].ContextMap()["assessment_error"] != nil {
+		t.Errorf("the pass said %v, want the added field and no error", said)
+	}
+}
+
+// A pass prints no diff, so the replayer says a protobuf difference itself.
+func TestAPassingTestSaysItsProtobufDifference(t *testing.T) {
+	answer := func(body string) models.HTTPResp {
+		return models.HTTPResp{StatusCode: 200, Header: map[string]string{"Content-Type": "application/x-protobuf"}, Body: body}
+	}
+	core, logs := observer.New(zapcore.WarnLevel)
+	r := &Replayer{logger: zap.New(core), config: &config.Config{}}
+	actual := answer("\x08\x02")
+	pass, _ := r.compareHTTPRespForReplay(&models.TestCase{Name: "t", HTTPResp: answer("\x08\x01")}, &actual, "set", true)
+	if said := logs.FilterMessageSnippet("protobuf response").Len(); !pass || said != 1 {
+		t.Errorf("passed %v and said the difference %d times, want once", pass, said)
+	}
+}
+
+// Every result built from a comparison, and from no answer or half of one,
+// carries its protobuf bodies as text: the report cannot show the bytes.
+func TestResultsCarryTheirProtobufBodiesAsText(t *testing.T) {
+	header := map[string]string{"Content-Type": "application/x-protobuf"}
+	answer := func(status int, body string) *models.HTTPResp {
+		return &models.HTTPResp{StatusCode: status, Header: header, Body: body}
+	}
+	tc := &models.TestCase{Kind: models.HTTP, Name: "t", HTTPResp: *answer(200, "\x08\xc8\x01"),
+		HTTPReq: models.HTTPReq{Header: header, BodyRaw: []byte("\x08\xc9\x01"), BodyUndecoded: true}}
+	whole := models.ProtobufText{Request: "1: 201", Expected: "1: 200", Actual: "1: 202"}
+	for _, compareAll := range []bool{false, true} {
+		r := &Replayer{logger: zap.NewNop(), config: &config.Config{Test: config.Test{CompareAll: compareAll}}}
+		_, plain := r.compareHTTPResp(tc, answer(200, "\x08\xca\x01"), "set", false)
+		_, forReplay := r.compareHTTPRespForReplay(tc, answer(200, "\x08\xca\x01"), "set", true)
+		noAnswer := r.CreateFailedTestResult(tc, "set", time.Now(), errors.New("no answer"))
+		// The answer began, and stopped before a whole body came.
+		started, _ := r.startFailedRow(nil, tc, tc, answer(500, "\x08\xca"), "set", time.Now())
+		if started == nil {
+			t.Fatal("a 500 for the recorded 200 made no failed row")
+		}
+		for name, c := range map[string]struct {
+			got  *models.ProtobufText
+			want models.ProtobufText
+		}{
+			"compareHTTPResp":          {plain.ProtobufText, whole},
+			"compareHTTPRespForReplay": {forReplay.ProtobufText, whole},
+			"no answer":                {noAnswer.Result.ProtobufText, models.ProtobufText{Request: "1: 201", Expected: "1: 200"}},
+			"half an answer":           {started.Result.ProtobufText, models.ProtobufText{Request: "1: 201", Expected: "1: 200"}},
+		} {
+			if c.got == nil || *c.got != c.want {
+				t.Errorf("%s, compareAll %v: %+v, want %+v", name, compareAll, c.got, c.want)
+			}
+		}
 	}
 }

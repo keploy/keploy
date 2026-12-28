@@ -1,9 +1,13 @@
 package models
 
 import (
+	"bytes"
+	"encoding/gob"
 	"encoding/json"
+	"strings"
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	yamlLib "gopkg.in/yaml.v3"
 )
 
@@ -91,10 +95,18 @@ func TestUnaryEncodingIsUnchanged(t *testing.T) {
 		t.Fatalf("json: %v", err)
 	}
 	for _, out := range []string{string(y), string(j)} {
-		if containsKey(out, "additional_messages") {
-			t.Fatalf("a unary response emitted additional_messages:\n%s\nA unary mock must stay "+
-				"byte-identical to one written before streaming was representable, or every "+
-				"rewrite is a one-way upgrade the user did not ask for.", out)
+		lower := strings.ToLower(out)
+		for _, key := range []string{
+			"additional_messages", "additionalmessages",
+			"body_skipped", "bodyskipped",
+			"body_size", "bodysize",
+			"omitted_messages", "omittedmessages",
+		} {
+			if containsKey(lower, key) {
+				t.Fatalf("a unary response emitted %s:\n%s\nA unary mock must stay "+
+					"byte-identical to one written before streaming or large-body "+
+					"metadata existed, or every rewrite is a one-way upgrade.", key, out)
+			}
 		}
 	}
 }
@@ -148,6 +160,90 @@ func TestStreamingMockRoundTripsThroughYAML(t *testing.T) {
 	got := back.AllMessages()
 	if len(got) != 2 || got[0].DecodedData != `1: {"alpha"}` || got[1].DecodedData != `1: {"beta"}` {
 		t.Fatalf("round trip changed the stream: %+v", got)
+	}
+}
+
+func TestGrpcResp_SkippedAndOmittedMetadataRoundTripAndIsStream(t *testing.T) {
+	// A response whose tail was omitted past the inline cap must still report
+	// IsStream() == true even when AdditionalMessages is nil.
+	omittedOnly := GrpcResp{
+		Body:            GrpcLengthPrefixedMessage{MessageLength: 7, DecodedData: `1: {"alpha"}`},
+		OmittedMessages: 3,
+	}
+	if !omittedOnly.IsStream() {
+		t.Fatal("GrpcResp with OmittedMessages > 0 must report IsStream() == true")
+	}
+
+	full := GrpcResp{
+		Body:            GrpcLengthPrefixedMessage{MessageLength: 7, DecodedData: `1: {"alpha"}`},
+		BodySkipped:     true,
+		BodySize:        2 * 1024 * 1024,
+		OmittedMessages: 5,
+	}
+	if !full.IsStream() {
+		t.Fatal("GrpcResp with OmittedMessages=5 must report IsStream() == true")
+	}
+
+	// YAML round-trip
+	yOut, err := yamlLib.Marshal(full)
+	if err != nil {
+		t.Fatalf("yaml marshal: %v", err)
+	}
+	for _, key := range []string{"body_skipped", "body_size", "omitted_messages"} {
+		if !containsKey(string(yOut), key) {
+			t.Fatalf("yaml output missing %s:\n%s", key, yOut)
+		}
+	}
+	var yBack GrpcResp
+	if err := yamlLib.Unmarshal(yOut, &yBack); err != nil {
+		t.Fatalf("yaml unmarshal: %v", err)
+	}
+	if !yBack.BodySkipped || yBack.BodySize != full.BodySize || yBack.OmittedMessages != full.OmittedMessages {
+		t.Fatalf("yaml round-trip mismatch: %+v", yBack)
+	}
+
+	// JSON round-trip
+	jOut, err := json.Marshal(full)
+	if err != nil {
+		t.Fatalf("json marshal: %v", err)
+	}
+	for _, key := range []string{`"body_skipped"`, `"body_size"`, `"omitted_messages"`} {
+		if !containsKey(string(jOut), key) {
+			t.Fatalf("json output missing %s:\n%s", key, jOut)
+		}
+	}
+	var jBack GrpcResp
+	if err := json.Unmarshal(jOut, &jBack); err != nil {
+		t.Fatalf("json unmarshal: %v", err)
+	}
+	if !jBack.BodySkipped || jBack.BodySize != full.BodySize || jBack.OmittedMessages != full.OmittedMessages {
+		t.Fatalf("json round-trip mismatch: %+v", jBack)
+	}
+
+	// gob round-trip (agent-to-CLI wire compatibility)
+	var gobBuf bytes.Buffer
+	if err := gob.NewEncoder(&gobBuf).Encode(full); err != nil {
+		t.Fatalf("gob encode: %v", err)
+	}
+	var gBack GrpcResp
+	if err := gob.NewDecoder(&gobBuf).Decode(&gBack); err != nil {
+		t.Fatalf("gob decode: %v", err)
+	}
+	if !gBack.BodySkipped || gBack.BodySize != full.BodySize || gBack.OmittedMessages != full.OmittedMessages {
+		t.Fatalf("gob round-trip mismatch: %+v", gBack)
+	}
+
+	// BSON round-trip (Mongo storage compatibility)
+	bOut, err := bson.Marshal(full)
+	if err != nil {
+		t.Fatalf("bson marshal: %v", err)
+	}
+	var bBack GrpcResp
+	if err := bson.Unmarshal(bOut, &bBack); err != nil {
+		t.Fatalf("bson unmarshal: %v", err)
+	}
+	if !bBack.BodySkipped || bBack.BodySize != full.BodySize || bBack.OmittedMessages != full.OmittedMessages {
+		t.Fatalf("bson round-trip mismatch: %+v", bBack)
 	}
 }
 

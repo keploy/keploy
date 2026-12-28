@@ -311,9 +311,14 @@ collect_replay_profile() {
         prof="$(ls -t "$PWD"/docker-*.prof 2>/dev/null | head -n 1 || true)"
     fi
     if [ -n "$prof" ] && [ -f "$prof" ]; then
-        cp "$prof" "$dest"
+        if [ -r "$prof" ]; then
+            cp "$prof" "$dest"
+        else
+            sudo cp "$prof" "$dest"
+            sudo chown "$(id -u):$(id -g)" "$dest"
+        fi
         REPLAY_PROFILE_PATH="$dest"
-        echo "Collected replay-agent CPU profile: $prof ($(du -h "$prof" | cut -f1)) -> $dest"
+        echo "Collected replay-agent CPU profile: $prof ($(du -h "$dest" | cut -f1)) -> $dest"
     else
         REPLAY_PROFILE_PATH=""
         echo "WARNING: no agent CPU profile (docker-*.prof) found in $PWD."

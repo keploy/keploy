@@ -22,8 +22,14 @@ import (
 // chance, in an earlier place's text does not set the call aside.
 // Learning's decision of the whole value comes first: where it bound the
 // value to an earlier place, or read it as a clock, the rule does not act
-// and the field is decided as learning decided it. Else the field is
-// decided made anew whole, bound at the call, so long as:
+// and the field is decided as learning decided it. For a multi-word value
+// that learning split into words, an earlier in-scope place before the call
+// holding the whole value in both runs likewise preserves learning's copied
+// decision: binding the field whole at an earlier leaf that holds it whole in
+// both runs, or keeping learning's word-level Value decisions when every
+// changed word bound to an earlier place and an earlier in-scope place holds
+// the value whole inside a longer text. Else the field is decided made anew
+// whole, bound at the call, so long as:
 //   - keploy read every earlier place (no refusal of the field, or of any
 //     word of it, is unread), and could check the whole value (no refusal
 //     of it is keploy's limit);
@@ -34,11 +40,12 @@ import (
 //     rule's places, with both runs' values: its prefix cut to what they
 //     share, its lengths widened to theirs): else it is refused as of
 //     another shape;
-//   - no earlier place holds the whole value: neither one the recording
-//     gave the application before the call holding the recorded value,
-//     nor one round F gave it holding round F's value, in the call's scope
-//     or outside it. Such a value is copied, so it is a variable's use, not
-//     a minted one: refused, naming the places.
+//   - no other earlier place holds the whole value (for example a cross-test
+//     place, a single-run hold, or a post-call place): neither one the
+//     recording gave the application before the call holding the recorded
+//     value, nor one round F gave it holding round F's value, in the call's
+//     scope or outside it. Such a value is copied rather than minted here:
+//     refused, naming the places.
 //
 // Every refusal of a field a rule declares names the rule in its line's
 // tail ("rule":"<id>").
@@ -119,6 +126,28 @@ func (dc *decider) minted(path string, src Source, ds []Decision) []Decision {
 		return []Decision{dc.refuse(path, at, -1, r, f, RefusalNotMinted,
 			why+", and keploy reads a minted value as one string or number in each run, as written: this one is not", nil, dc.fieldNoise(path))}
 	}
+	// A multi-word value (such as a UUID on an upsert or rename call that
+	// shares its wire shape with the create call) is split into words by
+	// learning, so learning's Value decisions hold pieces rather than the
+	// field whole. Where an earlier in-scope place before the call holds the
+	// whole value in both runs, the application copied it rather than minting
+	// it here: bind it whole at an earlier leaf that holds it whole in both
+	// runs (even when one group coincides between runs), or keep learning's
+	// word-level Value decisions when it sits inside a longer in-scope text.
+	var wholeSrc []evPlace
+	for _, p := range dc.ps {
+		if p.state == stateBefore && (dc.allScope || !p.otherTest) && p.rec == r && p.live == f {
+			wholeSrc = append(wholeSrc, p)
+		}
+	}
+	if len(wholeSrc) > 0 {
+		return []Decision{dc.bound(path, at, -1, changedInstant{r: r, l: f, rec: r}, wholeSrc, ", the earliest place before the call that holds it whole in both runs")}
+	}
+	if len(ds) > 0 && len(bound) == len(ds) && slices.ContainsFunc(dc.ps, func(p evPlace) bool {
+		return p.state == stateBefore && (dc.allScope || !p.otherTest) && holdsWhole(p.t.rec, r) && holdsWhole(p.t.live, f)
+	}) {
+		return ds
+	}
 	form := src.Minted.With(r, f)
 	if form.Check() != nil || !form.Keeps(r) || !form.Keeps(f) {
 		return []Decision{dc.refuse(path, at, -1, r, f, RefusalChangedShape,
@@ -128,8 +157,13 @@ func (dc *decider) minted(path string, src Source, ds []Decision) []Decision {
 		return []Decision{dc.refuse(path, at, -1, r, f, RefusalNotMinted,
 			why+", yet an earlier place holds its whole value in a run: the application copied it from there, so it is a variable's use, not a value made at this call", held, dc.fieldNoise(path))}
 	}
-	d := dc.learned(path, at, -1, r, f, OutcomeFresh, why+": no earlier place holds its whole value in either run; bound at its first call, and a replay checks it is new and keeps its shape", nil)
+	echo, unnamed := dc.wholeEchoes(path, at, r)
+	if ref, refused := dc.unanswerable(path, at, r, f, echo, unnamed); refused {
+		return []Decision{ref}
+	}
+	d := dc.learned(path, at, -1, r, f, OutcomeFresh, why+": no earlier place holds its whole value in either run; bound at its first call, and a replay checks it is new and keeps its shape"+answeredAt(echo, r), nil)
 	d.Minted = &Minted{Rule: src.Rule, Form: form}
+	d.Echo = echo
 	d.AnsweredAfter = dc.answeredAfter(r)
 	return append([]Decision{d}, bound...)
 }

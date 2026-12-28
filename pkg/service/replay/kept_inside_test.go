@@ -163,7 +163,7 @@ func TestRunTestSetFeedsTheKeptInsideReport(t *testing.T) {
 
 			h.run(t)
 
-			got := h.replayer.keptInside.snapshot()
+			got, _, _ := h.replayer.keptInside.snapshot()
 			if len(got) != 1 || got[0].destination != tc.want || got[0].calls != tc.calls {
 				t.Fatalf("kept inside after the set = %+v, want %s with %d calls", got, tc.want, tc.calls)
 			}

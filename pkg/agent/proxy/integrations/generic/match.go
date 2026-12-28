@@ -3,7 +3,9 @@ package generic
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"fmt"
+	"io"
 	"strings"
 
 	"go.keploy.io/server/v3/pkg"
@@ -222,37 +224,23 @@ func buildGenericMismatchReport(ctx context.Context, reqBuffs [][]byte, mockDb i
 	}
 
 	// The request's bytes are compared with each recording's, wherever reads
-	// cut either (findBinaryMatch).
+	// cut either (findBinaryMatch), using the same lazy streaming decoder and
+	// bounded exact uint64 shingle matcher so a miss on a multi-MiB body never
+	// allocates multi-GiB shingle maps.
 	req := newSentRequest(reqBuffs)
+	liveStream := chunksByteStream(req.pieces)
+	scratch := make([]byte, streamScratchSize)
 	bestIdx, bestSim := -1, -1.0
 	for idx, mock := range genericMocks {
-		var recorded []byte
-		comparable := len(mock.Spec.GenericRequests) > 0
-		for _, p := range mock.Spec.GenericRequests {
-			if len(p.Message) == 0 {
-				comparable = false
-				break
-			}
-			msg := p.Message[0]
-			// The recorder stores ASCII payloads verbatim (Type String) and
-			// binary payloads base64-encoded — decode per the recorded type,
-			// otherwise the similarity is computed against nil bytes and the
-			// closest-candidate ranking degrades to noise.
-			if msg.Type == models.String {
-				recorded = append(recorded, msg.Data...)
-				continue
-			}
-			decoded, err := util.DecodeBase64(msg.Data)
-			if err != nil {
-				comparable = false
-				break
-			}
-			recorded = append(recorded, decoded...)
-		}
+		recLen, recStream, comparable := typedPiecesStream(mock.Spec.GenericRequests, scratch)
 		if !comparable {
 			continue
 		}
-		if sim := fuzzyCheck(recorded, req.bytes()); sim > bestSim {
+		minSim := 0.0
+		if bestSim > 0 {
+			minSim = bestSim
+		}
+		if sim := exactJaccardStreams(recLen, recStream, req.total, liveStream, minSim); sim > bestSim {
 			bestSim = sim
 			bestIdx = idx
 		}
@@ -288,14 +276,15 @@ func buildGenericMismatchReport(ctx context.Context, reqBuffs [][]byte, mockDb i
 func findBinaryMatch(tcsMocks []*models.Mock, reqBuffs [][]byte, mxSim float64) int {
 	mxIdx := -1
 	req := newSentRequest(reqBuffs)
-	var old [][]byte
+	scratch := make([]byte, streamScratchSize)
+	var old [][][]byte
 	for idx, mock := range tcsMocks {
 		recorded := mock.Spec.GenericRequests
 		nc := util.NewNoiseChecker(mock.Noise)
-		sim, noisy := bytesSimilarity(recorded, nc, req)
+		sim, noisy := bytesSimilarityWithThreshold(recorded, nc, req, mxSim, scratch)
 		if noisy {
-			if pieces := similarPieces(recorded, reqBuffs, &old); pieces != nil {
-				if s := pieceSimilarity(recorded, nc, pieces); s > sim {
+			if pieces := similarPieceSpans(recorded, reqBuffs, &old); pieces != nil {
+				if s := pieceSimilaritySpans(recorded, nc, pieces, scratch); s > sim {
 					sim = s
 				}
 			}
@@ -314,30 +303,29 @@ func findBinaryMatch(tcsMocks []*models.Mock, reqBuffs [][]byte, mxSim float64) 
 // A recording a piece of which holds no message is compared with nothing:
 // 0, and not noisy, so it is not compared piece by piece either.
 func bytesSimilarity(recorded []models.Payload, nc *util.NoiseChecker, req *sentRequest) (sim float64, noisy bool) {
-	var joined []byte
-	for _, p := range recorded {
-		if len(p.Message) == 0 {
-			return 0, false
-		}
-		mockData := p.Message[0].Data
-		if nc.IsNoisy(mockData) {
-			noisy = true
-			continue
-		}
-		encoded, _ := util.DecodeBase64(mockData)
-		joined = append(joined, encoded...)
-	}
-	return fuzzyCheck(joined, req.bytes()), noisy
+	scratch := make([]byte, streamScratchSize)
+	return bytesSimilarityWithThreshold(recorded, nc, req, 0, scratch)
 }
 
-// pieceSimilarity is the average similarity of each of pieces with the
-// recorded piece at its index, a noisy (obfuscated) recorded piece skipped.
-// Every piece noisy, it is neutral (1.0), so the mock remains matchable:
-// schema/length already matched.
-func pieceSimilarity(recorded []models.Payload, nc *util.NoiseChecker, pieces [][]byte) float64 {
+func bytesSimilarityWithThreshold(recorded []models.Payload, nc *util.NoiseChecker, req *sentRequest, minSim float64, scratch []byte) (sim float64, noisy bool) {
+	recLen, recStream, noisy, ok := base64PiecesStream(recorded, nc, scratch)
+	if !ok {
+		return 0, false
+	}
+	if recLen == 0 {
+		return 0, noisy
+	}
+	return exactJaccardStreams(recLen, recStream, req.total, chunksByteStream(req.pieces), minSim), noisy
+}
+
+// pieceSimilaritySpans is the average similarity of each piece span with the
+// recorded piece at its index, a noisy (obfuscated) recorded piece skipped,
+// streaming chunks without bytes.Join allocation. Every piece noisy, it is
+// neutral (1.0), so the mock remains matchable: schema/length already matched.
+func pieceSimilaritySpans(recorded []models.Payload, nc *util.NoiseChecker, pieces [][][]byte, scratch []byte) float64 {
 	var simSum float64
 	var simCount int
-	for requestIndex, reqBuff := range pieces {
+	for requestIndex, reqSpan := range pieces {
 		mockData := recorded[requestIndex].Message[0].Data
 
 		// Skip noisy (obfuscated) buffers — don't let them influence similarity
@@ -345,9 +333,16 @@ func pieceSimilarity(recorded []models.Payload, nc *util.NoiseChecker, pieces []
 			continue
 		}
 
-		encoded, _ := util.DecodeBase64(mockData)
-
-		similarity := fuzzyCheck(encoded, reqBuff)
+		recLen, ok := base64PieceValidAndLen(mockData, scratch)
+		if !ok {
+			recLen = 0
+		}
+		recStream := func(emit func([]byte) bool) {
+			if recLen > 0 {
+				streamBase64String(mockData, scratch, emit)
+			}
+		}
+		similarity := exactJaccardStreams(recLen, recStream, totalBytes(reqSpan), chunksByteStream(reqSpan), 0)
 		simSum += similarity
 		simCount++
 	}
@@ -359,11 +354,13 @@ func pieceSimilarity(recorded []models.Payload, nc *util.NoiseChecker, pieces []
 }
 
 func fuzzyCheck(encoded, reqBuf []byte) float64 {
-	k := util.AdaptiveK(len(reqBuf), 3, 8, 5)
-	shingles1 := util.CreateShingles(encoded, k)
-	shingles2 := util.CreateShingles(reqBuf, k)
-	similarity := util.JaccardSimilarity(shingles1, shingles2)
-	return similarity
+	return exactJaccardStreams(
+		len(encoded),
+		chunksByteStream([][]byte{encoded}),
+		len(reqBuf),
+		chunksByteStream([][]byte{reqBuf}),
+		0,
+	)
 }
 
 // findExactMatch returns the index of the first mock whose recorded request
@@ -402,80 +399,230 @@ func findExactMatch(tcsMocks []*models.Mock, reqBuffs [][]byte, exact bool) int 
 }
 
 // isRecorded reports whether the request is recorded's bytes, in its own
-// pieces or cut where recorded's end (cutLikeRecorded), a noisy
-// (obfuscated) recorded piece not compared where nc names it (nil: every
-// piece compared). With exact, each piece is compared as bytes
-// (sameAsRecorded).
+// pieces or cut where recorded's end, a noisy (obfuscated) recorded piece not
+// compared where nc names it (nil: every piece compared). With exact, each
+// piece is compared as bytes (isRecordedBytesChunks). Compares directly across
+// chunk slices without bytes.Join or full-buffer base64 allocations.
 func (r *sentRequest) isRecorded(recorded []models.Payload, nc *util.NoiseChecker, exact bool) bool {
-	if len(recorded) == len(r.pieces) && sameAsRecorded(recorded, r.pieces, nc, exact) {
-		return true
+	if len(recorded) == 0 {
+		return len(r.pieces) == 0
 	}
-	pieces := r.cutLikeRecorded(recorded)
-	return pieces != nil && sameAsRecorded(recorded, pieces, nc, exact)
-}
+	var scratch, rawScratch, b64Scratch []byte
+	ensureScratch := func() {
+		if scratch == nil {
+			scratch = make([]byte, streamScratchSize)
+		}
+	}
+	ensureB64Scratch := func() {
+		if rawScratch == nil {
+			rawScratch = make([]byte, 24<<10) // 3 * 8192 bytes -> 32 KiB base64
+			b64Scratch = make([]byte, 32<<10)
+		}
+	}
 
-// sameAsRecorded reports whether each piece is the recorded piece at its
-// index. With nc set (no exact serving), a noisy (obfuscated) recorded piece
-// is not compared. Under exact serving each piece must be the recorded
-// piece's bytes (isRecordedBytes).
-func sameAsRecorded(recorded []models.Payload, pieces [][]byte, nc *util.NoiseChecker, exact bool) bool {
-	for i, piece := range pieces {
-		if exact {
-			if !isRecordedBytes(recorded[i], piece) {
+	if len(recorded) == len(r.pieces) {
+		ok := true
+		for i, piece := range r.pieces {
+			if !samePieceChunks(recorded[i], [][]byte{piece}, nc, exact, ensureScratch, &scratch, ensureB64Scratch, &rawScratch, &b64Scratch) {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return true
+		}
+	}
+
+	sum, aligned := 0, len(recorded) == len(r.pieces)
+	for i, p := range recorded {
+		n := recordedPieceLen(p)
+		if n < 0 {
+			return false
+		}
+		sum += n
+		aligned = aligned && n == len(r.pieces[i])
+	}
+	if aligned || sum != r.total {
+		return false
+	}
+
+	// Walk a zero-copy cursor over r.pieces, slicing each recorded piece's
+	// span without joining or copying the underlying bytes.
+	ci, co := 0, 0
+	var span [][]byte
+	for _, p := range recorded {
+		n := recordedPieceLen(p)
+		span = span[:0]
+		rem := n
+		for rem > 0 {
+			for ci < len(r.pieces) && co >= len(r.pieces[ci]) {
+				ci++
+				co = 0
+			}
+			if ci >= len(r.pieces) {
 				return false
 			}
-			continue
+			avail := r.pieces[ci][co:]
+			take := min(rem, len(avail))
+			span = append(span, avail[:take])
+			rem -= take
+			co += take
 		}
-		mockData := recorded[i].Message[0].Data
-		if nc != nil && nc.IsNoisy(mockData) {
-			continue
-		}
-		// The recorder keeps an ASCII piece as it is, any other base64
-		// encoded (encodePayload): the piece is compared in that form.
-		bufStr := string(piece)
-		if !util.IsASCII(bufStr) {
-			bufStr = util.EncodeBase64(piece)
-		}
-		if mockData != bufStr {
+		if !samePieceChunks(p, span, nc, exact, ensureScratch, &scratch, ensureB64Scratch, &rawScratch, &b64Scratch) {
 			return false
 		}
 	}
 	return true
 }
 
-// isRecordedBytes reports whether piece is the bytes the recorded piece p
-// holds: its message's Data for a piece the recorder kept as text
-// (models.String), what that Data decodes from base64 to for one it kept as
-// binary (encodePayload). The text is not compared with the piece's own
-// encoding: a live binary piece whose base64 is a recorded text piece, or a
-// live text piece that is a recorded binary piece's base64, is other bytes (a
-// client that stops base64-wrapping what it sent, or starts). A piece of any
-// other type, or binary data that is not base64, holds no bytes keploy can
-// compare, so it differs. So does a recorded piece that holds no message, or
-// more than one: encodePayload writes exactly one, and comparing only the
-// first of several would answer a live piece that sent part of what was
-// recorded (a hand-edited or imported mock).
-func isRecordedBytes(p models.Payload, piece []byte) bool {
+func samePieceChunks(
+	p models.Payload,
+	chunks [][]byte,
+	nc *util.NoiseChecker,
+	exact bool,
+	ensureScratch func(),
+	scratch *[]byte,
+	ensureB64 func(),
+	rawScratch, b64Scratch *[]byte,
+) bool {
+	if exact {
+		return isRecordedBytesChunks(p, chunks, ensureScratch, scratch)
+	}
+	if len(p.Message) == 0 {
+		return false
+	}
+	mockData := p.Message[0].Data
+	if nc != nil && nc.IsNoisy(mockData) {
+		return true
+	}
+	// The recorder keeps an ASCII piece as it is, any other base64 encoded
+	// (encodePayload): compare in that form without allocating full copies.
+	if chunksAreASCII(chunks) {
+		return chunksEqualString(chunks, mockData)
+	}
+	return chunksEqualBase64String(chunks, mockData, ensureB64, rawScratch, b64Scratch)
+}
+
+// isRecordedBytesChunks reports whether chunks hold the exact bytes recorded in p
+// (see isRecordedBytes contract) without allocating a full decoded copy.
+func isRecordedBytesChunks(p models.Payload, chunks [][]byte, ensureScratch func(), scratch *[]byte) bool {
 	if len(p.Message) != 1 {
 		return false
 	}
 	msg := p.Message[0]
 	switch msg.Type {
 	case models.String:
-		return msg.Data == string(piece)
+		return chunksEqualString(chunks, msg.Data)
 	case binaryPayload:
-		b, err := util.DecodeBase64(msg.Data)
-		return err == nil && bytes.Equal(b, piece)
+		if !strings.ContainsAny(msg.Data, "\r\n") {
+			if n := recordedPieceLen(p); n < 0 || n != totalBytes(chunks) {
+				return false
+			}
+		}
+		ensureScratch()
+		dec := base64.NewDecoder(base64.StdEncoding, strings.NewReader(msg.Data))
+		buf := *scratch
+		for _, ch := range chunks {
+			off := 0
+			for off < len(ch) {
+				lim := min(len(ch)-off, len(buf))
+				n, err := dec.Read(buf[:lim])
+				if n > 0 {
+					if !bytes.Equal(buf[:n], ch[off:off+n]) {
+						return false
+					}
+					off += n
+				}
+				if err == io.EOF {
+					if off < len(ch) {
+						return false
+					}
+					break
+				}
+				if err != nil {
+					return false
+				}
+			}
+		}
+		n, err := dec.Read(buf[:1])
+		return n == 0 && err == io.EOF
 	}
 	return false
 }
 
+func chunksAreASCII(chunks [][]byte) bool {
+	for _, c := range chunks {
+		for _, b := range c {
+			if b > 0x7f {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func chunksEqualString(chunks [][]byte, want string) bool {
+	off := 0
+	for _, c := range chunks {
+		if off+len(c) > len(want) {
+			return false
+		}
+		if string(c) != want[off:off+len(c)] {
+			return false
+		}
+		off += len(c)
+	}
+	return off == len(want)
+}
+
+func chunksEqualBase64String(chunks [][]byte, want string, ensureB64 func(), rawScratch, b64Scratch *[]byte) bool {
+	total := totalBytes(chunks)
+	if base64.StdEncoding.EncodedLen(total) != len(want) {
+		return false
+	}
+	if total == 0 {
+		return true
+	}
+	ensureB64()
+	raw := *rawScratch
+	b64 := *b64Scratch
+	ci, co := 0, 0
+	b64Off := 0
+	for {
+		filled := 0
+		for filled < len(raw) && ci < len(chunks) {
+			avail := chunks[ci][co:]
+			if len(avail) == 0 {
+				ci++
+				co = 0
+				continue
+			}
+			n := copy(raw[filled:], avail)
+			filled += n
+			co += n
+			if co >= len(chunks[ci]) {
+				ci++
+				co = 0
+			}
+		}
+		if filled == 0 {
+			break
+		}
+		encLen := base64.StdEncoding.EncodedLen(filled)
+		base64.StdEncoding.Encode(b64[:encLen], raw[:filled])
+		if string(b64[:encLen]) != want[b64Off:b64Off+encLen] {
+			return false
+		}
+		b64Off += encLen
+	}
+	return b64Off == len(want)
+}
+
 // sentRequest is what a connection sent for one exchange, in the pieces its
-// reads returned, and those pieces joined, made once when first asked.
+// reads returned.
 type sentRequest struct {
 	pieces [][]byte
 	total  int
-	joined []byte
 }
 
 func newSentRequest(pieces [][]byte) *sentRequest {
@@ -486,61 +633,14 @@ func newSentRequest(pieces [][]byte) *sentRequest {
 	return r
 }
 
-func (r *sentRequest) bytes() []byte {
-	if r.joined == nil {
-		if len(r.pieces) == 1 {
-			r.joined = r.pieces[0]
-		} else {
-			r.joined = bytes.Join(r.pieces, nil)
-		}
-	}
-	return r.joined
-}
-
-// cutLikeRecorded returns the request's bytes cut where recorded's pieces
-// end, to be compared with them piece by piece. nil when the request is not
-// as long as the recording (it cannot be the same bytes), when a recorded
-// piece's length is unknown, or when the request's pieces already end where
-// the recording's do (compared as they are).
-//
-// A noisy recorded piece is cut at its recorded (obfuscated) length: an
-// obfuscation that changed a piece's length leaves the recording to be
-// compared piece by piece only, as before.
-func (r *sentRequest) cutLikeRecorded(recorded []models.Payload) [][]byte {
-	if len(recorded) == 0 {
-		return nil
-	}
-	sum, aligned := 0, len(recorded) == len(r.pieces)
-	for i, p := range recorded {
-		n := recordedPieceLen(p)
-		if n < 0 {
-			return nil
-		}
-		sum += n
-		aligned = aligned && n == len(r.pieces[i])
-	}
-	if aligned || sum != r.total {
-		return nil
-	}
-	b := r.bytes()
-	out := make([][]byte, len(recorded))
-	off := 0
-	for i, p := range recorded {
-		n := recordedPieceLen(p)
-		out[i] = b[off : off+n]
-		off += n
-	}
-	return out
-}
-
 // recordedPieceLen is how many bytes a recorded request piece holds: its
 // data's length for a piece kept as text (models.String), the length its
 // base64 decodes to for any other (encodePayload; the replay decodes a
 // response piece the same way). -1 when that data is not base64 of a whole
 // number of bytes, or the piece holds no message. A piece holding more than
 // one message is cut at its first's length, as before: under exact serving
-// the piece cut there is then refused (isRecordedBytes), and with the switch
-// off it is compared with that first message, so switch-off is unchanged.
+// the piece cut there is then refused (isRecordedBytesChunks), and with the
+// switch off it is compared with that first message, so switch-off is unchanged.
 func recordedPieceLen(p models.Payload) int {
 	if len(p.Message) == 0 {
 		return -1
@@ -563,19 +663,19 @@ func recordedPieceLen(p models.Payload) int {
 	return n
 }
 
-// similarPieces is reqBuffs in pieces as many as recorded's, to be compared
-// with them piece by piece for a similarity: reqBuffs as they were read, or,
-// for a recording the old read loop made, as it would have read them
-// (coalescedLikeOldReads, made once into *old). nil when neither has as many
-// pieces. Unlike an exact match (cutLikeRecorded), a similarity never cuts the
-// bytes where a recording's pieces end: a recording in other pieces than
-// either is compared with no request it was not compared with before.
-func similarPieces(recorded []models.Payload, reqBuffs [][]byte, old *[][]byte) [][]byte {
+// similarPieceSpans returns reqBuffs grouped into piece spans matching
+// recorded's count without bytes.Join: either one span per read chunk, or
+// grouped as the old read loop coalesced full ReadChunkSize reads.
+func similarPieceSpans(recorded []models.Payload, reqBuffs [][]byte, old *[][][]byte) [][][]byte {
 	if len(recorded) == len(reqBuffs) {
-		return reqBuffs
+		out := make([][][]byte, len(reqBuffs))
+		for i := range reqBuffs {
+			out[i] = reqBuffs[i : i+1]
+		}
+		return out
 	}
 	if *old == nil {
-		*old = coalescedLikeOldReads(reqBuffs)
+		*old = coalescedSpansLikeOldReads(reqBuffs)
 	}
 	if len(recorded) == len(*old) {
 		return *old
@@ -583,23 +683,16 @@ func similarPieces(recorded []models.Payload, reqBuffs [][]byte, old *[][]byte) 
 	return nil
 }
 
-// coalescedLikeOldReads is pieces as the old read loop would have returned
-// them, for the similarity of a recording it made. It read on while a read
-// filled its buffer, so what had arrived together came back as one piece; a
-// read now returns at most pUtil.ReadChunkSize, and a piece that long is
-// joined with the pieces after it, up to and with the first shorter one.
-func coalescedLikeOldReads(pieces [][]byte) [][]byte {
-	out := make([][]byte, 0, len(pieces))
+// coalescedSpansLikeOldReads groups pieces as the old read loop coalesced
+// contiguous full ReadChunkSize reads, returning slice views with zero bytes.Join.
+func coalescedSpansLikeOldReads(pieces [][]byte) [][][]byte {
+	out := make([][][]byte, 0, len(pieces))
 	for i := 0; i < len(pieces); {
 		j := i
 		for j < len(pieces)-1 && len(pieces[j]) == pUtil.ReadChunkSize {
 			j++
 		}
-		if j == i {
-			out = append(out, pieces[i])
-		} else {
-			out = append(out, bytes.Join(pieces[i:j+1], nil))
-		}
+		out = append(out, pieces[i:j+1])
 		i = j + 1
 	}
 	return out

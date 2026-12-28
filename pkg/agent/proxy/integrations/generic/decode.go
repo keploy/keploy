@@ -34,6 +34,13 @@ const quietWindow = 10 * time.Millisecond
 // without bound.
 const readOnLimit = 64 * pUtil.ReadChunkSize
 
+// Package-private hooks overridden only by deterministic framing tests so
+// framing can be verified without real-time sleeps.
+var (
+	nowFn         = time.Now
+	unreadBytesFn = pUtil.UnreadBytes
+)
+
 // decodeGeneric answers the client's requests from the mocks, on a goroutine,
 // and returns only once that goroutine has returned, ctx's end included: then
 // its read or write of clientConn is ended (pUtil.InterruptOnDone), and it is
@@ -64,167 +71,196 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 	go func(errCh chan error, genericRequests [][]byte) {
 		defer close(errCh)
 		defer integrations.RecoverIntoCtx(ctx, logger, clientConn, nil, errCh)
+		// carry holds bytes cut from the previous round's decision point so
+		// the next round begins with them; carryTimes holds their arrival
+		// timestamps so the next round's quietWindow is measured from their
+		// arrival. connEOF persists once the client connection yields io.EOF
+		// so carried rounds never touch SetReadDeadline or ReadBytes again.
+		var carry [][]byte
+		var carryTimes []time.Time
+		connEOF := false
 		for {
-			// Since protocol packets have to be parsed for checking stream end,
-			// clientConnection have deadline for read to determine the end of stream.
-			// The round waits one window from its start for a request.
-			start := time.Now()
-			deadline := start.Add(quietWindow)
-			err := clientConn.SetReadDeadline(deadline)
-			if err != nil {
-				utils.LogError(logger, err, "failed to set the read deadline for the client conn")
-				return
-			}
-			// first is when the parser read the request's first bytes: the
-			// round's start for a round that begins with them (reqBuf), and
-			// zero until they come.
+			start := nowFn()
+			var chunkTimes []time.Time
 			var first time.Time
-			if begun {
-				first, begun = start, false
-			}
-			// looked: the parser looked, past the request's window, at what
-			// the socket under clientConn holds unread; lookTotal is what
-			// it held then, and left is what of that the socket has still
-			// to give, in the socket's bytes.
-			// drained: the socket has given it all, and the parser reads,
-			// without waiting, what a layer above the socket still holds.
-			// readOn: what the reads past the look returned.
-			looked, left, drained, readOn := false, int64(0), false, 0
-			var lookTotal int64
-
-			// To read the stream of request packets from the client. The
-			// connection's end is its EOF, which ReadBytes returns at the
-			// read that gets it.
-			ended := false
-			for {
-				// Past the look, a read is counted at the socket: what it
-				// holds unread before the read less what it holds after.
-				// Through TLS, or a buffered reader, a read returns bytes in
-				// other units than it takes from the socket (a record's
-				// plaintext, or what a layer read ahead), so what it returned
-				// says nothing of what the socket gave. What arrives as the
-				// read takes is not counted as taken, so left can only fall
-				// short of what the socket gave: the parser never stops
-				// short of what it held at the look.
-				var before int64
-				if looked {
-					before = pUtil.UnreadBytes(clientConn)
+			hasCarry := len(carry) > 0
+			if hasCarry {
+				genericRequests = carry
+				chunkTimes = carryTimes
+				carry = nil
+				carryTimes = nil
+				first = chunkTimes[0]
+				if !holding {
+					release, holding = integrations.HoldRequest(ctx), true
 				}
-				buffer, err := pUtil.ReadBytes(ctx, logger, clientConn)
-				netErr, isNet := err.(net.Error)
-				timeout := isNet && netErr.Timeout()
-				atEOF := errors.Is(err, io.EOF) || (err != nil && err.Error() == "EOF")
-				if err != nil && !timeout && !atEOF {
-					utils.LogError(logger, err, "failed to read the request message in proxy for generic dependency")
+				begun = false
+			} else if begun {
+				first, begun = start, false
+				chunkTimes = []time.Time{start}
+			}
+
+			// When connEOF is already true, skip reading clientConn entirely
+			// (zero SetReadDeadline / ReadBytes calls after EOF) and process
+			// any carried bytes directly at the decision point.
+			if !connEOF {
+				// Since protocol packets have to be parsed for checking stream end,
+				// clientConnection has a deadline for read to determine end of stream.
+				// A fresh round waits one window from its start; a carried round
+				// measures its window from the carried bytes' arrival (carryAt+quietWindow).
+				deadline := start.Add(quietWindow)
+				if hasCarry {
+					deadline = first.Add(quietWindow)
+				}
+				err := clientConn.SetReadDeadline(deadline)
+				if err != nil {
+					utils.LogError(logger, err, "failed to set the read deadline for the client conn")
 					return
 				}
-				// What a read returned with its deadline's timeout or its EOF
-				// is a request: a request as long as the read buffer (or a
-				// multiple) comes back with the next read's timeout, and one
-				// a close follows at once (a TLS 1.2 close_notify, or a full
-				// buffer's next read) with its EOF. Any other error has
-				// returned above.
-				if len(buffer) > 0 {
-					if !holding {
-						release, holding = integrations.HoldRequest(ctx), true
+				// looked: the parser looked, past the request's window, at what
+				// the socket under clientConn holds unread; lookTotal is what
+				// it held then, and left is what of that the socket has still
+				// to give, in the socket's bytes.
+				// drained: the socket has given it all, and the parser reads,
+				// without waiting, what a layer above the socket still holds.
+				// readOn: what the reads past the look returned.
+				looked, left, drained, readOn := false, int64(0), false, 0
+				var lookTotal int64
+
+				// To read the stream of request packets from the client. The
+				// connection's end is its EOF, which ReadBytes returns at the
+				// read that gets it.
+				for {
+					// Past the look, a read is counted at the socket: what it
+					// holds unread before the read less what it holds after.
+					// Through TLS, or a buffered reader, a read returns bytes in
+					// other units than it takes from the socket (a record's
+					// plaintext, or what a layer read ahead), so what it returned
+					// says nothing of what the socket gave. What arrives as the
+					// read takes is not counted as taken, so left can only fall
+					// short of what the socket gave: the parser never stops
+					// short of what it held at the look.
+					var before int64
+					if looked {
+						before = unreadBytesFn(clientConn)
 					}
-					genericRequests = append(genericRequests, buffer)
-					if first.IsZero() {
-						first = time.Now()
+					buffer, err := pUtil.ReadBytes(ctx, logger, clientConn)
+					netErr, isNet := err.(net.Error)
+					timeout := isNet && netErr.Timeout()
+					atEOF := errors.Is(err, io.EOF) || (err != nil && err.Error() == "EOF")
+					if err != nil && !timeout && !atEOF {
+						utils.LogError(logger, err, "failed to read the request message in proxy for generic dependency")
+						return
 					}
-				}
-				if atEOF {
-					logger.Debug("the client closed the generic connection")
-					ended = true
-					break
-				}
-				if looked {
-					if readOn += len(buffer); int64(readOn) >= lookTotal+readOnLimit {
-						logger.Warn("a generic request's bytes never paused once its window had passed: the client wrote into the connection as fast as the proxy read it, so the request ends here, after the most the proxy reads past its window, and is matched as read",
-							zap.Any("client", clientConn.RemoteAddr()),
-							zap.Int("bytesReadPastWindow", readOn))
+					// What a read returned with its deadline's timeout or its EOF
+					// is a request: a request as long as the read buffer (or a
+					// multiple) comes back with the next read's timeout, and one
+					// a close follows at once (a TLS 1.2 close_notify, or a full
+					// buffer's next read) with its EOF. Any other error has
+					// returned above.
+					if len(buffer) > 0 {
+						if !holding {
+							release, holding = integrations.HoldRequest(ctx), true
+						}
+						now := nowFn()
+						genericRequests = append(genericRequests, buffer)
+						chunkTimes = append(chunkTimes, now)
+						if first.IsZero() {
+							first = now
+						}
+					}
+					if atEOF {
+						logger.Debug("the client closed the generic connection")
+						connEOF = true
 						break
 					}
-				}
-				// Draining reads have a deadline that has passed: each gives
-				// what a layer above the socket holds whole (a TLS record,
-				// a buffered reader's bytes), and the first that would read
-				// the socket times out at once.
-				if drained {
-					if timeout {
-						break
+					if looked {
+						if readOn += len(buffer); int64(readOn) >= lookTotal+readOnLimit {
+							logger.Warn("a generic request's bytes never paused once its window had passed: the client wrote into the connection as fast as the proxy read it, so the request ends here, after the most the proxy reads past its window, and is matched as read",
+								zap.Any("client", clientConn.RemoteAddr()),
+								zap.Int("bytesReadPastWindow", readOn))
+							break
+						}
 					}
-					continue
-				}
-				if looked {
-					if took := before - pUtil.UnreadBytes(clientConn); took > 0 {
-						left -= took
-					}
-					// The socket has given what it held at the look. The
-					// layers above it may hold some of it (a TLS layer reads
-					// ahead of its record): read without waiting.
-					if left <= 0 {
-						drained = true
-						if err := clientConn.SetReadDeadline(time.Unix(1, 0)); err != nil {
-							utils.LogError(logger, err, "failed to set the read deadline for the client conn")
-							return
+					// Draining reads have a deadline that has passed: each gives
+					// what a layer above the socket holds whole (a TLS record,
+					// a buffered reader's bytes), and the first that would read
+					// the socket times out at once.
+					if drained {
+						if timeout {
+							break
 						}
 						continue
 					}
-				}
-				// A deadline that passed before the request's window did
-				// (one window from its first bytes, as the parser read
-				// them) is not the request's end: the bytes came late in
-				// the round, or the parser was held past the deadline
-				// while the rest sat in the socket, and a read whose
-				// deadline passed returns its timeout without reading what
-				// the socket holds. The parser reads on to the window's
-				// end.
-				if timeout && deadline.Before(first.Add(quietWindow)) {
-					deadline = first.Add(quietWindow)
-					if err := clientConn.SetReadDeadline(deadline); err != nil {
-						utils.LogError(logger, err, "failed to set the read deadline for the client conn")
-						return
-					}
-					continue
-				}
-				// Past the window, the bytes the socket holds unread came
-				// before the parser looked: a parser held past the window's
-				// deadline too, between two reads, would have cut the
-				// request there. They are the request's: the parser reads
-				// on until the socket has given as many bytes as it held at
-				// its first look, each read with a deadline one window from
-				// when it is set, so a read held past one reads on while the
-				// socket still holds some, and one that finds the socket
-				// empty at its deadline ends the request. A read times out
-				// only once no layer above the socket holds anything whole
-				// to give, so what the socket holds is all there is to read.
-				// It looks once, so a request whose bytes never pause still
-				// ends: once the socket has given what it held then (less
-				// what arrived as each read took), or, for a sender that
-				// refills the socket as each read takes, at readOnLimit
-				// beyond what the socket held at the look.
-				if timeout && !first.IsZero() {
-					if unread := pUtil.UnreadBytes(clientConn); unread > 0 {
-						if !looked {
-							looked, left, lookTotal = true, unread, unread
+					if looked {
+						if took := before - unreadBytesFn(clientConn); took > 0 {
+							left -= took
 						}
-						deadline = time.Now().Add(quietWindow)
+						// The socket has given what it held at the look. The
+						// layers above it may hold some of it (a TLS layer reads
+						// ahead of its record): read without waiting.
+						if left <= 0 {
+							drained = true
+							if err := clientConn.SetReadDeadline(time.Unix(1, 0)); err != nil {
+								utils.LogError(logger, err, "failed to set the read deadline for the client conn")
+								return
+							}
+							continue
+						}
+					}
+					// A deadline that passed before the request's window did
+					// (one window from its first bytes, as the parser read
+					// them) is not the request's end: the bytes came late in
+					// the round, or the parser was held past the deadline
+					// while the rest sat in the socket, and a read whose
+					// deadline passed returns its timeout without reading what
+					// the socket holds. The parser reads on to the window's
+					// end.
+					if timeout && !first.IsZero() && deadline.Before(first.Add(quietWindow)) {
+						deadline = first.Add(quietWindow)
 						if err := clientConn.SetReadDeadline(deadline); err != nil {
 							utils.LogError(logger, err, "failed to set the read deadline for the client conn")
 							return
 						}
 						continue
 					}
-				}
-				if timeout {
-					logger.Debug("the timeout for the client read in generic")
-					break
+					// Past the window, the bytes the socket holds unread came
+					// before the parser looked: a parser held past the window's
+					// deadline too, between two reads, would have cut the
+					// request there. They are the request's: the parser reads
+					// on until the socket has given as many bytes as it held at
+					// its first look, each read with a deadline one window from
+					// when it is set, so a read held past one reads on while the
+					// socket still holds some, and one that finds the socket
+					// empty at its deadline ends the request. A read times out
+					// only once no layer above the socket holds anything whole
+					// to give, so what the socket holds is all there is to read.
+					// It looks once, so a request whose bytes never pause still
+					// ends: once the socket has given what it held then (less
+					// what arrived as each read took), or, for a sender that
+					// refills the socket as each read takes, at readOnLimit
+					// beyond what the socket held at the look.
+					if timeout && !first.IsZero() {
+						if unread := unreadBytesFn(clientConn); unread > 0 {
+							if !looked {
+								looked, left, lookTotal = true, unread, unread
+							}
+							deadline = nowFn().Add(quietWindow)
+							if err := clientConn.SetReadDeadline(deadline); err != nil {
+								utils.LogError(logger, err, "failed to set the read deadline for the client conn")
+								return
+							}
+							continue
+						}
+					}
+					if timeout {
+						logger.Debug("the timeout for the client read in generic")
+						break
+					}
 				}
 			}
 
 			if len(genericRequests) == 0 {
-				if ended {
+				if connEOF {
 					logger.Debug("the application closed the generic connection")
 					return
 				}
@@ -232,15 +268,38 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 				continue
 			}
 
-			// The request's first read of the round, before the matcher
-			// reads the store: a miss's lookup of an exchange made
-			// elsewhere is asked of it (notOwnedExchange).
+			// The request's first read of the round, before the matcher or
+			// decision-point cut reads the store: a miss's lookup of an
+			// exchange made elsewhere is asked of it (notOwnedExchange).
 			call := integrations.MarkCallRound(mockDb)
-			// The matcher and the miss read the store held to that read's
-			// staging (integrations.HoldToRound): once the replay stages
-			// another set, the request finds nothing of it to be answered
-			// with, nor compared with, and misses saying so.
+			// The decision-point cut, matcher, and miss all read the store
+			// held to that read's staging (integrations.HoldToRound): once the
+			// replay stages another set, the request sees nothing of it and
+			// misses saying so (and an unheld store fails closed).
 			db, _ := integrations.HoldToRound(mockDb, call)
+
+			// Single decision-point cut rule (evaluated after the read loop so
+			// reading adds zero per-chunk overhead relative to origin/main):
+			//   - Evidence: if a recorded request ended at lastEnd < L and the
+			//     remaining bytes [lastEnd:L) form an exact complete recording
+			//     (or chain of exact complete recordings), cut at lastEnd and
+			//     carry [lastEnd:L) with byte lastEnd's read timestamp.
+			//   - Otherwise keep all L bytes (identical to origin/main).
+			total := totalBytes(genericRequests)
+			if b0, ok := chunkByteAt(genericRequests, 0); ok {
+				if primary := newPrefixTrackerFromDb(db); primary.hasShorterMatchingFirstByte(total, b0) {
+					for _, ch := range genericRequests {
+						primary.Feed(ch)
+						if primary.fed > 0 && len(primary.live) == 0 {
+							break
+						}
+					}
+					if primary.lastEnd > 0 && primary.lastEnd < total &&
+						isCompleteChain(genericRequests, primary.lastEnd, total, primary.specs) {
+						genericRequests, carry, carryTimes = cutChunks(genericRequests, chunkTimes, primary.lastEnd)
+					}
+				}
+			}
 			// An exchange one of the open test's own recordings is, byte for
 			// byte (extraCall's reading), answered or not, is read with the
 			// set's background hidden once the background is about to answer
@@ -337,12 +396,16 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 				}
 			}
 
-			// Answered: no request is held until the next one is read.
-			release()
-			holding = false
+			// Answered: release HoldRequest only when no carried bytes remain
+			// for the next round, so held never dips to 0 between pipelined
+			// requests already read from clientConn.
+			if len(carry) == 0 {
+				release()
+				holding = false
+			}
 			// Clear the genericRequests buffer for the next dependency call
 			genericRequests = [][]byte{}
-			if ended {
+			if connEOF && len(carry) == 0 {
 				return
 			}
 			logger.Debug("the genericRequests after the iteration", zap.Int("length", len(genericRequests)))

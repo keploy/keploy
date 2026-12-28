@@ -78,11 +78,15 @@ func TestAPreBoundProxyListenerIsMarkedForTheHooksCount(t *testing.T) {
 	if got := uint32(p.Listener.Addr().(*net.TCPAddr).Port); got != pb.ProxyPort || p.Port != pb.ProxyPort {
 		t.Fatalf("the proxy listens on %d (Port %d); want the pre-bound %d", got, p.Port, pb.ProxyPort)
 	}
-	if m := c.markCount(); m != 1 {
-		t.Fatalf("the hooks were asked to mark the pre-bound listener %d times; want once", m)
+	wantMarks := len(pb.ProxyTargets)
+	if wantMarks == 0 {
+		wantMarks = 1
 	}
-	if n, err := p.Accepted(); err != nil || n != 1 {
-		t.Fatalf("Accepted() after the start = %d, %v; want the canary's 1", n, err)
+	if m := c.markCount(); m != wantMarks {
+		t.Fatalf("the hooks were asked to mark the pre-bound listener %d times; want %d", m, wantMarks)
+	}
+	if n, err := p.Accepted(); err != nil || n != uint64(wantMarks) {
+		t.Fatalf("Accepted() after the start = %d, %v; want the canary's %d", n, err, wantMarks)
 	}
 	if !p.CountedFromStart() {
 		t.Fatal("the proxy started on a pre-bound listener is not counted from its start")

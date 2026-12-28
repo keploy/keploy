@@ -5,7 +5,7 @@ package proxy
 import (
 	"net/netip"
 
-	"golang.org/x/sys/unix"
+	"go.keploy.io/server/v3/utils/bindaddr"
 )
 
 // probeIPv6Port binds [addr]:port with IPV6_V6ONLY, as Go's listeners do with
@@ -15,16 +15,5 @@ import (
 // for addr ::), which keploy's IPv4 forwarder's own bind does not find. It
 // never listens, so no call can reach it.
 func probeIPv6Port(addr netip.Addr, port uint16) error {
-	fd, err := unix.Socket(unix.AF_INET6, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = unix.Close(fd) }()
-	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1); err != nil {
-		return err
-	}
-	if err := unix.SetsockoptInt(fd, unix.IPPROTO_IPV6, unix.IPV6_V6ONLY, 1); err != nil {
-		return err
-	}
-	return unix.Bind(fd, &unix.SockaddrInet6{Port: int(port), Addr: addr.As16()})
+	return bindaddr.ProbeIPv6Port(addr, port)
 }

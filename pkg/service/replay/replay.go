@@ -1676,6 +1676,7 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 					// connection, or as its tests ran), and its hooks are
 					// told so, and why, as those of a set that ends the
 					// run on its status are. A user's stop is no halt.
+					r.reportDB.ClearTestCaseResults(ctx, testRunID, testSet)
 					if exit := keptAppExit(ctx); exit != (models.AppError{}) {
 						if hookErr := r.hookImpl.AfterTestSetRun(WithSetHaltAppLogs(WithSetHalt(ctx, stopReason), exit.AppLogs), testSet, false); hookErr != nil {
 							utils.LogError(r.logger, hookErr, "failed to execute after test set run hook", zap.String("testSet", testSet))
@@ -1709,6 +1710,7 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 				}
 				stopReason = fmt.Sprintf("failed to run test set: %v", err)
 				utils.LogError(r.logger, err, stopReason)
+				r.reportDB.ClearTestCaseResults(ctx, testRunID, testSet)
 				// Wrapped, not rebuilt from stopReason: a caller tells an
 				// agent too old for the mock stream by its cause
 				// (models.ErrAgentPredatesMockStream).
@@ -1750,6 +1752,7 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 				// verdict tested nothing, and exits 128+N, and under the
 				// switch so does any run stopped before its verdict
 				// (armStoppedRunExitCode).
+				r.reportDB.ClearTestCaseResults(ctx, testRunID, testSet)
 				return nil
 			case models.TestSetStatusFailed:
 				testSetResult = false
@@ -1907,6 +1910,12 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 			r.config.Test.MaxFailAttempts--
 			attempt = 0
 		}
+
+		// The set's report is already written to disk and flaky / --must-pass
+		// checks are done; drop the in-memory TestResult slice so the next set
+		// and end-of-run hooks (AfterTestRun in native mode) do not keep every
+		// test body live in reportDB.
+		r.reportDB.ClearTestCaseResults(ctx, testRunID, testSet)
 
 		// A set the run's stop names (setStops: its application exited, or
 		// its internal error stopped the run) has its hooks told it halted,
@@ -3166,20 +3175,11 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			}
 		}
 		// Get all mocks for mapping-based filtering
-		filtered, unfiltered, payloads, lookup, skipped, whole, err := r.loadTestSetMocks(ctx, testSetID, mocksThatHaveMappings, mocksWeNeed)
+		filtered, unfiltered, payloads, lookup, skipped, err := r.loadTestSetMocks(ctx, testSetID, mocksThatHaveMappings, mocksWeNeed)
 		if err != nil {
 			return nil, nil, err
 		}
 		filtered, unfiltered = models.ServeWorkerScopeAsSession(filtered, unfiltered, workerRuleMocks, curatedMocks)
-		// A per-test read the recording proves stable (the same read
-		// answered alike in several tests or on several connections, or one
-		// its parser says cannot change, such as a database catalog read a
-		// recorder before the parser knew it stated per-test) is served to
-		// every test: the test that first sends it at replay need not be
-		// the one that recorded it. Decided from the recording, once,
-		// before the first test runs; not under the proven switch, where a
-		// test is answered only from what it owns.
-		filtered, unfiltered = models.ServeStableReadsAsSession(filtered, unfiltered, whole.perTest, whole.session, recordedTestWindows(testCases))
 		if fromWindows {
 			expectedTestMockMappings, workerScope, conc = r.windowOwnershipOf(testSetID, testCases, windowsWhy, skipped.windowed, filtered, unfiltered)
 		}
@@ -3202,6 +3202,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		if err := r.instrumentation.StoreMocks(ctx, filtered, unfiltered); err != nil {
 			utils.LogError(r.logger, err, "failed to store mocks on agent")
 			return nil, nil, err
+		}
+		if obs, ok := r.hookImpl.(MocksStoredHook); ok {
+			obs.AfterMocksStored(ctx, testSetID)
 		}
 		perTestRegion = pkg.PerTestRegion(filtered)
 		if r.exactServing() {
@@ -8688,7 +8691,7 @@ func (r *Replayer) getTestSetMocks(ctx context.Context, reader pkg.TestSetMocksR
 // skipped is the documents of the mock file the store's decoders skipped
 // (models.TestSetMocks Skipped and SkippedWindowed); none from a store that
 // reads one pool per call.
-func (r *Replayer) loadTestSetMocks(ctx context.Context, testSetID string, mocksThatHaveMappings map[string]bool, mocksWeNeed map[string]bool) (filtered, unfiltered []*models.Mock, payloads models.PayloadSource, lookup map[string]mockDisplayInfo, skipped skippedDocs, whole wholeSetMocks, err error) {
+func (r *Replayer) loadTestSetMocks(ctx context.Context, testSetID string, mocksThatHaveMappings map[string]bool, mocksWeNeed map[string]bool) (filtered, unfiltered []*models.Mock, payloads models.PayloadSource, lookup map[string]mockDisplayInfo, skipped skippedDocs, err error) {
 	var set models.TestSetMocks
 	switch reader := r.mockDB.(type) {
 	case pkg.TestSetMockIndexReader:
@@ -8698,7 +8701,7 @@ func (r *Replayer) loadTestSetMocks(ctx context.Context, testSetID string, mocks
 	default:
 		filtered, unfiltered, err = r.GetMocks(ctx, testSetID, models.BaseTime, time.Now(), mocksThatHaveMappings, mocksWeNeed)
 		if err != nil {
-			return nil, nil, nil, nil, skippedDocs{}, wholeSetMocks{}, err
+			return nil, nil, nil, nil, skippedDocs{}, err
 		}
 		allSession := unfiltered
 		if len(mocksThatHaveMappings) > 0 {
@@ -8709,23 +8712,14 @@ func (r *Replayer) loadTestSetMocks(ctx context.Context, testSetID string, mocks
 				allSession = nil
 			}
 		}
-		// No store-wide per-test pool: the evidence is what the run loads.
-		return filtered, unfiltered, nil, newMockLookup(filtered, allSession), skippedDocs{}, wholeSetMocks{session: allSession}, nil
+		return filtered, unfiltered, nil, newMockLookup(filtered, allSession), skippedDocs{}, nil
 	}
 	if err != nil {
 		// The pass that failed is the one the per-test pool was read in.
 		utils.LogError(r.logger, err, "failed to get filtered mocks")
-		return nil, nil, nil, nil, skippedDocs{}, wholeSetMocks{}, err
+		return nil, nil, nil, nil, skippedDocs{}, err
 	}
-	return set.Filtered, set.Unfiltered, set.Payloads, newMockLookup(set.AllPerTest, set.AllSession), skippedDocs{kinds: set.Skipped, windowed: set.SkippedWindowed}, wholeSetMocks{perTest: set.AllPerTest, session: set.AllSession}, nil
-}
-
-// wholeSetMocks is a test set's per-test and session mocks before the
-// mapping prune left any out of the run's pools, nil for a pool the store
-// does not read whole: what models.ServeStableReadsAsSession reads its
-// evidence from.
-type wholeSetMocks struct {
-	perTest, session []*models.Mock
+	return set.Filtered, set.Unfiltered, set.Payloads, newMockLookup(set.AllPerTest, set.AllSession), skippedDocs{kinds: set.Skipped, windowed: set.SkippedWindowed}, nil
 }
 
 // errWholeSetMockMutator refuses a run whose hooks still implement
@@ -9445,6 +9439,9 @@ func (r *Replayer) ensureAgentHoldsStoredMocks(ctx context.Context, testRunID, t
 		}
 		return fmt.Errorf("keploy-agent was replaced during the docker compose bring-up and re-registering test set %q's mocks failed at StoreMocks: %w", testSetID, err)
 	}
+	if obs, ok := r.hookImpl.(MocksStoredHook); ok {
+		obs.AfterMocksStored(ctx, testSetID)
+	}
 	if err := r.SendMockFilterParamsToAgent(ctx, []string{}, models.BaseTime, time.Now(), totalConsumedMocks, pkg.PerTestRegion(filteredMocks), useMappingBased, r.recordedSetShape(ctx, testSetID, testCases), nil); err != nil {
 		if exitErr := r.appExitFailure(ctx, testSetID, err); exitErr != nil {
 			return exitErr
@@ -9540,8 +9537,20 @@ func (r *Replayer) showAppLogs(appLogs string) {
 	_ = w.Flush()
 }
 
+type reportStreamReader interface {
+	StreamReport(ctx context.Context, testRunID string, testSetID string, onTest func(*models.TestResult) error) (*models.TestReport, error)
+}
+
 func (r *Replayer) GetTestSetStatus(ctx context.Context, testRunID string, testSetID string) (models.TestSetStatus, error) {
-	testReport, err := r.reportDB.GetReport(ctx, testRunID, testSetID)
+	var (
+		testReport *models.TestReport
+		err        error
+	)
+	if sr, ok := r.reportDB.(reportStreamReader); ok {
+		testReport, err = sr.StreamReport(ctx, testRunID, testSetID, func(*models.TestResult) error { return nil })
+	} else {
+		testReport, err = r.reportDB.GetReport(ctx, testRunID, testSetID)
+	}
 	if err != nil {
 		return models.TestSetStatusFailed, fmt.Errorf("failed to get report: %w", err)
 	}
@@ -9596,8 +9605,17 @@ func (r *Replayer) EnvRewrites() []models.EnvRewrite {
 	return *p
 }
 
+// addProtobufText puts in res the test's protobuf bodies as text, for its
+// report. tc is the test case as sent, live the answer as reported.
+func (r *Replayer) addProtobufText(res *models.Result, tc *models.TestCase, live *models.HTTPResp) {
+	if res != nil { // nil only while a panic of the matcher's passes
+		res.ProtobufText = httpMatcher.ProtobufText(&tc.HTTPReq, &tc.HTTPResp, live)
+	}
+}
+
 // compareHTTPResp is CompareHTTPResp with the matcher's options added.
-func (r *Replayer) compareHTTPResp(tc *models.TestCase, actualResponse *models.HTTPResp, testSetID string, emitFailureLogs bool, opts ...httpMatcher.MatchOption) (bool, *models.Result) {
+func (r *Replayer) compareHTTPResp(tc *models.TestCase, actualResponse *models.HTTPResp, testSetID string, emitFailureLogs bool, opts ...httpMatcher.MatchOption) (_ bool, res *models.Result) {
+	defer func() { r.addProtobufText(res, tc, actualResponse) }()
 	// The matcher's lines, a failure's diff with both bodies among them, on
 	// the run's console alone (Replayer.console), none without one.
 	baseOpts := []httpMatcher.MatchOption{r.autoHeaderNoiseOpt(), httpMatcher.WithConsole(r.console)}
@@ -9624,7 +9642,8 @@ func (r *Replayer) compareHTTPResp(tc *models.TestCase, actualResponse *models.H
 	return pass, result
 }
 
-func (r *Replayer) compareHTTPRespForReplay(tc *models.TestCase, actualResponse *models.HTTPResp, testSetID string, emitFailureLogs bool, opts ...httpMatcher.MatchOption) (bool, *models.Result) {
+func (r *Replayer) compareHTTPRespForReplay(tc *models.TestCase, actualResponse *models.HTTPResp, testSetID string, emitFailureLogs bool, opts ...httpMatcher.MatchOption) (_ bool, res *models.Result) {
+	defer func() { r.addProtobufText(res, tc, actualResponse) }()
 	// On the run's console alone, as compareHTTPResp's.
 	baseOpts := []httpMatcher.MatchOption{r.autoHeaderNoiseOpt(), httpMatcher.WithConsole(r.console)}
 	if rw := r.EnvRewrites(); len(rw) > 0 {
@@ -9650,6 +9669,10 @@ func (r *Replayer) compareHTTPRespForReplay(tc *models.TestCase, actualResponse 
 			// The quiet pre-match prints nothing, its pass line included:
 			// print it here, as Match does when it emits its logs.
 			httpMatcher.PrintPassLine(tc, r.logger, opts...)
+			if d := result.FieldDiff(); d != nil {
+				r.logger.Warn("the test case passed, but its protobuf response is not the recorded one",
+					zap.String("testcase", tc.Name), zap.Stringer("difference", d))
+			}
 			normalizeHTTPRespForReport(tc, actualResponse, originalBodySize)
 			return pass, result
 		}
@@ -9845,6 +9868,9 @@ func (r *Replayer) autoPassHTTPResponseSchemaAddition(tc *models.TestCase, actua
 		bodyNoiseForTestCase(tc.Noise, noiseConfig),
 		r.config.Test.IgnoreOrdering,
 	)
+	if assessment == nil { // not JSON: a protobuf body, which Match graded
+		assessment, assessmentErr = result.FailureInfo.Assessment, nil
+	}
 
 	fields := []zap.Field{
 		zap.String("protocol", "http"),
@@ -10846,7 +10872,7 @@ func (r *Replayer) copyFile(srcPath, dstPath string, mode os.FileMode) error {
 		return err
 	}
 
-	dstFile, err := yaml.OpenFileInRecording(r.config.Path, dstPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o666)
+	dstFile, err := yaml.OpenFileInRecording(r.config.Path, dstPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		_ = srcFile.Close()
 		return err
@@ -11286,7 +11312,17 @@ func (r *Replayer) readMockErrors(ctx context.Context, test string) testMisses {
 	// test's end, so an answer recorded after test is written now, with the
 	// proven switch off too (models.WithTestEndRead).
 	calls, err := r.instrumentation.GetMockErrors(models.WithTestEndRead(ctx, test))
-	r.keptInside.add(calls)
+	// Record earlier-set misses in keptInside before takeEarlierSetCalls strips
+	// them from this test's read, and classify them alongside outside-test calls.
+	var earlierCalls []models.UnmatchedCall
+	for _, c := range calls {
+		if c.EarlierSet > 0 {
+			earlierCalls = append(earlierCalls, c)
+		}
+	}
+	if len(earlierCalls) > 0 {
+		r.keptInside.addOutsideTest(earlierCalls)
+	}
 	// A call an earlier set's test made is the run's, not this test's nor
 	// this set's (earlier_set_calls.go).
 	calls = r.takeEarlierSetCalls(calls)
@@ -11294,7 +11330,10 @@ func (r *Replayer) readMockErrors(ctx context.Context, test string) testMisses {
 	// a later test that none answered (its connection ended in this test),
 	// and a call made between the previous test and this one, are the set's,
 	// not this test's (before_set_calls.go).
-	calls = r.setCalls.takeOf(calls, test)
+	var takenOutside []models.UnmatchedCall
+	calls, takenOutside = r.setCalls.takeOfSplit(calls, test)
+	r.keptInside.addOutsideTest(takenOutside)
+	r.keptInside.add(calls)
 	// An answered call is no miss: it is the test's answer (TestResult.Answers).
 	calls, answers := splitAnswers(calls)
 	r.wholeSetIdx.enrichCalls(calls, test) //nolint:contextcheck // models.OnDiskView.Summary does not take a context

@@ -182,9 +182,24 @@ type Agent struct {
 	// subsequent reconnect's HandleIncoming of test cases).
 	//
 	// Guarded by drainMu so SetGracefulShutdown and StartIncomingProxy
-	// can't race on the cancel.
+	// can't race on the cancel. drainDone closes when the active drainer
+	// goroutine exits so StartIncomingProxy can join it before taking over
+	// tcChan and any handoff-buffered test cases.
 	drainCancel context.CancelFunc
+	drainDone   chan struct{}
 	drainMu     sync.Mutex
+
+	// handoffMu guards the bounded recording-handoff buffer populated by the
+	// handoff drainer between an outgoing owner's /agent/graceful-shutdown
+	// (Keploy-Record-Handoff: true) and the successor owner's /agent/incoming
+	// attach. Never acquire drainMu or incomingMu while holding handoffMu.
+	handoffMu       sync.Mutex
+	handoffBuf      []*models.TestCase
+	handoffBytes    int64
+	handoffDropped  uint64
+	handoffMaxCount int
+	handoffMaxBytes int64
+	handoffTTL      time.Duration
 
 	// streamCtx is the request ctx of the latest /agent/incoming stream
 	// passed into StartIncomingProxy. The drainer in SetGracefulShutdown
@@ -544,18 +559,14 @@ func (a *Agent) StartIncomingProxy(ctx context.Context, opts models.IncomingOpti
 	a.tcChan = tc
 	a.incomingMu.Unlock()
 
-	// Cancel any drainer left over from a previous session — without
-	// this, a recorder reconnecting after /agent/graceful-shutdown
-	// would find the previous session's drainer still consuming
-	// tcChan and the new HandleIncoming for-loop would race for /
-	// lose test cases. Cancelling here gives the new session
-	// uncontested ownership of the channel until its own
-	// /agent/graceful-shutdown (which will spawn a fresh drainer).
+	// Cancel any drainer left over from a previous session and wait for it to
+	// exit before returning tc — without this, a recorder reconnecting after
+	// /agent/graceful-shutdown would race with the previous session's drainer
+	// on tcChan or handoffBuf. Joining here gives the new session uncontested
+	// ownership of both the handoff backlog and tcChan until its own
+	// /agent/graceful-shutdown.
 	a.drainMu.Lock()
-	if a.drainCancel != nil {
-		a.drainCancel()
-		a.drainCancel = nil
-	}
+	a.stopDrainerLocked()
 	a.drainMu.Unlock()
 
 	a.logger.Debug("Ingress proxy manager started and is listening for bind events.")
@@ -578,19 +589,28 @@ func (a *Agent) NoteStopBegun(context.Context) error {
 // SetGracefulShutdown sets a flag to indicate the application is shutting down gracefully.
 // When this flag is set, connection errors will be logged as debug instead of error.
 func (a *Agent) SetGracefulShutdown(ctx context.Context) error {
-	a.logger.Debug("Setting graceful shutdown flag on proxy")
-	if v, ok := a.clientMocks.Load(uint64(0)); ok {
-		if st, _ := v.(*ClientMockStorage); st != nil && st.metrics != nil {
-			st.metrics.emitSummaryOnce(a.logger, st)
-		}
-	}
-
 	// Defensive: same misuse case as StartIncomingProxy — a manually-wired
 	// Agent that skipped Setup would crash inside the drainer goroutine on
 	// `<-a.setupCtx.Done()`. Surface as an error so HandleGracefulShutdown
 	// can return 500, matching the no-Warn convention in AGENTS.md.
 	if a.setupCtx == nil {
 		return errors.New("agent setupCtx is not initialized; ensure Setup() was called before SetGracefulShutdown")
+	}
+
+	handoff := models.IsRecordHandoff(ctx)
+	if handoff {
+		if a.logger != nil {
+			a.logger.Debug("Recording owner handoff signaled; buffering tcChan within bounds until successor attaches")
+		}
+	} else {
+		if a.logger != nil {
+			a.logger.Debug("Setting graceful shutdown flag on proxy")
+		}
+		if v, ok := a.clientMocks.Load(uint64(0)); ok {
+			if st, _ := v.(*ClientMockStorage); st != nil && st.metrics != nil {
+				st.metrics.emitSummaryOnce(a.logger, st)
+			}
+		}
 	}
 
 	// The recorder (k8s-proxy / keploy CLI) closes its /agent/incoming
@@ -604,60 +624,77 @@ func (a *Agent) SetGracefulShutdown(ctx context.Context) error {
 	//
 	// Spin up a SESSION-AWARE drainer: it lives only until either the
 	// agent process exits OR the next /agent/incoming stream attaches
-	// (StartIncomingProxy cancels us via drainCancel so the new session
-	// gets uncontested ownership of tcChan).
+	// (StartIncomingProxy cancels and joins us via stopDrainerLocked so the
+	// new session gets uncontested ownership of tcChan and any handoff backlog).
+	// On a recording-owner handoff (models.WithRecordHandoff), the drainer
+	// retains test cases in a bounded buffer (count, bytes, TTL) and counts
+	// overflow/TTL drops via syncMock.NoteNotHandedOn without blocking ingress
+	// and without calling Proxy.SetGracefulShutdown (which would note a
+	// terminal stop and stop packet capture).
 	a.incomingMu.Lock()
 	tc := a.tcChan
 	streamCtx := a.streamCtx
 	a.incomingMu.Unlock()
-	if tc != nil {
-		a.drainMu.Lock()
-		// Cancel any drainer left over from a prior graceful-shutdown
-		// before installing the new one. Without this, repeated
-		// /agent/graceful-shutdown calls would leak goroutines (each
-		// waiting on streamCtx then competing on tcChan).
-		if a.drainCancel != nil {
-			a.drainCancel()
-		}
-		drainCtx, cancel := context.WithCancel(a.setupCtx)
-		a.drainCancel = cancel
-		a.drainMu.Unlock()
 
-		go func() {
-			// Wait for the recorder's /agent/incoming stream to close
-			// before consuming. Otherwise this drainer races with the
-			// HandleIncoming for-loop over the same tc channel and
-			// steals tail-end test cases the recorder hasn't picked
-			// up yet — manifests as test cases silently disappearing
-			// from the last few seconds of a recording.
-			//
-			// Note: `Proxy.SetGracefulShutdown` (called below) does
-			// NOT stop the ingress CaptureHook from producing new
-			// test cases — it only flips an atomic flag that
-			// downgrades connection-error severity in the proxy's
-			// own logs and stops the optional packet-capture
-			// pcap stream. The proxy keeps capturing test traffic
-			// until its ctx is cancelled (process SIGTERM). So
-			// "wait for streamCtx" is the only correct gate: it
-			// guarantees HandleIncoming has stopped reading from
-			// tcChan, and the drainer can take over without
-			// racing.
-			if streamCtx != nil {
-				select {
-				case <-streamCtx.Done():
-				case <-drainCtx.Done():
-					return
+	a.drainMu.Lock()
+	a.stopDrainerLocked()
+	if !handoff {
+		a.clearHandoffBuffer()
+	}
+	if tc != nil {
+		drainCtx, cancel := context.WithCancel(a.setupCtx)
+		done := make(chan struct{})
+		a.drainCancel = cancel
+		a.drainDone = done
+		if handoff {
+			go a.runHandoffDrainer(drainCtx, done, streamCtx, tc)
+		} else {
+			go func() {
+				defer close(done)
+				// Wait for the recorder's /agent/incoming stream to close
+				// before consuming. Otherwise this drainer races with the
+				// HandleIncoming for-loop over the same tc channel and
+				// steals tail-end test cases the recorder hasn't picked
+				// up yet — manifests as test cases silently disappearing
+				// from the last few seconds of a recording.
+				//
+				// Note: `Proxy.SetGracefulShutdown` (called below) does
+				// NOT stop the ingress CaptureHook from producing new
+				// test cases — it only flips an atomic flag that
+				// downgrades connection-error severity in the proxy's
+				// own logs and stops the optional packet-capture
+				// pcap stream. The proxy keeps capturing test traffic
+				// until its ctx is cancelled (process SIGTERM). So
+				// "wait for streamCtx" is the only correct gate: it
+				// guarantees HandleIncoming has stopped reading from
+				// tcChan, and the drainer can take over without
+				// racing.
+				if streamCtx != nil {
+					select {
+					case <-streamCtx.Done():
+					case <-drainCtx.Done():
+						return
+					}
 				}
-			}
-			for {
-				select {
-				case <-drainCtx.Done():
-					return
-				case <-tc:
-					// discard — recording session is over
+				for {
+					select {
+					case <-drainCtx.Done():
+						return
+					case item, ok := <-tc:
+						if !ok {
+							return
+						}
+						// discard — recording session is over
+						discardHandoffUpload(a.logger, item)
+					}
 				}
-			}
-		}()
+			}()
+		}
+	}
+	a.drainMu.Unlock()
+
+	if handoff {
+		return nil
 	}
 
 	// A recording client that drains after its stop (the route marks ctx so)

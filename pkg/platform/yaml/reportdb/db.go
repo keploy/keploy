@@ -4,8 +4,10 @@ package reportdb
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"path/filepath"
 	"strings"
@@ -21,15 +23,6 @@ import (
 	yamlLib "gopkg.in/yaml.v3"
 )
 
-// reportBytes bounds the size of a test-set report keploy reads back: a
-// regular file past it is refused ("larger than the 512 MiB keploy reads"), as
-// a report that is not a regular file is whatever its size. keploy's writer
-// does not keep this bound -- a report holds every test's bodies, with no cap
-// on how many tests a set has -- so a large enough run can write a report its
-// own reads refuse. The largest report keploy wrote on the development
-// machine is 19 MB.
-const reportBytes = 512 << 20
-
 type TestReport struct {
 	tests  map[string]map[string][]models.TestResult
 	m      sync.Mutex
@@ -41,6 +34,10 @@ type TestReport struct {
 	Path   string
 	Name   string
 	Format yaml.Format
+	// MaxItemBytes optionally overrides the per-item byte cap when streaming a
+	// report from disk. Zero falls back to DefaultMaxItemBytes (128 MiB).
+	// Env var KEPLOY_REPORT_MAX_ITEM_BYTES takes precedence when set.
+	MaxItemBytes int64
 }
 
 func New(logger *zap.Logger, reportPath string) *TestReport {
@@ -61,7 +58,20 @@ func (fe *TestReport) ClearTestCaseResults(_ context.Context, testRunID string, 
 	fe.m.Lock()
 	defer fe.m.Unlock()
 
-	fe.tests[testRunID] = make(map[string][]models.TestResult)
+	if testRunID == "" && testSetID == "" {
+		clear(fe.tests)
+		return
+	}
+	if testSetID == "" {
+		delete(fe.tests, testRunID)
+		return
+	}
+	if sets, ok := fe.tests[testRunID]; ok {
+		delete(sets, testSetID)
+		if len(sets) == 0 {
+			delete(fe.tests, testRunID)
+		}
+	}
 }
 
 // recording is the recording the reports folder is in: the root its files are
@@ -96,6 +106,9 @@ func (fe *TestReport) InsertTestCaseResult(_ context.Context, testRunID string, 
 }
 
 func (fe *TestReport) GetTestCaseResults(_ context.Context, testRunID string, testSetID string) ([]models.TestResult, error) {
+	fe.m.Lock()
+	defer fe.m.Unlock()
+
 	testRun, ok := fe.tests[testRunID]
 	if !ok {
 		return []models.TestResult{}, fmt.Errorf("%s found no test results for test report with id: %s", utils.Emoji, testRunID)
@@ -107,40 +120,37 @@ func (fe *TestReport) GetTestCaseResults(_ context.Context, testRunID string, te
 	return testSetResults, nil
 }
 
+// GetReport reads a test-set report from disk by streaming it item-by-item,
+// with no 512 MiB whole-file size cap. Regular-file, recording-containment,
+// size-stability, and per-item bounds are still enforced.
 func (fe *TestReport) GetReport(ctx context.Context, testRunID string, testSetID string) (*models.TestReport, error) {
-	return fe.readReport(ctx, testRunID, testSetID, reportBytes)
+	return fe.readReport(ctx, testRunID, testSetID, 0)
 }
 
-// readReport is GetReport, reading a report of at most limit bytes.
+// readReport is GetReport, optionally bounded to at most limit bytes when
+// limit > 0. When limit <= 0, the report is streamed item-by-item with no
+// whole-file size cap.
 func (fe *TestReport) readReport(ctx context.Context, testRunID string, testSetID string, limit int64) (*models.TestReport, error) {
-	path := filepath.Join(fe.Path, testRunID)
-	reportName := testSetID + "-report"
-	// Auto-detect the report format — `keploy report` keeps working for
-	// reports written by a differently-configured prior run. The report is a
-	// file of the repository keploy runs in, so it is read as a regular file
-	// of at most limit bytes: a cloned repo could otherwise point it at
-	// /dev/zero or a FIFO.
-	data, detected, err := yaml.ReadRecordingFileAnyBounded(ctx, fe.recording(), path, reportName, fe.Format, limit)
+	var tests []models.TestResult
+	head, meta, err := fe.streamReportWithLimit(ctx, testRunID, testSetID, limit, fe.effectiveMaxItemBytes(), func(tc *models.TestResult) error {
+		tests = append(tests, *tc)
+		return nil
+	})
 	if err != nil {
-		utils.LogError(fe.Logger, err, "failed to read the test-set report", zap.String("reportName", reportName), zap.String("session", filepath.Base(path)))
-		return nil, err
+		if head == nil {
+			return nil, err
+		}
+		return head, err
 	}
-
-	var doc models.TestReport
-	if detected == yaml.FormatJSON {
-		err = yaml.UnmarshalGeneric(yaml.FormatJSON, data, &doc)
-	} else {
-		decoder := yamlLib.NewDecoder(bytes.NewReader(data))
-		err = decoder.Decode(&doc)
+	if len(tests) > 0 {
+		head.Tests = tests
+	} else if meta.nonNilEmpty {
+		head.Tests = []models.TestResult{}
 	}
-	if err != nil {
-		return &models.TestReport{}, fmt.Errorf("%s failed to decode the report file. error: %w", utils.Emoji, err)
-	}
-	return &doc, nil
+	return head, nil
 }
 
 func (fe *TestReport) InsertReport(ctx context.Context, testRunID string, testSetID string, testReport *models.TestReport) error {
-
 	reportPath := filepath.Join(fe.Path, testRunID)
 
 	if testReport.Name == "" {
@@ -148,19 +158,13 @@ func (fe *TestReport) InsertReport(ctx context.Context, testRunID string, testSe
 	}
 
 	testReport.CreatedAt = time.Now().Unix()
-	report := sanitizeReportForYAML(*testReport)
 
-	d, err := yaml.MarshalGeneric(fe.Format, &report)
-	if err != nil {
-		return fmt.Errorf("%s failed to marshal report document. error: %s", utils.Emoji, err.Error())
-	}
-
-	data := d
-	if fe.Format == yaml.FormatYAML {
-		data = append([]byte(utils.GetVersionAsComment()), data...)
-	}
-
-	err = yaml.WriteRecordingFileF(ctx, fe.Logger, fe.recording(), reportPath, testReport.Name, data, false, fe.Format)
+	// Stream the report head and each TestResult one at a time through
+	// WriteRecordingFileStreamF so a large set never materializes the full
+	// YAML node tree or full marshaled byte buffer in memory at once.
+	err := yaml.WriteRecordingFileStreamF(ctx, fe.Logger, fe.recording(), reportPath, testReport.Name, fe.Format, func(w io.Writer) error {
+		return writeReportStream(ctx, w, fe.Format, testReport)
+	})
 	if err != nil {
 		utils.LogError(fe.Logger, err, "failed to write the report", zap.String("session", filepath.Base(reportPath)))
 		return err
@@ -168,7 +172,164 @@ func (fe *TestReport) InsertReport(ctx context.Context, testRunID string, testSe
 	return nil
 }
 
-func sanitizeReportForYAML(report models.TestReport) models.TestReport {
+// singleTestYAML wraps one TestResult under the top-level `tests` key so
+// yaml.v3 marshals it at the exact indentation and 80-column wrapping depth
+// that yaml.Marshal(&models.TestReport{...}) uses.
+type singleTestYAML struct {
+	Tests [1]models.TestResult `yaml:"tests"`
+}
+
+func writeReportStream(ctx context.Context, w io.Writer, format yaml.Format, testReport *models.TestReport) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	head := *testReport
+	head.Tests = nil
+	sanitizeHeadForYAML(&head)
+
+	if format == yaml.FormatJSON {
+		return writeReportStreamJSON(ctx, w, &head, testReport.Tests)
+	}
+	return writeReportStreamYAML(ctx, w, format == yaml.FormatYAML, &head, testReport.Tests)
+}
+
+func writeReportStreamYAML(ctx context.Context, w io.Writer, withVersionComment bool, head *models.TestReport, tests []models.TestResult) error {
+	headBytes, err := yamlLib.Marshal(head)
+	if err != nil {
+		return fmt.Errorf("%s failed to marshal report document. error: %s", utils.Emoji, err.Error())
+	}
+	before, after := splitReportYAMLAtTestSet(headBytes)
+
+	if withVersionComment {
+		if _, err := io.WriteString(w, utils.GetVersionAsComment()); err != nil {
+			return err
+		}
+	}
+	if len(before) > 0 {
+		if _, err := w.Write(before); err != nil {
+			return err
+		}
+	}
+	if len(tests) > 0 {
+		if _, err := io.WriteString(w, "tests:\n"); err != nil {
+			return err
+		}
+		var itemWrap singleTestYAML
+		const testsPrefix = "tests:\n"
+		for i := range tests {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			itemWrap.Tests[0] = sanitizeTestForYAML(tests[i])
+			one, merr := yamlLib.Marshal(&itemWrap)
+			if merr != nil {
+				return fmt.Errorf("%s failed to marshal report document. error: %s", utils.Emoji, merr.Error())
+			}
+			if !bytes.HasPrefix(one, []byte(testsPrefix)) {
+				return fmt.Errorf("%s failed to marshal report test item: unexpected YAML header", utils.Emoji)
+			}
+			if _, werr := w.Write(one[len(testsPrefix):]); werr != nil {
+				return werr
+			}
+		}
+	}
+	if len(after) > 0 {
+		if _, err := w.Write(after); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// splitReportYAMLAtTestSet splits a marshaled TestReport YAML document (with
+// Tests == nil) right before the top-level `test_set:` key, which sits
+// immediately after `tests:` in models.TestReport (and has no omitempty).
+func splitReportYAMLAtTestSet(b []byte) (before, after []byte) {
+	if bytes.HasPrefix(b, []byte("test_set:")) {
+		return nil, b
+	}
+	if idx := bytes.Index(b, []byte("\ntest_set:")); idx >= 0 {
+		return b[:idx+1], b[idx+1:]
+	}
+	return b, nil
+}
+
+func writeReportStreamJSON(ctx context.Context, w io.Writer, head *models.TestReport, tests []models.TestResult) error {
+	headBytes, err := json.MarshalIndent(head, "", "  ")
+	if err != nil {
+		return fmt.Errorf("%s failed to marshal report document. error: %s", utils.Emoji, err.Error())
+	}
+	const testsNullMarker = "\n  \"tests\": null,\n"
+	idx := bytes.Index(headBytes, []byte(testsNullMarker))
+	if idx < 0 {
+		return fmt.Errorf("%s failed to locate tests field in marshaled JSON report head", utils.Emoji)
+	}
+	if tests == nil {
+		_, err = w.Write(headBytes)
+		return err
+	}
+	before := headBytes[:idx+1]
+	after := headBytes[idx+len(testsNullMarker):]
+	if len(tests) == 0 {
+		if _, err := w.Write(before); err != nil {
+			return err
+		}
+		if _, err := io.WriteString(w, "  \"tests\": [],\n"); err != nil {
+			return err
+		}
+		_, err = w.Write(after)
+		return err
+	}
+	if _, err := w.Write(before); err != nil {
+		return err
+	}
+	if _, err := io.WriteString(w, "  \"tests\": [\n"); err != nil {
+		return err
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetIndent("    ", "  ")
+	const maxRetainedJSONBuf = 1 << 20
+	for i := range tests {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		item := sanitizeTestForYAML(tests[i])
+		buf.Reset()
+		buf.WriteString("    ")
+		if merr := enc.Encode(&item); merr != nil {
+			return fmt.Errorf("%s failed to marshal report document. error: %s", utils.Emoji, merr.Error())
+		}
+		b := buf.Bytes()
+		if len(b) > 0 && b[len(b)-1] == '\n' {
+			b = b[:len(b)-1]
+		}
+		if _, werr := w.Write(b); werr != nil {
+			return werr
+		}
+		if i+1 < len(tests) {
+			if _, werr := io.WriteString(w, ",\n"); werr != nil {
+				return werr
+			}
+		} else {
+			if _, werr := io.WriteString(w, "\n"); werr != nil {
+				return werr
+			}
+		}
+		if buf.Cap() > maxRetainedJSONBuf {
+			buf = bytes.Buffer{}
+			enc = json.NewEncoder(&buf)
+			enc.SetIndent("    ", "  ")
+		}
+	}
+	if _, err := io.WriteString(w, "  ],\n"); err != nil {
+		return err
+	}
+	_, err = w.Write(after)
+	return err
+}
+
+func sanitizeHeadForYAML(report *models.TestReport) {
 	report.AppLogs = normalizeReportYAMLText(report.AppLogs)
 	report.FailureReason = normalizeReportYAMLText(report.FailureReason)
 	report.CmdUsed = normalizeReportYAMLText(report.CmdUsed)
@@ -177,19 +338,18 @@ func sanitizeReportForYAML(report models.TestReport) models.TestReport {
 	// never written, so the report is the same, whatever pid the process had.
 	report.UnclaimedCalls, _ = models.PersistedCalls(report.UnclaimedCalls)
 	report.SetAnswers, _ = models.PersistedCalls(report.SetAnswers)
-	copied := false
-	for i := range report.Tests {
-		answers, a := models.PersistedCalls(report.Tests[i].Answers)
-		misses, m := models.PersistedCalls(report.Tests[i].FailureInfo.UnmatchedCalls)
-		if !a && !m {
-			continue
-		}
-		if !copied {
-			report.Tests, copied = append([]models.TestResult(nil), report.Tests...), true
-		}
-		report.Tests[i].Answers, report.Tests[i].FailureInfo.UnmatchedCalls = answers, misses
+}
+
+func sanitizeTestForYAML(tc models.TestResult) models.TestResult {
+	answers, a := models.PersistedCalls(tc.Answers)
+	misses, m := models.PersistedCalls(tc.FailureInfo.UnmatchedCalls)
+	if a {
+		tc.Answers = answers
 	}
-	return report
+	if m {
+		tc.FailureInfo.UnmatchedCalls = misses
+	}
+	return tc
 }
 
 func normalizeReportYAMLText(value string) string {

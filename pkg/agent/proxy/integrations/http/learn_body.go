@@ -105,7 +105,7 @@ func learnPartsPrint(p httpParts, n learnNoise) (uint64, bool) {
 	} else {
 		tag('Q', 0)
 	}
-	// 3. Canonical body print (learnPrint -> printBody).
+	// 3. Canonical body print (learnPrint).
 	var sumBuf [9]byte
 	sumBuf[0] = 'B'
 	binary.LittleEndian.PutUint64(sumBuf[1:], bodySum)
@@ -125,11 +125,7 @@ func learnPartsPrint(p httpParts, n learnNoise) (uint64, bool) {
 // share their leaves' paths ({"a.b":1} and {"a":{"b":1}}, {"a[0]":1} and
 // {"a":[1]}), or bodyPrint refuses the document.
 func learnPrint(body []byte) (uint64, bool) {
-	v, isJSON := decodeJSONDoc(body)
-	if !pathKeys(v) {
-		return 0, false
-	}
-	return printBody(body, v, isJSON, nil)
+	return streamBodyPrint(body, nil, true)
 }
 
 // pathKeys reports whether no key of the decoded JSON value v holds '.' or

@@ -270,3 +270,52 @@ func TestOpenCheckedDecidesOnTheOpenFile(t *testing.T) {
 		}
 	})
 }
+
+func TestOpenFileIn(t *testing.T) {
+	dir := t.TempDir()
+	const body = "status: PASSED\n"
+	if err := os.WriteFile(filepath.Join(dir, "report.yaml"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+
+	// limit <= 0 opens any regular file inside root without a size refusal.
+	f, sz, err := OpenFileIn(root, "report.yaml", 0)
+	if err != nil {
+		t.Fatalf("OpenFileIn(limit=0): %v", err)
+	}
+	_ = f.Close()
+	if sz != int64(len(body)) {
+		t.Fatalf("OpenFileIn(limit=0) size = %d, want %d", sz, len(body))
+	}
+
+	// limit > 0 refuses files larger than limit.
+	if f2, _, err := OpenFileIn(root, "report.yaml", 4); !IsRefused(err) {
+		if f2 != nil {
+			_ = f2.Close()
+		}
+		t.Fatalf("OpenFileIn(limit=4) = %v, want IsRefused", err)
+	}
+
+	// NewRefusedError satisfies IsRefused.
+	if err := NewRefusedError("too big"); !IsRefused(err) {
+		t.Fatalf("NewRefusedError does not satisfy IsRefused: %v", err)
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+	mkfifo(t, filepath.Join(dir, "pipe.yaml"))
+	withDeadline(t, 5*time.Second, func() {
+		if f3, _, err := OpenFileIn(root, "pipe.yaml", 0); !errors.Is(err, ErrNotRegular) {
+			if f3 != nil {
+				_ = f3.Close()
+			}
+			t.Fatalf("OpenFileIn(fifo) = %v, want ErrNotRegular", err)
+		}
+	})
+}

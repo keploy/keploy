@@ -96,7 +96,7 @@ func TestTheProxysShutdownRecordsItsSteps(t *testing.T) {
 // still around -- made start() return before its shutdown was set up, so the
 // CA's removal (detachThenRemoveCA) never ran and the anchor stayed trusted.
 func TestAProxyThatCannotListenStillRemovesWhatItInstalled(t *testing.T) {
-	held, err := net.Listen("tcp", ":0")
+	held, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}

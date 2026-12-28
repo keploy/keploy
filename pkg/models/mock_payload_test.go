@@ -84,8 +84,33 @@ func payloadMocks() map[string]func() *Mock {
 			}}
 		},
 		"mysql-prepare": mysqlOf("mysql-prepare", "COM_STMT_PREPARE"),
-		"mysql-ping":    mysqlOf("mysql-ping", "COM_PING"),
-		"mysql-query":   mysqlOf("mysql-query", "COM_QUERY"),
+		// A prepared statement and its use: its deps (a statement it provides,
+		// and the close it requires) are read from the packets.
+		"mysql-prepared-stmt": func() *Mock {
+			m := mysqlOf("mysql-prepared-stmt", "COM_STMT_PREPARE")()
+			m.Spec.Metadata["connID"] = "c7"
+			m.Spec.MySQLRequests[0].Message = &mysql.StmtPreparePacket{Query: "SELECT 1"}
+			m.Spec.MySQLResponses[0].Message = &mysql.StmtPrepareOkPacket{StatementID: 3}
+			return m
+		},
+		"mysql-execute": func() *Mock {
+			m := mysqlOf("mysql-execute", "COM_STMT_EXECUTE")()
+			m.Spec.Metadata["connID"] = "c7"
+			m.Spec.MySQLRequests[0].Message = &mysql.StmtExecutePacket{StatementID: 3}
+			return m
+		},
+		// A recording of a stateful request (a counter) with a body: the
+		// HTTP cursor's sequence, whose key hashes the body.
+		"http-counter": func() *Mock {
+			return &Mock{Version: "api.keploy.io/v1beta1", Name: "http-counter", Kind: HTTP, Spec: MockSpec{
+				Metadata:         map[string]string{"type": "mocks"},
+				HTTPReq:          &HTTPReq{Method: "POST", URL: "http://counter/next", Body: `{"by":1}`},
+				HTTPResp:         &HTTPResp{StatusCode: 200, Body: `{"n":2}`},
+				ReqTimestampMock: payloadAt, ResTimestampMock: payloadAt.Add(time.Millisecond),
+			}}
+		},
+		"mysql-ping":  mysqlOf("mysql-ping", "COM_PING"),
+		"mysql-query": mysqlOf("mysql-query", "COM_QUERY"),
 		"dns": func() *Mock {
 			return &Mock{Version: "api.keploy.io/v1beta1", Name: "dns", Kind: DNS, Spec: MockSpec{
 				Metadata:         map[string]string{"type": "config"},
@@ -108,9 +133,14 @@ type answers struct {
 	Lifetime                                Lifetime
 	Kind                                    Kind
 	Name, Type                              string
+	Deps                                    MockDeps
+	ConsumerLoop                            ConsumerLoopInfo
+	SequenceKey                             string
+	HasSequenceKey                          bool
 }
 
 func answersOf(m *Mock) answers {
+	seqKey, hasSeqKey := StatefulSequenceKey(m)
 	return answers{
 		Summary: MockSummaryFromSpec(m), Target: MockTargetFromSpec(m),
 		ProtocolPhase: m.IsProtocolPhase(), StatementLifecycle: m.IsMySQLStatementLifecycle(),
@@ -119,6 +149,7 @@ func answersOf(m *Mock) answers {
 		Staged: IsStagedAtStaging(m), MarksOutOfWindow: MarksOutOfWindow(m),
 		Place: PlaceOf(m), Windowed: NewWindowedMock(m),
 		Lifetime: m.TestModeInfo.Lifetime, Kind: m.Kind, Name: m.Name, Type: m.Spec.Metadata["type"],
+		Deps: DepsOf(m), SequenceKey: seqKey, HasSequenceKey: hasSeqKey, ConsumerLoop: ConsumerLoopOf(m),
 	}
 }
 
@@ -135,6 +166,12 @@ func registerPayloadPredicates(t *testing.T) {
 		}),
 		RegisterAnswerPlaced(HTTP, func(m *Mock) bool { return url(m, "ReceiveMessage") }),
 		RegisterCarryOver(HTTP, func(m *Mock) bool { return url(m, "/v1/orders") }),
+		RegisterConsumerLoop(HTTP, func(m *Mock) ConsumerLoopInfo {
+			if url(m, "ReceiveMessage") {
+				return ConsumerLoopInfo{Role: ConsumerLoopPoll, ClientID: "poller-1"}
+			}
+			return ConsumerLoopInfo{}
+		}),
 		RegisterStagingNeed(Mongo, StagingNeed{Use: StagingWithStartup, Match: func(m *Mock) bool { return len(m.Spec.MongoRequests) == 1 }}),
 		RegisterStagingNeed(DNS, StagingNeed{Use: StagingRelease, Match: func(m *Mock) bool { return m.Spec.DNSReq != nil }}),
 	} {
@@ -322,5 +359,88 @@ func TestMutatePayloadRefusesTheMockAHookFailedOn(t *testing.T) {
 	}
 	if want := `the mock payload hook failed on mock "http": response body.token: sealed under key k-7: permission denied`; err.Error() != want {
 		t.Fatalf("the refusal says %q; want %q", err.Error(), want)
+	}
+}
+
+// The fixtures the test above compares do have deps and a sequence, so it
+// compares something: a prepared statement provides its statement, its use
+// requires it, and a counter's recording is a cursor sequence.
+func TestPayloadFixturesHaveDeps(t *testing.T) {
+	recorded := payloadMocks()
+	for _, name := range []string{"mysql-prepared-stmt", "mysql-execute", "http-counter"} {
+		m := recorded[name]()
+		m.DeriveLifetime()
+		if d := DepsOf(m); len(d.Provides)+len(d.Requires) == 0 {
+			t.Errorf("%s: no deps", name)
+		}
+	}
+	if _, ok := StatefulSequenceKey(recorded["http-counter"]()); !ok {
+		t.Error("http-counter is no cursor sequence")
+	}
+}
+
+// What an HTTP mock's deps depend on besides its request (whether it is still
+// a cursor recording, its lifetime) is read from its state when asked, not
+// kept from when its payload was left on disk: a mock re-classed as reusable
+// background config afterwards has no sequence, as it would whole.
+func TestPayloadOnDiskHTTPDepsFollowTheMocksState(t *testing.T) {
+	recorded := payloadMocks()
+	src := &fileSource{recorded: recorded}
+	m := recorded["http-counter"]()
+	m.DeriveLifetime()
+	m.LeavePayloadOnDisk(src, PayloadAt{Name: "http-counter"})
+	if d := DepsOf(m); len(d.Provides) == 0 {
+		t.Fatalf("on disk, DepsOf = %+v, want the sequence", d)
+	}
+	reclassed, whole := m.DeepCopy(), recorded["http-counter"]()
+	whole.DeriveLifetime()
+	for _, c := range []*Mock{reclassed, whole} {
+		c.TestModeInfo.Consume = ConsumeReuse
+	}
+	if got, want := DepsOf(reclassed), DepsOf(whole); !reflect.DeepEqual(got, want) || len(got.Provides) != 0 {
+		t.Fatalf("re-classed reusable: on disk DepsOf = %+v, whole %+v, want both none", got, want)
+	}
+
+	// The other way: a type: config mock is no cursor recording when read,
+	// and curation's re-class (ReclassAsBackgroundConfig: tag "mocks", then
+	// derive again) makes it one under the lax kind fallback. On disk it
+	// answers as the mock whole.
+	t.Setenv("KEPLOY_STRICT_MOCK_WINDOW", "")
+	cfg := recorded["http-counter"]()
+	cfg.Spec.Metadata["type"] = "config"
+	cfg.DeriveLifetime()
+	if _, ok := StatefulSequenceKey(cfg); ok {
+		t.Fatal("a type: config mock read as a cursor recording")
+	}
+	cfg.LeavePayloadOnDisk(src, PayloadAt{Name: "http-counter"})
+	onDisk, wholeCfg := cfg.DeepCopy(), recorded["http-counter"]()
+	wholeCfg.Spec.Metadata["type"] = "config"
+	for _, c := range []*Mock{onDisk, wholeCfg} {
+		c.Spec.Metadata["type"] = "mocks"
+		c.TestModeInfo.LifetimeDerived = false
+		c.DeriveLifetime()
+	}
+	gk, gok := StatefulSequenceKey(onDisk)
+	wk, wok := StatefulSequenceKey(wholeCfg)
+	if !wok {
+		t.Fatal("the re-classed whole mock is no cursor recording: the case this checks did not arise")
+	}
+	if gk != wk || gok != wok {
+		t.Fatalf("re-classed config: on disk StatefulSequenceKey = (%q, %v), whole (%q, %v)", gk, gok, wk, wok)
+	}
+	if got, want := DepsOf(onDisk), DepsOf(wholeCfg); !reflect.DeepEqual(got, want) {
+		t.Fatalf("re-classed config: on disk DepsOf = %+v, whole %+v", got, want)
+	}
+
+	// What DepsOf returns is the caller's: changing it leaves the kept
+	// answer as it was.
+	p := recorded["mysql-prepared-stmt"]()
+	p.DeriveLifetime()
+	want := DepsOf(p)
+	p.LeavePayloadOnDisk(src, PayloadAt{Name: "mysql-prepared-stmt"})
+	got := DepsOf(p)
+	got.Provides[0] = "changed"
+	if again := DepsOf(p); !reflect.DeepEqual(again, want) {
+		t.Fatalf("DepsOf after a caller changed its answer = %+v, want %+v", again, want)
 	}
 }

@@ -27,6 +27,7 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
+	"go.keploy.io/server/v3/utils/bindaddr"
 )
 
 // The proven switch's readiness watch (keploy/ebpf k_ready.h; design v14
@@ -346,7 +347,7 @@ func (w *readyWatch) registerSelf() error {
 		return fmt.Errorf("record the agent's mount namespace: %w", err)
 	}
 	defer syscall.Close(fd)
-	if err := syscall.Bind(fd, &syscall.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}); err != nil {
+	if err := bindaddr.BindLoopbackFD(fd, syscall.AF_INET); err != nil {
 		return fmt.Errorf("record the agent's mount namespace: %w", err)
 	}
 	var mnt uint32

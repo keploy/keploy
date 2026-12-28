@@ -440,6 +440,11 @@ func SetupCaCertEnvWithOptions(ctx context.Context, logger *zap.Logger, certPEM 
 				zap.Error(err))
 		}
 	}
+	if err := run.publish(); err != nil {
+		_ = run.remove()
+		utils.LogError(logger, err, "Failed to publish this run's CA directory in the tmp folder")
+		return err
+	}
 	return nil
 }
 
@@ -492,7 +497,12 @@ var (
 func setupJavaTrustStoreEnvAt(logger *zap.Logger, certPEM []byte, jksPath string) error {
 	b := loadSystemCABundleFn(logger)
 	systemBundle, srcPath := b.pem, b.source
-	merged := mergeCABundle(systemBundle, certPEM)
+	var merged []byte
+	if localJDK := loadLocalJDKCacertsPEMFn(); len(localJDK) > 0 {
+		merged = mergeCABundle(filterExternalTrustBundles(localJDK, systemBundle), certPEM)
+	} else {
+		merged = mergeCABundle(systemBundle, certPEM)
+	}
 
 	mergedPEM, err := os.CreateTemp("", "keploy-java-cas-*.pem")
 	if err != nil {
@@ -512,11 +522,6 @@ func setupJavaTrustStoreEnvAt(logger *zap.Logger, certPEM []byte, jksPath string
 
 	if err := generateTrustStore(mergedPath, jksPath, decodeFirstCertDER(certPEM)); err != nil {
 		return fmt.Errorf("failed to build the Java truststore: %w", err)
-	}
-	// Readable by the app, which may run as the same user; the store contains
-	// only public certificates, no secrets.
-	if err := os.Chmod(jksPath, 0644); err != nil {
-		logger.Debug("could not chmod the Java truststore", zap.String("path", jksPath), zap.Error(err))
 	}
 
 	// The JVM splits JAVA_TOOL_OPTIONS on whitespace with no quoting, so a store
@@ -1096,49 +1101,58 @@ func forEachPEMCertificate(data []byte, fn func(der []byte)) {
 }
 
 func setupSharedVolume(ctx context.Context, logger *zap.Logger, exportPath string, ca *caState) error {
-	if err := os.MkdirAll(exportPath, 0755); err != nil {
+	if err := os.MkdirAll(exportPath, 0o755); err != nil {
 		return fmt.Errorf("failed to create export dir: %w", err)
 	}
+	// Explicit fchmod on an owned directory fd so non-root app containers
+	// mounting exportPath :ro can traverse it even if the agent runs under
+	// a restrictive umask (e.g. 0077), while still allowing a same-owner
+	// symlink export path and refusing foreign-owned symlinks or dirs.
+	if err := chmodExportDir(exportPath, 0o755); err != nil {
+		return fmt.Errorf("failed to chmod export dir: %w", err)
+	}
 
-	// Load the trust roots the apps need besides keploy's CA: the operator's
-	// SSL_CERT_FILE / SSL_CERT_DIR, the OS bundle, or — on an image that ships
-	// none — the Mozilla roots built into keploy.
-	b := loadSystemCABundleFn(logger)
-	systemBundle, sourcePath := b.pem, b.source
+	// Load the trust roots the apps need besides keploy's CA: always load the
+	// agent's system/operator roots so public roots and operator-mounted
+	// SSL_CERT_FILE/SSL_CERT_DIR CAs survive even when an app image is not yet
+	// built locally (e.g. additive bind-mounted SSL_CERT_DIR), and merge any
+	// staged app bundles from EnvAppTLSDir on top.
+	appTLSDir := strings.TrimSpace(os.Getenv(EnvAppTLSDir))
+	appPEM := loadAppTrustBundle(logger, appTLSDir, AppCAPEMFile)
+	appJavaPEM := loadAppTrustBundle(logger, appTLSDir, AppJavaCAPEMFile)
+	appNodePEM := loadAppTrustBundle(logger, appTLSDir, AppNodeCAPEMFile)
 
-	// Build the merged PEM bundle that goes into <exportPath>/ca.crt.
-	//
-	// This is the file the k8s-proxy admission webhook wires into the app
-	// container via REQUESTS_CA_BUNDLE, SSL_CERT_FILE, CARGO_HTTP_CAINFO
-	// (which REPLACE their respective runtime's default trust store) and —
-	// with different routing — NODE_EXTRA_CA_CERTS (which is ADDED to
-	// Node.js's default trust store rather than replacing it; see the
-	// separate keploy-ca.crt write below for where Node is sent). So for
-	// the replacement-style consumers, writing only the Keploy MITM CA
-	// (the previous behaviour) makes every non-proxied HTTPS call
-	// (internal cluster services, public endpoints Keploy isn't proxying,
-	// DoH, ...) fail with CERTIFICATE_VERIFY_FAILED.
-	//
-	// Concatenating PEM blocks with a separating newline is the standard way
-	// to merge trust anchors — OpenSSL, BoringSSL, NSS, Go's crypto/x509,
-	// and every language runtime that honours these env vars parses
-	// multi-cert PEM bundles by walking successive BEGIN/END blocks.
+	agentSys := loadSystemCABundleFn(logger)
+	systemBundle, sourcePath := agentSys.pem, agentSys.source
+	if len(appPEM) > 0 {
+		systemBundle = filterExternalTrustBundles(appPEM, agentSys.pem)
+		sourcePath = filepath.Join(appTLSDir, AppCAPEMFile)
+		if agentSys.source != "" {
+			sourcePath += "+" + agentSys.source
+		}
+	}
 	merged := mergeCABundle(systemBundle, ca.certPEM)
 
 	crtPath := filepath.Join(exportPath, "ca.crt")
-	if err := os.WriteFile(crtPath, merged, 0644); err != nil {
+	if err := writePublicCertFileAtomically(crtPath, merged); err != nil {
 		return fmt.Errorf("failed to write ca.crt to shared volume: %w", err)
 	}
 
-	// Also write the Keploy MITM CA alone to keploy-ca.crt. This file is for
-	// consumers that ADD to the system trust store rather than REPLACE it —
-	// notably Node.js's NODE_EXTRA_CA_CERTS, which is merged with the default
-	// bundle at startup. Pointing NODE_EXTRA_CA_CERTS at the merged file
-	// would double-trust the system roots (harmless but wasteful); pointing
-	// it at keploy-ca.crt is the minimal correct input.
+	// Also write the Keploy MITM CA alone to keploy-ca.crt, and write
+	// node-extra-ca.crt (the app's NODE_EXTRA_CA_CERTS merged with Keploy's
+	// CA, or Keploy's CA alone when the app set none) for Node.js's additive
+	// NODE_EXTRA_CA_CERTS env var.
 	keployOnlyPath := filepath.Join(exportPath, "keploy-ca.crt")
-	if err := os.WriteFile(keployOnlyPath, ca.certPEM, 0644); err != nil {
+	if err := writePublicCertFileAtomically(keployOnlyPath, ca.certPEM); err != nil {
 		return fmt.Errorf("failed to write keploy-ca.crt to shared volume: %w", err)
+	}
+	nodeExtraData := ca.certPEM
+	if len(appNodePEM) > 0 {
+		nodeExtraData = mergeCABundle(appNodePEM, ca.certPEM)
+	}
+	nodeExtraPath := filepath.Join(exportPath, NodeExtraCAFile)
+	if err := writePublicCertFileAtomically(nodeExtraPath, nodeExtraData); err != nil {
+		return fmt.Errorf("failed to write %s to shared volume: %w", NodeExtraCAFile, err)
 	}
 
 	if len(systemBundle) > 0 {
@@ -1166,18 +1180,36 @@ func setupSharedVolume(ctx context.Context, logger *zap.Logger, exportPath strin
 		return err
 	}
 
-	// Generate Java Truststore from the MERGED bundle (system roots +
-	// Keploy MITM CA). Java's -Djavax.net.ssl.trustStore= REPLACES the
-	// default $JAVA_HOME/lib/security/cacerts keystore wholesale, so
-	// building the JKS from the Keploy CA alone would leave Java apps
-	// unable to validate any non-Keploy-proxied HTTPS (AWS STS,
-	// Snowflake, Maven Central, …). generateTrustStore iterates every
-	// CERTIFICATE PEM block in crtPath and adds each as a trusted entry
-	// — the Keploy root keeps its stable "keploy-root" alias, every
-	// system root gets a "system-<sha>" alias so the bundle survives
-	// rebuilds deterministically.
+	// Generate Java Truststore from the app's Java roots (when staged from
+	// the app container's cacerts or -Djavax.net.ssl.trustStore) merged with
+	// Keploy's MITM CA, falling back to crtPath (app PEM roots or agent system
+	// roots + Keploy's CA). Java's -Djavax.net.ssl.trustStore= REPLACES the
+	// default $JAVA_HOME/lib/security/cacerts keystore wholesale, so keeping
+	// the app's own Java trust store ensures private/corporate CAs imported
+	// into the app image remain trusted alongside Keploy's CA.
 	jksPath := filepath.Join(exportPath, "truststore.jks")
-	if err := generateTrustStore(crtPath, jksPath, ca.der); err != nil {
+	javaPEMSource := crtPath
+	if len(appJavaPEM) > 0 {
+		javaMerged := mergeCABundle(filterExternalTrustBundles(appJavaPEM, agentSys.pem), ca.certPEM)
+		tmpJavaPEM, err := os.CreateTemp(exportPath, ".keploy-java-ca-*.pem")
+		if err != nil {
+			logger.Error("Failed to create temp Java CA bundle", zap.Error(err))
+			return err
+		}
+		tmpJavaPath := tmpJavaPEM.Name()
+		defer func() { _ = os.Remove(tmpJavaPath) }()
+		if _, err := tmpJavaPEM.Write(javaMerged); err != nil {
+			_ = tmpJavaPEM.Close()
+			logger.Error("Failed to write temp Java CA bundle", zap.Error(err))
+			return err
+		}
+		if err := tmpJavaPEM.Close(); err != nil {
+			logger.Error("Failed to close temp Java CA bundle", zap.Error(err))
+			return err
+		}
+		javaPEMSource = tmpJavaPath
+	}
+	if err := generateTrustStore(javaPEMSource, jksPath, ca.der); err != nil {
 		logger.Error("Failed to generate Java truststore", zap.Error(err))
 		return err
 	}
@@ -1189,6 +1221,40 @@ func setupSharedVolume(ctx context.Context, logger *zap.Logger, exportPath strin
 	// return early without signalling — readiness stays unlatched so
 	// operators can restart the agent with fixed config.
 	markCAReady()
+	return nil
+}
+
+// writePublicCertFileAtomically stages public certificate data in a 0600 temp
+// file beside destPath, sets explicit 0644 on the open descriptor, closes it,
+// and atomically renames it into place. The destination never exists with
+// group/other write bits (even under umask 0), stays 0644 under restrictive
+// umasks (e.g. 0077), and never follows a pre-existing symlink.
+func writePublicCertFileAtomically(destPath string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(destPath), "."+filepath.Base(destPath)+".tmp-*")
+	if err != nil {
+		return fmt.Errorf("failed to create temporary public cert file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		return fmt.Errorf("failed to write public cert file: %w", err)
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		return fmt.Errorf("failed to chmod public cert file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("failed to close public cert file: %w", err)
+	}
+	if err := os.Rename(tmpPath, destPath); err != nil {
+		return fmt.Errorf("failed to publish public cert file: %w", err)
+	}
+	cleanup = false
 	return nil
 }
 
@@ -1386,10 +1452,12 @@ func setupNativeForApp(ctx context.Context, logger *zap.Logger, ca *caState, _ c
 		caPath := filepath.Join(path, certFileName)
 		finalCAPath = caPath // Keep one valid path for env vars
 
-		// Write the cert with explicit 0644 (NOT os.Create's 0666, which under
-		// keploy's process-wide umask 0 left a world-WRITABLE anchor any local
-		// user could swap). O_TRUNC so a stale same-name file is overwritten.
-		fs, err := os.OpenFile(caPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+		// Write the cert with explicit 0644 (never group- or world-writable
+		// under a zero umask), then chmod on the open descriptor so a
+		// restrictive umask (e.g. 0077) cannot strip group/other read bits
+		// needed by non-root apps. O_TRUNC so a stale same-name file is
+		// overwritten.
+		fs, err := os.OpenFile(caPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
 		if err != nil {
 			utils.LogError(logger, err, "Failed to create path for ca certificate", zap.Any("root store path", path))
 			return err
@@ -1397,6 +1465,11 @@ func setupNativeForApp(ctx context.Context, logger *zap.Logger, ca *caState, _ c
 		if _, err = fs.Write(ca.certPEM); err != nil {
 			fs.Close()
 			utils.LogError(logger, err, "Failed to write custom ca certificate", zap.Any("root store path", path))
+			return err
+		}
+		if err = fs.Chmod(0o644); err != nil {
+			_ = fs.Close()
+			utils.LogError(logger, err, "Failed to chmod custom ca certificate", zap.Any("root store path", path))
 			return err
 		}
 		fs.Close()
@@ -1597,8 +1670,30 @@ func removeJavaAlias(ctx context.Context, logger *zap.Logger, keytool, cacerts, 
 	logger.Debug("deleted this run's CA from a JDK keystore", zap.String("alias", alias), zap.String("cacerts", cacerts))
 }
 
-// generateTrustStore creates a JKS file from every CERTIFICATE PEM block
-// found in certPath, using pure Go (no 'keytool' dependency).
+// looksLikeCertificate reports whether der is structurally an X.509 certificate
+// — a SEQUENCE of { tbsCertificate, signatureAlgorithm, signatureValue } — using
+// only the shape, not Go's strict field validation (which is what rejected the
+// certificate in the first place, e.g. a negative serial number inside the TBS).
+func looksLikeCertificate(der []byte) bool {
+	var shape struct {
+		TBS      asn1.RawValue
+		SigAlg   asn1.RawValue
+		SigValue asn1.BitString
+	}
+	rest, err := asn1.Unmarshal(der, &shape)
+	return err == nil && len(rest) == 0
+}
+
+// trustStoreStageHook, when non-nil in tests, runs synchronously at each
+// staging step of generateTrustStore ("created", "stored", "chmod", "renamed")
+// so tests can inspect exact on-disk file modes without goroutine races.
+var trustStoreStageHook func(stage, path string)
+
+// generateTrustStore builds a JKS from every CERTIFICATE PEM block in certPath,
+// using pure Go (no 'keytool' dependency). keployDER is the DER of this run's
+// MITM CA, used to give it the stable "keploy-root" alias; a nil keployDER just
+// means every entry gets the generic "system-<sha>" alias (degraded naming,
+// still correct).
 //
 // The input file MAY contain multiple concatenated PEM blocks — e.g. the
 // merged system-CA-bundle + Keploy MITM CA that setupSharedVolume writes
@@ -1627,24 +1722,6 @@ func removeJavaAlias(ctx context.Context, logger *zap.Logger, keytool, cacerts, 
 // the trailing unparsed bytes is likewise treated as a fatal error
 // (otherwise pem.Decode's nil-on-malformed return would let the last
 // certificate in a corrupted bundle disappear from the JKS silently).
-// looksLikeCertificate reports whether der is structurally an X.509 certificate
-// — a SEQUENCE of { tbsCertificate, signatureAlgorithm, signatureValue } — using
-// only the shape, not Go's strict field validation (which is what rejected the
-// certificate in the first place, e.g. a negative serial number inside the TBS).
-func looksLikeCertificate(der []byte) bool {
-	var shape struct {
-		TBS      asn1.RawValue
-		SigAlg   asn1.RawValue
-		SigValue asn1.BitString
-	}
-	rest, err := asn1.Unmarshal(der, &shape)
-	return err == nil && len(rest) == 0
-}
-
-// generateTrustStore builds a JKS from every CERTIFICATE in certPath. keployDER
-// is the DER of this run's MITM CA, used to give it the stable "keploy-root"
-// alias; a nil keployDER just means every entry gets the generic "system-<sha>"
-// alias (degraded naming, still correct).
 func generateTrustStore(certPath, jksPath string, keployDER []byte) error {
 	pemBytes, err := os.ReadFile(certPath)
 	if err != nil {
@@ -1734,17 +1811,50 @@ func generateTrustStore(certPath, jksPath string, keployDER []byte) error {
 		return fmt.Errorf("no CERTIFICATE PEM blocks found in %s", certPath)
 	}
 
-	f, err := os.Create(jksPath)
+	tmp, err := os.CreateTemp(filepath.Dir(jksPath), "."+filepath.Base(jksPath)+".tmp-*")
 	if err != nil {
-		return fmt.Errorf("failed to create jks file: %w", err)
+		return fmt.Errorf("failed to create temporary jks file: %w", err)
 	}
-	defer f.Close()
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if trustStoreStageHook != nil {
+		trustStoreStageHook("created", tmpPath)
+	}
 
 	password := []byte("changeit")
-	if err := ks.Store(f, password); err != nil {
+	if err := ks.Store(tmp, password); err != nil {
 		return fmt.Errorf("failed to store jks: %w", err)
 	}
-
+	if trustStoreStageHook != nil {
+		trustStoreStageHook("stored", tmpPath)
+	}
+	// Readable by the app, which may run as another user (e.g. under sudo or
+	// in a shared container volume); the truststore holds public certificates
+	// only. Stage as 0600, chmod on the open descriptor to 0644, close, and
+	// atomically rename so jksPath is never world-writable (even under umask
+	// 0), stays 0644 under restrictive umasks, and never follows a symlink.
+	if err := tmp.Chmod(0o644); err != nil {
+		return fmt.Errorf("failed to chmod jks file: %w", err)
+	}
+	if trustStoreStageHook != nil {
+		trustStoreStageHook("chmod", tmpPath)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("failed to close jks file: %w", err)
+	}
+	if err := os.Rename(tmpPath, jksPath); err != nil {
+		return fmt.Errorf("failed to publish jks file: %w", err)
+	}
+	cleanup = false
+	if trustStoreStageHook != nil {
+		trustStoreStageHook("renamed", jksPath)
+	}
 	return nil
 }
 

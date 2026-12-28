@@ -21,9 +21,9 @@ type containerIface struct {
 // load, have the kernel send those connections to this address.
 //
 // Go does not show an IPv6 address's flags (tentative, deprecated,
-// temporary). Any address local to the container serves, as the proxy
-// listens on all of them; it only has to stay, and a Pod's address, which
-// its network plugin sets once and checks for duplicates before the Pod
+// temporary). Any address local to the container serves, as the proxy binds
+// 127.0.0.1 plus the container IP; it only has to stay, and a Pod's address,
+// which its network plugin sets once and checks for duplicates before the Pod
 // starts, does.
 func GetContainerIP() (net.IP, error) {
 	interfaces, err := net.Interfaces()

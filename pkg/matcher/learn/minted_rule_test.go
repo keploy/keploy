@@ -461,3 +461,388 @@ func TestAMintedRuleListsARecordingAnsweredAfterTheCallThatHoldsItsValue(t *test
 		t.Errorf("set aside as answered after the call: %s; want %+v", oDescribe(ds), want)
 	}
 }
+
+// An upsert or rename call that shares its wire shape with a create call may
+// carry a multi-word minted value (such as a v4 UUID) copied from an earlier
+// in-scope call. Learning's whole-value precedence still holds there: when an
+// earlier in-scope leaf before the call holds the whole value in both runs,
+// the field binds whole as OutcomeValue (even when one 4-hex group coincides
+// between runs); when it sits inside a longer in-scope text, learning's
+// word-level Value bindings stand. Cross-test and single-run holds stay
+// refused as not-minted.
+func TestAMintedRuleBindsACopiedMultiWordUUIDWhole(t *testing.T) {
+	const (
+		coincRec  = "1111aaaa-2222-48d1-9444-444455556666"
+		coincLive = "9999cccc-7777-48d1-8888-000011112222"
+	)
+
+	t.Run("copied_from_earlier_in_scope_leaf_all_words_differ", func(t *testing.T) {
+		earlier := []Earlier{oCarried("mock-5", "body.cmd.query.entity_id", mRec, mLiv, 2*time.Second, time.Second, 1)}
+		in := oInput(mPath, mRec, mLiv, earlier, nil)
+		in.Source = mMinted(mPath)
+		ds := Decide(in)
+		if len(ds) != 1 || ds[0].Outcome != OutcomeValue || ds[0].At.Word != -1 || ds[0].From.Mock != "mock-5" || ds[0].Minted != nil || ds[0].Recorded != mRec || ds[0].Full != mLiv {
+			t.Fatalf("got %s; want 1 whole OutcomeValue bound to mock-5 with no minted mark", oDescribe(ds))
+		}
+	})
+
+	t.Run("copied_from_earlier_in_scope_leaf_with_coinciding_group", func(t *testing.T) {
+		earlier := []Earlier{oCarried("mock-5", "body.cmd.query.entity_id", coincRec, coincLive, 2*time.Second, time.Second, 1)}
+		in := oInput(mPath, coincRec, coincLive, earlier, nil)
+		in.Source = mMinted(mPath)
+		ds := Decide(in)
+		if len(ds) != 1 || ds[0].Outcome != OutcomeValue || ds[0].At.Word != -1 || ds[0].From.Mock != "mock-5" || ds[0].Minted != nil || ds[0].Recorded != coincRec || ds[0].Full != coincLive {
+			t.Fatalf("got %s; want 1 whole OutcomeValue bound to mock-5 (all 5 groups bound)", oDescribe(ds))
+		}
+	})
+
+	t.Run("copied_from_longer_in_scope_text_keeps_learning_values", func(t *testing.T) {
+		earlier := []Earlier{oCarried("mock-5", "url.path", "/suites/"+mRec, "/suites/"+mLiv, 2*time.Second, time.Second, 1)}
+		in := oInput(mPath, mRec, mLiv, earlier, nil)
+		in.Source = mMinted(mPath)
+		ds := Decide(in)
+		if len(ds) != 5 {
+			t.Fatalf("got %d decisions (%s); want 5 word-level OutcomeValue decisions", len(ds), oDescribe(ds))
+		}
+		for _, d := range ds {
+			if d.Outcome != OutcomeValue || d.From.Mock != "mock-5" || d.Minted != nil {
+				t.Fatalf("got %s; want every word bound to mock-5 with no minted mark", oDescribe(ds))
+			}
+		}
+	})
+
+	t.Run("cross_test_copy_stays_refused_not_minted", func(t *testing.T) {
+		other := oCarried("mock-5", "body.cmd.query.entity_id", mRec, mLiv, 2*time.Second, time.Second, 1)
+		other.Own = false
+		other.Run = true
+		in := oInput(mPath, mRec, mLiv, []Earlier{other}, nil)
+		in.Source = mMinted(mPath)
+		mRefused(t, "cross-test copy", Decide(in), RefusalNotMinted, "mock-5")
+	})
+
+	t.Run("single_run_hold_stays_refused_not_minted", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, r, f string
+		}{
+			{"recorded only", mRec, "other"},
+			{"round F only", "other", mLiv},
+		} {
+			earlier := []Earlier{oCarried("mock-5", "body.cmd.query.entity_id", tc.r, tc.f, 2*time.Second, time.Second, 1)}
+			in := oInput(mPath, mRec, mLiv, earlier, nil)
+			in.Source = mMinted(mPath)
+			mRefused(t, tc.name, Decide(in), RefusalNotMinted, "mock-5")
+		}
+	})
+
+	t.Run("not_before_call_does_not_bind_as_copied", func(t *testing.T) {
+		// Requested before the call (stays in Earlier with p.rec/p.live set)
+		// but answered after the call (so p.state == stateNotBefore) while
+		// round F served it before the call: must not bind as a whole copy.
+		m := &models.Mock{Name: "mock-5", Spec: models.MockSpec{
+			ReqTimestampMock: oAt.Add(-2 * time.Second),
+			ResTimestampMock: oAt.Add(2 * time.Second),
+		}}
+		ansAfter := Earlier{
+			Mock: "mock-5", At: oAt.Add(-2 * time.Second), Own: true,
+			Payload: RawOf(m, true).ServedAs(1),
+			Seen:    []Seen{{Side: Response, Leaf: oText("body.value.entity_id", mRec), Live: mLiv, Place: "body.value.entity_id"}},
+		}
+		in := oInput(mPath, mRec, mLiv, []Earlier{ansAfter}, nil)
+		in.Source = mMinted(mPath)
+		mRefused(t, "response answered after call", Decide(in), RefusalNotMinted, "mock-5")
+	})
+
+	// When an earlier in-scope leaf holds every word of the UUID separately
+	// (so learning binds all 5 words without holding the hyphenated UUID
+	// whole), a longer-text whole hold that is single-run, cross-test, or
+	// post-call must still be refused as not-minted rather than keeping ds.
+	const (
+		sepRec  = "1111aaaa 2222 48d1 9444 444455556666"
+		sepLive = "9999cccc 7777 4a2e 8888 000011112222"
+	)
+
+	t.Run("longer_text_single_run_hold_stays_refused_not_minted", func(t *testing.T) {
+		sep := oCarried("mock-5", "body.parts", sepRec, sepLive, 3*time.Second, time.Second, 1)
+		single := oCarried("mock-6", "url.path", "/suites/"+mRec, "/suites/other", 2*time.Second, time.Second, 2)
+		in := oInput(mPath, mRec, mLiv, []Earlier{sep, single}, nil)
+		in.Source = mMinted(mPath)
+		mRefused(t, "longer-text single-run hold", Decide(in), RefusalNotMinted, "mock-6")
+	})
+
+	t.Run("longer_text_cross_test_hold_stays_refused_not_minted", func(t *testing.T) {
+		sep := oCarried("mock-5", "body.parts", sepRec, sepLive, 3*time.Second, time.Second, 1)
+		other := oCarried("mock-6", "url.path", "/suites/"+mRec, "/suites/"+mLiv, 2*time.Second, time.Second, 2)
+		other.Own = false
+		other.Run = true
+		in := oInput(mPath, mRec, mLiv, []Earlier{sep, other}, nil)
+		in.Source = mMinted(mPath)
+		mRefused(t, "longer-text cross-test hold", Decide(in), RefusalNotMinted, "mock-6")
+	})
+
+	t.Run("longer_text_not_before_call_stays_refused_not_minted", func(t *testing.T) {
+		sep := oCarried("mock-5", "body.parts", sepRec, sepLive, 3*time.Second, time.Second, 1)
+		m := &models.Mock{Name: "mock-6", Spec: models.MockSpec{
+			ReqTimestampMock: oAt.Add(-2 * time.Second),
+			ResTimestampMock: oAt.Add(2 * time.Second),
+		}}
+		ansAfter := Earlier{
+			Mock: "mock-6", At: oAt.Add(-2 * time.Second), Own: true,
+			Payload: RawOf(m, true).ServedAs(2),
+			Seen:    []Seen{{Side: Response, Leaf: oText("body.href", "/suites/"+mRec), Live: "/suites/" + mLiv, Place: "body.href"}},
+		}
+		in := oInput(mPath, mRec, mLiv, []Earlier{sep, ansAfter}, nil)
+		in.Source = mMinted(mPath)
+		mRefused(t, "longer-text response answered after call", Decide(in), RefusalNotMinted, "mock-6")
+	})
+}
+
+// A freshly minted field whose call's own recorded response echoes the value
+// whole (such as MongoDB findAndModify with ReturnDocument(After)) carries
+// that answer leaf in Decision.Echo so replay rewrites the response; when the
+// adapter cannot answer it or the answer leaf is unnamed, the call fails
+// closed with RefusalCannotCheck naming the rule.
+func TestAMintedRuleEchoesWholeAnswerLeaf(t *testing.T) {
+	t.Run("whole_answer_leaf_echoed", func(t *testing.T) {
+		in := oInput(mPath, mRec, mLiv, nil, nil)
+		in.Source = mMinted(mPath)
+		in.Resp = []Leaf{oText("body.value.entity_id", mRec)}
+		ds := Decide(in)
+		mFresh(t, "echoed whole answer leaf", ds, mRec, mLiv, mForm)
+		if len(ds[0].Echo) != 1 || ds[0].Echo[0].String() != "body.value.entity_id" {
+			t.Fatalf("echo = %v; want [body.value.entity_id]", ds[0].Echo)
+		}
+		if !strings.Contains(ds[0].Line, "answered at body.value.entity_id") {
+			t.Fatalf("line %q missing answered-at note", ds[0].Line)
+		}
+	})
+
+	t.Run("unanswerable_when_adapter_cannot_answer", func(t *testing.T) {
+		in := oInput(mPath, mRec, mLiv, nil, nil)
+		in.Caps.AnswerAtWord = false
+		in.Source = mMinted(mPath)
+		in.Resp = []Leaf{oText("body.value.entity_id", mRec)}
+		ds := Decide(in)
+		oRefused(t, "adapter cannot answer echo", ds[0], RefusalCannotCheck)
+		mNamesRule(t, "adapter cannot answer echo", ds)
+	})
+
+	t.Run("unanswerable_when_learning_refused_conflict_and_adapter_cannot_answer", func(t *testing.T) {
+		// Both >=32-bit words of the minted value stand separately in an earlier
+		// call's recorded text (not as the whole value), so learning refuses both
+		// words with RefusalConflict before wordBy's answered check, while
+		// mintedHeld stays empty. Only minted's own unanswerable guard refuses
+		// the echo.
+		const idR, idF = "1111aaaa-444455556666", "9999cccc-000011112222"
+		in := oInput(mPath, idR, idF, []Earlier{oCarried("mock-5", "body.note", "1111aaaa gap 444455556666", "other", 2*time.Second, time.Second, 1)}, nil)
+		in.Caps.AnswerAtWord = false
+		in.Source = mMintedAs(mPath, models.MintedForm{MinLen: 21, MaxLen: 21})
+		in.Resp = []Leaf{oText("body.value._id", idR)}
+		mRefused(t, "minted own unanswerable guard", Decide(in), RefusalCannotCheck)
+	})
+
+	t.Run("unanswerable_when_learning_refused_conflict_and_answer_leaf_unnamed", func(t *testing.T) {
+		// Same conflict setup so dc.minted reaches dc.wholeEchoes /
+		// dc.unanswerable directly, exercising the unnamed-answer-leaf guard.
+		const idR, idF = "1111aaaa-444455556666", "9999cccc-000011112222"
+		in := oInput(mPath, idR, idF, []Earlier{oCarried("mock-5", "body.note", "1111aaaa gap 444455556666", "other", 2*time.Second, time.Second, 1)}, nil)
+		in.Source = mMintedAs(mPath, models.MintedForm{MinLen: 21, MaxLen: 21})
+		in.Resp = []Leaf{oText("body.value._id", idR)}
+		in.PlaceOf = func(l Leaf, answer bool) (string, bool) {
+			if answer {
+				return "", false
+			}
+			return VarPlace(l, false)
+		}
+		mRefused(t, "minted own unnamed answer echo guard", Decide(in), RefusalCannotCheck)
+	})
+
+	t.Run("unanswerable_when_answer_leaf_unnamed", func(t *testing.T) {
+		in := oInput(mPath, mRec, mLiv, nil, nil)
+		in.Source = mMinted(mPath)
+		in.Resp = []Leaf{oText("body.value.entity_id", mRec)}
+		in.PlaceOf = func(l Leaf, answer bool) (string, bool) {
+			if answer {
+				return "", false
+			}
+			return VarPlace(l, false)
+		}
+		ds := Decide(in)
+		oRefused(t, "unnamed answer echo leaf", ds[0], RefusalCannotCheck)
+		mNamesRule(t, "unnamed answer echo leaf", ds)
+	})
+
+	t.Run("no_echo_when_answer_does_not_hold_value", func(t *testing.T) {
+		in := oInput(mPath, mRec, mLiv, nil, nil)
+		in.Source = mMinted(mPath)
+		in.Resp = []Leaf{oText("body.ok", "1")}
+		ds := Decide(in)
+		mFresh(t, "non-echoing response", ds, mRec, mLiv, mForm)
+		if len(ds[0].Echo) != 0 {
+			t.Fatalf("echo = %v; want empty", ds[0].Echo)
+		}
+	})
+}
+
+// TestWholeCopy_UUID verifies that a drifted UUID of any version copied from
+// an earlier in-scope whole leaf binds whole when a hex group coincides
+// between record and round F (preventing partial word binding that leaves the
+// coinciding group literal) or when a time-ordered UUID carries an unkeyed
+// instant span (preventing textInstant's cannot-check), while leaving
+// non-coinciding non-instant UUIDs, non-UUID instants, cross-test holds, and
+// unsourced UUIDs unchanged.
+func TestWholeCopy_UUID(t *testing.T) {
+	const (
+		coincV4Rec  = "1111aaaa-2222-48d1-9444-444455556666"
+		coincV4Live = "9999cccc-7777-48d1-8888-000011112222"
+		coincV1Rec  = "1111aaaa-2222-11d1-9444-444455556666"
+		coincV1Live = "9999cccc-7777-11d1-8888-444455556666"
+		sameMinV7R  = "0195a1b2-2222-78d1-9444-444455556666"
+		sameMinV7L  = "0195a1b2-7777-78d1-8888-000011112222"
+		allDiffV7R  = "0195a1b2-2222-78d1-9444-444455556666"
+		allDiffV7L  = "0195a1b6-7777-79e2-8888-000011112222"
+	)
+
+	t.Run("coinciding_v4_uuid_binds_whole_to_earlier_in_scope_leaf", func(t *testing.T) {
+		earlier := []Earlier{oCarried("mock-5", "body.cmd.query.entity_id", coincV4Rec, coincV4Live, 2*time.Second, time.Second, 1)}
+		in := oInput(mPath, coincV4Rec, coincV4Live, earlier, nil)
+		ds := Decide(in)
+		if len(ds) != 1 || ds[0].Outcome != OutcomeValue || ds[0].At.Word != -1 || ds[0].From.Mock != "mock-5" || ds[0].Recorded != coincV4Rec || ds[0].Full != coincV4Live {
+			t.Fatalf("got %s; want 1 whole OutcomeValue bound to mock-5", oDescribe(ds))
+		}
+	})
+
+	t.Run("coinciding_v1_uuid_binds_whole_without_literal_node_or_version_group", func(t *testing.T) {
+		earlier := []Earlier{oCarried("mock-5", "body.cmd.query.entity_id", coincV1Rec, coincV1Live, 2*time.Second, time.Second, 1)}
+		in := oInput(mPath, coincV1Rec, coincV1Live, earlier, nil)
+		ds := Decide(in)
+		if len(ds) != 1 || ds[0].Outcome != OutcomeValue || ds[0].At.Word != -1 || ds[0].From.Mock != "mock-5" || ds[0].Recorded != coincV1Rec || ds[0].Full != coincV1Live {
+			t.Fatalf("got %s; want 1 whole OutcomeValue bound to mock-5", oDescribe(ds))
+		}
+	})
+
+	t.Run("v7_uuid_same_minute_prefix_binds_whole_ahead_of_instant_bailout", func(t *testing.T) {
+		if rd := readText(sameMinV7R, sameMinV7L); len(rd.Instants) == 0 {
+			t.Fatalf("fixture sanity: expected readText(%q, %q) to carry a uuid7 instant span", sameMinV7R, sameMinV7L)
+		}
+		earlier := []Earlier{oCarried("mock-5", "body.cmd.query.entity_id", sameMinV7R, sameMinV7L, 2*time.Second, time.Second, 1)}
+		in := oInput(mPath, sameMinV7R, sameMinV7L, earlier, nil)
+		ds := Decide(in)
+		if len(ds) != 1 || ds[0].Outcome != OutcomeValue || ds[0].At.Word != -1 || ds[0].From.Mock != "mock-5" || ds[0].Recorded != sameMinV7R || ds[0].Full != sameMinV7L {
+			t.Fatalf("got %s; want 1 whole OutcomeValue bound to mock-5 (no cannot-check)", oDescribe(ds))
+		}
+	})
+
+	t.Run("v7_uuid_all_five_groups_differ_binds_whole_when_held_earlier", func(t *testing.T) {
+		if rd := readText(allDiffV7R, allDiffV7L); len(rd.Instants) == 0 || len(rd.Words) != len(rd.RecWords) {
+			t.Fatalf("fixture sanity: expected readText(%q, %q) to carry an instant with all 5 words changed; got instants=%d words=%d/%d",
+				allDiffV7R, allDiffV7L, len(rd.Instants), len(rd.Words), len(rd.RecWords))
+		}
+		earlier := []Earlier{oCarried("mock-5", "body.cmd.query.entity_id", allDiffV7R, allDiffV7L, 2*time.Second, time.Second, 1)}
+		in := oInput(mPath, allDiffV7R, allDiffV7L, earlier, nil)
+		ds := Decide(in)
+		if len(ds) != 1 || ds[0].Outcome != OutcomeValue || ds[0].At.Word != -1 || ds[0].From.Mock != "mock-5" || ds[0].Recorded != allDiffV7R || ds[0].Full != allDiffV7L {
+			t.Fatalf("got %s; want 1 whole OutcomeValue bound to mock-5", oDescribe(ds))
+		}
+	})
+
+	t.Run("all_five_groups_differ_v4_stays_word_by_word", func(t *testing.T) {
+		earlier := []Earlier{oCarried("mock-5", "body.cmd.query.entity_id", mRec, mLiv, 2*time.Second, time.Second, 1)}
+		in := oInput(mPath, mRec, mLiv, earlier, nil)
+		ds := Decide(in)
+		if len(ds) != 5 {
+			t.Fatalf("got %d decisions (%s); want 5 word-level OutcomeValue decisions", len(ds), oDescribe(ds))
+		}
+	})
+
+	t.Run("no_earlier_source_does_not_bind_via_wholeCopy", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, rec, live string
+		}{
+			{"v4", coincV4Rec, coincV4Live},
+			{"v1", coincV1Rec, coincV1Live},
+			{"v7", sameMinV7R, sameMinV7L},
+		} {
+			in := oInput(mPath, tc.rec, tc.live, nil, nil)
+			ds := Decide(in)
+			for _, d := range ds {
+				if d.Outcome == OutcomeValue {
+					t.Fatalf("%s: unexpected OutcomeValue without earlier source: %s", tc.name, oDescribe(ds))
+				}
+			}
+		}
+	})
+
+	t.Run("cross_test_source_does_not_bind_via_wholeCopy", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, rec, live string
+		}{
+			{"v4", coincV4Rec, coincV4Live},
+			{"v1", coincV1Rec, coincV1Live},
+			{"v7", sameMinV7R, sameMinV7L},
+		} {
+			other := oCarried("mock-5", "body.cmd.query.entity_id", tc.rec, tc.live, 2*time.Second, time.Second, 1)
+			other.Own = false
+			other.Run = true
+			in := oInput(mPath, tc.rec, tc.live, []Earlier{other}, nil)
+			ds := Decide(in)
+			for _, d := range ds {
+				if d.Outcome == OutcomeValue {
+					t.Fatalf("%s: unexpected OutcomeValue from cross-test source: %s", tc.name, oDescribe(ds))
+				}
+			}
+		}
+	})
+
+	t.Run("non_uuid_instant_still_leaves_wholeCopy_to_instant_rules", func(t *testing.T) {
+		// A non-UUID text carrying an instant and a shape change sets both
+		// len(rd.Instants) > 0 and rd.ChangedShape; wholeCopy must still bail
+		// out rather than binding it whole.
+		const (
+			tsRec  = "at=2026-10-14T10:00:00Z"
+			tsLive = "at=2026-10-14T10:01:00Z extra"
+		)
+		rd := readText(tsRec, tsLive)
+		if len(rd.Instants) == 0 || !rd.ChangedShape {
+			t.Fatalf("fixture sanity: expected readText(%q, %q) to have instant and ChangedShape; got instants=%d changedShape=%v",
+				tsRec, tsLive, len(rd.Instants), rd.ChangedShape)
+		}
+		earlier := []Earlier{oCarried("mock-5", "body.ts", tsRec, tsLive, 2*time.Second, time.Second, 1)}
+		in := oInput(mPath, tsRec, tsLive, earlier, nil)
+		ds := Decide(in)
+		for _, d := range ds {
+			if d.Outcome == OutcomeValue {
+				t.Fatalf("non-UUID instant unexpectedly bound by wholeCopy: %s", oDescribe(ds))
+			}
+		}
+	})
+
+	t.Run("wholeCopyUUID_guards", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, rec, live string
+			want            bool
+		}{
+			{"coinciding group 2 v4", coincV4Rec, coincV4Live, true},
+			{"coinciding group 3 uppercase variant v4", "1111aaaa-2222-4111-A444-444455556666", "9999cccc-7777-4222-A444-000011112222", true},
+			{"coinciding version and node v1", coincV1Rec, coincV1Live, true},
+			{"same-minute prefix v7 (with instant)", sameMinV7R, sameMinV7L, true},
+			{"all 5 groups differ v7 (with instant)", allDiffV7R, allDiffV7L, true},
+			{"non-RFC variant uuid with coinciding group", "1111aaaa-2222-48d1-2444-444455556666", "9999cccc-7777-48d1-2888-000011112222", true},
+			{"all 5 groups differ v4", mRec, mLiv, false},
+			{"identical v4 uuids", coincV4Rec, coincV4Rec, false},
+			{"only 16-bit group changed v4 (no >=32-bit change)", "1111aaaa-2222-48d1-9444-444455556666", "1111aaaa-7777-48d1-9444-444455556666", false},
+			{"only 16-bit group changed v7 (no >=32-bit change)", "0195a1b2-2222-78d1-9444-444455556666", "0195a1b2-7777-78d1-9444-444455556666", false},
+			{"non-uuid string", "not-a-uuid-at-all-here", "other-not-a-uuid-here", false},
+			{"non-uuid with coinciding word and >=32-bit changed word", "prefix-1111aaaa2222-same", "prefix-9999cccc7777-same", false},
+			{"asymmetric rec non-uuid, live uuid", "zzzzzzzz-2222-48d1-9444-444455556666", coincV4Live, false},
+			{"asymmetric rec uuid, live non-uuid", coincV4Rec, "zzzzzzzz-7777-48d1-8888-000011112222", false},
+			{"asymmetric rec >=32-bit hex, live <32-bit digits", "1111aaaa-2222-48d1-9444-444455556666", "12345678-2222-48d1-9444-444455556666", false},
+			{"asymmetric rec <32-bit digits, live >=32-bit hex", "12345678-2222-48d1-9444-444455556666", "1111aaaa-2222-48d1-9444-444455556666", false},
+			{"non-uuid instant", "2026-10-14T10:00:00Z", "2026-10-14T10:01:00.500Z", false},
+		} {
+			rd := readText(tc.rec, tc.live)
+			if got := wholeCopyUUID(tc.rec, tc.live, rd); got != tc.want {
+				t.Errorf("%s: wholeCopyUUID = %v, want %v", tc.name, got, tc.want)
+			}
+		}
+	})
+}

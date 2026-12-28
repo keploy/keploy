@@ -19,16 +19,29 @@ func PatternWhy(field string, patterns []string, side, shape string) string {
 	return PatternValuesWhy(field, patterns, "the "+side+" value ("+shape+")", false)
 }
 
+// ResponsePatternWhy is PatternWhy for a test's response comparison, whose
+// noise is not keploy.yml's alone: the test set's, and what auto-replay
+// learned (a header's value shape), are merged into it. So it names no
+// source it cannot know.
+func ResponsePatternWhy(field string, patterns []string, side, shape string) string {
+	return patternValuesWhy("the noise applied to this test", field, patterns, "the "+side+" value ("+shape+")", false)
+}
+
 // PatternValuesWhy is PatternWhy of the values outside the patterns as
 // values names them, by shape ("the live value (a string of 4 bytes) and
 // the recorded values (a string of 2 bytes and 3 more)":
 // mismatch.PatternMiss.Why); many says they are more than one.
 func PatternValuesWhy(field string, patterns []string, values string, many bool) string {
+	return patternValuesWhy("keploy.yml's noise", field, patterns, values, many)
+}
+
+// patternValuesWhy is PatternValuesWhy naming the noise by source.
+func patternValuesWhy(source, field string, patterns []string, values string, many bool) string {
 	verb := "is"
 	if many {
 		verb = "are"
 	}
-	return fmt.Sprintf("keploy.yml's noise lets %s vary only within %s; %s %s outside it, so it is compared", field, quotedList(patterns), values, verb)
+	return fmt.Sprintf("%s lets %s vary only within %s; %s %s outside it, so it is compared", source, field, quotedList(patterns), values, verb)
 }
 
 // quotedList is patterns, each quoted, comma-joined.
@@ -82,7 +95,7 @@ func bodyPatternWhys(ni noiseIndex, bodyNoise map[string][]string, exp, act path
 		if liveIn[p] {
 			side, m = "recorded", exp
 		}
-		out = append(out, PatternWhy(p, applied, side, pathShape(m, p)))
+		out = append(out, ResponsePatternWhy(p, applied, side, pathShape(m, p)))
 	}
 	return out
 }
@@ -162,7 +175,7 @@ func regexpTexts(regs []*regexp.Regexp) []string {
 }
 
 // HeaderPatternWhys are the reasons for the headers of res (CompareHeaders')
-// that differ while keploy.yml's noise lets them vary only within patterns:
+// that differ while the noise applied to this test lets them vary only within patterns:
 // the live values are outside them unless each matches, and then the
 // recorded ones are. A header's shape is its first value outside the
 // patterns, by length, or absent.
@@ -182,7 +195,7 @@ func HeaderPatternWhys(res []models.HeaderResult, noise map[string][]string) []s
 		if allMatchAnyRegex(values, pats) {
 			side, values = "recorded", hr.Expected.Value
 		}
-		out = append(out, PatternWhy("header."+name, pats, side, headerShape(values, pats)))
+		out = append(out, ResponsePatternWhy("header."+name, pats, side, headerShape(values, pats)))
 	}
 	sort.Strings(out)
 	return out

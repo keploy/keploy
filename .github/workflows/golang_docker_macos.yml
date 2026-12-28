@@ -52,6 +52,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Verify bindaddr and portholder on macOS host
+        if: matrix.app.name == 'echo-sql'
+        shell: bash
+        run: |
+          if ! command -v go >/dev/null 2>&1; then
+            echo "ERROR: go toolchain not found on macOS runner PATH; cannot run bindaddr/portholder host gate" >&2
+            exit 1
+          fi
+          go test -count=1 -v ./utils/bindaddr ./utils/portholder
+
       - name: Verify Docker Desktop is running (macOS)
         run: |
           if ! docker info >/dev/null 2>&1; then
