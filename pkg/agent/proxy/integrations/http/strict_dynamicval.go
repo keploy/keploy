@@ -1949,6 +1949,47 @@ func (h *HTTP) strictDynamicValServeModeWithMeta(
 	return h.strictDynamicValServeModeWithMetaAndPrev(ctx, input, live, pool, own, mockDb, n, statefulMocks, near, cachedDiffs, appMadeOwnOnly, nil, outcome, metaIx, metaPK, isExcluded)
 }
 
+// giantStrictDefer holds the best non-top-tier dynamicval fit seen during a
+// single giant-disk streaming pass so matchGiantStrict never calls
+// httpMockDateZoneRank on non-matching mocks. Top-tier (exact-login when live
+// carries login AND known-zone when live carries clock date/time) fits serve
+// and stop streaming immediately; lower-tier fits are deferred without claiming
+// until stream end, preserving login-before-zone order.
+type giantStrictDefer struct {
+	wantExactLogin bool
+	wantKnownZone  bool
+	liveH          map[string]string
+	now            time.Time
+	best           *models.Mock
+	bestExactLogin bool
+	bestDateRank   uint8
+}
+
+func (d *giantStrictDefer) consider(m *models.Mock, exactLogin bool, dateRank uint8) {
+	if d == nil || m == nil {
+		return
+	}
+	if d.best == nil {
+		d.best = m
+		d.bestExactLogin = exactLogin
+		d.bestDateRank = dateRank
+		return
+	}
+	if d.wantExactLogin && exactLogin != d.bestExactLogin {
+		if exactLogin {
+			d.best = m
+			d.bestExactLogin = true
+			d.bestDateRank = dateRank
+		}
+		return
+	}
+	if d.wantKnownZone && dateRank < d.bestDateRank {
+		d.best = m
+		d.bestExactLogin = exactLogin
+		d.bestDateRank = dateRank
+	}
+}
+
 func (h *HTTP) strictDynamicValServeTransient(
 	ctx context.Context,
 	input *req,
@@ -1959,7 +2000,21 @@ func (h *HTTP) strictDynamicValServeTransient(
 	n strictNoise,
 	statefulMocks bool,
 ) (served *models.Mock, answered *answeredSequence, retry bool, err error) {
-	return h.strictDynamicValServeModeCore(ctx, input, live, pool, own, mockDb, n, statefulMocks, nil, nil, false, nil, nil, nil, "", nil, true)
+	return h.strictDynamicValServeModeCore(ctx, input, live, pool, own, mockDb, n, statefulMocks, nil, nil, false, nil, nil, nil, "", nil, true, nil)
+}
+
+func (h *HTTP) strictDynamicValServeTransientDeferred(
+	ctx context.Context,
+	input *req,
+	live destination,
+	pool []*models.Mock,
+	own func(*models.Mock) bool,
+	mockDb integrations.MockMemDb,
+	n strictNoise,
+	statefulMocks bool,
+	giantDefer *giantStrictDefer,
+) (served *models.Mock, answered *answeredSequence, retry bool, err error) {
+	return h.strictDynamicValServeModeCore(ctx, input, live, pool, own, mockDb, n, statefulMocks, nil, nil, false, nil, nil, nil, "", nil, true, giantDefer)
 }
 
 func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
@@ -1980,7 +2035,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 	metaPK string,
 	isExcluded func(*models.Mock) bool,
 ) (served *models.Mock, answered *answeredSequence, retry bool, err error) {
-	return h.strictDynamicValServeModeCore(ctx, input, live, pool, own, mockDb, n, statefulMocks, near, cachedDiffs, appMadeOwnOnly, prevRepeatRec, outcome, metaIx, metaPK, isExcluded, false)
+	return h.strictDynamicValServeModeCore(ctx, input, live, pool, own, mockDb, n, statefulMocks, near, cachedDiffs, appMadeOwnOnly, prevRepeatRec, outcome, metaIx, metaPK, isExcluded, false, nil)
 }
 
 func (h *HTTP) strictDynamicValServeModeCore(
@@ -2001,6 +2056,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 	metaPK string,
 	isExcluded func(*models.Mock) bool,
 	transientPool bool,
+	giantDefer *giantStrictDefer,
 ) (served *models.Mock, answered *answeredSequence, retry bool, err error) {
 	if len(pool) == 0 {
 		return nil, nil, false, nil
@@ -3482,6 +3538,18 @@ func (h *HTTP) strictDynamicValServeModeCore(
 					return nil, nil, false, nil
 				}
 				if pAct == integrations.OutsidePauseServe && pPicked != nil {
+					if giantDefer != nil {
+						topExactLogin := !giantDefer.wantExactLogin || anyFitHasExactLogin([]*models.Mock{pPicked}, giantDefer.liveH)
+						topDateRank := uint8(dynamicval.DateZoneRankKnownZone)
+						if giantDefer.wantKnownZone {
+							topDateRank = h.httpMockDateZoneRank(ctx, mockDb, input, live, pPicked, n, giantDefer.now)
+						}
+						if !topExactLogin || topDateRank > dynamicval.DateZoneRankKnownZone {
+							outsidePauseClaimsFor(mockDb).unreserve(pPicked.Name)
+							giantDefer.consider(pPicked, topExactLogin, topDateRank)
+							return nil, nil, false, nil
+						}
+					}
 					wasUsedBeforeClaim := integrations.IsRecordingUsed(mockDb, pPicked)
 					sv, claimed, cErr := h.claim(ctx, pPicked, mockDb, nil, nil)
 					if cErr != nil {
@@ -3720,6 +3788,24 @@ func (h *HTTP) strictDynamicValServeModeCore(
 					fits = bestEq
 				}
 			}
+		}
+	}
+
+	if giantDefer != nil && len(fits) > 0 {
+		// Decide top-tier (exact-login when live has login AND known-zone rank 0
+		// when live has clock date/time) ONLY on the single chunk winner fits[0]
+		// so non-matching recordings incur zero httpMockDateZoneRank calls.
+		topExactLogin := !giantDefer.wantExactLogin || anyFitHasExactLogin(fits[:1], giantDefer.liveH)
+		topDateRank := uint8(dynamicval.DateZoneRankKnownZone)
+		if giantDefer.wantKnownZone {
+			topDateRank = h.httpMockDateZoneRank(ctx, mockDb, input, live, fits[0], n, giantDefer.now)
+		}
+		if !topExactLogin || topDateRank > dynamicval.DateZoneRankKnownZone {
+			if rollbackHeader != nil {
+				rollbackHeader()
+			}
+			giantDefer.consider(fits[0], topExactLogin, topDateRank)
+			return nil, nil, false, nil
 		}
 	}
 

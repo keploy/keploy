@@ -1613,7 +1613,7 @@ func (h *HTTP) selectOutsideRuleASecondLookFromStore(
 						return errIncompleteHTTPShapeScan
 					}
 					if !stoppedByCap && !wholeDone {
-						return errIncompleteHTTPShapeScan
+						return errNoHTTPDiskRecordedSet
 					}
 					return nil
 				},
@@ -1627,8 +1627,10 @@ func (h *HTTP) selectOutsideRuleASecondLookFromStore(
 			return nil
 		}
 		if scanErr != nil {
-			noteHTTPStartHerdNonShareable(ctx)
-			if !errors.Is(scanErr, errIncompleteHTTPShapeScan) && h.Logger != nil {
+			if !errors.Is(scanErr, errNoHTTPDiskRecordedSet) {
+				noteHTTPStartHerdNonShareable(ctx)
+			}
+			if !errors.Is(scanErr, errIncompleteHTTPShapeScan) && !errors.Is(scanErr, errNoHTTPDiskRecordedSet) && h.Logger != nil {
 				h.Logger.Warn("failed streaming recorded HTTP set during outside second look", zap.Error(scanErr))
 			}
 			// Fall back to direct bounded streaming so a transient load error
