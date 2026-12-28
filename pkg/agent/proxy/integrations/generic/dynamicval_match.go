@@ -5034,6 +5034,62 @@ func pickTieredGenericDynamicFit(cands []genericDynamicFit, liveBytes []byte, re
 	return genericDynamicFit{}, false
 }
 
+// preferEarliestSameRecordedPayload ensures the 10s same-clock-distance
+// boundary orders nothing between unused recordings carrying the exact same
+// recorded payload bytes: among earlier unused candidates in the same
+// noise/binding/conflict class with identical recorded bytes, recorded order
+// wins.
+func preferEarliestSameRecordedPayload(winner genericDynamicFit, lists ...[]genericDynamicFit) genericDynamicFit {
+	if winner.alreadyServed || winner.exactLiteral || winner.recPrep == nil || len(winner.recPrep.raw) == 0 || winner.sameDistDateCount == 0 {
+		return winner
+	}
+	var winnerNoise []string
+	if winner.mock != nil {
+		winnerNoise = winner.mock.Noise
+	}
+	best := winner
+	for _, list := range lists {
+		for _, c := range list {
+			if c.idx >= winner.idx || c.alreadyServed {
+				continue
+			}
+			if winner.diffBareDateCount > 0 && !isSameCalendarDayUTC(c.recordedAt, winner.recordedAt) {
+				continue
+			}
+			if c.echoConflict != winner.echoConflict ||
+				c.usedExistingBinding != winner.usedExistingBinding ||
+				c.wholeBinaryMasked != winner.wholeBinaryMasked ||
+				c.oversizedBinary != winner.oversizedBinary ||
+				c.usedArrayReorder != winner.usedArrayReorder {
+				continue
+			}
+			var cNoise []string
+			if c.mock != nil {
+				cNoise = c.mock.Noise
+			}
+			if !slices.Equal(cNoise, winnerNoise) {
+				continue
+			}
+			if c.recPrep == nil || !bytes.Equal(c.recPrep.raw, winner.recPrep.raw) {
+				continue
+			}
+			if c.idx < best.idx {
+				best = c
+			}
+		}
+	}
+	if best.idx != winner.idx && !winner.anyUnclear {
+		best.sameDistDateCount = winner.sameDistDateCount
+		best.softDateUnclear = winner.softDateUnclear
+		best.softBoltBookmarks = winner.softBoltBookmarks
+		best.softCHClientMeta = winner.softCHClientMeta
+		best.unclearField = winner.unclearField
+		best.unclearReason = winner.unclearReason
+		best.clockZonePin = winner.clockZonePin
+	}
+	return best
+}
+
 func pickBestGenericDynamicFit(fits []genericDynamicFit, liveBytes []byte, reqBuffs [][]byte) (genericDynamicFit, bool) {
 	if len(fits) == 0 {
 		return genericDynamicFit{}, false
@@ -5736,7 +5792,7 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 		pickAppFits = reorderedAppFits
 	}
 	if len(pickAppFits) == 1 {
-		f := pickAppFits[0]
+		f := preferEarliestSameRecordedPayload(pickAppFits[0], pickAppFits, unclearFits)
 		baseOpts.ClockZonePin.CommitFrom(f.clockZonePin)
 		return genericDynamicMatchOutcome{
 			index:             f.idx,
@@ -5768,6 +5824,7 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 		if !ok {
 			return none
 		}
+		f = preferEarliestSameRecordedPayload(f, pickAppFits, unclearFits)
 		baseOpts.ClockZonePin.CommitFrom(f.clockZonePin)
 		return genericDynamicMatchOutcome{
 			index:             f.idx,
@@ -5821,6 +5878,7 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 			if !ok {
 				return none
 			}
+			f = preferEarliestSameRecordedPayload(f, candUnclear)
 			// Ask once for the winning unclear candidate (never inside the scan
 			// loop): skip recordings assigned to another active test and try
 			// the next best candidate.
