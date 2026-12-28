@@ -418,6 +418,10 @@ func (h *HTTP) pickHTTPLoginTokenOutsidePause(
 	servedTracker := servedInReplayFor(mockDb)
 	oneLoginTr := h.oneLoginCITrackerFor(mockDb)
 	claims := outsidePauseClaimsFor(mockDb)
+	if isReadOnlyHTTPInput(input) {
+		// Repeatable reads never single-reserve in outsidePauseClaims (SR#206).
+		claims = nil
+	}
 	curPause, sched, hasSched := integrations.CurrentPauseIndex(mockDb)
 
 	presentPause := make([]*models.Mock, 0, len(ordered))
@@ -1036,6 +1040,10 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 	servedTracker := servedInReplayFor(mockDb)
 	oneLoginTr := h.oneLoginCITrackerFor(mockDb)
 	claims := outsidePauseClaimsFor(mockDb)
+	if isReadOnlyHTTPInput(input) {
+		// Repeatable reads never single-reserve in outsidePauseClaims (SR#206).
+		claims = nil
+	}
 	unmaskedN := unmaskedStrictNoise(n)
 
 	// Step 1: Equal in everything first (0 unmasked diffs).
@@ -1049,6 +1057,21 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 		exactAll = preferLatestStartupBoot(exactAll, nil, integrations.StartupCutoffOf(mockDb))
 		if dryCheck {
 			return nil, false, false
+		}
+		if isReadOnlyHTTPInput(input) {
+			// Repeatable equal reads never single-reserve in claims or
+			// hard-refuse concurrent callers (INBOX 11:50 #1, 11:51 #3,
+			// SR#205/#206): prefer the earliest unused in present pause, else
+			// earliest unused overall, else repeat the first matching row.
+			if u := pickHTTPEarliestUnusedInPresentPause(mockDb, servedTracker, oneLoginTr, nil, exactAll); u != nil {
+				return u, false, true
+			}
+			for _, m := range exactAll {
+				if !httpIsOutsideWriteMockUsed(mockDb, servedTracker, oneLoginTr, nil, m) {
+					return m, false, true
+				}
+			}
+			return exactAll[0], false, true
 		}
 		if u := pickHTTPEarliestUnusedInPresentPause(mockDb, servedTracker, oneLoginTr, claims, exactAll); u != nil {
 			return u, false, true
@@ -1476,6 +1499,10 @@ func (h *HTTP) filterOutsideChangedWriteCandidatesWithPause(
 	servedTracker := servedInReplayFor(mockDb)
 	oneLoginTr := h.oneLoginCITrackerFor(mockDb)
 	claims := outsidePauseClaimsFor(mockDb)
+	if isReadOnlyHTTPInput(input) {
+		// Repeatable reads never single-reserve in outsidePauseClaims (SR#206).
+		claims = nil
+	}
 	liveHostKnown := recordedSetHasDestination(mockDb, allCands, live)
 	liveH := buildLiveHeaderLower(input.header)
 	liveLoginKnownInCands := anyFitHasExactLogin(allCands, liveH)
@@ -2092,6 +2119,10 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 	servedTracker := servedInReplayFor(mockDb)
 	oneLoginTr := h.oneLoginCITrackerFor(mockDb)
 	claims := outsidePauseClaimsFor(mockDb)
+	if isReadOnlyHTTPInput(input) {
+		// Repeatable reads never single-reserve in outsidePauseClaims (SR#206).
+		claims = nil
+	}
 	liveHostKnown := recordedSetHasDestination(mockDb, routeCands, live)
 	inGap := isOutsideCallInGap(mockDb) || !integrations.OutsideTestView(mockDb)
 	now := integrations.AppClockNow(mockDb, time.Now())
@@ -2296,7 +2327,7 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 		}
 		switch dec.Action {
 		case integrations.OutsidePauseServe:
-			if !claims.tryReserve(dec.Mock.Name) {
+			if claims != nil && !claims.tryReserve(dec.Mock.Name) {
 				continue
 			}
 			return integrations.OutsidePauseServe, dec.Mock, true
@@ -2304,6 +2335,13 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 			if (isReadOnlyHTTPInput(input) || !isNarrowOutsideHTTPWrite(input)) && allOutsideDiffsAppMadeOrUnclear(combinedDiffs) {
 				if fb := h.pickHTTPOutsideChangedReadFallback(mockDb, input, sortMocksRecordedOrder(shapeCands), servedTracker, oneLoginTr, claims, false); fb != nil {
 					return integrations.OutsidePauseServe, fb, true
+				}
+				// Repeatable equal-answer ephemeral-only read inside an open
+				// test (e.g. GET /own/settings?request_id=<uuid> with 1 narrowed
+				// candidate already served once): repeat the same recording
+				// instead of refusing (SR#206).
+				if isReadOnlyHTTPInput(input) && len(shapeCands) > 0 && allDiffsAreNonEntityEphemeral(strictDiff(ctx, input, live, shapeCands[0], n)) {
+					return integrations.OutsidePauseServe, shapeCands[0], true
 				}
 			}
 			httpOutsidePauseLogRefusal(h.Logger, input, dec)
@@ -2396,6 +2434,10 @@ func (h *HTTP) matchGiantOutsidePause(
 	servedTracker := servedInReplayFor(mockDb)
 	oneLoginTr := h.oneLoginCITrackerFor(mockDb)
 	claims := outsidePauseClaimsFor(mockDb)
+	if isReadOnlyHTTPInput(input) {
+		// Repeatable reads never single-reserve in outsidePauseClaims (SR#206).
+		claims = nil
+	}
 	inGap := isOutsideCallInGap(mockDb)
 	curPause, sched, hasSched := integrations.CurrentPauseIndex(mockDb)
 	now := integrations.AppClockNow(mockDb, time.Now())

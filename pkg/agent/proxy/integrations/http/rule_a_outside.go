@@ -74,9 +74,11 @@ func httpWriteDiffDisallowed(
 	hasUnadmittedOther := false
 	for _, f := range diffs {
 		single := []strictField{f}
-		// Named HTTP protocol exception (3.13.23): sequence counters and
-		// non-entity ephemeral request/trace headers/fields stay admitted.
-		if isOutsideCounterFieldPath(f.diff.Path) || allDiffsAreNonEntityEphemeral(single) {
+		// Named HTTP protocol exception (3.13.23): sequence counters,
+		// JSON-RPC root correlation id, and non-entity ephemeral fields stay
+		// admitted.
+		if isOutsideCounterFieldPath(f.diff.Path) || allDiffsAreNonEntityEphemeral(single) ||
+			(strings.EqualFold(f.diff.Path, "body.id") && bytes.Contains(input.body, []byte(`"jsonrpc"`))) {
 			continue
 		}
 		fieldName := httpWriteAdmitFieldName(input, f.diff.Path)
@@ -98,11 +100,10 @@ func httpWriteDiffDisallowed(
 				if rSeg == lSeg || rSeg == "" || lSeg == "" {
 					continue
 				}
-				if len(rSeg) >= 6 && len(lSeg) >= 6 && !fieldOpts.RecordedAt.IsZero() && dynamicval.MatchTimestamp(rSeg, lSeg, fieldOpts) {
-					hasMovedClock = true
-					continue
-				}
 				if dynamicval.AdmitBareReceiptWriteDiffWithOptions(fieldName, rSeg, lSeg, fieldOpts) {
+					if !bareReceipt && len(rSeg) >= 6 && len(lSeg) >= 6 && !fieldOpts.RecordedAt.IsZero() && dynamicval.MatchTimestamp(rSeg, lSeg, fieldOpts) {
+						hasMovedClock = true
+					}
 					continue
 				}
 				if bareReceipt {
@@ -119,11 +120,10 @@ func httpWriteDiffDisallowed(
 				continue
 			}
 			if recRaw != "" && liveRaw != "" {
-				if len(recRaw) >= 6 && len(liveRaw) >= 6 && !fieldOpts.RecordedAt.IsZero() && dynamicval.MatchTimestamp(recRaw, liveRaw, fieldOpts) {
-					hasMovedClock = true
-					continue
-				}
 				if dynamicval.AdmitBareReceiptWriteDiffWithOptions(fieldName, recRaw, liveRaw, fieldOpts) {
+					if !bareReceipt && len(recRaw) >= 6 && len(liveRaw) >= 6 && !fieldOpts.RecordedAt.IsZero() && dynamicval.MatchTimestamp(recRaw, liveRaw, fieldOpts) {
+						hasMovedClock = true
+					}
 					continue
 				}
 			}
@@ -135,17 +135,16 @@ func httpWriteDiffDisallowed(
 		}
 		rec := strings.TrimSpace(unquoteStrictDiffVal(f.diff.Expected))
 		live := strings.TrimSpace(unquoteStrictDiffVal(f.diff.Actual))
-		if bareReceipt && (f.diff.Kind != models.DiffKindValueChanged || rec == "" || live == "") {
+		if bareReceipt && ((f.diff.Kind != "" && f.diff.Kind != models.DiffKindValueChanged) || rec == "" || live == "") {
 			return true
 		}
 		if rec == "" || live == "" || rec == live {
 			continue
 		}
-		if len(rec) >= 6 && len(live) >= 6 && !fieldOpts.RecordedAt.IsZero() && dynamicval.MatchTimestamp(rec, live, fieldOpts) {
-			hasMovedClock = true
-			continue
-		}
 		if dynamicval.AdmitBareReceiptWriteDiffWithOptions(fieldName, rec, live, fieldOpts) {
+			if !bareReceipt && len(rec) >= 6 && len(live) >= 6 && !fieldOpts.RecordedAt.IsZero() && dynamicval.MatchTimestamp(rec, live, fieldOpts) {
+				hasMovedClock = true
+			}
 			continue
 		}
 		if bareReceipt {

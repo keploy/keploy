@@ -3,6 +3,7 @@ package http_test
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -21,6 +22,13 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
+
+func parityV4UUID(n int) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("parity-v4-uuid-%d", n)))
+	sum[6] = (sum[6] & 0x0f) | 0x40
+	sum[8] = (sum[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", sum[0:4], sum[4:6], sum[6:8], sum[8:10], sum[10:16])
+}
 
 func makeWriteParityMock(name, method, path, body, respBody string, ts time.Time) *models.Mock {
 	hdr := map[string]string{
@@ -475,6 +483,9 @@ func TestHTTP_GiantNonClosedListReceipt_FastEqualsFull(t *testing.T) {
 	t0 := time.Date(2026, 12, 28, 8, 0, 0, 0, time.UTC)
 	const nRecs = 4200
 
+	makeUUID := func(n int) string {
+		return parityV4UUID(7000000 + n)
+	}
 	cases := []struct {
 		name         string
 		reqBody      func(i int) string
@@ -484,23 +495,23 @@ func TestHTTP_GiantNonClosedListReceipt_FastEqualsFull(t *testing.T) {
 	}{
 		{
 			name:         "constant_status_queued",
-			reqBody:      func(i int) string { return fmt.Sprintf(`{"id":%d}`, i+1) },
+			reqBody:      func(i int) string { return fmt.Sprintf(`{"id":%q}`, makeUUID(i+1)) },
 			respBody:     func(int) string { return `{"status":"queued"}` },
-			liveBody:     `{"id":999999}`,
+			liveBody:     fmt.Sprintf(`{"id":%q}`, makeUUID(999999)),
 			wantServedOK: true,
 		},
 		{
 			name:         "constant_received_true_with_bool_req_field",
-			reqBody:      func(i int) string { return fmt.Sprintf(`{"id":%d,"active":true}`, i+1) },
+			reqBody:      func(i int) string { return fmt.Sprintf(`{"id":%q,"active":true}`, makeUUID(i+1)) },
 			respBody:     func(int) string { return `{"received":true}` },
-			liveBody:     `{"id":999999,"active":true}`,
+			liveBody:     fmt.Sprintf(`{"id":%q,"active":true}`, makeUUID(999999)),
 			wantServedOK: true,
 		},
 		{
 			name:         "server_minted_receipt_id",
-			reqBody:      func(i int) string { return fmt.Sprintf(`{"id":%d}`, i+1) },
+			reqBody:      func(i int) string { return fmt.Sprintf(`{"id":%q}`, makeUUID(i+1)) },
 			respBody:     func(i int) string { return fmt.Sprintf(`{"receipt_id":"rcpt-%d"}`, i+1) },
-			liveBody:     `{"id":999999}`,
+			liveBody:     fmt.Sprintf(`{"id":%q}`, makeUUID(999999)),
 			wantServedOK: false,
 		},
 	}
@@ -562,6 +573,7 @@ func TestHTTP_GiantNonClosedListReceipt_FastEqualsFull(t *testing.T) {
 						{TestCase: "test-1", Start: t0.Add(10 * time.Second), End: t0.Add(15 * time.Second)},
 						{TestCase: "test-2", Start: t0.Add(25 * time.Second), End: t0.Add(30 * time.Second)},
 					})
+					mm.SetRecordedAll(disk.RangeAll)
 					mm.SetRecordedAllRequestsOnly(disk.RangeAllRequestsOnly)
 					mm.SetRecordedOfKind(disk.RangeKind)
 					mm.SetRecordingSource(disk.RangeKeys)
@@ -637,16 +649,19 @@ func TestHTTP_GiantMultiPause_EchoThenReceipt_FastEqualsFull(t *testing.T) {
 						t.Fatalf("disk.Add %s: %v", m.Name, err)
 					}
 				}
+				makeUUID := func(n int) string {
+					return parityV4UUID(8000000 + n)
+				}
 				poolNames := make([]string, 0, tc.p1Count+tc.p2Count)
 				for i := 0; i < tc.p1Count; i++ {
-					id := i + 1
+					id := makeUUID(i + 1)
 					ts := t0.Add(16*time.Second + time.Duration(i)*time.Microsecond)
 					m := makeWriteParityMock(
 						fmt.Sprintf("p1-echo-%d", i),
 						"POST",
 						"/audit",
-						fmt.Sprintf(`{"id":%d}`, id),
-						fmt.Sprintf(`{"wrote":%d}`, id),
+						fmt.Sprintf(`{"id":%q}`, id),
+						fmt.Sprintf(`{"wrote":%q}`, id),
 						ts,
 					)
 					poolNames = append(poolNames, m.Name)
@@ -655,13 +670,13 @@ func TestHTTP_GiantMultiPause_EchoThenReceipt_FastEqualsFull(t *testing.T) {
 					}
 				}
 				for i := 0; i < tc.p2Count; i++ {
-					id := tc.p1Count + i + 1
+					id := makeUUID(tc.p1Count + i + 1)
 					ts := t0.Add(31*time.Second + time.Duration(i)*time.Microsecond)
 					m := makeWriteParityMock(
 						fmt.Sprintf("p2-rcpt-%d", i),
 						"POST",
 						"/audit",
-						fmt.Sprintf(`{"id":%d}`, id),
+						fmt.Sprintf(`{"id":%q}`, id),
 						`{"status":"queued"}`,
 						ts,
 					)
@@ -684,6 +699,7 @@ func TestHTTP_GiantMultiPause_EchoThenReceipt_FastEqualsFull(t *testing.T) {
 					{TestCase: "test-1", Start: t0.Add(10 * time.Second), End: t0.Add(15 * time.Second)},
 					{TestCase: "test-2", Start: t0.Add(25 * time.Second), End: t0.Add(30 * time.Second)},
 				})
+				mm.SetRecordedAll(disk.RangeAll)
 				mm.SetRecordedAllRequestsOnly(disk.RangeAllRequestsOnly)
 				mm.SetRecordedOfKind(disk.RangeKind)
 				mm.SetRecordingSource(disk.RangeKeys)
@@ -704,7 +720,7 @@ func TestHTTP_GiantMultiPause_EchoThenReceipt_FastEqualsFull(t *testing.T) {
 				mm.ServeExactPool(models.PoolKeyNone, poolNames)
 
 				parser := httpparser.New(zap.NewNop()).(*httpparser.HTTP)
-				code, body, _ := sendWriteParityCall(t, parser, mm, "POST", "/audit", `{"id":999999}`)
+				code, body, _ := sendWriteParityCall(t, parser, mm, "POST", "/audit", fmt.Sprintf(`{"id":%q}`, makeUUID(999999)))
 				return code, body
 			}
 

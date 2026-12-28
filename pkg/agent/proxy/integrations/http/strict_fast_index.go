@@ -2576,7 +2576,7 @@ func (h *HTTP) strictLastDoorServe(
 				}
 			} else if isOutsideCallInGap(mockDb) && !isHTTPDataFreeWrite(input, candMock) {
 				return nil, false, nil
-			} else if (own != nil && !own(candMock)) && !isReadOnlyHTTPInput(input) && isHTTPDataFreeWrite(input, candMock) && httpWriteDiffDisallowed(ctx, mockDb, input, candMock, diffs, false) {
+			} else if (own == nil || !own(candMock)) && !isReadOnlyHTTPInput(input) && isHTTPDataFreeWrite(input, candMock) && httpWriteDiffDisallowed(ctx, mockDb, input, candMock, diffs, false) {
 				return nil, false, nil
 			}
 		}

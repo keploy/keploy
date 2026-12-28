@@ -2213,7 +2213,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 				if dynIx != nil && dynIx.isConsumed(cm) {
 					continue
 				}
-				if mockSpent(cm.Name) || spent(cm) {
+				if !isBucketRepeatableRead(ctx) && (mockSpent(cm.Name) || spent(cm)) {
 					continue
 				}
 				if integrations.S12Background(mockDb) && integrations.InBackground(mockDb, cm.Name) {
@@ -2733,7 +2733,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 				if dynIx != nil && dynIx.isConsumed(m) {
 					return false
 				}
-				if mockSpent(m.Name) || spent(m) {
+				if !isBucketRepeatableRead(ctx) && (mockSpent(m.Name) || spent(m)) {
 					return false
 				}
 				if integrations.S12Background(mockDb) && integrations.InBackground(mockDb, m.Name) {
@@ -3041,7 +3041,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 				if dynIx != nil && dynIx.isConsumed(m) {
 					continue
 				}
-				if mockSpent(m.Name) || spent(m) {
+				if !isBucketRepeatableRead(ctx) && (mockSpent(m.Name) || spent(m)) {
 					continue
 				}
 				if skipMaskedPath != "" {
@@ -3651,7 +3651,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 		}
 	}
 	if isRead {
-		if !allMeasured && !allOwnMovedTime && !allExactMovedNonInbound && !allMarkedExcuse && !ownDatePeriodRollover {
+		if !isBucketRepeatableRead(ctx) && !allMeasured && !allOwnMovedTime && !allExactMovedNonInbound && !allMarkedExcuse && !ownDatePeriodRollover {
 			exactElsewhere := false
 			if allOwnDateOnly && len(chosen) > 0 && chosen[0].mock != nil {
 				exactElsewhere = h.hasEligibleExactCallElsewhereInSet(ctx, input, live, mockDb, exactN, chosen[0].mock)
@@ -4187,7 +4187,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 		}
 	}
 
-	if bindingStore != nil && len(cand.pairs) > 0 {
+	if bindingStore != nil && len(cand.pairs) > 0 && !isBucketRepeatableRead(ctx) {
 		bindingStore.record(testStamp, cand.pairs)
 	}
 	echoed := 0
@@ -6708,7 +6708,7 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 	if recVal == liveVal {
 		return true
 	}
-	if !opts.MockReplay && recVal != "" && liveVal != "" {
+	if !opts.MockReplay && recVal != "" && liveVal != "" && !isHTTPBucketUnsafeFieldName(fieldPath) {
 		bound, conflict := bindings.lookup(recVal, liveVal)
 		if conflict {
 			return s.refuse(refuseDynamicValDifferent, fieldPath)
@@ -8808,7 +8808,7 @@ func (s *dynamicEvalState) shouldEvalSlashValueWhole(fieldPath, recVal, liveVal 
 		strings.HasPrefix(liveVal, "http://") || strings.HasPrefix(liveVal, "https://") {
 		return true
 	}
-	if !opts.MockReplay && recVal != "" && liveVal != "" {
+	if !opts.MockReplay && recVal != "" && liveVal != "" && !isHTTPBucketUnsafeFieldName(fieldPath) {
 		if bound, conflict := bindings.lookup(recVal, liveVal); bound || conflict {
 			return true
 		}

@@ -395,6 +395,9 @@ func allowHTTPChangedDiffInPhase(
 			emitAPIKeyQueryNotice(mockDb, m, diffs)
 			return true
 		}
+		if isReadOnlyHTTPInput(input) && nonEntity && !cand.hasClockMismatch {
+			return true
+		}
 		isMutatingWrite := !isReadOnlyOrLookupHTTPInput(input) && !isReadOnlyHTTPMock(m)
 		allowWrite := dataFreeWrite
 		if isMutatingWrite && !dataFreeWrite {

@@ -128,6 +128,18 @@ func TestHTTP_OutsideGapWrite_UUIDEchoedInResponse_Refused(t *testing.T) {
 			mm.SetRecordedAllRequestsOnly(disk.RangeAllRequestsOnly)
 			mm.SetMocksWithWindow(nil, nil, models.BaseTime, recAt.Add(300*time.Second))
 		} else {
+			allRecs := make([]*models.Mock, 0, len(mocks)+2)
+			allRecs = append(allRecs, tc1, tc2)
+			allRecs = append(allRecs, mocks...)
+			mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+				for _, m := range allRecs {
+					mc := m
+					if !visit(mc.Name, func() (*models.Mock, error) { return mc, nil }) {
+						return nil
+					}
+				}
+				return nil
+			})
 			mm.SetMocksWithWindow([]*models.Mock{tc1}, mocks, models.BaseTime, recAt.Add(300*time.Second))
 		}
 		mm.ServeExactTest("tc-1", []*models.Mock{tc1})
