@@ -979,6 +979,7 @@ func matchOutsideChangedWritePool(
 	hasSharedReceiptOnly := false
 	sharedShapeReceiptOnly := false
 	prunedPlainNumber := false
+	sawRefusedPlainNumber := false
 	atAppStart := genericIsAtAppStart(mockDb, inOpenTest)
 
 	scanRes, _, attempted, scanErr := runSharedOutsideWriteShapeScan(
@@ -1050,6 +1051,9 @@ func matchOutsideChangedWritePool(
 				break
 			}
 			if !res.matched || res.opaqueBinaryDiff || res.unclearReason == "binary_frame_diff" || res.unclearReason == "token_count_unclear" {
+				if res.usedUnnamedPlainNumber {
+					sawRefusedPlainNumber = true
+				}
 				continue
 			}
 			if len(res.bindings) > 0 {
@@ -1088,6 +1092,9 @@ func matchOutsideChangedWritePool(
 					break
 				}
 				if !res.matched || res.opaqueBinaryDiff || res.unclearReason == "binary_frame_diff" || res.unclearReason == "token_count_unclear" {
+					if res.usedUnnamedPlainNumber {
+						sawRefusedPlainNumber = true
+					}
 					continue
 				}
 				if hasSharedReceiptOnly && res.usedUnnamedPlainNumber && (!sharedShapeReceiptOnly || !genericReleasedWouldAnswer(g.rep, reqBuff)) {
@@ -1124,6 +1131,9 @@ func matchOutsideChangedWritePool(
 					break
 				}
 				if !res.matched || res.opaqueBinaryDiff || res.unclearReason == "binary_frame_diff" || res.unclearReason == "token_count_unclear" {
+					if res.usedUnnamedPlainNumber {
+						sawRefusedPlainNumber = true
+					}
 					continue
 				}
 				if len(res.bindings) > 0 {
@@ -1198,6 +1208,9 @@ func matchOutsideChangedWritePool(
 				break
 			}
 			if !res.matched || res.opaqueBinaryDiff || res.unclearReason == "binary_frame_diff" || res.unclearReason == "token_count_unclear" {
+				if res.usedUnnamedPlainNumber {
+					sawRefusedPlainNumber = true
+				}
 				continue
 			}
 			if len(res.bindings) > 0 {
@@ -1796,6 +1809,9 @@ func matchOutsideChangedWritePool(
 	}
 	switch dec.Action {
 	case integrations.OutsidePauseServe:
+		if sawRefusedPlainNumber && len(fits) == 0 && !dec.AnswersHasData && !shapeReceiptOnly {
+			return nil, false, true, false, nil, genericDynamicScopeKey{}, false
+		}
 		chosen := dec.Mock
 		if len(preferredUnused) > 0 {
 			curPause, sched, hasSched := integrations.CurrentPauseIndex(root)
@@ -1903,7 +1919,7 @@ func matchOutsideChangedWritePool(
 		}
 		return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 	case integrations.OutsidePauseAsToday:
-		if !dec.AnswersHasData && len(shapeCands) > 0 && !shapeReceiptOnly && len(fits) == 0 {
+		if sawRefusedPlainNumber && len(fits) == 0 && !dec.AnswersHasData && !shapeReceiptOnly {
 			return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 		}
 		for _, m := range preferredUnused {
