@@ -294,3 +294,170 @@ func TestAppZoneDateOrder_All13Parsers(t *testing.T) {
 		})
 	}
 }
+
+// TestAppZoneDateOrder_UnknownZoneEqualDateAndMixedText verifies that when the
+// app zone is unknown (AppZoneOf(ctx) == nil):
+//  1. An equal date on the same day (or a static equal date in a multi-date
+//     text) stays rank 0 rather than falling to rank 2.
+//  2. A multi-date call holding one equal date and one changed date preserves
+//     recorded order (as without date-zone ordering) in both candidate orders.
+//  3. An equal-date recording placed beside a changed-date recording is never
+//     demoted below the changed-date recording in either recorded order.
+func TestAppZoneDateOrder_UnknownZoneEqualDateAndMixedText(t *testing.T) {
+	origLocal := time.Local
+	time.Local = time.UTC
+	t.Cleanup(func() { time.Local = origLocal })
+
+	recBase := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	sameDayNow := recBase.Add(30 * time.Minute)
+	nextDay0100IST := time.Date(2026, 12, 27, 19, 30, 0, 0, time.UTC) // 2026-12-28 01:00 +05:30
+
+	sched := models.NewWindowSchedule([]models.TestWindow{
+		{TestCase: "tc-1", Start: recBase.Add(-40 * time.Second), End: recBase.Add(-20 * time.Second)},
+		{TestCase: "tc-2", Start: recBase.Add(40 * time.Second), End: recBase.Add(60 * time.Second)},
+	})
+
+	type pairCand struct {
+		mk    *models.Mock
+		dates [2]string
+	}
+	makePairMock := func(name string, at time.Time) *models.Mock {
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Name:    name,
+			Kind:    models.Kind("ZooKeeper"),
+			Spec: models.MockSpec{
+				ReqTimestampMock: at,
+				ResTimestampMock: at.Add(time.Millisecond),
+				HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `{"ok":"` + name + `"}`},
+			},
+		}
+	}
+
+	unknownCtx := context.Background()
+	if got := AppZoneOf(unknownCtx); got != nil {
+		t.Fatalf("expected nil AppZoneOf for unknownCtx, got %v", got)
+	}
+
+	for _, mode := range []struct {
+		name   string
+		proven string
+	}{
+		{name: "m0", proven: ""},
+		{name: "m1", proven: "1"},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			t.Setenv("KEPLOY_PROVEN", mode.proven)
+
+			// 1. Multi-date text: one equal date + one changed date, unknown zone -> recorded order.
+			for _, tc := range []struct {
+				name      string
+				cands     []pairCand
+				wantFirst string
+			}{
+				{
+					name: "mixed_text_yest_first",
+					cands: []pairCand{
+						{mk: makePairMock("rec-yest", recBase.Add(1*time.Second)), dates: [2]string{"2026-12-20", "2026-12-24"}},
+						{mk: makePairMock("rec-today", recBase.Add(2*time.Second)), dates: [2]string{"2026-12-20", "2026-12-25"}},
+					},
+					wantFirst: "rec-yest",
+				},
+				{
+					name: "mixed_text_today_first",
+					cands: []pairCand{
+						{mk: makePairMock("rec-today", recBase.Add(1*time.Second)), dates: [2]string{"2026-12-20", "2026-12-25"}},
+						{mk: makePairMock("rec-yest", recBase.Add(2*time.Second)), dates: [2]string{"2026-12-20", "2026-12-24"}},
+					},
+					wantFirst: "rec-today",
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					liveDates := [2]string{"2026-12-20", "2026-12-27"}
+					req := OutsideChangedCallRequest[pairCand]{
+						ShapeKey: "ZK:SetData:/mixed",
+						Diffs:    []OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}},
+						MockOf:   func(c pairCand) *models.Mock { return c.mk },
+						Fits:     func(c pairCand) bool { return true },
+						CandidateDiffs: func(c pairCand) []OutsideWriteDiff {
+							opts := dynamicval.Options{
+								RecordedAt: c.mk.Spec.ReqTimestampMock,
+								Now:        nextDay0100IST,
+								AppZone:    AppZoneOf(unknownCtx),
+							}
+							r0 := dynamicval.ClockDateZoneRank(c.dates[0], liveDates[0], opts)
+							r1 := dynamicval.ClockDateZoneRank(c.dates[1], liveDates[1], opts)
+							if r0 != dynamicval.DateZoneRankKnownZone {
+								t.Errorf("equal static date rank=%d, want 0", r0)
+							}
+							if r1 != dynamicval.DateZoneRankKnownZone {
+								t.Errorf("valid changed date with unknown zone rank=%d, want 0", r1)
+							}
+							return []OutsideWriteDiff{
+								{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp, DateZoneRank: r0},
+								{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp, DateZoneRank: r1},
+							}
+						},
+					}
+					db := newStubOutsideWriteDB(sched, 2, true, true)
+					dec := DecideOutsideChangedCall(db, req, tc.cands)
+					if dec.Action != OutsidePauseServe || dec.Mock == nil || dec.Mock.Name != tc.wantFirst {
+						t.Fatalf("got %v/%v, want Serve %s", dec.Action, dec.Mock, tc.wantFirst)
+					}
+				})
+			}
+
+			// 2. Same-day equal recording beside a changed-date recording (e.g.
+			//    phantom +13:45 straddle 10:00 -> 10:30), unknown zone: equal
+			//    recording gets rank 0 (never rank 2 behind the changed one).
+			for _, tc := range []struct {
+				name      string
+				cands     []pairCand
+				wantFirst string
+			}{
+				{
+					name: "exact_then_changed",
+					cands: []pairCand{
+						{mk: makePairMock("rec-exact", recBase.Add(1*time.Second)), dates: [2]string{"2026-12-25", ""}},
+						{mk: makePairMock("rec-other", recBase.Add(2*time.Second)), dates: [2]string{"2026-12-24", ""}},
+					},
+					wantFirst: "rec-exact",
+				},
+				{
+					name: "changed_then_exact",
+					cands: []pairCand{
+						{mk: makePairMock("rec-other", recBase.Add(1*time.Second)), dates: [2]string{"2026-12-24", ""}},
+						{mk: makePairMock("rec-exact", recBase.Add(2*time.Second)), dates: [2]string{"2026-12-25", ""}},
+					},
+					wantFirst: "rec-other", // both rank 0 on same-day straddle with unknown zone -> recorded order; exact is NOT demoted to rank 2
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					req := OutsideChangedCallRequest[pairCand]{
+						ShapeKey: "ZK:SetData:/same-day",
+						Diffs:    []OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}},
+						MockOf:   func(c pairCand) *models.Mock { return c.mk },
+						Fits:     func(c pairCand) bool { return true },
+						CandidateDiffs: func(c pairCand) []OutsideWriteDiff {
+							opts := dynamicval.Options{
+								RecordedAt: c.mk.Spec.ReqTimestampMock,
+								Now:        sameDayNow,
+								AppZone:    AppZoneOf(unknownCtx),
+							}
+							r := dynamicval.ClockDateZoneRank(c.dates[0], "2026-12-25", opts)
+							if c.mk.Name == "rec-exact" && r != dynamicval.DateZoneRankKnownZone {
+								t.Errorf("exact same-day date rank=%d, want 0", r)
+							}
+							return []OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp, DateZoneRank: r}}
+						},
+					}
+					db := newStubOutsideWriteDB(sched, 2, true, true)
+					dec := DecideOutsideChangedCall(db, req, tc.cands)
+					if dec.Action != OutsidePauseServe || dec.Mock == nil || dec.Mock.Name != tc.wantFirst {
+						t.Fatalf("got %v/%v, want Serve %s", dec.Action, dec.Mock, tc.wantFirst)
+					}
+				})
+			}
+		})
+	}
+}

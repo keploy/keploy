@@ -163,6 +163,25 @@ func TestSameClockDateInKnownZonesAndRank(t *testing.T) {
 		if got := ClockDateZoneRank("2026-12-24", "2026-12-28", unknownOpts); got != DateZoneRankMismatch {
 			t.Fatalf("unknown zone impossible distance rank=%d, want 2", got)
 		}
+
+		// Unknown app zone, equal dates (same day and cross-day, including
+		// whitespace-padded equals): must be rank 0 (never rank 2).
+		sameDayUnknown := Options{
+			RecordedAt: recDay,
+			Now:        recDay.Add(30 * time.Minute),
+		}
+		if !SameClockDateInKnownZones("2026-12-25", "2026-12-25", sameDayUnknown) {
+			t.Fatalf("unknown zone same-day equal date must return true")
+		}
+		if got := ClockDateZoneRank("2026-12-25", "2026-12-25", sameDayUnknown); got != DateZoneRankKnownZone {
+			t.Fatalf("unknown zone same-day equal date rank=%d, want 0", got)
+		}
+		if got := ClockDateZoneRank(" 2026-12-25 ", "2026-12-25", sameDayUnknown); got != DateZoneRankKnownZone {
+			t.Fatalf("unknown zone padded equal date rank=%d, want 0", got)
+		}
+		if got := ClockDateZoneRank("2026-12-20", "2026-12-20", unknownOpts); got != DateZoneRankKnownZone {
+			t.Fatalf("unknown zone static equal date rank=%d, want 0", got)
+		}
 	})
 
 	t.Run("non_day_values_and_zero_clocks_return_known_zone", func(t *testing.T) {
