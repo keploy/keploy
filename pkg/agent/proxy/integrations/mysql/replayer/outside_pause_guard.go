@@ -623,47 +623,71 @@ func mysqlOutsideWriteDateFarFromClock(mockDb integrations.MockMemDb, rv, lv str
 	return mysqlValueHasClockDistanceMismatch(mockDb, rv, lv, cOpts, true, true, false)
 }
 
-// isMySQLKnownLockOwnerColumnAndHost reports whether colName and both values
-// match a known lock/worker/host owner field (such as ShedLock/Quartz locked_by
-// or worker/instance/host owner) with a host/container/worker identifier shape.
-// Plain business strings (orders, emails, batches, IPs, random words) return false.
-func isMySQLKnownLockOwnerColumnAndHost(colName, rv, lv string) bool {
-	c := strings.ToLower(strings.TrimSpace(colName))
-	if idx := strings.LastIndexByte(c, '.'); idx >= 0 {
-		c = c[idx+1:]
+// mysqlSQLPrimaryTableName extracts the target table name from a DML statement
+// (INSERT/REPLACE INTO tbl, UPDATE tbl, DELETE FROM tbl) so shared dynamicval
+// helpers receive a table-qualified field name ("table.column").
+func mysqlSQLPrimaryTableName(sqlText string) string {
+	s := strings.TrimSpace(sqlText)
+	if s == "" {
+		return ""
 	}
-	c = strings.Trim(c, "`\"[]")
-	switch c {
-	case "locked_by", "lock_owner", "lock_holder", "owner", "holder",
-		"worker", "worker_id", "worker_name",
-		"host", "hostname", "host_name", "node", "node_id", "node_name",
-		"instance", "instance_id", "instance_name",
-		"pod", "pod_name", "leader", "scheduler", "sched_name":
-	default:
-		return false
+	fields := strings.Fields(s)
+	if len(fields) < 2 {
+		return ""
 	}
-	isHostShape := func(s string) bool {
-		t := strings.TrimSpace(s)
-		if len(t) < 2 || len(t) > 128 {
-			return false
-		}
-		if strings.ContainsAny(t, " \t\r\n@") {
-			return false
-		}
-		hasAlpha := false
-		for i := 0; i < len(t); i++ {
-			ch := t[i]
-			switch {
-			case (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z'):
-				hasAlpha = true
-			case ch >= '0' && ch <= '9', ch == '-', ch == '_', ch == '.', ch == ':':
-			default:
-				return false
+	verb := strings.ToUpper(fields[0])
+	idx := 1
+	switch verb {
+	case "INSERT", "REPLACE":
+		for idx < len(fields) {
+			w := strings.ToUpper(fields[idx])
+			if w == "LOW_PRIORITY" || w == "DELAYED" || w == "HIGH_PRIORITY" || w == "IGNORE" || w == "INTO" {
+				idx++
+				continue
 			}
+			break
 		}
-		return hasAlpha
+	case "UPDATE":
+		for idx < len(fields) {
+			w := strings.ToUpper(fields[idx])
+			if w == "LOW_PRIORITY" || w == "IGNORE" {
+				idx++
+				continue
+			}
+			break
+		}
+	case "DELETE":
+		for idx < len(fields) {
+			w := strings.ToUpper(fields[idx])
+			if w == "LOW_PRIORITY" || w == "QUICK" || w == "IGNORE" || w == "FROM" {
+				idx++
+				continue
+			}
+			break
+		}
+	default:
+		return ""
 	}
-	return isHostShape(rv) && isHostShape(lv)
+	if idx >= len(fields) {
+		return ""
+	}
+	tbl := fields[idx]
+	if cut := strings.IndexByte(tbl, '('); cut >= 0 {
+		tbl = tbl[:cut]
+	}
+	tbl = strings.Trim(tbl, "`\"[],;")
+	if dot := strings.LastIndexByte(tbl, '.'); dot >= 0 {
+		tbl = strings.Trim(tbl[dot+1:], "`\"[]")
+	}
+	return strings.ToLower(tbl)
+}
+
+func mysqlQualifyTableCol(tableName, colName string) string {
+	c := strings.TrimSpace(colName)
+	if tableName == "" || c == "" || strings.Contains(c, ".") {
+		return c
+	}
+	return tableName + "." + c
 }
 
 func mysqlClassifyOutsideSlotDiff(
@@ -775,9 +799,27 @@ func mysqlClassifyOutsideSlotDiff(
 		}
 		return integrations.OutsideWriteDiff{Verdict: v, Kind: knd}, true
 	}
-	if isWrite && v == dynamicval.VerdictUnclear &&
-		(!mysqlMockIsPlainOKNoData(m) || (!inOpenTest && atAppStart && !isInsert && hasRowKey && (slotRole == mysqlSlotRolePayload || hasClockSlot) && isMySQLKnownLockOwnerColumnAndHost(colName, rv, lv))) {
-		return integrations.OutsideWriteDiff{Verdict: v, Kind: tr.outsideGuardKind()}, true
+	if isWrite && v == dynamicval.VerdictUnclear {
+		if !mysqlMockIsPlainOKNoData(m) {
+			return integrations.OutsideWriteDiff{Verdict: v, Kind: tr.outsideGuardKind()}, true
+		}
+		// Bare-receipt plain-OK write: delegate to the single shared positive
+		// admit list (dynamicval.AdmitBareReceiptWriteDiffWithOptions) with
+		// table-qualified field name, RecordedAt, Now, and AppZone.
+		tbl := ""
+		if m != nil && len(m.Spec.MySQLRequests) > 0 {
+			if qp, okQ := m.Spec.MySQLRequests[0].Message.(*mysql.QueryPacket); okQ && qp != nil {
+				tbl = mysqlSQLPrimaryTableName(qp.Query)
+			} else if sq := m.Spec.MySQLRequests[0].StoredQuery(); sq != "" {
+				tbl = mysqlSQLPrimaryTableName(sq)
+			}
+		}
+		qField := mysqlQualifyTableCol(tbl, colName)
+		admitOpts := cOpts
+		admitOpts.FieldName = qField
+		if dynamicval.AdmitBareReceiptWriteDiffWithOptions(qField, rv, lv, admitOpts) {
+			return integrations.OutsideWriteDiff{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindID}, true
+		}
 	}
 	if allowSingle && singleSlot != nil && singleSlot() {
 		return integrations.OutsideWriteDiff{Verdict: dynamicval.VerdictUnclear, Kind: tr.outsideGuardKind()}, true

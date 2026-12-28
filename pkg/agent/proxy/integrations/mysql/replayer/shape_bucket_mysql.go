@@ -979,6 +979,143 @@ func mysqlRunShapeBucketQuery(
 		return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 	}
 	if !res.GiantBucket && len(res.Candidates) > 0 {
+		if isWrite {
+			sg, hasSG := mockDb.(integrations.StagingGenerations)
+			isSpent := func(name string) bool {
+				if name == "" {
+					return false
+				}
+				return isMySQLOutsideUsedByEitherLedger(mockDb, name) ||
+					isMySQLMockServedInReplay(mockDb, name) ||
+					mysqlStoreOutsideUsed(mockDb, name) ||
+					(hasSG && sg.MockSpent(name))
+			}
+			liveID := ""
+			if req.Header != nil && req.Header.Type == comQuery {
+				liveID = sqlStatementIdentity(liveSQL)
+				if liveID == "" {
+					if qp, okQ := req.Message.(*mysql.QueryPacket); okQ && qp != nil {
+						liveID = sqlStatementIdentity(qp.Query)
+					}
+				}
+			}
+			isExactWrite := func(m *models.Mock) bool {
+				if m == nil || len(m.Spec.MySQLRequests) == 0 || req.Header == nil {
+					return false
+				}
+				recReq := m.Spec.MySQLRequests[0]
+				if req.Header.Type == comQuery {
+					qp, okQ := recReq.Message.(*mysql.QueryPacket)
+					return okQ && qp != nil && liveID != "" && sqlStatementIdentity(qp.Query) == liveID
+				}
+				if req.Header.Type == comStmtExecute {
+					lep, okL := req.Message.(*mysql.StmtExecutePacket)
+					rep, okR := recReq.Message.(*mysql.StmtExecutePacket)
+					if !okL || !okR || lep == nil || rep == nil || len(lep.Parameters) != len(rep.Parameters) {
+						return false
+					}
+					for i := range lep.Parameters {
+						lv, lNull, _, lOK := mysqlExtractParamSlotRaw(lep.Parameters[i].Value)
+						rv, rNull, _, rOK := mysqlExtractParamSlotRaw(rep.Parameters[i].Value)
+						if !lOK || !rOK || lNull != rNull || lv != rv {
+							return false
+						}
+					}
+					return true
+				}
+				return false
+			}
+			unspentNoMatch := 0
+			skippedLaterPause := 0
+			hydratedEligible := 0
+			for _, recIdx := range res.Candidates {
+				meta, okMeta := idx.RecMeta(recIdx)
+				if hasCurPause && okMeta && meta.PauseIdx >= 0 {
+					if outside && int(meta.PauseIdx) != curPause {
+						continue
+					}
+					if !outside && int(meta.PauseIdx) > curPause+1 {
+						skippedLaterPause++
+						continue
+					}
+				}
+				name := idx.RecName(recIdx)
+				if name == "" {
+					continue
+				}
+				// Bare-OK writes (!AllAnswersHaveData) stay repeatable via
+				// OutsidePauseAsToday even when the single matching row was
+				// already served; data-bearing writes skip spent candidates.
+				if idx.AllAnswersHaveData && isSpent(name) {
+					continue
+				}
+				m := hydrateOne(name)
+				if m == nil {
+					continue
+				}
+				hydratedEligible++
+				if outside && mysqlOutsideWriteBelongsToAnyTest(mockDb, m) {
+					continue
+				}
+				if isExactWrite(m) {
+					return mysqlShapeBucketResult{outcome: mysqlShapeBucketNarrowed, candidates: []*models.Mock{m}}
+				}
+				cands := []*models.Mock{m}
+				if idx.NumRecs >= 2 {
+					for offset := 1; offset < idx.NumRecs && len(cands) < 2; offset++ {
+						peerIdx := uint32((int(recIdx) + offset) % idx.NumRecs)
+						if pMeta, okP := idx.RecMeta(peerIdx); okP {
+							if okMeta && pMeta.LoginHash != meta.LoginHash {
+								continue
+							}
+							if hasCurPause && pMeta.PauseIdx >= 0 {
+								if outside && int(pMeta.PauseIdx) != curPause {
+									continue
+								}
+								if !outside && int(pMeta.PauseIdx) > curPause+1 {
+									continue
+								}
+							}
+						}
+						if peer := hydrateOne(idx.RecName(peerIdx)); peer != nil {
+							cands = append(cands, peer)
+						}
+					}
+				}
+				var pm *models.Mock
+				var pauseRef bool
+				if outside {
+					pm, pauseRef = pickMySQLOutsideChangedWriteMockWithPause(
+						ctx, mockDb, gate, cands, liveSQL, req, liveParams, decodeCtx, outsideSecondLookEval,
+					)
+				} else {
+					var outcome mysqlOutsidePauseOutcome
+					pm, outcome = decideMySQLOutsidePauseMock(
+						ctx, mockDb, gate, cands, liveSQL, req, liveParams, decodeCtx, true, true, outsideSecondLookEval,
+					)
+					pauseRef = outcome == mysqlOutsidePauseRefused
+				}
+				if pm != nil {
+					return mysqlShapeBucketResult{outcome: mysqlShapeBucketServed, served: pm}
+				}
+				if !idx.AllAnswersHaveData || !isSpent(name) {
+					if pauseRef {
+						return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}
+					}
+					unspentNoMatch++
+					if unspentNoMatch >= 2 {
+						return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}
+					}
+				}
+			}
+			if !outside && hasCurPause && skippedLaterPause > 0 && hydratedEligible == 0 {
+				return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}
+			}
+			if unspentNoMatch > 0 {
+				return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}
+			}
+			return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
+		}
 		out := make([]*models.Mock, 0, len(res.Candidates))
 		for _, recIdx := range res.Candidates {
 			name := idx.RecName(recIdx)
@@ -994,11 +1131,6 @@ func mysqlRunShapeBucketQuery(
 		return mysqlShapeBucketResult{outcome: mysqlShapeBucketNarrowed, candidates: out}
 	}
 	if res.GiantBucket {
-		// Never hand a 1-recording subset of a heterogeneous giant read bucket
-		// to the read matcher (different rows could be hidden behind rec 0).
-		if !isWrite && !res.AllAnswersEqual {
-			return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
-		}
 		sg, hasSG := mockDb.(integrations.StagingGenerations)
 		isSpent := func(name string) bool {
 			if name == "" {

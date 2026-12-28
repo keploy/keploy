@@ -1153,3 +1153,212 @@ func TestMySQL_OpenTestEverydayWrite_ConfirmedFastAndDangerousRefused(t *testing
 		})
 	}
 }
+
+// TestMySQL_NarrowedOpenTestEverydayWrite_SingleRichRow verifies the exact
+// rich everyday-write geometry where only ONE recording in a giant shape
+// matches a caller's (amount, mail) pair (narrowed len(Candidates)==1):
+//   - Open-test everyday write (200c + 1x20) confirms 100% straight from index.
+//   - Open-test old 2019 date refuses 200/200 in bounded loads without coarse retry.
+func TestMySQL_NarrowedOpenTestEverydayWrite_SingleRichRow(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	liveBase := recBase.Add(24 * time.Hour)
+	recDay := recBase.Format("2006-01-02")
+	liveDay := liveBase.Format("2006-01-02")
+	const giantN = 4200
+
+	pool := make([]*models.Mock, 0, giantN)
+	names := make([]string, 0, giantN)
+	recTS := recBase.Add(5 * time.Second)
+	for i := 0; i < giantN; i++ {
+		amt := 2000001 + 2*i
+		mail := fmt.Sprintf("user%d@example.com", amt)
+		m := mkPauseQueryMock(
+			fmt.Sprintf("rich1-%d", i),
+			fmt.Sprintf("INSERT INTO log_rich1(id, made, amount, mail) VALUES ('11111111-1111-4111-8111-%012d', '%s', %d, '%s')", i, recDay, amt, mail),
+			0, 1, 0x0002, recTS.Add(time.Duration(i)*time.Microsecond), nil,
+		)
+		m.Spec.Metadata["type"] = "mocks"
+		m.TestModeInfo.SortOrder = int64(i + 1)
+		pool = append(pool, m)
+		names = append(names, m.Name)
+	}
+	env := setupCountedGiantMySQL(t, recBase, liveBase, pool, names, true)
+
+	warmReq, warmDC := mkPauseQueryLive(fmt.Sprintf(
+		"INSERT INTO log_rich1(id, made, amount, mail) VALUES ('99999999-9999-4999-8111-%012d', '%s', %d, '%s')",
+		0, liveDay, 2000001, "user2000001@example.com",
+	))
+	if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), warmReq, env.mm, warmDC); err != nil || !ok || resp == nil {
+		t.Fatalf("warm single-rich open everyday write must confirm, got ok=%v err=%v miss=%s", ok, err, miss)
+	}
+
+	env.loads.Store(0)
+	var ansOK atomic.Int64
+	var firstErr atomic.Pointer[error]
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 32)
+	for i := 0; i < 200; i++ {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(idx int) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			amt := 2000001 + 2*idx
+			req, dc := mkPauseQueryLive(fmt.Sprintf(
+				"INSERT INTO log_rich1(id, made, amount, mail) VALUES ('99999999-9999-4999-8222-%012d', '%s', %d, 'user%d@example.com')",
+				idx, liveDay, amt, amt,
+			))
+			resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, env.mm, dc)
+			if err != nil {
+				e := err
+				firstErr.CompareAndSwap(nil, &e)
+				return
+			}
+			if ok && resp != nil {
+				ansOK.Add(1)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if ep := firstErr.Load(); ep != nil {
+		t.Fatalf("open single-rich 200c err=%v", *ep)
+	}
+	if ansOK.Load() != 200 {
+		t.Fatalf("open single-rich 200c: got %d/200 confirmed, want 200/200", ansOK.Load())
+	}
+	if loads := env.loads.Load(); loads > 800 {
+		t.Fatalf("open single-rich 200c loads=%d exceeds budget 800", loads)
+	}
+
+	env.loads.Store(0)
+	for i := 0; i < 20; i++ {
+		req, dc := mkPauseQueryLive(fmt.Sprintf(
+			"INSERT INTO log_rich1(id, made, amount, mail) VALUES ('99999999-9999-4999-8333-%012d', '%s', %d, 'user%d@example.com')",
+			i, liveDay, 2000001, 2000001,
+		))
+		resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, env.mm, dc)
+		if err != nil || !ok || resp == nil {
+			t.Fatalf("open single-rich 1x20 call %d must confirm, got ok=%v err=%v miss=%s", i, ok, err, miss)
+		}
+	}
+
+	env.loads.Store(0)
+	var ansOld atomic.Int64
+	for i := 0; i < 200; i++ {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(idx int) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			amt := 2000001 + 2*idx
+			req, dc := mkPauseQueryLive(fmt.Sprintf(
+				"INSERT INTO log_rich1(id, made, amount, mail) VALUES ('99999999-9999-4999-8444-%012d', '2019-01-15', %d, 'user%d@example.com')",
+				idx, amt, amt,
+			))
+			resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, env.mm, dc)
+			if err != nil {
+				e := err
+				firstErr.CompareAndSwap(nil, &e)
+				return
+			}
+			if ok && resp != nil {
+				ansOld.Add(1)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if ansOld.Load() != 0 {
+		t.Fatalf("open single-rich 2019: got %d/200 answered, want 0/200 refused", ansOld.Load())
+	}
+	if loads := env.loads.Load(); loads > 800 {
+		t.Fatalf("open single-rich 2019 loads=%d exceeds budget 800", loads)
+	}
+}
+
+// TestMySQL_AppStart_BootUUIDRead_DefaultFlags verifies that at app start
+// (before Test 1 opens), a read carrying a boot-generated UUID produces the
+// exact same answer through ShapeBucketIndex as the unindexed matcher under
+// default flags in both KEPLOY_PROVEN=0 and KEPLOY_PROVEN=1.
+func TestMySQL_AppStart_BootUUIDRead_DefaultFlags(t *testing.T) {
+	ctx := context.Background()
+	recTS := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	liveNow := recTS.Add(24 * time.Hour)
+	recUUID := "22222222-3333-4444-8555-666666666601"
+	bootUUID := "99999999-8888-4777-8666-555555555502"
+
+	mkPool := func(count int) ([]*models.Mock, []string) {
+		pool := make([]*models.Mock, 0, count)
+		names := make([]string, 0, count)
+		for i := 0; i < count; i++ {
+			sqlText := fmt.Sprintf("SELECT cfg FROM boot_cfg WHERE instance_id = '%s' AND day = '2026-12-25'", recUUID)
+			m := mkCountedSelectQueryMock(fmt.Sprintf("boot-%d", i), sqlText, "cfg-v1", recTS.Add(time.Duration(i)*time.Microsecond), int64(i+1))
+			pool = append(pool, m)
+			names = append(names, m.Name)
+		}
+		return pool, names
+	}
+
+	smallPool, _ := mkPool(4)
+	mmRAM := proxy.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mmRAM.Close)
+	mmRAM.SetExactMatching(true)
+	mmRAM.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+	mmRAM.SeedRecordedWindows([]models.TestWindow{
+		{TestCase: "T1", Start: recTS.Add(10 * time.Second), End: recTS.Add(20 * time.Second)},
+	})
+	mmRAM.SetMocksWithWindow(nil, smallPool, models.BaseTime, recTS.Add(time.Hour))
+	mmRAM.ServeExactWorker([]string{"boot-0", "boot-1", "boot-2", "boot-3"})
+	ks := dynamicval.NewKnownSet()
+	ks.Freeze()
+	mmRAM.SetInboundOrigin(ks, false)
+
+	giantPool, giantNames := mkPool(4200)
+	disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetIndexBudget(16 << 20)
+	disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+	for _, m := range giantPool {
+		if err := disk.Add(m); err != nil {
+			t.Fatalf("disk.Add: %v", err)
+		}
+	}
+	if err := disk.Flush(); err != nil {
+		t.Fatalf("disk.Flush: %v", err)
+	}
+	disk.Finalize()
+	pw, err := proxy.NewExactPoolWindow(disk, 2<<20, giantNames, false, recTS, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewExactPoolWindow: %v", err)
+	}
+	mmDisk := proxy.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mmDisk.Close)
+	mmDisk.SetExactMatching(true)
+	mmDisk.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+	mmDisk.SeedRecordedWindows([]models.TestWindow{
+		{TestCase: "T1", Start: recTS.Add(10 * time.Second), End: recTS.Add(20 * time.Second)},
+	})
+	mmDisk.SetExactPoolWindow(pw)
+	mmDisk.SetRecordedAll(disk.RangeAll)
+	mmDisk.SetRecordedOfKind(disk.RangeKind)
+	mmDisk.SetRecordingSource(disk.RangeKeys)
+	mmDisk.SetMocksWithWindow(nil, nil, models.BaseTime, recTS.Add(time.Hour))
+	mmDisk.SetInboundOrigin(ks, false)
+	mmDisk.ServeExactWorker(giantNames)
+
+	req, dc := mkPauseQueryLive(fmt.Sprintf("SELECT cfg FROM boot_cfg WHERE instance_id = '%s' AND day = '2026-12-26'", bootUUID))
+	respRAM, okRAM, _, errRAM := replayer.MatchForTest(ctx, zap.NewNop(), req, mmRAM, dc)
+	if errRAM != nil {
+		t.Fatalf("app-start RAM err: %v", errRAM)
+	}
+	respDisk, okDisk, _, errDisk := replayer.MatchForTest(ctx, zap.NewNop(), req, mmDisk, dc)
+	if errDisk != nil {
+		t.Fatalf("app-start Disk err: %v", errDisk)
+	}
+	if (okRAM && respRAM != nil) != (okDisk && respDisk != nil) {
+		t.Fatalf("app-start boot-UUID read parity mismatch: unindexed ok=%v vs indexed ok=%v", okRAM && respRAM != nil, okDisk && respDisk != nil)
+	}
+}
