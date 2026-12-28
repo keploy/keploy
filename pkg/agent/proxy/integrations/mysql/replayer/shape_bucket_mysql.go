@@ -1441,12 +1441,12 @@ func mysqlRunShapeBucketQuery(
 			}
 		}
 		if !isWrite && len(compoundReadSlots) > 0 {
-			if !bigShapeNoWalk || !idx.Complete || idx.Truncated || streamFn == nil {
+			if atAppStart || !bigShapeNoWalk || !idx.Complete || idx.Truncated || streamFn == nil {
 				return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 			}
 			return mysqlRunCompoundJSONReadBatchedFallback(
 				ctx, mockDb, idx, shapeKey, tag, now, appZone, loginHash,
-				scope, liveSlots, compoundReadSlots, streamFn, hasRedaction, hydrateOne,
+				scope, liveSlots, compoundReadSlots, streamFn, isHidden, hasRedaction, hydrateOne,
 			)
 		}
 		if isWrite && !atAppStart && bigShapeNoWalk {
@@ -2286,6 +2286,7 @@ func mysqlRunCompoundJSONReadBatchedFallback(
 	liveSlots []integrations.ShapeBucketSlot,
 	compoundSlots []int,
 	streamFn func(bctx context.Context, shapeKey string, hasRedaction bool, visit func(m *models.Mock) bool) error,
+	isHidden func(m *models.Mock) bool,
 	hasRedaction bool,
 	hydrateOne func(name string) *models.Mock,
 ) mysqlShapeBucketResult {
@@ -2301,30 +2302,34 @@ func mysqlRunCompoundJSONReadBatchedFallback(
 		if p < 0 || p >= len(liveSlots) {
 			continue
 		}
-		if k, u, ok := mysqlExtractJSONTopLevelIdentityUUID(strings.TrimSpace(liveSlots[p].Value)); ok {
-			liveReqs = append(liveReqs, liveJSONUUIDReq{slotIdx: p, key: k, uuid: u})
+		for _, kv := range mysqlExtractAllJSONTopLevelIdentityUUIDs(strings.TrimSpace(liveSlots[p].Value)) {
+			liveReqs = append(liveReqs, liveJSONUUIDReq{slotIdx: p, key: kv[0], uuid: kv[1]})
 		}
 	}
 	if len(liveReqs) == 0 {
 		return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 	}
 
-	primary := liveReqs[0]
 	batchedStream := func(bctx context.Context, visit func(m *models.Mock) bool) error {
 		return streamFn(bctx, shapeKey, hasRedaction, visit)
 	}
 
 	// Each caller's matchFn is invoked sequentially by the single leader
-	// goroutine for every streamed recording. Track whether >= 2 distinct
-	// UUIDs appear in the cohort so a single-UUID cohort still surfaces one
-	// candidate to the full matcher instead of refusing.
+	// goroutine for every streamed recording. Enforce isHidden, check EVERY
+	// top-level non-unsafe UUID key (so shared tenant_id + unique order_id
+	// narrows cleanly), track per-key multi-UUID evidence for single-UUID
+	// cohorts, and fall back to SlowPath instead of truncating if >64 match.
 	matchedCount := 0
+	capHit := false
 	const capCandidates = 64
-	firstMismatchName := ""
-	firstMismatchUUID := ""
-	sawMultiUUID := false
+	firstMismatchName := make([]string, len(liveReqs))
+	firstMismatchUUID := make([]string, len(liveReqs))
+	sawMultiUUID := make([]bool, len(liveReqs))
 	matchFn := func(m *models.Mock) bool {
-		if m == nil || matchedCount >= capCandidates {
+		if m == nil {
+			return false
+		}
+		if isHidden != nil && isHidden(m) {
 			return false
 		}
 		if liveLogin != 0 {
@@ -2334,42 +2339,70 @@ func mysqlRunCompoundJSONReadBatchedFallback(
 			}
 		}
 		if len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 {
+			if matchedCount >= capCandidates {
+				capHit = true
+				return false
+			}
 			matchedCount++
 			return true
 		}
-		rawSlot, okSlot := mysqlExtractCompoundSlotString(m, primary.slotIdx)
-		if !okSlot {
-			matchedCount++
-			return true
+		var cachedSlotIdx = -1
+		var cachedSlotRaw string
+		var cachedSlotOK bool
+		anyConflict := false
+		for i, lr := range liveReqs {
+			if cachedSlotIdx != lr.slotIdx {
+				cachedSlotIdx = lr.slotIdx
+				cachedSlotRaw, cachedSlotOK = mysqlExtractCompoundSlotString(m, lr.slotIdx)
+			}
+			if !cachedSlotOK {
+				continue
+			}
+			_, recU, okU := mysqlExtractJSONTopLevelIdentityUUIDForKey(cachedSlotRaw, lr.key)
+			if !okU || recU == "" {
+				continue
+			}
+			if !strings.EqualFold(recU, lr.uuid) {
+				anyConflict = true
+				if firstMismatchUUID[i] == "" {
+					firstMismatchUUID[i] = recU
+					firstMismatchName[i] = m.Name
+				} else if !strings.EqualFold(recU, firstMismatchUUID[i]) {
+					sawMultiUUID[i] = true
+				}
+			}
 		}
-		_, recU, okU := mysqlExtractJSONTopLevelIdentityUUIDForKey(rawSlot, primary.key)
-		if !okU || recU == "" {
-			matchedCount++
-			return true
+		if anyConflict {
+			return false
 		}
-		if strings.EqualFold(recU, primary.uuid) {
-			matchedCount++
-			return true
+		if matchedCount >= capCandidates {
+			capHit = true
+			return false
 		}
-		if firstMismatchUUID == "" {
-			firstMismatchUUID = recU
-			firstMismatchName = m.Name
-		} else if !strings.EqualFold(recU, firstMismatchUUID) {
-			sawMultiUUID = true
-		}
-		return false
+		matchedCount++
+		return true
 	}
 
 	batchRes, err := integrations.RunShapeBucketBatchedFallback(
 		ctx, mockDb, models.MySQL, shapeKey, viewTag+":jsonread",
 		[32]byte{}, now, appZone, nil, batchedStream, matchFn,
 	)
-	if err != nil {
+	if err != nil || capHit {
 		return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 	}
 	if batchRes.NothingThere {
-		if !sawMultiUUID && firstMismatchName != "" && hydrateOne != nil {
-			if m := hydrateOne(firstMismatchName); m != nil {
+		anyMultiConflict := false
+		singleName := ""
+		for i := range liveReqs {
+			if sawMultiUUID[i] {
+				anyMultiConflict = true
+			}
+			if singleName == "" && firstMismatchName[i] != "" {
+				singleName = firstMismatchName[i]
+			}
+		}
+		if !anyMultiConflict && singleName != "" && hydrateOne != nil {
+			if m := hydrateOne(singleName); m != nil {
 				return mysqlShapeBucketResult{outcome: mysqlShapeBucketNarrowed, candidates: []*models.Mock{m}}
 			}
 			return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
@@ -2417,17 +2450,32 @@ func isMySQLUnsafeJSONUUIDKey(key string) bool {
 	return false
 }
 
-// mysqlExtractJSONTopLevelIdentityUUID scans top-level "key":"value" pairs of a
-// JSON object without allocating a map/slice tree, returning the first non-unsafe
-// key whose string value is a 36-char UUID.
-func mysqlExtractJSONTopLevelIdentityUUID(s string) (string, string, bool) {
-	return mysqlExtractJSONTopLevelIdentityUUIDForKey(s, "")
+// mysqlExtractAllJSONTopLevelIdentityUUIDs scans top-level "key":"value" pairs
+// of a JSON object without allocating a map/slice tree, returning every
+// non-unsafe key whose string value is a 36-char UUID.
+func mysqlExtractAllJSONTopLevelIdentityUUIDs(s string) [][2]string {
+	var out [][2]string
+	mysqlWalkJSONTopLevelIdentityUUIDs(s, "", func(k, v string) bool {
+		out = append(out, [2]string{k, v})
+		return len(out) < 8
+	})
+	return out
 }
 
 func mysqlExtractJSONTopLevelIdentityUUIDForKey(s, wantKey string) (string, string, bool) {
+	var foundK, foundV string
+	found := false
+	mysqlWalkJSONTopLevelIdentityUUIDs(s, wantKey, func(k, v string) bool {
+		foundK, foundV, found = k, v, true
+		return false
+	})
+	return foundK, foundV, found
+}
+
+func mysqlWalkJSONTopLevelIdentityUUIDs(s, wantKey string, yield func(k, v string) bool) {
 	n := len(s)
 	if n < 44 || s[0] != '{' || s[n-1] != '}' {
-		return "", "", false
+		return
 	}
 	skipWS := func(i int) int {
 		for i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n') {
@@ -2505,7 +2553,7 @@ func mysqlExtractJSONTopLevelIdentityUUIDForKey(s, wantKey string) (string, stri
 	for i < n {
 		i = skipWS(i)
 		if i >= n || s[i] == '}' {
-			return "", "", false
+			return
 		}
 		if s[i] == ',' {
 			i++
@@ -2513,31 +2561,32 @@ func mysqlExtractJSONTopLevelIdentityUUIDForKey(s, wantKey string) (string, stri
 		}
 		k, next, ok := readStr(i)
 		if !ok {
-			return "", "", false
+			return
 		}
 		i = skipWS(next)
 		if i >= n || s[i] != ':' {
-			return "", "", false
+			return
 		}
 		i = skipWS(i + 1)
 		if i < n && s[i] == '"' {
 			v, afterV, okV := readStr(i)
 			if !okV {
-				return "", "", false
+				return
 			}
 			if (wantKey == "" || k == wantKey) && !isMySQLUnsafeJSONUUIDKey(k) && looksLikeMySQLUUID36(v) {
-				return k, v, true
+				if !yield(k, v) {
+					return
+				}
 			}
 			i = afterV
 			continue
 		}
 		afterV, okV := skipVal(i)
 		if !okV {
-			return "", "", false
+			return
 		}
 		i = afterV
 	}
-	return "", "", false
 }
 
 func mysqlColNameIsWeekday(col string) bool {
@@ -2558,7 +2607,7 @@ func mysqlColNameIsWeekday(col string) bool {
 	var words []string
 	n := len(col)
 	for i := 0; i < n; {
-		for i < n && !((col[i] >= 'a' && col[i] <= 'z') || (col[i] >= 'A' && col[i] <= 'Z')) {
+		for i < n && (col[i] < 'a' || col[i] > 'z') && (col[i] < 'A' || col[i] > 'Z') {
 			i++
 		}
 		if i >= n {

@@ -7982,12 +7982,15 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			markMySQLOutsideChangedUsed(mockDb, matchedMock.Name)
 		}
 		if !isMockReplay && matchedMock != nil && matchedMock.Name != "" {
-			if len(mysqlWinKeys) > 0 {
-				_ = integrations.AdmitWindowMock(mockDb, matchedMock)
+			if !mysqlCommandIsWrite(req, decodeCtx) && !outsideWriteClaimed && !mysqlOutsideAuthDiffers(mockDb, matchedMock, decodeCtx) {
+				if dbUsed := integrations.ServingIn(ctx, mockDb); dbUsed != nil {
+					_ = dbUsed.MarkMockAsUsed(*matchedMock)
+				}
 			}
-			if dbUsed := integrations.ServingIn(ctx, mockDb); dbUsed != nil {
-				_ = dbUsed.MarkMockAsUsed(*matchedMock)
-			}
+			// Always record in the non-mutating prune keep-set (ColdCacheServed)
+			// so Ledger-2 writes and renamed-auth serves are never deleted by
+			// --remove-unused-mocks while preserving Ledger-1 exact/gap isolation.
+			_ = integrations.RecordColdCacheRead(mockDb, models.MySQL, "", "", matchedMock.Name)
 		}
 	} else if !reclaimed && foreignUserShadowMatch {
 		if ctx != nil && ctx.Err() != nil {
@@ -7995,6 +7998,9 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 		}
 		_, liveUser := mysqlLiveDBAndUser(decodeCtx)
 		markMySQLForeignUserServed(mockDb, liveUser, matchedMock.Name)
+		if !isMockReplay && matchedMock != nil && matchedMock.Name != "" {
+			_ = integrations.RecordColdCacheRead(mockDb, models.MySQL, "", "", matchedMock.Name)
+		}
 	} else if !reclaimed {
 		if ctx != nil && ctx.Err() != nil {
 			if outsideWriteClaimed && matchedMock != nil {

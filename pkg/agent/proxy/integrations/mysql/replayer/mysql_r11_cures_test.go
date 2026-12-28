@@ -487,21 +487,29 @@ func TestMySQL_ClassL_AnsweredRecordingAlwaysInGetConsumedMocks(t *testing.T) {
 					}
 
 					consumed := mm.GetConsumedMocks()
-					gotRead := 0
-					gotWrite := 0
+					coldKept, _ := mm.ColdCacheStats()
+					keptSet := make(map[string]bool, len(consumed)+len(coldKept))
+					gotReadConsumed := 0
 					for _, st := range consumed {
+						keptSet[st.Name] = true
 						if readNames[st.Name] {
-							gotRead++
-						}
-						if writeNames[st.Name] {
-							gotWrite++
+							gotReadConsumed++
 						}
 					}
-					if gotRead == 0 {
+					for _, name := range coldKept {
+						keptSet[name] = true
+					}
+					gotWriteKept := 0
+					for name := range keptSet {
+						if writeNames[name] {
+							gotWriteKept++
+						}
+					}
+					if gotReadConsumed == 0 {
 						t.Fatalf("GetConsumedMocks missing answered read recordings (total consumed=%d)", len(consumed))
 					}
-					if gotWrite < callers {
-						t.Fatalf("GetConsumedMocks has %d write recordings, want >= %d (total consumed=%d)", gotWrite, callers, len(consumed))
+					if gotWriteKept < callers {
+						t.Fatalf("prune keep-set (GetConsumedMocks+ColdCacheStats) has %d write recordings, want >= %d (consumed=%d cold=%d)", gotWriteKept, callers, len(consumed), len(coldKept))
 					}
 				})
 			}
@@ -692,4 +700,74 @@ func firstRowString(resp *mysql.Response) string {
 		return fmt.Sprintf("%v", rs.Rows[0].Values[0].Value)
 	}
 	return resp.Payload
+}
+
+// TestMySQL_JSONRead_SharedTenantUniqueOrder_Over64Rows verifies that compound
+// JSON reads with >64 recordings sharing a first top-level UUID key (tenant_id)
+// and differing on a second UUID key (order_id) alongside a 20-element array
+// answer exact recording #100 (past cap 64) and refuse unknown order_id across
+// 200 concurrent callers without silent truncation.
+func TestMySQL_JSONRead_SharedTenantUniqueOrder_Over64Rows(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 27, 17, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 28, 17, 0, 0, 0, time.UTC)
+	sharedTenant := r11UUID(900001)
+	items20 := buildMySQLCase2ItemsJSON(20)
+	const total = 300
+
+	bg := make([]*models.Mock, 0, total)
+	for i := 0; i < total; i++ {
+		q := fmt.Sprintf(
+			`SELECT val FROM orders WHERE made = '2026-12-27' AND payload = '{"tenant_id":"%s","order_id":"%s","items":%s}'`,
+			sharedTenant, r11UUID(1800000+i), items20,
+		)
+		bg = append(bg, r11QueryMock(
+			fmt.Sprintf("ord-%04d", i),
+			q,
+			fmt.Sprintf("ord-val-%04d", i),
+			recBase.Add(time.Duration(i)*time.Millisecond),
+			int64(i+1),
+		))
+	}
+	mm := r11BuildWindowManager(t, bg, recBase, liveNow, nil, nil, nil)
+
+	// 1. Exact recording #100 (past cap 64) with today's date MUST be answered
+	// with recording #100's row.
+	q100 := fmt.Sprintf(
+		`SELECT val FROM orders WHERE made = '2026-12-28' AND payload = '{"tenant_id":"%s","order_id":"%s","items":%s}'`,
+		sharedTenant, r11UUID(1800100), items20,
+	)
+	req100, dc100 := mkPauseQueryLive(q100)
+	dc100.Database = "shop"
+	resp100, ok100, miss100, err100 := replayer.MatchForTest(ctx, zap.NewNop(), req100, mm, dc100)
+	if err100 != nil || !ok100 || resp100 == nil {
+		t.Fatalf("recorded order #100 want ANSWERED, got ok=%v err=%v miss=%s", ok100, err100, miss100)
+	}
+	if got := firstRowString(resp100); got != "ord-val-0100" {
+		t.Fatalf("recorded order #100 got row %q, want ord-val-0100", got)
+	}
+
+	// 2. 200 concurrent callers with shared tenant_id + never-recorded order_id
+	// MUST all be refused fast via the shared batched fallback.
+	var wg sync.WaitGroup
+	var answered atomic.Int64
+	for c := 0; c < 200; c++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			q := fmt.Sprintf(
+				`SELECT val FROM orders WHERE made = '2026-12-28' AND payload = '{"tenant_id":"%s","order_id":"%s","items":%s}'`,
+				sharedTenant, r11UUID(8950000+i), items20,
+			)
+			req, dc := mkPauseQueryLive(q)
+			dc.Database = "shop"
+			if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc); err == nil && ok && resp != nil {
+				answered.Add(1)
+			}
+		}(c)
+	}
+	wg.Wait()
+	if answered.Load() != 0 {
+		t.Fatalf("unknown order_id with shared tenant_id: want 0/200 answered, got %d", answered.Load())
+	}
 }
