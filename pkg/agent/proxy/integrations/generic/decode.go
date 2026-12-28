@@ -296,7 +296,9 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 			//     carry [lastEnd:L) with byte lastEnd's read timestamp.
 			//   - Otherwise keep all L bytes (identical to origin/main).
 			total := totalBytes(genericRequests)
-			if b0, ok := chunkByteAt(genericRequests, 0); ok {
+			if b0, ok := chunkByteAt(genericRequests, 0); ok &&
+				!isCompleteTDSFramedRequest(genericRequests) &&
+				!isCompleteSingleLineGenericRequest(genericRequests) {
 				if primary := newPrefixTrackerFromMode(db, mode); primary.hasShorterMatchingFirstByte(total, b0) {
 					for _, ch := range genericRequests {
 						primary.Feed(ch)
@@ -500,7 +502,7 @@ func isCompleteSingleLineGenericRequest(chunks [][]byte) bool {
 		return false
 	}
 	c0 := raw[0]
-	if !((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z')) {
+	if (c0 < 'A' || c0 > 'Z') && (c0 < 'a' || c0 > 'z') {
 		return false
 	}
 	spaceIdx := -1

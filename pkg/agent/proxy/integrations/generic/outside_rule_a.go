@@ -599,7 +599,7 @@ func outsideRuleAStreamRecordedSetFallback(
 				betterSim := bestFiltMock == nil || sim > bestFiltSim+1e-12
 				tiedSim := bestFiltMock != nil && !betterSim && sim >= bestFiltSim-1e-12
 				if bestFiltMock == nil ||
-					(betterSim && !(rank == genericOutsideDateZoneRankUnmatched && bestFiltRank < genericOutsideDateZoneRankUnmatched)) ||
+					(betterSim && (rank != genericOutsideDateZoneRankUnmatched || bestFiltRank >= genericOutsideDateZoneRankUnmatched)) ||
 					(tiedSim && rank < bestFiltRank) {
 					bestFiltRank = rank
 					bestFiltSim = sim
@@ -633,7 +633,7 @@ func outsideRuleAStreamRecordedSetFallback(
 			betterSim := bestUnfMock == nil || sim > bestUnfSim+1e-12
 			tiedSim := bestUnfMock != nil && !betterSim && sim >= bestUnfSim-1e-12
 			if bestUnfMock == nil ||
-				(betterSim && !(rank == genericOutsideDateZoneRankUnmatched && bestUnfRank < genericOutsideDateZoneRankUnmatched)) ||
+				(betterSim && (rank != genericOutsideDateZoneRankUnmatched || bestUnfRank >= genericOutsideDateZoneRankUnmatched)) ||
 				(tiedSim && rank < bestUnfRank) {
 				bestUnfRank = rank
 				bestUnfSim = sim
@@ -2973,10 +2973,6 @@ func outsideTDSInListEqualKeys(recRaw, liveRaw []byte) map[string]bool {
 //     the live value must NOT be known from another recording
 //     (IsKnownRecordedValue), AND the pool must hold just ONE distinct
 //     recorded value at place i across recordings of this statement template.
-func outsideRuleAViolatesReadFilterOnlyOneGuard(mockDb integrations.MockMemDb, cand *models.Mock, recRaw, liveRaw []byte, allCands []*models.Mock, poolCache **outsideRuleAPoolMetaCache, baseOpts dynamicval.Options) bool {
-	return outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb, cand, recRaw, liveRaw, allCands, poolCache, baseOpts, false)
-}
-
 func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.MockMemDb, cand *models.Mock, recRaw, liveRaw []byte, allCands []*models.Mock, poolCache **outsideRuleAPoolMetaCache, baseOpts dynamicval.Options, maskInlineNumbers bool) bool {
 	if isGenericOutsideHandshakeOrLogin(liveRaw) {
 		return false

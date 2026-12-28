@@ -1044,7 +1044,7 @@ func isUUIDShapeToken(s string) bool {
 				}
 			default:
 				c := s[i]
-				if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
 					return false
 				}
 			}
@@ -1054,7 +1054,7 @@ func isUUIDShapeToken(s string) bool {
 	if len(s) == 32 {
 		for i := 0; i < 32; i++ {
 			c := s[i]
-			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
 				return false
 			}
 		}
@@ -1167,6 +1167,7 @@ func matchOutsideChangedWritePool(
 	isTDSWrite := isTDSOutsideWritePacket(liveRaw)
 	isBrokerWrite := isGenericOutsideBrokerProtocolWrite(liveRaw)
 	enforceBareReceiptAdmit := !isTDSWrite && !isBrokerWrite && !isGenericOutsideHandshakeOrLogin(liveRaw)
+	isLockShape := isGenericOrTDSLockShape(liveRaw)
 	atAppStart := genericIsAtAppStart(mockDb, inOpenTest)
 
 	if sbeHandled, sbeMatched, sbeRefuse, sbeBindings := tryGenericShapeBucketOutsideWrite(
@@ -2227,7 +2228,7 @@ func matchOutsideChangedWritePool(
 				if !fitAllowed(last) {
 					continue
 				}
-				if genericReleasedWouldAnswer(last, reqBuff) {
+				if isLockShape || genericReleasedWouldAnswer(last, reqBuff) {
 					noteLimit(last)
 					return last, true, false, false, bindingsByMock[last], scopeKey, hasScope
 				}
@@ -2391,7 +2392,7 @@ func matchOutsideChangedWritePool(
 				m := fits[i].m
 				if fitAllowed(m) && inCurPause(m) && !checked[m] {
 					checked[m] = true
-					if genericReleasedWouldAnswer(m, reqBuff) {
+					if isLockShape || genericReleasedWouldAnswer(m, reqBuff) {
 						noteLimit(m)
 						return m, true, false, false, bindingsByMock[m], scopeKey, hasScope
 					}
@@ -2400,7 +2401,7 @@ func matchOutsideChangedWritePool(
 			for _, m := range preferredUnused {
 				if fitSet[m] && fitAllowed(m) && !checked[m] {
 					checked[m] = true
-					if genericReleasedWouldAnswer(m, reqBuff) {
+					if isLockShape || genericReleasedWouldAnswer(m, reqBuff) {
 						noteLimit(m)
 						return m, true, false, false, bindingsByMock[m], scopeKey, hasScope
 					}
@@ -2410,7 +2411,7 @@ func matchOutsideChangedWritePool(
 				m := fits[i].m
 				if fitAllowed(m) && !checked[m] {
 					checked[m] = true
-					if genericReleasedWouldAnswer(m, reqBuff) {
+					if isLockShape || genericReleasedWouldAnswer(m, reqBuff) {
 						noteLimit(m)
 						return m, true, false, false, bindingsByMock[m], scopeKey, hasScope
 					}

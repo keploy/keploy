@@ -620,6 +620,7 @@ func tryGenericShapeBucketOutsideWrite(
 	enforceBareReceiptAdmit := !live.IsTDS &&
 		!isGenericOutsideBrokerProtocolWrite(liveRaw) &&
 		!isGenericOutsideHandshakeOrLogin(liveRaw)
+	isLockShape := isGenericOrTDSLockShape(liveRaw)
 
 	if !res.GiantBucket {
 		if liveHasDate && len(res.Candidates) > 0 {
@@ -702,7 +703,7 @@ func tryGenericShapeBucketOutsideWrite(
 					sawRefuse = true
 					continue
 				}
-				if reuseBareReceipt && !genericReleasedWouldAnswer(cand, reqBuff) {
+				if reuseBareReceipt && !isLockShape && !genericReleasedWouldAnswer(cand, reqBuff) {
 					continue
 				}
 				if ctx != nil && ctx.Err() != nil {
@@ -821,37 +822,59 @@ func tryGenericShapeBucketOutsideWrite(
 	// When a giant write bucket has a provably absent non-date, non-UUID slot
 	// (e.g. a never-recorded 12-hex ID on MS-TDS INSERT ... OUTPUT or a wrong
 	// lock name), evaluate at most ONE representative recording via
-	// ProbeSlotValuePresence so 200 concurrent callers refuse in O(1) instead
-	// of each parsing 64 candidates.
+	// ProbeSlotValuePresence (or the complete recorded-value index when mixed
+	// all-digit hex IDs drop slot presence) so 200 concurrent callers refuse in
+	// O(1) instead of each parsing 64 candidates.
 	if !atAppStart && res.GiantBucket {
+		hasAbsent := false
+		var repRecIdx uint32
+		hasRep := false
 		pres := idx.ProbeSlotValuePresence(live.Slots, qOptsAll)
 		if pres.Usable && pres.HasRepresentative {
-			hasAbsent := false
 			for p, st := range pres.States {
 				if st == integrations.ShapeBucketSlotPresenceAbsent && p < len(live.Slots) &&
 					live.Slots[p].Class != integrations.ShapeBucketSlotDate &&
 					live.Slots[p].Class != integrations.ShapeBucketSlotUUID {
 					hasAbsent = true
+					repRecIdx = pres.RepresentativeRecIdx
+					hasRep = true
 					break
 				}
 			}
-			if hasAbsent {
-				repPos := resolveGenericPoolIdxByName(allMocks, &byName, pres.RepresentativeRecIdx, idx.RecName(pres.RepresentativeRecIdx))
-				if repPos >= 0 && allMocks[repPos] != nil {
-					repCand := allMocks[repPos]
-					if repPrep := echo.getOrPrepareCandidate(repCand, echoEpoch); repPrep != nil {
-						opts := baseOpts
-						opts.RecordedAt = repCand.Spec.ReqTimestampMock
-						work := 0
-						mres := matchGenericDynamicPreparedWithWriteLookup(ctx, repPrep, livePrep, opts, echo, scopeKey, hasScope, true, nil, nil, &work)
-						if !mres.aborted {
-							repIsBare := !idx.AllAnswersHaveData && genericMockIsBareReceipt(repCand)
-							if mres.verdict.refusedTDSWhereKey ||
-								genericOutsideWriteRefusesCandidate(enforceBareReceiptAdmit, atAppStart, repIsBare, repCand, mres) ||
-								(!mres.matched && len(repCand.Noise) == 0) ||
-								(mres.usedUnnamedPlainNumber && (idx.AllAnswersHaveData || !genericReleasedWouldAnswer(repCand, reqBuff))) {
-								return true, nil, true, nil
-							}
+		}
+		if !hasAbsent && !baseOpts.IndexIncomplete && baseOpts.IsKnownRecordedValue != nil && idx.NumRecs > 0 {
+			for _, sl := range live.Slots {
+				if sl.IsNullOrAbsent || sl.Class == integrations.ShapeBucketSlotDate || sl.Class == integrations.ShapeBucketSlotUUID {
+					continue
+				}
+				v := strings.TrimSpace(sl.Value)
+				if v == "" || isGenericUnsafeFieldName(sl.FieldName) {
+					continue
+				}
+				if !baseOpts.IsKnownRecordedValue(v) {
+					hasAbsent = true
+					repRecIdx = 0
+					hasRep = true
+					break
+				}
+			}
+		}
+		if hasAbsent && hasRep {
+			repPos := resolveGenericPoolIdxByName(allMocks, &byName, repRecIdx, idx.RecName(repRecIdx))
+			if repPos >= 0 && allMocks[repPos] != nil {
+				repCand := allMocks[repPos]
+				if repPrep := echo.getOrPrepareCandidate(repCand, echoEpoch); repPrep != nil {
+					opts := baseOpts
+					opts.RecordedAt = repCand.Spec.ReqTimestampMock
+					work := 0
+					mres := matchGenericDynamicPreparedWithWriteLookup(ctx, repPrep, livePrep, opts, echo, scopeKey, hasScope, true, nil, nil, &work)
+					if !mres.aborted {
+						repIsBare := !idx.AllAnswersHaveData && genericMockIsBareReceipt(repCand)
+						if mres.verdict.refusedTDSWhereKey ||
+							genericOutsideWriteRefusesCandidate(enforceBareReceiptAdmit, atAppStart, repIsBare, repCand, mres) ||
+							(!mres.matched && len(repCand.Noise) == 0) ||
+							(mres.usedUnnamedPlainNumber && (idx.AllAnswersHaveData || !genericReleasedWouldAnswer(repCand, reqBuff))) {
+							return true, nil, true, nil
 						}
 					}
 				}
@@ -931,7 +954,7 @@ func tryGenericShapeBucketOutsideWrite(
 			if mres.usedUnnamedPlainNumber && (idx.AllAnswersHaveData || !genericReleasedWouldAnswer(cand, reqBuff)) {
 				return integrations.ShapeBucketClaimSkipCaller, nil
 			}
-			if reuseBareReceipt && !genericReleasedWouldAnswer(cand, reqBuff) {
+			if reuseBareReceipt && !isLockShape && !genericReleasedWouldAnswer(cand, reqBuff) {
 				return integrations.ShapeBucketClaimSkipCaller, nil
 			}
 			if ctx != nil && ctx.Err() != nil {
@@ -986,6 +1009,69 @@ func tryGenericShapeBucketOutsideWrite(
 		return false, nil, false, nil
 	}
 	return true, wonMock, false, wonBindings
+}
+
+// isGenericOrTDSLockShape reports whether liveRaw targets a distributed lock
+// table (decoding UTF-16LE MS-TDS SQL text when present).
+func isGenericOrTDSLockShape(liveRaw []byte) bool {
+	if len(liveRaw) == 0 {
+		return false
+	}
+	if sqlHint := extractOutsideReadSQLTemplate(liveRaw); sqlHint != "" && integrations.ClassifyLockShape(sqlHint, sqlHint) {
+		return true
+	}
+	payload := string(liveRaw)
+	target := extractGenericWriteTableContext(liveRaw)
+	if target == "" {
+		target = payload
+	}
+	return integrations.ClassifyLockShape(target, payload)
+}
+
+// genericLiveWeekdayImpossibleForDate reports whether live carries a weekday
+// slot whose value cannot match live's calendar date (or nowAt) under any
+// weekday numbering/naming convention (0-based, ISO 1..7, SQL DATEFIRST 7, or
+// English weekday names).
+func genericLiveWeekdayImpossibleForDate(live GenericShapeBucketLive, nowAt time.Time, zone *time.Location) bool {
+	var liveCallDate time.Time
+	hasCallDate := false
+	for _, sl := range live.Slots {
+		if sl.IsNullOrAbsent || sl.Class != integrations.ShapeBucketSlotDate {
+			continue
+		}
+		if pd := integrations.ParseShapeBucketDate(sl.Value, 0); pd.Kind == 1 || pd.Kind == 2 {
+			liveCallDate = time.Unix(int64(pd.DayEpoch)*86400, 0).UTC()
+			hasCallDate = true
+			break
+		}
+	}
+	refTime := liveCallDate
+	refZone := time.UTC
+	if !hasCallDate {
+		if nowAt.IsZero() {
+			return false
+		}
+		refTime = nowAt
+		refZone = zone
+	}
+	for _, sl := range live.Slots {
+		if sl.IsNullOrAbsent {
+			continue
+		}
+		val := strings.TrimSpace(sl.Value)
+		if val == "" {
+			continue
+		}
+		isWD := isTDSWeekdayFieldName(sl.FieldName) ||
+			(live.IsTDS && !live.IsWrite && hasCallDate && isTDSUnnamedOrPositionalField(sl.FieldName) && isSingleDigitWeekdayVal(val))
+		if !isWD {
+			continue
+		}
+		if !tdsWeekdayPairFitsDates("", time.Time{}, val, refTime, refZone) {
+			return true
+		}
+	}
+	return false
 }
 
 // genericCandidateDateMismatchesClock asks the shared dynamicval judge and
@@ -1245,6 +1331,9 @@ func tryGenericShapeBucketClaimTDSRead(
 		poolCache = echo.getOrBuildSharedRuleAPoolMeta(ctx, mockDb, echoEp, allMocks)
 	}
 	liveHasDate := genericLiveHasDateSlot(live.Slots)
+	if genericLiveWeekdayImpossibleForDate(live, qOpts.Now, qOpts.AppZone) {
+		return nil, true, false
+	}
 	sawRuleAFail := false
 	sawOtherSkip := false
 	// Repeatable reads never consume and never mark shared spentBits.
@@ -1468,7 +1557,7 @@ func tryGenericShapeBucketGapRead(
 					ctx, mockDb, reqBuff, liveRaw, live, idxExact, resExact, qOpts,
 					allMocks, refused, baseOpts, hasUUID, false, candEligible,
 				)
-				if refuseBad || (winEnded && !(live.IsTDS && hasUUID)) {
+				if refuseBad || (winEnded && (!live.IsTDS || !hasUUID)) {
 					return true, nil
 				}
 				if won != nil {
@@ -1713,7 +1802,7 @@ func tryGenericShapeBucketOpenRead(
 								ctx, mockDb, reqBuff, liveRaw, live, idxExact, resEx, qOptsEx,
 								allMocks, refused, baseOpts, hasUUID, true, nil,
 							)
-							if refuseBad || (winEnded && !(live.IsTDS && hasUUID)) {
+							if refuseBad || (winEnded && (!live.IsTDS || !hasUUID)) {
 								return true, nil, nil, ""
 							}
 							if won != nil {

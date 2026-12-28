@@ -440,6 +440,7 @@ func matchOutsideChangedWriteHomogeneousFast(
 	isTDSWrite := isTDSOutsideWritePacket(liveRaw)
 	isBrokerWrite := isGenericOutsideBrokerProtocolWrite(liveRaw)
 	enforceBareReceiptAdmit := !isTDSWrite && !isBrokerWrite && !isGenericOutsideHandshakeOrLogin(liveRaw)
+	isLockShape := isGenericOrTDSLockShape(liveRaw)
 	if res.verdict.refusedTDSWhereKey {
 		return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 	}
@@ -536,13 +537,13 @@ func matchOutsideChangedWriteHomogeneousFast(
 			}
 			for i := len(shapeCands) - 1; i >= 0; i-- {
 				m := shapeCands[i]
-				if inCurPause(m) && genericReleasedWouldAnswer(m, reqBuff) {
+				if inCurPause(m) && (isLockShape || genericReleasedWouldAnswer(m, reqBuff)) {
 					return m, true, false, false, outBindings, scopeKey, hasScope
 				}
 			}
 			for i := len(shapeCands) - 1; i >= 0; i-- {
 				m := shapeCands[i]
-				if genericReleasedWouldAnswer(m, reqBuff) {
+				if isLockShape || genericReleasedWouldAnswer(m, reqBuff) {
 					return m, true, false, false, outBindings, scopeKey, hasScope
 				}
 			}
@@ -552,7 +553,7 @@ func matchOutsideChangedWriteHomogeneousFast(
 				!outsideNonFitViolatesKnownRecordedValue(g.repPrep.raw, liveRaw, baseOpts) {
 				for i := len(shapeCands) - 1; i >= 0; i-- {
 					c := shapeCands[i]
-					if c != nil && genericReleasedWouldAnswer(c, reqBuff) {
+					if c != nil && (isLockShape || genericReleasedWouldAnswer(c, reqBuff)) {
 						return c, true, false, false, outBindings, scopeKey, hasScope
 					}
 				}
@@ -671,13 +672,13 @@ func matchOutsideChangedWriteHomogeneousFast(
 			}
 			for i := len(shapeCands) - 1; i >= 0; i-- {
 				m := shapeCands[i]
-				if inCurPause(m) && genericReleasedWouldAnswer(m, reqBuff) {
+				if inCurPause(m) && (isLockShape || genericReleasedWouldAnswer(m, reqBuff)) {
 					return m, true, false, false, outBindings, scopeKey, hasScope
 				}
 			}
 			for i := len(shapeCands) - 1; i >= 0; i-- {
 				m := shapeCands[i]
-				if genericReleasedWouldAnswer(m, reqBuff) {
+				if isLockShape || genericReleasedWouldAnswer(m, reqBuff) {
 					return m, true, false, false, outBindings, scopeKey, hasScope
 				}
 			}
