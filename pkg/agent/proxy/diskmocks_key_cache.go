@@ -22,13 +22,14 @@ const (
 	defaultDiskDecodedCacheBytes int64 = 16 << 20
 
 	// maxPerWalkKeeperLoads caps how many entries a single giant keyed walk
-	// (> maxWholeWalkKeeperBytes total estimated decoded bytes) may retain in
-	// keeper / decodedCache. Narrow lookups and early-stopping cold-cache
-	// checks (first <= 64 entries) stay cached across waves, while 30k full
-	// shape-index walks bypass keeper after 64 entries so they never flood
-	// learn.setDerived.recs (while still coalescing concurrent in-flight
-	// callers via singleflight).
+	// (> maxWholeWalkKeeperBytes estimated decoded bytes or > maxKeeperWalkCount
+	// matching entries) may retain in keeper / decodedCache. Narrow lookups and
+	// early-stopping cold-cache checks (first <= 64 entries) stay cached across
+	// waves, while 30k full shape-index walks bypass keeper after 64 entries so
+	// they never flood learn.setDerived.recs (while still coalescing concurrent
+	// in-flight callers via singleflight).
 	maxPerWalkKeeperLoads = 64
+	maxKeeperWalkCount    = 1024
 )
 
 type diskKeyCandidate struct {
@@ -573,6 +574,9 @@ func (d *DiskMocks) loadSharedRecordedAt(e diskEntry, allowKeep bool) (*models.M
 }
 
 func exceedsWholeWalkKeeperBudget(cs []diskKeyCandidate) bool {
+	if len(cs) > maxKeeperWalkCount {
+		return true
+	}
 	var total int64
 	for _, c := range cs {
 		total += estDecodedBytes(c.e)
