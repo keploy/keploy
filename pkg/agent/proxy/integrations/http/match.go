@@ -1717,6 +1717,19 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 				if noiseEngine == nil {
 					noiseEngine = mocknoise.New(h.MockNoise(), schemaNoiseDetection, schemaNoiseStrict)
 				}
+				if !httpCompareBypassFastPaths.Load() && len(rd.pass1) >= httpShapeBucketRAMMinMocks {
+					bOut, bNarrowed := h.tryHTTPShapeBucketLookup(
+						kctx, input, mockDb, rd.pass1, nil, exactWinKey, coarseWinKey,
+						false, false, false, openOnly, refusedOnly, fallbackOnly, autoURLDynamic,
+						schemaNoiseStrict, mockCorrelation, headerNoise, userBodyNoise, urlNoise,
+					)
+					if bOut == httpBucketRefuse {
+						return false, nil, &matchDiag{phase: models.MatchPhaseStrict, outsidePauseRefused: true}, nil
+					}
+					if bOut == httpBucketNarrowed && len(bNarrowed) > 0 {
+						rd.pass1 = bNarrowed
+					}
+				}
 				matched, served, diag, retry, err := h.laxPasses(kctx, how, input, mockDb, rd, own, &endTurn, noiseEngine, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, schemaNoiseStrict, statefulMocks, mockCorrelation)
 				if err != nil {
 					return false, nil, nil, err
@@ -1824,6 +1837,23 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 					continue
 				} else if fastMatched {
 					return true, fastServed, nil, nil
+				}
+			}
+			bucketPool := rawPathBucket
+			if len(bucketPool) == 0 && autoURLDynamic {
+				bucketPool = otSnap.idBucket(method, path)
+			}
+			if !httpCompareBypassFastPaths.Load() && len(bucketPool) >= httpShapeBucketRAMMinMocks {
+				bOut, bNarrowed := h.tryHTTPShapeBucketLookup(
+					matchCtx, input, mockDb, bucketPool, nil, exactWinKey, coarseWinKey,
+					false, false, true, openOnly, refusedOnly, fallbackOnly, autoURLDynamic,
+					schemaNoiseStrict, mockCorrelation, headerNoise, userBodyNoise, urlNoise,
+				)
+				if bOut == httpBucketRefuse {
+					return false, nil, &matchDiag{phase: models.MatchPhaseStrict, outsidePauseRefused: true}, nil
+				}
+				if bOut == httpBucketNarrowed && len(bNarrowed) > 0 {
+					rawPathBucket = bNarrowed
 				}
 			}
 			p1 := otSnap.orderOutsideBucket(mockDb, rawPathBucket)
@@ -2139,6 +2169,30 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 				return okBg, servedBg, diagBg, errBg
 			}
 			unfilteredMocks = vs.rest
+		}
+
+		// Shared staging-scoped ShapeBucketIndex pre-walk gate (RAM and giant
+		// off-heap disk): refuses never-recorded calls in O(1) with zero disk
+		// loads and narrows recorded-with-today's-date calls to only their
+		// matching static bucket before strictServe / matchGiantStrict /
+		// matchGiantLax / laxPasses.
+		if !httpCompareBypassFastPaths.Load() && (exactGiant || (autoURLDynamic && coarseGiant && coarseWinKey != "") || len(unfilteredMocks) >= httpShapeBucketRAMMinMocks) {
+			outsideForBucket := outsideTest || h.isHTTPOutsideTestAnyMode(mockDb, mockDb)
+			bOut, bNarrowed := h.tryHTTPShapeBucketLookup(
+				matchCtx, input, mockDb, unfilteredMocks, perTestMocks, exactWinKey, coarseWinKey,
+				exactGiant, coarseGiant, outsideForBucket, openOnly, refusedOnly, fallbackOnly, autoURLDynamic,
+				schemaNoiseStrict, mockCorrelation, headerNoise, userBodyNoise, urlNoise,
+			)
+			if bOut == httpBucketRefuse {
+				return false, nil, &matchDiag{phase: models.MatchPhaseStrict, outsidePauseRefused: true}, nil
+			}
+			if bOut == httpBucketNarrowed && len(bNarrowed) > 0 {
+				exactGiant = false
+				coarseGiant = false
+				giantHTTP = false
+				unfilteredMocks = bNarrowed
+				comparedPool = bNarrowed
+			}
 		}
 
 		// Under the proven switch the rest are answered only by a recording
