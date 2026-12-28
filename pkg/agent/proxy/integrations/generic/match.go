@@ -294,7 +294,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						}
 						altMatched, altExhausted, altRefusePause, altExactSwitchOK, altBindings, altScope, altHasScope := matchOutsideChangedWrite(ctx, logger, mockDb, reqBuff, snap.pool, refused, cache, dynBaseOpts)
 						crossesAppStart := pause0Repeat && altMatched != nil && !isBeforeAppStartCutoff(altMatched, appStartCutoff)
-						allowExactDataRepeat := genericIsAtAppStart(mockDb, false) || integrations.IsSingleAnswerBytesReceiptOnly(integrations.OutsideAnswerKindGeneric, genericCanonicalAnswerBytesForPause(matched))
+						allowExactDataRepeat := (!integrations.S12Background(mockDb) && genericIsAtAppStart(mockDb, false)) || integrations.IsSingleAnswerBytesReceiptOnly(integrations.OutsideAnswerKindGeneric, genericCanonicalAnswerBytesForPause(matched))
 						if altRefusePause {
 							if !exactIsUsed || !allowExactDataRepeat {
 								outsideRefusePause = true
@@ -2669,7 +2669,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						}
 						altMatched, altExhausted, altRefusePause, altExactSwitchOK, altBindings, altScope, altHasScope := matchOutsideChangedWrite(ctx, logger, mockDb, reqBuff, poolCands, refused, nil, dynBaseOpts)
 						crossesAppStart := pause0Repeat && altMatched != nil && !isBeforeAppStartCutoff(altMatched, appStartCutoff)
-						allowExactDataRepeat := genericIsAtAppStart(mockDb, false) || integrations.IsSingleAnswerBytesReceiptOnly(integrations.OutsideAnswerKindGeneric, genericCanonicalAnswerBytesForPause(matched))
+						allowExactDataRepeat := (!integrations.S12Background(mockDb) && genericIsAtAppStart(mockDb, false)) || integrations.IsSingleAnswerBytesReceiptOnly(integrations.OutsideAnswerKindGeneric, genericCanonicalAnswerBytesForPause(matched))
 						if altRefusePause {
 							if !exactIsUsed || !allowExactDataRepeat {
 								outsideRefusePause = true
