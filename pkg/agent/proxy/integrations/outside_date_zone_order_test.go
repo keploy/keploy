@@ -107,7 +107,7 @@ func TestOutsideDateZoneOrder_SharedPause(t *testing.T) {
 								return dynamicval.SameClockDistance(c.dates[0], call.day, opts)
 							},
 							CandidateDiffs: func(c cand) []OutsideWriteDiff {
-								opts := dynamicval.Options{RecordedAt: c.mk.Spec.ReqTimestampMock, Now: clk.liveNow}
+								opts := dynamicval.Options{RecordedAt: c.mk.Spec.ReqTimestampMock, Now: clk.liveNow, AppZone: time.UTC}
 								return []OutsideWriteDiff{{
 									Verdict:      dynamicval.VerdictAppMinted,
 									Kind:         dynamicval.KindTimestamp,
@@ -145,7 +145,7 @@ func TestOutsideDateZoneOrder_SharedPause(t *testing.T) {
 			MockOf:   func(c cand) *models.Mock { return c.mk },
 			Fits:     func(c cand) bool { return true },
 			CandidateDiffs: func(c cand) []OutsideWriteDiff {
-				opts := dynamicval.Options{RecordedAt: c.mk.Spec.ReqTimestampMock, Now: liveNow}
+				opts := dynamicval.Options{RecordedAt: c.mk.Spec.ReqTimestampMock, Now: liveNow, AppZone: time.UTC}
 				return []OutsideWriteDiff{
 					{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp, DateZoneRank: dynamicval.ClockDateZoneRank(c.dates[0], liveDates[0], opts)},
 					{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp, DateZoneRank: dynamicval.ClockDateZoneRank(c.dates[1], liveDates[1], opts)},
@@ -177,7 +177,7 @@ func TestOutsideDateZoneOrder_SharedPause(t *testing.T) {
 				MockOf:   func(c cand) *models.Mock { return c.mk },
 				Fits:     func(c cand) bool { return c.worker == "A" },
 				CandidateDiffs: func(c cand) []OutsideWriteDiff {
-					opts := dynamicval.Options{RecordedAt: c.mk.Spec.ReqTimestampMock, Now: liveNow}
+					opts := dynamicval.Options{RecordedAt: c.mk.Spec.ReqTimestampMock, Now: liveNow, AppZone: time.UTC}
 					return []OutsideWriteDiff{{
 						Verdict:      dynamicval.VerdictAppMinted,
 						Kind:         dynamicval.KindTimestamp,
@@ -227,7 +227,7 @@ func TestOutsideDateZoneOrder_SharedPause(t *testing.T) {
 			MockOf:   func(c cand) *models.Mock { return c.mk },
 			Fits:     func(c cand) bool { return true },
 			CandidateDiffs: func(c cand) []OutsideWriteDiff {
-				opts := dynamicval.Options{RecordedAt: c.mk.Spec.ReqTimestampMock, Now: liveNow}
+				opts := dynamicval.Options{RecordedAt: c.mk.Spec.ReqTimestampMock, Now: liveNow, AppZone: time.UTC}
 				return []OutsideWriteDiff{{
 					Verdict:      dynamicval.VerdictAppMinted,
 					Kind:         dynamicval.KindTimestamp,
@@ -271,7 +271,7 @@ func TestOutsideDateZoneOrder_SharedPause(t *testing.T) {
 			MockOf:   func(c cand) *models.Mock { return c.mk },
 			Fits:     func(c cand) bool { return true },
 			CandidateDiffs: func(c cand) []OutsideWriteDiff {
-				opts := dynamicval.Options{RecordedAt: c.mk.Spec.ReqTimestampMock, Now: liveNow}
+				opts := dynamicval.Options{RecordedAt: c.mk.Spec.ReqTimestampMock, Now: liveNow, AppZone: time.UTC}
 				return []OutsideWriteDiff{{
 					Verdict:      dynamicval.VerdictAppMinted,
 					Kind:         dynamicval.KindTimestamp,

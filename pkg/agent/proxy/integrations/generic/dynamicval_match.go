@@ -25,7 +25,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
-	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
@@ -5380,10 +5379,8 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 	if len(tcsMocks) == 0 || len(reqBuffs) == 0 || (!allowOutside && integrations.OutsideTestView(db)) {
 		return none
 	}
-	if baseOpts.AppZone == nil && ctx != nil {
-		if pz := learn.ProcZoneOf(ctx); pz.Loc != nil {
-			baseOpts.AppZone = pz.Loc
-		}
+	if baseOpts.AppZone == nil {
+		baseOpts.AppZone = integrations.AppZoneOf(ctx)
 	}
 	total := totalBytes(reqBuffs)
 	if total == 0 {
