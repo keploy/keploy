@@ -652,6 +652,86 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 		}
 	}
 
+	// Collect plain-number preference hits on mixed unsafe/date columns
+	// (posPreferNumber). A hit narrows strictly when matching visible
+	// recordings exist in the requested pause; a miss or hidden-only hit NEVER
+	// refuses and NEVER cuts candidates.
+	type numProbeHit struct {
+		pos     int
+		hash    uint64
+		recIdxs []uint32
+	}
+	var numHits []numProbeHit
+	if idx.posPreferNumber != nil {
+		for p := 0; p < idx.NumSlots && p < len(idx.posPreferNumber) && p < len(liveSlots); p++ {
+			if !idx.posPreferNumber[p] || idx.posIsDate[p] || !idx.posUnsafe[p] {
+				continue
+			}
+			liveSl := liveSlots[p]
+			if liveSl.IsNullOrAbsent || liveSl.Class == ShapeBucketSlotUnsafe || liveSl.Class == ShapeBucketSlotDate {
+				continue
+			}
+			if isShapeBucketUnsafeFieldName(liveSl.FieldName) ||
+				dynamicval.IsMeasuredEqualValue(liveSl.FieldName, liveSl.Value) ||
+				dynamicval.IsAppMintedOrRuntimeBucketValue(liveSl.FieldName, liveSl.Value) {
+				continue
+			}
+			if _, isNum, unc := canonicalNumericText(strings.TrimSpace(liveSl.Value)); !isNum || unc {
+				continue
+			}
+			if p >= len(idx.posIndexes) || len(idx.posIndexes[p].hashes) == 0 {
+				continue
+			}
+			h, ok := idx.canonicalQuerySlotHash(p, liveSl)
+			if !ok {
+				continue
+			}
+			pi := &idx.posIndexes[p]
+			lo, hi := findHashRange(pi.hashes, h)
+			if lo < hi {
+				numHits = append(numHits, numProbeHit{
+					pos:     p,
+					hash:    h,
+					recIdxs: pi.recIdxs[lo:hi],
+				})
+			}
+		}
+	}
+
+	applyNumHits := func(base []uint32, isAll bool) ([]uint32, bool) {
+		if len(numHits) == 0 {
+			return base, false
+		}
+		var narrowed []uint32
+		if isAll {
+			narrowed = numHits[0].recIdxs
+			for i := 1; i < len(numHits) && len(narrowed) > 0; i++ {
+				narrowed = intersectSortedUint32(narrowed, numHits[i].recIdxs)
+			}
+		} else {
+			narrowed = base
+			for i := 0; i < len(numHits) && len(narrowed) > 0; i++ {
+				narrowed = intersectSortedUint32(narrowed, numHits[i].recIdxs)
+			}
+		}
+		if len(narrowed) == 0 {
+			return base, false
+		}
+		if len(idx.undecidedRecs) > 0 {
+			narrowed = unionSortedUint32(narrowed, idx.undecidedRecs)
+		}
+		if idx.classifySliceVisibility(narrowed, opts).pauseCount == 0 {
+			return base, false
+		}
+		for _, nh := range numHits {
+			sigBuf[0] = 'P'
+			binary.LittleEndian.PutUint32(sigBuf[1:5], uint32(nh.pos))
+			binary.LittleEndian.PutUint64(sigBuf[5:13], nh.hash)
+			_, _ = sigH.Write(sigBuf[:13])
+		}
+		return narrowed, true
+	}
+
 	// Preferential unclear-value ranking (when RefuseUnclear is off): a HIT on
 	// posUnclearRefusable (NEVER posExactOnly) is a PURE PREFERENCE, NEVER a
 	// cut. Base candidates stay identical to 7400f5029f so an unclear hit alone
@@ -685,6 +765,9 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 					binary.LittleEndian.PutUint32(sigBuf[1:5], uint32(uh.pos))
 					binary.LittleEndian.PutUint64(sigBuf[5:13], uh.hash)
 					_, _ = sigH.Write(sigBuf[:13])
+				}
+				if narrowedNum, ok := applyNumHits(narrowed, false); ok {
+					narrowed = narrowedNum
 				}
 				writeUnknownUUIDs()
 				var bsig [32]byte
@@ -751,6 +834,16 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 			}
 			for _, uh := range uuidHits {
 				uuidMissPositions = append(uuidMissPositions, uh.pos)
+			}
+		}
+		if narrowedNum, ok := applyNumHits(nil, true); ok {
+			writeUnknownUUIDs()
+			var bsig [32]byte
+			copy(bsig[:], sigH.Sum(nil))
+			return shapeBucketWholeSetResolution{
+				cands:            narrowedNum,
+				preferredUnclear: preferredUnclear,
+				bucketSig:        bsig,
 			}
 		}
 		writeUnknownUUIDs()
@@ -846,6 +939,9 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 				}
 			}
 		}
+	}
+	if narrowedNum, ok := applyNumHits(cur, false); ok {
+		cur = narrowedNum
 	}
 	writeUnknownUUIDs()
 	var bsig [32]byte
@@ -1607,6 +1703,9 @@ func (idx *ShapeBucketIndex) ProbeSlotValuePresence(
 			continue
 		}
 		if idx.posUnsafePresence != nil && p < len(idx.posUnsafePresence) && idx.posUnsafePresence[p] {
+			continue
+		}
+		if idx.posPreferNumber != nil && p < len(idx.posPreferNumber) && idx.posPreferNumber[p] {
 			continue
 		}
 		if p >= len(idx.posIndexes) {
