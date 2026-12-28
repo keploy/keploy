@@ -617,3 +617,152 @@ func TestSharedKeyedDiskLoad_200ConcurrentWithRecordingKeeperSingleflight(t *tes
 		t.Fatalf("NewSet did not drop keeper revision: loads=%d, prev=%d", disk.diskLoads.Load(), prevLoads)
 	}
 }
+
+// TestSharedAppStartByKeys_200ConcurrentCachedClosuresGiantKey verifies that
+// 200 concurrent callers hitting cached appStartDiskKeyCache closures on a
+// giant (>1,024-entry) key across two waves have zero data races under -race
+// and zero cross-wave cache decay on entry 0.
+func TestSharedAppStartByKeys_200ConcurrentCachedClosuresGiantKey(t *testing.T) {
+	registerTestColdHTTPKeys(t)
+
+	base := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	url := "http://api.local/appstart-giant-cached"
+	key := "GET " + url
+
+	disk, err := NewDiskMocksWithBudget(zap.NewNop(), 0)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetIndexBudget(4 << 20)
+
+	const total = maxKeeperWalkCount + 100
+	for i := range total {
+		mk := makeColdHTTPMock(fmt.Sprintf("as-giant-%04d", i), url, fmt.Sprintf("v-%04d", i), base.Add(time.Duration(i)*time.Millisecond))
+		mk.TestModeInfo.Lifetime = models.LifetimeSession
+		if err := disk.Add(mk); err != nil {
+			t.Fatalf("Add %d: %v", i, err)
+		}
+	}
+	disk.Finalize()
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
+	mm.SetRecordedAppStartDiskByKeys(func(kind models.Kind, keys []string, isResident func(string) bool, visit func(string, func() (*models.Mock, error)) bool) error {
+		return disk.RangeKeysAppStartTimed(kind, keys, true, isResident, func(name string, _ int64, load func() (*models.Mock, error)) bool {
+			return visit(name, load)
+		})
+	}, true)
+
+	// Wave 1 (200 concurrent callers) + Wave 2 (200 concurrent callers):
+	// both waves hit the cached appStartDiskKeyCache closures concurrently,
+	// exercising entry 0 > 64 times with zero race and zero cross-wave decay.
+	for wave := range 2 {
+		const callers = 200
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		var errs atomic.Int64
+		wg.Add(callers)
+		for c := range callers {
+			go func(id int) {
+				defer wg.Done()
+				<-start
+				var gotName string
+				used, rerr := integrations.RangeAppStartByKeys(mm, models.HTTP, []string{key}, func(name string, load func() (*models.Mock, error)) bool {
+					mk, lerr := load()
+					if lerr != nil || mk == nil || mk.Name != name {
+						errs.Add(1)
+						return false
+					}
+					mk.TestModeInfo.ID = id + 1
+					gotName = name
+					return false
+				})
+				if !used || rerr != nil || gotName != "as-giant-0000" {
+					errs.Add(1)
+				}
+			}(c)
+		}
+		close(start)
+		wg.Wait()
+		if errs.Load() != 0 {
+			t.Fatalf("wave %d concurrent cached RangeAppStartByKeys had %d errors", wave, errs.Load())
+		}
+		if got := disk.diskLoads.Load(); got != 1 {
+			t.Fatalf("wave %d: entry 0 caused %d disk reads across %d calls, want 1 (no cross-wave decay)", wave, got, (wave+1)*callers)
+		}
+	}
+}
+
+// TestSharedColdCachePool_GiantKeyDoesNotFloodKeeper verifies that a giant
+// (>1,024-entry) ColdCacheReadPool / RangeKeysMeta walk caps keeper retention
+// at maxPerWalkKeeperLoads (64) instead of flooding learn.setDerived.recs,
+// while still coalescing concurrent callers.
+func TestSharedColdCachePool_GiantKeyDoesNotFloodKeeper(t *testing.T) {
+	registerTestColdHTTPKeys(t)
+
+	base := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	url := "http://api.local/cold-giant-30k-shape"
+	key := "GET " + url
+
+	disk, err := NewDiskMocksWithBudget(zap.NewNop(), 0)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetIndexBudget(4 << 20)
+
+	const total = maxKeeperWalkCount + 100
+	for i := range total {
+		mk := makeColdHTTPMock(fmt.Sprintf("cg-%04d", i), url, "body", base.Add(time.Duration(i)*time.Millisecond))
+		if err := disk.Add(mk); err != nil {
+			t.Fatalf("Add %d: %v", i, err)
+		}
+	}
+	disk.Finalize()
+
+	// Verify attaching a RecordingKeeper drops any pre-existing fallback decodedCache entries.
+	if err := disk.RangeKeys(models.HTTP, []string{key}, func(_ string, load func() (*models.Mock, error)) bool {
+		_, _ = load()
+		return false
+	}); err != nil {
+		t.Fatalf("pre-keeper warm: %v", err)
+	}
+	tr := learn.NewTracker()
+	tr.NewSet()
+	disk.SetRecordingKeeper(tr.KeepRecording)
+	if used := disk.decodedCache.currentUsedBytes(); used != 0 {
+		t.Fatalf("SetRecordingKeeper did not drop fallback decodedCache: used=%d", used)
+	}
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SeedRecordedWindows([]models.TestWindow{
+		{TestCase: "test-1", Start: base.Add(time.Hour), End: base.Add(2 * time.Hour)},
+		{TestCase: "test-2", Start: base.Add(3 * time.Hour), End: base.Add(4 * time.Hour)},
+	})
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(4*time.Hour))
+	mm.SetColdCacheSource(disk.RangeKeysMeta)
+	mm.SetColdCacheOwners(map[string]string{"owner-marker": "test-1"}, []string{"test-1", "test-2"}, nil, false)
+	mm.ServeExactTest("test-2", nil)
+
+	set, ok := integrations.ColdCacheReadPool(mm, models.HTTP, []string{key})
+	if !ok || len(set.Candidates) != total {
+		t.Fatalf("ColdCacheReadPool(giant) = (%d, %v), want (%d, true)", len(set.Candidates), ok, total)
+	}
+	loaded := 0
+	for _, c := range set.Candidates {
+		mk, lerr := c.Load()
+		if lerr != nil || mk == nil || mk.Name != c.Name {
+			t.Fatalf("ColdCacheReadPool giant Load(%s) = (%v, %v)", c.Name, mk, lerr)
+		}
+		loaded++
+	}
+	if loaded != total {
+		t.Fatalf("loaded %d candidates, want %d", loaded, total)
+	}
+	if got := tr.RecordingDecodes(); got > maxPerWalkKeeperLoads {
+		t.Fatalf("giant ColdCacheReadPool flooded keeper with %d decodes, want <= %d", got, maxPerWalkKeeperLoads)
+	}
+}

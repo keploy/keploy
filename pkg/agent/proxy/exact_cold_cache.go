@@ -1258,6 +1258,11 @@ func (s *coldCacheShared) storeBucketLocked(lk coldLookupKey, b *coldKeyBucket) 
 			s.cachedBytes -= prev.estBytes
 		}
 	}
+	if len(s.byKey) == 0 {
+		s.keyOrder = nil
+		s.cachedEntries = 0
+		s.cachedBytes = 0
+	}
 	if len(s.byKey) < maxColdCacheKeys &&
 		s.cachedEntries+len(b.candidates) <= maxColdCacheEntries &&
 		s.cachedBytes+b.estBytes <= maxColdCacheBytes {

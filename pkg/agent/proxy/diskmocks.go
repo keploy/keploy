@@ -829,7 +829,7 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 	d.kindCacheGen++
 	d.cacheGen.Store(d.kindCacheGen)
 	d.keyCache.drop(d.kindCacheGen)
-	d.decodedCache.drop()
+	d.decodedCache.drop(d.kindCacheGen)
 	return nil
 }
 
@@ -1202,8 +1202,9 @@ func (d *DiskMocks) SetOnLoad(f func(*models.Mock)) {
 		d.loadGen.Add(1)
 		d.mu.Lock()
 		d.beforeCache = beforeBandCache{}
+		gen := d.kindCacheGen
 		d.mu.Unlock()
-		d.decodedCache.drop()
+		d.decodedCache.drop(gen)
 	}()
 	if f == nil {
 		d.onLoad.Store(nil)
@@ -1780,6 +1781,7 @@ func (d *DiskMocks) SetRecordingKeeper(k RecordingKeeper) {
 		return
 	}
 	d.keeper.Store(&k)
+	d.decodedCache.drop(d.currentCacheGen())
 }
 
 // RecordedReads is how many records recordedAt (RangeRecordedBefore,
@@ -2010,13 +2012,28 @@ func (d *DiskMocks) RangeKeysAppStartTimed(kind models.Kind, keys []string, incl
 	return d.rangeKeysAppStartTimed(kind, keys, includeNonResidentSession, true, isResident, visit)
 }
 
+type diskKeyEntryRef struct {
+	d         *DiskMocks
+	e         diskEntry
+	gIdx      int
+	allowKeep bool
+}
+
+func (r *diskKeyEntryRef) load() (*models.Mock, error) {
+	mk, lerr := r.d.loadSharedRecordedAt(r.e, r.allowKeep)
+	if lerr == nil && mk != nil && r.gIdx >= 0 {
+		mk.TestModeInfo.ID = r.gIdx
+	}
+	return mk, lerr
+}
+
 func (d *DiskMocks) rangeKeysAppStartTimed(kind models.Kind, keys []string, includeNonResidentSession, skipNonResidentPerTest bool, isResident func(string) bool, visit func(name string, reqTsNano int64, load func() (*models.Mock, error)) bool) error {
 	cs, err := d.lookupKeyCandidatesShared(kind, keys)
 	if err != nil {
 		return err
 	}
 	giantWalk := exceedsWholeWalkKeeperBudget(cs)
-	var loadedCount int
+	visitedIdx := 0
 	for _, c := range cs {
 		if !includeNonResidentSession {
 			if isResident == nil || !isResident(c.name) {
@@ -2027,17 +2044,14 @@ func (d *DiskMocks) rangeKeysAppStartTimed(kind models.Kind, keys []string, incl
 				continue
 			}
 		}
-		e := c.e
-		gIdx := c.gIdx
-		if !visit(c.name, e.reqTsNano, func() (*models.Mock, error) {
-			loadedCount++
-			allowKeep := !giantWalk || loadedCount <= maxPerWalkKeeperLoads
-			mk, lerr := d.loadSharedRecordedAt(e, allowKeep)
-			if lerr == nil && mk != nil && gIdx >= 0 {
-				mk.TestModeInfo.ID = gIdx
-			}
-			return mk, lerr
-		}) {
+		ref := diskKeyEntryRef{
+			d:         d,
+			e:         c.e,
+			gIdx:      c.gIdx,
+			allowKeep: !giantWalk || visitedIdx < maxPerWalkKeeperLoads,
+		}
+		visitedIdx++
+		if !visit(c.name, c.e.reqTsNano, ref.load) {
 			return nil
 		}
 	}
@@ -2050,7 +2064,7 @@ func (d *DiskMocks) rangeKeysAppStartTimed(kind models.Kind, keys []string, incl
 // Excluded recordings (protocol-phase, undelivered, message deliveries, async
 // lanes) are skipped before visit. Each entry's Load decodes through
 // DiskMocks' shared singleflight byte-bounded cache (dropped on revision
-// change or Close).
+// change or Close), capping keeper retention on giant (>1,024-entry) walks.
 func (d *DiskMocks) RangeKeysMeta(kind models.Kind, keys []string, visit func(agent.ColdCacheEntry) bool) error {
 	if len(keys) == 0 {
 		return nil
@@ -2060,12 +2074,19 @@ func (d *DiskMocks) RangeKeysMeta(kind models.Kind, keys []string, visit func(ag
 		if err != nil {
 			return err
 		}
+		giantWalk := exceedsWholeWalkKeeperBudget(cs)
 		k := keys[0]
+		emittedIdx := 0
 		for _, c := range cs {
 			if c.e.coldExcluded {
 				continue
 			}
-			ref := diskColdEntryRef{d: d, e: c.e}
+			ref := diskColdEntryRef{
+				d:         d,
+				e:         c.e,
+				allowKeep: !giantWalk || emittedIdx < maxPerWalkKeeperLoads,
+			}
+			emittedIdx++
 			var recAt time.Time
 			if c.e.reqTsNano != 0 {
 				recAt = time.Unix(0, c.e.reqTsNano).UTC()
@@ -2084,6 +2105,7 @@ func (d *DiskMocks) RangeKeysMeta(kind models.Kind, keys []string, visit func(ag
 		return nil
 	}
 	var seen map[string]struct{}
+	emittedIdx := 0
 	for _, k := range keys {
 		if k == "" {
 			continue
@@ -2092,6 +2114,7 @@ func (d *DiskMocks) RangeKeysMeta(kind models.Kind, keys []string, visit func(ag
 		if err != nil {
 			return err
 		}
+		giantWalk := exceedsWholeWalkKeeperBudget(cs)
 		for _, c := range cs {
 			if c.e.coldExcluded {
 				continue
@@ -2103,7 +2126,13 @@ func (d *DiskMocks) RangeKeysMeta(kind models.Kind, keys []string, visit func(ag
 				continue
 			}
 			seen[c.name] = struct{}{}
-			ref := diskColdEntryRef{d: d, e: c.e}
+			allowKeep := (!giantWalk && emittedIdx < maxKeeperWalkCount) || emittedIdx < maxPerWalkKeeperLoads
+			ref := diskColdEntryRef{
+				d:         d,
+				e:         c.e,
+				allowKeep: allowKeep,
+			}
+			emittedIdx++
 			var recAt time.Time
 			if c.e.reqTsNano != 0 {
 				recAt = time.Unix(0, c.e.reqTsNano).UTC()
@@ -2124,12 +2153,13 @@ func (d *DiskMocks) RangeKeysMeta(kind models.Kind, keys []string, visit func(ag
 }
 
 type diskColdEntryRef struct {
-	d *DiskMocks
-	e diskEntry
+	d         *DiskMocks
+	e         diskEntry
+	allowKeep bool
 }
 
 func (r *diskColdEntryRef) load() (*models.Mock, error) {
-	return r.d.loadSharedRecordedAt(r.e, true)
+	return r.d.loadSharedRecordedAt(r.e, r.allowKeep)
 }
 
 // diskListsKind reports whether the on-disk store lists kind's mocks by kind
@@ -3634,7 +3664,7 @@ func (d *DiskMocks) ShrinkCaches() {
 	d.kindCacheGen++
 	d.cacheGen.Store(d.kindCacheGen)
 	d.keyCache.drop(d.kindCacheGen)
-	d.decodedCache.drop()
+	d.decodedCache.drop(d.kindCacheGen)
 	if d.compact != nil {
 		d.compact.shrinkCache()
 	}
@@ -3703,7 +3733,7 @@ func (d *DiskMocks) Close() error {
 	d.kindCacheGen++
 	d.cacheGen.Store(d.kindCacheGen)
 	d.keyCache.drop(d.kindCacheGen)
-	d.decodedCache.drop()
+	d.decodedCache.drop(d.kindCacheGen)
 	if d.compact != nil {
 		d.compact.close()
 	}

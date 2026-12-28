@@ -176,6 +176,7 @@ type diskDecodedItem struct {
 // per-caller mutations (TestModeInfo.ID, HydrateResponse) never race.
 type diskDecodedCache struct {
 	mu        sync.RWMutex
+	gen       uint64
 	budget    int64
 	usedBytes int64
 	byKey     map[diskDecodedKey]diskDecodedItem
@@ -190,8 +191,9 @@ func (c *diskDecodedCache) effectiveBudgetLocked() int64 {
 	return defaultDiskDecodedCacheBytes
 }
 
-func (c *diskDecodedCache) drop() {
+func (c *diskDecodedCache) drop(newGen uint64) {
 	c.mu.Lock()
+	c.gen = newGen
 	c.byKey = nil
 	c.order = nil
 	c.usedBytes = 0
@@ -230,7 +232,7 @@ func (c *diskDecodedCache) evictToFitLocked(targetMax int64) {
 
 func (c *diskDecodedCache) get(k diskDecodedKey) (*models.Mock, bool) {
 	c.mu.RLock()
-	if c.byKey != nil {
+	if c.gen == k.cacheGen && c.byKey != nil {
 		if item, ok := c.byKey[k]; ok {
 			c.mu.RUnlock()
 			return item.mk, true
@@ -246,6 +248,9 @@ func (c *diskDecodedCache) put(k diskDecodedKey, mk *models.Mock, estBytes int64
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.gen != k.cacheGen {
+		return
+	}
 	budget := c.effectiveBudgetLocked()
 	if estBytes > budget {
 		return
