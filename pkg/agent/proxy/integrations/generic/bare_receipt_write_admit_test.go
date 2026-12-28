@@ -560,8 +560,18 @@ func TestSQLServer_80TestMadeRowsBeforeFirstPause_GapRead1And200Callers(t *testi
 		)
 	}
 
-	for _, outsideCount := range []int{200, 260} {
-		t.Run(fmt.Sprintf("in_test_80_plus_outside_%d", outsideCount), func(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		outsideCount int
+		inTestLife   models.Lifetime
+		outsideLife  models.Lifetime
+	}{
+		{name: "in_test_80_plus_outside_200", outsideCount: 200, inTestLife: models.LifetimePerTest, outsideLife: models.LifetimeSession},
+		{name: "in_test_80_plus_outside_260", outsideCount: 260, inTestLife: models.LifetimePerTest, outsideLife: models.LifetimeSession},
+		{name: "in_test_session_80_plus_outside_pertest_260", outsideCount: 260, inTestLife: models.LifetimeSession, outsideLife: models.LifetimePerTest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			outsideCount := tc.outsideCount
 			inTest := make([]*models.Mock, 0, 80)
 			for i := 0; i < 80; i++ {
 				m := mkFinalReviewBinMock(
@@ -569,7 +579,7 @@ func TestSQLServer_80TestMadeRowsBeforeFirstPause_GapRead1And200Callers(t *testi
 					mkReadRPC("1500001", "2026-12-27"),
 					[]byte("in-test-wrong"),
 					recTS.Add(11*time.Second+time.Duration(i)*time.Millisecond),
-					models.LifetimePerTest,
+					tc.inTestLife,
 				)
 				m.TestModeInfo.IsFiltered = true
 				inTest = append(inTest, m)
@@ -587,7 +597,7 @@ func TestSQLServer_80TestMadeRowsBeforeFirstPause_GapRead1And200Callers(t *testi
 					mkReadRPC(idStr, "2026-12-27"),
 					[]byte("own-"+idStr),
 					recTS.Add(22*time.Second+time.Duration(i)*time.Millisecond),
-					models.LifetimeSession,
+					tc.outsideLife,
 				))
 				outsideNames = append(outsideNames, nm)
 			}

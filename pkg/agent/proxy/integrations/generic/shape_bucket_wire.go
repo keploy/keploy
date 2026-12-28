@@ -194,9 +194,26 @@ func getOrBuildGenericShapeBucketIndex(
 	return getOrBuildGenericShapeBucketIndexMode(ctx, db, viewTag, live, false, false, filterFn, lists...)
 }
 
+func genericShapeBucketEntryDisabled(db integrations.MockMemDb) bool {
+	if db == nil {
+		return true
+	}
+	rootDb := unwrapGenericBaseDB(db)
+	if rootDb == nil {
+		rootDb = db
+	}
+	return !integrations.ExactMatching(db) ||
+		integrations.MockReplaySession(db) || integrations.MockReplaySession(rootDb) ||
+		integrations.OwnRepeat(db) || integrations.OwnRepeat(rootDb)
+}
+
 func genericMockIsFixedTestWindowRow(m *models.Mock, sched *models.WindowSchedule) bool {
 	if m == nil {
 		return true
+	}
+	at := models.PlaceOf(m)
+	if sched != nil && !at.IsZero() {
+		return sched.Contains(at)
 	}
 	if m.TestModeInfo.Lifetime == models.LifetimeSession || m.TestModeInfo.Lifetime == models.LifetimeConnection {
 		return false
@@ -210,11 +227,7 @@ func genericMockIsFixedTestWindowRow(m *models.Mock, sched *models.WindowSchedul
 			return true
 		}
 	}
-	if m.TestModeInfo.Lifetime == models.LifetimePerTest {
-		return true
-	}
-	at := models.PlaceOf(m)
-	return sched != nil && !at.IsZero() && sched.Contains(at)
+	return m.TestModeInfo.Lifetime == models.LifetimePerTest
 }
 
 func getOrBuildGenericShapeBucketIndexMode(
@@ -227,17 +240,12 @@ func getOrBuildGenericShapeBucketIndexMode(
 	filterFn func(*models.Mock) bool,
 	lists ...[]*models.Mock,
 ) (*integrations.ShapeBucketIndex, bool) {
-	if db == nil || live.ShapeKey == "" {
+	if db == nil || live.ShapeKey == "" || genericShapeBucketEntryDisabled(db) {
 		return nil, false
 	}
 	rootDb := unwrapGenericBaseDB(db)
 	if rootDb == nil {
 		rootDb = db
-	}
-	if !integrations.ExactMatching(db) ||
-		integrations.MockReplaySession(db) || integrations.MockReplaySession(rootDb) ||
-		integrations.OwnRepeat(db) || integrations.OwnRepeat(rootDb) {
-		return nil, false
 	}
 	if recGen, okRec := integrations.RecordedSetGenOf(db); !okRec || recGen == 0 || !integrations.KeptGeneration(recGen) {
 		return nil, false
@@ -1303,8 +1311,15 @@ func getOrComputeGenericProvenWeekdayProof(
 				}
 			}
 			echo.mu.Unlock()
-			defer close(entry.done)
-			computeGenericProvenWeekdayProofInto(ctx, db, live, entry, fallbackLists...)
+			completed := computeGenericProvenWeekdayProofInto(ctx, db, live, entry, fallbackLists...)
+			if !completed {
+				echo.mu.Lock()
+				if echo.epoch == echoEpoch && echo.provenWeekdayShapes != nil && echo.provenWeekdayShapes[cacheKey] == entry {
+					delete(echo.provenWeekdayShapes, cacheKey)
+				}
+				echo.mu.Unlock()
+			}
+			close(entry.done)
 			return entry
 		}
 	}
@@ -1319,7 +1334,7 @@ func computeGenericProvenWeekdayProofInto(
 	live GenericShapeBucketLive,
 	out *genericProvenWeekdayProof,
 	fallbackLists ...[]*models.Mock,
-) {
+) bool {
 	nSlots := len(live.Slots)
 	candSlot := make([]bool, nSlots)
 	convMask := make([]uint8, nSlots)
@@ -1333,7 +1348,7 @@ func computeGenericProvenWeekdayProofInto(
 		}
 	}
 	if !anyCand {
-		return
+		return true
 	}
 	firstOtherHash := make([]uint64, nSlots)
 	hasFirstOther := make([]bool, nSlots)
@@ -1414,6 +1429,7 @@ func computeGenericProvenWeekdayProofInto(
 	}
 
 	usedWhole := false
+	aborted := false
 	if db != nil {
 		rootDb := unwrapGenericBaseDB(db)
 		if rootDb == nil {
@@ -1424,6 +1440,7 @@ func computeGenericProvenWeekdayProofInto(
 			whole, rerr := integrations.RangeAllRecordedSet(rootDb, func(_ string, load func() (*models.Mock, error)) bool {
 				count++
 				if count&255 == 0 && ctx != nil && ctx.Err() != nil {
+					aborted = true
 					return false
 				}
 				m, lerr := load()
@@ -1432,7 +1449,10 @@ func computeGenericProvenWeekdayProofInto(
 				}
 				return visitMock(m)
 			})
-			if rerr == nil && whole {
+			if aborted || rerr != nil || (ctx != nil && ctx.Err() != nil) {
+				return false
+			}
+			if whole {
 				usedWhole = true
 			}
 		}
@@ -1441,16 +1461,19 @@ func computeGenericProvenWeekdayProofInto(
 		for _, list := range fallbackLists {
 			for i, m := range list {
 				if i&255 == 0 && ctx != nil && ctx.Err() != nil {
-					return
+					return false
 				}
 				if !visitMock(m) {
-					return
+					break
 				}
 			}
 		}
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
 	if recCount < 2 {
-		return
+		return true
 	}
 	var proven []bool
 	var masks []uint8
@@ -1476,6 +1499,7 @@ func computeGenericProvenWeekdayProofInto(
 	out.provenSlots = proven
 	out.convMasks = masks
 	out.recDigits = digits
+	return true
 }
 
 // genericSlotProvenUnnamedWeekdayForRaw answers outside_rule_a using the exact
@@ -1998,7 +2022,7 @@ func tryGenericShapeBucketGapRead(
 	baseOpts dynamicval.Options,
 	sitePrefix string,
 ) (handled bool, chosen *models.Mock) {
-	if shapeBucketFastPathBypassed() || mockDb == nil || genericBeforeFirstTest(mockDb) || genericShapeBucketRAMTooSmall(mockDb, len(poolA)+len(poolB)) {
+	if shapeBucketFastPathBypassed() || genericShapeBucketEntryDisabled(mockDb) || genericBeforeFirstTest(mockDb) || genericShapeBucketRAMTooSmall(mockDb, len(poolA)+len(poolB)) {
 		return false, nil
 	}
 	total := totalBytes(reqBuff)
@@ -2126,6 +2150,8 @@ func tryGenericShapeBucketGapRead(
 				return true, nil
 			}
 		}
+	} else if !okIdx && !beforeFirst && len(allMocks) > genericShapeBucketBigShapeThreshold && (ctx == nil || ctx.Err() == nil) {
+		return tryGenericShapeBucketSharedReadFallback(ctx, mockDb, reqBuff, liveRaw, live, qOpts, allMocks, baseOpts, sitePrefix+":exact_trunc", candEligible)
 	}
 
 	// Step 2: UUID-wildcard view (UUIDSafeInView=false) ONLY for new-UUID TDS
@@ -2139,6 +2165,9 @@ func tryGenericShapeBucketGapRead(
 	wildTag := formatGenericShapeBucketViewTag(sitePrefix+":wild", false, poolA, poolB)
 	idxWild, okWild := getOrBuildGenericShapeBucketIndexMode(ctx, mockDb, wildTag, live, false, skipOwned && !beforeFirst, nil, poolA, poolB)
 	if !okWild || idxWild.NumRecs == 0 {
+		if !okWild && !beforeFirst && len(allMocks) > genericShapeBucketBigShapeThreshold && (ctx == nil || ctx.Err() == nil) {
+			return tryGenericShapeBucketSharedReadFallback(ctx, mockDb, reqBuff, liveRaw, live, qOpts, allMocks, baseOpts, sitePrefix+":wild_trunc", candEligible)
+		}
 		if bigExact {
 			return true, nil
 		}
@@ -2192,7 +2221,7 @@ func tryGenericShapeBucketOpenRead(
 	baseOpts dynamicval.Options,
 	presentOnly bool,
 ) (handled bool, resp []models.Payload, chosen *models.Mock, shapeKey string) {
-	if shapeBucketFastPathBypassed() || mockDb == nil || genericBeforeFirstTest(mockDb) {
+	if shapeBucketFastPathBypassed() || genericShapeBucketEntryDisabled(mockDb) || genericBeforeFirstTest(mockDb) {
 		return false, nil, nil, ""
 	}
 	if genericShapeBucketRAMTooSmall(mockDb, len(bgUnf)) {
@@ -2343,6 +2372,16 @@ func tryGenericShapeBucketOpenRead(
 		return integrations.InBackground(mockDb, cand.Name) || genericOutsideMockBelongsToNoTest(mockDb, cand)
 	}
 	if !okIdx || idx.NumRecs == 0 {
+		if !okIdx && len(allMocks) > genericShapeBucketBigShapeThreshold && (ctx == nil || ctx.Err() == nil) {
+			if fbH, fbWon := tryGenericShapeBucketSharedReadFallback(ctx, mockDb, reqBuff, liveRaw, live, qOptsAll, allMocks, baseOpts, "openread:trunc", openEligible); fbH {
+				if fbWon != nil {
+					outResp := make([]models.Payload, len(fbWon.Spec.GenericResponses))
+					copy(outResp, fbWon.Spec.GenericResponses)
+					return true, outResp, fbWon, live.ShapeKey
+				}
+				return true, nil, nil, ""
+			}
+		}
 		return false, nil, nil, ""
 	}
 	if idx.NumRecs > genericShapeBucketBigShapeThreshold {
