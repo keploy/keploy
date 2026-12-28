@@ -702,3 +702,415 @@ func TestShapeBucketIndex_1043_RefuseUnclearOnlyWithChangedDate(t *testing.T) {
 		t.Fatalf("Always mode with equal date must return NeverRecorded: got %+v", qAlways)
 	}
 }
+
+func TestShapeBucketIndex_R1a_B1_PauseTierBeatsEqualDateTieBreak(t *testing.T) {
+	ctx := context.Background()
+	recTS := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	nowTS := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+
+	type recSpec struct {
+		name  string
+		pause int
+		day   string
+	}
+	orders := []struct {
+		label string
+		recs  []recSpec
+	}{
+		{
+			label: "earlier_equal_first",
+			recs: []recSpec{
+				{name: "earlier-equal", pause: 0, day: "2026-12-28"},
+				{name: "present-shifted", pause: 1, day: "2026-12-27"},
+			},
+		},
+		{
+			label: "present_shifted_first",
+			recs: []recSpec{
+				{name: "present-shifted", pause: 1, day: "2026-12-27"},
+				{name: "earlier-equal", pause: 0, day: "2026-12-28"},
+			},
+		},
+	}
+
+	for _, tc := range orders {
+		t.Run(tc.label, func(t *testing.T) {
+			sched := models.NewWindowSchedule([]models.TestWindow{
+				{TestCase: "tc-1", Start: recTS.Add(5 * time.Minute), End: recTS.Add(6 * time.Minute)},
+			})
+			mocks := make([]*models.Mock, len(tc.recs))
+			dayByName := make(map[string]string, len(tc.recs))
+			for i, r := range tc.recs {
+				ts := recTS
+				if r.pause == 1 {
+					ts = recTS.Add(7 * time.Minute)
+				}
+				mocks[i] = &models.Mock{
+					Name: r.name,
+					Kind: models.HTTP,
+					Spec: models.MockSpec{ReqTimestampMock: ts},
+				}
+				dayByName[r.name] = r.day
+			}
+			db := newShapeBucketTestDB(mocks)
+			db.hasPause = true
+			db.sched = sched
+			db.curPause = 1
+			cfg := ShapeBucketConfig{
+				Kind:    models.HTTP,
+				Shape:   "b1-pause-beats-equal-" + tc.label,
+				ViewTag: "open-read",
+				Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
+					for _, m := range mocks {
+						if !visit(m) {
+							return nil
+						}
+					}
+					return nil
+				},
+				Extract: func(m *models.Mock) ShapeBucketExtracted {
+					return ShapeBucketExtracted{
+						AnswerHasData: true,
+						Slots: []ShapeBucketSlot{
+							{FieldName: "acct", Value: "acct-1"},
+							{FieldName: "day", Value: dayByName[m.Name], Class: ShapeBucketSlotDate},
+						},
+					}
+				},
+			}
+			idx, _, err := GetOrBuildShapeBucketIndex(ctx, db, cfg)
+			if err != nil || !idx.Complete {
+				t.Fatalf("build err=%v complete=%v", err, idx.Complete)
+			}
+			q := idx.Query([]ShapeBucketSlot{
+				{FieldName: "acct", Value: "acct-1"},
+				{FieldName: "day", Value: "2026-12-28", Class: ShapeBucketSlotDate},
+			}, ShapeBucketQueryOpts{
+				Now:         nowTS,
+				AppZone:     time.UTC,
+				CurPause:    1,
+				HasCurPause: true,
+			})
+			if q.Status != ShapeBucketQueryMatched || len(q.Candidates) != 2 {
+				t.Fatalf("want 2 matched candidates, got %+v", q)
+			}
+			if got := idx.RecName(q.Candidates[0]); got != "present-shifted" {
+				t.Fatalf("present-pause clock-shifted rec must beat earlier-pause equal-date rec: got first=%q (second=%q)",
+					got, idx.RecName(q.Candidates[1]))
+			}
+		})
+	}
+}
+
+func TestShapeBucketIndex_R1a_B2_RefuseUnclearNeverRefusesAppMintedAndEmptyPosIndex(t *testing.T) {
+	recTS := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	nowTS := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	day25 := utcDayEpoch(recTS)
+
+	h0, _ := CanonicalShapeBucketHash(ShapeBucketSlot{FieldName: "ref", Value: "order-1001"})
+	h1, _ := CanonicalShapeBucketHash(ShapeBucketSlot{FieldName: "ref", Value: "order-1002"})
+	hashes := []uint64{h0, h1}
+	recIdxs := []uint32{0, 1}
+	if hashes[0] > hashes[1] {
+		hashes[0], hashes[1] = hashes[1], hashes[0]
+		recIdxs[0], recIdxs[1] = recIdxs[1], recIdxs[0]
+	}
+
+	idx := &ShapeBucketIndex{
+		Complete:            true,
+		NumRecs:             2,
+		NumSlots:            2,
+		baseUnixSec:         recTS.Unix(),
+		recs:                []ShapeBucketRecMeta{{NameOff: 0, NameLen: 2, PauseIdx: -1}, {NameOff: 2, NameLen: 2, PauseIdx: -1}},
+		nameSlab:            "r0r1",
+		posUnsafe:           []bool{true, false},
+		posIsDate:           []bool{false, true},
+		posUnclearRefusable: []bool{true, false},
+		posIndexes:          []shapeBucketPosIndex{{hashes: hashes, recIdxs: recIdxs}, {}},
+		datePosOrdinals:     []int{-1, 0},
+		dateSlots: [][]ShapeBucketParsedDate{{
+			{Kind: shapeDateKindDay, FormatTag: shapeDateFmtISODash, TZOffsetM: shapeDateTZNaive, DayEpoch: day25},
+			{Kind: shapeDateKindDay, FormatTag: shapeDateFmtISODash, TZOffsetM: shapeDateTZNaive, DayEpoch: day25},
+		}},
+		dateDayIndexes: []shapeBucketDateDayIndex{{
+			dayEpochs: []int32{day25, day25},
+			recIdxs:   []uint32{0, 1},
+		}},
+		dateHasRaw: []bool{false},
+	}
+
+	appMintedVals := []struct {
+		name string
+		val  string
+	}{
+		{"uuid", "f47ac10b-58cc-4372-a567-0e02b2c3d479"},
+		{"prefixed_uuid", "sess:f47ac10b-58cc-4372-a567-0e02b2c3d479"},
+		{"ulid", "01JFA3K4M5N6P7Q8R9S0T1V2W3"},
+		{"hex32", "9f86d081884c7d659a2feaa0c55ad015"},
+		{"jwt", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NSJ9.signaturepart"},
+		{"rfc3339_ts", "2026-12-27T10:00:00Z"},
+		{"epoch_ms", "1798365600000"},
+	}
+
+	for _, mode := range []ShapeBucketRefuseUnclearMode{
+		ShapeBucketRefuseUnclearAlways,
+		ShapeBucketRefuseUnclearOnlyWithChangedDate,
+	} {
+		for _, tc := range appMintedVals {
+			live := []ShapeBucketSlot{
+				{FieldName: "ref", Value: tc.val},
+				{FieldName: "day", Value: "2026-12-27", Class: ShapeBucketSlotDate},
+			}
+			q := idx.Query(live, ShapeBucketQueryOpts{
+				Now:           nowTS,
+				AppZone:       time.UTC,
+				RefuseUnclear: mode,
+			})
+			if q.NeverRecorded {
+				t.Fatalf("mode=%d live %s (%q) is AppMinted and must NEVER be refused: got %+v", mode, tc.name, tc.val, q)
+			}
+		}
+	}
+
+	// R1b B2: if posIndexes[p] is empty/dropped on a posUnclearRefusable slot,
+	// Query MUST NOT return a false NeverRecorded even on a changed unclear value.
+	idxEmpty := &ShapeBucketIndex{
+		Complete:            true,
+		NumRecs:             2,
+		NumSlots:            2,
+		baseUnixSec:         recTS.Unix(),
+		recs:                idx.recs,
+		nameSlab:            idx.nameSlab,
+		posUnsafe:           idx.posUnsafe,
+		posIsDate:           idx.posIsDate,
+		posUnclearRefusable: idx.posUnclearRefusable,
+		posIndexes:          []shapeBucketPosIndex{{}, {}},
+		datePosOrdinals:     idx.datePosOrdinals,
+		dateSlots:           idx.dateSlots,
+		dateDayIndexes:      idx.dateDayIndexes,
+		dateHasRaw:          idx.dateHasRaw,
+	}
+	qEmpty := idxEmpty.Query([]ShapeBucketSlot{
+		{FieldName: "ref", Value: "order-9999"},
+		{FieldName: "day", Value: "2026-12-27", Class: ShapeBucketSlotDate},
+	}, ShapeBucketQueryOpts{
+		Now:           nowTS,
+		AppZone:       time.UTC,
+		RefuseUnclear: ShapeBucketRefuseUnclearAlways,
+	})
+	if qEmpty.NeverRecorded || len(qEmpty.Candidates) != 2 {
+		t.Fatalf("empty posIndexes on posUnclearRefusable must never refuse: got %+v", qEmpty)
+	}
+}
+
+func TestShapeBucketIndex_R1a_B3_PreferUUIDPreservesUndecidedAndIgnoresNullOrPlain(t *testing.T) {
+	ctx := context.Background()
+	recTS := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	nowTS := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+
+	uuidA := "11111111-1111-4111-8111-111111111111"
+	uuidB := "22222222-2222-4222-8222-222222222222"
+
+	// B3a: undecidedRecs must NEVER be dropped on posPreferUUID hit (both with
+	// and without a safe non-UUID range).
+	for _, withSafeCol := range []bool{false, true} {
+		label := "no_safe_col"
+		if withSafeCol {
+			label = "with_safe_col"
+		}
+		t.Run("B3a_preserves_undecided_"+label, func(t *testing.T) {
+			mocks := []*models.Mock{
+				{Name: "rec-a", Kind: models.PostgresV3, Spec: models.MockSpec{ReqTimestampMock: recTS}},
+				{Name: "rec-b", Kind: models.PostgresV3, Spec: models.MockSpec{ReqTimestampMock: recTS}},
+				{Name: "rec-undecided", Kind: models.PostgresV3, Spec: models.MockSpec{ReqTimestampMock: recTS}},
+			}
+			db := newShapeBucketTestDB(mocks)
+			cfg := ShapeBucketConfig{
+				Kind:    models.PostgresV3,
+				Shape:   "b3a-undecided-" + label,
+				ViewTag: "gap-write",
+				IsWrite: true,
+				Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
+					for _, m := range mocks {
+						if !visit(m) {
+							return nil
+						}
+					}
+					return nil
+				},
+				Extract: func(m *models.Mock) ShapeBucketExtracted {
+					if m.Name == "rec-undecided" {
+						return ShapeBucketExtracted{Undecided: true}
+					}
+					u := uuidA
+					if m.Name == "rec-b" {
+						u = uuidB
+					}
+					slots := []ShapeBucketSlot{{FieldName: "id", Value: u, Class: ShapeBucketSlotUUID}}
+					if withSafeCol {
+						slots = append(slots, ShapeBucketSlot{FieldName: "env", Value: "prod"})
+					}
+					return ShapeBucketExtracted{Slots: slots}
+				},
+			}
+			idx, _, err := GetOrBuildShapeBucketIndex(ctx, db, cfg)
+			if err != nil || !idx.Complete {
+				t.Fatalf("build err=%v complete=%v", err, idx.Complete)
+			}
+			live := []ShapeBucketSlot{{FieldName: "id", Value: uuidA, Class: ShapeBucketSlotUUID}}
+			if withSafeCol {
+				live = append(live, ShapeBucketSlot{FieldName: "env", Value: "prod"})
+			}
+			q := idx.Query(live, ShapeBucketQueryOpts{Now: nowTS, AppZone: time.UTC})
+			if !q.OwnedByRecordedUUID || q.Status != ShapeBucketQueryMatched {
+				t.Fatalf("want OwnedByRecordedUUID matched, got %+v", q)
+			}
+			seenA, seenUndecided := false, false
+			for _, ri := range q.Candidates {
+				switch idx.RecName(ri) {
+				case "rec-a":
+					seenA = true
+				case "rec-undecided":
+					seenUndecided = true
+				case "rec-b":
+					t.Fatalf("rec-b (other customer UUID) must not appear when uuidA matched")
+				}
+			}
+			if !seenA || !seenUndecided {
+				t.Fatalf("must include both rec-a (%v) and rec-undecided (%v), got %+v", seenA, seenUndecided, q.Candidates)
+			}
+		})
+	}
+
+	// B3b: NULL / empty / plain-text live values on a posPreferUUID column must
+	// NEVER set OwnedByRecordedUUID=true or lock out other recordings.
+	t.Run("B3b_null_empty_plain_do_not_trigger_prefer_uuid", func(t *testing.T) {
+		mocks := []*models.Mock{
+			{Name: "rec-uuid", Kind: models.PostgresV3, Spec: models.MockSpec{ReqTimestampMock: recTS}},
+			{Name: "rec-null", Kind: models.PostgresV3, Spec: models.MockSpec{ReqTimestampMock: recTS}},
+			{Name: "rec-plain", Kind: models.PostgresV3, Spec: models.MockSpec{ReqTimestampMock: recTS}},
+		}
+		db := newShapeBucketTestDB(mocks)
+		cfg := ShapeBucketConfig{
+			Kind:    models.PostgresV3,
+			Shape:   "b3b-mixed-uuid-null",
+			ViewTag: "gap-write",
+			IsWrite: true,
+			Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
+				for _, m := range mocks {
+					if !visit(m) {
+						return nil
+					}
+				}
+				return nil
+			},
+			Extract: func(m *models.Mock) ShapeBucketExtracted {
+				switch m.Name {
+				case "rec-uuid":
+					return ShapeBucketExtracted{Slots: []ShapeBucketSlot{{FieldName: "id", Value: uuidA, Class: ShapeBucketSlotUUID}}}
+				case "rec-null":
+					return ShapeBucketExtracted{Slots: []ShapeBucketSlot{{FieldName: "id", IsNullOrAbsent: true}}}
+				default:
+					return ShapeBucketExtracted{Slots: []ShapeBucketSlot{{FieldName: "id", Value: "alice"}}}
+				}
+			},
+		}
+		idx, _, err := GetOrBuildShapeBucketIndex(ctx, db, cfg)
+		if err != nil || !idx.Complete {
+			t.Fatalf("build err=%v complete=%v", err, idx.Complete)
+		}
+		for _, probe := range []struct {
+			label string
+			slot  ShapeBucketSlot
+		}{
+			{"null", ShapeBucketSlot{FieldName: "id", IsNullOrAbsent: true}},
+			{"empty", ShapeBucketSlot{FieldName: "id", Value: ""}},
+			{"plain", ShapeBucketSlot{FieldName: "id", Value: "alice"}},
+		} {
+			q := idx.Query([]ShapeBucketSlot{probe.slot}, ShapeBucketQueryOpts{Now: nowTS, AppZone: time.UTC})
+			if q.OwnedByRecordedUUID {
+				t.Fatalf("%s live value must NOT set OwnedByRecordedUUID=true: %+v", probe.label, q)
+			}
+			if len(q.Candidates) != 3 {
+				t.Fatalf("%s live value must not lock out other rows, got %d cands", probe.label, len(q.Candidates))
+			}
+		}
+	})
+}
+
+func TestShapeBucketIndex_R1a_B4_AllRecsConsistentWithSafeColOnSharedJudgeDates(t *testing.T) {
+	ctx := context.Background()
+	recTS := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	nowTS := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+
+	for _, n := range []int{5, 64} {
+		for _, withSafeCol := range []bool{false, true} {
+			label := fmt.Sprintf("n=%d_safeCol=%v", n, withSafeCol)
+			t.Run(label, func(t *testing.T) {
+				mocks := make([]*models.Mock, n)
+				for i := 0; i < n; i++ {
+					mocks[i] = &models.Mock{
+						Name: fmt.Sprintf("ev-%03d", i),
+						Kind: models.PostgresV3,
+						Spec: models.MockSpec{ReqTimestampMock: recTS},
+					}
+				}
+				db := newShapeBucketTestDB(mocks)
+				cfg := ShapeBucketConfig{
+					Kind:    models.PostgresV3,
+					Shape:   "b4-allrecs-" + label,
+					ViewTag: "gap-write",
+					IsWrite: true,
+					Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
+						for _, m := range mocks {
+							if !visit(m) {
+								return nil
+							}
+						}
+						return nil
+					},
+					Extract: func(m *models.Mock) ShapeBucketExtracted {
+						var idxNum int
+						_, _ = fmt.Sscanf(m.Name, "ev-%03d", &idxNum)
+						slots := []ShapeBucketSlot{
+							{FieldName: "id", Value: fmt.Sprintf("11111111-1111-4111-8111-%012d", idxNum+1), Class: ShapeBucketSlotUUID},
+							{FieldName: "day", Value: "2026-12-27", Class: ShapeBucketSlotDate},
+						}
+						if withSafeCol {
+							slots = append(slots, ShapeBucketSlot{FieldName: "env", Value: "prod"})
+						}
+						return ShapeBucketExtracted{Slots: slots}
+					},
+				}
+				idx, _, err := GetOrBuildShapeBucketIndex(ctx, db, cfg)
+				if err != nil || !idx.Complete {
+					t.Fatalf("build err=%v complete=%v", err, idx.Complete)
+				}
+				live := []ShapeBucketSlot{
+					{FieldName: "id", Value: "99999999-9999-4999-8999-999999999999", Class: ShapeBucketSlotUUID},
+					{FieldName: "day", Value: "2019-03-04", Class: ShapeBucketSlotDate},
+				}
+				if withSafeCol {
+					live = append(live, ShapeBucketSlot{FieldName: "env", Value: "prod"})
+				}
+				// Known-different date via shared judge -> MUST return NeverRecorded
+				// regardless of whether an unrelated safe column exists.
+				qKnown := idx.Query(live, ShapeBucketQueryOpts{
+					Now:     nowTS,
+					AppZone: time.UTC,
+					BaseDynamicOpts: dynamicval.Options{
+						IsKnownValue: func(v string) bool { return v == "2019-03-04" },
+					},
+				})
+				if !qKnown.NeverRecorded || qKnown.Status != ShapeBucketQueryNeverRecorded {
+					t.Fatalf("%s: known-different 2019-03-04 must return NeverRecorded, got %+v", label, qKnown)
+				}
+				// Without IsKnownValue -> VerdictUnclear, NEVER refused in either shape.
+				qUnclear := idx.Query(live, ShapeBucketQueryOpts{Now: nowTS, AppZone: time.UTC})
+				if qUnclear.NeverRecorded || qUnclear.Status != ShapeBucketQueryMatched {
+					t.Fatalf("%s: VerdictUnclear date must stay Matched (never refused), got %+v", label, qUnclear)
+				}
+			})
+		}
+	}
+}

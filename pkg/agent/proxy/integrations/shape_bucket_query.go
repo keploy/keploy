@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
@@ -196,10 +197,66 @@ func (idx *ShapeBucketIndex) Query(liveSlots []ShapeBucketSlot, opts ShapeBucket
 		}
 	}
 
-	// Fast path for giant candidate sets: check visibility and present-pause
-	// presence without copying 6,000+ uint32s when at least one recording is
-	// visible in the requested pause.
+	// Fast path for giant candidate sets: check shared-judge date refusal on
+	// the whole set first (same semantics as len(ranges)>0), then check
+	// visibility and present-pause presence without copying 6,000+ uint32s.
 	if resolved.allRecs {
+		if idx.NumRecs <= shapeBucketSmallCandCutoff {
+			allWhole := make([]uint32, idx.NumRecs)
+			for i := 0; i < idx.NumRecs; i++ {
+				allWhole[i] = uint32(i)
+			}
+			liveDates := idx.parseLiveDates(liveSlots)
+			filtered, judgedAllDiff := idx.filterDatesBySharedJudge(allWhole, liveSlots, liveDates, opts)
+			if judgedAllDiff && len(idx.undecidedRecs) == 0 {
+				return ShapeBucketQueryResult{
+					Status:              ShapeBucketQueryNeverRecorded,
+					NeverRecorded:       true,
+					BucketSig:           resolved.bucketSig,
+					TotalInShape:        idx.NumRecs,
+					AllAnswersHaveData:  idx.AllAnswersHaveData,
+					OwnedByRecordedUUID: resolved.ownedByRecordedUUID,
+				}
+			}
+			vis := idx.classifySliceVisibility(filtered, opts)
+			if vis.visibleCount == 0 {
+				return ShapeBucketQueryResult{
+					Status:              ShapeBucketQueryNoneVisible,
+					BucketSig:           resolved.bucketSig,
+					TotalInShape:        idx.NumRecs,
+					AllAnswersHaveData:  idx.AllAnswersHaveData,
+					OwnedByRecordedUUID: resolved.ownedByRecordedUUID,
+				}
+			}
+			if vis.pauseCount == 0 {
+				return ShapeBucketQueryResult{
+					Status:              ShapeBucketQueryNoneInPresentPause,
+					BucketSig:           resolved.bucketSig,
+					TotalInShape:        idx.NumRecs,
+					HasOtherPauseRecs:   true,
+					HasEarlierPauseRecs: vis.hasEarlierPause,
+					AllAnswersHaveData:  idx.AllAnswersHaveData,
+					OwnedByRecordedUUID: resolved.ownedByRecordedUUID,
+				}
+			}
+			out := make([]uint32, 0, vis.pauseCount)
+			for _, ri := range filtered {
+				if idx.recMatchesOpts(ri, opts) {
+					out = append(out, ri)
+				}
+			}
+			return idx.finalizeSmallCandidates(out, liveSlots, opts, resolved.bucketSig, resolved.ownedByRecordedUUID)
+		}
+		if len(idx.undecidedRecs) == 0 && idx.datesAllDifferent(nil, true, liveSlots, opts) {
+			return ShapeBucketQueryResult{
+				Status:              ShapeBucketQueryNeverRecorded,
+				NeverRecorded:       true,
+				BucketSig:           resolved.bucketSig,
+				TotalInShape:        idx.NumRecs,
+				AllAnswersHaveData:  idx.AllAnswersHaveData,
+				OwnedByRecordedUUID: resolved.ownedByRecordedUUID,
+			}
+		}
 		vis := idx.classifyAllRecsVisibility(opts)
 		if vis.visibleCount == 0 {
 			return ShapeBucketQueryResult{
@@ -268,6 +325,15 @@ func (idx *ShapeBucketIndex) Query(liveSlots []ShapeBucketSlot, opts ShapeBucket
 			}
 		}
 		raw = filtered
+	} else if len(idx.undecidedRecs) == 0 && idx.datesAllDifferent(raw, false, liveSlots, opts) {
+		return ShapeBucketQueryResult{
+			Status:              ShapeBucketQueryNeverRecorded,
+			NeverRecorded:       true,
+			BucketSig:           resolved.bucketSig,
+			TotalInShape:        idx.NumRecs,
+			AllAnswersHaveData:  idx.AllAnswersHaveData,
+			OwnedByRecordedUUID: resolved.ownedByRecordedUUID,
+		}
 	}
 
 	// Visibility (ExcludeOutside) then PresentPauseOnly classification.
@@ -351,7 +417,12 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 		if idx.posIsDate[p] {
 			continue
 		}
-		isUnclearRefusable := allowUnclear && idx.posUnclearRefusable != nil && p < len(idx.posUnclearRefusable) && idx.posUnclearRefusable[p]
+		isUnclearRefusable := allowUnclear &&
+			idx.posUnclearRefusable != nil &&
+			p < len(idx.posUnclearRefusable) &&
+			idx.posUnclearRefusable[p] &&
+			p < len(idx.posIndexes) &&
+			len(idx.posIndexes[p].hashes) > 0
 		if idx.posUnsafe[p] && !isUnclearRefusable {
 			continue
 		}
@@ -361,7 +432,10 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 			if !safe {
 				continue
 			}
-		} else if liveSl.Class == ShapeBucketSlotUnsafe || liveSl.Class == ShapeBucketSlotDate {
+		} else if isLiveSlotAppMintedOrNonRefusable(liveSl) {
+			// RefuseUnclear may refuse VerdictUnclear values only, NEVER
+			// AppMinted tokens (UUID, sess:<uuid>, ULID, 16+ hex, JWT,
+			// timestamps, measured/redacted values).
 			continue
 		}
 		h, ok := idx.canonicalQuerySlotHash(p, liveSl)
@@ -414,7 +488,13 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 				continue
 			}
 			liveSl := liveSlots[p]
-			if liveSl.Class == ShapeBucketSlotUnsafe {
+			if liveSl.IsNullOrAbsent || liveSl.Class == ShapeBucketSlotUnsafe || liveSl.Class == ShapeBucketSlotDate {
+				continue
+			}
+			// Only probe posPreferUUID when the live slot itself carries a
+			// UUID/ID token (never NULL, empty string, or plain text).
+			_, sawUUID := isShapeBucketSlotSafe(liveSl, false)
+			if !sawUUID {
 				continue
 			}
 			h, ok := idx.canonicalQuerySlotHash(p, liveSl)
@@ -451,6 +531,9 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 				narrowed = intersectSortedUint32(narrowed, uuidHits[i].recIdxs)
 			}
 			if len(narrowed) > 0 {
+				if len(idx.undecidedRecs) > 0 {
+					narrowed = unionSortedUint32(narrowed, idx.undecidedRecs)
+				}
 				for _, uh := range uuidHits {
 					sigBuf[0] = 'U'
 					binary.LittleEndian.PutUint32(sigBuf[1:5], uint32(uh.pos))
@@ -504,6 +587,9 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 			}
 		}
 		if len(narrowed) > 0 {
+			if len(idx.undecidedRecs) > 0 {
+				narrowed = unionSortedUint32(narrowed, idx.undecidedRecs)
+			}
 			cur = narrowed
 			ownedByUUID = true
 			for _, uh := range uuidHits {
@@ -614,6 +700,69 @@ func (idx *ShapeBucketIndex) hasExactDayInDateIndex(ord int, dayEpoch int32) boo
 	return lo < len(ddi.dayEpochs) && ddi.dayEpochs[lo] == dayEpoch
 }
 
+// isLiveSlotAppMintedOrNonRefusable reports whether liveSl carries an
+// AppMinted, UUID/ID, prefixed-UUID (e.g. "sess:<uuid>"), JWT, opaque token,
+// date/timestamp, measured, or redacted value that RefuseUnclear must NEVER
+// refuse.
+func isLiveSlotAppMintedOrNonRefusable(slot ShapeBucketSlot) bool {
+	if slot.Class == ShapeBucketSlotUnsafe || slot.Class == ShapeBucketSlotDate || slot.Class == ShapeBucketSlotUUID {
+		return true
+	}
+	if isShapeBucketUnsafeFieldName(slot.FieldName) {
+		return true
+	}
+	if slot.IsNullOrAbsent {
+		return false
+	}
+	trimmed := strings.TrimSpace(slot.Value)
+	if trimmed == "" {
+		return false
+	}
+	if isShapeBucketRedactedSentinel(trimmed) ||
+		dynamicval.IsMeasuredEqualValue(slot.FieldName, trimmed) ||
+		shapeBucketValueHasDateHint(trimmed) ||
+		isLikelyEpochTimestampDigits(trimmed) {
+		return true
+	}
+	if pd := ParseShapeBucketDate(trimmed, 0); pd.Kind == shapeDateKindDay || pd.Kind == shapeDateKindDateTime {
+		return true
+	}
+	if isAppMintedTokenText(trimmed) {
+		return true
+	}
+	// Check prefixed tokens such as "sess:<uuid>", "req-<ulid>", "tok_<hex>".
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if c == ':' || c == '/' || c == '_' || c == '-' {
+			tail := trimmed[i+1:]
+			if len(tail) >= 16 && isAppMintedTokenText(tail) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isAppMintedTokenText(s string) bool {
+	if dynamicval.IsUUID(s) || dynamicval.IsUUIDNoDash(s) ||
+		dynamicval.IsULID(s) || dynamicval.IsKSUID(s) ||
+		dynamicval.IsObjectID(s) || dynamicval.IsHexID(s) ||
+		dynamicval.IsHighEntropyOpaqueToken(s) ||
+		dynamicval.IsBase64Token(s) {
+		return true
+	}
+	// JWT: three dot-separated base64url segments starting with "eyJ".
+	if strings.HasPrefix(s, "eyJ") && strings.Count(s, ".") == 2 && len(s) >= 20 {
+		return true
+	}
+	return false
+}
+
+// hasChangedCalendarDateInWholeSet is intentionally conservative: it handles
+// calendar-day slots (shapeDateKindDay) only and returns false if ANY recording
+// in the whole shape already carries the live calendar day (or if any date slot
+// contains unparsed/raw dates), so ShapeBucketRefuseUnclearOnlyWithChangedDate
+// never over-refuses same-day calls.
 func (idx *ShapeBucketIndex) hasChangedCalendarDateInWholeSet(liveDates []ShapeBucketParsedDate) bool {
 	if len(liveDates) == 0 || !idx.canJudgeDateSlots() {
 		return false
@@ -623,6 +772,98 @@ func (idx *ShapeBucketIndex) hasChangedCalendarDateInWholeSet(liveDates []ShapeB
 			continue
 		}
 		if !idx.hasExactDayInDateIndex(ord, ld.DayEpoch) {
+			return true
+		}
+	}
+	return false
+}
+
+// datesAllDifferent checks whether every candidate in the whole-set slice (or
+// all recordings when allRecs is true) is judged VerdictDifferent on at least
+// one calendar-day slot, memoizing MatchFieldValueVerdict once per distinct
+// (ord, recDay, recQuarter). Keeps giant buckets consistent with small buckets
+// while breaking immediately on the first non-VerdictDifferent candidate.
+func (idx *ShapeBucketIndex) datesAllDifferent(cands []uint32, allRecs bool, liveSlots []ShapeBucketSlot, opts ShapeBucketQueryOpts) bool {
+	if idx.NumRecs == 0 || opts.Now.IsZero() || !idx.canJudgeDateSlots() {
+		return false
+	}
+	if !allRecs && len(cands) == 0 {
+		return false
+	}
+	liveDates := idx.parseLiveDates(liveSlots)
+	if len(liveDates) == 0 {
+		return false
+	}
+	ordField := make([]string, len(liveDates))
+	ordLiveISO := make([]string, len(liveDates))
+	for p, ord := range idx.datePosOrdinals {
+		if ord < 0 || ord >= len(liveDates) {
+			continue
+		}
+		if p < len(liveSlots) {
+			ordField[ord] = liveSlots[p].FieldName
+		}
+		if liveDates[ord].Kind == shapeDateKindDay {
+			ordLiveISO[ord] = formatDayEpochISO(liveDates[ord].DayEpoch)
+		}
+	}
+	verdictMemo := make(map[dateJudgeMemoKey]dynamicval.Verdict, 16)
+	for ord, ld := range liveDates {
+		if ld.Kind != shapeDateKindDay || ordLiveISO[ord] == "" || ord >= len(idx.dateSlots) {
+			continue
+		}
+		if allRecs && idx.hasExactDayInDateIndex(ord, ld.DayEpoch) {
+			continue
+		}
+		slotDates := idx.dateSlots[ord]
+		if len(slotDates) != idx.NumRecs {
+			continue
+		}
+		checkRec := func(ri uint32) bool {
+			if int(ri) >= len(slotDates) {
+				return false
+			}
+			recD := slotDates[ri]
+			if recD.Kind != shapeDateKindDay || recD.DayEpoch == ld.DayEpoch {
+				return false
+			}
+			recAt := idx.RecRecordedAt(ri)
+			if recAt.IsZero() {
+				return false
+			}
+			mk := dateJudgeMemoKey{
+				ord:        ord,
+				recDay:     recD.DayEpoch,
+				recQuarter: recAt.UTC().Unix() / 900,
+			}
+			v, cached := verdictMemo[mk]
+			if !cached {
+				dopts := opts.BaseDynamicOpts
+				dopts.RecordedAt = recAt
+				dopts.Now = opts.Now
+				dopts.AppZone = opts.AppZone
+				v, _, _ = dynamicval.MatchFieldValueVerdict(ordField[ord], formatDayEpochISO(recD.DayEpoch), ordLiveISO[ord], dopts)
+				verdictMemo[mk] = v
+			}
+			return v == dynamicval.VerdictDifferent
+		}
+		allDiff := true
+		if allRecs {
+			for ri := 0; ri < idx.NumRecs; ri++ {
+				if !checkRec(uint32(ri)) {
+					allDiff = false
+					break
+				}
+			}
+		} else {
+			for _, ri := range cands {
+				if !checkRec(ri) {
+					allDiff = false
+					break
+				}
+			}
+		}
+		if allDiff {
 			return true
 		}
 	}
@@ -881,8 +1122,8 @@ func (idx *ShapeBucketIndex) pauseTierOf(recIdx uint32, opts ShapeBucketQueryOpt
 // sortCandidatesInPlace orders candidates strictly by:
 //  1. login tier (same known > unknown > other known -- login before zone!)
 //  2. ClockDateZoneRank over CHANGED dates only (known 0 > other 1 > mismatch 2)
-//  3. equal-date tie-break (fewer non-equal dates / more equal dates wins ties)
-//  4. present pause first
+//  3. present pause first
+//  4. equal-date tie-break (fewer non-equal dates / more equal dates wins ties)
 //  5. recorded order (recIdx)
 func (idx *ShapeBucketIndex) sortCandidatesInPlace(cands []uint32, liveDates []ShapeBucketParsedDate, opts ShapeBucketQueryOpts) {
 	if len(cands) <= 1 {
@@ -901,10 +1142,10 @@ func (idx *ShapeBucketIndex) sortCandidatesInPlace(cands []uint32, liveDates []S
 		lt := uint64(idx.loginTierOf(ri, opts.LoginHash))
 		dz, nonEq := idx.candidateDateScore(ri, liveDates, opts, rankMemo)
 		pt := uint64(idx.pauseTierOf(ri, opts))
-		// Pack (loginTier:2 | dzRank:2 | nonEqualDates:4 | pauseTier:1 | recIdx:32).
+		// Pack (loginTier:2 | dzRank:2 | pauseTier:1 | nonEqualDates:4 | recIdx:32).
 		buf[i] = scored{
 			recIdx: ri,
-			key:    (lt << 39) | (uint64(dz) << 37) | (uint64(nonEq) << 33) | (pt << 32) | uint64(ri),
+			key:    (lt << 39) | (uint64(dz) << 37) | (pt << 36) | (uint64(nonEq) << 32) | uint64(ri),
 		}
 	}
 	sort.Slice(buf, func(i, j int) bool {
