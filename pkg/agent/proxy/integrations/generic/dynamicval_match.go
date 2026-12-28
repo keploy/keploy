@@ -7190,6 +7190,9 @@ type dynamicMatchSession struct {
 	tdsAllowUnboundReadID     func(recVal, liveVal string, isGUID bool) bool
 	writeRandomCodeLookup     func(fieldName, liveVal string, opts dynamicval.Options) bool
 	tableContext              string
+	recCallDate               time.Time
+	liveCallDate              time.Time
+	hasCallDate               bool
 }
 
 func normalizeGenericClockOpts(opts dynamicval.Options) dynamicval.Options {
@@ -7340,6 +7343,9 @@ func (s *dynamicMatchSession) clone() *dynamicMatchSession {
 		tdsAllowUnboundReadID:     s.tdsAllowUnboundReadID,
 		writeRandomCodeLookup:     s.writeRandomCodeLookup,
 		tableContext:              s.tableContext,
+		recCallDate:               s.recCallDate,
+		liveCallDate:              s.liveCallDate,
+		hasCallDate:               s.hasCallDate,
 	}
 }
 
@@ -8204,8 +8210,10 @@ func (s *dynamicMatchSession) matchDynamicValue(fieldName, recVal, liveVal strin
 			return s.markUnclear(fieldName, "echo_conflict")
 		}
 	}
-	if isTDSWeekdayFieldName(fieldName) && recVal != liveVal && !s.opts.Now.IsZero() {
-		if !tdsWeekdayPairFitsDates(recVal, s.opts.RecordedAt, liveVal, s.opts.Now, s.opts.AppZone) {
+	if isTDSWeekdayFieldName(fieldName) && recVal != liveVal && (!s.opts.Now.IsZero() || s.hasCallDate) {
+		fits := (s.hasCallDate && tdsWeekdayPairFitsDates(recVal, s.recCallDate, liveVal, s.liveCallDate, time.UTC)) ||
+			tdsWeekdayPairFitsDates(recVal, s.opts.RecordedAt, liveVal, s.opts.Now, s.opts.AppZone)
+		if !fits {
 			return refuseGeneric(reasonDynamicVal, fieldName)
 		}
 	}
@@ -8543,6 +8551,7 @@ func matchGenericDynamicPreparedWithLookups(ctx context.Context, recPrep, livePr
 		sess.noiseChecker = noiseChecker
 		sess.provenWrite = isGenericProvenWriteRaw(recPrep.raw, len(recPrep.raw)) && isGenericProvenWriteRaw(livePrep.raw, len(livePrep.raw))
 		sess.tableContext = extractGenericWriteTableContext(livePrep.raw)
+		sess.recCallDate, sess.liveCallDate, sess.hasCallDate = extractPlainTextCalendarDates(strings.Fields(string(recPrep.raw)), strings.Fields(string(livePrep.raw)))
 		defer func() {
 			if totalWork != nil && sess.budget != nil {
 				*totalWork += *sess.budget + 1

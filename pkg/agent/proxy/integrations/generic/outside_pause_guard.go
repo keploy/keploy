@@ -979,10 +979,10 @@ func genericOutsideWriteRefusesCandidate(enforceBareReceiptAdmit, atAppStart boo
 	return false
 }
 
-// isGenericLockNameWriteRefusal reports whether a candidate write targets a
-// known distributed lock table (shedlock, qrtz_/quartz_, or a lock/lease table
-// carrying a lock owner/time field) and differs on a non-UUID, non-timestamp
-// unclear token (the lock name/key).
+// isGenericLockNameWriteRefusal delegates to the shared two-tier lock
+// classifier (integrations.ClassifyLockShape) and field-scoped refusal policy
+// (integrations.LockNameRefusalPolicy) so ordinary business tables stay on the
+// v3.13.23 path while never-recorded lock names refuse in every state.
 func isGenericLockNameWriteRefusal(cand *models.Mock, res dynamicMatchResult) bool {
 	if cand == nil || (!res.anyUnclear && res.unclearCount == 0) || res.unclearCount <= res.maskedInlineCount {
 		return false
@@ -994,20 +994,26 @@ func isGenericLockNameWriteRefusal(cand *models.Mock, res dynamicMatchResult) bo
 	if !ok || len(recRaw) == 0 {
 		return false
 	}
-	low := strings.ToLower(string(recRaw))
-	isLockTable := strings.Contains(low, "shedlock") ||
-		strings.Contains(low, "qrtz_") ||
-		strings.Contains(low, "quartz_")
-	if !isLockTable && (strings.Contains(low, "lock") || strings.Contains(low, "lease")) {
-		isLockTable = strings.Contains(low, "locked_by") ||
-			strings.Contains(low, "lock_until") ||
-			strings.Contains(low, "locked_at") ||
-			strings.Contains(low, "holder_identity") ||
-			strings.Contains(low, "renew_time") ||
-			strings.Contains(low, "lease_owner") ||
-			strings.Contains(low, "lock_owner")
+	payload := string(recRaw)
+	target := extractGenericWriteTableContext(recRaw)
+	if target == "" {
+		target = payload
 	}
-	if !isLockTable {
+	isLockShape := integrations.ClassifyLockShape(target, payload)
+	if !isLockShape {
+		return false
+	}
+	field := res.unclearField
+	if !integrations.IsLockNameField(field) {
+		// Positional lock key in plain-text write commands such as
+		// "WRITE shedlock job1 lock_until=...": map word 2 to "name" when it
+		// matches the differing unclear recorded token.
+		f := strings.Fields(payload)
+		if len(f) >= 3 && len(res.unclearRecTokens) > 0 && strings.TrimSpace(res.unclearRecTokens[0]) == f[2] {
+			field = "name"
+		}
+	}
+	if integrations.LockNameRefusalPolicy(isLockShape, field) != integrations.OutsideRecordingWriteRefuseLockName {
 		return false
 	}
 	for i, tok := range res.unclearRecTokens {

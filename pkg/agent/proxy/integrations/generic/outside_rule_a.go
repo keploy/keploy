@@ -3000,6 +3000,7 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 	if cand != nil && len(cand.Noise) > 0 {
 		nc = util.NewNoiseChecker(cand.Noise)
 	}
+	recCallDate, liveCallDate, hasCallDate := extractOutsideReadSlotCalendarDates(recSlots, liveSlots)
 	var tdsInEqual map[string]bool
 	tdsInChecked := false
 	var diffIdxs []int
@@ -3014,13 +3015,25 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 		if markedNoise {
 			continue
 		}
-		// Weekday slots on reads (day_of_week / dow / weekday) must be checked
-		// BEFORE skipping non-TDS plain numbers so Generic weekday reads
-		// (e.g. day_of_week=5 -> 6) are validated consistently with MS-TDS.
-		if isTDSWeekdayFieldName(liveSlots[i].field) {
+		isTDSSlot := strings.HasPrefix(liveSlots[i].key, "tds_")
+		// Weekday slots on reads (named day_of_week/dow/weekday, or unnamed/
+		// positional 1-digit weekday beside a calendar date on MS-TDS reads)
+		// must be checked BEFORE skipping non-TDS plain numbers. Validate
+		// against the date carried in the call itself when present, falling
+		// back to (RecordedAt, Now).
+		isWeekdaySlot := isTDSWeekdayFieldName(liveSlots[i].field) ||
+			(isTDSSlot && hasCallDate && isTDSUnnamedOrPositionalField(liveSlots[i].field) &&
+				isSingleDigitWeekdayVal(recSlots[i].val) && isSingleDigitWeekdayVal(liveSlots[i].val))
+		if isWeekdaySlot {
 			recAt := cand.Spec.ReqTimestampMock
 			nowAt := baseOpts.Now
-			if !tdsWeekdayPairFitsDates(recSlots[i].val, recAt, liveSlots[i].val, nowAt, baseOpts.AppZone) {
+			fits := false
+			if hasCallDate && tdsWeekdayPairFitsDates(recSlots[i].val, recCallDate, liveSlots[i].val, liveCallDate, time.UTC) {
+				fits = true
+			} else if tdsWeekdayPairFitsDates(recSlots[i].val, recAt, liveSlots[i].val, nowAt, baseOpts.AppZone) {
+				fits = true
+			}
+			if !fits {
 				return true
 			}
 			for j := range liveSlots {
@@ -3032,7 +3045,6 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 		}
 		// Skip unnamed pure numbers (e.g. epoch parameters, offsets) unless
 		// bound to a short TDS column/slot (never 18-digit .NET ticks).
-		isTDSSlot := strings.HasPrefix(liveSlots[i].key, "tds_")
 		if isPlainNumericWord(recSlots[i].val) && isPlainNumericWord(liveSlots[i].val) {
 			if !isTDSSlot || (len(recSlots[i].val) >= 16 && len(liveSlots[i].val) >= 16) {
 				continue
@@ -3789,6 +3801,7 @@ func outsidePlainTextWeekdayReadMismatch(cand *models.Mock, recRaw, liveRaw []by
 	if cand != nil {
 		recAt = cand.Spec.ReqTimestampMock
 	}
+	recCallDate, liveCallDate, hasCallDate := extractPlainTextCalendarDates(rFields, lFields)
 	for i := range lFields {
 		rk, rv, okR := strings.Cut(rFields[i], "=")
 		lk, lv, okL := strings.Cut(lFields[i], "=")
@@ -3800,9 +3813,84 @@ func outsidePlainTextWeekdayReadMismatch(cand *models.Mock, recRaw, liveRaw []by
 		if rv == lv {
 			continue
 		}
-		if !tdsWeekdayPairFitsDates(rv, recAt, lv, baseOpts.Now, baseOpts.AppZone) {
+		fits := (hasCallDate && tdsWeekdayPairFitsDates(rv, recCallDate, lv, liveCallDate, time.UTC)) ||
+			tdsWeekdayPairFitsDates(rv, recAt, lv, baseOpts.Now, baseOpts.AppZone)
+		if !fits {
 			return true
 		}
 	}
 	return false
+}
+
+func isSingleDigitWeekdayVal(s string) bool {
+	s = strings.TrimSpace(s)
+	return len(s) == 1 && s[0] >= '0' && s[0] <= '7'
+}
+
+func isTDSUnnamedOrPositionalField(field string) bool {
+	f := strings.ToLower(strings.TrimSpace(field))
+	if f == "" {
+		return true
+	}
+	f = strings.TrimPrefix(f, "@")
+	if len(f) >= 2 && f[0] == 'p' {
+		for i := 1; i < len(f); i++ {
+			if f[i] < '0' || f[i] > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func parsePlainISOCalendarDate(s string) (time.Time, bool) {
+	s = strings.Trim(strings.TrimSpace(s), `"'.,;`)
+	if len(s) < 10 {
+		return time.Time{}, false
+	}
+	if s[4] != '-' || s[7] != '-' {
+		return time.Time{}, false
+	}
+	t, err := time.Parse("2006-01-02", s[:10])
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t, true
+}
+
+func extractOutsideReadSlotCalendarDates(recSlots, liveSlots []outsideReadFilterSlot) (time.Time, time.Time, bool) {
+	for i := range liveSlots {
+		if i >= len(recSlots) {
+			break
+		}
+		if rt, okR := parsePlainISOCalendarDate(recSlots[i].val); okR {
+			if lt, okL := parsePlainISOCalendarDate(liveSlots[i].val); okL {
+				return rt, lt, true
+			}
+		}
+	}
+	return time.Time{}, time.Time{}, false
+}
+
+func extractPlainTextCalendarDates(rFields, lFields []string) (time.Time, time.Time, bool) {
+	for i := range lFields {
+		if i >= len(rFields) {
+			break
+		}
+		rv := rFields[i]
+		lv := lFields[i]
+		if _, after, ok := strings.Cut(rv, "="); ok {
+			rv = after
+		}
+		if _, after, ok := strings.Cut(lv, "="); ok {
+			lv = after
+		}
+		if rt, okR := parsePlainISOCalendarDate(rv); okR {
+			if lt, okL := parsePlainISOCalendarDate(lv); okL {
+				return rt, lt, true
+			}
+		}
+	}
+	return time.Time{}, time.Time{}, false
 }

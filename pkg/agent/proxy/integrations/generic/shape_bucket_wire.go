@@ -593,10 +593,20 @@ func tryGenericShapeBucketOutsideWrite(
 	}
 
 	liveHasDate := false
-	for p := range live.Slots {
+	for p, sl := range live.Slots {
 		if idx.PosIsDate(p) {
 			liveHasDate = true
-			break
+			if !atAppStart {
+				if pd := integrations.ParseShapeBucketDate(sl.Value, 0); pd.Kind == 1 || pd.Kind == 2 {
+					// SameClockDistance and AdmitBareReceiptWriteDiffWithOptions
+					// have a 400-day maximum shift bound; if the complete date
+					// index proves zero recordings exist within +-402 days of
+					// liveDay (e.g. 2019 against 2026 recordings), refuse O(log N).
+					if hits, complete := idx.ProbeDateDayRangeComplete(p, pd.DayEpoch-402, pd.DayEpoch+402); complete && len(hits) == 0 {
+						return true, nil, true, nil
+					}
+				}
+			}
 		}
 	}
 
@@ -697,6 +707,8 @@ func tryGenericShapeBucketOutsideWrite(
 						}
 						sc.claimed = cand
 					}
+				} else if sc := genericShapeBucketStoreClaimOf(ctx); sc != nil {
+					sc.claimed = cand
 				}
 				return cand, mres.bindings, false, false
 			}
@@ -805,10 +817,42 @@ func tryGenericShapeBucketOutsideWrite(
 			}
 		}
 	}
-	// Open-test data-bearing writes with unknown values in a giant bucket must
-	// refuse in O(1) rather than sending 200 callers into a per-caller walk.
-	if inOpenTest && !atAppStart && idx.AllAnswersHaveData {
-		return true, nil, true, nil
+	// When a giant write bucket has a provably absent non-date, non-UUID slot
+	// (e.g. a never-recorded 12-hex ID on MS-TDS INSERT ... OUTPUT or a wrong
+	// lock name), evaluate at most ONE representative recording via
+	// ProbeSlotValuePresence so 200 concurrent callers refuse in O(1) instead
+	// of each parsing 64 candidates.
+	if !atAppStart && res.GiantBucket {
+		pres := idx.ProbeSlotValuePresence(live.Slots, qOptsAll)
+		if pres.Usable && pres.HasRepresentative {
+			hasAbsent := false
+			for p, st := range pres.States {
+				if st == integrations.ShapeBucketSlotPresenceAbsent && p < len(live.Slots) &&
+					live.Slots[p].Class != integrations.ShapeBucketSlotDate &&
+					live.Slots[p].Class != integrations.ShapeBucketSlotUUID {
+					hasAbsent = true
+					break
+				}
+			}
+			if hasAbsent {
+				repPos := resolveGenericPoolIdxByName(allMocks, &byName, pres.RepresentativeRecIdx, idx.RecName(pres.RepresentativeRecIdx))
+				if repPos >= 0 && allMocks[repPos] != nil {
+					repCand := allMocks[repPos]
+					if repPrep := echo.getOrPrepareCandidate(repCand, echoEpoch); repPrep != nil {
+						opts := baseOpts
+						opts.RecordedAt = repCand.Spec.ReqTimestampMock
+						work := 0
+						mres := matchGenericDynamicPreparedWithWriteLookup(ctx, repPrep, livePrep, opts, echo, scopeKey, hasScope, true, nil, nil, &work)
+						if !mres.aborted {
+							repIsBare := !idx.AllAnswersHaveData && genericMockIsBareReceipt(repCand)
+							if mres.verdict.refusedTDSWhereKey || genericOutsideWriteRefusesCandidate(enforceBareReceiptAdmit, atAppStart, repIsBare, repCand, mres) {
+								return true, nil, true, nil
+							}
+						}
+					}
+				}
+			}
+		}
 	}
 
 	// Giant bucket (e.g. 6,000 bare-receipt UUID or TDS receipt writes):
@@ -895,6 +939,8 @@ func tryGenericShapeBucketOutsideWrite(
 					wonBindings = mres.bindings
 					return integrations.ShapeBucketClaimWon, nil
 				}
+			} else if sc := genericShapeBucketStoreClaimOf(ctx); sc != nil {
+				sc.claimed = cand
 			}
 			wonMock = cand
 			wonBindings = mres.bindings
@@ -1143,12 +1189,14 @@ func genericReadCandidateSafeSlotsMatch(idx *integrations.ShapeBucketIndex, cand
 	if ext.Undecided || len(ext.Slots) != len(live.Slots) {
 		return false
 	}
+	liveHasDate := genericLiveHasDateSlot(live.Slots)
 	for p, lsl := range live.Slots {
 		if lsl.Class == integrations.ShapeBucketSlotDate {
 			continue
 		}
 		if lsl.Class == integrations.ShapeBucketSlotUnsafe {
-			if isTDSWeekdayFieldName(lsl.FieldName) {
+			if isTDSWeekdayFieldName(lsl.FieldName) ||
+				(live.IsTDS && liveHasDate && isTDSUnnamedOrPositionalField(lsl.FieldName) && isSingleDigitWeekdayVal(lsl.Value)) {
 				continue
 			}
 			return false
