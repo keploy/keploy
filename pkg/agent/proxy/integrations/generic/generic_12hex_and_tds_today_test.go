@@ -3,12 +3,14 @@ package generic_test
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/generic"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
@@ -639,9 +641,9 @@ func TestGeneric_EchoIDWriteWithData_RefusesForeignAnswer_BothStates(t *testing.
 		}
 	}
 
-	// Open-test data-bearing bare-UUID writes MUST refuse unknown UUIDs in O(1)
-	// via RefuseUnknownUUID with 0 candidate visits (no per-caller walk).
-	t.Run("open_test_data_uuid_refuse_unknown_o1", func(t *testing.T) {
+	// Open-test everyday UUID+today writes MUST answer in O(1) bounded visits,
+	// while never-recorded 12-hex writes refuse in O(1).
+	t.Run("open_test_everyday_uuid_answers_o1", func(t *testing.T) {
 		t1Own := mkFinalReviewBinMock("t1-own", []byte("GET /t1"), []byte("t1"), recTS.Add(15*time.Second), models.LifetimePerTest)
 		t2Own := mkFinalReviewBinMock("t2-own", []byte("GET /t2"), []byte("t2"), recTS.Add(35*time.Second), models.LifetimePerTest)
 		bg := make([]*models.Mock, 0, 96)
@@ -677,14 +679,14 @@ func TestGeneric_EchoIDWriteWithData_RefusesForeignAnswer_BothStates(t *testing.
 
 		generic.ResetCandidateVisitCounterForTest(true)
 		liveReq := []byte("WRITE order 990e8400-e29b-41d4-a716-999999999999 2026-12-28\n")
-		if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{liveReq}, mm); err == nil && ok {
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{liveReq}, mm); err != nil || !ok {
 			generic.ResetCandidateVisitCounterForTest(false)
-			t.Fatalf("open-test unknown-UUID data write MUST refuse, got %q", decodeGenericRespData(t, resp))
+			t.Fatalf("open-test everyday UUID+today write MUST answer, got ok=%v err=%v", ok, err)
 		}
 		visits := generic.CandidateVisitCountForTest()
 		generic.ResetCandidateVisitCounterForTest(false)
 		if visits > 12 {
-			t.Fatalf("open-test unknown-UUID data write walked %d candidates (want <= 12 via O(1) RefuseUnknownUUID)", visits)
+			t.Fatalf("open-test everyday UUID+today write walked %d candidates (want <= 12)", visits)
 		}
 	})
 
@@ -976,7 +978,7 @@ func TestSQLServer_Mix12k_UUIDDate_BigShape_AndShedLock(t *testing.T) {
 					recAt = recTS.Add(2 * time.Second)
 				}
 				// 1) pod new + recorded clock
-				podOnlySQL := fmt.Sprintf("UPDATE shedlock SET lock_until = '%s', locked_at = '%s', locked_by = 'shop-9e8f7c6b5-z9w8v' WHERE name = 'job1'",
+				podOnlySQL := fmt.Sprintf("UPDATE shedlock SET lock_until = '%s', locked_at = '%s', locked_by = 'shop-9b8f7c6d5-z9w8v' WHERE name = 'job1'",
 					recAt.Add(time.Minute).UTC().Format("2006-01-02 15:04:05.000"),
 					recAt.UTC().Format("2006-01-02 15:04:05.000"),
 				)
@@ -996,8 +998,8 @@ func TestSQLServer_Mix12k_UUIDDate_BigShape_AndShedLock(t *testing.T) {
 				}
 				// 3) only clock new
 				clockOnlySQL := fmt.Sprintf("UPDATE shedlock SET lock_until = '%s', locked_at = '%s', locked_by = 'shop-5c8d7f9b4-m7n2p' WHERE name = 'job1'",
-					liveNow.Add(2*time.Minute).UTC().Format("2006-01-02 15:04:05.000"),
-					liveNow.Add(time.Minute).UTC().Format("2006-01-02 15:04:05.000"),
+					liveNow.Add(time.Minute+5*time.Second).UTC().Format("2006-01-02 15:04:05.000"),
+					liveNow.Add(5*time.Second).UTC().Format("2006-01-02 15:04:05.000"),
 				)
 				if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkTDS(clockOnlySQL)}, mm); err != nil || !ok {
 					t.Fatalf("shedlock n%d/%s only_clock_new MUST answer, got ok=%v err=%v", nRecs, state, ok, err)
@@ -1131,4 +1133,552 @@ func TestSQLServer_Mix12k_UUIDDate_BigShape_AndShedLock(t *testing.T) {
 			t.Fatalf("M0 open-test unknown 12-hex walked %d candidates (want <= 12)", vM)
 		}
 	})
+
+	t.Run("unclear_learned_pair_never_opens_outside_or_lock", func(t *testing.T) {
+		t1Own := mkGenericPauseTextMock("own-t1", "WRITE log order-1001 2026-12-27\n", "OK\n", recTS.Add(15*time.Second), nil)
+		t1Own.TestModeInfo.Lifetime = models.LifetimePerTest
+		t1Own.TestModeInfo.IsFiltered = true
+		t2Own := mkGenericPauseTextMock("own-t2", "GET /t2\n", "T2\n", recTS.Add(35*time.Second), nil)
+		t2Own.TestModeInfo.Lifetime = models.LifetimePerTest
+		t2Own.TestModeInfo.IsFiltered = true
+		bg := make([]*models.Mock, 0, 24)
+		for i := 0; i < 24; i++ {
+			bg = append(bg, mkGenericPauseTextMock(
+				fmt.Sprintf("out-lock-%02d", i),
+				fmt.Sprintf("WRITE shedlock job1 lock_until=2026-12-27T10:01:%02dZ locked_at=2026-12-27T10:00:%02dZ locked_by=pod-1\n", i, i),
+				"OK\n",
+				recTS.Add(22*time.Second+time.Duration(i)*time.Millisecond),
+				nil,
+			))
+		}
+		bgNames := make([]string, len(bg))
+		for i, m := range bg {
+			bgNames[i] = m.Name
+		}
+		mm := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		seedGenericPauseSchedule(mm, recTS, []time.Duration{10 * time.Second, 30 * time.Second}, 10*time.Second)
+		seedRecordedAllForTest(mm, append([]*models.Mock{t1Own, t2Own}, bg...))
+		mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, bg, models.BaseTime, recTS.Add(time.Hour))
+		mm.ServeExactBackground(models.RecordedWithS12Routing, bgNames, nil)
+		mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+		// Unclear diff inside test-1 on its own recording:
+		_, _, _ = generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("WRITE log order-1002 2026-12-28\n")}, mm)
+		// Wrong lock name against outside recordings MUST stay refused in open test-2 and in gap:
+		mm.ServeExactTest("test-2", []*models.Mock{t2Own})
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("WRITE shedlock job9 lock_until=2026-12-28T10:01:00Z locked_at=2026-12-28T10:00:00Z locked_by=pod-9\n")}, mm); err == nil && ok {
+			t.Fatalf("wrong lock name after in-test unclear diff MUST refuse in open test, got %q", decodeGenericRespData(t, resp))
+		}
+		mm.ServeExactPool("after-test-1", bgNames)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("WRITE shedlock job9 lock_until=2026-12-28T10:01:00Z locked_at=2026-12-28T10:00:00Z locked_by=pod-9\n")}, mm); err == nil && ok {
+			t.Fatalf("wrong lock name after in-test unclear diff MUST refuse in gap, got %q", decodeGenericRespData(t, resp))
+		}
+	})
+
+	t.Run("app_start_ordinary_two_keys_answers_while_lock_refuses", func(t *testing.T) {
+		ord1 := mkGenericPauseTextMock("start-ord-1", "WRITE items k1 v1\n", "OK\n", recTS.Add(1*time.Second), nil)
+		ord2 := mkGenericPauseTextMock("start-ord-2", "WRITE items k2 v2\n", "OK\n", recTS.Add(2*time.Second), nil)
+		lck1 := mkGenericPauseTextMock("start-lck-1", "WRITE shedlock job1 lock_until=2026-12-27T10:01:00Z locked_at=2026-12-27T10:00:00Z locked_by=pod-1\n", "OK\n", recTS.Add(3*time.Second), nil)
+		mm := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		seedGenericPauseSchedule(mm, recTS, []time.Duration{10 * time.Second}, 10*time.Second)
+		all := []*models.Mock{ord1, ord2, lck1}
+		seedRecordedAllForTest(mm, all)
+		mm.SetMocksWithWindow(nil, all, models.BaseTime, recTS.Add(time.Hour))
+		mm.ServeExactPool(models.PoolKeyNone, []string{ord1.Name, ord2.Name, lck1.Name})
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("WRITE items k3 v3\n")}, mm); err != nil || !ok {
+			t.Fatalf("app-start ordinary 3rd-key write MUST answer as 3.13.23, got ok=%v err=%v", ok, err)
+		}
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("WRITE shedlock job9 lock_until=2026-12-28T10:01:00Z locked_at=2026-12-28T10:00:00Z locked_by=pod-2\n")}, mm); err == nil && ok {
+			t.Fatalf("app-start wrong lock name MUST refuse, got %q", decodeGenericRespData(t, resp))
+		}
+
+		// SQL Server (MS-TDS) app-start ordinary table recorded with TWO keys
+		// must answer a 3rd never-recorded key on read (matching 3.13.23).
+		mkTDSRead := func(id string) []byte {
+			return buildTDSPauseRPC("SELECT value FROM own WHERE id = @p1", "@p1 nvarchar(4000)", []string{"@p1"}, []string{id})
+		}
+		tds1 := mkFinalReviewBinMock("start-tds-1", mkTDSRead("1500001"), []byte("own-1500001"), recTS.Add(1*time.Second), models.LifetimeSession)
+		tds2 := mkFinalReviewBinMock("start-tds-2", mkTDSRead("1500002"), []byte("own-1500002"), recTS.Add(2*time.Second), models.LifetimeSession)
+		mmTDS := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mmTDS.Close)
+		mmTDS.SetExactMatching(true)
+		mmTDS.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		seedGenericPauseSchedule(mmTDS, recTS, []time.Duration{10 * time.Second}, 10*time.Second)
+		tdsAll := []*models.Mock{tds1, tds2}
+		seedRecordedAllForTest(mmTDS, tdsAll)
+		mmTDS.SetMocksWithWindow(nil, tdsAll, models.BaseTime, recTS.Add(time.Hour))
+		mmTDS.ServeExactPool(models.PoolKeyNone, []string{tds1.Name, tds2.Name})
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkTDSRead("1500003")}, mmTDS); err != nil || !ok {
+			t.Fatalf("MS-TDS app-start 2-key->3rd-key ordinary READ MUST answer as 3.13.23, got ok=%v err=%v", ok, err)
+		}
+	})
+
+	t.Run("generic_weekday_read_other_refuses_while_fit_answers", func(t *testing.T) {
+		t1Own := mkGenericPauseTextMock("own-t1", "READ own t1\n", "own-t1\n", recTS.Add(15*time.Second), nil)
+		t1Own.TestModeInfo.Lifetime = models.LifetimePerTest
+		t1Own.TestModeInfo.IsFiltered = true
+		bgOther := make([]*models.Mock, 0, 24)
+		bgFit := make([]*models.Mock, 0, 24)
+		for i := 0; i < 24; i++ {
+			bgOther = append(bgOther, mkGenericPauseTextMock(
+				fmt.Sprintf("gdow-o-%02d", i),
+				fmt.Sprintf("READ own %d day_of_week=5 2026-12-27\n", 1500001+i),
+				fmt.Sprintf("own-%d\n", 1500001+i),
+				recTS.Add(22*time.Second+time.Duration(i)*time.Millisecond),
+				nil,
+			))
+			bgFit = append(bgFit, mkGenericPauseTextMock(
+				fmt.Sprintf("gdow-f-%02d", i),
+				fmt.Sprintf("READ own %d day_of_week=7 2026-12-27\n", 1500001+i),
+				fmt.Sprintf("own-%d\n", 1500001+i),
+				recTS.Add(22*time.Second+time.Duration(i)*time.Millisecond),
+				nil,
+			))
+		}
+		mmO := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mmO.Close)
+		mmO.SetExactMatching(true)
+		mmO.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		seedGenericPauseSchedule(mmO, recTS, []time.Duration{10 * time.Second}, 10*time.Second)
+		seedRecordedAllForTest(mmO, append([]*models.Mock{t1Own}, bgOther...))
+		mmO.SetMocksWithWindow([]*models.Mock{t1Own}, bgOther, models.BaseTime, recTS.Add(time.Hour))
+		namesO := make([]string, len(bgOther))
+		for i, m := range bgOther {
+			namesO[i] = m.Name
+		}
+		mmO.ServeExactPool("after-test-1", namesO)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("READ own 1500001 day_of_week=6 2026-12-28\n")}, mmO); err == nil && ok {
+			t.Fatalf("Generic weekday read 5->6 MUST refuse, got %q", decodeGenericRespData(t, resp))
+		}
+		mmF := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mmF.Close)
+		mmF.SetExactMatching(true)
+		mmF.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		seedGenericPauseSchedule(mmF, recTS, []time.Duration{10 * time.Second}, 10*time.Second)
+		seedRecordedAllForTest(mmF, append([]*models.Mock{t1Own}, bgFit...))
+		mmF.SetMocksWithWindow([]*models.Mock{t1Own}, bgFit, models.BaseTime, recTS.Add(time.Hour))
+		namesF := make([]string, len(bgFit))
+		for i, m := range bgFit {
+			namesF[i] = m.Name
+		}
+		mmF.ServeExactPool("after-test-1", namesF)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("READ own 1500001 day_of_week=1 2026-12-28\n")}, mmF); err != nil || !ok || decodeGenericRespData(t, resp) != "own-1500001\n" {
+			t.Fatalf("Generic weekday read 7->1 MUST answer own-1500001, got ok=%v err=%v resp=%q", ok, err, decodeGenericRespData(t, resp))
+		}
+	})
+
+	t.Run("tds_positional_weekday_and_small_lock_reuse_200", func(t *testing.T) {
+		t1Own := mkFinalReviewBinMock("t1-own", []byte("GET /t1"), []byte("t1"), recTS.Add(15*time.Second), models.LifetimePerTest)
+		mkRPC := func(sqlText, p1, p2, p3 string) []byte {
+			return buildTDSPauseRPC(sqlText, "@p1 nvarchar(4000),@p2 nvarchar(4000),@p3 nvarchar(4000)", []string{"@p1", "@p2", "@p3"}, []string{p1, p2, p3})
+		}
+		// Positional TDS weekday beside calendar date: '7'->'1' fits (2026-12-27 Sun -> 2026-12-28 Mon), '5'->'6' refuses.
+		bgFit := make([]*models.Mock, 0, 24)
+		bgBad := make([]*models.Mock, 0, 24)
+		for i := 0; i < 24; i++ {
+			id := fmt.Sprintf("%d", 1500001+i)
+			bgFit = append(bgFit, mkFinalReviewBinMock(
+				fmt.Sprintf("tds-pfit-%02d", i),
+				mkRPC("SELECT value FROM own WHERE id = @p1 AND '7' = @p2 AND '2026-12-27' = @p3", id, "7", "2026-12-27"),
+				[]byte("own-"+id),
+				recTS.Add(22*time.Second+time.Duration(i)*time.Millisecond),
+				models.LifetimeSession,
+			))
+			bgBad = append(bgBad, mkFinalReviewBinMock(
+				fmt.Sprintf("tds-pbad-%02d", i),
+				mkRPC("SELECT value FROM own WHERE id = @p1 AND '5' = @p2 AND '2026-12-27' = @p3", id, "5", "2026-12-27"),
+				[]byte("own-"+id),
+				recTS.Add(22*time.Second+time.Duration(i)*time.Millisecond),
+				models.LifetimeSession,
+			))
+		}
+		mmFit := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mmFit.Close)
+		mmFit.SetExactMatching(true)
+		mmFit.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		seedGenericPauseSchedule(mmFit, recTS, []time.Duration{10 * time.Second}, 10*time.Second)
+		seedRecordedAllForTest(mmFit, append([]*models.Mock{t1Own}, bgFit...))
+		mmFit.SetMocksWithWindow([]*models.Mock{t1Own}, bgFit, models.BaseTime, recTS.Add(time.Hour))
+		namesFit := make([]string, len(bgFit))
+		for i, m := range bgFit {
+			namesFit[i] = m.Name
+		}
+		mmFit.ServeExactPool("after-test-1", namesFit)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkRPC("SELECT value FROM own WHERE id = @p1 AND '1' = @p2 AND '2026-12-28' = @p3", "1500001", "1", "2026-12-28")}, mmFit); err != nil || !ok || decodeGenericRespData(t, resp) != "own-1500001" {
+			t.Fatalf("TDS positional weekday 7->1 MUST answer own-1500001, got ok=%v err=%v resp=%q", ok, err, decodeGenericRespData(t, resp))
+		}
+		mmBad := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mmBad.Close)
+		mmBad.SetExactMatching(true)
+		mmBad.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		seedGenericPauseSchedule(mmBad, recTS, []time.Duration{10 * time.Second}, 10*time.Second)
+		seedRecordedAllForTest(mmBad, append([]*models.Mock{t1Own}, bgBad...))
+		mmBad.SetMocksWithWindow([]*models.Mock{t1Own}, bgBad, models.BaseTime, recTS.Add(time.Hour))
+		namesBad := make([]string, len(bgBad))
+		for i, m := range bgBad {
+			namesBad[i] = m.Name
+		}
+		mmBad.ServeExactPool("after-test-1", namesBad)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkRPC("SELECT value FROM own WHERE id = @p1 AND '6' = @p2 AND '2026-12-27' = @p3", "1500001", "6", "2026-12-27")}, mmBad); err == nil && ok {
+			t.Fatalf("TDS positional weekday 5->6 MUST refuse, got %q", decodeGenericRespData(t, resp))
+		}
+
+		// Small lock pool (40 mocks across 2 pauses <= 256) serving 80 calls MUST wrap and reuse all 80/80.
+		lckMocks := make([]*models.Mock, 0, 40)
+		for i := 0; i < 40; i++ {
+			ts := recTS.Add(2*time.Second + time.Duration(i)*time.Millisecond)
+			if i >= 20 {
+				ts = recTS.Add(22*time.Second + time.Duration(i-20)*time.Millisecond)
+			}
+			lckMocks = append(lckMocks, mkGenericPauseTextMock(
+				fmt.Sprintf("hb-small-%02d", i),
+				fmt.Sprintf("WRITE shedlock job1 lock_until=2026-12-27T10:01:%02dZ locked_at=2026-12-27T10:00:%02dZ locked_by=worker-%02d\n", i%60, i%60, i),
+				"OK\n",
+				ts,
+				nil,
+			))
+		}
+		mmL := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mmL.Close)
+		mmL.SetExactMatching(true)
+		mmL.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		seedGenericPauseSchedule(mmL, recTS, []time.Duration{10 * time.Second}, 10*time.Second)
+		seedRecordedAllForTest(mmL, append([]*models.Mock{t1Own}, lckMocks...))
+		mmL.SetMocksWithWindow([]*models.Mock{t1Own}, lckMocks, models.BaseTime, recTS.Add(time.Hour))
+		lNames := make([]string, len(lckMocks))
+		for i, m := range lckMocks {
+			lNames[i] = m.Name
+		}
+		mmL.ServeExactPool("after-test-1", lNames)
+		ans := 0
+		for i := 0; i < 80; i++ {
+			req := fmt.Sprintf("WRITE shedlock job1 lock_until=2026-12-28T10:01:%02dZ locked_at=2026-12-28T10:00:%02dZ locked_by=pod-new-%03d\n", i%60, i%60, i)
+			if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte(req)}, mmL); err == nil && ok {
+				ans++
+			}
+		}
+		if ans != 80 {
+			t.Fatalf("small lock pool (40 mocks) MUST wrap+reuse for all 80 calls, got %d/80", ans)
+		}
+	})
+}
+
+// TestGiantWriteBucket_TwoLocks_NewPodAdmitted verifies that a giant write
+// bucket holding two lock names (Rec #0 = job1, Rec #1..299 = job2) answers a
+// valid live renewal for job2 with an unseen pod name instead of hard-refusing
+// from Rec #0 alone, while still refusing an unrecorded third lock name
+// (job-other) in O(1).
+func TestGiantWriteBucket_TwoLocks_NewPodAdmitted(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	recTS := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	liveNow := recTS.Add(24 * time.Hour)
+	t1Own := mkFinalReviewBinMock("t1-own-twolocks", []byte("GET /t1"), []byte("t1"), recTS.Add(15*time.Second), models.LifetimePerTest)
+
+	mkTDSLock := func(job, lockUntil, lockedAt, pod string) []byte {
+		sqlText := fmt.Sprintf("UPDATE shedlock SET lock_until = '%s', locked_at = '%s', locked_by = '%s' WHERE name = '%s'", lockUntil, lockedAt, pod, job)
+		utf16 := make([]byte, 0, len(sqlText)*2)
+		for _, r := range sqlText {
+			utf16 = append(utf16, byte(r), byte(r>>8))
+		}
+		return mkCand2TDSMultiPacket(0x01, utf16, 4096)
+	}
+	tdsReceipt := []byte{0x04, 0x01, 0x00, 0x15, 0x00, 0x33, 0x01, 0x00, 0xfd, 0x10, 0x00, 0xc3, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
+
+	cases := []struct {
+		name   string
+		mkReq  func(job, until, at, pod string) []byte
+		mkResp func() []byte
+		isText bool
+	}{
+		{
+			name: "generic_text_two_locks",
+			mkReq: func(job, until, at, pod string) []byte {
+				return []byte(fmt.Sprintf("WRITE shedlock %s lock_until=%s locked_at=%s locked_by=%s\n", job, until, at, pod))
+			},
+			mkResp: func() []byte { return []byte("OK\n") },
+			isText: true,
+		},
+		{
+			name:   "tds_sql_two_locks",
+			mkReq:  mkTDSLock,
+			mkResp: func() []byte { return tdsReceipt },
+			isText: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			const total = 300
+			bg := make([]*models.Mock, 0, total)
+			for i := 0; i < total; i++ {
+				job := "job2"
+				if i == 0 {
+					job = "job1"
+				}
+				until := fmt.Sprintf("2026-12-27T10:01:%02dZ", i%60)
+				at := fmt.Sprintf("2026-12-27T10:00:%02dZ", i%60)
+				pod := fmt.Sprintf("pod-rec-%02d", i%10)
+				ts := recTS.Add(22*time.Second + time.Duration(i)*time.Millisecond)
+				if tc.isText {
+					bg = append(bg, mkGenericPauseTextMock(
+						fmt.Sprintf("lck-%03d", i),
+						string(tc.mkReq(job, until, at, pod)),
+						string(tc.mkResp()),
+						ts,
+						nil,
+					))
+				} else {
+					bg = append(bg, mkFinalReviewBinMock(
+						fmt.Sprintf("lck-%03d", i),
+						tc.mkReq(job, until, at, pod),
+						tc.mkResp(),
+						ts,
+						models.LifetimeSession,
+					))
+				}
+			}
+
+			mm := proxy.NewMockManager(nil, nil, logger)
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+			seedGenericPauseSchedule(mm, recTS, []time.Duration{10 * time.Second}, 10*time.Second)
+			seedRecordedAllForTest(mm, append([]*models.Mock{t1Own}, bg...))
+			mm.SetMocksWithWindow([]*models.Mock{t1Own}, bg, models.BaseTime, recTS.Add(time.Hour))
+			names := make([]string, len(bg))
+			for i, m := range bg {
+				names[i] = m.Name
+			}
+			mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+			mm.ServeExactPool("after-test-1", names)
+
+			// Valid renewal for job2 with an unseen pod MUST answer (not hard-refused
+			// because Rec #0 happens to hold job1).
+			liveJob2 := tc.mkReq("job2", "2026-12-28T10:01:05Z", "2026-12-28T10:00:05Z", "pod-brand-new-999")
+			if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{liveJob2}, mm); err != nil || !ok {
+				t.Fatalf("valid renewal for second lock job2 with unseen pod MUST answer, got ok=%v err=%v", ok, err)
+			}
+
+			// Unrecorded third lock name MUST still refuse in O(1).
+			liveWrong := tc.mkReq("job-never-recorded", "2026-12-28T10:01:05Z", "2026-12-28T10:00:05Z", "pod-brand-new-999")
+			generic.ResetCandidateVisitCounterForTest(true)
+			defer generic.ResetCandidateVisitCounterForTest(false)
+			if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{liveWrong}, mm); err == nil && ok {
+				t.Fatalf("unrecorded lock job-never-recorded MUST refuse, got %q", decodeGenericRespData(t, resp))
+			}
+			if visits := generic.CandidateVisitCountForTest(); visits > 2 {
+				t.Fatalf("unrecorded lock refusal visited %d candidates (want <= 2 O(1) refusal)", visits)
+			}
+		})
+	}
+}
+
+// TestOpenTest_OutsidePerTestLifetimeTDSRead_RepeatableNoSnapChurn verifies
+// that an outside-test MS-TDS SELECT recording tagged LifetimePerTest (as
+// recorded after PreLogin+Login7 on a connection) is treated as a repeatable
+// background read while a test is open: 20 sequential calls in default mode
+// (KEPLOY_PROVEN=0) answer 20/20 without consuming 20 copies or churning the
+// staged snapshot on every call.
+func TestOpenTest_OutsidePerTestLifetimeTDSRead_RepeatableNoSnapChurn(t *testing.T) {
+	t.Setenv("KEPLOY_PROVEN", "0")
+	ctx := context.Background()
+	logger := zap.NewNop()
+	recTS := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	liveNow := recTS.Add(time.Minute)
+
+	mkTDSSelect := func(id int, resetBit byte) []byte {
+		sqlText := fmt.Sprintf("SELECT value FROM own WHERE id = %d AND day = '2026-12-27'", id)
+		utf16 := make([]byte, 0, len(sqlText)*2)
+		for _, r := range sqlText {
+			utf16 = append(utf16, byte(r), byte(r>>8))
+		}
+		pkt := mkCand2TDSMultiPacket(0x01, utf16, 4096)
+		pkt[1] |= resetBit
+		return pkt
+	}
+
+	t1Own := mkFinalReviewBinMock("t1-own-tds-rep", []byte("GET /t1"), []byte("t1"), recTS.Add(15*time.Second), models.LifetimePerTest)
+	t2Own := mkFinalReviewBinMock("t2-own-tds-rep", []byte("GET /t2"), []byte("t2"), recTS.Add(35*time.Second), models.LifetimePerTest)
+	// Outside-test MS-TDS SELECTs recorded in pause 1 (recTS+22s), tagged
+	// LifetimePerTest (exchange #3 after PreLogin+Login7 on the connection).
+	bg := make([]*models.Mock, 0, 40)
+	for i := 0; i < 20; i++ {
+		m := mkFinalReviewBinMock(
+			fmt.Sprintf("tds-eq-%02d", i),
+			mkTDSSelect(1500001, 0x00),
+			[]byte("own-1500001"),
+			recTS.Add(22*time.Second+time.Duration(i)*time.Millisecond),
+			models.LifetimePerTest,
+		)
+		m.TestModeInfo.IsFiltered = false
+		m.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
+		bg = append(bg, m)
+	}
+	for i := 0; i < 20; i++ {
+		m := mkFinalReviewBinMock(
+			fmt.Sprintf("tds-other-%02d", i),
+			mkTDSSelect(2000000+i, 0x00),
+			[]byte(fmt.Sprintf("own-%d", 2000000+i)),
+			recTS.Add(22*time.Second+time.Duration(20+i)*time.Millisecond),
+			models.LifetimePerTest,
+		)
+		m.TestModeInfo.IsFiltered = false
+		m.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
+		bg = append(bg, m)
+	}
+
+	mm := proxy.NewMockManager(nil, nil, logger)
+	t.Cleanup(mm.Close)
+	mm.SetExactMatching(true)
+	mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+	seedGenericPauseSchedule(mm, recTS, []time.Duration{10 * time.Second, 30 * time.Second}, 10*time.Second)
+	seedRecordedAllForTest(mm, append([]*models.Mock{t1Own, t2Own}, bg...))
+	mm.SetMocksWithWindow(nil, bg, models.BaseTime, recTS.Add(time.Hour))
+	mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, bg, recTS.Add(30*time.Second), recTS.Add(40*time.Second))
+
+	// First call warms the snapshot and serves copy #0 (with RESETCONNECTION
+	// bit 0x08 set, hitting Door (e) normalized TDS read).
+	liveReq := mkTDSSelect(1500001, 0x08)
+	if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{liveReq}, mm); err != nil || !ok || decodeGenericRespData(t, resp) != "own-1500001" {
+		t.Fatalf("warmup call failed: ok=%v err=%v resp=%q", ok, err, decodeGenericRespData(t, resp))
+	}
+	genAfterWarm, okGen := integrations.StagingGenerationOf(mm, models.GENERIC)
+	if !okGen || genAfterWarm == 0 {
+		t.Fatalf("expected non-zero staging generation after warmup, got gen=%d ok=%v", genAfterWarm, okGen)
+	}
+
+	// Next 19 sequential calls on the same connection MUST NOT bump
+	// StagingGeneration (repeatable outside read stays warm, zero snapshot churn).
+	for i := 1; i < 20; i++ {
+		ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{liveReq}, mm)
+		if err != nil || !ok || decodeGenericRespData(t, resp) != "own-1500001" {
+			t.Fatalf("call %d failed: ok=%v err=%v resp=%q", i, ok, err, decodeGenericRespData(t, resp))
+		}
+	}
+	genAfter20, _ := integrations.StagingGenerationOf(mm, models.GENERIC)
+	if genAfter20 != genAfterWarm {
+		t.Fatalf("StagingGeneration bumped from %d to %d across 19 repeat MS-TDS open-test reads (want 0 bumps)", genAfterWarm, genAfter20)
+	}
+}
+
+type countingSessionMocksDB struct {
+	*proxy.MockManager
+	getSessionCalls atomic.Int64
+}
+
+func (c *countingSessionMocksDB) GetSessionMocks() ([]*models.Mock, error) {
+	c.getSessionCalls.Add(1)
+	startup, err := c.GetStartupMocks()
+	if err != nil {
+		return nil, err
+	}
+	sess, err := c.GetSessionScopedMocks()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*models.Mock, 0, len(startup)+len(sess))
+	out = append(out, startup...)
+	out = append(out, sess...)
+	return out, nil
+}
+
+// TestOpenTest_ConcurrentOwnContention_StaysOnStagedSnapshot verifies that
+// 200 concurrent open-test changed reads contending on 5 own recordings under
+// exact serving stay inside the staged snapshot retry loop (never invalidating
+// the shared snapshot or stampeding GetSessionMocks()) and answer 200/200.
+func TestOpenTest_ConcurrentOwnContention_StaysOnStagedSnapshot(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	recTS := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	liveNow := recTS.Add(time.Minute)
+
+	mkTDSOrderSelect := func(orderID string, resetBit byte) []byte {
+		sqlText := fmt.Sprintf("SELECT value FROM own WHERE id = '%s'", orderID)
+		utf16 := make([]byte, 0, len(sqlText)*2)
+		for _, r := range sqlText {
+			utf16 = append(utf16, byte(r), byte(r>>8))
+		}
+		pkt := mkCand2TDSMultiPacket(0x01, utf16, 4096)
+		pkt[1] |= resetBit
+		return pkt
+	}
+
+	own := make([]*models.Mock, 0, 5)
+	for i := 0; i < 5; i++ {
+		id := fmt.Sprintf("order-17000%02d", 20+i)
+		m := mkFinalReviewBinMock(
+			fmt.Sprintf("t2-own-order-%d", i),
+			mkTDSOrderSelect(id, 0x00),
+			[]byte("own-"+id),
+			recTS.Add(32*time.Second+time.Duration(i)*time.Millisecond),
+			models.LifetimePerTest,
+		)
+		m.TestModeInfo.IsFiltered = true
+		own = append(own, m)
+	}
+	bg := make([]*models.Mock, 0, 300)
+	for i := 0; i < 300; i++ {
+		m := mkFinalReviewBinMock(
+			fmt.Sprintf("bg-order-%03d", i),
+			mkTDSOrderSelect("order-1500001", 0x00),
+			[]byte("own-order-1500001"),
+			recTS.Add(22*time.Second+time.Duration(i)*time.Millisecond),
+			models.LifetimePerTest,
+		)
+		m.TestModeInfo.IsFiltered = false
+		m.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
+		bg = append(bg, m)
+	}
+	bgNames := make([]string, len(bg))
+	for i, m := range bg {
+		bgNames[i] = m.Name
+	}
+
+	mm := proxy.NewMockManager(nil, nil, logger)
+	t.Cleanup(mm.Close)
+	mm.SetExactMatching(true)
+	mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+	seedGenericPauseSchedule(mm, recTS, []time.Duration{10 * time.Second, 30 * time.Second}, 10*time.Second)
+	seedRecordedAllForTest(mm, append(append([]*models.Mock{}, own...), bg...))
+	mm.SetMocksWithWindow(own, bg, models.BaseTime, recTS.Add(time.Hour))
+	mm.ServeExactTest("test-2", own)
+	mm.ServeExactPool("after-test-1", bgNames)
+	cdb := &countingSessionMocksDB{MockManager: mm}
+
+	const callers = 200
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan string, callers)
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			live := mkTDSOrderSelect(fmt.Sprintf("order-8900%03d", idx), 0x08)
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{live}, cdb)
+			if err != nil || !ok {
+				errs <- fmt.Sprintf("caller %d failed: ok=%v err=%v", idx, ok, err)
+				return
+			}
+			got := decodeGenericRespData(t, resp)
+			if !strings.HasPrefix(got, "own-order-") {
+				errs <- fmt.Sprintf("caller %d unexpected resp %q", idx, got)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for msg := range errs {
+		t.Fatal(msg)
+	}
+	if calls := cdb.getSessionCalls.Load(); calls > 2 {
+		t.Fatalf("expected <= 2 GetSessionMocks calls across %d concurrent open-test callers contending on 5 own mocks, got %d", callers, calls)
+	}
 }

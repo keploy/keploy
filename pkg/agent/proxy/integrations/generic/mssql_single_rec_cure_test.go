@@ -93,7 +93,10 @@ func TestGeneric_MSSQL_SingleRecordingDataBearingWriteGuard(t *testing.T) {
 		t2Own := mkFinalReviewBinMock("own-t2", []byte("SELECT 2"), []byte("2"), baseTS.Add(22*time.Second), models.LifetimePerTest)
 		mm := proxy.NewMockManager(nil, nil, logger)
 		t.Cleanup(mm.Close)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return baseTS.Add(time.Hour + 10*time.Second), true })
 		seedGenericPauseSchedule(mm, baseTS, []time.Duration{1 * time.Second, 21 * time.Second}, 5*time.Second)
+		allRecs := append([]*models.Mock{t1Own, t2Own}, pool...)
+		seedRecordedAllForTest(mm, allRecs)
 		mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, pool, models.BaseTime, baseTS.Add(time.Hour))
 		names := make([]string, len(pool))
 		for i, m := range pool {
@@ -304,6 +307,8 @@ func TestGeneric_MSSQL_SingleRecordingDataBearingWriteGuard(t *testing.T) {
 		freshReceipt[2] = byte(freshLen >> 8)
 		freshReceipt[3] = byte(freshLen)
 
+		// 1. Plain INT writes: never-recorded 8900100..8900299 MUST refuse.
+		// MUST refuse 0/200 on bare-receipt SQL Server writes while test-2 is open.
 		rec1 := mkFinalReviewBinMock("tds-log-tbl-1",
 			mkTDSExecSQLOneJSONParam(sqlReceipt, "1600001"),
 			freshReceipt, baseTS.Add(10*time.Second), models.LifetimePerTest)
@@ -313,7 +318,7 @@ func TestGeneric_MSSQL_SingleRecordingDataBearingWriteGuard(t *testing.T) {
 		mm := setupManager(t, []*models.Mock{rec1, rec2}, 1, "test-2")
 
 		const callers = 200
-		var answered atomic.Int32
+		var answeredInt atomic.Int32
 		start := make(chan struct{})
 		var wg sync.WaitGroup
 		wg.Add(callers)
@@ -323,14 +328,43 @@ func TestGeneric_MSSQL_SingleRecordingDataBearingWriteGuard(t *testing.T) {
 				<-start
 				live := mkTDSExecSQLOneJSONParam(sqlReceipt, fmt.Sprintf("%d", 8900100+idx))
 				if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{live}, mm); err == nil && ok {
-					answered.Add(1)
+					answeredInt.Add(1)
 				}
 			}(i)
 		}
 		close(start)
 		wg.Wait()
-		if got := answered.Load(); got != callers {
-			t.Fatalf("mssql open-test receipt-only write answered %d/%d callers; want %d", got, callers, callers)
+		if got := answeredInt.Load(); got != 0 {
+			t.Fatalf("mssql open-test plain-INT receipt write answered %d/%d callers; want 0", got, callers)
+		}
+
+		// 2. Admitted UUID writes: 200 concurrent callers MUST all confirm 200/200.
+		recU1 := mkFinalReviewBinMock("tds-log-tbl-u1",
+			mkTDSExecSQLOneJSONParam(sqlReceipt, "550e8400-e29b-41d4-a716-446655440001"),
+			freshReceipt, baseTS.Add(10*time.Second), models.LifetimePerTest)
+		recU2 := mkFinalReviewBinMock("tds-log-tbl-u2",
+			mkTDSExecSQLOneJSONParam(sqlReceipt, "550e8400-e29b-41d4-a716-446655440002"),
+			pooledReceipt, baseTS.Add(11*time.Second), models.LifetimePerTest)
+		mmU := setupManager(t, []*models.Mock{recU1, recU2}, 1, "test-2")
+
+		var answeredUUID atomic.Int32
+		startU := make(chan struct{})
+		var wgU sync.WaitGroup
+		wgU.Add(callers)
+		for i := 0; i < callers; i++ {
+			go func(idx int) {
+				defer wgU.Done()
+				<-startU
+				live := mkTDSExecSQLOneJSONParam(sqlReceipt, fmt.Sprintf("7c9e6679-7425-40de-944b-%012d", 1+idx))
+				if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{live}, mmU); err == nil && ok {
+					answeredUUID.Add(1)
+				}
+			}(i)
+		}
+		close(startU)
+		wgU.Wait()
+		if got := answeredUUID.Load(); got != callers {
+			t.Fatalf("mssql open-test UUID receipt write answered %d/%d callers; want %d", got, callers, callers)
 		}
 	})
 }

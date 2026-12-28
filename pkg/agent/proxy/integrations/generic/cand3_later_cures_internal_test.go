@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -506,5 +507,247 @@ func TestFindAnsweredOwnDynamicRead_WaitsForInFlightLiveTake(t *testing.T) {
 	got, _, ok := findAnsweredOwnDynamicRead(context.Background(), db, [][]byte{req2}, dynamicval.Options{}, zap.NewNop(), true)
 	if !ok || got != m {
 		t.Fatalf("expected findAnsweredOwnDynamicRead to wait for in-flight take and hit login-1, got ok=%v m=%v", ok, got)
+	}
+}
+
+type loadErrShapeBucketStubDB struct {
+	*nonExactTestStubDB
+	failIdx  int
+	failHits int
+	gen      uint64
+}
+
+var (
+	_ integrations.AllRecordedSetRanger = (*loadErrShapeBucketStubDB)(nil)
+	_ integrations.RecordedSetGenReader = (*loadErrShapeBucketStubDB)(nil)
+)
+
+func (d *loadErrShapeBucketStubDB) ExactMatching() bool    { return true }
+func (d *loadErrShapeBucketStubDB) BeforeFirstTest() bool  { return false }
+func (d *loadErrShapeBucketStubDB) RecordedSetGen() uint64 { return d.gen }
+func (d *loadErrShapeBucketStubDB) CurrentTestWindow() (time.Time, time.Time) {
+	return time.Time{}, time.Time{}
+}
+func (d *loadErrShapeBucketStubDB) RangeAllRecordedSet(fn func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	for i, m := range d.mocks {
+		idx := i
+		mk := m
+		if !fn(mk.Name, func() (*models.Mock, error) {
+			if idx == d.failIdx {
+				d.failHits++
+				return nil, errors.New("simulated disk read error")
+			}
+			return mk, nil
+		}) {
+			break
+		}
+	}
+	return true, nil
+}
+
+// TestGenericShapeBucket_LoadErrorAbortsBuildAndProof verifies that a failed
+// disk load inside RangeAllRecordedSet never produces a Complete=true index
+// (which would turn missing rows into NeverRecorded) and aborts the weekday
+// shape proof instead of caching a partial/false proof.
+func TestGenericShapeBucket_LoadErrorAbortsBuildAndProof(t *testing.T) {
+	recTS := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	mkTextMock := func(name, req, resp string) *models.Mock {
+		return &models.Mock{
+			Kind: models.GENERIC,
+			Name: name,
+			Spec: models.MockSpec{
+				ReqTimestampMock: recTS,
+				GenericRequests: []models.Payload{{
+					Origin:  models.FromClient,
+					Message: []models.OutputBinary{{Type: models.String, Data: req}},
+				}},
+				GenericResponses: []models.Payload{{
+					Origin:  models.FromServer,
+					Message: []models.OutputBinary{{Type: models.String, Data: resp}},
+				}},
+			},
+			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession},
+		}
+	}
+	mocks := []*models.Mock{
+		mkTextMock("u-1", "READ sched 1001 1 2026-12-28\n", "sched-1001\n"),
+		mkTextMock("u-2", "READ sched 1002 1 2026-12-28\n", "sched-1002\n"),
+		mkTextMock("u-3", "READ sched 1003 8 2026-12-28\n", "sched-1003\n"),
+	}
+	base := &nonExactTestStubDB{mocks: mocks}
+	base.stagedGen.Store(1)
+	base.outRev.Store(1)
+	db := &loadErrShapeBucketStubDB{nonExactTestStubDB: base, failIdx: 2, gen: 1}
+
+	liveRaw := []byte("READ sched 1001 2 2026-12-29\n")
+	live, ok := ExtractGenericShapeBucketLive([][]byte{liveRaw}, liveRaw, nil, 0)
+	if !ok {
+		t.Fatal("expected ExtractGenericShapeBucketLive ok=true")
+	}
+
+	// 1. Index build MUST fail (okIdx=false) when u-3 load returns an error.
+	if idx, okIdx := getOrBuildGenericShapeBucketIndexMode(context.Background(), db, "loaderr", live, false, nil, mocks); okIdx || idx != nil {
+		t.Fatalf("failed disk load MUST NOT produce a usable ShapeBucketIndex, got ok=%v idx=%v", okIdx, idx)
+	}
+	if db.failHits == 0 {
+		t.Fatal("expected index build to invoke simulated failing load")
+	}
+
+	// 2. Weekday proof MUST abort (aborted=true, provenSlots=nil) when u-3
+	// fails to load (never skipping the out-of-range row "8").
+	prevHits := db.failHits
+	proof := getOrComputeGenericProvenWeekdayProof(context.Background(), db, live, mocks)
+	if proof == nil || !proof.aborted || len(proof.provenSlots) != 0 || db.failHits == prevHits {
+		t.Fatalf("failed disk load MUST abort weekday proof without proving slots, got %+v failHits=%d->%d", proof, prevHits, db.failHits)
+	}
+
+	// 2b. Once the transient load error clears, retry builds a complete index
+	// and sees u-3 ("8") so weekday proof stays unproved (not aborted).
+	db.failIdx = -1
+	if idx, okIdx := getOrBuildGenericShapeBucketIndexMode(context.Background(), db, "loaderr", live, false, nil, mocks); !okIdx || idx == nil || idx.NumRecs != 3 {
+		t.Fatalf("after load error clears, index build MUST succeed with 3 recs, got ok=%v idx=%v", okIdx, idx)
+	}
+	proofOK := getOrComputeGenericProvenWeekdayProof(context.Background(), db, live, mocks)
+	if proofOK == nil || proofOK.aborted || len(proofOK.provenSlots) != 0 {
+		t.Fatalf("after load error clears, u-3 (8) MUST keep weekday unproved with aborted=false, got %+v", proofOK)
+	}
+
+	// 3. day_name / dayname are recognized weekday field names.
+	if !isTDSWeekdayFieldName("day_name") || !isTDSWeekdayFieldName("dbo.dayname") {
+		t.Fatal("expected day_name and dayname to be recognized weekday field names")
+	}
+}
+
+// TestGenericShapeBucket_SharedReadFallback_PassesPoolAndRefusesUnknownName
+// verifies that tryGenericShapeBucketSharedReadFallback passes allMocks and a
+// shared poolCache to outsideRuleACandidateAllowed so when the index is
+// unusable on >256 recordings ("alice" + "bob"), a never-recorded name ("zed")
+// is NEVER answered with "alice"'s row while recorded "alice" still matches.
+func TestGenericShapeBucket_SharedReadFallback_PassesPoolAndRefusesUnknownName(t *testing.T) {
+	buildTestTDSRPC := func(stmt, paramDecl string, names, vals []string) []byte {
+		encodeU16 := func(s string) []byte {
+			out := make([]byte, 0, len(s)*2)
+			for _, r := range s {
+				out = append(out, byte(r), byte(r>>8))
+			}
+			return out
+		}
+		appendNVar := func(dst []byte, name, val string) []byte {
+			dst = append(dst, byte(len(name)))
+			dst = append(dst, encodeU16(name)...)
+			dst = append(dst, 0x00, 0xe7)
+			u := encodeU16(val)
+			var ml [2]byte
+			binary.LittleEndian.PutUint16(ml[:], 4000)
+			dst = append(dst, ml[:]...)
+			dst = append(dst, 0x09, 0x04, 0xd0, 0x00, 0x34)
+			var vl [2]byte
+			binary.LittleEndian.PutUint16(vl[:], uint16(len(u)))
+			dst = append(dst, vl[:]...)
+			return append(dst, u...)
+		}
+		body := make([]byte, 22)
+		binary.LittleEndian.PutUint32(body[0:4], 22)
+		binary.LittleEndian.PutUint32(body[4:8], 18)
+		binary.LittleEndian.PutUint16(body[8:10], 2)
+		body = append(body, 0xff, 0xff, 0x0a, 0x00, 0x00, 0x00)
+		body = appendNVar(body, "", stmt)
+		body = appendNVar(body, "", paramDecl)
+		for i := range names {
+			body = appendNVar(body, names[i], vals[i])
+		}
+		pkt := make([]byte, 8+len(body))
+		pkt[0] = 0x03
+		pkt[1] = 0x01
+		binary.BigEndian.PutUint16(pkt[2:4], uint16(len(pkt)))
+		pkt[6] = 0x01
+		copy(pkt[8:], body)
+		return pkt
+	}
+	recTS := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	liveNow := recTS.Add(24 * time.Hour)
+	mkMock := func(i int, nameVal, day string) *models.Mock {
+		pkt := buildTestTDSRPC(
+			"SELECT val FROM items WHERE name = @p1 AND day = @p2",
+			"@p1 nvarchar(4000),@p2 nvarchar(4000)",
+			[]string{"@p1", "@p2"},
+			[]string{nameVal, day},
+		)
+		return &models.Mock{
+			Kind: models.GENERIC,
+			Name: fmt.Sprintf("rec-%03d", i),
+			Spec: models.MockSpec{
+				ReqTimestampMock: recTS.Add(time.Duration(i) * time.Millisecond),
+				GenericRequests: []models.Payload{{
+					Origin:  models.FromClient,
+					Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(pkt)}},
+				}},
+				GenericResponses: []models.Payload{{
+					Origin:  models.FromServer,
+					Message: []models.OutputBinary{{Type: models.String, Data: "row-" + nameVal}},
+				}},
+			},
+		}
+	}
+	const nMocks = 260
+	allMocks := make([]*models.Mock, 0, nMocks)
+	for i := 0; i < nMocks; i++ {
+		nm := "alice"
+		if i%2 == 1 {
+			nm = "bob"
+		}
+		allMocks = append(allMocks, mkMock(i, nm, "2026-12-28"))
+	}
+	base := &nonExactTestStubDB{mocks: allMocks}
+	base.stagedGen.Store(1)
+	base.outRev.Store(1)
+	db := &loadErrShapeBucketStubDB{nonExactTestStubDB: base, failIdx: -1, gen: 1}
+
+	baseOpts := dynamicval.Options{
+		Now:     liveNow,
+		AppZone: time.UTC,
+	}
+	qOpts := integrations.ShapeBucketQueryOpts{
+		Now:     liveNow,
+		AppZone: time.UTC,
+	}
+
+	// Never-recorded "zed" MUST NOT return "alice"'s row through shared fallback.
+	zedPkt := buildTestTDSRPC(
+		"SELECT val FROM items WHERE name = @p1 AND day = @p2",
+		"@p1 nvarchar(4000),@p2 nvarchar(4000)",
+		[]string{"@p1", "@p2"},
+		[]string{"zed", "2026-12-29"},
+	)
+	zedLive, ok := ExtractGenericShapeBucketLive([][]byte{zedPkt}, zedPkt, nil, 0)
+	if !ok {
+		t.Fatal("expected ExtractGenericShapeBucketLive ok=true for zed")
+	}
+	if handled, won := tryGenericShapeBucketSharedReadFallback(
+		context.Background(), db, [][]byte{zedPkt}, zedPkt, zedLive, qOpts, allMocks, baseOpts, "test_fb_zed", nil,
+	); handled || won != nil {
+		gotName := ""
+		if won != nil {
+			gotName = won.Name
+		}
+		t.Fatalf("shared fallback for unrecorded zed MUST NOT return a foreign row, got handled=%v won=%q", handled, gotName)
+	}
+
+	// Recorded "alice" with moved date MUST still return an "alice" row.
+	alicePkt := buildTestTDSRPC(
+		"SELECT val FROM items WHERE name = @p1 AND day = @p2",
+		"@p1 nvarchar(4000),@p2 nvarchar(4000)",
+		[]string{"@p1", "@p2"},
+		[]string{"alice", "2026-12-29"},
+	)
+	aliceLive, ok := ExtractGenericShapeBucketLive([][]byte{alicePkt}, alicePkt, nil, 0)
+	if !ok {
+		t.Fatal("expected ExtractGenericShapeBucketLive ok=true for alice")
+	}
+	handled, won := tryGenericShapeBucketSharedReadFallback(
+		context.Background(), db, [][]byte{alicePkt}, alicePkt, aliceLive, qOpts, allMocks, baseOpts, "test_fb_alice", nil,
+	)
+	if !handled || won == nil || len(won.Spec.GenericResponses) == 0 || won.Spec.GenericResponses[0].Message[0].Data != "row-alice" {
+		t.Fatalf("shared fallback for recorded alice MUST return row-alice, got handled=%v won=%v", handled, won)
 	}
 }

@@ -484,7 +484,12 @@ func appendGenericOutsideWriteDiffs(dst []integrations.OutsideWriteDiff, res dyn
 			})
 		}
 	}
-	if res.unclearCount > 0 || res.usedUnnamedPlainNumber {
+	if res.unclearCount > 0 && res.echoAppMadeCount > 0 && res.echoAppMadeCount+res.maskedInlineCount == res.unclearCount && !res.usedUnnamedPlainNumber {
+		add(integrations.OutsideWriteDiff{
+			Verdict: dynamicval.VerdictAppMinted,
+			Kind:    dynamicval.KindUUID,
+		})
+	} else if res.unclearCount > 0 || res.usedUnnamedPlainNumber {
 		add(integrations.OutsideWriteDiff{Verdict: dynamicval.VerdictUnclear})
 	}
 	return dst
@@ -924,25 +929,36 @@ func matchOutsideChangedWrite(
 }
 
 // genericOutsideWriteRefusesCandidate reports whether a non-TDS, non-broker
-// Generic outside write must refuse candidate m: bare-receipt writes obey the
-// shared admit list exclusively, and data-bearing writes refuse in every state
-// (including app start) when an unmasked unclear diff is echoed in the answer
-// (e.g. wrote-<other>) or is not admitted by the shared admit list and carries
-// a non-UUID, non-timestamp unclear pair (12-hex, order-N, IP, wrong lock name,
-// plain number).
-func genericOutsideWriteRefusesCandidate(enforceBareReceiptAdmit, _ bool, isBareReceipt bool, cand *models.Mock, res dynamicMatchResult) bool {
-	// Any data-bearing write (including SQL Server INSERT ... OUTPUT) whose
-	// recorded answer echoes a differing unmasked unclear token (e.g.
-	// ret-<other-12-hex>) must refuse rather than returning a foreign ID.
+// Generic outside write must refuse candidate m: at app start ordinary writes
+// follow v3.13.23 while never-recorded lock names stay refused; after app
+// start bare-receipt writes obey the shared admit list exclusively, and
+// data-bearing writes refuse when an unmasked unclear diff is echoed in the
+// answer (e.g. wrote-<other>) or is not admitted by the shared admit list and
+// carries a non-UUID, non-timestamp unclear pair.
+func genericOutsideWriteRefusesCandidate(enforceBareReceiptAdmit, atAppStart bool, isBareReceipt bool, cand *models.Mock, res dynamicMatchResult) bool {
+	// Any data-bearing write (including SQL Server INSERT ... OUTPUT and
+	// Generic wrote-<id>) whose recorded answer echoes a differing unmasked
+	// unclear token must refuse rather than returning a foreign ID.
 	if !isBareReceipt && (res.anyUnclear || res.unclearCount > 0) && res.unclearCount > res.maskedInlineCount &&
 		cand != nil && len(res.unclearRecTokens) > 0 && genericReadMockEchoesUnclearRecToken(cand, res.unclearRecTokens) {
 		return true
+	}
+	if atAppStart {
+		// At app start (before the first test), ordinary bare-receipt writes
+		// match v3.13.23; only a never-recorded lock name on a known lock table
+		// (or an echoed foreign ID above) refuses.
+		return isGenericLockNameWriteRefusal(cand, res)
 	}
 	if !enforceBareReceiptAdmit {
 		return false
 	}
 	if isBareReceipt {
 		return res.bareReceiptWriteRefused
+	}
+	if cand != nil {
+		if recRaw, ok := mockRecordedRawBounded(cand); ok && isTDSOutsideWritePacket(recRaw) {
+			return false
+		}
 	}
 	if !res.anyUnclear && res.unclearCount == 0 {
 		return false
@@ -973,6 +989,61 @@ func genericOutsideWriteRefusesCandidate(enforceBareReceiptAdmit, _ bool, isBare
 	return false
 }
 
+// isGenericLockNameWriteRefusal delegates to the shared two-tier lock
+// classifier (integrations.ClassifyLockShape) and field-scoped refusal policy
+// (integrations.LockNameRefusalPolicy) so ordinary business tables stay on the
+// v3.13.23 path while never-recorded lock names refuse in every state.
+func isGenericLockNameWriteRefusal(cand *models.Mock, res dynamicMatchResult) bool {
+	if cand == nil || (!res.anyUnclear && res.unclearCount == 0) || res.unclearCount <= res.maskedInlineCount {
+		return false
+	}
+	if !res.bareReceiptWriteRefused {
+		return false
+	}
+	recRaw, ok := mockRecordedRawBounded(cand)
+	if !ok || len(recRaw) == 0 {
+		return false
+	}
+	payload := string(recRaw)
+	target := extractGenericWriteTableContext(recRaw)
+	if target == "" {
+		target = payload
+	}
+	isLockShape := integrations.ClassifyLockShape(target, payload)
+	if !isLockShape {
+		return false
+	}
+	field := res.unclearField
+	if !integrations.IsLockNameField(field) {
+		// Positional lock key in plain-text write commands such as
+		// "WRITE shedlock job1 lock_until=...": map word 2 to "name" when it
+		// matches the differing unclear recorded token.
+		f := strings.Fields(payload)
+		if len(f) >= 3 && len(res.unclearRecTokens) > 0 && strings.TrimSpace(res.unclearRecTokens[0]) == f[2] {
+			field = "name"
+		}
+	}
+	if integrations.LockNameRefusalPolicy(isLockShape, field) != integrations.OutsideRecordingWriteRefuseLockName {
+		return false
+	}
+	for i, tok := range res.unclearRecTokens {
+		tr := strings.TrimSpace(tok)
+		if tr == "" {
+			continue
+		}
+		tl := ""
+		if i < len(res.unclearLiveTokens) {
+			tl = strings.TrimSpace(res.unclearLiveTokens[i])
+		}
+		recOK := dynamicval.IsUUID(tr) || isUUIDShapeToken(tr) || isDateOrTimeLeaf(tr)
+		liveOK := tl != "" && (dynamicval.IsUUID(tl) || isUUIDShapeToken(tl) || isDateOrTimeLeaf(tl))
+		if !recOK || !liveOK {
+			return true
+		}
+	}
+	return false
+}
+
 func isUUIDShapeToken(s string) bool {
 	if len(s) == 36 {
 		for i := 0; i < 36; i++ {
@@ -983,7 +1054,7 @@ func isUUIDShapeToken(s string) bool {
 				}
 			default:
 				c := s[i]
-				if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
 					return false
 				}
 			}
@@ -993,7 +1064,7 @@ func isUUIDShapeToken(s string) bool {
 	if len(s) == 32 {
 		for i := 0; i < 32; i++ {
 			c := s[i]
-			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
 				return false
 			}
 		}
@@ -1103,10 +1174,10 @@ func matchOutsideChangedWritePool(
 	sawRefusedBareReceipt := false
 	sawRefusedTDSWhereKey := false
 	sawNonWhereKeyCand := false
-	isTDSWrite := isTDSOutsideWritePacket(liveRaw)
 	isBrokerWrite := isGenericOutsideBrokerProtocolWrite(liveRaw)
-	enforceBareReceiptAdmit := !isTDSWrite && !isBrokerWrite && !isGenericOutsideHandshakeOrLogin(liveRaw)
 	atAppStart := genericIsAtAppStart(mockDb, inOpenTest)
+	enforceBareReceiptAdmit := !isBrokerWrite && !isGenericOutsideHandshakeOrLogin(liveRaw)
+	isLockShape := isGenericOrTDSLockShape(liveRaw)
 
 	if sbeHandled, sbeMatched, sbeRefuse, sbeBindings := tryGenericShapeBucketOutsideWrite(
 		ctx, mockDb, reqBuff, liveRaw, livePrep, pool, includeSpentBg,
@@ -2015,7 +2086,7 @@ func matchOutsideChangedWritePool(
 		if sawRefusedPlainNumber && len(fits) == 0 && !dec.AnswersHasData && !shapeReceiptOnly {
 			return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 		}
-		if enforceBareReceiptAdmit && len(fits) == 0 && !dec.AnswersHasData && (sawRefusedBareReceipt || shapeReceiptOnly) {
+		if enforceBareReceiptAdmit && len(fits) == 0 && !dec.AnswersHasData && (sawRefusedBareReceipt || ((!atAppStart || isLockShape) && shapeReceiptOnly)) {
 			return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 		}
 		chosen := dec.Mock
@@ -2090,7 +2161,7 @@ func matchOutsideChangedWritePool(
 		// are kept for SQL Server and broker protocols; generic bare-receipt
 		// writes require an admitted dynamic fit (bare UUID, clock-anchored
 		// date, or distributed lock-owner renewal) before confirming.
-		if (!enforceBareReceiptAdmit || len(fits) > 0) && inOpenTest && !dec.AnswersHasData && len(shapeCands) > 0 && genericShapeIsReceiptOnly(echo, echoEpoch, shapeKey, shapeCands) {
+		if (!enforceBareReceiptAdmit || (atAppStart && !isLockShape) || len(fits) > 0) && inOpenTest && !dec.AnswersHasData && len(shapeCands) > 0 && genericShapeIsReceiptOnly(echo, echoEpoch, shapeKey, shapeCands) {
 			allowedReceipt := func(c *models.Mock) bool {
 				if c == nil {
 					return false
@@ -2129,10 +2200,10 @@ func matchOutsideChangedWritePool(
 		// business-field changes on receipt-only broker or TDS writes)
 		// delegate to Rule A; generic bare-receipt writes with zero admitted
 		// fits refuse directly so they cannot bypass the positive admit list.
-		if enforceBareReceiptAdmit && len(fits) == 0 && !dec.AnswersHasData && (sawRefusedBareReceipt || shapeReceiptOnly) {
+		if enforceBareReceiptAdmit && len(fits) == 0 && !dec.AnswersHasData && (sawRefusedBareReceipt || ((!atAppStart || isLockShape) && shapeReceiptOnly)) {
 			return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 		}
-		if limitHit || (!enforceBareReceiptAdmit && !dec.AnswersHasData && !inOpenTest && len(fits) == 0 && shapeReceiptOnly) {
+		if limitHit || ((!enforceBareReceiptAdmit || (atAppStart && !isLockShape)) && !dec.AnswersHasData && !inOpenTest && len(fits) == 0 && shapeReceiptOnly) {
 			return nil, false, false, false, nil, genericDynamicScopeKey{}, false
 		}
 		return nil, false, true, false, nil, genericDynamicScopeKey{}, false
@@ -2143,7 +2214,7 @@ func matchOutsideChangedWritePool(
 		if sawRefusedPlainNumber && len(fits) == 0 && !dec.AnswersHasData && !shapeReceiptOnly {
 			return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 		}
-		if enforceBareReceiptAdmit && len(fits) == 0 && !dec.AnswersHasData && (sawRefusedBareReceipt || shapeReceiptOnly) {
+		if enforceBareReceiptAdmit && len(fits) == 0 && !dec.AnswersHasData && (sawRefusedBareReceipt || ((!atAppStart || isLockShape) && shapeReceiptOnly)) {
 			return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 		}
 		for _, m := range preferredUnused {
@@ -2161,19 +2232,18 @@ func matchOutsideChangedWritePool(
 			}
 		}
 		if len(fits) > 0 {
-			receiptFitOK := !dec.AnswersHasData && enforceBareReceiptAdmit && shapeReceiptOnly
 			for i := len(fits) - 1; i >= 0; i-- {
 				last := fits[i].m
 				if !fitAllowed(last) {
 					continue
 				}
-				if receiptFitOK || genericReleasedWouldAnswer(last, reqBuff) {
+				if isLockShape || genericReleasedWouldAnswer(last, reqBuff) {
 					noteLimit(last)
 					return last, true, false, false, bindingsByMock[last], scopeKey, hasScope
 				}
 			}
 		}
-		if !enforceBareReceiptAdmit && !dec.AnswersHasData {
+		if (!enforceBareReceiptAdmit || (atAppStart && !isLockShape) || (isTDSOutsideWritePacket(liveRaw) && !shapeReceiptOnly)) && !dec.AnswersHasData {
 			if !inOpenTest && integrations.OutsideTestView(mockDb) {
 				return nil, false, false, false, nil, genericDynamicScopeKey{}, false
 			}
@@ -2327,12 +2397,11 @@ func matchOutsideChangedWritePool(
 				return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 			}
 			checked := make(map[*models.Mock]bool, len(fits))
-			receiptFitOK := !dec.AnswersHasData && enforceBareReceiptAdmit && shapeReceiptOnly
 			for i := len(fits) - 1; i >= 0; i-- {
 				m := fits[i].m
 				if fitAllowed(m) && inCurPause(m) && !checked[m] {
 					checked[m] = true
-					if receiptFitOK || genericReleasedWouldAnswer(m, reqBuff) {
+					if isLockShape || genericReleasedWouldAnswer(m, reqBuff) {
 						noteLimit(m)
 						return m, true, false, false, bindingsByMock[m], scopeKey, hasScope
 					}
@@ -2341,7 +2410,7 @@ func matchOutsideChangedWritePool(
 			for _, m := range preferredUnused {
 				if fitSet[m] && fitAllowed(m) && !checked[m] {
 					checked[m] = true
-					if receiptFitOK || genericReleasedWouldAnswer(m, reqBuff) {
+					if isLockShape || genericReleasedWouldAnswer(m, reqBuff) {
 						noteLimit(m)
 						return m, true, false, false, bindingsByMock[m], scopeKey, hasScope
 					}
@@ -2351,7 +2420,7 @@ func matchOutsideChangedWritePool(
 				m := fits[i].m
 				if fitAllowed(m) && !checked[m] {
 					checked[m] = true
-					if receiptFitOK || genericReleasedWouldAnswer(m, reqBuff) {
+					if isLockShape || genericReleasedWouldAnswer(m, reqBuff) {
 						noteLimit(m)
 						return m, true, false, false, bindingsByMock[m], scopeKey, hasScope
 					}
@@ -2362,7 +2431,7 @@ func matchOutsideChangedWritePool(
 			}
 			return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 		}
-		return nil, false, prunedPlainNumber || (enforceBareReceiptAdmit && (sawRefusedBareReceipt || shapeReceiptOnly) && !dec.AnswersHasData), false, nil, genericDynamicScopeKey{}, false
+		return nil, false, prunedPlainNumber || (enforceBareReceiptAdmit && (sawRefusedBareReceipt || ((!atAppStart || isLockShape) && shapeReceiptOnly)) && !dec.AnswersHasData), false, nil, genericDynamicScopeKey{}, false
 	default:
 		return nil, false, false, false, nil, genericDynamicScopeKey{}, false
 	}
@@ -2957,6 +3026,16 @@ func openTestTDSOutsideReadAllowed(
 			})
 			continue
 		}
+		if isTDSWeekdayFieldName(liveSlots[i].field) ||
+			(isSingleDigitWeekdayVal(recSlots[i].val) && isSingleDigitWeekdayVal(liveSlots[i].val) &&
+				isUnnamedOrPositionalGenericField(true, liveSlots[i].field) &&
+				genericSlotProvenUnnamedWeekdayForRaw(mockDb, liveRaw, i, len(liveSlots), liveSlots[i].field, liveSlots[i].val, allCands)) {
+			diffs = append(diffs, integrations.OutsideWriteDiff{
+				Verdict: dynamicval.VerdictAppMinted,
+				Kind:    dynamicval.KindTimestamp,
+			})
+			continue
+		}
 		if isPlainNumericWord(recSlots[i].val) && isPlainNumericWord(liveSlots[i].val) {
 			if baseOpts.IsKnownRecordedValue != nil && baseOpts.IsKnownRecordedValue(liveSlots[i].val) {
 				return false, nil
@@ -3100,8 +3179,27 @@ func finalizeOpenTestOutsideReadServe(
 			t.ServedMock(chosen)
 		}
 	}
+	markGenericAnswerUsedOnStore(integrations.ServingIn(ctx, mockDb), mockDb, chosen)
 	stateServed(ctx, chosen, reqBuff)
 	noteGenericOutsideSecondLookServe(logger, mockDb, shapeKey, chosen.Name)
+}
+
+// markGenericAnswerUsedOnStore records chosen as used on the real store
+// (serving -> mockDb -> unwrapped root store) so GetConsumedMocks always lists
+// every answered recording and --remove-unused-mocks never deletes it.
+func markGenericAnswerUsedOnStore(serving, mockDb integrations.MockMemDb, chosen *models.Mock) {
+	if chosen == nil || chosen.Name == "" {
+		return
+	}
+	if serving != nil && serving.MarkMockAsUsed(*chosen) {
+		return
+	}
+	if mockDb != nil && mockDb != serving && mockDb.MarkMockAsUsed(*chosen) {
+		return
+	}
+	if root := unwrapGenericRootDB(mockDb); root != nil && root != mockDb && root != serving {
+		root.MarkMockAsUsed(*chosen)
+	}
 }
 
 // matchOpenTestOutsideChangedRead answers an outside-of-test MS-TDS read that
@@ -3121,6 +3219,21 @@ func matchOpenTestOutsideChangedRead(
 	refused map[any]struct{},
 	baseOpts dynamicval.Options,
 	presentOnly bool,
+) (resp []models.Payload, chosen *models.Mock, shapeKey string, shouldConsume bool, markSecondLook bool, ok bool) {
+	return matchOpenTestOutsideChangedReadWithRefuse(ctx, logger, mockDb, reqBuff, bgUnf, ownUnf, refused, baseOpts, presentOnly, nil)
+}
+
+func matchOpenTestOutsideChangedReadWithRefuse(
+	ctx context.Context,
+	logger *zap.Logger,
+	mockDb integrations.MockMemDb,
+	reqBuff [][]byte,
+	bgUnf []*models.Mock,
+	ownUnf []*models.Mock,
+	refused map[any]struct{},
+	baseOpts dynamicval.Options,
+	presentOnly bool,
+	fastRefused *bool,
 ) (resp []models.Payload, chosen *models.Mock, shapeKey string, shouldConsume bool, markSecondLook bool, ok bool) {
 	if ctx != nil && ctx.Err() != nil {
 		return nil, nil, "", false, false, false
@@ -3206,8 +3319,13 @@ func matchOpenTestOutsideChangedRead(
 		if sharedBucket == nil && len(sharedIdx.unindexed) == 0 {
 			return nil, nil, "", false, false, false
 		}
-		if len(sharedIdx.unindexed) == 0 && sharedOutsideReadBucketCanFastRefuse(sharedBucket, liveRaw, liveT, liveSlots, baseOpts) {
-			return nil, nil, "", false, false, false
+		if len(sharedIdx.unindexed) == 0 {
+			if refused, jsonRefused := sharedOutsideReadBucketCanFastRefuseKind(sharedBucket, liveRaw, liveT, liveSlots, baseOpts); refused {
+				if jsonRefused && fastRefused != nil {
+					*fastRefused = true
+				}
+				return nil, nil, "", false, false, false
+			}
 		}
 	}
 

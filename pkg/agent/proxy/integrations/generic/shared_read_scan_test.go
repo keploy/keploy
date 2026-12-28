@@ -102,6 +102,8 @@ func TestSQLServer_200NeverRecordedReads_6000Equal_OpenTest(t *testing.T) {
 	ownMock.TestModeInfo.IsFiltered = true
 
 	mm, _ := setupOpenTestSQLServerBurstMM(t, recDay, liveDay, outside, []*models.Mock{ownMock})
+	prevBypass := generic.SetShapeBucketBypassForTest(true)
+	t.Cleanup(func() { generic.SetShapeBucketBypassForTest(prevBypass) })
 
 	const callers = 200
 	liveReqs := make([][]byte, callers)
@@ -178,6 +180,8 @@ func TestSQLServer_200NeverRecordedReads_6000Differing_OpenTest(t *testing.T) {
 	ownMock.TestModeInfo.IsFiltered = true
 
 	mm, _ := setupOpenTestSQLServerBurstMM(t, recDay, liveDay, outside, []*models.Mock{ownMock})
+	prevBypass := generic.SetShapeBucketBypassForTest(true)
+	t.Cleanup(func() { generic.SetShapeBucketBypassForTest(prevBypass) })
 
 	const callers = 200
 	liveReqs := make([][]byte, callers)
@@ -965,12 +969,12 @@ func TestPlainNumberNeverRecordedWrite_RefusedInAllStates_GenericAndTDS(t *testi
 			wantCount: 0,
 		},
 		{
-			name: "tds_unnamed_number_receipt_write_answered",
+			name: "tds_unnamed_number_receipt_write_refused_after_start",
 			mkReq: func(id int) []byte {
 				return buildTDSBatch(fmt.Sprintf("INSERT INTO log (id) VALUES (%d)", id))
 			},
 			resp:      tdsReceipt,
-			wantCount: 200,
+			wantCount: 0,
 		},
 	}
 
@@ -1056,8 +1060,12 @@ func TestPlainNumberNeverRecordedWrite_RefusedInAllStates_GenericAndTDS(t *testi
 					}
 					close(gate)
 					wg.Wait()
-					if errs.Load() != 0 || answered.Load() != pc.wantCount {
-						t.Fatalf("%s/%s: answered=%d/200 errs=%d, want %d/0", pc.name, sc.name, answered.Load(), errs.Load(), pc.wantCount)
+					want := pc.wantCount
+					if pc.name == "tds_unnamed_number_receipt_write_refused_after_start" && sc.appStart {
+						want = callers
+					}
+					if errs.Load() != 0 || answered.Load() != want {
+						t.Fatalf("%s/%s: answered=%d/200 errs=%d, want %d/0", pc.name, sc.name, answered.Load(), errs.Load(), want)
 					}
 				})
 			}

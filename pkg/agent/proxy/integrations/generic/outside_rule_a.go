@@ -496,6 +496,9 @@ func outsideRuleASecondLookWithMeta(
 			t.ServedMock(matched)
 		}
 	}
+	if isRead && !genericBeforeFirstTest(mockDb) && !outsideMockOwnedByTest(mockDb, matched) {
+		markGenericAnswerUsedOnStore(integrations.ServingIn(ctx, mockDb), mockDb, matched)
+	}
 	stateServed(ctx, matched, reqBuff)
 	noteGenericOutsideSecondLookServe(logger, mockDb, outsideRuleANoticeShape(liveRaw, reqBuff), matched.Name)
 	return responseMock, true
@@ -599,7 +602,7 @@ func outsideRuleAStreamRecordedSetFallback(
 				betterSim := bestFiltMock == nil || sim > bestFiltSim+1e-12
 				tiedSim := bestFiltMock != nil && !betterSim && sim >= bestFiltSim-1e-12
 				if bestFiltMock == nil ||
-					(betterSim && !(rank == genericOutsideDateZoneRankUnmatched && bestFiltRank < genericOutsideDateZoneRankUnmatched)) ||
+					(betterSim && (rank != genericOutsideDateZoneRankUnmatched || bestFiltRank >= genericOutsideDateZoneRankUnmatched)) ||
 					(tiedSim && rank < bestFiltRank) {
 					bestFiltRank = rank
 					bestFiltSim = sim
@@ -633,7 +636,7 @@ func outsideRuleAStreamRecordedSetFallback(
 			betterSim := bestUnfMock == nil || sim > bestUnfSim+1e-12
 			tiedSim := bestUnfMock != nil && !betterSim && sim >= bestUnfSim-1e-12
 			if bestUnfMock == nil ||
-				(betterSim && !(rank == genericOutsideDateZoneRankUnmatched && bestUnfRank < genericOutsideDateZoneRankUnmatched)) ||
+				(betterSim && (rank != genericOutsideDateZoneRankUnmatched || bestUnfRank >= genericOutsideDateZoneRankUnmatched)) ||
 				(tiedSim && rank < bestUnfRank) {
 				bestUnfRank = rank
 				bestUnfSim = sim
@@ -2973,13 +2976,12 @@ func outsideTDSInListEqualKeys(recRaw, liveRaw []byte) map[string]bool {
 //     the live value must NOT be known from another recording
 //     (IsKnownRecordedValue), AND the pool must hold just ONE distinct
 //     recorded value at place i across recordings of this statement template.
-func outsideRuleAViolatesReadFilterOnlyOneGuard(mockDb integrations.MockMemDb, cand *models.Mock, recRaw, liveRaw []byte, allCands []*models.Mock, poolCache **outsideRuleAPoolMetaCache, baseOpts dynamicval.Options) bool {
-	return outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb, cand, recRaw, liveRaw, allCands, poolCache, baseOpts, false)
-}
-
 func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.MockMemDb, cand *models.Mock, recRaw, liveRaw []byte, allCands []*models.Mock, poolCache **outsideRuleAPoolMetaCache, baseOpts dynamicval.Options, maskInlineNumbers bool) bool {
 	if isGenericOutsideHandshakeOrLogin(liveRaw) {
 		return false
+	}
+	if outsidePlainTextWeekdayReadMismatch(cand, recRaw, liveRaw, baseOpts) {
+		return true
 	}
 	liveT, okL := extractOutsideTarget(liveRaw)
 	if !okL {
@@ -2997,9 +2999,11 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 	if cand != nil && len(cand.Noise) > 0 {
 		nc = util.NewNoiseChecker(cand.Noise)
 	}
+	recCallDate, liveCallDate, hasCallDate := extractOutsideReadSlotCalendarDates(recSlots, liveSlots)
 	var tdsInEqual map[string]bool
 	tdsInChecked := false
 	var diffIdxs []int
+	hasDateDiff := false
 	for i := range liveSlots {
 		if recSlots[i].key != liveSlots[i].key {
 			return true
@@ -3011,9 +3015,43 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 		if markedNoise {
 			continue
 		}
+		isTDSSlot := strings.HasPrefix(liveSlots[i].key, "tds_")
+		// Weekday slots on reads (named day_of_week/dow/weekday, or unnamed/
+		// positional 1-digit weekday beside a calendar date PROVEN by the shape
+		// at staging) must be checked BEFORE skipping non-TDS plain numbers.
+		// A bare 1-digit value beside a date that is NOT proven as a weekday
+		// is an ID: never match another ID's row outside app start.
+		isNamedWeekday := isTDSWeekdayFieldName(liveSlots[i].field)
+		isBareDigitBesideDate := !isNamedWeekday && hasCallDate &&
+			isSingleDigitWeekdayVal(recSlots[i].val) && isSingleDigitWeekdayVal(liveSlots[i].val)
+		isUnnamedWeekday := isBareDigitBesideDate &&
+			isUnnamedOrPositionalGenericField(isTDSSlot, liveSlots[i].field) &&
+			genericSlotProvenUnnamedWeekdayForRaw(mockDb, liveRaw, i, len(liveSlots), liveSlots[i].field, liveSlots[i].val, allCands)
+		if isBareDigitBesideDate && !isUnnamedWeekday && !genericBeforeFirstTest(mockDb) {
+			return true
+		}
+		isWeekdaySlot := isNamedWeekday || isUnnamedWeekday
+		if isWeekdaySlot {
+			recAt := cand.Spec.ReqTimestampMock
+			nowAt := baseOpts.Now
+			fits := false
+			if hasCallDate && tdsWeekdayPairFitsDates(recSlots[i].val, recCallDate, liveSlots[i].val, liveCallDate, time.UTC) {
+				fits = true
+			} else if tdsWeekdayPairFitsDates(recSlots[i].val, recAt, liveSlots[i].val, nowAt, baseOpts.AppZone) {
+				fits = true
+			}
+			if !fits {
+				return true
+			}
+			for j := range liveSlots {
+				if j != i && recSlots[j].val != liveSlots[j].val && (isTDSValueUUIDCandidate(liveSlots[j].val) || dynamicval.IsUUID(liveSlots[j].val)) {
+					return true
+				}
+			}
+			continue
+		}
 		// Skip unnamed pure numbers (e.g. epoch parameters, offsets) unless
 		// bound to a short TDS column/slot (never 18-digit .NET ticks).
-		isTDSSlot := strings.HasPrefix(liveSlots[i].key, "tds_")
 		if isPlainNumericWord(recSlots[i].val) && isPlainNumericWord(liveSlots[i].val) {
 			if !isTDSSlot || (len(recSlots[i].val) >= 16 && len(liveSlots[i].val) >= 16) {
 				continue
@@ -3030,23 +3068,6 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 			}
 			if outsideTDSUUIDSlotConflict(mockDb, cand, recSlots[i].val, liveSlots[i].val, baseOpts) {
 				return true
-			}
-			continue
-		}
-		// Weekday slots on reads (day_of_week / dow / weekday): a weekday
-		// that does not fit the live date is refused everywhere (even when the
-		// shift matches +1 mod 7), and a weekday diff beside a new UUID is also
-		// refused; only a recorded UUID + today + fitting weekday answers.
-		if isTDSWeekdayFieldName(liveSlots[i].field) {
-			recAt := cand.Spec.ReqTimestampMock
-			nowAt := baseOpts.Now
-			if !tdsWeekdayPairFitsDates(recSlots[i].val, recAt, liveSlots[i].val, nowAt, baseOpts.AppZone) {
-				return true
-			}
-			for j := range liveSlots {
-				if j != i && recSlots[j].val != liveSlots[j].val && (isTDSValueUUIDCandidate(liveSlots[j].val) || dynamicval.IsUUID(liveSlots[j].val)) {
-					return true
-				}
 			}
 			continue
 		}
@@ -3068,6 +3089,9 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 		if v != dynamicval.VerdictDifferent && !shortEntityDiff {
 			continue
 		}
+		if k == dynamicval.KindTimestamp {
+			hasDateDiff = true
+		}
 		diffIdxs = append(diffIdxs, i)
 	}
 	if len(diffIdxs) == 0 {
@@ -3086,6 +3110,28 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 			lv := liveSlots[di].val
 			if lv != "" && baseOpts.IsKnownRecordedValue(lv) {
 				return true
+			}
+		}
+	}
+	// At app start (before the first test), ordinary non-lock MS-TDS reads
+	// whose never-recorded non-date key is not known from another recording
+	// answer as v3.13.23 does even when two or more keys were recorded for the
+	// same statement, provided no matching recording carries an error response.
+	appStartOrdinaryTDSOK := false
+	if genericBeforeFirstTest(mockDb) && !hasDateDiff && cand != nil && len(cand.Spec.GenericResponses) > 0 {
+		allTDSSlots := true
+		for _, di := range diffIdxs {
+			if !strings.HasPrefix(liveSlots[di].key, "tds_") {
+				allTDSSlots = false
+				break
+			}
+		}
+		if allTDSSlots {
+			sqlHint := extractOutsideReadSQLTemplate(liveRaw)
+			if !integrations.ClassifyLockShape(sqlHint, sqlHint) {
+				if rb, okR := recordedPayloadsBytes(cand.Spec.GenericResponses, 64*1024); okR && len(rb) > 0 && !outsideResponseBytesLookLikeError(rb) && !isTDSErrorResponseBytes(rb) {
+					appStartOrdinaryTDSOK = true
+				}
 			}
 		}
 	}
@@ -3149,6 +3195,9 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 				return false
 			}
 		}
+		if appStartOrdinaryTDSOK && (entry.isErrResp || entry.isTDSErrResp) {
+			appStartOrdinaryTDSOK = false
+		}
 		if sameAnswerOK {
 			if !entry.hasRespDigest || entry.isErrResp || entry.isTDSErrResp {
 				sameAnswerOK = false
@@ -3161,7 +3210,7 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 		}
 		for k, di := range diffIdxs {
 			perPlace[k][entry.slots[di].val] = struct{}{}
-			if len(perPlace[k]) > 1 && !sameAnswerOK {
+			if len(perPlace[k]) > 1 && !sameAnswerOK && !appStartOrdinaryTDSOK {
 				return true
 			}
 		}
@@ -3196,7 +3245,7 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 	}
 	for k := range diffIdxs {
 		if len(perPlace[k]) > 1 {
-			if sameAnswerOK && len(distinctResps) == 1 {
+			if (sameAnswerOK && len(distinctResps) == 1) || appStartOrdinaryTDSOK {
 				return false
 			}
 			return true
@@ -3705,7 +3754,7 @@ func isTDSWeekdayFieldName(field string) bool {
 		low = low[idx+1:]
 	}
 	switch low {
-	case "day_of_week", "dayofweek", "weekday", "dow":
+	case "day_of_week", "dayofweek", "weekday", "dow", "isodow", "wday", "day_name", "dayname":
 		return true
 	}
 	return false
@@ -3766,4 +3815,117 @@ func tdsWeekdayPairFitsDates(recVal string, recAt time.Time, liveVal string, now
 		return false
 	}
 	return tdsWeekdayNameMatches(recVal, rwd) && tdsWeekdayNameMatches(liveVal, nwd)
+}
+
+// outsidePlainTextWeekdayReadMismatch checks key=val weekday tokens (e.g.
+// day_of_week=5 -> day_of_week=6) on plain-text Generic reads so mismatched
+// weekdays are refused identically to MS-TDS reads.
+func outsidePlainTextWeekdayReadMismatch(cand *models.Mock, recRaw, liveRaw []byte, baseOpts dynamicval.Options) bool {
+	if len(recRaw) == 0 || len(liveRaw) == 0 || !utf8.Valid(recRaw) || !utf8.Valid(liveRaw) {
+		return false
+	}
+	if baseOpts.Now.IsZero() {
+		return false
+	}
+	rFields := strings.Fields(string(recRaw))
+	lFields := strings.Fields(string(liveRaw))
+	if len(rFields) != len(lFields) {
+		return false
+	}
+	var recAt time.Time
+	if cand != nil {
+		recAt = cand.Spec.ReqTimestampMock
+	}
+	recCallDate, liveCallDate, hasCallDate := extractPlainTextCalendarDates(rFields, lFields)
+	for i := range lFields {
+		rk, rv, okR := strings.Cut(rFields[i], "=")
+		lk, lv, okL := strings.Cut(lFields[i], "=")
+		if !okR || !okL || rk != lk || !isTDSWeekdayFieldName(lk) {
+			continue
+		}
+		rv = strings.Trim(rv, `"'.,;`)
+		lv = strings.Trim(lv, `"'.,;`)
+		if rv == lv {
+			continue
+		}
+		fits := (hasCallDate && tdsWeekdayPairFitsDates(rv, recCallDate, lv, liveCallDate, time.UTC)) ||
+			tdsWeekdayPairFitsDates(rv, recAt, lv, baseOpts.Now, baseOpts.AppZone)
+		if !fits {
+			return true
+		}
+	}
+	return false
+}
+
+func isSingleDigitWeekdayVal(s string) bool {
+	s = strings.TrimSpace(s)
+	return len(s) == 1 && s[0] >= '0' && s[0] <= '7'
+}
+
+func isTDSUnnamedOrPositionalField(field string) bool {
+	f := strings.ToLower(strings.TrimSpace(field))
+	if f == "" {
+		return true
+	}
+	f = strings.TrimPrefix(f, "@")
+	if len(f) >= 2 && f[0] == 'p' {
+		for i := 1; i < len(f); i++ {
+			if f[i] < '0' || f[i] > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func parsePlainISOCalendarDate(s string) (time.Time, bool) {
+	s = strings.Trim(strings.TrimSpace(s), `"'.,;`)
+	if len(s) < 10 {
+		return time.Time{}, false
+	}
+	if s[4] != '-' || s[7] != '-' {
+		return time.Time{}, false
+	}
+	t, err := time.Parse("2006-01-02", s[:10])
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t, true
+}
+
+func extractOutsideReadSlotCalendarDates(recSlots, liveSlots []outsideReadFilterSlot) (time.Time, time.Time, bool) {
+	for i := range liveSlots {
+		if i >= len(recSlots) {
+			break
+		}
+		if rt, okR := parsePlainISOCalendarDate(recSlots[i].val); okR {
+			if lt, okL := parsePlainISOCalendarDate(liveSlots[i].val); okL {
+				return rt, lt, true
+			}
+		}
+	}
+	return time.Time{}, time.Time{}, false
+}
+
+func extractPlainTextCalendarDates(rFields, lFields []string) (time.Time, time.Time, bool) {
+	for i := range lFields {
+		if i >= len(rFields) {
+			break
+		}
+		rv := rFields[i]
+		lv := lFields[i]
+		if _, after, ok := strings.Cut(rv, "="); ok {
+			rv = after
+		}
+		if _, after, ok := strings.Cut(lv, "="); ok {
+			lv = after
+		}
+		if rt, okR := parsePlainISOCalendarDate(rv); okR {
+			if lt, okL := parsePlainISOCalendarDate(lv); okL {
+				return rt, lt, true
+			}
+		}
+	}
+	return time.Time{}, time.Time{}, false
 }

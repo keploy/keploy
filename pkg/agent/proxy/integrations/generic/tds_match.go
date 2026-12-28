@@ -1737,6 +1737,7 @@ func matchTDSParamOrNumber(sess *dynamicMatchSession, fieldName, recVal, liveVal
 	if hasSQLText && !hasRealCol && isTDSSQLNumericLiteral(recVal) && isTDSSQLNumericLiteral(liveVal) &&
 		isUnnamedPlainNumberAllowed(sess, recVal, liveVal) {
 		sess.usedUnnamedPlainNumber = true
+		sess.noteBareReceiptScalarDiff(fieldName, recVal, liveVal)
 		return sess.markUnclear(fieldName, "tds_unnamed_num")
 	}
 	v := matchTDSBoundParamValue(sess, fieldName, recVal, liveVal)
@@ -1751,6 +1752,7 @@ func matchTDSParamOrNumber(sess *dynamicMatchSession, fieldName, recVal, liveVal
 		}
 	}
 	if v.isRefused() && v.fromUnclearWrite && isTDSPrefixedRandomCodePair(recVal, liveVal, sess.opts) {
+		sess.noteBareReceiptScalarDiff(fieldName, recVal, liveVal)
 		return sess.markUnclear(fieldName, "prefixed_random_code_unclear")
 	}
 	if v.isRefused() && hasSQLText && isTDSSQLNumericLiteral(recVal) && isTDSSQLNumericLiteral(liveVal) {
@@ -1968,7 +1970,6 @@ func isTDSWriteWhereKeyUnclearRefusal(sess *dynamicMatchSession, col, recVal, li
 }
 
 func tdsSQLUpdateDeleteWhereIndex(toks []tdsSQLTok) (isUpdateOrDelete bool, whereIdx int) {
-	whereIdx = -1
 	for i, tok := range toks {
 		if tok.kind != tdsSQLTokWord {
 			continue
@@ -2029,19 +2030,6 @@ func isPlausibleTDSSQLText(s string) bool {
 		}
 	}
 	return asciiLetter > 0 && asciiPrintable*2 >= total
-}
-
-// matchTDSPackets compares MS-TDS 0x01 (SQL_BATCH) and 0x03 (RPC Request)
-// frames structurally so changed customer/payer/value parameters in UTF-16LE
-// SQL Server queries are refused while dynamic timestamps/UUIDs and varying
-// nvarchar(N) declaration sizes serve cleanly.
-func matchTDSPackets(sess *dynamicMatchSession, recRaw, liveRaw []byte) (bool, genericMatchVerdict) {
-	recIsBatchOrRPC := len(recRaw) >= 8 && (recRaw[0] == 0x01 || recRaw[0] == 0x03)
-	liveIsBatchOrRPC := len(liveRaw) >= 8 && (liveRaw[0] == 0x01 || liveRaw[0] == 0x03)
-	if !recIsBatchOrRPC || !liveIsBatchOrRPC {
-		return false, genericMatchVerdict{}
-	}
-	return matchTDSPacketsWithInfo(sess, buildPreparedTDSInfo(recRaw), buildPreparedTDSInfo(liveRaw))
 }
 
 func matchTDSPacketsWithPrep(sess *dynamicMatchSession, recPrep, livePrep *preparedGenericPayload) (bool, genericMatchVerdict) {

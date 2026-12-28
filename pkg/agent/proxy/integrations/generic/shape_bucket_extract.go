@@ -758,7 +758,6 @@ func classifyRawGenericSlots(
 		t := strings.TrimSpace(rs.val)
 		if rs.isGUID || isTDSValueUUIDCandidate(t) || dynamicval.IsUUID(t) || dynamicval.IsUUIDNoDash(t) || genericContainsEmbeddedUUID(t) {
 			hasUUIDSlot = true
-			break
 		}
 	}
 
@@ -800,7 +799,8 @@ func classifyRawGenericSlots(
 		// Positive-list default is enforced by ShapeBucketIndex's shared
 		// classifier (SafeDifferentBucketKeyWithOptions); pass non-date,
 		// non-UUID, non-unsafe-field scalars as ShapeBucketSlotPlain so the
-		// shared index can hash them for preference and opt-in RefuseUnclear.
+		// shared index looks up 1-digit IDs as plain IDs first (never judging
+		// an unnamed 1-digit value beside a date as a weekday before ID lookup).
 		if rs.forceUnsafe || isGenericUnsafeFieldName(rs.fieldName) ||
 			isTDSWeekdayFieldName(rs.fieldName) ||
 			dynamicval.IsMeasuredEqualValue(rs.fieldName, trimmed) ||
