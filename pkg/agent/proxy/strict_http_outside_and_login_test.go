@@ -2990,6 +2990,65 @@ func TestStrictHTTP_RuleA_Row116_Row118_And_Hunt1b(t *testing.T) {
 		}
 	})
 
+	t.Run("row118_echoed_uuid_register_allowed_at_start_and_gap_plain_word_refused", func(t *testing.T) {
+		for _, mode := range []string{"0", "1"} {
+			for _, phase := range []string{"start", "gap"} {
+				t.Run("KEPLOY_PROVEN="+mode+"/"+phase, func(t *testing.T) {
+					t.Setenv("KEPLOY_PROVEN", mode)
+					h := httpint.New(zap.NewNop())
+					testStart := t0.Add(10 * time.Second)
+					testEnd := t0.Add(20 * time.Second)
+					recBase := t0.Add(1 * time.Second)
+					if phase == "gap" {
+						recBase = testEnd.Add(1 * time.Second)
+					}
+
+					// Two recorded app-minted UUID register writes that echo instance in the answer.
+					mReg1 := makeDynHTTPMock("reg-1", http.MethodPost, "api.local", "/register",
+						"application/json", `{"instance":"7b4e9c12-3f8a-4d5b-9e6c-1a2b3c4d5e6f"}`,
+						`{"instance":"7b4e9c12-3f8a-4d5b-9e6c-1a2b3c4d5e6f","ok":true}`, recBase)
+					mReg2 := makeDynHTTPMock("reg-2", http.MethodPost, "api.local", "/register",
+						"application/json", `{"instance":"c9f0a341-8b2d-4c7e-a519-8e7d6c5b4a3f"}`,
+						`{"instance":"c9f0a341-8b2d-4c7e-a519-8e7d6c5b4a3f","ok":true}`, recBase.Add(time.Second))
+					// Two recorded plain-word writes that echo the plain word in the answer.
+					mWord1 := makeDynHTTPMock("word-1", http.MethodPost, "api.local", "/items",
+						"application/json", `{"name":"alpha","event":"bg"}`, `{"saved":"alpha"}`, recBase.Add(2*time.Second))
+					mWord2 := makeDynHTTPMock("word-2", http.MethodPost, "api.local", "/items",
+						"application/json", `{"name":"beta","event":"bg"}`, `{"saved":"beta"}`, recBase.Add(3*time.Second))
+
+					t1Mock := makeDynHTTPMock("t1-ping", http.MethodGet, "api.local", "/ping", "", "", `{"ok":1}`, testStart.Add(time.Second))
+					t1Mock.TestModeInfo.IsFiltered = true
+					t1Mock.TestModeInfo.Lifetime = models.LifetimePerTest
+
+					out := []*models.Mock{mReg1, mReg2, mWord1, mWord2}
+					all := []*models.Mock{mReg1, mReg2, mWord1, mWord2, t1Mock}
+					mm := newOutsideMM(t, out, all,
+						[]models.TestWindow{{TestCase: "test-1", Start: testStart, End: testEnd}}, t0.Add(30*time.Second))
+					if phase == "gap" {
+						mm.ServeExactTest("test-1", []*models.Mock{t1Mock})
+						mm.CloseActiveTestWindow()
+						mm.ServeExactPool(models.PoolKeyNone, []string{mReg1.Name, mReg2.Name, mWord1.Name, mWord2.Name})
+					}
+
+					st1, b1 := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "api.local", "/register",
+						"application/json", `{"instance":"4e8d2a91-6c3b-4f1e-b842-9f0e1d2c3b4a"}`, nil)
+					st2, b2 := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "api.local", "/register",
+						"application/json", `{"instance":"a1d7f509-2e4c-4a8b-8361-5c4b3a29180f"}`, nil)
+					if st1 != http.StatusOK || st2 != http.StatusOK || b1 == b2 {
+						t.Fatalf("echoed UUID register (%s, proven=%s): want two distinct 200s, got (%d %q) and (%d %q)",
+							phase, mode, st1, b1, st2, b2)
+					}
+
+					stW, bW := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "api.local", "/items",
+						"application/json", `{"name":"zebra","event":"bg"}`, nil)
+					if stW != http.StatusBadGateway {
+						t.Fatalf("echoed plain-word write (%s, proven=%s): want 502 refusal, got %d %q", phase, mode, stW, bW)
+					}
+				})
+			}
+		}
+	})
+
 	t.Run("hunt1b_f1_retried_masked_signin_503_to_200", func(t *testing.T) {
 		t.Setenv("KEPLOY_PROVEN", "0")
 		h := httpint.New(zap.NewNop())
