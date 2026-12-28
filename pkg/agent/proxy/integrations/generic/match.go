@@ -987,7 +987,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 								updatedMock.TestModeInfo.SortOrder = pkg.GetNextSortNum()
 								repeatableBgRead := isGenericRepeatableBgRead(matched, isReadReq(), false)
 								var consumed bool
-								if !repeatableBgRead || (!snap.nonExact && !wasBgMockServed(mockDb, matched)) {
+								if !repeatableBgRead || !wasBgMockServed(mockDb, matched) {
 									consumed = consumeGenericMock(serving, mockDb, matched, &updatedMock, useOutsidePool, false)
 								}
 								if !consumed && !repeatableBgRead {
@@ -1001,7 +1001,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 									snap.markGone(matched)
 								}
 								stateServed(ctx, matched, reqBuff)
-								if consumed || (repeatableBgRead && snap.nonExact && !wasBgMockServed(mockDb, matched)) {
+								if consumed {
 									noteGenericBgServed(logger, mockDb, matched)
 								}
 								logger.Debug("Background mock found for generic request", zap.String("Mock", updatedMock.Name), zap.Int64("sortOrder", updatedMock.TestModeInfo.SortOrder))
@@ -1230,7 +1230,12 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 										if err := ctx.Err(); err != nil {
 											return false, nil, err
 										}
-										if !consumeGenericMock(serving, mockDb, bgNorm, &updatedMock, useOutsidePool, false) {
+										repeatableBgNorm := isGenericRepeatableBgRead(bgNorm, isReadReq(), false)
+										var consumedBgNorm bool
+										if !repeatableBgNorm || !wasBgMockServed(mockDb, bgNorm) {
+											consumedBgNorm = consumeGenericMock(serving, mockDb, bgNorm, &updatedMock, useOutsidePool, false)
+										}
+										if !consumedBgNorm && !repeatableBgNorm {
 											if shouldMarkBgGoneInSnap(mockDb, bgNorm) {
 												snap.markGone(bgNorm)
 											}
@@ -1243,12 +1248,14 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 											}
 											continue
 										}
-										if shouldMarkBgGoneInSnap(mockDb, bgNorm) {
+										if !repeatableBgNorm && shouldMarkBgGoneInSnap(mockDb, bgNorm) {
 											snap.markGone(bgNorm)
 										}
 										stateServed(ctx, bgNorm, reqBuff)
 										noteClickHouseNormalizedServe(logger, mockDb, updatedMock.Name, bgNorm.Spec.GenericRequests, reqBuff)
-										noteGenericBgServed(logger, mockDb, bgNorm)
+										if consumedBgNorm {
+											noteGenericBgServed(logger, mockDb, bgNorm)
+										}
 										return true, responseMock, nil
 									}
 								}

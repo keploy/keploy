@@ -7367,7 +7367,14 @@ func extractGenericWriteTableContext(raw []byte) string {
 	default:
 		return ""
 	}
-	tbl := strings.Trim(f[1], "\"'`[]")
+	idx := 1
+	if strings.EqualFold(f[0], "INSERT") && strings.EqualFold(f[1], "INTO") {
+		if len(f) < 4 {
+			return ""
+		}
+		idx = 2
+	}
+	tbl := strings.Trim(f[idx], "\"'`[]")
 	if tbl == "" || len(tbl) > 64 || strings.ContainsAny(tbl, "=(),; ") {
 		return ""
 	}
@@ -8360,6 +8367,11 @@ func (s *dynamicMatchSession) matchDynamicValue(fieldName, recVal, liveVal strin
 					s.dynCount++
 					return s.markUnclearLeaf(fieldName, "random_code_column", liveVal)
 				}
+				if s.tableContext != "" && !s.tdsReadCommand && s.bareReceiptScalarAdmitted(fieldName, recVal, liveVal) {
+					s.dynCount++
+					s.noteUnclearRecToken(recVal, liveVal)
+					return s.markUnclearLeaf(fieldName, "bare_receipt_admitted", liveVal)
+				}
 				v := refuseGeneric(reasonDynamicVal, fieldName)
 				v.fromUnclearWrite = true
 				return v
@@ -8397,6 +8409,11 @@ func (s *dynamicMatchSession) matchDynamicValue(fieldName, recVal, liveVal strin
 		if s.strictWriteCommand && s.writeRandomCodeLookup != nil && s.writeRandomCodeLookup(fieldName, liveVal, s.opts) {
 			s.dynCount++
 			return s.markUnclearLeaf(fieldName, "random_code_column", liveVal)
+		}
+		if s.tableContext != "" && !s.tdsReadCommand && s.bareReceiptScalarAdmitted(fieldName, recVal, liveVal) {
+			s.dynCount++
+			s.noteUnclearRecToken(recVal, liveVal)
+			return s.markUnclearLeaf(fieldName, "bare_receipt_admitted", liveVal)
 		}
 		return refuseGeneric(reasonDynamicVal, fieldName)
 	}
@@ -8651,6 +8668,13 @@ func matchGenericDynamicPreparedWithLookups(ctx context.Context, recPrep, livePr
 	}
 	if handled, v := matchSTOMPConnectPayloads(binSess, recPrep.raw, livePrep.raw); handled {
 		return makeDynamicMatchResult(binSess, v, false)
+	}
+	if ti := livePrep.getTDS(); ti != nil {
+		if ti.batchSQLOK && ti.batchSQL != "" {
+			binSess.tableContext = extractGenericWriteTableContext([]byte(ti.batchSQL))
+		} else if ti.rpcOK && ti.stmtIdx >= 0 && ti.stmtIdx < len(ti.rpc.params) {
+			binSess.tableContext = extractGenericWriteTableContext([]byte(ti.rpc.params[ti.stmtIdx].val))
+		}
 	}
 	if handled, v := matchTDSPacketsWithPrep(binSess, recPrep, livePrep); handled {
 		return makeDynamicMatchResult(binSess, v, false)
@@ -15446,6 +15470,11 @@ func guardCutPieceVerdict(sess *dynamicMatchSession, fieldName, wholeRec, wholeL
 					sess.dynCount++
 					return sess.markUnclearLeaf(fieldName, "random_code_column", wholeLive)
 				}
+				if sess.tableContext != "" && !sess.tdsReadCommand && sess.bareReceiptScalarAdmitted(fieldName, wholeRec, wholeLive) {
+					sess.dynCount++
+					sess.noteUnclearRecToken(wholeRec, wholeLive)
+					return sess.markUnclearLeaf(fieldName, "bare_receipt_admitted", wholeLive)
+				}
 				return cutV
 			}
 		}
@@ -15470,6 +15499,11 @@ func guardCutPieceVerdict(sess *dynamicMatchSession, fieldName, wholeRec, wholeL
 				sess.unclearReason = "cross_zone_clock"
 			}
 			return appMadeVerdict()
+		}
+		if sess.tableContext != "" && !sess.tdsReadCommand && sess.bareReceiptScalarAdmitted(fieldName, wholeRec, wholeLive) {
+			sess.dynCount++
+			sess.noteUnclearRecToken(wholeRec, wholeLive)
+			return sess.markUnclearLeaf(fieldName, "bare_receipt_admitted", wholeLive)
 		}
 		return cutV
 	}

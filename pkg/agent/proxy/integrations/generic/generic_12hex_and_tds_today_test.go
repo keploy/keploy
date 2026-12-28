@@ -1365,3 +1365,114 @@ func TestSQLServer_Mix12k_UUIDDate_BigShape_AndShedLock(t *testing.T) {
 		}
 	})
 }
+
+// TestGiantWriteBucket_TwoLocks_NewPodAdmitted verifies that a giant write
+// bucket holding two lock names (Rec #0 = job1, Rec #1..299 = job2) answers a
+// valid live renewal for job2 with an unseen pod name instead of hard-refusing
+// from Rec #0 alone, while still refusing an unrecorded third lock name
+// (job-other) in O(1).
+func TestGiantWriteBucket_TwoLocks_NewPodAdmitted(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	recTS := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	liveNow := recTS.Add(24 * time.Hour)
+	t1Own := mkFinalReviewBinMock("t1-own-twolocks", []byte("GET /t1"), []byte("t1"), recTS.Add(15*time.Second), models.LifetimePerTest)
+
+	mkTDSLock := func(job, lockUntil, lockedAt, pod string) []byte {
+		sqlText := fmt.Sprintf("UPDATE shedlock SET lock_until = '%s', locked_at = '%s', locked_by = '%s' WHERE name = '%s'", lockUntil, lockedAt, pod, job)
+		utf16 := make([]byte, 0, len(sqlText)*2)
+		for _, r := range sqlText {
+			utf16 = append(utf16, byte(r), byte(r>>8))
+		}
+		return mkCand2TDSMultiPacket(0x01, utf16, 4096)
+	}
+	tdsReceipt := []byte{0x04, 0x01, 0x00, 0x15, 0x00, 0x33, 0x01, 0x00, 0xfd, 0x10, 0x00, 0xc3, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
+
+	cases := []struct {
+		name      string
+		mkReq     func(job, until, at, pod string) []byte
+		mkResp    func() []byte
+		isText    bool
+	}{
+		{
+			name: "generic_text_two_locks",
+			mkReq: func(job, until, at, pod string) []byte {
+				return []byte(fmt.Sprintf("WRITE shedlock %s lock_until=%s locked_at=%s locked_by=%s\n", job, until, at, pod))
+			},
+			mkResp: func() []byte { return []byte("OK\n") },
+			isText: true,
+		},
+		{
+			name:   "tds_sql_two_locks",
+			mkReq:  mkTDSLock,
+			mkResp: func() []byte { return tdsReceipt },
+			isText: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			const total = 300
+			bg := make([]*models.Mock, 0, total)
+			for i := 0; i < total; i++ {
+				job := "job2"
+				if i == 0 {
+					job = "job1"
+				}
+				until := fmt.Sprintf("2026-12-27T10:01:%02dZ", i%60)
+				at := fmt.Sprintf("2026-12-27T10:00:%02dZ", i%60)
+				pod := fmt.Sprintf("pod-rec-%02d", i%10)
+				ts := recTS.Add(22*time.Second + time.Duration(i)*time.Millisecond)
+				if tc.isText {
+					bg = append(bg, mkGenericPauseTextMock(
+						fmt.Sprintf("lck-%03d", i),
+						string(tc.mkReq(job, until, at, pod)),
+						string(tc.mkResp()),
+						ts,
+						nil,
+					))
+				} else {
+					bg = append(bg, mkFinalReviewBinMock(
+						fmt.Sprintf("lck-%03d", i),
+						tc.mkReq(job, until, at, pod),
+						tc.mkResp(),
+						ts,
+						models.LifetimeSession,
+					))
+				}
+			}
+
+			mm := proxy.NewMockManager(nil, nil, logger)
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+			seedGenericPauseSchedule(mm, recTS, []time.Duration{10 * time.Second}, 10*time.Second)
+			seedRecordedAllForTest(mm, append([]*models.Mock{t1Own}, bg...))
+			mm.SetMocksWithWindow([]*models.Mock{t1Own}, bg, models.BaseTime, recTS.Add(time.Hour))
+			names := make([]string, len(bg))
+			for i, m := range bg {
+				names[i] = m.Name
+			}
+			mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+			mm.ServeExactPool("after-test-1", names)
+
+			// Valid renewal for job2 with an unseen pod MUST answer (not hard-refused
+			// because Rec #0 happens to hold job1).
+			liveJob2 := tc.mkReq("job2", "2026-12-28T10:01:05Z", "2026-12-28T10:00:05Z", "pod-brand-new-999")
+			if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{liveJob2}, mm); err != nil || !ok {
+				t.Fatalf("valid renewal for second lock job2 with unseen pod MUST answer, got ok=%v err=%v", ok, err)
+			}
+
+			// Unrecorded third lock name MUST still refuse in O(1).
+			liveWrong := tc.mkReq("job-never-recorded", "2026-12-28T10:01:05Z", "2026-12-28T10:00:05Z", "pod-brand-new-999")
+			generic.ResetCandidateVisitCounterForTest(true)
+			defer generic.ResetCandidateVisitCounterForTest(false)
+			if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{liveWrong}, mm); err == nil && ok {
+				t.Fatalf("unrecorded lock job-never-recorded MUST refuse, got %q", decodeGenericRespData(t, resp))
+			}
+			if visits := generic.CandidateVisitCountForTest(); visits > 2 {
+				t.Fatalf("unrecorded lock refusal visited %d candidates (want <= 2 O(1) refusal)", visits)
+			}
+		})
+	}
+}

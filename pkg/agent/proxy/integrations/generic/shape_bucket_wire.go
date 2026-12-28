@@ -821,12 +821,14 @@ func tryGenericShapeBucketOutsideWrite(
 	}
 	// When a giant write bucket has a provably absent non-date, non-UUID slot
 	// (e.g. a never-recorded 12-hex ID on MS-TDS INSERT ... OUTPUT or a wrong
-	// lock name), evaluate at most ONE representative recording via
-	// ProbeSlotValuePresence (or the complete recorded-value index when mixed
-	// all-digit hex IDs drop slot presence) so 200 concurrent callers refuse in
-	// O(1) instead of each parsing 64 candidates.
+	// lock name), judge ONLY the provably absent slot(s) against one
+	// representative recording via ProbeSlotValuePresence (or the complete
+	// recorded-value index when mixed all-digit hex IDs drop slot presence) so
+	// 200 concurrent callers refuse in O(1) without ever hard-refusing a valid
+	// call because another non-absent slot (e.g. a second lock name) differs on
+	// that arbitrary representative.
 	if !atAppStart && res.GiantBucket {
-		hasAbsent := false
+		var absentIdx []int
 		var repRecIdx uint32
 		hasRep := false
 		pres := idx.ProbeSlotValuePresence(live.Slots, qOptsAll)
@@ -835,16 +837,18 @@ func tryGenericShapeBucketOutsideWrite(
 				if st == integrations.ShapeBucketSlotPresenceAbsent && p < len(live.Slots) &&
 					live.Slots[p].Class != integrations.ShapeBucketSlotDate &&
 					live.Slots[p].Class != integrations.ShapeBucketSlotUUID {
-					hasAbsent = true
+					absentIdx = append(absentIdx, p)
 					repRecIdx = pres.RepresentativeRecIdx
 					hasRep = true
-					break
 				}
 			}
 		}
-		if !hasAbsent && !baseOpts.IndexIncomplete && baseOpts.IsKnownRecordedValue != nil && idx.NumRecs > 0 {
-			for _, sl := range live.Slots {
+		if len(absentIdx) == 0 && !baseOpts.IndexIncomplete && baseOpts.IsKnownRecordedValue != nil && idx.NumRecs > 0 {
+			for p, sl := range live.Slots {
 				if sl.IsNullOrAbsent || sl.Class == integrations.ShapeBucketSlotDate || sl.Class == integrations.ShapeBucketSlotUUID {
+					continue
+				}
+				if pres.Usable && p < len(pres.States) && pres.States[p] == integrations.ShapeBucketSlotPresencePresent {
 					continue
 				}
 				v := strings.TrimSpace(sl.Value)
@@ -852,28 +856,59 @@ func tryGenericShapeBucketOutsideWrite(
 					continue
 				}
 				if !baseOpts.IsKnownRecordedValue(v) {
-					hasAbsent = true
+					absentIdx = append(absentIdx, p)
 					repRecIdx = 0
 					hasRep = true
-					break
 				}
 			}
 		}
-		if hasAbsent && hasRep {
+		if len(absentIdx) > 0 && hasRep {
 			repPos := resolveGenericPoolIdxByName(allMocks, &byName, repRecIdx, idx.RecName(repRecIdx))
-			if repPos >= 0 && allMocks[repPos] != nil {
+			if repPos >= 0 && allMocks[repPos] != nil && len(allMocks[repPos].Noise) == 0 {
 				repCand := allMocks[repPos]
-				if repPrep := echo.getOrPrepareCandidate(repCand, echoEpoch); repPrep != nil {
-					opts := baseOpts
-					opts.RecordedAt = repCand.Spec.ReqTimestampMock
-					work := 0
-					mres := matchGenericDynamicPreparedWithWriteLookup(ctx, repPrep, livePrep, opts, echo, scopeKey, hasScope, true, nil, nil, &work)
-					if !mres.aborted {
-						repIsBare := !idx.AllAnswersHaveData && genericMockIsBareReceipt(repCand)
-						if mres.verdict.refusedTDSWhereKey ||
-							genericOutsideWriteRefusesCandidate(enforceBareReceiptAdmit, atAppStart, repIsBare, repCand, mres) ||
-							(!mres.matched && len(repCand.Noise) == 0) ||
-							(mres.usedUnnamedPlainNumber && (idx.AllAnswersHaveData || !genericReleasedWouldAnswer(repCand, reqBuff))) {
+				if _, repExt, okRep := extractGenericShapeBucketMockWithShape(repCand); okRep && len(repExt.Slots) == len(live.Slots) {
+					repIsBare := !idx.AllAnswersHaveData && genericMockIsBareReceipt(repCand)
+					tableCtx := extractGenericWriteTableContext(liveRaw)
+					if tableCtx == "" && live.IsTDS && livePrep != nil {
+						if ti := livePrep.getTDS(); ti != nil {
+							if ti.batchSQLOK && ti.batchSQL != "" {
+								tableCtx = extractGenericWriteTableContext([]byte(ti.batchSQL))
+							} else if ti.rpcOK && ti.stmtIdx >= 0 && ti.stmtIdx < len(ti.rpc.params) {
+								tableCtx = extractGenericWriteTableContext([]byte(ti.rpc.params[ti.stmtIdx].val))
+							}
+						}
+					}
+					for _, p := range absentIdx {
+						recSl := repExt.Slots[p]
+						liveSl := live.Slots[p]
+						if recSl.IsNullOrAbsent || liveSl.IsNullOrAbsent || recSl.Value == "" || liveSl.Value == "" || recSl.Value == liveSl.Value {
+							continue
+						}
+						qualField := liveSl.FieldName
+						if qualField == "" {
+							qualField = recSl.FieldName
+						}
+						if tableCtx != "" && qualField != "" && !strings.ContainsAny(qualField, "./:") {
+							qualField = tableCtx + "." + qualField
+						}
+						slotOpts := baseOpts
+						slotOpts.RecordedAt = repCand.Spec.ReqTimestampMock
+						slotOpts.FieldName = qualField
+						if repIsBare {
+							if dynamicval.AdmitBareReceiptWriteDiffWithOptions(qualField, recSl.Value, liveSl.Value, slotOpts) {
+								continue
+							}
+							if !enforceBareReceiptAdmit && !isLockShape {
+								continue
+							}
+						}
+						verdict, _, _ := dynamicval.MatchFieldValueVerdict(qualField, recSl.Value, liveSl.Value, slotOpts)
+						if verdict == dynamicval.VerdictDifferent {
+							return true, nil, true, nil
+						}
+						if repIsBare && (enforceBareReceiptAdmit || isLockShape) && !baseOpts.IndexIncomplete &&
+							verdict != dynamicval.VerdictAppMinted &&
+							!sameCrossZoneClock(qualField, recSl.Value, liveSl.Value, slotOpts) {
 							return true, nil, true, nil
 						}
 					}
