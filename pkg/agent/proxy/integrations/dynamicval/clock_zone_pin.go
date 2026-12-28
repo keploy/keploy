@@ -549,41 +549,33 @@ func matchNaiveTimestampWithZonePin(recVal, liveVal string, recAt, now time.Time
 
 	blockNegativeUTCFallback := false
 	if appZone != nil {
-		recTime, rf := parseTimestamp(recVal, appZone)
-		liveTime, lf := parseTimestamp(liveVal, appZone)
-		if rf != tsFormatNone && rf == lf {
-			if rf == tsFormatCompactDateTime {
-				if matchParsedTimestamps(recTime, liveTime, rf, recAt, now, tol, fieldName) {
-					return true
-				}
-			} else if matchParsedTimestampsInZonePair(recTime, liveTime, rf, recAt, now, tol, fieldName) {
+		recTime := rezoneNaiveWall(rWall, appZone)
+		liveTime := rezoneNaiveWall(lWall, appZone)
+		if rFmt == tsFormatCompactDateTime {
+			if matchParsedTimestamps(recTime, liveTime, rFmt, recAt, now, tol, fieldName) {
 				return true
 			}
-			if isExpiryOrFutureClockFieldName(fieldName) && recTime.Sub(recAt) > 0 && liveTime.Sub(now) > 0 {
-				blockNegativeUTCFallback = true
-			}
+		} else if matchParsedTimestampsInZonePair(recTime, liveTime, rFmt, recAt, now, tol, fieldName) {
+			return true
+		}
+		if isExpiryOrFutureClockFieldName(fieldName) && recTime.Sub(recAt) > 0 && liveTime.Sub(now) > 0 {
+			blockNegativeUTCFallback = true
 		}
 	}
 
 	// Same-zone on both sides (z1 == z2) always stays allowed and never pins.
-	for _, loc := range candidateTimezonesWithOffsets(recAt.Location(), origNowLoc) {
-		recTime, rf := parseTimestamp(recVal, loc)
-		liveTime, lf := parseTimestamp(liveVal, loc)
-		if rf == tsFormatNone || rf != lf {
-			continue
-		}
+	if forEachCandidateZoneWithOffsets(recAt.Location(), origNowLoc, func(loc *time.Location) bool {
+		recTime := rezoneNaiveWall(rWall, loc)
+		liveTime := rezoneNaiveWall(lWall, loc)
 		if blockNegativeUTCFallback && (recTime.Sub(recAt) < -tol || liveTime.Sub(now) < -tol) {
-			continue
+			return false
 		}
-		if rf == tsFormatCompactDateTime {
-			if matchParsedTimestamps(recTime, liveTime, rf, recAt, now, tol, fieldName) {
-				return true
-			}
-			continue
+		if rFmt == tsFormatCompactDateTime {
+			return matchParsedTimestamps(recTime, liveTime, rFmt, recAt, now, tol, fieldName)
 		}
-		if matchParsedTimestampsInZonePair(recTime, liveTime, rf, recAt, now, tol, fieldName) {
-			return true
-		}
+		return matchParsedTimestampsInZonePair(recTime, liveTime, rFmt, recAt, now, tol, fieldName)
+	}) {
+		return true
 	}
 
 	if pin == nil {

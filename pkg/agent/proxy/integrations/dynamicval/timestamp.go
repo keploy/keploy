@@ -1,7 +1,6 @@
 package dynamicval
 
 import (
-	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -161,25 +160,26 @@ func matchTimestampFixedOffset(recVal, liveVal string, opts Options) bool {
 
 	// Check naive date-time formats symmetrically across candidate zones AND
 	// common UTC offsets (-12..+14h) so UTC RecordedAt + app-local naive
-	// timestamps match under one consistent offset.
+	// timestamps match under one consistent offset. Parse once and re-attach
+	// each candidate location without re-parsing the input strings.
 	if isNaiveDateTimeCandidate(recVal) && isNaiveDateTimeCandidate(liveVal) {
-		for _, loc := range candidateTimezonesWithOffsets(opts.RecordedAt.Location(), origNowLoc) {
-			recTime, recFmt := parseTimestamp(recVal, loc)
-			liveTime, liveFmt := parseTimestamp(liveVal, loc)
-			if recFmt == tsFormatNone || recFmt != liveFmt {
-				continue
+		rWall, recFmt := parseTimestamp(recVal, time.UTC)
+		lWall, liveFmt := parseTimestamp(liveVal, time.UTC)
+		if recFmt == tsFormatNone || recFmt != liveFmt {
+			return false
+		}
+		isExplicit := hasExplicitDateTimeZone(recFmt)
+		return forEachCandidateZoneWithOffsets(opts.RecordedAt.Location(), origNowLoc, func(loc *time.Location) bool {
+			recTime, liveTime := rWall, lWall
+			if !isExplicit {
+				recTime = rezoneNaiveWall(rWall, loc)
+				liveTime = rezoneNaiveWall(lWall, loc)
 			}
 			if recFmt == tsFormatCompactDateTime {
-				if matchParsedTimestamps(recTime, liveTime, recFmt, opts.RecordedAt, now, tol, opts.FieldName) {
-					return true
-				}
-				continue
+				return matchParsedTimestamps(recTime, liveTime, recFmt, opts.RecordedAt, now, tol, opts.FieldName)
 			}
-			if matchParsedTimestampsInZonePair(recTime, liveTime, recFmt, opts.RecordedAt, now, tol, opts.FieldName) {
-				return true
-			}
-		}
-		return false
+			return matchParsedTimestampsInZonePair(recTime, liveTime, recFmt, opts.RecordedAt, now, tol, opts.FieldName)
+		})
 	}
 
 	recTime, recFmt := parseTimestamp(recVal, time.UTC)
@@ -312,22 +312,47 @@ func withinDuration(d, max time.Duration) bool {
 	return d >= -max && d <= max
 }
 
-func candidateTimezones(recLoc, nowLoc *time.Location) []*time.Location {
-	zones := make([]*time.Location, 0, 3)
+func baseCandidateZones(recLoc, nowLoc *time.Location) ([3]*time.Location, int) {
+	var zones [3]*time.Location
+	n := 0
 	add := func(l *time.Location) {
 		if l == nil {
 			return
 		}
-		for _, existing := range zones {
+		for i := 0; i < n; i++ {
+			existing := zones[i]
 			if existing == l || (l.String() != "" && existing.String() == l.String()) {
 				return
 			}
 		}
-		zones = append(zones, l)
+		zones[n] = l
+		n++
 	}
 	add(time.UTC)
 	add(recLoc)
 	add(nowLoc)
+	return zones, n
+}
+
+func forEachCandidateZoneWithOffsets(recLoc, nowLoc *time.Location, fn func(*time.Location) bool) bool {
+	base, n := baseCandidateZones(recLoc, nowLoc)
+	for i := 0; i < n; i++ {
+		if fn(base[i]) {
+			return true
+		}
+	}
+	for _, loc := range commonUTCOffsets {
+		if fn(loc) {
+			return true
+		}
+	}
+	return false
+}
+
+func candidateTimezones(recLoc, nowLoc *time.Location) []*time.Location {
+	base, n := baseCandidateZones(recLoc, nowLoc)
+	zones := make([]*time.Location, n)
+	copy(zones, base[:n])
 	return zones
 }
 
@@ -374,47 +399,7 @@ func (f plainDateFmt) layout() string {
 }
 
 func plainDateKind(s string) plainDateFmt {
-	switch len(s) {
-	case 11:
-		if s[2] == '-' && s[6] == '-' {
-			if _, err := time.Parse("02-Jan-2006", s); err == nil {
-				return plainDateNamedDMY
-			}
-		}
-		if s[4] == '-' && s[8] == '-' {
-			if _, err := time.Parse("2006-Jan-02", s); err == nil {
-				return plainDateNamedYMD
-			}
-		}
-	case 10:
-		if s[4] == '-' && s[7] == '-' {
-			if _, err := time.Parse("2006-01-02", s); err == nil {
-				return plainDateISO
-			}
-		}
-		if s[2] == '/' && s[5] == '/' {
-			if _, err := time.Parse("02/01/2006", s); err == nil {
-				return plainDateDMY
-			}
-		}
-		if s[4] == '.' && s[7] == '.' {
-			if _, err := time.Parse("2006.01.02", s); err == nil {
-				return plainDateDotYMD
-			}
-		}
-		if s[2] == '.' && s[5] == '.' {
-			if _, err := time.Parse("02.01.2006", s); err == nil {
-				return plainDateDotDMY
-			}
-		}
-	case 8:
-		if isAllDigits(s) {
-			if t, err := time.Parse("20060102", s); err == nil && t.Year() >= 2000 && t.Year() <= 2100 {
-				return plainDateCompact
-			}
-		}
-	}
-	return plainDateNone
+	return plainDateKindFast(s)
 }
 
 func isNonCompactPlainDate(s string) bool {
@@ -3365,219 +3350,7 @@ func hasWeekdayDatePrefix(s string) bool {
 }
 
 func parseTimestamp(s string, loc *time.Location) (time.Time, tsFormat) {
-	if s == "" || len(s) > maxTimestampLen {
-		return time.Time{}, tsFormatNone
-	}
-	if loc == nil {
-		loc = time.UTC
-	}
-
-	// 1. AWS SigV4 X-Amz-Date: "20060102T150405Z"
-	if len(s) == 16 && s[8] == 'T' && s[15] == 'Z' {
-		if t, err := time.Parse("20060102T150405Z", s); err == nil {
-			return t, tsFormatAmzDate
-		}
-	}
-
-	// 2. ISO-8601 / RFC3339 / Java ZonedDateTime / no-colon or 2-digit offset,
-	// including Java's seconds-omitted form ("2026-12-23T10:00Z").
-	if len(s) >= 16 && s[4] == '-' && s[7] == '-' && (s[10] == 'T' || s[10] == 't') {
-		iso := s
-		if s[10] == 't' {
-			iso = s[:10] + "T" + s[11:]
-		}
-		if strings.HasSuffix(iso, "z") {
-			iso = iso[:len(iso)-1] + "Z"
-		}
-		// Java ZonedDateTime: strip trailing "[Region/Zone]".
-		if br := strings.IndexByte(iso, '['); br >= 16 && strings.HasSuffix(iso, "]") {
-			iso = iso[:br]
-		}
-		if len(iso) >= 20 {
-			for _, layout := range []string{
-				time.RFC3339Nano,
-				time.RFC3339,
-				"2006-01-02T15:04:05.999999999-0700",
-				"2006-01-02T15:04:05-0700",
-				"2006-01-02T15:04:05.999999999-07",
-				"2006-01-02T15:04:05-07",
-			} {
-				if t, err := time.Parse(layout, iso); err == nil {
-					return t, tsFormatRFC3339
-				}
-			}
-		}
-		// Seconds-omitted ISO-8601 with zone: "2026-12-23T10:00Z", "2026-12-23T10:00+05:30".
-		// Java OffsetDateTime/LocalDateTime omit :00 only when seconds == 0, so share
-		// tsFormatRFC3339 with seconds-present forms.
-		if len(iso) >= 17 && iso[13] == ':' && (iso[16] == 'Z' || iso[16] == '+' || iso[16] == '-') {
-			for _, layout := range []string{
-				"2006-01-02T15:04Z07:00",
-				"2006-01-02T15:04-0700",
-				"2006-01-02T15:04-07",
-			} {
-				if t, err := time.Parse(layout, iso); err == nil {
-					return t, tsFormatRFC3339
-				}
-			}
-		}
-		// Naive ISO-8601 with 'T' (with or without seconds — share tsFormatNaiveISOT).
-		if len(iso) == 16 && iso[13] == ':' {
-			if t, err := time.ParseInLocation("2006-01-02T15:04", iso, loc); err == nil {
-				return t, tsFormatNaiveISOT
-			}
-		}
-		if len(iso) >= 19 && iso[13] == ':' && iso[16] == ':' {
-			for _, layout := range []string{"2006-01-02T15:04:05.999999999", "2006-01-02T15:04:05"} {
-				if t, err := time.ParseInLocation(layout, iso, loc); err == nil {
-					return t, tsFormatNaiveISOT
-				}
-			}
-		}
-	}
-
-	// 3. SQL / PostgreSQL timestamptz / Ruby Time#to_s / BigQuery / Go time.String().
-	if len(s) >= 19 && s[4] == '-' && s[7] == '-' && s[10] == ' ' && s[13] == ':' && s[16] == ':' {
-		clean := s
-		if mIdx := strings.Index(clean, " m="); mIdx > 19 {
-			clean = clean[:mIdx]
-		}
-		for _, layout := range []string{
-			"2006-01-02 15:04:05.999999999-07:00",
-			"2006-01-02 15:04:05-07:00",
-			"2006-01-02 15:04:05.999999999-0700",
-			"2006-01-02 15:04:05-0700",
-			"2006-01-02 15:04:05.999999999-07",
-			"2006-01-02 15:04:05-07",
-			"2006-01-02 15:04:05.999999999Z07:00",
-			"2006-01-02 15:04:05.999999999 -0700 MST",
-			"2006-01-02 15:04:05 -0700 MST",
-			"2006-01-02 15:04:05.999999999 -0700 -0700",
-			"2006-01-02 15:04:05 -0700 -0700",
-			"2006-01-02 15:04:05.999999999 -0700",
-			"2006-01-02 15:04:05 -0700",
-			"2006-01-02 15:04:05.999999999 -07:00",
-			"2006-01-02 15:04:05 -07:00",
-			"2006-01-02 15:04:05.999999999 MST",
-			"2006-01-02 15:04:05 MST",
-		} {
-			if t, err := time.Parse(layout, clean); err == nil {
-				return t, tsFormatSQLWithTZ
-			}
-		}
-		for _, layout := range []string{"2006-01-02 15:04:05.999999999", "2006-01-02 15:04:05"} {
-			if t, err := time.ParseInLocation(layout, s, loc); err == nil {
-				return t, tsFormatNaiveDateTime
-			}
-		}
-	}
-
-	// 4. Alpha-starting dates: HTTP-date / RFC1123 / RFC2822 / RFC850 / JS /
-	// Java Date.toString() (UnixDate) / RubyDate / ANSIC.
-	// Every reachable layout here starts with an English weekday and contains
-	// a ':' time separator; guard before invoking time.Parse so plain English
-	// sentences do not allocate 13 ParseErrors per call.
-	if len(s) >= 20 && isASCIIAlpha(s[0]) && hasWeekdayDatePrefix(s) && strings.IndexByte(s, ':') >= 0 {
-		clean := s
-		if paren := strings.Index(clean, " ("); paren > 20 && strings.HasSuffix(clean, ")") {
-			clean = clean[:paren]
-		}
-		for _, layout := range []string{
-			http.TimeFormat,
-			time.RFC1123,
-			time.RFC1123Z,
-			"Mon, 2 Jan 2006 15:04:05 -0700",
-			"Mon, 2 Jan 2006 15:04:05 MST",
-			time.RFC850,
-			time.RFC822,
-			time.RFC822Z,
-			"Mon Jan 02 2006 15:04:05 GMT-0700",
-			"Mon Jan 2 2006 15:04:05 GMT-0700",
-		} {
-			if t, err := time.Parse(layout, clean); err == nil {
-				return t, tsFormatHTTPDate
-			}
-		}
-		if t, err := time.Parse(time.UnixDate, clean); err == nil {
-			return t, tsFormatUnixDate
-		}
-		if t, err := time.Parse(time.RubyDate, clean); err == nil {
-			return t, tsFormatRubyDate
-		}
-		if t, err := time.ParseInLocation(time.ANSIC, clean, loc); err == nil {
-			return t, tsFormatANSIC
-		}
-	}
-
-	// 5. Compact yyyyMMddHHmmss (+ optional .SSS) used by payment gateways.
-	if len(s) == 14 && isAllDigits(s) {
-		if t, err := time.ParseInLocation("20060102150405", s, loc); err == nil && t.Year() >= 2000 && t.Year() <= 2100 {
-			return t, tsFormatCompactDateTime
-		}
-	}
-	if len(s) == 18 && s[14] == '.' && isAllDigits(s[:14]) && isAllDigits(s[15:]) {
-		if t, err := time.ParseInLocation("20060102150405.000", s, loc); err == nil && t.Year() >= 2000 && t.Year() <= 2100 {
-			return t, tsFormatCompactDateTime
-		}
-	}
-
-	// 6. Fractional Unix seconds (Python time.time(): 10 digits + "." + frac)
-	// and fractional Unix milliseconds (13 digits + "." + frac).
-	if dot := strings.IndexByte(s, '.'); (dot == 10 || dot == 13) && len(s) > dot+1 && len(s) <= 30 {
-		intPart, fracPart := s[:dot], s[dot+1:]
-		if isAllDigits(intPart) && isAllDigits(fracPart) {
-			if dot == 10 {
-				sec, err := strconv.ParseInt(intPart, 10, 64)
-				if err == nil && sec >= 946684800 && sec <= 4102444800 {
-					if len(fracPart) > 9 {
-						fracPart = fracPart[:9]
-					}
-					padded := fracPart + strings.Repeat("0", 9-len(fracPart))
-					if nsec, nerr := strconv.ParseInt(padded, 10, 64); nerr == nil {
-						return time.Unix(sec, nsec).UTC(), tsFormatUnixSec
-					}
-				}
-			} else {
-				ms, err := strconv.ParseInt(intPart, 10, 64)
-				if err == nil && ms >= 946684800000 && ms <= 4102444800000 {
-					if len(fracPart) > 6 {
-						fracPart = fracPart[:6]
-					}
-					padded := fracPart + strings.Repeat("0", 6-len(fracPart))
-					if subMsNs, nerr := strconv.ParseInt(padded, 10, 64); nerr == nil {
-						return time.Unix(ms/1000, (ms%1000)*1e6+subMsNs).UTC(), tsFormatUnixMilli
-					}
-				}
-			}
-		}
-	}
-
-	// 7. Bare integer Unix epochs (sec/ms/us/ns).
-	if isAllDigits(s) {
-		switch len(s) {
-		case 10:
-			sec, err := strconv.ParseInt(s, 10, 64)
-			if err == nil && sec >= 946684800 && sec <= 4102444800 {
-				return time.Unix(sec, 0).UTC(), tsFormatUnixSec
-			}
-		case 13:
-			ms, err := strconv.ParseInt(s, 10, 64)
-			if err == nil && ms >= 946684800000 && ms <= 4102444800000 {
-				return time.UnixMilli(ms).UTC(), tsFormatUnixMilli
-			}
-		case 16:
-			us, err := strconv.ParseInt(s, 10, 64)
-			if err == nil && us >= 946684800000000 && us <= 4102444800000000 {
-				return time.UnixMicro(us).UTC(), tsFormatUnixMicro
-			}
-		case 19:
-			ns, err := strconv.ParseInt(s, 10, 64)
-			if err == nil && ns >= 946684800000000000 && ns <= 4102444800000000000 {
-				return time.Unix(0, ns).UTC(), tsFormatUnixNano
-			}
-		}
-	}
-	return time.Time{}, tsFormatNone
+	return parseTimestampFast(s, loc)
 }
 
 // ── Embedded creation-time verification for time-bearing IDs ─────────
