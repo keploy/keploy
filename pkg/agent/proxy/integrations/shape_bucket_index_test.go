@@ -3034,9 +3034,10 @@ func TestShapeBucketIndex_F3_UnclearHitNarrowsAABMovedDateAndDateRank(t *testing
 		mocks := make([]*models.Mock, 48)
 		for i := range mocks {
 			ord := fmt.Sprintf("order-%04d", 1000+i)
-			if i == 25 {
+			switch i {
+			case 25:
 				ord = "order-1050"
-			} else if i == 35 {
+			case 35:
 				ord = "order-1051"
 			}
 			mocks[i] = makeTestRecMock(fmt.Sprintf("gb-%02d", i), recTS.Add(time.Duration(i)*time.Millisecond), map[string]string{
