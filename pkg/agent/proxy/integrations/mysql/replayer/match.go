@@ -671,7 +671,7 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 				}
 				if mysqlCommandIsWrite(req, decodeCtx) && mysqlRespIsPlainOKNoData(entry.resp) &&
 					mysqlReqHasDateTimeWithSeconds(req, liveSQL) &&
-					mysqlCandsHaveOutsideSameBareOK(cands, testsOwn, entry.resp) {
+					mysqlHasSameBareOKForRepeat(ctx, held, req, liveSQL, cands, testsOwn, entry.resp) {
 					return nil, nil, false, false
 				}
 			}
@@ -5587,7 +5587,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 		if _, _, hasPauseSched := integrations.CurrentPauseIndex(mockDb); hasPauseSched || (mysqlCommandIsWrite(req, decodeCtx) && (len(queryLiteralCands) > 0 || len(outsideUsedShapeCands) > 0)) {
 			spentExactOwn := false
 			if opts.probed == nil && opts.checkSpentExactOwn != nil {
-				_, _, spentExactOwn, _ = opts.checkSpentExactOwn(nil, testsOwn, liveStatement)
+				_, _, spentExactOwn, _ = opts.checkSpentExactOwn(queryLiteralCands, testsOwn, liveStatement)
 			}
 			var openOutQueryCands []*models.Mock
 			if !spentExactOwn {
@@ -6117,7 +6117,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 	if req.Header.Type == sCOM_QUERY && !queryMatched && matchedMock == nil && !openTestOutsidePauseRefused && !deferredMaskedQueryRefused && (opts.shapeIndexNeverRecorded == nil || !*opts.shapeIndexNeverRecorded) && sameStatementOnly && !opts.exactOnly && opts.probed == nil && mysqlCommandIsWrite(req, decodeCtx) && !isMySQLLearnRound(ctx) {
 		bgWriteRepeat := false
 		if opts.checkSpentExactOwn != nil {
-			if _, _, found, isW := opts.checkSpentExactOwn(nil, testsOwn, liveStatement); found && isW {
+			if _, _, found, isW := opts.checkSpentExactOwn(queryLiteralCands, testsOwn, liveStatement); found && isW {
 				bgWriteRepeat = true
 			}
 		}
@@ -6461,7 +6461,13 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			if _, _, hasPauseSched := integrations.CurrentPauseIndex(mockDb); hasPauseSched || (mysqlCommandIsWrite(req, decodeCtx) && (len(fallbacks.list) > 0 || len(outsideUsedShapeCands) > 0)) {
 				spentExactOwn := false
 				if opts.probed == nil && opts.checkSpentExactOwn != nil {
-					_, _, spentExactOwn, _ = opts.checkSpentExactOwn(nil, testsOwn, liveStmtQuery)
+					execCheckCands := make([]*models.Mock, 0, len(fallbacks.list))
+					for i := range fallbacks.list {
+						if fallbacks.list[i].mock != nil {
+							execCheckCands = append(execCheckCands, fallbacks.list[i].mock)
+						}
+					}
+					_, _, spentExactOwn, _ = opts.checkSpentExactOwn(execCheckCands, testsOwn, liveStmtQuery)
 				}
 				var openOutCands []*models.Mock
 				if !spentExactOwn {

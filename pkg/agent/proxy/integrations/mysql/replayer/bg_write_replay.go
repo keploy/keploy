@@ -81,6 +81,7 @@ type mysqlBgWriteShapeMeta struct {
 	firstVals   []string
 	firstParams []mysql.Parameter
 	varies      []bool
+	slotNoised  []bool
 	haveFirst   bool
 }
 
@@ -548,14 +549,6 @@ func buildMySQLBgWriteShapeMeta(k mysqlBgWriteShapeKey, list []*models.Mock) *my
 			break
 		}
 	}
-	allVary := func(varies []bool) bool {
-		for _, v := range varies {
-			if !v {
-				return false
-			}
-		}
-		return len(varies) > 0
-	}
 	switch k.reqType {
 	case comQuery:
 		for _, m := range list {
@@ -566,19 +559,21 @@ func buildMySQLBgWriteShapeMeta(k mysqlBgWriteShapeKey, list []*models.Mock) *my
 			if !meta.haveFirst {
 				meta.firstVals = append([]string(nil), rs.literals...)
 				meta.varies = make([]bool, len(rs.literals))
+				meta.slotNoised = make([]bool, len(rs.literals))
 				meta.haveFirst = true
-				continue
-			}
-			if len(rs.literals) != len(meta.firstVals) {
-				continue
-			}
-			for j := range meta.firstVals {
-				if rs.literals[j] != meta.firstVals[j] {
-					meta.varies[j] = true
+			} else if len(rs.literals) == len(meta.firstVals) {
+				for j := range meta.firstVals {
+					if rs.literals[j] != meta.firstVals[j] {
+						meta.varies[j] = true
+					}
 				}
 			}
-			if allVary(meta.varies) {
-				break
+			if len(m.Spec.ReqBodyNoise) > 0 {
+				for j := range meta.slotNoised {
+					if !meta.slotNoised[j] && mysqlMockSlotMarkedNoise(m, true, j) {
+						meta.slotNoised[j] = true
+					}
+				}
 			}
 		}
 	case comStmtExecute:
@@ -597,16 +592,21 @@ func buildMySQLBgWriteShapeMeta(k mysqlBgWriteShapeKey, list []*models.Mock) *my
 			if !meta.haveFirst {
 				meta.firstParams = append([]mysql.Parameter(nil), rp...)
 				meta.varies = make([]bool, len(rp))
+				meta.slotNoised = make([]bool, len(rp))
 				meta.haveFirst = true
-				continue
-			}
-			for j := range meta.firstParams {
-				if !sameMySQLParamExact(rp[j], meta.firstParams[j], false) {
-					meta.varies[j] = true
+			} else {
+				for j := range meta.firstParams {
+					if !sameMySQLParamExact(rp[j], meta.firstParams[j], false) {
+						meta.varies[j] = true
+					}
 				}
 			}
-			if allVary(meta.varies) {
-				break
+			if len(m.Spec.ReqBodyNoise) > 0 {
+				for j := range meta.slotNoised {
+					if !meta.slotNoised[j] && mysqlMockSlotMarkedNoise(m, false, j) {
+						meta.slotNoised[j] = true
+					}
+				}
 			}
 		}
 	}
@@ -651,6 +651,7 @@ func mysqlBgWriteSlotDiffAllowed(
 	role mysqlOutsideSlotRole,
 	hasEqualFixedAnchor bool,
 	varies bool,
+	slotNoised bool,
 	recVal string,
 	liveVal string,
 ) bool {
@@ -659,6 +660,9 @@ func mysqlBgWriteSlotDiffAllowed(
 	}
 	if mysqlLiveValueKnownFromInbound(mockDb, baseOpts, liveVal) {
 		return false
+	}
+	if slotNoised {
+		return true
 	}
 	cOpts := baseOpts
 	if ref != nil {
@@ -679,7 +683,17 @@ func mysqlBgWriteSlotDiffAllowed(
 		return false
 	}
 	if !varies {
-		return validClockPair
+		if validClockPair {
+			return true
+		}
+		qField := mysqlQualifyTableCol(mysqlSQLPrimaryTableName(mysqlMockSQLText(ref)), colName)
+		admitOpts := cOpts
+		admitOpts.FieldName = qField
+		if !integrations.IsLockNameField(colName) &&
+			dynamicval.AdmitBareReceiptWriteDiffWithOptions(qField, recVal, liveVal, admitOpts) {
+			return mysqlOutsideChangedAllowed(mockDb, ref, dynamicval.VerdictAppMinted, dynamicval.KindID, false, true, integrations.OutsideRecordingWriteRefuse)
+		}
+		return false
 	}
 	if validClockPair {
 		return mysqlOutsideChangedAllowed(mockDb, ref, dynamicval.VerdictAppMinted, dynamicval.KindTimestamp, false, true, integrations.OutsideRecordingWriteRefuse)
@@ -714,10 +728,58 @@ func mysqlBgWriteFixedSlotsFitFromMeta(
 	firstVals []string,
 	firstParams []mysql.Parameter,
 	varies []bool,
+	slotNoised []bool,
+	cands []*models.Mock,
 	haveFirst bool,
 ) bool {
 	if req.Header == nil || !haveFirst {
 		return true
+	}
+	var shapeNoise map[string][]string
+	switch req.Header.Type {
+	case comQuery:
+		if id := sqlStatementIdentity(liveSQL); id != "" {
+			shapeNoise = lookupMySQLShapeReqBodyNoise(mockDb, comQuery, maskSQLLiterals(id), cands)
+		}
+	case comStmtExecute:
+		if liveSQL != "" {
+			shapeNoise = lookupMySQLShapeReqBodyNoise(mockDb, comStmtExecute, foldKey(liveSQL), cands)
+		}
+	}
+	isSlotNoised := func(isQuery bool, k int) bool {
+		if k < len(slotNoised) && slotNoised[k] {
+			return true
+		}
+		if len(shapeNoise) > 0 {
+			idx := strconv.Itoa(k)
+			if isQuery {
+				if _, ok := shapeNoise["body.query.literals."+idx]; ok {
+					return true
+				}
+				if _, ok := shapeNoise["query.literals."+idx]; ok {
+					return true
+				}
+			} else {
+				if _, ok := shapeNoise["body.params."+idx]; ok {
+					return true
+				}
+				if _, ok := shapeNoise["params."+idx]; ok {
+					return true
+				}
+				if _, ok := shapeNoise["body.parameters."+idx+".value"]; ok {
+					return true
+				}
+				if _, ok := shapeNoise["parameters."+idx+".value"]; ok {
+					return true
+				}
+			}
+		}
+		for _, cm := range cands {
+			if cm != nil && len(cm.Spec.ReqBodyNoise) > 0 && mysqlMockSlotMarkedNoise(cm, isQuery, k) {
+				return true
+			}
+		}
+		return false
 	}
 	var baseOpts dynamicval.Options
 	baseOptsReady := false
@@ -784,7 +846,7 @@ func mysqlBgWriteFixedSlotsFitFromMeta(
 			if quickRejectPlainInt(colName, role, hasEqualFixedAnchor, varies[k], urv, ulv) {
 				return false
 			}
-			if !mysqlBgWriteSlotDiffAllowed(ctx, mockDb, ref, getBaseOpts(), colName, role, hasEqualFixedAnchor, varies[k], urv, ulv) {
+			if !mysqlBgWriteSlotDiffAllowed(ctx, mockDb, ref, getBaseOpts(), colName, role, hasEqualFixedAnchor, varies[k], isSlotNoised(true, k), urv, ulv) {
 				return false
 			}
 		}
@@ -828,7 +890,7 @@ func mysqlBgWriteFixedSlotsFitFromMeta(
 			if quickRejectPlainInt(colName, role, hasEqualFixedAnchor, varies[k], rs, ls) {
 				return false
 			}
-			if !mysqlBgWriteSlotDiffAllowed(ctx, mockDb, ref, getBaseOpts(), colName, role, hasEqualFixedAnchor, varies[k], rs, ls) {
+			if !mysqlBgWriteSlotDiffAllowed(ctx, mockDb, ref, getBaseOpts(), colName, role, hasEqualFixedAnchor, varies[k], isSlotNoised(false, k), rs, ls) {
 				return false
 			}
 		}
@@ -854,19 +916,12 @@ func mysqlBgWriteFixedSlotsFit(
 	liveSQL string,
 	liveStatementParams int,
 	outside []*models.Mock,
+	cands []*models.Mock,
 ) bool {
 	if len(outside) < 2 || req.Header == nil {
 		return false
 	}
 	ref := outside[0]
-	allVary := func(varies []bool) bool {
-		for _, v := range varies {
-			if !v {
-				return false
-			}
-		}
-		return len(varies) > 0
-	}
 	switch req.Header.Type {
 	case comQuery:
 		liveShape := extractQueryShape(liveSQL)
@@ -879,6 +934,7 @@ func mysqlBgWriteFixedSlotsFit(
 		}
 		firstVals := make([]string, n)
 		varies := make([]bool, n)
+		slotNoised := make([]bool, n)
 		haveFirst := false
 		for _, m := range outside {
 			rs := extractQueryShape(queryMockSQL(m))
@@ -888,18 +944,22 @@ func mysqlBgWriteFixedSlotsFit(
 			if !haveFirst {
 				copy(firstVals, rs.literals)
 				haveFirst = true
-				continue
-			}
-			for k := 0; k < n; k++ {
-				if rs.literals[k] != firstVals[k] {
-					varies[k] = true
+			} else {
+				for k := 0; k < n; k++ {
+					if rs.literals[k] != firstVals[k] {
+						varies[k] = true
+					}
 				}
 			}
-			if allVary(varies) {
-				break
+			if len(m.Spec.ReqBodyNoise) > 0 {
+				for k := 0; k < n; k++ {
+					if !slotNoised[k] && mysqlMockSlotMarkedNoise(m, true, k) {
+						slotNoised[k] = true
+					}
+				}
 			}
 		}
-		return mysqlBgWriteFixedSlotsFitFromMeta(ctx, mockDb, req, liveSQL, liveStatementParams, ref, firstVals, nil, varies, haveFirst)
+		return mysqlBgWriteFixedSlotsFitFromMeta(ctx, mockDb, req, liveSQL, liveStatementParams, ref, firstVals, nil, varies, slotNoised, cands, haveFirst)
 
 	case comStmtExecute:
 		actExec, _ := req.Message.(*mysql.StmtExecutePacket)
@@ -913,6 +973,7 @@ func mysqlBgWriteFixedSlotsFit(
 		}
 		firstParams := make([]mysql.Parameter, n)
 		varies := make([]bool, n)
+		slotNoised := make([]bool, n)
 		haveFirst := false
 		for _, m := range outside {
 			var expExec *mysql.StmtExecutePacket
@@ -932,18 +993,22 @@ func mysqlBgWriteFixedSlotsFit(
 			if !haveFirst {
 				copy(firstParams, rp)
 				haveFirst = true
-				continue
-			}
-			for k := 0; k < n; k++ {
-				if !sameMySQLParamExact(rp[k], firstParams[k], false) {
-					varies[k] = true
+			} else {
+				for k := 0; k < n; k++ {
+					if !sameMySQLParamExact(rp[k], firstParams[k], false) {
+						varies[k] = true
+					}
 				}
 			}
-			if allVary(varies) {
-				break
+			if len(m.Spec.ReqBodyNoise) > 0 {
+				for k := 0; k < n; k++ {
+					if !slotNoised[k] && mysqlMockSlotMarkedNoise(m, false, k) {
+						slotNoised[k] = true
+					}
+				}
 			}
 		}
-		return mysqlBgWriteFixedSlotsFitFromMeta(ctx, mockDb, req, liveSQL, liveStatementParams, ref, nil, firstParams, varies, haveFirst)
+		return mysqlBgWriteFixedSlotsFitFromMeta(ctx, mockDb, req, liveSQL, liveStatementParams, ref, nil, firstParams, varies, slotNoised, cands, haveFirst)
 	}
 	return true
 }
@@ -1003,7 +1068,7 @@ func pickMySQLInTestBackgroundWrite(
 			if !mysqlMockMatchesLiveWHO(mockDb, shapeMeta.ref, decodeCtx) || !shapeMeta.allEqualOK {
 				return nil, false
 			}
-			if !mysqlBgWriteFixedSlotsFitFromMeta(ctx, mockDb, req, liveSQL, liveStatementParams, shapeMeta.ref, shapeMeta.firstVals, shapeMeta.firstParams, shapeMeta.varies, shapeMeta.haveFirst) {
+			if !mysqlBgWriteFixedSlotsFitFromMeta(ctx, mockDb, req, liveSQL, liveStatementParams, shapeMeta.ref, shapeMeta.firstVals, shapeMeta.firstParams, shapeMeta.varies, shapeMeta.slotNoised, cands, shapeMeta.haveFirst) {
 				return nil, false
 			}
 		}
@@ -1081,7 +1146,7 @@ func pickMySQLInTestBackgroundWrite(
 			return nil, false
 		}
 	}
-	if !mysqlBgWriteFixedSlotsFit(ctx, mockDb, req, liveSQL, liveStatementParams, outside) {
+	if !mysqlBgWriteFixedSlotsFit(ctx, mockDb, req, liveSQL, liveStatementParams, outside, cands) {
 		return nil, false
 	}
 

@@ -4042,26 +4042,62 @@ func mysqlRespIsPlainOKNoData(resp *mysql.Response) bool {
 	return ok && okp != nil && okp.LastInsertID == 0
 }
 
-// mysqlCandsHaveOutsideSameBareOK reports whether cands contains at least one
-// non-own (outside/background) recording returning the exact same bare-OK
-// receipt as resp (same AffectedRows and Info, LastInsertID == 0). This
-// distinguishes background renewal/heartbeat loops from own-test-only writes
-// or writes with distinct receipt info strings.
-func mysqlCandsHaveOutsideSameBareOK(cands []*models.Mock, testsOwn func(*models.Mock) bool, resp *mysql.Response) bool {
-	if resp == nil || len(cands) == 0 {
+// mysqlHasSameBareOKForRepeat reports whether cands (counting both unspent
+// own-test recordings and outside recordings) or the staging's outside
+// background write index contains a recording returning the exact same bare-OK
+// receipt as resp (same AffectedRows and Info, LastInsertID == 0). This allows
+// repeated identical datetime-with-seconds bare-OK renewals/heartbeats within
+// an open test while keeping own-test-only single-recording writes and writes
+// with distinct receipt info strings refused.
+func mysqlHasSameBareOKForRepeat(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	req mysql.Request,
+	liveSQL string,
+	cands []*models.Mock,
+	testsOwn func(*models.Mock) bool,
+	resp *mysql.Response,
+) bool {
+	if resp == nil {
 		return false
 	}
 	okRef, ok := resp.Message.(*mysql.OKPacket)
 	if !ok || okRef == nil || okRef.LastInsertID != 0 {
 		return false
 	}
+	sameBareOK := func(cm *models.Mock) bool {
+		if cm == nil {
+			return false
+		}
+		okC, isOK := mysqlPureOKReceipt(cm)
+		return isOK && okC != nil &&
+			okC.LastInsertID == 0 && okC.AffectedRows == okRef.AffectedRows && okC.Info == okRef.Info
+	}
+	sg, hasSG := mockDb.(integrations.StagingGenerations)
 	for _, cm := range cands {
-		if cm == nil || (testsOwn != nil && testsOwn(cm)) {
+		if cm == nil {
 			continue
 		}
-		if okC, isOK := mysqlPureOKReceipt(cm); isOK && okC != nil &&
-			okC.LastInsertID == 0 && okC.AffectedRows == okRef.AffectedRows && okC.Info == okRef.Info {
+		if testsOwn != nil && testsOwn(cm) {
+			if hasSG && cm.Name != "" && sg.MockSpent(cm.Name) {
+				continue
+			}
+		}
+		if sameBareOK(cm) {
 			return true
+		}
+	}
+	if mockDb != nil {
+		if shapeKey, okShape := mysqlWriteShapeOfLive(req, liveSQL, -1); okShape {
+			if idx := getMySQLBgWriteIndex(mockDb); idx != nil {
+				if byShape := idx.ensureBuilt(ctx, mockDb, nil); len(byShape[shapeKey]) > 0 {
+					for _, om := range byShape[shapeKey] {
+						if sameBareOK(om) {
+							return true
+						}
+					}
+				}
+			}
 		}
 	}
 	return false
