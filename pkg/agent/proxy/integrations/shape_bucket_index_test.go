@@ -1572,9 +1572,10 @@ func TestShapeBucketIndex_1001Pairs_VolatileBesideKnownSafePosition(t *testing.T
 							"v": vol.recVal,
 							"s": safe.recVal + "-other",
 						})
-						if safe.name == "number" {
+						switch safe.name {
+						case "number":
 							recB.Spec.Metadata["s"] = "200"
-						} else if safe.name == "second_known_uuid" {
+						case "second_known_uuid":
 							recB.Spec.Metadata["s"] = "7c9e6679-7425-40de-944b-e07fc1f90ae7"
 						}
 						mocks := []*models.Mock{recA, recB}
@@ -2131,5 +2132,411 @@ func TestShapeBucketIndex_UndecidedPrefixDoesNotShiftDateSlots(t *testing.T) {
 	if posIST < 0 || posUTC < 0 || posIST >= posUTC {
 		t.Fatalf("undecided prefix shifted date slots: m-ist-28 at %d, m-utc-27 at %d (want m-ist-28 before m-utc-27)",
 			posIST, posUTC)
+	}
+}
+
+// TestShapeBucketIndex_RefuseUnclearDropsOnMixedUUID verifies that mixing a
+// VerdictUnclear token (e.g. "Order#1") with a UUID on the same slot disables
+// posUnclearRefusable in BOTH recording orders and both read/write shapes.
+func TestShapeBucketIndex_RefuseUnclearDropsOnMixedUUID(t *testing.T) {
+	recTS := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	uuidRec := "550e8400-e29b-41d4-a716-446655440000"
+	uuidLive := "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+
+	cases := []struct {
+		name    string
+		isWrite bool
+		first   string
+		second  string
+	}{
+		{name: "read_unclear_then_uuid", isWrite: false, first: "Order#1", second: uuidRec},
+		{name: "read_uuid_then_unclear", isWrite: false, first: uuidRec, second: "Order#1"},
+		{name: "write_unclear_then_uuid", isWrite: true, first: "Order#1", second: uuidRec},
+		{name: "write_uuid_then_unclear", isWrite: true, first: uuidRec, second: "Order#1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mocks := []*models.Mock{
+				makeTestRecMock("m-0", recTS, map[string]string{"v": tc.first}),
+				makeTestRecMock("m-1", recTS.Add(time.Second), map[string]string{"v": tc.second}),
+			}
+			db := newShapeBucketTestDB(mocks)
+			idx, _, err := GetOrBuildShapeBucketIndex(context.Background(), db, ShapeBucketConfig{
+				Kind:    models.HTTP,
+				IsWrite: tc.isWrite,
+				Shape:   "mixed-unclear-uuid-" + tc.name,
+				Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
+					for _, m := range mocks {
+						if !visit(m) {
+							break
+						}
+					}
+					return nil
+				},
+				Extract: func(m *models.Mock) ShapeBucketExtracted {
+					return ShapeBucketExtracted{
+						Slots:         []ShapeBucketSlot{{FieldName: "v", Value: m.Spec.Metadata["v"]}},
+						AnswerHasData: true,
+						LoginHash:     1,
+					}
+				},
+			})
+			if err != nil || !idx.Complete {
+				t.Fatalf("build failed: %v", err)
+			}
+			if idx.posUnclearRefusable != nil && idx.posUnclearRefusable[0] {
+				t.Fatalf("posUnclearRefusable[0] must be false when slot mixes VerdictUnclear and UUID")
+			}
+			for _, liveVal := range []string{"Order#2", uuidLive} {
+				q := idx.Query([]ShapeBucketSlot{{FieldName: "v", Value: liveVal}}, ShapeBucketQueryOpts{
+					Now:           recTS,
+					LoginHash:     1,
+					RefuseUnclear: ShapeBucketRefuseUnclearAlways,
+				})
+				if q.NeverRecorded {
+					t.Fatalf("mixed unclear+UUID slot falsely refused %q under RefuseUnclearAlways: %+v", liveVal, q)
+				}
+			}
+		})
+	}
+}
+
+// TestShapeBucketIndex_RefuseUnknownUUIDBareIDOnlyAndMultiSlot verifies that
+// RefuseUnknownUUID enforces bare-ID-only on BOTH recorded and live slots,
+// ignores unsafe field names, and handles multi-UUID empty intersections in
+// both len(ranges)==0 and len(ranges)>0 paths without false refusals.
+func TestShapeBucketIndex_RefuseUnknownUUIDBareIDOnlyAndMultiSlot(t *testing.T) {
+	recTS := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	uA := "550e8400-e29b-41d4-a716-446655440000"
+	uB := "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+	uX := "f47ac10b-58cc-4372-a567-0e02b2c3d479"
+	uY := "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"
+	uNew := "1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed"
+
+	buildIdx := func(t *testing.T, shape string, mocks []*models.Mock, extract func(*models.Mock) ShapeBucketExtracted) *ShapeBucketIndex {
+		t.Helper()
+		db := newShapeBucketTestDB(mocks)
+		idx, _, err := GetOrBuildShapeBucketIndex(context.Background(), db, ShapeBucketConfig{
+			Kind:    models.HTTP,
+			IsWrite: true,
+			Shape:   shape,
+			Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
+				for _, m := range mocks {
+					if !visit(m) {
+						break
+					}
+				}
+				return nil
+			},
+			Extract: extract,
+		})
+		if err != nil || !idx.Complete {
+			t.Fatalf("build %s failed: %v", shape, err)
+		}
+		return idx
+	}
+
+	t.Run("wrapped_rec_never_refuses", func(t *testing.T) {
+		mocks := []*models.Mock{
+			makeTestRecMock("m-0", recTS, map[string]string{"id": "sess:" + uA}),
+		}
+		idx := buildIdx(t, "wrapped-rec", mocks, func(m *models.Mock) ShapeBucketExtracted {
+			return ShapeBucketExtracted{
+				Slots:         []ShapeBucketSlot{{FieldName: "id", Value: m.Spec.Metadata["id"]}},
+				AnswerHasData: true,
+				LoginHash:     1,
+			}
+		})
+		for _, liveVal := range []string{"sess:" + uNew, uNew} {
+			q := idx.Query([]ShapeBucketSlot{{FieldName: "id", Value: liveVal}}, ShapeBucketQueryOpts{
+				Now:               recTS,
+				LoginHash:         1,
+				RefuseUnknownUUID: true,
+			})
+			if q.NeverRecorded {
+				t.Fatalf("wrapped recorded ID falsely refused live %q", liveVal)
+			}
+		}
+	})
+
+	t.Run("bare_rec_wrapped_live_never_refuses", func(t *testing.T) {
+		mocks := []*models.Mock{
+			makeTestRecMock("m-0", recTS, map[string]string{"id": uA}),
+		}
+		idx := buildIdx(t, "bare-rec-wrapped-live", mocks, func(m *models.Mock) ShapeBucketExtracted {
+			return ShapeBucketExtracted{
+				Slots:         []ShapeBucketSlot{{FieldName: "id", Value: m.Spec.Metadata["id"]}},
+				AnswerHasData: true,
+				LoginHash:     1,
+			}
+		})
+		q := idx.Query([]ShapeBucketSlot{{FieldName: "id", Value: "sess:" + uNew}}, ShapeBucketQueryOpts{
+			Now:               recTS,
+			LoginHash:         1,
+			RefuseUnknownUUID: true,
+		})
+		if q.NeverRecorded {
+			t.Fatalf("wrapped live ID falsely refused against bare recorded UUID")
+		}
+	})
+
+	t.Run("mixed_bare_and_plain_rec_never_refuses", func(t *testing.T) {
+		mocks := []*models.Mock{
+			makeTestRecMock("m-0", recTS, map[string]string{"id": uA}),
+			makeTestRecMock("m-1", recTS.Add(time.Second), map[string]string{"id": "alice"}),
+		}
+		idx := buildIdx(t, "mixed-bare-plain", mocks, func(m *models.Mock) ShapeBucketExtracted {
+			return ShapeBucketExtracted{
+				Slots:         []ShapeBucketSlot{{FieldName: "id", Value: m.Spec.Metadata["id"]}},
+				AnswerHasData: true,
+				LoginHash:     1,
+			}
+		})
+		q := idx.Query([]ShapeBucketSlot{{FieldName: "id", Value: uNew}}, ShapeBucketQueryOpts{
+			Now:               recTS,
+			LoginHash:         1,
+			RefuseUnknownUUID: true,
+		})
+		if q.NeverRecorded {
+			t.Fatalf("mixed bare UUID + plain slot falsely refused unknown UUID")
+		}
+	})
+
+	t.Run("unsafe_field_rec_never_refuses", func(t *testing.T) {
+		mocks := []*models.Mock{
+			makeTestRecMock("m-0", recTS, map[string]string{"request_id": uA}),
+		}
+		idx := buildIdx(t, "unsafe-field-rec", mocks, func(m *models.Mock) ShapeBucketExtracted {
+			return ShapeBucketExtracted{
+				Slots:         []ShapeBucketSlot{{FieldName: "request_id", Value: m.Spec.Metadata["request_id"]}},
+				AnswerHasData: true,
+				LoginHash:     1,
+			}
+		})
+		q := idx.Query([]ShapeBucketSlot{{FieldName: "request_id", Value: uNew}}, ShapeBucketQueryOpts{
+			Now:               recTS,
+			LoginHash:         1,
+			RefuseUnknownUUID: true,
+		})
+		if q.NeverRecorded {
+			t.Fatalf("unsafe field request_id falsely refused unknown UUID")
+		}
+	})
+
+	t.Run("no_safe_ranges_two_bare_uuids_empty_intersect_refuses", func(t *testing.T) {
+		mocks := []*models.Mock{
+			makeTestRecMock("m-0", recTS, map[string]string{"u1": uA, "u2": uX}),
+			makeTestRecMock("m-1", recTS.Add(time.Second), map[string]string{"u1": uB, "u2": uY}),
+		}
+		idx := buildIdx(t, "two-bare-no-ranges", mocks, func(m *models.Mock) ShapeBucketExtracted {
+			return ShapeBucketExtracted{
+				Slots: []ShapeBucketSlot{
+					{FieldName: "u1", Value: m.Spec.Metadata["u1"]},
+					{FieldName: "u2", Value: m.Spec.Metadata["u2"]},
+				},
+				AnswerHasData: true,
+				LoginHash:     1,
+			}
+		})
+		live := []ShapeBucketSlot{
+			{FieldName: "u1", Value: uA},
+			{FieldName: "u2", Value: uY},
+		}
+		qRefuse := idx.Query(live, ShapeBucketQueryOpts{
+			Now:               recTS,
+			LoginHash:         1,
+			RefuseUnknownUUID: true,
+		})
+		if !qRefuse.NeverRecorded {
+			t.Fatalf("expected NeverRecorded=true for disjoint bare UUID pair under RefuseUnknownUUID, got %+v", qRefuse)
+		}
+		qAllow := idx.Query(live, ShapeBucketQueryOpts{
+			Now:               recTS,
+			LoginHash:         1,
+			RefuseUnknownUUID: false,
+		})
+		if qAllow.NeverRecorded {
+			t.Fatalf("expected NeverRecorded=false when RefuseUnknownUUID is false, got %+v", qAllow)
+		}
+	})
+
+	t.Run("no_safe_ranges_bare_plus_unsafe_narrows_without_refusal", func(t *testing.T) {
+		mocks := []*models.Mock{
+			makeTestRecMock("m-0", recTS, map[string]string{"u1": uA, "trace_id": uX}),
+			makeTestRecMock("m-1", recTS.Add(time.Second), map[string]string{"u1": uB, "trace_id": uY}),
+		}
+		idx := buildIdx(t, "bare-plus-unsafe-no-ranges", mocks, func(m *models.Mock) ShapeBucketExtracted {
+			return ShapeBucketExtracted{
+				Slots: []ShapeBucketSlot{
+					{FieldName: "u1", Value: m.Spec.Metadata["u1"]},
+					{FieldName: "trace_id", Value: m.Spec.Metadata["trace_id"]},
+				},
+				AnswerHasData: true,
+				LoginHash:     1,
+			}
+		})
+		q := idx.Query([]ShapeBucketSlot{
+			{FieldName: "u1", Value: uA},
+			{FieldName: "trace_id", Value: uY},
+		}, ShapeBucketQueryOpts{
+			Now:               recTS,
+			LoginHash:         1,
+			RefuseUnknownUUID: true,
+		})
+		if q.NeverRecorded || len(q.Candidates) != 1 || idx.RecName(q.Candidates[0]) != "m-0" {
+			t.Fatalf("expected narrow to m-0 when only trace_id differs, got %+v", q)
+		}
+	})
+
+	t.Run("with_safe_range_wrapped_uuid_never_refuses_bare_uuid_refuses", func(t *testing.T) {
+		mocksWrap := []*models.Mock{
+			makeTestRecMock("w-0", recTS, map[string]string{"s": "100", "sess": "sess:" + uA}),
+			makeTestRecMock("w-1", recTS.Add(time.Second), map[string]string{"s": "200", "sess": "sess:" + uB}),
+		}
+		idxWrap := buildIdx(t, "safe-plus-wrapped", mocksWrap, func(m *models.Mock) ShapeBucketExtracted {
+			return ShapeBucketExtracted{
+				Slots: []ShapeBucketSlot{
+					{FieldName: "s", Value: m.Spec.Metadata["s"]},
+					{FieldName: "sess", Value: m.Spec.Metadata["sess"]},
+				},
+				AnswerHasData: true,
+				LoginHash:     1,
+			}
+		})
+		qWrap := idxWrap.Query([]ShapeBucketSlot{
+			{FieldName: "s", Value: "100"},
+			{FieldName: "sess", Value: "sess:" + uB},
+		}, ShapeBucketQueryOpts{
+			Now:               recTS,
+			LoginHash:         1,
+			RefuseUnknownUUID: true,
+		})
+		if qWrap.NeverRecorded || len(qWrap.Candidates) != 1 || idxWrap.RecName(qWrap.Candidates[0]) != "w-0" {
+			t.Fatalf("safe+wrapped falsely refused or failed to return w-0: %+v", qWrap)
+		}
+
+		mocksBare := []*models.Mock{
+			makeTestRecMock("b-0", recTS, map[string]string{"s": "100", "u": uA}),
+			makeTestRecMock("b-1", recTS.Add(time.Second), map[string]string{"s": "200", "u": uB}),
+		}
+		idxBare := buildIdx(t, "safe-plus-bare", mocksBare, func(m *models.Mock) ShapeBucketExtracted {
+			return ShapeBucketExtracted{
+				Slots: []ShapeBucketSlot{
+					{FieldName: "s", Value: m.Spec.Metadata["s"]},
+					{FieldName: "u", Value: m.Spec.Metadata["u"]},
+				},
+				AnswerHasData: true,
+				LoginHash:     1,
+			}
+		})
+		qBare := idxBare.Query([]ShapeBucketSlot{
+			{FieldName: "s", Value: "100"},
+			{FieldName: "u", Value: uB},
+		}, ShapeBucketQueryOpts{
+			Now:               recTS,
+			LoginHash:         1,
+			RefuseUnknownUUID: true,
+		})
+		if !qBare.NeverRecorded {
+			t.Fatalf("expected NeverRecorded=true for safe+bare mismatch under RefuseUnknownUUID, got %+v", qBare)
+		}
+	})
+
+	t.Run("owned_by_open_test_disables_refuse_unknown_uuid", func(t *testing.T) {
+		mocks := []*models.Mock{
+			makeTestRecMock("m-0", recTS, map[string]string{"id": uA}),
+		}
+		idx := buildIdx(t, "owned-by-open-test", mocks, func(m *models.Mock) ShapeBucketExtracted {
+			return ShapeBucketExtracted{
+				Slots:         []ShapeBucketSlot{{FieldName: "id", Value: m.Spec.Metadata["id"]}},
+				AnswerHasData: true,
+				Flags:         ShapeBucketRecOwnedByOpenTest,
+				LoginHash:     1,
+			}
+		})
+		if !idx.HasOwnedByOpenTest {
+			t.Fatalf("expected idx.HasOwnedByOpenTest=true")
+		}
+		q := idx.Query([]ShapeBucketSlot{{FieldName: "id", Value: uNew}}, ShapeBucketQueryOpts{
+			Now:               recTS,
+			LoginHash:         1,
+			RefuseUnknownUUID: true,
+		})
+		if q.NeverRecorded {
+			t.Fatalf("HasOwnedByOpenTest=true falsely refused unknown UUID: %+v", q)
+		}
+	})
+}
+
+// TestShapeBucketIndex_RefuseUnclearRespectsD1R2RuntimeAndWrappedIDs verifies
+// that RefuseUnclear uses classifyShapeBucketSlot (D1 R2 single source of
+// truth) on live values and never returns NeverRecorded for runtime numeric
+// fields (expires_in, pid), 14-digit compact datetimes, fractional epochs, or
+// both-side wrapped UUIDs.
+func TestShapeBucketIndex_RefuseUnclearRespectsD1R2RuntimeAndWrappedIDs(t *testing.T) {
+	recTS := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	uNew := "1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed"
+
+	mocks := []*models.Mock{
+		makeTestRecMock("m-0", recTS, map[string]string{"val": "Order#1"}),
+	}
+	db := newShapeBucketTestDB(mocks)
+	idx, _, err := GetOrBuildShapeBucketIndex(context.Background(), db, ShapeBucketConfig{
+		Kind:    models.HTTP,
+		IsWrite: true,
+		Shape:   "refuse-unclear-d1r2-runtime",
+		Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
+			for _, m := range mocks {
+				if !visit(m) {
+					break
+				}
+			}
+			return nil
+		},
+		Extract: func(m *models.Mock) ShapeBucketExtracted {
+			return ShapeBucketExtracted{
+				Slots:         []ShapeBucketSlot{{FieldName: "val", Value: m.Spec.Metadata["val"]}},
+				AnswerHasData: true,
+				LoginHash:     1,
+			}
+		},
+	})
+	if err != nil || !idx.Complete {
+		t.Fatalf("build failed: %v", err)
+	}
+	if idx.posUnclearRefusable == nil || !idx.posUnclearRefusable[0] {
+		t.Fatalf("expected posUnclearRefusable[0]=true for Order#1 cohort")
+	}
+
+	// Control: another non-AppMinted VerdictUnclear value MUST refuse.
+	qCtrl := idx.Query([]ShapeBucketSlot{{FieldName: "val", Value: "Order#2"}}, ShapeBucketQueryOpts{
+		Now:           recTS,
+		LoginHash:     1,
+		RefuseUnclear: ShapeBucketRefuseUnclearAlways,
+	})
+	if !qCtrl.NeverRecorded {
+		t.Fatalf("expected Order#2 to refuse under RefuseUnclearAlways, got %+v", qCtrl)
+	}
+
+	// Runtime/clock/AppMinted/wrapped-ID live values MUST NEVER refuse.
+	nonRefusable := []ShapeBucketSlot{
+		{FieldName: "expires_in", Value: "3597"},
+		{FieldName: "pid", Value: "4242"},
+		{FieldName: "val", Value: "20261228103045"},
+		{FieldName: "val", Value: "1798436000.123"},
+		{FieldName: "val", Value: "/orders/" + uNew + "/items"},
+		{FieldName: "val", Value: "{" + uNew + "}"},
+		{FieldName: "val", Value: "sess:" + uNew},
+		{FieldName: "val", Value: uNew},
+	}
+	for _, sl := range nonRefusable {
+		q := idx.Query([]ShapeBucketSlot{sl}, ShapeBucketQueryOpts{
+			Now:           recTS,
+			LoginHash:     1,
+			RefuseUnclear: ShapeBucketRefuseUnclearAlways,
+		})
+		if q.NeverRecorded {
+			t.Fatalf("RefuseUnclearAlways falsely refused %s=%q: %+v", sl.FieldName, sl.Value, q)
+		}
 	}
 }
