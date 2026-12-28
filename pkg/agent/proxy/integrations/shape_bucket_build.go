@@ -345,6 +345,7 @@ type shapeBucketInFlight struct {
 type shapeBucketStore struct {
 	mu            sync.Mutex
 	hooked        bool
+	scopeReader   DynamicScopeKeyReader
 	recGen        uint64
 	stageEpoch    uint64
 	rulesGen      uint64
@@ -361,8 +362,10 @@ func getShapeBucketStore(base MockMemDb) *shapeBucketStore {
 	if base == nil {
 		return nil
 	}
+	sr, _ := base.(DynamicScopeKeyReader)
 	raw, kept := Keep(base, shapeBucketStoreSlot{}, func() any {
 		return &shapeBucketStore{
+			scopeReader:   sr,
 			maxTotalBytes: DefaultShapeBucketMaxTotalBytes,
 			entries:       make(map[shapeBucketStoreKey]*shapeBucketStoreEntry),
 			inFlight:      make(map[shapeBucketStoreKey]*shapeBucketInFlight),
@@ -391,6 +394,13 @@ func getShapeBucketStore(base MockMemDb) *shapeBucketStore {
 		})
 	}
 	return st
+}
+
+func (st *shapeBucketStore) currentScopeKey() (string, bool) {
+	if st == nil || st.scopeReader == nil {
+		return "", false
+	}
+	return st.scopeReader.DynamicScopeKey(), true
 }
 
 func (st *shapeBucketStore) clearAll() {

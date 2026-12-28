@@ -127,6 +127,11 @@ type shapeBucketIndexClaimState struct {
 	spentBits    []atomic.Uint64
 	inFlightBits []atomic.Uint64
 
+	scopeMu      sync.Mutex
+	hasScope     bool
+	lastScopeKey string
+	lastScopePtr atomic.Pointer[string]
+
 	waitMu sync.Mutex
 	waitCh chan struct{}
 }
@@ -180,6 +185,12 @@ func (st *shapeBucketIndexClaimState) clearSpent(ri uint32) {
 		if st.spentBits[w].CompareAndSwap(old, old&^bit) {
 			return
 		}
+	}
+}
+
+func (st *shapeBucketIndexClaimState) clearAllSpent() {
+	for i := range st.spentBits {
+		st.spentBits[i].Store(0)
 	}
 }
 
@@ -462,6 +473,57 @@ type shapeBucketRankCall struct {
 // invokes ClockDateZoneRankParsed. Exposed to same-package tests to verify
 // O(distinct dates) evaluation rather than O(recordings * callers).
 var shapeBucketDateRankEvalCount atomic.Int64
+
+func (idx *ShapeBucketIndex) currentScopeKey() (string, bool) {
+	if idx == nil {
+		return "", false
+	}
+	idx.storeMu.Lock()
+	st := idx.store
+	idx.storeMu.Unlock()
+	if st == nil {
+		return "", false
+	}
+	return st.currentScopeKey()
+}
+
+// syncClaimStateScope binds idx's index-wide spent marks to the current test
+// view (DynamicScopeKey). When the test view changes, it clears all stale spent
+// marks and rewinds every cached partition leaf ONCE so recordings freed in a
+// new test are offered immediately even on early Stop/MaxLooks, while repeated
+// claims inside the same test view take a lock-free fast path.
+func (idx *ShapeBucketIndex) syncClaimStateScope(st *shapeBucketIndexClaimState) {
+	if idx == nil || st == nil {
+		return
+	}
+	scopeKey, hasReader := idx.currentScopeKey()
+	if !hasReader {
+		return
+	}
+	if p := st.lastScopePtr.Load(); p != nil && *p == scopeKey {
+		return
+	}
+	st.scopeMu.Lock()
+	if !st.hasScope {
+		st.hasScope = true
+		st.lastScopeKey = scopeKey
+		sk := scopeKey
+		st.lastScopePtr.Store(&sk)
+		st.scopeMu.Unlock()
+		return
+	}
+	if st.lastScopeKey == scopeKey {
+		st.scopeMu.Unlock()
+		return
+	}
+	st.lastScopeKey = scopeKey
+	st.clearAllSpent()
+	idx.rewindAllCachedPartitions()
+	sk := scopeKey
+	st.lastScopePtr.Store(&sk)
+	st.scopeMu.Unlock()
+	st.notifyWaiters()
+}
 
 func (idx *ShapeBucketIndex) getOrInitClaimState() *shapeBucketIndexClaimState {
 	rk := shapeBucketRankKey{kind: shapeBucketRankKeyState}
@@ -1420,6 +1482,7 @@ func (idx *ShapeBucketIndex) ClaimNextOrderedDetailed(
 	}
 
 	st := idx.getOrInitClaimState()
+	idx.syncClaimStateScope(st)
 
 	// Selective unclear-value preference (when RefuseUnclear is off): project
 	// matching posUnclearRefusable recordings onto part.leaves ONCE per
