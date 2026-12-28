@@ -135,13 +135,16 @@ func TestServeWorkerExactly_IncrementalMatchesReachableWorkerWithGiveBackAndRest
 		return entries, order, bg
 	}
 
+	var curOrder []string
+	var curEntries []models.MockEntry
+
 	assertEqual := func(step int, what string) {
 		t.Helper()
 		a.provenMu.Lock()
 		once := onceMembers(a.proven.series, a.proven.once)
 		a.provenMu.Unlock()
 		a.scopeMu.Lock()
-		wantNames, wantReus, wantRules := expectedWorkerLists(a.testWorker, a.testReached, a.testReachAt, a.testBg, once)
+		wantNames, wantReus, wantRules := expectedWorkerLists(curEntries, a.testReached, a.testReachAt, a.testBg, once)
 		a.scopeMu.Unlock()
 
 		mmRef.ServeExactWorkerReusableRules(wantNames, wantReus, wantRules)
@@ -158,8 +161,6 @@ func TestServeWorkerExactly_IncrementalMatchesReachableWorkerWithGiveBackAndRest
 		}
 	}
 
-	var curOrder []string
-	var curEntries []models.MockEntry
 	restage := func(seed int, empty bool) {
 		a.scopeMu.Lock()
 		if empty {
@@ -168,7 +169,7 @@ func TestServeWorkerExactly_IncrementalMatchesReachableWorkerWithGiveBackAndRest
 			curOrder, curEntries = nil, nil
 		} else {
 			entries, order, bg := makeStaging(seed)
-			a.testWorker = entries
+			a.testWorker = compactTestWorkerScope(entries)
 			a.testBg = bg
 			a.forgetReached()
 			a.testOrder = order
@@ -281,7 +282,7 @@ func TestServeWorkerExactly_IncrementalAllocAt12000(t *testing.T) {
 	es := &workerRecorderProxy{MockManager: mm}
 	a := &Agent{}
 	a.scopeMu.Lock()
-	a.testWorker = entries
+	a.testWorker = compactTestWorkerScope(entries)
 	a.testOrder = order
 	a.testOrderAt = make(map[string]int, len(order))
 	for i := len(order) - 1; i >= 0; i-- {
@@ -344,7 +345,7 @@ func TestServeWorkerExactly_ConcurrentSendsSerialized(t *testing.T) {
 	es := &workerRecorderProxy{MockManager: mm}
 	a := &Agent{}
 	a.scopeMu.Lock()
-	a.testWorker = entries
+	a.testWorker = compactTestWorkerScope(entries)
 	a.testOrder = order
 	a.testOrderAt = make(map[string]int, len(order))
 	for i := len(order) - 1; i >= 0; i-- {
