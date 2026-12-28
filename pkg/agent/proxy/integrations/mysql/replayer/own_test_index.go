@@ -1724,6 +1724,10 @@ func tryMySQLOwnTestIndexFastPath(
 		if mysqlBgWordSkeletonBlocksOwnWrite(ctx, mockDb, gate, req, bgCheckSQL, liveStatementParams, decodeCtx, m) {
 			return mysqlFastPathResult{}, false
 		}
+		if mysqlCommandIsWrite(req, decodeCtx) &&
+			!mysqlChangedWriteAllowedBySharedGuard(mockDb, m, true) {
+			return mysqlFastPathResult{}, false
+		}
 
 		// Auth rank check: if this mock has a worse auth rank than
 		// the test's minimum, remember the best fallback and keep scanning for
@@ -2172,6 +2176,9 @@ func tryMySQLOwnTestReorderedFastPath(
 			if idx.isConsumedLocked(m, refused) || isAhead(m) {
 				continue
 			}
+			if !sqlIsReadOnly(sqlText) && !mysqlChangedWriteAllowedBySharedGuard(mockDb, m, true) {
+				continue
+			}
 			if !reorderedMockMatchesExact(m, gate, req.Header.Type, sqlText, liveCanon, actQuery, actExec) {
 				continue
 			}
@@ -2212,6 +2219,9 @@ func tryMySQLOwnTestReorderedFastPath(
 				baseOpts.AppZone = mysqlAppZoneOf(ctx)
 				for _, m := range earlier {
 					if isAhead(m) || !txAgrees(m) || (bound != nil && !onBound(bound, m)) {
+						continue
+					}
+					if !sqlIsReadOnly(sqlText) && !mysqlChangedWriteAllowedBySharedGuard(mockDb, m, true) {
 						continue
 					}
 					if isMySQLMockServedInReplay(mockDb, m.Name) {

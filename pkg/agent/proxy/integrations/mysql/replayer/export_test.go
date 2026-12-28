@@ -513,3 +513,10 @@ func InTestRefusalCacheStatsForTest(db integrations.MockMemDb) (entries int, hit
 	c.mu.Unlock()
 	return entries, c.hits.Load()
 }
+
+// ClaimMySQLOutsideChangedForTest marks mockName as claimed in MySQL's
+// changed-outside-call ledger (the same ledger updated on every changed outside
+// write claim).
+func ClaimMySQLOutsideChangedForTest(db integrations.MockMemDb, mockName string) bool {
+	return claimMySQLOutsideChangedMock(db, mockName)
+}

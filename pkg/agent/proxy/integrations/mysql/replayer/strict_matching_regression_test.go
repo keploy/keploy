@@ -2861,24 +2861,50 @@ func TestMySQL_CallerAddr_10_244_1_5_To_127_0_0_1(t *testing.T) {
 func TestMySQL_OutsideCallClassPreparedAndSkipLocked(t *testing.T) {
 	base := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
 
+	// Idle/empty SKIP LOCKED polls (no delivered rows) classify as
+	// OutsideCallUnknown; delivering SKIP LOCKED responses classify as
+	// OutsideCallWrite via message-delivery detection.
+	setEmptyResultSet := func(m *models.Mock) {
+		m.Spec.MySQLResponses = []mysql.Response{{
+			PacketBundle: mysql.PacketBundle{
+				Header:  &mysql.PacketInfo{Type: "TextResultSet"},
+				Message: &mysql.TextResultSet{},
+			},
+		}}
+		m.TestModeInfo = models.TestModeInfo{Lifetime: models.LifetimePerTest}
+		m.DeriveLifetime()
+	}
+
 	qSkip := mkTestMySQLQueryMock(t, "oc-q-skip", "SELECT id, payload FROM jobs WHERE status = 'pending' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED", "row-1", base, nil, nil)
+	if got := models.ClassifyOutsideCall(qSkip); got != models.OutsideCallWrite {
+		t.Fatalf("COM_QUERY delivering SELECT ... FOR UPDATE SKIP LOCKED = %v, want OutsideCallWrite", got)
+	}
+	setEmptyResultSet(qSkip)
 	if got := models.ClassifyOutsideCall(qSkip); got != models.OutsideCallUnknown {
-		t.Fatalf("COM_QUERY SELECT ... FOR UPDATE SKIP LOCKED = %v, want OutsideCallUnknown", got)
+		t.Fatalf("COM_QUERY empty SELECT ... FOR UPDATE SKIP LOCKED = %v, want OutsideCallUnknown", got)
 	}
 
 	eSkip := mkTestMySQLExecMock(t, "oc-e-skip", "SELECT id, payload FROM jobs WHERE status = ? ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED", []mysql.Parameter{
 		{Type: uint16(mysql.FieldTypeString), Value: "pending"},
 	}, "row-1", base, nil)
+	if got := models.ClassifyOutsideCall(eSkip); got != models.OutsideCallWrite {
+		t.Fatalf("COM_STMT_EXECUTE delivering SELECT ... FOR UPDATE SKIP LOCKED = %v, want OutsideCallWrite", got)
+	}
+	setEmptyResultSet(eSkip)
 	if got := models.ClassifyOutsideCall(eSkip); got != models.OutsideCallUnknown {
-		t.Fatalf("COM_STMT_EXECUTE SELECT ... FOR UPDATE SKIP LOCKED = %v, want OutsideCallUnknown", got)
+		t.Fatalf("COM_STMT_EXECUTE empty SELECT ... FOR UPDATE SKIP LOCKED = %v, want OutsideCallUnknown", got)
 	}
 
 	cteSkipSQL := "WITH pending AS (SELECT id FROM jobs WHERE status = ? ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) SELECT * FROM pending"
 	eCTESkip := mkTestMySQLExecMock(t, "oc-e-cte-skip", cteSkipSQL, []mysql.Parameter{
 		{Type: uint16(mysql.FieldTypeString), Value: "pending"},
 	}, "row-1", base, nil)
+	if got := models.ClassifyOutsideCall(eCTESkip); got != models.OutsideCallWrite {
+		t.Fatalf("COM_STMT_EXECUTE delivering WITH ... FOR UPDATE SKIP LOCKED = %v, want OutsideCallWrite", got)
+	}
+	setEmptyResultSet(eCTESkip)
 	if got := models.ClassifyOutsideCall(eCTESkip); got != models.OutsideCallUnknown {
-		t.Fatalf("COM_STMT_EXECUTE WITH ... FOR UPDATE SKIP LOCKED = %v, want OutsideCallUnknown", got)
+		t.Fatalf("COM_STMT_EXECUTE empty WITH ... FOR UPDATE SKIP LOCKED = %v, want OutsideCallUnknown", got)
 	}
 	qCTESkip := mkTestMySQLQueryMock(t, "oc-q-cte-skip", "WITH d AS (SELECT id FROM jobs WHERE action = 'DELETE') SELECT * FROM d FOR UPDATE", "row-1", base, nil, nil)
 	if got := models.ClassifyOutsideCall(qCTESkip); got != models.OutsideCallUnknown {

@@ -304,6 +304,7 @@ func TestMySQL_DatabaseAndUserRenameInReplay(t *testing.T) {
 		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
 		t.Cleanup(func() { mm.Close() })
 		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return time.Date(2026, 12, 26, 10, 0, 9, 0, time.UTC), true })
 		mm.SetMocksWithWindow(nil, []*models.Mock{hb1, hb2, initM}, recThu.Add(10*time.Second), recThu.Add(20*time.Second))
 		mm.SeedRecordedWindows([]models.TestWindow{{Start: recThu.Add(10 * time.Second), End: recThu.Add(20 * time.Second)}})
 		mm.ServeExactWorker([]string{hb1.Name, hb2.Name, initM.Name})
