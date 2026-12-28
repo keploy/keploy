@@ -5117,7 +5117,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 				if cand == nil || len(cand.Spec.MySQLRequests) == 0 {
 					continue
 				}
-				recQP, _ := cand.Spec.MySQLRequests[0].PacketBundle.Message.(*mysql.QueryPacket)
+				recQP, _ := cand.Spec.MySQLRequests[0].Message.(*mysql.QueryPacket)
 				if recQP == nil {
 					continue
 				}
@@ -5128,7 +5128,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			}
 		}
 		if matchedMock == nil && !openTestOutsidePauseRefused && !writeRepeatRefused &&
-			len(deferredOpenOutQueryCands) > 0 && sameStatementOnly &&
+			len(deferredOpenOutQueryCands) > 0 && sameStatementOnly && !opts.exactOnly &&
 			hasDeferredMaskedQuery &&
 			len(maskedQueryOwnCands) == 0 && !isQueryNoTestExact() {
 			candsToDecide := deferredOpenOutQueryCands
@@ -6063,7 +6063,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 							if cand == nil || len(cand.Spec.MySQLRequests) == 0 {
 								continue
 							}
-							expMsg, _ := cand.Spec.MySQLRequests[0].PacketBundle.Message.(*mysql.StmtExecutePacket)
+							expMsg, _ := cand.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket)
 							if expMsg == nil {
 								continue
 							}
