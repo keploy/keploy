@@ -19,6 +19,16 @@ import (
 	"go.keploy.io/server/v3/pkg/models/mysql"
 )
 
+// Calendar-date zone-match ranks on OutsideWriteDiff. Zero (the unset default)
+// preserves existing recorded-order behavior. Used strictly to ORDER candidates
+// within the same pause/fit group (lowest rank first, then recorded order),
+// never to refuse or move a candidate across groups.
+const (
+	OutsideDateZoneKnown       uint8 = dynamicval.DateZoneRankKnownZone
+	OutsideDateZoneOtherOffset uint8 = dynamicval.DateZoneRankOtherOffset
+	OutsideDateZoneMismatch    uint8 = dynamicval.DateZoneRankMismatch
+)
+
 // OutsideWriteDiff describes one difference observed between a live call and a
 // candidate outside-of-test recording, carrying the dynamicval judge result so
 // every protocol uses one shared definition of "changed".
@@ -27,6 +37,30 @@ type OutsideWriteDiff struct {
 	Kind           dynamicval.Kind
 	MarkedOrMasked bool
 	ListOrderOnly  bool
+	// DateZoneRank orders date-bearing candidates within the same pause/fit
+	// group: 0 = every changed date fits in a known zone (or unset), 1 = fits
+	// only through another timezone offset, 2 = dates do not stand at the same
+	// clock distance. Ordering only; never refuses and never moves groups.
+	DateZoneRank uint8
+}
+
+// OutsideWriteDateZoneRank returns the worst (highest) DateZoneRank across
+// diffs (clamped to 0..2), so a call with multiple changed dates ranks 0 only
+// when every changed date fits in a known zone, 1 when at least one fits only
+// through another offset (and none mismatches), and 2 when any date mismatches.
+// Empty or unset diffs return 0.
+func OutsideWriteDateZoneRank(diffs []OutsideWriteDiff) uint8 {
+	var worst uint8
+	for _, d := range diffs {
+		r := d.DateZoneRank
+		if r > OutsideDateZoneMismatch {
+			r = OutsideDateZoneMismatch
+		}
+		if r > worst {
+			worst = r
+		}
+	}
+	return worst
 }
 
 // IsOutsideWriteDiffChanged reports whether diff counts as a real change for
@@ -523,6 +557,12 @@ type OutsideChangedCallRequest[T any] struct {
 	// (unused fitting recordings in the present pause win first) and never
 	// adds a refusal beyond the full-shape pause rules.
 	Fits func(T) bool
+
+	// CandidateDiffs optionally returns the per-candidate OutsideWriteDiff
+	// slice for ordering candidates within the same pause/fit group by
+	// OutsideWriteDiff.DateZoneRank (lowest first, then recorded order).
+	// When nil, every candidate has rank 0 and selection is identical to today.
+	CandidateDiffs func(T) []OutsideWriteDiff
 
 	// AnswerKind optionally identifies the protocol kind so the shared guard
 	// applies the canonical per-kind server-receipt field list when deciding
@@ -1220,45 +1260,53 @@ type OutsidePauseCollector[T any] struct {
 	hasLater        bool
 	racedTick       bool
 
-	hasPresent      bool
-	oldestPresent   T
-	oldestPresentMk *models.Mock
-	oldestPresentAt time.Time
+	hasPresent        bool
+	oldestPresent     T
+	oldestPresentMk   *models.Mock
+	oldestPresentAt   time.Time
+	oldestPresentRank uint8
 
-	hasPresentFit      bool
-	oldestPresentFit   T
-	oldestPresentFitMk *models.Mock
-	oldestPresentFitAt time.Time
+	hasPresentFit        bool
+	oldestPresentFit     T
+	oldestPresentFitMk   *models.Mock
+	oldestPresentFitAt   time.Time
+	oldestPresentFitRank uint8
 
-	hasPresentEq      bool
-	oldestPresentEq   T
-	oldestPresentEqMk *models.Mock
-	oldestPresentEqAt time.Time
+	hasPresentEq        bool
+	oldestPresentEq     T
+	oldestPresentEqMk   *models.Mock
+	oldestPresentEqAt   time.Time
+	oldestPresentEqRank uint8
 
-	hasPresentFitEq      bool
-	oldestPresentFitEq   T
-	oldestPresentFitEqMk *models.Mock
-	oldestPresentFitEqAt time.Time
+	hasPresentFitEq        bool
+	oldestPresentFitEq     T
+	oldestPresentFitEqMk   *models.Mock
+	oldestPresentFitEqAt   time.Time
+	oldestPresentFitEqRank uint8
 
-	hasAnyUnused      bool
-	oldestAnyUnused   T
-	oldestAnyUnusedMk *models.Mock
-	oldestAnyUnusedAt time.Time
+	hasAnyUnused        bool
+	oldestAnyUnused     T
+	oldestAnyUnusedMk   *models.Mock
+	oldestAnyUnusedAt   time.Time
+	oldestAnyUnusedRank uint8
 
-	hasAnyUnusedFit      bool
-	oldestAnyUnusedFit   T
-	oldestAnyUnusedFitMk *models.Mock
-	oldestAnyUnusedFitAt time.Time
+	hasAnyUnusedFit        bool
+	oldestAnyUnusedFit     T
+	oldestAnyUnusedFitMk   *models.Mock
+	oldestAnyUnusedFitAt   time.Time
+	oldestAnyUnusedFitRank uint8
 
-	hasAnyUnusedEq      bool
-	oldestAnyUnusedEq   T
-	oldestAnyUnusedEqMk *models.Mock
-	oldestAnyUnusedEqAt time.Time
+	hasAnyUnusedEq        bool
+	oldestAnyUnusedEq     T
+	oldestAnyUnusedEqMk   *models.Mock
+	oldestAnyUnusedEqAt   time.Time
+	oldestAnyUnusedEqRank uint8
 
-	hasAnyUnusedFitEq      bool
-	oldestAnyUnusedFitEq   T
-	oldestAnyUnusedFitEqMk *models.Mock
-	oldestAnyUnusedFitEqAt time.Time
+	hasAnyUnusedFitEq        bool
+	oldestAnyUnusedFitEq     T
+	oldestAnyUnusedFitEqMk   *models.Mock
+	oldestAnyUnusedFitEqAt   time.Time
+	oldestAnyUnusedFitEqRank uint8
 
 	hasAnyFitInShape bool
 }
@@ -1434,6 +1482,11 @@ func (c *OutsidePauseCollector[T]) Add(cand T) {
 		return
 	}
 
+	var rank uint8
+	if c.req.CandidateDiffs != nil {
+		rank = OutsideWriteDateZoneRank(c.req.CandidateDiffs(cand))
+	}
+
 	at := models.PlaceOf(mk)
 	recPause := -1
 	placed := false
@@ -1457,33 +1510,37 @@ func (c *OutsidePauseCollector[T]) Add(cand T) {
 			isPresent = true
 		}
 	}
-	if !c.hasAnyUnusedEq || earlierRecording(at, mk.Name, c.oldestAnyUnusedEqAt, c.oldestAnyUnusedEqMk.Name) {
+	if !c.hasAnyUnusedEq || betterPauseCandidate(rank, at, mk.Name, c.oldestAnyUnusedEqRank, c.oldestAnyUnusedEqAt, c.oldestAnyUnusedEqMk.Name) {
 		c.hasAnyUnusedEq = true
 		c.oldestAnyUnusedEq = cand
 		c.oldestAnyUnusedEqMk = mk
 		c.oldestAnyUnusedEqAt = at
+		c.oldestAnyUnusedEqRank = rank
 	}
 	if isPresent {
-		if !c.hasPresentEq || earlierRecording(at, mk.Name, c.oldestPresentEqAt, c.oldestPresentEqMk.Name) {
+		if !c.hasPresentEq || betterPauseCandidate(rank, at, mk.Name, c.oldestPresentEqRank, c.oldestPresentEqAt, c.oldestPresentEqMk.Name) {
 			c.hasPresentEq = true
 			c.oldestPresentEq = cand
 			c.oldestPresentEqMk = mk
 			c.oldestPresentEqAt = at
+			c.oldestPresentEqRank = rank
 		}
 	}
 	if fits {
-		if !c.hasAnyUnusedFitEq || earlierRecording(at, mk.Name, c.oldestAnyUnusedFitEqAt, c.oldestAnyUnusedFitEqMk.Name) {
+		if !c.hasAnyUnusedFitEq || betterPauseCandidate(rank, at, mk.Name, c.oldestAnyUnusedFitEqRank, c.oldestAnyUnusedFitEqAt, c.oldestAnyUnusedFitEqMk.Name) {
 			c.hasAnyUnusedFitEq = true
 			c.oldestAnyUnusedFitEq = cand
 			c.oldestAnyUnusedFitEqMk = mk
 			c.oldestAnyUnusedFitEqAt = at
+			c.oldestAnyUnusedFitEqRank = rank
 		}
 		if isPresent {
-			if !c.hasPresentFitEq || earlierRecording(at, mk.Name, c.oldestPresentFitEqAt, c.oldestPresentFitEqMk.Name) {
+			if !c.hasPresentFitEq || betterPauseCandidate(rank, at, mk.Name, c.oldestPresentFitEqRank, c.oldestPresentFitEqAt, c.oldestPresentFitEqMk.Name) {
 				c.hasPresentFitEq = true
 				c.oldestPresentFitEq = cand
 				c.oldestPresentFitEqMk = mk
 				c.oldestPresentFitEqAt = at
+				c.oldestPresentFitEqRank = rank
 			}
 		}
 	}
@@ -1493,18 +1550,20 @@ func (c *OutsidePauseCollector[T]) Add(cand T) {
 		return
 	}
 
-	if !c.hasAnyUnused || earlierRecording(at, mk.Name, c.oldestAnyUnusedAt, c.oldestAnyUnusedMk.Name) {
+	if !c.hasAnyUnused || betterPauseCandidate(rank, at, mk.Name, c.oldestAnyUnusedRank, c.oldestAnyUnusedAt, c.oldestAnyUnusedMk.Name) {
 		c.hasAnyUnused = true
 		c.oldestAnyUnused = cand
 		c.oldestAnyUnusedMk = mk
 		c.oldestAnyUnusedAt = at
+		c.oldestAnyUnusedRank = rank
 	}
 	if fits {
-		if !c.hasAnyUnusedFit || earlierRecording(at, mk.Name, c.oldestAnyUnusedFitAt, c.oldestAnyUnusedFitMk.Name) {
+		if !c.hasAnyUnusedFit || betterPauseCandidate(rank, at, mk.Name, c.oldestAnyUnusedFitRank, c.oldestAnyUnusedFitAt, c.oldestAnyUnusedFitMk.Name) {
 			c.hasAnyUnusedFit = true
 			c.oldestAnyUnusedFit = cand
 			c.oldestAnyUnusedFitMk = mk
 			c.oldestAnyUnusedFitAt = at
+			c.oldestAnyUnusedFitRank = rank
 		}
 	}
 
@@ -1519,18 +1578,20 @@ func (c *OutsidePauseCollector[T]) Add(cand T) {
 			recordTrackedEarlier(&c.earlierFit, &c.earlierFitOver, entry)
 		}
 	case recPause == c.curPause:
-		if !c.hasPresent || earlierRecording(at, mk.Name, c.oldestPresentAt, c.oldestPresentMk.Name) {
+		if !c.hasPresent || betterPauseCandidate(rank, at, mk.Name, c.oldestPresentRank, c.oldestPresentAt, c.oldestPresentMk.Name) {
 			c.hasPresent = true
 			c.oldestPresent = cand
 			c.oldestPresentMk = mk
 			c.oldestPresentAt = at
+			c.oldestPresentRank = rank
 		}
 		if fits {
-			if !c.hasPresentFit || earlierRecording(at, mk.Name, c.oldestPresentFitAt, c.oldestPresentFitMk.Name) {
+			if !c.hasPresentFit || betterPauseCandidate(rank, at, mk.Name, c.oldestPresentFitRank, c.oldestPresentFitAt, c.oldestPresentFitMk.Name) {
 				c.hasPresentFit = true
 				c.oldestPresentFit = cand
 				c.oldestPresentFitMk = mk
 				c.oldestPresentFitAt = at
+				c.oldestPresentFitRank = rank
 			}
 		}
 	default:
@@ -1575,6 +1636,13 @@ func recordTrackedEarlier[T any](dst *[]trackedEarlierMock[T], overflow *bool, e
 // other goroutines, signaling streaming callers to re-stream once.
 func (c *OutsidePauseCollector[T]) RacedTick() bool {
 	return c != nil && c.racedTick
+}
+
+func betterPauseCandidate(rankA uint8, atA time.Time, nameA string, rankB uint8, atB time.Time, nameB string) bool {
+	if rankA != rankB {
+		return rankA < rankB
+	}
+	return earlierRecording(atA, nameA, atB, nameB)
 }
 
 func earlierRecording(atA time.Time, nameA string, atB time.Time, nameB string) bool {
