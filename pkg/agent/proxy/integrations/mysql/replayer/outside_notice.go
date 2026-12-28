@@ -1403,11 +1403,23 @@ func (c *mysqlSessionShapeCache) dropAll() {
 // pool on every miss. The snapshot belongs strictly to openTestName (never
 // shared across tests) and is dropped on AtViewEnd and WhenRestaged.
 func getMySQLSessionShapeSnapshot(db integrations.MockMemDb, openTestName string) *mysqlOutsideSnapshot {
-	if db == nil || openTestName == "" {
+	if db == nil || openTestName == "" || integrations.OwnRepeat(db) {
 		return nil
 	}
 	gen, hasGen := integrations.SharedGenerationOf(db, models.MySQL)
+	var fallbackGen uint64
 	canCache := hasGen && (gen.View != 0 || gen.Store != 0)
+	if !canCache {
+		if sg, okSG := db.(integrations.StructuralStagingGenerationReader); okSG {
+			if _, okVE := db.(integrations.ViewEnd); okVE {
+				fallbackGen = sg.StructuralStagingGeneration()
+				if fallbackGen != 0 {
+					gen = integrations.SharedGen{Store: fallbackGen}
+					canCache = true
+				}
+			}
+		}
+	}
 	var cache *mysqlSessionShapeCache
 	if canCache {
 		if kept, ok := integrations.Keep(db, mysqlSessionShapeCacheSlot{}, func() any {
@@ -1496,7 +1508,15 @@ func getMySQLSessionShapeSnapshot(db integrations.MockMemDb, openTestName string
 	}
 	snap := buildMySQLOutsideSnapshot(sess, nil, false, nil)
 	if cache != nil && canCache {
-		if afterGen, afterOK := integrations.SharedGenerationOf(db, models.MySQL); afterOK && afterGen == gen {
+		afterSame := false
+		if hasGen {
+			if afterGen, afterOK := integrations.SharedGenerationOf(db, models.MySQL); afterOK && afterGen == gen {
+				afterSame = true
+			}
+		} else if sg, okSG := db.(integrations.StructuralStagingGenerationReader); okSG && sg.StructuralStagingGeneration() == fallbackGen {
+			afterSame = true
+		}
+		if afterSame {
 			cache.mu.Lock()
 			if cache.hooked[openTestName] {
 				if cache.byTest == nil {

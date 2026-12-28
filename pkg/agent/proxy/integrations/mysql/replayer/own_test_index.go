@@ -3473,6 +3473,9 @@ func mysqlPhraseLiveOpts(mockDb integrations.MockMemDb, colOpts dynamicval.Optio
 	pOpts := integrations.DynamicValOptions(srcDb, colOpts.RecordedAt)
 	pOpts.FieldName = colOpts.FieldName
 	pOpts.RecordedAt = colOpts.RecordedAt
+	if pOpts.AppZone == nil {
+		pOpts.AppZone = colOpts.AppZone
+	}
 	if pOpts.Now.IsZero() {
 		pOpts.Now = colOpts.Now
 	}
