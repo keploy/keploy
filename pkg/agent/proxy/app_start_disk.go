@@ -740,7 +740,7 @@ func (m *MockManager) rangeAppStartByKeysIn(v *exactView, kind models.Kind, keys
 		if hasReusable && v.isReusableWorkerMock(mk) {
 			return false
 		}
-		return isLaterPauseAtCutoffFast(mk, startCutoff, hasSessionCalls, hasStagedAtStaging, hasCarryOver)
+		return isLaterPauseAtCutoffWithAck(mk, startCutoff, hasSessionCalls, hasStagedAtStaging, hasCarryOver, v.allowsAppStartNoDataAck(mk))
 	}
 	// Fast path: when every recording of the set is indexed in diskSrc
 	// (the common disk-spilled case, including 100k resident between-tests
@@ -753,7 +753,8 @@ func (m *MockManager) rangeAppStartByKeysIn(v *exactView, kind models.Kind, keys
 		}
 		admittedGen := st.admittedGen.Load()
 		useFast := !bootEarlyStopDisabled.Load()
-		canCache := useFast && len(cleanKeys) <= 4 && (!hasReusable || (v != nil && v.viewID != 0))
+		needsViewID := hasReusable || kind == "" || kind == models.HTTP || kind == models.HTTP2
+		canCache := useFast && len(cleanKeys) <= 4 && (!needsViewID || (v != nil && v.viewID != 0))
 		var cacheKey appStartDiskKeyCacheKey
 		var probeCache *appStartDiskKeyCache
 		if canCache {
@@ -769,7 +770,7 @@ func (m *MockManager) rangeAppStartByKeysIn(v *exactView, kind models.Kind, keys
 				cacheKey.startCutoffSec = startCutoff.Unix()
 				cacheKey.startCutoffNSec = int32(startCutoff.Nanosecond())
 			}
-			if hasReusable && v != nil {
+			if needsViewID && v != nil {
 				cacheKey.reusableViewID = v.viewID
 			}
 			cached, hit, claimCache, claimedProbe := m.lookupOrClaimAppStartDiskKeyCache(epoch, setGen, admittedGen, cacheKey)
