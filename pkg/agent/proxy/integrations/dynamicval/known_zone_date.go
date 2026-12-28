@@ -75,13 +75,18 @@ func parseCalendarDayPair(recVal, liveVal string) (time.Time, time.Time, bool) {
 }
 
 // SameClockDateInKnownZones reports whether recVal and liveVal stand at the
-// exact same calendar-day distance in at least one known clock zone (UTC,
-// local, recording zone, replay Now zone, learned AppZone, or each side's own
-// explicit zone). Non-day timestamps and non-date strings return true.
+// exact same calendar-day distance in the application's own known time zone
+// (opts.AppZone). Non-day timestamps and non-date strings return true.
 //
-// Used strictly to ORDER known-zone matches ahead of phantom IANA-offset
-// matches (INBOX 04:10 #3, INBOX 05:18 #2), never to refuse an unlearned
-// cross-midnight timezone such as an app in +05:30 beside a UTC agent.
+// When opts.AppZone is nil (the application's zone is unknown), it never
+// assumes the agent's UTC or local zone ahead of the application's real zone:
+// any pair that satisfies SameClockDistance returns true so callers preserve
+// recorded order (as without date-zone ordering), while mismatches return
+// false.
+//
+// Used strictly to ORDER known-zone matches ahead of other-offset matches,
+// never to refuse an unlearned cross-midnight timezone such as an app in
+// +05:30 beside a UTC agent.
 func SameClockDateInKnownZones(recVal, liveVal string, opts Options) bool {
 	if opts.RecordedAt.IsZero() || opts.Now.IsZero() {
 		return true
@@ -90,29 +95,21 @@ func SameClockDateInKnownZones(recVal, liveVal string, opts Options) bool {
 	if !ok {
 		return true
 	}
-	sameIn := func(loc *time.Location) bool {
-		if loc == nil {
-			return false
-		}
-		ry, rm, rd := opts.RecordedAt.In(loc).Date()
-		ny, nm, nd := opts.Now.In(loc).Date()
-		return lt.Sub(time.Date(ny, nm, nd, 0, 0, 0, 0, time.UTC)) ==
-			rt.Sub(time.Date(ry, rm, rd, 0, 0, 0, 0, time.UTC))
+	if opts.AppZone == nil {
+		return SameClockDistance(recVal, liveVal, opts)
 	}
-	if sameIn(time.UTC) || sameIn(time.Local) || sameIn(opts.RecordedAt.Location()) || sameIn(opts.Now.Location()) || sameIn(opts.AppZone) {
-		return true
-	}
-	ry, rm, rd := opts.RecordedAt.Date()
-	ny, nm, nd := opts.Now.Date()
+	ry, rm, rd := opts.RecordedAt.In(opts.AppZone).Date()
+	ny, nm, nd := opts.Now.In(opts.AppZone).Date()
 	return lt.Sub(time.Date(ny, nm, nd, 0, 0, 0, 0, time.UTC)) ==
 		rt.Sub(time.Date(ry, rm, rd, 0, 0, 0, 0, time.UTC))
 }
 
 // ClockDateZoneRank classifies a pair of values into the 3-tier ordering rank:
-//   - DateZoneRankKnownZone (0): non-day pair, missing clocks, or same calendar
-//     day distance in a known clock zone (UTC, Local, RecordedAt, Now, AppZone).
-//   - DateZoneRankOtherOffset (1): fits SameClockDistance only via another
-//     timezone offset (e.g. phantom UTC+13:45 or unlearned +05:30 across midnight).
+//   - DateZoneRankKnownZone (0): non-day pair, missing clocks, same calendar
+//     day distance in opts.AppZone, or SameClockDistance fit when opts.AppZone
+//     is unknown (nil, preserving recorded order).
+//   - DateZoneRankOtherOffset (1): opts.AppZone is known and the pair fits
+//     SameClockDistance only via another timezone offset.
 //   - DateZoneRankMismatch (2): both are calendar-day tokens that do not stand
 //     at the same clock distance in any timezone.
 func ClockDateZoneRank(recVal, liveVal string, opts Options) uint8 {

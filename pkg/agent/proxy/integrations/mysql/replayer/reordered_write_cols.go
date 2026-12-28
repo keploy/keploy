@@ -18,7 +18,6 @@ import (
 	_ "go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/vitesslog"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
-	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
 	"go.uber.org/zap"
@@ -2699,10 +2698,7 @@ func parseMySQLTimeOfDay(s string) (t time.Time, hasTZ bool, isTopOfHour bool, o
 }
 
 func mysqlAppZoneOf(ctx context.Context) *time.Location {
-	if pz := learn.ProcZoneOf(ctx); pz.Loc != nil {
-		return pz.Loc
-	}
-	return nil
+	return integrations.AppZoneOf(ctx)
 }
 
 func mysqlClockOffsetDelta(rec, live string, recAt, now time.Time) (delta time.Duration, isFullTime bool, topOfHour bool, bothFuture bool, hasTZ bool, ok bool) {
