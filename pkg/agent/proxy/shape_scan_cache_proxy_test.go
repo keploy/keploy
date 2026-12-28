@@ -1010,3 +1010,140 @@ func TestRunSharedShapeScan_DirectScanMidMoveReportsCompleteFalse(t *testing.T) 
 		}
 	})
 }
+
+// TestRunSharedShapeScan_StructuralKeySurvivesSequentialServedMarksAndAdmit
+// verifies that with UseStructuralOutsideRevision: true, 20 sequential served
+// calls (each triggering AdmitServedMock's bumpRevisionKind +
+// bumpOutsidePoolAdmitKind and real held.DeleteFilteredMock's bumpWindowOrder)
+// through real MockManager + HoldToRound reuse ONE shared scan (scans == 1),
+// while a non-structural caller still invalidates, a real restage invalidates
+// the structural bucket, and late/restaged held views still bypass / report
+// Complete=false on mid-scan restage.
+func TestRunSharedShapeScan_StructuralKeySurvivesSequentialServedMarksAndAdmit(t *testing.T) {
+	t0 := time.Date(2026, 12, 28, 5, 0, 0, 0, time.UTC)
+
+	const nServed = 20
+	mocks := make([]*models.Mock, 0, nServed)
+	names := make([]string, 0, nServed)
+	for i := 0; i < nServed; i++ {
+		ts := t0.Add(20*time.Second + time.Duration(i)*time.Millisecond)
+		m := &models.Mock{
+			Name: fmt.Sprintf("h2-seq-%02d", i),
+			Kind: models.HTTP2,
+			Spec: models.MockSpec{
+				HTTP2Req:         &models.HTTP2Req{Method: "POST", URL: "/orders", Body: fmt.Sprintf(`{"n":%d}`, i)},
+				HTTP2Resp:        &models.HTTP2Resp{StatusCode: 200, Body: fmt.Sprintf(`{"ok":%d}`, i)},
+				ReqTimestampMock: ts,
+				ResTimestampMock: ts.Add(time.Millisecond),
+			},
+			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest},
+		}
+		mocks = append(mocks, m)
+		names = append(names, m.Name)
+	}
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SetExactMatching(true)
+	mm.ResetForReplaySession()
+	mm.ArmSetFence()
+	mm.SeedRecordedWindows([]models.TestWindow{
+		{TestCase: "test-1", Start: t0.Add(5 * time.Second), End: t0.Add(10 * time.Second)},
+		{TestCase: "test-2", Start: t0.Add(30 * time.Second), End: t0.Add(35 * time.Second)},
+	})
+	mm.SetMocksWithWindow(mocks, nil, models.BaseTime, t0.Add(time.Hour))
+	// Enter Pause 1 (after test-1) so served marks exercise real outside-test
+	// windowUsed + AdmitServedMock bumps without app-start keep reordering.
+	mm.ServeExactTest("test-1", nil)
+	mm.ReleaseExactTest("test-1", t0.Add(11*time.Second))
+	mm.ServeExactPool(models.PoolKeyNone, names)
+
+	key := integrations.ShapeScanKey{Kind: models.HTTP2, SubKind: 30, Shape: "POST /orders"}
+	limStruct := integrations.ShapeScanLimits{UseStructuralOutsideRevision: true}
+	limFull := integrations.ShapeScanLimits{UseStructuralOutsideRevision: false}
+
+	var structScans atomic.Int32
+	var fullScans atomic.Int32
+
+	// Warm a non-structural caller first to verify it STILL invalidates.
+	rF1, hF1, eF1 := integrations.RunSharedShapeScan(context.Background(), mm, key, limFull, func(_ context.Context, emit func(string, int64) bool) error {
+		fullScans.Add(1)
+		emit("full-v1", 128)
+		return nil
+	})
+	if eF1 != nil || hF1 || !rF1.Complete {
+		t.Fatalf("full warm failed: res=%+v hit=%v err=%v", rF1, hF1, eF1)
+	}
+
+	// 20 sequential served calls through real HoldToRound views:
+	// each call runs RunSharedShapeScan(UseStructuralOutsideRevision: true),
+	// then triggers AdmitServedMock's bumps + real held.DeleteFilteredMock.
+	for i := 0; i < nServed; i++ {
+		held, rel := mm.HoldToRound(mm.MarkCallRound())
+		res, hit, err := integrations.RunSharedShapeScan(
+			context.Background(),
+			held,
+			key,
+			limStruct,
+			func(_ context.Context, emit func(string, int64) bool) error {
+				structScans.Add(1)
+				emit("struct-v1", 128)
+				return nil
+			},
+		)
+		if err != nil || !res.Complete || len(res.Items) != 1 || res.Items[0] != "struct-v1" {
+			rel()
+			t.Fatalf("seq call %d scan failed: res=%+v hit=%v err=%v", i, res, hit, err)
+		}
+		if i > 0 && !hit {
+			rel()
+			t.Fatalf("seq call %d missed structural shared scan after prior served mark (scans=%d, want 1)", i, structScans.Load())
+		}
+		// Simulate AdmitServedMock (bumpRevisionKind + bumpOutsidePoolAdmitKind)
+		// plus real served mark (DeleteFilteredMock -> bumpWindowOrder).
+		mm.bumpRevisionKind(models.HTTP2)
+		mm.bumpOutsidePoolAdmitKind(models.HTTP2)
+		_ = held.DeleteFilteredMock(*mocks[i])
+		rel()
+	}
+	if got := structScans.Load(); got != 1 {
+		t.Fatalf("20 sequential served calls ran %d structural scans, want 1", got)
+	}
+
+	// Non-structural caller MUST still invalidate after the served/admit bumps.
+	rF2, hF2, eF2 := integrations.RunSharedShapeScan(context.Background(), mm, key, limFull, func(_ context.Context, emit func(string, int64) bool) error {
+		fullScans.Add(1)
+		emit("full-v2", 128)
+		return nil
+	})
+	if eF2 != nil || hF2 || len(rF2.Items) != 1 || rF2.Items[0] != "full-v2" || fullScans.Load() != 2 {
+		t.Fatalf("non-structural caller must invalidate on served/admit: res=%+v hit=%v err=%v scans=%d", rF2, hF2, eF2, fullScans.Load())
+	}
+
+	// Real restage MUST invalidate the structural bucket.
+	mm.SetMocksWithWindow(mocks, nil, models.BaseTime, t0.Add(2*time.Hour))
+	mm.ServeExactPool(models.PoolKeyNone, names)
+	heldPost, relPost := mm.HoldToRound(mm.MarkCallRound())
+	defer relPost()
+	rS2, hS2, eS2 := integrations.RunSharedShapeScan(context.Background(), heldPost, key, limStruct, func(_ context.Context, emit func(string, int64) bool) error {
+		structScans.Add(1)
+		emit("struct-after-restage", 128)
+		return nil
+	})
+	if eS2 != nil || hS2 || !rS2.Complete || len(rS2.Items) != 1 || rS2.Items[0] != "struct-after-restage" || structScans.Load() != 2 {
+		t.Fatalf("real restage must invalidate structural bucket: res=%+v hit=%v err=%v scans=%d", rS2, hS2, eS2, structScans.Load())
+	}
+
+	// Late heldScope from before test-2 opens MUST bypass without wiping warm
+	// cache, and if restaged mid-scan MUST report Complete=false.
+	lateHeld, relLate := mm.HoldToRound(mm.MarkCallRound())
+	defer relLate()
+	mm.ServeExactTest("test-2", nil)
+	rLate, hLate, eLate := integrations.RunSharedShapeScan(context.Background(), lateHeld, key, limStruct, func(_ context.Context, _ func(string, int64) bool) error {
+		mm.SetMocksWithWindow(mocks, nil, models.BaseTime, t0.Add(3*time.Hour))
+		return nil
+	})
+	if eLate != nil || hLate || rLate.Complete {
+		t.Fatalf("late structural direct scan restaged mid-scan: res=%+v hit=%v err=%v (want hit=false Complete=false)", rLate, hLate, eLate)
+	}
+}

@@ -1897,6 +1897,8 @@ func (m *MockManager) OutsidePoolStructuralRevision(kind models.Kind) uint64 {
 
 var _ integrations.OutsidePoolStructuralRevisionReader = (*MockManager)(nil)
 
+func (m *MockManager) StructuralStagingGeneration() uint64 { return m.stagingEpoch.Load() }
+
 // OutsidePoolRevision implements integrations.OutsidePoolRevisionReader:
 // returns a monotonic non-zero revision for kind that advances when
 // recordings of kind (or all kinds) are staged/added, restored, an
