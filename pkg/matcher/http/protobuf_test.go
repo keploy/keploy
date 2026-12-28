@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/protocolbuffers/protoscope"
+	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
@@ -282,6 +283,79 @@ func TestMatch_ProtobufTooLargeToReport(t *testing.T) {
 		pass, res := Match(&models.TestCase{HTTPResp: answer(pbType, rec)}, &live, nil, false, compareAll, zap.NewNop(), false)
 		if d := res.BodyResult[0].FieldDiff; pass == compareAll || (d != nil) != compareAll {
 			t.Errorf("compareAll %v: passed %v with %v", compareAll, pass, d)
+		}
+	}
+}
+
+// A report shows a protobuf body as text, on each side that has one.
+func TestProtobufText(t *testing.T) {
+	const cartText = "1: {\"cart-42\"}\n2: {\n  1: {\"ITEM-9\"}\n  2: 200\n}\n3: 1798114469\n4: 9.5  # 0x4023000000000000i64\n5: {\"a\"}\n5: {\"b\"}"
+	rec := message(t, cart)
+	ask := func(contentType, body string) models.HTTPReq {
+		return models.HTTPReq{Header: map[string]string{"Content-Type": contentType}, Body: body}
+	}
+	kept := ask(pbType, "")
+	kept.BodyUndecoded, kept.BodyRaw = true, []byte(message(t, `2: 200`))
+	zipped := ask(pbType, "")
+	zipped.Header["Content-Encoding"] = "gzip"
+	gz, err := pkg.Compress(zap.NewNop(), "gzip", kept.BodyRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zipped.BodyUndecoded, zipped.BodyRaw = true, gz
+	lowerCase := zipped
+	lowerCase.Header = map[string]string{"content-type": pbType, "content-encoding": "gzip"}
+	unzipped := ask(pbType, message(t, `2: 200`))
+	unzipped.Header["Content-Encoding"] = "gzip"
+	torn := zipped
+	torn.BodyRaw = gz[:4]
+	unread := ask(pbType, "")
+	unread.Header["Content-Encoding"] = "snappy"
+	unread.BodyUndecoded, unread.BodyRaw = true, kept.BodyRaw
+	big := message(t, `1: {"`+strings.Repeat("x", maxReportedBytes)+`"}`)
+	deep := message(t, strings.Repeat("1: {", 40)+strings.Repeat("1: 1 ", 20_000)+strings.Repeat("}", 40))
+	jsonAnswer := answer("application/json", `{"error":"x"}`)
+
+	for name, r := range map[string]struct {
+		req       models.HTTPReq
+		rec, live models.HTTPResp
+		want      *models.ProtobufText
+	}{
+		"the same answer": {rec: answer(pbType, rec), live: answer(pbType, rec),
+			want: &models.ProtobufText{Expected: cartText, Actual: cartText}},
+		"the same answer, its fields in no order": {rec: answer(pbType, message(t, `5: 2 5: 1 1: 3`)), live: answer(pbType, message(t, `5: 2 5: 1 1: 3`)),
+			want: &models.ProtobufText{Expected: "1: 3\n5: 2\n5: 1", Actual: "1: 3\n5: 2\n5: 1"}},
+		"a changed value": {rec: answer(pbType, rec), live: answer(pbType, message(t, strings.Replace(cart, "200", "201", 1))),
+			want: &models.ProtobufText{Expected: cartText, Actual: strings.Replace(cartText, "200", "201", 1)}},
+		"fields in another order": {rec: answer(pbType, rec),
+			live: answer(pbType, message(t, `5: {"a"} 5: {"b"} 4: 9.5 3: 1798114469 2: {2: 200 1: {"ITEM-9"}} 1: {"cart-42"}`)),
+			want: &models.ProtobufText{Expected: cartText, Actual: cartText}},
+		"a repeated field in another order": {rec: answer(pbType, message(t, `5: 1 5: 2`)), live: answer(pbType, message(t, `5: 2 5: 1`)),
+			want: &models.ProtobufText{Expected: "5: 1\n5: 2", Actual: "5: 2\n5: 1"}},
+		"the same bytes, of another type":               {rec: answer("application/octet-stream", rec), live: answer(pbType, rec), want: &models.ProtobufText{Actual: cartText}},
+		"the same bytes, no longer said to be protobuf": {rec: answer(pbType, rec), live: answer("application/octet-stream", rec), want: &models.ProtobufText{Expected: cartText}},
+		"an answer of another type":                     {rec: answer(pbType, rec), live: jsonAnswer, want: &models.ProtobufText{Expected: cartText}},
+		"a recording of another type":                   {rec: jsonAnswer, live: answer(pbType, rec), want: &models.ProtobufText{Actual: cartText}},
+		"U+FFFD in the app's own text": {rec: answer(pbType, message(t, "1: {\"\uFFFD\"} 2: 1")), live: answer(pbType, message(t, "1: {\"\uFFFD\"} 2: 2")),
+			want: &models.ProtobufText{Expected: "1: {\"\uFFFD\"}\n2: 1", Actual: "1: {\"\uFFFD\"}\n2: 2"}},
+		"a recording that lost bytes": {rec: answer(pbType, throughJSON(t, message(t, `1: 255`))), live: answer(pbType, message(t, `1: 255`)),
+			want: &models.ProtobufText{Actual: "1: 255"}},
+		"a request":                      {req: ask(pbType, message(t, `1: {"a"}`)), want: &models.ProtobufText{Request: `1: {"a"}`}},
+		"a request kept as its bytes":    {req: kept, want: &models.ProtobufText{Request: "2: 200"}},
+		"a compressed request":           {req: zipped, want: &models.ProtobufText{Request: "2: 200"}},
+		"its headers in lower case":      {req: lowerCase, want: &models.ProtobufText{Request: "2: 200"}},
+		"one keploy decompressed":        {req: unzipped, want: &models.ProtobufText{Request: "2: 200"}},
+		"a compressed request, cut":      {req: torn},
+		"an encoding keploy cannot read": {req: unread},
+		"a request that is no message":   {req: ask(pbType, "<html>")},
+		"a request of another type":      {req: ask("application/octet-stream", rec)},
+		"a body too large to read":       {rec: answer(pbType, big), live: answer(pbType, big)},
+		"a small body whose text is not": {rec: answer(pbType, deep), live: answer(pbType, message(t, `1: 1`)), want: &models.ProtobufText{Actual: "1: 1"}},
+		"a request that lost bytes":      {req: ask(pbType, throughJSON(t, rec))},
+		"no protobuf":                    {req: ask("application/json", "{}"), rec: jsonAnswer, live: jsonAnswer},
+	} {
+		if got := ProtobufText(&r.req, &r.rec, &r.live); !reflect.DeepEqual(got, r.want) {
+			t.Errorf("%s:\n got %+v\nwant %+v", name, got, r.want)
 		}
 	}
 }

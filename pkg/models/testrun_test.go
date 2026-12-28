@@ -246,3 +246,53 @@ func TestTheNextStepShapesTheRunsOfAFieldsPath(t *testing.T) {
 		t.Errorf("AdviceLogText = %q; want %q", got, want)
 	}
 }
+
+// A report shows each protobuf body that has a text by that text, and any
+// other as it is; the result it came from keeps its bytes.
+func TestWithProtobufText(t *testing.T) {
+	result := func(text *ProtobufText) TestResult {
+		return TestResult{
+			Req: HTTPReq{Method: "POST", BodyRaw: []byte("\x08\xc9\x01"), BodyUndecoded: true},
+			Res: HTTPResp{StatusCode: 200, Body: "\x08\xca\x01", BodyRaw: []byte("\x08\xca\x01"), BodyUndecoded: true},
+			Result: Result{ProtobufText: text, BodyResult: []BodyResult{
+				{Type: Protobuf, Expected: "\x08\xc8\x01", Actual: "\x08\xca\x01", FieldDiff: &FieldDiff{Changed: []string{"1"}}},
+				{Type: Plain, Expected: "Frame 1", Actual: "Frame 2"},
+			}},
+		}
+	}
+	whole := result(&ProtobufText{Request: "1: 201", Expected: "1: 200", Actual: "1: 202"})
+	got := whole.WithProtobufText()
+	want := result(whole.Result.ProtobufText)
+	want.Req.Body, want.Req.BodyRaw, want.Req.BodyUndecoded = "1: 201", nil, false
+	want.Res.Body, want.Res.BodyRaw, want.Res.BodyUndecoded = "1: 202", nil, false
+	want.Result.BodyResult[0].Expected, want.Result.BodyResult[0].Actual = "1: 200", "1: 202"
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got %+v\nwant %+v", got, want)
+	}
+	if !reflect.DeepEqual(whole, result(whole.Result.ProtobufText)) {
+		t.Errorf("the result itself changed: %+v", whole)
+	}
+
+	damaged := result(&ProtobufText{Actual: "1: 202"})
+	if got := damaged.WithProtobufText(); got.Result.BodyResult[0].Expected != "\x08\xc8\x01" || got.Result.BodyResult[0].Actual != "1: 202" || !got.Req.BodyUndecoded {
+		t.Errorf("a body with no text did not stay as it is: %+v", got)
+	}
+	noAnswer := result(&ProtobufText{Request: "1: 201"})
+	noAnswer.Result.BodyResult = nil
+	if got := noAnswer.WithProtobufText(); got.Req.Body != "1: 201" || got.Res.Body != "\x08\xca\x01" || got.Result.BodyResult != nil {
+		t.Errorf("no answer: %+v", got)
+	}
+	if none := result(nil); !reflect.DeepEqual(none.WithProtobufText(), none) {
+		t.Error("a result with no text changed")
+	}
+}
+
+func TestProtobufTextMap(t *testing.T) {
+	whole := &ProtobufText{Request: "a", Expected: "b", Actual: "c"}
+	if got := whole.Map(strings.ToUpper); *got != (ProtobufText{Request: "A", Expected: "B", Actual: "C"}) || whole.Actual != "c" {
+		t.Errorf("got %+v, from %+v", got, whole)
+	}
+	if got := (*ProtobufText)(nil).Map(strings.ToUpper); got != nil {
+		t.Errorf("nil: %+v", got)
+	}
+}
