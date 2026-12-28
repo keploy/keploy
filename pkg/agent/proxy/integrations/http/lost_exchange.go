@@ -88,6 +88,68 @@ func sanitizedExchangeNameFromRawReq(rawReq []byte, fallbackDest string) string 
 	return supervisor.SanitizeHTTPExchangeName(method, host, target)
 }
 
+// oversizedRequestSummary returns "METHOD path" (with query and fragment
+// stripped) when rawReq contains a complete HTTP/1.0 or HTTP/1.1 request line,
+// falling back to a generic description otherwise. Headers, query parameters,
+// and body bytes are never included.
+func oversizedRequestSummary(rawReq []byte) string {
+	const fallback = "HTTP/1 request with oversized header section"
+	if len(rawReq) == 0 {
+		return fallback
+	}
+	head := rawReq
+	if skip := emptyLinesBefore(head); skip > 0 && skip < len(head) {
+		head = head[skip:]
+	}
+	lineEnd := bytes.IndexByte(head, '\n')
+	if lineEnd < 0 {
+		return fallback
+	}
+	reqLine := bytes.TrimRight(head[:lineEnd], "\r")
+	if len(reqLine) > maxRequestLineScan {
+		reqLine = reqLine[:maxRequestLineScan]
+	}
+	sp1 := bytes.IndexByte(reqLine, ' ')
+	if sp1 <= 0 {
+		return fallback
+	}
+	method := string(reqLine[:sp1])
+	afterMethod := reqLine[sp1+1:]
+	sp2 := bytes.IndexByte(afterMethod, ' ')
+	if sp2 <= 0 {
+		return fallback
+	}
+	target := string(afterMethod[:sp2])
+	version := string(afterMethod[sp2+1:])
+	if version != "HTTP/1.1" && version != "HTTP/1.0" {
+		return fallback
+	}
+	for i := 0; i < len(method); i++ {
+		c := method[i]
+		if c < 'A' || c > 'Z' {
+			return fallback
+		}
+	}
+	path := target
+	if idx := strings.IndexAny(path, "?#"); idx >= 0 {
+		path = path[:idx]
+	}
+	if strings.HasPrefix(path, "http://") || strings.HasPrefix(path, "https://") {
+		if restIdx := strings.Index(path, "://"); restIdx >= 0 {
+			rest := path[restIdx+3:]
+			if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+				path = rest[slash:]
+			} else {
+				path = "/"
+			}
+		}
+	}
+	if path == "" {
+		path = "/"
+	}
+	return method + " " + path
+}
+
 func fallbackDestForSession(sess *supervisor.Session) string {
 	if sess == nil {
 		return ""

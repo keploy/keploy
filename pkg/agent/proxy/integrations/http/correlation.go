@@ -37,16 +37,32 @@ func flattenJSONBody(body string) map[string][]string {
 // ignorable) and, on a full match, captures the live value at each correlated
 // path. It returns the matched mock and the bindings (RequestPath -> live
 // value) the response render uses. JSON request bodies only (v1), matching the
+type correlationHit struct {
+	mock     *models.Mock
+	bindings map[string]string
+}
+
 // detector's scope; non-JSON or non-correlated mocks fall through to the normal
 // cascade.
 func (h *HTTP) correlationMatch(liveBody []byte, schemaMatched []*models.Mock, enabled bool) (bool, *models.Mock, map[string]string) {
-	if !enabled || !pkg.IsJSON(liveBody) {
+	hits := h.correlationMatches(liveBody, schemaMatched, enabled)
+	if len(hits) == 0 {
 		return false, nil, nil
+	}
+	return true, hits[0].mock, hits[0].bindings
+}
+
+// correlationMatches returns every mock in schemaMatched that matches liveBody
+// on all non-correlated fields with complete scalar bindings, preserving order.
+func (h *HTTP) correlationMatches(liveBody []byte, schemaMatched []*models.Mock, enabled bool) []correlationHit {
+	if !enabled || !pkg.IsJSON(liveBody) {
+		return nil
 	}
 	liveFlat := flattenJSONBody(string(liveBody))
 	if len(liveFlat) == 0 {
-		return false, nil, nil
+		return nil
 	}
+	var hits []correlationHit
 	for _, m := range schemaMatched {
 		if m == nil || len(m.Spec.Correlations) == 0 || m.Spec.HTTPReq == nil {
 			continue
@@ -94,9 +110,9 @@ func (h *HTTP) correlationMatch(liveBody []byte, schemaMatched []*models.Mock, e
 		if !complete {
 			continue
 		}
-		return true, m, bindings
+		hits = append(hits, correlationHit{mock: m, bindings: bindings})
 	}
-	return false, nil, nil
+	return hits
 }
 
 // nonCorrelatedFieldsMatch reports whether recorded and live flattened JSON

@@ -1732,6 +1732,10 @@ type BodyResult struct {
 	Type     BodyType `json:"type" bson:"type" yaml:"type"`
 	Expected string   `json:"expected" bson:"expected" yaml:"expected"`
 	Actual   string   `json:"actual" bson:"actual" yaml:"actual"`
+	// FieldDiff is which fields of an HTTP protobuf body differ from the
+	// recording. Normal stays the verdict: with test.compareAll off, a body
+	// that differs is Normal and has a FieldDiff. Nil when none differs.
+	FieldDiff *FieldDiff `json:"field_diff,omitempty" bson:"field_diff,omitempty" yaml:"field_diff,omitempty"`
 	// NotCompared marks a row that is not a comparison of the bodies: a
 	// gRPC test case's assertions replaced the comparison, and this row is
 	// their verdict. A learner of noise learns nothing from it. In-process
@@ -1754,6 +1758,58 @@ type BodyResult struct {
 	// written for every test, HTTP ones too, they may name no field of this
 	// message at all. In-process only.
 	UnplacedNoise []string `json:"-" bson:"-" yaml:"-"`
+}
+
+// FieldDiff names the fields of a protobuf body that differ from the
+// recording, by field-number path ("5.9"). It holds no value: a report keeps
+// it where values are masked.
+type FieldDiff struct {
+	Changed     []string `json:"changed,omitempty" bson:"changed,omitempty" yaml:"changed,omitempty"`
+	Added       []string `json:"added,omitempty" bson:"added,omitempty" yaml:"added,omitempty"`
+	Removed     []string `json:"removed,omitempty" bson:"removed,omitempty" yaml:"removed,omitempty"`
+	TypeChanged []string `json:"type_changed,omitempty" bson:"type_changed,omitempty" yaml:"type_changed,omitempty"`
+	// Learnable are the paths a body noise entry may name to excuse a value
+	// that changes on every run.
+	Learnable []string `json:"learnable,omitempty" bson:"learnable,omitempty" yaml:"learnable,omitempty"`
+	// Reordered: only the order of a repeated field's elements differs.
+	Reordered bool `json:"reordered,omitempty" bson:"reordered,omitempty" yaml:"reordered,omitempty"`
+	// RecordingDamaged: the recorded body lost bytes when it was recorded, so
+	// the answer was not compared with it. Recording again fixes it.
+	RecordingDamaged bool `json:"recording_damaged,omitempty" bson:"recording_damaged,omitempty" yaml:"recording_damaged,omitempty"`
+}
+
+// FieldDiff is the protobuf difference the response was not failed on, nil for
+// none.
+func (r Result) FieldDiff() *FieldDiff {
+	for _, b := range r.BodyResult {
+		if b.Normal && b.FieldDiff != nil {
+			return b.FieldDiff
+		}
+	}
+	return nil
+}
+
+// String says the difference in a line, field numbers only.
+func (d *FieldDiff) String() string {
+	if d.RecordingDamaged {
+		return "the recorded body lost bytes when it was recorded, so it was not compared; record again"
+	}
+	var parts []string
+	for _, p := range []struct {
+		fields []string
+		what   string
+	}{{d.Changed, "changed"}, {d.Added, "added"}, {d.Removed, "removed"}, {d.TypeChanged, "of another type"}} {
+		if len(p.fields) > 0 {
+			parts = append(parts, "field "+strings.Join(p.fields, ", ")+" "+p.what)
+		}
+	}
+	if d.Reordered {
+		parts = append(parts, "a repeated field's elements in another order")
+	}
+	if len(parts) == 0 {
+		return "differs"
+	}
+	return strings.Join(parts, "; ")
 }
 
 // NoiseGuard is a noise entry with value patterns that holds a body field

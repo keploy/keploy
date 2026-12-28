@@ -2,6 +2,7 @@ package http
 
 import (
 	"errors"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -25,7 +26,11 @@ func requestPathKeys(m *models.Mock) []string {
 	if !ok {
 		return nil
 	}
-	return []string{pathKey(method, path), idKey(method, path)}
+	keys := []string{pathKey(method, path), idKey(method, path)}
+	if pathHasRedactedSegment(m) {
+		keys = append(keys, redactedPathKey(method, strings.Count(rawURLPathOnly(m.Spec.HTTPReq.URL), "/")))
+	}
+	return keys
 }
 
 // indexedRequest is the method and recorded path of m, an HTTP recording;
@@ -43,6 +48,20 @@ func indexedRequest(m *models.Mock) (string, string, bool) {
 // space.
 func pathKey(method, path string) string {
 	return "p" + method + " " + path
+}
+
+// redactedPathKey indexes HTTP recordings whose URL path contains at least one
+// secret-redacted segment by method and slash count (the segment count matched
+// by pathMatchesModuloRedacted when no urlNoise is configured).
+func redactedPathKey(method string, slashes int) string {
+	return "r" + method + " " + strconv.Itoa(slashes)
+}
+
+// redactedNoiseKey indexes redacted-path HTTP recordings under a urlNoise
+// index by method alone, since a slash-crossing urlNoise pattern may alter
+// segment count.
+func redactedNoiseKey(method string) string {
+	return "r*" + method
 }
 
 // idKey is the key of a request by its method and its path with each segment
@@ -100,7 +119,11 @@ func noiseIndexOf(logger *zap.Logger, urlNoise []string) *integrations.MockIndex
 		if !ok {
 			return nil
 		}
-		return []string{pathKey(method, maskURLNoise(path, res))}
+		keys := []string{pathKey(method, maskURLNoise(path, res))}
+		if pathHasRedactedSegment(m) {
+			keys = append(keys, redactedNoiseKey(method))
+		}
+		return keys
 	}}
 	noiseIndexes.m[cfg] = ix
 	return ix
@@ -176,6 +199,26 @@ func (h *HTTP) keyedLaxRead(input *req, mockDb integrations.MockMemDb, headerNoi
 	livePass1, perTest, err := readRaw(ix, key)
 	if err != nil {
 		return laxRead{}, nil, false
+	}
+	if hasURLRedaction() {
+		redKey := redactedPathKey(method, strings.Count(input.url.EscapedPath(), "/"))
+		if len(urlNoise) > 0 {
+			redKey = redactedNoiseKey(method)
+		}
+		liveRedacted, redactedPerTest, err := readRaw(ix, redKey)
+		if err != nil {
+			return laxRead{}, nil, false
+		}
+		if len(liveRedacted) > 0 {
+			if len(livePass1) == 0 {
+				livePass1, perTest = liveRedacted, redactedPerTest
+			} else {
+				// Both exact/noise and redacted-path candidates exist for this
+				// method; fall back to matchCascade's whole-pool read to preserve
+				// exact pool order and open-at-stop re-arm checks.
+				return laxRead{}, nil, false
+			}
+		}
 	}
 	if shouldHoldOpenAtStopRearmFrom(input, livePass1, headerNoise) {
 		return laxRead{holdRearm: true}, nil, true

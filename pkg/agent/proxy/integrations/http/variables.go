@@ -7,6 +7,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -1306,6 +1307,20 @@ func sameRoute(live, rec reqView, m *models.Mock) bool {
 	}
 	for i := range live.segments {
 		if !declared[i] && live.segments[i] != rec.segments[i] {
+			rSeg, lSeg := rec.segments[i], live.segments[i]
+			if strings.IndexByte(rSeg, '%') >= 0 || strings.IndexByte(lSeg, '%') >= 0 {
+				rDec, rErr := url.PathUnescape(rSeg)
+				lDec, lErr := url.PathUnescape(lSeg)
+				if rErr != nil || lErr != nil {
+					return false
+				}
+				if redactedURLValueMatches(m.Noise, URLRedactionSite{Kind: URLRedactionPathSegment}, rDec, lDec) {
+					continue
+				}
+			}
+			if redactedURLValueMatches(m.Noise, URLRedactionSite{Kind: URLRedactionPathSegment}, rSeg, lSeg) {
+				continue
+			}
 			return false
 		}
 	}
@@ -1337,6 +1352,28 @@ type varStage struct {
 	rest   []*models.Mock
 }
 
+// filterVariableHitsByRedactedURL narrows variablePass hits to the minimum
+// redacted URL slot tier so exact-literal variable mocks always outrank
+// redacted-URL variable mocks. It returns the filtered hits, the matching
+// mocks at that tier, and the minimum redacted slot count.
+func filterVariableHitsByRedactedURL(input *req, hits []*varHit, urlRes []*regexp.Regexp) ([]*varHit, []*models.Mock, int) {
+	hitMocks := make([]*models.Mock, len(hits))
+	for i, hit := range hits {
+		hitMocks[i] = hit.mock
+	}
+	bestMocks, varMinSlots := preferFewerRedactedURLFits(input, hitMocks, urlRes)
+	if len(bestMocks) < len(hits) {
+		filtered := hits[:0:0]
+		for _, hit := range hits {
+			if httpURLRedactedSlots(input, hit.mock, urlRes) == varMinSlots {
+				filtered = append(filtered, hit)
+			}
+		}
+		hits = filtered
+	}
+	return hits, bestMocks, varMinSlots
+}
+
 // variableStage is the variable pass of one attempt to answer a call, under
 // the proven switch, over pool (the store's view the attempt read, in its
 // order), with scope read before pool was fetched: a recording that declares
@@ -1356,6 +1393,26 @@ func (h *HTTP) variableStage(ctx context.Context, input *req, mockDb integration
 		return varStage{}, err
 	}
 	if len(hits) > 0 {
+		if hasURLRedaction() {
+			urlRes := compileURLNoise(h.Logger, urlNoise)
+			var bestMocks []*models.Mock
+			var varMinSlots int
+			hits, bestMocks, varMinSlots = filterVariableHitsByRedactedURL(input, hits, urlRes)
+			if varMinSlots > 0 {
+				if len(rest) > 0 {
+					live := liveDestination(ctx, input)
+					n := h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
+					if restFits, rErr := strictFits(ctx, input, live, filterHTTPPrimary(rest), n, h.verifying()); rErr == nil && len(restFits) > 0 {
+						if _, restMinSlots := preferFewerRedactedURLFits(input, restFits, n.url); restMinSlots < varMinSlots {
+							return varStage{rest: rest}, nil
+						}
+					}
+				}
+				if ambiguousRedactedURLFits(input, bestMocks, urlRes, varMinSlots) {
+					return varStage{}, errAmbiguousRedactedURL
+				}
+			}
+		}
 		hit, commitCursor, answered := h.pickHit(hits, ownedBy(ctx), mockDb, statefulMocks, h.variableMember(ctx, input, scope, headerNoise, userBodyNoise, urlNoise))
 		if answered != nil {
 			return varStage{diag: &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(pool), pool: pool, answered: answered}}, nil

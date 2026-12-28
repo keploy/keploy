@@ -43,6 +43,19 @@ func passThroughEgressDecision(opts models.OutgoingOptions, host string, port ui
 // pools; a recordOne mock is tagged type:config (LifetimeSession) at record
 // time so it lives in the session pool and is never window-filtered.
 func (h *HTTP) serveOnePassThroughMock(mockDb integrations.MockMemDb, input *req, host string, port uint32, queryKeys []string) []byte {
+	m := h.findPassThroughMock(mockDb, input, host, port, queryKeys)
+	if m == nil {
+		return nil
+	}
+	if out, err := h.buildMockResponseBytes(m); err == nil {
+		return out
+	}
+	return nil
+}
+
+// findPassThroughMock selects the hydrated representative mock for a
+// pass-through endpoint without copying its body into a flat wire buffer.
+func (h *HTTP) findPassThroughMock(mockDb integrations.MockMemDb, input *req, host string, port uint32, queryKeys []string) *models.Mock {
 	if mockDb == nil || input == nil || input.url == nil {
 		return nil
 	}
@@ -55,7 +68,7 @@ func (h *HTTP) serveOnePassThroughMock(mockDb integrations.MockMemDb, input *req
 		_ = integrations.EnsureWindowCohort(mockDb, models.HTTP, ptWinKeys...)
 	}
 	var fallback *models.Mock
-	tryCandidate := func(m *models.Mock) ([]byte, bool) {
+	tryCandidate := func(m *models.Mock) (*models.Mock, bool) {
 		// A response the agent's disk store kept apart is loaded below, once
 		// the request gates have passed.
 		if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil || (m.Spec.HTTPResp == nil && !m.HasSpilledResponse()) {
@@ -104,9 +117,7 @@ func (h *HTTP) serveOnePassThroughMock(mockDb integrations.MockMemDb, input *req
 		// Prefer a 2xx response (a warmup error may also have been recorded
 		// before the first success under recordOne's first-2xx policy).
 		if isSuccessStatus(loaded.Spec.HTTPResp.StatusCode) {
-			if out, err := h.buildMockResponseBytes(loaded); err == nil {
-				return out, true
-			}
+			return loaded, true
 		} else if fallback == nil {
 			fallback = loaded
 		}
@@ -114,47 +125,42 @@ func (h *HTTP) serveOnePassThroughMock(mockDb integrations.MockMemDb, input *req
 	}
 	if per, err := mockDb.GetPerTestMocksInWindow(); err == nil {
 		for _, m := range per {
-			if out, ok := tryCandidate(m); ok {
-				return out
+			if found, ok := tryCandidate(m); ok {
+				return found
 			}
 		}
 	}
 	if len(ptWinKeys) > 0 && integrations.HasDeferredGiantCohort(mockDb, models.HTTP, ptWinKeys...) {
-		var foundBytes []byte
+		var foundMock *models.Mock
 		_ = mergeHTTPGiantChunks(mockDb, nil, ptWinKeys, 2048, func(chunk []*models.Mock) bool {
 			for _, m := range chunk {
-				if out, ok := tryCandidate(m); ok {
-					foundBytes = out
+				if found, ok := tryCandidate(m); ok {
+					foundMock = found
 					return false
 				}
 			}
 			return true
 		})
-		if foundBytes != nil {
-			return foundBytes
+		if foundMock != nil {
+			return foundMock
 		}
 	} else {
 		if st, err := mockDb.GetStartupMocks(); err == nil {
 			for _, m := range st {
-				if out, ok := tryCandidate(m); ok {
-					return out
+				if found, ok := tryCandidate(m); ok {
+					return found
 				}
 			}
 		}
 		if sess, err := mockDb.GetSessionScopedMocks(); err == nil {
 			for _, m := range sess {
-				if out, ok := tryCandidate(m); ok {
-					return out
+				if found, ok := tryCandidate(m); ok {
+					return found
 				}
 			}
 		}
 	}
-	if fallback != nil {
-		if out, err := h.buildMockResponseBytes(fallback); err == nil {
-			return out
-		}
-	}
-	return nil
+	return fallback
 }
 
 func isSuccessStatus(code int) bool { return code >= 200 && code < 300 }

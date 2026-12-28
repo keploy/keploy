@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"go.keploy.io/server/v3/pkg/matcher"
+	"go.keploy.io/server/v3/pkg/matcher/protobuf"
 	"go.keploy.io/server/v3/pkg/models"
 )
 
@@ -56,13 +57,13 @@ func AddedFieldsOnly(tc *models.TestCase, actual *models.GrpcResp, noiseConfig m
 	for k, v := range tcBody {
 		bodyNoise[k] = v
 	}
-	paths, _ := protoscopeNoisePaths(bodyNoise)
+	paths, _ := protobuf.ParseNoise(bodyNoise)
 	expMsgs, actMsgs := tc.GrpcResp.AllMessages(), actual.AllMessages()
 	if len(expMsgs) != len(actMsgs) {
 		return nil, false
 	}
 	for i := range expMsgs {
-		e, a := canonicalizePair(stripNoisyBlocks(expMsgs[i].DecodedData, paths, 0), stripNoisyBlocks(actMsgs[i].DecodedData, paths, 0), !ignoreOrdering, canonOrder{unordered: mo.unordered, packed: mo.packed})
+		e, a := protobuf.CanonicalizePair(protobuf.StripNoisyBlocks(expMsgs[i].DecodedData, paths, 0), protobuf.StripNoisyBlocks(actMsgs[i].DecodedData, paths, 0), !ignoreOrdering, protobuf.Order{Unordered: mo.unordered, Packed: mo.packed})
 		el, ok1 := fieldValues(e)
 		al, ok2 := fieldValues(a)
 		if !ok1 || !ok2 {
@@ -103,13 +104,13 @@ func fieldValues(s string) (map[string]string, bool) {
 }
 
 func valuesOf(s, prefix string, depth int, out map[string]string) bool {
-	if depth > maxCanonDepth || len(s) > maxCanonBytes {
+	if depth > protobuf.MaxCanonDepth || len(s) > protobuf.MaxCanonBytes {
 		return false
 	}
 	seen := map[int]int{}
-	for _, block := range splitTopLevelBlocks(strings.TrimSpace(s)) {
+	for _, block := range protobuf.SplitTopLevelBlocks(strings.TrimSpace(s)) {
 		block = strings.TrimLeft(block, " \t")
-		n := blockFieldNumber(block)
+		n := protobuf.BlockFieldNumber(block)
 		if n < 0 {
 			continue
 		}
@@ -118,13 +119,13 @@ func valuesOf(s, prefix string, depth int, out map[string]string) bool {
 		if prefix != "" {
 			path = prefix + "." + path
 		}
-		if mark := strings.TrimSpace(block[strings.IndexByte(block, ':')+1:]); strings.HasPrefix(mark, noiseMark) {
-			// A value its noise pattern allowed (stripNoisyBlocks): equal
+		if mark := strings.TrimSpace(block[strings.IndexByte(block, ':')+1:]); strings.HasPrefix(mark, protobuf.NoiseMark) {
+			// A value its noise pattern allowed (StripNoisyBlocks): equal
 			// only to the same mark, never to a value written 0.
 			out[path] = mark
 			continue
 		}
-		if inner, nested := nestedMessage(block); nested && allFields(inner) {
+		if inner, nested := protobuf.NestedMessage(block); nested && protobuf.AllFields(inner) {
 			out[path] = ""
 			if !valuesOf(inner, path, depth+1, out) {
 				return false
@@ -133,25 +134,10 @@ func valuesOf(s, prefix string, depth int, out map[string]string) bool {
 		} else if nested {
 			// Braces around what is no message of fields (bytes as hex, a
 			// packed list): the field's value, compared whole.
-			out[path] = normalizeWhitespace(inner)
+			out[path] = protobuf.NormalizeWhitespace(inner)
 			continue
 		}
-		out[path] = protoscopeValue(block)
-	}
-	return true
-}
-
-// allFields reports whether every block of a braced value is a field
-// ("N: …"): a message, not bytes written as hex or a packed list.
-func allFields(inner string) bool {
-	for _, block := range splitTopLevelBlocks(strings.TrimSpace(inner)) {
-		block = strings.TrimSpace(block)
-		if block == "" || strings.HasPrefix(block, "#") {
-			continue
-		}
-		if blockFieldNumber(block) < 0 {
-			return false
-		}
+		out[path] = protobuf.FieldValue(block)
 	}
 	return true
 }

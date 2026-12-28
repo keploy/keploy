@@ -121,6 +121,21 @@ func TestAnOwnedIndexedStrictMatchIsTheOneAReadGives(t *testing.T) {
 // recorded order that is not the list's (ties included), with consumes
 // between calls.
 func TestAnOwnedIndexedLearnedGroupIsTheOneAReadGives(t *testing.T) {
+	SetURLRedaction(func(site URLRedactionSite, live string) (string, bool) {
+		if site.Kind != URLRedactionPathSegment {
+			return "", false
+		}
+		switch live {
+		case "1":
+			return "2", true
+		case "2":
+			return "7", true
+		case "7":
+			return "1", true
+		}
+		return "", false
+	})
+	t.Cleanup(func() { SetURLRedaction(nil) })
 	h, _, _ := learnOn(t)
 	verifyOff(t)
 	rng := rand.New(rand.NewSource(23))
@@ -143,7 +158,7 @@ func TestAnOwnedIndexedLearnedGroupIsTheOneAReadGives(t *testing.T) {
 			case 0:
 				m.Spec.ReqBodyNoise = map[string][]string{"url.path.2": {}}
 			case 1:
-				m.Noise = []string{`^[0-9]$`}
+				m.Noise = []string{`^1$`, `^2$`, `^7$`}
 			case 2:
 				m.Spec.Variables = models.MockVariables{"x": {}}
 			}

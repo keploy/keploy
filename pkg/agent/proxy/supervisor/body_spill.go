@@ -60,6 +60,18 @@ func InheritBodySpillOpener(ctx, fallback context.Context) context.Context {
 	return ctx
 }
 
+// HasBodySpillOpener reports whether ctx carries a non-nil BodySpillOpener.
+// Callers can distinguish an attached opener intentionally returning (nil, nil)
+// ("spill disabled; stay in memory without writing plaintext temp files") from
+// a plain OSS context with no opener attached.
+func HasBodySpillOpener(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	opener, ok := ctx.Value(bodySpillOpenerKey{}).(BodySpillOpener)
+	return ok && opener != nil
+}
+
 // OpenBodySpill opens a BodySpill using the opener attached to ctx. When no
 // opener is attached, it returns (nil, nil) so callers without a configured
 // spill store stay in memory without writing plaintext temporary files.

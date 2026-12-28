@@ -40,9 +40,12 @@ import (
 // heldAnswer is a matched answer whose write waits for the run's place.
 type heldAnswer struct {
 	// head is written first, once headAt is due: the status line and header
-	// lines, and, for an answer written whole (!chunked), its body too.
-	head   []byte
-	headAt time.Time
+	// lines (for chunked held answers). For whole held answers, wholeStub is
+	// streamed via writeMockResponse when headAt is due so large bodies are
+	// not copied and pinned while waiting.
+	head      []byte
+	wholeStub *models.Mock
+	headAt    time.Time
 	// pieces are the body's parts, each due at its own recorded moment,
 	// written as one chunk each (chunked) after the head.
 	pieces  []heldPiece
@@ -147,6 +150,9 @@ func (h *HTTP) planHeld(stub *models.Mock, call *http.Request) (*heldAnswer, err
 	}
 	http11 := call != nil && call.ProtoAtLeast(1, 1)
 	if resp.BodyUndecoded || !http11 || wentOutWhole(marks) || !marksFit(marks, len(resp.Body)) || responseHasNoBody(method, resp.StatusCode) {
+		if rawRespBodyLen(stub) >= answerSingleWriteMax {
+			return &heldAnswer{wholeStub: stub, headAt: marks.End()}, nil
+		}
 		whole, err := h.buildMockResponseBytes(stub)
 		if err != nil {
 			return nil, err
@@ -246,6 +252,17 @@ func encodeParts(encoding, body string, writes []models.HTTPAnswerWrite) (parts 
 	return pkg.CompressParts(encoding, body, offsets)
 }
 
+// heldSerializeError distinguishes a pre-write serialization/hydration/spill
+// failure during deferred writeHeld from a client socket write failure so
+// decodeHTTP logs and propagates it as a serialization error rather than
+// misclassifying it as a client disconnect.
+type heldSerializeError struct {
+	err error
+}
+
+func (e *heldSerializeError) Error() string { return e.err.Error() }
+func (e *heldSerializeError) Unwrap() error { return e.err }
+
 // writeHeld writes a to conn as the run's place makes each part due: the
 // head once headAt is, then each piece, one chunk each, then the last chunk.
 // While it waits, the connection is marked idle (integrations.MarkIdle): a
@@ -267,8 +284,18 @@ func (h *HTTP) writeHeld(ctx context.Context, conn net.Conn, a *heldAnswer) erro
 		due := func(t time.Time) bool { return all || a.release(place, t) }
 		var out []byte
 		if !headDone && due(a.headAt) {
-			out = append(out, a.head...)
-			headDone = true
+			if a.wholeStub != nil {
+				if _, writeErr, err := h.writeAnswer(ctx, conn, a.wholeStub, nil, nil, nil); err != nil {
+					if !writeErr {
+						return &heldSerializeError{err: err}
+					}
+					return err
+				}
+				headDone = true
+			} else {
+				out = append(out, a.head...)
+				headDone = true
+			}
 		}
 		for headDone && next < len(a.pieces) && due(a.pieces[next].at) {
 			out = appendChunk(out, a.pieces[next].data)

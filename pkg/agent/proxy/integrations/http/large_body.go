@@ -47,8 +47,8 @@ type respSpillWriteError struct {
 func (e *respSpillWriteError) Error() string { return e.err.Error() }
 func (e *respSpillWriteError) Unwrap() error { return e.err }
 
-// spillErrWriter distinguishes BodySpill.Write failures from upstream reader
-// errors during io.CopyBuffer.
+// spillErrWriter distinguishes BodySpill.Write failures (including short
+// writes) from upstream reader errors during io.CopyBuffer or CompressTo.
 type spillErrWriter struct {
 	w   io.Writer
 	err error
@@ -56,6 +56,9 @@ type spillErrWriter struct {
 
 func (s *spillErrWriter) Write(p []byte) (int, error) {
 	n, err := s.w.Write(p)
+	if err == nil && n != len(p) {
+		err = io.ErrShortWrite
+	}
 	if err != nil && s.err == nil {
 		s.err = err
 	}
@@ -63,10 +66,12 @@ func (s *spillErrWriter) Write(p []byte) (int, error) {
 }
 
 // spillReader implements io.Reader over a supervisor.BodySpill starting at
-// offset 0.
+// offset 0, recording any non-EOF ReadAt failure so callers can distinguish
+// spill storage/decryption errors from client socket write errors.
 type spillReader struct {
 	s   supervisor.BodySpill
 	off int64
+	err error
 }
 
 func newSpillReader(s supervisor.BodySpill) *spillReader {
@@ -76,6 +81,9 @@ func newSpillReader(s supervisor.BodySpill) *spillReader {
 func (r *spillReader) Read(p []byte) (int, error) {
 	n, err := r.s.ReadAt(p, r.off)
 	r.off += int64(n)
+	if err != nil && !errors.Is(err, io.EOF) && r.err == nil {
+		r.err = err
+	}
 	return n, err
 }
 
@@ -278,7 +286,7 @@ func readResponseV2OrStopWithOpenTracker(
 
 	_, done, err := frame.end(*msg)
 	if openTrack != nil && !done && err == nil && len(*msg) > 0 {
-		openTrack.onInitialBuffer(*msg, initReadAt)
+		openTrack.onInitialBuffer(frame, *msg, initReadAt)
 	}
 	for !done && err == nil {
 		c, perr := stream.PeekOrStop(stop)
@@ -336,7 +344,7 @@ func readResponseV2OrStopWithOpenTracker(
 			noteWrite(writes, len(*msg), c.WrittenAt)
 		}
 		if openTrack != nil && !done && err == nil {
-			openTrack.onInMemoryProgress(*msg, from, c.ReadAt)
+			openTrack.onInMemoryProgress(frame, *msg, from, c.ReadAt)
 		}
 	}
 	return lastWr, err
@@ -350,17 +358,13 @@ func maybeStartRespSpill(ctx context.Context, msg *[]byte, rs *respSpillState, f
 }
 
 func maybeStartRespSpillWithOpenTracker(ctx context.Context, msg *[]byte, rs *respSpillState, frame *messageFrame, discardBody bool, openTrack *openCallTracker, readAt time.Time) (transitioned, done bool, err error) {
-	head, bodyStart, status, ok := messageHead(*msg, true)
-	if !ok {
+	_, bodyStart, status, ok, herr := frame.ensureHead(*msg)
+	if herr != nil || !ok {
+		// Defer header cap / parse errors to frame.end(*msg) in the caller
+		// immediately below so every error follows one consistent path.
 		return false, false, nil
 	}
-	contentLength, chunked, perr := parseHeaders(head, true)
-	if perr != nil {
-		// Defer header parse errors to frame.end(*msg) in the caller loop so
-		// the peeked chunk is still consumed from stream before returning err,
-		// matching readMessageV2OrStopWithHook on zero-loss malformed responses.
-		return false, false, nil
-	}
+	contentLength, chunked := frame.contentLength, frame.chunked
 	if framedHeadOnly(frame.reqMethod, status) || tunnelFollows(frame.reqMethod, status) {
 		return false, false, nil
 	}
@@ -423,17 +427,14 @@ func maybeStartRespSpillAfterAppend(
 	openTrack *openCallTracker,
 	readAt time.Time,
 ) (transitioned, done bool, err error) {
-	head, bodyStart, status, ok := messageHead(*msg, true)
-	if !ok {
-		return false, false, nil
-	}
-	contentLength, chunked, perr := parseHeaders(head, true)
-	if perr != nil {
-		// Defer header parse errors to frame.end(*msg) in the caller loop so
-		// the peeked chunk is still consumed from stream before returning err,
+	_, bodyStart, status, ok, herr := frame.ensureHead(*msg)
+	if herr != nil || !ok {
+		// Defer header cap / parse errors to frame.end(*msg) in the caller loop
+		// so the peeked chunk is still consumed from stream before returning err,
 		// matching readMessageV2OrStopWithHook on zero-loss malformed responses.
 		return false, false, nil
 	}
+	contentLength, chunked := frame.contentLength, frame.chunked
 	if framedHeadOnly(frame.reqMethod, status) || tunnelFollows(frame.reqMethod, status) {
 		return false, false, nil
 	}

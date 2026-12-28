@@ -1055,6 +1055,12 @@ func (idc *Impl) GenerateKeployAgentService(opts models.SetupOptions) (*yaml.Nod
 		envVars = append(envVars, agentForcePauseEnv+"="+v)
 	}
 
+	// Forward explicit KEPLOY_HTTP_MAX_HEADER_BYTES so raising the HTTP/1
+	// header limit on the CLI also applies inside the compose agent container.
+	if v := strings.TrimSpace(os.Getenv(httpMaxHeaderBytesEnv)); v != "" {
+		envVars = append(envVars, httpMaxHeaderBytesEnv+"="+v)
+	}
+
 	// The control-plane token, by name only: a bare `KEPLOY_AGENT_TOKEN` entry
 	// makes compose copy the variable from its own environment, and the app
 	// command that runs compose is given it there (see AgentTokenEnv). Never

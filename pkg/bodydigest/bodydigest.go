@@ -18,12 +18,23 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"hash"
 	"hash/crc32"
 	"hash/crc64"
 	"sort"
 	"strconv"
 	"strings"
+	"unsafe"
 )
+
+// stringBytes returns a read-only []byte view of s with zero allocation.
+// Callers must never mutate the returned slice.
+func stringBytes(s string) []byte {
+	if len(s) == 0 {
+		return nil
+	}
+	return unsafe.Slice(unsafe.StringData(s), len(s))
+}
 
 // Of is how a header value was computed from a body: given a body, it writes
 // the value the same server would send for it.
@@ -202,7 +213,7 @@ func Spec(lowerName, value, body string) (string, bool) {
 	if !IsHeader(lowerName) {
 		return "", false
 	}
-	return specOf(lowerName, value, len(body), lazySums(func() []byte { return []byte(body) }))
+	return specOf(lowerName, value, len(body), lazySums(func() []byte { return stringBytes(body) }))
 }
 
 // specOf is Spec over a body of size n whose sums are made by of, only once a
@@ -235,7 +246,7 @@ func specOf(lowerName, value string, n int, of func() *sums) (string, bool) {
 // Compute is the value of the digest spec (Spec) describes, over body; false
 // for a spec it does not read.
 func Compute(spec, body string) (string, bool) {
-	return computeOf(spec, len(body), lazySums(func() []byte { return []byte(body) }))
+	return computeOf(spec, len(body), lazySums(func() []byte { return stringBytes(body) }))
 }
 
 // computeOf is Compute over a body of size n whose sums are made by of.
@@ -503,6 +514,144 @@ func Without(note string, drop map[string]bool) string {
 	return strings.Join(kept, ";")
 }
 
+// WireDigester computes the wire-body digests referenced by "~" items in a
+// bodydigest note incrementally as encoded bytes stream through Write. A nil
+// WireDigester means note carries no wire-side digest specs (zero overhead).
+type WireDigester struct {
+	hashes map[string]hash.Hash
+	algs   []string
+	n      int64
+}
+
+// NewWireDigester returns a streaming io.Writer for every algorithm needed by
+// wire-side ("~") specs in note, or nil when note has none.
+func NewWireDigester(note string) *WireDigester {
+	if note == "" {
+		return nil
+	}
+	var needed map[string]struct{}
+	addAlg := func(alg string) {
+		if alg == "" {
+			return
+		}
+		if needed == nil {
+			needed = make(map[string]struct{}, 2)
+		}
+		needed[alg] = struct{}{}
+	}
+	for _, item := range strings.Split(note, ";") {
+		_, spec, ok := strings.Cut(item, "=")
+		if !ok {
+			continue
+		}
+		s, encoded := strings.CutPrefix(spec, "~")
+		if !encoded {
+			continue
+		}
+		specAlgs(s, addAlg)
+	}
+	if len(needed) == 0 {
+		return nil
+	}
+	wd := &WireDigester{
+		hashes: make(map[string]hash.Hash, len(needed)),
+		algs:   make([]string, 0, len(needed)),
+	}
+	for alg := range needed {
+		h := newHashForAlg(alg)
+		if h == nil {
+			continue
+		}
+		wd.hashes[alg] = h
+		wd.algs = append(wd.algs, alg)
+	}
+	if len(wd.algs) == 0 {
+		return nil
+	}
+	sort.Strings(wd.algs)
+	return wd
+}
+
+func specAlgs(spec string, add func(string)) {
+	kind, rest, _ := strings.Cut(spec, "/")
+	switch kind {
+	case "content-md5":
+		add("md5")
+	case "amz-crc32":
+		add("crc32")
+	case "amz":
+		if digestSize[rest] != 0 && rest != "md5" && rest != "sha512" {
+			add(rest)
+		}
+	case "etag":
+		parts := strings.Split(rest, "/")
+		if len(parts) < 2 {
+			return
+		}
+		switch parts[0] {
+		case "express":
+			add("sha1")
+		case "rack":
+			add("sha256")
+		case "spring":
+			add("md5")
+		default:
+			if etagHashes[parts[0]] {
+				add(parts[0])
+			}
+		}
+	case "list":
+		for _, item := range strings.Split(rest, ",") {
+			alg, _ := strings.CutSuffix(item, ":")
+			add(digestAlg(alg))
+		}
+	}
+}
+
+func newHashForAlg(alg string) hash.Hash {
+	switch alg {
+	case "md5":
+		return md5.New() //nolint:gosec
+	case "sha1":
+		return sha1.New() //nolint:gosec
+	case "sha256":
+		return sha256.New()
+	case "sha512":
+		return sha512.New()
+	case "crc32":
+		return crc32.NewIEEE()
+	case "crc32c":
+		return crc32.New(crc32C)
+	case "crc64nvme":
+		return crc64.New(crc64NVME)
+	default:
+		return nil
+	}
+}
+
+// Write feeds encoded wire bytes into all active wire hashers.
+func (w *WireDigester) Write(p []byte) (int, error) {
+	if w == nil || len(p) == 0 {
+		return len(p), nil
+	}
+	for _, alg := range w.algs {
+		_, _ = w.hashes[alg].Write(p)
+	}
+	w.n += int64(len(p))
+	return len(p), nil
+}
+
+func (w *WireDigester) toSums() *sums {
+	s := &sums{hashes: make(map[string][]byte, len(w.algs))}
+	for _, alg := range w.algs {
+		if observeSum != nil {
+			observeSum(alg)
+		}
+		s.hashes[alg] = w.hashes[alg].Sum(nil)
+	}
+	return s
+}
+
 // Apply sets each digest header note (Note) names in header (a response's
 // wire headers) to its value over the bytes a replay sends: body, decoded, or
 // wire, encoded (the same as body when it is sent with no Content-Encoding).
@@ -511,19 +660,49 @@ func Without(note string, drop map[string]bool) string {
 // is one list, sent again as one. A spec it does not read is left as
 // recorded. Each digest is computed at most once over each of body and wire.
 func Apply(note string, header map[string][]string, body, wire string) {
+	ApplyBytes(note, header, stringBytes(body), stringBytes(wire))
+}
+
+// ApplyBytes is Apply over byte slices without allocating string copies.
+func ApplyBytes(note string, header map[string][]string, body, wire []byte) {
 	if note == "" {
 		return
 	}
-	overBody := lazySums(func() []byte { return []byte(body) })
-	overWire := lazySums(func() []byte { return []byte(wire) })
+	overBody := lazySums(func() []byte { return body })
+	overWire := lazySums(func() []byte { return wire })
+	applyWith(note, header, len(body), overBody, len(wire), overWire)
+}
+
+// ApplyStreamed is Apply when the encoded wire bytes were streamed through a
+// WireDigester (e.g. into a BodySpill) rather than buffered in RAM.
+func ApplyStreamed(note string, header map[string][]string, body []byte, wireLen int, wire *WireDigester) {
+	if note == "" {
+		return
+	}
+	overBody := lazySums(func() []byte { return body })
+	var wireSums *sums
+	overWire := func() *sums {
+		if wireSums == nil {
+			if wire != nil {
+				wireSums = wire.toSums()
+			} else {
+				wireSums = newSums(nil)
+			}
+		}
+		return wireSums
+	}
+	applyWith(note, header, len(body), overBody, wireLen, overWire)
+}
+
+func applyWith(note string, header map[string][]string, bodyLen int, overBody func() *sums, wireLen int, overWire func() *sums) {
 	for _, item := range strings.Split(note, ";") {
 		name, spec, ok := strings.Cut(item, "=")
 		if !ok {
 			continue
 		}
-		n, of := len(body), overBody
+		n, of := bodyLen, overBody
 		if s, encoded := strings.CutPrefix(spec, "~"); encoded {
-			spec, n, of = s, len(wire), overWire
+			spec, n, of = s, wireLen, overWire
 		}
 		key := ""
 		for k := range header {

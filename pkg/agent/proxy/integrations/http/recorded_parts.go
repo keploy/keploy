@@ -5,11 +5,13 @@ import (
 	"net/url"
 	"reflect"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"unsafe"
 	"weak"
 
+	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/containerkey"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
@@ -36,6 +38,60 @@ import (
 // replay's TestMockReplayHoldsOneTestsRecordingsAtATime read 1.13 tests'
 // recordings after a test's close where it holds under half a test's).
 var parsedRecordings sync.Map // uintptr (the mock's address) -> *parsedRecording
+
+// recordedBodyTypes caches pkg.GuessContentType of each recorded HTTP
+// request body by the mock's address, separate from parsedRecordings so
+// default-mode body-type checks do not materialize httpParts or strictURL.
+// Entries match only while their weak pointers still name the mock and its
+// HTTPReq, and drop automatically when the mock is garbage-collected.
+var recordedBodyTypes sync.Map // uintptr (the mock's address) -> *cachedBodyType
+
+const smallRecordedBodyLimit = 256
+
+type cachedBodyType struct {
+	mock       weak.Pointer[models.Mock]
+	req        weak.Pointer[models.HTTPReq]
+	bodyLen    int
+	bodyPtr    uintptr
+	bodySmall  string
+	bodySample [64]byte
+	typ        models.BodyType
+}
+
+type bodyTypeCleanupKey struct {
+	addr uintptr
+	mock weak.Pointer[models.Mock]
+}
+
+func forgetRecordedBodyType(k bodyTypeCleanupKey) {
+	if v, ok := recordedBodyTypes.Load(k.addr); ok && v.(*cachedBodyType).mock == k.mock {
+		recordedBodyTypes.CompareAndDelete(k.addr, v)
+	}
+}
+
+func sampleRecordedBody64(s string) [64]byte {
+	var out [64]byte
+	n := len(s)
+	copy(out[0:16], s[0:16])
+	copy(out[16:32], s[n/3:n/3+16])
+	copy(out[32:48], s[(2*n)/3:(2*n)/3+16])
+	copy(out[48:64], s[n-16:n])
+	return out
+}
+
+func (c *cachedBodyType) matches(body string) bool {
+	if c.bodyLen != len(body) {
+		return false
+	}
+	if len(body) == 0 {
+		return true
+	}
+	if len(body) <= smallRecordedBodyLimit {
+		return c.bodySmall == body
+	}
+	return c.bodyPtr == uintptr(unsafe.Pointer(unsafe.StringData(body))) &&
+		c.bodySample == sampleRecordedBody64(body)
+}
 
 // parsedRecording is one recording's parts and what they were parsed from:
 // the recording and its recorded request, both weakly and by identity (a
@@ -101,6 +157,58 @@ func recordedStrictURL(m *models.Mock) (string, url.Values) {
 	return s.path, s.query
 }
 
+// recordedBodyType is pkg.GuessContentType of m's recorded request body,
+// computed lazily once per recording in the recordedBodyTypes weak sidecar
+// without materializing parsedRecordings, copying or retaining large
+// m.Spec.HTTPReq.Body buffers, or adding any field to models.Mock. Mutable
+// BodyRaw (BodyUndecoded) is never cached; small string bodies (<= 256 B)
+// compare against a detached clone, and larger string bodies check pointer,
+// length, and a 64-byte sample across the body so both non-heap strings
+// (.rodata/mmap) and in-place replacements behave safely without retaining
+// large backing arrays.
+func recordedBodyType(m *models.Mock) models.BodyType {
+	r := m.Spec.HTTPReq
+	if r.BodyUndecoded {
+		return pkg.GuessContentType([]byte(r.BodyRaw))
+	}
+	addr := uintptr(unsafe.Pointer(m))
+	if v, ok := recordedBodyTypes.Load(addr); ok {
+		if c := v.(*cachedBodyType); c.mock.Value() == m && c.req.Value() == r && c.matches(r.Body) {
+			if integrations.ExactViewVerify.Load() {
+				verifyRecordedBodyType(m, r, c)
+			}
+			return c.typ
+		}
+	}
+	typ := pkg.GuessContentType(unsafe.Slice(unsafe.StringData(r.Body), len(r.Body)))
+	entry := &cachedBodyType{
+		mock:    weak.Make(m),
+		req:     weak.Make(r),
+		bodyLen: len(r.Body),
+		typ:     typ,
+	}
+	if len(r.Body) > 0 {
+		if len(r.Body) <= smallRecordedBodyLimit {
+			entry.bodySmall = strings.Clone(r.Body)
+		} else {
+			entry.bodyPtr = uintptr(unsafe.Pointer(unsafe.StringData(r.Body)))
+			entry.bodySample = sampleRecordedBody64(r.Body)
+		}
+	}
+	if old, _ := recordedBodyTypes.Swap(addr, entry); old == nil || old.(*cachedBodyType).mock != entry.mock {
+		runtime.AddCleanup(m, forgetRecordedBodyType, bodyTypeCleanupKey{addr: addr, mock: entry.mock})
+	}
+	return typ
+}
+
+// verifyRecordedBodyType panics when c, a recording's cached body type,
+// disagrees with guessing its current body now.
+func verifyRecordedBodyType(m *models.Mock, r *models.HTTPReq, c *cachedBodyType) {
+	if want := pkg.GuessContentType(unsafe.Slice(unsafe.StringData(r.Body), len(r.Body))); c.typ != want {
+		panic(fmt.Sprintf("exact view verify: cached bodyType of %s: cached %q, fresh %q", m.Name, c.typ, want))
+	}
+}
+
 // parsedOf is m's entry in parsedRecordings, parsed now when it has none or
 // its entry is stale.
 func parsedOf(m *models.Mock) *parsedRecording {
@@ -111,6 +219,13 @@ func parsedOf(m *models.Mock) *parsedRecording {
 		if integrations.ExactViewVerify.Load() {
 			verifyRecordedParts(m, p.parts)
 			verifyStrictURL(m, p.strict)
+			if r := m.Spec.HTTPReq; r != nil && !r.BodyUndecoded {
+				if v, ok := recordedBodyTypes.Load(addr); ok {
+					if c := v.(*cachedBodyType); c.mock.Value() == m && c.req.Value() == r && c.matches(r.Body) {
+						verifyRecordedBodyType(m, r, c)
+					}
+				}
+			}
 		}
 		return p
 	}

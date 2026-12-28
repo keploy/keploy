@@ -30,6 +30,13 @@ func TestAMockTheManagerDropsAsItIsHandedOverIsSaidLost(t *testing.T) {
 	}{
 		{"memory pressure", func(m *syncMock.SyncMockManager, ch chan *models.Mock) {
 			m.SetOutputChannel(ch)
+			// Past the startup window so ordinary per-test mocks drop under pressure.
+			m.SetFirstRequestSignaled()
+			t0 := time.Now().Add(-time.Minute)
+			for i := 0; i < models.StartupMockTestCaseWindow; i++ {
+				s := t0.Add(time.Duration(i) * time.Second)
+				m.ResolveRange(s, s.Add(10*time.Millisecond), fmt.Sprintf("boot-%d", i), true, false)
+			}
 			m.SetMemoryPressure(true)
 		}, true},
 		{"output closed", func(m *syncMock.SyncMockManager, ch chan *models.Mock) {
@@ -168,6 +175,12 @@ func TestAMockTheManagerDropsIsSpannedOverItsTimesAndClearsPendingWork(t *testin
 		}, syncMock.MockDroppedOutputFull, true},
 		{"memory pressure", func(_ *testing.T, m *syncMock.SyncMockManager) {
 			m.SetOutputChannel(make(chan *models.Mock, 1))
+			m.SetFirstRequestSignaled()
+			t0 := time.Now().Add(-time.Minute)
+			for i := 0; i < models.StartupMockTestCaseWindow; i++ {
+				s := t0.Add(time.Duration(i) * time.Second)
+				m.ResolveRange(s, s.Add(10*time.Millisecond), fmt.Sprintf("boot-%d", i), true, false)
+			}
 			m.SetMemoryPressure(true)
 		}, syncMock.MockDroppedUnderPressure, false},
 	} {

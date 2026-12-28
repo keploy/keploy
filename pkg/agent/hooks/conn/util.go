@@ -170,8 +170,23 @@ func HandOn(ctx context.Context, t chan<- *models.TestCase, testCase *models.Tes
 }
 
 func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, req *http.Request, resp *http.Response, reqTimeTest time.Time, resTimeTest time.Time, opts models.IncomingOptions, synchronous bool, mapping bool, appPort uint16) {
-	if SkipEndedRecording(ctx, req, resp) || SkipUnderPressure(ctx, req, resp) {
+	if SkipEndedRecording(ctx, req, resp) {
 		return
+	}
+	if memoryguard.IsRecordingPaused() {
+		if IsIngressFiltered(logger, req, opts) {
+			if req != nil && req.Body != nil {
+				_ = req.Body.Close()
+			}
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			logger.Debug("The request is a filtered request")
+			return
+		}
+		if SkipUnderPressure(ctx, req, resp) {
+			return
+		}
 	}
 
 	// Registered before any early return below (e.g. a decompression
@@ -245,7 +260,7 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 		return
 	}
 
-	if IsFiltered(logger, req, opts) {
+	if IsIngressFiltered(logger, req, opts) {
 		logger.Debug("The request is a filtered request")
 		return
 	}
@@ -846,11 +861,11 @@ func InlineFormFiles(logger *zap.Logger, tc *models.TestCase) {
 // the gRPC ingress opened it before the app could read the call's request), as
 // Capture decides an HTTP request's; its ingress ends the window once it has
 // returned, on every path:
-//   - a call a pause of the memory guard costs (SkipGRPCUnderPressure) is left
-//     out and counted before any of the rest;
 //   - a call the recording's ingress filters exclude (IsGrpcFiltered: a
-//     health probe, a user's exclude rule) is left out before the static
-//     deduper sees it, as an HTTP request is;
+//     health probe, a user's exclude rule) is left out before pressure
+//     counting and before the static deduper sees it, as an HTTP request is;
+//   - a non-filtered call a pause of the memory guard costs
+//     (SkipGRPCUnderPressure) is left out and counted before any of the rest;
 //   - GRPCCaptureHook is invoked before any resolve. With --sync every call,
 //     duplicate or not, takes a name of the manager's (test-N): concurrent
 //     duplicates would otherwise share one in the manager's window map;
@@ -877,12 +892,16 @@ func CaptureGRPC(ctx context.Context, logger *zap.Logger, t chan *models.TestCas
 		return
 	}
 
-	if SkipEndedRecording(ctx, nil, nil) || SkipGRPCUnderPressure(ctx, http2Stream.RequestPaused) {
+	if SkipEndedRecording(ctx, nil, nil) {
 		return
 	}
 
 	if IsGrpcFiltered(logger, http2Stream.GRPCReq, opts) {
 		logger.Debug("The gRPC call is a filtered request")
+		return
+	}
+
+	if SkipGRPCUnderPressure(ctx, http2Stream.RequestPaused) {
 		return
 	}
 
