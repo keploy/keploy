@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
@@ -1311,6 +1312,143 @@ func (idx *ShapeBucketIndex) ProbeDateDayRangeComplete(slotPos int, minDay, maxD
 func (idx *ShapeBucketIndex) ProbeDateDayRange(slotPos int, minDay, maxDay int32) []uint32 {
 	out, _ := idx.ProbeDateDayRangeComplete(slotPos, minDay, maxDay)
 	return out
+}
+
+// ShapeBucketSlotPresenceState reports whether a live slot's canonical value
+// appears in at least one recording of a write ShapeBucketIndex.
+type ShapeBucketSlotPresenceState uint8
+
+const (
+	// ShapeBucketSlotPresenceUnknown means presence cannot be proved for this
+	// slot (read index, incomplete/truncated/variable-arity index, undecided
+	// recordings present, date slot, dropped for size, unsafe or mixed slot, or
+	// non-hashable live value). Callers MUST treat Unknown conservatively.
+	ShapeBucketSlotPresenceUnknown ShapeBucketSlotPresenceState = iota
+	// ShapeBucketSlotPresencePresent means at least one recording of this shape
+	// carries this slot's canonical value.
+	ShapeBucketSlotPresencePresent
+	// ShapeBucketSlotPresenceAbsent means every recording of this shape was
+	// hashed on this slot and zero recordings carry the live slot's value.
+	ShapeBucketSlotPresenceAbsent
+)
+
+// ShapeBucketSlotPresenceResult is the write-only per-slot presence verdict
+// returned by ProbeSlotValuePresence.
+type ShapeBucketSlotPresenceResult struct {
+	// Usable is true when idx is a complete, fixed-arity, non-empty write index
+	// with zero undecided recordings and len(liveSlots) == idx.NumSlots.
+	Usable bool
+	// States holds one tri-state presence verdict per live slot p.
+	States []ShapeBucketSlotPresenceState
+	// RepresentativeRecIdx identifies one recording of this shape (preferring
+	// matching login and pause/visibility opts when present, else rec 0) so a
+	// write caller can hydrate at most one recording to check differing slots
+	// against the shared admit list.
+	RepresentativeRecIdx uint32
+	HasRepresentative    bool
+}
+
+// ProbeSlotValuePresence reports, per slot on a WRITE ShapeBucketIndex, whether
+// each live value appears in at least one recording of the indexed shape
+// (Present / Absent / Unknown) in O(log N) RAM with zero disk I/O.
+//
+// Reads are untouched: calling ProbeSlotValuePresence on a read index
+// (!idx.IsWrite) always returns Usable=false with all slots Unknown.
+// Slots that are dates, dropped for size, marked unsafe, mixed (case sensitivity
+// or UUID mixed with non-UUID), or non-hashable always return Unknown.
+func (idx *ShapeBucketIndex) ProbeSlotValuePresence(
+	liveSlots []ShapeBucketSlot,
+	opts ShapeBucketQueryOpts,
+) ShapeBucketSlotPresenceResult {
+	states := make([]ShapeBucketSlotPresenceState, len(liveSlots))
+	if idx == nil || !idx.IsWrite || !idx.Complete || idx.Truncated || idx.HasVariableArity ||
+		idx.NumRecs == 0 || len(idx.undecidedRecs) > 0 || len(liveSlots) != idx.NumSlots {
+		return ShapeBucketSlotPresenceResult{States: states}
+	}
+
+	repIdx, hasRep := idx.pickPresenceRepresentative(opts)
+	for p := 0; p < idx.NumSlots; p++ {
+		if idx.posIsDate != nil && p < len(idx.posIsDate) && idx.posIsDate[p] {
+			continue
+		}
+		if idx.posDroppedForSize != nil && p < len(idx.posDroppedForSize) && idx.posDroppedForSize[p] {
+			continue
+		}
+		if idx.posMixed != nil && p < len(idx.posMixed) && idx.posMixed[p] {
+			continue
+		}
+		if p >= len(idx.posIndexes) {
+			continue
+		}
+		pi := &idx.posIndexes[p]
+		// Only declare Present/Absent when EVERY recording of this shape
+		// contributed a hash to slot p.
+		if len(pi.hashes) != idx.NumRecs {
+			continue
+		}
+		liveSl := liveSlots[p]
+		if liveSl.Class == ShapeBucketSlotUnsafe || liveSl.Class == ShapeBucketSlotDate {
+			continue
+		}
+		preferUUID := idx.posPreferUUID != nil && p < len(idx.posPreferUUID) && idx.posPreferUUID[p]
+		if preferUUID {
+			// Correlation headers stay Unknown even if a structured ID appeared
+			// in recordings, while wrapped session/entity IDs (e.g. sess:<uuid>)
+			// remain probeable.
+			if dynamicval.IsCorrelationHeader(liveSl.FieldName) {
+				continue
+			}
+		} else if isShapeBucketUnsafeFieldName(liveSl.FieldName) {
+			continue
+		}
+		if !liveSl.IsNullOrAbsent && isShapeBucketRedactedSentinel(strings.TrimSpace(liveSl.Value)) {
+			continue
+		}
+		h, ok := idx.canonicalQuerySlotHash(p, liveSl)
+		if !ok {
+			continue
+		}
+		lo, hi := findHashRange(pi.hashes, h)
+		if lo < hi {
+			states[p] = ShapeBucketSlotPresencePresent
+		} else {
+			states[p] = ShapeBucketSlotPresenceAbsent
+		}
+	}
+
+	return ShapeBucketSlotPresenceResult{
+		Usable:               true,
+		States:               states,
+		RepresentativeRecIdx: repIdx,
+		HasRepresentative:    hasRep,
+	}
+}
+
+func (idx *ShapeBucketIndex) pickPresenceRepresentative(opts ShapeBucketQueryOpts) (uint32, bool) {
+	if idx == nil || idx.NumRecs == 0 {
+		return 0, false
+	}
+	var (
+		hasOptMatch bool
+		optMatchIdx uint32
+	)
+	for i := 0; i < idx.NumRecs; i++ {
+		ri := uint32(i)
+		if !idx.recMatchesOpts(ri, opts) {
+			continue
+		}
+		if opts.LoginHash == 0 || idx.recs[ri].LoginHash == opts.LoginHash {
+			return ri, true
+		}
+		if !hasOptMatch {
+			hasOptMatch = true
+			optMatchIdx = ri
+		}
+	}
+	if hasOptMatch {
+		return optMatchIdx, true
+	}
+	return 0, true
 }
 
 func findHashRange(hashes []uint64, target uint64) (lo, hi int) {
