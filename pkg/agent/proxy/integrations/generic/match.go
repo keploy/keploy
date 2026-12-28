@@ -101,6 +101,19 @@ func genericRefusedKey(m *models.Mock) any {
 	return m
 }
 
+// genericMockSpendsAsS12Pool reports whether matched is a data-plane S12
+// background pool recording that answers at most once in the staging
+// (mirroring exactView.spendsAsPool in pkg/agent/proxy/exact.go).
+func genericMockSpendsAsS12Pool(mockDb integrations.MockMemDb, matched *models.Mock) bool {
+	if matched == nil || matched.Name == "" || !integrations.S12Background(mockDb) {
+		return false
+	}
+	if matched.IsProtocolPhase() || matched.IsAsync() || matched.ServedAsSessionCall() {
+		return false
+	}
+	return integrations.InBackgroundPool(mockDb, matched.Name)
+}
+
 func markRefused(refused *map[any]struct{}, m *models.Mock) {
 	if *refused == nil {
 		*refused = make(map[any]struct{}, 4)
@@ -294,7 +307,8 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						}
 						altMatched, altExhausted, altRefusePause, altExactSwitchOK, altBindings, altScope, altHasScope := matchOutsideChangedWrite(ctx, logger, mockDb, reqBuff, snap.pool, refused, cache, dynBaseOpts)
 						crossesAppStart := pause0Repeat && altMatched != nil && !isBeforeAppStartCutoff(altMatched, appStartCutoff)
-						allowExactDataRepeat := (!integrations.S12Background(mockDb) && genericIsAtAppStart(mockDb, false)) || integrations.IsSingleAnswerBytesReceiptOnly(integrations.OutsideAnswerKindGeneric, genericCanonicalAnswerBytesForPause(matched))
+						poolOnce := genericMockSpendsAsS12Pool(mockDb, matched)
+						allowExactDataRepeat := !poolOnce && (genericIsAtAppStart(mockDb, false) || integrations.IsSingleAnswerBytesReceiptOnly(integrations.OutsideAnswerKindGeneric, genericCanonicalAnswerBytesForPause(matched)))
 						if altRefusePause {
 							if !exactIsUsed || !allowExactDataRepeat {
 								outsideRefusePause = true
@@ -2669,7 +2683,8 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						}
 						altMatched, altExhausted, altRefusePause, altExactSwitchOK, altBindings, altScope, altHasScope := matchOutsideChangedWrite(ctx, logger, mockDb, reqBuff, poolCands, refused, nil, dynBaseOpts)
 						crossesAppStart := pause0Repeat && altMatched != nil && !isBeforeAppStartCutoff(altMatched, appStartCutoff)
-						allowExactDataRepeat := (!integrations.S12Background(mockDb) && genericIsAtAppStart(mockDb, false)) || integrations.IsSingleAnswerBytesReceiptOnly(integrations.OutsideAnswerKindGeneric, genericCanonicalAnswerBytesForPause(matched))
+						poolOnce := genericMockSpendsAsS12Pool(mockDb, matched)
+						allowExactDataRepeat := !poolOnce && (genericIsAtAppStart(mockDb, false) || integrations.IsSingleAnswerBytesReceiptOnly(integrations.OutsideAnswerKindGeneric, genericCanonicalAnswerBytesForPause(matched)))
 						if altRefusePause {
 							if !exactIsUsed || !allowExactDataRepeat {
 								outsideRefusePause = true
