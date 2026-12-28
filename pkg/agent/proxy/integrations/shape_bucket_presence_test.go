@@ -13,7 +13,7 @@ import (
 func buildPresenceTestIndex(t *testing.T, isWrite bool, maxBytes int64, recs []ShapeBucketExtracted, pauseTimes []time.Time, sched *models.WindowSchedule) *ShapeBucketIndex {
 	t.Helper()
 	base := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
-	db := newShapeBucketTestDB(1)
+	db := newStagingBucketTestDB()
 	if sched != nil {
 		db.sched = sched
 	}
