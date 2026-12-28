@@ -2103,8 +2103,26 @@ func (h *heldScope) InPool(mk *models.Mock) (pool, known bool) {
 	return h.inPoolIn(h.readView(), mk)
 }
 
+// LoadWindowMockByName implements integrations.WindowMockByNameLoader against
+// h.readView so O(1) name hydration honors h's round view and OwnRepeat hiding.
+func (h *heldScope) LoadWindowMockByName(kind models.Kind, name string) (*models.Mock, error) {
+	h.noteStartRead()
+	if h.moved() || h.viewGone() {
+		return nil, nil
+	}
+	mk, err := h.loadWindowMockByNameIn(h.readView(), kind, name)
+	if err != nil || mk == nil {
+		return nil, err
+	}
+	if h.hides(mk) {
+		return nil, nil
+	}
+	return mk, nil
+}
+
 var (
 	_ integrations.WindowBackstop                   = (*heldScope)(nil)
+	_ integrations.WindowMockByNameLoader           = (*heldScope)(nil)
 	_ integrations.WindowOffHeapPartitionedStreamer = (*heldScope)(nil)
 	_ integrations.RoundBackgroundReader            = (*heldScope)(nil)
 	_ integrations.RoundKeyedBackgroundReader       = (*heldScope)(nil)

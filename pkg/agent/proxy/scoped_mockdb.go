@@ -1411,6 +1411,26 @@ func (s *scopedMockDb) RangePerTestMocksInWindow(fn func(*models.Mock) bool) err
 
 func (s *scopedMockDb) BaseMockDb() integrations.MockMemDb { return s.MockMemDb }
 
+// LoadWindowMockByName implements integrations.WindowMockByNameLoader so O(1)
+// name hydration honors s's worker scope and nested heldScope / MockManager
+// exact-view visibility filters.
+func (s *scopedMockDb) LoadWindowMockByName(kind models.Kind, name string) (*models.Mock, error) {
+	if s == nil {
+		return nil, nil
+	}
+	mk, supported, err := integrations.LoadWindowMockByName(s.MockMemDb, kind, name)
+	if err != nil || !supported || mk == nil {
+		return nil, err
+	}
+	kept, _ := s.keep([]*models.Mock{mk}, nil)
+	if len(kept) == 0 {
+		return nil, nil
+	}
+	return kept[0], nil
+}
+
+var _ integrations.WindowMockByNameLoader = (*scopedMockDb)(nil)
+
 // FilterWindowChunk implements integrations.WindowChunkFilter so transient
 // giant-cohort chunks streamed off-heap honor s's worker scope and any nested
 // heldScope / MockManager exact view filters identically to GetUnFilteredMocks.
