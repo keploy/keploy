@@ -599,12 +599,14 @@ func mysqlClassifyOutsideSlotDiff(
 			}
 			if mysqlMockIsPlainOKNoData(m) {
 				// No-data plain-OK write (LastInsertID == 0): only allow a
-				// differing plain integer when it is a heartbeat counter on a
-				// write that carries a moved clock timestamp alongside a fixed
-				// worker identity (row-keyed UPDATE or anchored INSERT).
-				// Never-recorded plain numbers on plain-OK writes without a
-				// heartbeat clock are always refused.
-				heartbeatCounter := hasClockSlot && ((!isInsert && hasRowKey) || (isInsert && hasClockAnchor))
+				// differing plain integer when it is a non-row-key heartbeat
+				// counter on a write that carries a MOVED clock timestamp
+				// alongside a fixed non-clock worker identity (row-keyed UPDATE
+				// or anchored INSERT). Same-day writes where the date did not
+				// move and row-key columns (id, *_id) are always refused.
+				heartbeatCounter := hasClockSlot &&
+					slotRole != mysqlSlotRoleRowKey && !isMySQLRowKeyColumnName(colName) &&
+					((!isInsert && hasRowKey) || (isInsert && hasClockAnchor))
 				if !heartbeatCounter {
 					return integrations.OutsideWriteDiff{}, false
 				}
@@ -635,7 +637,7 @@ func mysqlClassifyOutsideSlotDiff(
 			integrations.IsOutsideOwnerClockValue(rv, cOpts.RecordedAt) &&
 			integrations.IsOutsideOwnerClockValue(lv, cOpts.Now))
 	if bothClockForm && ((!recIsPlainDigits && !liveIsPlainDigits) || (integrations.IsOutsideOwnerClockValue(rv, cOpts.RecordedAt) && integrations.IsOutsideOwnerClockValue(lv, cOpts.Now))) {
-		if isWrite && (!inOpenTest || cOpts.Now.IsZero()) {
+		if isWrite && (cOpts.Now.IsZero() || cOpts.RecordedAt.IsZero()) {
 			return integrations.OutsideWriteDiff{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}, true
 		}
 		if isWrite && !cOpts.Now.IsZero() && !cOpts.RecordedAt.IsZero() &&
@@ -1032,6 +1034,8 @@ func decideMySQLOutsidePauseMock(
 						candSlotRowKeyDif = make([]bool, nSlots)
 						candSlotMode = 0
 						hasClockSlot := false
+						hasMovedClockSlot := false
+						nonClockEqualCount := 0
 						for k := range liveShape.literals {
 							lv := unquoteSQLLiteral(liveShape.literals[k])
 							rv := unquoteSQLLiteral(recShape.literals[k])
@@ -1044,6 +1048,11 @@ func decideMySQLOutsidePauseMock(
 							}
 							if isClk {
 								hasClockSlot = true
+								if liveShape.literals[k] != recShape.literals[k] {
+									hasMovedClockSlot = true
+								}
+							} else if liveShape.literals[k] == recShape.literals[k] {
+								nonClockEqualCount++
 							}
 							if mysqlMockSlotMarkedNoiseWithVal(m, true, k, rv, lv) ||
 								(integrations.IsOutsideOwnerClockValue(lv, cOpts.Now) && integrations.IsOutsideOwnerClockValue(rv, cOpts.RecordedAt)) {
@@ -1085,7 +1094,7 @@ func decideMySQLOutsidePauseMock(
 							}
 							allowSingle := !isWrite || !isMySQLPlainNumber(rv) || !isMySQLPlainNumber(lv) ||
 								(atAppStart && equalCount > 0 && len(rv) >= 9 && len(lv) >= 9)
-							d, ok := mysqlClassifyOutsideSlotDiff(ctx, mockDb, m, true, k, colName, role, hasRowKey, isWrite, isInsertSQL, inOpenTest, atAppStart, colObservedChanging(bOpts, colName), rv, lv, cOpts, allowSingle, hasAnchorOrClock, hasClockSlot, equalCount > 0, func() bool {
+							d, ok := mysqlClassifyOutsideSlotDiff(ctx, mockDb, m, true, k, colName, role, hasRowKey, isWrite, isInsertSQL, inOpenTest, atAppStart, colObservedChanging(bOpts, colName), rv, lv, cOpts, allowSingle, hasAnchorOrClock, hasMovedClockSlot, nonClockEqualCount > 0, func() bool {
 								return slEval.singleRecordedSlot(m, k)
 							}, func() bool {
 								return slotVariesFn(k)
@@ -1104,7 +1113,7 @@ func decideMySQLOutsidePauseMock(
 											if j < len(fnames.litCols) {
 												jCol = fnames.litCols[j]
 											}
-											if _, jOK := mysqlClassifyOutsideSlotDiff(ctx, mockDb, m, true, j, jCol, mysqlSlotRoleRowKey, hasRowKey, isWrite, isInsertSQL, inOpenTest, atAppStart, colObservedChanging(bOpts, jCol), jrv, jlv, cOpts, false, hasAnchorOrClock, hasClockSlot, equalCount > 0, nil, nil); !jOK {
+											if _, jOK := mysqlClassifyOutsideSlotDiff(ctx, mockDb, m, true, j, jCol, mysqlSlotRoleRowKey, hasRowKey, isWrite, isInsertSQL, inOpenTest, atAppStart, colObservedChanging(bOpts, jCol), jrv, jlv, cOpts, false, hasAnchorOrClock, hasMovedClockSlot, nonClockEqualCount > 0, nil, nil); !jOK {
 												rowKeyMismatch = true
 												break
 											}
@@ -1145,16 +1154,22 @@ func decideMySQLOutsidePauseMock(
 						candSlotUnclearDif = make([]bool, nSlots)
 						candSlotRowKeyDif = make([]bool, nSlots)
 						candSlotMode = 1
-						canonHasClock := false
+						canonHasMovedClock := false
+						canonNonClockEqualCount := 0
 						for k := range lc.literals {
 							lv := unquoteSQLLiteral(lc.literals[k])
 							rv := unquoteSQLLiteral(recCanon.literals[k])
 							candSlotVals[k] = rv
 							candSlotValid[k] = true
-							if (integrations.IsOutsideOwnerClockValue(lv, cOpts.Now) && integrations.IsOutsideOwnerClockValue(rv, cOpts.RecordedAt)) ||
+							isClk := (integrations.IsOutsideOwnerClockValue(lv, cOpts.Now) && integrations.IsOutsideOwnerClockValue(rv, cOpts.RecordedAt)) ||
 								(!mysqlAllDigitsASCII(strings.TrimSpace(rv)) && !mysqlAllDigitsASCII(strings.TrimSpace(lv)) &&
-									mysqlValueLooksLikeClockDateOrTime(rv) && mysqlValueLooksLikeClockDateOrTime(lv)) {
-								canonHasClock = true
+									mysqlValueLooksLikeClockDateOrTime(rv) && mysqlValueLooksLikeClockDateOrTime(lv))
+							if isClk {
+								if lc.literals[k] != recCanon.literals[k] {
+									canonHasMovedClock = true
+								}
+							} else if lc.literals[k] == recCanon.literals[k] {
+								canonNonClockEqualCount++
 							}
 							if mysqlMockSlotMarkedNoiseWithVal(m, true, k, rv, lv) ||
 								(integrations.IsOutsideOwnerClockValue(lv, cOpts.Now) && integrations.IsOutsideOwnerClockValue(rv, cOpts.RecordedAt)) {
@@ -1185,7 +1200,7 @@ func decideMySQLOutsidePauseMock(
 							if canonRolesOK && k < len(canonRoles) {
 								role = canonRoles[k]
 							}
-							d, ok := mysqlClassifyOutsideSlotDiff(ctx, mockDb, m, true, k, colName, role, false, isWrite, isInsertSQL, inOpenTest, atAppStart, colObservedChanging(bOpts, colName), rv, lv, cOpts, false, false, canonHasClock, false, nil, nil)
+							d, ok := mysqlClassifyOutsideSlotDiff(ctx, mockDb, m, true, k, colName, role, false, isWrite, isInsertSQL, inOpenTest, atAppStart, colObservedChanging(bOpts, colName), rv, lv, cOpts, false, false, canonHasMovedClock, canonNonClockEqualCount > 0, nil, nil)
 							if !ok {
 								if isWrite && role == mysqlSlotRoleRowKey && !isInsertSQL {
 									rowKeyMismatch = true
@@ -1200,7 +1215,7 @@ func decideMySQLOutsidePauseMock(
 											if j < len(lc.litCols) {
 												jCol = lc.litCols[j]
 											}
-											if _, jOK := mysqlClassifyOutsideSlotDiff(ctx, mockDb, m, true, j, jCol, mysqlSlotRoleRowKey, false, isWrite, isInsertSQL, inOpenTest, atAppStart, colObservedChanging(bOpts, jCol), jrv, jlv, cOpts, false, false, canonHasClock, false, nil, nil); !jOK {
+											if _, jOK := mysqlClassifyOutsideSlotDiff(ctx, mockDb, m, true, j, jCol, mysqlSlotRoleRowKey, false, isWrite, isInsertSQL, inOpenTest, atAppStart, colObservedChanging(bOpts, jCol), jrv, jlv, cOpts, false, false, canonHasMovedClock, canonNonClockEqualCount > 0, nil, nil); !jOK {
 												rowKeyMismatch = true
 												break
 											}
@@ -1311,6 +1326,8 @@ func decideMySQLOutsidePauseMock(
 			candSlotRowKeyDif = make([]bool, nSlots)
 			candSlotMode = 0
 			hasClockSlot := false
+			hasMovedClockSlot := false
+			nonClockEqualCount := 0
 			for k := range liveParams {
 				rs, rOK := rawMySQLParamOwnerText(recParams[k].Value)
 				ls, lOK := rawMySQLParamOwnerText(liveParams[k].Value)
@@ -1325,6 +1342,11 @@ func decideMySQLOutsidePauseMock(
 				}
 				if isClk {
 					hasClockSlot = true
+					if !sameMySQLParamExact(recParams[k], liveParams[k], checkTypes) {
+						hasMovedClockSlot = true
+					}
+				} else if sameMySQLParamExact(recParams[k], liveParams[k], checkTypes) {
+					nonClockEqualCount++
 				}
 				if (rOK && lOK && mysqlMockSlotMarkedNoiseWithVal(m, false, k, rs, ls)) ||
 					(rOK && lOK && integrations.IsOutsideOwnerClockValue(ls, cOpts.Now) && integrations.IsOutsideOwnerClockValue(rs, cOpts.RecordedAt)) {
@@ -1371,7 +1393,7 @@ func decideMySQLOutsidePauseMock(
 				}
 				allowSingle := !isWrite || !isMySQLPlainNumber(rs) || !isMySQLPlainNumber(ls) ||
 					(atAppStart && equalCount > 0 && len(rs) >= 9 && len(ls) >= 9)
-				d, ok := mysqlClassifyOutsideSlotDiff(ctx, mockDb, m, false, k, colName, role, hasRowKey, isWrite, isInsertSQL, inOpenTest, atAppStart, colObservedChanging(bOpts, colName), rs, ls, cOpts, allowSingle, hasAnchorOrClock, hasClockSlot, equalCount > 0, func() bool {
+				d, ok := mysqlClassifyOutsideSlotDiff(ctx, mockDb, m, false, k, colName, role, hasRowKey, isWrite, isInsertSQL, inOpenTest, atAppStart, colObservedChanging(bOpts, colName), rs, ls, cOpts, allowSingle, hasAnchorOrClock, hasMovedClockSlot, nonClockEqualCount > 0, func() bool {
 					return slEval.singleRecordedSlot(m, k)
 				}, func() bool {
 					return slotVariesFn(k)
@@ -1394,7 +1416,7 @@ func decideMySQLOutsidePauseMock(
 								if j < len(fnames.paramCols) {
 									jCol = fnames.paramCols[j]
 								}
-								if _, jOK := mysqlClassifyOutsideSlotDiff(ctx, mockDb, m, false, j, jCol, mysqlSlotRoleRowKey, hasRowKey, isWrite, isInsertSQL, inOpenTest, atAppStart, colObservedChanging(bOpts, jCol), jrs, jls, cOpts, false, hasAnchorOrClock, hasClockSlot, equalCount > 0, nil, nil); !jOK {
+								if _, jOK := mysqlClassifyOutsideSlotDiff(ctx, mockDb, m, false, j, jCol, mysqlSlotRoleRowKey, hasRowKey, isWrite, isInsertSQL, inOpenTest, atAppStart, colObservedChanging(bOpts, jCol), jrs, jls, cOpts, false, hasAnchorOrClock, hasMovedClockSlot, nonClockEqualCount > 0, nil, nil); !jOK {
 									rowKeyMismatch = true
 									break
 								}

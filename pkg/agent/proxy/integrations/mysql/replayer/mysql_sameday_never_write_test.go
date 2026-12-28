@@ -1,0 +1,279 @@
+package replayer_test
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"go.keploy.io/server/v3/pkg/agent/proxy"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/replayer"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/models/mysql"
+	"go.uber.org/zap"
+)
+
+// TestMySQL_SameDayAndNextDay_NeverRecordedDatedWrites_1kAnd12k verifies that
+// never-recorded plain-OK writes carrying a calendar date (e.g. INSERT INTO
+// log(id, made) VALUES (<new-id>, '<day>')) are refused 100% of the time on
+// BOTH the same day (date equal, only numeric id changed) and the next day
+// (date moved + numeric id changed), at both 1,000 recordings (RAM) and 12,000
+// recordings (off-heap disk), for 1 caller and 200 concurrent callers, across
+// text (COM_QUERY) and prepared (COM_STMT_EXECUTE).
+func TestMySQL_SameDayAndNextDay_NeverRecordedDatedWrites_1kAnd12k(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	recBase := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	p1TS := recBase.Add(15 * time.Second)
+	const recDay = "2026-12-28"
+	const nextDay = "2026-12-29"
+	const prepSQL = "INSERT INTO log(id, made) VALUES (?, ?)"
+
+	runCallers := func(callers int, fn func(idx int) (bool, error)) (int64, error) {
+		var ans atomic.Int64
+		var firstErr atomic.Pointer[error]
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, 32)
+		for i := 0; i < callers; i++ {
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(idx int) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				ok, err := fn(idx)
+				if err != nil {
+					e := err
+					firstErr.CompareAndSwap(nil, &e)
+					return
+				}
+				if ok {
+					ans.Add(1)
+				}
+			}(i)
+		}
+		wg.Wait()
+		if ep := firstErr.Load(); ep != nil {
+			return ans.Load(), *ep
+		}
+		return ans.Load(), nil
+	}
+
+	buildRAM := func(t *testing.T, n int, liveClock time.Time, isPrep bool) *proxy.MockManager {
+		t.Helper()
+		pool := make([]*models.Mock, 0, n)
+		names := make([]string, 0, n)
+		for i := 0; i < n; i++ {
+			var m *models.Mock
+			ts := p1TS.Add(time.Duration(i) * time.Microsecond)
+			if isPrep {
+				m = mkPauseExecMock(
+					fmt.Sprintf("sd-p-%d", i),
+					prepSQL,
+					[]mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeLongLong), Value: int64(1500001 + i)},
+						{Type: uint16(mysql.FieldTypeString), Value: recDay},
+					},
+					0, 1, 0x0002, ts, nil,
+				)
+			} else {
+				m = mkPauseQueryMock(
+					fmt.Sprintf("sd-q-%d", i),
+					fmt.Sprintf("INSERT INTO log(id, made) VALUES (%d, '%s')", 1500001+i, recDay),
+					0, 1, 0x0002, ts, nil,
+				)
+			}
+			m.Spec.Metadata["type"] = "mocks"
+			m.TestModeInfo.SortOrder = int64(i + 1)
+			pool = append(pool, m)
+			names = append(names, m.Name)
+		}
+		mm, _, _ := setupPauseManager(t, true, recBase, pool)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveClock, true })
+		mm.ServeExactTest("T1", nil)
+		mm.ReleaseExactTest("T1", recBase.Add(12*time.Second))
+		mm.ServeExactPool("gap1", names)
+		return mm
+	}
+
+	buildDisk := func(t *testing.T, n int, liveClock time.Time) *proxy.MockManager {
+		t.Helper()
+		disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+		if err != nil {
+			t.Fatalf("NewDiskMocksWithBudget: %v", err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(16 << 20)
+		disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+		names := make([]string, 0, n)
+		for i := 0; i < n; i++ {
+			m := mkPauseQueryMock(
+				fmt.Sprintf("sd12k-%d", i),
+				fmt.Sprintf("INSERT INTO log(id, made) VALUES (%d, '%s')", 1500001+i, recDay),
+				0, 1, 0x0002, p1TS.Add(time.Duration(i)*time.Microsecond), nil,
+			)
+			m.Spec.Metadata["type"] = "mocks"
+			m.TestModeInfo.SortOrder = int64(i + 1)
+			if err := disk.Add(m); err != nil {
+				t.Fatalf("disk.Add(%d): %v", i, err)
+			}
+			names = append(names, m.Name)
+		}
+		if err := disk.Flush(); err != nil {
+			t.Fatalf("disk.Flush: %v", err)
+		}
+		disk.Finalize()
+		pw, err := proxy.NewExactPoolWindow(disk, 2<<20, names, false, recBase, zap.NewNop())
+		if err != nil {
+			t.Fatalf("NewExactPoolWindow: %v", err)
+		}
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveClock, true })
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "T1", Start: recBase.Add(8 * time.Second), End: recBase.Add(12 * time.Second)},
+			{TestCase: "T2", Start: recBase.Add(28 * time.Second), End: recBase.Add(32 * time.Second)},
+		})
+		mm.SetExactPoolWindow(pw)
+		mm.SetRecordedAll(disk.RangeAll)
+		mm.SetRecordedOfKind(disk.RangeKind)
+		mm.SetRecordingSource(disk.RangeKeys)
+		mm.SetMocksWithWindow(nil, nil, models.BaseTime, recBase.Add(time.Hour))
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+		mm.ServeExactTest("T1", nil)
+		mm.ReleaseExactTest("T1", recBase.Add(12*time.Second))
+		mm.ServeExactPool("gap1", names)
+		return mm
+	}
+
+	for _, dayCase := range []struct {
+		name      string
+		liveDay   string
+		liveClock time.Time
+	}{
+		{name: "same_day", liveDay: recDay, liveClock: recBase.Add(5 * time.Minute)},
+		{name: "next_day", liveDay: nextDay, liveClock: recBase.Add(24 * time.Hour)},
+	} {
+		dayCase := dayCase
+		for _, proto := range []struct {
+			name   string
+			isPrep bool
+		}{
+			{name: "text", isPrep: false},
+			{name: "prepared", isPrep: true},
+		} {
+			proto := proto
+			t.Run("1k_ram/"+dayCase.name+"/"+proto.name, func(t *testing.T) {
+				mm := buildRAM(t, 1000, dayCase.liveClock, proto.isPrep)
+				for _, callers := range []int{1, 200} {
+					ans, err := runCallers(callers, func(idx int) (bool, error) {
+						id := 9000001 + callers*1000 + idx
+						var req mysql.Request
+						var dc *wire.DecodeContext
+						if proto.isPrep {
+							req, dc = mkPauseExecLive(prepSQL, []mysql.Parameter{
+								{Type: uint16(mysql.FieldTypeLongLong), Value: int64(id)},
+								{Type: uint16(mysql.FieldTypeString), Value: dayCase.liveDay},
+							})
+						} else {
+							req, dc = mkPauseQueryLive(fmt.Sprintf("INSERT INTO log(id, made) VALUES (%d, '%s')", id, dayCase.liveDay))
+						}
+						resp, ok, _, err := replayer.MatchForTest(ctx, logger, req, mm, dc)
+						return ok && resp != nil, err
+					})
+					if err != nil {
+						t.Fatalf("1k/%s/%s/%dc err=%v", dayCase.name, proto.name, callers, err)
+					}
+					if ans != 0 {
+						t.Errorf("RED 1k/%s/%s/%dc: never-recorded dated write answered=%d/%d (want 0)",
+							dayCase.name, proto.name, callers, ans, callers)
+					}
+				}
+			})
+		}
+
+		t.Run("12k_disk/"+dayCase.name+"/text", func(t *testing.T) {
+			mm := buildDisk(t, 12000, dayCase.liveClock)
+			for _, callers := range []int{1, 200} {
+				ans, err := runCallers(callers, func(idx int) (bool, error) {
+					id := 9500001 + callers*1000 + idx
+					req, dc := mkPauseQueryLive(fmt.Sprintf("INSERT INTO log(id, made) VALUES (%d, '%s')", id, dayCase.liveDay))
+					resp, ok, _, err := replayer.MatchForTest(ctx, logger, req, mm, dc)
+					return ok && resp != nil, err
+				})
+				if err != nil {
+					t.Fatalf("12k/%s/%dc err=%v", dayCase.name, callers, err)
+				}
+				if ans != 0 {
+					t.Errorf("RED 12k/%s/%dc: never-recorded dated write answered=%d/%d (want 0)",
+						dayCase.name, callers, ans, callers)
+				}
+			}
+		})
+	}
+
+	// Never-recorded old 2019 date beside a new UUID must be refused in BOTH
+	// gap and open states (non-clock date is a second changed value).
+	for _, openTest := range []bool{false, true} {
+		state := "gap"
+		if openTest {
+			state = "open"
+		}
+		t.Run("uuid_plus_old_2019_date/"+state, func(t *testing.T) {
+			pool := make([]*models.Mock, 0, 8)
+			names := make([]string, 0, 8)
+			for i := 0; i < 8; i++ {
+				m := mkPauseQueryMock(
+					fmt.Sprintf("u19-%d", i),
+					fmt.Sprintf("INSERT INTO log_uuid(id, made) VALUES ('11111111-1111-4111-8111-%012d', '%s')", i, recDay),
+					0, 1, 0x0002, p1TS.Add(time.Duration(i)*time.Second), nil,
+				)
+				m.Spec.Metadata["type"] = "mocks"
+				pool = append(pool, m)
+				names = append(names, m.Name)
+			}
+			mm, _, _ := setupPauseManager(t, true, recBase, pool)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return recBase.Add(24 * time.Hour), true })
+			if openTest {
+				mm.ServeExactWorker(names)
+				mm.ServeExactTest("T1", nil)
+			} else {
+				mm.ServeExactTest("T1", nil)
+				mm.ReleaseExactTest("T1", recBase.Add(12*time.Second))
+				mm.ServeExactPool("gap1", names)
+			}
+			req, dc := mkPauseQueryLive("INSERT INTO log_uuid(id, made) VALUES ('99999999-9999-4999-8999-999999999999', '2019-01-15')")
+			if resp, ok, _, err := replayer.MatchForTest(ctx, logger, req, mm, dc); err != nil || (ok && resp != nil) {
+				t.Fatalf("RED uuid_plus_old_2019_date/%s: expected refusal, got ok=%v err=%v", state, ok, err)
+			}
+		})
+	}
+
+	// Regression guard: legitimate heartbeat INSERT (fixed non-clock worker
+	// anchor + MOVED clock timestamp + counter seq) still answers between tests.
+	t.Run("legitimate_heartbeat_insert_still_allowed", func(t *testing.T) {
+		pool := []*models.Mock{
+			mkPauseQueryMock("hb-1", "INSERT INTO worker_hb(worker, seq, seen_at) VALUES ('w1', 10, '2026-12-28 10:00:15')", 0, 1, 0x0002, p1TS, nil),
+			mkPauseQueryMock("hb-2", "INSERT INTO worker_hb(worker, seq, seen_at) VALUES ('w1', 11, '2026-12-28 10:00:16')", 0, 1, 0x0002, p1TS.Add(time.Second), nil),
+		}
+		for _, m := range pool {
+			m.Spec.Metadata["type"] = "mocks"
+		}
+		mm, _, _ := setupPauseManager(t, true, recBase, pool)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return recBase.Add(24 * time.Hour), true })
+		mm.ServeExactTest("T1", nil)
+		mm.ReleaseExactTest("T1", recBase.Add(12*time.Second))
+		mm.ServeExactPool("gap1", []string{"hb-1", "hb-2"})
+		req, dc := mkPauseQueryLive("INSERT INTO worker_hb(worker, seq, seen_at) VALUES ('w1', 99, '2026-12-29 10:00:15')")
+		if resp, ok, miss, err := replayer.MatchForTest(ctx, logger, req, mm, dc); err != nil || !ok || resp == nil {
+			t.Fatalf("legitimate heartbeat INSERT must still answer, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+	})
+}
