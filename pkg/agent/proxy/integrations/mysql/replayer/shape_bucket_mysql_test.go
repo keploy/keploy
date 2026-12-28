@@ -505,7 +505,11 @@ func TestMySQL_ShapeBucketIndex_EndToEndSemantics(t *testing.T) {
 		},
 	}
 	goodUUIDSlots, _, _ := extractMySQLShapeBucketLive(goodUUIDReq, "", -1, dc, true, scopeOpen)
-	resGood := uidx.Query(goodUUIDSlots, integrations.ShapeBucketQueryOpts{Now: liveNow, LoginHash: loginH})
+	resGood := uidx.Query(goodUUIDSlots, integrations.ShapeBucketQueryOpts{
+		Now:           liveNow,
+		LoginHash:     loginH,
+		RefuseUnclear: integrations.ShapeBucketRefuseUnclearAlways,
+	})
 	if resGood.NeverRecorded || len(resGood.Candidates) != 1 || uidx.RecName(resGood.Candidates[0]) != "u1" {
 		t.Fatalf("open-test new UUID + recorded amount&mail want [u1], got %+v", resGood)
 	}

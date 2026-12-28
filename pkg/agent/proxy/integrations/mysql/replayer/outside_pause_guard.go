@@ -2195,6 +2195,36 @@ func decideMySQLOutsidePauseMock(
 		}
 		switch dec.Action {
 		case integrations.OutsidePauseAsToday:
+			// Inside an open test, a write recorded only in a later pause
+			// (neither in <= curPause nor inside the open test's own window)
+			// must stay refused before any no-data repeat can answer it.
+			if inOpenTest && isWrite && hasSched && len(fittingGroup) > 0 {
+				hasPresentOrEarlier := false
+				var openWin models.TestWindow
+				hasOpenWin := curPause >= 0 && curPause < sched.Len()
+				if hasOpenWin {
+					openWin = sched.Window(curPause)
+				}
+				for i := range fittingGroup {
+					fm := fittingGroup[i].mock
+					if rp, okP := integrations.RecordingPauseIndex(sched, fm); okP {
+						if rp <= curPause {
+							hasPresentOrEarlier = true
+							break
+						}
+						if hasOpenWin && !openWin.Start.IsZero() && !openWin.End.IsZero() {
+							at := models.PlaceOf(fm)
+							if !at.Before(openWin.Start) && !at.After(openWin.End) {
+								hasPresentOrEarlier = true
+								break
+							}
+						}
+					}
+				}
+				if !hasPresentOrEarlier {
+					return nil, refusedOutcome
+				}
+			}
 			// No-data shape (such as heartbeats and status-only plain-OK
 			// writes whose answers are identical apart from timestamps and
 			// wire receipts): allow repeating ONLY when every differing slot
@@ -2226,33 +2256,6 @@ func decideMySQLOutsidePauseMock(
 					return pm, mysqlOutsidePauseServed
 				}
 				if hasNonFit {
-					return nil, refusedOutcome
-				}
-			}
-			if inOpenTest && isWrite && hasSched && len(fittingGroup) > 0 {
-				hasPresentOrEarlier := false
-				var openWin models.TestWindow
-				hasOpenWin := curPause >= 0 && curPause < sched.Len()
-				if hasOpenWin {
-					openWin = sched.Window(curPause)
-				}
-				for i := range fittingGroup {
-					fm := fittingGroup[i].mock
-					if rp, okP := integrations.RecordingPauseIndex(sched, fm); okP {
-						if rp <= curPause {
-							hasPresentOrEarlier = true
-							break
-						}
-						if hasOpenWin && !openWin.Start.IsZero() && !openWin.End.IsZero() {
-							at := models.PlaceOf(fm)
-							if !at.Before(openWin.Start) && !at.After(openWin.End) {
-								hasPresentOrEarlier = true
-								break
-							}
-						}
-					}
-				}
-				if !hasPresentOrEarlier {
 					return nil, refusedOutcome
 				}
 			}

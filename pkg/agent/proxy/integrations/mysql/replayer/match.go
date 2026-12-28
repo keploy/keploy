@@ -1245,7 +1245,9 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	}
 	resp, ok, miss, err := matchCommandWithCore(ctx, logger, req, mockDb, decodeCtx, noiseEngine, userBodyNoise, opts)
 	matchedRecording := ok && opts.served.mock != nil
-	if matchedRecording || err != nil || opts.coarseWindowTried || opts.exactOnly || !integrations.WindowKindActive(mockDb, models.MySQL) {
+	shapeFinal := (opts.shapeIndexNeverRecorded != nil && *opts.shapeIndexNeverRecorded) ||
+		(opts.outsidePauseRefused != nil && *opts.outsidePauseRefused)
+	if matchedRecording || shapeFinal || err != nil || opts.coarseWindowTried || opts.exactOnly || !integrations.WindowKindActive(mockDb, models.MySQL) {
 		return resp, ok, miss, err
 	}
 	coarseKey := liveMySQLCoarseWindowKey(req, decodeCtx)
