@@ -9,6 +9,7 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -872,10 +873,14 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 				order = ex.Order
 			}
 			var workers []string
-			if n := len(ex.Worker) + len(params.WorkerRuleMocks); n > 0 {
-				workers = make([]string, 0, n)
-				workers = append(workers, entryNames(ex.Worker)...)
-				workers = append(workers, params.WorkerRuleMocks...)
+			if len(ex.Owners) > 0 {
+				if len(params.WorkerRuleMocks) == 0 {
+					workers = workerNames
+				} else if n := len(workerNames) + len(params.WorkerRuleMocks); n > 0 {
+					workers = make([]string, 0, n)
+					workers = append(workers, workerNames...)
+					workers = append(workers, params.WorkerRuleMocks...)
+				}
 			}
 			if err := ows.SetColdCacheOwnersWithSource(ex.Owners, order, workers, false, ex.OwnersFromMappingFile); err != nil {
 				return fmt.Errorf("set cold-cache owners: %w", err)
@@ -886,10 +891,14 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 				order = ex.Order
 			}
 			var workers []string
-			if n := len(ex.Worker) + len(params.WorkerRuleMocks); n > 0 {
-				workers = make([]string, 0, n)
-				workers = append(workers, entryNames(ex.Worker)...)
-				workers = append(workers, params.WorkerRuleMocks...)
+			if len(ex.Owners) > 0 {
+				if len(params.WorkerRuleMocks) == 0 {
+					workers = workerNames
+				} else if n := len(workerNames) + len(params.WorkerRuleMocks); n > 0 {
+					workers = make([]string, 0, n)
+					workers = append(workers, workerNames...)
+					workers = append(workers, params.WorkerRuleMocks...)
+				}
 			}
 			if err := os.SetColdCacheOwners(ex.Owners, order, workers, false); err != nil {
 				return fmt.Errorf("set cold-cache owners: %w", err)
@@ -918,7 +927,7 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 		}
 		a.scopeMu.Lock()
 		a.testPool = append([]string(nil), ex.Pool...)
-		a.testWorker = append([]models.MockEntry(nil), ex.Worker...)
+		a.testWorker = compactTestWorkerScope(ex.Worker)
 		a.forgetReached()
 		a.testOrder = append([]string(nil), ex.Order...)
 		a.testOrderAt = make(map[string]int, len(ex.Order))
@@ -934,7 +943,7 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 		// proxy opened (stageBackgroundExactly): the views from here on are
 		// no staging's.
 		if bg != nil {
-			if err := a.serveBackgroundExactly(es, models.RecordedWithS12Routing, ex.Pool, entryNames(ex.Worker)); err != nil {
+			if err := a.serveBackgroundExactly(es, models.RecordedWithS12Routing, ex.Pool, workerNames); err != nil {
 				return err
 			}
 		} else if err := a.serveBackgroundExactly(es, "", nil, nil); err != nil {
@@ -2471,14 +2480,128 @@ func (a *Agent) diskRecordedBefore() func(t time.Time, visit func(*models.Mock) 
 // process, as a start-up job's lease, lands in whichever test it falls in,
 // which need not be the one the recording was placed after. Before its
 // place it comes after every place the run reached (onceMembers).
+const (
+	workerEntryCurated uint8 = 1 << iota
+	workerEntryRule
+)
+
+// testWorkerScope retains only the three attributes of a staged set's worker
+// scope that serveWorkerExactly reads (mock name, deduplicated place, and
+// curated/rule flags) instead of keeping a copy of full models.MockEntry
+// structs live for the whole set. All names are packed into one immutable
+// string with uint32 end offsets so nameAt allocates zero heap bytes and the
+// per-entry arrays hold zero GC pointers.
+type testWorkerScope struct {
+	names      string
+	nameEnds   []uint32
+	placeNames []string // 1-based: placeIdx[i] == 0 means "" (set start)
+	placeIdx   []uint32 // nil when every entry has Place == ""
+	flags      []uint8  // nil when no entry is curated or worker-rule marked
+}
+
+func compactTestWorkerScope(entries []models.MockEntry) *testWorkerScope {
+	if len(entries) == 0 {
+		return nil
+	}
+	var totalBytes int
+	hasPlace := false
+	hasFlags := false
+	for i := range entries {
+		totalBytes += len(entries[i].Name)
+		if entries[i].Place != "" {
+			hasPlace = true
+		}
+		if entries[i].Name != "" && (models.IsWorkerRuleEntry(entries[i]) || models.IsCuratedBackgroundEntry(entries[i])) {
+			hasFlags = true
+		}
+	}
+	var b strings.Builder
+	b.Grow(totalBytes)
+	nameEnds := make([]uint32, len(entries))
+	var placeNames []string
+	var placeIdx []uint32
+	var placeMap map[string]uint32
+	if hasPlace {
+		placeIdx = make([]uint32, len(entries))
+		placeMap = make(map[string]uint32)
+	}
+	var flags []uint8
+	if hasFlags {
+		flags = make([]uint8, len(entries))
+	}
+	for i := range entries {
+		e := entries[i]
+		b.WriteString(e.Name)
+		nameEnds[i] = uint32(b.Len())
+		if hasPlace && e.Place != "" {
+			idx, ok := placeMap[e.Place]
+			if !ok {
+				placeNames = append(placeNames, e.Place)
+				idx = uint32(len(placeNames))
+				placeMap[e.Place] = idx
+			}
+			placeIdx[i] = idx
+		}
+		if hasFlags && e.Name != "" {
+			var f uint8
+			if models.IsWorkerRuleEntry(e) {
+				f |= workerEntryRule
+			} else if models.IsCuratedBackgroundEntry(e) {
+				f |= workerEntryCurated
+			}
+			flags[i] = f
+		}
+	}
+	return &testWorkerScope{
+		names:      b.String(),
+		nameEnds:   nameEnds,
+		placeNames: placeNames,
+		placeIdx:   placeIdx,
+		flags:      flags,
+	}
+}
+
+func (s *testWorkerScope) len() int {
+	if s == nil {
+		return 0
+	}
+	return len(s.nameEnds)
+}
+
+func (s *testWorkerScope) nameAt(i int) string {
+	var start uint32
+	if i > 0 {
+		start = s.nameEnds[i-1]
+	}
+	return s.names[start:s.nameEnds[i]]
+}
+
+func (s *testWorkerScope) placeAt(i int) string {
+	if s.placeIdx == nil {
+		return ""
+	}
+	p := s.placeIdx[i]
+	if p == 0 {
+		return ""
+	}
+	return s.placeNames[p-1]
+}
+
+func (s *testWorkerScope) flagsAt(i int) uint8 {
+	if s.flags == nil {
+		return 0
+	}
+	return s.flags[i]
+}
+
 // exactWorkerTracker keeps a staging's cumulative reachable worker-scope list
 // across test transitions so serveWorkerExactly adds only what each newly
 // reached test brings instead of scanning, sorting, and allocating the full
 // worker list on every test.
 type exactWorkerTracker struct {
-	workerPtr   *models.MockEntry
+	worker      *testWorkerScope
 	bg          *testBackground
-	byPlace     map[string][]int
+	byPlace     map[string][]int32
 	curated     map[string]bool
 	rules       map[string]bool
 	included    []bool
@@ -2494,31 +2617,36 @@ type exactWorkerTracker struct {
 	initialized bool
 }
 
-func newExactWorkerTracker(worker []models.MockEntry, bg *testBackground) *exactWorkerTracker {
+func newExactWorkerTracker(worker *testWorkerScope, bg *testBackground) *exactWorkerTracker {
+	n := worker.len()
 	tr := &exactWorkerTracker{
+		worker:   worker,
 		bg:       bg,
-		byPlace:  make(map[string][]int),
-		included: make([]bool, len(worker)),
+		byPlace:  make(map[string][]int32),
+		included: make([]bool, n),
 		maxIdx:   -1,
 	}
-	if len(worker) > 0 {
-		tr.workerPtr = &worker[0]
-	}
-	for i, e := range worker {
-		tr.byPlace[e.Place] = append(tr.byPlace[e.Place], i)
-		if e.Name == "" {
+	for i := 0; i < n; i++ {
+		place := worker.placeAt(i)
+		tr.byPlace[place] = append(tr.byPlace[place], int32(i))
+		f := worker.flagsAt(i)
+		if f == 0 {
 			continue
 		}
-		if models.IsWorkerRuleEntry(e) {
+		name := worker.nameAt(i)
+		if name == "" {
+			continue
+		}
+		if f&workerEntryRule != 0 {
 			if tr.rules == nil {
 				tr.rules = make(map[string]bool)
 			}
-			tr.rules[e.Name] = true
-		} else if models.IsCuratedBackgroundEntry(e) {
+			tr.rules[name] = true
+		} else if f&workerEntryCurated != 0 {
 			if tr.curated == nil {
 				tr.curated = make(map[string]bool)
 			}
-			tr.curated[e.Name] = true
+			tr.curated[name] = true
 		}
 	}
 	return tr
@@ -2547,7 +2675,7 @@ func (a *Agent) serveWorkerExactly(es coreAgent.ExactServer) error {
 	a.provenMu.Unlock()
 
 	a.scopeMu.Lock()
-	has := len(a.testWorker) > 0
+	has := a.testWorker.len() > 0
 	if !has {
 		if a.testWorkerState != nil && a.testWorkerState.sentES == es && a.testWorkerState.sentEmpty {
 			a.scopeMu.Unlock()
@@ -2562,7 +2690,7 @@ func (a *Agent) serveWorkerExactly(es coreAgent.ExactServer) error {
 			return err
 		}
 		a.scopeMu.Lock()
-		if len(a.testWorker) == 0 {
+		if a.testWorker.len() == 0 {
 			if a.testWorkerState == nil {
 				a.testWorkerState = &exactWorkerTracker{maxIdx: -1}
 			}
@@ -2580,11 +2708,7 @@ func (a *Agent) serveWorkerExactly(es coreAgent.ExactServer) error {
 	}
 
 	tr := a.testWorkerState
-	var curPtr *models.MockEntry
-	if len(a.testWorker) > 0 {
-		curPtr = &a.testWorker[0]
-	}
-	if tr == nil || len(tr.included) != len(a.testWorker) || tr.workerPtr != curPtr || tr.bg != a.testBg {
+	if tr == nil || tr.worker != a.testWorker || tr.bg != a.testBg {
 		tr = newExactWorkerTracker(a.testWorker, a.testBg)
 		a.testWorkerState = tr
 	}
@@ -2608,7 +2732,8 @@ func (a *Agent) serveWorkerExactly(es coreAgent.ExactServer) error {
 			prevIdx := tr.maxIdx
 			var newIdxs []int
 			for _, place := range pending {
-				for _, idx := range tr.byPlace[place] {
+				for _, idx32 := range tr.byPlace[place] {
+					idx := int(idx32)
 					if tr.included[idx] {
 						continue
 					}
@@ -2627,7 +2752,7 @@ func (a *Agent) serveWorkerExactly(es coreAgent.ExactServer) error {
 				deltaNames = make([]string, 0, len(newIdxs))
 				for _, idx := range newIdxs {
 					tr.included[idx] = true
-					deltaNames = append(deltaNames, a.testWorker[idx].Name)
+					deltaNames = append(deltaNames, a.testWorker.nameAt(idx))
 				}
 				tr.maxIdx = prevIdx
 				tr.reachable = append(tr.reachable, deltaNames...)
@@ -2643,9 +2768,9 @@ func (a *Agent) serveWorkerExactly(es coreAgent.ExactServer) error {
 					}
 				}
 				tr.reachable = tr.reachable[:0]
-				for i, e := range a.testWorker {
+				for i := 0; i < a.testWorker.len(); i++ {
 					if tr.included[i] {
-						tr.reachable = append(tr.reachable, e.Name)
+						tr.reachable = append(tr.reachable, a.testWorker.nameAt(i))
 					}
 				}
 				tr.reusable, tr.ruleReus = tr.classifyAdded(tr.reachable)
@@ -2661,7 +2786,8 @@ func (a *Agent) serveWorkerExactly(es coreAgent.ExactServer) error {
 					continue
 				}
 				var idleIdxs []int
-				for _, idx := range idxs {
+				for _, idx32 := range idxs {
+					idx := int(idx32)
 					if tr.included[idx] {
 						continue
 					}
@@ -2669,14 +2795,15 @@ func (a *Agent) serveWorkerExactly(es coreAgent.ExactServer) error {
 					if idx > tr.maxIdx {
 						tr.maxIdx = idx
 					}
-					if a.testBg.idle[a.testWorker[idx].Name] {
+					name := a.testWorker.nameAt(idx)
+					if a.testBg.idle[name] {
 						idleIdxs = append(idleIdxs, idx)
 						continue
 					}
-					deltaNames = append(deltaNames, a.testWorker[idx].Name)
+					deltaNames = append(deltaNames, name)
 				}
 				for _, idx := range idleIdxs {
-					deltaNames = append(deltaNames, a.testWorker[idx].Name)
+					deltaNames = append(deltaNames, a.testWorker.nameAt(idx))
 				}
 			}
 			if len(deltaNames) == 0 {
@@ -2698,21 +2825,23 @@ func (a *Agent) serveWorkerExactly(es coreAgent.ExactServer) error {
 		clear(tr.included)
 		tr.maxIdx = -1
 		tr.onceAhead = 0
-		for i, e := range a.testWorker {
-			early := a.testBg != nil && a.testBg.noSibling[e.Name]
-			ahead := e.Place != "" && !a.testReached[e.Place]
-			if ahead && !early && !once[e.Name] {
+		for i := 0; i < a.testWorker.len(); i++ {
+			name := a.testWorker.nameAt(i)
+			place := a.testWorker.placeAt(i)
+			early := a.testBg != nil && a.testBg.noSibling[name]
+			ahead := place != "" && !a.testReached[place]
+			if ahead && !early && !once[name] {
 				continue
 			}
 			tr.included[i] = true
 			if i > tr.maxIdx {
 				tr.maxIdx = i
 			}
-			if a.testBg != nil && ahead && !early && once[e.Name] {
+			if a.testBg != nil && ahead && !early && once[name] {
 				tr.onceAhead++
 			}
 		}
-		tr.reachable = reachableWorker(a.testWorker, a.testReached, a.testReachAt, a.testBg, once)
+		tr.reachable = reachableCompactWorker(a.testWorker, a.testReached, a.testReachAt, a.testBg, once)
 		tr.reusable, tr.ruleReus = tr.classifyAdded(tr.reachable)
 		if len(once) > 0 {
 			tr.lastOnce = maps.Clone(once)
@@ -2762,7 +2891,7 @@ func (a *Agent) serveWorkerExactly(es coreAgent.ExactServer) error {
 		}
 	}
 	a.scopeMu.Lock()
-	if a.testWorkerState == tr && len(a.testWorker) == len(workerSnap) {
+	if a.testWorkerState == tr && a.testWorker == workerSnap {
 		if err == nil {
 			tr.sentES = es
 		} else {
@@ -3041,6 +3170,11 @@ func onceMembers(series map[string][]string, once []string) map[string]bool {
 // recording placed where the run is answers first), then a delivering answer
 // before an idle one, then recorded order. With bg nil, in recorded order.
 func reachableWorker(worker []models.MockEntry, reachedTest map[string]bool, reachedAt map[string]int, bg *testBackground, once map[string]bool) []string {
+	return reachableCompactWorker(compactTestWorkerScope(worker), reachedTest, reachedAt, bg, once)
+}
+
+func reachableCompactWorker(worker *testWorkerScope, reachedTest map[string]bool, reachedAt map[string]int, bg *testBackground, once map[string]bool) []string {
+	n := worker.len()
 	type reached struct {
 		name string
 		rank int
@@ -3048,21 +3182,23 @@ func reachableWorker(worker []models.MockEntry, reachedTest map[string]bool, rea
 		at   int
 	}
 	var rs []reached
-	for i, e := range worker {
-		early := bg != nil && bg.noSibling[e.Name]
-		ahead := e.Place != "" && !reachedTest[e.Place]
-		if ahead && !early && !once[e.Name] {
+	for i := 0; i < n; i++ {
+		name := worker.nameAt(i)
+		place := worker.placeAt(i)
+		early := bg != nil && bg.noSibling[name]
+		ahead := place != "" && !reachedTest[place]
+		if ahead && !early && !once[name] {
 			continue
 		}
-		r := reached{name: e.Name, at: i}
+		r := reached{name: name, at: i}
 		if bg != nil {
-			if e.Place != "" && !early {
-				r.rank = reachedAt[e.Place]
+			if place != "" && !early {
+				r.rank = reachedAt[place]
 				if ahead {
 					r.rank = math.MaxInt
 				}
 			}
-			r.idle = bg.idle[e.Name]
+			r.idle = bg.idle[name]
 		}
 		rs = append(rs, r)
 	}
