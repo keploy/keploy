@@ -271,6 +271,52 @@ func TestHTTP_DateZoneOrder_SharedWiringAndMultiPageDisk(t *testing.T) {
 					t.Fatalf("multibatch disk 4500 read: ok=%v got=%v err=%v, want dr-today-last", okDR, gotDR, errDR)
 				}
 			})
+
+			// Login before zone: an exact same-login recording with a phantom-offset
+			// date (rank 1) must beat an opaque/other-login recording with a known-zone
+			// date (rank 0) in both memory and giant disk paths.
+			t.Run("login_before_zone_exact_login_beats_opaque_known_zone", func(t *testing.T) {
+				const (
+					liveAuth   = "Bearer tok-live-exact-user"
+					opaqueAuth = "Bearer tok-opaque-other-user"
+				)
+				authHdrs := http.Header{
+					"Host":          {"api.internal"},
+					"Accept":        {"application/json"},
+					"Content-Type":  {"application/json"},
+					"Authorization": {liveAuth},
+				}
+				tsBase := recAt.Add(60 * time.Second)
+				makeAuthMock := func(name, auth, day, resp string, ts time.Time) *models.Mock {
+					m := makeSessionMock(name, "POST", "http://api.internal/v1/auth-report", `{"day":"`+day+`"}`, resp, ts, false)
+					m.Spec.HTTPReq.Header["Authorization"] = auth
+					return m
+				}
+				for _, tc := range []struct {
+					label string
+					fills int
+				}{
+					{"mem_20", 18},
+					{"disk_4500", 4500},
+				} {
+					mocks := make([]*models.Mock, 0, 2+tc.fills)
+					// Opaque-token recording arrives FIRST with known-zone date (2026-12-24 -> rank 0).
+					mocks = append(mocks, makeAuthMock("opaque-known-today", opaqueAuth, "2026-12-24", `{"ans":"OPAQUE_TODAY"}`, tsBase))
+					for i := 0; i < tc.fills; i++ {
+						mocks = append(mocks, makeAuthMock(
+							fmt.Sprintf("auth-fill-%04d", i), opaqueAuth, fmt.Sprintf("2020-01-%02d", (i%28)+1),
+							fmt.Sprintf(`{"fill":%d}`, i), tsBase.Add(time.Duration(i+1)*time.Microsecond),
+						))
+					}
+					// Exact same-login recording arrives LAST with phantom-zone date (2026-12-23 -> rank 1).
+					mocks = append(mocks, makeAuthMock("exact-login-yest", liveAuth, "2026-12-23", `{"ans":"EXACT_LOGIN_YEST"}`, tsBase.Add(2*time.Second)))
+					mm := buildDiskEnv(t, recAt, liveNow, mocks)
+					ok, got, _, _, err := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/v1/auth-report", authHdrs, []byte(`{"day":"2026-12-26"}`), mm, mm, nil, true, true)
+					if err != nil || !ok || got == nil || got.Name != "exact-login-yest" {
+						t.Fatalf("%s (%s) login_before_zone: ok=%v got=%v err=%v, want exact-login-yest", tc.label, mode.name, ok, got, err)
+					}
+				}
+			})
 		})
 	}
 }

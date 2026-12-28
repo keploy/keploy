@@ -1063,3 +1063,200 @@ func TestFilterOutsideFieldOwners_OldYYYYMMDDAccountIDSwappedOrder(t *testing.T)
 		t.Fatalf("expected fits=[false true] (only acct-10000102), got %v", fits)
 	}
 }
+
+func TestOutsideOwnerTierStream_ParityWithFilterOutsideFieldOwners(t *testing.T) {
+	type recCand struct {
+		fields   map[string]string
+		servable bool
+	}
+	const (
+		uuidA = "11111111-1111-4111-8111-111111111111"
+		uuidB = "22222222-2222-4222-8222-222222222222"
+		uuidX = "33333333-3333-4333-8333-333333333333"
+		uuidY = "44444444-4444-4444-8444-444444444444"
+		uuidZ = "99999999-9999-4999-8999-999999999999"
+	)
+
+	evalStream := func(cands []recCand, live map[string]string) ([]bool, bool) {
+		n := len(cands)
+		if n == 0 {
+			return nil, false
+		}
+		if n == 1 || len(live) == 0 {
+			return allTrueSlice(n), false
+		}
+		strongFields, weakFields := SplitOutsideOwnerFields(live, nil)
+		matches := func(c recCand, req []OutsideOwnerField) bool {
+			for _, f := range req {
+				if v, ok := c.fields[f.Path]; !ok || v != f.Val {
+					return false
+				}
+			}
+			return true
+		}
+
+		strongStream := NewOutsideOwnerTierStream(strongFields)
+		weakStream := NewOutsideOwnerTierStream(weakFields)
+		for _, c := range cands {
+			valFn := func(p string) (string, bool) {
+				v, ok := c.fields[p]
+				return v, ok
+			}
+			strongStream.Observe(valFn)
+			if c.servable {
+				weakStream.Observe(valFn)
+			}
+		}
+		if strongStream.Contradicted() {
+			return allTrueSlice(n), false
+		}
+		reqStrong, strongDecided := strongStream.RequiredFields()
+		fits := allTrueSlice(n)
+		if strongDecided {
+			for i, c := range cands {
+				if !matches(c, reqStrong) {
+					fits[i] = false
+				}
+			}
+			// Re-evaluate weak only over strong-surviving servable candidates.
+			weakStream = NewOutsideOwnerTierStream(weakFields)
+			for i, c := range cands {
+				if fits[i] && c.servable {
+					weakStream.Observe(func(p string) (string, bool) {
+						v, ok := c.fields[p]
+						return v, ok
+					})
+				}
+			}
+		}
+		reqWeak, weakDecided := weakStream.RequiredFields()
+		if weakDecided {
+			for i, c := range cands {
+				if fits[i] && c.servable && !matches(c, reqWeak) {
+					fits[i] = false
+				}
+			}
+		}
+		return fits, strongDecided || weakDecided
+	}
+
+	cases := []struct {
+		name  string
+		cands []recCand
+		live  map[string]string
+	}{
+		{
+			name: "weak_exhausted_serves_next_unused",
+			cands: []recCand{
+				{servable: false, fields: map[string]string{"worker_no": "3", "run_id": uuidA}},
+				{servable: true, fields: map[string]string{"worker_no": "4", "run_id": uuidB}},
+				{servable: true, fields: map[string]string{"worker_no": "5", "run_id": uuidX}},
+			},
+			live: map[string]string{"worker_no": "3", "run_id": uuidZ},
+		},
+		{
+			name: "weak_available_orders_first",
+			cands: []recCand{
+				{servable: true, fields: map[string]string{"worker_no": "4", "run_id": uuidB}},
+				{servable: true, fields: map[string]string{"worker_no": "3", "run_id": uuidA}},
+			},
+			live: map[string]string{"worker_no": "3", "run_id": uuidZ},
+		},
+		{
+			name: "weak_contradiction_eu_1_us_7_live_eu_7",
+			cands: []recCand{
+				{servable: true, fields: map[string]string{"region": "eu", "shard": "1"}},
+				{servable: true, fields: map[string]string{"region": "us", "shard": "7"}},
+			},
+			live: map[string]string{"region": "eu", "shard": "7"},
+		},
+		{
+			name: "weak_contradiction_resolved_by_third_candidate",
+			cands: []recCand{
+				{servable: true, fields: map[string]string{"region": "eu", "shard": "1"}},
+				{servable: true, fields: map[string]string{"region": "us", "shard": "7"}},
+				{servable: true, fields: map[string]string{"region": "eu", "shard": "7"}},
+			},
+			live: map[string]string{"region": "eu", "shard": "7"},
+		},
+		{
+			name: "strong_used_blocks_other_unused",
+			cands: []recCand{
+				{servable: false, fields: map[string]string{"user_id": uuidA, "worker_no": "3"}},
+				{servable: true, fields: map[string]string{"user_id": uuidB, "worker_no": "3"}},
+			},
+			live: map[string]string{"user_id": uuidA, "worker_no": "3"},
+		},
+		{
+			name: "strong_contradiction_skips_weak_too",
+			cands: []recCand{
+				{servable: true, fields: map[string]string{"a": uuidA, "b": uuidX, "region": "eu"}},
+				{servable: true, fields: map[string]string{"a": uuidB, "b": uuidY, "region": "us"}},
+			},
+			live: map[string]string{"a": uuidA, "b": uuidY, "region": "eu"},
+		},
+		{
+			name: "strong_narrows_then_weak_orders_survivors",
+			cands: []recCand{
+				{servable: true, fields: map[string]string{"user_id": uuidA, "worker_no": "1"}},
+				{servable: true, fields: map[string]string{"user_id": uuidA, "worker_no": "3"}},
+				{servable: true, fields: map[string]string{"user_id": uuidB, "worker_no": "3"}},
+			},
+			live: map[string]string{"user_id": uuidA, "worker_no": "3"},
+		},
+		{
+			name: "strong_narrows_then_weak_contradiction_keeps_strong",
+			cands: []recCand{
+				{servable: true, fields: map[string]string{"user_id": uuidA, "region": "eu", "shard": "1"}},
+				{servable: true, fields: map[string]string{"user_id": uuidA, "region": "us", "shard": "7"}},
+				{servable: true, fields: map[string]string{"user_id": uuidB, "region": "eu", "shard": "7"}},
+			},
+			live: map[string]string{"user_id": uuidA, "region": "eu", "shard": "7"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wantFits, wantDecided := FilterOutsideFieldOwners(
+				tc.cands,
+				func(c recCand, p string) (string, bool) {
+					v, ok := c.fields[p]
+					return v, ok
+				},
+				func(c recCand) bool { return c.servable },
+				tc.live,
+				nil,
+			)
+			gotFits, gotDecided := evalStream(tc.cands, tc.live)
+			if gotDecided != wantDecided || !slices.Equal(gotFits, wantFits) {
+				t.Fatalf("stream mismatch: got=(decided=%v fits=%v), want=(decided=%v fits=%v)",
+					gotDecided, gotFits, wantDecided, wantFits)
+			}
+		})
+	}
+
+	t.Run("multi_word_over_64_fields", func(t *testing.T) {
+		live := make(map[string]string, 80)
+		c0 := recCand{servable: true, fields: make(map[string]string, 80)}
+		c1 := recCand{servable: true, fields: make(map[string]string, 80)}
+		for i := 0; i < 80; i++ {
+			k := fmt.Sprintf("f%03d", i)
+			live[k] = fmt.Sprintf("v%d", i)
+			c0.fields[k] = "other"
+			c1.fields[k] = "other"
+		}
+		c1.fields["f075"] = live["f075"]
+		cands := []recCand{c0, c1}
+		wantFits, wantDecided := FilterOutsideFieldOwners(
+			cands,
+			func(c recCand, p string) (string, bool) { v, ok := c.fields[p]; return v, ok },
+			func(c recCand) bool { return c.servable },
+			live,
+			nil,
+		)
+		gotFits, gotDecided := evalStream(cands, live)
+		if !wantDecided || gotDecided != wantDecided || !slices.Equal(gotFits, wantFits) {
+			t.Fatalf("multi-word mismatch: got=(%v,%v), want=(%v,%v)", gotDecided, gotFits, wantDecided, wantFits)
+		}
+	})
+}

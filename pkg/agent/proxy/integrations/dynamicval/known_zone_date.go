@@ -80,7 +80,7 @@ func parseCalendarDayPair(recVal, liveVal string) (time.Time, time.Time, bool) {
 // explicit zone). Non-day timestamps and non-date strings return true.
 //
 // Used strictly to ORDER known-zone matches ahead of phantom IANA-offset
-// matches (INBOX 04:10 #3, INBOX 05:18 #2), never to refuse an unlearned
+// matches across known vs unlearned time zones, never to refuse an unlearned
 // cross-midnight timezone such as an app in +05:30 beside a UTC agent.
 func SameClockDateInKnownZones(recVal, liveVal string, opts Options) bool {
 	if opts.RecordedAt.IsZero() || opts.Now.IsZero() {

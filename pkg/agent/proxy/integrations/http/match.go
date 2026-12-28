@@ -2960,17 +2960,51 @@ func (h *HTTP) matchGiantStrict(
 			if wantKnownFirst {
 				dynNow = integrations.AppClockNow(mockDb, time.Now())
 			}
-			passes := []bool{false}
-			if wantKnownFirst {
+			liveH := buildLiveHeaderLower(input.header)
+			wantExactLoginFirst := wantKnownFirst && liveHasOutsideLoginHeader(input.header)
+			type giantDynPass struct {
+				exactLoginOnly bool
+				knownOnly      bool
+			}
+			var passes []giantDynPass
+			switch {
+			case wantExactLoginFirst:
+				// Login always stands before date-zone rank: try exact-login
+				// known-zone (rank 0) first, then exact-login any rank, then
+				// non-exact-login known-zone, then remaining candidates.
+				passes = []giantDynPass{
+					{exactLoginOnly: true, knownOnly: true},
+					{exactLoginOnly: true, knownOnly: false},
+					{exactLoginOnly: false, knownOnly: true},
+					{exactLoginOnly: false, knownOnly: false},
+				}
+			case wantKnownFirst:
 				// Only stop early across giant disk chunks at rank 0 (known clock
 				// zone); if pass 1 sees only higher-rank candidates, pass 2 serves
 				// them so nothing is refused.
-				passes = []bool{true, false}
+				passes = []giantDynPass{
+					{knownOnly: true},
+					{knownOnly: false},
+				}
+			default:
+				passes = []giantDynPass{{}}
 			}
-			sawDeferredRank := false
-			for _, knownOnly := range passes {
-				if !knownOnly && wantKnownFirst && !sawDeferredRank {
-					break
+			var (
+				sawExactDeferred bool
+				sawOtherRank0    bool
+				sawOtherDeferred bool
+			)
+			for passIdx, pass := range passes {
+				if passIdx > 0 {
+					if pass.exactLoginOnly && !pass.knownOnly && !sawExactDeferred {
+						continue
+					}
+					if !pass.exactLoginOnly && pass.knownOnly && !sawOtherRank0 {
+						continue
+					}
+					if !pass.exactLoginOnly && !pass.knownOnly && !sawOtherDeferred && !sawExactDeferred {
+						continue
+					}
 				}
 				streamErr := mergeHTTPGiantChunksCtx(ctx, mockDb, perTestMocks, []string{exactWinKey}, 2048, func(rawChunk []*models.Mock) bool {
 					if err := ctx.Err(); err != nil {
@@ -2981,19 +3015,34 @@ func (h *HTTP) matchGiantStrict(
 					if len(ch) == 0 {
 						return true
 					}
-					if knownOnly {
-						var rank0 []*models.Mock
+					if pass.exactLoginOnly || pass.knownOnly {
+						var selected []*models.Mock
 						for _, cm := range ch {
-							if h.httpMockDateZoneRank(ctx, mockDb, input, live, cm, strict, dynNow) == dynamicval.DateZoneRankKnownZone {
-								rank0 = append(rank0, cm)
-							} else {
-								sawDeferredRank = true
+							exactLogin := !wantExactLoginFirst || anyFitHasExactLogin([]*models.Mock{cm}, liveH)
+							isRank0 := !wantKnownFirst || h.httpMockDateZoneRank(ctx, mockDb, input, live, cm, strict, dynNow) == dynamicval.DateZoneRankKnownZone
+							if passIdx == 0 {
+								if exactLogin {
+									if !isRank0 {
+										sawExactDeferred = true
+									}
+								} else if isRank0 {
+									sawOtherRank0 = true
+								} else {
+									sawOtherDeferred = true
+								}
 							}
+							if pass.exactLoginOnly && !exactLogin {
+								continue
+							}
+							if pass.knownOnly && !isRank0 {
+								continue
+							}
+							selected = append(selected, cm)
 						}
-						if len(rank0) == 0 {
+						if len(selected) == 0 {
 							return true
 						}
-						ch = rank0
+						ch = selected
 					}
 					sv, ans, rty, err := h.strictDynamicValServeTransient(ctx, input, live, ch, own, mockDb, strict, statefulMocks)
 					if err != nil {
