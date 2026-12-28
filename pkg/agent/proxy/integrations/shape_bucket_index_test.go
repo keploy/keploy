@@ -2239,6 +2239,7 @@ func TestShapeBucketIndex_RefuseUnknownUUIDBareIDOnlyAndMultiSlot(t *testing.T) 
 	t.Run("wrapped_rec_never_refuses", func(t *testing.T) {
 		mocks := []*models.Mock{
 			makeTestRecMock("m-0", recTS, map[string]string{"id": "sess:" + uA}),
+			makeTestRecMock("m-1", recTS.Add(time.Second), map[string]string{"id": "sess:" + uB}),
 		}
 		idx := buildIdx(t, "wrapped-rec", mocks, func(m *models.Mock) ShapeBucketExtracted {
 			return ShapeBucketExtracted{
@@ -2253,8 +2254,8 @@ func TestShapeBucketIndex_RefuseUnknownUUIDBareIDOnlyAndMultiSlot(t *testing.T) 
 				LoginHash:         1,
 				RefuseUnknownUUID: true,
 			})
-			if q.NeverRecorded {
-				t.Fatalf("wrapped recorded ID falsely refused live %q", liveVal)
+			if q.NeverRecorded || q.UseSlowPath {
+				t.Fatalf("wrapped recorded ID falsely refused or hit slow path for live %q: %+v", liveVal, q)
 			}
 		}
 	})
@@ -2262,6 +2263,7 @@ func TestShapeBucketIndex_RefuseUnknownUUIDBareIDOnlyAndMultiSlot(t *testing.T) 
 	t.Run("bare_rec_wrapped_live_never_refuses", func(t *testing.T) {
 		mocks := []*models.Mock{
 			makeTestRecMock("m-0", recTS, map[string]string{"id": uA}),
+			makeTestRecMock("m-1", recTS.Add(time.Second), map[string]string{"id": uB}),
 		}
 		idx := buildIdx(t, "bare-rec-wrapped-live", mocks, func(m *models.Mock) ShapeBucketExtracted {
 			return ShapeBucketExtracted{
@@ -2275,8 +2277,8 @@ func TestShapeBucketIndex_RefuseUnknownUUIDBareIDOnlyAndMultiSlot(t *testing.T) 
 			LoginHash:         1,
 			RefuseUnknownUUID: true,
 		})
-		if q.NeverRecorded {
-			t.Fatalf("wrapped live ID falsely refused against bare recorded UUID")
+		if q.NeverRecorded || q.UseSlowPath {
+			t.Fatalf("wrapped live ID falsely refused or hit slow path against bare recorded UUID: %+v", q)
 		}
 	})
 
@@ -2305,6 +2307,7 @@ func TestShapeBucketIndex_RefuseUnknownUUIDBareIDOnlyAndMultiSlot(t *testing.T) 
 	t.Run("unsafe_field_rec_never_refuses", func(t *testing.T) {
 		mocks := []*models.Mock{
 			makeTestRecMock("m-0", recTS, map[string]string{"request_id": uA}),
+			makeTestRecMock("m-1", recTS.Add(time.Second), map[string]string{"request_id": uB}),
 		}
 		idx := buildIdx(t, "unsafe-field-rec", mocks, func(m *models.Mock) ShapeBucketExtracted {
 			return ShapeBucketExtracted{
@@ -2318,8 +2321,8 @@ func TestShapeBucketIndex_RefuseUnknownUUIDBareIDOnlyAndMultiSlot(t *testing.T) 
 			LoginHash:         1,
 			RefuseUnknownUUID: true,
 		})
-		if q.NeverRecorded {
-			t.Fatalf("unsafe field request_id falsely refused unknown UUID")
+		if q.NeverRecorded || q.UseSlowPath {
+			t.Fatalf("unsafe field request_id falsely refused or hit slow path for unknown UUID: %+v", q)
 		}
 	})
 
@@ -2445,6 +2448,7 @@ func TestShapeBucketIndex_RefuseUnknownUUIDBareIDOnlyAndMultiSlot(t *testing.T) 
 	t.Run("owned_by_open_test_disables_refuse_unknown_uuid", func(t *testing.T) {
 		mocks := []*models.Mock{
 			makeTestRecMock("m-0", recTS, map[string]string{"id": uA}),
+			makeTestRecMock("m-1", recTS.Add(time.Second), map[string]string{"id": uB}),
 		}
 		idx := buildIdx(t, "owned-by-open-test", mocks, func(m *models.Mock) ShapeBucketExtracted {
 			return ShapeBucketExtracted{
@@ -2462,8 +2466,8 @@ func TestShapeBucketIndex_RefuseUnknownUUIDBareIDOnlyAndMultiSlot(t *testing.T) 
 			LoginHash:         1,
 			RefuseUnknownUUID: true,
 		})
-		if q.NeverRecorded {
-			t.Fatalf("HasOwnedByOpenTest=true falsely refused unknown UUID: %+v", q)
+		if q.NeverRecorded || q.UseSlowPath {
+			t.Fatalf("HasOwnedByOpenTest=true falsely refused or hit slow path for unknown UUID: %+v", q)
 		}
 	})
 }
@@ -2479,6 +2483,7 @@ func TestShapeBucketIndex_RefuseUnclearRespectsD1R2RuntimeAndWrappedIDs(t *testi
 
 	mocks := []*models.Mock{
 		makeTestRecMock("m-0", recTS, map[string]string{"val": "Order#1"}),
+		makeTestRecMock("m-1", recTS.Add(time.Second), map[string]string{"val": "Order#3"}),
 	}
 	db := newShapeBucketTestDB(mocks)
 	idx, _, err := GetOrBuildShapeBucketIndex(context.Background(), db, ShapeBucketConfig{
@@ -2505,7 +2510,7 @@ func TestShapeBucketIndex_RefuseUnclearRespectsD1R2RuntimeAndWrappedIDs(t *testi
 		t.Fatalf("build failed: %v", err)
 	}
 	if idx.posUnclearRefusable == nil || !idx.posUnclearRefusable[0] {
-		t.Fatalf("expected posUnclearRefusable[0]=true for Order#1 cohort")
+		t.Fatalf("expected posUnclearRefusable[0]=true for Order#1/Order#3 cohort")
 	}
 
 	// Control: another non-AppMinted VerdictUnclear value MUST refuse.
@@ -2535,8 +2540,8 @@ func TestShapeBucketIndex_RefuseUnclearRespectsD1R2RuntimeAndWrappedIDs(t *testi
 			LoginHash:     1,
 			RefuseUnclear: ShapeBucketRefuseUnclearAlways,
 		})
-		if q.NeverRecorded {
-			t.Fatalf("RefuseUnclearAlways falsely refused %s=%q: %+v", sl.FieldName, sl.Value, q)
+		if q.NeverRecorded || q.UseSlowPath {
+			t.Fatalf("RefuseUnclearAlways falsely refused or hit slow path for %s=%q: %+v", sl.FieldName, sl.Value, q)
 		}
 	}
 }
