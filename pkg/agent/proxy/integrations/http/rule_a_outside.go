@@ -305,7 +305,8 @@ func httpWriteDiffDisallowedCore(
 		}
 		if dynamicval.AdmitBareReceiptWriteDiffWithOptions(fieldName, rec, live, fieldOpts) ||
 			isEmbeddedDatedTextSameNonDatePair(rec, recAt, live, opts.Now) ||
-			(!isClockDateOrTimeToken(rec) && !isClockDateOrTimeToken(live) && isDatedTextAllowedPair(rec, recAt, live, opts.Now)) {
+			(!isClockDateOrTimeToken(rec) && !isClockDateOrTimeToken(live) && isDatedTextAllowedPair(rec, recAt, live, opts.Now)) ||
+			(!bareReceipt && httpProseOnlyCounterOrHexDiffers(rec, live)) {
 			continue
 		}
 		if bareReceipt {
@@ -314,6 +315,66 @@ func httpWriteDiffDisallowedCore(
 		hasUnadmittedOther = true
 	}
 	return hasMovedClock && hasUnadmittedOther
+}
+
+// httpProseOnlyCounterOrHexDiffers reports whether rec and live are multi-word
+// prose strings with identical fixed word tokens where every differing token is
+// a pure integer counter or an app-minted hex/UUID trace token (for example,
+// "heartbeat 1, trace 9a4f8a60fc71e310" vs "heartbeat 19, trace 88a19d8e7e30bcae").
+func httpProseOnlyCounterOrHexDiffers(rec, live string) bool {
+	split := func(s string) []string {
+		return strings.FieldsFunc(s, func(r rune) bool {
+			return r == ' ' || r == '\t' || r == ',' || r == ';' || r == ':' || r == '='
+		})
+	}
+	rToks := split(rec)
+	lToks := split(live)
+	if len(rToks) < 2 || len(rToks) != len(lToks) {
+		return false
+	}
+	isDigits := func(s string) bool {
+		if len(s) == 0 {
+			return false
+		}
+		for i := 0; i < len(s); i++ {
+			if s[i] < '0' || s[i] > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	isHexTrace := func(s string) bool {
+		if isUUID36(s) || isAppMintedIDToken(s) {
+			return true
+		}
+		if len(s) < 16 {
+			return false
+		}
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+				return false
+			}
+		}
+		return true
+	}
+	hasSharedWord := false
+	hasDiff := false
+	for i := range rToks {
+		rt, lt := rToks[i], lToks[i]
+		if rt == lt {
+			if !isDigits(rt) && !isHexTrace(rt) {
+				hasSharedWord = true
+			}
+			continue
+		}
+		hasDiff = true
+		if (isDigits(rt) && isDigits(lt)) || (isHexTrace(rt) && isHexTrace(lt)) {
+			continue
+		}
+		return false
+	}
+	return hasSharedWord && hasDiff
 }
 
 // httpRuleAWriteDiffHasPlainEntityOrEcho reports whether any dynamicval-different

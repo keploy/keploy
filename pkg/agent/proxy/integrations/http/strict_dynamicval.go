@@ -6801,7 +6801,7 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 	}
 	if !opts.MockReplay && recVal != "" && liveVal != "" {
 		bound, conflict := bindings.lookup(recVal, liveVal)
-		if conflict && !(isBucketRepeatableRead(s.ctx) && isHTTPBucketUnsafeFieldName(fieldPath)) {
+		if conflict && (!isBucketRepeatableRead(s.ctx) || !isHTTPBucketUnsafeFieldName(fieldPath)) {
 			return s.refuse(refuseDynamicValDifferent, fieldPath)
 		}
 		if bindings.hasLive(liveVal) {
@@ -8910,7 +8910,7 @@ func (s *dynamicEvalState) shouldEvalSlashValueWhole(fieldPath, recVal, liveVal 
 		return true
 	}
 	if !opts.MockReplay && recVal != "" && liveVal != "" {
-		if bound, conflict := bindings.lookup(recVal, liveVal); bound || (conflict && !(isBucketRepeatableRead(s.ctx) && isHTTPBucketUnsafeFieldName(fieldPath))) {
+		if bound, conflict := bindings.lookup(recVal, liveVal); bound || (conflict && (!isBucketRepeatableRead(s.ctx) || !isHTTPBucketUnsafeFieldName(fieldPath))) {
 			return true
 		}
 	}

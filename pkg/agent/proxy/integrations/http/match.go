@@ -2623,6 +2623,14 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 				continue
 			}
 			if served == nil {
+				if isBucketNarrowed(matchCtx) {
+					if diag == nil {
+						diag = &matchDiag{phase: models.MatchPhaseStrict}
+					}
+					diag.outsidePauseRefused = true
+					diag.shapeBucketRefused = true
+					return false, nil, diag, nil
+				}
 				if diag != nil && diag.answered != nil {
 					return false, nil, diag, nil
 				}
@@ -2795,6 +2803,14 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 				h.noteOutsideTestServe(matchCtx, input, mockDb, served, headerNoise, userBodyNoise, urlNoise, nonConsuming)
 			}
 			return true, served, nil, nil
+		}
+		if isBucketNarrowed(matchCtx) {
+			if diag == nil {
+				diag = &matchDiag{phase: models.MatchPhaseStrict}
+			}
+			diag.outsidePauseRefused = true
+			diag.shapeBucketRefused = true
+			return false, nil, diag, nil
 		}
 		if fallbackOnly {
 			return false, nil, diag, nil
@@ -5101,7 +5117,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 							} else if exactOrServing && !inOpenOutsideWritePass1 {
 								if own != nil && own(m) && !integrations.IsOutsideEveryTestRecording(mockDb, m) {
 									recPath, _ := recordedStrictURL(m)
-									if httpOwnCoarsePathCouldMatch(recPath, input.url.Path) {
+									if recPath != input.url.Path && httpOwnCoarsePathCouldMatch(recPath, input.url.Path) {
 										filtered = append(filtered, m)
 										continue
 									}
@@ -5743,7 +5759,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 				} else if exactOrServing && !inOpenOutsideWrite {
 					if own != nil && own(m) && !integrations.IsOutsideEveryTestRecording(mockDb, m) {
 						recPath, _ := recordedStrictURL(m)
-						if httpOwnCoarsePathCouldMatch(recPath, input.url.Path) {
+						if recPath != input.url.Path && httpOwnCoarsePathCouldMatch(recPath, input.url.Path) {
 							filtered = append(filtered, m)
 							continue
 						}
