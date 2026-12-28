@@ -1256,7 +1256,7 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 		for p, liveSl := range spec.liveSlots {
 			lv := strings.TrimSpace(liveSl.Value)
 			rv := strings.TrimSpace(recEx.Slots[p].Value)
-			if isHTTPBucketUnsafeFieldName(liveSl.FieldName) || spec.slotKeys[p].isUnsafe {
+			if isHTTPBucketUnsafeFieldName(liveSl.FieldName) {
 				if allowEphemeralOnly || spec.isWrite {
 					continue
 				}
@@ -1403,11 +1403,11 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 			}
 		}
 		checked := 0
-		for i := startIdx; i < idx.NumRecs && checked < httpShapeBucketWindow64; i++ {
+		for offset := 0; offset < idx.NumRecs && checked < httpShapeBucketWindow64; offset++ {
 			if ctx.Err() != nil {
 				return nil, ""
 			}
-			ri := uint32(i)
+			ri := uint32((startIdx + offset) % idx.NumRecs)
 			name := idx.RecName(ri)
 			if name == "" {
 				continue

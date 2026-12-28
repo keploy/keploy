@@ -452,6 +452,13 @@ func allowHTTPChangedDiffInPhase(
 	if isOutsideCallInGap(mockDb) {
 		return dataFreeWrite
 	}
+	// INBOX 12:30 / 12:34 #4: bare-receipt writes (e.g. ShedLock/Quartz lock
+	// renewal with new pod name and as-recorded clocks in an open test) pass
+	// when every differing field is admitted by abacf4ee6a.
+	if !isReadOnlyHTTPInput(input) && dataFreeWrite && !cand.hasClockMismatch &&
+		!httpWriteDiffDisallowed(ctx, mockDb, input, m, diffs, false) {
+		return true
+	}
 	return integrations.AllowOutsideRecordingChangedValueWithKind(
 		mockDb,
 		m,
