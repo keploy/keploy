@@ -3004,6 +3004,7 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 	var tdsInEqual map[string]bool
 	tdsInChecked := false
 	var diffIdxs []int
+	hasDateDiff := false
 	for i := range liveSlots {
 		if recSlots[i].key != liveSlots[i].key {
 			return true
@@ -3082,6 +3083,9 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 		if v != dynamicval.VerdictDifferent && !shortEntityDiff {
 			continue
 		}
+		if k == dynamicval.KindTimestamp {
+			hasDateDiff = true
+		}
 		diffIdxs = append(diffIdxs, i)
 	}
 	if len(diffIdxs) == 0 {
@@ -3100,6 +3104,28 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 			lv := liveSlots[di].val
 			if lv != "" && baseOpts.IsKnownRecordedValue(lv) {
 				return true
+			}
+		}
+	}
+	// At app start (before the first test), ordinary non-lock MS-TDS reads
+	// whose never-recorded non-date key is not known from another recording
+	// answer as v3.13.23 does even when two or more keys were recorded for the
+	// same statement, provided no matching recording carries an error response.
+	appStartOrdinaryTDSOK := false
+	if genericBeforeFirstTest(mockDb) && !hasDateDiff && cand != nil && len(cand.Spec.GenericResponses) > 0 {
+		allTDSSlots := true
+		for _, di := range diffIdxs {
+			if !strings.HasPrefix(liveSlots[di].key, "tds_") {
+				allTDSSlots = false
+				break
+			}
+		}
+		if allTDSSlots {
+			sqlHint := extractOutsideReadSQLTemplate(liveRaw)
+			if !integrations.ClassifyLockShape(sqlHint, sqlHint) {
+				if rb, okR := recordedPayloadsBytes(cand.Spec.GenericResponses, 64*1024); okR && len(rb) > 0 && !outsideResponseBytesLookLikeError(rb) && !isTDSErrorResponseBytes(rb) {
+					appStartOrdinaryTDSOK = true
+				}
 			}
 		}
 	}
@@ -3163,6 +3189,9 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 				return false
 			}
 		}
+		if appStartOrdinaryTDSOK && (entry.isErrResp || entry.isTDSErrResp) {
+			appStartOrdinaryTDSOK = false
+		}
 		if sameAnswerOK {
 			if !entry.hasRespDigest || entry.isErrResp || entry.isTDSErrResp {
 				sameAnswerOK = false
@@ -3175,7 +3204,7 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 		}
 		for k, di := range diffIdxs {
 			perPlace[k][entry.slots[di].val] = struct{}{}
-			if len(perPlace[k]) > 1 && !sameAnswerOK {
+			if len(perPlace[k]) > 1 && !sameAnswerOK && !appStartOrdinaryTDSOK {
 				return true
 			}
 		}
@@ -3210,7 +3239,7 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 	}
 	for k := range diffIdxs {
 		if len(perPlace[k]) > 1 {
-			if sameAnswerOK && len(distinctResps) == 1 {
+			if (sameAnswerOK && len(distinctResps) == 1) || appStartOrdinaryTDSOK {
 				return false
 			}
 			return true

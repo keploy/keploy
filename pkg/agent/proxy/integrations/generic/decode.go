@@ -174,8 +174,9 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 						connEOF = true
 						break
 					}
-					if !hasCarry && len(buffer) > 0 && unreadBytesFn(clientConn) == 0 &&
-						(isCompleteTDSFramedRequest(genericRequests) || isCompleteSingleLineGenericRequest(genericRequests)) {
+					if !hasCarry && len(buffer) > 0 &&
+						(isCompleteTDSFramedRequest(genericRequests) || isCompleteSingleLineGenericRequest(genericRequests)) &&
+						unreadBytesFn(clientConn) == 0 {
 						break
 					}
 					if looked {

@@ -1194,6 +1194,26 @@ func TestSQLServer_Mix12k_UUIDDate_BigShape_AndShedLock(t *testing.T) {
 		if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("WRITE shedlock job9 lock_until=2026-12-28T10:01:00Z locked_at=2026-12-28T10:00:00Z locked_by=pod-2\n")}, mm); err == nil && ok {
 			t.Fatalf("app-start wrong lock name MUST refuse, got %q", decodeGenericRespData(t, resp))
 		}
+
+		// SQL Server (MS-TDS) app-start ordinary table recorded with TWO keys
+		// must answer a 3rd never-recorded key on read (matching 3.13.23).
+		mkTDSRead := func(id string) []byte {
+			return buildTDSPauseRPC("SELECT value FROM own WHERE id = @p1", "@p1 nvarchar(4000)", []string{"@p1"}, []string{id})
+		}
+		tds1 := mkFinalReviewBinMock("start-tds-1", mkTDSRead("1500001"), []byte("own-1500001"), recTS.Add(1*time.Second), models.LifetimeSession)
+		tds2 := mkFinalReviewBinMock("start-tds-2", mkTDSRead("1500002"), []byte("own-1500002"), recTS.Add(2*time.Second), models.LifetimeSession)
+		mmTDS := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mmTDS.Close)
+		mmTDS.SetExactMatching(true)
+		mmTDS.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		seedGenericPauseSchedule(mmTDS, recTS, []time.Duration{10 * time.Second}, 10*time.Second)
+		tdsAll := []*models.Mock{tds1, tds2}
+		seedRecordedAllForTest(mmTDS, tdsAll)
+		mmTDS.SetMocksWithWindow(nil, tdsAll, models.BaseTime, recTS.Add(time.Hour))
+		mmTDS.ServeExactPool(models.PoolKeyNone, []string{tds1.Name, tds2.Name})
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkTDSRead("1500003")}, mmTDS); err != nil || !ok {
+			t.Fatalf("MS-TDS app-start 2-key->3rd-key ordinary READ MUST answer as 3.13.23, got ok=%v err=%v", ok, err)
+		}
 	})
 
 	t.Run("generic_weekday_read_other_refuses_while_fit_answers", func(t *testing.T) {

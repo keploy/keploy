@@ -168,6 +168,12 @@ func SetOutsideRuleABypassFastPathForTest(bypass bool) bool {
 	return outsideRuleABypassFastPathForTest.Swap(bypass)
 }
 
+// SetShapeBucketBypassForTest toggles the ShapeBucketIndex fast path so unit
+// tests for the fallback shared-scan paths can exercise them directly.
+func SetShapeBucketBypassForTest(bypass bool) bool {
+	return shapeBucketBypassForTest.Swap(bypass)
+}
+
 // GenericMismatchReportScanCountForTest returns the cumulative number of full
 // mismatch-report scans executed by scanGenericMismatchBest.
 func GenericMismatchReportScanCountForTest() int64 {

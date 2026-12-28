@@ -257,9 +257,9 @@ func TestGenericAndTDS_Date_IndexPrep_RedCounts(t *testing.T) {
 				bg[i] = makeTDSGenericMock(nm, req, resp, recDay.Add(15*time.Second+time.Duration(i)*time.Millisecond), meta, models.LifetimeSession)
 				bgNames[i] = nm
 			}
-			t1Own := makeTDSGenericMock("own-t1", []byte("READ own 1000001\n"), []byte("own-1000001\n"), recDay.Add(7*time.Second), map[string]string{"type": "mocks", "connID": "1"}, models.LifetimePerTest)
+			t1Own := makeTDSGenericMock("own-t1", []byte("READ own_test 1000001\n"), []byte("own-1000001\n"), recDay.Add(7*time.Second), map[string]string{"type": "mocks", "connID": "1"}, models.LifetimePerTest)
 			t1Own.TestModeInfo.IsFiltered = true
-			t2Own := makeTDSGenericMock("own-t2", []byte("READ own 1000002\n"), []byte("own-1000002\n"), recDay.Add(42*time.Second), map[string]string{"type": "mocks", "connID": "1"}, models.LifetimePerTest)
+			t2Own := makeTDSGenericMock("own-t2", []byte("READ own_test 1000002\n"), []byte("own-1000002\n"), recDay.Add(42*time.Second), map[string]string{"type": "mocks", "connID": "1"}, models.LifetimePerTest)
 			t2Own.TestModeInfo.IsFiltered = true
 
 			mm := proxy.NewMockManager(nil, nil, logger)
@@ -267,6 +267,10 @@ func TestGenericAndTDS_Date_IndexPrep_RedCounts(t *testing.T) {
 			mm.SetExactMatching(true)
 			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveDay, true })
 			mm.SeedRecordedWindows(windows)
+			allRecs := make([]*models.Mock, 0, len(bg)+2)
+			allRecs = append(allRecs, t1Own, t2Own)
+			allRecs = append(allRecs, bg...)
+			seedRecordedAllForTest(mm, allRecs)
 			if tc.openTest {
 				mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, bg, models.BaseTime, liveDay.Add(time.Hour))
 				mm.SetMocksWithWindow([]*models.Mock{t2Own}, bg, windows[1].Start, windows[1].End)
@@ -447,9 +451,9 @@ func TestGenericAndTDS_UUID_IndexPrep_RedCounts(t *testing.T) {
 				bg[i] = makeTDSGenericMock(nm, req, resp, recDay.Add(15*time.Second+time.Duration(i)*time.Millisecond), meta, models.LifetimeSession)
 				bgNames[i] = nm
 			}
-			t1Own := makeTDSGenericMock("own-t1", []byte("READ own 1000001\n"), []byte("own-1000001\n"), recDay.Add(7*time.Second), map[string]string{"type": "mocks", "connID": "1"}, models.LifetimePerTest)
+			t1Own := makeTDSGenericMock("own-t1", []byte("READ own_test 1000001\n"), []byte("own-1000001\n"), recDay.Add(7*time.Second), map[string]string{"type": "mocks", "connID": "1"}, models.LifetimePerTest)
 			t1Own.TestModeInfo.IsFiltered = true
-			t2Own := makeTDSGenericMock("own-t2", []byte("READ own 1000002\n"), []byte("own-1000002\n"), recDay.Add(42*time.Second), map[string]string{"type": "mocks", "connID": "1"}, models.LifetimePerTest)
+			t2Own := makeTDSGenericMock("own-t2", []byte("READ own_test 1000002\n"), []byte("own-1000002\n"), recDay.Add(42*time.Second), map[string]string{"type": "mocks", "connID": "1"}, models.LifetimePerTest)
 			t2Own.TestModeInfo.IsFiltered = true
 
 			mm := proxy.NewMockManager(nil, nil, logger)
@@ -457,6 +461,10 @@ func TestGenericAndTDS_UUID_IndexPrep_RedCounts(t *testing.T) {
 			mm.SetExactMatching(true)
 			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveDay, true })
 			mm.SeedRecordedWindows(windows)
+			allRecs := make([]*models.Mock, 0, len(bg)+2)
+			allRecs = append(allRecs, t1Own, t2Own)
+			allRecs = append(allRecs, bg...)
+			seedRecordedAllForTest(mm, allRecs)
 			if tc.openTest {
 				mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, bg, models.BaseTime, liveDay.Add(time.Hour))
 				mm.SetMocksWithWindow([]*models.Mock{t2Own}, bg, windows[1].Start, windows[1].End)
@@ -615,9 +623,9 @@ func TestGenericAndSQLServer_WriteUUIDDateNewAmountAndEmail_Refused(t *testing.T
 				bg[i] = makeTDSGenericMock(nm, req, resp, recDay.Add(15*time.Second+time.Duration(i)*time.Millisecond), meta, models.LifetimeSession)
 				bgNames[i] = nm
 			}
-			t1Own := makeTDSGenericMock("own-t1", []byte("READ own 1000001\n"), []byte("own-1000001\n"), recDay.Add(7*time.Second), map[string]string{"type": "mocks", "connID": "1"}, models.LifetimePerTest)
+			t1Own := makeTDSGenericMock("own-t1", []byte("READ own_test 1000001\n"), []byte("own-1000001\n"), recDay.Add(7*time.Second), map[string]string{"type": "mocks", "connID": "1"}, models.LifetimePerTest)
 			t1Own.TestModeInfo.IsFiltered = true
-			t2Own := makeTDSGenericMock("own-t2", []byte("READ own 1000002\n"), []byte("own-1000002\n"), recDay.Add(42*time.Second), map[string]string{"type": "mocks", "connID": "1"}, models.LifetimePerTest)
+			t2Own := makeTDSGenericMock("own-t2", []byte("READ own_test 1000002\n"), []byte("own-1000002\n"), recDay.Add(42*time.Second), map[string]string{"type": "mocks", "connID": "1"}, models.LifetimePerTest)
 			t2Own.TestModeInfo.IsFiltered = true
 
 			mm := proxy.NewMockManager(nil, nil, logger)
@@ -625,6 +633,10 @@ func TestGenericAndSQLServer_WriteUUIDDateNewAmountAndEmail_Refused(t *testing.T
 			mm.SetExactMatching(true)
 			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveDay, true })
 			mm.SeedRecordedWindows(windows)
+			allRecs := make([]*models.Mock, 0, len(bg)+2)
+			allRecs = append(allRecs, t1Own, t2Own)
+			allRecs = append(allRecs, bg...)
+			seedRecordedAllForTest(mm, allRecs)
 			if tc.openTest {
 				mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, bg, models.BaseTime, liveDay.Add(time.Hour))
 				mm.SetMocksWithWindow([]*models.Mock{t2Own}, bg, windows[1].Start, windows[1].End)

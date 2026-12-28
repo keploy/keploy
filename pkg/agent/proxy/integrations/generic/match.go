@@ -603,7 +603,16 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						if gapChosen == nil {
 							return false, nil, nil
 						}
-						matched = gapChosen
+						if err := ctx.Err(); err != nil {
+							return false, nil, err
+						}
+						responseMock := make([]models.Payload, len(gapChosen.Spec.GenericResponses))
+						copy(responseMock, gapChosen.Spec.GenericResponses)
+						stateServed(ctx, gapChosen, reqBuff)
+						if outside && !isExactOrMaskedMatch(gapChosen, reqBuff) {
+							noteGenericOutsideServe(logger, mockDb, gapChosen.Name)
+						}
+						return true, responseMock, nil
 					}
 				}
 				matchedUsed := matched != nil && (cache.isUsed(matched.Name) || integrations.IsRecordingUsed(mockDb, matched))

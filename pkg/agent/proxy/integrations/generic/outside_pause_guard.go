@@ -2222,13 +2222,12 @@ func matchOutsideChangedWritePool(
 			}
 		}
 		if len(fits) > 0 {
-			receiptFitOK := !dec.AnswersHasData && enforceBareReceiptAdmit && shapeReceiptOnly
 			for i := len(fits) - 1; i >= 0; i-- {
 				last := fits[i].m
 				if !fitAllowed(last) {
 					continue
 				}
-				if receiptFitOK || genericReleasedWouldAnswer(last, reqBuff) {
+				if genericReleasedWouldAnswer(last, reqBuff) {
 					noteLimit(last)
 					return last, true, false, false, bindingsByMock[last], scopeKey, hasScope
 				}
@@ -2388,12 +2387,11 @@ func matchOutsideChangedWritePool(
 				return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 			}
 			checked := make(map[*models.Mock]bool, len(fits))
-			receiptFitOK := !dec.AnswersHasData && enforceBareReceiptAdmit && shapeReceiptOnly
 			for i := len(fits) - 1; i >= 0; i-- {
 				m := fits[i].m
 				if fitAllowed(m) && inCurPause(m) && !checked[m] {
 					checked[m] = true
-					if receiptFitOK || genericReleasedWouldAnswer(m, reqBuff) {
+					if genericReleasedWouldAnswer(m, reqBuff) {
 						noteLimit(m)
 						return m, true, false, false, bindingsByMock[m], scopeKey, hasScope
 					}
@@ -2402,7 +2400,7 @@ func matchOutsideChangedWritePool(
 			for _, m := range preferredUnused {
 				if fitSet[m] && fitAllowed(m) && !checked[m] {
 					checked[m] = true
-					if receiptFitOK || genericReleasedWouldAnswer(m, reqBuff) {
+					if genericReleasedWouldAnswer(m, reqBuff) {
 						noteLimit(m)
 						return m, true, false, false, bindingsByMock[m], scopeKey, hasScope
 					}
@@ -2412,7 +2410,7 @@ func matchOutsideChangedWritePool(
 				m := fits[i].m
 				if fitAllowed(m) && !checked[m] {
 					checked[m] = true
-					if receiptFitOK || genericReleasedWouldAnswer(m, reqBuff) {
+					if genericReleasedWouldAnswer(m, reqBuff) {
 						noteLimit(m)
 						return m, true, false, false, bindingsByMock[m], scopeKey, hasScope
 					}

@@ -5916,7 +5916,7 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 			genericReadMockEchoesUnclearRecToken(mock, res.unclearRecTokens) {
 			return false, false
 		}
-		if !liveIsHandshake && isWriteReq() && !res.exactLiteral && !markedOnly &&
+		if !liveIsHandshake && isGenericOutsideWriteRequest(db, reqBuffs) && !res.exactLiteral && !markedOnly &&
 			(integrations.InBackground(db, mock.Name) || genericOutsideMockBelongsToNoTest(db, mock)) {
 			enforceAdmit := !isTDSOutsideWritePacket(liveRawForID) &&
 				!isGenericOutsideBrokerProtocolWrite(liveRawForID) &&

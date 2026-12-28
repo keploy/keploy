@@ -626,6 +626,8 @@ func TestOpenTestSharedWriteScan_FullPathParity_FastEqualsFull(t *testing.T) {
 }
 
 func TestOpenTestMSSQLReceipt_200ConcurrentCallers_SingleSharedScanSurvivesServedMarks(t *testing.T) {
+	prevBypass := shapeBucketBypassForTest.Swap(true)
+	t.Cleanup(func() { shapeBucketBypassForTest.Store(prevBypass) })
 	t0 := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
 	sched := models.NewWindowSchedule([]models.TestWindow{
 		{TestCase: "test-1", Start: t0, End: t0.Add(10 * time.Second)},

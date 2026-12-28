@@ -534,16 +534,15 @@ func matchOutsideChangedWriteHomogeneousFast(
 				pIdx, okP := integrations.RecordingPauseIndex(sched, m)
 				return okP && pIdx == curPause
 			}
-			receiptFitOK := !dec.AnswersHasData && enforceBareReceiptAdmit && shapeReceiptOnly
 			for i := len(shapeCands) - 1; i >= 0; i-- {
 				m := shapeCands[i]
-				if inCurPause(m) && (receiptFitOK || genericReleasedWouldAnswer(m, reqBuff)) {
+				if inCurPause(m) && genericReleasedWouldAnswer(m, reqBuff) {
 					return m, true, false, false, outBindings, scopeKey, hasScope
 				}
 			}
 			for i := len(shapeCands) - 1; i >= 0; i-- {
 				m := shapeCands[i]
-				if receiptFitOK || genericReleasedWouldAnswer(m, reqBuff) {
+				if genericReleasedWouldAnswer(m, reqBuff) {
 					return m, true, false, false, outBindings, scopeKey, hasScope
 				}
 			}
@@ -553,7 +552,7 @@ func matchOutsideChangedWriteHomogeneousFast(
 				!outsideNonFitViolatesKnownRecordedValue(g.repPrep.raw, liveRaw, baseOpts) {
 				for i := len(shapeCands) - 1; i >= 0; i-- {
 					c := shapeCands[i]
-					if c != nil && (enforceBareReceiptAdmit || genericReleasedWouldAnswer(c, reqBuff)) {
+					if c != nil && genericReleasedWouldAnswer(c, reqBuff) {
 						return c, true, false, false, outBindings, scopeKey, hasScope
 					}
 				}
@@ -670,16 +669,15 @@ func matchOutsideChangedWriteHomogeneousFast(
 			if !allowDataRepeat {
 				return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 			}
-			receiptFitOK := !dec.AnswersHasData && enforceBareReceiptAdmit && shapeReceiptOnly
 			for i := len(shapeCands) - 1; i >= 0; i-- {
 				m := shapeCands[i]
-				if inCurPause(m) && (receiptFitOK || genericReleasedWouldAnswer(m, reqBuff)) {
+				if inCurPause(m) && genericReleasedWouldAnswer(m, reqBuff) {
 					return m, true, false, false, outBindings, scopeKey, hasScope
 				}
 			}
 			for i := len(shapeCands) - 1; i >= 0; i-- {
 				m := shapeCands[i]
-				if receiptFitOK || genericReleasedWouldAnswer(m, reqBuff) {
+				if genericReleasedWouldAnswer(m, reqBuff) {
 					return m, true, false, false, outBindings, scopeKey, hasScope
 				}
 			}

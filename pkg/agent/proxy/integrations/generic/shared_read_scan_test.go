@@ -102,6 +102,8 @@ func TestSQLServer_200NeverRecordedReads_6000Equal_OpenTest(t *testing.T) {
 	ownMock.TestModeInfo.IsFiltered = true
 
 	mm, _ := setupOpenTestSQLServerBurstMM(t, recDay, liveDay, outside, []*models.Mock{ownMock})
+	prevBypass := generic.SetShapeBucketBypassForTest(true)
+	t.Cleanup(func() { generic.SetShapeBucketBypassForTest(prevBypass) })
 
 	const callers = 200
 	liveReqs := make([][]byte, callers)
@@ -178,6 +180,8 @@ func TestSQLServer_200NeverRecordedReads_6000Differing_OpenTest(t *testing.T) {
 	ownMock.TestModeInfo.IsFiltered = true
 
 	mm, _ := setupOpenTestSQLServerBurstMM(t, recDay, liveDay, outside, []*models.Mock{ownMock})
+	prevBypass := generic.SetShapeBucketBypassForTest(true)
+	t.Cleanup(func() { generic.SetShapeBucketBypassForTest(prevBypass) })
 
 	const callers = 200
 	liveReqs := make([][]byte, callers)
