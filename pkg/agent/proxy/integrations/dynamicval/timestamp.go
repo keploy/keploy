@@ -599,7 +599,7 @@ func matchWeekdayClockZone(recAt, now time.Time, appZone, origNowLoc *time.Locat
 }
 
 // IsWeekdayCalendarPair reports whether (recVal, liveVal) at fieldName is a
-// differing weekday pair — either matching-style English weekday names or bare
+// differing weekday pair -- either matching-style English weekday names or bare
 // weekday numbers (0..7) on a weekday or bare "day" column. Used by write paths
 // so writes with a new weekday (misfit or fitting) are always refused even when
 // reads allow a fitting weekday clock shift.
