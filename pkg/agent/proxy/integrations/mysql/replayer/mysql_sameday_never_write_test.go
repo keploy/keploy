@@ -63,7 +63,7 @@ func TestMySQL_SameDayAndNextDay_NeverRecordedDatedWrites_1kAnd12k(t *testing.T)
 		return ans.Load(), nil
 	}
 
-	buildRAM := func(t *testing.T, n int, liveClock time.Time, isPrep bool) *proxy.MockManager {
+	buildRAM := func(t *testing.T, n int, liveClock time.Time, isPrep, openTest bool) *proxy.MockManager {
 		t.Helper()
 		pool := make([]*models.Mock, 0, n)
 		names := make([]string, 0, n)
@@ -94,13 +94,18 @@ func TestMySQL_SameDayAndNextDay_NeverRecordedDatedWrites_1kAnd12k(t *testing.T)
 		}
 		mm, _, _ := setupPauseManager(t, true, recBase, pool)
 		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveClock, true })
-		mm.ServeExactTest("T1", nil)
-		mm.ReleaseExactTest("T1", recBase.Add(12*time.Second))
-		mm.ServeExactPool("gap1", names)
+		if openTest {
+			mm.ServeExactWorker(names)
+			mm.ServeExactTest("T1", nil)
+		} else {
+			mm.ServeExactTest("T1", nil)
+			mm.ReleaseExactTest("T1", recBase.Add(12*time.Second))
+			mm.ServeExactPool("gap1", names)
+		}
 		return mm
 	}
 
-	buildDisk := func(t *testing.T, n int, liveClock time.Time) *proxy.MockManager {
+	buildDisk := func(t *testing.T, n int, liveClock time.Time, openTest bool) *proxy.MockManager {
 		t.Helper()
 		disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
 		if err != nil {
@@ -147,21 +152,92 @@ func TestMySQL_SameDayAndNextDay_NeverRecordedDatedWrites_1kAnd12k(t *testing.T)
 		ks := dynamicval.NewKnownSet()
 		ks.Freeze()
 		mm.SetInboundOrigin(ks, false)
-		mm.ServeExactTest("T1", nil)
-		mm.ReleaseExactTest("T1", recBase.Add(12*time.Second))
-		mm.ServeExactPool("gap1", names)
+		if openTest {
+			mm.ServeExactWorker(names)
+			mm.ServeExactTest("T1", nil)
+		} else {
+			mm.ServeExactTest("T1", nil)
+			mm.ReleaseExactTest("T1", recBase.Add(12*time.Second))
+			mm.ServeExactPool("gap1", names)
+		}
 		return mm
 	}
 
-	for _, dayCase := range []struct {
-		name      string
-		liveDay   string
-		liveClock time.Time
+	for _, stateCase := range []struct {
+		name     string
+		openTest bool
 	}{
-		{name: "same_day", liveDay: recDay, liveClock: recBase.Add(5 * time.Minute)},
-		{name: "next_day", liveDay: nextDay, liveClock: recBase.Add(24 * time.Hour)},
+		{name: "gap", openTest: false},
+		{name: "open", openTest: true},
 	} {
-		dayCase := dayCase
+		stateCase := stateCase
+		for _, dayCase := range []struct {
+			name      string
+			liveDay   string
+			liveClock time.Time
+		}{
+			{name: "same_day", liveDay: recDay, liveClock: recBase.Add(5 * time.Minute)},
+			{name: "next_day", liveDay: nextDay, liveClock: recBase.Add(24 * time.Hour)},
+		} {
+			dayCase := dayCase
+			for _, proto := range []struct {
+				name   string
+				isPrep bool
+			}{
+				{name: "text", isPrep: false},
+				{name: "prepared", isPrep: true},
+			} {
+				proto := proto
+				t.Run("1k_ram/"+stateCase.name+"/"+dayCase.name+"/"+proto.name, func(t *testing.T) {
+					mm := buildRAM(t, 1000, dayCase.liveClock, proto.isPrep, stateCase.openTest)
+					for _, callers := range []int{1, 200} {
+						ans, err := runCallers(callers, func(idx int) (bool, error) {
+							id := 9000001 + callers*1000 + idx
+							var req mysql.Request
+							var dc *wire.DecodeContext
+							if proto.isPrep {
+								req, dc = mkPauseExecLive(prepSQL, []mysql.Parameter{
+									{Type: uint16(mysql.FieldTypeLongLong), Value: int64(id)},
+									{Type: uint16(mysql.FieldTypeString), Value: dayCase.liveDay},
+								})
+							} else {
+								req, dc = mkPauseQueryLive(fmt.Sprintf("INSERT INTO log(id, made) VALUES (%d, '%s')", id, dayCase.liveDay))
+							}
+							resp, ok, _, err := replayer.MatchForTest(ctx, logger, req, mm, dc)
+							return ok && resp != nil, err
+						})
+						if err != nil {
+							t.Fatalf("1k/%s/%s/%s/%dc err=%v", stateCase.name, dayCase.name, proto.name, callers, err)
+						}
+						if ans != 0 {
+							t.Errorf("RED 1k/%s/%s/%s/%dc: never-recorded dated write answered=%d/%d (want 0)",
+								stateCase.name, dayCase.name, proto.name, callers, ans, callers)
+						}
+					}
+				})
+			}
+
+			t.Run("12k_disk/"+stateCase.name+"/"+dayCase.name+"/text", func(t *testing.T) {
+				mm := buildDisk(t, 12000, dayCase.liveClock, stateCase.openTest)
+				for _, callers := range []int{1, 200} {
+					ans, err := runCallers(callers, func(idx int) (bool, error) {
+						id := 9500001 + callers*1000 + idx
+						req, dc := mkPauseQueryLive(fmt.Sprintf("INSERT INTO log(id, made) VALUES (%d, '%s')", id, dayCase.liveDay))
+						resp, ok, _, err := replayer.MatchForTest(ctx, logger, req, mm, dc)
+						return ok && resp != nil, err
+					})
+					if err != nil {
+						t.Fatalf("12k/%s/%s/%dc err=%v", stateCase.name, dayCase.name, callers, err)
+					}
+					if ans != 0 {
+						t.Errorf("RED 12k/%s/%s/%dc: never-recorded dated write answered=%d/%d (want 0)",
+							stateCase.name, dayCase.name, callers, ans, callers)
+					}
+				}
+			})
+		}
+
+		// Earlier recorded calls with equal number + today's date MUST stay answered!
 		for _, proto := range []struct {
 			name   string
 			isPrep bool
@@ -170,53 +246,34 @@ func TestMySQL_SameDayAndNextDay_NeverRecordedDatedWrites_1kAnd12k(t *testing.T)
 			{name: "prepared", isPrep: true},
 		} {
 			proto := proto
-			t.Run("1k_ram/"+dayCase.name+"/"+proto.name, func(t *testing.T) {
-				mm := buildRAM(t, 1000, dayCase.liveClock, proto.isPrep)
-				for _, callers := range []int{1, 200} {
+			t.Run("equal_id_today_date_stays_answered/"+stateCase.name+"/"+proto.name, func(t *testing.T) {
+				mm := buildRAM(t, 64, recBase.Add(24*time.Hour), proto.isPrep, stateCase.openTest)
+				for _, callers := range []int{1, 20} {
 					ans, err := runCallers(callers, func(idx int) (bool, error) {
-						id := 9000001 + callers*1000 + idx
+						id := 1500001 + idx
 						var req mysql.Request
 						var dc *wire.DecodeContext
 						if proto.isPrep {
 							req, dc = mkPauseExecLive(prepSQL, []mysql.Parameter{
 								{Type: uint16(mysql.FieldTypeLongLong), Value: int64(id)},
-								{Type: uint16(mysql.FieldTypeString), Value: dayCase.liveDay},
+								{Type: uint16(mysql.FieldTypeString), Value: nextDay},
 							})
 						} else {
-							req, dc = mkPauseQueryLive(fmt.Sprintf("INSERT INTO log(id, made) VALUES (%d, '%s')", id, dayCase.liveDay))
+							req, dc = mkPauseQueryLive(fmt.Sprintf("INSERT INTO log(id, made) VALUES (%d, '%s')", id, nextDay))
 						}
 						resp, ok, _, err := replayer.MatchForTest(ctx, logger, req, mm, dc)
 						return ok && resp != nil, err
 					})
 					if err != nil {
-						t.Fatalf("1k/%s/%s/%dc err=%v", dayCase.name, proto.name, callers, err)
+						t.Fatalf("equal_id_today/%s/%s/%dc err=%v", stateCase.name, proto.name, callers, err)
 					}
-					if ans != 0 {
-						t.Errorf("RED 1k/%s/%s/%dc: never-recorded dated write answered=%d/%d (want 0)",
-							dayCase.name, proto.name, callers, ans, callers)
+					if ans != int64(callers) {
+						t.Errorf("equal_id_today/%s/%s/%dc: want %d/%d answered, got %d",
+							stateCase.name, proto.name, callers, callers, callers, ans)
 					}
 				}
 			})
 		}
-
-		t.Run("12k_disk/"+dayCase.name+"/text", func(t *testing.T) {
-			mm := buildDisk(t, 12000, dayCase.liveClock)
-			for _, callers := range []int{1, 200} {
-				ans, err := runCallers(callers, func(idx int) (bool, error) {
-					id := 9500001 + callers*1000 + idx
-					req, dc := mkPauseQueryLive(fmt.Sprintf("INSERT INTO log(id, made) VALUES (%d, '%s')", id, dayCase.liveDay))
-					resp, ok, _, err := replayer.MatchForTest(ctx, logger, req, mm, dc)
-					return ok && resp != nil, err
-				})
-				if err != nil {
-					t.Fatalf("12k/%s/%dc err=%v", dayCase.name, callers, err)
-				}
-				if ans != 0 {
-					t.Errorf("RED 12k/%s/%dc: never-recorded dated write answered=%d/%d (want 0)",
-						dayCase.name, callers, ans, callers)
-				}
-			}
-		})
 	}
 
 	// Never-recorded old 2019 date beside a new UUID must be refused in BOTH
