@@ -2919,6 +2919,7 @@ func pickExcusedMySQLMockWithOpts(
 	lookAlikeAlreadyNotified := probed || hasMySQLDynamicNotice(mockDb, "lookalike:"+shape)
 
 	isWrite := sqlText != "" && !sqlIsReadOnly(sqlText)
+	isLockCall := integrations.ClassifyLockShape(sqlText, "")
 	isOutsideWrite := isWrite && integrations.IsOutsideTest(mockDb)
 	liveDateSlots := countMySQLLiveDateSlots(req, sqlText, -1)
 	liveReqDateSlots := 0
@@ -2933,6 +2934,7 @@ func pickExcusedMySQLMockWithOpts(
 		var firstLitApp *models.Mock
 		var firstLitAppPin *dynamicval.ClockZonePin
 		firstLitAppConflict := false
+		firstLitAppSingleDiff := false
 		firstLitAppRank := mysqlCandRank{unclear: 1 << 30, diffLeaves: 1 << 30}
 		var bestKnownAppMinted *models.Mock
 		var bestKnownAppMintedPin *dynamicval.ClockZonePin
@@ -2940,6 +2942,7 @@ func pickExcusedMySQLMockWithOpts(
 		var firstAppMinted *models.Mock
 		var firstAppMintedPin *dynamicval.ClockZonePin
 		firstAppConflict := false
+		firstAppSingleDiff := false
 		firstAppRank := mysqlCandRank{unclear: 1 << 30, diffLeaves: 1 << 30}
 		appMintedCount := 0
 
@@ -2978,7 +2981,7 @@ func pickExcusedMySQLMockWithOpts(
 		tablePairMem := getMySQLTablePairMemory(mockDb)
 		liveTplForTable := sqlText
 		if isComQuery && sqlText != "" {
-			if ls := computeQueryShape(sqlText); ls != nil && ls.template != "" {
+			if ls := extractQueryShape(sqlText); ls != nil && ls.template != "" {
 				liveTplForTable = ls.template
 			}
 		}
@@ -2992,7 +2995,7 @@ func pickExcusedMySQLMockWithOpts(
 			}
 			recCmp, liveCmp := recSQL, sqlText
 			if isComQuery {
-				if rs := computeQueryShape(recSQL); rs != nil && rs.template != "" && liveTplForTable != "" {
+				if rs := extractQueryShape(recSQL); rs != nil && rs.template != "" && liveTplForTable != "" {
 					recCmp, liveCmp = rs.template, liveTplForTable
 				}
 			}
@@ -3040,11 +3043,41 @@ func pickExcusedMySQLMockWithOpts(
 		}
 		needKnownPairScan := hasLiveMaskedPair || tablePairMem.HasAny()
 
-		evalCands := promoteMySQLLongTextCandsWithOpts(cands, req, sqlText, -1, baseOpts, false)
-		callComputeOverlap := mysqlCallShouldComputeFieldOverlap(gate, mysqlCandsHaveReqBodyNoise(evalCands))
+		origEvalCands := promoteMySQLLongTextCandsWithOpts(cands, req, sqlText, -1, baseOpts, false)
+		evalCands := origEvalCands
+		// For non-write replay scans with no inbound-bound request dates and no
+		// known-pair tie-break, evaluate unserved recordings (in recorded order)
+		// before already-served recordings (in recorded order). This preserves
+		// the exact candidate set and betterThan precedence (unserved outranks
+		// served) while eliminating O(N^2) re-evaluation of the already-served
+		// prefix on every repeated read.
+		unservedPartitioned := false
+		unservedEnd := len(evalCands)
+		if !isWrite && !needKnownPairScan && liveReqDateSlots == 0 && len(evalCands) > 1 {
+			var unserved, served []*models.Mock
+			for _, cm := range origEvalCands {
+				if cm == nil || (testsOwn != nil && testsOwn(cm) != wantOwn) {
+					continue
+				}
+				if isMySQLMockServedInReplay(mockDb, cm.Name) {
+					served = append(served, cm)
+				} else {
+					unserved = append(unserved, cm)
+				}
+			}
+			if len(served) > 0 {
+				unservedPartitioned = true
+				unservedEnd = len(unserved)
+				reordered := make([]*models.Mock, 0, len(unserved)+len(served))
+				reordered = append(reordered, unserved...)
+				reordered = append(reordered, served...)
+				evalCands = reordered
+			}
+		}
+		callComputeOverlap := mysqlCallShouldComputeFieldOverlap(gate, mysqlCandsHaveReqBodyNoise(origEvalCands))
 		var rcLookup mysqlRandomCodeLookup
 		if isWrite {
-			rcLookup = newMySQLWriteRandomCodeLookup(mockDb, req, sqlText, evalCands)
+			rcLookup = newMySQLWriteRandomCodeLookup(mockDb, req, sqlText, origEvalCands)
 		}
 		seenPtr := make(map[*models.Mock]struct{}, min(len(evalCands), 32))
 		seenName := make(map[string]struct{}, min(len(evalCands), 32))
@@ -3107,8 +3140,11 @@ func pickExcusedMySQLMockWithOpts(
 			litMatch := isLiteralMaskedCandidate(req, m, sqlText, gate)
 			km, kc, diffTbl := scoreKnownPair(m)
 			candRank := mysqlBuildCandRank(mockDb, req, m, sqlText, -1, baseOpts, v, &tracker, evaluated, callComputeOverlap)
-			clockRankDone := liveDateSlots == 0 || tracker.strictClockDates > 0 || tracker.sameMonthDates > 0 || len(evalCands) > 32 || (liveReqDateSlots > 0 && candRank.knownReqDateEqual >= liveReqDateSlots)
-			datesSatisfied := !candRank.served && candRank.unclear == 0 && candRank.knownReqDateEqual >= liveReqDateSlots && clockRankDone
+			clockRankDone := liveDateSlots == 0 || tracker.strictClockDates > 0 || tracker.sameMonthDates > 0 || len(origEvalCands) > 32 || (liveReqDateSlots > 0 && candRank.knownReqDateEqual >= liveReqDateSlots)
+			singleSlotDiff := !unservedPartitioned || tracker.outsideGuardKind() == dynamicval.KindTimestamp || candRank.diffLeaves <= 1 || candRank.equalNonDateLeaves == 0
+			servedSatisfied := !candRank.served || (unservedPartitioned && candIdx >= unservedEnd)
+			unclearOK := candRank.unclear == 0 || (v == dynamicval.VerdictAppMinted && len(origEvalCands) > 32)
+			datesSatisfied := servedSatisfied && singleSlotDiff && unclearOK && candRank.knownReqDateEqual >= liveReqDateSlots && clockRankDone
 			switch v {
 			case dynamicval.VerdictAppMinted:
 				if isWrite && !mysqlChangedWriteAllowedBySharedGuard(mockDb, m, true) {
@@ -3120,8 +3156,9 @@ func pickExcusedMySQLMockWithOpts(
 						continue
 					}
 					if !isWrite && !markedNoise && isOutsideCand && tracker.outsideGuardKind() != dynamicval.KindTimestamp &&
+						!isMySQLAtAppStart(mockDb) &&
 						!mysqlReadOnlyDiffersInFilterWithRowKey(req, m, sqlText) &&
-						mysqlOutsideNonTimeReadHasMultipleDistinctRecordedValues(evalCands, req, sqlText) {
+						mysqlOutsideNonTimeReadHasMultipleDistinctRecordedValues(origEvalCands, req, sqlText) {
 						continue
 					}
 				}
@@ -3141,10 +3178,13 @@ func pickExcusedMySQLMockWithOpts(
 							betterLitApp = candRank.betterThan(firstLitAppRank)
 						}
 					}
+					firstLitServedOK := (!firstLitAppRank.served || (unservedPartitioned && candIdx >= unservedEnd)) && (!unservedPartitioned || firstLitAppSingleDiff)
+					firstLitUnclearOK := firstLitAppRank.unclear == 0 || len(origEvalCands) > 32
 					if betterLitApp {
 						firstLitApp = m
 						firstLitAppPin = candOpts.ClockZonePin
 						firstLitAppConflict = kc > 0
+						firstLitAppSingleDiff = singleSlotDiff
 						firstLitAppRank = candRank
 						if !isOutsideWrite && kc == 0 && datesSatisfied && firstLitUnclear == nil && !needKnownPairScan && (!tablePairMem.HasAny() || !diffTbl) && (lookAlikeAlreadyNotified || appMadeOrOrderOnly) {
 							return commitReturn(mysqlExcusedPick{
@@ -3153,7 +3193,7 @@ func pickExcusedMySQLMockWithOpts(
 								lookAlike: appMadeOrOrderOnly,
 							}, firstLitAppPin)
 						}
-					} else if !isOutsideWrite && kc == 0 && !firstLitAppRank.served && firstLitAppRank.unclear == 0 && firstLitAppRank.knownReqDateEqual >= liveReqDateSlots && (liveDateSlots == 0 || len(evalCands) > 32 || firstLitAppRank.strictClockDates > 0 || firstLitAppRank.sameMonthDates > 0 || (liveReqDateSlots > 0 && firstLitAppRank.knownReqDateEqual >= liveReqDateSlots)) && firstLitUnclear == nil && !needKnownPairScan && (!tablePairMem.HasAny() || !diffTbl) {
+					} else if !isOutsideWrite && kc == 0 && firstLitServedOK && firstLitUnclearOK && firstLitAppRank.knownReqDateEqual >= liveReqDateSlots && (liveDateSlots == 0 || len(origEvalCands) > 32 || firstLitAppRank.strictClockDates > 0 || firstLitAppRank.sameMonthDates > 0 || (liveReqDateSlots > 0 && firstLitAppRank.knownReqDateEqual >= liveReqDateSlots)) && firstLitUnclear == nil && !needKnownPairScan && (!tablePairMem.HasAny() || !diffTbl) {
 						// Found >= 2 literal VerdictAppMinted fits (including
 						// masked or noise-rule look-alikes): stop scanning in
 						// O(1) and serve the earliest unused recording in order.
@@ -3178,10 +3218,13 @@ func pickExcusedMySQLMockWithOpts(
 							betterApp = candRank.betterThan(firstAppRank)
 						}
 					}
+					firstAppServedOK := (!firstAppRank.served || (unservedPartitioned && candIdx >= unservedEnd)) && (!unservedPartitioned || firstAppSingleDiff)
+					firstAppUnclearOK := firstAppRank.unclear == 0 || len(origEvalCands) > 32
 					if betterApp {
 						firstAppMinted = m
 						firstAppMintedPin = candOpts.ClockZonePin
 						firstAppConflict = kc > 0
+						firstAppSingleDiff = singleSlotDiff
 						firstAppRank = candRank
 						if !isOutsideWrite && kc == 0 && datesSatisfied && firstUnclear == nil && !needKnownPairScan && (!tablePairMem.HasAny() || !diffTbl) && (lookAlikeAlreadyNotified || appMadeOrOrderOnly) {
 							return commitReturn(mysqlExcusedPick{
@@ -3190,7 +3233,7 @@ func pickExcusedMySQLMockWithOpts(
 								lookAlike: appMadeOrOrderOnly,
 							}, firstAppMintedPin)
 						}
-					} else if !isOutsideWrite && kc == 0 && !firstAppRank.served && firstAppRank.unclear == 0 && firstAppRank.knownReqDateEqual >= liveReqDateSlots && (liveDateSlots == 0 || len(evalCands) > 32 || firstAppRank.strictClockDates > 0 || firstAppRank.sameMonthDates > 0 || (liveReqDateSlots > 0 && firstAppRank.knownReqDateEqual >= liveReqDateSlots)) && firstUnclear == nil && !needKnownPairScan && (!tablePairMem.HasAny() || !diffTbl) {
+					} else if !isOutsideWrite && kc == 0 && firstAppServedOK && firstAppUnclearOK && firstAppRank.knownReqDateEqual >= liveReqDateSlots && (liveDateSlots == 0 || len(origEvalCands) > 32 || firstAppRank.strictClockDates > 0 || firstAppRank.sameMonthDates > 0 || (liveReqDateSlots > 0 && firstAppRank.knownReqDateEqual >= liveReqDateSlots)) && firstUnclear == nil && !needKnownPairScan && (!tablePairMem.HasAny() || !diffTbl) {
 						return commitReturn(mysqlExcusedPick{
 							mock:      firstAppMinted,
 							verdict:   dynamicval.VerdictAppMinted,
@@ -3202,10 +3245,10 @@ func pickExcusedMySQLMockWithOpts(
 				unmarkedUnclear := tracker.unclearLeaves - tracker.markedNoiseUnclear
 				markedNoise := unmarkedUnclear <= 0 && (uReason == "noise_mark" || tracker.markedNoiseUnclear > 0)
 				effVerdict := v
-				if unmarkedUnclear <= 0 && (tracker.strictClockDates > 0 || tracker.sameMonthDates > 0) {
+				if unmarkedUnclear <= 0 && tracker.unclearLockField == "" && (tracker.strictClockDates > 0 || tracker.sameMonthDates > 0) {
 					effVerdict = dynamicval.VerdictAppMinted
 				}
-				if !mysqlOutsideChangedAllowed(mockDb, m, effVerdict, tracker.outsideGuardKind(), markedNoise, isWrite) {
+				if !mysqlOutsideChangedAllowed(mockDb, m, effVerdict, tracker.outsideGuardKind(), markedNoise, isWrite, integrations.LockNameRefusalPolicy(isLockCall, tracker.unclearLockField)) {
 					continue
 				}
 				if !markedNoise && integrations.BorrowedByChangedCall(mockDb, m.Name, effVerdict) {
@@ -3238,7 +3281,7 @@ func pickExcusedMySQLMockWithOpts(
 						firstLitUnclearRank = candRank
 						firstLitUnclearPath = uPath
 						firstLitUnclearReason = uReason
-						unclearDatesSatisfied := !candRank.served && candRank.knownReqDateEqual >= liveReqDateSlots && clockRankDone
+						unclearDatesSatisfied := (!candRank.served || (unservedPartitioned && candIdx >= unservedEnd)) && candRank.knownReqDateEqual >= liveReqDateSlots && clockRankDone
 						if !isOutsideWrite && kc == 0 && unclearDatesSatisfied && !candRank.overlapScorable && !needKnownPairScan && (!tablePairMem.HasAny() || !diffTbl) &&
 							firstLitApp == nil && firstAppMinted == nil && firstUnclear == nil &&
 							len(evalCands) >= 5 && mysqlNoLaterExactInCands(evalCands, evalCands[candIdx+1:], req, sqlText, m, baseOpts, isWrite && !isOutsideCand) {
@@ -3274,7 +3317,7 @@ func pickExcusedMySQLMockWithOpts(
 						firstUnclearRank = candRank
 						unclearPath = uPath
 						unclearReason = uReason
-						unclearDatesSatisfied := !candRank.served && candRank.knownReqDateEqual >= liveReqDateSlots && clockRankDone
+						unclearDatesSatisfied := (!candRank.served || (unservedPartitioned && candIdx >= unservedEnd)) && candRank.knownReqDateEqual >= liveReqDateSlots && clockRankDone
 						if !isOutsideWrite && kc == 0 && unclearDatesSatisfied && !candRank.overlapScorable && !needKnownPairScan && (!tablePairMem.HasAny() || !diffTbl) &&
 							firstLitApp == nil && firstAppMinted == nil && firstLitUnclear == nil &&
 							len(evalCands) >= 5 && mysqlNoLaterExactInCands(evalCands, evalCands[candIdx+1:], req, sqlText, m, baseOpts, isWrite && !isOutsideCand) {
@@ -3508,8 +3551,8 @@ func pickExcusedMySQLMockWithOpts(
 			if recSQL := queryOrPrepareSQL(pick.mock); recSQL != "" && recSQL != sqlText {
 				recCmp, liveCmp := recSQL, sqlText
 				if isComQuery {
-					if rs := computeQueryShape(recSQL); rs != nil && rs.template != "" {
-						if ls := computeQueryShape(sqlText); ls != nil && ls.template != "" {
+					if rs := extractQueryShape(recSQL); rs != nil && rs.template != "" {
+						if ls := extractQueryShape(sqlText); ls != nil && ls.template != "" {
 							recCmp, liveCmp = rs.template, ls.template
 						}
 					}
@@ -3568,6 +3611,7 @@ func pickExcusedMySQLExecDynamicTableMock(
 	attrNames := extractLiveAttrNames(req)
 	shape := sqlLogShape(liveSQL)
 	lookAlikeAlreadyNotified := probed || hasMySQLDynamicNotice(mockDb, "lookalike:"+shape)
+	isLockCall := integrations.ClassifyLockShape(liveSQL, "")
 	liveDateSlots := countMySQLLiveDateSlots(req, liveSQL, -1)
 	liveReqDateSlots := 0
 	if liveDateSlots > 0 {
@@ -3837,10 +3881,10 @@ func pickExcusedMySQLExecDynamicTableMock(
 				unmarkedUnclear := tracker.unclearLeaves - tracker.markedNoiseUnclear
 				markedNoise := unmarkedUnclear <= 0 && (uReason == "noise_mark" || tracker.markedNoiseUnclear > 0)
 				effVerdict := overall
-				if unmarkedUnclear <= 0 && (tracker.strictClockDates > 0 || tracker.sameMonthDates > 0) {
+				if unmarkedUnclear <= 0 && tracker.unclearLockField == "" && (tracker.strictClockDates > 0 || tracker.sameMonthDates > 0) {
 					effVerdict = dynamicval.VerdictAppMinted
 				}
-				if !mysqlOutsideChangedAllowed(mockDb, m, effVerdict, tracker.outsideGuardKind(), markedNoise, isDynWrite) {
+				if !mysqlOutsideChangedAllowed(mockDb, m, effVerdict, tracker.outsideGuardKind(), markedNoise, isDynWrite, integrations.LockNameRefusalPolicy(isLockCall, tracker.unclearLockField)) {
 					continue
 				}
 				if !markedNoise && integrations.BorrowedByChangedCall(mockDb, m.Name, effVerdict) {

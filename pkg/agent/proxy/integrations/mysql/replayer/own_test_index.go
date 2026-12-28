@@ -3130,20 +3130,6 @@ func mysqlSetHasExactRecordedCall(mockDb integrations.MockMemDb, req mysql.Reque
 	return anyMatch
 }
 
-func mysqlSetHasExactRecordedCallWithKey(mockDb integrations.MockMemDb, req mysql.Request, liveKey [32]byte, ok bool) bool {
-	if mockDb == nil || req.Header == nil || !ok {
-		return false
-	}
-	if req.Header.Type == comStmtExecute {
-		if ep, epOK := req.Message.(*mysql.StmtExecutePacket); epOK && mysqlExecAllRecordedParamsNull(ep) {
-			return false
-		}
-	}
-	keys, _ := loadMySQLSetExactAndShapeNoise(mockDb)
-	_, hit := keys[liveKey]
-	return hit
-}
-
 type mysqlSetWriteColsSlot struct{}
 
 type mysqlWriteShapeKey struct {
@@ -3850,12 +3836,19 @@ func mergeMySQLReqBodyNoise(dst, src map[string][]string) {
 
 type mysqlShapeNoiseSlot struct{}
 
+type mysqlScopedNoiseEntry struct {
+	at       time.Time
+	lifetime models.Lifetime
+	noise    map[string][]string
+}
+
 type mysqlShapeNoiseState struct {
-	mu         sync.Mutex
-	armed      bool
-	built      bool
-	builtKey   uint64
-	shapeNoise map[mysqlWriteShapeKey]map[string][]string
+	mu            sync.Mutex
+	armed         bool
+	built         bool
+	builtKey      uint64
+	shapeNoise    map[mysqlWriteShapeKey]map[string][]string
+	scopedEntries map[mysqlWriteShapeKey][]mysqlScopedNoiseEntry
 }
 
 func (s *mysqlShapeNoiseState) armWhenRestaged(mockDb integrations.MockMemDb) {
@@ -3872,6 +3865,7 @@ func (s *mysqlShapeNoiseState) armWhenRestaged(mockDb integrations.MockMemDb) {
 		s.built = false
 		s.builtKey = 0
 		s.shapeNoise = nil
+		s.scopedEntries = nil
 		s.mu.Unlock()
 	})
 }
@@ -3880,9 +3874,9 @@ func (s *mysqlShapeNoiseState) armWhenRestaged(mockDb integrations.MockMemDb) {
 // shape using only the request-keyed mysqlReqBodyNoiseKey bucket when the store
 // supports RangeRecordedSetByKeys, avoiding a full recorded-set decode on the
 // first never-recorded call when no recordings carry ReqBodyNoise.
-func loadMySQLShapeReqBodyNoiseKeyed(mockDb integrations.MockMemDb) (map[mysqlWriteShapeKey]map[string][]string, bool) {
+func loadMySQLShapeReqBodyNoiseKeyed(mockDb integrations.MockMemDb) (map[mysqlWriteShapeKey]map[string][]string, map[mysqlWriteShapeKey][]mysqlScopedNoiseEntry, bool) {
 	if mockDb == nil {
-		return nil, true
+		return nil, nil, true
 	}
 	v, kept := integrations.Keep(mockDb, mysqlShapeNoiseSlot{}, func() any {
 		return &mysqlShapeNoiseState{}
@@ -3896,13 +3890,15 @@ func loadMySQLShapeReqBodyNoiseKeyed(mockDb integrations.MockMemDb) (map[mysqlWr
 		st.mu.Lock()
 		if st.built && curOK && curKey != 0 && curKey == st.builtKey && integrations.KeptGeneration(curKey) {
 			out := st.shapeNoise
+			scoped := st.scopedEntries
 			st.mu.Unlock()
-			return out, true
+			return out, scoped, true
 		}
 		st.mu.Unlock()
 	}
 
 	var shapeNoise map[mysqlWriteShapeKey]map[string][]string
+	var scopedEntries map[mysqlWriteShapeKey][]mysqlScopedNoiseEntry
 	loadErr := false
 	usedIdx, keyErr := integrations.RangeRecordedSetByKeys(mockDb, models.MySQL, []string{mysqlReqBodyNoiseKey}, func(_ string, load func() (*models.Mock, error)) bool {
 		m, lerr := load()
@@ -3913,6 +3909,8 @@ func loadMySQLShapeReqBodyNoiseKeyed(mockDb integrations.MockMemDb) (map[mysqlWr
 		if m == nil || m.Kind != models.MySQL || len(m.Spec.ReqBodyNoise) == 0 || len(m.Spec.MySQLRequests) == 0 {
 			return true
 		}
+		at := models.PlaceOf(m)
+		lt := m.TestModeInfo.Lifetime
 		for j := range m.Spec.MySQLRequests {
 			rq := &m.Spec.MySQLRequests[j].PacketBundle
 			key, kOK := mysqlRequestBundleShapeKey(rq)
@@ -3928,11 +3926,21 @@ func loadMySQLShapeReqBodyNoiseKeyed(mockDb integrations.MockMemDb) (map[mysqlWr
 				shapeNoise[key] = dst
 			}
 			mergeMySQLReqBodyNoise(dst, m.Spec.ReqBodyNoise)
+			if scopedEntries == nil {
+				scopedEntries = make(map[mysqlWriteShapeKey][]mysqlScopedNoiseEntry, 4)
+			}
+			noiseCopy := make(map[string][]string, len(m.Spec.ReqBodyNoise))
+			mergeMySQLReqBodyNoise(noiseCopy, m.Spec.ReqBodyNoise)
+			scopedEntries[key] = append(scopedEntries[key], mysqlScopedNoiseEntry{
+				at:       at,
+				lifetime: lt,
+				noise:    noiseCopy,
+			})
 		}
 		return true
 	})
 	if !usedIdx || keyErr != nil {
-		return nil, false
+		return nil, nil, false
 	}
 	if st != nil && !loadErr {
 		afterKey, afterOK := mysqlKnownSetKey(mockDb)
@@ -3941,11 +3949,13 @@ func loadMySQLShapeReqBodyNoiseKeyed(mockDb integrations.MockMemDb) (map[mysqlWr
 			st.mu.Lock()
 			if !st.built || st.builtKey != curKey {
 				st.shapeNoise = shapeNoise
+				st.scopedEntries = scopedEntries
 				st.builtKey = curKey
 				st.built = true
 				shouldArm = true
 			} else {
 				shapeNoise = st.shapeNoise
+				scopedEntries = st.scopedEntries
 			}
 			st.mu.Unlock()
 		}
@@ -3953,33 +3963,62 @@ func loadMySQLShapeReqBodyNoiseKeyed(mockDb integrations.MockMemDb) (map[mysqlWr
 			st.armWhenRestaged(mockDb)
 		}
 	}
-	return shapeNoise, true
+	return shapeNoise, scopedEntries, true
 }
 
 // lookupMySQLShapeReqBodyNoise returns the union of Spec.ReqBodyNoise across
-// all staged recordings of the same MySQL statement shape. When the store
-// supports key-indexed lookup it queries only recordings tagged with
-// mysqlReqBodyNoiseKey; otherwise it shares the per-staging scan in
-// mysqlSetExactReadsState. A field marked on at least one recording of a
-// statement shape is noise-admitted across siblings of that shape while
-// unmarked fields remain refused and learned-mark type/NULL rules continue to
-// apply through strictGate.compare.
+// staged recordings of the same MySQL statement shape visible to the current
+// test or outside scope. A marked recording belonging to another recorded test
+// window never contributes shape noise outside its own test.
 func lookupMySQLShapeReqBodyNoise(mockDb integrations.MockMemDb, reqType, shape string, extraMocks []*models.Mock) map[string][]string {
 	if shape == "" || (mockDb == nil && len(extraMocks) == 0) {
 		return nil
 	}
 	key := mysqlWriteShapeKey{reqType: reqType, shape: shape}
-	shapeNoise, keyedOK := loadMySQLShapeReqBodyNoiseKeyed(mockDb)
+	shapeNoise, scopedEntries, keyedOK := loadMySQLShapeReqBodyNoiseKeyed(mockDb)
 	if !keyedOK {
 		_, shapeNoise = loadMySQLSetExactAndShapeNoise(mockDb)
 	}
-	base := shapeNoise[key]
+	var base map[string][]string
+	if entries := scopedEntries[key]; len(entries) > 0 && mockDb != nil {
+		curPause, sched, hasCurPause := integrations.CurrentPauseIndex(mockDb)
+		if sched != nil {
+			outside := !mockDb.IsTestWindowActive()
+			var openWin models.TestWindow
+			hasOpenWin := !outside && hasCurPause && curPause >= 0 && curPause < sched.Len()
+			if hasOpenWin {
+				openWin = sched.Window(curPause)
+			}
+			for _, ent := range entries {
+				if ent.lifetime != models.LifetimeSession && ent.lifetime != models.LifetimeConnection &&
+					!ent.at.IsZero() && sched.Contains(ent.at) {
+					if outside || (hasOpenWin && (ent.at.Before(openWin.Start) || ent.at.After(openWin.End))) {
+						continue
+					}
+				}
+				if base == nil {
+					base = make(map[string][]string, len(ent.noise))
+				}
+				mergeMySQLReqBodyNoise(base, ent.noise)
+			}
+		} else {
+			base = shapeNoise[key]
+		}
+	} else if !keyedOK {
+		base = shapeNoise[key]
+	} else {
+		base = shapeNoise[key]
+	}
 	if len(extraMocks) == 0 {
 		return base
 	}
 	var merged map[string][]string
+	outside := mockDb != nil && !mockDb.IsTestWindowActive()
 	for _, m := range extraMocks {
 		if m == nil || m.Kind != models.MySQL || len(m.Spec.ReqBodyNoise) == 0 {
+			continue
+		}
+		if mockDb != nil && mysqlMockBelongsToOtherTestForDB(mockDb, m, outside) {
 			continue
 		}
 		if merged == nil {

@@ -1245,10 +1245,14 @@ func mysqlStoreIsWorkerScope(mockDb integrations.MockMemDb, name string) bool {
 }
 
 func isMySQLOutsideMockUsed(mockDb integrations.MockMemDb, mockName string) bool {
+	return isMySQLOutsideMockUsedOpt(mockDb, mockName, false)
+}
+
+func isMySQLOutsideMockUsedOpt(mockDb integrations.MockMemDb, mockName string, ignoreStoreOutsideUsed bool) bool {
 	if mockDb == nil || mockName == "" {
 		return false
 	}
-	if mysqlStoreOutsideUsed(mockDb, mockName) {
+	if !ignoreStoreOutsideUsed && mysqlStoreOutsideUsed(mockDb, mockName) {
 		return true
 	}
 	// For ServeExactWorker recordings, the store's outside-pool markers plus
@@ -1308,10 +1312,14 @@ func isMySQLOutsideMockUsed(mockDb integrations.MockMemDb, mockName string) bool
 // claimMySQLOutsideMock atomically claims mockName for an outside-test changed
 // write so two concurrent outside connections never serve the same recording.
 func claimMySQLOutsideMock(mockDb integrations.MockMemDb, mockName string) bool {
+	return claimMySQLOutsideMockOpt(mockDb, mockName, false)
+}
+
+func claimMySQLOutsideMockOpt(mockDb integrations.MockMemDb, mockName string, allowStoreOutsideUsed bool) bool {
 	if mockDb == nil || mockName == "" || isProbeMockDb(mockDb) {
 		return true
 	}
-	if mysqlStoreOutsideUsed(mockDb, mockName) {
+	if !allowStoreOutsideUsed && mysqlStoreOutsideUsed(mockDb, mockName) {
 		return false
 	}
 	target := unwrapMySQLRootMockDb(mockDb)
@@ -2408,6 +2416,7 @@ type mysqlUnclearTracker struct {
 	samePeriodDates          int
 	sameMonthDates           int
 	sameWeekDates            int
+	unclearLockField         string
 }
 
 func (t *mysqlUnclearTracker) noteAppMinted(kind dynamicval.Kind) {
@@ -2750,6 +2759,14 @@ func mysqlDatedIdentOnlyDateChanged(recVal, liveVal string) bool {
 }
 
 func evaluateMySQLCompoundOrIdentPairWithMode(ctx context.Context, fieldName, recVal, liveVal string, opts dynamicval.Options, isIdent bool, allowUnnamedNum bool, tracker *mysqlUnclearTracker, rcCheck mysqlRandomCodeLeafCheck) (dynamicval.Verdict, string) {
+	v, r := evaluateMySQLCompoundOrIdentPairWithModeImpl(ctx, fieldName, recVal, liveVal, opts, isIdent, allowUnnamedNum, tracker, rcCheck)
+	if v == dynamicval.VerdictUnclear && tracker != nil && tracker.unclearLockField == "" && integrations.IsLockNameField(fieldName) {
+		tracker.unclearLockField = fieldName
+	}
+	return v, r
+}
+
+func evaluateMySQLCompoundOrIdentPairWithModeImpl(ctx context.Context, fieldName, recVal, liveVal string, opts dynamicval.Options, isIdent bool, allowUnnamedNum bool, tracker *mysqlUnclearTracker, rcCheck mysqlRandomCodeLeafCheck) (dynamicval.Verdict, string) {
 	if recVal == liveVal {
 		return dynamicval.VerdictAppMinted, ""
 	}
@@ -4023,4 +4040,109 @@ func decodeBase64Exact16(s string) ([]byte, bool) {
 		return nil, false
 	}
 	return raw, true
+}
+
+func mysqlRespIsPlainOKNoData(resp *mysql.Response) bool {
+	if resp == nil {
+		return false
+	}
+	okp, ok := resp.Message.(*mysql.OKPacket)
+	return ok && okp != nil && okp.LastInsertID == 0
+}
+
+// mysqlHasSameBareOKForRepeat reports whether cands (counting both unspent
+// own-test recordings and outside recordings) or the staging's outside
+// background write index contains a recording returning the exact same bare-OK
+// receipt as resp (same AffectedRows and Info, LastInsertID == 0). This allows
+// repeated identical datetime-with-seconds bare-OK renewals/heartbeats within
+// an open test while keeping own-test-only single-recording writes and writes
+// with distinct receipt info strings refused.
+func mysqlHasSameBareOKForRepeat(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	req mysql.Request,
+	liveSQL string,
+	cands []*models.Mock,
+	testsOwn func(*models.Mock) bool,
+	resp *mysql.Response,
+) bool {
+	if resp == nil {
+		return false
+	}
+	okRef, ok := resp.Message.(*mysql.OKPacket)
+	if !ok || okRef == nil || okRef.LastInsertID != 0 {
+		return false
+	}
+	sameBareOK := func(cm *models.Mock) bool {
+		if cm == nil {
+			return false
+		}
+		okC, isOK := mysqlPureOKReceipt(cm)
+		return isOK && okC != nil &&
+			okC.LastInsertID == 0 && okC.AffectedRows == okRef.AffectedRows && okC.Info == okRef.Info
+	}
+	sg, hasSG := mockDb.(integrations.StagingGenerations)
+	for _, cm := range cands {
+		if cm == nil {
+			continue
+		}
+		if testsOwn != nil && testsOwn(cm) {
+			if hasSG && cm.Name != "" && sg.MockSpent(cm.Name) {
+				continue
+			}
+		}
+		if sameBareOK(cm) {
+			return true
+		}
+	}
+	if mockDb != nil {
+		if shapeKey, okShape := mysqlWriteShapeOfLive(req, liveSQL, -1); okShape {
+			if idx := getMySQLBgWriteIndex(mockDb); idx != nil {
+				if byShape := idx.ensureBuilt(ctx, mockDb, nil); len(byShape[shapeKey]) > 0 {
+					for _, om := range byShape[shapeKey] {
+						if sameBareOK(om) {
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// mysqlReqHasDateTimeWithSeconds reports whether req carries a full date-time
+// timestamp literal or parameter including seconds (such as a lock renewal or
+// heartbeat DATETIME(3)), as opposed to a calendar-only YYYY-MM-DD date.
+func mysqlReqHasDateTimeWithSeconds(req mysql.Request, liveSQL string) bool {
+	if req.Header == nil {
+		return false
+	}
+	switch req.Header.Type {
+	case comQuery:
+		q := liveSQL
+		if q == "" {
+			if qp, ok := req.Message.(*mysql.QueryPacket); ok && qp != nil {
+				q = qp.Query
+			}
+		}
+		if shape := extractQueryShape(q); shape != nil && shape.ok {
+			for _, lit := range shape.literals {
+				if _, _, hasSec, ok := parseMySQLFastISODateTime(unquoteSQLLiteral(lit)); ok && hasSec {
+					return true
+				}
+			}
+		}
+	case comStmtExecute:
+		if ep, ok := req.Message.(*mysql.StmtExecutePacket); ok && ep != nil {
+			for _, param := range ep.Parameters {
+				if s, okS := rawMySQLParamOwnerText(param.Value); okS {
+					if _, _, hasSec, okP := parseMySQLFastISODateTime(s); okP && hasSec {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
 }

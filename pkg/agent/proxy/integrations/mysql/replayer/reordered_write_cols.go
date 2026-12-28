@@ -1241,6 +1241,8 @@ func pickReorderedMySQLWriteMockWithStop(
 	lastEvalRank := mysqlCandRank{unclear: 1 << 30}
 	lastEvalShortUnrecCode := false
 	lastEvalOutsideKind := dynamicval.KindNone
+	lastEvalLockField := ""
+	isLockCall := integrations.ClassifyLockShape(liveSQL, "")
 	var reordRCLookup func(canonSlot int, fieldName, liveVal string, opts dynamicval.Options) (dynamicval.Verdict, string)
 	if !learnRound {
 		reordRCLookup = newMySQLReorderedRandomCodeLookup(mockDb, req, liveSQL, liveCanon, cands)
@@ -1254,6 +1256,7 @@ func pickReorderedMySQLWriteMockWithStop(
 		lastEvalRank = mysqlCandRank{unclear: 1 << 30}
 		lastEvalShortUnrecCode = false
 		lastEvalOutsideKind = dynamicval.KindNone
+		lastEvalLockField = ""
 		if m == nil || len(m.Spec.MySQLRequests) == 0 || len(m.Spec.MySQLResponses) == 0 {
 			return false, dynamicval.VerdictDifferent, "", "", false, false
 		}
@@ -1430,6 +1433,7 @@ func pickReorderedMySQLWriteMockWithStop(
 			}
 			lastEvalShortUnrecCode = tracker.sawShortUnrecognizedCode
 			lastEvalOutsideKind = tracker.outsideGuardKind()
+			lastEvalLockField = tracker.unclearLockField
 			lastEvalRank = mysqlCandRank{
 				unclear:            u,
 				diffLeaves:         tracker.diffLeaves,
@@ -1609,6 +1613,7 @@ func pickReorderedMySQLWriteMockWithStop(
 			}
 			lastEvalShortUnrecCode = tracker.sawShortUnrecognizedCode
 			lastEvalOutsideKind = tracker.outsideGuardKind()
+			lastEvalLockField = tracker.unclearLockField
 			lastEvalRank = mysqlCandRank{
 				unclear:            u,
 				diffLeaves:         tracker.diffLeaves,
@@ -1628,7 +1633,7 @@ func pickReorderedMySQLWriteMockWithStop(
 	isWrite := liveSQL != "" && !sqlIsReadOnly(liveSQL)
 	isOutsideWrite := isWrite && integrations.IsOutsideTest(mockDb)
 	var spentMemo mysqlSpentClockWriteMemo
-	evalTier := func(wantOwn bool) mysqlExcusedPick {
+	evalTier := func(wantOwn bool) (mysqlExcusedPick, bool) {
 		// Pass 1: walk candidates in recorded order where every value is
 		// strictly equal or (for non-inbound dates) at the exact clock
 		// distance. The earliest unserved fitting recording wins (falling back
@@ -1639,7 +1644,7 @@ func pickReorderedMySQLWriteMockWithStop(
 		var firstServedPass1Pin *dynamicval.ClockZonePin
 		for i, m := range cands {
 			if i&0xff == 0 && ctx != nil && ctx.Err() != nil {
-				return mysqlExcusedPick{}
+				return mysqlExcusedPick{}, false
 			}
 			if m == nil {
 				continue
@@ -1659,12 +1664,12 @@ func pickReorderedMySQLWriteMockWithStop(
 			}
 			candOpts := baseOpts
 			candOpts.ClockZonePin = baseOpts.ClockZonePin.Clone()
-			if matched, _ := reorderedMockMatchesExactOrClockDetail(mockDb, m, gate, reqType, liveSQL, liveCanon, actQuery, actExec, candOpts, !learnRound); matched {
+			if matched, usedClock := reorderedMockMatchesExactOrClockDetail(mockDb, m, gate, reqType, liveSQL, liveCanon, actQuery, actExec, candOpts, !learnRound); matched {
 				if !isMySQLMockServedInReplay(mockDb, m.Name) {
 					if !probed {
 						baseOpts.ClockZonePin.CommitFrom(candOpts.ClockZonePin)
 					}
-					return mysqlExcusedPick{mock: m, verdict: dynamicval.VerdictAppMinted, clockZonePin: candOpts.ClockZonePin}
+					return mysqlExcusedPick{mock: m, verdict: dynamicval.VerdictAppMinted, clockZonePin: candOpts.ClockZonePin}, !usedClock
 				}
 				if !isWrite && firstServedPass1 == nil {
 					firstServedPass1 = m
@@ -1676,7 +1681,7 @@ func pickReorderedMySQLWriteMockWithStop(
 			if !probed {
 				baseOpts.ClockZonePin.CommitFrom(firstServedPass1Pin)
 			}
-			return mysqlExcusedPick{mock: firstServedPass1, verdict: dynamicval.VerdictAppMinted, clockZonePin: firstServedPass1Pin}
+			return mysqlExcusedPick{mock: firstServedPass1, verdict: dynamicval.VerdictAppMinted, clockZonePin: firstServedPass1Pin}, false
 		}
 
 		var firstApp *models.Mock
@@ -1693,7 +1698,7 @@ func pickReorderedMySQLWriteMockWithStop(
 		seenPtr := make(map[*models.Mock]struct{}, min(len(tierCands), 16))
 		for _, m := range tierCands {
 			if ctx != nil && ctx.Err() != nil {
-				return mysqlExcusedPick{}
+				return mysqlExcusedPick{}, false
 			}
 			if m == nil {
 				continue
@@ -1754,10 +1759,10 @@ func pickReorderedMySQLWriteMockWithStop(
 			} else if (!appMadeOrOrderOnly || measuredOnly) && (!isWrite || !isOutsideCand || !lastEvalShortUnrecCode) {
 				markedNoise := masked && ur == "noise_mark"
 				effVerdict := v
-				if lastEvalRank.unclear == 0 && (lastEvalRank.strictClockDates > 0 || lastEvalRank.sameMonthDates > 0) {
+				if lastEvalRank.unclear == 0 && lastEvalLockField == "" && (lastEvalRank.strictClockDates > 0 || lastEvalRank.sameMonthDates > 0) {
 					effVerdict = dynamicval.VerdictAppMinted
 				}
-				if !mysqlOutsideChangedAllowed(mockDb, m, effVerdict, lastEvalOutsideKind, markedNoise, isWrite) {
+				if !mysqlOutsideChangedAllowed(mockDb, m, effVerdict, lastEvalOutsideKind, markedNoise, isWrite, integrations.LockNameRefusalPolicy(isLockCall, lastEvalLockField)) {
 					continue
 				}
 				if !markedNoise && integrations.BorrowedByChangedCall(mockDb, m.Name, effVerdict) {
@@ -1804,7 +1809,7 @@ func pickReorderedMySQLWriteMockWithStop(
 					unclearPath:   unclearPath,
 					unclearReason: unclearReason,
 					clockZonePin:  firstUnclearPin,
-				}
+				}, false
 			}
 			if !probed {
 				baseOpts.ClockZonePin.CommitFrom(firstAppPin)
@@ -1812,7 +1817,7 @@ func pickReorderedMySQLWriteMockWithStop(
 			if firstAppMasked && !probed {
 				noteMySQLMaskedServe(logger, mockDb, firstApp.Name)
 			}
-			return mysqlExcusedPick{mock: firstApp, verdict: dynamicval.VerdictAppMinted, masked: firstAppMasked, clockZonePin: firstAppPin}
+			return mysqlExcusedPick{mock: firstApp, verdict: dynamicval.VerdictAppMinted, masked: firstAppMasked, clockZonePin: firstAppPin}, !firstAppMasked && firstAppRank.diffLeaves == 0
 		}
 		if firstUnclear != nil {
 			if !probed {
@@ -1832,12 +1837,12 @@ func pickReorderedMySQLWriteMockWithStop(
 				unclearPath:   unclearPath,
 				unclearReason: unclearReason,
 				clockZonePin:  firstUnclearPin,
-			}
+			}, false
 		}
-		return mysqlExcusedPick{}
+		return mysqlExcusedPick{}, false
 	}
 
-	if pick := evalTier(true); pick.mock != nil {
+	if pick, _ := evalTier(true); pick.mock != nil {
 		if !probed && pick.verdict == dynamicval.VerdictAppMinted && mysqlMockIsOutsideTest(mockDb, pick.mock, true) {
 			noticeMySQLDynamicLookAlikeOnce(logger, mockDb, shape)
 			pick.lookAlike = true
@@ -1847,7 +1852,8 @@ func pickReorderedMySQLWriteMockWithStop(
 	if appMadeOrOrderOnly {
 		return mysqlExcusedPick{}
 	}
-	if isWrite && mysqlIsInOpenTest(mockDb) {
+	pick, exactOrderOnly := evalTier(false)
+	if pick.mock != nil && isWrite && mysqlIsInOpenTest(mockDb) && !exactOrderOnly {
 		outsidePureOK := 0
 		for _, m := range cands {
 			if m != nil && (testsOwn == nil || !testsOwn(m)) {
@@ -1862,9 +1868,6 @@ func pickReorderedMySQLWriteMockWithStop(
 		if outsidePureOK < 2 {
 			return mysqlExcusedPick{}
 		}
-	}
-	pick := evalTier(false)
-	if pick.mock != nil && isWrite && mysqlIsInOpenTest(mockDb) {
 		if _, ok := mysqlPureOKReceipt(pick.mock); !ok {
 			return mysqlExcusedPick{}
 		}
@@ -4248,7 +4251,7 @@ func mysqlReorderedCandidateHasClockDistanceMismatch(
 			isWriteCol := k < len(liveCanon.litPerm) && liveCanon.litPerm[k] >= 0 && liveCanon.litPerm[k] < len(fnames.litWriteCol) && fnames.litWriteCol[liveCanon.litPerm[k]]
 			litOpts.ClockZonePinReadOnly = !isWriteCol
 			litOpts.IsNoisedField = mysqlOutsideFieldNoisedFn(m, gate, litPath, colName, recLit, liveLit)
-			if isWrite && mysqlFrozenClockWriteTick(recLit, liveLit, m.Spec.ReqTimestampMock) {
+			if isWrite && mysqlAdmitLockTableClockTick(m, liveSQL, colName, recLit, liveLit, litOpts) {
 				continue
 			}
 			if outsideInTest && dynamicval.OutsideToInsideClockMismatchWithOptions(recLit, m.Spec.ReqTimestampMock, liveLit, now, litOpts) {
@@ -4323,7 +4326,7 @@ func mysqlReorderedCandidateHasClockDistanceMismatch(
 			}
 			paramOpts.ClockZonePinReadOnly = li >= len(fnames.paramWriteCol) || !fnames.paramWriteCol[li]
 			paramOpts.IsNoisedField = mysqlOutsideFieldNoisedFn(m, gate, paramPath, colName, rs, ls)
-			if isWrite && mysqlFrozenClockWriteTick(rs, ls, m.Spec.ReqTimestampMock) {
+			if isWrite && mysqlAdmitLockTableClockTick(m, liveSQL, colName, rs, ls, paramOpts) {
 				continue
 			}
 			if outsideInTest && dynamicval.OutsideToInsideClockMismatchWithOptions(rs, m.Spec.ReqTimestampMock, ls, now, paramOpts) {
@@ -4540,7 +4543,7 @@ func mysqlCandidateHasClockDistanceMismatch(
 			}
 			litOpts.ClockZonePinReadOnly = k >= len(fnames.litWriteCol) || !fnames.litWriteCol[k]
 			litOpts.IsNoisedField = mysqlOutsideFieldNoisedFn(m, gate, litPath, colName, recLit, liveLit)
-			if isWrite && mysqlFrozenClockWriteTick(recLit, liveLit, m.Spec.ReqTimestampMock) {
+			if isWrite && mysqlAdmitLockTableClockTick(m, liveSQL, colName, recLit, liveLit, litOpts) {
 				continue
 			}
 			if outsideInTest && dynamicval.OutsideToInsideClockMismatchWithOptions(
@@ -4646,7 +4649,7 @@ func mysqlCandidateHasClockDistanceMismatch(
 			}
 			paramOpts.ClockZonePinReadOnly = k >= len(fnames.paramWriteCol) || !fnames.paramWriteCol[k]
 			paramOpts.IsNoisedField = mysqlOutsideFieldNoisedFn(m, gate, paramPath, colName, rs, ls)
-			if isWrite && mysqlFrozenClockWriteTick(rs, ls, m.Spec.ReqTimestampMock) {
+			if isWrite && mysqlAdmitLockTableClockTick(m, liveSQL, colName, rs, ls, paramOpts) {
 				continue
 			}
 			if outsideInTest && dynamicval.OutsideToInsideClockMismatchWithOptions(rs, m.Spec.ReqTimestampMock, ls, now, paramOpts) {
@@ -6091,22 +6094,9 @@ func preferMySQLClockDistanceOverEqual(
 	return nil
 }
 
-// pickMySQLClockDistanceMock selects the first unused own recording whose
+// pickMySQLClockDistanceMockProbed selects the first unused own recording whose
 // differing literals/parameters ALL satisfy strict clock-distance matching
 // without running generic Unclear matching.
-func pickMySQLClockDistanceMock(
-	ctx context.Context,
-	mockDb integrations.MockMemDb,
-	gate *strictGate,
-	cands []*models.Mock,
-	testsOwn func(*models.Mock) bool,
-	liveSQL string,
-	req mysql.Request,
-	reordered bool,
-) *models.Mock {
-	return pickMySQLClockDistanceMockWithOutsideProbed(ctx, mockDb, gate, cands, testsOwn, liveSQL, req, reordered, false, false)
-}
-
 func pickMySQLClockDistanceMockProbed(
 	ctx context.Context,
 	mockDb integrations.MockMemDb,

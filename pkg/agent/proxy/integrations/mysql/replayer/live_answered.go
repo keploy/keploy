@@ -1595,12 +1595,21 @@ func mysqlOutsideSlotDiffAllowed(
 	if isWrite && !cOpts.Now.IsZero() && mysqlValueLooksLikeClockDateOrTime(rv) && mysqlValueLooksLikeClockDateOrTime(lv) &&
 		(mysqlNearClockExactDistance(rv, lv, cOpts) ||
 			!mysqlValueHasClockDistanceMismatch(mockDb, rv, lv, cOpts, true, true, false) ||
-			mysqlFrozenClockWriteTick(rv, lv, cOpts.RecordedAt) ||
+			mysqlAdmitLockTableClockTick(m, "", colName, rv, lv, cOpts) ||
 			(slotRole == mysqlSlotRolePayload && !cOpts.RecordedAt.IsZero() && !dynamicval.OutsideToInsideClockMismatchWithOptions(rv, cOpts.RecordedAt, lv, cOpts.Now, cOpts))) {
 		return mysqlOutsideChangedAllowed(mockDb, m, dynamicval.VerdictAppMinted, dynamicval.KindTimestamp, false, true)
 	}
 	if isWrite && v == dynamicval.VerdictUnclear {
-		return mysqlOutsideChangedAllowed(mockDb, m, v, tr.outsideGuardKind(), false, true)
+		isLockCall := integrations.ClassifyLockShape(mysqlMockSQLText(m), "")
+		if isMySQLAtAppStart(mockDb) && !isLockCall {
+			return mysqlOutsideChangedAllowed(mockDb, m, v, tr.outsideGuardKind(), false, true, integrations.LockNameRefusalPolicy(isLockCall, colName))
+		}
+		qField := mysqlQualifyTableCol(mysqlSQLPrimaryTableName(mysqlMockSQLText(m)), colName)
+		admitOpts := cOpts
+		admitOpts.FieldName = qField
+		if dynamicval.AdmitBareReceiptWriteDiffWithOptions(qField, rv, lv, admitOpts) {
+			return mysqlOutsideChangedAllowed(mockDb, m, dynamicval.VerdictAppMinted, dynamicval.KindID, false, true, integrations.LockNameRefusalPolicy(isLockCall, colName))
+		}
 	}
 	return false
 }
@@ -2468,18 +2477,47 @@ func mysqlPlainIntSlotMayBeCalendarUnit(sqlText string, isParam bool, slotIdx in
 func mysqlPlainIntPairMayBeCalendarUnit(rv, lv, col string) bool {
 	hasCalendarCol := func(c string) bool {
 		if c == "" {
-			return true
+			return false
 		}
-		low := strings.ToLower(c)
-		for _, tok := range []string{
-			"weekday", "dow", "week", "wk", "month", "mon",
-			"hour", "hr", "minute", "min", "sec", "day", "doy",
-			"quarter", "qtr", "year", "yr", "time", "date",
-			"period", "clock", "hms",
-		} {
-			if strings.Contains(low, tok) {
+		// Match only whole word tokens (split on '_', '.', '-', space, and
+		// camelCase boundaries) so business IDs such as admin_id ("min"),
+		// section_id ("sec"), monitor_id ("mon"), and thread_id ("hr") are
+		// never misclassified as calendar units.
+		isCalToken := func(tok string) bool {
+			switch tok {
+			case "weekday", "dow", "dayofweek", "week", "wk",
+				"month", "mon", "hour", "hr", "minute", "min",
+				"sec", "second", "day", "doy", "quarter", "qtr",
+				"year", "yr", "time", "date", "period", "clock", "hms":
 				return true
 			}
+			return false
+		}
+		n := len(c)
+		i := 0
+		for i < n {
+			for i < n && !((c[i] >= 'a' && c[i] <= 'z') || (c[i] >= 'A' && c[i] <= 'Z')) {
+				i++
+			}
+			if i >= n {
+				break
+			}
+			j := i + 1
+			for j < n && (c[j] >= 'a' && c[j] <= 'z') {
+				j++
+			}
+			if j == i+1 && c[i] >= 'A' && c[i] <= 'Z' {
+				for j < n && (c[j] >= 'A' && c[j] <= 'Z') {
+					if j+1 < n && c[j+1] >= 'a' && c[j+1] <= 'z' {
+						break
+					}
+					j++
+				}
+			}
+			if isCalToken(strings.ToLower(c[i:j])) {
+				return true
+			}
+			i = j
 		}
 		return false
 	}

@@ -838,10 +838,12 @@ func TestMySQL_OutsidePauseGuard_NotHeldAndAppStartGuards(t *testing.T) {
 			}
 		}
 
-		// Extra readuuid (never-recorded UUID against 4-row table) BEFORE own calls MUST be refused.
+		// At app start (before T1), an ordinary-table read with a boot-minted
+		// UUID is answered (v3.13.23 / kit-start parity), while a recorded UUID
+		// still returns its exact own row.
 		ruDC := &wire.DecodeContext{Database: "shop", StmtIDToQuery: map[uint32]string{1: readUUIDSQL}}
-		if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), nbExecReq(readUUIDSQL, "99999999-9999-4999-8999-999999999999"), mm, ruDC); err != nil || ok {
-			t.Fatalf("start multi-row readuuid never-recorded UUID must be refused, got ok=%v resp=%v err=%v", ok, resp, err)
+		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), nbExecReq(readUUIDSQL, "99999999-9999-4999-8999-999999999999"), mm, ruDC); err != nil || !ok || resp == nil {
+			t.Fatalf("start multi-row readuuid boot-minted UUID must be answered at app start, got ok=%v resp=%v err=%v miss=%s", ok, resp, err, miss)
 		}
 		// Recorded UUID still returns exact row-1.
 		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), nbExecReq(readUUIDSQL, "11111111-1111-4111-8111-111111111101"), mm, ruDC); err != nil || !ok || resp == nil || resp.Payload != "row-1" {
