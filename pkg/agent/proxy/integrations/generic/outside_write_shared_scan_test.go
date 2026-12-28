@@ -765,16 +765,16 @@ func TestBetweenTestsSingleDataAnswer_NeverRepeated_PlainTextAndAMQP(t *testing.
 	})
 
 	t.Run("app_start_single_write_still_repeats", func(t *testing.T) {
-		m := makePlainLineGenericMock("start-w1", "WRITE init 1600001\n", "wrote-1600001\n", t0.Add(-5*time.Second), false)
+		m := makePlainLineGenericMock("start-w1", `{"op":"init","ts":"2026-12-28T10:00:01Z"}`, `{"status":"ready","boot_id":"b-1"}`, t0.Add(-5*time.Second), false)
 		db := newSharedWriteScanKeptMockDB(nil, []*models.Mock{m}, map[string]bool{m.Name: true}, sched, 0, true)
 		db.beforeFirst = true
 		mode := resolveGenericCallMode(db)
 
-		ok1, _, err1 := fuzzyMatchWithMode(context.Background(), logger, [][]byte{[]byte("WRITE init 1600002\n")}, db, mode)
+		ok1, _, err1 := fuzzyMatchWithMode(context.Background(), logger, [][]byte{[]byte(`{"op":"init","ts":"2026-12-28T10:00:02Z"}`)}, db, mode)
 		if err1 != nil || !ok1 {
 			t.Fatalf("first app-start write failed: ok=%v err=%v", ok1, err1)
 		}
-		ok2, _, err2 := fuzzyMatchWithMode(context.Background(), logger, [][]byte{[]byte("WRITE init 1600003\n")}, db, mode)
+		ok2, _, err2 := fuzzyMatchWithMode(context.Background(), logger, [][]byte{[]byte(`{"op":"init","ts":"2026-12-28T10:00:03Z"}`)}, db, mode)
 		if err2 != nil || !ok2 {
 			t.Fatalf("app-start repeat must remain allowed: ok=%v err=%v", ok2, err2)
 		}

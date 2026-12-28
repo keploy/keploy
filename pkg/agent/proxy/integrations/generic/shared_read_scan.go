@@ -823,7 +823,7 @@ func sharedOutsideReadBucketCanFastRefuse(
 		if _, recorded := b.slotDistinctVals[i][sl.val]; recorded {
 			continue
 		}
-		if b.slotAnyUUID[i] || b.slotAnyDateOrEpoch[i] || b.slotAnyMeasured[i] {
+		if b.slotAnyUUID[i] || b.slotAnyDateOrEpoch[i] || (i < len(b.slotAnyMeasured) && b.slotAnyMeasured[i]) {
 			continue
 		}
 		if isTDSValueUUIDCandidate(sl.val) || isTDSValueDateOrEpochCandidate(sl.val) {
@@ -840,13 +840,19 @@ func sharedOutsideReadBucketCanFastRefuse(
 		allDifferent := true
 		if len(b.slotDistinctVals[i]) <= 16 {
 			for rv := range b.slotDistinctVals[i] {
+				if dynamicval.IsMeasuredEqualValue(sl.field, rv) {
+					allDifferent = false
+					break
+				}
 				v, _, _ := dynamicval.MatchFieldValueVerdict(sl.field, rv, sl.val, baseOpts)
 				if v != dynamicval.VerdictDifferent {
 					allDifferent = false
 					break
 				}
 			}
-		} else if b.slotAllPlainInt[i] && isPlainNumericWord(sl.val) && len(b.slotPlainIntRepByLen[i]) > 0 {
+		} else if i < len(b.slotAllPlainInt) && b.slotAllPlainInt[i] &&
+			i < len(b.slotPlainIntRepByLen) && len(b.slotPlainIntRepByLen[i]) > 0 &&
+			isPlainNumericWord(sl.val) {
 			for _, rv := range b.slotPlainIntRepByLen[i] {
 				v, _, _ := dynamicval.MatchFieldValueVerdict(sl.field, rv, sl.val, baseOpts)
 				if v != dynamicval.VerdictDifferent {
