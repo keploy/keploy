@@ -2,8 +2,10 @@ package http_test
 
 import (
 	"context"
+	"crypto/md5"
 	"fmt"
 	"net/http"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -19,7 +21,9 @@ import (
 )
 
 func makeDeterministicUUID(seed int) string {
-	return fmt.Sprintf("550e8400-e29b-41d4-a716-%012x", 0x446655440000+seed)
+	h := []byte(fmt.Sprintf("%x", md5.Sum([]byte("http-uuid-echo-"+strconv.Itoa(seed)))))
+	h[12], h[16] = '4', 'a'
+	return fmt.Sprintf("%s-%s-%s-%s-%s", h[:8], h[8:12], h[12:16], h[16:20], h[20:])
 }
 
 // TestHTTP_OutsideGapWrite_UUIDEchoedInResponse_Refused proves that a
