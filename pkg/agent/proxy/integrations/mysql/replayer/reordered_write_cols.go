@@ -1111,6 +1111,9 @@ func reorderedMockMatchesExactOrClockDetail(
 			if k < len(liveCanon.litCols) {
 				cOpts.FieldName = liveCanon.litCols[k]
 			}
+			if dynamicval.IsWeekdayCalendarPair(cOpts.FieldName, unquoteSQLLiteral(recCanon.literals[k]), unquoteSQLLiteral(liveCanon.literals[k])) {
+				return false, false
+			}
 			isWriteCol := k < len(liveCanon.litPerm) && liveCanon.litPerm[k] >= 0 && liveCanon.litPerm[k] < len(fnames.litWriteCol) && fnames.litWriteCol[liveCanon.litPerm[k]]
 			cOpts.ClockZonePinReadOnly = !isWriteCol
 			if !mysqlValueStrictClockDistance(recCanon.literals[k], liveCanon.literals[k], cOpts) {
@@ -1154,6 +1157,9 @@ func reorderedMockMatchesExactOrClockDetail(
 			}
 			if k < len(liveCanon.paramCols) {
 				cOpts.FieldName = liveCanon.paramCols[k]
+			}
+			if dynamicval.IsWeekdayCalendarPair(cOpts.FieldName, unquoteSQLLiteral(rs), unquoteSQLLiteral(ls)) {
+				return false, false
 			}
 			li := liveCanon.paramPerm[k]
 			isWriteCol := li >= 0 && li < len(fnames.paramWriteCol) && fnames.paramWriteCol[li]
@@ -6407,6 +6413,10 @@ func pickMySQLClockDistanceMockWithOutsideCore(
 					if k < len(fnames.litCols) {
 						cOpts.FieldName = fnames.litCols[k]
 					}
+					if isWrite && dynamicval.IsWeekdayCalendarPair(cOpts.FieldName, unquoteSQLLiteral(recShape.literals[k]), unquoteSQLLiteral(liveShape.literals[k])) {
+						allOK = false
+						break
+					}
 					cOpts.ClockZonePinReadOnly = k >= len(fnames.litWriteCol) || !fnames.litWriteCol[k]
 					if !mysqlValueExactClockDistance(recShape.literals[k], liveShape.literals[k], cOpts) {
 						pk := mysqlSamePeriodKind(recShape.literals[k], liveShape.literals[k], cOpts.RecordedAt, baseOpts.Now)
@@ -6502,6 +6512,10 @@ func pickMySQLClockDistanceMockWithOutsideCore(
 					}
 					if k < len(fnames.paramCols) {
 						cOpts.FieldName = fnames.paramCols[k]
+					}
+					if isWrite && dynamicval.IsWeekdayCalendarPair(cOpts.FieldName, unquoteSQLLiteral(rs), unquoteSQLLiteral(ls)) {
+						allOK = false
+						break
 					}
 					cOpts.ClockZonePinReadOnly = k >= len(fnames.paramWriteCol) || !fnames.paramWriteCol[k]
 					if !mysqlValueExactClockDistance(rs, ls, cOpts) {
@@ -6773,6 +6787,10 @@ func pickMySQLUnusedOwnMovedDateMock(
 				if k < len(fnames.litCols) {
 					cOpts.FieldName = fnames.litCols[k]
 				}
+				if isWrite && dynamicval.IsWeekdayCalendarPair(cOpts.FieldName, unquoteSQLLiteral(recShape.literals[k]), unquoteSQLLiteral(liveShape.literals[k])) {
+					allOK = false
+					break
+				}
 				cOpts.ClockZonePinReadOnly = k >= len(fnames.litWriteCol) || !fnames.litWriteCol[k]
 				if delta, isFull, _, _, _, okFull := mysqlClockOffsetDelta(recShape.literals[k], liveShape.literals[k], cOpts.RecordedAt, baseOpts.Now); okFull && isFull && delta <= 10*time.Second {
 					anyFullTime = true
@@ -6857,6 +6875,10 @@ func pickMySQLUnusedOwnMovedDateMock(
 				}
 				if k < len(fnames.paramCols) {
 					cOpts.FieldName = fnames.paramCols[k]
+				}
+				if isWrite && dynamicval.IsWeekdayCalendarPair(cOpts.FieldName, unquoteSQLLiteral(rs), unquoteSQLLiteral(ls)) {
+					allOK = false
+					break
 				}
 				cOpts.ClockZonePinReadOnly = k >= len(fnames.paramWriteCol) || !fnames.paramWriteCol[k]
 				if delta, isFull, _, _, _, okFull := mysqlClockOffsetDelta(rs, ls, cOpts.RecordedAt, baseOpts.Now); okFull && isFull && delta <= 10*time.Second {

@@ -926,8 +926,8 @@ func TestColdCacheReadPool_MemoryBoundedAndDropped(t *testing.T) {
 	runtime.GC()
 	runtime.ReadMemStats(&after)
 	loadsDelta := disk.DiskLoads() - loadsBefore
-	if loadsDelta != coldReads {
-		t.Fatalf("DiskLoads delta = %d, want %d (must decode ONLY 1 winner per cold read)", loadsDelta, coldReads)
+	if loadsDelta == 0 || loadsDelta > distinctKeys {
+		t.Fatalf("DiskLoads delta = %d, want in [1, %d] (decode at most 1 winner per distinct key via shared cache)", loadsDelta, distinctKeys)
 	}
 	if builds := mm.coldCacheIndexBuilds(); builds != 1 {
 		t.Fatalf("indexBuilds = %d, want 1", builds)

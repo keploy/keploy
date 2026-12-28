@@ -2226,7 +2226,7 @@ func (m *MockManager) getFilteredMocksIn(v *exactView) ([]*models.Mock, error) {
 	tree := m.filtered
 	m.treesMu.RUnlock()
 	if v != nil {
-		return m.exactPerTest(v, "", v.shownOf(tree, "")), nil
+		return m.exactPerTestTreeIn(v, "", tree, ""), nil
 	}
 	results := make([]*models.Mock, 0, 64)
 	hideUnscoped := m.hidesUnscopedSpent()
@@ -2470,7 +2470,7 @@ func (m *MockManager) getFilteredMocksInWindowAt(v *exactView) ([]*models.Mock, 
 	// Under exact serving the test's mapping decides, not a recorded time,
 	// over what the view shows of the tier (shownOf).
 	if v != nil {
-		return m.exactPerTest(v, "", v.shownOf(tree, "")), rewinds, start, nil
+		return m.exactPerTestTreeIn(v, "", tree, ""), rewinds, start, nil
 	}
 	all := make([]*models.Mock, 0, 64)
 	hideUnscoped := m.hidesUnscopedSpent()
@@ -4297,7 +4297,7 @@ func (m *MockManager) getUnFilteredMocksIn(v *exactView) ([]*models.Mock, error)
 	// Under exact serving only what the view shows of each tier is read
 	// (shownOf): reusable narrows it as it narrowed the tier's values.
 	if v != nil {
-		return v.reusable("", v.shownOf(tree, ""), v.shownOf(m.startupTree(), "")), nil
+		return m.exactReusableTreeIn(v, tierSlotUnfiltered, "", tree, "", m.startupTree(), "", true), nil
 	}
 	results := make([]*models.Mock, 0, 128)
 	hideUnscoped := m.hidesUnscopedSpent()
@@ -4393,33 +4393,37 @@ func (m *MockManager) GetSessionMocks() ([]*models.Mock, error) {
 // on v.mu inside exactView.unanswered or repeatedly re-sort the full pool.
 func (m *MockManager) getSessionMocksIn(v *exactView) ([]*models.Mock, error) {
 	m.noteBareStartRead(v)
-	if v != nil && !tierReadsWalk.Load() {
+	if v.canUseReadCache() {
 		key := m.sessionMocksKeyFor(v)
-		if snap := v.sessionCache.Load(); snap != nil && snap.key == key {
-			if exactViewVerify.Load() {
-				if want, err := m.buildSessionMocksIn(v); err == nil && m.sessionMocksKeyFor(v) == key {
-					verifyExactRead("sessionMocks", want, snap.mocks)
+		if !key.viewBusy && !key.outsideBusy {
+			if snap := v.sessionCache.Load(); snap != nil && snap.key == key {
+				if exactViewVerify.Load() {
+					if want, err := m.buildSessionMocksIn(v); err == nil && m.sessionMocksKeyFor(v) == key {
+						verifyExactRead("sessionMocks", want, snap.mocks)
+					}
 				}
+				return snap.mocks, nil
 			}
-			return snap.mocks, nil
 		}
 		v.sessionBuildMu.Lock()
 		key = m.sessionMocksKeyFor(v)
-		if snap := v.sessionCache.Load(); snap != nil && snap.key == key {
-			v.sessionBuildMu.Unlock()
-			if exactViewVerify.Load() {
-				if want, err := m.buildSessionMocksIn(v); err == nil && m.sessionMocksKeyFor(v) == key {
-					verifyExactRead("sessionMocks", want, snap.mocks)
+		if !key.viewBusy && !key.outsideBusy {
+			if snap := v.sessionCache.Load(); snap != nil && snap.key == key {
+				v.sessionBuildMu.Unlock()
+				if exactViewVerify.Load() {
+					if want, err := m.buildSessionMocksIn(v); err == nil && m.sessionMocksKeyFor(v) == key {
+						verifyExactRead("sessionMocks", want, snap.mocks)
+					}
 				}
+				return snap.mocks, nil
 			}
-			return snap.mocks, nil
 		}
 		out, err := m.buildSessionMocksIn(v)
 		if err == nil {
 			if len(out) > 0 {
 				out = out[:len(out):len(out)]
 			}
-			if m.sessionMocksKeyFor(v) == key {
+			if !key.viewBusy && !key.outsideBusy && m.sessionMocksKeyFor(v) == key {
 				v.sessionCache.Store(&sessionMocksSnap{key: key, mocks: out})
 			}
 		}
@@ -4434,15 +4438,26 @@ func (m *MockManager) buildSessionMocksIn(v *exactView) ([]*models.Mock, error) 
 	if err != nil {
 		return nil, err
 	}
-	session, err := m.getSessionScopedMocksIn(v)
-	if err != nil {
-		return nil, err
+	// Under exact serving when the startup tree is non-nil, getStartupMocksIn
+	// already computes the union of startup and unfiltered tiers (v.reusable),
+	// so getSessionScopedMocksIn contains no mocks absent from startup. Skip
+	// the duplicate reusable walk unless startup is empty or walk-oracle mode
+	// is active.
+	var session []*models.Mock
+	if v == nil || tierReadsWalk.Load() || len(startup) == 0 {
+		session, err = m.getSessionScopedMocksIn(v)
+		if err != nil {
+			return nil, err
+		}
 	}
 	// Under exact serving the open test's unanswered mocks lead the union:
 	// it is every mock a parser that reads nothing else may serve.
 	if v != nil {
 		if owned := v.unanswered(""); len(owned) > 0 {
-			startup = append(owned, startup...)
+			joined := make([]*models.Mock, 0, len(owned)+len(startup))
+			joined = append(joined, owned...)
+			joined = append(joined, startup...)
+			startup = joined
 		}
 	}
 	if len(startup) == 0 {
@@ -5282,7 +5297,7 @@ func (m *MockManager) getStartupMocksIn(v *exactView) ([]*models.Mock, error) {
 		return nil, nil
 	}
 	if v != nil {
-		return v.reusable("", v.shownOf(tree, ""), v.shownOf(m.unfilteredTree(), "")), nil
+		return m.exactReusableTreeIn(v, tierSlotStartup, "", tree, "", m.unfilteredTree(), "", true), nil
 	}
 	results := make([]*models.Mock, 0, 32)
 	hideUnscoped := m.hidesUnscopedSpent()
@@ -5323,7 +5338,7 @@ func (m *MockManager) getStartupMocksByKindIn(v *exactView, kind models.Kind) ([
 		return nil, nil
 	}
 	if v != nil {
-		return v.reusable(kind, v.shownOf(tree, kind), v.shownOf(m.unfilteredTree(), kind)), nil
+		return m.exactReusableTreeIn(v, tierSlotStartup, kind, tree, kind, m.unfilteredTree(), kind, true), nil
 	}
 	results := make([]*models.Mock, 0, 16)
 	hideUnscoped := m.hidesUnscopedSpent()
@@ -6998,7 +7013,7 @@ func (m *MockManager) getFilteredMocksByKindIn(v *exactView, kind models.Kind) (
 	}
 
 	if v != nil {
-		return m.exactPerTest(v, kind, v.shownOf(flt, "")), nil
+		return m.exactPerTestTreeIn(v, kind, flt, ""), nil
 	}
 	results := make([]*models.Mock, 0, 64)
 	hideUnscoped := m.hidesUnscopedSpent()
@@ -7026,7 +7041,7 @@ func (m *MockManager) getUnFilteredMocksByKindIn(v *exactView, kind models.Kind)
 	}
 
 	if v != nil {
-		return v.reusable(kind, v.shownOf(unf, ""), v.shownOf(m.startupTree(), kind)), nil
+		return m.exactReusableTreeIn(v, tierSlotUnfiltered, kind, unf, "", m.startupTree(), kind, true), nil
 	}
 	results := make([]*models.Mock, 0, 128)
 	hideUnscoped := m.hidesUnscopedSpent()

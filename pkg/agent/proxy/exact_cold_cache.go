@@ -24,9 +24,13 @@ const (
 	maxColdCacheKeys = 8192
 
 	// maxColdCacheEntries bounds total cached candidate entries across all
-	// retained buckets per staged set so wide keys never accumulate large
-	// candidate/closure slices in RAM.
-	maxColdCacheEntries = 16384
+	// retained buckets per staged set (36,000 covers 30k-scale single/multi-key
+	// cohorts while still rejecting unbounded keys).
+	maxColdCacheEntries = 36000
+
+	// maxColdCacheBytes bounds total estimated RAM across all retained
+	// single-key and multi-key candidate buckets per staged set.
+	maxColdCacheBytes int64 = 16 << 20
 
 	// maxColdPivotEntries caps cached (gen, processKey, kind, key, openTest)
 	// pivot positions per staged set.
@@ -89,6 +93,7 @@ type coldLookupKey struct {
 	processKey string
 	kind       models.Kind
 	key        string
+	multi      bool
 }
 
 type coldSFKey struct {
@@ -125,11 +130,12 @@ type coldSetMeta struct {
 	firstStart    time.Time
 }
 
-// coldKeyBucket holds pre-sorted lightweight candidates for one request key.
-// It never retains any *models.Mock pointer.
+// coldKeyBucket holds pre-sorted lightweight candidates for one request key
+// (or merged multi-key set). It never retains any *models.Mock pointer.
 type coldKeyBucket struct {
 	candidates []integrations.ColdCacheCandidate
 	slots      []int
+	estBytes   int64
 }
 
 // coldSFCall coordinates concurrent callers building the same key.
@@ -182,7 +188,9 @@ type coldCacheShared struct {
 	cacheGen       uint64
 	setMetaByKind  map[models.Kind]*coldSetMeta
 	byKey          map[coldLookupKey]*coldKeyBucket
+	keyOrder       []coldLookupKey
 	cachedEntries  int
+	cachedBytes    int64
 	pivots         map[coldPivotKey]int
 	errLoggedGen   uint64
 	errLoggedKinds map[models.Kind]bool
@@ -235,7 +243,9 @@ func (s *coldCacheShared) dropIndex() {
 	s.cacheGen = 0
 	s.setMetaByKind = nil
 	s.byKey = nil
+	s.keyOrder = nil
 	s.cachedEntries = 0
+	s.cachedBytes = 0
 	s.pivots = nil
 	s.errLoggedGen = 0
 	s.errLoggedKinds = nil
@@ -1051,7 +1061,9 @@ func (m *MockManager) getOrBuildSetMeta(s *coldCacheShared, rev, startDropSeq ui
 				s.cacheGen = rev
 				s.setMetaByKind = make(map[models.Kind]*coldSetMeta)
 				s.byKey = make(map[coldLookupKey]*coldKeyBucket)
+				s.keyOrder = nil
 				s.cachedEntries = 0
+				s.cachedBytes = 0
 				s.pivots = make(map[coldPivotKey]int)
 			}
 			if s.setMetaByKind == nil {
@@ -1206,9 +1218,59 @@ func (m *MockManager) buildKeyBucket(s *coldCacheShared, rev, startDropSeq uint6
 		slots[i] = r.slot
 	}
 	return &coldKeyBucket{
-		candidates: cands,
-		slots:      slots,
+		candidates: cands[:len(cands):len(cands)],
+		slots:      slots[:len(slots):len(slots)],
+		estBytes:   estColdBucketBytes(key, cands),
 	}, nil
+}
+
+func estColdBucketBytes(key string, cands []integrations.ColdCacheCandidate) int64 {
+	est := int64(len(key)) + 128 + int64(len(cands))*112
+	for _, c := range cands {
+		est += int64(len(c.Name)) + int64(len(c.Key))
+	}
+	return est
+}
+
+func (s *coldCacheShared) storeBucketLocked(lk coldLookupKey, b *coldKeyBucket) {
+	if b == nil {
+		return
+	}
+	if len(b.candidates) > maxColdCacheEntries || b.estBytes > maxColdCacheBytes {
+		return
+	}
+	if s.byKey == nil {
+		s.byKey = make(map[coldLookupKey]*coldKeyBucket)
+	}
+	if _, exists := s.byKey[lk]; exists {
+		return
+	}
+	// Evict oldest buckets FIFO if needed so hot 30k-scale keys fit within
+	// both entry and byte caps without ever exceeding either bound.
+	for (len(s.byKey) >= maxColdCacheKeys ||
+		s.cachedEntries+len(b.candidates) > maxColdCacheEntries ||
+		s.cachedBytes+b.estBytes > maxColdCacheBytes) && len(s.keyOrder) > 0 {
+		oldest := s.keyOrder[0]
+		s.keyOrder = s.keyOrder[1:]
+		if prev, ok := s.byKey[oldest]; ok {
+			delete(s.byKey, oldest)
+			s.cachedEntries -= len(prev.candidates)
+			s.cachedBytes -= prev.estBytes
+		}
+	}
+	if len(s.byKey) == 0 {
+		s.keyOrder = nil
+		s.cachedEntries = 0
+		s.cachedBytes = 0
+	}
+	if len(s.byKey) < maxColdCacheKeys &&
+		s.cachedEntries+len(b.candidates) <= maxColdCacheEntries &&
+		s.cachedBytes+b.estBytes <= maxColdCacheBytes {
+		s.byKey[lk] = b
+		s.keyOrder = append(s.keyOrder, lk)
+		s.cachedEntries += len(b.candidates)
+		s.cachedBytes += b.estBytes
+	}
 }
 
 func (m *MockManager) getOrBuildKeyBucket(s *coldCacheShared, rev, startDropSeq uint64, canCache bool, processKey string, kind models.Kind, key string, cfg *coldCacheOwnersConfig, meta *coldSetMeta) (*coldKeyBucket, error) {
@@ -1243,13 +1305,76 @@ func (m *MockManager) getOrBuildKeyBucket(s *coldCacheShared, rev, startDropSeq 
 		}
 		s.mu.Lock()
 		if m.coldCacheWriteAllowedLocked(s, rev, startDropSeq) && s.cacheGen == rev {
-			if s.byKey == nil {
-				s.byKey = make(map[coldLookupKey]*coldKeyBucket)
+			s.storeBucketLocked(lk, b)
+		}
+		s.mu.Unlock()
+		return b, nil
+	})
+}
+
+func (m *MockManager) buildMultiKeyBucket(s *coldCacheShared, rev, startDropSeq uint64, canCache bool, processKey string, kind models.Kind, nonEmpty []string, multiKey string, cfg *coldCacheOwnersConfig, meta *coldSetMeta) (*coldKeyBucket, error) {
+	seen := make(map[string]struct{})
+	var merged []coldRankedCandidate
+	for _, k := range nonEmpty {
+		b, err := m.getOrBuildKeyBucket(s, rev, startDropSeq, canCache, processKey, kind, k, cfg, meta)
+		if err != nil {
+			return nil, err
+		}
+		for i, c := range b.candidates {
+			if _, dup := seen[c.Name]; dup {
+				continue
 			}
-			if len(s.byKey) < maxColdCacheKeys && s.cachedEntries+len(b.candidates) <= maxColdCacheEntries {
-				s.byKey[lk] = b
-				s.cachedEntries += len(b.candidates)
+			seen[c.Name] = struct{}{}
+			merged = append(merged, coldRankedCandidate{cand: c, slot: b.slots[i]})
+		}
+	}
+	slices.SortFunc(merged, compareColdRanked)
+	cands := make([]integrations.ColdCacheCandidate, len(merged))
+	slots := make([]int, len(merged))
+	for i, r := range merged {
+		r.cand.Index = i
+		cands[i] = r.cand
+		slots[i] = r.slot
+	}
+	return &coldKeyBucket{
+		candidates: cands[:len(cands):len(cands)],
+		slots:      slots[:len(slots):len(slots)],
+		estBytes:   estColdBucketBytes(multiKey, cands),
+	}, nil
+}
+
+func (m *MockManager) getOrBuildMultiKeyBucket(s *coldCacheShared, rev, startDropSeq uint64, canCache bool, processKey string, kind models.Kind, nonEmpty []string, multiKey string, cfg *coldCacheOwnersConfig, meta *coldSetMeta) (*coldKeyBucket, error) {
+	if !canCache || s == nil {
+		return m.buildMultiKeyBucket(s, rev, startDropSeq, canCache, processKey, kind, nonEmpty, multiKey, cfg, meta)
+	}
+	lk := coldLookupKey{gen: rev, processKey: processKey, kind: kind, key: multiKey, multi: true}
+	s.mu.RLock()
+	if s.cacheGen == rev && s.dropSeq == startDropSeq && s.byKey != nil {
+		if b, ok := s.byKey[lk]; ok {
+			s.mu.RUnlock()
+			return b, nil
+		}
+	}
+	s.mu.RUnlock()
+
+	sfk := coldSFKey{coldLookupKey: lk, dropSeq: startDropSeq}
+	return s.sfKey.Do(sfk, func() (*coldKeyBucket, error) {
+		s.mu.RLock()
+		if s.cacheGen == rev && s.dropSeq == startDropSeq && s.byKey != nil {
+			if b, ok := s.byKey[lk]; ok {
+				s.mu.RUnlock()
+				return b, nil
 			}
+		}
+		s.mu.RUnlock()
+
+		b, err := m.buildMultiKeyBucket(s, rev, startDropSeq, canCache, processKey, kind, nonEmpty, multiKey, cfg, meta)
+		if err != nil {
+			return nil, err
+		}
+		s.mu.Lock()
+		if m.coldCacheWriteAllowedLocked(s, rev, startDropSeq) && s.cacheGen == rev {
+			s.storeBucketLocked(lk, b)
 		}
 		s.mu.Unlock()
 		return b, nil
@@ -1486,39 +1611,19 @@ func (m *MockManager) coldCachePoolWithView(v *exactView, kind models.Kind, keys
 		}, true
 	}
 
-	// Multi-key lookup: fetch each per-key bucket and merge deduplicated by name.
-	seen := make(map[string]struct{})
-	var merged []coldRankedCandidate
-	for _, k := range nonEmpty {
-		b, err := m.getOrBuildKeyBucket(s, indexRev, startDropSeq, canCache, processKey, kind, k, cfg, meta)
-		if err != nil {
-			return integrations.ColdCacheSet{}, false
-		}
-		for i, c := range b.candidates {
-			if _, dup := seen[c.Name]; dup {
-				continue
-			}
-			seen[c.Name] = struct{}{}
-			merged = append(merged, coldRankedCandidate{cand: c, slot: b.slots[i]})
-		}
+	// Multi-key lookup: share the merged deduplicated sorted bucket and pivot
+	// across concurrent callers under singleflight + byte/entry budgets.
+	multiKey := "\x00m\x00" + strings.Join(nonEmpty, "\x00")
+	b, err := m.getOrBuildMultiKeyBucket(s, indexRev, startDropSeq, canCache, processKey, kind, nonEmpty, multiKey, cfg, meta)
+	if err != nil {
+		return integrations.ColdCacheSet{}, false
 	}
-	slices.SortFunc(merged, compareColdRanked)
-	cands := make([]integrations.ColdCacheCandidate, len(merged))
-	slots := make([]int, len(merged))
-	for i, r := range merged {
-		r.cand.Index = i
-		cands[i] = r.cand
-		slots[i] = r.slot
-	}
-	pivot := 0
-	if !cfg.firstRecordedFirst {
-		pivot = computeColdPivot(slots, cfg, openTest)
-	}
+	pivot := m.getOrComputePivot(s, indexRev, startDropSeq, canCache && !hasOverride, processKey, kind, multiKey, openTest, b.slots, cfg)
 	if canCache && (m.closed.Load() || m.coldCache.shared.Load() != s || m.RecordedSetGen() != indexRev || (s != nil && s.currentDropSeq() != startDropSeq)) {
 		return integrations.ColdCacheSet{}, false
 	}
 	return integrations.ColdCacheSet{
-		Candidates:         cands,
+		Candidates:         b.candidates,
 		Rev:                returnRev,
 		OpenTest:           openTest,
 		Pivot:              pivot,

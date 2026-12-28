@@ -468,13 +468,27 @@ type exactView struct {
 	consumedAt    []time.Time
 
 	// ownedRev / cursorRev track per-view mutations of consumed and cursorUsed
-	// atomically so getSessionMocksIn can serve a shared read-only list per
-	// view generation via sessionCache (built once under sessionBuildMu)
-	// without contending on v.mu inside exactView.unanswered.
+	// atomically so tier reads can serve shared read-only lists per view and
+	// state (clipped to [:len:len]) without re-walking exactView.owned or
+	// TreeDb.shownOf on every call.
 	ownedRev       atomic.Uint64
 	cursorRev      atomic.Uint64
+	mutating       atomic.Int64 // >0 while a lock-free view map (spent/cursorUsed) is mid-update before its rev/count bumps
 	sessionBuildMu sync.Mutex
 	sessionCache   atomic.Pointer[sessionMocksSnap]
+
+	ownedAllCache       atomic.Pointer[ownedReadSnap]
+	ownedSessionCache   atomic.Pointer[ownedReadSnap]
+	ownedCollecting     atomic.Uint32
+	ownedCacheMu        sync.RWMutex
+	ownedByKindCache    map[ownedKindSlot]*ownedReadSnap
+	tierBuildMu         sync.Mutex
+	perTestRestAllCache atomic.Pointer[tierReadSnap]
+	perTestAllCache     atomic.Pointer[tierReadSnap]
+	unfilteredAllCache  atomic.Pointer[tierReadSnap]
+	startupAllCache     atomic.Pointer[tierReadSnap]
+	tierCacheMu         sync.RWMutex
+	tierByKindCache     map[tierKindSlot]*tierReadSnap
 }
 
 type sessionMocksKey struct {
@@ -487,6 +501,8 @@ type sessionMocksKey struct {
 	bgRev        uint64
 	outside      *outsideState
 	outsideRev   uint64
+	viewBusy     bool
+	outsideBusy  bool
 	kept         *keptLoad
 	series       *seriesIndex
 	trails       *map[string]string
@@ -513,10 +529,12 @@ func (m *MockManager) sessionMocksKeyFor(v *exactView) sessionMocksKey {
 	}
 	var st *outsideState
 	var outsideRev uint64
+	var outsideBusy bool
 	if v.outside != nil {
 		if cur := v.outside.cur.Load(); cur != nil && cur.epoch == epoch {
 			st = cur
 			outsideRev = cur.rev.Load()
+			outsideBusy = cur.mutating.Load() != 0
 		}
 	}
 	var kept *keptLoad
@@ -545,6 +563,8 @@ func (m *MockManager) sessionMocksKeyFor(v *exactView) sessionMocksKey {
 		bgRev:        v.bg.revLoad(),
 		outside:      st,
 		outsideRev:   outsideRev,
+		viewBusy:     v.mutating.Load() != 0,
+		outsideBusy:  outsideBusy,
 		kept:         kept,
 		series:       series,
 		trails:       trails,
@@ -601,15 +621,18 @@ type reusableUnionEntry struct {
 
 func (v *exactView) markSpent(name string) bool {
 	v.spentMu.Lock()
-	if _, dup := v.spent.LoadOrStore(name, true); dup {
+	if _, dup := v.spent.Load(name); dup {
 		v.spentMu.Unlock()
 		return false
 	}
+	v.mutating.Add(1)
+	v.spent.Store(name, true)
 	if v.spentNames == nil {
 		v.spentNames = make(map[string]struct{}, 32)
 	}
 	v.spentNames[name] = struct{}{}
 	v.spentMapN.Add(1)
+	v.mutating.Add(-1)
 	v.spentMu.Unlock()
 	return true
 }
@@ -1601,13 +1624,18 @@ type outsideState struct {
 	unstaged sync.Map
 	// rev increments monotonically on every outsideState consumption/order
 	// mutation so exactView.sessionCache invalidates in O(1) without locking.
-	rev atomic.Uint64
+	// mutating is >0 while any lock-free outsideState sync.Map write is in
+	// flight before rev bumps, so lock-free cache stores and exactViewVerify
+	// checks never observe a half-published mutation.
+	rev      atomic.Uint64
+	mutating atomic.Int64
 }
 
 // markWindowUsed records name as used in st's outside-window set, keeping
 // windowUsed, windowUsedN, and usedNames in lockstep under usedMu.
 func (st *outsideState) markWindowUsed(name string, seq uint64, updateExisting bool) bool {
 	st.usedMu.Lock()
+	st.mutating.Add(1)
 	_, was := st.windowUsed.LoadOrStore(name, seq)
 	if !was {
 		st.windowUsedN.Add(1)
@@ -1616,31 +1644,37 @@ func (st *outsideState) markWindowUsed(name string, seq uint64, updateExisting b
 		}
 		st.usedNames[name] = struct{}{}
 		st.rev.Add(1)
+		st.mutating.Add(-1)
 		st.usedMu.Unlock()
 		return true
 	}
 	if updateExisting {
 		st.windowUsed.Store(name, seq)
 		st.rev.Add(1)
+		st.mutating.Add(-1)
 		st.usedMu.Unlock()
 		return true
 	}
+	st.mutating.Add(-1)
 	st.usedMu.Unlock()
 	return false
 }
 
 func (st *outsideState) unmarkWindowUsed(name string) {
 	st.usedMu.Lock()
+	st.mutating.Add(1)
 	if _, was := st.windowUsed.LoadAndDelete(name); was {
 		st.windowUsedN.Add(-1)
 		delete(st.usedNames, name)
 		st.rev.Add(1)
 	}
+	st.mutating.Add(-1)
 	st.usedMu.Unlock()
 }
 
 func (st *outsideState) markBetween(name string) bool {
 	st.usedMu.Lock()
+	st.mutating.Add(1)
 	_, was := st.between.LoadOrStore(name, true)
 	if !was {
 		st.betweenN.Add(1)
@@ -1650,22 +1684,26 @@ func (st *outsideState) markBetween(name string) bool {
 		st.betweenNames[name] = struct{}{}
 		st.rev.Add(1)
 	}
+	st.mutating.Add(-1)
 	st.usedMu.Unlock()
 	return !was
 }
 
 func (st *outsideState) unmarkBetween(name string) {
 	st.usedMu.Lock()
+	st.mutating.Add(1)
 	if _, was := st.between.LoadAndDelete(name); was {
 		st.betweenN.Add(-1)
 		delete(st.betweenNames, name)
 		st.rev.Add(1)
 	}
+	st.mutating.Add(-1)
 	st.usedMu.Unlock()
 }
 
 func (st *outsideState) markKeptBetween(name string) bool {
 	st.usedMu.Lock()
+	st.mutating.Add(1)
 	_, was := st.keptBetween.LoadOrStore(name, true)
 	if !was {
 		st.keptBetweenN.Add(1)
@@ -1675,64 +1713,80 @@ func (st *outsideState) markKeptBetween(name string) bool {
 		st.keptBetweenNames[name] = struct{}{}
 		st.rev.Add(1)
 	}
+	st.mutating.Add(-1)
 	st.usedMu.Unlock()
 	return !was
 }
 
 func (st *outsideState) unmarkKeptBetween(name string) {
 	st.usedMu.Lock()
+	st.mutating.Add(1)
 	if _, was := st.keptBetween.LoadAndDelete(name); was {
 		st.keptBetweenN.Add(-1)
 		delete(st.keptBetweenNames, name)
 		st.rev.Add(1)
 	}
+	st.mutating.Add(-1)
 	st.usedMu.Unlock()
 }
 
 func (st *outsideState) markSpent(name string) {
+	st.mutating.Add(1)
 	if _, was := st.spent.LoadOrStore(name, true); !was {
 		st.spentN.Add(1)
 		st.rev.Add(1)
 	}
+	st.mutating.Add(-1)
 }
 
 func (st *outsideState) unmarkSpent(name string) bool {
+	st.mutating.Add(1)
 	if _, was := st.spent.LoadAndDelete(name); was {
 		st.spentN.Add(-1)
 		st.rev.Add(1)
+		st.mutating.Add(-1)
 		return true
 	}
+	st.mutating.Add(-1)
 	return false
 }
 
 func (st *outsideState) markInTests(name string) bool {
+	st.mutating.Add(1)
 	_, already := st.inTests.LoadOrStore(name, true)
 	if !already {
 		st.inTestsN.Add(1)
 		st.rev.Add(1)
 	}
+	st.mutating.Add(-1)
 	return already
 }
 
 func (st *outsideState) unmarkInTests(name string) {
+	st.mutating.Add(1)
 	if _, was := st.inTests.LoadAndDelete(name); was {
 		st.inTestsN.Add(-1)
 		st.rev.Add(1)
 	}
+	st.mutating.Add(-1)
 }
 
 func (st *outsideState) markTrailUsed(name string) {
+	st.mutating.Add(1)
 	if _, was := st.trailUsed.LoadOrStore(name, true); !was {
 		st.trailUsedN.Add(1)
 		st.rev.Add(1)
 	}
+	st.mutating.Add(-1)
 }
 
 func (st *outsideState) unmarkTrailUsed(name string) {
+	st.mutating.Add(1)
 	if _, was := st.trailUsed.LoadAndDelete(name); was {
 		st.trailUsedN.Add(-1)
 		st.rev.Add(1)
 	}
+	st.mutating.Add(-1)
 }
 
 type deliveryMark struct {
@@ -1746,6 +1800,7 @@ func (st *outsideState) markDeliveryUsed(name string) {
 	if st.deliveryOutside == nil {
 		st.deliveryOutside = make(map[string]struct{}, 4)
 	}
+	st.mutating.Add(1)
 	st.deliveryOutside[name] = struct{}{}
 	delete(st.deliveryClaimOwner, name)
 	_, existed := st.deliveryUsed.Load(name)
@@ -1753,16 +1808,21 @@ func (st *outsideState) markDeliveryUsed(name string) {
 	if !existed {
 		st.deliveryUsedN.Add(1)
 	}
+	st.rev.Add(1)
+	st.mutating.Add(-1)
 }
 
 // unmarkDeliveryUsed clears any deliveryUsed mark (outside or test-claim) for
 // name. Caller holds st.spendMu (used by RestartExactKey).
 func (st *outsideState) unmarkDeliveryUsed(name string) {
+	st.mutating.Add(1)
 	delete(st.deliveryOutside, name)
 	delete(st.deliveryClaimOwner, name)
 	if _, was := st.deliveryUsed.LoadAndDelete(name); was {
 		st.deliveryUsedN.Add(-1)
+		st.rev.Add(1)
 	}
+	st.mutating.Add(-1)
 }
 
 // deliveryUsedByOther reports whether name is held in deliveryUsed by an
@@ -1806,9 +1866,12 @@ func (st *outsideState) claimDeliveryUsed(name, test string) bool {
 	if st.deliveryClaimOwner == nil {
 		st.deliveryClaimOwner = make(map[string]string, 4)
 	}
+	st.mutating.Add(1)
 	st.deliveryClaimOwner[name] = test
 	st.deliveryUsed.Store(name, deliveryMark{owner: test})
 	st.deliveryUsedN.Add(1)
+	st.rev.Add(1)
+	st.mutating.Add(-1)
 	return true
 }
 
@@ -1822,17 +1885,28 @@ func (st *outsideState) releaseDeliveryUsedByTest(test string) bool {
 	st.spendMu.Lock()
 	defer st.spendMu.Unlock()
 	released := false
+	mutOpen := false
 	for name, owner := range st.deliveryClaimOwner {
 		if owner != test {
 			continue
 		}
 		delete(st.deliveryClaimOwner, name)
 		if _, outside := st.deliveryOutside[name]; !outside {
+			if !mutOpen {
+				st.mutating.Add(1)
+				mutOpen = true
+			}
 			if _, was := st.deliveryUsed.LoadAndDelete(name); was {
 				st.deliveryUsedN.Add(-1)
 				released = true
 			}
 		}
+	}
+	if released {
+		st.rev.Add(1)
+	}
+	if mutOpen {
+		st.mutating.Add(-1)
 	}
 	return released
 }
@@ -1850,14 +1924,18 @@ func (st *outsideState) releaseDeliveryUsedByName(name, test string) bool {
 	if !ok || owner != test {
 		return false
 	}
+	st.mutating.Add(1)
 	delete(st.deliveryClaimOwner, name)
+	removed := false
 	if _, outside := st.deliveryOutside[name]; !outside {
 		if _, was := st.deliveryUsed.LoadAndDelete(name); was {
 			st.deliveryUsedN.Add(-1)
-			return true
+			st.rev.Add(1)
+			removed = true
 		}
 	}
-	return false
+	st.mutating.Add(-1)
+	return removed
 }
 
 // transferDeliveryClaimOwner moves an unowned pool-ahead delivery claim ("")
@@ -1872,8 +1950,11 @@ func (st *outsideState) transferDeliveryClaimOwner(name, test string) {
 		return
 	}
 	if owner, ok := st.deliveryClaimOwner[name]; ok && owner == "" {
+		st.mutating.Add(1)
 		st.deliveryClaimOwner[name] = test
 		st.deliveryUsed.Store(name, deliveryMark{owner: test})
+		st.rev.Add(1)
+		st.mutating.Add(-1)
 	}
 }
 
@@ -1883,10 +1964,12 @@ func (st *outsideState) markUsedAfterStart(name string) {
 	if name == "" {
 		return
 	}
+	st.mutating.Add(1)
 	if _, was := st.usedAfterStart.LoadOrStore(name, true); !was {
 		st.usedAfterStartN.Add(1)
 		st.rev.Add(1)
 	}
+	st.mutating.Add(-1)
 }
 
 func syncMapNonEmpty(m *sync.Map) bool {
@@ -2270,10 +2353,12 @@ func (m *MockManager) RestartExactKey(key string, names []string) {
 			st.unmarkBetween(n)
 			st.unmarkWindowUsed(n)
 			st.unmarkKeptBetween(n)
+			st.mutating.Add(1)
 			if _, was := st.usedAfterStart.LoadAndDelete(n); was {
 				st.usedAfterStartN.Add(-1)
 				st.rev.Add(1)
 			}
+			st.mutating.Add(-1)
 			st.appStartClaimed.Delete(n)
 		}
 		st.spendMu.Unlock()
@@ -3480,8 +3565,10 @@ func (m *MockManager) consumeOutsideInWindow(target *exactView, mk *models.Mock,
 			if trackOrder {
 				seq := st.windowUseSeq.Add(1)
 				st.markWindowUsed(mk.Name, seq, true)
+				target.mutating.Add(1)
 				target.cursorUsed.Store(mk.Name, seq)
 				target.cursorRev.Add(1)
+				target.mutating.Add(-1)
 				movedOrder = true
 			}
 			return outsideWindowRead, staged, movedOrder
@@ -7334,12 +7421,40 @@ func (v *exactView) takenForLiveLocked(l *liveList) []bool {
 // began (ServeExactPool's ahead). It walks only the positions not consumed
 // (liveList), so a test's read never walks again the mocks it answered.
 func (v *exactView) unanswered(kind models.Kind, sessionOnly ...bool) []*models.Mock {
-	if len(v.owned) == 0 {
-		return nil
-	}
 	only := len(sessionOnly) > 0 && sessionOnly[0]
+	out, _ := v.unansweredOwned(kind, only, true)
+	return out
+}
+
+func (v *exactView) unansweredOwned(kind models.Kind, only, storeOnMiss bool) ([]*models.Mock, bool) {
+	if len(v.owned) == 0 {
+		return nil, false
+	}
+	useCache := !tierReadsWalk.Load() && !liveReadsWalk.Load()
+	var key ownedReadKey
+	if useCache {
+		key = v.ownedReadKeyFor(kind, only)
+		if snap, ok := v.loadOwnedCache(key); ok {
+			if exactViewVerify.Load() && key.stable() {
+				k := liveKey{kind: kind, session: only}
+				v.mu.Lock()
+				var want []*models.Mock
+				same := v.ownedReadKeyFor(kind, only) == key
+				if same {
+					want = v.unansweredWalkLocked(k, 0, len(v.owned))
+					same = v.ownedReadKeyFor(kind, only) == key
+				}
+				v.mu.Unlock()
+				if same {
+					verifyExactRead(k.what()+" cached", want, snap.mocks)
+				}
+			}
+			return snap.mocks, true
+		}
+	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	preKey := v.ownedReadKeyFor(kind, only)
 	k := liveKey{kind: kind, session: only}
 	l := v.liveListLocked(k)
 	taken := v.takenForLiveLocked(l)
@@ -7352,10 +7467,18 @@ func (v *exactView) unanswered(kind models.Kind, sessionOnly ...bool) []*models.
 		}
 	}
 	unansweredVisited.Add(uint64(visited))
-	if exactViewVerify.Load() {
-		verifyExactRead(k.what(), v.unansweredWalkLocked(k, 0, len(v.owned)), out)
+	if exactViewVerify.Load() && preKey.stable() && v.ownedReadKeyFor(kind, only) == preKey {
+		want := v.unansweredWalkLocked(k, 0, len(v.owned))
+		if v.ownedReadKeyFor(kind, only) == preKey {
+			verifyExactRead(k.what(), want, out)
+		}
 	}
-	return out
+	out = clipMockSlice(out)
+	if useCache && storeOnMiss && preKey.stable() && v.ownedReadKeyFor(kind, only) == preKey {
+		v.storeOwnedCache(preKey, out)
+		return out, true
+	}
+	return out, false
 }
 
 // unansweredTrailing returns the view's unconsumed, unclaimed ended-test
@@ -7450,6 +7573,11 @@ func (v *exactView) liveChunk(k liveKey, j, size int, got []*models.Mock) ([]*mo
 	visited := 0
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	var preKey ownedReadKey
+	verify := exactViewVerify.Load()
+	if verify {
+		preKey = v.ownedReadKeyFor(k.kind, k.session)
+	}
 	l := v.liveListLocked(k)
 	from := 0
 	if j < len(l.at) {
@@ -7467,14 +7595,17 @@ func (v *exactView) liveChunk(k liveKey, j, size int, got []*models.Mock) ([]*mo
 		j++
 	}
 	unansweredVisited.Add(uint64(visited))
-	if exactViewVerify.Load() {
+	if verify && preKey.stable() && v.ownedReadKeyFor(k.kind, k.session) == preKey {
 		// What a walk of these positions gives, in the same hold of the
-		// lock: no consume falls between the two.
+		// lock: no consume, claim, or deliveryUsed change falls between the two.
 		to := len(v.owned)
 		if j < len(l.at) {
 			to = l.at[j]
 		}
-		verifyExactRead(k.what()+" read a few at a time", v.unansweredWalkLocked(k, from, to), got)
+		want := v.unansweredWalkLocked(k, from, to)
+		if v.ownedReadKeyFor(k.kind, k.session) == preKey {
+			verifyExactRead(k.what()+" read a few at a time", want, got)
+		}
 	}
 	return got, j, j >= len(l.at)
 }
@@ -8680,11 +8811,10 @@ func (v *exactView) windowWorker(startup []*models.Mock) []*models.Mock {
 // when fn has not stopped by then, so a parser that stops at the test's next
 // recording reads neither the tier nor the mocks the test answered.
 func (m *MockManager) rangeExactPerTest(v *exactView, kind models.Kind, tree *TreeDb, fn func(*models.Mock) bool) {
-	if !v.rangeUnanswered(kind, false, fn) {
+	if !v.rangeUnansweredCached(kind, false, fn) {
 		return
 	}
-	teardown, tdCursor, tdBG := m.exactFromStartupForPerTest(v, kind)
-	for _, mk := range v.keepPerTestFromShown(v.shownOf(tree, kind), teardown, tdCursor, tdBG, false) {
+	for _, mk := range m.exactPerTestRestIn(v, kind, tree, kind) {
 		if !fn(mk) {
 			return
 		}
