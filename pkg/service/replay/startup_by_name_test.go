@@ -72,6 +72,7 @@ func TestABootConsumerIsServedByNameFromTheStartupSection(t *testing.T) {
 	// The writer: an auto-replay with --update-test-mapping.
 	w := newPartialRunHarness(t, 2, 0)
 	pinWindows(w)
+	w.mocks.filtered = recording
 	w.replayer.config.Test.UpdateTestMapping = true
 	db := mappingFile(t, w, nil)
 	w.replayer.hookImpl = prHooks{consumedFor: consumedByWindow(w, map[string][]models.MockState{

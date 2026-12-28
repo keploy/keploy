@@ -1,9 +1,12 @@
 package proxy
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"net/url"
@@ -463,6 +466,94 @@ type exactView struct {
 	preSendGen    uint64
 	isPreSendPool bool
 	consumedAt    []time.Time
+
+	// ownedRev / cursorRev track per-view mutations of consumed and cursorUsed
+	// atomically so getSessionMocksIn can serve a shared read-only list per
+	// view generation via sessionCache (built once under sessionBuildMu)
+	// without contending on v.mu inside exactView.unanswered.
+	ownedRev       atomic.Uint64
+	cursorRev      atomic.Uint64
+	sessionBuildMu sync.Mutex
+	sessionCache   atomic.Pointer[sessionMocksSnap]
+}
+
+type sessionMocksKey struct {
+	setGen       uint64
+	epoch        uint64
+	ownedRev     uint64
+	claimsRev    uint64
+	spentN       int64
+	cursorRev    uint64
+	bgRev        uint64
+	outside      *outsideState
+	outsideRev   uint64
+	kept         *keptLoad
+	series       *seriesIndex
+	trails       *map[string]string
+	startupTree  *TreeDb
+	startupMod   uint64
+	unfiltTree   *TreeDb
+	unfiltMod    uint64
+	mockRulesGen uint64
+}
+
+type sessionMocksSnap struct {
+	key   sessionMocksKey
+	mocks []*models.Mock
+}
+
+func (m *MockManager) sessionMocksKeyFor(v *exactView) sessionMocksKey {
+	var epoch uint64
+	if v.epoch != nil {
+		epoch = v.epoch.Load()
+	}
+	var claimsRev uint64
+	if v.claims != nil {
+		claimsRev = v.claims.rev.Load()
+	}
+	var st *outsideState
+	var outsideRev uint64
+	if v.outside != nil {
+		if cur := v.outside.cur.Load(); cur != nil && cur.epoch == epoch {
+			st = cur
+			outsideRev = cur.rev.Load()
+		}
+	}
+	var kept *keptLoad
+	if v.kept != nil {
+		kept = v.kept.cur.Load()
+	}
+	var series *seriesIndex
+	if v.series != nil {
+		series = v.series.Load()
+	}
+	var trails *map[string]string
+	if v.trails != nil {
+		trails = v.trails.Load()
+	}
+	m.treesMu.RLock()
+	startupTree := m.startup
+	unfiltTree := m.unfiltered
+	m.treesMu.RUnlock()
+	return sessionMocksKey{
+		setGen:       m.setGen.Load(),
+		epoch:        epoch,
+		ownedRev:     v.ownedRev.Load(),
+		claimsRev:    claimsRev,
+		spentN:       v.spentMapN.Load(),
+		cursorRev:    v.cursorRev.Load(),
+		bgRev:        v.bg.revLoad(),
+		outside:      st,
+		outsideRev:   outsideRev,
+		kept:         kept,
+		series:       series,
+		trails:       trails,
+		startupTree:  startupTree,
+		startupMod:   startupTree.modGenLoad(),
+		unfiltTree:   unfiltTree,
+		unfiltMod:    unfiltTree.modGenLoad(),
+		mockRulesGen: models.MockRulesGeneration(),
+	}
 }
 
 // isBeforeReqSent reports whether a call arriving at instant at is proven
@@ -808,6 +899,11 @@ type exactState struct {
 	// (StagedOwnerBegun); named, those a miss's diagnosis named
 	// (FindStagedNotOwned), each once.
 	begun, named stagingNames
+	// genericPerTestDigests caches the set of exact SHA-256 request byte
+	// digests across all staged per-test Generic mocks in one staging epoch so
+	// concurrent misses on never-recorded calls avoid re-walking unfiltered
+	// pools.
+	genericPerTestDigests genericPerTestDigestCache
 	// onMarked runs right after a call's round is marked (MarkCallRound),
 	// onNaming right before a lookup checks the staging and spends a name,
 	// and onNamed right after it spent one (findNotOwned): seams a test
@@ -909,6 +1005,7 @@ type exactClaims struct {
 	undated      map[string]struct{}
 	activeEpoch  atomic.Uint64
 	undatedEpoch atomic.Uint64
+	rev          atomic.Uint64
 }
 
 // in is the claims of staging epoch, with mu held: emptied when they were
@@ -917,6 +1014,7 @@ func (c *exactClaims) in(epoch uint64) map[string]exactClaim {
 	if c.by == nil || c.epoch != epoch {
 		c.epoch, c.by, c.undated = epoch, map[string]exactClaim{}, nil
 		c.undatedEpoch.Store(0)
+		c.rev.Add(1)
 	}
 	return c.by
 }
@@ -948,6 +1046,7 @@ func (c *exactClaims) claim(epoch uint64, name, test string) bool {
 	}
 	by[name] = exactClaim{test: test, shared: true}
 	c.activeEpoch.Store(epoch)
+	c.rev.Add(1)
 	return true
 }
 
@@ -970,6 +1069,7 @@ func (c *exactClaims) claimOwned(epoch uint64, name, test string) bool {
 	}
 	by[name] = exactClaim{test: test, shared: false}
 	c.activeEpoch.Store(epoch)
+	c.rev.Add(1)
 	return true
 }
 
@@ -1010,6 +1110,7 @@ func (c *exactClaims) releaseName(epoch uint64, name, test string) {
 		if len(c.by) == 0 && c.activeEpoch.Load() == epoch {
 			c.activeEpoch.Store(0)
 		}
+		c.rev.Add(1)
 	}
 }
 
@@ -1034,6 +1135,7 @@ func (c *exactClaims) markUndated(epoch uint64, name string) {
 	}
 	c.undated[name] = struct{}{}
 	c.undatedEpoch.Store(epoch)
+	c.rev.Add(1)
 }
 
 // isUndatedClaimed reports whether an undated recording name was claimed by
@@ -1145,12 +1247,14 @@ func (c *exactClaims) release(epoch uint64, test string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	by := c.in(epoch)
+	removed := false
 	for n, cl := range by {
 		if cl.test == test {
 			delete(by, n)
 			if c.undated != nil {
 				delete(c.undated, n)
 			}
+			removed = true
 		}
 	}
 	if len(c.undated) == 0 && c.undatedEpoch.Load() == epoch {
@@ -1158,6 +1262,9 @@ func (c *exactClaims) release(epoch uint64, test string) {
 	}
 	if len(by) == 0 && c.activeEpoch.Load() == epoch {
 		c.activeEpoch.Store(0)
+	}
+	if removed {
+		c.rev.Add(1)
 	}
 }
 
@@ -1308,6 +1415,22 @@ func (s *stagingNames) has(epoch uint64, name string) bool {
 	defer s.mu.Unlock()
 	_, ok := s.names[name]
 	return ok && s.epoch == epoch
+}
+
+// snapshot returns a read-only copy of the names claimed in staging epoch,
+// or nil when none are claimed so callers can skip per-mock lock acquisitions
+// during large unfiltered scans.
+func (s *stagingNames) snapshot(epoch uint64) map[string]struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.epoch != epoch || len(s.names) == 0 {
+		return nil
+	}
+	cp := make(map[string]struct{}, len(s.names))
+	for k := range s.names {
+		cp[k] = struct{}{}
+	}
+	return cp
 }
 
 // StagedOwnerBegun reports whether name, a staged mock, is owned by a test
@@ -1476,6 +1599,9 @@ type outsideState struct {
 	// unstaged holds the names of the recordings a door named that staged
 	// does not hold, once each is said (MockManager.servedAsNamed).
 	unstaged sync.Map
+	// rev increments monotonically on every outsideState consumption/order
+	// mutation so exactView.sessionCache invalidates in O(1) without locking.
+	rev atomic.Uint64
 }
 
 // markWindowUsed records name as used in st's outside-window set, keeping
@@ -1489,11 +1615,13 @@ func (st *outsideState) markWindowUsed(name string, seq uint64, updateExisting b
 			st.usedNames = make(map[string]struct{}, 64)
 		}
 		st.usedNames[name] = struct{}{}
+		st.rev.Add(1)
 		st.usedMu.Unlock()
 		return true
 	}
 	if updateExisting {
 		st.windowUsed.Store(name, seq)
+		st.rev.Add(1)
 		st.usedMu.Unlock()
 		return true
 	}
@@ -1506,6 +1634,7 @@ func (st *outsideState) unmarkWindowUsed(name string) {
 	if _, was := st.windowUsed.LoadAndDelete(name); was {
 		st.windowUsedN.Add(-1)
 		delete(st.usedNames, name)
+		st.rev.Add(1)
 	}
 	st.usedMu.Unlock()
 }
@@ -1519,6 +1648,7 @@ func (st *outsideState) markBetween(name string) bool {
 			st.betweenNames = make(map[string]struct{}, 64)
 		}
 		st.betweenNames[name] = struct{}{}
+		st.rev.Add(1)
 	}
 	st.usedMu.Unlock()
 	return !was
@@ -1529,6 +1659,7 @@ func (st *outsideState) unmarkBetween(name string) {
 	if _, was := st.between.LoadAndDelete(name); was {
 		st.betweenN.Add(-1)
 		delete(st.betweenNames, name)
+		st.rev.Add(1)
 	}
 	st.usedMu.Unlock()
 }
@@ -1542,6 +1673,7 @@ func (st *outsideState) markKeptBetween(name string) bool {
 			st.keptBetweenNames = make(map[string]struct{}, 64)
 		}
 		st.keptBetweenNames[name] = struct{}{}
+		st.rev.Add(1)
 	}
 	st.usedMu.Unlock()
 	return !was
@@ -1552,6 +1684,7 @@ func (st *outsideState) unmarkKeptBetween(name string) {
 	if _, was := st.keptBetween.LoadAndDelete(name); was {
 		st.keptBetweenN.Add(-1)
 		delete(st.keptBetweenNames, name)
+		st.rev.Add(1)
 	}
 	st.usedMu.Unlock()
 }
@@ -1559,12 +1692,14 @@ func (st *outsideState) unmarkKeptBetween(name string) {
 func (st *outsideState) markSpent(name string) {
 	if _, was := st.spent.LoadOrStore(name, true); !was {
 		st.spentN.Add(1)
+		st.rev.Add(1)
 	}
 }
 
 func (st *outsideState) unmarkSpent(name string) bool {
 	if _, was := st.spent.LoadAndDelete(name); was {
 		st.spentN.Add(-1)
+		st.rev.Add(1)
 		return true
 	}
 	return false
@@ -1574,6 +1709,7 @@ func (st *outsideState) markInTests(name string) bool {
 	_, already := st.inTests.LoadOrStore(name, true)
 	if !already {
 		st.inTestsN.Add(1)
+		st.rev.Add(1)
 	}
 	return already
 }
@@ -1581,18 +1717,21 @@ func (st *outsideState) markInTests(name string) bool {
 func (st *outsideState) unmarkInTests(name string) {
 	if _, was := st.inTests.LoadAndDelete(name); was {
 		st.inTestsN.Add(-1)
+		st.rev.Add(1)
 	}
 }
 
 func (st *outsideState) markTrailUsed(name string) {
 	if _, was := st.trailUsed.LoadOrStore(name, true); !was {
 		st.trailUsedN.Add(1)
+		st.rev.Add(1)
 	}
 }
 
 func (st *outsideState) unmarkTrailUsed(name string) {
 	if _, was := st.trailUsed.LoadAndDelete(name); was {
 		st.trailUsedN.Add(-1)
+		st.rev.Add(1)
 	}
 }
 
@@ -1746,6 +1885,7 @@ func (st *outsideState) markUsedAfterStart(name string) {
 	}
 	if _, was := st.usedAfterStart.LoadOrStore(name, true); !was {
 		st.usedAfterStartN.Add(1)
+		st.rev.Add(1)
 	}
 }
 
@@ -2132,6 +2272,7 @@ func (m *MockManager) RestartExactKey(key string, names []string) {
 			st.unmarkKeptBetween(n)
 			if _, was := st.usedAfterStart.LoadAndDelete(n); was {
 				st.usedAfterStartN.Add(-1)
+				st.rev.Add(1)
 			}
 			st.appStartClaimed.Delete(n)
 		}
@@ -3340,6 +3481,7 @@ func (m *MockManager) consumeOutsideInWindow(target *exactView, mk *models.Mock,
 				seq := st.windowUseSeq.Add(1)
 				st.markWindowUsed(mk.Name, seq, true)
 				target.cursorUsed.Store(mk.Name, seq)
+				target.cursorRev.Add(1)
 				movedOrder = true
 			}
 			return outsideWindowRead, staged, movedOrder
@@ -4166,6 +4308,19 @@ func (m *MockManager) findNotOwned(kind models.Kind, call integrations.CallRound
 	unfTree := m.unfiltered
 	trees := []*TreeDb{m.filtered, unfTree, m.startup}
 	m.treesMu.RUnlock()
+	// Snapshot consumed and named sets once per findNotOwned call so large
+	// unfiltered walks do not acquire consumedMu / named.mu on every mock.
+	// Both sets grow monotonically within a staging epoch; any mock accepted
+	// by match(mk) is re-checked live right before claimIn.
+	consumedSnap := m.consumedSnapshot()
+	namedSnap := m.exact.named.snapshot(epoch)
+	inSnap := func(set map[string]struct{}, name string) bool {
+		if len(set) == 0 {
+			return false
+		}
+		_, ok := set[name]
+		return ok
+	}
 	found, restaged := "", false
 	seen := map[string]bool{}
 	try := func(mk *models.Mock) bool {
@@ -4182,7 +4337,10 @@ func (m *MockManager) findNotOwned(kind models.Kind, call integrations.CallRound
 		if _, own := v.index[mk.Name]; own || call.Held(mk.Name) {
 			return false
 		}
-		if v.shows(mk) || m.consumedInSet(mk.Name) || m.exact.named.has(epoch, mk.Name) || !match(mk) {
+		if v.shows(mk) || inSnap(consumedSnap, mk.Name) || inSnap(namedSnap, mk.Name) || !match(mk) {
+			return false
+		}
+		if m.consumedInSet(mk.Name) || m.exact.named.has(epoch, mk.Name) {
 			return false
 		}
 		if f := m.exact.onNaming; f != nil {
@@ -4216,7 +4374,7 @@ func (m *MockManager) findNotOwned(kind models.Kind, call integrations.CallRound
 		}
 		if t == unfTree && unfWin != nil {
 			_ = unfWin.walkMergedUnfiltered(m, t, kind, narrowKeys, func(name string) bool {
-				if seen[name] || m.consumedInSet(name) || m.exact.named.has(epoch, name) || call.Held(name) {
+				if seen[name] || inSnap(consumedSnap, name) || inSnap(namedSnap, name) || call.Held(name) {
 					return true
 				}
 				_, own := v.index[name]
@@ -4248,7 +4406,7 @@ func (m *MockManager) findNotOwned(kind models.Kind, call integrations.CallRound
 		// once the checks by name have passed it, and none after the first
 		// that is the call.
 		m.rangeRecorded(kind, keys, func(name string, load func() (*models.Mock, error)) bool {
-			if seen[name] || m.consumedInSet(name) || m.exact.named.has(epoch, name) || call.Held(name) {
+			if seen[name] || inSnap(consumedSnap, name) || inSnap(namedSnap, name) || call.Held(name) {
 				return true
 			}
 			if _, own := v.index[name]; own {
@@ -4271,6 +4429,210 @@ func (m *MockManager) findNotOwned(kind models.Kind, call integrations.CallRound
 	}
 	return found, false
 }
+
+const maxGenericPerTestDigestEntries = 65536
+
+type genericPerTestDigestKey struct {
+	epoch      uint64
+	recSetGen  uint64
+	unfWin     *UnfilteredWindow
+	filtered   *TreeDb
+	unfiltered *TreeDb
+	startup    *TreeDb
+}
+
+type genericPerTestDigestIndex struct {
+	key      genericPerTestDigestKey
+	complete bool
+	digests  map[[32]byte]struct{}
+}
+
+type genericPerTestDigestBuild struct {
+	key  genericPerTestDigestKey
+	done chan struct{}
+	idx  *genericPerTestDigestIndex
+}
+
+type genericPerTestDigestCache struct {
+	mu       sync.Mutex
+	cur      *genericPerTestDigestIndex
+	inFlight *genericPerTestDigestBuild
+}
+
+func computeGenericMockReqDigest(mk *models.Mock, seenSingle map[string][32]byte) ([32]byte, bool) {
+	var zero [32]byte
+	if mk == nil || len(mk.Noise) > 0 {
+		return zero, false
+	}
+	reqs := mk.Spec.GenericRequests
+	if len(reqs) == 0 {
+		return sha256.Sum256(nil), true
+	}
+	singleKey := ""
+	if len(reqs) == 1 && len(reqs[0].Message) == 1 {
+		msg := reqs[0].Message[0]
+		singleKey = string(msg.Type) + "\x00" + msg.Data
+		if d, ok := seenSingle[singleKey]; ok {
+			return d, true
+		}
+	}
+	h := sha256.New()
+	for _, p := range reqs {
+		if len(p.Message) != 1 {
+			return zero, false
+		}
+		msg := p.Message[0]
+		switch msg.Type {
+		case models.String:
+			_, _ = io.WriteString(h, msg.Data)
+		case "binary":
+			dec := base64.NewDecoder(base64.StdEncoding, strings.NewReader(msg.Data))
+			if _, err := io.Copy(h, dec); err != nil {
+				return zero, false
+			}
+		default:
+			return zero, false
+		}
+	}
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	if singleKey != "" && len(seenSingle) < maxGenericPerTestDigestEntries {
+		seenSingle[singleKey] = out
+	}
+	return out, true
+}
+
+// HasStagedGenericPerTestDigest implements
+// integrations.StagedGenericPerTestDigestChecker: singleflight-builds a
+// per-staging set of exact SHA-256 request byte digests across staged per-test
+// Generic mocks so bursts of never-recorded calls avoid re-walking large
+// unfiltered windows.
+func (m *MockManager) HasStagedGenericPerTestDigest(call integrations.CallRound, digest [32]byte) (present, known, restaged bool) {
+	if m == nil || m.exactView() == nil || !call.Read() {
+		return false, false, false
+	}
+	epoch := call.Epoch()
+	if m.stagingEpoch.Load() != epoch {
+		return false, true, true
+	}
+	m.treesMu.RLock()
+	filt, unf, start := m.filtered, m.unfiltered, m.startup
+	m.treesMu.RUnlock()
+	unfWin := m.activeUnfilteredWindow()
+	key := genericPerTestDigestKey{
+		epoch:      epoch,
+		recSetGen:  m.recordedSetGen.Load(),
+		unfWin:     unfWin,
+		filtered:   filt,
+		unfiltered: unf,
+		startup:    start,
+	}
+
+	c := &m.exact.genericPerTestDigests
+	var idx *genericPerTestDigestIndex
+	for {
+		if m.stagingEpoch.Load() != epoch {
+			return false, true, true
+		}
+		c.mu.Lock()
+		if c.cur != nil && c.cur.key == key {
+			idx = c.cur
+			c.mu.Unlock()
+			break
+		}
+		if c.inFlight != nil && c.inFlight.key == key {
+			wait := c.inFlight
+			c.mu.Unlock()
+			<-wait.done
+			if wait.idx != nil && wait.idx.key == key {
+				idx = wait.idx
+				break
+			}
+			continue
+		}
+		build := &genericPerTestDigestBuild{key: key, done: make(chan struct{})}
+		c.inFlight = build
+		c.mu.Unlock()
+
+		built := m.buildGenericPerTestDigestIndex(key)
+
+		c.mu.Lock()
+		build.idx = built
+		if c.inFlight == build {
+			c.inFlight = nil
+		}
+		if m.stagingEpoch.Load() == epoch {
+			c.cur = built
+		}
+		close(build.done)
+		c.mu.Unlock()
+		idx = built
+		break
+	}
+	if m.stagingEpoch.Load() != epoch {
+		return false, true, true
+	}
+	if idx == nil || !idx.complete {
+		return false, false, false
+	}
+	_, ok := idx.digests[digest]
+	return ok, true, false
+}
+
+func (m *MockManager) buildGenericPerTestDigestIndex(key genericPerTestDigestKey) *genericPerTestDigestIndex {
+	digests := make(map[[32]byte]struct{}, 32)
+	seenSingle := make(map[string][32]byte, 32)
+	complete := true
+	addMock := func(mk *models.Mock) bool {
+		if mk == nil || mk.Kind != models.GENERIC {
+			return true
+		}
+		if mk.Spec.Metadata[models.MetadataLifetimeKey] != models.MetadataLifetimePerTest {
+			return true
+		}
+		d, ok := computeGenericMockReqDigest(mk, seenSingle)
+		if !ok {
+			complete = false
+			return false
+		}
+		if _, exists := digests[d]; !exists {
+			if len(digests) >= maxGenericPerTestDigestEntries {
+				complete = false
+				return false
+			}
+			digests[d] = struct{}{}
+		}
+		return true
+	}
+
+	trees := []*TreeDb{key.filtered, key.unfiltered, key.startup}
+	for _, t := range trees {
+		if !complete || m.stagingEpoch.Load() != key.epoch {
+			break
+		}
+		if t == key.unfiltered && key.unfWin != nil {
+			_ = key.unfWin.walkMergedUnfiltered(m, t, models.GENERIC, nil, nil, func(mk *models.Mock) bool {
+				return addMock(mk)
+			})
+			continue
+		}
+		for _, mk := range m.treeValues(t, models.GENERIC) {
+			if !addMock(mk) {
+				break
+			}
+		}
+	}
+	if !complete {
+		digests = nil
+	}
+	return &genericPerTestDigestIndex{
+		key:      key,
+		complete: complete,
+		digests:  digests,
+	}
+}
+
+var _ integrations.StagedGenericPerTestDigestChecker = (*MockManager)(nil)
 
 // RecordingSource visits, of the test set staged, every recorded mock of kind
 // indexed under any of keys (models.RequestKeys) that the agent keeps out of
@@ -4370,6 +4732,21 @@ func (m *MockManager) consumedInSet(name string) bool {
 	defer m.consumedMu.Unlock()
 	_, ok := m.consumedPersistent[name]
 	return ok
+}
+
+// consumedSnapshot returns a read-only copy of the names currently in
+// consumedPersistent, or nil when empty.
+func (m *MockManager) consumedSnapshot() map[string]struct{} {
+	m.consumedMu.Lock()
+	defer m.consumedMu.Unlock()
+	if len(m.consumedPersistent) == 0 {
+		return nil
+	}
+	cp := make(map[string]struct{}, len(m.consumedPersistent))
+	for k := range m.consumedPersistent {
+		cp[k] = struct{}{}
+	}
+	return cp
 }
 
 // recordedBeforeSource is where RangeRecordedBefore reads the staged set's
@@ -4944,6 +5321,7 @@ func (m *MockManager) ReleaseExactTest(test string, notBefore time.Time) {
 			at := v.consumedAt[i]
 			if !at.IsZero() && at.Before(notBefore) {
 				v.consumed[i] = false
+				v.ownedRev.Add(1)
 				v.consumedAt[i] = time.Time{}
 				m.exact.claims.releaseName(epoch, mk.Name, v.test)
 				if st != nil && st.releaseDeliveryUsedByName(mk.Name, v.test) {
@@ -5011,6 +5389,9 @@ func (m *MockManager) serveExactTestWithPreSend(test string, owned, cands []*mod
 	// Clear any prior test's inbound origin before installing the new test's
 	// view so direct test-to-test transitions never leak stale inbound state.
 	m.ClearInboundOrigin()
+	// Drop any app-start background notice index as soon as a test opens so its
+	// memory is reclaimed for the rest of the run.
+	m.appStartBgIdx.Store(nil)
 	m.exact.follow.opened(m.stagingEpoch.Load(), test)
 	// A derived mock of test's own replaces in it the recording it was
 	// derived from: test is served the derived answer, never the source,
@@ -5118,6 +5499,7 @@ func (m *MockManager) serveExactTestWithPreSend(test string, owned, cands []*mod
 			continue
 		}
 		v.consumed[i] = true
+		v.ownedRev.Add(1)
 		v.order = append(v.order, i)
 		if v.carried == nil {
 			v.carried = map[string]bool{}
@@ -5165,6 +5547,7 @@ func (m *MockManager) serveExactTestWithPreSend(test string, owned, cands []*mod
 					if !m.exact.claims.claimOwned(epoch, a.owned.Name, test) {
 						if idx, ok := v.index[a.owned.Name]; ok {
 							v.consumed[idx] = false
+							v.ownedRev.Add(1)
 						}
 						delete(v.carried, a.owned.Name)
 						rolledBack = true
@@ -5995,6 +6378,7 @@ func (m *MockManager) ServeExactPoolWithTrailing(key string, names []string, ahe
 		for _, a := range answered {
 			if i, ok := v.index[a.owned.Name]; ok && !v.consumed[i] {
 				v.consumed[i] = true
+				v.ownedRev.Add(1)
 				v.order = append(v.order, i)
 				v.served[i] = a.served
 				kept[a.owned.Name] = true
@@ -9706,6 +10090,7 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 				markedDelivery = true
 			}
 			v.consumed[i] = true
+			v.ownedRev.Add(1)
 			if i < len(v.consumedAt) {
 				if g != nil && !g.callAt.IsZero() {
 					v.consumedAt[i] = g.callAt

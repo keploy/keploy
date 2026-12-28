@@ -32,11 +32,11 @@ var _ coreAgent.ExactWorkerReusableServer = (*recordingReusableExactProxy)(nil)
 
 func TestServeWorkerExactly_PassesCuratedBackgroundAsReusable(t *testing.T) {
 	a := &Agent{}
-	a.testWorker = []models.MockEntry{
+	a.testWorker = compactTestWorkerScope([]models.MockEntry{
 		{Name: "plain-worker"},
 		{Name: "curated-bg-1", Rule: models.CuratedBackgroundRule, Optional: true},
 		{Name: "curated-bg-later", Rule: models.CuratedBackgroundRule, Place: "test-z", Optional: true},
-	}
+	})
 	a.testReached = map[string]bool{}
 	a.testReachAt = map[string]int{}
 

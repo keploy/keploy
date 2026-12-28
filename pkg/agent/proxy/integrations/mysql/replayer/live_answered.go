@@ -1530,29 +1530,6 @@ func looksLikeMySQLUUID36(s string) bool {
 	return true
 }
 
-// isMySQLPlainNonYearSmallInt reports whether s is a 1..5 digit ASCII decimal
-// integer outside the 4-digit calendar year band [1900, 2199]. When both
-// recorded and live scalar values satisfy this predicate and no field name is
-// provided, dynamicval.MatchFieldValueVerdict always returns VerdictDifferent.
-func isMySQLPlainNonYearSmallInt(s string) bool {
-	n := len(s)
-	if n == 0 || n > 5 {
-		return false
-	}
-	v := 0
-	for i := 0; i < n; i++ {
-		c := s[i]
-		if c < '0' || c > '9' {
-			return false
-		}
-		v = v*10 + int(c-'0')
-	}
-	if n == 4 && v >= 1900 && v <= 2199 {
-		return false
-	}
-	return true
-}
-
 // isMySQLPlainNonDateInt reports whether s is a 1..8 digit ASCII decimal
 // integer that cannot be a 4-digit calendar year (1900..2199), a 6-digit
 // compact YYYYMM/YYYYWW (1900..2199 prefix), or an 8-digit compact YYYYMMDD
@@ -2370,7 +2347,6 @@ func (ev *mysqlOutsideSecondLookEval) quickRejectPlainIntMismatch(m *models.Mock
 			return false
 		}
 	}
-	atAppStart := isMySQLAtAppStart(ev.mockDb)
 	if reqType == comStmtExecute {
 		if ev.liveSQLNorm == "" || len(ev.liveParams) == 0 {
 			return false
@@ -2406,7 +2382,7 @@ func (ev *mysqlOutsideSecondLookEval) quickRejectPlainIntMismatch(m *models.Mock
 			if rolesOK && k < len(roles) {
 				role = roles[k]
 			}
-			if ev.isWrite && role == mysqlSlotRolePayload && atAppStart {
+			if ev.isWrite && role == mysqlSlotRolePayload {
 				return false
 			}
 			if !ev.isWrite && role == mysqlSlotRoleFilter && hasRowKey {
@@ -2445,7 +2421,7 @@ func (ev *mysqlOutsideSecondLookEval) quickRejectPlainIntMismatch(m *models.Mock
 		if rolesOK && k < len(roles) {
 			role = roles[k]
 		}
-		if ev.isWrite && role == mysqlSlotRolePayload && atAppStart {
+		if ev.isWrite && role == mysqlSlotRolePayload {
 			return false
 		}
 		if !ev.isWrite && role == mysqlSlotRoleFilter && hasRowKey {

@@ -380,12 +380,8 @@ func TestGeneric_CC2Cures_OpenTestNoReplyJoinedWorkerAndEqualRepeat(t *testing.T
 
 		liveWorkerA1 := mkTDSExecSQLTwoNVarParams(sqlOutbox, "worker-A", "99999999-9999-4999-8999-999999999901")
 		okA1, respA1, errA1 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{liveWorkerA1}, mm)
-		if errA1 != nil || !okA1 {
-			t.Fatalf("Pause 1 worker-A MUST be answered with worker-A's own Id via FallbackReleased (never refused): ok=%v err=%v", okA1, errA1)
-		}
-		rawA1 := []byte(decodeGenericRespData(t, respA1))
-		if len(rawA1) < 4 || rawA1[len(rawA1)-4] != 0x0a {
-			t.Fatalf("Pause 1 worker-A MUST get worker-A's Id (0x0a), NEVER worker-B's (0x0b): got resp=%x", rawA1)
+		if errA1 != nil || okA1 {
+			t.Fatalf("Pause 1 worker-A has no unused data recording in Pause 1: want refused (never worker-B 0x0b or Pause 2 0x0a), got ok=%v resp=%x err=%v", okA1, decodeGenericRespData(t, respA1), errA1)
 		}
 
 		// Pause 1 worker-B MUST still receive worker-B's Id (0x0b).
@@ -463,8 +459,11 @@ func TestGeneric_CC2Cures_OpenTestNoReplyJoinedWorkerAndEqualRepeat(t *testing.T
 		}
 
 		expectByte("P1 call 1 (orders)", mkTDSExecSQLTwoNVarParams(sqlOutbox, "orders", "99999999-9999-4999-8999-999999999901"), 0x11)
-		// Call 2 (extra orders in P1): MUST answer with orders Id (0x11), NEVER billing (0x21).
-		expectByte("P1 call 2 (orders extra)", mkTDSExecSQLTwoNVarParams(sqlOutbox, "orders", "99999999-9999-4999-8999-999999999902"), 0x11)
+		// Call 2 (extra orders in P1 with data answer): none left in Pause 1 -> MUST refuse
+		// (never repeat data 0x11, never steal billing 0x21, never consume Pause 2's 0x12).
+		if ok2, resp2, err2 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkTDSExecSQLTwoNVarParams(sqlOutbox, "orders", "99999999-9999-4999-8999-999999999902")}, mm); err2 != nil || ok2 {
+			t.Fatalf("P1 call 2 (orders extra data): want refused, got ok=%v resp=%x err=%v", ok2, decodeGenericRespData(t, resp2), err2)
+		}
 		expectByte("P1 call 3 (billing)", mkTDSExecSQLTwoNVarParams(sqlOutbox, "billing", "99999999-9999-4999-8999-999999999903"), 0x21)
 
 		// Advance to Pause 2: orders-2 (0x12) and billing-2 (0x22) MUST both still be unused.
@@ -507,16 +506,12 @@ func TestGeneric_CC2Cures_OpenTestNoReplyJoinedWorkerAndEqualRepeat(t *testing.T
 		}, mm); err == nil && ok {
 			t.Fatalf("late startup call 1 MUST refuse and tick off earlier Pause 0 recording, got resp=%x", decodeGenericRespData(t, resp))
 		}
-		// Call 2 (retry of A in Pause 1): MUST be answered with 0x0a.
+		// Call 2 (retry of A in Pause 1): no unused worker-A data recording in Pause 1 -> MUST refuse (never 0x0b or repeat Pause 0's 0x0a).
 		ok2, r2, err2 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{
 			mkTDSExecSQLTwoNVarParams(sqlOutbox, "worker-A", "99999999-9999-4999-8999-999999999902"),
 		}, mm)
-		if err2 != nil || !ok2 {
-			t.Fatalf("late startup retry call 2 MUST be answered with worker-A's Id (0x0a): ok=%v err=%v", ok2, err2)
-		}
-		raw2 := []byte(decodeGenericRespData(t, r2))
-		if len(raw2) < 4 || raw2[len(raw2)-4] != 0x0a {
-			t.Fatalf("late startup retry call 2 got wrong Id: %x (want 0x0a)", raw2)
+		if err2 != nil || ok2 {
+			t.Fatalf("late startup retry call 2 in Pause 1 with data answer: want refused, got ok=%v resp=%x err=%v", ok2, decodeGenericRespData(t, r2), err2)
 		}
 		// Call 3 (worker-B in Pause 1): MUST still get 0x0b.
 		ok3, r3, err3 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{
@@ -556,10 +551,10 @@ func TestGeneric_CC2Cures_OpenTestNoReplyJoinedWorkerAndEqualRepeat(t *testing.T
 				if err1 != nil || !ok1 || decodeGenericRespData(t, r1) != "ANS-A" {
 					t.Fatalf("(%s) call 1 (A): want ANS-A, got ok=%v resp=%q err=%v", field, ok1, decodeGenericRespData(t, r1), err1)
 				}
-				// Call 2: A again -> MUST repeat ANS-A (NOT refused, NEVER ANS-B).
+				// Call 2: A again with data answer between tests -> MUST refuse (never repeat ANS-A, never ANS-B).
 				ok2, r2, err2 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkW("acme-a", liveNow.Add(time.Second).UTC().Format(time.RFC3339))}, mm)
-				if err2 != nil || !ok2 || decodeGenericRespData(t, r2) != "ANS-A" {
-					t.Fatalf("(%s) call 2 (A repeat): want ANS-A, got ok=%v resp=%q err=%v", field, ok2, decodeGenericRespData(t, r2), err2)
+				if err2 != nil || ok2 {
+					t.Fatalf("(%s) call 2 (A extra data between tests): want refused, got ok=%v resp=%q err=%v", field, ok2, decodeGenericRespData(t, r2), err2)
 				}
 				// Call 3: B -> MUST get ANS-B.
 				ok3, r3, err3 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkW("globex-b", liveNow.Add(2*time.Second).UTC().Format(time.RFC3339))}, mm)
@@ -963,10 +958,16 @@ func TestGeneric_Q20_AAB_GapAndAppStart_WriteAndRead(t *testing.T) {
 			if err1 != nil || !ok1 || decodeGenericRespData(t, r1) != "ANS-API" {
 				t.Fatalf("call 1 (A): want ANS-API, got ok=%v resp=%q err=%v", ok1, decodeGenericRespData(t, r1), err1)
 			}
-			// Call 2: A again -> MUST repeat ANS-API (NOT refused, NEVER ANS-BILLING!)
+			// Call 2: A again -> at app start MUST repeat ANS-API; between tests data answer MUST be refused (NEVER ANS-BILLING!).
 			ok2, r2, err2 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkW("api", liveNow.Add(time.Second).UTC().Format(time.RFC3339))}, mm)
-			if err2 != nil || !ok2 || decodeGenericRespData(t, r2) != "ANS-API" {
-				t.Fatalf("Q20 VIOLATION call 2 (A): want ANS-API, got ok=%v resp=%q err=%v", ok2, decodeGenericRespData(t, r2), err2)
+			if phase == "app_start" {
+				if err2 != nil || !ok2 || decodeGenericRespData(t, r2) != "ANS-API" {
+					t.Fatalf("app_start call 2 (A): want ANS-API, got ok=%v resp=%q err=%v", ok2, decodeGenericRespData(t, r2), err2)
+				}
+			} else {
+				if err2 != nil || ok2 {
+					t.Fatalf("gap_after_test1 call 2 (A extra data): want refused, got ok=%v resp=%q err=%v", ok2, decodeGenericRespData(t, r2), err2)
+				}
 			}
 			// Call 3: B -> MUST still receive ANS-BILLING!
 			ok3, r3, err3 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkW("billing", liveNow.Add(2*time.Second).UTC().Format(time.RFC3339))}, mm)

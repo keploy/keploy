@@ -170,10 +170,16 @@ type payloadOnDisk struct {
 	// fault is a copy of the mock's Spec.Fault (FaultOf), nil for none: what
 	// a replay's summary names when the mock was served (FaultServed).
 	fault *Fault
-	// httpPassThrough keeps the minimal HTTP request metadata (host, port,
-	// method, path, and fingerprint headers only) needed to run
-	// AnsweredByPassThrough after Spec.HTTPReq is dropped.
-	httpPassThrough *httpPassThroughMeta
+	// httpPassThrough keeps HTTP passthrough metadata ONLY when the parsed
+	// host/method/path differ from httpHost/httpMethod/httpPath (or
+	// hasHTTPCall is false). In the common case, AnsweredByPassThrough reuses
+	// httpHost/httpMethod/httpPath with httpPassThroughPort and
+	// httpPassThroughHdr (nil unless a header matches a telemetry fingerprint),
+	// avoiding per-mock heap allocations for 30k-mock HTTP/SQS sets.
+	httpPassThrough     *httpPassThroughMeta
+	httpPassThroughHdr  map[string][]string
+	httpPassThroughPort uint32
+	hasHTTPPassThrough  bool
 	// httpMethod, httpHost, httpPath retain httpCallOf(m) for HTTP and HTTP/2
 	// mocks so sessionCalls predicates keep working after Spec is cleared.
 	httpMethod  string
@@ -267,12 +273,26 @@ func (m *Mock) LeavePayloadOnDiskForOverlap(src PayloadSource, at PayloadAt, com
 	d.authored = m.Spec.Authored != nil
 	d.messageDelivery, _ = isBuiltInMessageDelivery(m)
 	d.replaces = m.Spec.Authored.replaces()
-	d.httpPassThrough = extractHTTPPassThrough(m)
 	if method, host, path, ok := httpCallOf(m); ok {
 		d.httpMethod = strings.Clone(method)
 		d.httpHost = strings.Clone(host)
 		d.httpPath = strings.Clone(path)
 		d.hasHTTPCall = true
+	}
+	if ptHost, ptPort, ptMethod, ptPath, ptHdr, ok := extractHTTPPassThroughFields(m); ok {
+		if d.hasHTTPCall && ptHost == d.httpHost && ptMethod == d.httpMethod && ptPath == d.httpPath {
+			d.httpPassThroughPort = ptPort
+			d.httpPassThroughHdr = ptHdr
+			d.hasHTTPPassThrough = true
+		} else {
+			d.httpPassThrough = &httpPassThroughMeta{
+				host:   strings.Clone(ptHost),
+				port:   ptPort,
+				method: strings.Clone(ptMethod),
+				path:   strings.Clone(ptPath),
+				header: ptHdr,
+			}
+		}
 	}
 	d.consumerLoop = consumerLoopHooks.lookup(m)
 	if wk, ok := WriteKindOf(m); ok {
@@ -857,6 +877,14 @@ func (m *Mock) IndexEntryBytes() int64 {
 				for _, v := range vs {
 					n += str(v)
 				}
+			}
+		}
+	} else if d.httpPassThroughHdr != nil {
+		n += 48 + max(1, (len(d.httpPassThroughHdr)+6)/7)*(8+8*slot)
+		for k, vs := range d.httpPassThroughHdr {
+			n += str(k)
+			for _, v := range vs {
+				n += str(v)
 			}
 		}
 	}

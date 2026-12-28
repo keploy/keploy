@@ -18,7 +18,6 @@ import (
 	_ "go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/vitesslog"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
-	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
 	"go.uber.org/zap"
@@ -1649,6 +1648,9 @@ func pickReorderedMySQLWriteMockWithStop(
 			if isOutsideWrite && (isMySQLOutsideUsedByEitherLedger(mockDb, m.Name) || mysqlOutsideWriteBelongsToAnyTest(mockDb, m)) {
 				continue
 			}
+			if isWrite && !mysqlChangedWriteAllowedBySharedGuard(mockDb, m, true) {
+				continue
+			}
 			candOpts := baseOpts
 			candOpts.ClockZonePin = baseOpts.ClockZonePin.Clone()
 			if matched, _ := reorderedMockMatchesExactOrClockDetail(mockDb, m, gate, reqType, liveSQL, liveCanon, actQuery, actExec, candOpts, !learnRound); matched {
@@ -1719,6 +1721,9 @@ func pickReorderedMySQLWriteMockWithStop(
 				continue
 			}
 			if v == dynamicval.VerdictAppMinted {
+				if isWrite && !mysqlChangedWriteAllowedBySharedGuard(mockDb, m, true) {
+					continue
+				}
 				if lastEvalRank.diffLeaves > 0 && !mysqlOutsideChangedAllowed(mockDb, m, dynamicval.VerdictAppMinted, lastEvalOutsideKind, masked, isWrite) {
 					continue
 				}
@@ -2699,10 +2704,7 @@ func parseMySQLTimeOfDay(s string) (t time.Time, hasTZ bool, isTopOfHour bool, o
 }
 
 func mysqlAppZoneOf(ctx context.Context) *time.Location {
-	if pz := learn.ProcZoneOf(ctx); pz.Loc != nil {
-		return pz.Loc
-	}
-	return nil
+	return integrations.AppZoneOf(ctx)
 }
 
 func mysqlClockOffsetDelta(rec, live string, recAt, now time.Time) (delta time.Duration, isFullTime bool, topOfHour bool, bothFuture bool, hasTZ bool, ok bool) {
@@ -5875,6 +5877,9 @@ func preferMySQLClockDistanceOverEqual(
 		if testsOwn != nil && testsOwn(m) != eqOwn {
 			continue
 		}
+		if liveSQL != "" && !sqlIsReadOnly(liveSQL) && !mysqlChangedWriteAllowedBySharedGuard(mockDb, m, true) {
+			continue
+		}
 		if m.Spec.ReqTimestampMock.IsZero() {
 			continue
 		}
@@ -6269,6 +6274,9 @@ func pickMySQLClockDistanceMockWithOutsideCore(
 				if isOutsideWrite && mysqlOutsideWriteBelongsToAnyTest(mockDb, m) {
 					continue
 				}
+				if isWrite && !mysqlChangedWriteAllowedBySharedGuard(mockDb, m, true) {
+					continue
+				}
 				candOpts := baseOpts
 				candOpts.ClockZonePin = baseOpts.ClockZonePin.Clone()
 				if reorderedMockMatchesExactOrClock(mockDb, m, gate, reqType, liveSQL, liveCanon, actQuery, actExec, candOpts, true) {
@@ -6328,6 +6336,9 @@ func pickMySQLClockDistanceMockWithOutsideCore(
 				continue
 			}
 			if isOutsideWrite && (isMySQLOutsideUsedByEitherLedger(mockDb, m.Name) || mysqlOutsideWriteBelongsToAnyTest(mockDb, m)) {
+				continue
+			}
+			if isWrite && !mysqlChangedWriteAllowedBySharedGuard(mockDb, m, true) {
 				continue
 			}
 			candOpts := baseOpts
@@ -6658,6 +6669,7 @@ func pickMySQLUnusedOwnMovedDateMock(
 			return nil
 		}
 	}
+	isWrite := liveSQL != "" && !sqlIsReadOnly(liveSQL)
 	var unusedOwn []*models.Mock
 	for _, m := range cands {
 		if m == nil || len(m.Spec.MySQLRequests) == 0 || len(m.Spec.MySQLResponses) == 0 || m.Spec.ReqTimestampMock.IsZero() {
@@ -6667,6 +6679,9 @@ func pickMySQLUnusedOwnMovedDateMock(
 			continue
 		}
 		if isMySQLMockServedInReplay(mockDb, m.Name) {
+			continue
+		}
+		if isWrite && !mysqlChangedWriteAllowedBySharedGuard(mockDb, m, true) {
 			continue
 		}
 		unusedOwn = append(unusedOwn, m)
@@ -7147,6 +7162,7 @@ func filterOwnCalendarDateCands(
 // recording rather than missing or borrowing another test's row.
 func pickMySQLOrderOnlyOwnMock(
 	ctx context.Context,
+	mockDb integrations.MockMemDb,
 	gate *strictGate,
 	verdicts *map[*models.Mock]gateVerdict,
 	leftOut []string,
@@ -7158,6 +7174,7 @@ func pickMySQLOrderOnlyOwnMock(
 	if len(cands) == 0 || gate == nil || liveSQL == "" {
 		return nil
 	}
+	isWrite := !sqlIsReadOnly(liveSQL)
 	mayHaveJSON := mysqlRequestMayHaveJSON(req, liveSQL)
 	mayHaveInList := hasSQLInKeyword(liveSQL)
 	mayHaveRowGroups := hasSQLValuesKeyword(liveSQL)
@@ -7179,6 +7196,9 @@ func pickMySQLOrderOnlyOwnMock(
 			return nil
 		}
 		if m == nil || (testsOwn != nil && !testsOwn(m)) {
+			continue
+		}
+		if isWrite && !mysqlChangedWriteAllowedBySharedGuard(mockDb, m, true) {
 			continue
 		}
 		fit, v, _, _ := gate.allowsExcusedDriftVerdict(ctx, m, verdicts, leftOut, mayHaveJSON, true, inPtr, nil, nil)

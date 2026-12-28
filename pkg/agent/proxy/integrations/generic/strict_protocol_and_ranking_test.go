@@ -5476,10 +5476,11 @@ func TestGenericStrict_LargeUTF8BinaryEdgesReadsAndBoltBookmarks(t *testing.T) {
 			}
 			return buildBoltChunkedMessage(body)
 		}
-		recAt := now.Add(-5 * time.Minute)
-		recTS := recAt.Format(time.RFC3339)
-		liveTS := now.Format(time.RFC3339)
 		for _, n := range []int{200, 2000} {
+			loopNow := time.Now().UTC().Truncate(time.Second)
+			recAt := loopNow.Add(-5 * time.Minute)
+			recTS := recAt.Format(time.RFC3339)
+			liveTS := loopNow.Format(time.RFC3339)
 			mocks := make([]*models.Mock, n)
 			calls := make([][][]byte, n)
 			for i := 0; i < n; i++ {
@@ -5506,6 +5507,215 @@ func TestGenericStrict_LargeUTF8BinaryEdgesReadsAndBoltBookmarks(t *testing.T) {
 			perCallMS := float64(elapsed.Microseconds()) / 1000.0 / float64(n)
 			t.Logf("BOLT_BULKTEXT n=%d served=%d/wrong=0 total=%v per_call_ms=%.3f", n, n, elapsed, perCallMS)
 		}
+	})
+
+	t.Run("BoltBulkOver10sDrift_SameRecordedPayloadKeepsRecordedOrder", func(t *testing.T) {
+		encStr := func(s string) []byte {
+			n := len(s)
+			switch {
+			case n < 16:
+				return append([]byte{byte(0x80 | n)}, s...)
+			case n <= 0xff:
+				return append([]byte{0xd0, byte(n)}, s...)
+			default:
+				return append([]byte{0xd1, byte(n >> 8), byte(n)}, s...)
+			}
+		}
+		buildBoltWrite := func(bodyText, ts, bm string) []byte {
+			var body []byte
+			body = append(body, 0xb3, 0x10)
+			body = append(body, encStr("CREATE (n:Note {body: $body, created_at: $ts}) RETURN n")...)
+			body = append(body, 0xa2)
+			body = append(body, encStr("body")...)
+			body = append(body, encStr(bodyText)...)
+			body = append(body, encStr("ts")...)
+			body = append(body, encStr(ts)...)
+			if bm != "" {
+				body = append(body, 0xa2)
+				body = append(body, encStr("db")...)
+				body = append(body, encStr("neo4j")...)
+				body = append(body, encStr("bookmarks")...)
+				body = append(body, 0x91)
+				body = append(body, encStr(bm)...)
+			} else {
+				body = append(body, 0xa1)
+				body = append(body, encStr("db")...)
+				body = append(body, encStr("neo4j")...)
+			}
+			return buildBoltChunkedMessage(body)
+		}
+		recText := strings.Repeat("ordinary calm prose words without any identifiers ", 60)
+		diffText := strings.Repeat("completely fresh narrative text without identifiers ", 60)
+
+		// Simulate a bulk run stamping one timestamp 11s..12s before replay call arrival
+		// while 20 identical recorded payloads are spaced 200ms apart (0ms..3800ms):
+		// mocks[0..4] sit >10s from live clock distance while mocks[10..19] sit <=10s.
+		staleNow := time.Now().UTC().Truncate(time.Second).Add(-11 * time.Second)
+		recAt := staleNow.Add(-5 * time.Minute)
+		recTS := recAt.Format(time.RFC3339)
+		liveTS := staleNow.Format(time.RFC3339)
+		recF := buildBoltWrite(recText, recTS, "")
+
+		for _, tc := range []struct {
+			name     string
+			liveText string
+		}{
+			{"same_body_ordered_fit", recText},
+			{"diff_prose_unclear_fit", diffText},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mocks := make([]*models.Mock, 20)
+				for i := 0; i < len(mocks); i++ {
+					mocks[i] = mkGenericBinaryMock(
+						fmt.Sprintf("bolt-drift-%s-%02d", tc.name, i),
+						recF,
+						[]byte(fmt.Sprintf("ok-%02d", i)),
+						models.LifetimePerTest,
+						false,
+						recAt.Add(time.Duration(i)*200*time.Millisecond),
+					)
+				}
+				liveF := buildBoltWrite(tc.liveText, liveTS, "FB:kcwQ0000")
+				mm := setupExactGenericMM(t, mocks)
+				ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveF}, mm)
+				if err != nil || !ok {
+					t.Fatalf("%s: expected serve, got ok=%v err=%v", tc.name, ok, err)
+				}
+				if got := string(decodeMockRespBytes(t, resp)); got != "ok-00" {
+					t.Fatalf("%s: expected earliest identical recording ok-00, got %q", tc.name, got)
+				}
+			})
+		}
+
+		// Earlier unrelated recording ahead of identical bulk recordings must not
+		// disable earliest-identical-payload selection for the bulk cohort.
+		unrelatedRecF := buildBoltWrite(strings.Repeat("distinct unrelated preliminary prose entry without identifiers ", 60), recTS, "")
+		for _, tc := range []struct {
+			name     string
+			liveText string
+		}{
+			{"unrelated_prefix_same_body_ordered_fit", recText},
+			{"unrelated_prefix_diff_prose_unclear_fit", diffText},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mocks := make([]*models.Mock, 21)
+				mocks[0] = mkGenericBinaryMock(
+					fmt.Sprintf("bolt-drift-%s-unrelated-00", tc.name),
+					unrelatedRecF,
+					[]byte("unrelated-00"),
+					models.LifetimePerTest,
+					false,
+					recAt,
+				)
+				for i := 1; i < len(mocks); i++ {
+					mocks[i] = mkGenericBinaryMock(
+						fmt.Sprintf("bolt-drift-%s-%02d", tc.name, i),
+						recF,
+						[]byte(fmt.Sprintf("ok-%02d", i)),
+						models.LifetimePerTest,
+						false,
+						recAt.Add(time.Duration(i)*200*time.Millisecond),
+					)
+				}
+				liveF := buildBoltWrite(tc.liveText, liveTS, "FB:kcwQ0001")
+				mm := setupExactGenericMM(t, mocks)
+				ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveF}, mm)
+				if err != nil || !ok {
+					t.Fatalf("%s: expected serve, got ok=%v err=%v", tc.name, ok, err)
+				}
+				if got := string(decodeMockRespBytes(t, resp)); got != "ok-01" {
+					t.Fatalf("%s: expected earliest identical bulk recording ok-01, got %q", tc.name, got)
+				}
+			})
+		}
+
+		// Overlapping tests A and B with a mapping file and identical recorded
+		// payloads: B's recording is earlier and sits >10s from live clock while
+		// A's recording sits <=10s. Test A must not steal B's recording when
+		// promoting from unclearFits on either app-fit path (single or multi);
+		// A gets its own and B gets its own.
+		for _, tc := range []struct {
+			name        string
+			extraOwnRec bool
+		}{
+			{"overlapping_mapped_tests_single_app_fit", false},
+			{"overlapping_mapped_tests_multi_app_fit", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				recB := mkGenericBinaryMock("bolt-overlap-rec-b", recF, []byte("resp-B"), models.LifetimePerTest, true, recAt)
+				recB.TestModeInfo.Concurrent = true
+				recA1 := mkGenericBinaryMock("bolt-overlap-rec-a1", recF, []byte("resp-A1"), models.LifetimePerTest, true, recAt.Add(3*time.Second))
+				recA1.TestModeInfo.Concurrent = true
+				owners := map[string]string{
+					recB.Name:  "test-B",
+					recA1.Name: "test-A",
+				}
+				allMocks := []*models.Mock{recB, recA1}
+				if tc.extraOwnRec {
+					recA2 := mkGenericBinaryMock("bolt-overlap-rec-a2", recF, []byte("resp-A2"), models.LifetimePerTest, true, recAt.Add(3200*time.Millisecond))
+					recA2.TestModeInfo.Concurrent = true
+					owners[recA2.Name] = "test-A"
+					allMocks = append(allMocks, recA2)
+				}
+
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+					for _, m := range allMocks {
+						cp := m.DeepCopy()
+						if !visit(cp.Name, func() (*models.Mock, error) { return cp, nil }) {
+							break
+						}
+					}
+					return nil
+				})
+				mm.SetColdCacheOwnersWithSource(owners, nil, nil, false, true)
+				mm.SetMocksWithWindow(allMocks, nil, models.BaseTime, time.Now().Add(time.Hour))
+				mm.ServeExactTestConcurrent("test-A", nil, allMocks)
+
+				liveF := buildBoltWrite(recText, liveTS, "FB:kcwQ0002")
+				okA, respA, errA := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveF}, mm)
+				if errA != nil || !okA {
+					t.Fatalf("%s: test A expected serve, got ok=%v err=%v", tc.name, okA, errA)
+				}
+				if gotA := string(decodeMockRespBytes(t, respA)); gotA != "resp-A1" {
+					t.Fatalf("%s: test A must get its own resp-A1, not borrowed %q", tc.name, gotA)
+				}
+
+				// Now open test B with its own recording: B must still get resp-B.
+				mm.ServeExactTest("test-B", []*models.Mock{recB})
+				okB, respB, errB := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveF}, mm)
+				if errB != nil || !okB {
+					t.Fatalf("%s: test B expected serve, got ok=%v err=%v", tc.name, okB, errB)
+				}
+				if gotB := string(decodeMockRespBytes(t, respB)); gotB != "resp-B" {
+					t.Fatalf("%s: test B must get its own resp-B, got %q", tc.name, gotB)
+				}
+			})
+		}
+
+		// Negative control: when an earlier unused recording carries a genuinely
+		// different recorded timestamp (wrong clock distance), same-clock-distance
+		// ranking still picks the recording at the matching clock distance.
+		t.Run("distinct_recorded_timestamps_keep_same_clock_distance_preference", func(t *testing.T) {
+			freshNow := time.Now().UTC().Truncate(time.Second)
+			freshRecAt := freshNow.Add(-5 * time.Minute)
+			wrongRecF := buildBoltWrite(recText, freshRecAt.Add(-time.Hour).Format(time.RFC3339), "")
+			rightRecF := buildBoltWrite(recText, freshRecAt.Format(time.RFC3339), "")
+			liveF := buildBoltWrite(recText, freshNow.Format(time.RFC3339), "FB:kcwQ0001")
+			mocks := []*models.Mock{
+				mkGenericBinaryMock("bolt-diff-ts-wrong", wrongRecF, []byte("wrong-offset"), models.LifetimePerTest, false, freshRecAt),
+				mkGenericBinaryMock("bolt-diff-ts-right", rightRecF, []byte("right-offset"), models.LifetimePerTest, false, freshRecAt.Add(200*time.Millisecond)),
+			}
+			mm := setupExactGenericMM(t, mocks)
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveF}, mm)
+			if err != nil || !ok {
+				t.Fatalf("distinct recorded timestamps: expected serve, got ok=%v err=%v", ok, err)
+			}
+			if got := string(decodeMockRespBytes(t, resp)); got != "right-offset" {
+				t.Fatalf("distinct recorded timestamps: expected right-offset, got %q", got)
+			}
+		})
 	})
 }
 

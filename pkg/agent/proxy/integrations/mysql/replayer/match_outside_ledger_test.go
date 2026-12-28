@@ -566,7 +566,7 @@ func TestMySQL_OutsideRefusedWriteLatencyAndSecondLookReuse(t *testing.T) {
 		})
 	}
 	for i := 1; i <= 300; i++ {
-		at := t0.Add(time.Duration((i%60)*100+50) * time.Millisecond)
+		at := t0.Add(time.Duration(((i%59)+1)*100+50) * time.Millisecond)
 		m := nbMock(fmt.Sprintf("mock-ins-%d", i), i, models.LifetimePerTest,
 			map[string]string{"connID": fmt.Sprintf("%d", i%8), "database": "shop", "user": "root", "statementQuery": insSQL, "type": "mocks"},
 			at, nbExecReq(insSQL, int64(i), "alice", "order.paid"), nbOKResp(fmt.Sprintf("ok-%d", i), uint64(i)))

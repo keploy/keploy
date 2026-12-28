@@ -2283,6 +2283,10 @@ func (g *strictGate) allowsExcusedDriftVerdict(ctx context.Context, mock *models
 
 		var fv dynamicval.Verdict
 		var fr string
+		prevUnclear := 0
+		if tracker != nil {
+			prevUnclear = tracker.unclearLeaves
+		}
 
 		switch valKind {
 		case valKindRawQuery:
@@ -2489,7 +2493,7 @@ func (g *strictGate) allowsExcusedDriftVerdict(ctx context.Context, mock *models
 			if isMySQLStructuralUnclearReason(fr) {
 				tracker.noteNonMeasured()
 			}
-			if fr != "noise_mark" && tracker != nil {
+			if fr != "noise_mark" && tracker != nil && tracker.unclearLeaves > prevUnclear {
 				rStr, _ := rv.(string)
 				lStr, _ := lv.(string)
 				if isMySQLBodyPathNoisy(mock, g, path, rStr, lStr) {
@@ -2669,8 +2673,12 @@ func pickExcusedMySQLMockWithOpts(
 		mayHaveInList := hasSQLInKeyword(sqlText)
 		mayHaveRowGroups := hasSQLValuesKeyword(sqlText)
 		if mayHaveJSON {
+			isLearnWrite := sqlText != "" && !sqlIsReadOnly(sqlText)
 			if first, _ := pickFirstOrderedExcusedMock(ctx, cands, testsOwn, false, func(m *models.Mock) bool {
 				if rejectEmptyMaskedQuery(m) {
+					return false
+				}
+				if isLearnWrite && !mysqlChangedWriteAllowedBySharedGuard(mockDb, m, true) {
 					return false
 				}
 				fit, v, _, _ := gate.allowsExcusedDriftVerdict(ctx, m, verdicts, leftOut, true, false, nil, nil, nil)
@@ -2691,8 +2699,12 @@ func pickExcusedMySQLMockWithOpts(
 				}
 			}
 			if mayHaveJSON || inPtr != nil {
+				isLearnWrite := sqlText != "" && !sqlIsReadOnly(sqlText)
 				if first, lookAlike := pickFirstOrderedExcusedMock(ctx, cands, testsOwn, true, func(m *models.Mock) bool {
 					if rejectEmptyMaskedQuery(m) {
+						return false
+					}
+					if isLearnWrite && !mysqlChangedWriteAllowedBySharedGuard(mockDb, m, true) {
 						return false
 					}
 					fit, v, _, _ := gate.allowsExcusedDriftVerdict(ctx, m, verdicts, leftOut, mayHaveJSON, true, inPtr, nil, nil)
@@ -3099,6 +3111,9 @@ func pickExcusedMySQLMockWithOpts(
 			datesSatisfied := !candRank.served && candRank.unclear == 0 && candRank.knownReqDateEqual >= liveReqDateSlots && clockRankDone
 			switch v {
 			case dynamicval.VerdictAppMinted:
+				if isWrite && !mysqlChangedWriteAllowedBySharedGuard(mockDb, m, true) {
+					continue
+				}
 				if tracker.diffLeaves > 0 {
 					markedNoise := gate.explicitNoiseAllowsMock(m)
 					if !mysqlOutsideChangedAllowed(mockDb, m, dynamicval.VerdictAppMinted, tracker.outsideGuardKind(), markedNoise, isWrite) {
@@ -3187,7 +3202,7 @@ func pickExcusedMySQLMockWithOpts(
 				unmarkedUnclear := tracker.unclearLeaves - tracker.markedNoiseUnclear
 				markedNoise := unmarkedUnclear <= 0 && (uReason == "noise_mark" || tracker.markedNoiseUnclear > 0)
 				effVerdict := v
-				if (unmarkedUnclear <= 0 || uReason == "incomplete_origin_index") && (tracker.strictClockDates > 0 || tracker.sameMonthDates > 0) {
+				if unmarkedUnclear <= 0 && (tracker.strictClockDates > 0 || tracker.sameMonthDates > 0) {
 					effVerdict = dynamicval.VerdictAppMinted
 				}
 				if !mysqlOutsideChangedAllowed(mockDb, m, effVerdict, tracker.outsideGuardKind(), markedNoise, isWrite) {
@@ -3739,6 +3754,9 @@ func pickExcusedMySQLExecDynamicTableMock(
 			datesSatisfied := !candRank.served && candRank.unclear == 0 && candRank.knownReqDateEqual >= liveReqDateSlots && clockRankDone
 			switch overall {
 			case dynamicval.VerdictAppMinted:
+				if isDynWrite && !mysqlChangedWriteAllowedBySharedGuard(mockDb, m, true) {
+					continue
+				}
 				if tracker.diffLeaves > 0 {
 					markedNoise := gate.explicitNoiseAllowsMock(m)
 					if !mysqlOutsideChangedAllowed(mockDb, m, dynamicval.VerdictAppMinted, tracker.outsideGuardKind(), markedNoise, isDynWrite) {
@@ -3819,7 +3837,7 @@ func pickExcusedMySQLExecDynamicTableMock(
 				unmarkedUnclear := tracker.unclearLeaves - tracker.markedNoiseUnclear
 				markedNoise := unmarkedUnclear <= 0 && (uReason == "noise_mark" || tracker.markedNoiseUnclear > 0)
 				effVerdict := overall
-				if (unmarkedUnclear <= 0 || uReason == "incomplete_origin_index") && (tracker.strictClockDates > 0 || tracker.sameMonthDates > 0) {
+				if unmarkedUnclear <= 0 && (tracker.strictClockDates > 0 || tracker.sameMonthDates > 0) {
 					effVerdict = dynamicval.VerdictAppMinted
 				}
 				if !mysqlOutsideChangedAllowed(mockDb, m, effVerdict, tracker.outsideGuardKind(), markedNoise, isDynWrite) {

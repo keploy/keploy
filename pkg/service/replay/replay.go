@@ -3349,7 +3349,11 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				}
 				r.exact.promoteSyncStartupPool(syncCutoff, testCases, startupMockNames, passThroughMockNames, filtered, unfiltered)
 			}
-			r.exact.noteAhead(servingMappings, testCases)
+			if fromWindows {
+				r.exact.noteAhead(servingMappings, testCases, filtered, unfiltered)
+			} else {
+				r.exact.noteAhead(servingMappings, testCases)
+			}
 			r.exact.noteWindowOverlaps(testCases, filtered, unfiltered)
 			r.exact.order, r.exact.mainPass = passOrder(testCases)
 			if r.exact.share, err = newSharePlan(ctx, conc, workerScope, filtered, unfiltered); err != nil {
@@ -4489,6 +4493,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// by the running test; see carryOverAttribution.
 	carryAttr := newCarryOverAttribution(testCases)
 	carryAttr.bootListed = len(setupBoot) > 0
+	if r.exact != nil {
+		carryAttr.isIdleWorker = r.exact.isIdleWorker
+	}
 	// stoppedEarly records that a cycle exited before every test it intended to
 	// run had produced a verdict. The counters cannot express this on their own:
 	// `success` is ASSIGNED per cycle while `failure`/`obsolete` accumulate, and

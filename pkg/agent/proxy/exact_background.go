@@ -3,6 +3,7 @@ package proxy
 import (
 	"sort"
 	"sync"
+	"sync/atomic"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
@@ -47,6 +48,7 @@ type backgroundState struct {
 	settling    bool
 	mu          sync.Mutex
 	spent       map[string]bool
+	rev         atomic.Uint64
 	// ownedInTest reports whether a recording of the background in force in
 	// a staging epoch is one a test's identical call is the test's own call
 	// in (MockManager.testOwnsStartupAt); nil: none is.
@@ -77,6 +79,7 @@ func (b *backgroundState) trySpend(name string) bool {
 		b.spent = map[string]bool{}
 	}
 	b.spent[name] = true
+	b.rev.Add(1)
 	return true
 }
 
@@ -89,7 +92,17 @@ func (b *backgroundState) forgetSpends() {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	clear(b.spent)
+	if len(b.spent) > 0 {
+		clear(b.spent)
+		b.rev.Add(1)
+	}
+}
+
+func (b *backgroundState) revLoad() uint64 {
+	if b == nil {
+		return 0
+	}
+	return b.rev.Load()
 }
 
 // inWorker reports whether name is one of the background's worker entries.

@@ -9520,6 +9520,31 @@ func (p *Proxy) sendMockNotFoundErrorFrom(ctx context.Context, err error, pid, i
 		what, hosts := stoppedWorkerMissWhat(ctx, proxyErr.MismatchReport, dst, pid, inst)
 		p.losses.Add(models.CaptureLossUnattributed, what, hosts...)
 	}
+	w := p.missWindowOf(inst)
+	isBeforeSet := m != nil && w != nil && w.setStaged.Load() > 0 && !m.HasAnyTestOrScopeFired()
+	// App-start later-pause background notice: the start rule stays untouched
+	// (IsAppStartHidden never serves a later pause at app start), but a start
+	// call whose matching background recording exists only in a later pause
+	// (same call and login, hidden solely by IsAppStartHidden) is classified
+	// as a background notice (OutsideTestMisses) rather than failing the set.
+	// Calls recorded nowhere or only with another login remain Background=false.
+	if isBeforeSet {
+		if r := proxyErr.MismatchReport; r != nil &&
+			r.Answer == "" &&
+			!r.Background &&
+			r.TrailsOf == "" &&
+			(!r.NotOwned || (r.ClosestMock != "" && m.isAppStartHiddenBackgroundName(r.ClosestMock))) &&
+			r.MatchPhase != models.MatchPhaseNoRequest &&
+			r.MissKind != models.MissExtraCall {
+			if m.matchesAppStartHiddenBackground(ctx, r) {
+				stamped := *r
+				stamped.MatchBody = ""
+				stamped.Background = true
+				stamped.NotOwned = false
+				proxyErr.MismatchReport = &stamped
+			}
+		}
+	}
 	// Declared background miss classifier hook (SetBackgroundMissClassifier):
 	// when a call missed with no matching recording and was not already marked
 	// Background by a recorded worker:/startup: mock, consult the registered
@@ -9653,7 +9678,7 @@ func (p *Proxy) sendMockNotFoundErrorFrom(ctx context.Context, err error, pid, i
 	}
 	var toSend error = proxyErr
 	if m != nil {
-		if w := p.missWindowOf(inst); w != nil && w.setStaged.Load() > 0 && !m.HasAnyTestOrScopeFired() {
+		if isBeforeSet {
 			toSend = asBeforeSet(proxyErr)
 		} else if !m.ExactServing() && !madeOutsideEveryTest(proxyErr) && m.isCarryOverCandidate(proxyErr.MismatchReport) {
 			toSend = carryOverMiss{proxyErr}

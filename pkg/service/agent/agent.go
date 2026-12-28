@@ -295,7 +295,7 @@ type Agent struct {
 	testGiven       map[string][]models.GivenValue // replay, proven switch: test ID -> the values it gave when recorded; replaced with the scope table (SetScopeGiven)
 	testRepeats     map[string][]models.RepeatRead // replay, proven switch: test ID -> its repeated reads; replaced with the scope table (SetScopeRepeatReads)
 	testPool        []string                       // keploy test, proven switch: the set's pool, served between test cases (exact_proven.go)
-	testWorker      []models.MockEntry             // keploy test, proven switch: the set's worker scope, each mock with its place (exact_proven.go)
+	testWorker      *testWorkerScope               // keploy test, proven switch: the set's worker scope, compact name/place/flags (exact_proven.go)
 	testReached     map[string]bool                // keploy test, proven switch: the set's test cases the run has reached since its staging, begun or passed over (exact_proven.go reachTest)
 	testReachAt     map[string]int                 // keploy test, proven switch: each reached test case's place in the order the run reached them (exact_proven.go)
 	testOrder       []string                       // keploy test, proven switch: the set's test cases in the order its run takes them up (models.ExactServing.Order)

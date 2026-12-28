@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math/rand"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -2227,6 +2228,676 @@ func TestOutsideServerReceiptRegistry_AllProtocolsAndDataPreserved(t *testing.T)
 		}
 		if dec := DecideOutsideChangedCall(db, gtReq, []*models.Mock{gt1, gt2}); dec.Action != OutsidePauseRefuse || !dec.AnswersHasData {
 			t.Fatalf("gRPC differing grpc-status trailer must count as data: got %+v", dec)
+		}
+	})
+}
+
+func TestDecideOutsideChangedCallStreamWithFallback_MidStreamClaimFlipRetries(t *testing.T) {
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	t1Start := base.Add(1 * time.Minute)
+	t1End := base.Add(2 * time.Minute)
+	sched := models.NewWindowSchedule([]models.TestWindow{{TestCase: "t1", Start: t1Start, End: t1End}})
+	diffDiff := []OutsideWriteDiff{{Verdict: dynamicval.VerdictDifferent}}
+	timeDiff := []OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}}
+	plainOKFields := func(*models.Mock) map[string]any { return map[string]any{"status": 0} }
+	betterByUnusedThenTime := func(isUsed func(*models.Mock) bool) func(a, b *models.Mock) bool {
+		return func(a, b *models.Mock) bool {
+			au, bu := isUsed(a), isUsed(b)
+			if au != bu {
+				return !au
+			}
+			if !au {
+				return a.Spec.ReqTimestampMock.Before(b.Spec.ReqTimestampMock)
+			}
+			return b.Spec.ReqTimestampMock.Before(a.Spec.ReqTimestampMock)
+		}
+	}
+
+	t.Run("mid_stream_flip_as_today_claims_next_unused", func(t *testing.T) {
+		// Reproduces the exact skipMark race on OutsidePauseAsToday: r0 is
+		// unused when streamed, then another caller claims r0 mid-stream before
+		// AdmitAndMark runs.
+		db := newStubOutsideWriteDB(sched, 0, true, true)
+		cl := NewOutsidePauseClaimSet(&struct{}{})
+		r0 := makeGenericMock("ast-0", base.Add(10*time.Millisecond), "")
+		r1 := makeGenericMock("ast-1", base.Add(20*time.Millisecond), "")
+		isUsed := func(m *models.Mock) bool { return cl.IsClaimed(db, m.Name) || db.IsRecordingUsed(m) }
+		req := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey:     "shape:ast",
+			AnswerKind:   OutsideAnswerKindAerospike,
+			Diffs:        diffDiff,
+			MockOf:       func(m *models.Mock) *models.Mock { return m },
+			IsUsed:       isUsed,
+			Fits:         func(*models.Mock) bool { return false },
+			AnswerFields: plainOKFields,
+		}
+		var admitCalls int
+		fb := OutsideReleasedFallback[*models.Mock]{
+			Better: betterByUnusedThenTime(isUsed),
+			AdmitAndMark: func(dec OutsidePauseDecision[*models.Mock]) bool {
+				admitCalls++
+				if dec.Mock == nil || !cl.TryClaim(db, dec.Mock.Name) {
+					return false
+				}
+				db.markUsed(dec.Mock.Name)
+				return true
+			},
+		}
+		passes := 0
+		dec, err := DecideOutsideChangedCallStreamWithFallback(db, false, req, fb, func(add func(*models.Mock)) error {
+			passes++
+			add(r0)
+			add(r1)
+			if passes == 1 {
+				// Simulate another concurrent caller claiming r0 mid-stream.
+				cl.TryClaim(db, r0.Name)
+				db.markUsed(r0.Name)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if dec.Mock == nil || dec.Mock.Name != r1.Name {
+			t.Fatalf("loser duplicated mid-stream claimed r0 instead of claiming r1: got=%v passes=%d admitCalls=%d", dec.Mock, passes, admitCalls)
+		}
+		if admitCalls != 1 {
+			t.Fatalf("expected claim of r1 via AdmitAndMark: passes=%d admitCalls=%d", passes, admitCalls)
+		}
+	})
+
+	t.Run("mid_stream_flip_fallback_released_fits_claims_next_unused", func(t *testing.T) {
+		db := newStubOutsideWriteDB(sched, 1, true, true)
+		cl := NewOutsidePauseClaimSet(&struct{}{})
+		p1a := makeGenericMock("fb-p1-0", t1End.Add(10*time.Millisecond), "")
+		p1b := makeGenericMock("fb-p1-1", t1End.Add(20*time.Millisecond), "")
+		isUsed := func(m *models.Mock) bool { return cl.IsClaimed(db, m.Name) || db.IsRecordingUsed(m) }
+		req := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey:     "shape:fb",
+			AnswerKind:   OutsideAnswerKindAerospike,
+			Diffs:        timeDiff,
+			MockOf:       func(m *models.Mock) *models.Mock { return m },
+			IsUsed:       isUsed,
+			Fits:         func(*models.Mock) bool { return true },
+			AnswerFields: plainOKFields,
+		}
+		var admitCalls int
+		fb := OutsideReleasedFallback[*models.Mock]{
+			Better: betterByUnusedThenTime(isUsed),
+			AdmitAndMark: func(dec OutsidePauseDecision[*models.Mock]) bool {
+				admitCalls++
+				if dec.Mock == nil || !cl.TryClaim(db, dec.Mock.Name) {
+					return false
+				}
+				db.markUsed(dec.Mock.Name)
+				return true
+			},
+		}
+		passes := 0
+		dec, err := DecideOutsideChangedCallStreamWithFallback(db, false, req, fb, func(add func(*models.Mock)) error {
+			passes++
+			add(p1a)
+			add(p1b)
+			if passes == 1 {
+				cl.TryClaim(db, p1a.Name)
+				db.markUsed(p1a.Name)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if dec.Mock == nil || dec.Mock.Name != p1b.Name {
+			t.Fatalf("FallbackReleased loser duplicated p1a instead of claiming p1b: got=%v passes=%d admitCalls=%d", dec.Mock, passes, admitCalls)
+		}
+	})
+
+	t.Run("mid_stream_flip_8_concurrent_callers_exhaust_then_repeat", func(t *testing.T) {
+		for _, copies := range []int{8, 2, 36} {
+			t.Run(fmt.Sprintf("copies_%d", copies), func(t *testing.T) {
+				db := newStubOutsideWriteDB(sched, 0, true, true)
+				cl := NewOutsidePauseClaimSet(&struct{}{})
+				recs := make([]*models.Mock, copies)
+				for i := 0; i < copies; i++ {
+					recs[i] = makeGenericMock(fmt.Sprintf("c%d-%02d", copies, i), base.Add(time.Duration(10+i*5)*time.Millisecond), "")
+				}
+				callers := 8
+				if copies > callers {
+					callers = copies
+				}
+				var pass0Ready atomic.Int32
+				allSawPass0 := make(chan struct{})
+				picked := make([]string, callers)
+				var wg sync.WaitGroup
+				for c := 0; c < callers; c++ {
+					wg.Add(1)
+					go func(idx int) {
+						defer wg.Done()
+						isUsed := func(m *models.Mock) bool { return cl.IsClaimed(db, m.Name) || db.IsRecordingUsed(m) }
+						req := OutsideChangedCallRequest[*models.Mock]{
+							ShapeKey:     fmt.Sprintf("shape:conc-%d", copies),
+							AnswerKind:   OutsideAnswerKindAerospike,
+							Diffs:        diffDiff,
+							MockOf:       func(m *models.Mock) *models.Mock { return m },
+							IsUsed:       isUsed,
+							Fits:         func(*models.Mock) bool { return false },
+							AnswerFields: plainOKFields,
+						}
+						fb := OutsideReleasedFallback[*models.Mock]{
+							Better: betterByUnusedThenTime(isUsed),
+							AdmitAndMark: func(dec OutsidePauseDecision[*models.Mock]) bool {
+								if dec.Mock == nil || !cl.TryClaim(db, dec.Mock.Name) {
+									return false
+								}
+								db.markUsed(dec.Mock.Name)
+								return true
+							},
+						}
+						firstPass := true
+						dec, err := DecideOutsideChangedCallStreamWithFallback(db, false, req, fb, func(add func(*models.Mock)) error {
+							for _, r := range recs {
+								add(r)
+							}
+							if firstPass {
+								firstPass = false
+								if pass0Ready.Add(1) == int32(callers) {
+									close(allSawPass0)
+								}
+								<-allSawPass0
+							}
+							return nil
+						})
+						if err != nil || dec.Mock == nil {
+							return
+						}
+						picked[idx] = dec.Mock.Name
+					}(c)
+				}
+				wg.Wait()
+				seen := make(map[string]int, copies)
+				for i, nm := range picked {
+					if nm == "" {
+						t.Fatalf("copies=%d caller %d refused: picked=%v", copies, i, picked)
+					}
+					seen[nm]++
+				}
+				for _, r := range recs {
+					if seen[r.Name] == 0 {
+						t.Fatalf("copies=%d unused recording %s was never claimed among %d concurrent callers: picked=%v", copies, r.Name, callers, picked)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("already_used_before_stream_repeats_in_single_pass", func(t *testing.T) {
+		db := newStubOutsideWriteDB(sched, 0, true, true)
+		r0 := makeGenericMock("rep-0", base.Add(10*time.Millisecond), "")
+		r1 := makeGenericMock("rep-1", base.Add(20*time.Millisecond), "")
+		db.markUsed(r0.Name)
+		db.markUsed(r1.Name)
+		isUsed := func(m *models.Mock) bool { return db.IsRecordingUsed(m) }
+		req := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey:     "shape:repeat-once",
+			AnswerKind:   OutsideAnswerKindAerospike,
+			Diffs:        diffDiff,
+			MockOf:       func(m *models.Mock) *models.Mock { return m },
+			IsUsed:       isUsed,
+			Fits:         func(*models.Mock) bool { return false },
+			AnswerFields: plainOKFields,
+		}
+		var admitCalls int
+		fb := OutsideReleasedFallback[*models.Mock]{
+			Better: betterByUnusedThenTime(isUsed),
+			AdmitAndMark: func(OutsidePauseDecision[*models.Mock]) bool {
+				admitCalls++
+				return true
+			},
+		}
+		passes := 0
+		dec, err := DecideOutsideChangedCallStreamWithFallback(db, false, req, fb, func(add func(*models.Mock)) error {
+			passes++
+			add(r0)
+			add(r1)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if dec.Mock == nil || dec.Mock.Name != r1.Name || passes != 1 || admitCalls != 0 {
+			t.Fatalf("expected single-pass repeat of r1 without AdmitAndMark: mock=%v passes=%d admitCalls=%d", dec.Mock, passes, admitCalls)
+		}
+	})
+
+	t.Run("fitting_exhausted_with_non_fitting_fillers_never_steals_filler", func(t *testing.T) {
+		for _, copies := range []int{1, 2} {
+			t.Run(fmt.Sprintf("copies_%d", copies), func(t *testing.T) {
+				db := newStubOutsideWriteDB(sched, 0, true, true)
+				cl := NewOutsidePauseClaimSet(&struct{}{})
+				fitSet := make(map[string]bool, copies)
+				recs := make([]*models.Mock, 0, copies+200)
+				for i := 0; i < copies; i++ {
+					name := fmt.Sprintf("fit-%02d", i)
+					fitSet[name] = true
+					recs = append(recs, makeGenericMock(name, base.Add(time.Duration(10+i*5)*time.Millisecond), ""))
+				}
+				for i := 0; i < 200; i++ {
+					recs = append(recs, makeGenericMock(fmt.Sprintf("filler-%03d", i), base.Add(time.Duration(100+i)*time.Millisecond), ""))
+				}
+				const callers = 8
+				var pass0Ready atomic.Int32
+				allSawPass0 := make(chan struct{})
+				picked := make([]string, callers)
+				var wg sync.WaitGroup
+				for c := 0; c < callers; c++ {
+					wg.Add(1)
+					go func(idx int) {
+						defer wg.Done()
+						isUsed := func(m *models.Mock) bool { return cl.IsClaimed(db, m.Name) || db.IsRecordingUsed(m) }
+						tierOf := func(m *models.Mock) int {
+							f := fitSet[m.Name]
+							u := isUsed(m)
+							switch {
+							case f && !u:
+								return 0
+							case f && u:
+								return 1
+							case !u:
+								return 2
+							default:
+								return 3
+							}
+						}
+						req := OutsideChangedCallRequest[*models.Mock]{
+							ShapeKey:     fmt.Sprintf("shape:fit-filler-%d", copies),
+							AnswerKind:   OutsideAnswerKindAerospike,
+							Diffs:        diffDiff,
+							MockOf:       func(m *models.Mock) *models.Mock { return m },
+							IsUsed:       isUsed,
+							Fits:         func(m *models.Mock) bool { return fitSet[m.Name] },
+							AnswerFields: plainOKFields,
+						}
+						fb := OutsideReleasedFallback[*models.Mock]{
+							Better: func(cand, best *models.Mock) bool {
+								ct, bt := tierOf(cand), tierOf(best)
+								if ct != bt {
+									return ct < bt
+								}
+								if ct == 1 || ct == 3 {
+									return cand.Spec.ReqTimestampMock.After(best.Spec.ReqTimestampMock)
+								}
+								return cand.Spec.ReqTimestampMock.Before(best.Spec.ReqTimestampMock)
+							},
+							AdmitAndMark: func(dec OutsidePauseDecision[*models.Mock]) bool {
+								if dec.Mock == nil || !cl.TryClaim(db, dec.Mock.Name) {
+									return false
+								}
+								db.markUsed(dec.Mock.Name)
+								return true
+							},
+						}
+						firstPass := true
+						dec, err := DecideOutsideChangedCallStreamWithFallback(db, false, req, fb, func(add func(*models.Mock)) error {
+							for _, r := range recs {
+								add(r)
+							}
+							if firstPass {
+								firstPass = false
+								if pass0Ready.Add(1) == int32(callers) {
+									close(allSawPass0)
+								}
+								<-allSawPass0
+							}
+							return nil
+						})
+						if err != nil || dec.Mock == nil {
+							return
+						}
+						picked[idx] = dec.Mock.Name
+					}(c)
+				}
+				wg.Wait()
+				seen := make(map[string]int, copies)
+				for i, nm := range picked {
+					if !fitSet[nm] {
+						t.Fatalf("copies=%d caller %d stole non-fitting filler %q: picked=%v", copies, i, nm, picked)
+					}
+					seen[nm]++
+				}
+				for name := range fitSet {
+					if seen[name] == 0 {
+						t.Fatalf("copies=%d fitting recording %s was never claimed among %d concurrent callers: picked=%v", copies, name, callers, picked)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("filler_before_used_fitting_repeats_fitting_without_stealing_filler", func(t *testing.T) {
+		db := newStubOutsideWriteDB(sched, 0, true, true)
+		filler0 := makeGenericMock("filler-000", base.Add(10*time.Millisecond), "")
+		filler1 := makeGenericMock("filler-001", base.Add(20*time.Millisecond), "")
+		fit0 := makeGenericMock("fit-00", base.Add(30*time.Millisecond), "")
+		db.markUsed(fit0.Name)
+		isUsed := func(m *models.Mock) bool { return db.IsRecordingUsed(m) }
+		tierOf := func(m *models.Mock) int {
+			f := m.Name == fit0.Name
+			u := isUsed(m)
+			switch {
+			case f && !u:
+				return 0
+			case f && u:
+				return 1
+			case !u:
+				return 2
+			default:
+				return 3
+			}
+		}
+		req := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey:     "shape:filler-before-used-fit",
+			AnswerKind:   OutsideAnswerKindAerospike,
+			Diffs:        diffDiff,
+			MockOf:       func(m *models.Mock) *models.Mock { return m },
+			IsUsed:       isUsed,
+			Fits:         func(m *models.Mock) bool { return m.Name == fit0.Name },
+			AnswerFields: plainOKFields,
+		}
+		admitCalls := 0
+		fb := OutsideReleasedFallback[*models.Mock]{
+			Better: func(cand, best *models.Mock) bool {
+				ct, bt := tierOf(cand), tierOf(best)
+				if ct != bt {
+					return ct < bt
+				}
+				return cand.Spec.ReqTimestampMock.Before(best.Spec.ReqTimestampMock)
+			},
+			AdmitAndMark: func(OutsidePauseDecision[*models.Mock]) bool {
+				admitCalls++
+				return true
+			},
+		}
+		passes := 0
+		dec, err := DecideOutsideChangedCallStreamWithFallback(db, false, req, fb, func(add func(*models.Mock)) error {
+			passes++
+			// Unused non-fitting fillers arrive before the already-used fitting
+			// recording (matching both stream order and post-stream resident re-feed).
+			add(filler0)
+			add(filler1)
+			add(fit0)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if dec.Mock == nil || dec.Mock.Name != fit0.Name || admitCalls != 0 || passes != 1 {
+			t.Fatalf("expected single-pass repeat of used fit-00 without stealing filler: mock=%v admitCalls=%d passes=%d", dec.Mock, admitCalls, passes)
+		}
+		if db.IsRecordingUsed(filler0) || db.IsRecordingUsed(filler1) {
+			t.Fatalf("non-fitting filler was wrongly marked used")
+		}
+	})
+
+	t.Run("cross_pause_fallback_mid_stream_flip_never_marks_other_pause", func(t *testing.T) {
+		// Current pause is 0 with a non-fitting unused sibling p0-other in pause 0
+		// and two fitting unused recordings p1-a, p1-b in pause 1 (data-bearing
+		// answers). DecideInternal returns OutsidePauseFallbackReleased with
+		// pickedOtherPauseFit=true on p1-a. Even if p1-a flips to used mid-stream,
+		// pickedOtherPauseFit must keep skipMark intact with 0 AdmitAndMark calls
+		// so pause 1's p1-b stays unclaimed.
+		db := newStubOutsideWriteDB(sched, 0, true, true)
+		p0Other := makeGenericMock("p0-other", base.Add(10*time.Millisecond), "")
+		p1a := makeGenericMock("p1-a", t1End.Add(10*time.Millisecond), "")
+		p1b := makeGenericMock("p1-b", t1End.Add(15*time.Millisecond), "")
+		isUsed := func(m *models.Mock) bool { return db.IsRecordingUsed(m) }
+		req := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey:   "shape:cross-pause-flip",
+			AnswerKind: OutsideAnswerKindAerospike,
+			Diffs:      timeDiff,
+			MockOf:     func(m *models.Mock) *models.Mock { return m },
+			IsUsed:     isUsed,
+			Fits:       func(m *models.Mock) bool { return m.Name == p1a.Name || m.Name == p1b.Name },
+			AnswerFields: func(m *models.Mock) map[string]any {
+				return map[string]any{"row": m.Name}
+			},
+		}
+		admitCalls := 0
+		fb := OutsideReleasedFallback[*models.Mock]{
+			Better: betterByUnusedThenTime(isUsed),
+			AdmitAndMark: func(dec OutsidePauseDecision[*models.Mock]) bool {
+				admitCalls++
+				if dec.Mock != nil {
+					db.markUsed(dec.Mock.Name)
+				}
+				return true
+			},
+		}
+		passes := 0
+		dec, err := DecideOutsideChangedCallStreamWithFallback(db, false, req, fb, func(add func(*models.Mock)) error {
+			passes++
+			add(p0Other)
+			add(p1a)
+			add(p1b)
+			if passes == 1 {
+				// Simulate concurrent caller marking p1-a mid-stream.
+				db.markUsed(p1a.Name)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if dec.Action != OutsidePauseFallbackReleased || dec.Mock == nil || dec.Mock.Name != p1a.Name {
+			t.Fatalf("expected unmarked cross-pause repeat of p1-a: action=%v mock=%v", dec.Action, dec.Mock)
+		}
+		if admitCalls != 0 || passes != 1 {
+			t.Fatalf("expected 0 AdmitAndMark calls and 1 pass on cross-pause flip: admitCalls=%d passes=%d", admitCalls, passes)
+		}
+		if db.IsRecordingUsed(p1b) {
+			t.Fatalf("other pause recording p1-b was wrongly marked used")
+		}
+	})
+
+	t.Run("unused_released_byte_cap_40_callers_64kb_6000_recs", func(t *testing.T) {
+		const (
+			callers   = 40
+			totalRecs = 6000
+		)
+		payload64K := strings.Repeat("x", 64<<10)
+		db := newStubOutsideWriteDB(sched, 0, true, true)
+		recs := make([]*models.Mock, totalRecs)
+		for i := 0; i < totalRecs; i++ {
+			m := makeGenericMock(fmt.Sprintf("big64k-%04d", i), base.Add(time.Duration(i+1)*time.Millisecond), "")
+			m.Spec.GenericResponses = []models.Payload{
+				{
+					Origin: models.FromServer,
+					Message: []models.OutputBinary{
+						{Type: models.String, Data: payload64K},
+						{Type: models.String, Data: m.Name},
+					},
+				},
+			}
+			recs[i] = m
+		}
+		oneRecBytes := ApproxMockBytes(recs[0])
+		if oneRecBytes < (64 << 10) {
+			t.Fatalf("expected 64 KiB mock ApproxMockBytes >= 64 KiB, got %d", oneRecBytes)
+		}
+		isUsed := func(m *models.Mock) bool { return db.IsRecordingUsed(m) }
+		req := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey:   "shape:byte-cap-40c-64kb-6000",
+			AnswerKind: OutsideAnswerKindGeneric,
+			Diffs:      timeDiff,
+			MockOf:     func(m *models.Mock) *models.Mock { return m },
+			IsUsed:     isUsed,
+			Fits:       func(*models.Mock) bool { return true },
+			AnswerFields: func(m *models.Mock) map[string]any {
+				return map[string]any{"row": m.Name}
+			},
+		}
+		var claimMu sync.Mutex
+		fb := OutsideReleasedFallback[*models.Mock]{
+			Better: betterByUnusedThenTime(isUsed),
+			AdmitAndMark: func(dec OutsidePauseDecision[*models.Mock]) bool {
+				if dec.Mock == nil {
+					return false
+				}
+				claimMu.Lock()
+				defer claimMu.Unlock()
+				if db.IsRecordingUsed(dec.Mock) {
+					return false
+				}
+				db.markUsed(dec.Mock.Name)
+				return true
+			},
+		}
+		unusedReleasedPeakBytes.Store(0)
+		var (
+			pass0Ready  atomic.Int32
+			allSawPass0 = make(chan struct{})
+			picked      = make([]string, callers)
+			wg          sync.WaitGroup
+		)
+		wg.Add(callers)
+		for c := 0; c < callers; c++ {
+			go func(idx int) {
+				defer wg.Done()
+				firstPass := true
+				dec, err := DecideOutsideChangedCallStreamWithFallback(db, false, req, fb, func(add func(*models.Mock)) error {
+					for _, r := range recs {
+						add(r)
+					}
+					if firstPass {
+						firstPass = false
+						if pass0Ready.Add(1) == int32(callers) {
+							close(allSawPass0)
+						}
+						<-allSawPass0
+					}
+					return nil
+				})
+				if err != nil || dec.Mock == nil {
+					return
+				}
+				picked[idx] = dec.Mock.Name
+			}(c)
+		}
+		wg.Wait()
+		unique := make(map[string]struct{}, callers)
+		for i, nm := range picked {
+			if nm == "" {
+				t.Fatalf("caller %d got empty answer", i)
+			}
+			unique[nm] = struct{}{}
+		}
+		if len(unique) != callers {
+			t.Fatalf("expected %d distinct answers across %d callers, got %d", callers, callers, len(unique))
+		}
+		peakHeld := unusedReleasedPeakBytes.Load()
+		limit := int64(maxUnusedReleasedBytes) + oneRecBytes
+		if peakHeld <= 0 || peakHeld > limit {
+			t.Fatalf("held bytes per caller out of bounds: peak=%d, limit=%d (1 MiB + one rec %d)", peakHeld, limit, oneRecBytes)
+		}
+		t.Logf("40_callers_64kb_6000_recs: unique=%d oneRecBytes=%d peakHeldBytes=%d limitBytes=%d", len(unique), oneRecBytes, peakHeld, limit)
+	})
+
+	t.Run("unused_released_byte_cap_keeps_first_oversized_entry", func(t *testing.T) {
+		payload2M := strings.Repeat("z", 2<<20)
+		payload64K := strings.Repeat("y", 64<<10)
+		db := newStubOutsideWriteDB(sched, 0, true, true)
+		recs := make([]*models.Mock, 6)
+		for i := range recs {
+			m := makeGenericMock(fmt.Sprintf("over-%02d", i), base.Add(time.Duration(i+1)*time.Millisecond), "")
+			body := payload64K
+			if i == 0 {
+				body = payload2M
+			}
+			m.Spec.GenericResponses = []models.Payload{
+				{
+					Origin: models.FromServer,
+					Message: []models.OutputBinary{
+						{Type: models.String, Data: body},
+						{Type: models.String, Data: m.Name},
+					},
+				},
+			}
+			recs[i] = m
+		}
+		firstBytes := ApproxMockBytes(recs[0])
+		if firstBytes <= maxUnusedReleasedBytes {
+			t.Fatalf("expected first recording ApproxMockBytes > 1 MiB, got %d", firstBytes)
+		}
+		isUsed := func(m *models.Mock) bool { return db.IsRecordingUsed(m) }
+		req := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey:   "shape:byte-cap-first-oversized",
+			AnswerKind: OutsideAnswerKindGeneric,
+			Diffs:      timeDiff,
+			MockOf:     func(m *models.Mock) *models.Mock { return m },
+			IsUsed:     isUsed,
+			Fits:       func(*models.Mock) bool { return true },
+			AnswerFields: func(m *models.Mock) map[string]any {
+				return map[string]any{"row": m.Name}
+			},
+		}
+		var claimMu sync.Mutex
+		fb := OutsideReleasedFallback[*models.Mock]{
+			Better: betterByUnusedThenTime(isUsed),
+			AdmitAndMark: func(dec OutsidePauseDecision[*models.Mock]) bool {
+				if dec.Mock == nil {
+					return false
+				}
+				claimMu.Lock()
+				defer claimMu.Unlock()
+				if db.IsRecordingUsed(dec.Mock) {
+					return false
+				}
+				db.markUsed(dec.Mock.Name)
+				return true
+			},
+		}
+		unusedReleasedPeakBytes.Store(0)
+		var (
+			pass0Ready  atomic.Int32
+			allSawPass0 = make(chan struct{})
+			picked      = make([]string, 3)
+			wg          sync.WaitGroup
+		)
+		wg.Add(3)
+		for c := 0; c < 3; c++ {
+			go func(idx int) {
+				defer wg.Done()
+				firstPass := true
+				dec, err := DecideOutsideChangedCallStreamWithFallback(db, false, req, fb, func(add func(*models.Mock)) error {
+					for _, r := range recs {
+						add(r)
+					}
+					if firstPass {
+						firstPass = false
+						if pass0Ready.Add(1) == 3 {
+							close(allSawPass0)
+						}
+						<-allSawPass0
+					}
+					return nil
+				})
+				if err != nil || dec.Mock == nil {
+					return
+				}
+				picked[idx] = dec.Mock.Name
+			}(c)
+		}
+		wg.Wait()
+		unique := map[string]struct{}{}
+		for _, nm := range picked {
+			if nm != "" {
+				unique[nm] = struct{}{}
+			}
+		}
+		if len(unique) != 3 {
+			t.Fatalf("expected 3 distinct answers, got %v", picked)
+		}
+		if peak := unusedReleasedPeakBytes.Load(); peak != firstBytes {
+			t.Fatalf("expected peak held bytes to equal first oversized recording %d (no 2nd entry added), got %d", firstBytes, peak)
 		}
 	})
 }

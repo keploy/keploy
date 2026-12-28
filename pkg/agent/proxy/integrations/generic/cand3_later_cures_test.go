@@ -213,10 +213,12 @@ func TestGeneric_L2_InlineTDSBatch_OneAndNotedSplitShapes(t *testing.T) {
 	if err1 != nil || !ok1 || !strings.Contains(decodeGenericRespData(t, r1), "BATCH-ONE") {
 		t.Fatalf("call 1 ('one') want BATCH-ONE, got ok=%v resp=%q err=%v", ok1, decodeGenericRespData(t, r1), err1)
 	}
-	// 2nd 'one' (extra call while 'noted' is unused) must repeat BATCH-ONE, never take BATCH-NOTED.
+	// 2nd 'one' (extra changed call against the single spent data-bearing
+	// OUTPUT INSERTED.n recording while 'noted' is unused) must be refused
+	// and never consume unused 'noted'.
 	ok2, r2, err2 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkBatch("one", liveBase.Add(2*time.Second))}, mm)
-	if err2 != nil || !ok2 || !strings.Contains(decodeGenericRespData(t, r2), "BATCH-ONE") {
-		t.Fatalf("call 2 (extra 'one') want BATCH-ONE, got ok=%v resp=%q err=%v", ok2, decodeGenericRespData(t, r2), err2)
+	if err2 != nil || ok2 {
+		t.Fatalf("call 2 (extra 'one' on spent single data-bearing row) must be refused, got ok=%v resp=%q err=%v", ok2, decodeGenericRespData(t, r2), err2)
 	}
 	if mm.MockSpent(mNoted.Name) {
 		t.Fatal("extra 'one' batch call consumed unused 'noted' recording")

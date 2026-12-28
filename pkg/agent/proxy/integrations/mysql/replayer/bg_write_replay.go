@@ -4,6 +4,7 @@ import (
 	"context"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -36,7 +37,17 @@ func mysqlWriteAnswersEqualIgnoringReceipt(a, b *models.Mock) bool {
 }
 
 func mysqlPureOKReceipt(m *models.Mock) (*mysql.OKPacket, bool) {
-	if m == nil || len(m.Spec.MySQLResponses) != 1 {
+	if m == nil {
+		return nil, false
+	}
+	if m.HasSpilledResponse() {
+		hm, err := ensureMySQLMockHydrated(m)
+		if err != nil || hm == nil {
+			return nil, false
+		}
+		m = hm
+	}
+	if len(m.Spec.MySQLResponses) != 1 {
 		return nil, false
 	}
 	okp, ok := m.Spec.MySQLResponses[0].Message.(*mysql.OKPacket)
@@ -146,7 +157,7 @@ func getMySQLBgWriteIndex(mockDb integrations.MockMemDb) *mysqlBgWriteIndex {
 }
 
 func mysqlWriteShapeOfMock(m *models.Mock, gate *strictGate) (mysqlBgWriteShapeKey, bool) {
-	if m == nil || m.Kind != models.MySQL || len(m.Spec.MySQLRequests) != 1 || len(m.Spec.MySQLResponses) != 1 {
+	if m == nil || m.Kind != models.MySQL || len(m.Spec.MySQLRequests) != 1 || (len(m.Spec.MySQLResponses) != 1 && !m.HasSpilledResponse()) {
 		return mysqlBgWriteShapeKey{}, false
 	}
 	req := m.Spec.MySQLRequests[0]
@@ -649,9 +660,6 @@ func mysqlBgWriteSlotDiffAllowed(
 	if mysqlLiveValueKnownFromInbound(mockDb, baseOpts, liveVal) {
 		return false
 	}
-	if !varies {
-		return mysqlValueLooksLikeClockDateOrTime(recVal) && mysqlValueLooksLikeClockDateOrTime(liveVal)
-	}
 	cOpts := baseOpts
 	if ref != nil {
 		cOpts.RecordedAt = ref.Spec.ReqTimestampMock
@@ -660,14 +668,28 @@ func mysqlBgWriteSlotDiffAllowed(
 	cOpts.FieldName = colName
 	cOpts.ClockZonePin = baseOpts.ClockZonePin.Clone()
 	cOpts.ClockZonePinReadOnly = true
+	bothClockForm := mysqlValueLooksLikeClockDateOrTime(recVal) && mysqlValueLooksLikeClockDateOrTime(liveVal)
+	recPlainDigits := mysqlAllDigitsASCII(strings.TrimSpace(recVal))
+	livePlainDigits := mysqlAllDigitsASCII(strings.TrimSpace(liveVal))
+	validClockPair := bothClockForm && ((!recPlainDigits && !livePlainDigits) ||
+		(integrations.IsOutsideOwnerClockValue(recVal, cOpts.RecordedAt) && integrations.IsOutsideOwnerClockValue(liveVal, cOpts.Now)))
+	if validClockPair && !cOpts.Now.IsZero() && !cOpts.RecordedAt.IsZero() &&
+		dynamicval.OutsideToInsideClockMismatchWithOptions(recVal, cOpts.RecordedAt, liveVal, cOpts.Now, cOpts) {
+		return false
+	}
+	if !varies {
+		return validClockPair
+	}
+	if validClockPair {
+		return mysqlOutsideChangedAllowed(mockDb, ref, dynamicval.VerdictAppMinted, dynamicval.KindTimestamp, false, true, integrations.OutsideRecordingWriteRefuse)
+	}
 	verdict, kind, _ := dynamicval.MatchFieldValueVerdict(colName, recVal, liveVal, cOpts)
 	if verdict == dynamicval.VerdictAppMinted {
 		return mysqlOutsideChangedAllowed(mockDb, ref, verdict, kind, false, true, integrations.OutsideRecordingWriteRefuse)
 	}
-	if mysqlValueLooksLikeClockDateOrTime(recVal) && mysqlValueLooksLikeClockDateOrTime(liveVal) {
-		return mysqlOutsideChangedAllowed(mockDb, ref, dynamicval.VerdictAppMinted, dynamicval.KindTimestamp, false, true, integrations.OutsideRecordingWriteRefuse)
-	}
-	if role == mysqlSlotRolePayload && hasEqualFixedAnchor && !isMySQLRowKeyColumnName(colName) {
+	if role == mysqlSlotRolePayload && hasEqualFixedAnchor && !isMySQLRowKeyColumnName(colName) &&
+		((isMySQLPlainNumber(recVal) && isMySQLPlainNumber(liveVal)) ||
+			(looksLikeMySQLUUID36(recVal) && looksLikeMySQLUUID36(liveVal))) {
 		return true
 	}
 	return false
@@ -1004,7 +1026,7 @@ func pickMySQLInTestBackgroundWrite(
 	}
 	var ownUnused []*models.Mock
 	for _, m := range cands {
-		if m == nil || len(m.Spec.MySQLResponses) != 1 {
+		if m == nil || (len(m.Spec.MySQLResponses) != 1 && !m.HasSpilledResponse()) {
 			continue
 		}
 		if m.Name != "" {
@@ -1072,8 +1094,12 @@ func pickMySQLInTestBackgroundWrite(
 		})
 		for _, m := range ownUnused {
 			if mysqlWriteAnswersEqualIgnoringReceipt(ref, m) {
-				emitNotice(m)
-				return m, true
+				hm, err := ensureMySQLMockHydrated(m)
+				if err != nil || hm == nil || len(hm.Spec.MySQLResponses) == 0 {
+					continue
+				}
+				emitNotice(hm)
+				return hm, true
 			}
 		}
 	}
@@ -1116,11 +1142,15 @@ func pickMySQLInTestBackgroundWrite(
 	if chosen == nil {
 		return nil, false
 	}
+	hm, err := ensureMySQLMockHydrated(chosen)
+	if err != nil || hm == nil || len(hm.Spec.MySQLResponses) == 0 {
+		return nil, false
+	}
 	// Never consume or mark used an outside-every-test recording when an open
 	// test borrows its receipt for a changed background write, so a later exact
 	// between-tests call still finds its recording unspent.
-	emitNotice(chosen)
-	return chosen, false
+	emitNotice(hm)
+	return hm, false
 }
 
 // tryMySQLInTestExactGapWrite resolves the race where an overlapping gap write
@@ -1203,7 +1233,7 @@ func tryMySQLInTestExactGapWrite(
 	byShape := idx.ensureBuilt(ctx, mockDb, nil)
 	cands := orderMySQLCandsByOwnAuth(mockDb, byShape[shapeKey], decodeCtx)
 	for _, m := range cands {
-		if m == nil || len(m.Spec.MySQLResponses) == 0 || m.Name == "" {
+		if m == nil || (len(m.Spec.MySQLResponses) == 0 && !m.HasSpilledResponse()) || m.Name == "" {
 			continue
 		}
 		if !isConsumablePerTestMock(m) {
@@ -1228,10 +1258,14 @@ func tryMySQLInTestExactGapWrite(
 		if !rOK || rk != liveKey {
 			continue
 		}
+		hm, err := ensureMySQLMockHydrated(m)
+		if err != nil || hm == nil || len(hm.Spec.MySQLResponses) == 0 {
+			continue
+		}
 		if !claimMySQLOutsideMock(mockDb, m.Name) {
 			continue
 		}
-		return bindPreparedStmtResponse(logger, logger != nil && logger.Core().Enabled(zap.DebugLevel), req, &m.Spec.MySQLResponses[0], decodeCtx), true
+		return bindPreparedStmtResponse(logger, logger != nil && logger.Core().Enabled(zap.DebugLevel), req, &hm.Spec.MySQLResponses[0], decodeCtx), true
 	}
 	return nil, false
 }

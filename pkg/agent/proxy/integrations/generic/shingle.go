@@ -336,6 +336,132 @@ func exactJaccardStreams(recLen int, recStream byteStream, liveLen int, liveStre
 	return float64(totalInter) / float64(union)
 }
 
+// precomputeLiveShingles materializes the sorted mix64 k-shingle set of
+// liveStream once for callers scoring many recordings against the same live
+// request (e.g. buildGenericMismatchReport). Returns (k, liveSet, true) when
+// liveLen <= shinglePartitionTarget; otherwise returns (k, nil, false) so the
+// caller falls back to exactJaccardStreams.
+func precomputeLiveShingles(liveLen int, liveStream byteStream) (int, []uint64, bool) {
+	k := util.AdaptiveK(liveLen, 3, 8, 5)
+	if liveLen < k {
+		return k, nil, true
+	}
+	if liveLen > shinglePartitionTarget {
+		return k, nil, false
+	}
+	lc := newShingleCollector(k, 0, 1, shingleCompactBatch, 0, nil)
+	liveStream(lc.feed)
+	return k, lc.finish(), true
+}
+
+// exactJaccardWithPrecomputedLive computes the exact same Jaccard similarity
+// as exactJaccardStreams using a precomputed liveSet (avoiding re-shingling
+// the live request for every recording) and reusing rcBuf across recordings.
+// Falls back to exactJaccardStreams when recLen > shinglePartitionTarget.
+func exactJaccardWithPrecomputedLive(
+	k int,
+	recLen int,
+	recStream byteStream,
+	liveLen int,
+	liveStream byteStream,
+	liveSet []uint64,
+	minSim float64,
+	rcBuf []uint64,
+) (float64, []uint64) {
+	if recLen < k || len(liveSet) == 0 {
+		return 0.0, rcBuf
+	}
+	if recLen > shinglePartitionTarget {
+		return exactJaccardStreams(recLen, recStream, liveLen, liveStream, minSim), rcBuf
+	}
+	// Exact mathematical length upper bound: a recording of recLen bytes has at
+	// most (recLen - k + 1) distinct shingles, so |A ∩ B| <= maxRec and
+	// |A ∪ B| >= |liveSet| -> sim <= maxRec / |liveSet|.
+	if minSim > 0 && float64(recLen-k+1) <= minSim*float64(len(liveSet)) {
+		return 0.0, rcBuf
+	}
+	limit := exactUpperLimit(len(liveSet), minSim)
+	compactEvery := shingleCompactBatch
+	if limit > 0 {
+		compactEvery = min(shingleCompactBatch, max(1024, limit*2))
+	}
+	rc := newShingleCollector(k, 0, 1, compactEvery, limit, rcBuf[:0])
+	recStream(rc.feed)
+	if rc.aborted {
+		return 0.0, rc.buf[:0]
+	}
+	recSet := rc.finish()
+	sim := sortedJaccard(recSet, liveSet)
+	return sim, recSet[:0]
+}
+
+// exactJaccardWithPrecomputedLiveBytes computes the exact same Jaccard
+// similarity as exactJaccardWithPrecomputedLive when the recorded request is
+// already available as a contiguous small byte slice (avoiding double base64
+// decode and per-recording byteStream closure allocations).
+func exactJaccardWithPrecomputedLiveBytes(
+	k int,
+	rec []byte,
+	liveSet []uint64,
+	minSim float64,
+	rcBuf []uint64,
+) (float64, []uint64) {
+	recLen := len(rec)
+	if recLen < k || len(liveSet) == 0 {
+		return 0.0, rcBuf
+	}
+	if minSim > 0 && float64(recLen-k+1) <= minSim*float64(len(liveSet)) {
+		return 0.0, rcBuf
+	}
+	limit := exactUpperLimit(len(liveSet), minSim)
+	compactEvery := shingleCompactBatch
+	if limit > 0 {
+		compactEvery = min(shingleCompactBatch, max(1024, limit*2))
+	}
+	rc := newShingleCollector(k, 0, 1, compactEvery, limit, rcBuf[:0])
+	rc.feed(rec)
+	if rc.aborted {
+		return 0.0, rc.buf[:0]
+	}
+	recSet := rc.finish()
+	sim := sortedJaccard(recSet, liveSet)
+	return sim, recSet[:0]
+}
+
+// typedPiecesSingleSmall decodes a single-payload, single-message recorded
+// request directly into scratch in one pass when it fits within scratch (no
+// per-recording io.Reader/base64.Decoder allocations). Returns:
+//   - (bytes, true, true): decoded directly into bytes (either raw string slice
+//     or slice of scratch); caller can score without streaming.
+//   - (nil, false, true): handled, and payload is NOT comparable (empty or
+//     invalid base64).
+//   - (nil, false, false): multi-piece or larger than scratch; caller must fall
+//     back to typedPiecesStream.
+func typedPiecesSingleSmall(recorded []models.Payload, scratch []byte) (data []byte, comparable bool, handled bool) {
+	if len(recorded) != 1 || len(recorded[0].Message) != 1 {
+		return nil, false, false
+	}
+	msg := recorded[0].Message[0]
+	if msg.Type == models.String {
+		if len(msg.Data) > len(scratch) {
+			return nil, false, false
+		}
+		n := copy(scratch, msg.Data)
+		return scratch[:n], true, true
+	}
+	if len(msg.Data) == 0 {
+		return scratch[:0], true, true
+	}
+	if base64.StdEncoding.DecodedLen(len(msg.Data)) > len(scratch) {
+		return nil, false, false
+	}
+	n, err := base64.StdEncoding.Decode(scratch, []byte(msg.Data))
+	if err != nil {
+		return nil, false, true
+	}
+	return scratch[:n], true, true
+}
+
 func sortedJaccard(a, b []uint64) float64 {
 	if len(a) == 0 || len(b) == 0 {
 		return 0.0
