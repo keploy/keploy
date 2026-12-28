@@ -1043,12 +1043,22 @@ func (idx *ShapeBucketIndex) hasExactDayInDateIndex(ord int, dayEpoch int32) boo
 // in the whole shape already carries the live calendar day (or if any date slot
 // contains unparsed/raw dates), so ShapeBucketRefuseUnclearOnlyWithChangedDate
 // never over-refuses same-day calls.
+func (idx *ShapeBucketIndex) canJudgeDateOrd(ord int) bool {
+	if ord < 0 || ord >= len(idx.dateSlots) {
+		return false
+	}
+	if ord < len(idx.dateHasRaw) && idx.dateHasRaw[ord] {
+		return false
+	}
+	return true
+}
+
 func (idx *ShapeBucketIndex) hasChangedCalendarDateInWholeSet(liveDates []ShapeBucketParsedDate) bool {
 	if len(liveDates) == 0 || !idx.canJudgeDateSlots() {
 		return false
 	}
 	for ord, ld := range liveDates {
-		if ld.Kind != shapeDateKindDay {
+		if ld.Kind != shapeDateKindDay || !idx.canJudgeDateOrd(ord) {
 			continue
 		}
 		if !idx.hasExactDayInDateIndex(ord, ld.DayEpoch) {
@@ -1089,7 +1099,7 @@ func (idx *ShapeBucketIndex) datesAllDifferent(cands []uint32, allRecs bool, liv
 	}
 	verdictMemo := make(map[dateJudgeMemoKey]dynamicval.Verdict, 16)
 	for ord, ld := range liveDates {
-		if ld.Kind != shapeDateKindDay || ordLiveISO[ord] == "" || ord >= len(idx.dateSlots) {
+		if ld.Kind != shapeDateKindDay || ordLiveISO[ord] == "" || !idx.canJudgeDateOrd(ord) {
 			continue
 		}
 		if allRecs && idx.hasExactDayInDateIndex(ord, ld.DayEpoch) {
@@ -1154,12 +1164,12 @@ func (idx *ShapeBucketIndex) canJudgeDateSlots() bool {
 	if len(idx.dateSlots) == 0 {
 		return false
 	}
-	for _, raw := range idx.dateHasRaw {
-		if raw {
-			return false
+	for ord := range idx.dateSlots {
+		if idx.canJudgeDateOrd(ord) {
+			return true
 		}
 	}
-	return true
+	return false
 }
 
 type dateJudgeMemoKey struct {
@@ -1216,7 +1226,7 @@ func (idx *ShapeBucketIndex) filterDatesBySharedJudge(
 		recQuarter := recAt.UTC().Unix() / 900
 		drop := false
 		for ord, liveD := range liveDates {
-			if liveD.Kind != shapeDateKindDay {
+			if liveD.Kind != shapeDateKindDay || !idx.canJudgeDateOrd(ord) {
 				continue
 			}
 			if ord >= len(idx.dateSlots) || int(ri) >= len(idx.dateSlots[ord]) {
@@ -1335,6 +1345,15 @@ func (idx *ShapeBucketIndex) candidateDateScore(
 			continue
 		}
 		recD := idx.dateSlots[ord][recIdx]
+		if recD.Kind == shapeDateKindRaw {
+			if nonEq < 15 {
+				nonEq++
+			}
+			if worst < dynamicval.DateZoneRankMismatch {
+				worst = dynamicval.DateZoneRankMismatch
+			}
+			continue
+		}
 		if recD.Kind != shapeDateKindDay {
 			continue
 		}

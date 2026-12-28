@@ -778,3 +778,257 @@ func TestShapeBucketPureDateNullFirstReleasesNullHashes(t *testing.T) {
 		t.Fatalf("finalized estBytes mismatch: nullFirst=%d dateFirst=%d", idxNullFirst.estBytes, idxDateFirst.estBytes)
 	}
 }
+
+func TestShapeBucketDateColumnWithOddWordKeepsDateRankingBothOrders(t *testing.T) {
+	ctx := context.Background()
+	recTS := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	nowTS := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+
+	const totalDates = 300
+	const rightPos = 200
+	recUUID := "550e8400-e29b-41d4-a716-446655440001"
+
+	for _, wordFirst := range []bool{true, false} {
+		orderName := "date_first"
+		if wordFirst {
+			orderName = "word_first"
+		}
+		t.Run(orderName+"/odd_word_ranks_right_date_first_gt256", func(t *testing.T) {
+			mocks := make([]*models.Mock, 0, totalDates+1)
+			classByName := make(map[string]ShapeBucketSlotClass, totalDates+1)
+			addOdd := func(off int) {
+				name := "rec-odd-word"
+				classByName[name] = ShapeBucketSlotPlain
+				mocks = append(mocks, makeTestRecMock(name, recTS.Add(time.Duration(off)*time.Millisecond), map[string]string{
+					"day": "today",
+				}))
+			}
+			if wordFirst {
+				addOdd(0)
+			}
+			for i := 0; i < totalDates; i++ {
+				name := fmt.Sprintf("rec-d-%03d", i)
+				day := "2020-01-01"
+				if i == rightPos {
+					day = "2026-12-27"
+				}
+				classByName[name] = ShapeBucketSlotDate
+				mocks = append(mocks, makeTestRecMock(name, recTS.Add(time.Duration(i+1)*time.Millisecond), map[string]string{
+					"day": day,
+				}))
+			}
+			if !wordFirst {
+				addOdd(totalDates + 2)
+			}
+			db := newShapeBucketTestDB(mocks)
+			idx, _, err := GetOrBuildShapeBucketIndex(ctx, db, ShapeBucketConfig{
+				Kind:  models.PostgresV3,
+				Shape: "b1-odd-word-" + orderName,
+				Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
+					for _, m := range mocks {
+						if !visit(m) {
+							break
+						}
+					}
+					return nil
+				},
+				Extract: func(m *models.Mock) ShapeBucketExtracted {
+					return ShapeBucketExtracted{
+						Slots: []ShapeBucketSlot{
+							{FieldName: "biz_date", Value: m.Spec.Metadata["day"], Class: classByName[m.Name]},
+						},
+						AnswerHasData: true,
+						LoginHash:     1,
+					}
+				},
+			})
+			if err != nil || !idx.Complete {
+				t.Fatalf("build err=%v complete=%v", err, idx != nil && idx.Complete)
+			}
+			if idx.datePosOrdinals[0] < 0 {
+				t.Fatalf("mixed date+word column must retain datePosOrdinals[0] for ranking")
+			}
+			if !idx.dateHasRaw[idx.datePosOrdinals[0]] {
+				t.Fatalf("mixed date+word column must mark dateHasRaw=true so refusal is off")
+			}
+			// Refusal must stay OFF even on an off-clock date or odd word.
+			for _, liveVal := range []string{"2026-12-28", "2019-03-04", "today", "all"} {
+				q := idx.Query([]ShapeBucketSlot{
+					{FieldName: "biz_date", Value: liveVal, Class: ShapeBucketSlotDate},
+				}, ShapeBucketQueryOpts{
+					Now:           nowTS,
+					AppZone:       time.UTC,
+					LoginHash:     1,
+					RefuseUnclear: ShapeBucketRefuseUnclearAlways,
+				})
+				if q.NeverRecorded {
+					t.Fatalf("mixed date+word column must never refuse %q: %+v", liveVal, q)
+				}
+			}
+			// Fitting date rec-d-200 must be offered FIRST on look #1 in >256 set.
+			live := []ShapeBucketSlot{{FieldName: "biz_date", Value: "2026-12-28", Class: ShapeBucketSlotDate}}
+			qopts := ShapeBucketQueryOpts{Now: nowTS, AppZone: time.UTC, LoginHash: 1}
+			q := idx.Query(live, qopts)
+			if q.Status != ShapeBucketQueryMatched || !q.GiantBucket {
+				t.Fatalf("want GiantBucket matched, got status=%v giant=%v", q.Status, q.GiantBucket)
+			}
+			var first string
+			res, err := idx.ClaimNextOrderedDetailed(ctx, q.BucketSig, live, qopts, ShapeBucketClaimOpts{RepeatableRead: true, MaxLooks: 64}, nil,
+				func(_ uint32, recName string, _ ShapeBucketRecMeta) (ShapeBucketClaimStatus, error) {
+					first = recName
+					return ShapeBucketClaimWonKeepUnspent, nil
+				})
+			if err != nil || !res.Won || first != "rec-d-200" {
+				t.Fatalf("%s: want right date rec-d-200 offered first, got won=%v first=%q err=%v", orderName, res.Won, first, err)
+			}
+		})
+
+		t.Run(orderName+"/uuid_and_dates_same_column_gt256", func(t *testing.T) {
+			mocks := make([]*models.Mock, 0, totalDates+1)
+			classByName := make(map[string]ShapeBucketSlotClass, totalDates+1)
+			addUUID := func(off int) {
+				name := "rec-uuid"
+				classByName[name] = ShapeBucketSlotPlain
+				mocks = append(mocks, makeTestRecMock(name, recTS.Add(time.Duration(off)*time.Millisecond), map[string]string{
+					"val": recUUID,
+				}))
+			}
+			if wordFirst {
+				addUUID(0)
+			}
+			for i := 0; i < totalDates; i++ {
+				name := fmt.Sprintf("rec-d-%03d", i)
+				day := "2020-01-01"
+				if i == rightPos {
+					day = "2026-12-27"
+				}
+				classByName[name] = ShapeBucketSlotDate
+				mocks = append(mocks, makeTestRecMock(name, recTS.Add(time.Duration(i+1)*time.Millisecond), map[string]string{
+					"val": day,
+				}))
+			}
+			if !wordFirst {
+				addUUID(totalDates + 2)
+			}
+			db := newShapeBucketTestDB(mocks)
+			idx, _, err := GetOrBuildShapeBucketIndex(ctx, db, ShapeBucketConfig{
+				Kind:           models.PostgresV3,
+				UUIDSafeInView: true,
+				Shape:          "b1-uuid-dates-" + orderName,
+				Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
+					for _, m := range mocks {
+						if !visit(m) {
+							break
+						}
+					}
+					return nil
+				},
+				Extract: func(m *models.Mock) ShapeBucketExtracted {
+					return ShapeBucketExtracted{
+						Slots: []ShapeBucketSlot{
+							{FieldName: "ref", Value: m.Spec.Metadata["val"], Class: classByName[m.Name]},
+						},
+						AnswerHasData: true,
+						LoginHash:     1,
+					}
+				},
+			})
+			if err != nil || !idx.Complete {
+				t.Fatalf("build err=%v complete=%v", err, idx != nil && idx.Complete)
+			}
+			// Recorded UUID in the same column must still be found directly.
+			qUUID := idx.Query([]ShapeBucketSlot{
+				{FieldName: "ref", Value: recUUID, Class: ShapeBucketSlotPlain},
+			}, ShapeBucketQueryOpts{Now: nowTS, AppZone: time.UTC, LoginHash: 1, RefuseUnknownUUID: true})
+			if qUUID.Status != ShapeBucketQueryMatched || !qUUID.OwnedByRecordedUUID || len(qUUID.Candidates) != 1 || idx.RecName(qUUID.Candidates[0]) != "rec-uuid" {
+				t.Fatalf("%s: UUID in mixed date column lost: status=%v owned=%v cands=%d", orderName, qUUID.Status, qUUID.OwnedByRecordedUUID, len(qUUID.Candidates))
+			}
+			// Fitting date rec-d-200 must still be offered first for live date.
+			live := []ShapeBucketSlot{{FieldName: "ref", Value: "2026-12-28", Class: ShapeBucketSlotDate}}
+			qopts := ShapeBucketQueryOpts{Now: nowTS, AppZone: time.UTC, LoginHash: 1}
+			qDate := idx.Query(live, qopts)
+			if qDate.Status != ShapeBucketQueryMatched || !qDate.GiantBucket {
+				t.Fatalf("%s: want GiantBucket matched for live date, got %+v", orderName, qDate)
+			}
+			var first string
+			res, err := idx.ClaimNextOrderedDetailed(ctx, qDate.BucketSig, live, qopts, ShapeBucketClaimOpts{RepeatableRead: true, MaxLooks: 64}, nil,
+				func(_ uint32, recName string, _ ShapeBucketRecMeta) (ShapeBucketClaimStatus, error) {
+					first = recName
+					return ShapeBucketClaimWonKeepUnspent, nil
+				})
+			if err != nil || !res.Won || first != "rec-d-200" {
+				t.Fatalf("%s: want rec-d-200 offered first, got won=%v first=%q err=%v", orderName, res.Won, first, err)
+			}
+		})
+	}
+
+	t.Run("preferred_equal_number_keeps_date_order_gt256", func(t *testing.T) {
+		mocks := make([]*models.Mock, 0, totalDates+2)
+		classByName := make(map[string]ShapeBucketSlotClass, totalDates+2)
+		// rec-0..199 hold matching number "1001" with STALE date 2020-01-01;
+		// rec-200 holds matching number "1001" with FITTING date 2026-12-27;
+		// rec-201..299 hold odd word "svc-billing-2" with FITTING date 2026-12-27.
+		for i := 0; i < totalDates; i++ {
+			name := fmt.Sprintf("rec-p-%03d", i)
+			idVal := "1001"
+			dayVal := "2020-01-01"
+			cls := ShapeBucketSlotPlain
+			if i == rightPos {
+				dayVal = "2026-12-27"
+			} else if i > rightPos {
+				idVal = "svc-billing-2"
+				dayVal = "2026-12-27"
+				cls = ShapeBucketSlotUnsafe
+			}
+			classByName[name] = cls
+			mocks = append(mocks, makeTestRecMock(name, recTS.Add(time.Duration(i)*time.Millisecond), map[string]string{
+				"id":  idVal,
+				"day": dayVal,
+			}))
+		}
+		db := newShapeBucketTestDB(mocks)
+		idx, _, err := GetOrBuildShapeBucketIndex(ctx, db, ShapeBucketConfig{
+			Kind:  models.PostgresV3,
+			Shape: "b1-pref-num-date-order",
+			Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
+				for _, m := range mocks {
+					if !visit(m) {
+						break
+					}
+				}
+				return nil
+			},
+			Extract: func(m *models.Mock) ShapeBucketExtracted {
+				return ShapeBucketExtracted{
+					Slots: []ShapeBucketSlot{
+						{FieldName: "order_id", Value: m.Spec.Metadata["id"], Class: classByName[m.Name]},
+						{FieldName: "biz_date", Value: m.Spec.Metadata["day"], Class: ShapeBucketSlotDate},
+					},
+					AnswerHasData: true,
+					LoginHash:     1,
+				}
+			},
+		})
+		if err != nil || !idx.Complete {
+			t.Fatalf("build err=%v complete=%v", err, idx != nil && idx.Complete)
+		}
+		live := []ShapeBucketSlot{
+			{FieldName: "order_id", Value: "1001", Class: ShapeBucketSlotPlain},
+			{FieldName: "biz_date", Value: "2026-12-28", Class: ShapeBucketSlotDate},
+		}
+		qopts := ShapeBucketQueryOpts{Now: nowTS, AppZone: time.UTC, LoginHash: 1}
+		q := idx.Query(live, qopts)
+		if q.Status != ShapeBucketQueryMatched || !q.GiantBucket {
+			t.Fatalf("want GiantBucket matched, got %+v", q)
+		}
+		var first string
+		res, err := idx.ClaimNextOrderedDetailed(ctx, q.BucketSig, live, qopts, ShapeBucketClaimOpts{RepeatableRead: true, MaxLooks: 64}, nil,
+			func(_ uint32, recName string, _ ShapeBucketRecMeta) (ShapeBucketClaimStatus, error) {
+				first = recName
+				return ShapeBucketClaimWonKeepUnspent, nil
+			})
+		if err != nil || !res.Won || first != "rec-p-200" {
+			t.Fatalf("preferred equal number must keep date order: want rec-p-200 (fitting date + 1001) first, got won=%v first=%q err=%v", res.Won, first, err)
+		}
+	})
+}

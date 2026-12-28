@@ -784,11 +784,8 @@ func (b *shapeBucketBuilder) projectedBytes() int64 {
 	padBytes := int64(0)
 	activeDateCols := 0
 	for p := 0; p < b.numSlots; p++ {
-		if !b.posIsDate[p] {
-			continue
-		}
 		ord := b.datePosOrdinals[p]
-		if ord < 0 || ord >= len(b.dateSlots) {
+		if ord < 0 || ord >= len(b.dateSlots) || b.posDroppedForSize[p] {
 			continue
 		}
 		activeDateCols++
@@ -886,7 +883,7 @@ func (b *shapeBucketBuilder) dropLowestDistinctPositionsToFit() bool {
 		bestDistinct := math.MaxInt
 		bestLen := -1
 		for p := 0; p < b.numSlots; p++ {
-			if b.posIsDate[p] || len(b.posHashes[p]) == 0 {
+			if b.posIsDate[p] || b.datePosOrdinals[p] >= 0 || len(b.posHashes[p]) == 0 {
 				continue
 			}
 			if b.posUnsafe[p] && !b.posPreferUUID[p] && !b.posUnclearRefusable[p] && !b.posExactOnly[p] && !b.posHashOnly[p] {
@@ -1071,6 +1068,25 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) bool 
 		b.dateSlots[ord] = ds
 	}
 
+	ensureDateSlot := func(p int, ri uint32, markPriorRaw bool) int {
+		ord := b.datePosOrdinals[p]
+		if ord < 0 {
+			ord = len(b.dateSlots)
+			b.datePosOrdinals[p] = ord
+			b.dateSlots = append(b.dateSlots, nil)
+			b.dateHasRaw = append(b.dateHasRaw, false)
+			if markPriorRaw && ri > 0 {
+				rawPrefix := make([]ShapeBucketParsedDate, int(ri))
+				for i := range rawPrefix {
+					rawPrefix[i] = ShapeBucketParsedDate{Kind: shapeDateKindRaw}
+				}
+				b.dateSlots[ord] = rawPrefix
+				b.totalBytes += int64(ri) * 12
+			}
+		}
+		return ord
+	}
+
 	for p := 0; p < nSlots; p++ {
 		sl := ext.Slots[p]
 		if sl.Class == ShapeBucketSlotDate {
@@ -1078,27 +1094,24 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) bool 
 			if b.posDroppedForSize[p] {
 				continue
 			}
+			ord := ensureDateSlot(p, recIdx, b.posSawNonDate[p])
 			if b.posSawNonDate[p] {
-				// Column already holds non-date values (UUIDs, numbers, etc.):
-				// forbid refusal while preserving all UUID and number hashes.
+				// Column already holds non-date values (odd word, UUID, number,
+				// etc.): keep parsed dates for ranking with refusal off
+				// (dateHasRaw=true) while preserving UUID and number hashes.
+				b.dateHasRaw[ord] = true
 				b.markSlotMixedUnsafe(p, true)
-				continue
-			}
-			b.posIsDate[p] = true
-			// Any hashes accumulated before the first Date on a pure-date column
-			// can only be leading NULL entries (!b.posSawNonDate[p]); release them
-			// and reconcile totalBytes so [Null, Date, ...] matches [Date, Null, ...].
-			if len(b.posHashes[p]) > 0 {
-				b.totalBytes -= int64(len(b.posHashes[p])) * 12
-				b.posHashes[p] = nil
-				b.posRecIdxs[p] = nil
-			}
-			ord := b.datePosOrdinals[p]
-			if ord < 0 {
-				ord = len(b.dateSlots)
-				b.datePosOrdinals[p] = ord
-				b.dateSlots = append(b.dateSlots, nil)
-				b.dateHasRaw = append(b.dateHasRaw, false)
+			} else {
+				b.posIsDate[p] = true
+				// Any hashes accumulated before the first Date on a pure-date
+				// column can only be leading NULL entries (!b.posSawNonDate[p]);
+				// release them and reconcile totalBytes so [Null, Date, ...]
+				// matches [Date, Null, ...].
+				if len(b.posHashes[p]) > 0 {
+					b.totalBytes -= int64(len(b.posHashes[p])) * 12
+					b.posHashes[p] = nil
+					b.posRecIdxs[p] = nil
+				}
 			}
 			pd := ParseShapeBucketDate(sl.Value, b.baseUnix)
 			if pd.Kind == shapeDateKindRaw {
@@ -1116,15 +1129,14 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) bool 
 				setDateAt(ord, recIdx, pd)
 				continue
 			}
-			// Non-null non-date value after an earlier Date: column is not
-			// purely dates. Demote from date-only to non-refusable hash column
-			// so subsequent UUID and number hashes stay indexed.
+			// Non-null non-date value after an earlier Date (odd word such as
+			// "today"/"all", UUID, or number): keep dateSlots[ord] for ranking
+			// with odd rows marked raw and refusal off (dateHasRaw=true), while
+			// clearing posIsDate so UUID and number hashes stay indexed.
 			b.posSawNonDate[p] = true
 			b.posIsDate[p] = false
-			b.totalBytes -= int64(len(b.dateSlots[ord])) * 12
-			b.dateSlots[ord] = nil
-			b.dateHasRaw[ord] = false
-			b.datePosOrdinals[p] = -1
+			b.dateHasRaw[ord] = true
+			setDateAt(ord, recIdx, ShapeBucketParsedDate{Kind: shapeDateKindRaw})
 			b.markSlotMixedUnsafe(p, true)
 		} else if !sl.IsNullOrAbsent {
 			b.posSawNonDate[p] = true
@@ -1454,14 +1466,14 @@ func (b *shapeBucketBuilder) finalize(complete, truncated bool) *ShapeBucketInde
 		finalBytes += int64(len(hashes)) * 12
 	}
 
-	// Compact dateSlots / dateHasRaw / datePosOrdinals to active purely-date
-	// positions so any position demoted from Date to mixed leaves no orphan
-	// date slot or raw flag behind.
+	// Compact dateSlots / dateHasRaw / datePosOrdinals across every active
+	// date-bearing column (pure-date AND mixed date+non-date columns) so
+	// mixed columns keep date ranking with dateHasRaw=true (refusal off).
 	activeDateSlots := make([][]ShapeBucketParsedDate, 0, len(b.dateSlots))
 	activeDateHasRaw := make([]bool, 0, len(b.dateHasRaw))
 	for p := 0; p < b.numSlots; p++ {
 		ord := b.datePosOrdinals[p]
-		if !b.posIsDate[p] || ord < 0 || ord >= len(b.dateSlots) {
+		if b.posDroppedForSize[p] || ord < 0 || ord >= len(b.dateSlots) {
 			b.datePosOrdinals[p] = -1
 			continue
 		}
