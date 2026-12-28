@@ -80,6 +80,8 @@ type mysqlGiantExactKey struct {
 	liveDB      string
 	liveUser    string
 	paramKey    string
+	liveTxKnown bool
+	liveInTx    bool
 }
 
 type mysqlGiantExactBucket struct {
@@ -256,7 +258,10 @@ type mysqlGiantExactArgs struct {
 	liveMasked          string
 	outside             bool
 	exactServing        bool
+	strictExact         bool
 	sameStatementOnly   bool
+	liveTxKnown         bool
+	liveInTx            bool
 	pastFirstTest       bool
 	gapsKnown           bool
 	outsideWindowIdx    int
@@ -409,6 +414,8 @@ func tryMySQLGiantExactPick(a mysqlGiantExactArgs) (pickMock *models.Mock, pickR
 		liveDB:      strings.ToLower(strings.TrimSpace(liveDB)),
 		liveUser:    strings.ToLower(strings.TrimSpace(liveUser)),
 		paramKey:    execParamKey,
+		liveTxKnown: a.liveTxKnown,
+		liveInTx:    a.liveInTx,
 	}
 	b := getMySQLGiantExactBucket(a.mockDb, epoch, bkey)
 	if b == nil {
@@ -547,8 +554,28 @@ func tryMySQLGiantExactPick(a mysqlGiantExactArgs) (pickMock *models.Mock, pickR
 		if a.skippedAtCmdPhase(m) || a.isAhead(m) || a.waitsForBound(m) || !a.txAgrees(m) {
 			return false
 		}
+		if a.exactServing && !a.testsOwn(m) && mysqlResponseHasIncompleteExchange(m) {
+			return false
+		}
 		if len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 {
 			return false
+		}
+		if mysqlExactMatching(a.mockDb) {
+			var authField string
+			if (!a.outside && a.testsOwn(m)) || (a.outside && !mysqlOutsideWriteBelongsToAnyTest(a.mockDb, m)) {
+				authField, _, _ = mysqlOwnAuthRefusalDiffForCall(a.mockDb, m, a.decodeCtx, &a.req, liveSQL)
+			} else {
+				authField, _, _ = mysqlOtherAuthDiff(a.mockDb, m, a.decodeCtx)
+			}
+			if authField != "" {
+				return false
+			}
+			if a.outside && mysqlOutsideAuthDiffers(a.mockDb, m, a.decodeCtx) {
+				return false
+			}
+			if mysqlOwnAuthRankForCall(a.mockDb, m, a.req, a.decodeCtx) != 0 {
+				return false
+			}
 		}
 		if a.outside {
 			rank := a.outsideGapEffRank(m)
@@ -598,10 +625,7 @@ func tryMySQLGiantExactPick(a mysqlGiantExactArgs) (pickMock *models.Mock, pickR
 		if !a.gate.allows(m) {
 			return false
 		}
-		if a.sameStatementOnly {
-			if mysqlOwnAuthRankForCall(a.mockDb, m, a.req, a.decodeCtx) != 0 {
-				return false
-			}
+		if a.strictExact || a.sameStatementOnly {
 			if mysqlEqualMockNeedsClockCheck(a.mockDb, a.req, liveSQL, m) {
 				return false
 			}
@@ -653,6 +677,9 @@ func tryMySQLGiantExactPick(a mysqlGiantExactArgs) (pickMock *models.Mock, pickR
 			if isUsedMock(m) {
 				b.servedNames[m.Name] = struct{}{}
 				b.loaded[i] = nil
+				continue
+			}
+			if !a.txAgrees(m) {
 				continue
 			}
 			b.inFlight[m.Name] = struct{}{}
@@ -797,7 +824,7 @@ func tryMySQLGiantExactPick(a mysqlGiantExactArgs) (pickMock *models.Mock, pickR
 		return true
 	}
 
-	for attempt := 0; attempt < 4; attempt++ {
+	for attempt := 0; attempt < 16; attempt++ {
 		if m, _, ok := tryClaimLoaded(); ok {
 			mysqlGiantExactServedCount.Add(1)
 			mName := m.Name

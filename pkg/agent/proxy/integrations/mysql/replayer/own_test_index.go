@@ -2824,6 +2824,7 @@ type mysqlSetExactKeyedSlot struct{}
 
 type mysqlSetExactKeyedKey struct {
 	checkDB bool
+	dOK     bool
 	dbKey   [32]byte
 	noDBKey [32]byte
 }
@@ -2860,6 +2861,7 @@ func lookupOrScanMySQLSetExactKeyed(
 	}
 	ck := mysqlSetExactKeyedKey{
 		checkDB: checkDB,
+		dOK:     dOK,
 		dbKey:   dbKey,
 		noDBKey: noDBKey,
 	}

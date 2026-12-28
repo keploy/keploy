@@ -12,6 +12,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/replayer"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/models/mysql"
 	"go.uber.org/zap"
 )
 
@@ -304,6 +305,159 @@ func TestMySQLGiantExact_SafetyAndKeyedCacheParity(t *testing.T) {
 		t.Logf("bypass_32c: rangeKeyScans=%d", got)
 		if got != 1 {
 			t.Fatalf("expected RangeRecordedSetByKeys single-flight == 1 across %d callers, got %d", n, got)
+		}
+	})
+
+	t.Run("b1_wrong_db_outside_giant_cohort_refused", func(t *testing.T) {
+		pool := make([]*models.Mock, 0, equalCopies+1)
+		// Seed a recording in db "other_db" so "other_db" is a known recorded DB.
+		pool = append(pool, mkDiskStoreQueryMock(
+			"other-db-seed",
+			"other_db",
+			"SELECT value FROM seed WHERE id = 1",
+			"seed-val",
+			recBase.Add(-5*time.Second),
+		))
+		for i := 1; i <= equalCopies; i++ {
+			pool = append(pool, mkDiskStoreQueryMock(
+				fmt.Sprintf("shop-eq-%04d", i),
+				"shop",
+				equalSQL,
+				fmt.Sprintf("shop-val-%04d", i),
+				recBase.Add(time.Duration(i)*time.Microsecond),
+			))
+		}
+		pair := setupMySQLDiskVsMemoryBetweenTests(t, recBase, liveAt, pool)
+
+		// Live call from "other_db" must NOT be served a "shop" recording.
+		dcWrong := &wire.DecodeContext{Database: "other_db", Username: "app"}
+		resp, ok, _, err := replayer.MatchForTest(ctx, logger, req, pair.diskMM, dcWrong)
+		if err != nil {
+			t.Fatalf("wrong-db call returned err: %v", err)
+		}
+		if ok && resp != nil {
+			t.Fatalf("B1 regression: wrong-db outside call served %q from shop giant cohort", resp.Payload)
+		}
+	})
+
+	t.Run("b1_date_literal_outside_giant_bails_to_clock_check", func(t *testing.T) {
+		const dateSQL = "SELECT value FROM events WHERE day = '2026-12-26'"
+		dateReq := mkDiskStoreQueryReq(dateSQL)
+		pool := make([]*models.Mock, 0, equalCopies)
+		for i := 1; i <= equalCopies; i++ {
+			pool = append(pool, mkDiskStoreQueryMock(
+				fmt.Sprintf("date-eq-%04d", i),
+				"shop",
+				dateSQL,
+				fmt.Sprintf("date-val-%04d", i),
+				recBase.Add(time.Duration(i)*time.Microsecond),
+			))
+		}
+		pairFast := setupMySQLDiskVsMemoryBetweenTests(t, recBase, liveAt, pool)
+		dcFast := &wire.DecodeContext{Database: "shop", Username: "app"}
+		respFast, okFast, _, errFast := replayer.MatchForTest(ctx, logger, dateReq, pairFast.diskMM, dcFast)
+		if errFast != nil {
+			t.Fatalf("date fast call err: %v", errFast)
+		}
+
+		replayer.SetMySQLGiantExactBypassForTest(true)
+		defer replayer.SetMySQLGiantExactBypassForTest(false)
+		pairFull := setupMySQLDiskVsMemoryBetweenTests(t, recBase, liveAt, pool)
+		dcFull := &wire.DecodeContext{Database: "shop", Username: "app"}
+		respFull, okFull, _, errFull := replayer.MatchForTest(ctx, logger, dateReq, pairFull.diskMM, dcFull)
+		if errFull != nil {
+			t.Fatalf("date full call err: %v", errFull)
+		}
+		if okFast != okFull || (okFast && respFast.Payload != respFull.Payload) {
+			t.Fatalf("B1 date-literal parity mismatch: fast=(ok=%v,payload=%v) full=(ok=%v,payload=%v)",
+				okFast, respFast, okFull, respFull)
+		}
+	})
+
+	t.Run("b2_incomplete_exchange_giant_worker_not_lent", func(t *testing.T) {
+		pool := make([]*models.Mock, 0, equalCopies)
+		for i := 1; i <= equalCopies; i++ {
+			m := mkDiskStoreQueryMock(
+				fmt.Sprintf("cursor-eq-%04d", i),
+				"shop",
+				equalSQL,
+				fmt.Sprintf("cursor-val-%04d", i),
+				recBase.Add(time.Duration(i)*time.Microsecond),
+			)
+			// SERVER_STATUS_CURSOR_EXISTS (0x0040) marks an incomplete exchange.
+			m.Spec.MySQLResponses[0].PacketBundle.Message = &mysql.OKPacket{
+				AffectedRows: 0,
+				LastInsertID: 0,
+				StatusFlags:  0x0040,
+			}
+			pool = append(pool, m)
+		}
+		pair := setupMySQLDiskVsMemoryBetweenTests(t, recBase, liveAt, pool)
+		ownOther := mkDiskStoreQueryMock(
+			"t2-own-other",
+			"shop",
+			"SELECT value FROM own WHERE id = 9999999",
+			"t2-own-other",
+			recBase.Add(2*time.Hour+time.Second),
+		)
+		pair.diskMM.ServeExactWorker(pair.poolNames)
+		pair.diskMM.ServeExactTest("t2", []*models.Mock{ownOther})
+
+		dc := &wire.DecodeContext{Database: "shop", Username: "app"}
+		resp, ok, _, err := replayer.MatchForTest(ctx, logger, req, pair.diskMM, dc)
+		if err != nil {
+			t.Fatalf("incomplete-exchange call returned err: %v", err)
+		}
+		if ok && resp != nil {
+			t.Fatalf("B2 regression: lent incomplete-exchange worker recording %q in open test", resp.Payload)
+		}
+	})
+
+	t.Run("b3_m0_cross_connection_intx_isolated", func(t *testing.T) {
+		pool := make([]*models.Mock, 0, equalCopies)
+		for i := 1; i <= equalCopies; i++ {
+			m := mkDiskStoreQueryMock(
+				fmt.Sprintf("nontx-eq-%04d", i),
+				"shop",
+				equalSQL,
+				fmt.Sprintf("nontx-val-%04d", i),
+				recBase.Add(time.Duration(i)*time.Microsecond),
+			)
+			// Non-tx recorded response (StatusFlags=0x0002 AUTOCOMMIT, no IN_TRANS).
+			m.Spec.MySQLResponses[0].PacketBundle.Message = &mysql.OKPacket{
+				AffectedRows: 0,
+				LastInsertID: 0,
+				StatusFlags:  0x0002,
+			}
+			pool = append(pool, m)
+		}
+		pair := setupMySQLDiskVsMemoryBetweenTests(t, recBase, liveAt, pool)
+
+		// Warm the bucket with a non-tx connection (InTx=false).
+		dcNoTx := &wire.DecodeContext{Database: "shop", Username: "app", InTx: false}
+		resp1, ok1, miss1, err1 := replayer.MatchForTest(ctx, logger, req, pair.diskMM, dcNoTx)
+		if err1 != nil || !ok1 || resp1 == nil {
+			t.Fatalf("non-tx warm call failed: ok=%v miss=%s err=%v", ok1, miss1, err1)
+		}
+
+		// Second connection with InTx=true must NOT reuse the non-tx bucket in M0
+		// without matching full-walk parity (fast ON == fast OFF).
+		dcInTx := &wire.DecodeContext{Database: "shop", Username: "app", InTx: true}
+		respFast, okFast, _, errFast := replayer.MatchForTest(ctx, logger, req, pair.diskMM, dcInTx)
+		if errFast != nil {
+			t.Fatalf("in-tx fast call failed: %v", errFast)
+		}
+
+		replayer.SetMySQLGiantExactBypassForTest(true)
+		defer replayer.SetMySQLGiantExactBypassForTest(false)
+		pairFull := setupMySQLDiskVsMemoryBetweenTests(t, recBase, liveAt, pool)
+		dcInTxFull := &wire.DecodeContext{Database: "shop", Username: "app", InTx: true}
+		respFull, okFull, _, errFull := replayer.MatchForTest(ctx, logger, req, pairFull.diskMM, dcInTxFull)
+		if errFull != nil {
+			t.Fatalf("in-tx full call failed: %v", errFull)
+		}
+		if okFast != okFull || (okFast && respFast.Payload != respFull.Payload) {
+			t.Fatalf("B3 regression: M0 InTx parity mismatch fast=(ok=%v) full=(ok=%v)", okFast, okFull)
 		}
 	})
 }
