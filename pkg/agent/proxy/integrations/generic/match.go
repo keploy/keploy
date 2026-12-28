@@ -1164,7 +1164,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 											var claimEp uint64
 											if !bgExhausted {
 												claimEcho, claimEp, _, _ = getGenericDynamicEcho(mockDb)
-												claimedOK := true
+												var claimedOK bool
 												if claimEcho != nil {
 													claimedOK = claimEcho.tryClaimOutsideWrite(claimEp, genericRefusedKey(bgMatched))
 												} else {
@@ -2066,8 +2066,8 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					}
 				}
 				runSlowOwnWriteDyn()
-				if matched == nil && (nonExactClosedWrite || len(nonExactOutsideBg) > 0 || len(bgUnfiltered) > 0 || (genericExactMatching(mockDb) && isGenericOutsideWriteRequest(mockDb, reqBuff))) {
-					if genericExactMatching(mockDb) && isGenericOutsideWriteRequest(mockDb, reqBuff) {
+				if matched == nil && (nonExactClosedWrite || len(nonExactOutsideBg) > 0 || len(bgUnfiltered) > 0 || isGenericOutsideWriteRequest(mockDb, reqBuff)) {
+					if isGenericOutsideWriteRequest(mockDb, reqBuff) {
 						bgPool := bgUnfiltered
 						if len(nonExactOutsideBg) > 0 {
 							bgPool = make([]*models.Mock, 0, len(nonExactOutsideBg)+len(bgUnfiltered))
