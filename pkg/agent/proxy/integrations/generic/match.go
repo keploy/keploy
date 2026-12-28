@@ -3315,6 +3315,10 @@ func genericBeforeFirstTest(db integrations.MockMemDb) bool {
 // connection handshakes/logins are never classified as test-owned even when
 // recorded inside a test window.
 func outsideMockOwnedByTest(mockDb integrations.MockMemDb, m *models.Mock) bool {
+	return outsideMockOwnedByTestWithHandshakeCache(mockDb, m, nil)
+}
+
+func outsideMockOwnedByTestWithHandshakeCache(mockDb integrations.MockMemDb, m *models.Mock, handshakeBySig map[genericReqPayloadSig]bool) bool {
 	if m == nil || mockDb == nil {
 		return false
 	}
@@ -3353,6 +3357,19 @@ func outsideMockOwnedByTest(mockDb integrations.MockMemDb, m *models.Mock) bool 
 	}
 	if !owned {
 		return false
+	}
+	if handshakeBySig != nil {
+		if sig, hasSig := genericSingleReqSig(m); hasSig {
+			if hs, cached := handshakeBySig[sig]; cached {
+				return !hs
+			}
+			hs := false
+			if raw, ok := mockRecordedRawBounded(m); ok && isGenericOutsideHandshakeOrLogin(raw) {
+				hs = true
+			}
+			handshakeBySig[sig] = hs
+			return !hs
+		}
 	}
 	if raw, ok := mockRecordedRawBounded(m); ok && isGenericOutsideHandshakeOrLogin(raw) {
 		return false

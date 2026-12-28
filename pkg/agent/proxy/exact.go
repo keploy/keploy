@@ -1,9 +1,12 @@
 package proxy
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"net/url"
@@ -885,6 +888,11 @@ type exactState struct {
 	// (StagedOwnerBegun); named, those a miss's diagnosis named
 	// (FindStagedNotOwned), each once.
 	begun, named stagingNames
+	// genericPerTestDigests caches the set of exact SHA-256 request byte
+	// digests across all staged per-test Generic mocks in one staging epoch so
+	// concurrent misses on never-recorded calls avoid re-walking unfiltered
+	// pools.
+	genericPerTestDigests genericPerTestDigestCache
 	// onMarked runs right after a call's round is marked (MarkCallRound),
 	// onNaming right before a lookup checks the staging and spends a name,
 	// and onNamed right after it spent one (findNotOwned): seams a test
@@ -1396,6 +1404,22 @@ func (s *stagingNames) has(epoch uint64, name string) bool {
 	defer s.mu.Unlock()
 	_, ok := s.names[name]
 	return ok && s.epoch == epoch
+}
+
+// snapshot returns a read-only copy of the names claimed in staging epoch,
+// or nil when none are claimed so callers can skip per-mock lock acquisitions
+// during large unfiltered scans.
+func (s *stagingNames) snapshot(epoch uint64) map[string]struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.epoch != epoch || len(s.names) == 0 {
+		return nil
+	}
+	cp := make(map[string]struct{}, len(s.names))
+	for k := range s.names {
+		cp[k] = struct{}{}
+	}
+	return cp
 }
 
 // StagedOwnerBegun reports whether name, a staged mock, is owned by a test
@@ -4262,6 +4286,19 @@ func (m *MockManager) findNotOwned(kind models.Kind, call integrations.CallRound
 	unfTree := m.unfiltered
 	trees := []*TreeDb{m.filtered, unfTree, m.startup}
 	m.treesMu.RUnlock()
+	// Snapshot consumed and named sets once per findNotOwned call so large
+	// unfiltered walks do not acquire consumedMu / named.mu on every mock.
+	// Both sets grow monotonically within a staging epoch; any mock accepted
+	// by match(mk) is re-checked live right before claimIn.
+	consumedSnap := m.consumedSnapshot()
+	namedSnap := m.exact.named.snapshot(epoch)
+	inSnap := func(set map[string]struct{}, name string) bool {
+		if len(set) == 0 {
+			return false
+		}
+		_, ok := set[name]
+		return ok
+	}
 	found, restaged := "", false
 	seen := map[string]bool{}
 	try := func(mk *models.Mock) bool {
@@ -4278,7 +4315,10 @@ func (m *MockManager) findNotOwned(kind models.Kind, call integrations.CallRound
 		if _, own := v.index[mk.Name]; own || call.Held(mk.Name) {
 			return false
 		}
-		if v.shows(mk) || m.consumedInSet(mk.Name) || m.exact.named.has(epoch, mk.Name) || !match(mk) {
+		if v.shows(mk) || inSnap(consumedSnap, mk.Name) || inSnap(namedSnap, mk.Name) || !match(mk) {
+			return false
+		}
+		if m.consumedInSet(mk.Name) || m.exact.named.has(epoch, mk.Name) {
 			return false
 		}
 		if f := m.exact.onNaming; f != nil {
@@ -4312,7 +4352,7 @@ func (m *MockManager) findNotOwned(kind models.Kind, call integrations.CallRound
 		}
 		if t == unfTree && unfWin != nil {
 			_ = unfWin.walkMergedUnfiltered(m, t, kind, narrowKeys, func(name string) bool {
-				if seen[name] || m.consumedInSet(name) || m.exact.named.has(epoch, name) || call.Held(name) {
+				if seen[name] || inSnap(consumedSnap, name) || inSnap(namedSnap, name) || call.Held(name) {
 					return true
 				}
 				_, own := v.index[name]
@@ -4344,7 +4384,7 @@ func (m *MockManager) findNotOwned(kind models.Kind, call integrations.CallRound
 		// once the checks by name have passed it, and none after the first
 		// that is the call.
 		m.rangeRecorded(kind, keys, func(name string, load func() (*models.Mock, error)) bool {
-			if seen[name] || m.consumedInSet(name) || m.exact.named.has(epoch, name) || call.Held(name) {
+			if seen[name] || inSnap(consumedSnap, name) || inSnap(namedSnap, name) || call.Held(name) {
 				return true
 			}
 			if _, own := v.index[name]; own {
@@ -4367,6 +4407,210 @@ func (m *MockManager) findNotOwned(kind models.Kind, call integrations.CallRound
 	}
 	return found, false
 }
+
+const maxGenericPerTestDigestEntries = 65536
+
+type genericPerTestDigestKey struct {
+	epoch      uint64
+	recSetGen  uint64
+	unfWin     *UnfilteredWindow
+	filtered   *TreeDb
+	unfiltered *TreeDb
+	startup    *TreeDb
+}
+
+type genericPerTestDigestIndex struct {
+	key      genericPerTestDigestKey
+	complete bool
+	digests  map[[32]byte]struct{}
+}
+
+type genericPerTestDigestBuild struct {
+	key  genericPerTestDigestKey
+	done chan struct{}
+	idx  *genericPerTestDigestIndex
+}
+
+type genericPerTestDigestCache struct {
+	mu       sync.Mutex
+	cur      *genericPerTestDigestIndex
+	inFlight *genericPerTestDigestBuild
+}
+
+func computeGenericMockReqDigest(mk *models.Mock, seenSingle map[string][32]byte) ([32]byte, bool) {
+	var zero [32]byte
+	if mk == nil || len(mk.Noise) > 0 {
+		return zero, false
+	}
+	reqs := mk.Spec.GenericRequests
+	if len(reqs) == 0 {
+		return sha256.Sum256(nil), true
+	}
+	singleKey := ""
+	if len(reqs) == 1 && len(reqs[0].Message) == 1 {
+		msg := reqs[0].Message[0]
+		singleKey = string(msg.Type) + "\x00" + msg.Data
+		if d, ok := seenSingle[singleKey]; ok {
+			return d, true
+		}
+	}
+	h := sha256.New()
+	for _, p := range reqs {
+		if len(p.Message) != 1 {
+			return zero, false
+		}
+		msg := p.Message[0]
+		switch msg.Type {
+		case models.String:
+			_, _ = io.WriteString(h, msg.Data)
+		case "binary":
+			dec := base64.NewDecoder(base64.StdEncoding, strings.NewReader(msg.Data))
+			if _, err := io.Copy(h, dec); err != nil {
+				return zero, false
+			}
+		default:
+			return zero, false
+		}
+	}
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	if singleKey != "" && len(seenSingle) < maxGenericPerTestDigestEntries {
+		seenSingle[singleKey] = out
+	}
+	return out, true
+}
+
+// HasStagedGenericPerTestDigest implements
+// integrations.StagedGenericPerTestDigestChecker: singleflight-builds a
+// per-staging set of exact SHA-256 request byte digests across staged per-test
+// Generic mocks so bursts of never-recorded calls avoid re-walking large
+// unfiltered windows.
+func (m *MockManager) HasStagedGenericPerTestDigest(call integrations.CallRound, digest [32]byte) (present, known, restaged bool) {
+	if m == nil || m.exactView() == nil || !call.Read() {
+		return false, false, false
+	}
+	epoch := call.Epoch()
+	if m.stagingEpoch.Load() != epoch {
+		return false, true, true
+	}
+	m.treesMu.RLock()
+	filt, unf, start := m.filtered, m.unfiltered, m.startup
+	m.treesMu.RUnlock()
+	unfWin := m.activeUnfilteredWindow()
+	key := genericPerTestDigestKey{
+		epoch:      epoch,
+		recSetGen:  m.recordedSetGen.Load(),
+		unfWin:     unfWin,
+		filtered:   filt,
+		unfiltered: unf,
+		startup:    start,
+	}
+
+	c := &m.exact.genericPerTestDigests
+	var idx *genericPerTestDigestIndex
+	for {
+		if m.stagingEpoch.Load() != epoch {
+			return false, true, true
+		}
+		c.mu.Lock()
+		if c.cur != nil && c.cur.key == key {
+			idx = c.cur
+			c.mu.Unlock()
+			break
+		}
+		if c.inFlight != nil && c.inFlight.key == key {
+			wait := c.inFlight
+			c.mu.Unlock()
+			<-wait.done
+			if wait.idx != nil && wait.idx.key == key {
+				idx = wait.idx
+				break
+			}
+			continue
+		}
+		build := &genericPerTestDigestBuild{key: key, done: make(chan struct{})}
+		c.inFlight = build
+		c.mu.Unlock()
+
+		built := m.buildGenericPerTestDigestIndex(key)
+
+		c.mu.Lock()
+		build.idx = built
+		if c.inFlight == build {
+			c.inFlight = nil
+		}
+		if m.stagingEpoch.Load() == epoch {
+			c.cur = built
+		}
+		close(build.done)
+		c.mu.Unlock()
+		idx = built
+		break
+	}
+	if m.stagingEpoch.Load() != epoch {
+		return false, true, true
+	}
+	if idx == nil || !idx.complete {
+		return false, false, false
+	}
+	_, ok := idx.digests[digest]
+	return ok, true, false
+}
+
+func (m *MockManager) buildGenericPerTestDigestIndex(key genericPerTestDigestKey) *genericPerTestDigestIndex {
+	digests := make(map[[32]byte]struct{}, 32)
+	seenSingle := make(map[string][32]byte, 32)
+	complete := true
+	addMock := func(mk *models.Mock) bool {
+		if mk == nil || mk.Kind != models.GENERIC {
+			return true
+		}
+		if mk.Spec.Metadata[models.MetadataLifetimeKey] != models.MetadataLifetimePerTest {
+			return true
+		}
+		d, ok := computeGenericMockReqDigest(mk, seenSingle)
+		if !ok {
+			complete = false
+			return false
+		}
+		if _, exists := digests[d]; !exists {
+			if len(digests) >= maxGenericPerTestDigestEntries {
+				complete = false
+				return false
+			}
+			digests[d] = struct{}{}
+		}
+		return true
+	}
+
+	trees := []*TreeDb{key.filtered, key.unfiltered, key.startup}
+	for _, t := range trees {
+		if !complete || m.stagingEpoch.Load() != key.epoch {
+			break
+		}
+		if t == key.unfiltered && key.unfWin != nil {
+			_ = key.unfWin.walkMergedUnfiltered(m, t, models.GENERIC, nil, nil, func(mk *models.Mock) bool {
+				return addMock(mk)
+			})
+			continue
+		}
+		for _, mk := range m.treeValues(t, models.GENERIC) {
+			if !addMock(mk) {
+				break
+			}
+		}
+	}
+	if !complete {
+		digests = nil
+	}
+	return &genericPerTestDigestIndex{
+		key:      key,
+		complete: complete,
+		digests:  digests,
+	}
+}
+
+var _ integrations.StagedGenericPerTestDigestChecker = (*MockManager)(nil)
 
 // RecordingSource visits, of the test set staged, every recorded mock of kind
 // indexed under any of keys (models.RequestKeys) that the agent keeps out of
@@ -4466,6 +4710,21 @@ func (m *MockManager) consumedInSet(name string) bool {
 	defer m.consumedMu.Unlock()
 	_, ok := m.consumedPersistent[name]
 	return ok
+}
+
+// consumedSnapshot returns a read-only copy of the names currently in
+// consumedPersistent, or nil when empty.
+func (m *MockManager) consumedSnapshot() map[string]struct{} {
+	m.consumedMu.Lock()
+	defer m.consumedMu.Unlock()
+	if len(m.consumedPersistent) == 0 {
+		return nil
+	}
+	cp := make(map[string]struct{}, len(m.consumedPersistent))
+	for k := range m.consumedPersistent {
+		cp[k] = struct{}{}
+	}
+	return cp
 }
 
 // recordedBeforeSource is where RangeRecordedBefore reads the staged set's

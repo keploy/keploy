@@ -1992,10 +1992,7 @@ func genericAllowChangedValue(
 	// maps only per-test recordings) have OwnedByOpenTest == false and
 	// IsOutsideEveryTestRecording == false, yet belong to the open test itself
 	// rather than another test. Allow them while unused, matching own reads.
-	if mk.TestModeInfo.IsFiltered || integrations.InBackground(db, mk.Name) || integrations.IsRecordingUsed(db, mk) {
-		return false
-	}
-	if echo, ep, _, _ := getGenericDynamicEcho(db); echo != nil && echo.isWholeOwnConsumed(ep, mk.Name) {
+	if mk.TestModeInfo.IsFiltered || integrations.InBackground(db, mk.Name) {
 		return false
 	}
 	sv, exact := integrations.SequenceViewOf(db)
@@ -2003,7 +2000,20 @@ func genericAllowChangedValue(
 		return false
 	}
 	sched := integrations.RecordedWindowScheduleOf(db)
-	if sched == nil {
+	if !mockInOpenTestWindowWithSched(sv, exact, sched, mk) {
+		return false
+	}
+	if integrations.IsRecordingUsed(db, mk) {
+		return false
+	}
+	if echo, ep, _, _ := getGenericDynamicEcho(db); echo != nil && echo.isWholeOwnConsumed(ep, mk.Name) {
+		return false
+	}
+	return true
+}
+
+func mockInOpenTestWindowWithSched(sv integrations.SequenceView, exact bool, sched *models.WindowSchedule, mk *models.Mock) bool {
+	if !exact || sv.Test == "" || sched == nil || mk == nil {
 		return false
 	}
 	place := models.PlaceOf(mk)

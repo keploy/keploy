@@ -2,6 +2,7 @@ package generic_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
 	"runtime/debug"
@@ -458,5 +459,199 @@ func TestSQLServer_SharedScan_NeverSharesNothingFound_AndClearedOnRestage(t *tes
 	}
 	if !ok || !strings.Contains(decodeTDSPauseResp(resps), "RESTAGED-OK") {
 		t.Fatalf("expected RESTAGED-OK after restage/cancelled call, got ok=%v resp=%q", ok, decodeTDSPauseResp(resps))
+	}
+}
+
+// TestGeneric_200NeverRecordedPlainReads_6000Equal_FastEqualsFull verifies
+// that 200 concurrent never-recorded plain-text Generic reads (e.g.
+// "READ own 8900001\n") against 6,000 equal recorded reads + 6,000 equal
+// recorded writes finish quickly with 0/200 answered, matching full uncached
+// parity, and that FindStagedNotOwned stays fast and accurate under 200 misses.
+func TestGeneric_200NeverRecordedPlainReads_6000Equal_FastEqualsFull(t *testing.T) {
+	logger := zap.NewNop()
+	recDay := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	liveDay := time.Date(2026, 12, 27, 14, 0, 0, 0, time.UTC)
+	windows := []models.TestWindow{
+		{TestCase: "test-1", Start: recDay.Add(10 * time.Second), End: recDay.Add(15 * time.Second)},
+		{TestCase: "test-2", Start: recDay.Add(30 * time.Second), End: recDay.Add(35 * time.Second)},
+	}
+	const nPerKind = 6000
+	bg := make([]*models.Mock, 0, 2*nPerKind+2)
+	bgNames := make([]string, 0, 2*nPerKind)
+	readReq := []byte("READ own 1500001\n")
+	readResp := []byte("own-1500001\n")
+	writeReq := []byte("WRITE log 1600001\n")
+	writeResp := []byte("wrote-1600001\n")
+	for i := 0; i < nPerKind; i++ {
+		ts := recDay.Add(18*time.Second + time.Duration(i)*time.Millisecond)
+		rName := fmt.Sprintf("gen-read-%d", i)
+		wName := fmt.Sprintf("gen-write-%d", i)
+		bgNames = append(bgNames, rName, wName)
+		bg = append(bg, makeTDSGenericMock(
+			rName,
+			readReq, readResp, ts,
+			map[string]string{"type": "config", "connID": "1", models.MetadataLifetimeKey: models.MetadataLifetimePerTest},
+			models.LifetimePerTest,
+		))
+		bg = append(bg, makeTDSGenericMock(
+			wName,
+			writeReq, writeResp, ts,
+			map[string]string{"type": "config", "connID": "1", models.MetadataLifetimeKey: models.MetadataLifetimePerTest},
+			models.LifetimePerTest,
+		))
+	}
+	// Include one distinct other-test per-test mock to verify FindStagedNotOwned
+	// still names an exact other-test recording accurately.
+	otherReq := []byte("READ own 7777777\n")
+	otherMock := makeTDSGenericMock(
+		"gen-other-pertest",
+		otherReq, []byte("own-7777777\n"), recDay.Add(12*time.Second),
+		map[string]string{"type": "config", "connID": "1", models.MetadataLifetimeKey: models.MetadataLifetimePerTest},
+		models.LifetimePerTest,
+	)
+	bg = append(bg, otherMock)
+
+	mm := proxy.NewMockManager(nil, nil, logger)
+	t.Cleanup(mm.Close)
+	mm.SetExactMatching(true)
+	mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveDay, true })
+	mm.SeedRecordedWindows(windows)
+	mm.SetMocksWithWindow(nil, bg, models.BaseTime, liveDay.Add(time.Hour))
+	mm.ServeExactBackground(models.RecordedWithS12Routing, bgNames, nil)
+	mm.ServeExactTest("test-2", nil)
+
+	// 1. Parity: fast path vs bypass full path on a single never-recorded read.
+	probe := []byte("READ own 8900000\n")
+	generic.SetOutsideRuleABypassFastPathForTest(false)
+	fastOK, _, fastErr := generic.FuzzyMatchForTest(context.Background(), logger, [][]byte{probe}, mm)
+	if fastErr != nil {
+		t.Fatalf("fast err: %v", fastErr)
+	}
+	generic.SetOutsideRuleABypassFastPathForTest(true)
+	fullOK, _, fullErr := generic.FuzzyMatchForTest(context.Background(), logger, [][]byte{probe}, mm)
+	generic.SetOutsideRuleABypassFastPathForTest(false)
+	if fullErr != nil {
+		t.Fatalf("full err: %v", fullErr)
+	}
+	if fastOK != fullOK || fastOK {
+		t.Fatalf("parity mismatch: fastOK=%v fullOK=%v want false", fastOK, fullOK)
+	}
+
+	// 2. 200 concurrent never-recorded reads + FindStagedNotOwned misses.
+	const callers = 200
+	var wg sync.WaitGroup
+	var answered atomic.Int32
+	var errs atomic.Int32
+	start := time.Now()
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			live := []byte(fmt.Sprintf("READ own %d\n", 8900001+id))
+			ok, _, err := generic.FuzzyMatchForTest(context.Background(), logger, [][]byte{live}, mm)
+			if err != nil {
+				errs.Add(1)
+				return
+			}
+			if ok {
+				answered.Add(1)
+			}
+			call := mm.MarkCallRound()
+			present, known, moved := mm.HasStagedGenericPerTestDigest(call, sha256.Sum256(live))
+			if moved || !known || present {
+				errs.Add(1)
+			}
+		}(i)
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+	if errs.Load() != 0 {
+		t.Fatalf("got %d errors/false-names", errs.Load())
+	}
+	if answered.Load() != 0 {
+		t.Fatalf("want 0/200 answered, got %d", answered.Load())
+	}
+	t.Logf("200 concurrent plain Generic reads + FindStagedNotOwned over 12000 mocks finished in %v", elapsed)
+	if maxWall := sqlServerSharedScanMaxWall(); elapsed > maxWall {
+		t.Fatalf("200 concurrent plain Generic reads over 12000 background mocks took %s (want <= %s)", elapsed, maxWall)
+	}
+
+	// 3. Exact match on other-test per-test mock is still named once.
+	otherB64 := base64.StdEncoding.EncodeToString(otherReq)
+	call := mm.MarkCallRound()
+	gotName, restaged := mm.FindStagedNotOwned(models.GENERIC, call, func(mk *models.Mock) bool {
+		return mk != nil && mk.Spec.Metadata[models.MetadataLifetimeKey] == models.MetadataLifetimePerTest &&
+			len(mk.Spec.GenericRequests) == 1 && len(mk.Spec.GenericRequests[0].Message) == 1 &&
+			mk.Spec.GenericRequests[0].Message[0].Data == otherB64
+	})
+	if restaged || gotName != "gen-other-pertest" {
+		t.Fatalf("FindStagedNotOwned(other) = (%q, %v), want (%q, false)", gotName, restaged, "gen-other-pertest")
+	}
+	// Second call must NOT re-name the already-named mock.
+	gotAgain, _ := mm.FindStagedNotOwned(models.GENERIC, mm.MarkCallRound(), func(mk *models.Mock) bool {
+		return mk != nil && mk.Name == "gen-other-pertest"
+	})
+	if gotAgain != "" {
+		t.Fatalf("FindStagedNotOwned re-named %q, want empty", gotAgain)
+	}
+
+	// 4. Verify StagedGenericPerTestDigestChecker pre-filter:
+	// never-recorded digest -> (present=false, known=true, restaged=false);
+	// recorded digest -> (present=true, known=true, restaged=false).
+	missDigest := sha256.Sum256([]byte("READ own 9999999\n"))
+	present, known, moved := mm.HasStagedGenericPerTestDigest(mm.MarkCallRound(), missDigest)
+	if present || !known || moved {
+		t.Fatalf("HasStagedGenericPerTestDigest(miss) = (%v,%v,%v), want (false,true,false)", present, known, moved)
+	}
+	hitDigest := sha256.Sum256(otherReq)
+	present, known, moved = mm.HasStagedGenericPerTestDigest(mm.MarkCallRound(), hitDigest)
+	if !present || !known || moved {
+		t.Fatalf("HasStagedGenericPerTestDigest(hit) = (%v,%v,%v), want (true,true,false)", present, known, moved)
+	}
+
+	// 5. Same 200-caller open-test burst when outside recordings sit in
+	// unfiltered without ServeExactBackground (InBackground == false, matching
+	// the live kit-gapx open-test path): must still finish well under maxWall
+	// with exact fast==full parity.
+	mmUnf := proxy.NewMockManager(nil, nil, logger)
+	t.Cleanup(mmUnf.Close)
+	mmUnf.SetExactMatching(true)
+	mmUnf.SetAppClock(func(time.Time) (time.Time, bool) { return liveDay, true })
+	mmUnf.SeedRecordedWindows(windows)
+	mmUnf.SetMocksWithWindow(nil, bg, models.BaseTime, liveDay.Add(time.Hour))
+	mmUnf.ServeExactTest("test-2", nil)
+	generic.SetOutsideRuleABypassFastPathForTest(false)
+	fastUnfOK, _, fastUnfErr := generic.FuzzyMatchForTest(context.Background(), logger, [][]byte{probe}, mmUnf)
+	generic.SetOutsideRuleABypassFastPathForTest(true)
+	fullUnfOK, _, fullUnfErr := generic.FuzzyMatchForTest(context.Background(), logger, [][]byte{probe}, mmUnf)
+	generic.SetOutsideRuleABypassFastPathForTest(false)
+	if fastUnfErr != nil || fullUnfErr != nil || fastUnfOK != fullUnfOK || fastUnfOK {
+		t.Fatalf("unfiltered open-test parity mismatch: fast=(%v,%v) full=(%v,%v)", fastUnfOK, fastUnfErr, fullUnfOK, fullUnfErr)
+	}
+	var answeredUnf, errsUnf atomic.Int32
+	startUnf := time.Now()
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			live := []byte(fmt.Sprintf("READ own %d\n", 8910001+id))
+			ok, _, err := generic.FuzzyMatchForTest(context.Background(), logger, [][]byte{live}, mmUnf)
+			if err != nil {
+				errsUnf.Add(1)
+				return
+			}
+			if ok {
+				answeredUnf.Add(1)
+			}
+		}(i)
+	}
+	wg.Wait()
+	elapsedUnf := time.Since(startUnf)
+	if errsUnf.Load() != 0 || answeredUnf.Load() != 0 {
+		t.Fatalf("unfiltered open-test burst: answered=%d errs=%d want 0/0", answeredUnf.Load(), errsUnf.Load())
+	}
+	t.Logf("200 concurrent plain Generic reads (unfiltered open-test, InBackground=false) finished in %v", elapsedUnf)
+	if maxWall := sqlServerSharedScanMaxWall(); elapsedUnf > maxWall {
+		t.Fatalf("200 concurrent plain Generic reads (unfiltered open-test) took %s (want <= %s)", elapsedUnf, maxWall)
 	}
 }

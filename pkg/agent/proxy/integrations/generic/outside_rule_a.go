@@ -296,7 +296,13 @@ func outsideRuleASecondLookWithMeta(
 	if isRead {
 		liveHasDate := reqBytesContainDateCandidate(liveRaw)
 		if !liveHasDate && len(liveRaw) >= 8 && (liveRaw[0] == 0x01 || liveRaw[0] == 0x03) {
-			if tds := buildPreparedTDSInfo(liveRaw); tds != nil && tds.hasDateOrEpoch {
+			var tds *preparedTDSInfo
+			if livePrep := getOrPrepareLivePayload(ctx, liveRaw); livePrep != nil {
+				tds = livePrep.getTDS()
+			} else {
+				tds = buildPreparedTDSInfo(liveRaw)
+			}
+			if tds != nil && tds.hasDateOrEpoch {
 				liveHasDate = true
 			}
 		}
@@ -341,10 +347,20 @@ func outsideRuleASecondLookWithMeta(
 				return list
 			}
 		}
+		var handshakeBySig map[genericReqPayloadSig]bool
+		if !isRootSnap && !outsideRuleABypassFastPathForTest.Load() && len(list) >= 16 {
+			handshakeBySig = make(map[genericReqPayloadSig]bool, 16)
+		}
 		var owned []*models.Mock
 		var clean []*models.Mock
 		for i, m := range list {
-			if snap.isOwnedByTest(mockDb, m) {
+			var isOwned bool
+			if isRootSnap {
+				isOwned = snap.isOwnedByTest(mockDb, m)
+			} else {
+				isOwned = outsideMockOwnedByTestWithHandshakeCache(mockDb, m, handshakeBySig)
+			}
+			if isOwned {
 				if clean == nil {
 					clean = make([]*models.Mock, 0, len(list))
 					clean = append(clean, list[:i]...)

@@ -826,6 +826,14 @@ type StagedFinder interface {
 	FindStagedNotOwned(kind models.Kind, call CallRound, match func(*models.Mock) bool) (name string, restaged bool)
 }
 
+// StagedGenericPerTestDigestChecker is an optional fast pre-filter on a
+// StagedFinder that reports whether any staged per-test Generic mock in call's
+// staging has concatenated raw request bytes matching digest. When known is
+// false, callers fall back to FindStagedNotOwned.
+type StagedGenericPerTestDigestChecker interface {
+	HasStagedGenericPerTestDigest(call CallRound, digest [32]byte) (present, known, restaged bool)
+}
+
 // StagedKeyFinder is StagedFinder that also looks, when what is staged holds
 // no recording match accepts, in the recordings of kind the store keeps on
 // disk indexed under any of keys (models.RequestKeys): a test's own are
