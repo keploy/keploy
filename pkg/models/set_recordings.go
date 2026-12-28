@@ -28,8 +28,10 @@ type RecordedCall struct {
 // of an HTTP mock's call (its method and its URL's target shape, with each
 // path place the mock declares for a test variable written {}) and of a
 // MongoDB mock's OP_MSG command (the command and the collection it runs on, as
-// a miss's summary names them, in their shape); of a mock whose payload is on
-// disk, from its payload read back. A mock of any other kind, one whose
+// a miss's summary names them, in their shape); of a mock whose payload was
+// left on disk, from the short shape kept by LeavePayloadOnDisk (falling back
+// to LoadPayload only when the shape was not cached or was sealed with ENC:
+// and a PayloadMutator is attached). A mock of any other kind, one whose
 // payload cannot be read back, a MongoDB mock with no OP_MSG command it can
 // read, and a mock that holds a sealed value where its shape is read from
 // (sealedMark) are not read.
@@ -42,6 +44,12 @@ func RecordedCallOf(m *Mock) RecordedCall {
 		return r
 	}
 	if d := m.onDisk; d != nil {
+		if d.hasRecordedCall && (!d.recordedCallSealed || d.src == nil || d.src.PayloadMutator() == nil) {
+			return d.recordedCall
+		}
+		if d.src == nil {
+			return r
+		}
 		read, err := d.src.LoadPayload(context.Background(), d.at)
 		if err != nil || read == nil {
 			return r
@@ -51,18 +59,37 @@ func RecordedCallOf(m *Mock) RecordedCall {
 		c.Spec = read.Spec
 		m = &c
 	}
+	rc, _ := recordedCallFromSpec(m)
+	return rc
+}
+
+// recordedCallFromSpec extracts RecordedCall from an in-memory mock's Spec.
+// sealed is true only when an ENC: seal prevented reading the call shape.
+func recordedCallFromSpec(m *Mock) (RecordedCall, bool) {
+	if m == nil {
+		return RecordedCall{}, false
+	}
+	r := RecordedCall{Kind: m.Kind}
 	if m.Kind == Mongo {
-		if s, ok := mongoRecordedSummary(m.Spec.MongoRequests); ok {
-			r.Shape, r.Read = mongoShape(s), true
+		s, ok, sealed := mongoRecordedSummary(m.Spec.MongoRequests)
+		if ok {
+			r.Shape, r.Read = strings.Clone(mongoShape(s)), true
+			return r, false
 		}
-		return r
+		return r, sealed
 	}
-	if req := m.Spec.HTTPReq; req != nil && !sealedTarget(req.URL) {
+	if m.Kind != HTTP {
+		return r, false
+	}
+	if req := m.Spec.HTTPReq; req != nil {
+		if sealedTarget(req.URL) {
+			return r, true
+		}
 		if shape := CallShape(string(HTTP), string(req.Method)+" "+strings.TrimSpace(req.URL)); shape != "" {
-			r.Shape, r.Read = holePathPlaces(shape, DeclaredPathPlaces(m)), true
+			r.Shape, r.Read = strings.Clone(holePathPlaces(shape, DeclaredPathPlaces(m))), true
 		}
 	}
-	return r
+	return r, false
 }
 
 // sealedMark opens a value Keploy Enterprise sealed in a recording
@@ -103,14 +130,14 @@ const mongoMsgSection = "{ SectionSingle msg: "
 // no OP_MSG, whose body section does not read as a command, whose command's
 // value does not read, or whose command or collection holds a sealed value
 // (sealedMark).
-func mongoRecordedSummary(reqs []MongoRequest) (string, bool) {
+func mongoRecordedSummary(reqs []MongoRequest) (string, bool, bool) {
 	if len(reqs) == 0 {
-		return "", false
+		return "", false, false
 	}
 	// A request that is no OP_MSG (or a nil one) is a nil msg.
 	msg, _ := reqs[0].Message.(*MongoOpMessage)
 	if msg == nil {
-		return "", false
+		return "", false, false
 	}
 	for _, sec := range msg.Sections {
 		body, ok := strings.CutPrefix(sec, mongoMsgSection)
@@ -121,29 +148,29 @@ func mongoRecordedSummary(reqs []MongoRequest) (string, bool) {
 		// neither the document's "{" nor a name.
 		dec := json.NewDecoder(strings.NewReader(body))
 		if open, _ := dec.Token(); open != json.Delim('{') {
-			return "", false
+			return "", false, strings.Contains(body, sealedMark)
 		}
 		key, _ := dec.Token()
 		cmd, _ := key.(string)
 		if cmd == "" {
-			return "", false
+			return "", false, strings.Contains(body, sealedMark)
 		}
 		// A value that does not read (a sealed value written bare) may
 		// be the collection's name.
 		value, err := dec.Token()
 		if err != nil {
-			return "", false
+			return "", false, strings.Contains(body, sealedMark)
 		}
 		coll, _ := value.(string)
 		if strings.Contains(cmd, sealedMark) || strings.Contains(coll, sealedMark) {
-			return "", false
+			return "", false, true
 		}
 		if coll != "" && coll != "$cmd" {
-			return cmd + " on " + coll, true
+			return cmd + " on " + coll, true, false
 		}
-		return cmd, true
+		return cmd, true, false
 	}
-	return "", false
+	return "", false, false
 }
 
 // recordedKindOf is the kind of the mocks that record a call of protocol, as

@@ -3,6 +3,8 @@ package models
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sync/atomic"
 	"testing"
 )
 
@@ -173,42 +175,63 @@ func TestNeedsSetRecordedOnlyWhenNothingSaysTheShape(t *testing.T) {
 	}
 }
 
-// onDiskSource is a mock file holding one recording, which it reads back, or
-// fails to with err.
-type onDiskSource struct {
-	recorded *Mock
-	err      error
-}
-
-func (s onDiskSource) LoadPayload(context.Context, PayloadAt) (*Mock, error) {
-	if s.err != nil {
-		return nil, s.err
-	}
-	return s.recorded.DeepCopy(), nil
-}
-func (onDiskSource) SetPayloadMutator(PayloadMutator) {}
-func (onDiskSource) PayloadMutator() PayloadMutator   { return nil }
-
-// A recording whose payload a read left on disk is read from its payload
-// read back; one whose payload cannot be read back is not read.
+// A plaintext recording whose payload LeavePayloadOnDisk left on disk keeps
+// its short call shape in memory (zero LoadPayload calls); a sealed recording
+// with a PayloadMutator reads back through LoadPayload and returns unread when
+// the file cannot be read back.
 func TestRecordedCallOfReadsAPayloadLeftOnDisk(t *testing.T) {
+	wantPlain := RecordedCall{Kind: HTTP, Shape: CallShape("HTTP", "GET /api/tick"), Read: true}
+	for _, c := range []struct {
+		name string
+		err  error
+	}{
+		{"plain cached", nil},
+		{"plain cached despite replaced file", ErrPayloadFileReplaced},
+		{"plain cached despite unreadable file", errors.New("the file is cut")},
+	} {
+		recorded := shapeHTTPMock("GET", "http://clock:80/api/tick", nil)
+		src := &countingOnDiskSource{recorded: recorded, err: c.err}
+		m := recorded.DeepCopy()
+		m.LeavePayloadOnDisk(src, PayloadAt{Name: "tick"})
+		if m.Spec.HTTPReq != nil {
+			t.Fatalf("%s: the mock kept its payload in memory", c.name)
+		}
+		if got := RecordedCallOf(m); got != wantPlain {
+			t.Errorf("%s: RecordedCallOf = %+v; want %+v", c.name, got, wantPlain)
+		}
+		if got := src.loads.Load(); got != 0 {
+			t.Errorf("%s: LoadPayload calls = %d; want 0", c.name, got)
+		}
+	}
+
 	for _, c := range []struct {
 		name string
 		err  error
 		want RecordedCall
 	}{
-		{"read back", nil, RecordedCall{Kind: HTTP, Shape: CallShape("HTTP", "GET /api/tick"), Read: true}},
-		{"file replaced", ErrPayloadFileReplaced, RecordedCall{Kind: HTTP}},
-		{"unreadable", errors.New("the file is cut"), RecordedCall{Kind: HTTP}},
+		{"sealed decrypted read back", nil, wantPlain},
+		{"sealed file replaced", ErrPayloadFileReplaced, RecordedCall{Kind: HTTP}},
+		{"sealed unreadable", errors.New("the file is cut"), RecordedCall{Kind: HTTP}},
 	} {
-		recorded := shapeHTTPMock("GET", "http://clock:80/api/tick", nil)
+		recorded := shapeHTTPMock("GET", "http://clock:80/api/ENC:t:k:dGljaw", nil)
+		src := &countingOnDiskSource{
+			recorded: recorded,
+			err:      c.err,
+			mutator: func(_ context.Context, mk *Mock) error {
+				mk.Spec.HTTPReq.URL = "http://clock:80/api/tick"
+				return nil
+			},
+		}
 		m := recorded.DeepCopy()
-		m.LeavePayloadOnDisk(onDiskSource{recorded: recorded, err: c.err}, PayloadAt{Name: "tick"})
+		m.LeavePayloadOnDisk(src, PayloadAt{Name: "tick"})
 		if m.Spec.HTTPReq != nil {
 			t.Fatalf("%s: the mock kept its payload in memory", c.name)
 		}
 		if got := RecordedCallOf(m); got != c.want {
 			t.Errorf("%s: RecordedCallOf = %+v; want %+v", c.name, got, c.want)
+		}
+		if got := src.loads.Load(); got != 1 {
+			t.Errorf("%s: LoadPayload calls = %d; want 1", c.name, got)
 		}
 	}
 }
@@ -229,5 +252,130 @@ func TestSameCallShapeHolesEitherSide(t *testing.T) {
 		if got := sameCallShape(c.a, c.b); got != c.want {
 			t.Errorf("sameCallShape(%q, %q) = %v; want %v", c.a, c.b, got, c.want)
 		}
+	}
+}
+
+type countingOnDiskSource struct {
+	recorded *Mock
+	err      error
+	mutator  PayloadMutator
+	loads    atomic.Int64
+}
+
+func (s *countingOnDiskSource) LoadPayload(ctx context.Context, _ PayloadAt) (*Mock, error) {
+	s.loads.Add(1)
+	if s.err != nil {
+		return nil, s.err
+	}
+	cp := s.recorded.DeepCopy()
+	if s.mutator != nil {
+		if err := s.mutator(ctx, cp); err != nil {
+			return nil, err
+		}
+	}
+	return cp, nil
+}
+func (s *countingOnDiskSource) SetPayloadMutator(m PayloadMutator) { s.mutator = m }
+func (s *countingOnDiskSource) PayloadMutator() PayloadMutator     { return s.mutator }
+
+// TestRecordedCallOfOnDiskZeroLoadPayloadFor30k verifies that calling
+// RecordedCallOf across 30,000 SQS/HTTP and MongoDB mocks left on disk
+// performs 0 LoadPayload calls (down from 30,000), while preserving exact
+// shapes (including DeclaredPathPlaces) and still decrypting sealed (ENC:)
+// payloads when a PayloadMutator is registered.
+func TestRecordedCallOfOnDiskZeroLoadPayloadFor30k(t *testing.T) {
+	const n = 30000
+	sqsTemplate := shapeHTTPMock("POST", "/", nil)
+	sqsTemplate.Spec.HTTPReq.Header = map[string]string{"X-Amz-Target": "AmazonSQS.SendMessage"}
+	src := &countingOnDiskSource{recorded: sqsTemplate}
+
+	wantSQS := RecordedCall{Kind: HTTP, Shape: CallShape("HTTP", "POST /"), Read: true}
+	mocks := make([]*Mock, n)
+	for i := 0; i < n; i++ {
+		m := sqsTemplate.DeepCopy()
+		m.Name = fmt.Sprintf("mock-%d", i+1)
+		m.LeavePayloadOnDisk(src, PayloadAt{Name: m.Name})
+		mocks[i] = m
+	}
+
+	for i, m := range mocks {
+		if got := RecordedCallOf(m); got != wantSQS {
+			t.Fatalf("mock[%d]: RecordedCallOf = %+v, want %+v", i, got, wantSQS)
+		}
+	}
+	if got := src.loads.Load(); got != 0 {
+		t.Fatalf("30,000 on-disk SQS/HTTP mocks triggered %d LoadPayload calls, want 0", got)
+	}
+
+	// HTTP mock with DeclaredPathPlaces + MongoDB OP_MSG mock: 0 LoadPayload calls.
+	httpVarRec := shapeHTTPMock("GET", "http://users/u/alice", MockVariables{"user": {Bind: "url.path[1]"}})
+	httpVarSrc := &countingOnDiskSource{recorded: httpVarRec}
+	httpVar := httpVarRec.DeepCopy()
+	httpVar.LeavePayloadOnDisk(httpVarSrc, PayloadAt{Name: "u1"})
+	wantHTTPVar := RecordedCall{Kind: HTTP, Shape: "GET /u/{}", Read: true}
+	if got := RecordedCallOf(httpVar); got != wantHTTPVar {
+		t.Fatalf("http var on-disk RecordedCallOf = %+v, want %+v", got, wantHTTPVar)
+	}
+	if got := httpVarSrc.loads.Load(); got != 0 {
+		t.Fatalf("http var on-disk LoadPayload calls = %d, want 0", got)
+	}
+
+	mongoRec := mongoMock(`{ SectionSingle msg: {"delete":"sessions","$db":"api"} }`)
+	mongoSrc := &countingOnDiskSource{recorded: mongoRec}
+	mm := mongoRec.DeepCopy()
+	mm.LeavePayloadOnDisk(mongoSrc, PayloadAt{Name: "m1"})
+	wantMongo := RecordedCall{Kind: Mongo, Shape: "delete on sessions", Read: true}
+	if got := RecordedCallOf(mm); got != wantMongo {
+		t.Fatalf("mongo on-disk RecordedCallOf = %+v, want %+v", got, wantMongo)
+	}
+	if got := mongoSrc.loads.Load(); got != 0 {
+		t.Fatalf("mongo on-disk LoadPayload calls = %d, want 0", got)
+	}
+
+	// Sealed HTTP mock: 0 LoadPayload calls with nil mutator (Read=false),
+	// decrypts via LoadPayload when Enterprise PayloadMutator is registered.
+	sealedRec := shapeHTTPMock("GET", "http://clock:80/api/ENC:t:k:dGljaw", nil)
+	sealedSrc := &countingOnDiskSource{recorded: sealedRec}
+	sm := sealedRec.DeepCopy()
+	sm.LeavePayloadOnDisk(sealedSrc, PayloadAt{Name: "s1"})
+	if got := RecordedCallOf(sm); got != (RecordedCall{Kind: HTTP}) {
+		t.Fatalf("sealed nil-mutator RecordedCallOf = %+v, want unread", got)
+	}
+	if got := sealedSrc.loads.Load(); got != 0 {
+		t.Fatalf("sealed nil-mutator LoadPayload calls = %d, want 0", got)
+	}
+	sealedSrc.SetPayloadMutator(func(_ context.Context, mk *Mock) error {
+		mk.Spec.HTTPReq.URL = "http://clock:80/api/tick"
+		return nil
+	})
+	wantDecrypted := RecordedCall{Kind: HTTP, Shape: CallShape("HTTP", "GET /api/tick"), Read: true}
+	if got := RecordedCallOf(sm); got != wantDecrypted {
+		t.Fatalf("sealed with mutator RecordedCallOf = %+v, want %+v", got, wantDecrypted)
+	}
+	if got := sealedSrc.loads.Load(); got != 1 {
+		t.Fatalf("sealed with mutator LoadPayload calls = %d, want 1", got)
+	}
+
+	// Sealed MongoDB mock: 0 LoadPayload calls with nil mutator (Read=false),
+	// decrypts via LoadPayload when PayloadMutator is registered.
+	sealedMongoRec := mongoMock(`{ SectionSingle msg: {"delete":"ENC:t:k:c2Vzc2lvbnM","$db":"api"} }`)
+	sealedMongoSrc := &countingOnDiskSource{recorded: sealedMongoRec}
+	smm := sealedMongoRec.DeepCopy()
+	smm.LeavePayloadOnDisk(sealedMongoSrc, PayloadAt{Name: "sm1"})
+	if got := RecordedCallOf(smm); got != (RecordedCall{Kind: Mongo}) {
+		t.Fatalf("sealed mongo nil-mutator RecordedCallOf = %+v, want unread", got)
+	}
+	if got := sealedMongoSrc.loads.Load(); got != 0 {
+		t.Fatalf("sealed mongo nil-mutator LoadPayload calls = %d, want 0", got)
+	}
+	sealedMongoSrc.SetPayloadMutator(func(_ context.Context, mk *Mock) error {
+		mk.Spec.MongoRequests[0].Message = &MongoOpMessage{Sections: []string{`{ SectionSingle msg: {"delete":"sessions","$db":"api"} }`}}
+		return nil
+	})
+	if got := RecordedCallOf(smm); got != wantMongo {
+		t.Fatalf("sealed mongo with mutator RecordedCallOf = %+v, want %+v", got, wantMongo)
+	}
+	if got := sealedMongoSrc.loads.Load(); got != 1 {
+		t.Fatalf("sealed mongo with mutator LoadPayload calls = %d, want 1", got)
 	}
 }
