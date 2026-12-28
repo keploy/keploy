@@ -1,64 +1,360 @@
 package integrations
 
 import (
+	"container/heap"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
 	"math"
+	"math/bits"
 	"sort"
+	"sync"
 	"sync/atomic"
+	"time"
+
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 )
 
+const (
+	shapeBucketRankBuildMaxRetries = 3
+	shapeBucketDateQuarterSeconds  = 900
+	shapeBucketPartitionMaxBytes   = 256 << 10
+	shapeBucketRankPlanMaxEntries  = 16
+	shapeBucketRankPlanMaxBytes    = 256 << 10
+)
+
+var errShapeBucketRankBuildFailed = errors.New("shape bucket rank build failed")
+
 // ShapeBucketClaimStatus reports the outcome of a caller's tryClaim callback
-// in ClaimNextOrdered.
+// in ClaimNextOrdered and ClaimNextOrderedDetailed.
+//
+// Authoritative store-claim contract:
+//   - Return ShapeBucketClaimWon ONLY AFTER the store's authoritative claim or
+//     consumption mark has succeeded. Never return Won before the store claim.
+//   - Return ShapeBucketClaimAlreadySpent ONLY for a final authoritative spent
+//     state in the store. For a transient claim in progress by another caller,
+//     return ShapeBucketClaimSkipCaller so the recording is not permanently
+//     marked spent.
+//   - If a previously claimed recording is later released by the store (e.g. at
+//     request-send cut-off or on rollback), call idx.ReleaseClaimed(recIdx).
 type ShapeBucketClaimStatus uint8
 
 const (
-	// ShapeBucketClaimWon means this caller claimed and consumed recIdx;
-	// marks the entry spent in the cursor bitset and advances headIdx.
+	// ShapeBucketClaimWon means this caller authoritatively claimed and consumed
+	// recIdx in the store; marks recIdx spent in the index-wide spent bitset.
 	ShapeBucketClaimWon ShapeBucketClaimStatus = iota
 	// ShapeBucketClaimWonKeepUnspent means this caller matched recIdx for a
-	// non-consuming/repeatable read; returns won=true WITHOUT marking spentBits
-	// so later callers may reuse the same recording.
+	// non-consuming or repeatable read; returns won=true WITHOUT marking recIdx
+	// spent so concurrent and later callers may reuse the same recording.
 	ShapeBucketClaimWonKeepUnspent
 	// ShapeBucketClaimAlreadySpent means another caller or prior request already
-	// spent recIdx globally; marks spent, advances cursor, and continues.
+	// spent recIdx authoritatively in the store; marks recIdx spent and continues.
 	ShapeBucketClaimAlreadySpent
 	// ShapeBucketClaimSkipCaller means recIdx did not fit this caller's extra
-	// predicate (e.g. unconsumable or transient error); leaves entry unspent
-	// for other callers and continues scanning without advancing headIdx.
+	// predicate (or was transiently held in the store); leaves recIdx unspent for
+	// other callers and continues scanning.
 	ShapeBucketClaimSkipCaller
-	// ShapeBucketClaimStop stops ClaimNextOrdered immediately without marking
-	// recIdx spent.
+	// ShapeBucketClaimStop stops scanning immediately without marking recIdx spent.
 	ShapeBucketClaimStop
 )
 
-// shapeBucketRankKey is a pure value key (zero pointers, zero raw live dates)
-// for a Layer-2 date-ordered giant-bucket claim entry.
-type shapeBucketRankKey struct {
-	bucketSig          [32]byte
-	liveDateHash       uint64
-	liveDayUTC         int32
-	appZoneKey         string
-	loginHash          uint64
-	curPause           int16
-	hasCurPause        bool
-	presentPauseOnly   bool
-	excludeOut         bool
-	rejectDateMismatch bool
+// ShapeBucketClaimOutcome distinguishes every terminal result of
+// ClaimNextOrderedDetailed so callers never conflate "busy", "all spent",
+// "stopped", "skipped", and "not usable" with "never recorded".
+type ShapeBucketClaimOutcome uint8
+
+const (
+	ShapeBucketClaimOutcomeWon ShapeBucketClaimOutcome = iota
+	ShapeBucketClaimOutcomeNoCandidates
+	ShapeBucketClaimOutcomeAllSpent
+	ShapeBucketClaimOutcomeStopped
+	ShapeBucketClaimOutcomeBusy
+	ShapeBucketClaimOutcomeSkippedAll
+	ShapeBucketClaimOutcomeNotUsable
+)
+
+// ShapeBucketClaimOpts configures ClaimNextOrderedDetailed behavior.
+type ShapeBucketClaimOpts struct {
+	// RepeatableRead marks a read call that may share/repeat recordings across
+	// concurrent callers. When true, ClaimNextOrderedDetailed takes NO in-flight
+	// exclusivity and writes NO spent marks so concurrent callers of the same
+	// repeatable read all evaluate and receive the best-ranked recording.
+	RepeatableRead bool
 }
 
-type shapeBucketRankEntry struct {
-	ordered      []uint32 // recIdxs sorted in (login -> DateZoneRank -> pause -> recIdx) order
-	headIdx      atomic.Int64
+// ShapeBucketClaimResult holds the structured outcome of
+// ClaimNextOrderedDetailed.
+type ShapeBucketClaimResult struct {
+	Won     bool
+	RecIdx  uint32
+	Outcome ShapeBucketClaimOutcome
+}
+
+// shapeBucketRankKey is a pure value key (zero pointers) used inside
+// idx.rankEntries for the index-wide claim state sentinel, static bucket
+// partitions, and compact ranked date plans.
+type shapeBucketRankKey struct {
+	kind             uint8 // 0=rankPlan, 1=indexState, 2=bucketPartition
+	bucketSig        [32]byte
+	liveDateHash     uint64
+	liveDayUTC       int32
+	nowQuarter       int64
+	appZoneKey       string
+	loginHash        uint64
+	curPause         int16
+	hasCurPause      bool
+	presentPauseOnly bool
+	excludeOut       bool
+}
+
+const (
+	shapeBucketRankKeyPlan      uint8 = 0
+	shapeBucketRankKeyState     uint8 = 1
+	shapeBucketRankKeyPartition uint8 = 2
+)
+
+// shapeBucketIndexClaimState holds the SINGLE index-wide spent and in-flight
+// bitsets (indexed by recIdx) plus a broadcast wakeup signal. Keeping spent
+// state once per index ensures that rank-plan evictions or multiple rank keys
+// never lose spent marks or hand out a consumed recording twice.
+type shapeBucketIndexClaimState struct {
 	spentBits    []atomic.Uint64
 	inFlightBits []atomic.Uint64
+
+	waitMu sync.Mutex
+	waitCh chan struct{}
+}
+
+func newShapeBucketIndexClaimState(numRecs int) *shapeBucketIndexClaimState {
+	words := (numRecs + 63) / 64
+	return &shapeBucketIndexClaimState{
+		spentBits:    make([]atomic.Uint64, words),
+		inFlightBits: make([]atomic.Uint64, words),
+		waitCh:       make(chan struct{}),
+	}
+}
+
+func (st *shapeBucketIndexClaimState) isSpent(ri uint32) bool {
+	w := int(ri >> 6)
+	if w >= len(st.spentBits) {
+		return false
+	}
+	bit := uint64(1) << uint(ri&63)
+	return st.spentBits[w].Load()&bit != 0
+}
+
+func (st *shapeBucketIndexClaimState) markSpent(ri uint32) {
+	w := int(ri >> 6)
+	if w >= len(st.spentBits) {
+		return
+	}
+	bit := uint64(1) << uint(ri&63)
+	for {
+		old := st.spentBits[w].Load()
+		if old&bit != 0 {
+			return
+		}
+		if st.spentBits[w].CompareAndSwap(old, old|bit) {
+			return
+		}
+	}
+}
+
+func (st *shapeBucketIndexClaimState) clearSpent(ri uint32) {
+	w := int(ri >> 6)
+	if w >= len(st.spentBits) {
+		return
+	}
+	bit := uint64(1) << uint(ri&63)
+	for {
+		old := st.spentBits[w].Load()
+		if old&bit == 0 {
+			return
+		}
+		if st.spentBits[w].CompareAndSwap(old, old&^bit) {
+			return
+		}
+	}
+}
+
+func (st *shapeBucketIndexClaimState) tryAcquireInFlight(ri uint32) bool {
+	w := int(ri >> 6)
+	if w >= len(st.inFlightBits) {
+		return false
+	}
+	bit := uint64(1) << uint(ri&63)
+	for {
+		old := st.inFlightBits[w].Load()
+		if old&bit != 0 {
+			return false
+		}
+		if st.inFlightBits[w].CompareAndSwap(old, old|bit) {
+			return true
+		}
+	}
+}
+
+func (st *shapeBucketIndexClaimState) releaseInFlight(ri uint32) {
+	w := int(ri >> 6)
+	if w >= len(st.inFlightBits) {
+		return
+	}
+	bit := uint64(1) << uint(ri&63)
+	for {
+		old := st.inFlightBits[w].Load()
+		if old&bit == 0 {
+			return
+		}
+		if st.inFlightBits[w].CompareAndSwap(old, old&^bit) {
+			st.notifyWaiters()
+			return
+		}
+	}
+}
+
+func (st *shapeBucketIndexClaimState) waitSignal() <-chan struct{} {
+	st.waitMu.Lock()
+	ch := st.waitCh
+	st.waitMu.Unlock()
+	return ch
+}
+
+func (st *shapeBucketIndexClaimState) notifyWaiters() {
+	st.waitMu.Lock()
+	old := st.waitCh
+	st.waitCh = make(chan struct{})
+	st.waitMu.Unlock()
+	close(old)
+}
+
+// shapeBucketDateProfile represents one distinct (recorded date tuple,
+// recording clock 15-minute bucket) group inside a static bucket partition.
+// Date zone ranking evaluates ClockDateZoneRank ONCE per distinct profile
+// instead of once per recording and caller.
+type shapeBucketDateProfile struct {
+	dates        []ShapeBucketParsedDate
+	recAtSample  time.Time
+	recAtQuarter int64
+	hasRecAt     bool
+}
+
+// shapeBucketLeafGroup holds all recordings in one static bucket that share the
+// same (loginHash, dateProfileIdx, pauseIdx, isOutside) tuple, in ascending
+// recorded order (recIdx).
+type shapeBucketLeafGroup struct {
+	loginHash      uint64
+	dateProfileIdx int32
+	pauseIdx       int16
+	isOutside      bool
+	recIdxs        []uint32
+	minUnspent     atomic.Int64 // monotonically advances past permanently spent prefix
+}
+
+func (lg *shapeBucketLeafGroup) firstUnspentPos(st *shapeBucketIndexClaimState) int {
+	n := len(lg.recIdxs)
+	start := int(lg.minUnspent.Load())
+	if start >= n {
+		return n
+	}
+	pos := start
+	for pos < n && st.isSpent(lg.recIdxs[pos]) {
+		pos++
+	}
+	if pos > start {
+		for {
+			cur := int(lg.minUnspent.Load())
+			if cur >= pos {
+				break
+			}
+			if lg.minUnspent.CompareAndSwap(int64(cur), int64(pos)) {
+				break
+			}
+		}
+	}
+	return pos
+}
+
+// shapeBucketPartition is built ONCE per bucketSig (independent of live date,
+// replay clock, app zone, login, or current pause). Every recording in the
+// bucket appears in exactly one leaf group.
+type shapeBucketPartition struct {
+	dateProfiles []shapeBucketDateProfile
+	leaves       []shapeBucketLeafGroup
+	byLogin      map[uint64][]int
+	unknownLogin []int
+	otherLogins  []int
+	estBytes     int64
+}
+
+type shapeBucketRankedLeaf struct {
+	leafIdx int32
+	tierKey uint8 // packed (loginTier:2 | dateZoneRank:2 | equalDateTie:1 | pauseTier:1)
+}
+
+// shapeBucketRankEntry is stored in idx.rankEntries. Depending on the key kind
+// it holds either the index-wide claim state, a static bucket partition, or a
+// compact ranked leaf plan.
+type shapeBucketRankEntry struct {
+	state       *shapeBucketIndexClaimState
+	partition   *shapeBucketPartition
+	rankedLeafs []shapeBucketRankedLeaf
+	estBytes    int64
 }
 
 type shapeBucketRankCall struct {
 	done  chan struct{}
 	entry *shapeBucketRankEntry
+	err   error
 }
 
-func (idx *ShapeBucketIndex) buildRankEntryCandidates(liveSlots []ShapeBucketSlot, opts ShapeBucketQueryOpts) []uint32 {
+// shapeBucketDateRankEvalCount is incremented each time distinct-date ranking
+// invokes ClockDateZoneRankParsed. Exposed to same-package tests to verify
+// O(distinct dates) evaluation rather than O(recordings * callers).
+var shapeBucketDateRankEvalCount atomic.Int64
+
+func (idx *ShapeBucketIndex) getOrInitClaimState() *shapeBucketIndexClaimState {
+	rk := shapeBucketRankKey{kind: shapeBucketRankKeyState}
+	idx.rankMu.Lock()
+	if idx.rankEntries != nil {
+		if e, ok := idx.rankEntries[rk]; ok && e != nil && e.state != nil {
+			idx.rankMu.Unlock()
+			return e.state
+		}
+	} else {
+		idx.rankEntries = make(map[shapeBucketRankKey]*shapeBucketRankEntry, 8)
+	}
+	st := newShapeBucketIndexClaimState(idx.NumRecs)
+	idx.rankEntries[rk] = &shapeBucketRankEntry{state: st}
+	idx.rankMu.Unlock()
+	return st
+}
+
+// ReleaseClaimed clears recIdx's spent mark in idx's index-wide claim state,
+// rewinds cached leaf prefixes so recIdx can be offered again, and wakes any
+// waiting callers. Call this if the store later gives back a claimed recording
+// (for example on request-send cut-off or claim rollback).
+func (idx *ShapeBucketIndex) ReleaseClaimed(recIdx uint32) {
+	if idx == nil || int(recIdx) >= idx.NumRecs {
+		return
+	}
+	st := idx.getOrInitClaimState()
+	st.clearSpent(recIdx)
+
+	idx.rankMu.Lock()
+	for rk, e := range idx.rankEntries {
+		if rk.kind != shapeBucketRankKeyPartition || e == nil || e.partition == nil {
+			continue
+		}
+		for i := range e.partition.leaves {
+			e.partition.leaves[i].minUnspent.Store(0)
+		}
+	}
+	idx.rankMu.Unlock()
+	st.notifyWaiters()
+}
+
+func (idx *ShapeBucketIndex) narrowBucketCandidates(liveSlots []ShapeBucketSlot) []uint32 {
 	type matchedRange struct {
 		recIdxs []uint32
 	}
@@ -82,166 +378,686 @@ func (idx *ShapeBucketIndex) buildRankEntryCandidates(liveSlots []ShapeBucketSlo
 			if len(idx.undecidedRecs) == 0 {
 				return nil
 			}
-			return idx.filterVisibleRecs(idx.undecidedRecs, opts)
+			out := make([]uint32, len(idx.undecidedRecs))
+			copy(out, idx.undecidedRecs)
+			return out
 		}
 		ranges = append(ranges, matchedRange{recIdxs: pi.recIdxs[lo:hi]})
 	}
 
-	var cur []uint32
 	if len(ranges) == 0 {
-		cur = make([]uint32, 0, idx.NumRecs)
+		out := make([]uint32, idx.NumRecs)
 		for i := 0; i < idx.NumRecs; i++ {
-			if !idx.recMatchesOpts(uint32(i), opts) {
-				continue
-			}
-			cur = append(cur, uint32(i))
+			out[i] = uint32(i)
 		}
-	} else {
-		sort.Slice(ranges, func(i, j int) bool {
-			return len(ranges[i].recIdxs) < len(ranges[j].recIdxs)
-		})
-		cur = ranges[0].recIdxs
-		for ri := 1; ri < len(ranges) && len(cur) > 0; ri++ {
-			cur = intersectSortedUint32(cur, ranges[ri].recIdxs)
-		}
-		if len(idx.undecidedRecs) > 0 {
-			cur = unionSortedUint32(cur, idx.undecidedRecs)
-		}
-		if opts.ExcludeOutside || (opts.PresentPauseOnly && opts.HasCurPause && opts.CurPause >= 0) {
-			cur = idx.filterVisibleRecs(cur, opts)
-		}
-		cp := make([]uint32, len(cur))
-		copy(cp, cur)
-		cur = cp
+		return out
 	}
-	liveDates := idx.parseLiveDates(liveSlots)
-	cur = idx.filterDateMismatches(cur, liveDates, opts)
-	idx.sortCandidatesInPlace(cur, liveDates, opts)
-	return cur
+	sort.Slice(ranges, func(i, j int) bool {
+		return len(ranges[i].recIdxs) < len(ranges[j].recIdxs)
+	})
+	cur := ranges[0].recIdxs
+	for ri := 1; ri < len(ranges) && len(cur) > 0; ri++ {
+		cur = intersectSortedUint32(cur, ranges[ri].recIdxs)
+	}
+	if len(idx.undecidedRecs) > 0 {
+		cur = unionSortedUint32(cur, idx.undecidedRecs)
+	}
+	out := make([]uint32, len(cur))
+	copy(out, cur)
+	return out
 }
 
-func (idx *ShapeBucketIndex) getOrBuildRankEntry(
+func (idx *ShapeBucketIndex) buildBucketPartition(liveSlots []ShapeBucketSlot) *shapeBucketPartition {
+	cands := idx.narrowBucketCandidates(liveSlots)
+	part := &shapeBucketPartition{}
+	if len(cands) == 0 {
+		return part
+	}
+
+	numDateSlots := len(idx.dateSlots)
+
+	type singleDateKey struct {
+		hasRecAt     bool
+		recAtQuarter int64
+		kind         uint8
+		fmtTag       uint8
+		dayEpoch     int32
+	}
+	var singleDateMap map[singleDateKey]int32
+	var multiDateMap map[[32]byte]int32
+	if numDateSlots == 1 {
+		singleDateMap = make(map[singleDateKey]int32, 16)
+	} else if numDateSlots > 1 {
+		multiDateMap = make(map[[32]byte]int32, 16)
+	} else {
+		part.dateProfiles = []shapeBucketDateProfile{{}}
+	}
+
+	type leafKey struct {
+		loginHash      uint64
+		dateProfileIdx int32
+		pauseIdx       int16
+		isOutside      bool
+	}
+	leafMap := make(map[leafKey]int, 16)
+
+	var hashBuf []byte
+	if numDateSlots > 1 {
+		hashBuf = make([]byte, 9+numDateSlots*6)
+	}
+
+	for _, ri := range cands {
+		if int(ri) >= len(idx.recs) {
+			continue
+		}
+		meta := idx.recs[ri]
+
+		dpIdx := int32(0)
+		if numDateSlots > 0 {
+			recAt := idx.RecRecordedAt(ri)
+			hasRecAt := !recAt.IsZero()
+			recQ := int64(0)
+			if hasRecAt {
+				recQ = recAt.UTC().Unix() / shapeBucketDateQuarterSeconds
+			}
+			if numDateSlots == 1 {
+				var rd ShapeBucketParsedDate
+				if int(ri) < len(idx.dateSlots[0]) {
+					rd = idx.dateSlots[0][ri]
+				}
+				dk := singleDateKey{
+					hasRecAt:     hasRecAt,
+					recAtQuarter: recQ,
+					kind:         rd.Kind,
+					fmtTag:       rd.FormatTag,
+					dayEpoch:     rd.DayEpoch,
+				}
+				if existing, ok := singleDateMap[dk]; ok {
+					dpIdx = existing
+				} else {
+					dpIdx = int32(len(part.dateProfiles))
+					singleDateMap[dk] = dpIdx
+					part.dateProfiles = append(part.dateProfiles, shapeBucketDateProfile{
+						dates:        []ShapeBucketParsedDate{rd},
+						recAtSample:  recAt,
+						recAtQuarter: recQ,
+						hasRecAt:     hasRecAt,
+					})
+				}
+			} else {
+				if hasRecAt {
+					hashBuf[0] = 1
+				} else {
+					hashBuf[0] = 0
+				}
+				binary.LittleEndian.PutUint64(hashBuf[1:9], uint64(recQ))
+				off := 9
+				for ord := 0; ord < numDateSlots; ord++ {
+					var rd ShapeBucketParsedDate
+					if int(ri) < len(idx.dateSlots[ord]) {
+						rd = idx.dateSlots[ord][ri]
+					}
+					hashBuf[off] = rd.Kind
+					hashBuf[off+1] = rd.FormatTag
+					binary.LittleEndian.PutUint32(hashBuf[off+2:off+6], uint32(rd.DayEpoch))
+					off += 6
+				}
+				sum := sha256.Sum256(hashBuf)
+				if existing, ok := multiDateMap[sum]; ok {
+					dpIdx = existing
+				} else {
+					dpIdx = int32(len(part.dateProfiles))
+					multiDateMap[sum] = dpIdx
+					ds := make([]ShapeBucketParsedDate, numDateSlots)
+					for ord := 0; ord < numDateSlots; ord++ {
+						if int(ri) < len(idx.dateSlots[ord]) {
+							ds[ord] = idx.dateSlots[ord][ri]
+						}
+					}
+					part.dateProfiles = append(part.dateProfiles, shapeBucketDateProfile{
+						dates:        ds,
+						recAtSample:  recAt,
+						recAtQuarter: recQ,
+						hasRecAt:     hasRecAt,
+					})
+				}
+			}
+		}
+
+		lk := leafKey{
+			loginHash:      meta.LoginHash,
+			dateProfileIdx: dpIdx,
+			pauseIdx:       meta.PauseIdx,
+			isOutside:      meta.Flags&ShapeBucketRecOutside != 0,
+		}
+		lIdx, ok := leafMap[lk]
+		if !ok {
+			lIdx = len(part.leaves)
+			leafMap[lk] = lIdx
+			part.leaves = append(part.leaves, shapeBucketLeafGroup{
+				loginHash:      meta.LoginHash,
+				dateProfileIdx: dpIdx,
+				pauseIdx:       meta.PauseIdx,
+				isOutside:      lk.isOutside,
+			})
+		}
+		part.leaves[lIdx].recIdxs = append(part.leaves[lIdx].recIdxs, ri)
+	}
+
+	est := int64(128) + int64(len(part.dateProfiles))*(48+int64(numDateSlots)*12)
+	part.byLogin = make(map[uint64][]int)
+	for i := range part.leaves {
+		part.leaves[i].recIdxs = clipUint32(part.leaves[i].recIdxs)
+		est += 48 + int64(len(part.leaves[i].recIdxs))*4
+		lh := part.leaves[i].loginHash
+		if lh == 0 {
+			part.unknownLogin = append(part.unknownLogin, i)
+		} else {
+			part.byLogin[lh] = append(part.byLogin[lh], i)
+			part.otherLogins = append(part.otherLogins, i)
+		}
+	}
+	est += int64(len(part.unknownLogin)+len(part.otherLogins)) * 8
+	part.estBytes = est
+	return part
+}
+
+func (idx *ShapeBucketIndex) getOrBuildBucketPartition(
 	ctx context.Context,
 	bucketSig [32]byte,
 	liveSlots []ShapeBucketSlot,
 	opts ShapeBucketQueryOpts,
-) (*shapeBucketRankEntry, error) {
-	liveDates := idx.parseLiveDates(liveSlots)
+) (*shapeBucketPartition, error) {
+	rk := shapeBucketRankKey{
+		kind:      shapeBucketRankKeyPartition,
+		bucketSig: bucketSig,
+	}
+
+	for attempt := 0; attempt <= shapeBucketRankBuildMaxRetries; attempt++ {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		idx.rankMu.Lock()
+		if e, ok := idx.rankEntries[rk]; ok && e != nil && e.partition != nil {
+			idx.rankMu.Unlock()
+			return e.partition, nil
+		}
+		if inFlight, ok := idx.rankInFlight[rk]; ok {
+			idx.rankMu.Unlock()
+			if opts.Stats != nil {
+				opts.Stats.SingleflightWaits.Add(1)
+			}
+			if ctx != nil {
+				select {
+				case <-inFlight.done:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			} else {
+				<-inFlight.done
+			}
+			if inFlight.entry != nil && inFlight.entry.partition != nil && inFlight.err == nil {
+				return inFlight.entry.partition, nil
+			}
+			// Leader failed or panicked (L3): retry so a healthy waiter can lead.
+			continue
+		}
+		call := &shapeBucketRankCall{done: make(chan struct{})}
+		if idx.rankInFlight == nil {
+			idx.rankInFlight = make(map[shapeBucketRankKey]*shapeBucketRankCall, 4)
+		}
+		idx.rankInFlight[rk] = call
+		idx.rankMu.Unlock()
+
+		published := false
+		func() {
+			defer func() {
+				if !published {
+					idx.rankMu.Lock()
+					if idx.rankInFlight[rk] == call {
+						delete(idx.rankInFlight, rk)
+					}
+					call.err = errShapeBucketRankBuildFailed
+					idx.rankMu.Unlock()
+					close(call.done)
+				}
+			}()
+			if opts.Stats != nil {
+				opts.Stats.RankPasses.Add(1)
+			}
+			part := idx.buildBucketPartition(liveSlots)
+			entry := &shapeBucketRankEntry{
+				partition: part,
+				estBytes:  part.estBytes,
+			}
+
+			idx.rankMu.Lock()
+			if idx.rankEntries == nil {
+				idx.rankEntries = make(map[shapeBucketRankKey]*shapeBucketRankEntry, 8)
+			}
+			idx.evictRankEntriesLocked(shapeBucketRankKeyPartition, entry.estBytes)
+			idx.rankEntries[rk] = entry
+			idx.rankOrder = append(idx.rankOrder, rk)
+			idx.rankBytes += entry.estBytes
+			call.entry = entry
+			if idx.rankInFlight[rk] == call {
+				delete(idx.rankInFlight, rk)
+			}
+			published = true
+			idx.rankMu.Unlock()
+			close(call.done)
+		}()
+		if published && call.entry != nil && call.entry.partition != nil {
+			return call.entry.partition, nil
+		}
+	}
+	return nil, errShapeBucketRankBuildFailed
+}
+
+func (idx *ShapeBucketIndex) evictRankEntriesLocked(targetKind uint8, incomingBytes int64) {
+	maxCount := shapeBucketRankPlanMaxEntries
+	maxTotalBytes := int64(shapeBucketPartitionMaxBytes + shapeBucketRankPlanMaxBytes)
+	if targetKind == shapeBucketRankKeyPartition {
+		maxCount = 4
+	}
+	countKind := func(k uint8) int {
+		c := 0
+		for _, rk := range idx.rankOrder {
+			if rk.kind == k {
+				c++
+			}
+		}
+		return c
+	}
+	for countKind(targetKind) >= maxCount || idx.rankBytes+incomingBytes > maxTotalBytes {
+		evictPos := -1
+		for i, rk := range idx.rankOrder {
+			if rk.kind == targetKind {
+				evictPos = i
+				break
+			}
+		}
+		if evictPos < 0 {
+			// If inserting a partition and still over byte budget, evict oldest plan first.
+			if targetKind == shapeBucketRankKeyPartition {
+				for i, rk := range idx.rankOrder {
+					if rk.kind == shapeBucketRankKeyPlan {
+						evictPos = i
+						break
+					}
+				}
+			}
+			if evictPos < 0 {
+				break
+			}
+		}
+		evict := idx.rankOrder[evictPos]
+		idx.rankOrder = append(idx.rankOrder[:evictPos], idx.rankOrder[evictPos+1:]...)
+		if old, ok := idx.rankEntries[evict]; ok {
+			if old != nil {
+				idx.rankBytes -= old.estBytes
+				if idx.rankBytes < 0 {
+					idx.rankBytes = 0
+				}
+			}
+			delete(idx.rankEntries, evict)
+		}
+	}
+}
+
+type distinctDateScore struct {
+	dateRank uint8
+	equalTie uint8 // 0 if at least one date slot equals live (breaks tie AFTER dateRank), 1 otherwise
+}
+
+// scoreDateProfiles evaluates ClockDateZoneRankParsed AT MOST ONCE per distinct
+// (slot ordinal, recorded day, recording 15-minute clock bucket, app-zone day).
+// Equal dates never count as a date mismatch and only break ties after the
+// clock-date zone rank.
+func scoreDateProfiles(
+	profiles []shapeBucketDateProfile,
+	liveDates []ShapeBucketParsedDate,
+	opts ShapeBucketQueryOpts,
+) []distinctDateScore {
+	scores := make([]distinctDateScore, len(profiles))
+	if len(profiles) == 0 || len(liveDates) == 0 || opts.Now.IsZero() {
+		for i := range scores {
+			scores[i] = distinctDateScore{dateRank: dynamicval.DateZoneRankKnownZone, equalTie: 1}
+		}
+		return scores
+	}
+
+	type pairCacheKey struct {
+		ord          int32
+		recDay       int32
+		recAtQuarter int64
+		recAtAppDay  int32
+	}
+	pairCache := make(map[pairCacheKey]uint8, len(profiles))
+
+	for i, dp := range profiles {
+		if !dp.hasRecAt {
+			scores[i] = distinctDateScore{dateRank: dynamicval.DateZoneRankKnownZone, equalTie: 1}
+			continue
+		}
+		worst := uint8(dynamicval.DateZoneRankKnownZone)
+		hasEqual := false
+		recAtAppDay := dayEpochInLoc(dp.recAtSample, opts.AppZone)
+		for ord, liveD := range liveDates {
+			if liveD.Kind != shapeDateKindDay || ord >= len(dp.dates) {
+				continue
+			}
+			recD := dp.dates[ord]
+			if recD.Kind != shapeDateKindDay {
+				continue
+			}
+			// Equal dates never count in the clock-date rank (never penalized as
+			// mismatch); they only break ties after the clock-date rank.
+			if recD.DayEpoch == liveD.DayEpoch && recD.FormatTag == liveD.FormatTag {
+				hasEqual = true
+				continue
+			}
+			ck := pairCacheKey{
+				ord:          int32(ord),
+				recDay:       recD.DayEpoch,
+				recAtQuarter: dp.recAtQuarter,
+				recAtAppDay:  recAtAppDay,
+			}
+			r, cached := pairCache[ck]
+			if !cached {
+				shapeBucketDateRankEvalCount.Add(1)
+				r = ClockDateZoneRankParsed(recD, liveD, dp.recAtSample, opts.Now, opts.AppZone)
+				pairCache[ck] = r
+			}
+			if r > worst {
+				worst = r
+			}
+		}
+		eqTie := uint8(1)
+		if hasEqual {
+			eqTie = 0
+		}
+		scores[i] = distinctDateScore{dateRank: worst, equalTie: eqTie}
+	}
+	return scores
+}
+
+func packTierKey(loginTier, dateRank, equalTie, pauseTier uint8) uint8 {
+	return (loginTier << 4) | (dateRank << 2) | (equalTie << 1) | pauseTier
+}
+
+func buildRankedLeavesForCaller(
+	part *shapeBucketPartition,
+	liveDates []ShapeBucketParsedDate,
+	opts ShapeBucketQueryOpts,
+) []shapeBucketRankedLeaf {
+	if part == nil || len(part.leaves) == 0 {
+		return nil
+	}
+	profileScores := scoreDateProfiles(part.dateProfiles, liveDates, opts)
+
+	appendLeaf := func(out []shapeBucketRankedLeaf, leafIdx int, loginTier uint8) []shapeBucketRankedLeaf {
+		lg := &part.leaves[leafIdx]
+		if opts.ExcludeOutside && lg.isOutside {
+			return out
+		}
+		if opts.PresentPauseOnly && opts.HasCurPause && opts.CurPause >= 0 && int(lg.pauseIdx) != opts.CurPause {
+			return out
+		}
+		pt := uint8(0)
+		if opts.HasCurPause && opts.CurPause >= 0 && int(lg.pauseIdx) != opts.CurPause {
+			pt = 1
+		}
+		ds := distinctDateScore{dateRank: dynamicval.DateZoneRankKnownZone, equalTie: 1}
+		if int(lg.dateProfileIdx) >= 0 && int(lg.dateProfileIdx) < len(profileScores) {
+			ds = profileScores[lg.dateProfileIdx]
+		}
+		return append(out, shapeBucketRankedLeaf{
+			leafIdx: int32(leafIdx),
+			tierKey: packTierKey(loginTier, ds.dateRank, ds.equalTie, pt),
+		})
+	}
+
+	var out []shapeBucketRankedLeaf
+	if opts.LoginHash == 0 {
+		out = make([]shapeBucketRankedLeaf, 0, len(part.leaves))
+		for i := range part.leaves {
+			out = appendLeaf(out, i, 0)
+		}
+	} else {
+		out = make([]shapeBucketRankedLeaf, 0, len(part.byLogin[opts.LoginHash])+len(part.unknownLogin)+len(part.otherLogins))
+		for _, li := range part.byLogin[opts.LoginHash] {
+			out = appendLeaf(out, li, 0)
+		}
+		for _, li := range part.unknownLogin {
+			out = appendLeaf(out, li, 1)
+		}
+		for _, li := range part.otherLogins {
+			if part.leaves[li].loginHash == opts.LoginHash {
+				continue
+			}
+			out = appendLeaf(out, li, 2)
+		}
+	}
+
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].tierKey != out[j].tierKey {
+			return out[i].tierKey < out[j].tierKey
+		}
+		return out[i].leafIdx < out[j].leafIdx
+	})
+	return out
+}
+
+func (idx *ShapeBucketIndex) getOrBuildRankedLeaves(
+	part *shapeBucketPartition,
+	bucketSig [32]byte,
+	liveDates []ShapeBucketParsedDate,
+	opts ShapeBucketQueryOpts,
+) []shapeBucketRankedLeaf {
+	if part == nil || len(part.leaves) == 0 {
+		return nil
+	}
 	ldHash, liveDay := liveDateDayDistanceHash(liveDates, opts.Now, opts.AppZone)
+	nowQuarter := int64(0)
+	if !opts.Now.IsZero() {
+		nowQuarter = opts.Now.UTC().Unix() / shapeBucketDateQuarterSeconds
+	}
 	curPause := int16(-1)
 	if opts.HasCurPause && opts.CurPause >= math.MinInt16 && opts.CurPause <= math.MaxInt16 {
 		curPause = int16(opts.CurPause)
 	}
 	rk := shapeBucketRankKey{
-		bucketSig:          bucketSig,
-		liveDateHash:       ldHash,
-		liveDayUTC:         liveDay,
-		appZoneKey:         appZoneValueKey(opts.AppZone, opts.Now),
-		loginHash:          opts.LoginHash,
-		curPause:           curPause,
-		hasCurPause:        opts.HasCurPause,
-		presentPauseOnly:   opts.PresentPauseOnly,
-		excludeOut:         opts.ExcludeOutside,
-		rejectDateMismatch: opts.RejectDateMismatch,
+		kind:             shapeBucketRankKeyPlan,
+		bucketSig:        bucketSig,
+		liveDateHash:     ldHash,
+		liveDayUTC:       liveDay,
+		nowQuarter:       nowQuarter,
+		appZoneKey:       appZoneValueKey(opts.AppZone, opts.Now),
+		loginHash:        opts.LoginHash,
+		curPause:         curPause,
+		hasCurPause:      opts.HasCurPause,
+		presentPauseOnly: opts.PresentPauseOnly,
+		excludeOut:       opts.ExcludeOutside,
 	}
 
 	idx.rankMu.Lock()
-	if e, ok := idx.rankEntries[rk]; ok {
+	if e, ok := idx.rankEntries[rk]; ok && e != nil {
 		idx.rankMu.Unlock()
-		return e, nil
+		return e.rankedLeafs
 	}
-	if inFlight, ok := idx.rankInFlight[rk]; ok {
-		idx.rankMu.Unlock()
-		if opts.Stats != nil {
-			opts.Stats.SingleflightWaits.Add(1)
-		}
-		if ctx != nil {
-			select {
-			case <-inFlight.done:
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-		} else {
-			<-inFlight.done
-		}
-		return inFlight.entry, nil
-	}
-	call := &shapeBucketRankCall{done: make(chan struct{})}
-	if idx.rankInFlight == nil {
-		idx.rankInFlight = make(map[shapeBucketRankKey]*shapeBucketRankCall, 4)
-	}
-	idx.rankInFlight[rk] = call
 	idx.rankMu.Unlock()
 
-	published := false
-	defer func() {
-		if !published {
-			idx.rankMu.Lock()
-			if idx.rankInFlight[rk] == call {
-				delete(idx.rankInFlight, rk)
-			}
-			idx.rankMu.Unlock()
-			close(call.done)
-		}
-	}()
+	ranked := buildRankedLeavesForCaller(part, liveDates, opts)
+	planBytes := int64(len(ranked))*8 + 64
 
-	// Rank outside every lock.
-	if opts.Stats != nil {
-		opts.Stats.RankPasses.Add(1)
-	}
-	ordered := idx.buildRankEntryCandidates(liveSlots, opts)
-	words := (len(ordered) + 63) / 64
-	entry := &shapeBucketRankEntry{
-		ordered:      clipUint32(ordered),
-		spentBits:    make([]atomic.Uint64, words),
-		inFlightBits: make([]atomic.Uint64, words),
-	}
-
-	entryBytes := int64(len(entry.ordered))*4 + int64(len(entry.spentBits)+len(entry.inFlightBits))*8 + 64
 	idx.rankMu.Lock()
 	if idx.rankEntries == nil {
-		idx.rankEntries = make(map[shapeBucketRankKey]*shapeBucketRankEntry, 4)
+		idx.rankEntries = make(map[shapeBucketRankKey]*shapeBucketRankEntry, 8)
 	}
-	for len(idx.rankOrder) > 0 && (len(idx.rankOrder) >= shapeBucketMaxRankEntries || idx.rankBytes+entryBytes > shapeBucketMaxRankBytes) {
-		evict := idx.rankOrder[0]
-		idx.rankOrder = idx.rankOrder[1:]
-		if old, ok := idx.rankEntries[evict]; ok {
-			oldBytes := int64(len(old.ordered))*4 + int64(len(old.spentBits)+len(old.inFlightBits))*8 + 64
-			idx.rankBytes -= oldBytes
-			if idx.rankBytes < 0 {
-				idx.rankBytes = 0
+	if e, ok := idx.rankEntries[rk]; ok && e != nil {
+		idx.rankMu.Unlock()
+		return e.rankedLeafs
+	}
+	idx.evictRankEntriesLocked(shapeBucketRankKeyPlan, planBytes)
+	if idx.rankBytes+planBytes <= shapeBucketPartitionMaxBytes+shapeBucketRankPlanMaxBytes {
+		idx.rankEntries[rk] = &shapeBucketRankEntry{
+			rankedLeafs: ranked,
+			estBytes:    planBytes,
+		}
+		idx.rankOrder = append(idx.rankOrder, rk)
+		idx.rankBytes += planBytes
+	}
+	idx.rankMu.Unlock()
+	return ranked
+}
+
+type tierLeafCursor struct {
+	recIdxs []uint32
+	pos     int
+}
+
+type tierLeafMinHeap []tierLeafCursor
+
+func (h tierLeafMinHeap) Len() int           { return len(h) }
+func (h tierLeafMinHeap) Less(i, j int) bool { return h[i].recIdxs[h[i].pos] < h[j].recIdxs[h[j].pos] }
+func (h tierLeafMinHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *tierLeafMinHeap) Push(x any)        { *h = append(*h, x.(tierLeafCursor)) }
+func (h *tierLeafMinHeap) Pop() any {
+	old := *h
+	n := len(old)
+	item := old[n-1]
+	*h = old[:n-1]
+	return item
+}
+
+// forEachRecInTier yields every currently unspent recIdx across the leaf slice
+// group sharing one tierKey in strictly ascending recorded order (recIdx).
+func forEachRecInTier(
+	part *shapeBucketPartition,
+	st *shapeBucketIndexClaimState,
+	tierLeaves []shapeBucketRankedLeaf,
+	repeatable bool,
+	visit func(ri uint32) bool,
+) (sawAnyCandidate bool, sawUnspent bool) {
+	if len(tierLeaves) == 0 {
+		return false, false
+	}
+	if len(tierLeaves) == 1 {
+		lg := &part.leaves[tierLeaves[0].leafIdx]
+		if len(lg.recIdxs) == 0 {
+			return false, false
+		}
+		sawAnyCandidate = true
+		start := 0
+		if !repeatable {
+			start = lg.firstUnspentPos(st)
+		}
+		for pos := start; pos < len(lg.recIdxs); pos++ {
+			ri := lg.recIdxs[pos]
+			if !repeatable && st.isSpent(ri) {
+				continue
 			}
-			delete(idx.rankEntries, evict)
+			sawUnspent = true
+			if !visit(ri) {
+				return sawAnyCandidate, sawUnspent
+			}
+		}
+		return sawAnyCandidate, sawUnspent
+	}
+
+	cursors := make([]tierLeafCursor, 0, len(tierLeaves))
+	for _, rl := range tierLeaves {
+		lg := &part.leaves[rl.leafIdx]
+		if len(lg.recIdxs) == 0 {
+			continue
+		}
+		sawAnyCandidate = true
+		pos := 0
+		if !repeatable {
+			pos = lg.firstUnspentPos(st)
+		}
+		if pos < len(lg.recIdxs) {
+			cursors = append(cursors, tierLeafCursor{recIdxs: lg.recIdxs, pos: pos})
 		}
 	}
-	idx.rankEntries[rk] = entry
-	idx.rankOrder = append(idx.rankOrder, rk)
-	idx.rankBytes += entryBytes
-	call.entry = entry
-	if idx.rankInFlight[rk] == call {
-		delete(idx.rankInFlight, rk)
+	if len(cursors) == 0 {
+		return sawAnyCandidate, false
 	}
-	published = true
-	idx.rankMu.Unlock()
-	close(call.done)
-	return entry, nil
+
+	if len(cursors) <= 8 {
+		for len(cursors) > 0 {
+			bestIdx := 0
+			bestRI := cursors[0].recIdxs[cursors[0].pos]
+			for i := 1; i < len(cursors); i++ {
+				if ri := cursors[i].recIdxs[cursors[i].pos]; ri < bestRI {
+					bestRI = ri
+					bestIdx = i
+				}
+			}
+			cursors[bestIdx].pos++
+			if !repeatable {
+				for cursors[bestIdx].pos < len(cursors[bestIdx].recIdxs) &&
+					st.isSpent(cursors[bestIdx].recIdxs[cursors[bestIdx].pos]) {
+					cursors[bestIdx].pos++
+				}
+			}
+			if cursors[bestIdx].pos >= len(cursors[bestIdx].recIdxs) {
+				last := len(cursors) - 1
+				cursors[bestIdx] = cursors[last]
+				cursors = cursors[:last]
+			}
+			if !repeatable && st.isSpent(bestRI) {
+				continue
+			}
+			sawUnspent = true
+			if !visit(bestRI) {
+				return sawAnyCandidate, sawUnspent
+			}
+		}
+		return sawAnyCandidate, sawUnspent
+	}
+
+	h := tierLeafMinHeap(cursors)
+	heap.Init(&h)
+	for len(h) > 0 {
+		top := h[0]
+		ri := top.recIdxs[top.pos]
+		top.pos++
+		if !repeatable {
+			for top.pos < len(top.recIdxs) && st.isSpent(top.recIdxs[top.pos]) {
+				top.pos++
+			}
+		}
+		if top.pos < len(top.recIdxs) {
+			h[0] = top
+			heap.Fix(&h, 0)
+		} else {
+			heap.Pop(&h)
+		}
+		if !repeatable && st.isSpent(ri) {
+			continue
+		}
+		sawUnspent = true
+		if !visit(ri) {
+			return sawAnyCandidate, sawUnspent
+		}
+	}
+	return sawAnyCandidate, sawUnspent
 }
 
 // ClaimNextOrdered handles giant single buckets (e.g. 6,000 recordings
 // differing only in date, or 200 concurrent callers claiming the recorded call
 // with today's date, or 200 bare-receipt / between-tests data writes with a new
-// UUID): ranks candidates ONCE via singleflight under a value-only key and
-// hands each concurrent caller the next unused recording in O(1) amortized via
-// lock-free spent/inFlight bitsets.
+// UUID). It partitions the bucket once, evaluates date zone rank once per
+// distinct date (not per recording and caller), keeps spent marks once per
+// index, waits on in-flight entries before crossing into a worse rank tier or
+// declaring exhaustion, and delegates to ClaimNextOrderedDetailed.
 //
-// Between-tests data writes should set opts.PresentPauseOnly = true (and/or
-// check meta.PauseIdx == curPause in tryClaim, returning ShapeBucketClaimStop
-// if outside the present pause) so writes never cross pauses. Repeatable reads
-// that should not permanently burn spentBits may return
-// ShapeBucketClaimWonKeepUnspent.
-//
-// isSpent is checked on recording name metadata BEFORE tryClaim loads or
-// admits the mock from disk.
+// Callers MUST ensure tryClaim returns ShapeBucketClaimWon ONLY AFTER the
+// store's authoritative claim succeeds, and MUST use ClaimNextOrderedRepeatable
+// (or ClaimNextOrderedDetailed with RepeatableRead: true) for repeatable reads
+// that may concurrently reuse the same recording without exclusivity.
 func (idx *ShapeBucketIndex) ClaimNextOrdered(
 	ctx context.Context,
 	bucketSig [32]byte,
@@ -250,127 +1066,374 @@ func (idx *ShapeBucketIndex) ClaimNextOrdered(
 	isSpent func(name string) bool,
 	tryClaim func(recIdx uint32, name string, meta ShapeBucketRecMeta) (ShapeBucketClaimStatus, error),
 ) (won bool, wonRecIdx uint32, err error) {
+	res, err := idx.ClaimNextOrderedDetailed(ctx, bucketSig, liveSlots, opts, ShapeBucketClaimOpts{}, isSpent, tryClaim)
+	return res.Won, res.RecIdx, err
+}
+
+// ClaimNextOrderedRepeatable is a convenience wrapper over
+// ClaimNextOrderedDetailed with RepeatableRead enabled so concurrent callers
+// of a repeatable read never block or skip each other and take no spent mark.
+func (idx *ShapeBucketIndex) ClaimNextOrderedRepeatable(
+	ctx context.Context,
+	bucketSig [32]byte,
+	liveSlots []ShapeBucketSlot,
+	opts ShapeBucketQueryOpts,
+	isSpent func(name string) bool,
+	tryClaim func(recIdx uint32, name string, meta ShapeBucketRecMeta) (ShapeBucketClaimStatus, error),
+) (won bool, wonRecIdx uint32, err error) {
+	res, err := idx.ClaimNextOrderedDetailed(
+		ctx,
+		bucketSig,
+		liveSlots,
+		opts,
+		ShapeBucketClaimOpts{RepeatableRead: true},
+		isSpent,
+		tryClaim,
+	)
+	return res.Won, res.RecIdx, err
+}
+
+// ClaimNextOrderedDetailed executes ordered claiming over a giant bucket and
+// returns a structured ShapeBucketClaimResult distinguishing Won, NoCandidates,
+// AllSpent, Stopped, Busy, SkippedAll, and NotUsable.
+func (idx *ShapeBucketIndex) ClaimNextOrderedDetailed(
+	ctx context.Context,
+	bucketSig [32]byte,
+	liveSlots []ShapeBucketSlot,
+	opts ShapeBucketQueryOpts,
+	claimOpts ShapeBucketClaimOpts,
+	isSpent func(name string) bool,
+	tryClaim func(recIdx uint32, name string, meta ShapeBucketRecMeta) (ShapeBucketClaimStatus, error),
+) (ShapeBucketClaimResult, error) {
 	if idx == nil || !idx.Complete || idx.Truncated || tryClaim == nil {
-		return false, 0, nil
+		return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeNotUsable}, nil
 	}
-	entry, err := idx.getOrBuildRankEntry(ctx, bucketSig, liveSlots, opts)
-	if err != nil || entry == nil || len(entry.ordered) == 0 {
-		return false, 0, err
+	if ctx != nil && ctx.Err() != nil {
+		return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeBusy}, ctx.Err()
 	}
-
-	n := len(entry.ordered)
-	markSpent := func(pos int) {
-		w := pos >> 6
-		bit := uint64(1) << uint(pos&63)
-		for {
-			old := entry.spentBits[w].Load()
-			if old&bit != 0 {
-				break
-			}
-			if entry.spentBits[w].CompareAndSwap(old, old|bit) {
-				break
-			}
-		}
-		// Advance headIdx monotonically across contiguous spent prefix.
-		for {
-			h := int(entry.headIdx.Load())
-			if h >= n {
-				return
-			}
-			hw := h >> 6
-			hbit := uint64(1) << uint(h&63)
-			if entry.spentBits[hw].Load()&hbit == 0 {
-				return
-			}
-			entry.headIdx.CompareAndSwap(int64(h), int64(h+1))
-		}
+	part, err := idx.getOrBuildBucketPartition(ctx, bucketSig, liveSlots, opts)
+	if err != nil {
+		return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeNotUsable}, err
+	}
+	if part == nil || len(part.leaves) == 0 {
+		return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeNoCandidates}, nil
+	}
+	liveDates := idx.parseLiveDates(liveSlots)
+	rankedLeaves := idx.getOrBuildRankedLeaves(part, bucketSig, liveDates, opts)
+	if len(rankedLeaves) == 0 {
+		return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeNoCandidates}, nil
 	}
 
-	tryAcquireInFlight := func(pos int) bool {
-		w := pos >> 6
-		bit := uint64(1) << uint(pos&63)
-		for {
-			old := entry.inFlightBits[w].Load()
-			if old&bit != 0 {
+	st := idx.getOrInitClaimState()
+
+	// Repeatable reads take NO in-flight exclusivity and write NO spent marks.
+	if claimOpts.RepeatableRead {
+		var (
+			sawAny     bool
+			sawSkipped bool
+			stopped    bool
+			won        bool
+			wonRI      uint32
+			callErr    error
+		)
+		for i := 0; i < len(rankedLeaves); {
+			tk := rankedLeaves[i].tierKey
+			j := i + 1
+			for j < len(rankedLeaves) && rankedLeaves[j].tierKey == tk {
+				j++
+			}
+			tierAny, _ := forEachRecInTier(part, st, rankedLeaves[i:j], true, func(ri uint32) bool {
+				if ctx != nil && ctx.Err() != nil {
+					callErr = ctx.Err()
+					return false
+				}
+				name := idx.RecName(ri)
+				if isSpent != nil && name != "" && isSpent(name) {
+					return true
+				}
+				status, cerr := tryClaim(ri, name, idx.recs[ri])
+				if cerr != nil {
+					callErr = cerr
+					return false
+				}
+				switch status {
+				case ShapeBucketClaimWon, ShapeBucketClaimWonKeepUnspent:
+					won = true
+					wonRI = ri
+					return false
+				case ShapeBucketClaimStop:
+					stopped = true
+					return false
+				case ShapeBucketClaimAlreadySpent:
+					return true
+				case ShapeBucketClaimSkipCaller:
+					sawSkipped = true
+					return true
+				default:
+					sawSkipped = true
+					return true
+				}
+			})
+			if tierAny {
+				sawAny = true
+			}
+			if callErr != nil {
+				return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeBusy}, callErr
+			}
+			if won {
+				return ShapeBucketClaimResult{Won: true, RecIdx: wonRI, Outcome: ShapeBucketClaimOutcomeWon}, nil
+			}
+			if stopped {
+				return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeStopped}, nil
+			}
+			i = j
+		}
+		if !sawAny {
+			return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeNoCandidates}, nil
+		}
+		if sawSkipped {
+			return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeSkippedAll}, nil
+		}
+		return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeAllSpent}, nil
+	}
+
+	// Non-repeatable / consuming path: wait on in-flight items before crossing
+	// into a lower-ranked tier or declaring exhaustion; always clear inFlight in
+	// a defer so a panic in tryClaim or isSpent never strands a slot.
+	var callerSkipped map[uint32]struct{}
+	markCallerSkipped := func(ri uint32) {
+		if callerSkipped == nil {
+			callerSkipped = make(map[uint32]struct{}, 8)
+		}
+		callerSkipped[ri] = struct{}{}
+	}
+	wasCallerSkipped := func(ri uint32) bool {
+		if callerSkipped == nil {
+			return false
+		}
+		_, ok := callerSkipped[ri]
+		return ok
+	}
+
+	type attemptOutcome uint8
+	const (
+		attemptContinue attemptOutcome = iota
+		attemptInFlight
+		attemptWon
+		attemptStopped
+		attemptErr
+	)
+
+	tryCandidate := func(ri uint32) (ao attemptOutcome, cerr error) {
+		if st.isSpent(ri) {
+			return attemptContinue, nil
+		}
+		if !st.tryAcquireInFlight(ri) {
+			return attemptInFlight, nil
+		}
+		defer st.releaseInFlight(ri)
+
+		if st.isSpent(ri) {
+			return attemptContinue, nil
+		}
+		name := idx.RecName(ri)
+		if isSpent != nil && name != "" && isSpent(name) {
+			st.markSpent(ri)
+			return attemptContinue, nil
+		}
+		status, err := tryClaim(ri, name, idx.recs[ri])
+		if err != nil {
+			return attemptErr, err
+		}
+		switch status {
+		case ShapeBucketClaimWon:
+			st.markSpent(ri)
+			return attemptWon, nil
+		case ShapeBucketClaimWonKeepUnspent:
+			return attemptWon, nil
+		case ShapeBucketClaimAlreadySpent:
+			st.markSpent(ri)
+			return attemptContinue, nil
+		case ShapeBucketClaimSkipCaller:
+			markCallerSkipped(ri)
+			return attemptContinue, nil
+		case ShapeBucketClaimStop:
+			return attemptStopped, nil
+		default:
+			markCallerSkipped(ri)
+			return attemptContinue, nil
+		}
+	}
+
+	// waitAndRecheck waits (via st.waitSignal, zero busy-spin, bounded by ctx)
+	// for every recording in pending to be released from in-flight, re-checking
+	// each one as soon as it becomes available.
+	waitAndRecheck := func(pending []uint32) (won bool, wonRI uint32, stopped bool, busy bool, werr error) {
+		for len(pending) > 0 {
+			if ctx != nil && ctx.Err() != nil {
+				return false, 0, false, true, ctx.Err()
+			}
+			// Snapshot release channel BEFORE probing inFlightBits so no release
+			// transition between probe and wait can ever be missed.
+			waitCh := st.waitSignal()
+			nextPending := make([]uint32, 0, len(pending))
+			for _, ri := range pending {
+				if st.isSpent(ri) || wasCallerSkipped(ri) {
+					continue
+				}
+				ao, cerr := tryCandidate(ri)
+				switch ao {
+				case attemptWon:
+					return true, ri, false, false, nil
+				case attemptStopped:
+					return false, 0, true, false, nil
+				case attemptErr:
+					return false, 0, false, false, cerr
+				case attemptInFlight:
+					nextPending = append(nextPending, ri)
+				}
+			}
+			pending = nextPending
+			if len(pending) == 0 {
+				return false, 0, false, false, nil
+			}
+			if ctx != nil {
+				select {
+				case <-waitCh:
+				case <-ctx.Done():
+					return false, 0, false, true, ctx.Err()
+				}
+			} else {
+				<-waitCh
+			}
+		}
+		return false, 0, false, false, nil
+	}
+
+	var (
+		sawAnyCandidate bool
+		sawAnyUnspent   bool
+	)
+
+	for i := 0; i < len(rankedLeaves); {
+		tk := rankedLeaves[i].tierKey
+		j := i + 1
+		for j < len(rankedLeaves) && rankedLeaves[j].tierKey == tk {
+			j++
+		}
+
+		var (
+			tierInFlight []uint32
+			won          bool
+			wonRI        uint32
+			stopped      bool
+			callErr      error
+		)
+		tierAny, tierUnspent := forEachRecInTier(part, st, rankedLeaves[i:j], false, func(ri uint32) bool {
+			if ctx != nil && ctx.Err() != nil {
+				callErr = ctx.Err()
 				return false
 			}
-			if entry.inFlightBits[w].CompareAndSwap(old, old|bit) {
+			if wasCallerSkipped(ri) {
 				return true
 			}
+			ao, cerr := tryCandidate(ri)
+			switch ao {
+			case attemptWon:
+				won = true
+				wonRI = ri
+				return false
+			case attemptStopped:
+				stopped = true
+				return false
+			case attemptErr:
+				callErr = cerr
+				return false
+			case attemptInFlight:
+				tierInFlight = append(tierInFlight, ri)
+				return true
+			default:
+				return true
+			}
+		})
+		if tierAny {
+			sawAnyCandidate = true
 		}
+		if tierUnspent {
+			sawAnyUnspent = true
+		}
+		if callErr != nil {
+			outcome := ShapeBucketClaimOutcomeNotUsable
+			if ctx != nil && errors.Is(callErr, ctx.Err()) {
+				outcome = ShapeBucketClaimOutcomeBusy
+			}
+			return ShapeBucketClaimResult{Outcome: outcome}, callErr
+		}
+		if won {
+			return ShapeBucketClaimResult{Won: true, RecIdx: wonRI, Outcome: ShapeBucketClaimOutcomeWon}, nil
+		}
+		if stopped {
+			return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeStopped}, nil
+		}
+
+		// Before crossing into a lower-ranked tier (or returning after the last
+		// tier), wait for any in-flight candidates in THIS tier to finish so a
+		// recording being examined by another caller is never treated as spent.
+		if len(tierInFlight) > 0 {
+			wWon, wRI, wStopped, wBusy, wErr := waitAndRecheck(tierInFlight)
+			if wErr != nil {
+				outcome := ShapeBucketClaimOutcomeNotUsable
+				if wBusy {
+					outcome = ShapeBucketClaimOutcomeBusy
+				}
+				return ShapeBucketClaimResult{Outcome: outcome}, wErr
+			}
+			if wWon {
+				return ShapeBucketClaimResult{Won: true, RecIdx: wRI, Outcome: ShapeBucketClaimOutcomeWon}, nil
+			}
+			if wStopped {
+				return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeStopped}, nil
+			}
+		}
+
+		i = j
 	}
 
-	releaseInFlight := func(pos int) {
-		w := pos >> 6
-		bit := uint64(1) << uint(pos&63)
-		for {
-			old := entry.inFlightBits[w].Load()
-			if old&bit == 0 {
-				return
-			}
-			if entry.inFlightBits[w].CompareAndSwap(old, old&^bit) {
-				return
-			}
-		}
+	if !sawAnyCandidate {
+		return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeNoCandidates}, nil
 	}
+	if len(callerSkipped) > 0 {
+		return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeSkippedAll}, nil
+	}
+	if !sawAnyUnspent {
+		return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeAllSpent}, nil
+	}
+	// Check if every candidate is now marked spent in the bitset.
+	if allPartitionSpent(part, st, rankedLeaves) {
+		return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeAllSpent}, nil
+	}
+	return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeAllSpent}, nil
+}
 
-	for pass := 0; pass < 2; pass++ {
-		start := int(entry.headIdx.Load())
-		if start >= n {
-			return false, 0, nil
-		}
-		sawInFlight := false
-		for pos := start; pos < n; pos++ {
-			if ctx != nil && ctx.Err() != nil {
-				return false, 0, ctx.Err()
-			}
-			w := pos >> 6
-			bit := uint64(1) << uint(pos&63)
-			if entry.spentBits[w].Load()&bit != 0 {
-				continue
-			}
-			if !tryAcquireInFlight(pos) {
-				sawInFlight = true
-				continue
-			}
-			// Re-check spent after acquiring inFlight.
-			if entry.spentBits[w].Load()&bit != 0 {
-				releaseInFlight(pos)
-				continue
-			}
-			ri := entry.ordered[pos]
-			name := idx.RecName(ri)
-			if isSpent != nil && name != "" && isSpent(name) {
-				markSpent(pos)
-				releaseInFlight(pos)
-				continue
-			}
-			status, cerr := tryClaim(ri, name, idx.recs[ri])
-			if cerr != nil {
-				releaseInFlight(pos)
-				return false, 0, cerr
-			}
-			switch status {
-			case ShapeBucketClaimWon:
-				markSpent(pos)
-				releaseInFlight(pos)
-				return true, ri, nil
-			case ShapeBucketClaimWonKeepUnspent:
-				releaseInFlight(pos)
-				return true, ri, nil
-			case ShapeBucketClaimAlreadySpent:
-				markSpent(pos)
-				releaseInFlight(pos)
-			case ShapeBucketClaimSkipCaller:
-				releaseInFlight(pos)
-			case ShapeBucketClaimStop:
-				releaseInFlight(pos)
-				return false, 0, nil
-			}
-		}
-		if !sawInFlight {
-			break
+func allPartitionSpent(part *shapeBucketPartition, st *shapeBucketIndexClaimState, rankedLeaves []shapeBucketRankedLeaf) bool {
+	for _, rl := range rankedLeaves {
+		lg := &part.leaves[rl.leafIdx]
+		if lg.firstUnspentPos(st) < len(lg.recIdxs) {
+			return false
 		}
 	}
-	return false, 0, nil
+	return true
+}
+
+// countSpentInIndex is a small helper for tests verifying index-wide spent bits.
+func (idx *ShapeBucketIndex) countSpentInIndex() int {
+	if idx == nil {
+		return 0
+	}
+	st := idx.getOrInitClaimState()
+	total := 0
+	for i := range st.spentBits {
+		total += bits.OnesCount64(st.spentBits[i].Load())
+	}
+	return total
 }
