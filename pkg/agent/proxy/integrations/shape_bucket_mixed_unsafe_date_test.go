@@ -272,52 +272,46 @@ func TestShapeBucketMixedUnsafeAndDate_KeepNumberHashesBothOrders(t *testing.T) 
 					}
 
 					// First, middle, and last recorded numbers must rank first on today's date
-					// under both default and RefuseUnclearAlways modes (40 recs > 32 cutoff ->
-					// GiantBucket ClaimNextOrdered claims the matching recording first).
-					for _, refuseMode := range []ShapeBucketRefuseUnclearMode{
-						ShapeBucketRefuseUnclearOff,
-						ShapeBucketRefuseUnclearAlways,
-					} {
-						for _, pick := range []int{0, 19, 38} {
-							wantName := fmt.Sprintf("rec-num-%02d", pick)
-							live := []ShapeBucketSlot{
-								{FieldName: "order_id", Value: nums[pick], Class: ShapeBucketSlotPlain},
-								{FieldName: "biz_date", Value: "2026-12-28", Class: ShapeBucketSlotDate},
+					// via pure preference (without cutting base candidates).
+					for _, pick := range []int{0, 19, 38} {
+						wantName := fmt.Sprintf("rec-num-%02d", pick)
+						live := []ShapeBucketSlot{
+							{FieldName: "order_id", Value: nums[pick], Class: ShapeBucketSlotPlain},
+							{FieldName: "biz_date", Value: "2026-12-28", Class: ShapeBucketSlotDate},
+						}
+						qopts := ShapeBucketQueryOpts{
+							Now:           nowTS,
+							AppZone:       time.UTC,
+							LoginHash:     1,
+							RefuseUnclear: ShapeBucketRefuseUnclearOff,
+						}
+						q := idx.Query(live, qopts)
+						if q.Status != ShapeBucketQueryMatched {
+							t.Fatalf("recorded num[%d]=%s want matched, got status=%v",
+								pick, nums[pick], q.Status)
+						}
+						var first string
+						if q.GiantBucket {
+							won, _, claimErr := idx.ClaimNextOrdered(
+								ctx,
+								q.BucketSig,
+								live,
+								qopts,
+								func(string) bool { return false },
+								func(_ uint32, recName string, _ ShapeBucketRecMeta) (ShapeBucketClaimStatus, error) {
+									first = recName
+									return ShapeBucketClaimWon, nil
+								},
+							)
+							if claimErr != nil || !won {
+								t.Fatalf("recorded num[%d]=%s claim failed: won=%v err=%v", pick, nums[pick], won, claimErr)
 							}
-							qopts := ShapeBucketQueryOpts{
-								Now:           nowTS,
-								AppZone:       time.UTC,
-								LoginHash:     1,
-								RefuseUnclear: refuseMode,
-							}
-							q := idx.Query(live, qopts)
-							if q.Status != ShapeBucketQueryMatched {
-								t.Fatalf("recorded num[%d]=%s (refuseMode=%v) want matched, got status=%v",
-									pick, nums[pick], refuseMode, q.Status)
-							}
-							var first string
-							if q.GiantBucket {
-								won, _, claimErr := idx.ClaimNextOrdered(
-									ctx,
-									q.BucketSig,
-									live,
-									qopts,
-									func(string) bool { return false },
-									func(_ uint32, recName string, _ ShapeBucketRecMeta) (ShapeBucketClaimStatus, error) {
-										first = recName
-										return ShapeBucketClaimWon, nil
-									},
-								)
-								if claimErr != nil || !won {
-									t.Fatalf("recorded num[%d]=%s claim failed: won=%v err=%v", pick, nums[pick], won, claimErr)
-								}
-							} else if len(q.Candidates) > 0 {
-								first = idx.RecName(q.Candidates[0])
-							}
-							if first != wantName {
-								t.Fatalf("recorded num[%d]=%s (refuseMode=%v) want first=%s, got first=%q (giant=%v cands=%d)",
-									pick, nums[pick], refuseMode, wantName, first, q.GiantBucket, len(q.Candidates))
-							}
+						} else if len(q.Candidates) > 0 {
+							first = idx.RecName(q.Candidates[0])
+						}
+						if first != wantName {
+							t.Fatalf("recorded num[%d]=%s want first=%s, got first=%q (giant=%v cands=%d)",
+								pick, nums[pick], wantName, first, q.GiantBucket, len(q.Candidates))
 						}
 					}
 
@@ -453,22 +447,325 @@ func TestShapeBucketMixedUnsafe_GiantBucketNumberPreferenceClaim(t *testing.T) {
 				{FieldName: "order_id", Value: "2150", Class: ShapeBucketSlotPlain},
 				{FieldName: "biz_date", Value: "2026-12-28", Class: ShapeBucketSlotDate},
 			}
-			for _, refuseMode := range []ShapeBucketRefuseUnclearMode{
-				ShapeBucketRefuseUnclearOff,
-				ShapeBucketRefuseUnclearAlways,
-			} {
-				qopts := ShapeBucketQueryOpts{
-					Now:           nowTS,
-					AppZone:       time.UTC,
-					LoginHash:     1,
-					RefuseUnclear: refuseMode,
-				}
-				q := idx.Query(live, qopts)
-				if q.Status != ShapeBucketQueryMatched || q.GiantBucket || len(q.Candidates) != 1 || idx.RecName(q.Candidates[0]) != "rec-num-150" {
-					t.Fatalf("300-rec mixed number (refuseMode=%v) want direct narrow to rec-num-150, got status=%v giant=%v cands=%d",
-						refuseMode, q.Status, q.GiantBucket, len(q.Candidates))
+			qopts := ShapeBucketQueryOpts{
+				Now:           nowTS,
+				AppZone:       time.UTC,
+				LoginHash:     1,
+				RefuseUnclear: ShapeBucketRefuseUnclearOff,
+			}
+			q := idx.Query(live, qopts)
+			if q.Status != ShapeBucketQueryMatched || !q.GiantBucket {
+				t.Fatalf("300-rec mixed number want GiantBucket matched (pure preference, never cut), got status=%v giant=%v cands=%d",
+					q.Status, q.GiantBucket, len(q.Candidates))
+			}
+			var got []string
+			for call := 0; call < 2; call++ {
+				won, _, claimErr := idx.ClaimNextOrdered(
+					ctx,
+					q.BucketSig,
+					live,
+					qopts,
+					func(string) bool { return false },
+					func(_ uint32, recName string, _ ShapeBucketRecMeta) (ShapeBucketClaimStatus, error) {
+						got = append(got, recName)
+						return ShapeBucketClaimWon, nil
+					},
+				)
+				if claimErr != nil || !won {
+					t.Fatalf("call %d claim failed: won=%v err=%v", call, won, claimErr)
 				}
 			}
+			if got[0] != "rec-num-150" {
+				t.Fatalf("call 0 want preferred rec-num-150 first, got %q", got[0])
+			}
+			if got[1] == "rec-num-150" || got[1] == "" {
+				t.Fatalf("call 1 must fall through to remaining base recs after rec-num-150 is spent, got %q", got[1])
+			}
 		})
+	}
+}
+
+func TestShapeBucketMixedNumberPurePreferenceNeverCuts(t *testing.T) {
+	ctx := context.Background()
+	recTS := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	nowTS := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+
+	t.Run("stale_date_on_num_hit_never_false_refuses", func(t *testing.T) {
+		mocks := []*models.Mock{
+			makeTestRecMock("rec-0-stale", recTS, map[string]string{"id": "1001", "day": "2020-01-01"}),
+		}
+		for i := 1; i < 20; i++ {
+			mocks = append(mocks, makeTestRecMock(fmt.Sprintf("rec-%02d-fit", i), recTS.Add(time.Duration(i)*time.Millisecond), map[string]string{
+				"id":  "svc-billing-2",
+				"day": "2026-12-27",
+			}))
+		}
+		db := newShapeBucketTestDB(mocks)
+		idx, _, err := GetOrBuildShapeBucketIndex(ctx, db, ShapeBucketConfig{
+			Kind:  models.PostgresV3,
+			Shape: "num-pref-stale-date",
+			Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
+				for _, m := range mocks {
+					if !visit(m) {
+						break
+					}
+				}
+				return nil
+			},
+			Extract: func(m *models.Mock) ShapeBucketExtracted {
+				cls := ShapeBucketSlotUnsafe
+				if m.Name == "rec-0-stale" {
+					cls = ShapeBucketSlotPlain
+				}
+				return ShapeBucketExtracted{
+					Slots: []ShapeBucketSlot{
+						{FieldName: "order_id", Value: m.Spec.Metadata["id"], Class: cls},
+						{FieldName: "biz_date", Value: m.Spec.Metadata["day"], Class: ShapeBucketSlotDate},
+					},
+					AnswerHasData: true,
+					LoginHash:     1,
+				}
+			},
+		})
+		if err != nil || !idx.Complete {
+			t.Fatalf("build err=%v complete=%v", err, idx != nil && idx.Complete)
+		}
+		live := []ShapeBucketSlot{
+			{FieldName: "order_id", Value: "1001", Class: ShapeBucketSlotPlain},
+			{FieldName: "biz_date", Value: "2026-12-28", Class: ShapeBucketSlotDate},
+		}
+		for _, mode := range []ShapeBucketRefuseUnclearMode{ShapeBucketRefuseUnclearOff, ShapeBucketRefuseUnclearAlways} {
+			q := idx.Query(live, ShapeBucketQueryOpts{Now: nowTS, AppZone: time.UTC, LoginHash: 1, RefuseUnclear: mode})
+			if q.NeverRecorded || q.Status != ShapeBucketQueryMatched {
+				t.Fatalf("mode=%v: stale date on num hit must fall back to fitting base recs, got status=%v never=%v", mode, q.Status, q.NeverRecorded)
+			}
+			if len(q.Candidates) == 0 || idx.RecName(q.Candidates[0]) == "rec-0-stale" {
+				t.Fatalf("mode=%v: expected fitting base rec ahead of stale rec-0-stale, got cands=%d first=%v", mode, len(q.Candidates), q.Candidates)
+			}
+		}
+	})
+
+	t.Run("cross_login_num_hit_never_starves_same_login", func(t *testing.T) {
+		mocks := []*models.Mock{
+			makeTestRecMock("rec-0-userA", recTS, map[string]string{"id": "1001", "day": "2026-12-27", "login": "10"}),
+		}
+		for i := 1; i < 20; i++ {
+			mocks = append(mocks, makeTestRecMock(fmt.Sprintf("rec-%02d-userB", i), recTS.Add(time.Duration(i)*time.Millisecond), map[string]string{
+				"id":    "svc-billing-2",
+				"day":   "2026-12-27",
+				"login": "20",
+			}))
+		}
+		db := newShapeBucketTestDB(mocks)
+		idx, _, err := GetOrBuildShapeBucketIndex(ctx, db, ShapeBucketConfig{
+			Kind:  models.PostgresV3,
+			Shape: "num-pref-cross-login",
+			Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
+				for _, m := range mocks {
+					if !visit(m) {
+						break
+					}
+				}
+				return nil
+			},
+			Extract: func(m *models.Mock) ShapeBucketExtracted {
+				cls := ShapeBucketSlotUnsafe
+				lh := uint64(20)
+				if m.Name == "rec-0-userA" {
+					cls = ShapeBucketSlotPlain
+					lh = 10
+				}
+				return ShapeBucketExtracted{
+					Slots: []ShapeBucketSlot{
+						{FieldName: "order_id", Value: m.Spec.Metadata["id"], Class: cls},
+						{FieldName: "biz_date", Value: m.Spec.Metadata["day"], Class: ShapeBucketSlotDate},
+					},
+					AnswerHasData: true,
+					LoginHash:     lh,
+				}
+			},
+		})
+		if err != nil || !idx.Complete {
+			t.Fatalf("build err=%v complete=%v", err, idx != nil && idx.Complete)
+		}
+		live := []ShapeBucketSlot{
+			{FieldName: "order_id", Value: "1001", Class: ShapeBucketSlotPlain},
+			{FieldName: "biz_date", Value: "2026-12-28", Class: ShapeBucketSlotDate},
+		}
+		q := idx.Query(live, ShapeBucketQueryOpts{Now: nowTS, AppZone: time.UTC, LoginHash: 20})
+		if q.Status != ShapeBucketQueryMatched || len(q.Candidates) != 20 {
+			t.Fatalf("want all 20 candidates kept, got status=%v len=%d", q.Status, len(q.Candidates))
+		}
+		if idx.RecName(q.Candidates[0]) != "rec-01-userB" {
+			t.Fatalf("same-login userB must rank ahead of cross-login num hit userA, got first=%s", idx.RecName(q.Candidates[0]))
+		}
+	})
+
+	t.Run("spent_num_hit_falls_through_to_base_recs", func(t *testing.T) {
+		mocks := []*models.Mock{
+			makeTestRecMock("rec-0-num", recTS, map[string]string{"id": "1001", "day": "2026-12-27"}),
+		}
+		for i := 1; i < 40; i++ {
+			mocks = append(mocks, makeTestRecMock(fmt.Sprintf("rec-%02d-unsafe", i), recTS.Add(time.Duration(i)*time.Millisecond), map[string]string{
+				"id":  "svc-billing-2",
+				"day": "2026-12-27",
+			}))
+		}
+		db := newShapeBucketTestDB(mocks)
+		idx, _, err := GetOrBuildShapeBucketIndex(ctx, db, ShapeBucketConfig{
+			Kind:  models.PostgresV3,
+			Shape: "num-pref-spent-fallthrough",
+			Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
+				for _, m := range mocks {
+					if !visit(m) {
+						break
+					}
+				}
+				return nil
+			},
+			Extract: func(m *models.Mock) ShapeBucketExtracted {
+				cls := ShapeBucketSlotUnsafe
+				if m.Name == "rec-0-num" {
+					cls = ShapeBucketSlotPlain
+				}
+				return ShapeBucketExtracted{
+					Slots: []ShapeBucketSlot{
+						{FieldName: "order_id", Value: m.Spec.Metadata["id"], Class: cls},
+						{FieldName: "biz_date", Value: m.Spec.Metadata["day"], Class: ShapeBucketSlotDate},
+					},
+					AnswerHasData: true,
+					LoginHash:     1,
+				}
+			},
+		})
+		if err != nil || !idx.Complete {
+			t.Fatalf("build err=%v complete=%v", err, idx != nil && idx.Complete)
+		}
+		live := []ShapeBucketSlot{
+			{FieldName: "order_id", Value: "1001", Class: ShapeBucketSlotPlain},
+			{FieldName: "biz_date", Value: "2026-12-28", Class: ShapeBucketSlotDate},
+		}
+		qopts := ShapeBucketQueryOpts{Now: nowTS, AppZone: time.UTC, LoginHash: 1}
+		q := idx.Query(live, qopts)
+		if q.Status != ShapeBucketQueryMatched || !q.GiantBucket {
+			t.Fatalf("want GiantBucket matched, got status=%v giant=%v", q.Status, q.GiantBucket)
+		}
+		won1, ri1, err1 := idx.ClaimNextOrdered(ctx, q.BucketSig, live, qopts, func(string) bool { return false },
+			func(_ uint32, _ string, _ ShapeBucketRecMeta) (ShapeBucketClaimStatus, error) { return ShapeBucketClaimWon, nil })
+		if err1 != nil || !won1 || idx.RecName(ri1) != "rec-0-num" {
+			t.Fatalf("caller 1 want rec-0-num, got won=%v name=%q err=%v", won1, idx.RecName(ri1), err1)
+		}
+		won2, ri2, err2 := idx.ClaimNextOrdered(ctx, q.BucketSig, live, qopts, func(string) bool { return false },
+			func(_ uint32, _ string, _ ShapeBucketRecMeta) (ShapeBucketClaimStatus, error) { return ShapeBucketClaimWon, nil })
+		if err2 != nil || !won2 || idx.RecName(ri2) != "rec-01-unsafe" {
+			t.Fatalf("caller 2 must fall through to rec-01-unsafe after rec-0-num spent, got won=%v name=%q err=%v", won2, idx.RecName(ri2), err2)
+		}
+	})
+}
+
+func TestShapeBucketWriteColumnProbePresencePreservedOnUnclearAndExactOnly(t *testing.T) {
+	ctx := context.Background()
+	recTS := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name string
+		v2   string
+	}{
+		{name: "number_plus_order_word", v2: "order-1002"},
+		{name: "number_plus_datelike_num", v2: "2015551234"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mocks := []*models.Mock{
+				makeTestRecMock("rec-0", recTS, map[string]string{"id": "1001"}),
+				makeTestRecMock("rec-1", recTS.Add(time.Millisecond), map[string]string{"id": tc.v2}),
+			}
+			db := newShapeBucketTestDB(mocks)
+			idx, _, err := GetOrBuildShapeBucketIndex(ctx, db, ShapeBucketConfig{
+				Kind:    models.PostgresV3,
+				IsWrite: true,
+				Shape:   "write-presence-" + tc.name,
+				Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
+					for _, m := range mocks {
+						if !visit(m) {
+							break
+						}
+					}
+					return nil
+				},
+				Extract: func(m *models.Mock) ShapeBucketExtracted {
+					return ShapeBucketExtracted{
+						Slots: []ShapeBucketSlot{
+							{FieldName: "order_id", Value: m.Spec.Metadata["id"], Class: ShapeBucketSlotPlain},
+						},
+						LoginHash: 1,
+					}
+				},
+			})
+			if err != nil || !idx.Complete {
+				t.Fatalf("build err=%v complete=%v", err, idx != nil && idx.Complete)
+			}
+			if idx.posPreferNumber != nil && idx.posPreferNumber[0] {
+				t.Fatalf("posPreferNumber must not leak onto posUnclearRefusable/posExactOnly write column")
+			}
+			probeOpts := ShapeBucketQueryOpts{LoginHash: 1}
+			gotPresent := idx.ProbeSlotValuePresence([]ShapeBucketSlot{{FieldName: "order_id", Value: "1001", Class: ShapeBucketSlotPlain}}, probeOpts)
+			if len(gotPresent.States) != 1 || gotPresent.States[0] != ShapeBucketSlotPresencePresent {
+				t.Fatalf("recorded 1001 want PresencePresent, got %+v", gotPresent.States)
+			}
+			gotAbsent := idx.ProbeSlotValuePresence([]ShapeBucketSlot{{FieldName: "order_id", Value: "9999", Class: ShapeBucketSlotPlain}}, probeOpts)
+			if len(gotAbsent.States) != 1 || gotAbsent.States[0] != ShapeBucketSlotPresenceAbsent {
+				t.Fatalf("never-recorded 9999 want PresenceAbsent, got %+v", gotAbsent.States)
+			}
+		})
+	}
+}
+
+func TestShapeBucketPureDateNullFirstReleasesNullHashes(t *testing.T) {
+	recTS := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+
+	runBuilder := func(nullFirst bool) *shapeBucketBuilder {
+		b := newShapeBucketBuilder(nil, false, true, DefaultShapeBucketMaxBytes)
+		addNull := func(name string, off time.Duration) {
+			b.add(makeTestRecMock(name, recTS.Add(off), nil), ShapeBucketExtracted{
+				Slots:     []ShapeBucketSlot{{FieldName: "biz_date", IsNullOrAbsent: true, Class: ShapeBucketSlotPlain}},
+				LoginHash: 1,
+			})
+		}
+		addDate := func(name string, off time.Duration) {
+			b.add(makeTestRecMock(name, recTS.Add(off), nil), ShapeBucketExtracted{
+				Slots:     []ShapeBucketSlot{{FieldName: "biz_date", Value: "2026-12-27", Class: ShapeBucketSlotDate}},
+				LoginHash: 1,
+			})
+		}
+		if nullFirst {
+			addNull("rec-n1", 0)
+			addNull("rec-n2", time.Millisecond)
+			addDate("rec-d1", 2*time.Millisecond)
+			addDate("rec-d2", 3*time.Millisecond)
+		} else {
+			addDate("rec-d1", 0)
+			addDate("rec-d2", time.Millisecond)
+			addNull("rec-n1", 2*time.Millisecond)
+			addNull("rec-n2", 3*time.Millisecond)
+		}
+		return b
+	}
+
+	bNullFirst := runBuilder(true)
+	bDateFirst := runBuilder(false)
+	if len(bNullFirst.posHashes[0]) != 0 {
+		t.Fatalf("leading null hashes must be released on first Date, got len=%d", len(bNullFirst.posHashes[0]))
+	}
+	if bNullFirst.totalBytes != bDateFirst.totalBytes {
+		t.Fatalf("builder totalBytes mismatch: nullFirst=%d dateFirst=%d", bNullFirst.totalBytes, bDateFirst.totalBytes)
+	}
+	idxNullFirst := bNullFirst.finalize(true, false)
+	idxDateFirst := bDateFirst.finalize(true, false)
+	if !idxNullFirst.PosIsDate(0) || !idxDateFirst.PosIsDate(0) {
+		t.Fatalf("both orders must stay posIsDate[0]=true")
+	}
+	if idxNullFirst.estBytes != idxDateFirst.estBytes {
+		t.Fatalf("finalized estBytes mismatch: nullFirst=%d dateFirst=%d", idxNullFirst.estBytes, idxDateFirst.estBytes)
 	}
 }

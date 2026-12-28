@@ -652,94 +652,12 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 		}
 	}
 
-	// Collect plain-number preference hits on mixed unsafe/date columns
-	// (posPreferNumber). A hit narrows strictly when matching visible
-	// recordings exist in the requested pause; a miss or hidden-only hit NEVER
-	// refuses and NEVER cuts candidates.
-	type numProbeHit struct {
-		pos     int
-		hash    uint64
-		recIdxs []uint32
-	}
-	var numHits []numProbeHit
-	if idx.posPreferNumber != nil {
-		for p := 0; p < idx.NumSlots && p < len(idx.posPreferNumber) && p < len(liveSlots); p++ {
-			if !idx.posPreferNumber[p] || idx.posIsDate[p] || !idx.posUnsafe[p] {
-				continue
-			}
-			liveSl := liveSlots[p]
-			if liveSl.IsNullOrAbsent || liveSl.Class == ShapeBucketSlotUnsafe || liveSl.Class == ShapeBucketSlotDate {
-				continue
-			}
-			if isShapeBucketUnsafeFieldName(liveSl.FieldName) ||
-				dynamicval.IsMeasuredEqualValue(liveSl.FieldName, liveSl.Value) ||
-				dynamicval.IsAppMintedOrRuntimeBucketValue(liveSl.FieldName, liveSl.Value) {
-				continue
-			}
-			if _, isNum, unc := canonicalNumericText(strings.TrimSpace(liveSl.Value)); !isNum || unc {
-				continue
-			}
-			if p >= len(idx.posIndexes) || len(idx.posIndexes[p].hashes) == 0 {
-				continue
-			}
-			h, ok := idx.canonicalQuerySlotHash(p, liveSl)
-			if !ok {
-				continue
-			}
-			pi := &idx.posIndexes[p]
-			lo, hi := findHashRange(pi.hashes, h)
-			if lo < hi {
-				numHits = append(numHits, numProbeHit{
-					pos:     p,
-					hash:    h,
-					recIdxs: pi.recIdxs[lo:hi],
-				})
-			}
-		}
-	}
-
-	applyNumHits := func(base []uint32, isAll bool) ([]uint32, bool) {
-		if len(numHits) == 0 {
-			return base, false
-		}
-		var narrowed []uint32
-		if isAll {
-			narrowed = numHits[0].recIdxs
-			for i := 1; i < len(numHits) && len(narrowed) > 0; i++ {
-				narrowed = intersectSortedUint32(narrowed, numHits[i].recIdxs)
-			}
-		} else {
-			narrowed = base
-			for i := 0; i < len(numHits) && len(narrowed) > 0; i++ {
-				narrowed = intersectSortedUint32(narrowed, numHits[i].recIdxs)
-			}
-		}
-		if len(narrowed) == 0 {
-			return base, false
-		}
-		if len(idx.undecidedRecs) > 0 {
-			narrowed = unionSortedUint32(narrowed, idx.undecidedRecs)
-		}
-		if idx.classifySliceVisibility(narrowed, opts).pauseCount == 0 {
-			return base, false
-		}
-		for _, nh := range numHits {
-			sigBuf[0] = 'P'
-			binary.LittleEndian.PutUint32(sigBuf[1:5], uint32(nh.pos))
-			binary.LittleEndian.PutUint64(sigBuf[5:13], nh.hash)
-			_, _ = sigH.Write(sigBuf[:13])
-		}
-		return narrowed, true
-	}
-
-	// Preferential unclear-value ranking (when RefuseUnclear is off): a HIT on
-	// posUnclearRefusable (NEVER posExactOnly) is a PURE PREFERENCE, NEVER a
-	// cut. Base candidates stay identical to 7400f5029f so an unclear hit alone
-	// never yields NoneVisible, NoneInPresentPause, AllSpent, or NeverRecorded.
-	var preferredUnclear []uint32
-	if !allowUnclear {
-		preferredUnclear = idx.preferredUnclearRecs(liveSlots)
-	}
+	// Preferential value ranking (PURE PREFERENCE, NEVER a cut):
+	//  - posUnclearRefusable hits (when RefuseUnclear is off; NEVER posExactOnly)
+	//  - posPreferNumber hits on mixed unsafe/date columns (always active)
+	// Base candidates stay identical so a preference hit NEVER yields
+	// NoneVisible, NoneInPresentPause, AllSpent, cross-login drop, or NeverRecorded.
+	preferredUnclear := idx.preferredRecs(liveSlots, !allowUnclear)
 
 	writeUnknownUUIDs := func() {
 		for _, p := range uuidMissPositions {
@@ -765,9 +683,6 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 					binary.LittleEndian.PutUint32(sigBuf[1:5], uint32(uh.pos))
 					binary.LittleEndian.PutUint64(sigBuf[5:13], uh.hash)
 					_, _ = sigH.Write(sigBuf[:13])
-				}
-				if narrowedNum, ok := applyNumHits(narrowed, false); ok {
-					narrowed = narrowedNum
 				}
 				writeUnknownUUIDs()
 				var bsig [32]byte
@@ -834,16 +749,6 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 			}
 			for _, uh := range uuidHits {
 				uuidMissPositions = append(uuidMissPositions, uh.pos)
-			}
-		}
-		if narrowedNum, ok := applyNumHits(nil, true); ok {
-			writeUnknownUUIDs()
-			var bsig [32]byte
-			copy(bsig[:], sigH.Sum(nil))
-			return shapeBucketWholeSetResolution{
-				cands:            narrowedNum,
-				preferredUnclear: preferredUnclear,
-				bucketSig:        bsig,
 			}
 		}
 		writeUnknownUUIDs()
@@ -940,9 +845,6 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 			}
 		}
 	}
-	if narrowedNum, ok := applyNumHits(cur, false); ok {
-		cur = narrowedNum
-	}
 	writeUnknownUUIDs()
 	var bsig [32]byte
 	copy(bsig[:], sigH.Sum(nil))
@@ -954,21 +856,25 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 	}
 }
 
-// preferredUnclearHitsKey locates every matching unclear-column posting slice
-// for liveSlots together with a deterministic SHA-256 key over the matching
-// (position, hash) pairs so callers can look up a cached leaf projection in
-// O(1) without intersecting or scanning posting lists on every call.
-func (idx *ShapeBucketIndex) preferredUnclearHitsKey(liveSlots []ShapeBucketSlot) (hitSlices [][]uint32, key [32]byte, ok bool) {
-	if idx == nil || idx.posUnclearRefusable == nil {
+// preferredHitsKey locates every matching pure-preference posting slice for
+// liveSlots (posUnclearRefusable when includeUnclear is true, plus
+// posPreferNumber on mixed unsafe/date columns) together with a deterministic
+// SHA-256 key over the matching (tag, position, hash) tuples so callers can
+// look up a cached leaf projection in O(1) without cutting base candidates.
+func (idx *ShapeBucketIndex) preferredHitsKey(liveSlots []ShapeBucketSlot, includeUnclear bool) (hitSlices [][]uint32, key [32]byte, ok bool) {
+	if idx == nil || (idx.posUnclearRefusable == nil && idx.posPreferNumber == nil) {
 		return nil, [32]byte{}, false
 	}
-	var hbuf [12]byte
+	var hbuf [13]byte
 	h := sha256.New()
-	for p := 0; p < idx.NumSlots && p < len(idx.posUnclearRefusable) && p < len(liveSlots); p++ {
-		if !idx.posUnclearRefusable[p] || idx.posIsDate[p] || !idx.posUnsafe[p] {
+	for p := 0; p < idx.NumSlots && p < len(liveSlots); p++ {
+		if idx.posIsDate[p] || !idx.posUnsafe[p] {
 			continue
 		}
-		if idx.posPreferUUID != nil && p < len(idx.posPreferUUID) && idx.posPreferUUID[p] {
+		isUnc := includeUnclear && idx.posUnclearRefusable != nil && p < len(idx.posUnclearRefusable) && idx.posUnclearRefusable[p] &&
+			(idx.posPreferUUID == nil || p >= len(idx.posPreferUUID) || !idx.posPreferUUID[p])
+		isNumPref := !isUnc && idx.posPreferNumber != nil && p < len(idx.posPreferNumber) && idx.posPreferNumber[p]
+		if !isUnc && !isNumPref {
 			continue
 		}
 		liveSl := liveSlots[p]
@@ -979,6 +885,11 @@ func (idx *ShapeBucketIndex) preferredUnclearHitsKey(liveSlots []ShapeBucketSlot
 			dynamicval.IsMeasuredEqualValue(liveSl.FieldName, liveSl.Value) ||
 			dynamicval.IsAppMintedOrRuntimeBucketValue(liveSl.FieldName, liveSl.Value) {
 			continue
+		}
+		if isNumPref {
+			if _, isNum, unc := canonicalNumericText(strings.TrimSpace(liveSl.Value)); !isNum || unc {
+				continue
+			}
 		}
 		if p >= len(idx.posIndexes) || len(idx.posIndexes[p].hashes) == 0 {
 			continue
@@ -991,8 +902,13 @@ func (idx *ShapeBucketIndex) preferredUnclearHitsKey(liveSlots []ShapeBucketSlot
 		lo, hi := findHashRange(pi.hashes, vh)
 		if lo < hi {
 			hitSlices = append(hitSlices, pi.recIdxs[lo:hi])
-			binary.LittleEndian.PutUint32(hbuf[0:4], uint32(p))
-			binary.LittleEndian.PutUint64(hbuf[4:12], vh)
+			if isUnc {
+				hbuf[0] = 'U'
+			} else {
+				hbuf[0] = 'N'
+			}
+			binary.LittleEndian.PutUint32(hbuf[1:5], uint32(p))
+			binary.LittleEndian.PutUint64(hbuf[5:13], vh)
 			_, _ = h.Write(hbuf[:])
 		}
 	}
@@ -1001,6 +917,12 @@ func (idx *ShapeBucketIndex) preferredUnclearHitsKey(liveSlots []ShapeBucketSlot
 	}
 	h.Sum(key[:0])
 	return hitSlices, key, true
+}
+
+// preferredUnclearHitsKey locates every matching pure-preference posting slice
+// for liveSlots (posUnclearRefusable and posPreferNumber) for ClaimNextOrdered.
+func (idx *ShapeBucketIndex) preferredUnclearHitsKey(liveSlots []ShapeBucketSlot) (hitSlices [][]uint32, key [32]byte, ok bool) {
+	return idx.preferredHitsKey(liveSlots, true)
 }
 
 func intersectPrefHitSlices(hitSlices [][]uint32) []uint32 {
@@ -1022,16 +944,24 @@ func intersectPrefHitSlices(hitSlices [][]uint32) []uint32 {
 	return cur
 }
 
-// preferredUnclearRecs returns the sorted recIdxs matching every hitting
-// posUnclearRefusable slot (NEVER posExactOnly, NEVER unsafe/runtime/measured
-// fields). Used strictly as a preference ahead of the base candidate list,
-// never as a cut or refusal.
-func (idx *ShapeBucketIndex) preferredUnclearRecs(liveSlots []ShapeBucketSlot) []uint32 {
-	hitSlices, _, ok := idx.preferredUnclearHitsKey(liveSlots)
+// preferredRecs returns the sorted recIdxs matching every hitting pure-
+// preference slot (posUnclearRefusable when includeUnclear is true, plus
+// posPreferNumber). Used strictly as a preference ahead of the base candidate
+// list, never as a cut or refusal.
+func (idx *ShapeBucketIndex) preferredRecs(liveSlots []ShapeBucketSlot, includeUnclear bool) []uint32 {
+	hitSlices, _, ok := idx.preferredHitsKey(liveSlots, includeUnclear)
 	if !ok {
 		return nil
 	}
 	return intersectPrefHitSlices(hitSlices)
+}
+
+// preferredUnclearRecs returns the sorted recIdxs matching every hitting
+// posUnclearRefusable / posPreferNumber slot (NEVER posExactOnly, NEVER
+// unsafe/runtime/measured fields). Used strictly as a preference ahead of the
+// base candidate list, never as a cut or refusal.
+func (idx *ShapeBucketIndex) preferredUnclearRecs(liveSlots []ShapeBucketSlot) []uint32 {
+	return idx.preferredRecs(liveSlots, true)
 }
 
 type shapeBucketVisCounts struct {

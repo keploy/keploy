@@ -1075,6 +1075,14 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) bool 
 				continue
 			}
 			b.posIsDate[p] = true
+			// Any hashes accumulated before the first Date on a pure-date column
+			// can only be leading NULL entries (!b.posSawNonDate[p]); release them
+			// and reconcile totalBytes so [Null, Date, ...] matches [Date, Null, ...].
+			if len(b.posHashes[p]) > 0 {
+				b.totalBytes -= int64(len(b.posHashes[p])) * 12
+				b.posHashes[p] = nil
+				b.posRecIdxs[p] = nil
+			}
 			ord := b.datePosOrdinals[p]
 			if ord < 0 {
 				ord = len(b.dateSlots)
@@ -1400,7 +1408,9 @@ func (b *shapeBucketBuilder) finalize(complete, truncated bool) *ShapeBucketInde
 
 	var posPreferNumber []bool
 	for p := 0; p < b.numSlots; p++ {
-		preferNum := b.posUnsafe[p] && !b.posDroppedForSize[p] && !b.posIsDate[p] && b.posSawNumber[p] && len(b.posHashes[p]) > 0
+		preferNum := b.posUnsafe[p] && !b.posDroppedForSize[p] && !b.posIsDate[p] &&
+			!b.posUnclearRefusable[p] && !b.posExactOnly[p] &&
+			b.posSawNumber[p] && len(b.posHashes[p]) > 0
 		keepHashes := !b.posUnsafe[p] || b.posPreferUUID[p] || b.posUnclearRefusable[p] || b.posExactOnly[p] || preferNum
 		if !keepHashes || b.posIsDate[p] || len(b.posHashes[p]) == 0 {
 			b.posHashes[p] = nil
