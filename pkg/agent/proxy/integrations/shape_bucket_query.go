@@ -147,6 +147,11 @@ type ShapeBucketQueryResult struct {
 	// live UUID in the recorded set and candidates were narrowed strictly to
 	// that UUID's own recordings.
 	OwnedByRecordedUUID bool
+	// UUIDPositionDroppedForSize is true when the index byte budget forced
+	// shedding a UUID/strong-ID position (after all non-UUID positions); Query
+	// returns UseSlowPath=true so callers take the slow path and preserve D6
+	// ownership rather than offering another ID's recording.
+	UUIDPositionDroppedForSize bool
 }
 
 // canonicalQuerySlotHash aligns live slot case-folding with the cohort's
@@ -202,6 +207,16 @@ func (idx *ShapeBucketIndex) Query(liveSlots []ShapeBucketSlot, opts ShapeBucket
 	}
 
 	resolved := idx.resolveWholeSetCandidates(liveSlots, opts)
+	if resolved.uuidDroppedForSize {
+		return ShapeBucketQueryResult{
+			Status:                     ShapeBucketQueryUseSlowPath,
+			UseSlowPath:                true,
+			UUIDPositionDroppedForSize: true,
+			TotalInShape:               idx.NumRecs,
+			AllAnswersHaveData:         idx.AllAnswersHaveData,
+			AllAnswersEqual:            idx.AllAnswersEqual,
+		}
+	}
 	if resolved.wholeSetEmpty {
 		return ShapeBucketQueryResult{
 			Status:              ShapeBucketQueryNeverRecorded,
@@ -398,6 +413,7 @@ func (idx *ShapeBucketIndex) Query(liveSlots []ShapeBucketSlot, opts ShapeBucket
 type shapeBucketWholeSetResolution struct {
 	wholeSetEmpty       bool
 	allRecs             bool
+	uuidDroppedForSize  bool
 	cands               []uint32
 	preferredUnclear    []uint32
 	bucketSig           [32]byte
@@ -453,18 +469,32 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 			continue
 		}
 		liveSl := liveSlots[p]
+		skipRefusalOnMiss := false
 		if !isUnclearRefusable {
 			_, liveCls, safe, _ := classifyShapeBucketSlot(liveSl, ShapeBucketSlotSafeOpts{
 				UUIDSafeInView: uuidSafeAtQuery,
 			})
 			if !safe {
-				continue
-			}
-			// D1 class parity: SafeDifferentBucketKey guarantees
-			// VerdictDifferent only within compatible slot safe classes.
-			// Cross-class pairs (e.g. Number vs Word or Word vs Email)
-			// must not refuse.
-			if idx.posSafeClass != nil && p < len(idx.posSafeClass) {
+				if idx.posHasDateLikeNum != nil && p < len(idx.posHasDateLikeNum) && idx.posHasDateLikeNum[p] && !liveSl.IsNullOrAbsent {
+					valForKey := liveSl.Value
+					if liveSl.TrimBlank {
+						valForKey = strings.TrimSpace(valForKey)
+					}
+					if dateLike, _ := dynamicval.IsDateOrEpochLikePlainNumber(liveSl.FieldName, valForKey, dynamicval.SafeDifferentKeyOptions{
+						CaseInsensitive: liveSl.CaseInsensitive,
+					}); dateLike {
+						skipRefusalOnMiss = true
+					} else {
+						continue
+					}
+				} else {
+					continue
+				}
+			} else if idx.posSafeClass != nil && p < len(idx.posSafeClass) {
+				// D1 class parity: SafeDifferentBucketKey guarantees
+				// VerdictDifferent only within compatible slot safe classes.
+				// Cross-class pairs (e.g. Number vs Word or Word vs Email)
+				// must not refuse.
 				recCls := idx.posSafeClass[p]
 				if recCls != shapeBucketSafeClassNone && !shapeBucketSlotClassesCompatible(recCls, liveCls) {
 					continue
@@ -480,8 +510,25 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 				AllowUnclearRefusal: true,
 			})
 			if !okUnclear || sawUUID {
-				continue
+				if !sawUUID && idx.posHasDateLikeNum != nil && p < len(idx.posHasDateLikeNum) && idx.posHasDateLikeNum[p] && !liveSl.IsNullOrAbsent {
+					valForKey := liveSl.Value
+					if liveSl.TrimBlank {
+						valForKey = strings.TrimSpace(valForKey)
+					}
+					if dateLike, _ := dynamicval.IsDateOrEpochLikePlainNumber(liveSl.FieldName, valForKey, dynamicval.SafeDifferentKeyOptions{
+						CaseInsensitive: liveSl.CaseInsensitive,
+					}); dateLike {
+						skipRefusalOnMiss = true
+					} else {
+						continue
+					}
+				} else {
+					continue
+				}
 			}
+		}
+		if idx.posHasUncertainNum != nil && p < len(idx.posHasUncertainNum) && idx.posHasUncertainNum[p] && isShapeBucketLargePlainNumber(liveSl) {
+			skipRefusalOnMiss = true
 		}
 		h, ok := idx.canonicalQuerySlotHash(p, liveSl)
 		if !ok {
@@ -490,6 +537,9 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 		pi := &idx.posIndexes[p]
 		lo, hi := findHashRange(pi.hashes, h)
 		if lo == hi {
+			if skipRefusalOnMiss {
+				continue
+			}
 			safeMiss = true
 			break
 		}
@@ -513,6 +563,19 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 		return shapeBucketWholeSetResolution{
 			cands:     idx.undecidedRecs,
 			bucketSig: bsig,
+		}
+	}
+
+	// B4: If size pressure forced dropping a UUID/strong-ID position, we cannot
+	// prove D6 ownership from the index; return UseSlowPath so callers enforce
+	// ownership via the slow path instead of offering another ID's row.
+	if idx.UUIDPositionDroppedForSize {
+		for p := 0; p < idx.NumSlots && p < len(liveSlots); p++ {
+			if idx.posDroppedUUIDForSize != nil && p < len(idx.posDroppedUUIDForSize) && idx.posDroppedUUIDForSize[p] {
+				if !liveSlots[p].IsNullOrAbsent && strings.TrimSpace(liveSlots[p].Value) != "" {
+					return shapeBucketWholeSetResolution{uuidDroppedForSize: true}
+				}
+			}
 		}
 	}
 
@@ -795,15 +858,16 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 	}
 }
 
-// preferredUnclearRecs returns the sorted recIdxs matching every hitting
-// posUnclearRefusable slot (NEVER posExactOnly, NEVER unsafe/runtime/measured
-// fields). Used strictly as a preference ahead of the base candidate list,
-// never as a cut or refusal.
-func (idx *ShapeBucketIndex) preferredUnclearRecs(liveSlots []ShapeBucketSlot) []uint32 {
+// preferredUnclearHitsKey locates every matching unclear-column posting slice
+// for liveSlots together with a deterministic SHA-256 key over the matching
+// (position, hash) pairs so callers can look up a cached leaf projection in
+// O(1) without intersecting or scanning posting lists on every call.
+func (idx *ShapeBucketIndex) preferredUnclearHitsKey(liveSlots []ShapeBucketSlot) (hitSlices [][]uint32, key [32]byte, ok bool) {
 	if idx == nil || idx.posUnclearRefusable == nil {
-		return nil
+		return nil, [32]byte{}, false
 	}
-	var hitSlices [][]uint32
+	var hbuf [12]byte
+	h := sha256.New()
 	for p := 0; p < idx.NumSlots && p < len(idx.posUnclearRefusable) && p < len(liveSlots); p++ {
 		if !idx.posUnclearRefusable[p] || idx.posIsDate[p] || !idx.posUnsafe[p] {
 			continue
@@ -823,30 +887,55 @@ func (idx *ShapeBucketIndex) preferredUnclearRecs(liveSlots []ShapeBucketSlot) [
 		if p >= len(idx.posIndexes) || len(idx.posIndexes[p].hashes) == 0 {
 			continue
 		}
-		h, ok := idx.canonicalQuerySlotHash(p, liveSl)
-		if !ok {
+		vh, valid := idx.canonicalQuerySlotHash(p, liveSl)
+		if !valid {
 			continue
 		}
 		pi := &idx.posIndexes[p]
-		lo, hi := findHashRange(pi.hashes, h)
+		lo, hi := findHashRange(pi.hashes, vh)
 		if lo < hi {
 			hitSlices = append(hitSlices, pi.recIdxs[lo:hi])
+			binary.LittleEndian.PutUint32(hbuf[0:4], uint32(p))
+			binary.LittleEndian.PutUint64(hbuf[4:12], vh)
+			_, _ = h.Write(hbuf[:])
 		}
 	}
+	if len(hitSlices) == 0 {
+		return nil, [32]byte{}, false
+	}
+	h.Sum(key[:0])
+	return hitSlices, key, true
+}
+
+func intersectPrefHitSlices(hitSlices [][]uint32) []uint32 {
 	if len(hitSlices) == 0 {
 		return nil
 	}
 	if len(hitSlices) == 1 {
 		return hitSlices[0]
 	}
-	sort.Slice(hitSlices, func(i, j int) bool {
-		return len(hitSlices[i]) < len(hitSlices[j])
+	cp := make([][]uint32, len(hitSlices))
+	copy(cp, hitSlices)
+	sort.Slice(cp, func(i, j int) bool {
+		return len(cp[i]) < len(cp[j])
 	})
-	cur := hitSlices[0]
-	for i := 1; i < len(hitSlices) && len(cur) > 0; i++ {
-		cur = intersectSortedUint32(cur, hitSlices[i])
+	cur := cp[0]
+	for i := 1; i < len(cp) && len(cur) > 0; i++ {
+		cur = intersectSortedUint32(cur, cp[i])
 	}
 	return cur
+}
+
+// preferredUnclearRecs returns the sorted recIdxs matching every hitting
+// posUnclearRefusable slot (NEVER posExactOnly, NEVER unsafe/runtime/measured
+// fields). Used strictly as a preference ahead of the base candidate list,
+// never as a cut or refusal.
+func (idx *ShapeBucketIndex) preferredUnclearRecs(liveSlots []ShapeBucketSlot) []uint32 {
+	hitSlices, _, ok := idx.preferredUnclearHitsKey(liveSlots)
+	if !ok {
+		return nil
+	}
+	return intersectPrefHitSlices(hitSlices)
 }
 
 type shapeBucketVisCounts struct {
@@ -1301,11 +1390,11 @@ func (idx *ShapeBucketIndex) pauseTierOf(recIdx uint32, opts ShapeBucketQueryOpt
 }
 
 // sortCandidatesInPlace orders candidates strictly by:
-//  0. unclear-value preference hit (0 = in preferredUnclear, 1 = other; pure
-//     preference, never drops any candidate from cands)
-//  1. login tier (same known > unknown > other known -- login before zone!)
-//  2. ClockDateZoneRank over CHANGED dates only (known 0 > other 1 > mismatch 2)
-//  3. present pause first
+//  0. login tier (same known 0 > unknown 1 > other known 2 -- login FIRST!)
+//  1. ClockDateZoneRank over CHANGED dates only (known 0 > other 1 > mismatch 2)
+//  2. present pause first (0 present > 1 other)
+//  3. unclear-value preference hit (0 = in preferredUnclear, 1 = other; pure
+//     preference, never drops any candidate and never crosses login or pause)
 //  4. equal-date tie-break (fewer non-equal dates / more equal dates wins ties)
 //  5. recorded order (recIdx)
 func (idx *ShapeBucketIndex) sortCandidatesInPlace(cands []uint32, liveDates []ShapeBucketParsedDate, opts ShapeBucketQueryOpts, preferredUnclear []uint32) {
@@ -1330,10 +1419,10 @@ func (idx *ShapeBucketIndex) sortCandidatesInPlace(cands []uint32, liveDates []S
 		lt := uint64(idx.loginTierOf(ri, opts.LoginHash))
 		dz, nonEq := idx.candidateDateScore(ri, liveDates, opts, rankMemo)
 		pt := uint64(idx.pauseTierOf(ri, opts))
-		// Pack (preferUnclear:1 | loginTier:2 | dzRank:2 | pauseTier:1 | nonEqualDates:4 | recIdx:32).
+		// Pack (loginTier:2 | dzRank:2 | pauseTier:1 | preferUnclear:1 | nonEqualDates:4 | recIdx:32).
 		buf[i] = scored{
 			recIdx: ri,
-			key:    (pref << 41) | (lt << 39) | (uint64(dz) << 37) | (pt << 36) | (uint64(nonEq) << 32) | uint64(ri),
+			key:    (lt << 40) | (uint64(dz) << 38) | (pt << 37) | (pref << 36) | (uint64(nonEq) << 32) | uint64(ri),
 		}
 	}
 	sort.Slice(buf, func(i, j int) bool {
@@ -1537,6 +1626,9 @@ func (idx *ShapeBucketIndex) ProbeSlotValuePresence(
 			continue
 		}
 		if !liveSl.IsNullOrAbsent && isShapeBucketRedactedSentinel(strings.TrimSpace(liveSl.Value)) {
+			continue
+		}
+		if idx.posHasUncertainNum != nil && p < len(idx.posHasUncertainNum) && idx.posHasUncertainNum[p] && isShapeBucketLargePlainNumber(liveSl) {
 			continue
 		}
 		h, ok := idx.canonicalQuerySlotHash(p, liveSl)

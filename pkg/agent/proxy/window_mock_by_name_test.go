@@ -1,7 +1,9 @@
 package proxy
 
 import (
+	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -260,4 +262,137 @@ func TestLoadWindowMockByName_UnfilteredWindowRestoresSortOverrideOverlay(t *tes
 		t.Fatalf("overlay sortOverride lost on loadByNameIn: SortOrder=%d IsFiltered=%v (want 987654, true)",
 			got.TestModeInfo.SortOrder, got.TestModeInfo.IsFiltered)
 	}
+}
+
+func TestShapeBucketBuild_B1B2_RealMockManagerClosedAndRestaging(t *testing.T) {
+	t0 := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	makeMock := func(name, id string, dt time.Duration) *models.Mock {
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Name:    name,
+			Kind:    models.HTTP,
+			Spec: models.MockSpec{
+				ReqTimestampMock: t0.Add(dt),
+				ResTimestampMock: t0.Add(dt + time.Millisecond),
+				Metadata:         map[string]string{"id": id},
+				HTTPReq:          &models.HTTPReq{Method: models.Method("GET"), URL: "/v1/items"},
+				HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: "ok"},
+			},
+		}
+	}
+
+	t.Run("B1_real_closed_mockmanager_no_deadlock", func(t *testing.T) {
+		mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+		mm.SetMocksWithWindow(nil, []*models.Mock{makeMock("m-1", "101", 0), makeMock("m-2", "102", time.Second)}, models.BaseTime, time.Time{})
+		mm.Close()
+
+		done := make(chan struct{})
+		var (
+			idx *integrations.ShapeBucketIndex
+			err error
+		)
+		go func() {
+			defer close(done)
+			idx, _, err = integrations.GetOrBuildShapeBucketIndex(context.Background(), mm, integrations.ShapeBucketConfig{
+				Kind:  models.HTTP,
+				Shape: "real-closed-mm-b1",
+				Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
+					_ = visit(makeMock("m-1", "101", 0))
+					return nil
+				},
+				Extract: func(m *models.Mock) integrations.ShapeBucketExtracted {
+					return integrations.ShapeBucketExtracted{
+						AnswerHasData: true,
+						Slots:         []integrations.ShapeBucketSlot{{FieldName: "id", Value: m.Spec.Metadata["id"]}},
+					}
+				},
+			})
+		}()
+		select {
+		case <-done:
+			if err != nil {
+				t.Fatalf("unexpected err: %v", err)
+			}
+			if idx != nil && idx.Complete {
+				t.Fatalf("closed MockManager must return Complete=false, got Complete=true")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("B1 deadlock on real closed MockManager")
+		}
+	})
+
+	t.Run("B2_real_mockmanager_mid_staging_build_not_cached_under_new_set", func(t *testing.T) {
+		mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+		defer mm.Close()
+		set1 := []*models.Mock{makeMock("s1-1", "101", 0), makeMock("s1-2", "102", time.Second)}
+		set2 := []*models.Mock{makeMock("s2-1", "201", 2*time.Second), makeMock("s2-2", "202", 3*time.Second)}
+		mm.SetMocksWithWindow(nil, set1, models.BaseTime, time.Time{})
+
+		inStream := make(chan struct{})
+		restageDone := make(chan struct{})
+		var triggerOnce sync.Once
+		go func() {
+			<-inStream
+			mm.SetMocksWithWindow(nil, set2, models.BaseTime, time.Time{})
+			close(restageDone)
+		}()
+
+		idxMid, fromCache, err := integrations.GetOrBuildShapeBucketIndex(context.Background(), mm, integrations.ShapeBucketConfig{
+			Kind:  models.HTTP,
+			Shape: "real-mid-staging-b2",
+			Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
+				triggerOnce.Do(func() {
+					close(inStream)
+					<-restageDone
+				})
+				for _, m := range set1 {
+					if !visit(m) {
+						break
+					}
+				}
+				return nil
+			},
+			Extract: func(m *models.Mock) integrations.ShapeBucketExtracted {
+				return integrations.ShapeBucketExtracted{
+					AnswerHasData: true,
+					Slots:         []integrations.ShapeBucketSlot{{FieldName: "id", Value: m.Spec.Metadata["id"]}},
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if idxMid.Complete || fromCache {
+			t.Fatalf("mid-staging build must return Complete=false fromCache=false, got Complete=%v fromCache=%v",
+				idxMid.Complete, fromCache)
+		}
+
+		// Subsequent call on set 2 must build set 2 cleanly and see s2-1/s2-2.
+		idx2, fromCache2, err := integrations.GetOrBuildShapeBucketIndex(context.Background(), mm, integrations.ShapeBucketConfig{
+			Kind:  models.HTTP,
+			Shape: "real-mid-staging-b2",
+			Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
+				for _, m := range set2 {
+					if !visit(m) {
+						break
+					}
+				}
+				return nil
+			},
+			Extract: func(m *models.Mock) integrations.ShapeBucketExtracted {
+				return integrations.ShapeBucketExtracted{
+					AnswerHasData: true,
+					Slots:         []integrations.ShapeBucketSlot{{FieldName: "id", Value: m.Spec.Metadata["id"]}},
+				}
+			},
+		})
+		if err != nil || !idx2.Complete || fromCache2 || idx2.NumRecs != 2 {
+			t.Fatalf("set 2 build failed: err=%v complete=%v fromCache=%v numRecs=%d",
+				err, idx2 != nil && idx2.Complete, fromCache2, idx2.NumRecs)
+		}
+		q := idx2.Query([]integrations.ShapeBucketSlot{{FieldName: "id", Value: "201"}}, integrations.ShapeBucketQueryOpts{Now: t0})
+		if q.NeverRecorded || len(q.Candidates) != 1 || idx2.RecName(q.Candidates[0]) != "s2-1" {
+			t.Fatalf("set 2 query for 201 must match s2-1, got %+v", q)
+		}
+	})
 }

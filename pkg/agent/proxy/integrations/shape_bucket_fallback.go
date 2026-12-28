@@ -111,6 +111,9 @@ func isContextCancelErr(err error) bool {
 //     stream slot while calling run so nested stream acquisition can never hang.
 //   - run must not recursively invoke RunShapeBucketSharedFallback on the same
 //     exact key.
+//   - If ctx cancels mid-run while run returns a nil error (as store streamers
+//     do on early stop), ctx.Err() is recorded so surviving waiters retry
+//     instead of receiving a truncated shared "nothing there".
 func RunShapeBucketSharedFallback[R any](
 	ctx context.Context,
 	db MockMemDb,
@@ -158,31 +161,29 @@ func RunShapeBucketSharedFallbackWithOpts[R any](
 	if ctx != nil && ctx.Err() != nil {
 		return zero, false, ctx.Err()
 	}
-	base := unwrapShapeScanBase(db)
-	if base == nil {
+	runDirect := func() (R, bool, error) {
 		if stats != nil {
 			stats.FallbackPasses.Add(1)
 		}
 		res, err := run(ctx)
+		if err == nil && isFallbackNothingThere(res, fbOpts.IsNothingThere) && ctx != nil && ctx.Err() != nil {
+			err = ctx.Err()
+		}
 		return res, false, err
+	}
+	base := unwrapShapeScanBase(db)
+	if base == nil || shapeBucketBypassedOn(db, base) {
+		return runDirect()
 	}
 	raw, kept := Keep(base, shapeBucketFallbackSlot[R]{}, func() any {
 		return &shapeBucketFallbackCoalescer[R]{}
 	})
 	if !kept {
-		if stats != nil {
-			stats.FallbackPasses.Add(1)
-		}
-		res, err := run(ctx)
-		return res, false, err
+		return runDirect()
 	}
 	fc, ok := raw.(*shapeBucketFallbackCoalescer[R])
 	if !ok || fc == nil {
-		if stats != nil {
-			stats.FallbackPasses.Add(1)
-		}
-		res, err := run(ctx)
-		return res, false, err
+		return runDirect()
 	}
 	fc.armWhenRestaged(base)
 
@@ -222,11 +223,7 @@ func RunShapeBucketSharedFallbackWithOpts[R any](
 			// Leader found a non-empty result (e.g. claimed a recording).
 			// NEVER share a recording across callers: run directly so this
 			// caller finds and claims its own distinct recording.
-			if stats != nil {
-				stats.FallbackPasses.Add(1)
-			}
-			res, err := run(ctx)
-			return res, false, err
+			return runDirect()
 		}
 		call := &shapeBucketFallbackCall[R]{done: make(chan struct{})}
 		if fc.inFlight == nil {
@@ -261,6 +258,10 @@ func RunShapeBucketSharedFallbackWithOpts[R any](
 			}
 			res, err = run(ctx)
 			nothingThere := err == nil && isFallbackNothingThere(res, fbOpts.IsNothingThere)
+			if err == nil && nothingThere && ctx != nil && ctx.Err() != nil {
+				err = ctx.Err()
+				nothingThere = false
+			}
 			fc.mu.Lock()
 			if nothingThere {
 				call.sharedNothing = true
@@ -277,11 +278,7 @@ func RunShapeBucketSharedFallbackWithOpts[R any](
 		}()
 		return res, false, err
 	}
-	if stats != nil {
-		stats.FallbackPasses.Add(1)
-	}
-	res, err := run(ctx)
-	return res, false, err
+	return runDirect()
 }
 
 func writeLenPrefixedBytes(h interface{ Write([]byte) (int, error) }, s string) {
@@ -604,7 +601,7 @@ func RunShapeBucketBatchedFallback(
 	}
 
 	base := unwrapShapeScanBase(db)
-	if base == nil {
+	if base == nil || shapeBucketBypassedOn(db, base) {
 		return runDirect()
 	}
 	raw, kept := Keep(base, shapeBucketBatchSlot{}, func() any {
