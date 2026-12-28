@@ -480,7 +480,11 @@ func TestMySQL_UUIDPlusDate_ThirdChangedValueRefused(t *testing.T) {
 							names := make([]string, 0, 20)
 							recTS := p1TS
 							if openTest {
-								recTS = recBase.Add(5 * time.Second)
+								if tc.wantOK {
+									recTS = recBase.Add(9 * time.Second)
+								} else {
+									recTS = recBase.Add(5 * time.Second)
+								}
 							}
 							for i := 0; i < 20; i++ {
 								var m *models.Mock
@@ -498,8 +502,12 @@ func TestMySQL_UUIDPlusDate_ThirdChangedValueRefused(t *testing.T) {
 							mm, _, _ := setupPauseManager(t, true, recBase, pool)
 							mm.SetAppClock(func(time.Time) (time.Time, bool) { return dayCase.liveClock, true })
 							if openTest {
-								mm.ServeExactWorker(names)
-								mm.ServeExactTest("T1", nil)
+								if tc.wantOK {
+									mm.ServeExactTest("T1", pool)
+								} else {
+									mm.ServeExactWorker(names)
+									mm.ServeExactTest("T1", nil)
+								}
 							} else {
 								mm.ServeExactTest("T1", nil)
 								mm.ReleaseExactTest("T1", recBase.Add(12*time.Second))
