@@ -481,4 +481,180 @@ func TestMySQL_FiveDoors_LaterPauseConcurrentChangedWrite_SkipNotCall(t *testing
 			}
 		}
 	})
+
+	t.Run("single_masked_outside_unclear_worker_pool_uuid_aab", func(t *testing.T) {
+		// Worker pool labels (worker-1 vs worker-2) are judged Unclear by
+		// dynamicval and random UUID tokens are judged AppMinted, so own
+		// look-alike pickers would steal worker-1's call into worker-2's
+		// Concurrent recording unless the equal-at-unmasked-places deferred
+		// masked outside fallback runs BEFORE own look-alike pickers.
+		// Verify A, A, B across read/write x prepared/text:
+		//   reads:  A, A, B -> (worker-1, worker-1, worker-2)
+		//   writes: A, A, B -> (101, refused, 202)
+		const uuidPat = `^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`
+		const recUUIDA = "f47ac10b-58cc-4372-a567-0e02b2c3d479"
+		const recUUIDB = "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"
+		const liveUUID1 = "6ba7b810-9dad-41d1-80b4-00c04fd430c8"
+		const liveUUID2 = "e3b0c442-98fc-4c14-9afb-f4c8996fb924"
+		const liveUUID3 = "3d6f0a8e-7c21-4f59-9a43-1e8b2c7d4f6a"
+
+		p1TS := t1End.Add(5 * time.Second)
+		t3Start := recBase.Add(50 * time.Second)
+		t3End := recBase.Add(60 * time.Second)
+		laterStraddleReq := t3Start.Add(-5 * time.Millisecond)
+		laterStraddleRes := t3Start.Add(5 * time.Millisecond)
+		samePauseStraddleReq := t2Start.Add(-5 * time.Millisecond)
+		samePauseStraddleRes := t2Start.Add(5 * time.Millisecond)
+		wins := []models.TestWindow{
+			{TestCase: "test-1", Start: t1Start, End: t1End},
+			{TestCase: "test-2", Start: t2Start, End: t2End},
+			{TestCase: "test-3", Start: t3Start, End: t3End},
+		}
+
+		for _, masked := range []bool{false, true} {
+			mode := "plain"
+			if masked {
+				mode = "masked"
+			}
+			for _, isWrite := range []bool{false, true} {
+				for _, isText := range []bool{false, true} {
+					kind := "read"
+					if isWrite {
+						kind = "write"
+					}
+					proto := "prepared"
+					if isText {
+						proto = "text"
+					}
+					t.Run(mode+"/"+kind+"/"+proto, func(t *testing.T) {
+						const readPrepSQL = "SELECT id, scope FROM worker_sessions WHERE worker = ? AND token = ?"
+						const writePrepSQL = "INSERT INTO worker_sessions (worker, token) VALUES (?, ?)"
+						mkRowResp := func(m *models.Mock, payload string) {
+							m.Spec.MySQLResponses[0].Header.Type = "TextResultSet"
+							m.Spec.MySQLResponses[0].Message = &mysql.TextResultSet{
+								Columns: []*mysql.ColumnDefinition41{{Name: "scope"}},
+								Rows:    []*mysql.TextRow{{Values: []mysql.ColumnEntry{{Name: "scope", Value: payload}}}},
+							}
+							m.Spec.MySQLResponses[0].Payload = payload
+						}
+
+						var outA, concB *models.Mock
+						if !isWrite {
+							if isText {
+								outA = mkPauseQueryMock("pool-read-w1", "SELECT id, scope FROM worker_sessions WHERE worker = 'worker-1' AND token = '"+recUUIDA+"'", 0, 0, 0x0002, p1TS, nil)
+								concB = mkPauseQueryMock("pool-read-w2", "SELECT id, scope FROM worker_sessions WHERE worker = 'worker-2' AND token = '"+recUUIDB+"'", 0, 0, 0x0002, laterStraddleReq, nil)
+							} else {
+								outA = mkPauseExecMock("pool-read-w1", readPrepSQL, []mysql.Parameter{
+									{Type: uint16(mysql.FieldTypeString), Value: "worker-1"},
+									{Type: uint16(mysql.FieldTypeString), Value: recUUIDA},
+								}, 0, 0, 0x0002, p1TS, nil)
+								concB = mkPauseExecMock("pool-read-w2", readPrepSQL, []mysql.Parameter{
+									{Type: uint16(mysql.FieldTypeString), Value: "worker-2"},
+									{Type: uint16(mysql.FieldTypeString), Value: recUUIDB},
+								}, 0, 0, 0x0002, laterStraddleReq, nil)
+							}
+							mkRowResp(outA, "w1-row")
+							mkRowResp(concB, "w2-row")
+							concB.Spec.ReqTimestampMock = laterStraddleReq
+							concB.Spec.ResTimestampMock = laterStraddleRes
+						} else {
+							if isText {
+								outA = mkPauseQueryMock("pool-write-w1", "INSERT INTO worker_sessions (worker, token) VALUES ('worker-1', '"+recUUIDA+"')", 101, 1, 0x0002, p1TS, nil)
+								concB = mkPauseQueryMock("pool-write-w2", "INSERT INTO worker_sessions (worker, token) VALUES ('worker-2', '"+recUUIDB+"')", 202, 1, 0x0002, samePauseStraddleReq, nil)
+							} else {
+								outA = mkPauseExecMock("pool-write-w1", writePrepSQL, []mysql.Parameter{
+									{Type: uint16(mysql.FieldTypeString), Value: "worker-1"},
+									{Type: uint16(mysql.FieldTypeString), Value: recUUIDA},
+								}, 101, 1, 0x0002, p1TS, nil)
+								concB = mkPauseExecMock("pool-write-w2", writePrepSQL, []mysql.Parameter{
+									{Type: uint16(mysql.FieldTypeString), Value: "worker-2"},
+									{Type: uint16(mysql.FieldTypeString), Value: recUUIDB},
+								}, 202, 1, 0x0002, samePauseStraddleReq, nil)
+							}
+							concB.Spec.ReqTimestampMock = samePauseStraddleReq
+							concB.Spec.ResTimestampMock = samePauseStraddleRes
+						}
+						for _, m := range []*models.Mock{outA, concB} {
+							m.Spec.Metadata["type"] = "mocks"
+							if masked {
+								m.Noise = []string{uuidPat}
+							}
+						}
+						concB.TestModeInfo.Concurrent = true
+
+						mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+						t.Cleanup(mm.Close)
+						mm.SetExactMatching(true)
+						mm.SeedRecordedWindows(wins)
+						mm.SetMocksWithWindow(nil, []*models.Mock{outA, concB}, models.BaseTime, t3End)
+						mm.ServeExactBackground(models.RecordedWithS12Routing, []string{outA.Name}, nil)
+						mm.ServeExactTestConcurrent("test-2", nil, []*models.Mock{concB})
+
+						call := func(worker, tok string) (*mysql.Response, bool, string, error) {
+							if !isWrite {
+								if isText {
+									req, dc := mkPauseQueryLive("SELECT id, scope FROM worker_sessions WHERE worker = '" + worker + "' AND token = '" + tok + "'")
+									return replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+								}
+								req, dc := mkPauseExecLive(readPrepSQL, []mysql.Parameter{
+									{Type: uint16(mysql.FieldTypeString), Value: worker},
+									{Type: uint16(mysql.FieldTypeString), Value: tok},
+								})
+								return replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+							}
+							if isText {
+								req, dc := mkPauseQueryLive("INSERT INTO worker_sessions (worker, token) VALUES ('" + worker + "', '" + tok + "')")
+								return replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+							}
+							req, dc := mkPauseExecLive(writePrepSQL, []mysql.Parameter{
+								{Type: uint16(mysql.FieldTypeString), Value: worker},
+								{Type: uint16(mysql.FieldTypeString), Value: tok},
+							})
+							return replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+						}
+
+						tokA1, tokA2, tokB := recUUIDA, recUUIDA, recUUIDB
+						if masked {
+							tokA1, tokA2, tokB = liveUUID1, liveUUID2, liveUUID3
+						}
+
+						// Call 1 (A): worker-1 MUST get worker-1's row (never worker-2).
+						r1, ok1, miss1, err1 := call("worker-1", tokA1)
+						if err1 != nil || !ok1 || r1 == nil {
+							t.Fatalf("%s/%s/%s call 1 (A): want worker-1 match, got ok=%v err=%v miss=%s", mode, kind, proto, ok1, err1, miss1)
+						}
+						if !isWrite {
+							if r1.Payload != "w1-row" {
+								t.Fatalf("%s/%s/%s call 1 (A): want w1-row, got %q", mode, kind, proto, r1.Payload)
+							}
+							// Call 2 (A): read repeats worker-1.
+							r2, ok2, miss2, err2 := call("worker-1", tokA2)
+							if err2 != nil || !ok2 || r2 == nil || r2.Payload != "w1-row" {
+								t.Fatalf("%s/%s/%s call 2 (A): want w1-row, got ok=%v resp=%v err=%v miss=%s", mode, kind, proto, ok2, r2, err2, miss2)
+							}
+							// Call 3 (B): worker-2 gets worker-2's row.
+							r3, ok3, miss3, err3 := call("worker-2", tokB)
+							if err3 != nil || !ok3 || r3 == nil || r3.Payload != "w2-row" {
+								t.Fatalf("%s/%s/%s call 3 (B): want w2-row, got ok=%v resp=%v err=%v miss=%s", mode, kind, proto, ok3, r3, err3, miss3)
+							}
+						} else {
+							if okLastIDOf(r1) != 101 {
+								t.Fatalf("%s/%s/%s call 1 (A): want id=101, got id=%d", mode, kind, proto, okLastIDOf(r1))
+							}
+							// Call 2 (A): second write for worker-1 MUST refuse (never steal worker-2).
+							r2, ok2, _, err2 := call("worker-1", tokA2)
+							if err2 != nil || (ok2 && r2 != nil) {
+								t.Fatalf("%s/%s/%s call 2 (A repeat): must refuse, got ok=%v id=%d err=%v", mode, kind, proto, ok2, okLastIDOf(r2), err2)
+							}
+							// Call 3 (B): worker-2 MUST still get id=202.
+							r3, ok3, miss3, err3 := call("worker-2", tokB)
+							if err3 != nil || !ok3 || r3 == nil || okLastIDOf(r3) != 202 {
+								t.Fatalf("%s/%s/%s call 3 (B): want id=202, got ok=%v id=%d err=%v miss=%s", mode, kind, proto, ok3, okLastIDOf(r3), err3, miss3)
+							}
+						}
+					})
+				}
+			}
+		}
+	})
 }
