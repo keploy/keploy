@@ -19,6 +19,48 @@ import (
 	"go.uber.org/zap"
 )
 
+// httpRuleAWriteDiffHasPlainEntityOrEcho reports whether any dynamicval-different
+// diff in diffs (plain numbers or words, excluding UUIDs, long hex, random
+// tokens, timestamps, clock-shifted dates, JSON-RPC root id, counters, and
+// non-entity ephemeral fields) either names a plain entity ID field or has its
+// recorded value echoed in m's response body.
+func httpRuleAWriteDiffHasPlainEntityOrEcho(mockDb integrations.MockMemDb, input *req, m *models.Mock, diffs []strictField) bool {
+	if len(diffs) == 0 {
+		return false
+	}
+	opts := integrations.DynamicValOptions(mockDb, recordedTimestampOf(m))
+	if opts.Now.IsZero() {
+		opts.Now = integrations.AppClockNow(mockDb, time.Now())
+	}
+	jsonRPCChecked := false
+	jsonRPCBoth := false
+	for _, f := range diffs {
+		single := []strictField{f}
+		if allDiffsAreNonEntityEphemeral(single) || isOutsideCounterFieldPath(f.diff.Path) {
+			continue
+		}
+		rec := strings.TrimSpace(unquoteStrictDiffVal(f.diff.Expected))
+		live := strings.TrimSpace(unquoteStrictDiffVal(f.diff.Actual))
+		fieldOpts := opts
+		fieldOpts.FieldName = f.diff.Path
+		if f.diff.Path == "body.id" {
+			if !jsonRPCChecked {
+				jsonRPCChecked = true
+				jsonRPCBoth = bodiesAreJSONRPCObjects(m.Spec.HTTPReq, input)
+			}
+			fieldOpts.JSONRPCRootID = jsonRPCBoth
+		}
+		v, _, _ := dynamicval.MatchFieldValueVerdict(f.diff.Path, rec, live, fieldOpts)
+		if v != dynamicval.VerdictDifferent || dynamicval.SameClockDistance(rec, live, fieldOpts) {
+			continue
+		}
+		if anyDiffIsPlainEntityIDField(single) || responseEchoesRecordedDiffValue(m, single) {
+			return true
+		}
+	}
+	return false
+}
+
 // filterSameRecordedBody returns the subset of fits whose recorded request body
 // is byte-equal to chosen's recorded request body, preserving slice order.
 func filterSameRecordedBody(fits []*models.Mock, chosen *models.Mock) []*models.Mock {
@@ -150,6 +192,10 @@ func outsideExactContentKey(method, normPath string, liveQuery url.Values, body 
 // (O(1) on miss, targeted loads on hit) so changed outside writes never scan
 // the whole set per call.
 func findAllExactHTTPMatchesInRecordedSet(mockDb integrations.MockMemDb, input *req, live destination) []*models.Mock {
+	return findAllExactHTTPMatchesInRecordedSetCtx(context.Background(), mockDb, input, live)
+}
+
+func findAllExactHTTPMatchesInRecordedSetCtx(ctx context.Context, mockDb integrations.MockMemDb, input *req, live destination) []*models.Mock {
 	if mockDb == nil || input == nil || input.url == nil {
 		return nil
 	}
@@ -159,9 +205,6 @@ func findAllExactHTTPMatchesInRecordedSet(mockDb integrations.MockMemDb, input *
 	seenMatch := make(map[string]struct{}, 4)
 	consider := func(rm *models.Mock) {
 		if rm == nil || rm.Kind != models.HTTP || rm.Spec.HTTPReq == nil || !hasHTTPResponseOrSpilled(rm) {
-			return
-		}
-		if integrations.IsAppStartHidden(mockDb, rm) {
 			return
 		}
 		if rm.Name != "" {
@@ -253,7 +296,7 @@ func findAllExactHTTPMatchesInRecordedSet(mockDb integrations.MockMemDb, input *
 			}
 			if len(remaining) > 0 {
 				if r, okR := mockDb.(integrations.StagedRecordingReader); okR {
-					_ = r.RangeStagedRecordings(models.HTTP, reqKeys, func(rm *models.Mock) bool {
+					if sErr := r.RangeStagedRecordings(models.HTTP, reqKeys, func(rm *models.Mock) bool {
 						if rm == nil {
 							return true
 						}
@@ -263,7 +306,9 @@ func findAllExactHTTPMatchesInRecordedSet(mockDb integrations.MockMemDb, input *
 						delete(remaining, rm.Name)
 						consider(rm)
 						return len(remaining) > 0
-					})
+					}); sErr != nil {
+						noteHTTPStartHerdNonShareable(ctx)
+					}
 				}
 			}
 			if len(remaining) > 0 {
@@ -274,20 +319,28 @@ func findAllExactHTTPMatchesInRecordedSet(mockDb integrations.MockMemDb, input *
 					delete(remaining, name)
 					if rm, loadErr := load(); loadErr == nil {
 						consider(rm)
+					} else {
+						noteHTTPStartHerdNonShareable(ctx)
 					}
 					return len(remaining) > 0
 				})
-				if rErr == nil && !whole && len(remaining) > 0 {
-					_, _ = integrations.RangeAllRecordedSet(mockDb, func(name string, load func() (*models.Mock, error)) bool {
+				if rErr != nil {
+					noteHTTPStartHerdNonShareable(ctx)
+				} else if !whole && len(remaining) > 0 {
+					if _, allErr := integrations.RangeAllRecordedSet(mockDb, func(name string, load func() (*models.Mock, error)) bool {
 						if _, want := remaining[name]; !want {
 							return true
 						}
 						delete(remaining, name)
 						if rm, loadErr := load(); loadErr == nil {
 							consider(rm)
+						} else {
+							noteHTTPStartHerdNonShareable(ctx)
 						}
 						return len(remaining) > 0
-					})
+					}); allErr != nil {
+						noteHTTPStartHerdNonShareable(ctx)
+					}
 				}
 			}
 			if len(matches) > 1 {
@@ -302,13 +355,19 @@ func findAllExactHTTPMatchesInRecordedSet(mockDb integrations.MockMemDb, input *
 	check := func(_ string, load func() (*models.Mock, error)) bool {
 		rm, err := load()
 		if err != nil {
+			noteHTTPStartHerdNonShareable(ctx)
 			return true
 		}
 		consider(rm)
 		return true
 	}
 	if okRec, errRec := integrations.RangeRecordedSetForAppStart(mockDb, models.HTTP, check); errRec != nil || !okRec {
-		_, _ = integrations.RangeAllRecordedSet(mockDb, check)
+		if errRec != nil {
+			noteHTTPStartHerdNonShareable(ctx)
+		}
+		if _, allErr := integrations.RangeAllRecordedSet(mockDb, check); allErr != nil {
+			noteHTTPStartHerdNonShareable(ctx)
+		}
 	}
 	if len(matches) > 1 {
 		sort.SliceStable(matches, func(i, j int) bool {
@@ -481,14 +540,20 @@ func outsideRuleAQueryValuesOK(mockDb integrations.MockMemDb, input *req, m *mod
 		if slices.Equal(splitSortedQueryVals(rvs, fromJoined), splitSortedQueryVals(lvs, false)) {
 			continue
 		}
-		if isClockDateOrTimeToken(rv) && isClockDateOrTimeToken(lv) {
+		recAt := recordedTimestampOf(m)
+		liveNow := integrations.AppClockNow(mockDb, time.Now())
+		if isClockDateOrTimePair(rv, recAt, lv, liveNow) {
 			continue
 		}
 		if v, isCal := matchHTTPDatedPathSegment(rv, lv, dynamicval.Options{
-			RecordedAt: recordedTimestampOf(m),
-			Now:        integrations.AppClockNow(mockDb, time.Now()),
+			RecordedAt: recAt,
+			Now:        liveNow,
 		}); isCal && v != dynamicval.VerdictDifferent {
 			continue
+		}
+		if hasDatedTextNonDateMismatch(rv, recAt, lv, liveNow) ||
+			(isOutsidePlainNumberedID(rv) && isOutsidePlainNumberedID(lv)) {
+			return false
 		}
 		if rc := queryValueTypeClass(rv); rc != "" && rc == queryValueTypeClass(lv) {
 			continue
@@ -805,7 +870,7 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 	// time windows (ServeExactPool), stay strictly within the visible pool.
 	var exactAll []*models.Mock
 	if !integrations.ExactServing(mockDb) || integrations.RecordedWindowScheduleOf(mockDb) != nil {
-		exactAll = findAllExactHTTPMatchesInRecordedSet(mockDb, input, live)
+		exactAll = findAllExactHTTPMatchesInRecordedSetCtx(ctx, mockDb, input, live)
 	}
 	if len(exactAll) > 0 {
 		var exactWall []*models.Mock
@@ -820,7 +885,7 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 				}
 			}
 			exactWall = append(exactWall, em)
-			if isHTTPOutsideSafeExactMock(mockDb, em) {
+			if !integrations.IsAppStartHidden(mockDb, em) && isHTTPOutsideSafeExactMock(mockDb, em) {
 				safeExact = append(safeExact, em)
 			}
 		}
@@ -1127,8 +1192,11 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 		multiExactURLPollWrite := !isReadOnlyCall && input.url != nil &&
 			isHTTPOutsidePollHeartbeatPath(input.url.Path) && len(chosenTier) > 1
 		shapeDataFree := !isReadOnlyCall && isHTTPShapeDataFreeFromAnswers(input, cands)
-		readMemo := &outsideReadPoolMemo{}
+		readMemo := newOutsideReadPoolMemo(ctx)
 		for _, m := range chosenTier {
+			if hasDatedTextDiffMismatch(ctx, mockDb, input, live, m, n) {
+				continue
+			}
 			exactURL := mockMatchesExactPathAndQuery(input, m)
 			if multiExactURLPollWrite && exactURL && !h.outsideDiffsHaveIDOrEcho(ctx, mockDb, input, live, m, n) {
 				filteredTier = append(filteredTier, m)
@@ -1137,6 +1205,11 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 			enforceSingle := isReadOnlyCall || !exactURL
 			if !h.allowOutsideChangedValueForMockWithPoolAndDataFree(ctx, mockDb, input, live, m, n, servedTracker, enforceSingle, cands, shapeDataFree, readMemo) {
 				continue
+			}
+			if isNarrowOutsideHTTPWrite(input) && len(chosenTier) > 1 && !shapeDataFree && !isHTTPDataFreeWrite(input, m) {
+				if diffs := strictDiff(ctx, input, live, m, n); httpRuleAWriteDiffHasPlainEntityOrEcho(mockDb, input, m, diffs) {
+					continue
+				}
 			}
 			filteredTier = append(filteredTier, m)
 		}
@@ -1349,6 +1422,7 @@ func (h *HTTP) selectOutsideRuleASecondLookFromStore(
 			}
 			m, err := load()
 			if err != nil {
+				noteHTTPStartHerdNonShareable(ctx)
 				if !warnedLoadErr && h.Logger != nil {
 					warnedLoadErr = true
 					h.Logger.Warn("failed loading recorded HTTP mock during outside second look; skipping",
@@ -1405,8 +1479,11 @@ func (h *HTTP) selectOutsideRuleASecondLookFromStore(
 		if ctx != nil && ctx.Err() != nil {
 			return nil
 		}
-		if rangeErr != nil && h.Logger != nil {
-			h.Logger.Warn("failed streaming recorded HTTP set during outside second look", zap.Error(rangeErr))
+		if rangeErr != nil {
+			noteHTTPStartHerdNonShareable(ctx)
+			if h.Logger != nil {
+				h.Logger.Warn("failed streaming recorded HTTP set during outside second look", zap.Error(rangeErr))
+			}
 		}
 		if len(diskRaw) > 0 {
 			var err error

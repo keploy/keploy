@@ -1933,6 +1933,9 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 			if !isOwn {
 				return nil, false, nil
 			}
+			if skipLaterPauseConcurrentHTTPWrite(db, input, m) {
+				continue
+			}
 			if statefulMocks && m.TestModeInfo.Consume == models.ConsumeCursorSaturate {
 				if hasSeqView {
 					return nil, false, nil
@@ -2036,7 +2039,7 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 			if !allowHTTPChangedDiffInPhase(ctx, db, input, m, isOwn, fastDiffs, cand, markedFieldChecker{}, false, false, nil) {
 				return nil, false, nil
 			}
-		} else if isOutsideCallInGap(db) && !isHTTPDataFreeWrite(input, m) {
+		} else if skipLaterPauseConcurrentHTTPWrite(db, input, m) || (isOutsideCallInGap(db) && !isHTTPDataFreeWrite(input, m)) {
 			return nil, false, nil
 		}
 		if m.TestModeInfo.Lifetime != models.LifetimePerTest && !integrations.StartupCutoffOf(db).IsZero() {
@@ -2202,6 +2205,9 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		isOwn := useOwned || own == nil || own(m)
 		if !isOwn {
 			return nil, false, nil
+		}
+		if skipLaterPauseConcurrentHTTPWrite(db, input, m) {
+			continue
 		}
 		if statefulMocks && m.TestModeInfo.Consume == models.ConsumeCursorSaturate && hasSeqView {
 			return nil, false, nil

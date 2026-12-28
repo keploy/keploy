@@ -141,6 +141,12 @@ type learnBinding struct {
 	// set is the test number the tracker's running set began at
 	// (learn.Tracker.SetAt).
 	set uint64
+	// fromAwaiting is true when LearnBoundary observed BeginAwaiting for this
+	// open test number (keploy test's /test-capture/begin before
+	// ServeExactTestPreSend / ReleaseExactTest; the test's request has not
+	// gone out yet, so calls arriving while the store still shows its pool
+	// view stay "between tests").
+	fromAwaiting bool
 }
 
 // roundLog is one staging's take log (integrations.Take): appended to,
@@ -756,11 +762,18 @@ func (m *MockManager) LearnBoundary(t *learn.Tracker, step func(*learn.Tracker))
 	step(t)
 	r := &m.exact.round
 	n, open, _ := t.State()
+	awaiting := t.Awaiting()
 	if !r.learn.routed || n != r.learn.number {
 		// A new test number: no view is its yet.
 		r.bound = nil
 	}
-	r.learn = learnBinding{routed: true, number: n, open: open, set: t.SetAt()}
+	r.learn = learnBinding{
+		routed:       true,
+		number:       n,
+		open:         open,
+		set:          t.SetAt(),
+		fromAwaiting: open && awaiting,
+	}
 	if !open {
 		// The bound view is read only while its test is open
 		// (endedLocked), and a number the tracker ended never opens
@@ -1145,6 +1158,10 @@ func (m *MockManager) RoundMeta(tracker *learn.Tracker) (integrations.RoundMeta,
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	v := m.exact.view.Load()
+	preSend := v != nil && v.isBeforeReqSent(markedAt)
+	if preSend {
+		v = v.preSendPool
+	}
 	if v == nil || r.onRead != nil {
 		return integrations.RoundMeta{}, false
 	}
@@ -1176,7 +1193,11 @@ func (m *MockManager) RoundMeta(tracker *learn.Tracker) (integrations.RoundMeta,
 		meta.Learn = learnRead
 		meta.LearnHasHTTPPut = ps.HasHTTPPut
 	}
-	meta.Phase, meta.Boundary, meta.Ended = m.phaseLocked(v, learnRead)
+	if preSend {
+		meta.Phase, meta.Boundary, meta.Ended = integrations.RoundBetween, "", ""
+	} else {
+		meta.Phase, meta.Boundary, meta.Ended = m.phaseLocked(v, learnRead)
+	}
 	meta.Open = meta.Phase == integrations.RoundInTest
 
 	// Read HTTP stored/staging generations in O(1).
@@ -2275,7 +2296,6 @@ func (h *heldScope) OutsidePoolRevision(kind models.Kind) uint64 {
 var _ integrations.OutsidePoolRevisionReader = (*heldScope)(nil)
 
 func (h *heldScope) OutsidePoolStructuralRevision(kind models.Kind) uint64 {
-	h.noteStartRead()
 	if h.g.at.Epoch == 0 {
 		return h.MockManager.OutsidePoolStructuralRevision(kind)
 	}
@@ -2283,6 +2303,13 @@ func (h *heldScope) OutsidePoolStructuralRevision(kind models.Kind) uint64 {
 }
 
 var _ integrations.OutsidePoolStructuralRevisionReader = (*heldScope)(nil)
+
+func (h *heldScope) StructuralStagingGeneration() uint64 {
+	if h.g.at.Epoch == 0 {
+		return h.MockManager.StructuralStagingGeneration()
+	}
+	return h.generation(h.MockManager.StructuralStagingGeneration())
+}
 
 func (h *heldScope) StagedStartupGeneration() uint64 {
 	return h.generation(h.MockManager.StagedStartupGeneration())

@@ -2,6 +2,7 @@ package dynamicval
 
 import (
 	"fmt"
+	"math/rand"
 	"testing"
 	"time"
 )
@@ -322,6 +323,236 @@ func TestDatedTextStaticSkeleton_BareNumbersAAB(t *testing.T) {
 		sB, okB := DatedTextStaticSkeleton(fmt.Sprintf("tenant-b-%d", refLive.UnixMilli()), refLive)
 		if !okA1 || !okA2 || !okB || sA1 != sA2 || sA1 == sB {
 			t.Fatalf("near bare13 A,A,B: got (%q,%v) (%q,%v) (%q,%v)", sA1, okA1, sA2, okA2, sB, okB)
+		}
+	})
+}
+
+func TestMatchDatedTextVerdict(t *testing.T) {
+	refRec := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	refLive := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	recMs := refRec.UnixMilli()
+	liveMs := refLive.UnixMilli()
+	recSec := refRec.Unix()
+	liveSec := refLive.Unix()
+	opts := Options{RecordedAt: refRec, Now: refLive}
+
+	cases := []struct {
+		name        string
+		recVal      string
+		liveVal     string
+		opts        Options
+		wantVerdict Verdict
+		wantDated   bool
+	}{
+		{
+			name:        "identical_skeleton_calendar_date",
+			recVal:      "backup-us-east-1-2026-12-20",
+			liveVal:     "backup-us-east-1-2026-12-27",
+			opts:        opts,
+			wantVerdict: VerdictAppMinted,
+			wantDated:   true,
+		},
+		{
+			name:        "pure_fractional_epoch",
+			recVal:      fmt.Sprintf("%d.123", recSec),
+			liveVal:     fmt.Sprintf("%d.987", liveSec),
+			opts:        opts,
+			wantVerdict: VerdictAppMinted,
+			wantDated:   true,
+		},
+		{
+			name:        "epoch_short_digit_suffix_3_digits",
+			recVal:      fmt.Sprintf("ORD-%d-109", recMs),
+			liveVal:     fmt.Sprintf("ORD-%d-585", liveMs),
+			opts:        opts,
+			wantVerdict: VerdictUnclear,
+			wantDated:   true,
+		},
+		{
+			name:        "epoch_short_digit_suffix_6_digits",
+			recVal:      fmt.Sprintf("ORD-%d-109234", recMs),
+			liveVal:     fmt.Sprintf("ORD-%d-58", liveMs),
+			opts:        opts,
+			wantVerdict: VerdictUnclear,
+			wantDated:   true,
+		},
+		{
+			name:        "epoch_same_len_alpha_6_with_equal_ext",
+			recVal:      fmt.Sprintf("%d-krkrmx.jpg", recMs),
+			liveVal:     fmt.Sprintf("%d-uaystm.jpg", liveMs),
+			opts:        opts,
+			wantVerdict: VerdictUnclear,
+			wantDated:   true,
+		},
+		{
+			name:        "epoch_same_len_alpha_9_with_equal_ext",
+			recVal:      fmt.Sprintf("%d-xfoqxvqbf.jpg", recMs),
+			liveVal:     fmt.Sprintf("%d-sblkeiboa.jpg", liveMs),
+			opts:        opts,
+			wantVerdict: VerdictUnclear,
+			wantDated:   true,
+		},
+		{
+			name:        "customer_after_epoch_acme_vs_globex_different",
+			recVal:      fmt.Sprintf("report-%d-acme.pdf", recMs),
+			liveVal:     fmt.Sprintf("report-%d-globex.pdf", liveMs),
+			opts:        opts,
+			wantVerdict: VerdictDifferent,
+			wantDated:   true,
+		},
+		{
+			name:        "region_after_epoch_us_east_1_vs_2_different",
+			recVal:      fmt.Sprintf("%d-us-east-1", recMs),
+			liveVal:     fmt.Sprintf("%d-us-east-2", liveMs),
+			opts:        opts,
+			wantVerdict: VerdictDifferent,
+			wantDated:   true,
+		},
+		{
+			name:        "tenant_after_epoch_tenant_7_vs_8_different",
+			recVal:      fmt.Sprintf("export_%d_tenant-7", recMs),
+			liveVal:     fmt.Sprintf("export_%d_tenant-8", liveMs),
+			opts:        opts,
+			wantVerdict: VerdictDifferent,
+			wantDated:   true,
+		},
+		{
+			name:        "prefix_diff_amit_vs_zara_different",
+			recVal:      fmt.Sprintf("amit_%d_47ona3", recMs),
+			liveVal:     fmt.Sprintf("zara_%d_q9zzz1", liveMs),
+			opts:        opts,
+			wantVerdict: VerdictDifferent,
+			wantDated:   true,
+		},
+		{
+			name:        "same_prefix_amit_random_suffix_unclear",
+			recVal:      fmt.Sprintf("amit_%d_47ona3", recMs),
+			liveVal:     fmt.Sprintf("amit_%d_q9zzz1", liveMs),
+			opts:        opts,
+			wantVerdict: VerdictUnclear,
+			wantDated:   true,
+		},
+		{
+			name:        "different_file_ext_different",
+			recVal:      fmt.Sprintf("%d-krkrmx.jpg", recMs),
+			liveVal:     fmt.Sprintf("%d-uaystm.png", liveMs),
+			opts:        opts,
+			wantVerdict: VerdictDifferent,
+			wantDated:   true,
+		},
+		{
+			name:        "short_alpha_5_same_len_different",
+			recVal:      fmt.Sprintf("report-%d-alpha.pdf", recMs),
+			liveVal:     fmt.Sprintf("report-%d-bravo.pdf", liveMs),
+			opts:        opts,
+			wantVerdict: VerdictDifferent,
+			wantDated:   true,
+		},
+		{
+			name:        "calendar_date_short_digit_suffix_stays_different",
+			recVal:      "ORD-2026-12-20-109",
+			liveVal:     "ORD-2026-12-27-585",
+			opts:        opts,
+			wantVerdict: VerdictDifferent,
+			wantDated:   true,
+		},
+		{
+			name:        "calendar_date_same_len_alpha_stays_different",
+			recVal:      "2026-12-20-krkrmx.jpg",
+			liveVal:     "2026-12-27-uaystm.jpg",
+			opts:        opts,
+			wantVerdict: VerdictDifferent,
+			wantDated:   true,
+		},
+		{
+			name:        "multi_word_prose_not_dated_identifier",
+			recVal:      "Created at 2026-12-20 by alice",
+			liveVal:     "Created at 2026-12-27 by bob",
+			opts:        opts,
+			wantVerdict: VerdictUnclear,
+			wantDated:   false,
+		},
+		{
+			name:        "far_numeric_id_not_dated",
+			recVal:      "tenant-1712345678",
+			liveVal:     "tenant-1798765432",
+			opts:        opts,
+			wantVerdict: VerdictDifferent,
+			wantDated:   false,
+		},
+		{
+			name:        "mock_replay_refuses_changed_dated_text",
+			recVal:      fmt.Sprintf("ORD-%d-109", recMs),
+			liveVal:     fmt.Sprintf("ORD-%d-585", liveMs),
+			opts:        Options{RecordedAt: refRec, Now: refLive, MockReplay: true},
+			wantVerdict: VerdictDifferent,
+			wantDated:   true,
+		},
+		{
+			name:    "known_value_refuses_epoch_suffix",
+			recVal:  fmt.Sprintf("ORD-%d-109", recMs),
+			liveVal: fmt.Sprintf("ORD-%d-585", liveMs),
+			opts: Options{
+				RecordedAt: refRec,
+				Now:        refLive,
+				IsKnownValue: func(s string) bool {
+					return s == fmt.Sprintf("ORD-%d-585", liveMs)
+				},
+			},
+			wantVerdict: VerdictDifferent,
+			wantDated:   true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			v, isDated, reason := MatchDatedTextVerdict(tc.recVal, tc.liveVal, tc.opts)
+			if v != tc.wantVerdict || isDated != tc.wantDated {
+				t.Fatalf("MatchDatedTextVerdict(%q, %q) = (%s, %v, %q), want (%s, %v)",
+					tc.recVal, tc.liveVal, v, isDated, reason, tc.wantVerdict, tc.wantDated)
+			}
+		})
+	}
+
+	// Verify 0 VerdictDifferent across 5 x 1,000 random "<epoch>-<random>" pairs.
+	t.Run("five_forms_1000_random_pairs_zero_different", func(t *testing.T) {
+		const b36 = "0123456789abcdefghijklmnopqrstuvwxyz"
+		const hexChars = "0123456789abcdef"
+		const nanoChars = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-"
+		randFrom := func(rng *rand.Rand, alphabet string, n int) string {
+			buf := make([]byte, n)
+			for i := range buf {
+				buf[i] = alphabet[rng.Intn(len(alphabet))]
+			}
+			return string(buf)
+		}
+		forms := []struct {
+			name string
+			gen  func(*rand.Rand, int64) string
+		}{
+			{"base36_slice6_jpg", func(r *rand.Rand, ms int64) string { return fmt.Sprintf("%d-%s.jpg", ms, randFrom(r, b36, 6)) }},
+			{"base36_substr9_jpg", func(r *rand.Rand, ms int64) string { return fmt.Sprintf("%d-%s.jpg", ms, randFrom(r, b36, 9)) }},
+			{"random_bytes4_hex", func(r *rand.Rand, ms int64) string { return fmt.Sprintf("%d-%s", ms, randFrom(r, hexChars, 8)) }},
+			{"ord_ms_rand3", func(r *rand.Rand, ms int64) string { return fmt.Sprintf("ORD-%d-%03d", ms, r.Intn(1000)) }},
+			{"ms_nanoid_png", func(r *rand.Rand, ms int64) string { return fmt.Sprintf("%d-%s.png", ms, randFrom(r, nanoChars, 21)) }},
+		}
+		rng := rand.New(rand.NewSource(2026122801))
+		for _, f := range forms {
+			diffCount := 0
+			for i := 0; i < 1000; i++ {
+				a := f.gen(rng, recMs+int64(i*17))
+				b := f.gen(rng, liveMs+int64(i*17))
+				v, isDated, _ := MatchDatedTextVerdict(a, b, opts)
+				if !isDated || v == VerdictDifferent {
+					if diffCount < 3 {
+						t.Errorf("%s pair %d (%q vs %q): got (%s, %v), want dated non-different", f.name, i, a, b, v, isDated)
+					}
+					diffCount++
+				}
+			}
+			if diffCount != 0 {
+				t.Fatalf("%s: %d/1000 VerdictDifferent, want 0", f.name, diffCount)
+			}
 		}
 	})
 }

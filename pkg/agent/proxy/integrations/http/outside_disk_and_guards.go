@@ -177,6 +177,10 @@ func allowHTTPChangedDiffInPhase(
 	if !markedNoise && !allDiffsAreRotatedCredentialSecret(diffs) && hasLoginTokenDiff(input, diffs) {
 		return false
 	}
+	if !markedNoise && (integrations.OutsideTestView(mockDb) || isTrackerAheadStore(mockDb)) &&
+		hasOutsideURLDatedOrPlainNumberedMismatch(mockDb, input, m, diffs) {
+		return false
+	}
 
 	if !cand.anyUnclear {
 		if isReadOnlyHTTPInput(input) && (integrations.OutsideTestView(mockDb) || isTrackerAheadStore(mockDb)) {
@@ -258,6 +262,63 @@ func allowHTTPChangedDiffInPhase(
 	)
 }
 
+// hasOutsideURLDatedOrPlainNumberedMismatch reports whether any URL path
+// segment or query parameter diff on an outside-of-test call carries a
+// non-date text mismatch around a parsed date/time token, or pairs two bare
+// 8-/10-/13-digit plain numbered IDs outside the 48h clock window.
+func hasOutsideURLDatedOrPlainNumberedMismatch(
+	mockDb integrations.MockMemDb,
+	input *req,
+	m *models.Mock,
+	diffs []strictField,
+) bool {
+	if mockDb == nil || input == nil || m == nil || m.Spec.HTTPReq == nil {
+		return false
+	}
+	recAt := recordedTimestampOf(m)
+	liveNow := integrations.AppClockNow(mockDb, time.Now())
+	for _, d := range diffs {
+		p := strings.ToLower(strings.TrimSpace(d.diff.Path))
+		if strings.HasPrefix(p, "path") || strings.HasPrefix(p, "url.path") {
+			if input.url == nil {
+				continue
+			}
+			recPath, ok := recordedURLPath(m.Spec.HTTPReq.URL)
+			if !ok {
+				continue
+			}
+			rSegs := strings.Split(strings.Trim(recPath, "/"), "/")
+			lSegs := strings.Split(strings.Trim(input.url.Path, "/"), "/")
+			if len(rSegs) != len(lSegs) {
+				continue
+			}
+			for i := range rSegs {
+				if rSegs[i] == lSegs[i] {
+					continue
+				}
+				if hasDatedTextNonDateMismatch(rSegs[i], recAt, lSegs[i], liveNow) {
+					return true
+				}
+				if !isClockDateOrTimePair(rSegs[i], recAt, lSegs[i], liveNow) &&
+					isOutsidePlainNumberedID(rSegs[i]) && isOutsidePlainNumberedID(lSegs[i]) {
+					return true
+				}
+			}
+		} else if strings.HasPrefix(p, "query.") {
+			recVal := unquoteStrictDiffVal(d.diff.Expected)
+			liveVal := unquoteStrictDiffVal(d.diff.Actual)
+			if hasDatedTextNonDateMismatch(recVal, recAt, liveVal, liveNow) {
+				return true
+			}
+			if !isClockDateOrTimePair(recVal, recAt, liveVal, liveNow) &&
+				isOutsidePlainNumberedID(recVal) && isOutsidePlainNumberedID(liveVal) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // mockHasRedactedURLSlot reports whether m carries any secret-redacted URL
 // path segment or query parameter (recorded as an exact anchored literal in
 // m.Noise). Outside second look must never guess across secret-redacted URLs
@@ -301,11 +362,32 @@ func allowHTTPOutsideRecordingChangedValue(mockDb integrations.MockMemDb, input 
 	return allowHTTPOutsideRecordingChangedValueMarked(mockDb, input, m, false)
 }
 
+func skipLaterPauseConcurrentHTTPWrite(mockDb integrations.MockMemDb, input *req, m *models.Mock) bool {
+	return mockDb != nil && input != nil && m != nil &&
+		!isReadOnlyOrLookupHTTPInput(input) && !isReadOnlyHTTPMock(m) &&
+		integrations.RefuseLaterPauseConcurrentChangedWrite(mockDb, m)
+}
+
+func httpReqLiterallyEqualForVar(input *req, m *models.Mock) bool {
+	if input == nil || input.url == nil || m == nil || m.Spec.HTTPReq == nil {
+		return false
+	}
+	r := m.Spec.HTTPReq
+	if r.BodyUndecoded || !bytes.Equal(recordedBody(r), input.body) {
+		return false
+	}
+	recPath, okPath := recordedURLPath(r.URL)
+	if !okPath || normalizeExactPath(recPath) != normalizeExactPath(input.url.Path) {
+		return false
+	}
+	return recordedQueryEqual(r.URL, r.URLParams, input.url.Query())
+}
+
 func allowHTTPOutsideRecordingChangedValueMarked(mockDb integrations.MockMemDb, input *req, m *models.Mock, markedNoise bool) bool {
 	if !hasOutsideGuardPhaseInfo(mockDb) {
 		return true
 	}
-	if !isReadOnlyOrLookupHTTPInput(input) && !isReadOnlyHTTPMock(m) && integrations.RefuseLaterPauseConcurrentChangedWrite(mockDb, m) {
+	if skipLaterPauseConcurrentHTTPWrite(mockDb, input, m) {
 		return false
 	}
 	return integrations.AllowOutsideRecordingChangedValueWithKind(
@@ -476,7 +558,8 @@ func (h *HTTP) outsideDiffsHaveIDOrEcho(
 			if dynamicval.IsUUID(rec) || dynamicval.IsUUID(liveV) ||
 				dynamicval.IsObjectID(rec) || dynamicval.IsObjectID(liveV) ||
 				dynamicval.IsULID(rec) || dynamicval.IsULID(liveV) ||
-				(isClockDateOrTimeToken(rec) && isClockDateOrTimeToken(liveV)) {
+				isClockDateOrTimePair(rec, baseOpts.RecordedAt, liveV, baseOpts.Now) ||
+				hasDatedTextNonDateMismatch(rec, baseOpts.RecordedAt, liveV, baseOpts.Now) {
 				return true
 			}
 		}
@@ -903,7 +986,7 @@ func httpLoginRenewalAllowed(mockDb integrations.MockMemDb, input *req, m *model
 			soleLogin = countDistinctUnreadableLoginsAtRoute(pool, input) <= 1
 		}
 	}
-	if !outsideWriteIsLoginOnlyRepeatWithCount(input, m, diffs, soleLogin) {
+	if !outsideWriteIsLoginOnlyRepeatWithCount(input, m, diffs, soleLogin, integrations.AppClockNow(mockDb, time.Now())) {
 		return "", false
 	}
 	return firstLoginDiffField(diffs), true
@@ -972,6 +1055,29 @@ func isHex32ID(tok string) bool {
 	return hasAlpha && hasDigit
 }
 
+// isUUIDShapedHex36 reports whether tok has canonical 8-4-4-4-12 ASCII hex UUID
+// syntax, regardless of Shannon entropy. Fast-reject skip gates use it alongside
+// isAppMintedIDToken so low-entropy synthetic UUIDs (which outsideRuleAQueryValuesOK
+// and outsideReadDiffValueAllowed accept via queryValueTypeClass/urlSegmentTypeClass)
+// are never prematurely fast-rejected in a between-tests gap.
+func isUUIDShapedHex36(tok string) bool {
+	if !isUUIDShaped36(tok) {
+		return false
+	}
+	for i := 0; i < 36; i++ {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			continue
+		}
+		c := tok[i]
+		switch {
+		case (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func isAppMintedIDToken(tok string) bool {
 	n := len(tok)
 	if n != 36 && n != 32 && n != 24 && n != 26 {
@@ -1029,7 +1135,7 @@ func queryHasAppMintedIDValue(rawQuery string) bool {
 				val = unesc
 			}
 		}
-		if isAppMintedIDToken(val) {
+		if isAppMintedIDToken(val) || isUUIDShapedHex36(val) {
 			return true
 		}
 	}
@@ -1778,7 +1884,7 @@ func compositeFixedWordMismatch(recSeg, liveSeg string) bool {
 // Plain numeric entity IDs (e.g. /own/2000000) return false.
 func pathHasAppMintedIDSegment(p string) bool {
 	for _, seg := range pathSegments(p) {
-		if segmentHasEmbeddedAppMintedID(seg) {
+		if segmentHasEmbeddedAppMintedID(seg) || isUUIDShapedHex36(seg) {
 			return true
 		}
 	}

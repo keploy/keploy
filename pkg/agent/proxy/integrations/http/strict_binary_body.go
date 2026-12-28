@@ -169,6 +169,9 @@ func strictBinaryBodyFitsWithMeta(ctx context.Context, input *req, live destinat
 			continue
 		}
 		seen[m] = struct{}{}
+		if skipLaterPauseConcurrentHTTPWrite(mockDb, input, m) {
+			continue
+		}
 		cand := sieve.mayBe(m)
 		if !cand && hasEnv {
 			cand = string(m.Spec.HTTPReq.Method) == sieve.method

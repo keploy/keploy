@@ -380,6 +380,16 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 						return nil, nil, false, errAmbiguousRedactedURL
 					}
 				}
+				if !isReadOnlyOrLookupHTTPInput(input) {
+					kept := make([]*models.Mock, 0, len(fits))
+					for _, fm := range fits {
+						if skipLaterPauseConcurrentHTTPWrite(mockDb, input, fm) {
+							continue
+						}
+						kept = append(kept, fm)
+					}
+					fits = kept
+				}
 				if allowDynamic {
 					// All Exact Door fits relied on noise marks; send the pool
 					// through ONE-DOOR ranking in strictDynamicValServe. Preserve
@@ -391,12 +401,10 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 						servedTracker := servedInReplayFor(mockDb)
 						for _, fm := range fits {
 							if own == nil || !own(fm) {
-								// A used write recording (or a later-pause Concurrent
-								// candidate on an open-test changed write) never answers
-								// a write with another value through a noise mark.
+								// A used write recording never answers a write with
+								// another value through a noise mark.
 								if !isReadOnlyHTTPMock(fm) && (integrations.OutsideUsedBetween(mockDb, fm.Name) ||
-									(servedTracker != nil && servedTracker.wasServedInReplay(fm.Name)) ||
-									(!isReadOnlyOrLookupHTTPInput(input) && integrations.RefuseLaterPauseConcurrentChangedWrite(mockDb, fm))) {
+									(servedTracker != nil && servedTracker.wasServedInReplay(fm.Name))) {
 									continue
 								}
 								markedExactFits = append(markedExactFits, fm)
@@ -406,7 +414,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 					fits = nil
 					uniformPlain = false
 					cachedDiffs = make(map[*models.Mock][]strictField)
-				} else if !mockReplay && !integrations.LearnEnded(mockDb) {
+				} else if len(fits) > 0 && !mockReplay && !integrations.LearnEnded(mockDb) {
 					r139Served, r139RefuseUnstarted, r139Err := h.tryServeExactLiteralFromSet(ctx, input, live, mockDb, n, ownedBy(ctx), hadMarkedNonExactPoolFit, hasOwnMarkedPoolFit)
 					if r139Err != nil {
 						return nil, nil, false, r139Err
@@ -469,7 +477,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 			return exactElsewhere
 		}
 		if !mockReplay && (dynIx == nil || dynIx.hasArrayBody) {
-			aoFits, aoField, aoOK, aoErr := strictArrayOrderUniqueFits(ctx, input, live, pool, ownedBy(ctx), exactN)
+			aoFits, aoField, aoOK, aoErr := strictArrayOrderUniqueFits(ctx, input, live, pool, ownedBy(ctx), exactN, mockDb)
 			if aoErr != nil {
 				return nil, nil, false, aoErr
 			}
@@ -484,24 +492,11 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 					}
 				}
 				if hasPoolNoiseMarks {
-					if markedAO, markedField, markedOK, markedErr := strictArrayOrderUniqueFits(ctx, input, live, pool, ownedBy(ctx), n); markedErr != nil {
+					if markedAO, markedField, markedOK, markedErr := strictArrayOrderUniqueFits(ctx, input, live, pool, ownedBy(ctx), n, mockDb); markedErr != nil {
 						return nil, nil, false, markedErr
 					} else if markedOK && len(markedAO) == 1 {
 						aoFits, aoField, aoOK = markedAO, markedField, true
 					}
-				}
-			}
-			if aoOK && !isReadOnlyOrLookupHTTPInput(input) {
-				filteredAO := aoFits[:0]
-				for _, m := range aoFits {
-					if m != nil && !isReadOnlyHTTPMock(m) && integrations.RefuseLaterPauseConcurrentChangedWrite(mockDb, m) {
-						continue
-					}
-					filteredAO = append(filteredAO, m)
-				}
-				aoFits = filteredAO
-				if len(aoFits) == 0 {
-					aoOK = false
 				}
 			}
 			if aoOK && !isKnownElsewhere() {
@@ -2671,7 +2666,7 @@ func statefulBand(first *models.Mock, group []*models.Mock, own func(*models.Moc
 // a field it excused, or found equal, is not.
 //
 // places are those the report is redacted by: the pool's (poolPlaces).
-func strictMismatchReport(request *http.Request, liveBody []byte, dest string, diag *matchDiag, comparedDests []string, phase string, candidateCount int, places redactedPlaces) *models.MockMismatchReport {
+func strictMismatchReport(request *http.Request, liveBody []byte, dest string, diag *matchDiag, comparedDests []string, phase string, candidateCount int, places redactedPlaces, liveNow time.Time) *models.MockMismatchReport {
 	closest := diag.closest
 	diffs := fieldDiffs(diag.differs)
 	differs := differsOf(diag.differs)
@@ -2687,7 +2682,7 @@ func strictMismatchReport(request *http.Request, liveBody []byte, dest string, d
 			renderMockRequest(closest.Spec.HTTPReq, closest.Noise),
 			renderLiveRequest(request, liveBody, places),
 		)
-	if allFieldDiffsAreClockTimeOnly(diffs) {
+	if allFieldDiffsAreClockTimeOnly(diffs, recordedTimestampOf(closest), liveNow) {
 		paths := make([]string, 0, len(diffs))
 		for _, d := range diffs {
 			if d.Path != "" {

@@ -685,11 +685,15 @@ func (s varScope) moved() bool {
 // mock is checked in the one a call it answers binds in.
 func (h *HTTP) variablePass(ctx context.Context, input *req, pool []*models.Mock, scope varScope, headerNoise, userBodyNoise map[string][]string, urlNoise []string) ([]*varHit, *varProblem, error) {
 	live := liveView(input)
+	mockDb, _ := ctx.Value(storeKey{}).(integrations.MockMemDb)
 	var hits []*varHit
 	var first *varProblem
 	for _, m := range pool {
 		if ctx.Err() != nil {
 			return nil, nil, ctx.Err()
+		}
+		if skipLaterPauseConcurrentHTTPWrite(mockDb, input, m) && !httpReqLiterallyEqualForVar(input, m) {
+			continue
 		}
 		table, gen := scope.of(m)
 		hit, problem := h.fitVariables(ctx, input, live, m, table, scope.rules, headerNoise, userBodyNoise, urlNoise)

@@ -209,9 +209,22 @@ func TestStrictHTTP_OutsideRepeatEnvScopeDiskStreamAndSpilledPerson(t *testing.T
 					"", "", nil); st != http.StatusOK || b != `{"cfg":"from-disk-startup"}` {
 					t.Fatalf("app-start miss must stream un-staged startup mock from disk (200): status=%d body=%q", st, b)
 				}
+				// Case B: 1 boot mock staged + call recorded only inside test-1 on disk.
+				// v3.13.23 streamed test-1's per-test recording from disk during app start
+				// because it had no app-start fence; the start rule forbids offering any
+				// test-1 or later-pause per-test recording before the first test opens (502).
+				if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "svc.local", "/v1/meta",
+					"", "", nil); st != http.StatusBadGateway {
+					t.Fatalf("app-start miss must refuse test-1 per-test mock from disk under start rule (502): status=%d body=%q", st, b)
+				}
+				// After test-1 has opened and closed (between tests), disk
+				// streaming still locates test-1's mock.
+				mm.ServeExactTest("test-1", []*models.Mock{mTest1})
+				mm.CloseActiveTestWindow()
+				mm.ServeExactPool(models.PoolKeyNone, []string{mBoot.Name})
 				if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "svc.local", "/v1/meta",
 					"", "", nil); st != http.StatusOK || b != `{"meta":"from-test1-disk"}` {
-					t.Fatalf("app-start miss must stream test-1 mock from disk (200): status=%d body=%q", st, b)
+					t.Fatalf("between-tests miss must stream test-1 mock from disk (200): status=%d body=%q", st, b)
 				}
 			})
 

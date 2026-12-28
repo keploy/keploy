@@ -390,11 +390,11 @@ func (h *heldScope) BeforeFirstTest() bool {
 	if h.TrackerAhead() {
 		return false
 	}
-	if h.MockManager.testBegunThisSet.Load() {
-		return false
-	}
 	if v := h.readView(); v != nil {
 		return v.test == "" && v.atAppStart
+	}
+	if h.testBegunThisSet.Load() {
+		return false
 	}
 	return h.MockManager.BeforeFirstTest()
 }

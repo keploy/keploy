@@ -101,7 +101,7 @@ func strictMaskedPathUniqueFits(ctx context.Context, input *req, live destinatio
 		if m == nil || m.Spec.HTTPReq == nil || !mockMayHaveMaskedURL(m) {
 			continue
 		}
-		if integrations.BorrowedByChangedCall(mockDb, m.Name, dynamicval.VerdictUnclear) {
+		if integrations.BorrowedByChangedCall(mockDb, m.Name, dynamicval.VerdictUnclear) || skipLaterPauseConcurrentHTTPWrite(mockDb, input, m) {
 			continue
 		}
 		if _, dup := seen[m]; dup {

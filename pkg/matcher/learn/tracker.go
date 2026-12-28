@@ -3219,6 +3219,18 @@ func (t *Tracker) State() (number uint64, open, began bool) {
 	return t.epoch, t.open, t.began
 }
 
+// Awaiting reports whether the open test is awaiting its test case's request
+// (started via BeginAwaiting / Await and not yet given or closed).
+func (t *Tracker) Awaiting() bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	awaiting := t.awaiting != nil
+	t.mu.Unlock()
+	return awaiting
+}
+
 // InServeOrder is earlier with the payload of each exchange a learn step
 // served leaf by leaf (Earlier.Payload: keploy's HTTP learn step serves them)
 // read as F served it (Raw.ServedIn: the first and the last of its serves in

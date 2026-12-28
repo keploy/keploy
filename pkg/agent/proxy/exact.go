@@ -312,6 +312,17 @@ type exactView struct {
 	// (skippedReads) that answered a call in its window, in the order they
 	// did (SkippedReadsAnswered). Written under mu.
 	skippedSpent []*models.Mock
+	// partialGiantMu guards partialGiantWin / partialGiantGen / partialGiantKeys
+	// as a strict leaf lock (no other lock is ever acquired while held). These
+	// hold ExactPoolWindow's open-test third-state marks ("on disk, ask by stream")
+	// for keys with >4,096 outside recordings partly hidden by this open test
+	// view v, tagged with partialGiantWin's publishGen so ResetAdmitted
+	// invalidates stale marks in O(1) without ExactPoolWindow retaining *exactView
+	// or overwriting another concurrent view.
+	partialGiantMu   sync.Mutex
+	partialGiantWin  *ExactPoolWindow
+	partialGiantGen  uint64
+	partialGiantKeys map[string]struct{}
 	// stood marks, by position in owned, the open test's own recordings a
 	// read answered from before a write the replay had not made stood in
 	// for (StandIn): each still answers a call made later, once; one none
@@ -3813,6 +3824,17 @@ func (m *MockManager) MarkCallRound() integrations.CallRound {
 		phase, _, _ := m.phaseLocked(v, l)
 		s := integrations.RoundSnapshot{Phase: phase, Learn: l, Ended: endedName(ended)}
 		ahead, unstaged = s.TrackerAhead(), s.SetUnstaged()
+		// Second half of "between tests": when keploy test opened the next
+		// test's capture window via BeginAwaiting while the store still shows
+		// its pool view (v.test == "") and the test's request has not gone out
+		// yet, calls arriving before ServeExactTestPreSend stay "between tests"
+		// (pinned to v, not TrackerAhead). Non-awaiting Begin() keeps
+		// ahead=true so the read-twice race cure stays intact, and once
+		// ServeExactTest / ReleaseExactTest installs the opening test's view,
+		// post-release calls read v.test != "" as in-test.
+		if ahead && v.test == "" && r.learn.fromAwaiting && !unstaged && ended == nil {
+			ahead = false
+		}
 	}
 	r.mu.Unlock()
 	if f := m.exact.onMarked; f != nil {
@@ -3843,7 +3865,7 @@ func (m *MockManager) MarkCallRound() integrations.CallRound {
 		// charges its miss by the view it was read in (fails closed).
 		return c.HoldingEvery().WithTrackerAhead(true)
 	}
-	return c.OfTest(v.test).WithTrackerAhead(false).WithBeforeFirstTest(!fired && v.test == "")
+	return c.OfTest(v.test).WithTrackerAhead(false).WithBeforeFirstTest((!fired || v.atAppStart) && v.test == "")
 }
 
 // inVariableScope is c, a mark made in v, in the variable scope v was
@@ -10058,7 +10080,7 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 				// startKeepSeq (never regresses) and strict happens-before of
 				// bumpGapOrder before any caller can repeat mk.
 				m.bumpGapOrder(mk.Kind)
-				m.bumpOutsidePoolRevisionKind(mk.Kind)
+				m.bumpOutsidePoolAdmitKind(mk.Kind)
 				keptSt.spendMu.Lock()
 				pubSeq := m.exact.startKeepSeq.Add(1)
 				if cur, ok := keptSt.keptAtSeq[mk.Name]; ok && cur == 0 {
