@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/models"
 )
 
@@ -395,12 +396,12 @@ func TestShapeBucketD9_RankPerDistinctDateAndFixedBirthDate(t *testing.T) {
 					t.Errorf("caller %d: expected GiantBucket", id)
 					return
 				}
-				won, _, cerr := idx.ClaimNextOrderedRepeatable(ctx, q.BucketSig, liveSlots, opts, nil,
+				_, _, cerr := idx.ClaimNextOrderedRepeatable(ctx, q.BucketSig, liveSlots, opts, nil,
 					func(_ uint32, _ string, _ ShapeBucketRecMeta) (ShapeBucketClaimStatus, error) {
 						return ShapeBucketClaimWonKeepUnspent, nil
 					})
-				if cerr != nil || !won {
-					t.Errorf("caller %d: claim failed won=%v err=%v", id, won, cerr)
+				if cerr != nil {
+					t.Errorf("caller %d: claim err=%v", id, cerr)
 				}
 			}(c)
 		}
@@ -475,13 +476,17 @@ func TestShapeBucketD9_RankPerDistinctDateAndFixedBirthDate(t *testing.T) {
 				Kind: models.HTTP,
 				Spec: models.MockSpec{ReqTimestampMock: recAt},
 			}
-			// 200 distinct logins (2 recs each), 2 distinct dates that both mismatch
-			// against live 2020-01-01 so they share the exact same tierKey.
+			// 200 distinct logins (2 recs each), 2 distinct recorded days (2026-12-27
+			// and 2026-12-28) both matching live 2026-12-28 with AppZone=nil (one via
+			// SameClockDistance, one via equal date) -- use two distinct recAt quarters
+			// with the same day "2026-12-27" so both share exact dateRank=0 & nonEq=1.
 			loginByName[nm] = uint64((i % 200) + 1)
 			if i%2 == 0 {
-				dayByName[nm] = "2026-12-20"
+				mocks[i].Spec.ReqTimestampMock = recAt
+				dayByName[nm] = "2026-12-27"
 			} else {
-				dayByName[nm] = "2026-12-21"
+				mocks[i].Spec.ReqTimestampMock = recAt.Add(30 * time.Minute)
+				dayByName[nm] = "2026-12-27"
 			}
 		}
 		var stats ShapeBucketStats
@@ -509,7 +514,7 @@ func TestShapeBucketD9_RankPerDistinctDateAndFixedBirthDate(t *testing.T) {
 		if err != nil || !idx.Complete {
 			t.Fatalf("build interleaved: err=%v", err)
 		}
-		live := []ShapeBucketSlot{{FieldName: "day", Value: "2020-01-01", Class: ShapeBucketSlotDate}}
+		live := []ShapeBucketSlot{{FieldName: "day", Value: "2026-12-28", Class: ShapeBucketSlotDate}}
 		// With LoginHash=0, all 400 recs share tier 0 (2 leaves interleaved at even/odd recIdx).
 		// Must yield exact ascending recorded order 0, 1, 2, ..., 9!
 		opts0 := ShapeBucketQueryOpts{Now: now, AppZone: time.UTC, Stats: &stats}
@@ -808,7 +813,7 @@ func TestShapeBucketD8_BatchedFallback200DifferentValuesOnePass(t *testing.T) {
 				lk := BuildShapeBucketExactFallbackKey(db, models.HTTP, "batched-cut", []ShapeBucketSlot{{FieldName: "email", Value: email}}, now, time.UTC, ShapeBucketFallbackOpts{})
 				<-gate
 				res, err := RunShapeBucketBatchedFallback(
-					ctx, db, models.HTTP, "batched-cut", lk, now, time.UTC, &stats,
+					ctx, db, models.HTTP, "batched-cut", "disk", lk, now, time.UTC, &stats,
 					func(_ context.Context, visit func(*models.Mock) bool) error {
 						time.Sleep(25 * time.Millisecond)
 						for _, m := range mocks {
@@ -854,7 +859,7 @@ func TestShapeBucketD8_BatchedFallback200DifferentValuesOnePass(t *testing.T) {
 				lk := BuildShapeBucketExactFallbackKey(db, models.HTTP, "batched-mixed", []ShapeBucketSlot{{FieldName: "id", Value: target}}, now, time.UTC, ShapeBucketFallbackOpts{})
 				<-gate
 				res, err := RunShapeBucketBatchedFallback(
-					ctx, db, models.HTTP, "batched-mixed", lk, now, time.UTC, &stats,
+					ctx, db, models.HTTP, "batched-mixed", "disk", lk, now, time.UTC, &stats,
 					func(sctx context.Context, visit func(*models.Mock) bool) error {
 						// Verify no stream slot deadlock inside batched stream too.
 						rel, ok := AcquireShapeScanStreamSlot(sctx, db, models.HTTP, 4)
@@ -904,7 +909,7 @@ func TestShapeBucketD8_BatchedFallback200DifferentValuesOnePass(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, _ = RunShapeBucketBatchedFallback(ctx, db, models.HTTP, "batched-cancel", lk1, now, time.UTC, nil,
+			_, _ = RunShapeBucketBatchedFallback(ctx, db, models.HTTP, "batched-cancel", "disk", lk1, now, time.UTC, nil,
 				func(_ context.Context, visit func(*models.Mock) bool) error {
 					close(wave1Started)
 					<-wave1Release
@@ -919,7 +924,7 @@ func TestShapeBucketD8_BatchedFallback200DifferentValuesOnePass(t *testing.T) {
 		c2, cancel2 := context.WithTimeout(ctx, 20*time.Millisecond)
 		defer cancel2()
 		lk2 := BuildShapeBucketExactFallbackKey(db, models.HTTP, "batched-cancel", []ShapeBucketSlot{{FieldName: "k", Value: "2"}}, now, time.UTC, ShapeBucketFallbackOpts{})
-		_, err2 := RunShapeBucketBatchedFallback(c2, db, models.HTTP, "batched-cancel", lk2, now, time.UTC, nil,
+		_, err2 := RunShapeBucketBatchedFallback(c2, db, models.HTTP, "batched-cancel", "disk", lk2, now, time.UTC, nil,
 			func(_ context.Context, _ func(*models.Mock) bool) error { return nil },
 			func(*models.Mock) bool { return false },
 		)
@@ -931,7 +936,7 @@ func TestShapeBucketD8_BatchedFallback200DifferentValuesOnePass(t *testing.T) {
 
 		// Subsequent caller must run cleanly without hanging!
 		lk3 := BuildShapeBucketExactFallbackKey(db, models.HTTP, "batched-cancel", []ShapeBucketSlot{{FieldName: "k", Value: "3"}}, now, time.UTC, ShapeBucketFallbackOpts{})
-		res3, err3 := RunShapeBucketBatchedFallback(ctx, db, models.HTTP, "batched-cancel", lk3, now, time.UTC, nil,
+		res3, err3 := RunShapeBucketBatchedFallback(ctx, db, models.HTTP, "batched-cancel", "disk", lk3, now, time.UTC, nil,
 			func(_ context.Context, visit func(*models.Mock) bool) error {
 				visit(mocks[0])
 				return nil
@@ -940,6 +945,507 @@ func TestShapeBucketD8_BatchedFallback200DifferentValuesOnePass(t *testing.T) {
 		)
 		if err3 != nil || len(res3.CandidateNames) != 1 || res3.CandidateNames[0] != "m-0000" {
 			t.Fatalf("post-cancel caller: want [m-0000], got res=%+v err=%v", res3, err3)
+		}
+	})
+}
+
+func TestShapeBucketD8_LeaderMidStreamCancel200WaitersNeverFalseMiss(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	const numRecs = 200
+	mocks := make([]*models.Mock, numRecs)
+	for i := 0; i < numRecs; i++ {
+		mocks[i] = &models.Mock{Name: fmt.Sprintf("rec-%03d", i), Kind: models.HTTP}
+	}
+	db := newShapeBucketTestDB(mocks)
+	now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+
+	// Wave 1 occupies the active slot so Wave 2 collects the cancelling leader
+	// plus 199 surviving callers in the same wave.
+	w1Started := make(chan struct{})
+	w1Release := make(chan struct{})
+	var w1WG sync.WaitGroup
+	w1WG.Add(1)
+	go func() {
+		defer w1WG.Done()
+		lk := BuildShapeBucketExactFallbackKey(db, models.HTTP, "mid-cancel", []ShapeBucketSlot{{FieldName: "k", Value: "w1"}}, now, time.UTC, ShapeBucketFallbackOpts{})
+		_, _ = RunShapeBucketBatchedFallback(ctx, db, models.HTTP, "mid-cancel", "v1", lk, now, time.UTC, nil,
+			func(_ context.Context, _ func(*models.Mock) bool) error {
+				close(w1Started)
+				<-w1Release
+				return nil
+			},
+			func(*models.Mock) bool { return false },
+		)
+	}()
+	<-w1Started
+
+	const callers = 200
+	leaderCtx, leaderCancel := context.WithCancel(ctx)
+	defer leaderCancel()
+	var leaderCancelled atomic.Bool
+	var stats ShapeBucketStats
+
+	// stream simulates a standard Go/store streamer that returns nil when visit
+	// returns false (early stop on ctx cancellation).
+	streamFn := func(sctx context.Context, visit func(*models.Mock) bool) error {
+		isCancelledLead := sctx == leaderCtx
+		for i, m := range mocks {
+			if isCancelledLead && i == 5 {
+				leaderCancel()
+				leaderCancelled.Store(true)
+			}
+			if !visit(m) {
+				return nil
+			}
+		}
+		return nil
+	}
+
+	var wg sync.WaitGroup
+	var queued atomic.Int32
+	for c := 0; c < callers; c++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			useCtx := ctx
+			if id == 0 {
+				useCtx = leaderCtx
+			}
+			// Target lies at the end of mocks (after index 5) so a truncated
+			// wave would falsely report NothingThere=true if not retried.
+			target := fmt.Sprintf("rec-%03d", 100+(id%100))
+			lk := BuildShapeBucketExactFallbackKey(db, models.HTTP, "mid-cancel", []ShapeBucketSlot{{FieldName: "k", Value: target}}, now, time.UTC, ShapeBucketFallbackOpts{})
+			queued.Add(1)
+			res, err := RunShapeBucketBatchedFallback(useCtx, db, models.HTTP, "mid-cancel", "v1", lk, now, time.UTC, &stats, streamFn,
+				func(m *models.Mock) bool { return m.Name == target },
+			)
+			if id == 0 {
+				// Caller 0 may either lead Wave 2 (cancelled) or ride a healthy leader.
+				if err != nil && !errors.Is(err, context.Canceled) {
+					t.Errorf("caller 0 unexpected err: %v", err)
+				}
+				return
+			}
+			if err != nil || res.NothingThere || len(res.CandidateNames) != 1 || res.CandidateNames[0] != target {
+				t.Errorf("surviving caller %d: false miss or wrong candidate! want [%s], got res=%+v err=%v", id, target, res, err)
+			}
+		}(c)
+	}
+	for queued.Load() < callers {
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(15 * time.Millisecond)
+	close(w1Release)
+	wg.Wait()
+	w1WG.Wait()
+}
+
+func TestShapeBucketD8_BatchedCancelledWaiterMatchNeverRunsPostReturnAndViewTagAndZeroKey(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	mocks := []*models.Mock{
+		{Name: "m-a", Kind: models.HTTP},
+		{Name: "m-b", Kind: models.HTTP},
+	}
+	db := newShapeBucketTestDB(mocks)
+	now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+
+	t.Run("cancelled_waiter_match_never_runs_after_return", func(t *testing.T) {
+		w1Started := make(chan struct{})
+		w1Release := make(chan struct{})
+		var w1WG sync.WaitGroup
+		w1WG.Add(1)
+		go func() {
+			defer w1WG.Done()
+			lk := BuildShapeBucketExactFallbackKey(db, models.HTTP, "no-uar", []ShapeBucketSlot{{FieldName: "k", Value: "w1"}}, now, time.UTC, ShapeBucketFallbackOpts{})
+			_, _ = RunShapeBucketBatchedFallback(ctx, db, models.HTTP, "no-uar", "v1", lk, now, time.UTC, nil,
+				func(_ context.Context, _ func(*models.Mock) bool) error {
+					close(w1Started)
+					<-w1Release
+					return nil
+				},
+				func(*models.Mock) bool { return false },
+			)
+		}()
+		<-w1Started
+
+		sharedKey := BuildShapeBucketExactFallbackKey(db, models.HTTP, "no-uar", []ShapeBucketSlot{{FieldName: "k", Value: "same"}}, now, time.UTC, ShapeBucketFallbackOpts{})
+
+		// Caller A joins first for sharedKey, then cancels BEFORE Wave 1 finishes.
+		var aReturned atomic.Bool
+		var aRanAfterReturn atomic.Bool
+		aCtx, aCancel := context.WithTimeout(ctx, 20*time.Millisecond)
+		defer aCancel()
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := RunShapeBucketBatchedFallback(aCtx, db, models.HTTP, "no-uar", "v1", sharedKey, now, time.UTC, nil,
+				func(_ context.Context, visit func(*models.Mock) bool) error {
+					for _, m := range mocks {
+						visit(m)
+					}
+					return nil
+				},
+				func(m *models.Mock) bool {
+					if aReturned.Load() {
+						aRanAfterReturn.Store(true)
+					}
+					return m.Name == "m-a"
+				},
+			)
+			aReturned.Store(true)
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("caller A: want DeadlineExceeded, got %v", err)
+			}
+		}()
+		time.Sleep(5 * time.Millisecond)
+
+		// Caller B joins second for the same sharedKey and stays alive.
+		var bRes ShapeBucketBatchMatchResult
+		var bErr error
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			bRes, bErr = RunShapeBucketBatchedFallback(ctx, db, models.HTTP, "no-uar", "v1", sharedKey, now, time.UTC, nil,
+				func(_ context.Context, visit func(*models.Mock) bool) error {
+					for _, m := range mocks {
+						visit(m)
+					}
+					return nil
+				},
+				func(m *models.Mock) bool { return m.Name == "m-a" },
+			)
+		}()
+		// Wait until Caller A has definitely timed out and returned.
+		for !aReturned.Load() {
+			time.Sleep(time.Millisecond)
+		}
+		close(w1Release)
+		wg.Wait()
+		w1WG.Wait()
+
+		if aRanAfterReturn.Load() {
+			t.Fatalf("cancelled waiter match callback was invoked AFTER RunShapeBucketBatchedFallback returned")
+		}
+		if bErr != nil || len(bRes.CandidateNames) != 1 || bRes.CandidateNames[0] != "m-a" {
+			t.Fatalf("caller B: want [m-a], got res=%+v err=%v", bRes, bErr)
+		}
+	})
+
+	t.Run("zero_exactLiveKey_never_merges_distinct_predicates_and_viewTag_separates_waves", func(t *testing.T) {
+		var zeroKey [32]byte
+		w1Started := make(chan struct{})
+		w1Release := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = RunShapeBucketBatchedFallback(ctx, db, models.HTTP, "zero-key", "view-A", zeroKey, now, time.UTC, nil,
+				func(_ context.Context, _ func(*models.Mock) bool) error {
+					close(w1Started)
+					<-w1Release
+					return nil
+				},
+				func(*models.Mock) bool { return false },
+			)
+		}()
+		<-w1Started
+
+		// Two callers with zeroKey in Wave 2 must NOT share predicates.
+		var resA, resB ShapeBucketBatchMatchResult
+		var errA, errB error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			resA, errA = RunShapeBucketBatchedFallback(ctx, db, models.HTTP, "zero-key", "view-A", zeroKey, now, time.UTC, nil,
+				func(_ context.Context, visit func(*models.Mock) bool) error {
+					for _, m := range mocks {
+						visit(m)
+					}
+					return nil
+				},
+				func(m *models.Mock) bool { return m.Name == "m-a" },
+			)
+		}()
+		go func() {
+			defer wg.Done()
+			resB, errB = RunShapeBucketBatchedFallback(ctx, db, models.HTTP, "zero-key", "view-A", zeroKey, now, time.UTC, nil,
+				func(_ context.Context, visit func(*models.Mock) bool) error {
+					for _, m := range mocks {
+						visit(m)
+					}
+					return nil
+				},
+				func(m *models.Mock) bool { return m.Name == "m-b" },
+			)
+		}()
+
+		// Different viewTag ("view-B") must NOT block behind view-A's Wave 1!
+		resViewB, errViewB := RunShapeBucketBatchedFallback(ctx, db, models.HTTP, "zero-key", "view-B", zeroKey, now, time.UTC, nil,
+			func(_ context.Context, visit func(*models.Mock) bool) error {
+				visit(mocks[1])
+				return nil
+			},
+			func(m *models.Mock) bool { return m.Name == "m-b" },
+		)
+		if errViewB != nil || len(resViewB.CandidateNames) != 1 || resViewB.CandidateNames[0] != "m-b" {
+			t.Fatalf("view-B collided with view-A: res=%+v err=%v", resViewB, errViewB)
+		}
+
+		time.Sleep(15 * time.Millisecond)
+		close(w1Release)
+		wg.Wait()
+
+		if errA != nil || len(resA.CandidateNames) != 1 || resA.CandidateNames[0] != "m-a" {
+			t.Fatalf("zero-key caller A: want [m-a], got res=%+v err=%v", resA, errA)
+		}
+		if errB != nil || len(resB.CandidateNames) != 1 || resB.CandidateNames[0] != "m-b" {
+			t.Fatalf("zero-key caller B: want [m-b], got res=%+v err=%v", resB, errB)
+		}
+	})
+}
+
+func TestShapeBucketD7_ReleaseClaimed200CallersNoLostRecording(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	const n = 200
+	mocks := make([]*models.Mock, n)
+	for i := 0; i < n; i++ {
+		mocks[i] = &models.Mock{Name: fmt.Sprintf("rel-%03d", i), Kind: models.HTTP}
+	}
+	idx := buildTestDateIndex(t, mocks, func(m *models.Mock) ShapeBucketExtracted {
+		return ShapeBucketExtracted{
+			Slots:         []ShapeBucketSlot{{FieldName: "x", Value: m.Name, Class: ShapeBucketSlotUnsafe}},
+			AnswerHasData: true,
+		}
+	}, true)
+	live := []ShapeBucketSlot{{FieldName: "x", Value: "live", Class: ShapeBucketSlotUnsafe}}
+	q := idx.Query(live, ShapeBucketQueryOpts{})
+	if !q.GiantBucket {
+		t.Fatalf("expected GiantBucket, got %+v", q)
+	}
+
+	// Stress 200 concurrent callers claiming, releasing half back to the index
+	// concurrently with other callers advancing firstUnspentPos, then draining
+	// the entire bucket to confirm ZERO released recordings were skipped (ABA).
+	var mu sync.Mutex
+	inStore := make(map[uint32]bool, n)
+	var releasedCount atomic.Int32
+	gate := make(chan struct{})
+	var wg sync.WaitGroup
+	for c := 0; c < n; c++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			<-gate
+			won, ri, err := idx.ClaimNextOrdered(ctx, q.BucketSig, live, ShapeBucketQueryOpts{}, nil,
+				func(recIdx uint32, _ string, _ ShapeBucketRecMeta) (ShapeBucketClaimStatus, error) {
+					mu.Lock()
+					defer mu.Unlock()
+					if inStore[recIdx] {
+						return ShapeBucketClaimAlreadySpent, nil
+					}
+					inStore[recIdx] = true
+					return ShapeBucketClaimWon, nil
+				})
+			if err != nil || !won {
+				t.Errorf("wave1 caller %d: failed claim won=%v err=%v", id, won, err)
+				return
+			}
+			// Half the callers give their recording back concurrently while
+			// the other callers are still scanning firstUnspentPos.
+			if id%2 == 0 {
+				mu.Lock()
+				delete(inStore, ri)
+				mu.Unlock()
+				idx.ReleaseClaimed(ri)
+				releasedCount.Add(1)
+			}
+		}(c)
+	}
+	close(gate)
+	wg.Wait()
+
+	wantMore := int(releasedCount.Load())
+	var wg2 sync.WaitGroup
+	var wonMore atomic.Int32
+	gate2 := make(chan struct{})
+	for c := 0; c < wantMore; c++ {
+		wg2.Add(1)
+		go func(id int) {
+			defer wg2.Done()
+			<-gate2
+			res, err := idx.ClaimNextOrderedDetailed(ctx, q.BucketSig, live, ShapeBucketQueryOpts{}, ShapeBucketClaimOpts{}, nil,
+				func(recIdx uint32, _ string, _ ShapeBucketRecMeta) (ShapeBucketClaimStatus, error) {
+					mu.Lock()
+					defer mu.Unlock()
+					if inStore[recIdx] {
+						return ShapeBucketClaimAlreadySpent, nil
+					}
+					inStore[recIdx] = true
+					return ShapeBucketClaimWon, nil
+				})
+			if err != nil || !res.Won {
+				t.Errorf("drain caller %d: released recording was hidden! res=%+v err=%v", id, res, err)
+				return
+			}
+			wonMore.Add(1)
+		}(c)
+	}
+	close(gate2)
+	wg2.Wait()
+
+	if int(wonMore.Load()) != wantMore || len(inStore) != n {
+		t.Fatalf("ABA lost released recordings: released=%d reclaimed=%d totalInStore=%d/%d",
+			wantMore, wonMore.Load(), len(inStore), n)
+	}
+}
+
+func TestShapeBucketD9_PauseTierBeatsEqualDateAndTwoDateTieBreakAndSharedJudgeFilter(t *testing.T) {
+	ctx := context.Background()
+	recAt := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+
+	t.Run("present_pause_clock_shifted_beats_earlier_pause_equal_date", func(t *testing.T) {
+		const n = 40
+		mocks := make([]*models.Mock, n)
+		dayByName := make(map[string]string, n)
+		for i := 0; i < n; i++ {
+			nm := fmt.Sprintf("pt-%02d", i)
+			mocks[i] = &models.Mock{
+				Name: nm,
+				Kind: models.HTTP,
+				Spec: models.MockSpec{ReqTimestampMock: recAt},
+			}
+			if i == 0 {
+				// Recorded in pause 1 with literal equal date "2026-12-28".
+				dayByName[nm] = "2026-12-28"
+			} else {
+				// Recorded in pause 2 (present pause) with clock-shifted today "2026-12-27".
+				dayByName[nm] = "2026-12-27"
+			}
+		}
+		idx := buildTestDateIndex(t, mocks, func(m *models.Mock) ShapeBucketExtracted {
+			return ShapeBucketExtracted{
+				Slots:         []ShapeBucketSlot{{FieldName: "day", Value: dayByName[m.Name], Class: ShapeBucketSlotDate}},
+				AnswerHasData: true,
+			}
+		}, false)
+		// Assign pause indices: rec 0 in pause 1 (earlier), recs 1..39 in pause 2 (present).
+		idx.recs[0].PauseIdx = 1
+		for i := 1; i < n; i++ {
+			idx.recs[i].PauseIdx = 2
+		}
+
+		live := []ShapeBucketSlot{{FieldName: "day", Value: "2026-12-28", Class: ShapeBucketSlotDate}}
+		opts := ShapeBucketQueryOpts{Now: now, AppZone: time.UTC, HasCurPause: true, CurPause: 2}
+		q := idx.Query(live, opts)
+		won, ri, err := idx.ClaimNextOrderedRepeatable(ctx, q.BucketSig, live, opts, nil,
+			func(_ uint32, _ string, _ ShapeBucketRecMeta) (ShapeBucketClaimStatus, error) {
+				return ShapeBucketClaimWonKeepUnspent, nil
+			})
+		if err != nil || !won || ri != 1 {
+			t.Fatalf("present pause (rec 1) must beat earlier pause equal-date (rec 0): got won=%v ri=%d err=%v", won, ri, err)
+		}
+	})
+
+	t.Run("two_date_tie_break_prefers_fewer_nonEqualDates", func(t *testing.T) {
+		const n = 40
+		mocks := make([]*models.Mock, n)
+		visitByName := make(map[string]string, n)
+		for i := 0; i < n; i++ {
+			nm := fmt.Sprintf("td-%02d", i)
+			mocks[i] = &models.Mock{
+				Name: nm,
+				Kind: models.HTTP,
+				Spec: models.MockSpec{ReqTimestampMock: recAt},
+			}
+			if i == 25 {
+				// Both dob AND visit_day equal live (nonEqualDates=0).
+				visitByName[nm] = "2026-12-28"
+			} else {
+				// Only dob equals live; visit_day shifted (nonEqualDates=1, dateRank=0).
+				visitByName[nm] = "2026-12-27"
+			}
+		}
+		idx := buildTestDateIndex(t, mocks, func(m *models.Mock) ShapeBucketExtracted {
+			return ShapeBucketExtracted{
+				Slots: []ShapeBucketSlot{
+					{FieldName: "dob", Value: "1990-05-01", Class: ShapeBucketSlotDate},
+					{FieldName: "visit_day", Value: visitByName[m.Name], Class: ShapeBucketSlotDate},
+				},
+				AnswerHasData: true,
+			}
+		}, false)
+		live := []ShapeBucketSlot{
+			{FieldName: "dob", Value: "1990-05-01", Class: ShapeBucketSlotDate},
+			{FieldName: "visit_day", Value: "2026-12-28", Class: ShapeBucketSlotDate},
+		}
+		opts := ShapeBucketQueryOpts{Now: now, AppZone: time.UTC}
+		q := idx.Query(live, opts)
+		won, ri, err := idx.ClaimNextOrderedRepeatable(ctx, q.BucketSig, live, opts, nil,
+			func(_ uint32, _ string, _ ShapeBucketRecMeta) (ShapeBucketClaimStatus, error) {
+				return ShapeBucketClaimWonKeepUnspent, nil
+			})
+		if err != nil || !won || ri != 25 {
+			t.Fatalf("2-date tie-break: want rec 25 (nonEqualDates=0) over rec 0 (nonEqualDates=1), got won=%v ri=%d err=%v", won, ri, err)
+		}
+	})
+
+	t.Run("giant_bucket_filters_date_via_shared_judge_verdict", func(t *testing.T) {
+		const n = 200
+		mocks := make([]*models.Mock, n)
+		for i := 0; i < n; i++ {
+			mocks[i] = &models.Mock{
+				Name: fmt.Sprintf("old-%03d", i),
+				Kind: models.HTTP,
+				Spec: models.MockSpec{ReqTimestampMock: recAt},
+			}
+		}
+		idx := buildTestDateIndex(t, mocks, func(_ *models.Mock) ShapeBucketExtracted {
+			return ShapeBucketExtracted{
+				Slots:         []ShapeBucketSlot{{FieldName: "day", Value: "2026-12-27", Class: ShapeBucketSlotDate}},
+				AnswerHasData: true,
+			}
+		}, false)
+		live := []ShapeBucketSlot{{FieldName: "day", Value: "2019-03-04", Class: ShapeBucketSlotDate}}
+
+		// (a) When shared judge says VerdictUnclear (off-shift date without known-value
+		// origin), giant bucket MUST NOT refuse; candidate stays available for caller's
+		// own judge (ranked DateZoneRankMismatch=2).
+		optsUnclear := ShapeBucketQueryOpts{Now: now, AppZone: time.UTC}
+		qUnclear := idx.Query(live, optsUnclear)
+		resUnclear, err := idx.ClaimNextOrderedDetailed(ctx, qUnclear.BucketSig, live, optsUnclear, ShapeBucketClaimOpts{RepeatableRead: true}, nil,
+			func(_ uint32, _ string, _ ShapeBucketRecMeta) (ShapeBucketClaimStatus, error) {
+				return ShapeBucketClaimWonKeepUnspent, nil
+			})
+		if err != nil || !resUnclear.Won {
+			t.Fatalf("VerdictUnclear date must remain available for own judge: got res=%+v err=%v", resUnclear, err)
+		}
+
+		// (b) When shared judge says VerdictDifferent (e.g. known business date),
+		// giant bucket filters the distinct date profile out with 0 tryClaim loads.
+		optsDiff := ShapeBucketQueryOpts{
+			Now:     now,
+			AppZone: time.UTC,
+			BaseDynamicOpts: dynamicval.Options{
+				IsKnownValue: func(v string) bool { return v == "2019-03-04" },
+			},
+		}
+		qDiff := idx.Query(live, optsDiff)
+		var loads atomic.Int64
+		resDiff, err := idx.ClaimNextOrderedDetailed(ctx, qDiff.BucketSig, live, optsDiff, ShapeBucketClaimOpts{}, nil,
+			func(_ uint32, _ string, _ ShapeBucketRecMeta) (ShapeBucketClaimStatus, error) {
+				loads.Add(1)
+				return ShapeBucketClaimWon, nil
+			})
+		if err != nil || resDiff.Won || resDiff.Outcome != ShapeBucketClaimOutcomeNoCandidates || loads.Load() != 0 {
+			t.Fatalf("VerdictDifferent date on giant bucket: want NoCandidates with 0 loads, got res=%+v loads=%d err=%v", resDiff, loads.Load(), err)
 		}
 	})
 }

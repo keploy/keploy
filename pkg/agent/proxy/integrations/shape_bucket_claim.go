@@ -242,18 +242,35 @@ type shapeBucketDateProfile struct {
 // shapeBucketLeafGroup holds all recordings in one static bucket that share the
 // same (loginHash, dateProfileIdx, pauseIdx, isOutside) tuple, in ascending
 // recorded order (recIdx).
+//
+// minUnspent packs (releaseEpoch uint32 << 32) | uint64(prefixPos uint32) so
+// ReleaseClaimed increments releaseEpoch and resets prefixPos to 0 atomically,
+// preventing a stale-CAS ABA race in firstUnspentPos from skipping a released
+// recording.
 type shapeBucketLeafGroup struct {
 	loginHash      uint64
 	dateProfileIdx int32
 	pauseIdx       int16
 	isOutside      bool
 	recIdxs        []uint32
-	minUnspent     atomic.Int64 // monotonically advances past permanently spent prefix
+	minUnspent     atomic.Uint64
+}
+
+func (lg *shapeBucketLeafGroup) resetMinUnspentEpoch() {
+	for {
+		cur := lg.minUnspent.Load()
+		nextEpoch := (cur >> 32) + 1
+		if lg.minUnspent.CompareAndSwap(cur, nextEpoch<<32) {
+			return
+		}
+	}
 }
 
 func (lg *shapeBucketLeafGroup) firstUnspentPos(st *shapeBucketIndexClaimState) int {
 	n := len(lg.recIdxs)
-	start := int(lg.minUnspent.Load())
+	raw := lg.minUnspent.Load()
+	epoch := raw >> 32
+	start := int(uint32(raw))
 	if start >= n {
 		return n
 	}
@@ -263,11 +280,16 @@ func (lg *shapeBucketLeafGroup) firstUnspentPos(st *shapeBucketIndexClaimState) 
 	}
 	if pos > start {
 		for {
-			cur := int(lg.minUnspent.Load())
-			if cur >= pos {
+			cur := lg.minUnspent.Load()
+			// Stop immediately if ReleaseClaimed bumped the release epoch.
+			if cur>>32 != epoch {
 				break
 			}
-			if lg.minUnspent.CompareAndSwap(int64(cur), int64(pos)) {
+			curPos := int(uint32(cur))
+			if curPos >= pos {
+				break
+			}
+			if lg.minUnspent.CompareAndSwap(cur, (epoch<<32)|uint64(uint32(pos))) {
 				break
 			}
 		}
@@ -289,7 +311,7 @@ type shapeBucketPartition struct {
 
 type shapeBucketRankedLeaf struct {
 	leafIdx int32
-	tierKey uint8 // packed (loginTier:2 | dateZoneRank:2 | equalDateTie:1 | pauseTier:1)
+	tierKey uint16 // packed (loginTier:2 | dateZoneRank:2 | pauseTier:1 | nonEqualDates:4)
 }
 
 // shapeBucketRankEntry is stored in idx.rankEntries. Depending on the key kind
@@ -347,7 +369,7 @@ func (idx *ShapeBucketIndex) ReleaseClaimed(recIdx uint32) {
 			continue
 		}
 		for i := range e.partition.leaves {
-			e.partition.leaves[i].minUnspent.Store(0)
+			e.partition.leaves[i].resetMinUnspentEpoch()
 		}
 	}
 	idx.rankMu.Unlock()
@@ -656,20 +678,30 @@ func (idx *ShapeBucketIndex) getOrBuildBucketPartition(
 
 func (idx *ShapeBucketIndex) evictRankEntriesLocked(targetKind uint8, incomingBytes int64) {
 	maxCount := shapeBucketRankPlanMaxEntries
-	maxTotalBytes := int64(shapeBucketPartitionMaxBytes + shapeBucketRankPlanMaxBytes)
+	maxKindBytes := int64(shapeBucketRankPlanMaxBytes)
 	if targetKind == shapeBucketRankKeyPartition {
 		maxCount = 4
+		maxKindBytes = int64(shapeBucketPartitionMaxBytes)
 	}
-	countKind := func(k uint8) int {
+	kindStats := func(k uint8) (int, int64) {
 		c := 0
+		var b int64
 		for _, rk := range idx.rankOrder {
-			if rk.kind == k {
-				c++
+			if rk.kind != k {
+				continue
+			}
+			c++
+			if e := idx.rankEntries[rk]; e != nil {
+				b += e.estBytes
 			}
 		}
-		return c
+		return c, b
 	}
-	for countKind(targetKind) >= maxCount || idx.rankBytes+incomingBytes > maxTotalBytes {
+	for {
+		c, b := kindStats(targetKind)
+		if c < maxCount && b+incomingBytes <= maxKindBytes {
+			break
+		}
 		evictPos := -1
 		for i, rk := range idx.rankOrder {
 			if rk.kind == targetKind {
@@ -678,18 +710,7 @@ func (idx *ShapeBucketIndex) evictRankEntriesLocked(targetKind uint8, incomingBy
 			}
 		}
 		if evictPos < 0 {
-			// If inserting a partition and still over byte budget, evict oldest plan first.
-			if targetKind == shapeBucketRankKeyPartition {
-				for i, rk := range idx.rankOrder {
-					if rk.kind == shapeBucketRankKeyPlan {
-						evictPos = i
-						break
-					}
-				}
-			}
-			if evictPos < 0 {
-				break
-			}
+			break
 		}
 		evict := idx.rankOrder[evictPos]
 		idx.rankOrder = append(idx.rankOrder[:evictPos], idx.rankOrder[evictPos+1:]...)
@@ -706,26 +727,49 @@ func (idx *ShapeBucketIndex) evictRankEntriesLocked(targetKind uint8, incomingBy
 }
 
 type distinctDateScore struct {
-	dateRank uint8
-	equalTie uint8 // 0 if at least one date slot equals live (breaks tie AFTER dateRank), 1 otherwise
+	dateRank      uint8
+	nonEqualDates uint8 // 0..15 count of differing calendar-day slots (breaks ties AFTER pauseTier)
+	rejected      bool  // true iff shared judge returned VerdictDifferent on a non-equal date slot
 }
 
-// scoreDateProfiles evaluates ClockDateZoneRankParsed AT MOST ONCE per distinct
-// (slot ordinal, recorded day, recording 15-minute clock bucket, app-zone day).
-// Equal dates never count as a date mismatch and only break ties after the
-// clock-date zone rank.
-func scoreDateProfiles(
+// scoreDateProfiles evaluates the shared judge and ClockDateZoneRankParsed AT
+// MOST ONCE per distinct (slot ordinal, recorded day, recording 15-minute clock
+// bucket, app-zone day). Equal dates never count in the clock-date rank and
+// never refuse; nonEqualDates only breaks ties after (loginTier, dateRank,
+// pauseTier).
+func (idx *ShapeBucketIndex) scoreDateProfiles(
 	profiles []shapeBucketDateProfile,
+	liveSlots []ShapeBucketSlot,
 	liveDates []ShapeBucketParsedDate,
 	opts ShapeBucketQueryOpts,
 ) []distinctDateScore {
 	scores := make([]distinctDateScore, len(profiles))
 	if len(profiles) == 0 || len(liveDates) == 0 || opts.Now.IsZero() {
 		for i := range scores {
-			scores[i] = distinctDateScore{dateRank: dynamicval.DateZoneRankKnownZone, equalTie: 1}
+			scores[i] = distinctDateScore{dateRank: dynamicval.DateZoneRankKnownZone}
 		}
 		return scores
 	}
+
+	canJudge := idx.canRejectDateMismatch()
+	ordField := make([]string, len(liveDates))
+	ordLiveISO := make([]string, len(liveDates))
+	if canJudge {
+		for p, ord := range idx.datePosOrdinals {
+			if ord < 0 || ord >= len(liveDates) {
+				continue
+			}
+			if liveDates[ord].Kind == shapeDateKindDay {
+				ordLiveISO[ord] = formatDayEpochISO(liveDates[ord].DayEpoch)
+				if p < len(liveSlots) {
+					ordField[ord] = liveSlots[p].FieldName
+				}
+			}
+		}
+	}
+	baseDyn := opts.BaseDynamicOpts
+	baseDyn.Now = opts.Now
+	baseDyn.AppZone = opts.AppZone
 
 	type pairCacheKey struct {
 		ord          int32
@@ -733,15 +777,22 @@ func scoreDateProfiles(
 		recAtQuarter int64
 		recAtAppDay  int32
 	}
+	type judgeCacheKey struct {
+		ord          int32
+		recDay       int32
+		recAtQuarter int64
+	}
 	pairCache := make(map[pairCacheKey]uint8, len(profiles))
+	judgeCache := make(map[judgeCacheKey]dynamicval.Verdict, len(profiles))
 
 	for i, dp := range profiles {
 		if !dp.hasRecAt {
-			scores[i] = distinctDateScore{dateRank: dynamicval.DateZoneRankKnownZone, equalTie: 1}
+			scores[i] = distinctDateScore{dateRank: dynamicval.DateZoneRankKnownZone}
 			continue
 		}
 		worst := uint8(dynamicval.DateZoneRankKnownZone)
-		hasEqual := false
+		var nonEq uint8
+		rejected := false
 		recAtAppDay := dayEpochInLoc(dp.recAtSample, opts.AppZone)
 		for ord, liveD := range liveDates {
 			if liveD.Kind != shapeDateKindDay || ord >= len(dp.dates) {
@@ -751,11 +802,37 @@ func scoreDateProfiles(
 			if recD.Kind != shapeDateKindDay {
 				continue
 			}
-			// Equal dates never count in the clock-date rank (never penalized as
-			// mismatch); they only break ties after the clock-date rank.
-			if recD.DayEpoch == liveD.DayEpoch && recD.FormatTag == liveD.FormatTag {
-				hasEqual = true
+			// Equal calendar date: NEVER counts in dateRank and NEVER refuses;
+			// leaves nonEq unchanged so exact-date matches break ties after
+			// (loginTier, dateRank, pauseTier).
+			if recD.DayEpoch == liveD.DayEpoch {
 				continue
+			}
+			if nonEq < 15 {
+				nonEq++
+			}
+			if canJudge {
+				jk := judgeCacheKey{
+					ord:          int32(ord),
+					recDay:       recD.DayEpoch,
+					recAtQuarter: dp.recAtQuarter,
+				}
+				v, cached := judgeCache[jk]
+				if !cached {
+					recDyn := baseDyn
+					recDyn.RecordedAt = dp.recAtSample
+					v, _, _ = dynamicval.MatchFieldValueVerdict(
+						ordField[ord],
+						formatDayEpochISO(recD.DayEpoch),
+						ordLiveISO[ord],
+						recDyn,
+					)
+					judgeCache[jk] = v
+				}
+				if v == dynamicval.VerdictDifferent {
+					rejected = true
+					break
+				}
 			}
 			ck := pairCacheKey{
 				ord:          int32(ord),
@@ -773,28 +850,37 @@ func scoreDateProfiles(
 				worst = r
 			}
 		}
-		eqTie := uint8(1)
-		if hasEqual {
-			eqTie = 0
+		scores[i] = distinctDateScore{
+			dateRank:      worst,
+			nonEqualDates: nonEq,
+			rejected:      rejected,
 		}
-		scores[i] = distinctDateScore{dateRank: worst, equalTie: eqTie}
 	}
 	return scores
 }
 
-func packTierKey(loginTier, dateRank, equalTie, pauseTier uint8) uint8 {
-	return (loginTier << 4) | (dateRank << 2) | (equalTie << 1) | pauseTier
+// packTierKey orders strictly by:
+//  1. loginTier (0 same > 1 unknown > 2 other)
+//  2. dateZoneRank (0 known zone > 1 other offset > 2 mismatch)
+//  3. pauseTier (0 present pause > 1 other pause)
+//  4. nonEqualDates (0..15, equal-date tie-break strictly AFTER pauseTier)
+func packTierKey(loginTier, dateRank, pauseTier, nonEqualDates uint8) uint16 {
+	if nonEqualDates > 15 {
+		nonEqualDates = 15
+	}
+	return (uint16(loginTier) << 7) | (uint16(dateRank) << 5) | (uint16(pauseTier) << 4) | uint16(nonEqualDates)
 }
 
-func buildRankedLeavesForCaller(
+func (idx *ShapeBucketIndex) buildRankedLeavesForCaller(
 	part *shapeBucketPartition,
+	liveSlots []ShapeBucketSlot,
 	liveDates []ShapeBucketParsedDate,
 	opts ShapeBucketQueryOpts,
 ) []shapeBucketRankedLeaf {
 	if part == nil || len(part.leaves) == 0 {
 		return nil
 	}
-	profileScores := scoreDateProfiles(part.dateProfiles, liveDates, opts)
+	profileScores := idx.scoreDateProfiles(part.dateProfiles, liveSlots, liveDates, opts)
 
 	appendLeaf := func(out []shapeBucketRankedLeaf, leafIdx int, loginTier uint8) []shapeBucketRankedLeaf {
 		lg := &part.leaves[leafIdx]
@@ -808,13 +894,16 @@ func buildRankedLeavesForCaller(
 		if opts.HasCurPause && opts.CurPause >= 0 && int(lg.pauseIdx) != opts.CurPause {
 			pt = 1
 		}
-		ds := distinctDateScore{dateRank: dynamicval.DateZoneRankKnownZone, equalTie: 1}
+		ds := distinctDateScore{dateRank: dynamicval.DateZoneRankKnownZone}
 		if int(lg.dateProfileIdx) >= 0 && int(lg.dateProfileIdx) < len(profileScores) {
 			ds = profileScores[lg.dateProfileIdx]
 		}
+		if ds.rejected {
+			return out
+		}
 		return append(out, shapeBucketRankedLeaf{
 			leafIdx: int32(leafIdx),
-			tierKey: packTierKey(loginTier, ds.dateRank, ds.equalTie, pt),
+			tierKey: packTierKey(loginTier, ds.dateRank, pt, ds.nonEqualDates),
 		})
 	}
 
@@ -849,14 +938,36 @@ func buildRankedLeavesForCaller(
 	return out
 }
 
+func hasDynamicJudgeCallbacks(d dynamicval.Options) bool {
+	return d.MockReplay ||
+		d.IndexIncomplete ||
+		d.IsKnownValue != nil ||
+		d.IsKnownRecordedValue != nil ||
+		d.SeenClear != nil ||
+		d.WasAnsweredBefore != nil ||
+		d.IsKnownDate != nil ||
+		d.IsInboundPair != nil ||
+		d.IsInboundFieldPair != nil ||
+		d.IsInboundFieldValue != nil ||
+		d.IsKnownRecordedPhrase != nil ||
+		d.AnyKnownWordOrPhraseIn != nil
+}
+
 func (idx *ShapeBucketIndex) getOrBuildRankedLeaves(
 	part *shapeBucketPartition,
 	bucketSig [32]byte,
+	liveSlots []ShapeBucketSlot,
 	liveDates []ShapeBucketParsedDate,
 	opts ShapeBucketQueryOpts,
 ) []shapeBucketRankedLeaf {
 	if part == nil || len(part.leaves) == 0 {
 		return nil
+	}
+	// Never share a cached rank plan across callers when per-caller origin
+	// callbacks (e.g. IsKnownValue / IsKnownDate / IsInboundPair) are present:
+	// buildRankedLeavesForCaller already runs in O(distinct dates), not O(N).
+	if hasDynamicJudgeCallbacks(opts.BaseDynamicOpts) {
+		return idx.buildRankedLeavesForCaller(part, liveSlots, liveDates, opts)
 	}
 	ldHash, liveDay := liveDateDayDistanceHash(liveDates, opts.Now, opts.AppZone)
 	nowQuarter := int64(0)
@@ -888,7 +999,7 @@ func (idx *ShapeBucketIndex) getOrBuildRankedLeaves(
 	}
 	idx.rankMu.Unlock()
 
-	ranked := buildRankedLeavesForCaller(part, liveDates, opts)
+	ranked := idx.buildRankedLeavesForCaller(part, liveSlots, liveDates, opts)
 	planBytes := int64(len(ranked))*8 + 64
 
 	idx.rankMu.Lock()
@@ -900,7 +1011,15 @@ func (idx *ShapeBucketIndex) getOrBuildRankedLeaves(
 		return e.rankedLeafs
 	}
 	idx.evictRankEntriesLocked(shapeBucketRankKeyPlan, planBytes)
-	if idx.rankBytes+planBytes <= shapeBucketPartitionMaxBytes+shapeBucketRankPlanMaxBytes {
+	var curPlanBytes int64
+	for _, k := range idx.rankOrder {
+		if k.kind == shapeBucketRankKeyPlan {
+			if e := idx.rankEntries[k]; e != nil {
+				curPlanBytes += e.estBytes
+			}
+		}
+	}
+	if curPlanBytes+planBytes <= shapeBucketRankPlanMaxBytes {
 		idx.rankEntries[rk] = &shapeBucketRankEntry{
 			rankedLeafs: ranked,
 			estBytes:    planBytes,
@@ -1119,7 +1238,7 @@ func (idx *ShapeBucketIndex) ClaimNextOrderedDetailed(
 		return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeNoCandidates}, nil
 	}
 	liveDates := idx.parseLiveDates(liveSlots)
-	rankedLeaves := idx.getOrBuildRankedLeaves(part, bucketSig, liveDates, opts)
+	rankedLeaves := idx.getOrBuildRankedLeaves(part, bucketSig, liveSlots, liveDates, opts)
 	if len(rankedLeaves) == 0 {
 		return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeNoCandidates}, nil
 	}
@@ -1315,88 +1434,95 @@ func (idx *ShapeBucketIndex) ClaimNextOrderedDetailed(
 		sawAnyUnspent   bool
 	)
 
-	for i := 0; i < len(rankedLeaves); {
-		tk := rankedLeaves[i].tierKey
-		j := i + 1
-		for j < len(rankedLeaves) && rankedLeaves[j].tierKey == tk {
-			j++
-		}
+	// Run up to 2 passes if a concurrent ReleaseClaimed frees an entry mid-scan
+	// (avoids falsely returning AllSpent when unspent candidates now exist).
+	for scanPass := 0; scanPass < 2; scanPass++ {
+		for i := 0; i < len(rankedLeaves); {
+			tk := rankedLeaves[i].tierKey
+			j := i + 1
+			for j < len(rankedLeaves) && rankedLeaves[j].tierKey == tk {
+				j++
+			}
 
-		var (
-			tierInFlight []uint32
-			won          bool
-			wonRI        uint32
-			stopped      bool
-			callErr      error
-		)
-		tierAny, tierUnspent := forEachRecInTier(part, st, rankedLeaves[i:j], false, func(ri uint32) bool {
-			if ctx != nil && ctx.Err() != nil {
-				callErr = ctx.Err()
-				return false
+			var (
+				tierInFlight []uint32
+				won          bool
+				wonRI        uint32
+				stopped      bool
+				callErr      error
+			)
+			tierAny, tierUnspent := forEachRecInTier(part, st, rankedLeaves[i:j], false, func(ri uint32) bool {
+				if ctx != nil && ctx.Err() != nil {
+					callErr = ctx.Err()
+					return false
+				}
+				if wasCallerSkipped(ri) {
+					return true
+				}
+				ao, cerr := tryCandidate(ri)
+				switch ao {
+				case attemptWon:
+					won = true
+					wonRI = ri
+					return false
+				case attemptStopped:
+					stopped = true
+					return false
+				case attemptErr:
+					callErr = cerr
+					return false
+				case attemptInFlight:
+					tierInFlight = append(tierInFlight, ri)
+					return true
+				default:
+					return true
+				}
+			})
+			if tierAny {
+				sawAnyCandidate = true
 			}
-			if wasCallerSkipped(ri) {
-				return true
+			if tierUnspent {
+				sawAnyUnspent = true
 			}
-			ao, cerr := tryCandidate(ri)
-			switch ao {
-			case attemptWon:
-				won = true
-				wonRI = ri
-				return false
-			case attemptStopped:
-				stopped = true
-				return false
-			case attemptErr:
-				callErr = cerr
-				return false
-			case attemptInFlight:
-				tierInFlight = append(tierInFlight, ri)
-				return true
-			default:
-				return true
-			}
-		})
-		if tierAny {
-			sawAnyCandidate = true
-		}
-		if tierUnspent {
-			sawAnyUnspent = true
-		}
-		if callErr != nil {
-			outcome := ShapeBucketClaimOutcomeNotUsable
-			if ctx != nil && errors.Is(callErr, ctx.Err()) {
-				outcome = ShapeBucketClaimOutcomeBusy
-			}
-			return ShapeBucketClaimResult{Outcome: outcome}, callErr
-		}
-		if won {
-			return ShapeBucketClaimResult{Won: true, RecIdx: wonRI, Outcome: ShapeBucketClaimOutcomeWon}, nil
-		}
-		if stopped {
-			return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeStopped}, nil
-		}
-
-		// Before crossing into a lower-ranked tier (or returning after the last
-		// tier), wait for any in-flight candidates in THIS tier to finish so a
-		// recording being examined by another caller is never treated as spent.
-		if len(tierInFlight) > 0 {
-			wWon, wRI, wStopped, wBusy, wErr := waitAndRecheck(tierInFlight)
-			if wErr != nil {
+			if callErr != nil {
 				outcome := ShapeBucketClaimOutcomeNotUsable
-				if wBusy {
+				if ctx != nil && errors.Is(callErr, ctx.Err()) {
 					outcome = ShapeBucketClaimOutcomeBusy
 				}
-				return ShapeBucketClaimResult{Outcome: outcome}, wErr
+				return ShapeBucketClaimResult{Outcome: outcome}, callErr
 			}
-			if wWon {
-				return ShapeBucketClaimResult{Won: true, RecIdx: wRI, Outcome: ShapeBucketClaimOutcomeWon}, nil
+			if won {
+				return ShapeBucketClaimResult{Won: true, RecIdx: wonRI, Outcome: ShapeBucketClaimOutcomeWon}, nil
 			}
-			if wStopped {
+			if stopped {
 				return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeStopped}, nil
 			}
-		}
 
-		i = j
+			// Before crossing into a lower-ranked tier (or returning after the last
+			// tier), wait for any in-flight candidates in THIS tier to finish so a
+			// recording being examined by another caller is never treated as spent.
+			if len(tierInFlight) > 0 {
+				wWon, wRI, wStopped, wBusy, wErr := waitAndRecheck(tierInFlight)
+				if wErr != nil {
+					outcome := ShapeBucketClaimOutcomeNotUsable
+					if wBusy {
+						outcome = ShapeBucketClaimOutcomeBusy
+					}
+					return ShapeBucketClaimResult{Outcome: outcome}, wErr
+				}
+				if wWon {
+					return ShapeBucketClaimResult{Won: true, RecIdx: wRI, Outcome: ShapeBucketClaimOutcomeWon}, nil
+				}
+				if wStopped {
+					return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeStopped}, nil
+				}
+			}
+
+			i = j
+		}
+		if len(callerSkipped) > 0 || !sawAnyCandidate || allPartitionSpent(part, st, rankedLeaves) {
+			break
+		}
 	}
 
 	if !sawAnyCandidate {
@@ -1405,14 +1531,10 @@ func (idx *ShapeBucketIndex) ClaimNextOrderedDetailed(
 	if len(callerSkipped) > 0 {
 		return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeSkippedAll}, nil
 	}
-	if !sawAnyUnspent {
+	if !sawAnyUnspent || allPartitionSpent(part, st, rankedLeaves) {
 		return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeAllSpent}, nil
 	}
-	// Check if every candidate is now marked spent in the bitset.
-	if allPartitionSpent(part, st, rankedLeaves) {
-		return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeAllSpent}, nil
-	}
-	return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeAllSpent}, nil
+	return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeBusy}, nil
 }
 
 func allPartitionSpent(part *shapeBucketPartition, st *shapeBucketIndexClaimState, rankedLeaves []shapeBucketRankedLeaf) bool {

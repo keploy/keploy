@@ -7,6 +7,7 @@ import (
 	"errors"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
@@ -425,9 +426,10 @@ func BuildShapeBucketExactFallbackKey(
 	return out
 }
 
-func buildFallbackViewShapeKey(db, base MockMemDb, kind models.Kind, shapeKey string, now time.Time, appZone *time.Location) [32]byte {
+func buildFallbackViewShapeKey(db, base MockMemDb, kind models.Kind, shapeKey, viewTag string, now time.Time, appZone *time.Location) [32]byte {
 	h := sha256.New()
 	writeFallbackViewCoords(h, db, base, kind, shapeKey, now, appZone)
+	writeLenPrefixedBytes(h, viewTag)
 	var out [32]byte
 	copy(out[:], h.Sum(nil))
 	return out
@@ -447,8 +449,31 @@ type shapeBucketBatchSlot struct{}
 type shapeBucketBatchWaiter struct {
 	exactLiveKey [32]byte
 	match        func(m *models.Mock) bool
+	mu           sync.Mutex // synchronizes cancel vs safeBatchMatch so match NEVER runs post-return
+	cancelled    atomic.Bool
 	names        []string
 	predErr      error
+}
+
+func (w *shapeBucketBatchWaiter) markCancelled() {
+	w.mu.Lock()
+	w.cancelled.Store(true)
+	w.mu.Unlock()
+}
+
+func (w *shapeBucketBatchWaiter) safeMatch(m *models.Mock) (matched bool, skipped bool, err error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.cancelled.Load() {
+		return false, true, nil
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			matched = false
+			err = errShapeBucketFallbackPanicked
+		}
+	}()
+	return w.match(m), false, nil
 }
 
 type shapeBucketBatchWave struct {
@@ -504,24 +529,27 @@ func safeBatchMatch(fn func(*models.Mock) bool, m *models.Mock) (matched bool, e
 }
 
 // RunShapeBucketBatchedFallback serves ALL waiting callers for the same
-// (db, kind, shapeKey, view) in ONE shared read-only streaming pass even when
-// every waiting caller carries DIFFERENT live values (e.g. 200 concurrent
-// callers with 200 different never-recorded e-mails on an over-limit index).
+// (db, kind, shapeKey, viewTag, view) in ONE shared read-only streaming pass
+// even when every waiting caller carries DIFFERENT live values (e.g. 200
+// concurrent callers with 200 different never-recorded e-mails on an
+// over-limit index).
 //
 // Invariants:
 //   - Never shares a claimed recording: returns ONLY read-only CandidateNames
 //     (copied per caller) or NothingThere=true when zero recordings matched.
 //   - Evaluates each caller's own exact predicate match(m) without lossy value
-//     hashing (deduplicating only waiters with identical exactLiveKey).
+//     hashing (deduplicating only non-zero identical exactLiveKey waiters).
+//   - Never invokes a cancelled caller's match(m) after returning ctx.Err().
+//   - If the leader's ctx cancels mid-stream (even when stream returns nil on
+//     early stop), never publishes truncated NothingThere to surviving waiters.
 //   - Holds NO AcquireShapeScanStreamSlot while stream or match runs so a
 //     caller's stream that acquires a slot can never deadlock.
-//   - Callers arriving while a pass is already running batch into the next wave
-//     so every caller always sees recordings from the start of a full pass.
 func RunShapeBucketBatchedFallback(
 	ctx context.Context,
 	db MockMemDb,
 	kind models.Kind,
 	shapeKey string,
+	viewTag string,
 	exactLiveKey [32]byte,
 	now time.Time,
 	appZone *time.Location,
@@ -559,6 +587,9 @@ func RunShapeBucketBatchedFallback(
 			}
 			return true
 		})
+		if err == nil && ctx != nil && ctx.Err() != nil {
+			err = ctx.Err()
+		}
 		if err != nil {
 			return ShapeBucketBatchMatchResult{}, err
 		}
@@ -588,7 +619,7 @@ func RunShapeBucketBatchedFallback(
 	}
 	b.armWhenRestaged(base)
 
-	vk := buildFallbackViewShapeKey(db, base, kind, shapeKey, now, appZone)
+	vk := buildFallbackViewShapeKey(db, base, kind, shapeKey, viewTag, now, appZone)
 
 	for round := 0; round <= maxShapeScanWaitRetries; round++ {
 		if ctx != nil && ctx.Err() != nil {
@@ -650,6 +681,7 @@ func RunShapeBucketBatchedFallback(
 				<-wave.runCh
 			}
 			if cancelledBeforeStart || (ctx != nil && ctx.Err() != nil) {
+				w.markCancelled()
 				b.releaseCancelledBatchWaiter(vs, wave)
 				if ctx != nil {
 					return ShapeBucketBatchMatchResult{}, ctx.Err()
@@ -672,6 +704,7 @@ func RunShapeBucketBatchedFallback(
 				select {
 				case <-wave.done:
 				case <-ctx.Done():
+					w.markCancelled()
 					return ShapeBucketBatchMatchResult{}, ctx.Err()
 				}
 			} else {
@@ -758,24 +791,28 @@ func (b *shapeBucketBatcher) executeWave(
 
 	type uniqueGroup struct {
 		key     [32]byte
-		match   func(*models.Mock) bool
 		waiters []*shapeBucketBatchWaiter
 		names   []string
 		predErr error
 	}
+	var zeroKey [32]byte
 	byKey := make(map[[32]byte]int, len(wave.waiters))
 	groups := make([]uniqueGroup, 0, len(wave.waiters))
 	for _, w := range wave.waiters {
-		if idx, ok := byKey[w.exactLiveKey]; ok {
-			groups[idx].waiters = append(groups[idx].waiters, w)
-		} else {
-			byKey[w.exactLiveKey] = len(groups)
-			groups = append(groups, uniqueGroup{
-				key:     w.exactLiveKey,
-				match:   w.match,
-				waiters: []*shapeBucketBatchWaiter{w},
-			})
+		if w.cancelled.Load() {
+			continue
 		}
+		if w.exactLiveKey != zeroKey {
+			if idx, ok := byKey[w.exactLiveKey]; ok {
+				groups[idx].waiters = append(groups[idx].waiters, w)
+				continue
+			}
+			byKey[w.exactLiveKey] = len(groups)
+		}
+		groups = append(groups, uniqueGroup{
+			key:     w.exactLiveKey,
+			waiters: []*shapeBucketBatchWaiter{w},
+		})
 	}
 
 	if stats != nil {
@@ -794,18 +831,33 @@ func (b *shapeBucketBatcher) executeWave(
 			if g.predErr != nil {
 				continue
 			}
-			ok, perr := safeBatchMatch(g.match, m)
-			if perr != nil {
-				g.predErr = perr
-				continue
-			}
-			if ok {
-				g.names = append(g.names, m.Name)
+			for _, w := range g.waiters {
+				if w.cancelled.Load() {
+					continue
+				}
+				ok, skipped, perr := w.safeMatch(m)
+				if skipped {
+					continue
+				}
+				if perr != nil {
+					g.predErr = perr
+					break
+				}
+				if ok {
+					g.names = append(g.names, m.Name)
+				}
+				break
 			}
 		}
 		return true
 	})
 
+	// If the leader's ctx cancelled mid-stream, many stream implementations
+	// stop early and return nil. Never publish truncated NothingThere to
+	// surviving waiters: record ctx.Err() so surviving waiters retry cleanly.
+	if streamErr == nil && ctx != nil && ctx.Err() != nil {
+		streamErr = ctx.Err()
+	}
 	if streamErr != nil {
 		wave.err = streamErr
 		wave.ctxErr = isContextCancelErr(streamErr)
