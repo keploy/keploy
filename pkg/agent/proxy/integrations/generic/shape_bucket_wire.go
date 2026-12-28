@@ -622,7 +622,7 @@ func tryGenericShapeBucketOutsideWrite(
 		return false, nil, false, nil
 	}
 	if resAll.NeverRecorded {
-		if idx.NumRecs == 0 || (atAppStart && !live.IsTDS && !isGenericOrTDSLockShape(liveRaw)) {
+		if idx.NumRecs == 0 || (atAppStart && !idx.AllAnswersHaveData && !live.IsTDS && !isGenericOrTDSLockShape(liveRaw)) {
 			return false, nil, false, nil
 		}
 		return true, nil, true, nil
@@ -1190,6 +1190,7 @@ type genericProvenWeekdayProof struct {
 	provenSlots []bool
 	convMasks   []uint8
 	recDigits   [][]string
+	aborted     bool
 	done        chan struct{}
 }
 
@@ -1290,37 +1291,52 @@ func getOrComputeGenericProvenWeekdayProof(
 		}
 		if echo != nil {
 			cacheKey = genericProvenWeekdayShapeKey{shapeKey: live.ShapeKey, recSetGen: recGen}
-			echo.mu.Lock()
-			if echo.epoch == echoEpoch && echo.provenWeekdayShapes != nil {
-				if existing, ok := echo.provenWeekdayShapes[cacheKey]; ok {
-					echo.mu.Unlock()
-					<-existing.done
-					return existing
-				}
-			}
-			entry := &genericProvenWeekdayProof{
-				slotCount: len(live.Slots),
-				done:      make(chan struct{}),
-			}
-			if echo.epoch == echoEpoch {
-				if echo.provenWeekdayShapes == nil {
-					echo.provenWeekdayShapes = make(map[genericProvenWeekdayShapeKey]*genericProvenWeekdayProof, 8)
-				}
-				if len(echo.provenWeekdayShapes) < 256 {
-					echo.provenWeekdayShapes[cacheKey] = entry
-				}
-			}
-			echo.mu.Unlock()
-			completed := computeGenericProvenWeekdayProofInto(ctx, db, live, entry, fallbackLists...)
-			if !completed {
+			for retry := 0; retry < 2; retry++ {
 				echo.mu.Lock()
-				if echo.epoch == echoEpoch && echo.provenWeekdayShapes != nil && echo.provenWeekdayShapes[cacheKey] == entry {
-					delete(echo.provenWeekdayShapes, cacheKey)
+				if echo.epoch == echoEpoch && echo.provenWeekdayShapes != nil {
+					if existing, ok := echo.provenWeekdayShapes[cacheKey]; ok {
+						echo.mu.Unlock()
+						if ctx != nil {
+							select {
+							case <-existing.done:
+							case <-ctx.Done():
+								return nil
+							}
+						} else {
+							<-existing.done
+						}
+						if existing.aborted && (ctx == nil || ctx.Err() == nil) {
+							continue
+						}
+						return existing
+					}
+				}
+				entry := &genericProvenWeekdayProof{
+					slotCount: len(live.Slots),
+					done:      make(chan struct{}),
+				}
+				if echo.epoch == echoEpoch {
+					if echo.provenWeekdayShapes == nil {
+						echo.provenWeekdayShapes = make(map[genericProvenWeekdayShapeKey]*genericProvenWeekdayProof, 8)
+					}
+					if len(echo.provenWeekdayShapes) < 256 {
+						echo.provenWeekdayShapes[cacheKey] = entry
+					}
 				}
 				echo.mu.Unlock()
+				completed := computeGenericProvenWeekdayProofInto(ctx, db, live, entry, fallbackLists...)
+				if !completed {
+					entry.aborted = true
+					echo.mu.Lock()
+					if echo.epoch == echoEpoch && echo.provenWeekdayShapes != nil && echo.provenWeekdayShapes[cacheKey] == entry {
+						delete(echo.provenWeekdayShapes, cacheKey)
+					}
+					echo.mu.Unlock()
+				}
+				close(entry.done)
+				return entry
 			}
-			close(entry.done)
-			return entry
+			return nil
 		}
 	}
 	entry := &genericProvenWeekdayProof{slotCount: len(live.Slots)}
@@ -1503,10 +1519,15 @@ func computeGenericProvenWeekdayProofInto(
 }
 
 // genericSlotProvenUnnamedWeekdayForRaw answers outside_rule_a using the exact
-// same staging-cached shape proof used by ShapeBucketIndex.
+// same staging-cached shape proof used by ShapeBucketIndex, matching the
+// specific slot position/field so an unrecorded ID slot whose value equals a
+// live weekday digit can never alias onto a proven weekday slot.
 func genericSlotProvenUnnamedWeekdayForRaw(
 	db integrations.MockMemDb,
 	liveRaw []byte,
+	slotIdx int,
+	slotCount int,
+	slotField string,
 	liveVal string,
 	allCands []*models.Mock,
 ) bool {
@@ -1517,13 +1538,40 @@ func genericSlotProvenUnnamedWeekdayForRaw(
 	if !ok || live.IsWrite {
 		return false
 	}
+	liveDate, _, hasDate := genericSlotsFirstCalendarDate(live.Slots)
+	if !hasDate {
+		return false
+	}
 	proof := getOrComputeGenericProvenWeekdayProof(context.Background(), db, live, allCands)
 	if proof == nil || len(proof.provenSlots) != len(live.Slots) {
 		return false
 	}
 	trimmed := strings.TrimSpace(liveVal)
-	for p, isP := range proof.provenSlots {
-		if isP && strings.TrimSpace(live.Slots[p].Value) == trimmed {
+	normField := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(slotField)), "@")
+	slotFits := func(p int, checkField bool) bool {
+		if p < 0 || p >= len(live.Slots) || !proof.provenSlots[p] {
+			return false
+		}
+		if strings.TrimSpace(live.Slots[p].Value) != trimmed {
+			return false
+		}
+		if tdsWeekdayConvMask(trimmed, liveDate)&proof.convMasks[p] == 0 {
+			return false
+		}
+		if checkField {
+			pField := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(live.Slots[p].FieldName)), "@")
+			return pField == normField
+		}
+		return isUnnamedOrPositionalGenericField(live.IsTDS, live.Slots[p].FieldName)
+	}
+	if slotCount == len(live.Slots) && slotIdx >= 0 && slotIdx < len(live.Slots) {
+		return slotFits(slotIdx, false)
+	}
+	if normField == "" {
+		return false
+	}
+	for p := range proof.provenSlots {
+		if slotFits(p, true) {
 			return true
 		}
 	}
@@ -1955,9 +2003,15 @@ func tryGenericShapeBucketSharedReadFallback(
 	if len(allMocks) <= genericShapeBucketBigShapeThreshold {
 		return false, nil
 	}
+	extraKey := viewTag
+	if len(liveRaw) > 0 {
+		h := fnv.New64a()
+		_, _ = h.Write(liveRaw)
+		extraKey = viewTag + ":" + strconv.FormatUint(h.Sum64(), 16)
+	}
 	fbOpts := integrations.ShapeBucketFallbackOpts{
 		LoginHash:        live.LoginHash,
-		ExtraKey:         viewTag,
+		ExtraKey:         extraKey,
 		CurPause:         qOpts.CurPause,
 		HasCurPause:      qOpts.HasCurPause,
 		PresentPauseOnly: qOpts.PresentPauseOnly,

@@ -3026,6 +3026,16 @@ func openTestTDSOutsideReadAllowed(
 			})
 			continue
 		}
+		if isTDSWeekdayFieldName(liveSlots[i].field) ||
+			(isSingleDigitWeekdayVal(recSlots[i].val) && isSingleDigitWeekdayVal(liveSlots[i].val) &&
+				isUnnamedOrPositionalGenericField(true, liveSlots[i].field) &&
+				genericSlotProvenUnnamedWeekdayForRaw(mockDb, liveRaw, i, len(liveSlots), liveSlots[i].field, liveSlots[i].val, allCands)) {
+			diffs = append(diffs, integrations.OutsideWriteDiff{
+				Verdict: dynamicval.VerdictAppMinted,
+				Kind:    dynamicval.KindTimestamp,
+			})
+			continue
+		}
 		if isPlainNumericWord(recSlots[i].val) && isPlainNumericWord(liveSlots[i].val) {
 			if baseOpts.IsKnownRecordedValue != nil && baseOpts.IsKnownRecordedValue(liveSlots[i].val) {
 				return false, nil

@@ -3023,7 +3023,7 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 			isSingleDigitWeekdayVal(recSlots[i].val) && isSingleDigitWeekdayVal(liveSlots[i].val)
 		isUnnamedWeekday := isBareDigitBesideDate &&
 			isUnnamedOrPositionalGenericField(isTDSSlot, liveSlots[i].field) &&
-			genericSlotProvenUnnamedWeekdayForRaw(mockDb, liveRaw, liveSlots[i].val, allCands)
+			genericSlotProvenUnnamedWeekdayForRaw(mockDb, liveRaw, i, len(liveSlots), liveSlots[i].field, liveSlots[i].val, allCands)
 		if isBareDigitBesideDate && !isUnnamedWeekday && !genericBeforeFirstTest(mockDb) {
 			return true
 		}
