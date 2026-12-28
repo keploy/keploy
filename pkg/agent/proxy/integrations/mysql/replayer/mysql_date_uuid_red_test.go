@@ -1243,6 +1243,15 @@ func TestMySQL_NarrowedOpenTestEverydayWrite_SingleRichRow(t *testing.T) {
 		}
 	}
 
+	// Cold 1c warms the recorded-set off-clock date cache once; warm 200c
+	// refuses in <= 800 loads (2 per caller: narrowed candidate + witness peer).
+	reqOld1, dcOld1 := mkPauseQueryLive(fmt.Sprintf(
+		"INSERT INTO log_rich1(id, made, amount, mail) VALUES ('99999999-9999-4999-8444-%012d', '2019-01-15', %d, 'user%d@example.com')",
+		999, 2000001, 2000001,
+	))
+	if resp1, ok1, _, err1 := replayer.MatchForTest(ctx, zap.NewNop(), reqOld1, env.mm, dcOld1); err1 != nil || (ok1 && resp1 != nil) {
+		t.Fatalf("open single-rich 2019 1c must refuse, got ok=%v err=%v", ok1, err1)
+	}
 	env.loads.Store(0)
 	var ansOld atomic.Int64
 	for i := 0; i < 200; i++ {

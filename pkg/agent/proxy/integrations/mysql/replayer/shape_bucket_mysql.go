@@ -310,6 +310,12 @@ func classifyMySQLShapeBucketSlot(
 	// UUID safety (reads/echoing/open-data safe; bare-OK/gap-data cursor) AND
 	// hashes recorded UUIDs so a recorded UUID narrows to its own row first.
 	if looksLikeMySQLUUID36(trimmed) || looksLikeMySQLRawBinary16(rawVal) {
+		if scope.atAppStart && !isWrite {
+			// App-start reads carrying a boot-generated UUID must never be
+			// refused by ShapeBucketIndex (matches unindexed / 3.13.23).
+			slot.Class = integrations.ShapeBucketSlotUnsafe
+			return slot
+		}
 		if looksLikeMySQLRawBinary16(rawVal) {
 			slot.Value = mysqlFormatRawBinary16UUID([]byte(rawVal))
 		}
