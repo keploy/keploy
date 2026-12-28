@@ -334,3 +334,198 @@ func TestMySQL_SameDayAndNextDay_NeverRecordedDatedWrites_1kAnd12k(t *testing.T)
 		}
 	})
 }
+
+// TestMySQL_UUIDPlusDate_ThirdChangedValueRefused verifies that a plain-OK
+// write carrying a new UUID + a calendar date + ANY third changed value
+// (whole number amount, decimal amount, or text mail) is refused in BOTH gap
+// and open states, on BOTH same day and next day, in BOTH column orders, across
+// text and prepared statements, while new UUID + today's date alone still
+// confirms.
+func TestMySQL_UUIDPlusDate_ThirdChangedValueRefused(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	recBase := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	p1TS := recBase.Add(15 * time.Second)
+	const recDay = "2026-12-27"
+	const nextDay = "2026-12-28"
+
+	type colOrder struct {
+		name      string
+		recQuery  func(i int, isDec bool) string
+		liveQuery func(uuid, day, amt, mail string) string
+		prepSQL   string
+		recParams func(i int, isDec bool) []mysql.Parameter
+		liveParms func(uuid, day string, amt any, mail string) []mysql.Parameter
+	}
+	orders := []colOrder{
+		{
+			name: "id_made_amount_mail",
+			recQuery: func(i int, isDec bool) string {
+				amt := fmt.Sprintf("%d", 100+i%4)
+				if isDec {
+					amt = fmt.Sprintf("%d.25", 100+i%4)
+				}
+				return fmt.Sprintf("INSERT INTO log(id, made, amount, mail) VALUES ('11111111-1111-4111-8111-%012d', '%s', %s, 'user%d@example.com')", i, recDay, amt, i%4)
+			},
+			liveQuery: func(uuid, day, amt, mail string) string {
+				return fmt.Sprintf("INSERT INTO log(id, made, amount, mail) VALUES ('%s', '%s', %s, '%s')", uuid, day, amt, mail)
+			},
+			prepSQL: "INSERT INTO log(id, made, amount, mail) VALUES (?, ?, ?, ?)",
+			recParams: func(i int, isDec bool) []mysql.Parameter {
+				var pAmt mysql.Parameter
+				if isDec {
+					pAmt = mysql.Parameter{Type: uint16(mysql.FieldTypeDouble), Value: float64(100+i%4) + 0.25}
+				} else {
+					pAmt = mysql.Parameter{Type: uint16(mysql.FieldTypeLongLong), Value: int64(100 + i%4)}
+				}
+				return []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: fmt.Sprintf("11111111-1111-4111-8111-%012d", i)},
+					{Type: uint16(mysql.FieldTypeString), Value: recDay},
+					pAmt,
+					{Type: uint16(mysql.FieldTypeString), Value: fmt.Sprintf("user%d@example.com", i%4)},
+				}
+			},
+			liveParms: func(uuid, day string, amt any, mail string) []mysql.Parameter {
+				pAmt := mysql.Parameter{Type: uint16(mysql.FieldTypeLongLong), Value: amt}
+				if _, ok := amt.(float64); ok {
+					pAmt = mysql.Parameter{Type: uint16(mysql.FieldTypeDouble), Value: amt}
+				}
+				return []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: uuid},
+					{Type: uint16(mysql.FieldTypeString), Value: day},
+					pAmt,
+					{Type: uint16(mysql.FieldTypeString), Value: mail},
+				}
+			},
+		},
+		{
+			name: "mail_amount_made_id",
+			recQuery: func(i int, isDec bool) string {
+				amt := fmt.Sprintf("%d", 100+i%4)
+				if isDec {
+					amt = fmt.Sprintf("%d.25", 100+i%4)
+				}
+				return fmt.Sprintf("INSERT INTO log(mail, amount, made, id) VALUES ('user%d@example.com', %s, '%s', '11111111-1111-4111-8111-%012d')", i%4, amt, recDay, i)
+			},
+			liveQuery: func(uuid, day, amt, mail string) string {
+				return fmt.Sprintf("INSERT INTO log(mail, amount, made, id) VALUES ('%s', %s, '%s', '%s')", mail, amt, day, uuid)
+			},
+			prepSQL: "INSERT INTO log(mail, amount, made, id) VALUES (?, ?, ?, ?)",
+			recParams: func(i int, isDec bool) []mysql.Parameter {
+				var pAmt mysql.Parameter
+				if isDec {
+					pAmt = mysql.Parameter{Type: uint16(mysql.FieldTypeDouble), Value: float64(100+i%4) + 0.25}
+				} else {
+					pAmt = mysql.Parameter{Type: uint16(mysql.FieldTypeLongLong), Value: int64(100 + i%4)}
+				}
+				return []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: fmt.Sprintf("user%d@example.com", i%4)},
+					pAmt,
+					{Type: uint16(mysql.FieldTypeString), Value: recDay},
+					{Type: uint16(mysql.FieldTypeString), Value: fmt.Sprintf("11111111-1111-4111-8111-%012d", i)},
+				}
+			},
+			liveParms: func(uuid, day string, amt any, mail string) []mysql.Parameter {
+				pAmt := mysql.Parameter{Type: uint16(mysql.FieldTypeLongLong), Value: amt}
+				if _, ok := amt.(float64); ok {
+					pAmt = mysql.Parameter{Type: uint16(mysql.FieldTypeDouble), Value: amt}
+				}
+				return []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: mail},
+					pAmt,
+					{Type: uint16(mysql.FieldTypeString), Value: day},
+					{Type: uint16(mysql.FieldTypeString), Value: uuid},
+				}
+			},
+		},
+	}
+
+	type thirdCase struct {
+		name     string
+		isDec    bool
+		amtSQL   string
+		amtParam any
+		mail     string
+		wantOK   bool
+	}
+	thirds := []thirdCase{
+		{name: "whole_number_new_amount", isDec: false, amtSQL: "99999", amtParam: int64(99999), mail: "user1@example.com", wantOK: false},
+		{name: "decimal_new_amount", isDec: true, amtSQL: "999.75", amtParam: float64(999.75), mail: "user1@example.com", wantOK: false},
+		{name: "text_new_mail", isDec: false, amtSQL: "101", amtParam: int64(101), mail: "newuser@example.com", wantOK: false},
+		{name: "only_uuid_and_date_ok", isDec: false, amtSQL: "101", amtParam: int64(101), mail: "user1@example.com", wantOK: true},
+	}
+
+	for _, openTest := range []bool{false, true} {
+		state := "gap"
+		if openTest {
+			state = "open"
+		}
+		for _, dayCase := range []struct {
+			name      string
+			liveDay   string
+			liveClock time.Time
+		}{
+			{name: "same_day", liveDay: recDay, liveClock: recBase.Add(5 * time.Minute)},
+			{name: "next_day", liveDay: nextDay, liveClock: recBase.Add(24 * time.Hour)},
+		} {
+			for _, ord := range orders {
+				for _, isPrep := range []bool{false, true} {
+					proto := "text"
+					if isPrep {
+						proto = "prepared"
+					}
+					for _, tc := range thirds {
+						t.Run(state+"/"+dayCase.name+"/"+ord.name+"/"+proto+"/"+tc.name, func(t *testing.T) {
+							pool := make([]*models.Mock, 0, 20)
+							names := make([]string, 0, 20)
+							recTS := p1TS
+							if openTest {
+								recTS = recBase.Add(5 * time.Second)
+							}
+							for i := 0; i < 20; i++ {
+								var m *models.Mock
+								ts := recTS.Add(time.Duration(i) * time.Millisecond)
+								if isPrep {
+									m = mkPauseExecMock(fmt.Sprintf("u3-%d", i), ord.prepSQL, ord.recParams(i, tc.isDec), 0, 1, 0x0002, ts, nil)
+								} else {
+									m = mkPauseQueryMock(fmt.Sprintf("u3-%d", i), ord.recQuery(i, tc.isDec), 0, 1, 0x0002, ts, nil)
+								}
+								m.Spec.Metadata["type"] = "mocks"
+								m.TestModeInfo.SortOrder = int64(i + 1)
+								pool = append(pool, m)
+								names = append(names, m.Name)
+							}
+							mm, _, _ := setupPauseManager(t, true, recBase, pool)
+							mm.SetAppClock(func(time.Time) (time.Time, bool) { return dayCase.liveClock, true })
+							if openTest {
+								mm.ServeExactWorker(names)
+								mm.ServeExactTest("T1", nil)
+							} else {
+								mm.ServeExactTest("T1", nil)
+								mm.ReleaseExactTest("T1", recBase.Add(12*time.Second))
+								mm.ServeExactPool("gap1", names)
+							}
+							const liveUUID = "99999999-9999-4999-8999-000000000001"
+							var req mysql.Request
+							var dc *wire.DecodeContext
+							if isPrep {
+								req, dc = mkPauseExecLive(ord.prepSQL, ord.liveParms(liveUUID, dayCase.liveDay, tc.amtParam, tc.mail))
+							} else {
+								req, dc = mkPauseQueryLive(ord.liveQuery(liveUUID, dayCase.liveDay, tc.amtSQL, tc.mail))
+							}
+							resp, ok, miss, err := replayer.MatchForTest(ctx, logger, req, mm, dc)
+							if err != nil {
+								t.Fatalf("unexpected err: %v", err)
+							}
+							gotOK := ok && resp != nil
+							if gotOK != tc.wantOK {
+								t.Fatalf("RED %s/%s/%s/%s/%s: got ok=%v want %v (miss=%s)",
+									state, dayCase.name, ord.name, proto, tc.name, gotOK, tc.wantOK, miss)
+							}
+						})
+					}
+				}
+			}
+		}
+	}
+}
