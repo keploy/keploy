@@ -85,13 +85,17 @@ type ShapeBucketExtracted struct {
 }
 
 // ShapeBucketRecMeta holds 24 bytes of immutable per-recording metadata
-// (zero pointers, zero GC scanning).
+// (zero pointers, zero GC scanning). DateRank is populated on the value copy
+// passed to ClaimNextOrdered* tryClaim callbacks with the tier's
+// dynamicval.DateZoneRank* value (0=KnownZone, 1=OtherOffset, 2=Mismatch)
+// without mutating the immutable index slice.
 type ShapeBucketRecMeta struct {
 	NameOff    uint32
 	NameLen    uint16
 	PauseIdx   int16
 	Flags      ShapeBucketRecFlags
-	_          uint16
+	DateRank   uint8
+	_          uint8
 	RecAtDelta int32
 	LoginHash  uint64
 }

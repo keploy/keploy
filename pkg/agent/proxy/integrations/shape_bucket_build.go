@@ -20,7 +20,6 @@ const (
 	shapeBucketMaxRankEntries            = 16
 	shapeBucketMaxRankBytes        int64 = 1 << 20
 	shapeBucketSmallCandCutoff           = 32
-	shapeBucketFallbackSlots             = 4
 	shapeBucketMaxConcurrentBuilds       = 4
 	shapeBucketDefaultMaxEntries         = 64
 	shapeBucketMarkerBytes         int64 = 64
@@ -63,11 +62,13 @@ type ShapeBucketConfig struct {
 	SubKind uint8
 	// IsWrite distinguishes write shapes from read shapes.
 	IsWrite bool
-	// UUIDUnsafeInView marks UUID/ULID/KSUID/ObjectID/HexID slots unsafe for
-	// refusal on this shape. UUID hashes are still retained in posIndexes when
-	// posPreferUUID[p] is true so Query can narrow a recorded UUID to its own
-	// row on both reads and writes without refusing new UUIDs.
-	UUIDUnsafeInView bool
+	// UUIDSafeInView opts a shape into refusing unknown bare UUIDs on non-unsafe
+	// fields (default false: new UUIDs are NEVER refused by default, including
+	// at app start, while posPreferUUID still narrows recorded UUIDs to their
+	// own recordings). Parsers should opt in ONLY where v3.13.23 refuses new-UUID
+	// reads between tests (PostgreSQL, MySQL, MongoDB, gRPC). Even when opted in,
+	// Query ignores UUIDSafeInView before the first test (app start).
+	UUIDSafeInView bool
 	// Shape is the canonical protocol shape key (method/op/route/table/collection
 	// plus noise/redaction/proven flags). Must NEVER contain a pointer address,
 	// view coordinate, or per-call live value.
@@ -561,7 +562,7 @@ func shapeBucketStagingShapeHash(cfg ShapeBucketConfig) [32]byte {
 	b.WriteString(cfg.Shape)
 	b.WriteString("\x00v=")
 	b.WriteString(cfg.ViewTag)
-	fmt.Fprintf(&b, "\x00w=%v\x00u=%v", cfg.IsWrite, cfg.UUIDUnsafeInView)
+	fmt.Fprintf(&b, "\x00w=%v\x00u=%v", cfg.IsWrite, cfg.UUIDSafeInView)
 	return sha256.Sum256([]byte(b.String()))
 }
 
@@ -580,24 +581,24 @@ func shapeBucketBypassedOn(db, base MockMemDb) bool {
 // shapeBucketBuilder accumulates compact value-only structures during the
 // singleflight leader pass and finalizes into an immutable *ShapeBucketIndex.
 type shapeBucketBuilder struct {
-	sched            *models.WindowSchedule
-	hasSched         bool
-	isWrite          bool
-	uuidUnsafeInView bool
-	maxBytes         int64
-	baseUnix         int64
-	hasBase          bool
-	numSlots         int
-	hasSlots         bool
-	varArity         bool
-	varArityCount    int
-	allHasData       bool
-	allAnswersEqual  bool
-	hasAnswerHash    bool
-	firstAnswerHash  uint64
-	allEchoID        bool
-	hasOwnedByOpen   bool
-	truncated        bool
+	sched           *models.WindowSchedule
+	hasSched        bool
+	isWrite         bool
+	uuidSafeInView  bool
+	maxBytes        int64
+	baseUnix        int64
+	hasBase         bool
+	numSlots        int
+	hasSlots        bool
+	varArity        bool
+	varArityCount   int
+	allHasData      bool
+	allAnswersEqual bool
+	hasAnswerHash   bool
+	firstAnswerHash uint64
+	allEchoID       bool
+	hasOwnedByOpen  bool
+	truncated       bool
 
 	seenNames     map[string]struct{}
 	nameSlab      strings.Builder
@@ -631,29 +632,29 @@ type shapeBucketBuilder struct {
 	totalBytes int64
 }
 
-func newShapeBucketBuilder(db MockMemDb, isWrite, uuidUnsafeInView bool, maxBytes int64) *shapeBucketBuilder {
+func newShapeBucketBuilder(db MockMemDb, isWrite, uuidSafeInView bool, maxBytes int64) *shapeBucketBuilder {
 	_, sched, hasSched := CurrentPauseIndex(db)
 	if maxBytes <= 0 {
 		maxBytes = DefaultShapeBucketMaxBytes
 	}
 	return &shapeBucketBuilder{
-		sched:            sched,
-		hasSched:         hasSched,
-		isWrite:          isWrite,
-		uuidUnsafeInView: uuidUnsafeInView,
-		maxBytes:         maxBytes,
-		allHasData:       true,
-		allAnswersEqual:  true,
-		allEchoID:        true,
-		seenNames:        make(map[string]struct{}, 64),
+		sched:           sched,
+		hasSched:        hasSched,
+		isWrite:         isWrite,
+		uuidSafeInView:  uuidSafeInView,
+		maxBytes:        maxBytes,
+		allHasData:      true,
+		allAnswersEqual: true,
+		allEchoID:       true,
+		seenNames:       make(map[string]struct{}, 64),
 	}
 }
 
 // uuidSafeNow depends ONLY on staging-immutable properties (in the staging
 // key or derived strictly from the full staged cohort) -- NEVER on view state
-// like OutsideTestView.
+// like OutsideTestView. Opt-in only (default false).
 func (b *shapeBucketBuilder) uuidSafeNow() bool {
-	if b.uuidUnsafeInView || b.hasOwnedByOpen {
+	if !b.uuidSafeInView || b.hasOwnedByOpen {
 		return false
 	}
 	if !b.isWrite {
@@ -1394,7 +1395,7 @@ func runShapeBucketBuildPass(
 	if cfg.Stats != nil {
 		cfg.Stats.Builds.Add(1)
 	}
-	builder := newShapeBucketBuilder(base, cfg.IsWrite, cfg.UUIDUnsafeInView, maxBytes)
+	builder := newShapeBucketBuilder(base, cfg.IsWrite, cfg.UUIDSafeInView, maxBytes)
 	revBefore, hasRevBefore := OutsidePoolRevision(base, cfg.Kind)
 	if hasRevBefore && !KeptGeneration(revBefore) {
 		// Outside pool swap in progress (RestagedGeneration / Elsewhere):
