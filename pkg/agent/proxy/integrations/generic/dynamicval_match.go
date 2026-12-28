@@ -7210,8 +7210,58 @@ func reqBytesContainDateCandidate(raw []byte) bool {
 			isDigit(raw[i+8]) && isDigit(raw[i+9]) {
 			return true
 		}
+		// English month-name calendar forms (e.g. "Dec 23, 2026", "December 23, 2026",
+		// "23 Dec 2026") handled by dynamicval.ParseExtraDateForm.
+		if i+2 < len(raw) && isASCIIAlphaByte(c) && (i == 0 || !isASCIIAlphaByte(raw[i-1])) && hasMonthNamePrefixAt(raw, i) {
+			lo := i - 16
+			if lo < 0 {
+				lo = 0
+			}
+			hi := i + 24
+			if hi > len(raw) {
+				hi = len(raw)
+			}
+			for j := lo; j+3 < hi; j++ {
+				if ((raw[j] == '2' && raw[j+1] == '0') || (raw[j] == '1' && raw[j+1] == '9')) &&
+					isDigit(raw[j+2]) && isDigit(raw[j+3]) &&
+					(j == 0 || !isDigit(raw[j-1])) && (j+4 == len(raw) || !isDigit(raw[j+4])) {
+					return true
+				}
+			}
+		}
 	}
 	return false
+}
+
+func isASCIIAlphaByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func hasMonthNamePrefixAt(raw []byte, i int) bool {
+	if i+2 >= len(raw) {
+		return false
+	}
+	b0, b1, b2 := asciiLowerByte(raw[i]), asciiLowerByte(raw[i+1]), asciiLowerByte(raw[i+2])
+	switch b0 {
+	case 'j':
+		return (b1 == 'a' && b2 == 'n') || (b1 == 'u' && (b2 == 'n' || b2 == 'l'))
+	case 'f':
+		return b1 == 'e' && b2 == 'b'
+	case 'm':
+		return (b1 == 'a' && (b2 == 'r' || b2 == 'y'))
+	case 'a':
+		return (b1 == 'p' && b2 == 'r') || (b1 == 'u' && b2 == 'g')
+	case 's':
+		return b1 == 'e' && b2 == 'p'
+	case 'o':
+		return b1 == 'c' && b2 == 't'
+	case 'n':
+		return b1 == 'o' && b2 == 'v'
+	case 'd':
+		return b1 == 'e' && b2 == 'c'
+	default:
+		return false
+	}
 }
 
 func reqBuffContainsDateCandidate(reqBuff [][]byte) bool {

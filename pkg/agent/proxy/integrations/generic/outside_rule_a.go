@@ -352,8 +352,11 @@ func outsideRuleASecondLookWithMeta(
 		}
 		return append(clean, owned...)
 	}
-	dateRankFn := func(m *models.Mock) uint8 {
-		return genericOutsideDateZoneRank(ctx, m, liveRaw, baseOpts)
+	var dateRankFn func(*models.Mock) uint8
+	if reqBytesContainDateCandidate(liveRaw) {
+		dateRankFn = func(m *models.Mock) uint8 {
+			return genericOutsideDateZoneRank(ctx, m, liveRaw, baseOpts)
+		}
 	}
 	if canFuseReleasedCheck {
 		orderedFilt := deferTestOwnedToBack(echo.secondLookOrder(echoEp, filtered))
@@ -498,6 +501,7 @@ func outsideRuleAStreamRecordedSetFallback(
 		return nil
 	}
 	req := newSentRequest(reqBuff)
+	liveHasDate := reqBytesContainDateCandidate(liveRaw)
 	scratch := make([]byte, streamScratchSize)
 	var old [][][]byte
 	bestFiltSim := 0.9
@@ -560,7 +564,10 @@ func outsideRuleAStreamRecordedSetFallback(
 				}
 			}
 			if sim > 0.9 && checkAllowed() {
-				rank := genericOutsideDateZoneRank(ctx, m, liveRaw, baseOpts)
+				rank := dynamicval.DateZoneRankKnownZone
+				if liveHasDate {
+					rank = genericOutsideDateZoneRank(ctx, m, liveRaw, baseOpts)
+				}
 				if bestFiltMock == nil || rank < bestFiltRank || (rank == bestFiltRank && sim > bestFiltSim+1e-12) {
 					bestFiltRank = rank
 					bestFiltSim = sim
@@ -587,7 +594,10 @@ func outsideRuleAStreamRecordedSetFallback(
 			}
 		}
 		if sim > 0.4 && checkAllowed() {
-			rank := genericOutsideDateZoneRank(ctx, m, liveRaw, baseOpts)
+			rank := dynamicval.DateZoneRankKnownZone
+			if liveHasDate {
+				rank = genericOutsideDateZoneRank(ctx, m, liveRaw, baseOpts)
+			}
 			if bestUnfMock == nil || rank < bestUnfRank || (rank == bestUnfRank && sim > bestUnfSim+1e-12) {
 				bestUnfRank = rank
 				bestUnfSim = sim
@@ -766,6 +776,10 @@ func findBinaryMatchFilteredWithHit(tcsMocks []*models.Mock, reqBuffs [][]byte, 
 					}
 					if anyHit != nil {
 						*anyHit = true
+					}
+					if prevEv.dateRank == dynamicval.DateZoneRankKnownZone {
+						// Rank 0 is unbeatable; skip dateRankFn on all duplicates.
+						continue
 					}
 					if dateRankFn != nil {
 						candRank = dateRankFn(mock)
