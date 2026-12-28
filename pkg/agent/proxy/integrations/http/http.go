@@ -101,6 +101,21 @@ type HTTP struct {
 	// integrations.OutsidePoolRevision(models.HTTP), ordered by recordedBefore,
 	// so start-up and gap calls do not scan the whole pool on every call.
 	outsidePoolIx outsidePoolCache
+	// giantExact caches lazy-loaded off-heap giant-cohort chunks and monotonic
+	// non-colliding exact-pick cursors outside of a test so 200 concurrent
+	// callers decode at most one copy per recording instead of one per caller.
+	giantExact giantExactCache
+	// keyedExactInFlight tracks mock names currently being claimed by
+	// tryFastKeyedExactEarlyStop so concurrent callers on large legacy
+	// (!ExactServing) buckets pick distinct recordings without colliding on
+	// h.claim or scanning all N recordings in SchemaMatch.
+	keyedExactMu       sync.Mutex
+	keyedExactInFlight map[string]struct{}
+	// uniformExactOutside caches singleflight-built uniform legacy session
+	// buckets (including ConsumeCursorSaturate from DeriveLifetime rule #5)
+	// keyed by (store, requestKey, SessionStructuralRevisionByKind) so 200
+	// concurrent outsideold callers pick in O(1) with zero per-call copies.
+	uniformExactOutside uniformExactOutsideCache
 	// ownBodies is each recording's request body as sameCallBodies read it.
 	ownBodies ownBodies
 	// personCache caches RequestPersonIdentity per recorded mock so repeated
@@ -138,6 +153,16 @@ type HTTP struct {
 	// serveFault runs without a mockDb (direct EnactFault callers); decodeHTTP
 	// delegates to mockDb.ClaimOnce so claims reset with each replay pass.
 	openAtStopBody openAtStopBodyOnce
+	// startHerdMu guards startHerdMissMeta, a small bounded map (<=256 entries,
+	// keyed only by SHA-256 of CallShape) remembering the leader's mismatch
+	// phase and candidate count so coalesced followers report accurate user
+	// diagnostics instead of false MatchPhaseNoMocks.
+	startHerdMu       sync.Mutex
+	startHerdMissMeta map[[32]byte]httpStartHerdMissMeta
+	// disableStartHerd is a test-only switch (via start_herd_wiring_export_test.go)
+	// used to compare the shared start-herd path against the full path on
+	// identical seeded request sequences.
+	disableStartHerd atomic.Bool
 }
 
 // verifying is whether h's reads run in the exact view's verify mode: each

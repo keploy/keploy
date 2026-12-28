@@ -2666,7 +2666,7 @@ func statefulBand(first *models.Mock, group []*models.Mock, own func(*models.Moc
 // a field it excused, or found equal, is not.
 //
 // places are those the report is redacted by: the pool's (poolPlaces).
-func strictMismatchReport(request *http.Request, liveBody []byte, dest string, diag *matchDiag, comparedDests []string, phase string, candidateCount int, places redactedPlaces) *models.MockMismatchReport {
+func strictMismatchReport(request *http.Request, liveBody []byte, dest string, diag *matchDiag, comparedDests []string, phase string, candidateCount int, places redactedPlaces, liveNow time.Time) *models.MockMismatchReport {
 	closest := diag.closest
 	diffs := fieldDiffs(diag.differs)
 	differs := differsOf(diag.differs)
@@ -2682,7 +2682,7 @@ func strictMismatchReport(request *http.Request, liveBody []byte, dest string, d
 			renderMockRequest(closest.Spec.HTTPReq, closest.Noise),
 			renderLiveRequest(request, liveBody, places),
 		)
-	if allFieldDiffsAreClockTimeOnly(diffs) {
+	if allFieldDiffsAreClockTimeOnly(diffs, recordedTimestampOf(closest), liveNow) {
 		paths := make([]string, 0, len(diffs))
 		for _, d := range diffs {
 			if d.Path != "" {

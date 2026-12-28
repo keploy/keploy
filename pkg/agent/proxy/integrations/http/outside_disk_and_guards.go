@@ -177,6 +177,10 @@ func allowHTTPChangedDiffInPhase(
 	if !markedNoise && !allDiffsAreRotatedCredentialSecret(diffs) && hasLoginTokenDiff(input, diffs) {
 		return false
 	}
+	if !markedNoise && (integrations.OutsideTestView(mockDb) || isTrackerAheadStore(mockDb)) &&
+		hasOutsideURLDatedOrPlainNumberedMismatch(mockDb, input, m, diffs) {
+		return false
+	}
 
 	if !cand.anyUnclear {
 		if isReadOnlyHTTPInput(input) && (integrations.OutsideTestView(mockDb) || isTrackerAheadStore(mockDb)) {
@@ -256,6 +260,63 @@ func allowHTTPChangedDiffInPhase(
 		isHTTPStatusOnlyWrite(input, m),
 		integrations.OutsideRecordingWriteRefuse,
 	)
+}
+
+// hasOutsideURLDatedOrPlainNumberedMismatch reports whether any URL path
+// segment or query parameter diff on an outside-of-test call carries a
+// non-date text mismatch around a parsed date/time token, or pairs two bare
+// 8-/10-/13-digit plain numbered IDs outside the 48h clock window.
+func hasOutsideURLDatedOrPlainNumberedMismatch(
+	mockDb integrations.MockMemDb,
+	input *req,
+	m *models.Mock,
+	diffs []strictField,
+) bool {
+	if mockDb == nil || input == nil || m == nil || m.Spec.HTTPReq == nil {
+		return false
+	}
+	recAt := recordedTimestampOf(m)
+	liveNow := integrations.AppClockNow(mockDb, time.Now())
+	for _, d := range diffs {
+		p := strings.ToLower(strings.TrimSpace(d.diff.Path))
+		if strings.HasPrefix(p, "path") || strings.HasPrefix(p, "url.path") {
+			if input.url == nil {
+				continue
+			}
+			recPath, ok := recordedURLPath(m.Spec.HTTPReq.URL)
+			if !ok {
+				continue
+			}
+			rSegs := strings.Split(strings.Trim(recPath, "/"), "/")
+			lSegs := strings.Split(strings.Trim(input.url.Path, "/"), "/")
+			if len(rSegs) != len(lSegs) {
+				continue
+			}
+			for i := range rSegs {
+				if rSegs[i] == lSegs[i] {
+					continue
+				}
+				if hasDatedTextNonDateMismatch(rSegs[i], recAt, lSegs[i], liveNow) {
+					return true
+				}
+				if !isClockDateOrTimePair(rSegs[i], recAt, lSegs[i], liveNow) &&
+					isOutsidePlainNumberedID(rSegs[i]) && isOutsidePlainNumberedID(lSegs[i]) {
+					return true
+				}
+			}
+		} else if strings.HasPrefix(p, "query.") {
+			recVal := unquoteStrictDiffVal(d.diff.Expected)
+			liveVal := unquoteStrictDiffVal(d.diff.Actual)
+			if hasDatedTextNonDateMismatch(recVal, recAt, liveVal, liveNow) {
+				return true
+			}
+			if !isClockDateOrTimePair(recVal, recAt, liveVal, liveNow) &&
+				isOutsidePlainNumberedID(recVal) && isOutsidePlainNumberedID(liveVal) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // mockHasRedactedURLSlot reports whether m carries any secret-redacted URL
@@ -497,7 +558,8 @@ func (h *HTTP) outsideDiffsHaveIDOrEcho(
 			if dynamicval.IsUUID(rec) || dynamicval.IsUUID(liveV) ||
 				dynamicval.IsObjectID(rec) || dynamicval.IsObjectID(liveV) ||
 				dynamicval.IsULID(rec) || dynamicval.IsULID(liveV) ||
-				(isClockDateOrTimeToken(rec) && isClockDateOrTimeToken(liveV)) {
+				isClockDateOrTimePair(rec, baseOpts.RecordedAt, liveV, baseOpts.Now) ||
+				hasDatedTextNonDateMismatch(rec, baseOpts.RecordedAt, liveV, baseOpts.Now) {
 				return true
 			}
 		}
@@ -924,7 +986,7 @@ func httpLoginRenewalAllowed(mockDb integrations.MockMemDb, input *req, m *model
 			soleLogin = countDistinctUnreadableLoginsAtRoute(pool, input) <= 1
 		}
 	}
-	if !outsideWriteIsLoginOnlyRepeatWithCount(input, m, diffs, soleLogin) {
+	if !outsideWriteIsLoginOnlyRepeatWithCount(input, m, diffs, soleLogin, integrations.AppClockNow(mockDb, time.Now())) {
 		return "", false
 	}
 	return firstLoginDiffField(diffs), true

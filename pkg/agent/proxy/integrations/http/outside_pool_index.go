@@ -55,6 +55,14 @@ type outsidePoolEntry struct {
 	exactCursors  map[string]map[string]*integrations.ExactKeyCursor
 	lastKeptByKey map[string]map[string]*models.Mock
 
+	// exactPickMu guards per-bucket in-flight reservations and uniform ranking
+	// header flags so 200 concurrent callers pick distinct indices in O(1)
+	// without colliding on h.claim.
+	exactPickMu         sync.Mutex
+	exactInFlight       map[string]map[int]struct{}
+	exactUniformHdrs    map[string]bool
+	exactUniformConsume map[string]bool
+
 	idOnce sync.Once
 	byID   map[string][]*models.Mock
 
@@ -91,8 +99,8 @@ func (e *outsidePoolEntry) noteKeepingServe(db integrations.MockMemDb, m *models
 		}
 		byP[path] = m
 	}
-	e.keptMu.Unlock()
 	e.keptUsed.Store(true)
+	e.keptMu.Unlock()
 }
 
 // exactCursorForBucket returns the per-revision ExactKeyCursor bound to the
@@ -149,6 +157,180 @@ func (e *outsidePoolEntry) wasKeptServed(name string) bool {
 	seq := e.keptOrder[name]
 	e.keptMu.RUnlock()
 	return seq > 0
+}
+
+func (e *outsidePoolEntry) tryReserveExactIdx(bucketKey string, idx int) bool {
+	if e == nil || idx < 0 {
+		return false
+	}
+	e.exactPickMu.Lock()
+	defer e.exactPickMu.Unlock()
+	if e.exactInFlight == nil {
+		e.exactInFlight = make(map[string]map[int]struct{}, 4)
+	}
+	bm := e.exactInFlight[bucketKey]
+	if bm == nil {
+		bm = make(map[int]struct{}, 8)
+		e.exactInFlight[bucketKey] = bm
+	}
+	if _, busy := bm[idx]; busy {
+		return false
+	}
+	bm[idx] = struct{}{}
+	return true
+}
+
+func (e *outsidePoolEntry) isExactIdxInFlight(bucketKey string, idx int) bool {
+	if e == nil || idx < 0 {
+		return false
+	}
+	e.exactPickMu.Lock()
+	_, busy := e.exactInFlight[bucketKey][idx]
+	e.exactPickMu.Unlock()
+	return busy
+}
+
+func (e *outsidePoolEntry) releaseExactIdx(bucketKey string, idx int) {
+	if e == nil || idx < 0 {
+		return
+	}
+	e.exactPickMu.Lock()
+	if bm := e.exactInFlight[bucketKey]; bm != nil {
+		delete(bm, idx)
+	}
+	e.exactPickMu.Unlock()
+}
+
+// isOutsideUniformHeaderKey reports whether hk can affect exact/ranking or
+// request-meaning header selection (everything except host, content-length,
+// keploy* transport headers, and non-ranking trace/date headers).
+func isOutsideUniformHeaderKey(hk string) (string, bool) {
+	lk := strings.ToLower(hk)
+	if lk == "host" || lk == "content-length" || strings.HasPrefix(lk, "keploy") || isNonRankingHeader(lk) {
+		return "", false
+	}
+	return lk, true
+}
+
+func sameOutsideUniformHeaders(ref map[string]string, refEntries []rankingHeaderEntry, b map[string]string) bool {
+	for k, bv := range b {
+		lk, ok := isOutsideUniformHeaderKey(k)
+		if !ok {
+			continue
+		}
+		if rv, exists := ref[lk]; !exists || rv != bv {
+			return false
+		}
+	}
+	for _, e := range refEntries {
+		if bv, ok := b[e.origKey]; ok {
+			if bv != e.val {
+				return false
+			}
+			continue
+		}
+		found := false
+		for k, bv := range b {
+			if strings.ToLower(k) == e.lower {
+				if bv != e.val {
+					return false
+				}
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+func (e *outsidePoolEntry) hasUniformRankingHeaders(bucketKey string, bucket []*models.Mock) bool {
+	if e == nil || len(bucket) <= 1 {
+		return true
+	}
+	e.exactPickMu.Lock()
+	if v, ok := e.exactUniformHdrs[bucketKey]; ok {
+		e.exactPickMu.Unlock()
+		return v
+	}
+	e.exactPickMu.Unlock()
+
+	uniform := true
+	first := bucket[0]
+	if first == nil || first.Spec.HTTPReq == nil {
+		uniform = false
+	} else {
+		h0 := first.Spec.HTTPReq.Header
+		ref := make(map[string]string, len(h0))
+		refEntries := make([]rankingHeaderEntry, 0, len(h0))
+		for k, v := range h0 {
+			lk, ok := isOutsideUniformHeaderKey(k)
+			if !ok {
+				continue
+			}
+			if prev, dup := ref[lk]; dup {
+				if prev != v {
+					uniform = false
+					break
+				}
+				continue
+			}
+			ref[lk] = v
+			refEntries = append(refEntries, rankingHeaderEntry{origKey: k, lower: lk, val: v})
+		}
+		if uniform {
+			for _, m := range bucket[1:] {
+				if m == nil || m.Spec.HTTPReq == nil || !sameOutsideUniformHeaders(ref, refEntries, m.Spec.HTTPReq.Header) {
+					uniform = false
+					break
+				}
+			}
+		}
+	}
+
+	e.exactPickMu.Lock()
+	if e.exactUniformHdrs == nil {
+		e.exactUniformHdrs = make(map[string]bool, 4)
+	}
+	e.exactUniformHdrs[bucketKey] = uniform
+	e.exactPickMu.Unlock()
+	return uniform
+}
+
+func (e *outsidePoolEntry) hasUniformConsumeMode(bucketKey string, bucket []*models.Mock) bool {
+	if e == nil || len(bucket) <= 1 {
+		return true
+	}
+	e.exactPickMu.Lock()
+	if v, ok := e.exactUniformConsume[bucketKey]; ok {
+		e.exactPickMu.Unlock()
+		return v
+	}
+	e.exactPickMu.Unlock()
+
+	uniform := true
+	first := bucket[0]
+	if first == nil {
+		uniform = false
+	} else {
+		cm := first.TestModeInfo.Consume
+		for _, m := range bucket[1:] {
+			if m == nil || m.TestModeInfo.Consume != cm {
+				uniform = false
+				break
+			}
+		}
+	}
+
+	e.exactPickMu.Lock()
+	if e.exactUniformConsume == nil {
+		e.exactUniformConsume = make(map[string]bool, 4)
+	}
+	e.exactUniformConsume[bucketKey] = uniform
+	e.exactPickMu.Unlock()
+	return uniform
 }
 
 func (e *outsidePoolEntry) orderOutsideBucket(db integrations.MockMemDb, bucket []*models.Mock) []*models.Mock {
@@ -285,9 +467,26 @@ func fastIndexedRequest(m *models.Mock) (string, string, bool) {
 	return string(m.Spec.HTTPReq.Method), raw, true
 }
 
+type outsidePoolCacheKey struct {
+	key        any
+	structural bool
+}
+
+type outsidePoolPendingKey struct {
+	key        any
+	rev        uint64
+	structural bool
+}
+
+type pendingOutsidePoolBuild struct {
+	done  chan struct{}
+	entry *outsidePoolEntry
+}
+
 type outsidePoolCache struct {
-	mu   sync.RWMutex
-	byDB map[any]*outsidePoolEntry
+	mu      sync.RWMutex
+	byDB    map[outsidePoolCacheKey]*outsidePoolEntry
+	pending map[outsidePoolPendingKey]*pendingOutsidePoolBuild
 }
 
 // outsidePoolRestageSlot gives each (cache, key) pair its own WhenRestaged
@@ -300,7 +499,8 @@ type outsidePoolRestageSlot struct {
 
 func (c *outsidePoolCache) release(key any) {
 	c.mu.Lock()
-	delete(c.byDB, key)
+	delete(c.byDB, outsidePoolCacheKey{key: key, structural: false})
+	delete(c.byDB, outsidePoolCacheKey{key: key, structural: true})
 	c.mu.Unlock()
 }
 
@@ -432,13 +632,30 @@ func buildOutsidePoolEntry(db, base integrations.MockMemDb, rev uint64, pool, ah
 // base is nil). When db exposes no keepable revision (e.g. unit-test stubs or
 // a moved heldScope), it reads OutsideTestPool directly without caching.
 func (c *outsidePoolCache) lookup(base, db integrations.MockMemDb) *outsidePoolEntry {
+	return c.lookupMode(base, db, false)
+}
+
+// lookupStructural is like lookup but keys on OutsidePoolStructuralRevision
+// (ignoring off-heap AdmitServedMock bumps) for giant-cohort callers that only
+// inspect ahead recordings and never serve the giant route from otSnap.
+func (c *outsidePoolCache) lookupStructural(base, db integrations.MockMemDb) *outsidePoolEntry {
+	return c.lookupMode(base, db, true)
+}
+
+func (c *outsidePoolCache) lookupMode(base, db integrations.MockMemDb, structural bool) *outsidePoolEntry {
 	if db == nil {
 		return nil
 	}
 	if t, ok := db.(integrations.TrackerAheadTeller); ok && t.TrackerAhead() {
 		return &outsidePoolEntry{ok: false, indexed: true}
 	}
-	rev, hasRev := integrations.OutsidePoolRevision(db, models.HTTP)
+	readRev := func() (uint64, bool) {
+		if structural {
+			return integrations.OutsidePoolStructuralRevision(db, models.HTTP)
+		}
+		return integrations.OutsidePoolRevision(db, models.HTTP)
+	}
+	rev, hasRev := readRev()
 	if !hasRev || rev == 0 || !integrations.KeptGeneration(rev) {
 		pool, ahead, ok := integrations.OutsideTestPool(db, models.HTTP)
 		if !ok {
@@ -455,49 +672,91 @@ func (c *outsidePoolCache) lookup(base, db integrations.MockMemDb) *outsidePoolE
 	if key == nil {
 		key = any(db)
 	}
-	c.mu.RLock()
-	cur := c.byDB[key]
-	c.mu.RUnlock()
-	if cur != nil && cur.rev == rev {
-		return cur
-	}
+	ckey := outsidePoolCacheKey{key: key, structural: structural}
+	pkey := outsidePoolPendingKey{key: key, rev: rev, structural: structural}
+	for {
+		c.mu.RLock()
+		cur := c.byDB[ckey]
+		c.mu.RUnlock()
+		if cur != nil && cur.rev == rev {
+			return cur
+		}
 
-	// Arm per-key restage / close release before reading so a concurrent
-	// restage or Close cannot slip past our write without dropping this entry,
-	// and multiple wrappers sharing one root store never collide on the same
-	// WhenRestaged slot.
-	hookTarget := base
-	if hookTarget == nil {
-		hookTarget = db
-	}
-	var evicted atomic.Bool
-	integrations.WhenRestaged(hookTarget, outsidePoolRestageSlot{c: c, key: key}, func() {
-		evicted.Store(true)
-		c.release(key)
-	})
-
-	pool, ahead, ok := integrations.OutsideTestPool(db, models.HTTP)
-	entry := buildOutsidePoolEntry(db, base, rev, pool, ahead, ok)
-
-	// Re-check revision and eviction flag after building so a concurrent
-	// restage or Close during OutsideTestPool does not publish a stale snapshot.
-	if evicted.Load() {
-		return entry
-	}
-	if afterRev, afterOK := integrations.OutsidePoolRevision(db, models.HTTP); !afterOK || afterRev != rev {
-		return entry
-	}
-	c.mu.Lock()
-	if evicted.Load() {
+		c.mu.Lock()
+		if cur = c.byDB[ckey]; cur != nil && cur.rev == rev {
+			c.mu.Unlock()
+			return cur
+		}
+		if p := c.pending[pkey]; p != nil {
+			c.mu.Unlock()
+			<-p.done
+			if p.entry != nil {
+				return p.entry
+			}
+			// Leader panicked or saw revision move; re-check current rev.
+			afterRev, afterOK := readRev()
+			if !afterOK || afterRev == 0 || !integrations.KeptGeneration(afterRev) {
+				pool, ahead, ok := integrations.OutsideTestPool(db, models.HTTP)
+				if !ok {
+					return &outsidePoolEntry{ok: false, indexed: true}
+				}
+				return &outsidePoolEntry{ok: true, allRaw: pool, ahead: ahead, indexed: false}
+			}
+			rev = afterRev
+			pkey.rev = rev
+			continue
+		}
+		p := &pendingOutsidePoolBuild{done: make(chan struct{})}
+		if c.pending == nil {
+			c.pending = make(map[outsidePoolPendingKey]*pendingOutsidePoolBuild, 2)
+		}
+		c.pending[pkey] = p
 		c.mu.Unlock()
+
+		// Arm per-key restage / close release before reading (outside c.mu) so
+		// a concurrent restage or Close cannot slip past our write without
+		// dropping this entry, and multiple wrappers sharing one root store
+		// never collide on the same WhenRestaged slot.
+		hookTarget := base
+		if hookTarget == nil {
+			hookTarget = db
+		}
+		var evicted atomic.Bool
+		integrations.WhenRestaged(hookTarget, outsidePoolRestageSlot{c: c, key: key}, func() {
+			evicted.Store(true)
+			c.release(key)
+		})
+
+		var entry *outsidePoolEntry
+		func() {
+			defer func() {
+				canPublish := false
+				if entry != nil && !evicted.Load() {
+					if afterRev, afterOK := readRev(); afterOK && afterRev == rev {
+						canPublish = true
+					}
+				}
+				c.mu.Lock()
+				if entry != nil {
+					p.entry = entry
+					if canPublish && !evicted.Load() {
+						if c.byDB == nil || len(c.byDB) >= maxOutsidePoolCacheStores {
+							c.byDB = make(map[outsidePoolCacheKey]*outsidePoolEntry, 4)
+						}
+						c.byDB[ckey] = entry
+					}
+				}
+				if c.pending[pkey] == p {
+					delete(c.pending, pkey)
+				}
+				close(p.done)
+				c.mu.Unlock()
+			}()
+			pool, ahead, ok := integrations.OutsideTestPool(db, models.HTTP)
+			entry = buildOutsidePoolEntry(db, base, rev, pool, ahead, ok)
+		}()
 		return entry
 	}
-	if c.byDB == nil || len(c.byDB) >= maxOutsidePoolCacheStores {
-		c.byDB = make(map[any]*outsidePoolEntry, 4)
-	}
-	c.byDB[key] = entry
-	c.mu.Unlock()
-	return entry
 }
 
 func partitionByDest(mocks []*models.Mock, liveDest destination) (sameHost, otherHost []*models.Mock) {
