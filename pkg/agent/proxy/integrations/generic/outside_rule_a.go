@@ -3014,17 +3014,18 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 		}
 		isTDSSlot := strings.HasPrefix(liveSlots[i].key, "tds_")
 		// Weekday slots on reads (named day_of_week/dow/weekday, or unnamed/
-		// positional 1-digit weekday beside a calendar date on MS-TDS reads)
-		// must be checked BEFORE skipping non-TDS plain numbers. For unnamed/
-		// positional 1-digit slots, NEVER treat a digit as a weekday when that
-		// digit already exists as a recorded value at the same slot in the pool
-		// (1-digit IDs beside dates are looked up as IDs first).
+		// positional 1-digit weekday beside a calendar date PROVEN by the shape
+		// at staging) must be checked BEFORE skipping non-TDS plain numbers.
+		// A bare 1-digit value beside a date that is NOT proven as a weekday
+		// is an ID: never match another ID's row outside app start.
 		isNamedWeekday := isTDSWeekdayFieldName(liveSlots[i].field)
-		isUnnamedWeekday := !isNamedWeekday && isTDSSlot && hasCallDate &&
-			isTDSUnnamedOrPositionalField(liveSlots[i].field) &&
+		isBareDigitBesideDate := !isNamedWeekday && hasCallDate &&
 			isSingleDigitWeekdayVal(recSlots[i].val) && isSingleDigitWeekdayVal(liveSlots[i].val)
-		if isUnnamedWeekday && outsideRuleAPoolHasSlotValue(allCands, poolCache, liveT, liveRaw, maskInlineNumbers, liveSlots, i, liveSlots[i].val, baseOpts) {
-			isUnnamedWeekday = false
+		isUnnamedWeekday := isBareDigitBesideDate &&
+			isUnnamedOrPositionalGenericField(isTDSSlot, liveSlots[i].field) &&
+			genericSlotProvenUnnamedWeekdayForRaw(mockDb, liveRaw, liveSlots[i].val, allCands)
+		if isBareDigitBesideDate && !isUnnamedWeekday && !genericBeforeFirstTest(mockDb) {
+			return true
 		}
 		isWeekdaySlot := isNamedWeekday || isUnnamedWeekday
 		if isWeekdaySlot {
@@ -3750,7 +3751,7 @@ func isTDSWeekdayFieldName(field string) bool {
 		low = low[idx+1:]
 	}
 	switch low {
-	case "day_of_week", "dayofweek", "weekday", "dow":
+	case "day_of_week", "dayofweek", "weekday", "dow", "isodow", "wday":
 		return true
 	}
 	return false
@@ -3856,60 +3857,6 @@ func outsidePlainTextWeekdayReadMismatch(cand *models.Mock, recRaw, liveRaw []by
 func isSingleDigitWeekdayVal(s string) bool {
 	s = strings.TrimSpace(s)
 	return len(s) == 1 && s[0] >= '0' && s[0] <= '7'
-}
-
-// outsideRuleAPoolHasSlotValue reports whether any pool recording for the same
-// statement template already holds wantVal at slotIdx, so an unnamed 1-digit ID
-// beside a date is never matched as a weekday against a different recorded ID.
-func outsideRuleAPoolHasSlotValue(
-	allCands []*models.Mock,
-	poolCache **outsideRuleAPoolMetaCache,
-	liveT outsideTarget,
-	liveRaw []byte,
-	maskInlineNumbers bool,
-	liveSlots []outsideReadFilterSlot,
-	slotIdx int,
-	wantVal string,
-	baseOpts dynamicval.Options,
-) bool {
-	if len(allCands) == 0 || slotIdx < 0 || slotIdx >= len(liveSlots) || wantVal == "" {
-		return false
-	}
-	liveKeyTmpl := extractOutsideReadSQLTemplate(liveRaw)
-	if maskInlineNumbers {
-		liveKeyTmpl = extractOutsideReadSQLTemplateMaskedComparedNumbers(liveRaw)
-	}
-	meta := getOutsideRuleAPoolMeta(allCands, poolCache)
-	if meta == nil {
-		return false
-	}
-	for idx := range meta.entries {
-		entry := &meta.entries[idx]
-		if !entry.hasTgt || entry.target.kind != liveT.kind || entry.target.verb != liveT.verb {
-			continue
-		}
-		mOpts := baseOpts
-		mOpts.RecordedAt = entry.recAt
-		if !outsideTargetsMatch(entry.target.targets, liveT.targets, liveT.kind, mOpts) {
-			continue
-		}
-		if liveKeyTmpl != "" {
-			entryTmpl := entry.tmpl
-			if maskInlineNumbers {
-				entryTmpl = entry.tmplNumMasked
-			}
-			if entryTmpl != liveKeyTmpl {
-				continue
-			}
-		}
-		if len(entry.slots) != len(liveSlots) || entry.slots[slotIdx].key != liveSlots[slotIdx].key {
-			continue
-		}
-		if entry.slots[slotIdx].val == wantVal {
-			return true
-		}
-	}
-	return false
 }
 
 func isTDSUnnamedOrPositionalField(field string) bool {

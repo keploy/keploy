@@ -637,3 +637,186 @@ func TestSQLServer_80TestMadeRowsBeforeFirstPause_GapRead1And200Callers(t *testi
 		})
 	}
 }
+
+// TestSingleDigitBesideDate_UnifiedShapeProofRule verifies the unified shape-
+// level weekday proof for bare single digits beside a calendar date across
+// small sets, big sets (>256), between-tests, and open-test states for both
+// 1 caller and 200 concurrent callers:
+//   - user {1} on Monday -> live user 2 on Tuesday MUST refuse (1 rec proves nothing).
+//   - user {1,3,4} on Monday -> live user 2 on Tuesday MUST refuse (not all fit Mon).
+//   - user {1,2} on Monday -> live user 2 on Tuesday MUST return user 2's own row.
+//   - sched with 200 (and 300) IDs on Monday (wd=1) -> live on Tuesday (wd=2)
+//     MUST answer each ID's own row for 1 and 200 concurrent callers, while a
+//     non-fitting weekday (wd=5 on Tuesday) MUST refuse.
+//   - twoDays (same ID across Mon wd=1 and Tue wd=2) -> live Wed wd=3 answers.
+func TestSingleDigitBesideDate_UnifiedShapeProofRule(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	// Monday 2026-12-28 (ISO weekday 1) -> Tuesday 2026-12-29 (ISO weekday 2).
+	monTS := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	tueNow := monTS.Add(24 * time.Hour)
+	wedNow := monTS.Add(48 * time.Hour)
+
+	mkUserRPC := func(idStr, day string) []byte {
+		sqlText := fmt.Sprintf("SELECT value FROM users WHERE '%s' = @p1 AND '%s' = @p2", idStr, day)
+		return buildTDSPauseRPC(sqlText, "@p1 nvarchar(4000),@p2 nvarchar(4000)", []string{"@p1", "@p2"}, []string{idStr, day})
+	}
+	mkSchedRPC := func(idStr, wdStr, day string) []byte {
+		sqlText := fmt.Sprintf("SELECT value FROM sched WHERE id = @p1 AND '%s' = @p2 AND '%s' = @p3", wdStr, day)
+		return buildTDSPauseRPC(sqlText, "@p1 nvarchar(4000),@p2 nvarchar(4000),@p3 nvarchar(4000)", []string{"@p1", "@p2", "@p3"}, []string{idStr, wdStr, day})
+	}
+
+	userCases := []struct {
+		name     string
+		recIDs   []string
+		wantOK   bool
+		wantResp string
+	}{
+		{name: "user_only_1_refuses_2", recIDs: []string{"1"}, wantOK: false},
+		{name: "user_1_3_4_refuses_2", recIDs: []string{"1", "3", "4"}, wantOK: false},
+		{name: "user_1_2_returns_own_2", recIDs: []string{"1", "2"}, wantOK: true, wantResp: "user-2"},
+	}
+	for _, uc := range userCases {
+		for _, openTest := range []bool{false, true} {
+			state := "between_tests"
+			if openTest {
+				state = "open_test"
+			}
+			t.Run(uc.name+"/"+state, func(t *testing.T) {
+				pool := make([]*models.Mock, 0, len(uc.recIDs))
+				for i, id := range uc.recIDs {
+					pool = append(pool, mkFinalReviewBinMock(
+						fmt.Sprintf("usr-%02d", i),
+						mkUserRPC(id, "2026-12-28"),
+						[]byte("user-"+id),
+						monTS.Add(22*time.Second+time.Duration(i)*time.Millisecond),
+						models.LifetimeSession,
+					))
+				}
+				mm := setupGenericBareReceiptEnv(t, monTS, tueNow, pool, openTest)
+				live := mkUserRPC("2", "2026-12-29")
+
+				// 1 caller check.
+				ok1, resp1, err1 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{live}, mm)
+				if err1 != nil {
+					t.Fatalf("1 caller err: %v", err1)
+				}
+				if ok1 != uc.wantOK {
+					t.Fatalf("1 caller ok=%v (resp=%q), want ok=%v", ok1, decodeGenericRespData(t, resp1), uc.wantOK)
+				}
+				if uc.wantOK && decodeGenericRespData(t, resp1) != uc.wantResp {
+					t.Fatalf("1 caller resp=%q, want %q", decodeGenericRespData(t, resp1), uc.wantResp)
+				}
+
+				// 200 concurrent callers check.
+				const callers = 200
+				var okCnt atomic.Int64
+				var wrongCnt atomic.Int64
+				var wg sync.WaitGroup
+				wg.Add(callers)
+				for i := 0; i < callers; i++ {
+					go func() {
+						defer wg.Done()
+						ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{live}, mm)
+						if err != nil {
+							wrongCnt.Add(1)
+							return
+						}
+						if ok {
+							okCnt.Add(1)
+							if !uc.wantOK || decodeGenericRespData(t, resp) != uc.wantResp {
+								wrongCnt.Add(1)
+							}
+						}
+					}()
+				}
+				wg.Wait()
+				wantCnt := int64(0)
+				if uc.wantOK {
+					wantCnt = callers
+				}
+				if okCnt.Load() != wantCnt || wrongCnt.Load() != 0 {
+					t.Fatalf("200 callers: ok=%d (want %d) wrong=%d", okCnt.Load(), wantCnt, wrongCnt.Load())
+				}
+			})
+		}
+	}
+
+	// Proven weekday via 200 IDs (and 300 IDs >256) on Monday -> Tuesday wd=2.
+	for _, nIDs := range []int{200, 300} {
+		for _, openTest := range []bool{false, true} {
+			state := "between_tests"
+			if openTest {
+				state = "open_test"
+			}
+			t.Run(fmt.Sprintf("sched_%d_ids/%s", nIDs, state), func(t *testing.T) {
+				pool := make([]*models.Mock, 0, nIDs)
+				for i := 0; i < nIDs; i++ {
+					idStr := fmt.Sprintf("%d", 1001+i)
+					pool = append(pool, mkFinalReviewBinMock(
+						fmt.Sprintf("sched-%03d", i),
+						mkSchedRPC(idStr, "1", "2026-12-28"),
+						[]byte("sched-"+idStr),
+						monTS.Add(22*time.Second+time.Duration(i)*time.Millisecond),
+						models.LifetimeSession,
+					))
+				}
+				mm := setupGenericBareReceiptEnv(t, monTS, tueNow, pool, openTest)
+
+				// 1 caller check (fitting Tuesday wd=2).
+				ok1, resp1, err1 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkSchedRPC("1001", "2", "2026-12-29")}, mm)
+				if err1 != nil || !ok1 || decodeGenericRespData(t, resp1) != "sched-1001" {
+					t.Fatalf("1 caller sched-1001 Tue wd=2 MUST answer sched-1001, got ok=%v err=%v resp=%q", ok1, err1, decodeGenericRespData(t, resp1))
+				}
+				// Impossible Tuesday wd=5 MUST refuse.
+				if okBad, respBad, errBad := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkSchedRPC("1001", "5", "2026-12-29")}, mm); errBad == nil && okBad {
+					t.Fatalf("impossible Tuesday wd=5 MUST refuse, got %q", decodeGenericRespData(t, respBad))
+				}
+
+				// 200 concurrent callers each asking for their own distinct ID.
+				const callers = 200
+				var okCnt atomic.Int64
+				var wrongCnt atomic.Int64
+				var wg sync.WaitGroup
+				wg.Add(callers)
+				for i := 0; i < callers; i++ {
+					idStr := fmt.Sprintf("%d", 1001+i)
+					want := "sched-" + idStr
+					pkt := mkSchedRPC(idStr, "2", "2026-12-29")
+					go func() {
+						defer wg.Done()
+						ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{pkt}, mm)
+						if err != nil || !ok {
+							return
+						}
+						if decodeGenericRespData(t, resp) != want {
+							wrongCnt.Add(1)
+							return
+						}
+						okCnt.Add(1)
+					}()
+				}
+				wg.Wait()
+				if okCnt.Load() != callers || wrongCnt.Load() != 0 {
+					t.Fatalf("200 concurrent sched callers: ok=%d/%d wrong=%d", okCnt.Load(), callers, wrongCnt.Load())
+				}
+			})
+		}
+	}
+
+	// Proven weekday via two different calendar days (Mon wd=1, Tue wd=2 -> Wed wd=3).
+	t.Run("two_days_proves_weekday_mon_tue_to_wed", func(t *testing.T) {
+		pool := []*models.Mock{
+			mkFinalReviewBinMock("day-mon", mkSchedRPC("9001", "1", "2026-12-28"), []byte("sched-9001"), monTS.Add(22*time.Second), models.LifetimeSession),
+			mkFinalReviewBinMock("day-tue", mkSchedRPC("9001", "2", "2026-12-29"), []byte("sched-9001"), monTS.Add(23*time.Second), models.LifetimeSession),
+		}
+		mm := setupGenericBareReceiptEnv(t, monTS, wedNow, pool, false)
+		ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkSchedRPC("9001", "3", "2026-12-30")}, mm)
+		if err != nil || !ok || decodeGenericRespData(t, resp) != "sched-9001" {
+			t.Fatalf("two-days proven weekday Wed wd=3 MUST answer sched-9001, got ok=%v err=%v resp=%q", ok, err, decodeGenericRespData(t, resp))
+		}
+		if okBad, respBad, errBad := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkSchedRPC("9001", "6", "2026-12-30")}, mm); errBad == nil && okBad {
+			t.Fatalf("two-days proven weekday impossible Wed wd=6 MUST refuse, got %q", decodeGenericRespData(t, respBad))
+		}
+	})
+}
