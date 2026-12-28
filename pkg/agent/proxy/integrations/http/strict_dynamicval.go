@@ -1184,6 +1184,43 @@ func lookupExactLiveReadRepeat(input *req, live destination, mockDb integrations
 	return prev.answered
 }
 
+// lookupExactLiveBareReceiptWriteRepeat returns the earlier in-test answer for
+// an exact repeat of a clock-bearing or lock-renewal bare-receipt write (e.g.
+// an app whose clock counts whole seconds sending the identical statement
+// twice in the same second while a test is open). Never fires for reads,
+// data-carrying writes, message deliveries, or outside-test calls.
+func lookupExactLiveBareReceiptWriteRepeat(input *req, live destination, mockDb integrations.MockMemDb) *models.Mock {
+	if input == nil || isReadOnlyHTTPInput(input) {
+		return nil
+	}
+	isLock := httpInputIsLockRenewal(input)
+	if !isLock && !requestHasClockDateOrTime(input) {
+		return nil
+	}
+	bindingStore, testStamp, _ := dynamicValBindingsFor(mockDb)
+	if bindingStore == nil || testStamp == 0 {
+		return nil
+	}
+	lk, hasLK := liveCallRepeatKey(input, live)
+	if !hasLK {
+		return nil
+	}
+	if prev, hit := bindingStore.lookupLiveAnswer(testStamp, lk, true); hit && prev.answered != nil && prev.rec != nil &&
+		!models.IsMessageDelivery(prev.rec) && !models.IsMessageDelivery(prev.answered) &&
+		isHTTPDataFreeWrite(input, prev.rec) {
+		return prev.answered
+	}
+	if isLock {
+		if prevExact := bindingStore.lookupExactWrite(testStamp, lk, true); prevExact != nil &&
+			!models.IsMessageDelivery(prevExact) && isHTTPDataFreeWrite(input, prevExact) {
+			if hydrated, err := withResponse(prevExact); err == nil && hydrated != nil {
+				return hydrated
+			}
+		}
+	}
+	return nil
+}
+
 // liveRequestLoginKey returns the normalized login identity key for input
 // using authid.Identity (keeping unknown raw tokens distinct so two callers
 // never collapse onto one bucket).
@@ -1553,6 +1590,33 @@ func liveReadHeadersEqual(live stdhttp.Header, rec map[string]string, n strictNo
 	}
 	for k, lv := range liveNorm {
 		if rv, ok := recNorm[k]; !ok || rv != lv {
+			return false
+		}
+	}
+	// Identity and tenant headers (excluded from liveNorm above so refreshed
+	// same-caller JWTs/SigV4 tokens still pass) must still match on stable
+	// caller identity or verbatim value unless explicitly marked noise.
+	recID := make(map[string]string, 2)
+	for k, v := range rec {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if !isColdCacheIdentityHeader(lk) || (n.header != nil && n.header[lk]) {
+			continue
+		}
+		recID[lk] = v
+	}
+	var liveID stdhttp.Header
+	for k, vs := range live {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if !isColdCacheIdentityHeader(lk) || (n.header != nil && n.header[lk]) {
+			continue
+		}
+		if liveID == nil {
+			liveID = make(stdhttp.Header, 2)
+		}
+		liveID[k] = vs
+	}
+	if len(recID) > 0 || len(liveID) > 0 {
+		if !coldCacheCredentialHeadersEqual(recID, liveID) {
 			return false
 		}
 	}
@@ -2610,7 +2674,9 @@ func (h *HTTP) strictDynamicValServeModeCore(
 						}
 					}
 				}
-				if !isOwn && !isReadReq && !allDiffsMarkedAsNoise(diffs, candMarks) && isHTTPShapeDataFreeInPool(input, pool) && httpWriteDiffDisallowed(ctx, mockDb, input, m, diffs, true) {
+				if !isReadReq && !allDiffsMarkedAsNoise(diffs, candMarks) &&
+					((!isOwn && isHTTPShapeDataFreeInPool(input, pool) && httpWriteDiffDisallowed(ctx, mockDb, input, m, diffs, true)) ||
+						(httpIsLockRenewalWrite(input, m) && httpWriteDiffDisallowed(ctx, mockDb, input, m, diffs, false))) {
 					return false, nil
 				}
 				if !allowHTTPChangedDiffInPhase(ctx, mockDb, input, m, isOwn, diffs, cand, candMarks, wordTemplateOK, multiExactURLWrite, outsideReadMemo) {
@@ -2624,8 +2690,11 @@ func (h *HTTP) strictDynamicValServeModeCore(
 						return false, nil
 					}
 				}
-				if appMadeOwnOnly && !cand.allUnclearMeasured && !cand.exactTZTimeDiffs &&
-					!(isHTTPDataFreeWrite(input, m) && !cand.hasClockMismatch && !httpWriteDiffDisallowed(ctx, mockDb, input, m, diffs, false)) {
+				admittedBareOutsideWrite := !isReadOnlyHTTPInput(input) &&
+					integrations.IsOutsideEveryTestRecording(mockDb, m) &&
+					isHTTPDataFreeWrite(input, m) && (!cand.hasClockMismatch || httpInputIsLockRenewal(input)) &&
+					!httpWriteDiffDisallowedForOutsideBare(ctx, mockDb, input, m, diffs)
+				if appMadeOwnOnly && !cand.allUnclearMeasured && !cand.exactTZTimeDiffs && !admittedBareOutsideWrite {
 					return false, nil
 				}
 				if !isReadReq && cand.unclearInPath && !cand.allTimeDiffs && !cand.allUnclearMeasured {
@@ -3590,6 +3659,10 @@ func (h *HTTP) strictDynamicValServeModeCore(
 						servedTracker.recordServedByLookalikeWithDateSig(pPicked.Name, liveDateSig)
 						servedTracker.recordWordClaim(ctx, mockDb, input, pPicked)
 					}
+					if bindingStore != nil && testStamp != 0 && sv != nil {
+						lk, hasLK := liveCallRepeatKey(input, live)
+						bindingStore.recordLookalikeAnswer(testStamp, pPicked.Name, lk, hasLK, pPicked, sv, nil)
+					}
 					return sv, nil, false, nil
 				}
 			}
@@ -3652,7 +3725,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 		}
 	}
 	if isRead {
-		if !isBucketRepeatableRead(ctx) && !allMeasured && !allOwnMovedTime && !allExactMovedNonInbound && !allMarkedExcuse && !ownDatePeriodRollover {
+		if !isBucketRepeatableRead(ctx) && !isBucketNarrowed(ctx) && !allMeasured && !allOwnMovedTime && !allExactMovedNonInbound && !allMarkedExcuse && !ownDatePeriodRollover {
 			exactElsewhere := false
 			if allOwnDateOnly && len(chosen) > 0 && chosen[0].mock != nil {
 				exactElsewhere = h.hasEligibleExactCallElsewhereInSet(ctx, input, live, mockDb, exactN, chosen[0].mock)
@@ -3667,7 +3740,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 			}
 		}
 	} else if isUnclear {
-		if !allMeasured && !allOwnMovedTime && !allExactMovedNonInbound && !allMarkedExcuse && !ownDatePeriodRollover && h.hasExactCallElsewhereInSet(ctx, input, live, mockDb, exactN) {
+		if !isBucketNarrowed(ctx) && !allMeasured && !allOwnMovedTime && !allExactMovedNonInbound && !allMarkedExcuse && !ownDatePeriodRollover && h.hasExactCallElsewhereInSet(ctx, input, live, mockDb, exactN) {
 			if outcome != nil {
 				outcome.exactElsewhere = true
 			}
@@ -3777,15 +3850,25 @@ func (h *HTTP) strictDynamicValServeModeCore(
 		// Identity equality (non-clock fields all equal, then highest
 		// equalLeaves) MUST rank before unserved preference so an unserved
 		// neighbor UUID never steals a call from a served recording of the
-		// caller's own UUID.
-		var clockOnlyFits []*models.Mock
+		// caller's own UUID. Skip clockOnlyFits when measured-count candidates
+		// are present so an accidental equal count never jumps recorded order.
+		anyMeasured := false
 		for _, m := range fits {
-			if m != nil && !candByMock[m].hasNonDateOrTimeDiff {
-				clockOnlyFits = append(clockOnlyFits, m)
+			if m != nil && candByMock[m].allUnclearMeasured {
+				anyMeasured = true
+				break
 			}
 		}
-		if len(clockOnlyFits) > 0 && len(clockOnlyFits) < len(fits) {
-			fits = clockOnlyFits
+		if !anyMeasured {
+			var clockOnlyFits []*models.Mock
+			for _, m := range fits {
+				if m != nil && !candByMock[m].hasNonDateOrTimeDiff {
+					clockOnlyFits = append(clockOnlyFits, m)
+				}
+			}
+			if len(clockOnlyFits) > 0 && len(clockOnlyFits) < len(fits) {
+				fits = clockOnlyFits
+			}
 		}
 		if len(fits) > 1 {
 			maxEqual := candByMock[fits[0]].equalLeaves
@@ -4002,6 +4085,9 @@ func (h *HTTP) strictDynamicValServeModeCore(
 	if !provenswitch.On() && !integrations.ExactServing(mockDb) &&
 		(maskedBodySignIn || (isReadOnlyHTTPMock(picked) && !mockHasDifferingLoginHeader(input, picked, n))) {
 		claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
+		if pickedCand, okCand := candByMock[picked]; okCand && len(pickedCand.pairs) > 0 {
+			claimCtx = context.WithValue(claimCtx, idVariedKey{}, true)
+		}
 	}
 	var genBefore uint64
 	var hasGenBefore bool
@@ -4188,7 +4274,9 @@ func (h *HTTP) strictDynamicValServeModeCore(
 		}
 	}
 
-	if bindingStore != nil && len(cand.pairs) > 0 && !isBucketRepeatableRead(ctx) {
+	skipBareWriteClockBind := !isRead && isHTTPDataFreeWrite(input, picked) &&
+		(httpIsLockRenewalWrite(input, picked) || cand.allTimeDiffs)
+	if bindingStore != nil && len(cand.pairs) > 0 && !isBucketRepeatableRead(ctx) && !skipBareWriteClockBind {
 		bindingStore.record(testStamp, cand.pairs)
 	}
 	echoed := 0
@@ -5270,6 +5358,8 @@ type dynamicEvalState struct {
 	hasNonExactTZTimeDiff   bool
 	hasClockMismatch        bool
 	hasNonDateOrTimeDiff    bool
+	liveMovedDate           time.Time
+	hasLiveMovedDate        bool
 	marks                   markedFieldChecker
 	colMatch                *httpWriteColMatcher
 	hasMarkedNoiseExcuse    bool
@@ -6709,9 +6799,9 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 	if recVal == liveVal {
 		return true
 	}
-	if !opts.MockReplay && recVal != "" && liveVal != "" && !isHTTPBucketUnsafeFieldName(fieldPath) {
+	if !opts.MockReplay && recVal != "" && liveVal != "" {
 		bound, conflict := bindings.lookup(recVal, liveVal)
-		if conflict {
+		if conflict && (!isBucketRepeatableRead(s.ctx) || !isHTTPBucketUnsafeFieldName(fieldPath)) {
 			return s.refuse(refuseDynamicValDifferent, fieldPath)
 		}
 		if bindings.hasLive(liveVal) {
@@ -6744,10 +6834,12 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 		s.addField(fieldPath, recVal)
 		return true
 	}
-	if !s.isWrite && isHTTPBucketWeekdayField(fieldPath) && !opts.Now.IsZero() &&
-		httpBucketWeekdayMatchesTime(liveVal, opts.Now, opts.AppZone) {
-		s.addTimeField(fieldPath, recVal, liveVal, true)
-		return true
+	if !s.isWrite && isHTTPBucketWeekdayField(fieldPath) {
+		if s.hasLiveMovedDate && httpBucketWeekdayMatchesTime(liveVal, s.liveMovedDate, nil) {
+			s.addTimeField(fieldPath, recVal, liveVal, true)
+			return true
+		}
+		return s.refuse(refuseDynamicValDifferent, fieldPath)
 	}
 	verdict, kind, reason := dynamicval.MatchFieldValueVerdict(fieldPath, recVal, liveVal, opts)
 	switch verdict {
@@ -7207,11 +7299,14 @@ func evalCandidateDynamicDiffsWithMarksResult(
 	if !opts.MockReplay && mockMayHaveMaskedURL(m) {
 		piiSlots = 1
 	}
+	movedDate, hasMovedDate := httpMovedCalendarDateFromDiffs(diffs)
 	st := dynamicEvalState{
 		ctx:              ctx,
 		allowUnclear:     !opts.MockReplay,
 		isWrite:          input != nil && isStrictHTTPWriteMethod(input.method),
 		piiMaskSlotsLeft: piiSlots,
+		liveMovedDate:    movedDate,
+		hasLiveMovedDate: hasMovedDate,
 		marks:            marks,
 		colMatch:         httpWriteColMatcherFrom(ctx),
 	}
@@ -7323,7 +7418,7 @@ func evalCandidateDynamicDiffsWithMarksResult(
 		target := &st
 		var scratch dynamicEvalState
 		if needRawBodyEval {
-			scratch = dynamicEvalState{ctx: st.ctx, allowUnclear: st.allowUnclear, isWrite: st.isWrite, marks: st.marks, colMatch: st.colMatch}
+			scratch = dynamicEvalState{ctx: st.ctx, allowUnclear: st.allowUnclear, isWrite: st.isWrite, liveMovedDate: st.liveMovedDate, hasLiveMovedDate: st.hasLiveMovedDate, marks: st.marks, colMatch: st.colMatch}
 			target = &scratch
 		}
 		var jsonRPCChecked, jsonRPCBoth bool
@@ -8814,8 +8909,8 @@ func (s *dynamicEvalState) shouldEvalSlashValueWhole(fieldPath, recVal, liveVal 
 		strings.HasPrefix(liveVal, "http://") || strings.HasPrefix(liveVal, "https://") {
 		return true
 	}
-	if !opts.MockReplay && recVal != "" && liveVal != "" && !isHTTPBucketUnsafeFieldName(fieldPath) {
-		if bound, conflict := bindings.lookup(recVal, liveVal); bound || conflict {
+	if !opts.MockReplay && recVal != "" && liveVal != "" {
+		if bound, conflict := bindings.lookup(recVal, liveVal); bound || (conflict && (!isBucketRepeatableRead(s.ctx) || !isHTTPBucketUnsafeFieldName(fieldPath))) {
 			return true
 		}
 	}
@@ -8837,10 +8932,12 @@ func (s *dynamicEvalState) evalUnparseableURLAsText(fieldPath, recVal, liveVal s
 	if isKeyEqualsPlainNumberPair(recVal, liveVal) {
 		return s.refuse(refuseDynamicValDifferent, fieldPath)
 	}
-	if !s.isWrite && isHTTPBucketWeekdayField(fieldPath) && !opts.Now.IsZero() &&
-		httpBucketWeekdayMatchesTime(liveVal, opts.Now, opts.AppZone) {
-		s.addTimeField(fieldPath, recVal, liveVal, true)
-		return true
+	if !s.isWrite && isHTTPBucketWeekdayField(fieldPath) {
+		if s.hasLiveMovedDate && httpBucketWeekdayMatchesTime(liveVal, s.liveMovedDate, nil) {
+			s.addTimeField(fieldPath, recVal, liveVal, true)
+			return true
+		}
+		return s.refuse(refuseDynamicValDifferent, fieldPath)
 	}
 	verdict, kind, reason := dynamicval.MatchFieldValueVerdict(fieldPath, recVal, liveVal, opts)
 	switch verdict {
@@ -9479,6 +9576,8 @@ func (s *dynamicEvalState) newBulkProbeState() *dynamicEvalState {
 		piiMaskSlotsLeft: s.piiMaskSlotsLeft,
 		inNestedText:     s.inNestedText,
 		nestedJSONDepth:  s.nestedJSONDepth,
+		liveMovedDate:    s.liveMovedDate,
+		hasLiveMovedDate: s.hasLiveMovedDate,
 		marks:            s.marks,
 		colMatch:         s.colMatch,
 	}

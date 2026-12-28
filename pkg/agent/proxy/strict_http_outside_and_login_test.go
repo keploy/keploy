@@ -3034,8 +3034,8 @@ func TestStrictHTTP_RuleA_Row116_Row118_And_Hunt1b(t *testing.T) {
 						"application/json", `{"instance":"4e8d2a91-6c3b-4f1e-b842-9f0e1d2c3b4a"}`, nil)
 					st2, b2 := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "api.local", "/register",
 						"application/json", `{"instance":"a1d7f509-2e4c-4a8b-8361-5c4b3a29180f"}`, nil)
-					if st1 != http.StatusOK || st2 != http.StatusOK || b1 == b2 {
-						t.Fatalf("echoed UUID register (%s, proven=%s): want two distinct 200s, got (%d %q) and (%d %q)",
+					if st1 != http.StatusBadGateway || st2 != http.StatusBadGateway {
+						t.Fatalf("non-correlated echoed UUID register (%s, proven=%s): want 502 refusals, got (%d %q) and (%d %q)",
 							phase, mode, st1, b1, st2, b2)
 					}
 

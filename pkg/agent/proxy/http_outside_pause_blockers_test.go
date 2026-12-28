@@ -1076,12 +1076,12 @@ func TestHTTPOutsidePause_ChangedCallsAndFits(t *testing.T) {
 			t.Fatalf("equal ephemeral call 1 got (%d, %q), want (200, seq:1)", st1, b1)
 		}
 
-		// (b) Data-free empty 200 with wrong/unshifted clock timestamp answered before clock check.
+		// (b) Data-free empty 200 with off-clock timestamp must be refused.
 		stAck, _ := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v_bg_ack",
 			map[string]string{"Content-Type": "application/json"},
 			`{"worker":"hb","ts":"2020-01-01T00:00:00Z"}`)
-		if stAck != http.StatusOK {
-			t.Fatalf("data-free empty 200 with mismatched clock must answer 200, got %d", stAck)
+		if stAck != http.StatusBadGateway {
+			t.Fatalf("data-free empty 200 with off-clock timestamp must refuse 502, got %d", stAck)
 		}
 
 		// (c) New UUID in data-bearing write stays refused inside open test (R4).

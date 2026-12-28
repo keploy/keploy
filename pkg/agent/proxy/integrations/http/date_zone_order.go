@@ -51,6 +51,7 @@ func (h *HTTP) httpMockDateZoneRank(
 	if opts.Now.IsZero() {
 		opts.Now = integrations.AppClockNow(mockDb, time.Now())
 	}
+	opts.AppZone = httpAppZoneOf(ctx)
 	diffs := strictDiff(ctx, input, live, m, n)
 	if len(diffs) == 0 {
 		return dynamicval.DateZoneRankKnownZone

@@ -498,7 +498,7 @@ func (h *HTTP) tryUniformExactOutsideSession(
 		return hit, false, nil
 	}
 	liveH := buildLiveHeaderLower(input.header)
-	if models.RequestPersonIdentity(liveH, string(input.body)) != "" || liveHasOutsideLoginHeader(input.header) {
+	if models.RequestPersonIdentity(liveH, string(input.body)) != "" || liveHasOutsideLoginHeader(input.header) || liveHasHTTPSelectorHeader(input.header, headerNoise) {
 		return hit, false, nil
 	}
 	target := base
@@ -860,7 +860,7 @@ func (h *HTTP) tryFastKeyedExactEarlyStop(
 	if models.RequestPersonIdentity(liveH, string(input.body)) != "" {
 		return hit, false, nil
 	}
-	if liveHasOutsideLoginHeader(input.header) {
+	if liveHasOutsideLoginHeader(input.header) || liveHasHTTPSelectorHeader(input.header, headerNoise) {
 		return hit, false, nil
 	}
 

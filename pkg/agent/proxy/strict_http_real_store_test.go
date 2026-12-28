@@ -1143,13 +1143,13 @@ func TestStrictHTTP_RealMockManager_PartialBootGapAndMultiTreeOrder(t *testing.T
 		hbResp2 := `{"ok":true,"serverTime":"2026-12-24T09:59:40Z"}`
 		hbResp3 := `{"ok":true,"serverTime":"2026-12-24T09:59:50Z"}`
 		p1 := makeRealStoreHTTPMock("pb-1", http.MethodPost, "hb.local", "/poll",
-			map[string]string{"Content-Type": "application/json"}, `{"n":"aaaa"}`, hbResp1, t0.Add(-30*time.Second))
+			map[string]string{"Content-Type": "application/json"}, `{"n":"550e8400-e29b-41d4-a716-446655440001"}`, hbResp1, t0.Add(-30*time.Second))
 		p1.Spec.HTTPResp.Header["X-Request-Id"] = "pb-req-1"
 		p2 := makeRealStoreHTTPMock("pb-2", http.MethodPost, "hb.local", "/poll",
-			map[string]string{"Content-Type": "application/json"}, `{"n":"bbbb"}`, hbResp2, t0.Add(-20*time.Second))
+			map[string]string{"Content-Type": "application/json"}, `{"n":"550e8400-e29b-41d4-a716-446655440002"}`, hbResp2, t0.Add(-20*time.Second))
 		p2.Spec.HTTPResp.Header["X-Request-Id"] = "pb-req-2"
 		p3 := makeRealStoreHTTPMock("pb-3", http.MethodPost, "hb.local", "/poll",
-			map[string]string{"Content-Type": "application/json"}, `{"n":"cccc"}`, hbResp3, t0.Add(-10*time.Second))
+			map[string]string{"Content-Type": "application/json"}, `{"n":"550e8400-e29b-41d4-a716-446655440003"}`, hbResp3, t0.Add(-10*time.Second))
 		p3.Spec.HTTPResp.Header["X-Request-Id"] = "pb-req-3"
 		for _, m := range []*models.Mock{p1, p2, p3} {
 			m.Spec.Metadata["type"] = "mocks"
@@ -1169,7 +1169,7 @@ func TestStrictHTTP_RealMockManager_PartialBootGapAndMultiTreeOrder(t *testing.T
 		opts := models.OutgoingOptions{DisableStatefulMocks: true}
 		// Only 1 poll at app start -> uses pb-1.
 		st, body := sendRealStoreHTTPWithOpts(t, parser, mm, opts, http.MethodPost, "hb.local", "/poll",
-			map[string]string{"Content-Type": "application/json"}, `{"n":"xxxx"}`)
+			map[string]string{"Content-Type": "application/json"}, `{"n":"7c9e6679-7425-40de-944b-e07fc1f90ae1"}`)
 		if st != http.StatusOK || body != hbResp1 {
 			t.Fatalf("boot poll 1 got (%d, %q), want (200, %s)", st, body, hbResp1)
 		}
@@ -1179,7 +1179,11 @@ func TestStrictHTTP_RealMockManager_PartialBootGapAndMultiTreeOrder(t *testing.T
 		mm.ServeExactPool(models.PoolKeyNone, []string{"pb-1", "pb-2", "pb-3"})
 
 		wants := []string{hbResp2, hbResp3, hbResp3}
-		nonces := []string{"yyyy", "zzzz", "wwww"}
+		nonces := []string{
+			"7c9e6679-7425-40de-944b-e07fc1f90ae2",
+			"7c9e6679-7425-40de-944b-e07fc1f90ae3",
+			"7c9e6679-7425-40de-944b-e07fc1f90ae4",
+		}
 		for i, want := range wants {
 			st, body := sendRealStoreHTTPWithOpts(t, parser, mm, opts, http.MethodPost, "hb.local", "/poll",
 				map[string]string{"Content-Type": "application/json"}, `{"n":"`+nonces[i]+`"}`)

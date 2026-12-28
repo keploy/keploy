@@ -1016,6 +1016,9 @@ func (h *HTTP) hasExactCallElsewhereInSetFiltered(ctx context.Context, input *re
 	if input == nil || input.url == nil || mockDb == nil || ctx.Err() != nil {
 		return false
 	}
+	if isBucketNarrowed(ctx) {
+		return false
+	}
 	matchesExact := func(m *models.Mock) bool {
 		if !isExactLiteralRecording(m) {
 			return false

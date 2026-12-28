@@ -69,8 +69,8 @@ func sendDynamicRawHTTPWithDeadline(t *testing.T, h integrations.Integrations, m
 
 func TestHTTP_OwnerFilter_SpentRepeatLoop_TwoSecondDeadline(t *testing.T) {
 	t0 := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
-	uuidA := "11111111-1111-4111-8111-111111111111"
-	uuidB := "22222222-2222-4222-8222-222222222222"
+	uuidA := "550e8400-e29b-41d4-a716-446655440001"
+	uuidB := "6ba7b810-9dad-41d1-80b4-00c04fd40002"
 
 	mkWrite := func(name, userID, at, resp string, ts time.Time, perTest bool) *models.Mock {
 		body := fmt.Sprintf(`{"userId":%q,"at":%q}`, userID, at)

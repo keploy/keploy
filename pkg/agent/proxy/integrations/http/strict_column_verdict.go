@@ -62,6 +62,14 @@ type httpSetWriteColsState struct {
 func unwrapHTTPRootMockDb(db integrations.MockMemDb) integrations.MockMemDb {
 	cur := db
 	for i := 0; i < 8 && cur != nil; i++ {
+		if b, ok := cur.(interface {
+			BaseMockDb() integrations.MockMemDb
+		}); ok {
+			if next := b.BaseMockDb(); next != nil && next != cur {
+				cur = next
+				continue
+			}
+		}
 		u, ok := cur.(interface {
 			RootMockMemDb() integrations.MockMemDb
 		})

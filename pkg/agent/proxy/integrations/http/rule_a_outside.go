@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/xml"
 	"errors"
+	"io"
 	"net/url"
 	"slices"
 	"sort"
@@ -19,6 +21,92 @@ import (
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
+
+// httpXMLBodiesWhitespaceEqual reports whether two XML payloads have identical
+// token sequences after ignoring inter-tag whitespace so formatted SOAP/XML
+// bodies are never mistaken for changed values on a bare-receipt write.
+func httpXMLBodiesWhitespaceEqual(a, b string) bool {
+	if !strings.HasPrefix(a, "<") || !strings.HasPrefix(b, "<") {
+		return false
+	}
+	nextTok := func(dec *xml.Decoder) (xml.Token, bool, error) {
+		for {
+			tok, err := dec.Token()
+			if errors.Is(err, io.EOF) {
+				return nil, false, nil
+			}
+			if err != nil {
+				return nil, false, err
+			}
+			switch t := tok.(type) {
+			case xml.CharData:
+				if trimmed := bytes.TrimSpace(t); len(trimmed) > 0 {
+					cp := make([]byte, len(trimmed))
+					copy(cp, trimmed)
+					return xml.CharData(cp), true, nil
+				}
+			case xml.Comment:
+				continue
+			case xml.StartElement:
+				return t.Copy(), true, nil
+			case xml.EndElement:
+				return t, true, nil
+			case xml.ProcInst:
+				return t.Copy(), true, nil
+			case xml.Directive:
+				return t.Copy(), true, nil
+			}
+		}
+	}
+	da := xml.NewDecoder(strings.NewReader(a))
+	db := xml.NewDecoder(strings.NewReader(b))
+	sawAny := false
+	for {
+		ta, oka, erra := nextTok(da)
+		tb, okb, errb := nextTok(db)
+		if erra != nil || errb != nil || oka != okb {
+			return false
+		}
+		if !oka {
+			return sawAny
+		}
+		sawAny = true
+		switch x := ta.(type) {
+		case xml.StartElement:
+			y, ok := tb.(xml.StartElement)
+			if !ok || x.Name != y.Name || len(x.Attr) != len(y.Attr) {
+				return false
+			}
+			for i := range x.Attr {
+				if x.Attr[i] != y.Attr[i] {
+					return false
+				}
+			}
+		case xml.EndElement:
+			y, ok := tb.(xml.EndElement)
+			if !ok || x.Name != y.Name {
+				return false
+			}
+		case xml.CharData:
+			y, ok := tb.(xml.CharData)
+			if !ok || !bytes.Equal(x, y) {
+				return false
+			}
+		case xml.ProcInst:
+			y, ok := tb.(xml.ProcInst)
+			if !ok || x.Target != y.Target || !bytes.Equal(x.Inst, y.Inst) {
+				return false
+			}
+		case xml.Directive:
+			y, ok := tb.(xml.Directive)
+			if !ok || !bytes.Equal(x, y) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+}
 
 // httpWriteAdmitFieldName attaches the HTTP route path to a diff field name
 // (stripping the generic body./query. wrapper) so the shared dynamicval admit
@@ -50,6 +138,19 @@ func httpWriteAdmitFieldName(input *req, diffPath string) string {
 //  2. Data-carrying writes with a moved clock date: refuse if any other
 //     non-counter, non-ephemeral field differs and is not admitted by the
 //     shared admit list (e.g. UUID + moved date + changed amount/mail/weekday).
+//
+// httpIsLockRenewalWrite reports whether input appears to be a distributed
+// lock/lease renewal write so never-recorded lock names stay refused even at
+// app start. Only explicit ShedLock/Quartz paths count by path name alone;
+// generic /lock or /lease paths require a lock-owner or lock-time field so
+// ordinary business data such as PUT /leases/42 is never mistaken for a lock.
+func httpIsLockRenewalWrite(input *req, m *models.Mock) bool {
+	if input == nil || isReadOnlyHTTPInput(input) || !isHTTPDataFreeWrite(input, m) {
+		return false
+	}
+	return httpInputIsLockRenewal(input)
+}
+
 func httpWriteDiffDisallowed(
 	ctx context.Context,
 	mockDb integrations.MockMemDb,
@@ -58,15 +159,48 @@ func httpWriteDiffDisallowed(
 	diffs []strictField,
 	shapeDataFree bool,
 ) bool {
-	if len(diffs) == 0 || m == nil || isReadOnlyHTTPInput(input) {
+	if len(diffs) == 0 || m == nil || isReadOnlyHTTPInput(input) || httpExactMatchingSuppressed(mockDb) {
 		return false
 	}
-	if !hasOutsideGuardPhaseInfo(mockDb) || isHTTPBeforeFirstTest(mockDb) {
+	if !hasOutsideGuardPhaseInfo(mockDb) {
 		return false
 	}
-	if !isOutsideCallInGap(mockDb) && !integrations.IsOutsideEveryTestRecording(mockDb, m) {
+	if isHTTPBeforeFirstTest(mockDb) && !httpIsLockRenewalWrite(input, m) {
 		return false
 	}
+	if !isHTTPBeforeFirstTest(mockDb) && !isOutsideCallInGap(mockDb) && !integrations.IsOutsideEveryTestRecording(mockDb, m) && !httpIsLockRenewalWrite(input, m) {
+		return false
+	}
+	return httpWriteDiffDisallowedCore(ctx, mockDb, input, m, diffs, shapeDataFree)
+}
+
+// httpWriteDiffDisallowedForOutsideBare unconditionally checks every diff on an
+// outside-every-test bare-receipt write through AdmitBareReceiptWriteDiffWithOptions
+// (never skipping on BeforeFirstTest or missing phase info).
+func httpWriteDiffDisallowedForOutsideBare(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	input *req,
+	m *models.Mock,
+	diffs []strictField,
+) bool {
+	if len(diffs) == 0 || m == nil || isReadOnlyHTTPInput(input) || httpExactMatchingSuppressed(mockDb) {
+		return false
+	}
+	if !integrations.IsOutsideEveryTestRecording(mockDb, m) {
+		return true
+	}
+	return httpWriteDiffDisallowedCore(ctx, mockDb, input, m, diffs, false)
+}
+
+func httpWriteDiffDisallowedCore(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	input *req,
+	m *models.Mock,
+	diffs []strictField,
+	shapeDataFree bool,
+) bool {
 	recAt := recordedTimestampOf(m)
 	opts := integrations.DynamicValOptions(mockDb, recAt)
 	if opts.Now.IsZero() {
@@ -103,13 +237,24 @@ func httpWriteDiffDisallowed(
 			for i := range rSegs {
 				rSeg := strings.TrimSpace(rSegs[i])
 				lSeg := strings.TrimSpace(lSegs[i])
-				if rSeg == lSeg || rSeg == "" || lSeg == "" {
+				if rSeg == lSeg {
 					continue
 				}
-				if dynamicval.AdmitBareReceiptWriteDiffWithOptions(fieldName, rSeg, lSeg, fieldOpts) {
-					if !bareReceipt && len(rSeg) >= 6 && len(lSeg) >= 6 && !fieldOpts.RecordedAt.IsZero() && dynamicval.MatchTimestamp(rSeg, lSeg, fieldOpts) {
-						hasMovedClock = true
+				if rSeg == "" || lSeg == "" {
+					if bareReceipt {
+						return true
 					}
+					hasUnadmittedOther = true
+					continue
+				}
+				if !bareReceipt && len(rSeg) >= 6 && len(lSeg) >= 6 && !fieldOpts.RecordedAt.IsZero() &&
+					(dynamicval.MatchTimestamp(rSeg, lSeg, fieldOpts) || isClockDateOrTimePair(rSeg, fieldOpts.RecordedAt, lSeg, fieldOpts.Now)) {
+					hasMovedClock = true
+					continue
+				}
+				if dynamicval.AdmitBareReceiptWriteDiffWithOptions(fieldName, rSeg, lSeg, fieldOpts) ||
+					isEmbeddedDatedTextSameNonDatePair(rSeg, recAt, lSeg, opts.Now) ||
+					(!isClockDateOrTimeToken(rSeg) && !isClockDateOrTimeToken(lSeg) && isDatedTextAllowedPair(rSeg, recAt, lSeg, opts.Now)) {
 					continue
 				}
 				if bareReceipt {
@@ -122,14 +267,16 @@ func httpWriteDiffDisallowed(
 		if f.diff.Path == "body" {
 			recRaw := strings.TrimSpace(string(recordedBody(m.Spec.HTTPReq)))
 			liveRaw := strings.TrimSpace(string(input.body))
-			if recRaw == liveRaw {
+			if recRaw == liveRaw || httpXMLBodiesWhitespaceEqual(recRaw, liveRaw) {
 				continue
 			}
 			if recRaw != "" && liveRaw != "" {
+				if !bareReceipt && len(recRaw) >= 6 && len(liveRaw) >= 6 && !fieldOpts.RecordedAt.IsZero() &&
+					(dynamicval.MatchTimestamp(recRaw, liveRaw, fieldOpts) || isClockDateOrTimePair(recRaw, fieldOpts.RecordedAt, liveRaw, fieldOpts.Now)) {
+					hasMovedClock = true
+					continue
+				}
 				if dynamicval.AdmitBareReceiptWriteDiffWithOptions(fieldName, recRaw, liveRaw, fieldOpts) {
-					if !bareReceipt && len(recRaw) >= 6 && len(liveRaw) >= 6 && !fieldOpts.RecordedAt.IsZero() && dynamicval.MatchTimestamp(recRaw, liveRaw, fieldOpts) {
-						hasMovedClock = true
-					}
 					continue
 				}
 			}
@@ -144,13 +291,22 @@ func httpWriteDiffDisallowed(
 		if bareReceipt && ((f.diff.Kind != "" && f.diff.Kind != models.DiffKindValueChanged) || rec == "" || live == "") {
 			return true
 		}
-		if rec == "" || live == "" || rec == live {
+		if rec == live {
 			continue
 		}
-		if dynamicval.AdmitBareReceiptWriteDiffWithOptions(fieldName, rec, live, fieldOpts) {
-			if !bareReceipt && len(rec) >= 6 && len(live) >= 6 && !fieldOpts.RecordedAt.IsZero() && dynamicval.MatchTimestamp(rec, live, fieldOpts) {
-				hasMovedClock = true
-			}
+		if rec == "" || live == "" {
+			hasUnadmittedOther = true
+			continue
+		}
+		if !bareReceipt && len(rec) >= 6 && len(live) >= 6 && !fieldOpts.RecordedAt.IsZero() &&
+			(dynamicval.MatchTimestamp(rec, live, fieldOpts) || isClockDateOrTimePair(rec, fieldOpts.RecordedAt, live, fieldOpts.Now)) {
+			hasMovedClock = true
+			continue
+		}
+		if dynamicval.AdmitBareReceiptWriteDiffWithOptions(fieldName, rec, live, fieldOpts) ||
+			isEmbeddedDatedTextSameNonDatePair(rec, recAt, live, opts.Now) ||
+			(!isClockDateOrTimeToken(rec) && !isClockDateOrTimeToken(live) && isDatedTextAllowedPair(rec, recAt, live, opts.Now)) ||
+			(!bareReceipt && httpProseOnlyCounterOrHexDiffers(rec, live)) {
 			continue
 		}
 		if bareReceipt {
@@ -159,6 +315,66 @@ func httpWriteDiffDisallowed(
 		hasUnadmittedOther = true
 	}
 	return hasMovedClock && hasUnadmittedOther
+}
+
+// httpProseOnlyCounterOrHexDiffers reports whether rec and live are multi-word
+// prose strings with identical fixed word tokens where every differing token is
+// a pure integer counter or an app-minted hex/UUID trace token (for example,
+// "heartbeat 1, trace 9a4f8a60fc71e310" vs "heartbeat 19, trace 88a19d8e7e30bcae").
+func httpProseOnlyCounterOrHexDiffers(rec, live string) bool {
+	split := func(s string) []string {
+		return strings.FieldsFunc(s, func(r rune) bool {
+			return r == ' ' || r == '\t' || r == ',' || r == ';' || r == ':' || r == '='
+		})
+	}
+	rToks := split(rec)
+	lToks := split(live)
+	if len(rToks) < 2 || len(rToks) != len(lToks) {
+		return false
+	}
+	isDigits := func(s string) bool {
+		if len(s) == 0 {
+			return false
+		}
+		for i := 0; i < len(s); i++ {
+			if s[i] < '0' || s[i] > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	isHexTrace := func(s string) bool {
+		if isUUID36(s) || isAppMintedIDToken(s) {
+			return true
+		}
+		if len(s) < 16 {
+			return false
+		}
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+				return false
+			}
+		}
+		return true
+	}
+	hasSharedWord := false
+	hasDiff := false
+	for i := range rToks {
+		rt, lt := rToks[i], lToks[i]
+		if rt == lt {
+			if !isDigits(rt) && !isHexTrace(rt) {
+				hasSharedWord = true
+			}
+			continue
+		}
+		hasDiff = true
+		if (isDigits(rt) && isDigits(lt)) || (isHexTrace(rt) && isHexTrace(lt)) {
+			continue
+		}
+		return false
+	}
+	return hasSharedWord && hasDiff
 }
 
 // httpRuleAWriteDiffHasPlainEntityOrEcho reports whether any dynamicval-different
@@ -1427,7 +1643,7 @@ func (h *HTTP) selectOutsideRuleASecondLookOpt(
 						continue
 					}
 				} else if len(m.Spec.Correlations) == 0 {
-					if diffs := strictDiff(ctx, input, live, m, n); responseEchoesNonClockRecordedDiffValue(mockDb, m, diffs) {
+					if diffs := strictDiff(ctx, input, live, m, n); (isOutsideCallInGap(mockDb) && responseEchoesNonClockRecordedDiffValue(mockDb, m, diffs)) || responseEchoesAppMintedDiffValue(mockDb, m, diffs) {
 						continue
 					}
 				}

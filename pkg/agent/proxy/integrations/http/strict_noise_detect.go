@@ -69,6 +69,8 @@ func strictNoiseDetectFits(ctx context.Context, input *req, live destination, po
 	seen := make(map[*models.Mock]struct{}, len(pool))
 	var fits []strictNoiseDetectCandidate
 
+	isLockCall := httpInputIsLockRenewal(input)
+	lockWritePolicy := integrations.LockNameRefusalPolicy(isLockCall, "")
 	for _, m := range pool {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -100,10 +102,13 @@ func strictNoiseDetectFits(ctx context.Context, input *req, live destination, po
 				dynamicval.KindID,
 				false,
 				isHTTPDataFreeWrite(input, m),
-				integrations.OutsideRecordingWriteRefuse,
+				lockWritePolicy,
 			))
 		detected, ok := strictNoiseDetectMatchesMock(ctx, input, live, m, n, opts, allowMeasured, allowAppMintedID)
 		if !ok {
+			continue
+		}
+		if isLockCall && detectedHasRefusedLockNameField(detected) {
 			continue
 		}
 		if integrations.BorrowedByChangedCall(mockDb, m.Name, dynamicval.VerdictUnclear) {
@@ -112,6 +117,15 @@ func strictNoiseDetectFits(ctx context.Context, input *req, live destination, po
 		fits = append(fits, strictNoiseDetectCandidate{mock: m, detected: detected})
 	}
 	return fits, nil
+}
+
+func detectedHasRefusedLockNameField(detected map[string][]string) bool {
+	for field := range detected {
+		if integrations.LockNameRefusalPolicy(true, field) == integrations.OutsideRecordingWriteRefuseLockName {
+			return true
+		}
+	}
+	return false
 }
 
 func strictNoiseDetectMatchesMock(ctx context.Context, input *req, live destination, m *models.Mock, n strictNoise, opts dynamicval.Options, allowMeasured, allowAppMintedID bool) (map[string][]string, bool) {
@@ -592,6 +606,8 @@ func (h *HTTP) strictServeNoiseDetectFits(ctx context.Context, input *req, live 
 	// Explicit --mock-noise-detection learns dynamic fields even under scoped
 	// mock replay; only unmarked/unlearned default replay enforces byte equality.
 	baseOpts.MockReplay = false
+	isLockCall := httpInputIsLockRenewal(input)
+	lockWritePolicy := integrations.LockNameRefusalPolicy(isLockCall, "")
 	baseMember := func(m *models.Mock) bool {
 		if hasVariables(m) || string(m.Spec.HTTPReq.Method) != input.method {
 			return false
@@ -615,10 +631,16 @@ func (h *HTTP) strictServeNoiseDetectFits(ctx context.Context, input *req, live 
 				dynamicval.KindID,
 				false,
 				isHTTPDataFreeWrite(input, m),
-				integrations.OutsideRecordingWriteRefuse,
+				lockWritePolicy,
 			))
-		_, ok := strictNoiseDetectMatchesMock(ctx, input, live, m, n, opts, allowMeasured, allowAppMintedID)
-		return ok
+		detected, ok := strictNoiseDetectMatchesMock(ctx, input, live, m, n, opts, allowMeasured, allowAppMintedID)
+		if !ok {
+			return false
+		}
+		if isLockCall && detectedHasRefusedLockNameField(detected) {
+			return false
+		}
+		return true
 	}
 
 	var (

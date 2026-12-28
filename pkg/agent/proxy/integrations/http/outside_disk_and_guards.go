@@ -155,7 +155,8 @@ func responseEchoesNonClockRecordedDiffValue(mockDb integrations.MockMemDb, m *m
 	}
 	for _, f := range diffs {
 		single := []strictField{f}
-		if isOutsideCounterFieldPath(f.diff.Path) || allDiffsAreNonEntityEphemeral(single) {
+		if isOutsideCounterFieldPath(f.diff.Path) || allDiffsAreNonEntityEphemeral(single) ||
+			(strings.EqualFold(f.diff.Path, "body.id") && m.Spec.HTTPReq != nil && strings.Contains(m.Spec.HTTPReq.Body, `"jsonrpc"`)) {
 			continue
 		}
 		fieldOpts := opts
@@ -199,6 +200,63 @@ func responseEchoesNonClockRecordedDiffValue(mockDb integrations.MockMemDb, m *m
 	return false
 }
 
+// responseEchoesAppMintedDiffValue reports whether m's recorded response body
+// repeats any differing non-clock app-minted ID (UUID, ULID, ObjectID, or
+// 16+/32-hex identifier) in diffs. Used on single startup recordings so
+// non-correlated echoed-UUID writes stay refused while plain business words or
+// amounts on single startup recordings remain answered on restart.
+func responseEchoesAppMintedDiffValue(mockDb integrations.MockMemDb, m *models.Mock, diffs []strictField) bool {
+	if m == nil || len(diffs) == 0 {
+		return false
+	}
+	resp := httpRespOf(m)
+	if resp == nil {
+		return false
+	}
+	body := resp.EffectiveBody()
+	if body == "" {
+		return false
+	}
+	isEchoedID := func(v string) bool {
+		return isUUID36(v) || isAppMintedIDToken(v) || segmentHasEmbeddedAppMintedID(v)
+	}
+	for _, f := range diffs {
+		single := []strictField{f}
+		if isOutsideCounterFieldPath(f.diff.Path) || allDiffsAreNonEntityEphemeral(single) {
+			continue
+		}
+		if f.diff.Path == "path" {
+			rSegs := strings.Split(strings.Trim(strings.TrimSpace(unquoteStrictDiffVal(f.diff.Expected)), "/"), "/")
+			lSegs := strings.Split(strings.Trim(strings.TrimSpace(unquoteStrictDiffVal(f.diff.Actual)), "/"), "/")
+			for i := 0; i < len(rSegs); i++ {
+				rSeg := strings.TrimSpace(rSegs[i])
+				if len(rSeg) < 16 {
+					continue
+				}
+				lSeg := ""
+				if i < len(lSegs) {
+					lSeg = strings.TrimSpace(lSegs[i])
+				}
+				if rSeg == lSeg {
+					continue
+				}
+				if isEchoedID(rSeg) && strings.Contains(body, rSeg) {
+					return true
+				}
+			}
+			continue
+		}
+		rec := strings.TrimSpace(unquoteStrictDiffVal(f.diff.Expected))
+		if len(rec) < 16 {
+			continue
+		}
+		if isEchoedID(rec) && strings.Contains(body, rec) {
+			return true
+		}
+	}
+	return false
+}
+
 // hasNonClockNonEphemeralReadDiff reports whether diffs contain at least one
 // differing non-clock, non-counter, non-ephemeral value (checking URL path
 // segment-by-segment so a moved date segment beside an ephemeral header or
@@ -216,7 +274,8 @@ func hasNonClockNonEphemeralReadDiff(mockDb integrations.MockMemDb, m *models.Mo
 	}
 	for _, f := range diffs {
 		single := []strictField{f}
-		if isOutsideCounterFieldPath(f.diff.Path) || allDiffsAreNonEntityEphemeral(single) {
+		if isOutsideCounterFieldPath(f.diff.Path) || allDiffsAreNonEntityEphemeral(single) ||
+			(strings.EqualFold(f.diff.Path, "body.id") && m.Spec.HTTPReq != nil && strings.Contains(m.Spec.HTTPReq.Body, `"jsonrpc"`)) {
 			continue
 		}
 		fieldOpts := opts
@@ -245,8 +304,10 @@ func hasNonClockNonEphemeralReadDiff(mockDb integrations.MockMemDb, m *models.Mo
 		if rec != "" && live != "" && (dynamicval.SameClockDistance(rec, live, fieldOpts) || isClockDateOrTimePair(rec, recAt, live, liveNow)) {
 			continue
 		}
-		if isHTTPBucketWeekdayField(f.diff.Path) && httpBucketWeekdayMatchesTime(live, liveNow, opts.AppZone) {
-			continue
+		if isHTTPBucketWeekdayField(f.diff.Path) {
+			if movedDate, okDate := httpMovedCalendarDateFromDiffs(diffs); okDate && httpBucketWeekdayMatchesTime(live, movedDate, nil) {
+				continue
+			}
 		}
 		return true
 	}
@@ -355,6 +416,7 @@ func allowHTTPChangedDiffInPhase(
 	clockMoved := (cand.allTimeDiffs || cand.exactTZTimeDiffs) && !cand.hasClockMismatch
 	nonEntity := allDiffsAreNonEntityEphemeral(diffs)
 	dataFreeWrite := isHTTPDataFreeWrite(input, m)
+	lockPolicy := httpLockWritePolicyForDiffs(httpInputIsLockRenewal(input), diffs)
 	// Outside/non-own read carrying BOTH a changed date/time AND a changed
 	// non-clock, non-ephemeral value (e.g. a new UUID alongside a new date)
 	// must be refused in both gap and open-test states, matching 3.13.23
@@ -415,6 +477,12 @@ func allowHTTPChangedDiffInPhase(
 			}
 			allowWrite = true
 		}
+		if !isReadOnlyHTTPInput(input) && dataFreeWrite && httpInputIsLockRenewal(input) &&
+			lockPolicy != integrations.OutsideRecordingWriteRefuseLockName &&
+			integrations.IsOutsideEveryTestRecording(mockDb, m) &&
+			!httpWriteDiffDisallowedForOutsideBare(ctx, mockDb, input, m, diffs) {
+			return true
+		}
 		return integrations.AllowOutsideRecordingChangedValueWithKind(
 			mockDb,
 			m,
@@ -422,7 +490,7 @@ func allowHTTPChangedDiffInPhase(
 			kind,
 			markedNoise || nonEntity,
 			allowWrite,
-			integrations.OutsideRecordingWriteRefuse,
+			lockPolicy,
 		)
 	}
 	if !integrations.OutsideTestView(mockDb) && integrations.IsOutsideEveryTestRecording(mockDb, m) &&
@@ -445,19 +513,23 @@ func allowHTTPChangedDiffInPhase(
 			return true
 		}
 	}
-	if multiExactURLWrite && !cand.unclearInURL && !cand.unclearInPath && !cand.unclearInQuery &&
-		isOutsideCallInGap(mockDb) && !responseEchoesNonClockRecordedDiffValue(mockDb, m, diffs) {
-		return true
-	}
-	if isOutsideCallInGap(mockDb) {
-		return dataFreeWrite
-	}
-	// INBOX 12:30 / 12:34 #4: bare-receipt writes (e.g. ShedLock/Quartz lock
-	// renewal with new pod name and as-recorded clocks in an open test) pass
-	// when every differing field is admitted by abacf4ee6a.
-	if !isReadOnlyHTTPInput(input) && dataFreeWrite && !cand.hasClockMismatch &&
-		!httpWriteDiffDisallowed(ctx, mockDb, input, m, diffs, false) {
-		return true
+	if lockPolicy != integrations.OutsideRecordingWriteRefuseLockName {
+		if multiExactURLWrite && !cand.unclearInURL && !cand.unclearInPath && !cand.unclearInQuery &&
+			isOutsideCallInGap(mockDb) && !responseEchoesNonClockRecordedDiffValue(mockDb, m, diffs) {
+			return true
+		}
+		if isOutsideCallInGap(mockDb) {
+			return dataFreeWrite
+		}
+		// Bare-receipt outside writes (e.g. lock renewal with new pod name and
+		// as-recorded clocks in an open test) pass only when m is an
+		// outside-every-test recording and every differing field is admitted by
+		// dynamicval.AdmitBareReceiptWriteDiffWithOptions.
+		if !isReadOnlyHTTPInput(input) && dataFreeWrite && (!cand.hasClockMismatch || httpInputIsLockRenewal(input)) &&
+			integrations.IsOutsideEveryTestRecording(mockDb, m) &&
+			!httpWriteDiffDisallowedForOutsideBare(ctx, mockDb, input, m, diffs) {
+			return true
+		}
 	}
 	return integrations.AllowOutsideRecordingChangedValueWithKind(
 		mockDb,
@@ -466,7 +538,7 @@ func allowHTTPChangedDiffInPhase(
 		dynamicval.KindNone,
 		false,
 		isHTTPStatusOnlyWrite(input, m),
-		integrations.OutsideRecordingWriteRefuse,
+		lockPolicy,
 	)
 }
 
@@ -508,7 +580,8 @@ func hasOutsideURLDatedOrPlainNumberedMismatch(
 					return true
 				}
 				if !isClockDateOrTimePair(rSegs[i], recAt, lSegs[i], liveNow) &&
-					isOutsidePlainNumberedID(rSegs[i]) && isOutsidePlainNumberedID(lSegs[i]) {
+					((isOutsidePlainNumberedID(rSegs[i]) && isOutsidePlainNumberedID(lSegs[i])) ||
+						(isReadOnlyHTTPInput(input) && isAllASCIIDigits(rSegs[i]) && isAllASCIIDigits(lSegs[i]))) {
 					return true
 				}
 			}
@@ -591,12 +664,35 @@ func httpReqLiterallyEqualForVar(input *req, m *models.Mock) bool {
 	return recordedQueryEqual(r.URL, r.URLParams, input.url.Query())
 }
 
+func httpLockWritePolicyForDiffs(isLockCall bool, diffs []strictField) integrations.OutsideRecordingWritePolicy {
+	if !isLockCall {
+		return integrations.OutsideRecordingWriteRefuse
+	}
+	for _, d := range diffs {
+		if integrations.LockNameRefusalPolicy(true, d.diff.Path) == integrations.OutsideRecordingWriteRefuseLockName {
+			return integrations.OutsideRecordingWriteRefuseLockName
+		}
+		p := strings.ToLower(strings.TrimSpace(d.diff.Path))
+		if p == "path" || strings.HasPrefix(p, "path.") || strings.HasPrefix(p, "url.path") {
+			return integrations.LockNameRefusalPolicy(true, "path.locks")
+		}
+	}
+	return integrations.OutsideRecordingWriteRefuse
+}
+
 func allowHTTPOutsideRecordingChangedValueMarked(mockDb integrations.MockMemDb, input *req, m *models.Mock, markedNoise bool) bool {
 	if !hasOutsideGuardPhaseInfo(mockDb) {
 		return true
 	}
 	if skipLaterPauseConcurrentHTTPWrite(mockDb, input, m) {
 		return false
+	}
+	lockField := ""
+	isLockCall := httpInputIsLockRenewal(input)
+	if isLockCall && input != nil && input.url != nil && m != nil && m.Spec.HTTPReq != nil {
+		if recPath, ok := recordedURLPath(m.Spec.HTTPReq.URL); ok && normalizeExactPath(recPath) != normalizeExactPath(input.url.Path) {
+			lockField = "path.locks"
+		}
 	}
 	return integrations.AllowOutsideRecordingChangedValueWithKind(
 		mockDb,
@@ -605,7 +701,7 @@ func allowHTTPOutsideRecordingChangedValueMarked(mockDb integrations.MockMemDb, 
 		dynamicval.KindNone,
 		markedNoise,
 		isHTTPStatusOnlyWrite(input, m),
-		integrations.OutsideRecordingWriteRefuse,
+		integrations.LockNameRefusalPolicy(isLockCall, lockField),
 	)
 }
 
@@ -1201,19 +1297,19 @@ func httpLoginRenewalAllowed(mockDb integrations.MockMemDb, input *req, m *model
 		len(m.Spec.Clocks) > 0 {
 		return "", false
 	}
-	soleLogin := true
-	if pool != nil {
-		// When m.Noise explicitly obfuscated the differing login field (e.g.
-		// masked OBO assertions), keep all masked candidates eligible so
-		// isMaskedBodySignInIndistinguishable picks the earliest recording.
-		if len(m.Noise) > 0 && mockNoiseCoversLoginField(m, diffs) {
-			soleLogin = true
-		} else {
-			soleLogin = countDistinctUnreadableLoginsAtRoute(pool, input) <= 1
-		}
-	}
-	if !outsideWriteIsLoginOnlyRepeatWithCount(input, m, diffs, soleLogin, integrations.AppClockNow(mockDb, time.Now())) {
+	now := integrations.AppClockNow(mockDb, time.Now())
+	// Check whether diffs could possibly qualify as a login-only repeat BEFORE
+	// scanning the route pool for distinct unreadable logins (avoids O(N^2)
+	// pool walks on non-login misses).
+	if !outsideWriteIsLoginOnlyRepeatWithCount(input, m, diffs, true, now) {
 		return "", false
+	}
+	if pool != nil && (len(m.Noise) == 0 || !mockNoiseCoversLoginField(m, diffs)) {
+		if !outsideWriteIsLoginOnlyRepeatWithCount(input, m, diffs, false, now) {
+			if countDistinctUnreadableLoginsAtRoute(pool, input) > 1 {
+				return "", false
+			}
+		}
 	}
 	return firstLoginDiffField(diffs), true
 }
@@ -1767,7 +1863,19 @@ func (h *HTTP) allowOutsideChangedValueForMockWithPoolAndDataFree(
 	dataFree := isHTTPDataFreeWrite(input, m) || shapeDataFree
 	inGap := isOutsideCallInGap(mockDb)
 	if isReadOnlyHTTPInput(input) || isReadOnlyHTTPMock(m) {
-		return h.outsideDiffsAllowedForReadInGapWithMemo(ctx, mockDb, input, live, m, n, pool, readMemo)
+		if inGap {
+			return h.outsideDiffsAllowedForReadInGapWithMemo(ctx, mockDb, input, live, m, n, pool, readMemo)
+		}
+		if diffs := strictDiff(ctx, input, live, m, n); hasClockDateDiff(mockDb, m, diffs) && hasNonClockNonEphemeralReadDiff(mockDb, m, diffs) {
+			return false
+		}
+		if h.outsideDiffsAllowedForReadInGapWithMemo(ctx, mockDb, input, live, m, n, pool, readMemo) {
+			return true
+		}
+		return h.allowOutsideChangedValueForMockPrechecked(
+			ctx, mockDb, input, live, m, n, servedTracker, h.oneLoginCITrackerFor(mockDb),
+			inGap, enforceSingleValueRule, false, false, readMemo,
+		)
 	}
 	if diffs := strictDiff(ctx, input, live, m, n); httpWriteDiffDisallowed(ctx, mockDb, input, m, diffs, shapeDataFree) {
 		return false

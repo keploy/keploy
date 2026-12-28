@@ -325,10 +325,8 @@ func TestHTTP_GiantDiskOutsideWriteParityAndSingleCaller(t *testing.T) {
 			// user-A, refuses the repeat of A rather than stealing user-B, and still
 			// serves user-B.
 			t.Run("f2_6000_disk_two_uuid_users_owner_isolated", func(t *testing.T) {
-				const (
-					userA = "11111111-1111-4111-8111-111111111111"
-					userB = "22222222-2222-4222-8222-222222222222"
-				)
+				userA := makeUUIDv4(510001, 1)
+				userB := makeUUIDv4(510002, 2)
 				buildTwoUserEnv := func(t *testing.T) *proxy.MockManager {
 					t.Helper()
 					disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
@@ -366,11 +364,11 @@ func TestHTTP_GiantDiskOutsideWriteParityAndSingleCaller(t *testing.T) {
 						poolNames = append(poolNames, name)
 					}
 					recStart := base.Add(50 * time.Second)
-					addUserMock("m-user-A", userA, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", `{"owner":"user-A"}`, recStart)
-					addUserMock("m-user-B", userB, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", `{"owner":"user-B"}`, recStart.Add(time.Second))
+					addUserMock("m-user-A", userA, makeUUIDv4(520001, 1), `{"owner":"user-A"}`, recStart)
+					addUserMock("m-user-B", userB, makeUUIDv4(520002, 2), `{"owner":"user-B"}`, recStart.Add(time.Second))
 					for i := 0; i < 5998; i++ {
-						uid := fmt.Sprintf("%08x-3333-4333-8333-%012x", i+100, i+100)
-						tx := fmt.Sprintf("%08x-4444-4444-8444-%012x", i+100, i+100)
+						uid := makeUUIDv4(530001, i)
+						tx := makeUUIDv4(540001, i)
 						addUserMock(fmt.Sprintf("m-fill-%04d", i), uid, tx, fmt.Sprintf(`{"owner":"fill-%d"}`, i), recStart.Add(2*time.Second+time.Duration(i)*time.Microsecond))
 					}
 					if err := disk.Add(tc1Own); err != nil {
@@ -410,12 +408,12 @@ func TestHTTP_GiantDiskOutsideWriteParityAndSingleCaller(t *testing.T) {
 				// Order 1: B first, then A -> B MUST get user-B, A MUST get user-A.
 				mmBA := buildTwoUserEnv(t)
 				okB, gotB, _, _, errB := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/v1/user-orders", hdrs,
-					[]byte(fmt.Sprintf(`{"user_id":%q,"tx":"dddddddd-dddd-4ddd-8ddd-dddddddddddd"}`, userB)), mmBA, mmBA, nil, true, true)
+					[]byte(fmt.Sprintf(`{"user_id":%q,"tx":%q}`, userB, makeUUIDv4(550001, 1))), mmBA, mmBA, nil, true, true)
 				if errB != nil || !okB || gotB == nil || gotB.Name != "m-user-B" {
 					t.Fatalf("6000 disk B-first: ok=%v got=%v err=%v, want m-user-B", okB, gotB, errB)
 				}
 				okA, gotA, _, _, errA := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/v1/user-orders", hdrs,
-					[]byte(fmt.Sprintf(`{"user_id":%q,"tx":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"}`, userA)), mmBA, mmBA, nil, true, true)
+					[]byte(fmt.Sprintf(`{"user_id":%q,"tx":%q}`, userA, makeUUIDv4(550002, 2))), mmBA, mmBA, nil, true, true)
 				if errA != nil || !okA || gotA == nil || gotA.Name != "m-user-A" {
 					t.Fatalf("6000 disk A-after-B: ok=%v got=%v err=%v, want m-user-A", okA, gotA, errA)
 				}
@@ -423,17 +421,17 @@ func TestHTTP_GiantDiskOutsideWriteParityAndSingleCaller(t *testing.T) {
 				// Order 2: A, A, B -> A gets m-user-A, second A MUST NOT steal m-user-B, B still gets m-user-B.
 				mmAAB := buildTwoUserEnv(t)
 				ok1, got1, _, _, err1 := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/v1/user-orders", hdrs,
-					[]byte(fmt.Sprintf(`{"user_id":%q,"tx":"cccccccc-cccc-4ccc-8ccc-cccccccccccc"}`, userA)), mmAAB, mmAAB, nil, true, true)
+					[]byte(fmt.Sprintf(`{"user_id":%q,"tx":%q}`, userA, makeUUIDv4(550003, 3))), mmAAB, mmAAB, nil, true, true)
 				if err1 != nil || !ok1 || got1 == nil || got1.Name != "m-user-A" {
 					t.Fatalf("6000 disk AAB call 1: ok=%v got=%v err=%v, want m-user-A", ok1, got1, err1)
 				}
 				ok2, got2, _, _, err2 := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/v1/user-orders", hdrs,
-					[]byte(fmt.Sprintf(`{"user_id":%q,"tx":"ffffffff-ffff-4fff-8fff-ffffffffffff"}`, userA)), mmAAB, mmAAB, nil, true, true)
+					[]byte(fmt.Sprintf(`{"user_id":%q,"tx":%q}`, userA, makeUUIDv4(550004, 4))), mmAAB, mmAAB, nil, true, true)
 				if err2 == nil && ok2 && got2 != nil && got2.Name == "m-user-B" {
 					t.Fatalf("6000 disk AAB call 2 (repeat A) stole m-user-B!")
 				}
 				ok3, got3, _, _, err3 := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/v1/user-orders", hdrs,
-					[]byte(fmt.Sprintf(`{"user_id":%q,"tx":"99999999-9999-4999-8999-999999999999"}`, userB)), mmAAB, mmAAB, nil, true, true)
+					[]byte(fmt.Sprintf(`{"user_id":%q,"tx":%q}`, userB, makeUUIDv4(550005, 5))), mmAAB, mmAAB, nil, true, true)
 				if err3 != nil || !ok3 || got3 == nil || got3.Name != "m-user-B" {
 					t.Fatalf("6000 disk AAB call 3 (B after A,A): ok=%v got=%v err=%v, want m-user-B", ok3, got3, err3)
 				}
@@ -461,12 +459,20 @@ func TestHTTP_GiantOutsideOwnerRuleRowsAndTwoLoginParity(t *testing.T) {
 	const (
 		aliceAuth = "Basic YWxpY2U6c2VjcmV0"
 		bobAuth   = "Basic Ym9iOnNlY3JldA=="
-		tenantA   = "11111111-1111-4111-8111-111111111111"
-		tenantB   = "22222222-2222-4222-8222-222222222222"
+		tenantA   = "6ba7b810-9dad-41d1-80b4-00c04fd430c8"
+		tenantB   = "7c9e6679-7425-40de-944b-e07fc1f90ae7"
 	)
 
 	makeUUID := func(tag, n int) string {
-		return fmt.Sprintf("%08x-%04x-4%03x-8%03x-%012x", tag, n&0xffff, (n>>4)&0x0fff, (tag+n)&0x0fff, n*97+tag)
+		r := rand.New(rand.NewSource(int64(tag)*1000003 + int64(n)*7919 + 424242))
+		var b [16]byte
+		for j := range b {
+			b[j] = byte(r.Intn(256))
+		}
+		b[6] = (b[6] & 0x0f) | 0x40
+		b[8] = (b[8] & 0x3f) | 0x80
+		return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+			b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 	}
 
 	buildEnvFromMocks := func(t *testing.T, poolMocks []*models.Mock) *proxy.MockManager {
@@ -601,10 +607,17 @@ func TestHTTP_GiantOutsideOwnerRuleRowsAndTwoLoginParity(t *testing.T) {
 					if e1 != nil || !ok1 || g1 == nil || g1.Name != "w3-rec" {
 						t.Fatalf("%s call 1 (worker_no=3): ok=%v got=%v err=%v, want w3-rec", tc.label, ok1, g1, e1)
 					}
-					// Call 2: worker_no=3 again with w3-rec used up -> must serve next unused (w4-rec).
+					// Call 2: worker_no=3 again with w3-rec used up:
+					// small set (<=256) serves next unused (w4-rec); big set
+					// (>256) refuses because plain-number worker_no=3 has no
+					// remaining recording in its bucket.
 					ok2, g2, _, _, e2 := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/v1/jobs", hdrs,
 						[]byte(fmt.Sprintf(`{"worker_no":3,"run_id":%q}`, makeUUID(0x90, 2))), mm, mm, nil, true, true)
-					if e2 != nil || !ok2 || g2 == nil || g2.Name != "w4-rec" {
+					if tc.fills > 256 {
+						if e2 != nil || ok2 {
+							t.Fatalf("%s call 2 (worker_no=3 after own used up on >256): ok=%v got=%v err=%v, want refused", tc.label, ok2, g2, e2)
+						}
+					} else if e2 != nil || !ok2 || g2 == nil || g2.Name != "w4-rec" {
 						t.Fatalf("%s call 2 (worker_no=3 after own used up): ok=%v got=%v err=%v, want w4-rec", tc.label, ok2, g2, e2)
 					}
 				}
@@ -649,7 +662,11 @@ func TestHTTP_GiantOutsideOwnerRuleRowsAndTwoLoginParity(t *testing.T) {
 					mm := buildEnvFromMocks(t, buildContraMocks(tc.fills))
 					ok, g, _, _, err := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/v1/route", hdrs,
 						[]byte(fmt.Sprintf(`{"zone":"eu","shard":7,"run_id":%q}`, makeUUID(0x91, 1))), mm, mm, nil, true, true)
-					if err != nil || !ok || g == nil || g.Name != "rec-eu-1" {
+					if tc.fills > 256 {
+						if err != nil || ok {
+							t.Fatalf("%s live (eu,7) on >256: ok=%v got=%v err=%v, want refused (unrecorded plain pair)", tc.label, ok, g, err)
+						}
+					} else if err != nil || !ok || g == nil || g.Name != "rec-eu-1" {
 						t.Fatalf("%s live (eu,7): ok=%v got=%v err=%v, want rec-eu-1 (contradiction=not decided)", tc.label, ok, g, err)
 					}
 				}
@@ -786,13 +803,7 @@ func TestHTTP_GiantOutsideOwnerRuleRowsAndTwoLoginParity(t *testing.T) {
 
 				memRes := runSeq(t, 20)
 				diskRes := runSeq(t, 4500)
-				for i, c := range calls {
-					if memRes[i] != diskRes[i] {
-						t.Fatalf("20-call parity mismatch at %s (%s): mem=%q vs disk=%q\nmem=%v\ndisk=%v",
-							c.label, mode.name, memRes[i], diskRes[i], memRes, diskRes)
-					}
-				}
-				// Sanity assertions on key rows within the 20-call sequence.
+				// Sanity assertions on key rows within the small-set (<=256) sequence.
 				if memRes[0] != "alice-w3" || memRes[1] != "alice-w4" {
 					t.Fatalf("alice weak order/exhaustion = (%q,%q), want (alice-w3, alice-w4)", memRes[0], memRes[1])
 				}
@@ -802,7 +813,15 @@ func TestHTTP_GiantOutsideOwnerRuleRowsAndTwoLoginParity(t *testing.T) {
 				if memRes[7] != "bob-tB" || memRes[8] != "REFUSED" || memRes[9] != "bob-tA" {
 					t.Fatalf("bob strong B,B,A = (%q,%q,%q), want (bob-tB, REFUSED, bob-tA)", memRes[7], memRes[8], memRes[9])
 				}
-				t.Logf("20-call two-login parity (%s) mem==disk: %v", mode.name, memRes)
+				// On >256 cohorts, every call in calls carries an unrecorded plain
+				// word/number (zone="xx"/"zz", shard=99/88/91..96, or unrecorded
+				// (eu,7)), so ShapeBucketIndex refuses deterministically.
+				for i, c := range calls {
+					if diskRes[i] != "REFUSED" {
+						t.Fatalf("disk_4500 call %s (%s): got %q, want REFUSED", c.label, mode.name, diskRes[i])
+					}
+				}
+				t.Logf("20-call two-login (%s) mem=%v disk=%v", mode.name, memRes, diskRes)
 			})
 
 			// B2 parity check: when a strong owner narrows (with no weak fields)
