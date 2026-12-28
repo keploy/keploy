@@ -461,6 +461,7 @@ func TestGeneric_SharedOutsidePauseGuard_AllFourRowsTDSAndConcurrent(t *testing.
 		mm1.SetExactMatching(true)
 		mm1.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
 		seedGenericPauseSchedule(mm1, baseTS, []time.Duration{10 * time.Second}, 10*time.Second)
+		seedRecordedAllForTest(mm1, []*models.Mock{t1Own, mTime})
 		mm1.SetMocksWithWindow([]*models.Mock{t1Own}, []*models.Mock{mTime}, models.BaseTime, baseTS.Add(time.Hour))
 		mm1.ServeExactTest("test-1", []*models.Mock{t1Own})
 		mm1.ServeExactPool("after-test-1", []string{mTime.Name})
@@ -481,6 +482,7 @@ func TestGeneric_SharedOutsidePauseGuard_AllFourRowsTDSAndConcurrent(t *testing.
 		mm2.SetExactMatching(true)
 		mm2.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
 		seedGenericPauseSchedule(mm2, baseTS, []time.Duration{10 * time.Second}, 10*time.Second)
+		seedRecordedAllForTest(mm2, []*models.Mock{t1Own, mGuid})
 		mm2.SetMocksWithWindow([]*models.Mock{t1Own}, []*models.Mock{mGuid}, models.BaseTime, baseTS.Add(time.Hour))
 		mm2.ServeExactTest("test-1", []*models.Mock{t1Own})
 		mm2.ServeExactPool("after-test-1", []string{mGuid.Name})
@@ -537,6 +539,7 @@ func TestGeneric_SharedOutsidePauseGuard_AllFourRowsTDSAndConcurrent(t *testing.
 		mm.SetExactMatching(true)
 		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
 		seedGenericPauseSchedule(mm, baseTS, []time.Duration{10 * time.Second}, 10*time.Second)
+		seedRecordedAllForTest(mm, []*models.Mock{t1Own, m1, m2})
 		mm.SetMocksWithWindow([]*models.Mock{t1Own}, []*models.Mock{m1, m2}, models.BaseTime, baseTS.Add(time.Hour))
 		mm.ServeExactPool(models.PoolKeyNone, []string{m1.Name, m2.Name})
 
@@ -669,6 +672,7 @@ func TestGeneric_SharedOutsidePauseGuard_AllFourRowsTDSAndConcurrent(t *testing.
 			mm.SetExactMatching(true)
 			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
 			seedGenericPauseSchedule(mm, baseTS, []time.Duration{10 * time.Second}, 10*time.Second)
+			seedRecordedAllForTest(mm, append([]*models.Mock{t1Own}, pool...))
 			mm.SetMocksWithWindow([]*models.Mock{t1Own}, pool, models.BaseTime, baseTS.Add(time.Hour))
 			mm.ServeExactPool(models.PoolKeyNone, names)
 
@@ -685,6 +689,7 @@ func TestGeneric_SharedOutsidePauseGuard_AllFourRowsTDSAndConcurrent(t *testing.
 			mm.ServeExactPool("after-test-1", names)
 
 			if hbFirst {
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow.Add(12 * time.Second), true })
 				// (e) Heartbeats first in Pause 1, then 3 inserts: MUST serve 101, 102, REFUSE 3rd.
 				for i := 1; i <= 2; i++ {
 					if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkTDSBatch(hbSQL(liveNow.Add(time.Duration(10+i) * time.Second).Format(time.RFC3339)))}, mm); err != nil || !ok {
@@ -706,6 +711,7 @@ func TestGeneric_SharedOutsidePauseGuard_AllFourRowsTDSAndConcurrent(t *testing.
 			}
 
 			// (a)-(d) Insert first in Pause 1, then 3 heartbeats: ALL MUST serve!
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow.Add(22 * time.Second), true })
 			ok1, resp1, err1 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkTDSBatch(insSQL("9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"))}, mm)
 			if err1 != nil || !ok1 || decodeGenericRespData(t, resp1) != string(tdsRowID(101)) {
 				t.Fatalf("insert 1 expected id 101, got ok=%v err=%v", ok1, err1)
@@ -757,6 +763,7 @@ func TestGeneric_SharedOutsidePauseGuard_AllFourRowsTDSAndConcurrent(t *testing.
 			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
 			seedGenericPauseSchedule(mm, baseTS, []time.Duration{10 * time.Second}, 10*time.Second)
 			names := []string{hb1.Name, hb2.Name, ord1.Name, ord2.Name}
+			seedRecordedAllForTest(mm, []*models.Mock{t1Own, hb1, hb2, ord1, ord2})
 			mm.SetMocksWithWindow([]*models.Mock{t1Own}, []*models.Mock{hb1, hb2, ord1, ord2}, models.BaseTime, baseTS.Add(time.Hour))
 			mm.ServeExactPool(models.PoolKeyNone, names)
 
@@ -767,6 +774,7 @@ func TestGeneric_SharedOutsidePauseGuard_AllFourRowsTDSAndConcurrent(t *testing.
 			}
 			mm.ServeExactTest("test-1", []*models.Mock{t1Own})
 			mm.ServeExactPool("after-test-1", names)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow.Add(32 * time.Second), true })
 
 			// Data-bearing UPDATE [dbo].[Orders] first -> serves 21, then 3 heartbeats on UPDATE [dbo].[Workers] MUST ALL serve!
 			if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkTDSBatch(ordersSQL("9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"))}, mm); err != nil || !ok || decodeGenericRespData(t, resp) != string(tdsRowID(21)) {
@@ -912,6 +920,7 @@ func TestGeneric_SharedOutsidePauseGuard_AllFourRowsTDSAndConcurrent(t *testing.
 			mm.SetExactMatching(true)
 			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
 			seedGenericPauseSchedule(mm, baseTS, []time.Duration{10 * time.Second}, 10*time.Second)
+			seedRecordedAllForTest(mm, append([]*models.Mock{t1Own}, pool...))
 			mm.SetMocksWithWindow([]*models.Mock{t1Own}, pool, models.BaseTime, baseTS.Add(time.Hour))
 			mm.ServeExactPool(models.PoolKeyNone, names)
 
@@ -928,6 +937,7 @@ func TestGeneric_SharedOutsidePauseGuard_AllFourRowsTDSAndConcurrent(t *testing.
 			mm.ServeExactPool("after-test-1", names)
 
 			if hbFirst {
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow.Add(12 * time.Second), true })
 				for i := 1; i <= 2; i++ {
 					if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkCall(hbStmt, liveNow.Add(time.Duration(10+i)*time.Second), 7)}, mm); err != nil || !ok {
 						t.Fatalf("hbFirst rpc heartbeat %d failed: ok=%v err=%v", i, ok, err)
@@ -948,6 +958,7 @@ func TestGeneric_SharedOutsidePauseGuard_AllFourRowsTDSAndConcurrent(t *testing.
 			}
 
 			// Insert first in Pause 1, then 3 heartbeats MUST ALL serve the heartbeat response!
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow.Add(32 * time.Second), true })
 			ok1, resp1, err1 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkCall(insStmt, liveNow.Add(20*time.Second), 7)}, mm)
 			if err1 != nil || !ok1 || decodeGenericRespData(t, resp1) != string(mkSpPrepExecHandleResp(11, 101, true)) {
 				t.Fatalf("rpc insert 1 expected id 101, got ok=%v err=%v", ok1, err1)
@@ -1151,9 +1162,9 @@ func TestGeneric_SharedOutsidePauseGuard_AllFourRowsTDSAndConcurrent(t *testing.
 				}
 				return mkCand2TDSMultiPacket(0x01, utf16, 4096)
 			}
-			recID := "11111111-1111-4111-8111-111111111111"
-			live1 := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
-			live2 := "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+			recID := "9f3c7e1a-4b2d-48e5-9c10-7a6b5d4e3f21"
+			live1 := "e4a1b8c2-7d3f-49a6-8b5e-1c2d3e4f5a60"
+			live2 := "7c9e6679-7425-40de-944b-e07fc1f90ae7"
 			mkIns := func(id string) []byte {
 				return mkBatch(fmt.Sprintf("EXEC sp_executesql N'INSERT INTO [dbo].[Jobs] ([Id], [State]) VALUES (@0, ''queued'')', N'@0 uniqueidentifier', @0 = '%s'", id))
 			}
@@ -1173,6 +1184,7 @@ func TestGeneric_SharedOutsidePauseGuard_AllFourRowsTDSAndConcurrent(t *testing.
 					t.Cleanup(mm.Close)
 					mm.SetExactMatching(true)
 					seedGenericPauseSchedule(mm, baseTS, []time.Duration{8 * time.Second}, 5*time.Second)
+					seedRecordedAllForTest(mm, append([]*models.Mock{t1Own}, pool...))
 					mm.SetMocksWithWindow([]*models.Mock{t1Own}, pool, models.BaseTime, baseTS.Add(time.Hour))
 					if phase == "startup" {
 						mm.ServeExactPool(models.PoolKeyNone, names)

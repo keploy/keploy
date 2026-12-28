@@ -546,7 +546,7 @@ func TestSQLServer_Chgval_CV20OK_ReceiptOnly_10Pauses_GapAndOpenTest(t *testing.
 	for p := 0; p < 10; p++ {
 		pauseBase := windows[p].End.Add(2 * time.Second)
 		for q := 101; q <= 120; q++ {
-			payload := fmt.Sprintf(`{"worker":"%s","qty":%d}`, workers[p], q)
+			payload := fmt.Sprintf(`{"worker":"%s","req_id":"550e8400-e29b-41d4-a716-%06d%06d"}`, workers[p], p+1, q)
 			decl := fmt.Sprintf("@p1 nvarchar(%d)", len(payload))
 			req := buildTDSPauseRPC(stmt, decl, []string{"@p1"}, []string{payload})
 			m := mkFinalReviewBinMock(
@@ -577,6 +577,7 @@ func TestSQLServer_Chgval_CV20OK_ReceiptOnly_10Pauses_GapAndOpenTest(t *testing.
 			mm.SetExactMatching(true)
 			mm.SetAppClock(func(time.Time) (time.Time, bool) { return time.Now().UTC(), true })
 			mm.SeedRecordedWindows(windows)
+			seedRecordedAllForTest(mm, all)
 			mm.SetMocksWithWindow(nil, all, models.BaseTime, models.BaseTime)
 
 			for p := 0; p < 10; p++ {
@@ -585,7 +586,7 @@ func TestSQLServer_Chgval_CV20OK_ReceiptOnly_10Pauses_GapAndOpenTest(t *testing.
 				if exactGapPool {
 					mm.ServeExactPool(models.PoolKeyNone, poolNames)
 				}
-				livePayload := fmt.Sprintf(`{"worker":"%s","qty":90299}`, workers[p])
+				livePayload := fmt.Sprintf(`{"worker":"%s","req_id":"7c9e6679-7425-40de-944b-%012d"}`, workers[p], 90200+p)
 				liveDecl := fmt.Sprintf("@p1 nvarchar(%d)", len(livePayload))
 				liveReq := buildTDSPauseRPC(stmt, liveDecl, []string{"@p1"}, []string{livePayload})
 				ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{liveReq}, mm)

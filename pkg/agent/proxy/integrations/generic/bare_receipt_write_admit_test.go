@@ -3,6 +3,8 @@ package generic_test
 import (
 	"context"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -39,6 +41,7 @@ func setupGenericBareReceiptEnv(
 	mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, pool, models.BaseTime, baseTS.Add(time.Hour))
 	mm.ServeExactTest("test-1", []*models.Mock{t1Own})
 	if openTest {
+		mm.ServeExactBackground(models.RecordedWithS12Routing, poolNames, nil)
 		mm.ServeExactTest("test-2", []*models.Mock{t2Own})
 	} else {
 		mm.ServeExactPool("after-test-1", poolNames)
@@ -172,7 +175,9 @@ func TestGenericBareReceiptWriteAdmit_EightKindsControlsAndSQLServerUnchanged(t 
 		}
 	}
 
-	// SQL Server (TDS) bare receipts MUST stay unchanged (confirmed in both states).
+	// SQL Server (TDS) bare-receipt writes obey the shared admit list after
+	// app start: never-recorded plain numbers and order-N codes refuse while
+	// UUID + today writes stay confirmed in both states.
 	mkTDSSQLBatch := func(sqlText string) []byte {
 		utf16 := make([]byte, 0, len(sqlText)*2)
 		for _, r := range sqlText {
@@ -188,20 +193,29 @@ func TestGenericBareReceiptWriteAdmit_EightKindsControlsAndSQLServerUnchanged(t 
 		name    string
 		recSQL  string
 		liveSQL string
+		wantOK  bool
 	}{
 		{
-			name:    "order_n",
+			name:    "order_n_refused",
 			recSQL:  "INSERT INTO dbo.orders (order_code, created_day) VALUES (N'order-1500001', N'2026-12-27')",
 			liveSQL: "INSERT INTO dbo.orders (order_code, created_day) VALUES (N'order-8900100', N'2026-12-28')",
+			wantOK:  false,
 		},
 		{
-			name:    "plain_number",
+			name:    "plain_number_refused",
 			recSQL:  "INSERT INTO dbo.orders (order_id, created_day) VALUES (1500001, N'2026-12-27')",
 			liveSQL: "INSERT INTO dbo.orders (order_id, created_day) VALUES (8900100, N'2026-12-28')",
+			wantOK:  false,
+		},
+		{
+			name:    "uuid_today_admitted",
+			recSQL:  "INSERT INTO dbo.orders (order_id, created_day) VALUES (N'9d8f4a2e-6c31-4b5e-8a72-1f9e3c5b7d01', N'2026-12-27')",
+			liveSQL: "INSERT INTO dbo.orders (order_id, created_day) VALUES (N'7c1e9b4a-3f52-4d68-9e21-5a8c4f2b6e39', N'2026-12-28')",
+			wantOK:  true,
 		},
 	} {
 		for _, st := range states {
-			t.Run(fmt.Sprintf("tds_unchanged/%s/%s", tdsCase.name, st.name), func(t *testing.T) {
+			t.Run(fmt.Sprintf("tds_admit/%s/%s", tdsCase.name, st.name), func(t *testing.T) {
 				recPkt := mkTDSSQLBatch(tdsCase.recSQL)
 				livePkt := mkTDSSQLBatch(tdsCase.liveSQL)
 				pool := []*models.Mock{
@@ -210,8 +224,101 @@ func TestGenericBareReceiptWriteAdmit_EightKindsControlsAndSQLServerUnchanged(t 
 				}
 				mm := setupGenericBareReceiptEnv(t, recTS, recTS.Add(24*time.Hour), pool, st.openTest)
 				ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{livePkt}, mm)
-				if err != nil || !ok {
-					t.Fatalf("SQL Server TDS bare receipt MUST stay confirmed, got ok=%v err=%v", ok, err)
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if ok != tdsCase.wantOK {
+					t.Fatalf("SQL Server TDS bare receipt %s/%s: got ok=%v, want %v", tdsCase.name, st.name, ok, tdsCase.wantOK)
+				}
+			})
+		}
+	}
+
+	// Exact INSERT INTO log_tbl(id) SELECT @p1 WHERE '<day>' = @p2 RPC form:
+	// never-recorded plain INT @p1=8900100 MUST refuse in both gap and open
+	// across both small (2 mocks) and giant (300 mocks, O(1)) pools, while
+	// UUID + today stays confirmed.
+	mkLogTblIntRPC := func(id int64, day string) []byte {
+		stmt := fmt.Sprintf("INSERT INTO log_tbl(id) SELECT @p1 WHERE '%s' = @p2", day)
+		allHdr := make([]byte, 22)
+		allHdr[0] = 22
+		allHdr[4] = 18
+		allHdr[8] = 2
+		allHdr[18] = 1
+		encStr := func(name, v string) []byte {
+			var b []byte
+			b = append(b, byte(len(name)))
+			for _, r := range name {
+				b = append(b, byte(r), byte(r>>8))
+			}
+			b = append(b, 0x00, 0xE7)
+			blen := len(v) * 2
+			b = append(b, byte(blen), byte(blen>>8), 0x09, 0x04, 0xD0, 0x00, 0x34, byte(blen), byte(blen>>8))
+			for _, r := range v {
+				b = append(b, byte(r), byte(r>>8))
+			}
+			return b
+		}
+		encInt := func(name string, v int64) []byte {
+			var b []byte
+			b = append(b, byte(len(name)))
+			for _, r := range name {
+				b = append(b, byte(r), byte(r>>8))
+			}
+			b = append(b, 0x00, 0x26, 0x08, 0x08)
+			for shift := 0; shift < 64; shift += 8 {
+				b = append(b, byte(v>>shift))
+			}
+			return b
+		}
+		var body []byte
+		body = append(body, allHdr...)
+		body = append(body, 0xFF, 0xFF, 10, 0x00, 0x00, 0x00)
+		body = append(body, encStr("", stmt)...)
+		body = append(body, encStr("", "@p1 bigint,@p2 nvarchar(4000)")...)
+		body = append(body, encInt("@p1", id)...)
+		body = append(body, encStr("@p2", day)...)
+		hdr := []byte{0x03, 0x01, byte((8 + len(body)) >> 8), byte(8 + len(body)), 0x00, 0x00, 0x01, 0x00}
+		return append(hdr, body...)
+	}
+	for _, poolSize := range []int{2, 300} {
+		for _, st := range states {
+			t.Run(fmt.Sprintf("tds_log_tbl_int_rpc/n=%d/%s", poolSize, st.name), func(t *testing.T) {
+				pool := make([]*models.Mock, 0, poolSize)
+				for i := 0; i < poolSize; i++ {
+					ts := recTS.Add(22*time.Second + time.Duration(i)*time.Millisecond)
+					if i == 0 {
+						ts = recTS.Add(2 * time.Second)
+					}
+					pool = append(pool, mkFinalReviewBinMock(
+						fmt.Sprintf("log-int-%03d", i),
+						mkLogTblIntRPC(int64(1500001+i%50), "2026-12-27"),
+						tdsDone,
+						ts,
+						models.LifetimeSession,
+					))
+				}
+				mm := setupGenericBareReceiptEnv(t, recTS, recTS.Add(24*time.Hour), pool, st.openTest)
+				livePkt := mkLogTblIntRPC(8900100, "2026-12-28")
+				generic.ResetCandidateVisitCounterForTest(true)
+				defer generic.ResetCandidateVisitCounterForTest(false)
+				ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{livePkt}, mm)
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if ok {
+					t.Fatalf("INSERT INTO log_tbl(id) SELECT @p1 WHERE day=@p2 with never-recorded INT 8900100 MUST refuse (pool=%d %s)", poolSize, st.name)
+				}
+				if poolSize >= 256 {
+					maxVisits := int64(2)
+					if st.openTest {
+						// open_test checks only the constant-size own-test
+						// slice (0 visits into the 300-mock giant bucket).
+						maxVisits = 12
+					}
+					if visits := generic.CandidateVisitCountForTest(); visits > maxVisits {
+						t.Fatalf("giant bucket plain-INT refusal visited %d candidates (want <= %d O(1))", visits, maxVisits)
+					}
 				}
 			})
 		}
@@ -303,4 +410,230 @@ func TestGenericBareReceiptWriteAdmit_EightKindsControlsAndSQLServerUnchanged(t 
 			t.Fatalf("unhydrated IndexIncomplete bare-receipt write MUST fail closed, got %q", decodeGenericRespData(t, resp))
 		}
 	})
+}
+
+// TestTDS_OneDigitIDBesideDate_LookedUpAsIDFirst_NotWeekday verifies that a
+// 1-digit SQL Server ID beside a calendar date is looked up as a plain ID
+// first, never promoted to ShapeBucketSlotUnsafe or misjudged as a weekday.
+func TestTDS_OneDigitIDBesideDate_LookedUpAsIDFirst_NotWeekday(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	// Recorded Monday 2026-12-28; replayed Tuesday 2026-12-29.
+	recTS := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	liveNow := recTS.Add(24 * time.Hour)
+
+	mkUnnamedRPC := func(idStr, day string) []byte {
+		sqlText := fmt.Sprintf("SELECT value FROM users WHERE '%s' = @p1 AND '%s' = @p2", idStr, day)
+		return buildTDSPauseRPC(sqlText, "@p1 nvarchar(4000),@p2 nvarchar(4000)", []string{"@p1", "@p2"}, []string{idStr, day})
+	}
+	mkNamedRPC := func(idStr, day string) []byte {
+		sqlText := "SELECT value FROM users WHERE id = @p1 AND day = @p2"
+		return buildTDSPauseRPC(sqlText, "@p1 nvarchar(4000),@p2 nvarchar(4000)", []string{"@p1", "@p2"}, []string{idStr, day})
+	}
+
+	variants := []struct {
+		name  string
+		mkPkt func(idStr, day string) []byte
+	}{
+		{name: "unnamed_positional", mkPkt: mkUnnamedRPC},
+		{name: "named_id_col", mkPkt: mkNamedRPC},
+	}
+	for _, v := range variants {
+		for _, poolSize := range []int{24, 300} {
+			for _, openTest := range []bool{false, true} {
+				state := "between_tests"
+				if openTest {
+					state = "open_test"
+				}
+				t.Run(fmt.Sprintf("%s/n=%d/%s", v.name, poolSize, state), func(t *testing.T) {
+					pool := make([]*models.Mock, 0, poolSize)
+					ids := []string{"1", "2", "5"}
+					for i := 0; i < poolSize; i++ {
+						idStr := fmt.Sprintf("%d", 100+i)
+						if i < len(ids) {
+							idStr = ids[i]
+						}
+						pool = append(pool, mkFinalReviewBinMock(
+							fmt.Sprintf("u-%03d", i),
+							v.mkPkt(idStr, "2026-12-28"),
+							[]byte("row-"+idStr),
+							recTS.Add(22*time.Second+time.Duration(i)*time.Millisecond),
+							models.LifetimeSession,
+						))
+					}
+					mm := setupGenericBareReceiptEnv(t, recTS, liveNow, pool, openTest)
+
+					// Live id=2 on Tuesday 2026-12-29 MUST return row-2 (NEVER row-1 via Mon->Tue weekday).
+					ok2, resp2, err2 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{v.mkPkt("2", "2026-12-29")}, mm)
+					if err2 != nil || !ok2 || decodeGenericRespData(t, resp2) != "row-2" {
+						t.Fatalf("id=2 beside date MUST return row-2, got ok=%v err=%v resp=%q", ok2, err2, decodeGenericRespData(t, resp2))
+					}
+					// Live id=5 on Tuesday 2026-12-29 MUST return row-5 (NEVER refused as impossible weekday).
+					ok5, resp5, err5 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{v.mkPkt("5", "2026-12-29")}, mm)
+					if err5 != nil || !ok5 || decodeGenericRespData(t, resp5) != "row-5" {
+						t.Fatalf("id=5 beside date MUST return row-5, got ok=%v err=%v resp=%q", ok5, err5, decodeGenericRespData(t, resp5))
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestGenericAppStart_NewWordAndDigitWriteAnswered_LockStillRefused verifies
+// that at app start (BeforeFirstTest=true, >=16 recs), ordinary writes with a
+// new word ("gamma") or 1-digit ID ("3") beside a date answer from unused
+// startup recordings instead of hard-refusing on NeverRecorded.
+func TestGenericAppStart_NewWordAndDigitWriteAnswered_LockStillRefused(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	recTS := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	liveNow := recTS.Add(24 * time.Hour)
+
+	t1Own := mkFinalReviewBinMock("t1-own", []byte("GET /t1"), []byte("t1"), recTS.Add(15*time.Second), models.LifetimePerTest)
+	boot := make([]*models.Mock, 0, 20)
+	for i := 0; i < 10; i++ {
+		word := "alpha"
+		if i%2 == 1 {
+			word = "beta"
+		}
+		boot = append(boot, mkGenericPauseTextMock(
+			fmt.Sprintf("boot-word-%02d", i),
+			fmt.Sprintf("WRITE cfg %s 2026-12-27\n", word),
+			"OK\n",
+			recTS.Add(time.Duration(i+1)*100*time.Millisecond),
+			nil,
+		))
+	}
+	for i := 0; i < 10; i++ {
+		d := "1"
+		if i%2 == 1 {
+			d = "2"
+		}
+		boot = append(boot, mkGenericPauseTextMock(
+			fmt.Sprintf("boot-num-%02d", i),
+			fmt.Sprintf("WRITE num %s 2026-12-27\n", d),
+			"OK\n",
+			recTS.Add(2*time.Second+time.Duration(i+1)*100*time.Millisecond),
+			nil,
+		))
+	}
+	names := make([]string, len(boot))
+	for i, m := range boot {
+		names[i] = m.Name
+	}
+
+	mm := proxy.NewMockManager(nil, nil, logger)
+	t.Cleanup(mm.Close)
+	mm.SetExactMatching(true)
+	mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+	seedGenericPauseSchedule(mm, recTS, []time.Duration{10 * time.Second}, 10*time.Second)
+	all := append([]*models.Mock{t1Own}, boot...)
+	seedRecordedAllForTest(mm, all)
+	mm.SetMocksWithWindow([]*models.Mock{t1Own}, boot, models.BaseTime, recTS.Add(time.Hour))
+	mm.ServeExactPool("startup", names)
+
+	if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("WRITE cfg gamma 2026-12-28\n")}, mm); err != nil || !ok {
+		t.Fatalf("app-start ordinary write with new word gamma MUST answer, got ok=%v err=%v resp=%q", ok, err, decodeGenericRespData(t, resp))
+	}
+	if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("WRITE num 3 2026-12-28\n")}, mm); err != nil || !ok {
+		t.Fatalf("app-start ordinary write with new 1-digit 3 MUST answer, got ok=%v err=%v resp=%q", ok, err, decodeGenericRespData(t, resp))
+	}
+}
+
+// TestSQLServer_80TestMadeRowsBeforeFirstPause_GapRead1And200Callers verifies
+// that 80 test-made SQL Server rows recorded inside test-1 in front of the
+// first pause row are excluded by fixed-fact IsHidden before entering the
+// outside-only ShapeBucketIndex, so between-tests reads answer from the pause
+// row for both 1 caller and 200 concurrent callers without burning MaxLooks.
+func TestSQLServer_80TestMadeRowsBeforeFirstPause_GapRead1And200Callers(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	recTS := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	liveNow := recTS.Add(24 * time.Hour)
+
+	mkReadRPC := func(idStr, day string) []byte {
+		return buildTDSPauseRPC(
+			"SELECT value FROM own WHERE id = @p1 AND day = @p2",
+			"@p1 nvarchar(4000),@p2 nvarchar(4000)",
+			[]string{"@p1", "@p2"},
+			[]string{idStr, day},
+		)
+	}
+
+	for _, outsideCount := range []int{200, 260} {
+		t.Run(fmt.Sprintf("in_test_80_plus_outside_%d", outsideCount), func(t *testing.T) {
+			inTest := make([]*models.Mock, 0, 80)
+			for i := 0; i < 80; i++ {
+				m := mkFinalReviewBinMock(
+					fmt.Sprintf("t1-read-%03d", i),
+					mkReadRPC("1500001", "2026-12-27"),
+					[]byte("in-test-wrong"),
+					recTS.Add(11*time.Second+time.Duration(i)*time.Millisecond),
+					models.LifetimePerTest,
+				)
+				m.TestModeInfo.IsFiltered = true
+				inTest = append(inTest, m)
+			}
+			outside := make([]*models.Mock, 0, outsideCount)
+			outsideNames := make([]string, 0, outsideCount)
+			for i := 0; i < outsideCount; i++ {
+				idStr := "1500001"
+				if (outsideCount > 256 && i >= 70) || (outsideCount <= 256 && i > 0) {
+					idStr = fmt.Sprintf("%d", 1500001+i)
+				}
+				nm := fmt.Sprintf("pause-read-%03d", i)
+				outside = append(outside, mkFinalReviewBinMock(
+					nm,
+					mkReadRPC(idStr, "2026-12-27"),
+					[]byte("own-"+idStr),
+					recTS.Add(22*time.Second+time.Duration(i)*time.Millisecond),
+					models.LifetimeSession,
+				))
+				outsideNames = append(outsideNames, nm)
+			}
+			allRecs := make([]*models.Mock, 0, len(inTest)+len(outside))
+			allRecs = append(allRecs, inTest...)
+			allRecs = append(allRecs, outside...)
+
+			mm := proxy.NewMockManager(nil, nil, logger)
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+			seedGenericPauseSchedule(mm, recTS, []time.Duration{10 * time.Second, 30 * time.Second}, 10*time.Second)
+			seedRecordedAllForTest(mm, allRecs)
+			mm.SetMocksWithWindow(inTest, outside, models.BaseTime, recTS.Add(time.Hour))
+			mm.ServeExactTest("test-1", inTest)
+			mm.ServeExactPool("after-test-1", outsideNames)
+
+			livePkt := mkReadRPC("1500001", "2026-12-28")
+			ok1, resp1, err1 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{livePkt}, mm)
+			if err1 != nil || !ok1 || decodeGenericRespData(t, resp1) != "own-1500001" {
+				t.Fatalf("1 caller after 80 test-made rows MUST answer own-1500001, got ok=%v err=%v resp=%q", ok1, err1, decodeGenericRespData(t, resp1))
+			}
+
+			const callers = 200
+			var answered atomic.Int64
+			var wrong atomic.Int64
+			var wg sync.WaitGroup
+			wg.Add(callers)
+			for i := 0; i < callers; i++ {
+				go func() {
+					defer wg.Done()
+					ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{livePkt}, mm)
+					if err != nil || !ok {
+						return
+					}
+					if decodeGenericRespData(t, resp) != "own-1500001" {
+						wrong.Add(1)
+						return
+					}
+					answered.Add(1)
+				}()
+			}
+			wg.Wait()
+			if answered.Load() != callers || wrong.Load() != 0 {
+				t.Fatalf("200 concurrent callers after 80 test-made rows: answered=%d/%d wrong=%d", answered.Load(), callers, wrong.Load())
+			}
+		})
+	}
 }

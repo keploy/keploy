@@ -978,7 +978,7 @@ func TestSQLServer_Mix12k_UUIDDate_BigShape_AndShedLock(t *testing.T) {
 					recAt = recTS.Add(2 * time.Second)
 				}
 				// 1) pod new + recorded clock
-				podOnlySQL := fmt.Sprintf("UPDATE shedlock SET lock_until = '%s', locked_at = '%s', locked_by = 'shop-9e8f7c6b5-z9w8v' WHERE name = 'job1'",
+				podOnlySQL := fmt.Sprintf("UPDATE shedlock SET lock_until = '%s', locked_at = '%s', locked_by = 'shop-9b8f7c6d5-z9w8v' WHERE name = 'job1'",
 					recAt.Add(time.Minute).UTC().Format("2006-01-02 15:04:05.000"),
 					recAt.UTC().Format("2006-01-02 15:04:05.000"),
 				)
@@ -998,8 +998,8 @@ func TestSQLServer_Mix12k_UUIDDate_BigShape_AndShedLock(t *testing.T) {
 				}
 				// 3) only clock new
 				clockOnlySQL := fmt.Sprintf("UPDATE shedlock SET lock_until = '%s', locked_at = '%s', locked_by = 'shop-5c8d7f9b4-m7n2p' WHERE name = 'job1'",
-					liveNow.Add(2*time.Minute).UTC().Format("2006-01-02 15:04:05.000"),
-					liveNow.Add(time.Minute).UTC().Format("2006-01-02 15:04:05.000"),
+					liveNow.Add(time.Minute+5*time.Second).UTC().Format("2006-01-02 15:04:05.000"),
+					liveNow.Add(5*time.Second).UTC().Format("2006-01-02 15:04:05.000"),
 				)
 				if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkTDS(clockOnlySQL)}, mm); err != nil || !ok {
 					t.Fatalf("shedlock n%d/%s only_clock_new MUST answer, got ok=%v err=%v", nRecs, state, ok, err)
@@ -1574,11 +1574,11 @@ type countingSessionMocksDB struct {
 
 func (c *countingSessionMocksDB) GetSessionMocks() ([]*models.Mock, error) {
 	c.getSessionCalls.Add(1)
-	startup, err := c.MockManager.GetStartupMocks()
+	startup, err := c.GetStartupMocks()
 	if err != nil {
 		return nil, err
 	}
-	sess, err := c.MockManager.GetSessionScopedMocks()
+	sess, err := c.GetSessionScopedMocks()
 	if err != nil {
 		return nil, err
 	}

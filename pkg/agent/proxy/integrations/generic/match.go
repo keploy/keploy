@@ -594,7 +594,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						matched = pickPauseBucket(snap.unkeyedFiltered, 2)
 					}
 				}
-				if matched == nil && !outsideClockDate && isReadReq() && (len(snap.unfiltered) >= genericShapeBucketMinPool || len(snap.filtered) >= genericShapeBucketMinPool) {
+				if matched == nil && !outsideClockDate && isReadReq() && !genericShapeBucketRAMTooSmall(mockDb, len(snap.unfiltered)+len(snap.filtered)) {
 					if !dynBaseOptsReady {
 						dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
 						dynBaseOptsReady = true
@@ -728,7 +728,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 			// recordings on every call in 2k-10k test sets. Bypassed on retry
 			// (attempt > 0) after any refused consume so a refused consume
 			// always re-reads the store fresh.
-			if attempt == 0 && !outside && !integrations.OutsideTestView(mockDb) && genericStoreViewKept(mockDb) {
+			if exact && attempt == 0 && !outside && !integrations.OutsideTestView(mockDb) && genericStoreViewKept(mockDb) {
 				if gen, hasGen := integrations.StagingGenerationOf(mockDb, models.GENERIC); hasGen && gen != 0 && integrations.KeptGeneration(gen) {
 					if echo, _, snapScopeKey, _ := getGenericDynamicEcho(mockDb); echo != nil {
 						snap, snapErr := echo.getOrBuildStagedSnapshot(ctx, mockDb, snapScopeKey, gen)
@@ -1383,7 +1383,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 												}
 												if !claimedOK {
 													markRefused(&refused, bgMatched)
-													if snap.nonExact && snapRetries < maxNonExactSnapRetries {
+													if snapRetries < maxNonExactSnapRetries {
 														snapRetries++
 														attempt = 0
 													}
@@ -1407,7 +1407,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 														snap.markGone(bgMatched)
 													}
 													markRefused(&refused, bgMatched)
-													if snap.nonExact && snapRetries < maxNonExactSnapRetries {
+													if snapRetries < maxNonExactSnapRetries {
 														snapRetries++
 														attempt = 0
 													} else if !snap.nonExact {
@@ -1431,7 +1431,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 									}
 								} else if fb < len(snap.bgUnf) {
 									openReadRefused := false
-									if isReadReq() && !outside && !integrations.OutsideTestView(mockDb) && !mockReplay && len(snap.bgUnf) >= genericShapeBucketMinPool {
+									if isReadReq() && !outside && !integrations.OutsideTestView(mockDb) && !mockReplay && !genericShapeBucketRAMTooSmall(mockDb, len(snap.bgUnf)) {
 										if total := totalBytes(reqBuff); total > 0 && total <= maxGenericDynamicValBytes {
 											liveRaw := joinChunksBounded(reqBuff, total)
 											presentOnly := isTDSReadPacketBuf(reqBuff) && hasOpenTestPresentPauseSchedule(mockDb)
@@ -1452,20 +1452,14 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 													return false
 												}
 												repeatableCand := isGenericRepeatableBgRead(cand, true, genericOutsideMockBelongsToNoTest(mockDb, cand))
-												if repeatableCand && wasBgMockServed(mockDb, cand) {
-													return true
-												}
 												if !tryClaimOutsideServedOnDB(mockDb, cand) {
-													return repeatableCand
+													return false
 												}
 												upd := *cand
 												upd.TestModeInfo.IsFiltered = false
 												upd.TestModeInfo.SortOrder = pkg.GetNextSortNum()
 												if !consumeGenericMock(serving, mockDb, cand, &upd, useOutsidePool, false) {
 													unclaimOutsideServedOnDB(mockDb, cand)
-													if repeatableCand {
-														return true
-													}
 													echo.invalidateStagedSnapshot(snapScopeKey, gen)
 													return false
 												}
@@ -1484,35 +1478,27 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 														return false, nil, err
 													}
 													repeatableBgRead := isGenericRepeatableBgRead(chosenRead, true, genericOutsideMockBelongsToNoTest(mockDb, chosenRead))
-													if !repeatableBgRead || !wasBgMockServed(mockDb, chosenRead) {
-														if !tryClaimOutsideServedOnDB(mockDb, chosenRead) {
-															if !repeatableBgRead {
-																markRefused(&refused, chosenRead)
-																if snap.nonExact && snapRetries < maxNonExactSnapRetries {
-																	snapRetries++
-																	attempt = 0
-																}
-																continue
-															}
-														} else {
-															updatedRead := *chosenRead
-															updatedRead.TestModeInfo.IsFiltered = false
-															updatedRead.TestModeInfo.SortOrder = pkg.GetNextSortNum()
-															if !consumeGenericMock(serving, mockDb, chosenRead, &updatedRead, useOutsidePool, false) {
-																unclaimOutsideServedOnDB(mockDb, chosenRead)
-																if !repeatableBgRead {
-																	echo.invalidateStagedSnapshot(snapScopeKey, gen)
-																	markRefused(&refused, chosenRead)
-																	continue
-																}
-															} else {
-																if !repeatableBgRead && shouldMarkBgGoneInSnap(mockDb, chosenRead) {
-																	snap.markGone(chosenRead)
-																}
-																noteGenericBgServed(logger, mockDb, chosenRead)
-															}
+													if !tryClaimOutsideServedOnDB(mockDb, chosenRead) {
+														markRefused(&refused, chosenRead)
+														if snap.nonExact && snapRetries < maxNonExactSnapRetries {
+															snapRetries++
+															attempt = 0
 														}
+														continue
 													}
+													updatedRead := *chosenRead
+													updatedRead.TestModeInfo.IsFiltered = false
+													updatedRead.TestModeInfo.SortOrder = pkg.GetNextSortNum()
+													if !consumeGenericMock(serving, mockDb, chosenRead, &updatedRead, useOutsidePool, false) {
+														unclaimOutsideServedOnDB(mockDb, chosenRead)
+														echo.invalidateStagedSnapshot(snapScopeKey, gen)
+														markRefused(&refused, chosenRead)
+														continue
+													}
+													if !repeatableBgRead && shouldMarkBgGoneInSnap(mockDb, chosenRead) {
+														snap.markGone(chosenRead)
+													}
+													noteGenericBgServed(logger, mockDb, chosenRead)
 												}
 												finalizeOpenTestOutsideReadServe(ctx, logger, mockDb, reqBuff, chosenRead, shapeKeyRead, markSecondLookRead)
 												return true, respRead, nil
@@ -2465,7 +2451,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						}
 					} else if len(bgUnfiltered) > 0 {
 						openReadRefused := false
-						if isReadReq() && !outside && !integrations.OutsideTestView(mockDb) && !mockReplay && len(bgUnfiltered) >= genericShapeBucketMinPool {
+						if isReadReq() && !outside && !integrations.OutsideTestView(mockDb) && !mockReplay && !genericShapeBucketRAMTooSmall(mockDb, len(bgUnfiltered)) {
 							if total := totalBytes(reqBuff); total > 0 && total <= maxGenericDynamicValBytes {
 								liveRaw := joinChunksBounded(reqBuff, total)
 								presentOnly := isTDSReadPacketBuf(reqBuff) && hasOpenTestPresentPauseSchedule(mockDb)
@@ -2825,7 +2811,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 				}
 				if !mockReplay && lastDoorCand == nil {
 					ldBg := bgDoorUnfiltered
-					if isReadReq() && !lastDoorHandshake && len(ldBg) >= genericShapeBucketMinPool &&
+					if isReadReq() && !lastDoorHandshake && !genericShapeBucketRAMTooSmall(mockDb, len(ldBg)) &&
 						tryGenericShapeBucketReadCanFastRefuse(ctx, mockDb, reqBuff, liveRawLD, dynBaseOpts, "ldread", ldBg) {
 						ldBg = nil
 					}

@@ -437,9 +437,8 @@ func matchOutsideChangedWriteHomogeneousFast(
 
 	atAppStart := genericIsAtAppStart(mockDb, inOpenTest)
 	shapeReceiptOnly := genericShapeIsReceiptOnly(echo, echoEpoch, liveShapeKey, shapeCands)
-	isTDSWrite := isTDSOutsideWritePacket(liveRaw)
 	isBrokerWrite := isGenericOutsideBrokerProtocolWrite(liveRaw)
-	enforceBareReceiptAdmit := !isTDSWrite && !isBrokerWrite && !isGenericOutsideHandshakeOrLogin(liveRaw)
+	enforceBareReceiptAdmit := !isBrokerWrite && !isGenericOutsideHandshakeOrLogin(liveRaw)
 	isLockShape := isGenericOrTDSLockShape(liveRaw)
 	if res.verdict.refusedTDSWhereKey {
 		return nil, false, true, false, nil, genericDynamicScopeKey{}, false
@@ -517,7 +516,7 @@ func matchOutsideChangedWriteHomogeneousFast(
 		if !groupFits && refusedPlainNumber && !dec.AnswersHasData && !shapeReceiptOnly {
 			return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 		}
-		if enforceBareReceiptAdmit && !groupFits && !dec.AnswersHasData && shapeReceiptOnly {
+		if enforceBareReceiptAdmit && !groupFits && !dec.AnswersHasData && (!atAppStart || isLockShape) && shapeReceiptOnly {
 			return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 		}
 		chosen := dec.Mock
@@ -567,7 +566,7 @@ func matchOutsideChangedWriteHomogeneousFast(
 		if refusedPlainNumber && !dec.AnswersHasData && !shapeReceiptOnly {
 			return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 		}
-		if enforceBareReceiptAdmit && !groupFits && !dec.AnswersHasData && shapeReceiptOnly {
+		if enforceBareReceiptAdmit && !groupFits && !dec.AnswersHasData && (!atAppStart || isLockShape) && shapeReceiptOnly {
 			return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 		}
 		if groupFits {
@@ -583,7 +582,7 @@ func matchOutsideChangedWriteHomogeneousFast(
 				}
 			}
 		}
-		if !enforceBareReceiptAdmit && !dec.AnswersHasData {
+		if (!enforceBareReceiptAdmit || (atAppStart && !isLockShape)) && !dec.AnswersHasData {
 			if !inOpenTest && integrations.OutsideTestView(mockDb) {
 				return nil, false, false, false, nil, genericDynamicScopeKey{}, false
 			}
@@ -684,7 +683,7 @@ func matchOutsideChangedWriteHomogeneousFast(
 			}
 			return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 		}
-		return nil, false, enforceBareReceiptAdmit && shapeReceiptOnly && !dec.AnswersHasData, false, nil, genericDynamicScopeKey{}, false
+		return nil, false, enforceBareReceiptAdmit && (!atAppStart || isLockShape) && shapeReceiptOnly && !dec.AnswersHasData, false, nil, genericDynamicScopeKey{}, false
 	default:
 		return nil, false, false, false, nil, genericDynamicScopeKey{}, false
 	}

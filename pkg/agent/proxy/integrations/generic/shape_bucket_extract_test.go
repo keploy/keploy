@@ -922,7 +922,7 @@ func TestGenericAndTDS_ShapeBucket_EverydayWrite_UUIDPlusDate(t *testing.T) {
 	bg := make([]*models.Mock, poolN)
 	bgNames := make([]string, poolN)
 	for i := 0; i < poolN; i++ {
-		u := fmt.Sprintf("aaaaaaaa-1111-4111-8111-%012d", i)
+		u := fmt.Sprintf("9f3c7e1a-4b2d-48e5-9c10-7a6b5d4e%04x", i+1)
 		req := buildTDSPauseRPC(
 			"INSERT INTO orders (id, created_at, amount) VALUES (@p1, @p2, @p3)",
 			"@p1 nvarchar(64),@p2 nvarchar(32),@p3 nvarchar(32)",
@@ -943,6 +943,7 @@ func TestGenericAndTDS_ShapeBucket_EverydayWrite_UUIDPlusDate(t *testing.T) {
 	mm.SetExactMatching(true)
 	mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveDay, true })
 	mm.SeedRecordedWindows(windows)
+	seedRecordedAllForTest(mm, append([]*models.Mock{t1Own, t2Own}, bg...))
 	mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, bg, models.BaseTime, liveDay.Add(time.Hour))
 	mm.ServeExactTest("test-1", []*models.Mock{t1Own})
 	mm.ServeExactPool("after-test-1", bgNames)
@@ -952,7 +953,7 @@ func TestGenericAndTDS_ShapeBucket_EverydayWrite_UUIDPlusDate(t *testing.T) {
 		"INSERT INTO orders (id, created_at, amount) VALUES (@p1, @p2, @p3)",
 		"@p1 nvarchar(64),@p2 nvarchar(32),@p3 nvarchar(32)",
 		[]string{"@p1", "@p2", "@p3"},
-		[]string{"bbbbbbbb-1111-4111-8111-000000000001", "2026-12-28", "100"},
+		[]string{"e4a1b8c2-7d3f-49a6-8b5e-1c2d3e4f5a61", "2026-12-28", "100"},
 	)
 	ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{liveOK}, mm)
 	if err != nil || !ok {
@@ -964,7 +965,7 @@ func TestGenericAndTDS_ShapeBucket_EverydayWrite_UUIDPlusDate(t *testing.T) {
 		"INSERT INTO orders (id, created_at, amount) VALUES (@p1, @p2, @p3)",
 		"@p1 nvarchar(64),@p2 nvarchar(32),@p3 nvarchar(32)",
 		[]string{"@p1", "@p2", "@p3"},
-		[]string{"bbbbbbbb-1111-4111-8111-000000000002", "2026-12-28", "999"},
+		[]string{"e4a1b8c2-7d3f-49a6-8b5e-1c2d3e4f5a62", "2026-12-28", "999"},
 	)
 	okBad, _, errBad := generic.FuzzyMatchForTest(ctx, logger, [][]byte{liveBad}, mm)
 	if errBad != nil {
@@ -1311,7 +1312,7 @@ func TestGenericAndTDS_ShapeBucket_PositiveListAndCrossPause(t *testing.T) {
 		bgNames := make([]string, poolN)
 		for i := 0; i < poolN; i++ {
 			nm := fmt.Sprintf("bday-%d", i)
-			u := fmt.Sprintf("aaaaaaaa-2222-4222-8222-%012d", i)
+			u := fmt.Sprintf("550e8400-e29b-41d4-a716-44665544%04x", i+1)
 			req := buildTDSPauseRPC(
 				"INSERT INTO profiles (id, birth_date, created_at) VALUES (@p1, @p2, @p3)",
 				"@p1 nvarchar(64),@p2 nvarchar(32),@p3 nvarchar(32)",
@@ -1326,6 +1327,7 @@ func TestGenericAndTDS_ShapeBucket_PositiveListAndCrossPause(t *testing.T) {
 		mm.SetExactMatching(true)
 		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveDay, true })
 		mm.SeedRecordedWindows(windows)
+		seedRecordedAllForTest(mm, append([]*models.Mock{t1Own, t2Own}, bg...))
 		mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, bg, models.BaseTime, liveDay.Add(time.Hour))
 		mm.ServeExactTest("test-1", []*models.Mock{t1Own})
 		mm.ServeExactPool("after-test-1", bgNames)
@@ -1334,7 +1336,7 @@ func TestGenericAndTDS_ShapeBucket_PositiveListAndCrossPause(t *testing.T) {
 			"INSERT INTO profiles (id, birth_date, created_at) VALUES (@p1, @p2, @p3)",
 			"@p1 nvarchar(64),@p2 nvarchar(32),@p3 nvarchar(32)",
 			[]string{"@p1", "@p2", "@p3"},
-			[]string{"bbbbbbbb-2222-4222-8222-000000000001", "1990-05-14", "2026-12-28"},
+			[]string{"7c9e6679-7425-40de-944b-e07fc1f90ae1", "1990-05-14", "2026-12-28"},
 		)
 		okSame, _, errSame := generic.FuzzyMatchForTest(ctx, logger, [][]byte{sameBirth}, mm)
 		if errSame != nil || !okSame {
@@ -1344,7 +1346,7 @@ func TestGenericAndTDS_ShapeBucket_PositiveListAndCrossPause(t *testing.T) {
 			"INSERT INTO profiles (id, birth_date, created_at) VALUES (@p1, @p2, @p3)",
 			"@p1 nvarchar(64),@p2 nvarchar(32),@p3 nvarchar(32)",
 			[]string{"@p1", "@p2", "@p3"},
-			[]string{"bbbbbbbb-2222-4222-8222-000000000002", "1991-06-20", "2026-12-28"},
+			[]string{"7c9e6679-7425-40de-944b-e07fc1f90ae2", "1991-06-20", "2026-12-28"},
 		)
 		okDiff, _, errDiff := generic.FuzzyMatchForTest(ctx, logger, [][]byte{diffBirth}, mm)
 		if errDiff != nil {
@@ -1366,7 +1368,7 @@ func TestGenericAndTDS_ShapeBucket_PositiveListAndCrossPause(t *testing.T) {
 			"INSERT INTO cross_pause (id, created_at) VALUES (@p1, @p2)",
 			"@p1 nvarchar(64),@p2 nvarchar(32)",
 			[]string{"@p1", "@p2"},
-			[]string{"aaaaaaaa-3333-4333-8333-000000000001", "2026-12-27"},
+			[]string{"9f3c7e1a-4b2d-48e5-9c10-7a6b5d4e3f21", "2026-12-27"},
 		)
 		bg = append(bg, makeTDSGenericMock("cp-p0-0", reqP0, tdsReceipt, recDay.Add(2*time.Second), meta, models.LifetimeSession))
 		bgNames = append(bgNames, "cp-p0-0")
@@ -1381,6 +1383,7 @@ func TestGenericAndTDS_ShapeBucket_PositiveListAndCrossPause(t *testing.T) {
 		mm.SetExactMatching(true)
 		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveDay, true })
 		mm.SeedRecordedWindows(windows)
+		seedRecordedAllForTest(mm, append([]*models.Mock{t1Own, t2Own}, bg...))
 		mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, bg, models.BaseTime, liveDay.Add(time.Hour))
 		mm.ServeExactTest("test-1", []*models.Mock{t1Own})
 		mm.ServeExactPool("after-test-1", bgNames)
@@ -1389,7 +1392,7 @@ func TestGenericAndTDS_ShapeBucket_PositiveListAndCrossPause(t *testing.T) {
 			"INSERT INTO cross_pause (id, created_at) VALUES (@p1, @p2)",
 			"@p1 nvarchar(64),@p2 nvarchar(32)",
 			[]string{"@p1", "@p2"},
-			[]string{"bbbbbbbb-3333-4333-8333-000000000002", "2026-12-28"},
+			[]string{"e4a1b8c2-7d3f-49a6-8b5e-1c2d3e4f5a60", "2026-12-28"},
 		)
 		okCP, _, errCP := generic.FuzzyMatchForTest(ctx, logger, [][]byte{liveP1}, mm)
 		if errCP != nil || !okCP {

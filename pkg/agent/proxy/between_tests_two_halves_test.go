@@ -250,8 +250,8 @@ func TestBetweenTestsTwoHalves_HTTP11AndGenericSameAnswer(t *testing.T) {
 			t2Own := makeGenericOutsideReceiptMock("gen-t2", "SELECT 2", "ROW-2", base.Add(32*time.Second))
 			t2Own.TestModeInfo.IsFiltered = true
 			t2Own.TestModeInfo.Lifetime = models.LifetimePerTest
-			rec1 := makeGenericOutsideReceiptMock("gen-rcpt-1", "INSERT INTO audit VALUES ('11111111-1111-4111-8111-111111111111')", "OK", base.Add(20*time.Second))
-			rec2 := makeGenericOutsideReceiptMock("gen-rcpt-2", "INSERT INTO audit VALUES ('22222222-2222-4222-8222-222222222222')", "OK", base.Add(21*time.Second))
+			rec1 := makeGenericOutsideReceiptMock("gen-rcpt-1", "INSERT INTO audit VALUES ('9f3c7e1a-4b2d-48e5-9c10-7a6b5d4e3f21')", "OK", base.Add(20*time.Second))
+			rec2 := makeGenericOutsideReceiptMock("gen-rcpt-2", "INSERT INTO audit VALUES ('550e8400-e29b-41d4-a716-446655440000')", "OK", base.Add(21*time.Second))
 
 			mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
 			t.Cleanup(mm.Close)
@@ -259,6 +259,16 @@ func TestBetweenTestsTwoHalves_HTTP11AndGenericSameAnswer(t *testing.T) {
 			mm.ResetForReplaySession()
 			mm.ArmSetFence()
 			mm.SeedRecordedWindows(windows)
+			allRec := []*models.Mock{t1Own, t2Own, rec1, rec2}
+			mm.SetRecordedAll(func(visit func(string, func() (*models.Mock, error)) bool) error {
+				for _, rec := range allRec {
+					r := rec
+					if !visit(r.Name, func() (*models.Mock, error) { return r, nil }) {
+						break
+					}
+				}
+				return nil
+			})
 			mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, []*models.Mock{rec1, rec2}, models.BaseTime, base.Add(time.Hour))
 			tr := learn.NewTracker()
 
@@ -273,7 +283,7 @@ func TestBetweenTestsTwoHalves_HTTP11AndGenericSameAnswer(t *testing.T) {
 				mm.LearnBoundary(tr, (*learn.Tracker).BeginAwaiting)
 			}
 
-			miss := genericServe(t, mm, "INSERT INTO audit VALUES ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa')")
+			miss := genericServe(t, mm, "INSERT INTO audit VALUES ('e4a1b8c2-7d3f-49a6-8b5e-1c2d3e4f5a60')")
 			return miss == nil
 		}
 

@@ -1737,6 +1737,7 @@ func matchTDSParamOrNumber(sess *dynamicMatchSession, fieldName, recVal, liveVal
 	if hasSQLText && !hasRealCol && isTDSSQLNumericLiteral(recVal) && isTDSSQLNumericLiteral(liveVal) &&
 		isUnnamedPlainNumberAllowed(sess, recVal, liveVal) {
 		sess.usedUnnamedPlainNumber = true
+		sess.noteBareReceiptScalarDiff(fieldName, recVal, liveVal)
 		return sess.markUnclear(fieldName, "tds_unnamed_num")
 	}
 	v := matchTDSBoundParamValue(sess, fieldName, recVal, liveVal)
@@ -1751,6 +1752,7 @@ func matchTDSParamOrNumber(sess *dynamicMatchSession, fieldName, recVal, liveVal
 		}
 	}
 	if v.isRefused() && v.fromUnclearWrite && isTDSPrefixedRandomCodePair(recVal, liveVal, sess.opts) {
+		sess.noteBareReceiptScalarDiff(fieldName, recVal, liveVal)
 		return sess.markUnclear(fieldName, "prefixed_random_code_unclear")
 	}
 	if v.isRefused() && hasSQLText && isTDSSQLNumericLiteral(recVal) && isTDSSQLNumericLiteral(liveVal) {

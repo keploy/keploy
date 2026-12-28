@@ -77,6 +77,9 @@ func newSharedWriteScanKeptMockDB(
 	}
 }
 
+func (db *sharedWriteScanKeptMockDB) DynamicValKnownValue(string) bool    { return false }
+func (db *sharedWriteScanKeptMockDB) DynamicValRecordedValue(string) bool { return false }
+
 func (db *sharedWriteScanKeptMockDB) GetFilteredMocks() ([]*models.Mock, error) {
 	db.mu.RLock()
 	defer db.mu.RUnlock()
@@ -633,7 +636,7 @@ func TestOpenTestMSSQLReceipt_200ConcurrentCallers_SingleSharedScanSurvivesServe
 		{TestCase: "test-1", Start: t0, End: t0.Add(10 * time.Second)},
 		{TestCase: "test-2", Start: t0.Add(30 * time.Second), End: t0.Add(40 * time.Second)},
 	})
-	tdsInsert := buildSharedScanTDSBatch("INSERT INTO events (id) VALUES (1600001)")
+	tdsInsert := buildSharedScanTDSBatch("INSERT INTO events (id) VALUES (N'550e8400-e29b-41d4-a716-446655440000')")
 	tdsReceipt := buildTDSReceiptDoneOnlyResp()
 
 	own := []*models.Mock{
@@ -661,7 +664,7 @@ func TestOpenTestMSSQLReceipt_200ConcurrentCallers_SingleSharedScanSurvivesServe
 		go func(id int) {
 			defer wg.Done()
 			<-startGate
-			req := buildSharedScanTDSBatch(fmt.Sprintf("INSERT INTO events (id) VALUES (%d)", 8900100+id))
+			req := buildSharedScanTDSBatch(fmt.Sprintf("INSERT INTO events (id) VALUES (N'7c9e6679-7425-40de-944b-a1b2c3d4%04x')", 1+id))
 			ok, _, err := fuzzyMatchWithMode(context.Background(), logger, [][]byte{req}, db, mode)
 			if err != nil {
 				t.Errorf("caller %d err: %v", id, err)

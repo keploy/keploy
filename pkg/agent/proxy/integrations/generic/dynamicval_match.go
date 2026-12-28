@@ -5994,8 +5994,7 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 		}
 		if !liveIsHandshake && isGenericOutsideWriteRequest(db, reqBuffs) && !res.exactLiteral && !markedOnly &&
 			(integrations.InBackground(db, mock.Name) || genericOutsideMockBelongsToNoTest(db, mock)) {
-			enforceAdmit := !isTDSOutsideWritePacket(liveRawForID) &&
-				!isGenericOutsideBrokerProtocolWrite(liveRawForID) &&
+			enforceAdmit := !isGenericOutsideBrokerProtocolWrite(liveRawForID) &&
 				!isGenericOutsideHandshakeOrLogin(liveRawForID)
 			if genericOutsideWriteRefusesCandidate(enforceAdmit, false, genericMockIsBareReceipt(mock), mock, res) {
 				return false, false
@@ -8233,6 +8232,27 @@ func (s *dynamicMatchSession) bareReceiptScalarAdmitted(fieldName, recVal, liveV
 	}
 	if recVal != "" && liveVal != "" && s.checkExistingBinding(recVal, liveVal) == bindingMatched {
 		return true
+	}
+	// Unwrap matching symmetric outer SQL syntax punctuation (e.g. ('<uuid>'),
+	// N'<val>') without stripping prefixes like "req-" or "order-".
+	for len(recVal) >= 2 && len(liveVal) >= 2 {
+		r0, r1 := recVal[0], recVal[len(recVal)-1]
+		l0, l1 := liveVal[0], liveVal[len(liveVal)-1]
+		if len(recVal) >= 3 && len(liveVal) >= 3 &&
+			(r0 == 'N' || r0 == 'n') && recVal[1] == '\'' && r1 == '\'' &&
+			(l0 == 'N' || l0 == 'n') && liveVal[1] == '\'' && l1 == '\'' {
+			recVal = recVal[2 : len(recVal)-1]
+			liveVal = liveVal[2 : len(liveVal)-1]
+			continue
+		}
+		if (r0 == '(' && r1 == ')' && l0 == '(' && l1 == ')') ||
+			(r0 == '\'' && r1 == '\'' && l0 == '\'' && l1 == '\'') ||
+			(r0 == '"' && r1 == '"' && l0 == '"' && l1 == '"') {
+			recVal = recVal[1 : len(recVal)-1]
+			liveVal = liveVal[1 : len(liveVal)-1]
+			continue
+		}
+		break
 	}
 	opts := s.opts
 	qualField := fieldName
