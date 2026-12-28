@@ -1,6 +1,7 @@
 package integrations
 
 import (
+	"bytes"
 	"strings"
 	"time"
 
@@ -349,11 +350,11 @@ func IsRecordingUsed(db MockMemDb, mk *models.Mock) bool {
 	return false
 }
 
-// toLowerASCIIBuf writes the ASCII-lowercased form of s into dst and returns
-// the resulting slice without heap allocation when len(s) <= len(dst).
-func toLowerASCIIBuf(dst []byte, s string) (string, bool) {
+// toLowerASCIIBytes writes the ASCII-lowercased form of s into dst and returns
+// the resulting subslice with zero heap allocations when len(s) <= len(dst).
+func toLowerASCIIBytes(dst []byte, s string) ([]byte, bool) {
 	if len(s) == 0 || len(s) > len(dst) {
-		return "", false
+		return nil, false
 	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
@@ -362,7 +363,7 @@ func toLowerASCIIBuf(dst []byte, s string) (string, bool) {
 		}
 		dst[i] = c
 	}
-	return string(dst[:len(s)]), true
+	return dst[:len(s)], true
 }
 
 func trimSQLTableIdent(raw string) string {
@@ -386,17 +387,17 @@ func trimSQLTableIdent(raw string) string {
 func IsUnambiguousLockTableName(table string) bool {
 	trimmed := trimSQLTableIdent(table)
 	var buf [64]byte
-	t, ok := toLowerASCIIBuf(buf[:], trimmed)
+	t, ok := toLowerASCIIBytes(buf[:], trimmed)
 	if !ok {
 		return false
 	}
-	switch t {
+	switch string(t) {
 	case "shedlock", "shedlocks", "shed_lock", "shed_locks":
 		return true
 	}
-	return strings.HasPrefix(t, "qrtz_") ||
-		strings.HasPrefix(t, "quartz_") ||
-		strings.Contains(t, "shedlock")
+	return bytes.HasPrefix(t, []byte("qrtz_")) ||
+		bytes.HasPrefix(t, []byte("quartz_")) ||
+		bytes.Contains(t, []byte("shedlock"))
 }
 
 // IsCandidateLockTableName reports whether table is a candidate distributed
@@ -410,11 +411,11 @@ func IsCandidateLockTableName(table string) bool {
 	}
 	trimmed := trimSQLTableIdent(table)
 	var buf [64]byte
-	t, ok := toLowerASCIIBuf(buf[:], trimmed)
+	t, ok := toLowerASCIIBytes(buf[:], trimmed)
 	if !ok {
 		return false
 	}
-	switch t {
+	switch string(t) {
 	case "distributed_lock", "distributed_locks",
 		"job_lock", "job_locks",
 		"scheduler_lock", "scheduler_locks",
@@ -425,18 +426,18 @@ func IsCandidateLockTableName(table string) bool {
 		"locks", "leases":
 		return true
 	}
-	return strings.HasSuffix(t, "_locks") ||
-		strings.HasSuffix(t, "_lock") ||
-		strings.HasSuffix(t, "_leases") ||
-		strings.HasSuffix(t, "_lease")
+	return bytes.HasSuffix(t, []byte("_locks")) ||
+		bytes.HasSuffix(t, []byte("_lock")) ||
+		bytes.HasSuffix(t, []byte("_leases")) ||
+		bytes.HasSuffix(t, []byte("_lease"))
 }
 
 func isASCIIIdentChar(c byte) bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
 }
 
-func isLockOwnerOrTimeToken(tok string) bool {
-	switch tok {
+func isLockOwnerOrTimeToken(tok []byte) bool {
+	switch string(tok) {
 	// Unambiguous distributed-lock / lease owner fields.
 	case "locked_by", "lockedby",
 		"lock_owner", "lockowner",
@@ -510,7 +511,7 @@ func HasLockOwnerOrTimeField(text string) bool {
 			}
 			buf[j] = c
 		}
-		if isLockOwnerOrTimeToken(string(buf[:l])) {
+		if isLockOwnerOrTimeToken(buf[:l]) {
 			return true
 		}
 	}
@@ -535,21 +536,21 @@ func IsLockNameField(field string) bool {
 		return false
 	}
 	var buf [64]byte
-	low, ok := toLowerASCIIBuf(buf[:], s)
+	low, ok := toLowerASCIIBytes(buf[:], s)
 	if !ok {
 		return false
 	}
 	// Path-segment form produced by HTTP/HTTP2 path matchers (e.g. "path.locks").
-	switch low {
+	switch string(low) {
 	case "path.locks", "path.lock", "path.leases", "path.lease", "path.shedlock", "path.shedlocks":
 		return true
 	}
 	leaf := low
-	if dot := strings.LastIndexAny(low, "./"); dot >= 0 && dot+1 < len(low) {
+	if dot := bytes.LastIndexAny(low, "./"); dot >= 0 && dot+1 < len(low) {
 		leaf = low[dot+1:]
 	}
-	leaf = strings.Trim(leaf, "\"`' ")
-	switch leaf {
+	leaf = bytes.Trim(leaf, "\"`' ")
+	switch string(leaf) {
 	case "name",
 		"lock_name", "lockname",
 		"lock_id", "lockid",
@@ -689,11 +690,11 @@ func httpPathLockTier(rawURL string) uint8 {
 		if j >= len(path) {
 			break
 		}
-		low, ok := toLowerASCIIBuf(segBuf[:], seg)
+		low, ok := toLowerASCIIBytes(segBuf[:], seg)
 		if !ok {
 			continue
 		}
-		switch low {
+		switch string(low) {
 		case "shedlock", "shedlocks":
 			return 2
 		case "locks", "lock", "leases", "lease":
@@ -711,27 +712,27 @@ func grpcPathLockTier(p string) uint8 {
 		return t
 	}
 	var buf [128]byte
-	low, ok := toLowerASCIIBuf(buf[:], p)
+	low, ok := toLowerASCIIBytes(buf[:], p)
 	if !ok {
 		if len(p) > len(buf) {
-			low, ok = toLowerASCIIBuf(buf[:], p[:len(buf)])
+			low, ok = toLowerASCIIBytes(buf[:], p[:len(buf)])
 		}
 		if !ok {
 			return 0
 		}
 	}
-	if strings.Contains(low, "shedlock") {
+	if bytes.Contains(low, []byte("shedlock")) {
 		return 2
 	}
-	if strings.Contains(low, "lockservice") ||
-		strings.Contains(low, "leaseservice") ||
-		strings.Contains(low, "/acquirelock") ||
-		strings.Contains(low, "/renewlock") ||
-		strings.Contains(low, "/releaselock") ||
-		strings.Contains(low, "/heartbeatlock") ||
-		strings.Contains(low, "/acquirelease") ||
-		strings.Contains(low, "/renewlease") ||
-		strings.Contains(low, "/releaselease") {
+	if bytes.Contains(low, []byte("lockservice")) ||
+		bytes.Contains(low, []byte("leaseservice")) ||
+		bytes.Contains(low, []byte("/acquirelock")) ||
+		bytes.Contains(low, []byte("/renewlock")) ||
+		bytes.Contains(low, []byte("/releaselock")) ||
+		bytes.Contains(low, []byte("/heartbeatlock")) ||
+		bytes.Contains(low, []byte("/acquirelease")) ||
+		bytes.Contains(low, []byte("/renewlease")) ||
+		bytes.Contains(low, []byte("/releaselease")) {
 		return 1
 	}
 	return 0
@@ -781,24 +782,22 @@ func hasRedisLockKeyPrefix(data string) (tier uint8) {
 		data = data[:512]
 	}
 	var buf [512]byte
-	low, ok := toLowerASCIIBuf(buf[:], data)
+	low, ok := toLowerASCIIBytes(buf[:], data)
 	if !ok {
 		return 0
 	}
-	for _, m := range []string{"shedlock:"} {
-		if idx := strings.Index(low, m); idx >= 0 && isKeyPrefixBoundary(low, idx) {
-			return 2
-		}
+	if idx := bytes.Index(low, []byte("shedlock:")); idx >= 0 && isKeyPrefixBoundaryBytes(low, idx) {
+		return 2
 	}
-	for _, m := range []string{"lock:", "locks:", "lease:", "leases:", "/locks/", "/leases/"} {
-		if idx := strings.Index(low, m); idx >= 0 && isKeyPrefixBoundary(low, idx) {
+	for _, m := range [][]byte{[]byte("lock:"), []byte("locks:"), []byte("lease:"), []byte("leases:"), []byte("/locks/"), []byte("/leases/")} {
+		if idx := bytes.Index(low, m); idx >= 0 && isKeyPrefixBoundaryBytes(low, idx) {
 			return 1
 		}
 	}
 	return 0
 }
 
-func isKeyPrefixBoundary(s string, idx int) bool {
+func isKeyPrefixBoundaryBytes(s []byte, idx int) bool {
 	if idx == 0 {
 		return true
 	}
