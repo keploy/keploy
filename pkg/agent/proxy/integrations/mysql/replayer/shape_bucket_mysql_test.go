@@ -298,7 +298,7 @@ func TestMySQL_ShapeBucketExtractor_Table(t *testing.T) {
 			wantSlots: []wantSlot{
 				{class: integrations.ShapeBucketSlotDate, wantUnsafe: true},   // heartbeat_at = Date
 				{class: integrations.ShapeBucketSlotUnsafe, wantUnsafe: true}, // seq = heartbeat counter UNSAFE
-				{class: integrations.ShapeBucketSlotPlain, wantUnsafe: false}, // worker_id = SAFE
+				{class: integrations.ShapeBucketSlotPlain, wantUnsafe: true},  // w-1 is posUnclearRefusable under Push #3 D1 positive list
 			},
 		},
 		{
@@ -490,7 +490,11 @@ func TestMySQL_ShapeBucketIndex_EndToEndSemantics(t *testing.T) {
 		},
 	}
 	badMailSlots, _, _ := extractMySQLShapeBucketLive(badMailReq, "", -1, dc, true, scopeOpen)
-	if res := uidx.Query(badMailSlots, integrations.ShapeBucketQueryOpts{Now: liveNow, LoginHash: loginH}); !res.NeverRecorded {
+	if res := uidx.Query(badMailSlots, integrations.ShapeBucketQueryOpts{
+		Now:           liveNow,
+		LoginHash:     loginH,
+		RefuseUnclear: integrations.ShapeBucketRefuseUnclearAlways,
+	}); !res.NeverRecorded {
 		t.Fatalf("open-test new UUID + new mail must be NeverRecorded=true, got %+v", res)
 	}
 	// New UUID + recorded amount & mail -> narrowed to [u1]!
@@ -757,9 +761,70 @@ func TestMySQL_ShapeBucketIndex_R2BlockerRegressions(t *testing.T) {
 		if !ok {
 			t.Fatalf("extract live new amount failed")
 		}
-		res := idx.Query(slots, integrations.ShapeBucketQueryOpts{Now: liveNow, LoginHash: loginH})
+		res := idx.Query(slots, integrations.ShapeBucketQueryOpts{
+			Now:           liveNow,
+			LoginHash:     loginH,
+			RefuseUnclear: integrations.ShapeBucketRefuseUnclearAlways,
+		})
 		if !res.NeverRecorded || len(res.Candidates) != 0 {
 			t.Fatalf("open=%v: new amount beside UUID+date must be NeverRecorded with 0 candidates, got %+v", openTest, res)
+		}
+	}
+
+	// 5. Same-day 12-hex reads and writes refuse in 0 candidates under
+	//    ShapeBucketRefuseUnclearAlways.
+	for _, isWrite := range []bool{false, true} {
+		var hexRecs []*models.Mock
+		var liveSQL string
+		if isWrite {
+			hexRecs = []*models.Mock{
+				mkShapeBucketQueryMock("hx-1", "INSERT INTO log (id, made) VALUES ('a1b2c3d4e5f6', '2026-12-25')", "shop", "app", 0, "", ts),
+				mkShapeBucketQueryMock("hx-2", "INSERT INTO log (id, made) VALUES ('123456abcdef', '2026-12-25')", "shop", "app", 0, "", ts),
+			}
+			liveSQL = "INSERT INTO log (id, made) VALUES ('fedcba654321', '2026-12-25')"
+		} else {
+			hexRecs = []*models.Mock{
+				mkShapeBucketQueryMock("hxr-1", "SELECT val FROM log WHERE id = 'a1b2c3d4e5f6' AND made = '2026-12-25'", "shop", "app", 0, "v1", ts),
+				mkShapeBucketQueryMock("hxr-2", "SELECT val FROM log WHERE id = '123456abcdef' AND made = '2026-12-25'", "shop", "app", 0, "v2", ts),
+			}
+			liveSQL = "SELECT val FROM log WHERE id = 'fedcba654321' AND made = '2026-12-25'"
+		}
+		hIdx, _, hErr := integrations.GetOrBuildShapeBucketIndex(context.Background(), newShapeBucketKeepDb(), integrations.ShapeBucketConfig{
+			Kind:    models.MySQL,
+			IsWrite: isWrite,
+			Shape:   fmt.Sprintf("q:hex-sameday-%v", isWrite),
+			Stream: func(_ context.Context, visit func(m *models.Mock) bool) error {
+				for _, m := range hexRecs {
+					if !visit(m) {
+						break
+					}
+				}
+				return nil
+			},
+			Extract: func(m *models.Mock) integrations.ShapeBucketExtracted {
+				return extractMySQLShapeBucketRec(m, mysqlShapeBucketScope{})
+			},
+		})
+		if hErr != nil || hIdx == nil || !hIdx.Complete {
+			t.Fatalf("build hex-sameday index (write=%v): idx=%v err=%v", isWrite, hIdx, hErr)
+		}
+		hReq := mysql.Request{
+			PacketBundle: mysql.PacketBundle{
+				Header:  &mysql.PacketInfo{Type: comQuery},
+				Message: &mysql.QueryPacket{Command: 0x03, Query: liveSQL},
+			},
+		}
+		hSlots, _, hOK := extractMySQLShapeBucketLive(hReq, "", -1, dc, isWrite, mysqlShapeBucketScope{})
+		if !hOK {
+			t.Fatalf("extract live hex failed")
+		}
+		hRes := hIdx.Query(hSlots, integrations.ShapeBucketQueryOpts{
+			Now:           ts.Add(5 * time.Minute),
+			LoginHash:     loginH,
+			RefuseUnclear: integrations.ShapeBucketRefuseUnclearAlways,
+		})
+		if !hRes.NeverRecorded || len(hRes.Candidates) != 0 {
+			t.Fatalf("same-day 12-hex (write=%v) must be NeverRecorded in 0 candidates, got %+v", isWrite, hRes)
 		}
 	}
 }

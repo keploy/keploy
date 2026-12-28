@@ -209,6 +209,9 @@ func mysqlLooksLikePrefixedSessionToken(v string) bool {
 		return false
 	}
 	rest := t[sep+1:]
+	if dynamicval.IsUUID(rest) || dynamicval.IsUUIDNoDash(rest) {
+		return true
+	}
 	hasDigit := false
 	hasAlpha := false
 	for i := 0; i < len(rest); i++ {
@@ -847,6 +850,7 @@ func mysqlRunShapeBucketQuery(
 	subKind uint8,
 	viewTag string,
 	streamFn func(ctx context.Context, shapeKey string, hasRedaction bool, visit func(m *models.Mock) bool) error,
+	streamResidentFn func(ctx context.Context, shapeKey string, hasRedaction bool, visit func(m *models.Mock) bool) error,
 	hydrateOne func(name string) *models.Mock,
 ) mysqlShapeBucketResult {
 	hasRedaction := false
@@ -895,6 +899,12 @@ func mysqlRunShapeBucketQuery(
 	if atAppStart {
 		tag += "|start"
 	}
+	var residentStream func(bctx context.Context, visit func(m *models.Mock) bool) error
+	if streamResidentFn != nil {
+		residentStream = func(bctx context.Context, visit func(m *models.Mock) bool) error {
+			return streamResidentFn(bctx, shapeKey, hasRedaction, visit)
+		}
+	}
 	idx, _, err := integrations.GetOrBuildShapeBucketIndex(ctx, mockDb, integrations.ShapeBucketConfig{
 		Kind:    models.MySQL,
 		SubKind: subKind,
@@ -904,6 +914,7 @@ func mysqlRunShapeBucketQuery(
 		Stream: func(bctx context.Context, visit func(m *models.Mock) bool) error {
 			return streamFn(bctx, shapeKey, hasRedaction, visit)
 		},
+		StreamResident: residentStream,
 		Extract: func(m *models.Mock) integrations.ShapeBucketExtracted {
 			return extractMySQLShapeBucketRec(m, scope)
 		},
@@ -923,6 +934,10 @@ func mysqlRunShapeBucketQuery(
 		AppZone: appZone,
 	}
 
+	refuseUnclearMode := integrations.ShapeBucketRefuseUnclearAlways
+	if atAppStart && isWrite {
+		refuseUnclearMode = integrations.ShapeBucketRefuseUnclearOnlyWithChangedDate
+	}
 	qOpts := integrations.ShapeBucketQueryOpts{
 		Now:               now,
 		AppZone:           appZone,
@@ -930,7 +945,7 @@ func mysqlRunShapeBucketQuery(
 		CurPause:          curPause,
 		HasCurPause:       hasCurPause,
 		ExcludeOutside:    false,
-		RefuseUnclear:     integrations.ShapeBucketRefuseUnclearOnlyWithChangedDate,
+		RefuseUnclear:     refuseUnclearMode,
 		RefuseUnknownUUID: isWrite && !outside,
 		BaseDynamicOpts:   baseOpts,
 	}
@@ -991,6 +1006,7 @@ func mysqlRunShapeBucketQuery(
 		}
 		var picked *models.Mock
 		var served *models.Mock
+		unspentNoMatch := 0
 		won, _, claimErr := idx.ClaimNextOrdered(
 			ctx,
 			res.BucketSig,
@@ -1013,6 +1029,9 @@ func mysqlRunShapeBucketQuery(
 				if !isWrite {
 					picked = m
 					return integrations.ShapeBucketClaimWonKeepUnspent, nil
+				}
+				if outside && mysqlOutsideWriteBelongsToAnyTest(mockDb, m) {
+					return integrations.ShapeBucketClaimSkipCaller, nil
 				}
 				// Adapter Rule 3: judge with MySQL's own matcher AND win the
 				// authoritative store claim BEFORE returning ShapeBucketClaimWon.
@@ -1058,9 +1077,17 @@ func mysqlRunShapeBucketQuery(
 					return integrations.ShapeBucketClaimWon, nil
 				}
 				// Only treat as a deterministic refusal when the candidate was
-				// NOT claimed by a concurrent caller during our check.
-				if pauseRef && !isSpent(name) {
-					return integrations.ShapeBucketClaimSkipCaller, errShapeBucketWriteRefused
+				// NOT claimed by a concurrent caller during our check. Cap
+				// unspent non-matches so an Unclear/non-fitting write never
+				// hydrates the entire giant bucket per caller.
+				if !isSpent(name) {
+					if pauseRef {
+						return integrations.ShapeBucketClaimSkipCaller, errShapeBucketWriteRefused
+					}
+					unspentNoMatch++
+					if unspentNoMatch >= 2 {
+						return integrations.ShapeBucketClaimSkipCaller, errShapeBucketWriteRefused
+					}
 				}
 				return integrations.ShapeBucketClaimSkipCaller, nil
 			},
@@ -1199,7 +1226,7 @@ func tryMySQLShapeBucketGiantPreparedNeverRecorded(
 			}
 		}
 	}
-	streamFn := func(bctx context.Context, sk string, hasRedaction bool, visit func(m *models.Mock) bool) error {
+	streamResidentFn := func(_ context.Context, sk string, hasRedaction bool, visit func(m *models.Mock) bool) error {
 		seen := make(map[string]struct{}, len(resByName))
 		for _, m := range startupTier {
 			if m == nil {
@@ -1230,26 +1257,32 @@ func tryMySQLShapeBucketGiantPreparedNeverRecorded(
 				}
 			}
 		}
-		return integrations.StreamWindowOffHeapCohort(mockDb, models.MySQL, mysqlWinKeys, 512, func(chunk []*models.Mock) bool {
+		return nil
+	}
+	streamFn := func(bctx context.Context, sk string, hasRedaction bool, visit func(m *models.Mock) bool) error {
+		stopped := false
+		if err := integrations.StreamWindowOffHeapCohort(mockDb, models.MySQL, mysqlWinKeys, 512, func(chunk []*models.Mock) bool {
 			for _, m := range chunk {
 				if m == nil {
 					continue
 				}
-				if m.Name != "" {
-					if _, dup := seen[m.Name]; dup {
-						continue
-					}
-				}
 				if rk, ok := mysqlShapeBucketKeyForRec(m, hasRedaction); ok && rk == sk {
 					if !visit(m) {
+						stopped = true
 						return false
 					}
 				}
 			}
 			return true
-		})
+		}); err != nil {
+			return err
+		}
+		if stopped {
+			return nil
+		}
+		return streamResidentFn(bctx, sk, hasRedaction, visit)
 	}
-	sbRes := mysqlRunShapeBucketQuery(ctx, logger, mockDb, nil, req, liveSQL, liveParams, decodeCtx, isWrite, outside, opts.outsideSecondLook, opts.outsideSecondLookEval, subKind, viewTag, streamFn, nil)
+	sbRes := mysqlRunShapeBucketQuery(ctx, logger, mockDb, nil, req, liveSQL, liveParams, decodeCtx, isWrite, outside, opts.outsideSecondLook, opts.outsideSecondLookEval, subKind, viewTag, streamFn, streamResidentFn, nil)
 	return sbRes.outcome == mysqlShapeBucketNeverRecorded
 }
 
@@ -1297,7 +1330,7 @@ func tryMySQLShapeBucketGiant(
 			}
 		}
 	}
-	streamFn := func(bctx context.Context, shapeKey string, hasRedaction bool, visit func(m *models.Mock) bool) error {
+	streamResidentFn := func(_ context.Context, shapeKey string, hasRedaction bool, visit func(m *models.Mock) bool) error {
 		seen := make(map[string]struct{}, len(resByName))
 		for _, m := range startupTier {
 			if m == nil {
@@ -1328,24 +1361,30 @@ func tryMySQLShapeBucketGiant(
 				}
 			}
 		}
-		return integrations.StreamWindowOffHeapCohort(mockDb, models.MySQL, mysqlWinKeys, 512, func(chunk []*models.Mock) bool {
+		return nil
+	}
+	streamFn := func(bctx context.Context, shapeKey string, hasRedaction bool, visit func(m *models.Mock) bool) error {
+		stopped := false
+		if err := integrations.StreamWindowOffHeapCohort(mockDb, models.MySQL, mysqlWinKeys, 512, func(chunk []*models.Mock) bool {
 			for _, m := range chunk {
 				if m == nil {
 					continue
 				}
-				if m.Name != "" {
-					if _, dup := seen[m.Name]; dup {
-						continue
-					}
-				}
 				if rk, ok := mysqlShapeBucketKeyForRec(m, hasRedaction); ok && rk == shapeKey {
 					if !visit(m) {
+						stopped = true
 						return false
 					}
 				}
 			}
 			return true
-		})
+		}); err != nil {
+			return err
+		}
+		if stopped {
+			return nil
+		}
+		return streamResidentFn(bctx, shapeKey, hasRedaction, visit)
 	}
 	hydrateOne := func(name string) *models.Mock {
 		if m, ok := resByName[name]; ok {
@@ -1357,7 +1396,7 @@ func tryMySQLShapeBucketGiant(
 		}
 		return m
 	}
-	return mysqlRunShapeBucketQuery(ctx, logger, mockDb, gate, req, liveSQL, liveParams, decodeCtx, isWrite, outside, opts.outsideSecondLook, opts.outsideSecondLookEval, subKind, viewTag, streamFn, hydrateOne)
+	return mysqlRunShapeBucketQuery(ctx, logger, mockDb, gate, req, liveSQL, liveParams, decodeCtx, isWrite, outside, opts.outsideSecondLook, opts.outsideSecondLookEval, subKind, viewTag, streamFn, streamResidentFn, hydrateOne)
 }
 
 func tryMySQLShapeBucketRAM(
@@ -1420,5 +1459,5 @@ func tryMySQLShapeBucketRAM(
 	hydrateOne := func(name string) *models.Mock {
 		return ensureByName()[name]
 	}
-	return mysqlRunShapeBucketQuery(ctx, logger, mockDb, gate, req, liveSQL, liveParams, decodeCtx, isWrite, outside, opts.outsideSecondLook, opts.outsideSecondLookEval, subKind, viewTag, streamFn, hydrateOne)
+	return mysqlRunShapeBucketQuery(ctx, logger, mockDb, gate, req, liveSQL, liveParams, decodeCtx, isWrite, outside, opts.outsideSecondLook, opts.outsideSecondLookEval, subKind, viewTag, streamFn, nil, hydrateOne)
 }
