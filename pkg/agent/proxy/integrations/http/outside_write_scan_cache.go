@@ -28,7 +28,10 @@ const (
 	httpShapeScanKindGiantCohort   = 2
 )
 
-var errIncompleteHTTPShapeScan = errors.New("incomplete HTTP shape scan")
+var (
+	errIncompleteHTTPShapeScan = errors.New("incomplete HTTP shape scan")
+	errNoHTTPDiskRecordedSet   = errors.New("no HTTP disk recorded set")
+)
 
 func boolTag(b bool) string {
 	if b {

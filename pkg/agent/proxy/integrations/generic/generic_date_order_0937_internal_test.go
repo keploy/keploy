@@ -77,7 +77,8 @@ func TestGeneric_DateOrder_RefusedBeforeDateNeverRankZero(t *testing.T) {
 	recAt := time.Date(2026, 12, 24, 0, 30, 0, 0, time.UTC)
 	liveNow := time.Date(2026, 12, 26, 6, 30, 0, 0, time.UTC)
 	baseOpts := dynamicval.Options{
-		Now: liveNow,
+		Now:     liveNow,
+		AppZone: time.UTC,
 	}
 
 	type formatCase struct {

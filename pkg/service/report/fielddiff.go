@@ -2,6 +2,7 @@ package report
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"go.keploy.io/server/v3/pkg/matcher/protobuf"
@@ -50,6 +51,16 @@ func renderFieldDiffs(tests []models.TestResult) string {
 		sb.WriteString("Mark a field that changes on every run as noise (body: [\"2.2\"]). To fail a test on a changed value, use --compare-all.\n")
 	}
 	return fmt.Sprintf("\n%d test(s) passed with a protobuf response that is not the recorded one:\n%s", n, sb.String())
+}
+
+// readable is t with its protobuf bodies as text a report can show: the report's
+// own, and one it has none for (an older keploy's, a large one) decoded here.
+func readable(t models.TestResult) models.TestResult {
+	t.Result.BodyResult = slices.Clone(t.Result.BodyResult)
+	for i, b := range t.Result.BodyResult {
+		t.Result.BodyResult[i] = readableBody(b)
+	}
+	return t.WithProtobufText()
 }
 
 // readableBody is b with its bodies as text a report can show.

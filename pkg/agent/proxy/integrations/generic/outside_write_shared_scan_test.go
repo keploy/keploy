@@ -438,6 +438,11 @@ func buildTDSReceiptDoneOnlyResp() []byte {
 }
 
 func TestOpenTestGenericWriteRefusal_200ConcurrentCallers_SharedShapeScanOnce(t *testing.T) {
+	// Bypass only the ShapeBucketIndex fast path so this test exercises the
+	// RunSharedPreparedShapeScan fallback path directly.
+	shapeBucketBypassForTest.Store(true)
+	defer shapeBucketBypassForTest.Store(false)
+
 	t0 := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
 	sched := models.NewWindowSchedule([]models.TestWindow{
 		{TestCase: "test-1", Start: t0, End: t0.Add(10 * time.Second)},

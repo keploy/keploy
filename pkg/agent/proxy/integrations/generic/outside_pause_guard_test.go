@@ -104,6 +104,7 @@ func TestGeneric_SharedOutsidePauseGuard_AllFourRowsTDSAndConcurrent(t *testing.
 		mm.SetExactMatching(true)
 		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
 		seedGenericPauseSchedule(mm, baseTS, []time.Duration{10 * time.Second, 30 * time.Second}, 10*time.Second)
+		seedRecordedAllForTest(mm, append([]*models.Mock{t1Own, t2Own}, pool...))
 		mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, pool, models.BaseTime, baseTS.Add(time.Hour))
 		mm.ServeExactPool(models.PoolKeyNone, poolNames)
 
@@ -162,6 +163,7 @@ func TestGeneric_SharedOutsidePauseGuard_AllFourRowsTDSAndConcurrent(t *testing.
 		mm.SetExactMatching(true)
 		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
 		seedGenericPauseSchedule(mm, baseTS, []time.Duration{10 * time.Second, 30 * time.Second}, 10*time.Second)
+		seedRecordedAllForTest(mm, append([]*models.Mock{t1Own, t2Own}, pool...))
 		mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, pool, models.BaseTime, baseTS.Add(time.Hour))
 		mm.ServeExactTest("test-1", []*models.Mock{t1Own})
 		mm.ServeExactPool("after-test-1", poolNames)
@@ -196,6 +198,7 @@ func TestGeneric_SharedOutsidePauseGuard_AllFourRowsTDSAndConcurrent(t *testing.
 		mm.SetExactMatching(true)
 		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
 		seedGenericPauseSchedule(mm, baseTS, []time.Duration{10 * time.Second, 30 * time.Second}, 10*time.Second)
+		seedRecordedAllForTest(mm, append([]*models.Mock{t1Own, t2Own}, pool...))
 		mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, pool, models.BaseTime, baseTS.Add(time.Hour))
 		mm.ServeExactTest("test-1", []*models.Mock{t1Own})
 		mm.ServeExactPool("after-test-1", poolNames)
@@ -265,6 +268,7 @@ func TestGeneric_SharedOutsidePauseGuard_AllFourRowsTDSAndConcurrent(t *testing.
 		mm.SetExactMatching(true)
 		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
 		seedGenericPauseSchedule(mm, baseTS, []time.Duration{25 * time.Second}, 10*time.Second)
+		seedRecordedAllForTest(mm, append([]*models.Mock{t1Own}, pool...))
 		mm.SetMocksWithWindow([]*models.Mock{t1Own}, pool, models.BaseTime, baseTS.Add(time.Hour))
 		mm.ServeExactPool(models.PoolKeyNone, poolNames)
 
@@ -311,6 +315,7 @@ func TestGeneric_SharedOutsidePauseGuard_AllFourRowsTDSAndConcurrent(t *testing.
 			t1Own := mkFinalReviewBinMock("t1-own", []byte("GET /t1"), []byte("t1"), baseTS.Add(15*time.Second), models.LifetimePerTest)
 
 			seedGenericPauseSchedule(mm, baseTS, []time.Duration{10 * time.Second}, 10*time.Second)
+			seedRecordedAllForTest(mm, []*models.Mock{t1Own, m5, m6})
 			mm.SetMocksWithWindow([]*models.Mock{t1Own}, []*models.Mock{m5, m6}, models.BaseTime, baseTS.Add(time.Hour))
 			mm.ServeExactPool(models.PoolKeyNone, []string{m5.Name, m6.Name})
 
@@ -410,7 +415,9 @@ func TestGeneric_SharedOutsidePauseGuard_AllFourRowsTDSAndConcurrent(t *testing.
 		mm := proxy.NewMockManager(nil, nil, logger)
 		t.Cleanup(mm.Close)
 		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return base.Add(31 * time.Second), true })
 		seedGenericPauseSchedule(mm, base, []time.Duration{10 * time.Second}, 10*time.Second)
+		seedRecordedAllForTest(mm, []*models.Mock{t1Own, mLogin, mRead, mHB1, mHB2})
 		mm.SetMocksWithWindow([]*models.Mock{t1Own}, []*models.Mock{mLogin, mRead, mHB1, mHB2}, models.BaseTime, base.Add(time.Hour))
 		mm.ServeExactTest("test-1", []*models.Mock{t1Own})
 		mm.ServeExactPool("after-test-1", []string{mLogin.Name, mRead.Name, mHB1.Name, mHB2.Name})
@@ -580,6 +587,7 @@ func TestGeneric_SharedOutsidePauseGuard_AllFourRowsTDSAndConcurrent(t *testing.
 		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
 		seedGenericPauseSchedule(mm, baseTS, []time.Duration{10 * time.Second}, 10*time.Second)
 		pool := []*models.Mock{recRead, recOrderBoot, recOrderP1, recAuditP1a, recAuditP1b}
+		seedRecordedAllForTest(mm, append([]*models.Mock{t1Own}, pool...))
 		mm.SetMocksWithWindow([]*models.Mock{t1Own}, pool, models.BaseTime, baseTS.Add(time.Hour))
 		mm.ServeExactPool(models.PoolKeyNone, []string{recRead.Name, recOrderBoot.Name, recOrderP1.Name, recAuditP1a.Name, recAuditP1b.Name})
 		mm.ServeExactTest("test-1", []*models.Mock{t1Own})
@@ -1072,6 +1080,7 @@ func TestGeneric_SharedOutsidePauseGuard_AllFourRowsTDSAndConcurrent(t *testing.
 				mm.SetExactMatching(true)
 				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
 				seedGenericPauseSchedule(mm, baseTS, []time.Duration{20 * time.Second}, 5*time.Second)
+				seedRecordedAllForTest(mm, pool)
 				mm.SetMocksWithWindow(nil, pool, models.BaseTime, baseTS.Add(time.Hour))
 				mm.ServeExactPool(models.PoolKeyNone, names)
 
@@ -1251,6 +1260,7 @@ func TestGeneric_SharedOutsidePauseGuard_AllFourRowsTDSAndConcurrent(t *testing.
 				mm.SetExactMatching(true)
 				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
 				seedGenericPauseSchedule(mm, baseTS, []time.Duration{20 * time.Second}, 5*time.Second)
+				seedRecordedAllForTest(mm, pool)
 				mm.SetMocksWithWindow(nil, pool, models.BaseTime, baseTS.Add(time.Hour))
 				mm.ServeExactPool(models.PoolKeyNone, names)
 
@@ -1388,6 +1398,7 @@ func TestGeneric_SharedOutsidePauseGuard_AllFourRowsTDSAndConcurrent(t *testing.
 				mm.SetExactMatching(true)
 				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
 				seedGenericPauseSchedule(mm, baseTS, []time.Duration{8 * time.Second, 25 * time.Second}, 5*time.Second)
+				seedRecordedAllForTest(mm, append([]*models.Mock{t1Own}, pool...))
 				mm.SetMocksWithWindow([]*models.Mock{t1Own}, pool, models.BaseTime, baseTS.Add(time.Hour))
 				mm.ServeExactWorker(names)
 				mm.ServeExactPool(models.PoolKeyNone, names)
@@ -1421,6 +1432,7 @@ func TestGeneric_SharedOutsidePauseGuard_AllFourRowsTDSAndConcurrent(t *testing.
 				mm.SetExactMatching(true)
 				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
 				seedGenericPauseSchedule(mm, baseTS, []time.Duration{8 * time.Second, 25 * time.Second}, 5*time.Second)
+				seedRecordedAllForTest(mm, append([]*models.Mock{t1Own}, pool...))
 				mm.SetMocksWithWindow([]*models.Mock{t1Own}, pool, models.BaseTime, baseTS.Add(time.Hour))
 				mm.ServeExactWorker(names)
 				mm.ServeExactTest("test-1", []*models.Mock{t1Own})

@@ -1876,13 +1876,45 @@ func matchTDSSQLStatement(sess *dynamicMatchSession, recSQL, liveSQL string) gen
 			}
 		}
 		// Pass 2: judge literal string and numeric values only after every
-		// fixed SQL word and identifier matched.
+		// fixed SQL word and identifier matched. For UPDATE/DELETE, check
+		// WHERE-clause string keys BEFORE SET values so a changed WHERE key
+		// always reports refusedTDSWhereKey even when a SET value also differs.
+		isUpdateOrDelete, whereIdx := tdsSQLUpdateDeleteWhereIndex(rToks)
+		if isUpdateOrDelete && whereIdx >= 0 {
+			for _, i := range valueIdxs {
+				if sess.canceled() {
+					return genericMatchVerdict{}
+				}
+				if i <= whereIdx || rToks[i].kind != tdsSQLTokString {
+					continue
+				}
+				rt, lt := rToks[i], lToks[i]
+				col := tokCols[i]
+				hasRealCol := col != ""
+				if col == "" {
+					col = "tds_sql_literal"
+				}
+				v := matchTDSParamOrNumber(sess, col, rt.text, lt.text, hasRealCol, false)
+				if v.isRefused() {
+					v.refusedTDSWhereKey = true
+					return v
+				}
+				if isTDSWriteWhereKeyUnclearRefusal(sess, col, rt.text, lt.text, v) {
+					rv := refuseGeneric(reasonDynamicVal, col)
+					rv.refusedTDSWhereKey = true
+					return rv
+				}
+			}
+		}
 		for _, i := range valueIdxs {
 			if sess.canceled() {
 				return genericMatchVerdict{}
 			}
 			rt, lt := rToks[i], lToks[i]
 			if rt.kind == tdsSQLTokString {
+				if isUpdateOrDelete && whereIdx >= 0 && i > whereIdx {
+					continue
+				}
 				col := tokCols[i]
 				hasRealCol := col != ""
 				if col == "" {
@@ -1912,6 +1944,63 @@ func matchTDSSQLStatement(sess *dynamicMatchSession, recSQL, liveSQL string) gen
 	rPrep := prepareGenericPayload([]byte(rNorm), false)
 	lPrep := prepareGenericPayload([]byte(lNorm), false)
 	return matchStructuredLinesPrepared(sess, rPrep.getLines(), lPrep.getLines())
+}
+
+func isTDSWriteWhereKeyUnclearRefusal(sess *dynamicMatchSession, col, recVal, liveVal string, v genericMatchVerdict) bool {
+	if v.isRefused() || v.kind != verdictUnclear || recVal == liveVal {
+		return false
+	}
+	if sess != nil && sess.noiseChecker != nil && sess.noiseChecker.IsNoisy(recVal) {
+		return false
+	}
+	if isDateOrTimeShapePair(recVal, liveVal) {
+		return false
+	}
+	recUUID := dynamicval.IsUUID(recVal) || isUUIDShapeToken(recVal)
+	liveUUID := dynamicval.IsUUID(liveVal) || isUUIDShapeToken(liveVal)
+	if recUUID && liveUUID {
+		return false
+	}
+	if sess != nil && sess.bareReceiptScalarAdmitted(col, recVal, liveVal) {
+		return false
+	}
+	return true
+}
+
+func tdsSQLUpdateDeleteWhereIndex(toks []tdsSQLTok) (isUpdateOrDelete bool, whereIdx int) {
+	whereIdx = -1
+	for i, tok := range toks {
+		if tok.kind != tdsSQLTokWord {
+			continue
+		}
+		if strings.EqualFold(tok.text, "UPDATE") || strings.EqualFold(tok.text, "DELETE") {
+			isUpdateOrDelete = true
+		} else if isUpdateOrDelete && strings.EqualFold(tok.text, "WHERE") {
+			return true, i
+		}
+	}
+	return isUpdateOrDelete, -1
+}
+
+func isTDSWhereParamName(sqlText, paramName string) bool {
+	if sqlText == "" || paramName == "" {
+		return false
+	}
+	toks, ok := tokenizeTDSSQL(sqlText)
+	if !ok {
+		return false
+	}
+	isUD, whereIdx := tdsSQLUpdateDeleteWhereIndex(toks)
+	if !isUD || whereIdx < 0 {
+		return false
+	}
+	target := "@" + strings.TrimPrefix(paramName, "@")
+	for i := whereIdx + 1; i < len(toks); i++ {
+		if toks[i].kind == tdsSQLTokWord && strings.EqualFold(toks[i].text, target) {
+			return true
+		}
+	}
+	return false
 }
 
 func matchTDSBoundParamValue(sess *dynamicMatchSession, fieldName, recVal, liveVal string) genericMatchVerdict {
@@ -2189,8 +2278,18 @@ func matchTDSPacketsWithInfo(sess *dynamicMatchSession, recInfo, liveInfo *prepa
 			return true, refuseGeneric(reasonTDSReadUnboundID, judgeField)
 		}
 		hasSQLText := stmtIdx >= 0 && stmtIdx < len(liveRPC.params) && !liveRPC.params[stmtIdx].isNull
-		if v := matchTDSParamOrNumber(sess, judgeField, rp.val, lp.val, hasRealCol, hasSQLText); v.isRefused() {
+		v := matchTDSParamOrNumber(sess, judgeField, rp.val, lp.val, hasRealCol, hasSQLText)
+		inWhereParam := hasSQLText && liveInfo.stmtHasWrite && isTDSWhereParamName(liveRPC.params[stmtIdx].val, fieldName)
+		if v.isRefused() {
+			if inWhereParam {
+				v.refusedTDSWhereKey = true
+			}
 			return true, v
+		}
+		if inWhereParam && isTDSWriteWhereKeyUnclearRefusal(sess, judgeField, rp.val, lp.val, v) {
+			rv := refuseGeneric(reasonDynamicVal, judgeField)
+			rv.refusedTDSWhereKey = true
+			return true, rv
 		}
 		if !sess.tdsReadCommand && rp.isGUID && lp.isGUID && rp.val != lp.val {
 			if sess.checkExistingBinding(rp.val, lp.val) == bindingNone {

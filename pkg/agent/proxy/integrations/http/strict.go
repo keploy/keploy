@@ -295,15 +295,20 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 					}
 					if pAct == integrations.OutsidePauseServe && pPicked != nil {
 						wasUsedBeforeClaim := integrations.IsRecordingUsed(mockDb, pPicked)
+						isReadCall := isReadOnlyHTTPInput(input)
 						sv, claimed, cErr := h.claim(ctx, pPicked, mockDb, nil, nil)
 						if cErr != nil {
-							outsidePauseClaimsFor(mockDb).unreserve(pPicked.Name)
+							if !isReadCall {
+								outsidePauseClaimsFor(mockDb).unreserve(pPicked.Name)
+							}
 							return nil, nil, false, cErr
 						}
 						if !claimed {
-							outsidePauseClaimsFor(mockDb).unreserve(pPicked.Name)
-							if wasUsedBeforeClaim {
-								return nil, &matchDiag{phase: models.MatchPhaseStrict, candidates: len(comparedPool), pool: comparedPool, live: &live, outsidePauseRefused: true}, false, nil
+							if !isReadCall {
+								outsidePauseClaimsFor(mockDb).unreserve(pPicked.Name)
+								if wasUsedBeforeClaim {
+									return nil, &matchDiag{phase: models.MatchPhaseStrict, candidates: len(comparedPool), pool: comparedPool, live: &live, outsidePauseRefused: true}, false, nil
+								}
 							}
 							return nil, nil, true, nil
 						}
@@ -442,7 +447,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 		// Row 139 first-pass exact-literal-including-marked lookup across the
 		// whole recorded set (never from an unstarted future test) BEFORE any
 		// marked or dynamic/changed fit can shift answers onto another call.
-		if !mockReplay && !n.noiseStrict && !envrewrite.Active(ctx) && !integrations.LearnEnded(mockDb) {
+		if !isBucketRepeatableRead(ctx) && !mockReplay && !n.noiseStrict && !envrewrite.Active(ctx) && !integrations.LearnEnded(mockDb) {
 			r139Served, r139RefuseUnstarted, r139Err := h.tryServeExactLiteralFromSet(ctx, input, live, mockDb, n, ownedBy(ctx), hadMarkedNonExactPoolFit, hasOwnMarkedPoolFit)
 			if r139Err != nil {
 				return nil, nil, false, r139Err
@@ -574,15 +579,20 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 					}
 					if pAct == integrations.OutsidePauseServe && pPicked != nil {
 						wasUsedBeforeClaim := integrations.IsRecordingUsed(mockDb, pPicked)
+						isReadCall := isReadOnlyHTTPInput(input)
 						sv, claimed, cErr := h.claim(ctx, pPicked, mockDb, nil, nil)
 						if cErr != nil {
-							outsidePauseClaimsFor(mockDb).unreserve(pPicked.Name)
+							if !isReadCall {
+								outsidePauseClaimsFor(mockDb).unreserve(pPicked.Name)
+							}
 							return nil, nil, false, cErr
 						}
 						if !claimed {
-							outsidePauseClaimsFor(mockDb).unreserve(pPicked.Name)
-							if wasUsedBeforeClaim {
-								return nil, &matchDiag{phase: models.MatchPhaseStrict, candidates: len(comparedPool), pool: comparedPool, live: &live, outsidePauseRefused: true}, false, nil
+							if !isReadCall {
+								outsidePauseClaimsFor(mockDb).unreserve(pPicked.Name)
+								if wasUsedBeforeClaim {
+									return nil, &matchDiag{phase: models.MatchPhaseStrict, candidates: len(comparedPool), pool: comparedPool, live: &live, outsidePauseRefused: true}, false, nil
+								}
 							}
 							return nil, nil, true, nil
 						}
@@ -640,15 +650,20 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 						}
 						if pAct == integrations.OutsidePauseServe && pPicked != nil {
 							wasUsedBeforeClaim := integrations.IsRecordingUsed(mockDb, pPicked)
+							isReadCall := isReadOnlyHTTPInput(input)
 							sv, claimed, cErr := h.claim(ctx, pPicked, mockDb, nil, nil)
 							if cErr != nil {
-								outsidePauseClaimsFor(mockDb).unreserve(pPicked.Name)
+								if !isReadCall {
+									outsidePauseClaimsFor(mockDb).unreserve(pPicked.Name)
+								}
 								return nil, nil, false, cErr
 							}
 							if !claimed {
-								outsidePauseClaimsFor(mockDb).unreserve(pPicked.Name)
-								if wasUsedBeforeClaim {
-									return nil, &matchDiag{phase: models.MatchPhaseStrict, candidates: len(comparedPool), pool: comparedPool, live: &live, outsidePauseRefused: true}, false, nil
+								if !isReadCall {
+									outsidePauseClaimsFor(mockDb).unreserve(pPicked.Name)
+									if wasUsedBeforeClaim {
+										return nil, &matchDiag{phase: models.MatchPhaseStrict, candidates: len(comparedPool), pool: comparedPool, live: &live, outsidePauseRefused: true}, false, nil
+									}
 								}
 								return nil, nil, true, nil
 							}

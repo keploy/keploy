@@ -1126,6 +1126,27 @@ func NestedMessage(block string) (string, bool) {
 	return inner, true
 }
 
+// Indent is protoscope text with each field of a nested message on a line of its
+// own, two spaces in from the field that holds it: canonicalizing leaves the
+// first one on its parent's line, and none of them indented.
+func Indent(s string) string { return indentBlocks(s, "", 0) }
+
+func indentBlocks(s, by string, depth int) string {
+	blocks := SplitTopLevelBlocks(strings.TrimSpace(s))
+	if depth > MaxCanonDepth || len(blocks) > maxBlocks {
+		return s
+	}
+	for i, block := range blocks {
+		block = strings.TrimSpace(block)
+		if inner, ok := NestedMessage(block); ok && strings.TrimSpace(inner) != "" && AllFields(inner) {
+			open := IndexFirstOpenBrace(block)
+			block = block[:open+1] + "\n" + indentBlocks(inner, by+"  ", depth+1) + "\n" + by + block[open+1+len(inner):]
+		}
+		blocks[i] = by + block
+	}
+	return strings.Join(blocks, "\n")
+}
+
 // AllFields reports whether every block of a braced value is a field
 // ("N: …"): a message, not bytes written as hex or a packed list.
 func AllFields(inner string) bool {

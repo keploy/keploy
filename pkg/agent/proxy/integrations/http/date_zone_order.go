@@ -3,12 +3,26 @@ package http
 import (
 	"context"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/models"
 )
+
+var httpDateZoneRankCalls atomic.Int64
+
+// HTTPDateZoneRankCallsForTest returns the cumulative number of
+// httpMockDateZoneRank evaluations performed on dated requests.
+func HTTPDateZoneRankCallsForTest() int64 {
+	return httpDateZoneRankCalls.Load()
+}
+
+// ResetHTTPDateZoneRankCallsForTest resets the httpMockDateZoneRank counter.
+func ResetHTTPDateZoneRankCallsForTest() {
+	httpDateZoneRankCalls.Store(0)
+}
 
 // httpMockDateZoneRank returns the worst (max) dynamicval.ClockDateZoneRank
 // across all unmasked differing fields (including path segments) between input
@@ -28,6 +42,7 @@ func (h *HTTP) httpMockDateZoneRank(
 	if input == nil || m == nil || m.Spec.HTTPReq == nil || !requestHasClockDateOrTime(input) {
 		return dynamicval.DateZoneRankKnownZone
 	}
+	httpDateZoneRankCalls.Add(1)
 	recAt := recordedTimestampOf(m)
 	opts := integrations.DynamicValOptions(mockDb, recAt)
 	if opts.Now.IsZero() {
