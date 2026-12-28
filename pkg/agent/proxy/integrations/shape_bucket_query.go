@@ -950,14 +950,6 @@ func (idx *ShapeBucketIndex) preferredRecs(liveSlots []ShapeBucketSlot, includeU
 	return intersectPrefHitSlices(hitSlices)
 }
 
-// preferredUnclearRecs returns the sorted recIdxs matching every hitting
-// posUnclearRefusable / posPreferNumber slot (NEVER posExactOnly, NEVER
-// unsafe/runtime/measured fields). Used strictly as a preference ahead of the
-// base candidate list, never as a cut or refusal.
-func (idx *ShapeBucketIndex) preferredUnclearRecs(liveSlots []ShapeBucketSlot) []uint32 {
-	return idx.preferredRecs(liveSlots, true)
-}
-
 type shapeBucketVisCounts struct {
 	visibleCount    int
 	pauseCount      int
