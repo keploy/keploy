@@ -3531,6 +3531,10 @@ func (p *normalizedLiveReadProbe) matchesRaw(recRaw []byte, recAt time.Time, bas
 // spent-background or cross-test lookups so a test's own unused recording
 // always wins.
 func findNormalizedReadMatch(cands []*models.Mock, reqBuff [][]byte, baseOpts dynamicval.Options, skipFn func(*models.Mock) bool) (*models.Mock, bool) {
+	return findNormalizedReadMatchWithDB(context.Background(), nil, cands, reqBuff, baseOpts, skipFn)
+}
+
+func findNormalizedReadMatchWithDB(ctx context.Context, db integrations.MockMemDb, cands []*models.Mock, reqBuff [][]byte, baseOpts dynamicval.Options, skipFn func(*models.Mock) bool) (*models.Mock, bool) {
 	if len(cands) == 0 {
 		return nil, false
 	}
@@ -3543,6 +3547,57 @@ func findNormalizedReadMatch(cands []*models.Mock, reqBuff [][]byte, baseOpts dy
 	if !probe.hasAMQPNorm && !probe.hasCQLNorm && !probe.hasLDAPNorm && !probe.hasBoltNorm && !probe.hasCHNorm && !probe.hasTDSNorm && !probe.hasMCBinNorm {
 		return nil, false
 	}
+	// Fast shared singleflight lookup for TDS normalized reads across large pools.
+	if db != nil && !outsideRuleABypassFastPathForTest.Load() && len(cands) >= 16 &&
+		probe.hasTDSNorm && !probe.hasAMQPNorm && !probe.hasCQLNorm && !probe.hasLDAPNorm && !probe.hasBoltNorm && !probe.hasCHNorm && !probe.hasMCBinNorm {
+		if echo, echoEp, _, _ := getGenericDynamicEcho(db); echo != nil {
+			if idx := echo.getOrBuildSharedBgFastIndex(ctx, db, echoEp, cands); idx != nil {
+				digest := sha256.Sum256(probe.tdsNorm)
+				for _, i := range idx.tdsNormByDigest[digest] {
+					m := cands[i]
+					if m == nil || len(m.Spec.GenericRequests) == 0 || len(m.Spec.GenericResponses) == 0 {
+						continue
+					}
+					if skipFn != nil && skipFn(m) {
+						continue
+					}
+					if len(m.Noise) > 0 || models.IsMessageDelivery(m) {
+						continue
+					}
+					recRaw, okRec := recordedPayloadsBytes(m.Spec.GenericRequests, 64*1024)
+					if okRec && probe.matchesRaw(recRaw, m.Spec.ReqTimestampMock, baseOpts) {
+						return m, true
+					}
+				}
+				for _, i := range idx.tdsNormFallbackIdxs {
+					m := cands[i]
+					if m == nil || len(m.Spec.GenericRequests) == 0 || len(m.Spec.GenericResponses) == 0 {
+						continue
+					}
+					if skipFn != nil && skipFn(m) {
+						continue
+					}
+					if len(m.Noise) > 0 || models.IsMessageDelivery(m) {
+						continue
+					}
+					recRaw, okRec := recordedPayloadsBytes(m.Spec.GenericRequests, 64*1024)
+					if okRec && probe.matchesRaw(recRaw, m.Spec.ReqTimestampMock, baseOpts) {
+						return m, true
+					}
+				}
+				return nil, false
+			}
+		}
+	}
+	useDedup := !outsideRuleABypassFastPathForTest.Load() && len(cands) >= 8
+	type normMissKey struct {
+		sig       genericReqPayloadSig
+		recAtUnix int64
+	}
+	var rejected map[normMissKey]struct{}
+	if useDedup {
+		rejected = make(map[normMissKey]struct{}, 16)
+	}
 	var firstMatch *models.Mock
 	for _, m := range cands {
 		if m == nil || len(m.Spec.GenericRequests) == 0 || len(m.Spec.GenericResponses) == 0 {
@@ -3554,8 +3609,25 @@ func findNormalizedReadMatch(cands []*models.Mock, reqBuff [][]byte, baseOpts dy
 		if len(m.Noise) > 0 || models.IsMessageDelivery(m) {
 			continue
 		}
+		var mk normMissKey
+		hasKey := false
+		if useDedup {
+			if rSig, okSig := genericSingleReqSig(m); okSig {
+				mk.sig = rSig
+				if probe.hasCQLNorm {
+					mk.recAtUnix = m.Spec.ReqTimestampMock.UnixNano()
+				}
+				hasKey = true
+				if _, miss := rejected[mk]; miss {
+					continue
+				}
+			}
+		}
 		recRaw, okRec := recordedPayloadsBytes(m.Spec.GenericRequests, 64*1024)
 		if !okRec {
+			if hasKey {
+				rejected[mk] = struct{}{}
+			}
 			continue
 		}
 		if probe.matchesRaw(recRaw, m.Spec.ReqTimestampMock, baseOpts) {
@@ -3565,6 +3637,8 @@ func findNormalizedReadMatch(cands []*models.Mock, reqBuff [][]byte, baseOpts dy
 			if firstMatch == nil {
 				firstMatch = m
 			}
+		} else if hasKey {
+			rejected[mk] = struct{}{}
 		}
 	}
 	if firstMatch != nil {
@@ -3587,6 +3661,15 @@ func findExactSpentBackgroundRead(mockDb integrations.MockMemDb, reqBuff [][]byt
 	if !ok {
 		return nil, false
 	}
+	useDedup := !outsideRuleABypassFastPathForTest.Load() && len(spentBg) >= 8
+	type spentMissKey struct {
+		sig       genericReqPayloadSig
+		recAtUnix int64
+	}
+	var rejected map[spentMissKey]struct{}
+	if useDedup {
+		rejected = make(map[spentMissKey]struct{}, 16)
+	}
 	for i := len(spentBg) - 1; i >= 0; i-- {
 		m := spentBg[i]
 		if m == nil || len(m.Spec.GenericRequests) == 0 || len(m.Spec.GenericResponses) == 0 {
@@ -3598,12 +3681,32 @@ func findExactSpentBackgroundRead(mockDb integrations.MockMemDb, reqBuff [][]byt
 		if isRefusedMock(refused, m) || len(m.Noise) > 0 {
 			continue
 		}
+		var mk spentMissKey
+		hasKey := false
+		if useDedup {
+			if rSig, okSig := genericSingleReqSig(m); okSig {
+				mk.sig = rSig
+				if probe.hasCQLNorm {
+					mk.recAtUnix = m.Spec.ReqTimestampMock.UnixNano()
+				}
+				hasKey = true
+				if _, miss := rejected[mk]; miss {
+					continue
+				}
+			}
+		}
 		recRaw, okRec := recordedPayloadsBytes(m.Spec.GenericRequests, 64*1024)
 		if !okRec {
+			if hasKey {
+				rejected[mk] = struct{}{}
+			}
 			continue
 		}
 		if probe.matchesRaw(recRaw, m.Spec.ReqTimestampMock, baseOpts) {
 			return m, true
+		}
+		if hasKey {
+			rejected[mk] = struct{}{}
 		}
 	}
 	return nil, false

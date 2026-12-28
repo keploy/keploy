@@ -2,6 +2,7 @@ package generic
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"io"
 	"strings"
@@ -299,6 +300,19 @@ func newPrefixTrackerFromMode(mockDb integrations.MockMemDb, mode genericCallMod
 			return &prefixTracker{}
 		}
 		return &prefixTracker{specs: specs}
+	}
+	if mode.exact && !mode.outside && !integrations.OutsideTestView(mockDb) && genericStoreViewKept(mockDb) && !outsideRuleABypassFastPathForTest.Load() {
+		if gen, hasGen := integrations.StagingGenerationOf(mockDb, models.GENERIC); hasGen && gen != 0 && integrations.KeptGeneration(gen) {
+			if echo, _, snapScopeKey, _ := getGenericDynamicEcho(mockDb); echo != nil {
+				if snap, err := echo.getOrBuildStagedSnapshot(context.Background(), mockDb, snapScopeKey, gen); err == nil && snap != nil {
+					specs := snap.getPrefixSpecsExact()
+					if len(specs) == 0 {
+						return &prefixTracker{}
+					}
+					return &prefixTracker{specs: specs}
+				}
+			}
+		}
 	}
 	var mocks []*models.Mock
 	var err error
