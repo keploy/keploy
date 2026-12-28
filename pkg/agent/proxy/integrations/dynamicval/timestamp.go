@@ -551,6 +551,83 @@ func matchOneCommonZone(recAt, now time.Time, extraLoc *time.Location, pred func
 	return false
 }
 
+// matchWeekdayClockZone evaluates pred(recAt.In(loc), now.In(loc)) for weekday
+// numbers and names without sweeping unrelated UTC offsets when the caller's
+// timezone is pinned or known via AppZone, and without sweeping UTC-12..UTC+14
+// across midnight on same-day (<12h) clock pairs.
+func matchWeekdayClockZone(recAt, now time.Time, appZone, origNowLoc *time.Location, pin *ClockZonePin, pred func(recT, liveT time.Time) bool) bool {
+	if pin != nil {
+		if pz1, pz2, pinned := pin.Pair(); pinned {
+			return pred(recAt.In(fixedQuarterHourZone(pz1)), now.In(fixedQuarterHourZone(pz2)))
+		}
+	}
+	if appZone != nil {
+		if pred(recAt.In(appZone), now.In(appZone)) {
+			return true
+		}
+		if appZone != time.UTC {
+			return pred(recAt.UTC(), now.UTC())
+		}
+		return false
+	}
+	if pred(recAt.UTC(), now.UTC()) {
+		return true
+	}
+	recLoc := recAt.Location()
+	if recLoc != nil && recLoc != time.UTC {
+		if pred(recAt.In(recLoc), now.In(recLoc)) {
+			return true
+		}
+	}
+	if origNowLoc != nil && origNowLoc != time.UTC && origNowLoc != recLoc {
+		if pred(recAt.In(origNowLoc), now.In(origNowLoc)) {
+			return true
+		}
+	}
+	if withinDuration(now.Sub(recAt), 12*time.Hour) {
+		return false
+	}
+	for _, loc := range commonUTCOffsets {
+		if loc == time.UTC {
+			continue
+		}
+		if pred(recAt.In(loc), now.In(loc)) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsWeekdayCalendarPair reports whether (recVal, liveVal) at fieldName is a
+// differing weekday pair — either matching-style English weekday names or bare
+// weekday numbers (0..7) on a weekday or bare "day" column. Used by write paths
+// so writes with a new weekday (misfit or fitting) are always refused even when
+// reads allow a fitting weekday clock shift.
+func IsWeekdayCalendarPair(fieldName, recVal, liveVal string) bool {
+	if recVal == "" || liveVal == "" || recVal == liveVal || isNonCalendarFieldName(fieldName) {
+		return false
+	}
+	rLen, lLen := len(recVal), len(liveVal)
+	if rLen >= 3 && rLen <= 9 && lLen >= 3 && lLen <= 9 && isASCIIAlpha(recVal[0]) && isASCIIAlpha(liveVal[0]) {
+		if rw, rStyle, rCase, ok1 := parseEnglishWeekdayName(recVal); ok1 {
+			if lw, lStyle, lCase, ok2 := parseEnglishWeekdayName(liveVal); ok2 {
+				return rStyle == lStyle && rCase == lCase && rw != lw
+			}
+		}
+		return false
+	}
+	if rLen > 2 || lLen > 2 || fieldName == "" {
+		return false
+	}
+	unit := bareCalendarUnitFromFieldName(fieldName)
+	if unit != bareCalendarUnitWeekday && !(unit == bareCalendarUnitDay && isBareDayColumnFieldName(fieldName)) {
+		return false
+	}
+	rw, ok1 := parseBareCalendarInt(recVal, 0, 7)
+	lw, ok2 := parseBareCalendarInt(liveVal, 0, 7)
+	return ok1 && ok2 && rw != lw && !hasMixedSingleDigitPadding(recVal, liveVal, rw, lw)
+}
+
 func isPlainDateTodayConsistent(recDate, liveDate string, kind plainDateFmt, recAt, now time.Time, extraLoc *time.Location) bool {
 	layout := kind.layout()
 	if layout == "" {
@@ -2021,15 +2098,6 @@ func hasMixedSingleDigitPadding(recVal, liveVal string, rv, lv int) bool {
 	return rv < 10 && lv < 10 && len(recVal) != len(liveVal)
 }
 
-func matchWeekdayNumberWithOffset(recT, liveT time.Time, rw, lw int) bool {
-	for _, d := range [3]int{0, -1, 1} {
-		if matchWeekdayNumberPair(recT.AddDate(0, 0, d).Weekday(), liveT.AddDate(0, 0, d).Weekday(), rw, lw) {
-			return true
-		}
-	}
-	return false
-}
-
 func isBareDayColumnFieldName(fieldName string) bool {
 	s := stripBalancedOuterParens(strings.TrimSpace(fieldName))
 	if s == "" || strings.ContainsAny(s, "()") {
@@ -2287,21 +2355,16 @@ func matchCalendarPeriodClockPair(recVal, liveVal string, opts Options, includeM
 		}
 		// 5b. English weekday names in the same style and casing ("FRIDAY" ->
 		//     "SATURDAY", "Friday" -> "Saturday", "friday" -> "saturday",
-		//     "Fri" -> "Sat", "FRI" -> "SAT", "fri" -> "sat") matching the
-		//     same day distance (-1, 0, or +1) from each clock in one common zone.
+		//     "Fri" -> "Sat", "FRI" -> "SAT", "fri" -> "sat") matching today's
+		//     weekday on each clock in one consistent zone.
 		if rLen <= 9 && lLen <= 9 {
 			if rw, rStyle, rCase, ok1 := parseEnglishWeekdayName(recVal); ok1 {
 				if lw, lStyle, lCase, ok2 := parseEnglishWeekdayName(liveVal); ok2 {
 					if rStyle != lStyle || rCase != lCase || rw == lw || isNonCalendarFieldName(opts.FieldName) {
 						return false
 					}
-					return matchOneCommonZone(opts.RecordedAt, now, origNowLoc, func(recT, liveT time.Time) bool {
-						for _, d := range [3]int{0, -1, 1} {
-							if recT.AddDate(0, 0, d).Weekday() == rw && liveT.AddDate(0, 0, d).Weekday() == lw {
-								return true
-							}
-						}
-						return false
+					return matchWeekdayClockZone(opts.RecordedAt, now, opts.AppZone, origNowLoc, opts.ClockZonePin, func(recT, liveT time.Time) bool {
+						return recT.Weekday() == rw && liveT.Weekday() == lw
 					})
 				}
 				return false
@@ -2389,8 +2452,8 @@ func matchCalendarPeriodClockPair(recVal, liveVal string, opts Options, includeM
 			if rw, okW1 := parseBareCalendarInt(recVal, 0, 7); okW1 {
 				if lw, okW2 := parseBareCalendarInt(liveVal, 0, 7); okW2 && rw != lw &&
 					!hasMixedSingleDigitPadding(recVal, liveVal, rw, lw) {
-					return matchOneCommonZone(opts.RecordedAt, now, origNowLoc, func(recT, liveT time.Time) bool {
-						return matchWeekdayNumberWithOffset(recT, liveT, rw, lw)
+					return matchWeekdayClockZone(opts.RecordedAt, now, opts.AppZone, origNowLoc, opts.ClockZonePin, func(recT, liveT time.Time) bool {
+						return matchWeekdayNumberPair(recT.Weekday(), liveT.Weekday(), rw, lw)
 					})
 				}
 			}
@@ -2416,8 +2479,8 @@ func matchCalendarPeriodClockPair(recVal, liveVal string, opts Options, includeM
 		if !ok1 || !ok2 || rw == lw || hasMixedSingleDigitPadding(recVal, liveVal, rw, lw) {
 			return false
 		}
-		return matchOneCommonZone(opts.RecordedAt, now, origNowLoc, func(recT, liveT time.Time) bool {
-			return matchWeekdayNumberWithOffset(recT, liveT, rw, lw)
+		return matchWeekdayClockZone(opts.RecordedAt, now, opts.AppZone, origNowLoc, opts.ClockZonePin, func(recT, liveT time.Time) bool {
+			return matchWeekdayNumberPair(recT.Weekday(), liveT.Weekday(), rw, lw)
 		})
 	case bareCalendarUnitHour:
 		rh, ok1 := parseBareCalendarInt(recVal, 0, 23)
