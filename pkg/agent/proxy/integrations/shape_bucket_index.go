@@ -47,12 +47,17 @@ const (
 // ShapeBucketSlot describes one extracted position/field of a recording or
 // live request.
 type ShapeBucketSlot struct {
-	FieldName       string
-	Value           string
-	Class           ShapeBucketSlotClass
-	IsNullOrAbsent  bool
+	FieldName      string
+	Value          string
+	Class          ShapeBucketSlotClass
+	IsNullOrAbsent bool
+	// CaseInsensitive folds ASCII/Unicode case consistently across build and
+	// Query for this slot position.
 	CaseInsensitive bool
-	TrimBlank       bool
+	// TrimBlank documents whitespace trimming intent; CanonicalShapeBucketHash
+	// always trims leading/trailing whitespace so the index is never stricter
+	// than the shared judge.
+	TrimBlank bool
 }
 
 // ShapeBucketRecFlags stores compact immutable per-recording visibility and
@@ -162,7 +167,7 @@ type ShapeBucketConfig struct {
 	//     cohort echoes the request ID (ShapeBucketRecEchoesID).
 	IsWrite bool
 	// Shape is the canonical protocol shape key (method/op/route/table/collection
-	// plus noise/redaction/proven flags). Must NEVER contain a pointer (%p) or
+	// plus noise/redaction/proven flags). Must NEVER contain a pointer address or
 	// per-call live value.
 	Shape string
 	// ViewTag optionally disambiguates extra view predicates (pure value, never
@@ -208,12 +213,13 @@ type ShapeBucketIndex struct {
 	NumSlots           int
 	NumRecs            int
 
-	baseUnixSec int64
-	nameSlab    []byte
-	recs        []ShapeBucketRecMeta
-	posUnsafe   []bool
-	posIsDate   []bool
-	posIndexes  []shapeBucketPosIndex
+	baseUnixSec        int64
+	nameSlab           []byte
+	recs               []ShapeBucketRecMeta
+	posUnsafe          []bool
+	posIsDate          []bool
+	posCaseInsensitive []bool
+	posIndexes         []shapeBucketPosIndex
 
 	// Date positions (indexed by compact dateSlotOrdinal 0..len(datePosMap)-1).
 	datePosOrdinals []int // maps slot p -> ordinal in dateSlots/dateDayIndexes (-1 if not date)
@@ -303,6 +309,11 @@ type ShapeBucketQueryOpts struct {
 	HasCurPause      bool
 	PresentPauseOnly bool
 	ExcludeOutside   bool
+	// RejectDateMismatch drops candidates whose pre-parsed calendar date ranks
+	// DateZoneRankMismatch (2) when all date slots parsed cleanly (!dateHasRaw).
+	// Set true when the date slot is not user-noised and mismatched dates cannot
+	// match; yields 0 disk loads on never-recorded dates in giant dated cohorts.
+	RejectDateMismatch bool
 	// DynamicOpts, when provided with RecordedAt set per candidate, is used
 	// only for raw/embedded date fallback evaluation.
 	BaseDynamicOpts dynamicval.Options
@@ -335,9 +346,13 @@ type ShapeBucketQueryResult struct {
 type ShapeBucketClaimStatus uint8
 
 const (
-	// ShapeBucketClaimWon means this caller claimed and will serve recIdx;
-	// marks the entry spent and advances the shared cursor.
+	// ShapeBucketClaimWon means this caller claimed and consumed recIdx;
+	// marks the entry spent in the cursor bitset and advances headIdx.
 	ShapeBucketClaimWon ShapeBucketClaimStatus = iota
+	// ShapeBucketClaimWonKeepUnspent means this caller matched recIdx for a
+	// non-consuming/repeatable read; returns won=true WITHOUT marking spentBits
+	// so later callers may reuse the same recording.
+	ShapeBucketClaimWonKeepUnspent
 	// ShapeBucketClaimAlreadySpent means another caller or prior request already
 	// spent recIdx globally; marks spent, advances cursor, and continues.
 	ShapeBucketClaimAlreadySpent
@@ -353,15 +368,16 @@ const (
 // shapeBucketRankKey is a pure value key (zero pointers, zero raw live dates)
 // for a Layer-2 date-ordered giant-bucket claim entry.
 type shapeBucketRankKey struct {
-	bucketSig        [32]byte
-	liveDateHash     uint64
-	liveDayUTC       int32
-	appZoneKey       string
-	loginHash        uint64
-	curPause         int16
-	hasCurPause      bool
-	presentPauseOnly bool
-	excludeOut       bool
+	bucketSig          [32]byte
+	liveDateHash       uint64
+	liveDayUTC         int32
+	appZoneKey         string
+	loginHash          uint64
+	curPause           int16
+	hasCurPause        bool
+	presentPauseOnly   bool
+	excludeOut         bool
+	rejectDateMismatch bool
 }
 
 type shapeBucketRankEntry struct {
@@ -715,15 +731,25 @@ func isShapeBucketSlotSafe(slot ShapeBucketSlot, uuidSafeInView bool) (safe bool
 		}
 		return true, true
 	}
-	// Time-ordered / app-minted structured IDs and opaque tokens never split a bucket.
-	if dynamicval.IsULID(trimmed) || dynamicval.IsKSUID(trimmed) ||
-		dynamicval.IsHighEntropyOpaqueToken(trimmed) || dynamicval.IsBase64Token(trimmed) {
+	// Structured IDs (ULID/KSUID/ObjectID/HexID) follow the same view safety as
+	// UUIDs: safe on reads and open-test data writes, unsafe on bare-receipt and
+	// between-tests writes.
+	if dynamicval.IsULID(trimmed) || dynamicval.IsKSUID(trimmed) || dynamicval.IsObjectID(trimmed) || dynamicval.IsHexID(trimmed) {
+		if !uuidSafeInView {
+			return false, true
+		}
+		return true, true
+	}
+	// High-entropy opaque tokens and standard base64 tokens (containing +, /, =
+	// or when UUIDs are unsafe in this view) never split a bucket, while plain
+	// URL-safe text IDs/emails stay bucketable on data-bearing reads.
+	if dynamicval.IsHighEntropyOpaqueToken(trimmed) {
 		return false, false
 	}
-	if !uuidSafeInView && (dynamicval.IsObjectID(trimmed) || dynamicval.IsHexID(trimmed)) {
-		return false, true
+	if dynamicval.IsBase64Token(trimmed) && (!uuidSafeInView || strings.ContainsAny(trimmed, "+/=")) {
+		return false, false
 	}
-	// Epoch seconds/millis/nanos near modern clocks (10..19 digits starting with 16..20).
+	// Epoch seconds/millis/nanos near modern clocks (10..19 digits starting with 15..22).
 	if isLikelyEpochTimestampDigits(trimmed) {
 		return false, false
 	}
@@ -884,8 +910,14 @@ func clampInt32(v int64) int32 {
 	return int32(v)
 }
 
+func formatDayEpochISO(dayEpoch int32) string {
+	return time.Unix(int64(dayEpoch)*86400, 0).UTC().Format("2006-01-02")
+}
+
 // ClockDateZoneRankParsed computes the 3-tier dynamicval.ClockDateZoneRank
-// directly from pre-parsed recorded and live dates in ~15 ns (zero parsing).
+// by delegating directly to dynamicval.ClockDateZoneRank (which uses
+// dynamicval.SameClockDateInKnownZones with opts.AppZone) rather than copying
+// calendar-day or timezone-offset logic.
 func ClockDateZoneRankParsed(recDate, liveDate ShapeBucketParsedDate, recAt, now time.Time, appZone *time.Location) uint8 {
 	if recAt.IsZero() || now.IsZero() {
 		return dynamicval.DateZoneRankKnownZone
@@ -893,32 +925,15 @@ func ClockDateZoneRankParsed(recDate, liveDate ShapeBucketParsedDate, recAt, now
 	if recDate.Kind != shapeDateKindDay || liveDate.Kind != shapeDateKindDay {
 		return dynamicval.DateZoneRankKnownZone
 	}
-	sameIn := func(loc *time.Location) bool {
-		if loc == nil {
-			return false
-		}
-		return (liveDate.DayEpoch - dayEpochInLoc(now, loc)) == (recDate.DayEpoch - dayEpochInLoc(recAt, loc))
-	}
-	if sameIn(time.UTC) || sameIn(time.Local) || sameIn(recAt.Location()) || sameIn(now.Location()) || sameIn(appZone) {
-		return dynamicval.DateZoneRankKnownZone
-	}
-	// Check raw calendar date difference in recorded/now own wall dates.
-	if (liveDate.DayEpoch - utcDayEpoch(now)) == (recDate.DayEpoch - utcDayEpoch(recAt)) {
-		return dynamicval.DateZoneRankKnownZone
-	}
-	// Check whether any IANA offset (-12h..+14h) aligns the day distance
-	// (matching dynamicval.SameClockDistance cross-zone calendar-day semantics).
-	recDelta := liveDate.DayEpoch - recDate.DayEpoch
-	nowDelta := utcDayEpoch(now) - utcDayEpoch(recAt)
-	if recDelta == nowDelta || recDelta == nowDelta-1 || recDelta == nowDelta+1 {
-		for offMin := -12 * 60; offMin <= 14*60; offMin += 15 {
-			loc := time.FixedZone("", offMin*60)
-			if sameIn(loc) {
-				return dynamicval.DateZoneRankOtherOffset
-			}
-		}
-	}
-	return dynamicval.DateZoneRankMismatch
+	return dynamicval.ClockDateZoneRank(
+		formatDayEpochISO(recDate.DayEpoch),
+		formatDayEpochISO(liveDate.DayEpoch),
+		dynamicval.Options{
+			RecordedAt: recAt,
+			Now:        now,
+			AppZone:    appZone,
+		},
+	)
 }
 
 func shapeBucketViewShapeKey(db MockMemDb, cfg ShapeBucketConfig) string {
@@ -949,26 +964,29 @@ func shapeBucketViewShapeKey(db MockMemDb, cfg ShapeBucketConfig) string {
 // shapeBucketBuilder accumulates compact value-only structures during the
 // singleflight leader pass and finalizes into an immutable *ShapeBucketIndex.
 type shapeBucketBuilder struct {
-	curPause    int
-	sched       *models.WindowSchedule
-	hasSched    bool
-	isWrite     bool
-	outsideView bool
-	baseUnix    int64
-	hasBase     bool
-	numSlots    int
-	hasSlots    bool
-	varArity    bool
-	allHasData  bool
-	allEchoID   bool
+	curPause      int
+	sched         *models.WindowSchedule
+	hasSched      bool
+	isWrite       bool
+	outsideView   bool
+	baseUnix      int64
+	hasBase       bool
+	numSlots      int
+	hasSlots      bool
+	varArity      bool
+	varArityCount int
+	allHasData    bool
+	allEchoID     bool
 
-	nameSlab   []byte
-	recs       []ShapeBucketRecMeta
-	posUnsafe  []bool
-	posIsDate  []bool
-	posSawUUID []bool
-	posHashes  [][]uint64
-	posRecIdxs [][]uint32
+	nameSlab           []byte
+	recs               []ShapeBucketRecMeta
+	posUnsafe          []bool
+	posIsDate          []bool
+	posCaseInsensitive []bool
+	posCaseSet         []bool
+	posSawUUID         []bool
+	posHashes          [][]uint64
+	posRecIdxs         [][]uint32
 
 	datePosOrdinals []int
 	dateSlots       [][]ShapeBucketParsedDate
@@ -1067,6 +1085,8 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) {
 		b.numSlots = nSlots
 		b.posUnsafe = make([]bool, nSlots)
 		b.posIsDate = make([]bool, nSlots)
+		b.posCaseInsensitive = make([]bool, nSlots)
+		b.posCaseSet = make([]bool, nSlots)
 		b.posSawUUID = make([]bool, nSlots)
 		b.posHashes = make([][]uint64, nSlots)
 		b.posRecIdxs = make([][]uint32, nSlots)
@@ -1075,10 +1095,25 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) {
 			b.datePosOrdinals[p] = -1
 		}
 	} else if nSlots != b.numSlots {
-		b.varArity = true
+		b.varArityCount++
+		if b.varArityCount > 16 {
+			b.varArity = true
+		}
 		b.undecidedRecs = append(b.undecidedRecs, recIdx)
 		b.totalBytes += 4
 		return
+	}
+
+	setDateAt := func(ord int, ri uint32, pd ShapeBucketParsedDate) {
+		ds := b.dateSlots[ord]
+		need := int(ri) + 1
+		if len(ds) < need {
+			grow := need - len(ds)
+			ds = append(ds, make([]ShapeBucketParsedDate, grow)...)
+			b.totalBytes += int64(grow) * 12
+		}
+		ds[ri] = pd
+		b.dateSlots[ord] = ds
 	}
 
 	for p := 0; p < nSlots; p++ {
@@ -1096,16 +1131,14 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) {
 			if ord < 0 {
 				ord = len(b.dateSlots)
 				b.datePosOrdinals[p] = ord
-				b.dateSlots = append(b.dateSlots, make([]ShapeBucketParsedDate, recIdx))
+				b.dateSlots = append(b.dateSlots, nil)
 				b.dateHasRaw = append(b.dateHasRaw, false)
-				b.totalBytes += int64(recIdx) * 12
 			}
 			pd := ParseShapeBucketDate(sl.Value, b.baseUnix)
 			if pd.Kind == shapeDateKindRaw {
 				b.dateHasRaw[ord] = true
 			}
-			b.dateSlots[ord] = append(b.dateSlots[ord], pd)
-			b.totalBytes += 12
+			setDateAt(ord, recIdx, pd)
 			continue
 		}
 		if ord := b.datePosOrdinals[p]; ord >= 0 {
@@ -1114,11 +1147,24 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) {
 			if pd.Kind == shapeDateKindRaw {
 				b.dateHasRaw[ord] = true
 			}
-			b.dateSlots[ord] = append(b.dateSlots[ord], pd)
-			b.totalBytes += 12
+			setDateAt(ord, recIdx, pd)
 			continue
 		}
 		if b.posUnsafe[p] {
+			continue
+		}
+		if !b.posCaseSet[p] {
+			b.posCaseSet[p] = true
+			b.posCaseInsensitive[p] = sl.CaseInsensitive
+		} else if b.posCaseInsensitive[p] != sl.CaseInsensitive {
+			// Inconsistent case-folding flags across recordings on the same
+			// position -> downgrade to posUnsafe so hashes can never diverge.
+			b.posUnsafe[p] = true
+			if len(b.posHashes[p]) > 0 {
+				b.totalBytes -= int64(len(b.posHashes[p])) * 12
+				b.posHashes[p] = nil
+				b.posRecIdxs[p] = nil
+			}
 			continue
 		}
 		safe, sawUUID := isShapeBucketSlotSafe(sl, b.uuidSafeNow())
@@ -1251,6 +1297,7 @@ func (b *shapeBucketBuilder) finalize(complete, truncated bool) *ShapeBucketInde
 		recs:               recs,
 		posUnsafe:          b.posUnsafe,
 		posIsDate:          b.posIsDate,
+		posCaseInsensitive: b.posCaseInsensitive,
 		posIndexes:         posIndexes,
 		datePosOrdinals:    b.datePosOrdinals,
 		dateSlots:          b.dateSlots,
@@ -1366,7 +1413,7 @@ func clipParsedDates(s []ShapeBucketParsedDate) []ShapeBucketParsedDate {
 //     and FIFO eviction automatically.
 //   - Always sets UseStructuralOutsideRevision=true so AdmitWindowMock never
 //     invalidates the warm bucket index.
-//   - Zero pointers (%p) and zero live values in the cache key.
+//   - Zero pointer addresses and zero live values in the cache key.
 //   - Truncated / over-limit indexes ALWAYS return Complete=false, Truncated=true
 //     and never cause a false refusal.
 func GetOrBuildShapeBucketIndex(ctx context.Context, db MockMemDb, cfg ShapeBucketConfig) (*ShapeBucketIndex, bool, error) {
@@ -1457,8 +1504,7 @@ func GetOrBuildShapeBucketIndex(ctx context.Context, db MockMemDb, cfg ShapeBuck
 		// RunSharedPreparedShapeScan never caches "nothing found".
 		if sawRawMocks > 0 {
 			if !emitChunk() {
-				builtIdx.Complete = false
-				builtIdx.Truncated = true
+				builtIdx = &ShapeBucketIndex{Complete: false, Truncated: true}
 			}
 		}
 		return nil
@@ -1494,20 +1540,16 @@ func GetOrBuildShapeBucketIndex(ctx context.Context, db MockMemDb, cfg ShapeBuck
 	if fromCache && !leaderBuilt && cfg.Stats != nil {
 		cfg.Stats.CacheHits.Add(1)
 	}
+	// Never mutate a published/cached *ShapeBucketIndex in place (race-free).
+	if !res.Complete || res.Truncated {
+		return &ShapeBucketIndex{Complete: false, Truncated: res.Truncated}, fromCache, nil
+	}
 	idx := res.Summary.idx
 	if idx == nil {
 		if builtIdx != nil {
 			idx = builtIdx
 		} else {
-			idx = &ShapeBucketIndex{Complete: false, Truncated: res.Truncated}
-		}
-	}
-	// Never mark Complete=true if RunSharedPreparedShapeScan observed truncation
-	// or a mid-scan snapshot change (Condition d).
-	if !res.Complete || res.Truncated {
-		idx.Complete = false
-		if res.Truncated {
-			idx.Truncated = true
+			return &ShapeBucketIndex{Complete: false}, fromCache, nil
 		}
 	}
 	return idx, fromCache, nil
@@ -1542,6 +1584,14 @@ func (idx *ShapeBucketIndex) Query(liveSlots []ShapeBucketSlot, opts ShapeBucket
 			continue
 		}
 		liveSl := liveSlots[p]
+		// If live caller asks for case-insensitive matching on a position built
+		// case-sensitively, skip position p so we are never stricter than live.
+		if p < len(idx.posCaseInsensitive) {
+			if liveSl.CaseInsensitive && !idx.posCaseInsensitive[p] {
+				continue
+			}
+			liveSl.CaseInsensitive = idx.posCaseInsensitive[p]
+		}
 		// Apply the same Condition (a)/(b) safety check on the live slot so an
 		// uncertain or dynamic live value never triggers a false refusal.
 		safe, _ := isShapeBucketSlotSafe(liveSl, idx.UUIDSafeInView)
@@ -1672,11 +1722,40 @@ func (idx *ShapeBucketIndex) filterVisibleRecs(in []uint32, opts ShapeBucketQuer
 	return out
 }
 
+func (idx *ShapeBucketIndex) canRejectDateMismatch() bool {
+	if len(idx.dateSlots) == 0 {
+		return false
+	}
+	for _, raw := range idx.dateHasRaw {
+		if raw {
+			return false
+		}
+	}
+	return true
+}
+
+func (idx *ShapeBucketIndex) filterDateMismatches(cands []uint32, liveDates []ShapeBucketParsedDate, opts ShapeBucketQueryOpts) []uint32 {
+	if !opts.RejectDateMismatch || len(liveDates) == 0 || opts.Now.IsZero() || !idx.canRejectDateMismatch() {
+		return cands
+	}
+	kept := make([]uint32, 0, len(cands))
+	for _, ri := range cands {
+		if idx.candidateDateZoneRank(ri, liveDates, opts) < dynamicval.DateZoneRankMismatch {
+			kept = append(kept, ri)
+		}
+	}
+	return kept
+}
+
 func (idx *ShapeBucketIndex) finalizeSmallCandidates(cands []uint32, liveSlots []ShapeBucketSlot, opts ShapeBucketQueryOpts) ShapeBucketQueryResult {
+	liveDates := idx.parseLiveDates(liveSlots)
+	cands = idx.filterDateMismatches(cands, liveDates, opts)
+	if len(cands) == 0 {
+		return ShapeBucketQueryResult{NeverRecorded: true}
+	}
 	if len(cands) <= 1 {
 		return ShapeBucketQueryResult{Candidates: cands}
 	}
-	liveDates := idx.parseLiveDates(liveSlots)
 	idx.sortCandidatesInPlace(cands, liveDates, opts)
 	return ShapeBucketQueryResult{Candidates: cands}
 }
@@ -1784,10 +1863,12 @@ func (idx *ShapeBucketIndex) sortCandidatesInPlace(cands []uint32, liveDates []S
 	}
 }
 
-func liveDateDayDistanceHash(liveDates []ShapeBucketParsedDate, now time.Time) (uint64, int32) {
+func liveDateDayDistanceHash(liveDates []ShapeBucketParsedDate, now time.Time, appZone *time.Location) (uint64, int32) {
 	nowDay := int32(0)
+	utcDay := int32(0)
 	if !now.IsZero() {
-		nowDay = utcDayEpoch(now)
+		nowDay = dayEpochInLoc(now, appZone)
+		utcDay = utcDayEpoch(now)
 	}
 	h := sha256.New()
 	var buf [12]byte
@@ -1797,7 +1878,7 @@ func liveDateDayDistanceHash(liveDates []ShapeBucketParsedDate, now time.Time) (
 		binary.LittleEndian.PutUint16(buf[2:4], uint16(ld.TZOffsetM))
 		dayDist := ld.DayEpoch - nowDay
 		binary.LittleEndian.PutUint32(buf[4:8], uint32(dayDist))
-		binary.LittleEndian.PutUint32(buf[8:12], 0)
+		binary.LittleEndian.PutUint32(buf[8:12], uint32(utcDay))
 		_, _ = h.Write(buf[:])
 	}
 	sum := h.Sum(nil)
@@ -1826,6 +1907,12 @@ func (idx *ShapeBucketIndex) buildRankEntryCandidates(liveSlots []ShapeBucketSlo
 			continue
 		}
 		liveSl := liveSlots[p]
+		if p < len(idx.posCaseInsensitive) {
+			if liveSl.CaseInsensitive && !idx.posCaseInsensitive[p] {
+				continue
+			}
+			liveSl.CaseInsensitive = idx.posCaseInsensitive[p]
+		}
 		safe, _ := isShapeBucketSlotSafe(liveSl, idx.UUIDSafeInView)
 		if !safe {
 			continue
@@ -1873,6 +1960,7 @@ func (idx *ShapeBucketIndex) buildRankEntryCandidates(liveSlots []ShapeBucketSlo
 		cur = cp
 	}
 	liveDates := idx.parseLiveDates(liveSlots)
+	cur = idx.filterDateMismatches(cur, liveDates, opts)
 	idx.sortCandidatesInPlace(cur, liveDates, opts)
 	return cur
 }
@@ -1884,21 +1972,22 @@ func (idx *ShapeBucketIndex) getOrBuildRankEntry(
 	opts ShapeBucketQueryOpts,
 ) (*shapeBucketRankEntry, error) {
 	liveDates := idx.parseLiveDates(liveSlots)
-	ldHash, liveDay := liveDateDayDistanceHash(liveDates, opts.Now)
+	ldHash, liveDay := liveDateDayDistanceHash(liveDates, opts.Now, opts.AppZone)
 	curPause := int16(-1)
 	if opts.HasCurPause && opts.CurPause >= math.MinInt16 && opts.CurPause <= math.MaxInt16 {
 		curPause = int16(opts.CurPause)
 	}
 	rk := shapeBucketRankKey{
-		bucketSig:        bucketSig,
-		liveDateHash:     ldHash,
-		liveDayUTC:       liveDay,
-		appZoneKey:       appZoneValueKey(opts.AppZone, opts.Now),
-		loginHash:        opts.LoginHash,
-		curPause:         curPause,
-		hasCurPause:      opts.HasCurPause,
-		presentPauseOnly: opts.PresentPauseOnly,
-		excludeOut:       opts.ExcludeOutside,
+		bucketSig:          bucketSig,
+		liveDateHash:       ldHash,
+		liveDayUTC:         liveDay,
+		appZoneKey:         appZoneValueKey(opts.AppZone, opts.Now),
+		loginHash:          opts.LoginHash,
+		curPause:           curPause,
+		hasCurPause:        opts.HasCurPause,
+		presentPauseOnly:   opts.PresentPauseOnly,
+		excludeOut:         opts.ExcludeOutside,
+		rejectDateMismatch: opts.RejectDateMismatch,
 	}
 
 	idx.rankMu.Lock()
@@ -1976,10 +2065,16 @@ func (idx *ShapeBucketIndex) getOrBuildRankEntry(
 
 // ClaimNextOrdered handles giant single buckets (e.g. 6,000 recordings
 // differing only in date, or 200 concurrent callers claiming the recorded call
-// with today's date): ranks candidates ONCE via singleflight under a value-only
-// (bucketSig, dayDistance, liveDayUTC, appZone, login, pause) key and hands
-// each concurrent caller the next unused recording in O(1) amortized via
+// with today's date, or 200 bare-receipt / between-tests data writes with a new
+// UUID): ranks candidates ONCE via singleflight under a value-only key and
+// hands each concurrent caller the next unused recording in O(1) amortized via
 // lock-free spent/inFlight bitsets.
+//
+// Between-tests data writes should set opts.PresentPauseOnly = true (and/or
+// check meta.PauseIdx == curPause in tryClaim, returning ShapeBucketClaimStop
+// if outside the present pause) so writes never cross pauses. Repeatable reads
+// that should not permanently burn spentBits may return
+// ShapeBucketClaimWonKeepUnspent.
 //
 // isSpent is checked on recording name metadata BEFORE tryClaim loads or
 // admits the mock from disk.
@@ -2096,6 +2191,9 @@ func (idx *ShapeBucketIndex) ClaimNextOrdered(
 				markSpent(pos)
 				releaseInFlight(pos)
 				return true, ri, nil
+			case ShapeBucketClaimWonKeepUnspent:
+				releaseInFlight(pos)
+				return true, ri, nil
 			case ShapeBucketClaimAlreadySpent:
 				markSpent(pos)
 				releaseInFlight(pos)
@@ -2170,17 +2268,38 @@ func HydrateWindowMockByName(db MockMemDb, kind models.Kind, keys []string, targ
 	return found, nil
 }
 
-type shapeBucketFallbackSlot struct{}
+type shapeBucketFallbackSlot[R any] struct{}
 
-type shapeBucketFallbackCall struct {
+type shapeBucketFallbackCall[R any] struct {
 	done chan struct{}
-	res  any
+	res  R
 	err  error
 }
 
-type shapeBucketFallbackCoalescer struct {
+type shapeBucketFallbackCoalescer[R any] struct {
 	mu       sync.Mutex
-	inFlight map[[32]byte]*shapeBucketFallbackCall
+	hooked   bool
+	inFlight map[[32]byte]*shapeBucketFallbackCall[R]
+}
+
+func (fc *shapeBucketFallbackCoalescer[R]) clear() {
+	fc.mu.Lock()
+	fc.hooked = false
+	fc.inFlight = nil
+	fc.mu.Unlock()
+}
+
+func (fc *shapeBucketFallbackCoalescer[R]) armWhenRestaged(base MockMemDb) {
+	fc.mu.Lock()
+	if fc.hooked {
+		fc.mu.Unlock()
+		return
+	}
+	fc.hooked = true
+	fc.mu.Unlock()
+	WhenRestaged(base, shapeBucketFallbackSlot[R]{}, func() {
+		fc.clear()
+	})
 }
 
 // RunShapeBucketSharedFallback runs a singleflight-coalesced fallback pass when
@@ -2211,20 +2330,21 @@ func RunShapeBucketSharedFallback[R any](
 		res, err := run(ctx)
 		return res, false, err
 	}
-	raw, kept := Keep(base, shapeBucketFallbackSlot{}, func() any {
-		return &shapeBucketFallbackCoalescer{}
+	raw, kept := Keep(base, shapeBucketFallbackSlot[R]{}, func() any {
+		return &shapeBucketFallbackCoalescer[R]{}
 	})
 	if !kept {
 		res, err := run(ctx)
 		return res, false, err
 	}
-	fc, ok := raw.(*shapeBucketFallbackCoalescer)
+	fc, ok := raw.(*shapeBucketFallbackCoalescer[R])
 	if !ok || fc == nil {
 		res, err := run(ctx)
 		return res, false, err
 	}
+	fc.armWhenRestaged(base)
 
-	fk := buildFallbackCoalesceKey(db, kind, shapeKey, liveSlots, now, appZone)
+	fk := buildFallbackCoalesceKey(db, base, kind, shapeKey, liveSlots, now, appZone)
 	for round := 0; round <= maxShapeScanWaitRetries; round++ {
 		fc.mu.Lock()
 		if inFlight, exists := fc.inFlight[fk]; exists {
@@ -2249,14 +2369,11 @@ func RunShapeBucketSharedFallback[R any](
 				// retry so a healthy waiter can lead.
 				continue
 			}
-			if typed, okT := inFlight.res.(R); okT {
-				return typed, true, nil
-			}
-			return zero, true, nil
+			return inFlight.res, true, nil
 		}
-		call := &shapeBucketFallbackCall{done: make(chan struct{})}
+		call := &shapeBucketFallbackCall[R]{done: make(chan struct{})}
 		if fc.inFlight == nil {
-			fc.inFlight = make(map[[32]byte]*shapeBucketFallbackCall, 4)
+			fc.inFlight = make(map[[32]byte]*shapeBucketFallbackCall[R], 4)
 		}
 		fc.inFlight[fk] = call
 		fc.mu.Unlock()
@@ -2315,7 +2432,7 @@ func RunShapeBucketSharedFallback[R any](
 	return res, false, err
 }
 
-func buildFallbackCoalesceKey(db MockMemDb, kind models.Kind, shapeKey string, liveSlots []ShapeBucketSlot, now time.Time, appZone *time.Location) [32]byte {
+func buildFallbackCoalesceKey(db, base MockMemDb, kind models.Kind, shapeKey string, liveSlots []ShapeBucketSlot, now time.Time, appZone *time.Location) [32]byte {
 	h := sha256.New()
 	_, _ = h.Write([]byte(kind))
 	_, _ = h.Write([]byte{0})
@@ -2324,25 +2441,53 @@ func buildFallbackCoalesceKey(db MockMemDb, kind models.Kind, shapeKey string, l
 	_, _ = h.Write([]byte(DynamicScopeKeyOf(db)))
 	_, _ = h.Write([]byte{0})
 	_, _ = h.Write([]byte(appZoneValueKey(appZone, now)))
+
+	recGen, hasRec := RecordedSetGenOf(db)
+	if (!hasRec || recGen == 0) && base != nil && base != db {
+		recGen, _ = RecordedSetGenOf(base)
+	}
+	stageGen, _, outsideRev, _ := captureShapeScanKindCoords(db, kind, true)
 	curPause, _, hasPause := CurrentPauseIndex(db)
-	var pbuf [16]byte
-	binary.LittleEndian.PutUint32(pbuf[0:4], uint32(curPause))
+	var ws, we int64
+	if db != nil {
+		s, e := db.CurrentTestWindow()
+		if !s.IsZero() {
+			ws = s.UnixNano()
+		}
+		if !e.IsZero() {
+			we = e.UnixNano()
+		}
+	}
+	var pbuf [64]byte
+	binary.LittleEndian.PutUint64(pbuf[0:8], recGen)
+	binary.LittleEndian.PutUint64(pbuf[8:16], models.MockRulesGeneration())
+	binary.LittleEndian.PutUint64(pbuf[16:24], stageGen)
+	binary.LittleEndian.PutUint64(pbuf[24:32], outsideRev)
+	binary.LittleEndian.PutUint64(pbuf[32:40], uint64(ws))
+	binary.LittleEndian.PutUint64(pbuf[40:48], uint64(we))
+	binary.LittleEndian.PutUint32(pbuf[48:52], uint32(curPause))
 	if hasPause {
-		pbuf[4] = 1
+		pbuf[52] = 1
 	}
 	if sv, ok := SequenceViewOf(db); ok && sv.Test != "" {
-		pbuf[5] = 1
+		pbuf[53] = 1
 		_, _ = h.Write([]byte(sv.Test))
 	}
 	if OutsideTestView(db) {
-		pbuf[6] = 1
+		pbuf[54] = 1
+	}
+	if MarkCallRound(db).BeforeFirstTest() {
+		pbuf[55] = 1
 	}
 	nowDay := int32(0)
+	utcDay := int32(0)
 	if !now.IsZero() {
-		nowDay = utcDayEpoch(now)
+		nowDay = dayEpochInLoc(now, appZone)
+		utcDay = utcDayEpoch(now)
 	}
-	binary.LittleEndian.PutUint32(pbuf[8:12], uint32(nowDay))
-	_, _ = h.Write(pbuf[:])
+	binary.LittleEndian.PutUint32(pbuf[56:60], uint32(nowDay))
+	binary.LittleEndian.PutUint32(pbuf[60:64], uint32(utcDay))
+	_, _ = h.Write(pbuf[:64])
 
 	var sbuf [12]byte
 	for _, sl := range liveSlots {
