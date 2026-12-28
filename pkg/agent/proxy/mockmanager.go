@@ -200,6 +200,7 @@ type MockManager struct {
 	// rebuilt unnecessarily.
 	outsidePoolRev         uint64
 	outsidePoolSwapping    atomic.Int32
+	outsidePoolStaging     atomic.Int32
 	outsidePoolRevByKind   map[models.Kind]*uint64
 	outsidePoolAdmitByKind map[models.Kind]*uint64
 
@@ -1869,7 +1870,7 @@ func (m *MockManager) bumpOutsidePoolAdmitKind(kind models.Kind) {
 // identical to OutsidePoolRevision except off-heap AdmitServedMock promotions
 // do not invalidate giant off-heap chunk caches.
 func (m *MockManager) OutsidePoolStructuralRevision(kind models.Kind) uint64 {
-	if m.outsidePoolSwapping.Load() > 0 {
+	if m.outsidePoolSwapping.Load() > 0 || m.outsidePoolStaging.Load() > 0 {
 		return integrations.RestagedGeneration
 	}
 	base := atomic.LoadUint64(&m.outsidePoolRev) + 1
@@ -1915,7 +1916,7 @@ func (m *MockManager) StructuralStagingGeneration() uint64 { return m.stagingEpo
 // outside-test view phase changes, or an app-start recording is first kept
 // so concurrent callers re-order it behind unused equal start recordings.
 func (m *MockManager) OutsidePoolRevision(kind models.Kind) uint64 {
-	if m.outsidePoolSwapping.Load() > 0 {
+	if m.outsidePoolSwapping.Load() > 0 || m.outsidePoolStaging.Load() > 0 {
 		return integrations.RestagedGeneration
 	}
 	base := atomic.LoadUint64(&m.outsidePoolRev) + 1
@@ -3267,15 +3268,18 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 	if retainStartup && !m.canRetainStartupLocked(filtered, start, end, scope) {
 		return agent.ErrStartupNotRetained
 	}
-	// B2: Keep outsidePoolSwapping raised from disk-window unpublish through
+	// Keep outsidePoolStaging raised from disk-window unpublish through
 	// bumpOutsidePoolRevision so concurrent staging-scoped index builds cannot
 	// observe the new RecordedSetGen/StagingEpoch while reading unpublished or
 	// outgoing pools and cache an empty/stale index under the new set's key.
-	swapping := true
-	m.outsidePoolSwapping.Add(1)
+	// Only OutsidePoolRevision / OutsidePoolStructuralRevision read this counter;
+	// RevisionByKind stays unaffected so concurrent window cohort loads still
+	// advance RevisionByKind during a staging.
+	staging := true
+	m.outsidePoolStaging.Add(1)
 	defer func() {
-		if swapping {
-			m.outsidePoolSwapping.Add(-1)
+		if staging {
+			m.outsidePoolStaging.Add(-1)
 		}
 	}()
 	if detachPoolWin {
@@ -4145,9 +4149,9 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 		m.clearUnscopedSpent()
 	}
 	m.bumpOutsidePoolRevision()
-	if swapping {
-		swapping = false
-		m.outsidePoolSwapping.Add(-1)
+	if staging {
+		staging = false
+		m.outsidePoolStaging.Add(-1)
 	}
 	// What the parsers built of the trees this staging replaced goes with
 	// them (WhenRestaged), once every generation moved. A store into the
