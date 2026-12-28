@@ -3,6 +3,7 @@ package http_test
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -54,6 +55,42 @@ func (c *countingPostFindDB) StreamWindowOffHeapCohortPartitioned(
 	)
 }
 
+func makePostFind(name, method, rawURL, reqBody, resp string, ts time.Time, perTest bool) *models.Mock {
+	m := makeHTTPWindowMock(name, method, rawURL, resp, ts)
+	m.Spec.HTTPReq.Header = map[string]string{
+		"Host": "127.0.0.1:8097",
+	}
+	if reqBody != "" {
+		m.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+	}
+	if qIdx := strings.IndexByte(rawURL, '?'); qIdx >= 0 {
+		if vals, err := url.ParseQuery(rawURL[qIdx+1:]); err == nil && len(vals) > 0 {
+			m.Spec.HTTPReq.URLParams = make(map[string]string, len(vals))
+			for k, vs := range vals {
+				if len(vs) > 0 {
+					m.Spec.HTTPReq.URLParams[k] = vs[0]
+				}
+			}
+		}
+	}
+	m.Spec.HTTPReq.Body = reqBody
+	m.Spec.HTTPResp.Header = map[string]string{
+		"Content-Type":   "application/json",
+		"Content-Length": fmt.Sprintf("%d", len(resp)),
+	}
+	if perTest {
+		m.TestModeInfo.IsFiltered = true
+		m.TestModeInfo.Lifetime = models.LifetimePerTest
+		m.TestModeInfo.LifetimeDerived = true
+		m.TestModeInfo.Consume = models.ConsumeCursorSaturate
+	} else {
+		m.TestModeInfo.Lifetime = models.LifetimeSession
+		m.TestModeInfo.LifetimeDerived = true
+		m.TestModeInfo.Consume = models.ConsumeReuse
+	}
+	return m
+}
+
 func TestHTTP_PostFindBodyUUID_OpenTest_OwnRowsServedAtomicallyZeroWalk(t *testing.T) {
 	provenswitch.Pin(false)
 	t.Cleanup(provenswitch.Unpin)
@@ -63,32 +100,6 @@ func TestHTTP_PostFindBodyUUID_OpenTest_OwnRowsServedAtomicallyZeroWalk(t *testi
 	wins := []models.TestWindow{
 		{TestCase: "tc-1", Start: base.Add(20 * time.Second), End: base.Add(40 * time.Second)},
 		{TestCase: "tc-2", Start: base.Add(120 * time.Second), End: base.Add(140 * time.Second)},
-	}
-
-	makePostFind := func(name, method, rawURL, reqBody, resp string, ts time.Time, perTest bool) *models.Mock {
-		m := makeHTTPWindowMock(name, method, rawURL, resp, ts)
-		m.Spec.HTTPReq.Header = map[string]string{
-			"Host": "127.0.0.1:8097",
-		}
-		if reqBody != "" {
-			m.Spec.HTTPReq.Header["Content-Type"] = "application/json"
-		}
-		m.Spec.HTTPReq.Body = reqBody
-		m.Spec.HTTPResp.Header = map[string]string{
-			"Content-Type":   "application/json",
-			"Content-Length": fmt.Sprintf("%d", len(resp)),
-		}
-		if perTest {
-			m.TestModeInfo.IsFiltered = true
-			m.TestModeInfo.Lifetime = models.LifetimePerTest
-			m.TestModeInfo.LifetimeDerived = true
-			m.TestModeInfo.Consume = models.ConsumeCursorSaturate
-		} else {
-			m.TestModeInfo.Lifetime = models.LifetimeSession
-			m.TestModeInfo.LifetimeDerived = true
-			m.TestModeInfo.Consume = models.ConsumeReuse
-		}
-		return m
 	}
 
 	buildOpenEnv := func(t *testing.T, outsideN int, tc1Extra, tc2Own []*models.Mock) *countingPostFindDB {
@@ -413,4 +424,419 @@ func TestHTTP_PostFindBodyUUID_OpenTest_OwnRowsServedAtomicallyZeroWalk(t *testi
 			t.Fatalf("open test 1c 8 new-UUID writes: served=%d want=1", writeOK)
 		}
 	})
+}
+
+// TestHTTP_List20_RecordedIDAt150Of300_OpenTest_200Callers verifies that a
+// 20-element JSON list body with 300 outside recordings never caps or buries a
+// recorded UUID at position 150 behind earlier different-UUID recordings under
+// 200 concurrent callers with a test open (with and without own rows) and
+// between tests, for reads, echoed writes, and bare-receipt writes.
+func TestHTTP_List20_RecordedIDAt150Of300_OpenTest_200Callers(t *testing.T) {
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	liveNow := base.Add(24 * time.Hour)
+	wins := []models.TestWindow{
+		{TestCase: "tc-1", Start: base.Add(30 * time.Second), End: base.Add(40 * time.Second)},
+		{TestCase: "tc-2", Start: base.Add(120 * time.Second), End: base.Add(140 * time.Second)},
+	}
+	makeItems20 := func(seed int) string {
+		var sb strings.Builder
+		sb.WriteByte('[')
+		for i := 0; i < 20; i++ {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			fmt.Fprintf(&sb, `"item-%02d"`, i)
+		}
+		sb.WriteByte(']')
+		_ = seed
+		return sb.String()
+	}
+	items20 := makeItems20(0)
+	targetIdx := 150
+	targetReadUID := fmt.Sprintf("550e8400-e29b-41d4-a716-446655%06x", targetIdx)
+	targetWriteUID := fmt.Sprintf("650e8400-e29b-41d4-a716-446655%06x", targetIdx)
+
+	type tcSpec struct {
+		name      string
+		openTest  bool
+		withOwn   bool
+		bareWrite bool
+	}
+	cases := []tcSpec{
+		{name: "open_no_own_read_and_echo_write", openTest: true, withOwn: false, bareWrite: false},
+		{name: "open_with_own_read_and_echo_write", openTest: true, withOwn: true, bareWrite: false},
+		{name: "open_no_own_bare_write_exact_150_wins", openTest: true, withOwn: false, bareWrite: true},
+		{name: "gap_read_and_bare_write_exact_150_wins", openTest: false, withOwn: false, bareWrite: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 32<<20)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = disk.Close() })
+			disk.SetIndexBudget(16 << 20)
+			disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+			tc1 := makePostFind("tc1-seed", "GET", "http://127.0.0.1:8097/seed", "", `{"ok":1}`, base.Add(35*time.Second), true)
+			if err := disk.Add(tc1); err != nil {
+				t.Fatal(err)
+			}
+			poolNames := make([]string, 0, 600)
+			for i := 0; i < 300; i++ {
+				uidR := fmt.Sprintf("550e8400-e29b-41d4-a716-446655%06x", i)
+				mr := makePostFind(
+					fmt.Sprintf("bg-list20-read-%04d", i), "POST", "http://127.0.0.1:8097/list20/_search",
+					fmt.Sprintf(`{"id":%q,"items":%s,"day":"2026-12-27"}`, uidR, items20),
+					fmt.Sprintf(`{"id":%q,"pos":%d}`, uidR, i),
+					base.Add(50*time.Second+time.Duration(i)*time.Millisecond), false,
+				)
+				if err := disk.Add(mr); err != nil {
+					t.Fatal(err)
+				}
+				poolNames = append(poolNames, mr.Name)
+
+				uidW := fmt.Sprintf("650e8400-e29b-41d4-a716-446655%06x", i)
+				wResp := fmt.Sprintf(`{"id":%q,"pos":%d}`, uidW, i)
+				if tc.bareWrite {
+					wResp = `{"ok":true}`
+				}
+				mw := makePostFind(
+					fmt.Sprintf("bg-list20-write-%04d", i), "POST", "http://127.0.0.1:8097/list20/write",
+					fmt.Sprintf(`{"id":%q,"items":%s,"day":"2026-12-27"}`, uidW, items20),
+					wResp,
+					base.Add(55*time.Second+time.Duration(i)*time.Millisecond), false,
+				)
+				if err := disk.Add(mw); err != nil {
+					t.Fatal(err)
+				}
+				poolNames = append(poolNames, mw.Name)
+			}
+
+			var tc2Own []*models.Mock
+			if tc.withOwn {
+				for i := 0; i < 5; i++ {
+					uid := fmt.Sprintf("750e8400-e29b-41d4-a716-446655%06x", i+1)
+					om := makePostFind(
+						fmt.Sprintf("own-list20-read-%d", i), "POST", "http://127.0.0.1:8097/list20/_search",
+						fmt.Sprintf(`{"id":%q,"items":%s,"day":"2026-12-27"}`, uid, items20),
+						fmt.Sprintf(`{"id":%q,"owner":"own","pos":%d}`, uid, i),
+						base.Add(125*time.Second+time.Duration(i)*time.Millisecond), true,
+					)
+					if err := disk.Add(om); err != nil {
+						t.Fatal(err)
+					}
+					tc2Own = append(tc2Own, om)
+				}
+			}
+			if err := disk.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			disk.Finalize()
+
+			pw, err := proxy.NewExactPoolWindow(disk, 32<<20, poolNames, false, time.Time{}, zap.NewNop())
+			if err != nil {
+				t.Fatal(err)
+			}
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SeedStartupCutoff(base.Add(20 * time.Second))
+			mm.SeedRecordedWindows(wins)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+			mm.SetExactPoolWindow(pw)
+			mm.SetRecordedDiskStores([]*proxy.DiskMocks{disk}, nil)
+			mm.SetRecordedOfKind(disk.RangeKind)
+			mm.SetRecordingSource(disk.RangeKeys)
+			mm.SetRecordedAll(disk.RangeAll)
+			mm.SetRecordedAllRequestsOnly(disk.RangeAllRequestsOnly)
+			mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(300*time.Second))
+			mm.ServeExactWorker(poolNames)
+			mm.ServeExactTest("tc-1", []*models.Mock{tc1})
+			mm.CloseActiveTestWindow()
+			mm.ServeExactPool("gap-1", poolNames)
+			if tc.openTest {
+				mm.ServeExactTest("tc-2", tc2Own)
+			}
+
+			h := httpparser.New(zap.NewNop())
+			// Check both 1 caller and 200 concurrent callers with today's date
+			// ("2026-12-28" vs recorded "2026-12-27") as well as same day.
+			for _, liveDay := range []string{"2026-12-28", "2026-12-27"} {
+				code1, _, body1 := sendRealDoorHTTP(t, h, mm, http.MethodPost,
+					"http://127.0.0.1:8097/list20/_search",
+					fmt.Sprintf(`{"id":%q,"items":%s,"day":%q}`, targetReadUID, items20, liveDay))
+				if code1 != http.StatusOK || !strings.Contains(body1, `"pos":150`) || !strings.Contains(body1, targetReadUID) {
+					t.Fatalf("list20 read #150 1c day=%s: status=%d body=%q", liveDay, code1, body1)
+				}
+				const callers = 200
+				var readOK, readWrong atomic.Int64
+				var sampleWrong atomic.Value
+				var wg sync.WaitGroup
+				start := make(chan struct{})
+				for i := 0; i < callers; i++ {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						<-start
+						code, _, body := sendRealDoorHTTP(t, h, mm, http.MethodPost,
+							"http://127.0.0.1:8097/list20/_search",
+							fmt.Sprintf(`{"id":%q,"items":%s,"day":%q}`, targetReadUID, items20, liveDay))
+						if code == http.StatusOK && strings.Contains(body, `"pos":150`) && strings.Contains(body, targetReadUID) {
+							readOK.Add(1)
+						} else {
+							readWrong.Add(1)
+							sampleWrong.CompareAndSwap(nil, fmt.Sprintf("code=%d body=%q", code, body))
+						}
+					}()
+				}
+				close(start)
+				wg.Wait()
+				if readOK.Load() != callers || readWrong.Load() != 0 {
+					t.Fatalf("list20 read #150 200c day=%s: ok=%d wrong=%d want ok=%d wrong=0 sample=%v", liveDay, readOK.Load(), readWrong.Load(), callers, sampleWrong.Load())
+				}
+			}
+
+			// Single write for recorded UUID at #150 with today's date must
+			// claim #150 itself (never #0).
+			wCode, _, wBody := sendRealDoorHTTP(t, h, mm, http.MethodPost,
+				"http://127.0.0.1:8097/list20/write",
+				fmt.Sprintf(`{"id":%q,"items":%s,"day":"2026-12-28"}`, targetWriteUID, items20))
+			if wCode != http.StatusOK {
+				t.Fatalf("list20 write #150: status=%d want=200 body=%q", wCode, wBody)
+			}
+			if !tc.bareWrite && (!strings.Contains(wBody, `"pos":150`) || !strings.Contains(wBody, targetWriteUID)) {
+				t.Fatalf("list20 echo write #150 got wrong row: %q", wBody)
+			}
+			consumed := mm.GetConsumedMocks()
+			found150 := false
+			found0 := false
+			for _, cm := range consumed {
+				if cm.Name == "bg-list20-write-0150" {
+					found150 = true
+				}
+				if cm.Name == "bg-list20-write-0000" {
+					found0 = true
+				}
+			}
+			if !found150 || found0 {
+				t.Fatalf("list20 write #150 consumed wrong mock: found150=%v found0=%v", found150, found0)
+			}
+		})
+	}
+}
+
+// TestHTTP_Mix_OtherPauseUUID_RefusedFast_And_OpenTest200c_NoWalk verifies that
+// (1) between tests with 200 concurrent callers mixing 100 new UUIDs, 11
+// present-pause UUIDs, and 89 UUIDs recorded once in a later pause (with
+// today's date, both plain body and 1-element list), the 89 other-pause UUIDs
+// are refused directly (zero app-start row 1900001 leaks, zero 30k walk); and
+// (2) with a test open holding 5 own rows and 200 concurrent new-UUID callers,
+// callers 1..5 each get a distinct own row and callers 6..200 refuse directly
+// with zero slow-path disk walks.
+func TestHTTP_Mix_OtherPauseUUID_RefusedFast_And_OpenTest200c_NoWalk(t *testing.T) {
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	liveNow := base.Add(24 * time.Hour)
+	wins := []models.TestWindow{
+		{TestCase: "tc-1", Start: base.Add(30 * time.Second), End: base.Add(40 * time.Second)},
+		{TestCase: "tc-2", Start: base.Add(120 * time.Second), End: base.Add(140 * time.Second)},
+		{TestCase: "tc-3", Start: base.Add(220 * time.Second), End: base.Add(240 * time.Second)},
+	}
+	for _, mode := range []string{"get_path", "plain", "list1"} {
+		label := mode
+		t.Run(label, func(t *testing.T) {
+			disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 32<<20)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = disk.Close() })
+			disk.SetIndexBudget(16 << 20)
+			disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+			mkReq := func(uid, day string) (string, string, string) {
+				switch mode {
+				case "get_path":
+					return http.MethodGet, fmt.Sprintf("http://127.0.0.1:8097/own/%s?before=%s", uid, day), ""
+				case "list1":
+					return http.MethodPost, "http://127.0.0.1:8097/own/find", fmt.Sprintf(`{"ids":[%q],"before":%q}`, uid, day)
+				default:
+					return http.MethodPost, "http://127.0.0.1:8097/own/find", fmt.Sprintf(`{"id":%q,"before":%q}`, uid, day)
+				}
+			}
+			// App-start row (1900001 analog) at Pause 0.
+			startUID := "19000001-e29b-41d4-a716-446655440001"
+			sMethod, sURL, sBody := mkReq(startUID, "2026-12-27")
+			startMock := makePostFind("bg-start-1900001", sMethod, sURL, sBody,
+				fmt.Sprintf(`{"id":%q,"row":"start-1900001"}`, startUID),
+				base.Add(5*time.Second), false)
+			if err := disk.Add(startMock); err != nil {
+				t.Fatal(err)
+			}
+			tc1 := makePostFind("tc1-seed", "GET", "http://127.0.0.1:8097/seed", "", `{"ok":1}`, base.Add(35*time.Second), true)
+			if err := disk.Add(tc1); err != nil {
+				t.Fatal(err)
+			}
+			poolNames := []string{startMock.Name}
+			var p1UIDs, p2UIDs []string
+			numBG := 400
+			if mode == "get_path" {
+				// Exceed the 4096 coarse-route threshold so GET /own/<uuid>
+				// exercises the giant coarse ShapeBucketIndex path (arrp-).
+				numBG = 4200
+			}
+			for i := 0; i < numBG; i++ {
+				var ts time.Time
+				uid := fmt.Sprintf("550e8400-e29b-41d4-a716-446655%06x", i+1)
+				if i < 50 {
+					ts = base.Add(50*time.Second + time.Duration(i)*time.Microsecond)
+					if len(p1UIDs) < 11 {
+						p1UIDs = append(p1UIDs, uid)
+					}
+				} else {
+					ts = base.Add(150*time.Second + time.Duration(i)*time.Microsecond)
+					if len(p2UIDs) < 89 {
+						p2UIDs = append(p2UIDs, uid)
+					}
+				}
+				rMethod, rURL, rBody := mkReq(uid, "2026-12-27")
+				m := makePostFind(fmt.Sprintf("bg-mix-%04d", i), rMethod, rURL, rBody,
+					fmt.Sprintf(`{"id":%q,"row":"row-%d"}`, uid, i),
+					ts, false)
+				if err := disk.Add(m); err != nil {
+					t.Fatal(err)
+				}
+				poolNames = append(poolNames, m.Name)
+			}
+			tc2Own := make([]*models.Mock, 0, 5)
+			for i := 0; i < 5; i++ {
+				uid := fmt.Sprintf("770e8400-e29b-41d4-a716-446655%06x", i+1)
+				oMethod, oURL, oBody := mkReq(uid, "2026-12-27")
+				om := makePostFind(fmt.Sprintf("own-mix-%d", i), oMethod, oURL, oBody,
+					fmt.Sprintf(`{"id":%q,"owner":"own","row":"own-%d"}`, uid, i),
+					base.Add(125*time.Second+time.Duration(i)*time.Millisecond), true)
+				if err := disk.Add(om); err != nil {
+					t.Fatal(err)
+				}
+				tc2Own = append(tc2Own, om)
+			}
+			if err := disk.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			disk.Finalize()
+
+			pw, err := proxy.NewExactPoolWindow(disk, 32<<20, poolNames, false, time.Time{}, zap.NewNop())
+			if err != nil {
+				t.Fatal(err)
+			}
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SeedStartupCutoff(base.Add(20 * time.Second))
+			mm.SeedRecordedWindows(wins)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+			mm.SetExactPoolWindow(pw)
+			mm.SetRecordedDiskStores([]*proxy.DiskMocks{disk}, nil)
+			mm.SetRecordedOfKind(disk.RangeKind)
+			mm.SetRecordingSource(disk.RangeKeys)
+			mm.SetRecordedAll(disk.RangeAll)
+			mm.SetRecordedAllRequestsOnly(disk.RangeAllRequestsOnly)
+			mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(300*time.Second))
+			mm.ServeExactWorker(poolNames)
+			mm.ServeExactTest("tc-1", []*models.Mock{tc1})
+			mm.CloseActiveTestWindow()
+			mm.ServeExactPool("gap-1", poolNames)
+
+			cdb := &countingPostFindDB{MockManager: mm}
+			h := httpparser.New(zap.NewNop())
+
+			// Phase 1 (between tests, Pause 1): 100 new UUIDs + 11 Pause-1 UUIDs + 89 Pause-2 UUIDs.
+			type probe struct {
+				uid  string
+				kind string
+			}
+			probes := make([]probe, 0, 200)
+			for i := 0; i < 100; i++ {
+				probes = append(probes, probe{uid: fmt.Sprintf("890e8400-e29b-41d4-a716-446655%06x", i+1), kind: "new"})
+			}
+			for _, u := range p1UIDs {
+				probes = append(probes, probe{uid: u, kind: "p1"})
+			}
+			for _, u := range p2UIDs {
+				probes = append(probes, probe{uid: u, kind: "p2"})
+			}
+			var p1Right, p2Refused, newRefused, leakedStart, wrongAny atomic.Int64
+			var wg sync.WaitGroup
+			start := make(chan struct{})
+			for _, pr := range probes {
+				pr := pr
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-start
+					qMethod, qURL, qBody := mkReq(pr.uid, "2026-12-28")
+					code, _, body := sendRealDoorHTTP(t, h, cdb, qMethod, qURL, qBody)
+					if strings.Contains(body, "start-1900001") {
+						leakedStart.Add(1)
+					}
+					switch pr.kind {
+					case "p1":
+						if code == http.StatusOK && strings.Contains(body, pr.uid) {
+							p1Right.Add(1)
+						} else {
+							wrongAny.Add(1)
+						}
+					case "p2":
+						if code == http.StatusBadGateway {
+							p2Refused.Add(1)
+						} else {
+							wrongAny.Add(1)
+						}
+					case "new":
+						if code == http.StatusBadGateway {
+							newRefused.Add(1)
+						} else {
+							wrongAny.Add(1)
+						}
+					}
+				}()
+			}
+			close(start)
+			wg.Wait()
+			if p1Right.Load() != 11 || p2Refused.Load() != 89 || newRefused.Load() != 100 || leakedStart.Load() != 0 || wrongAny.Load() != 0 {
+				t.Fatalf("gap mix (%s): p1Right=%d/11 p2Refused=%d/89 newRefused=%d/100 leakedStart=%d wrong=%d streamCalls=%d",
+					label, p1Right.Load(), p2Refused.Load(), newRefused.Load(), leakedStart.Load(), wrongAny.Load(), cdb.streamCalls.Load())
+			}
+
+			// Phase 2 (test open, 5 own rows): 200 concurrent DIFFERENT new UUIDs -> 5 own + 195 refused, zero stream walk.
+			mm.ServeExactTest("tc-2", tc2Own)
+			cdb.streamCalls.Store(0)
+			var openServed, openRefused, openWrong atomic.Int64
+			var wg2 sync.WaitGroup
+			start2 := make(chan struct{})
+			for i := 0; i < 200; i++ {
+				uid := fmt.Sprintf("990e8400-e29b-41d4-a716-446655%06x", i+1)
+				wg2.Add(1)
+				go func() {
+					defer wg2.Done()
+					<-start2
+					qMethod, qURL, qBody := mkReq(uid, "2026-12-28")
+					code, _, body := sendRealDoorHTTP(t, h, cdb, qMethod, qURL, qBody)
+					if code == http.StatusOK && strings.Contains(body, `"owner":"own"`) {
+						openServed.Add(1)
+					} else if code == http.StatusBadGateway {
+						openRefused.Add(1)
+					} else {
+						openWrong.Add(1)
+					}
+				}()
+			}
+			close(start2)
+			wg2.Wait()
+			if openServed.Load() != 5 || openRefused.Load() != 195 || openWrong.Load() != 0 || cdb.streamCalls.Load() != 0 {
+				t.Fatalf("open 200c (%s): served=%d/5 refused=%d/195 wrong=%d streamCalls=%d (want 0)",
+					label, openServed.Load(), openRefused.Load(), openWrong.Load(), cdb.streamCalls.Load())
+			}
+		})
+	}
 }
