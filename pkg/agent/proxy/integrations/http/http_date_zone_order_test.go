@@ -317,6 +317,55 @@ func TestHTTP_DateZoneOrder_SharedWiringAndMultiPageDisk(t *testing.T) {
 					}
 				}
 			})
+
+			// Strict dynamicval 2-login test (both read & write): an unauth or
+			// different-login recording at known-zone rank 0 must never drop the
+			// caller's exact same-login recording at other-offset rank 1, while
+			// within the same login rank 0 still beats rank 1.
+			t.Run("strict_dynamicval_login_before_zone_two_logins", func(t *testing.T) {
+				const (
+					aliceAuth = "Bearer tok-alice-exact"
+					bobAuth   = "Bearer tok-bob-other"
+				)
+				aliceHdrs := http.Header{
+					"Host":          {"api.internal"},
+					"Accept":        {"application/json"},
+					"Authorization": {aliceAuth},
+				}
+				tsBase := recAt.Add(60 * time.Second)
+				makeDailyAuthGet := func(name, auth, day, resp string, ts time.Time) *models.Mock {
+					m := makeSessionMock(name, "GET", "http://api.internal/v1/user-daily?day="+day, "", resp, ts, false)
+					m.Spec.HTTPReq.URLParams = map[string]string{"day": day}
+					if auth != "" {
+						m.Spec.HTTPReq.Header["Authorization"] = auth
+					}
+					return m
+				}
+
+				// Case 1: bob (or unauth) has known-zone 2026-12-24 (rank 0) BEFORE
+				// alice's other-offset 2026-12-23 (rank 1) -> alice MUST get alice-yest.
+				mm1 := buildDiskEnv(t, recAt, liveNow, []*models.Mock{
+					makeDailyAuthGet("bob-known-today", bobAuth, "2026-12-24", `{"ans":"BOB_TODAY"}`, tsBase),
+					makeDailyAuthGet("alice-other-yest", aliceAuth, "2026-12-23", `{"ans":"ALICE_YEST"}`, tsBase.Add(time.Second)),
+				})
+				ok1, g1, _, _, e1 := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/v1/user-daily?day=2026-12-26", aliceHdrs, nil, mm1, mm1, nil, true, true)
+				if e1 != nil || !ok1 || g1 == nil || g1.Name != "alice-other-yest" {
+					t.Fatalf("(%s) strict dynamicval login-before-zone: ok=%v got=%v err=%v, want alice-other-yest", mode.name, ok1, g1, e1)
+				}
+
+				// Case 2: within alice's own login, known-zone 2026-12-24 (rank 0)
+				// still beats alice's other-offset 2026-12-23 (rank 1) even if yest
+				// was recorded first.
+				mm2 := buildDiskEnv(t, recAt, liveNow, []*models.Mock{
+					makeDailyAuthGet("bob-known-today", bobAuth, "2026-12-24", `{"ans":"BOB_TODAY"}`, tsBase),
+					makeDailyAuthGet("alice-other-yest", aliceAuth, "2026-12-23", `{"ans":"ALICE_YEST"}`, tsBase.Add(time.Second)),
+					makeDailyAuthGet("alice-known-today", aliceAuth, "2026-12-24", `{"ans":"ALICE_TODAY"}`, tsBase.Add(2*time.Second)),
+				})
+				ok2, g2, _, _, e2 := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/v1/user-daily?day=2026-12-26", aliceHdrs, nil, mm2, mm2, nil, true, true)
+				if e2 != nil || !ok2 || g2 == nil || g2.Name != "alice-known-today" {
+					t.Fatalf("(%s) strict dynamicval same-login rank0-before-rank1: ok=%v got=%v err=%v, want alice-known-today", mode.name, ok2, g2, e2)
+				}
+			})
 		})
 	}
 }

@@ -2758,6 +2758,12 @@ func (h *HTTP) matchGiantOutsidePause(
 				attempt--
 				continue
 			}
+		} else if servableTargetDiff < 0 && col != nil {
+			if servableMinDiff >= 0 && servableMaxDiff > servableMinDiff {
+				servableTargetDiff = servableMinDiff
+				attempt--
+				continue
+			}
 		}
 
 		tryMemoryFallbacks := func() (integrations.OutsidePauseAction, *models.Mock, bool, bool, error) {

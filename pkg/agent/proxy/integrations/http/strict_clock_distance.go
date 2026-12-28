@@ -28,6 +28,7 @@ func selectClockPreferredDynamicCandidates(
 	appCands []dynamicMatchCandidate,
 	unclearCands []dynamicMatchCandidate,
 	chooseOwn func([]dynamicMatchCandidate) []dynamicMatchCandidate,
+	deferExactTZFilter bool,
 ) (chosen []dynamicMatchCandidate, isUnclear bool) {
 	filter := func(in []dynamicMatchCandidate, pred func(dynamicMatchCandidate) bool) []dynamicMatchCandidate {
 		var out []dynamicMatchCandidate
@@ -64,10 +65,12 @@ func selectClockPreferredDynamicCandidates(
 		if noMismatch := filter(appCands, func(c dynamicMatchCandidate) bool {
 			return !c.hasClockMismatch
 		}); len(noMismatch) > 0 {
-			if exact := filter(noMismatch, func(c dynamicMatchCandidate) bool {
-				return !c.hasTimeDiff || c.allTimeDiffsExactTZ
-			}); len(exact) > 0 {
-				return chooseOwn(sortByRecordedOrder(exact)), false
+			if !deferExactTZFilter {
+				if exact := filter(noMismatch, func(c dynamicMatchCandidate) bool {
+					return !c.hasTimeDiff || c.allTimeDiffsExactTZ
+				}); len(exact) > 0 {
+					return chooseOwn(sortByRecordedOrder(exact)), false
+				}
 			}
 			return chooseOwn(sortByRecordedOrder(noMismatch)), false
 		}
@@ -77,10 +80,12 @@ func selectClockPreferredDynamicCandidates(
 		if noMismatch := filter(unclearCands, func(c dynamicMatchCandidate) bool {
 			return !c.hasClockMismatch
 		}); len(noMismatch) > 0 {
-			if exact := filter(noMismatch, func(c dynamicMatchCandidate) bool {
-				return !c.hasTimeDiff || c.allTimeDiffsExactTZ
-			}); len(exact) > 0 {
-				noMismatch = exact
+			if !deferExactTZFilter {
+				if exact := filter(noMismatch, func(c dynamicMatchCandidate) bool {
+					return !c.hasTimeDiff || c.allTimeDiffsExactTZ
+				}); len(exact) > 0 {
+					noMismatch = exact
+				}
 			}
 			hasClockDate := false
 			for _, c := range noMismatch {

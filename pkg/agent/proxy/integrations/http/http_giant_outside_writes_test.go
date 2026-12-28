@@ -804,6 +804,52 @@ func TestHTTP_GiantOutsideOwnerRuleRowsAndTwoLoginParity(t *testing.T) {
 				}
 				t.Logf("20-call two-login parity (%s) mem==disk: %v", mode.name, memRes)
 			})
+
+			// B2 parity check: when a strong owner narrows (with no weak fields)
+			// to 2 servable mocks with different diff counts (dCount=2 recorded
+			// earlier vs dCount=1 recorded later), both memory and giant disk
+			// enforce servableTargetDiff and pick the fewest-difference recording.
+			t.Run("owner_narrows_then_servable_diff_tier_parity", func(t *testing.T) {
+				hdrs := http.Header{
+					"Host":         {"api.internal"},
+					"Accept":       {"application/json"},
+					"Content-Type": {"application/json"},
+				}
+				liveTS := liveNow.Format(time.RFC3339)
+				recTS := base.Format(time.RFC3339)
+				buildDiffTierMocks := func(fillCount int) []*models.Mock {
+					mocks := make([]*models.Mock, 0, 2+fillCount)
+					// Earlier mock matches strong tenantA, differs on run_id AND ts (dCount=2; ts is clock-exempt from owners).
+					mDiff2 := makePostMock("tA-diff2-early", "http://api.internal/v1/tier", "",
+						fmt.Sprintf(`{"tenant":%q,"run_id":%q,"ts":%q}`, tenantA, makeUUID(0xa0, 1), recTS),
+						`{"slot":"diff2"}`, recStart)
+					// Later mock matches strong tenantA AND ts, differs only on run_id (dCount=1).
+					mDiff1 := makePostMock("tA-diff1-late", "http://api.internal/v1/tier", "",
+						fmt.Sprintf(`{"tenant":%q,"run_id":%q,"ts":%q}`, tenantA, makeUUID(0xa0, 2), liveTS),
+						`{"slot":"diff1"}`, recStart.Add(time.Millisecond))
+					mocks = append(mocks, mDiff2, mDiff1)
+					for i := 0; i < fillCount; i++ {
+						mocks = append(mocks, makePostMock(
+							fmt.Sprintf("tier-fill-%04d", i), "http://api.internal/v1/tier", "",
+							fmt.Sprintf(`{"tenant":%q,"run_id":%q,"ts":%q}`, makeUUID(0xa1, i+1), makeUUID(0xa2, i+1), liveTS),
+							fmt.Sprintf(`{"slot":"fill-%d"}`, i),
+							recStart.Add(time.Duration(i+2)*time.Millisecond),
+						))
+					}
+					return mocks
+				}
+				liveBody := []byte(fmt.Sprintf(`{"tenant":%q,"run_id":%q,"ts":%q}`, tenantA, makeUUID(0xa9, 1), liveTS))
+				mmMem := buildEnvFromMocks(t, buildDiffTierMocks(18))
+				okM, gM, _, _, eM := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/v1/tier", hdrs, liveBody, mmMem, mmMem, nil, true, true)
+				if eM != nil || !okM || gM == nil || gM.Name != "tA-diff1-late" {
+					t.Fatalf("mem (%s): ok=%v got=%v err=%v, want tA-diff1-late", mode.name, okM, gM, eM)
+				}
+				mmDisk := buildEnvFromMocks(t, buildDiffTierMocks(4500))
+				okD, gD, _, _, eD := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/v1/tier", hdrs, liveBody, mmDisk, mmDisk, nil, true, true)
+				if eD != nil || !okD || gD == nil || gD.Name != "tA-diff1-late" {
+					t.Fatalf("disk (%s): ok=%v got=%v err=%v, want tA-diff1-late", mode.name, okD, gD, eD)
+				}
+			})
 		})
 	}
 }

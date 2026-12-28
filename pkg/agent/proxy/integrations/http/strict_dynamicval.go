@@ -2172,6 +2172,8 @@ func (h *HTTP) strictDynamicValServeModeCore(
 				livePersonKnown = anyDestKnown
 			}
 		}
+		liveHLogin := buildLiveHeaderLower(input.header)
+		liveHasLogin := liveHasOutsideLoginHeader(input.header)
 		canUnbeatableStop := func(m *models.Mock, isOwn, cursorUnserved bool, diffCount int, sourceELB *equalLeafBucket) bool {
 			if !allowFastBreak || hasEnvRewrites || liveHasBound || !cursorUnserved || m.TestModeInfo.Concurrent {
 				return false
@@ -2180,6 +2182,9 @@ func (h *HTTP) strictDynamicValServeModeCore(
 				return false
 			}
 			if livePerson != "" && h.cachedMockPerson(m) != livePerson {
+				return false
+			}
+			if liveHasLogin && !anyFitHasExactLogin([]*models.Mock{m}, liveHLogin) {
 				return false
 			}
 			if !n.noiseStrict && len(input.body) > 0 && len(input.body) <= maxWordSkeletonBodyBytes && m != nil && m.Spec.HTTPReq != nil {
@@ -3260,12 +3265,13 @@ func (h *HTTP) strictDynamicValServeModeCore(
 		appCands, unclearCands = narrowDynamicCandsByWordSkeleton(ctx, mockDb, input, live, n, appCands, unclearCands, getLiveWordSkel(), wordScoreCache)
 	}
 
+	liveHasLogin := liveHasOutsideLoginHeader(input.header)
 	var chosen []dynamicMatchCandidate
 	isUnclear := false
 	if !marks.isEmpty() {
-		chosen, isUnclear = selectOneDoorDynamicCandidates(appCands, unclearCands, own, livePath, mockDb, bindingStore, testStamp)
+		chosen, isUnclear = selectOneDoorDynamicCandidates(appCands, unclearCands, own, livePath, mockDb, bindingStore, testStamp, liveHasLogin)
 	} else {
-		chosen, isUnclear = selectClockPreferredDynamicCandidates(appCands, unclearCands, chooseOwn)
+		chosen, isUnclear = selectClockPreferredDynamicCandidates(appCands, unclearCands, chooseOwn, liveHasLogin)
 		if isUnclear && len(chosen) > 1 {
 			minUnclear := chosen[0].unclearCount
 			maxEqual := chosen[0].equalLeaves
@@ -3653,6 +3659,26 @@ func (h *HTTP) strictDynamicValServeModeCore(
 			rollbackHeader()
 		}
 		return nil, nil, false, nil
+	}
+	if liveHasLogin && len(fits) > 1 {
+		// Deferred from selectClockPreferredDynamicCandidates /
+		// selectOneDoorDynamicCandidates so login filtering and ranking run
+		// strictly before known-zone date narrowing.
+		exactTZByMock := make(map[*models.Mock]bool, len(chosen))
+		for _, c := range chosen {
+			if !c.hasTimeDiff || c.allTimeDiffsExactTZ {
+				exactTZByMock[c.mock] = true
+			}
+		}
+		var exactFits []*models.Mock
+		for _, fm := range fits {
+			if exactTZByMock[fm] {
+				exactFits = append(exactFits, fm)
+			}
+		}
+		if len(exactFits) > 0 && len(exactFits) < len(fits) {
+			fits = exactFits
+		}
 	}
 	if !n.noiseStrict && len(fits) > 1 && len(input.body) > 0 && len(input.body) <= maxWordSkeletonBodyBytes {
 		fits = narrowFitsByWordSkeleton(ctx, mockDb, input, live, n, fits, getLiveWordSkel(), wordScoreCache)

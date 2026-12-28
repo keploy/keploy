@@ -771,6 +771,7 @@ func selectOneDoorDynamicCandidates(
 	mockDb integrations.MockMemDb,
 	bindingStore *dynamicValTestBindings,
 	testStamp uint64,
+	deferExactTZFilter bool,
 ) (chosen []dynamicMatchCandidate, isUnclear bool) {
 	all := make([]dynamicMatchCandidate, 0, len(appCands)+len(unclearCands))
 	all = append(all, appCands...)
@@ -788,14 +789,16 @@ func selectOneDoorDynamicCandidates(
 		}
 	}
 	if len(noClock) > 0 {
-		var exact []dynamicMatchCandidate
-		for _, c := range noClock {
-			if !c.hasTimeDiff || c.allTimeDiffsExactTZ {
-				exact = append(exact, c)
+		if !deferExactTZFilter {
+			var exact []dynamicMatchCandidate
+			for _, c := range noClock {
+				if !c.hasTimeDiff || c.allTimeDiffsExactTZ {
+					exact = append(exact, c)
+				}
 			}
-		}
-		if len(exact) > 0 {
-			noClock = exact
+			if len(exact) > 0 {
+				noClock = exact
+			}
 		}
 		for i := 0; i < len(noClock); {
 			j := i + 1

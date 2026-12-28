@@ -59,7 +59,7 @@ func TestSameClockDateInKnownZonesAndRank(t *testing.T) {
 				liveTod:  "20261226",
 			},
 			{
-				name:     "utc0100_pn470_iso",
+				name:     "utc0100_cross_midnight_iso",
 				recAt:    time.Date(2026, 12, 25, 22, 51, 52, 0, time.UTC),
 				now:      time.Date(2026, 12, 27, 23, 21, 52, 0, time.UTC),
 				recYest:  "2026-12-24",
