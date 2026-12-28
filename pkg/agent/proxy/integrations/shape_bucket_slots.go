@@ -176,6 +176,7 @@ func CanonicalShapeBucketHash(slot ShapeBucketSlot) (uint64, bool) {
 		return fnv64Domain('S', ""), true
 	}
 	if dynamicval.IsUUID(trimmed) || dynamicval.IsUUIDNoDash(trimmed) ||
+		isUUIDString(trimmed) ||
 		(slot.Class == ShapeBucketSlotUUID && normalizeUUIDForBucket(trimmed) != "") {
 		norm := normalizeUUIDForBucket(trimmed)
 		if norm == "" {
@@ -193,6 +194,52 @@ func CanonicalShapeBucketHash(slot ShapeBucketSlot) (uint64, bool) {
 		s = strings.ToLower(s)
 	}
 	return fnv64Domain('S', s), true
+}
+
+// shapeBucketTextHash hashes slot strictly as canonical text ('S') without
+// numeric exponent parsing. Used as a non-dropping fallback when
+// CanonicalShapeBucketHash reports an uncertain numeric exponent (e.g.
+// short hex "12e45" or "1e21") so one token never switches off a column.
+func shapeBucketTextHash(slot ShapeBucketSlot) uint64 {
+	if slot.IsNullOrAbsent {
+		return shapeBucketNullHash
+	}
+	s := strings.TrimSpace(slot.Value)
+	if slot.CaseInsensitive {
+		s = strings.ToLower(s)
+	}
+	return fnv64Domain('S', s)
+}
+
+func isShapeBucketUncertainNumeric(slot ShapeBucketSlot) bool {
+	if slot.IsNullOrAbsent || slot.Class == ShapeBucketSlotUnsafe || slot.Class == ShapeBucketSlotDate {
+		return false
+	}
+	trimmed := strings.TrimSpace(slot.Value)
+	if trimmed == "" {
+		return false
+	}
+	_, _, uncertain := canonicalNumericText(trimmed)
+	return uncertain
+}
+
+func isShapeBucketLargePlainNumber(slot ShapeBucketSlot) bool {
+	if slot.IsNullOrAbsent {
+		return false
+	}
+	s := strings.TrimSpace(slot.Value)
+	if len(s) > 0 && (s[0] == '+' || s[0] == '-') {
+		s = s[1:]
+	}
+	if len(s) <= 20 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func normalizeUUIDForBucket(s string) string {
@@ -657,7 +704,9 @@ func classifyShapeBucketSlot(slot ShapeBucketSlot, opts ShapeBucketSlotSafeOpts)
 		return 0, shapeBucketSafeClassNone, false, true
 	}
 
-	// Strict positive list via the shared dynamicval judge.
+	// Strict positive list via the shared dynamicval judge. Checked before
+	// isStrongOutsideFieldValue so valid ISO 13616 IBANs (e.g. hex-only German
+	// or Belgian IBANs) keep SafeDifferentClassIBAN.
 	sk, ok := dynamicval.SafeDifferentBucketKeyWithOptions(slot.FieldName, val, dynamicval.SafeDifferentKeyOptions{
 		CaseInsensitive: slot.CaseInsensitive,
 	})
@@ -666,6 +715,15 @@ func classifyShapeBucketSlot(slot ShapeBucketSlot, opts ShapeBucketSlotSafeOpts)
 			return 0, shapeBucketSafeClassNone, false, false
 		}
 		return sk.Key, shapeBucketSlotSafeClassFromDynamic(sk.Class), true, false
+	}
+
+	// Strong outside identity values (any 36-char dashed UUID including nil and
+	// v3/v5, or >=16 ASCII hex digits with a-f / 0x prefix) share the exact same
+	// predicate as FilterOutsideFieldOwners (isStrongOutsideFieldValue): keep
+	// sawUUID=true for preferential D6 ownership while forbidding refusal
+	// (safe=false) under both default D1 and AllowUnclearRefusal views.
+	if isStrongOutsideFieldValue(trimmed) {
+		return 0, shapeBucketSafeClassNone, false, true
 	}
 
 	// Default views NEVER refuse values not proven VerdictDifferent by the
