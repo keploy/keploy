@@ -16,6 +16,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/replayer"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
@@ -260,7 +261,28 @@ func TestMySQL_Rec30RealBytes_ReadvZeroRefusals(t *testing.T) {
 
 func TestMySQL_Rec30RealBytes_WriteShapeBucketOpenAndGap(t *testing.T) {
 	ctx := context.Background()
-	mocks := loadRec30SampleMocks(t)
+	baseMocks := loadRec30SampleMocks(t)
+	t1Start := time.Date(2026, 12, 27, 13, 1, 51, 56590719, time.UTC)
+	t1End := time.Date(2026, 12, 27, 13, 1, 51, 210145621, time.UTC)
+	mocks := make([]*models.Mock, 0, len(baseMocks)*12)
+	mocks = append(mocks, baseMocks...)
+	nextOrder := int64(len(baseMocks) + 1)
+	for rep := 1; rep < 12; rep++ {
+		for _, m := range baseMocks {
+			if m.TestModeInfo.Lifetime == models.LifetimeConnection {
+				continue
+			}
+			ts := m.Spec.ReqTimestampMock
+			if !ts.Before(t1Start) && !ts.After(t1End) {
+				continue
+			}
+			cp := *m
+			cp.Name = fmt.Sprintf("%s-rep-%d", m.Name, rep)
+			cp.TestModeInfo.SortOrder = nextOrder
+			nextOrder++
+			mocks = append(mocks, &cp)
+		}
+	}
 	liveClock := time.Date(2026, 12, 28, 13, 2, 21, 0, time.UTC)
 	baseAt := time.Date(2026, 12, 27, 13, 2, 19, 6000000, time.UTC)
 	const (
@@ -629,4 +651,575 @@ func TestMySQL_Rec30RealBytes_Readv200CallersWhileTestWindowOpens(t *testing.T) 
 	if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), badReq, mm, badDC); err != nil || ok {
 		t.Fatalf("never-recorded lock name=job9 must be refused while test is open: ok=%v err=%v", ok, err)
 	}
+}
+
+func TestMySQL_PreparedUnrecordedTextAndInlineLiteral_200CallersOnePass(t *testing.T) {
+	ctx := context.Background()
+	recDay := "2026-12-27"
+	liveDay := "2026-12-28"
+	recBase := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+
+	t.Run("inline_literal_exec_200c", func(t *testing.T) {
+		const total = 4500
+		recSQL := fmt.Sprintf("INSERT INTO audit_log(val) SELECT ? FROM DUAL WHERE '%s' = ?", recDay)
+		liveSQL := fmt.Sprintf("INSERT INTO audit_log(val) SELECT ? FROM DUAL WHERE '%s' = ?", liveDay)
+
+		disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+		if err != nil {
+			t.Fatalf("NewDiskMocksWithBudget: %v", err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(32 << 20)
+		disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+		allNames := make([]string, 0, total)
+		for i := 0; i < total; i++ {
+			name := fmt.Sprintf("rec-prep-sel-%05d", i)
+			m := mkPauseExecMock(
+				name,
+				recSQL,
+				[]mysql.Parameter{
+					{Type: 0x03, Value: int64(1000 + i)},
+					{Type: 0xfe, Value: recDay},
+				},
+				0, 1, 0x0002,
+				recBase.Add(time.Duration(i)*time.Microsecond),
+				nil,
+			)
+			m.Spec.Metadata["type"] = "mocks"
+			m.TestModeInfo.SortOrder = int64(i + 1)
+			if err := disk.Add(m); err != nil {
+				t.Fatalf("disk.Add %d: %v", i, err)
+			}
+			allNames = append(allNames, name)
+		}
+		if err := disk.Flush(); err != nil {
+			t.Fatalf("disk.Flush: %v", err)
+		}
+		disk.Finalize()
+
+		pw, err := proxy.NewExactPoolWindow(disk, 64<<10, allNames, false, recBase, zap.NewNop())
+		if err != nil {
+			t.Fatalf("NewExactPoolWindow: %v", err)
+		}
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "T1", Start: recBase.Add(-5 * time.Second), End: recBase.Add(-1 * time.Second)},
+		})
+		mm.SetExactPoolWindow(pw)
+
+		var diskLoads atomic.Int64
+		countedKeys := func(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error {
+			return disk.RangeKeys(kind, keys, func(name string, load func() (*models.Mock, error)) bool {
+				return visit(name, func() (*models.Mock, error) {
+					diskLoads.Add(1)
+					return load()
+				})
+			})
+		}
+		mm.SetRecordedAll(disk.RangeAll)
+		mm.SetRecordedOfKind(disk.RangeKind)
+		mm.SetRecordingSource(countedKeys)
+		mm.SetMocksWithWindow(nil, nil, models.BaseTime, recBase.Add(time.Hour))
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+		mm.ServeExactTest("T1", nil)
+		mm.ReleaseExactTest("T1", recBase.Add(-1*time.Second))
+		mm.ServeExactPool("gap1", allNames)
+
+		const workers = 200
+		var answered atomic.Int64
+		var ready, done sync.WaitGroup
+		goCh := make(chan struct{})
+		ready.Add(workers)
+		done.Add(workers)
+		qBefore := replayer.MySQLShapeBucketQueryCallsForTest()
+		for i := 0; i < workers; i++ {
+			id := i
+			go func() {
+				defer done.Done()
+				ready.Done()
+				<-goCh
+				req, dc := mkPauseExecLive(liveSQL, []mysql.Parameter{
+					{Type: 0x03, Value: int64(8900100 + id)},
+					{Type: 0xfe, Value: liveDay},
+				})
+				dc.Database = "shop"
+				resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+				if err == nil && ok && resp != nil {
+					answered.Add(1)
+				}
+			}()
+		}
+		ready.Wait()
+		start := time.Now()
+		close(goCh)
+		done.Wait()
+		elapsed := time.Since(start)
+		loads := diskLoads.Load()
+		qDelta := replayer.MySQLShapeBucketQueryCallsForTest() - qBefore
+		t.Logf("inline_literal_exec_200c: answered=%d/200 queryCalls=%d diskLoads=%d (total=%d) elapsed=%v", answered.Load(), qDelta, loads, total, elapsed)
+		if answered.Load() != 0 {
+			t.Fatalf("inline_literal_exec_200c: want 0/200 answered, got %d", answered.Load())
+		}
+		if qDelta < workers {
+			t.Fatalf("inline_literal_exec_200c: expected ShapeBucketIndex Query calls >= %d, got %d", workers, qDelta)
+		}
+		if loads > total {
+			t.Fatalf("inline_literal_exec_200c: expected at most 1 pass (%d loads) across 200 callers, got %d", total, loads)
+		}
+	})
+
+	t.Run("completely_new_exec_text_200c", func(t *testing.T) {
+		const total = 4500
+		recSQL := "INSERT INTO audit_log(id, val) VALUES (?, ?)"
+		liveSQL := "INSERT INTO brand_new_orders(order_id, amount) VALUES (?, ?)"
+
+		disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+		if err != nil {
+			t.Fatalf("NewDiskMocksWithBudget: %v", err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(32 << 20)
+		disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+		allNames := make([]string, 0, total)
+		for i := 0; i < total; i++ {
+			name := fmt.Sprintf("rec-new-exec-%05d", i)
+			m := mkPauseExecMock(
+				name,
+				recSQL,
+				[]mysql.Parameter{
+					{Type: 0x03, Value: int64(1000 + i)},
+					{Type: 0x03, Value: int64(50)},
+				},
+				0, 1, 0x0002,
+				recBase.Add(time.Duration(i)*time.Microsecond),
+				nil,
+			)
+			m.Spec.Metadata["type"] = "mocks"
+			m.TestModeInfo.SortOrder = int64(i + 1)
+			if err := disk.Add(m); err != nil {
+				t.Fatalf("disk.Add %d: %v", i, err)
+			}
+			allNames = append(allNames, name)
+		}
+		if err := disk.Flush(); err != nil {
+			t.Fatalf("disk.Flush: %v", err)
+		}
+		disk.Finalize()
+
+		pw, err := proxy.NewExactPoolWindow(disk, 64<<10, allNames, false, recBase, zap.NewNop())
+		if err != nil {
+			t.Fatalf("NewExactPoolWindow: %v", err)
+		}
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "T1", Start: recBase.Add(-5 * time.Second), End: recBase.Add(-1 * time.Second)},
+		})
+		mm.SetExactPoolWindow(pw)
+
+		var diskLoads atomic.Int64
+		countedKeys := func(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error {
+			return disk.RangeKeys(kind, keys, func(name string, load func() (*models.Mock, error)) bool {
+				return visit(name, func() (*models.Mock, error) {
+					diskLoads.Add(1)
+					return load()
+				})
+			})
+		}
+		mm.SetRecordedAll(disk.RangeAll)
+		mm.SetRecordedOfKind(disk.RangeKind)
+		mm.SetRecordingSource(countedKeys)
+		mm.SetMocksWithWindow(nil, nil, models.BaseTime, recBase.Add(time.Hour))
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+		mm.ServeExactTest("T1", nil)
+		mm.ReleaseExactTest("T1", recBase.Add(-1*time.Second))
+		mm.ServeExactPool("gap1", allNames)
+
+		const workers = 200
+		var answered atomic.Int64
+		var ready, done sync.WaitGroup
+		goCh := make(chan struct{})
+		ready.Add(workers)
+		done.Add(workers)
+		for i := 0; i < workers; i++ {
+			id := i
+			go func() {
+				defer done.Done()
+				ready.Done()
+				<-goCh
+				req, dc := mkPauseExecLive(liveSQL, []mysql.Parameter{
+					{Type: 0x03, Value: int64(8900100 + id)},
+					{Type: 0x03, Value: int64(99)},
+				})
+				dc.Database = "shop"
+				resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+				if err == nil && ok && resp != nil {
+					answered.Add(1)
+				}
+			}()
+		}
+		ready.Wait()
+		start := time.Now()
+		close(goCh)
+		done.Wait()
+		elapsed := time.Since(start)
+		loads := diskLoads.Load()
+		t.Logf("completely_new_exec_text_200c: answered=%d/200 diskLoads=%d elapsed=%v", answered.Load(), loads, elapsed)
+		if answered.Load() != 0 {
+			t.Fatalf("completely_new_exec_text_200c: want 0/200 answered, got %d", answered.Load())
+		}
+		if loads != 0 {
+			t.Fatalf("completely_new_exec_text_200c: want 0 disk loads, got %d", loads)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("completely_new_exec_text_200c: 200 callers took %v (want < 2s)", elapsed)
+		}
+	})
+
+	t.Run("unrecorded_prepare_text_200c", func(t *testing.T) {
+		const prepRecs = 400
+		recPrepSQL := fmt.Sprintf("INSERT INTO audit_log(val) SELECT ? FROM DUAL WHERE '%s' = ?", recDay)
+		newPrepSQL := "INSERT INTO brand_new_table_after_deploy(id, amount) VALUES (?, ?)"
+
+		prepMocks := make([]*models.Mock, 0, prepRecs)
+		names := make([]string, 0, prepRecs)
+		for i := 0; i < prepRecs; i++ {
+			name := fmt.Sprintf("prep-%04d", i)
+			m := &models.Mock{
+				Version: models.GetVersion(),
+				Name:    name,
+				Kind:    models.MySQL,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{"type": "config", "database": "shop"},
+					MySQLRequests: []mysql.Request{{
+						PacketBundle: mysql.PacketBundle{
+							Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: uint32(len(recPrepSQL) + 1)}, Type: "COM_STMT_PREPARE"},
+							Message: &mysql.StmtPreparePacket{Command: 0x16, Query: recPrepSQL},
+						},
+					}},
+					MySQLResponses: []mysql.Response{{
+						PacketBundle: mysql.PacketBundle{
+							Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 12, SequenceID: 1}, Type: "COM_STMT_PREPARE_OK"},
+							Message: &mysql.StmtPrepareOkPacket{StatementID: 1, NumColumns: 0, NumParams: 2},
+						},
+					}},
+					ReqTimestampMock: recBase.Add(time.Duration(i) * time.Millisecond),
+					ResTimestampMock: recBase.Add(time.Duration(i)*time.Millisecond + time.Millisecond),
+				},
+				TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession, SortOrder: int64(i + 1)},
+			}
+			prepMocks = append(prepMocks, m)
+			names = append(names, name)
+		}
+
+		disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 4<<20)
+		if err != nil {
+			t.Fatalf("NewDiskMocksWithBudget: %v", err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(8 << 20)
+		for _, m := range prepMocks {
+			if err := disk.Add(m); err != nil {
+				t.Fatalf("disk.Add prep: %v", err)
+			}
+		}
+		if err := disk.Flush(); err != nil {
+			t.Fatalf("disk.Flush: %v", err)
+		}
+		disk.Finalize()
+
+		for _, phase := range []string{"gap", "open"} {
+			t.Run(phase, func(t *testing.T) {
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+				mm.SeedRecordedWindows([]models.TestWindow{
+					{TestCase: "T1", Start: recBase.Add(-5 * time.Second), End: recBase.Add(-1 * time.Second)},
+				})
+				var diskLoads atomic.Int64
+				countedKeys := func(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error {
+					return disk.RangeKeys(kind, keys, func(name string, load func() (*models.Mock, error)) bool {
+						return visit(name, func() (*models.Mock, error) {
+							diskLoads.Add(1)
+							return load()
+						})
+					})
+				}
+				mm.SetRecordedAll(disk.RangeAll)
+				mm.SetRecordedOfKind(disk.RangeKind)
+				mm.SetRecordingSource(countedKeys)
+				mm.SetMocksWithWindow(nil, prepMocks, models.BaseTime, recBase.Add(time.Hour))
+				ks := dynamicval.NewKnownSet()
+				ks.Freeze()
+				mm.SetInboundOrigin(ks, false)
+				if phase == "gap" {
+					mm.ServeExactTest("T1", nil)
+					mm.ReleaseExactTest("T1", recBase.Add(-1*time.Second))
+					mm.ServeExactPool("gap1", names)
+				} else {
+					mm.ServeExactWorker(names)
+					mm.ServeExactTest("T1", nil)
+				}
+
+				const workers = 200
+				var answered atomic.Int64
+				var ready, done sync.WaitGroup
+				goCh := make(chan struct{})
+				ready.Add(workers)
+				done.Add(workers)
+				hitsBefore := replayer.MySQLPrepShapeCacheHitsForTest()
+				for i := 0; i < workers; i++ {
+					go func() {
+						defer done.Done()
+						ready.Done()
+						<-goCh
+						req := mysql.Request{
+							PacketBundle: mysql.PacketBundle{
+								Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: uint32(len(newPrepSQL) + 1)}, Type: "COM_STMT_PREPARE"},
+								Message: &mysql.StmtPreparePacket{Command: 0x16, Query: newPrepSQL},
+							},
+						}
+						dc := &wire.DecodeContext{Database: "shop"}
+						resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+						if err == nil && ok && resp != nil {
+							answered.Add(1)
+						}
+					}()
+				}
+				ready.Wait()
+				start := time.Now()
+				close(goCh)
+				done.Wait()
+				elapsed := time.Since(start)
+				loads := diskLoads.Load()
+				cacheHits := replayer.MySQLPrepShapeCacheHitsForTest() - hitsBefore
+				t.Logf("unrecorded_prepare_text_200c/%s: answered=%d/200 cacheHits=%d diskLoads=%d elapsed=%v", phase, answered.Load(), cacheHits, loads, elapsed)
+				if answered.Load() != workers {
+					t.Fatalf("unrecorded_prepare_text_200c/%s: want %d synthetic PREPARE_OK, got %d", phase, workers, answered.Load())
+				}
+				if cacheHits < workers-1 {
+					t.Fatalf("unrecorded_prepare_text_200c/%s: expected >= %d shared PREPARE cache hits (1 look for all 200 callers), got %d", phase, workers-1, cacheHits)
+				}
+				if loads != 0 {
+					t.Fatalf("unrecorded_prepare_text_200c/%s: want 0 disk loads, got %d", phase, loads)
+				}
+			})
+		}
+	})
+}
+
+func TestMySQL_BetweenTests_80InTestRowsBeforeFirstPause_1And200Callers(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	t1Start := recBase.Add(1 * time.Second)
+	t1End := recBase.Add(5 * time.Second)
+	pause1Start := recBase.Add(6 * time.Second)
+
+	const (
+		inTestRows  = 80
+		outsideRows = 280
+	)
+	all := make([]*models.Mock, 0, inTestRows+outsideRows)
+	allNames := make([]string, 0, inTestRows+outsideRows)
+	// Place 80 test-made rows BEFORE the first pause row, all sharing the
+	// same giant write shape so a missing IsHidden filter would burn the
+	// 64-look window before reaching the first pause-1 row.
+	for i := 0; i < inTestRows; i++ {
+		name := fmt.Sprintf("intest-w-%03d", i)
+		ts := t1Start.Add(time.Duration(i) * 10 * time.Millisecond)
+		q := fmt.Sprintf(
+			"INSERT INTO audit_events(id, made, kind) VALUES ('11111111-1111-4111-8111-%012d', '%s', 'hb')",
+			i, ts.Format("2006-01-02 15:04:05.000"),
+		)
+		m := mkPauseQueryMock(name, q, 0, 1, 0x0002, ts, nil)
+		m.Spec.Metadata["type"] = "mocks"
+		m.TestModeInfo.SortOrder = int64(i + 1)
+		all = append(all, m)
+		allNames = append(allNames, name)
+	}
+	for i := 0; i < outsideRows; i++ {
+		name := fmt.Sprintf("pause1-w-%03d", i)
+		ts := pause1Start.Add(time.Duration(i) * 10 * time.Millisecond)
+		q := fmt.Sprintf(
+			"INSERT INTO audit_events(id, made, kind) VALUES ('22222222-2222-4222-8222-%012d', '%s', 'hb')",
+			i, ts.Format("2006-01-02 15:04:05.000"),
+		)
+		m := mkPauseQueryMock(name, q, 0, 1, 0x0002, ts, nil)
+		m.Spec.Metadata["type"] = "mocks"
+		m.TestModeInfo.SortOrder = int64(inTestRows + i + 1)
+		all = append(all, m)
+		allNames = append(allNames, name)
+	}
+
+	for _, callers := range []int{1, 200} {
+		t.Run(fmt.Sprintf("%d_callers", callers), func(t *testing.T) {
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+			mm.SeedRecordedWindows([]models.TestWindow{
+				{TestCase: "T1", Start: t1Start, End: t1End},
+			})
+			mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+				for _, m := range all {
+					mc := m
+					if !visit(mc.Name, func() (*models.Mock, error) { return mc, nil }) {
+						return nil
+					}
+				}
+				return nil
+			})
+			mm.SetMocksWithWindow(nil, all, models.BaseTime, recBase.Add(time.Hour))
+			ks := dynamicval.NewKnownSet()
+			ks.Freeze()
+			mm.SetInboundOrigin(ks, false)
+			mm.ServeExactTest("T1", nil)
+			mm.ReleaseExactTest("T1", t1End)
+			mm.ServeExactPool("gap1", allNames)
+
+			var answered atomic.Int64
+			var ready, done sync.WaitGroup
+			goCh := make(chan struct{})
+			ready.Add(callers)
+			done.Add(callers)
+			for i := 0; i < callers; i++ {
+				id := i
+				go func() {
+					defer done.Done()
+					ready.Done()
+					<-goCh
+					q := fmt.Sprintf(
+						"INSERT INTO audit_events(id, made, kind) VALUES ('99999999-9999-4999-8999-%012d', '%s', 'hb')",
+						id, liveNow.Add(time.Duration(id)*time.Millisecond).Format("2006-01-02 15:04:05.000"),
+					)
+					req, dc := mkPauseQueryLive(q)
+					dc.Database = "shop"
+					resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+					if err == nil && ok && resp != nil {
+						answered.Add(1)
+					}
+				}()
+			}
+			ready.Wait()
+			close(goCh)
+			done.Wait()
+			if got := answered.Load(); got != int64(callers) {
+				t.Fatalf("80 in-test rows before pause1 (%d callers): want %d/%d answered, got %d", callers, callers, callers, got)
+			}
+		})
+	}
+}
+
+func TestMySQL_ScenarioRead_B2AndB4_AdminIDAndGiantJSONRead(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+
+	t.Run("B4_admin_id_1digit_beside_moved_date_serves_exact_id", func(t *testing.T) {
+		const n = 300
+		all := make([]*models.Mock, 0, n)
+		names := make([]string, 0, n)
+		for i := 1; i <= n; i++ {
+			name := fmt.Sprintf("admin-%03d", i)
+			q := fmt.Sprintf("SELECT val FROM users WHERE admin_id = %d AND day = '2026-12-26'", i)
+			m := mkCountedSelectQueryMock(name, q, fmt.Sprintf("admin-row-%d", i), recBase.Add(time.Duration(i)*time.Millisecond), int64(i))
+			m.Spec.Metadata["database"] = "shop"
+			all = append(all, m)
+			names = append(names, name)
+		}
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "T1", Start: recBase.Add(-5 * time.Second), End: recBase.Add(-1 * time.Second)},
+		})
+		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			for _, m := range all {
+				mc := m
+				if !visit(mc.Name, func() (*models.Mock, error) { return mc, nil }) {
+					return nil
+				}
+			}
+			return nil
+		})
+		mm.SetMocksWithWindow(nil, all, models.BaseTime, recBase.Add(time.Hour))
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+		mm.ServeExactTest("T1", nil)
+		mm.ReleaseExactTest("T1", recBase.Add(-1*time.Second))
+		mm.ServeExactPool("gap1", names)
+
+		req, dc := mkPauseQueryLive("SELECT val FROM users WHERE admin_id = 2 AND day = '2026-12-28'")
+		dc.Database = "shop"
+		resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+		if err != nil || !ok || resp == nil {
+			t.Fatalf("admin_id=2 with moved date must be answered: ok=%v err=%v miss=%s", ok, err, miss)
+		}
+		if got := fmt.Sprintf("%v", resp); !bytes.Contains([]byte(got), []byte("admin-row-2")) {
+			t.Fatalf("admin_id=2 got wrong row: %s", got)
+		}
+	})
+
+	t.Run("B2_giant_bucket_json_read_serves_matching_row_not_row_0", func(t *testing.T) {
+		const n = 300
+		all := make([]*models.Mock, 0, n)
+		names := make([]string, 0, n)
+		for i := 1; i <= n; i++ {
+			name := fmt.Sprintf("evt-%03d", i)
+			q := fmt.Sprintf("SELECT val FROM events WHERE day = '2026-12-26' AND payload = '{\"u\":%d}'", i)
+			m := mkCountedSelectQueryMock(name, q, fmt.Sprintf("evt-row-%d", i), recBase.Add(time.Duration(i)*time.Millisecond), int64(i))
+			m.Spec.Metadata["database"] = "shop"
+			all = append(all, m)
+			names = append(names, name)
+		}
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "T1", Start: recBase.Add(-5 * time.Second), End: recBase.Add(-1 * time.Second)},
+		})
+		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			for _, m := range all {
+				mc := m
+				if !visit(mc.Name, func() (*models.Mock, error) { return mc, nil }) {
+					return nil
+				}
+			}
+			return nil
+		})
+		mm.SetMocksWithWindow(nil, all, models.BaseTime, recBase.Add(time.Hour))
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+		mm.ServeExactTest("T1", nil)
+		mm.ReleaseExactTest("T1", recBase.Add(-1*time.Second))
+		mm.ServeExactPool("gap1", names)
+
+		req, dc := mkPauseQueryLive("SELECT val FROM events WHERE day = '2026-12-28' AND payload = '{\"u\":200}'")
+		dc.Database = "shop"
+		resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+		if err != nil || !ok || resp == nil {
+			t.Fatalf("payload={u:200} with moved date must be answered: ok=%v err=%v miss=%s", ok, err, miss)
+		}
+		if got := fmt.Sprintf("%v", resp); !bytes.Contains([]byte(got), []byte("evt-row-200")) {
+			t.Fatalf("payload={u:200} got wrong row (expected evt-row-200): %s", got)
+		}
+	})
 }

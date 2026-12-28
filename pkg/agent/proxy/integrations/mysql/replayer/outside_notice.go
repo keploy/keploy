@@ -63,13 +63,17 @@ type mysqlOutsideSnapshot struct {
 	queryOnce sync.Once
 	byQuery   mysqlBucketIndex
 
-	prepOnce sync.Once
-	byPrep   mysqlBucketIndex
+	prepOnce       sync.Once
+	byPrep         mysqlBucketIndex
+	prepShapeMu    sync.Mutex
+	prepShapeCache map[string][]*models.Mock
 
-	execOnce    sync.Once
-	byExec      mysqlBucketIndex
-	execStmts   []string
-	unnamedExec bool
+	execOnce      sync.Once
+	byExec        mysqlBucketIndex
+	execStmts     []string
+	unnamedExec   bool
+	execParamOnce sync.Once
+	byExecParam   mysqlBucketIndex
 
 	shapeOnce   sync.Once
 	queryShapes *mysqlOutsideQueryShapeIndex
@@ -336,11 +340,21 @@ func (s *mysqlOutsideSnapshot) hasOtherMatchingExecStmt(liveStmt string, allowRe
 		if sqlCouldDifferInDynamicTable(st, liveFold) {
 			return true
 		}
-		if allowReorder && liveVerb != "" && firstASCIIWordUpper(st) == liveVerb {
+		if allowReorder && liveVerb != "" && firstASCIIWordUpper(st) == liveVerb && sqlCouldDifferInReorderedWriteCols(st, liveFold) {
 			return true
 		}
 	}
 	return false
+}
+
+func (s *mysqlOutsideSnapshot) lookupExecParam(key string) (*models.Mock, []*models.Mock) {
+	if s == nil || key == "" {
+		return nil, nil
+	}
+	s.execParamOnce.Do(func() {
+		s.byExecParam = s.buildBuckets(executeParamIndex.Keys)
+	})
+	return s.byExecParam.lookup(key)
 }
 
 func (s *mysqlOutsideSnapshot) hasUnnamedExec(_ *mysqlOutsideCache) bool {
@@ -349,6 +363,90 @@ func (s *mysqlOutsideSnapshot) hasUnnamedExec(_ *mysqlOutsideCache) bool {
 	}
 	s.ensureExecute()
 	return s.unnamedExec
+}
+
+var mysqlPrepShapeCacheHits atomic.Int64
+
+// MySQLPrepShapeCacheHitsForTest returns the monotonic count of shared
+// prepareShapeCandidates cache hits across callers.
+func MySQLPrepShapeCacheHitsForTest() int64 {
+	return mysqlPrepShapeCacheHits.Load()
+}
+
+// prepareShapeCandidates narrows a missed COM_STMT_PREPARE lookup by checking
+// ONLY the distinct prepared SQL keys recorded in s.byPrep (O(distinct stmts)
+// instead of walking every pinned PREPARE mock in fullPoolCandidates). Returns
+// (cands, true) when narrowing is authoritative; len(cands)==0 proves no
+// recorded COM_STMT_PREPARE in s can match liveStmt.
+func (s *mysqlOutsideSnapshot) prepareShapeCandidates(liveStmt string, userBodyNoise map[string][]string) ([]*models.Mock, bool) {
+	if s == nil || liveStmt == "" {
+		return nil, false
+	}
+	if len(userBodyNoise) > 0 {
+		return nil, false
+	}
+	s.ensurePrepared()
+	s.prepShapeMu.Lock()
+	defer s.prepShapeMu.Unlock()
+	if s.prepShapeCache != nil {
+		if cached, hit := s.prepShapeCache[liveStmt]; hit {
+			mysqlPrepShapeCacheHits.Add(1)
+			return cached, true
+		}
+	}
+	liveMasked := maskSQLLiterals(liveStmt)
+	var out []*models.Mock
+	considerBucket := func(k string, first *models.Mock, list []*models.Mock) {
+		if !strings.HasPrefix(k, keyPrepare) {
+			return
+		}
+		recStmt := strings.TrimPrefix(k, keyPrepare)
+		if recStmt == "" {
+			return
+		}
+		matched := (liveMasked != "" && maskSQLLiterals(recStmt) == liveMasked) ||
+			sqlCouldDifferInDynamicTable(recStmt, liveStmt) ||
+			sqlCouldDifferInReorderedWriteCols(recStmt, liveStmt)
+		if !matched {
+			if first != nil && len(first.Noise) > 0 {
+				matched = true
+			} else {
+				for _, m := range list {
+					if m != nil && len(m.Noise) > 0 {
+						matched = true
+						break
+					}
+				}
+			}
+		}
+		if !matched {
+			return
+		}
+		if first != nil {
+			out = append(out, first)
+			return
+		}
+		const maxPerKey = 8
+		if len(list) <= maxPerKey {
+			out = append(out, list...)
+			return
+		}
+		out = append(out, list[:maxPerKey]...)
+	}
+	for k, m := range s.byPrep.single {
+		considerBucket(k, m, nil)
+	}
+	for k, list := range s.byPrep.multi {
+		considerBucket(k, nil, list)
+	}
+	const maxPrepShapeCache = 256
+	if s.prepShapeCache == nil {
+		s.prepShapeCache = make(map[string][]*models.Mock, 16)
+	} else if len(s.prepShapeCache) >= maxPrepShapeCache {
+		clear(s.prepShapeCache)
+	}
+	s.prepShapeCache[liveStmt] = out
+	return out, true
 }
 
 func (idx mysqlBucketIndex) lookup(key string) (*models.Mock, []*models.Mock) {

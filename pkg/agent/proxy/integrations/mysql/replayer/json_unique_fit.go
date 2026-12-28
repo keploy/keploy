@@ -3141,7 +3141,7 @@ func pickExcusedMySQLMockWithOpts(
 			km, kc, diffTbl := scoreKnownPair(m)
 			candRank := mysqlBuildCandRank(mockDb, req, m, sqlText, -1, baseOpts, v, &tracker, evaluated, callComputeOverlap)
 			clockRankDone := liveDateSlots == 0 || tracker.strictClockDates > 0 || tracker.sameMonthDates > 0 || len(origEvalCands) > 32 || (liveReqDateSlots > 0 && candRank.knownReqDateEqual >= liveReqDateSlots)
-			singleSlotDiff := !unservedPartitioned || candRank.diffLeaves <= 1 || candRank.equalNonDateLeaves == 0
+			singleSlotDiff := !unservedPartitioned || tracker.outsideGuardKind() == dynamicval.KindTimestamp || candRank.diffLeaves <= 1 || candRank.equalNonDateLeaves == 0
 			servedSatisfied := !candRank.served || (unservedPartitioned && candIdx >= unservedEnd)
 			unclearOK := candRank.unclear == 0 || (v == dynamicval.VerdictAppMinted && len(origEvalCands) > 32)
 			datesSatisfied := servedSatisfied && singleSlotDiff && unclearOK && candRank.knownReqDateEqual >= liveReqDateSlots && clockRankDone
@@ -3244,7 +3244,7 @@ func pickExcusedMySQLMockWithOpts(
 				unmarkedUnclear := tracker.unclearLeaves - tracker.markedNoiseUnclear
 				markedNoise := unmarkedUnclear <= 0 && (uReason == "noise_mark" || tracker.markedNoiseUnclear > 0)
 				effVerdict := v
-				if unmarkedUnclear <= 0 && (tracker.strictClockDates > 0 || tracker.sameMonthDates > 0) {
+				if unmarkedUnclear <= 0 && tracker.unclearLockField == "" && (tracker.strictClockDates > 0 || tracker.sameMonthDates > 0) {
 					effVerdict = dynamicval.VerdictAppMinted
 				}
 				if !mysqlOutsideChangedAllowed(mockDb, m, effVerdict, tracker.outsideGuardKind(), markedNoise, isWrite, integrations.LockNameRefusalPolicy(isLockCall, tracker.unclearLockField)) {
@@ -3880,7 +3880,7 @@ func pickExcusedMySQLExecDynamicTableMock(
 				unmarkedUnclear := tracker.unclearLeaves - tracker.markedNoiseUnclear
 				markedNoise := unmarkedUnclear <= 0 && (uReason == "noise_mark" || tracker.markedNoiseUnclear > 0)
 				effVerdict := overall
-				if unmarkedUnclear <= 0 && (tracker.strictClockDates > 0 || tracker.sameMonthDates > 0) {
+				if unmarkedUnclear <= 0 && tracker.unclearLockField == "" && (tracker.strictClockDates > 0 || tracker.sameMonthDates > 0) {
 					effVerdict = dynamicval.VerdictAppMinted
 				}
 				if !mysqlOutsideChangedAllowed(mockDb, m, effVerdict, tracker.outsideGuardKind(), markedNoise, isDynWrite, integrations.LockNameRefusalPolicy(isLockCall, tracker.unclearLockField)) {

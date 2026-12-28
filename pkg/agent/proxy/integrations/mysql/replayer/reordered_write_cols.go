@@ -1759,7 +1759,7 @@ func pickReorderedMySQLWriteMockWithStop(
 			} else if (!appMadeOrOrderOnly || measuredOnly) && (!isWrite || !isOutsideCand || !lastEvalShortUnrecCode) {
 				markedNoise := masked && ur == "noise_mark"
 				effVerdict := v
-				if lastEvalRank.unclear == 0 && (lastEvalRank.strictClockDates > 0 || lastEvalRank.sameMonthDates > 0) {
+				if lastEvalRank.unclear == 0 && lastEvalLockField == "" && (lastEvalRank.strictClockDates > 0 || lastEvalRank.sameMonthDates > 0) {
 					effVerdict = dynamicval.VerdictAppMinted
 				}
 				if !mysqlOutsideChangedAllowed(mockDb, m, effVerdict, lastEvalOutsideKind, markedNoise, isWrite, integrations.LockNameRefusalPolicy(isLockCall, lastEvalLockField)) {

@@ -27,6 +27,9 @@ const (
 	mysqlReqBodyNoiseKey     = "meta:reqbodynoise"
 	mysqlWholeMockNoiseKey   = "meta:mocknoise"
 	mysqlShapeQueryKeyPrefix = "qshape:"
+	mysqlShapeExecKeyPrefix  = "eshape:"
+	mysqlPrepExactKeyPrefix  = "prep:"
+	mysqlCoarseKeyPrefix     = "coarse:"
 )
 
 func isMySQLUseDBQuery(q string) bool {
@@ -64,6 +67,11 @@ func mysqlColdCacheRequestKeysOfMock(m *models.Mock) []string {
 					if masked := maskSQLLiterals(id); masked != "" {
 						keys = appendKey(keys, mysqlShapeQueryKeyPrefix+masked)
 					}
+					if isDMLIdentity(id) {
+						if pk := mysqlWindowParsedKeysCached(id, true); pk.coarseKey != "" {
+							keys = appendKey(keys, mysqlCoarseKeyPrefix+"q:"+pk.coarseKey)
+						}
+					}
 				}
 			}
 		}
@@ -72,6 +80,14 @@ func mysqlColdCacheRequestKeysOfMock(m *models.Mock) []string {
 				if q := r.StoredQuery(); q != "" {
 					if id := sqlStatementIdentity(q); id != "" {
 						stmtFold := foldKey(id)
+						if masked := maskSQLLiterals(id); masked != "" {
+							keys = appendKey(keys, mysqlShapeExecKeyPrefix+foldKey(masked))
+						}
+						if isDMLIdentity(id) {
+							if pk := mysqlWindowParsedKeysCached(id, true); pk.coarseKey != "" {
+								keys = appendKey(keys, mysqlCoarseKeyPrefix+"e:"+pk.coarseKey)
+							}
+						}
 						if len(m.Noise) > 0 || legacyRecorded(ep) || readsQueryAttributes(q) ||
 							(ep.NewParamsBindFlag == 1 && (executeAttributesFrom(ep, -1) != len(ep.Parameters) || len(ep.Parameters) > countSQLPlaceholders(id))) {
 							keys = appendKey(keys, executeParamSkipKey(stmtFold))
@@ -94,8 +110,18 @@ func mysqlColdCacheRequestKeysOfMock(m *models.Mock) []string {
 			hasInitDB = true
 		case *mysql.ChangeUserPacket, mysql.ChangeUserPacket:
 			hasChUser = true
-		case *mysql.StmtPreparePacket, mysql.StmtPreparePacket:
+		case *mysql.StmtPreparePacket:
 			hasPrep = true
+			if pkt != nil {
+				if id := sqlStatementIdentity(pkt.Query); id != "" {
+					keys = appendKey(keys, mysqlPrepExactKeyPrefix+id)
+				}
+			}
+		case mysql.StmtPreparePacket:
+			hasPrep = true
+			if id := sqlStatementIdentity(pkt.Query); id != "" {
+				keys = appendKey(keys, mysqlPrepExactKeyPrefix+id)
+			}
 		case *mysql.QueryPacket:
 			if pkt != nil && isMySQLUseDBQuery(pkt.Query) {
 				hasInitDB = true
@@ -171,6 +197,11 @@ func mysqlColdCacheRequestKeys(req mysql.Request, decodeCtx *wire.DecodeContext)
 	case mysql.CommandStatusToString(mysql.COM_INIT_DB):
 		return []string{mysqlConnInitDBKey}, "COM_INIT_DB"
 	case comStmtPrepare:
+		if sp, ok := req.Message.(*mysql.StmtPreparePacket); ok && sp != nil {
+			if id := sqlStatementIdentity(sp.Query); id != "" {
+				return []string{mysqlPrepExactKeyPrefix + id}, sqlLogShape(sp.Query)
+			}
+		}
 		return []string{mysqlConnPrepKey}, "COM_STMT_PREPARE"
 	default:
 		return nil, ""
@@ -214,7 +245,13 @@ func mysqlShapeRecordedSetKeys(req mysql.Request, liveSQL string, decodeCtx *wir
 		if id == "" {
 			return []string{keyExecute + "<unnamed>"}
 		}
-		return []string{keyExecute + foldKey(id), keyExecute + "<unnamed>"}
+		keys := make([]string, 0, 3)
+		if masked := maskSQLLiterals(id); masked != "" {
+			keys = appendKey(keys, mysqlShapeExecKeyPrefix+foldKey(masked))
+		}
+		keys = appendKey(keys, keyExecute+foldKey(id))
+		keys = appendKey(keys, keyExecute+"<unnamed>")
+		return keys
 	default:
 		return nil
 	}
@@ -258,6 +295,27 @@ func mysqlColdCacheExactExecKeys(req mysql.Request, decodeCtx *wire.DecodeContex
 	}
 	k, s := mysqlColdCacheRequestKeys(req, decodeCtx)
 	return k, s, false
+}
+
+// mysqlSetHasNoExactExecParamKey checks in O(1) (0 disk loads) whether the
+// recorded set's key index has zero entries for this COM_STMT_EXECUTE's
+// parameter-hash, skip, and unnamed buckets. When true, tryMySQLGiantExactPick
+// cannot possibly find an exact match and callers skip straight to
+// ShapeBucketIndex without decoding per-caller chunks.
+func mysqlSetHasNoExactExecParamKey(mockDb integrations.MockMemDb, req mysql.Request, decodeCtx *wire.DecodeContext) bool {
+	if mockDb == nil || req.Header == nil || req.Header.Type != comStmtExecute {
+		return false
+	}
+	keys, _, paramKeyed := mysqlColdCacheExactExecKeys(req, decodeCtx)
+	if !paramKeyed || len(keys) == 0 {
+		return false
+	}
+	anyCand := false
+	usedIdx, err := integrations.RangeAllRecordedSetByKeys(mockDb, models.MySQL, keys, func(_ string, _ func() (*models.Mock, error)) bool {
+		anyCand = true
+		return false
+	})
+	return err == nil && usedIdx && !anyCand
 }
 
 // isMaskedLoginUser reports whether a recorded login username was replaced by
