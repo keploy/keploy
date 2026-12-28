@@ -1114,3 +1114,129 @@ func TestShapeBucketIndex_R1a_B4_AllRecsConsistentWithSafeColOnSharedJudgeDates(
 		}
 	}
 }
+
+func TestShapeBucketIndex_Push3Join_CrossClassAndBuildUnclearAndAllAnswersEqual(t *testing.T) {
+	ctx := context.Background()
+	recTS := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	nowTS := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+
+	t.Run("D1_cross_class_pairs_never_falsely_refuse", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			field   string
+			recVal  string
+			liveVal string
+		}{
+			{"number_vs_word", "code", "1234", "cafe"},
+			{"word_vs_email", "user", "alice", "bob@example.com"},
+			{"number_vs_order", "order_id", "1001", "order-1002"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				mocks := []*models.Mock{
+					{Name: "r0", Kind: models.HTTP, Spec: models.MockSpec{ReqTimestampMock: recTS}},
+					{Name: "r1", Kind: models.HTTP, Spec: models.MockSpec{ReqTimestampMock: recTS}},
+				}
+				db := newShapeBucketTestDB(mocks)
+				idx, _, err := GetOrBuildShapeBucketIndex(ctx, db, ShapeBucketConfig{
+					Kind:  models.HTTP,
+					Shape: "join-cross-class-" + tc.name,
+					Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
+						for _, m := range mocks {
+							if !visit(m) {
+								return nil
+							}
+						}
+						return nil
+					},
+					Extract: func(_ *models.Mock) ShapeBucketExtracted {
+						return ShapeBucketExtracted{
+							AnswerHasData: true,
+							Slots: []ShapeBucketSlot{
+								{FieldName: tc.field, Value: tc.recVal},
+							},
+						}
+					},
+				})
+				if err != nil || !idx.Complete {
+					t.Fatalf("build err=%v complete=%v", err, idx.Complete)
+				}
+				q := idx.Query([]ShapeBucketSlot{{FieldName: tc.field, Value: tc.liveVal}}, ShapeBucketQueryOpts{Now: nowTS})
+				if q.NeverRecorded {
+					t.Fatalf("%s (%q vs %q) must NEVER return NeverRecorded on cross-class pair: %+v", tc.name, tc.recVal, tc.liveVal, q)
+				}
+			})
+		}
+	})
+
+	t.Run("build_populates_posUnclearRefusable_and_AllAnswersEqual", func(t *testing.T) {
+		mocks := []*models.Mock{
+			{Name: "u0", Kind: models.HTTP, Spec: models.MockSpec{ReqTimestampMock: recTS}},
+			{Name: "u1", Kind: models.HTTP, Spec: models.MockSpec{ReqTimestampMock: recTS}},
+		}
+		db := newShapeBucketTestDB(mocks)
+		idx, _, err := GetOrBuildShapeBucketIndex(ctx, db, ShapeBucketConfig{
+			Kind:  models.HTTP,
+			Shape: "join-unclear-and-equal-answers",
+			Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
+				for _, m := range mocks {
+					if !visit(m) {
+						return nil
+					}
+				}
+				return nil
+			},
+			Extract: func(m *models.Mock) ShapeBucketExtracted {
+				val := "order-1001"
+				if m.Name == "u1" {
+					val = "order-1002"
+				}
+				return ShapeBucketExtracted{
+					AnswerHasData: true,
+					AnswerHash:    0xdeadbeef0001,
+					Slots: []ShapeBucketSlot{
+						{FieldName: "order_no", Value: val},
+						{FieldName: "day", Value: "2026-12-27", Class: ShapeBucketSlotDate},
+					},
+				}
+			},
+		})
+		if err != nil || !idx.Complete {
+			t.Fatalf("build err=%v complete=%v", err, idx.Complete)
+		}
+		if !idx.AllAnswersEqual {
+			t.Fatalf("expected AllAnswersEqual=true when all AnswerHash values match")
+		}
+		// Default Off: does not refuse unclear order-9999.
+		qOff := idx.Query([]ShapeBucketSlot{
+			{FieldName: "order_no", Value: "order-9999"},
+			{FieldName: "day", Value: "2026-12-28", Class: ShapeBucketSlotDate},
+		}, ShapeBucketQueryOpts{Now: nowTS, AppZone: time.UTC})
+		if qOff.NeverRecorded || !qOff.AllAnswersEqual {
+			t.Fatalf("Off mode must not refuse unclear and must report AllAnswersEqual=true: %+v", qOff)
+		}
+		// Opt-in OnlyWithChangedDate: same day stays matched, changed day refuses!
+		qSame := idx.Query([]ShapeBucketSlot{
+			{FieldName: "order_no", Value: "order-9999"},
+			{FieldName: "day", Value: "2026-12-27", Class: ShapeBucketSlotDate},
+		}, ShapeBucketQueryOpts{Now: nowTS, AppZone: time.UTC, RefuseUnclear: ShapeBucketRefuseUnclearOnlyWithChangedDate})
+		if qSame.NeverRecorded {
+			t.Fatalf("OnlyWithChangedDate on same day must not refuse: %+v", qSame)
+		}
+		qChg := idx.Query([]ShapeBucketSlot{
+			{FieldName: "order_no", Value: "order-9999"},
+			{FieldName: "day", Value: "2026-12-28", Class: ShapeBucketSlotDate},
+		}, ShapeBucketQueryOpts{Now: nowTS, AppZone: time.UTC, RefuseUnclear: ShapeBucketRefuseUnclearOnlyWithChangedDate})
+		if !qChg.NeverRecorded || qChg.Status != ShapeBucketQueryNeverRecorded {
+			t.Fatalf("OnlyWithChangedDate on changed day must refuse built posUnclearRefusable slot: %+v", qChg)
+		}
+		// Live AppMinted UUID on that unclear slot must STILL never refuse.
+		qUUID := idx.Query([]ShapeBucketSlot{
+			{FieldName: "order_no", Value: "f47ac10b-58cc-4372-a567-0e02b2c3d479"},
+			{FieldName: "day", Value: "2026-12-28", Class: ShapeBucketSlotDate},
+		}, ShapeBucketQueryOpts{Now: nowTS, AppZone: time.UTC, RefuseUnclear: ShapeBucketRefuseUnclearOnlyWithChangedDate})
+		if qUUID.NeverRecorded {
+			t.Fatalf("live AppMinted UUID must never be refused under RefuseUnclear: %+v", qUUID)
+		}
+	})
+}

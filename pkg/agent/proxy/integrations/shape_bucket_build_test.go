@@ -462,6 +462,15 @@ func TestShapeBucketBuild_30k20ColsDropsLowCardinalityAndStaysCompleteUnder8MiB(
 	// Columns 8..19 are high-cardinality (30,000 distinct IDs/emails).
 	// Builder must drop low-cardinality columns FIRST, keep high-cardinality columns,
 	// and stay Complete=true within 8 MiB!
+	alphaID := func(n int) string {
+		var buf [6]byte
+		for i := 5; i >= 0; i-- {
+			buf[i] = byte('a' + (n % 26))
+			n /= 26
+		}
+		return string(buf[:])
+	}
+	lowWords := []string{"alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa"}
 	cfg := ShapeBucketConfig{
 		Kind:  models.HTTP,
 		Shape: "POST /v1/orders-30k-20cols",
@@ -487,14 +496,14 @@ func TestShapeBucketBuild_30k20ColsDropsLowCardinalityAndStaysCompleteUnder8MiB(
 			for c := 0; c < 8; c++ {
 				slots[c] = ShapeBucketSlot{
 					FieldName: fmt.Sprintf("low_%d", c),
-					Value:     fmt.Sprintf("v%d", idxNum%(c+2)),
+					Value:     lowWords[idxNum%(c+2)],
 					Class:     ShapeBucketSlotPlain,
 				}
 			}
 			for c := 8; c < 20; c++ {
 				slots[c] = ShapeBucketSlot{
 					FieldName: fmt.Sprintf("high_%d", c),
-					Value:     fmt.Sprintf("user%d@c%d.example.com", idxNum, c),
+					Value:     "u" + alphaID(idxNum*31+c) + "@example.com",
 					Class:     ShapeBucketSlotPlain,
 				}
 			}
@@ -539,10 +548,10 @@ func TestShapeBucketBuild_30k20ColsDropsLowCardinalityAndStaysCompleteUnder8MiB(
 	// Never-recorded high-cardinality email must still return NeverRecorded=true in O(1)!
 	live := make([]ShapeBucketSlot, 21)
 	for c := 0; c < 8; c++ {
-		live[c] = ShapeBucketSlot{FieldName: fmt.Sprintf("low_%d", c), Value: "v0"}
+		live[c] = ShapeBucketSlot{FieldName: fmt.Sprintf("low_%d", c), Value: lowWords[0]}
 	}
 	for c := 8; c < 20; c++ {
-		live[c] = ShapeBucketSlot{FieldName: fmt.Sprintf("high_%d", c), Value: fmt.Sprintf("never-recorded-%d@x.example.com", c)}
+		live[c] = ShapeBucketSlot{FieldName: fmt.Sprintf("high_%d", c), Value: "never" + alphaID(c+1000) + "@example.com"}
 	}
 	live[20] = ShapeBucketSlot{FieldName: "day", Value: "2026-12-29", Class: ShapeBucketSlotDate}
 	q := idx.Query(live, ShapeBucketQueryOpts{Now: t0.Add(24 * time.Hour)})

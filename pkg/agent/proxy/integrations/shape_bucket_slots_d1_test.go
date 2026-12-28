@@ -71,17 +71,33 @@ func TestShapeBucketSlots_100kRandomUUIDsULIDsHexIDs(t *testing.T) {
 	}
 
 	// Explicit regression case: a UUID whose 12-hex tail contains 20261228.
-	dateTailCases := []string{
+	bareDateTailCases := []string{
 		"550e8400-e29b-41d4-a716-202612280001",
 		"550e8400e29b41d4a716202612280001",
-		"sess:550e8400-e29b-41d4-a716-202612280001",
-		"/orders/550e8400-e29b-41d4-a716-202612280001",
 	}
-	for _, u := range dateTailCases {
+	for _, u := range bareDateTailCases {
 		_, _, safeT, sawT := classifyShapeBucketSlot(ShapeBucketSlot{FieldName: "id", Value: u}, ShapeBucketSlotSafeOpts{UUIDSafeInView: true})
 		_, _, safeF, sawF := classifyShapeBucketSlot(ShapeBucketSlot{FieldName: "id", Value: u}, ShapeBucketSlotSafeOpts{UUIDSafeInView: false})
 		if !sawT || !safeT || !sawF || safeF {
 			t.Fatalf("date-tail UUID %q misclassified: safeT=%v sawT=%v safeF=%v sawF=%v", u, safeT, sawT, safeF, sawF)
+		}
+	}
+	wrappedDateTailCases := []string{
+		"sess:550e8400-e29b-41d4-a716-202612280001",
+		"/orders/550e8400-e29b-41d4-a716-202612280001",
+	}
+	for _, u := range wrappedDateTailCases {
+		// In a Plain slot, wrapped UUID tokens are never date-poisoned, report
+		// sawUUID=true for posPreferUUID, and never falsely refuse under D1.
+		_, _, safeT, sawT := classifyShapeBucketSlot(ShapeBucketSlot{FieldName: "id", Value: u}, ShapeBucketSlotSafeOpts{UUIDSafeInView: true})
+		_, _, safeF, sawF := classifyShapeBucketSlot(ShapeBucketSlot{FieldName: "id", Value: u}, ShapeBucketSlotSafeOpts{UUIDSafeInView: false})
+		if !sawT || safeT || !sawF || safeF {
+			t.Fatalf("wrapped date-tail UUID %q in Plain slot misclassified: safeT=%v sawT=%v safeF=%v sawF=%v", u, safeT, sawT, safeF, sawF)
+		}
+		// Explicitly tagged ShapeBucketSlotUUID hashes cleanly and follows UUIDSafeInView.
+		_, _, expT, expSawT := classifyShapeBucketSlot(ShapeBucketSlot{FieldName: "id", Value: u, Class: ShapeBucketSlotUUID}, ShapeBucketSlotSafeOpts{UUIDSafeInView: true})
+		if !expSawT || !expT {
+			t.Fatalf("wrapped date-tail UUID %q tagged ShapeBucketSlotUUID misclassified: safe=%v saw=%v", u, expT, expSawT)
 		}
 	}
 
@@ -147,8 +163,9 @@ func TestShapeBucketSlots_RefuseUnclearFlagModes(t *testing.T) {
 		}
 	}
 
-	// Wrapped UUID MUST ALWAYS report sawUUID=true and follow UUIDSafeInView
-	// even when AllowUnclearRefusal is enabled.
+	// Wrapped UUID in a Plain slot MUST ALWAYS report sawUUID=true and NEVER
+	// refuse under D1 default (MatchFieldValueVerdict returns VerdictAppMinted),
+	// while explicit ShapeBucketSlotUUID follows UUIDSafeInView.
 	wrapped := ShapeBucketSlot{FieldName: "key", Value: "sess:550e8400-e29b-41d4-a716-446655440001"}
 	if safe, saw := isShapeBucketSlotSafeWithOpts(wrapped, ShapeBucketSlotSafeOpts{
 		UUIDSafeInView:      false,
@@ -159,7 +176,15 @@ func TestShapeBucketSlots_RefuseUnclearFlagModes(t *testing.T) {
 	if safe, saw := isShapeBucketSlotSafeWithOpts(wrapped, ShapeBucketSlotSafeOpts{
 		UUIDSafeInView:      true,
 		AllowUnclearRefusal: false,
+	}); safe || !saw {
+		t.Fatalf("wrapped UUID in Plain slot under D1 default must be (safe=false, sawUUID=true), got (%v, %v)", safe, saw)
+	}
+	wrappedExplicit := wrapped
+	wrappedExplicit.Class = ShapeBucketSlotUUID
+	if safe, saw := isShapeBucketSlotSafeWithOpts(wrappedExplicit, ShapeBucketSlotSafeOpts{
+		UUIDSafeInView:      true,
+		AllowUnclearRefusal: false,
 	}); !safe || !saw {
-		t.Fatalf("wrapped UUID with UUIDSafeInView=true must be (safe=true, sawUUID=true), got (%v, %v)", safe, saw)
+		t.Fatalf("explicit ShapeBucketSlotUUID wrapped token with UUIDSafeInView=true must be (safe=true, sawUUID=true), got (%v, %v)", safe, saw)
 	}
 }

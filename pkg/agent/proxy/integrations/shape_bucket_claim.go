@@ -102,7 +102,7 @@ type shapeBucketRankKey struct {
 	nowQuarter       int64
 	appZoneKey       string
 	loginHash        uint64
-	curPause         int16
+	curPause         int32
 	hasCurPause      bool
 	presentPauseOnly bool
 	excludeOut       bool
@@ -250,7 +250,7 @@ type shapeBucketDateProfile struct {
 type shapeBucketLeafGroup struct {
 	loginHash      uint64
 	dateProfileIdx int32
-	pauseIdx       int16
+	pauseIdx       int32
 	isOutside      bool
 	recIdxs        []uint32
 	minUnspent     atomic.Uint64
@@ -376,61 +376,25 @@ func (idx *ShapeBucketIndex) ReleaseClaimed(recIdx uint32) {
 	st.notifyWaiters()
 }
 
-func (idx *ShapeBucketIndex) narrowBucketCandidates(liveSlots []ShapeBucketSlot) []uint32 {
-	type matchedRange struct {
-		recIdxs []uint32
+func (idx *ShapeBucketIndex) narrowBucketCandidates(liveSlots []ShapeBucketSlot, opts ShapeBucketQueryOpts) []uint32 {
+	resolved := idx.resolveWholeSetCandidates(liveSlots, opts)
+	if resolved.wholeSetEmpty {
+		return nil
 	}
-	var ranges []matchedRange
-	for p := 0; p < idx.NumSlots; p++ {
-		if idx.posUnsafe[p] || idx.posIsDate[p] || p >= len(liveSlots) {
-			continue
-		}
-		liveSl := liveSlots[p]
-		safe, _ := isShapeBucketSlotSafe(liveSl, idx.UUIDSafeInView)
-		if !safe {
-			continue
-		}
-		h, ok := idx.canonicalQuerySlotHash(p, liveSl)
-		if !ok {
-			continue
-		}
-		pi := &idx.posIndexes[p]
-		lo, hi := findHashRange(pi.hashes, h)
-		if lo == hi {
-			if len(idx.undecidedRecs) == 0 {
-				return nil
-			}
-			out := make([]uint32, len(idx.undecidedRecs))
-			copy(out, idx.undecidedRecs)
-			return out
-		}
-		ranges = append(ranges, matchedRange{recIdxs: pi.recIdxs[lo:hi]})
-	}
-
-	if len(ranges) == 0 {
+	if resolved.allRecs {
 		out := make([]uint32, idx.NumRecs)
 		for i := 0; i < idx.NumRecs; i++ {
 			out[i] = uint32(i)
 		}
 		return out
 	}
-	sort.Slice(ranges, func(i, j int) bool {
-		return len(ranges[i].recIdxs) < len(ranges[j].recIdxs)
-	})
-	cur := ranges[0].recIdxs
-	for ri := 1; ri < len(ranges) && len(cur) > 0; ri++ {
-		cur = intersectSortedUint32(cur, ranges[ri].recIdxs)
-	}
-	if len(idx.undecidedRecs) > 0 {
-		cur = unionSortedUint32(cur, idx.undecidedRecs)
-	}
-	out := make([]uint32, len(cur))
-	copy(out, cur)
+	out := make([]uint32, len(resolved.cands))
+	copy(out, resolved.cands)
 	return out
 }
 
-func (idx *ShapeBucketIndex) buildBucketPartition(liveSlots []ShapeBucketSlot) *shapeBucketPartition {
-	cands := idx.narrowBucketCandidates(liveSlots)
+func (idx *ShapeBucketIndex) buildBucketPartition(liveSlots []ShapeBucketSlot, opts ShapeBucketQueryOpts) *shapeBucketPartition {
+	cands := idx.narrowBucketCandidates(liveSlots, opts)
 	part := &shapeBucketPartition{}
 	if len(cands) == 0 {
 		return part
@@ -458,7 +422,7 @@ func (idx *ShapeBucketIndex) buildBucketPartition(liveSlots []ShapeBucketSlot) *
 	type leafKey struct {
 		loginHash      uint64
 		dateProfileIdx int32
-		pauseIdx       int16
+		pauseIdx       int32
 		isOutside      bool
 	}
 	leafMap := make(map[leafKey]int, 16)
@@ -546,10 +510,11 @@ func (idx *ShapeBucketIndex) buildBucketPartition(liveSlots []ShapeBucketSlot) *
 			}
 		}
 
+		pauseIdx := int32(idx.RecPauseIdx(ri))
 		lk := leafKey{
 			loginHash:      meta.LoginHash,
 			dateProfileIdx: dpIdx,
-			pauseIdx:       meta.PauseIdx,
+			pauseIdx:       pauseIdx,
 			isOutside:      meta.Flags&ShapeBucketRecOutside != 0,
 		}
 		lIdx, ok := leafMap[lk]
@@ -559,7 +524,7 @@ func (idx *ShapeBucketIndex) buildBucketPartition(liveSlots []ShapeBucketSlot) *
 			part.leaves = append(part.leaves, shapeBucketLeafGroup{
 				loginHash:      meta.LoginHash,
 				dateProfileIdx: dpIdx,
-				pauseIdx:       meta.PauseIdx,
+				pauseIdx:       pauseIdx,
 				isOutside:      lk.isOutside,
 			})
 		}
@@ -647,17 +612,18 @@ func (idx *ShapeBucketIndex) getOrBuildBucketPartition(
 			if opts.Stats != nil {
 				opts.Stats.RankPasses.Add(1)
 			}
-			part := idx.buildBucketPartition(liveSlots)
+			part := idx.buildBucketPartition(liveSlots, opts)
 			entry := &shapeBucketRankEntry{
 				partition: part,
 				estBytes:  part.estBytes,
 			}
 
+			var evictedBytes int64
 			idx.rankMu.Lock()
 			if idx.rankEntries == nil {
 				idx.rankEntries = make(map[shapeBucketRankKey]*shapeBucketRankEntry, 8)
 			}
-			idx.evictRankEntriesLocked(shapeBucketRankKeyPartition, entry.estBytes)
+			evictedBytes = idx.evictRankEntriesLocked(shapeBucketRankKeyPartition, entry.estBytes)
 			idx.rankEntries[rk] = entry
 			idx.rankOrder = append(idx.rankOrder, rk)
 			idx.rankBytes += entry.estBytes
@@ -667,6 +633,7 @@ func (idx *ShapeBucketIndex) getOrBuildBucketPartition(
 			}
 			published = true
 			idx.rankMu.Unlock()
+			idx.accountRankBytesDelta(entry.estBytes - evictedBytes)
 			close(call.done)
 		}()
 		if published && call.entry != nil && call.entry.partition != nil {
@@ -676,7 +643,8 @@ func (idx *ShapeBucketIndex) getOrBuildBucketPartition(
 	return nil, errShapeBucketRankBuildFailed
 }
 
-func (idx *ShapeBucketIndex) evictRankEntriesLocked(targetKind uint8, incomingBytes int64) {
+func (idx *ShapeBucketIndex) evictRankEntriesLocked(targetKind uint8, incomingBytes int64) int64 {
+	var evictedBytes int64
 	maxCount := shapeBucketRankPlanMaxEntries
 	maxKindBytes := int64(shapeBucketRankPlanMaxBytes)
 	if targetKind == shapeBucketRankKeyPartition {
@@ -716,6 +684,7 @@ func (idx *ShapeBucketIndex) evictRankEntriesLocked(targetKind uint8, incomingBy
 		idx.rankOrder = append(idx.rankOrder[:evictPos], idx.rankOrder[evictPos+1:]...)
 		if old, ok := idx.rankEntries[evict]; ok {
 			if old != nil {
+				evictedBytes += old.estBytes
 				idx.rankBytes -= old.estBytes
 				if idx.rankBytes < 0 {
 					idx.rankBytes = 0
@@ -724,6 +693,7 @@ func (idx *ShapeBucketIndex) evictRankEntriesLocked(targetKind uint8, incomingBy
 			delete(idx.rankEntries, evict)
 		}
 	}
+	return evictedBytes
 }
 
 type distinctDateScore struct {
@@ -751,7 +721,7 @@ func (idx *ShapeBucketIndex) scoreDateProfiles(
 		return scores
 	}
 
-	canJudge := idx.canRejectDateMismatch()
+	canJudge := idx.canJudgeDateSlots()
 	ordField := make([]string, len(liveDates))
 	ordLiveISO := make([]string, len(liveDates))
 	if canJudge {
@@ -974,9 +944,9 @@ func (idx *ShapeBucketIndex) getOrBuildRankedLeaves(
 	if !opts.Now.IsZero() {
 		nowQuarter = opts.Now.UTC().Unix() / shapeBucketDateQuarterSeconds
 	}
-	curPause := int16(-1)
-	if opts.HasCurPause && opts.CurPause >= math.MinInt16 && opts.CurPause <= math.MaxInt16 {
-		curPause = int16(opts.CurPause)
+	curPause := int32(-1)
+	if opts.HasCurPause && opts.CurPause >= math.MinInt32 && opts.CurPause <= math.MaxInt32 {
+		curPause = int32(opts.CurPause)
 	}
 	rk := shapeBucketRankKey{
 		kind:             shapeBucketRankKeyPlan,
@@ -1010,7 +980,7 @@ func (idx *ShapeBucketIndex) getOrBuildRankedLeaves(
 		idx.rankMu.Unlock()
 		return e.rankedLeafs
 	}
-	idx.evictRankEntriesLocked(shapeBucketRankKeyPlan, planBytes)
+	evictedBytes := idx.evictRankEntriesLocked(shapeBucketRankKeyPlan, planBytes)
 	var curPlanBytes int64
 	for _, k := range idx.rankOrder {
 		if k.kind == shapeBucketRankKeyPlan {
@@ -1019,6 +989,7 @@ func (idx *ShapeBucketIndex) getOrBuildRankedLeaves(
 			}
 		}
 	}
+	var addedBytes int64
 	if curPlanBytes+planBytes <= shapeBucketRankPlanMaxBytes {
 		idx.rankEntries[rk] = &shapeBucketRankEntry{
 			rankedLeafs: ranked,
@@ -1026,8 +997,10 @@ func (idx *ShapeBucketIndex) getOrBuildRankedLeaves(
 		}
 		idx.rankOrder = append(idx.rankOrder, rk)
 		idx.rankBytes += planBytes
+		addedBytes = planBytes
 	}
 	idx.rankMu.Unlock()
+	idx.accountRankBytesDelta(addedBytes - evictedBytes)
 	return ranked
 }
 

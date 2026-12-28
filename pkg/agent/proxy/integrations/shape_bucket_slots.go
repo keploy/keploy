@@ -73,8 +73,11 @@ const (
 type ShapeBucketExtracted struct {
 	Slots         []ShapeBucketSlot
 	AnswerHasData bool
-	LoginHash     uint64
-	Flags         ShapeBucketRecFlags
+	// AnswerHash optionally hashes the canonical recorded answer payload so
+	// ShapeBucketIndex computes AllAnswersEqual once during build (0 = unset).
+	AnswerHash uint64
+	LoginHash  uint64
+	Flags      ShapeBucketRecFlags
 	// Undecided marks a recording whose non-date structure could not be
 	// classified cleanly; undecided recordings are always checked on lookup and
 	// never cause a false refusal.
@@ -168,12 +171,22 @@ func CanonicalShapeBucketHash(slot ShapeBucketSlot) (uint64, bool) {
 		// unless caller marked IsNullOrAbsent, while trimming blank padding.
 		return fnv64Domain('S', ""), true
 	}
-	if slot.Class == ShapeBucketSlotUUID || dynamicval.IsUUID(trimmed) || dynamicval.IsUUIDNoDash(trimmed) {
+	if dynamicval.IsUUID(trimmed) || dynamicval.IsUUIDNoDash(trimmed) {
 		norm := normalizeUUIDForBucket(trimmed)
 		if norm == "" {
 			return 0, false
 		}
 		return fnv64Domain('U', norm), true
+	}
+	if slot.Class == ShapeBucketSlotUUID {
+		// Adapter explicitly tagged a wrapped UUID/structured token (e.g.
+		// "sess:<uuid>" or "/orders/<uuid>"): hash its normalized string form
+		// rather than failing normalizeUUIDForBucket.
+		s := trimmed
+		if slot.CaseInsensitive {
+			s = strings.ToLower(s)
+		}
+		return fnv64Domain('U', s), true
 	}
 	if num, isNum, uncertain := canonicalNumericText(trimmed); uncertain {
 		return 0, false
@@ -513,8 +526,17 @@ func classifyShapeBucketSlot(slot ShapeBucketSlot, opts ShapeBucketSlotSafeOpts)
 	// 16..32-hex, e.g. "sess:<uuid>" or "/orders/<uuid>") MUST be checked
 	// BEFORE shapeBucketValueHasDateHint so a random UUID/ULID/hex ID whose
 	// digits happen to form a YYYYMMDD run is never poisoned as a date.
-	isStructuredID := slot.Class == ShapeBucketSlotUUID || dynamicval.IsWrappedOrBareStructuredID(trimmed)
-	if isStructuredID {
+	//
+	// Bare structured IDs (or slots explicitly tagged ShapeBucketSlotUUID)
+	// follow opts.UUIDSafeInView. Wrapped tokens in plain slots (e.g.
+	// "sess:<uuid>" in a Plain slot, which MatchFieldValueVerdict classifies
+	// as VerdictAppMinted) NEVER refuse under D1 default (safe=false,
+	// sawUUID=true so posPreferUUID still narrows recorded tokens first).
+	isBareStructuredID := slot.Class == ShapeBucketSlotUUID ||
+		dynamicval.IsUUID(trimmed) || dynamicval.IsUUIDNoDash(trimmed) ||
+		dynamicval.IsULID(trimmed) || dynamicval.IsKSUID(trimmed) ||
+		dynamicval.IsObjectID(trimmed) || dynamicval.IsHexID(trimmed)
+	if isBareStructuredID {
 		if isShapeBucketUnsafeFieldName(slot.FieldName) || !opts.UUIDSafeInView {
 			return 0, dynamicval.SafeDifferentClassNone, false, true
 		}
@@ -523,6 +545,9 @@ func classifyShapeBucketSlot(slot ShapeBucketSlot, opts ShapeBucketSlotSafeOpts)
 			return 0, dynamicval.SafeDifferentClassNone, false, true
 		}
 		return h, dynamicval.SafeDifferentClassNone, true, true
+	}
+	if dynamicval.IsWrappedOrBareStructuredID(trimmed) {
+		return 0, dynamicval.SafeDifferentClassNone, false, true
 	}
 
 	// Strict positive list via the shared dynamicval judge.

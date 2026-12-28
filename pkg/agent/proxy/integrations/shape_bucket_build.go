@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/models"
 )
 
@@ -122,22 +123,27 @@ type ShapeBucketIndex struct {
 	Truncated          bool
 	HasVariableArity   bool
 	AllAnswersHaveData bool
+	// AllAnswersEqual is true when every recording in the shape provided a
+	// non-zero AnswerHash and all hashes matched (computed once at build time).
+	AllAnswersEqual    bool
 	AllEchoID          bool
 	HasOwnedByOpenTest bool
 	UUIDSafeInView     bool
 	NumSlots           int
 	NumRecs            int
 
-	baseUnixSec        int64
-	nameSlab           string
-	recs               []ShapeBucketRecMeta
-	pauseOverflow      map[uint32]int32 // nil unless a recording has PauseIdx > math.MaxInt16
-	posUnsafe          []bool
-	posPreferUUID      []bool // true when slot p kept UUID hashes even if posUnsafe[p] is true
-	posDroppedForSize  []bool // true when slot p was dropped near maxBytes to stay Complete
-	posIsDate          []bool
-	posCaseInsensitive []bool
-	posIndexes         []shapeBucketPosIndex
+	baseUnixSec         int64
+	nameSlab            string
+	recs                []ShapeBucketRecMeta
+	pauseOverflow       map[uint32]int32 // nil unless a recording has PauseIdx > math.MaxInt16
+	posUnsafe           []bool
+	posPreferUUID       []bool // true when slot p kept UUID hashes even if posUnsafe[p] is true
+	posUnclearRefusable []bool // true when slot p kept VerdictUnclear hashes for opt-in RefuseUnclear
+	posSafeClass        []dynamicval.SafeDifferentKeyClass
+	posDroppedForSize   []bool // true when slot p was dropped near maxBytes to stay Complete
+	posIsDate           []bool
+	posCaseInsensitive  []bool
+	posIndexes          []shapeBucketPosIndex
 
 	// Date positions (indexed by compact dateSlotOrdinal 0..len(datePosMap)-1).
 	datePosOrdinals []int // maps slot p -> ordinal in dateSlots/dateDayIndexes (-1 if not date)
@@ -573,6 +579,9 @@ type shapeBucketBuilder struct {
 	varArity         bool
 	varArityCount    int
 	allHasData       bool
+	allAnswersEqual  bool
+	hasAnswerHash    bool
+	firstAnswerHash  uint64
 	allEchoID        bool
 	hasOwnedByOpen   bool
 	truncated        bool
@@ -582,16 +591,19 @@ type shapeBucketBuilder struct {
 	recs          []ShapeBucketRecMeta
 	pauseOverflow map[uint32]int32
 
-	posUnsafe         []bool
-	posPreferUUID     []bool
-	posDroppedForSize []bool
-	posIsDate         []bool
-	posSawUUID        []bool
-	posNonUUIDUnsafe  []bool
-	posCaseSeen       []uint8 // 0=unseen, 1=case-sensitive, 2=case-insensitive, 3=mixed(unsafe)
-	posHashes         [][]uint64
-	posRecIdxs        [][]uint32
-	posDistinct       []map[uint64]struct{}
+	posUnsafe              []bool
+	posPreferUUID          []bool
+	posUnclearRefusable    []bool
+	posNotUnclearRefusable []bool
+	posSafeClass           []dynamicval.SafeDifferentKeyClass
+	posDroppedForSize      []bool
+	posIsDate              []bool
+	posSawUUID             []bool
+	posNonUUIDUnsafe       []bool
+	posCaseSeen            []uint8 // 0=unseen, 1=case-sensitive, 2=case-insensitive, 3=mixed(unsafe)
+	posHashes              [][]uint64
+	posRecIdxs             [][]uint32
+	posDistinct            []map[uint64]struct{}
 
 	datePosOrdinals []int
 	dateSlots       [][]ShapeBucketParsedDate
@@ -613,6 +625,7 @@ func newShapeBucketBuilder(db MockMemDb, isWrite, uuidUnsafeInView bool, maxByte
 		uuidUnsafeInView: uuidUnsafeInView,
 		maxBytes:         maxBytes,
 		allHasData:       true,
+		allAnswersEqual:  true,
 		allEchoID:        true,
 		seenNames:        make(map[string]struct{}, 64),
 	}
@@ -652,10 +665,13 @@ func (b *shapeBucketBuilder) dropSlotHashes(p int, forSize bool) {
 	b.posDistinct[p] = nil
 	b.posUnsafe[p] = true
 	b.posPreferUUID[p] = false
+	b.posUnclearRefusable[p] = false
+	b.posSafeClass[p] = dynamicval.SafeDifferentClassNone
 	if forSize {
 		b.posDroppedForSize[p] = true
 	} else {
 		b.posNonUUIDUnsafe[p] = true
+		b.posNotUnclearRefusable[p] = true
 	}
 }
 
@@ -671,9 +687,9 @@ func (b *shapeBucketBuilder) dropLowestDistinctPositionsToFit() bool {
 			if b.posIsDate[p] || len(b.posHashes[p]) == 0 {
 				continue
 			}
-			// Drop regular safe positions before UUID-preference positions if
-			// both have similar cardinality; distinct count dominates first.
-			if b.posUnsafe[p] && !b.posPreferUUID[p] {
+			// Drop regular safe and opt-in unclear positions before UUID
+			// positions when cardinality ties; distinct count dominates first.
+			if b.posUnsafe[p] && !b.posPreferUUID[p] && !b.posUnclearRefusable[p] {
 				continue
 			}
 			d := len(b.posDistinct[p])
@@ -747,6 +763,14 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) bool 
 	} else {
 		b.allHasData = false
 	}
+	if ext.AnswerHash == 0 {
+		b.allAnswersEqual = false
+	} else if !b.hasAnswerHash {
+		b.hasAnswerHash = true
+		b.firstAnswerHash = ext.AnswerHash
+	} else if ext.AnswerHash != b.firstAnswerHash {
+		b.allAnswersEqual = false
+	}
 	if flags&ShapeBucketRecEchoesID == 0 {
 		b.allEchoID = false
 	}
@@ -778,6 +802,9 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) bool 
 		b.numSlots = nSlots
 		b.posUnsafe = make([]bool, nSlots)
 		b.posPreferUUID = make([]bool, nSlots)
+		b.posUnclearRefusable = make([]bool, nSlots)
+		b.posNotUnclearRefusable = make([]bool, nSlots)
+		b.posSafeClass = make([]dynamicval.SafeDifferentKeyClass, nSlots)
 		b.posDroppedForSize = make([]bool, nSlots)
 		b.posIsDate = make([]bool, nSlots)
 		b.posSawUUID = make([]bool, nSlots)
@@ -843,10 +870,10 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) bool 
 			setDateAt(ord, recIdx, pd)
 			continue
 		}
-		if b.posDroppedForSize[p] || b.posNonUUIDUnsafe[p] {
+		if b.posDroppedForSize[p] || (b.posNonUUIDUnsafe[p] && !b.posUnclearRefusable[p]) {
 			continue
 		}
-		if b.posUnsafe[p] && !b.posPreferUUID[p] {
+		if b.posUnsafe[p] && !b.posPreferUUID[p] && !b.posUnclearRefusable[p] {
 			continue
 		}
 		if !sl.IsNullOrAbsent {
@@ -860,22 +887,55 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) bool 
 				continue
 			}
 		}
-		safe, sawUUID := isShapeBucketSlotSafe(sl, b.uuidSafeNow())
+		_, cls, safe, sawUUID := classifyShapeBucketSlot(sl, ShapeBucketSlotSafeOpts{
+			UUIDSafeInView: b.uuidSafeNow(),
+		})
 		if sawUUID {
 			b.posSawUUID[p] = true
 		}
+		if safe && !sawUUID && cls != dynamicval.SafeDifferentClassNone {
+			if b.posSafeClass[p] == dynamicval.SafeDifferentClassNone {
+				b.posSafeClass[p] = cls
+			} else if b.posSafeClass[p] != cls &&
+				b.posSafeClass[p] != dynamicval.SafeDifferentClassIBAN &&
+				cls != dynamicval.SafeDifferentClassIBAN {
+				// Recordings on slot p disagree on SafeDifferentKeyClass:
+				// downgrade from D1 safe so cross-class pairs never falsely
+				// refuse, while checking opt-in RefuseUnclear below.
+				safe = false
+				b.posSafeClass[p] = dynamicval.SafeDifferentClassNone
+			}
+		}
 		if !safe {
-			if sawUUID && !b.posNonUUIDUnsafe[p] {
+			if sawUUID && !b.posNonUUIDUnsafe[p] && !b.posUnclearRefusable[p] {
 				// UUID-only downgrade: mark posUnsafe[p]=true so new UUIDs
 				// never falsely refuse, while retaining posPreferUUID[p]=true
 				// and keeping hashes so recorded UUIDs narrow to their own row
 				// on BOTH reads and writes.
 				b.posUnsafe[p] = true
 				b.posPreferUUID[p] = true
+			} else if !sawUUID && !b.posNotUnclearRefusable[p] && !b.posPreferUUID[p] {
+				_, _, okUnclear, _ := classifyShapeBucketSlot(sl, ShapeBucketSlotSafeOpts{
+					UUIDSafeInView:      b.uuidSafeNow(),
+					AllowUnclearRefusal: true,
+				})
+				if okUnclear {
+					b.posUnsafe[p] = true
+					b.posNonUUIDUnsafe[p] = true
+					b.posUnclearRefusable[p] = true
+					b.posSafeClass[p] = dynamicval.SafeDifferentClassNone
+				} else {
+					b.dropSlotHashes(p, false)
+					continue
+				}
 			} else {
 				b.dropSlotHashes(p, false)
 				continue
 			}
+		} else if b.posUnclearRefusable[p] {
+			// Earlier recordings were VerdictUnclear; keep posUnsafe[p]=true
+			// and continue recording hashes so RefuseUnclear stays complete.
+			b.posSafeClass[p] = dynamicval.SafeDifferentClassNone
 		}
 		h, ok := CanonicalShapeBucketHash(sl)
 		if !ok {
@@ -970,10 +1030,11 @@ func (b *shapeBucketBuilder) finalize(complete, truncated bool) *ShapeBucketInde
 	}
 
 	for p := 0; p < b.numSlots; p++ {
-		keepHashes := !b.posUnsafe[p] || b.posPreferUUID[p]
+		keepHashes := !b.posUnsafe[p] || b.posPreferUUID[p] || b.posUnclearRefusable[p]
 		if !keepHashes || b.posIsDate[p] || len(b.posHashes[p]) == 0 {
 			b.posHashes[p] = nil
 			b.posRecIdxs[p] = nil
+			b.posUnclearRefusable[p] = false
 			continue
 		}
 		if b.posCaseSeen[p] == 2 {
@@ -1038,6 +1099,20 @@ func (b *shapeBucketBuilder) finalize(complete, truncated bool) *ShapeBucketInde
 			break
 		}
 	}
+	var posUnclearRefusable []bool
+	for _, v := range b.posUnclearRefusable {
+		if v {
+			posUnclearRefusable = b.posUnclearRefusable
+			break
+		}
+	}
+	var posSafeClass []dynamicval.SafeDifferentKeyClass
+	for _, v := range b.posSafeClass {
+		if v != dynamicval.SafeDifferentClassNone {
+			posSafeClass = b.posSafeClass
+			break
+		}
+	}
 	var posDroppedForSize []bool
 	for _, v := range b.posDroppedForSize {
 		if v {
@@ -1047,31 +1122,34 @@ func (b *shapeBucketBuilder) finalize(complete, truncated bool) *ShapeBucketInde
 	}
 
 	return &ShapeBucketIndex{
-		Complete:           true,
-		Truncated:          false,
-		HasVariableArity:   b.varArity,
-		AllAnswersHaveData: b.allHasData,
-		AllEchoID:          b.allEchoID,
-		HasOwnedByOpenTest: b.hasOwnedByOpen,
-		UUIDSafeInView:     uuidSafe,
-		NumSlots:           b.numSlots,
-		NumRecs:            len(recs),
-		baseUnixSec:        b.baseUnix,
-		nameSlab:           nameSlab,
-		recs:               recs,
-		pauseOverflow:      b.pauseOverflow,
-		posUnsafe:          b.posUnsafe,
-		posPreferUUID:      posPreferUUID,
-		posDroppedForSize:  posDroppedForSize,
-		posIsDate:          b.posIsDate,
-		posCaseInsensitive: posCaseInsensitive,
-		posIndexes:         posIndexes,
-		datePosOrdinals:    b.datePosOrdinals,
-		dateSlots:          b.dateSlots,
-		dateDayIndexes:     dateDayIndexes,
-		dateHasRaw:         b.dateHasRaw,
-		undecidedRecs:      clipUint32(b.undecidedRecs),
-		estBytes:           finalBytes,
+		Complete:            true,
+		Truncated:           false,
+		HasVariableArity:    b.varArity,
+		AllAnswersHaveData:  b.allHasData,
+		AllAnswersEqual:     b.hasAnswerHash && b.allAnswersEqual,
+		AllEchoID:           b.allEchoID,
+		HasOwnedByOpenTest:  b.hasOwnedByOpen,
+		UUIDSafeInView:      uuidSafe,
+		NumSlots:            b.numSlots,
+		NumRecs:             len(recs),
+		baseUnixSec:         b.baseUnix,
+		nameSlab:            nameSlab,
+		recs:                recs,
+		pauseOverflow:       b.pauseOverflow,
+		posUnsafe:           b.posUnsafe,
+		posPreferUUID:       posPreferUUID,
+		posUnclearRefusable: posUnclearRefusable,
+		posSafeClass:        posSafeClass,
+		posDroppedForSize:   posDroppedForSize,
+		posIsDate:           b.posIsDate,
+		posCaseInsensitive:  posCaseInsensitive,
+		posIndexes:          posIndexes,
+		datePosOrdinals:     b.datePosOrdinals,
+		dateSlots:           b.dateSlots,
+		dateDayIndexes:      dateDayIndexes,
+		dateHasRaw:          b.dateHasRaw,
+		undecidedRecs:       clipUint32(b.undecidedRecs),
+		estBytes:            finalBytes,
 	}
 }
 

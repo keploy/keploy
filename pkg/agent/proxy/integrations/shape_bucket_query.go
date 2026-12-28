@@ -78,6 +78,10 @@ type ShapeBucketQueryOpts struct {
 	ExcludeOutside   bool
 	// RefuseUnclear opts into refusing VerdictUnclear positions (default Off).
 	RefuseUnclear ShapeBucketRefuseUnclearMode
+	// RefuseUnknownUUID opts into refusing unknown UUIDs on posPreferUUID
+	// positions when idx.AllAnswersHaveData is true (for example, open-test
+	// data-bearing writes sharing a staging-scoped D2 write index).
+	RefuseUnknownUUID bool
 	// BaseDynamicOpts supplies shared-judge options (such as IsKnownValue,
 	// RecClearCount, LiveClearCount, MockReplay) for per-distinct-value date
 	// refusal checks and raw/embedded date fallback evaluation.
@@ -127,6 +131,8 @@ type ShapeBucketQueryResult struct {
 	HasEarlierPauseRecs bool
 	// AllAnswersHaveData mirrors idx.AllAnswersHaveData for pause-rule callers.
 	AllAnswersHaveData bool
+	// AllAnswersEqual mirrors idx.AllAnswersEqual (computed once at build time).
+	AllAnswersEqual bool
 	// OwnedByRecordedUUID is true when a preferential UUID slot matched the
 	// live UUID in the recorded set and candidates were narrowed strictly to
 	// that UUID's own recordings.
@@ -285,6 +291,7 @@ func (idx *ShapeBucketIndex) Query(liveSlots []ShapeBucketSlot, opts ShapeBucket
 				BucketSig:           resolved.bucketSig,
 				TotalInShape:        idx.NumRecs,
 				AllAnswersHaveData:  idx.AllAnswersHaveData,
+				AllAnswersEqual:     idx.AllAnswersEqual,
 				OwnedByRecordedUUID: resolved.ownedByRecordedUUID,
 			}
 		}
@@ -428,9 +435,25 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 		}
 		liveSl := liveSlots[p]
 		if !isUnclearRefusable {
-			safe, _ := isShapeBucketSlotSafe(liveSl, idx.UUIDSafeInView)
+			_, liveCls, safe, _ := classifyShapeBucketSlot(liveSl, ShapeBucketSlotSafeOpts{
+				UUIDSafeInView: idx.UUIDSafeInView,
+			})
 			if !safe {
 				continue
+			}
+			// D1 class parity: SafeDifferentBucketKey guarantees
+			// VerdictDifferent only within the same SafeDifferentKeyClass (or
+			// when either side is IBAN). Cross-class pairs (e.g. Number vs
+			// Word or Word vs Email) must not refuse.
+			if idx.posSafeClass != nil && p < len(idx.posSafeClass) {
+				recCls := idx.posSafeClass[p]
+				if recCls != dynamicval.SafeDifferentClassNone &&
+					liveCls != dynamicval.SafeDifferentClassNone &&
+					recCls != liveCls &&
+					recCls != dynamicval.SafeDifferentClassIBAN &&
+					liveCls != dynamicval.SafeDifferentClassIBAN {
+					continue
+				}
 			}
 		} else if isLiveSlotAppMintedOrNonRefusable(liveSl) {
 			// RefuseUnclear may refuse VerdictUnclear values only, NEVER
@@ -502,6 +525,9 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 				continue
 			}
 			pi := &idx.posIndexes[p]
+			if len(pi.hashes) == 0 {
+				continue
+			}
 			lo, hi := findHashRange(pi.hashes, h)
 			if lo < hi {
 				uuidHits = append(uuidHits, uuidProbeHit{
@@ -509,6 +535,17 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 					hash:    h,
 					recIdxs: pi.recIdxs[lo:hi],
 				})
+			} else if opts.RefuseUnknownUUID && idx.AllAnswersHaveData && !isShapeBucketUnsafeFieldName(liveSl.FieldName) {
+				if len(idx.undecidedRecs) == 0 {
+					return shapeBucketWholeSetResolution{wholeSetEmpty: true}
+				}
+				_, _ = sigH.Write([]byte{'X', 0})
+				var bsig [32]byte
+				copy(bsig[:], sigH.Sum(nil))
+				return shapeBucketWholeSetResolution{
+					cands:     idx.undecidedRecs,
+					bucketSig: bsig,
+				}
 			} else {
 				uuidMissPositions = append(uuidMissPositions, p)
 			}
@@ -598,6 +635,17 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 				binary.LittleEndian.PutUint64(sigBuf[5:13], uh.hash)
 				_, _ = sigH.Write(sigBuf[:13])
 			}
+		} else if opts.RefuseUnknownUUID && idx.AllAnswersHaveData {
+			if len(idx.undecidedRecs) == 0 {
+				return shapeBucketWholeSetResolution{wholeSetEmpty: true}
+			}
+			_, _ = sigH.Write([]byte{'X', 0})
+			var bsig [32]byte
+			copy(bsig[:], sigH.Sum(nil))
+			return shapeBucketWholeSetResolution{
+				cands:     idx.undecidedRecs,
+				bucketSig: bsig,
+			}
 		} else {
 			for _, uh := range uuidHits {
 				uuidMissPositions = append(uuidMissPositions, uh.pos)
@@ -635,12 +683,13 @@ func (idx *ShapeBucketIndex) classifyAllRecsVisibility(opts ShapeBucketQueryOpts
 			continue
 		}
 		out.visibleCount++
-		if !needPause || int(r.PauseIdx) == opts.CurPause {
+		rp := idx.RecPauseIdx(uint32(i))
+		if !needPause || rp == opts.CurPause {
 			out.pauseCount++
 			if out.pauseCount > shapeBucketSmallCandCutoff {
 				return out
 			}
-		} else if r.PauseIdx >= 0 && int(r.PauseIdx) < opts.CurPause {
+		} else if rp >= 0 && rp < opts.CurPause {
 			out.hasEarlierPause = true
 		}
 	}
@@ -665,12 +714,13 @@ func (idx *ShapeBucketIndex) classifySliceVisibility(in []uint32, opts ShapeBuck
 			continue
 		}
 		out.visibleCount++
-		if !needPause || int(r.PauseIdx) == opts.CurPause {
+		rp := idx.RecPauseIdx(ri)
+		if !needPause || rp == opts.CurPause {
 			out.pauseCount++
 			if out.pauseCount > shapeBucketSmallCandCutoff {
 				return out
 			}
-		} else if r.PauseIdx >= 0 && int(r.PauseIdx) < opts.CurPause {
+		} else if rp >= 0 && rp < opts.CurPause {
 			out.hasEarlierPause = true
 		}
 	}
@@ -685,7 +735,7 @@ func (idx *ShapeBucketIndex) recMatchesOpts(ri uint32, opts ShapeBucketQueryOpts
 	if opts.ExcludeOutside && r.Flags&ShapeBucketRecOutside != 0 {
 		return false
 	}
-	if opts.PresentPauseOnly && opts.HasCurPause && opts.CurPause >= 0 && int(r.PauseIdx) != opts.CurPause {
+	if opts.PresentPauseOnly && opts.HasCurPause && opts.CurPause >= 0 && idx.RecPauseIdx(ri) != opts.CurPause {
 		return false
 	}
 	return true
@@ -992,6 +1042,7 @@ func (idx *ShapeBucketIndex) finalizeSmallCandidates(
 		BucketSig:           bucketSig,
 		TotalInShape:        idx.NumRecs,
 		AllAnswersHaveData:  idx.AllAnswersHaveData,
+		AllAnswersEqual:     idx.AllAnswersEqual,
 		OwnedByRecordedUUID: ownedByUUID,
 	}
 }
@@ -1112,7 +1163,7 @@ func (idx *ShapeBucketIndex) pauseTierOf(recIdx uint32, opts ShapeBucketQueryOpt
 	if !opts.HasCurPause || opts.CurPause < 0 || int(recIdx) >= len(idx.recs) {
 		return 0
 	}
-	rp := int(idx.recs[recIdx].PauseIdx)
+	rp := idx.RecPauseIdx(recIdx)
 	if rp == opts.CurPause {
 		return 0
 	}
