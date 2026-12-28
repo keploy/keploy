@@ -153,3 +153,29 @@ func TestHTTPShapeStreamSlot_RespectsContextCancel(t *testing.T) {
 		t.Fatal("acquireHTTPShapeStreamSlot succeeded on cancelled ctx while all slots full")
 	}
 }
+
+func TestHTTPCanonicalPlainBodyHash_ScalarTypeTagging(t *testing.T) {
+	_, kNum1, ok1 := canonicalPlainBodyHash([]byte(`{"id":2000001}`))
+	_, kNum2, ok2 := canonicalPlainBodyHash([]byte(`{"id":8900100}`))
+	_, kStr, ok3 := canonicalPlainBodyHash([]byte(`{"id":"8900100"}`))
+	if !ok1 || !ok2 || !ok3 {
+		t.Fatalf("expected all plain JSON objects accepted, got %v %v %v", ok1, ok2, ok3)
+	}
+	if kNum1 != kNum2 {
+		t.Fatalf("same scalar types should share keyOrderSig: %x vs %x", kNum1, kNum2)
+	}
+	if kNum1 == kStr {
+		t.Fatalf("numeric vs string scalar must NOT share keyOrderSig: both %x", kNum1)
+	}
+	for _, bad := range []string{
+		`{"id":1,"id":2}`,
+		`{"id":-0}`,
+		`{"id":01}`,
+		`{"id":+1}`,
+		`{"id":1.0}`,
+	} {
+		if _, _, ok := canonicalPlainBodyHash([]byte(bad)); ok {
+			t.Fatalf("expected canonicalPlainBodyHash(%s) to fail closed (ok=false)", bad)
+		}
+	}
+}

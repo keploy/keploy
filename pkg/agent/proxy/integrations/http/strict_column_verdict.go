@@ -38,11 +38,21 @@ type httpWriteColData struct {
 	minAt time.Time
 }
 
+type httpSetWriteColsBuildCall struct {
+	done      chan struct{}
+	builtKey  uint64
+	cols      map[httpWriteColKey]*httpWriteColData
+	truncated bool
+	ok        bool
+}
+
 type httpSetWriteColsState struct {
 	mu            sync.Mutex
 	built         bool
 	builtKey      uint64
+	truncated     bool
 	cols          map[httpWriteColKey]*httpWriteColData
+	inFlight      *httpSetWriteColsBuildCall
 	setPhrase     map[httpWriteColKey]dynamicval.GeneratedPhraseColumn
 	prepTestStamp uint64
 	prepRand      map[httpRandCodePrepKey]dynamicval.RandomCodeColumn
@@ -190,13 +200,19 @@ func collectHTTPMockWriteCols(cols map[httpWriteColKey]*httpWriteColData, m *mod
 	}
 }
 
-func collectHTTPSetWriteCols(mockDb integrations.MockMemDb, extraMocks []*models.Mock) (map[httpWriteColKey]*httpWriteColData, bool) {
+func collectHTTPSetWriteCols(ctx context.Context, mockDb integrations.MockMemDb, extraMocks []*models.Mock) (map[httpWriteColKey]*httpWriteColData, bool, bool) {
 	cols := make(map[httpWriteColKey]*httpWriteColData, 16)
 	seen := make(map[string]struct{}, 64)
 	count := 0
 	cleanBuild := true
+	truncated := false
 	visit := func(name string, load func() (*models.Mock, error)) bool {
+		if ctx != nil && ctx.Err() != nil {
+			cleanBuild = false
+			return false
+		}
 		if count >= maxHTTPWriteColMocks {
+			truncated = true
 			return false
 		}
 		if name != "" {
@@ -230,23 +246,35 @@ func collectHTTPSetWriteCols(mockDb integrations.MockMemDb, extraMocks []*models
 
 	usedRange := false
 	if mockDb != nil {
-		whole, err := integrations.RangeAllRecordedSet(mockDb, visit)
-		if err != nil {
+		// Prefer per-kind HTTP requests-only ranging so non-HTTP mocks and
+		// HTTP response bodies are never decoded from disk (RangeRecordedSetRequestsOnly
+		// falls back to RangeRecordedSet automatically when unavailable).
+		whole, rErr := integrations.RangeRecordedSetRequestsOnly(mockDb, models.HTTP, visit)
+		if rErr != nil {
 			cleanBuild = false
 		}
-		if whole {
+		if whole || truncated || (rErr == nil && count > 0) {
 			usedRange = true
-		} else {
-			if _, rErr := integrations.RangeRecordedSet(mockDb, models.HTTP, visit); rErr != nil {
+		} else if rErr == nil && (ctx == nil || ctx.Err() == nil) {
+			wholeAll, err := integrations.RangeAllRecordedSetRequestsOnly(mockDb, visit)
+			if err != nil {
 				cleanBuild = false
-			} else if count > 0 {
+			}
+			if wholeAll || truncated || (err == nil && count > 0) {
 				usedRange = true
 			}
 		}
 	}
+	if ctx != nil && ctx.Err() != nil {
+		cleanBuild = false
+	}
 	for _, m := range extraMocks {
-		if m == nil || count >= maxHTTPWriteColMocks {
+		if m == nil {
 			continue
+		}
+		if count >= maxHTTPWriteColMocks {
+			truncated = true
+			break
 		}
 		if m.Name != "" {
 			if _, dup := seen[m.Name]; dup {
@@ -263,12 +291,46 @@ func collectHTTPSetWriteCols(mockDb integrations.MockMemDb, extraMocks []*models
 	if !usedRange {
 		cleanBuild = false
 	}
-	return cols, cleanBuild
+	return cols, cleanBuild, truncated
+}
+
+func collectHTTPTargetedWriteCol(ctx context.Context, mockDb integrations.MockMemDb, method, path string, key httpWriteColKey) *httpWriteColData {
+	if mockDb == nil || !isStrictHTTPWriteMethod(method) {
+		return nil
+	}
+	cols := make(map[httpWriteColKey]*httpWriteColData, 4)
+	seen := make(map[string]struct{}, 32)
+	keys := RequestKeysOf(method, path, "", false)
+	visit := func(name string, load func() (*models.Mock, error)) bool {
+		if ctx != nil && ctx.Err() != nil {
+			return false
+		}
+		if d := cols[key]; d != nil && len(d.vals) >= maxHTTPWriteColValues {
+			return false
+		}
+		if name != "" {
+			if _, dup := seen[name]; dup {
+				return true
+			}
+			seen[name] = struct{}{}
+		}
+		m, err := load()
+		if err != nil || m == nil {
+			return true
+		}
+		collectHTTPMockWriteCols(cols, m)
+		return true
+	}
+	if used, err := integrations.RangeRecordedSetByKeys(mockDb, models.HTTP, keys, visit); err == nil && used {
+		return cols[key]
+	}
+	return nil
 }
 
 type httpWriteColMatcherKey struct{}
 
 type httpWriteColMatcher struct {
+	ctx       context.Context
 	mockDb    integrations.MockMemDb
 	pool      []*models.Mock
 	method    string
@@ -281,6 +343,7 @@ func withHTTPWriteColMatcher(ctx context.Context, mockDb integrations.MockMemDb,
 		return ctx
 	}
 	return context.WithValue(ctx, httpWriteColMatcherKey{}, &httpWriteColMatcher{
+		ctx:       ctx,
 		mockDb:    mockDb,
 		pool:      pool,
 		method:    method,
@@ -301,50 +364,106 @@ func (m *httpWriteColMatcher) getStateAndCol(key httpWriteColKey) (*httpSetWrite
 	if m == nil || m.mockDb == nil {
 		return nil, 0, nil
 	}
+	keepBase, okBase := cacheKeyBase(m.mockDb)
+	if !okBase {
+		keepBase = unwrapHTTPRootMockDb(m.mockDb)
+	}
 	var st *httpSetWriteColsState
-	if v, kept := integrations.Keep(m.mockDb, httpSetWriteColsSlot{}, func() any {
-		return &httpSetWriteColsState{}
-	}); kept {
-		st, _ = v.(*httpSetWriteColsState)
+	if keepBase != nil {
+		if v, kept := integrations.Keep(keepBase, httpSetWriteColsSlot{}, func() any {
+			return &httpSetWriteColsState{}
+		}); kept {
+			st, _ = v.(*httpSetWriteColsState)
+		}
 	}
 	curKey, curOK := httpKnownSetKey(m.mockDb)
-	if st != nil {
+	if st == nil || !curOK || curKey == 0 || !integrations.KeptGeneration(curKey) {
+		cols, _, _ := collectHTTPSetWriteCols(m.ctx, m.mockDb, m.pool)
+		return nil, 0, cols[key]
+	}
+
+	// Singleflight per recorded set without performing any disk I/O under
+	// st.mu. A failed or cancelled leader hands ok=false to waiters so the
+	// next healthy caller builds fresh instead of inheriting an error.
+	for {
+		if m.ctx != nil && m.ctx.Err() != nil {
+			return nil, 0, nil
+		}
 		st.mu.Lock()
-		if st.built && curOK && curKey != 0 && curKey == st.builtKey && integrations.KeptGeneration(curKey) {
+		if st.built && curKey == st.builtKey {
 			col := st.cols[key]
 			st.mu.Unlock()
 			return st, curKey, col
 		}
-		st.mu.Unlock()
-	}
-
-	cols, cleanBuild := collectHTTPSetWriteCols(m.mockDb, m.pool)
-	col := cols[key]
-	if st != nil {
-		afterKey, afterOK := httpKnownSetKey(m.mockDb)
-		shouldArm := false
-		if cleanBuild && curOK && afterOK && curKey != 0 && afterKey == curKey && integrations.KeptGeneration(curKey) {
-			st.mu.Lock()
-			if !st.built || st.builtKey != curKey {
-				st.cols = cols
-				st.builtKey = curKey
-				st.built = true
-				st.setPhrase = nil
-				st.prepTestStamp = 0
-				st.prepRand = nil
-				st.prepPhrase = nil
-				shouldArm = true
-			} else {
-				col = st.cols[key]
-			}
+		if inFlight := st.inFlight; inFlight != nil && inFlight.builtKey == curKey {
 			st.mu.Unlock()
+			if m.ctx != nil {
+				select {
+				case <-inFlight.done:
+				case <-m.ctx.Done():
+					return nil, 0, nil
+				}
+			} else {
+				<-inFlight.done
+			}
+			if inFlight.ok {
+				return st, curKey, inFlight.cols[key]
+			}
+			// Leader failed or was cancelled: retry so a healthy caller builds.
+			continue
 		}
+		call := &httpSetWriteColsBuildCall{
+			done:     make(chan struct{}),
+			builtKey: curKey,
+		}
+		st.inFlight = call
+		st.mu.Unlock()
+
+		var (
+			cols       map[httpWriteColKey]*httpWriteColData
+			cleanBuild bool
+			truncated  bool
+			shouldArm  bool
+		)
+		func() {
+			defer func() {
+				st.mu.Lock()
+				if st.inFlight == call {
+					st.inFlight = nil
+				}
+				st.mu.Unlock()
+				close(call.done)
+			}()
+			cols, cleanBuild, truncated = collectHTTPSetWriteCols(m.ctx, m.mockDb, m.pool)
+			afterKey, afterOK := httpKnownSetKey(m.mockDb)
+			valid := cleanBuild && afterOK && afterKey == curKey && (m.ctx == nil || m.ctx.Err() == nil)
+			if valid {
+				st.mu.Lock()
+				if !st.built || st.builtKey != curKey {
+					st.cols = cols
+					st.builtKey = curKey
+					st.truncated = truncated
+					st.built = true
+					st.setPhrase = nil
+					st.prepTestStamp = 0
+					st.prepRand = nil
+					st.prepPhrase = nil
+					shouldArm = true
+				} else {
+					cols = st.cols
+					truncated = st.truncated
+				}
+				call.cols = cols
+				call.truncated = truncated
+				call.ok = true
+				st.mu.Unlock()
+			}
+		}()
 		if shouldArm {
-			st.armWhenRestaged(m.mockDb)
+			st.armWhenRestaged(keepBase)
 		}
-		return st, curKey, col
+		return st, curKey, cols[key]
 	}
-	return nil, 0, col
 }
 
 func (m *httpWriteColMatcher) matchWriteColumn(fieldPath, liveVal string, opts dynamicval.Options) (dynamicval.Verdict, string) {
@@ -356,6 +475,21 @@ func (m *httpWriteColMatcher) matchWriteColumn(fieldPath, liveVal string, opts d
 	}
 	key := httpWriteColKey{method: m.method, path: m.path, fieldPath: fieldPath}
 	st, curKey, col := m.getStateAndCol(key)
+	if st != nil && (col == nil || len(col.vals) < dynamicval.MinRandomCodeColumnRecordings) {
+		st.mu.Lock()
+		isTrunc := st.built && st.builtKey == curKey && st.truncated
+		st.mu.Unlock()
+		if isTrunc {
+			// Cut-off set scan (truncated=true) NEVER hides a column sitting
+			// beyond maxHTTPWriteColMocks: fetch targeted (method, path) mocks
+			// via RangeRecordedSetByKeys (bounded by maxHTTPWriteColValues).
+			if targeted := collectHTTPTargetedWriteCol(m.ctx, m.mockDb, m.method, m.path, key); targeted != nil &&
+				(col == nil || len(targeted.vals) > len(col.vals)) {
+				col = targeted
+				st = nil // targeted fallback is per-call, not cached in st.prepRand
+			}
+		}
+	}
 	if col == nil || len(col.vals) < dynamicval.MinRandomCodeColumnRecordings {
 		return dynamicval.VerdictDifferent, ""
 	}

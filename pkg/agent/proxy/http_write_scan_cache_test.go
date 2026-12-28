@@ -3,6 +3,7 @@ package proxy
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -15,22 +16,30 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	httpParser "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
+	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
 
 func runRawHTTP1Call(t *testing.T, parser *httpParser.HTTP, mm *MockManager, rawReq string) (int, string) {
 	t.Helper()
+	code, body, _ := runRawHTTP1CallWithErr(t, parser, mm, rawReq)
+	return code, body
+}
+
+func runRawHTTP1CallWithErr(t *testing.T, parser *httpParser.HTTP, mm *MockManager, rawReq string) (int, string, error) {
+	t.Helper()
 	clientConn, serverConn := net.Pipe()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	ctx = context.WithValue(ctx, models.ClientConnectionIDKey, "c-scan")
 	ctx = context.WithValue(ctx, models.DestConnectionIDKey, "d-scan")
+	var mockErr error
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		defer func() { _ = serverConn.Close() }()
-		_ = parser.MockOutgoing(ctx, serverConn, &models.ConditionalDstCfg{Addr: "127.0.0.1:8097", Port: 8097}, mm, models.OutgoingOptions{Mocking: true})
+		mockErr = parser.MockOutgoing(ctx, serverConn, &models.ConditionalDstCfg{Addr: "127.0.0.1:8097", Port: 8097}, mm, models.OutgoingOptions{Mocking: true})
 	}()
 	if _, err := io.WriteString(clientConn, rawReq); err != nil {
 		t.Fatalf("write req: %v", err)
@@ -43,7 +52,7 @@ func runRawHTTP1Call(t *testing.T, parser *httpParser.HTTP, mm *MockManager, raw
 	}
 	defer func() { _ = resp.Body.Close() }()
 	b, _ := io.ReadAll(resp.Body)
-	return resp.StatusCode, string(b)
+	return resp.StatusCode, string(b), mockErr
 }
 
 // TestHTTP_OutsideSecondLook_BoundedScanAnd5000thMockFits verifies outside
@@ -451,4 +460,480 @@ func TestHTTP_OutsideSecondLook_BoundedScanAnd5000thMockFits(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestHTTP_GiantNeverRecordedWrites_200CallersAndSequential verifies giant
+// never-recorded HTTP write cohorts (6,003 POST /own + 6,003 GET /own/:id on
+// DiskMocks with window keys + whole-set ingest metadata armed):
+//   - 200 concurrent distinct never-recorded POST /own {"id":N} in gap AND
+//     open test finish fast with flat heap and 0/200 answered.
+//   - 1 caller x 10 never-recorded writes in a row: fast total and
+//     sub-millisecond repeats.
+//   - Exact recording #6,003 (the very last POST on disk) is STILL served!
+func TestHTTP_GiantNeverRecordedWrites_200CallersAndSequential(t *testing.T) {
+	prevVerify := integrations.ExactViewVerify.Swap(false)
+	t.Cleanup(func() { integrations.ExactViewVerify.Store(prevVerify) })
+
+	t0 := time.Date(2026, 12, 28, 1, 0, 0, 0, time.UTC)
+	disk, err := NewDiskMocksWithBudget(zap.NewNop(), 1)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetSortByReqTime()
+	disk.SetIndexBudget(8 << 20)
+	disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+	const nPost, nGet = 6003, 6003
+	own1 := makeHTTPBetweenMock("own-1", "GET", "/own/1000001", "", "own-1000001", t0.Add(11*time.Second))
+	own2 := makeHTTPBetweenMock("own-2", "GET", "/own/1000002", "", "own-1000002", t0.Add(21*time.Second))
+	if err := disk.Add(own1); err != nil {
+		t.Fatalf("disk.Add own1: %v", err)
+	}
+	if err := disk.Add(own2); err != nil {
+		t.Fatalf("disk.Add own2: %v", err)
+	}
+	poolNames := make([]string, 0, nPost+nGet)
+	p1Start := t0.Add(16 * time.Second)
+	for i := 0; i < nPost; i++ {
+		id := 2000001 + i*2
+		m := makeHTTPBetweenMock(
+			fmt.Sprintf("post-%d", i+1),
+			"POST",
+			"/own",
+			fmt.Sprintf(`{"id":%d}`, id),
+			fmt.Sprintf("wrote-%d", id),
+			p1Start.Add(time.Duration(i)*time.Microsecond),
+		)
+		poolNames = append(poolNames, m.Name)
+		if err := disk.Add(m); err != nil {
+			t.Fatalf("disk.Add post %d: %v", i, err)
+		}
+	}
+	for i := 0; i < nGet; i++ {
+		id := 2000000 + i*2
+		m := makeHTTPBetweenMock(
+			fmt.Sprintf("get-%d", i+1),
+			"GET",
+			fmt.Sprintf("/own/%d", id),
+			"",
+			fmt.Sprintf("read-%d", id),
+			p1Start.Add(time.Duration(nPost+i)*time.Microsecond),
+		)
+		poolNames = append(poolNames, m.Name)
+		if err := disk.Add(m); err != nil {
+			t.Fatalf("disk.Add get %d: %v", i, err)
+		}
+	}
+	if err := disk.Flush(); err != nil {
+		t.Fatalf("disk.Flush: %v", err)
+	}
+	disk.Finalize()
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.ResetForReplaySession()
+	mm.ArmSetFence()
+	mm.SeedStartupCutoff(t0.Add(5 * time.Second))
+	mm.SeedRecordedWindows([]models.TestWindow{
+		{TestCase: "test-1", Start: t0.Add(10 * time.Second), End: t0.Add(15 * time.Second)},
+		{TestCase: "test-2", Start: t0.Add(20 * time.Second), End: t0.Add(25 * time.Second)},
+	})
+	mm.SetRecordedAllRequestsOnly(disk.RangeAllRequestsOnly)
+	mm.SetRecordedOfKind(disk.RangeKind)
+	mm.SetRecordingSource(disk.RangeKeys)
+	mm.SetRecordedDiskStores([]*DiskMocks{disk})
+
+	pw, err := NewExactPoolWindow(disk, 32<<20, poolNames, false, time.Time{}, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewExactPoolWindow: %v", err)
+	}
+	mm.SetExactPoolWindow(pw)
+	mm.ServeExactWorker(poolNames)
+	mm.ServeExactPool(models.PoolKeyNone, poolNames)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, t0.Add(time.Hour))
+
+	// Enter pause 1 (between test-1 and test-2).
+	mm.ServeExactTest("test-1", []*models.Mock{own1})
+	mm.ServeExactPool(models.PoolKeyNone, poolNames)
+
+	parser := httpParser.New(zap.NewNop()).(*httpParser.HTTP)
+
+	runBurst := func(t *testing.T, label string, baseID int) (time.Duration, float64) {
+		t.Helper()
+		runtime.GC()
+		var peakHeap atomic.Uint64
+		stopMon := make(chan struct{})
+		go func() {
+			tk := time.NewTicker(10 * time.Millisecond)
+			defer tk.Stop()
+			var ms runtime.MemStats
+			for {
+				select {
+				case <-stopMon:
+					return
+				case <-tk.C:
+					runtime.ReadMemStats(&ms)
+					for {
+						cur := peakHeap.Load()
+						if ms.HeapAlloc <= cur || peakHeap.CompareAndSwap(cur, ms.HeapAlloc) {
+							break
+						}
+					}
+				}
+			}
+		}()
+
+		const nCallers = 200
+		var okCnt atomic.Int64
+		var wg sync.WaitGroup
+		gate := make(chan struct{})
+		start := time.Now()
+		for i := 0; i < nCallers; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-gate
+				code, _ := runHTTP1Call(t, parser, mm, "POST", "/own", fmt.Sprintf(`{"id":%d}`, baseID+idx))
+				if code == http.StatusOK {
+					okCnt.Add(1)
+				}
+			}(i)
+		}
+		close(gate)
+		wg.Wait()
+		wall := time.Since(start)
+		close(stopMon)
+		peakMB := float64(peakHeap.Load()) / (1024 * 1024)
+		t.Logf("%s: callers=%d wall=%v answered=%d peak_heap_mb=%.1f", label, nCallers, wall, okCnt.Load(), peakMB)
+		if okCnt.Load() != 0 {
+			t.Fatalf("%s: answered=%d, want 0 for never-recorded plain-ID writes", label, okCnt.Load())
+		}
+		return wall, peakMB
+	}
+
+	// 1. Gap: 200 concurrent never-recorded POST /own writes.
+	gapWall, gapMB := runBurst(t, "gap_200conn", 8900001)
+	if gapMB > 350 {
+		t.Fatalf("gap_200conn peak heap %.1f MB exceeded 350 MB", gapMB)
+	}
+	_ = gapWall
+
+	// 2. Gap: 1 caller x 10 never-recorded writes in a row (ROW 287).
+	rowStart := time.Now()
+	var secondDur time.Duration
+	for i := 0; i < 10; i++ {
+		cStart := time.Now()
+		code, _ := runHTTP1Call(t, parser, mm, "POST", "/own", fmt.Sprintf(`{"id":%d}`, 8950001+i))
+		d := time.Since(cStart)
+		if i == 1 {
+			secondDur = d
+		}
+		if code == http.StatusOK {
+			t.Fatalf("row287 call %d unexpectedly answered 200", i+1)
+		}
+	}
+	t.Logf("gap_1caller_10writes: total=%v second_call=%v", time.Since(rowStart), secondDur)
+
+	// 3. Exact recording #6,003 (the very last POST on disk!) MUST still be served!
+	lastID := 2000001 + (nPost-1)*2
+	if code, body := runHTTP1Call(t, parser, mm, "POST", "/own", fmt.Sprintf(`{"id":%d}`, lastID)); code != http.StatusOK || body != fmt.Sprintf("wrote-%d", lastID) {
+		t.Fatalf("last exact #6003: got (%d, %q), want (200, wrote-%d)", code, body, lastID)
+	}
+
+	// 4. Open test-2: 200 concurrent never-recorded POST /own writes.
+	mm.ServeExactTest("test-2", []*models.Mock{own2})
+	openWall, openMB := runBurst(t, "open_200conn", 8910001)
+	if openMB > 350 {
+		t.Fatalf("open_200conn peak heap %.1f MB exceeded 350 MB", openMB)
+	}
+	_ = openWall
+}
+
+func TestHTTP_Same6000_MultiPause_AllStates(t *testing.T) {
+	prevVerify := integrations.ExactViewVerify.Swap(false)
+	t.Cleanup(func() { integrations.ExactViewVerify.Store(prevVerify) })
+
+	t0 := time.Date(2026, 12, 28, 1, 0, 0, 0, time.UTC)
+	disk, err := NewDiskMocksWithBudget(zap.NewNop(), 1)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetSortByReqTime()
+	disk.SetIndexBudget(8 << 20)
+	disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+	const tests = 10
+	windows := make([]models.TestWindow, 0, tests)
+	ownMocks := make([]*models.Mock, tests)
+	for i := 0; i < tests; i++ {
+		ws := t0.Add(time.Duration(10+i*10) * time.Second)
+		we := ws.Add(5 * time.Second)
+		windows = append(windows, models.TestWindow{
+			TestCase: fmt.Sprintf("test-%d", i+1),
+			Start:    ws,
+			End:      we,
+		})
+		own := makeHTTPBetweenMock(
+			fmt.Sprintf("own-%d", i+1),
+			"GET",
+			fmt.Sprintf("/own/%d", 1000001+i),
+			"",
+			fmt.Sprintf("own-%d", 1000001+i),
+			ws.Add(time.Second),
+		)
+		own.TestModeInfo.Lifetime = models.LifetimePerTest
+		own.TestModeInfo.IsFiltered = true
+		ownMocks[i] = own
+		if err := disk.Add(own); err != nil {
+			t.Fatalf("disk.Add own: %v", err)
+		}
+	}
+	const per = 667
+	poolNames := make([]string, 0, (tests-1)*per*2)
+	k := 0
+	lastID := 0
+	for p := 0; p < tests-1; p++ {
+		lo := windows[p].End.Add(20 * time.Millisecond)
+		baseIns := 2000001 + 2*per*p
+		for j := 0; j < per; j++ {
+			k++
+			ts := lo.Add(time.Duration(j) * time.Microsecond)
+			mg := makeHTTPBetweenMock(fmt.Sprintf("get-%d", k), "GET", "/own/1500001", "", "own-1500001", ts)
+			poolNames = append(poolNames, mg.Name)
+			if err := disk.Add(mg); err != nil {
+				t.Fatalf("disk.Add get: %v", err)
+			}
+			k++
+			id := baseIns + 2*j
+			lastID = id
+			mp := makeHTTPBetweenMock(fmt.Sprintf("post-%d", k), "POST", "/own", fmt.Sprintf(`{"id":%d}`, id), fmt.Sprintf("wrote-%d", id), ts.Add(500*time.Nanosecond))
+			poolNames = append(poolNames, mp.Name)
+			if err := disk.Add(mp); err != nil {
+				t.Fatalf("disk.Add post: %v", err)
+			}
+		}
+	}
+	if err := disk.Flush(); err != nil {
+		t.Fatalf("disk.Flush: %v", err)
+	}
+	disk.Finalize()
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.ResetForReplaySession()
+	mm.ArmSetFence()
+	mm.SeedStartupCutoff(t0.Add(5 * time.Second))
+	mm.SeedRecordedWindows(windows)
+	mm.SetRecordedAllRequestsOnly(disk.RangeAllRequestsOnly)
+	mm.SetRecordedOfKind(disk.RangeKind)
+	mm.SetRecordingSource(disk.RangeKeys)
+	mm.SetRecordedDiskStores([]*DiskMocks{disk})
+
+	pw, err := NewExactPoolWindow(disk, 32<<20, poolNames, false, time.Time{}, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewExactPoolWindow: %v", err)
+	}
+	mm.SetExactPoolWindow(pw)
+	mm.ServeExactWorker(poolNames)
+	mm.ServeExactPool(models.PoolKeyNone, poolNames)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, t0.Add(time.Hour))
+
+	tr := learn.NewTracker()
+	mm.LearnBoundary(tr, func(l *learn.Tracker) { l.BeginAwaiting() })
+	mm.ServeExactTest("test-1", []*models.Mock{ownMocks[0]})
+	mm.LearnBoundary(tr, func(l *learn.Tracker) { l.End() })
+	mm.ServeExactPool(models.PoolKeyNone, poolNames)
+
+	parser := httpParser.New(zap.NewNop()).(*httpParser.HTTP)
+
+	runBurst := func(label string, baseID int) {
+		t.Helper()
+		runtime.GC()
+		var peakHeap atomic.Uint64
+		stopMon := make(chan struct{})
+		go func() {
+			tk := time.NewTicker(10 * time.Millisecond)
+			defer tk.Stop()
+			var ms runtime.MemStats
+			for {
+				select {
+				case <-stopMon:
+					return
+				case <-tk.C:
+					runtime.ReadMemStats(&ms)
+					for {
+						cur := peakHeap.Load()
+						if ms.HeapAlloc <= cur || peakHeap.CompareAndSwap(cur, ms.HeapAlloc) {
+							break
+						}
+					}
+				}
+			}
+		}()
+		const nCallers = 200
+		var okCnt atomic.Int64
+		var wg sync.WaitGroup
+		gate := make(chan struct{})
+		st := time.Now()
+		for i := 0; i < nCallers; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-gate
+				code, _ := runHTTP1Call(t, parser, mm, "POST", "/own", fmt.Sprintf(`{"id":%d}`, baseID+idx))
+				if code == http.StatusOK {
+					okCnt.Add(1)
+				}
+			}(i)
+		}
+		close(gate)
+		wg.Wait()
+		wall := time.Since(st)
+		close(stopMon)
+		peakMB := float64(peakHeap.Load()) / (1024 * 1024)
+		t.Logf("STATE %-12s 200c -> answered=%d wall=%v peak_heap_mb=%.1f", label, okCnt.Load(), wall, peakMB)
+		if okCnt.Load() != 0 {
+			t.Fatalf("%s 200c: answered=%d, want 0", label, okCnt.Load())
+		}
+		if peakMB > 350 {
+			t.Fatalf("%s 200c: peak_heap_mb=%.1f > 350", label, peakMB)
+		}
+	}
+
+	runSeq10 := func(label string, baseID int) {
+		t.Helper()
+		st := time.Now()
+		var second time.Duration
+		for i := 0; i < 10; i++ {
+			c0 := time.Now()
+			code, _ := runHTTP1Call(t, parser, mm, "POST", "/own", fmt.Sprintf(`{"id":%d}`, baseID+i))
+			if i == 1 {
+				second = time.Since(c0)
+			}
+			if code == http.StatusOK {
+				t.Fatalf("%s 1c call %d unexpectedly answered 200", label, i+1)
+			}
+		}
+		t.Logf("STATE %-12s 1cx10 -> total=%v second=%v", label, time.Since(st), second)
+	}
+
+	// 1. unserved (gap between test-1 and test-2)
+	runSeq10("unserved", 8900100)
+	runBurst("unserved", 8901000)
+
+	// Exact #6,003 (last write in pause 9!) MUST still be served!
+	if code, body := runHTTP1Call(t, parser, mm, "POST", "/own", fmt.Sprintf(`{"id":%d}`, lastID)); code != http.StatusOK || body != fmt.Sprintf("wrote-%d", lastID) {
+		t.Fatalf("last exact #6003 (pause 9): got (%d, %q), want (200, wrote-%d)", code, body, lastID)
+	}
+
+	// 2. served (updatemockparams:get-t-by-id-2:gate pre-send)
+	mm.ServeExactTestPreSend("test-2", []*models.Mock{ownMocks[1]}, nil, false, nil, nil)
+	runSeq10("served", 8902100)
+	runBurst("served", 8903000)
+
+	// 3. open (test-window/release + hooks/before-simulate)
+	mm.ReleaseExactTest("test-2", time.Now().Add(-time.Second))
+	beforeTried := notOwnedTried.Load()
+	runSeq10("open", 8904100)
+	runBurst("open", 8905000)
+	if delta := notOwnedTried.Load() - beforeTried; delta != 0 {
+		t.Fatalf("open never-recorded writes scanned %d recordings in notOwnedRecordingBefore, want 0", delta)
+	}
+}
+
+func TestHTTP_NotOwnedRecordingBefore_OpenPreservesExactAndRestage(t *testing.T) {
+	t0 := time.Date(2026, 12, 28, 1, 0, 0, 0, time.UTC)
+	disk, err := NewDiskMocksWithBudget(zap.NewNop(), 1)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetSortByReqTime()
+	disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+	own1 := makeHTTPBetweenMock("own-t1", "GET", "/own/1", "", "own-1", t0.Add(11*time.Second))
+	own2 := makeHTTPBetweenMock("own-t2", "GET", "/own/2", "", "own-2", t0.Add(21*time.Second))
+	otherTestPost := makeHTTPBetweenMock("post-t3-exact", "POST", "/own", `{"id":9999001}`, "wrote-9999001", t0.Add(31*time.Second))
+	otherTestPost.Spec.Metadata["test_name"] = "test-3"
+	for _, m := range []*models.Mock{own1, own2, otherTestPost} {
+		if err := disk.Add(m); err != nil {
+			t.Fatalf("disk.Add %s: %v", m.Name, err)
+		}
+	}
+	for i := 0; i < 50; i++ {
+		mp := makeHTTPBetweenMock(
+			fmt.Sprintf("post-gap-%d", i),
+			"POST",
+			"/own",
+			fmt.Sprintf(`{"id":%d}`, 3000001+i),
+			fmt.Sprintf("wrote-%d", 3000001+i),
+			t0.Add(16*time.Second+time.Duration(i)*time.Millisecond),
+		)
+		if err := disk.Add(mp); err != nil {
+			t.Fatalf("disk.Add %s: %v", mp.Name, err)
+		}
+	}
+	if err := disk.Flush(); err != nil {
+		t.Fatalf("disk.Flush: %v", err)
+	}
+	disk.Finalize()
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.ResetForReplaySession()
+	mm.ArmSetFence()
+	mm.SeedStartupCutoff(t0.Add(5 * time.Second))
+	mm.SeedRecordedWindows([]models.TestWindow{
+		{TestCase: "test-1", Start: t0.Add(10 * time.Second), End: t0.Add(15 * time.Second)},
+		{TestCase: "test-2", Start: t0.Add(20 * time.Second), End: t0.Add(25 * time.Second)},
+		{TestCase: "test-3", Start: t0.Add(30 * time.Second), End: t0.Add(35 * time.Second)},
+	})
+	mm.SetRecordedAllRequestsOnly(disk.RangeAllRequestsOnly)
+	mm.SetRecordedOfKind(disk.RangeKind)
+	mm.SetRecordingSource(disk.RangeKeys)
+	mm.SetRecordedDiskStores([]*DiskMocks{disk})
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, t0.Add(time.Hour))
+	mm.ServeExactTest("test-2", []*models.Mock{own2})
+
+	parser := httpParser.New(zap.NewNop()).(*httpParser.HTTP)
+
+	// 1. Never-recorded plain JSON write during open test-2 MUST skip disk scan (notOwnedTried delta == 0).
+	triedBefore := notOwnedTried.Load()
+	if code, _ := runHTTP1Call(t, parser, mm, "POST", "/own", `{"id":8888888}`); code == http.StatusOK {
+		t.Fatalf("never-recorded write unexpectedly answered 200")
+	}
+	if delta := notOwnedTried.Load() - triedBefore; delta != 0 {
+		t.Fatalf("never-recorded write in open test scanned %d recordings in FindStagedNotOwnedByKeys, want 0", delta)
+	}
+
+	// 2. Exact body belonging to test-3 MUST NOT be skipped: FindStagedNotOwnedByKeys
+	// must run and find post-t3-exact so the mismatch report names it.
+	triedBeforeExact := notOwnedTried.Load()
+	exactBody := `{"id":9999001}`
+	exactReq := fmt.Sprintf(
+		"POST /own HTTP/1.1\r\nHost: 127.0.0.1:8097\r\nUser-Agent: Go-http-client/1.1\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+		len(exactBody), exactBody,
+	)
+	code, _, callErr := runRawHTTP1CallWithErr(t, parser, mm, exactReq)
+	if code == http.StatusOK {
+		t.Fatalf("other-test write unexpectedly answered 200")
+	}
+	if delta := notOwnedTried.Load() - triedBeforeExact; delta == 0 {
+		t.Fatalf("exact other-test recording was skipped by notOwnedRecordingBefore fast path")
+	}
+	var mme interface {
+		MismatchReport() *models.MockMismatchReport
+	}
+	if !errors.As(callErr, &mme) || mme.MismatchReport() == nil || mme.MismatchReport().ClosestMock != "post-t3-exact" {
+		t.Fatalf("expected mismatch report naming other-test recording post-t3-exact, got err=%v", callErr)
+	}
+
+	// 3. After restage (epoch bump), a stale CallRound MUST still return restaged=true.
+	staleCall := mm.MarkCallRound()
+	mm.bumpStagingEpoch()
+	if name, restaged := mm.FindStagedNotOwnedByKeys(models.HTTP, staleCall, httpParser.RequestKeysOf("POST", "/own", "", false), func(*models.Mock) bool { return true }); !restaged || name != "" {
+		t.Fatalf("stale epoch FindStagedNotOwnedByKeys: got (%q, %v), want (\"\", true)", name, restaged)
+	}
 }

@@ -7,6 +7,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 const (
@@ -85,4 +86,193 @@ func acquireHTTPGiantStreamSlot(ctx context.Context, db integrations.MockMemDb) 
 		return func() {}, true
 	}
 	return integrations.AcquireShapeScanStreamSlot(ctx, db, models.HTTP, maxHTTPGiantStreamConcur)
+}
+
+func hasAnyHTTPMockMatchingMethodPath(mocks []*models.Mock, own func(*models.Mock) bool, method, livePath string) bool {
+	if len(mocks) == 0 {
+		return false
+	}
+	normLive := normalizeExactPath(livePath)
+	for _, m := range mocks {
+		if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil {
+			continue
+		}
+		if own != nil && !own(m) {
+			continue
+		}
+		if string(m.Spec.HTTPReq.Method) != method {
+			continue
+		}
+		if mp, ok := recordedURLPath(m.Spec.HTTPReq.URL); ok && normalizeExactPath(mp) == normLive {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *HTTP) hasAnyUnusedHTTPMock(mockDb integrations.MockMemDb, mocks []*models.Mock) bool {
+	if len(mocks) == 0 {
+		return false
+	}
+	servedTracker := servedInReplayFor(mockDb)
+	oneLoginTr := h.oneLoginCITrackerFor(mockDb)
+	claims := outsidePauseClaimsFor(mockDb)
+	for _, m := range mocks {
+		if m != nil && !httpIsOutsideWriteMockUsed(mockDb, servedTracker, oneLoginTr, claims, m) {
+			return true
+		}
+	}
+	return false
+}
+
+// acquireHTTPGiantHomogeneousSample fetches a bounded (<=32 mock) sample of a
+// homogeneous giant HTTP write cohort ONCE per (store, snapshot, pause,
+// exactWinKey) via integrations.RunSharedShapeScan. Callers MUST still verify
+// via httpGiantPlainWriteBodyAbsentInHomogeneousCohort (100% complete ingest
+// meta) and hasAnyUnusedHTTPMock before short-circuiting a refusal; a cut-off
+// sample never proves "never recorded" on its own.
+func (h *HTTP) acquireHTTPGiantHomogeneousSample(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	exactWinKey string,
+	openOnly bool,
+	method, livePath, host string,
+	filterFn func([]*models.Mock) []*models.Mock,
+) ([]*models.Mock, bool) {
+	if exactWinKey == "" || mockDb == nil || httpCompareBypassFastPaths.Load() {
+		return nil, false
+	}
+	shapeStr := strings.Join([]string{
+		method,
+		normalizeExactPath(livePath),
+		exactWinKey,
+		host,
+		boolTag(provenswitch.On()),
+		boolTag(httpSetMayHaveRedactedURL(mockDb)),
+		boolTag(openOnly),
+	}, "\x00")
+	res, _, err := integrations.RunSharedShapeScan[*models.Mock](
+		ctx,
+		mockDb,
+		integrations.ShapeScanKey{
+			Kind:    models.HTTP,
+			SubKind: httpShapeScanKindGiantCohort,
+			Shape:   shapeStr,
+		},
+		httpShapeScanLimits(maxHTTPGiantHomogeneousSample),
+		func(bctx context.Context, emit func(*models.Mock, int64) bool) error {
+			// maxHTTPGiantHomogeneousSample (32) <= maxHTTPGiantStreamChunk (512),
+			// so mergeHTTPGiantChunks never acquires a nested stream slot inside
+			// RunSharedShapeScan.
+			return mergeHTTPGiantChunksCtx(bctx, mockDb, nil, []string{exactWinKey}, maxHTTPGiantHomogeneousSample, func(raw []*models.Mock) bool {
+				if bctx != nil && bctx.Err() != nil {
+					return false
+				}
+				ch := raw
+				if filterFn != nil {
+					ch = filterFn(raw)
+				}
+				for _, m := range ch {
+					if m == nil {
+						continue
+					}
+					if !emit(m, integrations.ApproxMockBytes(m)) {
+						return false
+					}
+				}
+				return true
+			})
+		},
+	)
+	if err != nil || (ctx != nil && ctx.Err() != nil) || len(res.Items) == 0 {
+		return nil, false
+	}
+	return res.Items, true
+}
+
+// tryGiantHomogeneousGapWriteRefusal evaluates a never-recorded plain write on
+// a 100%-complete homogeneous giant cohort using the exact memory-path pause
+// judge (filterOutsideChangedWriteCandidatesWithPause + receipt/Rule A checks)
+// over a singleflight bounded sample.
+func (h *HTTP) tryGiantHomogeneousGapWriteRefusal(
+	ctx context.Context,
+	input *req,
+	live destination,
+	mockDb integrations.MockMemDb,
+	exactWinKey string,
+	openOnly bool,
+	sameHostOnly bool,
+	sawOtherHost *bool,
+	headerNoise map[string][]string,
+	userBodyNoise map[string][]string,
+	urlNoise []string,
+	filterChunk func(raw []*models.Mock, sameHostOnly bool, sawOtherHost *bool) []*models.Mock,
+) (refused bool, err error) {
+	hostKey := ""
+	if sameHostOnly {
+		hostKey = live.key
+		if hostKey == "" {
+			hostKey = live.host
+		}
+	}
+	sample, ok := h.acquireHTTPGiantHomogeneousSample(
+		ctx, mockDb, exactWinKey, openOnly, input.method, input.url.Path, hostKey,
+		func(raw []*models.Mock) []*models.Mock {
+			return filterChunk(raw, sameHostOnly, sawOtherHost)
+		},
+	)
+	if !ok || len(sample) < 2 || !h.hasAnyUnusedHTTPMock(mockDb, sample) {
+		return false, nil
+	}
+	sm, mErr := h.SchemaMatch(ctx, input, sample, headerNoise, urlNoise, false)
+	if mErr != nil {
+		return false, mErr
+	}
+	if len(sm) < 2 || isHTTPShapeDataFreeFromAnswers(input, sm) {
+		return false, nil
+	}
+	windows, _ := mockDb.(integrations.TestWindows)
+	pools, _ := mockDb.(integrations.PoolMembership)
+	owner, _ := mockDb.(integrations.TestOwnership)
+	servedTracker := servedInReplayFor(mockDb)
+	oneLoginTr := h.oneLoginCITrackerFor(mockDb)
+	claims := outsidePauseClaimsFor(mockDb)
+	hasEligibleUnusedOutside := false
+	for _, m := range sm {
+		if m == nil || httpIsOutsideWriteMockUsed(mockDb, servedTracker, oneLoginTr, claims, m) {
+			continue
+		}
+		if !outsideMockBelongsToNoTest(m, owner, pools, windows) {
+			continue
+		}
+		if bm, bErr := h.PerformBodyMatch(ctx, []*models.Mock{m}, input.body); bErr == nil && len(bm) > 0 {
+			hasEligibleUnusedOutside = true
+			break
+		}
+	}
+	if !hasEligibleUnusedOutside {
+		return false, nil
+	}
+	strictN := h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
+	kept, hardRefuse := h.filterOutsideChangedWriteCandidatesWithPause(ctx, input, live, mockDb, strictN, sm, nil, false)
+	if len(kept) > 0 {
+		return false, nil
+	}
+	singlePause := httpCohortSpansSinglePause(mockDb, httpCohortMetaOf(mockDb, httpCoarseKeyFromWindowKey(exactWinKey)))
+	if hardRefuse {
+		if singlePause {
+			return true, nil
+		}
+		return false, nil
+	}
+	if !singlePause && !isOutsideCallInGap(mockDb) {
+		return false, nil
+	}
+	if r := h.selectOutsideChangedWriteReceiptFallback(ctx, input, live, mockDb, strictN, sm); r != nil {
+		return false, nil
+	}
+	if p := h.selectOutsideRuleASecondLook(ctx, input, live, mockDb, strictN, sm, userBodyNoise); p != nil {
+		return false, nil
+	}
+	return true, nil
 }
