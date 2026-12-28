@@ -1147,3 +1147,169 @@ func TestAppStartHiddenBackgroundNotice_Scale30kParseCount(t *testing.T) {
 		})
 	}
 }
+
+// TestAppStartHiddenBackgroundNotice_LargeBucketDistinctIDsAndStaticDates
+// locks in that seenRep deduplication in >8-recording single buckets never
+// drops distinct 10/13-digit non-time IDs (even recorded within 1s or at
+// T/T+1) or distinct static calendar dates, while still refusing unrecorded
+// values.
+func TestAppStartHiddenBackgroundNotice_LargeBucketDistinctIDsAndStaticDates(t *testing.T) {
+	t0 := time.Date(2026, 12, 28, 1, 8, 50, 0, time.UTC)
+	recAt := t0.Add(3500 * time.Millisecond)
+
+	// Build a single >8-rec bucket on (find, accounts) mixing filler recs with:
+	// - 10-digit account_id: 1700000000 (at recAt) and 1700000001 (at recAt+1s)
+	// - 13-digit ms account_id: 1700000000001 and 1700000000002 (at recAt)
+	// - neutral field v with 10-digit non-time IDs: 1700000010 and 1700000011
+	// - static dates: birth_date "2020-01-01" and "2021-05-05"
+	bgMocks := make([]*models.Mock, 0, 16)
+	addRec := func(name, cmdJSON string, ts time.Time) {
+		bgMocks = append(bgMocks, &models.Mock{
+			Version: models.GetVersion(),
+			Name:    name,
+			Kind:    models.Mongo,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"destAddr": "127.0.0.1:27019"},
+				ReqTimestampMock: ts,
+				ResTimestampMock: ts.Add(10 * time.Millisecond),
+				MongoRequests: []models.MongoRequest{{
+					Message: &models.MongoOpMessage{
+						Sections: []string{"{ SectionSingle msg: " + cmdJSON + " }"},
+					},
+				}},
+			},
+			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest},
+		})
+	}
+	for i := 0; i < 8; i++ {
+		addRec(fmt.Sprintf("filler-%d", i), fmt.Sprintf(`{"find":"accounts","$db":"app","filter":{"slot":%d}}`, i), recAt)
+	}
+	addRec("acct-10-a", `{"find":"accounts","$db":"app","filter":{"account_id":{"$numberLong":"1700000000"}}}`, recAt)
+	addRec("acct-10-b", `{"find":"accounts","$db":"app","filter":{"account_id":{"$numberLong":"1700000001"}}}`, recAt.Add(1*time.Second))
+	addRec("acct-13-a", `{"find":"accounts","$db":"app","filter":{"account_id":{"$numberLong":"1700000000001"}}}`, recAt)
+	addRec("acct-13-b", `{"find":"accounts","$db":"app","filter":{"account_id":{"$numberLong":"1700000000002"}}}`, recAt)
+	addRec("neutral-a", `{"find":"accounts","$db":"app","filter":{"v":{"$numberLong":"1700000010"}}}`, recAt)
+	addRec("neutral-b", `{"find":"accounts","$db":"app","filter":{"v":{"$numberLong":"1700000011"}}}`, recAt.Add(1*time.Second))
+	addRec("bday-a", `{"find":"accounts","$db":"app","filter":{"birth_date":"2020-01-01"}}`, recAt)
+	addRec("bday-b", `{"find":"accounts","$db":"app","filter":{"birth_date":"2021-05-05"}}`, recAt)
+
+	for _, tc := range []struct {
+		name   string
+		proven string
+	}{
+		{name: "M0_unset", proven: ""},
+		{name: "M1_proven", proven: "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, tc.proven)
+			_, mm := setupAppStartHiddenProxy(t, bgMocks)
+
+			cases := []struct {
+				name string
+				body string
+				want bool
+			}{
+				{"acct_10_a_verbatim", `{"cmd":{"find":"accounts","$db":"app","filter":{"account_id":{"$numberLong":"1700000000"}}}}`, true},
+				{"acct_10_b_verbatim", `{"cmd":{"find":"accounts","$db":"app","filter":{"account_id":{"$numberLong":"1700000001"}}}}`, true},
+				{"acct_10_unrecorded", `{"cmd":{"find":"accounts","$db":"app","filter":{"account_id":{"$numberLong":"1700000002"}}}}`, false},
+				{"acct_13_a_verbatim", `{"cmd":{"find":"accounts","$db":"app","filter":{"account_id":{"$numberLong":"1700000000001"}}}}`, true},
+				{"acct_13_b_verbatim", `{"cmd":{"find":"accounts","$db":"app","filter":{"account_id":{"$numberLong":"1700000000002"}}}}`, true},
+				{"acct_13_unrecorded", `{"cmd":{"find":"accounts","$db":"app","filter":{"account_id":{"$numberLong":"1700000000003"}}}}`, false},
+				{"neutral_a_verbatim", `{"cmd":{"find":"accounts","$db":"app","filter":{"v":{"$numberLong":"1700000010"}}}}`, true},
+				{"neutral_b_verbatim", `{"cmd":{"find":"accounts","$db":"app","filter":{"v":{"$numberLong":"1700000011"}}}}`, true},
+				{"neutral_unrecorded", `{"cmd":{"find":"accounts","$db":"app","filter":{"v":{"$numberLong":"1700000012"}}}}`, false},
+				{"bday_a_verbatim", `{"cmd":{"find":"accounts","$db":"app","filter":{"birth_date":"2020-01-01"}}}`, true},
+				{"bday_b_verbatim", `{"cmd":{"find":"accounts","$db":"app","filter":{"birth_date":"2021-05-05"}}}`, true},
+				{"bday_unrecorded", `{"cmd":{"find":"accounts","$db":"app","filter":{"birth_date":"2022-06-06"}}}`, false},
+			}
+			for _, c := range cases {
+				rep := &models.MockMismatchReport{
+					Protocol:    "MongoDB",
+					Destination: "127.0.0.1:27019",
+					MatchPhase:  models.MatchPhaseNoMocks,
+					At:          t0,
+				}
+				rep.SetMatchBody(c.body)
+				got := mm.matchesAppStartHiddenBackground(context.Background(), rep)
+				if got != c.want {
+					t.Fatalf("%s: matchesAppStartHiddenBackground = %v, want %v", c.name, got, c.want)
+				}
+			}
+		})
+	}
+}
+
+// TestAppStartHiddenBackgroundNotice_VerbatimWorkerNotOwnedClassified reproduces
+// the confirming-round failure where a startup poll hits its own later-pause
+// worker: recording verbatim, causing the parser's NotOwned lookup to stamp
+// NotOwned=true and ClosestMock="mock-2" even though mock-2 is already in the
+// set's worker: scope and hidden only by IsAppStartHidden. Such calls must be
+// classified as Background=true (NotOwned cleared), whereas a NotOwned hit on
+// another test's owned recording must stay Background=false and NotOwned=true.
+func TestAppStartHiddenBackgroundNotice_VerbatimWorkerNotOwnedClassified(t *testing.T) {
+	t0 := time.Date(2026, 12, 28, 1, 8, 50, 0, time.UTC)
+	recT := t0.Add(3500 * time.Millisecond)
+	pollEpoch := recT.Unix()
+	workerMock := bgPollWorkerMongoMock("mock-2", recT, "bgpoll", "", pollEpoch)
+	liveBody := bgPollLiveMatchBody("bgpoll", "", 0, pollEpoch)
+
+	for _, tc := range []struct {
+		name   string
+		proven string
+	}{
+		{name: "M0_unset", proven: ""},
+		{name: "M1_proven", proven: "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, tc.proven)
+			p, _ := setupAppStartHiddenProxy(t, []*models.Mock{workerMock})
+
+			send := func(rep *models.MockMismatchReport) models.UnmatchedCall {
+				t.Helper()
+				p.BeginTestErrorCapture()
+				p.sendMockNotFoundErrorFrom(
+					context.Background(),
+					models.NewMockMismatchError(fmt.Errorf("%w: %s", models.ErrNoMockMatched, rep.ActualSummary), rep),
+					0, 0, nil,
+				)
+				got, err := p.GetMockErrors(context.Background())
+				if err != nil || len(got) != 1 {
+					t.Fatalf("GetMockErrors = (%+v, %v), want 1 item", got, err)
+				}
+				return got[0]
+			}
+
+			// Case 1: verbatim worker: hit marked NotOwned=true by FindStagedNotOwned.
+			workerCall := send(&models.MockMismatchReport{
+				Protocol:      "MongoDB",
+				ActualSummary: "findAndModify on ptw_endpoints",
+				Destination:   "127.0.0.1:27019",
+				MatchPhase:    models.MatchPhaseNoMocks,
+				ClosestMock:   "mock-2",
+				NotOwned:      true,
+				MatchBody:     liveBody,
+				At:            recT,
+			})
+			if !workerCall.BeforeSet || !workerCall.Background || workerCall.NotOwned || workerCall.CountsAgainstTest() {
+				t.Fatalf("verbatim worker NotOwned miss: BeforeSet=%v Background=%v NotOwned=%v Counts=%v; want true, true, false, false",
+					workerCall.BeforeSet, workerCall.Background, workerCall.NotOwned, workerCall.CountsAgainstTest())
+			}
+
+			// Case 2: NotOwned hit pointing to another test's owned mock (not in worker:).
+			otherCall := send(&models.MockMismatchReport{
+				Protocol:      "MongoDB",
+				ActualSummary: "findAndModify on ptw_endpoints",
+				Destination:   "127.0.0.1:27019",
+				MatchPhase:    models.MatchPhaseNoMocks,
+				ClosestMock:   "mock-other-test-owned",
+				NotOwned:      true,
+				MatchBody:     liveBody,
+				At:            recT,
+			})
+			if !otherCall.BeforeSet || otherCall.Background || !otherCall.NotOwned || !otherCall.CountsAgainstTest() {
+				t.Fatalf("other-test NotOwned miss: BeforeSet=%v Background=%v NotOwned=%v Counts=%v; want true, false, true, true",
+					otherCall.BeforeSet, otherCall.Background, otherCall.NotOwned, otherCall.CountsAgainstTest())
+			}
+		})
+	}
+}

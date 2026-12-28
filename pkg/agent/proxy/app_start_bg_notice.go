@@ -18,6 +18,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // maxAppStartDiskBgScan bounds the number of off-heap explicit worker/startup
@@ -132,6 +133,35 @@ type parsedLiveAppStartMiss struct {
 	httpBody       string
 	httpBodyJSON   any
 	httpBodyJSONOK bool
+}
+
+// isAppStartHiddenBackgroundName reports whether name refers to a set
+// background (worker:) recording rather than another test's owned mock.
+// At app start, IsAppStartHidden hides later-pause worker: mocks from the
+// start view, so a parser's NotOwned lookup (FindStagedNotOwned) can match a
+// verbatim startup poll against its own later-pause worker: recording and
+// stamp NotOwned=true. Allowing only background names here lets the app-start
+// notice classify those verbatim later-pause worker hits without ever
+// excusing a call that belongs to another test.
+func (m *MockManager) isAppStartHiddenBackgroundName(name string) bool {
+	if m == nil || name == "" {
+		return false
+	}
+	if m.isBackgroundMockName(name) {
+		return true
+	}
+	if v := m.exactView(); v != nil {
+		if _, own := v.index[name]; own {
+			return false
+		}
+	}
+	if !m.IsExplicitWorkerOrStartup(name) {
+		return false
+	}
+	if in := m.background.Load(); in != nil && len(in.startup) > 0 && in.startup[name] && provenswitch.ExactMatching() {
+		return false
+	}
+	return true
 }
 
 // matchesAppStartHiddenBackground reports whether a miss filed before the
@@ -521,17 +551,17 @@ func (live *parsedLiveAppStartMiss) shapeHash() uint64 {
 	case models.Mongo:
 		if live.mongoOpMsg {
 			h := appStartHashPair(0x6d6f6e676f31, live.mongoDB, live.mongoOp, live.mongoColl)
-			h = mix64(h ^ hashMongoValue(live.mongoClean, time.Time{}, &offAcc))
+			h = mix64(h ^ hashMongoValue("", live.mongoClean, time.Time{}, &offAcc))
 			if live.mongoDocs != nil {
-				h = mix64(h ^ mix64(0x646f6373^hashMongoValue(live.mongoDocs, time.Time{}, &offAcc)))
+				h = mix64(h ^ mix64(0x646f6373^hashMongoValue("docs", live.mongoDocs, time.Time{}, &offAcc)))
 			}
 			if live.mongoSeqs != nil {
-				h = mix64(h ^ mix64(0x73657173^hashMongoValue(live.mongoSeqs, time.Time{}, &offAcc)))
+				h = mix64(h ^ mix64(0x73657173^hashMongoValue("seqs", live.mongoSeqs, time.Time{}, &offAcc)))
 			}
 			return h
 		}
 		h := appStartHashPair(0x6d6f6e676f32, live.mongoFullColl, "", "")
-		return mix64(h ^ hashMongoValue(live.mongoClean, time.Time{}, &offAcc))
+		return mix64(h ^ hashMongoValue("", live.mongoClean, time.Time{}, &offAcc))
 
 	case models.HTTP, models.HTTP2:
 		return hashHTTPShape(
@@ -574,12 +604,12 @@ func hashRecordedAppStartMock(rec *models.Mock) (shape uint64, offsetsH uint64, 
 				return 0, 0, false
 			}
 			h := appStartHashPair(0x6d6f6e676f31, recDB, recOp, recColl)
-			h = mix64(h ^ hashMongoCommandMapRaw(recCmd, recTS, &offsetsH))
+			h = mix64(h ^ hashMongoCommandMapRaw("", recCmd, recTS, &offsetsH))
 			if docs := recMap["docs"]; docs != nil {
-				h = mix64(h ^ mix64(0x646f6373^hashMongoValue(docs, recTS, &offsetsH)))
+				h = mix64(h ^ mix64(0x646f6373^hashMongoValue("docs", docs, recTS, &offsetsH)))
 			}
 			if seqs := recMap["seqs"]; seqs != nil {
-				h = mix64(h ^ mix64(0x73657173^hashMongoValue(seqs, recTS, &offsetsH)))
+				h = mix64(h ^ mix64(0x73657173^hashMongoValue("seqs", seqs, recTS, &offsetsH)))
 			}
 			return h, offsetsH, true
 		}
@@ -588,7 +618,7 @@ func hashRecordedAppStartMock(rec *models.Mock) (shape uint64, offsetsH uint64, 
 				return 0, 0, false
 			}
 			h := appStartHashPair(0x6d6f6e676f32, recFull, "", "")
-			h = mix64(h ^ hashMongoCommandMapRaw(asMap(recMap["query"]), recTS, &offsetsH))
+			h = mix64(h ^ hashMongoCommandMapRaw("", asMap(recMap["query"]), recTS, &offsetsH))
 			return h, offsetsH, true
 		}
 		return 0, 0, false
@@ -676,7 +706,7 @@ func hashHTTPShape(
 			kh := appStartHashString(0x716b, k)
 			vh := uint64(len(vals))
 			for _, v := range vals {
-				vh = mix64(vh ^ hashAppStartScalar(v, false, false, recTS, offsetsH))
+				vh = mix64(vh ^ hashAppStartScalar(k, v, false, false, recTS, offsetsH))
 			}
 			eh := mix64(kh ^ bits.RotateLeft64(vh, 13))
 			sum += eh
@@ -686,7 +716,7 @@ func hashHTTPShape(
 	}
 	if body != "" {
 		if bodyJSONOK {
-			h = mix64(h ^ mix64(0x6a626f6479^hashMongoValue(bodyJSON, recTS, offsetsH)))
+			h = mix64(h ^ mix64(0x6a626f6479^hashMongoValue("", bodyJSON, recTS, offsetsH)))
 		} else {
 			h = mix64(h ^ appStartHashString(0x72626f6479, body))
 		}
@@ -694,7 +724,7 @@ func hashHTTPShape(
 	return h
 }
 
-func hashMongoCommandMapRaw(cmd map[string]any, recTS time.Time, offsetsH *uint64) uint64 {
+func hashMongoCommandMapRaw(fieldName string, cmd map[string]any, recTS time.Time, offsetsH *uint64) uint64 {
 	if len(cmd) == 0 {
 		return mix64(0x6d617030)
 	}
@@ -707,6 +737,7 @@ func hashMongoCommandMapRaw(cmd map[string]any, recTS time.Time, offsetsH *uint6
 		if _, skip := appStartMongoWireMetaKeys[k]; skip {
 			continue
 		}
+		nextField := appStartNextField(fieldName, k)
 		if k == "readConcern" {
 			if isTxStmt {
 				continue
@@ -719,7 +750,7 @@ func hashMongoCommandMapRaw(cmd map[string]any, recTS time.Time, offsetsH *uint6
 						continue
 					}
 					rcCount++
-					reh := mix64(appStartHashString(0x6b6579, rk) ^ bits.RotateLeft64(hashMongoValue(rv, recTS, offsetsH), 19))
+					reh := mix64(appStartHashString(0x6b6579, rk) ^ bits.RotateLeft64(hashMongoValue(appStartNextField(nextField, rk), rv, recTS, offsetsH), 19))
 					rcSum += reh
 					rcXor ^= reh
 				}
@@ -735,16 +766,16 @@ func hashMongoCommandMapRaw(cmd map[string]any, recTS time.Time, offsetsH *uint6
 			}
 		}
 		count++
-		eh := mix64(appStartHashString(0x6b6579, k) ^ bits.RotateLeft64(hashMongoValue(v, recTS, offsetsH), 19))
+		eh := mix64(appStartHashString(0x6b6579, k) ^ bits.RotateLeft64(hashMongoValue(nextField, v, recTS, offsetsH), 19))
 		sum += eh
 		xor ^= eh
 	}
 	return mix64(0x6d617031 ^ count ^ mix64(sum) ^ bits.RotateLeft64(xor, 29))
 }
 
-func hashMongoValue(v any, recTS time.Time, offsetsH *uint64) uint64 {
+func hashMongoValue(fieldName string, v any, recTS time.Time, offsetsH *uint64) uint64 {
 	if s, isDate, isNum, ok := unwrapMongoScalar(v); ok {
-		return hashAppStartScalar(s, isDate, isNum, recTS, offsetsH)
+		return hashAppStartScalar(fieldName, s, isDate, isNum, recTS, offsetsH)
 	}
 	switch x := v.(type) {
 	case nil:
@@ -757,7 +788,7 @@ func hashMongoValue(v any, recTS time.Time, offsetsH *uint64) uint64 {
 	case map[string]any:
 		var sum, xor uint64
 		for k, val := range x {
-			eh := mix64(appStartHashString(0x6b6579, k) ^ bits.RotateLeft64(hashMongoValue(val, recTS, offsetsH), 19))
+			eh := mix64(appStartHashString(0x6b6579, k) ^ bits.RotateLeft64(hashMongoValue(appStartNextField(fieldName, k), val, recTS, offsetsH), 19))
 			sum += eh
 			xor ^= eh
 		}
@@ -765,7 +796,7 @@ func hashMongoValue(v any, recTS time.Time, offsetsH *uint64) uint64 {
 	case []any:
 		h := mix64(0x617272 ^ uint64(len(x)))
 		for _, elem := range x {
-			h = mix64(bits.RotateLeft64(h, 11) ^ hashMongoValue(elem, recTS, offsetsH))
+			h = mix64(bits.RotateLeft64(h, 11) ^ hashMongoValue(fieldName, elem, recTS, offsetsH))
 		}
 		return h
 	default:
@@ -773,16 +804,10 @@ func hashMongoValue(v any, recTS time.Time, offsetsH *uint64) uint64 {
 	}
 }
 
-func hashAppStartScalar(val string, isDate, isNum bool, recTS time.Time, offsetsH *uint64) uint64 {
-	if tag, tsSec, hasSec, erasable := classifyAppStartErasableTimestamp(val, isDate, isNum); erasable {
+func hashAppStartScalar(fieldName, val string, isDate, isNum bool, recTS time.Time, offsetsH *uint64) uint64 {
+	if tag, tsSec, hasSec, layoutTag, erasable := classifyAppStartErasableTimestamp(fieldName, val, isDate, isNum); erasable {
 		if !recTS.IsZero() && offsetsH != nil {
-			var rel uint64
-			if hasSec {
-				rel = uint64((tsSec - recTS.Unix()) / 2)
-			} else {
-				rel = 0x55aa55aa
-			}
-			*offsetsH = mix64(*offsetsH ^ mix64(uint64(tag)<<56|rel))
+			*offsetsH = mix64(*offsetsH ^ appStartScalarRepFingerprint(fieldName, val, tag, tsSec, hasSec, layoutTag, recTS))
 		}
 		return mix64(0x74736572617365 ^ uint64(tag))
 	}
@@ -795,31 +820,122 @@ func hashAppStartScalar(val string, isDate, isNum bool, recTS time.Time, offsets
 	return appStartHashString(seed, val)
 }
 
+// appStartScalarRepFingerprint fingerprints a time-erased scalar for
+// recorded-side representative deduplication (seenRep) without affecting the
+// symmetric shape hash. Genuine moving clock polls hash to their exact 1s
+// offset or today-day offset (so 30,000 identical polls collapse to 1 rep),
+// while static historical dates, far-from-clock epochs, or bare numeric IDs on
+// non-time fields hash literally so distinct recordings are never dropped.
+func appStartScalarRepFingerprint(fieldName, val string, tag byte, tsSec int64, hasSec bool, layoutTag uint8, recTS time.Time) uint64 {
+	const maxClockOffSec = int64(dynamicval.MaxRelativeTimeOffset / time.Second)
+	if hasSec {
+		diffSec := tsSec - recTS.Unix()
+		// Outside dynamicval.MaxRelativeTimeOffset, or a bare numeric epoch on
+		// a non-time field name (which dynamicval rejects within 1m of recTS):
+		// preserve exact literal identity so distinct IDs/values never collapse.
+		if diffSec < -maxClockOffSec || diffSec > maxClockOffSec || (tag == 2 && !appStartLooksLikeTimeFieldName(fieldName)) {
+			return appStartHashPair(0x6c69747473, fieldName, val, "")
+		}
+		return mix64(appStartHashString(0x6f6666736563, fieldName) ^ (uint64(tag) << 56) ^ (uint64(layoutTag) << 48) ^ uint64(diffSec))
+	}
+	// Date-only string: dynamicval accepts only "today" in some UTC offset
+	// (-12h..+14h), so dayOff must lie in [-1, +1]. Static calendar dates
+	// (e.g. "2020-01-01" vs "2021-05-05") fall outside [-1, +1] and hash
+	// literally so distinct static dates are never deduplicated away.
+	recDay := recTS.UTC().Unix() / 86400
+	valDay := tsSec / 86400
+	dayOff := valDay - recDay
+	if dayOff < -1 || dayOff > 1 {
+		return appStartHashPair(0x6c6974646174, fieldName, val, "")
+	}
+	return mix64(appStartHashString(0x6f6666646179, fieldName) ^ (uint64(tag) << 56) ^ (uint64(layoutTag) << 48) ^ uint64(dayOff+2))
+}
+
+// appStartIsExplicitIDFieldName reports whether fieldName clearly names a
+// non-timestamp entity/account/numeric identifier (e.g. account_id, user_id,
+// order_no, phone_number) so bare 10/13/16/19-digit numbers in that field are
+// hashed literally into the shape key rather than time-erased.
+func appStartIsExplicitIDFieldName(fieldName string) bool {
+	if fieldName == "" || appStartLooksLikeTimeFieldName(fieldName) {
+		return false
+	}
+	low := strings.ToLower(strings.TrimSpace(fieldName))
+	if low == "id" || low == "_id" || low == "no" || low == "number" || low == "phone" || low == "ssn" {
+		return true
+	}
+	for _, suf := range []string{"_id", "_no", "_number", "_phone", "_ssn", "_key", "_code"} {
+		if strings.HasSuffix(low, suf) {
+			return true
+		}
+	}
+	// CamelCase suffixes such as accountId, userId, orderNumber, phoneNumber.
+	for _, suf := range []string{"Id", "ID", "No", "Number", "Phone"} {
+		if len(fieldName) > len(suf) && strings.HasSuffix(fieldName, suf) {
+			return true
+		}
+	}
+	return false
+}
+
+// appStartLooksLikeTimeFieldName reports whether fieldName carries a common
+// clock/timestamp/expiry cue (e.g. claimedAt, dirtyAt, created_at, timestamp,
+// ts, since, until, expires, ttl, date, time, epoch).
+func appStartLooksLikeTimeFieldName(fieldName string) bool {
+	if fieldName == "" {
+		return false
+	}
+	low := strings.ToLower(strings.TrimSpace(fieldName))
+	if low == "ts" || low == "at" || low == "now" || low == "exp" || low == "iat" || low == "nbf" || low == "ttl" {
+		return true
+	}
+	for _, tok := range []string{
+		"time", "date", "epoch", "stamp", "since", "until", "expir",
+		"clock", "created", "updated", "modified", "deleted", "claimed",
+		"dirty", "seen", "heartbeat", "deadline", "valid", "start", "end",
+		"after", "before", "from", "when", "moment",
+	} {
+		if strings.Contains(low, tok) {
+			return true
+		}
+	}
+	if strings.HasSuffix(low, "_at") || strings.HasSuffix(low, "_ts") ||
+		(len(fieldName) > 2 && strings.HasSuffix(fieldName, "At")) ||
+		(len(fieldName) > 2 && strings.HasSuffix(fieldName, "Ts")) ||
+		(len(fieldName) > 2 && strings.HasSuffix(fieldName, "TS")) {
+		return true
+	}
+	return false
+}
+
 // classifyAppStartErasableTimestamp reports whether a scalar value could be
 // accepted as a KindTimestamp by dynamicval.MatchFieldValueVerdict. It is
 // purely structural and symmetric across recorded and live sides so equal
 // values and moving timestamps always hash to the same 8-byte shape key while
-// non-time strings, words, auth tokens, and ordinary numbers hash literally.
-func classifyAppStartErasableTimestamp(val string, isDate, isNum bool) (tag byte, tsSec int64, hasSec bool, erasable bool) {
+// non-time strings, words, auth tokens, ID-named fields, and ordinary numbers
+// hash literally.
+func classifyAppStartErasableTimestamp(fieldName, val string, isDate, isNum bool) (tag byte, tsSec int64, hasSec bool, layoutTag uint8, erasable bool) {
 	if isDate {
 		if t, err := time.Parse(time.RFC3339Nano, val); err == nil {
-			return 1, t.Unix(), true, true
+			return 1, t.Unix(), true, 0, true
 		}
-		return 1, 0, false, true
+		return 1, 0, false, 0, true
 	}
 	if sec, ok := parseAppStartEpochRange(val); ok {
-		return 2, sec, true, true
+		if appStartIsExplicitIDFieldName(fieldName) {
+			return 0, 0, false, 0, false
+		}
+		return 2, sec, true, uint8(len(val)), true
 	}
 	if isNum {
-		return 0, 0, false, false
+		return 0, 0, false, 0, false
 	}
 	if len(val) < 8 || len(val) > 96 {
-		return 0, 0, false, false
+		return 0, 0, false, 0, false
 	}
-	if sec, hasS, ok := parseAppStartDateTimeString(val); ok {
-		return 3, sec, hasS, true
+	if sec, hasS, ltag, ok := parseAppStartDateTimeString(val); ok {
+		return 3, sec, hasS, ltag, true
 	}
-	return 0, 0, false, false
+	return 0, 0, false, 0, false
 }
 
 func parseAppStartEpochRange(s string) (int64, bool) {
@@ -897,7 +1013,7 @@ var appStartDateTimeLayouts = []string{
 	time.RFC822Z,
 }
 
-func parseAppStartDateTimeString(s string) (int64, bool, bool) {
+func parseAppStartDateTimeString(s string) (int64, bool, uint8, bool) {
 	// Fast O(1) rejection for ordinary non-date strings.
 	digits := 0
 	hasSep := false
@@ -910,26 +1026,26 @@ func parseAppStartDateTimeString(s string) (int64, bool, bool) {
 		}
 	}
 	if digits < 4 {
-		return 0, false, false
+		return 0, false, 0, false
 	}
 	if !hasSep {
 		if len(s) == 8 && digits == 8 && (s[0] == '1' || s[0] == '2') {
 			if t, err := time.Parse("20060102", s); err == nil {
-				return t.Unix(), false, true
+				return t.Unix(), false, 1, true
 			}
 		}
-		return 0, false, false
+		return 0, false, 0, false
 	}
-	for _, layout := range appStartDateTimeLayouts {
+	for i, layout := range appStartDateTimeLayouts {
 		if t, err := time.Parse(layout, s); err == nil {
 			hasClock := strings.ContainsRune(layout, ':')
-			return t.Unix(), hasClock, true
+			return t.Unix(), hasClock, uint8(i + 2), true
 		}
 	}
 	if t, hasHour, ok := dynamicval.ParseExtraDateForm(s); ok {
-		return t.Unix(), hasHour, true
+		return t.Unix(), hasHour, 250, true
 	}
-	return 0, false, false
+	return 0, false, 0, false
 }
 
 func appStartHashString(seed uint64, s string) uint64 {
