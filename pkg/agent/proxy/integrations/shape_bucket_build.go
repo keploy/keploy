@@ -11,7 +11,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/models"
 )
 
@@ -139,7 +138,7 @@ type ShapeBucketIndex struct {
 	posUnsafe           []bool
 	posPreferUUID       []bool // true when slot p kept UUID hashes even if posUnsafe[p] is true
 	posUnclearRefusable []bool // true when slot p kept VerdictUnclear hashes for opt-in RefuseUnclear
-	posSafeClass        []dynamicval.SafeDifferentKeyClass
+	posSafeClass        []shapeBucketSlotSafeClass
 	posDroppedForSize   []bool // true when slot p was dropped near maxBytes to stay Complete
 	posIsDate           []bool
 	posCaseInsensitive  []bool
@@ -595,7 +594,7 @@ type shapeBucketBuilder struct {
 	posPreferUUID          []bool
 	posUnclearRefusable    []bool
 	posNotUnclearRefusable []bool
-	posSafeClass           []dynamicval.SafeDifferentKeyClass
+	posSafeClass           []shapeBucketSlotSafeClass
 	posDroppedForSize      []bool
 	posIsDate              []bool
 	posSawUUID             []bool
@@ -673,7 +672,7 @@ func (b *shapeBucketBuilder) dropSlotHashes(p int, forSize bool) {
 	b.posUnsafe[p] = true
 	b.posPreferUUID[p] = false
 	b.posUnclearRefusable[p] = false
-	b.posSafeClass[p] = dynamicval.SafeDifferentClassNone
+	b.posSafeClass[p] = shapeBucketSafeClassNone
 	if forSize {
 		b.posDroppedForSize[p] = true
 	} else {
@@ -811,7 +810,7 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) bool 
 		b.posPreferUUID = make([]bool, nSlots)
 		b.posUnclearRefusable = make([]bool, nSlots)
 		b.posNotUnclearRefusable = make([]bool, nSlots)
-		b.posSafeClass = make([]dynamicval.SafeDifferentKeyClass, nSlots)
+		b.posSafeClass = make([]shapeBucketSlotSafeClass, nSlots)
 		b.posDroppedForSize = make([]bool, nSlots)
 		b.posIsDate = make([]bool, nSlots)
 		b.posSawUUID = make([]bool, nSlots)
@@ -900,17 +899,16 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) bool 
 		if sawUUID {
 			b.posSawUUID[p] = true
 		}
-		if safe && !sawUUID && cls != dynamicval.SafeDifferentClassNone {
-			if b.posSafeClass[p] == dynamicval.SafeDifferentClassNone {
-				b.posSafeClass[p] = cls
-			} else if b.posSafeClass[p] != cls &&
-				b.posSafeClass[p] != dynamicval.SafeDifferentClassIBAN &&
-				cls != dynamicval.SafeDifferentClassIBAN {
-				// Recordings on slot p disagree on SafeDifferentKeyClass:
+		if safe && !sawUUID && cls != shapeBucketSafeClassNone {
+			merged, okMerge := shapeBucketMergeCohortSafeClass(b.posSafeClass[p], cls)
+			if okMerge {
+				b.posSafeClass[p] = merged
+			} else {
+				// Recordings on slot p disagree on safe slot class:
 				// downgrade from D1 safe so cross-class pairs never falsely
 				// refuse, while checking opt-in RefuseUnclear below.
 				safe = false
-				b.posSafeClass[p] = dynamicval.SafeDifferentClassNone
+				b.posSafeClass[p] = shapeBucketSafeClassNone
 			}
 		}
 		if !safe {
@@ -930,7 +928,7 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) bool 
 					b.posUnsafe[p] = true
 					b.posNonUUIDUnsafe[p] = true
 					b.posUnclearRefusable[p] = true
-					b.posSafeClass[p] = dynamicval.SafeDifferentClassNone
+					b.posSafeClass[p] = shapeBucketSafeClassNone
 				} else {
 					b.dropSlotHashes(p, false)
 					continue
@@ -942,7 +940,7 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) bool 
 		} else if b.posUnclearRefusable[p] {
 			// Earlier recordings were VerdictUnclear; keep posUnsafe[p]=true
 			// and continue recording hashes so RefuseUnclear stays complete.
-			b.posSafeClass[p] = dynamicval.SafeDifferentClassNone
+			b.posSafeClass[p] = shapeBucketSafeClassNone
 		}
 		h, ok := CanonicalShapeBucketHash(sl)
 		if !ok {
@@ -1113,9 +1111,9 @@ func (b *shapeBucketBuilder) finalize(complete, truncated bool) *ShapeBucketInde
 			break
 		}
 	}
-	var posSafeClass []dynamicval.SafeDifferentKeyClass
+	var posSafeClass []shapeBucketSlotSafeClass
 	for _, v := range b.posSafeClass {
-		if v != dynamicval.SafeDifferentClassNone {
+		if v != shapeBucketSafeClassNone {
 			posSafeClass = b.posSafeClass
 			break
 		}

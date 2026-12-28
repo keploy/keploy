@@ -442,16 +442,12 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 				continue
 			}
 			// D1 class parity: SafeDifferentBucketKey guarantees
-			// VerdictDifferent only within the same SafeDifferentKeyClass (or
-			// when either side is IBAN). Cross-class pairs (e.g. Number vs
-			// Word or Word vs Email) must not refuse.
+			// VerdictDifferent only within compatible slot safe classes.
+			// Cross-class pairs (e.g. Number vs Word or Word vs Email)
+			// must not refuse.
 			if idx.posSafeClass != nil && p < len(idx.posSafeClass) {
 				recCls := idx.posSafeClass[p]
-				if recCls != dynamicval.SafeDifferentClassNone &&
-					liveCls != dynamicval.SafeDifferentClassNone &&
-					recCls != liveCls &&
-					recCls != dynamicval.SafeDifferentClassIBAN &&
-					liveCls != dynamicval.SafeDifferentClassIBAN {
+				if recCls != shapeBucketSafeClassNone && !shapeBucketSlotClassesCompatible(recCls, liveCls) {
 					continue
 				}
 			}
