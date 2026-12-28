@@ -96,7 +96,7 @@ func SameClockDateInKnownZones(recVal, liveVal string, opts Options) bool {
 		return true
 	}
 	if opts.AppZone == nil {
-		return SameClockDistance(recVal, liveVal, opts)
+		return strings.TrimSpace(recVal) == strings.TrimSpace(liveVal) || SameClockDistance(recVal, liveVal, opts)
 	}
 	ry, rm, rd := opts.RecordedAt.In(opts.AppZone).Date()
 	ny, nm, nd := opts.Now.In(opts.AppZone).Date()
