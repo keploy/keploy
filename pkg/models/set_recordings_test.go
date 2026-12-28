@@ -278,9 +278,9 @@ func (s *countingOnDiskSource) LoadPayload(ctx context.Context, _ PayloadAt) (*M
 func (s *countingOnDiskSource) SetPayloadMutator(m PayloadMutator) { s.mutator = m }
 func (s *countingOnDiskSource) PayloadMutator() PayloadMutator     { return s.mutator }
 
-// TestRecordedCallOfOnDiskZeroLoadPayloadFor30k verifies INBOX 04:18 #4:
-// calling RecordedCallOf across 30,000 SQS/HTTP and MongoDB mocks left on disk
-// must perform 0 LoadPayload calls (down from 30,000), while preserving exact
+// TestRecordedCallOfOnDiskZeroLoadPayloadFor30k verifies that calling
+// RecordedCallOf across 30,000 SQS/HTTP and MongoDB mocks left on disk
+// performs 0 LoadPayload calls (down from 30,000), while preserving exact
 // shapes (including DeclaredPathPlaces) and still decrypting sealed (ENC:)
 // payloads when a PayloadMutator is registered.
 func TestRecordedCallOfOnDiskZeroLoadPayloadFor30k(t *testing.T) {
