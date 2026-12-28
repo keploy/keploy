@@ -149,6 +149,7 @@ const (
 	shapeBucketSubKindBase     uint8 = 200
 	shapeBucketEmitBatchSize         = 256
 	shapeBucketMaxRankEntries        = 16
+	shapeBucketMaxRankBytes    int64 = 1 << 20
 	shapeBucketSmallCandCutoff       = 32
 	shapeBucketFallbackSlots         = 4
 )
@@ -214,7 +215,7 @@ type ShapeBucketIndex struct {
 	NumRecs            int
 
 	baseUnixSec        int64
-	nameSlab           []byte
+	nameSlab           string
 	recs               []ShapeBucketRecMeta
 	posUnsafe          []bool
 	posIsDate          []bool
@@ -239,6 +240,7 @@ type ShapeBucketIndex struct {
 	rankMu       sync.Mutex
 	rankEntries  map[shapeBucketRankKey]*shapeBucketRankEntry
 	rankOrder    []shapeBucketRankKey
+	rankBytes    int64
 	rankInFlight map[shapeBucketRankKey]*shapeBucketRankCall
 }
 
@@ -250,8 +252,8 @@ func (idx *ShapeBucketIndex) EstimatedBytes() int64 {
 	return idx.estBytes
 }
 
-// RecName returns the recording name for recIdx (allocates one short string
-// only when the caller actually inspects or loads a winning candidate).
+// RecName returns the recording name for recIdx (zero-allocation substring
+// slice from the immutable flat name slab).
 func (idx *ShapeBucketIndex) RecName(recIdx uint32) string {
 	if idx == nil || int(recIdx) >= len(idx.recs) {
 		return ""
@@ -260,7 +262,7 @@ func (idx *ShapeBucketIndex) RecName(recIdx uint32) string {
 	if r.NameLen == 0 || int(r.NameOff)+int(r.NameLen) > len(idx.nameSlab) {
 		return ""
 	}
-	return string(idx.nameSlab[r.NameOff : r.NameOff+uint32(r.NameLen)])
+	return idx.nameSlab[r.NameOff : r.NameOff+uint32(r.NameLen)]
 }
 
 // RecMeta returns the immutable metadata for recIdx.
@@ -978,15 +980,14 @@ type shapeBucketBuilder struct {
 	allHasData    bool
 	allEchoID     bool
 
-	nameSlab           []byte
-	recs               []ShapeBucketRecMeta
-	posUnsafe          []bool
-	posIsDate          []bool
-	posCaseInsensitive []bool
-	posCaseSet         []bool
-	posSawUUID         []bool
-	posHashes          [][]uint64
-	posRecIdxs         [][]uint32
+	nameSlab    strings.Builder
+	recs        []ShapeBucketRecMeta
+	posUnsafe   []bool
+	posIsDate   []bool
+	posSawUUID  []bool
+	posCaseSeen []uint8 // 0=unseen, 1=case-sensitive, 2=case-insensitive, 3=mixed(unsafe)
+	posHashes   [][]uint64
+	posRecIdxs  [][]uint32
 
 	datePosOrdinals []int
 	dateSlots       [][]ShapeBucketParsedDate
@@ -1048,12 +1049,12 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) {
 			pauseIdx = int16(rp)
 		}
 	}
-	nameOff := uint32(len(b.nameSlab))
+	nameOff := uint32(b.nameSlab.Len())
 	nameLen := len(m.Name)
 	if nameLen > math.MaxUint16 {
 		nameLen = math.MaxUint16
 	}
-	b.nameSlab = append(b.nameSlab, m.Name[:nameLen]...)
+	b.nameSlab.WriteString(m.Name[:nameLen])
 
 	flags := ext.Flags
 	if ext.AnswerHasData {
@@ -1085,9 +1086,8 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) {
 		b.numSlots = nSlots
 		b.posUnsafe = make([]bool, nSlots)
 		b.posIsDate = make([]bool, nSlots)
-		b.posCaseInsensitive = make([]bool, nSlots)
-		b.posCaseSet = make([]bool, nSlots)
 		b.posSawUUID = make([]bool, nSlots)
+		b.posCaseSeen = make([]uint8, nSlots)
 		b.posHashes = make([][]uint64, nSlots)
 		b.posRecIdxs = make([][]uint32, nSlots)
 		b.datePosOrdinals = make([]int, nSlots)
@@ -1153,19 +1153,24 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) {
 		if b.posUnsafe[p] {
 			continue
 		}
-		if !b.posCaseSet[p] {
-			b.posCaseSet[p] = true
-			b.posCaseInsensitive[p] = sl.CaseInsensitive
-		} else if b.posCaseInsensitive[p] != sl.CaseInsensitive {
-			// Inconsistent case-folding flags across recordings on the same
-			// position -> downgrade to posUnsafe so hashes can never diverge.
-			b.posUnsafe[p] = true
-			if len(b.posHashes[p]) > 0 {
-				b.totalBytes -= int64(len(b.posHashes[p])) * 12
-				b.posHashes[p] = nil
-				b.posRecIdxs[p] = nil
+		if !sl.IsNullOrAbsent {
+			mode := uint8(1)
+			if sl.CaseInsensitive {
+				mode = 2
 			}
-			continue
+			b.posCaseSeen[p] |= mode
+			if b.posCaseSeen[p] == 3 {
+				// Mixed case-sensitivity across recordings on slot p: cannot
+				// safely match earlier case-sensitive hashes, so downgrade to
+				// posUnsafe to guarantee Condition (a) parity.
+				b.posUnsafe[p] = true
+				if len(b.posHashes[p]) > 0 {
+					b.totalBytes -= int64(len(b.posHashes[p])) * 12
+					b.posHashes[p] = nil
+					b.posRecIdxs[p] = nil
+				}
+				continue
+			}
 		}
 		safe, sawUUID := isShapeBucketSlotSafe(sl, b.uuidSafeNow())
 		if sawUUID {
@@ -1208,6 +1213,22 @@ func (b *shapeBucketBuilder) flushDeltaBytes() int64 {
 }
 
 func (b *shapeBucketBuilder) finalize(complete, truncated bool) *ShapeBucketIndex {
+	// Never retain or sort multi-MiB build buffers for a truncated or
+	// incomplete index (Condition d & e): release slices immediately so a
+	// truncated marker holds zero heap.
+	if !complete || truncated {
+		b.nameSlab.Reset()
+		b.recs = nil
+		b.posHashes = nil
+		b.posRecIdxs = nil
+		b.dateSlots = nil
+		b.undecidedRecs = nil
+		return &ShapeBucketIndex{
+			Complete:  false,
+			Truncated: truncated,
+		}
+	}
+
 	// Condition (b) + UUID view safety: retroactively downgrade any position
 	// that saw a UUID/ID token when uuidSafeNow() became false mid-cohort.
 	uuidSafe := b.uuidSafeNow()
@@ -1222,17 +1243,29 @@ func (b *shapeBucketBuilder) finalize(complete, truncated bool) *ShapeBucketInde
 	}
 
 	posIndexes := make([]shapeBucketPosIndex, b.numSlots)
+	var posCaseInsensitive []bool
 	var finalBytes int64
-	finalBytes += int64(len(b.nameSlab))
+	nameSlab := b.nameSlab.String()
+	finalBytes += int64(len(nameSlab))
 	finalBytes += int64(len(b.recs)) * 24
 	finalBytes += int64(len(b.undecidedRecs)) * 4
 
 	for p := 0; p < b.numSlots; p++ {
 		if b.posUnsafe[p] || len(b.posHashes[p]) == 0 {
+			b.posHashes[p] = nil
+			b.posRecIdxs[p] = nil
 			continue
+		}
+		if b.posCaseSeen[p] == 2 {
+			if posCaseInsensitive == nil {
+				posCaseInsensitive = make([]bool, b.numSlots)
+			}
+			posCaseInsensitive[p] = true
 		}
 		hashes := b.posHashes[p]
 		idxs := b.posRecIdxs[p]
+		b.posHashes[p] = nil
+		b.posRecIdxs[p] = nil
 		sortParallelHashRecs(hashes, idxs)
 		hashes = clipUint64(hashes)
 		idxs = clipUint32(idxs)
@@ -1271,22 +1304,16 @@ func (b *shapeBucketBuilder) finalize(complete, truncated bool) *ShapeBucketInde
 		finalBytes += int64(len(days)) * 8
 	}
 
-	nameSlab := b.nameSlab
-	if len(nameSlab) > 0 && cap(nameSlab) > len(nameSlab) {
-		cp := make([]byte, len(nameSlab))
-		copy(cp, nameSlab)
-		nameSlab = cp
-	}
 	recs := b.recs
-	if len(recs) > 0 && cap(recs) > len(recs) {
+	if len(recs) > 0 && cap(recs) > len(recs)+len(recs)/8 {
 		cp := make([]ShapeBucketRecMeta, len(recs))
 		copy(cp, recs)
 		recs = cp
 	}
 
 	return &ShapeBucketIndex{
-		Complete:           complete && !truncated,
-		Truncated:          truncated,
+		Complete:           true,
+		Truncated:          false,
 		HasVariableArity:   b.varArity,
 		AllAnswersHaveData: b.allHasData,
 		UUIDSafeInView:     uuidSafe,
@@ -1297,7 +1324,7 @@ func (b *shapeBucketBuilder) finalize(complete, truncated bool) *ShapeBucketInde
 		recs:               recs,
 		posUnsafe:          b.posUnsafe,
 		posIsDate:          b.posIsDate,
-		posCaseInsensitive: b.posCaseInsensitive,
+		posCaseInsensitive: posCaseInsensitive,
 		posIndexes:         posIndexes,
 		datePosOrdinals:    b.datePosOrdinals,
 		dateSlots:          b.dateSlots,
@@ -1360,8 +1387,8 @@ func clipUint64(s []uint64) []uint64 {
 	if len(s) == 0 {
 		return nil
 	}
-	if cap(s) == len(s) {
-		return s
+	if cap(s) <= len(s)+len(s)/8 {
+		return s[:len(s):len(s)]
 	}
 	cp := make([]uint64, len(s))
 	copy(cp, s)
@@ -1372,8 +1399,8 @@ func clipUint32(s []uint32) []uint32 {
 	if len(s) == 0 {
 		return nil
 	}
-	if cap(s) == len(s) {
-		return s
+	if cap(s) <= len(s)+len(s)/8 {
+		return s[:len(s):len(s)]
 	}
 	cp := make([]uint32, len(s))
 	copy(cp, s)
@@ -1384,8 +1411,8 @@ func clipInt32Slice(s []int32) []int32 {
 	if len(s) == 0 {
 		return nil
 	}
-	if cap(s) == len(s) {
-		return s
+	if cap(s) <= len(s)+len(s)/8 {
+		return s[:len(s):len(s)]
 	}
 	cp := make([]int32, len(s))
 	copy(cp, s)
@@ -1396,8 +1423,8 @@ func clipParsedDates(s []ShapeBucketParsedDate) []ShapeBucketParsedDate {
 	if len(s) == 0 {
 		return nil
 	}
-	if cap(s) == len(s) {
-		return s
+	if cap(s) <= len(s)+len(s)/8 {
+		return s[:len(s):len(s)]
 	}
 	cp := make([]ShapeBucketParsedDate, len(s))
 	copy(cp, s)
@@ -1491,20 +1518,24 @@ func GetOrBuildShapeBucketIndex(ctx context.Context, db MockMemDb, cfg ShapeBuck
 			return bctx.Err()
 		}
 		if truncated {
-			builtIdx = leaderBuilder.finalize(false, true)
+			// Drop all mutable build buffers immediately; never publish or
+			// retain a multi-MiB zombie index when over the byte limit.
+			_ = leaderBuilder.finalize(false, true)
+			builtIdx = nil
 			finalized = true
 			return nil
 		}
-		builtIdx = leaderBuilder.finalize(true, false)
-		finalized = true
 		// Always emit one finalizing chunk when sawRawMocks > 0 (even when
 		// len(recs) is a multiple of 256 or all raw mocks were hidden in this
-		// view) so foldFn attaches the finalized *ShapeBucketIndex to summary.
-		// When sawRawMocks == 0 (unloaded/empty store), emit nothing so
-		// RunSharedPreparedShapeScan never caches "nothing found".
+		// view) so foldFn attaches the immutable *ShapeBucketIndex to summary
+		// ONLY if the final byte delta fits inside MaxBytes. When sawRawMocks
+		// == 0 (unloaded/empty store), emit nothing so RunSharedPreparedShapeScan
+		// never caches "nothing found".
 		if sawRawMocks > 0 {
+			builtIdx = leaderBuilder.finalize(true, false)
+			finalized = true
 			if !emitChunk() {
-				builtIdx = &ShapeBucketIndex{Complete: false, Truncated: true}
+				builtIdx = nil
 			}
 		}
 		return nil
@@ -1540,19 +1571,31 @@ func GetOrBuildShapeBucketIndex(ctx context.Context, db MockMemDb, cfg ShapeBuck
 	if fromCache && !leaderBuilt && cfg.Stats != nil {
 		cfg.Stats.CacheHits.Add(1)
 	}
-	// Never mutate a published/cached *ShapeBucketIndex in place (race-free).
+	// Build-then-publish immutability: NEVER mutate res.Summary.idx after
+	// RunSharedPreparedShapeScan returns. Any truncated or incomplete result
+	// returns a fresh zero-footprint marker so concurrent readers never race
+	// on Complete/Truncated and a cut index is never treated as complete.
 	if !res.Complete || res.Truncated {
 		return &ShapeBucketIndex{Complete: false, Truncated: res.Truncated}, fromCache, nil
 	}
-	idx := res.Summary.idx
-	if idx == nil {
-		if builtIdx != nil {
-			idx = builtIdx
-		} else {
-			return &ShapeBucketIndex{Complete: false}, fromCache, nil
-		}
+	if res.Summary.idx == nil {
+		return &ShapeBucketIndex{Complete: false}, fromCache, nil
 	}
-	return idx, fromCache, nil
+	return res.Summary.idx, fromCache, nil
+}
+
+// canonicalQuerySlotHash aligns live slot case-folding with the cohort's
+// built normalization on position p so Query and build never diverge.
+func (idx *ShapeBucketIndex) canonicalQuerySlotHash(p int, liveSl ShapeBucketSlot) (uint64, bool) {
+	if idx.posCaseInsensitive != nil && p < len(idx.posCaseInsensitive) && idx.posCaseInsensitive[p] {
+		liveSl.CaseInsensitive = true
+	} else if liveSl.CaseInsensitive && !liveSl.IsNullOrAbsent {
+		// Cohort indexed position p case-sensitively, while live asks for
+		// case-insensitive equivalence: skip position p rather than risking a
+		// false refusal.
+		return 0, false
+	}
+	return CanonicalShapeBucketHash(liveSl)
 }
 
 // Query narrows visible recordings in idx using safe non-date positions first
@@ -1584,21 +1627,13 @@ func (idx *ShapeBucketIndex) Query(liveSlots []ShapeBucketSlot, opts ShapeBucket
 			continue
 		}
 		liveSl := liveSlots[p]
-		// If live caller asks for case-insensitive matching on a position built
-		// case-sensitively, skip position p so we are never stricter than live.
-		if p < len(idx.posCaseInsensitive) {
-			if liveSl.CaseInsensitive && !idx.posCaseInsensitive[p] {
-				continue
-			}
-			liveSl.CaseInsensitive = idx.posCaseInsensitive[p]
-		}
 		// Apply the same Condition (a)/(b) safety check on the live slot so an
 		// uncertain or dynamic live value never triggers a false refusal.
 		safe, _ := isShapeBucketSlotSafe(liveSl, idx.UUIDSafeInView)
 		if !safe {
 			continue
 		}
-		h, ok := CanonicalShapeBucketHash(liveSl)
+		h, ok := idx.canonicalQuerySlotHash(p, liveSl)
 		if !ok {
 			continue
 		}
@@ -1907,17 +1942,11 @@ func (idx *ShapeBucketIndex) buildRankEntryCandidates(liveSlots []ShapeBucketSlo
 			continue
 		}
 		liveSl := liveSlots[p]
-		if p < len(idx.posCaseInsensitive) {
-			if liveSl.CaseInsensitive && !idx.posCaseInsensitive[p] {
-				continue
-			}
-			liveSl.CaseInsensitive = idx.posCaseInsensitive[p]
-		}
 		safe, _ := isShapeBucketSlotSafe(liveSl, idx.UUIDSafeInView)
 		if !safe {
 			continue
 		}
-		h, ok := CanonicalShapeBucketHash(liveSl)
+		h, ok := idx.canonicalQuerySlotHash(p, liveSl)
 		if !ok {
 			continue
 		}
@@ -2042,17 +2071,26 @@ func (idx *ShapeBucketIndex) getOrBuildRankEntry(
 		inFlightBits: make([]atomic.Uint64, words),
 	}
 
+	entryBytes := int64(len(entry.ordered))*4 + int64(len(entry.spentBits)+len(entry.inFlightBits))*8 + 64
 	idx.rankMu.Lock()
 	if idx.rankEntries == nil {
 		idx.rankEntries = make(map[shapeBucketRankKey]*shapeBucketRankEntry, 4)
 	}
-	for len(idx.rankOrder) >= shapeBucketMaxRankEntries {
+	for len(idx.rankOrder) > 0 && (len(idx.rankOrder) >= shapeBucketMaxRankEntries || idx.rankBytes+entryBytes > shapeBucketMaxRankBytes) {
 		evict := idx.rankOrder[0]
 		idx.rankOrder = idx.rankOrder[1:]
-		delete(idx.rankEntries, evict)
+		if old, ok := idx.rankEntries[evict]; ok {
+			oldBytes := int64(len(old.ordered))*4 + int64(len(old.spentBits)+len(old.inFlightBits))*8 + 64
+			idx.rankBytes -= oldBytes
+			if idx.rankBytes < 0 {
+				idx.rankBytes = 0
+			}
+			delete(idx.rankEntries, evict)
+		}
 	}
 	idx.rankEntries[rk] = entry
 	idx.rankOrder = append(idx.rankOrder, rk)
+	idx.rankBytes += entryBytes
 	call.entry = entry
 	if idx.rankInFlight[rk] == call {
 		delete(idx.rankInFlight, rk)
@@ -2387,7 +2425,7 @@ func RunShapeBucketSharedFallback[R any](
 			defer func() {
 				if !published {
 					fc.mu.Lock()
-					if fc.inFlight[fk] == call {
+					if fc.inFlight != nil && fc.inFlight[fk] == call {
 						delete(fc.inFlight, fk)
 					}
 					if call.err == nil {
@@ -2411,7 +2449,7 @@ func RunShapeBucketSharedFallback[R any](
 			fc.mu.Lock()
 			call.res = res
 			call.err = err
-			if fc.inFlight[fk] == call {
+			if fc.inFlight != nil && fc.inFlight[fk] == call {
 				delete(fc.inFlight, fk)
 			}
 			published = true
@@ -2444,9 +2482,13 @@ func buildFallbackCoalesceKey(db, base MockMemDb, kind models.Kind, shapeKey str
 
 	recGen, hasRec := RecordedSetGenOf(db)
 	if (!hasRec || recGen == 0) && base != nil && base != db {
-		recGen, _ = RecordedSetGenOf(base)
+		recGen, hasRec = RecordedSetGenOf(base)
 	}
-	stageGen, _, outsideRev, _ := captureShapeScanKindCoords(db, kind, true)
+	stageEpoch, hasEpoch := StagingEpochOf(db)
+	if (!hasEpoch || stageEpoch == 0) && base != nil && base != db {
+		stageEpoch, hasEpoch = StagingEpochOf(base)
+	}
+	stageGen, hasStage, outsideRev, hasOutRev := captureShapeScanKindCoords(db, kind, true)
 	curPause, _, hasPause := CurrentPauseIndex(db)
 	var ws, we int64
 	if db != nil {
@@ -2458,26 +2500,39 @@ func buildFallbackCoalesceKey(db, base MockMemDb, kind models.Kind, shapeKey str
 			we = e.UnixNano()
 		}
 	}
-	var pbuf [64]byte
+	var pbuf [76]byte
 	binary.LittleEndian.PutUint64(pbuf[0:8], recGen)
 	binary.LittleEndian.PutUint64(pbuf[8:16], models.MockRulesGeneration())
-	binary.LittleEndian.PutUint64(pbuf[16:24], stageGen)
-	binary.LittleEndian.PutUint64(pbuf[24:32], outsideRev)
-	binary.LittleEndian.PutUint64(pbuf[32:40], uint64(ws))
-	binary.LittleEndian.PutUint64(pbuf[40:48], uint64(we))
-	binary.LittleEndian.PutUint32(pbuf[48:52], uint32(curPause))
+	binary.LittleEndian.PutUint64(pbuf[16:24], stageEpoch)
+	binary.LittleEndian.PutUint64(pbuf[24:32], stageGen)
+	binary.LittleEndian.PutUint64(pbuf[32:40], outsideRev)
+	binary.LittleEndian.PutUint64(pbuf[40:48], uint64(ws))
+	binary.LittleEndian.PutUint64(pbuf[48:56], uint64(we))
+	binary.LittleEndian.PutUint32(pbuf[56:60], uint32(curPause))
 	if hasPause {
-		pbuf[52] = 1
+		pbuf[60] = 1
+	}
+	if hasRec {
+		pbuf[61] |= 1
+	}
+	if hasEpoch {
+		pbuf[61] |= 2
+	}
+	if hasStage {
+		pbuf[61] |= 4
+	}
+	if hasOutRev {
+		pbuf[61] |= 8
 	}
 	if sv, ok := SequenceViewOf(db); ok && sv.Test != "" {
-		pbuf[53] = 1
+		pbuf[62] = 1
 		_, _ = h.Write([]byte(sv.Test))
 	}
 	if OutsideTestView(db) {
-		pbuf[54] = 1
+		pbuf[63] = 1
 	}
 	if MarkCallRound(db).BeforeFirstTest() {
-		pbuf[55] = 1
+		pbuf[64] = 1
 	}
 	nowDay := int32(0)
 	utcDay := int32(0)
@@ -2485,9 +2540,9 @@ func buildFallbackCoalesceKey(db, base MockMemDb, kind models.Kind, shapeKey str
 		nowDay = dayEpochInLoc(now, appZone)
 		utcDay = utcDayEpoch(now)
 	}
-	binary.LittleEndian.PutUint32(pbuf[56:60], uint32(nowDay))
-	binary.LittleEndian.PutUint32(pbuf[60:64], uint32(utcDay))
-	_, _ = h.Write(pbuf[:64])
+	binary.LittleEndian.PutUint32(pbuf[68:72], uint32(nowDay))
+	binary.LittleEndian.PutUint32(pbuf[72:76], uint32(utcDay))
+	_, _ = h.Write(pbuf[:76])
 
 	var sbuf [12]byte
 	for _, sl := range liveSlots {
