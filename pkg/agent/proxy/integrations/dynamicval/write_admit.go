@@ -65,12 +65,13 @@ func AdmitBareReceiptWriteDiffWithOptions(field, recorded, live string, opts Opt
 		return true
 	}
 
-	// 4. Clock-anchored timestamp/date fitting recordedAt -> now, or a measured
-	// duration/latency value on a measured field.
-	if !opts.RecordedAt.IsZero() && MatchTimestamp(recorded, live, opts) {
+	// 4. Clock-anchored timestamp/date fitting recordedAt -> now (including
+	// fixed-offset calendar dates such as today+30d), or a measured
+	// duration/latency pair whose non-measured text matches identically.
+	if !opts.RecordedAt.IsZero() && (MatchTimestamp(recorded, live, opts) || matchBareReceiptClockDateOffset(recorded, live, opts)) {
 		return true
 	}
-	if IsMeasuredEqualValue(opts.FieldName, recorded) && IsMeasuredEqualValue(opts.FieldName, live) {
+	if isBareReceiptMeasuredDiff(opts.FieldName, recorded, live) {
 		return true
 	}
 
@@ -123,14 +124,60 @@ func matchBareReceiptStructuredOrHexID(recVal, liveVal string, opts Options) boo
 	}
 
 	// Longer mixed-hex random tokens (>32..128 hex, e.g. 40-hex or 64-hex
-	// nonces/trace IDs) on non-digest fields.
+	// nonces/trace IDs) on non-digest fields, requiring full-width entropy so
+	// fixed-prefix tokens with a short changing tail stay refused.
 	if len(recVal) == len(liveVal) && len(recVal) > MaxHexIDLen && len(recVal) <= 128 &&
 		isMixedHex(recVal) && isMixedHex(liveVal) &&
 		hasEnoughHexDistinct(recVal, 4) && hasEnoughHexDistinct(liveVal, 4) &&
-		diffHexPositions(recVal, liveVal) >= 6 {
+		diffHexPositions(recVal, liveVal) >= 6 &&
+		commonPrefixLen(recVal, liveVal)+commonSuffixLen(recVal, liveVal) < len(recVal)/2 {
 		return true
 	}
 
+	return false
+}
+
+func isBareReceiptMeasuredDiff(fieldName, recorded, live string) bool {
+	if fieldName != "" &&
+		isMeasuredNumberValue(recorded) &&
+		isMeasuredNumberValue(live) &&
+		isMeasuredNumberFieldName(fieldName, recorded, live) {
+		return true
+	}
+	cls := classifyDurationTextDiff(fieldName, recorded, live)
+	return cls == durationTextMeasured || cls == durationTextMeasuredUnit
+}
+
+func matchBareReceiptClockDateOffset(recorded, live string, opts Options) bool {
+	if opts.RecordedAt.IsZero() {
+		return false
+	}
+	recDK := plainDateKind(recorded)
+	if recDK == plainDateNone || recDK != plainDateKind(live) {
+		return false
+	}
+	layout := recDK.layout()
+	if layout == "" {
+		return false
+	}
+	recDate, err1 := time.ParseInLocation(layout, recorded, time.UTC)
+	liveDate, err2 := time.ParseInLocation(layout, live, time.UTC)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	now := opts.Now
+	origNowLoc := time.Local
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		origNowLoc = now.Location()
+	}
+	if sameCalendarDayDistance(recDate, liveDate, opts.RecordedAt, now, origNowLoc, 400) {
+		return true
+	}
+	if opts.AppZone != nil && sameCalendarDayDistance(recDate, liveDate, opts.RecordedAt, now, opts.AppZone, 400) {
+		return true
+	}
 	return false
 }
 

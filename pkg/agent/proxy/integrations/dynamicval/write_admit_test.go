@@ -326,6 +326,15 @@ func TestAdmitBareReceiptWriteDiff_Table(t *testing.T) {
 			want:  false,
 		},
 		{
+			name:  "hex_64_fixed_prefix_short_tail_refused",
+			field: "nonce",
+			rec:   "4bf92f3577b34da6a3ce929d0e0e47369c81a4e266d50fb1c4df182a7fa1b2c3",
+			live:  "4bf92f3577b34da6a3ce929d0e0e47369c81a4e266d50fb1c4df182a7f9e8d7c",
+			recAt: recAt,
+			now:   now,
+			want:  false,
+		},
+		{
 			name:  "hex_64_denied_digest_field_refused",
 			field: "sha256",
 			rec:   "4bf92f3577b34da6a3ce929d0e0e47369c81a4e266d50fb1c4df182a7f3b9204",
@@ -355,6 +364,15 @@ func TestAdmitBareReceiptWriteDiff_Table(t *testing.T) {
 			want:  true,
 		},
 		{
+			name:  "time_plain_future_offset_today_plus_30d_admitted",
+			field: "expires_on",
+			rec:   "2027-01-25",
+			live:  "2027-01-26",
+			recAt: recAt,
+			now:   now,
+			want:  true,
+		},
+		{
 			name:  "time_rfc3339_off_clock_refused",
 			field: "updated_at",
 			rec:   "2026-12-26T10:00:00Z",
@@ -371,6 +389,60 @@ func TestAdmitBareReceiptWriteDiff_Table(t *testing.T) {
 			recAt: recAt,
 			now:   now,
 			want:  true,
+		},
+		{
+			name:  "measured_number_field_admitted",
+			field: "duration_ms",
+			rec:   "12",
+			live:  "15",
+			recAt: recAt,
+			now:   now,
+			want:  true,
+		},
+		{
+			name:  "measured_prose_same_order_diff_duration_admitted",
+			field: "msg",
+			rec:   "Processed order-1001 in 12.4ms",
+			live:  "Processed order-1001 in 15.1ms",
+			recAt: recAt,
+			now:   now,
+			want:  true,
+		},
+		{
+			name:  "measured_prose_changed_order_refused",
+			field: "msg",
+			rec:   "Processed order-1001 in 12.4ms",
+			live:  "Processed order-1002 in 15.1ms",
+			recAt: recAt,
+			now:   now,
+			want:  false,
+		},
+		{
+			name:  "measured_prose_changed_customer_amount_refused",
+			field: "msg",
+			rec:   "charge alice $50 in 12ms",
+			live:  "charge bob $99999 in 15ms",
+			recAt: recAt,
+			now:   now,
+			want:  false,
+		},
+		{
+			name:  "measured_prose_changed_tenant_size_refused",
+			field: "msg",
+			rec:   "Backup exported 45.2 MB for tenant-a",
+			live:  "Backup exported 48.1 MB for tenant-b",
+			recAt: recAt,
+			now:   now,
+			want:  false,
+		},
+		{
+			name:  "measured_mismatched_unit_vs_bare_number_refused",
+			field: "duration_ms",
+			rec:   "12.4ms",
+			live:  "15",
+			recAt: recAt,
+			now:   now,
+			want:  false,
 		},
 
 		// --- Positive admit list: host/container owner of a known lock table ---
@@ -544,6 +616,30 @@ func TestAdmitBareReceiptWriteDiff_Table(t *testing.T) {
 		h1, h2 := hex.EncodeToString(r1[:]), hex.EncodeToString(r2[:])
 		if !AdmitBareReceiptWriteDiff("nonce", h1, h2, recWall) {
 			t.Fatalf("4-arg wrapper must admit random 24-hex non-historical nonce pair (%s, %s)", h1, h2)
+		}
+	})
+
+	t.Run("appzone_cross_midnight_future_offset_date", func(t *testing.T) {
+		ist := time.FixedZone("IST", 5*3600+30*60)
+		// 2026-12-26 20:00 UTC is 2026-12-27 01:30 IST (+30d -> 2027-01-26).
+		// 2026-12-27 20:00 UTC is 2026-12-28 01:30 IST (+30d -> 2027-01-27).
+		rAt := time.Date(2026, 12, 26, 20, 0, 0, 0, time.UTC)
+		nAt := time.Date(2026, 12, 27, 20, 0, 0, 0, time.UTC)
+		if !AdmitBareReceiptWriteDiffWithOptions("expires_on", "2027-01-26", "2027-01-27", Options{
+			FieldName:  "expires_on",
+			RecordedAt: rAt,
+			Now:        nAt,
+			AppZone:    ist,
+		}) {
+			t.Fatal("AppZone cross-midnight today+30d expiry date must be admitted")
+		}
+		if AdmitBareReceiptWriteDiffWithOptions("birth_date", "1990-05-01", "1990-05-02", Options{
+			FieldName:  "birth_date",
+			RecordedAt: rAt,
+			Now:        nAt,
+			AppZone:    ist,
+		}) {
+			t.Fatal("AppZone must never admit fixed birth date")
 		}
 	})
 }
