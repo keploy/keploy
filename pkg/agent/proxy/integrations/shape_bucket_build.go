@@ -146,6 +146,7 @@ type ShapeBucketIndex struct {
 	pauseOverflow         map[uint32]int32 // nil unless a recording has PauseIdx > math.MaxInt16
 	posUnsafe             []bool
 	posPreferUUID         []bool // true when slot p kept UUID hashes even if posUnsafe[p] is true
+	posPreferNumber       []bool // true when unsafe slot p kept plain-number hashes as a pure preference
 	posBareIDRefusable    []bool // true when every recorded slot p was a bare structured ID on a non-unsafe field
 	posUnclearRefusable   []bool // true when slot p kept VerdictUnclear hashes for opt-in RefuseUnclear
 	posExactOnly          []bool // write-only: hashes kept solely for ProbeSlotValuePresence (never used by Query)
@@ -728,6 +729,9 @@ type shapeBucketBuilder struct {
 	posDroppedForSize      []bool
 	posDroppedUUIDForSize  []bool
 	posIsDate              []bool
+	posSawDate             []bool
+	posSawNonDate          []bool
+	posSawNumber           []bool
 	posSawUUID             []bool
 	posSawNonUUID          []bool
 	posNonUUIDUnsafe       []bool
@@ -778,12 +782,21 @@ func (b *shapeBucketBuilder) uuidSafeNow() bool {
 func (b *shapeBucketBuilder) projectedBytes() int64 {
 	nRecs := len(b.recs)
 	padBytes := int64(0)
-	for _, ds := range b.dateSlots {
-		if len(ds) < nRecs {
+	activeDateCols := 0
+	for p := 0; p < b.numSlots; p++ {
+		if !b.posIsDate[p] {
+			continue
+		}
+		ord := b.datePosOrdinals[p]
+		if ord < 0 || ord >= len(b.dateSlots) {
+			continue
+		}
+		activeDateCols++
+		if ds := b.dateSlots[ord]; len(ds) < nRecs {
 			padBytes += int64(nRecs-len(ds)) * 12
 		}
 	}
-	return b.totalBytes + padBytes + int64(len(b.dateSlots))*int64(nRecs)*8
+	return b.totalBytes + padBytes + int64(activeDateCols)*int64(nRecs)*8
 }
 
 func (b *shapeBucketBuilder) hasSeenName(name string) bool {
@@ -792,6 +805,30 @@ func (b *shapeBucketBuilder) hasSeenName(name string) bool {
 	}
 	_, dup := b.seenNames[name]
 	return dup
+}
+
+func (b *shapeBucketBuilder) markSlotMixedUnsafe(p int, nonNull bool) {
+	if b.posDroppedForSize[p] {
+		return
+	}
+	b.posUnsafe[p] = true
+	b.posNonUUIDUnsafe[p] = true
+	b.posNotBareIDRefusable[p] = true
+	b.posUnclearRefusable[p] = false
+	b.posNotUnclearRefusable[p] = true
+	b.posExactOnly[p] = false
+	b.posNotExactOnly[p] = true
+	b.posHasDateLikeNum[p] = false
+	b.posUnsafePresence[p] = true
+	b.posSafeClass[p] = shapeBucketSafeClassNone
+	if nonNull {
+		b.posSawNonUUID[p] = true
+	}
+	if b.posSawUUID[p] {
+		b.posPreferUUID[p] = true
+	} else {
+		b.posHashOnly[p] = true
+	}
 }
 
 func (b *shapeBucketBuilder) dropSlotHashes(p int, forSize bool) {
@@ -813,6 +850,7 @@ func (b *shapeBucketBuilder) dropSlotHashes(p int, forSize bool) {
 	b.posSafeClass[p] = shapeBucketSafeClassNone
 	if forSize {
 		b.posDroppedForSize[p] = true
+		b.posSawNumber[p] = false
 		if wasUUID {
 			b.uuidDroppedForSize = true
 			b.posDroppedUUIDForSize[p] = true
@@ -856,7 +894,7 @@ func (b *shapeBucketBuilder) dropLowestDistinctPositionsToFit() bool {
 			}
 			tier := 2
 			switch {
-			case b.posHashOnly[p]:
+			case b.posHashOnly[p] && !b.posSawNumber[p]:
 				tier = 0
 			case b.posExactOnly[p]:
 				tier = 1
@@ -993,6 +1031,9 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) bool 
 		b.posDroppedForSize = make([]bool, nSlots)
 		b.posDroppedUUIDForSize = make([]bool, nSlots)
 		b.posIsDate = make([]bool, nSlots)
+		b.posSawDate = make([]bool, nSlots)
+		b.posSawNonDate = make([]bool, nSlots)
+		b.posSawNumber = make([]bool, nSlots)
 		b.posSawUUID = make([]bool, nSlots)
 		b.posSawNonUUID = make([]bool, nSlots)
 		b.posNonUUIDUnsafe = make([]bool, nSlots)
@@ -1033,8 +1074,25 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) bool 
 	for p := 0; p < nSlots; p++ {
 		sl := ext.Slots[p]
 		if sl.Class == ShapeBucketSlotDate {
+			b.posSawDate[p] = true
+			if b.posDroppedForSize[p] {
+				continue
+			}
+			if b.posSawNonDate[p] {
+				// Column already holds non-date values (UUIDs, numbers, etc.):
+				// forbid refusal while preserving all UUID and number hashes.
+				b.markSlotMixedUnsafe(p, true)
+				continue
+			}
 			b.posIsDate[p] = true
-			b.dropSlotHashes(p, false)
+			// Any hashes accumulated before the first Date on a pure-date column
+			// can only be leading NULL entries (!b.posSawNonDate[p]); release them
+			// and reconcile totalBytes so [Null, Date, ...] matches [Date, Null, ...].
+			if len(b.posHashes[p]) > 0 {
+				b.totalBytes -= int64(len(b.posHashes[p])) * 12
+				b.posHashes[p] = nil
+				b.posRecIdxs[p] = nil
+			}
 			ord := b.datePosOrdinals[p]
 			if ord < 0 {
 				ord = len(b.dateSlots)
@@ -1050,12 +1108,26 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) bool 
 			continue
 		}
 		if ord := b.datePosOrdinals[p]; ord >= 0 {
-			pd := ParseShapeBucketDate(sl.Value, b.baseUnix)
-			if pd.Kind == shapeDateKindRaw {
-				b.dateHasRaw[ord] = true
+			if sl.IsNullOrAbsent {
+				pd := ParseShapeBucketDate(sl.Value, b.baseUnix)
+				if pd.Kind == shapeDateKindRaw {
+					b.dateHasRaw[ord] = true
+				}
+				setDateAt(ord, recIdx, pd)
+				continue
 			}
-			setDateAt(ord, recIdx, pd)
-			continue
+			// Non-null non-date value after an earlier Date: column is not
+			// purely dates. Demote from date-only to non-refusable hash column
+			// so subsequent UUID and number hashes stay indexed.
+			b.posSawNonDate[p] = true
+			b.posIsDate[p] = false
+			b.totalBytes -= int64(len(b.dateSlots[ord])) * 12
+			b.dateSlots[ord] = nil
+			b.dateHasRaw[ord] = false
+			b.datePosOrdinals[p] = -1
+			b.markSlotMixedUnsafe(p, true)
+		} else if !sl.IsNullOrAbsent {
+			b.posSawNonDate[p] = true
 		}
 		if b.posDroppedForSize[p] || (b.posNonUUIDUnsafe[p] && !b.posPreferUUID[p] && !b.posUnclearRefusable[p] && !b.posExactOnly[p] && !b.posHashOnly[p]) {
 			continue
@@ -1064,7 +1136,9 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) bool 
 			continue
 		}
 		if sl.Class == ShapeBucketSlotUnsafe {
-			b.dropSlotHashes(p, false)
+			// One unsafe value forbids refusal on column p without wiping
+			// UUID or plain-number hashes in either recording order.
+			b.markSlotMixedUnsafe(p, !sl.IsNullOrAbsent)
 			continue
 		}
 		if isShapeBucketUnsafeFieldForPresence(sl) {
@@ -1084,6 +1158,9 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) bool 
 		_, cls, safe, sawUUID := classifyShapeBucketSlot(sl, ShapeBucketSlotSafeOpts{
 			UUIDSafeInView: b.uuidSafeNow(),
 		})
+		if !sawUUID && cls == shapeBucketSafeClassNumber {
+			b.posSawNumber[p] = true
+		}
 		if sawUUID {
 			b.posSawUUID[p] = true
 			if !b.posNotBareIDRefusable[p] && (!safe || cls != shapeBucketSafeClassUUID) && !isShapeBucketBareRefusableID(sl) {
@@ -1339,8 +1416,12 @@ func (b *shapeBucketBuilder) finalize(complete, truncated bool) *ShapeBucketInde
 		finalBytes += int64(len(b.pauseOverflow)) * 16
 	}
 
+	var posPreferNumber []bool
 	for p := 0; p < b.numSlots; p++ {
-		keepHashes := !b.posUnsafe[p] || b.posPreferUUID[p] || b.posUnclearRefusable[p] || b.posExactOnly[p]
+		preferNum := b.posUnsafe[p] && !b.posDroppedForSize[p] && !b.posIsDate[p] &&
+			!b.posUnclearRefusable[p] && !b.posExactOnly[p] &&
+			b.posSawNumber[p] && len(b.posHashes[p]) > 0
+		keepHashes := !b.posUnsafe[p] || b.posPreferUUID[p] || b.posUnclearRefusable[p] || b.posExactOnly[p] || preferNum
 		if !keepHashes || b.posIsDate[p] || len(b.posHashes[p]) == 0 {
 			b.posHashes[p] = nil
 			b.posRecIdxs[p] = nil
@@ -1349,6 +1430,12 @@ func (b *shapeBucketBuilder) finalize(complete, truncated bool) *ShapeBucketInde
 			b.posHasDateLikeNum[p] = false
 			b.posHasUncertainNum[p] = false
 			continue
+		}
+		if preferNum {
+			if posPreferNumber == nil {
+				posPreferNumber = make([]bool, b.numSlots)
+			}
+			posPreferNumber[p] = true
 		}
 		if b.posCaseSeen[p] == 2 {
 			if posCaseInsensitive == nil {
@@ -1366,6 +1453,24 @@ func (b *shapeBucketBuilder) finalize(complete, truncated bool) *ShapeBucketInde
 		posIndexes[p] = shapeBucketPosIndex{hashes: hashes, recIdxs: idxs}
 		finalBytes += int64(len(hashes)) * 12
 	}
+
+	// Compact dateSlots / dateHasRaw / datePosOrdinals to active purely-date
+	// positions so any position demoted from Date to mixed leaves no orphan
+	// date slot or raw flag behind.
+	activeDateSlots := make([][]ShapeBucketParsedDate, 0, len(b.dateSlots))
+	activeDateHasRaw := make([]bool, 0, len(b.dateHasRaw))
+	for p := 0; p < b.numSlots; p++ {
+		ord := b.datePosOrdinals[p]
+		if !b.posIsDate[p] || ord < 0 || ord >= len(b.dateSlots) {
+			b.datePosOrdinals[p] = -1
+			continue
+		}
+		b.datePosOrdinals[p] = len(activeDateSlots)
+		activeDateSlots = append(activeDateSlots, b.dateSlots[ord])
+		activeDateHasRaw = append(activeDateHasRaw, b.dateHasRaw[ord])
+	}
+	b.dateSlots = activeDateSlots
+	b.dateHasRaw = activeDateHasRaw
 
 	// Pad any date slot whose first date appeared after recIdx 0 and build
 	// sorted dayEpoch index (8 B per recording) for O(log N) date probing.
@@ -1505,6 +1610,7 @@ func (b *shapeBucketBuilder) finalize(complete, truncated bool) *ShapeBucketInde
 		pauseOverflow:              b.pauseOverflow,
 		posUnsafe:                  b.posUnsafe,
 		posPreferUUID:              posPreferUUID,
+		posPreferNumber:            posPreferNumber,
 		posBareIDRefusable:         posBareIDRefusable,
 		posUnclearRefusable:        posUnclearRefusable,
 		posExactOnly:               posExactOnly,
