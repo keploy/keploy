@@ -435,6 +435,17 @@ func IsWrappedOrBareStructuredID(value string) bool {
 	return false
 }
 
+// IsBareStructuredID reports whether value (after trimming surrounding blanks)
+// is a bare structured dynamic ID (UUID, dashless UUID, ULID, KSUID, ObjectID,
+// or 16..32-char hex ID) with no surrounding wrapper/prefix/path.
+func IsBareStructuredID(value string) bool {
+	s := strings.TrimSpace(value)
+	if len(s) < 16 || len(s) > MaxJWTLen {
+		return false
+	}
+	return isBareStructuredDynamicID(s)
+}
+
 func isBareStructuredDynamicID(s string) bool {
 	return IsUUID(s) || IsUUIDNoDash(s) || IsULID(s) || IsKSUID(s) || IsObjectID(s) || IsHexID(s)
 }
@@ -537,4 +548,93 @@ func fnv64SafeKey(domain byte, s string) uint64 {
 	_, _ = h.Write(d[:])
 	_, _ = h.Write([]byte(s))
 	return h.Sum64()
+}
+
+// IsAppMintedOrRuntimeBucketValue reports whether (fieldName, value) is an
+// AppMinted, clock, or runtime-measured value (JWT, structured ID, opaque
+// token, process ID, client port, TTL/countdown, OTP/nonce, measured runtime
+// metric, clock/hour/minute/timezone/thread field, 14-digit compact datetime,
+// 12-digit compact datetime on a time/date field, or fractional Unix epoch).
+// Even explicit AllowUnclearRefusal views MUST keep these values unsafe so
+// RefuseUnclear refuses only VerdictUnclear and never VerdictAppMinted.
+func IsAppMintedOrRuntimeBucketValue(fieldName, value string) bool {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return false
+	}
+	if IsCorrelationHeader(fieldName) ||
+		IsCredentialHeader(fieldName) ||
+		IsOpaqueTokenFieldName(fieldName) ||
+		IsCredentialFieldName(fieldName) ||
+		isCredentialScopeFieldName(fieldName) ||
+		isThreadWorkerFieldName(fieldName) ||
+		isTimezoneFieldName(fieldName) {
+		return true
+	}
+	if IsJWT(trimmed) || IsHighEntropyOpaqueToken(trimmed) || IsWrappedOrBareStructuredID(trimmed) {
+		return true
+	}
+	if isCompactDateTimeDigits(fieldName, trimmed) || isFractionalEpochDigits(trimmed) {
+		return true
+	}
+	if isPlainNumber(trimmed) {
+		if isProcessIDFieldName(fieldName) ||
+			isClientPortFieldName(fieldName) ||
+			isCountdownSecondsFieldName(fieldName) ||
+			isNumericCodeFieldName(fieldName) ||
+			isNumericNonceFieldName(fieldName) ||
+			isTimeFieldName(fieldName) ||
+			isMinuteBucketFieldName(fieldName) ||
+			fieldNameHasClockUnitWord(fieldName, "hour", "hours") ||
+			fieldNameHasClockUnitWord(fieldName, "minute", "minutes") ||
+			clockRelativeDaysSign(fieldName) != 0 ||
+			isMeasuredNumberFieldName(fieldName, trimmed, trimmed) {
+			return true
+		}
+	}
+	return false
+}
+
+func isCompactDateTimeDigits(fieldName, s string) bool {
+	if !isAllDigits(s) {
+		return false
+	}
+	switch len(s) {
+	case 14:
+		// YYYYMMDDHHMMSS compact timestamp.
+		if _, ok := parseCompactCalendarDate(s[:8]); !ok {
+			return false
+		}
+		if _, ok := parseTwoDigits(s[8], s[9], 23); !ok {
+			return false
+		}
+		if _, ok := parseTwoDigits(s[10], s[11], 59); !ok {
+			return false
+		}
+		_, ok := parseTwoDigits(s[12], s[13], 59)
+		return ok
+	case 12:
+		// YYYYMMDDHHMM on explicit time/date fields (leave batch/lot numbers
+		// such as batch_no="202612270001" refusable when AllowUnclearRefusal is on).
+		if !isTimeFieldName(fieldName) && !isTimeOrDateWordFieldName(fieldName) {
+			return false
+		}
+		_, _, _, _, _, ok := parseCompactDateHourMinute(s)
+		return ok
+	default:
+		return false
+	}
+}
+
+func isFractionalEpochDigits(s string) bool {
+	dot := strings.IndexByte(s, '.')
+	if dot != 10 && dot != 13 {
+		return false
+	}
+	intPart := s[:dot]
+	fracPart := s[dot+1:]
+	if len(fracPart) == 0 || !isAllDigits(intPart) || !isAllDigits(fracPart) {
+		return false
+	}
+	return true
 }

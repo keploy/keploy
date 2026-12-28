@@ -168,7 +168,8 @@ func CanonicalShapeBucketHash(slot ShapeBucketSlot) (uint64, bool) {
 		// unless caller marked IsNullOrAbsent, while trimming blank padding.
 		return fnv64Domain('S', ""), true
 	}
-	if slot.Class == ShapeBucketSlotUUID || dynamicval.IsUUID(trimmed) || dynamicval.IsUUIDNoDash(trimmed) {
+	if dynamicval.IsUUID(trimmed) || dynamicval.IsUUIDNoDash(trimmed) ||
+		(slot.Class == ShapeBucketSlotUUID && normalizeUUIDForBucket(trimmed) != "") {
 		norm := normalizeUUIDForBucket(trimmed)
 		if norm == "" {
 			return 0, false
@@ -447,19 +448,94 @@ func shapeBucketValueHasDateHint(s string) bool {
 //     ONLY when dynamicval.SafeDifferentBucketKeyWithOptions proves that
 //     MatchFieldValueVerdict always returns VerdictDifferent for any two
 //     distinct keys in that class.
-//   - Only explicit views with AllowUnclearRefusal == true (such as an open
-//     test querying outside recordings, or an explicit protocol x state cell
-//     refusing Unclear values alongside a changed date) retain wider refusal
-//     of non-UUID Unclear values.
-//   - Bare or delimiter-wrapped structured IDs (UUID, ULID, KSUID, ObjectID,
-//     16..32-char hex IDs, e.g. "sess:<uuid>" or "/orders/<uuid>") are checked
-//     BEFORE any date-hint check (so a UUID whose tail happens to contain 8
-//     YYYYMMDD digits is never misclassified as a date), always report
-//     sawUUID=true, and are safe ONLY when UUIDSafeInView is true and the field
-//     is not an unsafe header/token field.
+//   - Only explicit views with AllowUnclearRefusal == true (such as an explicit
+//     protocol x state cell refusing VerdictUnclear values alongside a changed
+//     date) retain wider refusal of non-AppMinted VerdictUnclear values.
+//   - Bare UUIDs and delimiter-wrapped or non-UUID structured IDs (ULID, KSUID,
+//     ObjectID, 16..32-char hex IDs, e.g. "sess:<uuid>" or "/orders/<uuid>") are
+//     checked BEFORE any date-hint check (so an ID whose tail happens to contain
+//     8 YYYYMMDD digits is never misclassified as a date) and always report
+//     sawUUID=true (so preferential UUID lookup still prefers recorded IDs).
+//     Bare UUIDs are safe ONLY when UUIDSafeInView is true and the field is not
+//     an unsafe header/token field; wrapped/non-bare structured IDs
+//     (VerdictAppMinted) stay safe=false under both default and
+//     AllowUnclearRefusal views.
 type ShapeBucketSlotSafeOpts struct {
 	UUIDSafeInView      bool
 	AllowUnclearRefusal bool
+}
+
+// shapeBucketSlotSafeClass tracks the positive-list safety class of a slot so
+// build and query can enforce that cross-class pairs (such as Number "1234" vs
+// Word "cafe", or Word "alice" vs Email "bob@example.com") never produce a
+// false NeverRecorded when MatchFieldValueVerdict returns VerdictUnclear.
+type shapeBucketSlotSafeClass uint8
+
+const (
+	shapeBucketSafeClassNone shapeBucketSlotSafeClass = iota
+	shapeBucketSafeClassNumber
+	shapeBucketSafeClassWord
+	shapeBucketSafeClassEmail
+	shapeBucketSafeClassIBAN
+	shapeBucketSafeClassEmpty   // NULL/absent or truly empty "" (always VerdictDifferent vs non-empty)
+	shapeBucketSafeClassUUID    // bare UUID under UUIDSafeInView == true
+	shapeBucketSafeClassUnclear // explicit AllowUnclearRefusal == true view
+)
+
+func shapeBucketSlotSafeClassFromDynamic(c dynamicval.SafeDifferentKeyClass) shapeBucketSlotSafeClass {
+	switch c {
+	case dynamicval.SafeDifferentClassNumber:
+		return shapeBucketSafeClassNumber
+	case dynamicval.SafeDifferentClassWord:
+		return shapeBucketSafeClassWord
+	case dynamicval.SafeDifferentClassEmail:
+		return shapeBucketSafeClassEmail
+	case dynamicval.SafeDifferentClassIBAN:
+		return shapeBucketSafeClassIBAN
+	default:
+		return shapeBucketSafeClassNone
+	}
+}
+
+// shapeBucketMergeCohortSafeClass combines two recorded slot classes for the
+// same position during index build. Returns ok=false when recordings disagree
+// across incompatible classes (e.g. Number and Word), in which case callers
+// must downgrade the position to posUnsafe.
+func shapeBucketMergeCohortSafeClass(existing, incoming shapeBucketSlotSafeClass) (shapeBucketSlotSafeClass, bool) {
+	if incoming == shapeBucketSafeClassNone {
+		return shapeBucketSafeClassNone, false
+	}
+	if existing == shapeBucketSafeClassNone {
+		return incoming, true
+	}
+	if existing == incoming {
+		return existing, true
+	}
+	if existing == shapeBucketSafeClassEmpty {
+		return incoming, true
+	}
+	if incoming == shapeBucketSafeClassEmpty {
+		return existing, true
+	}
+	return shapeBucketSafeClassNone, false
+}
+
+// shapeBucketSlotClassesCompatible reports whether a distinct live slot value
+// of liveClass is guaranteed VerdictDifferent against a cohort of cohortClass.
+func shapeBucketSlotClassesCompatible(cohortClass, liveClass shapeBucketSlotSafeClass) bool {
+	if cohortClass == shapeBucketSafeClassNone || liveClass == shapeBucketSafeClassNone {
+		return false
+	}
+	if cohortClass == shapeBucketSafeClassEmpty || liveClass == shapeBucketSafeClassEmpty {
+		return true
+	}
+	if cohortClass == shapeBucketSafeClassIBAN || liveClass == shapeBucketSafeClassIBAN {
+		return true
+	}
+	if cohortClass == shapeBucketSafeClassUnclear || liveClass == shapeBucketSafeClassUnclear {
+		return true
+	}
+	return cohortClass == liveClass
 }
 
 // isShapeBucketSlotSafe classifies slot under the strict positive-list default
@@ -480,17 +556,18 @@ func isShapeBucketSlotSafeWithOpts(slot ShapeBucketSlot, opts ShapeBucketSlotSaf
 
 // classifyShapeBucketSlot enforces the positive-list judge invariant and
 // returns (canonicalKey, class, safe, sawUUID). Callers that track per-slot
-// class should downgrade a slot to posUnsafe whenever recordings disagree on
-// class or a live query value carries a different class.
-func classifyShapeBucketSlot(slot ShapeBucketSlot, opts ShapeBucketSlotSafeOpts) (key uint64, class dynamicval.SafeDifferentKeyClass, safe bool, sawUUID bool) {
+// class should merge recorded classes via shapeBucketMergeCohortSafeClass
+// (downgrading to posUnsafe on incompatibility) and skip refusal on query when
+// !shapeBucketSlotClassesCompatible(cohortClass, liveClass).
+func classifyShapeBucketSlot(slot ShapeBucketSlot, opts ShapeBucketSlotSafeOpts) (key uint64, class shapeBucketSlotSafeClass, safe bool, sawUUID bool) {
 	if slot.Class == ShapeBucketSlotUnsafe || slot.Class == ShapeBucketSlotDate {
-		return 0, dynamicval.SafeDifferentClassNone, false, false
+		return 0, shapeBucketSafeClassNone, false, false
 	}
 	if slot.IsNullOrAbsent {
 		if isShapeBucketUnsafeFieldName(slot.FieldName) {
-			return 0, dynamicval.SafeDifferentClassNone, false, false
+			return 0, shapeBucketSafeClassNone, false, false
 		}
-		return shapeBucketNullHash, dynamicval.SafeDifferentClassNone, true, false
+		return shapeBucketNullHash, shapeBucketSafeClassEmpty, true, false
 	}
 	val := slot.Value
 	if slot.TrimBlank {
@@ -502,27 +579,35 @@ func classifyShapeBucketSlot(slot ShapeBucketSlot, opts ShapeBucketSlotSafeOpts)
 		// non-empty values by MatchFieldValueVerdict; whitespace-only strings
 		// without TrimBlank stay unsafe.
 		if val == "" && !isShapeBucketUnsafeFieldName(slot.FieldName) {
-			return fnv64Domain('S', ""), dynamicval.SafeDifferentClassNone, true, false
+			return fnv64Domain('S', ""), shapeBucketSafeClassEmpty, true, false
 		}
-		return 0, dynamicval.SafeDifferentClassNone, false, false
+		return 0, shapeBucketSafeClassNone, false, false
 	}
 	if isShapeBucketRedactedSentinel(trimmed) {
-		return 0, dynamicval.SafeDifferentClassNone, false, false
+		return 0, shapeBucketSafeClassNone, false, false
 	}
 	// Bare and delimiter-wrapped structured IDs (UUID, ULID, KSUID, ObjectID,
 	// 16..32-hex, e.g. "sess:<uuid>" or "/orders/<uuid>") MUST be checked
 	// BEFORE shapeBucketValueHasDateHint so a random UUID/ULID/hex ID whose
 	// digits happen to form a YYYYMMDD run is never poisoned as a date.
-	isStructuredID := slot.Class == ShapeBucketSlotUUID || dynamicval.IsWrappedOrBareStructuredID(trimmed)
-	if isStructuredID {
+	isBareStructured := dynamicval.IsBareStructuredID(trimmed) ||
+		(slot.Class == ShapeBucketSlotUUID && normalizeUUIDForBucket(trimmed) != "")
+	if isBareStructured {
 		if isShapeBucketUnsafeFieldName(slot.FieldName) || !opts.UUIDSafeInView {
-			return 0, dynamicval.SafeDifferentClassNone, false, true
+			return 0, shapeBucketSafeClassNone, false, true
 		}
 		h, ok := CanonicalShapeBucketHash(slot)
 		if !ok {
-			return 0, dynamicval.SafeDifferentClassNone, false, true
+			return 0, shapeBucketSafeClassNone, false, true
 		}
-		return h, dynamicval.SafeDifferentClassNone, true, true
+		return h, shapeBucketSafeClassUUID, true, true
+	}
+	if slot.Class == ShapeBucketSlotUUID || dynamicval.IsWrappedOrBareStructuredID(trimmed) {
+		// Wrapped structured IDs (sess:<uuid>, /orders/<uuid>, order:<uuid>)
+		// receive VerdictAppMinted (KindPrefixedID) in MatchFieldValueVerdict:
+		// keep sawUUID=true for preferential lookup, and NEVER mark safe
+		// (neither under default D1 nor under AllowUnclearRefusal).
+		return 0, shapeBucketSafeClassNone, false, true
 	}
 
 	// Strict positive list via the shared dynamicval judge.
@@ -531,43 +616,44 @@ func classifyShapeBucketSlot(slot ShapeBucketSlot, opts ShapeBucketSlotSafeOpts)
 	})
 	if ok {
 		if isShapeBucketUnsafeFieldName(slot.FieldName) {
-			return 0, dynamicval.SafeDifferentClassNone, false, false
+			return 0, shapeBucketSafeClassNone, false, false
 		}
-		return sk.Key, sk.Class, true, false
+		return sk.Key, shapeBucketSlotSafeClassFromDynamic(sk.Class), true, false
 	}
 
 	// Default views NEVER refuse values not proven VerdictDifferent by the
 	// shared judge.
 	if !opts.AllowUnclearRefusal {
-		return 0, dynamicval.SafeDifferentClassNone, false, false
+		return 0, shapeBucketSafeClassNone, false, false
 	}
 
-	// Explicit AllowUnclearRefusal view: retain wider refusal of non-UUID
-	// Unclear values while still excluding unsafe headers, measured runtime
-	// fields, dates, opaque tokens, and epoch digits.
+	// Explicit AllowUnclearRefusal view: retain wider refusal of non-AppMinted
+	// VerdictUnclear values while excluding unsafe headers, measured runtime
+	// fields, runtime numeric fields (pid/client_port/expires_in/ttl/otp/hour),
+	// dates, 14-digit compact datetimes, fractional epochs, JWTs, and tokens.
 	if isShapeBucketUnsafeFieldName(slot.FieldName) {
-		return 0, dynamicval.SafeDifferentClassNone, false, false
+		return 0, shapeBucketSafeClassNone, false, false
+	}
+	if dynamicval.IsAppMintedOrRuntimeBucketValue(slot.FieldName, trimmed) {
+		return 0, shapeBucketSafeClassNone, false, false
 	}
 	if dynamicval.IsMeasuredEqualValue(slot.FieldName, trimmed) {
-		return 0, dynamicval.SafeDifferentClassNone, false, false
+		return 0, shapeBucketSafeClassNone, false, false
 	}
 	if shapeBucketValueHasDateHint(trimmed) {
-		return 0, dynamicval.SafeDifferentClassNone, false, false
-	}
-	if dynamicval.IsHighEntropyOpaqueToken(trimmed) {
-		return 0, dynamicval.SafeDifferentClassNone, false, false
+		return 0, shapeBucketSafeClassNone, false, false
 	}
 	if dynamicval.IsBase64Token(trimmed) && (!opts.UUIDSafeInView || strings.ContainsAny(trimmed, "+/=")) {
-		return 0, dynamicval.SafeDifferentClassNone, false, false
+		return 0, shapeBucketSafeClassNone, false, false
 	}
 	if isLikelyEpochTimestampDigits(trimmed) {
-		return 0, dynamicval.SafeDifferentClassNone, false, false
+		return 0, shapeBucketSafeClassNone, false, false
 	}
 	h, okHash := CanonicalShapeBucketHash(slot)
 	if !okHash {
-		return 0, dynamicval.SafeDifferentClassNone, false, false
+		return 0, shapeBucketSafeClassNone, false, false
 	}
-	return h, dynamicval.SafeDifferentClassNone, true, false
+	return h, shapeBucketSafeClassUnclear, true, false
 }
 
 func isLikelyEpochTimestampDigits(s string) bool {
