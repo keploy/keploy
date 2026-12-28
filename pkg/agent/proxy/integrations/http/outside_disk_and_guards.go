@@ -250,6 +250,49 @@ func hasNonClockNonEphemeralReadDiff(mockDb integrations.MockMemDb, m *models.Mo
 	return false
 }
 
+// hasClockDateDiff reports whether diffs contain at least one differing clock
+// date or timestamp value (in query, body, or a URL path segment), independent
+// of whether evalCandidateDynamicDiffs succeeded.
+func hasClockDateDiff(mockDb integrations.MockMemDb, m *models.Mock, diffs []strictField) bool {
+	if m == nil || len(diffs) == 0 {
+		return false
+	}
+	recAt := recordedTimestampOf(m)
+	opts := integrations.DynamicValOptions(mockDb, recAt)
+	liveNow := opts.Now
+	if liveNow.IsZero() {
+		liveNow = integrations.AppClockNow(mockDb, time.Now())
+		opts.Now = liveNow
+	}
+	for _, f := range diffs {
+		fieldOpts := opts
+		fieldOpts.FieldName = f.diff.Path
+		if f.diff.Path == "path" {
+			rSegs := strings.Split(strings.Trim(strings.TrimSpace(unquoteStrictDiffVal(f.diff.Expected)), "/"), "/")
+			lSegs := strings.Split(strings.Trim(strings.TrimSpace(unquoteStrictDiffVal(f.diff.Actual)), "/"), "/")
+			if len(rSegs) == len(lSegs) {
+				for i := range rSegs {
+					rSeg := strings.TrimSpace(rSegs[i])
+					lSeg := strings.TrimSpace(lSegs[i])
+					if rSeg == lSeg || rSeg == "" || lSeg == "" {
+						continue
+					}
+					if dynamicval.SameClockDistance(rSeg, lSeg, fieldOpts) || isClockDateOrTimePair(rSeg, recAt, lSeg, liveNow) {
+						return true
+					}
+				}
+			}
+			continue
+		}
+		rec := strings.TrimSpace(unquoteStrictDiffVal(f.diff.Expected))
+		live := strings.TrimSpace(unquoteStrictDiffVal(f.diff.Actual))
+		if rec != "" && live != "" && (dynamicval.SameClockDistance(rec, live, fieldOpts) || isClockDateOrTimePair(rec, recAt, live, liveNow)) {
+			return true
+		}
+	}
+	return false
+}
+
 // hasOutsideGuardPhaseInfo reports whether mockDb carries real store phase
 // and ownership metadata (MockManager, heldScope, scopedMockDb, roundScope).
 // Bare unit-test MockMemDb stubs that implement none of these interfaces have
@@ -313,7 +356,10 @@ func allowHTTPChangedDiffInPhase(
 	// non-clock, non-ephemeral value (e.g. a new UUID alongside a new date)
 	// must be refused in both gap and open-test states, matching 3.13.23
 	// (UUID-only reads and open-test own GETs remain answered).
-	if isReadOnlyHTTPInput(input) && !markedNoise && cand.hasTimeDiff && cand.hasNonDateOrTimeDiff && hasNonClockNonEphemeralReadDiff(mockDb, m, diffs) {
+	if isReadOnlyHTTPInput(input) && !markedNoise && hasClockDateDiff(mockDb, m, diffs) && hasNonClockNonEphemeralReadDiff(mockDb, m, diffs) {
+		return false
+	}
+	if !isReadOnlyHTTPInput(input) && !markedNoise && httpWriteDiffDisallowed(mockDb, input, m, diffs) {
 		return false
 	}
 
@@ -1568,6 +1614,12 @@ func (h *HTTP) outsideDiffsAllowedWithPolicyAndPool(
 	if mockMayHaveMaskedURL(m) && strictMaskedPathMatchesMock(ctx, input, live, m, n) {
 		return true
 	}
+	if isReadOnlyHTTPInput(input) && hasClockDateDiff(mockDb, m, diffs) && hasNonClockNonEphemeralReadDiff(mockDb, m, diffs) {
+		return false
+	}
+	if !isReadOnlyHTTPInput(input) && httpWriteDiffDisallowed(mockDb, input, m, diffs) {
+		return false
+	}
 	var livePath, liveRawQuery string
 	var liveQuery url.Values
 	if input.url != nil {
@@ -1684,9 +1736,10 @@ func (h *HTTP) allowOutsideChangedValueForMockWithPoolAndDataFree(
 	dataFree := isHTTPDataFreeWrite(input, m) || shapeDataFree
 	inGap := isOutsideCallInGap(mockDb)
 	if isReadOnlyHTTPInput(input) || isReadOnlyHTTPMock(m) {
-		if h.outsideDiffsAllowedForReadInGapWithMemo(ctx, mockDb, input, live, m, n, pool, readMemo) {
-			return true
-		}
+		return h.outsideDiffsAllowedForReadInGapWithMemo(ctx, mockDb, input, live, m, n, pool, readMemo)
+	}
+	if diffs := strictDiff(ctx, input, live, m, n); httpWriteDiffDisallowed(mockDb, input, m, diffs) {
+		return false
 	}
 	if inGap && !dataFree {
 		clockOnly := integrations.IsRecordingUsed(mockDb, m) ||

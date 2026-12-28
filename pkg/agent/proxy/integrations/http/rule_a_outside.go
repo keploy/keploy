@@ -20,6 +20,193 @@ import (
 	"go.uber.org/zap"
 )
 
+func isASCIIHexDigit(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+// isUUID36Hex reports whether s is a non-nil 36-character 8-4-4-4-12 hex UUID.
+func isUUID36Hex(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	nonZero := false
+	for i := 0; i < 36; i++ {
+		c := s[i]
+		switch i {
+		case 8, 13, 18, 23:
+			if c != '-' {
+				return false
+			}
+		default:
+			if !isASCIIHexDigit(c) {
+				return false
+			}
+			if c != '0' {
+				nonZero = true
+			}
+		}
+	}
+	return nonZero
+}
+
+// isWriteSurelyMintedID reports whether both rec and live are surely
+// app-minted identifiers (UUID, ULID, ObjectID, or 16+ hex digits) rather than
+// short hex (12-hex container IDs), order-N, private IPs, or prefixed tokens.
+func isWriteSurelyMintedID(rec, live string) bool {
+	if (dynamicval.IsUUID(rec) && dynamicval.IsUUID(live)) ||
+		(isUUID36Hex(rec) && isUUID36Hex(live)) ||
+		(dynamicval.IsUUIDNoDash(rec) && dynamicval.IsUUIDNoDash(live)) ||
+		(dynamicval.IsULID(rec) && dynamicval.IsULID(live)) ||
+		(dynamicval.IsObjectID(rec) && dynamicval.IsObjectID(live)) {
+		return true
+	}
+	isLongHex := func(s string) bool {
+		if len(s) < 16 {
+			return false
+		}
+		for i := 0; i < len(s); i++ {
+			if !isASCIIHexDigit(s[i]) {
+				return false
+			}
+		}
+		return true
+	}
+	return isLongHex(rec) && isLongHex(live)
+}
+
+// isHTTPWriteLockOrHostOwnerDiff reports whether fieldPath names a lock/host
+// owner field (e.g. ShedLock/Quartz locked_by, holderIdentity, host, pod,
+// worker) with plausible host/pod identifier values on both sides.
+func isHTTPWriteLockOrHostOwnerDiff(fieldPath, rec, live string) bool {
+	if rec == "" || live == "" {
+		return false
+	}
+	leaf := strings.ToLower(strings.TrimSpace(fieldPath))
+	if dot := strings.LastIndexByte(leaf, '.'); dot >= 0 {
+		leaf = leaf[dot+1:]
+	}
+	switch leaf {
+	case "locked_by", "lockedby", "holder_identity", "holderidentity",
+		"lock_owner", "lockowner", "owner_host", "ownerhost",
+		"host", "hostname", "pod", "pod_name", "podname",
+		"node", "node_name", "nodename", "instance", "instance_id",
+		"worker", "worker_id", "worker_name":
+		return true
+	}
+	return false
+}
+
+// isClockDateLikeLen rejects tiny values such as single-digit day_of_week
+// ("5" -> "6") so clock-shift detection never mistakes a weekday or small
+// integer for a calendar date or timestamp.
+func isClockDateLikeLen(s string) bool {
+	return len(s) >= 6
+}
+
+// httpWriteDiffDisallowed enforces the positive-list write rule: on a write,
+// a differing field that is not a counter, non-entity ephemeral, clock-shifted
+// date/time, surely app-minted ID (UUID/ULID/ObjectID/16+ hex), or lock/host
+// owner field is refused when:
+//  1. the recorded response is a bare receipt (isHTTPDataFreeWrite), refusing
+//     all non-minted/non-lock values on same day and next day in both states;
+//  2. another diff on the write is a moved clock date (3rd changed business
+//     value such as amount, mail, or day_of_week alongside a clock shift); or
+//  3. the differing field is an entity-ID/business-identity field carrying a
+//     non-minted non-plain-receipt value (order-N, 12-hex, IP, sess:<uuid>,
+//     batch number, birth date).
+func httpWriteDiffDisallowed(mockDb integrations.MockMemDb, input *req, m *models.Mock, diffs []strictField) bool {
+	if len(diffs) == 0 || m == nil || isReadOnlyHTTPInput(input) {
+		return false
+	}
+	recAt := recordedTimestampOf(m)
+	opts := integrations.DynamicValOptions(mockDb, recAt)
+	if opts.Now.IsZero() {
+		opts.Now = integrations.AppClockNow(mockDb, time.Now())
+	}
+	bareReceipt := isHTTPDataFreeWrite(input, m)
+	hasMovedClock := false
+	hasNonMintedOther := false
+	hasNonMintedEntity := false
+	allSmallDig := func(s string) bool {
+		if len(s) == 0 || len(s) >= 10 {
+			return false
+		}
+		for i := 0; i < len(s); i++ {
+			if s[i] < '0' || s[i] > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	for _, f := range diffs {
+		single := []strictField{f}
+		if isOutsideCounterFieldPath(f.diff.Path) || allDiffsAreNonEntityEphemeral(single) {
+			continue
+		}
+		fieldOpts := opts
+		fieldOpts.FieldName = f.diff.Path
+		if f.diff.Path == "path" {
+			rSegs := strings.Split(strings.Trim(strings.TrimSpace(unquoteStrictDiffVal(f.diff.Expected)), "/"), "/")
+			lSegs := strings.Split(strings.Trim(strings.TrimSpace(unquoteStrictDiffVal(f.diff.Actual)), "/"), "/")
+			if len(rSegs) != len(lSegs) {
+				if bareReceipt {
+					return true
+				}
+				hasNonMintedEntity = true
+				continue
+			}
+			for i := range rSegs {
+				rSeg := strings.TrimSpace(rSegs[i])
+				lSeg := strings.TrimSpace(lSegs[i])
+				if rSeg == lSeg || rSeg == "" || lSeg == "" {
+					continue
+				}
+				if isClockDateLikeLen(rSeg) && isClockDateLikeLen(lSeg) && dynamicval.SameClockDistance(rSeg, lSeg, fieldOpts) {
+					hasMovedClock = true
+					continue
+				}
+				if isWriteSurelyMintedID(rSeg, lSeg) {
+					continue
+				}
+				if bareReceipt {
+					return true
+				}
+				hasNonMintedOther = true
+				if !allSmallDig(rSeg) || !allSmallDig(lSeg) {
+					hasNonMintedEntity = true
+				}
+			}
+			continue
+		}
+		rec := strings.TrimSpace(unquoteStrictDiffVal(f.diff.Expected))
+		live := strings.TrimSpace(unquoteStrictDiffVal(f.diff.Actual))
+		if rec == "" || live == "" || rec == live {
+			continue
+		}
+		if isClockDateLikeLen(rec) && isClockDateLikeLen(live) && dynamicval.SameClockDistance(rec, live, fieldOpts) {
+			hasMovedClock = true
+			continue
+		}
+		if isWriteSurelyMintedID(rec, live) {
+			continue
+		}
+		if isHTTPWriteLockOrHostOwnerDiff(f.diff.Path, rec, live) {
+			continue
+		}
+		if bareReceipt {
+			return true
+		}
+		hasNonMintedOther = true
+		p := strings.ToLower(strings.TrimSpace(f.diff.Path))
+		isEntityKey := (strings.HasPrefix(p, "body.") && isOutsideWriteProtectedBodyKey(p)) ||
+			(strings.HasPrefix(p, "query.") && isOutsideWriteEntityQueryKey(p))
+		if isEntityKey && (!allSmallDig(rec) || !allSmallDig(live)) {
+			hasNonMintedEntity = true
+		}
+	}
+	return hasNonMintedEntity || (hasMovedClock && hasNonMintedOther)
+}
+
 // httpRuleAWriteDiffHasPlainEntityOrEcho reports whether any dynamicval-different
 // diff in diffs (plain numbers or words, excluding UUIDs, long hex, random
 // tokens, timestamps, clock-shifted dates, JSON-RPC root id, counters, and
@@ -1275,6 +1462,11 @@ func (h *HTTP) selectOutsideRuleASecondLookOpt(
 			if !h.allowOutsideChangedValueForMockWithPoolAndDataFree(ctx, mockDb, input, live, m, n, servedTracker, enforceSingle, cands, shapeDataFree, readMemo) {
 				continue
 			}
+			if isNarrowOutsideHTTPWrite(input) {
+				if diffs := strictDiff(ctx, input, live, m, n); httpWriteDiffDisallowed(mockDb, input, m, diffs) {
+					continue
+				}
+			}
 			if isNarrowOutsideHTTPWrite(input) && !shapeDataFree && !isHTTPDataFreeWrite(input, m) {
 				if len(chosenTier) > 1 {
 					if diffs := strictDiff(ctx, input, live, m, n); httpRuleAWriteDiffHasPlainEntityOrEcho(mockDb, input, m, diffs) {
@@ -1540,32 +1732,34 @@ func (h *HTTP) selectOutsideRuleASecondLookFromStore(
 	}
 	laxCtx := withExactMatching(withOutsideTest(context.WithValue(ctx, storeKey{}, db), true), false)
 	var cands []*models.Mock
+	exactHit := false
 	if len(raw) > 0 {
 		var err error
 		cands, err = h.SchemaMatch(laxCtx, input, raw, headerNoise, urlNoise, false)
 		if err != nil {
 			return nil
 		}
-		if len(cands) == 0 && autoURLDynamic {
+		exactHit = len(cands) > 0
+		if !exactHit && autoURLDynamic {
 			cands, err = h.SchemaMatch(laxCtx, input, raw, headerNoise, urlNoise, true)
 			if err != nil {
 				return nil
 			}
 		}
 	}
-	// If resident pool/session candidates yielded no match (including when 1+
-	// other boot HTTP calls are staged while this call was recorded inside a
-	// test on disk), read path-compatible recordings via the shared singleflight
-	// bounded shape scan cache (integrations.RunSharedShapeScan). When a cohort
-	// exceeds the bounded cache (512 mocks / 4 MiB), the truncated result NEVER
-	// proves "never recorded": callers take a bounded stream slot and stream
-	// the full cohort so mock #5,000 and whole-tier ranking stay exact.
-	if len(cands) == 0 && allowDiskStream && !httpGapExactBodyDefinitelyAbsent(ctx, db, input, urlNoise, n.body.Empty()) {
+	// If resident pool/session candidates yielded no exact-path match
+	// (including when 1+ other boot HTTP calls such as startup-1900001 are
+	// staged while this exact path was recorded on disk), consult the indexed
+	// disk store. When resident candidates already had a coarse match, query
+	// ONLY exact path keys on disk so exact-path recordings are never skipped
+	// and never trigger a coarse or full-store walk.
+	exactOnlyDisk := len(cands) > 0 && !exactHit
+	if (len(cands) == 0 || exactOnlyDisk) && allowDiskStream && !httpGapExactBodyDefinitelyAbsent(ctx, db, input, urlNoise, n.body.Empty()) {
 		liveNorm := idKey(input.method, input.url.Path)
 		liveExact := normalizeExactPath(input.url.Path)
 		amzTarget := strings.Join(input.header.Values(amzTargetHeader), ",")
-		skipCoarseGiant := outsideReadCannotMatchDifferentPath(ctx, db, input, urlNoise) &&
-			integrations.HasDeferredGiantCohort(db, models.HTTP, httpWindowCoarseKey(input.method, input.url.Path))
+		skipCoarseGiant := exactOnlyDisk || (outsideReadCannotMatchDifferentPath(ctx, db, input, urlNoise) &&
+			integrations.HasDeferredGiantCohort(db, models.HTTP, httpWindowCoarseKey(input.method, input.url.Path)))
 
 		runDiskRange := func(rctx context.Context, visit func(name string, load func() (*models.Mock, error)) bool) (wholeDone bool, err error) {
 			stoppedEarly := false
@@ -1582,14 +1776,14 @@ func (h *HTTP) selectOutsideRuleASecondLookFromStore(
 			)
 			if len(urlNoise) == 0 && !httpCompareBypassFastPaths.Load() {
 				diskKeys := RequestKeysOf(input.method, input.url.Path, amzTarget, false)
-				if autoURLDynamic && !skipCoarseGiant {
+				if !exactOnlyDisk && autoURLDynamic && !skipCoarseGiant {
 					if ck := CoarseRequestKeyOf(input.method, input.url.Path); ck != "" {
 						diskKeys = append(diskKeys, ck)
 					}
 				}
 				usedIdx, rangeErr = integrations.RangeRecordedSetByKeys(db, models.HTTP, diskKeys, wrapped)
 			}
-			if usedIdx {
+			if usedIdx || exactOnlyDisk {
 				return true, rangeErr
 			}
 			if !stoppedEarly && rangeErr == nil && (rctx == nil || rctx.Err() == nil) {

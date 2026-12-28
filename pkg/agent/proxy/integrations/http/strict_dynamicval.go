@@ -2591,6 +2591,9 @@ func (h *HTTP) strictDynamicValServeModeCore(
 					if isOutsideCallInGap(mockDb) && !isHTTPDataFreeWrite(input, m) && (!multiExactURLWrite || responseEchoesNonClockRecordedDiffValue(mockDb, m, diffs)) {
 						return false, nil
 					}
+					if !isReadReq && isHTTPDataFreeWrite(input, m) && httpWriteDiffDisallowed(mockDb, input, m, diffs) {
+						return false, nil
+					}
 					appCands = append(appCands, cand)
 					if claimedELB == nil && sourceELB != nil {
 						claimedELB = sourceELB

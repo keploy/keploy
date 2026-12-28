@@ -2041,6 +2041,8 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 			}
 		} else if skipLaterPauseConcurrentHTTPWrite(db, input, m) || (isOutsideCallInGap(db) && !isHTTPDataFreeWrite(input, m)) {
 			return nil, false, nil
+		} else if !isReadOnlyHTTPInput(input) && isHTTPDataFreeWrite(input, m) && httpWriteDiffDisallowed(db, input, m, strictDiff(ctx, input, live, m, n)) {
+			return nil, false, nil
 		}
 		if m.TestModeInfo.Lifetime != models.LifetimePerTest && !integrations.StartupCutoffOf(db).IsZero() {
 			return nil, false, nil
@@ -2573,6 +2575,8 @@ func (h *HTTP) strictLastDoorServe(
 					}
 				}
 			} else if isOutsideCallInGap(mockDb) && !isHTTPDataFreeWrite(input, candMock) {
+				return nil, false, nil
+			} else if !isReadOnlyHTTPInput(input) && isHTTPDataFreeWrite(input, candMock) && httpWriteDiffDisallowed(mockDb, input, candMock, diffs) {
 				return nil, false, nil
 			}
 		}
