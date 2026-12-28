@@ -11,7 +11,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/authid"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
-	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
@@ -434,10 +433,7 @@ func filterExactLoginFits(fits []*models.Mock, liveH map[string]string) []*model
 }
 
 func httpAppZoneOf(ctx context.Context) *time.Location {
-	if pz := learn.ProcZoneOf(ctx); pz.Loc != nil {
-		return pz.Loc
-	}
-	return nil
+	return integrations.AppZoneOf(ctx)
 }
 
 func httpOutsideURLNoiseCoversPair(recVal, liveVal string, regs []*regexp.Regexp) bool {
