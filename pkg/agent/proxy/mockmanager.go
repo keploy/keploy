@@ -6027,6 +6027,107 @@ func (m *MockManager) streamWindowOffHeapCohortPartitionedIn(
 	return nil
 }
 
+// loadWindowMockByNameIn resolves one visible recording of (kind, name) in
+// O(1) -- checking resident memory first (open test owned slice, staged outside
+// map, and resident trees via their O(1) byName index) and then performing a
+// single LookupEntryMetaByName lookup on ExactPoolWindow / UnfilteredWindow
+// without walking cohort metadata. Does not drop spent mocks so repeatable
+// reads and released-choice fallbacks can hydrate used recordings uniformly.
+func (m *MockManager) loadWindowMockByNameIn(v *exactView, kind models.Kind, name string) (*models.Mock, error) {
+	if m == nil || m.closed.Load() || name == "" {
+		return nil, nil
+	}
+	// 1. Open test's owned slice (always visible in v).
+	if v != nil && v.index != nil {
+		if pos, ok := v.index[name]; ok && pos >= 0 && pos < len(v.owned) {
+			if cand := v.owned[pos]; cand != nil && (kind == "" || cand.Kind == kind) {
+				return v.learned(cand), nil
+			}
+		}
+	}
+
+	checkVisibleResident := func(cand *models.Mock) *models.Mock {
+		if cand == nil || (kind != "" && cand.Kind != kind) {
+			return nil
+		}
+		if v != nil {
+			if v.test != "" && !visibleInOpenTest(v, cand.Name) {
+				return nil
+			}
+			if v.test != "" && !v.showsStaticTo(cand, true) {
+				return nil
+			}
+			if !v.isReusableWorkerMock(cand) && v.isLaterPauseAtAppStart(cand) {
+				return nil
+			}
+			return v.learned(cand)
+		}
+		return cand
+	}
+
+	// 2. Resident outsideState staged map (O(1)).
+	if st := m.outsideNow(); st != nil && st.epoch == m.stagingEpoch.Load() {
+		if cand := st.lookupStaged(name); cand != nil && (kind == "" || cand.Kind == kind) {
+			return checkVisibleResident(cand), nil
+		}
+	}
+
+	// 3. Resident trees (O(1) via findByNameAndKind when indexed).
+	for _, tr := range []*TreeDb{m.startupTree(), m.filteredTree(), m.unfilteredTree()} {
+		if tr == nil {
+			continue
+		}
+		if cand, indexed := tr.findByNameAndKind(name, kind); indexed {
+			if cand != nil {
+				return checkVisibleResident(cand), nil
+			}
+			continue
+		}
+		for _, cand := range m.treeValues(tr, kind) {
+			if cand != nil && cand.Name == name && (kind == "" || cand.Kind == kind) {
+				return checkVisibleResident(cand), nil
+			}
+		}
+	}
+
+	// 4. Off-heap ExactPoolWindow (single LookupEntryMetaByName lookup).
+	if pw := m.activeExactPoolWindow(); pw != nil {
+		mk, err := pw.loadByNameIn(m, v, kind, name)
+		if err != nil {
+			return nil, err
+		}
+		if mk != nil {
+			if v != nil {
+				return v.learned(mk), nil
+			}
+			return mk, nil
+		}
+	}
+
+	// 5. Off-heap UnfilteredWindow (single LookupEntryMetaByName lookup).
+	if uw := m.activeUnfilteredWindow(); uw != nil {
+		mk, err := uw.loadByNameIn(m, v, kind, name)
+		if err != nil {
+			return nil, err
+		}
+		if mk != nil {
+			if v != nil {
+				return v.learned(mk), nil
+			}
+			return mk, nil
+		}
+	}
+	return nil, nil
+}
+
+// LoadWindowMockByName implements integrations.WindowMockByNameLoader on
+// MockManager.
+func (m *MockManager) LoadWindowMockByName(kind models.Kind, name string) (*models.Mock, error) {
+	return m.loadWindowMockByNameIn(m.activeReadView(), kind, name)
+}
+
+var _ integrations.WindowMockByNameLoader = (*MockManager)(nil)
+
 // StreamWindowOffHeapCohortPartitioned implements
 // integrations.WindowOffHeapPartitionedStreamer so callers can stream
 // non-deferred off-heap mocks first, yield resident tiers in between, and then

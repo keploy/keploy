@@ -2,6 +2,7 @@ package integrations
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"math"
 	"sort"
@@ -14,61 +15,92 @@ import (
 )
 
 const (
-	shapeBucketSubKindBase     uint8 = 200
-	shapeBucketEmitBatchSize         = 256
-	shapeBucketMaxRankEntries        = 16
-	shapeBucketMaxRankBytes    int64 = 1 << 20
-	shapeBucketSmallCandCutoff       = 32
-	shapeBucketFallbackSlots         = 4
+	shapeBucketSubKindBase         uint8 = 200
+	shapeBucketEmitBatchSize             = 256
+	shapeBucketMaxRankEntries            = 16
+	shapeBucketMaxRankBytes        int64 = 1 << 20
+	shapeBucketSmallCandCutoff           = 32
+	shapeBucketFallbackSlots             = 4
+	shapeBucketMaxConcurrentBuilds       = 4
+	shapeBucketDefaultMaxEntries         = 64
+	shapeBucketMarkerBytes         int64 = 64
+	shapeBucketDistinctSampleCap         = 256
+	shapeBucketMaxWaitRetries            = 2
+
+	// DefaultShapeBucketMaxBytes is the per-index byte budget (8 MiB) inside
+	// DefaultShapeBucketMaxTotalBytes (16 MiB). When a large shape approaches
+	// this cap, low-selectivity safe positions (fewest distinct values first)
+	// are dropped to keep the index Complete within budget.
+	DefaultShapeBucketMaxBytes int64 = 8 << 20
+
+	// DefaultShapeBucketMaxTotalBytes is the hard store-wide byte budget
+	// (16 MiB) across all cached ShapeBucketIndex entries and their Layer-2
+	// rank lists on one root MockMemDb.
+	DefaultShapeBucketMaxTotalBytes int64 = 16 << 20
 )
 
-// ShapeBucketConfig configures one shared view-scoped bucket index build.
+// Additional ShapeBucketRecFlags bits kept in shape_bucket_build.go so
+// shape_bucket_slots.go stays untouched across parallel work.
+const (
+	// ShapeBucketRecNoTime marks a recording whose ReqTimestampMock was zero
+	// so RecRecordedAt returns time.Time{} instead of baseUnixSec.
+	ShapeBucketRecNoTime ShapeBucketRecFlags = 1 << 6
+	// ShapeBucketRecInTestWindow marks a recording whose timestamp lies inside
+	// a recorded test window rather than in a between-tests pause.
+	ShapeBucketRecInTestWindow ShapeBucketRecFlags = 1 << 7
+)
+
+// ShapeBucketConfig configures one shared staging-scoped bucket index build.
+//
+// The built index is immutable and keyed ONLY by staging (RecordedSetGen,
+// MockRulesGeneration, Kind, SubKind, Shape, and pure extract variant flags).
+// View state (open test, current pause, before-first, test window, outside
+// revision, dynamic scope, and OwnRepeat) is NEVER stored in the cache key or
+// baked into the index: visible, hidden, used, pause, and OwnRepeat rules are
+// evaluated per candidate at query/claim time.
 type ShapeBucketConfig struct {
 	Kind    models.Kind
 	SubKind uint8
-	// IsWrite distinguishes write shapes from read shapes for UUID safety:
-	//   - Reads (!IsWrite): UUID is SAFE when the parser/3.13.23 refuses that
-	//     read in the same state (e.g. PostgreSQL, MySQL, MongoDB, gRPC).
-	//     Where the parser/3.13.23 answers a new-UUID read in that state
-	//     (e.g. HTTP/1.1, HTTP/2, Redis), set UUIDUnsafeInView = true so the
-	//     index NEVER changes an answer.
-	//   - Writes (IsWrite) with a test open (!OutsideTestView): UUID is SAFE
-	//     when answers carry data, UNSAFE when answers are bare receipts.
-	//   - Writes (IsWrite) between tests (OutsideTestView): UUID is UNSAFE
-	//     (both bare receipts and data-bearing RETURNING/generated-id writes
-	//     use the cursor in the present pause) unless every recording in the
-	//     cohort echoes the request ID (ShapeBucketRecEchoesID).
+	// IsWrite distinguishes write shapes from read shapes.
 	IsWrite bool
-	// UUIDUnsafeInView marks UUID/ULID/KSUID/ObjectID/HexID slots UNSAFE for
-	// this view regardless of IsWrite or AnswerHasData. The index may never
-	// change an answer: parsers set UUIDUnsafeInView = true whenever the
-	// parser/3.13.23 answers a call differing only in a new UUID in this
-	// state (such as HTTP/1.1 and HTTP/2 reads in both states, and Redis
-	// reads), so Query narrows on all other safe positions and never returns
-	// NeverRecorded on a UUID-only difference.
+	// UUIDUnsafeInView marks UUID/ULID/KSUID/ObjectID/HexID slots unsafe for
+	// refusal on this shape. UUID hashes are still retained in posIndexes when
+	// posPreferUUID[p] is true so Query can narrow a recorded UUID to its own
+	// row on both reads and writes without refusing new UUIDs.
 	UUIDUnsafeInView bool
 	// Shape is the canonical protocol shape key (method/op/route/table/collection
-	// plus noise/redaction/proven flags). Must NEVER contain a pointer address or
-	// per-call live value.
+	// plus noise/redaction/proven flags). Must NEVER contain a pointer address,
+	// view coordinate, or per-call live value.
 	Shape string
-	// ViewTag optionally disambiguates extra view predicates (pure value, never
-	// a pointer). Standard view coordinates (RecordedSetGen, rulesGen, curPause,
-	// structural stageGen/outsideRev, openTest, winStart/winEnd, dynScope,
-	// beforeFirst, outsideView) are encoded automatically.
+	// ViewTag optionally disambiguates pure extract variants (never a pointer,
+	// open test, pause index, revision, or per-call live value). Staging-scoped
+	// callers leave ViewTag empty so all views of the staging share one index.
 	ViewTag string
-	// Limits overrides ShapeScanLimits (defaults to 4 MiB bucket / 16 MiB store,
-	// with UseStructuralOutsideRevision always forced true so AdmitWindowMock
-	// never invalidates the warm index).
+	// Limits overrides byte/bucket caps (defaults to 8 MiB per index inside
+	// 16 MiB store-wide total, 64 entries max).
 	Limits ShapeScanLimits
-	// Stream yields every candidate recording in this view in canonical order.
-	// Callers should stream both resident and off-heap cohorts filtered through
-	// the caller's view (e.g. WindowChunkFilter).
+	// Stream yields EVERY recording of this shape in the full staging outside
+	// set in canonical order (including used recordings and recordings from all
+	// pauses, WITHOUT per-call WindowChunkFilter, spent skipping, or OwnRepeat
+	// hiding). Callers MUST run inside BeginWindowCall(db), stream off-heap
+	// disk entries BEFORE resident memory (builder deduplicates by Name), and
+	// return a non-nil error if the underlying store ended early / incomplete.
+	// Passing a nil *models.Mock to visit marks the build incomplete.
+	// Stream and Extract must NOT acquire AcquireShapeScanStreamSlot or start a
+	// nested shared scan.
 	Stream func(ctx context.Context, visit func(m *models.Mock) bool) error
-	// IsHidden optionally excludes mocks hidden from the current caller view
-	// (e.g. later-pause mocks at app start) before they enter the index.
+	// StreamResident optionally re-walks only resident in-memory recordings of
+	// this shape when OutsidePoolRevision advances during Stream (e.g., an
+	// off-heap recording was admitted to memory mid-build). When nil and the
+	// revision moves during Stream, GetOrBuildShapeBucketIndex runs one bounded
+	// catch-up pass of Stream, skipping already-seen names before Extract.
+	StreamResident func(ctx context.Context, visit func(m *models.Mock) bool) error
+	// IsHidden optionally excludes mocks before they enter the index (legacy
+	// pure extract filter only; staging-scoped callers leave this nil and check
+	// per-view visibility at query/claim time).
 	IsHidden func(m *models.Mock) bool
 	// Extract extracts non-date slots, date slots, data-bearing status, and
-	// login hash for one visible recording.
+	// login hash for one recording.
 	Extract func(m *models.Mock) ShapeBucketExtracted
 	// Stats optionally records build, cache-hit, singleflight, and rank counts.
 	Stats *ShapeBucketStats
@@ -83,13 +115,15 @@ type ShapeBucketStats struct {
 	FallbackPasses    atomic.Int64
 }
 
-// ShapeBucketIndex is an immutable, view-scoped, pointer-free inverted index
-// over one protocol shape's visible recordings.
+// ShapeBucketIndex is an immutable, staging-scoped, pointer-free inverted index
+// over one protocol shape's recordings.
 type ShapeBucketIndex struct {
 	Complete           bool
 	Truncated          bool
 	HasVariableArity   bool
 	AllAnswersHaveData bool
+	AllEchoID          bool
+	HasOwnedByOpenTest bool
 	UUIDSafeInView     bool
 	NumSlots           int
 	NumRecs            int
@@ -97,7 +131,10 @@ type ShapeBucketIndex struct {
 	baseUnixSec        int64
 	nameSlab           string
 	recs               []ShapeBucketRecMeta
+	pauseOverflow      map[uint32]int32 // nil unless a recording has PauseIdx > math.MaxInt16
 	posUnsafe          []bool
+	posPreferUUID      []bool // true when slot p kept UUID hashes even if posUnsafe[p] is true
+	posDroppedForSize  []bool // true when slot p was dropped near maxBytes to stay Complete
 	posIsDate          []bool
 	posCaseInsensitive []bool
 	posIndexes         []shapeBucketPosIndex
@@ -112,8 +149,14 @@ type ShapeBucketIndex struct {
 	// in narrowed candidate sets so undecided entries never cause refusal.
 	undecidedRecs []uint32
 
-	// estBytes is the accounted heap footprint in bytes.
+	// estBytes is the accounted heap footprint of the immutable index in bytes.
 	estBytes int64
+
+	// Store back-pointer for accounting Layer-2 rank bytes against the store-wide
+	// 16 MiB cap. Set once on store insert; cleared on eviction.
+	storeMu  sync.Mutex
+	store    *shapeBucketStore
+	storeKey shapeBucketStoreKey
 
 	// Layer-2 bounded singleflight cache of date-ordered claim lists for giant
 	// single buckets (e.g., 6,000 recordings differing only in date).
@@ -153,12 +196,36 @@ func (idx *ShapeBucketIndex) RecMeta(recIdx uint32) (ShapeBucketRecMeta, bool) {
 	return idx.recs[recIdx], true
 }
 
+// RecPauseIdx returns the full pause index for recIdx (supporting >32,767
+// pauses via sparse overflow without widening ShapeBucketRecMeta), or -1 when
+// the recording has no pause or lies inside a recorded test window.
+func (idx *ShapeBucketIndex) RecPauseIdx(recIdx uint32) int {
+	if idx == nil || int(recIdx) >= len(idx.recs) {
+		return -1
+	}
+	r := idx.recs[recIdx]
+	if r.Flags&ShapeBucketRecInTestWindow != 0 {
+		return -1
+	}
+	if r.PauseIdx == math.MinInt16 && idx.pauseOverflow != nil {
+		if rp, ok := idx.pauseOverflow[recIdx]; ok {
+			return int(rp)
+		}
+		return -1
+	}
+	return int(r.PauseIdx)
+}
+
 // RecRecordedAt reconstructs the recording timestamp (second precision) for recIdx.
+// Returns the zero time when the recording had no ReqTimestampMock.
 func (idx *ShapeBucketIndex) RecRecordedAt(recIdx uint32) time.Time {
 	if idx == nil || int(recIdx) >= len(idx.recs) {
 		return time.Time{}
 	}
 	r := idx.recs[recIdx]
+	if r.Flags&ShapeBucketRecNoTime != 0 {
+		return time.Time{}
+	}
 	if idx.baseUnixSec == 0 && r.RecAtDelta == 0 {
 		return time.Time{}
 	}
@@ -174,6 +241,24 @@ func (idx *ShapeBucketIndex) PosUnsafe(p int) bool {
 	return idx.posUnsafe[p]
 }
 
+// PosPreferUUID reports whether slot position p retains UUID hashes for
+// recorded-UUID narrowing even when posUnsafe[p] is true.
+func (idx *ShapeBucketIndex) PosPreferUUID(p int) bool {
+	if idx == nil || p < 0 || p >= len(idx.posPreferUUID) {
+		return false
+	}
+	return idx.posPreferUUID[p]
+}
+
+// PosDroppedForSize reports whether slot position p was dropped during build
+// to keep the index Complete inside maxBytes.
+func (idx *ShapeBucketIndex) PosDroppedForSize(p int) bool {
+	if idx == nil || p < 0 || p >= len(idx.posDroppedForSize) {
+		return false
+	}
+	return idx.posDroppedForSize[p]
+}
+
 // PosIsDate reports whether slot position p carries pre-parsed dates.
 func (idx *ShapeBucketIndex) PosIsDate(p int) bool {
 	if idx == nil || p < 0 || p >= len(idx.posIsDate) {
@@ -181,40 +266,306 @@ func (idx *ShapeBucketIndex) PosIsDate(p int) bool {
 	}
 	return idx.posIsDate[p]
 }
-func shapeBucketViewShapeKey(db MockMemDb, cfg ShapeBucketConfig) string {
-	var ws, we int64
-	if db != nil {
-		s, e := db.CurrentTestWindow()
-		if !s.IsZero() {
-			ws = s.UnixNano()
+
+// accountRankBytesDelta updates Layer-2 rank byte accounting inside the
+// store-wide 16 MiB cap. Returns false when adding delta would exceed the
+// store-wide budget even after evicting older cached indexes.
+func (idx *ShapeBucketIndex) accountRankBytesDelta(delta int64) bool {
+	if idx == nil || delta == 0 {
+		return true
+	}
+	idx.storeMu.Lock()
+	st := idx.store
+	key := idx.storeKey
+	idx.storeMu.Unlock()
+	if st == nil {
+		return true
+	}
+	return st.adjustRankBytes(key, idx, delta)
+}
+
+type shapeBucketStoreSlot struct{}
+
+type shapeBucketStoreKey struct {
+	recGen    uint64
+	rulesGen  uint64
+	kind      models.Kind
+	subKind   uint8
+	shapeHash [32]byte
+}
+
+type shapeBucketStoreEntry struct {
+	idx        *ShapeBucketIndex
+	indexBytes int64
+	rankBytes  int64
+}
+
+type shapeBucketInFlight struct {
+	done chan struct{}
+	idx  *ShapeBucketIndex
+	ok   bool
+	err  error
+}
+
+// shapeBucketStore caches immutable staging-scoped *ShapeBucketIndex entries
+// on one root MockMemDb with hard 16 MiB total cap (index + rank bytes),
+// 4-concurrent-build cap, singleflight coalescing, and restage invalidation.
+type shapeBucketStore struct {
+	mu            sync.Mutex
+	hooked        bool
+	recGen        uint64
+	rulesGen      uint64
+	hasSnap       bool
+	maxTotalBytes int64
+	totalBytes    int64
+	entries       map[shapeBucketStoreKey]*shapeBucketStoreEntry
+	order         []shapeBucketStoreKey
+	inFlight      map[shapeBucketStoreKey]*shapeBucketInFlight
+	buildSem      chan struct{}
+}
+
+func getShapeBucketStore(base MockMemDb) *shapeBucketStore {
+	if base == nil {
+		return nil
+	}
+	raw, kept := Keep(base, shapeBucketStoreSlot{}, func() any {
+		return &shapeBucketStore{
+			maxTotalBytes: DefaultShapeBucketMaxTotalBytes,
+			entries:       make(map[shapeBucketStoreKey]*shapeBucketStoreEntry),
+			inFlight:      make(map[shapeBucketStoreKey]*shapeBucketInFlight),
+			buildSem:      make(chan struct{}, shapeBucketMaxConcurrentBuilds),
 		}
-		if !e.IsZero() {
-			we = e.UnixNano()
+	})
+	if !kept {
+		return nil
+	}
+	st, ok := raw.(*shapeBucketStore)
+	if !ok || st == nil {
+		return nil
+	}
+	st.mu.Lock()
+	if !st.hooked {
+		st.hooked = true
+		WhenRestaged(base, shapeBucketStoreSlot{}, func() {
+			st.clearAll()
+		})
+	}
+	st.mu.Unlock()
+	return st
+}
+
+func (st *shapeBucketStore) clearAll() {
+	if st == nil {
+		return
+	}
+	st.mu.Lock()
+	old := st.entries
+	st.entries = make(map[shapeBucketStoreKey]*shapeBucketStoreEntry)
+	st.order = nil
+	st.totalBytes = 0
+	st.hasSnap = false
+	st.mu.Unlock()
+	for _, e := range old {
+		if e != nil && e.idx != nil {
+			e.idx.detachStore()
 		}
 	}
-	dynScope := DynamicScopeKeyOf(db)
-	outsideView := OutsideTestView(db)
+}
+
+func (idx *ShapeBucketIndex) detachStore() {
+	if idx == nil {
+		return
+	}
+	idx.storeMu.Lock()
+	idx.store = nil
+	idx.storeMu.Unlock()
+}
+
+func (st *shapeBucketStore) syncStagingLocked(recGen, rulesGen uint64) {
+	if st.hasSnap && st.recGen == recGen && st.rulesGen == rulesGen {
+		return
+	}
+	old := st.entries
+	st.entries = make(map[shapeBucketStoreKey]*shapeBucketStoreEntry)
+	st.order = nil
+	st.totalBytes = 0
+	st.recGen = recGen
+	st.rulesGen = rulesGen
+	st.hasSnap = true
+	for _, e := range old {
+		if e != nil && e.idx != nil {
+			e.idx.detachStore()
+		}
+	}
+}
+
+func (st *shapeBucketStore) evictOldestExceptLocked(keep shapeBucketStoreKey) bool {
+	for i := 0; i < len(st.order); i++ {
+		cand := st.order[i]
+		if cand == keep {
+			continue
+		}
+		st.order = append(st.order[:i], st.order[i+1:]...)
+		if e, ok := st.entries[cand]; ok {
+			delete(st.entries, cand)
+			if e != nil {
+				st.totalBytes -= e.indexBytes + e.rankBytes
+				if st.totalBytes < 0 {
+					st.totalBytes = 0
+				}
+				if e.idx != nil {
+					e.idx.detachStore()
+				}
+			}
+			return true
+		}
+		i--
+	}
+	return false
+}
+
+func (st *shapeBucketStore) storeEntryLocked(key shapeBucketStoreKey, idx *ShapeBucketIndex, maxBuckets int, maxTotalBytes int64) {
+	if idx == nil {
+		return
+	}
+	if maxTotalBytes > 0 && maxTotalBytes < st.maxTotalBytes {
+		st.maxTotalBytes = maxTotalBytes
+	}
+	limitTotal := st.maxTotalBytes
+	if limitTotal <= 0 || limitTotal > DefaultShapeBucketMaxTotalBytes {
+		limitTotal = DefaultShapeBucketMaxTotalBytes
+	}
+	entryBytes := idx.estBytes
+	if !idx.Complete || idx.Truncated || idx.NumRecs == 0 || entryBytes < shapeBucketMarkerBytes {
+		entryBytes = shapeBucketMarkerBytes
+	}
+	if entryBytes > limitTotal {
+		return
+	}
+	if prev, exists := st.entries[key]; exists {
+		if prev != nil {
+			st.totalBytes -= prev.indexBytes + prev.rankBytes
+			if st.totalBytes < 0 {
+				st.totalBytes = 0
+			}
+			if prev.idx != nil && prev.idx != idx {
+				prev.idx.detachStore()
+			}
+		}
+		delete(st.entries, key)
+		for i, k := range st.order {
+			if k == key {
+				st.order = append(st.order[:i], st.order[i+1:]...)
+				break
+			}
+		}
+	}
+	for (len(st.entries) >= maxBuckets || st.totalBytes+entryBytes > limitTotal) && len(st.order) > 0 {
+		if !st.evictOldestExceptLocked(key) {
+			break
+		}
+	}
+	if len(st.entries) >= maxBuckets || st.totalBytes+entryBytes > limitTotal {
+		return
+	}
+	st.entries[key] = &shapeBucketStoreEntry{
+		idx:        idx,
+		indexBytes: entryBytes,
+	}
+	st.order = append(st.order, key)
+	st.totalBytes += entryBytes
+	idx.storeMu.Lock()
+	idx.store = st
+	idx.storeKey = key
+	idx.storeMu.Unlock()
+}
+
+func (st *shapeBucketStore) adjustRankBytes(key shapeBucketStoreKey, idx *ShapeBucketIndex, delta int64) bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	e, ok := st.entries[key]
+	if !ok || e == nil || e.idx != idx {
+		return true
+	}
+	if delta < 0 {
+		dec := -delta
+		if dec > e.rankBytes {
+			dec = e.rankBytes
+		}
+		e.rankBytes -= dec
+		st.totalBytes -= dec
+		if st.totalBytes < 0 {
+			st.totalBytes = 0
+		}
+		return true
+	}
+	limitTotal := st.maxTotalBytes
+	if limitTotal <= 0 || limitTotal > DefaultShapeBucketMaxTotalBytes {
+		limitTotal = DefaultShapeBucketMaxTotalBytes
+	}
+	for st.totalBytes+delta > limitTotal {
+		if !st.evictOldestExceptLocked(key) {
+			return false
+		}
+	}
+	e.rankBytes += delta
+	st.totalBytes += delta
+	return true
+}
+
+func shapeBucketNormalizedLimits(lim ShapeScanLimits) (maxBytes, maxTotalBytes int64, maxBuckets int) {
+	maxTotalBytes = lim.MaxTotalBytes
+	if maxTotalBytes <= 0 || maxTotalBytes > DefaultShapeBucketMaxTotalBytes {
+		maxTotalBytes = DefaultShapeBucketMaxTotalBytes
+	}
+	maxBytes = lim.MaxBytes
+	if maxBytes <= 0 {
+		maxBytes = DefaultShapeBucketMaxBytes
+	}
+	if maxBytes > maxTotalBytes {
+		maxBytes = maxTotalBytes
+	}
+	maxBuckets = lim.MaxBuckets
+	if maxBuckets <= 0 {
+		maxBuckets = shapeBucketDefaultMaxEntries
+	}
+	if maxBuckets > MaxShapeScanBuckets {
+		maxBuckets = MaxShapeScanBuckets
+	}
+	return maxBytes, maxTotalBytes, maxBuckets
+}
+
+func shapeBucketStagingShapeHash(cfg ShapeBucketConfig) [32]byte {
 	var b strings.Builder
-	b.Grow(len(cfg.Shape) + len(cfg.ViewTag) + len(dynScope) + 64)
-	b.WriteString("sbi:v1\x00s=")
+	b.Grow(len(cfg.Shape) + len(cfg.ViewTag) + 32)
+	b.WriteString("sbi:v2\x00s=")
 	b.WriteString(cfg.Shape)
 	b.WriteString("\x00v=")
 	b.WriteString(cfg.ViewTag)
-	b.WriteString("\x00ds=")
-	b.WriteString(dynScope)
-	fmt.Fprintf(&b, "\x00ws=%d\x00we=%d\x00out=%v\x00w=%v\x00u=%v", ws, we, outsideView, cfg.IsWrite, cfg.UUIDUnsafeInView)
-	return b.String()
+	fmt.Fprintf(&b, "\x00w=%v\x00u=%v", cfg.IsWrite, cfg.UUIDUnsafeInView)
+	return sha256.Sum256([]byte(b.String()))
+}
+
+func shapeBucketBypassedOn(db, base MockMemDb) bool {
+	if OwnRepeat(db) || outsideGuardBypassed(db) {
+		return true
+	}
+	if base != nil && base != db {
+		if OwnRepeat(base) || outsideGuardBypassed(base) {
+			return true
+		}
+	}
+	return false
 }
 
 // shapeBucketBuilder accumulates compact value-only structures during the
 // singleflight leader pass and finalizes into an immutable *ShapeBucketIndex.
 type shapeBucketBuilder struct {
-	curPause         int
 	sched            *models.WindowSchedule
 	hasSched         bool
 	isWrite          bool
 	uuidUnsafeInView bool
-	outsideView      bool
+	maxBytes         int64
 	baseUnix         int64
 	hasBase          bool
 	numSlots         int
@@ -223,71 +574,143 @@ type shapeBucketBuilder struct {
 	varArityCount    int
 	allHasData       bool
 	allEchoID        bool
+	hasOwnedByOpen   bool
+	truncated        bool
 
-	nameSlab    strings.Builder
-	recs        []ShapeBucketRecMeta
-	posUnsafe   []bool
-	posIsDate   []bool
-	posSawUUID  []bool
-	posCaseSeen []uint8 // 0=unseen, 1=case-sensitive, 2=case-insensitive, 3=mixed(unsafe)
-	posHashes   [][]uint64
-	posRecIdxs  [][]uint32
+	seenNames     map[string]struct{}
+	nameSlab      strings.Builder
+	recs          []ShapeBucketRecMeta
+	pauseOverflow map[uint32]int32
+
+	posUnsafe         []bool
+	posPreferUUID     []bool
+	posDroppedForSize []bool
+	posIsDate         []bool
+	posSawUUID        []bool
+	posNonUUIDUnsafe  []bool
+	posCaseSeen       []uint8 // 0=unseen, 1=case-sensitive, 2=case-insensitive, 3=mixed(unsafe)
+	posHashes         [][]uint64
+	posRecIdxs        [][]uint32
+	posDistinct       []map[uint64]struct{}
 
 	datePosOrdinals []int
 	dateSlots       [][]ShapeBucketParsedDate
 	dateHasRaw      []bool
 	undecidedRecs   []uint32
 
-	accountedBytes int64
-	totalBytes     int64
+	totalBytes int64
 }
 
-func newShapeBucketBuilder(db MockMemDb, isWrite, uuidUnsafeInView bool) *shapeBucketBuilder {
-	curPause, sched, hasSched := CurrentPauseIndex(db)
-	outsideView := OutsideTestView(db)
-	if sv, ok := SequenceViewOf(db); ok && sv.Test != "" {
-		outsideView = false
+func newShapeBucketBuilder(db MockMemDb, isWrite, uuidUnsafeInView bool, maxBytes int64) *shapeBucketBuilder {
+	_, sched, hasSched := CurrentPauseIndex(db)
+	if maxBytes <= 0 {
+		maxBytes = DefaultShapeBucketMaxBytes
 	}
 	return &shapeBucketBuilder{
-		curPause:         curPause,
 		sched:            sched,
 		hasSched:         hasSched,
 		isWrite:          isWrite,
 		uuidUnsafeInView: uuidUnsafeInView,
-		outsideView:      outsideView,
+		maxBytes:         maxBytes,
 		allHasData:       true,
 		allEchoID:        true,
+		seenNames:        make(map[string]struct{}, 64),
 	}
 }
 
+// uuidSafeNow depends ONLY on staging-immutable properties (in the staging
+// key or derived strictly from the full staged cohort) -- NEVER on view state
+// like OutsideTestView.
 func (b *shapeBucketBuilder) uuidSafeNow() bool {
 	if b.uuidUnsafeInView {
-		// Parser/3.13.23 answers new-UUID calls in this view (e.g. HTTP/1.1,
-		// HTTP/2, Redis reads): index must never refuse on a UUID-only diff.
 		return false
 	}
 	if !b.isWrite {
-		// Reads where parser/3.13.23 refuses new UUIDs: SAFE in this view.
 		return true
 	}
-	if b.outsideView {
-		// Writes between tests: UUID is UNSAFE (uses present-pause cursor)
-		// unless every recording in the cohort echoes the request ID.
-		return b.allEchoID
-	}
-	// Writes with a test open: UUID is SAFE when answers carry data, UNSAFE
-	// when answers are bare receipts.
-	return b.allHasData
+	return b.allEchoID
 }
 
-func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) {
+func (b *shapeBucketBuilder) projectedBytes() int64 {
+	return b.totalBytes + int64(len(b.dateSlots))*int64(len(b.recs))*8
+}
+
+func (b *shapeBucketBuilder) hasSeenName(name string) bool {
+	if name == "" || b.seenNames == nil {
+		return false
+	}
+	_, dup := b.seenNames[name]
+	return dup
+}
+
+func (b *shapeBucketBuilder) dropSlotHashes(p int, forSize bool) {
+	if len(b.posHashes[p]) > 0 {
+		b.totalBytes -= int64(len(b.posHashes[p])) * 12
+		b.posHashes[p] = nil
+		b.posRecIdxs[p] = nil
+	}
+	b.posDistinct[p] = nil
+	b.posUnsafe[p] = true
+	b.posPreferUUID[p] = false
+	if forSize {
+		b.posDroppedForSize[p] = true
+	} else {
+		b.posNonUUIDUnsafe[p] = true
+	}
+}
+
+// dropLowestDistinctPositionsToFit sheds low-selectivity safe positions
+// (fewest distinct hash values first) whenever projectedBytes exceeds maxBytes,
+// keeping high-cardinality ID/email/UUID columns and staying Complete.
+func (b *shapeBucketBuilder) dropLowestDistinctPositionsToFit() bool {
+	for b.projectedBytes() > b.maxBytes {
+		bestP := -1
+		bestDistinct := math.MaxInt
+		bestLen := -1
+		for p := 0; p < b.numSlots; p++ {
+			if b.posIsDate[p] || len(b.posHashes[p]) == 0 {
+				continue
+			}
+			// Drop regular safe positions before UUID-preference positions if
+			// both have similar cardinality; distinct count dominates first.
+			if b.posUnsafe[p] && !b.posPreferUUID[p] {
+				continue
+			}
+			d := len(b.posDistinct[p])
+			n := len(b.posHashes[p])
+			if bestP < 0 || d < bestDistinct || (d == bestDistinct && n > bestLen) || (d == bestDistinct && n == bestLen && p > bestP) {
+				bestP = p
+				bestDistinct = d
+				bestLen = n
+			}
+		}
+		if bestP < 0 {
+			return false
+		}
+		b.dropSlotHashes(bestP, true)
+	}
+	return true
+}
+
+func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) bool {
 	if m == nil {
-		return
+		return false
+	}
+	if m.Name != "" {
+		if _, dup := b.seenNames[m.Name]; dup {
+			return true
+		}
+		b.seenNames[m.Name] = struct{}{}
 	}
 	recIdx := uint32(len(b.recs))
-	if !b.hasBase && !m.Spec.ReqTimestampMock.IsZero() {
-		b.baseUnix = m.Spec.ReqTimestampMock.UTC().Unix()
-		b.hasBase = true
+	flags := ext.Flags
+	if m.Spec.ReqTimestampMock.IsZero() {
+		flags |= ShapeBucketRecNoTime
+	} else {
+		if !b.hasBase {
+			b.baseUnix = m.Spec.ReqTimestampMock.UTC().Unix()
+			b.hasBase = true
+		}
 	}
 	var recDelta int32
 	if !m.Spec.ReqTimestampMock.IsZero() {
@@ -295,8 +718,21 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) {
 	}
 	pauseIdx := int16(-1)
 	if b.hasSched && b.sched != nil {
-		if rp, ok := RecordingPauseIndex(b.sched, m); ok && rp >= math.MinInt16 && rp <= math.MaxInt16 {
-			pauseIdx = int16(rp)
+		at := models.PlaceOf(m)
+		if !at.IsZero() && b.sched.Contains(at) {
+			pauseIdx = -1
+			flags |= ShapeBucketRecInTestWindow
+		} else if rp, ok := RecordingPauseIndex(b.sched, m); ok {
+			if rp >= 0 && rp <= math.MaxInt16 {
+				pauseIdx = int16(rp)
+			} else if rp > math.MaxInt16 {
+				pauseIdx = math.MinInt16
+				if b.pauseOverflow == nil {
+					b.pauseOverflow = make(map[uint32]int32, 8)
+				}
+				b.pauseOverflow[recIdx] = int32(rp)
+				b.totalBytes += 16
+			}
 		}
 	}
 	nameOff := uint32(b.nameSlab.Len())
@@ -306,7 +742,6 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) {
 	}
 	b.nameSlab.WriteString(m.Name[:nameLen])
 
-	flags := ext.Flags
 	if ext.AnswerHasData {
 		flags |= ShapeBucketRecHasData
 	} else {
@@ -314,6 +749,9 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) {
 	}
 	if flags&ShapeBucketRecEchoesID == 0 {
 		b.allEchoID = false
+	}
+	if flags&ShapeBucketRecOwnedByOpenTest != 0 {
+		b.hasOwnedByOpen = true
 	}
 	b.recs = append(b.recs, ShapeBucketRecMeta{
 		NameOff:    nameOff,
@@ -328,18 +766,26 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) {
 	if ext.Undecided {
 		b.undecidedRecs = append(b.undecidedRecs, recIdx)
 		b.totalBytes += 4
-		return
+		if b.projectedBytes() > b.maxBytes && !b.dropLowestDistinctPositionsToFit() {
+			b.truncated = true
+			return false
+		}
+		return true
 	}
 	nSlots := len(ext.Slots)
 	if !b.hasSlots {
 		b.hasSlots = true
 		b.numSlots = nSlots
 		b.posUnsafe = make([]bool, nSlots)
+		b.posPreferUUID = make([]bool, nSlots)
+		b.posDroppedForSize = make([]bool, nSlots)
 		b.posIsDate = make([]bool, nSlots)
 		b.posSawUUID = make([]bool, nSlots)
+		b.posNonUUIDUnsafe = make([]bool, nSlots)
 		b.posCaseSeen = make([]uint8, nSlots)
 		b.posHashes = make([][]uint64, nSlots)
 		b.posRecIdxs = make([][]uint32, nSlots)
+		b.posDistinct = make([]map[uint64]struct{}, nSlots)
 		b.datePosOrdinals = make([]int, nSlots)
 		for p := 0; p < nSlots; p++ {
 			b.datePosOrdinals[p] = -1
@@ -351,7 +797,11 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) {
 		}
 		b.undecidedRecs = append(b.undecidedRecs, recIdx)
 		b.totalBytes += 4
-		return
+		if b.projectedBytes() > b.maxBytes && !b.dropLowestDistinctPositionsToFit() {
+			b.truncated = true
+			return false
+		}
+		return true
 	}
 
 	setDateAt := func(ord int, ri uint32, pd ShapeBucketParsedDate) {
@@ -370,13 +820,7 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) {
 		sl := ext.Slots[p]
 		if sl.Class == ShapeBucketSlotDate {
 			b.posIsDate[p] = true
-			b.posUnsafe[p] = true
-			// Drop any earlier non-date hashes on this slot to reclaim RAM.
-			if len(b.posHashes[p]) > 0 {
-				b.totalBytes -= int64(len(b.posHashes[p])) * 12
-				b.posHashes[p] = nil
-				b.posRecIdxs[p] = nil
-			}
+			b.dropSlotHashes(p, false)
 			ord := b.datePosOrdinals[p]
 			if ord < 0 {
 				ord = len(b.dateSlots)
@@ -392,7 +836,6 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) {
 			continue
 		}
 		if ord := b.datePosOrdinals[p]; ord >= 0 {
-			// A prior recording marked slot p as a date slot; parse this one too.
 			pd := ParseShapeBucketDate(sl.Value, b.baseUnix)
 			if pd.Kind == shapeDateKindRaw {
 				b.dateHasRaw[ord] = true
@@ -400,7 +843,10 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) {
 			setDateAt(ord, recIdx, pd)
 			continue
 		}
-		if b.posUnsafe[p] {
+		if b.posDroppedForSize[p] || b.posNonUUIDUnsafe[p] {
+			continue
+		}
+		if b.posUnsafe[p] && !b.posPreferUUID[p] {
 			continue
 		}
 		if !sl.IsNullOrAbsent {
@@ -410,15 +856,7 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) {
 			}
 			b.posCaseSeen[p] |= mode
 			if b.posCaseSeen[p] == 3 {
-				// Mixed case-sensitivity across recordings on slot p: cannot
-				// safely match earlier case-sensitive hashes, so downgrade to
-				// posUnsafe to guarantee Condition (a) parity.
-				b.posUnsafe[p] = true
-				if len(b.posHashes[p]) > 0 {
-					b.totalBytes -= int64(len(b.posHashes[p])) * 12
-					b.posHashes[p] = nil
-					b.posRecIdxs[p] = nil
-				}
+				b.dropSlotHashes(p, false)
 				continue
 			}
 		}
@@ -427,69 +865,97 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) {
 			b.posSawUUID[p] = true
 		}
 		if !safe {
-			b.posUnsafe[p] = true
-			if len(b.posHashes[p]) > 0 {
-				b.totalBytes -= int64(len(b.posHashes[p])) * 12
-				b.posHashes[p] = nil
-				b.posRecIdxs[p] = nil
+			if sawUUID && !b.posNonUUIDUnsafe[p] {
+				// UUID-only downgrade: mark posUnsafe[p]=true so new UUIDs
+				// never falsely refuse, while retaining posPreferUUID[p]=true
+				// and keeping hashes so recorded UUIDs narrow to their own row
+				// on BOTH reads and writes.
+				b.posUnsafe[p] = true
+				b.posPreferUUID[p] = true
+			} else {
+				b.dropSlotHashes(p, false)
+				continue
 			}
-			continue
 		}
 		h, ok := CanonicalShapeBucketHash(sl)
 		if !ok {
-			b.posUnsafe[p] = true
-			if len(b.posHashes[p]) > 0 {
-				b.totalBytes -= int64(len(b.posHashes[p])) * 12
-				b.posHashes[p] = nil
-				b.posRecIdxs[p] = nil
-			}
+			b.dropSlotHashes(p, false)
 			continue
 		}
 		b.posHashes[p] = append(b.posHashes[p], h)
 		b.posRecIdxs[p] = append(b.posRecIdxs[p], recIdx)
 		b.totalBytes += 12
+		dm := b.posDistinct[p]
+		if dm == nil {
+			dm = make(map[uint64]struct{}, 16)
+			b.posDistinct[p] = dm
+		}
+		if len(dm) < shapeBucketDistinctSampleCap {
+			dm[h] = struct{}{}
+		}
 	}
-}
 
-func (b *shapeBucketBuilder) flushDeltaBytes() int64 {
-	// Include space for sorted dateDayIndexes (8 B per recording per date slot).
-	est := b.totalBytes + int64(len(b.dateSlots))*int64(len(b.recs))*8
-	delta := est - b.accountedBytes
-	if delta < minShapeScanItemBytes {
-		delta = minShapeScanItemBytes
+	if b.projectedBytes() > b.maxBytes && !b.dropLowestDistinctPositionsToFit() {
+		b.truncated = true
+		return false
 	}
-	b.accountedBytes += delta
-	return delta
+	return true
 }
 
 func (b *shapeBucketBuilder) finalize(complete, truncated bool) *ShapeBucketIndex {
+	// Always drop build-time-only tracking maps before returning.
+	b.seenNames = nil
+	b.posDistinct = nil
+
 	// Never retain or sort multi-MiB build buffers for a truncated or
-	// incomplete index (Condition d & e): release slices immediately so a
-	// truncated marker holds zero heap.
-	if !complete || truncated {
+	// incomplete index: release slices immediately so a truncated marker holds
+	// zero heap (accounted at shapeBucketMarkerBytes = 64 B in the store).
+	if !complete || truncated || b.truncated {
 		b.nameSlab.Reset()
 		b.recs = nil
+		b.pauseOverflow = nil
 		b.posHashes = nil
 		b.posRecIdxs = nil
 		b.dateSlots = nil
 		b.undecidedRecs = nil
 		return &ShapeBucketIndex{
 			Complete:  false,
-			Truncated: truncated,
+			Truncated: truncated || b.truncated,
+			estBytes:  0,
 		}
 	}
 
-	// Condition (b) + UUID view safety: retroactively downgrade any position
-	// that saw a UUID/ID token when uuidSafeNow() became false mid-cohort.
+	// Empty complete scan: cacheable Complete=true, NumRecs=0 marker.
+	if len(b.recs) == 0 {
+		b.nameSlab.Reset()
+		return &ShapeBucketIndex{
+			Complete:           true,
+			Truncated:          false,
+			AllAnswersHaveData: true,
+			AllEchoID:          true,
+			UUIDSafeInView:     b.uuidSafeNow(),
+			NumRecs:            0,
+			estBytes:           0,
+		}
+	}
+
+	// Retroactively downgrade any position that saw a UUID/ID token when
+	// uuidSafeNow() became false mid-cohort, while keeping posPreferUUID[p]=true
+	// and preserving its sorted hashes for recorded-UUID narrowing.
 	uuidSafe := b.uuidSafeNow()
-	if !uuidSafe {
-		for p := 0; p < b.numSlots; p++ {
-			if b.posSawUUID[p] && !b.posUnsafe[p] {
+	for p := 0; p < b.numSlots; p++ {
+		if b.posSawUUID[p] && !b.posNonUUIDUnsafe[p] && !b.posDroppedForSize[p] && !b.posIsDate[p] {
+			b.posPreferUUID[p] = true
+			if !uuidSafe {
 				b.posUnsafe[p] = true
-				b.posHashes[p] = nil
-				b.posRecIdxs[p] = nil
 			}
 		}
+	}
+
+	// Final budget check before sorting: shed any remaining low-cardinality
+	// positions if needed to stay strictly within maxBytes.
+	if b.projectedBytes() > b.maxBytes && !b.dropLowestDistinctPositionsToFit() {
+		return b.finalize(false, true)
 	}
 
 	posIndexes := make([]shapeBucketPosIndex, b.numSlots)
@@ -499,9 +965,13 @@ func (b *shapeBucketBuilder) finalize(complete, truncated bool) *ShapeBucketInde
 	finalBytes += int64(len(nameSlab))
 	finalBytes += int64(len(b.recs)) * 24
 	finalBytes += int64(len(b.undecidedRecs)) * 4
+	if len(b.pauseOverflow) > 0 {
+		finalBytes += int64(len(b.pauseOverflow)) * 16
+	}
 
 	for p := 0; p < b.numSlots; p++ {
-		if b.posUnsafe[p] || len(b.posHashes[p]) == 0 {
+		keepHashes := !b.posUnsafe[p] || b.posPreferUUID[p]
+		if !keepHashes || b.posIsDate[p] || len(b.posHashes[p]) == 0 {
 			b.posHashes[p] = nil
 			b.posRecIdxs[p] = nil
 			continue
@@ -561,18 +1031,38 @@ func (b *shapeBucketBuilder) finalize(complete, truncated bool) *ShapeBucketInde
 		recs = cp
 	}
 
+	var posPreferUUID []bool
+	for _, v := range b.posPreferUUID {
+		if v {
+			posPreferUUID = b.posPreferUUID
+			break
+		}
+	}
+	var posDroppedForSize []bool
+	for _, v := range b.posDroppedForSize {
+		if v {
+			posDroppedForSize = b.posDroppedForSize
+			break
+		}
+	}
+
 	return &ShapeBucketIndex{
 		Complete:           true,
 		Truncated:          false,
 		HasVariableArity:   b.varArity,
 		AllAnswersHaveData: b.allHasData,
+		AllEchoID:          b.allEchoID,
+		HasOwnedByOpenTest: b.hasOwnedByOpen,
 		UUIDSafeInView:     uuidSafe,
 		NumSlots:           b.numSlots,
 		NumRecs:            len(recs),
 		baseUnixSec:        b.baseUnix,
 		nameSlab:           nameSlab,
 		recs:               recs,
+		pauseOverflow:      b.pauseOverflow,
 		posUnsafe:          b.posUnsafe,
+		posPreferUUID:      posPreferUUID,
+		posDroppedForSize:  posDroppedForSize,
 		posIsDate:          b.posIsDate,
 		posCaseInsensitive: posCaseInsensitive,
 		posIndexes:         posIndexes,
@@ -681,165 +1171,273 @@ func clipParsedDates(s []ShapeBucketParsedDate) []ShapeBucketParsedDate {
 	return cp
 }
 
-// GetOrBuildShapeBucketIndex builds (once per store snapshot + view + shape via
-// RunSharedPreparedShapeScan) or returns the cached *ShapeBucketIndex.
+func runShapeBucketBuildPass(
+	ctx context.Context,
+	db, base MockMemDb,
+	cfg ShapeBucketConfig,
+	maxBytes int64,
+) (*ShapeBucketIndex, bool, error) {
+	if cfg.Stats != nil {
+		cfg.Stats.Builds.Add(1)
+	}
+	builder := newShapeBucketBuilder(base, cfg.IsWrite, cfg.UUIDUnsafeInView, maxBytes)
+	revBefore, hasRevBefore := OutsidePoolRevision(base, cfg.Kind)
+
+	sawNilMock := false
+	truncated := false
+	visitMock := func(m *models.Mock) bool {
+		if ctx != nil && ctx.Err() != nil {
+			return false
+		}
+		if m == nil {
+			sawNilMock = true
+			return false
+		}
+		if cfg.IsHidden != nil && cfg.IsHidden(m) {
+			return true
+		}
+		if m.Name != "" && builder.hasSeenName(m.Name) {
+			return true
+		}
+		if !builder.add(m, cfg.Extract(m)) {
+			truncated = true
+			return false
+		}
+		return true
+	}
+
+	if err := cfg.Stream(ctx, visitMock); err != nil {
+		_ = builder.finalize(false, false)
+		return nil, false, err
+	}
+	if ctx != nil && ctx.Err() != nil {
+		_ = builder.finalize(false, false)
+		return nil, false, ctx.Err()
+	}
+	if sawNilMock {
+		_ = builder.finalize(false, false)
+		return &ShapeBucketIndex{Complete: false}, false, nil
+	}
+	if truncated || builder.truncated {
+		return builder.finalize(false, true), true, nil
+	}
+
+	// If an off-heap recording moved into memory during Stream
+	// (OutsidePoolRevision advanced), catch up any unseen resident recording
+	// before finalizing so no recording can fall between disk and memory.
+	if revAfter, hasRevAfter := OutsidePoolRevision(base, cfg.Kind); hasRevBefore && hasRevAfter && revAfter != revBefore {
+		catchupFn := cfg.StreamResident
+		if catchupFn == nil {
+			catchupFn = cfg.Stream
+		}
+		if err := catchupFn(ctx, visitMock); err != nil {
+			_ = builder.finalize(false, false)
+			return nil, false, err
+		}
+		if ctx != nil && ctx.Err() != nil {
+			_ = builder.finalize(false, false)
+			return nil, false, ctx.Err()
+		}
+		if sawNilMock {
+			_ = builder.finalize(false, false)
+			return &ShapeBucketIndex{Complete: false}, false, nil
+		}
+		if truncated || builder.truncated {
+			return builder.finalize(false, true), true, nil
+		}
+	}
+
+	return builder.finalize(true, false), true, nil
+}
+
+// GetOrBuildShapeBucketIndex builds (once per staging + shape via store-level
+// singleflight) or returns the cached immutable *ShapeBucketIndex.
 //
 // Guarantees:
-//   - Zero changes to shape_scan_cache.go; inherits its 4 MiB bucket cap,
-//     16 MiB store-wide cap, 4-leader cap, singleflight, restage invalidation,
-//     and FIFO eviction automatically.
-//   - Always sets UseStructuralOutsideRevision=true so AdmitWindowMock never
-//     invalidates the warm bucket index.
-//   - Zero pointer addresses and zero live values in the cache key.
-//   - Truncated / over-limit indexes ALWAYS return Complete=false, Truncated=true
-//     and never cause a false refusal.
+//   - Keyed ONLY by staging (RecordedSetGen, MockRulesGeneration, Kind,
+//     SubKind, Shape, extract flags): test open/close, pause changes,
+//     EnsureWindowCohort, evictions, admits, and message deliveries NEVER wipe
+//     or invalidate the warm staging index.
+//   - OwnRepeat(db) and outside-guard bypass (ExactMatchingSuppressed /
+//     StrictMockWindowOptedOut) neither read nor populate the staging cache.
+//   - 8 MiB per index inside 16 MiB store-wide cap (including Layer-2 rank
+//     lists); near 8 MiB, drops lowest-distinct-value positions first so the
+//     index stays Complete.
+//   - Truncated and empty complete markers occupy 64 B (never 4-8 MiB).
+//   - At most 4 concurrent distinct-shape builds per store (independent of
+//     AcquireShapeScanStreamSlot); freed automatically on restage.
 func GetOrBuildShapeBucketIndex(ctx context.Context, db MockMemDb, cfg ShapeBucketConfig) (*ShapeBucketIndex, bool, error) {
 	if db == nil || cfg.Kind == "" || cfg.Shape == "" || cfg.Stream == nil || cfg.Extract == nil {
 		return &ShapeBucketIndex{Complete: false}, false, nil
 	}
-	lim := cfg.Limits
-	lim.UseStructuralOutsideRevision = true
+	base := unwrapShapeScanBase(db)
+	if base == nil {
+		base = db
+	}
+	if shapeBucketBypassedOn(db, base) {
+		return &ShapeBucketIndex{Complete: false}, false, nil
+	}
+	maxBytes, maxTotalBytes, maxBuckets := shapeBucketNormalizedLimits(cfg.Limits)
 
-	subKind := shapeBucketSubKindBase + (cfg.SubKind % 55)
-	key := ShapeScanKey{
-		Kind:    cfg.Kind,
-		SubKind: subKind,
-		Shape:   shapeBucketViewShapeKey(db, cfg),
+	st := getShapeBucketStore(base)
+	if st == nil {
+		idx, _, err := runShapeBucketBuildPass(ctx, db, base, cfg, maxBytes)
+		return idx, false, err
 	}
 
-	type bucketSummary struct {
-		idx *ShapeBucketIndex
-	}
+	shapeHash := shapeBucketStagingShapeHash(cfg)
 
-	var (
-		leaderBuilt   bool
-		leaderBuilder *shapeBucketBuilder
-		builtIdx      *ShapeBucketIndex
-		finalized     bool
-	)
-	sentinelMock := &models.Mock{}
-
-	streamFn := func(bctx context.Context, visit func(name string, load func() (*models.Mock, error)) bool) error {
-		leaderBuilt = true
-		if cfg.Stats != nil {
-			cfg.Stats.Builds.Add(1)
+	for attempt := 0; attempt <= shapeBucketMaxWaitRetries; attempt++ {
+		recGen, hasRec := RecordedSetGenOf(base)
+		if !hasRec || recGen == 0 || !KeptGeneration(recGen) {
+			idx, _, err := runShapeBucketBuildPass(ctx, db, base, cfg, maxBytes)
+			return idx, false, err
 		}
-		leaderBuilder = newShapeBucketBuilder(db, cfg.IsWrite, cfg.UUIDUnsafeInView)
-		batchCount := 0
-		sawRawMocks := 0
-		truncated := false
-
-		emitChunk := func() bool {
-			if truncated {
-				return false
-			}
-			if !visit("", func() (*models.Mock, error) { return sentinelMock, nil }) {
-				truncated = true
-				return false
-			}
-			return true
+		rulesGen := models.MockRulesGeneration()
+		key := shapeBucketStoreKey{
+			recGen:    recGen,
+			rulesGen:  rulesGen,
+			kind:      cfg.Kind,
+			subKind:   cfg.SubKind,
+			shapeHash: shapeHash,
 		}
 
-		streamErr := cfg.Stream(bctx, func(m *models.Mock) bool {
-			if bctx != nil && bctx.Err() != nil {
-				return false
+		st.mu.Lock()
+		st.syncStagingLocked(recGen, rulesGen)
+		if e, ok := st.entries[key]; ok && e != nil && e.idx != nil {
+			idx := e.idx
+			st.mu.Unlock()
+			if cfg.Stats != nil {
+				cfg.Stats.CacheHits.Add(1)
 			}
-			if m == nil {
-				return true
+			return idx, true, nil
+		}
+		if call, ok := st.inFlight[key]; ok {
+			st.mu.Unlock()
+			if cfg.Stats != nil {
+				cfg.Stats.SingleflightWaits.Add(1)
 			}
-			sawRawMocks++
-			if cfg.IsHidden != nil && cfg.IsHidden(m) {
-				return true
-			}
-			leaderBuilder.add(m, cfg.Extract(m))
-			batchCount++
-			if batchCount >= shapeBucketEmitBatchSize {
-				batchCount = 0
-				if !emitChunk() {
-					return false
+			if ctx != nil {
+				select {
+				case <-call.done:
+				case <-ctx.Done():
+					return nil, false, ctx.Err()
 				}
+			} else {
+				<-call.done
 			}
-			return true
-		})
-		if streamErr != nil {
-			return streamErr
-		}
-		if bctx != nil && bctx.Err() != nil {
-			return bctx.Err()
-		}
-		if truncated {
-			// Drop all mutable build buffers immediately; never publish or
-			// retain a multi-MiB zombie index when over the byte limit.
-			_ = leaderBuilder.finalize(false, true)
-			builtIdx = nil
-			finalized = true
-			return nil
-		}
-		// Always emit one finalizing chunk when sawRawMocks > 0 (even when
-		// len(recs) is a multiple of 256 or all raw mocks were hidden in this
-		// view) so foldFn attaches the immutable *ShapeBucketIndex to summary
-		// ONLY if the final byte delta fits inside MaxBytes. When sawRawMocks
-		// == 0 (unloaded/empty store), emit nothing so RunSharedPreparedShapeScan
-		// never caches "nothing found".
-		if sawRawMocks > 0 {
-			builtIdx = leaderBuilder.finalize(true, false)
-			finalized = true
-			if !emitChunk() {
-				builtIdx = nil
+			if call.ok && call.idx != nil {
+				if cfg.Stats != nil {
+					cfg.Stats.CacheHits.Add(1)
+				}
+				return call.idx, true, nil
 			}
+			if ctx != nil && ctx.Err() != nil {
+				return nil, false, ctx.Err()
+			}
+			continue
 		}
-		return nil
+
+		call := &shapeBucketInFlight{done: make(chan struct{})}
+		st.inFlight[key] = call
+		st.mu.Unlock()
+
+		// Acquire one of the 4 build slots outside st.mu.
+		var acquired bool
+		if ctx != nil {
+			select {
+			case st.buildSem <- struct{}{}:
+				acquired = true
+			case <-ctx.Done():
+				st.mu.Lock()
+				if st.inFlight[key] == call {
+					delete(st.inFlight, key)
+				}
+				st.mu.Unlock()
+				close(call.done)
+				return nil, false, ctx.Err()
+			}
+		} else {
+			st.buildSem <- struct{}{}
+			acquired = true
+		}
+
+		var (
+			idx       *ShapeBucketIndex
+			cacheable bool
+			buildErr  error
+		)
+		func() {
+			defer func() {
+				if acquired {
+					<-st.buildSem
+				}
+				st.mu.Lock()
+				if st.inFlight[key] == call {
+					delete(st.inFlight, key)
+				}
+				curRecGen, curHasRec := RecordedSetGenOf(base)
+				if buildErr == nil && idx != nil && cacheable &&
+					curHasRec && curRecGen == recGen &&
+					models.MockRulesGeneration() == rulesGen {
+					st.syncStagingLocked(recGen, rulesGen)
+					st.storeEntryLocked(key, idx, maxBuckets, maxTotalBytes)
+					call.idx = idx
+					call.ok = true
+				} else if buildErr != nil {
+					call.err = buildErr
+				}
+				st.mu.Unlock()
+				close(call.done)
+			}()
+			idx, cacheable, buildErr = runShapeBucketBuildPass(ctx, db, base, cfg, maxBytes)
+		}()
+
+		if buildErr != nil {
+			return nil, false, buildErr
+		}
+		if idx == nil {
+			return &ShapeBucketIndex{Complete: false}, false, nil
+		}
+		return idx, false, nil
 	}
 
-	prepareFn := func(_ *models.Mock) (struct{}, int64, bool) {
-		if leaderBuilder == nil {
-			return struct{}{}, minShapeScanItemBytes, true
+	// Exhausted wait retries after repeated leader cancellations/errors: run one
+	// bounded build pass directly under the 4-build semaphore without hanging.
+	if ctx != nil {
+		select {
+		case st.buildSem <- struct{}{}:
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
 		}
-		if finalized && builtIdx != nil {
-			rem := builtIdx.estBytes - leaderBuilder.accountedBytes
-			if rem < minShapeScanItemBytes {
-				rem = minShapeScanItemBytes
-			}
-			leaderBuilder.accountedBytes += rem
-			return struct{}{}, rem, true
-		}
-		return struct{}{}, leaderBuilder.flushDeltaBytes(), true
+	} else {
+		st.buildSem <- struct{}{}
 	}
-
-	foldFn := func(summary *bucketSummary, _ struct{}, _ int64) {
-		if builtIdx != nil {
-			summary.idx = builtIdx
-		}
-	}
-
-	res, fromCache, err := RunSharedPreparedShapeScan[struct{}, bucketSummary](
-		ctx, db, key, lim, streamFn, prepareFn, foldFn,
-	)
+	defer func() { <-st.buildSem }()
+	idx, _, err := runShapeBucketBuildPass(ctx, db, base, cfg, maxBytes)
 	if err != nil {
 		return nil, false, err
 	}
-	if fromCache && !leaderBuilt && cfg.Stats != nil {
-		cfg.Stats.CacheHits.Add(1)
+	if idx == nil {
+		return &ShapeBucketIndex{Complete: false}, false, nil
 	}
-	// Build-then-publish immutability: NEVER mutate res.Summary.idx after
-	// RunSharedPreparedShapeScan returns. Any truncated or incomplete result
-	// returns a fresh zero-footprint marker so concurrent readers never race
-	// on Complete/Truncated and a cut index is never treated as complete.
-	if !res.Complete || res.Truncated {
-		return &ShapeBucketIndex{Complete: false, Truncated: res.Truncated}, fromCache, nil
-	}
-	if res.Summary.idx == nil {
-		return &ShapeBucketIndex{Complete: false}, fromCache, nil
-	}
-	return res.Summary.idx, fromCache, nil
+	return idx, false, nil
 }
 
-// HydrateWindowMockByName loads ONLY the single recording targetName from the
-// off-heap cohort keys using StreamWindowOffHeapCohortPartitioned's pre-decode
-// deferName predicate (decoding 0 other recordings). Returns (nil, nil) when
-// targetName is not found off-heap.
+// HydrateWindowMockByName loads ONLY the single recording targetName in O(1):
+// when db implements WindowMockByNameLoader (MockManager, heldScope,
+// scopedMockDb), it checks resident memory first and then performs one
+// LookupEntryMetaByName lookup on disk (respecting view visibility without
+// walking the cohort metadata). Falls back to StreamWindowOffHeapCohortPartitioned
+// only for test doubles that do not implement WindowMockByNameLoader.
 func HydrateWindowMockByName(db MockMemDb, kind models.Kind, keys []string, targetName string) (*models.Mock, error) {
-	if db == nil || kind == "" || len(keys) == 0 || targetName == "" {
+	if db == nil || kind == "" || targetName == "" {
+		return nil, nil
+	}
+	if mk, supported, err := LoadWindowMockByName(db, kind, targetName); supported {
+		return mk, err
+	}
+	if len(keys) == 0 {
 		return nil, nil
 	}
 	var found *models.Mock

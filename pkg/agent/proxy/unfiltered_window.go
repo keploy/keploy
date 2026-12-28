@@ -2487,6 +2487,85 @@ func (w *UnfilteredWindow) Stats() UnfilteredWindowStats {
 	}
 }
 
+// loadByNameIn resolves a single off-heap recording by exact name in O(1) via
+// w.store.LookupEntryMetaByName without scanning the cohort metadata, applying
+// the same overlay, stamping, and view visibility checks as streaming.
+func (w *UnfilteredWindow) loadByNameIn(m *MockManager, v *exactView, kind models.Kind, name string) (*models.Mock, error) {
+	if w == nil || w.store == nil || name == "" || !w.published.Load() {
+		return nil, nil
+	}
+	if v != nil && v.test != "" && !visibleInOpenTest(v, name) {
+		return nil, nil
+	}
+	w.mu.Lock()
+	if w.replacedNames[name] {
+		w.mu.Unlock()
+		return nil, nil
+	}
+	var postServe *models.Mock
+	if ov, ok := w.overlay[name]; ok {
+		if ov.deleted {
+			w.mu.Unlock()
+			return nil, nil
+		}
+		if ov.postServe != nil {
+			postServe = ov.postServe
+		}
+	}
+	applyMapping := w.applyMapping
+	tsStart, tsEnd, tsFirstStart, tsStrict := w.tsStart, w.tsEnd, w.tsFirstStart, w.stagedTsStrict
+	var mapped bool
+	if applyMapping {
+		mapped = w.currentMapping[name]
+	}
+	w.mu.Unlock()
+
+	if postServe != nil {
+		if kind != "" && postServe.Kind != kind {
+			return nil, nil
+		}
+		if v != nil && v.test != "" && !v.showsStaticTo(postServe, true) {
+			return nil, nil
+		}
+		if v != nil && !v.isReusableWorkerMock(postServe) && v.isLaterPauseAtAppStart(postServe) {
+			return nil, nil
+		}
+		return postServe, nil
+	}
+
+	setGen := m.setGen.Load()
+	meta, ok, err := w.store.LookupEntryMetaByName(name)
+	if err != nil || !ok {
+		return nil, err
+	}
+	if meta.Kind != "" && kind != "" && meta.Kind != kind {
+		return nil, nil
+	}
+	mk, err := w.store.DecodeOffHeapMeta(meta)
+	if err != nil || mk == nil {
+		return nil, err
+	}
+	if kind != "" && mk.Kind != kind {
+		return nil, nil
+	}
+	if meta.GlobalIdx >= 0 {
+		var singleMap map[string]bool
+		if applyMapping && mapped {
+			singleMap = map[string]bool{name: true}
+		}
+		if !w.stampKeyAndFilterLocked(mk, meta.GlobalIdx, meta.PreSetSortOrder, setGen, applyMapping, singleMap, tsStart, tsEnd, tsFirstStart, tsStrict) {
+			return nil, nil
+		}
+	}
+	if v != nil && v.test != "" && !v.showsStaticTo(mk, true) {
+		return nil, nil
+	}
+	if v != nil && !v.isReusableWorkerMock(mk) && v.isLaterPauseAtAppStart(mk) {
+		return nil, nil
+	}
+	return mk, nil
+}
+
 // walkMergedUnfiltered performs the two-pointer merge walk of resident
 // m.unfiltered entries and off-heap unfilteredDisk entries in exact tree order
 // (SortOrder, ID), skipping overlay-deleted and already-resident entries.

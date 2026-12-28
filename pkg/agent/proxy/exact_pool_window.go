@@ -1679,6 +1679,44 @@ func (w *ExactPoolWindow) streamOffHeapCohortIdxs(
 	return false, nil
 }
 
+// loadByNameIn resolves a single off-heap recording by exact name in O(1) via
+// w.store.LookupEntryMetaByName without scanning the cohort metadata, applying
+// the same view visibility and stamping checks as streaming.
+func (w *ExactPoolWindow) loadByNameIn(m *MockManager, v *exactView, kind models.Kind, name string) (*models.Mock, error) {
+	if w == nil || w.store == nil || name == "" || !w.isActiveFor(m) {
+		return nil, nil
+	}
+	if v != nil && v.test != "" && !visibleInOpenTest(v, name) {
+		return nil, nil
+	}
+	pkg.UpdateSortCounterIfHigher(w.maxFullSortOrder)
+	setGen := m.setGen.Load()
+	meta, ok, err := w.store.LookupEntryMetaByName(name)
+	if err != nil || !ok {
+		return nil, err
+	}
+	if (meta.Kind != "" && kind != "" && meta.Kind != kind) || !w.hasPoolEntry(meta.Name, meta.PlaceTsNano) {
+		return nil, nil
+	}
+	mk, err := w.store.DecodeOffHeapMeta(meta)
+	if err != nil || mk == nil {
+		return nil, err
+	}
+	if kind != "" && mk.Kind != kind {
+		return nil, nil
+	}
+	if v != nil && v.test != "" && !v.showsStaticTo(mk, true) {
+		return nil, nil
+	}
+	if v != nil && !v.isReusableWorkerMock(mk) && v.isLaterPauseAtAppStart(mk) {
+		return nil, nil
+	}
+	if meta.GlobalIdx >= 0 {
+		stampPoolWindowMock(mk, meta.GlobalIdx, setGen)
+	}
+	return mk, nil
+}
+
 // AdmitServedMock inserts one giant-cohort served mock into m.startup so
 // consume and tracking match normal resident mocks.
 func (w *ExactPoolWindow) AdmitServedMock(m *MockManager, mk *models.Mock) error {
