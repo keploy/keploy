@@ -169,6 +169,9 @@ func (v *exactView) standInsLocked() []*models.Mock {
 			out = append(out, v.owned[i])
 		}
 	}
+	if len(out) > 0 {
+		v.ownedRev.Add(1)
+	}
 	return out
 }
 

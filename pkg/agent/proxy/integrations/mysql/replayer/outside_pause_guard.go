@@ -767,43 +767,50 @@ func mysqlClassifyOutsideSlotDiff(
 	if mysqlOutsideSlotIsListOrderOnly(ctx, rv, lv) {
 		return integrations.OutsideWriteDiff{ListOrderOnly: true}, true
 	}
-	if !isWrite && slotRole == mysqlSlotRoleFilter && hasRowKey {
+	if isWrite && dynamicval.IsWeekdayCalendarPair(colName, rv, lv) {
+		return integrations.OutsideWriteDiff{}, false
+	}
+	if !isWrite && slotRole == mysqlSlotRoleFilter && hasRowKey && !dynamicval.IsWeekdayCalendarPair(colName, rv, lv) {
 		return integrations.OutsideWriteDiff{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}, true
 	}
 	if isMySQLPlainNonDateInt(rv) && isMySQLPlainNonDateInt(lv) && !obsChanging {
-		if cOpts.IsInboundPair != nil && cOpts.IsInboundPair(rv, lv) {
-			return integrations.OutsideWriteDiff{}, false
-		}
-		if isWrite {
-			if slotRole == mysqlSlotRoleRowKey && (!isInsert || inOpenTest) {
+		if !isWrite && dynamicval.IsWeekdayCalendarPair(colName, rv, lv) {
+			// Yield weekday integer columns on reads to SameClockDistance below.
+		} else {
+			if cOpts.IsInboundPair != nil && cOpts.IsInboundPair(rv, lv) {
 				return integrations.OutsideWriteDiff{}, false
 			}
-			if mysqlMockIsPlainOKNoData(m) {
-				// No-data plain-OK write (LastInsertID == 0): only allow a
-				// differing plain integer when it is an explicitly named
-				// non-row-key heartbeat counter, NOTHING else non-clock
-				// changed, and a clock timestamp moved alongside a fixed
-				// non-clock anchor. Business amounts and 3rd changed values
-				// beside UUID+date are always refused.
-				heartbeatCounter := hasClockSlot &&
-					hasSingleNonClockDiff &&
-					slotRole != mysqlSlotRoleRowKey && !isMySQLRowKeyColumnName(colName) &&
-					isMySQLHeartbeatCounterColumnName(colName) &&
-					((!isInsert && hasRowKey) || (isInsert && hasClockAnchor))
-				if !heartbeatCounter {
+			if isWrite {
+				if slotRole == mysqlSlotRoleRowKey && (!isInsert || inOpenTest) {
+					return integrations.OutsideWriteDiff{}, false
+				}
+				if mysqlMockIsPlainOKNoData(m) {
+					// No-data plain-OK write (LastInsertID == 0): only allow a
+					// differing plain integer when it is an explicitly named
+					// non-row-key heartbeat counter, NOTHING else non-clock
+					// changed, and a clock timestamp moved alongside a fixed
+					// non-clock anchor. Business amounts and 3rd changed values
+					// beside UUID+date are always refused.
+					heartbeatCounter := hasClockSlot &&
+						hasSingleNonClockDiff &&
+						slotRole != mysqlSlotRoleRowKey && !isMySQLRowKeyColumnName(colName) &&
+						isMySQLHeartbeatCounterColumnName(colName) &&
+						((!isInsert && hasRowKey) || (isInsert && hasClockAnchor))
+					if !heartbeatCounter {
+						return integrations.OutsideWriteDiff{}, false
+					}
+					return integrations.OutsideWriteDiff{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindID}, true
+				}
+				if inOpenTest && (!allowOpenPlainInt || slotVaries == nil || !slotVaries()) {
 					return integrations.OutsideWriteDiff{}, false
 				}
 				return integrations.OutsideWriteDiff{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindID}, true
 			}
-			if inOpenTest && (!allowOpenPlainInt || slotVaries == nil || !slotVaries()) {
-				return integrations.OutsideWriteDiff{}, false
+			if allowSingle && singleSlot != nil && singleSlot() {
+				return integrations.OutsideWriteDiff{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindID}, true
 			}
-			return integrations.OutsideWriteDiff{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindID}, true
+			return integrations.OutsideWriteDiff{}, false
 		}
-		if allowSingle && singleSlot != nil && singleSlot() {
-			return integrations.OutsideWriteDiff{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindID}, true
-		}
-		return integrations.OutsideWriteDiff{}, false
 	}
 	if (looksLikeMySQLUUID36(rv) && looksLikeMySQLUUID36(lv)) ||
 		(isWrite && looksLikeMySQLRawBinary16(rv) && looksLikeMySQLRawBinary16(lv)) {
@@ -839,6 +846,11 @@ func mysqlClassifyOutsideSlotDiff(
 			return integrations.OutsideWriteDiff{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}, true
 		}
 		return integrations.OutsideWriteDiff{}, false
+	}
+	if !isWrite && !cOpts.Now.IsZero() && !cOpts.RecordedAt.IsZero() &&
+		dynamicval.IsWeekdayCalendarPair(colName, rv, lv) &&
+		dynamicval.SameClockDistance(rv, lv, cOpts) {
+		return integrations.OutsideWriteDiff{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}, true
 	}
 	var tr mysqlUnclearTracker
 	v, _ := evaluateMySQLCompoundOrIdentPairWithMode(ctx, colName, rv, lv, cOpts, false, false, &tr, nil)
