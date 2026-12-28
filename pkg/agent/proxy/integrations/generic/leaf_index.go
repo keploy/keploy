@@ -119,7 +119,7 @@ func isTier1UnclearFitProvablyUnbeatable(
 		return false
 	}
 	// Unconditional date safety plus same UTC calendar day when live has a date.
-	if f.missedInboundDate || f.missedSameClockDist || f.diffBareDateCount != 0 {
+	if f.missedInboundDate || f.missedSameClockDist || f.dateZoneRank != dynamicval.DateZoneRankKnownZone || f.diffBareDateCount != 0 {
 		return false
 	}
 	if liveHasClockDate && !isSameCalendarDayUTC(f.recordedAt, now) {
