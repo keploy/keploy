@@ -5347,7 +5347,7 @@ func (m *MockManager) ReleaseExactTest(test string, notBefore time.Time) {
 		r.bump("test request released")
 	}
 	r.mu.Unlock()
-	if reclaimedDelivery {
+	if reclaimedDelivery || len(reclaimed) > 0 {
 		m.bumpOutsidePoolRevision()
 	}
 	if len(reclaimed) > 0 {

@@ -337,6 +337,50 @@ func StreamWindowOffHeapCohort(db MockMemDb, kind models.Kind, keys []string, ch
 	})
 }
 
+// WindowMockByNameLoader is an optional capability implemented by MockManager,
+// heldScope, and scopedMockDb to resolve one visible recording by (kind, name)
+// in O(1) -- checking resident memory first and then performing a single
+// LookupEntryMetaByName disk lookup without scanning the cohort metadata.
+type WindowMockByNameLoader interface {
+	LoadWindowMockByName(kind models.Kind, name string) (*models.Mock, error)
+}
+
+// LoadWindowMockByName resolves one visible recording of kind by exact name in
+// O(1) when db (or its unwrapped base) implements WindowMockByNameLoader.
+// Returns (mock, supported, err).
+func LoadWindowMockByName(db MockMemDb, kind models.Kind, name string) (*models.Mock, bool, error) {
+	if db == nil || kind == "" || name == "" {
+		return nil, false, nil
+	}
+	if l, ok := db.(WindowMockByNameLoader); ok {
+		mk, err := l.LoadWindowMockByName(kind, name)
+		return mk, true, err
+	}
+	type baseProvider interface{ BaseMockDb() MockMemDb }
+	seen := make(map[MockMemDb]struct{}, 4)
+	cur := db
+	for cur != nil {
+		if _, dup := seen[cur]; dup {
+			break
+		}
+		seen[cur] = struct{}{}
+		bp, ok := cur.(baseProvider)
+		if !ok {
+			break
+		}
+		next := bp.BaseMockDb()
+		if next == nil || next == cur {
+			break
+		}
+		if l, ok := next.(WindowMockByNameLoader); ok {
+			mk, err := l.LoadWindowMockByName(kind, name)
+			return mk, true, err
+		}
+		cur = next
+	}
+	return nil, false, nil
+}
+
 // WindowOffHeapPartitionedStreamer is an optional extension of WindowBackstop
 // implemented by MockManager to stream a deferred giant cohort in two
 // single-decode phases: first off-heap mocks whose name does not satisfy

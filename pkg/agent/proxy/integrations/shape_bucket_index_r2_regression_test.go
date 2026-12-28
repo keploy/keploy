@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/models"
 )
 
@@ -308,6 +309,14 @@ func TestShapeBucketIndex_ConcurrencyImmutabilityCaseAndSize(t *testing.T) {
 
 	t.Run("cond_d_and_e_12k_and_30k_200char_emails_memory_and_restage_free", func(t *testing.T) {
 		longPrefix := strings.Repeat("a", 180)
+		alphaTag := func(n int) string {
+			var b [5]byte
+			for i := 4; i >= 0; i-- {
+				b[i] = byte('a' + (n % 26))
+				n /= 26
+			}
+			return string(b[:])
+		}
 		for _, count := range []int{12000, 30000} {
 			t.Run(fmt.Sprintf("n=%d", count), func(t *testing.T) {
 				mocks := make([]*models.Mock, count)
@@ -318,7 +327,7 @@ func TestShapeBucketIndex_ConcurrencyImmutabilityCaseAndSize(t *testing.T) {
 						Kind: models.PostgresV3,
 						Spec: models.MockSpec{ReqTimestampMock: baseTime.Add(time.Duration(i) * time.Millisecond)},
 					}
-					emails[i] = fmt.Sprintf("%s-%05d@example.com", longPrefix, i)
+					emails[i] = longPrefix + alphaTag(i) + "@example.com"
 				}
 				db := newMemtwoBucketTestDB()
 				stats := &ShapeBucketStats{}
@@ -365,9 +374,13 @@ func TestShapeBucketIndex_ConcurrencyImmutabilityCaseAndSize(t *testing.T) {
 						}
 						builtRef.Store(idx)
 						q := idx.Query([]ShapeBucketSlot{
-							{FieldName: "email", Value: fmt.Sprintf("%s-missing-%05d@example.com", longPrefix, id), Class: ShapeBucketSlotPlain},
+							{FieldName: "email", Value: longPrefix + "miss" + alphaTag(id) + "@example.com", Class: ShapeBucketSlotPlain},
 							{FieldName: "day", Value: "2026-12-26", Class: ShapeBucketSlotDate},
-						}, ShapeBucketQueryOpts{Now: baseTime.Add(24 * time.Hour), AppZone: time.UTC})
+						}, ShapeBucketQueryOpts{
+							Now:           baseTime.Add(24 * time.Hour),
+							AppZone:       time.UTC,
+							RefuseUnclear: ShapeBucketRefuseUnclearOnlyWithChangedDate,
+						})
 						if !q.NeverRecorded {
 							t.Errorf("caller %d expected NeverRecorded=true, got %+v", id, q)
 						}
@@ -452,14 +465,20 @@ func TestShapeBucketIndex_RejectDateMismatchKeepUnspentAndFA(t *testing.T) {
 		}
 		liveSlots := []ShapeBucketSlot{{FieldName: "day", Value: "2020-01-01", Class: ShapeBucketSlotDate}}
 		opts := ShapeBucketQueryOpts{
-			Now:                now,
-			AppZone:            time.UTC,
-			RejectDateMismatch: true,
-			Stats:              stats,
+			Now:     now,
+			AppZone: time.UTC,
+			Stats:   stats,
 		}
 		q := idx.Query(liveSlots, opts)
 		if !q.GiantBucket {
 			t.Fatalf("expected GiantBucket=true, got %+v", q)
+		}
+
+		// With IsKnownValue proving 2020-01-01 is a known static date, the shared
+		// judge returns VerdictDifferent (asked once per distinct date) -> 0 loads!
+		optsKnown := opts
+		optsKnown.BaseDynamicOpts = dynamicval.Options{
+			IsKnownValue: func(v string) bool { return v == "2020-01-01" },
 		}
 
 		var loads atomic.Int64
@@ -468,20 +487,20 @@ func TestShapeBucketIndex_RejectDateMismatchKeepUnspentAndFA(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				won, _, cErr := idx.ClaimNextOrdered(ctx, q.BucketSig, liveSlots, opts, nil,
+				won, _, cErr := idx.ClaimNextOrdered(ctx, q.BucketSig, liveSlots, optsKnown, nil,
 					func(_ uint32, _ string, _ ShapeBucketRecMeta) (ShapeBucketClaimStatus, error) {
 						loads.Add(1)
 						return ShapeBucketClaimWon, nil
 					})
 				if cErr != nil || won {
-					t.Errorf("impossible date must not match: won=%v err=%v", won, cErr)
+					t.Errorf("known-different date must not match: won=%v err=%v", won, cErr)
 				}
 			}()
 		}
 		wg.Wait()
 
 		if loads.Load() != 0 {
-			t.Fatalf("RejectDateMismatch giant bucket did %d disk loads, want 0", loads.Load())
+			t.Fatalf("shared-judge known-different giant bucket did %d disk loads, want 0", loads.Load())
 		}
 		if stats.Builds.Load() != 1 || stats.RankPasses.Load() != 1 {
 			t.Fatalf("want builds=1 rankPasses=1, got builds=%d rankPasses=%d",
