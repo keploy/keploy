@@ -1163,6 +1163,7 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 		}}
 	}
 
+	dateRankByMock := make(map[*models.Mock]uint8)
 	req := integrations.OutsideChangedCallRequest[*models.Mock]{
 		ShapeKey:    httpOutsideWriteShapeKey(input, live, idVaried),
 		Diffs:       combinedDiffs,
@@ -1173,6 +1174,17 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 		},
 		IsUsed: func(m *models.Mock) bool {
 			return httpIsOutsideWriteMockUsed(mockDb, servedTracker, oneLoginTr, claims, m)
+		},
+		CandidateDiffs: func(m *models.Mock) []integrations.OutsideWriteDiff {
+			if !requestHasClockDateOrTime(input) {
+				return nil
+			}
+			r, ok := dateRankByMock[m]
+			if !ok {
+				r = h.httpMockDateZoneRank(ctx, mockDb, input, live, m, n, now)
+				dateRankByMock[m] = r
+			}
+			return httpOutsideWriteDiffsWithDateRank(combinedDiffs, r)
 		},
 	}
 	fittingOrdered := make([]*models.Mock, 0, len(fittingSet))
@@ -1653,6 +1665,7 @@ func (h *HTTP) filterOutsideChangedWriteCandidatesWithPause(
 	wholeShape := sortMocksRecordedOrder(shapeCands)
 	fittingOrdered := sortMocksRecordedOrder(fittingCands)
 
+	dateRankByMock := make(map[*models.Mock]uint8)
 	req := integrations.OutsideChangedCallRequest[*models.Mock]{
 		ShapeKey:    httpOutsideWriteShapeKey(input, live, idVaried),
 		Diffs:       combinedDiffs,
@@ -1663,6 +1676,17 @@ func (h *HTTP) filterOutsideChangedWriteCandidatesWithPause(
 		},
 		IsUsed: func(m *models.Mock) bool {
 			return httpIsOutsideWriteMockUsed(mockDb, servedTracker, oneLoginTr, claims, m)
+		},
+		CandidateDiffs: func(m *models.Mock) []integrations.OutsideWriteDiff {
+			if !requestHasClockDateOrTime(input) {
+				return nil
+			}
+			r, ok := dateRankByMock[m]
+			if !ok {
+				r = h.httpMockDateZoneRank(ctx, mockDb, input, live, m, n, now)
+				dateRankByMock[m] = r
+			}
+			return httpOutsideWriteDiffsWithDateRank(combinedDiffs, r)
 		},
 	}
 	for attempt := 0; attempt <= len(wholeShape); attempt++ {
@@ -2127,6 +2151,7 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 
 	wholeShape := sortMocksRecordedOrder(routeCands)
 
+	dateRankByMock := make(map[*models.Mock]uint8)
 	req := integrations.OutsideChangedCallRequest[*models.Mock]{
 		ShapeKey:    httpOutsideWriteShapeKey(input, live, idVaried),
 		Diffs:       combinedDiffs,
@@ -2137,6 +2162,17 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 		},
 		IsUsed: func(m *models.Mock) bool {
 			return httpIsOutsideWriteMockUsed(mockDb, servedTracker, oneLoginTr, claims, m)
+		},
+		CandidateDiffs: func(m *models.Mock) []integrations.OutsideWriteDiff {
+			if !requestHasClockDateOrTime(input) {
+				return nil
+			}
+			r, ok := dateRankByMock[m]
+			if !ok {
+				r = h.httpMockDateZoneRank(ctx, mockDb, input, live, m, n, now)
+				dateRankByMock[m] = r
+			}
+			return httpOutsideWriteDiffsWithDateRank(combinedDiffs, r)
 		},
 	}
 	for attempt := 0; attempt <= len(wholeShape); attempt++ {
@@ -2291,8 +2327,9 @@ func (h *HTTP) matchGiantOutsidePause(
 
 	for attempt := 0; attempt < 16; attempt++ {
 		type giantPauseCand struct {
-			mk   *models.Mock
-			fits bool
+			mk       *models.Mock
+			fits     bool
+			dateRank uint8
 		}
 		var (
 			col              *integrations.OutsidePauseCollector[giantPauseCand]
@@ -2428,6 +2465,12 @@ func (h *HTTP) matchGiantOutsidePause(
 							IsUsed: func(x giantPauseCand) bool {
 								return httpIsOutsideWriteMockUsed(mockDb, servedTracker, oneLoginTr, claims, x.mk)
 							},
+							CandidateDiffs: func(x giantPauseCand) []integrations.OutsideWriteDiff {
+								if x.dateRank == integrations.OutsideDateZoneKnown {
+									return nil
+								}
+								return []integrations.OutsideWriteDiff{{DateZoneRank: x.dateRank}}
+							},
 						}
 						if !integrations.OutsideTestView(mockDb) && !isTrackerAheadStore(mockDb) {
 							col = integrations.NewInOpenTestOutsidePauseCollector(mockDb, gReq)
@@ -2455,7 +2498,11 @@ func (h *HTTP) matchGiantOutsidePause(
 						}
 					}
 				}
-				chunkCands = append(chunkCands, giantPauseCand{mk: m, fits: fits})
+				var cDateRank uint8
+				if fits && requestHasClockDateOrTime(input) {
+					cDateRank = h.httpMockDateZoneRank(ctx, mockDb, input, live, m, n, now)
+				}
+				chunkCands = append(chunkCands, giantPauseCand{mk: m, fits: fits, dateRank: cDateRank})
 			}
 			if col != nil {
 				for _, gc := range chunkCands {

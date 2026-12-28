@@ -1174,11 +1174,19 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 			}
 			return nil
 		}
-		if p := pickSorted(tier[:topTierEnd]); p != nil {
+		topSlice := tier[:topTierEnd]
+		if len(topSlice) > 1 && requestHasClockDateOrTime(input) {
+			topSlice = h.stableOrderMocksByDateZoneRank(ctx, mockDb, input, live, n, topSlice, integrations.AppClockNow(mockDb, time.Now()))
+		}
+		if p := pickSorted(topSlice); p != nil {
 			return p
 		}
 		if topTierEnd < len(tier) {
-			return pickSorted(tier[topTierEnd:])
+			restSlice := tier[topTierEnd:]
+			if len(restSlice) > 1 && requestHasClockDateOrTime(input) {
+				restSlice = h.stableOrderMocksByDateZoneRank(ctx, mockDb, input, live, n, restSlice, integrations.AppClockNow(mockDb, time.Now()))
+			}
+			return pickSorted(restSlice)
 		}
 		return nil
 	}

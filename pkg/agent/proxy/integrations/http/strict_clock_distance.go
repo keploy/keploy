@@ -77,6 +77,11 @@ func selectClockPreferredDynamicCandidates(
 		if noMismatch := filter(unclearCands, func(c dynamicMatchCandidate) bool {
 			return !c.hasClockMismatch
 		}); len(noMismatch) > 0 {
+			if exact := filter(noMismatch, func(c dynamicMatchCandidate) bool {
+				return !c.hasTimeDiff || c.allTimeDiffsExactTZ
+			}); len(exact) > 0 {
+				noMismatch = exact
+			}
 			hasClockDate := false
 			for _, c := range noMismatch {
 				if c.hasTimeDiff || c.equalClockDateWrongDist {
