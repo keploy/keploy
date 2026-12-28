@@ -571,8 +571,9 @@ func TestShapeBucketIndex_RejectDateMismatchKeepUnspentAndFA(t *testing.T) {
 		}
 		db := newMemtwoBucketTestDB()
 		cfg := ShapeBucketConfig{
-			Kind:  models.HTTP,
-			Shape: "var-arity-tol",
+			Kind:           models.HTTP,
+			Shape:          "var-arity-tol",
+			UUIDSafeInView: true,
 			Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
 				for _, m := range mocks {
 					if !visit(m) {

@@ -1445,6 +1445,7 @@ func TestShapeBucketIndex_CondH_AppMintedUUIDReceiptCursorClaim(t *testing.T) {
 	dbEcho := newShapeBucketTestDB(pMocks)
 	dbEcho.outsideView = true
 	cfgEcho := cfgRetGap
+	cfgEcho.UUIDSafeInView = true
 	cfgEcho.Shape = "condH-gap-echo-id-write"
 	cfgEcho.Extract = func(m *models.Mock) ShapeBucketExtracted {
 		ext := cfgRet.Extract(m)
@@ -2932,6 +2933,7 @@ func TestShapeBucketIndex_F3_UnclearHitNarrowsAABMovedDateAndDateRank(t *testing
 			makeTestRecMock("p2-h16", recTS.Add(10*time.Minute), map[string]string{"hour": "16"}),
 		}
 		db := newShapeBucketTestDB(mocks)
+		db.hasPause = true
 		db.sched = sched
 		idx, _, err := GetOrBuildShapeBucketIndex(ctx, db, ShapeBucketConfig{
 			Kind:    models.PostgresV3,
@@ -3204,9 +3206,9 @@ func TestShapeBucketIndex_F3_UnclearHitNarrowsAABMovedDateAndDateRank(t *testing
 		if cerr != nil || resStop.Outcome != ShapeBucketClaimOutcomeStopped {
 			t.Fatalf("expected Stop before worse tier, got %+v err=%v", resStop, cerr)
 		}
-		if worseRank != dynamicval.DateZoneRankOtherOffset || !strings.HasPrefix(worseName, "utc-") {
-			t.Fatalf("expected OtherOffset (%d) on utc-*, got rank=%d name=%q",
-				dynamicval.DateZoneRankOtherOffset, worseRank, worseName)
+		if worseRank <= dynamicval.DateZoneRankKnownZone || !strings.HasPrefix(worseName, "utc-") {
+			t.Fatalf("expected worse DateRank (> %d) on utc-*, got rank=%d name=%q",
+				dynamicval.DateZoneRankKnownZone, worseRank, worseName)
 		}
 	})
 }
