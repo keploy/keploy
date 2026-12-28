@@ -2810,6 +2810,187 @@ func lookupOrBuildMySQLExecExactStmtEntry(
 	return entry, true
 }
 
+const maxMySQLSetExactKeyedEntries = 4096
+
+var mysqlSetExactKeyedRangeScans atomic.Int64
+
+// MySQLSetExactKeyedRangeScansForTest returns the monotonic count of
+// RangeRecordedSetByKeys scans performed by mysqlSetExactRecordedMatchForDB.
+func MySQLSetExactKeyedRangeScansForTest() int64 {
+	return mysqlSetExactKeyedRangeScans.Load()
+}
+
+type mysqlSetExactKeyedSlot struct{}
+
+type mysqlSetExactKeyedKey struct {
+	checkDB bool
+	dbKey   [32]byte
+	noDBKey [32]byte
+}
+
+type mysqlSetExactKeyedRes struct {
+	anyMatch    bool
+	noTestMatch bool
+	ok          bool
+}
+
+type mysqlSetExactKeyedFlight struct {
+	done chan struct{}
+	res  mysqlSetExactKeyedRes
+}
+
+type mysqlSetExactKeyedCache struct {
+	mu       sync.Mutex
+	armed    bool
+	builtKey uint64
+	entries  map[mysqlSetExactKeyedKey]mysqlSetExactKeyedRes
+	inFlight map[mysqlSetExactKeyedKey]*mysqlSetExactKeyedFlight
+}
+
+func lookupOrScanMySQLSetExactKeyed(
+	mockDb integrations.MockMemDb,
+	lookupKeys []string,
+	checkDB bool,
+	dOK bool,
+	dbKey [32]byte,
+	noDBKey [32]byte,
+) (anyMatch bool, noTestMatch bool, ok bool) {
+	if mockDb == nil || len(lookupKeys) == 0 {
+		return false, false, false
+	}
+	ck := mysqlSetExactKeyedKey{
+		checkDB: checkDB,
+		dbKey:   dbKey,
+		noDBKey: noDBKey,
+	}
+	rootDb := unwrapMySQLRootMockDb(mockDb)
+	if rootDb == nil {
+		rootDb = mockDb
+	}
+	setKey, hasSet := mysqlKnownSetKey(rootDb)
+	cacheable := hasSet && setKey != 0 && integrations.KeptGeneration(setKey)
+	var st *mysqlSetExactKeyedCache
+	var myFlight *mysqlSetExactKeyedFlight
+	if cacheable {
+		if v, kept := integrations.Keep(rootDb, mysqlSetExactKeyedSlot{}, func() any {
+			return &mysqlSetExactKeyedCache{}
+		}); kept {
+			st, _ = v.(*mysqlSetExactKeyedCache)
+			if st != nil {
+				st.mu.Lock()
+				if st.builtKey != setKey {
+					st.builtKey = setKey
+					st.entries = make(map[mysqlSetExactKeyedKey]mysqlSetExactKeyedRes, 16)
+					st.inFlight = make(map[mysqlSetExactKeyedKey]*mysqlSetExactKeyedFlight, 8)
+				}
+				if hit, found := st.entries[ck]; found {
+					st.mu.Unlock()
+					return hit.anyMatch, hit.noTestMatch, hit.ok
+				}
+				if f, waiting := st.inFlight[ck]; waiting {
+					st.mu.Unlock()
+					<-f.done
+					return f.res.anyMatch, f.res.noTestMatch, f.res.ok
+				}
+				if st.inFlight == nil {
+					st.inFlight = make(map[mysqlSetExactKeyedKey]*mysqlSetExactKeyedFlight, 8)
+				}
+				myFlight = &mysqlSetExactKeyedFlight{done: make(chan struct{})}
+				st.inFlight[ck] = myFlight
+				st.mu.Unlock()
+			}
+		}
+	}
+
+	var keyedAny, keyedNoTest bool
+	loadErr := false
+	checkOne := func(m *models.Mock) {
+		if m == nil || m.Kind != models.MySQL || mysqlMockAllRecordedParamsNull(m) {
+			return
+		}
+		rk, rOK := mysqlRecordedCallKey(m)
+		if !rOK {
+			return
+		}
+		if checkDB {
+			recDB, _ := mysqlRecordedDBAndUserWithConn(mockDb, m, false)
+			recDB = strings.ToLower(strings.TrimSpace(recDB))
+			if recDB != "" {
+				if !dOK {
+					return
+				}
+				rkd, ok2 := mysqlCommandKey(m.Spec.MySQLRequests[0], nil, recDB, "")
+				if !ok2 || rkd != dbKey {
+					return
+				}
+			} else if rk != noDBKey {
+				return
+			}
+		} else if rk != noDBKey {
+			return
+		}
+		keyedAny = true
+		if mysqlMockBelongsToNoTestSetWide(mockDb, m) {
+			keyedNoTest = true
+		}
+	}
+	mysqlSetExactKeyedRangeScans.Add(1)
+	usedIdx, keyErr := integrations.RangeRecordedSetByKeys(mockDb, models.MySQL, lookupKeys, func(_ string, load func() (*models.Mock, error)) bool {
+		m, lerr := load()
+		if lerr != nil {
+			loadErr = true
+			return true
+		}
+		if m != nil {
+			checkOne(m)
+		}
+		return !keyedAny || !keyedNoTest
+	})
+	res := mysqlSetExactKeyedRes{
+		anyMatch:    keyedAny,
+		noTestMatch: keyedNoTest,
+		ok:          usedIdx && keyErr == nil,
+	}
+
+	if st != nil && myFlight != nil {
+		myFlight.res = res
+		shouldArm := false
+		st.mu.Lock()
+		delete(st.inFlight, ck)
+		if keyErr == nil && !loadErr {
+			if afterKey, afterOK := mysqlKnownSetKey(rootDb); afterOK && afterKey == setKey && integrations.KeptGeneration(setKey) {
+				if st.builtKey != setKey {
+					st.builtKey = setKey
+					st.entries = make(map[mysqlSetExactKeyedKey]mysqlSetExactKeyedRes, 16)
+				}
+				if st.entries == nil {
+					st.entries = make(map[mysqlSetExactKeyedKey]mysqlSetExactKeyedRes, 16)
+				}
+				if len(st.entries) < maxMySQLSetExactKeyedEntries {
+					st.entries[ck] = res
+				}
+				if !st.armed {
+					st.armed = true
+					shouldArm = true
+				}
+			}
+		}
+		st.mu.Unlock()
+		close(myFlight.done)
+		if shouldArm {
+			integrations.WhenRestaged(rootDb, mysqlSetExactKeyedSlot{}, func() {
+				st.mu.Lock()
+				st.armed = false
+				st.builtKey = 0
+				st.entries = nil
+				st.inFlight = nil
+				st.mu.Unlock()
+			})
+		}
+	}
+	return res.anyMatch, res.noTestMatch, res.ok
+}
+
 // mysqlSetExactRecordedMatchForDB reports whether an exact matching MySQL
 // recording for req exists anywhere in the staged set for the live connection's
 // database (anyMatch) and whether at least one such exact recording belongs to
@@ -2892,44 +3073,7 @@ func mysqlSetExactRecordedMatchForDB(mockDb integrations.MockMemDb, req mysql.Re
 			if execParamKeyed {
 				lookupKeys = paramExecKeys
 			}
-			var keyedAny, keyedNoTest bool
-			checkOne := func(m *models.Mock) {
-				if m == nil || m.Kind != models.MySQL || mysqlMockAllRecordedParamsNull(m) {
-					return
-				}
-				rk, rOK := mysqlRecordedCallKey(m)
-				if !rOK {
-					return
-				}
-				if checkDB {
-					recDB, _ := mysqlRecordedDBAndUserWithConn(mockDb, m, false)
-					recDB = strings.ToLower(strings.TrimSpace(recDB))
-					if recDB != "" {
-						if !dOK {
-							return
-						}
-						rkd, ok2 := mysqlCommandKey(m.Spec.MySQLRequests[0], nil, recDB, "")
-						if !ok2 || rkd != dbKey {
-							return
-						}
-					} else if rk != noDBKey {
-						return
-					}
-				} else if rk != noDBKey {
-					return
-				}
-				keyedAny = true
-				if mysqlMockBelongsToNoTestSetWide(mockDb, m) {
-					keyedNoTest = true
-				}
-			}
-			usedIdx, keyErr := integrations.RangeRecordedSetByKeys(mockDb, models.MySQL, lookupKeys, func(_ string, load func() (*models.Mock, error)) bool {
-				if m, lerr := load(); lerr == nil && m != nil {
-					checkOne(m)
-				}
-				return !keyedAny || !keyedNoTest
-			})
-			if usedIdx && keyErr == nil {
+			if keyedAny, keyedNoTest, hitOK := lookupOrScanMySQLSetExactKeyed(mockDb, lookupKeys, checkDB, dOK, dbKey, noDBKey); hitOK {
 				return keyedAny, keyedNoTest
 			}
 		}

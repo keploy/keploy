@@ -2061,6 +2061,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 	// session tier through it, so that walk computes the keys of its own kind
 	// of command alone, once per staging.
 	keyReader, _ := mockDb.(integrations.SessionKeyReader)
+	origKeyReader := keyReader
 	if opts.fullScan || exactGiantMySQL || useOutsidePool {
 		keyReader = nil
 	}
@@ -2144,34 +2145,34 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 	var candidates iter.Seq[*models.Mock]
 	fullPoolCandidates := func() iter.Seq[*models.Mock] {
 		if giantMySQL {
-			skipGiantStream := false
-			if req.Header.Type == sCOM_QUERY && !opts.fullScan && !opts.wholeWalk &&
-				opts.probed == nil && opts.examined == nil && (strictExact || opts.outsideSecondLook) {
-				var curSLEval *mysqlOutsideSecondLookEval
-				if opts.outsideSecondLookEval != nil {
-					curSLEval = *opts.outsideSecondLookEval
-				}
-				var tmpLive liveQuery
-				skipGiantStream = canFastRejectGiantMySQLQuery(
-					mockDb, req, liveStatement, &tmpLive, liveReadsAttributes,
-					mysqlCommandIsWrite(req, decodeCtx), decodeCtx, userBodyNoise,
-					opts.outsideSecondLook, curSLEval, mysqlWinKeys,
-				)
-			} else if req.Header.Type == sCOM_STMT_EXEC && !opts.fullScan && !opts.wholeWalk &&
-				opts.probed == nil && opts.examined == nil {
-				if opts.exactOnly {
-					if anyExact, _ := mysqlSetExactRecordedMatchForDB(mockDb, req, decodeCtx); !anyExact {
-						skipGiantStream = true
-					}
-				} else if strictExact || opts.outsideSecondLook {
-					skipGiantStream = canFastRejectGiantMySQLExec(
-						mockDb, req, liveExec.identity, liveExec.readsAttributes,
-						liveExecParams, mysqlCommandIsWrite(req, decodeCtx),
-						decodeCtx, userBodyNoise, opts.outsideSecondLook, mysqlWinKeys,
-					)
-				}
-			}
 			return func(yield func(*models.Mock) bool) {
+				skipGiantStream := false
+				if req.Header.Type == sCOM_QUERY && !opts.fullScan && !opts.wholeWalk &&
+					opts.probed == nil && opts.examined == nil && (strictExact || opts.outsideSecondLook) {
+					var curSLEval *mysqlOutsideSecondLookEval
+					if opts.outsideSecondLookEval != nil {
+						curSLEval = *opts.outsideSecondLookEval
+					}
+					var tmpLive liveQuery
+					skipGiantStream = canFastRejectGiantMySQLQuery(
+						mockDb, req, liveStatement, &tmpLive, liveReadsAttributes,
+						mysqlCommandIsWrite(req, decodeCtx), decodeCtx, userBodyNoise,
+						opts.outsideSecondLook, curSLEval, mysqlWinKeys,
+					)
+				} else if req.Header.Type == sCOM_STMT_EXEC && !opts.fullScan && !opts.wholeWalk &&
+					opts.probed == nil && opts.examined == nil {
+					if opts.exactOnly {
+						if anyExact, _ := mysqlSetExactRecordedMatchForDB(mockDb, req, decodeCtx); !anyExact {
+							skipGiantStream = true
+						}
+					} else if strictExact || opts.outsideSecondLook {
+						skipGiantStream = canFastRejectGiantMySQLExec(
+							mockDb, req, liveExec.identity, liveExec.readsAttributes,
+							liveExecParams, mysqlCommandIsWrite(req, decodeCtx),
+							decodeCtx, userBodyNoise, opts.outsideSecondLook, mysqlWinKeys,
+						)
+					}
+				}
 				sg, hasSG := mockDb.(integrations.StagingGenerations)
 				isGiantOutsideUsedName := func(name string) bool {
 					if !outside || name == "" {
@@ -2291,11 +2292,15 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 				// unused residents and resident used mocks, and phase 2 decodes
 				// only those deferred indexes so each off-heap mock is decoded
 				// at most once.
+				fallbackChunkSize := 2048
+				if exactGiantMySQL {
+					fallbackChunkSize = 256
+				}
 				if err := integrations.StreamWindowOffHeapCohortPartitioned(
 					mockDb,
 					models.MySQL,
 					mysqlWinKeys,
-					2048,
+					fallbackChunkSize,
 					isGiantOutsideUsedName,
 					func(chunk []*models.Mock) bool {
 						for _, om := range chunk {
@@ -3380,7 +3385,72 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			return responseCopy, true, nil, nil
 		}
 	}
-	for {
+	var giantExactPicked bool
+	var giantExactCommitted bool
+	if exactGiantMySQL && len(mysqlWinKeys) > 0 && !opts.fullScan && !opts.wholeWalk && !opts.outsideSecondLook &&
+		opts.probed == nil && opts.examined == nil && !windowActive && (outside || exactServing) &&
+		!liveReadsAttributes && len(userBodyNoise) == 0 && bound == nil &&
+		(req.Header.Type == sCOM_QUERY || req.Header.Type == sCOM_STMT_EXEC) {
+		if req.Header.Type == sCOM_QUERY && !live.ready {
+			live.fill(liveStatement)
+		}
+		liveMasked := ""
+		if req.Header.Type == sCOM_QUERY {
+			liveMasked = live.maskedLiterals()
+		}
+		if pickMock, pickResp, pickRelease, ok := tryMySQLGiantExactPick(mysqlGiantExactArgs{
+			logger:              logger,
+			mockDb:              mockDb,
+			origKeyReader:       origKeyReader,
+			outsideSnap:         outsideSnap,
+			outsideCache:        outsideCache,
+			req:                 req,
+			decodeCtx:           decodeCtx,
+			exactWinKey:         mysqlWinKeys[0],
+			liveStatement:       liveStatement,
+			liveStmtQuery:       liveStmtQuery,
+			liveExec:            liveExec,
+			liveExecParams:      liveExecParams,
+			liveStatementParams: liveStatementParams,
+			liveMasked:          liveMasked,
+			outside:             outside,
+			exactServing:        exactServing,
+			sameStatementOnly:   sameStatementOnly,
+			pastFirstTest:       pastFirstTest,
+			gapsKnown:           gapsKnown,
+			outsideWindowIdx:    outsideWindowIdx,
+			ownGap:              ownGap,
+			otherGap:            otherGap,
+			appStartUnusedOnly:  opts.appStartUnusedOnly,
+			refused:             opts.refused,
+			perTestTier:         perTestTier,
+			startupTier:         startupTier,
+			resSessionTier:      resSessionTier,
+			gate:                gate,
+			testsOwn:            testsOwn,
+			isAhead:             isAhead,
+			txAgrees:            txAgrees,
+			waitsForBound:       waitsForBound,
+			skippedAtCmdPhase:   skippedAtCommandPhase,
+			outsideGapEffRank:   outsideGapEffRank,
+			compareQuery:        compareQuery,
+		}); ok {
+			defer func() {
+				if pickRelease != nil {
+					pickRelease(giantExactCommitted)
+				}
+			}()
+			matchedMock = pickMock
+			matchedResp = pickResp
+			if req.Header.Type == sCOM_QUERY {
+				queryMatched = true
+			} else {
+				stmtMatched = true
+			}
+			giantExactPicked = true
+		}
+	}
+	for !giantExactPicked {
 		// Per-pass waiting and score-ranking state: scoped inside the loop so
 		// a full-scan retry always starts clean by construction.
 		var (
@@ -7145,6 +7215,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			liveGuard(true)
 			liveGuard = nil
 		}
+		giantExactCommitted = true
 		if opts.probed == nil && exactServing && sameStatementOnly && matchedMock != nil && testsOwn(matchedMock) {
 			markMySQLOwnTestIndexConsumed(mockDb, matchedMock.Name)
 		}
