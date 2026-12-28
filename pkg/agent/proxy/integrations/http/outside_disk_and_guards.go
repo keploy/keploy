@@ -128,6 +128,77 @@ func responseEchoesRecordedDiffValue(m *models.Mock, diffs []strictField) bool {
 	return false
 }
 
+// responseEchoesNonClockRecordedDiffValue reports whether m's recorded
+// response body repeats any differing non-clock request value in diffs,
+// skipping counter fields, non-entity ephemeral fields, and clock-shifted
+// date/time diffs (dynamicval.SameClockDistance / isClockDateOrTimePair).
+// Used so a mixed date+UUID write whose response echoes ONLY the clock-shifted
+// date stays served while a response echoing a differing UUID/ID is refused.
+func responseEchoesNonClockRecordedDiffValue(mockDb integrations.MockMemDb, m *models.Mock, diffs []strictField) bool {
+	if m == nil || len(diffs) == 0 {
+		return false
+	}
+	resp := httpRespOf(m)
+	if resp == nil {
+		return false
+	}
+	body := resp.EffectiveBody()
+	if body == "" {
+		return false
+	}
+	recAt := recordedTimestampOf(m)
+	opts := integrations.DynamicValOptions(mockDb, recAt)
+	liveNow := opts.Now
+	if liveNow.IsZero() {
+		liveNow = integrations.AppClockNow(mockDb, time.Now())
+		opts.Now = liveNow
+	}
+	for _, f := range diffs {
+		single := []strictField{f}
+		if isOutsideCounterFieldPath(f.diff.Path) || allDiffsAreNonEntityEphemeral(single) {
+			continue
+		}
+		fieldOpts := opts
+		fieldOpts.FieldName = f.diff.Path
+		if f.diff.Path == "path" {
+			rSegs := strings.Split(strings.Trim(strings.TrimSpace(unquoteStrictDiffVal(f.diff.Expected)), "/"), "/")
+			lSegs := strings.Split(strings.Trim(strings.TrimSpace(unquoteStrictDiffVal(f.diff.Actual)), "/"), "/")
+			for i := 0; i < len(rSegs); i++ {
+				rSeg := strings.TrimSpace(rSegs[i])
+				if len(rSeg) < 2 {
+					continue
+				}
+				lSeg := ""
+				if i < len(lSegs) {
+					lSeg = strings.TrimSpace(lSegs[i])
+				}
+				if rSeg == lSeg {
+					continue
+				}
+				if lSeg != "" && (dynamicval.SameClockDistance(rSeg, lSeg, fieldOpts) || isClockDateOrTimePair(rSeg, recAt, lSeg, liveNow)) {
+					continue
+				}
+				if strings.Contains(body, rSeg) {
+					return true
+				}
+			}
+			continue
+		}
+		rec := strings.TrimSpace(unquoteStrictDiffVal(f.diff.Expected))
+		if len(rec) < 2 {
+			continue
+		}
+		live := strings.TrimSpace(unquoteStrictDiffVal(f.diff.Actual))
+		if live != "" && (dynamicval.SameClockDistance(rec, live, fieldOpts) || isClockDateOrTimePair(rec, recAt, live, liveNow)) {
+			continue
+		}
+		if strings.Contains(body, rec) {
+			return true
+		}
+	}
+	return false
+}
+
 // hasOutsideGuardPhaseInfo reports whether mockDb carries real store phase
 // and ownership metadata (MockManager, heldScope, scopedMockDb, roundScope).
 // Bare unit-test MockMemDb stubs that implement none of these interfaces have
@@ -177,16 +248,22 @@ func allowHTTPChangedDiffInPhase(
 	if !isReadOnlyOrLookupHTTPInput(input) && !isReadOnlyHTTPMock(m) && integrations.RefuseLaterPauseConcurrentChangedWrite(mockDb, m) {
 		return false
 	}
-	if !integrations.OutsideTestView(mockDb) && !integrations.IsOutsideEveryTestRecording(mockDb, m) {
-		if isOwn || (!integrations.ExactServing(mockDb) && m.TestModeInfo.IsFiltered) {
-			return true
-		}
-	}
 	markedNoise := allDiffsMarkedAsNoise(diffs, candMarks)
 	clockOnly := (cand.allTimeDiffs || cand.exactTZTimeDiffs) && !cand.hasClockMismatch && !cand.hasNonDateOrTimeDiff
 	clockMoved := (cand.allTimeDiffs || cand.exactTZTimeDiffs) && !cand.hasClockMismatch
 	nonEntity := allDiffsAreNonEntityEphemeral(diffs)
 	dataFreeWrite := isHTTPDataFreeWrite(input, m)
+	// A read carrying BOTH a changed date/time AND a changed non-clock value
+	// (such as a new UUID alongside a new date) must be refused in both gap and
+	// open-test states, matching 3.13.23 (UUID-only reads remain answered).
+	if isReadOnlyHTTPInput(input) && !markedNoise && !nonEntity && cand.hasTimeDiff && cand.hasNonDateOrTimeDiff {
+		return false
+	}
+	if !integrations.OutsideTestView(mockDb) && !integrations.IsOutsideEveryTestRecording(mockDb, m) {
+		if isOwn || (!integrations.ExactServing(mockDb) && m.TestModeInfo.IsFiltered) {
+			return true
+		}
+	}
 
 	if cand.hasClockMismatch && isOutsideCallInGap(mockDb) && !markedNoise && !dataFreeWrite {
 		return false
@@ -223,6 +300,9 @@ func allowHTTPChangedDiffInPhase(
 		isMutatingWrite := !isReadOnlyOrLookupHTTPInput(input) && !isReadOnlyHTTPMock(m)
 		allowWrite := dataFreeWrite
 		if isMutatingWrite && !dataFreeWrite {
+			if !markedNoise && !nonEntity && !clockOnly && len(m.Spec.Correlations) == 0 && responseEchoesNonClockRecordedDiffValue(mockDb, m, diffs) {
+				return false
+			}
 			if isOutsideCallInGap(mockDb) && !markedNoise && !nonEntity && !clockOnly {
 				st := servedInReplayFor(mockDb)
 				if integrations.IsRecordingUsed(mockDb, m) || (st != nil && st.wasServedInReplay(m.Name)) {
@@ -262,7 +342,7 @@ func allowHTTPChangedDiffInPhase(
 		}
 	}
 	if multiExactURLWrite && !cand.unclearInURL && !cand.unclearInPath && !cand.unclearInQuery &&
-		isOutsideCallInGap(mockDb) && !responseEchoesRecordedDiffValue(m, diffs) {
+		isOutsideCallInGap(mockDb) && !responseEchoesNonClockRecordedDiffValue(mockDb, m, diffs) {
 		return true
 	}
 	if isOutsideCallInGap(mockDb) {

@@ -1275,12 +1275,94 @@ func (h *HTTP) selectOutsideRuleASecondLookOpt(
 			if !h.allowOutsideChangedValueForMockWithPoolAndDataFree(ctx, mockDb, input, live, m, n, servedTracker, enforceSingle, cands, shapeDataFree, readMemo) {
 				continue
 			}
-			if isNarrowOutsideHTTPWrite(input) && len(chosenTier) > 1 && !shapeDataFree && !isHTTPDataFreeWrite(input, m) {
-				if diffs := strictDiff(ctx, input, live, m, n); httpRuleAWriteDiffHasPlainEntityOrEcho(mockDb, input, m, diffs) {
-					continue
+			if isNarrowOutsideHTTPWrite(input) && !shapeDataFree && !isHTTPDataFreeWrite(input, m) {
+				if len(chosenTier) > 1 {
+					if diffs := strictDiff(ctx, input, live, m, n); httpRuleAWriteDiffHasPlainEntityOrEcho(mockDb, input, m, diffs) {
+						continue
+					}
+				} else if len(m.Spec.Correlations) == 0 {
+					if diffs := strictDiff(ctx, input, live, m, n); responseEchoesNonClockRecordedDiffValue(mockDb, m, diffs) {
+						continue
+					}
 				}
 			}
 			filteredTier = append(filteredTier, m)
+		}
+		if len(filteredTier) > 1 && isReadOnlyCall && input.url != nil {
+			// Equality on path/non-clock identity (e.g. a recorded UUID in path
+			// or query/body) MUST win before date-zone ordering or recorded
+			// timestamp so an earlier/better-dated neighbor UUID never steals a
+			// recorded UUID's call.
+			liveExact := normalizeExactPath(input.url.Path)
+			var exactPathFits []*models.Mock
+			for _, fm := range filteredTier {
+				if fm != nil && fm.Spec.HTTPReq != nil {
+					if mp, okP := recordedURLPath(fm.Spec.HTTPReq.URL); okP && normalizeExactPath(mp) == liveExact {
+						exactPathFits = append(exactPathFits, fm)
+					}
+				}
+			}
+			if len(exactPathFits) > 0 && len(exactPathFits) < len(filteredTier) {
+				filteredTier = exactPathFits
+			}
+			if len(filteredTier) > 1 && requestHasClockDateOrTime(input) {
+				now := integrations.AppClockNow(mockDb, time.Now())
+				var clockOnlyFits []*models.Mock
+				for _, fm := range filteredTier {
+					if fm == nil {
+						continue
+					}
+					diffs := strictDiff(ctx, input, live, fm, n)
+					recAt := recordedTimestampOf(fm)
+					opts := integrations.DynamicValOptions(mockDb, recAt)
+					if opts.Now.IsZero() {
+						opts.Now = now
+					}
+					onlyClock := true
+					for _, d := range diffs {
+						if isOutsideCounterFieldPath(d.diff.Path) || allDiffsAreNonEntityEphemeral([]strictField{d}) {
+							continue
+						}
+						if d.diff.Path == "path" {
+							rSegs := strings.Split(strings.Trim(strings.TrimSpace(unquoteStrictDiffVal(d.diff.Expected)), "/"), "/")
+							lSegs := strings.Split(strings.Trim(strings.TrimSpace(unquoteStrictDiffVal(d.diff.Actual)), "/"), "/")
+							if len(rSegs) != len(lSegs) {
+								onlyClock = false
+								break
+							}
+							for i := range rSegs {
+								if rSegs[i] == lSegs[i] {
+									continue
+								}
+								fo := opts
+								fo.FieldName = "path"
+								if !dynamicval.SameClockDistance(rSegs[i], lSegs[i], fo) && !isClockDateOrTimePair(rSegs[i], recAt, lSegs[i], opts.Now) {
+									onlyClock = false
+									break
+								}
+							}
+							if !onlyClock {
+								break
+							}
+							continue
+						}
+						rv := strings.TrimSpace(unquoteStrictDiffVal(d.diff.Expected))
+						lv := strings.TrimSpace(unquoteStrictDiffVal(d.diff.Actual))
+						fo := opts
+						fo.FieldName = d.diff.Path
+						if !dynamicval.SameClockDistance(rv, lv, fo) && !isClockDateOrTimePair(rv, recAt, lv, opts.Now) {
+							onlyClock = false
+							break
+						}
+					}
+					if onlyClock {
+						clockOnlyFits = append(clockOnlyFits, fm)
+					}
+				}
+				if len(clockOnlyFits) > 0 && len(clockOnlyFits) < len(filteredTier) {
+					filteredTier = clockOnlyFits
+				}
+			}
 		}
 		if len(filteredTier) > 0 {
 			if len(input.body) > 0 && pkg.IsJSON(input.body) {

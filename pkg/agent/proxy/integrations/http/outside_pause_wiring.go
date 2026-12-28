@@ -660,7 +660,7 @@ func (h *HTTP) httpOutsideWriteDiffsForMock(
 		if !inGap && len(cands) > 1 && cand.hasTimeDiff && !allNonClockDiffsAreSeqCounter(maskedDiffs) {
 			return nil, 0, false
 		}
-		if !isReadOnlyHTTPInput(input) && !cand.hasTimeDiff && responseEchoesRecordedDiffValue(m, maskedDiffs) {
+		if !isReadOnlyHTTPInput(input) && len(m.Spec.Correlations) == 0 && responseEchoesNonClockRecordedDiffValue(mockDb, m, maskedDiffs) {
 			return nil, 0, false
 		}
 		// Do not drop unused/unclear write recordings before
@@ -670,6 +670,9 @@ func (h *HTTP) httpOutsideWriteDiffsForMock(
 		return []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictUnclear}}, len(maskedDiffs), true
 	}
 	if isReadOnlyHTTPInput(input) {
+		if cand.hasTimeDiff && cand.hasNonDateOrTimeDiff {
+			return nil, 0, false
+		}
 		for _, d := range maskedDiffs {
 			if strings.HasPrefix(d.diff.Path, "body.") && isOutsideWriteProtectedBodyKey(d.diff.Path) {
 				if !outsideReadAppMintedEntityIDAllowed(ctx, mockDb, cands, input, m, d, readMemo) {
@@ -693,7 +696,7 @@ func (h *HTTP) httpOutsideWriteDiffsForMock(
 	// If the recorded write answer repeats/echoes a differing non-clock
 	// request value (e.g. "wrote-<rec-uuid>"), never hand back another
 	// request's echoed ID.
-	if !isReadOnlyHTTPInput(input) && responseEchoesRecordedDiffValue(m, maskedDiffs) {
+	if !isReadOnlyHTTPInput(input) && len(m.Spec.Correlations) == 0 && responseEchoesNonClockRecordedDiffValue(mockDb, m, maskedDiffs) {
 		return nil, 0, false
 	}
 	return []integrations.OutsideWriteDiff{{
@@ -3200,6 +3203,25 @@ func (h *HTTP) outsideDiffsAllowedForReadInGapWithMemoOpt(
 	cand, ok := evalCandidateDynamicDiffs(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, opts, dynamicBindingSnapshot{})
 	if cand.hasClockMismatch {
 		return false
+	}
+	// A read carrying BOTH a changed date/time AND a changed non-clock,
+	// non-ephemeral value (e.g. a new UUID alongside a new date) must be
+	// refused to match 3.13.23 (UUID-only reads without a date change stay
+	// answered).
+	if cand.hasTimeDiff && cand.hasNonDateOrTimeDiff {
+		for _, d := range diffs {
+			if isOutsideCounterFieldPath(d.diff.Path) || allDiffsAreNonEntityEphemeral([]strictField{d}) {
+				continue
+			}
+			rv := strings.TrimSpace(unquoteStrictDiffVal(d.diff.Expected))
+			lv := strings.TrimSpace(unquoteStrictDiffVal(d.diff.Actual))
+			fo := opts
+			fo.FieldName = d.diff.Path
+			if d.diff.Path != "path" && (dynamicval.SameClockDistance(rv, lv, fo) || isClockDateOrTimePair(rv, recAt, lv, opts.Now)) {
+				continue
+			}
+			return false
+		}
 	}
 	if hasDatedTextDiffsList(input, m, diffs, recAt, opts.Now) {
 		return false

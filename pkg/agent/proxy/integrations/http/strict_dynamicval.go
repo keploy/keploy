@@ -1961,23 +1961,35 @@ type giantStrictDefer struct {
 	liveH          map[string]string
 	now            time.Time
 	best           *models.Mock
+	bestClockOnly  bool
 	bestExactLogin bool
 	bestDateRank   uint8
 }
 
-func (d *giantStrictDefer) consider(m *models.Mock, exactLogin bool, dateRank uint8) {
+func (d *giantStrictDefer) consider(m *models.Mock, clockOnly, exactLogin bool, dateRank uint8) {
 	if d == nil || m == nil {
 		return
 	}
 	if d.best == nil {
 		d.best = m
+		d.bestClockOnly = clockOnly
 		d.bestExactLogin = exactLogin
 		d.bestDateRank = dateRank
+		return
+	}
+	if clockOnly != d.bestClockOnly {
+		if clockOnly {
+			d.best = m
+			d.bestClockOnly = true
+			d.bestExactLogin = exactLogin
+			d.bestDateRank = dateRank
+		}
 		return
 	}
 	if d.wantExactLogin && exactLogin != d.bestExactLogin {
 		if exactLogin {
 			d.best = m
+			d.bestClockOnly = clockOnly
 			d.bestExactLogin = true
 			d.bestDateRank = dateRank
 		}
@@ -1985,6 +1997,7 @@ func (d *giantStrictDefer) consider(m *models.Mock, exactLogin bool, dateRank ui
 	}
 	if d.wantKnownZone && dateRank < d.bestDateRank {
 		d.best = m
+		d.bestClockOnly = clockOnly
 		d.bestExactLogin = exactLogin
 		d.bestDateRank = dateRank
 	}
@@ -3546,7 +3559,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 						}
 						if !topExactLogin || topDateRank > dynamicval.DateZoneRankKnownZone {
 							outsidePauseClaimsFor(mockDb).unreserve(pPicked.Name)
-							giantDefer.consider(pPicked, topExactLogin, topDateRank)
+							giantDefer.consider(pPicked, true, topExactLogin, topDateRank)
 							return nil, nil, false, nil
 						}
 					}
@@ -3754,21 +3767,18 @@ func (h *HTTP) strictDynamicValServeModeCore(
 		fits = narrowFitsByWordSkeleton(ctx, mockDb, input, live, n, fits, getLiveWordSkel(), wordScoreCache)
 	}
 	if !isUnclear && len(fits) > 1 {
-		// Among fits that passed login/host ranking, an unserved recording
-		// takes precedence over one already served in this replay (so fixed
-		// consecutive dates asked in order outside a test each take their own
-		// unserved recording rather than re-serving an earlier neighbor).
-		var unservedFits []*models.Mock
+		// Identity equality (non-clock fields all equal, then highest
+		// equalLeaves) MUST rank before unserved preference so an unserved
+		// neighbor UUID never steals a call from a served recording of the
+		// caller's own UUID.
+		var clockOnlyFits []*models.Mock
 		for _, m := range fits {
-			if m == nil {
-				continue
-			}
-			if !integrations.IsRecordingUsed(mockDb, m) && (servedTracker == nil || !servedTracker.wasServedInReplay(m.Name)) {
-				unservedFits = append(unservedFits, m)
+			if m != nil && !candByMock[m].hasNonDateOrTimeDiff {
+				clockOnlyFits = append(clockOnlyFits, m)
 			}
 		}
-		if len(unservedFits) > 0 && len(unservedFits) < len(fits) {
-			fits = unservedFits
+		if len(clockOnlyFits) > 0 && len(clockOnlyFits) < len(fits) {
+			fits = clockOnlyFits
 		}
 		if len(fits) > 1 {
 			maxEqual := candByMock[fits[0]].equalLeaves
@@ -3789,22 +3799,42 @@ func (h *HTTP) strictDynamicValServeModeCore(
 				}
 			}
 		}
+		if len(fits) > 1 {
+			// Among equally-exact fits that passed login/host ranking, an
+			// unserved recording takes precedence over one already served in
+			// this replay (so fixed consecutive dates asked in order outside a
+			// test each take their own unserved recording).
+			var unservedFits []*models.Mock
+			for _, m := range fits {
+				if m == nil {
+					continue
+				}
+				if !integrations.IsRecordingUsed(mockDb, m) && (servedTracker == nil || !servedTracker.wasServedInReplay(m.Name)) {
+					unservedFits = append(unservedFits, m)
+				}
+			}
+			if len(unservedFits) > 0 && len(unservedFits) < len(fits) {
+				fits = unservedFits
+			}
+		}
 	}
 
 	if giantDefer != nil && len(fits) > 0 {
-		// Decide top-tier (exact-login when live has login AND known-zone rank 0
-		// when live has clock date/time) ONLY on the single chunk winner fits[0]
-		// so non-matching recordings incur zero httpMockDateZoneRank calls.
+		// Decide top-tier (exact non-clock identity + exact-login when live has
+		// login + known-zone rank 0 when live has clock date/time) ONLY on the
+		// single chunk winner fits[0] so non-matching recordings incur zero
+		// httpMockDateZoneRank calls.
+		topClockOnly := !candByMock[fits[0]].hasNonDateOrTimeDiff
 		topExactLogin := !giantDefer.wantExactLogin || anyFitHasExactLogin(fits[:1], giantDefer.liveH)
 		topDateRank := uint8(dynamicval.DateZoneRankKnownZone)
 		if giantDefer.wantKnownZone {
 			topDateRank = h.httpMockDateZoneRank(ctx, mockDb, input, live, fits[0], n, giantDefer.now)
 		}
-		if !topExactLogin || topDateRank > dynamicval.DateZoneRankKnownZone {
+		if !topClockOnly || !topExactLogin || topDateRank > dynamicval.DateZoneRankKnownZone {
 			if rollbackHeader != nil {
 				rollbackHeader()
 			}
-			giantDefer.consider(fits[0], topExactLogin, topDateRank)
+			giantDefer.consider(fits[0], topClockOnly, topExactLogin, topDateRank)
 			return nil, nil, false, nil
 		}
 	}

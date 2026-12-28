@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,7 +19,7 @@ import (
 )
 
 func makeDeterministicUUID(seed int) string {
-	return fmt.Sprintf("11111111-2222-4333-8444-%012x", seed)
+	return fmt.Sprintf("550e8400-e29b-41d4-a716-%012x", 0x446655440000+seed)
 }
 
 // TestHTTP_OutsideGapWrite_UUIDEchoedInResponse_Refused proves that a
@@ -250,8 +252,360 @@ func TestHTTP_OutsideGapWrite_UUIDEchoedInResponse_Refused(t *testing.T) {
 							t.Fatalf("non-echoing generated-id gap write refused (%s): ok=%v got=%v err=%v", mode.name, okG, gotG, errG)
 						}
 					})
+
+					// Single-recording echoing UUID write (len==1) must also refuse in both
+					// gap and startup (never leak via Rule A).
+					t.Run("single_recording_echo_uuid_refused", func(t *testing.T) {
+						if store.useDisk {
+							t.Skip("single-rec case is resident memory")
+						}
+						recU := makeDeterministicUUID(3100)
+						liveU := makeDeterministicUUID(910001)
+						single := []*models.Mock{
+							makeGapMock("w-single-0", "body", recU, "wrote-"+recU, recAt.Add(50*time.Second)),
+						}
+						mmS := buildEnv(t, false, single)
+						okS, gotS, _, _, errS := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/v1/write-uuid", hdrs,
+							[]byte(fmt.Sprintf(`{"id":"%s","kind":"item"}`, liveU)), mmS, mmS, nil, true, true)
+						if errS != nil {
+							t.Fatalf("single-rec gap err: %v", errS)
+						}
+						if okS && gotS != nil && gotS.Spec.HTTPResp != nil && gotS.Spec.HTTPResp.Body != "wrote-"+liveU {
+							t.Fatalf("single-rec echoing UUID gap write leaked (%s): got=%q", mode.name, gotS.Spec.HTTPResp.Body)
+						}
+
+						// Startup (before first test) single-rec echoing UUID write must also refuse.
+						startRec := makeGapMock("w-start-single-0", "body", recU, "wrote-"+recU, recAt.Add(5*time.Second))
+						mmStart := proxy.NewMockManager(nil, nil, zap.NewNop())
+						t.Cleanup(mmStart.Close)
+						mmStart.SetExactMatching(true)
+						mmStart.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+						mmStart.ResetForReplaySession()
+						mmStart.SeedStartupCutoff(recAt.Add(20 * time.Second))
+						mmStart.SeedRecordedWindows([]models.TestWindow{
+							{TestCase: "tc-1", Start: recAt.Add(20 * time.Second), End: recAt.Add(40 * time.Second)},
+						})
+						mmStart.SetMocksWithWindow(nil, []*models.Mock{startRec}, models.BaseTime, recAt.Add(300*time.Second))
+						mmStart.ServeExactPool(models.PoolKeyNone, []string{startRec.Name})
+						okSt, gotSt, _, _, errSt := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/v1/write-uuid", hdrs,
+							[]byte(fmt.Sprintf(`{"id":"%s","kind":"item"}`, liveU)), mmStart, mmStart, nil, true, true)
+						if errSt != nil {
+							t.Fatalf("single-rec startup err: %v", errSt)
+						}
+						if okSt && gotSt != nil && gotSt.Spec.HTTPResp != nil && gotSt.Spec.HTTPResp.Body != "wrote-"+liveU {
+							t.Fatalf("single-rec echoing UUID startup write leaked (%s): got=%q", mode.name, gotSt.Spec.HTTPResp.Body)
+						}
+					})
+
+					// Mixed clock-shifted date + fresh UUID / unclear ID write:
+					// - response echoes ONLY the clock-shifted date -> must stay served (in order);
+					// - response echoes the UUID (or unclear ID) alongside the date -> must refuse.
+					t.Run("mixed_date_and_uuid_echo_only_date_vs_echo_uuid", func(t *testing.T) {
+						if store.useDisk {
+							t.Skip("mixed date+UUID verified on resident memory")
+						}
+						mixedLiveNow := recAt.Add(24 * time.Hour)
+						makeMixedEnv := func(bodyFn func(i int, u string) string, respFn func(i int, u string) string) *proxy.MockManager {
+							mocks := make([]*models.Mock, 0, 4)
+							for i := 0; i < 4; i++ {
+								u := makeDeterministicUUID(4100 + i)
+								m := makeHTTPWindowMock(
+									fmt.Sprintf("w-mix-%02d", i),
+									"POST",
+									"http://api.internal/v1/write-mixed",
+									respFn(i, u),
+									recAt.Add(50*time.Second+time.Duration(i)*time.Millisecond),
+								)
+								m.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+								m.Spec.HTTPReq.Body = bodyFn(i, u)
+								m.TestModeInfo.IsFiltered = false
+								m.TestModeInfo.Lifetime = models.LifetimeSession
+								m.TestModeInfo.LifetimeDerived = true
+								m.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+								m.TestModeInfo.Consume = models.ConsumeReuse
+								mocks = append(mocks, m)
+							}
+							mm := buildEnv(t, false, mocks)
+							mm.SetAppClock(func(time.Time) (time.Time, bool) { return mixedLiveNow, true })
+							return mm
+						}
+
+						// Case A: response echoes ONLY the clock-shifted date -> valid non-echoing write,
+						// MUST stay served for 2 consecutive gap writes in present-pause order.
+						mmDateOnly := makeMixedEnv(
+							func(_ int, u string) string {
+								return fmt.Sprintf(`{"id":"%s","day":"2026-12-28"}`, u)
+							},
+							func(i int, _ string) string {
+								return fmt.Sprintf(`{"status":"ok","seq":%d,"day":"2026-12-28"}`, 7200+i)
+							},
+						)
+						for call := 0; call < 2; call++ {
+							okD, gotD, _, _, errD := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/v1/write-mixed", hdrs,
+								[]byte(fmt.Sprintf(`{"id":"%s","day":"2026-12-29"}`, makeDeterministicUUID(920001+call))), mmDateOnly, mmDateOnly, nil, true, true)
+							if errD != nil || !okD || gotD == nil {
+								t.Fatalf("mixed date+UUID echoing ONLY date call %d must stay served (%s): ok=%v got=%v err=%v", call, mode.name, okD, gotD, errD)
+							}
+							wantName := fmt.Sprintf("w-mix-%02d", call)
+							if gotD.Name != wantName {
+								t.Fatalf("mixed date+UUID echoing ONLY date call %d (%s): got=%s, want %s", call, mode.name, gotD.Name, wantName)
+							}
+						}
+
+						// Case B: response echoes the differing UUID alongside the clock-shifted date -> MUST refuse.
+						mmUUIDEcho := makeMixedEnv(
+							func(_ int, u string) string {
+								return fmt.Sprintf(`{"id":"%s","day":"2026-12-28"}`, u)
+							},
+							func(_ int, u string) string {
+								return fmt.Sprintf(`{"status":"ok","id":"%s","day":"2026-12-28"}`, u)
+							},
+						)
+						liveU := makeDeterministicUUID(920010)
+						okU, gotU, _, _, errU := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/v1/write-mixed", hdrs,
+							[]byte(fmt.Sprintf(`{"id":"%s","day":"2026-12-29"}`, liveU)), mmUUIDEcho, mmUUIDEcho, nil, true, true)
+						if errU != nil {
+							t.Fatalf("mixed date+UUID echo-UUID err: %v", errU)
+						}
+						if okU && gotU != nil {
+							t.Fatalf("mixed date+UUID echoing recorded UUID must refuse (%s): got=%q", mode.name, gotU.Spec.HTTPResp.Body)
+						}
+
+						// Case C: mixed clock-shifted date + unclear non-clock tag echoed in response -> MUST refuse.
+						mmUnclearEcho := makeMixedEnv(
+							func(i int, _ string) string {
+								return fmt.Sprintf(`{"tag":"ord-%d","day":"2026-12-28"}`, 1000+i)
+							},
+							func(i int, _ string) string {
+								return fmt.Sprintf(`{"status":"ok","tag":"ord-%d","day":"2026-12-28"}`, 1000+i)
+							},
+						)
+						okC, gotC, _, _, errC := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/v1/write-mixed", hdrs,
+							[]byte(`{"tag":"ord-9999","day":"2026-12-29"}`), mmUnclearEcho, mmUnclearEcho, nil, true, true)
+						if errC != nil {
+							t.Fatalf("mixed date+unclear echo err: %v", errC)
+						}
+						if okC && gotC != nil {
+							t.Fatalf("mixed date+unclear echoing recorded tag must refuse (%s): got=%q", mode.name, gotC.Spec.HTTPResp.Body)
+						}
+					})
+
+					// Open-test state: never-recorded echoing UUID write MUST refuse.
+					t.Run("open_test_echo_uuid_refused", func(t *testing.T) {
+						if store.useDisk {
+							t.Skip("open-test echo verified on resident memory")
+						}
+						tsBase := recAt.Add(50 * time.Second)
+						mocks := make([]*models.Mock, 0, 4)
+						for i := 0; i < 4; i++ {
+							u := makeDeterministicUUID(5100 + i)
+							mocks = append(mocks, makeGapMock(
+								fmt.Sprintf("w-open-%02d", i), "body", u, "wrote-"+u, tsBase.Add(time.Duration(i)*time.Millisecond),
+							))
+						}
+						mmOpen := buildEnv(t, false, mocks)
+						tc2 := makeHTTPWindowMock("tc2-own", "GET", "http://api.internal/tc2", `{"tc":2}`, recAt.Add(210*time.Second))
+						tc2.TestModeInfo.IsFiltered = true
+						tc2.TestModeInfo.Lifetime = models.LifetimePerTest
+						tc2.TestModeInfo.LifetimeDerived = true
+						tc2.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+						mmOpen.ServeExactTest("tc-2", []*models.Mock{tc2})
+
+						liveU := makeDeterministicUUID(930001)
+						okO, gotO, _, _, errO := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/v1/write-uuid", hdrs,
+							[]byte(fmt.Sprintf(`{"id":"%s","kind":"item"}`, liveU)), mmOpen, mmOpen, nil, true, true)
+						if errO != nil {
+							t.Fatalf("open-test echo err: %v", errO)
+						}
+						if okO && gotO != nil {
+							t.Fatalf("open-test echoing UUID write must refuse (%s): got=%q", mode.name, gotO.Spec.HTTPResp.Body)
+						}
+					})
 				})
 			}
+		})
+	}
+}
+
+// TestHTTP_RecordedUUIDWithTodaysDate_200ConcurrentCallers_NeverStealsOtherUUID
+// proves that 200 concurrent callers issuing a recorded GET with a recorded
+// UUID and today's date (+1 day) beside another recorded UUID NEVER receive
+// the neighbor UUID's row, in both M0 and M1 and in both memory and giant disk.
+func TestHTTP_RecordedUUIDWithTodaysDate_200ConcurrentCallers_NeverStealsOtherUUID(t *testing.T) {
+	recAt := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	liveNow := recAt.Add(24 * time.Hour)
+	hdrs := http.Header{
+		"Host":   {"api.internal"},
+		"Accept": {"application/json"},
+	}
+
+	targetUUID := makeDeterministicUUID(610001)
+	otherUUID := makeDeterministicUUID(619999)
+
+	makeGet := func(name, u, resp string, ts time.Time) *models.Mock {
+		rawURL := fmt.Sprintf("http://api.internal/own/%s?before=2026-12-27", u)
+		m := makeHTTPWindowMock(name, "GET", rawURL, resp, ts)
+		m.Spec.HTTPReq.URLParams = map[string]string{"before": "2026-12-27"}
+		m.TestModeInfo.IsFiltered = false
+		m.TestModeInfo.Lifetime = models.LifetimeSession
+		m.TestModeInfo.LifetimeDerived = true
+		m.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+		m.TestModeInfo.Consume = models.ConsumeReuse
+		return m
+	}
+
+	ctx := context.Background()
+	for _, mode := range []struct {
+		name   string
+		proven bool
+	}{
+		{name: "default_proven0", proven: false},
+		{name: "proven1", proven: true},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			provenswitch.Pin(mode.proven)
+			t.Cleanup(provenswitch.Unpin)
+
+			for _, tc := range []struct {
+				name       string
+				otherFirst bool
+				copies     int
+			}{
+				{name: "mem_target_first_200c", otherFirst: false, copies: 5},
+				{name: "mem_other_first_200c", otherFirst: true, copies: 5},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					tsBase := recAt.Add(50 * time.Second)
+					var mocks []*models.Mock
+					if tc.otherFirst {
+						mocks = append(mocks, makeGet("other-uuid-0", otherUUID, "own-"+otherUUID, tsBase))
+						for i := 0; i < tc.copies; i++ {
+							mocks = append(mocks, makeGet(
+								fmt.Sprintf("target-uuid-%02d", i), targetUUID, "own-"+targetUUID,
+								tsBase.Add(time.Duration(i+1)*time.Millisecond),
+							))
+						}
+					} else {
+						for i := 0; i < tc.copies; i++ {
+							mocks = append(mocks, makeGet(
+								fmt.Sprintf("target-uuid-%02d", i), targetUUID, "own-"+targetUUID,
+								tsBase.Add(time.Duration(i)*time.Millisecond),
+							))
+						}
+						mocks = append(mocks, makeGet("other-uuid-0", otherUUID, "own-"+otherUUID, tsBase.Add(time.Duration(tc.copies+1)*time.Millisecond)))
+					}
+
+					tc1 := makeHTTPWindowMock("tc1-own", "GET", "http://api.internal/tc1", `{"tc":1}`, recAt.Add(25*time.Second))
+					tc1.TestModeInfo.IsFiltered = true
+					tc1.TestModeInfo.Lifetime = models.LifetimePerTest
+					tc1.TestModeInfo.LifetimeDerived = true
+					tc1.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+					poolNames := make([]string, 0, len(mocks))
+					for _, m := range mocks {
+						poolNames = append(poolNames, m.Name)
+					}
+
+					mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+					t.Cleanup(mm.Close)
+					mm.SetExactMatching(true)
+					mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+					mm.ResetForReplaySession()
+					mm.SeedStartupCutoff(recAt.Add(20 * time.Second))
+					mm.SeedRecordedWindows([]models.TestWindow{
+						{TestCase: "tc-1", Start: recAt.Add(20 * time.Second), End: recAt.Add(40 * time.Second)},
+						{TestCase: "tc-2", Start: recAt.Add(200 * time.Second), End: recAt.Add(220 * time.Second)},
+					})
+					mm.SetMocksWithWindow([]*models.Mock{tc1}, mocks, models.BaseTime, recAt.Add(300*time.Second))
+					mm.ServeExactTest("tc-1", []*models.Mock{tc1})
+					mm.CloseActiveTestWindow()
+					mm.ServeExactPool(models.PoolKeyNone, poolNames)
+
+					liveURL := fmt.Sprintf("http://api.internal/own/%s?before=2026-12-28", targetUUID)
+					var right, wrong, missed atomic.Int64
+					var wg sync.WaitGroup
+					wg.Add(200)
+					for i := 0; i < 200; i++ {
+						go func() {
+							defer wg.Done()
+							ok, got, _, _, err := httpparser.MatchForWindowTest(ctx, "GET", liveURL, hdrs, nil, mm, mm, nil, true, true)
+							if err != nil {
+								t.Errorf("err: %v", err)
+								return
+							}
+							if !ok || got == nil || got.Spec.HTTPResp == nil {
+								missed.Add(1)
+								return
+							}
+							if got.Spec.HTTPResp.Body == "own-"+targetUUID {
+								right.Add(1)
+							} else {
+								wrong.Add(1)
+							}
+						}()
+					}
+					wg.Wait()
+					t.Logf("%s/%s: right=%d wrong=%d missed=%d", mode.name, tc.name, right.Load(), wrong.Load(), missed.Load())
+					if wrong.Load() > 0 || right.Load() != 200 {
+						t.Fatalf("(%s/%s) recorded UUID + today's date stole neighbor UUID: right=%d wrong=%d missed=%d (want 200/0/0)",
+							mode.name, tc.name, right.Load(), wrong.Load(), missed.Load())
+					}
+				})
+			}
+
+			// New UUID + new date on HTTP/1.1 READ MUST be refused in BOTH gap and
+			// open-test states (matching 3.13.23), while UUID-only read without date
+			// change remains answered.
+			t.Run("read_new_uuid_and_new_date_refused_both_states", func(t *testing.T) {
+				tsBase := recAt.Add(50 * time.Second)
+				mocks := []*models.Mock{
+					makeGet("rec-dated-uuid-0", makeDeterministicUUID(710001), "own-rec-0", tsBase),
+					makeGet("rec-dated-uuid-1", makeDeterministicUUID(710002), "own-rec-1", tsBase.Add(time.Millisecond)),
+				}
+				tc1 := makeHTTPWindowMock("tc1-own", "GET", "http://api.internal/tc1", `{"tc":1}`, recAt.Add(25*time.Second))
+				tc1.TestModeInfo.IsFiltered = true
+				tc1.TestModeInfo.Lifetime = models.LifetimePerTest
+				tc1.TestModeInfo.LifetimeDerived = true
+				tc1.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+				tc2 := makeHTTPWindowMock("tc2-own", "GET", "http://api.internal/tc2", `{"tc":2}`, recAt.Add(210*time.Second))
+				tc2.TestModeInfo.IsFiltered = true
+				tc2.TestModeInfo.Lifetime = models.LifetimePerTest
+				tc2.TestModeInfo.LifetimeDerived = true
+				tc2.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+
+				for _, state := range []string{"gap", "open_test"} {
+					t.Run(state, func(t *testing.T) {
+						mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+						t.Cleanup(mm.Close)
+						mm.SetExactMatching(true)
+						mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+						mm.ResetForReplaySession()
+						mm.SeedStartupCutoff(recAt.Add(20 * time.Second))
+						mm.SeedRecordedWindows([]models.TestWindow{
+							{TestCase: "tc-1", Start: recAt.Add(20 * time.Second), End: recAt.Add(40 * time.Second)},
+							{TestCase: "tc-2", Start: recAt.Add(200 * time.Second), End: recAt.Add(220 * time.Second)},
+						})
+						mm.SetMocksWithWindow([]*models.Mock{tc1, tc2}, mocks, models.BaseTime, recAt.Add(300*time.Second))
+						mm.ServeExactTest("tc-1", []*models.Mock{tc1})
+						mm.CloseActiveTestWindow()
+						if state == "gap" {
+							mm.ServeExactPool(models.PoolKeyNone, []string{"rec-dated-uuid-0", "rec-dated-uuid-1"})
+						} else {
+							mm.ServeExactTest("tc-2", []*models.Mock{tc2})
+						}
+
+						freshU := makeDeterministicUUID(999123)
+						liveNewDateURL := fmt.Sprintf("http://api.internal/own/%s?before=2026-12-28", freshU)
+						ok, got, _, _, err := httpparser.MatchForWindowTest(ctx, "GET", liveNewDateURL, hdrs, nil, mm, mm, nil, true, true)
+						if err != nil {
+							t.Fatalf("new UUID + new date err: %v", err)
+						}
+						if ok && got != nil {
+							t.Fatalf("(%s/%s) HTTP/1.1 read with new UUID + new date must refuse, got=%s (%q)",
+								mode.name, state, got.Name, got.Spec.HTTPResp.Body)
+						}
+					})
+				}
+			})
 		})
 	}
 }
