@@ -2392,64 +2392,15 @@ func (h *HTTP) matchGiantOutsidePause(
 	unmaskedN := unmaskedStrictNoise(n)
 	liveFields, _, liveFieldsOverLimit := extractHTTPOutsideLiveFields(input, n, now, maxHTTPOutsideOwnerFields)
 
+	var fieldLookup *httpGiantMockFieldLookup
+	if !liveFieldsOverLimit && len(liveFields) > 0 {
+		fieldLookup = newHTTPGiantMockFieldLookup(ctx, mockDb, input, live, dynID, streamKeys, liveFields)
+	}
 	giantMockFieldValue := func(m *models.Mock, fieldPath string) (string, bool) {
-		if m == nil || m.Spec.HTTPReq == nil {
+		if fieldLookup == nil {
 			return "", false
 		}
-		var raw string
-		var ok bool
-		switch {
-		case strings.HasPrefix(fieldPath, "path."):
-			segIdx, err := strconv.Atoi(strings.TrimPrefix(fieldPath, "path."))
-			if err != nil || segIdx < 0 {
-				return "", false
-			}
-			rp, okP := recordedURLPath(m.Spec.HTTPReq.URL)
-			if !okP {
-				return "", false
-			}
-			segs := strings.Split(strings.Trim(rp, "/"), "/")
-			if segIdx >= len(segs) {
-				return "", false
-			}
-			raw, ok = segs[segIdx], true
-		case strings.HasPrefix(fieldPath, "query."):
-			key := strings.TrimPrefix(fieldPath, "query.")
-			if u, err := url.Parse(m.Spec.HTTPReq.URL); err == nil && u != nil {
-				if vs, exists := u.Query()[key]; exists && len(vs) > 0 {
-					raw, ok = strings.Join(vs, ","), true
-				}
-			}
-			if !ok && m.Spec.HTTPReq.URLParams != nil {
-				if v, exists := m.Spec.HTTPReq.URLParams[key]; exists {
-					raw, ok = v, true
-				}
-			}
-		case strings.HasPrefix(fieldPath, "body."):
-			rb := recordedBody(m.Spec.HTTPReq)
-			if len(rb) == 0 || !pkg.IsJSON(rb) {
-				return "", false
-			}
-			dec := json.NewDecoder(bytes.NewReader(rb))
-			dec.UseNumber()
-			var doc any
-			if dec.Decode(&doc) != nil {
-				return "", false
-			}
-			v, exists := lookupJSONDotPath(doc, strings.TrimPrefix(fieldPath, "body."))
-			if !exists {
-				return "", false
-			}
-			raw, ok = formatOutsideJSONScalar(v)
-		}
-		if !ok {
-			return "", false
-		}
-		norm, skip := normalizeOutsideOwnerFieldValue(raw, recordedTimestampOf(m))
-		if skip {
-			return "", false
-		}
-		return norm, true
+		return fieldLookup.Value(m, fieldPath)
 	}
 
 	const (
