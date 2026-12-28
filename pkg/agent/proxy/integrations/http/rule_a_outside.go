@@ -20,101 +20,44 @@ import (
 	"go.uber.org/zap"
 )
 
-func isASCIIHexDigit(c byte) bool {
-	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
-}
-
-// isUUID36Hex reports whether s is a non-nil 36-character 8-4-4-4-12 hex UUID.
-func isUUID36Hex(s string) bool {
-	if len(s) != 36 {
-		return false
-	}
-	nonZero := false
-	for i := 0; i < 36; i++ {
-		c := s[i]
-		switch i {
-		case 8, 13, 18, 23:
-			if c != '-' {
-				return false
-			}
-		default:
-			if !isASCIIHexDigit(c) {
-				return false
-			}
-			if c != '0' {
-				nonZero = true
-			}
+// httpWriteAdmitFieldName attaches the HTTP route path to a diff field name
+// (stripping the generic body./query. wrapper) so the shared dynamicval admit
+// list sees both the endpoint/table context and the column name.
+func httpWriteAdmitFieldName(input *req, diffPath string) string {
+	field := strings.TrimSpace(diffPath)
+	for _, pfx := range []string{"body.", "query.", "header."} {
+		if strings.HasPrefix(field, pfx) {
+			field = strings.TrimPrefix(field, pfx)
+			break
 		}
 	}
-	return nonZero
-}
-
-// isWriteSurelyMintedID reports whether both rec and live are surely
-// app-minted identifiers (UUID, ULID, ObjectID, or 16+ hex digits) rather than
-// short hex (12-hex container IDs), order-N, private IPs, or prefixed tokens.
-func isWriteSurelyMintedID(rec, live string) bool {
-	if (dynamicval.IsUUID(rec) && dynamicval.IsUUID(live)) ||
-		(isUUID36Hex(rec) && isUUID36Hex(live)) ||
-		(dynamicval.IsUUIDNoDash(rec) && dynamicval.IsUUIDNoDash(live)) ||
-		(dynamicval.IsULID(rec) && dynamicval.IsULID(live)) ||
-		(dynamicval.IsObjectID(rec) && dynamicval.IsObjectID(live)) {
-		return true
-	}
-	isLongHex := func(s string) bool {
-		if len(s) < 16 {
-			return false
+	if input != nil && input.url != nil {
+		route := strings.Trim(strings.TrimSpace(input.url.Path), "/")
+		if route != "" && field != "" {
+			return route + "." + field
 		}
-		for i := 0; i < len(s); i++ {
-			if !isASCIIHexDigit(s[i]) {
-				return false
-			}
-		}
-		return true
 	}
-	return isLongHex(rec) && isLongHex(live)
+	return field
 }
 
-// isHTTPWriteLockOrHostOwnerDiff reports whether fieldPath names a lock/host
-// owner field (e.g. ShedLock/Quartz locked_by, holderIdentity, host, pod,
-// worker) with plausible host/pod identifier values on both sides.
-func isHTTPWriteLockOrHostOwnerDiff(fieldPath, rec, live string) bool {
-	if rec == "" || live == "" {
-		return false
-	}
-	leaf := strings.ToLower(strings.TrimSpace(fieldPath))
-	if dot := strings.LastIndexByte(leaf, '.'); dot >= 0 {
-		leaf = leaf[dot+1:]
-	}
-	switch leaf {
-	case "locked_by", "lockedby", "holder_identity", "holderidentity",
-		"lock_owner", "lockowner", "owner_host", "ownerhost",
-		"host", "hostname", "pod", "pod_name", "podname",
-		"node", "node_name", "nodename", "instance", "instance_id",
-		"worker", "worker_id", "worker_name":
-		return true
-	}
-	return false
-}
-
-// isClockDateLikeLen rejects tiny values such as single-digit day_of_week
-// ("5" -> "6") so clock-shift detection never mistakes a weekday or small
-// integer for a calendar date or timestamp.
-func isClockDateLikeLen(s string) bool {
-	return len(s) >= 6
-}
-
-// httpWriteDiffDisallowed enforces the positive-list write rule: on a write,
-// a differing field that is not a counter, non-entity ephemeral, clock-shifted
-// date/time, surely app-minted ID (UUID/ULID/ObjectID/16+ hex), or lock/host
-// owner field is refused when:
-//  1. the recorded response is a bare receipt (isHTTPDataFreeWrite), refusing
-//     all non-minted/non-lock values on same day and next day in both states;
-//  2. another diff on the write is a moved clock date (3rd changed business
-//     value such as amount, mail, or day_of_week alongside a clock shift); or
-//  3. the differing field is an entity-ID/business-identity field carrying a
-//     non-minted non-plain-receipt value (order-N, 12-hex, IP, sess:<uuid>,
-//     batch number, birth date).
-func httpWriteDiffDisallowed(mockDb integrations.MockMemDb, input *req, m *models.Mock, diffs []strictField) bool {
+// httpWriteDiffDisallowed enforces the frozen shared bare-receipt write admit
+// list (dynamicval.AdmitBareReceiptWriteDiffWithOptions) on HTTP/1.1 writes:
+//  1. Bare or equal-answer receipts (isHTTPDataFreeWrite || shapeDataFree):
+//     refuse every differing value (including non-JSON whole bodies and
+//     added/removed/empty JSON keys) unless admitted by the shared admit list
+//     or by the named HTTP protocol exception (sequence counters and
+//     non-entity ephemeral request/trace IDs).
+//  2. Data-carrying writes with a moved clock date: refuse if any other
+//     non-counter, non-ephemeral field differs and is not admitted by the
+//     shared admit list (e.g. UUID + moved date + changed amount/mail/weekday).
+func httpWriteDiffDisallowed(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	input *req,
+	m *models.Mock,
+	diffs []strictField,
+	shapeDataFree bool,
+) bool {
 	if len(diffs) == 0 || m == nil || isReadOnlyHTTPInput(input) {
 		return false
 	}
@@ -123,28 +66,22 @@ func httpWriteDiffDisallowed(mockDb integrations.MockMemDb, input *req, m *model
 	if opts.Now.IsZero() {
 		opts.Now = integrations.AppClockNow(mockDb, time.Now())
 	}
-	bareReceipt := isHTTPDataFreeWrite(input, m)
-	hasMovedClock := false
-	hasNonMintedOther := false
-	hasNonMintedEntity := false
-	allSmallDig := func(s string) bool {
-		if len(s) == 0 || len(s) >= 10 {
-			return false
-		}
-		for i := 0; i < len(s); i++ {
-			if s[i] < '0' || s[i] > '9' {
-				return false
-			}
-		}
-		return true
+	if opts.AppZone == nil {
+		opts.AppZone = httpAppZoneOf(ctx)
 	}
+	bareReceipt := isHTTPDataFreeWrite(input, m) || shapeDataFree
+	hasMovedClock := false
+	hasUnadmittedOther := false
 	for _, f := range diffs {
 		single := []strictField{f}
+		// Named HTTP protocol exception (3.13.23): sequence counters and
+		// non-entity ephemeral request/trace headers/fields stay admitted.
 		if isOutsideCounterFieldPath(f.diff.Path) || allDiffsAreNonEntityEphemeral(single) {
 			continue
 		}
+		fieldName := httpWriteAdmitFieldName(input, f.diff.Path)
 		fieldOpts := opts
-		fieldOpts.FieldName = f.diff.Path
+		fieldOpts.FieldName = fieldName
 		if f.diff.Path == "path" {
 			rSegs := strings.Split(strings.Trim(strings.TrimSpace(unquoteStrictDiffVal(f.diff.Expected)), "/"), "/")
 			lSegs := strings.Split(strings.Trim(strings.TrimSpace(unquoteStrictDiffVal(f.diff.Actual)), "/"), "/")
@@ -152,7 +89,7 @@ func httpWriteDiffDisallowed(mockDb integrations.MockMemDb, input *req, m *model
 				if bareReceipt {
 					return true
 				}
-				hasNonMintedEntity = true
+				hasUnadmittedOther = true
 				continue
 			}
 			for i := range rSegs {
@@ -161,50 +98,62 @@ func httpWriteDiffDisallowed(mockDb integrations.MockMemDb, input *req, m *model
 				if rSeg == lSeg || rSeg == "" || lSeg == "" {
 					continue
 				}
-				if isClockDateLikeLen(rSeg) && isClockDateLikeLen(lSeg) && dynamicval.SameClockDistance(rSeg, lSeg, fieldOpts) {
+				if len(rSeg) >= 6 && len(lSeg) >= 6 && !fieldOpts.RecordedAt.IsZero() && dynamicval.MatchTimestamp(rSeg, lSeg, fieldOpts) {
 					hasMovedClock = true
 					continue
 				}
-				if isWriteSurelyMintedID(rSeg, lSeg) {
+				if dynamicval.AdmitBareReceiptWriteDiffWithOptions(fieldName, rSeg, lSeg, fieldOpts) {
 					continue
 				}
 				if bareReceipt {
 					return true
 				}
-				hasNonMintedOther = true
-				if !allSmallDig(rSeg) || !allSmallDig(lSeg) {
-					hasNonMintedEntity = true
+				hasUnadmittedOther = true
+			}
+			continue
+		}
+		if f.diff.Path == "body" {
+			recRaw := strings.TrimSpace(string(recordedBody(m.Spec.HTTPReq)))
+			liveRaw := strings.TrimSpace(string(input.body))
+			if recRaw == liveRaw {
+				continue
+			}
+			if recRaw != "" && liveRaw != "" {
+				if len(recRaw) >= 6 && len(liveRaw) >= 6 && !fieldOpts.RecordedAt.IsZero() && dynamicval.MatchTimestamp(recRaw, liveRaw, fieldOpts) {
+					hasMovedClock = true
+					continue
+				}
+				if dynamicval.AdmitBareReceiptWriteDiffWithOptions(fieldName, recRaw, liveRaw, fieldOpts) {
+					continue
 				}
 			}
+			if bareReceipt {
+				return true
+			}
+			hasUnadmittedOther = true
 			continue
 		}
 		rec := strings.TrimSpace(unquoteStrictDiffVal(f.diff.Expected))
 		live := strings.TrimSpace(unquoteStrictDiffVal(f.diff.Actual))
+		if bareReceipt && (f.diff.Kind != models.DiffKindValueChanged || rec == "" || live == "") {
+			return true
+		}
 		if rec == "" || live == "" || rec == live {
 			continue
 		}
-		if isClockDateLikeLen(rec) && isClockDateLikeLen(live) && dynamicval.SameClockDistance(rec, live, fieldOpts) {
+		if len(rec) >= 6 && len(live) >= 6 && !fieldOpts.RecordedAt.IsZero() && dynamicval.MatchTimestamp(rec, live, fieldOpts) {
 			hasMovedClock = true
 			continue
 		}
-		if isWriteSurelyMintedID(rec, live) {
-			continue
-		}
-		if isHTTPWriteLockOrHostOwnerDiff(f.diff.Path, rec, live) {
+		if dynamicval.AdmitBareReceiptWriteDiffWithOptions(fieldName, rec, live, fieldOpts) {
 			continue
 		}
 		if bareReceipt {
 			return true
 		}
-		hasNonMintedOther = true
-		p := strings.ToLower(strings.TrimSpace(f.diff.Path))
-		isEntityKey := (strings.HasPrefix(p, "body.") && isOutsideWriteProtectedBodyKey(p)) ||
-			(strings.HasPrefix(p, "query.") && isOutsideWriteEntityQueryKey(p))
-		if isEntityKey && (!allSmallDig(rec) || !allSmallDig(live)) {
-			hasNonMintedEntity = true
-		}
+		hasUnadmittedOther = true
 	}
-	return hasNonMintedEntity || (hasMovedClock && hasNonMintedOther)
+	return hasMovedClock && hasUnadmittedOther
 }
 
 // httpRuleAWriteDiffHasPlainEntityOrEcho reports whether any dynamicval-different
@@ -1463,7 +1412,7 @@ func (h *HTTP) selectOutsideRuleASecondLookOpt(
 				continue
 			}
 			if isNarrowOutsideHTTPWrite(input) {
-				if diffs := strictDiff(ctx, input, live, m, n); httpWriteDiffDisallowed(mockDb, input, m, diffs) {
+				if diffs := strictDiff(ctx, input, live, m, n); httpWriteDiffDisallowed(ctx, mockDb, input, m, diffs, shapeDataFree) {
 					continue
 				}
 			}
@@ -1783,7 +1732,7 @@ func (h *HTTP) selectOutsideRuleASecondLookFromStore(
 				}
 				usedIdx, rangeErr = integrations.RangeRecordedSetByKeys(db, models.HTTP, diskKeys, wrapped)
 			}
-			if usedIdx || exactOnlyDisk {
+			if usedIdx || (exactOnlyDisk && len(urlNoise) == 0 && !httpCompareBypassFastPaths.Load()) {
 				return true, rangeErr
 			}
 			if !stoppedEarly && rangeErr == nil && (rctx == nil || rctx.Err() == nil) {

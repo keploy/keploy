@@ -359,7 +359,7 @@ func allowHTTPChangedDiffInPhase(
 	if isReadOnlyHTTPInput(input) && !markedNoise && hasClockDateDiff(mockDb, m, diffs) && hasNonClockNonEphemeralReadDiff(mockDb, m, diffs) {
 		return false
 	}
-	if !isReadOnlyHTTPInput(input) && !markedNoise && httpWriteDiffDisallowed(mockDb, input, m, diffs) {
+	if !isReadOnlyHTTPInput(input) && !markedNoise && httpWriteDiffDisallowed(ctx, mockDb, input, m, diffs, false) {
 		return false
 	}
 
@@ -852,6 +852,24 @@ func isHTTPShapeDataFreeFromAnswers(input *req, shapeCands []*models.Mock) bool 
 		}
 	}
 	return true
+}
+
+// isHTTPShapeDataFreeInPool checks isHTTPShapeDataFreeFromAnswers over the
+// subset of pool mocks sharing input's method and exact path+query.
+func isHTTPShapeDataFreeInPool(input *req, pool []*models.Mock) bool {
+	if input == nil || len(pool) == 0 || isReadOnlyHTTPInput(input) {
+		return false
+	}
+	var same []*models.Mock
+	for _, pm := range pool {
+		if pm == nil || pm.Spec.HTTPReq == nil || string(pm.Spec.HTTPReq.Method) != input.method {
+			continue
+		}
+		if mockMatchesExactPathAndQuery(input, pm) {
+			same = append(same, pm)
+		}
+	}
+	return isHTTPShapeDataFreeFromAnswers(input, same)
 }
 
 func isAPIKeyQueryParamName(fieldPath string) (strong bool, ambiguous bool) {
@@ -1617,7 +1635,7 @@ func (h *HTTP) outsideDiffsAllowedWithPolicyAndPool(
 	if isReadOnlyHTTPInput(input) && hasClockDateDiff(mockDb, m, diffs) && hasNonClockNonEphemeralReadDiff(mockDb, m, diffs) {
 		return false
 	}
-	if !isReadOnlyHTTPInput(input) && httpWriteDiffDisallowed(mockDb, input, m, diffs) {
+	if !isReadOnlyHTTPInput(input) && httpWriteDiffDisallowed(ctx, mockDb, input, m, diffs, false) {
 		return false
 	}
 	var livePath, liveRawQuery string
@@ -1738,7 +1756,7 @@ func (h *HTTP) allowOutsideChangedValueForMockWithPoolAndDataFree(
 	if isReadOnlyHTTPInput(input) || isReadOnlyHTTPMock(m) {
 		return h.outsideDiffsAllowedForReadInGapWithMemo(ctx, mockDb, input, live, m, n, pool, readMemo)
 	}
-	if diffs := strictDiff(ctx, input, live, m, n); httpWriteDiffDisallowed(mockDb, input, m, diffs) {
+	if diffs := strictDiff(ctx, input, live, m, n); httpWriteDiffDisallowed(ctx, mockDb, input, m, diffs, shapeDataFree) {
 		return false
 	}
 	if inGap && !dataFree {

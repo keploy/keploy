@@ -531,7 +531,7 @@ func (h *HTTP) httpOutsideWriteDiffsForMock(
 			return nil, 0, false
 		}
 	}
-	if !isReadOnlyHTTPInput(input) && httpWriteDiffDisallowed(mockDb, input, m, maskedDiffs) {
+	if !isReadOnlyHTTPInput(input) && httpWriteDiffDisallowed(ctx, mockDb, input, m, maskedDiffs, shapeDataFree) {
 		return nil, 0, false
 	}
 	// Answers without data (plain ack, empty 200) on writes are answered before
@@ -3402,8 +3402,13 @@ func outsideReadDiffValueAllowed(ctx context.Context, mockDb integrations.MockMe
 			}
 			rc := urlSegmentTypeClass(rSegs[i])
 			lc := urlSegmentTypeClass(lSegs[i])
-			if rc == "" || rc != lc || (rc == "digits" && (len(rSegs[i]) < 10 || len(lSegs[i]) < 10)) {
+			if rc == "" || rc != lc {
 				return false
+			}
+			if rc == "digits" && (len(rSegs[i]) < 10 || len(lSegs[i]) < 10) {
+				if !isOutsideCallInGap(mockDb) {
+					return false
+				}
 			}
 		}
 		return anyDiff

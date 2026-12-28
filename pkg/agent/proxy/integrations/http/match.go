@@ -5427,7 +5427,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 					continue
 				}
 				if shapeDataFree {
-					if !isReadOnlyHTTPInput(input) && httpWriteDiffDisallowed(mockDb, input, m, strictDiff(ctx, input, liveDest, m, strictN)) {
+					if !isReadOnlyHTTPInput(input) && httpWriteDiffDisallowed(ctx, mockDb, input, m, strictDiff(ctx, input, liveDest, m, strictN), true) {
 						continue
 					}
 					filtered = append(filtered, m)
@@ -11765,7 +11765,7 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 		if len(diffs) == 0 {
 			continue
 		}
-		if !isReadOnlyHTTPInput(input) && httpWriteDiffDisallowed(mockDb, input, m, diffs) {
+		if !isReadOnlyHTTPInput(input) && httpWriteDiffDisallowed(ctx, mockDb, input, m, diffs, true) {
 			continue
 		}
 		pureReceipt := !m.HasSpilledResponse() && isHTTPPureReceiptResponse(m.Spec.HTTPResp)

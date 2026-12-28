@@ -2591,7 +2591,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 					if isOutsideCallInGap(mockDb) && !isHTTPDataFreeWrite(input, m) && (!multiExactURLWrite || responseEchoesNonClockRecordedDiffValue(mockDb, m, diffs)) {
 						return false, nil
 					}
-					if !isReadReq && isHTTPDataFreeWrite(input, m) && httpWriteDiffDisallowed(mockDb, input, m, diffs) {
+					if !isOwn && !isReadReq && !allDiffsMarkedAsNoise(diffs, candMarks) && isHTTPDataFreeWrite(input, m) && httpWriteDiffDisallowed(ctx, mockDb, input, m, diffs, false) {
 						return false, nil
 					}
 					appCands = append(appCands, cand)
@@ -2609,6 +2609,9 @@ func (h *HTTP) strictDynamicValServeModeCore(
 							wordTemplateOK = true
 						}
 					}
+				}
+				if !isOwn && !isReadReq && !allDiffsMarkedAsNoise(diffs, candMarks) && isHTTPShapeDataFreeInPool(input, pool) && httpWriteDiffDisallowed(ctx, mockDb, input, m, diffs, true) {
+					return false, nil
 				}
 				if !allowHTTPChangedDiffInPhase(ctx, mockDb, input, m, isOwn, diffs, cand, candMarks, wordTemplateOK, multiExactURLWrite, outsideReadMemo) {
 					if lf, okLogin := httpLoginRenewalAllowed(mockDb, input, m, diffs, pool); okLogin {

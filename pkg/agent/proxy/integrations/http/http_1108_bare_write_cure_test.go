@@ -3,6 +3,7 @@ package http_test
 import (
 	"context"
 	"crypto/md5"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
@@ -21,6 +22,25 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 )
+
+func cure1108KSUIDAt(t time.Time, payload16 [16]byte) string {
+	const base62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+	const ksuidEpoch = 1400000000
+	var raw [20]byte
+	binary.BigEndian.PutUint32(raw[:4], uint32(t.Unix()-ksuidEpoch))
+	copy(raw[4:], payload16[:])
+	var out [27]byte
+	for i := len(out) - 1; i >= 0; i-- {
+		rem := uint32(0)
+		for j := range raw {
+			cur := (rem << 8) | uint32(raw[j])
+			raw[j] = byte(cur / 62)
+			rem = cur % 62
+		}
+		out[i] = base62[rem]
+	}
+	return string(out[:])
+}
 
 func cure1108UUID(id int) string {
 	h := []byte(fmt.Sprintf("%x", md5.Sum([]byte(strconv.Itoa(id)))))
@@ -64,7 +84,11 @@ func sendCure1108HTTP(t *testing.T, h integrations.Integrations, db integrations
 		t.Fatalf("NewRequest: %v", err)
 	}
 	if body != "" {
-		req.Header.Set("Content-Type", "application/json")
+		if strings.HasPrefix(strings.TrimSpace(body), "{") {
+			req.Header.Set("Content-Type", "application/json")
+		} else {
+			req.Header.Set("Content-Type", "text/plain")
+		}
 	}
 	resp, err := tr.RoundTrip(req)
 	if err != nil {
@@ -312,6 +336,82 @@ func TestHTTP_RealDoor_1108_NonMintedBareWrites_And_GapMixedReads(t *testing.T) 
 							}
 						}
 					})
+				}
+			})
+
+			t.Run("r2_blockers_b1_b2_b3_b4_fa1", func(t *testing.T) {
+				// B1(a) non-JSON text/plain bare receipt, B1(b) added JSON key,
+				// B1(c) shapeDataFree equal-answer receipt {"saved":1},
+				// B2 non-host values in worker_id/instance_id/host/locked_by,
+				// B3 pure measured duration & KSUID bare receipts,
+				// FA1 +1 day shifted birth date 1990-04-12 -> 1990-04-13.
+				var kp1, kp2 [16]byte
+				copy(kp1[:], []byte{0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88})
+				copy(kp2[:], []byte{0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01})
+				recKSUID := cure1108KSUIDAt(recAt.Add(59*time.Second), kp1)
+				liveKSUID := cure1108KSUIDAt(liveNow, kp2)
+				plainRec := makeMock("plain-txt", http.MethodPost, "http://127.0.0.1:8097/plain-txt", "order-1500001", `{"ok":true}`, recAt.Add(50*time.Second), false)
+				plainRec.Spec.HTTPReq.Header["Content-Type"] = "text/plain"
+				pool := []*models.Mock{
+					plainRec,
+					makeMock("added-key", http.MethodPost, "http://127.0.0.1:8097/added-key", `{"id":"order-1500001"}`, `{"ok":true}`, recAt.Add(51*time.Second), false),
+					makeMock("saved-0", http.MethodPost, "http://127.0.0.1:8097/saved", fmt.Sprintf(`{"id":"order-1500001","made":"%s"}`, recDay), `{"saved":1}`, recAt.Add(52*time.Second), false),
+					makeMock("saved-1", http.MethodPost, "http://127.0.0.1:8097/saved", fmt.Sprintf(`{"id":"order-1500002","made":"%s"}`, recDay), `{"saved":1}`, recAt.Add(53*time.Second), false),
+					makeMock("b2-worker", http.MethodPost, "http://127.0.0.1:8097/b2-worker", `{"worker_id":"order-1500001"}`, `{"ok":true}`, recAt.Add(54*time.Second), false),
+					makeMock("b2-inst", http.MethodPost, "http://127.0.0.1:8097/b2-inst", `{"instance_id":1500001}`, `{"ok":true}`, recAt.Add(55*time.Second), false),
+					makeMock("b2-host", http.MethodPost, "http://127.0.0.1:8097/b2-host", `{"host":"10.0.1.5"}`, `{"ok":true}`, recAt.Add(56*time.Second), false),
+					makeMock("b2-lock-bad", http.MethodPost, "http://127.0.0.1:8097/b2-lock", `{"locked_by":"worker-pod-a"}`, `{"ok":true}`, recAt.Add(57*time.Second), false),
+					makeMock("b3-meas", http.MethodPost, "http://127.0.0.1:8097/b3-meas", `{"duration":"12.4ms"}`, `{"ok":true}`, recAt.Add(58*time.Second), false),
+					makeMock("b3-ksuid", http.MethodPost, "http://127.0.0.1:8097/b3-ksuid", fmt.Sprintf(`{"id":%q}`, recKSUID), `{"ok":true}`, recAt.Add(59*time.Second), false),
+					makeMock("fa1-birth", http.MethodPost, "http://127.0.0.1:8097/fa1-birth", fmt.Sprintf(`{"birth_date":"1990-04-12","made":"%s"}`, recDay), `{"ok":true}`, recAt.Add(60*time.Second), false),
+					makeMock("b4-num-rec", http.MethodGet, fmt.Sprintf("http://127.0.0.1:8097/num/%d?before=%s", 1900001, recDay), "", "own-1900001", recAt.Add(61*time.Second), false),
+				}
+				mm, h := mountEnv(t, mode, false, pool)
+
+				// B1(a) non-JSON text/plain bare receipt MUST refuse
+				if code, body := sendCure1108HTTP(t, h, mm, http.MethodPost, "http://127.0.0.1:8097/plain-txt", "order-8900100"); code == http.StatusOK {
+					t.Errorf("[%s] B1(a) non-JSON bare receipt MUST refuse, got 200 %q", modeName, body)
+				}
+				// B1(b) added JSON key MUST refuse
+				if code, body := sendCure1108HTTP(t, h, mm, http.MethodPost, "http://127.0.0.1:8097/added-key", `{"id":"order-1500001","extra":"order-8900100"}`); code == http.StatusOK {
+					t.Errorf("[%s] B1(b) added JSON key bare receipt MUST refuse, got 200 %q", modeName, body)
+				}
+				// B1(c) shapeDataFree equal-answer receipt {"saved":1} MUST refuse
+				if code, body := sendCure1108HTTP(t, h, mm, http.MethodPost, "http://127.0.0.1:8097/saved", fmt.Sprintf(`{"id":"order-8900100","made":"%s"}`, recDay)); code == http.StatusOK {
+					t.Errorf("[%s] B1(c) shapeDataFree equal-answer receipt MUST refuse, got 200 %q", modeName, body)
+				}
+				// B2 non-host values MUST refuse
+				for _, tc := range []struct {
+					name, path, body string
+				}{
+					{"worker_id_order", "/b2-worker", `{"worker_id":"order-8900100"}`},
+					{"instance_id_num", "/b2-inst", `{"instance_id":8900100}`},
+					{"host_privip", "/b2-host", `{"host":"10.0.9.99"}`},
+					{"locked_by_order", "/b2-lock", `{"locked_by":"order-8900100"}`},
+					{"locked_by_num", "/b2-lock", `{"locked_by":8900100}`},
+					{"locked_by_email", "/b2-lock", `{"locked_by":"alice@example.com"}`},
+				} {
+					if code, body := sendCure1108HTTP(t, h, mm, http.MethodPost, "http://127.0.0.1:8097"+tc.path, tc.body); code == http.StatusOK {
+						t.Errorf("[%s] B2 %s MUST refuse, got 200 %q", modeName, tc.name, body)
+					}
+				}
+				// B3 pure measured & KSUID bare receipts MUST stay answered
+				if code, body := sendCure1108HTTP(t, h, mm, http.MethodPost, "http://127.0.0.1:8097/b3-meas", `{"duration":"15.1ms"}`); code != http.StatusOK || body != `{"ok":true}` {
+					t.Errorf("[%s] B3 measured bare receipt MUST stay answered, got %d %q", modeName, code, body)
+				}
+				if code, body := sendCure1108HTTP(t, h, mm, http.MethodPost, "http://127.0.0.1:8097/b3-ksuid", fmt.Sprintf(`{"id":%q}`, liveKSUID)); code != http.StatusOK || body != `{"ok":true}` {
+					t.Errorf("[%s] B3 KSUID bare receipt MUST stay answered, got %d %q", modeName, code, body)
+				}
+				// FA1 +1 day shifted birth date MUST refuse
+				if code, body := sendCure1108HTTP(t, h, mm, http.MethodPost, "http://127.0.0.1:8097/fa1-birth", fmt.Sprintf(`{"birth_date":"1990-04-13","made":"%s"}`, liveDay)); code == http.StatusOK {
+					t.Errorf("[%s] FA1 +1d shifted birth date MUST refuse, got 200 %q", modeName, body)
+				}
+				// B4 same-day plain-number gap read MUST stay answered; next-day MUST refuse
+				if code, body := sendCure1108HTTP(t, h, mm, http.MethodGet, fmt.Sprintf("http://127.0.0.1:8097/num/8900100?before=%s", recDay), ""); code != http.StatusOK || body != "own-1900001" {
+					t.Errorf("[%s] B4 same-day plain-number gap read MUST stay answered (own-1900001), got %d %q", modeName, code, body)
+				}
+				if code, body := sendCure1108HTTP(t, h, mm, http.MethodGet, fmt.Sprintf("http://127.0.0.1:8097/num/8900100?before=%s", liveDay), ""); code == http.StatusOK {
+					t.Errorf("[%s] B4 next-day plain-number gap read MUST refuse, got 200 %q", modeName, body)
 				}
 			})
 		})
