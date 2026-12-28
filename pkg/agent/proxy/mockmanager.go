@@ -6027,6 +6027,33 @@ func (m *MockManager) streamWindowOffHeapCohortPartitionedIn(
 	return nil
 }
 
+// exactViewShowsForHydrate enforces exact-view visibility for O(1) name
+// hydration across both open-test views (v.test != "") and between-tests/gap
+// views (v.test == ""), matching showsStaticTo without dropping spent mocks so
+// repeatable reads and released-choice fallbacks hydrate used recordings
+// uniformly. Under default mode (!provenswitch.On()) at app start, mirrors
+// filterWindowChunkIn's boot-pool rules.
+func exactViewShowsForHydrate(v *exactView, mk *models.Mock) bool {
+	if v == nil || mk == nil {
+		return mk != nil
+	}
+	if !v.isReusableWorkerMock(mk) && v.isLaterPauseAtAppStart(mk) {
+		return false
+	}
+	if v.test == "" && v.atAppStart && !provenswitch.On() {
+		if mk.Name != "" {
+			if v.holds(mk.Name) {
+				return false
+			}
+			if _, rep := v.sourcesReplaced[mk.Name]; rep {
+				return false
+			}
+		}
+		return true
+	}
+	return v.showsStaticTo(mk, v.test != "")
+}
+
 // loadWindowMockByNameIn resolves one visible recording of (kind, name) in
 // O(1) -- checking resident memory first (open test owned slice, staged outside
 // map, and resident trees via their O(1) byName index) and then performing a
@@ -6037,7 +6064,7 @@ func (m *MockManager) loadWindowMockByNameIn(v *exactView, kind models.Kind, nam
 	if m == nil || m.closed.Load() || name == "" {
 		return nil, nil
 	}
-	// 1. Open test's owned slice (always visible in v).
+	// 1. View's owned slice (open test owned recordings or gap ahead recordings).
 	if v != nil && v.index != nil {
 		if pos, ok := v.index[name]; ok && pos >= 0 && pos < len(v.owned) {
 			if cand := v.owned[pos]; cand != nil && (kind == "" || cand.Kind == kind) {
@@ -6054,10 +6081,7 @@ func (m *MockManager) loadWindowMockByNameIn(v *exactView, kind models.Kind, nam
 			if v.test != "" && !visibleInOpenTest(v, cand.Name) {
 				return nil
 			}
-			if v.test != "" && !v.showsStaticTo(cand, true) {
-				return nil
-			}
-			if !v.isReusableWorkerMock(cand) && v.isLaterPauseAtAppStart(cand) {
+			if !exactViewShowsForHydrate(v, cand) {
 				return nil
 			}
 			return v.learned(cand)
@@ -6073,7 +6097,15 @@ func (m *MockManager) loadWindowMockByNameIn(v *exactView, kind models.Kind, nam
 	}
 
 	// 3. Resident trees (O(1) via findByNameAndKind when indexed).
-	for _, tr := range []*TreeDb{m.startupTree(), m.filteredTree(), m.unfilteredTree()} {
+	// When no test is open (v.test == ""), skip filteredTree so per-test
+	// recordings are never returned in either app-start or between-tests gaps.
+	var trees []*TreeDb
+	if v != nil && v.test == "" {
+		trees = []*TreeDb{m.startupTree(), m.unfilteredTree()}
+	} else {
+		trees = []*TreeDb{m.startupTree(), m.filteredTree(), m.unfilteredTree()}
+	}
+	for _, tr := range trees {
 		if tr == nil {
 			continue
 		}

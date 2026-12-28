@@ -2502,7 +2502,12 @@ func (w *UnfilteredWindow) loadByNameIn(m *MockManager, v *exactView, kind model
 		w.mu.Unlock()
 		return nil, nil
 	}
-	var postServe *models.Mock
+	var (
+		postServe       *models.Mock
+		hasSortOverride bool
+		sortOrder       int64
+		isFiltered      bool
+	)
 	if ov, ok := w.overlay[name]; ok {
 		if ov.deleted {
 			w.mu.Unlock()
@@ -2510,6 +2515,10 @@ func (w *UnfilteredWindow) loadByNameIn(m *MockManager, v *exactView, kind model
 		}
 		if ov.postServe != nil {
 			postServe = ov.postServe
+		} else if ov.hasSortOverride {
+			hasSortOverride = true
+			sortOrder = ov.sortOrder
+			isFiltered = ov.isFiltered
 		}
 	}
 	applyMapping := w.applyMapping
@@ -2524,10 +2533,7 @@ func (w *UnfilteredWindow) loadByNameIn(m *MockManager, v *exactView, kind model
 		if kind != "" && postServe.Kind != kind {
 			return nil, nil
 		}
-		if v != nil && v.test != "" && !v.showsStaticTo(postServe, true) {
-			return nil, nil
-		}
-		if v != nil && !v.isReusableWorkerMock(postServe) && v.isLaterPauseAtAppStart(postServe) {
+		if !exactViewShowsForHydrate(v, postServe) {
 			return nil, nil
 		}
 		return postServe, nil
@@ -2557,10 +2563,11 @@ func (w *UnfilteredWindow) loadByNameIn(m *MockManager, v *exactView, kind model
 			return nil, nil
 		}
 	}
-	if v != nil && v.test != "" && !v.showsStaticTo(mk, true) {
-		return nil, nil
+	if hasSortOverride {
+		mk.TestModeInfo.SortOrder = sortOrder
+		mk.TestModeInfo.IsFiltered = isFiltered
 	}
-	if v != nil && !v.isReusableWorkerMock(mk) && v.isLaterPauseAtAppStart(mk) {
+	if !exactViewShowsForHydrate(v, mk) {
 		return nil, nil
 	}
 	return mk, nil

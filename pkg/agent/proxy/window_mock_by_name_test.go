@@ -136,3 +136,128 @@ func TestReleaseExactTest_BumpsStructuralOutsidePoolRevisionOnReclaim(t *testing
 		t.Fatalf("expected OutsidePoolStructuralRevision to advance on reclaim: before=%d after=%d", revBefore, revAfter)
 	}
 }
+
+func TestLoadWindowMockByName_GapViewDoesNotLeakFilteredOrNonPoolMocks(t *testing.T) {
+	t0 := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	perTest := &models.Mock{
+		Version: models.GetVersion(),
+		Name:    "tc1-private-mock",
+		Kind:    models.HTTP,
+		Spec: models.MockSpec{
+			ReqTimestampMock: t0,
+			HTTPReq:          &models.HTTPReq{Method: models.Method("GET"), URL: "/v1/private"},
+			HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: "secret"},
+		},
+	}
+	nonPoolUnf := &models.Mock{
+		Version: models.GetVersion(),
+		Name:    "other-nonpool-mock",
+		Kind:    models.HTTP,
+		Spec: models.MockSpec{
+			ReqTimestampMock: t0.Add(time.Second),
+			HTTPReq:          &models.HTTPReq{Method: models.Method("GET"), URL: "/v1/other"},
+			HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: "other"},
+		},
+	}
+	poolMock := &models.Mock{
+		Version: models.GetVersion(),
+		Name:    "gap-pool-mock",
+		Kind:    models.HTTP,
+		Spec: models.MockSpec{
+			ReqTimestampMock: t0.Add(2 * time.Second),
+			HTTPReq:          &models.HTTPReq{Method: models.Method("GET"), URL: "/v1/pool"},
+			HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: "pool"},
+		},
+	}
+
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	defer mm.Close()
+	mm.SetFilteredMocks([]*models.Mock{perTest})
+	mm.SetUnFilteredMocks([]*models.Mock{nonPoolUnf, poolMock})
+
+	// App-start (before first test): filteredTree per-test recording MUST NOT leak.
+	mm.ServeExactPool("start-pool", []string{"gap-pool-mock"})
+	if gotStart, err := integrations.HydrateWindowMockByName(mm, models.HTTP, nil, "tc1-private-mock"); err != nil || gotStart != nil {
+		t.Fatalf("app-start view leaked filteredTree per-test mock: got=%v err=%v", gotStart, err)
+	}
+
+	// Open and close a test so we enter a between-tests gap (atAppStart == false),
+	// with ONLY gap-pool-mock in the active pool.
+	mm.ServeExactTest("tc-0", nil)
+	mm.ServeExactPool("gap-1", []string{"gap-pool-mock"})
+
+	// Per-test recording in filteredTree MUST NOT leak in a gap view.
+	gotPerTest, err := integrations.HydrateWindowMockByName(mm, models.HTTP, nil, "tc1-private-mock")
+	if err != nil || gotPerTest != nil {
+		t.Fatalf("gap view leaked per-test mock: got=%v err=%v", gotPerTest, err)
+	}
+	// Non-pool recording in unfilteredTree MUST NOT leak in an exact gap view.
+	gotNonPool, err := integrations.HydrateWindowMockByName(mm, models.HTTP, nil, "other-nonpool-mock")
+	if err != nil || gotNonPool != nil {
+		t.Fatalf("gap view leaked non-pool mock: got=%v err=%v", gotNonPool, err)
+	}
+	// Active pool mock MUST still resolve in O(1).
+	gotPool, err := integrations.HydrateWindowMockByName(mm, models.HTTP, nil, "gap-pool-mock")
+	if err != nil || gotPool == nil || gotPool.Name != "gap-pool-mock" {
+		t.Fatalf("gap view failed to resolve active pool mock: got=%v err=%v", gotPool, err)
+	}
+}
+
+func TestLoadWindowMockByName_UnfilteredWindowRestoresSortOverrideOverlay(t *testing.T) {
+	unreg := integrations.RegisterWindowKeyExtractor(models.HTTP, func(m *models.Mock) ([]string, bool, uint8) {
+		if m != nil && m.Spec.HTTPReq != nil {
+			return []string{"GET:" + m.Spec.HTTPReq.URL}, false, 0
+		}
+		return nil, true, 0
+	})
+	defer unreg()
+
+	t0 := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	store, err := NewDiskMocksWithBudget(zap.NewNop(), 1)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	mk := &models.Mock{
+		Version: models.GetVersion(),
+		Name:    "unf-evicted-1",
+		Kind:    models.HTTP,
+		Spec: models.MockSpec{
+			ReqTimestampMock: t0,
+			ResTimestampMock: t0.Add(time.Millisecond),
+			HTTPReq:          &models.HTTPReq{Method: models.Method("GET"), URL: "/v1/session"},
+			HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: "session"},
+		},
+	}
+	if err := store.Add(mk); err != nil {
+		t.Fatalf("store.Add: %v", err)
+	}
+
+	uw, err := NewUnfilteredWindow(store, 32<<20, nil, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewUnfilteredWindow: %v", err)
+	}
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	defer mm.Close()
+	mm.SetUnfilteredWindow(uw)
+	uw.mu.Lock()
+	uw.applyMapping = true
+	uw.currentMapping = map[string]bool{"unf-evicted-1": false}
+	uw.overlay["unf-evicted-1"] = windowOverlayEntry{
+		hasSortOverride: true,
+		sortOrder:       987654,
+		isFiltered:      true,
+	}
+	uw.mu.Unlock()
+	uw.published.Store(true)
+
+	got, err := integrations.HydrateWindowMockByName(mm, models.HTTP, nil, "unf-evicted-1")
+	if err != nil || got == nil {
+		t.Fatalf("UnfilteredWindow HydrateWindowMockByName failed: got=%v err=%v", got, err)
+	}
+	if got.TestModeInfo.SortOrder != 987654 || !got.TestModeInfo.IsFiltered {
+		t.Fatalf("overlay sortOverride lost on loadByNameIn: SortOrder=%d IsFiltered=%v (want 987654, true)",
+			got.TestModeInfo.SortOrder, got.TestModeInfo.IsFiltered)
+	}
+}

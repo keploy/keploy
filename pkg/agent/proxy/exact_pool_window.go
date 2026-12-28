@@ -1691,6 +1691,7 @@ func (w *ExactPoolWindow) loadByNameIn(m *MockManager, v *exactView, kind models
 	}
 	pkg.UpdateSortCounterIfHigher(w.maxFullSortOrder)
 	setGen := m.setGen.Load()
+	pubGen := w.publishGen.Load()
 	meta, ok, err := w.store.LookupEntryMetaByName(name)
 	if err != nil || !ok {
 		return nil, err
@@ -1702,13 +1703,13 @@ func (w *ExactPoolWindow) loadByNameIn(m *MockManager, v *exactView, kind models
 	if err != nil || mk == nil {
 		return nil, err
 	}
+	if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
+		return nil, nil
+	}
 	if kind != "" && mk.Kind != kind {
 		return nil, nil
 	}
-	if v != nil && v.test != "" && !v.showsStaticTo(mk, true) {
-		return nil, nil
-	}
-	if v != nil && !v.isReusableWorkerMock(mk) && v.isLaterPauseAtAppStart(mk) {
+	if !exactViewShowsForHydrate(v, mk) {
 		return nil, nil
 	}
 	if meta.GlobalIdx >= 0 {
@@ -1802,12 +1803,15 @@ func (w *ExactPoolWindow) AdmitServedMock(m *MockManager, mk *models.Mock) error
 	}
 	m.notePoolWindowAdmitted(entry)
 	m.treesMu.Unlock()
+	// Bump outside-pool admit revision BEFORE releasing w.mu (m.revMu is a
+	// leaf mutex) so no concurrent staging index build can observe ug as
+	// resident in w.resident while still seeing the pre-admit revision.
+	m.bumpOutsidePoolAdmitKind(mk.Kind)
 	w.mu.Unlock()
 
 	pkg.UpdateSortCounterIfHigher(w.maxFullSortOrder)
 	m.bumpRevisionKind(mk.Kind)
 	m.bumpSessionKind(mk.Kind)
-	m.bumpOutsidePoolAdmitKind(mk.Kind)
 	return nil
 }
 
