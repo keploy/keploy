@@ -557,6 +557,16 @@ func isShapeBucketSlotSafeWithOpts(slot ShapeBucketSlot, opts ShapeBucketSlotSaf
 	return safe, sawUUID
 }
 
+// isShapeBucketBareRefusableID reports whether slot carries a bare structured
+// ID (UUID/ULID/KSUID/ObjectID/16..32-hex, never wrapped like "sess:<uuid>" or
+// "/orders/<uuid>") on a non-unsafe field name.
+func isShapeBucketBareRefusableID(slot ShapeBucketSlot) bool {
+	_, cls, safe, sawUUID := classifyShapeBucketSlot(slot, ShapeBucketSlotSafeOpts{
+		UUIDSafeInView: true,
+	})
+	return safe && sawUUID && cls == shapeBucketSafeClassUUID
+}
+
 // classifyShapeBucketSlot enforces the positive-list judge invariant and
 // returns (canonicalKey, class, safe, sawUUID). Callers that track per-slot
 // class should merge recorded classes via shapeBucketMergeCohortSafeClass

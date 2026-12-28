@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"sort"
-	"strings"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
@@ -418,6 +417,9 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 	} else {
 		_, _ = sigH.Write([]byte{'R', 0})
 	}
+	if opts.RefuseUnknownUUID {
+		_, _ = sigH.Write([]byte{'K', 1})
+	}
 
 	safeMiss := false
 	for p := 0; p < idx.NumSlots && p < len(liveSlots); p++ {
@@ -451,11 +453,18 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 					continue
 				}
 			}
-		} else if isLiveSlotAppMintedOrNonRefusable(liveSl) {
-			// RefuseUnclear may refuse VerdictUnclear values only, NEVER
-			// AppMinted tokens (UUID, sess:<uuid>, ULID, 16+ hex, JWT,
-			// timestamps, measured/redacted values).
-			continue
+		} else {
+			// RefuseUnclear may refuse non-AppMinted VerdictUnclear values
+			// only, using the exact same single source of truth as build.go
+			// and slots.go (never UUIDs, wrapped IDs, runtime numeric/clock
+			// fields, compact datetimes, fractional epochs, JWTs, or tokens).
+			_, _, okUnclear, sawUUID := classifyShapeBucketSlot(liveSl, ShapeBucketSlotSafeOpts{
+				UUIDSafeInView:      idx.UUIDSafeInView,
+				AllowUnclearRefusal: true,
+			})
+			if !okUnclear || sawUUID {
+				continue
+			}
 		}
 		h, ok := idx.canonicalQuerySlotHash(p, liveSl)
 		if !ok {
@@ -495,9 +504,10 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 	// first and is hashed into BucketSig so distinct recorded UUIDs never
 	// share a rank entry.
 	type uuidProbeHit struct {
-		pos     int
-		hash    uint64
-		recIdxs []uint32
+		pos           int
+		hash          uint64
+		recIdxs       []uint32
+		bareRefusable bool
 	}
 	var uuidHits []uuidProbeHit
 	var uuidMissPositions []int
@@ -524,14 +534,22 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 			if len(pi.hashes) == 0 {
 				continue
 			}
+			canRefuseBareID := opts.RefuseUnknownUUID &&
+				idx.AllAnswersHaveData &&
+				!idx.HasOwnedByOpenTest &&
+				idx.posBareIDRefusable != nil &&
+				p < len(idx.posBareIDRefusable) &&
+				idx.posBareIDRefusable[p] &&
+				isShapeBucketBareRefusableID(liveSl)
 			lo, hi := findHashRange(pi.hashes, h)
 			if lo < hi {
 				uuidHits = append(uuidHits, uuidProbeHit{
-					pos:     p,
-					hash:    h,
-					recIdxs: pi.recIdxs[lo:hi],
+					pos:           p,
+					hash:          h,
+					recIdxs:       pi.recIdxs[lo:hi],
+					bareRefusable: canRefuseBareID,
 				})
-			} else if opts.RefuseUnknownUUID && idx.AllAnswersHaveData && !isShapeBucketUnsafeFieldName(liveSl.FieldName) {
+			} else if canRefuseBareID {
 				if len(idx.undecidedRecs) == 0 {
 					return shapeBucketWholeSetResolution{wholeSetEmpty: true}
 				}
@@ -578,6 +596,58 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 				copy(bsig[:], sigH.Sum(nil))
 				return shapeBucketWholeSetResolution{
 					cands:               narrowed,
+					bucketSig:           bsig,
+					ownedByRecordedUUID: true,
+				}
+			}
+			// Full intersection across all UUID slots was empty. When
+			// RefuseUnknownUUID is active on bare-ID-only slots, intersect
+			// ONLY the bareRefusable hits so unsafe/wrapped ID positions
+			// never trigger a false refusal while conflicting bare IDs refuse.
+			var bareNarrowed []uint32
+			hasBare := false
+			for _, uh := range uuidHits {
+				if !uh.bareRefusable {
+					continue
+				}
+				if !hasBare {
+					bareNarrowed = uh.recIdxs
+					hasBare = true
+				} else if len(bareNarrowed) > 0 {
+					bareNarrowed = intersectSortedUint32(bareNarrowed, uh.recIdxs)
+				}
+			}
+			if hasBare {
+				if len(bareNarrowed) == 0 {
+					if len(idx.undecidedRecs) == 0 {
+						return shapeBucketWholeSetResolution{wholeSetEmpty: true}
+					}
+					_, _ = sigH.Write([]byte{'X', 0})
+					var bsig [32]byte
+					copy(bsig[:], sigH.Sum(nil))
+					return shapeBucketWholeSetResolution{
+						cands:     idx.undecidedRecs,
+						bucketSig: bsig,
+					}
+				}
+				if len(idx.undecidedRecs) > 0 {
+					bareNarrowed = unionSortedUint32(bareNarrowed, idx.undecidedRecs)
+				}
+				for _, uh := range uuidHits {
+					if uh.bareRefusable {
+						sigBuf[0] = 'U'
+						binary.LittleEndian.PutUint32(sigBuf[1:5], uint32(uh.pos))
+						binary.LittleEndian.PutUint64(sigBuf[5:13], uh.hash)
+						_, _ = sigH.Write(sigBuf[:13])
+					} else {
+						uuidMissPositions = append(uuidMissPositions, uh.pos)
+					}
+				}
+				writeUnknownUUIDs()
+				var bsig [32]byte
+				copy(bsig[:], sigH.Sum(nil))
+				return shapeBucketWholeSetResolution{
+					cands:               bareNarrowed,
 					bucketSig:           bsig,
 					ownedByRecordedUUID: true,
 				}
@@ -631,20 +701,51 @@ func (idx *ShapeBucketIndex) resolveWholeSetCandidates(liveSlots []ShapeBucketSl
 				binary.LittleEndian.PutUint64(sigBuf[5:13], uh.hash)
 				_, _ = sigH.Write(sigBuf[:13])
 			}
-		} else if opts.RefuseUnknownUUID && idx.AllAnswersHaveData {
-			if len(idx.undecidedRecs) == 0 {
-				return shapeBucketWholeSetResolution{wholeSetEmpty: true}
-			}
-			_, _ = sigH.Write([]byte{'X', 0})
-			var bsig [32]byte
-			copy(bsig[:], sigH.Sum(nil))
-			return shapeBucketWholeSetResolution{
-				cands:     idx.undecidedRecs,
-				bucketSig: bsig,
-			}
 		} else {
+			bareNarrowed := cur
+			hasBare := false
 			for _, uh := range uuidHits {
-				uuidMissPositions = append(uuidMissPositions, uh.pos)
+				if !uh.bareRefusable {
+					continue
+				}
+				hasBare = true
+				bareNarrowed = intersectSortedUint32(bareNarrowed, uh.recIdxs)
+				if len(bareNarrowed) == 0 {
+					break
+				}
+			}
+			if hasBare && len(bareNarrowed) == 0 {
+				if len(idx.undecidedRecs) == 0 {
+					return shapeBucketWholeSetResolution{wholeSetEmpty: true}
+				}
+				_, _ = sigH.Write([]byte{'X', 0})
+				var bsig [32]byte
+				copy(bsig[:], sigH.Sum(nil))
+				return shapeBucketWholeSetResolution{
+					cands:     idx.undecidedRecs,
+					bucketSig: bsig,
+				}
+			}
+			if hasBare {
+				if len(idx.undecidedRecs) > 0 {
+					bareNarrowed = unionSortedUint32(bareNarrowed, idx.undecidedRecs)
+				}
+				cur = bareNarrowed
+				ownedByUUID = true
+				for _, uh := range uuidHits {
+					if uh.bareRefusable {
+						sigBuf[0] = 'U'
+						binary.LittleEndian.PutUint32(sigBuf[1:5], uint32(uh.pos))
+						binary.LittleEndian.PutUint64(sigBuf[5:13], uh.hash)
+						_, _ = sigH.Write(sigBuf[:13])
+					} else {
+						uuidMissPositions = append(uuidMissPositions, uh.pos)
+					}
+				}
+			} else {
+				for _, uh := range uuidHits {
+					uuidMissPositions = append(uuidMissPositions, uh.pos)
+				}
 			}
 		}
 	}
@@ -744,64 +845,6 @@ func (idx *ShapeBucketIndex) hasExactDayInDateIndex(ord int, dayEpoch int32) boo
 	ddi := &idx.dateDayIndexes[ord]
 	lo := sort.Search(len(ddi.dayEpochs), func(i int) bool { return ddi.dayEpochs[i] >= dayEpoch })
 	return lo < len(ddi.dayEpochs) && ddi.dayEpochs[lo] == dayEpoch
-}
-
-// isLiveSlotAppMintedOrNonRefusable reports whether liveSl carries an
-// AppMinted, UUID/ID, prefixed-UUID (e.g. "sess:<uuid>"), JWT, opaque token,
-// date/timestamp, measured, or redacted value that RefuseUnclear must NEVER
-// refuse.
-func isLiveSlotAppMintedOrNonRefusable(slot ShapeBucketSlot) bool {
-	if slot.Class == ShapeBucketSlotUnsafe || slot.Class == ShapeBucketSlotDate || slot.Class == ShapeBucketSlotUUID {
-		return true
-	}
-	if isShapeBucketUnsafeFieldName(slot.FieldName) {
-		return true
-	}
-	if slot.IsNullOrAbsent {
-		return false
-	}
-	trimmed := strings.TrimSpace(slot.Value)
-	if trimmed == "" {
-		return false
-	}
-	if isShapeBucketRedactedSentinel(trimmed) ||
-		dynamicval.IsMeasuredEqualValue(slot.FieldName, trimmed) ||
-		shapeBucketValueHasDateHint(trimmed) ||
-		isLikelyEpochTimestampDigits(trimmed) {
-		return true
-	}
-	if pd := ParseShapeBucketDate(trimmed, 0); pd.Kind == shapeDateKindDay || pd.Kind == shapeDateKindDateTime {
-		return true
-	}
-	if isAppMintedTokenText(trimmed) {
-		return true
-	}
-	// Check prefixed tokens such as "sess:<uuid>", "req-<ulid>", "tok_<hex>".
-	for i := 0; i < len(trimmed); i++ {
-		c := trimmed[i]
-		if c == ':' || c == '/' || c == '_' || c == '-' {
-			tail := trimmed[i+1:]
-			if len(tail) >= 16 && isAppMintedTokenText(tail) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func isAppMintedTokenText(s string) bool {
-	if dynamicval.IsUUID(s) || dynamicval.IsUUIDNoDash(s) ||
-		dynamicval.IsULID(s) || dynamicval.IsKSUID(s) ||
-		dynamicval.IsObjectID(s) || dynamicval.IsHexID(s) ||
-		dynamicval.IsHighEntropyOpaqueToken(s) ||
-		dynamicval.IsBase64Token(s) {
-		return true
-	}
-	// JWT: three dot-separated base64url segments starting with "eyJ".
-	if strings.HasPrefix(s, "eyJ") && strings.Count(s, ".") == 2 && len(s) >= 20 {
-		return true
-	}
-	return false
 }
 
 // hasChangedCalendarDateInWholeSet is intentionally conservative: it handles

@@ -137,6 +137,7 @@ type ShapeBucketIndex struct {
 	pauseOverflow       map[uint32]int32 // nil unless a recording has PauseIdx > math.MaxInt16
 	posUnsafe           []bool
 	posPreferUUID       []bool // true when slot p kept UUID hashes even if posUnsafe[p] is true
+	posBareIDRefusable  []bool // true when every recorded slot p was a bare structured ID on a non-unsafe field
 	posUnclearRefusable []bool // true when slot p kept VerdictUnclear hashes for opt-in RefuseUnclear
 	posSafeClass        []shapeBucketSlotSafeClass
 	posDroppedForSize   []bool // true when slot p was dropped near maxBytes to stay Complete
@@ -592,6 +593,7 @@ type shapeBucketBuilder struct {
 
 	posUnsafe              []bool
 	posPreferUUID          []bool
+	posNotBareIDRefusable  []bool
 	posUnclearRefusable    []bool
 	posNotUnclearRefusable []bool
 	posSafeClass           []shapeBucketSlotSafeClass
@@ -671,6 +673,7 @@ func (b *shapeBucketBuilder) dropSlotHashes(p int, forSize bool) {
 	b.posDistinct[p] = nil
 	b.posUnsafe[p] = true
 	b.posPreferUUID[p] = false
+	b.posNotBareIDRefusable[p] = true
 	b.posUnclearRefusable[p] = false
 	b.posSafeClass[p] = shapeBucketSafeClassNone
 	if forSize {
@@ -808,6 +811,7 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) bool 
 		b.numSlots = nSlots
 		b.posUnsafe = make([]bool, nSlots)
 		b.posPreferUUID = make([]bool, nSlots)
+		b.posNotBareIDRefusable = make([]bool, nSlots)
 		b.posUnclearRefusable = make([]bool, nSlots)
 		b.posNotUnclearRefusable = make([]bool, nSlots)
 		b.posSafeClass = make([]shapeBucketSlotSafeClass, nSlots)
@@ -898,6 +902,11 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) bool 
 		})
 		if sawUUID {
 			b.posSawUUID[p] = true
+			if !b.posNotBareIDRefusable[p] && !(safe && cls == shapeBucketSafeClassUUID) && !isShapeBucketBareRefusableID(sl) {
+				b.posNotBareIDRefusable[p] = true
+			}
+		} else {
+			b.posNotBareIDRefusable[p] = true
 		}
 		if safe && !sawUUID && cls != shapeBucketSafeClassNone {
 			merged, okMerge := shapeBucketMergeCohortSafeClass(b.posSafeClass[p], cls)
@@ -919,7 +928,7 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) bool 
 				// on BOTH reads and writes.
 				b.posUnsafe[p] = true
 				b.posPreferUUID[p] = true
-			} else if !sawUUID && !b.posNotUnclearRefusable[p] && !b.posPreferUUID[p] {
+			} else if !sawUUID && !b.posNotUnclearRefusable[p] && !b.posPreferUUID[p] && !b.posSawUUID[p] {
 				_, _, okUnclear, _ := classifyShapeBucketSlot(sl, ShapeBucketSlotSafeOpts{
 					UUIDSafeInView:      b.uuidSafeNow(),
 					AllowUnclearRefusal: true,
@@ -938,6 +947,13 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) bool 
 				continue
 			}
 		} else if b.posUnclearRefusable[p] {
+			if sawUUID {
+				// Mixing an earlier VerdictUnclear recording with a UUID or
+				// structured ID on slot p disables RefuseUnclear so UUID/ID
+				// traffic can never be falsely refused.
+				b.dropSlotHashes(p, false)
+				continue
+			}
 			// Earlier recordings were VerdictUnclear; keep posUnsafe[p]=true
 			// and continue recording hashes so RefuseUnclear stays complete.
 			b.posSafeClass[p] = shapeBucketSafeClassNone
@@ -1104,6 +1120,15 @@ func (b *shapeBucketBuilder) finalize(complete, truncated bool) *ShapeBucketInde
 			break
 		}
 	}
+	var posBareIDRefusable []bool
+	for p := 0; p < b.numSlots; p++ {
+		if b.posPreferUUID[p] && !b.posNotBareIDRefusable[p] && !b.posDroppedForSize[p] && !b.posIsDate[p] && len(posIndexes[p].hashes) > 0 {
+			if posBareIDRefusable == nil {
+				posBareIDRefusable = make([]bool, b.numSlots)
+			}
+			posBareIDRefusable[p] = true
+		}
+	}
 	var posUnclearRefusable []bool
 	for _, v := range b.posUnclearRefusable {
 		if v {
@@ -1143,6 +1168,7 @@ func (b *shapeBucketBuilder) finalize(complete, truncated bool) *ShapeBucketInde
 		pauseOverflow:       b.pauseOverflow,
 		posUnsafe:           b.posUnsafe,
 		posPreferUUID:       posPreferUUID,
+		posBareIDRefusable:  posBareIDRefusable,
 		posUnclearRefusable: posUnclearRefusable,
 		posSafeClass:        posSafeClass,
 		posDroppedForSize:   posDroppedForSize,
