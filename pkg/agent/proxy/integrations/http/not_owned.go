@@ -44,6 +44,14 @@ func notOwnedRecording(ctx context.Context, input *req, mockDb integrations.Mock
 // replay has not reached, is never named for it, nor one with no request
 // time, which keploy cannot place.
 func notOwnedRecordingBefore(ctx context.Context, input *req, mockDb integrations.MockMemDb, n strictNoise, call integrations.CallRound, before time.Time) (found *models.Mock, restaged bool) {
+	if call.Read() {
+		if ep, okEp := integrations.StagingEpochOf(mockDb); okEp && ep == call.Epoch() &&
+			httpPlainBodyProvablyAbsentInSet(ctx, mockDb, input, n) {
+			if epAfter, okAfter := integrations.StagingEpochOf(mockDb); okAfter && epAfter == call.Epoch() {
+				return nil, false
+			}
+		}
+	}
 	live := liveDestination(ctx, input)
 	sieve := newStrictSieve(input, n)
 	hasEnv := envrewrite.Active(ctx)
