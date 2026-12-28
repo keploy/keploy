@@ -2081,10 +2081,12 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 		s.setSpentBgNoticed = false
 		s.setPagedBgNoticed = false
 		s.wholeConsumedOwn = nil
-		if !hasGen || !s.claimedSetHasGen || curGen != s.claimedSetGen {
+		if hasGen && s.claimedSetHasGen && curGen != s.claimedSetGen {
 			s.claimedOutsideWrites = nil
 			s.claimedSetGen = curGen
-			s.claimedSetHasGen = hasGen
+		} else if hasGen && !s.claimedSetHasGen {
+			s.claimedSetGen = curGen
+			s.claimedSetHasGen = true
 		}
 		s.receiptOnlyShapes = nil
 		s.servedNonFittingOutsideWrites = nil
@@ -2145,10 +2147,12 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 		s.setSpentBgNoticed = false
 		s.setPagedBgNoticed = false
 		s.wholeConsumedOwn = nil
-		if !hasGen || !s.claimedSetHasGen || curGen != s.claimedSetGen {
+		if hasGen && s.claimedSetHasGen && curGen != s.claimedSetGen {
 			s.claimedOutsideWrites = nil
 			s.claimedSetGen = curGen
-			s.claimedSetHasGen = hasGen
+		} else if hasGen && !s.claimedSetHasGen {
+			s.claimedSetGen = curGen
+			s.claimedSetHasGen = true
 		}
 		s.receiptOnlyShapes = nil
 		s.servedNonFittingOutsideWrites = nil
@@ -2254,10 +2258,12 @@ func getGenericDynamicEcho(db integrations.MockMemDb) (*genericDynamicEchoState,
 		st.setSpentBgNoticed = false
 		st.setPagedBgNoticed = false
 		st.wholeConsumedOwn = nil
-		if !hasGen || !st.claimedSetHasGen || curGen != st.claimedSetGen {
+		if hasGen && st.claimedSetHasGen && curGen != st.claimedSetGen {
 			st.claimedOutsideWrites = nil
 			st.claimedSetGen = curGen
-			st.claimedSetHasGen = hasGen
+		} else if hasGen && !st.claimedSetHasGen {
+			st.claimedSetGen = curGen
+			st.claimedSetHasGen = true
 		}
 		st.receiptOnlyShapes = nil
 		st.servedNonFittingOutsideWrites = nil
