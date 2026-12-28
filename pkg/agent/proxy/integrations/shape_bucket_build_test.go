@@ -708,21 +708,19 @@ func TestShapeBucketBuild_EmptyNilPauseTimeMarkerAndPosPreferUUID(t *testing.T) 
 	}
 	mi.accountRankBytesDelta(-(1 << 20))
 
-	// 5) posPreferUUID kept on BOTH reads (UUIDUnsafeInView=true) and writes!
+	// 5) posPreferUUID kept on BOTH reads (default UUIDSafeInView=false) and writes!
 	for _, tc := range []struct {
-		name       string
-		isWrite    bool
-		uuidUnsafe bool
+		name    string
+		isWrite bool
 	}{
-		{"read_unsafe", false, true},
-		{"write_receipt", true, false},
+		{"read_default_unsafe", false},
+		{"write_receipt", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			uCfg := ShapeBucketConfig{
-				Kind:             models.HTTP,
-				Shape:            "UUID-" + tc.name,
-				IsWrite:          tc.isWrite,
-				UUIDUnsafeInView: tc.uuidUnsafe,
+				Kind:    models.HTTP,
+				Shape:   "UUID-" + tc.name,
+				IsWrite: tc.isWrite,
 				Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
 					visit(&models.Mock{
 						Name: "u-1",
@@ -912,10 +910,11 @@ func TestShapeBucketBuild_RestagedGenerationAndMultiAdmitSafetyAndNonRatchet(t *
 	}
 
 	// 4) ShapeBucketRecOwnedByOpenTest MUST force UUIDSafeInView=false (unsafe)
-	//    while retaining posPreferUUID hashes.
+	//    even when caller opted into UUIDSafeInView=true, while retaining posPreferUUID.
 	ownedUUIDCfg := ShapeBucketConfig{
-		Kind:  models.HTTP,
-		Shape: "GET /owned-open-uuid",
+		Kind:           models.HTTP,
+		Shape:          "GET /owned-open-uuid",
+		UUIDSafeInView: true,
 		Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
 			visit(&models.Mock{
 				Name: "own-u1",

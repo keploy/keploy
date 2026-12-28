@@ -3268,6 +3268,17 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 	if retainStartup && !m.canRetainStartupLocked(filtered, start, end, scope) {
 		return agent.ErrStartupNotRetained
 	}
+	// B2: Keep outsidePoolSwapping raised from disk-window unpublish through
+	// bumpOutsidePoolRevision so concurrent staging-scoped index builds cannot
+	// observe the new RecordedSetGen/StagingEpoch while reading unpublished or
+	// outgoing pools and cache an empty/stale index under the new set's key.
+	swapping := true
+	m.outsidePoolSwapping.Add(1)
+	defer func() {
+		if swapping {
+			m.outsidePoolSwapping.Add(-1)
+		}
+	}()
 	if detachPoolWin {
 		if old := m.poolWin.Swap(nil); old != nil {
 			old.published.Store(false)
@@ -4135,6 +4146,10 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 		m.clearUnscopedSpent()
 	}
 	m.bumpOutsidePoolRevision()
+	if swapping {
+		swapping = false
+		m.outsidePoolSwapping.Add(-1)
+	}
 	// What the parsers built of the trees this staging replaced goes with
 	// them (WhenRestaged), once every generation moved. A store into the
 	// trees or a delete from them lets nothing go: it moves every kind's

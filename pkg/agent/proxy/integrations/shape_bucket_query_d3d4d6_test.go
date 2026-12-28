@@ -506,12 +506,11 @@ func TestShapeBucketIndex_D6_RecordedUUIDOwnsRecordingsOnWritesAndRankKeyIsolati
 		uuidNew := "550e8400-e29b-41d4-a716-cccccccccccc"
 
 		for _, mode := range []struct {
-			name       string
-			isWrite    bool
-			uuidUnsafe bool
+			name    string
+			isWrite bool
 		}{
-			{"http_read_unsafe_uuid", false, true},
-			{"gap_write_unsafe_uuid", true, false},
+			{"http_read_unsafe_uuid", false},
+			{"gap_write_unsafe_uuid", true},
 		} {
 			for _, order := range []string{"A_then_B", "B_then_A"} {
 				t.Run(mode.name+"/"+order, func(t *testing.T) {
@@ -531,10 +530,9 @@ func TestShapeBucketIndex_D6_RecordedUUIDOwnsRecordingsOnWritesAndRankKeyIsolati
 					db := newShapeBucketTestDB(mocks)
 					db.outsideView = true
 					idx, _, err := GetOrBuildShapeBucketIndex(ctx, db, ShapeBucketConfig{
-						Kind:             models.HTTP,
-						Shape:            fmt.Sprintf("b11-%s-%s", mode.name, order),
-						IsWrite:          mode.isWrite,
-						UUIDUnsafeInView: mode.uuidUnsafe,
+						Kind:    models.HTTP,
+						Shape:   fmt.Sprintf("b11-%s-%s", mode.name, order),
+						IsWrite: mode.isWrite,
 						Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
 							for _, m := range mocks {
 								if !visit(m) {

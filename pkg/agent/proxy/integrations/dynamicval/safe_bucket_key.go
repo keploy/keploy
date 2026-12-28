@@ -219,6 +219,46 @@ func SafeDifferentBucketKeyWithOptions(fieldName, value string, opts SafeDiffere
 	return SafeDifferentKey{}, false
 }
 
+// IsDateOrEpochLikePlainNumber reports whether (fieldName, value) is a plain
+// numeric literal on a safe numeric field that SafeDifferentBucketKeyWithOptions
+// rejected solely because it looks like a calendar date (8-digit YYYYMMDD),
+// calendar period/year (6-digit YYYYMM/YYYYWW or 4-digit year on a calendar-
+// eligible field), or >=10-digit epoch / compact-datetime / long numeric ID
+// (such as 10-digit US phone numbers starting with 201..220).
+//
+// shortNumeric is true when the integer part has <= 9 digits (4-digit year,
+// 6-digit YYYYMM/YYYYWW, 8-digit YYYYMMDD): a safe numeric column keeps its
+// SafeDifferentClassNumber refusal for non-date live numbers and skips refusal
+// only when the live value is also date-like. When shortNumeric is false
+// (>= 10 integer digits), callers retain hashes under posUnsafe +
+// posUnclearRefusable instead of dropping the column.
+func IsDateOrEpochLikePlainNumber(fieldName, value string, opts SafeDifferentKeyOptions) (dateLike bool, shortNumeric bool) {
+	if value == "" || len(value) > 128 {
+		return false, false
+	}
+	if value[0] <= ' ' || value[len(value)-1] <= ' ' || strings.TrimSpace(value) != value {
+		return false, false
+	}
+	if opts.JSONRPCRootID || !isPlainNumber(value) || !IsSafeNumericFieldName(fieldName) {
+		return false, false
+	}
+	if isSafePlainNumberValue(fieldName, value) {
+		return false, false
+	}
+	if _, ok := canonicalSafeNumericText(value); !ok {
+		return false, false
+	}
+	u := value
+	if u[0] == '+' || u[0] == '-' {
+		u = u[1:]
+	}
+	if dotIdx := strings.IndexByte(u, '.'); dotIdx >= 0 {
+		intPart := u[:dotIdx]
+		return true, len(intPart) > 0 && len(intPart) <= 9
+	}
+	return true, len(u) <= 9
+}
+
 func isSafePlainNumberValue(fieldName, value string) bool {
 	u := value
 	if u[0] == '+' || u[0] == '-' {

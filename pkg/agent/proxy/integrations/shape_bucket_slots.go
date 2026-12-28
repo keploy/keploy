@@ -85,13 +85,17 @@ type ShapeBucketExtracted struct {
 }
 
 // ShapeBucketRecMeta holds 24 bytes of immutable per-recording metadata
-// (zero pointers, zero GC scanning).
+// (zero pointers, zero GC scanning). DateRank is populated on the value copy
+// passed to ClaimNextOrdered* tryClaim callbacks with the tier's
+// dynamicval.DateZoneRank* value (0=KnownZone, 1=OtherOffset, 2=Mismatch)
+// without mutating the immutable index slice.
 type ShapeBucketRecMeta struct {
 	NameOff    uint32
 	NameLen    uint16
 	PauseIdx   int16
 	Flags      ShapeBucketRecFlags
-	_          uint16
+	DateRank   uint8
+	_          uint8
 	RecAtDelta int32
 	LoginHash  uint64
 }
@@ -172,6 +176,7 @@ func CanonicalShapeBucketHash(slot ShapeBucketSlot) (uint64, bool) {
 		return fnv64Domain('S', ""), true
 	}
 	if dynamicval.IsUUID(trimmed) || dynamicval.IsUUIDNoDash(trimmed) ||
+		isUUIDString(trimmed) ||
 		(slot.Class == ShapeBucketSlotUUID && normalizeUUIDForBucket(trimmed) != "") {
 		norm := normalizeUUIDForBucket(trimmed)
 		if norm == "" {
@@ -189,6 +194,52 @@ func CanonicalShapeBucketHash(slot ShapeBucketSlot) (uint64, bool) {
 		s = strings.ToLower(s)
 	}
 	return fnv64Domain('S', s), true
+}
+
+// shapeBucketTextHash hashes slot strictly as canonical text ('S') without
+// numeric exponent parsing. Used as a non-dropping fallback when
+// CanonicalShapeBucketHash reports an uncertain numeric exponent (e.g.
+// short hex "12e45" or "1e21") so one token never switches off a column.
+func shapeBucketTextHash(slot ShapeBucketSlot) uint64 {
+	if slot.IsNullOrAbsent {
+		return shapeBucketNullHash
+	}
+	s := strings.TrimSpace(slot.Value)
+	if slot.CaseInsensitive {
+		s = strings.ToLower(s)
+	}
+	return fnv64Domain('S', s)
+}
+
+func isShapeBucketUncertainNumeric(slot ShapeBucketSlot) bool {
+	if slot.IsNullOrAbsent || slot.Class == ShapeBucketSlotUnsafe || slot.Class == ShapeBucketSlotDate {
+		return false
+	}
+	trimmed := strings.TrimSpace(slot.Value)
+	if trimmed == "" {
+		return false
+	}
+	_, _, uncertain := canonicalNumericText(trimmed)
+	return uncertain
+}
+
+func isShapeBucketLargePlainNumber(slot ShapeBucketSlot) bool {
+	if slot.IsNullOrAbsent {
+		return false
+	}
+	s := strings.TrimSpace(slot.Value)
+	if len(s) > 0 && (s[0] == '+' || s[0] == '-') {
+		s = s[1:]
+	}
+	if len(s) <= 20 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func normalizeUUIDForBucket(s string) string {
@@ -259,14 +310,22 @@ func canonicalNumericText(s string) (norm string, isNum bool, uncertain bool) {
 	expVal := 0
 	hasExp := false
 	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		// Zero-padded hex IDs (e.g. 12-hex "000000000e21", "000000001e21")
+		// are opaque hex strings, not scientific notation: real scientific
+		// notation never starts with multiple leading zeros before 'e'.
+		if intEnd-intStart >= 2 && s[intStart] == '0' && fracStart == fracEnd {
+			return "", false, false
+		}
 		hasExp = true
 		i++
 		if i == len(s) {
 			return "", false, false
 		}
 		expNeg := false
+		expHasSign := false
 		if s[i] == '+' || s[i] == '-' {
 			expNeg = s[i] == '-'
+			expHasSign = true
 			i++
 		}
 		expDigStart := i
@@ -276,8 +335,30 @@ func canonicalNumericText(s string) (norm string, isNum bool, uncertain bool) {
 		if expDigStart == i || i != len(s) {
 			return "", false, false
 		}
+		// Count exponent digits AFTER leading zeros: real scientific notation
+		// never carries >= 4 significant exponent digits (e.g. 12-hex
+		// md5("1701321")[:12] == "5e1545924886" or "5e0001234"), so treat
+		// >= 4 exponent digits after leading zeros as opaque text.
+		expNZ := expDigStart
+		for expNZ < i && s[expNZ] == '0' {
+			expNZ++
+		}
+		if i-expNZ >= 4 {
+			return "", false, false
+		}
+		// Bare unpunctuated hex-length strings like 12-hex "123456789e15" or
+		// "123456789e42" (no decimal point, no exponent sign, >=6 mantissa
+		// digits, len>=8) are hex tokens rather than scientific floats; hash
+		// them uniformly as strings so they neither collide with 24-digit
+		// integers nor trigger uncertain=true drops.
+		if len(s) >= 8 && intEnd-intStart >= 6 && fracStart == fracEnd && !expHasSign && s[0] != '+' && s[0] != '-' {
+			return "", false, false
+		}
 		ev, err := strconv.Atoi(s[expDigStart:i])
 		if err != nil || ev > 20 {
+			if len(s) >= 8 && intEnd-intStart >= 2 && fracStart == fracEnd && !expHasSign && s[0] != '+' && s[0] != '-' {
+				return "", false, false
+			}
 			return "", true, true
 		}
 		if expNeg {
@@ -623,7 +704,9 @@ func classifyShapeBucketSlot(slot ShapeBucketSlot, opts ShapeBucketSlotSafeOpts)
 		return 0, shapeBucketSafeClassNone, false, true
 	}
 
-	// Strict positive list via the shared dynamicval judge.
+	// Strict positive list via the shared dynamicval judge. Checked before
+	// isStrongOutsideFieldValue so valid ISO 13616 IBANs (e.g. hex-only German
+	// or Belgian IBANs) keep SafeDifferentClassIBAN.
 	sk, ok := dynamicval.SafeDifferentBucketKeyWithOptions(slot.FieldName, val, dynamicval.SafeDifferentKeyOptions{
 		CaseInsensitive: slot.CaseInsensitive,
 	})
@@ -632,6 +715,15 @@ func classifyShapeBucketSlot(slot ShapeBucketSlot, opts ShapeBucketSlotSafeOpts)
 			return 0, shapeBucketSafeClassNone, false, false
 		}
 		return sk.Key, shapeBucketSlotSafeClassFromDynamic(sk.Class), true, false
+	}
+
+	// Strong outside identity values (any 36-char dashed UUID including nil and
+	// v3/v5, or >=16 ASCII hex digits with a-f / 0x prefix) share the exact same
+	// predicate as FilterOutsideFieldOwners (isStrongOutsideFieldValue): keep
+	// sawUUID=true for preferential D6 ownership while forbidding refusal
+	// (safe=false) under both default D1 and AllowUnclearRefusal views.
+	if isStrongOutsideFieldValue(trimmed) {
+		return 0, shapeBucketSafeClassNone, false, true
 	}
 
 	// Default views NEVER refuse values not proven VerdictDifferent by the
