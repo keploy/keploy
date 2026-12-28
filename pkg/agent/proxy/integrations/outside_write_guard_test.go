@@ -2472,7 +2472,7 @@ func TestDecideOutsideChangedCallStreamWithFallback_MidStreamClaimFlipRetries(t 
 		for _, copies := range []int{1, 2} {
 			t.Run(fmt.Sprintf("copies_%d", copies), func(t *testing.T) {
 				db := newStubOutsideWriteDB(sched, 0, true, true)
-				cl := NewOutsideWriteClaimSet()
+				cl := NewOutsidePauseClaimSet(&struct{}{})
 				fitSet := make(map[string]bool, copies)
 				recs := make([]*models.Mock, 0, copies+200)
 				for i := 0; i < copies; i++ {
