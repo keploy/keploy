@@ -27,20 +27,21 @@ const (
 	httpMetaMaxBodyHashes  = 32768
 	httpMetaMaxLoginHashes = 32768
 
-	httpCohortHasAppMintedPath      uint8 = 1 << 0
-	httpCohortHasClock              uint8 = 1 << 1
-	httpCohortHasNoiseOrRedacted    uint8 = 1 << 2
-	httpCohortHasDataFreeOrLogin    uint8 = 1 << 3
-	httpCohortHasConsumeSaturate    uint8 = 1 << 4
-	httpCohortHasConsumeNonSaturate uint8 = 1 << 5
-	httpCohortHasBodyDynamicHint    uint8 = 1 << 6
-	httpCohortHasExplicitTestOwner  uint8 = 1 << 7
+	httpCohortHasAppMintedPath      uint16 = 1 << 0
+	httpCohortHasClock              uint16 = 1 << 1
+	httpCohortHasNoiseOrRedacted    uint16 = 1 << 2
+	httpCohortHasDataFreeOrLogin    uint16 = 1 << 3
+	httpCohortHasConsumeSaturate    uint16 = 1 << 4
+	httpCohortHasConsumeNonSaturate uint16 = 1 << 5
+	httpCohortHasBodyDynamicHint    uint16 = 1 << 6
+	httpCohortHasExplicitTestOwner  uint16 = 1 << 7
+	httpCohortHasNonEchoingResp     uint16 = 1 << 8
 )
 
 type httpCohortMeta struct {
 	count                uint32
 	distinctExactPaths   uint8
-	flags                uint8
+	flags                uint16
 	firstExactPath       string
 	hasKeyOrderSig       bool
 	keyOrderSig          uint64
@@ -49,6 +50,11 @@ type httpCohortMeta struct {
 	minReqTSNano         int64
 	maxReqTSNano         int64
 	hasZeroReqTS         bool
+	hasFirstRespHash     bool
+	firstReqBodyHash     uint64
+	firstRespBodyHash    uint64
+	lastReqBodyHash      uint64
+	lastRespBodyHash     uint64
 	bodyHashesComplete   bool
 	bodyHashes           map[uint64]struct{}
 	loginHashesComplete  bool
@@ -394,7 +400,203 @@ func httpBodyHasDynamicHintFast(body string) bool {
 	return false
 }
 
-func (a *httpWindowMetaAccumulator) recordCohort(key, normExactPath string, flags uint8, trackBody bool, body []byte, loginHashes []uint64, headerHostSig uint64, reqTSNano int64) {
+func bytesContainsBoundedToken(haystack, needle []byte) bool {
+	if len(needle) == 0 || len(needle) > len(haystack) {
+		return false
+	}
+	off := 0
+	for off <= len(haystack)-len(needle) {
+		idx := bytes.Index(haystack[off:], needle)
+		if idx < 0 {
+			return false
+		}
+		pos := off + idx
+		leftOK := pos == 0 || !isASCIIAlnum(rune(haystack[pos-1]))
+		rightPos := pos + len(needle)
+		rightOK := rightPos == len(haystack) || !isASCIIAlnum(rune(haystack[rightPos]))
+		if leftOK && rightOK {
+			return true
+		}
+		off = pos + 1
+	}
+	return false
+}
+
+// collectFlatJSONNonBoolScalars parses a flat JSON object and collects up to 16
+// non-boolean, non-null scalar values (unquoted strings and canonical integers).
+// Nested objects/arrays, escapes, and floats fail closed (ok=false).
+func collectFlatJSONNonBoolScalars(body []byte, dst *[16][]byte) (n int, ok bool) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
+		return 0, false
+	}
+	i := 1
+	skipWS := func() {
+		for i < len(trimmed) && (trimmed[i] == ' ' || trimmed[i] == '\t' || trimmed[i] == '\r' || trimmed[i] == '\n') {
+			i++
+		}
+	}
+	readQuoted := func() ([]byte, bool) {
+		if i >= len(trimmed) || trimmed[i] != '"' {
+			return nil, false
+		}
+		start := i
+		i++
+		for i < len(trimmed) {
+			if trimmed[i] == '\\' {
+				return nil, false
+			}
+			if trimmed[i] == '"' {
+				i++
+				return trimmed[start:i], true
+			}
+			i++
+		}
+		return nil, false
+	}
+	readScalar := func() ([]byte, byte, bool) {
+		if i >= len(trimmed) {
+			return nil, 0, false
+		}
+		if trimmed[i] == '"' {
+			q, okQ := readQuoted()
+			if !okQ {
+				return nil, 0, false
+			}
+			return q[1 : len(q)-1], 's', true
+		}
+		if trimmed[i] == '{' || trimmed[i] == '[' {
+			return nil, 0, false
+		}
+		start := i
+		for i < len(trimmed) && trimmed[i] != ',' && trimmed[i] != '}' && trimmed[i] != ' ' && trimmed[i] != '\t' && trimmed[i] != '\r' && trimmed[i] != '\n' {
+			if trimmed[i] == '.' || trimmed[i] == 'e' || trimmed[i] == 'E' {
+				return nil, 0, false
+			}
+			i++
+		}
+		if i == start {
+			return nil, 0, false
+		}
+		tok := trimmed[start:i]
+		if bytes.Equal(tok, []byte("true")) || bytes.Equal(tok, []byte("false")) || bytes.Equal(tok, []byte("null")) {
+			return tok, 'b', true
+		}
+		j := 0
+		if tok[0] == '-' {
+			j = 1
+			if j >= len(tok) || tok[j] == '0' {
+				return nil, 0, false
+			}
+		}
+		if len(tok)-j > 1 && tok[j] == '0' {
+			return nil, 0, false
+		}
+		for ; j < len(tok); j++ {
+			if tok[j] < '0' || tok[j] > '9' {
+				return nil, 0, false
+			}
+		}
+		return tok, 'i', true
+	}
+	pairs := 0
+	for {
+		skipWS()
+		if i >= len(trimmed) {
+			return 0, false
+		}
+		if trimmed[i] == '}' {
+			i++
+			return n, i == len(trimmed) && pairs > 0
+		}
+		if _, okK := readQuoted(); !okK {
+			return 0, false
+		}
+		skipWS()
+		if i >= len(trimmed) || trimmed[i] != ':' {
+			return 0, false
+		}
+		i++
+		skipWS()
+		val, kind, okV := readScalar()
+		if !okV {
+			return 0, false
+		}
+		pairs++
+		if kind != 'b' && len(val) > 0 {
+			if n >= len(dst) {
+				return 0, false
+			}
+			dst[n] = val
+			n++
+		}
+		skipWS()
+		if i >= len(trimmed) {
+			return 0, false
+		}
+		if trimmed[i] == ',' {
+			i++
+			continue
+		}
+		if trimmed[i] == '}' {
+			i++
+			return n, i == len(trimmed) && pairs > 0
+		}
+		return 0, false
+	}
+}
+
+// httpRespBodyEchoesPlainReq reports whether a non-spilled HTTP response body
+// provably echoes at least one non-boolean, non-null scalar value from reqBody
+// (exact leaf scalar equality for JSON object responses; bounded token match
+// for plain-text responses). Constant receipts ({"status":"queued"},
+// {"received":true}), server-minted receipts ({"receipt_id":"rcpt-1"}), and
+// spilled/missing responses return echoes=false so the homogeneous giant fast
+// path fails closed to the full scan.
+func httpRespBodyEchoesPlainReq(reqBody []byte, m *models.Mock) (echoes bool, respHash uint64) {
+	if m == nil || m.HasSpilledResponse() || m.Spec.HTTPResp == nil {
+		return false, 0
+	}
+	respBody := bytes.TrimSpace([]byte(m.Spec.HTTPResp.EffectiveBody()))
+	if len(respBody) == 0 {
+		return false, 0
+	}
+	rh := fnv.New64a()
+	_, _ = rh.Write(respBody)
+	respHash = rh.Sum64()
+
+	var reqVals [16][]byte
+	nReq, okReq := collectFlatJSONNonBoolScalars(reqBody, &reqVals)
+	if !okReq || nReq == 0 {
+		return false, respHash
+	}
+	if respBody[0] == '{' {
+		var respVals [16][]byte
+		nResp, okResp := collectFlatJSONNonBoolScalars(respBody, &respVals)
+		if !okResp || nResp == 0 {
+			return false, respHash
+		}
+		for i := 0; i < nReq; i++ {
+			for j := 0; j < nResp; j++ {
+				if bytes.Equal(reqVals[i], respVals[j]) {
+					return true, respHash
+				}
+			}
+		}
+		return false, respHash
+	}
+	if respBody[0] == '[' {
+		return false, respHash
+	}
+	for i := 0; i < nReq; i++ {
+		if bytesContainsBoundedToken(respBody, reqVals[i]) {
+			return true, respHash
+		}
+	}
+	return false, respHash
+}
+
+func (a *httpWindowMetaAccumulator) recordCohort(key, normExactPath string, flags uint16, trackBody bool, body []byte, respEchoes bool, respHash uint64, loginHashes []uint64, headerHostSig uint64, reqTSNano int64) {
 	if key == "" || !a.meta.cohortsComplete {
 		return
 	}
@@ -471,6 +673,22 @@ func (a *httpWindowMetaAccumulator) recordCohort(key, normExactPath string, flag
 				cm.hasKeyOrderSig = true
 				cm.keyOrderSig = kSig
 			}
+			if !respEchoes {
+				cm.flags |= httpCohortHasNonEchoingResp
+			} else if !cm.hasFirstRespHash {
+				cm.hasFirstRespHash = true
+				cm.firstReqBodyHash = bh
+				cm.firstRespBodyHash = respHash
+				cm.lastReqBodyHash = bh
+				cm.lastRespBodyHash = respHash
+			} else {
+				if (bh != cm.firstReqBodyHash && respHash == cm.firstRespBodyHash) ||
+					(bh != cm.lastReqBodyHash && respHash == cm.lastRespBodyHash) {
+					cm.flags |= httpCohortHasNonEchoingResp
+				}
+				cm.lastReqBodyHash = bh
+				cm.lastRespBodyHash = respHash
+			}
 			if cm.bodyHashes == nil {
 				cm.bodyHashes = make(map[uint64]struct{}, 8)
 			}
@@ -531,7 +749,7 @@ func (a *httpWindowMetaAccumulator) Add(m *models.Mock) {
 	if idx := strings.IndexByte(m.Spec.HTTPReq.URL, '?'); idx >= 0 && idx+1 < len(m.Spec.HTTPReq.URL) {
 		rawQuery = m.Spec.HTTPReq.URL[idx+1:]
 	}
-	var flags uint8
+	var flags uint16
 	if httpPathOrQueryMayMatchAppMintedID(path, rawQuery) {
 		flags |= httpCohortHasAppMintedPath
 	}
@@ -589,7 +807,13 @@ func (a *httpWindowMetaAccumulator) Add(m *models.Mock) {
 	if !m.Spec.ReqTimestampMock.IsZero() {
 		reqTSNano = m.Spec.ReqTimestampMock.UnixNano()
 	}
-	a.recordCohort(coarseKey, normExact, flags, trackBody, []byte(m.Spec.HTTPReq.Body), loginHashes, hhSig, reqTSNano)
+	reqBodyBytes := []byte(m.Spec.HTTPReq.Body)
+	respEchoes := false
+	var respHash uint64
+	if trackBody {
+		respEchoes, respHash = httpRespBodyEchoesPlainReq(reqBodyBytes, m)
+	}
+	a.recordCohort(coarseKey, normExact, flags, trackBody, reqBodyBytes, respEchoes, respHash, loginHashes, hhSig, reqTSNano)
 }
 
 func isHTTPExtraTrivialAckForMeta(m *models.Mock) bool {
@@ -798,6 +1022,11 @@ func cloneHTTPGlobalPoolMeta(src *httpGlobalPoolMeta) *httpGlobalPoolMeta {
 				minReqTSNano:         cm.minReqTSNano,
 				maxReqTSNano:         cm.maxReqTSNano,
 				hasZeroReqTS:         cm.hasZeroReqTS,
+				hasFirstRespHash:     cm.hasFirstRespHash,
+				firstReqBodyHash:     cm.firstReqBodyHash,
+				firstRespBodyHash:    cm.firstRespBodyHash,
+				lastReqBodyHash:      cm.lastReqBodyHash,
+				lastRespBodyHash:     cm.lastRespBodyHash,
 				bodyHashesComplete:   cm.bodyHashesComplete,
 				loginHashesComplete:  cm.loginHashesComplete,
 			}
@@ -882,6 +1111,11 @@ func (m *httpGlobalPoolMeta) MergeWindowMeta(other any) any {
 					minReqTSNano:         ocm.minReqTSNano,
 					maxReqTSNano:         ocm.maxReqTSNano,
 					hasZeroReqTS:         ocm.hasZeroReqTS,
+					hasFirstRespHash:     ocm.hasFirstRespHash,
+					firstReqBodyHash:     ocm.firstReqBodyHash,
+					firstRespBodyHash:    ocm.firstRespBodyHash,
+					lastReqBodyHash:      ocm.lastReqBodyHash,
+					lastRespBodyHash:     ocm.lastRespBodyHash,
 					bodyHashesComplete:   ocm.bodyHashesComplete,
 					loginHashesComplete:  ocm.loginHashesComplete,
 				}
@@ -902,6 +1136,23 @@ func (m *httpGlobalPoolMeta) MergeWindowMeta(other any) any {
 			}
 			ecm.count += ocm.count
 			ecm.flags |= ocm.flags
+			if ocm.hasFirstRespHash {
+				if !ecm.hasFirstRespHash {
+					ecm.hasFirstRespHash = true
+					ecm.firstReqBodyHash = ocm.firstReqBodyHash
+					ecm.firstRespBodyHash = ocm.firstRespBodyHash
+					ecm.lastReqBodyHash = ocm.lastReqBodyHash
+					ecm.lastRespBodyHash = ocm.lastRespBodyHash
+				} else {
+					if (ecm.firstReqBodyHash != ocm.firstReqBodyHash && ecm.firstRespBodyHash == ocm.firstRespBodyHash) ||
+						(ecm.lastReqBodyHash != ocm.firstReqBodyHash && ecm.lastRespBodyHash == ocm.firstRespBodyHash) ||
+						(ecm.firstReqBodyHash != ocm.lastReqBodyHash && ecm.firstRespBodyHash == ocm.lastRespBodyHash) {
+						ecm.flags |= httpCohortHasNonEchoingResp
+					}
+					ecm.lastReqBodyHash = ocm.lastReqBodyHash
+					ecm.lastRespBodyHash = ocm.lastRespBodyHash
+				}
+			}
 			if !ecm.loginHashesComplete || !ocm.loginHashesComplete {
 				ecm.loginHashesComplete = false
 				ecm.loginHashes = nil
@@ -1262,7 +1513,7 @@ func httpGiantPlainWriteBodyAbsentInHomogeneousCohort(
 		em.distinctExactPaths != 1 || em.firstExactPath != normalizeExactPath(input.url.Path) {
 		return false
 	}
-	if (em.flags & (httpCohortHasClock | httpCohortHasNoiseOrRedacted | httpCohortHasDataFreeOrLogin | httpCohortHasBodyDynamicHint | httpCohortHasExplicitTestOwner)) != 0 {
+	if (em.flags & (httpCohortHasClock | httpCohortHasNoiseOrRedacted | httpCohortHasDataFreeOrLogin | httpCohortHasBodyDynamicHint | httpCohortHasExplicitTestOwner | httpCohortHasNonEchoingResp)) != 0 {
 		return false
 	}
 	bh, kSig, okBH := canonicalPlainBodyHash(input.body)

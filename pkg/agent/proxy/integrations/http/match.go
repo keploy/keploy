@@ -2629,46 +2629,48 @@ func (h *HTTP) matchGiantStrict(
 			ctx, mockDb, exactWinKey, openOnly, input.method, input.url.Path, "", filterStrictChunk,
 		); okSample && len(sample) > 0 && h.hasAnyUnusedHTTPMock(mockDb, sample) {
 			evalSample := h.compactHomogeneousEvalSample(mockDb, input, sample, 4)
-			sv, ans, rty, dErr := h.strictDynamicValServeTransient(ctx, input, live, evalSample, own, mockDb, strict, statefulMocks)
-			if dErr != nil {
-				return false, nil, nil, false, dErr
+			if !isHTTPShapeDataFreeFromAnswers(input, evalSample) {
+				sv, ans, rty, dErr := h.strictDynamicValServeTransient(ctx, input, live, evalSample, own, mockDb, strict, statefulMocks)
+				if dErr != nil {
+					return false, nil, nil, false, dErr
+				}
+				if rty {
+					return false, nil, nil, true, nil
+				}
+				if sv != nil {
+					return true, sv, nil, false, nil
+				}
+				if ans != nil {
+					return false, nil, &matchDiag{
+						phase:      models.MatchPhaseExhausted,
+						candidates: len(comparedPool),
+						pool:       comparedPool,
+						live:       &live,
+						answered:   ans,
+					}, false, nil
+				}
+				near, nErr := strictClosest(ctx, input, live, sample[:1], strict, h.verifying())
+				if nErr != nil {
+					return false, nil, nil, false, nErr
+				}
+				phase := models.MatchPhaseStrict
+				if !near.route {
+					phase = models.MatchPhaseSchema
+				}
+				d := &matchDiag{
+					phase:               phase,
+					candidates:          len(comparedPool),
+					pool:                comparedPool,
+					live:                &live,
+					closest:             near.mock,
+					differs:             near.diffs,
+					outsidePauseRefused: true,
+				}
+				if near.mock != nil && near.route {
+					d.schemaMatched = []*models.Mock{near.mock}
+				}
+				return false, nil, d, false, nil
 			}
-			if rty {
-				return false, nil, nil, true, nil
-			}
-			if sv != nil {
-				return true, sv, nil, false, nil
-			}
-			if ans != nil {
-				return false, nil, &matchDiag{
-					phase:      models.MatchPhaseExhausted,
-					candidates: len(comparedPool),
-					pool:       comparedPool,
-					live:       &live,
-					answered:   ans,
-				}, false, nil
-			}
-			near, nErr := strictClosest(ctx, input, live, sample[:1], strict, h.verifying())
-			if nErr != nil {
-				return false, nil, nil, false, nErr
-			}
-			phase := models.MatchPhaseStrict
-			if !near.route {
-				phase = models.MatchPhaseSchema
-			}
-			d := &matchDiag{
-				phase:               phase,
-				candidates:          len(comparedPool),
-				pool:                comparedPool,
-				live:                &live,
-				closest:             near.mock,
-				differs:             near.diffs,
-				outsidePauseRefused: true,
-			}
-			if near.mock != nil && near.route {
-				d.schemaMatched = []*models.Mock{near.mock}
-			}
-			return false, nil, d, false, nil
 		}
 	}
 	var (
