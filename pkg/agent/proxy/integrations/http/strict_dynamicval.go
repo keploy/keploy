@@ -89,6 +89,8 @@ type dynamicMatchCandidate struct {
 	allMaskedURLUnclear     bool
 	loginTokenRenewal       bool
 	workloadClaimDiffs      int
+	hasDatedShortNum        bool
+	datedShortNumDist       uint64
 	bodyReordered           bool
 	hasOverlapText          bool
 	unclearField            string
@@ -2170,6 +2172,8 @@ func (h *HTTP) strictDynamicValServeModeCore(
 				livePersonKnown = anyDestKnown
 			}
 		}
+		liveHLogin := buildLiveHeaderLower(input.header)
+		liveHasLogin := liveHasOutsideLoginHeader(input.header)
 		canUnbeatableStop := func(m *models.Mock, isOwn, cursorUnserved bool, diffCount int, sourceELB *equalLeafBucket) bool {
 			if !allowFastBreak || hasEnvRewrites || liveHasBound || !cursorUnserved || m.TestModeInfo.Concurrent {
 				return false
@@ -2179,6 +2183,11 @@ func (h *HTTP) strictDynamicValServeModeCore(
 			}
 			if livePerson != "" && h.cachedMockPerson(m) != livePerson {
 				return false
+			}
+			if liveHasLogin && !anyFitHasExactLogin([]*models.Mock{m}, liveHLogin) {
+				if lr, _ := outsideWriteLoginRank(input, m, n); lr > 0 {
+					return false
+				}
 			}
 			if !n.noiseStrict && len(input.body) > 0 && len(input.body) <= maxWordSkeletonBodyBytes && m != nil && m.Spec.HTTPReq != nil {
 				ls := getLiveWordSkel()
@@ -2594,6 +2603,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 				//     every unclear leaf is a plain opaque token that cannot match
 				//     another recording as app-made or clock-moved.
 				if judgedSteps == 1 && !cand.queryCursorDiff &&
+					(!cand.hasTimeDiff || cand.allTimeDiffsExactTZ) &&
 					((baseOpts.IndexIncomplete && cand.allUnclearIndexIncomp && (!cand.hasClockMismatch || maxEqual == 0)) ||
 						(maxEqual == 0 && !cand.hasClockMismatch && cand.unclearAllPlainOpaque) ||
 						(!marks.isEmpty() && cand.diffCount == 1 && !cand.hasClockMismatch && cand.equalLeaves == maxEqual && !cand.hasOverlapText)) &&
@@ -3257,12 +3267,13 @@ func (h *HTTP) strictDynamicValServeModeCore(
 		appCands, unclearCands = narrowDynamicCandsByWordSkeleton(ctx, mockDb, input, live, n, appCands, unclearCands, getLiveWordSkel(), wordScoreCache)
 	}
 
+	liveHasLogin := liveHasOutsideLoginHeader(input.header)
 	var chosen []dynamicMatchCandidate
 	isUnclear := false
 	if !marks.isEmpty() {
-		chosen, isUnclear = selectOneDoorDynamicCandidates(appCands, unclearCands, own, livePath, mockDb, bindingStore, testStamp)
+		chosen, isUnclear = selectOneDoorDynamicCandidates(appCands, unclearCands, own, livePath, mockDb, bindingStore, testStamp, liveHasLogin)
 	} else {
-		chosen, isUnclear = selectClockPreferredDynamicCandidates(appCands, unclearCands, chooseOwn)
+		chosen, isUnclear = selectClockPreferredDynamicCandidates(appCands, unclearCands, chooseOwn, liveHasLogin)
 		if isUnclear && len(chosen) > 1 {
 			minUnclear := chosen[0].unclearCount
 			maxEqual := chosen[0].equalLeaves
@@ -3281,6 +3292,32 @@ func (h *HTTP) strictDynamicValServeModeCore(
 			}
 			if len(best) > 0 {
 				chosen = best
+			}
+		}
+	}
+	if len(chosen) > 1 {
+		anyDatedNum := false
+		for _, c := range chosen {
+			if c.hasDatedShortNum {
+				anyDatedNum = true
+				break
+			}
+		}
+		if anyDatedNum {
+			minDist := chosen[0].datedShortNumDist
+			for _, c := range chosen[1:] {
+				if c.datedShortNumDist < minDist {
+					minDist = c.datedShortNumDist
+				}
+			}
+			var bestDatedNum []dynamicMatchCandidate
+			for _, c := range chosen {
+				if c.datedShortNumDist == minDist {
+					bestDatedNum = append(bestDatedNum, c)
+				}
+			}
+			if len(bestDatedNum) > 0 {
+				chosen = bestDatedNum
 			}
 		}
 	}
@@ -3624,6 +3661,26 @@ func (h *HTTP) strictDynamicValServeModeCore(
 			rollbackHeader()
 		}
 		return nil, nil, false, nil
+	}
+	if liveHasLogin && len(fits) > 1 {
+		// Deferred from selectClockPreferredDynamicCandidates /
+		// selectOneDoorDynamicCandidates so login filtering and ranking run
+		// strictly before known-zone date narrowing.
+		exactTZByMock := make(map[*models.Mock]bool, len(chosen))
+		for _, c := range chosen {
+			if !c.hasTimeDiff || c.allTimeDiffsExactTZ {
+				exactTZByMock[c.mock] = true
+			}
+		}
+		var exactFits []*models.Mock
+		for _, fm := range fits {
+			if exactTZByMock[fm] {
+				exactFits = append(exactFits, fm)
+			}
+		}
+		if len(exactFits) > 0 && len(exactFits) < len(fits) {
+			fits = exactFits
+		}
 	}
 	if !n.noiseStrict && len(fits) > 1 && len(input.body) > 0 && len(input.body) <= maxWordSkeletonBodyBytes {
 		fits = narrowFitsByWordSkeleton(ctx, mockDb, input, live, n, fits, getLiveWordSkel(), wordScoreCache)
@@ -4240,6 +4297,7 @@ func (h *HTTP) strictDynamicRepeatRead(
 			chosen = boundChosen
 		}
 	}
+	chosen = preferKnownZoneClockCandidates(chosen)
 	for _, requireSameHost := range []bool{true, false} {
 		for i := len(chosen) - 1; i >= 0; i-- {
 			c := chosen[i]
@@ -5094,6 +5152,8 @@ type dynamicEvalState struct {
 	hasMarkedNoiseExcuse    bool
 	maskedURLUnclearCount   int
 	workloadClaimDiffs      int
+	hasDatedShortNum        bool
+	datedShortNumDist       uint64
 	bodyReordered           bool
 	hasOverlapText          bool
 	unclearField            string
@@ -5841,7 +5901,7 @@ func isMovedClockTimePairExact(fieldPath, recVal, liveVal string, opts dynamicva
 					return true, true
 				}
 				if sameClockDistanceAcrossZonesHTTP(recVal, opts.RecordedAt, liveVal, now) {
-					return true, true
+					return true, dynamicval.SameClockDateInKnownZones(recVal, liveVal, clockOpts)
 				}
 				if isNaiveHTTPInstant(recVal) && isNaiveHTTPInstant(liveVal) {
 					pinOpts := clockOpts
@@ -5857,10 +5917,10 @@ func isMovedClockTimePairExact(fieldPath, recVal, liveVal string, opts dynamicva
 				return true, exactPeriod
 			}
 			if sameClockDistanceAcrossZonesHTTP(recVal, opts.RecordedAt, liveVal, now) {
-				return true, true
+				return true, dynamicval.SameClockDateInKnownZones(rt.Format("2006-01-02"), lt.Format("2006-01-02"), clockOpts)
 			}
 			if nearClockPair(recVal, liveVal) && dynamicval.SameClockDistance(recVal, liveVal, clockOpts) {
-				return true, sameCalendarDayDistanceInExactZones(rt.Format("2006-01-02"), lt.Format("2006-01-02"), opts.RecordedAt, now)
+				return true, dynamicval.SameClockDateInKnownZones(rt.Format("2006-01-02"), lt.Format("2006-01-02"), clockOpts)
 			}
 			return false, false
 		}
@@ -5883,17 +5943,17 @@ func isMovedClockTimePairExact(fieldPath, recVal, liveVal string, opts dynamicva
 			return false, false
 		}
 		if nearClockPair(recVal, liveVal) && dynamicval.SameClockDistance(rt.Format(time.RFC3339), lt.Format(time.RFC3339), clockOpts) {
-			return true, sameCalendarDayDistanceInExactZones(rt.Format("2006-01-02"), lt.Format("2006-01-02"), opts.RecordedAt, now)
+			return true, dynamicval.SameClockDateInKnownZones(rt.Format("2006-01-02"), lt.Format("2006-01-02"), clockOpts)
 		}
 		return false, false
 	}
 	if rPre, rISO, rSuf, ok1 := parseDelimitedEmbeddedDateKey(recVal); ok1 {
 		if lPre, lISO, lSuf, ok2 := parseDelimitedEmbeddedDateKey(liveVal); ok2 && rPre == lPre && rSuf == lSuf {
 			if sameClockDistanceAcrossZonesHTTP(recVal, opts.RecordedAt, liveVal, now) {
-				return true, true
+				return true, dynamicval.SameClockDateInKnownZones(rISO, lISO, clockOpts)
 			}
 			dayOK := nearClockPair(rISO, lISO) && dynamicval.SameClockDistance(rISO, lISO, clockOpts)
-			if dayOK && sameCalendarDayDistanceInExactZones(rISO, lISO, opts.RecordedAt, now) {
+			if dayOK && dynamicval.SameClockDateInKnownZones(rISO, lISO, clockOpts) {
 				return true, true
 			}
 			periodOK, periodExact := isSamePeriodStartDateHTTPInZones(recVal, liveVal, opts.RecordedAt, now)
@@ -5910,10 +5970,10 @@ func isMovedClockTimePairExact(fieldPath, recVal, liveVal string, opts dynamicva
 		}
 	}
 	if sameClockDistanceAcrossZonesHTTP(recVal, opts.RecordedAt, liveVal, now) {
-		return true, true
+		return true, dynamicval.SameClockDateInKnownZones(recVal, liveVal, clockOpts)
 	}
 	dayOK := nearClockPair(recVal, liveVal) && dynamicval.SameClockDistance(recVal, liveVal, clockOpts)
-	if dayOK && sameCalendarDayDistanceInExactZones(recVal, liveVal, opts.RecordedAt, now) {
+	if dayOK && dynamicval.SameClockDateInKnownZones(recVal, liveVal, clockOpts) {
 		return true, true
 	}
 	periodOK, periodExact := isSamePeriodStartDateHTTPInZones(recVal, liveVal, opts.RecordedAt, now)
@@ -6186,32 +6246,6 @@ func parseHTTPPlainDate(s string) (time.Time, bool) {
 		}
 	}
 	return time.Time{}, false
-}
-
-func sameCalendarDayDistanceInExactZones(recVal, liveVal string, recAt, now time.Time) bool {
-	rd, ok1 := parseHTTPPlainDate(recVal)
-	ld, ok2 := parseHTTPPlainDate(liveVal)
-	if !ok1 || !ok2 {
-		return false
-	}
-	dayNum := func(t time.Time) int {
-		u := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
-		return int(u.Unix() / 86400)
-	}
-	rDay := dayNum(rd)
-	lDay := dayNum(ld)
-	zones := []*time.Location{time.UTC, time.Local, now.Location(), recAt.Location()}
-	for _, loc := range zones {
-		if loc == nil {
-			continue
-		}
-		recAnchor := dayNum(recAt.In(loc))
-		liveAnchor := dayNum(now.In(loc))
-		if (rDay - recAnchor) == (lDay - liveAnchor) {
-			return true
-		}
-	}
-	return false
 }
 
 func isDateOrTimestampLikePair(recVal, liveVal string) bool {
@@ -6706,8 +6740,14 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 		if fieldPath == "path" || strings.HasPrefix(fieldPath, "path.") ||
 			strings.HasPrefix(fieldPath, "query.") ||
 			fieldPath == "body" || strings.HasPrefix(fieldPath, "body.") {
-			if dv, isDated, _ := dynamicval.MatchDatedTextVerdict(recVal, liveVal, opts); isDated && dv == dynamicval.VerdictDifferent {
-				return s.refuse(refuseDynamicValDifferent, fieldPath)
+			if dv, isDated, _ := dynamicval.MatchDatedTextVerdict(recVal, liveVal, opts); isDated {
+				if dv == dynamicval.VerdictDifferent && !opts.IndexIncomplete {
+					return s.refuse(refuseDynamicValDifferent, fieldPath)
+				}
+				if dist, okDist := dynamicval.CalendarDateShortNumberDistance(recVal, liveVal, opts); okDist {
+					s.hasDatedShortNum = true
+					s.datedShortNumDist += dist
+				}
 			}
 		}
 		pathAppMinted := !movedTime && (fieldPath == "path" || strings.HasPrefix(fieldPath, "path.")) &&
@@ -7250,6 +7290,8 @@ func evalCandidateDynamicDiffsWithMarksResult(
 		hasMarkedNoiseExcuse:    st.hasMarkedNoiseExcuse,
 		allMaskedURLUnclear:     st.maskedURLUnclearCount > 0 && st.maskedURLUnclearCount == st.unclearCount,
 		workloadClaimDiffs:      st.workloadClaimDiffs,
+		hasDatedShortNum:        st.hasDatedShortNum,
+		datedShortNumDist:       st.datedShortNumDist,
 		bodyReordered:           st.bodyReordered,
 		hasOverlapText:          st.hasOverlapText,
 		unclearField:            st.unclearField,
@@ -10496,6 +10538,8 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 		snapClockMismatch := s.hasClockMismatch
 		snapNonDateOrTime := s.hasNonDateOrTimeDiff
 		snapMarkedExcuse := s.hasMarkedNoiseExcuse
+		snapHasDatedShortNum := s.hasDatedShortNum
+		snapDatedShortNumDist := s.datedShortNumDist
 		snapOverlapText := s.hasOverlapText
 		snapUnclearField := s.unclearField
 		snapUnclearReason := s.unclearReason
@@ -10562,6 +10606,8 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 		s.hasClockMismatch = snapClockMismatch
 		s.hasNonDateOrTimeDiff = snapNonDateOrTime
 		s.hasMarkedNoiseExcuse = snapMarkedExcuse
+		s.hasDatedShortNum = snapHasDatedShortNum
+		s.datedShortNumDist = snapDatedShortNumDist
 		s.hasOverlapText = snapOverlapText
 		s.unclearField = snapUnclearField
 		s.unclearReason = snapUnclearReason

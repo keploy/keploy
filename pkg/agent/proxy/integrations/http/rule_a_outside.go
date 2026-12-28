@@ -715,6 +715,19 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 	cands []*models.Mock,
 	userBodyNoise map[string][]string,
 ) *models.Mock {
+	return h.selectOutsideRuleASecondLookOpt(ctx, input, live, mockDb, n, cands, userBodyNoise, true)
+}
+
+func (h *HTTP) selectOutsideRuleASecondLookOpt(
+	ctx context.Context,
+	input *req,
+	live destination,
+	mockDb integrations.MockMemDb,
+	n strictNoise,
+	cands []*models.Mock,
+	userBodyNoise map[string][]string,
+	reserveEqualBody bool,
+) *models.Mock {
 	if input == nil || integrations.MockReplaySession(mockDb) {
 		return nil
 	}
@@ -1151,7 +1164,7 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 			if !isReadOnlyCall && httpIsOutsideWriteMockUsed(mockDb, servedTracker, tr, claims, m) {
 				continue
 			}
-			if !isReadOnlyCall && claims != nil && !claims.tryReserve(m.Name) {
+			if reserveEqualBody && !isReadOnlyCall && claims != nil && !claims.tryReserve(m.Name) {
 				continue
 			}
 			if tr != nil {
@@ -1175,9 +1188,13 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 		topTierEnd := 1
 		topHost := outsideWriteHostTier(live, tier[0], liveHostKnown)
 		topPerson := outsidePersonRank(tier[0], tierNamelessPref)
+		topLogin, _ := outsideWriteLoginRank(input, tier[0], n)
 		for topTierEnd < len(tier) &&
 			outsideWriteHostTier(live, tier[topTierEnd], liveHostKnown) == topHost &&
 			outsidePersonRank(tier[topTierEnd], tierNamelessPref) == topPerson {
+			if lr, _ := outsideWriteLoginRank(input, tier[topTierEnd], n); lr != topLogin {
+				break
+			}
 			topTierEnd++
 		}
 		if exactOnly {
@@ -1189,11 +1206,42 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 			}
 			return nil
 		}
-		if p := pickSorted(tier[:topTierEnd]); p != nil {
+		topSlice := tier[:topTierEnd]
+		if len(topSlice) > 1 && requestHasClockDateOrTime(input) {
+			topSlice = h.stableOrderMocksByDateZoneRank(ctx, mockDb, input, live, n, topSlice, integrations.AppClockNow(mockDb, time.Now()))
+		}
+		if p := pickSorted(topSlice); p != nil {
 			return p
 		}
 		if topTierEnd < len(tier) {
-			return pickSorted(tier[topTierEnd:])
+			restSlice := tier[topTierEnd:]
+			if len(restSlice) > 1 && requestHasClockDateOrTime(input) {
+				// Keep host -> person -> login strictly ahead of date-zone rank.
+				now := integrations.AppClockNow(mockDb, time.Now())
+				orderedRest := make([]*models.Mock, 0, len(restSlice))
+				for i := 0; i < len(restSlice); {
+					gh := outsideWriteHostTier(live, restSlice[i], liveHostKnown)
+					gp := outsidePersonRank(restSlice[i], tierNamelessPref)
+					gl, _ := outsideWriteLoginRank(input, restSlice[i], n)
+					j := i + 1
+					for j < len(restSlice) &&
+						outsideWriteHostTier(live, restSlice[j], liveHostKnown) == gh &&
+						outsidePersonRank(restSlice[j], tierNamelessPref) == gp {
+						if jl, _ := outsideWriteLoginRank(input, restSlice[j], n); jl != gl {
+							break
+						}
+						j++
+					}
+					group := restSlice[i:j]
+					if len(group) > 1 {
+						group = h.stableOrderMocksByDateZoneRank(ctx, mockDb, input, live, n, group, now)
+					}
+					orderedRest = append(orderedRest, group...)
+					i = j
+				}
+				restSlice = orderedRest
+			}
+			return pickSorted(restSlice)
 		}
 		return nil
 	}

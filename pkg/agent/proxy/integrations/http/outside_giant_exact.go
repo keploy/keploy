@@ -12,6 +12,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 const (
@@ -293,9 +294,33 @@ func (h *HTTP) tryGiantExactOutsideFastWithBucket(
 	if httpCompareBypassFastPaths.Load() || h.verifying() || isDryMatch(ctx) {
 		return false, nil, false, nil
 	}
-	if len(perTestMocks) > 0 {
-		// Resident per-test mocks precede off-heap chunks; let full streamExactBody handle.
+	sv, hasSV := integrations.SequenceViewOf(mockDb)
+	bgCursor, hasBG := integrations.BackgroundCursorOf(mockDb)
+	openTestWorker := false
+	if hasSV && sv.WorkerBand {
 		return false, nil, false, nil
+	}
+	if hasSV && sv.Test != "" {
+		// Inside an open test, ExactPoolWindow's visibleInOpenTest yields only
+		// v.worker (and v.bg when S12 background is active) whenever v.declared
+		// is empty (sv.Declared == nil). Fail closed if declared session mocks
+		// exist or neither background nor worker-pool cursors are active.
+		if sv.Declared != nil || (!hasBG && (sv.Worker == nil || sv.Between == nil)) {
+			return false, nil, false, nil
+		}
+		openTestWorker = true
+	} else if hasSV && sv.Worker != nil {
+		return false, nil, false, nil
+	}
+	if len(perTestMocks) > 0 {
+		// When an open test holds per-test mocks, only use the giant outside
+		// bucket if provably no owned/non-worker mock in perTestMocks can match
+		// (method, path) and URL redaction cannot alias another path onto livePath.
+		// Non-owned worker/background mocks already admitted into resident memory
+		// belong to the same outside cohort handled by this bucket.
+		if !openTestWorker || httpSetMayHaveRedactedURL(mockDb) || hasAnyHTTPMockMatchingOrOpaqueMethodPath(perTestMocks, own, sv.Worker, hasBG, input.method, input.url.Path) {
+			return false, nil, false, nil
+		}
 	}
 	liveH := buildLiveHeaderLower(input.header)
 	if models.RequestPersonIdentity(liveH, string(input.body)) != "" {
@@ -304,14 +329,6 @@ func (h *HTTP) tryGiantExactOutsideFastWithBucket(
 	liveHasLogin := liveHasOutsideLoginHeader(input.header)
 	coarseWinKey := httpCoarseKeyFromWindowKey(exactWinKey)
 	if meta, hasMeta := httpGlobalPoolMetaOf(mockDb); hasMeta && meta != nil && !httpCohortConsumeModeHomogeneous(mockDb, []string{exactWinKey}) {
-		return false, nil, false, nil
-	}
-
-	sv, hasSV := integrations.SequenceViewOf(mockDb)
-	if hasSV && (sv.Test != "" || sv.WorkerBand) {
-		return false, nil, false, nil
-	}
-	if hasSV && sv.Worker != nil {
 		return false, nil, false, nil
 	}
 	startupCutoff := integrations.StartupCutoffOf(mockDb)
@@ -355,7 +372,6 @@ func (h *HTTP) tryGiantExactOutsideFastWithBucket(
 	baseSpent := outsideUsedOf(mockDb)
 	servedTracker := servedInReplayFor(mockDb)
 	tr := h.oneLoginCITrackerFor(mockDb)
-	bgCursor, hasBG := integrations.BackgroundCursorOf(mockDb)
 	cs, hasCS := mockDb.(integrations.MockCursor)
 
 	isDeleteSpent := func(m *models.Mock) bool {
@@ -376,6 +392,9 @@ func (h *HTTP) tryGiantExactOutsideFastWithBucket(
 		}
 		if hasBG && bgCursor != nil && own != nil && !own(m) {
 			return bgCursor
+		}
+		if openTestWorker && sv.Worker != nil && sv.Between != nil && sv.Worker(m) {
+			return sv.Between
 		}
 		return sv.Cursor
 	}
@@ -415,6 +434,14 @@ func (h *HTTP) tryGiantExactOutsideFastWithBucket(
 		if hasSV && sv.Declared != nil && sv.Declared(m) {
 			return false
 		}
+		if openTestWorker {
+			if m.IsProtocolPhase() || (own != nil && own(m)) {
+				return false
+			}
+			if !hasBG && (sv.Worker == nil || !sv.Worker(m)) {
+				return false
+			}
+		}
 		if isOpenAtStop(m) || isExpectContinueRefused(m) {
 			return false
 		}
@@ -422,6 +449,7 @@ func (h *HTTP) tryGiantExactOutsideFastWithBucket(
 			hasVariables(m) || h.cachedMockPerson(m) != "" || mockHasRedactedURLSlot(m) ||
 			pathHasRedactedSegment(m) || mockMayHaveMaskedURL(m) ||
 			integrations.AbsentVerdictFor(mockDb, m) != nil ||
+			(strictPtr != nil && strictPtr.absent != nil && strictPtr.absent.AbsentOK(m) != nil) ||
 			integrations.BorrowedByChangedCall(mockDb, m.Name, dynamicval.VerdictUnclear) {
 			return false
 		}
@@ -514,13 +542,38 @@ func (h *HTTP) tryGiantExactOutsideFastWithBucket(
 			return 1, nil
 		}
 
+		var activeOpenCursor integrations.MockCursor
+		if statefulMocks && openTestWorker {
+			if hasBG && bgCursor != nil {
+				activeOpenCursor = bgCursor
+			} else if sv.Between != nil {
+				activeOpenCursor = sv.Between
+			}
+		}
+		deferLoadName := func(name string) bool {
+			if b.hasLoadedName(name) {
+				return true
+			}
+			if name != "" {
+				if hasSG && sg.MockSpent(name) {
+					return true
+				}
+				if activeOpenCursor != nil && activeOpenCursor.MockCursorIndex("served\x00"+name, 2) > 0 {
+					return true
+				}
+			}
+			return false
+		}
+
 		// Load ONE fresh chunk of up to giantExactLoadChunk unseen unused mocks
-		// from disk. Already-loaded names are skipped by metadata before decoding.
+		// from disk. Already-loaded or already-served names are skipped by
+		// metadata before gob decoding so repeated calls across open tests
+		// never re-decode prior chunks.
 		fresh := make([]*models.Mock, 0, giantExactLoadChunk)
 		seenInBatch := make(map[string]struct{}, giantExactLoadChunk)
 		stoppedEarly := false
 		var localOtherHost atomic.Bool
-		sErr := mergeHTTPGiantChunksWithDeferResident(mockDb, nil, residentBucket, useResidentBucket, []string{exactWinKey}, giantExactLoadChunk, b.hasLoadedName, func(raw []*models.Mock) bool {
+		sErr := mergeHTTPGiantChunksWithDeferResident(mockDb, nil, residentBucket, useResidentBucket, []string{exactWinKey}, giantExactLoadChunk, deferLoadName, func(raw []*models.Mock) bool {
 			var otherFlag bool
 			ch := filterChunk(raw, sameHostOnly, &otherFlag)
 			if otherFlag {
@@ -808,7 +861,11 @@ func (h *HTTP) tryGiantExactOutsideFastWithBucket(
 			return false, nil, false, nil
 		}
 
-		svMock, claimed, cErr := h.claim(context.WithValue(ctx, keepForRepeatsKey{}, true), picked, mockDb, nil, nil)
+		claimCtx := ctx
+		if !openTestWorker || strictPtr == nil || (!provenswitch.On() && !integrations.ExactServing(mockDb) && isReadOnly && !mockHasDifferingLoginHeader(input, picked, *strictPtr)) {
+			claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
+		}
+		svMock, claimed, cErr := h.claim(claimCtx, picked, mockDb, nil, nil)
 		if cErr != nil {
 			if rollbackLogin != nil {
 				rollbackLogin()
@@ -883,6 +940,11 @@ func (h *HTTP) tryGiantExactOutsideFastWithBucket(
 			if isReadOnly && tr != nil && picked.Name != "" {
 				tr.markRuleAServed(picked.Name)
 			}
+			if openTestWorker && strictPtr != nil && isReadOnly && input.url != nil && (input.url.RawQuery != "" || len(input.body) > 0) {
+				if bindingStore, testStamp, _ := dynamicValBindingsFor(mockDb); bindingStore != nil && testStamp != 0 {
+					bindingStore.recordLiveServedRead(testStamp, input, liveDest, picked, svMock, nil, true, integrations.AppClockNow(mockDb, time.Now().UTC()))
+				}
+			}
 			noteServedAs(how, false, false)
 		}
 
@@ -906,6 +968,37 @@ func (h *HTTP) tryGiantExactOutsideFastWithBucket(
 	}
 
 	return false, nil, false, nil
+}
+
+// hasAnyHTTPMockMatchingOrOpaqueMethodPath reports whether any owned or
+// non-worker mock in mocks shares (method, normalized path) with livePath, has
+// an unparseable URL, or carries variables/redacted/masked URL slots that could
+// alias onto livePath. Already-admitted non-owned worker/background mocks
+// belong to the same outside cohort served by tryGiantExactOutsideFastWithBucket.
+func hasAnyHTTPMockMatchingOrOpaqueMethodPath(mocks []*models.Mock, own func(*models.Mock) bool, isWorker func(*models.Mock) bool, hasBG bool, method, livePath string) bool {
+	if len(mocks) == 0 {
+		return false
+	}
+	normLive := normalizeExactPath(livePath)
+	for _, m := range mocks {
+		if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil {
+			continue
+		}
+		if own != nil && !own(m) && !m.IsProtocolPhase() && (hasBG || (isWorker != nil && isWorker(m))) {
+			continue
+		}
+		if string(m.Spec.HTTPReq.Method) != method {
+			continue
+		}
+		if hasVariables(m) || mockHasRedactedURLSlot(m) || pathHasRedactedSegment(m) || mockMayHaveMaskedURL(m) {
+			return true
+		}
+		mp, ok := recordedURLPath(m.Spec.HTTPReq.URL)
+		if !ok || normalizeExactPath(mp) == normLive {
+			return true
+		}
+	}
+	return false
 }
 
 // sameOutsideLoginAndCredHeaders reports whether every login-wall and

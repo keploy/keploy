@@ -514,6 +514,9 @@ func (h *HTTP) httpOutsideWriteDiffsForMock(
 	} else if len(maskedDiffs) == 0 {
 		return nil, 0, true
 	}
+	if skipLaterPauseConcurrentHTTPWrite(mockDb, input, m) {
+		return nil, 0, false
+	}
 	if allDiffsAreNonEntityEphemeral(maskedDiffs) {
 		if !integrations.OutsideTestView(mockDb) && !isTrackerAheadStore(mockDb) && hasOpenExactTest(mockDb) && integrations.InBackground(mockDb, m.Name) && !isHTTPDataFreeResp(m) {
 			return nil, 0, false
@@ -1118,33 +1121,70 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 	fittingSet := make(map[*models.Mock]bool, len(elig))
 	cleanFittingSet := make(map[*models.Mock]bool, len(elig))
 	var cleanCombinedDiffs []integrations.OutsideWriteDiff
-	targetDiff := minDiffCount
-	if curPauseMinDiff >= 0 {
-		targetDiff = curPauseMinDiff
+	buildFittingSets := func() {
+		clear(baseFittingSet)
+		clear(cleanBaseFittingSet)
+		clear(fittingSet)
+		clear(cleanFittingSet)
+		combinedDiffs = combinedDiffs[:0]
+		cleanCombinedDiffs = cleanCombinedDiffs[:0]
+		servableMinDiff := -1
+		for _, e := range elig {
+			if blockedByExactOwner[e.mock] {
+				continue
+			}
+			if isHTTPOutsideServableMock(mockDb, servedTracker, oneLoginTr, claims, inOpenTest, curPause, sched, hasSched, e.mock) {
+				if servableMinDiff < 0 || e.diffCount < servableMinDiff {
+					servableMinDiff = e.diffCount
+				}
+			}
+		}
+		targetDiff := minDiffCount
+		if servableMinDiff >= 0 {
+			targetDiff = servableMinDiff
+		} else if curPauseMinDiff >= 0 {
+			targetDiff = curPauseMinDiff
+		}
+		fittingHasServable := false
+		cleanHasServable := false
+		for _, e := range elig {
+			if e.diffCount > targetDiff {
+				continue
+			}
+			baseFittingSet[e.mock] = true
+			if e.clean {
+				cleanBaseFittingSet[e.mock] = true
+			}
+			if blockedByExactOwner[e.mock] {
+				continue
+			}
+			isServ := isHTTPOutsideServableMock(mockDb, servedTracker, oneLoginTr, claims, inOpenTest, curPause, sched, hasSched, e.mock)
+			fittingSet[e.mock] = true
+			if isServ {
+				fittingHasServable = true
+			}
+			combinedDiffs = mergeHTTPOutsideWriteDiffs(combinedDiffs, e.diffs)
+			if e.clean {
+				cleanFittingSet[e.mock] = true
+				if isServ {
+					cleanHasServable = true
+				}
+				cleanCombinedDiffs = mergeHTTPOutsideWriteDiffs(cleanCombinedDiffs, e.diffs)
+			}
+		}
+		if len(cleanFittingSet) > 0 && len(cleanFittingSet) < len(fittingSet) && (cleanHasServable || !fittingHasServable) {
+			clear(baseFittingSet)
+			for m := range cleanBaseFittingSet {
+				baseFittingSet[m] = true
+			}
+			clear(fittingSet)
+			for m := range cleanFittingSet {
+				fittingSet[m] = true
+			}
+			combinedDiffs = append(combinedDiffs[:0], cleanCombinedDiffs...)
+		}
 	}
-	for _, e := range elig {
-		if e.diffCount > targetDiff {
-			continue
-		}
-		baseFittingSet[e.mock] = true
-		if e.clean {
-			cleanBaseFittingSet[e.mock] = true
-		}
-		if blockedByExactOwner[e.mock] {
-			continue
-		}
-		fittingSet[e.mock] = true
-		combinedDiffs = mergeHTTPOutsideWriteDiffs(combinedDiffs, e.diffs)
-		if e.clean {
-			cleanFittingSet[e.mock] = true
-			cleanCombinedDiffs = mergeHTTPOutsideWriteDiffs(cleanCombinedDiffs, e.diffs)
-		}
-	}
-	if len(cleanFittingSet) > 0 && len(cleanFittingSet) < len(fittingSet) {
-		baseFittingSet = cleanBaseFittingSet
-		fittingSet = cleanFittingSet
-		combinedDiffs = cleanCombinedDiffs
-	}
+	buildFittingSets()
 	if len(fittingSet) == 0 {
 		if !integrations.OutsideTestView(mockDb) && !isTrackerAheadStore(mockDb) && isNarrowOutsideHTTPWrite(input) {
 			return nil, true, true
@@ -1163,6 +1203,7 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 		}}
 	}
 
+	dateRankByMock := make(map[*models.Mock]uint8)
 	req := integrations.OutsideChangedCallRequest[*models.Mock]{
 		ShapeKey:    httpOutsideWriteShapeKey(input, live, idVaried),
 		Diffs:       combinedDiffs,
@@ -1174,6 +1215,17 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 		IsUsed: func(m *models.Mock) bool {
 			return httpIsOutsideWriteMockUsed(mockDb, servedTracker, oneLoginTr, claims, m)
 		},
+		CandidateDiffs: func(m *models.Mock) []integrations.OutsideWriteDiff {
+			if !requestHasClockDateOrTime(input) {
+				return nil
+			}
+			r, ok := dateRankByMock[m]
+			if !ok {
+				r = h.httpMockDateZoneRank(ctx, mockDb, input, live, m, n, now)
+				dateRankByMock[m] = r
+			}
+			return httpOutsideWriteDiffsWithDateRank(combinedDiffs, r)
+		},
 	}
 	fittingOrdered := make([]*models.Mock, 0, len(fittingSet))
 	for _, m := range ordered {
@@ -1183,8 +1235,10 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 	}
 	for attempt := 0; attempt <= len(ordered); attempt++ {
 		if attempt > 0 {
-			// Lost claim: recompute owner filter with fresh live servable state.
+			// Lost claim: recompute owner filter and servable diff tier with
+			// fresh live servable state.
 			blockedByExactOwner = outsideFilterByExactFieldOwners(mockDb, input, n, eligMocks, servedTracker, oneLoginTr, claims, inOpenTest)
+			buildFittingSets()
 		}
 		var dec integrations.OutsidePauseDecision[*models.Mock]
 		if inOpenTest {
@@ -1593,8 +1647,21 @@ func (h *HTTP) filterOutsideChangedWriteCandidatesWithPause(
 	blockedByExactOwner := outsideFilterByExactFieldOwners(mockDb, input, n, wholeTierMocks, servedTracker, oneLoginTr, claims, inOpenTest)
 	var fitTier []rankedOutsideCand
 	baseTierSet := make(map[*models.Mock]bool, len(wholeTier))
+	servableMinDiff := -1
+	for _, r := range wholeTier {
+		if blockedByExactOwner[r.mock] {
+			continue
+		}
+		if isHTTPOutsideServableMock(mockDb, servedTracker, oneLoginTr, claims, inOpenTest, curPause, sched, hasSched, r.mock) {
+			if servableMinDiff < 0 || r.diffCount < servableMinDiff {
+				servableMinDiff = r.diffCount
+			}
+		}
+	}
 	targetDiff := top.diffCount
-	if curPauseMinDiff >= 0 {
+	if servableMinDiff >= 0 {
+		targetDiff = servableMinDiff
+	} else if curPauseMinDiff >= 0 {
 		targetDiff = curPauseMinDiff
 	}
 	for _, r := range wholeTier {
@@ -1653,6 +1720,7 @@ func (h *HTTP) filterOutsideChangedWriteCandidatesWithPause(
 	wholeShape := sortMocksRecordedOrder(shapeCands)
 	fittingOrdered := sortMocksRecordedOrder(fittingCands)
 
+	dateRankByMock := make(map[*models.Mock]uint8)
 	req := integrations.OutsideChangedCallRequest[*models.Mock]{
 		ShapeKey:    httpOutsideWriteShapeKey(input, live, idVaried),
 		Diffs:       combinedDiffs,
@@ -1663,6 +1731,17 @@ func (h *HTTP) filterOutsideChangedWriteCandidatesWithPause(
 		},
 		IsUsed: func(m *models.Mock) bool {
 			return httpIsOutsideWriteMockUsed(mockDb, servedTracker, oneLoginTr, claims, m)
+		},
+		CandidateDiffs: func(m *models.Mock) []integrations.OutsideWriteDiff {
+			if !requestHasClockDateOrTime(input) {
+				return nil
+			}
+			r, ok := dateRankByMock[m]
+			if !ok {
+				r = h.httpMockDateZoneRank(ctx, mockDb, input, live, m, n, now)
+				dateRankByMock[m] = r
+			}
+			return httpOutsideWriteDiffsWithDateRank(combinedDiffs, r)
 		},
 	}
 	for attempt := 0; attempt <= len(wholeShape); attempt++ {
@@ -2065,35 +2144,71 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 	cleanFittingSet := make(map[*models.Mock]bool, len(elig))
 	var combinedDiffs []integrations.OutsideWriteDiff
 	var cleanCombinedDiffs []integrations.OutsideWriteDiff
-	targetDiff := minDiffCount
-	if curPauseMinDiff >= 0 {
-		targetDiff = curPauseMinDiff
+	buildFittingSets := func() {
+		shapeCands = shapeCands[:0]
+		clear(baseFittingSet)
+		clear(cleanBaseFittingSet)
+		clear(fittingSet)
+		cleanShapeCands = cleanShapeCands[:0]
+		clear(cleanFittingSet)
+		combinedDiffs = combinedDiffs[:0]
+		cleanCombinedDiffs = cleanCombinedDiffs[:0]
+		servableMinDiff := -1
+		for _, e := range elig {
+			if blockedByExactOwner[e.mock] {
+				continue
+			}
+			if isHTTPOutsideServableMock(mockDb, servedTracker, oneLoginTr, claims, inOpenTest, curPause, sched, hasSched, e.mock) {
+				if servableMinDiff < 0 || e.diffCount < servableMinDiff {
+					servableMinDiff = e.diffCount
+				}
+			}
+		}
+		targetDiff := minDiffCount
+		if servableMinDiff >= 0 {
+			targetDiff = servableMinDiff
+		} else if curPauseMinDiff >= 0 {
+			targetDiff = curPauseMinDiff
+		}
+		fittingHasServable := false
+		cleanHasServable := false
+		for _, e := range elig {
+			if e.diffCount > targetDiff {
+				continue
+			}
+			baseFittingSet[e.mock] = true
+			if e.clean {
+				cleanBaseFittingSet[e.mock] = true
+			}
+			if blockedByExactOwner[e.mock] {
+				continue
+			}
+			isServ := isHTTPOutsideServableMock(mockDb, servedTracker, oneLoginTr, claims, inOpenTest, curPause, sched, hasSched, e.mock)
+			shapeCands = append(shapeCands, e.mock)
+			fittingSet[e.mock] = true
+			if isServ {
+				fittingHasServable = true
+			}
+			combinedDiffs = mergeHTTPOutsideWriteDiffs(combinedDiffs, e.diffs)
+			if e.clean {
+				cleanShapeCands = append(cleanShapeCands, e.mock)
+				cleanFittingSet[e.mock] = true
+				if isServ {
+					cleanHasServable = true
+				}
+				cleanCombinedDiffs = mergeHTTPOutsideWriteDiffs(cleanCombinedDiffs, e.diffs)
+			}
+		}
+		if len(cleanFittingSet) > 0 && len(cleanFittingSet) < len(fittingSet) && (cleanHasServable || !fittingHasServable) {
+			shapeCands = append(shapeCands[:0], cleanShapeCands...)
+			clear(baseFittingSet)
+			for m := range cleanBaseFittingSet {
+				baseFittingSet[m] = true
+			}
+			combinedDiffs = append(combinedDiffs[:0], cleanCombinedDiffs...)
+		}
 	}
-	for _, e := range elig {
-		if e.diffCount > targetDiff {
-			continue
-		}
-		baseFittingSet[e.mock] = true
-		if e.clean {
-			cleanBaseFittingSet[e.mock] = true
-		}
-		if blockedByExactOwner[e.mock] {
-			continue
-		}
-		shapeCands = append(shapeCands, e.mock)
-		fittingSet[e.mock] = true
-		combinedDiffs = mergeHTTPOutsideWriteDiffs(combinedDiffs, e.diffs)
-		if e.clean {
-			cleanShapeCands = append(cleanShapeCands, e.mock)
-			cleanFittingSet[e.mock] = true
-			cleanCombinedDiffs = mergeHTTPOutsideWriteDiffs(cleanCombinedDiffs, e.diffs)
-		}
-	}
-	if len(cleanFittingSet) > 0 && len(cleanFittingSet) < len(fittingSet) {
-		shapeCands = cleanShapeCands
-		baseFittingSet = cleanBaseFittingSet
-		combinedDiffs = cleanCombinedDiffs
-	}
+	buildFittingSets()
 	if len(shapeCands) == 0 {
 		if integrations.ExactServing(mockDb) && integrations.RecordedWindowScheduleOf(mockDb) != nil &&
 			!integrations.OutsideTestView(mockDb) && !isTrackerAheadStore(mockDb) &&
@@ -2127,6 +2242,7 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 
 	wholeShape := sortMocksRecordedOrder(routeCands)
 
+	dateRankByMock := make(map[*models.Mock]uint8)
 	req := integrations.OutsideChangedCallRequest[*models.Mock]{
 		ShapeKey:    httpOutsideWriteShapeKey(input, live, idVaried),
 		Diffs:       combinedDiffs,
@@ -2138,11 +2254,24 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 		IsUsed: func(m *models.Mock) bool {
 			return httpIsOutsideWriteMockUsed(mockDb, servedTracker, oneLoginTr, claims, m)
 		},
+		CandidateDiffs: func(m *models.Mock) []integrations.OutsideWriteDiff {
+			if !requestHasClockDateOrTime(input) {
+				return nil
+			}
+			r, ok := dateRankByMock[m]
+			if !ok {
+				r = h.httpMockDateZoneRank(ctx, mockDb, input, live, m, n, now)
+				dateRankByMock[m] = r
+			}
+			return httpOutsideWriteDiffsWithDateRank(combinedDiffs, r)
+		},
 	}
 	for attempt := 0; attempt <= len(wholeShape); attempt++ {
 		if attempt > 0 {
-			// Lost claim: recompute owner filter with fresh live servable state.
+			// Lost claim: recompute owner filter and servable diff tier with
+			// fresh live servable state.
 			blockedByExactOwner = outsideFilterByExactFieldOwners(mockDb, input, n, eligMocks, servedTracker, oneLoginTr, claims, inOpenTest)
+			buildFittingSets()
 		}
 		var dec integrations.OutsidePauseDecision[*models.Mock]
 		if inOpenTest {
@@ -2261,6 +2390,18 @@ func (h *HTTP) matchGiantOutsidePause(
 	liveH := buildLiveHeaderLower(input.header)
 	livePerson := models.RequestPersonIdentity(liveH, string(input.body))
 	unmaskedN := unmaskedStrictNoise(n)
+	liveFields, _, liveFieldsOverLimit := extractHTTPOutsideLiveFields(input, n, now, maxHTTPOutsideOwnerFields)
+
+	var fieldLookup *httpGiantMockFieldLookup
+	if !liveFieldsOverLimit && len(liveFields) > 0 {
+		fieldLookup = newHTTPGiantMockFieldLookup(ctx, mockDb, input, live, dynID, streamKeys, liveFields)
+	}
+	giantMockFieldValue := func(m *models.Mock, fieldPath string) (string, bool) {
+		if fieldLookup == nil {
+			return "", false
+		}
+		return fieldLookup.Value(m, fieldPath)
+	}
 
 	const (
 		maxUnusedBuffer = 256
@@ -2289,16 +2430,57 @@ func (h *HTTP) matchGiantOutsidePause(
 		return nil, false, nil
 	}
 
+	var strongFields, weakFields []integrations.OutsideOwnerField
+	if !liveFieldsOverLimit && len(liveFields) > 0 {
+		nonEmptyLive := make(map[string]string, len(liveFields))
+		for fk, lv := range liveFields {
+			if fk != "" && lv != "" {
+				nonEmptyLive[fk] = lv
+			}
+		}
+		strongFields, weakFields = integrations.SplitOutsideOwnerFields(nonEmptyLive, nil)
+	}
+	inOpenTest := !integrations.OutsideTestView(mockDb) && !isTrackerAheadStore(mockDb) && hasOpenExactTest(mockDb)
+	isGiantServable := func(m *models.Mock) bool {
+		return isHTTPOutsideServableMock(mockDb, servedTracker, oneLoginTr, claims, inOpenTest, curPause, sched, hasSched, m)
+	}
+	matchesOwnerFields := func(m *models.Mock, reqs []integrations.OutsideOwnerField) bool {
+		for _, f := range reqs {
+			if mv, okV := giantMockFieldValue(m, f.Path); !okV || mv != f.Val {
+				return false
+			}
+		}
+		return true
+	}
+
+	strongPhaseDone := false
+	weakPhaseDone := false
+	requireLoginRank0 := false
+	servableTargetDiff := -1
+	var requiredStrong []integrations.OutsideOwnerField
+	var requiredWeak []integrations.OutsideOwnerField
+
 	for attempt := 0; attempt < 16; attempt++ {
 		type giantPauseCand struct {
-			mk   *models.Mock
-			fits bool
+			mk       *models.Mock
+			fits     bool
+			dateRank uint8
+		}
+		var strongStream *integrations.OutsideOwnerTierStream
+		var weakStream *integrations.OutsideOwnerTierStream
+		if !strongPhaseDone && len(strongFields) > 0 {
+			strongStream = integrations.NewOutsideOwnerTierStream(strongFields)
+		}
+		if !weakPhaseDone && len(weakFields) > 0 {
+			weakStream = integrations.NewOutsideOwnerTierStream(weakFields)
 		}
 		var (
 			col              *integrations.OutsidePauseCollector[giantPauseCand]
 			combinedDiffs    []integrations.OutsideWriteDiff
 			sawAnyOutside    bool
 			sawExactEqual    bool
+			sawLoginRank0    bool
+			sawLoginRank1    bool
 			shapeAllDataFree = true
 			shapeRefAns      []byte
 			shapeRefAnsSet   bool
@@ -2310,6 +2492,8 @@ func (h *HTTP) matchGiantOutsidePause(
 			unusedEligible   []*models.Mock
 			lastFitMock      *models.Mock
 			ruleASample      []*models.Mock
+			servableMinDiff  = -1
+			servableMaxDiff  = -1
 			streamErr        error
 		)
 		if sErr := mergeHTTPGiantChunks(mockDb, perTestMocks, streamKeys, 2048, func(raw []*models.Mock) bool {
@@ -2344,7 +2528,11 @@ func (h *HTTP) matchGiantOutsidePause(
 				if !outsideWriteTenantHeadersMatch(input, m, n) {
 					continue
 				}
-				if lr, _ := outsideWriteLoginRank(input, m, n); lr >= 2 {
+				lr, _ := outsideWriteLoginRank(input, m, n)
+				if lr >= 2 {
+					continue
+				}
+				if requireLoginRank0 && lr > 0 {
 					continue
 				}
 				if livePerson != "" {
@@ -2382,7 +2570,7 @@ func (h *HTTP) matchGiantOutsidePause(
 						receiptCand = nil
 					}
 				}
-				wDiffs, _, ok := h.httpOutsideWriteDiffsForMock(ctx, mockDb, input, live, m, n, sm, inGap, chunkDataFree, now, &fullOpts, &fullOptsReady, chunkReadMemo)
+				wDiffs, dCount, ok := h.httpOutsideWriteDiffsForMock(ctx, mockDb, input, live, m, n, sm, inGap, chunkDataFree, now, &fullOpts, &fullOptsReady, chunkReadMemo)
 				fits := ok
 				if fits && len(wDiffs) == 0 {
 					// If unmasked diffs exist (e.g. ephemeral headers like
@@ -2396,6 +2584,50 @@ func (h *HTTP) matchGiantOutsidePause(
 						Verdict: dynamicval.VerdictAppMinted,
 						Kind:    dynamicval.KindTimestamp,
 					}}
+				}
+				ownerBlocked := false
+				if fits {
+					if lr == 0 {
+						sawLoginRank0 = true
+					} else {
+						sawLoginRank1 = true
+					}
+					if len(requiredStrong) > 0 && !matchesOwnerFields(m, requiredStrong) {
+						fits = false
+						ownerBlocked = true
+					}
+					if fits {
+						serv := isGiantServable(m)
+						if len(requiredWeak) > 0 && serv && !matchesOwnerFields(m, requiredWeak) {
+							fits = false
+							ownerBlocked = true
+						}
+						if fits && servableTargetDiff >= 0 && serv && dCount > servableTargetDiff {
+							fits = false
+							ownerBlocked = true
+						}
+						if fits {
+							if strongStream != nil || (weakStream != nil && serv) {
+								valFn := func(path string) (string, bool) {
+									return giantMockFieldValue(m, path)
+								}
+								if strongStream != nil {
+									strongStream.Observe(valFn)
+								}
+								if weakStream != nil && serv {
+									weakStream.Observe(valFn)
+								}
+							}
+							if serv && servableTargetDiff < 0 {
+								if servableMinDiff < 0 || dCount < servableMinDiff {
+									servableMinDiff = dCount
+								}
+								if dCount > servableMaxDiff {
+									servableMaxDiff = dCount
+								}
+							}
+						}
+					}
 				}
 				if fits {
 					combinedDiffs = mergeHTTPOutsideWriteDiffs(combinedDiffs, wDiffs)
@@ -2428,6 +2660,12 @@ func (h *HTTP) matchGiantOutsidePause(
 							IsUsed: func(x giantPauseCand) bool {
 								return httpIsOutsideWriteMockUsed(mockDb, servedTracker, oneLoginTr, claims, x.mk)
 							},
+							CandidateDiffs: func(x giantPauseCand) []integrations.OutsideWriteDiff {
+								if x.dateRank == integrations.OutsideDateZoneKnown {
+									return nil
+								}
+								return []integrations.OutsideWriteDiff{{DateZoneRank: x.dateRank}}
+							},
 						}
 						if !integrations.OutsideTestView(mockDb) && !isTrackerAheadStore(mockDb) {
 							col = integrations.NewInOpenTestOutsidePauseCollector(mockDb, gReq)
@@ -2445,7 +2683,7 @@ func (h *HTTP) matchGiantOutsidePause(
 							preColSample = append(preColSample, m)
 						}
 					}
-					if col == nil && len(ruleASample) < maxRuleASample {
+					if !ownerBlocked && col == nil && len(ruleASample) < maxRuleASample {
 						if !hasDatedTextDiffMismatch(ctx, mockDb, input, live, m, n) {
 							enforceSingle := !mockMatchesExactPathAndQuery(input, m)
 							if (shapeAllDataFree || !httpIsOutsideWriteMockUsed(mockDb, servedTracker, oneLoginTr, claims, m)) &&
@@ -2455,7 +2693,11 @@ func (h *HTTP) matchGiantOutsidePause(
 						}
 					}
 				}
-				chunkCands = append(chunkCands, giantPauseCand{mk: m, fits: fits})
+				var cDateRank uint8
+				if fits && requestHasClockDateOrTime(input) {
+					cDateRank = h.httpMockDateZoneRank(ctx, mockDb, input, live, m, n, now)
+				}
+				chunkCands = append(chunkCands, giantPauseCand{mk: m, fits: fits, dateRank: cDateRank})
 			}
 			if col != nil {
 				for _, gc := range chunkCands {
@@ -2469,6 +2711,60 @@ func (h *HTTP) matchGiantOutsidePause(
 		if streamErr != nil {
 			return integrations.OutsidePauseAsToday, nil, false, streamErr
 		}
+		if !strongPhaseDone && col != nil {
+			if !requireLoginRank0 && sawLoginRank0 && sawLoginRank1 {
+				// Exact same login stands before owner/date-zone ordering
+				// (matches in-memory loginRank == top.loginRank).
+				requireLoginRank0 = true
+				attempt--
+				continue
+			}
+			strongPhaseDone = true
+			if strongStream != nil && strongStream.Contradicted() {
+				// Two strong owners contradicted each other: undecided, skip
+				// weak tier too (matches FilterOutsideFieldOwners).
+				weakPhaseDone = true
+			} else if reqStrong, strongDecided := strongStream.RequiredFields(); strongDecided {
+				// Strong narrowed: re-run with requiredStrong and compute weak
+				// only over strong-surviving servable candidates.
+				requiredStrong = reqStrong
+				weakPhaseDone = len(weakFields) == 0
+				attempt--
+				continue
+			} else {
+				// Strong did not narrow; weakStream already observed every
+				// servable candidate during this pass.
+				weakPhaseDone = true
+				if reqWeak, weakDecided := weakStream.RequiredFields(); weakDecided {
+					requiredWeak = reqWeak
+					attempt--
+					continue
+				}
+				if servableTargetDiff < 0 && servableMinDiff >= 0 && servableMaxDiff > servableMinDiff {
+					servableTargetDiff = servableMinDiff
+					attempt--
+					continue
+				}
+			}
+		} else if !weakPhaseDone && col != nil {
+			weakPhaseDone = true
+			if reqWeak, weakDecided := weakStream.RequiredFields(); weakDecided {
+				requiredWeak = reqWeak
+				attempt--
+				continue
+			}
+			if servableTargetDiff < 0 && servableMinDiff >= 0 && servableMaxDiff > servableMinDiff {
+				servableTargetDiff = servableMinDiff
+				attempt--
+				continue
+			}
+		} else if servableTargetDiff < 0 && col != nil {
+			if servableMinDiff >= 0 && servableMaxDiff > servableMinDiff {
+				servableTargetDiff = servableMinDiff
+				attempt--
+				continue
+			}
+		}
 
 		tryMemoryFallbacks := func() (integrations.OutsidePauseAction, *models.Mock, bool, bool, error) {
 			if allPureReceipt && receiptCand != nil {
@@ -2477,7 +2773,7 @@ func (h *HTTP) matchGiantOutsidePause(
 				}
 			}
 			if len(ruleASample) > 0 {
-				if picked := h.selectOutsideRuleASecondLook(ctx, input, live, mockDb, n, ruleASample, userBodyNoise); picked != nil {
+				if picked := h.selectOutsideRuleASecondLookOpt(ctx, input, live, mockDb, n, ruleASample, userBodyNoise, false); picked != nil {
 					nonConsuming := !inGap && len(ruleASample) > 1 && requestHasClockDateOrTime(input) && !isHTTPDataFreeWrite(input, picked)
 					if nonConsuming || isHTTPDataFreeWrite(input, picked) {
 						return integrations.OutsidePauseServe, picked, nonConsuming, false, nil
@@ -2521,6 +2817,11 @@ func (h *HTTP) matchGiantOutsidePause(
 			if ok {
 				return integrations.OutsidePauseServe, sv, false, nil
 			}
+			// Lost claim: recompute weak ordering and servable diff tier with
+			// fresh live servable state on the next attempt.
+			weakPhaseDone = len(weakFields) == 0
+			requiredWeak = nil
+			servableTargetDiff = -1
 			continue
 
 		case integrations.OutsidePauseRefuse:
@@ -2824,6 +3125,20 @@ func (h *HTTP) outsideDiffsAllowedForReadInGapWithMemo(
 	pool []*models.Mock,
 	memo *outsideReadPoolMemo,
 ) bool {
+	return h.outsideDiffsAllowedForReadInGapWithMemoOpt(ctx, mockDb, input, live, m, n, pool, memo, false)
+}
+
+func (h *HTTP) outsideDiffsAllowedForReadInGapWithMemoOpt(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	input *req,
+	live destination,
+	m *models.Mock,
+	n strictNoise,
+	pool []*models.Mock,
+	memo *outsideReadPoolMemo,
+	solePathValue bool,
+) bool {
 	if input == nil || m == nil || m.Spec.HTTPReq == nil {
 		return false
 	}
@@ -2877,13 +3192,23 @@ func (h *HTTP) outsideDiffsAllowedForReadInGapWithMemo(
 	if cand.hasClockMismatch {
 		return false
 	}
+	if hasDatedTextDiffsList(input, m, diffs, recAt, opts.Now) {
+		return false
+	}
 	if ok && cand.allMaskedURLUnclear && !provenswitch.On() {
 		return true
 	}
 	if !ok || (!cand.allTimeDiffs && !cand.exactTZTimeDiffs) {
 		for _, d := range diffs {
 			if !outsideReadDiffValueAllowed(ctx, mockDb, pool, input, m, d, ok && !cand.anyUnclear, memo) {
-				return false
+				p := strings.ToLower(strings.TrimSpace(d.diff.Path))
+				allowSolePath := solePathValue &&
+					(p == "path" || strings.HasPrefix(p, "path.") || strings.HasPrefix(p, "url.path")) &&
+					soleOutsideCandidateForSingleValue(mockDb, m, true) &&
+					integrations.AllowSingleRecordedOutsideValue(mockDb, m)
+				if !allowSolePath {
+					return false
+				}
 			}
 		}
 	}
@@ -3242,6 +3567,32 @@ func outsideMockInCurrentOpenWindow(inOpenTest bool, curPause int, sched *models
 	return !win.Start.IsZero() && !win.End.IsZero() && !at.Before(win.Start) && !at.After(win.End)
 }
 
+func isHTTPOutsideServableMock(
+	mockDb integrations.MockMemDb,
+	servedTracker *servedInReplayTracker,
+	oneLoginTr *oneLoginCITracker,
+	claims *httpOutsidePauseClaims,
+	inOpenTest bool,
+	curPause int,
+	sched *models.WindowSchedule,
+	hasSched bool,
+	m *models.Mock,
+) bool {
+	if m == nil {
+		return false
+	}
+	if httpIsOutsideWriteMockUsed(mockDb, servedTracker, oneLoginTr, claims, m) {
+		return false
+	}
+	if hasSched {
+		if recPause, placed := integrations.RecordingPauseIndex(sched, m); placed && recPause != curPause &&
+			!outsideMockInCurrentOpenWindow(inOpenTest, curPause, sched, m) {
+			return false
+		}
+	}
+	return true
+}
+
 // outsideFilterByExactFieldOwners delegates HTTP/1.1's outside-pause owner
 // check to the shared integrations.FilterOutsideFieldOwners helper.
 // Only parser-fit candidates (cands) are passed in; liveFields are extracted
@@ -3496,19 +3847,7 @@ func outsideFilterByExactFieldOwners(
 
 	curPause, sched, hasSched := integrations.CurrentPauseIndex(mockDb)
 	servable := func(c indexedCand) bool {
-		if c.mock == nil {
-			return false
-		}
-		if httpIsOutsideWriteMockUsed(mockDb, servedTracker, oneLoginTr, claims, c.mock) {
-			return false
-		}
-		if hasSched {
-			if recPause, placed := integrations.RecordingPauseIndex(sched, c.mock); placed && recPause != curPause &&
-				!outsideMockInCurrentOpenWindow(inOpenTest, curPause, sched, c.mock) {
-				return false
-			}
-		}
-		return true
+		return isHTTPOutsideServableMock(mockDb, servedTracker, oneLoginTr, claims, inOpenTest, curPause, sched, hasSched, c.mock)
 	}
 
 	fits, decided := integrations.FilterOutsideFieldOwners(indexed, valueAt, servable, liveFields, nil)

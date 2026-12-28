@@ -464,3 +464,258 @@ func TestHTTP_ServedChangedWrites_6000_200Different_ZeroDoubleScan(t *testing.T)
 		t.Fatalf("fast path decoded more mocks than full path on served changed writes: fast=%d > full=%d", fastDecodes, fullDecodes)
 	}
 }
+
+// TestHTTP_GiantNonClosedListReceipt_FastEqualsFull verifies that a giant
+// (>4096) homogeneous write cohort returning non-closed-list receipts
+// (constant {"status":"queued"}, {"received":true}, or server-minted
+// {"receipt_id":"rcpt-N"}) matches the full scan (bypass=true) identically
+// in both replay modes and is never blocked from Rule A by an unconditional
+// outsidePauseRefused flag.
+func TestHTTP_GiantNonClosedListReceipt_FastEqualsFull(t *testing.T) {
+	t0 := time.Date(2026, 12, 28, 8, 0, 0, 0, time.UTC)
+	const nRecs = 4200
+
+	cases := []struct {
+		name         string
+		reqBody      func(i int) string
+		respBody     func(i int) string
+		liveBody     string
+		wantServedOK bool
+	}{
+		{
+			name:         "constant_status_queued",
+			reqBody:      func(i int) string { return fmt.Sprintf(`{"id":%d}`, i+1) },
+			respBody:     func(int) string { return `{"status":"queued"}` },
+			liveBody:     `{"id":999999}`,
+			wantServedOK: true,
+		},
+		{
+			name:         "constant_received_true_with_bool_req_field",
+			reqBody:      func(i int) string { return fmt.Sprintf(`{"id":%d,"active":true}`, i+1) },
+			respBody:     func(int) string { return `{"received":true}` },
+			liveBody:     `{"id":999999,"active":true}`,
+			wantServedOK: true,
+		},
+		{
+			name:         "server_minted_receipt_id",
+			reqBody:      func(i int) string { return fmt.Sprintf(`{"id":%d}`, i+1) },
+			respBody:     func(i int) string { return fmt.Sprintf(`{"receipt_id":"rcpt-%d"}`, i+1) },
+			liveBody:     `{"id":999999}`,
+			wantServedOK: false,
+		},
+	}
+
+	for _, tc := range cases {
+		for _, openTest := range []bool{false, true} {
+			sub := tc.name
+			if openTest {
+				sub += "_open"
+			} else {
+				sub += "_gap"
+			}
+			t.Run(sub, func(t *testing.T) {
+				runOnce := func(bypass bool) (int, string) {
+					httpparser.SetCompareBypassFastPathsForTest(bypass)
+					defer httpparser.SetCompareBypassFastPathsForTest(false)
+
+					disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+					if err != nil {
+						t.Fatalf("NewDiskMocksWithBudget: %v", err)
+					}
+					t.Cleanup(func() { _ = disk.Close() })
+					disk.SetSortByReqTime()
+
+					own1 := makeWriteParityMock("own-t1", "GET", "/own/1", "", "own-1", t0.Add(11*time.Second))
+					own2 := makeWriteParityMock("own-t2", "GET", "/own/2", "", "own-2", t0.Add(26*time.Second))
+					for _, om := range []*models.Mock{own1, own2} {
+						if err := disk.Add(om); err != nil {
+							t.Fatalf("disk.Add %s: %v", om.Name, err)
+						}
+					}
+					poolNames := make([]string, 0, nRecs)
+					for i := 0; i < nRecs; i++ {
+						ts := t0.Add(16*time.Second + time.Duration(i)*time.Microsecond)
+						m := makeWriteParityMock(
+							fmt.Sprintf("audit-%d", i),
+							"POST",
+							"/audit",
+							tc.reqBody(i),
+							tc.respBody(i),
+							ts,
+						)
+						poolNames = append(poolNames, m.Name)
+						if err := disk.Add(m); err != nil {
+							t.Fatalf("disk.Add audit-%d: %v", i, err)
+						}
+					}
+					if err := disk.Flush(); err != nil {
+						t.Fatalf("disk.Flush: %v", err)
+					}
+					disk.Finalize()
+
+					mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+					t.Cleanup(mm.Close)
+					mm.ResetForReplaySession()
+					mm.ArmSetFence()
+					mm.SeedStartupCutoff(t0.Add(5 * time.Second))
+					mm.SeedRecordedWindows([]models.TestWindow{
+						{TestCase: "test-1", Start: t0.Add(10 * time.Second), End: t0.Add(15 * time.Second)},
+						{TestCase: "test-2", Start: t0.Add(25 * time.Second), End: t0.Add(30 * time.Second)},
+					})
+					mm.SetRecordedAllRequestsOnly(disk.RangeAllRequestsOnly)
+					mm.SetRecordedOfKind(disk.RangeKind)
+					mm.SetRecordingSource(disk.RangeKeys)
+					mm.SetRecordedDiskStores([]*proxy.DiskMocks{disk})
+
+					pw, err := proxy.NewExactPoolWindow(disk, 32<<20, poolNames, false, time.Time{}, zap.NewNop())
+					if err != nil {
+						t.Fatalf("NewExactPoolWindow: %v", err)
+					}
+					mm.SetExactPoolWindow(pw)
+					mm.ServeExactWorker(poolNames)
+					mm.ServeExactPool(models.PoolKeyNone, poolNames)
+					mm.SetMocksWithWindow(nil, nil, models.BaseTime, t0.Add(time.Hour))
+					mm.ServeExactTest("test-1", []*models.Mock{own1})
+					mm.ServeExactPool(models.PoolKeyNone, poolNames)
+					if openTest {
+						mm.ServeExactTest("test-2", []*models.Mock{own2})
+					}
+
+					parser := httpparser.New(zap.NewNop()).(*httpparser.HTTP)
+					code, body, _ := sendWriteParityCall(t, parser, mm, "POST", "/audit", tc.liveBody)
+					return code, body
+				}
+
+				fastCode, fastBody := runOnce(false)
+				fullCode, fullBody := runOnce(true)
+				if fastCode != fullCode || fastBody != fullBody {
+					t.Fatalf("fast!=full: fast=(%d, %q) full=(%d, %q)", fastCode, fastBody, fullCode, fullBody)
+				}
+				if tc.wantServedOK && !openTest && fastCode != http.StatusOK {
+					t.Fatalf("expected non-closed-list receipt to serve 200 in gap, got (%d, %q)", fastCode, fastBody)
+				}
+			})
+		}
+	}
+}
+
+// TestHTTP_GiantMultiPause_EchoThenReceipt_FastEqualsFull verifies that on a
+// multi-pause giant (>4096) cohort where Pause 1 echoes ({"wrote": id}) and
+// Pause 2 returns a non-closed-list receipt ({"status":"queued"}) -- both when
+// the first receipt is recording #33 (immediately past the 32-mock sample) and
+// when Pause 2 begins at #2101 -- a Pause-2 changed write matches the full scan
+// (bypass=true) and serves the Pause-2 receipt instead of refusing based on a
+// 32-mock Pause-1 sample.
+func TestHTTP_GiantMultiPause_EchoThenReceipt_FastEqualsFull(t *testing.T) {
+	t0 := time.Date(2026, 12, 28, 9, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name    string
+		p1Count int
+		p2Count int
+	}{
+		{name: "receipt_at_33", p1Count: 32, p2Count: 4168},
+		{name: "receipt_at_2101", p1Count: 2100, p2Count: 2100},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runOnce := func(bypass bool) (int, string) {
+				httpparser.SetCompareBypassFastPathsForTest(bypass)
+				defer httpparser.SetCompareBypassFastPathsForTest(false)
+
+				disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+				if err != nil {
+					t.Fatalf("NewDiskMocksWithBudget: %v", err)
+				}
+				t.Cleanup(func() { _ = disk.Close() })
+				disk.SetSortByReqTime()
+
+				own1 := makeWriteParityMock("own-t1", "GET", "/own/1", "", "own-1", t0.Add(11*time.Second))
+				own2 := makeWriteParityMock("own-t2", "GET", "/own/2", "", "own-2", t0.Add(26*time.Second))
+				for _, m := range []*models.Mock{own1, own2} {
+					if err := disk.Add(m); err != nil {
+						t.Fatalf("disk.Add %s: %v", m.Name, err)
+					}
+				}
+				poolNames := make([]string, 0, tc.p1Count+tc.p2Count)
+				for i := 0; i < tc.p1Count; i++ {
+					id := i + 1
+					ts := t0.Add(16*time.Second + time.Duration(i)*time.Microsecond)
+					m := makeWriteParityMock(
+						fmt.Sprintf("p1-echo-%d", i),
+						"POST",
+						"/audit",
+						fmt.Sprintf(`{"id":%d}`, id),
+						fmt.Sprintf(`{"wrote":%d}`, id),
+						ts,
+					)
+					poolNames = append(poolNames, m.Name)
+					if err := disk.Add(m); err != nil {
+						t.Fatalf("disk.Add p1-%d: %v", i, err)
+					}
+				}
+				for i := 0; i < tc.p2Count; i++ {
+					id := tc.p1Count + i + 1
+					ts := t0.Add(31*time.Second + time.Duration(i)*time.Microsecond)
+					m := makeWriteParityMock(
+						fmt.Sprintf("p2-rcpt-%d", i),
+						"POST",
+						"/audit",
+						fmt.Sprintf(`{"id":%d}`, id),
+						`{"status":"queued"}`,
+						ts,
+					)
+					poolNames = append(poolNames, m.Name)
+					if err := disk.Add(m); err != nil {
+						t.Fatalf("disk.Add p2-%d: %v", i, err)
+					}
+				}
+				if err := disk.Flush(); err != nil {
+					t.Fatalf("disk.Flush: %v", err)
+				}
+				disk.Finalize()
+
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.ResetForReplaySession()
+				mm.ArmSetFence()
+				mm.SeedStartupCutoff(t0.Add(5 * time.Second))
+				mm.SeedRecordedWindows([]models.TestWindow{
+					{TestCase: "test-1", Start: t0.Add(10 * time.Second), End: t0.Add(15 * time.Second)},
+					{TestCase: "test-2", Start: t0.Add(25 * time.Second), End: t0.Add(30 * time.Second)},
+				})
+				mm.SetRecordedAllRequestsOnly(disk.RangeAllRequestsOnly)
+				mm.SetRecordedOfKind(disk.RangeKind)
+				mm.SetRecordingSource(disk.RangeKeys)
+				mm.SetRecordedDiskStores([]*proxy.DiskMocks{disk})
+
+				pw, err := proxy.NewExactPoolWindow(disk, 32<<20, poolNames, false, time.Time{}, zap.NewNop())
+				if err != nil {
+					t.Fatalf("NewExactPoolWindow: %v", err)
+				}
+				mm.SetExactPoolWindow(pw)
+				mm.ServeExactWorker(poolNames)
+				mm.ServeExactPool(models.PoolKeyNone, poolNames)
+				mm.SetMocksWithWindow(nil, nil, models.BaseTime, t0.Add(time.Hour))
+				// Advance past test-1 and test-2 into the Pause 2 gap.
+				mm.ServeExactTest("test-1", []*models.Mock{own1})
+				mm.ServeExactPool(models.PoolKeyNone, poolNames)
+				mm.ServeExactTest("test-2", []*models.Mock{own2})
+				mm.ServeExactPool(models.PoolKeyNone, poolNames)
+
+				parser := httpparser.New(zap.NewNop()).(*httpparser.HTTP)
+				code, body, _ := sendWriteParityCall(t, parser, mm, "POST", "/audit", `{"id":999999}`)
+				return code, body
+			}
+
+			fastCode, fastBody := runOnce(false)
+			fullCode, fullBody := runOnce(true)
+			if fastCode != fullCode || fastBody != fullBody {
+				t.Fatalf("multi-pause fast!=full: fast=(%d, %q) full=(%d, %q)", fastCode, fastBody, fullCode, fullBody)
+			}
+			if fastCode != http.StatusOK || fastBody != `{"status":"queued"}` {
+				t.Fatalf("expected Pause-2 receipt 200 {\"status\":\"queued\"}, got (%d, %q)", fastCode, fastBody)
+			}
+		})
+	}
+}

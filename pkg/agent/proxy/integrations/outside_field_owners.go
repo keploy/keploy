@@ -1,6 +1,7 @@
 package integrations
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -146,6 +147,171 @@ func FilterOutsideFieldOwners[T any](
 type outsideActiveField struct {
 	path string
 	val  string
+}
+
+// IsStrongOutsideFieldValue reports whether v is a strong identity value:
+//   - a 36-char hyphenated UUID (8-4-4-4-12 ASCII hex),
+//   - 16 raw binary bytes (len == 16 with at least one non-printable/non-ASCII byte), or
+//   - at least 16 ASCII hex digits (optional 0x/0X prefix; requires at least
+//     one hex letter a-f/A-F or an explicit 0x/0X prefix so plain decimal
+//     numbers and timestamps stay weak).
+func IsStrongOutsideFieldValue(v string) bool {
+	return isStrongOutsideFieldValue(v)
+}
+
+// OutsideOwnerField is one live (path, value) pair participating in a
+// streaming outside-field owner evaluation.
+type OutsideOwnerField struct {
+	Path string
+	Val  string
+}
+
+// SplitOutsideOwnerFields partitions liveFields into deterministic path-sorted
+// STRONG and WEAK field slices using IsStrongOutsideFieldValue, skipping any
+// exempt path.
+func SplitOutsideOwnerFields(liveFields map[string]string, exempt func(path string) bool) (strong, weak []OutsideOwnerField) {
+	if len(liveFields) == 0 {
+		return nil, nil
+	}
+	for p, v := range liveFields {
+		if exempt != nil && exempt(p) {
+			continue
+		}
+		f := OutsideOwnerField{Path: p, Val: v}
+		if isStrongOutsideFieldValue(v) {
+			strong = append(strong, f)
+		} else {
+			weak = append(weak, f)
+		}
+	}
+	cmpField := func(a, b OutsideOwnerField) int {
+		return strings.Compare(a.Path, b.Path)
+	}
+	slices.SortFunc(strong, cmpField)
+	slices.SortFunc(weak, cmpField)
+	return strong, weak
+}
+
+// OutsideOwnerTierStream evaluates a single tier (STRONG or WEAK) of
+// FilterOutsideFieldOwners in O(len(fields)/64) memory over a streaming
+// sequence of parser-fit candidates, producing the exact same owner set,
+// contradiction detection (Contradicted() == true when zero candidates match
+// all active owning fields), and narrowing decision as
+// evalOutsideOwnerTierAll / evalOutsideOwnerTierSubset.
+type OutsideOwnerTierStream struct {
+	fields       []OutsideOwnerField
+	words        int
+	count        int
+	ownerMask    []uint64
+	interMask    []uint64
+	candMask     []uint64
+	hasOwner     bool
+	hasFullOwner bool
+}
+
+// NewOutsideOwnerTierStream constructs a streaming evaluator for one tier of
+// owner fields. Returns nil when len(fields) == 0.
+func NewOutsideOwnerTierStream(fields []OutsideOwnerField) *OutsideOwnerTierStream {
+	if len(fields) == 0 {
+		return nil
+	}
+	words := (len(fields) + 63) / 64
+	return &OutsideOwnerTierStream{
+		fields:    fields,
+		words:     words,
+		ownerMask: make([]uint64, words),
+		interMask: make([]uint64, words),
+		candMask:  make([]uint64, words),
+	}
+}
+
+// Observe records one parser-fit candidate in the tier.
+func (s *OutsideOwnerTierStream) Observe(valueAt func(path string) (string, bool)) {
+	if s == nil || len(s.fields) == 0 || valueAt == nil {
+		return
+	}
+	clear(s.candMask)
+	anyBit := false
+	for k, f := range s.fields {
+		if rv, ok := valueAt(f.Path); ok && rv == f.Val {
+			s.candMask[k/64] |= uint64(1) << uint(k%64)
+			anyBit = true
+		}
+	}
+	s.count++
+	if s.count == 1 {
+		copy(s.interMask, s.candMask)
+		if anyBit {
+			copy(s.ownerMask, s.candMask)
+			s.hasOwner = true
+			s.hasFullOwner = true
+		}
+		return
+	}
+	for w := 0; w < s.words; w++ {
+		s.interMask[w] &= s.candMask[w]
+	}
+	if !anyBit {
+		return
+	}
+	coversOwner := true
+	addsNew := false
+	for w := 0; w < s.words; w++ {
+		cm := s.candMask[w]
+		om := s.ownerMask[w]
+		if (cm & om) != om {
+			coversOwner = false
+		}
+		if (cm &^ om) != 0 {
+			addsNew = true
+		}
+	}
+	if coversOwner {
+		copy(s.ownerMask, s.candMask)
+		s.hasOwner = true
+		s.hasFullOwner = true
+	} else if addsNew {
+		for w := 0; w < s.words; w++ {
+			s.ownerMask[w] |= s.candMask[w]
+		}
+		s.hasOwner = true
+		s.hasFullOwner = false
+	}
+}
+
+// Contradicted reports whether two or more owning fields in this tier pointed
+// to disjoint candidates so zero observed candidates matched all active
+// owning fields. In FilterOutsideFieldOwners, a STRONG contradiction leaves
+// the entire call undecided (skipping WEAK as well).
+func (s *OutsideOwnerTierStream) Contradicted() bool {
+	return s != nil && s.count >= 2 && s.hasOwner && !s.hasFullOwner
+}
+
+// RequiredFields returns the exact active owner fields that narrowed this tier
+// and decided == true iff count >= 2, at least one field had an owner, no two
+// owners contradicted each other, and at least one candidate missed an active
+// field. Otherwise returns (nil, false).
+func (s *OutsideOwnerTierStream) RequiredFields() ([]OutsideOwnerField, bool) {
+	if s == nil || s.count < 2 || !s.hasOwner || !s.hasFullOwner {
+		return nil, false
+	}
+	allMatched := true
+	for w := 0; w < s.words; w++ {
+		if (s.interMask[w] & s.ownerMask[w]) != s.ownerMask[w] {
+			allMatched = false
+			break
+		}
+	}
+	if allMatched {
+		return nil, false
+	}
+	req := make([]OutsideOwnerField, 0, len(s.fields))
+	for k, f := range s.fields {
+		if (s.ownerMask[k/64] & (uint64(1) << uint(k%64))) != 0 {
+			req = append(req, f)
+		}
+	}
+	return req, len(req) > 0
 }
 
 // isStrongOutsideFieldValue reports whether v is a strong identity value:

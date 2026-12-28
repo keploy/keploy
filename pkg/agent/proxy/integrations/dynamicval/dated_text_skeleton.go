@@ -344,6 +344,127 @@ func isAllDatedASCIIAlpha(s string) bool {
 	return true
 }
 
+func isAllDatedASCIIAlnum(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !isDatedASCIIAlpha(s[i]) && !isDatedASCIIDigit(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func hasMixedDatedAlphaDigit(s string) bool {
+	hasAlpha, hasDigit := false, false
+	for i := 0; i < len(s); i++ {
+		if isDatedASCIIAlpha(s[i]) {
+			hasAlpha = true
+		} else if isDatedASCIIDigit(s[i]) {
+			hasDigit = true
+		}
+		if hasAlpha && hasDigit {
+			return true
+		}
+	}
+	return false
+}
+
+// splitSingleCalendarDateSuffix locates a single calendar date token in s
+// (either separated ISO YYYY<sep>MM<sep>DD or compact 8-digit YYYYMMDD within
+// 48h of ref), returning the verbatim prefix before the date, the single
+// delimiter directly after the date ('-', '_', or ':'), and the remainder
+// after that delimiter.
+func splitSingleCalendarDateSuffix(s string, ref time.Time) (prefix string, sep byte, suffix string, ok bool) {
+	if len(s) < 10 {
+		return "", 0, "", false
+	}
+	foundStart, foundEnd := -1, -1
+	for i := 0; i < len(s); {
+		if !isDatedASCIIDigit(s[i]) {
+			i++
+			continue
+		}
+		if i > 0 && isDatedASCIIDigit(s[i-1]) {
+			i++
+			continue
+		}
+		matchedEnd := -1
+		if y, okY := parseDatedDigits4(s, i); okY && i+10 <= len(s) {
+			dsep := s[i+4]
+			if (dsep == '-' || dsep == '/' || dsep == '.' || dsep == '_') && s[i+7] == dsep {
+				if m, okM := parseDatedDigits2(s, i+5); okM {
+					if d, okD := parseDatedDigits2(s, i+8); okD && isDatedCalendarDate(y, m, d) {
+						if i+10 == len(s) || !isDatedASCIIDigit(s[i+10]) {
+							matchedEnd = i + 10
+						}
+					}
+				}
+			}
+		}
+		if matchedEnd < 0 && !ref.IsZero() {
+			if y, okY := parseDatedDigits4(s, i); okY && i+8 <= len(s) {
+				if m, okM := parseDatedDigits2(s, i+4); okM {
+					if d, okD := parseDatedDigits2(s, i+6); okD && isDatedCalendarDate(y, m, d) {
+						if i+8 == len(s) || !isDatedASCIIDigit(s[i+8]) {
+							tokTime := time.Date(y, time.Month(m), d, 12, 0, 0, 0, time.UTC)
+							if withinDatedRef48h(tokTime, ref) {
+								matchedEnd = i + 8
+							}
+						}
+					}
+				}
+			}
+		}
+		if matchedEnd > 0 {
+			if foundStart >= 0 {
+				return "", 0, "", false
+			}
+			foundStart, foundEnd = i, matchedEnd
+			i = matchedEnd
+			continue
+		}
+		for i < len(s) && isDatedASCIIDigit(s[i]) {
+			i++
+		}
+	}
+	if foundStart < 0 || foundEnd+2 > len(s) {
+		return "", 0, "", false
+	}
+	d := s[foundEnd]
+	if d != '-' && d != '_' && d != ':' {
+		return "", 0, "", false
+	}
+	return s[:foundStart], d, s[foundEnd+1:], true
+}
+
+// CalendarDateShortNumberDistance reports whether recVal (at opts.RecordedAt)
+// and liveVal (at opts.Now) each carry a single calendar date (ISO or compact
+// 8-digit) with equal prefix and delimiter followed by a 1..9-digit plain
+// number (ignoring an equal file extension), returning |recNum - liveNum|.
+func CalendarDateShortNumberDistance(recVal, liveVal string, opts Options) (uint64, bool) {
+	preA, sepA, sufA, okA := splitSingleCalendarDateSuffix(strings.TrimSpace(recVal), opts.RecordedAt)
+	preB, sepB, sufB, okB := splitSingleCalendarDateSuffix(strings.TrimSpace(liveVal), opts.Now)
+	if !okA || !okB || preA != preB || sepA != sepB {
+		return 0, false
+	}
+	tokA, tokB := stripEqualFileExtension(sufA, sufB)
+	if len(tokA) < 1 || len(tokA) > 9 || len(tokB) < 1 || len(tokB) > 9 ||
+		!isAllDatedASCIIDigits(tokA) || !isAllDatedASCIIDigits(tokB) {
+		return 0, false
+	}
+	nA, errA := strconv.ParseUint(tokA, 10, 64)
+	nB, errB := strconv.ParseUint(tokB, 10, 64)
+	if errA != nil || errB != nil {
+		return 0, false
+	}
+	if nA >= nB {
+		return nA - nB, true
+	}
+	return nB - nA, true
+}
+
 // isPureFractionalEpochValue reports whether val is a bare 10-digit Unix
 // seconds epoch with a dot-separated fractional part (e.g. "1798394564.123")
 // whose DatedTextStaticSkeleton is solely "\x00<digits>".
@@ -498,14 +619,22 @@ func MatchDatedTextVerdict(recVal, liveVal string, opts Options) (verdict Verdic
 	preB, sepB, sufB, okEB := splitSingleNearEpochSuffix(strings.TrimSpace(liveVal), opts.Now)
 	if okEA && okEB && preA == preB && sepA == sepB {
 		tokA, tokB := stripEqualFileExtension(sufA, sufB)
-		if len(tokA) >= 1 && len(tokA) <= 6 && len(tokB) >= 1 && len(tokB) <= 6 &&
+		if len(tokA) >= 1 && len(tokA) <= 9 && len(tokB) >= 1 && len(tokB) <= 9 &&
 			isAllDatedASCIIDigits(tokA) && isAllDatedASCIIDigits(tokB) {
 			return VerdictUnclear, true, "epoch_short_digit_suffix"
+		}
+		if len(tokA) >= 3 && len(tokA) <= 5 && len(tokB) >= 3 && len(tokB) <= 5 &&
+			isAllDatedASCIIAlnum(tokA) && isAllDatedASCIIAlnum(tokB) &&
+			(hasMixedDatedAlphaDigit(tokA) || hasMixedDatedAlphaDigit(tokB)) {
+			return VerdictUnclear, true, "epoch_short_mixed_suffix"
 		}
 		if len(tokA) >= 6 && len(tokA) == len(tokB) &&
 			isAllDatedASCIIAlpha(tokA) && isAllDatedASCIIAlpha(tokB) {
 			return VerdictUnclear, true, "epoch_same_len_alpha_suffix"
 		}
+	}
+	if _, okCalNum := CalendarDateShortNumberDistance(recVal, liveVal, opts); okCalNum {
+		return VerdictUnclear, true, "calendar_date_short_digit_suffix"
 	}
 	return VerdictDifferent, true, lastReason
 }

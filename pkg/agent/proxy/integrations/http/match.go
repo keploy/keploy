@@ -2587,12 +2587,13 @@ func (h *HTTP) matchGiantStrict(
 		}
 		return out
 	}
-	if !openOnly && len(perTestMocks) == 0 && len(strict.url) == 0 && strict.body.Empty() &&
-		!strict.noiseStrict && strict.absent == nil && strict.absentVerdict == nil && strict.absentNames == nil &&
-		strict.noiseEngine == nil && !envrewrite.Active(ctx) && !httpCompareBypassFastPaths.Load() {
+	if !openOnly && len(strict.url) == 0 && strict.body.Empty() &&
+		!strict.noiseStrict &&
+		(strict.absentNames == nil || (strict.absentNameOK() == nil && strict.effectiveAbsentBucket(ctx).Empty())) &&
+		!envrewrite.Active(ctx) && !httpCompareBypassFastPaths.Load() {
 		strictCopy := strict
 		fMatched, fServed, fRetry, fErr := h.tryGiantExactOutsideFast(
-			ctx, nil, input, mockDb, nil, exactWinKey, true, live, nil, own, nil, &strictCopy, statefulMocks,
+			ctx, nil, input, mockDb, perTestMocks, exactWinKey, true, live, nil, own, nil, &strictCopy, statefulMocks,
 			func(raw []*models.Mock, _ bool, _ *bool) []*models.Mock {
 				return filterStrictChunk(raw)
 			},
@@ -2629,46 +2630,48 @@ func (h *HTTP) matchGiantStrict(
 			ctx, mockDb, exactWinKey, openOnly, input.method, input.url.Path, "", filterStrictChunk,
 		); okSample && len(sample) > 0 && h.hasAnyUnusedHTTPMock(mockDb, sample) {
 			evalSample := h.compactHomogeneousEvalSample(mockDb, input, sample, 4)
-			sv, ans, rty, dErr := h.strictDynamicValServeTransient(ctx, input, live, evalSample, own, mockDb, strict, statefulMocks)
-			if dErr != nil {
-				return false, nil, nil, false, dErr
+			if !isHTTPShapeDataFreeFromAnswers(input, evalSample) {
+				sv, ans, rty, dErr := h.strictDynamicValServeTransient(ctx, input, live, evalSample, own, mockDb, strict, statefulMocks)
+				if dErr != nil {
+					return false, nil, nil, false, dErr
+				}
+				if rty {
+					return false, nil, nil, true, nil
+				}
+				if sv != nil {
+					return true, sv, nil, false, nil
+				}
+				if ans != nil {
+					return false, nil, &matchDiag{
+						phase:      models.MatchPhaseExhausted,
+						candidates: len(comparedPool),
+						pool:       comparedPool,
+						live:       &live,
+						answered:   ans,
+					}, false, nil
+				}
+				near, nErr := strictClosest(ctx, input, live, sample[:1], strict, h.verifying())
+				if nErr != nil {
+					return false, nil, nil, false, nErr
+				}
+				phase := models.MatchPhaseStrict
+				if !near.route {
+					phase = models.MatchPhaseSchema
+				}
+				d := &matchDiag{
+					phase:               phase,
+					candidates:          len(comparedPool),
+					pool:                comparedPool,
+					live:                &live,
+					closest:             near.mock,
+					differs:             near.diffs,
+					outsidePauseRefused: true,
+				}
+				if near.mock != nil && near.route {
+					d.schemaMatched = []*models.Mock{near.mock}
+				}
+				return false, nil, d, false, nil
 			}
-			if rty {
-				return false, nil, nil, true, nil
-			}
-			if sv != nil {
-				return true, sv, nil, false, nil
-			}
-			if ans != nil {
-				return false, nil, &matchDiag{
-					phase:      models.MatchPhaseExhausted,
-					candidates: len(comparedPool),
-					pool:       comparedPool,
-					live:       &live,
-					answered:   ans,
-				}, false, nil
-			}
-			near, nErr := strictClosest(ctx, input, live, sample[:1], strict, h.verifying())
-			if nErr != nil {
-				return false, nil, nil, false, nErr
-			}
-			phase := models.MatchPhaseStrict
-			if !near.route {
-				phase = models.MatchPhaseSchema
-			}
-			d := &matchDiag{
-				phase:               phase,
-				candidates:          len(comparedPool),
-				pool:                comparedPool,
-				live:                &live,
-				closest:             near.mock,
-				differs:             near.diffs,
-				outsidePauseRefused: true,
-			}
-			if near.mock != nil && near.route {
-				d.schemaMatched = []*models.Mock{near.mock}
-			}
-			return false, nil, d, false, nil
 		}
 	}
 	var (
@@ -2953,39 +2956,123 @@ func (h *HTTP) matchGiantStrict(
 				dynRetry    bool
 				dynErr      error
 			)
-			streamErr := mergeHTTPGiantChunksCtx(ctx, mockDb, perTestMocks, []string{exactWinKey}, 2048, func(rawChunk []*models.Mock) bool {
-				if err := ctx.Err(); err != nil {
-					dynErr = err
-					return false
-				}
-				ch := filterStrictChunk(rawChunk)
-				if len(ch) == 0 {
-					return true
-				}
-				sv, ans, rty, err := h.strictDynamicValServeTransient(ctx, input, live, ch, own, mockDb, strict, statefulMocks)
-				if err != nil {
-					dynErr = err
-					return false
-				}
-				if rty {
-					dynRetry = true
-					return false
-				}
-				if ans != nil {
-					dynAnswered = ans
-					return false
-				}
-				if sv != nil {
-					dynServed = sv
-					return false
-				}
-				return true
-			})
-			if dynErr != nil {
-				return false, nil, nil, false, dynErr
+			wantKnownFirst := requestHasClockDateOrTime(input)
+			dynNow := time.Time{}
+			if wantKnownFirst {
+				dynNow = integrations.AppClockNow(mockDb, time.Now())
 			}
-			if streamErr != nil {
-				return false, nil, nil, false, streamErr
+			liveH := buildLiveHeaderLower(input.header)
+			wantExactLoginFirst := wantKnownFirst && liveHasOutsideLoginHeader(input.header)
+			type giantDynPass struct {
+				exactLoginOnly bool
+				knownOnly      bool
+			}
+			var passes []giantDynPass
+			switch {
+			case wantExactLoginFirst:
+				// Login always stands before date-zone rank: try exact-login
+				// known-zone (rank 0) first, then exact-login any rank, then
+				// non-exact-login known-zone, then remaining candidates.
+				passes = []giantDynPass{
+					{exactLoginOnly: true, knownOnly: true},
+					{exactLoginOnly: true, knownOnly: false},
+					{exactLoginOnly: false, knownOnly: true},
+					{exactLoginOnly: false, knownOnly: false},
+				}
+			case wantKnownFirst:
+				// Only stop early across giant disk chunks at rank 0 (known clock
+				// zone); if pass 1 sees only higher-rank candidates, pass 2 serves
+				// them so nothing is refused.
+				passes = []giantDynPass{
+					{knownOnly: true},
+					{knownOnly: false},
+				}
+			default:
+				passes = []giantDynPass{{}}
+			}
+			var (
+				sawExactDeferred bool
+				sawOtherRank0    bool
+				sawOtherDeferred bool
+			)
+			for passIdx, pass := range passes {
+				if passIdx > 0 {
+					if pass.exactLoginOnly && !pass.knownOnly && !sawExactDeferred {
+						continue
+					}
+					if !pass.exactLoginOnly && pass.knownOnly && !sawOtherRank0 {
+						continue
+					}
+					if !pass.exactLoginOnly && !pass.knownOnly && !sawOtherDeferred && !sawExactDeferred {
+						continue
+					}
+				}
+				streamErr := mergeHTTPGiantChunksCtx(ctx, mockDb, perTestMocks, []string{exactWinKey}, 2048, func(rawChunk []*models.Mock) bool {
+					if err := ctx.Err(); err != nil {
+						dynErr = err
+						return false
+					}
+					ch := filterStrictChunk(rawChunk)
+					if len(ch) == 0 {
+						return true
+					}
+					if pass.exactLoginOnly || pass.knownOnly {
+						var selected []*models.Mock
+						for _, cm := range ch {
+							exactLogin := !wantExactLoginFirst || anyFitHasExactLogin([]*models.Mock{cm}, liveH)
+							isRank0 := !wantKnownFirst || h.httpMockDateZoneRank(ctx, mockDb, input, live, cm, strict, dynNow) == dynamicval.DateZoneRankKnownZone
+							if passIdx == 0 {
+								if exactLogin {
+									if !isRank0 {
+										sawExactDeferred = true
+									}
+								} else if isRank0 {
+									sawOtherRank0 = true
+								} else {
+									sawOtherDeferred = true
+								}
+							}
+							if pass.exactLoginOnly && !exactLogin {
+								continue
+							}
+							if pass.knownOnly && !isRank0 {
+								continue
+							}
+							selected = append(selected, cm)
+						}
+						if len(selected) == 0 {
+							return true
+						}
+						ch = selected
+					}
+					sv, ans, rty, err := h.strictDynamicValServeTransient(ctx, input, live, ch, own, mockDb, strict, statefulMocks)
+					if err != nil {
+						dynErr = err
+						return false
+					}
+					if rty {
+						dynRetry = true
+						return false
+					}
+					if ans != nil {
+						dynAnswered = ans
+						return false
+					}
+					if sv != nil {
+						dynServed = sv
+						return false
+					}
+					return true
+				})
+				if dynErr != nil {
+					return false, nil, nil, false, dynErr
+				}
+				if streamErr != nil {
+					return false, nil, nil, false, streamErr
+				}
+				if dynRetry || dynServed != nil || dynAnswered != nil {
+					break
+				}
 			}
 			if dynRetry {
 				return false, nil, nil, true, nil
@@ -3231,7 +3318,19 @@ func (h *HTTP) matchGiantLax(
 			urlRes           []*regexp.Regexp
 			urlResBuilt      bool
 			streamErr        error
+			wantDateRank     = requestHasClockDateOrTime(input)
+			bestDateRank     = uint8(dynamicval.DateZoneRankMismatch + 1)
+			dateNow          time.Time
+			dateStrictN      strictNoise
+			dateRankInit     bool
 		)
+		initDateRank := func() {
+			if !dateRankInit {
+				dateNow = integrations.AppClockNow(mockDb, time.Now())
+				dateStrictN = h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
+				dateRankInit = true
+			}
+		}
 		liveHStream := buildLiveHeaderLower(input.header)
 		liveHasPersonStream := models.RequestPersonIdentity(liveHStream, string(input.body)) != ""
 		liveHasLoginStream := liveHasOutsideLoginHeader(input.header) || liveHasPersonStream
@@ -3350,20 +3449,43 @@ func (h *HTTP) matchGiantLax(
 				if !maxBootKnown || maxBootEpoch > 0 {
 					chunkBest = preferLatestStartupBoot(chunkBest, own, startupCutoff)
 				}
+				if wantDateRank {
+					initDateRank()
+					chunkBest = h.stableOrderMocksByDateZoneRank(ctx, mockDb, input, liveDestGiant, dateStrictN, chunkBest, dateNow)
+				}
 				if wantExactLoginStream {
 					if exactLoginCands := filterExactLoginFits(chunkBest, liveHStream); len(exactLoginCands) > 0 {
 						chunkBest = exactLoginCands
-						if !bestExactLogin || best == nil || betterStartupBootCandidate(best, chunkBest[0], own, startupCutoff) {
+						candRank := uint8(0)
+						if wantDateRank {
+							candRank = h.httpMockDateZoneRank(ctx, mockDb, input, liveDestGiant, chunkBest[0], dateStrictN, dateNow)
+						}
+						if !bestExactLogin || best == nil || (wantDateRank && candRank < bestDateRank) || ((!wantDateRank || candRank == bestDateRank) && betterStartupBootCandidate(best, chunkBest[0], own, startupCutoff)) {
 							best = chunkBest[0]
 							bestExactLogin = true
+							bestDateRank = candRank
 						}
-					} else if !bestExactLogin && (best == nil || betterStartupBootCandidate(best, chunkBest[0], own, startupCutoff)) {
-						best = chunkBest[0]
+					} else if !bestExactLogin {
+						candRank := uint8(0)
+						if wantDateRank {
+							candRank = h.httpMockDateZoneRank(ctx, mockDb, input, liveDestGiant, chunkBest[0], dateStrictN, dateNow)
+						}
+						if best == nil || (wantDateRank && candRank < bestDateRank) || ((!wantDateRank || candRank == bestDateRank) && betterStartupBootCandidate(best, chunkBest[0], own, startupCutoff)) {
+							best = chunkBest[0]
+							bestDateRank = candRank
+						}
 					}
-				} else if best == nil || betterStartupBootCandidate(best, chunkBest[0], own, startupCutoff) {
-					best = chunkBest[0]
+				} else {
+					candRank := uint8(0)
+					if wantDateRank {
+						candRank = h.httpMockDateZoneRank(ctx, mockDb, input, liveDestGiant, chunkBest[0], dateStrictN, dateNow)
+					}
+					if best == nil || (wantDateRank && candRank < bestDateRank) || ((!wantDateRank || candRank == bestDateRank) && betterStartupBootCandidate(best, chunkBest[0], own, startupCutoff)) {
+						best = chunkBest[0]
+						bestDateRank = candRank
+					}
 				}
-				if (!wantExactLoginStream || bestExactLogin) && bestFromPass1 && bestSlots == 0 && ((maxBootKnown && maxBootEpoch <= 0) || giantFitFinal(best, own, startupCutoff, maxBootEpoch, maxBootKnown)) {
+				if (!wantDateRank || bestDateRank == dynamicval.DateZoneRankKnownZone) && (!wantExactLoginStream || bestExactLogin) && bestFromPass1 && bestSlots == 0 && ((maxBootKnown && maxBootEpoch <= 0) || giantFitFinal(best, own, startupCutoff, maxBootEpoch, maxBootKnown)) {
 					return false
 				}
 				return true
@@ -3371,46 +3493,56 @@ func (h *HTTP) matchGiantLax(
 			if !maxBootKnown || maxBootEpoch > 0 {
 				sm = preferLatestStartupBoot(sm, own, startupCutoff)
 			}
+			if wantDateRank {
+				initDateRank()
+				sm = h.stableOrderMocksByDateZoneRank(ctx, mockDb, input, liveDestGiant, dateStrictN, sm, dateNow)
+			}
 			okB, cand := h.exactBodyMatch(input.body, sm, heldFn)
 			if !okB {
 				return true
+			}
+			candRank := uint8(0)
+			if wantDateRank {
+				candRank = h.httpMockDateZoneRank(ctx, mockDb, input, liveDestGiant, cand, dateStrictN, dateNow)
 			}
 			if wantExactLoginStream {
 				candExact := anyFitHasExactLogin([]*models.Mock{cand}, liveHStream)
 				if !candExact {
 					if byteEq := h.byteEqualBodyMatches(input.body, sm); len(byteEq) > 0 {
 						if exactLoginCands := filterExactLoginFits(byteEq, liveHStream); len(exactLoginCands) > 0 {
+							if wantDateRank {
+								exactLoginCands = h.stableOrderMocksByDateZoneRank(ctx, mockDb, input, liveDestGiant, dateStrictN, exactLoginCands, dateNow)
+							}
 							cand = exactLoginCands[0]
+							if wantDateRank {
+								candRank = h.httpMockDateZoneRank(ctx, mockDb, input, liveDestGiant, cand, dateStrictN, dateNow)
+							}
 							candExact = true
 						}
 					}
 				}
 				if candExact {
-					if !bestExactLogin || betterStartupBootCandidate(best, cand, own, startupCutoff) {
+					if !bestExactLogin || best == nil || (wantDateRank && candRank < bestDateRank) || ((!wantDateRank || candRank == bestDateRank) && betterStartupBootCandidate(best, cand, own, startupCutoff)) {
 						best = cand
 						bestExactLogin = true
+						bestDateRank = candRank
 					}
-					if maxBootKnown && maxBootEpoch <= 0 {
-						return false
-					}
-					if giantFitFinal(best, own, startupCutoff, maxBootEpoch, maxBootKnown) {
+					if (!wantDateRank || bestDateRank == dynamicval.DateZoneRankKnownZone) && ((maxBootKnown && maxBootEpoch <= 0) || giantFitFinal(best, own, startupCutoff, maxBootEpoch, maxBootKnown)) {
 						return false
 					}
 					return true
 				}
-				if !bestExactLogin && (best == nil || betterStartupBootCandidate(best, cand, own, startupCutoff)) {
+				if !bestExactLogin && (best == nil || (wantDateRank && candRank < bestDateRank) || ((!wantDateRank || candRank == bestDateRank) && betterStartupBootCandidate(best, cand, own, startupCutoff))) {
 					best = cand
+					bestDateRank = candRank
 				}
 				return true
 			}
-			if maxBootKnown && maxBootEpoch <= 0 {
+			if best == nil || (wantDateRank && candRank < bestDateRank) || ((!wantDateRank || candRank == bestDateRank) && betterStartupBootCandidate(best, cand, own, startupCutoff)) {
 				best = cand
-				return false
+				bestDateRank = candRank
 			}
-			if betterStartupBootCandidate(best, cand, own, startupCutoff) {
-				best = cand
-			}
-			if giantFitFinal(best, own, startupCutoff, maxBootEpoch, maxBootKnown) {
+			if (!wantDateRank || bestDateRank == dynamicval.DateZoneRankKnownZone) && ((maxBootKnown && maxBootEpoch <= 0) || giantFitFinal(best, own, startupCutoff, maxBootEpoch, maxBootKnown)) {
 				return false
 			}
 			return true
@@ -3550,31 +3682,81 @@ func (h *HTTP) matchGiantLax(
 		}
 
 		var (
-			bootInit         bool
-			startupCutoff    time.Time
-			maxBootEpoch     int
-			maxBootKnown     bool
-			corrBest         *models.Mock
-			corrBindings     map[string]string
-			corrSlots        = -1
-			corrTier         []*models.Mock
-			sameCallBest     *models.Mock
-			sameCallSlots    = -1
-			sameCallTier     []*models.Mock
-			singleBodyBest   *models.Mock
-			totalBodyMatched int
-			fuzzyBest        *models.Mock
-			fuzzySlots       = -1
-			fuzzyTier        []*models.Mock
-			urlRes           []*regexp.Regexp
-			urlResBuilt      bool
-			totalShortListed int
-			sawSchema        bool
-			sawAfterKept     bool
-			sawBeforeStrict  bool
-			sawBodyMatched   bool
-			streamErr        error
+			bootInit           bool
+			startupCutoff      time.Time
+			maxBootEpoch       int
+			maxBootKnown       bool
+			corrBest           *models.Mock
+			corrBindings       map[string]string
+			corrSlots          = -1
+			corrTier           []*models.Mock
+			sameCallBest       *models.Mock
+			sameCallSlots      = -1
+			sameCallTier       []*models.Mock
+			singleBodyBest     *models.Mock
+			totalBodyMatched   int
+			fuzzyBest          *models.Mock
+			fuzzySlots         = -1
+			fuzzyTier          []*models.Mock
+			urlRes             []*regexp.Regexp
+			urlResBuilt        bool
+			totalShortListed   int
+			sawSchema          bool
+			sawAfterKept       bool
+			sawBeforeStrict    bool
+			sawBodyMatched     bool
+			streamErr          error
+			wantDateRank       = requestHasClockDateOrTime(input)
+			liveHLax           = buildLiveHeaderLower(input.header)
+			wantExactLoginLax  = liveHasOutsideLoginHeader(input.header)
+			corrExactLogin     bool
+			sameCallExactLogin bool
+			fuzzyExactLogin    bool
+			corrDateRank       = uint8(dynamicval.DateZoneRankMismatch + 1)
+			sameCallDateRank   = uint8(dynamicval.DateZoneRankMismatch + 1)
+			fuzzyDateRank      = uint8(dynamicval.DateZoneRankMismatch + 1)
+			laxDateNow         time.Time
+			laxDateStrictN     strictNoise
+			laxDateInit        bool
 		)
+		initLaxDateRank := func() {
+			if !laxDateInit {
+				laxDateNow = integrations.AppClockNow(mockDb, time.Now())
+				laxDateStrictN = h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
+				laxDateInit = true
+			}
+		}
+		isLaxExactLogin := func(m *models.Mock) bool {
+			return !wantExactLoginLax || anyFitHasExactLogin([]*models.Mock{m}, liveHLax)
+		}
+		orderLaxLoginBeforeDate := func(list []*models.Mock) []*models.Mock {
+			if len(list) <= 1 {
+				return list
+			}
+			if wantExactLoginLax {
+				var exactL, otherL []*models.Mock
+				for _, cm := range list {
+					if anyFitHasExactLogin([]*models.Mock{cm}, liveHLax) {
+						exactL = append(exactL, cm)
+					} else {
+						otherL = append(otherL, cm)
+					}
+				}
+				if len(exactL) > 0 && len(otherL) > 0 {
+					if wantDateRank {
+						initLaxDateRank()
+						exactL = h.stableOrderMocksByDateZoneRank(ctx, mockDb, input, liveDestGiant, laxDateStrictN, exactL, laxDateNow)
+						otherL = h.stableOrderMocksByDateZoneRank(ctx, mockDb, input, liveDestGiant, laxDateStrictN, otherL, laxDateNow)
+					}
+					return append(exactL, otherL...)
+				}
+			}
+			if wantDateRank {
+				initLaxDateRank()
+				return h.stableOrderMocksByDateZoneRank(ctx, mockDb, input, liveDestGiant, laxDateStrictN, list, laxDateNow)
+			}
+			return list
+		}
 		exactGiantChunkSize := 32
 		if httpCompareBypassFastPaths.Load() {
 			exactGiantChunkSize = 2048
@@ -3644,6 +3826,9 @@ func (h *HTTP) matchGiantLax(
 			if !maxBootKnown || maxBootEpoch > 0 {
 				sm = preferLatestStartupBoot(sm, own, startupCutoff)
 			}
+			if wantDateRank || wantExactLoginLax {
+				sm = orderLaxLoginBeforeDate(sm)
+			}
 			if redactOnGiant {
 				if !urlResBuilt {
 					urlRes, urlResBuilt = compileURLNoise(h.Logger, urlNoise), true
@@ -3674,34 +3859,56 @@ func (h *HTTP) matchGiantLax(
 							if !maxBootKnown || maxBootEpoch > 0 {
 								chunkBest = preferLatestStartupBoot(chunkBest, own, startupCutoff)
 							}
-							if corrBest == nil || betterStartupBootCandidate(corrBest, chunkBest[0], own, startupCutoff) {
+							if wantDateRank || wantExactLoginLax {
+								chunkBest = orderLaxLoginBeforeDate(chunkBest)
+							}
+							cExact := isLaxExactLogin(chunkBest[0])
+							cRank := uint8(0)
+							if wantDateRank {
+								cRank = h.httpMockDateZoneRank(ctx, mockDb, input, liveDestGiant, chunkBest[0], laxDateStrictN, laxDateNow)
+							}
+							betterCorr := corrBest == nil ||
+								(wantExactLoginLax && cExact && !corrExactLogin) ||
+								((!wantExactLoginLax || cExact == corrExactLogin) &&
+									((wantDateRank && cRank < corrDateRank) ||
+										((!wantDateRank || cRank == corrDateRank) && betterStartupBootCandidate(corrBest, chunkBest[0], own, startupCutoff))))
+							if betterCorr {
 								corrBest = chunkBest[0]
 								corrBindings = bindingsByMock[corrBest]
+								corrExactLogin = cExact
+								corrDateRank = cRank
 							}
-							if corrSlots == 0 && ((maxBootKnown && maxBootEpoch <= 0) || giantFitFinal(corrBest, own, startupCutoff, maxBootEpoch, maxBootKnown)) {
+							if (!wantExactLoginLax || corrExactLogin) && (!wantDateRank || corrDateRank == dynamicval.DateZoneRankKnownZone) && corrSlots == 0 && ((maxBootKnown && maxBootEpoch <= 0) || giantFitFinal(corrBest, own, startupCutoff, maxBootEpoch, maxBootKnown)) {
 								return false
 							}
 						}
 					}
 				} else if okC, bestC, bindings := h.correlationMatch(input.body, sm, true); okC {
-					if maxBootKnown && maxBootEpoch <= 0 {
+					cExact := isLaxExactLogin(bestC)
+					cRank := uint8(0)
+					if wantDateRank {
+						cRank = h.httpMockDateZoneRank(ctx, mockDb, input, liveDestGiant, bestC, laxDateStrictN, laxDateNow)
+					}
+					betterCorr := corrBest == nil ||
+						(wantExactLoginLax && cExact && !corrExactLogin) ||
+						((!wantExactLoginLax || cExact == corrExactLogin) &&
+							((wantDateRank && cRank < corrDateRank) ||
+								((!wantDateRank || cRank == corrDateRank) && betterStartupBootCandidate(corrBest, bestC, own, startupCutoff))))
+					if betterCorr {
 						corrBest = bestC
 						corrBindings = bindings
-						return false
+						corrExactLogin = cExact
+						corrDateRank = cRank
 					}
-					if betterStartupBootCandidate(corrBest, bestC, own, startupCutoff) {
-						corrBest = bestC
-						corrBindings = bindings
-					}
-					if giantFitFinal(corrBest, own, startupCutoff, maxBootEpoch, maxBootKnown) {
+					if (!wantExactLoginLax || corrExactLogin) && (!wantDateRank || corrDateRank == dynamicval.DateZoneRankKnownZone) && ((maxBootKnown && maxBootEpoch <= 0) || giantFitFinal(corrBest, own, startupCutoff, maxBootEpoch, maxBootKnown)) {
 						return false
 					}
 				}
 			}
 
-			// If Tier 2 already has a final literal winner, skip Tier 2/3 work
-			// while scanning remaining chunks for Tier 1.
-			if (!redactOnGiant || sameCallSlots == 0) && giantFitFinal(sameCallBest, own, startupCutoff, maxBootEpoch, maxBootKnown) {
+			// If Tier 2 already has a final literal winner at exact-login + known-zone rank 0,
+			// skip Tier 2/3 work while scanning remaining chunks for Tier 1.
+			if (!wantExactLoginLax || sameCallExactLogin) && (!wantDateRank || sameCallDateRank == dynamicval.DateZoneRankKnownZone) && (!redactOnGiant || sameCallSlots == 0) && giantFitFinal(sameCallBest, own, startupCutoff, maxBootEpoch, maxBootKnown) {
 				return true
 			}
 
@@ -3746,12 +3953,17 @@ func (h *HTTP) matchGiantLax(
 			// while still letting a later pre-cutoff boot epoch or strictly fewer
 			// redacted URL slots replace an earlier candidate).
 			if sc := h.sameCallBodies(shortListed, callBody.get(), userBodyNoise); len(sc) > 0 {
+				if wantDateRank || wantExactLoginLax {
+					sc = orderLaxLoginBeforeDate(sc)
+				}
 				if redactOnGiant {
 					scBest, scSlots := preferFewerRedactedURLFits(input, sc, urlRes)
 					if sameCallSlots < 0 || scSlots < sameCallSlots {
 						sameCallSlots = scSlots
 						sameCallTier = append(sameCallTier[:0], scBest...)
 						sameCallBest = nil
+						sameCallExactLogin = false
+						sameCallDateRank = uint8(dynamicval.DateZoneRankMismatch + 1)
 					} else if scSlots == sameCallSlots {
 						sameCallTier = append(sameCallTier, scBest...)
 					} else {
@@ -3760,22 +3972,45 @@ func (h *HTTP) matchGiantLax(
 					if !maxBootKnown || maxBootEpoch > 0 {
 						scBest = preferLatestStartupBoot(scBest, own, startupCutoff)
 					}
-					if sameCallBest == nil || betterStartupBootCandidate(sameCallBest, scBest[0], own, startupCutoff) {
-						sameCallBest = scBest[0]
+					if wantDateRank || wantExactLoginLax {
+						scBest = orderLaxLoginBeforeDate(scBest)
 					}
-					if sameCallSlots == 0 && !wantCorr && ((maxBootKnown && maxBootEpoch <= 0) || giantFitFinal(sameCallBest, own, startupCutoff, maxBootEpoch, maxBootKnown)) {
+					sExact := isLaxExactLogin(scBest[0])
+					sRank := uint8(0)
+					if wantDateRank {
+						sRank = h.httpMockDateZoneRank(ctx, mockDb, input, liveDestGiant, scBest[0], laxDateStrictN, laxDateNow)
+					}
+					betterSC := sameCallBest == nil ||
+						(wantExactLoginLax && sExact && !sameCallExactLogin) ||
+						((!wantExactLoginLax || sExact == sameCallExactLogin) &&
+							((wantDateRank && sRank < sameCallDateRank) ||
+								((!wantDateRank || sRank == sameCallDateRank) && betterStartupBootCandidate(sameCallBest, scBest[0], own, startupCutoff))))
+					if betterSC {
+						sameCallBest = scBest[0]
+						sameCallExactLogin = sExact
+						sameCallDateRank = sRank
+					}
+					if (!wantExactLoginLax || sameCallExactLogin) && (!wantDateRank || sameCallDateRank == dynamicval.DateZoneRankKnownZone) && sameCallSlots == 0 && !wantCorr && ((maxBootKnown && maxBootEpoch <= 0) || giantFitFinal(sameCallBest, own, startupCutoff, maxBootEpoch, maxBootKnown)) {
 						return false
 					}
 					return true
 				}
-				if maxBootKnown && maxBootEpoch <= 0 {
-					sameCallBest = sc[0]
-					return wantCorr
+				sExact := isLaxExactLogin(sc[0])
+				sRank := uint8(0)
+				if wantDateRank {
+					sRank = h.httpMockDateZoneRank(ctx, mockDb, input, liveDestGiant, sc[0], laxDateStrictN, laxDateNow)
 				}
-				if betterStartupBootCandidate(sameCallBest, sc[0], own, startupCutoff) {
+				betterSC := sameCallBest == nil ||
+					(wantExactLoginLax && sExact && !sameCallExactLogin) ||
+					((!wantExactLoginLax || sExact == sameCallExactLogin) &&
+						((wantDateRank && sRank < sameCallDateRank) ||
+							((!wantDateRank || sRank == sameCallDateRank) && betterStartupBootCandidate(sameCallBest, sc[0], own, startupCutoff))))
+				if betterSC {
 					sameCallBest = sc[0]
+					sameCallExactLogin = sExact
+					sameCallDateRank = sRank
 				}
-				if !wantCorr && giantFitFinal(sameCallBest, own, startupCutoff, maxBootEpoch, maxBootKnown) {
+				if (!wantExactLoginLax || sameCallExactLogin) && (!wantDateRank || sameCallDateRank == dynamicval.DateZoneRankKnownZone) && !wantCorr && ((maxBootKnown && maxBootEpoch <= 0) || giantFitFinal(sameCallBest, own, startupCutoff, maxBootEpoch, maxBootKnown)) {
 					return false
 				}
 				return true
@@ -3789,6 +4024,8 @@ func (h *HTTP) matchGiantLax(
 					fuzzySlots = fzSlots
 					fuzzyTier = append(fuzzyTier[:0], fzBest...)
 					fuzzyBest = nil
+					fuzzyExactLogin = false
+					fuzzyDateRank = uint8(dynamicval.DateZoneRankMismatch + 1)
 					fuzzyCands = fzBest
 				} else if fzSlots == fuzzySlots {
 					fuzzyTier = append(fuzzyTier, fzBest...)
@@ -3797,15 +4034,44 @@ func (h *HTTP) matchGiantLax(
 					return true
 				}
 			}
+			if wantExactLoginLax && len(fuzzyCands) > 1 {
+				if exactLoginF := filterExactLoginFits(fuzzyCands, liveHLax); len(exactLoginF) > 0 {
+					fuzzyCands = exactLoginF
+				}
+			}
+			if wantDateRank && len(fuzzyCands) > 1 {
+				fuzzyCands = h.stableOrderMocksByDateZoneRank(ctx, mockDb, input, liveDestGiant, laxDateStrictN, fuzzyCands, laxDateNow)
+				bestChunkRank := h.httpMockDateZoneRank(ctx, mockDb, input, liveDestGiant, fuzzyCands[0], laxDateStrictN, laxDateNow)
+				var topRankCands []*models.Mock
+				for _, fc := range fuzzyCands {
+					if h.httpMockDateZoneRank(ctx, mockDb, input, liveDestGiant, fc, laxDateStrictN, laxDateNow) == bestChunkRank {
+						topRankCands = append(topRankCands, fc)
+					} else {
+						break
+					}
+				}
+				if len(topRankCands) > 0 {
+					fuzzyCands = topRankCands
+				}
+			}
 			okF, chunkBest, fErr := h.performFuzzyMatch(ctx, fuzzyCands, input.body)
 			if fErr != nil {
 				streamErr = fErr
 				return false
 			}
 			if okF && chunkBest != nil {
-				if fuzzyBest == nil {
+				fExact := isLaxExactLogin(chunkBest)
+				fRank := uint8(0)
+				if wantDateRank {
+					fRank = h.httpMockDateZoneRank(ctx, mockDb, input, liveDestGiant, chunkBest, laxDateStrictN, laxDateNow)
+				}
+				if fuzzyBest == nil ||
+					(wantExactLoginLax && fExact && !fuzzyExactLogin) ||
+					((!wantExactLoginLax || fExact == fuzzyExactLogin) && wantDateRank && fRank < fuzzyDateRank) {
 					fuzzyBest = chunkBest
-				} else {
+					fuzzyExactLogin = fExact
+					fuzzyDateRank = fRank
+				} else if (!wantExactLoginLax || fExact == fuzzyExactLogin) && (!wantDateRank || fRank == fuzzyDateRank) {
 					pair := []*models.Mock{fuzzyBest, chunkBest}
 					if !maxBootKnown || maxBootEpoch > 0 {
 						pair = preferLatestStartupBoot(pair, own, startupCutoff)
@@ -4447,20 +4713,8 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 							}
 							if (outsideCall || isTrackerAheadStore(mockDb)) && hasOutsideGuardPhaseInfo(mockDb) {
 								if isReadOnlyHTTPInput(input) || isReadOnlyHTTPMock(m) {
-									if !h.outsideDiffsAllowedForReadInGapWithMemo(ctx, mockDb, input, liveDest, m, strictN, schemaMatched, callReadMemo) {
-										recPath, hasRecPath := recordedURLPath(m.Spec.HTTPReq.URL)
-										allowSole := hasRecPath && input.url != nil && recPath != input.url.Path &&
-											solePathValue &&
-											soleOutsideCandidateForSingleValue(mockDb, m, true) &&
-											integrations.AllowSingleRecordedOutsideValue(mockDb, m)
-										if allowSole {
-											if exactInSet, _ := findExactHTTPMatchInRecordedSet(mockDb, input, liveDest); exactInSet {
-												allowSole = false
-											}
-										}
-										if !allowSole {
-											continue
-										}
+									if !h.outsideDiffsAllowedForReadInGapWithMemoOpt(ctx, mockDb, input, liveDest, m, strictN, schemaMatched, callReadMemo, solePathValue) {
+										continue
 									}
 								} else if isNarrowOutsideHTTPWrite(input) && !exactMatchingForCtx(ctx, mockDb) {
 									// Let filterOutsideChangedWriteCandidatesWithPause ->
@@ -4836,6 +5090,10 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 						bestTier = ordered
 					}
 				}
+				if len(bestTier) > 1 && requestHasClockDateOrTime(input) {
+					strictNDate := h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
+					bestTier = h.stableOrderMocksByDateZoneRank(ctx, mockDb, input, liveDestination(ctx, input), strictNDate, bestTier, integrations.AppClockNow(mockDb, time.Now()))
+				}
 				bestMatch = bestTier[0]
 				schemaMatched = bestTier
 				exactByteGroup = true
@@ -4892,6 +5150,10 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 				if len(unserved) > 0 && len(unserved) < len(byteEq) {
 					byteEq = unserved
 				}
+			}
+			if len(byteEq) > 1 && requestHasClockDateOrTime(input) {
+				strictNDate := h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
+				byteEq = h.stableOrderMocksByDateZoneRank(ctx, mockDb, input, liveDestination(ctx, input), strictNDate, byteEq, integrations.AppClockNow(mockDb, time.Now()))
 			}
 			bestMatch = byteEq[0]
 			if len(byteEq) < len(schemaMatched) {
@@ -7872,9 +8134,7 @@ func (h *HTTP) queryParamsMatchWithNoiseOpts(ctx context.Context, mockParams map
 					if dv == dynamicval.VerdictDifferent {
 						return false
 					}
-					if allowOutsideDatedQuery {
-						continue
-					}
+					continue
 				}
 				if allowOutsideDatedQuery {
 					if v, isCal := matchHTTPDatedPathSegment(rv[i], av[i], dynOpts); isCal && v != dynamicval.VerdictDifferent {

@@ -207,3 +207,58 @@ func TestHTTPCompactHomogeneousEvalSample_SingleFieldOnly(t *testing.T) {
 		t.Fatalf("multi-field JSON must keep full sample (%d), got %d", len(sample), len(got))
 	}
 }
+
+func TestHTTPRespBodyEchoesPlainReq(t *testing.T) {
+	mk := func(respBody string) *models.Mock {
+		return &models.Mock{
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq:  &models.HTTPReq{Method: models.Method("POST"), URL: "http://127.0.0.1/audit"},
+				HTTPResp: &models.HTTPResp{StatusCode: 200, Body: respBody},
+			},
+		}
+	}
+	yes := [][2]string{
+		{`{"id":1000001}`, `{"wrote":1000001}`},
+		{`{"id":1000001}`, `{"wrote":"1000001"}`},
+		{`{"id":1000001}`, `wrote-1000001`},
+		{`{"id":"abc-42"}`, `{"saved":"abc-42"}`},
+	}
+	for _, tc := range yes {
+		if ok, _ := httpRespBodyEchoesPlainReq([]byte(tc[0]), mk(tc[1])); !ok {
+			t.Fatalf("expected echo=true for req=%s resp=%s", tc[0], tc[1])
+		}
+	}
+	no := [][2]string{
+		{`{"id":1}`, `{"status":"queued"}`},
+		{`{"id":1,"active":true}`, `{"received":true}`},
+		{`{"id":1}`, `{"receipt_id":"rcpt-1"}`},
+		{`{"id":1}`, `code=100`},
+		{`{"id":1}`, `queued`},
+		{`{"id":1}`, ``},
+	}
+	for _, tc := range no {
+		if ok, _ := httpRespBodyEchoesPlainReq([]byte(tc[0]), mk(tc[1])); ok {
+			t.Fatalf("expected echo=false for req=%s resp=%s", tc[0], tc[1])
+		}
+	}
+	// Constant field echoed across distinct requests must flag httpCohortHasNonEchoingResp.
+	acc := newHTTPWindowMetaAccumulator()
+	for i := 1; i <= 2; i++ {
+		acc.Add(&models.Mock{
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{
+					Method: models.Method("POST"),
+					URL:    "http://127.0.0.1/audit",
+					Body:   fmt.Sprintf(`{"id":%d,"status":"queued"}`, i),
+				},
+				HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"status":"queued"}`},
+			},
+		})
+	}
+	cm := acc.meta.cohorts[httpWindowCoarseKey("POST", "/audit")]
+	if cm == nil || (cm.flags&httpCohortHasNonEchoingResp) == 0 {
+		t.Fatalf("expected httpCohortHasNonEchoingResp for constant response across distinct requests")
+	}
+}
