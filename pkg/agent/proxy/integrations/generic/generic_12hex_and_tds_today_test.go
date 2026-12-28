@@ -1389,10 +1389,10 @@ func TestGiantWriteBucket_TwoLocks_NewPodAdmitted(t *testing.T) {
 	tdsReceipt := []byte{0x04, 0x01, 0x00, 0x15, 0x00, 0x33, 0x01, 0x00, 0xfd, 0x10, 0x00, 0xc3, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
 
 	cases := []struct {
-		name      string
-		mkReq     func(job, until, at, pod string) []byte
-		mkResp    func() []byte
-		isText    bool
+		name   string
+		mkReq  func(job, until, at, pod string) []byte
+		mkResp func() []byte
+		isText bool
 	}{
 		{
 			name: "generic_text_two_locks",
