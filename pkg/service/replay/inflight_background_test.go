@@ -93,6 +93,10 @@ func (a *inFlightExactInstr) callPOSTThroughStrictHTTP(ctx context.Context, host
 }
 
 func makeTimedPOSTMock(name, host, path, reqBody, respBody string, reqAt, resAt time.Time) *models.Mock {
+	return makeTimedPOSTMockWithContentTypes(name, host, path, "application/json", reqBody, "application/json", respBody, reqAt, resAt)
+}
+
+func makeTimedPOSTMockWithContentTypes(name, host, path, reqCT, reqBody, respCT, respBody string, reqAt, resAt time.Time) *models.Mock {
 	m := &models.Mock{
 		Version: models.GetVersion(),
 		Name:    name,
@@ -109,7 +113,7 @@ func makeTimedPOSTMock(name, host, path, reqBody, respBody string, reqAt, resAt 
 				URL:        "http://" + host + path,
 				Header: map[string]string{
 					"Host":           host,
-					"Content-Type":   "application/json",
+					"Content-Type":   reqCT,
 					"Content-Length": fmt.Sprintf("%d", len(reqBody)),
 				},
 				Body: reqBody,
@@ -119,7 +123,7 @@ func makeTimedPOSTMock(name, host, path, reqBody, respBody string, reqAt, resAt 
 				ProtoMajor: 1,
 				ProtoMinor: 1,
 				Header: map[string]string{
-					"Content-Type":   "application/json",
+					"Content-Type":   respCT,
 					"Content-Length": fmt.Sprintf("%d", len(respBody)),
 				},
 				Body: respBody,
@@ -600,11 +604,15 @@ func TestInFlightBackgroundCalls_PrecedingAndOverlappedTests(t *testing.T) {
 				t1 := recordedHTTPTestCase("test-1", "app.local", "/do-1", `{"ok":1}`, at(0), at(100))
 				t2 := recordedHTTPTestCase("test-2", "app.local", "/do-2", `{"ok":2}`, at(200), at(300))
 				// SQS ReceiveMessage delivery (IsMessageDelivery == true):
+				// set form-urlencoded / XML Content-Type before DeriveLifetime so
+				// messageDeliveryState caches deliveryYes instead of deliveryNo;
 				// must remain strictly owned by test-2, NOT offered to test-1.
-				mDeliv := makeTimedPOSTMock("sqs-deliv", upHost, "/", `Action=ReceiveMessage`, `<ReceiveMessageResponse><ReceiveMessageResult><Message><MessageId>m1</MessageId><Body>hi</Body></Message></ReceiveMessageResult></ReceiveMessageResponse>`, at(110), at(250))
-				mDeliv.Spec.Metadata["type"] = "HttpClient"
-				mDeliv.Spec.HTTPReq.Header["Content-Type"] = "application/x-www-form-urlencoded"
-				mDeliv.Spec.HTTPResp.Header["Content-Type"] = "text/xml"
+				mDeliv := makeTimedPOSTMockWithContentTypes(
+					"sqs-deliv", upHost, "/",
+					"application/x-www-form-urlencoded", `Action=ReceiveMessage`,
+					"text/xml", `<ReceiveMessageResponse><ReceiveMessageResult><Message><MessageId>m1</MessageId><Body>hi</Body></Message></ReceiveMessageResult></ReceiveMessageResponse>`,
+					at(110), at(250),
+				)
 				if !models.IsMessageDelivery(mDeliv) {
 					t.Fatal("test fixture sqs-deliv must satisfy models.IsMessageDelivery")
 				}
