@@ -363,9 +363,44 @@ func isPureWholeClockDateOrTimeToken(s string) bool {
 // tokens are cut out via dynamicval.SameDatedTextNonDateParts. Bare 8-, 10-,
 // and 13-digit numeric tokens are cut ONLY within 48h of their own reference
 // clock (recAt for recorded, liveNow for live).
+// isNearUnixMinutesPair reports whether recVal (at recAt) and liveVal (at
+// liveNow) share an equal prefix+delimiter followed by an 8-digit Unix
+// minutes epoch within 48h of their respective reference clocks (e.g.
+// Kubernetes CronJob names like "nightly-backup-29973240").
+func isNearUnixMinutesPair(recVal string, recAt time.Time, liveVal string, liveNow time.Time) bool {
+	if recAt.IsZero() || liveNow.IsZero() {
+		return false
+	}
+	parseMin := func(s string, ref time.Time) (string, byte, bool) {
+		sep := strings.LastIndexAny(s, "-_:")
+		if sep <= 0 || sep >= len(s)-1 {
+			return "", 0, false
+		}
+		suf := s[sep+1:]
+		if len(suf) != 8 || !isAllASCIIDigits(suf) {
+			return "", 0, false
+		}
+		mins, err := strconv.ParseInt(suf, 10, 64)
+		if err != nil {
+			return "", 0, false
+		}
+		t := time.Unix(mins*60, 0).UTC()
+		if t.Before(ref.Add(-48*time.Hour)) || t.After(ref.Add(48*time.Hour)) {
+			return "", 0, false
+		}
+		return s[:sep], s[sep], true
+	}
+	preR, sepR, okR := parseMin(recVal, recAt)
+	preL, sepL, okL := parseMin(liveVal, liveNow)
+	return okR && okL && preR == preL && sepR == sepL
+}
+
 func isClockDateOrTimePair(recVal string, recAt time.Time, liveVal string, liveNow time.Time) bool {
 	if len(recVal) < 7 && len(liveVal) < 7 {
 		return false
+	}
+	if isNearUnixMinutesPair(recVal, recAt, liveVal, liveNow) {
+		return true
 	}
 	sa, hasA := dynamicval.DatedTextStaticSkeleton(recVal, recAt)
 	sb, hasB := dynamicval.DatedTextStaticSkeleton(liveVal, liveNow)

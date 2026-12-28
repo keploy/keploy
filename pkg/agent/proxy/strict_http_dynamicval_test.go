@@ -250,21 +250,19 @@ func TestStrictHTTP_DynamicVal_EndToEndCoreRows(t *testing.T) {
 
 		// Embedded date inside filename (/logs/YYYY-MM-DD.json, recorded yesterday
 		// and replayed today) classifies as app-minted via affix stripping; a
-		// differing suffix (.csv) on a separate fixture goes to dynamicval and
-		// serves with one unclear notice.
+		// differing suffix (.csv) on a separate fixture is refused by the dated-
+		// text rule (only the date is cut out, leaving .json != .csv):
+		// 3.13.23 refuses here too, row of 28 Dec.
 		recYesterday := t0.Add(-24 * time.Hour)
 		recDateName := recYesterday.Format("2006-01-02")
 		liveDateName := t0.Format("2006-01-02")
 		mLogCSV := makeDynHTTPMock("daily-log-csv", http.MethodGet, "s3.local", "/logs-csv/"+recDateName+".json", "", "", `{"entries":3}`, recYesterday)
-		coreLogCSV, logsLogCSV := observer.New(zap.InfoLevel)
+		coreLogCSV, _ := observer.New(zap.InfoLevel)
 		hLogCSV := httpint.New(zap.New(coreLogCSV))
 		mmLogCSV := stageFilledDynamicMM(t, "tc-daily-log-csv", []*models.Mock{mLogCSV}, recYesterday)
 		stCSV, bCSV, _ := sendDynamicRawHTTP(t, hLogCSV, mmLogCSV, makeRawReq(http.MethodGet, "s3.local", "/logs-csv/"+liveDateName+".csv", "", "", nil))
-		if stCSV != http.StatusOK || bCSV != `{"entries":3}` {
-			t.Fatalf("GET /logs-csv/<today>.csv must be served with one notice: status=%d body=%q", stCSV, bCSV)
-		}
-		if len(logsLogCSV.FilterMessageSnippet("unclear").All()) != 1 {
-			t.Fatalf("expected 1 unclear notice for differing log suffix, got %d", len(logsLogCSV.FilterMessageSnippet("unclear").All()))
+		if stCSV != http.StatusBadGateway {
+			t.Fatalf("GET /logs-csv/<today>.csv must be refused (3.13.23 refuses here too, row of 28 Dec): status=%d body=%q", stCSV, bCSV)
 		}
 		mLog := makeDynHTTPMock("daily-log", http.MethodGet, "s3.local", "/logs/"+recDateName+".json", "", "", `{"entries":3}`, recYesterday)
 		coreLog, logsLog := observer.New(zap.InfoLevel)

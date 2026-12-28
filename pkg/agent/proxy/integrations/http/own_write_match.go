@@ -153,7 +153,9 @@ func (h *HTTP) trySoleOwnWrite(
 	if !okStr {
 		return nil, nil, false, nil
 	}
-	if !isSoleOwnWriteAllowedValuePair(bare, recVal, liveVal, baseOpts) {
+	pairOpts := baseOpts
+	pairOpts.RecordedAt = recordedTimestampOf(cand)
+	if !isSoleOwnWriteAllowedValuePair(bare, recVal, liveVal, pairOpts) {
 		return nil, nil, false, nil
 	}
 
@@ -386,6 +388,9 @@ func isSoleOwnWriteAllowedValuePair(barePath, recVal, liveVal string, baseOpts d
 		}
 	}
 	if isDateOrTimestampLikePair(recVal, liveVal) {
+		return false
+	}
+	if dv, isDated, _ := dynamicval.MatchDatedTextVerdict(recVal, liveVal, baseOpts); isDated && dv == dynamicval.VerdictDifferent {
 		return false
 	}
 	if baseOpts.IsKnownValue != nil && (baseOpts.IsKnownValue(recVal) || baseOpts.IsKnownValue(liveVal)) {

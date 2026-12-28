@@ -700,6 +700,19 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 	cands []*models.Mock,
 	userBodyNoise map[string][]string,
 ) *models.Mock {
+	return h.selectOutsideRuleASecondLookOpt(ctx, input, live, mockDb, n, cands, userBodyNoise, true)
+}
+
+func (h *HTTP) selectOutsideRuleASecondLookOpt(
+	ctx context.Context,
+	input *req,
+	live destination,
+	mockDb integrations.MockMemDb,
+	n strictNoise,
+	cands []*models.Mock,
+	userBodyNoise map[string][]string,
+	reserveEqualBody bool,
+) *models.Mock {
 	if input == nil || integrations.MockReplaySession(mockDb) {
 		return nil
 	}
@@ -1136,7 +1149,7 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 			if !isReadOnlyCall && httpIsOutsideWriteMockUsed(mockDb, servedTracker, tr, claims, m) {
 				continue
 			}
-			if !isReadOnlyCall && claims != nil && !claims.tryReserve(m.Name) {
+			if reserveEqualBody && !isReadOnlyCall && claims != nil && !claims.tryReserve(m.Name) {
 				continue
 			}
 			if tr != nil {
