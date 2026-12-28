@@ -742,9 +742,20 @@ func mysqlShapeBucketWinKeysTag(keys []string) string {
 		return ""
 	}
 	h := fnv.New64a()
+	wrote := false
 	for _, k := range keys {
+		// Q\x00 carries the exact live SQL literal text (different per caller)
+		// and must NEVER enter viewTag. Only hash value-free template, shape,
+		// and coarse keys (QM, QS, QC, E, EM, ES, EC).
+		if strings.HasPrefix(k, "Q\x00") {
+			continue
+		}
 		_, _ = h.Write([]byte(k))
 		_, _ = h.Write([]byte{0})
+		wrote = true
+	}
+	if !wrote {
+		return ""
 	}
 	return "|k=" + strconv.FormatUint(h.Sum64(), 16)
 }
@@ -913,13 +924,15 @@ func mysqlRunShapeBucketQuery(
 	}
 
 	qOpts := integrations.ShapeBucketQueryOpts{
-		Now:             now,
-		AppZone:         appZone,
-		LoginHash:       loginHash,
-		CurPause:        curPause,
-		HasCurPause:     hasCurPause,
-		ExcludeOutside:  false,
-		BaseDynamicOpts: baseOpts,
+		Now:               now,
+		AppZone:           appZone,
+		LoginHash:         loginHash,
+		CurPause:          curPause,
+		HasCurPause:       hasCurPause,
+		ExcludeOutside:    false,
+		RefuseUnclear:     integrations.ShapeBucketRefuseUnclearOnlyWithChangedDate,
+		RefuseUnknownUUID: isWrite && !outside,
+		BaseDynamicOpts:   baseOpts,
 	}
 	res := idx.Query(liveSlots, qOpts)
 	qCalls := mysqlShapeBucketQueryCalls.Add(1)

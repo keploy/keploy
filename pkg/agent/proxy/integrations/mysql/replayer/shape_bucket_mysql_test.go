@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
@@ -276,7 +277,7 @@ func TestMySQL_ShapeBucketExtractor_Table(t *testing.T) {
 			scope:    mysqlShapeBucketScope{inOpenTest: true},
 			wantData: true,
 			wantSlots: []wantSlot{
-				{class: integrations.ShapeBucketSlotUUID, wantUnsafe: false}, // LastInsertID in open test = SAFE (09:59 #2d/#4)
+				{class: integrations.ShapeBucketSlotUUID, wantUnsafe: true}, // Push #3 staging-scoped write keeps posPreferUUID; RefuseUnknownUUID enforces open-test refusal
 			},
 		},
 		{
@@ -700,16 +701,21 @@ func TestMySQL_ShapeBucketIndex_R2BlockerRegressions(t *testing.T) {
 		t.Fatalf("commented SQL must extract cleanly, got Undecided=%v len=%d", extC.Undecided, len(extC.Slots))
 	}
 
-	// 2. Narrow vs coarse mysqlWinKeys yield distinct viewTag suffixes.
-	tNarrow := mysqlShapeBucketWinKeysTag([]string{"Q\x00SELECT..."})
-	tCoarse := mysqlShapeBucketWinKeysTag([]string{"QC\x00SELECT..."})
-	if tNarrow == "" || tCoarse == "" || tNarrow == tCoarse {
-		t.Fatalf("winKeys tags must be non-empty and distinct: narrow=%q coarse=%q", tNarrow, tCoarse)
+	// 2. Narrow vs coarse mysqlWinKeys yield distinct viewTag suffixes, while
+	//    different exact live Q\x00 SQL strings share the same value-free tag.
+	tNarrow1 := mysqlShapeBucketWinKeysTag([]string{"Q\x00SELECT val FROM t WHERE id = 1", "QM\x00SELECT val FROM t WHERE id = ?"})
+	tNarrow2 := mysqlShapeBucketWinKeysTag([]string{"Q\x00SELECT val FROM t WHERE id = 2", "QM\x00SELECT val FROM t WHERE id = ?"})
+	tCoarse := mysqlShapeBucketWinKeysTag([]string{"Q\x00SELECT val FROM t WHERE id = 1", "QM\x00SELECT val FROM t WHERE id = ?", "QC\x00SELECT"})
+	if tNarrow1 == "" || tNarrow1 != tNarrow2 {
+		t.Fatalf("live Q\\x00 literals must not split viewTag: t1=%q t2=%q", tNarrow1, tNarrow2)
+	}
+	if tCoarse == "" || tNarrow1 == tCoarse {
+		t.Fatalf("narrow vs coarse winKeys tags must be distinct: narrow=%q coarse=%q", tNarrow1, tCoarse)
 	}
 
 	// 3. Proven PII mask / redacted_places mock returns Undecided.
 	mMask := mkShapeBucketQueryMock("mk1", "SELECT val FROM users WHERE id = 1 AND day = '2026-12-25'", "shop", "app", 0, "r1", ts)
-	mMask.Spec.Metadata["proven_masks"] = "true"
+	mMask.Spec.Metadata[mocknoise.PIIMetadataKey] = "1"
 	if !extractMySQLShapeBucketRec(mMask, mysqlShapeBucketScope{}).Undecided {
 		t.Fatalf("mock with proven_masks must extract Undecided=true")
 	}
