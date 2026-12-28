@@ -563,12 +563,16 @@ func outsideRuleAStreamRecordedSetFallback(
 					}
 				}
 			}
-			if sim > 0.9 && checkAllowed() {
+			if sim > 0.9 && (bestFiltMock == nil || sim >= bestFiltSim-1e-12) && checkAllowed() {
 				rank := dynamicval.DateZoneRankKnownZone
 				if liveHasDate {
 					rank = genericOutsideDateZoneRank(ctx, m, liveRaw, baseOpts)
 				}
-				if bestFiltMock == nil || rank < bestFiltRank || (rank == bestFiltRank && sim > bestFiltSim+1e-12) {
+				betterSim := bestFiltMock == nil || sim > bestFiltSim+1e-12
+				tiedSim := bestFiltMock != nil && !betterSim && sim >= bestFiltSim-1e-12
+				if bestFiltMock == nil ||
+					(betterSim && !(rank == genericOutsideDateZoneRankUnmatched && bestFiltRank < genericOutsideDateZoneRankUnmatched)) ||
+					(tiedSim && rank < bestFiltRank) {
 					bestFiltRank = rank
 					bestFiltSim = sim
 					bestFiltMock = m
@@ -593,12 +597,16 @@ func outsideRuleAStreamRecordedSetFallback(
 				}
 			}
 		}
-		if sim > 0.4 && checkAllowed() {
+		if sim > 0.4 && (bestUnfMock == nil || sim >= bestUnfSim-1e-12) && checkAllowed() {
 			rank := dynamicval.DateZoneRankKnownZone
 			if liveHasDate {
 				rank = genericOutsideDateZoneRank(ctx, m, liveRaw, baseOpts)
 			}
-			if bestUnfMock == nil || rank < bestUnfRank || (rank == bestUnfRank && sim > bestUnfSim+1e-12) {
+			betterSim := bestUnfMock == nil || sim > bestUnfSim+1e-12
+			tiedSim := bestUnfMock != nil && !betterSim && sim >= bestUnfSim-1e-12
+			if bestUnfMock == nil ||
+				(betterSim && !(rank == genericOutsideDateZoneRankUnmatched && bestUnfRank < genericOutsideDateZoneRankUnmatched)) ||
+				(tiedSim && rank < bestUnfRank) {
 				bestUnfRank = rank
 				bestUnfSim = sim
 				bestUnfMock = m
@@ -709,6 +717,11 @@ func findBinaryMatchFiltered(tcsMocks []*models.Mock, reqBuffs [][]byte, liveRaw
 	return findBinaryMatchFilteredWithHit(tcsMocks, reqBuffs, liveRaw, mxSim, accept, nil, nil, nil)
 }
 
+// genericOutsideDateZoneRankUnmatched is returned when dynamic comparison
+// refuses or aborts before matching the date field, keeping refused candidates
+// strictly worse than any matched date-zone rank (0, 1, or 2).
+const genericOutsideDateZoneRankUnmatched uint8 = dynamicval.DateZoneRankMismatch + 1
+
 func genericOutsideDateZoneRank(ctx context.Context, m *models.Mock, liveRaw []byte, baseOpts dynamicval.Options) uint8 {
 	if m == nil || m.Spec.ReqTimestampMock.IsZero() || len(liveRaw) == 0 || len(liveRaw) > maxGenericDynamicValBytes {
 		return dynamicval.DateZoneRankKnownZone
@@ -731,6 +744,9 @@ func genericOutsideDateZoneRank(ctx context.Context, m *models.Mock, liveRaw []b
 	livePrep := getOrPrepareLivePayload(ctx, liveRaw)
 	work := 0
 	res := matchGenericDynamicPreparedWithArraysNoise(ctx, recPrep, livePrep, candOpts, nil, genericDynamicScopeKey{}, false, true, util.NewNoiseChecker(m.Noise), &work)
+	if res.aborted || !res.matched {
+		return genericOutsideDateZoneRankUnmatched
+	}
 	return res.dateZoneRank
 }
 
@@ -777,6 +793,9 @@ func findBinaryMatchFilteredWithHit(tcsMocks []*models.Mock, reqBuffs [][]byte, 
 					if anyHit != nil {
 						*anyHit = true
 					}
+					if mxIdx != -1 && prevEv.sim < mxSim-1e-12 {
+						continue
+					}
 					if prevEv.dateRank == dynamicval.DateZoneRankKnownZone {
 						// Rank 0 is unbeatable; skip dateRankFn on all duplicates.
 						continue
@@ -822,10 +841,18 @@ func findBinaryMatchFilteredWithHit(tcsMocks []*models.Mock, reqBuffs [][]byte, 
 			nc := util.NewNoiseChecker(mock.Noise)
 			// Pass baseThreshold (not mxSim) when liveSlots is non-empty so tied
 			// candidates (e.g. ClickHouse queries differing only in a numeric
-			// parameter) are never early-pruned before slot tie-breaking.
+			// parameter) are never early-pruned before slot tie-breaking. When
+			// dateRankFn is active, lower the pruning bar by 1e-9 so strictly
+			// lower-similarity candidates still early-prune while exact
+			// similarity ties survive for date-zone rank tie-breaking.
 			minForRaw := mxSim
-			if len(liveSlots) > 0 || (dateRankFn != nil && mxDateRank > dynamicval.DateZoneRankKnownZone) {
+			if len(liveSlots) > 0 {
 				minForRaw = baseThreshold
+			} else if dateRankFn != nil && mxSim > baseThreshold {
+				minForRaw = mxSim - 1e-9
+				if minForRaw < baseThreshold {
+					minForRaw = baseThreshold
+				}
 			}
 			var noisy bool
 			sim, noisy = bytesSimilarityWithThreshold(recorded, nc, req, minForRaw, scratch)
@@ -898,16 +925,11 @@ func findBinaryMatchFilteredWithHit(tcsMocks []*models.Mock, reqBuffs [][]byte, 
 		if anyHit != nil {
 			*anyHit = true
 		}
-		if !hasCandRank && dateRankFn != nil {
-			candRank = dateRankFn(mock)
-		}
-		betterRank := mxIdx == -1 || candRank < mxDateRank
-		sameRank := mxIdx != -1 && candRank == mxDateRank
-		betterSim := sim > mxSim+1e-12
-		tiedSim := !betterSim && sim >= mxSim-1e-12 && mxIdx != -1 && len(liveSlots) > 0
-		if !betterRank && (!sameRank || (!betterSim && !tiedSim)) {
-			if hasSig && (!hasPrevEv || candRank < prevEv.dateRank) {
-				seenEval[sig] = binaryFilteredEval{sim: sim, dateRank: candRank, accepted: true}
+		betterSim := mxIdx == -1 || sim > mxSim+1e-12
+		tiedSim := mxIdx != -1 && !betterSim && sim >= mxSim-1e-12
+		if !betterSim && !tiedSim {
+			if hasSig && !hasPrevEv {
+				seenEval[sig] = binaryFilteredEval{sim: sim, accepted: true}
 			}
 			continue
 		}
@@ -919,15 +941,15 @@ func findBinaryMatchFilteredWithHit(tcsMocks []*models.Mock, reqBuffs [][]byte, 
 				slotScore = outsideReadFilterSlotMatchScore(extractOutsideReadFilterSlots(rr), liveSlots)
 			}
 		}
-		if sameRank && tiedSim && slotScore <= mxSlotScore {
-			if hasSig && (!hasPrevEv || candRank < prevEv.dateRank) {
-				seenEval[sig] = binaryFilteredEval{sim: sim, slotScore: slotScore, dateRank: candRank, hasSlot: len(liveSlots) > 0, accepted: true}
+		if tiedSim && dateRankFn == nil && slotScore <= mxSlotScore {
+			if hasSig && !hasPrevEv {
+				seenEval[sig] = binaryFilteredEval{sim: sim, slotScore: slotScore, hasSlot: len(liveSlots) > 0, accepted: true}
 			}
 			continue
 		}
 		if accept != nil && !accept(mock) {
 			if hasSig && !hasPrevEv {
-				ev := binaryFilteredEval{sim: sim, slotScore: slotScore, dateRank: candRank, hasSlot: len(liveSlots) > 0, accepted: false}
+				ev := binaryFilteredEval{sim: sim, slotScore: slotScore, hasSlot: len(liveSlots) > 0, accepted: false}
 				if rejectKeyFn != nil {
 					if !curRejectChecked {
 						curRejectKey, hasCurRejectKey = rejectKeyFn(mock)
@@ -940,6 +962,27 @@ func findBinaryMatchFilteredWithHit(tcsMocks []*models.Mock, reqBuffs [][]byte, 
 				seenEval[sig] = ev
 			}
 			continue
+		}
+		if !hasCandRank && dateRankFn != nil {
+			candRank = dateRankFn(mock)
+		}
+		if mxIdx != -1 {
+			if betterSim {
+				if candRank == genericOutsideDateZoneRankUnmatched && mxDateRank < genericOutsideDateZoneRankUnmatched {
+					if hasSig && (!hasPrevEv || candRank < prevEv.dateRank) {
+						seenEval[sig] = binaryFilteredEval{sim: sim, slotScore: slotScore, dateRank: candRank, hasSlot: len(liveSlots) > 0, accepted: true}
+					}
+					continue
+				}
+			} else {
+				// Tied on similarity: prefer lower dateZoneRank, then higher slotScore.
+				if candRank > mxDateRank || (candRank == mxDateRank && (len(liveSlots) == 0 || slotScore <= mxSlotScore)) {
+					if hasSig && (!hasPrevEv || candRank < prevEv.dateRank) {
+						seenEval[sig] = binaryFilteredEval{sim: sim, slotScore: slotScore, dateRank: candRank, hasSlot: len(liveSlots) > 0, accepted: true}
+					}
+					continue
+				}
+			}
 		}
 		if hasSig {
 			seenEval[sig] = binaryFilteredEval{sim: sim, slotScore: slotScore, dateRank: candRank, hasSlot: len(liveSlots) > 0, accepted: true}
