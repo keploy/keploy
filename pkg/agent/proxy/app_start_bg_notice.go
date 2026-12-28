@@ -373,7 +373,7 @@ func (live *parsedLiveAppStartMiss) diskWindowKeys() []string {
 			Spec: models.MockSpec{
 				ReqTimestampMock: time.Unix(1, 0),
 				HTTP2Req: &models.HTTP2Req{
-					Method: live.httpMethod,
+					Method: models.Method(live.httpMethod),
 					URL:    live.httpTarget,
 				},
 			},
@@ -456,7 +456,7 @@ func extractRecordedAppStartKey(rec *models.Mock) (appStartBucketKey, bool) {
 		if rec.Spec.HTTP2Req == nil {
 			return appStartBucketKey{}, false
 		}
-		method := strings.ToUpper(strings.TrimSpace(rec.Spec.HTTP2Req.Method))
+		method := strings.ToUpper(strings.TrimSpace(string(rec.Spec.HTTP2Req.Method)))
 		path, ok := extractAppStartURLPath(rec.Spec.HTTP2Req.URL)
 		if method == "" || !ok {
 			return appStartBucketKey{}, false
@@ -528,7 +528,7 @@ func (m *MockManager) parseRecordedAppStart(rec *models.Mock) *parsedRecAppStart
 			return &parsedRecAppStart{}
 		}
 		return parseRecordedHTTPFields(
-			rec.Spec.HTTP2Req.Method,
+			string(rec.Spec.HTTP2Req.Method),
 			rec.Spec.HTTP2Req.URL,
 			rec.Spec.HTTP2Req.Headers,
 			rec.Spec.HTTP2Req.Body,
