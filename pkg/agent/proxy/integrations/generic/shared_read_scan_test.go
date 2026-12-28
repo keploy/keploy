@@ -735,3 +735,153 @@ func TestGeneric_OpenTest_200NeverRecordedReads_DoesNotStealOwnUnused(t *testing
 		}
 	}
 }
+
+// TestGeneric_OpenTest_NonProvenWrites_NeverStealOwnUnused verifies that when
+// a test is open with unused own recordings, never-recorded non-write calls
+// (Redis RESP GET/HGET/LRANGE, memcached gets, plain-text READ, and unknown
+// binary calls both with embedded numbers and pure opaque frames) never steal
+// the open test's own recordings, while proven writes keep matching.
+func TestGeneric_OpenTest_NonProvenWrites_NeverStealOwnUnused(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	recDay := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	liveDay := time.Date(2026, 12, 27, 14, 0, 0, 0, time.UTC)
+	windows := []models.TestWindow{
+		{TestCase: "test-1", Start: recDay.Add(10 * time.Second), End: recDay.Add(15 * time.Second)},
+		{TestCase: "test-2", Start: recDay.Add(30 * time.Second), End: recDay.Add(35 * time.Second)},
+	}
+	mkRESP := func(args ...string) []byte {
+		var b strings.Builder
+		fmt.Fprintf(&b, "*%d\r\n", len(args))
+		for _, a := range args {
+			fmt.Fprintf(&b, "$%d\r\n%s\r\n", len(a), a)
+		}
+		return []byte(b.String())
+	}
+	mkOpaqueBin := func(id uint64) []byte {
+		// 32-byte unknown binary frame: 26-byte common header + 6-byte record ID.
+		// Jaccard similarity between different IDs is ~0.65 (>0.4, <0.9):
+		// v3.13.23 refuses on filtered own recordings (0.9 floor), so strict
+		// replay must not steal test-2's own recording.
+		out := []byte{
+			0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04,
+			0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
+			0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14,
+			0x15, 0x16, 0, 0, 0, 0, 0, 0,
+		}
+		out[26] = byte(id >> 40)
+		out[27] = byte(id >> 32)
+		out[28] = byte(id >> 24)
+		out[29] = byte(id >> 16)
+		out[30] = byte(id >> 8)
+		out[31] = byte(id)
+		return out
+	}
+
+	cases := []struct {
+		name  string
+		mkReq func(id string, num uint64) []byte
+	}{
+		{
+			name:  "redis_resp_GET",
+			mkReq: func(id string, _ uint64) []byte { return mkRESP("GET", id) },
+		},
+		{
+			name:  "redis_resp_HGET",
+			mkReq: func(id string, _ uint64) []byte { return mkRESP("HGET", "own", id) },
+		},
+		{
+			name:  "redis_resp_LRANGE",
+			mkReq: func(id string, _ uint64) []byte { return mkRESP("LRANGE", "own", id, "10") },
+		},
+		{
+			name:  "memcached_gets",
+			mkReq: func(id string, _ uint64) []byte { return []byte("gets " + id + "\r\n") },
+		},
+		{
+			name: "unknown_binary_embedded_number",
+			mkReq: func(id string, _ uint64) []byte {
+				out := []byte{0xca, 0xfe, 0x01, 0x00}
+				out = append(out, []byte("item "+id)...)
+				return append(out, 0x00, 0xff)
+			},
+		},
+		{
+			name:  "unknown_binary_opaque_frame",
+			mkReq: func(_ string, num uint64) []byte { return mkOpaqueBin(num) },
+		},
+	}
+
+	ownIDs := []struct {
+		s string
+		n uint64
+	}{
+		{"1000002", 0x112233445566},
+		{"1700020", 0x223344556677},
+		{"1700021", 0x334455667788},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, exactMode := range []bool{true, false} {
+				modeName := "M0_default"
+				if exactMode {
+					modeName = "M1_exact"
+				}
+				t.Run(modeName, func(t *testing.T) {
+					ownMocks := make([]*models.Mock, 0, len(ownIDs))
+					for i, oid := range ownIDs {
+						m := makeTDSGenericMock(
+							"own-t2-"+tc.name+"-"+oid.s,
+							tc.mkReq(oid.s, oid.n),
+							[]byte("own-"+oid.s+"\n"),
+							recDay.Add(31*time.Second+time.Duration(i)*100*time.Millisecond),
+							map[string]string{"type": "mocks", "connID": "1"},
+							models.LifetimePerTest,
+						)
+						m.TestModeInfo.IsFiltered = true
+						ownMocks = append(ownMocks, m)
+					}
+					bg := []*models.Mock{
+						makeTDSGenericMock("bg-other-1", []byte("PING\r\n"), []byte("+PONG\r\n"), recDay.Add(18*time.Second), map[string]string{"type": "config", "connID": "1"}, models.LifetimeSession),
+					}
+
+					mm := proxy.NewMockManager(nil, nil, logger)
+					t.Cleanup(mm.Close)
+					mm.SetExactMatching(exactMode)
+					mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveDay, true })
+					mm.SeedRecordedWindows(windows)
+					mm.SetMocksWithWindow(ownMocks, bg, models.BaseTime, liveDay.Add(time.Hour))
+					if exactMode {
+						mm.ServeExactBackground(models.RecordedWithS12Routing, []string{"bg-other-1"}, nil)
+						mm.ServeExactTest("test-2", ownMocks)
+					}
+
+					for i := 0; i < 20; i++ {
+						live := tc.mkReq(fmt.Sprintf("%d", 8900100+i), 0x8899aabbcc00+uint64(i))
+						ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{live}, mm)
+						if err != nil {
+							t.Fatalf("live %d unexpected err: %v", i, err)
+						}
+						if ok {
+							t.Fatalf("%s/%s: never-recorded live call %d stole test-2 own recording", tc.name, modeName, i)
+						}
+					}
+					for _, oid := range ownIDs {
+						ok, resps, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{tc.mkReq(oid.s, oid.n)}, mm)
+						if err != nil || !ok || len(resps) == 0 {
+							t.Fatalf("%s/%s: own recording %s lost after burst: ok=%v err=%v", tc.name, modeName, oid.s, ok, err)
+						}
+						gotBytes, decErr := base64.StdEncoding.DecodeString(resps[0].Message[0].Data)
+						if decErr != nil {
+							gotBytes = []byte(resps[0].Message[0].Data)
+						}
+						if want := "own-" + oid.s + "\n"; string(gotBytes) != want {
+							t.Fatalf("%s/%s: own recording %s got %q, want %q", tc.name, modeName, oid.s, string(gotBytes), want)
+						}
+					}
+				})
+			}
+		})
+	}
+}

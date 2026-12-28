@@ -4967,6 +4967,9 @@ type genericDynamicFit struct {
 	unclearField              string
 	unclearReason             string
 	opaqueBinaryDiff          bool
+	provenWrite               bool
+	knownBinaryProtocol       bool
+	openTestWithSchedule      bool
 	cassExecDiff              bool
 	markedOnly                bool
 	r4Verdict                 dynamicval.Verdict
@@ -4990,6 +4993,38 @@ func (f genericDynamicFit) isFramedTextDiff() bool {
 }
 
 const minBinaryFrameDiffSim = 0.4
+const minFilteredBinaryFrameDiffSim = 0.9
+
+func isKnownGenericBinaryProtocol(raw []byte) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	if hasAMQP091FramePrefix(raw) || startsWithMQTTPublishPrefix(raw, len(raw)) || startsWithSTOMPSendFrame(raw) {
+		return true
+	}
+	if len(raw) >= 8 && (raw[0] == 0x01 || raw[0] == 0x03 || raw[0] == 0x07 || raw[0] == 0x10 || raw[0] == 0x12) {
+		if _, _, ok := reassembleTDSPacket(raw); ok {
+			return true
+		}
+	}
+	cql := raw
+	if inner, ok := unwrapCassandraV5Frames(raw); ok {
+		cql = inner
+	}
+	if _, ok := parseCassandraRequestOpcode(cql); ok {
+		return true
+	}
+	if _, ok := parseLDAPBERRequestOp(raw); ok {
+		return true
+	}
+	if len(raw) >= 24 && raw[0] == 0x80 {
+		return true
+	}
+	if msgs, ok := parseBoltPackStreamMessages(raw); ok && len(msgs) > 0 {
+		return true
+	}
+	return detectBinaryObjectMagic(raw) >= 0
+}
 
 func binaryFitSimilarity(f genericDynamicFit, liveBytes []byte, liveStream byteStream, req *sentRequest, reqBuffs [][]byte, minSim float64, scratch *[]byte, old *[][][]byte) float64 {
 	if f.mock != nil && len(f.mock.Spec.GenericRequests) > 0 && len(f.mock.Noise) > 0 && len(reqBuffs) > 0 {
@@ -5141,10 +5176,29 @@ func pickTieredGenericDynamicFit(cands []genericDynamicFit, liveBytes []byte, re
 			return best, true
 		}
 	}
-	// Tier 3: opaque binary frame diffs ranked by v3.13.23 similarity with 0.4 floor.
+	// Tier 3: opaque binary frame diffs ranked by v3.13.23 similarity:
+	// own filtered non-write recordings require v3.13.23's 0.9 floor so unknown
+	// binary calls do not steal an open test's own recording; unfiltered and
+	// proven-write binary calls keep the 0.4 floor.
 	if len(binFits) > 0 {
-		if best, ok := pickMostSimilarBinaryFitWithFloor(binFits, liveBytes, reqBuffs, minBinaryFrameDiffSim); ok {
-			return best, true
+		var highFloorFits, lowFloorFits []genericDynamicFit
+		for _, bf := range binFits {
+			if bf.openTestWithSchedule && !bf.provenWrite && !bf.knownBinaryProtocol &&
+				bf.unclearReason == "binary_frame_diff" && bf.mock != nil && bf.mock.TestModeInfo.IsFiltered {
+				highFloorFits = append(highFloorFits, bf)
+			} else {
+				lowFloorFits = append(lowFloorFits, bf)
+			}
+		}
+		if len(highFloorFits) > 0 {
+			if best, ok := pickMostSimilarBinaryFitWithFloor(highFloorFits, liveBytes, reqBuffs, minFilteredBinaryFrameDiffSim); ok {
+				return best, true
+			}
+		}
+		if len(lowFloorFits) > 0 {
+			if best, ok := pickMostSimilarBinaryFitWithFloor(lowFloorFits, liveBytes, reqBuffs, minBinaryFrameDiffSim); ok {
+				return best, true
+			}
 		}
 	}
 	// Tier 4: oversized >2 MiB binary fits always rank AFTER every normal
@@ -5778,6 +5832,9 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 			unclearField:              unclearField,
 			unclearReason:             unclearReason,
 			opaqueBinaryDiff:          res.opaqueBinaryDiff,
+			provenWrite:               res.provenWrite,
+			knownBinaryProtocol:       liveIsHandshake || isKnownGenericBinaryProtocol(candLivePrep.raw),
+			openTestWithSchedule:      inTestForGuard && schedForGuard != nil,
 			cassExecDiff:              res.cassExecDiff,
 			framedTextDiff:            res.framedTextDiff,
 			clockZonePin:              opts.ClockZonePin,
@@ -6872,6 +6929,7 @@ type dynamicMatchResult struct {
 	unclearField              string
 	unclearReason             string
 	opaqueBinaryDiff          bool
+	provenWrite               bool
 	cassExecDiff              bool
 	framedTextDiff            bool
 }
@@ -6920,6 +6978,7 @@ type dynamicMatchSession struct {
 	unclearField              string
 	unclearReason             string
 	opaqueBinaryDiff          bool
+	provenWrite               bool
 	cassExecDiff              bool
 	framedTextDiff            bool
 	budget                    *int
@@ -7063,6 +7122,7 @@ func (s *dynamicMatchSession) clone() *dynamicMatchSession {
 		unclearField:              s.unclearField,
 		unclearReason:             s.unclearReason,
 		opaqueBinaryDiff:          s.opaqueBinaryDiff,
+		provenWrite:               s.provenWrite,
 		cassExecDiff:              s.cassExecDiff,
 		framedTextDiff:            s.framedTextDiff,
 		budget:                    s.budget,
@@ -7991,6 +8051,7 @@ func makeDynamicMatchResult(sess *dynamicMatchSession, v genericMatchVerdict, is
 		unclearField:              sess.unclearField,
 		unclearReason:             sess.unclearReason,
 		opaqueBinaryDiff:          sess.opaqueBinaryDiff,
+		provenWrite:               sess.provenWrite,
 		cassExecDiff:              sess.cassExecDiff,
 		framedTextDiff:            sess.framedTextDiff,
 	}
@@ -8074,6 +8135,7 @@ func matchGenericDynamicPreparedWithLookups(ctx context.Context, recPrep, livePr
 		sess := newDynamicMatchSession(ctx, opts, echo, scopeKey, hasScope)
 		sess.allowUnorderedArrays = allowUnorderedArrays
 		sess.noiseChecker = noiseChecker
+		sess.provenWrite = isGenericProvenWriteRaw(recPrep.raw, len(recPrep.raw)) && isGenericProvenWriteRaw(livePrep.raw, len(livePrep.raw))
 		defer func() {
 			if totalWork != nil && sess.budget != nil {
 				*totalWork += *sess.budget + 1
@@ -8136,6 +8198,7 @@ func matchGenericDynamicPreparedWithLookups(ctx context.Context, recPrep, livePr
 	binSess := newDynamicMatchSession(ctx, opts, echo, scopeKey, hasScope)
 	binSess.allowUnorderedArrays = allowUnorderedArrays
 	binSess.noiseChecker = noiseChecker
+	binSess.provenWrite = isGenericProvenWriteRaw(recPrep.raw, len(recPrep.raw)) && isGenericProvenWriteRaw(livePrep.raw, len(livePrep.raw))
 	binSess.tdsRecConnID = recPrep.tdsConnID
 	if echo != nil {
 		binSess.tdsEcho = echo
@@ -14006,6 +14069,9 @@ func parseRESPLineStructure(lines []textLinePart) (cmds []string, lenMask []bool
 }
 
 func isUnnamedPlainNumberAllowed(sess *dynamicMatchSession, rTok, lTok string) bool {
+	if sess == nil || !sess.provenWrite {
+		return false
+	}
 	if !isTDSSQLNumericLiteral(rTok) || !isTDSSQLNumericLiteral(lTok) {
 		return false
 	}
@@ -14239,8 +14305,12 @@ func matchStructuredLineWithHint(sess *dynamicMatchSession, rl, ll string, isFir
 				sess.markUnclear("time_zone", "time_meridiem_or_zone")
 				continue
 			}
-			isPlainReadCmd := isFirstLine && !inBinaryRun && isPlainTextReadCommand(rToks[0])
-			if hint == "" && !isPlainReadCmd && isUnnamedPlainNumberAllowed(sess, rTok, lTok) {
+			if i > 0 && isEnglishMonthNameToken(rToks[i-1]) && isEnglishMonthNameToken(lToks[i-1]) &&
+				isCalendarDayOfMonthToken(rTok) && isCalendarDayOfMonthToken(lTok) {
+				sess.markUnclear("day", "month_day_unclear")
+				continue
+			}
+			if hint == "" && isUnnamedPlainNumberAllowed(sess, rTok, lTok) {
 				sess.markUnclear("number", "unnamed_number_unclear")
 				continue
 			}
@@ -14256,15 +14326,29 @@ func matchStructuredLineWithHint(sess *dynamicMatchSession, rl, ll string, isFir
 	return appMadeVerdict()
 }
 
-func isPlainTextReadCommand(tok string) bool {
+func isEnglishMonthNameToken(tok string) bool {
 	switch strings.ToLower(strings.TrimSpace(tok)) {
-	case "read", "get", "mget", "hget", "hgetall", "hmget", "lrange", "lindex",
-		"smembers", "sismember", "zrange", "zscore", "select", "fetch",
-		"query", "find", "lookup", "exists", "ttl", "pttl", "count",
-		"list", "describe", "show", "head":
+	case "jan", "january", "feb", "february", "mar", "march",
+		"apr", "april", "may", "jun", "june", "jul", "july",
+		"aug", "august", "sep", "sept", "september", "oct", "october",
+		"nov", "november", "dec", "december":
 		return true
 	}
 	return false
+}
+
+func isCalendarDayOfMonthToken(tok string) bool {
+	if len(tok) == 0 || len(tok) > 2 {
+		return false
+	}
+	n := 0
+	for i := 0; i < len(tok); i++ {
+		if tok[i] < '0' || tok[i] > '9' {
+			return false
+		}
+		n = n*10 + int(tok[i]-'0')
+	}
+	return n >= 1 && n <= 31
 }
 
 func isContentLengthHeaderLine(line string) bool {

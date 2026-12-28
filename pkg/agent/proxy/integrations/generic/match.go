@@ -3118,8 +3118,25 @@ func isGenericOutsideWriteRequest(mockDb integrations.MockMemDb, reqBuff [][]byt
 		}
 		buf = append(buf, ch...)
 	}
+	return isGenericProvenWriteRaw(buf, total)
+}
+
+// isGenericProvenWriteRaw classifies explicit mutating write payloads
+// recognized by Generic's protocol parsers (MQTT PUBLISH, STOMP SEND, TDS DML,
+// AMQP basic.publish, LDAP write ops, Memcached binary write opcodes, CQL
+// BATCH/DML, Bolt mutating RUN, Redis RESP write verbs, and explicit SQL/JSON
+// write commands). Reads, session SETs, and unknown text/binary protocols
+// return false.
+func isGenericProvenWriteRaw(buf []byte, total int) bool {
 	if len(buf) == 0 {
 		return false
+	}
+	const maxInspect = 65536
+	if len(buf) > maxInspect {
+		buf = buf[:maxInspect]
+	}
+	if total < len(buf) {
+		total = len(buf)
 	}
 	if startsWithMQTTPublishPrefix(buf, total) || startsWithSTOMPSendFrame(buf) || isTDSOutsideWritePacket(buf) {
 		return true
