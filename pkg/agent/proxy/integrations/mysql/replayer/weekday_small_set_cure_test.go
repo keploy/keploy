@@ -64,6 +64,13 @@ func TestMySQL_SmallSet_WeekdayMisfitAndWrite_OpenAndGap(t *testing.T) {
 			liveSQL:   "INSERT INTO log(id, day_of_week, made) VALUES (1600001, 1, '2026-12-28')",
 			wantMatch: false,
 		},
+		{
+			name:      "write_fitting_english_sunday_to_monday_refused",
+			isWrite:   true,
+			recSQL:    "INSERT INTO log(id, day_of_week, made) VALUES (1600001, 'Sunday', '2026-12-27')",
+			liveSQL:   "INSERT INTO log(id, day_of_week, made) VALUES (1600001, 'Monday', '2026-12-28')",
+			wantMatch: false,
+		},
 	}
 
 	for _, openTest := range []bool{false, true} {
