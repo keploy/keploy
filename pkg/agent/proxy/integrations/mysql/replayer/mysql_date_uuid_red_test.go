@@ -1006,3 +1006,118 @@ func TestMySQL_ShapeBucket_ParityAgainstUnindexedSpecialValues(t *testing.T) {
 		}
 	}
 }
+
+// TestMySQL_OpenTestEverydayWrite_ConfirmedFastAndDangerousRefused verifies:
+//   - Everyday bare-OK write (new UUID + today's date, same amount and mail)
+//     in BOTH gap and open-test states confirms 200/200 straight from
+//     ShapeBucketIndex with low disk loads.
+//   - Dangerous variants (new whole-number amount, new mail, and 2019 date)
+//     remain 0/200 refused in BOTH states, and a refused 2019-date call never
+//     burns spentBits for subsequent valid everyday writes.
+func TestMySQL_OpenTestEverydayWrite_ConfirmedFastAndDangerousRefused(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	liveBase := recBase.Add(24 * time.Hour)
+	p1TS := recBase.Add(15 * time.Second)
+	const recDay = "2026-12-27"
+	const liveDay = "2026-12-28"
+	const giantN = 4200
+
+	for _, openTest := range []bool{false, true} {
+		state := "gap"
+		if openTest {
+			state = "open"
+		}
+		t.Run(state, func(t *testing.T) {
+			pool := make([]*models.Mock, 0, giantN)
+			names := make([]string, 0, giantN)
+			recTS := p1TS
+			if openTest {
+				recTS = recBase.Add(5 * time.Second)
+			}
+			for i := 0; i < giantN; i++ {
+				amt := 100 + (i % 4)
+				mail := fmt.Sprintf("user%d@example.com", i%4)
+				m := mkPauseQueryMock(
+					fmt.Sprintf("ev-%s-%d", state, i),
+					fmt.Sprintf("INSERT INTO log(id, made, amount, mail) VALUES ('11111111-1111-4111-8111-%012d', '%s', %d, '%s')", i, recDay, amt, mail),
+					0, 1, 0x0002, recTS.Add(time.Duration(i)*time.Microsecond), nil,
+				)
+				m.Spec.Metadata["type"] = "mocks"
+				m.TestModeInfo.SortOrder = int64(i + 1)
+				pool = append(pool, m)
+				names = append(names, m.Name)
+			}
+			env := setupCountedGiantMySQL(t, recBase, liveBase, pool, names, openTest)
+
+			// 1. New amount -> 0/200 refused in 0 disk loads after index build.
+			env.resetCounts()
+			ansAmt, err := runConcurrentCallers(200, func(idx int) (bool, error) {
+				req, dc := mkPauseQueryLive(fmt.Sprintf(
+					"INSERT INTO log(id, made, amount, mail) VALUES ('99999999-9999-4999-8999-%012d', '%s', 99999, 'user1@example.com')",
+					idx, liveDay,
+				))
+				resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, env.mm, dc)
+				return ok && resp != nil, err
+			})
+			if err != nil || ansAmt != 0 {
+				t.Fatalf("%s new_amount: got ans=%d err=%v, want 0/200 refused", state, ansAmt, err)
+			}
+
+			// 2. New mail -> 0/200 refused in 0 disk loads.
+			env.resetCounts()
+			ansMail, err := runConcurrentCallers(200, func(idx int) (bool, error) {
+				req, dc := mkPauseQueryLive(fmt.Sprintf(
+					"INSERT INTO log(id, made, amount, mail) VALUES ('99999999-9999-4999-8888-%012d', '%s', 101, 'newuser@example.com')",
+					idx, liveDay,
+				))
+				resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, env.mm, dc)
+				return ok && resp != nil, err
+			})
+			if err != nil || ansMail != 0 {
+				t.Fatalf("%s new_mail: got ans=%d err=%v, want 0/200 refused", state, ansMail, err)
+			}
+			if loads := env.loads.Load(); loads > 0 {
+				t.Fatalf("%s new_mail: expected 0 disk loads, got %d", state, loads)
+			}
+
+			// 3. Old 2019 date -> 0/200 refused and must NOT burn spentBits.
+			env.resetCounts()
+			ans2019, err := runConcurrentCallers(200, func(idx int) (bool, error) {
+				req, dc := mkPauseQueryLive(fmt.Sprintf(
+					"INSERT INTO log(id, made, amount, mail) VALUES ('99999999-9999-4999-8777-%012d', '2019-01-15', 101, 'user1@example.com')",
+					idx,
+				))
+				resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, env.mm, dc)
+				return ok && resp != nil, err
+			})
+			if err != nil || ans2019 != 0 {
+				t.Fatalf("%s old_2019: got ans=%d err=%v, want 0/200 refused", state, ans2019, err)
+			}
+
+			// 4. Valid everyday write (new UUID + today's date + recorded amount/mail)
+			//    must confirm 200/200 straight from ShapeBucketIndex.
+			env.resetCounts()
+			qBefore := replayer.MySQLShapeBucketQueryCallsForTest()
+			start := time.Now()
+			ansOK, err := runConcurrentCallers(200, func(idx int) (bool, error) {
+				req, dc := mkPauseQueryLive(fmt.Sprintf(
+					"INSERT INTO log(id, made, amount, mail) VALUES ('99999999-9999-4999-8666-%012d', '%s', 101, 'user1@example.com')",
+					idx, liveDay,
+				))
+				resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, env.mm, dc)
+				return ok && resp != nil, err
+			})
+			elapsed := time.Since(start)
+			qDelta := replayer.MySQLShapeBucketQueryCallsForTest() - qBefore
+			t.Logf("%s everyday_ok 200c: answered=%d/200 query_calls=%d loads=%d elapsed=%v",
+				state, ansOK, qDelta, env.loads.Load(), elapsed)
+			if err != nil || ansOK != 200 {
+				t.Fatalf("%s everyday_ok: got ans=%d/200 err=%v, want 200/200 confirmed", state, ansOK, err)
+			}
+			if qDelta == 0 {
+				t.Fatalf("%s everyday_ok: expected ShapeBucketIndex Query calls > 0", state)
+			}
+		})
+	}
+}

@@ -15,13 +15,20 @@ import (
 
 type shapeBucketKeepDb struct {
 	fakeMockDb
-	mu   sync.Mutex
-	kept map[any]any
+	openTest bool
+	mu       sync.Mutex
+	kept     map[any]any
 }
 
 func newShapeBucketKeepDb() *shapeBucketKeepDb {
 	return &shapeBucketKeepDb{kept: make(map[any]any)}
 }
+
+func newShapeBucketKeepDbWithOpen(openTest bool) *shapeBucketKeepDb {
+	return &shapeBucketKeepDb{openTest: openTest, kept: make(map[any]any)}
+}
+
+func (d *shapeBucketKeepDb) IsTestWindowActive() bool { return d.openTest }
 
 func (d *shapeBucketKeepDb) Keep(slot any, mk func() any) (any, bool) {
 	d.mu.Lock()
@@ -207,7 +214,7 @@ func TestMySQL_ShapeBucketExtractor_Table(t *testing.T) {
 			scope:    mysqlShapeBucketScope{inOpenTest: false},
 			wantData: false,
 			wantSlots: []wantSlot{
-				{class: integrations.ShapeBucketSlotUnsafe, wantUnsafe: true}, // bare-OK UUID = UNSAFE (cursor h)
+				{class: integrations.ShapeBucketSlotUUID, wantUnsafe: true},   // bare-OK UUID keeps SlotUUID; index marks posUnsafe
 				{class: integrations.ShapeBucketSlotPlain, wantUnsafe: false}, // amount=42 SAFE (refuses new amount!)
 				{class: integrations.ShapeBucketSlotPlain, wantUnsafe: false}, // mail SAFE (refuses new mail!)
 			},
@@ -218,9 +225,21 @@ func TestMySQL_ShapeBucketExtractor_Table(t *testing.T) {
 			scope:    mysqlShapeBucketScope{inOpenTest: true},
 			wantData: false,
 			wantSlots: []wantSlot{
-				{class: integrations.ShapeBucketSlotUnsafe, wantUnsafe: true}, // bare-OK UUID = UNSAFE
-				{class: integrations.ShapeBucketSlotPlain, wantUnsafe: false}, // amount=42 SAFE (cures 09:59 #5 OOM!)
-				{class: integrations.ShapeBucketSlotPlain, wantUnsafe: false}, // mail SAFE (cures 09:59 #5 OOM!)
+				{class: integrations.ShapeBucketSlotUUID, wantUnsafe: true},   // bare-OK UUID keeps SlotUUID; index marks posUnsafe
+				{class: integrations.ShapeBucketSlotPlain, wantUnsafe: false}, // amount=42 SAFE
+				{class: integrations.ShapeBucketSlotPlain, wantUnsafe: false}, // mail SAFE
+			},
+		},
+		{
+			name:     "write_bare_ok_uuid_plus_date_amount_mail_gap",
+			mock:     mkShapeBucketQueryMock("wu3", fmt.Sprintf("INSERT INTO log (id, made, amount, mail) VALUES ('%s', '2026-12-25', 42, 'alice@example.com')", recUUID), "shop", "app", 0, "", ts),
+			scope:    mysqlShapeBucketScope{inOpenTest: false},
+			wantData: false,
+			wantSlots: []wantSlot{
+				{class: integrations.ShapeBucketSlotUUID, wantUnsafe: true},   // UUID
+				{class: integrations.ShapeBucketSlotDate, wantUnsafe: true},   // made = Date
+				{class: integrations.ShapeBucketSlotPlain, wantUnsafe: false}, // amount = Plain SAFE (never heartbeat counter!)
+				{class: integrations.ShapeBucketSlotPlain, wantUnsafe: false}, // mail = Plain SAFE
 			},
 		},
 		{
@@ -229,7 +248,7 @@ func TestMySQL_ShapeBucketExtractor_Table(t *testing.T) {
 			scope:    mysqlShapeBucketScope{inOpenTest: false},
 			wantData: true,
 			wantSlots: []wantSlot{
-				{class: integrations.ShapeBucketSlotUUID, wantUnsafe: false}, // echoed UUID = SAFE (09:58 #3, 09:59 #2c)
+				{class: integrations.ShapeBucketSlotUUID, wantUnsafe: false}, // echoed UUID = SAFE
 			},
 		},
 		{
@@ -238,7 +257,17 @@ func TestMySQL_ShapeBucketExtractor_Table(t *testing.T) {
 			scope:    mysqlShapeBucketScope{inOpenTest: false},
 			wantData: true,
 			wantSlots: []wantSlot{
-				{class: integrations.ShapeBucketSlotUnsafe, wantUnsafe: true}, // LastInsertID between tests = UNSAFE cursor (09:59 #1/#4)
+				{class: integrations.ShapeBucketSlotUUID, wantUnsafe: true}, // LastInsertID between tests keeps SlotUUID; index marks posUnsafe
+			},
+		},
+		{
+			name:     "write_bare_ok_colon_session_token_non_tok_col",
+			mock:     mkShapeBucketQueryMock("ws1", fmt.Sprintf("INSERT INTO sp_sess (cache_key, day) VALUES ('sess:%s', '2026-12-25')", recUUID), "shop", "app", 0, "", ts),
+			scope:    mysqlShapeBucketScope{inOpenTest: false},
+			wantData: false,
+			wantSlots: []wantSlot{
+				{class: integrations.ShapeBucketSlotUnsafe, wantUnsafe: true}, // sess:<uuid> with ':' is Unsafe even on cache_key
+				{class: integrations.ShapeBucketSlotDate, wantUnsafe: true},
 			},
 		},
 		{
@@ -324,7 +353,7 @@ func TestMySQL_ShapeBucketExtractor_Table(t *testing.T) {
 
 			// Verify end-to-end inside integrations.ShapeBucketIndex so built-in
 			// safety downgrades (redaction, UUID/data) match expectations.
-			idx, _, err := integrations.GetOrBuildShapeBucketIndex(context.Background(), newShapeBucketKeepDb(), integrations.ShapeBucketConfig{
+			idx, _, err := integrations.GetOrBuildShapeBucketIndex(context.Background(), newShapeBucketKeepDbWithOpen(tc.scope.inOpenTest), integrations.ShapeBucketConfig{
 				Kind:    models.MySQL,
 				IsWrite: models.ClassifyOutsideCall(tc.mock) == models.OutsideCallWrite,
 				Shape:   "test:" + tc.name,
@@ -644,6 +673,87 @@ func TestMySQL_ShapeBucketIndex_EndToEndSemantics(t *testing.T) {
 		oldDateSlots, _, _ := extractMySQLShapeBucketLive(oldDateLiveReq, "", -1, dc, true, sc.scope)
 		if res := odIdx.Query(oldDateSlots, integrations.ShapeBucketQueryOpts{Now: liveNow, LoginHash: loginH}); res.UseSlowPath || len(res.Candidates) == 0 {
 			t.Fatalf("new UUID + 2019 date (%s) index should hand candidates to MySQL judge, got %+v", sc.name, res)
+		}
+	}
+}
+
+// TestMySQL_ShapeBucketIndex_R2BlockerRegressions verifies the R2 blocker
+// closures: commented SQL normalization, narrow vs coarse winKeys viewTag
+// isolation, redacted/proven-mask Undecided handling, and dated UUID+amount
+// Plain refusal in 0 candidate loads.
+func TestMySQL_ShapeBucketIndex_R2BlockerRegressions(t *testing.T) {
+	ts := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	dc := &wire.DecodeContext{Database: "shop", Username: "app"}
+	loginH := mysqlShapeBucketLoginHash("shop", "app")
+
+	// 1. Commented SQL matches uncommented shape key and extracts identically.
+	mComment := mkShapeBucketQueryMock("cm1", "/* traceparent=00-abc */ SELECT val FROM users WHERE id = 1 AND day = '2026-12-25'", "shop", "app", 0, "r1", ts)
+	mPlain := mkShapeBucketQueryMock("cm2", "SELECT val FROM users WHERE id = 2 AND day = '2026-12-25'", "shop", "app", 0, "r2", ts)
+	k1, ok1 := mysqlShapeBucketKeyForRec(mComment, false)
+	k2, ok2 := mysqlShapeBucketKeyForRec(mPlain, false)
+	if !ok1 || !ok2 || k1 != k2 {
+		t.Fatalf("commented vs plain shape keys must match: k1=%q (%v) k2=%q (%v)", k1, ok1, k2, ok2)
+	}
+	extC := extractMySQLShapeBucketRec(mComment, mysqlShapeBucketScope{})
+	if extC.Undecided || len(extC.Slots) != 2 {
+		t.Fatalf("commented SQL must extract cleanly, got Undecided=%v len=%d", extC.Undecided, len(extC.Slots))
+	}
+
+	// 2. Narrow vs coarse mysqlWinKeys yield distinct viewTag suffixes.
+	tNarrow := mysqlShapeBucketWinKeysTag([]string{"Q\x00SELECT..."})
+	tCoarse := mysqlShapeBucketWinKeysTag([]string{"QC\x00SELECT..."})
+	if tNarrow == "" || tCoarse == "" || tNarrow == tCoarse {
+		t.Fatalf("winKeys tags must be non-empty and distinct: narrow=%q coarse=%q", tNarrow, tCoarse)
+	}
+
+	// 3. Proven PII mask / redacted_places mock returns Undecided.
+	mMask := mkShapeBucketQueryMock("mk1", "SELECT val FROM users WHERE id = 1 AND day = '2026-12-25'", "shop", "app", 0, "r1", ts)
+	mMask.Spec.Metadata["proven_masks"] = "true"
+	if !extractMySQLShapeBucketRec(mMask, mysqlShapeBucketScope{}).Undecided {
+		t.Fatalf("mock with proven_masks must extract Undecided=true")
+	}
+
+	// 4. Dated INSERT INTO log(id, made, amount, mail): new UUID + today +
+	//    new integer amount returns NeverRecorded (0 candidate loads).
+	recs := []*models.Mock{
+		mkShapeBucketQueryMock("lg-1", "INSERT INTO log (id, made, amount, mail) VALUES ('11111111-1111-4111-8111-000000000001', '2026-12-25', 101, 'alice@example.com')", "shop", "app", 0, "", ts),
+		mkShapeBucketQueryMock("lg-2", "INSERT INTO log (id, made, amount, mail) VALUES ('11111111-1111-4111-8111-000000000002', '2026-12-25', 102, 'bob@example.com')", "shop", "app", 0, "", ts),
+	}
+	for _, openTest := range []bool{false, true} {
+		scope := mysqlShapeBucketScope{inOpenTest: openTest}
+		idx, _, err := integrations.GetOrBuildShapeBucketIndex(context.Background(), newShapeBucketKeepDbWithOpen(openTest), integrations.ShapeBucketConfig{
+			Kind:    models.MySQL,
+			IsWrite: true,
+			Shape:   fmt.Sprintf("q:log-amount-%v", openTest),
+			Stream: func(_ context.Context, visit func(m *models.Mock) bool) error {
+				for _, m := range recs {
+					if !visit(m) {
+						break
+					}
+				}
+				return nil
+			},
+			Extract: func(m *models.Mock) integrations.ShapeBucketExtracted {
+				return extractMySQLShapeBucketRec(m, scope)
+			},
+		})
+		if err != nil || idx == nil || !idx.Complete {
+			t.Fatalf("build log-amount index (open=%v): idx=%v err=%v", openTest, idx, err)
+		}
+		liveNewAmt := mysql.Request{
+			PacketBundle: mysql.PacketBundle{
+				Header:  &mysql.PacketInfo{Type: comQuery},
+				Message: &mysql.QueryPacket{Command: 0x03, Query: "INSERT INTO log (id, made, amount, mail) VALUES ('99999999-9999-4999-8999-000000000099', '2026-12-26', 99999, 'alice@example.com')"},
+			},
+		}
+		slots, _, ok := extractMySQLShapeBucketLive(liveNewAmt, "", -1, dc, true, scope)
+		if !ok {
+			t.Fatalf("extract live new amount failed")
+		}
+		res := idx.Query(slots, integrations.ShapeBucketQueryOpts{Now: liveNow, LoginHash: loginH})
+		if !res.NeverRecorded || len(res.Candidates) != 0 {
+			t.Fatalf("open=%v: new amount beside UUID+date must be NeverRecorded with 0 candidates, got %+v", openTest, res)
 		}
 	}
 }

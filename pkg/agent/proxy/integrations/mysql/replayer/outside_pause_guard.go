@@ -2159,7 +2159,7 @@ func decideMySQLOutsidePauseMock(
 			// list-order change (never unverified numbers, names, or text).
 			if !dec.AnswersHasData {
 				repeatAllowed := mysqlAllNoDataOutsideDiffsAllowed(repDiffs)
-				if inOpenTest {
+				if inOpenTest && !isWrite {
 					repeatAllowed = mysqlAllOpenTestOutsideDiffsAllowed(repDiffs)
 				}
 				if repeatAllowed && mysqlAllSameCanonicalNoDataAnswer(group) {

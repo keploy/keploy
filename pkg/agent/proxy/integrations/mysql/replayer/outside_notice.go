@@ -1403,7 +1403,7 @@ func (c *mysqlSessionShapeCache) dropAll() {
 // pool on every miss. The snapshot belongs strictly to openTestName (never
 // shared across tests) and is dropped on AtViewEnd and WhenRestaged.
 func getMySQLSessionShapeSnapshot(db integrations.MockMemDb, openTestName string) *mysqlOutsideSnapshot {
-	if db == nil || openTestName == "" {
+	if db == nil || openTestName == "" || integrations.OwnRepeat(db) {
 		return nil
 	}
 	gen, hasGen := integrations.SharedGenerationOf(db, models.MySQL)
