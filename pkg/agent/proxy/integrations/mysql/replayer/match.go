@@ -7981,6 +7981,14 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 		if req.Header.Type != sCOM_STMT_PREP && !outsideWriteClaimed && !outsideFilterReadPicked {
 			markMySQLOutsideChangedUsed(mockDb, matchedMock.Name)
 		}
+		if !isMockReplay && matchedMock != nil && matchedMock.Name != "" {
+			if len(mysqlWinKeys) > 0 {
+				_ = integrations.AdmitWindowMock(mockDb, matchedMock)
+			}
+			if dbUsed := integrations.ServingIn(ctx, mockDb); dbUsed != nil {
+				_ = dbUsed.MarkMockAsUsed(*matchedMock)
+			}
+		}
 	} else if !reclaimed && foreignUserShadowMatch {
 		if ctx != nil && ctx.Err() != nil {
 			return nil, false, nil, ctx.Err()

@@ -401,14 +401,12 @@ func classifyMySQLShapeBucketSlot(
 		slot.Class = integrations.ShapeBucketSlotUUID
 		return slot
 	}
-	// Calendar-unit integers (YEAR/MONTH/DAY/QUARTER/WEEK predicates) and
-	// English weekday names on reads may move across days and must never
-	// fast-reject before outside_pause_guard checks the weekday against today.
-	// Writes with weekday names stay Plain so new weekday writes refuse.
-	if isMySQLPlainNonDateInt(trimmed) && mysqlPlainIntSlotMayBeCalendarUnit(sqlText, isExec, slotIdx, trimmed, trimmed) {
-		slot.Class = integrations.ShapeBucketSlotUnsafe
-		return slot
-	}
+	// Calendar-unit integers (YEAR/MONTH/DAY/QUARTER/WEEK/weekday predicates)
+	// stay ShapeBucketSlotPlain so ShapeBucketIndex marks them posUnsafe via
+	// SafeDifferentBucketKey while keeping posPreferNumber hashes on reads
+	// (exact value tried first) and posExactOnly hashes on writes (absent
+	// weekday writes refused in O(1) via ProbeSlotValuePresence).
+	// English weekday names on reads stay Unsafe; writes stay Plain.
 	if !isWrite && isMySQLWeekdayName(trimmed) {
 		slot.Class = integrations.ShapeBucketSlotUnsafe
 		return slot
@@ -1417,14 +1415,50 @@ func mysqlRunShapeBucketQuery(
 		return mysqlShapeBucketResult{outcome: mysqlShapeBucketNarrowed, candidates: out}
 	}
 	if res.GiantBucket {
+		var calReadSlots []int
+		var compoundReadSlots []int
+		hasCalWeekdayNameSlot := false
 		if !isWrite {
 			for p, sl := range liveSlots {
 				if idx.PosDroppedForSize(p) {
 					return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 				}
-				if (sl.Class == integrations.ShapeBucketSlotUnsafe || idx.PosUnsafe(p)) &&
-					!mysqlGiantReadSlotIsCalendarOrBootUUID(req, liveSQL, liveParams, p, sl, atAppStart) {
-					return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
+				if sl.Class == integrations.ShapeBucketSlotUnsafe || idx.PosUnsafe(p) {
+					if mysqlSlotValueIsListOrCompound(strings.TrimSpace(sl.Value)) {
+						compoundReadSlots = append(compoundReadSlots, p)
+						continue
+					}
+					if !mysqlGiantReadSlotIsCalendarOrBootUUID(req, liveSQL, liveParams, p, sl, atAppStart) {
+						return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
+					}
+					if mysqlGiantReadSlotIsCalendar(req, liveSQL, liveParams, p, sl) {
+						calReadSlots = append(calReadSlots, p)
+						if isMySQLWeekdayName(strings.TrimSpace(sl.Value)) {
+							hasCalWeekdayNameSlot = true
+						}
+					}
+				}
+			}
+		}
+		if !isWrite && len(compoundReadSlots) > 0 {
+			if !bigShapeNoWalk || !idx.Complete || idx.Truncated || streamFn == nil {
+				return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
+			}
+			return mysqlRunCompoundJSONReadBatchedFallback(
+				ctx, mockDb, idx, shapeKey, tag, now, appZone, loginHash,
+				scope, liveSlots, compoundReadSlots, streamFn, hasRedaction, hydrateOne,
+			)
+		}
+		if isWrite && !atAppStart && bigShapeNoWalk {
+			// Writes with a new weekday (number or English weekday name,
+			// fitting or misfitting) are always refused by dynamicval. Check
+			// ProbeSlotValuePresence in O(1) before scanning the giant bucket.
+			if pres := idx.ProbeSlotValuePresence(liveSlots, qOpts); pres.Usable {
+				for p, st := range pres.States {
+					if st == integrations.ShapeBucketSlotPresenceAbsent && p < len(liveSlots) &&
+						mysqlWriteSlotIsHardRefusalWeekday(liveSlots[p]) {
+						return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}
+					}
 				}
 			}
 		}
@@ -1467,6 +1501,7 @@ func mysqlRunShapeBucketQuery(
 		}
 		var picked *models.Mock
 		var served *models.Mock
+		var seenCalWeekdayNames map[string]struct{}
 		skippedLaterPause := 0
 		sawCandidate := false
 		allowAnyPause := false
@@ -1502,6 +1537,12 @@ func mysqlRunShapeBucketQuery(
 			}
 			sawCandidate = true
 			if !isWrite {
+				if len(calReadSlots) > 0 {
+					recEx := extractMySQLShapeBucketRec(m, scope)
+					if !mysqlGiantReadCalendarSlotsFit(recEx.Slots, liveSlots, calReadSlots, m, baseOpts, &seenCalWeekdayNames) {
+						return integrations.ShapeBucketClaimSkipCaller, nil
+					}
+				}
 				picked = m
 				return integrations.ShapeBucketClaimWonKeepUnspent, nil
 			}
@@ -1579,7 +1620,8 @@ func mysqlRunShapeBucketQuery(
 			if !claimRes.Won && claimErr == nil && picked == nil &&
 				(claimRes.Outcome == integrations.ShapeBucketClaimOutcomeAllSpent ||
 					claimRes.Outcome == integrations.ShapeBucketClaimOutcomeNoCandidates ||
-					claimRes.Outcome == integrations.ShapeBucketClaimOutcomeSkippedAll) {
+					claimRes.Outcome == integrations.ShapeBucketClaimOutcomeSkippedAll ||
+					(outside && hasCurPause && len(calReadSlots) > 0 && claimRes.Outcome == integrations.ShapeBucketClaimOutcomeWindowEnded)) {
 				// Present pause has no unspent matching read left: wrap once to
 				// the front in recorded order as a repeatable read.
 				allowAnyPause = true
@@ -1637,6 +1679,12 @@ func mysqlRunShapeBucketQuery(
 			return mysqlShapeBucketResult{outcome: mysqlShapeBucketNarrowed, candidates: []*models.Mock{picked}}
 		}
 		if claimRes.Outcome == integrations.ShapeBucketClaimOutcomeWindowEnded {
+			// For mixed English weekday names (not indexed by posPreferNumber),
+			// fall back to the slow path if multiple distinct weekday names were
+			// observed in the window so a later weekday block is never missed.
+			if !isWrite && hasCalWeekdayNameSlot && len(seenCalWeekdayNames) >= 2 {
+				return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
+			}
 			// WindowEnded is never NeverRecorded: decide immediately as 3.13.23
 			// without walking the rest of the big shape.
 			if bigShapeNoWalk {
@@ -2064,20 +2112,16 @@ func tryMySQLShapeBucketGiant(
 	return mysqlRunShapeBucketQuery(ctx, logger, mockDb, gate, req, liveSQL, liveParams, decodeCtx, isWrite, outside, opts.openTestName, opts.outsideSecondLook, opts.outsideSecondLookEval, subKind, viewTag, streamFn, streamResidentFn, hydrateOne)
 }
 
-func mysqlGiantReadSlotIsCalendarOrBootUUID(
+func mysqlGiantReadSlotIsCalendar(
 	req mysql.Request,
 	liveSQL string,
 	liveParams int,
 	slotIdx int,
 	sl integrations.ShapeBucketSlot,
-	atAppStart bool,
 ) bool {
 	v := strings.TrimSpace(sl.Value)
 	if v == "" {
 		return false
-	}
-	if atAppStart && (looksLikeMySQLUUID36(v) || looksLikeMySQLRawBinary16(v)) {
-		return true
 	}
 	if isMySQLWeekdayName(v) {
 		return true
@@ -2100,6 +2144,450 @@ func mysqlGiantReadSlotIsCalendarOrBootUUID(
 	}
 	if nParams >= 0 {
 		return mysqlPlainIntSlotMayBeCalendarUnit(liveSQL, false, slotIdx-nParams, v, v)
+	}
+	return false
+}
+
+func mysqlGiantReadSlotIsCalendarOrBootUUID(
+	req mysql.Request,
+	liveSQL string,
+	liveParams int,
+	slotIdx int,
+	sl integrations.ShapeBucketSlot,
+	atAppStart bool,
+) bool {
+	v := strings.TrimSpace(sl.Value)
+	if v == "" {
+		return false
+	}
+	if atAppStart && (looksLikeMySQLUUID36(v) || looksLikeMySQLRawBinary16(v)) {
+		return true
+	}
+	return mysqlGiantReadSlotIsCalendar(req, liveSQL, liveParams, slotIdx, sl)
+}
+
+func mysqlGiantReadCalendarSlotsFit(
+	recSlots []integrations.ShapeBucketSlot,
+	liveSlots []integrations.ShapeBucketSlot,
+	calReadSlots []int,
+	m *models.Mock,
+	baseOpts dynamicval.Options,
+	seenWeekdayNames *map[string]struct{},
+) bool {
+	if len(recSlots) != len(liveSlots) {
+		return false
+	}
+	for _, p := range calReadSlots {
+		if p < 0 || p >= len(liveSlots) {
+			continue
+		}
+		rv := strings.TrimSpace(recSlots[p].Value)
+		lv := strings.TrimSpace(liveSlots[p].Value)
+		if isMySQLWeekdayName(lv) && rv != "" {
+			if *seenWeekdayNames == nil {
+				*seenWeekdayNames = make(map[string]struct{}, 7)
+			}
+			(*seenWeekdayNames)[strings.ToLower(rv)] = struct{}{}
+		}
+		if strings.EqualFold(rv, lv) {
+			continue
+		}
+		if rv == "" || lv == "" {
+			return false
+		}
+		recAt := models.PlaceOf(m)
+		if recAt.IsZero() || baseOpts.Now.IsZero() {
+			return false
+		}
+		cOpts := baseOpts
+		cOpts.RecordedAt = recAt
+		cOpts.FieldName = liveSlots[p].FieldName
+		cOpts.ClockZonePinReadOnly = true
+		v, _, _ := dynamicval.MatchFieldValueVerdict(cOpts.FieldName, rv, lv, cOpts)
+		if v != dynamicval.VerdictAppMinted {
+			return false
+		}
+	}
+	return true
+}
+
+func mysqlWriteSlotIsHardRefusalWeekday(sl integrations.ShapeBucketSlot) bool {
+	if sl.IsNullOrAbsent {
+		return false
+	}
+	v := strings.TrimSpace(sl.Value)
+	if v == "" {
+		return false
+	}
+	if isMySQLWeekdayName(v) {
+		return true
+	}
+	if !isMySQLPlainNonDateInt(v) || len(v) > 2 {
+		return false
+	}
+	return mysqlColNameIsWeekday(sl.FieldName)
+}
+
+func mysqlExtractCompoundSlotString(m *models.Mock, slotIdx int) (string, bool) {
+	if m == nil || slotIdx < 0 || len(m.Spec.MySQLRequests) == 0 {
+		return "", false
+	}
+	req := m.Spec.MySQLRequests[0]
+	if req.Header == nil {
+		return "", false
+	}
+	switch req.Header.Type {
+	case comQuery:
+		qp, _ := req.Message.(*mysql.QueryPacket)
+		if qp == nil || qp.Query == "" {
+			return "", false
+		}
+		ls := extractQueryShape(qp.Query)
+		if ls == nil || !ls.ok || slotIdx >= len(ls.literals) {
+			return "", false
+		}
+		return strings.TrimSpace(unquoteSQLLiteral(ls.literals[slotIdx])), true
+	case comStmtExecute:
+		ep, _ := req.Message.(*mysql.StmtExecutePacket)
+		if ep == nil {
+			return "", false
+		}
+		params := executeOwnParameters(ep, -1)
+		if slotIdx < len(params) {
+			raw, isNull, _, ok := mysqlExtractParamSlotRaw(params[slotIdx])
+			if !ok || isNull {
+				return "", false
+			}
+			return strings.TrimSpace(raw), true
+		}
+		recSQL := strings.TrimSpace(req.StoredQuery())
+		if recSQL != "" {
+			if ls := extractQueryShape(recSQL); ls != nil && ls.ok {
+				litIdx := slotIdx - len(params)
+				if litIdx >= 0 && litIdx < len(ls.literals) {
+					return strings.TrimSpace(unquoteSQLLiteral(ls.literals[litIdx])), true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+func mysqlRunCompoundJSONReadBatchedFallback(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	idx *integrations.ShapeBucketIndex,
+	shapeKey string,
+	viewTag string,
+	now time.Time,
+	appZone *time.Location,
+	liveLogin uint64,
+	scope mysqlShapeBucketScope,
+	liveSlots []integrations.ShapeBucketSlot,
+	compoundSlots []int,
+	streamFn func(bctx context.Context, shapeKey string, hasRedaction bool, visit func(m *models.Mock) bool) error,
+	hasRedaction bool,
+	hydrateOne func(name string) *models.Mock,
+) mysqlShapeBucketResult {
+	_ = idx
+	_ = scope
+	type liveJSONUUIDReq struct {
+		slotIdx int
+		key     string
+		uuid    string
+	}
+	var liveReqs []liveJSONUUIDReq
+	for _, p := range compoundSlots {
+		if p < 0 || p >= len(liveSlots) {
+			continue
+		}
+		if k, u, ok := mysqlExtractJSONTopLevelIdentityUUID(strings.TrimSpace(liveSlots[p].Value)); ok {
+			liveReqs = append(liveReqs, liveJSONUUIDReq{slotIdx: p, key: k, uuid: u})
+		}
+	}
+	if len(liveReqs) == 0 {
+		return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
+	}
+
+	primary := liveReqs[0]
+	batchedStream := func(bctx context.Context, visit func(m *models.Mock) bool) error {
+		return streamFn(bctx, shapeKey, hasRedaction, visit)
+	}
+
+	// Each caller's matchFn is invoked sequentially by the single leader
+	// goroutine for every streamed recording. Track whether >= 2 distinct
+	// UUIDs appear in the cohort so a single-UUID cohort still surfaces one
+	// candidate to the full matcher instead of refusing.
+	matchedCount := 0
+	const capCandidates = 64
+	firstMismatchName := ""
+	firstMismatchUUID := ""
+	sawMultiUUID := false
+	matchFn := func(m *models.Mock) bool {
+		if m == nil || matchedCount >= capCandidates {
+			return false
+		}
+		if liveLogin != 0 {
+			recDB, recUser := mysqlRecordedDBAndUser(m)
+			if mh := mysqlShapeBucketLoginHash(recDB, recUser); mh != 0 && mh != liveLogin {
+				return false
+			}
+		}
+		if len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 {
+			matchedCount++
+			return true
+		}
+		rawSlot, okSlot := mysqlExtractCompoundSlotString(m, primary.slotIdx)
+		if !okSlot {
+			matchedCount++
+			return true
+		}
+		_, recU, okU := mysqlExtractJSONTopLevelIdentityUUIDForKey(rawSlot, primary.key)
+		if !okU || recU == "" {
+			matchedCount++
+			return true
+		}
+		if strings.EqualFold(recU, primary.uuid) {
+			matchedCount++
+			return true
+		}
+		if firstMismatchUUID == "" {
+			firstMismatchUUID = recU
+			firstMismatchName = m.Name
+		} else if !strings.EqualFold(recU, firstMismatchUUID) {
+			sawMultiUUID = true
+		}
+		return false
+	}
+
+	batchRes, err := integrations.RunShapeBucketBatchedFallback(
+		ctx, mockDb, models.MySQL, shapeKey, viewTag+":jsonread",
+		[32]byte{}, now, appZone, nil, batchedStream, matchFn,
+	)
+	if err != nil {
+		return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
+	}
+	if batchRes.NothingThere {
+		if !sawMultiUUID && firstMismatchName != "" && hydrateOne != nil {
+			if m := hydrateOne(firstMismatchName); m != nil {
+				return mysqlShapeBucketResult{outcome: mysqlShapeBucketNarrowed, candidates: []*models.Mock{m}}
+			}
+			return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
+		}
+		return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}
+	}
+	if len(batchRes.CandidateNames) == 0 || hydrateOne == nil {
+		return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
+	}
+	out := make([]*models.Mock, 0, len(batchRes.CandidateNames))
+	for _, name := range batchRes.CandidateNames {
+		if name == "" {
+			continue
+		}
+		m := hydrateOne(name)
+		if m == nil {
+			return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
+		}
+		out = append(out, m)
+	}
+	if len(out) == 0 {
+		return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
+	}
+	return mysqlShapeBucketResult{outcome: mysqlShapeBucketNarrowed, candidates: out}
+}
+
+func isMySQLUnsafeJSONUUIDKey(key string) bool {
+	if key == "" {
+		return true
+	}
+	if dynamicval.IsCorrelationHeader(key) ||
+		dynamicval.IsOpaqueTokenFieldName(key) ||
+		dynamicval.IsCredentialFieldName(key) ||
+		dynamicval.IsDeniedDigestFieldName(key) {
+		return true
+	}
+	low := strings.ToLower(strings.TrimSpace(key))
+	switch low {
+	case "nonce", "trace", "trace_id", "traceid", "span", "span_id", "spanid",
+		"request_id", "requestid", "req_id", "reqid",
+		"correlation_id", "correlationid", "idempotency_key", "idempotencykey",
+		"session_id", "sessionid", "sid", "token":
+		return true
+	}
+	return false
+}
+
+// mysqlExtractJSONTopLevelIdentityUUID scans top-level "key":"value" pairs of a
+// JSON object without allocating a map/slice tree, returning the first non-unsafe
+// key whose string value is a 36-char UUID.
+func mysqlExtractJSONTopLevelIdentityUUID(s string) (string, string, bool) {
+	return mysqlExtractJSONTopLevelIdentityUUIDForKey(s, "")
+}
+
+func mysqlExtractJSONTopLevelIdentityUUIDForKey(s, wantKey string) (string, string, bool) {
+	n := len(s)
+	if n < 44 || s[0] != '{' || s[n-1] != '}' {
+		return "", "", false
+	}
+	skipWS := func(i int) int {
+		for i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n') {
+			i++
+		}
+		return i
+	}
+	readStr := func(i int) (string, int, bool) {
+		if i >= n || s[i] != '"' {
+			return "", i, false
+		}
+		start := i + 1
+		i++
+		for i < n {
+			c := s[i]
+			if c == '\\' {
+				i += 2
+				continue
+			}
+			if c == '"' {
+				return s[start:i], i + 1, true
+			}
+			i++
+		}
+		return "", i, false
+	}
+	skipVal := func(i int) (int, bool) {
+		i = skipWS(i)
+		if i >= n {
+			return i, false
+		}
+		switch s[i] {
+		case '"':
+			_, next, ok := readStr(i)
+			return next, ok
+		case '{', '[':
+			depth := 0
+			inStr := false
+			for i < n {
+				c := s[i]
+				if inStr {
+					if c == '\\' {
+						i += 2
+						continue
+					}
+					if c == '"' {
+						inStr = false
+					}
+					i++
+					continue
+				}
+				switch c {
+				case '"':
+					inStr = true
+				case '{', '[':
+					depth++
+				case '}', ']':
+					depth--
+					if depth == 0 {
+						return i + 1, true
+					}
+				}
+				i++
+			}
+			return i, false
+		default:
+			for i < n && s[i] != ',' && s[i] != '}' && s[i] != ' ' && s[i] != '\t' && s[i] != '\r' && s[i] != '\n' {
+				i++
+			}
+			return i, true
+		}
+	}
+
+	i := 1
+	for i < n {
+		i = skipWS(i)
+		if i >= n || s[i] == '}' {
+			return "", "", false
+		}
+		if s[i] == ',' {
+			i++
+			continue
+		}
+		k, next, ok := readStr(i)
+		if !ok {
+			return "", "", false
+		}
+		i = skipWS(next)
+		if i >= n || s[i] != ':' {
+			return "", "", false
+		}
+		i = skipWS(i + 1)
+		if i < n && s[i] == '"' {
+			v, afterV, okV := readStr(i)
+			if !okV {
+				return "", "", false
+			}
+			if (wantKey == "" || k == wantKey) && !isMySQLUnsafeJSONUUIDKey(k) && looksLikeMySQLUUID36(v) {
+				return k, v, true
+			}
+			i = afterV
+			continue
+		}
+		afterV, okV := skipVal(i)
+		if !okV {
+			return "", "", false
+		}
+		i = afterV
+	}
+	return "", "", false
+}
+
+func mysqlColNameIsWeekday(col string) bool {
+	if col == "" {
+		return false
+	}
+	low := strings.ToLower(strings.TrimSpace(col))
+	if idx := strings.LastIndexAny(low, ".` "); idx >= 0 && idx+1 < len(low) {
+		low = low[idx+1:]
+	}
+	low = strings.Trim(low, "`\"'")
+	if low == "day_of_week" || low == "dayofweek" || low == "weekday" ||
+		low == "dow" || low == "isodow" || low == "wday" ||
+		low == "day_of_week_iso" || low == "weekday_iso" || low == "dow_iso" {
+		return true
+	}
+	// Check whole-word tokens for prefixed weekday columns (e.g. run_dow, event_weekday).
+	var words []string
+	n := len(col)
+	for i := 0; i < n; {
+		for i < n && !((col[i] >= 'a' && col[i] <= 'z') || (col[i] >= 'A' && col[i] <= 'Z')) {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		j := i + 1
+		for j < n && (col[j] >= 'a' && col[j] <= 'z') {
+			j++
+		}
+		if j == i+1 && col[i] >= 'A' && col[i] <= 'Z' {
+			for j < n && (col[j] >= 'A' && col[j] <= 'Z') {
+				if j+1 < n && col[j+1] >= 'a' && col[j+1] <= 'z' {
+					break
+				}
+				j++
+			}
+		}
+		words = append(words, strings.ToLower(col[i:j]))
+		i = j
+	}
+	for k, w := range words {
+		switch w {
+		case "weekday", "dayofweek", "dow", "isodow", "wday":
+			return true
+		case "day":
+			if k+2 < len(words) && words[k+1] == "of" && words[k+2] == "week" {
+				return true
+			}
+		}
 	}
 	return false
 }

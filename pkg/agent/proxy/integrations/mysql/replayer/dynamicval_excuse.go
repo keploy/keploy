@@ -1245,10 +1245,14 @@ func mysqlStoreIsWorkerScope(mockDb integrations.MockMemDb, name string) bool {
 }
 
 func isMySQLOutsideMockUsed(mockDb integrations.MockMemDb, mockName string) bool {
+	return isMySQLOutsideMockUsedOpt(mockDb, mockName, false)
+}
+
+func isMySQLOutsideMockUsedOpt(mockDb integrations.MockMemDb, mockName string, ignoreStoreOutsideUsed bool) bool {
 	if mockDb == nil || mockName == "" {
 		return false
 	}
-	if mysqlStoreOutsideUsed(mockDb, mockName) {
+	if !ignoreStoreOutsideUsed && mysqlStoreOutsideUsed(mockDb, mockName) {
 		return true
 	}
 	// For ServeExactWorker recordings, the store's outside-pool markers plus
@@ -1308,10 +1312,14 @@ func isMySQLOutsideMockUsed(mockDb integrations.MockMemDb, mockName string) bool
 // claimMySQLOutsideMock atomically claims mockName for an outside-test changed
 // write so two concurrent outside connections never serve the same recording.
 func claimMySQLOutsideMock(mockDb integrations.MockMemDb, mockName string) bool {
+	return claimMySQLOutsideMockOpt(mockDb, mockName, false)
+}
+
+func claimMySQLOutsideMockOpt(mockDb integrations.MockMemDb, mockName string, allowStoreOutsideUsed bool) bool {
 	if mockDb == nil || mockName == "" || isProbeMockDb(mockDb) {
 		return true
 	}
-	if mysqlStoreOutsideUsed(mockDb, mockName) {
+	if !allowStoreOutsideUsed && mysqlStoreOutsideUsed(mockDb, mockName) {
 		return false
 	}
 	target := unwrapMySQLRootMockDb(mockDb)

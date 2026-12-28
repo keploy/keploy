@@ -3156,6 +3156,7 @@ func pickExcusedMySQLMockWithOpts(
 						continue
 					}
 					if !isWrite && !markedNoise && isOutsideCand && tracker.outsideGuardKind() != dynamicval.KindTimestamp &&
+						!isMySQLAtAppStart(mockDb) &&
 						!mysqlReadOnlyDiffersInFilterWithRowKey(req, m, sqlText) &&
 						mysqlOutsideNonTimeReadHasMultipleDistinctRecordedValues(origEvalCands, req, sqlText) {
 						continue

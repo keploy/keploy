@@ -1311,13 +1311,14 @@ func tryMySQLInTestExactGapWrite(
 		if !isConsumablePerTestMock(m) {
 			continue
 		}
-		if !isMySQLOutsideChangedUsed(mockDb, m.Name) && !ownConsumedByOtherConn {
+		changedUsed := isMySQLOutsideChangedUsed(mockDb, m.Name)
+		if !changedUsed && !ownConsumedByOtherConn {
 			continue
 		}
 		if mysqlOutsideWriteBelongsToAnyTest(mockDb, m) {
 			continue
 		}
-		if isMySQLOutsideMockUsed(mockDb, m.Name) {
+		if isMySQLOutsideMockUsedOpt(mockDb, m.Name, changedUsed) {
 			continue
 		}
 		if !mysqlMockMatchesLiveWHO(mockDb, m, decodeCtx) {
@@ -1334,8 +1335,13 @@ func tryMySQLInTestExactGapWrite(
 		if err != nil || hm == nil || len(hm.Spec.MySQLResponses) == 0 {
 			continue
 		}
-		if !claimMySQLOutsideMock(mockDb, m.Name) {
+		if !claimMySQLOutsideMockOpt(mockDb, m.Name, changedUsed) {
 			continue
+		}
+		if hm.Name != "" {
+			if dbUsed := integrations.ServingIn(ctx, mockDb); dbUsed != nil {
+				_ = dbUsed.MarkMockAsUsed(*hm)
+			}
 		}
 		return bindPreparedStmtResponse(logger, logger != nil && logger.Core().Enabled(zap.DebugLevel), req, &hm.Spec.MySQLResponses[0], decodeCtx), true
 	}
