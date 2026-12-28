@@ -5047,6 +5047,9 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 							if respErr != nil {
 								return false, nil, nil, false, respErr
 							}
+							if dbUsed := integrations.ServingIn(ctx, mockDb); dbUsed != nil {
+								_ = dbUsed.MarkMockAsUsed(*exactMock)
+							}
 							noteServedAs(how, false, false)
 							return true, served, nil, false, nil
 						}
@@ -5096,6 +5099,13 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 									continue
 								}
 							} else if exactOrServing && !inOpenOutsideWritePass1 {
+								if own != nil && own(m) && !integrations.IsOutsideEveryTestRecording(mockDb, m) {
+									recPath, _ := recordedStrictURL(m)
+									if httpOwnCoarsePathCouldMatch(recPath, input.url.Path) {
+										filtered = append(filtered, m)
+										continue
+									}
+								}
 								clockOnly := !isHTTPDataFreeWrite(input, m)
 								allowed := false
 								if hasAppOrClock && !clockOnly {
@@ -5174,13 +5184,22 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 			}
 			if len(fallbackPool) > 0 {
 				if receipt := h.selectOutsideChangedWriteReceiptFallback(ctx, input, liveDest, mockDb, strictN, fallbackPool); receipt != nil {
+					if dbUsed := integrations.ServingIn(ctx, mockDb); dbUsed != nil {
+						_ = dbUsed.MarkMockAsUsed(*receipt)
+					}
 					noteServedAs(how, false, false)
 					return true, h.renderOutsidePickedMock(input, receipt), nil, false, nil
 				}
 				if ruleAPicked := h.selectOutsideRuleASecondLook(ctx, input, liveDest, mockDb, strictN, fallbackPool, userBodyNoise); ruleAPicked != nil {
 					noteServedAs(how, false, false)
-					if how != nil && !isOutsideCallInGap(mockDb) && len(fallbackPool) > 1 && requestHasClockDateOrTime(input) && !isHTTPDataFreeWrite(input, ruleAPicked) {
+					nonConsuming := !isOutsideCallInGap(mockDb) && len(fallbackPool) > 1 && requestHasClockDateOrTime(input) && !isHTTPDataFreeWrite(input, ruleAPicked)
+					if how != nil && nonConsuming {
 						how.nonConsumingRuleA = true
+					}
+					if !nonConsuming {
+						if dbUsed := integrations.ServingIn(ctx, mockDb); dbUsed != nil {
+							_ = dbUsed.MarkMockAsUsed(*ruleAPicked)
+						}
 					}
 					return true, ruleAPicked, nil, false, nil
 				}
@@ -5722,6 +5741,13 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 						continue
 					}
 				} else if exactOrServing && !inOpenOutsideWrite {
+					if own != nil && own(m) && !integrations.IsOutsideEveryTestRecording(mockDb, m) {
+						recPath, _ := recordedStrictURL(m)
+						if httpOwnCoarsePathCouldMatch(recPath, input.url.Path) {
+							filtered = append(filtered, m)
+							continue
+						}
+					}
 					clockOnly := !isHTTPDataFreeWrite(input, m)
 					allowed := false
 					if hasAppOrClock && !clockOnly {
@@ -5805,6 +5831,9 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 						}
 					}
 				}
+				if dbUsed := integrations.ServingIn(ctx, mockDb); dbUsed != nil {
+					_ = dbUsed.MarkMockAsUsed(*receipt)
+				}
 				return true, h.renderOutsidePickedMock(input, receipt), nil, false, nil
 			}
 			if ruleAPicked := h.selectOutsideRuleASecondLook(ctx, input, liveDest, mockDb, strictN, rawOutsideCands, userBodyNoise); ruleAPicked != nil {
@@ -5817,6 +5846,11 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 						if claimedMock, claimed, cErr := h.claim(ctx, ruleAPicked, mockDb, detected, nil); cErr == nil && claimed && claimedMock != nil {
 							return true, claimedMock, nil, false, nil
 						}
+					}
+				}
+				if !nonConsuming {
+					if dbUsed := integrations.ServingIn(ctx, mockDb); dbUsed != nil {
+						_ = dbUsed.MarkMockAsUsed(*ruleAPicked)
 					}
 				}
 				return true, ruleAPicked, nil, false, nil

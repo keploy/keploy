@@ -522,7 +522,7 @@ func (h *HTTP) httpOutsideWriteDiffsForMock(
 		return nil, 0, false
 	}
 	if allDiffsAreNonEntityEphemeral(maskedDiffs) {
-		if !integrations.OutsideTestView(mockDb) && !isTrackerAheadStore(mockDb) && hasOpenExactTest(mockDb) && integrations.InBackground(mockDb, m.Name) && !isHTTPDataFreeResp(m) {
+		if !isReadOnlyHTTPInput(input) && !integrations.OutsideTestView(mockDb) && !isTrackerAheadStore(mockDb) && hasOpenExactTest(mockDb) && integrations.InBackground(mockDb, m.Name) && !isHTTPDataFreeResp(m) {
 			return nil, 0, false
 		}
 		return nil, 0, true
@@ -667,8 +667,10 @@ func (h *HTTP) httpOutsideWriteDiffsForMock(
 		if !inGap && len(cands) > 1 && cand.hasTimeDiff && !allNonClockDiffsAreSeqCounter(maskedDiffs) {
 			return nil, 0, false
 		}
-		if !isReadOnlyHTTPInput(input) && len(m.Spec.Correlations) == 0 && responseEchoesNonClockRecordedDiffValue(mockDb, m, maskedDiffs) {
-			return nil, 0, false
+		if !isReadOnlyHTTPInput(input) && len(m.Spec.Correlations) == 0 {
+			if ((inGap || len(cands) > 1) && responseEchoesNonClockRecordedDiffValue(mockDb, m, maskedDiffs)) || responseEchoesAppMintedDiffValue(mockDb, m, maskedDiffs) {
+				return nil, 0, false
+			}
 		}
 		// Do not drop unused/unclear write recordings before
 		// DecideOutsideChangedCall; let the shared pause function decide
@@ -677,6 +679,16 @@ func (h *HTTP) httpOutsideWriteDiffsForMock(
 		return []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictUnclear}}, len(maskedDiffs), true
 	}
 	if isReadOnlyHTTPInput(input) {
+		if liveDateSig := liveReadDateSignature(input); liveDateSig != "" {
+			if st := servedInReplayFor(mockDb); st != nil {
+				if prevSig, okSig := st.servedDateSigOf(m.Name); okSig && prevSig != "" && prevSig != liveDateSig {
+					if !st.wasServedByLookalike(m.Name) || cand.hasClockMismatch || !cand.exactTZTimeDiffs ||
+						!allTimePairsNearClock(cand, recAt, now, 31*24*time.Hour) {
+						return nil, 0, false
+					}
+				}
+			}
+		}
 		if hasClockDateDiff(mockDb, m, maskedDiffs) && hasNonClockNonEphemeralReadDiff(mockDb, m, maskedDiffs) {
 			return nil, 0, false
 		}
@@ -2284,6 +2296,11 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 					}
 				}
 			}
+			if isReadOnlyHTTPInput(input) && len(orderedShape) > 0 {
+				if fb := h.pickHTTPOutsideChangedReadFallback(mockDb, input, orderedShape, servedTracker, oneLoginTr, nil, false); fb != nil {
+					return integrations.OutsidePauseServe, fb, true
+				}
+			}
 		}
 		return integrations.OutsidePauseAsToday, nil, false
 	}
@@ -3251,6 +3268,16 @@ func (h *HTTP) outsideDiffsAllowedForReadInGapWithMemoOpt(
 	cand, ok := evalCandidateDynamicDiffs(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, opts, dynamicBindingSnapshot{})
 	if cand.hasClockMismatch {
 		return false
+	}
+	if liveDateSig := liveReadDateSignature(input); liveDateSig != "" {
+		if st := servedInReplayFor(mockDb); st != nil {
+			if prevSig, okSig := st.servedDateSigOf(m.Name); okSig && prevSig != "" && prevSig != liveDateSig {
+				if !st.wasServedByLookalike(m.Name) || cand.hasClockMismatch || !cand.exactTZTimeDiffs ||
+					!allTimePairsNearClock(cand, recAt, opts.Now, 31*24*time.Hour) {
+					return false
+				}
+			}
+		}
 	}
 	// A read carrying BOTH a changed date/time AND a changed non-clock,
 	// non-ephemeral value (e.g. a new UUID alongside a new date) must be

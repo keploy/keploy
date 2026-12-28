@@ -773,6 +773,11 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					if (exactForCall || (httpStoreExactMatching(db) && outsideForCall && (!integrations.ExactServing(db) || integrations.RecordedWindowScheduleOf(db) != nil))) && !ok && err == nil && (diag == nil || (diag.answered == nil && diag.variable == nil && !diag.outsidePauseRefused)) && !integrations.LearnEnded(db) && !integrations.MockReplaySession(db) && (!provenswitch.On() || integrations.ExactServing(db) || integrations.RecordedWindowScheduleOf(db) != nil) && h.isHTTPOutsideTestAnyMode(db, mockDb) {
 						strictN := h.newStrictNoiseFor(pCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db)
 						if picked := h.selectOutsideRuleASecondLookFromStore(pCtx, input, liveDestination(pCtx, input), db, strictN, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic); picked != nil {
+							if isOutsideCallInGap(db) {
+								if dbUsed := integrations.ServingIn(pCtx, db); dbUsed != nil {
+									_ = dbUsed.MarkMockAsUsed(*picked)
+								}
+							}
 							ok, stub, diag = true, picked, nil
 						}
 					}
@@ -955,6 +960,11 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 						if (exactForCall || (httpStoreExactMatching(db) && outsideForCall && (!integrations.ExactServing(db) || integrations.RecordedWindowScheduleOf(db) != nil))) && !ok && err == nil && (diag == nil || (diag.answered == nil && diag.variable == nil && !diag.outsidePauseRefused)) && !integrations.LearnEnded(db) && !integrations.MockReplaySession(db) && (!provenswitch.On() || integrations.ExactServing(db) || integrations.RecordedWindowScheduleOf(db) != nil) && h.isHTTPOutsideTestAnyMode(db, mockDb) {
 							strictN := h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db)
 							if picked := h.selectOutsideRuleASecondLookFromStore(reqCtx, input, liveDestination(reqCtx, input), db, strictN, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic); picked != nil {
+								if isOutsideCallInGap(db) {
+									if dbUsed := integrations.ServingIn(reqCtx, db); dbUsed != nil {
+										_ = dbUsed.MarkMockAsUsed(*picked)
+									}
+								}
 								ok, stub, diag = true, picked, nil
 							}
 						}

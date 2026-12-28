@@ -159,7 +159,7 @@ func httpWriteDiffDisallowed(
 	diffs []strictField,
 	shapeDataFree bool,
 ) bool {
-	if len(diffs) == 0 || m == nil || isReadOnlyHTTPInput(input) {
+	if len(diffs) == 0 || m == nil || isReadOnlyHTTPInput(input) || httpExactMatchingSuppressed(mockDb) {
 		return false
 	}
 	if !hasOutsideGuardPhaseInfo(mockDb) {
@@ -184,7 +184,7 @@ func httpWriteDiffDisallowedForOutsideBare(
 	m *models.Mock,
 	diffs []strictField,
 ) bool {
-	if len(diffs) == 0 || m == nil || isReadOnlyHTTPInput(input) {
+	if len(diffs) == 0 || m == nil || isReadOnlyHTTPInput(input) || httpExactMatchingSuppressed(mockDb) {
 		return false
 	}
 	if !integrations.IsOutsideEveryTestRecording(mockDb, m) {
@@ -237,15 +237,24 @@ func httpWriteDiffDisallowedCore(
 			for i := range rSegs {
 				rSeg := strings.TrimSpace(rSegs[i])
 				lSeg := strings.TrimSpace(lSegs[i])
-				if rSeg == lSeg || rSeg == "" || lSeg == "" {
+				if rSeg == lSeg {
+					continue
+				}
+				if rSeg == "" || lSeg == "" {
+					if bareReceipt {
+						return true
+					}
+					hasUnadmittedOther = true
+					continue
+				}
+				if !bareReceipt && len(rSeg) >= 6 && len(lSeg) >= 6 && !fieldOpts.RecordedAt.IsZero() &&
+					(dynamicval.MatchTimestamp(rSeg, lSeg, fieldOpts) || isClockDateOrTimePair(rSeg, fieldOpts.RecordedAt, lSeg, fieldOpts.Now)) {
+					hasMovedClock = true
 					continue
 				}
 				if dynamicval.AdmitBareReceiptWriteDiffWithOptions(fieldName, rSeg, lSeg, fieldOpts) ||
 					isEmbeddedDatedTextSameNonDatePair(rSeg, recAt, lSeg, opts.Now) ||
 					(!isClockDateOrTimeToken(rSeg) && !isClockDateOrTimeToken(lSeg) && isDatedTextAllowedPair(rSeg, recAt, lSeg, opts.Now)) {
-					if !bareReceipt && len(rSeg) >= 6 && len(lSeg) >= 6 && !fieldOpts.RecordedAt.IsZero() && dynamicval.MatchTimestamp(rSeg, lSeg, fieldOpts) {
-						hasMovedClock = true
-					}
 					continue
 				}
 				if bareReceipt {
@@ -262,10 +271,12 @@ func httpWriteDiffDisallowedCore(
 				continue
 			}
 			if recRaw != "" && liveRaw != "" {
+				if !bareReceipt && len(recRaw) >= 6 && len(liveRaw) >= 6 && !fieldOpts.RecordedAt.IsZero() &&
+					(dynamicval.MatchTimestamp(recRaw, liveRaw, fieldOpts) || isClockDateOrTimePair(recRaw, fieldOpts.RecordedAt, liveRaw, fieldOpts.Now)) {
+					hasMovedClock = true
+					continue
+				}
 				if dynamicval.AdmitBareReceiptWriteDiffWithOptions(fieldName, recRaw, liveRaw, fieldOpts) {
-					if !bareReceipt && len(recRaw) >= 6 && len(liveRaw) >= 6 && !fieldOpts.RecordedAt.IsZero() && dynamicval.MatchTimestamp(recRaw, liveRaw, fieldOpts) {
-						hasMovedClock = true
-					}
 					continue
 				}
 			}
@@ -280,15 +291,21 @@ func httpWriteDiffDisallowedCore(
 		if bareReceipt && ((f.diff.Kind != "" && f.diff.Kind != models.DiffKindValueChanged) || rec == "" || live == "") {
 			return true
 		}
-		if rec == "" || live == "" || rec == live {
+		if rec == live {
+			continue
+		}
+		if rec == "" || live == "" {
+			hasUnadmittedOther = true
+			continue
+		}
+		if !bareReceipt && len(rec) >= 6 && len(live) >= 6 && !fieldOpts.RecordedAt.IsZero() &&
+			(dynamicval.MatchTimestamp(rec, live, fieldOpts) || isClockDateOrTimePair(rec, fieldOpts.RecordedAt, live, fieldOpts.Now)) {
+			hasMovedClock = true
 			continue
 		}
 		if dynamicval.AdmitBareReceiptWriteDiffWithOptions(fieldName, rec, live, fieldOpts) ||
 			isEmbeddedDatedTextSameNonDatePair(rec, recAt, live, opts.Now) ||
 			(!isClockDateOrTimeToken(rec) && !isClockDateOrTimeToken(live) && isDatedTextAllowedPair(rec, recAt, live, opts.Now)) {
-			if !bareReceipt && len(rec) >= 6 && len(live) >= 6 && !fieldOpts.RecordedAt.IsZero() && dynamicval.MatchTimestamp(rec, live, fieldOpts) {
-				hasMovedClock = true
-			}
 			continue
 		}
 		if bareReceipt {
@@ -1565,7 +1582,7 @@ func (h *HTTP) selectOutsideRuleASecondLookOpt(
 						continue
 					}
 				} else if len(m.Spec.Correlations) == 0 {
-					if diffs := strictDiff(ctx, input, live, m, n); responseEchoesNonClockRecordedDiffValue(mockDb, m, diffs) {
+					if diffs := strictDiff(ctx, input, live, m, n); (isOutsideCallInGap(mockDb) && responseEchoesNonClockRecordedDiffValue(mockDb, m, diffs)) || responseEchoesAppMintedDiffValue(mockDb, m, diffs) {
 						continue
 					}
 				}

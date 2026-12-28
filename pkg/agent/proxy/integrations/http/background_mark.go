@@ -237,6 +237,9 @@ func (h *HTTP) tryHTTPOutsideLockRenewalWrap(
 	if err != nil || wrapped == nil {
 		return nil, false
 	}
+	if dbUsed := integrations.ServingIn(ctx, mockDb); dbUsed != nil {
+		_ = dbUsed.MarkMockAsUsed(*wrapMock)
+	}
 	return wrapped, true
 }
 

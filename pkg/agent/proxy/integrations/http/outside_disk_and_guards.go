@@ -200,6 +200,63 @@ func responseEchoesNonClockRecordedDiffValue(mockDb integrations.MockMemDb, m *m
 	return false
 }
 
+// responseEchoesAppMintedDiffValue reports whether m's recorded response body
+// repeats any differing non-clock app-minted ID (UUID, ULID, ObjectID, or
+// 16+/32-hex identifier) in diffs. Used on single startup recordings so
+// non-correlated echoed-UUID writes stay refused while plain business words or
+// amounts on single startup recordings remain answered on restart.
+func responseEchoesAppMintedDiffValue(mockDb integrations.MockMemDb, m *models.Mock, diffs []strictField) bool {
+	if m == nil || len(diffs) == 0 {
+		return false
+	}
+	resp := httpRespOf(m)
+	if resp == nil {
+		return false
+	}
+	body := resp.EffectiveBody()
+	if body == "" {
+		return false
+	}
+	isEchoedID := func(v string) bool {
+		return isUUID36(v) || isAppMintedIDToken(v) || segmentHasEmbeddedAppMintedID(v)
+	}
+	for _, f := range diffs {
+		single := []strictField{f}
+		if isOutsideCounterFieldPath(f.diff.Path) || allDiffsAreNonEntityEphemeral(single) {
+			continue
+		}
+		if f.diff.Path == "path" {
+			rSegs := strings.Split(strings.Trim(strings.TrimSpace(unquoteStrictDiffVal(f.diff.Expected)), "/"), "/")
+			lSegs := strings.Split(strings.Trim(strings.TrimSpace(unquoteStrictDiffVal(f.diff.Actual)), "/"), "/")
+			for i := 0; i < len(rSegs); i++ {
+				rSeg := strings.TrimSpace(rSegs[i])
+				if len(rSeg) < 16 {
+					continue
+				}
+				lSeg := ""
+				if i < len(lSegs) {
+					lSeg = strings.TrimSpace(lSegs[i])
+				}
+				if rSeg == lSeg {
+					continue
+				}
+				if isEchoedID(rSeg) && strings.Contains(body, rSeg) {
+					return true
+				}
+			}
+			continue
+		}
+		rec := strings.TrimSpace(unquoteStrictDiffVal(f.diff.Expected))
+		if len(rec) < 16 {
+			continue
+		}
+		if isEchoedID(rec) && strings.Contains(body, rec) {
+			return true
+		}
+	}
+	return false
+}
+
 // hasNonClockNonEphemeralReadDiff reports whether diffs contain at least one
 // differing non-clock, non-counter, non-ephemeral value (checking URL path
 // segment-by-segment so a moved date segment beside an ephemeral header or
@@ -1806,7 +1863,19 @@ func (h *HTTP) allowOutsideChangedValueForMockWithPoolAndDataFree(
 	dataFree := isHTTPDataFreeWrite(input, m) || shapeDataFree
 	inGap := isOutsideCallInGap(mockDb)
 	if isReadOnlyHTTPInput(input) || isReadOnlyHTTPMock(m) {
-		return h.outsideDiffsAllowedForReadInGapWithMemo(ctx, mockDb, input, live, m, n, pool, readMemo)
+		if inGap {
+			return h.outsideDiffsAllowedForReadInGapWithMemo(ctx, mockDb, input, live, m, n, pool, readMemo)
+		}
+		if diffs := strictDiff(ctx, input, live, m, n); hasClockDateDiff(mockDb, m, diffs) && hasNonClockNonEphemeralReadDiff(mockDb, m, diffs) {
+			return false
+		}
+		if h.outsideDiffsAllowedForReadInGapWithMemo(ctx, mockDb, input, live, m, n, pool, readMemo) {
+			return true
+		}
+		return h.allowOutsideChangedValueForMockPrechecked(
+			ctx, mockDb, input, live, m, n, servedTracker, h.oneLoginCITrackerFor(mockDb),
+			inGap, enforceSingleValueRule, false, false, readMemo,
+		)
 	}
 	if diffs := strictDiff(ctx, input, live, m, n); httpWriteDiffDisallowed(ctx, mockDb, input, m, diffs, shapeDataFree) {
 		return false

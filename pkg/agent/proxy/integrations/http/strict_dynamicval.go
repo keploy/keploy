@@ -1593,6 +1593,33 @@ func liveReadHeadersEqual(live stdhttp.Header, rec map[string]string, n strictNo
 			return false
 		}
 	}
+	// Identity and tenant headers (excluded from liveNorm above so refreshed
+	// same-caller JWTs/SigV4 tokens still pass) must still match on stable
+	// caller identity or verbatim value unless explicitly marked noise.
+	recID := make(map[string]string, 2)
+	for k, v := range rec {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if !isColdCacheIdentityHeader(lk) || (n.header != nil && n.header[lk]) {
+			continue
+		}
+		recID[lk] = v
+	}
+	var liveID stdhttp.Header
+	for k, vs := range live {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if !isColdCacheIdentityHeader(lk) || (n.header != nil && n.header[lk]) {
+			continue
+		}
+		if liveID == nil {
+			liveID = make(stdhttp.Header, 2)
+		}
+		liveID[k] = vs
+	}
+	if len(recID) > 0 || len(liveID) > 0 {
+		if !coldCacheCredentialHeadersEqual(recID, liveID) {
+			return false
+		}
+	}
 	return true
 }
 
@@ -3823,15 +3850,25 @@ func (h *HTTP) strictDynamicValServeModeCore(
 		// Identity equality (non-clock fields all equal, then highest
 		// equalLeaves) MUST rank before unserved preference so an unserved
 		// neighbor UUID never steals a call from a served recording of the
-		// caller's own UUID.
-		var clockOnlyFits []*models.Mock
+		// caller's own UUID. Skip clockOnlyFits when measured-count candidates
+		// are present so an accidental equal count never jumps recorded order.
+		anyMeasured := false
 		for _, m := range fits {
-			if m != nil && !candByMock[m].hasNonDateOrTimeDiff {
-				clockOnlyFits = append(clockOnlyFits, m)
+			if m != nil && candByMock[m].allUnclearMeasured {
+				anyMeasured = true
+				break
 			}
 		}
-		if len(clockOnlyFits) > 0 && len(clockOnlyFits) < len(fits) {
-			fits = clockOnlyFits
+		if !anyMeasured {
+			var clockOnlyFits []*models.Mock
+			for _, m := range fits {
+				if m != nil && !candByMock[m].hasNonDateOrTimeDiff {
+					clockOnlyFits = append(clockOnlyFits, m)
+				}
+			}
+			if len(clockOnlyFits) > 0 && len(clockOnlyFits) < len(fits) {
+				fits = clockOnlyFits
+			}
 		}
 		if len(fits) > 1 {
 			maxEqual := candByMock[fits[0]].equalLeaves
@@ -4048,6 +4085,9 @@ func (h *HTTP) strictDynamicValServeModeCore(
 	if !provenswitch.On() && !integrations.ExactServing(mockDb) &&
 		(maskedBodySignIn || (isReadOnlyHTTPMock(picked) && !mockHasDifferingLoginHeader(input, picked, n))) {
 		claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
+		if pickedCand, okCand := candByMock[picked]; okCand && len(pickedCand.pairs) > 0 {
+			claimCtx = context.WithValue(claimCtx, idVariedKey{}, true)
+		}
 	}
 	var genBefore uint64
 	var hasGenBefore bool
@@ -6759,9 +6799,9 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 	if recVal == liveVal {
 		return true
 	}
-	if !opts.MockReplay && recVal != "" && liveVal != "" && !isHTTPBucketUnsafeFieldName(fieldPath) {
+	if !opts.MockReplay && recVal != "" && liveVal != "" {
 		bound, conflict := bindings.lookup(recVal, liveVal)
-		if conflict {
+		if conflict && !(isBucketRepeatableRead(s.ctx) && isHTTPBucketUnsafeFieldName(fieldPath)) {
 			return s.refuse(refuseDynamicValDifferent, fieldPath)
 		}
 		if bindings.hasLive(liveVal) {
@@ -8869,8 +8909,8 @@ func (s *dynamicEvalState) shouldEvalSlashValueWhole(fieldPath, recVal, liveVal 
 		strings.HasPrefix(liveVal, "http://") || strings.HasPrefix(liveVal, "https://") {
 		return true
 	}
-	if !opts.MockReplay && recVal != "" && liveVal != "" && !isHTTPBucketUnsafeFieldName(fieldPath) {
-		if bound, conflict := bindings.lookup(recVal, liveVal); bound || conflict {
+	if !opts.MockReplay && recVal != "" && liveVal != "" {
+		if bound, conflict := bindings.lookup(recVal, liveVal); bound || (conflict && !(isBucketRepeatableRead(s.ctx) && isHTTPBucketUnsafeFieldName(fieldPath))) {
 			return true
 		}
 	}
