@@ -9605,8 +9605,17 @@ func (r *Replayer) EnvRewrites() []models.EnvRewrite {
 	return *p
 }
 
+// addProtobufText puts in res the test's protobuf bodies as text, for its
+// report. tc is the test case as sent, live the answer as reported.
+func (r *Replayer) addProtobufText(res *models.Result, tc *models.TestCase, live *models.HTTPResp) {
+	if res != nil { // nil only while a panic of the matcher's passes
+		res.ProtobufText = httpMatcher.ProtobufText(&tc.HTTPReq, &tc.HTTPResp, live)
+	}
+}
+
 // compareHTTPResp is CompareHTTPResp with the matcher's options added.
-func (r *Replayer) compareHTTPResp(tc *models.TestCase, actualResponse *models.HTTPResp, testSetID string, emitFailureLogs bool, opts ...httpMatcher.MatchOption) (bool, *models.Result) {
+func (r *Replayer) compareHTTPResp(tc *models.TestCase, actualResponse *models.HTTPResp, testSetID string, emitFailureLogs bool, opts ...httpMatcher.MatchOption) (_ bool, res *models.Result) {
+	defer func() { r.addProtobufText(res, tc, actualResponse) }()
 	// The matcher's lines, a failure's diff with both bodies among them, on
 	// the run's console alone (Replayer.console), none without one.
 	baseOpts := []httpMatcher.MatchOption{r.autoHeaderNoiseOpt(), httpMatcher.WithConsole(r.console)}
@@ -9633,7 +9642,8 @@ func (r *Replayer) compareHTTPResp(tc *models.TestCase, actualResponse *models.H
 	return pass, result
 }
 
-func (r *Replayer) compareHTTPRespForReplay(tc *models.TestCase, actualResponse *models.HTTPResp, testSetID string, emitFailureLogs bool, opts ...httpMatcher.MatchOption) (bool, *models.Result) {
+func (r *Replayer) compareHTTPRespForReplay(tc *models.TestCase, actualResponse *models.HTTPResp, testSetID string, emitFailureLogs bool, opts ...httpMatcher.MatchOption) (_ bool, res *models.Result) {
+	defer func() { r.addProtobufText(res, tc, actualResponse) }()
 	// On the run's console alone, as compareHTTPResp's.
 	baseOpts := []httpMatcher.MatchOption{r.autoHeaderNoiseOpt(), httpMatcher.WithConsole(r.console)}
 	if rw := r.EnvRewrites(); len(rw) > 0 {
