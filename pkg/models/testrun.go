@@ -1,6 +1,7 @@
 package models
 
 import (
+	"cmp"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -1603,6 +1604,10 @@ type Result struct {
 	// the verdict is always the field-number comparison. Nil for HTTP and for
 	// a run given no protos at all.
 	GrpcDecode *GrpcDecodeInfo `json:"grpc_decode,omitempty" bson:"grpc_decode,omitempty" yaml:"grpc_decode,omitempty"`
+	// ProtobufText is an HTTP test's protobuf bodies as text: their bytes are
+	// not UTF-8, so a report sent as JSON cannot show them. Display only. Nil
+	// when no body has a text.
+	ProtobufText *ProtobufText `json:"protobuf_text,omitempty" bson:"protobuf_text,omitempty" yaml:"protobuf_text,omitempty"`
 	// DepResult carries per-test DEPENDENCY assertions: ONE ROW PER OUTGOING
 	// DEPENDENCY THAT WENT MISSING — a call the recording says this test
 	// exercised that was NOT observed during the test's window
@@ -1758,6 +1763,45 @@ type BodyResult struct {
 	// written for every test, HTTP ones too, they may name no field of this
 	// message at all. In-process only.
 	UnplacedNoise []string `json:"-" bson:"-" yaml:"-"`
+}
+
+// ProtobufText is an HTTP test's protobuf bodies written by field number
+// (protoscope: `1: {"cart-42"}`), as a gRPC message is. A body that has none is
+// "": it is no protobuf message, is too large, or lost bytes when recorded. It
+// holds the bodies' values, so it is masked and cut wherever they are.
+type ProtobufText struct {
+	Request  string `json:"request,omitempty" bson:"request,omitempty" yaml:"request,omitempty"`
+	Expected string `json:"expected,omitempty" bson:"expected,omitempty" yaml:"expected,omitempty"`
+	Actual   string `json:"actual,omitempty" bson:"actual,omitempty" yaml:"actual,omitempty"`
+}
+
+// Map is t with f applied to each of its texts, nil for nil.
+func (t *ProtobufText) Map(f func(string) string) *ProtobufText {
+	if t == nil {
+		return nil
+	}
+	return &ProtobufText{Request: f(t.Request), Expected: f(t.Expected), Actual: f(t.Actual)}
+}
+
+// WithProtobufText is r as a report shows it, each protobuf body that has a
+// text by that text. r itself is not changed.
+func (r TestResult) WithProtobufText() TestResult {
+	t := r.Result.ProtobufText
+	if t == nil {
+		return r
+	}
+	if t.Request != "" {
+		r.Req.Body, r.Req.BodyRaw, r.Req.BodyUndecoded = t.Request, nil, false
+	}
+	if t.Actual != "" {
+		r.Res.Body, r.Res.BodyRaw, r.Res.BodyUndecoded = t.Actual, nil, false
+	}
+	if len(r.Result.BodyResult) > 0 {
+		r.Result.BodyResult = slices.Clone(r.Result.BodyResult)
+		row := &r.Result.BodyResult[0]
+		row.Expected, row.Actual = cmp.Or(t.Expected, row.Expected), cmp.Or(t.Actual, row.Actual)
+	}
+	return r
 }
 
 // FieldDiff names the fields of a protobuf body that differ from the

@@ -356,7 +356,9 @@ func (m *mockService) compareGRPCCase(tc *models.TestCase, actual *models.GrpcRe
 func (m *mockService) compareCase(tc *models.TestCase, actual *models.HTTPResp) (bool, *models.Result) {
 	tc = m.withRunIDs(tc)
 	noise := httpMatcher.AddEndpointNoise(m.config.Test.GlobalNoise.Global, m.config.Test.GlobalNoise.Endpoints, tc)
-	return httpMatcher.Match(tc, actual, noise, m.config.Test.IgnoreOrdering, m.config.Test.CompareAll, m.logger, false, httpMatcher.WithAutoHeaderNoise(true))
+	pass, res := httpMatcher.Match(tc, actual, noise, m.config.Test.IgnoreOrdering, m.config.Test.CompareAll, m.logger, false, httpMatcher.WithAutoHeaderNoise(true))
+	res.ProtobufText = httpMatcher.ProtobufText(&tc.HTTPReq, &tc.HTTPResp, actual)
+	return pass, res
 }
 
 // recordedCases loads the cases each flow recorded, keyed by flow, in recorded order.

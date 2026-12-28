@@ -80,3 +80,44 @@ func TestUnpackedElementsReadBackAsTheirBytes(t *testing.T) {
 		}
 	}
 }
+
+// Each field gets a line of its own, however the message was written, and the
+// text still reads as the same message.
+func TestIndent(t *testing.T) {
+	encode := func(text string) string {
+		b, err := protoscope.NewScanner(text).Exec()
+		if err != nil {
+			t.Fatalf("%q: %v", text, err)
+		}
+		return string(b)
+	}
+	for in, want := range map[string]string{
+		`1: {"cart-42"} 2: 200`: "1: {\"cart-42\"}\n2: 200",
+		`2: {1: {"ITEM-9"} 2: {1: 7 2: {"deep"}}} 2: {1: 8} 3: 9.5`: "2: {\n  1: {\"ITEM-9\"}\n  2: {\n    1: 7\n    2: {\"deep\"}\n  }\n}\n2: {\n  1: 8\n}\n3: 9.5  # 0x4023000000000000i64",
+		`1: {"a } in { text"} 2: {1: {"3: {"} 2: 1.5}`:              "1: {\"a } in { text\"}\n2: {\n  1: {\"3: {\"}\n  2: 1.5  # 0x3ff8000000000000i64\n}",
+		"1: {`ff00fe`} 2: {3: {`ff`} 4: {}} 5: {}":                  "1: {`ff00fe`}\n2: {\n  3: {`ff`}\n  4: {}\n}\n5: {}",
+		`1: !{2: 3 4: {"x"}} 2: 1`:                                  "1: !{\n  2: 3\n  4: {\"x\"}\n}\n2: 1",
+		`1: {"one\ntwo"}`:                                           `1: {"one\ntwo"}`,
+		"4: {`010203c801`}":                                         "4: {`010203c801`}",
+		``:                                                          "",
+	} {
+		raw := encode(in)
+		written, _ := Decode(raw)
+		for how, text := range map[string]string{"written": written, "canonicalized": CanonicalizeSame(written, true, Order{})} {
+			got := Indent(text)
+			if got != want {
+				t.Errorf("%s, %s:\n got %q\nwant %q", in, how, got, want)
+			}
+			if encode(got) != raw {
+				t.Errorf("%s, %s: %q is another message", in, how, got)
+			}
+		}
+	}
+
+	// Nested past what a message may be, the rest stays on one line: a line a
+	// level, each longer than the last, would be the body's length squared.
+	deep := Indent(strings.Repeat("1: {", 500) + "2: 3" + strings.Repeat("}", 500))
+	if lines := strings.Count(deep, "\n"); lines != 2*(MaxCanonDepth+1) {
+		t.Errorf("500 levels are %d lines, want %d", lines, 2*(MaxCanonDepth+1))
+	}
+}
