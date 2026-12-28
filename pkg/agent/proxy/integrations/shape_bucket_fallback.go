@@ -166,7 +166,7 @@ func RunShapeBucketSharedFallbackWithOpts[R any](
 			stats.FallbackPasses.Add(1)
 		}
 		res, err := run(ctx)
-		if err == nil && ctx != nil && ctx.Err() != nil {
+		if err == nil && isFallbackNothingThere(res, fbOpts.IsNothingThere) && ctx != nil && ctx.Err() != nil {
 			err = ctx.Err()
 		}
 		return res, false, err
@@ -257,10 +257,11 @@ func RunShapeBucketSharedFallbackWithOpts[R any](
 				stats.FallbackPasses.Add(1)
 			}
 			res, err = run(ctx)
-			if err == nil && ctx != nil && ctx.Err() != nil {
-				err = ctx.Err()
-			}
 			nothingThere := err == nil && isFallbackNothingThere(res, fbOpts.IsNothingThere)
+			if err == nil && nothingThere && ctx != nil && ctx.Err() != nil {
+				err = ctx.Err()
+				nothingThere = false
+			}
 			fc.mu.Lock()
 			if nothingThere {
 				call.sharedNothing = true

@@ -25,7 +25,10 @@ const (
 	shapeBucketPrefMaxTries        = 256
 )
 
-var errShapeBucketRankBuildFailed = errors.New("shape bucket rank build failed")
+var (
+	errShapeBucketRankBuildFailed = errors.New("shape bucket rank build failed")
+	errShapeBucketNotUsable       = errors.New("shape bucket partition not usable")
+)
 
 // ShapeBucketClaimStatus reports the outcome of a caller's tryClaim callback
 // in ClaimNextOrdered and ClaimNextOrderedDetailed.
@@ -599,28 +602,34 @@ func (idx *ShapeBucketIndex) ReleaseClaimed(recIdx uint32) {
 	st.notifyWaiters()
 }
 
-func (idx *ShapeBucketIndex) narrowBucketCandidates(liveSlots []ShapeBucketSlot, opts ShapeBucketQueryOpts) []uint32 {
+func (idx *ShapeBucketIndex) narrowBucketCandidates(liveSlots []ShapeBucketSlot, opts ShapeBucketQueryOpts) ([]uint32, bool) {
 	resolved := idx.resolveWholeSetCandidates(liveSlots, opts)
+	if resolved.uuidDroppedForSize {
+		return nil, true
+	}
 	if resolved.wholeSetEmpty {
-		return nil
+		return nil, false
 	}
 	if resolved.allRecs {
 		out := make([]uint32, idx.NumRecs)
 		for i := 0; i < idx.NumRecs; i++ {
 			out[i] = uint32(i)
 		}
-		return out
+		return out, false
 	}
 	out := make([]uint32, len(resolved.cands))
 	copy(out, resolved.cands)
-	return out
+	return out, false
 }
 
-func (idx *ShapeBucketIndex) buildBucketPartition(liveSlots []ShapeBucketSlot, opts ShapeBucketQueryOpts) *shapeBucketPartition {
-	cands := idx.narrowBucketCandidates(liveSlots, opts)
+func (idx *ShapeBucketIndex) buildBucketPartition(liveSlots []ShapeBucketSlot, opts ShapeBucketQueryOpts) (*shapeBucketPartition, bool) {
+	cands, notUsable := idx.narrowBucketCandidates(liveSlots, opts)
+	if notUsable {
+		return nil, true
+	}
 	part := &shapeBucketPartition{}
 	if len(cands) == 0 {
-		return part
+		return part, false
 	}
 
 	numDateSlots := len(idx.dateSlots)
@@ -769,7 +778,7 @@ func (idx *ShapeBucketIndex) buildBucketPartition(liveSlots []ShapeBucketSlot, o
 	}
 	est += int64(len(part.unknownLogin)+len(part.otherLogins)) * 8
 	part.estBytes = est
-	return part
+	return part, false
 }
 
 func (idx *ShapeBucketIndex) getOrBuildBucketPartition(
@@ -806,6 +815,9 @@ func (idx *ShapeBucketIndex) getOrBuildBucketPartition(
 			} else {
 				<-inFlight.done
 			}
+			if errors.Is(inFlight.err, errShapeBucketNotUsable) {
+				return nil, errShapeBucketNotUsable
+			}
 			if inFlight.entry != nil && inFlight.entry.partition != nil && inFlight.err == nil {
 				return inFlight.entry.partition, nil
 			}
@@ -835,7 +847,18 @@ func (idx *ShapeBucketIndex) getOrBuildBucketPartition(
 			if opts.Stats != nil {
 				opts.Stats.RankPasses.Add(1)
 			}
-			part := idx.buildBucketPartition(liveSlots, opts)
+			part, notUsable := idx.buildBucketPartition(liveSlots, opts)
+			if notUsable {
+				idx.rankMu.Lock()
+				if idx.rankInFlight[rk] == call {
+					delete(idx.rankInFlight, rk)
+				}
+				call.err = errShapeBucketNotUsable
+				published = true
+				idx.rankMu.Unlock()
+				close(call.done)
+				return
+			}
 			entry := &shapeBucketRankEntry{
 				partition: part,
 				estBytes:  part.estBytes,
@@ -859,6 +882,9 @@ func (idx *ShapeBucketIndex) getOrBuildBucketPartition(
 			idx.accountRankBytesDelta(entry.estBytes - evictedBytes)
 			close(call.done)
 		}()
+		if errors.Is(call.err, errShapeBucketNotUsable) {
+			return nil, errShapeBucketNotUsable
+		}
 		if published && call.entry != nil && call.entry.partition != nil {
 			return call.entry.partition, nil
 		}
@@ -1280,7 +1306,7 @@ func (idx *ShapeBucketIndex) forEachRecInTier(
 func (idx *ShapeBucketIndex) forEachRecInLeafGroups(
 	leaves []*shapeBucketLeafGroup,
 	st *shapeBucketIndexClaimState,
-	repeatable bool,
+	_ bool,
 	isSpent func(name string) bool,
 	visit func(ri uint32) bool,
 ) (sawAnyCandidate bool, sawUnspent bool) {
@@ -1290,7 +1316,7 @@ func (idx *ShapeBucketIndex) forEachRecInLeafGroups(
 	const maxConfirmedSpentProbes = 2
 	confirmedSpentProbes := 0
 	shouldSkipMarked := func(ri uint32) bool {
-		if repeatable || !st.isSpent(ri) {
+		if !st.isSpent(ri) {
 			return false
 		}
 		if isSpent == nil {
@@ -1313,13 +1339,10 @@ func (idx *ShapeBucketIndex) forEachRecInLeafGroups(
 			return false, false
 		}
 		sawAnyCandidate = true
-		start := 0
-		if !repeatable {
-			start = lg.firstUnspentPos(st)
-		}
+		start := lg.firstUnspentPos(st)
 		for pos := start; pos < len(lg.recIdxs); pos++ {
 			ri := lg.recIdxs[pos]
-			if !repeatable && st.isSpent(ri) {
+			if st.isSpent(ri) {
 				if next := lg.firstUnspentPos(st); next > pos {
 					pos = next - 1
 					continue
@@ -1342,10 +1365,7 @@ func (idx *ShapeBucketIndex) forEachRecInLeafGroups(
 			continue
 		}
 		sawAnyCandidate = true
-		pos := 0
-		if !repeatable {
-			pos = lg.firstUnspentPos(st)
-		}
+		pos := lg.firstUnspentPos(st)
 		if pos < len(lg.recIdxs) {
 			cursors = append(cursors, tierLeafCursor{recIdxs: lg.recIdxs, pos: pos})
 		}
@@ -1365,11 +1385,9 @@ func (idx *ShapeBucketIndex) forEachRecInLeafGroups(
 				}
 			}
 			cursors[bestIdx].pos++
-			if !repeatable {
-				for cursors[bestIdx].pos < len(cursors[bestIdx].recIdxs) &&
-					shouldSkipMarked(cursors[bestIdx].recIdxs[cursors[bestIdx].pos]) {
-					cursors[bestIdx].pos++
-				}
+			for cursors[bestIdx].pos < len(cursors[bestIdx].recIdxs) &&
+				shouldSkipMarked(cursors[bestIdx].recIdxs[cursors[bestIdx].pos]) {
+				cursors[bestIdx].pos++
 			}
 			if cursors[bestIdx].pos >= len(cursors[bestIdx].recIdxs) {
 				last := len(cursors) - 1
@@ -1393,11 +1411,9 @@ func (idx *ShapeBucketIndex) forEachRecInLeafGroups(
 		top := h[0]
 		ri := top.recIdxs[top.pos]
 		top.pos++
-		if !repeatable {
-			for top.pos < len(top.recIdxs) &&
-				shouldSkipMarked(top.recIdxs[top.pos]) {
-				top.pos++
-			}
+		for top.pos < len(top.recIdxs) &&
+			shouldSkipMarked(top.recIdxs[top.pos]) {
+			top.pos++
 		}
 		if top.pos < len(top.recIdxs) {
 			h[0] = top
@@ -1483,6 +1499,9 @@ func (idx *ShapeBucketIndex) ClaimNextOrderedDetailed(
 	}
 	part, err := idx.getOrBuildBucketPartition(ctx, bucketSig, liveSlots, opts)
 	if err != nil {
+		if errors.Is(err, errShapeBucketNotUsable) {
+			return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeNotUsable}, nil
+		}
 		return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeNotUsable}, err
 	}
 	if part == nil || len(part.leaves) == 0 {
@@ -1512,7 +1531,10 @@ func (idx *ShapeBucketIndex) ClaimNextOrderedDetailed(
 		}
 	}
 
-	// Repeatable reads take NO in-flight exclusivity and write NO spent marks.
+	// Repeatable reads take NO in-flight exclusivity and never mark winning
+	// recordings spent, but still start at cached firstUnspentPos and record
+	// already-spent entries discovered via isSpent / AlreadySpent so repeated
+	// calls do not re-query isSpent across long spent prefixes.
 	if claimOpts.RepeatableRead {
 		var (
 			sawAny      bool
@@ -1525,169 +1547,188 @@ func (idx *ShapeBucketIndex) ClaimNextOrderedDetailed(
 			looks       int
 		)
 		var triedPref map[uint32]struct{}
-		for i := 0; i < len(rankedLeaves); {
-			group := int(rankedLeaves[i].tierKey >> 4)
-			gEnd := i + 1
-			for gEnd < len(rankedLeaves) && int(rankedLeaves[gEnd].tierKey>>4) == group {
-				gEnd++
-			}
-			// Offer preferred unclear hits belonging to THIS (login, date, pause) group first.
-			if prefProj != nil {
-				tries := 0
-				for sub := i; sub < gEnd && tries < shapeBucketPrefMaxTries; {
+		for scanPass := 0; scanPass < 2; scanPass++ {
+			for i := 0; i < len(rankedLeaves); {
+				group := int(rankedLeaves[i].tierKey >> 4)
+				gEnd := i + 1
+				for gEnd < len(rankedLeaves) && int(rankedLeaves[gEnd].tierKey>>4) == group {
+					gEnd++
+				}
+				// Offer preferred unclear hits belonging to THIS (login, date, pause) group first.
+				if prefProj != nil {
+					tries := 0
+					for sub := i; sub < gEnd && tries < shapeBucketPrefMaxTries; {
+						tk := rankedLeaves[sub].tierKey
+						tierDateRank := unpackTierDateRank(tk)
+						subEnd := sub + 1
+						for subEnd < gEnd && rankedLeaves[subEnd].tierKey == tk {
+							subEnd++
+						}
+						prefLeaves := collectPrefLeaves(prefProj, rankedLeaves[sub:subEnd])
+						if len(prefLeaves) > 0 {
+							idx.reconcileLeafGroupsSpentHints(prefLeaves, st, isSpent)
+							tierAny, _ := idx.forEachRecInLeafGroups(prefLeaves, st, true, isSpent, func(ri uint32) bool {
+								if ctx != nil && ctx.Err() != nil {
+									callErr = ctx.Err()
+									return false
+								}
+								if claimOpts.MaxLooks > 0 && looks >= claimOpts.MaxLooks {
+									windowEnded = true
+									return false
+								}
+								name := idx.RecName(ri)
+								if isSpent != nil && name != "" && isSpent(name) {
+									st.markSpent(ri)
+									return true
+								}
+								if tries >= shapeBucketPrefMaxTries {
+									return false
+								}
+								tries++
+								if triedPref == nil {
+									triedPref = make(map[uint32]struct{}, 16)
+								}
+								triedPref[ri] = struct{}{}
+								meta := idx.recs[ri]
+								meta.DateRank = tierDateRank
+								status, cerr := tryClaim(ri, name, meta)
+								if cerr != nil {
+									callErr = cerr
+									return false
+								}
+								switch status {
+								case ShapeBucketClaimWon, ShapeBucketClaimWonKeepUnspent:
+									won = true
+									wonRI = ri
+									return false
+								case ShapeBucketClaimStop:
+									stopped = true
+									return false
+								case ShapeBucketClaimAlreadySpent:
+									st.markSpent(ri)
+									return true
+								default:
+									sawSkipped = true
+									looks++
+									if claimOpts.MaxLooks > 0 && looks >= claimOpts.MaxLooks {
+										windowEnded = true
+										return false
+									}
+									return true
+								}
+							})
+							if tierAny {
+								sawAny = true
+							}
+							if callErr != nil {
+								return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeBusy}, callErr
+							}
+							if won {
+								return ShapeBucketClaimResult{Won: true, RecIdx: wonRI, Outcome: ShapeBucketClaimOutcomeWon}, nil
+							}
+							if stopped {
+								return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeStopped}, nil
+							}
+							if windowEnded {
+								return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeWindowEnded}, nil
+							}
+						}
+						sub = subEnd
+					}
+				}
+				for sub := i; sub < gEnd; {
 					tk := rankedLeaves[sub].tierKey
 					tierDateRank := unpackTierDateRank(tk)
 					subEnd := sub + 1
 					for subEnd < gEnd && rankedLeaves[subEnd].tierKey == tk {
 						subEnd++
 					}
-					prefLeaves := collectPrefLeaves(prefProj, rankedLeaves[sub:subEnd])
-					if len(prefLeaves) > 0 {
-						tierAny, _ := idx.forEachRecInLeafGroups(prefLeaves, st, true, isSpent, func(ri uint32) bool {
-							if ctx != nil && ctx.Err() != nil {
-								callErr = ctx.Err()
-								return false
+					if isSpent != nil {
+						idx.reconcileTierSpentHints(part, st, rankedLeaves[sub:subEnd], isSpent)
+					}
+					tierAny, _ := idx.forEachRecInTier(part, st, rankedLeaves[sub:subEnd], true, isSpent, func(ri uint32) bool {
+						if ctx != nil && ctx.Err() != nil {
+							callErr = ctx.Err()
+							return false
+						}
+						if claimOpts.MaxLooks > 0 && looks >= claimOpts.MaxLooks {
+							windowEnded = true
+							return false
+						}
+						if triedPref != nil {
+							if _, done := triedPref[ri]; done {
+								return true
 							}
+						}
+						name := idx.RecName(ri)
+						if isSpent != nil && name != "" && isSpent(name) {
+							st.markSpent(ri)
+							return true
+						}
+						meta := idx.recs[ri]
+						meta.DateRank = tierDateRank
+						status, cerr := tryClaim(ri, name, meta)
+						if cerr != nil {
+							callErr = cerr
+							return false
+						}
+						switch status {
+						case ShapeBucketClaimWon, ShapeBucketClaimWonKeepUnspent:
+							won = true
+							wonRI = ri
+							return false
+						case ShapeBucketClaimStop:
+							stopped = true
+							return false
+						case ShapeBucketClaimAlreadySpent:
+							st.markSpent(ri)
+							return true
+						case ShapeBucketClaimSkipCaller:
+							sawSkipped = true
+							looks++
 							if claimOpts.MaxLooks > 0 && looks >= claimOpts.MaxLooks {
 								windowEnded = true
 								return false
 							}
-							name := idx.RecName(ri)
-							if isSpent != nil && name != "" && isSpent(name) {
-								return true
-							}
-							if tries >= shapeBucketPrefMaxTries {
+							return true
+						default:
+							sawSkipped = true
+							looks++
+							if claimOpts.MaxLooks > 0 && looks >= claimOpts.MaxLooks {
+								windowEnded = true
 								return false
 							}
-							tries++
-							if triedPref == nil {
-								triedPref = make(map[uint32]struct{}, 16)
-							}
-							triedPref[ri] = struct{}{}
-							meta := idx.recs[ri]
-							meta.DateRank = tierDateRank
-							status, cerr := tryClaim(ri, name, meta)
-							if cerr != nil {
-								callErr = cerr
-								return false
-							}
-							switch status {
-							case ShapeBucketClaimWon, ShapeBucketClaimWonKeepUnspent:
-								won = true
-								wonRI = ri
-								return false
-							case ShapeBucketClaimStop:
-								stopped = true
-								return false
-							case ShapeBucketClaimAlreadySpent:
-								return true
-							default:
-								sawSkipped = true
-								looks++
-								if claimOpts.MaxLooks > 0 && looks >= claimOpts.MaxLooks {
-									windowEnded = true
-									return false
-								}
-								return true
-							}
-						})
-						if tierAny {
-							sawAny = true
+							return true
 						}
-						if callErr != nil {
-							return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeBusy}, callErr
-						}
-						if won {
-							return ShapeBucketClaimResult{Won: true, RecIdx: wonRI, Outcome: ShapeBucketClaimOutcomeWon}, nil
-						}
-						if stopped {
-							return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeStopped}, nil
-						}
-						if windowEnded {
-							return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeWindowEnded}, nil
-						}
+					})
+					if tierAny {
+						sawAny = true
+					}
+					if callErr != nil {
+						return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeBusy}, callErr
+					}
+					if won {
+						return ShapeBucketClaimResult{Won: true, RecIdx: wonRI, Outcome: ShapeBucketClaimOutcomeWon}, nil
+					}
+					if stopped {
+						return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeStopped}, nil
+					}
+					if windowEnded {
+						return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeWindowEnded}, nil
 					}
 					sub = subEnd
 				}
+				i = gEnd
 			}
-			for sub := i; sub < gEnd; {
-				tk := rankedLeaves[sub].tierKey
-				tierDateRank := unpackTierDateRank(tk)
-				subEnd := sub + 1
-				for subEnd < gEnd && rankedLeaves[subEnd].tierKey == tk {
-					subEnd++
-				}
-				tierAny, _ := idx.forEachRecInTier(part, st, rankedLeaves[sub:subEnd], true, isSpent, func(ri uint32) bool {
-					if ctx != nil && ctx.Err() != nil {
-						callErr = ctx.Err()
-						return false
-					}
-					if claimOpts.MaxLooks > 0 && looks >= claimOpts.MaxLooks {
-						windowEnded = true
-						return false
-					}
-					if triedPref != nil {
-						if _, done := triedPref[ri]; done {
-							return true
-						}
-					}
-					name := idx.RecName(ri)
-					if isSpent != nil && name != "" && isSpent(name) {
-						return true
-					}
-					meta := idx.recs[ri]
-					meta.DateRank = tierDateRank
-					status, cerr := tryClaim(ri, name, meta)
-					if cerr != nil {
-						callErr = cerr
-						return false
-					}
-					switch status {
-					case ShapeBucketClaimWon, ShapeBucketClaimWonKeepUnspent:
-						won = true
-						wonRI = ri
-						return false
-					case ShapeBucketClaimStop:
-						stopped = true
-						return false
-					case ShapeBucketClaimAlreadySpent:
-						return true
-					case ShapeBucketClaimSkipCaller:
-						sawSkipped = true
-						looks++
-						if claimOpts.MaxLooks > 0 && looks >= claimOpts.MaxLooks {
-							windowEnded = true
-							return false
-						}
-						return true
-					default:
-						sawSkipped = true
-						looks++
-						if claimOpts.MaxLooks > 0 && looks >= claimOpts.MaxLooks {
-							windowEnded = true
-							return false
-						}
-						return true
-					}
-				})
-				if tierAny {
-					sawAny = true
-				}
-				if callErr != nil {
-					return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeBusy}, callErr
-				}
-				if won {
-					return ShapeBucketClaimResult{Won: true, RecIdx: wonRI, Outcome: ShapeBucketClaimOutcomeWon}, nil
-				}
-				if stopped {
-					return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeStopped}, nil
-				}
-				if windowEnded {
-					return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeWindowEnded}, nil
-				}
-				sub = subEnd
+			if !sawAny {
+				break
 			}
-			i = gEnd
+			if scanPass == 0 && isSpent != nil {
+				if idx.reconcileAllPartitionSpentHints(part, st, rankedLeaves, prefProj, isSpent) {
+					continue
+				}
+			}
+			break
 		}
 		if !sawAny {
 			return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeNoCandidates}, nil

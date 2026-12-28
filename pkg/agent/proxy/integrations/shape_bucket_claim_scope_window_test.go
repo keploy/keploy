@@ -383,3 +383,211 @@ func TestShapeBucket_MaxLooksConcurrent200CallersOneRecordingPerCaller(t *testin
 		t.Fatal(e)
 	}
 }
+
+// TestShapeBucket_SharedFallbackKeepsClaimedResultOnLateCancel verifies that
+// RunShapeBucketSharedFallbackWithOpts returns the claimed result with err=nil
+// even if ctx is cancelled after run(ctx) already claimed a recording, while
+// still returning ctx.Err() when nothing was claimed.
+func TestShapeBucket_SharedFallbackKeepsClaimedResultOnLateCancel(t *testing.T) {
+	db := newShapeBucketTestDB(nil)
+	nowTS := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+
+	t.Run("leader_claimed_before_cancel_returns_result_nil_err", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		res, shared, err := RunShapeBucketSharedFallbackWithOpts(
+			ctx, db, models.HTTP, "fb-late-cancel-claimed", nil, nowTS, time.UTC,
+			ShapeBucketFallbackOpts{
+				IsNothingThere: func(v any) bool {
+					s, _ := v.(string)
+					return s == ""
+				},
+			},
+			nil,
+			func(_ context.Context) (string, error) {
+				cancel()
+				return "claimed-rec-1", nil
+			},
+		)
+		if err != nil || shared || res != "claimed-rec-1" {
+			t.Fatalf("claimed result must survive late ctx cancel: res=%q shared=%v err=%v", res, shared, err)
+		}
+	})
+
+	t.Run("leader_nothing_claimed_with_cancel_returns_ctx_err", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		res, _, err := RunShapeBucketSharedFallbackWithOpts(
+			ctx, db, models.HTTP, "fb-late-cancel-empty", nil, nowTS, time.UTC,
+			ShapeBucketFallbackOpts{
+				IsNothingThere: func(v any) bool {
+					s, _ := v.(string)
+					return s == ""
+				},
+			},
+			nil,
+			func(_ context.Context) (string, error) {
+				cancel()
+				return "", nil
+			},
+		)
+		if err != context.Canceled || res != "" {
+			t.Fatalf("nothing-claimed with cancelled ctx must return context.Canceled: res=%q err=%v", res, err)
+		}
+	})
+
+	t.Run("direct_path_claimed_before_cancel_returns_result_nil_err", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		res, shared, err := RunShapeBucketSharedFallbackWithOpts(
+			ctx, nil, models.HTTP, "fb-direct-late-cancel", nil, nowTS, time.UTC,
+			ShapeBucketFallbackOpts{
+				IsNothingThere: func(v any) bool {
+					s, _ := v.(string)
+					return s == ""
+				},
+			},
+			nil,
+			func(_ context.Context) (string, error) {
+				cancel()
+				return "claimed-direct", nil
+			},
+		)
+		if err != nil || shared || res != "claimed-direct" {
+			t.Fatalf("direct path claimed result must survive late ctx cancel: res=%q shared=%v err=%v", res, shared, err)
+		}
+	})
+}
+
+// TestShapeBucket_DroppedUUIDPositionGivesNotUsable verifies that when size
+// pressure forced dropping a UUID position, ClaimNextOrderedDetailed returns
+// ShapeBucketClaimOutcomeNotUsable rather than ShapeBucketClaimOutcomeNoCandidates.
+func TestShapeBucket_DroppedUUIDPositionGivesNotUsable(t *testing.T) {
+	ctx := context.Background()
+	recTS := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	nowTS := recTS.Add(24 * time.Hour)
+
+	const n = 40
+	mocks := make([]*models.Mock, n)
+	for i := 0; i < n; i++ {
+		mocks[i] = makeTestRecMock(fmt.Sprintf("du-%03d", i), recTS.Add(time.Duration(i)*time.Millisecond), map[string]string{
+			"id":  fmt.Sprintf("550e8400-e29b-41d4-a716-%012d", i+1),
+			"day": "2026-12-27",
+		})
+	}
+	db := newShapeBucketTestDB(mocks)
+	idx, _, err := GetOrBuildShapeBucketIndex(ctx, db, ShapeBucketConfig{
+		Kind:    models.HTTP,
+		IsWrite: false,
+		Shape:   "dropped-uuid-not-usable",
+		Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
+			for _, m := range mocks {
+				if !visit(m) {
+					break
+				}
+			}
+			return nil
+		},
+		Extract: func(m *models.Mock) ShapeBucketExtracted {
+			return ShapeBucketExtracted{
+				Slots: []ShapeBucketSlot{
+					{FieldName: "id", Value: m.Spec.Metadata["id"], Class: ShapeBucketSlotUUID},
+					{FieldName: "day", Value: m.Spec.Metadata["day"], Class: ShapeBucketSlotDate},
+				},
+				AnswerHasData: true,
+				Flags:         ShapeBucketRecOutside,
+				LoginHash:     1,
+			}
+		},
+	})
+	if err != nil || !idx.Complete {
+		t.Fatalf("build failed: %v", err)
+	}
+	// Simulate size pressure dropping UUID position 0.
+	idx.UUIDPositionDroppedForSize = true
+	idx.posDroppedUUIDForSize = []bool{true, false}
+
+	opts := ShapeBucketQueryOpts{Now: nowTS, AppZone: time.UTC, LoginHash: 1}
+	live := []ShapeBucketSlot{
+		{FieldName: "id", Value: "550e8400-e29b-41d4-a716-000000000001", Class: ShapeBucketSlotUUID},
+		{FieldName: "day", Value: "2026-12-28", Class: ShapeBucketSlotDate},
+	}
+	var sig [32]byte
+	sig[0] = 0x42
+	res, err := idx.ClaimNextOrderedDetailed(ctx, sig, live, opts, ShapeBucketClaimOpts{}, nil,
+		func(_ uint32, _ string, _ ShapeBucketRecMeta) (ShapeBucketClaimStatus, error) {
+			return ShapeBucketClaimWon, nil
+		})
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if res.Outcome != ShapeBucketClaimOutcomeNotUsable {
+		t.Fatalf("dropped UUID slot must yield NotUsable, got %+v", res)
+	}
+}
+
+// TestShapeBucket_RepeatableReadUsesCachedFirstUnspentPos verifies that
+// repeatable reads start at the cached leaf firstUnspentPos and skip spent
+// prefixes without calling isSpent on every used name on each call, while
+// still allowing concurrent/repeated reads to reuse the winning recording and
+// immediately resetting when the dynamic scope changes.
+func TestShapeBucket_RepeatableReadUsesCachedFirstUnspentPos(t *testing.T) {
+	ctx := context.Background()
+	const n = 1000
+	const spentPrefix = 900
+	db, idx, live, opts, bsig := buildScopeWindowTestIndex(t, "repeatable-first-unspent", n)
+
+	db.mu.Lock()
+	db.dynScope = "exact:10"
+	db.mu.Unlock()
+
+	used := make(map[string]bool, spentPrefix)
+	for i := 0; i < spentPrefix; i++ {
+		used[fmt.Sprintf("sw-%04d", i)] = true
+	}
+
+	var isSpentCalls atomic.Int64
+	isSpent := func(name string) bool {
+		isSpentCalls.Add(1)
+		return used[name]
+	}
+
+	// First repeatable read discovers the 900 spent recordings and wins rec 900.
+	r0, err := idx.ClaimNextOrderedDetailed(ctx, bsig, live, opts, ShapeBucketClaimOpts{RepeatableRead: true},
+		isSpent,
+		func(_ uint32, _ string, _ ShapeBucketRecMeta) (ShapeBucketClaimStatus, error) {
+			return ShapeBucketClaimWonKeepUnspent, nil
+		})
+	if err != nil || !r0.Won || r0.RecIdx != spentPrefix {
+		t.Fatalf("first repeatable read: got %+v err=%v, want rec %d", r0, err, spentPrefix)
+	}
+
+	// Next 50 repeatable reads must reuse rec 900 and NOT re-ask isSpent for
+	// the 900 spent prefix recordings on each call.
+	afterFirst := isSpentCalls.Load()
+	for i := 0; i < 50; i++ {
+		r, err := idx.ClaimNextOrderedDetailed(ctx, bsig, live, opts, ShapeBucketClaimOpts{RepeatableRead: true},
+			isSpent,
+			func(_ uint32, _ string, _ ShapeBucketRecMeta) (ShapeBucketClaimStatus, error) {
+				return ShapeBucketClaimWonKeepUnspent, nil
+			})
+		if err != nil || !r.Won || r.RecIdx != spentPrefix {
+			t.Fatalf("repeat %d: got %+v err=%v, want rec %d", i, r, err, spentPrefix)
+		}
+	}
+	warmCalls := isSpentCalls.Load() - afterFirst
+	if warmCalls > 250 {
+		t.Fatalf("50 warm repeatable reads re-scanned spent prefix: warmCalls=%d (want <= 250)", warmCalls)
+	}
+
+	// When test view changes and rec 0 becomes free, repeatable read immediately wins rec 0.
+	db.mu.Lock()
+	db.dynScope = "exact:11"
+	db.mu.Unlock()
+	used["sw-0000"] = false
+	rNew, err := idx.ClaimNextOrderedDetailed(ctx, bsig, live, opts, ShapeBucketClaimOpts{RepeatableRead: true},
+		isSpent,
+		func(_ uint32, _ string, _ ShapeBucketRecMeta) (ShapeBucketClaimStatus, error) {
+			return ShapeBucketClaimWonKeepUnspent, nil
+		})
+	if err != nil || !rNew.Won || rNew.RecIdx != 0 {
+		t.Fatalf("new scope repeatable read must win rec 0, got %+v err=%v", rNew, err)
+	}
+}
