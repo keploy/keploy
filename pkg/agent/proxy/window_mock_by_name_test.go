@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -329,6 +330,7 @@ func TestShapeBucketBuild_B1B2_RealMockManagerClosedAndRestaging(t *testing.T) {
 
 		inStream := make(chan struct{})
 		restageDone := make(chan struct{})
+		var triggerOnce sync.Once
 		go func() {
 			<-inStream
 			mm.SetMocksWithWindow(nil, set2, models.BaseTime, time.Time{})
@@ -339,8 +341,10 @@ func TestShapeBucketBuild_B1B2_RealMockManagerClosedAndRestaging(t *testing.T) {
 			Kind:  models.HTTP,
 			Shape: "real-mid-staging-b2",
 			Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
-				close(inStream)
-				<-restageDone
+				triggerOnce.Do(func() {
+					close(inStream)
+					<-restageDone
+				})
 				for _, m := range set1 {
 					if !visit(m) {
 						break
