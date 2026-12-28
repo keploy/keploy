@@ -1527,10 +1527,12 @@ func (m *MockManager) statelessMocksWithErr(kind models.Kind, key string) (filte
 			}
 		}
 		var poolWin *ExactPoolWindow
+		var poolView *exactView
 		if pw := m.ActiveExactPoolWindow(); pw != nil && pw.KindActive(models.DNS) {
 			poolWin = pw
+			poolView = m.activeReadView()
 			defer pw.BeginCall()()
-			if err := pw.EnsureCohort(m, models.DNS, dnsWinKey); err != nil {
+			if err := pw.EnsureCohortIn(m, poolView, models.DNS, dnsWinKey); err != nil {
 				return nil, nil, err
 			}
 		}
@@ -1570,11 +1572,11 @@ func (m *MockManager) statelessMocksWithErr(kind models.Kind, key string) (filte
 				unfiltered = mergeCanonicalMocks(unfiltered, offDNS)
 			}
 		}
-		if poolWin != nil && poolWin.HasDeferredGiantCohort(models.DNS, dnsWinKey) {
+		if poolWin != nil && poolWin.HasDeferredGiantCohortIn(poolView, models.DNS, dnsWinKey) {
 			var offDNS []*models.Mock
 			seenQtypes := make(map[uint16]int)
-			if err := poolWin.StreamOffHeapCohort(m, models.DNS, []string{dnsWinKey}, 512, func(chunk []*models.Mock) bool {
-				chunk = m.FilterWindowChunk(chunk)
+			if err := poolWin.StreamOffHeapCohortIn(m, poolView, models.DNS, []string{dnsWinKey}, 512, func(chunk []*models.Mock) bool {
+				chunk = m.filterWindowChunkIn(poolView, chunk)
 				for _, mk := range chunk {
 					if mk == nil || mk.Spec.DNSReq == nil {
 						continue
