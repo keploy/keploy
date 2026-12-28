@@ -1458,7 +1458,17 @@ func TestShapeBucketIndex_CondH_AppMintedUUIDReceiptCursorClaim(t *testing.T) {
 	}
 	qEcho := idxEcho.Query(gapLive, ShapeBucketQueryOpts{})
 	if !qEcho.NeverRecorded {
-		t.Fatalf("write whose answer echoes request ID must refuse new UUID O(1) even between tests: got %+v", qEcho)
+		t.Fatalf("opt-in UUIDSafeInView echo-id write must refuse new UUID O(1) even between tests: got %+v", qEcho)
+	}
+	// Default (UUIDSafeInView=false) on echo-id write must NOT refuse new UUID.
+	cfgEchoDef := cfgEcho
+	cfgEchoDef.UUIDSafeInView = false
+	idxEchoDef, _, err := GetOrBuildShapeBucketIndex(context.Background(), dbEcho, cfgEchoDef)
+	if err != nil || !idxEchoDef.Complete || !idxEchoDef.PosUnsafe(0) {
+		t.Fatalf("default echo-id write build: err=%v complete=%v pos0Unsafe=%v", err, idxEchoDef != nil && idxEchoDef.Complete, idxEchoDef != nil && idxEchoDef.PosUnsafe(0))
+	}
+	if qEchoDef := idxEchoDef.Query(gapLive, ShapeBucketQueryOpts{}); qEchoDef.NeverRecorded {
+		t.Fatalf("default UUIDSafeInView=false echo-id write must not refuse new UUID: got %+v", qEchoDef)
 	}
 }
 

@@ -608,7 +608,7 @@ func TestShapeBucketIndex_RejectDateMismatchKeepUnspentAndFA(t *testing.T) {
 			t.Fatalf("single outlier should stay in undecidedRecs without disabling Query")
 		}
 		if idx.PosUnsafe(0) {
-			t.Fatalf("ULID on read view must stay safe")
+			t.Fatalf("ULID on opt-in UUIDSafeInView read view must stay safe")
 		}
 		q := idx.Query([]ShapeBucketSlot{
 			{FieldName: "ulid", Value: "01ARZ3NDEKTSV4RRFFQ69G5FAV", Class: ShapeBucketSlotPlain},
@@ -616,6 +616,20 @@ func TestShapeBucketIndex_RejectDateMismatchKeepUnspentAndFA(t *testing.T) {
 		}, ShapeBucketQueryOpts{})
 		if q.UseSlowPath || q.NeverRecorded || len(q.Candidates) < 1 {
 			t.Fatalf("unexpected query result with 1 var-arity outlier: %+v", q)
+		}
+		// Default (UUIDSafeInView=false) must NOT refuse a new ULID on read.
+		cfgDef := cfg
+		cfgDef.UUIDSafeInView = false
+		idxDef, _, err := GetOrBuildShapeBucketIndex(ctx, db, cfgDef)
+		if err != nil || !idxDef.Complete {
+			t.Fatalf("default build: err=%v complete=%v", err, idxDef != nil && idxDef.Complete)
+		}
+		qDef := idxDef.Query([]ShapeBucketSlot{
+			{FieldName: "ulid", Value: "01BX5ZZKBKACTAV9WEVGEMMVRY", Class: ShapeBucketSlotPlain},
+			{FieldName: "k", Value: "va-05", Class: ShapeBucketSlotPlain},
+		}, ShapeBucketQueryOpts{})
+		if qDef.NeverRecorded {
+			t.Fatalf("default UUIDSafeInView=false must not refuse new ULID on read: %+v", qDef)
 		}
 	})
 }
