@@ -776,7 +776,10 @@ func mysqlClassifyOutsideSlotDiff(
 	if mysqlOutsideSlotIsListOrderOnly(ctx, rv, lv) {
 		return integrations.OutsideWriteDiff{ListOrderOnly: true}, true
 	}
-	if !isWrite && slotRole == mysqlSlotRoleFilter && hasRowKey {
+	if isWrite && dynamicval.IsWeekdayCalendarPair(colName, rv, lv) {
+		return integrations.OutsideWriteDiff{}, false
+	}
+	if !isWrite && slotRole == mysqlSlotRoleFilter && hasRowKey && !dynamicval.IsWeekdayCalendarPair(colName, rv, lv) {
 		return integrations.OutsideWriteDiff{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}, true
 	}
 	if isMySQLPlainNonDateInt(rv) && isMySQLPlainNonDateInt(lv) && !obsChanging {
@@ -787,9 +790,6 @@ func mysqlClassifyOutsideSlotDiff(
 				return integrations.OutsideWriteDiff{}, false
 			}
 			if isWrite {
-				if dynamicval.IsWeekdayCalendarPair(colName, rv, lv) {
-					return integrations.OutsideWriteDiff{}, false
-				}
 				if slotRole == mysqlSlotRoleRowKey && (!isInsert || inOpenTest) {
 					return integrations.OutsideWriteDiff{}, false
 				}

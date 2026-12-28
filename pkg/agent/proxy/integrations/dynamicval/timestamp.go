@@ -620,7 +620,7 @@ func IsWeekdayCalendarPair(fieldName, recVal, liveVal string) bool {
 		return false
 	}
 	unit := bareCalendarUnitFromFieldName(fieldName)
-	if unit != bareCalendarUnitWeekday && !(unit == bareCalendarUnitDay && isBareDayColumnFieldName(fieldName)) {
+	if unit != bareCalendarUnitWeekday && (unit != bareCalendarUnitDay || !isBareDayColumnFieldName(fieldName)) {
 		return false
 	}
 	rw, ok1 := parseBareCalendarInt(recVal, 0, 7)
