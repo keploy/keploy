@@ -122,7 +122,7 @@ func parseNumericZoneSuffix(z string, allowZ, allowColon, allowCompact, allowSho
 	if allowZ && z == "Z" {
 		return time.UTC, true
 	}
-	sign := 1
+	var sign int
 	switch z[0] {
 	case '+':
 		sign = 1
