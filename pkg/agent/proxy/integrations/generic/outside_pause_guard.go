@@ -1110,17 +1110,19 @@ func matchOutsideChangedWrite(
 		})
 		shapeCands = allShape
 		if hasUnusedFit {
-			best := bestUnusedFits()
-			preferredUnused = make([]*models.Mock, len(best))
-			for i, f := range best {
-				preferredUnused[i] = f.m
+			if best := bestUnusedFits(); len(best) > 0 {
+				preferredUnused = make([]*models.Mock, len(best))
+				for i, f := range best {
+					preferredUnused[i] = f.m
+				}
+				diffPool = best
+				diffs = pickBestDiffs(best)
 			}
-			diffPool = best
-			diffs = pickBestDiffs(best)
-		} else if len(fits) > 0 {
+		}
+		if len(diffPool) == 0 && len(fits) > 0 {
 			diffPool = fits
 			diffs = pickBestDiffs(fits)
-		} else {
+		} else if len(diffPool) == 0 {
 			diffs = []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictDifferent}}
 		}
 	} else {
@@ -1135,14 +1137,16 @@ func matchOutsideChangedWrite(
 			shapeCands[i] = f.m
 		}
 		if hasUnusedFit {
-			best := bestUnusedFits()
-			preferredUnused = make([]*models.Mock, len(best))
-			for i, f := range best {
-				preferredUnused[i] = f.m
+			if best := bestUnusedFits(); len(best) > 0 {
+				preferredUnused = make([]*models.Mock, len(best))
+				for i, f := range best {
+					preferredUnused[i] = f.m
+				}
+				diffPool = best
+				diffs = pickBestDiffs(best)
 			}
-			diffPool = best
-			diffs = pickBestDiffs(best)
-		} else {
+		}
+		if len(diffPool) == 0 {
 			diffPool = fits
 			diffs = pickBestDiffs(fits)
 		}
