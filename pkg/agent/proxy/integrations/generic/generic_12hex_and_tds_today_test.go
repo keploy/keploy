@@ -1574,7 +1574,8 @@ type countingSessionMocksDB struct {
 
 func (c *countingSessionMocksDB) GetSessionMocks() ([]*models.Mock, error) {
 	c.getSessionCalls.Add(1)
-	return c.MockManager.GetSessionMocks()
+	var db integrations.MockMemDb = c.MockManager
+	return db.GetSessionMocks()
 }
 
 // TestOpenTest_ConcurrentOwnContention_StaysOnStagedSnapshot verifies that
