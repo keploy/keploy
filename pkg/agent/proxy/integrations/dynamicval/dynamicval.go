@@ -7279,12 +7279,6 @@ afterCompactDateCheck:
 		}
 		return VerdictUnclear, KindNone, "json-rpc request id"
 	}
-	if isRemainingLifetimeSecondsPair(opts.FieldName, recVal, liveVal) {
-		if opts.IndexIncomplete {
-			return VerdictUnclear, KindMeasured, "origin index is incomplete"
-		}
-		return VerdictUnclear, KindMeasured, "remaining lifetime in seconds"
-	}
 	if isCompactDateHourMinutePair(recVal, liveVal, opts) ||
 		isDatePrefixedCounterPair(recVal, liveVal, opts) ||
 		isExactClockShortTimePair(recVal, liveVal, opts) ||
@@ -7737,61 +7731,6 @@ func isNumericNonceFieldName(fieldName string) bool {
 		}
 	}
 	return true
-}
-
-// isRemainingLifetimeSecondsPair reports whether fieldName names a remaining
-// lifetime in seconds (expires_in, ttl, *_ttl_seconds) whose recorded and live
-// numeric values are both >= 60 and differ by at most 10 seconds (e.g.
-// exp - now falling across a second boundary: 3599 -> 3598), while keeping
-// config/setting jumps (3600 -> 7200) and small counts (< 60) refused.
-func isRemainingLifetimeSecondsPair(fieldName, recVal, liveVal string) bool {
-	if fieldName == "" || !isAllDigits(recVal) || !isAllDigits(liveVal) {
-		return false
-	}
-	leaf := leafFieldName(fieldName)
-	if leaf == "" {
-		return false
-	}
-	if idx := strings.LastIndexByte(leaf, ':'); idx >= 0 && idx+1 < len(leaf) {
-		leaf = leaf[idx+1:]
-	}
-	words := splitIdentifierWords(leaf)
-	n := len(words)
-	if n == 0 {
-		return false
-	}
-	for _, w := range words {
-		switch w {
-		case "max", "min", "limit", "default", "configured", "config", "policy", "target", "threshold", "budget", "quota", "cap":
-			return false
-		}
-	}
-	matchedName := false
-	switch {
-	case n == 1 && words[0] == "ttl":
-		matchedName = true
-	case n >= 2 && words[n-2] == "expires" && words[n-1] == "in":
-		matchedName = true
-	case n >= 3 && words[n-3] == "expires" && words[n-2] == "in" &&
-		(words[n-1] == "sec" || words[n-1] == "secs" || words[n-1] == "second" || words[n-1] == "seconds"):
-		matchedName = true
-	case n >= 2 && words[n-2] == "ttl" &&
-		(words[n-1] == "sec" || words[n-1] == "secs" || words[n-1] == "second" || words[n-1] == "seconds"):
-		matchedName = true
-	}
-	if !matchedName {
-		return false
-	}
-	recN, errR := strconv.ParseInt(recVal, 10, 64)
-	liveN, errL := strconv.ParseInt(liveVal, 10, 64)
-	if errR != nil || errL != nil || recN < 60 || liveN < 60 {
-		return false
-	}
-	diff := liveN - recN
-	if diff < 0 {
-		diff = -diff
-	}
-	return diff >= 1 && diff <= 10
 }
 
 func isMeasuredDisqualifierWord(w string) bool {
@@ -8248,10 +8187,12 @@ func isThreadWorkerPoolLabelPair(recVal, liveVal string) bool {
 }
 
 // isCountdownSecondsFieldName reports whether the leaf field name is an
-// explicit remaining-time countdown field in seconds.
+// explicit remaining-time countdown field in seconds (such as expires_in,
+// ttl, remaining_seconds, seconds_left, *_expires_in, *_ttl_seconds),
+// excluding configuration/limit names (max_*, default_*, config_*, etc.).
 func isCountdownSecondsFieldName(fieldName string) bool {
 	s := exactLeafFieldName(fieldName)
-	if len(s) < 3 || len(s) > 17 {
+	if len(s) < 3 {
 		return false
 	}
 	switch strings.ToLower(s) {
@@ -8261,6 +8202,27 @@ func isCountdownSecondsFieldName(fieldName string) bool {
 		"remaining_sec", "remainingsec", "remaining-sec",
 		"seconds_left", "secondsleft", "seconds-left",
 		"secs_left", "secsleft", "secs-left":
+		return true
+	}
+	words := splitIdentifierWords(s)
+	n := len(words)
+	if n == 0 {
+		return false
+	}
+	for _, w := range words {
+		switch w {
+		case "max", "min", "limit", "default", "configured", "config", "policy", "target", "threshold", "budget", "quota", "cap":
+			return false
+		}
+	}
+	switch {
+	case n >= 2 && words[n-2] == "expires" && words[n-1] == "in":
+		return true
+	case n >= 3 && words[n-3] == "expires" && words[n-2] == "in" &&
+		(words[n-1] == "sec" || words[n-1] == "secs" || words[n-1] == "second" || words[n-1] == "seconds"):
+		return true
+	case n >= 2 && words[n-2] == "ttl" &&
+		(words[n-1] == "sec" || words[n-1] == "secs" || words[n-1] == "second" || words[n-1] == "seconds"):
 		return true
 	}
 	return false

@@ -49,6 +49,20 @@ func TestStrictHTTP_JSONRPCRootID_ClockDays_TTL(t *testing.T) {
 			recBody:  `{"jti":"tok-9f8e7d6c","expires_in":3599}`,
 			liveBody: `{"jti":"tok-9f8e7d6c","expires_in":3598}`,
 		},
+		{
+			name:     "expires_in_3600_to_3589_matches_3_13_23",
+			endpoint: "http://auth.local/v1/sessions",
+			recTime:  now.Add(-time.Minute),
+			recBody:  `{"jti":"tok-9f8e7d6c","expires_in":3600}`,
+			liveBody: `{"jti":"tok-9f8e7d6c","expires_in":3589}`,
+		},
+		{
+			name:     "expires_in_59_to_58_matches_3_13_23",
+			endpoint: "http://auth.local/v1/sessions",
+			recTime:  now.Add(-time.Minute),
+			recBody:  `{"jti":"tok-9f8e7d6c","expires_in":59}`,
+			liveBody: `{"jti":"tok-9f8e7d6c","expires_in":58}`,
+		},
 	}
 
 	h := &HTTP{Logger: zap.NewNop()}

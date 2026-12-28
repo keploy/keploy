@@ -116,9 +116,14 @@ func TestMatchValue_JSONRPCRootID_ClockDays_RemainingLifetime(t *testing.T) {
 		}
 	})
 
-	t.Run("numeric remaining lifetime accepts <=10s drift when >=60s and refuses jumps/config", func(t *testing.T) {
+	t.Run("numeric remaining countdown accepts non-round drift within 60s and refuses jumps/config", func(t *testing.T) {
+		// Decided by 3.13.23 (PN267) live run: inside a test, PN267 answers
+		// both expires_in 3600->3589 and 59->58; keep the single unified
+		// countdown-seconds rule (<=60s, <=20%, non-round 15s multiples).
 		good := []struct{ field, rec, live string }{
 			{"body.expires_in", "3599", "3598"},
+			{"body.expires_in", "3600", "3589"},
+			{"body.expires_in", "59", "58"},
 			{"body.ttl", "3600", "3592"},
 			{"body.session_ttl_seconds", "600", "599"},
 			{"body.ttl_seconds", "60", "65"},
@@ -135,8 +140,9 @@ func TestMatchValue_JSONRPCRootID_ClockDays_RemainingLifetime(t *testing.T) {
 
 		bad := []struct{ name, field, rec, live string }{
 			{"large_jump", "body.expires_in", "3600", "7200"},
-			{"over_10s", "body.expires_in", "3600", "3589"},
-			{"below_60s", "body.expires_in", "59", "58"},
+			{"over_60s", "body.expires_in", "3600", "3500"},
+			{"round_15s_config", "body.expires_in", "60", "120"},
+			{"zero_end", "body.expires_in", "1", "0"},
 			{"config_max", "body.max_ttl_seconds", "3599", "3598"},
 			{"config_default", "body.default_ttl_seconds", "3599", "3598"},
 			{"unrelated_field", "body.price", "3599", "3598"},
