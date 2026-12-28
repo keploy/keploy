@@ -2600,7 +2600,7 @@ func TestMySQL_OutsideSecondLookFallbackAndTwoLedgers(t *testing.T) {
 
 	mStartupWrite := nbMock("start-write", 1, models.LifetimeSession,
 		map[string]string{"connID": "c1", "database": "shop", "scope": "startup"},
-		recAt, nbQueryReq("INSERT INTO boot_log (msg) VALUES ('boot-v1')"), nbOKResp("boot-ok", 0))
+		recAt, nbQueryReq("INSERT INTO boot_log (run_id, msg) VALUES ('11111111-1111-4111-8111-111111111101', 'boot-v1')"), nbOKResp("boot-ok", 0))
 	mKv1 := nbMock("start-kv-1", 2, models.LifetimeSession,
 		map[string]string{"connID": "c1", "database": "shop", "scope": "startup"},
 		recAt.Add(time.Second), nbQueryReq("SELECT val FROM kv WHERE k = 'ol:motd'"), nbRowResp("motd-ok", "hello"))
@@ -2648,7 +2648,7 @@ func TestMySQL_OutsideSecondLookFallbackAndTwoLedgers(t *testing.T) {
 	dc := &wire.DecodeContext{Database: "shop"}
 
 	// 1. Guard (b): known inbound live values stay refused even in second look.
-	if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), nbQueryReq("INSERT INTO boot_log (msg) VALUES ('alice-secret-customer')"), mm, dc); err != nil || ok || resp != nil {
+	if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), nbQueryReq("INSERT INTO boot_log (run_id, msg) VALUES ('11111111-1111-4111-8111-111111111101', 'alice-secret-customer')"), mm, dc); err != nil || ok || resp != nil {
 		t.Fatalf("known inbound customer value outside test must stay refused, got ok=%v resp=%v err=%v", ok, resp, err)
 	}
 	if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), nbQueryReq("SELECT val FROM settings WHERE env = 'staging'"), mm, dc); err != nil || ok || resp != nil {
@@ -2685,13 +2685,17 @@ func TestMySQL_OutsideSecondLookFallbackAndTwoLedgers(t *testing.T) {
 	if rM2, okM2, _, errM2 := replayer.MatchForTest(ctx, zap.NewNop(), nbQueryReq("INSERT INTO more_job (id, name) VALUES (1411, 'W-1411')"), mm, dc); errM2 != nil || okM2 || rM2 != nil {
 		t.Fatalf("second more_job 1411 must NOT receive id=1412, got ok=%v resp=%v err=%v", okM2, rM2, errM2)
 	}
-	// 6. Two ledgers on changed startup write: changed 'boot-v2' marks Ledger 2,
-	//    leaving exact 'boot-v1' free, while MockReplaySession disables second look.
-	rW1, okW1, missW1, errW1 := replayer.MatchForTest(ctx, zap.NewNop(), nbQueryReq("INSERT INTO boot_log (msg) VALUES ('boot-v2')"), mm, dc)
-	if errW1 != nil || !okW1 || rW1 == nil || rW1.Payload != "boot-ok" {
-		t.Fatalf("changed startup write boot-v2: want boot-ok, got ok=%v resp=%v err=%v miss=%s", okW1, rW1, errW1, missW1)
+	// 6. Plain-OK startup write refuses never-recorded text ('boot-v2'), while
+	//    app-minted UUID drift marks Ledger 2 leaving exact 'boot-v1' free, and
+	//    MockReplaySession disables second look.
+	if rWBad, okWBad, _, errWBad := replayer.MatchForTest(ctx, zap.NewNop(), nbQueryReq("INSERT INTO boot_log (run_id, msg) VALUES ('11111111-1111-4111-8111-111111111101', 'boot-v2')"), mm, dc); errWBad != nil || okWBad || rWBad != nil {
+		t.Fatalf("plain-OK startup write with never-recorded text boot-v2 must be refused, got ok=%v resp=%v err=%v", okWBad, rWBad, errWBad)
 	}
-	rWExact, okWExact, missWExact, errWExact := replayer.MatchForTest(ctx, zap.NewNop(), nbQueryReq("INSERT INTO boot_log (msg) VALUES ('boot-v1')"), mm, dc)
+	rW1, okW1, missW1, errW1 := replayer.MatchForTest(ctx, zap.NewNop(), nbQueryReq("INSERT INTO boot_log (run_id, msg) VALUES ('22222222-2222-4222-8222-222222222202', 'boot-v1')"), mm, dc)
+	if errW1 != nil || !okW1 || rW1 == nil || rW1.Payload != "boot-ok" {
+		t.Fatalf("changed startup write UUID: want boot-ok, got ok=%v resp=%v err=%v miss=%s", okW1, rW1, errW1, missW1)
+	}
+	rWExact, okWExact, missWExact, errWExact := replayer.MatchForTest(ctx, zap.NewNop(), nbQueryReq("INSERT INTO boot_log (run_id, msg) VALUES ('11111111-1111-4111-8111-111111111101', 'boot-v1')"), mm, dc)
 	if errWExact != nil || !okWExact || rWExact == nil || rWExact.Payload != "boot-ok" {
 		t.Fatalf("exact startup write boot-v1 after changed: want boot-ok, got ok=%v resp=%v err=%v miss=%s", okWExact, rWExact, errWExact, missWExact)
 	}
