@@ -515,6 +515,21 @@ func unwrapShapeScanBase(db MockMemDb) MockMemDb {
 	return cur
 }
 
+func captureShapeScanKindCoords(db MockMemDb, kind models.Kind, structural bool) (stageGen uint64, hasStage bool, outsideRev uint64, hasOutRev bool) {
+	if structural {
+		if r, ok := db.(StructuralStagingGenerationReader); ok {
+			stageGen, hasStage = r.StructuralStagingGeneration(), true
+		} else {
+			stageGen, hasStage = StagingGenerationOf(db, kind)
+		}
+		outsideRev, hasOutRev = OutsidePoolStructuralRevision(db, kind)
+		return stageGen, hasStage, outsideRev, hasOutRev
+	}
+	stageGen, hasStage = StagingGenerationOf(db, kind)
+	outsideRev, hasOutRev = OutsidePoolRevision(db, kind)
+	return stageGen, hasStage, outsideRev, hasOutRev
+}
+
 func captureShapeScanKey[T, S any](db, base MockMemDb, key ShapeScanKey, lim ShapeScanLimits) (shapeScanInternalKey, bool) {
 	if db == nil || key.Kind == "" || key.Shape == "" {
 		return shapeScanInternalKey{}, false
@@ -526,16 +541,9 @@ func captureShapeScanKey[T, S any](db, base MockMemDb, key ShapeScanKey, lim Sha
 	if !hasRec || recGen == 0 || !KeptGeneration(recGen) {
 		return shapeScanInternalKey{}, false
 	}
-	stageGen, hasStage := StagingGenerationOf(db, key.Kind)
+	stageGen, hasStage, outsideRev, hasOutRev := captureShapeScanKindCoords(db, key.Kind, lim.UseStructuralOutsideRevision)
 	if hasStage && !KeptGeneration(stageGen) {
 		return shapeScanInternalKey{}, false
-	}
-	var outsideRev uint64
-	var hasOutRev bool
-	if lim.UseStructuralOutsideRevision {
-		outsideRev, hasOutRev = OutsidePoolStructuralRevision(db, key.Kind)
-	} else {
-		outsideRev, hasOutRev = OutsidePoolRevision(db, key.Kind)
 	}
 	if hasOutRev && (outsideRev == 0 || !KeptGeneration(outsideRev)) {
 		return shapeScanInternalKey{}, false
@@ -744,14 +752,7 @@ func captureShapeScanDirectMark(db, base MockMemDb, kind models.Kind, structural
 	if (!hasRec || recGen == 0) && base != nil && base != db {
 		recGen, hasRec = RecordedSetGenOf(base)
 	}
-	stageGen, hasStage := StagingGenerationOf(db, kind)
-	var outsideRev uint64
-	var hasOutRev bool
-	if structural {
-		outsideRev, hasOutRev = OutsidePoolStructuralRevision(db, kind)
-	} else {
-		outsideRev, hasOutRev = OutsidePoolRevision(db, kind)
-	}
+	stageGen, hasStage, outsideRev, hasOutRev := captureShapeScanKindCoords(db, kind, structural)
 	curPause, _, hasPause := CurrentPauseIndex(db)
 	if !hasPause {
 		curPause = -1
