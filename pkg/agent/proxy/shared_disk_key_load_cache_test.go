@@ -648,12 +648,12 @@ func TestSharedAppStartByKeys_200ConcurrentCachedClosuresGiantKey(t *testing.T) 
 
 	mm := NewMockManager(nil, nil, zap.NewNop())
 	t.Cleanup(mm.Close)
-	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
-	mm.SetRecordedAppStartDiskByKeys(func(kind models.Kind, keys []string, isResident func(string) bool, visit func(string, func() (*models.Mock, error)) bool) error {
+	mm.SetAppStartDiskSource(func(kind models.Kind, keys []string, isResident func(string) bool, visit func(string, func() (*models.Mock, error)) bool) error {
 		return disk.RangeKeysAppStartTimed(kind, keys, true, isResident, func(name string, _ int64, load func() (*models.Mock, error)) bool {
 			return visit(name, load)
 		})
 	}, true)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
 
 	// Wave 1 (200 concurrent callers) + Wave 2 (200 concurrent callers):
 	// both waves hit the cached appStartDiskKeyCache closures concurrently,
