@@ -14239,7 +14239,8 @@ func matchStructuredLineWithHint(sess *dynamicMatchSession, rl, ll string, isFir
 				sess.markUnclear("time_zone", "time_meridiem_or_zone")
 				continue
 			}
-			if hint == "" && isUnnamedPlainNumberAllowed(sess, rTok, lTok) {
+			isPlainReadCmd := isFirstLine && !inBinaryRun && isPlainTextReadCommand(rToks[0])
+			if hint == "" && !isPlainReadCmd && isUnnamedPlainNumberAllowed(sess, rTok, lTok) {
 				sess.markUnclear("number", "unnamed_number_unclear")
 				continue
 			}
@@ -14253,6 +14254,17 @@ func matchStructuredLineWithHint(sess *dynamicMatchSession, rl, ll string, isFir
 		return unclearVerdict(sess.unclearField)
 	}
 	return appMadeVerdict()
+}
+
+func isPlainTextReadCommand(tok string) bool {
+	switch strings.ToLower(strings.TrimSpace(tok)) {
+	case "read", "get", "mget", "hget", "hgetall", "hmget", "lrange", "lindex",
+		"smembers", "sismember", "zrange", "zscore", "select", "fetch",
+		"query", "find", "lookup", "exists", "ttl", "pttl", "count",
+		"list", "describe", "show", "head":
+		return true
+	}
+	return false
 }
 
 func isContentLengthHeaderLine(line string) bool {
