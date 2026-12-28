@@ -183,7 +183,7 @@ func isHTTPBucketWeekdayField(fieldName string) bool {
 		low = low[i+1:]
 	}
 	switch low {
-	case "day", "dow", "weekday", "day_of_week", "dayofweek", "week_day":
+	case "dow", "weekday", "day_of_week", "dayofweek", "week_day":
 		return true
 	}
 	return false
@@ -788,7 +788,7 @@ func extractHTTPShapeBucketRecord(m *models.Mock, spec httpBucketLiveSpec) integ
 			}
 		case httpBucketFromBody:
 			if sk.isUnsafe || bodyUnsafes[sk.rawKey] || (isJSONRPC && sk.rawKey == "id") {
-				slots[i] = classifyHTTPBucketSlot(sk.name, "", false, true)
+				slots[i] = classifyHTTPBucketSlot(sk.name, bodyVals[sk.rawKey], false, true)
 			} else if bodyNulls[sk.rawKey] {
 				slots[i] = classifyHTTPBucketSlot(sk.name, "", true, false)
 			} else if v, ok := bodyVals[sk.rawKey]; ok {
@@ -901,13 +901,13 @@ func streamHTTPResidentOutsideMocks(
 		}
 		return true
 	}
-	if otPool, _, ok := integrations.OutsideTestPool(rootDb, models.HTTP); ok && len(otPool) > 0 {
-		if !emit(otPool) {
+	if startup, err := rootDb.GetStartupMocks(); err == nil {
+		if !emit(startup) {
 			return nil
 		}
 	}
-	if startup, err := rootDb.GetStartupMocks(); err == nil {
-		if !emit(startup) {
+	if otPool, _, ok := integrations.OutsideTestPool(rootDb, models.HTTP); ok && len(otPool) > 0 {
+		if !emit(otPool) {
 			return nil
 		}
 	}
@@ -1043,7 +1043,10 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 			}
 			recPath, _ := recordedStrictURL(pm)
 			if recPath == input.url.Path {
-				return httpBucketFallback, nil, ""
+				if isReadOnlyHTTPInput(input) || !integrations.IsRecordingUsed(mockDb, pm) {
+					return httpBucketFallback, nil, ""
+				}
+				continue
 			}
 			if idKey(input.method, recPath) == liveCoarse &&
 				httpOwnCoarsePathCouldMatch(recPath, input.url.Path) &&
@@ -1638,7 +1641,7 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 					}
 					candidate = m
 					preResName = name
-					return integrations.ShapeBucketClaimWonKeepUnspent, nil
+					return integrations.ShapeBucketClaimWon, nil
 				},
 			)
 			if cErr == nil && cRes.Won && candidate != nil {

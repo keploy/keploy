@@ -2624,7 +2624,8 @@ func (h *HTTP) strictDynamicValServeModeCore(
 						return false, nil
 					}
 				}
-				if appMadeOwnOnly && !cand.allUnclearMeasured && !cand.exactTZTimeDiffs {
+				if appMadeOwnOnly && !cand.allUnclearMeasured && !cand.exactTZTimeDiffs &&
+					!(isHTTPDataFreeWrite(input, m) && !cand.hasClockMismatch && !httpWriteDiffDisallowed(ctx, mockDb, input, m, diffs, false)) {
 					return false, nil
 				}
 				if !isReadReq && cand.unclearInPath && !cand.allTimeDiffs && !cand.allUnclearMeasured {
@@ -6745,7 +6746,7 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 	}
 	if !s.isWrite && isHTTPBucketWeekdayField(fieldPath) && !opts.Now.IsZero() &&
 		httpBucketWeekdayMatchesTime(liveVal, opts.Now, opts.AppZone) {
-		s.addField(fieldPath, recVal)
+		s.addTimeField(fieldPath, recVal, liveVal, true)
 		return true
 	}
 	verdict, kind, reason := dynamicval.MatchFieldValueVerdict(fieldPath, recVal, liveVal, opts)
@@ -8838,7 +8839,7 @@ func (s *dynamicEvalState) evalUnparseableURLAsText(fieldPath, recVal, liveVal s
 	}
 	if !s.isWrite && isHTTPBucketWeekdayField(fieldPath) && !opts.Now.IsZero() &&
 		httpBucketWeekdayMatchesTime(liveVal, opts.Now, opts.AppZone) {
-		s.addField(fieldPath, recVal)
+		s.addTimeField(fieldPath, recVal, liveVal, true)
 		return true
 	}
 	verdict, kind, reason := dynamicval.MatchFieldValueVerdict(fieldPath, recVal, liveVal, opts)

@@ -387,6 +387,16 @@ func isBucketRepeatableRead(ctx context.Context) bool {
 	return v
 }
 
+type bucketNarrowedKey struct{}
+
+func isBucketNarrowed(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(bucketNarrowedKey{}).(bool)
+	return v
+}
+
 // absentHeaderFallbackOnlyKey marks, on a match's context, decodeHTTP's
 // opt-in Pass-1 guarded absent-header-key fallback pass (off by default).
 // It runs strictly AFTER primary strict passes (exact, dynamic-ID, giant
@@ -1742,6 +1752,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 					}
 					if (bOut == httpBucketNarrowed || bOut == httpBucketNarrowedRepeatableRead) && len(bNarrowed) > 0 {
 						rd.pass1 = bNarrowed
+						kctx = context.WithValue(kctx, bucketNarrowedKey{}, true)
 						if bOut == httpBucketNarrowedRepeatableRead {
 							kBucketRepeatableRead = true
 							kctx = context.WithValue(kctx, bucketRepeatableReadKey{}, true)
@@ -1842,6 +1853,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			// without copying or sorting the whole bucket on every call.
 			if len(rawPathBucket) > 16 && !otSnap.hasOpenAtStop && !otSnap.hasMultiBootEpoch &&
 				!httpCompareBypassFastPaths.Load() &&
+				(isReadOnlyHTTPInput(input) || len(rawPathBucket) < httpShapeBucketRAMMinMocks) &&
 				len(userBodyNoise) == 0 &&
 				!schemaNoiseStrict && !h.verifying() && !isDryMatch(ctx) {
 				if fastMatched, fastServed, fastRetry, fastErr := h.tryFastExactOutsideBucket(
@@ -1876,6 +1888,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 				}
 				if (bOut == httpBucketNarrowed || bOut == httpBucketNarrowedRepeatableRead) && len(bNarrowed) > 0 {
 					rawPathBucket = bNarrowed
+					matchCtx = context.WithValue(matchCtx, bucketNarrowedKey{}, true)
 					if bOut == httpBucketNarrowedRepeatableRead {
 						otBucketRepeatableRead = true
 						matchCtx = context.WithValue(matchCtx, bucketRepeatableReadKey{}, true)
@@ -2084,9 +2097,11 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		// Phase-3 tag-only routing, per-test HTTP mocks land in the
 		// per-test pool — they need to be reachable here.
 		var (
-			perTestMocks []*models.Mock
-			sessionMocks []*models.Mock
-			own          func(*models.Mock) bool
+			perTestMocks            []*models.Mock
+			sessionMocks            []*models.Mock
+			own                     func(*models.Mock) bool
+			preBucketNarrowed       bool
+			preBucketRepeatableRead bool
 		)
 		if hasOTPool {
 			// Use the store-separated outside-of-test pool alone (never ahead)
@@ -2104,11 +2119,40 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			own = openTestOwner(mockDb, perTestMocks)
 			ctx = context.WithValue(ctx, ownedKey{}, own)
 			ctx = context.WithValue(ctx, storeKey{}, mockDb)
-			//nolint:staticcheck // SA1019: union of startup + session is the intended reusable pool.
-			sessionMocks, err = mockDb.GetSessionMocks()
-			if err != nil {
-				utils.LogError(h.Logger, err, "failed to get session mocks")
-				return false, nil, nil, errors.New("error while matching the request with the mocks")
+			if !httpCompareBypassFastPaths.Load() && !openOnly && !refusedOnly && !fallbackOnly &&
+				(exactGiant || (coarseGiant && coarseWinKey != "")) {
+				outsideForBucket := outsideTest || h.isHTTPOutsideTestAnyMode(mockDb, mockDb)
+				bOut, bNarrowed, preRes := h.tryHTTPShapeBucketLookup(
+					ctx, input, mockDb, nil, perTestMocks, exactWinKey, coarseWinKey,
+					exactGiant, coarseGiant, outsideForBucket, openOnly, refusedOnly, fallbackOnly, autoURLDynamic,
+					schemaNoiseStrict, mockCorrelation, headerNoise, userBodyNoise, urlNoise,
+				)
+				if preRes != "" {
+					defer httpBucketWriteClaimsFor(mockDb).unreserve(preRes)
+				}
+				if bOut == httpBucketRefuse {
+					return false, nil, &matchDiag{phase: models.MatchPhaseStrict, outsidePauseRefused: true}, nil
+				}
+				if (bOut == httpBucketNarrowed || bOut == httpBucketNarrowedRepeatableRead) && len(bNarrowed) > 0 {
+					exactGiant = false
+					coarseGiant = false
+					giantHTTP = false
+					sessionMocks = bNarrowed
+					preBucketNarrowed = true
+					ctx = context.WithValue(ctx, bucketNarrowedKey{}, true)
+					if bOut == httpBucketNarrowedRepeatableRead {
+						preBucketRepeatableRead = true
+						ctx = context.WithValue(ctx, bucketRepeatableReadKey{}, true)
+					}
+				}
+			}
+			if !preBucketNarrowed {
+				//nolint:staticcheck // SA1019: union of startup + session is the intended reusable pool.
+				sessionMocks, err = mockDb.GetSessionMocks()
+				if err != nil {
+					utils.LogError(h.Logger, err, "failed to get session mocks")
+					return false, nil, nil, errors.New("error while matching the request with the mocks")
+				}
 			}
 		}
 		combined := make([]*models.Mock, 0, len(perTestMocks)+len(sessionMocks))
@@ -2202,8 +2246,12 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		// loads and narrows recorded-with-today's-date calls to only their
 		// matching static bucket before strictServe / matchGiantStrict /
 		// matchGiantLax / laxPasses.
-		bucketRepeatableRead := false
-		if !httpCompareBypassFastPaths.Load() && (exactGiant || (coarseGiant && coarseWinKey != "") || len(unfilteredMocks) >= httpShapeBucketRAMMinMocks) {
+		bucketRepeatableRead := preBucketRepeatableRead
+		if preBucketNarrowed && len(sessionMocks) > 0 {
+			unfilteredMocks = sessionMocks
+			comparedPool = sessionMocks
+		}
+		if !preBucketNarrowed && !httpCompareBypassFastPaths.Load() && (exactGiant || (coarseGiant && coarseWinKey != "") || len(unfilteredMocks) >= httpShapeBucketRAMMinMocks) {
 			outsideForBucket := outsideTest || h.isHTTPOutsideTestAnyMode(mockDb, mockDb)
 			bOut, bNarrowed, preRes := h.tryHTTPShapeBucketLookup(
 				matchCtx, input, mockDb, unfilteredMocks, perTestMocks, exactWinKey, coarseWinKey,
@@ -2222,6 +2270,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 				giantHTTP = false
 				unfilteredMocks = bNarrowed
 				comparedPool = bNarrowed
+				matchCtx = context.WithValue(matchCtx, bucketNarrowedKey{}, true)
 				if bOut == httpBucketNarrowedRepeatableRead {
 					bucketRepeatableRead = true
 					matchCtx = context.WithValue(matchCtx, bucketRepeatableReadKey{}, true)

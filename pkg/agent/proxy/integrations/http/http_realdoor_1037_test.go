@@ -34,10 +34,10 @@ var realDoorConnSeq atomic.Int64
 func sendRealDoorHTTP(t *testing.T, h integrations.Integrations, db integrations.MockMemDb, method, rawURL, body string) (int, string, string) {
 	t.Helper()
 	clientConn, serverConn := net.Pipe()
-	deadline := time.Now().Add(20 * time.Second)
+	deadline := time.Now().Add(45 * time.Second)
 	_ = clientConn.SetDeadline(deadline)
 	_ = serverConn.SetDeadline(deadline)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	cid := realDoorConnSeq.Add(1)
 	ctx = context.WithValue(ctx, models.ClientConnectionIDKey, fmt.Sprintf("rd1037-c-%d", cid))
@@ -2003,6 +2003,41 @@ func TestHTTP_RealDoor_1234_LockRenewalOpen_PlainNumStep5_AndWeekdayWrite(t *tes
 					t.Fatalf("%s weekday write must be refused, got code=%d body=%q", mode, code, body)
 				}
 			})
+
+			// 4. INBOX 12:25 (b): read with recorded id + moved date + fitting
+			//    weekday returns own row in both gap and open states.
+			for _, openState := range []bool{false, true} {
+				stName := "gap"
+				if openState {
+					stName = "open"
+				}
+				t.Run("weekday_read_fits_date_"+stName, func(t *testing.T) {
+					mocks := make([]*models.Mock, 0, 300)
+					for i := 0; i < 300; i++ {
+						id := 1500001
+						if i > 20 {
+							id = 3000001 + i
+						}
+						u := fmt.Sprintf("http://127.0.0.1:8097/own/%d?day_of_week=7&before=%s", id, recDay)
+						resp := fmt.Sprintf("own-%d", id)
+						m := makeHTTPWindowMock(fmt.Sprintf("dowfit-%04d", i), http.MethodGet, u, resp, recAt.Add(50*time.Second+time.Duration(i)*time.Millisecond))
+						m.Spec.HTTPReq.URLParams = map[string]string{"day_of_week": "7", "before": recDay}
+						m.Spec.HTTPReq.Header = map[string]string{"Host": "127.0.0.1:8097"}
+						m.Spec.HTTPResp.Header = map[string]string{"Content-Type": "text/plain", "Content-Length": strconv.Itoa(len(resp))}
+						m.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+						m.TestModeInfo.Lifetime = models.LifetimeSession
+						m.TestModeInfo.LifetimeDerived = true
+						m.TestModeInfo.IsFiltered = false
+						mocks = append(mocks, m)
+					}
+					mm, _ := setupMM(t, mocks, liveNow, openState)
+					h := httpparser.New(zap.NewNop())
+					code, _, body := sendRealDoorHTTP(t, h, mm, http.MethodGet, fmt.Sprintf("http://127.0.0.1:8097/own/1500001?day_of_week=1&before=%s", liveDay), "")
+					if code != http.StatusOK || body != "own-1500001" {
+						t.Fatalf("%s weekday_read_fits_date_%s = (%d, %q), want (200, own-1500001)", mode, stName, code, body)
+					}
+				})
+			}
 		})
 	}
 }

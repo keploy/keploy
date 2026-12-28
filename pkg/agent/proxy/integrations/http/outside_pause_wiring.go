@@ -2000,9 +2000,11 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 	for _, m := range pool {
 		addCand(m)
 	}
-	if otPool, _, okOT := integrations.OutsideTestPool(mockDb, models.HTTP); okOT {
-		for _, m := range otPool {
-			addCand(m)
+	if !isBucketNarrowed(ctx) || len(raw) == 0 {
+		if otPool, _, okOT := integrations.OutsideTestPool(mockDb, models.HTTP); okOT {
+			for _, m := range otPool {
+				addCand(m)
+			}
 		}
 	}
 	if len(raw) == 0 {
@@ -3397,6 +3399,9 @@ func outsideReadDiffValueAllowed(ctx context.Context, mockDb integrations.MockMe
 		liveNow := integrations.AppClockNow(mockDb, time.Now())
 		if isClockDateOrTimePair(recVal, recAt, liveVal, liveNow) ||
 			isDatedTextAllowedPair(recVal, recAt, liveVal, liveNow) {
+			return true
+		}
+		if isHTTPBucketWeekdayField(p) && httpBucketWeekdayMatchesTime(liveVal, liveNow, httpAppZoneOf(ctx)) {
 			return true
 		}
 		if hasDatedTextNonDateMismatch(recVal, recAt, liveVal, liveNow) ||
