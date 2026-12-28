@@ -7983,6 +7983,9 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 		}
 		if !isMockReplay && matchedMock != nil && matchedMock.Name != "" {
 			if !mysqlCommandIsWrite(req, decodeCtx) && !outsideWriteClaimed && !mysqlOutsideAuthDiffers(mockDb, matchedMock, decodeCtx) {
+				if len(mysqlWinKeys) > 0 {
+					_ = integrations.AdmitWindowMock(mockDb, matchedMock)
+				}
 				if dbUsed := integrations.ServingIn(ctx, mockDb); dbUsed != nil {
 					_ = dbUsed.MarkMockAsUsed(*matchedMock)
 				}

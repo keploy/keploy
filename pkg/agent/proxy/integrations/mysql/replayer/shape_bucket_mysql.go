@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -586,6 +587,7 @@ func extractMySQLShapeBucketRec(m *models.Mock, scope mysqlShapeBucketScope) int
 		hasClock, nonClockCount, hasUUID := mysqlSlotsHaveClock(rawVals, nil)
 		hasAnchor := nonClockCount >= 2
 		slots := make([]integrations.ShapeBucketSlot, len(shape.literals))
+		markedArr := make([]bool, len(shape.literals))
 		for k := range shape.literals {
 			colName := ""
 			if k < len(fnames.litCols) {
@@ -598,6 +600,7 @@ func extractMySQLShapeBucketRec(m *models.Mock, scope mysqlShapeBucketScope) int
 			rv := rawVals[k]
 			marked := mysqlMockSlotMarkedNoiseWithVal(m, true, k, rv, rv) ||
 				(!integrations.IsLockNameField(colName) && mysqlShapeNoiseCoversSlot(scope.shapeNoise, true, k))
+			markedArr[k] = marked
 			echoes := false
 			if isWrite && !isNulls[k] && mysqlSlotCanEchoID(rv) {
 				needle := rv
@@ -616,6 +619,7 @@ func extractMySQLShapeBucketRec(m *models.Mock, scope mysqlShapeBucketScope) int
 				false, answerHasData, echoes, marked, isNulls[k], false, rv, scope,
 			)
 		}
+		slots = appendMySQLCompoundJSONUUIDSlots(slots, rawVals, isNulls, markedArr, m, isWrite, false, scope, &answerHasData, &flags)
 		return integrations.ShapeBucketExtracted{
 			Slots:         slots,
 			AnswerHasData: answerHasData,
@@ -674,6 +678,7 @@ func extractMySQLShapeBucketRec(m *models.Mock, scope mysqlShapeBucketScope) int
 		hasClock, nonClockCount, hasUUID := mysqlSlotsHaveClock(rawVals, isTimes)
 		hasAnchor := nonClockCount >= 2
 		slots := make([]integrations.ShapeBucketSlot, totalN)
+		markedArr := make([]bool, totalN)
 		for k := range ep.Parameters {
 			colName := ""
 			if k < len(fnames.paramCols) {
@@ -686,6 +691,7 @@ func extractMySQLShapeBucketRec(m *models.Mock, scope mysqlShapeBucketScope) int
 			rv := rawVals[k]
 			marked := mysqlMockSlotMarkedNoiseWithVal(m, false, k, rv, rv) ||
 				(!integrations.IsLockNameField(colName) && mysqlShapeNoiseCoversSlot(scope.shapeNoise, false, k))
+			markedArr[k] = marked
 			echoes := false
 			if isWrite && !isNulls[k] && mysqlSlotCanEchoID(rv) {
 				needle := rv
@@ -717,12 +723,14 @@ func extractMySQLShapeBucketRec(m *models.Mock, scope mysqlShapeBucketScope) int
 			rv := rawVals[idxPos]
 			marked := mysqlMockSlotMarkedNoiseWithVal(m, true, k, rv, rv) ||
 				(!integrations.IsLockNameField(colName) && mysqlShapeNoiseCoversSlot(scope.shapeNoise, true, k))
+			markedArr[idxPos] = marked
 			slots[idxPos] = classifyMySQLShapeBucketSlot(
 				sqlText, false, k, colName, role, litHasRowKey,
 				isWrite, isInsert, hasClock, hasAnchor, hasUUID,
 				false, answerHasData, false, marked, isNulls[idxPos], false, rv, scope,
 			)
 		}
+		slots = appendMySQLCompoundJSONUUIDSlots(slots, rawVals, isNulls, markedArr, m, isWrite, false, scope, &answerHasData, &flags)
 		return integrations.ShapeBucketExtracted{
 			Slots:         slots,
 			AnswerHasData: answerHasData,
@@ -785,6 +793,7 @@ func extractMySQLShapeBucketLive(
 		hasClock, nonClockCount, hasUUID := mysqlSlotsHaveClock(rawVals, nil)
 		hasAnchor := nonClockCount >= 2
 		slots := make([]integrations.ShapeBucketSlot, len(shape.literals))
+		markedArr := make([]bool, len(shape.literals))
 		for k := range shape.literals {
 			colName := ""
 			if k < len(fnames.litCols) {
@@ -794,6 +803,8 @@ func extractMySQLShapeBucketLive(
 			if rolesOK && k < len(roles) {
 				role = roles[k]
 			}
+			marked := !integrations.IsLockNameField(colName) && mysqlShapeNoiseCoversSlot(scope.shapeNoise, true, k)
+			markedArr[k] = marked
 			// On the live side (isLive=true), we don't yet know whether recorded
 			// answers carry data; keep UUID as ShapeBucketSlotUUID and plain
 			// integers as ShapeBucketSlotPlain so idx.posUnsafe (built from the
@@ -801,9 +812,10 @@ func extractMySQLShapeBucketLive(
 			slots[k] = classifyMySQLShapeBucketSlot(
 				sqlText, false, k, colName, role, hasRowKey,
 				isWrite, isInsert, hasClock, hasAnchor, hasUUID,
-				true, false, false, !integrations.IsLockNameField(colName) && mysqlShapeNoiseCoversSlot(scope.shapeNoise, true, k), isNulls[k], false, rawVals[k], scope,
+				true, false, false, marked, isNulls[k], false, rawVals[k], scope,
 			)
 		}
+		slots = appendMySQLCompoundJSONUUIDSlots(slots, rawVals, isNulls, markedArr, nil, isWrite, true, scope, nil, nil)
 		return slots, loginHash, true
 
 	case comStmtExecute:
@@ -860,6 +872,7 @@ func extractMySQLShapeBucketLive(
 		hasClock, nonClockCount, hasUUID := mysqlSlotsHaveClock(rawVals, isTimes)
 		hasAnchor := nonClockCount >= 2
 		slots := make([]integrations.ShapeBucketSlot, totalN)
+		markedArr := make([]bool, totalN)
 		for k := 0; k < n; k++ {
 			colName := ""
 			if k < len(fnames.paramCols) {
@@ -869,10 +882,12 @@ func extractMySQLShapeBucketLive(
 			if rolesOK && k < len(roles) {
 				role = roles[k]
 			}
+			marked := !integrations.IsLockNameField(colName) && mysqlShapeNoiseCoversSlot(scope.shapeNoise, false, k)
+			markedArr[k] = marked
 			slots[k] = classifyMySQLShapeBucketSlot(
 				liveSQL, true, k, colName, role, hasRowKey,
 				isWrite, isInsert, hasClock, hasAnchor, hasUUID,
-				true, false, false, !integrations.IsLockNameField(colName) && mysqlShapeNoiseCoversSlot(scope.shapeNoise, false, k), isNulls[k], isTimes[k], rawVals[k], scope,
+				true, false, false, marked, isNulls[k], isTimes[k], rawVals[k], scope,
 			)
 		}
 		for k := 0; k < litN; k++ {
@@ -885,12 +900,15 @@ func extractMySQLShapeBucketLive(
 				role = litRoles[k]
 			}
 			idxPos := n + k
+			marked := !integrations.IsLockNameField(colName) && mysqlShapeNoiseCoversSlot(scope.shapeNoise, true, k)
+			markedArr[idxPos] = marked
 			slots[idxPos] = classifyMySQLShapeBucketSlot(
 				liveSQL, false, k, colName, role, litHasRowKey,
 				isWrite, isInsert, hasClock, hasAnchor, hasUUID,
-				true, false, false, !integrations.IsLockNameField(colName) && mysqlShapeNoiseCoversSlot(scope.shapeNoise, true, k), isNulls[idxPos], false, rawVals[idxPos], scope,
+				true, false, false, marked, isNulls[idxPos], false, rawVals[idxPos], scope,
 			)
 		}
+		slots = appendMySQLCompoundJSONUUIDSlots(slots, rawVals, isNulls, markedArr, nil, isWrite, true, scope, nil, nil)
 		return slots, loginHash, true
 
 	default:
@@ -1416,18 +1434,21 @@ func mysqlRunShapeBucketQuery(
 	}
 	if res.GiantBucket {
 		var calReadSlots []int
-		var compoundReadSlots []int
+		var compoundSlots []int
 		hasCalWeekdayNameSlot := false
-		if !isWrite {
-			for p, sl := range liveSlots {
-				if idx.PosDroppedForSize(p) {
+		for p, sl := range liveSlots {
+			if idx.PosDroppedForSize(p) {
+				if !isWrite {
 					return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 				}
-				if sl.Class == integrations.ShapeBucketSlotUnsafe || idx.PosUnsafe(p) {
-					if mysqlSlotValueIsListOrCompound(strings.TrimSpace(sl.Value)) {
-						compoundReadSlots = append(compoundReadSlots, p)
-						continue
-					}
+				continue
+			}
+			if sl.Class == integrations.ShapeBucketSlotUnsafe || idx.PosUnsafe(p) {
+				if mysqlSlotValueIsListOrCompound(strings.TrimSpace(sl.Value)) {
+					compoundSlots = append(compoundSlots, p)
+					continue
+				}
+				if !isWrite {
 					if !mysqlGiantReadSlotIsCalendarOrBootUUID(req, liveSQL, liveParams, p, sl, atAppStart) {
 						return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 					}
@@ -1440,14 +1461,28 @@ func mysqlRunShapeBucketQuery(
 				}
 			}
 		}
-		if !isWrite && len(compoundReadSlots) > 0 {
+		if !isWrite && len(compoundSlots) > 0 {
 			if atAppStart || !bigShapeNoWalk || !idx.Complete || idx.Truncated || streamFn == nil {
 				return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 			}
-			return mysqlRunCompoundJSONReadBatchedFallback(
-				ctx, mockDb, idx, shapeKey, tag, now, appZone, loginHash,
-				scope, liveSlots, compoundReadSlots, streamFn, isHidden, hasRedaction, hydrateOne,
+			return mysqlRunCompoundJSONBatchedFallback(
+				ctx, mockDb, idx, shapeKey, tag, now, appZone, false, outside,
+				scope, liveSlots, compoundSlots, streamFn, isHidden, hasRedaction, hydrateOne,
 			)
+		}
+		if isWrite && idx.AllAnswersHaveData && len(compoundSlots) > 0 && !atAppStart && bigShapeNoWalk && idx.Complete && !idx.Truncated && streamFn != nil {
+			bfRes := mysqlRunCompoundJSONBatchedFallback(
+				ctx, mockDb, idx, shapeKey, tag, now, appZone, true, outside,
+				scope, liveSlots, compoundSlots, streamFn, isHidden, hasRedaction, hydrateOne,
+			)
+			switch bfRes.outcome {
+			case mysqlShapeBucketNarrowed, mysqlShapeBucketSlowPath:
+				return bfRes
+			case mysqlShapeBucketRefused:
+				if !outside || idx.AllEchoID {
+					return bfRes
+				}
+			}
 		}
 		if isWrite && !atAppStart && bigShapeNoWalk {
 			// Writes with a new weekday (number or English weekday name,
@@ -1679,6 +1714,18 @@ func mysqlRunShapeBucketQuery(
 			return mysqlShapeBucketResult{outcome: mysqlShapeBucketNarrowed, candidates: []*models.Mock{picked}}
 		}
 		if claimRes.Outcome == integrations.ShapeBucketClaimOutcomeWindowEnded {
+			// A write whose ID lives only inside a list or JSON text must
+			// never be refused at look 64: continue via the shared batched
+			// fallback pass and refuse only if that pass finds nothing.
+			if isWrite && len(compoundSlots) > 0 {
+				if atAppStart || !bigShapeNoWalk || !idx.Complete || idx.Truncated || streamFn == nil {
+					return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
+				}
+				return mysqlRunCompoundJSONBatchedFallback(
+					ctx, mockDb, idx, shapeKey, tag, now, appZone, true, outside,
+					scope, liveSlots, compoundSlots, streamFn, isHidden, hasRedaction, hydrateOne,
+				)
+			}
 			// For mixed English weekday names (not indexed by posPreferNumber),
 			// fall back to the slow path if multiple distinct weekday names were
 			// observed in the window so a later weekday block is never missed.
@@ -2273,7 +2320,7 @@ func mysqlExtractCompoundSlotString(m *models.Mock, slotIdx int) (string, bool) 
 	return "", false
 }
 
-func mysqlRunCompoundJSONReadBatchedFallback(
+func mysqlRunCompoundJSONBatchedFallback(
 	ctx context.Context,
 	mockDb integrations.MockMemDb,
 	idx *integrations.ShapeBucketIndex,
@@ -2281,7 +2328,8 @@ func mysqlRunCompoundJSONReadBatchedFallback(
 	viewTag string,
 	now time.Time,
 	appZone *time.Location,
-	liveLogin uint64,
+	isWrite bool,
+	outside bool,
 	scope mysqlShapeBucketScope,
 	liveSlots []integrations.ShapeBucketSlot,
 	compoundSlots []int,
@@ -2318,7 +2366,10 @@ func mysqlRunCompoundJSONReadBatchedFallback(
 	// goroutine for every streamed recording. Enforce isHidden, check EVERY
 	// top-level non-unsafe UUID key (so shared tenant_id + unique order_id
 	// narrows cleanly), track per-key multi-UUID evidence for single-UUID
-	// cohorts, and fall back to SlowPath instead of truncating if >64 match.
+	// read cohorts, and fall back to SlowPath instead of truncating if >64
+	// match. Login/rename checks remain enforced authoritatively by match.go
+	// on the narrowed candidates so renamed or omitted user metadata is never
+	// falsely refused here.
 	matchedCount := 0
 	capHit := false
 	const capCandidates = 64
@@ -2332,11 +2383,8 @@ func mysqlRunCompoundJSONReadBatchedFallback(
 		if isHidden != nil && isHidden(m) {
 			return false
 		}
-		if liveLogin != 0 {
-			recDB, recUser := mysqlRecordedDBAndUser(m)
-			if mh := mysqlShapeBucketLoginHash(recDB, recUser); mh != 0 && mh != liveLogin {
-				return false
-			}
+		if isWrite && outside && mysqlOutsideWriteBelongsToAnyTest(mockDb, m) {
+			return false
 		}
 		if len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 {
 			if matchedCount >= capCandidates {
@@ -2358,11 +2406,18 @@ func mysqlRunCompoundJSONReadBatchedFallback(
 			if !cachedSlotOK {
 				continue
 			}
-			_, recU, okU := mysqlExtractJSONTopLevelIdentityUUIDForKey(cachedSlotRaw, lr.key)
+			var recU string
+			var okU, matchedU bool
+			if strings.HasSuffix(lr.key, "[]") {
+				matchedU, recU, okU = mysqlMatchJSONArrayIdentityUUIDForKey(cachedSlotRaw, lr.key, lr.uuid)
+			} else {
+				_, recU, okU = mysqlExtractJSONTopLevelIdentityUUIDForKey(cachedSlotRaw, lr.key)
+				matchedU = okU && strings.EqualFold(recU, lr.uuid)
+			}
 			if !okU || recU == "" {
 				continue
 			}
-			if !strings.EqualFold(recU, lr.uuid) {
+			if !matchedU {
 				anyConflict = true
 				if firstMismatchUUID[i] == "" {
 					firstMismatchUUID[i] = recU
@@ -2383,29 +2438,35 @@ func mysqlRunCompoundJSONReadBatchedFallback(
 		return true
 	}
 
+	batchTag := viewTag + ":jsonread"
+	if isWrite {
+		batchTag = viewTag + ":jsonwrite"
+	}
 	batchRes, err := integrations.RunShapeBucketBatchedFallback(
-		ctx, mockDb, models.MySQL, shapeKey, viewTag+":jsonread",
+		ctx, mockDb, models.MySQL, shapeKey, batchTag,
 		[32]byte{}, now, appZone, nil, batchedStream, matchFn,
 	)
 	if err != nil || capHit {
 		return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 	}
 	if batchRes.NothingThere {
-		anyMultiConflict := false
-		singleName := ""
-		for i := range liveReqs {
-			if sawMultiUUID[i] {
-				anyMultiConflict = true
+		if !isWrite {
+			anyMultiConflict := false
+			singleName := ""
+			for i := range liveReqs {
+				if sawMultiUUID[i] {
+					anyMultiConflict = true
+				}
+				if singleName == "" && firstMismatchName[i] != "" {
+					singleName = firstMismatchName[i]
+				}
 			}
-			if singleName == "" && firstMismatchName[i] != "" {
-				singleName = firstMismatchName[i]
+			if !anyMultiConflict && singleName != "" && hydrateOne != nil {
+				if m := hydrateOne(singleName); m != nil {
+					return mysqlShapeBucketResult{outcome: mysqlShapeBucketNarrowed, candidates: []*models.Mock{m}}
+				}
+				return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 			}
-		}
-		if !anyMultiConflict && singleName != "" && hydrateOne != nil {
-			if m := hydrateOne(singleName); m != nil {
-				return mysqlShapeBucketResult{outcome: mysqlShapeBucketNarrowed, candidates: []*models.Mock{m}}
-			}
-			return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 		}
 		return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}
 	}
@@ -2450,14 +2511,115 @@ func isMySQLUnsafeJSONUUIDKey(key string) bool {
 	return false
 }
 
-// mysqlExtractAllJSONTopLevelIdentityUUIDs scans top-level "key":"value" pairs
-// of a JSON object without allocating a map/slice tree, returning every
-// non-unsafe key whose string value is a 36-char UUID.
+// appendMySQLCompoundJSONUUIDSlots appends canonical virtual ShapeBucketSlotUUID
+// entries (prefixed by a key-schema guard slot) for any non-noise compound JSON
+// slot whose top-level identity UUIDs are scalar strings or single-element
+// string arrays (e.g. '{"id":"<uuid>","items":[...]}' or '{"ids":["<uuid>"]}').
+// Multi-element UUID arrays are left unindexed so ShapeBucketIndex routes them
+// to mysqlRunCompoundJSONBatchedFallback with full order-insensitive set matching.
+func appendMySQLCompoundJSONUUIDSlots(
+	slots []integrations.ShapeBucketSlot,
+	rawVals []string,
+	isNulls []bool,
+	markedNoise []bool,
+	m *models.Mock,
+	isWrite bool,
+	isLive bool,
+	scope mysqlShapeBucketScope,
+	answerHasData *bool,
+	flags *integrations.ShapeBucketRecFlags,
+) []integrations.ShapeBucketSlot {
+	for k := 0; k < len(rawVals); k++ {
+		if (k < len(isNulls) && isNulls[k]) || (k < len(markedNoise) && markedNoise[k]) {
+			continue
+		}
+		trimmed := strings.TrimSpace(rawVals[k])
+		if !mysqlSlotValueIsListOrCompound(trimmed) {
+			continue
+		}
+		pairs, multiArr := mysqlExtractCanonicalJSONIdentityUUIDs(trimmed)
+		if multiArr || len(pairs) == 0 {
+			continue
+		}
+		if len(pairs) > 1 {
+			sort.Slice(pairs, func(i, j int) bool {
+				return pairs[i][0] < pairs[j][0]
+			})
+		}
+		var sigB strings.Builder
+		sigB.WriteString("jkey:")
+		sigB.WriteString(strconv.Itoa(k))
+		sigB.WriteByte(':')
+		for i, kv := range pairs {
+			if i > 0 {
+				sigB.WriteByte(',')
+			}
+			sigB.WriteString(kv[0])
+		}
+		slots = append(slots, integrations.ShapeBucketSlot{
+			Value:           sigB.String(),
+			Class:           integrations.ShapeBucketSlotPlain,
+			CaseInsensitive: false,
+			TrimBlank:       false,
+		})
+		for _, kv := range pairs {
+			keyName := strings.TrimSuffix(kv[0], "[]")
+			uuidVal := kv[1]
+			if !isLive && isWrite && m != nil && answerHasData != nil && flags != nil {
+				if mysqlResponseEchoesValue(m, uuidVal) {
+					*answerHasData = true
+					*flags |= integrations.ShapeBucketRecHasData | integrations.ShapeBucketRecEchoesID
+				}
+			}
+			cls := integrations.ShapeBucketSlotUUID
+			if scope.atAppStart && !isWrite {
+				cls = integrations.ShapeBucketSlotUnsafe
+			}
+			slots = append(slots, integrations.ShapeBucketSlot{
+				FieldName:       keyName,
+				Value:           uuidVal,
+				Class:           cls,
+				CaseInsensitive: true,
+				TrimBlank:       true,
+			})
+		}
+	}
+	return slots
+}
+
+// mysqlExtractCanonicalJSONIdentityUUIDs returns every top-level non-unsafe
+// identity UUID ("key":"uuid", "key":["uuid"], or bare ["uuid"]) suitable for
+// deterministic ShapeBucketIndex virtual slots. If any array contains >=2
+// UUID elements (requiring order-insensitive set matching), multiArr is true.
+func mysqlExtractCanonicalJSONIdentityUUIDs(s string) (pairs [][2]string, multiArr bool) {
+	seenKey := make(map[string]int, 4)
+	mysqlWalkJSONTopLevelIdentityUUIDs(s, "", func(k, v string) bool {
+		if idx, exists := seenKey[k]; exists {
+			_ = idx
+			multiArr = true
+			return false
+		}
+		seenKey[k] = len(pairs)
+		pairs = append(pairs, [2]string{k, v})
+		if len(pairs) >= 8 {
+			return false
+		}
+		return true
+	})
+	if multiArr {
+		return nil, true
+	}
+	return pairs, false
+}
+
+// mysqlExtractAllJSONTopLevelIdentityUUIDs scans top-level "key":"value" pairs,
+// "key":["uuid",...] arrays, and bare ["uuid",...] arrays without allocating a
+// map/slice tree, returning every non-unsafe identity UUID.
 func mysqlExtractAllJSONTopLevelIdentityUUIDs(s string) [][2]string {
 	var out [][2]string
 	mysqlWalkJSONTopLevelIdentityUUIDs(s, "", func(k, v string) bool {
 		out = append(out, [2]string{k, v})
-		return len(out) < 8
+		return len(out) < 16
 	})
 	return out
 }
@@ -2472,9 +2634,32 @@ func mysqlExtractJSONTopLevelIdentityUUIDForKey(s, wantKey string) (string, stri
 	return foundK, foundV, found
 }
 
+// mysqlMatchJSONArrayIdentityUUIDForKey reports whether the JSON array at
+// wantKey (e.g. "ids[]" or "[]") contains wantUUID (case-insensitive), plus
+// a representative recorded UUID when at least one UUID was present.
+func mysqlMatchJSONArrayIdentityUUIDForKey(s, wantKey, wantUUID string) (matched bool, firstRec string, ok bool) {
+	mysqlWalkJSONTopLevelIdentityUUIDs(s, wantKey, func(_, v string) bool {
+		ok = true
+		if firstRec == "" {
+			firstRec = v
+		}
+		if strings.EqualFold(v, wantUUID) {
+			matched = true
+			return false
+		}
+		return true
+	})
+	return matched, firstRec, ok
+}
+
 func mysqlWalkJSONTopLevelIdentityUUIDs(s, wantKey string, yield func(k, v string) bool) {
 	n := len(s)
-	if n < 44 || s[0] != '{' || s[n-1] != '}' {
+	if n < 40 {
+		return
+	}
+	isObj := s[0] == '{' && s[n-1] == '}'
+	isArr := s[0] == '[' && s[n-1] == ']'
+	if !isObj && !isArr {
 		return
 	}
 	skipWS := func(i int) int {
@@ -2542,11 +2727,56 @@ func mysqlWalkJSONTopLevelIdentityUUIDs(s, wantKey string, yield func(k, v strin
 			}
 			return i, false
 		default:
-			for i < n && s[i] != ',' && s[i] != '}' && s[i] != ' ' && s[i] != '\t' && s[i] != '\r' && s[i] != '\n' {
+			for i < n && s[i] != ',' && s[i] != '}' && s[i] != ']' && s[i] != ' ' && s[i] != '\t' && s[i] != '\r' && s[i] != '\n' {
 				i++
 			}
 			return i, true
 		}
+	}
+	scanUUIDArray := func(i int, arrKey string) (int, bool, bool) {
+		if i >= n || s[i] != '[' {
+			return i, false, false
+		}
+		i++
+		for i < n {
+			i = skipWS(i)
+			if i >= n {
+				return i, false, false
+			}
+			if s[i] == ']' {
+				return i + 1, true, true
+			}
+			if s[i] == ',' {
+				i++
+				continue
+			}
+			if s[i] == '"' {
+				v, afterV, okV := readStr(i)
+				if !okV {
+					return afterV, false, false
+				}
+				if (wantKey == "" || wantKey == arrKey) && looksLikeMySQLUUID36(v) {
+					if !yield(arrKey, v) {
+						return afterV, true, false
+					}
+				}
+				i = afterV
+				continue
+			}
+			afterV, okV := skipVal(i)
+			if !okV {
+				return afterV, false, false
+			}
+			i = afterV
+		}
+		return i, false, false
+	}
+
+	if isArr {
+		if wantKey == "" || wantKey == "[]" {
+			_, _, _ = scanUUIDArray(0, "[]")
+		}
+		return
 	}
 
 	i := 1
@@ -2580,6 +2810,17 @@ func mysqlWalkJSONTopLevelIdentityUUIDs(s, wantKey string, yield func(k, v strin
 			}
 			i = afterV
 			continue
+		}
+		if i < n && s[i] == '[' {
+			arrKey := k + "[]"
+			if (wantKey == "" || wantKey == arrKey) && !isMySQLUnsafeJSONUUIDKey(k) {
+				afterV, okV, cont := scanUUIDArray(i, arrKey)
+				if !okV || !cont {
+					return
+				}
+				i = afterV
+				continue
+			}
 		}
 		afterV, okV := skipVal(i)
 		if !okV {

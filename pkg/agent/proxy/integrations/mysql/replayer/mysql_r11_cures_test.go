@@ -518,10 +518,9 @@ func TestMySQL_ClassL_AnsweredRecordingAlwaysInGetConsumedMocks(t *testing.T) {
 }
 
 // TestMySQL_1645_Case2_OpenTest_ListAndEveryday_NewUUIDOwnRecordingsServed
-// proves INBOX 16:45 Case 2 (list / unplannable call with new UUID + today when
-// a test is OPEN and has its own recordings -> own recordings served once each,
-// never leaking an earlier test's recording) and INBOX 16:51 #2 (the everyday
-// open-test cell for reads and writes, with and without a list).
+// proves that list and plain open-test calls carrying a new UUID + today's date
+// serve the open test's own recordings once each and never leak an earlier
+// test's recording, across reads and writes with 1 and 200 callers.
 func TestMySQL_1645_Case2_OpenTest_ListAndEveryday_NewUUIDOwnRecordingsServed(t *testing.T) {
 	ctx := context.Background()
 	recBase := time.Date(2026, 12, 27, 17, 0, 0, 0, time.UTC)
@@ -770,4 +769,302 @@ func TestMySQL_JSONRead_SharedTenantUniqueOrder_Over64Rows(t *testing.T) {
 	if answered.Load() != 0 {
 		t.Fatalf("unknown order_id with shared tenant_id: want 0/200 answered, got %d", answered.Load())
 	}
+}
+
+// TestMySQL_1717_20ElemList_RecordedIDAtPlace150_OpenAndGap_1And200Callers
+// verifies that 300 recordings with a 20-element JSON list (id only inside JSON)
+// and today's date answer recorded ID at place 150 (past the 64-look window)
+// for both reads and echoing/bare-OK writes, in both test-open and between-tests
+// states, with 1 caller and 200 concurrent callers.
+func TestMySQL_1717_20ElemList_RecordedIDAtPlace150_OpenAndGap_1And200Callers(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 27, 17, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 28, 17, 0, 0, 0, time.UTC)
+	items20 := buildMySQLCase2ItemsJSON(20)
+	const total = 300
+	const targetIdx = 150
+
+	for _, kind := range []string{"json_read", "json_write_bare", "json_write_echo"} {
+		for _, state := range []string{"open", "gap"} {
+			for _, callers := range []int{1, 200} {
+				t.Run(fmt.Sprintf("%s/%s/%dc", kind, state, callers), func(t *testing.T) {
+					bg := make([]*models.Mock, 0, total)
+					for i := 0; i < total; i++ {
+						uid := r11UUID(2400000 + i)
+						ts := recBase.Add(time.Duration(i) * time.Millisecond)
+						switch kind {
+						case "json_read":
+							q := fmt.Sprintf(
+								`SELECT val FROM list_orders WHERE made = '2026-12-27' AND payload = '{"id":"%s","items":%s}'`,
+								uid, items20,
+							)
+							bg = append(bg, r11QueryMock(fmt.Sprintf("lr-%04d", i), q, fmt.Sprintf("lr-val-%04d", i), ts, int64(i+1)))
+						case "json_write_bare":
+							q := fmt.Sprintf(
+								`INSERT INTO list_events(made, payload) VALUES ('2026-12-27', '{"id":"%s","items":%s}')`,
+								uid, items20,
+							)
+							bg = append(bg, r11WriteMock(fmt.Sprintf("lb-%04d", i), q, 0, ts, int64(i+1)))
+						case "json_write_echo":
+							q := fmt.Sprintf(
+								`INSERT INTO list_echo(made, payload) VALUES ('2026-12-27', '{"id":"%s","items":%s}')`,
+								uid, items20,
+							)
+							m := r11WriteMock(fmt.Sprintf("le-%04d", i), q, uint64(5000+i), ts, int64(i+1))
+							if okP, ok := m.Spec.MySQLResponses[0].Message.(*mysql.OKPacket); ok && okP != nil {
+								okP.Info = "id=" + uid
+							}
+							bg = append(bg, m)
+						}
+					}
+					var openOwn []*models.Mock
+					if state == "open" {
+						openOwn = []*models.Mock{}
+					}
+					mm := r11BuildWindowManager(t, bg, recBase, liveNow, openOwn, nil, nil)
+
+					var wg sync.WaitGroup
+					var bad atomic.Int64
+					var firstErr atomic.Value
+					for c := 0; c < callers; c++ {
+						wg.Add(1)
+						go func(ci int) {
+							defer wg.Done()
+							idx := targetIdx
+							if kind == "json_write_echo" && callers > 1 {
+								// Each concurrent echoing-write caller sends its own distinct
+								// recorded ID in [100..299] (all past the 64-look window).
+								idx = 100 + (ci % 200)
+							}
+							uid := r11UUID(2400000 + idx)
+							var q string
+							switch kind {
+							case "json_read":
+								q = fmt.Sprintf(`SELECT val FROM list_orders WHERE made = '2026-12-28' AND payload = '{"id":"%s","items":%s}'`, uid, items20)
+							case "json_write_bare":
+								q = fmt.Sprintf(`INSERT INTO list_events(made, payload) VALUES ('2026-12-28', '{"id":"%s","items":%s}')`, uid, items20)
+							case "json_write_echo":
+								q = fmt.Sprintf(`INSERT INTO list_echo(made, payload) VALUES ('2026-12-28', '{"id":"%s","items":%s}')`, uid, items20)
+							}
+							req, dc := mkPauseQueryLive(q)
+							dc.Database = "shop"
+							resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+							if err != nil || !ok || resp == nil {
+								bad.Add(1)
+								firstErr.CompareAndSwap(nil, fmt.Sprintf("caller=%d idx=%d ok=%v err=%v miss=%s", ci, idx, ok, err, miss))
+								return
+							}
+							switch kind {
+							case "json_read":
+								want := fmt.Sprintf("lr-val-%04d", idx)
+								if got := firstRowString(resp); got != want {
+									bad.Add(1)
+									firstErr.CompareAndSwap(nil, fmt.Sprintf("caller=%d got %q want %q", ci, got, want))
+								}
+							case "json_write_echo":
+								okP, _ := resp.Message.(*mysql.OKPacket)
+								wantID := uint64(5000 + idx)
+								if okP == nil || okP.LastInsertID != wantID {
+									bad.Add(1)
+									firstErr.CompareAndSwap(nil, fmt.Sprintf("caller=%d got okP=%+v want LastInsertID=%d", ci, okP, wantID))
+								}
+							}
+						}(c)
+					}
+					wg.Wait()
+					if bad.Load() != 0 {
+						t.Fatalf("%s/%s/%dc: %d/%d callers failed: %v", kind, state, callers, bad.Load(), callers, firstErr.Load())
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestMySQL_JSONContainsArrayUUID_6000Rows_OpenAndGap verifies the JSON_CONTAINS
+// list-in-JSON shape (`SELECT value FROM own WHERE JSON_CONTAINS(tag, '{"ids":["<uuid>"]}') AND made<'...'`)
+// across 6,000 off-heap recordings:
+//   - between tests: 1 caller and 200 concurrent callers with new UUIDs are
+//     refused in O(1) with zero post-build off-heap loads; recorded #150 is answered.
+//   - test open with 5 own recordings: 200 concurrent callers answer all 5 own
+//     rows and refuse the remaining 195 in O(1) with zero post-build off-heap loads.
+//   - multi-element UUID array (`{"ids":["<u1>","<u2>"]}`): recorded #150 in
+//     reversed order is answered via batched fallback past look 64, and 200
+//     unknown callers are refused.
+func TestMySQL_JSONContainsArrayUUID_6000Rows_OpenAndGap(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 27, 17, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 28, 17, 0, 0, 0, time.UTC)
+
+	t.Run("single_elem_json_contains_6000_gap_and_open", func(t *testing.T) {
+		const total = 6000
+		const ownCount = 5
+		for _, state := range []string{"gap", "open"} {
+			t.Run(state, func(t *testing.T) {
+				bg := make([]*models.Mock, 0, total)
+				for i := 0; i < total; i++ {
+					q := fmt.Sprintf(
+						`SELECT value FROM own WHERE JSON_CONTAINS(tag, '{"ids":["%s"]}') AND made<'2026-12-27'`,
+						r11UUID(3100000+i),
+					)
+					bg = append(bg, r11QueryMock(
+						fmt.Sprintf("jc-%05d", i), q, fmt.Sprintf("jc-val-%05d", i),
+						recBase.Add(time.Duration(i)*time.Microsecond), int64(i+1),
+					))
+				}
+				var openOwn []*models.Mock
+				if state == "open" {
+					openOwn = make([]*models.Mock, 0, ownCount)
+					for i := 0; i < ownCount; i++ {
+						q := fmt.Sprintf(
+							`SELECT value FROM own WHERE JSON_CONTAINS(tag, '{"ids":["%s"]}') AND made<'2026-12-27'`,
+							r11UUID(3200000+i),
+						)
+						m := r11QueryMock(
+							fmt.Sprintf("jc-own-%02d", i), q, fmt.Sprintf("jc-own-val-%02d", i),
+							recBase.Add(5*time.Minute+time.Duration(i)*time.Millisecond), int64(total+i+1),
+						)
+						m.TestModeInfo.IsFiltered = true
+						openOwn = append(openOwn, m)
+					}
+				}
+				var diskLoads atomic.Int64
+				mm := r11BuildWindowManager(t, bg, recBase, liveNow, openOwn, nil, &diskLoads)
+
+				// Warm index with 1 recorded #150 call (or first refused call).
+				q150 := fmt.Sprintf(
+					`SELECT value FROM own WHERE JSON_CONTAINS(tag, '{"ids":["%s"]}') AND made<'2026-12-28'`,
+					r11UUID(3100150),
+				)
+				req150, dc150 := mkPauseQueryLive(q150)
+				dc150.Database = "shop"
+				resp150, ok150, miss150, err150 := replayer.MatchForTest(ctx, zap.NewNop(), req150, mm, dc150)
+				if err150 != nil || !ok150 || resp150 == nil {
+					t.Fatalf("recorded #150 want ANSWERED, got ok=%v err=%v miss=%s", ok150, err150, miss150)
+				}
+				if state == "gap" && firstRowString(resp150) != "jc-val-00150" {
+					t.Fatalf("recorded #150 gap got %q want jc-val-00150", firstRowString(resp150))
+				}
+
+				// Prime index in open state too (first call may have consumed own-0).
+				if state == "open" {
+					// Refill fresh manager for exact 5-own + 195-refused accounting.
+					diskLoads.Store(0)
+					mm = r11BuildWindowManager(t, bg, recBase, liveNow, openOwn, nil, &diskLoads)
+				}
+
+				// Run 200 concurrent callers with brand-new UUIDs.
+				var wg sync.WaitGroup
+				var answered atomic.Int64
+				for c := 0; c < 200; c++ {
+					wg.Add(1)
+					go func(ci int) {
+						defer wg.Done()
+						q := fmt.Sprintf(
+							`SELECT value FROM own WHERE JSON_CONTAINS(tag, '{"ids":["%s"]}') AND made<'2026-12-28'`,
+							r11UUID(9100000+ci),
+						)
+						req, dc := mkPauseQueryLive(q)
+						dc.Database = "shop"
+						if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc); err == nil && ok && resp != nil {
+							answered.Add(1)
+						}
+					}(c)
+				}
+				wg.Wait()
+				wantAns := int64(0)
+				if state == "open" {
+					wantAns = ownCount
+				}
+				if answered.Load() != wantAns {
+					t.Fatalf("%s 200 callers new UUID: want %d answered, got %d", state, wantAns, answered.Load())
+				}
+				// Index + one-time shape-noise scan run at most once per staging
+				// (<= 2*total + 20 loads total), never per caller (200x).
+				if loads := diskLoads.Load(); loads > int64(2*total+20) {
+					t.Fatalf("%s 200 callers loaded %d off-heap mocks (want <= %d)", state, loads, 2*total+20)
+				}
+				// Subsequent 200 concurrent new-UUID callers must do ZERO off-heap loads.
+				beforeSecond := diskLoads.Load()
+				var wg2 sync.WaitGroup
+				var ans2 atomic.Int64
+				for c := 0; c < 200; c++ {
+					wg2.Add(1)
+					go func(ci int) {
+						defer wg2.Done()
+						q := fmt.Sprintf(
+							`SELECT value FROM own WHERE JSON_CONTAINS(tag, '{"ids":["%s"]}') AND made<'2026-12-28'`,
+							r11UUID(9200000+ci),
+						)
+						req, dc := mkPauseQueryLive(q)
+						dc.Database = "shop"
+						if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc); err == nil && ok && resp != nil {
+							ans2.Add(1)
+						}
+					}(c)
+				}
+				wg2.Wait()
+				if ans2.Load() != 0 {
+					t.Fatalf("%s second 200 callers new UUID: want 0 answered, got %d", state, ans2.Load())
+				}
+				if extra := diskLoads.Load() - beforeSecond; extra != 0 {
+					t.Fatalf("%s second 200 callers loaded %d off-heap mocks after warm index (want 0)", state, extra)
+				}
+			})
+		}
+	})
+
+	t.Run("multi_elem_json_array_300_place150_reordered_and_200_refused", func(t *testing.T) {
+		const total = 300
+		bg := make([]*models.Mock, 0, total)
+		for i := 0; i < total; i++ {
+			q := fmt.Sprintf(
+				`SELECT value FROM own WHERE JSON_CONTAINS(tag, '{"ids":["%s","%s"]}') AND made<'2026-12-27'`,
+				r11UUID(3300000+i), r11UUID(3400000+i),
+			)
+			bg = append(bg, r11QueryMock(
+				fmt.Sprintf("jm-%04d", i), q, fmt.Sprintf("jm-val-%04d", i),
+				recBase.Add(time.Duration(i)*time.Millisecond), int64(i+1),
+			))
+		}
+		mm := r11BuildWindowManager(t, bg, recBase, liveNow, nil, nil, nil)
+
+		// Recorded #150 with REVERSED array element order must still answer jm-val-0150.
+		q150 := fmt.Sprintf(
+			`SELECT value FROM own WHERE JSON_CONTAINS(tag, '{"ids":["%s","%s"]}') AND made<'2026-12-28'`,
+			r11UUID(3400150), r11UUID(3300150),
+		)
+		req150, dc150 := mkPauseQueryLive(q150)
+		dc150.Database = "shop"
+		resp150, ok150, miss150, err150 := replayer.MatchForTest(ctx, zap.NewNop(), req150, mm, dc150)
+		if err150 != nil || !ok150 || resp150 == nil {
+			t.Fatalf("reordered multi-elem #150 want ANSWERED, got ok=%v err=%v miss=%s", ok150, err150, miss150)
+		}
+		if got := firstRowString(resp150); got != "jm-val-0150" {
+			t.Fatalf("reordered multi-elem #150 got %q want jm-val-0150", got)
+		}
+
+		// 200 concurrent callers with unknown UUIDs must all be refused.
+		var wg sync.WaitGroup
+		var answered atomic.Int64
+		for c := 0; c < 200; c++ {
+			wg.Add(1)
+			go func(ci int) {
+				defer wg.Done()
+				q := fmt.Sprintf(
+					`SELECT value FROM own WHERE JSON_CONTAINS(tag, '{"ids":["%s","%s"]}') AND made<'2026-12-28'`,
+					r11UUID(9300000+ci), r11UUID(9400000+ci),
+				)
+				req, dc := mkPauseQueryLive(q)
+				dc.Database = "shop"
+				if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc); err == nil && ok && resp != nil {
+					answered.Add(1)
+				}
+			}(c)
+		}
+		wg.Wait()
+		if answered.Load() != 0 {
+			t.Fatalf("multi-elem unknown 200c: want 0 answered, got %d", answered.Load())
+		}
+	})
 }
