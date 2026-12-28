@@ -3855,8 +3855,7 @@ func isOwnSameClockDistanceDateFit(matched *models.Mock, reqBuff [][]byte, baseO
 			if !rOK || !lOK || rSep != '-' || lSep != '-' {
 				continue
 			}
-			if !dynamicval.SameClockDistance(recTok, liveTok, checkOpts) &&
-				!dynamicval.SameClockDistanceAcrossZones(recTok, recAt, liveTok, liveNow) {
+			if !dynamicval.SameClockDateInKnownZones(recTok, liveTok, checkOpts) {
 				continue
 			}
 			foundDateEnd = s + 10

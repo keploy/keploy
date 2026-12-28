@@ -446,8 +446,9 @@ func appendGenericOutsideWriteDiffs(dst []integrations.OutsideWriteDiff, res dyn
 		}
 		if hasDate || !hasNonDate {
 			add(integrations.OutsideWriteDiff{
-				Verdict: dynamicval.VerdictAppMinted,
-				Kind:    dynamicval.KindTimestamp,
+				Verdict:      dynamicval.VerdictAppMinted,
+				Kind:         dynamicval.KindTimestamp,
+				DateZoneRank: res.dateZoneRank,
 			})
 		}
 	}
@@ -1268,6 +1269,23 @@ func matchOutsideChangedWritePool(
 				pool = tmp
 			}
 		}
+		if len(pool) > 1 {
+			minZoneRank := pool[0].res.dateZoneRank
+			for _, f := range pool[1:] {
+				if f.res.dateZoneRank < minZoneRank {
+					minZoneRank = f.res.dateZoneRank
+				}
+			}
+			tmp := make([]scoredCand, 0, len(pool))
+			for _, f := range pool {
+				if f.res.dateZoneRank == minZoneRank {
+					tmp = append(tmp, f)
+				}
+			}
+			if len(tmp) > 0 {
+				pool = tmp
+			}
+		}
 		minDiffs := -1
 		for _, f := range pool {
 			d := 0
@@ -1740,6 +1758,13 @@ func matchOutsideChangedWritePool(
 		return !ownerDecided || ownerAllowed[m]
 	}
 
+	candDiffByMock := make(map[*models.Mock][]integrations.OutsideWriteDiff, len(fits))
+	for _, f := range fits {
+		if f.m != nil {
+			candDiffByMock[f.m] = appendGenericOutsideWriteDiffs(nil, f.res, f.byNoise)
+		}
+	}
+
 	shapeKey := liveShapeKey
 	req := integrations.OutsideChangedCallRequest[*models.Mock]{
 		ShapeKey: shapeKey,
@@ -1748,6 +1773,12 @@ func matchOutsideChangedWritePool(
 		IsUsed:   reqIsUsed,
 		Fits: func(m *models.Mock) bool {
 			return parserFits(m) && fitAllowed(m)
+		},
+		CandidateDiffs: func(m *models.Mock) []integrations.OutsideWriteDiff {
+			if cd, ok := candDiffByMock[m]; ok {
+				return cd
+			}
+			return diffs
 		},
 		AnswerBytes: genericCanonicalAnswerBytesForPause,
 	}
@@ -2716,22 +2747,24 @@ func openTestTDSOutsideReadAllowed(
 			})
 			continue
 		}
-		if v == dynamicval.VerdictAppMinted && k == dynamicval.KindTimestamp {
-			diffs = append(diffs, integrations.OutsideWriteDiff{
-				Verdict: dynamicval.VerdictAppMinted,
-				Kind:    dynamicval.KindTimestamp,
-			})
-			continue
-		}
 		sdOpts := baseOpts
 		sdOpts.FieldName = liveSlots[i].field
 		if !cand.Spec.ReqTimestampMock.IsZero() {
 			sdOpts.RecordedAt = cand.Spec.ReqTimestampMock
 		}
+		if v == dynamicval.VerdictAppMinted && k == dynamicval.KindTimestamp {
+			diffs = append(diffs, integrations.OutsideWriteDiff{
+				Verdict:      dynamicval.VerdictAppMinted,
+				Kind:         dynamicval.KindTimestamp,
+				DateZoneRank: dynamicval.ClockDateZoneRank(recSlots[i].val, liveSlots[i].val, sdOpts),
+			})
+			continue
+		}
 		if dynamicval.SameClockDistance(recSlots[i].val, liveSlots[i].val, sdOpts) {
 			diffs = append(diffs, integrations.OutsideWriteDiff{
-				Verdict: dynamicval.VerdictAppMinted,
-				Kind:    dynamicval.KindTimestamp,
+				Verdict:      dynamicval.VerdictAppMinted,
+				Kind:         dynamicval.KindTimestamp,
+				DateZoneRank: dynamicval.ClockDateZoneRank(recSlots[i].val, liveSlots[i].val, sdOpts),
 			})
 			continue
 		}
@@ -3151,8 +3184,10 @@ func matchOpenTestOutsideChangedRead(
 			})
 			allowed := make([]*models.Mock, len(vetted))
 			canonByMock := make(map[*models.Mock][]byte, len(vetted))
+			vettedDiffs := make(map[*models.Mock][]integrations.OutsideWriteDiff, len(vetted))
 			for i, v := range vetted {
 				allowed[i] = v.m
+				vettedDiffs[v.m] = v.diffs
 				if v.hasCanonAnswer {
 					canonByMock[v.m] = v.canonAnswerBytes
 				}
@@ -3165,11 +3200,17 @@ func matchOpenTestOutsideChangedRead(
 			}
 			diffs := pickRealDiffs(vetted)
 			req := integrations.OutsideChangedCallRequest[*models.Mock]{
-				ShapeKey:    shapeKey,
-				Diffs:       diffs,
-				MockOf:      func(m *models.Mock) *models.Mock { return m },
-				IsUsed:      isUsed,
-				Fits:        func(*models.Mock) bool { return true },
+				ShapeKey: shapeKey,
+				Diffs:    diffs,
+				MockOf:   func(m *models.Mock) *models.Mock { return m },
+				IsUsed:   isUsed,
+				Fits:     func(*models.Mock) bool { return true },
+				CandidateDiffs: func(m *models.Mock) []integrations.OutsideWriteDiff {
+					if cd, ok := vettedDiffs[m]; ok {
+						return cd
+					}
+					return diffs
+				},
 				AnswerBytes: answerBytesFn,
 			}
 			dec := integrations.DecideInOpenTestOutsideChangedCall(root, req, allowed)
@@ -3244,8 +3285,10 @@ func matchOpenTestOutsideChangedRead(
 	})
 	allowed := make([]*models.Mock, len(vetted))
 	canonByMock := make(map[*models.Mock][]byte, len(vetted))
+	vettedDiffs := make(map[*models.Mock][]integrations.OutsideWriteDiff, len(vetted))
 	for i, v := range vetted {
 		allowed[i] = v.m
+		vettedDiffs[v.m] = v.diffs
 		if v.hasCanonAnswer {
 			canonByMock[v.m] = v.canonAnswerBytes
 		}
@@ -3275,11 +3318,17 @@ func matchOpenTestOutsideChangedRead(
 	ordered = append(unusedOrd, usedOrd...)
 	diffs := pickRealDiffs(vetted)
 	req := integrations.OutsideChangedCallRequest[*models.Mock]{
-		ShapeKey:    shapeKey,
-		Diffs:       diffs,
-		MockOf:      func(m *models.Mock) *models.Mock { return m },
-		IsUsed:      isUsed,
-		Fits:        func(*models.Mock) bool { return true },
+		ShapeKey: shapeKey,
+		Diffs:    diffs,
+		MockOf:   func(m *models.Mock) *models.Mock { return m },
+		IsUsed:   isUsed,
+		Fits:     func(*models.Mock) bool { return true },
+		CandidateDiffs: func(m *models.Mock) []integrations.OutsideWriteDiff {
+			if cd, ok := vettedDiffs[m]; ok {
+				return cd
+			}
+			return diffs
+		},
 		AnswerBytes: answerBytesFn,
 	}
 	dec := integrations.DecideInOpenTestOutsideChangedCall(root, req, allowed)

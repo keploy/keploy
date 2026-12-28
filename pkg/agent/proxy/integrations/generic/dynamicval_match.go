@@ -4973,6 +4973,7 @@ type genericDynamicFit struct {
 	sameTemplateDiffDateCount int
 	sameDistDateCount         int
 	missedSameClockDist       bool
+	dateZoneRank              uint8
 	diffBareDateCount         int
 	inboundKnownDateCount     int
 	missedInboundDate         bool
@@ -5170,6 +5171,8 @@ func pickTieredGenericDynamicFit(cands []genericDynamicFit, liveBytes []byte, re
 				better = f.inboundKnownDateCount > best.inboundKnownDateCount
 			case f.missedSameClockDist != best.missedSameClockDist:
 				better = !f.missedSameClockDist
+			case f.dateZoneRank != best.dateZoneRank:
+				better = f.dateZoneRank < best.dateZoneRank
 			case f.equalLeafCount != best.equalLeafCount:
 				better = f.equalLeafCount > best.equalLeafCount
 			case f.alreadyServed != best.alreadyServed:
@@ -5488,10 +5491,11 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 	initLeafIdx(false)
 
 	canStopOrdered := func(first genericDynamicFit) bool {
-		dateSafeEarlyStop := !liveHasClockDate ||
-			first.exactLiteral ||
-			(!first.missedInboundDate && !first.missedSameClockDist &&
-				(!isSameCalendarDayUTC(first.recordedAt, baseOpts.Now) || first.diffBareDateCount == 0))
+		dateSafeEarlyStop := first.exactLiteral ||
+			(first.dateZoneRank == dynamicval.DateZoneRankKnownZone &&
+				(!liveHasClockDate ||
+					(!first.missedInboundDate && !first.missedSameClockDist &&
+						(!isSameCalendarDayUTC(first.recordedAt, baseOpts.Now) || first.diffBareDateCount == 0))))
 		return !first.alreadyServed && dateSafeEarlyStop &&
 			!first.echoConflict && !first.isOpaqueBinaryDiff() && !first.isCassandraExecuteDiff() && !first.isFramedTextDiff() &&
 			(!liveHasBoundRef || first.usedExistingBinding) &&
@@ -5912,6 +5916,7 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 			sameTemplateDiffDateCount: res.sameTemplateDiffDateCount,
 			sameDistDateCount:         res.sameDistDateCount,
 			missedSameClockDist:       res.missedSameClockDist,
+			dateZoneRank:              res.dateZoneRank,
 			diffBareDateCount:         res.diffBareDateCount,
 			inboundKnownDateCount:     res.inboundKnownDateCount,
 			missedInboundDate:         res.missedInboundDate,
@@ -7016,6 +7021,7 @@ type dynamicMatchResult struct {
 	sameTemplateDiffDateCount int
 	sameDistDateCount         int
 	missedSameClockDist       bool
+	dateZoneRank              uint8
 	diffBareDateCount         int
 	inboundKnownDateCount     int
 	missedInboundDate         bool
@@ -7054,6 +7060,7 @@ type dynamicMatchSession struct {
 	sameTemplateDiffDateCount int
 	sameDistDateCount         int
 	missedSameClockDist       bool
+	dateZoneRank              uint8
 	diffBareDateCount         int
 	inboundKnownDateCount     int
 	missedInboundDate         bool
@@ -7199,6 +7206,7 @@ func (s *dynamicMatchSession) clone() *dynamicMatchSession {
 		sameTemplateDiffDateCount: s.sameTemplateDiffDateCount,
 		sameDistDateCount:         s.sameDistDateCount,
 		missedSameClockDist:       s.missedSameClockDist,
+		dateZoneRank:              s.dateZoneRank,
 		diffBareDateCount:         s.diffBareDateCount,
 		inboundKnownDateCount:     s.inboundKnownDateCount,
 		missedInboundDate:         s.missedInboundDate,
@@ -7254,6 +7262,7 @@ func (s *dynamicMatchSession) adopt(other *dynamicMatchSession) {
 	s.sameTemplateDiffDateCount = other.sameTemplateDiffDateCount
 	s.sameDistDateCount = other.sameDistDateCount
 	s.missedSameClockDist = other.missedSameClockDist
+	s.dateZoneRank = other.dateZoneRank
 	s.diffBareDateCount = other.diffBareDateCount
 	s.inboundKnownDateCount = other.inboundKnownDateCount
 	s.missedInboundDate = other.missedInboundDate
@@ -7311,6 +7320,12 @@ func (s *dynamicMatchSession) noteNonDateAppMade(liveVal string) {
 		return
 	}
 	s.nonDateAppMadeStrHashes = append(s.nonDateAppMadeStrHashes, hashLeafString64(liveVal))
+}
+
+func (s *dynamicMatchSession) noteClockDateZoneRank(recVal, liveVal string) {
+	if r := dynamicval.ClockDateZoneRank(recVal, liveVal, s.opts); r > s.dateZoneRank {
+		s.dateZoneRank = r
+	}
 }
 
 const (
@@ -7546,6 +7561,7 @@ func (s *dynamicMatchSession) tryProvenDynamicValue(fieldName, recVal, liveVal s
 	s.usedDyn = true
 	s.dynCount++
 	if kind == dynamicval.KindTimestamp {
+		s.noteClockDateZoneRank(recVal, liveVal)
 		if sameExactClockDistance(recVal, liveVal, s.opts) {
 			s.sameDistDateCount++
 		} else {
@@ -7721,8 +7737,58 @@ func reqBytesContainDateCandidate(raw []byte) bool {
 			isDigit(raw[i+8]) && isDigit(raw[i+9]) {
 			return true
 		}
+		// English month-name calendar forms (e.g. "Dec 23, 2026", "December 23, 2026",
+		// "23 Dec 2026") handled by dynamicval.ParseExtraDateForm.
+		if i+2 < len(raw) && isASCIIAlphaByte(c) && (i == 0 || !isASCIIAlphaByte(raw[i-1])) && hasMonthNamePrefixAt(raw, i) {
+			lo := i - 16
+			if lo < 0 {
+				lo = 0
+			}
+			hi := i + 24
+			if hi > len(raw) {
+				hi = len(raw)
+			}
+			for j := lo; j+3 < hi; j++ {
+				if ((raw[j] == '2' && raw[j+1] == '0') || (raw[j] == '1' && raw[j+1] == '9')) &&
+					isDigit(raw[j+2]) && isDigit(raw[j+3]) &&
+					(j == 0 || !isDigit(raw[j-1])) && (j+4 == len(raw) || !isDigit(raw[j+4])) {
+					return true
+				}
+			}
+		}
 	}
 	return false
+}
+
+func isASCIIAlphaByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func hasMonthNamePrefixAt(raw []byte, i int) bool {
+	if i+2 >= len(raw) {
+		return false
+	}
+	b0, b1, b2 := asciiLowerByte(raw[i]), asciiLowerByte(raw[i+1]), asciiLowerByte(raw[i+2])
+	switch b0 {
+	case 'j':
+		return (b1 == 'a' && b2 == 'n') || (b1 == 'u' && (b2 == 'n' || b2 == 'l'))
+	case 'f':
+		return b1 == 'e' && b2 == 'b'
+	case 'm':
+		return (b1 == 'a' && (b2 == 'r' || b2 == 'y'))
+	case 'a':
+		return (b1 == 'p' && b2 == 'r') || (b1 == 'u' && b2 == 'g')
+	case 's':
+		return b1 == 'e' && b2 == 'p'
+	case 'o':
+		return b1 == 'c' && b2 == 't'
+	case 'n':
+		return b1 == 'o' && b2 == 'v'
+	case 'd':
+		return b1 == 'e' && b2 == 'c'
+	default:
+		return false
+	}
 }
 
 func reqBuffContainsDateCandidate(reqBuff [][]byte) bool {
@@ -7933,6 +7999,7 @@ func (s *dynamicMatchSession) matchDynamicValue(fieldName, recVal, liveVal strin
 		s.usedDyn = true
 		s.dynCount++
 		if kind == dynamicval.KindTimestamp {
+			s.noteClockDateZoneRank(recVal, liveVal)
 			if sameExactClockDistance(recVal, liveVal, s.opts) {
 				s.sameDistDateCount++
 			} else {
@@ -7967,6 +8034,7 @@ func (s *dynamicMatchSession) matchDynamicValue(fieldName, recVal, liveVal strin
 		if dynamicval.SameClockDistance(recVal, liveVal, s.opts) || sameCrossZoneClock(fieldName, recVal, liveVal, s.opts) {
 			s.usedDyn = true
 			s.dynCount++
+			s.noteClockDateZoneRank(recVal, liveVal)
 			if sameExactClockDistance(recVal, liveVal, s.opts) || sameCrossZoneClock(fieldName, recVal, liveVal, s.opts) {
 				s.sameDistDateCount++
 			} else {
@@ -8062,12 +8130,14 @@ func (s *dynamicMatchSession) matchDynamicValue(fieldName, recVal, liveVal strin
 			}
 		}
 		s.dynCount++
+		s.noteClockDateZoneRank(recVal, liveVal)
 		// Never bind VerdictUnclear values in local echo maps.
 		return s.markUnclearLeaf(fieldName, reason, liveVal)
 	default:
 		if sameCrossZoneClock(fieldName, recVal, liveVal, s.opts) {
 			s.usedDyn = true
 			s.dynCount++
+			s.noteClockDateZoneRank(recVal, liveVal)
 			s.sameDistDateCount++
 			if isBareCalendarDate(liveVal) {
 				s.diffBareDateCount++
@@ -8142,6 +8212,7 @@ func makeDynamicMatchResult(sess *dynamicMatchSession, v genericMatchVerdict, is
 		sameTemplateDiffDateCount: sess.sameTemplateDiffDateCount,
 		sameDistDateCount:         sess.sameDistDateCount,
 		missedSameClockDist:       sess.missedSameClockDist,
+		dateZoneRank:              sess.dateZoneRank,
 		diffBareDateCount:         sess.diffBareDateCount,
 		inboundKnownDateCount:     sess.inboundKnownDateCount,
 		missedInboundDate:         sess.missedInboundDate,
@@ -15018,7 +15089,15 @@ func dateTimeShapeOf(s string) dateTimeShape {
 
 func isDateOrTimeShapePair(a, b string) bool {
 	sa := dateTimeShapeOf(a)
-	return sa != dtShapeNone && sa == dateTimeShapeOf(b)
+	if sa != dtShapeNone && sa == dateTimeShapeOf(b) {
+		return true
+	}
+	if _, _, okA := dynamicval.ParseExtraDateForm(a); okA {
+		if _, _, okB := dynamicval.ParseExtraDateForm(b); okB {
+			return true
+		}
+	}
+	return false
 }
 
 // guardCutPieceVerdict ensures a cut piece (substrings split on ':', ';',
@@ -15041,6 +15120,7 @@ func guardCutPieceVerdict(sess *dynamicMatchSession, fieldName, wholeRec, wholeL
 		sess.usedDyn = true
 		sess.dynCount++
 		if wholeKind == dynamicval.KindTimestamp {
+			sess.noteClockDateZoneRank(wholeRec, wholeLive)
 			if sameExactClockDistance(wholeRec, wholeLive, sess.opts) {
 				sess.sameDistDateCount++
 			} else {
@@ -15061,6 +15141,7 @@ func guardCutPieceVerdict(sess *dynamicMatchSession, fieldName, wholeRec, wholeL
 		if dynamicval.SameClockDistance(wholeRec, wholeLive, sess.opts) || sameCrossZoneClock(fieldName, wholeRec, wholeLive, sess.opts) {
 			sess.usedDyn = true
 			sess.dynCount++
+			sess.noteClockDateZoneRank(wholeRec, wholeLive)
 			if sameExactClockDistance(wholeRec, wholeLive, sess.opts) || sameCrossZoneClock(fieldName, wholeRec, wholeLive, sess.opts) {
 				sess.sameDistDateCount++
 			} else {
@@ -15108,6 +15189,7 @@ func guardCutPieceVerdict(sess *dynamicMatchSession, fieldName, wholeRec, wholeL
 		if sameCrossZoneClock(fieldName, wholeRec, wholeLive, sess.opts) {
 			sess.usedDyn = true
 			sess.dynCount++
+			sess.noteClockDateZoneRank(wholeRec, wholeLive)
 			sess.sameDistDateCount++
 			if isBareCalendarDate(wholeLive) {
 				sess.diffBareDateCount++
