@@ -1364,9 +1364,10 @@ func TestHTTP_RealDoor_WeekdayRead_FastRefusal_BothStates(t *testing.T) {
 				if err := disk.Add(own); err != nil {
 					t.Fatal(err)
 				}
-				if ti == 0 {
+				switch ti {
+				case 0:
 					tc1 = own
-				} else if ti == 1 {
+				case 1:
 					tc2 = own
 				}
 			}

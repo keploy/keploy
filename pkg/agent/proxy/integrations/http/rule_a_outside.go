@@ -61,6 +61,12 @@ func httpWriteDiffDisallowed(
 	if len(diffs) == 0 || m == nil || isReadOnlyHTTPInput(input) {
 		return false
 	}
+	if !hasOutsideGuardPhaseInfo(mockDb) || isHTTPBeforeFirstTest(mockDb) {
+		return false
+	}
+	if !isOutsideCallInGap(mockDb) && !integrations.IsOutsideEveryTestRecording(mockDb, m) {
+		return false
+	}
 	recAt := recordedTimestampOf(m)
 	opts := integrations.DynamicValOptions(mockDb, recAt)
 	if opts.Now.IsZero() {

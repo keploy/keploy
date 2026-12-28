@@ -1727,20 +1727,28 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 				if noiseEngine == nil {
 					noiseEngine = mocknoise.New(h.MockNoise(), schemaNoiseDetection, schemaNoiseStrict)
 				}
+				kBucketRepeatableRead := false
 				if !httpCompareBypassFastPaths.Load() && len(rd.pass1) >= httpShapeBucketRAMMinMocks {
-					bOut, bNarrowed := h.tryHTTPShapeBucketLookup(
-						kctx, input, mockDb, rd.pass1, nil, exactWinKey, coarseWinKey,
+					bOut, bNarrowed, preRes := h.tryHTTPShapeBucketLookup(
+						kctx, input, mockDb, rd.pass1, rd.pass1, exactWinKey, coarseWinKey,
 						false, false, false, openOnly, refusedOnly, fallbackOnly, autoURLDynamic,
 						schemaNoiseStrict, mockCorrelation, headerNoise, userBodyNoise, urlNoise,
 					)
+					if preRes != "" {
+						defer httpBucketWriteClaimsFor(mockDb).unreserve(preRes)
+					}
 					if bOut == httpBucketRefuse {
 						return false, nil, &matchDiag{phase: models.MatchPhaseStrict, outsidePauseRefused: true}, nil
 					}
-					if bOut == httpBucketNarrowed && len(bNarrowed) > 0 {
+					if (bOut == httpBucketNarrowed || bOut == httpBucketNarrowedRepeatableRead) && len(bNarrowed) > 0 {
 						rd.pass1 = bNarrowed
+						if bOut == httpBucketNarrowedRepeatableRead {
+							kBucketRepeatableRead = true
+							kctx = context.WithValue(kctx, bucketRepeatableReadKey{}, true)
+						}
 					}
 				}
-				matched, served, diag, retry, err := h.laxPasses(kctx, how, input, mockDb, rd, own, &endTurn, noiseEngine, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, schemaNoiseStrict, statefulMocks, mockCorrelation)
+				matched, served, diag, retry, err := h.laxPasses(kctx, how, input, mockDb, rd, own, &endTurn, noiseEngine, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, schemaNoiseStrict, statefulMocks && !kBucketRepeatableRead, mockCorrelation)
 				if err != nil {
 					return false, nil, nil, err
 				}
@@ -1853,17 +1861,25 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			if len(bucketPool) == 0 && autoURLDynamic {
 				bucketPool = otSnap.idBucket(method, path)
 			}
+			otBucketRepeatableRead := false
 			if !httpCompareBypassFastPaths.Load() && len(bucketPool) >= httpShapeBucketRAMMinMocks {
-				bOut, bNarrowed := h.tryHTTPShapeBucketLookup(
+				bOut, bNarrowed, preRes := h.tryHTTPShapeBucketLookup(
 					matchCtx, input, mockDb, bucketPool, nil, exactWinKey, coarseWinKey,
 					false, false, true, openOnly, refusedOnly, fallbackOnly, autoURLDynamic,
 					schemaNoiseStrict, mockCorrelation, headerNoise, userBodyNoise, urlNoise,
 				)
+				if preRes != "" {
+					defer httpBucketWriteClaimsFor(mockDb).unreserve(preRes)
+				}
 				if bOut == httpBucketRefuse {
 					return false, nil, &matchDiag{phase: models.MatchPhaseStrict, outsidePauseRefused: true}, nil
 				}
-				if bOut == httpBucketNarrowed && len(bNarrowed) > 0 {
+				if (bOut == httpBucketNarrowed || bOut == httpBucketNarrowedRepeatableRead) && len(bNarrowed) > 0 {
 					rawPathBucket = bNarrowed
+					if bOut == httpBucketNarrowedRepeatableRead {
+						otBucketRepeatableRead = true
+						matchCtx = context.WithValue(matchCtx, bucketRepeatableReadKey{}, true)
+					}
 				}
 			}
 			p1 := otSnap.orderOutsideBucket(mockDb, rawPathBucket)
@@ -1899,7 +1915,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 					if noiseEngine == nil {
 						noiseEngine = mocknoise.New(h.MockNoise(), schemaNoiseDetection, schemaNoiseStrict)
 					}
-					shMatched, shServed, _, shRetry, shErr := h.laxPasses(matchCtx, how, input, mockDb, sameRd, own, &endTurn, noiseEngine, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, schemaNoiseStrict, statefulMocks, mockCorrelation)
+					shMatched, shServed, _, shRetry, shErr := h.laxPasses(matchCtx, how, input, mockDb, sameRd, own, &endTurn, noiseEngine, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, schemaNoiseStrict, statefulMocks && !otBucketRepeatableRead, mockCorrelation)
 					if errors.Is(shErr, errClaimPreempted) {
 						return false, nil, nil, nil
 					}
@@ -1939,7 +1955,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			if noiseEngine == nil {
 				noiseEngine = mocknoise.New(h.MockNoise(), schemaNoiseDetection, schemaNoiseStrict)
 			}
-			otMatched, otServed, otDiag, otRetry, otErr := h.laxPasses(matchCtx, how, input, mockDb, otRd, own, &endTurn, noiseEngine, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, schemaNoiseStrict, statefulMocks, mockCorrelation)
+			otMatched, otServed, otDiag, otRetry, otErr := h.laxPasses(matchCtx, how, input, mockDb, otRd, own, &endTurn, noiseEngine, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, schemaNoiseStrict, statefulMocks && !otBucketRepeatableRead, mockCorrelation)
 			if errors.Is(otErr, errClaimPreempted) {
 				return false, nil, nil, nil
 			}
@@ -2189,11 +2205,14 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		bucketRepeatableRead := false
 		if !httpCompareBypassFastPaths.Load() && (exactGiant || (coarseGiant && coarseWinKey != "") || len(unfilteredMocks) >= httpShapeBucketRAMMinMocks) {
 			outsideForBucket := outsideTest || h.isHTTPOutsideTestAnyMode(mockDb, mockDb)
-			bOut, bNarrowed := h.tryHTTPShapeBucketLookup(
+			bOut, bNarrowed, preRes := h.tryHTTPShapeBucketLookup(
 				matchCtx, input, mockDb, unfilteredMocks, perTestMocks, exactWinKey, coarseWinKey,
 				exactGiant, coarseGiant, outsideForBucket, openOnly, refusedOnly, fallbackOnly, autoURLDynamic,
 				schemaNoiseStrict, mockCorrelation, headerNoise, userBodyNoise, urlNoise,
 			)
+			if preRes != "" {
+				defer httpBucketWriteClaimsFor(mockDb).unreserve(preRes)
+			}
 			if bOut == httpBucketRefuse {
 				return false, nil, &matchDiag{phase: models.MatchPhaseStrict, outsidePauseRefused: true}, nil
 			}

@@ -6743,6 +6743,11 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 		s.addField(fieldPath, recVal)
 		return true
 	}
+	if !s.isWrite && isHTTPBucketWeekdayField(fieldPath) && !opts.Now.IsZero() &&
+		httpBucketWeekdayMatchesTime(liveVal, opts.Now, opts.AppZone) {
+		s.addField(fieldPath, recVal)
+		return true
+	}
 	verdict, kind, reason := dynamicval.MatchFieldValueVerdict(fieldPath, recVal, liveVal, opts)
 	switch verdict {
 	case dynamicval.VerdictAppMinted:
@@ -8830,6 +8835,11 @@ func (s *dynamicEvalState) shouldEvalSlashValueWhole(fieldPath, recVal, liveVal 
 func (s *dynamicEvalState) evalUnparseableURLAsText(fieldPath, recVal, liveVal string, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
 	if isKeyEqualsPlainNumberPair(recVal, liveVal) {
 		return s.refuse(refuseDynamicValDifferent, fieldPath)
+	}
+	if !s.isWrite && isHTTPBucketWeekdayField(fieldPath) && !opts.Now.IsZero() &&
+		httpBucketWeekdayMatchesTime(liveVal, opts.Now, opts.AppZone) {
+		s.addField(fieldPath, recVal)
+		return true
 	}
 	verdict, kind, reason := dynamicval.MatchFieldValueVerdict(fieldPath, recVal, liveVal, opts)
 	switch verdict {

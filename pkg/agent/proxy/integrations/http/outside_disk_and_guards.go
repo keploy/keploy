@@ -245,6 +245,9 @@ func hasNonClockNonEphemeralReadDiff(mockDb integrations.MockMemDb, m *models.Mo
 		if rec != "" && live != "" && (dynamicval.SameClockDistance(rec, live, fieldOpts) || isClockDateOrTimePair(rec, recAt, live, liveNow)) {
 			continue
 		}
+		if isHTTPBucketWeekdayField(f.diff.Path) && httpBucketWeekdayMatchesTime(live, liveNow, opts.AppZone) {
+			continue
+		}
 		return true
 	}
 	return false
