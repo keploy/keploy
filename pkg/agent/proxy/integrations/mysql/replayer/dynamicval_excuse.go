@@ -2408,6 +2408,7 @@ type mysqlUnclearTracker struct {
 	samePeriodDates          int
 	sameMonthDates           int
 	sameWeekDates            int
+	unclearLockField         string
 }
 
 func (t *mysqlUnclearTracker) noteAppMinted(kind dynamicval.Kind) {
@@ -2750,6 +2751,14 @@ func mysqlDatedIdentOnlyDateChanged(recVal, liveVal string) bool {
 }
 
 func evaluateMySQLCompoundOrIdentPairWithMode(ctx context.Context, fieldName, recVal, liveVal string, opts dynamicval.Options, isIdent bool, allowUnnamedNum bool, tracker *mysqlUnclearTracker, rcCheck mysqlRandomCodeLeafCheck) (dynamicval.Verdict, string) {
+	v, r := evaluateMySQLCompoundOrIdentPairWithModeImpl(ctx, fieldName, recVal, liveVal, opts, isIdent, allowUnnamedNum, tracker, rcCheck)
+	if v == dynamicval.VerdictUnclear && tracker != nil && tracker.unclearLockField == "" && integrations.IsLockNameField(fieldName) {
+		tracker.unclearLockField = fieldName
+	}
+	return v, r
+}
+
+func evaluateMySQLCompoundOrIdentPairWithModeImpl(ctx context.Context, fieldName, recVal, liveVal string, opts dynamicval.Options, isIdent bool, allowUnnamedNum bool, tracker *mysqlUnclearTracker, rcCheck mysqlRandomCodeLeafCheck) (dynamicval.Verdict, string) {
 	if recVal == liveVal {
 		return dynamicval.VerdictAppMinted, ""
 	}
@@ -4023,4 +4032,107 @@ func decodeBase64Exact16(s string) ([]byte, bool) {
 		return nil, false
 	}
 	return raw, true
+}
+
+func mysqlRespIsPlainOKNoData(resp *mysql.Response) bool {
+	if resp == nil {
+		return false
+	}
+	okp, ok := resp.Message.(*mysql.OKPacket)
+	return ok && okp != nil && okp.LastInsertID == 0
+}
+
+// mysqlCandsHaveOutsideSameBareOK reports whether cands contains at least one
+// non-own (outside/background) recording returning the exact same bare-OK
+// receipt as resp (same AffectedRows and Info, LastInsertID == 0). This
+// distinguishes background renewal/heartbeat loops from own-test-only writes
+// or writes with distinct receipt info strings.
+func mysqlCandsHaveOutsideSameBareOK(cands []*models.Mock, testsOwn func(*models.Mock) bool, resp *mysql.Response) bool {
+	if resp == nil || len(cands) == 0 {
+		return false
+	}
+	okRef, ok := resp.Message.(*mysql.OKPacket)
+	if !ok || okRef == nil || okRef.LastInsertID != 0 {
+		return false
+	}
+	for _, cm := range cands {
+		if cm == nil || (testsOwn != nil && testsOwn(cm)) {
+			continue
+		}
+		if okC, isOK := mysqlPureOKReceipt(cm); isOK && okC != nil &&
+			okC.LastInsertID == 0 && okC.AffectedRows == okRef.AffectedRows && okC.Info == okRef.Info {
+			return true
+		}
+	}
+	return false
+}
+
+// mysqlReqHasDateTimeWithSeconds reports whether req carries a full date-time
+// timestamp literal or parameter including seconds (such as a lock renewal or
+// heartbeat DATETIME(3)), as opposed to a calendar-only YYYY-MM-DD date.
+func mysqlReqHasDateTimeWithSeconds(req mysql.Request, liveSQL string) bool {
+	if req.Header == nil {
+		return false
+	}
+	switch req.Header.Type {
+	case comQuery:
+		q := liveSQL
+		if q == "" {
+			if qp, ok := req.Message.(*mysql.QueryPacket); ok && qp != nil {
+				q = qp.Query
+			}
+		}
+		if shape := extractQueryShape(q); shape != nil && shape.ok {
+			for _, lit := range shape.literals {
+				if _, _, hasSec, ok := parseMySQLFastISODateTime(unquoteSQLLiteral(lit)); ok && hasSec {
+					return true
+				}
+			}
+		}
+	case comStmtExecute:
+		if ep, ok := req.Message.(*mysql.StmtExecutePacket); ok && ep != nil {
+			for _, param := range ep.Parameters {
+				if s, okS := rawMySQLParamOwnerText(param.Value); okS {
+					if _, _, hasSec, okP := parseMySQLFastISODateTime(s); okP && hasSec {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// mysqlReqHasUUIDSlot reports whether req carries a UUID literal or parameter.
+func mysqlReqHasUUIDSlot(req mysql.Request, liveSQL string) bool {
+	if req.Header == nil {
+		return false
+	}
+	switch req.Header.Type {
+	case comQuery:
+		q := liveSQL
+		if q == "" {
+			if qp, ok := req.Message.(*mysql.QueryPacket); ok && qp != nil {
+				q = qp.Query
+			}
+		}
+		if shape := extractQueryShape(q); shape != nil && shape.ok {
+			for _, lit := range shape.literals {
+				if looksLikeMySQLUUID36(unquoteSQLLiteral(lit)) {
+					return true
+				}
+			}
+		}
+	case comStmtExecute:
+		if ep, ok := req.Message.(*mysql.StmtExecutePacket); ok && ep != nil {
+			for _, param := range ep.Parameters {
+				if s, okS := rawMySQLParamOwnerText(param.Value); okS {
+					if looksLikeMySQLUUID36(s) || looksLikeMySQLRawBinary16(s) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
 }

@@ -3130,20 +3130,6 @@ func mysqlSetHasExactRecordedCall(mockDb integrations.MockMemDb, req mysql.Reque
 	return anyMatch
 }
 
-func mysqlSetHasExactRecordedCallWithKey(mockDb integrations.MockMemDb, req mysql.Request, liveKey [32]byte, ok bool) bool {
-	if mockDb == nil || req.Header == nil || !ok {
-		return false
-	}
-	if req.Header.Type == comStmtExecute {
-		if ep, epOK := req.Message.(*mysql.StmtExecutePacket); epOK && mysqlExecAllRecordedParamsNull(ep) {
-			return false
-		}
-	}
-	keys, _ := loadMySQLSetExactAndShapeNoise(mockDb)
-	_, hit := keys[liveKey]
-	return hit
-}
-
 type mysqlSetWriteColsSlot struct{}
 
 type mysqlWriteShapeKey struct {

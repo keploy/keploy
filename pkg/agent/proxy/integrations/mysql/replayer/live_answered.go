@@ -1595,12 +1595,21 @@ func mysqlOutsideSlotDiffAllowed(
 	if isWrite && !cOpts.Now.IsZero() && mysqlValueLooksLikeClockDateOrTime(rv) && mysqlValueLooksLikeClockDateOrTime(lv) &&
 		(mysqlNearClockExactDistance(rv, lv, cOpts) ||
 			!mysqlValueHasClockDistanceMismatch(mockDb, rv, lv, cOpts, true, true, false) ||
-			mysqlFrozenClockWriteTick(rv, lv, cOpts.RecordedAt) ||
+			mysqlAdmitLockTableClockTick(m, "", colName, rv, lv, cOpts) ||
 			(slotRole == mysqlSlotRolePayload && !cOpts.RecordedAt.IsZero() && !dynamicval.OutsideToInsideClockMismatchWithOptions(rv, cOpts.RecordedAt, lv, cOpts.Now, cOpts))) {
 		return mysqlOutsideChangedAllowed(mockDb, m, dynamicval.VerdictAppMinted, dynamicval.KindTimestamp, false, true)
 	}
 	if isWrite && v == dynamicval.VerdictUnclear {
-		return mysqlOutsideChangedAllowed(mockDb, m, v, tr.outsideGuardKind(), false, true)
+		isLockCall := integrations.ClassifyLockShape(mysqlMockSQLText(m), "")
+		if isMySQLAtAppStart(mockDb) && !isLockCall {
+			return mysqlOutsideChangedAllowed(mockDb, m, v, tr.outsideGuardKind(), false, true, integrations.LockNameRefusalPolicy(isLockCall, colName))
+		}
+		qField := mysqlQualifyTableCol(mysqlSQLPrimaryTableName(mysqlMockSQLText(m)), colName)
+		admitOpts := cOpts
+		admitOpts.FieldName = qField
+		if dynamicval.AdmitBareReceiptWriteDiffWithOptions(qField, rv, lv, admitOpts) {
+			return mysqlOutsideChangedAllowed(mockDb, m, dynamicval.VerdictAppMinted, dynamicval.KindID, false, true, integrations.LockNameRefusalPolicy(isLockCall, colName))
+		}
 	}
 	return false
 }

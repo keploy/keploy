@@ -674,7 +674,7 @@ func mysqlBgWriteSlotDiffAllowed(
 	validClockPair := bothClockForm && ((!recPlainDigits && !livePlainDigits) ||
 		(integrations.IsOutsideOwnerClockValue(recVal, cOpts.RecordedAt) && integrations.IsOutsideOwnerClockValue(liveVal, cOpts.Now)))
 	if validClockPair && !cOpts.Now.IsZero() && !cOpts.RecordedAt.IsZero() &&
-		!mysqlFrozenClockWriteTick(recVal, liveVal, cOpts.RecordedAt) &&
+		!mysqlAdmitLockTableClockTick(ref, "", colName, recVal, liveVal, cOpts) &&
 		dynamicval.OutsideToInsideClockMismatchWithOptions(recVal, cOpts.RecordedAt, liveVal, cOpts.Now, cOpts) {
 		return false
 	}
@@ -687,6 +687,12 @@ func mysqlBgWriteSlotDiffAllowed(
 	verdict, kind, _ := dynamicval.MatchFieldValueVerdict(colName, recVal, liveVal, cOpts)
 	if verdict == dynamicval.VerdictAppMinted {
 		return mysqlOutsideChangedAllowed(mockDb, ref, verdict, kind, false, true, integrations.OutsideRecordingWriteRefuse)
+	}
+	qField := mysqlQualifyTableCol(mysqlSQLPrimaryTableName(mysqlMockSQLText(ref)), colName)
+	admitOpts := cOpts
+	admitOpts.FieldName = qField
+	if dynamicval.AdmitBareReceiptWriteDiffWithOptions(qField, recVal, liveVal, admitOpts) {
+		return mysqlOutsideChangedAllowed(mockDb, ref, dynamicval.VerdictAppMinted, dynamicval.KindID, false, true, integrations.OutsideRecordingWriteRefuse)
 	}
 	if role == mysqlSlotRolePayload && hasEqualFixedAnchor && !isMySQLRowKeyColumnName(colName) &&
 		((isMySQLPlainNumber(recVal) && isMySQLPlainNumber(liveVal)) ||

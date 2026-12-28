@@ -2919,6 +2919,7 @@ func pickExcusedMySQLMockWithOpts(
 	lookAlikeAlreadyNotified := probed || hasMySQLDynamicNotice(mockDb, "lookalike:"+shape)
 
 	isWrite := sqlText != "" && !sqlIsReadOnly(sqlText)
+	isLockCall := integrations.ClassifyLockShape(sqlText, "")
 	isOutsideWrite := isWrite && integrations.IsOutsideTest(mockDb)
 	liveDateSlots := countMySQLLiveDateSlots(req, sqlText, -1)
 	liveReqDateSlots := 0
@@ -3205,7 +3206,7 @@ func pickExcusedMySQLMockWithOpts(
 				if unmarkedUnclear <= 0 && (tracker.strictClockDates > 0 || tracker.sameMonthDates > 0) {
 					effVerdict = dynamicval.VerdictAppMinted
 				}
-				if !mysqlOutsideChangedAllowed(mockDb, m, effVerdict, tracker.outsideGuardKind(), markedNoise, isWrite) {
+				if !mysqlOutsideChangedAllowed(mockDb, m, effVerdict, tracker.outsideGuardKind(), markedNoise, isWrite, integrations.LockNameRefusalPolicy(isLockCall, tracker.unclearLockField)) {
 					continue
 				}
 				if !markedNoise && integrations.BorrowedByChangedCall(mockDb, m.Name, effVerdict) {
@@ -3568,6 +3569,7 @@ func pickExcusedMySQLExecDynamicTableMock(
 	attrNames := extractLiveAttrNames(req)
 	shape := sqlLogShape(liveSQL)
 	lookAlikeAlreadyNotified := probed || hasMySQLDynamicNotice(mockDb, "lookalike:"+shape)
+	isLockCall := integrations.ClassifyLockShape(liveSQL, "")
 	liveDateSlots := countMySQLLiveDateSlots(req, liveSQL, -1)
 	liveReqDateSlots := 0
 	if liveDateSlots > 0 {
@@ -3840,7 +3842,7 @@ func pickExcusedMySQLExecDynamicTableMock(
 				if unmarkedUnclear <= 0 && (tracker.strictClockDates > 0 || tracker.sameMonthDates > 0) {
 					effVerdict = dynamicval.VerdictAppMinted
 				}
-				if !mysqlOutsideChangedAllowed(mockDb, m, effVerdict, tracker.outsideGuardKind(), markedNoise, isDynWrite) {
+				if !mysqlOutsideChangedAllowed(mockDb, m, effVerdict, tracker.outsideGuardKind(), markedNoise, isDynWrite, integrations.LockNameRefusalPolicy(isLockCall, tracker.unclearLockField)) {
 					continue
 				}
 				if !markedNoise && integrations.BorrowedByChangedCall(mockDb, m.Name, effVerdict) {

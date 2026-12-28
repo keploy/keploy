@@ -691,73 +691,8 @@ func mysqlSQLPrimaryTableName(sqlText string) string {
 	return strings.ToLower(tbl)
 }
 
-func mysqlLooksLike12HexID(s string) bool {
-	t := strings.TrimSpace(s)
-	if len(t) != 12 {
-		return false
-	}
-	hasHexLetter := false
-	for i := 0; i < len(t); i++ {
-		c := t[i]
-		if c >= '0' && c <= '9' {
-			continue
-		}
-		if (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') {
-			hasHexLetter = true
-			continue
-		}
-		return false
-	}
-	return hasHexLetter
-}
-
-func mysqlLooksLikeOrderNID(s string) bool {
-	t := strings.TrimSpace(s)
-	dash := strings.IndexAny(t, "-_")
-	if dash <= 1 || dash >= len(t)-1 {
-		return false
-	}
-	prefix := strings.ToLower(t[:dash])
-	suffix := t[dash+1:]
-	if len(suffix) == 0 || !mysqlAllDigitsASCII(suffix) {
-		return false
-	}
-	switch prefix {
-	case "order", "ord", "item", "txn", "tx", "inv", "invoice",
-		"doc", "rec", "ticket", "case", "acct", "account",
-		"cust", "customer", "user", "usr", "prod", "product",
-		"sku", "ref", "code", "batch", "shipment", "payment", "pay":
-		return true
-	}
-	return false
-}
-
-func mysqlLooksLikeStrictWriteID(s string) bool {
-	return mysqlLooksLike12HexID(s) || mysqlLooksLikeOrderNID(s)
-}
-
 func isMySQLLockTableSQL(sqlText string) bool {
-	tbl := mysqlSQLPrimaryTableName(sqlText)
-	if tbl == "" {
-		return false
-	}
-	if dot := strings.LastIndexByte(tbl, '.'); dot >= 0 {
-		tbl = tbl[dot+1:]
-	}
-	tbl = strings.Trim(tbl, "`\" ")
-	switch tbl {
-	case "shedlock", "qrtz_locks", "quartz_locks",
-		"distributed_lock", "distributed_locks",
-		"app_lock", "app_locks", "job_lock", "job_locks",
-		"cron_lock", "cron_locks", "lock", "locks", "lease", "leases":
-		return true
-	}
-	for _, part := range strings.Split(tbl, "_") {
-		if part == "shedlock" || part == "lock" || part == "locks" || part == "lease" || part == "leases" {
-			return true
-		}
-	}
-	return false
+	return integrations.ClassifyLockShape(sqlText, "")
 }
 
 func isMySQLWorkerIdentityColName(col string) bool {
@@ -770,41 +705,28 @@ func isMySQLWorkerIdentityColName(col string) bool {
 	return false
 }
 
-// mysqlFrozenClockWriteTick reports whether rv and lv are full date-time
-// timestamps with seconds belonging to a frozen-clock replay near the
-// recorded wall time (within 15m of rv and with rv within 72h of recAt).
-// Calendar-only dates (such as '2019-01-15') never match because they lack
-// seconds.
-func mysqlFrozenClockWriteTick(rv, lv string, recAt time.Time) bool {
+// mysqlAdmitLockTableClockTick delegates lock-table frozen-clock and
+// calendar-day-shifted timestamp comparisons to the shared positive admit list
+// (dynamicval.AdmitBareReceiptWriteDiffWithOptions) with a table-qualified
+// field name ("table.column").
+func mysqlAdmitLockTableClockTick(m *models.Mock, liveSQL, colName, rv, lv string, cOpts dynamicval.Options) bool {
 	rs := strings.TrimSpace(unquoteSQLLiteral(rv))
 	ls := strings.TrimSpace(unquoteSQLLiteral(lv))
-	if rs == "" || ls == "" {
+	if rs == "" || ls == "" || rs == ls {
 		return false
 	}
-	rt, _, rHasSec, rOK := parseMySQLFastISODateTime(rs)
-	lt, _, lHasSec, lOK := parseMySQLFastISODateTime(ls)
-	if !rOK || !lOK || !rHasSec || !lHasSec {
+	sqlText := liveSQL
+	if sqlText == "" && m != nil {
+		sqlText = mysqlMockSQLText(m)
+	}
+	if !isMySQLLockTableSQL(sqlText) {
 		return false
 	}
-	const maxFrozenTickDiff = 15 * time.Minute
-	dRec := lt.Sub(rt)
-	if dRec < 0 {
-		dRec = -dRec
-	}
-	if dRec > maxFrozenTickDiff {
-		return false
-	}
-	if !recAt.IsZero() {
-		const maxRecordedClockDrift = 72 * time.Hour
-		dRecAt := rt.Sub(recAt)
-		if dRecAt < 0 {
-			dRecAt = -dRecAt
-		}
-		if dRecAt > maxRecordedClockDrift {
-			return false
-		}
-	}
-	return true
+	tbl := mysqlSQLPrimaryTableName(sqlText)
+	qField := mysqlQualifyTableCol(tbl, colName)
+	admitOpts := cOpts
+	admitOpts.FieldName = qField
+	return dynamicval.AdmitBareReceiptWriteDiffWithOptions(qField, rs, ls, admitOpts)
 }
 
 func mysqlQualifyTableCol(tableName, colName string) string {
@@ -905,7 +827,7 @@ func mysqlClassifyOutsideSlotDiff(
 			}
 			return integrations.OutsideWriteDiff{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}, true
 		}
-		if isWrite && inOpenTest && mysqlFrozenClockWriteTick(rv, lv, cOpts.RecordedAt) {
+		if isWrite && inOpenTest && mysqlAdmitLockTableClockTick(m, "", colName, rv, lv, cOpts) {
 			return integrations.OutsideWriteDiff{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}, true
 		}
 		if isWrite && !cOpts.Now.IsZero() && !cOpts.RecordedAt.IsZero() &&
@@ -928,22 +850,13 @@ func mysqlClassifyOutsideSlotDiff(
 		return integrations.OutsideWriteDiff{Verdict: v, Kind: knd}, true
 	}
 	if isWrite && (v == dynamicval.VerdictUnclear || (v == dynamicval.VerdictDifferent && mysqlMockIsPlainOKNoData(m))) {
-		if v == dynamicval.VerdictUnclear &&
-			!mysqlMockIsPlainOKNoData(m) &&
-			!mysqlLooksLikeStrictWriteID(rv) && !mysqlLooksLikeStrictWriteID(lv) {
+		if v == dynamicval.VerdictUnclear && !mysqlMockIsPlainOKNoData(m) {
 			return integrations.OutsideWriteDiff{Verdict: v, Kind: tr.outsideGuardKind()}, true
 		}
 		// Delegate unclear or plain-OK write differences to the single shared
 		// positive admit list (dynamicval.AdmitBareReceiptWriteDiffWithOptions)
 		// with table-qualified field name, RecordedAt, Now, and AppZone.
-		tbl := ""
-		if m != nil && len(m.Spec.MySQLRequests) > 0 {
-			if qp, okQ := m.Spec.MySQLRequests[0].Message.(*mysql.QueryPacket); okQ && qp != nil {
-				tbl = mysqlSQLPrimaryTableName(qp.Query)
-			} else if sq := m.Spec.MySQLRequests[0].StoredQuery(); sq != "" {
-				tbl = mysqlSQLPrimaryTableName(sq)
-			}
-		}
+		tbl := mysqlSQLPrimaryTableName(mysqlMockSQLText(m))
 		qField := mysqlQualifyTableCol(tbl, colName)
 		admitOpts := cOpts
 		admitOpts.FieldName = qField
@@ -951,8 +864,15 @@ func mysqlClassifyOutsideSlotDiff(
 			return integrations.OutsideWriteDiff{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindID}, true
 		}
 	}
+	isLockCall := isMySQLLockTableSQL(mysqlMockSQLText(m))
+	lockNameField := isLockCall && integrations.IsLockNameField(colName)
+	lockNameAdmittedID := false
+	if isWrite && !isInsert && lockNameField {
+		// Exception: lock name whose both values are app-minted UUID/ULID/16+hex.
+		lockNameAdmittedID = dynamicval.AdmitBareReceiptWriteDiffWithOptions("lock_id", rv, lv, cOpts)
+	}
 	blockNonWorkerRowKeySingle := isWrite && !isInsert && slotRole == mysqlSlotRoleRowKey && !isMySQLWorkerIdentityColName(colName) &&
-		(!atAppStart || isMySQLLockTableSQL(mysqlMockSQLText(m)))
+		!lockNameAdmittedID && (!atAppStart || lockNameField)
 	if allowSingle && singleSlot != nil && !blockNonWorkerRowKeySingle && singleSlot() {
 		return integrations.OutsideWriteDiff{Verdict: dynamicval.VerdictUnclear, Kind: tr.outsideGuardKind()}, true
 	}
@@ -1157,7 +1077,6 @@ func decideMySQLOutsidePauseMock(
 	var matched []mysqlOutsidePauseCand
 	var nonFitCands []mysqlOutsidePauseCand
 	strictHexReject := false
-	clockDateReject := false
 	liveKnownFromOther := func(bOpts dynamicval.Options, lv string) bool {
 		if lv == "" {
 			return false
@@ -1412,12 +1331,9 @@ func decideMySQLOutsidePauseMock(
 								if isWrite && role == mysqlSlotRoleRowKey && !isInsertSQL {
 									rowKeyMismatch = true
 								}
-								if isWrite && isInsertSQL && (mysqlLooksLikeStrictWriteID(rv) || mysqlLooksLikeStrictWriteID(lv)) {
+								if isWrite && isInsertSQL && !atAppStart && !mysqlMockIsPlainOKNoData(m) && isMySQLRowKeyColumnName(colName) {
 									rowKeyMismatch = true
 									strictHexReject = true
-								}
-								if isWrite && mysqlValueLooksLikeClockDateOrTime(rv) && mysqlValueLooksLikeClockDateOrTime(lv) {
-									clockDateReject = true
 								}
 								okSlots = false
 								if isWrite && !isInsertSQL && !rowKeyMismatch && rolesOK {
@@ -1524,12 +1440,9 @@ func decideMySQLOutsidePauseMock(
 								if isWrite && role == mysqlSlotRoleRowKey && !isInsertSQL {
 									rowKeyMismatch = true
 								}
-								if isWrite && isInsertSQL && (mysqlLooksLikeStrictWriteID(rv) || mysqlLooksLikeStrictWriteID(lv)) {
+								if isWrite && isInsertSQL && !atAppStart && !mysqlMockIsPlainOKNoData(m) && isMySQLRowKeyColumnName(colName) {
 									rowKeyMismatch = true
 									strictHexReject = true
-								}
-								if isWrite && mysqlValueLooksLikeClockDateOrTime(rv) && mysqlValueLooksLikeClockDateOrTime(lv) {
-									clockDateReject = true
 								}
 								okSlots = false
 								if isWrite && !isInsertSQL && !rowKeyMismatch && canonRolesOK {
@@ -1731,12 +1644,9 @@ func decideMySQLOutsidePauseMock(
 					if isWrite && role == mysqlSlotRoleRowKey && !isInsertSQL {
 						rowKeyMismatch = true
 					}
-					if isWrite && isInsertSQL && (mysqlLooksLikeStrictWriteID(rs) || mysqlLooksLikeStrictWriteID(ls)) {
+					if isWrite && isInsertSQL && !atAppStart && !mysqlMockIsPlainOKNoData(m) && isMySQLRowKeyColumnName(colName) {
 						rowKeyMismatch = true
 						strictHexReject = true
-					}
-					if isWrite && mysqlValueLooksLikeClockDateOrTime(rs) && mysqlValueLooksLikeClockDateOrTime(ls) {
-						clockDateReject = true
 					}
 					okSlots = false
 					if isWrite && !isInsertSQL && !rowKeyMismatch && rolesOK {
@@ -1850,9 +1760,6 @@ func decideMySQLOutsidePauseMock(
 			if dec.Action == integrations.OutsidePauseRefuse {
 				return nil, refusedOutcome
 			}
-			if isWrite && !atAppStart && clockDateReject {
-				return nil, refusedOutcome
-			}
 		}
 		if !inOpenTest && isWrite && len(nonFitCands) > 0 {
 			if isLockTable && !isInsertSQL && !liveHasWorkerRowKeyCol {
@@ -1869,10 +1776,6 @@ func decideMySQLOutsidePauseMock(
 				if hasRowKeyRej && !hasOtherNonFit {
 					return nil, refusedOutcome
 				}
-			} else if atAppStart && !isLockTable {
-				// Before the first test, ordinary tables with a never-recorded
-				// key match v3.13.23 behavior (each recording used once).
-				return nil, mysqlOutsidePauseFallbackReleased
 			}
 		}
 		if !inOpenTest && isWrite && len(nonFitCands) > 0 && (gate == nil || gate.engine == nil || !gate.engine.StrictEnabled()) {
@@ -1882,8 +1785,13 @@ func decideMySQLOutsidePauseMock(
 					eligible = append(eligible, nonFitCands[i])
 				}
 			}
-			if len(eligible) == 0 && (strictHexReject || (!atAppStart && clockDateReject)) {
+			if len(eligible) == 0 && strictHexReject {
 				return nil, refusedOutcome
+			}
+			if len(eligible) == 0 && atAppStart && !isLockTable {
+				// Before the first test, ordinary tables with a never-recorded
+				// key match v3.13.23 behavior (each recording used once).
+				return nil, mysqlOutsidePauseFallbackReleased
 			}
 			if len(eligible) > 0 {
 				bestRank := eligible[0].authRank

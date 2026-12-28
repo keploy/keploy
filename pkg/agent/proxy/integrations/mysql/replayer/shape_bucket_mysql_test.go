@@ -169,7 +169,7 @@ func TestMySQL_ShapeBucketExtractor_Table(t *testing.T) {
 			wantData: true,
 			wantSlots: []wantSlot{
 				{class: integrations.ShapeBucketSlotPlain, wantUnsafe: false}, // id=42 SAFE
-				{class: integrations.ShapeBucketSlotDate, wantUnsafe: true},   // day=Date
+				{class: integrations.ShapeBucketSlotDate, wantUnsafe: false},  // day=Date
 			},
 		},
 		{
@@ -179,7 +179,7 @@ func TestMySQL_ShapeBucketExtractor_Table(t *testing.T) {
 			wantData: false,
 			wantSlots: []wantSlot{
 				{class: integrations.ShapeBucketSlotPlain, wantUnsafe: false}, // id=42 SAFE (RULE 09:04 #2)
-				{class: integrations.ShapeBucketSlotDate, wantUnsafe: true},   // day=Date
+				{class: integrations.ShapeBucketSlotDate, wantUnsafe: false},  // day=Date
 			},
 		},
 		{
@@ -238,7 +238,7 @@ func TestMySQL_ShapeBucketExtractor_Table(t *testing.T) {
 			wantData: false,
 			wantSlots: []wantSlot{
 				{class: integrations.ShapeBucketSlotUUID, wantUnsafe: true},   // UUID
-				{class: integrations.ShapeBucketSlotDate, wantUnsafe: true},   // made = Date
+				{class: integrations.ShapeBucketSlotDate, wantUnsafe: false},  // made = Date
 				{class: integrations.ShapeBucketSlotPlain, wantUnsafe: false}, // amount = Plain SAFE (never heartbeat counter!)
 				{class: integrations.ShapeBucketSlotPlain, wantUnsafe: false}, // mail = Plain SAFE
 			},
@@ -268,7 +268,7 @@ func TestMySQL_ShapeBucketExtractor_Table(t *testing.T) {
 			wantData: false,
 			wantSlots: []wantSlot{
 				{class: integrations.ShapeBucketSlotUnsafe, wantUnsafe: true}, // sess:<uuid> with ':' is Unsafe even on cache_key
-				{class: integrations.ShapeBucketSlotDate, wantUnsafe: true},
+				{class: integrations.ShapeBucketSlotDate, wantUnsafe: false},
 			},
 		},
 		{
@@ -296,7 +296,7 @@ func TestMySQL_ShapeBucketExtractor_Table(t *testing.T) {
 			scope:    mysqlShapeBucketScope{inOpenTest: false},
 			wantData: false,
 			wantSlots: []wantSlot{
-				{class: integrations.ShapeBucketSlotDate, wantUnsafe: true},   // heartbeat_at = Date
+				{class: integrations.ShapeBucketSlotDate, wantUnsafe: false},  // heartbeat_at = Date
 				{class: integrations.ShapeBucketSlotUnsafe, wantUnsafe: true}, // seq = heartbeat counter UNSAFE
 				{class: integrations.ShapeBucketSlotPlain, wantUnsafe: true},  // w-1 is posUnclearRefusable under Push #3 D1 positive list
 			},
@@ -314,7 +314,7 @@ func TestMySQL_ShapeBucketExtractor_Table(t *testing.T) {
 			wantSlots: []wantSlot{
 				{class: integrations.ShapeBucketSlotPlain, wantUnsafe: false},
 				{class: integrations.ShapeBucketSlotPlain, isNull: true, wantUnsafe: false},
-				{class: integrations.ShapeBucketSlotDate, wantUnsafe: true},
+				{class: integrations.ShapeBucketSlotDate, wantUnsafe: false},
 			},
 		},
 		{
