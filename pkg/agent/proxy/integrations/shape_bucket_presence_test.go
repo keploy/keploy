@@ -77,13 +77,14 @@ func TestProbeSlotValuePresence_WriteUnclearWeekdayAndWrappedUUID(t *testing.T) 
 				{FieldName: "req_uuid", Value: u1, Class: ShapeBucketSlotPlain},
 				{FieldName: "amount", Value: "100", Class: ShapeBucketSlotPlain},
 				{FieldName: "biz_date", Value: "2026-12-28", Class: ShapeBucketSlotDate},
+				{FieldName: "hour", Value: "14", Class: ShapeBucketSlotPlain},
 			},
 		},
 		{
 			AnswerHasData: false,
 			LoginHash:     22,
 			Slots: []ShapeBucketSlot{
-				{FieldName: "hex_id", Value: "001122334455", Class: ShapeBucketSlotPlain},
+				{FieldName: "hex_id", Value: "123456789e42", Class: ShapeBucketSlotPlain},
 				{FieldName: "order_ref", Value: "order-1002", Class: ShapeBucketSlotPlain},
 				{FieldName: "client_ip", Value: "10.0.1.2", Class: ShapeBucketSlotPlain},
 				{FieldName: "day_of_week", Value: "6", Class: ShapeBucketSlotPlain},
@@ -92,6 +93,7 @@ func TestProbeSlotValuePresence_WriteUnclearWeekdayAndWrappedUUID(t *testing.T) 
 				{FieldName: "req_uuid", Value: u2, Class: ShapeBucketSlotPlain},
 				{FieldName: "amount", Value: "200", Class: ShapeBucketSlotPlain},
 				{FieldName: "biz_date", Value: "2026-12-28", Class: ShapeBucketSlotDate},
+				{FieldName: "hour", Value: "15", Class: ShapeBucketSlotPlain},
 			},
 		},
 	}
@@ -100,13 +102,16 @@ func TestProbeSlotValuePresence_WriteUnclearWeekdayAndWrappedUUID(t *testing.T) 
 	if !writeIdx.Complete || !writeIdx.IsWrite {
 		t.Fatalf("expected Complete write index, got Complete=%v IsWrite=%v", writeIdx.Complete, writeIdx.IsWrite)
 	}
-	if !writeIdx.PosExactOnly(3) || !writeIdx.PosUnsafe(3) {
-		t.Fatalf("expected day_of_week slot 3 to be PosExactOnly=true and PosUnsafe=true, got exactOnly=%v unsafe=%v",
-			writeIdx.PosExactOnly(3), writeIdx.PosUnsafe(3))
+	if !writeIdx.PosExactOnly(9) || !writeIdx.PosUnsafe(9) {
+		t.Fatalf("expected hour slot 9 to be PosExactOnly=true and PosUnsafe=true, got exactOnly=%v unsafe=%v",
+			writeIdx.PosExactOnly(9), writeIdx.PosUnsafe(9))
+	}
+	if !writeIdx.PosUnsafe(3) {
+		t.Fatalf("expected day_of_week slot 3 to remain PosUnsafe=true")
 	}
 
 	// Query on default RefuseUnclearOff MUST remain unaffected by posExactOnly:
-	// a new weekday + 12-hex + sess:<uuid> on same day must NOT return NeverRecorded.
+	// a new weekday + hour + 12-hex + sess:<uuid> on same day must NOT return NeverRecorded.
 	liveNew := []ShapeBucketSlot{
 		{FieldName: "hex_id", Value: "deadbeef1234", Class: ShapeBucketSlotPlain},
 		{FieldName: "order_ref", Value: "order-1500001", Class: ShapeBucketSlotPlain},
@@ -117,6 +122,7 @@ func TestProbeSlotValuePresence_WriteUnclearWeekdayAndWrappedUUID(t *testing.T) 
 		{FieldName: "req_uuid", Value: uNew, Class: ShapeBucketSlotPlain},
 		{FieldName: "amount", Value: "100.0", Class: ShapeBucketSlotPlain}, // matches "100"
 		{FieldName: "biz_date", Value: "2026-12-28", Class: ShapeBucketSlotDate},
+		{FieldName: "hour", Value: "22", Class: ShapeBucketSlotPlain},
 	}
 	qDefault := writeIdx.Query(liveNew, ShapeBucketQueryOpts{
 		Now:           time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC),
@@ -124,6 +130,25 @@ func TestProbeSlotValuePresence_WriteUnclearWeekdayAndWrappedUUID(t *testing.T) 
 	})
 	if qDefault.NeverRecorded {
 		t.Fatalf("Query(RefuseUnclearOff) must never refuse via posExactOnly: %+v", qDefault)
+	}
+	// Even RefuseUnclearAlways MUST NOT refuse on posExactOnly runtime fields (hour).
+	liveOnlyNewHour := []ShapeBucketSlot{
+		{FieldName: "hex_id", Value: "a1b2c3d4e5f6", Class: ShapeBucketSlotPlain},
+		{FieldName: "order_ref", Value: "order-1001", Class: ShapeBucketSlotPlain},
+		{FieldName: "client_ip", Value: "10.0.1.1", Class: ShapeBucketSlotPlain},
+		{FieldName: "day_of_week", Value: "5", Class: ShapeBucketSlotPlain},
+		{FieldName: "weekday", Value: "Friday", Class: ShapeBucketSlotPlain, CaseInsensitive: true},
+		{FieldName: "session_id", Value: "sess:" + u1, Class: ShapeBucketSlotPlain},
+		{FieldName: "req_uuid", Value: u1, Class: ShapeBucketSlotPlain},
+		{FieldName: "amount", Value: "100", Class: ShapeBucketSlotPlain},
+		{FieldName: "biz_date", Value: "2026-12-28", Class: ShapeBucketSlotDate},
+		{FieldName: "hour", Value: "22", Class: ShapeBucketSlotPlain},
+	}
+	if qHour := writeIdx.Query(liveOnlyNewHour, ShapeBucketQueryOpts{
+		Now:           time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC),
+		RefuseUnclear: ShapeBucketRefuseUnclearAlways,
+	}); qHour.NeverRecorded {
+		t.Fatalf("Query(RefuseUnclearAlways) must never refuse on posExactOnly slot (hour): %+v", qHour)
 	}
 
 	// ProbeSlotValuePresence reports exact Absent/Present/Unknown per slot.
@@ -141,6 +166,7 @@ func TestProbeSlotValuePresence_WriteUnclearWeekdayAndWrappedUUID(t *testing.T) 
 		ShapeBucketSlotPresenceAbsent,  // bare <new-uuid>
 		ShapeBucketSlotPresencePresent, // amount 100.0 == 100
 		ShapeBucketSlotPresenceUnknown, // date slot
+		ShapeBucketSlotPresenceAbsent,  // hour=22 (posExactOnly)
 	}
 	for i, want := range wantNew {
 		if presNew.States[i] != want {
@@ -148,9 +174,9 @@ func TestProbeSlotValuePresence_WriteUnclearWeekdayAndWrappedUUID(t *testing.T) 
 		}
 	}
 
-	// Recorded values all report Present (including dashless uppercase UUID and case-folded weekday).
+	// Recorded values all report Present (including dashless uppercase UUID, 12-hex with 'e', and case-folded weekday).
 	liveRec := []ShapeBucketSlot{
-		{FieldName: "hex_id", Value: "a1b2c3d4e5f6", Class: ShapeBucketSlotPlain},
+		{FieldName: "hex_id", Value: "123456789e42", Class: ShapeBucketSlotPlain},
 		{FieldName: "order_ref", Value: "order-1002", Class: ShapeBucketSlotPlain},
 		{FieldName: "client_ip", Value: "10.0.1.1", Class: ShapeBucketSlotPlain},
 		{FieldName: "day_of_week", Value: "5", Class: ShapeBucketSlotPlain},
@@ -159,18 +185,20 @@ func TestProbeSlotValuePresence_WriteUnclearWeekdayAndWrappedUUID(t *testing.T) 
 		{FieldName: "req_uuid", Value: "550E8400E29B41D4A716446655440002", Class: ShapeBucketSlotPlain},
 		{FieldName: "amount", Value: "200", Class: ShapeBucketSlotPlain},
 		{FieldName: "biz_date", Value: "2026-12-28", Class: ShapeBucketSlotDate},
+		{FieldName: "hour", Value: "14", Class: ShapeBucketSlotPlain},
 	}
 	presRec := writeIdx.ProbeSlotValuePresence(liveRec, ShapeBucketQueryOpts{})
 	if !presRec.Usable {
 		t.Fatalf("expected Usable=true for recorded probe")
 	}
-	for i := 0; i < 8; i++ {
-		if presRec.States[i] != ShapeBucketSlotPresencePresent {
-			t.Errorf("liveRec slot %d (%s): got %v, want Present", i, liveRec[i].FieldName, presRec.States[i])
+	for i := 0; i < 10; i++ {
+		want := ShapeBucketSlotPresencePresent
+		if i == 8 {
+			want = ShapeBucketSlotPresenceUnknown
 		}
-	}
-	if presRec.States[8] != ShapeBucketSlotPresenceUnknown {
-		t.Errorf("date slot 8: got %v, want Unknown", presRec.States[8])
+		if presRec.States[i] != want {
+			t.Errorf("liveRec slot %d (%s): got %v, want %v", i, liveRec[i].FieldName, presRec.States[i], want)
+		}
 	}
 
 	// Read index MUST stay completely untouched: PosExactOnly=false, ProbeSlotValuePresence Usable=false / all Unknown.
@@ -278,36 +306,35 @@ func TestProbeSlotValuePresence_UnknownForUnsafeMixedDroppedAndIncomplete(t *tes
 }
 
 func TestProbeSlotValuePresence_ExactOnlyDroppedFirstUnderMaxBytesCap(t *testing.T) {
-	// Build 500 recordings with 1 high-cardinality safe slot + 1 high-cardinality
-	// write-only posExactOnly weekday/pid slot, under a tight MaxBytes cap that
-	// fits the recs + 1 hash column (500 * 12 = 6,000 B) but NOT 2 hash columns.
+	// Build 500 recordings with 1 LOW-cardinality safe slot (10 distinct values)
+	// + 1 HIGH-cardinality write-only posExactOnly slot (500 distinct values on
+	// expires_in), under a tight MaxBytes cap that fits 1 hash column (6,000 B)
+	// but NOT 2 hash columns. Even though posExactOnly has MORE distinct values,
+	// it MUST be shed first so the safe slot survives and the index stays Complete.
 	const n = 500
 	recs := make([]ShapeBucketExtracted, n)
 	for i := 0; i < n; i++ {
 		recs[i] = ShapeBucketExtracted{
 			Slots: []ShapeBucketSlot{
-				{FieldName: "acct_id", Value: fmt.Sprintf("%d", i+1), Class: ShapeBucketSlotPlain},
-				{FieldName: "day_of_week", Value: fmt.Sprintf("%d", (i%7)+1), Class: ShapeBucketSlotPlain},
+				{FieldName: "acct_id", Value: fmt.Sprintf("%d", (i%10)+1), Class: ShapeBucketSlotPlain},
+				{FieldName: "expires_in", Value: fmt.Sprintf("%d", i+1), Class: ShapeBucketSlotPlain},
 			},
 		}
 	}
-	// nameSlab (~500*9=4500) + recs (500*24=12000) + 1 col (6000) = ~22,500 B;
-	// 2 cols = ~28,500 B. Budget 25,000 B must drop posExactOnly (slot 1) first
-	// and keep safe slot 0 intact + Complete=true!
 	idx := buildPresenceTestIndex(t, true, 25000, recs, nil, nil)
 	if !idx.Complete || idx.Truncated {
 		t.Fatalf("expected Complete=true after dropping posExactOnly slot, got Complete=%v Truncated=%v bytes=%d",
 			idx.Complete, idx.Truncated, idx.EstimatedBytes())
 	}
 	if !idx.PosDroppedForSize(1) {
-		t.Fatalf("expected posExactOnly slot 1 to be dropped first for size")
+		t.Fatalf("expected posExactOnly slot 1 to be dropped first for size even with higher distinct count")
 	}
 	if idx.PosDroppedForSize(0) {
 		t.Fatalf("expected safe slot 0 to be retained after posExactOnly slot 1 was dropped")
 	}
 	pres := idx.ProbeSlotValuePresence([]ShapeBucketSlot{
 		{FieldName: "acct_id", Value: "999999", Class: ShapeBucketSlotPlain},
-		{FieldName: "day_of_week", Value: "99", Class: ShapeBucketSlotPlain},
+		{FieldName: "expires_in", Value: "999999", Class: ShapeBucketSlotPlain},
 	}, ShapeBucketQueryOpts{})
 	if !pres.Usable {
 		t.Fatalf("expected Usable=true")
@@ -349,28 +376,28 @@ func TestProbeSlotValuePresence_SingleRecAndOrderIndependence(t *testing.T) {
 		t.Fatalf("unexpected single-rec states: %+v", p1.States)
 	}
 
-	// Order independence: (NULL, weekday) == (weekday, NULL), and (order-N, weekday) == (weekday, order-N).
-	recNull := ShapeBucketExtracted{Slots: []ShapeBucketSlot{{FieldName: "day_of_week", IsNullOrAbsent: true}}}
-	recDay := ShapeBucketExtracted{Slots: []ShapeBucketSlot{{FieldName: "day_of_week", Value: "5", Class: ShapeBucketSlotPlain}}}
-	recOrder := ShapeBucketExtracted{Slots: []ShapeBucketSlot{{FieldName: "day_of_week", Value: "order-1001", Class: ShapeBucketSlotPlain}}}
+	// Order independence for posExactOnly (hour): (NULL, hour) == (hour, NULL), and (order-N, hour) == (hour, order-N).
+	recNull := ShapeBucketExtracted{Slots: []ShapeBucketSlot{{FieldName: "hour", IsNullOrAbsent: true}}}
+	recHour := ShapeBucketExtracted{Slots: []ShapeBucketSlot{{FieldName: "hour", Value: "14", Class: ShapeBucketSlotPlain}}}
+	recOrder := ShapeBucketExtracted{Slots: []ShapeBucketSlot{{FieldName: "hour", Value: "order-1001", Class: ShapeBucketSlotPlain}}}
 
 	for name, pair := range map[string][]ShapeBucketExtracted{
-		"null_then_day":  {recNull, recDay},
-		"day_then_null":  {recDay, recNull},
-		"order_then_day": {recOrder, recDay},
-		"day_then_order": {recDay, recOrder},
+		"null_then_hour":  {recNull, recHour},
+		"hour_then_null":  {recHour, recNull},
+		"order_then_hour": {recOrder, recHour},
+		"hour_then_order": {recHour, recOrder},
 	} {
 		idx := buildPresenceTestIndex(t, true, 0, pair, nil, nil)
 		if !idx.PosExactOnly(0) || !idx.PosUnsafe(0) {
 			t.Fatalf("%s: expected PosExactOnly=true PosUnsafe=true", name)
 		}
-		pHit := idx.ProbeSlotValuePresence([]ShapeBucketSlot{{FieldName: "day_of_week", Value: "5", Class: ShapeBucketSlotPlain}}, ShapeBucketQueryOpts{})
-		pMiss := idx.ProbeSlotValuePresence([]ShapeBucketSlot{{FieldName: "day_of_week", Value: "6", Class: ShapeBucketSlotPlain}}, ShapeBucketQueryOpts{})
+		pHit := idx.ProbeSlotValuePresence([]ShapeBucketSlot{{FieldName: "hour", Value: "14", Class: ShapeBucketSlotPlain}}, ShapeBucketQueryOpts{})
+		pMiss := idx.ProbeSlotValuePresence([]ShapeBucketSlot{{FieldName: "hour", Value: "22", Class: ShapeBucketSlotPlain}}, ShapeBucketQueryOpts{})
 		if !pHit.Usable || pHit.States[0] != ShapeBucketSlotPresencePresent {
-			t.Fatalf("%s: expected Present for 5, got %+v", name, pHit)
+			t.Fatalf("%s: expected Present for 14, got %+v", name, pHit)
 		}
 		if !pMiss.Usable || pMiss.States[0] != ShapeBucketSlotPresenceAbsent {
-			t.Fatalf("%s: expected Absent for 6, got %+v", name, pMiss)
+			t.Fatalf("%s: expected Absent for 22, got %+v", name, pMiss)
 		}
 	}
 }

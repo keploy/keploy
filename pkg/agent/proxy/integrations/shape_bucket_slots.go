@@ -259,14 +259,22 @@ func canonicalNumericText(s string) (norm string, isNum bool, uncertain bool) {
 	expVal := 0
 	hasExp := false
 	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		// Zero-padded hex IDs (e.g. 12-hex "000000000e21", "000000001e21")
+		// are opaque hex strings, not scientific notation: real scientific
+		// notation never starts with multiple leading zeros before 'e'.
+		if intEnd-intStart >= 2 && s[intStart] == '0' && fracStart == fracEnd {
+			return "", false, false
+		}
 		hasExp = true
 		i++
 		if i == len(s) {
 			return "", false, false
 		}
 		expNeg := false
+		expHasSign := false
 		if s[i] == '+' || s[i] == '-' {
 			expNeg = s[i] == '-'
+			expHasSign = true
 			i++
 		}
 		expDigStart := i
@@ -278,6 +286,13 @@ func canonicalNumericText(s string) (norm string, isNum bool, uncertain bool) {
 		}
 		ev, err := strconv.Atoi(s[expDigStart:i])
 		if err != nil || ev > 20 {
+			// Bare unpunctuated hex-length strings like 12-hex "123456789e42"
+			// (no decimal point, no exponent sign, >=2 mantissa digits, len>=8)
+			// are hex tokens rather than overflowing floats; hash as strings so
+			// one hex ID never drops an entire column's hashes.
+			if len(s) >= 8 && intEnd-intStart >= 2 && fracStart == fracEnd && !expHasSign && s[0] != '+' && s[0] != '-' {
+				return "", false, false
+			}
 			return "", true, true
 		}
 		if expNeg {
