@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
-	"io"
 	"sort"
 	"strings"
 	"sync"
@@ -159,78 +158,112 @@ func hasJSONClockTimeToken(s string) bool {
 	return false
 }
 
-// jsonContainerHasDateOrEpoch reports whether a JSON object/array parameter
-// holds a calendar date, timestamp, clock time, or Unix epoch value. Unlike
-// isTDSValueDateOrEpochCandidate, it does not trigger on JSON key/value colons
-// so undated JSON lists still fast-refuse in O(1) while dated JSON parameters
-// fall through to the field-by-field dynamic matcher.
-func jsonContainerHasDateOrEpoch(s string) bool {
-	if len(s) == 0 {
+func isShortSlashDateString(s string) bool {
+	s = strings.TrimSpace(s)
+	if len(s) < 6 || len(s) > 10 {
 		return false
 	}
-	if reqBytesContainDateCandidate([]byte(s)) {
-		return true
+	var sep byte
+	if strings.IndexByte(s, '/') >= 0 {
+		sep = '/'
+	} else if strings.IndexByte(s, '-') >= 0 {
+		sep = '-'
+	} else {
+		return false
 	}
-	dec := json.NewDecoder(strings.NewReader(s))
-	dec.UseNumber()
-	type frame struct {
-		isObj     bool
-		expectKey bool
+	p1 := strings.IndexByte(s, sep)
+	if p1 <= 0 {
+		return false
 	}
-	var stack []frame
-	for steps := 0; steps < 512; steps++ {
-		tok, err := dec.Token()
-		if err == io.EOF {
+	rest := s[p1+1:]
+	p2 := strings.IndexByte(rest, sep)
+	if p2 <= 0 || p2 >= len(rest)-1 {
+		return false
+	}
+	a, b, c := s[:p1], rest[:p2], rest[p2+1:]
+	if strings.IndexByte(c, sep) >= 0 {
+		return false
+	}
+	allDigits := func(x string) bool {
+		if len(x) == 0 {
 			return false
 		}
-		if err != nil {
-			// Fail safe on malformed JSON so we never fast-refuse it.
+		for i := 0; i < len(x); i++ {
+			if x[i] < '0' || x[i] > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	if !allDigits(a) || !allDigits(b) || !allDigits(c) {
+		return false
+	}
+	// M/D/YYYY, D/M/YYYY, M/D/YY, or YYYY/M/D.
+	return (len(a) <= 2 && len(b) <= 2 && (len(c) == 2 || len(c) == 4)) ||
+		(len(a) == 4 && len(b) <= 2 && len(c) <= 2)
+}
+
+func jsonValueHasDateOrEpoch(fieldName string, v any, depth int, nodes *int) bool {
+	*nodes++
+	if depth > 32 || *nodes > 2048 {
+		// Bounded depth/node limit reached: fail safe and let the full matcher decide.
+		return true
+	}
+	switch tv := v.(type) {
+	case map[string]any:
+		for k, elem := range tv {
+			if jsonValueHasDateOrEpoch(k, elem, depth+1, nodes) {
+				return true
+			}
+		}
+		return false
+	case []any:
+		if _, isDateArr := formatJSONDateNumberArray(tv); isDateArr {
 			return true
 		}
-		switch v := tok.(type) {
-		case json.Delim:
-			switch v {
-			case '{':
-				if len(stack) > 0 && stack[len(stack)-1].isObj && !stack[len(stack)-1].expectKey {
-					stack[len(stack)-1].expectKey = true
-				}
-				stack = append(stack, frame{isObj: true, expectKey: true})
-			case '[':
-				if len(stack) > 0 && stack[len(stack)-1].isObj && !stack[len(stack)-1].expectKey {
-					stack[len(stack)-1].expectKey = true
-				}
-				stack = append(stack, frame{isObj: false, expectKey: false})
-			case '}', ']':
-				if len(stack) > 0 {
-					stack = stack[:len(stack)-1]
-				}
-			}
-		case string:
-			if len(stack) > 0 && stack[len(stack)-1].isObj {
-				if stack[len(stack)-1].expectKey {
-					stack[len(stack)-1].expectKey = false
-					continue
-				}
-				stack[len(stack)-1].expectKey = true
-			}
-			if isJSONEpochNumberString(v) || hasJSONClockTimeToken(v) {
+		for _, elem := range tv {
+			if jsonValueHasDateOrEpoch(fieldName, elem, depth+1, nodes) {
 				return true
-			}
-		case json.Number:
-			if len(stack) > 0 && stack[len(stack)-1].isObj {
-				stack[len(stack)-1].expectKey = true
-			}
-			if isJSONEpochNumberString(string(v)) {
-				return true
-			}
-		default:
-			if len(stack) > 0 && stack[len(stack)-1].isObj {
-				stack[len(stack)-1].expectKey = true
 			}
 		}
+		return false
+	case string:
+		if _, ok := dynamicval.ClassifyTimestampShape(fieldName, tv); ok {
+			return true
+		}
+		return isJSONEpochNumberString(tv) || hasJSONClockTimeToken(tv) || isShortSlashDateString(tv)
+	case json.Number:
+		ns := tv.String()
+		if _, ok := dynamicval.ClassifyTimestampShape(fieldName, ns); ok {
+			return true
+		}
+		return isJSONEpochNumberString(ns)
+	default:
+		return false
 	}
-	// Bounded token limit reached: fail safe and let the full matcher decide.
-	return true
+}
+
+// inspectJSONContainer parses a JSON object/array parameter once to check
+// whether any leaf or date-number array carries a calendar date, timestamp,
+// clock time, or Unix epoch (using the dynamic matcher's own rules), and also
+// returns a key-sorted canonical JSON string when the value is valid JSON.
+func inspectJSONContainer(s string) (hasDateOrEpoch bool, canonical string, validJSON bool) {
+	if len(s) == 0 {
+		return false, "", false
+	}
+	decoded, ok := decodeJSONUseNumber([]byte(s))
+	if !ok {
+		// Fail safe on malformed JSON so we never fast-refuse it.
+		return true, "", false
+	}
+	if canonBytes, err := json.Marshal(decoded); err == nil {
+		canonical = string(canonBytes)
+	}
+	if reqBytesContainDateCandidate([]byte(s)) {
+		return true, canonical, true
+	}
+	nodes := 0
+	return jsonValueHasDateOrEpoch("", decoded, 0, &nodes), canonical, true
 }
 
 func isTDSValueUUIDCandidate(s string) bool {
@@ -437,6 +470,7 @@ type sharedOutsideReadBucket struct {
 	slotKeys               []string
 	consistentSlotKeys     bool
 	slotDistinctVals       []map[string]struct{}
+	slotJSONCanonVals      []map[string]struct{}
 	slotAnyUUID            []bool
 	slotAnyDateOrEpoch     []bool
 	slotAnyJSONDateOrEpoch []bool
@@ -762,6 +796,7 @@ func buildSharedOutsideReadIndex(
 				slotKeys:               slotKeys,
 				consistentSlotKeys:     true,
 				slotDistinctVals:       distinctVals,
+				slotJSONCanonVals:      make([]map[string]struct{}, len(e.slots)),
 				slotAnyUUID:            make([]bool, len(e.slots)),
 				slotAnyDateOrEpoch:     make([]bool, len(e.slots)),
 				slotAnyJSONDateOrEpoch: make([]bool, len(e.slots)),
@@ -804,8 +839,17 @@ func buildSharedOutsideReadIndex(
 				if isTDSValueDateOrEpochCandidate(sl.val) {
 					b.slotAnyDateOrEpoch[si] = true
 				}
-				if isJSONContainerString(sl.val) && jsonContainerHasDateOrEpoch(sl.val) {
-					b.slotAnyJSONDateOrEpoch[si] = true
+				if isJSONContainerString(sl.val) {
+					hasDate, canon, valid := inspectJSONContainer(sl.val)
+					if hasDate {
+						b.slotAnyJSONDateOrEpoch[si] = true
+					}
+					if valid && canon != "" {
+						if b.slotJSONCanonVals[si] == nil {
+							b.slotJSONCanonVals[si] = make(map[string]struct{}, 4)
+						}
+						b.slotJSONCanonVals[si][canon] = struct{}{}
+					}
 				}
 				if dynamicval.IsMeasuredEqualValue(sl.field, sl.val) {
 					b.slotAnyMeasured[si] = true
@@ -976,7 +1020,13 @@ func sharedOutsideReadBucketCanFastRefuseKind(
 		// dynamic matcher while undated JSON lists refuse in O(1).
 		if strings.HasPrefix(sl.key, "tds_") && !isTDSWeekdayFieldName(sl.field) {
 			if isJSONContainerString(sl.val) {
-				hasDateOrEpoch := jsonContainerHasDateOrEpoch(sl.val) ||
+				liveHasDate, liveCanon, liveValid := inspectJSONContainer(sl.val)
+				if liveValid && liveCanon != "" && i < len(b.slotJSONCanonVals) {
+					if _, matchedCanon := b.slotJSONCanonVals[i][liveCanon]; matchedCanon {
+						continue
+					}
+				}
+				hasDateOrEpoch := liveHasDate ||
 					(i < len(b.slotAnyJSONDateOrEpoch) && b.slotAnyJSONDateOrEpoch[i])
 				return true, !hasDateOrEpoch
 			}

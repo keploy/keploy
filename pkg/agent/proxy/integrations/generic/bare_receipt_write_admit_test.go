@@ -3,6 +3,8 @@ package generic_test
 import (
 	"context"
 	"fmt"
+	"math/rand"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1178,7 +1180,13 @@ func TestGenericAndSQLServer_AnsweredRecordingAlwaysInGetConsumedMocks(t *testin
 		live := []byte("GET item 1500001 2026-12-29\n")
 		ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{live}, mm)
 		if err != nil || !ok || decodeGenericRespData(t, resp) != "item-1500001\n" {
-			t.Fatalf("generic text small between-tests MUST answer item-1500001, got ok=%v err=%v resp=%q", ok, err, decodeGenericRespData(t, resp))
+			t.Fatalf("generic text small between-tests call 1 MUST answer item-1500001, got ok=%v err=%v resp=%q", ok, err, decodeGenericRespData(t, resp))
+		}
+		// Second call MUST still repeat the kept recording, and GetConsumedMocks
+		// MUST include gen-consumed-000.
+		ok2, resp2, err2 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{live}, mm)
+		if err2 != nil || !ok2 || decodeGenericRespData(t, resp2) != "item-1500001\n" {
+			t.Fatalf("generic text small between-tests call 2 MUST repeat item-1500001, got ok=%v err=%v resp=%q", ok2, err2, decodeGenericRespData(t, resp2))
 		}
 		if !hasConsumed(mm, "gen-consumed-000") {
 			t.Fatalf("generic text small between-tests: gen-consumed-000 missing from GetConsumedMocks (%d entries)", len(mm.GetConsumedMocks()))
@@ -1577,6 +1585,43 @@ func TestSQLServer_OpenTest_JSONParamMovedTimestamp_C17C18_1And200Callers(t *tes
 		}
 		return mkJobRPC(fmt.Sprintf(`{"customer":%q,"since_epoch":%d}`, cust, ts))
 	}
+	jacksonArrayPayload := func(cust string, live bool) []byte {
+		day := 27
+		if live {
+			day = 28
+		}
+		return mkJobRPC(fmt.Sprintf(`{"customer":%q,"since":[2026,12,%d,10,0,21]}`, cust, day))
+	}
+	compact14Payload := func(cust string, live bool) []byte {
+		ts := "20261227100021"
+		if live {
+			ts = "20261228100021"
+		}
+		return mkJobRPC(fmt.Sprintf(`{"customer":%q,"since":%q}`, cust, ts))
+	}
+	localeSlashPayload := func(cust string, live bool) []byte {
+		ts := "1/6/2026"
+		if live {
+			ts = "1/7/2026"
+		}
+		return mkJobRPC(fmt.Sprintf(`{"customer":%q,"since":%q}`, cust, ts))
+	}
+	dated20ItemsPayload := func(cust string, live bool) []byte {
+		ts := "2026-12-27T10:00:21Z"
+		if live {
+			ts = "2026-12-28T10:00:21Z"
+		}
+		var lb strings.Builder
+		fmt.Fprintf(&lb, `{"customer":%q,"createdAt":%q,"items":[`, cust, ts)
+		for j := 0; j < 20; j++ {
+			if j > 0 {
+				lb.WriteByte(',')
+			}
+			fmt.Fprintf(&lb, `{"sku":"sku-%02d","qty":%d}`, j, (j%5)+1)
+		}
+		lb.WriteString(`]}`)
+		return mkJobRPC(lb.String())
+	}
 
 	t.Run("iso_small_2", func(t *testing.T) {
 		runC17Case(t, 2, isoPayload)
@@ -1586,6 +1631,216 @@ func TestSQLServer_OpenTest_JSONParamMovedTimestamp_C17C18_1And200Callers(t *tes
 	})
 	t.Run("epoch_small_2", func(t *testing.T) {
 		runC17Case(t, 2, epochPayload)
+	})
+	t.Run("jackson_array_small_2", func(t *testing.T) {
+		runC17Case(t, 2, jacksonArrayPayload)
+	})
+	t.Run("compact14_small_2", func(t *testing.T) {
+		runC17Case(t, 2, compact14Payload)
+	})
+	t.Run("dated_20items_small_2", func(t *testing.T) {
+		runC17Case(t, 2, dated20ItemsPayload)
+	})
+	t.Run("dated_20items_big_300", func(t *testing.T) {
+		runC17Case(t, 300, dated20ItemsPayload)
+	})
+
+	// Question 17 (fast-path == full-path parity) + Question 20 (c-18 still
+	// answers after c-17): run every JSON form (ISO, epoch, Jackson number
+	// array, compact 14-digit yyyyMMddHHmmss, locale M/D/YYYY, reordered-key
+	// undated JSON, and undated 20-element list new-UUID refusal) with
+	// SetOutsideRuleABypassFastPathForTest(false) and (true) and verify exact
+	// agreement on ok, response body, and consumed mock names.
+	t.Run("fast_equals_full_parity_all_json_forms", func(t *testing.T) {
+		type parityCase struct {
+			name         string
+			recTime      time.Time
+			liveTime     time.Time
+			mkRec        func(cust string) []byte
+			liveCall1    []byte
+			liveCall2    []byte
+			wantOK1      bool
+			wantResp1    string
+			wantOK2      bool
+			wantResp2    string
+			wantConsumed []string
+		}
+		localeRec := time.Date(2026, 1, 6, 10, 0, 21, 0, time.UTC)
+		localeLive := time.Date(2026, 1, 7, 10, 0, 21, 0, time.UTC)
+		cases := []parityCase{
+			{
+				name:         "iso",
+				recTime:      recTS,
+				liveTime:     liveNow,
+				mkRec:        func(c string) []byte { return isoPayload(c, false) },
+				liveCall1:    isoPayload("c-17", true),
+				liveCall2:    isoPayload("c-18", true),
+				wantOK1:      true,
+				wantResp1:    "row-c-17",
+				wantOK2:      true,
+				wantResp2:    "row-c-18",
+				wantConsumed: []string{"pause-job-000", "pause-job-001"},
+			},
+			{
+				name:         "epoch",
+				recTime:      recTS,
+				liveTime:     liveNow,
+				mkRec:        func(c string) []byte { return epochPayload(c, false) },
+				liveCall1:    epochPayload("c-17", true),
+				liveCall2:    epochPayload("c-18", true),
+				wantOK1:      true,
+				wantResp1:    "row-c-17",
+				wantOK2:      true,
+				wantResp2:    "row-c-18",
+				wantConsumed: []string{"pause-job-000", "pause-job-001"},
+			},
+			{
+				name:         "jackson_array",
+				recTime:      recTS,
+				liveTime:     liveNow,
+				mkRec:        func(c string) []byte { return jacksonArrayPayload(c, false) },
+				liveCall1:    jacksonArrayPayload("c-17", true),
+				liveCall2:    jacksonArrayPayload("c-18", true),
+				wantOK1:      true,
+				wantResp1:    "row-c-17",
+				wantOK2:      true,
+				wantResp2:    "row-c-18",
+				wantConsumed: []string{"pause-job-000", "pause-job-001"},
+			},
+			{
+				name:         "compact14",
+				recTime:      recTS,
+				liveTime:     liveNow,
+				mkRec:        func(c string) []byte { return compact14Payload(c, false) },
+				liveCall1:    compact14Payload("c-17", true),
+				liveCall2:    compact14Payload("c-18", true),
+				wantOK1:      true,
+				wantResp1:    "row-c-17",
+				wantOK2:      true,
+				wantResp2:    "row-c-18",
+				wantConsumed: []string{"pause-job-000", "pause-job-001"},
+			},
+			{
+				name:         "locale_slash_1_7_2026",
+				recTime:      localeRec,
+				liveTime:     localeLive,
+				mkRec:        func(c string) []byte { return localeSlashPayload(c, false) },
+				liveCall1:    localeSlashPayload("c-17", true),
+				liveCall2:    localeSlashPayload("c-18", true),
+				wantOK1:      true,
+				wantResp1:    "row-c-17",
+				wantOK2:      true,
+				wantResp2:    "row-c-18",
+				wantConsumed: []string{"pause-job-000", "pause-job-001"},
+			},
+			{
+				name:         "reordered_keys_undated",
+				recTime:      recTS,
+				liveTime:     liveNow,
+				mkRec:        func(c string) []byte { return mkJobRPC(fmt.Sprintf(`{"customer":%q,"tier":"gold"}`, c)) },
+				liveCall1:    mkJobRPC(`{"tier":"gold","customer":"c-17"}`),
+				liveCall2:    mkJobRPC(`{"tier":"gold","customer":"c-18"}`),
+				wantOK1:      true,
+				wantResp1:    "row-c-17",
+				wantOK2:      true,
+				wantResp2:    "row-c-18",
+				wantConsumed: []string{"pause-job-000", "pause-job-001"},
+			},
+			{
+				name:     "undated_unknown_refuses",
+				recTime:  recTS,
+				liveTime: liveNow,
+				mkRec: func(c string) []byte {
+					return mkJobRPC(fmt.Sprintf(`{"customer":%q,"items":[{"sku":"sku-00","qty":1}]}`, c))
+				},
+				liveCall1:    mkJobRPC(`{"customer":"c-999","items":[{"sku":"sku-00","qty":1}]}`),
+				liveCall2:    mkJobRPC(`{"customer":"c-18","items":[{"sku":"sku-00","qty":1}]}`),
+				wantOK1:      false,
+				wantOK2:      true,
+				wantResp2:    "row-c-18",
+				wantConsumed: []string{"pause-job-001"},
+			},
+		}
+
+		for _, pc := range cases {
+			t.Run(pc.name, func(t *testing.T) {
+				type runRes struct {
+					ok1, ok2 bool
+					resp1    string
+					resp2    string
+					consumed string
+				}
+				execMode := func(bypass bool) runRes {
+					prev := generic.SetOutsideRuleABypassFastPathForTest(bypass)
+					defer generic.SetOutsideRuleABypassFastPathForTest(prev)
+
+					t1Own := mkFinalReviewBinMock("t1-own", []byte("GET /t1"), []byte("t1"), pc.recTime.Add(11*time.Second), models.LifetimePerTest)
+					t1Own.TestModeInfo.IsFiltered = true
+					t2Own := mkFinalReviewBinMock("t2-own", []byte("GET /t2"), []byte("t2"), pc.recTime.Add(31*time.Second), models.LifetimePerTest)
+					t2Own.TestModeInfo.IsFiltered = true
+					pauseMocks := make([]*models.Mock, 0, 2)
+					pauseNames := make([]string, 0, 2)
+					for i, cust := range []string{"c-17", "c-18"} {
+						nm := fmt.Sprintf("pause-job-%03d", i)
+						pauseMocks = append(pauseMocks, mkFinalReviewBinMock(
+							nm,
+							pc.mkRec(cust),
+							[]byte("row-"+cust),
+							pc.recTime.Add(21*time.Second+time.Duration(i)*time.Millisecond),
+							models.LifetimeSession,
+						))
+						pauseNames = append(pauseNames, nm)
+					}
+					mm := proxy.NewMockManager(nil, nil, logger)
+					t.Cleanup(mm.Close)
+					mm.SetExactMatching(true)
+					mm.SetAppClock(func(time.Time) (time.Time, bool) { return pc.liveTime, true })
+					seedGenericPauseSchedule(mm, pc.recTime, []time.Duration{10 * time.Second, 30 * time.Second}, 10*time.Second)
+					seedRecordedAllForTest(mm, append([]*models.Mock{t1Own, t2Own}, pauseMocks...))
+					mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, pauseMocks, models.BaseTime, pc.liveTime.Add(time.Hour))
+					mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+					mm.ServeExactBackground(models.RecordedWithS12Routing, pauseNames, nil)
+					mm.ServeExactTest("test-2", []*models.Mock{t2Own})
+
+					ok1, r1, err1 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{pc.liveCall1}, mm)
+					if err1 != nil {
+						t.Fatalf("bypass=%v call1 err: %v", bypass, err1)
+					}
+					ok2, r2, err2 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{pc.liveCall2}, mm)
+					if err2 != nil {
+						t.Fatalf("bypass=%v call2 err: %v", bypass, err2)
+					}
+					var names []string
+					for _, st := range mm.GetConsumedMocks() {
+						names = append(names, st.Name)
+					}
+					sort.Strings(names)
+					return runRes{
+						ok1:      ok1,
+						ok2:      ok2,
+						resp1:    decodeGenericRespData(t, r1),
+						resp2:    decodeGenericRespData(t, r2),
+						consumed: strings.Join(names, ","),
+					}
+				}
+				fast := execMode(false)
+				full := execMode(true)
+				if fast != full {
+					t.Fatalf("fast != full mismatch: fast=%+v full=%+v", fast, full)
+				}
+				if fast.ok1 != pc.wantOK1 || (pc.wantOK1 && fast.resp1 != pc.wantResp1) {
+					t.Fatalf("call1: got ok=%v resp=%q, want ok=%v resp=%q", fast.ok1, fast.resp1, pc.wantOK1, pc.wantResp1)
+				}
+				if fast.ok2 != pc.wantOK2 || (pc.wantOK2 && fast.resp2 != pc.wantResp2) {
+					t.Fatalf("call2: got ok=%v resp=%q, want ok=%v resp=%q", fast.ok2, fast.resp2, pc.wantOK2, pc.wantResp2)
+				}
+				wantCons := append([]string(nil), pc.wantConsumed...)
+				sort.Strings(wantCons)
+				if fast.consumed != strings.Join(wantCons, ",") {
+					t.Fatalf("consumed: got %q, want %q", fast.consumed, strings.Join(wantCons, ","))
+				}
+			})
+		}
 	})
 
 	// Undated 20-element JSON list with a new UUID MUST still fast-refuse in
@@ -1663,6 +1918,108 @@ func TestSQLServer_OpenTest_JSONParamMovedTimestamp_C17C18_1And200Callers(t *tes
 		}
 		if elapsed > 3*time.Second {
 			t.Fatalf("undated JSON list 300-row 200c fast-refuse too slow: %v (want <= 3s)", elapsed)
+		}
+	})
+
+	// Seeded random fast-path vs full-path parity across JSON parameter forms
+	// (ISO, epoch, Jackson date array, compact 14-digit, locale M/D/YYYY,
+	// reordered keys, undated lists, known vs unknown customers).
+	t.Run("random_fast_equals_full_json_parity", func(t *testing.T) {
+		rng := rand.New(rand.NewSource(20261229))
+		const trials = 40
+		for tr := 0; tr < trials; tr++ {
+			form := rng.Intn(7)
+			poolSize := 2 + rng.Intn(7) // 2..8 pause customers
+			baseDay := time.Date(2026, 1, 5+rng.Intn(20), 8+rng.Intn(8), rng.Intn(60), rng.Intn(60), 0, time.UTC)
+			nextDay := baseDay.Add(24 * time.Hour)
+
+			mkForm := func(cust string, dt time.Time, reorder bool) []byte {
+				switch form {
+				case 0: // ISO-8601
+					if reorder {
+						return mkJobRPC(fmt.Sprintf(`{"since":%q,"customer":%q}`, dt.Format(time.RFC3339), cust))
+					}
+					return mkJobRPC(fmt.Sprintf(`{"customer":%q,"since":%q}`, cust, dt.Format(time.RFC3339)))
+				case 1: // Unix epoch seconds
+					return mkJobRPC(fmt.Sprintf(`{"customer":%q,"since_epoch":%d}`, cust, dt.Unix()))
+				case 2: // Jackson LocalDateTime number array
+					return mkJobRPC(fmt.Sprintf(`{"customer":%q,"since":[%d,%d,%d,%d,%d,%d]}`, cust, dt.Year(), int(dt.Month()), dt.Day(), dt.Hour(), dt.Minute(), dt.Second()))
+				case 3: // Compact 14-digit yyyyMMddHHmmss
+					return mkJobRPC(fmt.Sprintf(`{"customer":%q,"since":%q}`, cust, dt.Format("20060102150405")))
+				case 4: // Locale M/D/YYYY
+					return mkJobRPC(fmt.Sprintf(`{"customer":%q,"since":"%d/%d/%d"}`, cust, int(dt.Month()), dt.Day(), dt.Year()))
+				case 5: // Undated reordered keys
+					if reorder {
+						return mkJobRPC(fmt.Sprintf(`{"tier":"gold","customer":%q}`, cust))
+					}
+					return mkJobRPC(fmt.Sprintf(`{"customer":%q,"tier":"gold"}`, cust))
+				default: // Undated JSON with items list
+					return mkJobRPC(fmt.Sprintf(`{"customer":%q,"items":[{"sku":"sku-01","qty":%d},{"sku":"sku-02","qty":2}]}`, cust, 1+(tr%3)))
+				}
+			}
+
+			targetIdx := rng.Intn(poolSize + 2) // occasionally unknown customer
+			targetCust := fmt.Sprintf("c-%d", 100+targetIdx)
+			if targetIdx >= poolSize {
+				targetCust = fmt.Sprintf("c-unknown-%d", tr)
+			}
+			liveCall := mkForm(targetCust, nextDay, rng.Intn(2) == 1)
+
+			type resRec struct {
+				ok       bool
+				resp     string
+				consumed string
+			}
+			runOnce := func(bypass bool) resRec {
+				prev := generic.SetOutsideRuleABypassFastPathForTest(bypass)
+				defer generic.SetOutsideRuleABypassFastPathForTest(prev)
+
+				t1Own := mkFinalReviewBinMock("t1-own", []byte("GET /t1"), []byte("t1"), baseDay.Add(11*time.Second), models.LifetimePerTest)
+				t1Own.TestModeInfo.IsFiltered = true
+				t2Own := mkFinalReviewBinMock("t2-own", []byte("GET /t2"), []byte("t2"), baseDay.Add(31*time.Second), models.LifetimePerTest)
+				t2Own.TestModeInfo.IsFiltered = true
+				pauseMocks := make([]*models.Mock, 0, poolSize)
+				pauseNames := make([]string, 0, poolSize)
+				for i := 0; i < poolSize; i++ {
+					cust := fmt.Sprintf("c-%d", 100+i)
+					nm := fmt.Sprintf("rnd-job-%02d", i)
+					pauseMocks = append(pauseMocks, mkFinalReviewBinMock(
+						nm,
+						mkForm(cust, baseDay, false),
+						[]byte("row-"+cust),
+						baseDay.Add(21*time.Second+time.Duration(i)*time.Millisecond),
+						models.LifetimeSession,
+					))
+					pauseNames = append(pauseNames, nm)
+				}
+				mm := proxy.NewMockManager(nil, nil, logger)
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return nextDay, true })
+				seedGenericPauseSchedule(mm, baseDay, []time.Duration{10 * time.Second, 30 * time.Second}, 10*time.Second)
+				seedRecordedAllForTest(mm, append([]*models.Mock{t1Own, t2Own}, pauseMocks...))
+				mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, pauseMocks, models.BaseTime, nextDay.Add(time.Hour))
+				mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+				mm.ServeExactBackground(models.RecordedWithS12Routing, pauseNames, nil)
+				mm.ServeExactTest("test-2", []*models.Mock{t2Own})
+
+				ok, r, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{liveCall}, mm)
+				if err != nil {
+					t.Fatalf("trial=%d form=%d bypass=%v err: %v", tr, form, bypass, err)
+				}
+				var names []string
+				for _, st := range mm.GetConsumedMocks() {
+					names = append(names, st.Name)
+				}
+				sort.Strings(names)
+				return resRec{ok: ok, resp: decodeGenericRespData(t, r), consumed: strings.Join(names, ",")}
+			}
+
+			fast := runOnce(false)
+			full := runOnce(true)
+			if fast != full {
+				t.Fatalf("trial=%d form=%d target=%s fast != full: fast=%+v full=%+v", tr, form, targetCust, fast, full)
+			}
 		}
 	})
 }
