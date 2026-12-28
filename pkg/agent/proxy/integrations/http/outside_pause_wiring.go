@@ -514,6 +514,9 @@ func (h *HTTP) httpOutsideWriteDiffsForMock(
 	} else if len(maskedDiffs) == 0 {
 		return nil, 0, true
 	}
+	if skipLaterPauseConcurrentHTTPWrite(mockDb, input, m) {
+		return nil, 0, false
+	}
 	if allDiffsAreNonEntityEphemeral(maskedDiffs) {
 		if !integrations.OutsideTestView(mockDb) && !isTrackerAheadStore(mockDb) && hasOpenExactTest(mockDb) && integrations.InBackground(mockDb, m.Name) && !isHTTPDataFreeResp(m) {
 			return nil, 0, false
@@ -2261,6 +2264,67 @@ func (h *HTTP) matchGiantOutsidePause(
 	liveH := buildLiveHeaderLower(input.header)
 	livePerson := models.RequestPersonIdentity(liveH, string(input.body))
 	unmaskedN := unmaskedStrictNoise(n)
+	liveFields, _, liveFieldsOverLimit := extractHTTPOutsideLiveFields(input, n, now, maxHTTPOutsideOwnerFields)
+
+	giantMockFieldValue := func(m *models.Mock, fieldPath string) (string, bool) {
+		if m == nil || m.Spec.HTTPReq == nil {
+			return "", false
+		}
+		var raw string
+		var ok bool
+		switch {
+		case strings.HasPrefix(fieldPath, "path."):
+			segIdx, err := strconv.Atoi(strings.TrimPrefix(fieldPath, "path."))
+			if err != nil || segIdx < 0 {
+				return "", false
+			}
+			rp, okP := recordedURLPath(m.Spec.HTTPReq.URL)
+			if !okP {
+				return "", false
+			}
+			segs := strings.Split(strings.Trim(rp, "/"), "/")
+			if segIdx >= len(segs) {
+				return "", false
+			}
+			raw, ok = segs[segIdx], true
+		case strings.HasPrefix(fieldPath, "query."):
+			key := strings.TrimPrefix(fieldPath, "query.")
+			if u, err := url.Parse(m.Spec.HTTPReq.URL); err == nil && u != nil {
+				if vs, exists := u.Query()[key]; exists && len(vs) > 0 {
+					raw, ok = strings.Join(vs, ","), true
+				}
+			}
+			if !ok && m.Spec.HTTPReq.URLParams != nil {
+				if v, exists := m.Spec.HTTPReq.URLParams[key]; exists {
+					raw, ok = v, true
+				}
+			}
+		case strings.HasPrefix(fieldPath, "body."):
+			rb := recordedBody(m.Spec.HTTPReq)
+			if len(rb) == 0 || !pkg.IsJSON(rb) {
+				return "", false
+			}
+			dec := json.NewDecoder(bytes.NewReader(rb))
+			dec.UseNumber()
+			var doc any
+			if dec.Decode(&doc) != nil {
+				return "", false
+			}
+			v, exists := lookupJSONDotPath(doc, strings.TrimPrefix(fieldPath, "body."))
+			if !exists {
+				return "", false
+			}
+			raw, ok = formatOutsideJSONScalar(v)
+		}
+		if !ok {
+			return "", false
+		}
+		norm, skip := normalizeOutsideOwnerFieldValue(raw, recordedTimestampOf(m))
+		if skip {
+			return "", false
+		}
+		return norm, true
+	}
 
 	const (
 		maxUnusedBuffer = 256
@@ -2289,6 +2353,10 @@ func (h *HTTP) matchGiantOutsidePause(
 		return nil, false, nil
 	}
 
+	enforceOwnerFilter := false
+	targetDiffCount := -1
+	var requiredOwnerFields map[string]string
+
 	for attempt := 0; attempt < 16; attempt++ {
 		type giantPauseCand struct {
 			mk   *models.Mock
@@ -2310,6 +2378,11 @@ func (h *HTTP) matchGiantOutsidePause(
 			unusedEligible   []*models.Mock
 			lastFitMock      *models.Mock
 			ruleASample      []*models.Mock
+			minDiffCount     = -1
+			curPauseMinDiff  = -1
+			maxDiffCount     = -1
+			fieldMatched     map[string]bool
+			fieldMissed      map[string]bool
 			streamErr        error
 		)
 		if sErr := mergeHTTPGiantChunks(mockDb, perTestMocks, streamKeys, 2048, func(raw []*models.Mock) bool {
@@ -2382,7 +2455,7 @@ func (h *HTTP) matchGiantOutsidePause(
 						receiptCand = nil
 					}
 				}
-				wDiffs, _, ok := h.httpOutsideWriteDiffsForMock(ctx, mockDb, input, live, m, n, sm, inGap, chunkDataFree, now, &fullOpts, &fullOptsReady, chunkReadMemo)
+				wDiffs, dCount, ok := h.httpOutsideWriteDiffsForMock(ctx, mockDb, input, live, m, n, sm, inGap, chunkDataFree, now, &fullOpts, &fullOptsReady, chunkReadMemo)
 				fits := ok
 				if fits && len(wDiffs) == 0 {
 					// If unmasked diffs exist (e.g. ephemeral headers like
@@ -2396,6 +2469,56 @@ func (h *HTTP) matchGiantOutsidePause(
 						Verdict: dynamicval.VerdictAppMinted,
 						Kind:    dynamicval.KindTimestamp,
 					}}
+				}
+				ownerBlocked := false
+				if fits {
+					if !enforceOwnerFilter {
+						if minDiffCount < 0 || dCount < minDiffCount {
+							minDiffCount = dCount
+						}
+						if hasSched {
+							if rp, placed := integrations.RecordingPauseIndex(sched, m); placed && rp == curPause {
+								if curPauseMinDiff < 0 || dCount < curPauseMinDiff {
+									curPauseMinDiff = dCount
+								}
+							}
+						}
+						if dCount > maxDiffCount {
+							maxDiffCount = dCount
+						}
+						if !liveFieldsOverLimit && len(liveFields) > 0 {
+							for fk, lv := range liveFields {
+								if lv == "" {
+									continue
+								}
+								if mv, okV := giantMockFieldValue(m, fk); okV && mv == lv {
+									if fieldMatched == nil {
+										fieldMatched = make(map[string]bool, len(liveFields))
+									}
+									fieldMatched[fk] = true
+								} else {
+									if fieldMissed == nil {
+										fieldMissed = make(map[string]bool, len(liveFields))
+									}
+									fieldMissed[fk] = true
+								}
+							}
+						}
+					} else {
+						if targetDiffCount >= 0 && dCount > targetDiffCount {
+							fits = false
+							ownerBlocked = true
+						}
+						if fits && len(requiredOwnerFields) > 0 {
+							for fk, lv := range requiredOwnerFields {
+								if mv, okV := giantMockFieldValue(m, fk); !okV || mv != lv {
+									fits = false
+									ownerBlocked = true
+									break
+								}
+							}
+						}
+					}
 				}
 				if fits {
 					combinedDiffs = mergeHTTPOutsideWriteDiffs(combinedDiffs, wDiffs)
@@ -2445,7 +2568,7 @@ func (h *HTTP) matchGiantOutsidePause(
 							preColSample = append(preColSample, m)
 						}
 					}
-					if col == nil && len(ruleASample) < maxRuleASample {
+					if !ownerBlocked && col == nil && len(ruleASample) < maxRuleASample {
 						if !hasDatedTextDiffMismatch(ctx, mockDb, input, live, m, n) {
 							enforceSingle := !mockMatchesExactPathAndQuery(input, m)
 							if (shapeAllDataFree || !httpIsOutsideWriteMockUsed(mockDb, servedTracker, oneLoginTr, claims, m)) &&
@@ -2469,6 +2592,28 @@ func (h *HTTP) matchGiantOutsidePause(
 		if streamErr != nil {
 			return integrations.OutsidePauseAsToday, nil, false, streamErr
 		}
+		if !enforceOwnerFilter && col != nil {
+			var reqFields map[string]string
+			for fk := range fieldMatched {
+				if fieldMissed[fk] {
+					if reqFields == nil {
+						reqFields = make(map[string]string, len(fieldMatched))
+					}
+					reqFields[fk] = liveFields[fk]
+				}
+			}
+			effTarget := minDiffCount
+			if curPauseMinDiff >= 0 {
+				effTarget = curPauseMinDiff
+			}
+			if (effTarget >= 0 && maxDiffCount > effTarget) || len(reqFields) > 0 {
+				enforceOwnerFilter = true
+				targetDiffCount = effTarget
+				requiredOwnerFields = reqFields
+				attempt--
+				continue
+			}
+		}
 
 		tryMemoryFallbacks := func() (integrations.OutsidePauseAction, *models.Mock, bool, bool, error) {
 			if allPureReceipt && receiptCand != nil {
@@ -2477,7 +2622,7 @@ func (h *HTTP) matchGiantOutsidePause(
 				}
 			}
 			if len(ruleASample) > 0 {
-				if picked := h.selectOutsideRuleASecondLook(ctx, input, live, mockDb, n, ruleASample, userBodyNoise); picked != nil {
+				if picked := h.selectOutsideRuleASecondLookOpt(ctx, input, live, mockDb, n, ruleASample, userBodyNoise, false); picked != nil {
 					nonConsuming := !inGap && len(ruleASample) > 1 && requestHasClockDateOrTime(input) && !isHTTPDataFreeWrite(input, picked)
 					if nonConsuming || isHTTPDataFreeWrite(input, picked) {
 						return integrations.OutsidePauseServe, picked, nonConsuming, false, nil
@@ -2824,6 +2969,20 @@ func (h *HTTP) outsideDiffsAllowedForReadInGapWithMemo(
 	pool []*models.Mock,
 	memo *outsideReadPoolMemo,
 ) bool {
+	return h.outsideDiffsAllowedForReadInGapWithMemoOpt(ctx, mockDb, input, live, m, n, pool, memo, false)
+}
+
+func (h *HTTP) outsideDiffsAllowedForReadInGapWithMemoOpt(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	input *req,
+	live destination,
+	m *models.Mock,
+	n strictNoise,
+	pool []*models.Mock,
+	memo *outsideReadPoolMemo,
+	solePathValue bool,
+) bool {
 	if input == nil || m == nil || m.Spec.HTTPReq == nil {
 		return false
 	}
@@ -2877,13 +3036,23 @@ func (h *HTTP) outsideDiffsAllowedForReadInGapWithMemo(
 	if cand.hasClockMismatch {
 		return false
 	}
+	if hasDatedTextDiffsList(input, m, diffs, recAt, opts.Now) {
+		return false
+	}
 	if ok && cand.allMaskedURLUnclear && !provenswitch.On() {
 		return true
 	}
 	if !ok || (!cand.allTimeDiffs && !cand.exactTZTimeDiffs) {
 		for _, d := range diffs {
 			if !outsideReadDiffValueAllowed(ctx, mockDb, pool, input, m, d, ok && !cand.anyUnclear, memo) {
-				return false
+				p := strings.ToLower(strings.TrimSpace(d.diff.Path))
+				allowSolePath := solePathValue &&
+					(p == "path" || strings.HasPrefix(p, "path.") || strings.HasPrefix(p, "url.path")) &&
+					soleOutsideCandidateForSingleValue(mockDb, m, true) &&
+					integrations.AllowSingleRecordedOutsideValue(mockDb, m)
+				if !allowSolePath {
+					return false
+				}
 			}
 		}
 	}

@@ -4360,20 +4360,8 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 							}
 							if (outsideCall || isTrackerAheadStore(mockDb)) && hasOutsideGuardPhaseInfo(mockDb) {
 								if isReadOnlyHTTPInput(input) || isReadOnlyHTTPMock(m) {
-									if !h.outsideDiffsAllowedForReadInGapWithMemo(ctx, mockDb, input, liveDest, m, strictN, schemaMatched, callReadMemo) {
-										recPath, hasRecPath := recordedURLPath(m.Spec.HTTPReq.URL)
-										allowSole := hasRecPath && input.url != nil && recPath != input.url.Path &&
-											solePathValue &&
-											soleOutsideCandidateForSingleValue(mockDb, m, true) &&
-											integrations.AllowSingleRecordedOutsideValue(mockDb, m)
-										if allowSole {
-											if exactInSet, _ := findExactHTTPMatchInRecordedSet(mockDb, input, liveDest); exactInSet {
-												allowSole = false
-											}
-										}
-										if !allowSole {
-											continue
-										}
+									if !h.outsideDiffsAllowedForReadInGapWithMemoOpt(ctx, mockDb, input, liveDest, m, strictN, schemaMatched, callReadMemo, solePathValue) {
+										continue
 									}
 								} else if isNarrowOutsideHTTPWrite(input) && !exactMatchingForCtx(ctx, mockDb) {
 									// Let filterOutsideChangedWriteCandidatesWithPause ->
@@ -7785,9 +7773,7 @@ func (h *HTTP) queryParamsMatchWithNoiseOpts(ctx context.Context, mockParams map
 					if dv == dynamicval.VerdictDifferent {
 						return false
 					}
-					if allowOutsideDatedQuery {
-						continue
-					}
+					continue
 				}
 				if allowOutsideDatedQuery {
 					if v, isCal := matchHTTPDatedPathSegment(rv[i], av[i], dynOpts); isCal && v != dynamicval.VerdictDifferent {

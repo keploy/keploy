@@ -49,6 +49,7 @@ func TestHTTP_DatedText_OnlyDateCutNonDateDigitsPreserved(t *testing.T) {
 		mm.SetExactMatching(true)
 		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
 		mm.ResetForReplaySession()
+		mm.ArmSetFence()
 
 		t1Mock := makeDynHTTPMock("tc1-own", http.MethodGet, "api.local", "/tc1-sentinel", "", "", `{"tc":1}`, tRec.Add(30*time.Second))
 		t1Mock.TestModeInfo.IsFiltered = true
@@ -653,27 +654,59 @@ func TestHTTP_DatedText_CustomerAfterEpochRefused27Cells(t *testing.T) {
 							mm.SetExactMatching(true)
 							mm.SetAppClock(func(time.Time) (time.Time, bool) { return tLive, true })
 							mm.ResetForReplaySession()
+							mm.ArmSetFence()
 
 							mk := buildMock("m-cell", surf, pr.rec, phase)
+							var allRecs []*models.Mock
 							switch phase {
 							case "open_test":
+								allRecs = []*models.Mock{mk}
 								mm.SeedRecordedWindows([]models.TestWindow{
 									{TestCase: "tc-1", Start: tRec.Add(20 * time.Second), End: tRec.Add(40 * time.Second)},
+								})
+								mm.SetRecordedAll(func(visit func(string, func() (*models.Mock, error)) bool) error {
+									for _, r := range allRecs {
+										m := r
+										if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
+											break
+										}
+									}
+									return nil
 								})
 								mm.SetMocksWithWindow([]*models.Mock{mk}, nil, models.BaseTime, tRec.Add(200*time.Second))
 								mm.ServeExactTest("tc-1", []*models.Mock{mk})
 							case "gap":
+								allRecs = []*models.Mock{t1Sent, mk}
 								mm.SeedRecordedWindows([]models.TestWindow{
 									{TestCase: "tc-1", Start: tRec.Add(20 * time.Second), End: tRec.Add(40 * time.Second)},
 									{TestCase: "tc-2", Start: tRec.Add(120 * time.Second), End: tRec.Add(140 * time.Second)},
+								})
+								mm.SetRecordedAll(func(visit func(string, func() (*models.Mock, error)) bool) error {
+									for _, r := range allRecs {
+										m := r
+										if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
+											break
+										}
+									}
+									return nil
 								})
 								mm.SetMocksWithWindow([]*models.Mock{t1Sent}, []*models.Mock{mk}, models.BaseTime, tRec.Add(200*time.Second))
 								mm.ServeExactTest("tc-1", []*models.Mock{t1Sent})
 								mm.CloseActiveTestWindow()
 								mm.ServeExactPool(models.PoolKeyNone, []string{"m-cell"})
 							case "app_start":
+								allRecs = []*models.Mock{t1Sent, mk}
 								mm.SeedRecordedWindows([]models.TestWindow{
 									{TestCase: "tc-1", Start: tRec.Add(60 * time.Second), End: tRec.Add(80 * time.Second)},
+								})
+								mm.SetRecordedAll(func(visit func(string, func() (*models.Mock, error)) bool) error {
+									for _, r := range allRecs {
+										m := r
+										if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
+											break
+										}
+									}
+									return nil
 								})
 								mm.SetMocksWithWindow([]*models.Mock{t1Sent}, []*models.Mock{mk}, models.BaseTime, tRec.Add(200*time.Second))
 								mm.ServeExactPool(models.PoolKeyNone, []string{"m-cell"})
@@ -689,6 +722,371 @@ func TestHTTP_DatedText_CustomerAfterEpochRefused27Cells(t *testing.T) {
 					}
 				}
 			}
+		})
+	}
+}
+
+// TestHTTP_DatedText_B1B2_MatrixOrderingAndCronJob verifies dated-text rules:
+//   - B1: calendar date (8-digit or ISO) + equal prefix/sep + 1..9-digit plain
+//     number (ORD-20261220-4821 -> ORD-20261227-7302 and same-day) is UNCLEAR
+//     and answered across body, path, query x app_start, gap, open_test x
+//     same_day, other_day in both M0 and M1.
+//   - B1 ordering: equal number first (known live number takes its own
+//     recording), then nearest unused number, unused first.
+//   - B2: 3..5 char suffix after an epoch with at least one side mixing
+//     letters and digits (1798394564123-x7k2.jpg -> ...-q9m4.jpg) is answered
+//     across the full matrix including same-day and open_test.
+//   - Guard IndexIncomplete: incomplete origin index serves with notice instead
+//     of refusing; complete index keeps acme/globex refused.
+//   - CronJob: nightly-backup-29963160 -> nightly-backup-29973240 (8-digit
+//     Unix minutes near ref) is answered as in 3.13.23.
+func TestHTTP_DatedText_B1B2_MatrixOrderingAndCronJob(t *testing.T) {
+	tRec := time.Date(2026, 12, 20, 18, 0, 0, 0, time.UTC)
+	tLiveOther := time.Date(2026, 12, 27, 18, 0, 0, 0, time.UTC)
+	tLiveSame := tRec.Add(5 * time.Second)
+	recMs := tRec.UnixMilli()
+	liveMsOther := tLiveOther.UnixMilli()
+	liveMsSame := tLiveSame.UnixMilli()
+
+	type valPair struct {
+		name      string
+		rec       string
+		liveSame  string
+		liveOther string
+	}
+	pairs := []valPair{
+		{
+			name:      "b1_ord_compact8_4digit",
+			rec:       "ORD-20261220-4821",
+			liveSame:  "ORD-20261220-7302",
+			liveOther: "ORD-20261227-7302",
+		},
+		{
+			name:      "b1_ord_iso_3digit",
+			rec:       "ORD-2026-12-20-109",
+			liveSame:  "ORD-2026-12-20-585",
+			liveOther: "ORD-2026-12-27-585",
+		},
+		{
+			name:      "b2_epoch_4char_mixed",
+			rec:       fmt.Sprintf("%d-x7k2.jpg", recMs),
+			liveSame:  fmt.Sprintf("%d-q9m4.jpg", liveMsSame),
+			liveOther: fmt.Sprintf("%d-q9m4.jpg", liveMsOther),
+		},
+	}
+	surfaces := []string{"body", "path", "query"}
+	phases := []string{"app_start", "gap", "open_test"}
+	days := []struct {
+		name string
+		same bool
+	}{
+		{name: "same_day", same: true},
+		{name: "other_day", same: false},
+	}
+
+	buildMock := func(name, surface, val, resp, phase string, ts time.Time) *models.Mock {
+		var m *models.Mock
+		switch surface {
+		case "path":
+			m = makeDynHTTPMock(name, http.MethodPost, "api.local", "/v1/orders/"+val, "", "", resp, ts)
+		case "query":
+			m = makeDynHTTPMock(name, http.MethodGet, "api.local", "/v1/orders?ref="+val, "", "", resp, ts)
+			m.Spec.HTTPReq.URLParams = map[string]string{"ref": val}
+		default:
+			m = makeDynHTTPMock(name, http.MethodPost, "api.local", "/v1/orders", "application/json", fmt.Sprintf(`{"order_no":%q,"amount":120}`, val), resp, ts)
+		}
+		if phase == "open_test" {
+			m.TestModeInfo.IsFiltered = true
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			m.TestModeInfo.LifetimeDerived = true
+			m.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+		} else {
+			m.TestModeInfo.IsFiltered = false
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+			m.TestModeInfo.LifetimeDerived = true
+			m.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+		}
+		return m
+	}
+	buildReq := func(surface, val string) []byte {
+		switch surface {
+		case "path":
+			return makeRawReq(http.MethodPost, "api.local", "/v1/orders/"+val, "", "", nil)
+		case "query":
+			return makeRawReq(http.MethodGet, "api.local", "/v1/orders?ref="+val, "", "", nil)
+		default:
+			return makeRawReq(http.MethodPost, "api.local", "/v1/orders", "application/json", fmt.Sprintf(`{"order_no":%q,"amount":120}`, val), nil)
+		}
+	}
+
+	t1Sent := makeDynHTTPMock("tc1-sentinel", http.MethodGet, "api.local", "/tc1-sentinel", "", "", `{"tc":1}`, tRec.Add(30*time.Second))
+	t1Sent.TestModeInfo.IsFiltered = true
+	t1Sent.TestModeInfo.Lifetime = models.LifetimePerTest
+	t1Sent.TestModeInfo.LifetimeDerived = true
+	t1Sent.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+
+	stage := func(t *testing.T, phase string, liveNow time.Time, mocks []*models.Mock) (*MockManager, integrations.Integrations) {
+		t.Helper()
+		mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+
+		names := make([]string, len(mocks))
+		for i, m := range mocks {
+			names[i] = m.Name
+		}
+		allRecs := make([]*models.Mock, 0, len(mocks)+1)
+		if phase != "open_test" {
+			allRecs = append(allRecs, t1Sent)
+		}
+		allRecs = append(allRecs, mocks...)
+		mm.SetRecordedAll(func(visit func(string, func() (*models.Mock, error)) bool) error {
+			for _, r := range allRecs {
+				m := r
+				if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
+					break
+				}
+			}
+			return nil
+		})
+		switch phase {
+		case "open_test":
+			mm.SeedRecordedWindows([]models.TestWindow{
+				{TestCase: "tc-1", Start: tRec.Add(20 * time.Second), End: tRec.Add(40 * time.Second)},
+			})
+			mm.SetMocksWithWindow(mocks, nil, models.BaseTime, tRec.Add(200*time.Second))
+			mm.ServeExactTest("tc-1", mocks)
+		case "gap":
+			mm.SeedRecordedWindows([]models.TestWindow{
+				{TestCase: "tc-1", Start: tRec.Add(20 * time.Second), End: tRec.Add(40 * time.Second)},
+				{TestCase: "tc-2", Start: tRec.Add(120 * time.Second), End: tRec.Add(140 * time.Second)},
+			})
+			mm.SetMocksWithWindow([]*models.Mock{t1Sent}, mocks, models.BaseTime, tRec.Add(200*time.Second))
+			mm.ServeExactTest("tc-1", []*models.Mock{t1Sent})
+			mm.CloseActiveTestWindow()
+			mm.ServeExactPool(models.PoolKeyNone, names)
+		default: // app_start
+			mm.SeedRecordedWindows([]models.TestWindow{
+				{TestCase: "tc-1", Start: tRec.Add(60 * time.Second), End: tRec.Add(80 * time.Second)},
+			})
+			mm.SetMocksWithWindow([]*models.Mock{t1Sent}, mocks, models.BaseTime, tRec.Add(200*time.Second))
+			mm.ServeExactPool(models.PoolKeyNone, names)
+		}
+		return mm, httpint.New(zap.NewNop())
+	}
+
+	for _, mode := range []struct {
+		name   string
+		proven bool
+	}{
+		{name: "default_proven0", proven: false},
+		{name: "proven1", proven: true},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			provenswitch.Pin(mode.proven)
+			t.Cleanup(provenswitch.Unpin)
+
+			for _, pr := range pairs {
+				for _, surf := range surfaces {
+					for _, phase := range phases {
+						for _, d := range days {
+							liveNow := tLiveOther
+							liveVal := pr.liveOther
+							if d.same {
+								liveNow = tLiveSame
+								liveVal = pr.liveSame
+							}
+							ts := tRec.Add(1 * time.Second)
+							if phase == "open_test" {
+								ts = tRec.Add(25 * time.Second)
+							} else if phase == "gap" {
+								ts = tRec.Add(60 * time.Second)
+							}
+							cell := pr.name + "/" + surf + "/" + phase + "/" + d.name
+							t.Run(cell, func(t *testing.T) {
+								mk := buildMock("m-cell", surf, pr.rec, `{"ok":true}`, phase, ts)
+								mm, h := stage(t, phase, liveNow, []*models.Mock{mk})
+								st, body, err := sendDynamicRawHTTPWithDeadline(t, h, mm, buildReq(surf, liveVal), 5*time.Second)
+								if err != nil || st != http.StatusOK || body != `{"ok":true}` {
+									t.Fatalf("cell %s (%s): %q -> %q got st=%d body=%q err=%v, want 200",
+										cell, mode.name, pr.rec, liveVal, st, body, err)
+								}
+							})
+						}
+					}
+				}
+			}
+
+			// B1 ordering inside an open test: equal number first, then nearest, unused first.
+			t.Run("b1_ordering_equal_then_nearest_unused_first", func(t *testing.T) {
+				m4821 := buildMock("m-4821", "body", "ORD-20261220-4821", `{"picked":4821}`, "open_test", tRec.Add(21*time.Second))
+				m7300 := buildMock("m-7300", "body", "ORD-20261220-7300", `{"picked":7300}`, "open_test", tRec.Add(22*time.Second))
+				m7302 := buildMock("m-7302", "body", "ORD-20261220-7302", `{"picked":7302}`, "open_test", tRec.Add(23*time.Second))
+				mm, h := stage(t, "open_test", tLiveOther, []*models.Mock{m4821, m7300, m7302})
+
+				// 1. Live 7302 (equal number exists in another recording) -> MUST take 7302.
+				st, body, err := sendDynamicRawHTTPWithDeadline(t, h, mm, buildReq("body", "ORD-20261227-7302"), 5*time.Second)
+				if err != nil || st != http.StatusOK || body != `{"picked":7302}` {
+					t.Fatalf("equal number call: st=%d body=%q err=%v, want 7302", st, body, err)
+				}
+				// 2. Live 7301 (nearest unused is 7300, distance 1 vs 2480) -> MUST take 7300.
+				st, body, err = sendDynamicRawHTTPWithDeadline(t, h, mm, buildReq("body", "ORD-20261227-7301"), 5*time.Second)
+				if err != nil || st != http.StatusOK || body != `{"picked":7300}` {
+					t.Fatalf("nearest unused call: st=%d body=%q err=%v, want 7300", st, body, err)
+				}
+				// 3. Live 9999 -> takes last remaining unused 4821.
+				st, body, err = sendDynamicRawHTTPWithDeadline(t, h, mm, buildReq("body", "ORD-20261227-9999"), 5*time.Second)
+				if err != nil || st != http.StatusOK || body != `{"picked":4821}` {
+					t.Fatalf("remaining unused call: st=%d body=%q err=%v, want 4821", st, body, err)
+				}
+			})
+
+			// Guard IndexIncomplete: incomplete origin index (no SetRecordedAll) ->
+			// acme/globex served with notice instead of refused inside a test;
+			// complete origin index keeps acme/globex refused (502).
+			t.Run("index_incomplete_guard_does_not_refuse", func(t *testing.T) {
+				mk := buildMock("m-dated", "body", fmt.Sprintf("report-%d-acme", recMs), `{"ok":"notice"}`, "open_test", tRec.Add(22*time.Second))
+				mmInc := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+				t.Cleanup(mmInc.Close)
+				mmInc.SetExactMatching(true)
+				mmInc.SetAppClock(func(time.Time) (time.Time, bool) { return tLiveOther, true })
+				mmInc.ResetForReplaySession()
+				mmInc.SeedRecordedWindows([]models.TestWindow{
+					{TestCase: "tc-1", Start: tRec.Add(20 * time.Second), End: tRec.Add(40 * time.Second)},
+				})
+				mmInc.SetMocksWithWindow([]*models.Mock{mk}, nil, models.BaseTime, tRec.Add(200*time.Second))
+				mmInc.ServeExactTest("tc-1", []*models.Mock{mk})
+				hInc := httpint.New(zap.NewNop())
+				st, body, err := sendDynamicRawHTTPWithDeadline(t, hInc, mmInc, buildReq("body", fmt.Sprintf("report-%d-globex", liveMsOther)), 5*time.Second)
+				if err != nil || st != http.StatusOK || body != `{"ok":"notice"}` {
+					t.Fatalf("index_incomplete (%s): got st=%d body=%q err=%v, want 200 notice", mode.name, st, body, err)
+				}
+
+				// With complete index (SetRecordedAll provided), acme/globex stays refused (502).
+				mkComplete := buildMock("m-dated-c", "body", fmt.Sprintf("report-%d-acme", recMs), `{"ok":"notice"}`, "open_test", tRec.Add(22*time.Second))
+				mmC, hC := stage(t, "open_test", tLiveOther, []*models.Mock{mkComplete})
+				stC, bodyC, errC := sendDynamicRawHTTPWithDeadline(t, hC, mmC, buildReq("body", fmt.Sprintf("report-%d-globex", liveMsOther)), 5*time.Second)
+				if errC != nil || stC != http.StatusBadGateway {
+					t.Fatalf("complete index (%s): got st=%d body=%q err=%v, want 502", mode.name, stC, bodyC, errC)
+				}
+			})
+
+			// CronJob row: Kubernetes CronJob <name>-<8-digit-unix-minutes> answered like 3.13.23.
+			t.Run("cronjob_unix_minutes_answered_as_31323", func(t *testing.T) {
+				recMin := tRec.Unix() / 60        // 29963160
+				liveMin := tLiveOther.Unix() / 60 // 29973240
+				for _, phase := range phases {
+					ts := tRec.Add(1 * time.Second)
+					if phase == "open_test" {
+						ts = tRec.Add(25 * time.Second)
+					} else if phase == "gap" {
+						ts = tRec.Add(60 * time.Second)
+					}
+					t.Run(phase, func(t *testing.T) {
+						mk := buildMock("m-cron", "path", fmt.Sprintf("nightly-backup-%d", recMin), `{"cron":"ok"}`, phase, ts)
+						mm, h := stage(t, phase, tLiveOther, []*models.Mock{mk})
+						st, body, err := sendDynamicRawHTTPWithDeadline(t, h, mm, buildReq("path", fmt.Sprintf("nightly-backup-%d", liveMin)), 5*time.Second)
+						if err != nil || st != http.StatusOK || body != `{"cron":"ok"}` {
+							t.Fatalf("cronjob %s (%s): got st=%d body=%q err=%v, want 200", phase, mode.name, st, body, err)
+						}
+					})
+				}
+			})
+
+			// Sole startup recording must never bypass tenant, auth/login, or
+			// tenant, auth/login, or dated-text non-date mismatch refusals, while
+			// still serving a legitimate sole startup path change.
+			t.Run("overlap_b1_sole_startup_never_bypasses_refusals", func(t *testing.T) {
+				t.Run("dated_text_mismatch_refused", func(t *testing.T) {
+					mk := makeDynHTTPMock("m-sole-dated", http.MethodGet, "api.local", "/v1/reports/report-2026-12-20-acme", "", "", `{"tenant":"acme"}`, tRec.Add(1*time.Second))
+					mk.TestModeInfo.IsFiltered = false
+					mk.TestModeInfo.Lifetime = models.LifetimeSession
+					mk.TestModeInfo.LifetimeDerived = true
+					mk.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+					mm, h := stage(t, "app_start", tLiveOther, []*models.Mock{mk})
+					st, body, err := sendDynamicRawHTTPWithDeadline(t, h, mm, makeRawReq(http.MethodGet, "api.local", "/v1/reports/report-2026-12-27-globex", "", "", nil), 5*time.Second)
+					if err != nil || st != http.StatusBadGateway {
+						t.Fatalf("sole startup dated mismatch (%s): st=%d body=%q err=%v, want 502", mode.name, st, body, err)
+					}
+				})
+				t.Run("tenant_header_absent_and_login_mismatch_refused", func(t *testing.T) {
+					mkTenant := makeDynHTTPMock("m-sole-tenant", http.MethodGet, "api.local", "/v1/items/11111111-1111-4111-8111-111111111111", "", "", `{"tenant":"alpha"}`, tRec.Add(1*time.Second))
+					mkTenant.Spec.HTTPReq.Header["X-Tenant-Id"] = "alpha"
+					mkTenant.TestModeInfo.IsFiltered = false
+					mkTenant.TestModeInfo.Lifetime = models.LifetimeSession
+					mkTenant.TestModeInfo.LifetimeDerived = true
+					mkTenant.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+					mmT, hT := stage(t, "app_start", tLiveOther, []*models.Mock{mkTenant})
+					st, body, err := sendDynamicRawHTTPWithDeadline(t, hT, mmT, makeRawReq(http.MethodGet, "api.local", "/v1/items/22222222-2222-4222-8222-222222222222", "", "", nil), 5*time.Second)
+					if err != nil || st != http.StatusBadGateway {
+						t.Fatalf("sole startup missing tenant header (%s): st=%d body=%q err=%v, want 502", mode.name, st, body, err)
+					}
+
+					if !mode.proven {
+						mkLogin := makeDynHTTPMock("m-sole-login", http.MethodGet, "api.local", "/v1/items/11111111-1111-4111-8111-111111111111", "", "", `{"user":"alice"}`, tRec.Add(1*time.Second))
+						mkLogin.Spec.HTTPReq.Header["Authorization"] = "Basic YWxpY2U6c2VjcmV0" // alice:secret
+						mkLogin.TestModeInfo.IsFiltered = false
+						mkLogin.TestModeInfo.Lifetime = models.LifetimeSession
+						mkLogin.TestModeInfo.LifetimeDerived = true
+						mkLogin.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+						mmL, hL := stage(t, "app_start", tLiveOther, []*models.Mock{mkLogin})
+						// Alice calls first (recorded login seen live), then Bob calls with a fresh UUID path -> MUST refuse (502).
+						stA, _, errA := sendDynamicRawHTTPWithDeadline(t, hL, mmL, makeRawReq(http.MethodGet, "api.local", "/v1/items/11111111-1111-4111-8111-111111111111", "", "", map[string]string{"Authorization": "Basic YWxpY2U6c2VjcmV0"}), 5*time.Second)
+						if errA != nil || stA != http.StatusOK {
+							t.Fatalf("sole startup alice exact (%s): st=%d err=%v, want 200", mode.name, stA, errA)
+						}
+						stL, bodyL, errL := sendDynamicRawHTTPWithDeadline(t, hL, mmL, makeRawReq(http.MethodGet, "api.local", "/v1/items/22222222-2222-4222-8222-222222222222", "", "", map[string]string{"Authorization": "Basic Ym9iOnNlY3JldA=="}), 5*time.Second)
+						if errL != nil || stL != http.StatusBadGateway {
+							t.Fatalf("sole startup bob after alice (%s): st=%d body=%q err=%v, want 502", mode.name, stL, bodyL, errL)
+						}
+					}
+				})
+				t.Run("same_tenant_fresh_uuid_answered", func(t *testing.T) {
+					mk := makeDynHTTPMock("m-sole-ok", http.MethodGet, "api.local", "/v1/items/11111111-1111-4111-8111-111111111111", "", "", `{"ok":"sole"}`, tRec.Add(1*time.Second))
+					mk.Spec.HTTPReq.Header["X-Tenant-Id"] = "alpha"
+					mk.TestModeInfo.IsFiltered = false
+					mk.TestModeInfo.Lifetime = models.LifetimeSession
+					mk.TestModeInfo.LifetimeDerived = true
+					mk.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+					mm, h := stage(t, "app_start", tLiveOther, []*models.Mock{mk})
+					st, body, err := sendDynamicRawHTTPWithDeadline(t, h, mm, makeRawReq(http.MethodGet, "api.local", "/v1/items/22222222-2222-4222-8222-222222222222", "", "", map[string]string{"X-Tenant-Id": "alpha"}), 5*time.Second)
+					if err != nil || st != http.StatusOK || body != `{"ok":"sole"}` {
+						t.Fatalf("sole startup valid uuid (%s): st=%d body=%q err=%v, want 200", mode.name, st, body, err)
+					}
+				})
+			})
+
+			// Open-test changed dated-text write must honor the later-pause
+			// ask skipLaterPauseConcurrentHTTPWrite and refuse a later-pause
+			// Concurrent recording rather than stealing it through the :564 door.
+			t.Run("overlap_b2_open_test_dated_write_refuses_later_pause_concurrent", func(t *testing.T) {
+				laterWrite := makeDynHTTPMock("m-later-conc", http.MethodPost, "api.local", "/v1/sync", "application/json", `{"job":"sync-2026-12-20"}`, `{"served":"later"}`, tRec.Add(60*time.Second))
+				laterWrite.TestModeInfo.IsFiltered = false
+				laterWrite.TestModeInfo.Lifetime = models.LifetimeSession
+				laterWrite.TestModeInfo.LifetimeDerived = true
+				laterWrite.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+
+				mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return tLiveOther, true })
+				mm.ResetForReplaySession()
+				mm.SeedRecordedWindows([]models.TestWindow{
+					{TestCase: "tc-1", Start: tRec.Add(20 * time.Second), End: tRec.Add(40 * time.Second)},
+					{TestCase: "tc-2", Start: tRec.Add(120 * time.Second), End: tRec.Add(140 * time.Second)},
+				})
+				mm.SetMocksWithWindow([]*models.Mock{t1Sent}, []*models.Mock{laterWrite}, models.BaseTime, tRec.Add(200*time.Second))
+				mm.ServeExactTest("tc-1", []*models.Mock{t1Sent})
+
+				h := httpint.New(zap.NewNop())
+				st, body, err := sendDynamicRawHTTPWithDeadline(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/sync", "application/json", `{"job":"sync-2026-12-27"}`, nil), 5*time.Second)
+				if err != nil || st != http.StatusBadGateway {
+					t.Fatalf("open-test dated write vs later-pause concurrent (%s): st=%d body=%q err=%v, want 502", mode.name, st, body, err)
+				}
+			})
 		})
 	}
 }

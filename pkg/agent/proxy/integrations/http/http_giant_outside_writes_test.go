@@ -17,7 +17,7 @@ import (
 	"go.uber.org/zap"
 )
 
-// TestHTTP_GiantDiskOutsideWriteParityAndSingleCaller verifies INBOX 00:03 #1
+// TestHTTP_GiantDiskOutsideWriteParityAndSingleCaller verifies giant-disk
 // and #2:
 //  1. A giant off-heap disk cohort (4,500 recordings) produces the exact same
 //     answered/refused decision as the resident memory cohort (300 recordings)
@@ -317,6 +317,125 @@ func TestHTTP_GiantDiskOutsideWriteParityAndSingleCaller(t *testing.T) {
 					if cnt != 1 {
 						t.Fatalf("4500 gap uuid concurrent caller duplicate: mock %q served %d times, want 1", name, cnt)
 					}
+				}
+			})
+
+			// Two users with UUIDs over 6,000 recordings on disk must stay isolated.
+			// Verifies User B first gets user-B (never user-A), and A, A, B serves
+			// user-A, refuses the repeat of A rather than stealing user-B, and still
+			// serves user-B.
+			t.Run("f2_6000_disk_two_uuid_users_owner_isolated", func(t *testing.T) {
+				const (
+					userA = "11111111-1111-4111-8111-111111111111"
+					userB = "22222222-2222-4222-8222-222222222222"
+				)
+				buildTwoUserEnv := func(t *testing.T) *proxy.MockManager {
+					t.Helper()
+					disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = disk.Close() })
+					disk.SetIndexBudget(8 << 20)
+					disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+					tc1Own := makeHTTPWindowMock("tc1-own", "GET", "http://api.internal/tc1", `{"tc":1}`, base.Add(25*time.Second))
+					tc1Own.TestModeInfo.IsFiltered = true
+					tc1Own.TestModeInfo.Lifetime = models.LifetimePerTest
+					tc1Own.TestModeInfo.LifetimeDerived = true
+					tc1Own.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+
+					tc2Own := makeHTTPWindowMock("tc2-own", "GET", "http://api.internal/tc2", `{"tc":2}`, base.Add(125*time.Second))
+					tc2Own.TestModeInfo.IsFiltered = true
+					tc2Own.TestModeInfo.Lifetime = models.LifetimePerTest
+					tc2Own.TestModeInfo.LifetimeDerived = true
+					tc2Own.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+
+					poolNames := make([]string, 0, 6000)
+					addUserMock := func(name, uid, tx, resp string, ts time.Time) {
+						m := makeHTTPWindowMock(name, "POST", "http://api.internal/v1/user-orders", resp, ts)
+						m.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+						m.Spec.HTTPReq.Body = fmt.Sprintf(`{"user_id":%q,"tx":%q}`, uid, tx)
+						m.TestModeInfo.Lifetime = models.LifetimeSession
+						m.TestModeInfo.LifetimeDerived = true
+						m.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+						m.TestModeInfo.Consume = models.ConsumeReuse
+						if err := disk.Add(m); err != nil {
+							t.Fatal(err)
+						}
+						poolNames = append(poolNames, name)
+					}
+					recStart := base.Add(50 * time.Second)
+					addUserMock("m-user-A", userA, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", `{"owner":"user-A"}`, recStart)
+					addUserMock("m-user-B", userB, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", `{"owner":"user-B"}`, recStart.Add(time.Second))
+					for i := 0; i < 5998; i++ {
+						uid := fmt.Sprintf("%08x-3333-4333-8333-%012x", i+100, i+100)
+						tx := fmt.Sprintf("%08x-4444-4444-8444-%012x", i+100, i+100)
+						addUserMock(fmt.Sprintf("m-fill-%04d", i), uid, tx, fmt.Sprintf(`{"owner":"fill-%d"}`, i), recStart.Add(2*time.Second+time.Duration(i)*time.Microsecond))
+					}
+					if err := disk.Add(tc1Own); err != nil {
+						t.Fatal(err)
+					}
+					if err := disk.Add(tc2Own); err != nil {
+						t.Fatal(err)
+					}
+					if err := disk.Flush(); err != nil {
+						t.Fatal(err)
+					}
+					disk.Finalize()
+
+					pw, err := proxy.NewExactPoolWindow(disk, 32<<20, poolNames, false, time.Time{}, zap.NewNop())
+					if err != nil {
+						t.Fatal(err)
+					}
+					mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+					t.Cleanup(mm.Close)
+					mm.SetExactMatching(true)
+					mm.SeedStartupCutoff(base.Add(20 * time.Second))
+					mm.SeedRecordedWindows([]models.TestWindow{
+						{TestCase: "tc-1", Start: base.Add(20 * time.Second), End: base.Add(40 * time.Second)},
+						{TestCase: "tc-2", Start: base.Add(120 * time.Second), End: base.Add(140 * time.Second)},
+					})
+					mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+					mm.SetExactPoolWindow(pw)
+					mm.SetRecordedAll(disk.RangeAll)
+					mm.SetRecordedAllRequestsOnly(disk.RangeAllRequestsOnly)
+					mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(300*time.Second))
+					mm.ServeExactTest("tc-1", []*models.Mock{tc1Own})
+					mm.CloseActiveTestWindow()
+					mm.ServeExactPool(models.PoolKeyNone, poolNames)
+					return mm
+				}
+
+				// Order 1: B first, then A -> B MUST get user-B, A MUST get user-A.
+				mmBA := buildTwoUserEnv(t)
+				okB, gotB, _, _, errB := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/v1/user-orders", hdrs,
+					[]byte(fmt.Sprintf(`{"user_id":%q,"tx":"dddddddd-dddd-4ddd-8ddd-dddddddddddd"}`, userB)), mmBA, mmBA, nil, true, true)
+				if errB != nil || !okB || gotB == nil || gotB.Name != "m-user-B" {
+					t.Fatalf("6000 disk B-first: ok=%v got=%v err=%v, want m-user-B", okB, gotB, errB)
+				}
+				okA, gotA, _, _, errA := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/v1/user-orders", hdrs,
+					[]byte(fmt.Sprintf(`{"user_id":%q,"tx":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"}`, userA)), mmBA, mmBA, nil, true, true)
+				if errA != nil || !okA || gotA == nil || gotA.Name != "m-user-A" {
+					t.Fatalf("6000 disk A-after-B: ok=%v got=%v err=%v, want m-user-A", okA, gotA, errA)
+				}
+
+				// Order 2: A, A, B -> A gets m-user-A, second A MUST NOT steal m-user-B, B still gets m-user-B.
+				mmAAB := buildTwoUserEnv(t)
+				ok1, got1, _, _, err1 := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/v1/user-orders", hdrs,
+					[]byte(fmt.Sprintf(`{"user_id":%q,"tx":"cccccccc-cccc-4ccc-8ccc-cccccccccccc"}`, userA)), mmAAB, mmAAB, nil, true, true)
+				if err1 != nil || !ok1 || got1 == nil || got1.Name != "m-user-A" {
+					t.Fatalf("6000 disk AAB call 1: ok=%v got=%v err=%v, want m-user-A", ok1, got1, err1)
+				}
+				ok2, got2, _, _, err2 := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/v1/user-orders", hdrs,
+					[]byte(fmt.Sprintf(`{"user_id":%q,"tx":"ffffffff-ffff-4fff-8fff-ffffffffffff"}`, userA)), mmAAB, mmAAB, nil, true, true)
+				if err2 == nil && ok2 && got2 != nil && got2.Name == "m-user-B" {
+					t.Fatalf("6000 disk AAB call 2 (repeat A) stole m-user-B!")
+				}
+				ok3, got3, _, _, err3 := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/v1/user-orders", hdrs,
+					[]byte(fmt.Sprintf(`{"user_id":%q,"tx":"99999999-9999-4999-8999-999999999999"}`, userB)), mmAAB, mmAAB, nil, true, true)
+				if err3 != nil || !ok3 || got3 == nil || got3.Name != "m-user-B" {
+					t.Fatalf("6000 disk AAB call 3 (B after A,A): ok=%v got=%v err=%v, want m-user-B", ok3, got3, err3)
 				}
 			})
 		})

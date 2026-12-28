@@ -89,6 +89,8 @@ type dynamicMatchCandidate struct {
 	allMaskedURLUnclear     bool
 	loginTokenRenewal       bool
 	workloadClaimDiffs      int
+	hasDatedShortNum        bool
+	datedShortNumDist       uint64
 	bodyReordered           bool
 	hasOverlapText          bool
 	unclearField            string
@@ -3285,6 +3287,32 @@ func (h *HTTP) strictDynamicValServeModeCore(
 		}
 	}
 	if len(chosen) > 1 {
+		anyDatedNum := false
+		for _, c := range chosen {
+			if c.hasDatedShortNum {
+				anyDatedNum = true
+				break
+			}
+		}
+		if anyDatedNum {
+			minDist := chosen[0].datedShortNumDist
+			for _, c := range chosen[1:] {
+				if c.datedShortNumDist < minDist {
+					minDist = c.datedShortNumDist
+				}
+			}
+			var bestDatedNum []dynamicMatchCandidate
+			for _, c := range chosen {
+				if c.datedShortNumDist == minDist {
+					bestDatedNum = append(bestDatedNum, c)
+				}
+			}
+			if len(bestDatedNum) > 0 {
+				chosen = bestDatedNum
+			}
+		}
+	}
+	if len(chosen) > 1 {
 		minWorkloadDiffs := chosen[0].workloadClaimDiffs
 		for _, c := range chosen[1:] {
 			if c.workloadClaimDiffs < minWorkloadDiffs {
@@ -5094,6 +5122,8 @@ type dynamicEvalState struct {
 	hasMarkedNoiseExcuse    bool
 	maskedURLUnclearCount   int
 	workloadClaimDiffs      int
+	hasDatedShortNum        bool
+	datedShortNumDist       uint64
 	bodyReordered           bool
 	hasOverlapText          bool
 	unclearField            string
@@ -6706,8 +6736,14 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 		if fieldPath == "path" || strings.HasPrefix(fieldPath, "path.") ||
 			strings.HasPrefix(fieldPath, "query.") ||
 			fieldPath == "body" || strings.HasPrefix(fieldPath, "body.") {
-			if dv, isDated, _ := dynamicval.MatchDatedTextVerdict(recVal, liveVal, opts); isDated && dv == dynamicval.VerdictDifferent {
-				return s.refuse(refuseDynamicValDifferent, fieldPath)
+			if dv, isDated, _ := dynamicval.MatchDatedTextVerdict(recVal, liveVal, opts); isDated {
+				if dv == dynamicval.VerdictDifferent && !opts.IndexIncomplete {
+					return s.refuse(refuseDynamicValDifferent, fieldPath)
+				}
+				if dist, okDist := dynamicval.CalendarDateShortNumberDistance(recVal, liveVal, opts); okDist {
+					s.hasDatedShortNum = true
+					s.datedShortNumDist += dist
+				}
 			}
 		}
 		pathAppMinted := !movedTime && (fieldPath == "path" || strings.HasPrefix(fieldPath, "path.")) &&
@@ -7250,6 +7286,8 @@ func evalCandidateDynamicDiffsWithMarksResult(
 		hasMarkedNoiseExcuse:    st.hasMarkedNoiseExcuse,
 		allMaskedURLUnclear:     st.maskedURLUnclearCount > 0 && st.maskedURLUnclearCount == st.unclearCount,
 		workloadClaimDiffs:      st.workloadClaimDiffs,
+		hasDatedShortNum:        st.hasDatedShortNum,
+		datedShortNumDist:       st.datedShortNumDist,
 		bodyReordered:           st.bodyReordered,
 		hasOverlapText:          st.hasOverlapText,
 		unclearField:            st.unclearField,
@@ -10496,6 +10534,8 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 		snapClockMismatch := s.hasClockMismatch
 		snapNonDateOrTime := s.hasNonDateOrTimeDiff
 		snapMarkedExcuse := s.hasMarkedNoiseExcuse
+		snapHasDatedShortNum := s.hasDatedShortNum
+		snapDatedShortNumDist := s.datedShortNumDist
 		snapOverlapText := s.hasOverlapText
 		snapUnclearField := s.unclearField
 		snapUnclearReason := s.unclearReason
@@ -10562,6 +10602,8 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 		s.hasClockMismatch = snapClockMismatch
 		s.hasNonDateOrTimeDiff = snapNonDateOrTime
 		s.hasMarkedNoiseExcuse = snapMarkedExcuse
+		s.hasDatedShortNum = snapHasDatedShortNum
+		s.datedShortNumDist = snapDatedShortNumDist
 		s.hasOverlapText = snapOverlapText
 		s.unclearField = snapUnclearField
 		s.unclearReason = snapUnclearReason
