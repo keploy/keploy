@@ -1760,15 +1760,106 @@ func TestSQLServer_OpenTest_JSONParamMovedTimestamp_C17C18_1And200Callers(t *tes
 				wantResp2:    "row-c-18",
 				wantConsumed: []string{"pause-job-001"},
 			},
+			{
+				name:     "reordered_list_3items",
+				recTime:  recTS,
+				liveTime: liveNow,
+				mkRec: func(c string) []byte {
+					return mkJobRPC(fmt.Sprintf(`{"customer":%q,"skus":["%s-a","%s-b","%s-c"]}`, c, c, c, c))
+				},
+				liveCall1:    mkJobRPC(`{"customer":"c-17","skus":["c-17-c","c-17-a","c-17-b"]}`),
+				liveCall2:    mkJobRPC(`{"customer":"c-18","skus":["c-18-b","c-18-c","c-18-a"]}`),
+				wantOK1:      true,
+				wantResp1:    "row-c-17",
+				wantOK2:      true,
+				wantResp2:    "row-c-18",
+				wantConsumed: []string{"pause-job-000", "pause-job-001"},
+			},
+			{
+				name:     "reordered_list_600items_openjson",
+				recTime:  recTS,
+				liveTime: liveNow,
+				mkRec: func(c string) []byte {
+					var b strings.Builder
+					b.WriteByte('[')
+					for j := 0; j < 600; j++ {
+						if j > 0 {
+							b.WriteByte(',')
+						}
+						fmt.Fprintf(&b, `"%s-sku-%03d"`, c, j)
+					}
+					b.WriteByte(']')
+					return mkJobRPC(b.String())
+				},
+				liveCall1: func() []byte {
+					var b strings.Builder
+					b.WriteByte('[')
+					for j := 599; j >= 0; j-- {
+						if j < 599 {
+							b.WriteByte(',')
+						}
+						fmt.Fprintf(&b, `"c-17-sku-%03d"`, j)
+					}
+					b.WriteByte(']')
+					return mkJobRPC(b.String())
+				}(),
+				liveCall2: func() []byte {
+					var b strings.Builder
+					b.WriteByte('[')
+					for j := 0; j < 600; j++ {
+						idx := (j + 137) % 600
+						if j > 0 {
+							b.WriteByte(',')
+						}
+						fmt.Fprintf(&b, `"c-18-sku-%03d"`, idx)
+					}
+					b.WriteByte(']')
+					return mkJobRPC(b.String())
+				}(),
+				wantOK1:      true,
+				wantResp1:    "row-c-17",
+				wantOK2:      true,
+				wantResp2:    "row-c-18",
+				wantConsumed: []string{"pause-job-000", "pause-job-001"},
+			},
+			{
+				name:     "numeric_1_vs_1_0_undated",
+				recTime:  recTS,
+				liveTime: liveNow,
+				mkRec: func(c string) []byte {
+					return mkJobRPC(fmt.Sprintf(`{"customer":%q,"qty":1}`, c))
+				},
+				liveCall1:    mkJobRPC(`{"customer":"c-17","qty":1.0}`),
+				liveCall2:    mkJobRPC(`{"customer":"c-18","qty":1}`),
+				wantOK1:      false,
+				wantOK2:      true,
+				wantResp2:    "row-c-18",
+				wantConsumed: []string{"pause-job-001"},
+			},
+			{
+				name:     "nested_json_string_jackson_date",
+				recTime:  recTS,
+				liveTime: liveNow,
+				mkRec: func(c string) []byte {
+					return mkJobRPC(fmt.Sprintf(`{"customer":%q,"meta":"{\"since\":[2026,12,27,10,0,21]}"}`, c))
+				},
+				liveCall1:    mkJobRPC(`{"customer":"c-17","meta":"{\"since\":[2026,12,28,10,0,21]}"}`),
+				liveCall2:    mkJobRPC(`{"customer":"c-18","meta":"{\"since\":[2026,12,27,10,0,21]}"}`),
+				wantOK1:      false,
+				wantOK2:      true,
+				wantResp2:    "row-c-18",
+				wantConsumed: []string{"pause-job-001"},
+			},
 		}
 
 		for _, pc := range cases {
 			t.Run(pc.name, func(t *testing.T) {
 				type runRes struct {
-					ok1, ok2 bool
-					resp1    string
-					resp2    string
-					consumed string
+					ok1, ok1b, ok2 bool
+					resp1          string
+					resp1b         string
+					resp2          string
+					consumed       string
 				}
 				execMode := func(bypass bool) runRes {
 					prev := generic.SetOutsideRuleABypassFastPathForTest(bypass)
@@ -1802,9 +1893,14 @@ func TestSQLServer_OpenTest_JSONParamMovedTimestamp_C17C18_1And200Callers(t *tes
 					mm.ServeExactBackground(models.RecordedWithS12Routing, pauseNames, nil)
 					mm.ServeExactTest("test-2", []*models.Mock{t2Own})
 
+					// A, A, B sequence (Question 20): call1 twice, then call2.
 					ok1, r1, err1 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{pc.liveCall1}, mm)
 					if err1 != nil {
-						t.Fatalf("bypass=%v call1 err: %v", bypass, err1)
+						t.Fatalf("bypass=%v call1a err: %v", bypass, err1)
+					}
+					ok1b, r1b, err1b := generic.FuzzyMatchForTest(ctx, logger, [][]byte{pc.liveCall1}, mm)
+					if err1b != nil {
+						t.Fatalf("bypass=%v call1b err: %v", bypass, err1b)
 					}
 					ok2, r2, err2 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{pc.liveCall2}, mm)
 					if err2 != nil {
@@ -1817,8 +1913,10 @@ func TestSQLServer_OpenTest_JSONParamMovedTimestamp_C17C18_1And200Callers(t *tes
 					sort.Strings(names)
 					return runRes{
 						ok1:      ok1,
+						ok1b:     ok1b,
 						ok2:      ok2,
 						resp1:    decodeGenericRespData(t, r1),
+						resp1b:   decodeGenericRespData(t, r1b),
 						resp2:    decodeGenericRespData(t, r2),
 						consumed: strings.Join(names, ","),
 					}
@@ -1829,7 +1927,10 @@ func TestSQLServer_OpenTest_JSONParamMovedTimestamp_C17C18_1And200Callers(t *tes
 					t.Fatalf("fast != full mismatch: fast=%+v full=%+v", fast, full)
 				}
 				if fast.ok1 != pc.wantOK1 || (pc.wantOK1 && fast.resp1 != pc.wantResp1) {
-					t.Fatalf("call1: got ok=%v resp=%q, want ok=%v resp=%q", fast.ok1, fast.resp1, pc.wantOK1, pc.wantResp1)
+					t.Fatalf("call1a: got ok=%v resp=%q, want ok=%v resp=%q", fast.ok1, fast.resp1, pc.wantOK1, pc.wantResp1)
+				}
+				if fast.ok1b != pc.wantOK1 || (pc.wantOK1 && fast.resp1b != pc.wantResp1) {
+					t.Fatalf("call1b: got ok=%v resp=%q, want ok=%v resp=%q", fast.ok1b, fast.resp1b, pc.wantOK1, pc.wantResp1)
 				}
 				if fast.ok2 != pc.wantOK2 || (pc.wantOK2 && fast.resp2 != pc.wantResp2) {
 					t.Fatalf("call2: got ok=%v resp=%q, want ok=%v resp=%q", fast.ok2, fast.resp2, pc.wantOK2, pc.wantResp2)
@@ -1953,7 +2054,10 @@ func TestSQLServer_OpenTest_JSONParamMovedTimestamp_C17C18_1And200Callers(t *tes
 						return mkJobRPC(fmt.Sprintf(`{"tier":"gold","customer":%q}`, cust))
 					}
 					return mkJobRPC(fmt.Sprintf(`{"customer":%q,"tier":"gold"}`, cust))
-				default: // Undated JSON with items list
+				default: // Undated JSON with items list (reordered when reorder==true)
+					if reorder {
+						return mkJobRPC(fmt.Sprintf(`{"items":[{"sku":"sku-02","qty":2},{"qty":%d,"sku":"sku-01"}],"customer":%q}`, 1+(tr%3), cust))
+					}
 					return mkJobRPC(fmt.Sprintf(`{"customer":%q,"items":[{"sku":"sku-01","qty":%d},{"sku":"sku-02","qty":2}]}`, cust, 1+(tr%3)))
 				}
 			}

@@ -1,10 +1,14 @@
 package generic
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
+	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -231,7 +235,19 @@ func jsonValueHasDateOrEpoch(fieldName string, v any, depth int, nodes *int) boo
 		if _, ok := dynamicval.ClassifyTimestampShape(fieldName, tv); ok {
 			return true
 		}
-		return isJSONEpochNumberString(tv) || hasJSONClockTimeToken(tv) || isShortSlashDateString(tv)
+		if isJSONEpochNumberString(tv) || hasJSONClockTimeToken(tv) || isShortSlashDateString(tv) {
+			return true
+		}
+		if isJSONContainerString(tv) {
+			if reqBytesContainDateCandidate([]byte(tv)) {
+				return true
+			}
+			if nested, ok := decodeJSONUseNumber([]byte(tv)); ok {
+				return jsonValueHasDateOrEpoch(fieldName, nested, depth+1, nodes)
+			}
+			return true
+		}
+		return false
 	case json.Number:
 		ns := tv.String()
 		if _, ok := dynamicval.ClassifyTimestampShape(fieldName, ns); ok {
@@ -243,27 +259,118 @@ func jsonValueHasDateOrEpoch(fieldName string, v any, depth int, nodes *int) boo
 	}
 }
 
+func canonicalJSONNumberString(ns string) string {
+	f, err := strconv.ParseFloat(ns, 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+		return ns
+	}
+	if f == 0 {
+		return "0"
+	}
+	return strconv.FormatFloat(f, 'g', -1, 64)
+}
+
+func hashCanonicalJSONValue(v any, depth int, nodes *int) ([32]byte, bool) {
+	*nodes++
+	if depth > 32 || *nodes > 2048 {
+		return [32]byte{}, false
+	}
+	h := sha256.New()
+	var lenBuf [8]byte
+	switch tv := v.(type) {
+	case nil:
+		_, _ = h.Write([]byte{'N'})
+	case bool:
+		if tv {
+			_, _ = h.Write([]byte{'B', '1'})
+		} else {
+			_, _ = h.Write([]byte{'B', '0'})
+		}
+	case string:
+		_, _ = h.Write([]byte{'S'})
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(tv)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write([]byte(tv))
+	case json.Number:
+		norm := canonicalJSONNumberString(tv.String())
+		_, _ = h.Write([]byte{'D'})
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(norm)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write([]byte(norm))
+	case map[string]any:
+		keys := make([]string, 0, len(tv))
+		for k := range tv {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		_, _ = h.Write([]byte{'M'})
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(keys)))
+		_, _ = h.Write(lenBuf[:])
+		for _, k := range keys {
+			binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(k)))
+			_, _ = h.Write(lenBuf[:])
+			_, _ = h.Write([]byte(k))
+			ch, ok := hashCanonicalJSONValue(tv[k], depth+1, nodes)
+			if !ok {
+				return [32]byte{}, false
+			}
+			_, _ = h.Write(ch[:])
+		}
+	case []any:
+		childHashes := make([][32]byte, len(tv))
+		for i, elem := range tv {
+			ch, ok := hashCanonicalJSONValue(elem, depth+1, nodes)
+			if !ok {
+				return [32]byte{}, false
+			}
+			childHashes[i] = ch
+		}
+		sort.Slice(childHashes, func(i, j int) bool {
+			return bytes.Compare(childHashes[i][:], childHashes[j][:]) < 0
+		})
+		_, _ = h.Write([]byte{'A'})
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(childHashes)))
+		_, _ = h.Write(lenBuf[:])
+		for i := range childHashes {
+			_, _ = h.Write(childHashes[i][:])
+		}
+	default:
+		return [32]byte{}, false
+	}
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum, true
+}
+
 // inspectJSONContainer parses a JSON object/array parameter once to check
-// whether any leaf or date-number array carries a calendar date, timestamp,
-// clock time, or Unix epoch (using the dynamic matcher's own rules), and also
-// returns a key-sorted canonical JSON string when the value is valid JSON.
-func inspectJSONContainer(s string) (hasDateOrEpoch bool, canonical string, validJSON bool) {
+// whether any leaf, nested JSON string, or date-number array carries a
+// calendar date, timestamp, clock time, or Unix epoch (using the dynamic
+// matcher's own rules), and returns a 32-byte SHA-256 canonical digest that
+// is invariant to object key order, array element order at every level, and
+// numeric formatting (e.g. 1 vs 1.0) without retaining a second text copy.
+func inspectJSONContainer(s string) (hasDateOrEpoch bool, canonDigest [32]byte, validCanon bool) {
 	if len(s) == 0 {
-		return false, "", false
+		return false, [32]byte{}, false
 	}
 	decoded, ok := decodeJSONUseNumber([]byte(s))
 	if !ok {
 		// Fail safe on malformed JSON so we never fast-refuse it.
-		return true, "", false
-	}
-	if canonBytes, err := json.Marshal(decoded); err == nil {
-		canonical = string(canonBytes)
+		return true, [32]byte{}, false
 	}
 	if reqBytesContainDateCandidate([]byte(s)) {
-		return true, canonical, true
+		return true, [32]byte{}, false
 	}
-	nodes := 0
-	return jsonValueHasDateOrEpoch("", decoded, 0, &nodes), canonical, true
+	dateNodes := 0
+	if jsonValueHasDateOrEpoch("", decoded, 0, &dateNodes) {
+		return true, [32]byte{}, false
+	}
+	hashNodes := 0
+	digest, okHash := hashCanonicalJSONValue(decoded, 0, &hashNodes)
+	if !okHash {
+		// Exceeded depth/node budget: fail safe and let the full matcher decide.
+		return true, [32]byte{}, false
+	}
+	return false, digest, true
 }
 
 func isTDSValueUUIDCandidate(s string) bool {
@@ -470,7 +577,7 @@ type sharedOutsideReadBucket struct {
 	slotKeys               []string
 	consistentSlotKeys     bool
 	slotDistinctVals       []map[string]struct{}
-	slotJSONCanonVals      []map[string]struct{}
+	slotJSONCanonDigests   []map[[32]byte]struct{}
 	slotAnyUUID            []bool
 	slotAnyDateOrEpoch     []bool
 	slotAnyJSONDateOrEpoch []bool
@@ -796,7 +903,7 @@ func buildSharedOutsideReadIndex(
 				slotKeys:               slotKeys,
 				consistentSlotKeys:     true,
 				slotDistinctVals:       distinctVals,
-				slotJSONCanonVals:      make([]map[string]struct{}, len(e.slots)),
+				slotJSONCanonDigests:   make([]map[[32]byte]struct{}, len(e.slots)),
 				slotAnyUUID:            make([]bool, len(e.slots)),
 				slotAnyDateOrEpoch:     make([]bool, len(e.slots)),
 				slotAnyJSONDateOrEpoch: make([]bool, len(e.slots)),
@@ -840,15 +947,15 @@ func buildSharedOutsideReadIndex(
 					b.slotAnyDateOrEpoch[si] = true
 				}
 				if isJSONContainerString(sl.val) {
-					hasDate, canon, valid := inspectJSONContainer(sl.val)
+					hasDate, canonDigest, validCanon := inspectJSONContainer(sl.val)
 					if hasDate {
 						b.slotAnyJSONDateOrEpoch[si] = true
 					}
-					if valid && canon != "" {
-						if b.slotJSONCanonVals[si] == nil {
-							b.slotJSONCanonVals[si] = make(map[string]struct{}, 4)
+					if validCanon {
+						if b.slotJSONCanonDigests[si] == nil {
+							b.slotJSONCanonDigests[si] = make(map[[32]byte]struct{}, 4)
 						}
-						b.slotJSONCanonVals[si][canon] = struct{}{}
+						b.slotJSONCanonDigests[si][canonDigest] = struct{}{}
 					}
 				}
 				if dynamicval.IsMeasuredEqualValue(sl.field, sl.val) {
@@ -1020,9 +1127,9 @@ func sharedOutsideReadBucketCanFastRefuseKind(
 		// dynamic matcher while undated JSON lists refuse in O(1).
 		if strings.HasPrefix(sl.key, "tds_") && !isTDSWeekdayFieldName(sl.field) {
 			if isJSONContainerString(sl.val) {
-				liveHasDate, liveCanon, liveValid := inspectJSONContainer(sl.val)
-				if liveValid && liveCanon != "" && i < len(b.slotJSONCanonVals) {
-					if _, matchedCanon := b.slotJSONCanonVals[i][liveCanon]; matchedCanon {
+				liveHasDate, liveDigest, liveValidCanon := inspectJSONContainer(sl.val)
+				if liveValidCanon && i < len(b.slotJSONCanonDigests) {
+					if _, matchedCanon := b.slotJSONCanonDigests[i][liveDigest]; matchedCanon {
 						continue
 					}
 				}
