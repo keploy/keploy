@@ -1574,8 +1574,18 @@ type countingSessionMocksDB struct {
 
 func (c *countingSessionMocksDB) GetSessionMocks() ([]*models.Mock, error) {
 	c.getSessionCalls.Add(1)
-	var db integrations.MockMemDb = c.MockManager
-	return db.GetSessionMocks()
+	startup, err := c.MockManager.GetStartupMocks()
+	if err != nil {
+		return nil, err
+	}
+	sess, err := c.MockManager.GetSessionScopedMocks()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*models.Mock, 0, len(startup)+len(sess))
+	out = append(out, startup...)
+	out = append(out, sess...)
+	return out, nil
 }
 
 // TestOpenTest_ConcurrentOwnContention_StaysOnStagedSnapshot verifies that
