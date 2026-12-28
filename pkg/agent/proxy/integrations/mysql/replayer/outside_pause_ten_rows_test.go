@@ -140,14 +140,27 @@ func TestMySQL_OutsidePauseGuard_TenRowsParityTable(t *testing.T) {
 					}
 
 					for idx, pair := range [][2]int{{50, 501}, {51, 502}} {
+						// Plain-OK writes (LastInsertID == 0) with never-recorded
+						// plain numbers and no clock/UUID diff must be refused
+						// between tests (and for INSERT even at app start); row-keyed
+						// varying-payload startup UPDATEs stay allowed at app start
+						// (matching Fold 30 startup payload behavior).
 						req, dc := askUpd(pair[0], pair[1])
-						if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc); err != nil || !ok {
-							t.Fatalf("upd %d (%s %s) refused: ok=%v err=%v miss=%s", idx+1, proto, phase, ok, err, miss)
+						if phase == "between1" {
+							if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc); err != nil || (ok && resp != nil) {
+								t.Fatalf("upd %d (%s %s) plain-OK changed int must be refused: ok=%v err=%v", idx+1, proto, phase, ok, err)
+							}
+						} else {
+							if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc); err != nil || !ok {
+								t.Fatalf("upd %d (%s %s) startup payload update refused: ok=%v err=%v miss=%s", idx+1, proto, phase, ok, err, miss)
+							}
 						}
 						req, dc = askPlain(pair[1], pair[0])
-						if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc); err != nil || !ok {
-							t.Fatalf("plain_ins %d (%s %s) refused: ok=%v err=%v miss=%s", idx+1, proto, phase, ok, err, miss)
+						if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc); err != nil || (ok && resp != nil) {
+							t.Fatalf("plain_ins %d (%s %s) plain-OK changed int must be refused: ok=%v err=%v", idx+1, proto, phase, ok, err)
 						}
+						// Data-bearing AUTO_INCREMENT writes (LastInsertID > 0)
+						// continue to claim the present pause's unused recordings.
 						req, dc = askAuto(pair[1], pair[0])
 						resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
 						if err != nil || !ok || okLastIDOf(resp) == 0 {

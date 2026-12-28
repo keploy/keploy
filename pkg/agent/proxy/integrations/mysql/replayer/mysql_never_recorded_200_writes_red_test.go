@@ -367,3 +367,118 @@ func TestMySQL_200NeverRecordedPlainNumberWrites_6000Copies_FastAndRefused(t *te
 		})
 	}
 }
+
+// TestMySQL_AnchoredVaryingPlainOKAndGiantDataParity verifies:
+// (1) 2-column text INSERT ('ops', 999999) and 1-param prepared INSERT ('ops', ?)
+// with varying recorded integers (1001, 1002) and plain-OK answers are refused
+// (0/200 answered);
+// (2) giant off-heap data-bearing writes (LastInsertID != 0, >4096 copies) are
+// NOT wrongly fast-rejected by canFastRejectGiantMySQLQuery/Exec (matching
+// resident behavior);
+// (3) two plain-OK clock-dated writes with identical SQL text but different
+// ReqTimestampMock are not collapsed by rejectedPlainOKSig.
+func TestMySQL_AnchoredVaryingPlainOKAndGiantDataParity(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	recBase := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	liveNow := recBase.Add(24 * time.Hour)
+	p1TS := recBase.Add(15 * time.Second)
+
+	t.Run("two_col_text_and_one_param_prepared_varying_ints_refused", func(t *testing.T) {
+		const prepSQL = "INSERT INTO audit_log(kind, val) VALUES ('ops', ?)"
+		for _, isText := range []bool{true, false} {
+			proto := "prepared"
+			if isText {
+				proto = "text"
+			}
+			t.Run(proto, func(t *testing.T) {
+				var m1, m2 *models.Mock
+				if isText {
+					m1 = mkMySQLNeverWriteQueryMock("aud-1", "INSERT INTO audit_log(kind, val) VALUES ('ops', 1001)", p1TS)
+					m2 = mkMySQLNeverWriteQueryMock("aud-2", "INSERT INTO audit_log(kind, val) VALUES ('ops', 1002)", p1TS.Add(time.Second))
+				} else {
+					m1 = mkMySQLNeverWriteExecMock("aud-1", prepSQL, 1001, p1TS)
+					m2 = mkMySQLNeverWriteExecMock("aud-2", prepSQL, 1002, p1TS.Add(time.Second))
+				}
+				pool := []*models.Mock{m1, m2}
+				mm, t1, _ := setupPauseManager(t, true, recBase, pool)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+				advanceToPause1(mm, true, t1, pool, recBase)
+
+				for i := 0; i < 10; i++ {
+					val := int64(999001 + i)
+					var req mysql.Request
+					var dc *wire.DecodeContext
+					if isText {
+						req, dc = mkMySQLNeverWriteQueryLive(fmt.Sprintf("INSERT INTO audit_log(kind, val) VALUES ('ops', %d)", val))
+					} else {
+						req, dc = mkMySQLNeverWriteExecLive(prepSQL, val)
+					}
+					if resp, ok, _, err := replayer.MatchForTest(ctx, logger, req, mm, dc); err != nil || (ok && resp != nil) {
+						t.Fatalf("%s anchored varying plain-OK write (%d) must be refused, got ok=%v err=%v", proto, val, ok, err)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("giant_offheap_data_bearing_write_not_fast_rejected", func(t *testing.T) {
+		const giantN = 4200
+		const prepSQL = "INSERT INTO auto_log(id) VALUES (?)"
+		for _, isText := range []bool{true, false} {
+			proto := "prepared"
+			if isText {
+				proto = "text"
+			}
+			t.Run(proto, func(t *testing.T) {
+				pool := make([]*models.Mock, 0, giantN)
+				poolNames := make([]string, 0, giantN)
+				for i := 0; i < giantN; i++ {
+					name := fmt.Sprintf("gdata-%s-%04d", proto, i)
+					ts := p1TS.Add(time.Duration(i) * time.Microsecond)
+					var m *models.Mock
+					if isText {
+						m = mkPauseQueryMock(name, fmt.Sprintf("INSERT INTO auto_log(id) VALUES (%d)", 1000+i), uint64(50000+i), 1, 0x0002, ts, nil)
+					} else {
+						m = mkPauseExecMock(name, prepSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeLongLong), Value: int64(1000 + i)}}, uint64(50000+i), 1, 0x0002, ts, nil)
+					}
+					m.Spec.Metadata["type"] = "mocks"
+					m.TestModeInfo.SortOrder = int64(i + 1)
+					pool = append(pool, m)
+					poolNames = append(poolNames, name)
+				}
+				diskMM := setupGiantOffHeapPauseMM(t, recBase, liveNow, pool, poolNames)
+
+				var req mysql.Request
+				var dc *wire.DecodeContext
+				if isText {
+					req, dc = mkMySQLNeverWriteQueryLive("INSERT INTO auto_log(id) VALUES (999999)")
+				} else {
+					req, dc = mkMySQLNeverWriteExecLive(prepSQL, 999999)
+				}
+				resp, ok, miss, err := replayer.MatchForTest(ctx, logger, req, diskMM, dc)
+				if err != nil || !ok || okLastIDOf(resp) == 0 {
+					t.Fatalf("giant %s data-bearing write (LastInsertID>0) must not be fast-rejected: ok=%v id=%d err=%v miss=%s", proto, ok, okLastIDOf(resp), err, miss)
+				}
+			})
+		}
+	})
+
+	t.Run("identical_sql_different_req_timestamp_clock_not_dedup_skipped", func(t *testing.T) {
+		// Mock 1 has an old ReqTimestampMock whose clock distance mismatches,
+		// while Mock 2 has the same SQL text and a matching ReqTimestampMock.
+		// rejectedPlainOKSig must not skip Mock 2.
+		oldTS := recBase.Add(-365 * 24 * time.Hour)
+		mOld := mkMySQLNeverWriteQueryMock("clk-old", "UPDATE hb_same SET seen_at = '2026-12-27 10:00:15' WHERE worker = 'w1'", oldTS)
+		mGood := mkMySQLNeverWriteQueryMock("clk-good", "UPDATE hb_same SET seen_at = '2026-12-27 10:00:15' WHERE worker = 'w1'", p1TS)
+		pool := []*models.Mock{mOld, mGood}
+		mm, t1, _ := setupPauseManager(t, true, recBase, pool)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		advanceToPause1(mm, true, t1, pool, recBase)
+
+		req, dc := mkMySQLNeverWriteQueryLive("UPDATE hb_same SET seen_at = '2026-12-28 10:00:15' WHERE worker = 'w1'")
+		if resp, ok, miss, err := replayer.MatchForTest(ctx, logger, req, mm, dc); err != nil || !ok || resp == nil {
+			t.Fatalf("clock-dated plain-OK write with second matching ReqTimestampMock must answer, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+	})
+}

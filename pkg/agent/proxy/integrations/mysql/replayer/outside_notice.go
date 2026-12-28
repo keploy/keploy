@@ -1738,6 +1738,151 @@ func mysqlGiantCohortHasMultiPlainIntSlot0(
 	return multi
 }
 
+type mysqlGiantPlainOKSlot struct{}
+
+type mysqlGiantPlainOKFlight struct {
+	done chan struct{}
+	res  bool
+}
+
+type mysqlGiantPlainOKState struct {
+	mu       sync.Mutex
+	armed    bool
+	builtKey uint64
+	entries  map[mysqlGiantMultiValKey]bool
+	inFlight map[mysqlGiantMultiValKey]*mysqlGiantPlainOKFlight
+}
+
+// mysqlGiantCohortAllPlainOKNoData verifies with single-flight caching per
+// (setKey, query/stmt) whether every matching recording in the deferred giant
+// off-heap cohort has a plain-OK (LastInsertID == 0, no row data) response.
+// Any data-carrying response (such as AUTO_INCREMENT LastInsertID != 0)
+// short-circuits immediately and returns false, keeping giant off-heap write
+// fast-rejection strictly identical to resident canFastRejectSameTemplateRead.
+func mysqlGiantCohortAllPlainOKNoData(
+	mockDb integrations.MockMemDb,
+	mysqlWinKeys []string,
+	isExec bool,
+	keyText string,
+) bool {
+	if mockDb == nil || len(mysqlWinKeys) == 0 || keyText == "" {
+		return false
+	}
+	setKey, hasSetKey := mysqlKnownSetKey(mockDb)
+	ck := mysqlGiantMultiValKey{template: "NDQ\x00" + keyText}
+	if isExec {
+		ck.template = "NDE\x00" + foldKey(keyText)
+	}
+	var st *mysqlGiantPlainOKState
+	var myFlight *mysqlGiantPlainOKFlight
+	if hasSetKey && setKey != 0 && integrations.KeptGeneration(setKey) {
+		if v, kept := integrations.Keep(mockDb, mysqlGiantPlainOKSlot{}, func() any {
+			return &mysqlGiantPlainOKState{}
+		}); kept {
+			st, _ = v.(*mysqlGiantPlainOKState)
+			if st != nil {
+				st.mu.Lock()
+				if st.builtKey != setKey {
+					st.builtKey = setKey
+					st.entries = make(map[mysqlGiantMultiValKey]bool, 8)
+					st.inFlight = make(map[mysqlGiantMultiValKey]*mysqlGiantPlainOKFlight, 4)
+				}
+				if hit, ok := st.entries[ck]; ok {
+					st.mu.Unlock()
+					return hit
+				}
+				if f, ok := st.inFlight[ck]; ok {
+					st.mu.Unlock()
+					<-f.done
+					return f.res
+				}
+				if st.inFlight == nil {
+					st.inFlight = make(map[mysqlGiantMultiValKey]*mysqlGiantPlainOKFlight, 4)
+				}
+				myFlight = &mysqlGiantPlainOKFlight{done: make(chan struct{})}
+				st.inFlight[ck] = myFlight
+				st.mu.Unlock()
+			}
+		}
+	}
+
+	allPlainOK := true
+	seenAny := false
+	streamErr := integrations.StreamWindowOffHeapCohort(mockDb, models.MySQL, mysqlWinKeys, 256, func(chunk []*models.Mock) bool {
+		for _, m := range chunk {
+			if m == nil || m.Kind != models.MySQL || len(m.Spec.MySQLRequests) == 0 {
+				continue
+			}
+			if isExec {
+				var expExec *mysql.StmtExecutePacket
+				recSQL := ""
+				for j := range m.Spec.MySQLRequests {
+					if ep, ok := m.Spec.MySQLRequests[j].Message.(*mysql.StmtExecutePacket); ok && ep != nil {
+						expExec = ep
+						recSQL = m.Spec.MySQLRequests[j].StoredQuery()
+						break
+					}
+				}
+				if expExec == nil || recSQL == "" || !strings.EqualFold(fastSQLStatementIdentity(recSQL), keyText) {
+					continue
+				}
+			} else {
+				qp, ok := m.Spec.MySQLRequests[0].Message.(*mysql.QueryPacket)
+				if !ok || qp == nil {
+					continue
+				}
+				rs := extractQueryShape(fastSQLStatementIdentity(qp.Query))
+				if rs == nil || !rs.ok || rs.template != keyText {
+					continue
+				}
+			}
+			seenAny = true
+			if !mysqlMockIsPlainOKNoData(m) {
+				allPlainOK = false
+				return false
+			}
+		}
+		return true
+	})
+	res := streamErr == nil && seenAny && allPlainOK
+
+	if st != nil && myFlight != nil {
+		myFlight.res = res
+		shouldArm := false
+		st.mu.Lock()
+		delete(st.inFlight, ck)
+		if afterKey, afterOK := mysqlKnownSetKey(mockDb); afterOK && afterKey == setKey && integrations.KeptGeneration(setKey) {
+			if st.builtKey != setKey {
+				st.builtKey = setKey
+				st.entries = make(map[mysqlGiantMultiValKey]bool, 8)
+			}
+			if st.entries == nil {
+				st.entries = make(map[mysqlGiantMultiValKey]bool, 8)
+			}
+			if len(st.entries) < maxMySQLGiantMultiValEntries {
+				st.entries[ck] = res
+			}
+			if !st.armed {
+				st.armed = true
+				shouldArm = true
+			}
+		}
+		st.mu.Unlock()
+		close(myFlight.done)
+		if shouldArm {
+			integrations.WhenRestaged(mockDb, mysqlGiantPlainOKSlot{}, func() {
+				st.mu.Lock()
+				st.armed = false
+				st.builtKey = 0
+				st.entries = nil
+				st.inFlight = nil
+				st.mu.Unlock()
+			})
+		}
+	}
+	return res
+}
+
 // canFastRejectGiantMySQLQuery reports whether a live COM_QUERY with a
 // deferred giant off-heap cohort can be proven non-matching in O(1) via
 // request-keyed checks without streaming tens of thousands of off-heap mocks.
@@ -1758,9 +1903,6 @@ func canFastRejectGiantMySQLQuery(
 		return false
 	}
 	atAppStart := isMySQLAtAppStart(mockDb)
-	if isWrite && atAppStart {
-		return false
-	}
 	var liveShape *queryShape
 	if slEval != nil && slEval.liveShape != nil {
 		liveShape = slEval.liveShape
@@ -1786,6 +1928,9 @@ func canFastRejectGiantMySQLQuery(
 	}
 	hasWholeNoise, noiseKeyedOK := mysqlSetHasWholeMockNoise(mockDb)
 	if !noiseKeyedOK || hasWholeNoise {
+		return false
+	}
+	if isWrite && !mysqlGiantCohortAllPlainOKNoData(mockDb, mysqlWinKeys, false, liveShape.template) {
 		return false
 	}
 	var roles []mysqlOutsideSlotRole
@@ -1814,7 +1959,7 @@ func canFastRejectGiantMySQLQuery(
 	if role == mysqlSlotRoleFilter && hasRowKey {
 		return false
 	}
-	if outsideSecondLook && atAppStart {
+	if !isWrite && outsideSecondLook && atAppStart {
 		checkDB := liveDB != "" && liveDBInSet && !mysqlSQLAllTablesSchemaQualified(liveID)
 		if !mysqlGiantCohortHasMultiPlainIntSlot0(mockDb, mysqlWinKeys, liveShape.template, liveDB, checkDB) {
 			return false
@@ -1978,9 +2123,6 @@ func canFastRejectGiantMySQLExec(
 		return false
 	}
 	atAppStart := isMySQLAtAppStart(mockDb)
-	if isWrite && atAppStart {
-		return false
-	}
 	ep, ok := req.Message.(*mysql.StmtExecutePacket)
 	if !ok || ep == nil {
 		return false
@@ -2003,6 +2145,9 @@ func canFastRejectGiantMySQLExec(
 	if !noiseKeyedOK || hasWholeNoise {
 		return false
 	}
+	if isWrite && !mysqlGiantCohortAllPlainOKNoData(mockDb, mysqlWinKeys, true, liveExecID) {
+		return false
+	}
 	if _, hasOCP := mockDb.(integrations.DynamicValObservedChangingProvider); hasOCP {
 		return false
 	}
@@ -2021,7 +2166,7 @@ func canFastRejectGiantMySQLExec(
 	}
 	liveDB, _ := mysqlLiveDBAndUser(decodeCtx)
 	liveDBInSet := liveDB != "" && mysqlSetHasRecordedDB(mockDb, liveDB)
-	if outsideSecondLook && atAppStart {
+	if !isWrite && outsideSecondLook && atAppStart {
 		checkDB := liveDB != "" && liveDBInSet && !mysqlSQLAllTablesSchemaQualified(liveExecID)
 		if !mysqlGiantExecCohortHasMultiPlainIntSlot0(mockDb, mysqlWinKeys, liveExecID, liveDB, checkDB) {
 			return false
