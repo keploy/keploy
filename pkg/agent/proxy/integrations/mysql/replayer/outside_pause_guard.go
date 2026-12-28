@@ -623,6 +623,49 @@ func mysqlOutsideWriteDateFarFromClock(mockDb integrations.MockMemDb, rv, lv str
 	return mysqlValueHasClockDistanceMismatch(mockDb, rv, lv, cOpts, true, true, false)
 }
 
+// isMySQLKnownLockOwnerColumnAndHost reports whether colName and both values
+// match a known lock/worker/host owner field (such as ShedLock/Quartz locked_by
+// or worker/instance/host owner) with a host/container/worker identifier shape.
+// Plain business strings (orders, emails, batches, IPs, random words) return false.
+func isMySQLKnownLockOwnerColumnAndHost(colName, rv, lv string) bool {
+	c := strings.ToLower(strings.TrimSpace(colName))
+	if idx := strings.LastIndexByte(c, '.'); idx >= 0 {
+		c = c[idx+1:]
+	}
+	c = strings.Trim(c, "`\"[]")
+	switch c {
+	case "locked_by", "lock_owner", "lock_holder", "owner", "holder",
+		"worker", "worker_id", "worker_name",
+		"host", "hostname", "host_name", "node", "node_id", "node_name",
+		"instance", "instance_id", "instance_name",
+		"pod", "pod_name", "leader", "scheduler", "sched_name":
+	default:
+		return false
+	}
+	isHostShape := func(s string) bool {
+		t := strings.TrimSpace(s)
+		if len(t) < 2 || len(t) > 128 {
+			return false
+		}
+		if strings.ContainsAny(t, " \t\r\n@") {
+			return false
+		}
+		hasAlpha := false
+		for i := 0; i < len(t); i++ {
+			ch := t[i]
+			switch {
+			case (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z'):
+				hasAlpha = true
+			case ch >= '0' && ch <= '9', ch == '-', ch == '_', ch == '.', ch == ':':
+			default:
+				return false
+			}
+		}
+		return hasAlpha
+	}
+	return isHostShape(rv) && isHostShape(lv)
+}
+
 func mysqlClassifyOutsideSlotDiff(
 	ctx context.Context,
 	mockDb integrations.MockMemDb,
@@ -733,7 +776,7 @@ func mysqlClassifyOutsideSlotDiff(
 		return integrations.OutsideWriteDiff{Verdict: v, Kind: knd}, true
 	}
 	if isWrite && v == dynamicval.VerdictUnclear &&
-		(!mysqlMockIsPlainOKNoData(m) || (!inOpenTest && atAppStart && !isInsert && hasRowKey && (slotRole == mysqlSlotRolePayload || hasClockSlot))) {
+		(!mysqlMockIsPlainOKNoData(m) || (!inOpenTest && atAppStart && !isInsert && hasRowKey && (slotRole == mysqlSlotRolePayload || hasClockSlot) && isMySQLKnownLockOwnerColumnAndHost(colName, rv, lv))) {
 		return integrations.OutsideWriteDiff{Verdict: v, Kind: tr.outsideGuardKind()}, true
 	}
 	if allowSingle && singleSlot != nil && singleSlot() {

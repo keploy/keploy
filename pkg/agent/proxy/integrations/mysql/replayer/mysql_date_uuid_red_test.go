@@ -1049,10 +1049,39 @@ func TestMySQL_OpenTestEverydayWrite_ConfirmedFastAndDangerousRefused(t *testing
 				names = append(names, m.Name)
 			}
 			env := setupCountedGiantMySQL(t, recBase, liveBase, pool, names, openTest)
+			runCallers := func(callers int, fn func(idx int) (bool, error)) (int64, error) {
+				var ans atomic.Int64
+				var firstErr atomic.Pointer[error]
+				var wg sync.WaitGroup
+				sem := make(chan struct{}, 32)
+				for i := 0; i < callers; i++ {
+					wg.Add(1)
+					sem <- struct{}{}
+					go func(idx int) {
+						defer wg.Done()
+						defer func() { <-sem }()
+						ok, err := fn(idx)
+						if err != nil {
+							e := err
+							firstErr.CompareAndSwap(nil, &e)
+							return
+						}
+						if ok {
+							ans.Add(1)
+						}
+					}(i)
+				}
+				wg.Wait()
+				if ep := firstErr.Load(); ep != nil {
+					return ans.Load(), *ep
+				}
+				return ans.Load(), nil
+			}
 
 			// 1. New amount -> 0/200 refused in 0 disk loads after index build.
-			env.resetCounts()
-			ansAmt, err := runConcurrentCallers(200, func(idx int) (bool, error) {
+			env.loads.Store(0)
+			env.visits.Store(0)
+			ansAmt, err := runCallers(200, func(idx int) (bool, error) {
 				req, dc := mkPauseQueryLive(fmt.Sprintf(
 					"INSERT INTO log(id, made, amount, mail) VALUES ('99999999-9999-4999-8999-%012d', '%s', 99999, 'user1@example.com')",
 					idx, liveDay,
@@ -1065,8 +1094,9 @@ func TestMySQL_OpenTestEverydayWrite_ConfirmedFastAndDangerousRefused(t *testing
 			}
 
 			// 2. New mail -> 0/200 refused in 0 disk loads.
-			env.resetCounts()
-			ansMail, err := runConcurrentCallers(200, func(idx int) (bool, error) {
+			env.loads.Store(0)
+			env.visits.Store(0)
+			ansMail, err := runCallers(200, func(idx int) (bool, error) {
 				req, dc := mkPauseQueryLive(fmt.Sprintf(
 					"INSERT INTO log(id, made, amount, mail) VALUES ('99999999-9999-4999-8888-%012d', '%s', 101, 'newuser@example.com')",
 					idx, liveDay,
@@ -1082,8 +1112,9 @@ func TestMySQL_OpenTestEverydayWrite_ConfirmedFastAndDangerousRefused(t *testing
 			}
 
 			// 3. Old 2019 date -> 0/200 refused and must NOT burn spentBits.
-			env.resetCounts()
-			ans2019, err := runConcurrentCallers(200, func(idx int) (bool, error) {
+			env.loads.Store(0)
+			env.visits.Store(0)
+			ans2019, err := runCallers(200, func(idx int) (bool, error) {
 				req, dc := mkPauseQueryLive(fmt.Sprintf(
 					"INSERT INTO log(id, made, amount, mail) VALUES ('99999999-9999-4999-8777-%012d', '2019-01-15', 101, 'user1@example.com')",
 					idx,
@@ -1097,10 +1128,11 @@ func TestMySQL_OpenTestEverydayWrite_ConfirmedFastAndDangerousRefused(t *testing
 
 			// 4. Valid everyday write (new UUID + today's date + recorded amount/mail)
 			//    must confirm 200/200 straight from ShapeBucketIndex.
-			env.resetCounts()
+			env.loads.Store(0)
+			env.visits.Store(0)
 			qBefore := replayer.MySQLShapeBucketQueryCallsForTest()
 			start := time.Now()
-			ansOK, err := runConcurrentCallers(200, func(idx int) (bool, error) {
+			ansOK, err := runCallers(200, func(idx int) (bool, error) {
 				req, dc := mkPauseQueryLive(fmt.Sprintf(
 					"INSERT INTO log(id, made, amount, mail) VALUES ('99999999-9999-4999-8666-%012d', '%s', 101, 'user1@example.com')",
 					idx, liveDay,
