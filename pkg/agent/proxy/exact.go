@@ -10470,7 +10470,8 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 		if !windowed && !v.spendsAsPool(mk) {
 			outsideDoor = door
 		}
-		repeatAtStart := readV.atAppStart && isDefaultPoolKey(readV.poolKey) && readV.startSchedule.Len() > 0
+		repeatAtStart := readV.atAppStart && isDefaultPoolKey(readV.poolKey) && readV.startSchedule.Len() > 0 &&
+			(!v.spendsAsPool(mk) || mk.Kind != models.GENERIC)
 		hasCallerSeq := false
 		var callerSeq uint64
 		if g != nil && g.hasStartKeepSeq {

@@ -1012,6 +1012,21 @@ func (m *MockManager) InBackground(name string) bool {
 
 var _ integrations.BackgroundMember = (*MockManager)(nil)
 
+// InBackgroundPool implements integrations.BackgroundPoolMember: whether name
+// is in the set's S12 background pool (matching exactView.spendsAsPool).
+func (m *MockManager) InBackgroundPool(name string) bool {
+	if m == nil || name == "" {
+		return false
+	}
+	v := m.exactView()
+	if v == nil {
+		return false
+	}
+	return v.bg.inPool(name)
+}
+
+var _ integrations.BackgroundPoolMember = (*MockManager)(nil)
+
 // backgroundCursor is the background's stateful cursor (BackgroundCursor):
 // the one the calls between tests advance.
 type backgroundCursor struct{ m *MockManager }

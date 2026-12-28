@@ -104,6 +104,20 @@ func InBackground(db MockMemDb, name string) bool {
 	return ok && b.InBackground(name)
 }
 
+// BackgroundPoolMember is an optional MockMemDb capability reporting whether
+// name is in the set's S12 background pool (as distinct from worker scope or
+// non-pool startup recordings). The agent's MockManager implements it, and
+// every MockMemDb wrapper that forwards BackgroundMember must forward it.
+type BackgroundPoolMember interface {
+	InBackgroundPool(name string) bool
+}
+
+// InBackgroundPool is db's BackgroundPoolMember answer for name.
+func InBackgroundPool(db MockMemDb, name string) bool {
+	b, ok := db.(BackgroundPoolMember)
+	return ok && b.InBackgroundPool(name)
+}
+
 // StartupOwner is an optional MockMemDb capability under the proven switch:
 // whether a recording, by name, is one of the set's plain startup:
 // recordings (models.BackgroundRecording.Startup) that call, read in a
