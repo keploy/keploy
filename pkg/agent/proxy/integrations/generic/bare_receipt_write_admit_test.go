@@ -1946,6 +1946,96 @@ func TestSQLServer_OpenTest_JSONParamMovedTimestamp_C17C18_1And200Callers(t *tes
 
 	// Undated 20-element JSON list with a new UUID MUST still fast-refuse in
 	// O(1) under 200 concurrent callers across a 300-row pause pool.
+	t.Run("reordered_list_pool_20", func(t *testing.T) {
+		type runRes struct {
+			ok1, ok1b, ok2 bool
+			resp1          string
+			resp1b         string
+			resp2          string
+			consumed       string
+		}
+		execMode := func(bypass bool) runRes {
+			prev := generic.SetOutsideRuleABypassFastPathForTest(bypass)
+			defer generic.SetOutsideRuleABypassFastPathForTest(prev)
+
+			t1Own := mkFinalReviewBinMock("t1-own", []byte("GET /t1"), []byte("t1"), recTS.Add(11*time.Second), models.LifetimePerTest)
+			t1Own.TestModeInfo.IsFiltered = true
+			t2Own := mkFinalReviewBinMock("t2-own", []byte("GET /t2"), []byte("t2"), recTS.Add(31*time.Second), models.LifetimePerTest)
+			t2Own.TestModeInfo.IsFiltered = true
+
+			pauseMocks := make([]*models.Mock, 0, 20)
+			pauseNames := make([]string, 0, 20)
+			for i := 0; i < 20; i++ {
+				cust := fmt.Sprintf("c-%02d", i)
+				nm := fmt.Sprintf("pause-job-%03d", i)
+				rec := mkJobRPC(fmt.Sprintf(`{"customer":%q,"skus":["%s-a","%s-b","%s-c"]}`, cust, cust, cust, cust))
+				pauseMocks = append(pauseMocks, mkFinalReviewBinMock(
+					nm,
+					rec,
+					[]byte("row-"+cust),
+					recTS.Add(21*time.Second+time.Duration(i)*time.Millisecond),
+					models.LifetimeSession,
+				))
+				pauseNames = append(pauseNames, nm)
+			}
+			mm := proxy.NewMockManager(nil, nil, logger)
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+			seedGenericPauseSchedule(mm, recTS, []time.Duration{10 * time.Second, 30 * time.Second}, 10*time.Second)
+			seedRecordedAllForTest(mm, append([]*models.Mock{t1Own, t2Own}, pauseMocks...))
+			mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, pauseMocks, models.BaseTime, liveNow.Add(time.Hour))
+			mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+			mm.ServeExactBackground(models.RecordedWithS12Routing, pauseNames, nil)
+			mm.ServeExactTest("test-2", []*models.Mock{t2Own})
+
+			live17 := mkJobRPC(`{"customer":"c-17","skus":["c-17-c","c-17-a","c-17-b"]}`)
+			live18 := mkJobRPC(`{"customer":"c-18","skus":["c-18-b","c-18-c","c-18-a"]}`)
+			ok1, r1, err1 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{live17}, mm)
+			if err1 != nil {
+				t.Fatalf("bypass=%v call1a err: %v", bypass, err1)
+			}
+			ok1b, r1b, err1b := generic.FuzzyMatchForTest(ctx, logger, [][]byte{live17}, mm)
+			if err1b != nil {
+				t.Fatalf("bypass=%v call1b err: %v", bypass, err1b)
+			}
+			ok2, r2, err2 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{live18}, mm)
+			if err2 != nil {
+				t.Fatalf("bypass=%v call2 err: %v", bypass, err2)
+			}
+			var names []string
+			for _, st := range mm.GetConsumedMocks() {
+				names = append(names, st.Name)
+			}
+			sort.Strings(names)
+			return runRes{
+				ok1:      ok1,
+				ok1b:     ok1b,
+				ok2:      ok2,
+				resp1:    decodeGenericRespData(t, r1),
+				resp1b:   decodeGenericRespData(t, r1b),
+				resp2:    decodeGenericRespData(t, r2),
+				consumed: strings.Join(names, ","),
+			}
+		}
+		fast := execMode(false)
+		full := execMode(true)
+		if fast != full {
+			t.Fatalf("pool=20 fast != full: fast=%+v full=%+v", fast, full)
+		}
+		if !fast.ok1 || fast.resp1 != "row-c-17" || !fast.ok1b || fast.resp1b != "row-c-17" {
+			t.Fatalf("pool=20 call1a/1b mismatch: %+v", fast)
+		}
+		if !fast.ok2 || fast.resp2 != "row-c-18" {
+			t.Fatalf("pool=20 call2 mismatch: %+v", fast)
+		}
+		if fast.consumed != "pause-job-017,pause-job-018" {
+			t.Fatalf("pool=20 consumed=%q, want pause-job-017,pause-job-018", fast.consumed)
+		}
+	})
+
+	// Undated 20-element JSON list with a new UUID MUST still fast-refuse in
+	// O(1) under 200 concurrent callers across a 300-row pause pool.
 	t.Run("undated_json_list_fast_refuse_300_200c", func(t *testing.T) {
 		t1Own := mkFinalReviewBinMock("t1-own", []byte("GET /t1"), []byte("t1"), recTS.Add(11*time.Second), models.LifetimePerTest)
 		t1Own.TestModeInfo.IsFiltered = true

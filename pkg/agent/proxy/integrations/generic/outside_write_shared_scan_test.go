@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -899,4 +900,125 @@ func TestSharedOutsideReadBucketCanFastRefuse_MeasuredFieldAsksJudge(t *testing.
 	if !sharedOutsideReadBucketCanFastRefuse(bEnt, []byte("SELECT * FROM orders WHERE tenant = 'gamma'"), entT, entSlots, baseOpts) {
 		t.Fatalf("expected VerdictDifferent entity field tenant=gamma to still fast-refuse")
 	}
+}
+
+func TestSharedOutsideReadBucketCanFastRefuse_JSONCanonicalPassThrough(t *testing.T) {
+	mkBucket := func(recJSONs ...string) *sharedOutsideReadBucket {
+		distinct := make(map[string]struct{}, len(recJSONs))
+		digests := make(map[[32]byte]struct{}, len(recJSONs))
+		anyDate := false
+		for _, j := range recJSONs {
+			distinct[j] = struct{}{}
+			hasDate, dig, valid := inspectJSONContainer(j)
+			if hasDate {
+				anyDate = true
+			} else if valid {
+				digests[dig] = struct{}{}
+			}
+		}
+		return &sharedOutsideReadBucket{
+			exactByRawDigest:       map[[32]byte]struct{}{},
+			slotKeys:               []string{"tds_p1"},
+			consistentSlotKeys:     true,
+			slotDistinctVals:       []map[string]struct{}{distinct},
+			slotAnyUUID:            []bool{false},
+			slotAnyDateOrEpoch:     []bool{false},
+			slotAnyJSONDateOrEpoch: []bool{anyDate},
+			slotJSONCanonDigests:   []map[[32]byte]struct{}{digests},
+			allSameTargets:         true,
+			commonTargets:          []string{"jobs"},
+			sameAnswerAllOK:        false,
+		}
+	}
+	liveT := outsideTarget{kind: "sql", targets: []string{"jobs"}}
+	baseOpts := dynamicval.Options{}
+
+	t.Run("numeric_1_vs_1_0_undated", func(t *testing.T) {
+		rec17 := `{"customer":"c-17","qty":1}`
+		rec18 := `{"customer":"c-18","qty":1}`
+		live10 := `{"customer":"c-17","qty":1.0}`
+		liveDiff := `{"customer":"c-17","qty":2}`
+
+		dRec, digRec, okRec := inspectJSONContainer(rec17)
+		dLive, digLive, okLive := inspectJSONContainer(live10)
+		if dRec || dLive || !okRec || !okLive || digRec != digLive {
+			t.Fatalf("expected 1 and 1.0 to share canonical digest without date flag: rec=(%v,%v) live=(%v,%v) eq=%v",
+				dRec, okRec, dLive, okLive, digRec == digLive)
+		}
+
+		b := mkBucket(rec17, rec18)
+		refused, jsonRefused := sharedOutsideReadBucketCanFastRefuseKind(
+			b, []byte("live-1.0"), liveT,
+			[]outsideReadFilterSlot{{key: "tds_p1", field: "@p1", val: live10}},
+			baseOpts,
+		)
+		if refused || jsonRefused {
+			t.Fatalf("numeric 1 vs 1.0 must pass through to full matcher, got refused=%v jsonRefused=%v", refused, jsonRefused)
+		}
+
+		refusedDiff, jsonRefusedDiff := sharedOutsideReadBucketCanFastRefuseKind(
+			b, []byte("live-qty-2"), liveT,
+			[]outsideReadFilterSlot{{key: "tds_p1", field: "@p1", val: liveDiff}},
+			baseOpts,
+		)
+		if !refusedDiff || !jsonRefusedDiff {
+			t.Fatalf("unknown undated qty=2 must still fast-refuse, got refused=%v jsonRefused=%v", refusedDiff, jsonRefusedDiff)
+		}
+	})
+
+	t.Run("nested_json_string_jackson_date", func(t *testing.T) {
+		rec17 := `{"customer":"c-17","meta":"{\"since\":[2026,12,27,10,0,21]}"}`
+		rec18 := `{"customer":"c-18","meta":"{\"since\":[2026,12,27,10,0,21]}"}`
+		live17 := `{"customer":"c-17","meta":"{\"since\":[2026,12,28,10,0,21]}"}`
+
+		if hasDate, _, _ := inspectJSONContainer(rec17); !hasDate {
+			t.Fatalf("expected nested JSON-in-string Jackson date in recorded payload to set hasDate=true")
+		}
+		if hasDate, _, _ := inspectJSONContainer(live17); !hasDate {
+			t.Fatalf("expected nested JSON-in-string Jackson date in live payload to set hasDate=true")
+		}
+
+		b := mkBucket(rec17, rec18)
+		_, jsonRefused := sharedOutsideReadBucketCanFastRefuseKind(
+			b, []byte("live-nested-jackson"), liveT,
+			[]outsideReadFilterSlot{{key: "tds_p1", field: "@p1", val: live17}},
+			baseOpts,
+		)
+		if jsonRefused {
+			t.Fatalf("nested JSON-in-string Jackson date must NOT skip full matcher (jsonContainerRefused=true)")
+		}
+
+		// Control: undated nested JSON string with differing static tag still fast-refuses.
+		bUndated := mkBucket(
+			`{"customer":"c-17","meta":"{\"tag\":\"alpha\"}"}`,
+			`{"customer":"c-18","meta":"{\"tag\":\"alpha\"}"}`,
+		)
+		refU, jsonRefU := sharedOutsideReadBucketCanFastRefuseKind(
+			bUndated, []byte("live-nested-undated"), liveT,
+			[]outsideReadFilterSlot{{key: "tds_p1", field: "@p1", val: `{"customer":"c-17","meta":"{\"tag\":\"beta\"}"}`}},
+			baseOpts,
+		)
+		if !refU || !jsonRefU {
+			t.Fatalf("undated nested JSON string diff must still fast-refuse, got refused=%v jsonRefused=%v", refU, jsonRefU)
+		}
+	})
+
+	t.Run("depth_and_node_limit_fails_safe", func(t *testing.T) {
+		deep := strings.Repeat("[", 36) + `"x"` + strings.Repeat("]", 36)
+		if hasDate, _, valid := inspectJSONContainer(deep); !hasDate || valid {
+			t.Fatalf("deep JSON (>32 levels) must fail safe to hasDate=true, valid=false, got (%v,%v)", hasDate, valid)
+		}
+		var wide strings.Builder
+		wide.WriteByte('[')
+		for i := 0; i < 2100; i++ {
+			if i > 0 {
+				wide.WriteByte(',')
+			}
+			wide.WriteString(`"v"`)
+		}
+		wide.WriteByte(']')
+		if hasDate, _, valid := inspectJSONContainer(wide.String()); !hasDate || valid {
+			t.Fatalf("wide JSON (>2048 nodes) must fail safe to hasDate=true, valid=false, got (%v,%v)", hasDate, valid)
+		}
+	})
 }
