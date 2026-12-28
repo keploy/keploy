@@ -4424,6 +4424,82 @@ func markPagedBgLent(db integrations.MockMemDb, m *models.Mock) {
 	}
 }
 
+type genericBgReadReqServedKey struct {
+	reqHash uint64
+	tdsSum  [32]byte
+	hasTDS  bool
+}
+
+func genericBgLiteralReadKey(reqHash uint64) genericBgReadReqServedKey {
+	return genericBgReadReqServedKey{reqHash: reqHash}
+}
+
+func genericBgNormalizedReadKey(reqBuff [][]byte, reqHash uint64) genericBgReadReqServedKey {
+	if total := totalBytes(reqBuff); total > 0 && total <= 64*1024 {
+		raw := joinChunksBounded(reqBuff, total)
+		if tdsNorm, ok := normalizeTDSForColdCache(raw); ok && len(tdsNorm) > 0 {
+			return genericBgReadReqServedKey{
+				tdsSum: sha256.Sum256(tdsNorm),
+				hasTDS: true,
+			}
+		}
+	}
+	return genericBgReadReqServedKey{reqHash: reqHash}
+}
+
+func wasBgMockOrReadKeyServed(db integrations.MockMemDb, m *models.Mock, readKey genericBgReadReqServedKey) bool {
+	if db == nil || m == nil {
+		return false
+	}
+	st, epoch, scopeKey, ok := getGenericDynamicEcho(db)
+	if !ok || st == nil || !st.hasServedBg.Load() {
+		return false
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if epoch != 0 && st.epoch != epoch {
+		return false
+	}
+	sc := st.scopes[scopeKey]
+	if sc == nil || len(sc.servedBgOnce) == 0 {
+		return false
+	}
+	if _, seen := sc.servedBgOnce[genericRefusedKey(m)]; seen {
+		return true
+	}
+	if readKey.hasTDS || readKey.reqHash != 0 {
+		_, seen := sc.servedBgOnce[readKey]
+		return seen
+	}
+	return false
+}
+
+func noteBgReadKeyServed(db integrations.MockMemDb, readKey genericBgReadReqServedKey) {
+	if db == nil || (!readKey.hasTDS && readKey.reqHash == 0) {
+		return
+	}
+	st, epoch, scopeKey, ok := getGenericDynamicEcho(db)
+	if !ok || st == nil {
+		return
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if epoch != 0 && st.epoch != epoch {
+		return
+	}
+	sc := st.ensureScopeLocked(scopeKey)
+	if sc.servedBgOnce == nil {
+		sc.servedBgOnce = make(map[any]struct{})
+	}
+	if _, seen := sc.servedBgOnce[readKey]; seen {
+		return
+	}
+	if len(sc.servedBgOnce) < 4096 {
+		sc.servedBgOnce[readKey] = struct{}{}
+		st.hasServedBg.Store(true)
+	}
+}
+
 func wasBgMockServed(db integrations.MockMemDb, m *models.Mock) bool {
 	if db == nil || m == nil {
 		return false

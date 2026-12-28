@@ -3,12 +3,14 @@ package generic_test
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/generic"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
@@ -1474,5 +1476,198 @@ func TestGiantWriteBucket_TwoLocks_NewPodAdmitted(t *testing.T) {
 				t.Fatalf("unrecorded lock refusal visited %d candidates (want <= 2 O(1) refusal)", visits)
 			}
 		})
+	}
+}
+
+// TestOpenTest_OutsidePerTestLifetimeTDSRead_RepeatableNoSnapChurn verifies
+// that an outside-test MS-TDS SELECT recording tagged LifetimePerTest (as
+// recorded after PreLogin+Login7 on a connection) is treated as a repeatable
+// background read while a test is open: 20 sequential calls in default mode
+// (KEPLOY_PROVEN=0) answer 20/20 without consuming 20 copies or churning the
+// staged snapshot on every call.
+func TestOpenTest_OutsidePerTestLifetimeTDSRead_RepeatableNoSnapChurn(t *testing.T) {
+	t.Setenv("KEPLOY_PROVEN", "0")
+	ctx := context.Background()
+	logger := zap.NewNop()
+	recTS := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	liveNow := recTS.Add(time.Minute)
+
+	mkTDSSelect := func(id int, resetBit byte) []byte {
+		sqlText := fmt.Sprintf("SELECT value FROM own WHERE id = %d AND day = '2026-12-27'", id)
+		utf16 := make([]byte, 0, len(sqlText)*2)
+		for _, r := range sqlText {
+			utf16 = append(utf16, byte(r), byte(r>>8))
+		}
+		pkt := mkCand2TDSMultiPacket(0x01, utf16, 4096)
+		pkt[1] |= resetBit
+		return pkt
+	}
+
+	t1Own := mkFinalReviewBinMock("t1-own-tds-rep", []byte("GET /t1"), []byte("t1"), recTS.Add(15*time.Second), models.LifetimePerTest)
+	t2Own := mkFinalReviewBinMock("t2-own-tds-rep", []byte("GET /t2"), []byte("t2"), recTS.Add(35*time.Second), models.LifetimePerTest)
+	// Outside-test MS-TDS SELECTs recorded in pause 1 (recTS+22s), tagged
+	// LifetimePerTest (exchange #3 after PreLogin+Login7 on the connection).
+	bg := make([]*models.Mock, 0, 40)
+	for i := 0; i < 20; i++ {
+		m := mkFinalReviewBinMock(
+			fmt.Sprintf("tds-eq-%02d", i),
+			mkTDSSelect(1500001, 0x00),
+			[]byte("own-1500001"),
+			recTS.Add(22*time.Second+time.Duration(i)*time.Millisecond),
+			models.LifetimePerTest,
+		)
+		m.TestModeInfo.IsFiltered = false
+		m.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
+		bg = append(bg, m)
+	}
+	for i := 0; i < 20; i++ {
+		m := mkFinalReviewBinMock(
+			fmt.Sprintf("tds-other-%02d", i),
+			mkTDSSelect(2000000+i, 0x00),
+			[]byte(fmt.Sprintf("own-%d", 2000000+i)),
+			recTS.Add(22*time.Second+time.Duration(20+i)*time.Millisecond),
+			models.LifetimePerTest,
+		)
+		m.TestModeInfo.IsFiltered = false
+		m.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
+		bg = append(bg, m)
+	}
+
+	mm := proxy.NewMockManager(nil, nil, logger)
+	t.Cleanup(mm.Close)
+	mm.SetExactMatching(true)
+	mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+	seedGenericPauseSchedule(mm, recTS, []time.Duration{10 * time.Second, 30 * time.Second}, 10*time.Second)
+	seedRecordedAllForTest(mm, append([]*models.Mock{t1Own, t2Own}, bg...))
+	mm.SetMocksWithWindow(nil, bg, models.BaseTime, recTS.Add(time.Hour))
+	mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, bg, recTS.Add(30*time.Second), recTS.Add(40*time.Second))
+
+	// First call warms the snapshot and serves copy #0 (with RESETCONNECTION
+	// bit 0x08 set, hitting Door (e) normalized TDS read).
+	liveReq := mkTDSSelect(1500001, 0x08)
+	if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{liveReq}, mm); err != nil || !ok || decodeGenericRespData(t, resp) != "own-1500001" {
+		t.Fatalf("warmup call failed: ok=%v err=%v resp=%q", ok, err, decodeGenericRespData(t, resp))
+	}
+	genAfterWarm, okGen := integrations.StagingGenerationOf(mm, models.GENERIC)
+	if !okGen || genAfterWarm == 0 {
+		t.Fatalf("expected non-zero staging generation after warmup, got gen=%d ok=%v", genAfterWarm, okGen)
+	}
+
+	// Next 19 sequential calls on the same connection MUST NOT bump
+	// StagingGeneration (repeatable outside read stays warm, zero snapshot churn).
+	for i := 1; i < 20; i++ {
+		ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{liveReq}, mm)
+		if err != nil || !ok || decodeGenericRespData(t, resp) != "own-1500001" {
+			t.Fatalf("call %d failed: ok=%v err=%v resp=%q", i, ok, err, decodeGenericRespData(t, resp))
+		}
+	}
+	genAfter20, _ := integrations.StagingGenerationOf(mm, models.GENERIC)
+	if genAfter20 != genAfterWarm {
+		t.Fatalf("StagingGeneration bumped from %d to %d across 19 repeat MS-TDS open-test reads (want 0 bumps)", genAfterWarm, genAfter20)
+	}
+}
+
+type countingSessionMocksDB struct {
+	*proxy.MockManager
+	getSessionCalls atomic.Int64
+}
+
+func (c *countingSessionMocksDB) GetSessionMocks() ([]*models.Mock, error) {
+	c.getSessionCalls.Add(1)
+	return c.MockManager.GetSessionMocks()
+}
+
+// TestOpenTest_ConcurrentOwnContention_StaysOnStagedSnapshot verifies that
+// 200 concurrent open-test changed reads contending on 5 own recordings under
+// exact serving stay inside the staged snapshot retry loop (never invalidating
+// the shared snapshot or stampeding GetSessionMocks()) and answer 200/200.
+func TestOpenTest_ConcurrentOwnContention_StaysOnStagedSnapshot(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	recTS := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	liveNow := recTS.Add(time.Minute)
+
+	mkTDSOrderSelect := func(orderID string, resetBit byte) []byte {
+		sqlText := fmt.Sprintf("SELECT value FROM own WHERE id = '%s'", orderID)
+		utf16 := make([]byte, 0, len(sqlText)*2)
+		for _, r := range sqlText {
+			utf16 = append(utf16, byte(r), byte(r>>8))
+		}
+		pkt := mkCand2TDSMultiPacket(0x01, utf16, 4096)
+		pkt[1] |= resetBit
+		return pkt
+	}
+
+	own := make([]*models.Mock, 0, 5)
+	for i := 0; i < 5; i++ {
+		id := fmt.Sprintf("order-17000%02d", 20+i)
+		m := mkFinalReviewBinMock(
+			fmt.Sprintf("t2-own-order-%d", i),
+			mkTDSOrderSelect(id, 0x00),
+			[]byte("own-"+id),
+			recTS.Add(32*time.Second+time.Duration(i)*time.Millisecond),
+			models.LifetimePerTest,
+		)
+		m.TestModeInfo.IsFiltered = true
+		own = append(own, m)
+	}
+	bg := make([]*models.Mock, 0, 300)
+	for i := 0; i < 300; i++ {
+		m := mkFinalReviewBinMock(
+			fmt.Sprintf("bg-order-%03d", i),
+			mkTDSOrderSelect("order-1500001", 0x00),
+			[]byte("own-order-1500001"),
+			recTS.Add(22*time.Second+time.Duration(i)*time.Millisecond),
+			models.LifetimePerTest,
+		)
+		m.TestModeInfo.IsFiltered = false
+		m.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
+		bg = append(bg, m)
+	}
+	bgNames := make([]string, len(bg))
+	for i, m := range bg {
+		bgNames[i] = m.Name
+	}
+
+	mm := proxy.NewMockManager(nil, nil, logger)
+	t.Cleanup(mm.Close)
+	mm.SetExactMatching(true)
+	mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+	seedGenericPauseSchedule(mm, recTS, []time.Duration{10 * time.Second, 30 * time.Second}, 10*time.Second)
+	seedRecordedAllForTest(mm, append(append([]*models.Mock{}, own...), bg...))
+	mm.SetMocksWithWindow(own, bg, models.BaseTime, recTS.Add(time.Hour))
+	mm.ServeExactTest("test-2", own)
+	mm.ServeExactPool("after-test-1", bgNames)
+	cdb := &countingSessionMocksDB{MockManager: mm}
+
+	const callers = 200
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan string, callers)
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			live := mkTDSOrderSelect(fmt.Sprintf("order-8900%03d", idx), 0x08)
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{live}, cdb)
+			if err != nil || !ok {
+				errs <- fmt.Sprintf("caller %d failed: ok=%v err=%v", idx, ok, err)
+				return
+			}
+			got := decodeGenericRespData(t, resp)
+			if !strings.HasPrefix(got, "own-order-") {
+				errs <- fmt.Sprintf("caller %d unexpected resp %q", idx, got)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for msg := range errs {
+		t.Fatal(msg)
+	}
+	if calls := cdb.getSessionCalls.Load(); calls > 2 {
+		t.Fatalf("expected <= 2 GetSessionMocks calls across %d concurrent open-test callers contending on 5 own mocks, got %d", callers, calls)
 	}
 }
