@@ -3,6 +3,7 @@ package integrations
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -68,7 +69,7 @@ func buildScopeWindowTestIndex(t *testing.T, shape string, n int) (*shapeBucketT
 
 // TestShapeBucket_ScopeChangeClearsStaleMarksBeforeEarlyStop verifies that when
 // the test view (DynamicScopeKey) changes, stale spent marks from an earlier
-// test are cleared and rewound ONCE before claiming — so a recording freed in
+// test are cleared and rewound ONCE before claiming -- so a recording freed in
 // test 2 behind 3+ old marks is offered immediately even when tryClaim stops
 // early (before end-of-scan reconciliation), while repeated claims within the
 // SAME scope stay O(1) without clearing or walking spent prefixes.
@@ -152,7 +153,7 @@ func TestShapeBucket_ScopeChangeClearsStaleMarksBeforeEarlyStop(t *testing.T) {
 // TestShapeBucket_MaxLooksRechecksInFlightBeforeWindowEnded verifies that when
 // MaxLooks is reached while another caller is merely comparing a recording, the
 // index waits on and re-checks the passed-over in-flight recording before
-// returning ShapeBucketClaimOutcomeWindowEnded — winning it when it fits and
+// returning ShapeBucketClaimOutcomeWindowEnded -- winning it when it fits and
 // returning WindowEnded (never NoCandidates/AllSpent/Stopped) when none fits.
 func TestShapeBucket_MaxLooksRechecksInFlightBeforeWindowEnded(t *testing.T) {
 	ctx := context.Background()
@@ -301,7 +302,7 @@ func TestShapeBucket_MaxLooksConcurrent200CallersOneRecordingPerCaller(t *testin
 						if ri != wantRI {
 							// Brief yield while holding ri in-flight so its true owner
 							// passes over it and must re-check it at window end.
-							time.Sleep(100 * time.Microsecond)
+							runtime.Gosched()
 							return ShapeBucketClaimSkipCaller, nil
 						}
 						mu.Lock()
@@ -589,5 +590,165 @@ func TestShapeBucket_RepeatableReadUsesCachedFirstUnspentPos(t *testing.T) {
 		})
 	if err != nil || !rNew.Won || rNew.RecIdx != 0 {
 		t.Fatalf("new scope repeatable read must win rec 0, got %+v err=%v", rNew, err)
+	}
+}
+
+// TestShapeBucket_RepeatableReadNilIsSpentIgnoresSpentMarks verifies that when
+// RepeatableRead is true and isSpent is nil, spent marks written by prior
+// consuming claims are never skipped and never cause AllSpent.
+func TestShapeBucket_RepeatableReadNilIsSpentIgnoresSpentMarks(t *testing.T) {
+	ctx := context.Background()
+	const n = 40
+	_, idx, live, opts, bsig := buildScopeWindowTestIndex(t, "repeatable-nil-isspent", n)
+
+	// Consume rec 0..9 via non-repeatable claims, setting spentBits for 0..9.
+	for want := uint32(0); want < 10; want++ {
+		r, err := idx.ClaimNextOrderedDetailed(ctx, bsig, live, opts, ShapeBucketClaimOpts{}, nil,
+			func(_ uint32, _ string, _ ShapeBucketRecMeta) (ShapeBucketClaimStatus, error) {
+				return ShapeBucketClaimWon, nil
+			})
+		if err != nil || !r.Won || r.RecIdx != want {
+			t.Fatalf("setup consume %d: got %+v err=%v", want, r, err)
+		}
+	}
+
+	// RepeatableRead with isSpent == nil must still start at rec 0 and win rec 0.
+	rRep, err := idx.ClaimNextOrderedDetailed(ctx, bsig, live, opts, ShapeBucketClaimOpts{RepeatableRead: true}, nil,
+		func(_ uint32, _ string, _ ShapeBucketRecMeta) (ShapeBucketClaimStatus, error) {
+			return ShapeBucketClaimWonKeepUnspent, nil
+		})
+	if err != nil || !rRep.Won || rRep.RecIdx != 0 || rRep.Outcome != ShapeBucketClaimOutcomeWon {
+		t.Fatalf("RepeatableRead with isSpent==nil must win rec 0, got %+v err=%v", rRep, err)
+	}
+}
+
+// TestShapeBucket_MaxLooksWaitAndRecheckCountsTowardWindow verifies that when
+// passed-over in-flight recordings in tier 0 are re-checked via waitAndRecheck
+// and return SkipCaller, those looks count toward MaxLooks so ClaimNextOrderedDetailed
+// returns WindowEnded without spilling into lower-ranked tiers.
+func TestShapeBucket_MaxLooksWaitAndRecheckCountsTowardWindow(t *testing.T) {
+	ctx := context.Background()
+	recTS := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	nowTS := recTS.Add(24 * time.Hour)
+
+	const tier0Count = 4
+	const tier1Count = 40
+	total := tier0Count + tier1Count
+	mocks := make([]*models.Mock, total)
+	for i := 0; i < total; i++ {
+		mocks[i] = makeTestRecMock(fmt.Sprintf("mlw-%03d", i), recTS.Add(time.Duration(i)*time.Millisecond), map[string]string{
+			"tenant": "acme",
+			"day":    "2026-12-27",
+		})
+	}
+	db := newShapeBucketTestDB(mocks)
+	idx, _, err := GetOrBuildShapeBucketIndex(ctx, db, ShapeBucketConfig{
+		Kind:    models.HTTP,
+		IsWrite: true,
+		Shape:   "maxlooks-waitandrecheck-no-tier-spill",
+		Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
+			for _, m := range mocks {
+				if !visit(m) {
+					break
+				}
+			}
+			return nil
+		},
+		Extract: func(m *models.Mock) ShapeBucketExtracted {
+			// Recs 0..3 match LoginHash 1 (tier 0); recs 4..43 have LoginHash 2 (tier 1).
+			lh := uint64(2)
+			var idxNum int
+			_, _ = fmt.Sscanf(m.Name, "mlw-%d", &idxNum)
+			if idxNum < tier0Count {
+				lh = 1
+			}
+			return ShapeBucketExtracted{
+				Slots: []ShapeBucketSlot{
+					{FieldName: "tenant", Value: m.Spec.Metadata["tenant"]},
+					{FieldName: "extra", Value: m.Name, Class: ShapeBucketSlotUnsafe},
+					{FieldName: "day", Value: m.Spec.Metadata["day"], Class: ShapeBucketSlotDate},
+				},
+				AnswerHasData: true,
+				Flags:         ShapeBucketRecOutside,
+				LoginHash:     lh,
+			}
+		},
+	})
+	if err != nil || !idx.Complete {
+		t.Fatalf("build failed: %v", err)
+	}
+	opts := ShapeBucketQueryOpts{
+		Now:         nowTS,
+		AppZone:     time.UTC,
+		LoginHash:   1,
+		CurPause:    1,
+		HasCurPause: true,
+	}
+	live := []ShapeBucketSlot{
+		{FieldName: "tenant", Value: "acme"},
+		{FieldName: "extra", Value: "live", Class: ShapeBucketSlotUnsafe},
+		{FieldName: "day", Value: "2026-12-28", Class: ShapeBucketSlotDate},
+	}
+	q := idx.Query(live, opts)
+	if !q.GiantBucket {
+		t.Fatalf("expected GiantBucket, got %+v", q)
+	}
+
+	// Hold all 4 tier-0 recordings (0..3) in-flight across 4 holder goroutines.
+	var entered sync.WaitGroup
+	entered.Add(tier0Count)
+	releaseHolders := make(chan struct{})
+	var holdersDone sync.WaitGroup
+	for h := 0; h < tier0Count; h++ {
+		holdersDone.Add(1)
+		go func() {
+			defer holdersDone.Done()
+			var doneOnce sync.Once
+			_, _ = idx.ClaimNextOrderedDetailed(ctx, q.BucketSig, live, opts, ShapeBucketClaimOpts{MaxLooks: 1}, nil,
+				func(ri uint32, _ string, _ ShapeBucketRecMeta) (ShapeBucketClaimStatus, error) {
+					if ri < tier0Count {
+						doneOnce.Do(entered.Done)
+						<-releaseHolders
+						return ShapeBucketClaimStop, nil
+					}
+					return ShapeBucketClaimStop, nil
+				})
+		}()
+	}
+	entered.Wait()
+
+	// Caller enters with MaxLooks=4 while all 4 tier-0 recs are in-flight.
+	// Release holders shortly after caller enters waitAndRecheck via a goroutine
+	// triggered once all 4 are held; waitAndRecheck evaluates 0..3 as SkipCaller
+	// (4 looks == MaxLooks) and must return WindowEnded WITHOUT entering tier 1.
+	var tier1Visited atomic.Bool
+	var tier0Rechecked atomic.Int64
+	go func() {
+		// Wait until caller has entered waitSignal before releasing holders.
+		for i := 0; i < 64; i++ {
+			runtime.Gosched()
+		}
+		close(releaseHolders)
+	}()
+
+	res, err := idx.ClaimNextOrderedDetailed(ctx, q.BucketSig, live, opts, ShapeBucketClaimOpts{MaxLooks: tier0Count}, nil,
+		func(ri uint32, _ string, _ ShapeBucketRecMeta) (ShapeBucketClaimStatus, error) {
+			if ri >= tier0Count {
+				tier1Visited.Store(true)
+			} else {
+				tier0Rechecked.Add(1)
+			}
+			return ShapeBucketClaimSkipCaller, nil
+		})
+	holdersDone.Wait()
+
+	if err != nil || res.Won || res.Outcome != ShapeBucketClaimOutcomeWindowEnded {
+		t.Fatalf("expected WindowEnded after 4 in-flight tier-0 SkipCallers, got %+v err=%v", res, err)
+	}
+	if tier1Visited.Load() {
+		t.Fatalf("waitAndRecheck skips spilled into tier 1 past MaxLooks=%d", tier0Count)
+	}
+	if got := tier0Rechecked.Load(); got != tier0Count {
+		t.Fatalf("expected all %d tier-0 in-flight recs to be re-checked, got %d", tier0Count, got)
 	}
 }
