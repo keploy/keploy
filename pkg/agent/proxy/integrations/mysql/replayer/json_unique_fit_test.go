@@ -617,3 +617,97 @@ func TestMySQLValueHasClockDistanceMismatch_Strict60sExplicitAndNaive(t *testing
 		}
 	})
 }
+
+type keptExactJSONTestDb struct {
+	*exactMatchingOnlyMySQLDb
+	kept map[any]any
+}
+
+func (k *keptExactJSONTestDb) Keep(slot any, mk func() any) (any, bool) {
+	if k.kept == nil {
+		k.kept = make(map[any]any)
+	}
+	if v, ok := k.kept[slot]; ok {
+		return v, true
+	}
+	v := mk()
+	k.kept[slot] = v
+	return v, true
+}
+
+func TestMySQL_ReadvEvalTier_UnservedFirstBoundedEvals(t *testing.T) {
+	liveNow := time.Now().UTC().Truncate(time.Second)
+	baseRec := liveNow.Add(-24 * time.Hour)
+	cands := make([]*models.Mock, 512)
+	for i := range cands {
+		ts := baseRec.Add(time.Duration(i) * 25 * time.Millisecond)
+		q := fmt.Sprintf(
+			"SELECT CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%%H:%%i:%%s.%%f')) FROM price WHERE item = 'desk-3' AND since < '%s'",
+			ts.Format("2006-01-02 15:04:05.000"),
+		)
+		m := &models.Mock{
+			Name: fmt.Sprintf("readv-%03d", i),
+			Kind: models.MySQL,
+			Spec: models.MockSpec{
+				ReqTimestampMock: ts,
+				MySQLRequests:    []mysql.Request{comQueryReq(q)},
+				MySQLResponses:   []mysql.Response{{PacketBundle: mysql.PacketBundle{Header: &mysql.PacketInfo{Type: "TextResultSet"}}}},
+			},
+		}
+		m.TestModeInfo.Lifetime = models.LifetimePerTest
+		m.TestModeInfo.IsFiltered = true
+		cands[i] = m
+	}
+
+	mm := &keptExactJSONTestDb{exactMatchingOnlyMySQLDb: newExactJSONTestDb(cands, liveNow)}
+	for i := 0; i < 400; i++ {
+		markMySQLMockServedInReplay(mm, cands[i], false, true, false)
+	}
+
+	liveTS := liveNow.Add(5 * time.Second).Format("2006-01-02 15:04:05.000")
+	liveSQL := fmt.Sprintf(
+		"SELECT CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%%H:%%i:%%s.%%f')) FROM price WHERE item = 'desk-3' AND since < '%s'",
+		liveTS,
+	)
+	liveReq := comQueryReq(liveSQL)
+	gate := newStrictGate(nil, zap.NewNop(), comQuery, &liveReq.PacketBundle, -1, liveSQL, nil)
+
+	// 400 mocks already served, 112 unserved: must pick readv-400 (first unserved
+	// in recorded order) in O(1) evaluations rather than re-evaluating all 400
+	// already-served recordings first.
+	verdicts := make(map[*models.Mock]gateVerdict)
+	pick := pickExcusedMySQLMockWithOpts(context.Background(), zap.NewNop(), mm, gate, &verdicts, nil, cands, nil, liveSQL, liveReq, false, false)
+	if pick.mock == nil || pick.mock.Name != "readv-400" {
+		t.Fatalf("expected first unserved readv-400, got %v", pick.mock)
+	}
+	if len(verdicts) > 2 {
+		t.Fatalf("evalTier must skip already-served readv prefix in O(1): evaluated %d mocks (want <= 2)", len(verdicts))
+	}
+
+	// Mark the remaining 112 mocks served too: all 512 served must wrap cleanly
+	// to readv-0 (first recorded) in O(1) evaluations rather than scanning all 512.
+	for i := 400; i < len(cands); i++ {
+		markMySQLMockServedInReplay(mm, cands[i], false, true, false)
+	}
+	verdictsAllServed := make(map[*models.Mock]gateVerdict)
+	pickAll := pickExcusedMySQLMockWithOpts(context.Background(), zap.NewNop(), mm, gate, &verdictsAllServed, nil, cands, nil, liveSQL, liveReq, false, false)
+	if pickAll.mock == nil || pickAll.mock.Name != "readv-000" {
+		t.Fatalf("all-served wrap: expected readv-000, got %v", pickAll.mock)
+	}
+	if len(verdictsAllServed) > 2 {
+		t.Fatalf("all-served wrap must stop in O(1): evaluated %d mocks (want <= 2)", len(verdictsAllServed))
+	}
+
+	// Never-recorded business key (item='nonexistent') must still be refused (zero refusal change).
+	badSQL := fmt.Sprintf(
+		"SELECT CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%%H:%%i:%%s.%%f')) FROM price WHERE item = 'nonexistent' AND since < '%s'",
+		liveTS,
+	)
+	badReq := comQueryReq(badSQL)
+	badGate := newStrictGate(nil, zap.NewNop(), comQuery, &badReq.PacketBundle, -1, badSQL, nil)
+	badVerdicts := make(map[*models.Mock]gateVerdict)
+	badPick := pickExcusedMySQLMockWithOpts(context.Background(), zap.NewNop(), mm, badGate, &badVerdicts, nil, cands, nil, badSQL, badReq, false, false)
+	if badPick.mock != nil {
+		t.Fatalf("never-recorded item=nonexistent must be refused, got %s", badPick.mock.Name)
+	}
+}

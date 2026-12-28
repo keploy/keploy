@@ -783,7 +783,7 @@ func mysqlClassifyOutsideSlotDiff(
 	slotVaries func() bool,
 ) (integrations.OutsideWriteDiff, bool) {
 	if mysqlMockSlotMarkedNoiseWithVal(m, isQuery, slotIdx, rv, lv) ||
-		(!integrations.IsLockNameField(colName) && mysqlShapeSlotMarkedNoise(mockDb, m, isQuery, slotIdx)) {
+		(isWrite && !integrations.IsLockNameField(colName) && mysqlShapeSlotMarkedNoise(mockDb, m, isQuery, slotIdx)) {
 		return integrations.OutsideWriteDiff{MarkedOrMasked: true}, true
 	}
 	if mysqlOutsideSlotIsListOrderOnly(ctx, rv, lv) {

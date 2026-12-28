@@ -3890,6 +3890,15 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			}
 		}
 	}
+	cmdIsWriteChecked := false
+	cmdIsWriteCached := false
+	cmdIsWrite := func() bool {
+		if !cmdIsWriteChecked {
+			cmdIsWriteCached = mysqlCommandIsWrite(req, decodeCtx)
+			cmdIsWriteChecked = true
+		}
+		return cmdIsWriteCached
+	}
 	for !giantExactPicked {
 		// Per-pass waiting and score-ranking state: scoped inside the loop so
 		// a full-scan retry always starts clean by construction.
@@ -3923,7 +3932,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 		// login's recording. For a WRITE step 3 does not exist, so the other
 		// login's unused own recording is served with one notice before refusal.
 		readOwnRepeatBeforeOtherAuth := func(cand *models.Mock) (*mysql.Response, bool) {
-			if !exactServing || outside || opts.probed != nil || cand == nil || mysqlCommandIsWrite(req, decodeCtx) {
+			if !exactServing || outside || opts.probed != nil || cand == nil || cmdIsWrite() {
 				return nil, false
 			}
 			if !mysqlOwnAuthIsOtherKnown(mockDb, cand, decodeCtx) {
@@ -3963,7 +3972,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			if req.Header.Type == sCOM_STMT_EXEC {
 				slSQL = liveStmtQuery
 			}
-			slIsWriteCmd = mysqlCommandIsWrite(req, decodeCtx)
+			slIsWriteCmd = cmdIsWrite()
 			if opts.outsideSecondLookEval != nil && *opts.outsideSecondLookEval != nil &&
 				(*opts.outsideSecondLookEval).isWrite == slIsWriteCmd &&
 				(*opts.outsideSecondLookEval).liveSQL == slSQL {
@@ -3978,7 +3987,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 		outsideUsedWriteSkip := outside && rawExactServing && !integrations.MockReplaySession(mockDb) &&
 			!isMySQLOutsideStrictBypassed(mockDb) &&
 			(req.Header.Type == sCOM_QUERY || req.Header.Type == sCOM_STMT_EXEC) &&
-			mysqlCommandIsWrite(req, decodeCtx)
+			cmdIsWrite()
 		for mock := range iterCandidates {
 			if opts.examined != nil {
 				*opts.examined++
@@ -4363,7 +4372,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 										}
 									}
 								}
-								if !outside && mysqlCommandIsWrite(req, decodeCtx) &&
+								if !outside && cmdIsWrite() &&
 									!mysqlChangedWriteAllowedBySharedGuard(mockDb, mock, true) {
 									continue
 								}
@@ -4436,7 +4445,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 							// keep the first noise-admitted recording only as a
 							// fallback if leaf-judged ranking yields no pick.
 							if sameStatementOnly && !opts.exactOnly && !usedMask && !isMySQLLearnRound(ctx) {
-								if !outside && mysqlCommandIsWrite(req, decodeCtx) &&
+								if !outside && cmdIsWrite() &&
 									!mysqlChangedWriteAllowedBySharedGuard(mockDb, mock, true) {
 									continue
 								}
@@ -4451,7 +4460,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 								}
 								continue
 							}
-							if !outside && mysqlCommandIsWrite(req, decodeCtx) &&
+							if !outside && cmdIsWrite() &&
 								!mysqlChangedWriteAllowedBySharedGuard(mockDb, mock, true) {
 								continue
 							}
@@ -4530,7 +4539,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 								outsideWriteQueryCandsCapped = true
 							}
 						} else if (sameStatementOnly || (strictExact && outside && !outsideWriteStrict)) && !opts.exactOnly && !isAhead(mock) && sqlCouldDifferInDynamicTable(recordedIdentity, live.identity) {
-							if !outside && mysqlCommandIsWrite(req, decodeCtx) &&
+							if !outside && cmdIsWrite() &&
 								!mysqlChangedWriteAllowedBySharedGuard(mockDb, mock, true) {
 								continue
 							}
@@ -4538,7 +4547,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 								queryLiteralCands = append(queryLiteralCands, mock)
 							}
 						} else if sameStatementOnly && !opts.exactOnly && !isAhead(mock) && sqlCouldDifferInReorderedWriteCols(recordedIdentity, live.identity) {
-							if !outside && mysqlCommandIsWrite(req, decodeCtx) &&
+							if !outside && cmdIsWrite() &&
 								!mysqlChangedWriteAllowedBySharedGuard(mockDb, mock, true) {
 								continue
 							}
@@ -4728,7 +4737,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 						// A match on the parameters alone (the recorded
 						// statement unknown) is weaker: it does not stop the
 						// scan, see paramsOnlyMockWindow.
-						if !outside && ev.usedMask && mysqlCommandIsWrite(req, decodeCtx) &&
+						if !outside && ev.usedMask && cmdIsWrite() &&
 							!mysqlChangedWriteAllowedBySharedGuard(mockDb, mock, true) {
 							continue
 						}
@@ -4757,7 +4766,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 							if opts.exactOnly {
 								continue
 							}
-							if !outside && mysqlCommandIsWrite(req, decodeCtx) &&
+							if !outside && cmdIsWrite() &&
 								!mysqlChangedWriteAllowedBySharedGuard(mockDb, mock, true) {
 								continue
 							}
@@ -5200,7 +5209,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			// recorded EXECUTE statement could match via dynamic table rename
 			// or reordered write columns.
 			((strictExact || opts.outsideSecondLook) && outsideKeyedPass && !giantMySQL && req.Header.Type == sCOM_STMT_EXEC && liveExec.identity != "" &&
-				!outsideSnap.hasUnnamedExec(outsideCache) && (mysqlCandidates > 0 || opts.outsideSecondLook) &&
+				!outsideSnap.hasUnnamedExec(outsideCache) && (mysqlCandidates > 0 || opts.outsideSecondLook || shapeBucketServed != nil || (opts.outsidePauseRefused != nil && *opts.outsidePauseRefused) || (opts.shapeIndexNeverRecorded != nil && *opts.shapeIndexNeverRecorded)) &&
 				!outsideSnap.hasOtherMatchingExecStmt(liveStmtQuery, outsideWriteStrict))
 		if !firstPass || settled {
 			break
@@ -5958,7 +5967,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 					excAppOnly := writeRepeatRefused || knownWrite
 					excCands := orderedCands
 					excLogger := logger
-					allowAppStartOrdinary := outside && isMySQLAtAppStart(mockDb) && !isMySQLLockTableSQL(liveStatement) &&
+					allowAppStartOrdinary := outside && isMySQLAtAppStart(mockDb) && !isMySQLScopedMockReplayWithoutExactView(mockDb) && !isMySQLLockTableSQL(liveStatement) &&
 						(mysqlCommandIsWrite(req, decodeCtx) || !mysqlReqHasUUIDSlot(req, liveStatement))
 					if outside {
 						excOwn = nil
@@ -6895,7 +6904,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 								excAppOnly := writeRepeatRefused || knownWrite
 								excCands := orderedCands
 								excLogger := logger
-								allowAppStartOrdinary := outside && isMySQLAtAppStart(mockDb) && !isMySQLLockTableSQL(liveStmtQuery) &&
+								allowAppStartOrdinary := outside && isMySQLAtAppStart(mockDb) && !isMySQLScopedMockReplayWithoutExactView(mockDb) && !isMySQLLockTableSQL(liveStmtQuery) &&
 									(mysqlCommandIsWrite(req, decodeCtx) || !mysqlReqHasUUIDSlot(req, liveStmtQuery))
 								if outside {
 									excOwn = nil

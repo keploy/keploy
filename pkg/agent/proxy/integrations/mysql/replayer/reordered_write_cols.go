@@ -1633,7 +1633,7 @@ func pickReorderedMySQLWriteMockWithStop(
 	isWrite := liveSQL != "" && !sqlIsReadOnly(liveSQL)
 	isOutsideWrite := isWrite && integrations.IsOutsideTest(mockDb)
 	var spentMemo mysqlSpentClockWriteMemo
-	evalTier := func(wantOwn bool) mysqlExcusedPick {
+	evalTier := func(wantOwn bool) (mysqlExcusedPick, bool) {
 		// Pass 1: walk candidates in recorded order where every value is
 		// strictly equal or (for non-inbound dates) at the exact clock
 		// distance. The earliest unserved fitting recording wins (falling back
@@ -1644,7 +1644,7 @@ func pickReorderedMySQLWriteMockWithStop(
 		var firstServedPass1Pin *dynamicval.ClockZonePin
 		for i, m := range cands {
 			if i&0xff == 0 && ctx != nil && ctx.Err() != nil {
-				return mysqlExcusedPick{}
+				return mysqlExcusedPick{}, false
 			}
 			if m == nil {
 				continue
@@ -1664,12 +1664,12 @@ func pickReorderedMySQLWriteMockWithStop(
 			}
 			candOpts := baseOpts
 			candOpts.ClockZonePin = baseOpts.ClockZonePin.Clone()
-			if matched, _ := reorderedMockMatchesExactOrClockDetail(mockDb, m, gate, reqType, liveSQL, liveCanon, actQuery, actExec, candOpts, !learnRound); matched {
+			if matched, usedClock := reorderedMockMatchesExactOrClockDetail(mockDb, m, gate, reqType, liveSQL, liveCanon, actQuery, actExec, candOpts, !learnRound); matched {
 				if !isMySQLMockServedInReplay(mockDb, m.Name) {
 					if !probed {
 						baseOpts.ClockZonePin.CommitFrom(candOpts.ClockZonePin)
 					}
-					return mysqlExcusedPick{mock: m, verdict: dynamicval.VerdictAppMinted, clockZonePin: candOpts.ClockZonePin}
+					return mysqlExcusedPick{mock: m, verdict: dynamicval.VerdictAppMinted, clockZonePin: candOpts.ClockZonePin}, !usedClock
 				}
 				if !isWrite && firstServedPass1 == nil {
 					firstServedPass1 = m
@@ -1681,7 +1681,7 @@ func pickReorderedMySQLWriteMockWithStop(
 			if !probed {
 				baseOpts.ClockZonePin.CommitFrom(firstServedPass1Pin)
 			}
-			return mysqlExcusedPick{mock: firstServedPass1, verdict: dynamicval.VerdictAppMinted, clockZonePin: firstServedPass1Pin}
+			return mysqlExcusedPick{mock: firstServedPass1, verdict: dynamicval.VerdictAppMinted, clockZonePin: firstServedPass1Pin}, false
 		}
 
 		var firstApp *models.Mock
@@ -1698,7 +1698,7 @@ func pickReorderedMySQLWriteMockWithStop(
 		seenPtr := make(map[*models.Mock]struct{}, min(len(tierCands), 16))
 		for _, m := range tierCands {
 			if ctx != nil && ctx.Err() != nil {
-				return mysqlExcusedPick{}
+				return mysqlExcusedPick{}, false
 			}
 			if m == nil {
 				continue
@@ -1809,7 +1809,7 @@ func pickReorderedMySQLWriteMockWithStop(
 					unclearPath:   unclearPath,
 					unclearReason: unclearReason,
 					clockZonePin:  firstUnclearPin,
-				}
+				}, false
 			}
 			if !probed {
 				baseOpts.ClockZonePin.CommitFrom(firstAppPin)
@@ -1817,7 +1817,7 @@ func pickReorderedMySQLWriteMockWithStop(
 			if firstAppMasked && !probed {
 				noteMySQLMaskedServe(logger, mockDb, firstApp.Name)
 			}
-			return mysqlExcusedPick{mock: firstApp, verdict: dynamicval.VerdictAppMinted, masked: firstAppMasked, clockZonePin: firstAppPin}
+			return mysqlExcusedPick{mock: firstApp, verdict: dynamicval.VerdictAppMinted, masked: firstAppMasked, clockZonePin: firstAppPin}, !firstAppMasked && firstAppRank.diffLeaves == 0
 		}
 		if firstUnclear != nil {
 			if !probed {
@@ -1837,12 +1837,12 @@ func pickReorderedMySQLWriteMockWithStop(
 				unclearPath:   unclearPath,
 				unclearReason: unclearReason,
 				clockZonePin:  firstUnclearPin,
-			}
+			}, false
 		}
-		return mysqlExcusedPick{}
+		return mysqlExcusedPick{}, false
 	}
 
-	if pick := evalTier(true); pick.mock != nil {
+	if pick, _ := evalTier(true); pick.mock != nil {
 		if !probed && pick.verdict == dynamicval.VerdictAppMinted && mysqlMockIsOutsideTest(mockDb, pick.mock, true) {
 			noticeMySQLDynamicLookAlikeOnce(logger, mockDb, shape)
 			pick.lookAlike = true
@@ -1852,7 +1852,8 @@ func pickReorderedMySQLWriteMockWithStop(
 	if appMadeOrOrderOnly {
 		return mysqlExcusedPick{}
 	}
-	if isWrite && mysqlIsInOpenTest(mockDb) {
+	pick, exactOrderOnly := evalTier(false)
+	if pick.mock != nil && isWrite && mysqlIsInOpenTest(mockDb) && !exactOrderOnly {
 		outsidePureOK := 0
 		for _, m := range cands {
 			if m != nil && (testsOwn == nil || !testsOwn(m)) {
@@ -1867,9 +1868,6 @@ func pickReorderedMySQLWriteMockWithStop(
 		if outsidePureOK < 2 {
 			return mysqlExcusedPick{}
 		}
-	}
-	pick := evalTier(false)
-	if pick.mock != nil && isWrite && mysqlIsInOpenTest(mockDb) {
 		if _, ok := mysqlPureOKReceipt(pick.mock); !ok {
 			return mysqlExcusedPick{}
 		}

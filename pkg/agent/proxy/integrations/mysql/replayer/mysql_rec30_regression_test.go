@@ -7,6 +7,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -503,4 +505,128 @@ func TestMySQL_OpenTest_SpentReusableWriteAndReorderedOwnMock(t *testing.T) {
 			t.Fatalf("expected own reordered mock LastInsertID=42, got %#v", resp.Message)
 		}
 	})
+}
+
+// TestMySQL_Rec30RealBytes_Readv200CallersWhileTestWindowOpens exercises the
+// exact edge boundary where 200 concurrent readv callers fire across the test
+// window opening and closing transitions (start -> open test 1 -> gap -> open
+// test 2 -> gap), verifying zero wrong refusals under -race while keeping
+// never-recorded keys refused.
+func TestMySQL_Rec30RealBytes_Readv200CallersWhileTestWindowOpens(t *testing.T) {
+	mocks := loadRec30SampleMocks(t)
+	liveClock := time.Date(2026, 12, 28, 13, 1, 52, 0, time.UTC)
+	t1Start := time.Date(2026, 12, 27, 13, 1, 51, 56590719, time.UTC)
+	t1End := time.Date(2026, 12, 27, 13, 1, 51, 210145621, time.UTC)
+	t2Start := time.Date(2026, 12, 27, 13, 1, 53, 221000000, time.UTC)
+	t2End := time.Date(2026, 12, 27, 13, 1, 53, 372000000, time.UTC)
+
+	var (
+		ownT1      []*models.Mock
+		allPerTest []*models.Mock
+		outNames   []string
+		conns      []*models.Mock
+	)
+	for _, m := range mocks {
+		if m.TestModeInfo.Lifetime == models.LifetimeConnection {
+			conns = append(conns, m)
+			continue
+		}
+		allPerTest = append(allPerTest, m)
+		ts := m.Spec.ReqTimestampMock
+		if !ts.Before(t1Start) && !ts.After(t1End) {
+			ownT1 = append(ownT1, m)
+		} else {
+			outNames = append(outNames, m.Name)
+		}
+	}
+
+	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SetExactMatching(true)
+	mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveClock, true })
+	mm.SeedRecordedWindows([]models.TestWindow{
+		{TestCase: "get-t-by-id-1", Start: t1Start, End: t1End},
+		{TestCase: "get-t-by-id-2", Start: t2Start, End: t2End},
+	})
+	mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+		for _, m := range allPerTest {
+			mc := m
+			if !visit(mc.Name, func() (*models.Mock, error) { return mc, nil }) {
+				return nil
+			}
+		}
+		return nil
+	})
+	mm.SetMocksWithWindow(allPerTest, conns, models.BaseTime, t2End.Add(time.Hour))
+	ks := dynamicval.NewKnownSet()
+	ks.Freeze()
+	mm.SetInboundOrigin(ks, false)
+	mm.ServeExactWorker(outNames)
+
+	ctx := context.Background()
+	const workers = 200
+	var (
+		answered  atomic.Int64
+		refused   atomic.Int64
+		firstMiss atomic.Value
+		ready     sync.WaitGroup
+		goCh      = make(chan struct{})
+		done      sync.WaitGroup
+	)
+	ready.Add(workers)
+	done.Add(workers)
+
+	for i := 0; i < workers; i++ {
+		id := i
+		go func() {
+			defer done.Done()
+			ready.Done()
+			<-goCh
+			for iter := 0; iter < 2; iter++ {
+				ts := time.Date(2026, 12, 27, 13, 2, 21, (id*2+iter)*1000000, time.UTC).Format("2006-01-02 15:04:05.000")
+				q := fmt.Sprintf(
+					"SELECT CONCAT(v, ' recorded ', DATE_FORMAT(SYSDATE(3), '%%H:%%i:%%s.%%f')) FROM price WHERE item = 'desk-3' AND since < '%s'",
+					ts,
+				)
+				req, dc := mkPauseQueryLive(q)
+				dc.Database = "shop"
+				resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+				if err != nil || !ok || resp == nil {
+					refused.Add(1)
+					firstMiss.CompareAndSwap(nil, fmt.Sprintf("worker=%d iter=%d err=%v miss=%s", id, iter, err, miss))
+					continue
+				}
+				answered.Add(1)
+			}
+		}()
+	}
+
+	ready.Wait()
+	close(goCh)
+	// Transition across start -> open test 1 -> gap -> open test 2 -> gap
+	// while all 200 concurrent callers are in flight.
+	time.Sleep(1 * time.Millisecond)
+	mm.ServeExactTest("get-t-by-id-1", ownT1)
+	time.Sleep(2 * time.Millisecond)
+	mm.ReleaseExactTest("get-t-by-id-1", time.Time{})
+	time.Sleep(1 * time.Millisecond)
+	mm.ServeExactTest("get-t-by-id-2", nil)
+	time.Sleep(2 * time.Millisecond)
+	mm.ReleaseExactTest("get-t-by-id-2", time.Time{})
+	done.Wait()
+
+	if ref := refused.Load(); ref != 0 {
+		t.Fatalf("200 concurrent readv callers across test window open/close had %d refusals (answered=%d, first=%v)", ref, answered.Load(), firstMiss.Load())
+	}
+	if ans := answered.Load(); ans != workers*2 {
+		t.Fatalf("expected %d answered calls, got %d", workers*2, ans)
+	}
+
+	// Never-recorded lock key (name='job9') must still be refused with test open.
+	mm.ServeExactTest("get-t-by-id-1", ownT1)
+	badReq, badDC := mkPauseQueryLive("UPDATE shedlock SET lock_until = '2026-12-27 13:03:21.500', locked_at = '2026-12-27 13:02:21.500', locked_by = 'shop-7d9f6c5b8-x2k4q' WHERE name = 'job9'")
+	badDC.Database = "shop"
+	if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), badReq, mm, badDC); err != nil || ok {
+		t.Fatalf("never-recorded lock name=job9 must be refused while test is open: ok=%v err=%v", ok, err)
+	}
 }
