@@ -44,25 +44,25 @@ func opWithResponse(resp models.Schema) *models.Operation {
 }
 
 // classify mirrors the trichotomy in consumer.ValidateMockAgainstTests: a mock
-// is PASSED at exactly 1.0, FAILED above 0, and MISSED at 0 - and the gate in
-// scoresForMocks only ever records a score that is both passing and strictly
-// better than the current one, so anything it rejects leaves the mock at its
-// initial 0.0 and it prints as MISSED.
+// is PASSED at exactly 1.0, FAILED at every score from 0 up to but not
+// including 1.0, and MISSED below 0 - the matcher's NOTCANDIDATE sentinel,
+// which scoresForMocks also seeds every mock with. A score of 0 is a real
+// verdict: the test reached the mock's endpoint but shares none of the
+// response fields the mock requires.
 //
 // The product's trichotomy is not total: a NaN matches none of its three
 // branches. This helper is total on purpose, so a score that falls through
 // every branch is reported as "unclassified" instead of quietly vanishing.
-func classify(score float64, pass bool) string {
-	if !pass || !(score > 0.0) {
-		// Includes NaN, which loses every comparison.
-		return "missed"
-	}
+func classify(score float64) string {
 	switch {
+	case score < 0:
+		return "missed"
 	case score == 1.0:
 		return "passed"
-	case score > 0.0 && score < 1.0:
+	case score >= 0:
 		return "failed"
 	default:
+		// NaN loses every comparison, so it reaches none of the branches above.
 		return "unclassified"
 	}
 }
@@ -112,16 +112,20 @@ func TestMatch_ScoreIsAlwaysFinite(t *testing.T) {
 			wantScore: 0.5, wantClass: "failed",
 		},
 		{
-			name:      "array root with disjoint item fields",
-			mock:      arraySchema(objectSchema(map[string]string{"id": "integer"})),
-			test:      arraySchema(objectSchema(map[string]string{"name": "string"})),
-			wantScore: 0, wantClass: "missed",
+			name: "array root with disjoint item fields",
+			mock: arraySchema(objectSchema(map[string]string{"id": "integer"})),
+			test: arraySchema(objectSchema(map[string]string{"name": "string"})),
+			// A candidate that reached the endpoint but shares no item field:
+			// 0 is a FAILED contract check, not an uncovered mock.
+			wantScore: 0, wantClass: "failed",
 		},
 		{
-			name:      "array of integer vs array of string",
-			mock:      arraySchema(scalarSchema("integer")),
-			test:      arraySchema(scalarSchema("string")),
-			wantScore: 0, wantClass: "missed",
+			name: "array of integer vs array of string",
+			mock: arraySchema(scalarSchema("integer")),
+			test: arraySchema(scalarSchema("string")),
+			// Same shape, wrong element type: the test contradicts the mock,
+			// so this is a FAILED check at score 0.
+			wantScore: 0, wantClass: "failed",
 		},
 		{
 			name: "array of integer vs array of number across keploy versions",
@@ -156,22 +160,26 @@ func TestMatch_ScoreIsAlwaysFinite(t *testing.T) {
 			mock: objectSchema(map[string]string{"id": "integer"}),
 			test: arraySchema(objectSchema(map[string]string{"id": "integer"})),
 			// This one used to score 1.0 and report PASSED - a false green. The
-			// two schemas are not the same response shape.
-			wantScore: 0, wantClass: "missed",
+			// two schemas are not the same response shape, so it now scores 0:
+			// the test reached the mock's endpoint and failed the check.
+			wantScore: 0, wantClass: "failed",
 		},
 		{
-			name:      "array mock vs object test",
-			mock:      arraySchema(objectSchema(map[string]string{"id": "integer"})),
-			test:      objectSchema(map[string]string{"id": "integer"}),
-			wantScore: 0, wantClass: "missed",
+			name: "array mock vs object test",
+			mock: arraySchema(objectSchema(map[string]string{"id": "integer"})),
+			test: objectSchema(map[string]string{"id": "integer"}),
+			// Shape mismatch with the test on the endpoint: FAILED at 0, not
+			// missed.
+			wantScore: 0, wantClass: "failed",
 		},
 		{
 			name: "object mock vs test with no response body",
 			mock: objectSchema(map[string]string{"id": "integer"}),
 			test: models.Schema{},
 			// Also a false green before: a JSON mock scored 1.0 against a test
-			// that returned no body at all.
-			wantScore: 0, wantClass: "missed",
+			// that returned no body at all. The test was a candidate, so the
+			// contradiction is a FAILED check.
+			wantScore: 0, wantClass: "failed",
 		},
 		{
 			name:      "object roots still score as they always did",
@@ -196,7 +204,7 @@ func TestMatch_ScoreIsAlwaysFinite(t *testing.T) {
 			if got != tt.wantScore {
 				t.Errorf("score = %v, want %v", got, tt.wantScore)
 			}
-			if gotClass := classify(got, pass); gotClass != tt.wantClass {
+			if gotClass := classify(got); gotClass != tt.wantClass {
 				t.Errorf("consumer would report %q, want %q (score %v, pass %v)", gotClass, tt.wantClass, got, pass)
 			}
 		})
