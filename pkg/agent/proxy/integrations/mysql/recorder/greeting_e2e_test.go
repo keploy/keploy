@@ -267,6 +267,11 @@ type e2eRelay struct {
 
 	mu    sync.Mutex
 	conns int
+	// how numbers the packets of the streams it records, and plain is for a client
+	// that does not ask for TLS: the whole connection is recorded as one stream.
+	// They are set before the first connection (as).
+	how   numbering
+	plain bool
 	rec   *e2eRecording
 	// rawDelays and decDelays are how late the raw and the decrypted legs of
 	// the next connections reach the recorder, in order; e2eRawLegDelay and
@@ -300,7 +305,7 @@ func startE2ERelay(t *testing.T, serverAddr string, _ int) *e2eRelay {
 	if err != nil {
 		t.Fatalf("relay listen: %v", err)
 	}
-	r := &e2eRelay{addr: ln.Addr().String(), ln: ln}
+	r := &e2eRelay{addr: ln.Addr().String(), ln: ln, how: oneByOne}
 	cert := e2eSelfSignedCert(t)
 	t.Cleanup(func() { _ = ln.Close() })
 	go func() {
@@ -313,6 +318,14 @@ func startE2ERelay(t *testing.T, serverAddr string, _ int) *e2eRelay {
 		}
 	}()
 	return r
+}
+
+// as sets how the relay numbers the packets it records, and whether its clients
+// ask for TLS.
+func (r *e2eRelay) as(how numbering, plain bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.how, r.plain = how, plain
 }
 
 func (r *e2eRelay) connections() int {
@@ -341,6 +354,14 @@ func (r *e2eRelay) serve(t *testing.T, client net.Conn, serverAddr string, cert 
 	// The connection's name on both of its legs, as the capture layer gives
 	// each of a proxyless connection's legs its socket cookie.
 	connKey := fmt.Sprintf("sk:%d", client.RemoteAddr().(*net.TCPAddr).Port)
+	if r.plain {
+		c := &e2eConn{relay: r, connKey: connKey}
+		if rec := r.current(); rec != nil {
+			c.leg = rec.startLeg(connKey, false, 0)
+		}
+		c.relayBoth(client, server)
+		return
+	}
 
 	// Plaintext phase: the greeting, then the client's SSLRequest.
 	greeting, err := e2eReadPacket(server)
@@ -386,10 +407,7 @@ func (r *e2eRelay) serve(t *testing.T, client net.Conn, serverAddr string, cert 
 	}
 
 	c := &e2eConn{relay: r, connKey: connKey, decDelay: decDelay}
-	done := make(chan struct{}, 2)
-	go func() { c.pump(tlsClient, tlsServer, true); done <- struct{}{} }()
-	go func() { c.pump(tlsServer, tlsClient, false); done <- struct{}{} }()
-	<-done
+	c.relayBoth(tlsClient, tlsServer)
 }
 
 // e2eConn is one relayed connection's decrypted stream as the capture layer
@@ -402,6 +420,14 @@ type e2eConn struct {
 	decDelay time.Duration
 	mu       sync.Mutex
 	leg      *e2eLeg
+}
+
+// relayBoth relays the connection until either side of it ends.
+func (c *e2eConn) relayBoth(client, server net.Conn) {
+	done := make(chan struct{}, 2)
+	go func() { c.pump(client, server, true); done <- struct{}{} }()
+	go func() { c.pump(server, client, false); done <- struct{}{} }()
+	<-done
 }
 
 func (c *e2eConn) pump(from, to net.Conn, fromClient bool) {
@@ -418,7 +444,7 @@ func (c *e2eConn) pump(from, to net.Conn, fromClient bool) {
 			c.leg = nil // that recording ended
 		}
 		if c.leg == nil && fromClient && rec != nil {
-			c.leg = rec.decryptedLeg(c.connKey, pkt[3] == 0, c.decDelay)
+			c.leg = rec.startLeg(c.connKey, pkt[3] == 0, c.decDelay)
 		}
 		if c.leg != nil {
 			c.leg.push(fromClient, pkt, at)
@@ -471,7 +497,8 @@ func (rec *e2eRecording) opts(connKey string) models.OutgoingOptions {
 	}
 }
 
-// e2eLeg is one recorder session over a decrypted stream.
+// e2eLeg is one recorder session over a decrypted stream, or over a plain
+// connection (e2eRelay.plain).
 type e2eLeg struct {
 	rec             *e2eRecording
 	connKey         string
@@ -480,7 +507,10 @@ type e2eLeg struct {
 
 	mu       sync.Mutex
 	closed   bool
-	captured uint64 // numbers the chunks pushed, in push order (ConnSeq)
+	captured uint64 // counts the chunks pushed, and copied the server's bytes: they number them (nextSeq)
+	copied   uint32
+	// pushed is how many bytes of each direction went on its stream.
+	pushed   [2]int64
 	clientCh chan fakeconn.Chunk
 	destCh   chan fakeconn.Chunk
 	mocks    chan *models.Mock
@@ -505,9 +535,9 @@ func newE2ELegSession(logger *zap.Logger, opts models.OutgoingOptions, clientCh,
 	}
 }
 
-// decryptedLeg starts a recorder on a connection's decrypted stream, delay
-// late; its packets are buffered meanwhile.
-func (rec *e2eRecording) decryptedLeg(connKey string, joinedMidStream bool, delay time.Duration) *e2eLeg {
+// startLeg starts a recorder on a connection's decrypted stream, or on a plain
+// connection, delay late; its packets are buffered meanwhile.
+func (rec *e2eRecording) startLeg(connKey string, joinedMidStream bool, delay time.Duration) *e2eLeg {
 	l := &e2eLeg{
 		rec:             rec,
 		connKey:         connKey,
@@ -522,7 +552,10 @@ func (rec *e2eRecording) decryptedLeg(connKey string, joinedMidStream bool, dela
 	id := fmt.Sprintf("tls-e2e-%d", len(rec.legs))
 	rec.mu.Unlock()
 	sess := newE2ELegSession(zap.NewNop(), rec.opts(connKey), l.clientCh, l.destCh, l.mocks, id)
-	ctx := context.WithValue(rec.ctx, models.PostTLSModeKey, true)
+	if rec.relay.how != unordered {
+		sess.Order = l.streamedBefore
+	}
+	ctx := context.WithValue(rec.ctx, models.PostTLSModeKey, !rec.relay.plain)
 	ctx = context.WithValue(ctx, models.TLSHandshakeStoreKey, rec.store)
 	rec.wg.Add(2)
 	go func() {
@@ -566,15 +599,38 @@ func (l *e2eLeg) push(fromClient bool, pkt []byte, at time.Time) {
 		ch, dir = l.clientCh, fakeconn.FromClient
 	}
 	select {
-	case ch <- fakeconn.Chunk{Dir: dir, ConnSeq: l.nextSeq(), Bytes: append([]byte(nil), pkt...), ReadAt: at, WrittenAt: at}:
+	case ch <- fakeconn.Chunk{Dir: dir, ConnSeq: l.nextSeq(dir, len(pkt)), Bytes: append([]byte(nil), pkt...), ReadAt: at, WrittenAt: at}:
+		l.pushed[dir] += int64(len(pkt))
 	default:
 		l.err = errors.New("e2e leg buffer full: a packet was dropped")
 	}
 }
 
-// nextSeq numbers the next chunk pushed. Caller holds mu.
-func (l *e2eLeg) nextSeq() uint32 {
+// streamedBefore is the leg's supervisor.Session.Order, which every producer
+// that orders a MySQL connection's chunks sets: push numbers a packet and puts
+// it on its stream at once, so none is ever still on its way.
+func (l *e2eLeg) streamedBefore(dir fakeconn.Direction, _ uint32) (int64, bool, <-chan struct{}) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.pushed[dir], true, nil
+}
+
+// nextSeq numbers the next chunk pushed, n bytes of dir's, as its relay's
+// numbering has it. Caller holds mu.
+func (l *e2eLeg) nextSeq(dir fakeconn.Direction, n int) uint32 {
 	l.captured++
+	if dir == fakeconn.FromDest {
+		l.copied += uint32(n)
+	}
+	switch l.rec.relay.how {
+	case unordered:
+		return 1
+	case byBytes:
+		if dir == fakeconn.FromClient {
+			return l.copied<<1 | 1
+		}
+		return l.copied << 1
+	}
 	return fakeconn.ConnSeqOf(l.captured)
 }
 

@@ -113,6 +113,16 @@ func RecordV2(ctx context.Context, logger *zap.Logger, sess *supervisor.Session)
 		postTLS = true
 	}
 
+	// The count of the server's bytes starts with the handshake, so that it can
+	// be proven before the first command (connLossTracker.startCommands).
+	connLoss := newConnLossTracker()
+	sess.ClientStream.OnChunk(connLoss.observe)
+	sess.DestStream.OnChunk(connLoss.observe)
+	defer func() {
+		sess.ClientStream.OnChunk(nil)
+		sess.DestStream.OnChunk(nil)
+	}()
+
 	var handshake v2HandshakeResult
 	var err error
 	if postTLS {
@@ -188,7 +198,8 @@ func RecordV2(ctx context.Context, logger *zap.Logger, sess *supervisor.Session)
 		return nil
 	}
 
-	if err := handleCommandsV2(ctx, logger, sess, decodeCtx, clientKeyNetConn, handshake.firstCmd, handshake.firstCmdRespSeq, handshake.resTimestamp); err != nil {
+	connLoss.startCommands()
+	if err := handleCommandsV2(ctx, logger, sess, connLoss, decodeCtx, clientKeyNetConn, handshake.firstCmd, handshake.firstCmdRespSeq, handshake.resTimestamp); err != nil {
 		if errors.Is(err, io.EOF) || errors.Is(err, fakeconn.ErrClosed) {
 			return nil
 		}
@@ -1653,8 +1664,10 @@ func buildClientTLSConfigV2(_ *supervisor.Session) *tls.Config {
 // no-response mocks after it, until the next response settles the framing
 // (heldPrepare); the client is read on meanwhile.
 //
-// Exits cleanly on io.EOF / fakeconn.ErrClosed from either stream. It loses
-// the framing of an exchange the moment it can no longer tell where the
+// Exits cleanly on io.EOF / fakeconn.ErrClosed from either stream, unless an
+// exchange is still held whose order the end of the client's stream does not
+// prove (clientHasCommandBefore): that one is left out, with ErrFramingLost. It
+// loses the framing of an exchange the moment it can no longer tell where the
 // connection's packets begin and end: a response packet out of sequence, a
 // response head, definition or row that does not decode, or a command whose
 // response it cannot size. Each of those used to be skipped, which left the
@@ -1665,8 +1678,8 @@ func buildClientTLSConfigV2(_ *supervisor.Session) *tls.Config {
 // client's own stream, cannot be realigned: it exits with ErrFramingLost.
 //
 // handshakeEnd is when the handshake's last packet arrived: the first command
-// was sent after it.
-func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.Session, decodeCtx *wire.DecodeContext, clientKey net.Conn, firstCmd []byte, firstCmdRespSeq byte, handshakeEnd time.Time) (retErr error) {
+// was sent after it. connLoss sees every chunk either stream hands on.
+func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.Session, connLoss *connLossTracker, decodeCtx *wire.DecodeContext, clientKey net.Conn, firstCmd []byte, firstCmdRespSeq byte, handshakeEnd time.Time) (retErr error) {
 	// held is a PREPARE whose response left an assumed framing open, held
 	// until the next response settles it (heldPrepare).
 	var held *heldPrepare
@@ -1707,13 +1720,6 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 		}
 	})
 	defer sess.DestStream.Tap(nil)
-	connLoss := newConnLossTracker()
-	sess.ClientStream.OnChunk(connLoss.observe)
-	sess.DestStream.OnChunk(connLoss.observe)
-	defer func() {
-		sess.ClientStream.OnChunk(nil)
-		sess.DestStream.OnChunk(nil)
-	}()
 	defer func() {
 		if inResp && overlap.active() && retErr != nil && checkOverlapResponseErr != nil {
 			if handled, oerr := checkOverlapResponseErr(inRespReqTs, retErr); handled {
@@ -1848,7 +1854,7 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 			return nil
 		}
 		if isPositivelyLossless() {
-			overlap.evictToCap(sess)
+			overlap.evictToCap(sess, connLoss.shortGroup())
 			return nil
 		}
 		if onStop != nil {
@@ -1869,21 +1875,56 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 		reportFault(logger, sess, desyncErr, false)
 		return leaveOutInFlight(sess, stopTs, desyncErr)
 	}
+	// stopOrderUnknown stops the recording once nothing read later can say
+	// whether the client sent another command before the last response read, and
+	// so whether that response answers its command: err is why. What is held and
+	// the exchange in hand are left out, not recorded with a response that may
+	// be another command's. The session is marked for the producer, which reads
+	// the loss once the recorder has returned.
+	stopOrderUnknown := func(reqTs time.Time, err error) error {
+		stopTs, _ := overlap.discard(sess, reqTs)
+		sess.MarkCaptureLoss()
+		sess.MarkMockIncomplete("mysql_overlap_order_interrupted")
+		desyncErr := found("V2: mysql response not proven to answer its command", framingLost("the client may have sent another command before the response, and its stream can no longer say: %v", err))
+		reportFault(logger, sess, desyncErr, false)
+		return leaveOutInFlight(sess, stopTs, desyncErr)
+	}
+	// checkNoneLost returns nil if what is held, and the exchange in hand, can be
+	// recorded, once every command the recorder knows of before the last
+	// response has one. Bytes missing that the server sent after the first of
+	// those commands say that a command is missing too: a response was lost, so
+	// as many responses as commands means that a command was lost as well, and
+	// each response from there on answers a later command than the one it was
+	// read for. The recording then stops. next is the chunk the client's next
+	// command starts in, 0 when none was read (connLossTracker.lostBefore).
+	checkNoneLost := func(reqTs time.Time, next uint32) error {
+		if connLoss.lostBefore(next) {
+			return stopOrderUnknown(reqTs, errLostBytes)
+		}
+		return nil
+	}
 	recordOrHold := func(reqTs time.Time, cmdLast, respStart uint32, heldBytes int64, emit func()) error {
 		respEnd := sess.DestStream.LastReadConnSeq()
 		if respEnd == 0 {
 			respEnd = respStart
 		}
 		if !overlap.active() && !reqTs.IsZero() {
-			// Hold the capture watermark across any settle wait inside
-			// shouldHoldForOverlap and until emit completes so
+			// Hold the capture watermark across any wait for the client's
+			// order inside shouldHoldForOverlap and until emit completes so
 			// ClientStream.Waiting() inside PeekOrStop never lets the
 			// relay advance passedThrough before the mock is emitted.
 			sess.ClientStream.HoldFrom(reqTs)
 		}
-		if shouldHoldForOverlap(sess, cmdLast, respEnd) {
+		hold, err := shouldHoldForOverlap(sess, connLoss, cmdLast, respEnd)
+		if err != nil {
+			return stopOrderUnknown(reqTs, err)
+		}
+		if hold {
 			overlap.holdAnswered(sess, reqTs, respEnd, heldBytes, emit)
 			return enforceOverlapCap(reqTs, nil)
+		}
+		if err := checkNoneLost(reqTs, 0); err != nil {
+			return err
 		}
 		overlap.flushThen(sess, emit)
 		return nil
@@ -1963,6 +2004,13 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 		}
 		if t.checkShadow && !shadowStillMid {
 			return "the un-reanchored packet walk reached a packet boundary at the end of the response, so it may be the tail of the exchange left out rather than a new answer"
+		}
+		if connLoss.lostBefore(confirmAt) {
+			// The order confirms a later command's answer as well, when this
+			// command's was lost and that command too (checkNoneLost). The
+			// producer reads the mark once the recorder has returned.
+			sess.MarkCaptureLoss()
+			return errLostBytes.Error()
 		}
 		return ""
 	}
@@ -2250,6 +2298,14 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 					}
 				}
 				if overlap.active() && streamEndedCleanly(ctx, err) && len(malformed) == 0 {
+					// The end confirms what is held only when it proves that
+					// no command captured before the last response is missing.
+					if order, _ := clientHasCommandBefore(sess, connLoss, overlap.maxRespEnd); order != clientNone {
+						return stopOrderUnknown(lastEnd, err)
+					}
+					if err := checkNoneLost(lastEnd, 0); err != nil {
+						return err
+					}
 					overlap.flush(sess)
 				}
 				if errors.Is(err, ErrFramingLost) {
@@ -2282,7 +2338,15 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 		reqTs := sess.ClientStream.LastReadTime()
 		cmdLast := sess.ClientStream.LastReadConnSeq()
 		if overlap.active() && held == nil && len(malformed) == 0 && first.ConnSeq != 0 && !first.CapturedBefore(overlap.maxRespEnd) {
+			if err := checkNoneLost(reqTs, first.ConnSeq); err != nil {
+				return err
+			}
 			overlap.flush(sess)
+		}
+		if !overlap.active() && taken == nil {
+			// No answer read before this command still waits for its order to
+			// be proven.
+			connLoss.follow(cmdLast)
 		}
 		var respStartSeq uint32
 		overlapHandled := false
@@ -2345,7 +2409,12 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 					return err
 				}
 				if settled && overlap.active() && held == nil && len(malformed) == 0 && first.ConnSeq != 0 && !first.CapturedBefore(overlap.maxRespEnd) {
+					if err := checkNoneLost(reqTs, first.ConnSeq); err != nil {
+						overlapHandled = true // the recording stops: nothing to re-align
+						return err
+					}
 					overlap.flush(sess)
+					connLoss.follow(cmdLast)
 				}
 				if settled && t == nil && len(malformed) == 0 {
 					// The PREPARE is settled, and nothing else keeps the floor
@@ -2547,6 +2616,7 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 				} else {
 					shadowWalk.on = false
 				}
+				connLoss.follow(cmdLast)
 			}
 			// The server's stream is at this command's answer: what settle,
 			// the ERRs to commands without an answer and the floor took off it
@@ -2837,7 +2907,13 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 				if !reqTs.IsZero() {
 					sess.ClientStream.HoldFrom(reqTs)
 				}
-				holdOverlap = shouldHoldForOverlap(sess, cmdLast, respEnd)
+				if holdOverlap, err = shouldHoldForOverlap(sess, connLoss, cmdLast, respEnd); err != nil {
+					return stopOrderUnknown(reqTs, err)
+				}
+				// Short of bytes the server sent, the answer may be a later
+				// PREPARE's (checkNoneLost), or its EOF is still to come: the server's
+				// next bytes say which, before what is held is recorded.
+				holdOverlap = holdOverlap || connLoss.lostSince()
 				if !holdOverlap {
 					sess.ClientStream.HoldFrom(time.Time{})
 				}
