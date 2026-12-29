@@ -730,3 +730,75 @@ func TestReadThroughMemo_EnforcesMaxBytesCapWithoutDroppingMocks(t *testing.T) {
 		}
 	}
 }
+
+// TestMockManager_ReadThroughStagesMoreThan4096SmallMocks verifies the replay
+// side of byte-bounded read-through caching: when >4,096 small unique
+// read-through mocks were recorded under the 32 MiB byte budget, MockManager
+// stages and serves all of them without truncating at 4,096 entries.
+func TestMockManager_ReadThroughStagesMoreThan4096SmallMocks(t *testing.T) {
+	logger := zap.NewNop()
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), logger)
+	defer mm.Close()
+
+	base := time.Date(2026, 12, 29, 14, 26, 8, 0, time.UTC)
+	const totalMocks = 5000
+	mocks := make([]*models.Mock, 0, totalMocks)
+	for i := 0; i < totalMocks; i++ {
+		ts := base.Add(-time.Hour + time.Duration(i)*time.Millisecond)
+		mk := &models.Mock{
+			Version: models.Version("api.keploy.io/v1beta2"),
+			Name:    fmt.Sprintf("rt-small-%05d", i),
+			Kind:    models.HTTP,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{
+					"type":                     "mocks",
+					models.MetadataLifetimeKey: models.MetadataLifetimePerTest,
+					"destAddr":                 "cfg.internal:8080",
+				},
+				HTTPReq: &models.HTTPReq{
+					Method: models.Method("GET"),
+					URL:    fmt.Sprintf("http://cfg.internal:8080/v1/item/%05d", i),
+					Header: map[string]string{"Host": "cfg.internal:8080"},
+				},
+				HTTPResp: &models.HTTPResp{
+					StatusCode: 200,
+					Header:     map[string]string{"Content-Type": "application/json"},
+					Body:       fmt.Sprintf(`{"idx":%d}`, i),
+				},
+				ReqTimestampMock: ts,
+				ResTimestampMock: ts.Add(time.Millisecond),
+			},
+		}
+		if !models.MarkReadThrough(mk) {
+			t.Fatalf("MarkReadThrough failed for mock %d", i)
+		}
+		mocks = append(mocks, mk)
+	}
+
+	mm.SetMocksWithWindow(mocks, nil, models.BaseTime, base.Add(time.Hour))
+
+	mm.treesMu.RLock()
+	retainedEntries := len(mm.readThrough.byKey)
+	mm.treesMu.RUnlock()
+	if retainedEntries != totalMocks {
+		t.Fatalf("readThrough.byKey len = %d, want all %d small read-through mocks staged", retainedEntries, totalMocks)
+	}
+
+	for _, idx := range []int{0, 4095, 4096, totalMocks - 1} {
+		live := &models.Mock{
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"destAddr": "cfg.internal:8080"},
+				HTTPReq: &models.HTTPReq{
+					Method: models.Method("GET"),
+					URL:    fmt.Sprintf("http://cfg.internal:8080/v1/item/%05d", idx),
+					Header: map[string]string{"Host": "cfg.internal:8080"},
+				},
+			},
+		}
+		served, ok := mm.MatchReadThrough(live)
+		if !ok || served == nil || served.Spec.HTTPResp == nil || !strings.Contains(served.Spec.HTTPResp.Body, fmt.Sprintf(`"idx":%d`, idx)) {
+			t.Fatalf("expected entry %d to match cleanly, got ok=%v served=%v", idx, ok, served)
+		}
+	}
+}

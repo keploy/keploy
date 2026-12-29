@@ -3267,7 +3267,7 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 		m.readThrough.clearTables()
 	}
 	for _, rt := range readThroughIn {
-		m.readThrough.upsertKeyWithDigest(rt.mock, rt.key, rt.digest, models.DefaultReadThroughMaxEntries, m.logger)
+		m.readThrough.upsertKeyWithDigest(rt.mock, rt.key, rt.digest, 0, m.logger)
 		outgoingKinds[rt.mock.Kind] = struct{}{}
 	}
 	m.treesMu.Unlock()

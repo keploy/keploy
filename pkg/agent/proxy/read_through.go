@@ -17,7 +17,9 @@ var _ integrations.ReadThroughMatcher = (*scopedMockDb)(nil)
 
 // maxReadThroughMemoEntries bounds the side-table memo on MockManager so an
 // adversarial or unusually large recording never grows the memo unboundedly.
-const maxReadThroughMemoEntries = 4 * models.DefaultReadThroughMaxEntries
+// Sized to match maxReadThroughMemoBytes (32 MiB) / 512 B minimum mock estimate;
+// maxReadThroughMemoBytes remains the primary memory ceiling.
+const maxReadThroughMemoEntries = 65536
 
 // maxReadThroughMemoBytes caps the total estimated bytes pinned via memo
 // anchors so repeated restagings with distinct decoded mock payloads never
@@ -282,16 +284,13 @@ func (s *readThroughStore) upsertKeyWithDigest(mk *models.Mock, key, digest stri
 		}
 		return
 	}
-	if capEntries <= 0 {
-		capEntries = models.DefaultReadThroughMaxEntries
-	}
-	if len(s.order) >= capEntries {
+	if capEntries > 0 && len(s.order) >= capEntries {
 		if !s.warnedCap && logger != nil {
 			s.warnedCap = true
 			logger.Warn("mockmanager: session read-through tier reached entry cap; further unique read-through mocks will not be staged",
 				zap.Int("entries", len(s.order)),
 				zap.Int("max_entries", capEntries),
-				zap.String("next_step", "reduce recording duration or split test sets if more than 4096 distinct cache-warming reads are needed per session"))
+				zap.String("next_step", "reduce recording duration or split test sets if more distinct cache-warming reads are needed per session"))
 		}
 		return
 	}

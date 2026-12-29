@@ -13,8 +13,10 @@ import (
 //   - Never mutates the caller's original *models.Mock (always DeepCopies before
 //     tagging and renaming) so loss accounting and drop diagnostics stay exact.
 //   - Deduplicated by canonical read key: 10,000 identical reads store 1 entry.
-//   - Bounded by both entry count (maxEntries) and total bytes (maxBytes) so
-//     high-cardinality sampled-out reads cannot OOM the agent or bloat mocks.yaml.
+//   - Bounded by total bytes (maxBytes, default 32 MiB) so high-cardinality
+//     sampled-out reads cannot OOM the agent or bloat mocks.yaml, without
+//     dropping small reads at an arbitrary entry count. An optional maxEntries
+//     cap (>0) is still honored when explicitly configured by callers/tests.
 //   - Guarded by SyncMockManager.mu.
 type readThroughCache struct {
 	seen       map[string]string
@@ -31,8 +33,8 @@ type readThroughCache struct {
 
 func (c *readThroughCache) limits() (int, int64) {
 	maxEntries := c.maxEntries
-	if maxEntries <= 0 {
-		maxEntries = models.DefaultReadThroughMaxEntries
+	if maxEntries < 0 {
+		maxEntries = 0
 	}
 	maxBytes := c.maxBytes
 	if maxBytes <= 0 {
@@ -93,15 +95,19 @@ func (c *readThroughCache) offer(mk *models.Mock, logger *zap.Logger) (*models.M
 	}
 	maxEntries, maxBytes := c.limits()
 	sz := mockSize(mk)
-	if len(c.seen) >= maxEntries || c.bytes+sz > maxBytes {
+	if (maxEntries > 0 && len(c.seen) >= maxEntries) || c.bytes+sz > maxBytes {
 		c.capped++
 		if c.capped == 1 && logger != nil {
-			logger.Warn("syncMock: session read-through cache reached capacity; further unique sampled-out reads will be dropped",
+			fields := []zap.Field{
 				zap.Int("entries", len(c.seen)),
-				zap.Int("max_entries", maxEntries),
 				zap.Int64("bytes", c.bytes),
 				zap.Int64("max_bytes", maxBytes),
-				zap.String("next_step", "split recording into shorter sessions if more distinct cache-warming reads must be retained"))
+				zap.String("next_step", "split recording into shorter sessions if more distinct cache-warming reads must be retained"),
+			}
+			if maxEntries > 0 {
+				fields = append(fields, zap.Int("max_entries", maxEntries))
+			}
+			logger.Warn("syncMock: session read-through cache reached capacity; further unique sampled-out reads will be dropped", fields...)
 		}
 		return nil, false
 	}
@@ -119,9 +125,10 @@ func (c *readThroughCache) offer(mk *models.Mock, logger *zap.Logger) (*models.M
 	return cloned, true
 }
 
-// setReadThroughLimits overrides the entry and byte caps for the session
-// read-through cache (used by tests). Zero or negative values restore the
-// defaults (models.DefaultReadThroughMaxEntries / models.DefaultReadThroughMaxBytes).
+// setReadThroughLimits overrides the optional entry cap (>0) and byte cap for
+// the session read-through cache (used by tests). Zero or negative maxEntries
+// disables the entry-count cap (byte-bounded only); zero or negative maxBytes
+// restores models.DefaultReadThroughMaxBytes.
 func (m *SyncMockManager) setReadThroughLimits(maxEntries int, maxBytes int64) {
 	if m == nil {
 		return

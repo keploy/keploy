@@ -1487,7 +1487,7 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 		m.treesMu.Lock()
 		for _, rt := range readThroughOut {
 			rt.mock.MarkPooled()
-			m.readThrough.upsertKeyWithDigest(rt.mock, rt.key, rt.digest, models.DefaultReadThroughMaxEntries, m.logger)
+			m.readThrough.upsertKeyWithDigest(rt.mock, rt.key, rt.digest, 0, m.logger)
 		}
 		m.treesMu.Unlock()
 	}

@@ -361,3 +361,58 @@ func TestSyncMock_EndRecordingFlushesUnownedReadThrough(t *testing.T) {
 		t.Fatalf("EndRecording emitted owned=%d readThrough=%d, want owned=1 readThrough=1", ownedCount, rtCount)
 	}
 }
+
+// TestSyncMock_ReadThroughBoundedByBytesNot4096Entries verifies that the
+// default session read-through cache is bounded by bytes (32 MiB), NOT by
+// an arbitrary 4,096-entry ceiling, so >4,096 small unique reads well below
+// 32 MiB are all retained while payloads exceeding the byte cap are still bounded.
+func TestSyncMock_ReadThroughBoundedByBytesNot4096Entries(t *testing.T) {
+	t.Parallel()
+
+	t.Run("retains_5000_small_unique_reads_under_32MiB", func(t *testing.T) {
+		const total = 5000
+		outCh := make(chan *models.Mock, total+64)
+		mapCh := make(chan models.TestMockMapping, 64)
+		mgr := lateMockTestManager(outCh, mapCh, false)
+
+		now := time.Now()
+		old := now.Add(-15 * time.Second)
+		for i := 0; i < total; i++ {
+			mgr.AddMock(mongoOwnerReadAt(old.Add(time.Duration(i)*time.Microsecond), fmt.Sprintf("svc-small-%05d", i), "sess-s", 1))
+		}
+		mgr.ResolveRange(now.Add(-50*time.Millisecond), now, "test-trigger", true, true)
+
+		rescued, _, capped, entries, retainedBytes := mgr.readThroughStats()
+		if rescued != total || entries != total || capped != 0 {
+			t.Fatalf("default read-through dropped small unique reads: rescued=%d entries=%d capped=%d bytes=%d (want rescued=%d entries=%d capped=0)",
+				rescued, entries, capped, retainedBytes, total, total)
+		}
+		if retainedBytes <= 0 || retainedBytes > models.DefaultReadThroughMaxBytes {
+			t.Fatalf("retainedBytes = %d, want in (0, %d]", retainedBytes, models.DefaultReadThroughMaxBytes)
+		}
+	})
+
+	t.Run("enforces_byte_cap_with_zero_entry_cap", func(t *testing.T) {
+		const byteCap int64 = 256 << 10 // 256 KiB
+		outCh := make(chan *models.Mock, 512)
+		mapCh := make(chan models.TestMockMapping, 64)
+		mgr := lateMockTestManager(outCh, mapCh, false)
+		mgr.setReadThroughLimits(0, byteCap)
+
+		now := time.Now()
+		old := now.Add(-15 * time.Second)
+		bigVal := strings.Repeat("v", 16<<10) // ~16 KiB per mock
+		for i := 0; i < 64; i++ {
+			mgr.AddMock(mongoOwnerReadAt(old.Add(time.Duration(i)*time.Microsecond), fmt.Sprintf("svc-big-%03d-%s", i, bigVal), "sess-b", 1))
+		}
+		mgr.ResolveRange(now.Add(-50*time.Millisecond), now, "test-trigger-bytes", true, true)
+
+		rescued, _, capped, _, retainedBytes := mgr.readThroughStats()
+		if rescued == 0 || capped == 0 {
+			t.Fatalf("expected byte cap to keep some and cap overflow: rescued=%d capped=%d bytes=%d", rescued, capped, retainedBytes)
+		}
+		if retainedBytes > byteCap {
+			t.Fatalf("retainedBytes = %d exceeds byteCap %d", retainedBytes, byteCap)
+		}
+	})
+}
