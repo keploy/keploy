@@ -533,12 +533,49 @@ func extractURL(url interface{}) string {
 		return v
 	case map[string]interface{}:
 		if raw, ok := v["raw"].(string); ok {
-			return raw
+			return replacePathVariables(raw, v["variable"])
 		}
 		return ""
 	default:
 		return ""
 	}
+}
+
+// replacePathVariables fills in Postman path variables, the ":id" segments of
+// a url, whose values Postman saves in url.variable and leaves out of url.raw.
+// As in Postman, the name ends at the first ".", so ":id.json" keeps its
+// suffix, and a segment with no value stays as written.
+func replacePathVariables(raw string, variable interface{}) string {
+	items, _ := variable.([]interface{})
+	values := make(map[string]string, len(items))
+	for _, item := range items {
+		entry, _ := item.(map[string]interface{})
+		key, _ := entry["key"].(string)
+		value, _ := entry["value"].(string)
+		if key != "" && value != "" {
+			values[key] = value
+		}
+	}
+	if len(values) == 0 {
+		return raw
+	}
+
+	path, rest := raw, ""
+	if i := strings.IndexAny(raw, "?#"); i >= 0 {
+		path, rest = raw[:i], raw[i:]
+	}
+	segments := strings.Split(path, "/")
+	for i, segment := range segments {
+		name, isVariable := strings.CutPrefix(segment, ":")
+		if !isVariable {
+			continue
+		}
+		name, _, _ = strings.Cut(name, ".")
+		if value, ok := values[name]; ok {
+			segments[i] = value + segment[len(name)+1:]
+		}
+	}
+	return strings.Join(segments, "/") + rest
 }
 
 func processUrlencodedBody(body []map[string]interface{}) string {

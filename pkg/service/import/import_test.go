@@ -984,3 +984,35 @@ func TestConstructRequestResolvesVariablesInHeadersAndBodies(t *testing.T) {
 		}
 	})
 }
+
+func TestConstructRequestFillsInPostmanPathVariables(t *testing.T) {
+	pathVariables := []interface{}{
+		map[string]interface{}{"key": "id", "value": "42"},
+		map[string]interface{}{"key": "orderId", "value": "{{order}}"},
+		map[string]interface{}{"key": "blank", "value": ""},
+	}
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{"one variable", "http://localhost:8080/users/:id", "http://localhost:8080/users/42"},
+		{"collection variable as the value", "{{baseUrl}}/users/:id/orders/:orderId", "http://localhost:8080/users/42/orders/A7"},
+		{"suffix after a dot", "http://localhost:8080/users/:id.json", "http://localhost:8080/users/42.json"},
+		{"longer name with the same start", "http://localhost:8080/users/:idx", "http://localhost:8080/users/:idx"},
+		{"no value", "http://localhost:8080/users/:blank", "http://localhost:8080/users/:blank"},
+		{"query is not a path", "http://localhost:8080/users/:id?next=/a/:id", "http://localhost:8080/users/42?next=/a/:id"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &PostmanRequest{
+				Method: "GET",
+				URL:    map[string]interface{}{"raw": tc.raw, "variable": pathVariables},
+			}
+			got := constructRequest(req, map[string]string{"baseUrl": "http://localhost:8080", "order": "A7"})
+			if got.URL != tc.want {
+				t.Fatalf("URL = %q, want %q", got.URL, tc.want)
+			}
+		})
+	}
+}
