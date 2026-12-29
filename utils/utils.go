@@ -2859,19 +2859,55 @@ func DockerRunHasRm(cmd string) bool {
 	return rm
 }
 
+// dockerRunOptionValue returns the first value that is not empty which docker
+// run's options give any of names. The options end at the image name or "--":
+// what follows is the container's command, whose "--name" is the app's.
+func dockerRunOptionValue(words []shellWord, names ...string) string {
+	for i := 0; i < len(words); i++ {
+		w := words[i].value
+		if w == "--" || w == "-" || !strings.HasPrefix(w, "-") {
+			break
+		}
+		flag, value, _ := strings.Cut(w, "=")
+		if dockerRunFlagTakesNext(w) && i+1 < len(words) {
+			i++
+			value = words[i].value
+		}
+		if value != "" && slices.Contains(names, flag) {
+			return value
+		}
+	}
+	return ""
+}
+
 // dockerLongFlagValue returns the value of the first occurrence of any of
 // names in cmd, accepting both "--flag value" and "--flag=value". Docker
 // accepts either spelling for every long flag, so a parser that understands
 // only one of them silently reads nothing from perfectly valid commands.
+//
+// A docker run's own options are read first. When they hold none of names,
+// that settles it only for a cmd with no shell syntax: "$OPTS" can hold more
+// options, "$(id -u)" is split at its space, and another command can follow.
+// The whole command is searched then, as it is for a cmd that is no docker run
+// or has an unmatched quote, and a container command's "--name" can still be
+// taken for docker's.
 func dockerLongFlagValue(cmd string, names ...string) string {
+	if words, ok := scanShellWords(cmd); ok {
+		if start := dockerRunOptionsStart(words); start >= 0 {
+			value := dockerRunOptionValue(words[start:], names...)
+			if value != "" || !strings.ContainsAny(strings.TrimSpace(cmd), "$`%{;&|<>\\\n") {
+				return value
+			}
+		}
+	}
 	parts := strings.Fields(cmd)
 	for i, part := range parts {
 		for _, name := range names {
-			if part == name && i+1 < len(parts) {
+			// An empty value, "--flag=" or "--flag \"\"", is not a value: keep
+			// scanning, so it cannot swallow a real occurrence later in the command.
+			if part == name && i+1 < len(parts) && parts[i+1] != "" {
 				return parts[i+1]
 			}
-			// An empty "--flag=" is not a value: keep scanning, so it cannot
-			// swallow a real occurrence later in the command.
 			if value, ok := strings.CutPrefix(part, name+"="); ok && value != "" {
 				return value
 			}
