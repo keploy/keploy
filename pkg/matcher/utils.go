@@ -513,7 +513,12 @@ func looksLikeRegex(value string) bool {
 // and Global noise (e.g. "timestamp") to be ignored everywhere.
 func JSONDiffWithNoiseControl(validatedJSON ValidatedJSON, noise map[string][]string, ignoreOrdering bool, logger *zap.Logger) (JSONComparisonResult, error) {
 	idx, globalKeys := splitJSONNoise(noise, logger)
-	return matchJSONWithNoiseHandlingIndexed("", validatedJSON.expected, validatedJSON.actual, idx, globalKeys, ignoreOrdering, false, nil)
+	res, err := matchJSONWithNoiseHandlingIndexed("", validatedJSON.expected, validatedJSON.actual, idx, globalKeys, ignoreOrdering, false, nil)
+	if len(res.jwtResignedFields) > 1 {
+		sort.Strings(res.jwtResignedFields)
+		res.jwtResignedFields = slices.Compact(res.jwtResignedFields)
+	}
+	return res, err
 }
 
 // containmentBudget is how many element pairs JSONContainsWithNoiseControl
@@ -589,7 +594,7 @@ type containment struct {
 // order. fits is asked each pair at most once, first the pair at the same
 // index, so elements in the same order cost one comparison each. It gives up
 // (false) once the budget is spent.
-func (c *containment) pairAll(n int, fits func(i, j int) bool) bool {
+func (c *containment) pairAll(n int, fits func(i, j int) bool) ([]int, bool) {
 	const unknown, yes, no = 0, 1, 2
 	known := make(map[int]uint8)
 	fit := func(i, j int) bool {
@@ -637,10 +642,10 @@ func (c *containment) pairAll(n int, fits func(i, j int) bool) bool {
 	}
 	for i := 0; i < n; i++ {
 		if !try(i, i+1) {
-			return false
+			return nil, false
 		}
 	}
-	return true
+	return owner, true
 }
 
 // globalNoiseKeys maps each global (dot-free) noise key, lowercased, to the
@@ -707,6 +712,9 @@ func matchJSONWithNoiseHandlingIndexed(key string, expected, actual interface{},
 		// secret changes (presigned.go).
 		if e == a || ancestorNoisy || noisyForValues(ni, key, e, a) || SamePresignedSigV4(e, a) {
 			out.matches, out.isExact = true, true
+		} else if SameSignedJWTExceptTimeAndSig(e, a) {
+			out.matches, out.isExact = true, true
+			out.jwtResignedFields = append(out.jwtResignedFields, jwtBodyFieldPath(key))
 		}
 		return out, nil
 
@@ -806,6 +814,9 @@ func matchJSONWithNoiseHandlingIndexed(key string, expected, actual interface{},
 			if err != nil || !res.matches {
 				return out, nil
 			}
+			if len(res.jwtResignedFields) > 0 {
+				out.jwtResignedFields = append(out.jwtResignedFields, res.jwtResignedFields...)
+			}
 			if !res.isExact {
 				isExact = false
 				out.differences = append(out.differences, k)
@@ -872,6 +883,9 @@ func matchJSONWithNoiseHandlingIndexed(key string, expected, actual interface{},
 				if err != nil || !res.matches {
 					return out, nil
 				}
+				if len(res.jwtResignedFields) > 0 {
+					out.jwtResignedFields = append(out.jwtResignedFields, res.jwtResignedFields...)
+				}
 				if !res.isExact {
 					isExact = false
 				}
@@ -884,11 +898,30 @@ func matchJSONWithNoiseHandlingIndexed(key string, expected, actual interface{},
 		// more than one expected element, so the first that fits is not
 		// always the one to take.
 		if contain != nil {
-			if !contain.pairAll(len(e), func(i, j int) bool {
+			n := len(e)
+			var pairJWTFields map[int][]string
+			owner, ok := contain.pairAll(n, func(i, j int) bool {
 				res, err := matchJSONWithNoiseHandlingIndexed(key, e[i], a[j], ni, globalKeys, ignoreOrdering, ancestorNoisy, contain)
-				return err == nil && res.matches
-			}) {
+				if err != nil || !res.matches {
+					return false
+				}
+				if len(res.jwtResignedFields) > 0 {
+					if pairJWTFields == nil {
+						pairJWTFields = make(map[int][]string)
+					}
+					pairJWTFields[i*n+j] = res.jwtResignedFields
+				}
+				return true
+			})
+			if !ok {
 				return out, nil
+			}
+			if len(pairJWTFields) > 0 {
+				for j, i := range owner {
+					if fields := pairJWTFields[i*n+j]; len(fields) > 0 {
+						out.jwtResignedFields = append(out.jwtResignedFields, fields...)
+					}
+				}
 			}
 			out.matches, out.isExact = true, true
 			return out, nil
@@ -913,6 +946,9 @@ func matchJSONWithNoiseHandlingIndexed(key string, expected, actual interface{},
 					childKey := key
 					res, err := matchJSONWithNoiseHandlingIndexed(childKey, e[i], a[j], ni, globalKeys, ignoreOrdering, ancestorNoisy, contain)
 					if err == nil && res.matches {
+						if len(res.jwtResignedFields) > 0 {
+							out.jwtResignedFields = append(out.jwtResignedFields, res.jwtResignedFields...)
+						}
 						if !res.isExact {
 							isExact = false
 							for _, v := range res.differences {
@@ -1384,9 +1420,10 @@ func (v *ValidatedJSON) Actual() interface{} {
 }
 
 type JSONComparisonResult struct {
-	matches     bool     // Indicates if the JSON strings match according to the criteria
-	isExact     bool     // Indicates if the match is exact, considering ordering and noise
-	differences []string // Lists the keys or indices of values that are not the same
+	matches           bool     // Indicates if the JSON strings match according to the criteria
+	isExact           bool     // Indicates if the match is exact, considering ordering and noise
+	differences       []string // Lists the keys or indices of values that are not the same
+	jwtResignedFields []string // Body paths that matched only because a signed JWT was re-signed
 }
 
 func (v *JSONComparisonResult) IsExact() bool {
@@ -1397,6 +1434,12 @@ func (v *JSONComparisonResult) Matches() bool {
 }
 func (v *JSONComparisonResult) Differences() []string {
 	return v.differences
+}
+func (v *JSONComparisonResult) JWTResignedFields() []string {
+	if len(v.jwtResignedFields) == 0 {
+		return nil
+	}
+	return append([]string(nil), v.jwtResignedFields...)
 }
 
 // normalizeSchemaProperties returns a copy of props with every "integer" type
@@ -2274,7 +2317,7 @@ func CompareHeaders(h1 http.Header, h2 http.Header, res *[]models.HeaderResult, 
 				continue
 			}
 			for i, e := range v {
-				if val[i] != e && !SamePresignedSigV4(e, val[i]) {
+				if val[i] != e && !SamePresignedSigV4(e, val[i]) && !SameSignedJWTExceptTimeAndSig(e, val[i]) {
 					if checkKey(res, k) {
 						*res = append(*res, models.HeaderResult{
 							Normal: false,

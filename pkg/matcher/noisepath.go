@@ -612,7 +612,7 @@ func (w *noiseCandidateWalk) walk(key, id string, exp, act interface{}, ambiguou
 		// Order ignored, an array of scalars holding the same values in
 		// another order is no difference (the matcher compares them in any
 		// order): nothing drifted at the positions they moved to.
-		if w.ignoreOrdering && allJSONScalars(e) && allJSONScalars(a) && sameElementMultiset(e, a) {
+		if w.ignoreOrdering && allJSONScalars(e) && allJSONScalars(a) && (sameElementMultiset(e, a) || sameSignedJWTMultiset(e, a)) {
 			return
 		}
 		for i := range e {
@@ -622,6 +622,11 @@ func (w *noiseCandidateWalk) walk(key, id string, exp, act interface{}, ambiguou
 	default:
 		if equalJSONNumbers(exp, act) || reflect.DeepEqual(exp, act) {
 			return
+		}
+		if es, eok := exp.(string); eok {
+			if as, aok := act.(string); aok && (SamePresignedSigV4(es, as) || SameSignedJWTExceptTimeAndSig(es, as)) {
+				return
+			}
 		}
 		// What the walker can be told to ignore, and nothing more.
 		//

@@ -1690,6 +1690,12 @@ type Result struct {
 	DepsConsumed int `json:"deps_consumed,omitempty" bson:"deps_consumed,omitempty" yaml:"deps_consumed,omitempty"`
 
 	TrailerResult []HeaderResult `json:"trailer_result,omitempty" bson:"trailer_result,omitempty" yaml:"trailer_result,omitempty"`
+
+	// MatchNotices records non-failing notices explaining why a response passed
+	// despite differing bytes (for example, a re-signed JWT whose claims match
+	// except time claims, jti, kid, and signature). Empty when every matched
+	// value was identical or excused by ordinary noise rules.
+	MatchNotices []string `json:"match_notices,omitempty" bson:"match_notices,omitempty" yaml:"match_notices,omitempty"`
 }
 
 type DepResult struct {

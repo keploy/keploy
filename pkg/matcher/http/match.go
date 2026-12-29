@@ -309,6 +309,7 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 	compareNonJSON := compareAll || provenswitch.On() || kindDiffers
 
 	var jsonComparisonResult matcherUtils.JSONComparisonResult
+	var jwtResignedFields []string
 	var protobufCompared protobuf.Comparison
 	protobufDamaged, isProtobuf := false, false
 	// Protobuf that also reads as JSON (a string of ten digits: LF, LF,
@@ -360,6 +361,9 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 			if err != nil {
 				return false, res
 			}
+			if pass {
+				jwtResignedFields = append(jwtResignedFields, jsonComparisonResult.JWTResignedFields()...)
+			}
 		} else {
 			pass = false
 		}
@@ -376,10 +380,14 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 			// Mark body as passing when compareAll is false and body is not JSON
 		} else if !skipBody {
 			bodyActuallyCompared = true
-			// A body that is a presigned URL is compared but for its
-			// signature and session token (matcher presigned.go).
+			// A body that is a presigned URL or a re-signed JWT is compared
+			// by its grammar (matcher presigned.go, signed_jwt.go).
 			if tc.HTTPResp.Body != actualResponse.Body && !matcherUtils.SamePresignedSigV4(tc.HTTPResp.Body, actualResponse.Body) {
-				pass = false
+				if matcherUtils.SameSignedJWTExceptTimeAndSig(tc.HTTPResp.Body, actualResponse.Body) {
+					jwtResignedFields = append(jwtResignedFields, "body")
+				} else {
+					pass = false
+				}
 			}
 		}
 	}
@@ -419,6 +427,7 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 	//  4. autoHeaderNoise (volatile headers), Content-Length, and body digests.
 	headersMatched := matcherUtils.CompareHeaders(pkg.ToHTTPHeader(tc.HTTPResp.Header), pkg.ToHTTPHeader(actualResponse.Header), hRes, headerNoise)
 	res.HeadersResult = *hRes
+	jwtResignedFields = append(jwtResignedFields, resignedJWTHeaderFields(res.HeadersResult, headerNoise)...)
 	// Strict presence invariant for absent response headers: only
 	// hr.Expected.Value != nil && hr.Actual.Value == nil is eligible; a value
 	// mismatch (both non-nil) or an extra live header (Expected.Value == nil)
@@ -900,13 +909,55 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 		return pass, res
 	}
 
+	if pass && len(jwtResignedFields) > 0 {
+		sort.Strings(jwtResignedFields)
+		jwtResignedFields = slices.Compact(jwtResignedFields)
+		notice := fmt.Sprintf("%s (%s)", matcherUtils.SignedJWTNoticeText, strings.Join(jwtResignedFields, ", "))
+		res.MatchNotices = append(res.MatchNotices, notice)
+		logger.Info(matcherUtils.SignedJWTNoticeText,
+			zap.String("testCase", tc.Name),
+			zap.Strings("fields", jwtResignedFields))
+	}
+
 	// When emitFailureLogs is false, caller is handling logging themselves (e.g., streaming comparison)
 	// so we skip the success message as well
 	if !skipSuccessMsg && emitFailureLogs {
 		PrintPassLine(tc, logger, opts...)
+		if pass && len(res.MatchNotices) > 0 && !mo.noPassLine {
+			for _, notice := range res.MatchNotices {
+				if _, err := fmt.Fprintf(mo.out(), "Notice (%s): %s\n", tc.Name, notice); err != nil {
+					utils.LogError(logger, err, "failed to print match notice")
+				}
+			}
+		}
 	}
 
 	return pass, res
+}
+
+func resignedJWTHeaderFields(rows []models.HeaderResult, headerNoise map[string][]string) []string {
+	for k := range headerNoise {
+		if strings.EqualFold(strings.TrimSpace(k), "header") {
+			return nil
+		}
+	}
+	var fields []string
+	for _, hr := range rows {
+		if !hr.Normal || len(hr.Expected.Value) == 0 || len(hr.Expected.Value) != len(hr.Actual.Value) {
+			continue
+		}
+		if _, noisy := matcherUtils.SubstringKeyMatch(hr.Expected.Key, headerNoise); noisy {
+			continue
+		}
+		for i, exp := range hr.Expected.Value {
+			act := hr.Actual.Value[i]
+			if exp != act && matcherUtils.SameSignedJWTExceptTimeAndSig(exp, act) {
+				fields = append(fields, "header."+hr.Expected.Key)
+				break
+			}
+		}
+	}
+	return fields
 }
 
 // printFailLine prints the "Testrun failed" line for tc on out, as Match

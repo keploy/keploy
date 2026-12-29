@@ -752,6 +752,9 @@ func diffMaps(exp, act pathMaps) (added, removed, typeChanges, valueChanges []st
 			if expType == "number" && equalJSONNumbers(json.Number(ev), json.Number(av)) {
 				continue
 			}
+			if expType == "string" && (SamePresignedSigV4(ev, av) || SameSignedJWTExceptTimeAndSig(ev, av)) {
+				continue
+			}
 			valueChanges = append(valueChanges, k)
 		}
 	}
