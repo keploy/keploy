@@ -139,7 +139,10 @@ func leftOutAlone(err error) error {
 //     answer's last byte (not pipelined). The rest of an answer the re-align
 //     cut into comes before the client's next command, which waits for the
 //     answer it is reading. The end of a stream confirms nothing: a capture
-//     hole ends one as the connection's end does.
+//     hole ends one as the connection's end does; and
+//   - no bytes are missing that the server sent after the command
+//     (connLossTracker.lostBefore): with its answer lost, and the command after
+//     it too, the answer to that one passes both tests above.
 //
 // Then its mock is emitted, and the mocks of the commands without a response
 // sent after it (queued), in the order they were sent. Otherwise it is left

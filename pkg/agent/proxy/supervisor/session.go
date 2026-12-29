@@ -64,7 +64,13 @@ type Session struct {
 	// (StreamedBefore). Set by the producer that numbers the chunks
 	// (fakeconn.Chunk.ConnSeq) and knows what it captured and has not handed
 	// on: the relay, which owns the capture order (relay.Relay.StreamedBefore).
-	// nil when the producer cannot say.
+	// nil when the producer cannot say. A parser then holds what only the order
+	// proves: the MySQL recorder records an answer of several chunks once the
+	// client's next command, or its stream's end, shows that no command was
+	// sent before it.
+	// A chunk captured before seq that the producer finds it lost never comes,
+	// and ok alone does not say so: the producer calls MarkCaptureLoss and
+	// MarkMockIncomplete before it answers, each time it is asked.
 	Order func(dir fakeconn.Direction, seq uint32) (end int64, ok bool, changed <-chan struct{})
 
 	// Directives is the parser's send channel for control messages to
