@@ -137,14 +137,19 @@ func Export(_ context.Context, logger *zap.Logger) error {
 	}
 
 	files, err := dir.ReadDir(0)
+	closeErr := dir.Close()
 	if err != nil {
 		utils.LogError(logger, err, "failed to read the file names of yaml testcases", zap.String("path", keployDir))
 		return err
 
 	}
+	if closeErr != nil {
+		return fmt.Errorf("failed to close recording directory: %w", closeErr)
+	}
 	folderName := filepath.Base(cwd)
 
 	collection := PostmanCollection{
+		Items: []interface{}{},
 		Info: struct {
 			PostmanID string `json:"_postman_id"`
 			Name      string `json:"name"`
