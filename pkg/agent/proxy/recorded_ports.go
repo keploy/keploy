@@ -47,15 +47,31 @@ func portReached(m *models.Mock) (port uint32, known, counted bool) {
 	if m == nil || m.Kind == models.DNS || m.Kind == models.ConnectionFailure {
 		return 0, false, false
 	}
-	addr := m.Spec.Metadata["destAddr"]
-	if addr == "" {
-		addr, _ = m.RecordedDestination()
-	}
+	addr := addrReached(m)
 	port, ok := portFromAddr(addr)
 	if !ok {
 		port, ok = defaultPort(m, addr)
 	}
 	return port, ok, true
+}
+
+// addrReached is the address m reached, as far as it says: its host and port,
+// or the host alone.
+func addrReached(m *models.Mock) string {
+	if addr := m.Spec.Metadata["destAddr"]; addr != "" {
+		return addr
+	}
+	addr, _ := m.RecordedDestination()
+	return addr
+}
+
+// reachedLoopback is whether m says it reached its own machine's loopback.
+func reachedLoopback(m *models.Mock) bool {
+	host := addrReached(m)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	return isLocalhostName(host) || net.ParseIP(host).IsLoopback()
 }
 
 // reachedPortKey names, for the agent's on-disk store, the port m reached and

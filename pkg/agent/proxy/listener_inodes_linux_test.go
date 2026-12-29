@@ -188,13 +188,13 @@ func TestListenInodesReadsSockDiagAsProcWould(t *testing.T) {
 				t.Errorf("listenInodes(%s, %d) = %v, want the listener there: %v", ip, a.port, got, a.in)
 			}
 			procCalls++
-			if proc := listenInodesProc(ip, a.port); !maps.Equal(got, proc) {
+			if proc := inodesOf(reached(ip, procListeners(a.port))); !maps.Equal(got, proc) {
 				t.Errorf("listenInodes(%s, %d) = %v from sock_diag, %v from /proc/net/tcp", ip, a.port, got, proc)
 			}
 		}
 	}
 	if reads := procReads.Load() - before; reads != procCalls {
-		t.Errorf("%d reads of /proc/net/tcp, want %d: the rows' own listenInodesProc calls alone", reads, procCalls)
+		t.Errorf("%d reads of /proc/net/tcp, want %d: the rows' own procListeners calls alone", reads, procCalls)
 	}
 	wrapped := asks[0].port + (1 << 16)
 	if got := listenInodes(net.ParseIP(asks[0].ip), wrapped); len(got) != 0 {

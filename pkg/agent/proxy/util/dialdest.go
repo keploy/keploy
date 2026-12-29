@@ -187,7 +187,21 @@ func DialDestinationWith(ctx context.Context, logger *zap.Logger, target DialTar
 }
 
 // loopbackCounterpart returns the same port on the other loopback address
-// family, and whether addr had one at all.
+// family (LoopbackCounterpart), and whether addr had one at all.
+func loopbackCounterpart(addr string) (string, bool) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", false
+	}
+	other := LoopbackCounterpart(net.ParseIP(host))
+	if other == nil {
+		return "", false
+	}
+	return net.JoinHostPort(other.String(), port), true
+}
+
+// LoopbackCounterpart is the other loopback family's address of ip, which
+// DialDestination tries when nothing listens at ip; nil when it has none.
 //
 // Matched on the EXACT addresses, never on net.IP.IsLoopback: that is true for
 // the whole of 127.0.0.0/8, and 127.0.0.2 is a distinct host from 127.0.0.1 —
@@ -196,23 +210,15 @@ func DialDestinationWith(ctx context.Context, logger *zap.Logger, target DialTar
 // and record its traffic as the dependency's, which is the shape people get
 // from running several database instances on 127.0.0.1, 127.0.0.2, 127.0.0.3.
 // ::1 is IPv6's only loopback, so 127.0.0.1 <-> ::1 is the entire relation.
-func loopbackCounterpart(addr string) (string, bool) {
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		return "", false
-	}
-	ip := net.ParseIP(host)
-	if ip == nil {
-		return "", false
-	}
+func LoopbackCounterpart(ip net.IP) net.IP {
 	// Equal compares by value across 4-byte and 16-byte forms, so the 4-in-6
 	// spelling (::ffff:127.0.0.1) matches the IPv4 arm — correct, because that
 	// form reaches an IPv4 listener.
 	switch {
 	case ip.Equal(net.IPv4(127, 0, 0, 1)):
-		return net.JoinHostPort("::1", port), true
+		return net.IPv6loopback
 	case ip.Equal(net.IPv6loopback):
-		return net.JoinHostPort("127.0.0.1", port), true
+		return net.IPv4(127, 0, 0, 1)
 	}
-	return "", false
+	return nil
 }
