@@ -221,3 +221,34 @@ func ResponseEnvExcusedLine(test string, envNoise []EnvNoiseHit) string {
 	}
 	return prefix + "response fields excused by env rewrite: " + strings.Join(parts, ", ")
 }
+
+// MatchNoticesLine renders the deduplicated non-failing match notices recorded
+// on a test result (for example, a re-signed JWT notice) as a single value-free
+// line, or "" when none are present.
+func MatchNoticesLine(test string, notices []string) string {
+	if len(notices) == 0 {
+		return ""
+	}
+	seen := make(map[string]struct{}, len(notices))
+	cleaned := make([]string, 0, len(notices))
+	for _, raw := range notices {
+		n := strings.TrimSpace(raw)
+		if n == "" {
+			continue
+		}
+		if _, dup := seen[n]; dup {
+			continue
+		}
+		seen[n] = struct{}{}
+		cleaned = append(cleaned, n)
+	}
+	if len(cleaned) == 0 {
+		return ""
+	}
+	sort.Strings(cleaned)
+	prefix := ""
+	if test != "" {
+		prefix = test + ": "
+	}
+	return prefix + "match notice: " + strings.Join(cleaned, "; ")
+}

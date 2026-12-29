@@ -4,6 +4,7 @@ package grpc
 import (
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -807,17 +808,37 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 				utils.LogError(logger, err, "failed to render the diffs")
 			}
 		}
-	} else if !mo.noPassLine {
-		// Display success message
-		newLogger := pp.New()
-		newLogger.SetOutput(mo.out())
-		newLogger.WithLineInfo = false
-		newLogger.SetColorScheme(models.GetPassingColorScheme())
-		var log2 = ""
-		log2 += newLogger.Sprintf("Testrun passed for testcase with id: %s\n\n--------------------------------------------------------------------\n\n", tc.Name)
-		_, err := newLogger.Printf(log2)
-		if err != nil {
-			utils.LogError(logger, err, "failed to print the logs")
+	} else {
+		var jwtFields []string
+		for _, c := range cmps {
+			jwtFields = append(jwtFields, c.json.JWTResignedFields()...)
+		}
+		if len(jwtFields) > 0 {
+			sort.Strings(jwtFields)
+			jwtFields = slices.Compact(jwtFields)
+			notice := fmt.Sprintf("%s (%s)", matcher.SignedJWTNoticeText, strings.Join(jwtFields, ", "))
+			result.MatchNotices = append(result.MatchNotices, notice)
+			logger.Info(matcher.SignedJWTNoticeText,
+				zap.String("testCase", tc.Name),
+				zap.Strings("fields", jwtFields))
+		}
+		if !mo.noPassLine {
+			// Display success message
+			newLogger := pp.New()
+			newLogger.SetOutput(mo.out())
+			newLogger.WithLineInfo = false
+			newLogger.SetColorScheme(models.GetPassingColorScheme())
+			var log2 = ""
+			log2 += newLogger.Sprintf("Testrun passed for testcase with id: %s\n\n--------------------------------------------------------------------\n\n", tc.Name)
+			_, err := newLogger.Printf(log2)
+			if err != nil {
+				utils.LogError(logger, err, "failed to print the logs")
+			}
+			for _, notice := range result.MatchNotices {
+				if _, err := fmt.Fprintf(mo.out(), "Notice (%s): %s\n", tc.Name, notice); err != nil {
+					utils.LogError(logger, err, "failed to print match notice")
+				}
+			}
 		}
 	}
 
@@ -906,6 +927,20 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 // itself (the replay's additive auto-pass).
 func PrintPassLine(tc *models.TestCase, logger *zap.Logger, out io.Writer) {
 	printPassLine(tc, logger, matchOptions{console: out}.out())
+}
+
+// PrintMatchNotices prints any non-failing match notices recorded on res (for
+// example, a re-signed JWT notice) to out (none when out is nil).
+func PrintMatchNotices(tc *models.TestCase, res *models.Result, logger *zap.Logger, out io.Writer) {
+	if tc == nil || res == nil || len(res.MatchNotices) == 0 {
+		return
+	}
+	w := matchOptions{console: out}.out()
+	for _, notice := range res.MatchNotices {
+		if _, err := fmt.Fprintf(w, "Notice (%s): %s\n", tc.Name, notice); err != nil {
+			utils.LogError(logger, err, "failed to print match notice")
+		}
+	}
 }
 
 func printPassLine(tc *models.TestCase, logger *zap.Logger, out io.Writer) {

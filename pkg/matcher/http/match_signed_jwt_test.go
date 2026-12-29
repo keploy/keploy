@@ -184,6 +184,19 @@ func TestMatch_SignedJWTResignedPassesWithNotice(t *testing.T) {
 			if !strings.Contains(out.String(), "same token, signed again") {
 				t.Fatalf("expected pass output to contain %q for %q, got %q", "same token, signed again", tcCase.name, out.String())
 			}
+
+			// Normal keploy test quiet-pre-match path: Match(..., emitFailureLogs=false)
+			// followed by PrintPassLine + PrintMatchNotices must also print the notice.
+			var quietOut bytes.Buffer
+			qPass, qRes := Match(tc, live, nil, tcCase.ignoreOrdering, tcCase.compareAll, zap.NewNop(), false, WithAutoHeaderNoise(true), WithConsole(&quietOut))
+			if !qPass {
+				t.Fatalf("expected quiet pre-match for %q to pass", tcCase.name)
+			}
+			PrintPassLine(tc, zap.NewNop(), WithConsole(&quietOut))
+			PrintMatchNotices(tc, qRes, zap.NewNop(), WithConsole(&quietOut))
+			if !strings.Contains(quietOut.String(), "same token, signed again") {
+				t.Fatalf("expected PrintMatchNotices console output to contain %q for %q, got %q", "same token, signed again", tcCase.name, quietOut.String())
+			}
 		})
 	}
 }

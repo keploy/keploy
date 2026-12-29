@@ -1947,5 +1947,8 @@ func uncheckedLines(test models.TestResult) string {
 	if line := models.ResponseEnvExcusedLine(test.TestCaseID, test.Result.EnvNoise); line != "" {
 		sb.WriteString("  " + line + "\n")
 	}
+	if line := models.MatchNoticesLine(test.TestCaseID, test.Result.MatchNotices); line != "" {
+		sb.WriteString("  " + line + "\n")
+	}
 	return sb.String()
 }

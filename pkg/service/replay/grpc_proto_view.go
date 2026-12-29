@@ -588,6 +588,7 @@ func (r *Replayer) compareGRPCWithSchemas(tc *models.TestCase, actual *models.Gr
 	case pass:
 		if emitFailureLogs && !failedElsewhere {
 			grpcMatcher.PrintPassLine(compared, r.logger, r.console)
+			grpcMatcher.PrintMatchNotices(compared, res, r.logger, r.console)
 		}
 	case !failedOnItsOwn && r.autoPassGRPCResponseSchemaAddition(compared, actual, testSetID, res, extra...):
 		pass = true

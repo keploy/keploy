@@ -37,13 +37,14 @@ func NewValidatedJSON(expected, actual interface{}) ValidatedJSON {
 // entry's patterns.
 //
 // Two documents that JSONDiffWithNoiseControl finds exact under noise, with
-// ignoreOrdering false, have equal keys. JSONDiffWithNoiseControl excuses a
-// difference only at a member noise names (a scalar its pattern matches, a
+// ignoreOrdering false and no semantic token match (SamePresignedSigV4 or
+// SameSignedJWTExceptTimeAndSig), have equal keys. JSONDiffWithNoiseControl
+// excuses a difference at a member noise names (a scalar its pattern matches, a
 // member missing or added, a whole subtree), and the key leaves every such
-// member out; everything else it compares exactly, and so does the key (object
-// members by name in any order, array elements in order, numbers by value).
-// So a document whose key differs from the live one's need not be compared.
-// Equal keys prove nothing: compare those.
+// member out; everything else it compares as hashed (object members by name in
+// any order, array elements in order, numbers by value). So a document whose
+// key differs from the live one's need not be compared unless semantic token
+// matching applies. Equal keys prove nothing: compare those.
 //
 // A path entry naming id keys (NoiseIDKey) names a member at any id, as the
 // matcher reads it (NoiseKeyCovers), whichever document holds it. The matcher

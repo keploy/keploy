@@ -218,3 +218,35 @@ func TestPrintTests_SurfacesResponseEnvNoiseExcusals(t *testing.T) {
 		t.Fatalf("failed test response EnvNoise line changed more than itself:\n%s\nvs\n%s", sbEnv.String(), sbBare.String())
 	}
 }
+
+func TestPrintTests_SurfacesMatchNotices(t *testing.T) {
+	render := func(tests ...models.TestResult) string {
+		r := New(zap.NewNop(), &config.Config{DisableANSI: true}, nil, nil)
+		var buf bytes.Buffer
+		r.out = bufio.NewWriter(&buf)
+		if err := r.printTests(context.Background(), tests); err != nil {
+			t.Fatalf("printTests: %v", err)
+		}
+		return buf.String()
+	}
+
+	passed := models.TestResult{TestCaseID: "post-cluster-login-1", Name: "test-set-0", Status: models.TestStatusPassed}
+	bare := render(passed)
+	if strings.Contains(bare, "same token, signed again") {
+		t.Fatalf("empty MatchNotices must not print notice line:\n%s", bare)
+	}
+
+	withNotice := passed
+	withNotice.Result.MatchNotices = []string{"same token, signed again (body.token)"}
+	const want = "  post-cluster-login-1: match notice: same token, signed again (body.token)\n"
+	got := render(withNotice)
+	if strings.Count(got, want) != 1 {
+		t.Fatalf("report did not print MatchNotices line once:\n%s", got)
+	}
+	if status := strings.Index(got, "PASSED"); status < 0 || status > strings.Index(got, want) {
+		t.Fatalf("MatchNotices line is not under PASSED status:\n%s", got)
+	}
+	if strings.Replace(got, want, "", 1) != bare {
+		t.Fatalf("MatchNotices line changed more than itself:\n%s\nvs\n%s", got, bare)
+	}
+}

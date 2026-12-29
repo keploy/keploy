@@ -9669,6 +9669,7 @@ func (r *Replayer) compareHTTPRespForReplay(tc *models.TestCase, actualResponse 
 			// The quiet pre-match prints nothing, its pass line included:
 			// print it here, as Match does when it emits its logs.
 			httpMatcher.PrintPassLine(tc, r.logger, opts...)
+			httpMatcher.PrintMatchNotices(tc, result, r.logger, opts...)
 			if d := result.FieldDiff(); d != nil {
 				r.logger.Warn("the test case passed, but its protobuf response is not the recorded one",
 					zap.String("testcase", tc.Name), zap.Stringer("difference", d))
@@ -11892,6 +11893,9 @@ func testSetSummaryConsoleLines(testCaseResults []models.TestResult) []string {
 		lines = append(lines, models.BeforeWriteLines(res.TestCaseID, res.Answers)...)
 		lines = append(lines, models.HeaderExcusedLines(res.TestCaseID, res.Answers)...)
 		if line := models.ResponseEnvExcusedLine(res.TestCaseID, res.Result.EnvNoise); line != "" {
+			lines = append(lines, line)
+		}
+		if line := models.MatchNoticesLine(res.TestCaseID, res.Result.MatchNotices); line != "" {
 			lines = append(lines, line)
 		}
 	}

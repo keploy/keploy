@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -193,4 +194,46 @@ func TestContainmentPairAllPropagatesJWTResignedFields(t *testing.T) {
 	if len(res.jwtResignedFields) != 1 || res.jwtResignedFields[0] != "body.items.token" {
 		t.Fatalf("expected jwtResignedFields=[body.items.token], got %v", res.jwtResignedFields)
 	}
+}
+
+func TestUnorderedJWTListMultiplicityAndConcurrency(t *testing.T) {
+	hdr := map[string]interface{}{"alg": "HS256", "typ": "JWT"}
+	tokA1 := buildSignedJWT(t, hdr, map[string]interface{}{"cid": "c1", "userId": "uA", "exp": int64(1700000000)}, "k1")
+	tokA2 := buildSignedJWT(t, hdr, map[string]interface{}{"cid": "c1", "userId": "uA", "exp": int64(1700000100)}, "k2")
+	tokA3 := buildSignedJWT(t, hdr, map[string]interface{}{"cid": "c1", "userId": "uA", "exp": int64(1700000200)}, "k3")
+	tokA4 := buildSignedJWT(t, hdr, map[string]interface{}{"cid": "c1", "userId": "uA", "exp": int64(1700000300)}, "k4")
+	tokA5 := buildSignedJWT(t, hdr, map[string]interface{}{"cid": "c1", "userId": "uA", "exp": int64(1700000400)}, "k5")
+	tokB1 := buildSignedJWT(t, hdr, map[string]interface{}{"cid": "c1", "userId": "uB", "exp": int64(1700000000)}, "k1")
+	tokB2 := buildSignedJWT(t, hdr, map[string]interface{}{"cid": "c1", "userId": "uB", "exp": int64(1700000100)}, "k2")
+
+	// [A, A, B] vs [A', B', A'] must match; [A, A, B] vs [A', A', A'] must fail.
+	exp := map[string]interface{}{"tokens": []interface{}{tokA1, tokA2, tokB1}}
+	actPass := map[string]interface{}{"tokens": []interface{}{tokA3, tokB2, tokA4}}
+	actFail := map[string]interface{}{"tokens": []interface{}{tokA3, tokA4, tokA5}}
+
+	resPass, err := matchJSONWithNoiseHandlingIndexed("", exp, actPass, noiseIndex{}, nil, true, false, nil)
+	if err != nil || !resPass.matches {
+		t.Fatalf("expected [A,A,B] unordered match against [A',B',A'], got matches=%v err=%v", resPass.matches, err)
+	}
+	resFail, err := matchJSONWithNoiseHandlingIndexed("", exp, actFail, noiseIndex{}, nil, true, false, nil)
+	if err == nil && resFail.matches {
+		t.Fatal("expected [A,A,B] unordered match against [A',A',A'] to fail")
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 100; i++ {
+				if !SameSignedJWTExceptTimeAndSig(tokA1, tokA3) {
+					t.Error("concurrent match unexpectedly returned false")
+				}
+				if SameSignedJWTExceptTimeAndSig(tokA1, tokB1) {
+					t.Error("concurrent mismatch unexpectedly returned true")
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }

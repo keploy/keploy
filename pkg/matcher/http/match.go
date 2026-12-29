@@ -923,16 +923,32 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 	// so we skip the success message as well
 	if !skipSuccessMsg && emitFailureLogs {
 		PrintPassLine(tc, logger, opts...)
-		if pass && len(res.MatchNotices) > 0 && !mo.noPassLine {
-			for _, notice := range res.MatchNotices {
-				if _, err := fmt.Fprintf(mo.out(), "Notice (%s): %s\n", tc.Name, notice); err != nil {
-					utils.LogError(logger, err, "failed to print match notice")
-				}
-			}
+		if pass {
+			PrintMatchNotices(tc, res, logger, opts...)
 		}
 	}
 
 	return pass, res
+}
+
+// PrintMatchNotices prints any non-failing match notices recorded on res (for
+// example, a re-signed JWT notice) to the configured console output.
+func PrintMatchNotices(tc *models.TestCase, res *models.Result, logger *zap.Logger, opts ...MatchOption) {
+	if tc == nil || res == nil || len(res.MatchNotices) == 0 {
+		return
+	}
+	var mo matchOptions
+	for _, o := range opts {
+		o(&mo)
+	}
+	if mo.noPassLine {
+		return
+	}
+	for _, notice := range res.MatchNotices {
+		if _, err := fmt.Fprintf(mo.out(), "Notice (%s): %s\n", tc.Name, notice); err != nil {
+			utils.LogError(logger, err, "failed to print match notice")
+		}
+	}
 }
 
 func resignedJWTHeaderFields(rows []models.HeaderResult, headerNoise map[string][]string) []string {
