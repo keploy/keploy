@@ -510,17 +510,17 @@ func TestUnderTheSwitchAMissBetweenTwoTestsIsTheSets(t *testing.T) {
 			if len(got) != 4 || len(read) != 4 {
 				t.Fatalf("the second test read %+v; want the three carried misses and its own", got)
 			}
-			if c := read["delete on sessions"]; c.Between != on || c.Kind != models.MissOutsideTest || c.BeforeSet {
-				t.Errorf("the miss made between the tests reads %+v; want Between=%v, %s, not BeforeSet", c, on, models.MissOutsideTest)
+			if c := read["delete on sessions"]; !c.Between || c.Kind != models.MissOutsideTest || c.BeforeSet {
+				t.Errorf("the miss made between the tests reads %+v; want Between=true, %s, not BeforeSet", c, models.MissOutsideTest)
 			}
 			if c := read["delete on sessions"]; c.Late {
 				t.Errorf("the miss made between the tests reads %+v; want it not Late", c)
 			}
-			if c := read["find on carts"]; c.Between || c.Late != on || c.MadeIn != "" {
-				t.Errorf("the previous test's late miss reads %+v; want Late=%v, no mark to name its test, not Between", c, on)
+			if c := read["find on carts"]; c.Between || !c.Late || c.MadeIn != "" {
+				t.Errorf("the previous test's late miss reads %+v; want Late=true, no mark to name its test, not Between", c)
 			}
-			if c := read["count on carts"]; c.Between || c.Late != on || (on && c.MadeIn != "t1") {
-				t.Errorf("the previous test's late extra call reads %+v; want Late=%v, made in t1, not Between", c, on)
+			if c := read["count on carts"]; c.Between || !c.Late || c.MadeIn != "t1" {
+				t.Errorf("the previous test's late extra call reads %+v; want Late=true, made in t1, not Between", c)
 			}
 			if c := read["POST /t2"]; c.Between || c.Late {
 				t.Errorf("the test's own miss reads %+v; want it unmarked", c)
@@ -556,7 +556,7 @@ func TestATestsEndReadNamesAMissMarkedInAnEarlierTest(t *testing.T) {
 	}{
 		{"switch on, keploy test's end read", true, models.WithTestEndRead(context.Background(), "t2"), true},
 		{"switch on, a read naming no test", true, context.Background(), false},
-		{"switch off", false, models.WithTestEndRead(context.Background(), "t2"), false},
+		{"switch off", false, models.WithTestEndRead(context.Background(), "t2"), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.on {

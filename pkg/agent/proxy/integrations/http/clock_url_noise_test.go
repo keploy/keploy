@@ -291,14 +291,14 @@ func TestNoiseCoveringAJoinedPathsLearnedSegmentWholeExcusesIt(t *testing.T) {
 // call that sends an instant there for "x" is another route, refused,
 // though its instant is fresh; the recorded path is answered.
 func TestAMaskedSegmentBesideAPlaceLearnedAsSentIsComparedAsSent(t *testing.T) {
-	m := recorded("mock-x", "/v1/u/"+urlNoiseNow+"/x", urlNoiseJSON, `{}`)
+	m := recorded("mock-x", "/v1/u/"+urlNoiseNow+"/items", urlNoiseJSON, `{}`)
 	m.Spec.Clocks = map[string]models.ClockOffset{"url.path.2": {Res: time.Second}}
 	for _, c := range []struct {
 		call     string
 		answered bool
 	}{
-		{"/v1/u/" + urlNoiseNow + "/" + urlNoiseNow, false},
-		{"/v1/u/" + urlNoiseNow + "/x", true},
+		{"/v1/u/" + urlNoiseNow + "/orders", false},
+		{"/v1/u/" + urlNoiseNow + "/items", true},
 	} {
 		if got := urlNoiseServed(t, c.call, []string{`v1/u`}, m); (got != nil) != c.answered {
 			t.Errorf("%s: answered %v; want %v", c.call, got != nil, c.answered)
@@ -492,10 +492,10 @@ func TestAMaskedSegmentThatIsTheOwnSegmentOfAMaskedPlaceIsComparedAsRecorded(t *
 		call     string
 		answered bool
 	}{
-		{"/v1/u/" + urlNoiseNow + "/" + urlNoiseNow + "/" + urlNoiseNow, false},
-		{"/v1/u/" + urlNoiseNow + "/x/" + urlNoiseNow, true},
+		{"/v1/u/" + urlNoiseNow + "/orders/" + urlNoiseNow, false},
+		{"/v1/u/" + urlNoiseNow + "/items/" + urlNoiseNow, true},
 	} {
-		m := recorded("mock-m", "/v1/u/"+urlNoiseT1+"/x/"+urlNoiseT2, urlNoiseJSON, `{}`)
+		m := recorded("mock-m", "/v1/u/"+urlNoiseT1+"/items/"+urlNoiseT2, urlNoiseJSON, `{}`)
 		m.Spec.Clocks = map[string]models.ClockOffset{"url.path.1": {Res: time.Second}, "url.path.3": {Res: time.Second}}
 		if got := urlNoiseServed(t, c.call, []string{`v1/u`}, m); (got != nil) != c.answered {
 			t.Errorf("%s: answered %v; want %v", c.call, got != nil, c.answered)

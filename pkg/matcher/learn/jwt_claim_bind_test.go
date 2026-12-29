@@ -635,12 +635,12 @@ func TestPlaceRankNamesAClientTestsWholeRequestBeforeALongerValue(t *testing.T) 
 		t.Setenv(provenswitch.Env, sw)
 		for _, c := range calls {
 			// A call that sent the value whole where a plan binds it (the
-			// test's own; the run's under the switch) ranks before the client
-			// test's whole request; one where none binds it, after the
-			// client test's claim (2*cw-1 of the doubled ranks), its whole
+			// test's own; the run's under default exact matching) ranks before
+			// the client test's whole request; one where none binds it, after
+			// the client test's claim (2*cw-1 of the doubled ranks), its whole
 			// request and its word (2*cw+1), never hiding them.
 			r := placeRank(c.e, call, true)
-			if binds := c.e.Own || c.e.Run && sw == "1"; binds && r >= cw || !binds && 2*r <= 2*cw+1 {
+			if binds := c.e.Own || c.e.Run && provenswitch.ExactMatching(); binds && r >= cw || !binds && 2*r <= 2*cw+1 {
 				t.Errorf("switch %q: %s call that sent the value whole (a plan binds it: %v) ranks %d; the client test's whole request ranks %d", sw, c.name, binds, r, cw)
 			}
 			// A call that sent it inside a longer value ranks after every call
@@ -732,8 +732,9 @@ func TestAClientTestsClaimComesBeforeItsWholeBody(t *testing.T) {
 // without the proven switch. The client test sent the id whole in its body,
 // or in a claim of its token. That call ranks after the client test's place
 // (placeRank), which binds the id, through ClassifyArrived (the HTTP
-// adapter's classify), though it comes first; under the switch the run's
-// call binds the id, and is named first, as before.
+// adapter's classify), though it comes first; under default exact matching
+// the run's call binds the id even when KEPLOY_PROVEN is unset, and is named
+// first, matching http/learn_unbound_call_test.go.
 func TestAWholeCallNoPlanBindsNeverHidesAClientPlace(t *testing.T) {
 	const rID, fID = "6af47add8a9351dfdb7c457a", "6af47b1e0c22d4e8a91b03f6"
 	rReq := time.Date(2026, 11, 11, 14, 24, 31, 630_000_000, time.UTC)
@@ -770,9 +771,9 @@ func TestAWholeCallNoPlanBindsNeverHidesAClientPlace(t *testing.T) {
 					earlier := append([]Earlier{sent}, clientPlaced(t, "post-cluster-status-3", clientCase(rID, recSig, rReq), clientCase(fID, liveSig, fReq), fReq)...)
 					ln := ClassifyArrived(oClientDrifts(), []string{p}, sh(fID), sh(rID), rCall, fCall, earlier, nil, nil, nil, nil)[0]
 					at, live, ok := ln.From.BindAt()
-					if c.run && sw == "1" {
+					if c.run && provenswitch.ExactMatching() {
 						if ln.Kind != KindVariable || ln.From.Mock != "mock-0" || !ln.From.Run || !ok || at != "body.id" || live != fID {
-							t.Fatalf("%s (%s) from %s %s (run %v), bound at %q to %q (%v); want the run's call, which binds the id under the switch, bound at body.id to %s", ln.Kind, ln.Why, ln.From.Mock, ln.From.Path, ln.From.Run, at, live, ok, fID)
+							t.Fatalf("%s (%s) from %s %s (run %v), bound at %q to %q (%v); want the run's call, which binds the id under default exact matching, bound at body.id to %s", ln.Kind, ln.Why, ln.From.Mock, ln.From.Path, ln.From.Run, at, live, ok, fID)
 						}
 						return
 					}

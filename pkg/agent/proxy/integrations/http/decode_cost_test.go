@@ -179,7 +179,7 @@ func TestTheRequestIsLoggedByItsShapeOnly(t *testing.T) {
 		body := tag + "-an5wer"
 		return "HTTP/1.1 200 OK\r\nContent-Length: " + strconv.Itoa(len(body)) + "\r\n\r\n" + body
 	}
-	start := func(t *testing.T, req string, db *mockMemDb, opts models.OutgoingOptions, h *HTTP, dst *models.ConditionalDstCfg) (*bufio.Reader, func() error) {
+	start := func(t *testing.T, req string, db integrations.MockMemDb, opts models.OutgoingOptions, h *HTTP, dst *models.ConditionalDstCfg) (*bufio.Reader, func() error) {
 		app, proxy := tcpPair(t)
 		done := runDecode(t, proxy, func(ctx context.Context) error {
 			return h.decodeHTTP(ctx, []byte(req), proxy, dst, db, opts)
@@ -243,11 +243,14 @@ func TestTheRequestIsLoggedByItsShapeOnly(t *testing.T) {
 			m.Name = name
 			return m
 		}
-		db := &mockMemDb{mocks: []*models.Mock{
-			build("mock-header", shapeCall("/u", "rec2", "X-Api-Version: 2\r\n"), answer("rec2")),
-			build("mock-path", shapeCall("/v", "rec3", ""), answer("rec3")),
-			build("mock-live", req, answer("live")),
-		}, updateUnFilteredReturn: true, deleteFilteredReturn: true}
+		db := &exactMatchingMockReplayDb{
+			mockMemDb: &mockMemDb{mocks: []*models.Mock{
+				build("mock-header", shapeCall("/u", "rec2", "X-Api-Version: 2\r\n"), answer("rec2")),
+				build("mock-path", shapeCall("/v", "rec3", ""), answer("rec3")),
+				build("mock-live", req, answer("live")),
+			}, updateUnFilteredReturn: true, deleteFilteredReturn: true},
+			armed: false,
+		}
 		logs.TakeAll()
 		app, ended := start(t, req, db, models.OutgoingOptions{}, h, nil)
 		if got := readServed(t, app); got != "live-an5wer" {
@@ -282,7 +285,7 @@ func TestTheRequestIsLoggedByItsShapeOnly(t *testing.T) {
 		db := serveHTTPMock(t, h, rotated(recTok), answer("live"))
 		db.mocks[0].Name = "mock-rec"
 		logs.TakeAll()
-		app, ended := start(t, rotated(liveTok), db, models.OutgoingOptions{}, h, nil)
+		app, ended := start(t, rotated(liveTok), &exactMatchingMockReplayDb{mockMemDb: db, armed: false}, models.OutgoingOptions{}, h, nil)
 		if got := readServed(t, app); got != "live-an5wer" {
 			t.Fatalf("served %q, want the recording's answer", got)
 		}
@@ -492,6 +495,8 @@ func TestServedCallsBuildTheirRequestNoiseOncePerOptionsValue(t *testing.T) {
 // 102-allocation budget holds on the real default path.
 type prodCapMemDb struct{ *mockMemDb }
 
+func (prodCapMemDb) ExactMatchingArmed() bool { return false }
+
 var _ integrations.Pass1AbsentTolerator = prodCapMemDb{}
 
 func (prodCapMemDb) AbsentOK(*models.Mock) func(string, string) bool {
@@ -542,7 +547,7 @@ func servedCallCostWithWrap(t *testing.T, size int, wrap func(*mockMemDb) integr
 	resp := "HTTP/1.1 200 OK\r\nContent-Length: " + strconv.Itoa(size) + "\r\n\r\n" + body
 	h := &HTTP{Logger: zap.NewNop()}
 	plain := serveHTTPMock(t, h, req, resp)
-	var db integrations.MockMemDb = plain
+	var db integrations.MockMemDb = &exactMatchingMockReplayDb{mockMemDb: plain, armed: false}
 	if wrap != nil {
 		db = wrap(plain)
 	}
@@ -617,7 +622,7 @@ func TestAServedCallLogsItsDebugEntriesWithDebugOn(t *testing.T) {
 	const resp = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong"
 	core, logs := observer.New(zapcore.DebugLevel)
 	h := &HTTP{Logger: zap.New(core)}
-	db := serveHTTPMock(t, h, req, resp)
+	db := &exactMatchingMockReplayDb{mockMemDb: serveHTTPMock(t, h, req, resp), armed: false}
 	app, proxy := tcpPair(t)
 	runDecode(t, proxy, func(ctx context.Context) error {
 		return h.decodeHTTP(ctx, []byte(req), proxy, nil, db, models.OutgoingOptions{})

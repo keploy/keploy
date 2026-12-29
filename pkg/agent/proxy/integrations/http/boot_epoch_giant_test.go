@@ -135,6 +135,31 @@ func (c *countingGiantMockDB) StreamWindowOffHeapCohort(kind models.Kind, keys [
 	})
 }
 
+func (c *countingGiantMockDB) StreamWindowOffHeapCohortPartitioned(
+	kind models.Kind,
+	keys []string,
+	chunkSize int,
+	deferName func(name string) bool,
+	visitPrimary func(chunk []*models.Mock) bool,
+	between func() bool,
+	visitDeferred func(chunk []*models.Mock) bool,
+) error {
+	return c.MockManager.StreamWindowOffHeapCohortPartitioned(
+		kind, keys, chunkSize, deferName,
+		func(chunk []*models.Mock) bool {
+			c.streamedChunks++
+			c.streamedMocks += len(chunk)
+			return visitPrimary(chunk)
+		},
+		between,
+		func(chunk []*models.Mock) bool {
+			c.streamedChunks++
+			c.streamedMocks += len(chunk)
+			return visitDeferred(chunk)
+		},
+	)
+}
+
 func makeGiantPollMock(name, method, rawURL string, status int, respBody, reqBody string, ts time.Time) *models.Mock {
 	return &models.Mock{
 		Version: models.GetVersion(),
@@ -253,8 +278,8 @@ func TestStartupBootEpoch_GiantCohortSingleBootFastPathStopsAtFirstChunk(t *test
 						t.Fatalf("single-boot giant cohort streamed %d chunks across %d calls, want exactly %d (1 chunk/call)", counting.streamedChunks, calls, calls)
 					}
 					perCall := counting.streamedMocks / calls
-					if perCall != 2048 {
-						t.Fatalf("single-boot giant cohort streamed %d mocks/call, want 2048", perCall)
+					if perCall > 64 {
+						t.Fatalf("single-boot giant cohort streamed %d mocks/call, want <= 64", perCall)
 					}
 				})
 			}
@@ -566,8 +591,8 @@ func TestStartupBootEpoch_GiantCohortIgnoresPostCutoffAndUnrelatedEpochs(t *test
 					t.Fatalf("%s streamed %d chunks across %d calls, want exactly %d (1 chunk/call)", sc.name, counting.streamedChunks, calls, calls)
 				}
 				perCall := counting.streamedMocks / calls
-				if perCall != 2048 {
-					t.Fatalf("%s streamed %d mocks/call, want 2048", sc.name, perCall)
+				if perCall > 64 {
+					t.Fatalf("%s streamed %d mocks/call, want <= 64", sc.name, perCall)
 				}
 			})
 		}

@@ -30,8 +30,10 @@ import (
 func TestMySQLRetryOfAnAnsweredRedactingRecordingStaysRedacted(t *testing.T) {
 	const placeholder = "xq7Lm2Pw9Rt4Zk"
 	const secret = "sk9LIVEsecret77"
-	recorded := "SELECT v FROM kv WHERE api_key = '" + placeholder + "'"
-	live := "SELECT v FROM kv WHERE api_key = '" + secret + "'"
+	// Use a WRITE so retrying an already-answered statement in exact mode
+	// still produces an extra-call miss (plain SELECTs replay own last answer).
+	recorded := "UPDATE kv SET v = 1 WHERE api_key = '" + placeholder + "'"
+	live := "UPDATE kv SET v = 1 WHERE api_key = '" + secret + "'"
 	for _, tc := range []struct {
 		name      string
 		exact     bool
@@ -118,10 +120,10 @@ func TestMySQLRetryOfAnAnsweredRedactingRecordingStaysRedacted(t *testing.T) {
 func TestMySQLRetryOfTheFirstOfTwoAnsweredRecordingsStaysRedacted(t *testing.T) {
 	const secretKey, secretOrg = "sk9LIVEsecret77", "orgLIVEsecret88"
 	ph1, ph2 := "xq7Lm2Pw9Rt4Zk", "Vb3Nc8Qd1Ws6Jh"
-	recA := "SELECT v FROM kv WHERE api_key = '" + ph1 + "' AND org = 'acme'"
-	recB := "SELECT v FROM kv WHERE api_key = 'pub' AND org = '" + ph2 + "'"
-	liveA := "SELECT v FROM kv WHERE api_key = '" + secretKey + "' AND org = 'acme'"
-	liveB := "SELECT v FROM kv WHERE api_key = 'pub' AND org = '" + secretOrg + "'"
+	recA := "UPDATE kv SET v = 1 WHERE api_key = '" + ph1 + "' AND org = 'acme'"
+	recB := "UPDATE kv SET v = 1 WHERE api_key = 'pub' AND org = '" + ph2 + "'"
+	liveA := "UPDATE kv SET v = 1 WHERE api_key = '" + secretKey + "' AND org = 'acme'"
+	liveB := "UPDATE kv SET v = 1 WHERE api_key = 'pub' AND org = '" + secretOrg + "'"
 	for _, exact := range []bool{false, true} {
 		t.Run(map[bool]string{false: "served from the test's window", true: "served exactly"}[exact], func(t *testing.T) {
 			replayer.ForgetAnsweredForTest()
@@ -210,10 +212,10 @@ func TestMySQLAnsweredRedactingRecordingDoesNotRedactTheNextTestsMiss(t *testing
 	ph1, ph2 := "xq7Lm2Pw9Rt4Zk", "Vb3Nc8Qd1Ws6Jh"
 	// The first test's recording redacted the key, the next test's the org
 	// (it kept the key the call sent).
-	first := "SELECT v FROM kv WHERE api_key = '" + ph1 + "' AND org = 'acme'"
-	second := "SELECT v FROM kv WHERE api_key = '" + secret + "' AND org = '" + ph2 + "'"
-	liveFirst := "SELECT v FROM kv WHERE api_key = '" + secret + "' AND org = 'acme'"
-	live := "SELECT v FROM kv WHERE api_key = '" + secret + "' AND org = 'globex'"
+	first := "UPDATE kv SET v = 1 WHERE api_key = '" + ph1 + "' AND org = 'acme'"
+	second := "UPDATE kv SET v = 1 WHERE api_key = '" + secret + "' AND org = '" + ph2 + "'"
+	liveFirst := "UPDATE kv SET v = 1 WHERE api_key = '" + secret + "' AND org = 'acme'"
+	live := "UPDATE kv SET v = 1 WHERE api_key = '" + secret + "' AND org = 'globex'"
 	for _, tc := range []struct {
 		name  string
 		exact bool

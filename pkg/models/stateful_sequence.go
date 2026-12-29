@@ -189,3 +189,10 @@ func HTTPSequenceKey(method, url, body string) string {
 func IsPerTestSequenceKey(key string) bool {
 	return strings.HasPrefix(key, perTestSequencePrefix)
 }
+
+// PerTestServedKey prefixes key with perTestSequencePrefix so
+// MockManager.resetPerTestCursors drops per-test served marks when a test is
+// staged again (preventing test reruns from starting mid-sequence).
+func PerTestServedKey(key string) string {
+	return perTestSequencePrefix + key
+}

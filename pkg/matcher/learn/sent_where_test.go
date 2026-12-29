@@ -29,7 +29,7 @@ func TestSentWhereNamesWhereTheRunSentAPlace(t *testing.T) {
 
 // TestCallBindsIsTheTestsOwnCallOrTheRunsUnderTheSwitch: a plan binds a
 // variable at a call that sent the value whole where the call is the test's
-// own, or the run's under the proven switch; a mock of the pool, never.
+// own, or the run's under default exact matching; a mock of the pool, never.
 func TestCallBindsIsTheTestsOwnCallOrTheRunsUnderTheSwitch(t *testing.T) {
 	for _, sw := range []string{"1", ""} {
 		t.Setenv(provenswitch.Env, sw)
@@ -39,8 +39,8 @@ func TestCallBindsIsTheTestsOwnCallOrTheRunsUnderTheSwitch(t *testing.T) {
 		}{
 			{Place{Own: true}, true},
 			{Place{Own: true, Run: true}, true},
-			{Place{Run: true}, sw == "1"},
-			{Place{Run: true, InStartUp: true}, sw == "1"},
+			{Place{Run: true}, provenswitch.ExactMatching()},
+			{Place{Run: true, InStartUp: true}, provenswitch.ExactMatching()},
 			{Place{}, false},
 			{Place{InStartUp: true}, false},
 		} {

@@ -47,6 +47,8 @@ var heavyTurns = sync.OnceValue(func() chan struct{} {
 	return make(chan struct{}, runtime.GOMAXPROCS(0))
 })
 
+type admittedKey struct{}
+
 // admit gives a call that weighs over heavyCallBytes its turn: it waits until
 // a turn is free (heavyTurns), holding nothing but its request. A client that
 // times out and calls again would otherwise add a call beside each one still
@@ -60,12 +62,13 @@ var heavyTurns = sync.OnceValue(func() chan struct{} {
 // and must be called once the match is over. A lighter call takes no turn and
 // is not watched: it runs to its end, past its client if that one left.
 func admit(ctx context.Context, client net.Conn, weight int64) (_ context.Context, end func(), err error) {
-	if weight <= heavyCallBytes {
+	if weight <= heavyCallBytes || ctx.Value(admittedKey{}) != nil {
 		return ctx, func() {}, nil
 	}
 	ctx, stop := watchClient(ctx, client)
 	select {
 	case heavyTurns() <- struct{}{}:
+		ctx = context.WithValue(ctx, admittedKey{}, true)
 		var once sync.Once
 		return ctx, func() {
 			once.Do(func() {
@@ -114,6 +117,9 @@ func watchClient(ctx context.Context, client net.Conn) (_ context.Context, stop 
 func recordedBytes(mocks []*models.Mock, method models.Method) int64 {
 	var n int64
 	for _, m := range mocks {
+		if m == nil || m.Spec.HTTPReq == nil {
+			continue
+		}
 		if method == "" || m.Spec.HTTPReq.Method == method {
 			n += int64(len(m.Spec.HTTPReq.EffectiveBody()))
 		}
@@ -280,6 +286,118 @@ func (h *HTTP) PerformFuzzyMatch(tcsMocks []*models.Mock, reqBuff []byte) (bool,
 	defer end()
 	ok, m, _ := h.performFuzzyMatch(ctx, tcsMocks, reqBuff)
 	return ok, m
+}
+
+type fuzzyScoreKind uint8
+
+const (
+	fuzzyScoreNone fuzzyScoreKind = iota
+	fuzzyScoreShingle
+	fuzzyScoreLevenshtein
+	fuzzyScoreExact
+)
+
+type fuzzyScore struct {
+	kind fuzzyScoreKind
+	dist int     // lower is better when kind == fuzzyScoreLevenshtein
+	sim  float64 // higher is better when kind == fuzzyScoreShingle
+}
+
+// compareFuzzyScore returns +1 if a is strictly closer than b, -1 if b is
+// strictly closer than a, and 0 when both have identical similarity.
+func compareFuzzyScore(a, b fuzzyScore) int {
+	if a.kind != b.kind {
+		if a.kind > b.kind {
+			return 1
+		}
+		return -1
+	}
+	switch a.kind {
+	case fuzzyScoreLevenshtein:
+		if a.dist < b.dist {
+			return 1
+		}
+		if a.dist > b.dist {
+			return -1
+		}
+		return 0
+	case fuzzyScoreShingle:
+		if a.sim > b.sim {
+			return 1
+		}
+		if a.sim < b.sim {
+			return -1
+		}
+		return 0
+	default:
+		return 0
+	}
+}
+
+// performFuzzyMatchWithTies returns all recordings tied for the closest match
+// to body along with their similarity score, preserving input order. Similarity
+// is always evaluated first so callers can break ONLY equal-similarity ties
+// (e.g. by startup boot or date-zone rank) without letting a non-date mismatch
+// beat a closer body.
+func (h *HTTP) performFuzzyMatchWithTies(ctx context.Context, tcsMocks []*models.Mock, body []byte) (bool, []*models.Mock, fuzzyScore, error) {
+	if len(tcsMocks) == 0 {
+		return false, nil, fuzzyScore{}, nil
+	}
+	req := string(body)
+	var exact []*models.Mock
+	for _, mock := range tcsMocks {
+		if mock.Spec.HTTPReq.EffectiveBody() == req {
+			exact = append(exact, mock)
+		}
+	}
+	if len(exact) > 0 {
+		return true, exact, fuzzyScore{kind: fuzzyScoreExact}, nil
+	}
+
+	if util.IsASCII(req) && levenshteinFits(ctx, req, tcsMocks) {
+		bestDist := math.MaxInt
+		var tied []*models.Mock
+		for _, m := range tcsMocks {
+			if err := ctx.Err(); err != nil {
+				return false, nil, fuzzyScore{}, err
+			}
+			b := fuzzyBody(m)
+			if !util.IsASCII(b) {
+				continue
+			}
+			a, trimB := trimCommonEnds(req, b)
+			d := levenshtein.ComputeDistance(a, trimB)
+			if d < bestDist {
+				bestDist = d
+				tied = append(tied[:0], m)
+			} else if d == bestDist {
+				tied = append(tied, m)
+			}
+		}
+		if len(tied) > 0 {
+			return true, tied, fuzzyScore{kind: fuzzyScoreLevenshtein, dist: bestDist}, nil
+		}
+	}
+
+	bag := newShingleBag(req)
+	mxSim := -1.0
+	var tied []*models.Mock
+	for _, m := range tcsMocks {
+		if err := ctx.Err(); err != nil {
+			return false, nil, fuzzyScore{}, err
+		}
+		sim := bag.similarity(fuzzyBody(m))
+		if sim > mxSim {
+			mxSim = sim
+			tied = append(tied[:0], m)
+		} else if sim == mxSim {
+			tied = append(tied, m)
+		}
+	}
+	if len(tied) > 0 {
+		return true, tied, fuzzyScore{kind: fuzzyScoreShingle, sim: mxSim}, nil
+	}
+	return false, nil, fuzzyScore{}, nil
 }
 
 // performFuzzyMatch picks the recording closest to body: by Levenshtein

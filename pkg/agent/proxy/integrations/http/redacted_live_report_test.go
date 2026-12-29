@@ -108,27 +108,27 @@ func (c redactedLiveCase) carried(t *testing.T, r *models.MockMismatchReport) []
 }
 
 func redactedLiveCases(t *testing.T) []redactedLiveCase {
-	recMP, recMPCT := redactedMultipart(t, [2]string{"assertion", "REDACTED_abc"}, [2]string{"x", "alpha1"})
-	liveMP, liveMPCT := redactedMultipart(t, [2]string{"assertion", liveSecret}, [2]string{"x", "bravo2"})
+	recMP, recMPCT := redactedMultipart(t, [2]string{"assertion", "REDACTED_abc"}, [2]string{"x", "alpha"})
+	liveMP, liveMPCT := redactedMultipart(t, [2]string{"assertion", liveSecret}, [2]string{"x", "bravo"})
 	const jsonCT, formCT = "application/json", "application/x-www-form-urlencoded"
 	value := []string{`^REDACTED_abc$`}
 	// A body that cannot show x shows it in a header.
-	other, liveOther := map[string]string{"X-Other": "alpha1"}, map[string]string{"X-Other": "bravo2"}
+	other, liveOther := map[string]string{"X-Other": "alpha"}, map[string]string{"X-Other": "bravo"}
 	// A live multipart form cut inside its secret field's value, and one
 	// cut inside that field's header.
-	cutMP, _ := redactedMultipart(t, [2]string{"x", "bravo2"}, [2]string{"assertion", liveSecret})
+	cutMP, _ := redactedMultipart(t, [2]string{"x", "bravo"}, [2]string{"assertion", liveSecret})
 	cutInValue := cutMP[:strings.Index(cutMP, liveSecret)+len(liveSecret)]
 	cutInHeader := cutMP[:strings.Index(cutMP, `name="assertion"`)] + `name="assertion"; filename="` + liveSecret
 	// One whose secret field's header line is malformed, and one cut in a
 	// value that writes the close delimiter's text (not at a line's start).
 	badHeader := strings.Replace(cutMP, `Content-Disposition: form-data; name="assertion"`, `Content-Disposition form-data name assertion`, 1)
-	delimMP, _ := redactedMultipart(t, [2]string{"x", "bravo2"}, [2]string{"assertion", liveSecret + " --redacted-live-boundary-- tail"})
+	delimMP, _ := redactedMultipart(t, [2]string{"x", "bravo"}, [2]string{"assertion", liveSecret + " --redacted-live-boundary-- tail"})
 	cutAfterDelim := delimMP[:strings.Index(delimMP, " tail")]
 	// A part that holds the redacted value inside its data.
-	recDoc, recDocCT := redactedMultipart(t, [2]string{"doc", "<a>REDACTED_abc</a>"}, [2]string{"x", "alpha1"})
-	liveDoc, liveDocCT := redactedMultipart(t, [2]string{"doc", "<a>" + liveSecret + "</a>"}, [2]string{"x", "bravo2"})
+	recDoc, recDocCT := redactedMultipart(t, [2]string{"doc", "<a>REDACTED_abc</a>"}, [2]string{"x", "alpha"})
+	liveDoc, liveDocCT := redactedMultipart(t, [2]string{"doc", "<a>" + liveSecret + "</a>"}, [2]string{"x", "bravo"})
 	// A part moved under another name that ends in the redacted part's.
-	liveMoved, liveMovedCT := redactedMultipart(t, [2]string{"data[assertion]", liveSecret}, [2]string{"x", "bravo2"})
+	liveMoved, liveMovedCT := redactedMultipart(t, [2]string{"data[assertion]", liveSecret}, [2]string{"x", "bravo"})
 	// The obfuscator redacts a number under a key it reads as a secret's
 	// (otp, pin) as another number, and anchors a pattern on its literal.
 	const liveNumber = "739164"
@@ -137,104 +137,104 @@ func redactedLiveCases(t *testing.T) []redactedLiveCase {
 	// form whose field changed: those calls go to another path too, so
 	// they miss either way.
 	return []redactedLiveCase{
-		{name: "json", url: "/x", ctype: jsonCT, rec: `{"assertion":"REDACTED_abc","x":"alpha1"}`, live: `{"assertion":"` + liveSecret + `","x":"bravo2"}`, noise: value},
-		{name: "json-array", url: "/x", ctype: jsonCT, rec: `{"items":[{"assertion":"REDACTED_abc"}],"x":"alpha1"}`, live: `{"items":[{"assertion":"` + liveSecret + `"}],"x":"bravo2"}`, noise: value},
-		{name: "json-type-changed", url: "/x", ctype: jsonCT, rec: `{"assertion":"REDACTED_abc","x":"alpha1"}`, live: `{"assertion":{"v":"` + liveSecret + `"},"x":"bravo2"}`, noise: value},
+		{name: "json", url: "/x", ctype: jsonCT, rec: `{"assertion":"REDACTED_abc","x":"alpha"}`, live: `{"assertion":"` + liveSecret + `","x":"bravo"}`, noise: value},
+		{name: "json-array", url: "/x", ctype: jsonCT, rec: `{"items":[{"assertion":"REDACTED_abc"}],"x":"alpha"}`, live: `{"items":[{"assertion":"` + liveSecret + `"}],"x":"bravo"}`, noise: value},
+		{name: "json-type-changed", url: "/x", ctype: jsonCT, rec: `{"assertion":"REDACTED_abc","x":"alpha"}`, live: `{"assertion":{"v":"` + liveSecret + `"},"x":"bravo"}`, noise: value},
 		// The obfuscator writes a form's redacted field twice: the value
 		// alone, and the key=value segment of its key (formKeyNoiseRegex).
-		{name: "form", url: "/x", liveURL: "/x/other", ctype: formCT, rec: `assertion=REDACTED_abc&x=alpha1`, live: `assertion=` + liveSecret + `&x=bravo2`, noise: []string{`^REDACTED_abc$`, `^assertion=[^&]+$`}},
+		{name: "form", url: "/x", liveURL: "/x/other", ctype: formCT, rec: `assertion=REDACTED_abc&x=alpha`, live: `assertion=` + liveSecret + `&x=bravo`, noise: []string{`^REDACTED_abc$`, `^assertion=[^&]+$`}},
 		{name: "multipart", url: "/x", liveURL: "/x/other", ctype: recMPCT, liveCtype: liveMPCT, rec: recMP, live: liveMP, noise: value},
-		{name: "query", url: "/x?assertion=REDACTED_abc", liveURL: "/x?assertion=" + liveSecret, ctype: jsonCT, rec: `{"x":"alpha1"}`, live: `{"x":"bravo2"}`, noise: value},
-		{name: "header", url: "/x", ctype: jsonCT, hdr: map[string]string{"X-Assertion": "REDACTED_abc"}, liveHdr: map[string]string{"X-Assertion": liveSecret}, rec: `{"x":"alpha1"}`, live: `{"x":"bravo2"}`, noise: value},
-		{name: "path-segment", url: "/x/REDACTED_abc/y", liveURL: "/x/" + liveSecret + "/y", ctype: jsonCT, rec: `{"x":"alpha1"}`, live: `{"x":"bravo2"}`, noise: value},
+		{name: "query", url: "/x?assertion=REDACTED_abc", liveURL: "/x?assertion=" + liveSecret, ctype: jsonCT, rec: `{"x":"alpha"}`, live: `{"x":"bravo"}`, noise: value},
+		{name: "header", url: "/x", ctype: jsonCT, hdr: map[string]string{"X-Assertion": "REDACTED_abc"}, liveHdr: map[string]string{"X-Assertion": liveSecret}, rec: `{"x":"alpha"}`, live: `{"x":"bravo"}`, noise: value},
+		{name: "path-segment", url: "/x/REDACTED_abc/y", liveURL: "/x/" + liveSecret + "/y", ctype: jsonCT, rec: `{"x":"alpha"}`, live: `{"x":"bravo"}`, noise: value},
 		{name: "whole-body", url: "/x", liveURL: "/x/other", ctype: "text/plain", hdr: other, liveHdr: liveOther, rec: "REDACTED_abc", live: liveSecret, noise: value},
-		{name: "json-root-array", url: "/x", ctype: jsonCT, hdr: other, liveHdr: liveOther, rec: `["REDACTED_abc","alpha1"]`, live: `["` + liveSecret + `","bravo2"]`, noise: value},
+		{name: "json-root-array", url: "/x", ctype: jsonCT, hdr: other, liveHdr: liveOther, rec: `["REDACTED_abc","alpha"]`, live: `["` + liveSecret + `","bravo"]`, noise: value},
 		{name: "json-root-string", url: "/x", liveURL: "/x/other", ctype: jsonCT, hdr: other, liveHdr: liveOther, rec: `"REDACTED_abc"`, live: `"` + liveSecret + `"`, noise: value},
-		{name: "json-root-array-of-objects", url: "/x", ctype: jsonCT, rec: `[{"assertion":"REDACTED_abc","x":"alpha1"}]`, live: `[{"assertion":"` + liveSecret + `","x":"bravo2"}]`, noise: value},
-		{name: "json-string-array", url: "/x", ctype: jsonCT, rec: `{"tags":["REDACTED_abc"],"x":"alpha1"}`, live: `{"tags":["` + liveSecret + `"],"x":"bravo2"}`, noise: value},
-		{name: "json-missing-in-live", url: "/x", ctype: jsonCT, hdr: map[string]string{"X-Assertion": "REDACTED_abc"}, liveHdr: map[string]string{"X-Assertion": liveSecret}, rec: `{"assertion":"REDACTED_abc","x":"alpha1"}`, live: `{"x":"bravo2"}`, noise: value},
-		{name: "form-escaped-value", url: "/x", liveURL: "/x/other", ctype: formCT, rec: `assertion=REDACTED%5Fabc&x=alpha1`, live: `assertion=` + liveSecret + `&x=bravo2`, noise: value},
-		{name: "form-key-pattern-only", url: "/x", liveURL: "/x/other", ctype: formCT, rec: `assertion=REDACTED_abc&x=alpha1`, live: `assertion=` + liveSecret + `&x=bravo2`, noise: []string{`^assertion=[^&]+$`}},
+		{name: "json-root-array-of-objects", url: "/x", ctype: jsonCT, rec: `[{"assertion":"REDACTED_abc","x":"alpha"}]`, live: `[{"assertion":"` + liveSecret + `","x":"bravo"}]`, noise: value},
+		{name: "json-string-array", url: "/x", ctype: jsonCT, rec: `{"tags":["REDACTED_abc"],"x":"alpha"}`, live: `{"tags":["` + liveSecret + `"],"x":"bravo"}`, noise: value},
+		{name: "json-missing-in-live", url: "/x", ctype: jsonCT, hdr: map[string]string{"X-Assertion": "REDACTED_abc"}, liveHdr: map[string]string{"X-Assertion": liveSecret}, rec: `{"assertion":"REDACTED_abc","x":"alpha"}`, live: `{"x":"bravo"}`, noise: value},
+		{name: "form-escaped-value", url: "/x", liveURL: "/x/other", ctype: formCT, rec: `assertion=REDACTED%5Fabc&x=alpha`, live: `assertion=` + liveSecret + `&x=bravo`, noise: value},
+		{name: "form-key-pattern-only", url: "/x", liveURL: "/x/other", ctype: formCT, rec: `assertion=REDACTED_abc&x=alpha`, live: `assertion=` + liveSecret + `&x=bravo`, noise: []string{`^assertion=[^&]+$`}},
 		{name: "multipart-cut-in-a-value", url: "/x", liveURL: "/x/other", ctype: recMPCT, liveCtype: liveMPCT, hdr: other, liveHdr: liveOther, rec: recMP, live: cutInValue, noise: value, wholeBody: true},
 		{name: "multipart-cut-in-a-header", url: "/x", liveURL: "/x/other", ctype: recMPCT, liveCtype: liveMPCT, hdr: other, liveHdr: liveOther, rec: recMP, live: cutInHeader, noise: value, wholeBody: true},
 		{name: "multipart-malformed-header", url: "/x", liveURL: "/x/other", ctype: recMPCT, liveCtype: liveMPCT, hdr: other, liveHdr: liveOther, rec: recMP, live: badHeader, noise: value, wholeBody: true},
 		{name: "multipart-cut-after-delimiter-text", url: "/x", liveURL: "/x/other", ctype: recMPCT, liveCtype: liveMPCT, hdr: other, liveHdr: liveOther, rec: recMP, live: cutAfterDelim, noise: value, wholeBody: true},
-		{name: "query-in-urlparams-only", url: "/x", params: map[string]string{"assertion": "REDACTED_abc"}, liveURL: "/x?assertion=" + liveSecret, ctype: jsonCT, rec: `{"x":"alpha1"}`, live: `{"x":"bravo2"}`, noise: value},
+		{name: "query-in-urlparams-only", url: "/x", params: map[string]string{"assertion": "REDACTED_abc"}, liveURL: "/x?assertion=" + liveSecret, ctype: jsonCT, rec: `{"x":"alpha"}`, live: `{"x":"bravo"}`, noise: value},
 		// A repeated parameter whose later recorded value was redacted.
-		{name: "query-repeated", url: "/x?assertion=public1&assertion=REDACTED_abc", params: map[string]string{}, liveURL: "/x?assertion=public1&assertion=" + liveSecret, ctype: jsonCT, rec: `{"x":"alpha1"}`, live: `{"x":"bravo2"}`, noise: value},
-		{name: "query-in-url-only", url: "/x?assertion=REDACTED_abc", params: map[string]string{}, liveURL: "/x?assertion=" + liveSecret, ctype: jsonCT, rec: `{"x":"alpha1"}`, live: `{"x":"bravo2"}`, noise: value},
+		{name: "query-repeated", url: "/x?assertion=public1&assertion=REDACTED_abc", params: map[string]string{}, liveURL: "/x?assertion=public1&assertion=" + liveSecret, ctype: jsonCT, rec: `{"x":"alpha"}`, live: `{"x":"bravo"}`, noise: value},
+		{name: "query-in-url-only", url: "/x?assertion=REDACTED_abc", params: map[string]string{}, liveURL: "/x?assertion=" + liveSecret, ctype: jsonCT, rec: `{"x":"alpha"}`, live: `{"x":"bravo"}`, noise: value},
 		// A test variable's place on the path makes the report name the
 		// path escaped, as a place counts it.
-		{name: "path-segment-route-variable", url: "/x/REDACTED_abc/y", liveURL: "/x/" + liveSecret + "/y", ctype: jsonCT, rec: `{"x":"alpha1"}`, live: `{"x":"bravo2"}`, noise: value, vars: models.MockVariables{"v": {Recorded: "y", Bind: "url.path[2]"}}},
-		{name: "path-segment-escaped-route-variable", url: "/x/REDACTED_abc/y", liveURL: "/x/" + liveSecret + "%2B/y", ctype: jsonCT, rec: `{"x":"alpha1"}`, live: `{"x":"bravo2"}`, noise: value, vars: models.MockVariables{"v": {Recorded: "y", Bind: "url.path[2]"}}},
+		{name: "path-segment-route-variable", url: "/x/REDACTED_abc/y", liveURL: "/x/" + liveSecret + "/y", ctype: jsonCT, rec: `{"x":"alpha"}`, live: `{"x":"bravo"}`, noise: value, vars: models.MockVariables{"v": {Recorded: "y", Bind: "url.path[2]"}}},
+		{name: "path-segment-escaped-route-variable", url: "/x/REDACTED_abc/y", liveURL: "/x/" + liveSecret + "%2B/y", ctype: jsonCT, rec: `{"x":"alpha"}`, live: `{"x":"bravo"}`, noise: value, vars: models.MockVariables{"v": {Recorded: "y", Bind: "url.path[2]"}}},
 		// The variable's place is the segment the recording redacted.
 		// A %2F in a segment before the redacted one does not shift it,
 		// and a %2F in the secret's own segment does not split it: a place
 		// counts the escaped path's segments, on both sides.
-		{name: "path-segment-after-an-escaped-slash", url: "/a%2Fb/REDACTED_abc/y", liveURL: "/a%2Fb/" + liveSecret + "/y", ctype: jsonCT, rec: `{"x":"alpha1"}`, live: `{"x":"bravo2"}`, noise: value},
-		{name: "path-segment-after-an-escaped-slash-route-variable", url: "/a%2Fb/REDACTED_abc/y", liveURL: "/a%2Fb/" + liveSecret + "/y", ctype: jsonCT, rec: `{"x":"alpha1"}`, live: `{"x":"bravo2"}`, noise: value, vars: models.MockVariables{"v": {Recorded: "y", Bind: "url.path[2]"}}},
-		{name: "path-segment-holding-an-escaped-slash", url: "/x/REDACTED_abc/y", liveURL: "/x/zq9Plm%2F3Xw7Rt/y", ctype: jsonCT, rec: `{"x":"alpha1"}`, live: `{"x":"bravo2"}`, noise: value, secrets: []string{"zq9Plm", "3Xw7Rt"}},
-		{name: "path-segment-holding-an-escaped-slash-route-variable", url: "/x/REDACTED_abc/y", liveURL: "/x/zq9Plm%2F3Xw7Rt/y", ctype: jsonCT, rec: `{"x":"alpha1"}`, live: `{"x":"bravo2"}`, noise: value, secrets: []string{"zq9Plm", "3Xw7Rt"}, vars: models.MockVariables{"v": {Recorded: "y", Bind: "url.path[2]"}}},
+		{name: "path-segment-after-an-escaped-slash", url: "/a%2Fb/REDACTED_abc/y", liveURL: "/a%2Fb/" + liveSecret + "/y", ctype: jsonCT, rec: `{"x":"alpha"}`, live: `{"x":"bravo"}`, noise: value},
+		{name: "path-segment-after-an-escaped-slash-route-variable", url: "/a%2Fb/REDACTED_abc/y", liveURL: "/a%2Fb/" + liveSecret + "/y", ctype: jsonCT, rec: `{"x":"alpha"}`, live: `{"x":"bravo"}`, noise: value, vars: models.MockVariables{"v": {Recorded: "y", Bind: "url.path[2]"}}},
+		{name: "path-segment-holding-an-escaped-slash", url: "/x/REDACTED_abc/y", liveURL: "/x/zq9Plm%2F3Xw7Rt/y", ctype: jsonCT, rec: `{"x":"alpha"}`, live: `{"x":"bravo"}`, noise: value, secrets: []string{"zq9Plm", "3Xw7Rt"}},
+		{name: "path-segment-holding-an-escaped-slash-route-variable", url: "/x/REDACTED_abc/y", liveURL: "/x/zq9Plm%2F3Xw7Rt/y", ctype: jsonCT, rec: `{"x":"alpha"}`, live: `{"x":"bravo"}`, noise: value, secrets: []string{"zq9Plm", "3Xw7Rt"}, vars: models.MockVariables{"v": {Recorded: "y", Bind: "url.path[2]"}}},
 		// A recorded segment whose pattern matches it decoded.
 		// A path-only recording that starts with "//" is a path, as the
 		// call's request line is: its segments count from the first "/".
-		{name: "path-segment-under-a-double-slash", url: "//v1/REDACTED_abc/y", liveURL: "//v1/" + liveSecret + "/y", ctype: jsonCT, rec: `{"x":"alpha1"}`, live: `{"x":"bravo2"}`, noise: value},
+		{name: "path-segment-under-a-double-slash", url: "//v1/REDACTED_abc/y", liveURL: "//v1/" + liveSecret + "/y", ctype: jsonCT, rec: `{"x":"alpha"}`, live: `{"x":"bravo"}`, noise: value},
 		// The mock's pattern names the segment as the URL holds it, escaped.
-		{name: "path-segment-pattern-on-the-escaped-form", url: "/x/REDACTED%2Fabc/y", liveURL: "/x/" + liveSecret + "/y", ctype: jsonCT, rec: `{"x":"alpha1"}`, live: `{"x":"bravo2"}`, noise: []string{`^REDACTED%2Fabc$`}},
-		{name: "path-segment-escaped-in-the-recording", url: "/x/REDACTED%20abc/y", liveURL: "/x/" + liveSecret + "/y", ctype: jsonCT, rec: `{"x":"alpha1"}`, live: `{"x":"bravo2"}`, noise: []string{`^REDACTED abc$`}},
+		{name: "path-segment-pattern-on-the-escaped-form", url: "/x/REDACTED%2Fabc/y", liveURL: "/x/" + liveSecret + "/y", ctype: jsonCT, rec: `{"x":"alpha"}`, live: `{"x":"bravo"}`, noise: []string{`^REDACTED%2Fabc$`}},
+		{name: "path-segment-escaped-in-the-recording", url: "/x/REDACTED%20abc/y", liveURL: "/x/" + liveSecret + "/y", ctype: jsonCT, rec: `{"x":"alpha"}`, live: `{"x":"bravo"}`, noise: []string{`^REDACTED abc$`}},
 		// A live body that does not read as the recording's did, whose
 		// recording redacted a field of it: JSON that does not parse (a
 		// trailing comma, two values), and a form or multipart form sent
 		// as another type.
-		{name: "json-does-not-parse", url: "/x", ctype: jsonCT, hdr: other, liveHdr: liveOther, rec: `{"assertion":"REDACTED_abc","x":"alpha1"}`, live: `{"assertion":"` + liveSecret + `","x":"bravo2",}`, noise: value, wholeBody: true},
-		{name: "json-two-values", url: "/x", ctype: jsonCT, hdr: other, liveHdr: liveOther, rec: `{"assertion":"REDACTED_abc","x":"alpha1"}`, live: `{"assertion":"` + liveSecret + `","x":"bravo2"}` + "\n" + `{"y":1}`, noise: value, wholeBody: true},
-		{name: "form-sent-as-another-type", url: "/x", liveURL: "/x/other", ctype: formCT, liveCtype: "text/plain", hdr: other, liveHdr: liveOther, rec: `assertion=REDACTED_abc&x=alpha1`, live: `assertion=` + liveSecret + `&x=bravo2`, noise: value, wholeBody: true},
+		{name: "json-does-not-parse", url: "/x", ctype: jsonCT, hdr: other, liveHdr: liveOther, rec: `{"assertion":"REDACTED_abc","x":"alpha"}`, live: `{"assertion":"` + liveSecret + `","x":"bravo",}`, noise: value, wholeBody: true},
+		{name: "json-two-values", url: "/x", ctype: jsonCT, hdr: other, liveHdr: liveOther, rec: `{"assertion":"REDACTED_abc","x":"alpha"}`, live: `{"assertion":"` + liveSecret + `","x":"bravo"}` + "\n" + `{"y":1}`, noise: value, wholeBody: true},
+		{name: "form-sent-as-another-type", url: "/x", liveURL: "/x/other", ctype: formCT, liveCtype: "text/plain", hdr: other, liveHdr: liveOther, rec: `assertion=REDACTED_abc&x=alpha`, live: `assertion=` + liveSecret + `&x=bravo`, noise: value, wholeBody: true},
 		{name: "multipart-sent-as-another-type", url: "/x", liveURL: "/x/other", ctype: recMPCT, liveCtype: "text/plain", hdr: other, liveHdr: liveOther, rec: recMP, live: liveMP, noise: value, wholeBody: true},
 		// Another type with the multipart boundary as a parameter: still
 		// not a multipart form.
 		{name: "multipart-sent-as-another-type-with-a-boundary", url: "/x", liveURL: "/x/other", ctype: recMPCT, liveCtype: strings.Replace(liveMPCT, "multipart/form-data", "text/plain", 1), hdr: other, liveHdr: liveOther, rec: recMP, live: liveMP, noise: value, wholeBody: true},
-		{name: "path-segment-at-its-route-variable", url: "/x/REDACTED_abc/y", liveURL: "/x/" + liveSecret + "/y", ctype: jsonCT, rec: `{"x":"alpha1"}`, live: `{"x":"bravo2"}`, noise: value, vars: models.MockVariables{"v": {Recorded: "REDACTED_abc", Bind: "url.path[1]"}}},
+		{name: "path-segment-at-its-route-variable", url: "/x/REDACTED_abc/y", liveURL: "/x/" + liveSecret + "/y", ctype: jsonCT, rec: `{"x":"alpha"}`, live: `{"x":"bravo"}`, noise: value, vars: models.MockVariables{"v": {Recorded: "REDACTED_abc", Bind: "url.path[1]"}}},
 		// A body not read for fields (XML, SOAP, text): the obfuscator
 		// redacts an XML element's text by its name, and a pattern's hit
 		// in a text, and anchors the pattern on the value alone. The
 		// value's place cannot be found in the call's body: it is redacted
 		// whole.
-		{name: "xml-element", url: "/x", liveURL: "/x/other", ctype: "application/xml", hdr: other, liveHdr: liveOther, rec: `<req><assertion>REDACTED_abc</assertion><x>alpha1</x></req>`, live: `<req><assertion>` + liveSecret + `</assertion><x>bravo2</x></req>`, noise: value, wholeBody: true},
+		{name: "xml-element", url: "/x", liveURL: "/x/other", ctype: "application/xml", hdr: other, liveHdr: liveOther, rec: `<req><assertion>REDACTED_abc</assertion><x>alpha</x></req>`, live: `<req><assertion>` + liveSecret + `</assertion><x>bravo</x></req>`, noise: value, wholeBody: true},
 		{name: "soap-element", url: "/x", liveURL: "/x/other", ctype: "text/xml", hdr: other, liveHdr: liveOther, rec: `<Envelope><Body><assertion>REDACTED_abc</assertion></Body></Envelope>`, live: `<Envelope><Body><assertion>` + liveSecret + `</assertion></Body></Envelope>`, noise: value, wholeBody: true},
-		{name: "text-token", url: "/x", liveURL: "/x/other", ctype: "text/plain", hdr: other, liveHdr: liveOther, rec: `assertion REDACTED_abc x alpha1`, live: `assertion ` + liveSecret + ` x bravo2`, noise: value, wholeBody: true},
+		{name: "text-token", url: "/x", liveURL: "/x/other", ctype: "text/plain", hdr: other, liveHdr: liveOther, rec: `assertion REDACTED_abc x alpha`, live: `assertion ` + liveSecret + ` x bravo`, noise: value, wholeBody: true},
 		// A multipart part's data is not read for fields either.
 		{name: "multipart-part-holding-a-redacted-value", url: "/x", liveURL: "/x/other", ctype: recDocCT, liveCtype: liveDocCT, rec: recDoc, live: liveDoc, noise: value},
 		// The obfuscator redacts a field by its key's name: the call's
 		// field under that key is redacted wherever it sits.
-		{name: "json-moved-field", url: "/x", ctype: jsonCT, rec: `{"assertion":"REDACTED_abc","x":"alpha1"}`, live: `{"data":{"assertion":"` + liveSecret + `"},"x":"bravo2"}`, noise: value},
-		{name: "json-moved-field-in-an-array", url: "/x", ctype: jsonCT, rec: `{"items":[{"assertion":"REDACTED_abc"}],"x":"alpha1"}`, live: `{"data":[{"assertion":{"v":"` + liveSecret + `"}}],"x":"bravo2"}`, noise: value},
-		{name: "form-moved-field", url: "/x", liveURL: "/x/other", ctype: formCT, rec: `assertion=REDACTED_abc&x=alpha1`, live: `data.assertion=` + liveSecret + `&x=bravo2`, noise: value},
-		{name: "form-moved-bracket-key", url: "/x", liveURL: "/x/other", ctype: formCT, rec: `user[assertion]=REDACTED_abc&x=alpha1`, live: `data[assertion]=` + liveSecret + `&x=bravo2`, noise: value},
-		{name: "json-moved-string-array", url: "/x", ctype: jsonCT, rec: `{"tags":["REDACTED_abc"],"x":"alpha1"}`, live: `{"data":{"tags":["` + liveSecret + `"]},"x":"bravo2"}`, noise: value},
+		{name: "json-moved-field", url: "/x", ctype: jsonCT, rec: `{"assertion":"REDACTED_abc","x":"alpha"}`, live: `{"data":{"assertion":"` + liveSecret + `"},"x":"bravo"}`, noise: value},
+		{name: "json-moved-field-in-an-array", url: "/x", ctype: jsonCT, rec: `{"items":[{"assertion":"REDACTED_abc"}],"x":"alpha"}`, live: `{"data":[{"assertion":{"v":"` + liveSecret + `"}}],"x":"bravo"}`, noise: value},
+		{name: "form-moved-field", url: "/x", liveURL: "/x/other", ctype: formCT, rec: `assertion=REDACTED_abc&x=alpha`, live: `data.assertion=` + liveSecret + `&x=bravo`, noise: value},
+		{name: "form-moved-bracket-key", url: "/x", liveURL: "/x/other", ctype: formCT, rec: `user[assertion]=REDACTED_abc&x=alpha`, live: `data[assertion]=` + liveSecret + `&x=bravo`, noise: value},
+		{name: "json-moved-string-array", url: "/x", ctype: jsonCT, rec: `{"tags":["REDACTED_abc"],"x":"alpha"}`, live: `{"data":{"tags":["` + liveSecret + `"]},"x":"bravo"}`, noise: value},
 		{name: "multipart-moved-field", url: "/x", liveURL: "/x/other", ctype: recMPCT, liveCtype: liveMovedCT, rec: recMP, live: liveMoved, noise: value},
-		{name: "json-number", url: "/x", ctype: jsonCT, rec: `{"otp":482913,"x":"alpha1"}`, live: `{"otp":` + liveNumber + `,"x":"bravo2"}`, noise: number, secrets: numberSecret},
-		{name: "json-number-nested", url: "/x", ctype: jsonCT, rec: `{"card":{"pin":482913},"x":"alpha1"}`, live: `{"card":{"pin":` + liveNumber + `},"x":"bravo2"}`, noise: number, secrets: numberSecret},
-		{name: "json-number-in-an-array", url: "/x", ctype: jsonCT, rec: `{"codes":[482913],"x":"alpha1"}`, live: `{"codes":[` + liveNumber + `],"x":"bravo2"}`, noise: number, secrets: numberSecret},
-		{name: "json-number-moved", url: "/x", ctype: jsonCT, rec: `{"otp":482913,"x":"alpha1"}`, live: `{"x":"bravo2","data":{"otp":` + liveNumber + `}}`, noise: number, secrets: numberSecret},
+		{name: "json-number", url: "/x", ctype: jsonCT, rec: `{"otp":482913,"x":"alpha"}`, live: `{"otp":` + liveNumber + `,"x":"bravo"}`, noise: number, secrets: numberSecret},
+		{name: "json-number-nested", url: "/x", ctype: jsonCT, rec: `{"card":{"pin":482913},"x":"alpha"}`, live: `{"card":{"pin":` + liveNumber + `},"x":"bravo"}`, noise: number, secrets: numberSecret},
+		{name: "json-number-in-an-array", url: "/x", ctype: jsonCT, rec: `{"codes":[482913],"x":"alpha"}`, live: `{"codes":[` + liveNumber + `],"x":"bravo"}`, noise: number, secrets: numberSecret},
+		{name: "json-number-moved", url: "/x", ctype: jsonCT, rec: `{"otp":482913,"x":"alpha"}`, live: `{"x":"bravo","data":{"otp":` + liveNumber + `}}`, noise: number, secrets: numberSecret},
 		// The obfuscator redacts a URL a JSON string holds in the URL's
 		// structure (a query value, a path segment), anchoring a pattern
 		// on that part alone: the string is redacted whole.
-		{name: "json-url-query-value", url: "/x", ctype: jsonCT, rec: `{"callback":"https://h.example/cb?sig=REDACTED_abc","x":"alpha1"}`, live: `{"callback":"https://h.example/cb?sig=` + liveSecret + `","x":"bravo2"}`, noise: value},
-		{name: "json-url-path-segment", url: "/x", ctype: jsonCT, rec: `{"callback":"https://h.example/hooks/REDACTED_abc","x":"alpha1"}`, live: `{"callback":"https://h.example/hooks/` + liveSecret + `","x":"bravo2"}`, noise: value},
-		{name: "json-url-array-element", url: "/x", ctype: jsonCT, rec: `{"urls":["https://h.example/cb?sig=REDACTED_abc"],"x":"alpha1"}`, live: `{"urls":["https://h.example/cb?sig=` + liveSecret + `"],"x":"bravo2"}`, noise: value},
+		{name: "json-url-query-value", url: "/x", ctype: jsonCT, rec: `{"callback":"https://h.example/cb?sig=REDACTED_abc","x":"alpha"}`, live: `{"callback":"https://h.example/cb?sig=` + liveSecret + `","x":"bravo"}`, noise: value},
+		{name: "json-url-path-segment", url: "/x", ctype: jsonCT, rec: `{"callback":"https://h.example/hooks/REDACTED_abc","x":"alpha"}`, live: `{"callback":"https://h.example/hooks/` + liveSecret + `","x":"bravo"}`, noise: value},
+		{name: "json-url-array-element", url: "/x", ctype: jsonCT, rec: `{"urls":["https://h.example/cb?sig=REDACTED_abc"],"x":"alpha"}`, live: `{"urls":["https://h.example/cb?sig=` + liveSecret + `"],"x":"bravo"}`, noise: value},
 		{name: "json-url-root-string", url: "/x", liveURL: "/x/other", ctype: jsonCT, hdr: other, liveHdr: liveOther, rec: `"https://h.example/cb?sig=REDACTED_abc"`, live: `"https://h.example/cb?sig=` + liveSecret + `"`, noise: value, wholeBody: true},
 		// A JSON body with data after its value does not read as JSON
 		// (json.Unmarshal's rule): it is not read for fields.
-		{name: "json-with-data-after-the-value", url: "/x", liveURL: "/x/other", ctype: jsonCT, hdr: other, liveHdr: liveOther, rec: `{"x":"alpha1"} REDACTED_abc`, live: `{"x":"bravo2"} ` + liveSecret, noise: value, wholeBody: true},
+		{name: "json-with-data-after-the-value", url: "/x", liveURL: "/x/other", ctype: jsonCT, hdr: other, liveHdr: liveOther, rec: `{"x":"alpha"} REDACTED_abc`, live: `{"x":"bravo"} ` + liveSecret, noise: value, wholeBody: true},
 		// A pattern is read as written (the matcher's rule), not only with
 		// its anchors dropped: "^+" is one or more starts of the text, a
 		// pattern that names the value it anchors, and "+" alone does not
 		// compile.
-		{name: "json-pattern-with-a-repeated-anchor", url: "/x", ctype: jsonCT, rec: `{"assertion":"REDACTED_abc","x":"alpha1"}`, live: `{"assertion":"` + liveSecret + `","x":"bravo2"}`, noise: []string{`^+REDACTED_abc$`}},
+		{name: "json-pattern-with-a-repeated-anchor", url: "/x", ctype: jsonCT, rec: `{"assertion":"REDACTED_abc","x":"alpha"}`, live: `{"assertion":"` + liveSecret + `","x":"bravo"}`, noise: []string{`^+REDACTED_abc$`}},
 		// A recorded URL that does not parse, at a mock that redacted
 		// something: its places cannot be found, so the call's path and
 		// query values are redacted whole.
-		{name: "url-does-not-parse", url: "/x/%zz/REDACTED_abc", liveURL: "/x/zz/" + liveSecret + "?q=" + liveSecret, ctype: jsonCT, rec: `{"x":"alpha1"}`, live: `{"x":"bravo2"}`, noise: value},
+		{name: "url-does-not-parse", url: "/x/%zz/REDACTED_abc", liveURL: "/x/zz/" + liveSecret + "?q=" + liveSecret, ctype: jsonCT, rec: `{"x":"alpha"}`, live: `{"x":"bravo"}`, noise: value},
 	}
 }
 
@@ -306,7 +306,7 @@ func TestMissReportRedactsTheLiveValueAtARedactedPlace(t *testing.T) {
 					diag = d
 				} else {
 					t.Setenv(provenswitch.Env, "")
-					ok, _, d, err := newHTTP().match(context.Background(), in, &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}, nil, nil, nil, true, false, true, true, true)
+					ok, _, d, err := newHTTP().match(withExactMatching(context.Background(), false), in, &exactMatchingMockReplayDb{mockMemDb: &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}, armed: false}, nil, nil, nil, true, false, true, true, true)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -315,7 +315,7 @@ func TestMissReportRedactsTheLiveValueAtARedactedPlace(t *testing.T) {
 					}
 					diag = d
 				}
-				r := newHTTP().buildHTTPMismatchReport(context.Background(), request, []byte(c.live), &mockMemDb{mocks: []*models.Mock{m}}, nil, nil, nil, diag)
+				r := newHTTP().buildHTTPMismatchReport(withExactMatching(context.Background(), on), request, []byte(c.live), &exactMatchingMockReplayDb{mockMemDb: &mockMemDb{mocks: []*models.Mock{m}}, armed: on}, nil, nil, nil, diag)
 				if r == nil {
 					t.Fatal("no report")
 				}
@@ -361,7 +361,7 @@ func TestMissReportRedactsTheLiveValueAtARedactedPlace(t *testing.T) {
 				if body := r.ReceivedReq[strings.Index(r.ReceivedReq, "\n\n")+2:]; c.wholeBody && body != valueRedacted {
 					t.Errorf("a live body that does not read, at a recording that redacted a field of it, is not redacted whole:\n%s", body)
 				}
-				if !strings.Contains(r.ReceivedReq, "bravo2") {
+				if !strings.Contains(r.ReceivedReq, "bravo") {
 					t.Errorf("ReceivedReq lost the rest of the call:\n%s", r.ReceivedReq)
 				}
 				if mode == "off-stated-lifetime" {
@@ -464,15 +464,15 @@ func TestSessionHintNamesAnEmptyPathSlash(t *testing.T) {
 // A field diff that carries no values (a form field, an array element under
 // the switch) is not shown as two empty values.
 func TestMissReportFieldWithoutValuesIsNotTwoEmptyValues(t *testing.T) {
-	m := recorded("m", "/x", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, `x=alpha1`)
-	in := sent("/x", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, `x=bravo2`)
+	m := recorded("m", "/x", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, `x=alpha`)
+	in := sent("/x", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, `x=bravo`)
 	got, diag := strictMatch(t, in, nil, nil, nil, m)
 	if got != nil {
 		t.Fatal("served a call that differs in x")
 	}
-	request, _ := http.NewRequest("POST", "http://api.example/x", strings.NewReader(`x=bravo2`))
+	request, _ := http.NewRequest("POST", "http://api.example/x", strings.NewReader(`x=bravo`))
 	request.Header = in.header.Clone()
-	r := newHTTP().buildHTTPMismatchReport(context.Background(), request, []byte(`x=bravo2`), &mockMemDb{mocks: []*models.Mock{m}}, nil, nil, nil, diag)
+	r := newHTTP().buildHTTPMismatchReport(context.Background(), request, []byte(`x=bravo`), &mockMemDb{mocks: []*models.Mock{m}}, nil, nil, nil, diag)
 	if r == nil || !strings.Contains(r.Diff, "body.x") {
 		t.Fatalf("the report does not name body.x: %+v", r)
 	}
@@ -536,7 +536,7 @@ func TestAnsweredAndPairedReportsRedactTheLiveValueAtARedactedSegment(t *testing
 					t.Fatalf("the walk answered %d (%+v); want the miss naming %s", i, answered, m.Name)
 				}
 				diag := &matchDiag{phase: models.MatchPhaseExhausted, candidates: 1, pool: []*models.Mock{m}, answered: answered}
-				r := newHTTP().buildHTTPMismatchReport(context.Background(), request, []byte(c.live), &mockMemDb{mocks: []*models.Mock{m}}, nil, nil, nil, diag)
+				r := newHTTP().buildHTTPMismatchReport(withExactMatching(context.Background(), on), request, []byte(c.live), &exactMatchingMockReplayDb{mockMemDb: &mockMemDb{mocks: []*models.Mock{m}}, armed: on}, nil, nil, nil, diag)
 				noSecret(t, r, true)
 				if got := c.carried(t, r); len(got) > 0 {
 					t.Errorf("the report carries %q: summary %s", got, r.ActualSummary)
@@ -777,7 +777,7 @@ func TestMissErrorAndLogsNameTheCallRedacted(t *testing.T) {
 					raw := "POST /x/" + live + "/y?k=v HTTP/1.1\r\nHost: api.example\r\nContent-Type: application/json\r\nContent-Length: " + strconv.Itoa(len(body)) + "\r\n\r\n" + body
 					done := make(chan error, 1)
 					go func() {
-						done <- h.decodeHTTP(ctx, []byte(raw), proxy, &models.ConditionalDstCfg{Addr: "127.0.0.1:1"}, &mockMemDb{mocks: mocks, updateUnFilteredReturn: true}, models.OutgoingOptions{})
+						done <- h.decodeHTTP(ctx, []byte(raw), proxy, &models.ConditionalDstCfg{Addr: "127.0.0.1:1"}, &exactMatchingMockReplayDb{mockMemDb: &mockMemDb{mocks: mocks, updateUnFilteredReturn: true}, armed: on}, models.OutgoingOptions{})
 					}()
 					go func() { _, _ = io.Copy(io.Discard, app) }()
 					err := awaitDone(t, done, "decodeHTTP returning")
@@ -894,7 +894,7 @@ func TestAMissIsRedactedByEveryRecordingOfThePool(t *testing.T) {
 	const jsonCT = "application/json"
 	value := []string{`^REDACTED_abc$`}
 	jsonHdr := map[string]string{"Content-Type": jsonCT}
-	text := map[string]string{"Content-Type": "text/plain", "X-Other": "alpha1"}
+	text := map[string]string{"Content-Type": "text/plain", "X-Other": "alpha"}
 	type pooled struct {
 		name               string
 		aURL, bURL, live   string
@@ -909,16 +909,16 @@ func TestAMissIsRedactedByEveryRecordingOfThePool(t *testing.T) {
 		return out
 	}
 	cases := []pooled{
-		{name: "segment", aURL: "/x/REDACTED_abc/y", bURL: "/x/q9P/y", live: "/x/" + liveSecret + "/y", aHdr: jsonHdr, bHdr: jsonHdr, inHdr: jsonHdr, aBody: `{"x":"alpha1"}`, bBody: `{"x":"alpha1"}`, body: `{"x":"bravo2"}`},
-		{name: "query", aURL: "/x/aa?sig=REDACTED_abc", bURL: "/x", live: "/x?sig=" + liveSecret, aHdr: jsonHdr, bHdr: jsonHdr, inHdr: jsonHdr, aBody: `{"x":"alpha1"}`, bBody: `{"x":"alpha1"}`, body: `{"x":"bravo2"}`},
-		{name: "header", aURL: "/x/aa", bURL: "/x", live: "/x", aHdr: with(jsonHdr, "X-Sig", "REDACTED_abc"), bHdr: jsonHdr, inHdr: with(jsonHdr, "X-Sig", liveSecret), aBody: `{"x":"alpha1"}`, bBody: `{"x":"alpha1"}`, body: `{"x":"bravo2"}`},
-		{name: "json-field", aURL: "/x/aa", bURL: "/x", live: "/x", aHdr: jsonHdr, bHdr: jsonHdr, inHdr: jsonHdr, aBody: `{"assertion":"REDACTED_abc","x":"alpha1"}`, bBody: `{"x":"alpha1"}`, body: `{"assertion":"` + liveSecret + `","x":"bravo2"}`},
-		{name: "json-moved-field", aURL: "/x/aa", bURL: "/x", live: "/x", aHdr: jsonHdr, bHdr: jsonHdr, inHdr: jsonHdr, aBody: `{"assertion":"REDACTED_abc","x":"alpha1"}`, bBody: `{"x":"alpha1"}`, body: `{"data":{"assertion":"` + liveSecret + `"},"x":"bravo2"}`},
+		{name: "segment", aURL: "/x/REDACTED_abc/y", bURL: "/x/q9P/y", live: "/x/" + liveSecret + "/y", aHdr: jsonHdr, bHdr: jsonHdr, inHdr: jsonHdr, aBody: `{"x":"alpha"}`, bBody: `{"x":"alpha"}`, body: `{"x":"bravo"}`},
+		{name: "query", aURL: "/x/aa?sig=REDACTED_abc", bURL: "/x", live: "/x?sig=" + liveSecret, aHdr: jsonHdr, bHdr: jsonHdr, inHdr: jsonHdr, aBody: `{"x":"alpha"}`, bBody: `{"x":"alpha"}`, body: `{"x":"bravo"}`},
+		{name: "header", aURL: "/x/aa", bURL: "/x", live: "/x", aHdr: with(jsonHdr, "X-Sig", "REDACTED_abc"), bHdr: jsonHdr, inHdr: with(jsonHdr, "X-Sig", liveSecret), aBody: `{"x":"alpha"}`, bBody: `{"x":"alpha"}`, body: `{"x":"bravo"}`},
+		{name: "json-field", aURL: "/x/aa", bURL: "/x", live: "/x", aHdr: jsonHdr, bHdr: jsonHdr, inHdr: jsonHdr, aBody: `{"assertion":"REDACTED_abc","x":"alpha"}`, bBody: `{"x":"alpha"}`, body: `{"assertion":"` + liveSecret + `","x":"bravo"}`},
+		{name: "json-moved-field", aURL: "/x/aa", bURL: "/x", live: "/x", aHdr: jsonHdr, bHdr: jsonHdr, inHdr: jsonHdr, aBody: `{"assertion":"REDACTED_abc","x":"alpha"}`, bBody: `{"x":"alpha"}`, body: `{"data":{"assertion":"` + liveSecret + `"},"x":"bravo"}`},
 		// A root array's elements are a field with no key ("[]"): found by
 		// the field's name alone.
-		{name: "json-root-array", aURL: "/x/aa", bURL: "/x", live: "/x", aHdr: jsonHdr, bHdr: jsonHdr, inHdr: with(jsonHdr, "X-Other", "bravo2"), aBody: `["REDACTED_abc","alpha1"]`, bBody: `["q9P","alpha1"]`, body: `["` + liveSecret + `","bravo2"]`},
-		{name: "text-body", aURL: "/x/aa", bURL: "/x/otherz", live: "/x/other", aHdr: text, bHdr: text, inHdr: map[string]string{"Content-Type": "text/plain", "X-Other": "bravo2"}, aBody: `token REDACTED_abc`, bBody: `hello`, body: `token ` + liveSecret},
-		{name: "url-does-not-parse", aURL: "/x/%zz/REDACTED_abc", bURL: "/x/zz/q9P", live: "/x/zz/" + liveSecret, aHdr: jsonHdr, bHdr: jsonHdr, inHdr: jsonHdr, aBody: `{"x":"alpha1"}`, bBody: `{"x":"alpha1"}`, body: `{"x":"bravo2"}`},
+		{name: "json-root-array", aURL: "/x/aa", bURL: "/x", live: "/x", aHdr: jsonHdr, bHdr: jsonHdr, inHdr: with(jsonHdr, "X-Other", "bravo"), aBody: `["REDACTED_abc","alpha"]`, bBody: `["q9P","alpha"]`, body: `["` + liveSecret + `","bravo"]`},
+		{name: "text-body", aURL: "/x/aa", bURL: "/x/otherz", live: "/x/other", aHdr: text, bHdr: text, inHdr: map[string]string{"Content-Type": "text/plain", "X-Other": "bravo"}, aBody: `token REDACTED_abc`, bBody: `hello`, body: `token ` + liveSecret},
+		{name: "url-does-not-parse", aURL: "/x/%zz/REDACTED_abc", bURL: "/x/zz/q9P", live: "/x/zz/" + liveSecret, aHdr: jsonHdr, bHdr: jsonHdr, inHdr: jsonHdr, aBody: `{"x":"alpha"}`, bBody: `{"x":"alpha"}`, body: `{"x":"bravo"}`},
 	}
 	for _, c := range cases {
 		for _, mode := range []string{"off", "off-stated-lifetime", "on"} {
@@ -947,7 +947,7 @@ func TestAMissIsRedactedByEveryRecordingOfThePool(t *testing.T) {
 					diag = d
 				} else {
 					t.Setenv(provenswitch.Env, "")
-					ok, _, d, err := newHTTP().match(context.Background(), in, &mockMemDb{mocks: []*models.Mock{b, a, far}, updateUnFilteredReturn: true}, nil, nil, nil, true, false, true, true, true)
+					ok, _, d, err := newHTTP().match(withExactMatching(context.Background(), false), in, &exactMatchingMockReplayDb{mockMemDb: &mockMemDb{mocks: []*models.Mock{b, a, far}, updateUnFilteredReturn: true}, armed: false}, nil, nil, nil, true, false, true, true, true)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -956,7 +956,7 @@ func TestAMissIsRedactedByEveryRecordingOfThePool(t *testing.T) {
 					}
 					diag = d
 				}
-				r := newHTTP().buildHTTPMismatchReport(context.Background(), request, []byte(c.body), &mockMemDb{mocks: []*models.Mock{b, a, far}}, nil, nil, nil, diag)
+				r := newHTTP().buildHTTPMismatchReport(withExactMatching(context.Background(), mode == "on"), request, []byte(c.body), &exactMatchingMockReplayDb{mockMemDb: &mockMemDb{mocks: []*models.Mock{b, a, far}}, armed: mode == "on"}, nil, nil, nil, diag)
 				if r == nil {
 					t.Fatal("no report")
 				}
@@ -971,7 +971,7 @@ func TestAMissIsRedactedByEveryRecordingOfThePool(t *testing.T) {
 				// The rest of the call still shows, and the path diff names
 				// the recorded path, but where a recorded URL that does not
 				// parse leaves no place of the path to find.
-				if !strings.Contains(r.ReceivedReq, "bravo2") {
+				if !strings.Contains(r.ReceivedReq, "bravo") {
 					t.Errorf("ReceivedReq lost what no recording redacted:\n%s", r.ReceivedReq)
 				}
 				for _, d := range r.FieldDiffs {
@@ -1029,7 +1029,7 @@ func TestAnAnsweredMissIsRedactedByEveryRecordingOfThePool(t *testing.T) {
 				diag.pool = []*models.Mock{b}
 				db = answeredStore{mockMemDb: &mockMemDb{mocks: []*models.Mock{b}}, answered: []*models.Mock{a}, complete: true}
 			}
-			r := newHTTP().buildHTTPMismatchReport(context.Background(), request, []byte(`{"x":"bravo2"}`), db, nil, nil, nil, diag)
+			r := newHTTP().buildHTTPMismatchReport(withExactMatching(context.Background(), mode == "on"), request, []byte(`{"x":"bravo2"}`), db, nil, nil, nil, diag)
 			if r == nil || r.ClosestMock != "b" {
 				t.Fatalf("the report %+v does not name the walk's last recording b", r)
 			}
@@ -1107,7 +1107,7 @@ func TestAMissWithNoClosestRecordingNamesNoSecret(t *testing.T) {
 			t.Run("the-pool-cannot-be-read/off-stated-lifetime", func(t *testing.T) {
 				t.Setenv(provenswitch.Env, "")
 				request := newReq()
-				r := newHTTP().buildHTTPMismatchReport(context.Background(), request, []byte(`{}`), statedDb{MockMemDb: &mockMemDb{err: errors.New("read failed")}, states: true}, nil, nil, nil, nil)
+				r := newHTTP().buildHTTPMismatchReport(withExactMatching(context.Background(), false), request, []byte(`{}`), statedDb{MockMemDb: &mockMemDb{err: errors.New("read failed")}, states: true}, nil, nil, nil, nil)
 				check(t, r, request, "POST /{}/{}/{}")
 				sessionHintMatchesTheCall(t, r, request)
 			})

@@ -57,8 +57,30 @@ func (a *Agent) seedBackgroundRecordings(params models.MockFilterParams, residen
 	var err error
 	if len(params.BackgroundMocks) > 0 {
 		recs, err = backgroundRecordingsOf(params.BackgroundMocks, params.StartupMocks, resident, disks...)
-	} else if params.DeriveBackgroundFromWindows && len(params.RecordedWindows) > 0 && !params.ExactStaging {
-		recs, err = derivedBackgroundRecordingsOf(params.RecordedWindows, resident, disks...)
+	}
+	if err == nil && params.DeriveBackgroundFromWindows && (len(params.BackgroundMocks) == 0 || params.AppendDerivedBackground) && len(params.RecordedWindows) > 0 && !params.ExactStaging {
+		derived, derr := derivedBackgroundRecordingsOf(params.RecordedWindows, resident, disks...)
+		if derr != nil {
+			err = derr
+		} else if len(recs) == 0 {
+			recs = derived
+		} else if len(derived) > 0 {
+			seen := make(map[string]struct{}, len(recs))
+			for _, rec := range recs {
+				if rec.Mock != nil && rec.Mock.Name != "" {
+					seen[rec.Mock.Name] = struct{}{}
+				}
+			}
+			for _, rec := range derived {
+				if rec.Mock != nil && rec.Mock.Name != "" {
+					if _, dup := seen[rec.Mock.Name]; dup {
+						continue
+					}
+					seen[rec.Mock.Name] = struct{}{}
+				}
+				recs = append(recs, rec)
+			}
+		}
 	}
 	if err != nil {
 		a.logger.Warn("could not read the test set's background recordings; every call that misses stays its test's miss",
@@ -156,12 +178,13 @@ func backgroundRecordingsOf(names, startup []string, resident [][]*models.Mock, 
 		want[n] = true
 	}
 	plain := make(map[string]bool, len(startup))
-	if provenswitch.On() {
+	if provenswitch.ExactMatching() {
 		for _, n := range startup {
 			plain[n] = true
 		}
 	}
 	var recs []models.BackgroundRecording
+	var hydrateErr error
 	got := make(map[string]bool, len(names))
 	tracker := newPrevCallTracker()
 	err := streamRecordedMerged(resident, disks, func(mk *models.Mock) bool {
@@ -175,14 +198,29 @@ func backgroundRecordingsOf(names, startup []string, resident [][]*models.Mock, 
 		tracker.recordCall(mk)
 		if want[mk.Name] && !got[mk.Name] {
 			got[mk.Name] = true
+			kept := mk
+			if kept.HasSpilledResponse() && (kept.Kind == models.MySQL || kept.Kind == models.GRPC_EXPORT) {
+				cp := kept.ShallowCopy()
+				if herr := cp.HydrateResponse(); herr != nil {
+					hydrateErr = herr
+					return false
+				}
+				kept = cp
+			}
 			recs = append(recs, models.BackgroundRecording{
-				Mock:    mk,
+				Mock:    kept,
 				From:    from,
-				Startup: plain[mk.Name] && models.StartupDeclarable(mk) && !mk.DeclaredSessionCall(),
+				Startup: plain[mk.Name] && models.StartupDeclarable(mk) && !mk.ServedAsSessionCall(),
 			})
+			if len(got) == len(want) {
+				return false
+			}
 		}
 		return true
 	})
+	if hydrateErr != nil {
+		return nil, hydrateErr
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -213,6 +251,76 @@ func streamRecordedMerged(resident [][]*models.Mock, disks []*proxyPkg.DiskMocks
 			active = append(active, d)
 		}
 	}
+	// When merging multiple disk stores where all but at most one store are
+	// tiny (<= 64 mocks AND <= 8 MiB EstimatedDecodedBytes in total), fold the
+	// tiny stores into sorted slices before/after the surviving disk so we
+	// avoid 30,000+ iter.Pull coroutine switches while keeping decoded RAM
+	// strictly bounded and preserving exact equal-timestamp tie-break order
+	// (res -> earlier disk -> later disk).
+	var resAfter []*models.Mock
+	if len(active) > 1 {
+		const tinyDiskFoldLimit = 64
+		const tinyDiskFoldMaxBytes int64 = 8 << 20 // 8 MiB decoded cap
+		largeIdx := -1
+		canFold := true
+		var foldedBytes int64
+		for i, d := range active {
+			est := d.EstimatedDecodedBytes()
+			if d.Len() > tinyDiskFoldLimit || est < 0 || est > tinyDiskFoldMaxBytes {
+				if largeIdx >= 0 {
+					canFold = false
+					break
+				}
+				largeIdx = i
+				continue
+			}
+			foldedBytes += est
+		}
+		if canFold && foldedBytes > tinyDiskFoldMaxBytes {
+			canFold = false
+		}
+		if canFold {
+			foldedBefore := false
+			foldedAfter := false
+			for i, d := range active {
+				if i == largeIdx {
+					continue
+				}
+				dst := &res
+				if largeIdx >= 0 && i > largeIdx {
+					dst = &resAfter
+				}
+				if err := d.StreamRecordedRequestsOnly(func(dm *models.Mock) bool {
+					if dm != nil {
+						*dst = append(*dst, dm)
+					}
+					return true
+				}); err != nil {
+					return err
+				}
+				if dst == &res {
+					foldedBefore = true
+				} else {
+					foldedAfter = true
+				}
+			}
+			if foldedBefore {
+				slices.SortStableFunc(res, func(a, b *models.Mock) int {
+					return a.Spec.ReqTimestampMock.Compare(b.Spec.ReqTimestampMock)
+				})
+			}
+			if foldedAfter {
+				slices.SortStableFunc(resAfter, func(a, b *models.Mock) int {
+					return a.Spec.ReqTimestampMock.Compare(b.Spec.ReqTimestampMock)
+				})
+			}
+			if largeIdx >= 0 {
+				active = []*proxyPkg.DiskMocks{active[largeIdx]}
+			} else {
+				active = nil
+			}
+		}
+	}
 
 	if len(active) == 0 {
 		for _, mk := range res {
@@ -224,18 +332,37 @@ func streamRecordedMerged(resident [][]*models.Mock, disks []*proxyPkg.DiskMocks
 	}
 
 	if len(active) == 1 {
-		ri := 0
+		ri, ai := 0, 0
 		stopped := false
-		err := active[0].StreamRecorded(func(dm *models.Mock) bool {
+		emitBefore := func(limit time.Time) bool {
+			for ri < len(res) || ai < len(resAfter) {
+				rOK := ri < len(res) && !res[ri].Spec.ReqTimestampMock.After(limit)
+				aOK := ai < len(resAfter) && resAfter[ai].Spec.ReqTimestampMock.Before(limit)
+				if !rOK && !aOK {
+					return true
+				}
+				if rOK && (!aOK || !res[ri].Spec.ReqTimestampMock.After(resAfter[ai].Spec.ReqTimestampMock)) {
+					if !visit(res[ri]) {
+						stopped = true
+						return false
+					}
+					ri++
+				} else {
+					if !visit(resAfter[ai]) {
+						stopped = true
+						return false
+					}
+					ai++
+				}
+			}
+			return true
+		}
+		err := active[0].StreamRecordedRequestsOnly(func(dm *models.Mock) bool {
 			if dm == nil {
 				return true
 			}
-			for ri < len(res) && !res[ri].Spec.ReqTimestampMock.After(dm.Spec.ReqTimestampMock) {
-				if !visit(res[ri]) {
-					stopped = true
-					return false
-				}
-				ri++
+			if !emitBefore(dm.Spec.ReqTimestampMock) {
+				return false
 			}
 			if !visit(dm) {
 				stopped = true
@@ -249,9 +376,17 @@ func streamRecordedMerged(resident [][]*models.Mock, disks []*proxyPkg.DiskMocks
 		if stopped {
 			return nil
 		}
-		for ; ri < len(res); ri++ {
-			if !visit(res[ri]) {
-				return nil
+		for ri < len(res) || ai < len(resAfter) {
+			if ri < len(res) && (ai >= len(resAfter) || !res[ri].Spec.ReqTimestampMock.After(resAfter[ai].Spec.ReqTimestampMock)) {
+				if !visit(res[ri]) {
+					return nil
+				}
+				ri++
+			} else {
+				if !visit(resAfter[ai]) {
+					return nil
+				}
+				ai++
 			}
 		}
 		return nil
@@ -274,7 +409,7 @@ func streamRecordedMerged(resident [][]*models.Mock, disks []*proxyPkg.DiskMocks
 		var streamErr error
 		diskRef := d
 		next, stop := iter.Pull(func(yield func(*models.Mock) bool) {
-			streamErr = diskRef.StreamRecorded(func(dm *models.Mock) bool {
+			streamErr = diskRef.StreamRecordedRequestsOnly(func(dm *models.Mock) bool {
 				if dm == nil {
 					return true
 				}

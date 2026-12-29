@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/models"
@@ -242,13 +243,33 @@ func (p *Proxy) ServeInstance(inst uint32) (agent.ExactServer, error) {
 	}
 	wm := p.shareWindows(NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), p.logger.With(zap.Uint32("workerInstance", inst))))
 	wm.shareCarryOverOverflow(run)
+	if clk := p.appClockWithZone(); clk != nil {
+		wm.SetAppClock(clk)
+	}
 	// No set's end read asks a worker's manager (Proxy.FileAtSetEnd).
 	wm.notAtSetEnd.Store(true)
 	for _, st := range s.staged {
 		st.apply(wm)
 	}
+	// Bind run's shared cold-cache store and recordedSetGen AFTER replaying
+	// s.staged so replaying "session" / "mocksWindow" onto a late-joining
+	// worker never wipes run's live cold-cache index, keep set, or notices.
+	wm.shareColdCache(run)
+	if run.exact.scopedSuite.Load() {
+		wm.SetScopedSuite(true)
+	}
+	if run.testBegunThisSet.Load() {
+		wm.NoteTestBegun()
+	}
+	if run.MockReplaySession() {
+		wm.SetMockReplaySession(true)
+	}
+	wm.syncRecordedSources()
 	if run.exactView() != nil {
 		wm.ServeExactPool(models.PoolKeyNone, nil)
+	}
+	if inb, unread := run.InboundOrigin(); inb != nil || unread {
+		wm.SetInboundOrigin(inb, unread)
 	}
 	s.mu.Lock()
 	if s.mgrs == nil {
@@ -290,6 +311,78 @@ func (p *Proxy) StopServingInstance(inst uint32) error {
 	}
 	wm.Close()
 	return nil
+}
+
+// setScopedSuiteOnManagers applies SetScopedSuite(on) to the run manager and
+// every active worker instance manager without inserting a staging entry into
+// p.instances.staged (ServeInstance copies run.exact.scopedSuite on creation).
+func (p *Proxy) setScopedSuiteOnManagers(on bool) {
+	if m := p.getMockManager(); m != nil {
+		m.SetScopedSuite(on)
+	}
+	s := &p.instances
+	s.mu.RLock()
+	for _, wm := range s.mgrs {
+		wm.SetScopedSuite(on)
+	}
+	s.mu.RUnlock()
+}
+
+func (p *Proxy) setTestBegunOnManagers(on bool) {
+	apply := func(m *MockManager) {
+		if m == nil {
+			return
+		}
+		if on {
+			m.NoteTestBegun()
+		} else {
+			m.clearTestBegun()
+		}
+	}
+	apply(p.getMockManager())
+	s := &p.instances
+	s.mu.RLock()
+	for _, wm := range s.mgrs {
+		apply(wm)
+	}
+	s.mu.RUnlock()
+}
+
+// NoteTestBegun records that a non-suite test has begun in the current set
+// on the proxy and its mock managers.
+func (p *Proxy) NoteTestBegun() {
+	if p == nil {
+		return
+	}
+	p.anyTestBegun.Store(true)
+	p.setTestBegunOnManagers(true)
+}
+
+func (p *Proxy) clearWorkerPIIRelaxedOnManagers(scope string) {
+	if scope == "" {
+		return
+	}
+	if m := p.getMockManager(); m != nil {
+		m.clearWorkerPIIRelaxed(scope)
+	}
+	s := &p.instances
+	s.mu.RLock()
+	for _, wm := range s.mgrs {
+		wm.clearWorkerPIIRelaxed(scope)
+	}
+	s.mu.RUnlock()
+}
+
+func (p *Proxy) clearAllWorkerPIIRelaxedOnManagers() {
+	if m := p.getMockManager(); m != nil {
+		m.clearAllWorkerPIIRelaxed()
+	}
+	s := &p.instances
+	s.mu.RLock()
+	for _, wm := range s.mgrs {
+		wm.clearAllWorkerPIIRelaxed()
+	}
+	s.mu.RUnlock()
 }
 
 // totalConsumed returns the total mocks served across the run's mock manager
@@ -366,6 +459,19 @@ func (s instanceExact) GiveExactTest(test string, b models.VariableBinding) erro
 	return s.p.giveExactOn(m, test, b)
 }
 
+// SetInboundTestRequest implements agent.InboundTestRequestSetter scoped
+// strictly to this worker instance's MockManager so concurrent workers never
+// wipe or overwrite another worker's inbound origin.
+func (s instanceExact) SetInboundTestRequest(req *models.TestRequest) {
+	m, err := s.mgr()
+	if err != nil {
+		return
+	}
+	applyInboundTestRequest(m, req)
+}
+
+var _ agent.InboundTestRequestSetter = instanceExact{}
+
 func (s instanceExact) ServeExactPool(key string, names []string) error {
 	m, err := s.mgr()
 	if err != nil {
@@ -374,6 +480,26 @@ func (s instanceExact) ServeExactPool(key string, names []string) error {
 	m.ServeExactPool(key, names)
 	return nil
 }
+
+func (s instanceExact) ServeExactTestPreSend(test string, owned, cands []*models.Mock, begin bool, given []models.VariableBinding, preSendKeep []string) error {
+	m, err := s.mgr()
+	if err != nil {
+		return err
+	}
+	m.ServeExactTestPreSend(test, owned, cands, begin, given, preSendKeep)
+	return nil
+}
+
+func (s instanceExact) ReleaseExactTest(test string, notBefore time.Time) error {
+	m, err := s.mgr()
+	if err != nil {
+		return err
+	}
+	m.ReleaseExactTest(test, notBefore)
+	return nil
+}
+
+var _ agent.ExactTestPreSendReleaser = instanceExact{}
 
 func (s instanceExact) ServeExactPoolAhead(key string, names []string, ahead []*models.Mock) error {
 	m, err := s.mgr()
@@ -384,6 +510,17 @@ func (s instanceExact) ServeExactPoolAhead(key string, names []string, ahead []*
 	return nil
 }
 
+func (s instanceExact) ServeExactPoolWithTrailing(key string, names []string, ahead, trailing []*models.Mock) error {
+	m, err := s.mgr()
+	if err != nil {
+		return err
+	}
+	m.ServeExactPoolWithTrailing(key, names, ahead, trailing)
+	return nil
+}
+
+var _ agent.ExactTrailingPoolServer = instanceExact{}
+
 func (s instanceExact) ServeExactWorker(names []string) error {
 	m, err := s.mgr()
 	if err != nil {
@@ -392,6 +529,17 @@ func (s instanceExact) ServeExactWorker(names []string) error {
 	m.ServeExactWorker(names)
 	return nil
 }
+
+func (s instanceExact) AddExactWorker(names, curatedReusable, ruleReusable []string) error {
+	m, err := s.mgr()
+	if err != nil {
+		return err
+	}
+	m.AddExactWorker(names, curatedReusable, ruleReusable)
+	return nil
+}
+
+var _ agent.ExactWorkerAdder = instanceExact{}
 
 func (s instanceExact) StageExactBackground(rules string) error {
 	m, err := s.mgr()

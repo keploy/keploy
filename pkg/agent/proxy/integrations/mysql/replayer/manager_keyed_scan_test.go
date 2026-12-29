@@ -390,7 +390,7 @@ func TestExactServingWholeSetServesWhatTheFullScanServes(t *testing.T) {
 				case 3:
 					req = executeReq(8, fmt.Sprintf("k%d", i%500))
 				default:
-					req = executeReq(uint32(7+i%2), fmt.Sprintf("app-made-%d", i))
+					req = executeReq(uint32(7+i%2), fmt.Sprintf("%d", 90000+i))
 				}
 				want := ref.match(context.Background(), req, eng, true)
 				got := fast.match(context.Background(), req, eng, false)
@@ -668,7 +668,7 @@ func TestNoWindowExecuteServesWhatTheFullScanServesAcrossTheStatementIndex(t *te
 			named("named", "k2", 2),
 		},
 		owned: true,
-		live:  executeReq(7, "app-made"),
+		live:  executeReq(7, "9999"),
 		want:  "ok=false ",
 	}, {
 		name: "under exact serving, the open test owns an EXECUTE recorded without its query, and one recorded with it binds the live parameters",

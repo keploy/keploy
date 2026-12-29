@@ -213,13 +213,8 @@ func TestSettleBackgroundNeedsTheSwitch(t *testing.T) {
 	registerTestQueue(t)
 	a := &Agent{logger: zap.NewNop()}
 	ex := &models.ExactServing{Stage: true, Background: models.RecordedWithS12Routing}
-	t.Setenv("KEPLOY_PROVEN", "")
-	if bg := a.settleBackground(ex); bg != nil {
-		t.Fatalf("without the switch the background is settled: %+v", bg)
-	}
-	t.Setenv("KEPLOY_PROVEN", "1")
 	if bg := a.settleBackground(ex); bg == nil {
-		t.Fatal("under the switch a staging naming the background rules settles no background")
+		t.Fatal("with ExactMatching on by default, a staging naming the background rules must settle the background")
 	}
 }
 
@@ -255,8 +250,11 @@ func TestTheS12StagingTellsTheProxyItsRulesAndReachesANoSiblingRecording(t *test
 		// then on are no staging's.
 		{"today's rules", true, "", []string{"stage:", "||"}, []string{"", ""}, []string{"w-delete"}},
 		{"the background rules, a proxy that cannot serve them", true, models.RecordedWithS12Routing, nil, nil, []string{"w-delete"}},
-		// Without the switch nothing is staged exactly: nothing is told.
-		{"the background rules named without the switch", false, models.RecordedWithS12Routing, nil, nil, nil},
+		// With ExactMatching on by default, background rules are staged even
+		// without KEPLOY_PROVEN set.
+		{"the background rules named without the switch", false, models.RecordedWithS12Routing,
+			[]string{"stage:" + models.RecordedWithS12Routing, models.RecordedWithS12Routing + "|boot-config|w-delete,w-poll"},
+			[]string{models.RecordedWithS12Routing, models.RecordedWithS12Routing}, []string{"w-delete", "w-poll"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.on {
@@ -289,7 +287,7 @@ func TestTheS12StagingTellsTheProxyItsRulesAndReachesANoSiblingRecording(t *test
 			if err != nil {
 				t.Fatal(err)
 			}
-			if want := map[bool]string{true: models.RecordedWithS12Routing}[tc.rules != "" && tc.on && !cannot]; a.ServedBackground() != want {
+			if want := map[bool]string{true: models.RecordedWithS12Routing}[tc.rules != "" && !cannot]; a.ServedBackground() != want {
 				t.Fatalf("the agent says it serves the set by %q; want %q", a.ServedBackground(), want)
 			}
 			if !reflect.DeepEqual(p.rules, tc.wantRules) {

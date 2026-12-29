@@ -643,7 +643,7 @@ func StripBodyPrefix(in map[string][]string) map[string][]string {
 	if len(in) == 0 {
 		return nil
 	}
-	proven := provenswitch.On()
+	proven := provenswitch.ExactMatching()
 	out := make(map[string][]string, len(in))
 	for k, v := range in {
 		// Under the proven switch the learn step also learns noise in a

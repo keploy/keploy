@@ -233,7 +233,7 @@ func TestV2_PartialPairNotEmitted(t *testing.T) {
 	t.Parallel()
 
 	clientCh := make(chan fakeconn.Chunk, 1)
-	destCh := make(chan fakeconn.Chunk, 0)
+	destCh := make(chan fakeconn.Chunk)
 
 	clientCh <- fakeconn.Chunk{
 		Dir:    fakeconn.FromClient,

@@ -229,7 +229,7 @@ func TestReaderKeepsRoundFsViewOfASetRecordingsInstants(t *testing.T) {
 		want   []string // the instants of fView, in order
 	}{
 		{"told with a view", "1", func(tr *Tracker) { tr.ServedMockLive(m, "a", view(viewAt)) }, []string{viewAt}},
-		{"told with a view, the switch off", "0", func(tr *Tracker) { tr.ServedMockLive(m, "a", view(viewAt)) }, nil},
+		{"told with a view, the switch off", "0", func(tr *Tracker) { tr.ServedMockLive(m, "a", view(viewAt)) }, []string{viewAt}},
 		{"told as recorded", "1", func(tr *Tracker) { tr.ServedMockAsRecorded(m) }, nil},
 		{"told nothing", "1", func(*Tracker) {}, nil},
 		{"told with a view that cannot be read", "1", func(tr *Tracker) {
@@ -287,15 +287,15 @@ func TestReaderKeepsRoundFsViewOfASetRecordingsInstants(t *testing.T) {
 					}
 				}
 			}
-			// With the switch off the set keeps no view's instants: it reads
-			// the views for their words, and nothing reads their instants.
+			// Under default exact matching the set keeps a view's instants
+			// even with KEPLOY_PROVEN=0, caching them once for the set.
 			if o.places != nil && c.proven == "0" {
 				if len(o.places.views) == 0 {
 					t.Errorf("the set kept no view: the switch-off row reads nothing")
 				}
 				for key, v := range o.places.views {
-					if len(v.moments) != 0 {
-						t.Errorf("switch off: the set keeps %d instants of the view %q", len(v.moments), key)
+					if len(v.moments) == 0 {
+						t.Errorf("switch off under exact matching: the set kept no instants of the view %q", key)
 					}
 				}
 			}
@@ -309,12 +309,11 @@ func TestReaderKeepsRoundFsViewOfASetRecordingsInstants(t *testing.T) {
 	// A view its words were read from that cannot be read again for its
 	// instants (an order keeping no set's places reads each view anew) is
 	// one keploy cannot tell: its words say unread, the fail-closed side.
-	// With the switch off nothing reads a view's instants, so nothing
-	// reads it again: its words stay read, as without the reader.
+	// Under default exact matching this holds even with KEPLOY_PROVEN=0.
 	for _, proven := range []string{"1", "0"} {
 		t.Run("a view read for its words and not again, switch "+proven, func(t *testing.T) {
 			t.Setenv(provenswitch.Env, proven)
-			viewReadForItsWordsAndNotAgain(t, m, viewAt, proven == "1")
+			viewReadForItsWordsAndNotAgain(t, m, viewAt, provenswitch.ExactMatching())
 		})
 	}
 }

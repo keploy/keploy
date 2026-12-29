@@ -218,6 +218,24 @@ func (m *MockManager) OwnedUnansweredAt(view uint64, at []int) ([]int, bool) {
 }
 
 var _ integrations.SharedReads = (*MockManager)(nil)
+var _ integrations.SharedVariablesReader = (*MockManager)(nil)
+
+// SharedHasVariables reports whether any staged tier tree or active kept
+// learning overlay on m may carry a recording declaring Spec.Variables.
+func (m *MockManager) SharedHasVariables() bool {
+	if m == nil {
+		return false
+	}
+	if v := m.exactView(); v != nil && v.kept != nil {
+		if k := v.kept.cur.Load(); k != nil && k.l != nil {
+			return true
+		}
+	}
+	m.treesMu.RLock()
+	f, s, u := m.filtered, m.startup, m.unfiltered
+	m.treesMu.RUnlock()
+	return f.hasVariables() || s.hasVariables() || u.hasVariables()
+}
 
 // SharedGeneration and SharedMocks are the manager's while the staging is
 // still h's call's after they were read and h reads in the view in force;
@@ -306,6 +324,14 @@ func (h *heldScope) ownedHeld() bool {
 }
 
 var _ integrations.SharedReads = (*heldScope)(nil)
+var _ integrations.SharedVariablesReader = (*heldScope)(nil)
+
+func (h *heldScope) SharedHasVariables() bool {
+	if h == nil || h.MockManager == nil || h.moved() || h.elsewhere() {
+		return true
+	}
+	return h.MockManager.SharedHasVariables()
+}
 
 // SharedGeneration, SharedMocks and the owned reads are the store's. They
 // report something only while a test is open, when the view passes through
@@ -323,6 +349,10 @@ func (s *scopedMockDb) SharedMocks() (perTest, session []*models.Mock, ok bool) 
 		return sr.SharedMocks()
 	}
 	return nil, nil, false
+}
+
+func (s *scopedMockDb) SharedHasVariables() bool {
+	return integrations.SharedHasVariables(s.MockMemDb)
 }
 
 func (s *scopedMockDb) OwnedUnanswered() ([]*models.Mock, bool) {
@@ -364,6 +394,15 @@ func (m *MockManager) WhenRestaged(slot any, release func()) {
 		m.restaged = make(map[any]func())
 	}
 	m.restaged[slot] = release
+	m.restagedMu.Unlock()
+}
+
+// unwatchRestaged removes a previously registered slot without running its
+// release callback (used when a narrowed worker scope ends and releases its
+// own callbacks, so MockManager never retains references to ended scopes).
+func (m *MockManager) unwatchRestaged(slot any) {
+	m.restagedMu.Lock()
+	delete(m.restaged, slot)
 	m.restagedMu.Unlock()
 }
 

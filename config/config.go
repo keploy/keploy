@@ -3,6 +3,7 @@ package config
 
 import (
 	"fmt"
+	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -701,6 +702,11 @@ type Test struct {
 	// absent on outgoing calls during replay even if a -javaagent was dropped
 	// and the header was marked propagated at record time.
 	NeverExcuseHeaders []string `json:"neverExcuseHeaders" yaml:"neverExcuseHeaders" mapstructure:"neverExcuseHeaders"`
+	// StrictMockWindowExplicitOff is set only when the user explicitly wrote
+	// test.strictMockWindow: false in keploy.yml or an override config; kept in
+	// JSON so config clones (e.g. sandbox) preserve it. A zero-valued Config{}
+	// leaves this false so strict matching stays active.
+	StrictMockWindowExplicitOff bool `json:"strictMockWindowExplicitOff,omitempty" yaml:"-" mapstructure:"-"`
 }
 
 // Report output formats for `keploy report --format`.
@@ -991,4 +997,39 @@ func SetSelectedTestsNormalize(conf *Config, value string) error {
 
 	conf.Normalize.SelectedTests = selected
 	return nil
+}
+
+// StrictMockWindowEnvMode parses KEPLOY_STRICT_MOCK_WINDOW dynamically so
+// process env and test t.Setenv overrides apply consistently:
+//
+//	+1 = explicitly enabled ("1", "true", "yes", "on") -- overrides keploy.yml false
+//	-1 = explicitly disabled ("0", "false", "no", "off") -- opts out to legacy path
+//	 0 = unset or unrecognized -- fall back to explicit config opt-out
+func StrictMockWindowEnvMode() int {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("KEPLOY_STRICT_MOCK_WINDOW"))) {
+	case "1", "true", "yes", "on":
+		return 1
+	case "0", "false", "no", "off":
+		return -1
+	default:
+		return 0
+	}
+}
+
+// StrictMockWindowOptedOut reports whether strict mock-window / exact matching
+// was explicitly opted out via KEPLOY_STRICT_MOCK_WINDOW=0 or an explicit
+// test.strictMockWindow: false in keploy.yml. A nil or zero-valued
+// config.Config{} built in Go code returns false so strict matching stays
+// active. KEPLOY_STRICT_MOCK_WINDOW wins over config in both directions.
+func StrictMockWindowOptedOut(cfg *Config) bool {
+	switch StrictMockWindowEnvMode() {
+	case 1:
+		return false
+	case -1:
+		return true
+	}
+	if cfg == nil {
+		return false
+	}
+	return cfg.Test.StrictMockWindowExplicitOff && !cfg.Test.StrictMockWindow
 }

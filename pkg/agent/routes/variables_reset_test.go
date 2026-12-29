@@ -69,17 +69,17 @@ func (s paramsSvc) TestVariables() ([]models.VariableBinding, bool) {
 	return []models.VariableBinding{{Name: "orderId", Value: "o1", Recorded: "r1", Mock: "mock-1", Place: "body.id"}}, true
 }
 
-// Under the proven switch every mock filter a client sends starts a test: the
-// variables bound so far are forgotten as the filter applies. With the
-// switch off nothing is forgotten. The scope begins as the new pool goes in,
-// in one step (testCaseOpener).
+// Under default ExactMatching (pkg/agent/routes/replay.go) every test mock
+// filter starts a test's variables whether KEPLOY_PROVEN is "1" or "0": the
+// variables bound so far are forgotten as the filter applies. The scope begins
+// as the new pool goes in, in one step (testCaseOpener).
 func TestAMockFilterStartsATestsVariables(t *testing.T) {
 	for _, tc := range []struct {
 		proven string
 		want   string
 	}{
 		{"1", "filter reset bind:id=u1"},
-		{"0", "filter"},
+		{"0", "filter reset bind:id=u1"},
 	} {
 		t.Run("KEPLOY_PROVEN="+tc.proven, func(t *testing.T) {
 			t.Setenv(provenswitch.Env, tc.proven)
@@ -120,28 +120,24 @@ func TestAMockFilterWhoseVariablesCannotBeginFails(t *testing.T) {
 	}
 }
 
-// GET /agent/variables answers what the test bound under the switch, and is
-// not served without it.
+// GET /agent/variables answers what the test bound under default ExactMatching
+// (pkg/agent/routes/replay.go), whether KEPLOY_PROVEN is "0" or "1".
 func TestHandleTestVariables(t *testing.T) {
 	var events []string
 	a := &Agent{logger: zap.NewNop(), svc: paramsSvc{events: &events}}
-	t.Setenv(provenswitch.Env, "0")
-	rec := httptest.NewRecorder()
-	a.HandleTestVariables(rec, httptest.NewRequest(http.MethodGet, "/agent/variables", nil))
-	if rec.Code != http.StatusNotFound {
-		t.Fatalf("switch off: status %d, want 404", rec.Code)
-	}
-	t.Setenv(provenswitch.Env, "1")
-	rec = httptest.NewRecorder()
-	a.HandleTestVariables(rec, httptest.NewRequest(http.MethodGet, "/agent/variables", nil))
-	var got models.TestVariablesResp
-	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &got) != nil || len(got.Variables) != 1 || got.Variables[0].Mock != "mock-1" {
-		t.Fatalf("status %d body %s", rec.Code, rec.Body.String())
+	for _, proven := range []string{"0", "1"} {
+		t.Setenv(provenswitch.Env, proven)
+		rec := httptest.NewRecorder()
+		a.HandleTestVariables(rec, httptest.NewRequest(http.MethodGet, "/agent/variables", nil))
+		var got models.TestVariablesResp
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &got) != nil || len(got.Variables) != 1 || got.Variables[0].Mock != "mock-1" {
+			t.Fatalf("KEPLOY_PROVEN=%s: status %d body %s", proven, rec.Code, rec.Body.String())
+		}
 	}
 	// An agent that keeps no variables says so: a read that cannot vouch for
 	// the test's bindings is not an empty list.
 	a = &Agent{logger: zap.NewNop(), svc: paramsSvc{events: &events, unkept: true}}
-	rec = httptest.NewRecorder()
+	rec := httptest.NewRecorder()
 	a.HandleTestVariables(rec, httptest.NewRequest(http.MethodGet, "/agent/variables", nil))
 	if rec.Code != http.StatusNotImplemented {
 		t.Fatalf("an agent that keeps no variables answered %d", rec.Code)
@@ -248,12 +244,12 @@ func (s openerSvc) OpenTestCase(_ context.Context, p models.MockFilterParams) er
 	return nil
 }
 
-// Under the switch a test case's filter opens the test in one step, on an
-// agent that can (Agent.OpenTestCase): with exact serving or without, the
-// route begins no variables after the filter applied, which would leave a
-// window between the test's mocks going live and its variables beginning.
-// The staging and the pool call open no test, and apply as before; with the
-// switch off nothing opens a test.
+// Under default ExactMatching (pkg/agent/routes/replay.go) a test case's
+// filter opens the test in one step on an agent that can (Agent.OpenTestCase),
+// whether KEPLOY_PROVEN is "1" or "0": with exact serving or without, the route
+// begins no variables after the filter applied, which would leave a window
+// between the test's mocks going live and its variables beginning. The staging
+// and the pool call open no test, and apply as before.
 func TestATestCasesFilterOpensTheTestInOneStep(t *testing.T) {
 	for _, tc := range []struct {
 		name, proven, body, events string
@@ -262,7 +258,7 @@ func TestATestCasesFilterOpensTheTestInOneStep(t *testing.T) {
 		{"a test case's window", "1", `{"filterParams":{"afterTime":"2026-01-01T00:00:00Z","variables":[{"name":"id","value":"u1"}]}}`, "open bind:id=u1"},
 		{"the staging", "1", `{"filterParams":{"afterTime":"2000-01-01T00:00:00Z","exact":{"stage":true}}}`, "filter"},
 		{"the pool call", "1", `{"filterParams":{"exact":{}}}`, "filter"},
-		{"a test case's window, switch off", "0", `{"filterParams":{"afterTime":"2026-01-01T00:00:00Z"}}`, "filter"},
+		{"a test case's window, default ExactMatching with KEPLOY_PROVEN=0", "0", `{"filterParams":{"afterTime":"2026-01-01T00:00:00Z"}}`, "open"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv(provenswitch.Env, tc.proven)

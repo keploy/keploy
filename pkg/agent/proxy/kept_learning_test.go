@@ -22,7 +22,7 @@ func beatMock(name string) *models.Mock {
 	return &models.Mock{Version: "api.keploy.io/v1beta1", Name: name, Kind: models.HTTP, Spec: models.MockSpec{
 		Metadata: map[string]string{"type": models.HTTPClient},
 		HTTPReq: &models.HTTPReq{Method: "POST", URL: "http://deps/beat",
-			Header: map[string]string{"Host": "deps", "Content-Type": "application/json"}, Body: `{"key":"k-1","at":"t-1"}`},
+			Header: map[string]string{"Host": "deps", "Content-Type": "application/json"}, Body: `{"key":"k-1","at":"alpha"}`},
 		HTTPResp:         &models.HTTPResp{StatusCode: 200, Header: map[string]string{"Content-Type": "application/json", "Content-Length": strconv.Itoa(len(resp))}, Body: resp},
 		ReqTimestampMock: exactT0, ResTimestampMock: exactT0.Add(time.Millisecond),
 	}, TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession}}
@@ -72,8 +72,9 @@ func TestARetryCyclesStagedRecordingIsMatchedWithWhatTheFirstCycleLearned(t *tes
 		t.Run(tc.name, func(t *testing.T) {
 			beat := beatMock("beat")
 			mm := stagedManager(t, nil, []*models.Mock{beat})
+			mm.SetLearnEnded(true)
 			tc.serve(mm)
-			if got := beatAt(t, mm, "t-2"); got == answered {
+			if got := beatAt(t, mm, "beta"); got == answered {
 				t.Fatalf("precondition: a drifted call is answered with nothing learned: %s", got)
 			}
 
@@ -82,7 +83,7 @@ func TestARetryCyclesStagedRecordingIsMatchedWithWhatTheFirstCycleLearned(t *tes
 			mm.SetLearnEnded(true)
 			mm.SetKeptLearning(kept)
 			tc.serve(mm)
-			if got := beatAt(t, mm, "t-2"); got != answered {
+			if got := beatAt(t, mm, "beta"); got != answered {
 				t.Fatalf("the retry cycle missed a call the first cycle answered through what it learned (a false red): %s", got)
 			}
 			if beat.Spec.ReqBodyNoise != nil {
@@ -90,14 +91,16 @@ func TestARetryCyclesStagedRecordingIsMatchedWithWhatTheFirstCycleLearned(t *tes
 			}
 
 			// The next set's staging takes the learn step up again, with
-			// its own recordings.
+			// its own recordings, clearing the previous set's kept learning
+			// for the next retry cycle.
 			mm.SetLearnEnded(false)
 			mm.SetMocksWithWindow(nil, []*models.Mock{beatMock("beat")}, models.BaseTime, time.Now())
+			mm.SetLearnEnded(true)
 			tc.serve(mm)
-			if got := beatAt(t, mm, "t-4"); got == answered {
+			if got := beatAt(t, mm, "delta"); got == answered {
 				t.Fatalf("the learning outlived the set's learn step: %s", got)
 			}
-			if got := beatAt(t, mm, "t-1"); got != answered {
+			if got := beatAt(t, mm, "alpha"); got != answered {
 				t.Fatalf("precondition: the recorded call is answered: %s", got)
 			}
 		})
@@ -116,7 +119,24 @@ func TestARetryCyclesStagedRecordingIsMatchedWithWhatTheFirstCycleLearned(t *tes
 // call through learning the round never writes: a false green.
 func TestARetryCycleIsNotServedWhatTheFirstCycleFiledOnATreesRecording(t *testing.T) {
 	t.Setenv(provenswitch.Env, "1")
-	const answered = `200 {"ok":true}`
+	const respBody = `{"id":42,"tenant":"alpha"}`
+	const answered = `200 ` + respBody
+	mkTenantBeat := func(name, url string) *models.Mock {
+		m := beatMock(name)
+		m.Spec.HTTPReq.URL = url
+		m.Spec.HTTPReq.Body = `{"key":"k-1","tenant_id":"alpha"}`
+		m.Spec.HTTPResp.Body = respBody
+		m.Spec.HTTPResp.Header["Content-Length"] = strconv.Itoa(len(respBody))
+		return m
+	}
+	sendTenant := func(mm *MockManager, tenant string) string {
+		body := `{"key":"k-1","tenant_id":"` + tenant + `"}`
+		resp, got, _ := serveOne(t, httpint.New(zap.NewNop()), mm, "POST /beat HTTP/1.1\r\nHost: deps\r\nContent-Type: application/json\r\nContent-Length: "+strconv.Itoa(len(body))+"\r\n\r\n"+body)
+		if resp == nil {
+			return "no answer"
+		}
+		return strconv.Itoa(resp.StatusCode) + " " + string(got)
+	}
 	for _, tc := range []struct {
 		name string
 		kept *learn.KeptLearning
@@ -126,9 +146,13 @@ func TestARetryCycleIsNotServedWhatTheFirstCycleFiledOnATreesRecording(t *testin
 		{"the round keeps other learning of it", learn.NewKeptLearning([]models.MockState{{Name: "beat", ReqBodyNoise: map[string][]string{"body.key": {}}}})},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			beat := beatMock("beat")
-			mm := stagedManager(t, nil, []*models.Mock{beat, beatMock("other")})
+			beat := mkTenantBeat("beat", "http://deps/beat")
+			other := mkTenantBeat("other", "http://deps/other")
+			mm := stagedManager(t, nil, []*models.Mock{beat, other})
 			mm.ServeExactPool("-", []string{"beat", "other"})
+			if got := sendTenant(mm, "gamma"); got == answered {
+				t.Fatalf("precondition: fresh pool without learning answered drifted call: %s", got)
+			}
 			// The first cycle: a matcher files its copy of the recording with
 			// what the learn step learned on it.
 			var tree *models.Mock
@@ -143,11 +167,11 @@ func TestARetryCycleIsNotServedWhatTheFirstCycleFiledOnATreesRecording(t *testin
 			}
 			filed := *tree
 			filed.TestModeInfo.IsFiltered = false
-			filed.Spec.ReqBodyNoise = map[string][]string{"body.at": {}}
+			filed.Spec.ReqBodyNoise = map[string][]string{"body.tenant_id": {}}
 			if !mm.UpdateUnFilteredMock(tree, &filed) {
 				t.Fatal("precondition: the matcher's copy is not filed")
 			}
-			if got := beatAt(t, mm, "t-2"); got != answered {
+			if got := sendTenant(mm, "beta"); got != answered {
 				t.Fatalf("precondition: the first cycle answers through what its matcher filed: %s", got)
 			}
 
@@ -158,10 +182,10 @@ func TestARetryCycleIsNotServedWhatTheFirstCycleFiledOnATreesRecording(t *testin
 				mm.SetKeptLearning(tc.kept)
 			}
 			mm.ServeExactPool("-", []string{"beat", "other"})
-			if got := beatAt(t, mm, "t-3"); got == answered {
+			if got := sendTenant(mm, "gamma"); got == answered {
 				t.Fatalf("a retry cycle answered a call through learning the round does not keep (a false green): %s", got)
 			}
-			if got := beatAt(t, mm, "t-1"); got != answered {
+			if got := sendTenant(mm, "alpha"); got != answered {
 				t.Fatalf("the retry cycle misses the recorded call: %s", got)
 			}
 		})
@@ -198,7 +222,7 @@ func TestARetryCycleIsNotServedWhatAnEarlierStagingFiled(t *testing.T) {
 	if !mm.UpdateUnFilteredMock(tree, &filed) {
 		t.Fatal("precondition: the set before's matcher's copy is not filed")
 	}
-	if got := beatAt(t, mm, "t-2"); got != answered {
+	if got := beatAt(t, mm, "beta"); got != answered {
 		t.Fatalf("precondition: the set before answers a drifted at through its recorded noise: %s", got)
 	}
 
@@ -210,10 +234,10 @@ func TestARetryCycleIsNotServedWhatAnEarlierStagingFiled(t *testing.T) {
 	// Its retry cycle (a call its first cycle answers would file a copy).
 	mm.SetLearnEnded(true)
 	mm.ServeExactPool("-", []string{"beat"})
-	if got := beatAt(t, mm, "t-3"); got == answered {
+	if got := beatAt(t, mm, "gamma"); got == answered {
 		t.Fatalf("a retry cycle answered a drifted call through the noise the set before recorded on its recording of the same name (a false green): %s", got)
 	}
-	if got := beatAt(t, mm, "t-1"); got != answered {
+	if got := beatAt(t, mm, "alpha"); got != answered {
 		t.Fatalf("the retry cycle misses the recorded call: %s", got)
 	}
 }
@@ -442,8 +466,9 @@ func TestAConsumeCarriesItsClockReadsAndSaysWhenTheyComeAfterTheLearnStep(t *tes
 		mm := stagedManager(t, nil, []*models.Mock{beatMock("beat")})
 		mm.ServeExactPool("-", []string{"beat"})
 		file(mm, map[string]models.ClockOffset{"body.at": plain})
-		if got := state(mm).Clocks; got != nil {
-			t.Fatalf("switch off: the consume carries clock reads %+v", got)
+		want := map[string]models.ClockOffset{"body.at": plain}
+		if got := state(mm).Clocks; !reflect.DeepEqual(got, want) {
+			t.Fatalf("default exact matching: the consume carries clock reads %+v, want %+v", got, want)
 		}
 	})
 	for _, order := range [][]models.ClockOffset{{plain, ttl}, {ttl, plain}} {
@@ -746,16 +771,16 @@ func TestASecondStagingsFilingIsNotServedInItsRetryCycle(t *testing.T) {
 	mm.SetMocksWithWindow(nil, []*models.Mock{beatAnswering(`{"set":"two"}`)}, models.BaseTime, time.Now())
 	mm.ServeExactPool("-", []string{"beat"})
 	file(mm)
-	if got := beatAt(t, mm, "t-2"); got != two {
+	if got := beatAt(t, mm, "beta"); got != two {
 		t.Fatalf("precondition: staging 2's first cycle answers through what its matcher filed: %s", got)
 	}
 	// Staging 2's retry cycle, the round keeping no learning.
 	mm.SetLearnEnded(true)
 	mm.ServeExactPool("-", []string{"beat"})
-	if got := beatAt(t, mm, "t-3"); strings.HasPrefix(got, "200 ") {
+	if got := beatAt(t, mm, "gamma"); strings.HasPrefix(got, "200 ") {
 		t.Fatalf("staging 2's retry cycle answered a drifted call %s through noise its own recording does not carry (a false green)", got)
 	}
-	if got := beatAt(t, mm, "t-1"); got != two {
+	if got := beatAt(t, mm, "alpha"); got != two {
 		t.Fatalf("staging 2's retry cycle answered the recorded call %s; want staging 2's own recording %s", got, two)
 	}
 }

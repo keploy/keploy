@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -38,6 +39,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/cbshim"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/async"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/agent/proxy/relay"
 	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
@@ -141,6 +143,8 @@ type Proxy struct {
 	// whenever its error capture window opens (openTestErrorCapture). Under
 	// the proven switch the parsers find it on their connection's context.
 	learnTracker *learn.Tracker
+	appClockFn   atomic.Pointer[func(time.Time) (time.Time, bool)]
+	appZone      *time.Location
 	// caseBinds are the running client test's recorded requests and the
 	// variables of the test bound at them, which its requests bind as they
 	// reach the application (TakeClientCases, bindCase).
@@ -242,6 +246,11 @@ type Proxy struct {
 	// missWindow is the run's misses window: a test worker's is its own
 	// (instanceServing.misses).
 	missWindow
+
+	// mockReplaySession tracks whether the active proxy session is
+	// `keploy mock replay` (set from OutgoingOptions.OnMiss in Proxy.Mock,
+	// cleared in Proxy.Record; never read from an environment variable).
+	mockReplaySession atomic.Bool
 
 	// testWindows counts each test window's opening and closing (the
 	// misses windows above): each value names a window or the gap after
@@ -345,6 +354,11 @@ type Proxy struct {
 	// workerScopeMu.
 	retained map[string][]retainedUse
 
+	// anyTestBegun is sticky per replay session/set: set on any non-suite
+	// test begin (including worker scopes and tests with no mapping) and
+	// cleared by ClearAllWorkerScopes at session start.
+	anyTestBegun atomic.Bool
+
 	// asyncEngine, when non-nil (config.Async.Lanes non-empty), tracks
 	// async-lane replay state: registered parsers and the per-test
 	// position counter consumed by Engine.Decide's anchor gating. The
@@ -390,6 +404,9 @@ type Proxy struct {
 	acceptsMu  sync.Mutex
 	acceptsLn  net.Listener
 	acceptsErr error
+	// netstat keeps /proc/self/net/netstat open across ListenDrops reads on
+	// Linux (zero-size no-op on other platforms), closed on listener/proxy teardown.
+	netstat netstatReader
 	// listenerCounter is the hooks' count of the listener's connections
 	// (SetListenerCounter); nil under the switch off. early holds what the
 	// canary accepted before its own connection, for the accept loop, until
@@ -405,6 +422,9 @@ type Proxy struct {
 	// handleConnection takes its destination (pairedDest), keyed by the
 	// connection itself (pairKey).
 	pairs sync.Map
+	// connArrivals holds each accepted connection's arrivalTracker (captured at
+	// Accept) until serveConnection takes it, keyed by pairKey(raw).
+	connArrivals sync.Map
 	// untrackedConns counts the connections the proxy could not route
 	// (untracked.go).
 	untrackedConns atomic.Uint64
@@ -412,7 +432,8 @@ type Proxy struct {
 	// them, for the bytes a test's end waits for (pairbytes.go).
 	paired pairedConns
 
-	Listener net.Listener
+	Listener   net.Listener
+	rxListener atomic.Pointer[net.Listener]
 
 	// inflight keeps, under the proven switch or for an agent that settles
 	// its reads (settleReads), every accepted connection, so a test's end, or
@@ -1551,9 +1572,11 @@ func New(logger *zap.Logger, info agent.DestInfo, opts *config.Config) *Proxy {
 	tz, tzSet := os.LookupEnv("TZ")
 	if loc, err := learn.ReadZone("/", tz, tzSet); err == nil {
 		proxy.learnTracker.SetAppZone(loc)
+		proxy.appZone = loc
 	} else {
 		logger.Debug("keploy cannot read the agent's zone; a learning that depends on the application's zone names no zone, and a replay reads its own", zap.Error(err))
 		proxy.learnTracker.SetAppZoneUnnamed(time.Local)
+		proxy.appZone = time.Local
 	}
 	proxy.procZones = learn.NewProcZones("/proc")
 	proxy.sayLearnWaits()
@@ -2321,23 +2344,6 @@ func (p *Proxy) replayLiveHasHTTP2Mock(sniHost string, port uint32) bool {
 	})
 }
 
-func (p *Proxy) replayLiveHasHTTP2MockAtPort(host string, port uint32) bool {
-	if host == "" || port == 0 {
-		return false
-	}
-	m := p.getMockManager()
-	if m == nil {
-		return false
-	}
-	return m.HasMocksByKind(models.HTTP2, func(mk *models.Mock) bool {
-		if mk.Spec.HTTP2Req == nil {
-			return false
-		}
-		h, pt := hostPortFromAuthority(mk.Spec.HTTP2Req.Authority, mk.Spec.HTTP2Req.Scheme)
-		return h != "" && pt > 0 && pt <= math.MaxUint16 && int64(pt) == int64(port) && sameHostName(h, host)
-	})
-}
-
 // replayPortFallbackHasHTTP2Mock decides the port-level h2 fallback for a
 // client that names no host (no CONNECT host, no SNI). The fallback is allowed
 // only when the port is unambiguous (no recorded HTTP/1 destination exists on
@@ -2363,7 +2369,57 @@ func (p *Proxy) replayUnrecordedSNIPortFallbackHasHTTP2Mock(port uint32) bool {
 		return true
 	}
 	m := p.getMockManager()
-	return (m == nil || !m.HasFirstTestFired()) && p.recordedH2.has("", port)
+	if m == nil || !m.HasFirstTestFired() {
+		if p.recordedH2.has("", port) {
+			return true
+		}
+		if m != nil {
+			return m.HasRecordedKind(models.HTTP2, func(mk *models.Mock) bool {
+				if mk.Spec.HTTP2Req == nil {
+					return false
+				}
+				h, pt := hostPortFromAuthority(mk.Spec.HTTP2Req.Authority, mk.Spec.HTTP2Req.Scheme)
+				return http2DestMatches(strings.ToLower(h), pt, "", port)
+			})
+		}
+	}
+	return false
+}
+
+// decideDualProtocolH2 picks the ALPN offer for a destination known to have
+// spoken both HTTP/2 and HTTP/1 in the test set (KNOWING, not SERVING):
+//   - when an open test directly owns recordings of this destination:
+//   - only HTTP/1 -> false (http/1.1, even if already answered, so retries stay
+//     on it), unless a live HTTP/2 recording (shared or background) is still
+//     served in this view (HasMocksByKind(HTTP2) -> h2);
+//   - only HTTP/2 -> true (h2);
+//   - both        -> the protocol it still has unanswered (h2 if H2 is still
+//     unanswered or HasMocksByKind(HTTP2) is true, http/1.1 if only H1 is
+//     still unanswered and no live HTTP/2 recording remains, h2 if both are
+//     already answered);
+//   - otherwise (app start, between tests, or an open test without this
+//     destination) -> true (h2), never downgraded by a background HTTP/1 mock.
+func decideDualProtocolH2(m *MockManager, matchH2, matchH1 func(*models.Mock) bool) bool {
+	if m == nil {
+		return true
+	}
+	ownsH2, ownsH1, liveH2, liveH1 := m.OpenTestOwnedProtocols(matchH2, matchH1)
+	if ownsH1 && !ownsH2 {
+		return m.HasMocksByKind(models.HTTP2, matchH2)
+	}
+	if ownsH2 && !ownsH1 {
+		return true
+	}
+	if ownsH2 && ownsH1 {
+		if liveH2 {
+			return true
+		}
+		if liveH1 {
+			return m.HasMocksByKind(models.HTTP2, matchH2)
+		}
+		return true
+	}
+	return true
 }
 
 // replayOffersH2 reports whether the replay MITM offers h2 to a client that
@@ -2371,24 +2427,28 @@ func (p *Proxy) replayUnrecordedSNIPortFallbackHasHTTP2Mock(port uint32) bool {
 // IP) whose CONNECT request named connectHost, or whose ClientHello named
 // serverName (SNI); "" when it named none.
 //
+// Protocol knowledge is KNOWING, not SERVING: whole-set destination indexes
+// (and un-narrowed manager trees when not seeded) tell whether a destination
+// spoke HTTP/2, HTTP/1, or both across the full set, even when app-start
+// serving hides later-pause recordings.
+//
 // Decision order for a named host:
 //  1. Whole-set h2-only fast path (recordedH2 has host/dstIP and seeded
 //     recordedH1 does not) -> h2 without walking live HTTP/1 mocks.
-//  2. Live HTTP/2 mock for this host (or dstIP) in the open test/window -> h2.
-//  3. Live HTTP/1 mock for this host in the open test/window -> http/1.1
-//     (preserves a dual-protocol host whose open test recorded HTTP/1.1).
-//  4. Whole-set HTTP/2 destination index for this host (or dstIP) -> h2.
-//  5. Whole-set HTTP/1 destination index for this host -> http/1.1
-//     (keeps an HTTP/1-only host on HTTP/1 even when another host shares the
-//     same port over HTTP/2).
-//  6. Reject an unrecorded CONNECT host; otherwise fall back to port-level h2
-//     for an unrecorded SNI (live h2 on port, or whole-set h2 on port before
+//  2. Dual-protocol host (known in both HTTP/2 and HTTP/1 lists) ->
+//     decideDualProtocolH2 (open test's own recordings decide; otherwise h2,
+//     never downgraded by a background HTTP/1 recording).
+//  3. HTTP/2-only host -> h2.
+//  4. HTTP/1-only host -> http/1.1 (keeps an HTTP/1-only host on HTTP/1 even
+//     when another host shares the same port over HTTP/2).
+//  5. Reject an unrecorded CONNECT host; otherwise fall back to port-level h2
+//     for an unrecorded SNI (live h2 on port, or full-set h2 on port before
 //     the first test fires) so clients behind a load balancer keep h2 at boot
 //     even when another host on that port spoke HTTP/1.
 //
-// When no host is named (IP-literal dial: no CONNECT host, no SNI), decide by
-// dstIP against both whole-set indexes and live mocks before the port-level
-// fallback, which stays off when any HTTP/1 destination was recorded on port.
+// When no host is named (IP-literal dial: no CONNECT host, no SNI), apply the
+// same KNOWING/dual-protocol rule by dstIP before the port-level fallback,
+// which stays off when any HTTP/1 destination was recorded on port.
 func (p *Proxy) replayOffersH2(connectHost, serverName string, dstIP net.IP, port uint32) bool {
 	host := connectHost
 	if host == "" {
@@ -2400,16 +2460,30 @@ func (p *Proxy) replayOffersH2(connectHost, serverName string, dstIP net.IP, por
 		if h2InSet && h1Seeded && !h1InSet {
 			return true
 		}
-		if p.replayLiveHasHTTP2Mock(host, port) || (dstIP != nil && p.replayLiveHasHTTP2Mock(dstIP.String(), port)) {
+		m := p.getMockManager()
+		matchH2 := func(mk *models.Mock) bool {
+			if mk.Spec.HTTP2Req == nil {
+				return false
+			}
+			h, pt := hostPortFromAuthority(mk.Spec.HTTP2Req.Authority, mk.Spec.HTTP2Req.Scheme)
+			lh := strings.ToLower(h)
+			if http2DestMatches(lh, pt, host, port) {
+				return true
+			}
+			return dstIP != nil && http2DestMatches(lh, pt, dstIP.String(), port)
+		}
+		matchH1 := func(mk *models.Mock) bool {
+			return httpMockCalled(mk, host, port)
+		}
+		h2Known := h2InSet || (m != nil && m.HasRecordedKind(models.HTTP2, matchH2))
+		h1Known := h1InSet || (!h1Seeded && m != nil && m.HasRecordedKind(models.HTTP, matchH1))
+		if h2Known && h1Known {
+			return decideDualProtocolH2(m, matchH2, matchH1)
+		}
+		if h2Known {
 			return true
 		}
-		if p.replayTargetHasHTTPMock(host, port) {
-			return false
-		}
-		if h2InSet {
-			return true
-		}
-		if h1InSet {
+		if h1Known {
 			return false
 		}
 		if connectHost != "" {
@@ -2424,16 +2498,26 @@ func (p *Proxy) replayOffersH2(connectHost, serverName string, dstIP net.IP, por
 		if h2InSet && h1Seeded && !h1InSet {
 			return true
 		}
-		if p.replayLiveHasHTTP2MockAtPort(ipStr, port) {
+		m := p.getMockManager()
+		matchH2 := func(mk *models.Mock) bool {
+			if mk.Spec.HTTP2Req == nil {
+				return false
+			}
+			h, pt := hostPortFromAuthority(mk.Spec.HTTP2Req.Authority, mk.Spec.HTTP2Req.Scheme)
+			return h != "" && pt > 0 && pt <= math.MaxUint16 && int64(pt) == int64(port) && sameHostName(h, ipStr)
+		}
+		matchH1 := func(mk *models.Mock) bool {
+			return httpMockCalled(mk, ipStr, port)
+		}
+		h2Known := h2InSet || (m != nil && m.HasRecordedKind(models.HTTP2, matchH2))
+		h1Known := h1InSet || (!h1Seeded && m != nil && m.HasRecordedKind(models.HTTP, matchH1))
+		if h2Known && h1Known {
+			return decideDualProtocolH2(m, matchH2, matchH1)
+		}
+		if h2Known {
 			return true
 		}
-		if p.replayTargetHasHTTPMock(ipStr, port) {
-			return false
-		}
-		if h2InSet {
-			return true
-		}
-		if h1InSet {
+		if h1Known {
 			return false
 		}
 	}
@@ -2603,24 +2687,65 @@ func (p *Proxy) setMockManager(m *MockManager) {
 		// Where no test's view is in force m says it cannot tell, and a
 		// call's span then carries its test's begin as LiveSpan's does.
 		p.learnTracker.SetServeOwnerOf(m.ServeOwnerOf)
-	} else if provenswitch.On() {
-		// No manager serves: the tracker keeps no hold on the one it drops.
-		p.learnTracker.SetServeOwnerOf(nil)
-	} else if m != nil {
-		// With the switch off every serve is noted to the serve clock
-		// alone: a call's span for the background check.
-		m.SetServeClock(p.serveClock)
+	} else {
+		// No manager serves under the proven switch: clear any prior
+		// replay owner callback so a recording session never retains a
+		// reference to an outgoing replay manager.
+		if p.learnTracker != nil {
+			p.learnTracker.SetServeOwnerOf(nil)
+		}
+		if m != nil {
+			// With the switch off every serve is noted to the serve clock
+			// alone: a call's span for the background check.
+			m.SetServeClock(p.serveClock)
+		}
 	}
 	p.sessionMu.Lock()
 	prev := p.mockManager
+	if m != nil {
+		// Propagate any pre-manager app clock and zone regardless of
+		// provenswitch.On(). Holding sessionMu linearizes with
+		// Proxy.SetAppClock (which stores appClockFn before reading
+		// p.mockManager under sessionMu.RLock), so a concurrent
+		// SetAppClock cannot be missed by a newly installed manager.
+		if clk := p.appClockWithZone(); clk != nil {
+			m.SetAppClock(clk)
+		}
+		m.SetMockReplaySession(p.mockReplaySession.Load())
+	}
 	p.mockManager = m
 	p.sessionMu.Unlock()
 	// A new session: no test worker is served on until the agent serves it
 	// again, and nothing staged on prev is m's.
 	p.endInstances()
+	if m != nil {
+		p.workerScopeMu.Lock()
+		hasScoped := len(p.mappedUniverse) > 0 || len(p.workerScope) > 0
+		p.workerScopeMu.Unlock()
+		if hasScoped {
+			m.SetScopedSuite(true)
+		}
+	}
 	if prev != nil {
 		prev.Close()
 	}
+}
+
+// wireReplayMockManager installs the replay-only learn tracker observers on m
+// when exact matching is active, clearing the non-exact serve clock. Called
+// exclusively by Proxy.Mock (both on fresh managers and managers reused after
+// a prior Record session) so Proxy.Record never runs ExactMatching or wires
+// learn tracker observers.
+func (p *Proxy) wireReplayMockManager(m *MockManager) {
+	if !provenswitch.ExactMatching() || m == nil || p.learnTracker == nil {
+		return
+	}
+	m.SetServeClock(nil)
+	m.SetServedObserver(p.learnTracker.ServedMock)
+	m.SetServedInObserver(p.learnTracker.ServedMockIn)
+	m.SetOpenTestEpoch(p.learnTracker.OpenEpoch)
+	m.SetTrackerSetAt(p.learnTracker.SetAt)
+	p.learnTracker.SetServeOwnerOf(m.ServeOwnerOf)
 }
 
 func (p *Proxy) InitIntegrations(_ context.Context) error {
@@ -3086,6 +3211,10 @@ func (p *Proxy) start(ctx context.Context, readyChan chan<- error) error {
 		}
 	}
 	p.Listener = listener
+	p.rxListener.Store(&listener)
+	if rule := p.getSession(); rule != nil && rule.Mode == models.MODE_TEST {
+		enableListenerRxTimestamps(listener)
+	}
 	// The kernel's count is proven before the proxy says it is ready
 	// (accepts.go); the stop ends the proof.
 	p.canary(ctx, listener)
@@ -3100,6 +3229,7 @@ func (p *Proxy) start(ctx context.Context, readyChan chan<- error) error {
 	// Signal that the server is ready
 	readyChan <- nil
 	defer func(listener net.Listener) {
+		p.rxListener.Store(nil)
 		err := listener.Close()
 
 		if err != nil && !isNetworkClosedErr(err) {
@@ -3208,7 +3338,12 @@ func (p *Proxy) start(ctx context.Context, readyChan chan<- error) error {
 	}()
 
 	for {
-		clientConnCh := make(chan net.Conn, 1)
+		type acceptedItem struct {
+			conn       net.Conn
+			acceptAt   time.Time
+			acceptTest string
+		}
+		clientConnCh := make(chan acceptedItem, 1)
 		errCh := make(chan error, 1)
 		// handedOver is closed once this round's accept has handed over
 		// what it got, or ended without anything.
@@ -3220,7 +3355,7 @@ func (p *Proxy) start(ctx context.Context, readyChan chan<- error) error {
 				if p.handingOver != nil {
 					p.handingOver(early)
 				}
-				clientConnCh <- early
+				clientConnCh <- acceptedItem{conn: early}
 				return
 			}
 			conn, err := listener.Accept()
@@ -3233,7 +3368,7 @@ func (p *Proxy) start(ctx context.Context, readyChan chan<- error) error {
 				errCh <- err
 				return
 			}
-			clientConnCh <- conn
+			clientConnCh <- acceptedItem{conn: conn, acceptAt: time.Now(), acceptTest: p.openExactTestForConn(conn)}
 		}()
 		select {
 		case <-ctx.Done():
@@ -3244,8 +3379,9 @@ func (p *Proxy) start(ctx context.Context, readyChan chan<- error) error {
 			go func() {
 				<-handedOver
 				select {
-				case c := <-clientConnCh:
-					_ = c.Close()
+				case item := <-clientConnCh:
+					p.deleteAcceptedArrival(item.conn)
+					_ = item.conn.Close()
 				default:
 				}
 			}()
@@ -3253,10 +3389,12 @@ func (p *Proxy) start(ctx context.Context, readyChan chan<- error) error {
 		case err := <-errCh:
 			return err
 		// handle the client connection
-		case clientConn := <-clientConnCh:
+		case item := <-clientConnCh:
+			clientConn := item.conn
 			if ctx.Err() != nil {
 				// The proxy stopped as this round handed it over: nothing
 				// serves it.
+				p.deleteAcceptedArrival(clientConn)
 				_ = clientConn.Close()
 				return nil
 			}
@@ -3267,6 +3405,7 @@ func (p *Proxy) start(ctx context.Context, readyChan chan<- error) error {
 			// nowhere and call the test settled while its request sat unread.
 			raw := clientConn
 			clientConn, tracked := p.acceptedConn(clientConnCtx, raw)
+			p.noteAcceptedArrival(raw, item.acceptAt, item.acceptTest)
 			// Track the connection BEFORE spawning the goroutine to
 			// close the Add-vs-Wait race that sync.WaitGroup's
 			// contract forbids. If Add ran inside the goroutine
@@ -3282,6 +3421,7 @@ func (p *Proxy) start(ctx context.Context, readyChan chan<- error) error {
 			clientConnErrGrp.Go(func() error {
 				// Last, once handleConnection has closed it: a test's end
 				// stops waiting for bytes on it (pairbytes.go).
+				defer p.deleteAcceptedArrival(raw)
 				defer p.paired.remove(raw)
 				defer p.activeConns.Done()
 				defer p.inflight.forget(tracked)
@@ -3368,6 +3508,21 @@ func (p *Proxy) handleRecovered(ctx context.Context, conn net.Conn) error {
 		p.losses.Add(models.CaptureLossParserPanic, "the proxy's connection handler, on a connection from "+fmt.Sprint(conn.RemoteAddr()))
 	})
 	return p.handleConnection(ctx, conn)
+}
+
+// attachConnCloser registers a cancellation hook on ctx that closes src (and
+// dst when non-nil) to unblock blocking reads without parking a dedicated
+// goroutine per live connection. Call the returned stop function on normal
+// connection teardown to unregister the hook.
+func attachConnCloser(ctx context.Context, src, dst net.Conn) func() bool {
+	return context.AfterFunc(ctx, func() {
+		if src != nil {
+			_ = src.Close()
+		}
+		if dst != nil {
+			_ = dst.Close()
+		}
+	})
 }
 
 // handleConnection function executes the actual outgoing network call and captures/forwards the request and response messages.
@@ -3471,6 +3626,10 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 	// connection says goodbye before its socket goes; this close then finds
 	// the socket already closed and does nothing.
 	defer func() { _ = appConn.Close() }()
+	// Drop any accepted-arrival entry on early returns (unpaired refusal,
+	// no-session passthrough, or MODE_RECORD); MODE_TEST takes it below.
+	rawArrivalConn := srcConn
+	defer p.deleteAcceptedArrival(rawArrivalConn)
 
 	probeProxy(p.logger, "accept", clientConnID, zap.Int("srcPort", sourcePort))
 
@@ -3652,29 +3811,33 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 	if tracked != nil {
 		parserCtx = integrations.WithRequestHolder(parserCtx, tracked)
 	}
-	if proven {
-		parserCtx = containerkey.WithConn(parserCtx, containerkey.Default, fmt.Sprint(clientConnID))
-		parserCtx = learn.WithTracker(parserCtx, p.learnTracker)
-		// The zone of the process that made the connection, by its origin
-		// PID: its calls' clock reads are learned and checked in it, never
-		// in the agent's (a zero zone where keploy cannot read it). A
-		// docker-mode agent, in a PID namespace of its own, reads none by
-		// a PID: it takes the zone keploy's CLI read of the app container
-		// that made the connection.
-		if p.procZones != nil {
-			z, zerr := p.procZones.Of(destInfo.KernelPid)
-			if errors.Is(zerr, learn.ErrPIDNamespace) && containerkey.TakesPushed() {
-				z, zerr = connZoneOf(ctx, appConn)
+	if rule.Mode == models.MODE_TEST {
+		if provenswitch.ExactMatching() {
+			parserCtx = containerkey.WithConn(parserCtx, containerkey.Default, fmt.Sprint(clientConnID))
+			parserCtx = learn.WithTracker(parserCtx, p.learnTracker)
+			// The zone of the process that made the connection, by its origin
+			// PID: its calls' clock reads are learned and checked in it, never
+			// in the agent's (a zero zone where keploy cannot read it). A
+			// docker-mode agent, in a PID namespace of its own, reads none by
+			// a PID: it takes the zone keploy's CLI read of the app container
+			// that made the connection.
+			if p.procZones != nil {
+				z, zerr := p.procZones.Of(destInfo.KernelPid)
+				if errors.Is(zerr, learn.ErrPIDNamespace) && containerkey.TakesPushed() {
+					z, zerr = connZoneOf(ctx, appConn)
+				}
+				if zerr != nil {
+					p.logger.Debug(learn.ZoneUnreadLog+"; its calls are learned in the agent's zone, naming no zone, and a replay here checks a learned clock read in the zone its learn step named (one learned in the application's zone alone and checked at an hour or coarser must hold read in UTC too, and an hour is refused where that zone stands more than an hour from UTC), else in the agent's, refusing one cut to an hour or coarser that it learned in the application's zone alone (one learned in either zone is checked in UTC and the agent's)", zap.Uint32("pid", destInfo.KernelPid), zap.Error(zerr))
+				}
+				parserCtx = learn.WithProcZone(parserCtx, z)
 			}
-			if zerr != nil {
-				p.logger.Debug(learn.ZoneUnreadLog+"; its calls are learned in the agent's zone, naming no zone, and a replay here checks a learned clock read in the zone its learn step named (one learned in the application's zone alone and checked at an hour or coarser must hold read in UTC too, and an hour is refused where that zone stands more than an hour from UTC), else in the agent's, refusing one cut to an hour or coarser that it learned in the application's zone alone (one learned in either zone is checked in UTC and the agent's)", zap.Uint32("pid", destInfo.KernelPid), zap.Error(zerr))
-			}
-			parserCtx = learn.WithProcZone(parserCtx, z)
+		} else {
+			// With the switch off a parser reads a call's span for the
+			// background check alone on the serve clock (learn.CallSpanOf).
+			parserCtx = learn.WithServeClock(parserCtx, p.serveClock)
 		}
-	} else {
-		// With the switch off a parser reads a call's span for the
-		// background check alone on the serve clock (learn.CallSpanOf).
-		parserCtx = learn.WithServeClock(parserCtx, p.serveClock)
+	} else if provenswitch.On() {
+		parserCtx = containerkey.WithConn(parserCtx, containerkey.Default, fmt.Sprint(clientConnID))
 	}
 	// A handshake made under parserCtx (a parser's STARTTLS upgrade, MySQL
 	// or Postgres; opportunistic TLS) names its leaf for the IP the client
@@ -3689,33 +3852,42 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 	// (models.HostLogName). The app chose that name.
 	dstLog := func() string { return models.HostLogName(parserCtx, dstAddr) }
 
+	// Track per-connection accept and per-request first-read timestamps only in
+	// MODE_TEST; record mode never reads the stamp and keeps the bare srcConn.
+	var arrival *arrivalTracker
+	if rule.Mode == models.MODE_TEST {
+		arrival = p.takeAcceptedArrival(srcConn)
+		if arrival == nil {
+			arrival = &arrivalTracker{}
+		}
+		srcConn = newArrivalConn(srcConn, arrival)
+		parserCtx = withConnArrival(parserCtx, arrival)
+	} else {
+		p.deleteAcceptedArrival(srcConn)
+	}
+
 	// Capture the initial srcConn before it gets reassigned (TLS upgrade, wrapping).
 	initialSrcConn := srcConn
 
-	// connCloser is started later (after dstConn is established) to close
-	// both connections on context cancellation, unblocking any goroutine
-	// stuck in a blocking read (ReadBytes → reader.Read).
-	var connCloserStarted bool
+	// connCloser is registered once dstConn is established to close both
+	// connections on context cancellation, unblocking any goroutine stuck in
+	// a blocking read (ReadBytes -> reader.Read), without parking an extra
+	// goroutine per live connection.
+	var stopConnCloser func() bool
 	startConnCloser := func() {
-		if connCloserStarted {
+		if stopConnCloser != nil {
 			return
 		}
-		connCloserStarted = true
 		// Capture dstConn NOW (after dial) so there's no data race, and
-		// parserCtx's Done too, so a later reassignment of parserCtx cannot
-		// race the goroutine.
-		closeDst := dstConn
-		done := parserCtx.Done()
-		go func() {
-			<-done
-			initialSrcConn.Close()
-			if closeDst != nil {
-				closeDst.Close()
-			}
-		}()
+		// attach to parserCtx via AfterFunc so normal closes never spawn a
+		// closer goroutine.
+		stopConnCloser = attachConnCloser(parserCtx, initialSrcConn, dstConn)
 	}
 
 	defer func() {
+		if stopConnCloser != nil {
+			stopConnCloser()
+		}
 		parserCtxCancel()
 
 		if srcConn != nil {
@@ -4341,6 +4513,10 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 				}
 			}
 		}
+		if arrival != nil {
+			arrival.onTLSHandshakeDone()
+			srcConn = newOuterArrivalConn(srcConn, arrival)
+		}
 	}
 
 	clientID, ok := parserCtx.Value(models.ClientConnectionIDKey).(string)
@@ -4836,6 +5012,11 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 			if tracked != nil {
 				tracked.servedBy(parserType, matchedParser)
 			}
+			if !integrations.AnswersEveryRequest(parserType) || integrations.ReadsAhead(parserType) {
+				arrival.disable()
+			} else if rh, ok := matchedParser.(integrations.RequestHolding); ok && rh.HoldsRequests() {
+				arrival.disable()
+			}
 			testCtx = withNoiseEngine(testCtx, matchedParser, outgoingOpts)
 			if rw := p.envRewrites.Load(); rw != nil && len(*rw) > 0 {
 				testCtx = models.WithEnvRewrites(testCtx, *rw)
@@ -4855,6 +5036,7 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 			return p.recordGenericOutgoing(parserCtx, srcConn, dstConn, rule.MC,
 				parserErrGrp, logger, clientConnID, destConnID, outgoingOpts)
 		}
+		arrival.disable()
 		return p.mockGenericOutgoing(parserCtx, srcConn, dstCfg, m, outgoingOpts, logger)
 	}
 	return nil
@@ -4951,11 +5133,15 @@ func (p *Proxy) mockGenericOutgoing(
 		err := errors.New("no generic parser is registered to mock this connection")
 		return p.mockFailedFrom(parserCtx, logger, err, outgoingOpts.SrcPid, outgoingOpts.SrcInstance, dstCfg)
 	}
-	err := genericParser.MockOutgoing(parserCtx, srcConn, dstCfg, p.scopedFor(outgoingOpts.SrcPid, m), outgoingOpts)
-	p.countParserPanic(parserCtx, err, integrations.GENERIC, dstCfg.Addr)
+	srcPid, srcInst := outgoingOpts.SrcPid, outgoingOpts.SrcInstance
+	testCtx := models.WithMockMismatchReporter(parserCtx, func(err error) {
+		p.sendMockNotFoundErrorFrom(parserCtx, err, srcPid, srcInst, dstCfg)
+	})
+	err := genericParser.MockOutgoing(testCtx, srcConn, dstCfg, p.scopedFor(outgoingOpts.SrcPid, m), outgoingOpts)
+	p.countParserPanic(testCtx, err, integrations.GENERIC, dstCfg.Addr)
 	if err != nil && err != io.EOF && !errors.Is(err, context.Canceled) && !isNetworkClosedErr(err) {
 		// Send specific error type to error channel for external monitoring
-		return p.mockFailedFrom(parserCtx, logger, err, outgoingOpts.SrcPid, outgoingOpts.SrcInstance, dstCfg)
+		return p.mockFailedFrom(parserCtx, logger, err, srcPid, srcInst, dstCfg)
 	}
 	return nil
 }
@@ -5078,6 +5264,8 @@ func (p *Proxy) StopProxyServer(ctx context.Context) {
 	if p.removeCaptureWatermark != nil {
 		p.removeCaptureWatermark()
 	}
+
+	p.netstat.close()
 
 	p.CloseErrorChannel()
 	if len(cleanupErrors) > 0 {
@@ -5212,9 +5400,14 @@ func (p *Proxy) loadUpstreamTLSTrustAnchors() {
 
 func (p *Proxy) Record(ctx context.Context, mocks chan<- *models.Mock, opts models.OutgoingOptions) error {
 	// A recording replays nothing: no port is recorded, whatever a replay's
-	// store seeded before it.
+	// store seeded before it, and no client-test binds or tracker cases from
+	// an earlier replay session carry over into record mode.
 	recorded.forget()
 	p.serverFirstSaid.reset()
+	p.caseBinds.set("", nil)
+	if p.learnTracker != nil {
+		p.learnTracker.SetCases(nil)
+	}
 	p.startContainerKeys(ctx)
 	// Reconcile the two mock-noise spellings on receipt. This is the process
 	// boundary: opts arrives over the agent API from a client that may predate
@@ -5225,6 +5418,13 @@ func (p *Proxy) Record(ctx context.Context, mocks chan<- *models.Mock, opts mode
 	// Reset graceful shutdown flag for a new recording session.
 	p.isGracefulShutdown.Store(false)
 	p.stopBegun.Store(false)
+	if lp := p.rxListener.Load(); lp != nil {
+		disableListenerRxTimestamps(*lp)
+	}
+	p.mockReplaySession.Store(false)
+	p.forEachMockManager(func(m *MockManager) {
+		m.SetMockReplaySession(false)
+	})
 	// Reset DNS mock deduplication tracker for fresh recording
 	p.ResetRecordedDNSMocks()
 	// The process's mock manager starts the recording before its first
@@ -5325,6 +5525,9 @@ func (p *Proxy) Mock(ctx context.Context, opts models.OutgoingOptions) error {
 	// Reset graceful shutdown flag for a new mocking session.
 	p.isGracefulShutdown.Store(false)
 	p.stopBegun.Store(false)
+	if lp := p.rxListener.Load(); lp != nil {
+		enableListenerRxTimestamps(*lp)
+	}
 	p.totalMissed.Store(0)
 	// Forget the previous recording's MySQL ports before this test set derives
 	// its own. The agent is a single long-lived process and this registry is
@@ -5403,7 +5606,7 @@ func (p *Proxy) Mock(ctx context.Context, opts models.OutgoingOptions) error {
 	// its first test's read hands it over as the set's (beforeSetMiss).
 	p.missCutPending.Store(true)
 	p.hasTestCaptureReader.Store(false)
-	if provenswitch.On() {
+	if provenswitch.ExactMatching() {
 		// A new test set: what the previous set served is no earlier place
 		// of this one's, whose mocks reuse its names (package matcher/learn).
 		// A fresh agent holds no manager yet, so its first set begins on the
@@ -5435,7 +5638,13 @@ func (p *Proxy) Mock(ctx context.Context, opts models.OutgoingOptions) error {
 	// Whether this session's client reads its sets' ends, on the run's
 	// manager alone: no set's end read asks a test worker's (AtSetEnd).
 	p.getMockManager().SetReadsSetEnds(opts.ReadsSetEnds)
-	if provenswitch.On() {
+	isMockReplay := provenswitch.On() && opts.OnMiss != ""
+	p.mockReplaySession.Store(isMockReplay)
+	p.forEachMockManager(func(m *MockManager) {
+		m.SetMockReplaySession(isMockReplay)
+	})
+	p.wireReplayMockManager(p.getMockManager())
+	if provenswitch.ExactMatching() {
 		// A new test set, as for the learn step above: its variables begin
 		// with none bound, the previous set's run's neither (its mocks
 		// reuse the names), and what its start-up binds before its first
@@ -5869,9 +6078,17 @@ func (p *Proxy) SetScopeMocksWithReplaced(_ context.Context, filtered, unFiltere
 	return nil
 }
 
+// SetScopeOpenTest implements agent.ScopeOpenTestSetter.
+func (p *Proxy) SetScopeOpenTest(test string) {
+	if m := p.getMockManager(); m != nil {
+		m.SetScopeOpenTest(test)
+	}
+}
+
 var (
 	_ agent.ScopeStager                      = (*Proxy)(nil)
 	_ agent.ScopeReplacedStager              = (*Proxy)(nil)
+	_ agent.ScopeOpenTestSetter              = (*Proxy)(nil)
 	_ agent.UnfilteredRetainingWindowedProxy = (*Proxy)(nil)
 	_ agent.StartupRetainingWindowedProxy    = (*Proxy)(nil)
 )
@@ -6031,6 +6248,23 @@ func (p *Proxy) OpenExactTest(test string, owned []*models.Mock, given []models.
 	return p.openExact(func(m *MockManager) { m.OpenExactTest(test, owned, given) })
 }
 
+// ServeExactTestPreSend implements agent.ExactTestPreSendReleaser.
+func (p *Proxy) ServeExactTestPreSend(test string, owned, cands []*models.Mock, begin bool, given []models.VariableBinding, preSendKeep []string) error {
+	return p.openExact(func(m *MockManager) { m.ServeExactTestPreSend(test, owned, cands, begin, given, preSendKeep) })
+}
+
+// ReleaseExactTest implements agent.ExactTestPreSendReleaser.
+func (p *Proxy) ReleaseExactTest(test string, notBefore time.Time) error {
+	m := p.getMockManager()
+	if m == nil {
+		return errNoMockManager
+	}
+	m.ReleaseExactTest(test, notBefore)
+	return nil
+}
+
+var _ agent.ExactTestPreSendReleaser = (*Proxy)(nil)
+
 // AnswerAsRecordedAtOpen implements agent.ExactTestAnswerer
 // (MockManager.AnswerAsRecordedAtOpen) on the run's manager.
 func (p *Proxy) AnswerAsRecordedAtOpen(test string, names []string) error {
@@ -6062,7 +6296,7 @@ func (p *Proxy) giveExactOn(m *MockManager, test string, b models.VariableBindin
 	if err := m.GiveExactTest(test, b); err != nil {
 		return err
 	}
-	if provenswitch.On() {
+	if provenswitch.ExactMatching() {
 		p.learnTracker.GiveValue(learn.TestGiven(b.Mock, b.Name, b.Recorded, b.Value))
 	}
 	return nil
@@ -6184,6 +6418,60 @@ func (p *Proxy) SeriesRepeats() (map[string]int64, error) {
 	return m.SeriesRepeats(), nil
 }
 
+// SetColdCacheSource implements agent.ColdCacheSourceSetter.
+func (p *Proxy) SetColdCacheSource(src agent.ColdCacheSource) error {
+	return p.stageOn("coldCacheSource", func(m *MockManager) { m.SetColdCacheSource(src) })
+}
+
+// SetColdCacheOwners implements agent.ColdCacheOwnersSetter.
+func (p *Proxy) SetColdCacheOwners(owners map[string]string, order []string, workers []string, firstRecordedFirst bool) error {
+	return p.stageOn("coldCacheOwners", func(m *MockManager) { m.SetColdCacheOwners(owners, order, workers, firstRecordedFirst) })
+}
+
+// SetColdCacheOwnersWithSource implements agent.ColdCacheOwnersWithSourceSetter.
+func (p *Proxy) SetColdCacheOwnersWithSource(owners map[string]string, order []string, workers []string, firstRecordedFirst bool, fromMappingFile bool) error {
+	return p.stageOn("coldCacheOwners", func(m *MockManager) {
+		m.SetColdCacheOwnersWithSource(owners, order, workers, firstRecordedFirst, fromMappingFile)
+	})
+}
+
+// SetOwnersFromMappingFile implements agent.MappingFileOwnersMarker.
+func (p *Proxy) SetOwnersFromMappingFile(fromFile bool) error {
+	return p.stageOn("ownersFromMappingFile", func(m *MockManager) { m.SetOwnersFromMappingFile(fromFile) })
+}
+
+// SetColdCacheProcessOwners implements agent.ColdCacheProcessOwnersSetter.
+func (p *Proxy) SetColdCacheProcessOwners(owners map[string]string) error {
+	return p.stageOn("coldCacheProcessOwners", func(m *MockManager) { m.SetColdCacheProcessOwners(owners) })
+}
+
+// ColdCacheStats implements agent.ColdCacheStatsReader.
+func (p *Proxy) ColdCacheStats() ([]string, []models.ColdCacheNotice, error) {
+	m := p.getMockManager()
+	if m == nil {
+		return nil, nil, errNoMockManager
+	}
+	served, notices := m.ColdCacheStats()
+	return served, notices, nil
+}
+
+// ColdCacheCrossTestHits implements agent.ColdCacheCrossTestReader.
+func (p *Proxy) ColdCacheCrossTestHits() ([]models.ColdCacheNotice, error) {
+	m := p.getMockManager()
+	if m == nil {
+		return nil, errNoMockManager
+	}
+	return m.ColdCacheCrossTestHits(), nil
+}
+
+var (
+	_ agent.ColdCacheSourceSetter        = (*Proxy)(nil)
+	_ agent.ColdCacheOwnersSetter        = (*Proxy)(nil)
+	_ agent.ColdCacheProcessOwnersSetter = (*Proxy)(nil)
+	_ agent.ColdCacheStatsReader         = (*Proxy)(nil)
+	_ agent.ColdCacheCrossTestReader     = (*Proxy)(nil)
+)
+
 // learnBoundary runs step (the learn tracker's Begin, End or NewSet) on the
 // proxy's learn tracker through the mock manager it holds
 // (MockManager.LearnBoundary): holding the manager's round lock, so a learn
@@ -6206,10 +6494,669 @@ func (p *Proxy) learnBoundary(step func(*learn.Tracker)) {
 // (learn.Tracker.GiveRequest), so a call the request releases reads its
 // window with it.
 func (p *Proxy) TakeTestRequest(req *models.TestRequest) {
-	if provenswitch.On() {
+	if provenswitch.ExactMatching() {
 		p.learnTracker.GiveRequest(req)
 	}
 }
+
+func (p *Proxy) forEachMockManager(fn func(*MockManager)) {
+	if p == nil || fn == nil {
+		return
+	}
+	if m := p.getMockManager(); m != nil {
+		fn(m)
+	}
+	p.instances.mu.RLock()
+	var workers []*MockManager
+	for _, wm := range p.instances.mgrs {
+		if wm != nil {
+			workers = append(workers, wm)
+		}
+	}
+	p.instances.mu.RUnlock()
+	for _, wm := range workers {
+		fn(wm)
+	}
+}
+
+func applyInboundTestRequest(m *MockManager, req *models.TestRequest) {
+	if m == nil {
+		return
+	}
+	if req == nil {
+		m.ClearInboundOrigin()
+		return
+	}
+	if req.Unread != "" {
+		m.SetInboundOrigin(nil, true)
+		return
+	}
+	ks := buildInboundTestRequestKnownSet(req)
+	m.SetInboundOrigin(ks, false)
+}
+
+func inboundTestRequestPartFieldName(partName string) string {
+	trimmed := strings.TrimSpace(partName)
+	low := strings.ToLower(trimmed)
+	for _, prefix := range []string{"header.", "query.", "form."} {
+		if strings.HasPrefix(low, prefix) {
+			return strings.TrimSpace(trimmed[len(prefix):])
+		}
+	}
+	return ""
+}
+
+func buildInboundTestRequestKnownSet(req *models.TestRequest) *dynamicval.KnownSet {
+	ks := dynamicval.NewKnownSet()
+	for _, part := range req.Parts {
+		partField := inboundTestRequestPartFieldName(part.Name)
+		isHeader := strings.HasPrefix(strings.ToLower(strings.TrimSpace(part.Name)), "header.")
+		if part.Recorded != "" {
+			if isHeader {
+				ks.AddInboundHeader(partField, part.Recorded)
+			} else {
+				ks.AddInbound(part.Recorded)
+				ks.AddInboundTokensFromText(part.Recorded)
+				if partField != "" {
+					ks.AddInboundFieldValue(partField, part.Recorded)
+				}
+			}
+		}
+		if part.Sent != "" && part.Sent != part.Recorded {
+			if isHeader {
+				ks.AddInboundHeader(partField, part.Sent)
+			} else {
+				ks.AddInbound(part.Sent)
+				ks.AddInboundTokensFromText(part.Sent)
+				if partField != "" {
+					ks.AddInboundFieldValue(partField, part.Sent)
+				}
+			}
+			if part.Recorded != "" {
+				if isHeader {
+					hdrName := strings.TrimSpace(part.Name[len("header."):])
+					ks.AddInboundFieldPair(hdrName, part.Recorded, part.Sent)
+				} else {
+					ks.AddInboundPair(part.Recorded, part.Sent)
+				}
+				addAlignedInboundPairs(ks, part.Name, part.Recorded, part.Sent)
+			}
+		}
+	}
+	ks.Freeze()
+	return ks
+}
+
+func addAlignedInboundPairs(ks *dynamicval.KnownSet, partName, rec, sent string) {
+	if ks == nil || rec == "" || sent == "" || rec == sent {
+		return
+	}
+	nameLow := strings.ToLower(strings.TrimSpace(partName))
+	isURL := nameLow == "url" || (strings.HasPrefix(rec, "/") && strings.HasPrefix(sent, "/")) ||
+		(strings.Contains(rec, "://") && strings.Contains(sent, "://"))
+	if isURL {
+		addAlignedInboundURLPairs(ks, rec, sent)
+	}
+	isHeader := strings.HasPrefix(nameLow, "header.")
+	if nameLow == "header.cookie" {
+		addAlignedInboundCookiePairs(ks, rec, sent)
+	} else if isHeader {
+		addAlignedInboundHeaderPairs(ks, strings.TrimPrefix(nameLow, "header."), rec, sent)
+	}
+	recTrim := strings.TrimSpace(rec)
+	sentTrim := strings.TrimSpace(sent)
+	isJSON := len(recTrim) >= 2 && len(sentTrim) >= 2 &&
+		((recTrim[0] == '{' && sentTrim[0] == '{') || (recTrim[0] == '[' && sentTrim[0] == '['))
+	if isJSON {
+		addAlignedInboundJSONPairs(ks, recTrim, sentTrim)
+	} else if nameLow == "body" && isFormURLEncodedBody(recTrim, sentTrim) {
+		addAlignedInboundQueryPairs(ks, recTrim, sentTrim)
+	} else if !isURL && !isHeader {
+		addAlignedInboundTokenPairs(ks, rec, sent)
+	}
+	addAlignedInboundDelimDiff(ks, rec, sent)
+}
+
+func isFormURLEncodedBody(rec, sent string) bool {
+	if !strings.Contains(rec, "=") || !strings.Contains(sent, "=") {
+		return false
+	}
+	if rec[0] == '<' || sent[0] == '<' {
+		return false
+	}
+	for _, s := range [2]string{rec, sent} {
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if c <= 0x20 || c >= 0x7f || c == '<' || c == '>' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isInboundBodyTokenByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+		c == '_' || c == '-' || c == '.'
+}
+
+func extractInboundBodyTokens(s string) []string {
+	var toks []string
+	i := 0
+	n := len(s)
+	for i < n {
+		for i < n && !isInboundBodyTokenByte(s[i]) {
+			i++
+		}
+		start := i
+		for i < n && isInboundBodyTokenByte(s[i]) {
+			i++
+		}
+		if i > start {
+			tok := strings.Trim(s[start:i], ".")
+			if tok != "" {
+				toks = append(toks, tok)
+				if len(toks) > 2048 {
+					return nil
+				}
+			}
+		}
+	}
+	return toks
+}
+
+func isShortInboundNumberUnder6(s string) bool {
+	if s == "" {
+		return false
+	}
+	i := 0
+	if s[0] == '+' || s[0] == '-' {
+		i = 1
+	}
+	digits := 0
+	dots := 0
+	for ; i < len(s); i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			digits++
+		} else if c == '.' {
+			dots++
+			if dots > 1 {
+				return false
+			}
+		} else {
+			return false
+		}
+	}
+	return digits > 0 && digits < 6
+}
+
+// addAlignedInboundTokenPairs pairs differing tokens strictly by position for
+// non-JSON/non-form bodies (gRPC/protobuf, XML, plain text) when both sides
+// extract the exact same number of tokens, never cross-pairing unrelated IDs.
+func addAlignedInboundTokenPairs(ks *dynamicval.KnownSet, rec, sent string) {
+	if len(rec) > 65536 || len(sent) > 65536 {
+		return
+	}
+	rToks := extractInboundBodyTokens(rec)
+	lToks := extractInboundBodyTokens(sent)
+	if len(rToks) < 2 || len(rToks) != len(lToks) {
+		return
+	}
+	for i := range rToks {
+		if rToks[i] != lToks[i] {
+			if isShortInboundNumberUnder6(rToks[i]) || isShortInboundNumberUnder6(lToks[i]) {
+				continue
+			}
+			ks.AddInboundPair(rToks[i], lToks[i])
+			addAlignedInboundDelimDiff(ks, rToks[i], lToks[i])
+		}
+	}
+}
+
+func addAlignedInboundURLPairs(ks *dynamicval.KnownSet, rec, sent string) {
+	ru, err1 := url.Parse(rec)
+	lu, err2 := url.Parse(sent)
+	if err1 != nil || err2 != nil {
+		return
+	}
+	rPath := ru.Path
+	lPath := lu.Path
+	if rPath != "" && lPath != "" && rPath != lPath {
+		rSegs := strings.Split(rPath, "/")
+		lSegs := strings.Split(lPath, "/")
+		if len(rSegs) == len(lSegs) {
+			for i := range rSegs {
+				rs, ls := rSegs[i], lSegs[i]
+				if rs != "" && ls != "" && rs != ls {
+					ks.AddInboundPair(rs, ls)
+					addAlignedInboundDelimDiff(ks, rs, ls)
+				}
+			}
+		}
+	}
+	if ru.RawQuery != "" && lu.RawQuery != "" && ru.RawQuery != lu.RawQuery {
+		addAlignedInboundQueryPairs(ks, ru.RawQuery, lu.RawQuery)
+	}
+}
+
+func addAlignedInboundQueryPairs(ks *dynamicval.KnownSet, recQuery, sentQuery string) {
+	rq, err1 := url.ParseQuery(recQuery)
+	lq, err2 := url.ParseQuery(sentQuery)
+	if err1 != nil || err2 != nil {
+		return
+	}
+	for k, rVals := range rq {
+		lVals, ok := lq[k]
+		if !ok || len(rVals) != len(lVals) {
+			continue
+		}
+		for i := range rVals {
+			if rVals[i] != "" && lVals[i] != "" && rVals[i] != lVals[i] {
+				ks.AddInboundFieldPair(k, rVals[i], lVals[i])
+				addAlignedInboundDelimDiff(ks, rVals[i], lVals[i])
+			}
+		}
+	}
+}
+
+func addAlignedInboundCookiePairs(ks *dynamicval.KnownSet, rec, sent string) {
+	parseCookies := func(raw string) map[string]string {
+		out := make(map[string]string)
+		for _, item := range strings.Split(raw, ";") {
+			k, v, ok := strings.Cut(item, "=")
+			if !ok {
+				continue
+			}
+			k = strings.TrimSpace(k)
+			v = strings.TrimSpace(v)
+			if k != "" {
+				out[k] = v
+			}
+		}
+		return out
+	}
+	rc := parseCookies(rec)
+	lc := parseCookies(sent)
+	for k, rv := range rc {
+		lv, ok := lc[k]
+		if !ok || rv == "" || lv == "" || rv == lv {
+			continue
+		}
+		ks.AddInboundFieldPair(k, rv, lv)
+		addAlignedInboundDelimDiff(ks, rv, lv)
+		ur := strings.Trim(rv, `"`)
+		ul := strings.Trim(lv, `"`)
+		if ur != rv || ul != lv {
+			ks.AddInboundFieldPair(k, ur, ul)
+			addAlignedInboundDelimDiff(ks, ur, ul)
+		}
+		if strings.IndexByte(ur, '%') >= 0 || strings.IndexByte(ul, '%') >= 0 {
+			dr, err1 := url.QueryUnescape(ur)
+			dl, err2 := url.QueryUnescape(ul)
+			if err1 == nil && err2 == nil && dr != dl {
+				ks.AddInboundFieldPair(k, dr, dl)
+				addAlignedInboundDelimDiff(ks, dr, dl)
+			}
+		}
+	}
+}
+
+func addAlignedInboundHeaderPairs(ks *dynamicval.KnownSet, hdrName, rec, sent string) {
+	rFields := strings.Fields(rec)
+	lFields := strings.Fields(sent)
+	if len(rFields) >= 2 && len(rFields) == len(lFields) && strings.EqualFold(rFields[0], lFields[0]) {
+		for i := 1; i < len(rFields); i++ {
+			if rFields[i] != lFields[i] {
+				ks.AddInboundFieldPair(hdrName, rFields[i], lFields[i])
+				addAlignedInboundDelimDiff(ks, rFields[i], lFields[i])
+			}
+		}
+	}
+	if strings.Contains(rec, "=") && strings.Contains(sent, "=") {
+		parseKV := func(raw string) map[string]string {
+			out := make(map[string]string)
+			for _, item := range strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == ';' }) {
+				k, v, ok := strings.Cut(item, "=")
+				if !ok {
+					continue
+				}
+				k = strings.TrimSpace(k)
+				v = strings.Trim(strings.TrimSpace(v), `"`)
+				if k != "" {
+					out[k] = v
+				}
+			}
+			return out
+		}
+		rk := parseKV(rec)
+		lk := parseKV(sent)
+		for k, rv := range rk {
+			if lv, ok := lk[k]; ok && rv != "" && lv != "" && rv != lv {
+				ks.AddInboundFieldPair(k, rv, lv)
+				addAlignedInboundDelimDiff(ks, rv, lv)
+			}
+		}
+	}
+}
+
+const maxInboundJSONPairDecodeLen = 2 * 1024 * 1024
+
+func addAlignedInboundJSONPairs(ks *dynamicval.KnownSet, rec, sent string) {
+	if len(rec) > maxInboundJSONPairDecodeLen || len(sent) > maxInboundJSONPairDecodeLen {
+		return
+	}
+	var recAny, sentAny any
+	rDec := json.NewDecoder(strings.NewReader(rec))
+	rDec.UseNumber()
+	if err := rDec.Decode(&recAny); err != nil {
+		return
+	}
+	lDec := json.NewDecoder(strings.NewReader(sent))
+	lDec.UseNumber()
+	if err := lDec.Decode(&sentAny); err != nil {
+		return
+	}
+	walkAlignedInboundJSON(ks, "", recAny, sentAny, 0)
+}
+
+func walkAlignedInboundJSON(ks *dynamicval.KnownSet, fieldName string, rec, sent any, depth int) {
+	if depth > 16 || rec == nil || sent == nil {
+		return
+	}
+	switch r := rec.(type) {
+	case map[string]any:
+		l, ok := sent.(map[string]any)
+		if !ok {
+			return
+		}
+		for k, rv := range r {
+			if lv, exists := l[k]; exists {
+				walkAlignedInboundJSON(ks, k, rv, lv, depth+1)
+			}
+		}
+	case []any:
+		l, ok := sent.([]any)
+		if !ok || len(r) != len(l) {
+			return
+		}
+		for i := range r {
+			walkAlignedInboundJSON(ks, fieldName, r[i], l[i], depth+1)
+		}
+	case string:
+		l, ok := sent.(string)
+		if ok && r != "" && l != "" && r != l {
+			if fieldName != "" {
+				ks.AddInboundFieldPair(fieldName, r, l)
+			} else {
+				ks.AddInboundPair(r, l)
+			}
+			addAlignedInboundDelimDiff(ks, r, l)
+		}
+	case json.Number:
+		l, ok := sent.(json.Number)
+		if ok && r.String() != "" && l.String() != "" && r.String() != l.String() {
+			if fieldName != "" {
+				ks.AddInboundFieldPair(fieldName, r.String(), l.String())
+			} else {
+				ks.AddInboundPair(r.String(), l.String())
+			}
+		}
+	}
+}
+
+func isInboundPartDelim(c byte) bool {
+	switch c {
+	case '/', ':', '_', '-', '.', '=', ' ', '\t', '?', '&', ';', ',', '"', '\'', '{', '}', '[', ']', '(', ')', '|', '#', '@':
+		return true
+	}
+	return false
+}
+
+func isDashedUUID36(s string) bool {
+	if len(s) != 36 || s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' {
+		return false
+	}
+	for i := 0; i < 36; i++ {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			continue
+		}
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+// addAlignedInboundDelimDiff extracts delimiter-aligned differing inner token
+// pairs when rec and sent share a common prefix/suffix (e.g. "order_<id1>.json"
+// vs "order_<id2>.json", "order-<uuid1>" vs "order-<uuid2>", or "<uuid1>-v1" vs
+// "<uuid2>-v1"), recording both immediate hyphen boundaries and backed-off UUID
+// or stronger-delimiter spans when valid.
+func addAlignedInboundDelimDiff(ks *dynamicval.KnownSet, rec, sent string) {
+	if rec == "" || sent == "" || rec == sent {
+		return
+	}
+	minLen := len(rec)
+	if len(sent) < minLen {
+		minLen = len(sent)
+	}
+	pLen := 0
+	for pLen < minLen && rec[pLen] == sent[pLen] {
+		pLen++
+	}
+	sLen := 0
+	for sLen < minLen-pLen && rec[len(rec)-1-sLen] == sent[len(sent)-1-sLen] {
+		sLen++
+	}
+
+	var pCands [8]int
+	pN := 0
+	addP := func(pos int) {
+		for i := 0; i < pN; i++ {
+			if pCands[i] == pos {
+				return
+			}
+		}
+		if pN < len(pCands) {
+			pCands[pN] = pos
+			pN++
+		}
+	}
+	immPref := 0
+	backPref := 0
+	for i := pLen - 1; i >= 0; i-- {
+		if isInboundPartDelim(rec[i]) {
+			immPref = i + 1
+			backPref = immPref
+			addP(immPref)
+			if rec[i] == '-' {
+				backPref = 0
+				for j := i - 1; j >= 0; j-- {
+					if isInboundPartDelim(rec[j]) {
+						if rec[j] == '-' {
+							addP(j + 1)
+						} else {
+							backPref = j + 1
+							addP(backPref)
+							break
+						}
+					}
+				}
+			}
+			break
+		}
+	}
+	addP(0)
+
+	var sCands [8]int
+	sN := 0
+	addS := func(sl int) {
+		for i := 0; i < sN; i++ {
+			if sCands[i] == sl {
+				return
+			}
+		}
+		if sN < len(sCands) {
+			sCands[sN] = sl
+			sN++
+		}
+	}
+	immSuf := 0
+	backSuf := 0
+	for i := len(rec) - sLen; i < len(rec); i++ {
+		if isInboundPartDelim(rec[i]) {
+			immSuf = len(rec) - i
+			backSuf = immSuf
+			addS(immSuf)
+			if rec[i] == '-' {
+				backSuf = 0
+				for j := i + 1; j < len(rec); j++ {
+					if isInboundPartDelim(rec[j]) {
+						if rec[j] == '-' {
+							addS(len(rec) - j)
+						} else {
+							backSuf = len(rec) - j
+							addS(backSuf)
+							break
+						}
+					}
+				}
+			}
+			break
+		}
+	}
+	addS(0)
+
+	type span struct{ p, s int }
+	var uuidSpans []span
+	for pi := 0; pi < pN; pi++ {
+		p := pCands[pi]
+		for si := 0; si < sN; si++ {
+			s := sCands[si]
+			if p == 0 && s == 0 {
+				continue
+			}
+			if p+s >= len(rec) || p+s >= len(sent) {
+				continue
+			}
+			rm := rec[p : len(rec)-s]
+			lm := sent[p : len(sent)-s]
+			if rm != lm && isDashedUUID36(rm) && isDashedUUID36(lm) {
+				ks.AddInboundPair(rm, lm)
+				uuidSpans = append(uuidSpans, span{p: p, s: s})
+			}
+		}
+	}
+	enclosedByUUID := func(p, s int) bool {
+		for _, u := range uuidSpans {
+			if p >= u.p && s >= u.s && (p > u.p || s > u.s) {
+				return true
+			}
+		}
+		return false
+	}
+	emitSpan := func(p, s int, hyphenInner bool) {
+		if (p == 0 && s == 0) || p+s >= len(rec) || p+s >= len(sent) {
+			return
+		}
+		if enclosedByUUID(p, s) {
+			return
+		}
+		rm := rec[p : len(rec)-s]
+		lm := sent[p : len(sent)-s]
+		if rm == "" || lm == "" || rm == lm {
+			return
+		}
+		// Never store a cut-out piece that is a plain number under 6 digits,
+		// whatever the separator (e.g. 24/12/2026 -> 25/12/2026,
+		// 24.12.2026 -> 25.12.2026, 10:15 -> 11:15, 1.2.3 -> 1.2.4).
+		if isShortInboundNumberUnder6(rm) || isShortInboundNumberUnder6(lm) {
+			return
+		}
+		// Never emit short hyphen-split fragments (e.g. "24" -> "25" from a
+		// moved date "2026-12-24" -> "2026-12-25"); full 36-char dashed UUIDs
+		// are already emitted above, and the enclosing span is emitted via
+		// backPref/backSuf.
+		if hyphenInner && (len(rm) < 8 || len(lm) < 8) {
+			return
+		}
+		ks.AddInboundPair(rm, lm)
+	}
+	hyphenInner := backPref != immPref || backSuf != immSuf
+	emitSpan(immPref, immSuf, hyphenInner)
+	if hyphenInner {
+		emitSpan(backPref, backSuf, false)
+	}
+}
+
+// SetInboundTestRequest implements agent.InboundTestRequestSetter: builds a
+// frozen hash-only origin index from req (both Recorded and Sent parts) and
+// installs it atomically on the active MockManager(s), including ServeInstance
+// worker managers. A nil req clears the inbound origin state; a non-empty
+// req.Unread marks it unread (fail-closed).
+func (p *Proxy) SetInboundTestRequest(req *models.TestRequest) {
+	if p == nil {
+		return
+	}
+	if req == nil {
+		p.forEachMockManager(func(m *MockManager) { m.ClearInboundOrigin() })
+		return
+	}
+	if req.Unread != "" {
+		p.forEachMockManager(func(m *MockManager) { m.SetInboundOrigin(nil, true) })
+		return
+	}
+	ks := buildInboundTestRequestKnownSet(req)
+	p.forEachMockManager(func(m *MockManager) { m.SetInboundOrigin(ks, false) })
+}
+
+func (p *Proxy) mergeInboundHTTPRequest(req *models.HTTPReq, unread string) {
+	if p == nil {
+		return
+	}
+	if unread != "" {
+		p.forEachMockManager(func(m *MockManager) { m.MergeInboundOrigin(nil, true) })
+		return
+	}
+	if req == nil {
+		return
+	}
+	ks := dynamicval.NewKnownSet()
+	ks.AddInboundTokensFromText(req.URL)
+	for k, v := range req.URLParams {
+		ks.AddInboundFieldValue(k, v)
+		ks.AddInboundTokensFromText(v)
+	}
+	for k, v := range req.Header {
+		ks.AddInboundHeader(k, v)
+	}
+	for _, f := range req.Form {
+		for _, v := range f.Values {
+			if f.Key != "" {
+				ks.AddInboundFieldValue(f.Key, v)
+			} else {
+				ks.AddInbound(v)
+			}
+			ks.AddInboundTokensFromText(v)
+		}
+		for _, fc := range f.FileContents {
+			if len(fc) > 0 {
+				ks.AddInboundTokensFromText(string(fc))
+			}
+		}
+	}
+	if req.Body != "" {
+		ks.AddInboundTokensFromText(req.Body)
+	}
+	if len(req.BodyRaw) > 0 {
+		ks.AddInboundTokensFromText(string(req.BodyRaw))
+	}
+	p.forEachMockManager(func(m *MockManager) { m.MergeInboundOrigin(ks, false) })
+}
+
+var _ agent.InboundTestRequestSetter = (*Proxy)(nil)
 
 // BeginTestCaseCapture is BeginTestErrorCapture of a test keploy test opens
 // (agent.TestRequestTaker): under the proven switch the learn step's test
@@ -6278,6 +7225,7 @@ func (p *Proxy) TakeIncoming(req *models.HTTPReq, unread string, words *learn.Re
 	if provenswitch.On() {
 		p.learnTracker.IncomingWords(req, unread, words, at)
 		p.bindCase(req, unread, at)
+		p.mergeInboundHTTPRequest(req, unread)
 	}
 }
 
@@ -6304,6 +7252,9 @@ func (p *Proxy) TakeComing(req *models.HTTPReq, at time.Time, passed func() *lea
 	if bind != nil {
 		bind(req, learn.ComingUnread, at)
 	}
+	// Index URL/headers immediately so dependency calls triggered while the
+	// request body is still streaming already see inbound header/URL values.
+	p.mergeInboundHTTPRequest(req, "")
 	return func(live *models.HTTPReq, unread string, words *learn.RequestWords) {
 		if learned != nil {
 			learned(live, unread, words)
@@ -6315,6 +7266,7 @@ func (p *Proxy) TakeComing(req *models.HTTPReq, at time.Time, passed func() *lea
 			}
 			bind(live, unread, doneAt)
 		}
+		p.mergeInboundHTTPRequest(live, unread)
 	}, learned != nil
 }
 
@@ -6322,7 +7274,7 @@ func (p *Proxy) TakeComing(req *models.HTTPReq, at time.Time, passed func() *lea
 // in its recording (agent.RecordedBeginTaker; learn.Tracker.RecordedBegin),
 // under the proven switch.
 func (p *Proxy) TakeRecordedBegin(at time.Time) {
-	if provenswitch.On() {
+	if provenswitch.ExactMatching() {
 		p.learnTracker.RecordedBegin(at)
 	}
 }
@@ -6331,8 +7283,44 @@ var _ agent.RecordedBeginTaker = (*Proxy)(nil)
 
 // SetAppClock makes the learn step read the app's clock through f
 // (agent.AppClockSetter).
+func (p *Proxy) appClockWithZone() func(time.Time) (time.Time, bool) {
+	if p == nil {
+		return nil
+	}
+	fp := p.appClockFn.Load()
+	zone := p.appZone
+	if fp == nil || *fp == nil {
+		if zone == nil {
+			return nil
+		}
+		return func(real time.Time) (time.Time, bool) {
+			return real.In(zone), true
+		}
+	}
+	fn := *fp
+	if zone == nil {
+		return fn
+	}
+	return func(real time.Time) (time.Time, bool) {
+		t, ok := fn(real)
+		if !ok {
+			return time.Time{}, false
+		}
+		return t.In(zone), true
+	}
+}
+
 func (p *Proxy) SetAppClock(f func(real time.Time) (time.Time, bool)) {
+	if p == nil {
+		return
+	}
 	p.learnTracker.SetAppClock(f)
+	if f == nil {
+		p.appClockFn.Store(nil)
+	} else {
+		p.appClockFn.Store(&f)
+	}
+	_ = p.stageOn("appClock", func(m *MockManager) { m.SetAppClock(p.appClockWithZone()) })
 }
 
 var _ agent.AppClockSetter = (*Proxy)(nil)
@@ -6394,6 +7382,67 @@ func (p *Proxy) ServeExactPool(key string, names []string) error {
 	return nil
 }
 
+// SetExactMatching implements agent.ExactMatchingSetter: arms or clears exact
+// request matching on the run's mock manager and every worker instance manager
+// without installing an exact view, returning the previous flag state.
+func (p *Proxy) SetExactMatching(on bool) bool {
+	m := p.getMockManager()
+	if m == nil {
+		return false
+	}
+	var prev bool
+	var captured atomic.Bool
+	p.stage(m, "exact-matching", func(mm *MockManager) {
+		old := mm.SetExactMatching(on)
+		if mm == m && captured.CompareAndSwap(false, true) {
+			prev = old
+		}
+	})
+	return prev
+}
+
+var _ agent.ExactMatchingSetter = (*Proxy)(nil)
+
+// SetStrictMockWindowOptedOut implements agent.StrictMockWindowOptOutSetter.
+func (p *Proxy) SetStrictMockWindowOptedOut(optedOut bool) {
+	m := p.getMockManager()
+	if m == nil {
+		return
+	}
+	p.stage(m, "strict-mock-window-opt-out", func(mm *MockManager) {
+		mm.SetStrictMockWindowOptedOut(optedOut)
+	})
+}
+
+// StrictMockWindowOptedOut implements integrations.StrictMockWindowOptOutChecker,
+// reporting whether the active test set opted out of strict mock-window
+// containment on the run's mock manager.
+func (p *Proxy) StrictMockWindowOptedOut() bool {
+	m := p.getMockManager()
+	if m == nil {
+		return false
+	}
+	return m.StrictMockWindowOptedOut()
+}
+
+var (
+	_ agent.StrictMockWindowOptOutSetter         = (*Proxy)(nil)
+	_ integrations.StrictMockWindowOptOutChecker = (*Proxy)(nil)
+)
+
+// SetMockMode implements agent.MockModeSetter.
+func (p *Proxy) SetMockMode(on bool) {
+	m := p.getMockManager()
+	if m == nil {
+		return
+	}
+	p.stage(m, "mock-mode", func(mm *MockManager) {
+		mm.SetMockMode(on)
+	})
+}
+
+var _ agent.MockModeSetter = (*Proxy)(nil)
+
 // ServeExactPoolAhead implements agent.ExactAheadServer (exact.go).
 func (p *Proxy) ServeExactPoolAhead(key string, names []string, ahead []*models.Mock) error {
 	m := p.getMockManager()
@@ -6403,6 +7452,18 @@ func (p *Proxy) ServeExactPoolAhead(key string, names []string, ahead []*models.
 	m.ServeExactPool(key, names, ahead...)
 	return nil
 }
+
+// ServeExactPoolWithTrailing implements agent.ExactTrailingPoolServer (exact.go).
+func (p *Proxy) ServeExactPoolWithTrailing(key string, names []string, ahead, trailing []*models.Mock) error {
+	m := p.getMockManager()
+	if m == nil {
+		return errNoMockManager
+	}
+	m.ServeExactPoolWithTrailing(key, names, ahead, trailing)
+	return nil
+}
+
+var _ agent.ExactTrailingPoolServer = (*Proxy)(nil)
 
 // ServeExactWorker implements agent.ExactWorkerServer (exact.go).
 func (p *Proxy) ServeExactWorker(names []string) error {
@@ -6435,6 +7496,28 @@ func (p *Proxy) ServeExactWorkerReusable(names, reusable []string) error {
 	return nil
 }
 
+// ServeExactWorkerReusableRules implements agent.ExactWorkerRuleReusableServer (exact.go).
+func (p *Proxy) ServeExactWorkerReusableRules(names, curatedReusable, ruleReusable []string) error {
+	m := p.getMockManager()
+	if m == nil {
+		return errNoMockManager
+	}
+	m.ServeExactWorkerReusableRules(names, curatedReusable, ruleReusable)
+	return nil
+}
+
+// AddExactWorker implements agent.ExactWorkerAdder (exact.go).
+func (p *Proxy) AddExactWorker(names, curatedReusable, ruleReusable []string) error {
+	m := p.getMockManager()
+	if m == nil {
+		return errNoMockManager
+	}
+	m.AddExactWorker(names, curatedReusable, ruleReusable)
+	return nil
+}
+
+var _ agent.ExactWorkerAdder = (*Proxy)(nil)
+
 // StageExactBackground implements agent.ExactBackgroundServer
 // (exact_background.go).
 func (p *Proxy) StageExactBackground(rules string) error {
@@ -6456,6 +7539,58 @@ func (p *Proxy) SetRecordedOfKind(src func(kind models.Kind, visit func(name str
 }
 
 var _ agent.RecordedOfKindSetter = (*Proxy)(nil)
+
+// SetRecordedOfKindRequestsOnly implements agent.RecordedOfKindRequestsOnlySetter.
+func (p *Proxy) SetRecordedOfKindRequestsOnly(src func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error) error {
+	return p.stageOn("recordedOfKindRequestsOnly", func(m *MockManager) { m.SetRecordedOfKindRequestsOnly(src) })
+}
+
+// SetRecordedOfKindPinned installs the pinned-only kind reader on the proxy's
+// mock managers so callers needing only WindowKeyExtractor-pinned records
+// (such as MySQL connection handshakes and prepares) avoid decoding off-heap
+// data cohorts.
+func (p *Proxy) SetRecordedOfKindPinned(src func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error)) error {
+	return p.stageOn("recordedOfKindPinned", func(m *MockManager) { m.SetRecordedOfKindPinned(src) })
+}
+
+// SetRecordedByName installs the O(1) on-disk by-name loader across all staged
+// DiskMocks on the proxy's mock managers.
+func (p *Proxy) SetRecordedByName(src func(name string) (*models.Mock, error)) error {
+	return p.stageOn("recordedByName", func(m *MockManager) { m.SetRecordedByName(src) })
+}
+
+var _ agent.RecordedOfKindRequestsOnlySetter = (*Proxy)(nil)
+
+// NoteStatedKinds implements agent.StatedKindsSetter.
+func (p *Proxy) NoteStatedKinds(kinds map[models.Kind]bool) error {
+	if len(kinds) == 0 {
+		return nil
+	}
+	return p.stageOn("statedKinds", func(m *MockManager) { m.NoteStatedKinds(kinds) })
+}
+
+var _ agent.StatedKindsSetter = (*Proxy)(nil)
+
+// SetRecordedAll implements agent.RecordedAllSetter (exact_background.go).
+func (p *Proxy) SetRecordedAll(src func(visit func(name string, load func() (*models.Mock, error)) bool) error) error {
+	return p.stageOn("recordedAll", func(m *MockManager) { m.SetRecordedAll(src) })
+}
+
+var _ agent.RecordedAllSetter = (*Proxy)(nil)
+
+// SetRecordedAllRequestsOnly implements agent.RecordedAllRequestsOnlySetter.
+func (p *Proxy) SetRecordedAllRequestsOnly(src func(visit func(name string, load func() (*models.Mock, error)) bool) error) error {
+	return p.stageOn("recordedAllRequestsOnly", func(m *MockManager) { m.SetRecordedAllRequestsOnly(src) })
+}
+
+var _ agent.RecordedAllRequestsOnlySetter = (*Proxy)(nil)
+
+// SetPrebuiltOriginIndex implements agent.PrebuiltOriginIndexSetter.
+func (p *Proxy) SetPrebuiltOriginIndex(src func() (*integrations.OriginIndexSnapshot, integrations.PrebuiltOriginIndexState)) error {
+	return p.stageOn("prebuiltOriginIndex", func(m *MockManager) { m.SetPrebuiltOriginIndex(src) })
+}
+
+var _ agent.PrebuiltOriginIndexSetter = (*Proxy)(nil)
 
 // SetRecordingTimes implements agent.RecordingTimesSetter (exact.go).
 func (p *Proxy) SetRecordingTimes(src func(visit func(name string, place time.Time, protocolPhase bool, clock string) bool) error) error {
@@ -6480,6 +7615,28 @@ func (p *Proxy) SetRecordedBefore(src func(t time.Time, visit func(*models.Mock)
 // unfiltered window on the active MockManager.
 func (p *Proxy) SetUnfilteredWindow(w *UnfilteredWindow) error {
 	return p.stageOn("unfilteredWindow", func(m *MockManager) { m.SetUnfilteredWindow(w) })
+}
+
+// SetExactPoolWindow installs (or clears when w == nil) the bounded lazy
+// outside-pool window on the active MockManager.
+func (p *Proxy) SetExactPoolWindow(w *ExactPoolWindow) error {
+	return p.stageOn("exactPoolWindow", func(m *MockManager) { m.SetExactPoolWindow(w) })
+}
+
+// SetRecordedSetGlobalMeta installs (or clears when meta == nil) the
+// authoritative whole-set WindowIngestAccumulator metadata merged across every
+// disk store and resident slice of the staged test set.
+func (p *Proxy) SetRecordedSetGlobalMeta(meta map[models.Kind]any) error {
+	return p.stageOn("recordedSetGlobalMeta", func(m *MockManager) { m.SetRecordedSetGlobalMeta(meta) })
+}
+
+// ResetExactPoolWindowForKeptLearning clears lazily admitted pool mocks on the
+// active MockManager so retry cycles re-decode through disk.SetOnLoad(kept.Into)
+// without detaching ExactPoolWindow.
+func (p *Proxy) ResetExactPoolWindowForKeptLearning() {
+	if m := p.getMockManager(); m != nil {
+		m.ResetExactPoolWindowForKeptLearning()
+	}
 }
 
 var _ agent.RecordedBeforeSetter = (*Proxy)(nil)
@@ -6550,7 +7707,7 @@ func (p *Proxy) warmLearnSet() (<-chan learn.SetUse, error) {
 	if m == nil {
 		return nil, errNoMockManager
 	}
-	if !provenswitch.On() || !m.learns() {
+	if !provenswitch.ExactMatching() || !m.learns() {
 		return nil, nil
 	}
 	return p.learnTracker.WarmSet(func(visit func(*models.Mock) bool) error {
@@ -6628,6 +7785,21 @@ func (p *Proxy) SetRecordingSource(src func(kind models.Kind, keys []string, vis
 	return p.stageOn("recordingSource", func(m *MockManager) { m.SetRecordingSource(src) })
 }
 
+// SetAppStartRecordingSource implements agent.AppStartRecordingSourceSetter (exact.go).
+func (p *Proxy) SetAppStartRecordingSource(src func(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error) error {
+	return p.stageOn("appStartRecordingSource", func(m *MockManager) { m.SetAppStartRecordingSource(src) })
+}
+
+// SetAppStartDiskSource implements agent.AppStartDiskSourceSetter (exact.go).
+func (p *Proxy) SetAppStartDiskSource(src func(kind models.Kind, keys []string, isResident func(string) bool, visit func(name string, load func() (*models.Mock, error)) bool) error, allStagedOnDisk bool) error {
+	return p.stageOn("appStartDiskSource", func(m *MockManager) { m.SetAppStartDiskSource(src, allStagedOnDisk) })
+}
+
+var (
+	_ agent.AppStartRecordingSourceSetter = (*Proxy)(nil)
+	_ agent.AppStartDiskSourceSetter      = (*Proxy)(nil)
+)
+
 // RestartExactKey implements agent.ExactKeyRestarter (exact.go).
 func (p *Proxy) RestartExactKey(key string, names []string) error {
 	m := p.getMockManager()
@@ -6694,6 +7866,20 @@ func (p *Proxy) GetConsumedMocks(ctx context.Context) ([]models.MockState, error
 		return nil, fmt.Errorf("mock manager not found to get consumed filtered mocks")
 	}
 	consumed := m.GetConsumedMocks()
+	if models.SuppressNoticeOnly(ctx) {
+		for i := range consumed {
+			if consumed[i].NoticeOnly {
+				filtered := make([]models.MockState, 0, len(consumed)-1)
+				for _, st := range consumed {
+					if !st.NoticeOnly {
+						filtered = append(filtered, st)
+					}
+				}
+				consumed = filtered
+				break
+			}
+		}
+	}
 	if models.SetEndRead(ctx) {
 		m.logSetOwnership()
 	}
@@ -6875,6 +8061,7 @@ func (p *Proxy) cutMissesAtSetStart(ctx context.Context) {
 	for _, o := range windows {
 		w := o.w
 		var all []error
+		w.activeToken = ""
 		if acc := w.activeTestErrors.Swap(nil); acc != nil {
 			all = acc.drain()
 		}
@@ -7442,11 +8629,30 @@ func (p *Proxy) openTestErrorCapture(ctx context.Context, carry, awaits bool) {
 	p.openCaptureOn(ctx, &p.missWindow, carry, awaits)
 }
 
+// sameUnreadToken reports whether w already holds an unread capture window
+// opened with token (requires p.captureMu held).
+func sameUnreadToken(w *missWindow, token string) bool {
+	if token == "" {
+		return false
+	}
+	old := w.activeTestErrors.Load()
+	return old != nil && !old.read && w.activeToken == token
+}
+
 // openCaptureOn is openTestErrorCapture on the misses window w: the run's,
 // or a test worker's (instanceExact), whose tests the learn step does not
 // follow.
 func (p *Proxy) openCaptureOn(ctx context.Context, w *missWindow, carry, awaits bool) {
 	p.hasTestCaptureReader.Store(true)
+	token := models.CaptureWindowToken(ctx)
+	if token != "" {
+		p.captureMu.Lock()
+		if sameUnreadToken(w, token) {
+			p.captureMu.Unlock()
+			return
+		}
+		p.captureMu.Unlock()
+	}
 	// Flush every miss already queued in errChannel into the pre-window queue
 	// BEFORE installing the new test's accumulator, so a boot miss (or a gap
 	// miss between two tests) already sent before this window opened is never
@@ -7460,7 +8666,7 @@ func (p *Proxy) openCaptureOn(ctx context.Context, w *missWindow, carry, awaits 
 				zap.String("reason", reason))
 		}
 	}
-	if provenswitch.On() && w == &p.missWindow {
+	if provenswitch.ExactMatching() && w == &p.missWindow {
 		// The learn step's earlier places are the running test's.
 		p.learnBoundary(func(t *learn.Tracker) {
 			if awaits {
@@ -7472,6 +8678,11 @@ func (p *Proxy) openCaptureOn(ctx context.Context, w *missWindow, carry, awaits 
 	}
 	acc := &testErrorAccumulator{}
 	p.captureMu.Lock()
+	if sameUnreadToken(w, token) {
+		p.captureMu.Unlock()
+		return
+	}
+	w.activeToken = token
 	// Misses made with no test's window open — or into a window its test's
 	// GetMockErrors already read (the degenerate path) — were made between
 	// tests. A window never read at all belongs to a test that can no longer
@@ -7502,19 +8713,28 @@ func (p *Proxy) openCaptureOn(ctx context.Context, w *missWindow, carry, awaits 
 			closedAfter = p.nonExactClosedTest
 			p.nonExactClosedTest = ""
 		}
+		exactStaged := w != &p.missWindow
+		if !exactStaged {
+			if m := p.getMockManager(); m != nil {
+				exactStaged = m.ExactServing()
+			} else {
+				exactStaged = closedAfter == ""
+			}
+		}
 		for _, err := range between {
-			// Under the proven switch a miss made between two tests, with no
-			// test's view serving, is the set's (betweenTestsMiss), and so is
-			// one made in the test whose read came before, which keploy
-			// decided after that read (lateInTestMiss): the test this window
-			// opens for begins only after it, and made neither. In non-exact
-			// mode after CloseActiveTestWindow closed the previous test's
-			// window, any miss that landed in the gap before this test opened
-			// is cut-off post-response tail contamination (betweenTestsMiss or
-			// lateInTestMiss) and is never blamed on this test. An earlier
-			// set's test's call (earlierSetMiss) or a late startup call
-			// (beforeSetMiss / markedBeforeFirstTest) keeps its own wrap: a
-			// read unwraps one alone.
+			// When the current set is staged with exact serving, a miss made
+			// between two tests (with no test's view serving) is the set's
+			// (betweenTestsMiss), and one made in the test whose read came
+			// before, decided after that read, is lateInTestMiss: the test this
+			// window opens for begins only after it, and made neither. When the
+			// set was NOT staged with exact serving (e.g. an older CLI talking
+			// to a new agent) and CloseActiveTestWindow closed the previous
+			// test's window, any non-carry-over miss that landed in the gap
+			// before this test opened is cut-off post-response tail
+			// contamination (betweenTestsMiss or lateInTestMiss) and is never
+			// blamed on this test. An earlier set's test's call (earlierSetMiss)
+			// or a late startup call (beforeSetMiss / markedBeforeFirstTest)
+			// keeps its own wrap: a read unwraps one alone.
 			_, isBefore := err.(beforeSetMiss)
 			_, isEarlier := err.(earlierSetMiss)
 			carryOver, isCarryOver := err.(carryOverMiss)
@@ -7522,17 +8742,17 @@ func (p *Proxy) openCaptureOn(ctx context.Context, w *missWindow, carry, awaits 
 			case isBefore, isEarlier:
 			case w.markedBeforeFirstTest(err):
 				err = asBeforeSet(err)
-			case provenswitch.On() && madeOutsideEveryTest(err):
+			case madeOutsideEveryTest(err):
 				if isCarryOver {
 					err = carryOver.error
 				}
 				err = betweenTestsMiss{err}
-			case provenswitch.On() && madeInATestView(err):
+			case exactStaged && madeInATestView(err):
 				if isCarryOver {
 					err = carryOver.error
 				}
 				err = lateInTestMiss{err}
-			case !provenswitch.On() && closedAfter != "":
+			case !exactStaged && closedAfter != "":
 				if isCarryOver {
 					err = carryOver.error
 				} else if madeInATestView(err) {
@@ -7654,7 +8874,7 @@ func (p *Proxy) WithdrawTestErrorCapture() { p.withdrawCaptureOn(&p.missWindow) 
 // withdrawCaptureOn is WithdrawTestErrorCapture on the misses window w
 // (openCaptureOn).
 func (p *Proxy) withdrawCaptureOn(w *missWindow) {
-	if provenswitch.On() && w == &p.missWindow {
+	if provenswitch.ExactMatching() && w == &p.missWindow {
 		p.learnBoundary(func(t *learn.Tracker) { t.End() })
 	}
 	p.captureMu.Lock()
@@ -7666,7 +8886,7 @@ func (p *Proxy) withdrawCaptureOn(w *missWindow) {
 
 // EndTestErrorCapture stops collecting errors and returns all accumulated errors.
 func (p *Proxy) EndTestErrorCapture() []error {
-	if provenswitch.On() {
+	if provenswitch.ExactMatching() {
 		p.learnBoundary(func(t *learn.Tracker) { t.End() })
 	}
 	acc := p.activeTestErrors.Swap(nil)
@@ -7809,7 +9029,7 @@ func (p *Proxy) getMockErrorsOn(ctx context.Context, w *missWindow) ([]models.Un
 			rawErrs = append(rawErrs, acc.drain()...)
 		}
 		p.testWindows.Add(1)
-		if provenswitch.On() && w == &p.missWindow {
+		if provenswitch.ExactMatching() && w == &p.missWindow {
 			// The test is over: no test is open until the next one begins.
 			p.learnBoundary(func(t *learn.Tracker) { t.End() })
 		}
@@ -7869,17 +9089,19 @@ func (p *Proxy) getMockErrorsOn(ctx context.Context, w *missWindow) ([]models.Un
 		if parserErr, ok := err.(models.ParserError); ok && parserErr.ParserErrorType == models.ErrMockNotFound {
 			if parserErr.MismatchReport != nil {
 				errs = append(errs, models.UnmatchedCall{
-					Instance:      parserErr.Instance,
-					At:            parserErr.MismatchReport.At,
-					Protocol:      parserErr.MismatchReport.Protocol,
-					ActualSummary: parserErr.MismatchReport.ActualSummary,
-					Operation:     parserErr.MismatchReport.Operation,
-					Command:       parserErr.MismatchReport.Command,
-					Destination:   parserErr.MismatchReport.Destination,
-					ClosestMock:   parserErr.MismatchReport.ClosestMock,
-					Diff:          parserErr.MismatchReport.Diff,
-					NextSteps:     withStagingNote(parserErr, parserErr.MismatchReport.NextSteps),
-					MatchPhase:    parserErr.MismatchReport.MatchPhase,
+					Instance:        parserErr.Instance,
+					At:              parserErr.MismatchReport.At,
+					ArrivalAt:       parserErr.MismatchReport.ArrivalAt,
+					KernelArrivalAt: parserErr.MismatchReport.KernelArrivalAt,
+					Protocol:        parserErr.MismatchReport.Protocol,
+					ActualSummary:   parserErr.MismatchReport.ActualSummary,
+					Operation:       parserErr.MismatchReport.Operation,
+					Command:         parserErr.MismatchReport.Command,
+					Destination:     parserErr.MismatchReport.Destination,
+					ClosestMock:     parserErr.MismatchReport.ClosestMock,
+					Diff:            parserErr.MismatchReport.Diff,
+					NextSteps:       withStagingNote(parserErr, parserErr.MismatchReport.NextSteps),
+					MatchPhase:      parserErr.MismatchReport.MatchPhase,
 					// Separate axis from MatchPhase: the phase still reports
 					// where the cascade stopped, the scope says whether any
 					// mock this miss was compared against targeted that
@@ -7992,13 +9214,26 @@ func (p *Proxy) getMockErrorsOn(ctx context.Context, w *missWindow) ([]models.Un
 		// keploy test's read of a test's end (models.TestEndRead): a miss
 		// whose mark names another test was made in that one, and keploy
 		// decided it only after that test's end was read. It is the set's
-		// too, never the reading test's. An earlier set's test's call
-		// (earlierSetMiss) is no call of this set's.
-		madeElsewhere := !isBefore && !isEarlier && endRead && (provenswitch.On() || p.nonExactWindowClosing.Load())
+		// too, never the reading test's. Likewise, on a set-end read
+		// (models.SetEndRead), a non-held miss stamped under a test's view
+		// (Marked.Test != "" or MissInTest/MissExtraCall) is tagged Late so
+		// the replayer can classify it by the time the call was made against
+		// when that test's response was received. An earlier set's test's
+		// call (earlierSetMiss) is no call of this set's.
+		madeElsewhere := !isBefore && !isEarlier && endRead && (provenswitch.ExactMatching() || p.nonExactWindowClosing.Load())
+		setEndLate := !isBefore && !isEarlier && !isBetween && models.SetEndRead(ctx) && (provenswitch.ExactMatching() || p.nonExactWindowClosing.Load())
 		for i := first; i < len(errs); i++ {
-			if isLate || (madeElsewhere && errs[i].Marked.Test != "" && errs[i].Marked.Test != endOf) {
+			if isLate ||
+				(madeElsewhere && errs[i].Marked.Test != "" && errs[i].Marked.Test != endOf) ||
+				(setEndLate && errs[i].Answer == "" && !errs[i].Held && !errs[i].BeforeSet && !errs[i].Between && (errs[i].Marked.Test != "" || errs[i].Kind == models.MissInTest || errs[i].Kind == models.MissExtraCall)) {
 				errs[i].Late = true
-				errs[i].MadeIn = errs[i].Marked.Test
+				if errs[i].MadeIn == "" {
+					if errs[i].TrailsOf != "" {
+						errs[i].MadeIn = errs[i].TrailsOf
+					} else {
+						errs[i].MadeIn = errs[i].Marked.Test
+					}
+				}
 			}
 		}
 	}
@@ -8202,6 +9437,30 @@ func (p *Proxy) sendMockNotFoundErrorFrom(ctx context.Context, err error, pid, i
 		origReport = reporter.MismatchReport()
 		proxyErr.MismatchReport = origReport
 	}
+	// Refine call-arrival timestamps with the connection's kernel receive time
+	// (Linux SO_TIMESTAMPNS in MODE_TEST) or accept/first-read time when parser
+	// dispatch (MarkCallRound) lagged. Only a kernel-proven receive timestamp
+	// sets KernelArrivalAt=true so replay never evicts an in-test miss on a
+	// userspace clock read. A kernel stamp is stamped even when the parser did
+	// not set ArrivalAt (e.g. non-exact or late-marked calls), but never
+	// overwrites an earlier proven parser mark (r.At < arrivalAt).
+	if r := proxyErr.MismatchReport; r != nil {
+		arrivalAt, fromKernel := connArrivalFrom(ctx).takeCallAt(r.MarkedTest)
+		if fromKernel && !arrivalAt.IsZero() {
+			if !r.ArrivalAt || r.At.IsZero() || !arrivalAt.After(r.At) {
+				stamped := *r
+				stamped.At = arrivalAt
+				stamped.ArrivalAt = true
+				stamped.KernelArrivalAt = true
+				proxyErr.MismatchReport = &stamped
+			}
+		} else if r.ArrivalAt && !arrivalAt.IsZero() && (r.At.IsZero() || arrivalAt.Before(r.At)) {
+			stamped := *r
+			stamped.At = arrivalAt
+			stamped.KernelArrivalAt = false
+			proxyErr.MismatchReport = &stamped
+		}
+	}
 	// Every miss says when it happened: `keploy mock` files it under the test
 	// it was made in by that time, and drops one without it. A parser that
 	// built its report without one gets the time the miss reached here (a
@@ -8297,6 +9556,31 @@ func (p *Proxy) sendMockNotFoundErrorFrom(ctx context.Context, err error, pid, i
 		// attribute, naming the ended worker.
 		what, hosts := stoppedWorkerMissWhat(ctx, proxyErr.MismatchReport, dst, pid, inst)
 		p.losses.Add(models.CaptureLossUnattributed, what, hosts...)
+	}
+	w := p.missWindowOf(inst)
+	isBeforeSet := m != nil && w != nil && w.setStaged.Load() > 0 && !m.HasAnyTestOrScopeFired()
+	// App-start later-pause background notice: the start rule stays untouched
+	// (IsAppStartHidden never serves a later pause at app start), but a start
+	// call whose matching background recording exists only in a later pause
+	// (same call and login, hidden solely by IsAppStartHidden) is classified
+	// as a background notice (OutsideTestMisses) rather than failing the set.
+	// Calls recorded nowhere or only with another login remain Background=false.
+	if isBeforeSet {
+		if r := proxyErr.MismatchReport; r != nil &&
+			r.Answer == "" &&
+			!r.Background &&
+			r.TrailsOf == "" &&
+			(!r.NotOwned || (r.ClosestMock != "" && m.isAppStartHiddenBackgroundName(r.ClosestMock))) &&
+			r.MatchPhase != models.MatchPhaseNoRequest &&
+			r.MissKind != models.MissExtraCall {
+			if m.matchesAppStartHiddenBackground(ctx, r) {
+				stamped := *r
+				stamped.MatchBody = ""
+				stamped.Background = true
+				stamped.NotOwned = false
+				proxyErr.MismatchReport = &stamped
+			}
+		}
 	}
 	// Declared background miss classifier hook (SetBackgroundMissClassifier):
 	// when a call missed with no matching recording and was not already marked
@@ -8412,6 +9696,13 @@ func (p *Proxy) sendMockNotFoundErrorFrom(ctx context.Context, err error, pid, i
 		if r.BackgroundRule != "" {
 			fields = append(fields, zap.String("background_rule", r.BackgroundRule))
 		}
+		if m != nil {
+			if pw := m.ActiveExactPoolWindow(); pw != nil {
+				if ann := pw.MissAnnotationForProtocol(r.Protocol); ann != "" {
+					fields = append(fields, zap.String("pool_window", ann))
+				}
+			}
+		}
 		p.mismatchLog(p.missInOpenTestWindow(inst, r))("mock mismatch: no matching mock for outgoing call", fields...)
 	} else {
 		// The error's kind and size, never its text: a parser that built
@@ -8424,9 +9715,9 @@ func (p *Proxy) sendMockNotFoundErrorFrom(ctx context.Context, err error, pid, i
 	}
 	var toSend error = proxyErr
 	if m != nil {
-		if w := p.missWindowOf(inst); w != nil && w.setStaged.Load() > 0 && !m.HasAnyTestOrScopeFired() {
+		if isBeforeSet {
 			toSend = asBeforeSet(proxyErr)
-		} else if !provenswitch.On() && m.isCarryOverCandidate(proxyErr.MismatchReport) {
+		} else if !m.ExactServing() && !madeOutsideEveryTest(proxyErr) && m.isCarryOverCandidate(proxyErr.MismatchReport) {
 			toSend = carryOverMiss{proxyErr}
 		}
 	}

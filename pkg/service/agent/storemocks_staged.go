@@ -25,11 +25,20 @@ import (
 )
 
 const (
-	// defaultDiskStoreMemCapBytes caps DiskMocks' in-memory encoded record cache
-	// (matching DiskMocks' default residentBudgetBytes) when no container memory
-	// budget scales it lower.
-	defaultDiskStoreMemCapBytes int64 = 64 << 20
-	minDiskStoreMemCapBytes     int64 = 4 << 20
+	// defaultDiskStoreMemCapBytes caps DiskMocks' normal in-memory encoded
+	// record cache (matching DiskMocks' default residentBudgetBytes) when no
+	// container memory budget scales it lower. Larger sets stream directly to
+	// the unlinked temp file (hot in the OS page cache) without pinning tens
+	// of MiB in Go heap.
+	defaultDiskStoreMemCapBytes int64 = 512 << 10
+	minDiskStoreMemCapBytes     int64 = 128 << 10
+
+	// defaultDiskStoreFallbackCapBytes / minDiskStoreFallbackCapBytes preserve
+	// the legacy in-memory ceiling (up to 64 MiB, scaled to B/8, floor 4 MiB)
+	// ONLY as a fail-open fallback if /tmp runs out of space during upload.
+	defaultDiskStoreFallbackCapBytes int64 = 64 << 20
+	minDiskStoreFallbackCapBytes     int64 = 4 << 20
+	unfilteredDiskFallbackCapBytes   int64 = 8 << 20
 
 	// batchSpillThresholdBytes bounds how much spillable HTTP/Mongo response
 	// payload StoreMocksBatch keeps in RAM across a single batch decode before
@@ -43,12 +52,33 @@ const (
 func diskStoreMemBudgetBytes(resBudget proxyPkg.MockMemoryBudget) int64 {
 	capBytes := defaultDiskStoreMemCapBytes
 	if resBudget.BudgetBytes > 0 {
-		if scaled := resBudget.BudgetBytes / 8; scaled < capBytes {
+		if scaled := resBudget.BudgetBytes / 512; scaled < capBytes {
 			capBytes = scaled
 		}
 	}
 	if capBytes < minDiskStoreMemCapBytes {
 		capBytes = minDiskStoreMemCapBytes
+	}
+	return capBytes
+}
+
+func diskStoreFallbackMemBudgetBytes(resBudget proxyPkg.MockMemoryBudget) int64 {
+	capBytes := defaultDiskStoreFallbackCapBytes
+	if resBudget.BudgetBytes > 0 {
+		if scaled := resBudget.BudgetBytes / 8; scaled < capBytes {
+			capBytes = scaled
+		}
+	}
+	if capBytes < minDiskStoreFallbackCapBytes {
+		capBytes = minDiskStoreFallbackCapBytes
+	}
+	return capBytes
+}
+
+func unfilteredDiskFallbackMemBudgetBytes(resBudget proxyPkg.MockMemoryBudget) int64 {
+	capBytes := unfilteredDiskFallbackCapBytes
+	if scaled := resBudget.BudgetBytes / 16; scaled > 0 && scaled < capBytes {
+		capBytes = scaled
 	}
 	return capBytes
 }
@@ -221,6 +251,7 @@ type storeMocksStage struct {
 	wantAsync      bool
 	proven         bool
 	tally          containerkey.RecordedTally
+	originBuilder  *integrations.OriginIndexBuilder
 
 	mu         sync.Mutex
 	nextSeq    int
@@ -246,6 +277,10 @@ func (s *storeMocksStage) closeLocked() {
 		s.timer = nil
 	}
 	if !s.committing {
+		if s.originBuilder != nil {
+			s.originBuilder.Abort()
+			s.originBuilder = nil
+		}
 		if s.disk != nil {
 			_ = s.disk.Close()
 			s.disk = nil
@@ -283,7 +318,9 @@ func (a *Agent) BeginStoreMocks(_ context.Context, req models.StoreMocksBeginReq
 		if diskErr != nil {
 			a.logger.Warn("on-disk mock store unavailable; keeping per-test mocks resident", zap.Error(diskErr))
 		} else {
+			d.SetDiskFallbackBudget(diskStoreFallbackMemBudgetBytes(resBudget))
 			d.SetIndexBudget(resBudget.IndexBudgetBytes)
+			d.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
 			if capBytes := resBudget.BudgetBytes / 4; capBytes > 0 && capBytes < (128<<20) {
 				d.SetStartupCacheBudget(capBytes)
 			}
@@ -293,13 +330,14 @@ func (a *Agent) BeginStoreMocks(_ context.Context, req models.StoreMocksBeginReq
 	var unfilteredDisk *proxyPkg.DiskMocks
 	if req.UnfilteredCount > 0 && (disk != nil || req.UnfilteredCount > unfilteredResidentLimit || int64(req.UnfilteredCount)*3072 > resBudget.BudgetBytes) {
 		unfMemCap := int64(unfilteredDiskBudgetBytes)
-		if scaled := resBudget.BudgetBytes / 16; scaled > 0 && scaled < unfMemCap {
+		if scaled := resBudget.BudgetBytes / 1024; scaled > 0 && scaled < unfMemCap {
 			unfMemCap = scaled
 		}
 		ud, udErr := proxyPkg.NewDiskMocksWithBudget(a.logger, unfMemCap)
 		if udErr != nil {
 			a.logger.Warn("on-disk unfiltered mock store unavailable; keeping unfiltered mocks resident", zap.Error(udErr))
 		} else {
+			ud.SetDiskFallbackBudget(unfilteredDiskFallbackMemBudgetBytes(resBudget))
 			ud.SetIndexBudget(resBudget.IndexBudgetBytes)
 			ud.SetSortByReqTime()
 			ud.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
@@ -317,9 +355,11 @@ func (a *Agent) BeginStoreMocks(_ context.Context, req models.StoreMocksBeginReq
 	if unfilteredDisk == nil {
 		storage.unfiltered = make([]*models.Mock, 0, presizeCap(req.UnfilteredCount))
 	}
-	proven := provenswitch.On()
+	proven := provenswitch.ExactMatching()
+	var originBuilder *integrations.OriginIndexBuilder
 	if proven {
 		storage.dests = recordedDests{}
+		originBuilder = integrations.NewOriginIndexBuilder()
 	}
 
 	id := rand.Text()
@@ -332,6 +372,7 @@ func (a *Agent) BeginStoreMocks(_ context.Context, req models.StoreMocksBeginReq
 		unfilteredDisk: unfilteredDisk,
 		wantAsync:      a.wantsAsyncMocks(),
 		proven:         proven,
+		originBuilder:  originBuilder,
 	}
 
 	ttl := a.stageTTL()
@@ -382,10 +423,10 @@ func (a *Agent) lookupStage(stagingID string) (*storeMocksStage, bool) {
 	return st, ok
 }
 
-// ingestStagedMockLocked mirrors StoreMocksStream's per-mock processing so
-// batched and legacy streaming produce identical ClientMockStorage state.
-// Caller holds st.mu.
-func (a *Agent) ingestStagedMockLocked(st *storeMocksStage, mock *models.Mock, idx int) {
+// prepareStagedMockLocked runs per-mock metadata derivation, container-key
+// tallying, destination tracking, and followability checks once per mock.
+// Returns false if the mock was refused. Caller holds st.mu.
+func (a *Agent) prepareStagedMockLocked(st *storeMocksStage, mock *models.Mock, idx int) bool {
 	mock.TestModeInfo.LoadSeq = uint32(idx + 1)
 	mock.DeriveLifetime()
 	mocknoise.MaterializeCorrelations(a.logger, mock)
@@ -395,8 +436,14 @@ func (a *Agent) ingestStagedMockLocked(st *storeMocksStage, mock *models.Mock, i
 	}
 	if st.proven && !a.followable(mock) {
 		st.storage.noteRefused(mock)
-		return
+		return false
 	}
+	return true
+}
+
+// routeStagedMockLocked routes an admitted mock into async collection and its
+// target on-disk or resident tier. Caller holds st.mu.
+func (a *Agent) routeStagedMockLocked(st *storeMocksStage, mock *models.Mock, idx int) {
 	if st.wantAsync && mock.IsAsync() {
 		st.asyncMocks = append(st.asyncMocks, mock)
 	}
@@ -586,25 +633,61 @@ func (a *Agent) StoreMocksBatch(ctx context.Context, stagingID string, seq int, 
 	}
 
 	baseIdx := st.ingested
-	for j, mock := range batch {
-		if entry, ok := batchSpills[j]; ok {
-			batchSpillHooksMu.RLock()
-			beforeRestore := testBeforeBatchRestore
-			batchSpillHooksMu.RUnlock()
-			if beforeRestore != nil {
-				beforeRestore(j, spiller)
+	// When no responses in this batch were spilled to the temp batch spiller
+	// and multiple mocks arrived together, prepare metadata once and run
+	// OriginIndexBuilder.AddBatch so large documents (e.g. 60 x 550 KB)
+	// extract tokens across multiple CPUs in parallel while merging in strict
+	// sequential order before DiskMocks.Add spills responses.
+	if st.originBuilder != nil && !st.originBuilder.Failed() && len(batch) > 1 && len(batchSpills) == 0 {
+		admitted := make([]*models.Mock, 0, len(batch))
+		admittedIdx := make([]int, 0, len(batch))
+		names := make([]string, 0, len(batch))
+		for j, mock := range batch {
+			if mock == nil {
+				continue
 			}
-			if err := spiller.restore(mock, entry); err != nil {
-				// Mocks 0..j-1 may already have been appended to st; close and
-				// remove the stage so retries receive ErrStoreMocksStageNotFound
-				// and restart cleanly instead of duplicating earlier mocks.
-				st.closeLocked()
-				removeStage = true
-				return models.StoreMocksBatchResp{}, fmt.Errorf("storemocks batch %d: restore spilled mock %d/%d: %w", seq, j+1, len(batch), err)
+			idx := baseIdx + j
+			if !a.prepareStagedMockLocked(st, mock, idx) {
+				batch[j] = nil
+				continue
 			}
+			admitted = append(admitted, mock)
+			admittedIdx = append(admittedIdx, idx)
+			names = append(names, fmt.Sprintf("__staged_%d", idx+1))
+			batch[j] = nil
 		}
-		a.ingestStagedMockLocked(st, mock, baseIdx+j)
-		batch[j] = nil
+		st.originBuilder.AddBatch(admitted, names)
+		for k, mock := range admitted {
+			a.routeStagedMockLocked(st, mock, admittedIdx[k])
+			admitted[k] = nil
+		}
+	} else {
+		for j, mock := range batch {
+			if entry, ok := batchSpills[j]; ok {
+				batchSpillHooksMu.RLock()
+				beforeRestore := testBeforeBatchRestore
+				batchSpillHooksMu.RUnlock()
+				if beforeRestore != nil {
+					beforeRestore(j, spiller)
+				}
+				if err := spiller.restore(mock, entry); err != nil {
+					// Mocks 0..j-1 may already have been appended to st; close and
+					// remove the stage so retries receive ErrStoreMocksStageNotFound
+					// and restart cleanly instead of duplicating earlier mocks.
+					st.closeLocked()
+					removeStage = true
+					return models.StoreMocksBatchResp{}, fmt.Errorf("storemocks batch %d: restore spilled mock %d/%d: %w", seq, j+1, len(batch), err)
+				}
+			}
+			idx := baseIdx + j
+			if a.prepareStagedMockLocked(st, mock, idx) {
+				if st.originBuilder != nil && !st.originBuilder.Failed() {
+					st.originBuilder.AddMock(mock, fmt.Sprintf("__staged_%d", idx+1))
+				}
+				a.routeStagedMockLocked(st, mock, idx)
+			}
+			batch[j] = nil
+		}
 	}
 	st.ingested += len(batch)
 	st.nextSeq++
@@ -670,11 +753,16 @@ func (a *Agent) CommitStoreMocks(ctx context.Context, stagingID string) error {
 	asyncMocks := st.asyncMocks
 	proven := st.proven
 	tally := st.tally
+	originBuilder := st.originBuilder
+	st.originBuilder = nil
 	st.mu.Unlock()
 
 	var commitErr error
 	defer func() {
 		if commitErr != nil {
+			if originBuilder != nil {
+				originBuilder.Abort()
+			}
 			if disk != nil {
 				_ = disk.Close()
 			}
@@ -704,6 +792,12 @@ func (a *Agent) CommitStoreMocks(ctx context.Context, stagingID string) error {
 
 	if proven {
 		containerkey.Default.SetRecorded(&tally)
+	}
+	if originBuilder != nil {
+		// Freeze before flush/statement loads and strictly before
+		// finalizeClientMocks publishes storage.
+		storage.originIdx = originBuilder.Freeze()
+		originBuilder = nil
 	}
 	if unfilteredDisk != nil {
 		if err := unfilteredDisk.Flush(); err != nil {

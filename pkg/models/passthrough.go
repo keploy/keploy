@@ -529,36 +529,46 @@ type httpPassThroughMeta struct {
 	header map[string][]string
 }
 
-func isFingerprintHeader(k string) bool {
+// matchesAnyFingerprintHeader reports whether (k, v) satisfies any built-in
+// telemetryFingerprint header rule. User passthrough rules never inspect
+// headers, so non-matching headers (such as ordinary Content-Type:
+// application/json or application/x-amz-json-1.0) need not be cloned or
+// retained on disk-backed HTTP mocks.
+func matchesAnyFingerprintHeader(k, v string) bool {
 	for _, fp := range telemetryFingerprints {
-		if fp.header != "" && strings.EqualFold(k, fp.header) {
+		if fp.header == "" || !strings.EqualFold(k, fp.header) {
+			continue
+		}
+		if fp.value == "" || strings.HasPrefix(strings.ToLower(strings.TrimSpace(v)), fp.value) {
 			return true
 		}
 	}
 	return false
 }
 
-func extractHTTPPassThrough(m *Mock) *httpPassThroughMeta {
+// extractHTTPPassThroughFields parses the minimal request metadata needed by
+// ResolvePassThroughEgress without allocating an httpPassThroughMeta struct
+// and without cloning headers that cannot match any telemetry fingerprint.
+func extractHTTPPassThroughFields(m *Mock) (host string, port uint32, method, reqPath string, hdr map[string][]string, ok bool) {
 	if m == nil || m.Kind != HTTP || m.Spec.HTTPReq == nil {
-		return nil
+		return "", 0, "", "", nil, false
 	}
 	req := m.Spec.HTTPReq
 	u, err := url.Parse(req.URL)
 	if err != nil {
-		if before, _, ok := strings.Cut(req.URL, "?"); ok {
+		if before, _, cut := strings.Cut(req.URL, "?"); cut {
 			u, err = url.Parse(before)
 		}
 		if err != nil {
-			return nil
+			return "", 0, "", "", nil, false
 		}
 	}
 	var hostHeader string
-	var hdr map[string][]string
 	for k, v := range req.Header {
 		if strings.EqualFold(k, "Host") {
 			hostHeader = v
 		}
-		if isFingerprintHeader(k) {
+		if matchesAnyFingerprintHeader(k, v) {
 			if hdr == nil {
 				hdr = make(map[string][]string, 2)
 			}
@@ -566,11 +576,10 @@ func extractHTTPPassThrough(m *Mock) *httpPassThroughMeta {
 			hdr[ck] = append(hdr[ck], strings.Clone(v))
 		}
 	}
-	host := hostHeader
+	host = hostHeader
 	if host == "" {
 		host = u.Host
 	}
-	var port uint32
 	if ps := u.Port(); ps != "" {
 		if n, perr := strconv.ParseUint(ps, 10, 32); perr == nil {
 			port = uint32(n)
@@ -591,23 +600,24 @@ func extractHTTPPassThrough(m *Mock) *httpPassThroughMeta {
 			port = 80
 		}
 	}
-	return &httpPassThroughMeta{
-		host:   strings.Clone(host),
-		port:   port,
-		method: strings.Clone(string(req.Method)),
-		path:   strings.Clone(u.Path),
-		header: hdr,
-	}
+	return host, port, string(req.Method), u.Path, hdr, true
 }
 
-func (m *Mock) httpPassThrough() *httpPassThroughMeta {
+func (m *Mock) httpPassThroughParts() (host string, port uint32, method, reqPath string, hdr map[string][]string, ok bool) {
 	if m == nil || m.Kind != HTTP {
-		return nil
+		return "", 0, "", "", nil, false
 	}
 	if m.PayloadOnDisk() {
-		return m.onDisk.httpPassThrough
+		d := m.onDisk
+		if pt := d.httpPassThrough; pt != nil {
+			return pt.host, pt.port, pt.method, pt.path, pt.header, true
+		}
+		if d.hasHTTPPassThrough {
+			return d.httpHost, d.httpPassThroughPort, d.httpMethod, d.httpPath, d.httpPassThroughHdr, true
+		}
+		return "", 0, "", "", nil, false
 	}
-	return extractHTTPPassThrough(m)
+	return extractHTTPPassThroughFields(m)
 }
 
 // AnsweredByPassThrough reports whether m is a recorded HTTP mock whose
@@ -617,10 +627,10 @@ func (m *Mock) httpPassThrough() *httpPassThroughMeta {
 // unconsumed-mock assertions exclude it on both sides while respecting any
 // user {id, mode:"off"} override.
 func (m *Mock) AnsweredByPassThrough(userPorts, userHosts []PassThroughRule) bool {
-	meta := m.httpPassThrough()
-	if meta == nil {
+	host, port, method, reqPath, hdr, ok := m.httpPassThroughParts()
+	if !ok {
 		return false
 	}
-	_, matched := ResolvePassThroughEgress(userPorts, userHosts, meta.host, meta.port, meta.method, meta.path, meta.header)
+	_, matched := ResolvePassThroughEgress(userPorts, userHosts, host, port, method, reqPath, hdr)
 	return matched
 }

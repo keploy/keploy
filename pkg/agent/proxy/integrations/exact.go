@@ -1,6 +1,9 @@
 package integrations
 
-import "go.keploy.io/server/v3/pkg/models"
+import (
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	"go.keploy.io/server/v3/pkg/models"
+)
 
 // ExactServingReader is an optional MockMemDb capability: a store that can
 // serve each test exactly its own mocks (the proven switch, design v14
@@ -23,6 +26,136 @@ type ExactServingReader interface {
 func ExactServing(db MockMemDb) bool {
 	es, ok := db.(ExactServingReader)
 	return ok && es.ExactServing()
+}
+
+// MockReplaySessionReader is an optional MockMemDb capability reporting
+// whether the active session is `keploy mock replay`. Set from the session
+// (never from an environment variable). Every MockMemDb wrapper that forwards
+// matching or value-judge calls to its underlying store must forward it.
+type MockReplaySessionReader interface {
+	MockReplaySession() bool
+}
+
+// MockReplaySession reports whether db belongs to a `keploy mock replay`
+// session. Returns false when db is nil or does not implement
+// MockReplaySessionReader.
+func MockReplaySession(db MockMemDb) bool {
+	r, ok := db.(MockReplaySessionReader)
+	return ok && r.MockReplaySession()
+}
+
+// MockModeReader is an optional MockMemDb capability reporting whether the
+// active agent session is running in `keploy mock replay` mode (Agent.MockMode
+// == true), independent of KEPLOY_PROVEN.
+type MockModeReader interface {
+	IsMockMode() bool
+}
+
+// IsMockMode reports whether db belongs to a `keploy mock replay` agent
+// session (config.Agent.MockMode == true).
+func IsMockMode(db MockMemDb) bool {
+	r, ok := db.(MockModeReader)
+	return ok && r.IsMockMode()
+}
+
+// ExactMatchingReader is an optional MockMemDb capability: a store that can
+// enforce exact request matching (refusing fuzzy or similarity fallbacks)
+// even when no per-test exact view is armed (for example during keploy mock
+// replay). Unlike ExactServing, ExactMatching does not imply an exact view is
+// installed, so callers that rely on exact-view consumption semantics,
+// pass-through scoping, or staging-generation caching keep checking
+// ExactServing.
+type ExactMatchingReader interface {
+	ExactMatchingArmed() bool
+}
+
+// ExactMatchingSuppressedReader is retained as an optional MockMemDb capability
+// for backward compatibility with older callers. Serving a masked dependency
+// answer never disables exact request matching, so stores always report false.
+type ExactMatchingSuppressedReader interface {
+	ExactMatchingSuppressed() bool
+}
+
+// ExactMatching reports whether db enforces exact request matching now, either
+// because an exact view is armed (ExactServing) or because exact matching was
+// explicitly armed on the store (ExactMatchingReader). A masked dependency
+// answer never disables exact matching.
+func ExactMatching(db MockMemDb) bool {
+	if ExactServing(db) {
+		return true
+	}
+	em, ok := db.(ExactMatchingReader)
+	return ok && em.ExactMatchingArmed()
+}
+
+// MappedOwnerReader is an optional MockMemDb capability answering whether the
+// active test set's mapping file (mappings.yaml, NOT window-derived ownership)
+// explicitly assigns mockName to another active test in this set besides the
+// currently open test.
+//
+// Returns false when no test is open (app start, between tests, pre-send, or
+// after a test closes -- outside-test rules decide there), when the set has no
+// mapping file (window-derived ownership or source: keploy test), when
+// mockName belongs to the open test (including a shared recording listed under
+// both the open test and another test), when the recorded owner is not a test
+// in this set (renamed or omitted test), or when mockName is in worker scope
+// (ServeExactWorker / ServeExactWorkerSkipped / worker rules) or pool scope.
+// Returns true when a test is open and a mapping file assigns mockName only to
+// one or more other tests in this set.
+//
+// Every MockMemDb wrapper that forwards exact or matching queries to its
+// underlying store (heldScope, scopedMockDb) must forward this interface using
+// its own view's open test.
+type MappedOwnerReader interface {
+	MappedToOtherTest(mockName string) bool
+}
+
+// MappedToOtherTest reports whether the active test set's mapping file
+// explicitly assigns mockName to another active test in this set besides the
+// currently open test. Parsers must NOT call MappedToOtherTest directly; call
+// BorrowedByChangedCall instead so equal and app-made calls never skip shared
+// candidates.
+//
+// Returns false when db is nil, mockName is empty, db does not implement
+// MappedOwnerReader, no test is open, no mapping file is in force, the owner
+// is not in this set's test order, or mockName belongs to the open test,
+// worker scope, or pool.
+func MappedToOtherTest(db MockMemDb, mockName string) bool {
+	if db == nil || mockName == "" {
+		return false
+	}
+	r, ok := db.(MappedOwnerReader)
+	return ok && r.MappedToOtherTest(mockName)
+}
+
+// BorrowedByChangedCall reports whether a call whose value-judge verdict is
+// changed (dynamicval.VerdictDifferent or dynamicval.VerdictUnclear) would
+// borrow mockName from another active test in this set according to the set's
+// mapping file.
+//
+// Rules for parsers (call ONLY this helper, never raw MappedToOtherTest):
+//   - Compare first, ask last. Equal calls and calls differing only by
+//     app-made values (own ID, now(), clock-shifted dates), order, or
+//     noise-marked fields are NOT changed and must never ask (or pass
+//     dynamicval.VerdictAppMinted, which always returns false), including for
+//     shared TestModeInfo.Concurrent candidates offered across overlapping
+//     tests.
+//   - true means "skip this recording and try the next candidate"; it never
+//     means "refuse the call".
+//   - false only means no mapping file gives mockName to another test in this
+//     set; it does not prove mockName belongs to the open test.
+//   - Ask with the store the call was held on (heldScope or scopedMockDb),
+//     never the bare MockManager, and forward MappedOwnerReader in any wrapper.
+//   - Returns false when no test is open (outside-test rules decide there) and
+//     when the recorded owner is not a test of this set (renamed or omitted).
+//   - Ask once, for the recording you are about to serve, never inside a
+//     per-candidate scan loop: live mock replay resolves process ownership
+//     through /proc under the registry lock.
+func BorrowedByChangedCall(db MockMemDb, mockName string, verdict dynamicval.Verdict) bool {
+	if verdict != dynamicval.VerdictDifferent && verdict != dynamicval.VerdictUnclear {
+		return false
+	}
+	return MappedToOtherTest(db, mockName)
 }
 
 // ConsumeRefused reports whether MarkMockAsUsed's false for the mock named
@@ -229,6 +362,23 @@ func SharedGenerationOf(db MockMemDb, kind models.Kind) (SharedGen, bool) {
 		return SharedGen{}, false
 	}
 	return sr.SharedGeneration(kind)
+}
+
+// SharedVariablesReader is an optional capability on a SharedReads store
+// reporting whether any recording reachable through SharedMocks (or any active
+// kept-learning overlay) may declare Spec.Variables.
+type SharedVariablesReader interface {
+	SharedHasVariables() bool
+}
+
+// SharedHasVariables reports whether db's shared reads may include any
+// recording declaring Spec.Variables. Returns true when db does not implement
+// SharedVariablesReader (fail-safe).
+func SharedHasVariables(db MockMemDb) bool {
+	if r, ok := db.(SharedVariablesReader); ok {
+		return r.SharedHasVariables()
+	}
+	return true
 }
 
 // Restaged is a store that tells a parser when it lets go of the recordings

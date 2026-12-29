@@ -90,7 +90,7 @@ func TestASameSecondClockReadOfAnEarlierCallIsNoSourceWhereThatCallMovedApart(t 
 		{"served with no view", func(tr *learn.Tracker, m *models.Mock) { tr.ServedMock(m) }, false, false, "", "", false, 0, false, ""},
 		{"served with a view of the second this call sent, which its own window holds in the recording alone", func(tr *learn.Tracker, m *models.Mock) { tr.ServedMockLive(m, "a", viewOf("1791972004")) }, false, false, "", "1791972004", false, 0, false, ""},
 		{"served with a view of the second this call sent, and again in the test", func(tr *learn.Tracker, m *models.Mock) { tr.ServedMockLive(m, "a", viewOf("1791972005")) }, false, false, "", "", true, 0, false, ""},
-		{"served with a view of the second this call sent, the proven switch off", func(tr *learn.Tracker, m *models.Mock) { tr.ServedMockLive(m, "a", viewOf("1791972005")) }, false, false, "", "", false, 0, true, ""},
+		{"served with a view of the second this call sent, default exact matching", func(tr *learn.Tracker, m *models.Mock) { tr.ServedMockLive(m, "a", viewOf("1791972005")) }, true, false, "", "", false, 0, true, ""},
 		{"an expiry thirty days on, sent in the same second, with a view of the second this call sent", func(tr *learn.Tracker, m *models.Mock) { tr.ServedMockLive(m, "a", viewOf("1794564005")) }, false, false, "", "1794564005", false, 0, false, "1794564000"},
 		{"served with a view of the second this call sent, recorded after its test began", func(tr *learn.Tracker, m *models.Mock) { tr.ServedMockLive(m, "a", viewOf("1791972005")) }, false, false, "", "", false, 200 * time.Millisecond, false, ""},
 		{"the second in its answer, served as recorded", func(tr *learn.Tracker, m *models.Mock) { tr.ServedMockAsRecorded(m) }, false, true, "0", "", false, 0, false, ""},

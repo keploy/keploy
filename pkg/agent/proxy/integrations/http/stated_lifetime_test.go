@@ -130,7 +130,7 @@ func TestMissOnAStatedRecordingTellsHowToShareACall(t *testing.T) {
 			if tc.recording != nil {
 				db = statedDb{MockMemDb: db, states: *tc.recording}
 			}
-			report := h.buildHTTPMismatchReport(context.Background(), reqToHost("POST", "/oauth/token", "auth.example.com"), nil, db, tc.pool, nil, nil,
+			report := h.buildHTTPMismatchReport(withExactMatching(context.Background(), tc.proven), reqToHost("POST", "/oauth/token", "auth.example.com"), nil, db, tc.pool, nil, nil,
 				&matchDiag{phase: models.MatchPhaseSchema, candidates: len(tc.pool)})
 			snippet := strings.Contains(report.NextSteps, `sessionCalls: [{host: "auth.example.com", method: "POST", pathPrefix: "/oauth/token"}]`)
 			for _, hint := range []string{off, on, declared, prefix} {

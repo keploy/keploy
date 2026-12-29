@@ -42,16 +42,16 @@ func TestGetMockErrors_ATestsEndReadNamesItsTest(t *testing.T) {
 	}
 }
 
-// The read of what was consumed says it is the set's end only when marked.
+// The read of what was consumed advertises notice_only=1 and adds setend=1 only when marked.
 func TestGetConsumedMocks_OnlyASetEndReadSaysSo(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		ctx       context.Context
 		wantQuery string
 	}{
-		{"unmarked", context.Background(), ""},
-		{"a test's end", models.WithTestEndRead(context.Background(), "test-1"), ""},
-		{"the set's end", models.WithSetEndRead(context.Background()), models.SetEndReadQuery + "=1"},
+		{"unmarked", context.Background(), models.NoticeOnlyReadQuery + "=1"},
+		{"a test's end", models.WithTestEndRead(context.Background(), "test-1"), models.NoticeOnlyReadQuery + "=1"},
+		{"the set's end", models.WithSetEndRead(context.Background()), models.NoticeOnlyReadQuery + "=1&" + models.SetEndReadQuery + "=1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var path, query string

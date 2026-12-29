@@ -386,11 +386,10 @@ func TestAMySQLHandshakeOverTLSStatesTheViewItGave(t *testing.T) {
 	}
 }
 
-// With the proven switch off the connection phase states nothing, and serves
-// as it did: the recorded verdict, and the handshake read as a serve no
-// adapter stated (which no learn step reads with the switch off); over TLS
-// as well.
-func TestAMySQLHandshakeStatesNothingWithTheSwitchOff(t *testing.T) {
+// Under default exact matching (provenswitch.ExactMatching always on), the
+// connection phase states the handshake's live view even when KEPLOY_PROVEN is
+// unset or 0, over TLS as well.
+func TestAMySQLHandshakeStatesUnderDefaultExact(t *testing.T) {
 	t.Setenv("KEPLOY_PROVEN", "0")
 	for _, overTLS := range []bool{false, true} {
 		served := recordedLogin(t, replayer.HandshakeMockForTest(), withPid("6801"))
@@ -399,8 +398,8 @@ func TestAMySQLHandshakeStatesNothingWithTheSwitchOff(t *testing.T) {
 			served, hr41 = recordedTLSLogin(t, tlsClient("6801")), tlsClient("4242")
 		}
 		r := handshakeServedOver(t, learn.NewTracker(), []*models.Mock{served}, served, hr41, nil, overTLS)
-		if r.AsRecorded() || r.Live() {
-			t.Fatalf("%s (over TLS %v) read as recorded %v, with a view %v; want nothing stated with the switch off", served.Name, overTLS, r.AsRecorded(), r.Live())
+		if r.AsRecorded() || !r.Live() {
+			t.Fatalf("%s (over TLS %v) read as recorded %v, with a view %v; want live view stated under default exact matching", served.Name, overTLS, r.AsRecorded(), r.Live())
 		}
 	}
 }

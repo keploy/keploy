@@ -13,6 +13,7 @@ import (
 	"github.com/miekg/dns"
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
@@ -20,9 +21,16 @@ import (
 // windowOverlayEntry captures per-test mutations or deletions applied to a
 // resident unfiltered mock during the active test. Bounded to one test's
 // serves and cleared/restored at every test staging boundary.
+// When an UpdateUnFilteredMock only updates SortOrder/IsFiltered (standard
+// session reuse consumption), hasSortOverride records the post-serve order
+// without retaining a strong *models.Mock pointer so EvictOverBudget can
+// reclaim the payload and restore the exact used/unused state on re-admission.
 type windowOverlayEntry struct {
-	deleted   bool
-	postServe *models.Mock
+	deleted         bool
+	postServe       *models.Mock
+	hasSortOverride bool
+	sortOrder       int64
+	isFiltered      bool
 }
 
 type windowResidentRec struct {
@@ -107,6 +115,7 @@ type UnfilteredWindow struct {
 	bootEpochs       *bootEpochIndex
 	pinnedIdxs       map[uint32]struct{}
 	pinnedKinds      map[models.Kind]bool
+	pinnedNames      map[string]bool
 	replacedNames    map[string]bool
 
 	applyMapping     bool
@@ -120,16 +129,18 @@ type UnfilteredWindow struct {
 	floorLo, floorHi int
 	bandLo, bandHi   int
 
-	resident       map[uint32]windowResidentRec
-	residentByName map[string]uint32
-	residentByKind map[models.Kind]int
-	residentBytes  int64
+	resident          map[uint32]windowResidentRec
+	residentByName    map[string]uint32
+	residentByKind    map[models.Kind]int
+	residentBytes     int64
+	residentBytesAtom atomic.Int64
 
 	// admitOrder tracks FIFO/LRU eviction order for non-pinned, non-mapped
 	// W_admit members; evicted ONLY at test boundaries when inFlight == 0.
 	admitOrder   []uint32
 	completeKeys map[string]struct{}
 	giantKeys    map[string]struct{}
+	inflightKeys map[string]chan struct{}
 
 	// published is true once this UnfilteredWindow has published its initial
 	// resident trees onto MockManager; a brand-new window (e.g. LoadGen refresh
@@ -155,6 +166,9 @@ type UnfilteredWindow struct {
 	keyLookupCount        atomic.Int64
 	boundaryShrinkCount   atomic.Int64
 	evictionDeferredCount atomic.Int64
+	// lastSlideRemoved reports whether the most recent slideForTest evicted or
+	// dropped any entry from m.unfiltered (read under MockManager.swapMu).
+	lastSlideRemoved bool
 }
 
 // NewUnfilteredWindow creates a Pass-2 unfiltered window backed by store with
@@ -235,6 +249,25 @@ func (w *UnfilteredWindow) noteMidTestHeapPressure() {
 			w.shrinkPending.Store(true)
 		}
 	}
+}
+
+// SetPinnedNames registers mock names that buildInitialResident must always
+// load and pin in the resident window (e.g. exact-serving worker, background,
+// and startup mocks when a large unowned pool engages UnfilteredWindow).
+func (w *UnfilteredWindow) SetPinnedNames(names []string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(names) == 0 {
+		w.pinnedNames = nil
+		return
+	}
+	m := make(map[string]bool, len(names))
+	for _, n := range names {
+		if n != "" {
+			m[n] = true
+		}
+	}
+	w.pinnedNames = m
 }
 
 // SetReplaced updates the derived-mock replacement set for the next test
@@ -402,6 +435,12 @@ func (w *UnfilteredWindow) stampAdmittedMockLocked(im IndexedMock, setGen uint64
 	if !w.stampKeyAndFilterLocked(mk, im.GlobalIdx, preSetSort, setGen, applyMapping, mapping, tsStart, tsEnd, tsFirstStart, tsStrict) {
 		return nil, 0, 0, false
 	}
+	if applyOverlay {
+		if ov, ok := w.overlay[mk.Name]; ok && ov.hasSortOverride {
+			mk.TestModeInfo.SortOrder = ov.sortOrder
+			mk.TestModeInfo.IsFiltered = ov.isFiltered
+		}
+	}
 	mk.MarkPooled()
 	return mk, preSetSort, origLifetime, true
 }
@@ -475,6 +514,13 @@ func (w *UnfilteredWindow) buildInitialResident(setGen uint64, applyMapping bool
 			dynPinnedKinds = append(dynPinnedKinds, k)
 		}
 	}
+	var pinNames map[string]bool
+	if len(w.pinnedNames) > 0 {
+		pinNames = make(map[string]bool, len(w.pinnedNames))
+		for k, v := range w.pinnedNames {
+			pinNames[k] = v
+		}
+	}
 	w.mu.Unlock()
 
 	var dynPinnedMocks []IndexedMock
@@ -484,6 +530,13 @@ func (w *UnfilteredWindow) buildInitialResident(setGen uint64, applyMapping bool
 			return nil, kErr
 		}
 		dynPinnedMocks = append(dynPinnedMocks, km...)
+	}
+	if len(pinNames) > 0 {
+		namedPinned, pErr := w.store.LoadNamesWithIdx(pinNames)
+		if pErr != nil {
+			return nil, pErr
+		}
+		dynPinnedMocks = append(dynPinnedMocks, namedPinned...)
 	}
 
 	var newMapping map[string]bool
@@ -518,6 +571,7 @@ func (w *UnfilteredWindow) buildInitialResident(setGen uint64, applyMapping bool
 	w.residentByName = make(map[string]uint32, len(pinned)+len(dynPinnedMocks)+len(mappedMocks)+64)
 	w.residentByKind = make(map[models.Kind]int)
 	w.residentBytes = 0
+	w.residentBytesAtom.Store(0)
 	w.pinnedIdxs = make(map[uint32]struct{}, len(pinned))
 	w.mappedIdxs = make(map[uint32]struct{}, len(mappedMocks))
 	w.applyMapping = applyMapping
@@ -636,6 +690,7 @@ func (w *UnfilteredWindow) buildInitialResident(setGen uint64, applyMapping bool
 		_, isPin := w.pinnedIdxs[uint32(im.GlobalIdx)]
 		addItem(im, isPin)
 	}
+	w.residentBytesAtom.Store(w.residentBytes)
 	slices.SortFunc(merged, func(a, b IndexedMock) int {
 		return customComparator(a.Mock.TestModeInfo, b.Mock.TestModeInfo)
 	})
@@ -947,6 +1002,7 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 	// ANYTHING, clear completeKeys entirely so band/floor/overlapping Q/QM/QS
 	// keys rebuild lazily on the next EnsureCohort without any reverse index.
 	evictKeysGlobal := make([]models.TestModeInfo, 0, len(evictRecs))
+	evictNames := make([]string, 0, len(evictRecs))
 	evictByKind := make(map[models.Kind][]models.TestModeInfo)
 	var evictDNSNames map[string]struct{}
 	for _, rec := range evictRecs {
@@ -960,6 +1016,9 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 		}
 		w.residentBytes -= rec.estBytes
 		evictKeysGlobal = append(evictKeysGlobal, rec.key)
+		if rec.name != "" {
+			evictNames = append(evictNames, rec.name)
+		}
 		evictByKind[rec.kind] = append(evictByKind[rec.kind], rec.key)
 		touched[rec.kind] = struct{}{}
 		if rec.kind == models.DNS {
@@ -1007,6 +1066,9 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 			}
 			w.residentBytes -= oldRec.estBytes
 			evictKeysGlobal = append(evictKeysGlobal, oldRec.key)
+			if oldRec.name != "" {
+				evictNames = append(evictNames, oldRec.name)
+			}
 			evictByKind[oldRec.kind] = append(evictByKind[oldRec.kind], oldRec.key)
 			touched[oldRec.kind] = struct{}{}
 			if oldRec.kind == models.DNS {
@@ -1189,6 +1251,9 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 				}
 				w.residentBytes -= rec.estBytes
 				dropKeysGlobal = append(dropKeysGlobal, cur.TestModeInfo)
+				if cur.Name != "" {
+					evictNames = append(evictNames, cur.Name)
+				}
 				dropByKind[cur.Kind] = append(dropByKind[cur.Kind], cur.TestModeInfo)
 				touched[cur.Kind] = struct{}{}
 				if cur.Kind == models.DNS {
@@ -1221,7 +1286,11 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 		if len(dropKeysGlobal) > 0 {
 			m.unfiltered.removeBatchIncremental(dropKeysGlobal)
 		}
+		if len(evictNames) > 0 {
+			m.forgetPoolWindowAdmitted(evictNames)
+		}
 	}
+	w.residentBytesAtom.Store(w.residentBytes)
 	for k, keys := range dropByKind {
 		if kt := m.unfilteredByKind[k]; kt != nil {
 			kt.removeBatchIncremental(keys)
@@ -1252,6 +1321,11 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 			m.unfilteredByKind[k] = kt
 		}
 		kt.insertBatchIncremental(entries)
+	}
+	if len(evictKeysGlobal) > 0 || len(dropKeysGlobal) > 0 {
+		w.lastSlideRemoved = true
+	} else {
+		w.lastSlideRemoved = false
 	}
 	// Update DNS statelessUnfiltered map incrementally.
 	if len(evictDNSNames) > 0 || len(restoreDNSOld) > 0 {
@@ -1300,26 +1374,79 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 	if !w.published.Load() || len(keys) == 0 || !integrations.WindowKindEvictable(kind) {
 		return nil
 	}
-	w.mu.Lock()
-	if w.pinnedKinds[kind] {
-		w.mu.Unlock()
-		return nil
-	}
-	var missingKeys []string
-	var missingComposite []string
-	for _, k := range keys {
-		if k == "" {
-			continue
+	var (
+		missingKeys      []string
+		missingComposite []string
+		ownedInflight    []string
+		doneCh           chan struct{}
+		waitedOnce       bool
+	)
+	for {
+		w.mu.Lock()
+		if w.pinnedKinds[kind] {
+			w.mu.Unlock()
+			return nil
 		}
-		ck := string(kind) + "\x00" + k
-		if _, done := w.completeKeys[ck]; !done {
+		missingKeys = missingKeys[:0]
+		missingComposite = missingComposite[:0]
+		var waitCh chan struct{}
+		for _, k := range keys {
+			if k == "" {
+				continue
+			}
+			ck := string(kind) + "\x00" + k
+			if _, done := w.completeKeys[ck]; done {
+				continue
+			}
+			if _, giant := w.giantKeys[ck]; giant {
+				continue
+			}
+			if !waitedOnce {
+				if ch, busy := w.inflightKeys[ck]; busy {
+					waitCh = ch
+					break
+				}
+			}
 			missingKeys = append(missingKeys, k)
 			missingComposite = append(missingComposite, ck)
 		}
+		if waitCh != nil {
+			waitedOnce = true
+			w.mu.Unlock()
+			<-waitCh
+			continue
+		}
+		if len(missingKeys) == 0 {
+			w.mu.Unlock()
+			return nil
+		}
+		if !waitedOnce {
+			if w.inflightKeys == nil {
+				w.inflightKeys = make(map[string]chan struct{}, 8)
+			}
+			doneCh = make(chan struct{})
+			ownedInflight = make([]string, 0, len(missingComposite))
+			for _, ck := range missingComposite {
+				if _, exists := w.inflightKeys[ck]; !exists {
+					w.inflightKeys[ck] = doneCh
+					ownedInflight = append(ownedInflight, ck)
+				}
+			}
+		}
+		w.mu.Unlock()
+		break
 	}
-	w.mu.Unlock()
-	if len(missingKeys) == 0 {
-		return nil
+	if doneCh != nil {
+		defer func() {
+			w.mu.Lock()
+			for _, ck := range ownedInflight {
+				if w.inflightKeys[ck] == doneCh {
+					delete(w.inflightKeys, ck)
+				}
+			}
+			w.mu.Unlock()
+			close(doneCh)
+		}()
 	}
 
 	// Evaluate each missing key independently using O(log bucket) WindowKeySummary
@@ -1460,6 +1587,7 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 	}
 
 	if len(newEntries) > 0 {
+		w.residentBytesAtom.Store(w.residentBytes)
 		w.admitCount.Add(int64(len(newEntries)))
 		if w.residentBytes > w.budgetBytes {
 			w.warnOverrunLocked("mid_test_cohort_admit")
@@ -1489,6 +1617,7 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 			rt.mock.MarkPooled()
 			m.readThrough.upsertKeyWithDigest(rt.mock, rt.key, rt.digest, models.DefaultReadThroughMaxEntries, m.logger)
 		}
+		m.publishReadThroughPIIMaskedLocked()
 		m.treesMu.Unlock()
 	}
 	if len(newEntries) > 0 {
@@ -1496,16 +1625,42 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 		// Bump ONLY the affected kind's revision — NEVER stagingEpoch!
 		m.bumpRevisionKind(kind)
 		m.bumpSessionKind(kind)
+		m.bumpOutsidePoolRevisionKind(kind)
 	}
 	return nil
+}
+
+// unfilteredDeferredStream holds the exact global indexes and window snapshot
+// deferred during phase 1 of a partitioned UnfilteredWindow stream.
+type unfilteredDeferredStream struct {
+	idxs         []uint32
+	setGen       uint64
+	applyMapping bool
+	mappingCopy  map[string]bool
+	tsStart      time.Time
+	tsEnd        time.Time
+	tsFirstStart time.Time
+	tsStrict     bool
 }
 
 // StreamOffHeapCohort streams off-heap mocks for keys in bounded chunks of
 // chunkSize as transient matcher input (never inserted into m.unfiltered) when
 // EnsureCohort deferred a giant cohort (> giantCohortThreshold).
 func (w *UnfilteredWindow) StreamOffHeapCohort(m *MockManager, kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
+	_, _, err := w.streamOffHeapCohortPrimary(m, kind, keys, chunkSize, nil, visit)
+	return err
+}
+
+func (w *UnfilteredWindow) streamOffHeapCohortPrimary(
+	m *MockManager,
+	kind models.Kind,
+	keys []string,
+	chunkSize int,
+	deferName func(name string) bool,
+	visit func(chunk []*models.Mock) bool,
+) (*unfilteredDeferredStream, bool, error) {
 	if !w.published.Load() || len(keys) == 0 || !integrations.WindowKindEvictable(kind) {
-		return nil
+		return nil, false, nil
 	}
 	if chunkSize <= 0 {
 		chunkSize = 2048
@@ -1513,7 +1668,7 @@ func (w *UnfilteredWindow) StreamOffHeapCohort(m *MockManager, kind models.Kind,
 	w.mu.Lock()
 	if w.pinnedKinds[kind] {
 		w.mu.Unlock()
-		return nil
+		return nil, false, nil
 	}
 	var missingKeys []string
 	for _, k := range keys {
@@ -1527,19 +1682,19 @@ func (w *UnfilteredWindow) StreamOffHeapCohort(m *MockManager, kind models.Kind,
 	}
 	w.mu.Unlock()
 	if len(missingKeys) == 0 {
-		return nil
+		return nil, false, nil
 	}
 
 	var unionIdxs []uint32
 	for _, k := range missingKeys {
 		idxs, err := w.store.LookupWindowKeyGlobalIdxs(k)
 		if err != nil {
-			return err
+			return nil, false, err
 		}
 		unionIdxs = append(unionIdxs, idxs...)
 	}
 	if len(unionIdxs) == 0 {
-		return nil
+		return nil, false, nil
 	}
 	if len(unionIdxs) > 1 {
 		slices.Sort(unionIdxs)
@@ -1562,18 +1717,189 @@ func (w *UnfilteredWindow) StreamOffHeapCohort(m *MockManager, kind models.Kind,
 			mappingCopy[k] = v
 		}
 	}
+	var replacedCopy map[string]bool
+	if deferName != nil && len(w.replacedNames) > 0 {
+		replacedCopy = make(map[string]bool, len(w.replacedNames))
+		for k, v := range w.replacedNames {
+			replacedCopy[k] = v
+		}
+	}
+	hasOverlays := len(w.overlay) > 0
 	w.mu.Unlock()
 	if len(offIdxs) == 0 {
-		return nil
+		return nil, false, nil
 	}
 	setGen := m.setGen.Load()
-	streamPass := func(filterPass int) (stopped bool, err error) {
-		for pos := 0; pos < len(offIdxs); pos += chunkSize {
-			end := pos + chunkSize
-			if end > len(offIdxs) {
-				end = len(offIdxs)
+
+	// Fast lazy single-pass path (matches ExactPoolWindow): when every entry in
+	// offIdxs belongs to a single canonical SortOrder pass (either mapping mode
+	// or timestamp mode with zero pass-1 filtered-partition candidates), stream
+	// lazily chunk-by-chunk so early-stopping callers only inspect O(chunkSize)
+	// metadata entries instead of scanning all 6,000+ entries up front.
+	singlePass := applyMapping
+	singleFilterPass := 0
+	if !singlePass && !tsStart.IsZero() && !tsEnd.IsZero() && !models.WindowBound(kind) {
+		hasPass1, err := w.store.HasAnyPass1Candidate(
+			offIdxs, tsStart.UnixNano(), tsEnd.UnixNano(), !tsFirstStart.IsZero(), tsFirstStart.UnixNano(), hasOverlays,
+		)
+		if err != nil {
+			return nil, false, err
+		}
+		if !hasPass1 {
+			singlePass = true
+			singleFilterPass = 2
+		}
+	}
+	if singlePass {
+		batch := make([]uint32, 0, chunkSize)
+		var deferredIdxs []uint32
+		flushBatch := func() (bool, error) {
+			if len(batch) == 0 {
+				return false, nil
 			}
-			decoded, err := w.store.LoadGlobalIdxsWithIdx(offIdxs[pos:end])
+			decoded, err := w.store.LoadGlobalIdxsWithIdx(batch)
+			batch = batch[:0]
+			if err != nil {
+				return false, err
+			}
+			chunk := make([]*models.Mock, 0, len(decoded))
+			w.mu.Lock()
+			for _, im := range decoded {
+				if im.Mock == nil || im.Mock.Kind != kind || w.replacedNames[im.Mock.Name] {
+					continue
+				}
+				mk, _, _, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, mappingCopy, tsStart, tsEnd, tsFirstStart, tsStrict, true)
+				if !ok {
+					continue
+				}
+				if singleFilterPass == 2 && mk.TestModeInfo.SortOrder < 0 {
+					continue
+				}
+				chunk = append(chunk, mk)
+			}
+			w.mu.Unlock()
+			if len(chunk) > 0 && !visit(chunk) {
+				return true, nil
+			}
+			return false, nil
+		}
+		for _, g := range offIdxs {
+			if deferName != nil {
+				meta, ok, err := w.store.LookupEntryMetaAt(int(g))
+				if err != nil {
+					return nil, false, err
+				}
+				if !ok || meta.Kind != kind || replacedCopy[meta.Name] {
+					continue
+				}
+				if meta.Name != "" && deferName(meta.Name) {
+					deferredIdxs = append(deferredIdxs, g)
+					continue
+				}
+			}
+			batch = append(batch, g)
+			if len(batch) >= chunkSize {
+				stopped, err := flushBatch()
+				if err != nil || stopped {
+					return nil, stopped, err
+				}
+			}
+		}
+		stopped, err := flushBatch()
+		if err != nil || stopped {
+			return nil, stopped, err
+		}
+		var defState *unfilteredDeferredStream
+		if len(deferredIdxs) > 0 {
+			defState = &unfilteredDeferredStream{
+				idxs:         deferredIdxs,
+				setGen:       setGen,
+				applyMapping: applyMapping,
+				mappingCopy:  mappingCopy,
+				tsStart:      tsStart,
+				tsEnd:        tsEnd,
+				tsFirstStart: tsFirstStart,
+				tsStrict:     tsStrict,
+			}
+		}
+		return defState, false, nil
+	}
+
+	primaryIdxs := offIdxs
+	var deferredIdxs []uint32
+	if deferName != nil {
+		primaryIdxs = make([]uint32, 0, len(offIdxs))
+		for _, g := range offIdxs {
+			meta, ok, err := w.store.LookupEntryMetaAt(int(g))
+			if err != nil {
+				return nil, false, err
+			}
+			if !ok || meta.Kind != kind || replacedCopy[meta.Name] {
+				continue
+			}
+			if meta.Name != "" && deferName(meta.Name) {
+				deferredIdxs = append(deferredIdxs, g)
+				continue
+			}
+			primaryIdxs = append(primaryIdxs, g)
+		}
+	}
+	var defState *unfilteredDeferredStream
+	if len(deferredIdxs) > 0 {
+		defState = &unfilteredDeferredStream{
+			idxs:         deferredIdxs,
+			setGen:       setGen,
+			applyMapping: applyMapping,
+			mappingCopy:  mappingCopy,
+			tsStart:      tsStart,
+			tsEnd:        tsEnd,
+			tsFirstStart: tsFirstStart,
+			tsStrict:     tsStrict,
+		}
+	}
+	stopped, err := w.streamOffHeapIdxs(kind, primaryIdxs, chunkSize, setGen, applyMapping, mappingCopy, tsStart, tsEnd, tsFirstStart, tsStrict, visit)
+	if err != nil {
+		return nil, false, err
+	}
+	return defState, stopped, nil
+}
+
+func (w *UnfilteredWindow) streamOffHeapCohortDeferred(
+	kind models.Kind,
+	def *unfilteredDeferredStream,
+	chunkSize int,
+	visit func(chunk []*models.Mock) bool,
+) (bool, error) {
+	if !w.published.Load() || def == nil || len(def.idxs) == 0 || !integrations.WindowKindEvictable(kind) {
+		return false, nil
+	}
+	return w.streamOffHeapIdxs(kind, def.idxs, chunkSize, def.setGen, def.applyMapping, def.mappingCopy, def.tsStart, def.tsEnd, def.tsFirstStart, def.tsStrict, visit)
+}
+
+func (w *UnfilteredWindow) streamOffHeapIdxs(
+	kind models.Kind,
+	idxs []uint32,
+	chunkSize int,
+	setGen uint64,
+	applyMapping bool,
+	mappingCopy map[string]bool,
+	tsStart, tsEnd, tsFirstStart time.Time,
+	tsStrict bool,
+	visit func(chunk []*models.Mock) bool,
+) (bool, error) {
+	if len(idxs) == 0 {
+		return false, nil
+	}
+	if chunkSize <= 0 {
+		chunkSize = 2048
+	}
+	streamPass := func(passIdxs []uint32, filterPass int) (bool, error) {
+		for pos := 0; pos < len(passIdxs); pos += chunkSize {
+			end := pos + chunkSize
+			if end > len(passIdxs) {
+				end = len(passIdxs)
+			}
+			decoded, err := w.store.LoadGlobalIdxsWithIdx(passIdxs[pos:end])
 			if err != nil {
 				return false, err
 			}
@@ -1603,19 +1929,60 @@ func (w *UnfilteredWindow) StreamOffHeapCohort(m *MockManager, kind models.Kind,
 		return false, nil
 	}
 	if applyMapping {
-		_, err := streamPass(0)
-		return err
+		return streamPass(idxs, 0)
 	}
 	// In timestamp mode, filtered-partition mocks carry negative SortOrder
 	// (g - N) and sort strictly ahead of unfiltered-partition mocks (g + 1).
-	// Stream in two O(chunkSize) passes so callers (MySQL giant-cohort merge,
-	// DNS giant-cohort cap) observe exact canonical (SortOrder, ID) order.
-	stopped, err := streamPass(1)
-	if err != nil || stopped {
-		return err
+	// Pre-filter pass-1 candidates from in-memory EntryMeta before decoding so
+	// giant outside-of-test cohorts (where every recording lies outside
+	// [tsStart, tsEnd] and >= tsFirstStart) skip decoding 6,000+ mocks in
+	// pass 1 and proceed directly to pass 2 in O(chunkSize) loads.
+	pass1Idxs := idxs
+	if !tsStart.IsZero() && !tsEnd.IsZero() && !models.WindowBound(kind) {
+		tsStartNano := tsStart.UnixNano()
+		tsEndNano := tsEnd.UnixNano()
+		hasFirstStart := !tsFirstStart.IsZero()
+		tsFirstStartNano := tsFirstStart.UnixNano()
+		w.mu.Lock()
+		hasOverlays := len(w.overlay) > 0
+		var overlayNames map[string]struct{}
+		if hasOverlays {
+			overlayNames = make(map[string]struct{}, len(w.overlay))
+			for nm := range w.overlay {
+				overlayNames[nm] = struct{}{}
+			}
+		}
+		w.mu.Unlock()
+		pass1Idxs = make([]uint32, 0)
+		for _, g := range idxs {
+			meta, ok, err := w.store.LookupEntryMetaAt(int(g))
+			if err != nil || !ok {
+				pass1Idxs = append(pass1Idxs, g)
+				continue
+			}
+			if meta.PreSetSortOrder < 0 || meta.Pinned || meta.ReqTsNano == 0 || meta.ResTsNano == 0 {
+				pass1Idxs = append(pass1Idxs, g)
+				continue
+			}
+			if hasOverlays && meta.Name != "" {
+				if _, ov := overlayNames[meta.Name]; ov {
+					pass1Idxs = append(pass1Idxs, g)
+					continue
+				}
+			}
+			if (meta.PlaceTsNano >= tsStartNano && meta.PlaceTsNano <= tsEndNano) ||
+				(hasFirstStart && meta.PlaceTsNano < tsFirstStartNano) {
+				pass1Idxs = append(pass1Idxs, g)
+			}
+		}
 	}
-	_, err = streamPass(2)
-	return err
+	if len(pass1Idxs) > 0 {
+		stopped, err := streamPass(pass1Idxs, 1)
+		if err != nil || stopped {
+			return stopped, err
+		}
+	}
+	return streamPass(idxs, 2)
 }
 
 // AdmitServedMock inserts ONE served mock (selected from a transient
@@ -1667,6 +2034,7 @@ func (w *UnfilteredWindow) AdmitServedMock(m *MockManager, mk *models.Mock) erro
 	}
 	w.residentByKind[mk.Kind]++
 	w.residentBytes += est
+	w.residentBytesAtom.Store(w.residentBytes)
 	if !isPin {
 		_, isMap := w.mappedIdxs[ug]
 		inBand := g >= w.bandLo && g < w.bandHi
@@ -1709,6 +2077,7 @@ func (w *UnfilteredWindow) AdmitServedMock(m *MockManager, mk *models.Mock) erro
 	pkg.UpdateSortCounterIfHigher(w.maxFullSortOrder)
 	m.bumpRevisionKind(mk.Kind)
 	m.bumpSessionKind(mk.Kind)
+	m.bumpOutsidePoolAdmitKind(mk.Kind)
 	return nil
 }
 
@@ -1798,6 +2167,7 @@ func (w *UnfilteredWindow) PinKind(m *MockManager, kind models.Kind, reason stri
 		}
 	}
 	if len(newEntries) > 0 {
+		w.residentBytesAtom.Store(w.residentBytes)
 		w.admitCount.Add(int64(len(newEntries)))
 		m.treesMu.Lock()
 		if m.unfiltered != nil {
@@ -1827,8 +2197,38 @@ func (w *UnfilteredWindow) PinKind(m *MockManager, kind models.Kind, reason stri
 		pkg.UpdateSortCounterIfHigher(w.maxFullSortOrder)
 		m.bumpRevisionKind(kind)
 		m.bumpSessionKind(kind)
+		m.bumpOutsidePoolRevisionKind(kind)
 	}
 	return nil
+}
+
+// sameMockPayloadExceptSortAndFilter reports whether next carries the exact
+// same payload and metadata as old, differing at most in TestModeInfo.SortOrder
+// and TestModeInfo.IsFiltered. Same-pointer updates (old == next) and mocks
+// carrying unexported Spec.Learned / Spec.LearnedBinds conservatively return
+// false so in-place payload edits and learned vars/binds always retain
+// ov.postServe and are never dropped on eviction.
+func sameMockPayloadExceptSortAndFilter(old, next *models.Mock) bool {
+	if old == nil || next == nil || old == next {
+		return false
+	}
+	if len(next.Spec.Learned()) > 0 || len(next.Spec.LearnedBinds()) > 0 ||
+		len(old.Spec.Learned()) > 0 || len(old.Spec.LearnedBinds()) > 0 {
+		return false
+	}
+	oldTM := old.TestModeInfo
+	nextTM := next.TestModeInfo
+	nextTM.SortOrder = oldTM.SortOrder
+	nextTM.IsFiltered = oldTM.IsFiltered
+	if oldTM != nextTM {
+		return false
+	}
+	// Compare all non-TestModeInfo fields by temporarily checking on a stack
+	// shallow copy so neither pooled pointer is mutated.
+	oldCopy := *old
+	nextCopy := *next
+	nextCopy.TestModeInfo = oldCopy.TestModeInfo
+	return sameOutsideMockValue(&oldCopy, &nextCopy)
 }
 
 // NoteUpdate records a mid-test UpdateUnFilteredMock into the per-test
@@ -1839,9 +2239,22 @@ func (w *UnfilteredWindow) NoteUpdate(old, next *models.Mock) {
 	if next == nil || next.Name == "" {
 		return
 	}
+	sortOnly := sameMockPayloadExceptSortAndFilter(old, next)
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.overlay[next.Name] = windowOverlayEntry{deleted: false, postServe: next}
+	if existing, ok := w.overlay[next.Name]; ok && existing.postServe != nil {
+		sortOnly = false
+	}
+	if sortOnly {
+		w.overlay[next.Name] = windowOverlayEntry{
+			deleted:         false,
+			hasSortOverride: true,
+			sortOrder:       next.TestModeInfo.SortOrder,
+			isFiltered:      next.TestModeInfo.IsFiltered,
+		}
+	} else {
+		w.overlay[next.Name] = windowOverlayEntry{deleted: false, postServe: next}
+	}
 	if g, ok := w.residentByName[next.Name]; ok {
 		if rec, alive := w.resident[g]; alive {
 			rec.key = next.TestModeInfo
@@ -1869,8 +2282,154 @@ func (w *UnfilteredWindow) NoteDelete(name string) {
 				delete(w.residentByKind, rec.kind)
 			}
 			w.residentBytes -= rec.estBytes
+			w.residentBytesAtom.Store(w.residentBytes)
 		}
 	}
+}
+
+// EvictOverBudget runs at exact view boundaries (outside round.mu) to
+// LRU-evict admitted off-heap cohorts back down to budgetBytes when no matcher
+// call is in flight. Pinned mocks, pinned kinds, mapped mocks, active-band
+// mocks, mocks owned/trailing in the active exact view, and mocks with
+// payload-mutating overlay entries are never evicted. Mocks whose only overlay
+// change is SortOrder/IsFiltered retain a compact sort/filter override in
+// w.overlay so re-admission restores the exact used/unused state while letting
+// Go GC reclaim their payloads and weak-pointer parse caches; exact outside
+// spent/claim maps remain untouched by name.
+func (w *UnfilteredWindow) EvictOverBudget(m *MockManager) {
+	if w == nil || m == nil || m.activeUnfilteredWindow() != w || (w.residentBytesAtom.Load() <= w.budgetBytes && !w.shrinkPending.Load()) {
+		return
+	}
+	if w.inFlight.Load() > 0 {
+		w.evictionDeferredCount.Add(1)
+		return
+	}
+	w.mu.Lock()
+	if m.activeUnfilteredWindow() != w || len(w.admitOrder) == 0 {
+		w.mu.Unlock()
+		return
+	}
+	targetBudget := w.budgetBytes
+	if w.shrinkPending.Load() && targetBudget > 8<<20 {
+		targetBudget /= 2
+	}
+	if w.residentBytes <= targetBudget {
+		w.shrinkPending.Store(false)
+		w.mu.Unlock()
+		return
+	}
+	if w.inFlight.Load() > 0 {
+		w.evictionDeferredCount.Add(1)
+		w.mu.Unlock()
+		return
+	}
+	if w.shrinkPending.Swap(false) && w.budgetBytes > 8<<20 {
+		w.boundaryShrinkCount.Add(1)
+	}
+	curView := m.exact.view.Load()
+	var evictKeysGlobal []models.TestModeInfo
+	var evictNames []string
+	evictByKind := make(map[models.Kind][]models.TestModeInfo)
+	var evictDNSNames map[string]struct{}
+	touched := make(map[models.Kind]struct{})
+	kept := w.admitOrder[:0]
+	for _, g := range w.admitOrder {
+		rec, alive := w.resident[g]
+		if !alive {
+			continue
+		}
+		_, isMap := w.mappedIdxs[g]
+		inBand := int(g) >= w.bandLo && int(g) < w.bandHi
+		ov := w.overlay[rec.name]
+		hasPayloadOverlay := ov.postServe != nil
+		inActiveView := false
+		if curView != nil && rec.name != "" {
+			if _, ok := curView.index[rec.name]; ok {
+				inActiveView = true
+			} else if _, ok := curView.trailingIndex[rec.name]; ok {
+				inActiveView = true
+			}
+		}
+		protected := rec.isPinned || w.pinnedKinds[rec.kind] || isMap || inBand || hasPayloadOverlay || inActiveView
+		if w.residentBytes > targetBudget && !protected {
+			delete(w.resident, g)
+			if curG, ok := w.residentByName[rec.name]; ok && curG == g {
+				delete(w.residentByName, rec.name)
+			}
+			w.residentByKind[rec.kind]--
+			if w.residentByKind[rec.kind] <= 0 {
+				delete(w.residentByKind, rec.kind)
+			}
+			w.residentBytes -= rec.estBytes
+			evictKeysGlobal = append(evictKeysGlobal, rec.key)
+			if rec.name != "" {
+				evictNames = append(evictNames, rec.name)
+			}
+			evictByKind[rec.kind] = append(evictByKind[rec.kind], rec.key)
+			touched[rec.kind] = struct{}{}
+			if rec.kind == models.DNS && rec.name != "" {
+				if evictDNSNames == nil {
+					evictDNSNames = make(map[string]struct{})
+				}
+				evictDNSNames[rec.name] = struct{}{}
+			}
+			continue
+		}
+		kept = append(kept, g)
+	}
+	w.admitOrder = kept
+	w.residentBytesAtom.Store(w.residentBytes)
+	removedFromMgr := false
+	if len(evictKeysGlobal) > 0 {
+		w.evictCount.Add(int64(len(evictKeysGlobal)))
+		w.completeKeys = make(map[string]struct{})
+		w.overrunWarnedThisTest = false
+		m.treesMu.Lock()
+		if m.activeUnfilteredWindow() == w {
+			if m.unfiltered != nil {
+				m.unfiltered.removeBatchIncremental(evictKeysGlobal)
+			}
+			for k, keys := range evictByKind {
+				if kt := m.unfilteredByKind[k]; kt != nil {
+					kt.removeBatchIncremental(keys)
+				}
+			}
+			if len(evictDNSNames) > 0 {
+				if km := m.statelessUnfiltered[models.DNS]; km != nil {
+					for dk, list := range km {
+						out := list[:0]
+						for _, mk := range list {
+							if mk == nil {
+								continue
+							}
+							if _, drop := evictDNSNames[mk.Name]; drop {
+								continue
+							}
+							out = append(out, mk)
+						}
+						if len(out) == 0 {
+							delete(km, dk)
+						} else {
+							km[dk] = out
+						}
+					}
+				}
+			}
+			m.forgetPoolWindowAdmitted(evictNames)
+			removedFromMgr = true
+		}
+		m.treesMu.Unlock()
+		// Bump revisions while w.mu is still held (revMu is a pure leaf lock)
+		// so concurrent EnsureCohort callers see consistent revisions.
+		if removedFromMgr {
+			for k := range touched {
+				m.bumpRevisionKind(k)
+				m.bumpSessionKind(k)
+				m.bumpOutsidePoolRevisionKind(k)
+			}
+		}
+	}
+	w.mu.Unlock()
 }
 
 // KindActive reports whether kind currently has active Pass-2 windowing
@@ -1927,6 +2486,92 @@ func (w *UnfilteredWindow) Stats() UnfilteredWindowStats {
 		InFlightCalls:     w.inFlight.Load(),
 		CompleteKeysCount: len(w.completeKeys),
 	}
+}
+
+// loadByNameIn resolves a single off-heap recording by exact name in O(1) via
+// w.store.LookupEntryMetaByName without scanning the cohort metadata, applying
+// the same overlay, stamping, and view visibility checks as streaming.
+func (w *UnfilteredWindow) loadByNameIn(m *MockManager, v *exactView, kind models.Kind, name string) (*models.Mock, error) {
+	if w == nil || w.store == nil || name == "" || !w.published.Load() {
+		return nil, nil
+	}
+	if v != nil && v.test != "" && !visibleInOpenTest(v, name) {
+		return nil, nil
+	}
+	w.mu.Lock()
+	if w.replacedNames[name] {
+		w.mu.Unlock()
+		return nil, nil
+	}
+	var (
+		postServe       *models.Mock
+		hasSortOverride bool
+		sortOrder       int64
+		isFiltered      bool
+	)
+	if ov, ok := w.overlay[name]; ok {
+		if ov.deleted {
+			w.mu.Unlock()
+			return nil, nil
+		}
+		if ov.postServe != nil {
+			postServe = ov.postServe
+		} else if ov.hasSortOverride {
+			hasSortOverride = true
+			sortOrder = ov.sortOrder
+			isFiltered = ov.isFiltered
+		}
+	}
+	applyMapping := w.applyMapping
+	tsStart, tsEnd, tsFirstStart, tsStrict := w.tsStart, w.tsEnd, w.tsFirstStart, w.stagedTsStrict
+	var mapped bool
+	if applyMapping {
+		mapped = w.currentMapping[name]
+	}
+	w.mu.Unlock()
+
+	if postServe != nil {
+		if kind != "" && postServe.Kind != kind {
+			return nil, nil
+		}
+		if !exactViewShowsForHydrate(v, postServe) {
+			return nil, nil
+		}
+		return postServe, nil
+	}
+
+	setGen := m.setGen.Load()
+	meta, ok, err := w.store.LookupEntryMetaByName(name)
+	if err != nil || !ok {
+		return nil, err
+	}
+	if meta.Kind != "" && kind != "" && meta.Kind != kind {
+		return nil, nil
+	}
+	mk, err := w.store.DecodeOffHeapMeta(meta)
+	if err != nil || mk == nil {
+		return nil, err
+	}
+	if kind != "" && mk.Kind != kind {
+		return nil, nil
+	}
+	if meta.GlobalIdx >= 0 {
+		var singleMap map[string]bool
+		if applyMapping && mapped {
+			singleMap = map[string]bool{name: true}
+		}
+		if !w.stampKeyAndFilterLocked(mk, meta.GlobalIdx, meta.PreSetSortOrder, setGen, applyMapping, singleMap, tsStart, tsEnd, tsFirstStart, tsStrict) {
+			return nil, nil
+		}
+	}
+	if hasSortOverride {
+		mk.TestModeInfo.SortOrder = sortOrder
+		mk.TestModeInfo.IsFiltered = isFiltered
+	}
+	if !exactViewShowsForHydrate(v, mk) {
+		return nil, nil
+	}
+	return mk, nil
 }
 
 // walkMergedUnfiltered performs the two-pointer merge walk of resident
@@ -2501,6 +3146,14 @@ func (m *MockManager) buildTierIndexed(items []IndexedMock, filtered bool, maxFu
 		}
 		td.insert(mock.TestModeInfo, mock)
 		b.touched[k] = struct{}{}
+		if mock.Name != "" && models.MockHasPIIMaskedValues(mock) {
+			if entry, ok := mocknoise.ExtractAnswerFakeLiterals(mock); ok {
+				if b.piiMaskedEntries == nil {
+					b.piiMaskedEntries = make(map[string]mocknoise.DeliveredFakeEntry)
+				}
+				b.piiMaskedEntries[mock.Name] = entry
+			}
+		}
 		if k == models.DNS {
 			if b.stateless[k] == nil {
 				b.stateless[k] = make(map[string][]*models.Mock)

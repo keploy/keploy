@@ -217,6 +217,8 @@ type DiskCandidate struct {
 // queries have a single implementation embedded by both types.
 type roundScopeParts struct {
 	worker    map[string]struct{}
+	workerHas func(string) bool
+	workerLen int
 	pool      map[string]struct{}
 	bgPool    map[string]struct{}
 	bgWorker  map[string]struct{}
@@ -226,6 +228,10 @@ type roundScopeParts struct {
 	winEnd    time.Time
 	viewGen   uint64
 	view      any
+}
+
+func (p roundScopeParts) hasWorker() bool {
+	return len(p.worker) > 0 || p.workerLen > 0
 }
 
 // roundHeader holds the round-state fields shared by RoundSnapshot and
@@ -244,6 +250,7 @@ type roundHeader struct {
 	staging    bool
 	learn      LearnRead
 	scope      roundScopeParts
+	markedAt   time.Time
 }
 
 func (h roundHeader) setUnstaged() bool {
@@ -292,17 +299,17 @@ func (h roundHeader) exactBackground() bool {
 // and ended-view name sets.
 func (h roundHeader) callRound(holds func(string) bool) CallRound {
 	if h.setUnstaged() {
-		return NewCallRound(h.at.Epoch, nil).HoldingEvery().ReadAt(h.at).InStaging(true).InView(false, h.background).InStoreView(h.scope.view).AfterReads(h.reads)
+		return NewCallRound(h.at.Epoch, nil).HoldingEvery().ReadAt(h.at).InStaging(true).InView(false, h.background).InStoreView(h.scope.view).AfterReads(h.reads).WithAt(h.markedAt)
 	}
 	// A test's view with a worker scope shows it the worker scope, as the
 	// store's MarkCallRound says (its sequence view's Worker).
-	worker := h.test != "" && len(h.scope.worker) > 0
+	worker := h.test != "" && h.scope.hasWorker()
 	if h.trackerAhead() {
 		// Its mark names no test (OfTest): the call is the pool's or the
 		// tracker's test's, never the test whose view is in force.
-		return NewCallRound(h.at.Epoch, nil).HoldingEvery().ReadAt(h.at).InStaging(h.staging).InView(h.test != "", h.background).InWorkerView(worker).InStoreView(h.scope.view).AfterReads(h.reads)
+		return NewCallRound(h.at.Epoch, nil).HoldingEvery().ReadAt(h.at).InStaging(h.staging).InView(h.test != "", h.background).InWorkerView(worker).InStoreView(h.scope.view).AfterReads(h.reads).WithAt(h.markedAt)
 	}
-	return NewCallRound(h.at.Epoch, holds).ReadAt(h.at).InStaging(h.staging).InView(h.test != "", h.background).InWorkerView(worker).OfTest(h.test).InStoreView(h.scope.view).AfterReads(h.reads).WithBeforeFirstTest(h.phase == RoundStartUp && !h.fired && h.test == "")
+	return NewCallRound(h.at.Epoch, holds).ReadAt(h.at).InStaging(h.staging).InView(h.test != "", h.background).InWorkerView(worker).OfTest(h.test).InStoreView(h.scope.view).AfterReads(h.reads).WithBeforeFirstTest(h.phase == RoundStartUp && !h.fired && h.test == "").WithAt(h.markedAt)
 }
 
 func (h roundHeader) inBackground(name string, owned bool) bool {
@@ -310,7 +317,7 @@ func (h roundHeader) inBackground(name string, owned bool) bool {
 		return false
 	}
 	if h.test != "" {
-		if _, ok := h.scope.worker[name]; ok {
+		if h.scope.IsWorker(name) {
 			return true
 		}
 	}
@@ -451,6 +458,9 @@ func (p roundScopeParts) InPool(m *models.Mock) (pool, known bool) {
 // view shows; InPoolSlice whether it is in a pool view's pool slice;
 // InBackgroundPool whether it is the background pool's.
 func (p roundScopeParts) IsWorker(name string) bool {
+	if p.workerHas != nil {
+		return p.workerHas(name)
+	}
 	_, ok := p.worker[name]
 	return ok
 }
@@ -529,6 +539,9 @@ type RoundSnapshot struct {
 	// OnDiskErr is what the store's read of the names it keeps on disk
 	// returned: the candidates it did not read are in neither list.
 	OnDiskErr error
+	// MarkedAt is the wall-clock instant this snapshot was read on the agent,
+	// propagated onto CallRound.At() so misses carry call-arrival time.
+	MarkedAt time.Time
 
 	roundScopeParts
 	owners    map[string]RoundOwner
@@ -543,7 +556,7 @@ func (s RoundSnapshot) header() roundHeader {
 	return roundHeader{
 		at: s.At, reads: s.Reads, test: s.Test, fired: s.Fired, phase: s.Phase,
 		ended: s.Ended, background: s.Background, staging: s.Staging,
-		learn: s.Learn, scope: s.roundScopeParts,
+		learn: s.Learn, scope: s.roundScopeParts, markedAt: s.MarkedAt,
 	}
 }
 
@@ -557,6 +570,11 @@ type RoundParts struct {
 	// background's worker scope (the reached workers' recordings); never
 	// written once read.
 	Worker, Pool, BackgroundPool, BackgroundWorker map[string]struct{}
+	// WorkerHas and WorkerLen optionally supply lock-free prefix membership
+	// and cardinality for the view's worker scope without materializing a
+	// per-view map.
+	WorkerHas func(string) bool
+	WorkerLen int
 	// Windows is the staging's recorded test windows; PoolNames the
 	// replay's scope table (nil until sent); WindowStart and WindowEnd the
 	// current test window.
@@ -579,6 +597,7 @@ type RoundParts struct {
 func (s RoundSnapshot) WithParts(p RoundParts) RoundSnapshot {
 	s.owners, s.claimants = p.Owners, p.Claimants
 	s.worker, s.pool, s.bgPool, s.bgWorker = p.Worker, p.Pool, p.BackgroundPool, p.BackgroundWorker
+	s.workerHas, s.workerLen = p.WorkerHas, p.WorkerLen
 	s.windows, s.poolNames = p.Windows, p.PoolNames
 	s.winStart, s.winEnd = p.WindowStart, p.WindowEnd
 	s.viewGen = p.ViewGen
@@ -1128,6 +1147,9 @@ type RoundMeta struct {
 	SharedGen  SharedGen
 	HasShared  bool
 	StagingGen uint64
+	// MarkedAt is the wall-clock instant this metadata snapshot was read on
+	// the agent, propagated onto CallRound.At() so misses carry call-arrival time.
+	MarkedAt time.Time
 
 	roundScopeParts
 	ownedIndex map[string]int
@@ -1142,7 +1164,7 @@ func (m RoundMeta) header() roundHeader {
 	return roundHeader{
 		at: m.At, reads: m.Reads, test: m.Test, fired: m.Fired, phase: m.Phase,
 		ended: m.Ended, background: m.Background, staging: m.Staging,
-		learn: m.Learn, scope: m.roundScopeParts,
+		learn: m.Learn, scope: m.roundScopeParts, markedAt: m.MarkedAt,
 	}
 }
 
@@ -1158,6 +1180,8 @@ type RoundMetaParts struct {
 	Spent                  func(name string) bool
 	Pool                   map[string]struct{}
 	Worker                 map[string]struct{}
+	WorkerHas              func(string) bool
+	WorkerLen              int
 	BGPool                 map[string]struct{}
 	BGWorker               map[string]struct{}
 	Windows                *models.WindowSchedule
@@ -1171,6 +1195,8 @@ func (m RoundMeta) WithMetaParts(p RoundMetaParts) RoundMeta {
 	m.roundScopeParts = roundScopeParts{
 		pool:      p.Pool,
 		worker:    p.Worker,
+		workerHas: p.WorkerHas,
+		workerLen: p.WorkerLen,
 		bgPool:    p.BGPool,
 		bgWorker:  p.BGWorker,
 		windows:   p.Windows,

@@ -1,12 +1,14 @@
 package http
 
 import (
+	"bytes"
 	"context"
+	"strings"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/variables"
 )
 
@@ -46,6 +48,37 @@ func (h *HTTP) extraCallOf(ctx context.Context, input *req, mockDb integrations.
 	if len(answered) == 0 {
 		return 0, time.Time{}, nil
 	}
+	if exactMatchingForCtx(ctx, mockDb) {
+		if bindingStore, testStamp, _ := dynamicValBindingsFor(mockDb); bindingStore != nil && testStamp != 0 {
+			filtered := make([]*models.Mock, 0, len(answered))
+			for _, a := range answered {
+				if a != nil && bindingStore.wasLookalikeClaim(testStamp, a.Name) {
+					continue
+				}
+				filtered = append(filtered, a)
+			}
+			if len(filtered) == 0 {
+				return 0, time.Time{}, nil
+			}
+			answered = filtered
+		}
+	}
+	if livePairs := integrations.HeaderPreferencePairsFor(mockDb); livePairs != nil && exactMatchingForCtx(ctx, mockDb) {
+		n := h.newStrictNoiseFor(ctx, input, headerNoise, bodyNoise, urlNoise).withSources(mockDb)
+		liveDest := liveDestination(ctx, input)
+		filtered := make([]*models.Mock, 0, len(answered))
+		for _, a := range answered {
+			if isLoginHeaderTakenByOther(input, liveDest, a, livePairs, n) {
+				continue
+			}
+			filtered = append(filtered, a)
+		}
+		if len(filtered) > 0 {
+			answered = filtered
+		} else {
+			return 0, time.Time{}, nil
+		}
+	}
 	dry := h.answeredMatch(ctx, input, mockDb, headerNoise, bodyNoise, urlNoise, autoURLDynamic, schemaNoiseDetection, schemaNoiseStrict, mockCorrelation)
 	if !dry(answered) {
 		return 0, time.Time{}, nil
@@ -81,6 +114,22 @@ func (h *HTTP) skippedReadsOf(ctx context.Context, input *req, mockDb integratio
 	if len(reads) == 0 {
 		return nil
 	}
+	if livePairs := integrations.HeaderPreferencePairsFor(mockDb); livePairs != nil && exactMatchingForCtx(ctx, mockDb) {
+		n := h.newStrictNoiseFor(ctx, input, headerNoise, bodyNoise, urlNoise).withSources(mockDb)
+		liveDest := liveDestination(ctx, input)
+		filtered := make([]*models.Mock, 0, len(reads))
+		for _, a := range reads {
+			if isLoginHeaderTakenByOther(input, liveDest, a, livePairs, n) {
+				continue
+			}
+			filtered = append(filtered, a)
+		}
+		if len(filtered) > 0 {
+			reads = filtered
+		} else {
+			return nil
+		}
+	}
 	dry := h.answeredMatch(ctx, input, mockDb, headerNoise, bodyNoise, urlNoise, autoURLDynamic, schemaNoiseDetection, schemaNoiseStrict, mockCorrelation)
 	var names []string
 	for _, a := range reads {
@@ -107,7 +156,7 @@ func (h *HTTP) ownCall(ctx context.Context, input *req, db, base integrations.Mo
 		return false
 	}
 	n := h.newStrictNoiseFor(ctx, input, headerNoise, bodyNoise, urlNoise).withSources(db)
-	ix, _, owned, ok := h.strictIx.owned.of(base, sr, urlNoiseKey(n.url), func(owned []*models.Mock) *strictOwned { return buildStrictOwned(owned, n) })
+	ix, _, owned, ok := h.strictIx.owned.of(ctx, base, sr, urlNoiseKey(n.url), func(owned []*models.Mock) *strictOwned { return buildStrictOwned(owned, n) })
 	if !ok {
 		return false
 	}
@@ -115,9 +164,12 @@ func (h *HTTP) ownCall(ctx context.Context, input *req, db, base integrations.Mo
 	if len(at) == 0 {
 		return false
 	}
-	mocks := make([]*models.Mock, len(at))
-	for i, p := range at {
-		mocks[i] = owned[p]
+	mocks := make([]*models.Mock, 0, len(at))
+	for _, p := range at {
+		mocks = append(mocks, owned[p])
+	}
+	if len(mocks) == 0 {
+		return false
 	}
 	if !h.answeredMatch(ctx, input, db, headerNoise, bodyNoise, urlNoise, autoURLDynamic, false, schemaNoiseStrict, true)(mocks) {
 		return false
@@ -125,7 +177,17 @@ func (h *HTTP) ownCall(ctx context.Context, input *req, db, base integrations.Mo
 	// Do not hide a strictly more specific (literal) background/session
 	// recording when the open test's own recordings only match via URL
 	// redaction (covering both plain strict fits and Spec.Variables mocks).
-	if hasURLRedaction() {
+	if httpSetMayHaveRedactedURL(db) {
+		anyOwnNoise := false
+		for _, m := range mocks {
+			if m != nil && len(m.Noise) > 0 {
+				anyOwnNoise = true
+				break
+			}
+		}
+		if !anyOwnNoise {
+			return true
+		}
 		live := liveDestination(ctx, input)
 		minPoolSlots := func(pool []*models.Mock) int {
 			minSlots := -1
@@ -162,7 +224,237 @@ func (h *HTTP) ownCall(ctx context.Context, input *req, db, base integrations.Mo
 			}
 		}
 	}
+	// Do not hide a background/worker recording whose real fixed words match
+	// the live request strictly better than every noise-marked own recording
+	// (e.g., scheduler "heartbeat" vs open test's noise-marked "order placed").
+	if !schemaNoiseStrict && len(input.body) > 0 && len(input.body) <= maxWordSkeletonBodyBytes && !envrewrite.Active(ctx) {
+		rawLiveSkel := prepareWordSkeleton(input.body)
+		if rawLiveSkel.kind != wordSkelKindNone && len(rawLiveSkel.fields) > 0 {
+			liveSkel := rawLiveSkel
+			if snap := getOrBuildWordSkelRouteSnap(ctx, db); snap != nil && input.url != nil {
+				rk := input.method + "\x00" + normalizeExactPath(input.url.Path)
+				if elig, found := snap.byRoute[rk]; found {
+					effSkel, _ := filterLiveWordSkeletonEligible(&rawLiveSkel, elig)
+					if effSkel == nil {
+						return true
+					}
+					liveSkel = *effSkel
+				}
+			}
+			live := liveDestination(ctx, input)
+			unmaskedN := unmaskedStrictNoise(n)
+			minWordDiffs := func(pool []*models.Mock, requireMarkedDiff bool) int {
+				_, plain := splitVariableMocks(pool)
+				if len(plain) == 0 {
+					return -1
+				}
+				fits, err := strictFits(ctx, input, live, plain, n, h.verifying())
+				if err != nil || len(fits) == 0 {
+					return -1
+				}
+				minD := -1
+				for i, fm := range fits {
+					if i&15 == 0 && ctx.Err() != nil {
+						return -1
+					}
+					if fm == nil || fm.Spec.HTTPReq == nil {
+						continue
+					}
+					if requireMarkedDiff && (!hasAnyNoiseMarks(fm, n) || strictFitsMock(ctx, input, live, fm, unmaskedN)) {
+						return 0
+					}
+					sc := wordScoreForMock(&liveSkel, fm, nil)
+					if sc.compared == 0 {
+						if requireMarkedDiff {
+							return 0
+						}
+						continue
+					}
+					if minD < 0 || sc.diffs < minD {
+						minD = sc.diffs
+						if minD == 0 {
+							return 0
+						}
+					}
+				}
+				return minD
+			}
+			ownedNames := make(map[string]struct{}, len(mocks))
+			unspentOwn := make([]*models.Mock, 0, len(mocks))
+			for _, m := range filterHTTPPrimary(mocks) {
+				if m == nil {
+					continue
+				}
+				if m.Name != "" {
+					ownedNames[m.Name] = struct{}{}
+				}
+				if !sr.MockSpent(m.Name) {
+					unspentOwn = append(unspentOwn, m)
+				}
+			}
+			if ownMinD := minWordDiffs(unspentOwn, true); ownMinD > 0 {
+				seenBg := make(map[string]struct{})
+				var bgPool []*models.Mock
+				addBg := func(list []*models.Mock) {
+					for _, m := range filterHTTPPrimary(list) {
+						if m == nil {
+							continue
+						}
+						if _, isOwn := ownedNames[m.Name]; isOwn {
+							continue
+						}
+						if sr.MockSpent(m.Name) {
+							continue
+						}
+						if m.Name != "" {
+							if _, dup := seenBg[m.Name]; dup {
+								continue
+							}
+							seenBg[m.Name] = struct{}{}
+						}
+						bgPool = append(bgPool, m)
+					}
+				}
+				//nolint:staticcheck // SA1019: union of startup + session is the intended reusable background pool.
+				if session, sErr := db.GetSessionMocks(); sErr == nil && len(session) > 0 {
+					addBg(integrations.WithoutSpent(db, session))
+				}
+				//nolint:staticcheck // SA1019: view-scoped unfiltered snapshot includes worker mocks with lifetime perTest.
+				if unfiltered, uErr := db.GetUnFilteredMocks(); uErr == nil && len(unfiltered) > 0 {
+					addBg(integrations.WithoutSpent(db, unfiltered))
+				}
+				if len(bgPool) > 0 {
+					if bgMinD := minWordDiffs(bgPool, false); bgMinD >= 0 && bgMinD < ownMinD {
+						return false
+					}
+				}
+			}
+		}
+	}
+	// Do not hide a background/worker recording that literally owns the live
+	// call's identity when every matching open-test own recording only fit
+	// because per-mock ReqBodyNoise erased a differing non-date/non-unsafe
+	// body field.
+	if !schemaNoiseStrict && len(input.body) > 0 && !envrewrite.Active(ctx) {
+		live := liveDestination(ctx, input)
+		ownedNames := make(map[string]struct{}, len(mocks))
+		ownCheck := make([]*models.Mock, 0, len(mocks))
+		for _, m := range filterHTTPPrimary(mocks) {
+			if m == nil {
+				continue
+			}
+			if m.Name != "" {
+				ownedNames[m.Name] = struct{}{}
+			}
+			if !sr.MockSpent(m.Name) {
+				ownCheck = append(ownCheck, m)
+			}
+		}
+		if len(ownCheck) == 0 {
+			ownCheck = filterHTTPPrimary(mocks)
+		}
+		_, plainOwn := splitVariableMocks(ownCheck)
+		if ownFits, fErr := strictFits(ctx, input, live, plainOwn, n, h.verifying()); fErr == nil && len(ownFits) > 0 {
+			allOwnNeededIDMark := true
+			for _, om := range ownFits {
+				if !httpMockNeedsNonDateLearnedBodyMark(om, input.body, bodyNoise) {
+					allOwnNeededIDMark = false
+					break
+				}
+			}
+			if allOwnNeededIDMark {
+				// On large/windowed sets (>256 HTTP mocks), the real owner may
+				// reside off-heap on disk; allow the shape-bucket path to check
+				// the full set (falling back to own rows if unrecorded).
+				if integrations.WindowTotalByKind(db, models.HTTP) > httpShapeBucketRAMMinMocks {
+					return false
+				}
+				seenBg := make(map[string]struct{})
+				var bgPool []*models.Mock
+				addBg := func(list []*models.Mock) {
+					for _, m := range filterHTTPPrimary(list) {
+						if m == nil {
+							continue
+						}
+						if _, isOwn := ownedNames[m.Name]; isOwn {
+							continue
+						}
+						if sr.MockSpent(m.Name) {
+							continue
+						}
+						if m.Name != "" {
+							if _, dup := seenBg[m.Name]; dup {
+								continue
+							}
+							seenBg[m.Name] = struct{}{}
+						}
+						bgPool = append(bgPool, m)
+					}
+				}
+				if startup, sErr := db.GetStartupMocks(); sErr == nil && len(startup) > 0 {
+					addBg(integrations.WithoutSpent(db, startup))
+				}
+				if sess, sErr := db.GetSessionScopedMocks(); sErr == nil && len(sess) > 0 {
+					addBg(integrations.WithoutSpent(db, sess))
+				}
+				if len(bgPool) > 0 {
+					_, plainBg := splitVariableMocks(bgPool)
+					if bgFits, bgErr := strictFits(ctx, input, live, plainBg, n, h.verifying()); bgErr == nil {
+						for _, bm := range bgFits {
+							if !httpMockNeedsNonDateLearnedBodyMark(bm, input.body, bodyNoise) {
+								return false
+							}
+						}
+					}
+				}
+			}
+		}
+	}
 	return true
+}
+
+// httpMockNeedsNonDateLearnedBodyMark reports whether m carries per-mock
+// ReqBodyNoise and differs from liveBody on at least one non-date, non-weekday,
+// non-unsafe body field when learned noise is ignored.
+func httpMockNeedsNonDateLearnedBodyMark(m *models.Mock, liveBody []byte, userBodyNoise map[string][]string) bool {
+	if m == nil || m.Spec.HTTPReq == nil || len(m.Spec.ReqBodyNoise) == 0 || len(liveBody) == 0 {
+		return false
+	}
+	recBody := recordedBody(m.Spec.HTTPReq)
+	if len(recBody) == 0 {
+		return false
+	}
+	if bytes.Equal(bytes.TrimSpace(recBody), bytes.TrimSpace(liveBody)) {
+		return false
+	}
+	noMark := *m
+	noMark.Spec.ReqBodyNoise = nil
+	diffs, comparable := (httpNoiseAdapter{}).Diff(&noMark, recBody, liveBody, userBodyNoise, nil, false, nil)
+	if !comparable || len(diffs) == 0 {
+		return false
+	}
+	bodyVals, _, _, _ := flattenHTTPBucketJSON(liveBody)
+	for field := range diffs {
+		if isHTTPBucketWeekdayField(field) || isHTTPBucketUnsafeFieldName(field) {
+			continue
+		}
+		rawKey := strings.TrimPrefix(field, "body.")
+		if v, ok := bodyVals[rawKey]; ok && (httpBucketValueLooksLikeDate(v) || isHTTPBucketWeekdayToken(v)) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// dryMatchKey marks dry-match calls from ownCall and extraCallOf on
+// answeredOnly so they evaluate exact/variable equality only and never match
+// look-alikes via dynamic-value or other non-exact fallback stages.
+type dryMatchKey struct{}
+
+func isDryMatch(ctx context.Context) bool {
+	v, _ := ctx.Value(dryMatchKey{}).(bool)
+	return v
 }
 
 // answeredMatch is the dry match extraCall and ownCall read a request
@@ -178,7 +470,11 @@ func (h *HTTP) answeredMatch(ctx context.Context, input *req, mockDb integration
 		if v != nil {
 			v = v.Clone()
 		}
-		matched, mk, _, err := h.match(ctx, input, answeredOnly{MockMemDb: mockDb, mocks: mocks, vars: v}, headerNoise, bodyNoise, urlNoise, autoURLDynamic, schemaNoiseDetection, schemaNoiseStrict, false, mockCorrelation)
+		// Dry-match calls invoked from OwnRepeatRead while an outer heavy call
+		// may already hold a heavyTurns() slot must never re-enter admit().
+		dryCtx := context.WithValue(ctx, admittedKey{}, true)
+		dryCtx = context.WithValue(dryCtx, dryMatchKey{}, true)
+		matched, mk, _, err := h.match(dryCtx, input, answeredOnly{MockMemDb: mockDb, mocks: mocks, vars: v}, headerNoise, bodyNoise, urlNoise, autoURLDynamic, schemaNoiseDetection, schemaNoiseStrict, false, mockCorrelation)
 		return err == nil && matched && mk != nil && mk.Spec.HTTPReq != nil
 	}
 }
@@ -201,7 +497,7 @@ func (h *HTTP) answeredMatch(ctx context.Context, input *req, mockDb integration
 // that is what each reports. The caller leaves an extra call's diagnosis as
 // the match found it.
 func (h *HTTP) answeredDiag(ctx context.Context, input *req, mockDb integrations.MockMemDb, diag *matchDiag, headerNoise, bodyNoise map[string][]string, urlNoise []string) *matchDiag {
-	if !provenswitch.On() || (diag != nil && (diag.variable != nil || diag.answered != nil)) {
+	if !exactMatchingForCtx(ctx, mockDb) || (diag != nil && (diag.variable != nil || diag.answered != nil)) {
 		return diag
 	}
 	consumed, _ := integrations.ConsumedInCallView(mockDb)
@@ -291,6 +587,14 @@ func (a answeredOnly) AbsentNameOK(key string) bool {
 // a no-op so dry matching on answeredOnly never mutates per-test attribution.
 func (answeredOnly) RecordExcusedAbsentHeaderNames(*models.Mock, []models.ExcusedAbsentHeader) {}
 
+// RecordUncertainAnswer implements integrations.UncertainAnswerRecorder as a
+// no-op so dry matching on answeredOnly never mutates per-test attribution.
+func (answeredOnly) RecordUncertainAnswer(models.UncertainAnswerNotice) {}
+
+// RecordUncertainAnswerWithRefTimes implements
+// integrations.UncertainAnswerRecorderWithRefTimes as a no-op on answeredOnly.
+func (answeredOnly) RecordUncertainAnswerWithRefTimes(models.UncertainAnswerNotice, []time.Time) {}
+
 // TolerateAbsentHeaderKeys implements integrations.Pass1AbsentTolerator as
 // fail-closed false so dry matching on answeredOnly never enters the Pass-1
 // lenient absent-header-key fallback tier.
@@ -300,11 +604,46 @@ func (answeredOnly) TolerateAbsentHeaderKeys() bool { return false }
 // fail-closed false on answeredOnly.
 func (answeredOnly) IsExplicitWorkerOrStartup(string) bool { return false }
 
+// ExactServing forwards integrations.ExactServingReader so dry matches see
+// the real store's exact-serving state instead of degrading origin lookups.
+func (a answeredOnly) ExactServing() bool {
+	return integrations.ExactServing(a.MockMemDb)
+}
+
+// ExactMatchingArmed forwards integrations.ExactMatchingReader so dry matches
+// see the real store's exact-matching state and origin index.
+func (a answeredOnly) ExactMatchingArmed() bool {
+	return httpStoreExactMatching(a.MockMemDb)
+}
+
+// MockReplaySession forwards integrations.MockReplaySessionReader so dry
+// matches see the real store's mock-replay session state.
+func (a answeredOnly) MockReplaySession() bool {
+	return integrations.MockReplaySession(a.MockMemDb)
+}
+
+// Keep forwards integrations.ParserKeep so dry matches reuse the real store's
+// cached origin index rather than marking the index incomplete.
+func (a answeredOnly) Keep(slot any, mk func() any) (any, bool) {
+	return integrations.Keep(a.MockMemDb, slot, mk)
+}
+
+// HeaderPreferencePairs implements integrations.HeaderPreferencePairStore
+// returning nil so dry matches on answeredOnly never mutate live set-scoped
+// pairings or emit notices.
+func (answeredOnly) HeaderPreferencePairs() *models.HeaderPreferencePairs { return nil }
+
 var (
-	_ integrations.AbsentPropagatedMatcher = answeredOnly{}
-	_ integrations.AbsentVerdictMatcher    = answeredOnly{}
-	_ integrations.AbsentNamesMatcher      = answeredOnly{}
-	_ integrations.Pass1AbsentTolerator    = answeredOnly{}
+	_ integrations.AbsentPropagatedMatcher   = answeredOnly{}
+	_ integrations.AbsentVerdictMatcher      = answeredOnly{}
+	_ integrations.AbsentNamesMatcher        = answeredOnly{}
+	_ integrations.UncertainAnswerRecorder   = answeredOnly{}
+	_ integrations.Pass1AbsentTolerator      = answeredOnly{}
+	_ integrations.HeaderPreferencePairStore = answeredOnly{}
+	_ integrations.ExactServingReader        = answeredOnly{}
+	_ integrations.ExactMatchingReader       = answeredOnly{}
+	_ integrations.MockReplaySessionReader   = answeredOnly{}
+	_ integrations.ParserKeep                = answeredOnly{}
 )
 
 func (a answeredOnly) GetPerTestMocksInWindow() ([]*models.Mock, error) { return a.mocks, nil }

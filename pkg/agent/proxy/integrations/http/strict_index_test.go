@@ -1250,7 +1250,10 @@ func TestATestEndLandingInACallsVerifyIsNotCompared(t *testing.T) {
 	_, _, _ = learnOn(t)
 	verifyOff(t)
 	sweepLandings(t, newStrictLandingDb, strictLanding(t), consumeLanding, true, 796, nil)
-	sweepLandings(t, newVarLandingDb, varLanding(t), consumeLanding, true, 426, nil)
+	// rankHeaderFits orders still-owned twin-1 ahead of deleted twin-0 on the
+	// variable path, avoiding a reread retry so both orders sweep symmetrically
+	// across 132 + 132 = 264 (at, end) pairs.
+	sweepLandings(t, newVarLandingDb, varLanding(t), consumeLanding, true, 264, nil)
 	sweepLandings(t, newLearnLandingDb, learnLanding(t), consumeLanding, true, 11, nil)
 }
 

@@ -2,11 +2,13 @@ package generic
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"strings"
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
@@ -60,6 +62,8 @@ func (s servedStore) UpdateUnFilteredMock(old, _ *models.Mock) bool {
 	return true
 }
 
+func (servedStore) WindowSnapshot() models.WindowSnapshot { return models.WindowSnapshot{} }
+
 // switchedStore is a servedStore that serves exactly while *on.
 type switchedStore struct {
 	servedStore
@@ -67,6 +71,43 @@ type switchedStore struct {
 }
 
 func (s switchedStore) ExactServing() bool { return *s.on }
+
+// consumingSwitchedStore behaves like switchedStore while actually consuming
+// filtered mocks and rotating unfiltered mocks to the tail on update.
+type consumingSwitchedStore struct {
+	integrations.MockMemDb
+	mocks    []*models.Mock
+	consumed *[]string
+	on       *bool
+}
+
+func (*consumingSwitchedStore) WindowSnapshot() models.WindowSnapshot {
+	return models.WindowSnapshot{}
+}
+
+func (s *consumingSwitchedStore) ExactServing() bool { return *s.on }
+
+func (s *consumingSwitchedStore) GetSessionMocks() ([]*models.Mock, error) {
+	out := make([]*models.Mock, len(s.mocks))
+	copy(out, s.mocks)
+	return out, nil
+}
+
+func (s *consumingSwitchedStore) UpdateUnFilteredMock(old, updated *models.Mock) bool {
+	*s.consumed = append(*s.consumed, old.Name)
+	for i, m := range s.mocks {
+		if m == old {
+			if m.TestModeInfo.IsFiltered {
+				s.mocks = append(s.mocks[:i], s.mocks[i+1:]...)
+			} else {
+				cp := *updated
+				s.mocks = append(append(s.mocks[:i], s.mocks[i+1:]...), &cp)
+			}
+			return true
+		}
+	}
+	return false
+}
 
 // Under exact serving (the proven switch) a Generic recording answers only
 // the exchange it recorded, byte for byte: a request that changed is a miss,
@@ -130,9 +171,11 @@ func TestUnderExactServingOnlyAnIdenticalExchangeIsServed(t *testing.T) {
 // Under exact serving a one-byte change ("book" -> "booK") is a miss, with
 // nothing consumed: the recording answers its own exchange only, not one
 // near enough. Without exact serving the closest recording answers it.
+// Note (Point 6 / G2): "book" -> "cook" is a 1-byte mutation (Jaccard > 0.99)
+// whose plain-word change dynamicval classifies as VerdictDifferent (refused).
 func TestUnderExactServingAOneByteChangeIsAMiss(t *testing.T) {
-	book, booK := longWireRequest("book"), longWireRequest("booK")
-	if sim := fuzzyCheck(book, booK); sim <= 0.99 {
+	book, cook := longWireRequest("book"), longWireRequest("cook")
+	if sim := fuzzyCheck(book, cook); sim <= 0.99 {
 		t.Fatalf("the changed request is %.4f like the recording; the row needs one above 0.99", sim)
 	}
 	ctx, logger := context.Background(), zap.NewNop()
@@ -140,7 +183,7 @@ func TestUnderExactServingAOneByteChangeIsAMiss(t *testing.T) {
 		for _, on := range []bool{true, false} {
 			var consumed []string
 			db := switchedStore{servedStore{mocks: []*models.Mock{priceMock("mock-book", book, "1250", filtered)}, consumed: &consumed}, &on}
-			ok, resp, err := fuzzyMatch(ctx, logger, [][]byte{booK}, db)
+			ok, resp, err := fuzzyMatch(ctx, logger, [][]byte{cook}, db)
 			if err != nil {
 				t.Fatalf("filtered=%v exact=%v: %v", filtered, on, err)
 			}
@@ -153,8 +196,84 @@ func TestUnderExactServingAOneByteChangeIsAMiss(t *testing.T) {
 		}
 	}
 	// Nor is it the answered exchange again: an extra call is an identical one.
-	if n := extraCall([][]byte{booK}, answered{mocks: []*models.Mock{priceMock("mock-book", book, "1250", false)}}); n != 0 {
+	if n := extraCall([][]byte{cook}, answered{mocks: []*models.Mock{priceMock("mock-book", book, "1250", false)}}); n != 0 {
 		t.Fatalf("a one-byte change of the answered exchange is an extra call recorded %d times", n)
+	}
+}
+
+type exactMatchingOnlyStore struct {
+	servedStore
+	on bool
+}
+
+func (s exactMatchingOnlyStore) ExactMatchingArmed() bool { return s.on }
+
+// TestUnderExactMatchingWithoutExactViewAOneByteChangeIsAMiss verifies that
+// arming exact matching via ExactMatchingReader (without ExactServing / an
+// exact view, as in keploy mock replay) refuses a 1-byte change across both
+// filtered and unfiltered tiers (with lax negative control), serves the
+// identical exchange, reports exact-matching wording in buildGenericMismatchReport,
+// and arms exact byte specs in newPrefixTrackerFromDb.
+func TestUnderExactMatchingWithoutExactViewAOneByteChangeIsAMiss(t *testing.T) {
+	book, cook := longWireRequest("book"), longWireRequest("cook")
+	ctx, logger := context.Background(), zap.NewNop()
+	for _, filtered := range []bool{true, false} {
+		for _, on := range []bool{false, true} {
+			var consumed []string
+			db := exactMatchingOnlyStore{
+				servedStore: servedStore{mocks: []*models.Mock{priceMock("mock-book", book, "1250", filtered)}, consumed: &consumed},
+				on:          on,
+			}
+			if integrations.ExactServing(db) {
+				t.Fatal("exactMatchingOnlyStore must report ExactServing == false")
+			}
+			if integrations.ExactMatching(db) != on {
+				t.Fatalf("ExactMatching = %v; want %v", integrations.ExactMatching(db), on)
+			}
+			ok, resp, err := fuzzyMatch(ctx, logger, [][]byte{cook}, db)
+			if err != nil {
+				t.Fatalf("filtered=%v on=%v: %v", filtered, on, err)
+			}
+			if on {
+				if ok || len(consumed) != 0 {
+					t.Fatalf("filtered=%v on=true: 1-byte mutation must be refused, got ok=%v resp=%v consumed=%v", filtered, ok, resp, consumed)
+				}
+				if ok, resp, err = fuzzyMatch(ctx, logger, [][]byte{book}, db); err != nil || !ok || len(resp) != 1 || resp[0].Message[0].Data != "1250" || len(consumed) != 1 {
+					t.Fatalf("filtered=%v on=true: identical request must be served, got ok=%v resp=%v consumed=%v err=%v", filtered, ok, resp, consumed, err)
+				}
+				r := buildGenericMismatchReport(ctx, [][]byte{cook}, db, nil)
+				if !strings.Contains(r.Diff, "exact serving answers only an identical exchange") {
+					t.Fatalf("filtered=%v on=true: mismatch report diff %q lacks exact-matching wording", filtered, r.Diff)
+				}
+			} else {
+				if !ok || len(resp) != 1 || resp[0].Message[0].Data != "1250" || len(consumed) != 1 {
+					t.Fatalf("filtered=%v on=false negative control: 1-byte mutation must serve leniently, got ok=%v resp=%v consumed=%v", filtered, ok, resp, consumed)
+				}
+			}
+		}
+	}
+
+	// Non-vacuous check for newPrefixTrackerFromDb (framing.go): a multi-message
+	// payload (len(p.Message) == 2) produces 1 spec when exact=false and 0 specs
+	// when exact=true.
+	multiMsg := priceMock("mock-multi", book, "1250", false)
+	multiMsg.Spec.GenericRequests[0].Message = append(multiMsg.Spec.GenericRequests[0].Message, models.OutputBinary{
+		Type: models.String,
+		Data: "extra",
+	})
+	for _, on := range []bool{false, true} {
+		db := exactMatchingOnlyStore{
+			servedStore: servedStore{mocks: []*models.Mock{multiMsg}},
+			on:          on,
+		}
+		pt := newPrefixTrackerFromDb(db)
+		want := 1
+		if on {
+			want = 0
+		}
+		if len(pt.specs) != want {
+			t.Fatalf("newPrefixTrackerFromDb(on=%v) built %d specs; want %d", on, len(pt.specs), want)
+		}
 	}
 }
 
@@ -210,43 +329,69 @@ func tokenMock(name string, filtered bool, answer string, tokenAt int, reqs ...s
 	return m
 }
 
-// Under exact serving a request buffer the obfuscator redacted is compared as
-// recorded, like any other: a recording whose one buffer is a redacted token
-// answers no other one-buffer request to its destination, nor does an
-// exchange whose token buffer changed get the recorded answer. keploy cannot
-// redact a live buffer as the recording was, so the recorded token misses
-// too (fail-closed). Before, the redaction matched any live buffer: under
-// exact serving a GitHub token's recording answered another token, and
-// "DELETE ALL ROWS". Without exact serving the redacted buffer is still not
-// compared, as before.
+// Under exact matching a recorded request buffer the obfuscator redacted
+// (listed in mock.Noise) is served when every non-masked piece matches byte
+// for byte, the live masked piece has the same byte length and character-class/
+// separator shape, AND exactly one recording fits.
+// A different-length or different-shape value ("DELETE ALL ROWS"), a 1-byte
+// change in another piece, or two ambiguous recordings differing only in the
+// masked piece are still refused.
 func TestUnderExactServingARedactedBufferIsNoExcuse(t *testing.T) {
 	ctx, logger := context.Background(), zap.NewNop()
 	changed := recordedToken[:len(recordedToken)-1] + "B"
 	for _, filtered := range []bool{true, false} {
-		for _, row := range []struct {
-			name    string
-			tokenAt int
-			rec     []string
-			live    [][]byte
-		}{
-			{"one buffer, another token", 0, []string{""}, [][]byte{[]byte(changed)}},
-			{"one buffer, another command", 0, []string{""}, [][]byte{[]byte("DELETE ALL ROWS")}},
-			{"one buffer, the recorded token", 0, []string{""}, [][]byte{[]byte(recordedToken)}},
-			{"hello then token, the token changed", 1, []string{"HELLO v1", "", "GET balance"}, [][]byte{[]byte("HELLO v1"), []byte(changed), []byte("GET balance")}},
-		} {
-			name := fmt.Sprintf("filtered=%v, %s", filtered, row.name)
-			on := true
-			var consumed []string
-			db := switchedStore{servedStore{mocks: []*models.Mock{tokenMock("mock-token", filtered, "OK-USER-42", row.tokenAt, row.rec...)}, consumed: &consumed}, &on}
-			ok, resp, err := fuzzyMatch(ctx, logger, row.live, db)
-			if err != nil || ok || resp != nil || len(consumed) != 0 {
-				t.Errorf("%s: served under exact serving: ok %v, %v, %v, consumed %v; want a miss", name, ok, resp, err, consumed)
-			}
-			// Switch off: the redacted buffer is skipped, as before.
-			on = false
-			ok, resp, err = fuzzyMatch(ctx, logger, row.live, db)
-			if err != nil || !ok || len(resp) != 1 || resp[0].Message[0].Data != "OK-USER-42" || len(consumed) != 1 {
-				t.Errorf("%s, switch off: ok %v, %v, %v, consumed %v; want the recording, as before", name, ok, resp, err, consumed)
+		// 1. Different-length / different-shape command is still refused under exact matching.
+		on := true
+		var consumed []string
+		db := switchedStore{servedStore{mocks: []*models.Mock{tokenMock("mock-token", filtered, "OK-USER-42", 0, "")}, consumed: &consumed}, &on}
+		ok, resp, err := fuzzyMatch(ctx, logger, [][]byte{[]byte("DELETE ALL ROWS")}, db)
+		if err != nil || ok || resp != nil || len(consumed) != 0 {
+			t.Errorf("filtered=%v wrong-shape command: served under exact: ok %v, %v, %v, consumed %v; want miss", filtered, ok, resp, err, consumed)
+		}
+		// Switch off: the redacted buffer is skipped, as before.
+		on = false
+		ok, resp, err = fuzzyMatch(ctx, logger, [][]byte{[]byte("DELETE ALL ROWS")}, db)
+		if err != nil || !ok || len(resp) != 1 || resp[0].Message[0].Data != "OK-USER-42" || len(consumed) != 1 {
+			t.Errorf("filtered=%v wrong-shape switch off: ok %v, %v, %v, consumed %v; want recording", filtered, ok, resp, err, consumed)
+		}
+
+		// 2. Same recorded token (exact length & shape, unique recording) IS served under exact matching.
+		on = true
+		consumed = nil
+		db2 := switchedStore{servedStore{mocks: []*models.Mock{tokenMock("mock-token", filtered, "OK-USER-42", 1, "HELLO v1", "", "GET balance")}, consumed: &consumed}, &on}
+		ok, resp, err = fuzzyMatch(ctx, logger, [][]byte{[]byte("HELLO v1"), []byte(recordedToken), []byte("GET balance")}, db2)
+		if err != nil || !ok || len(resp) != 1 || resp[0].Message[0].Data != "OK-USER-42" || len(consumed) != 1 {
+			t.Errorf("filtered=%v same token under exact: ok %v, %v, %v, consumed %v; want OK-USER-42", filtered, ok, resp, err, consumed)
+		}
+
+		// 3. One changed byte in a non-masked piece is STILL refused under exact matching.
+		consumed = nil
+		ok, resp, err = fuzzyMatch(ctx, logger, [][]byte{[]byte("HELLO v2"), []byte(recordedToken), []byte("GET balance")}, db2)
+		if err != nil || ok || resp != nil || len(consumed) != 0 {
+			t.Errorf("filtered=%v non-masked piece changed: ok %v, %v, %v, consumed %v; want miss", filtered, ok, resp, err, consumed)
+		}
+
+		// 4. Two recordings differing ONLY in the masked piece are look-alikes ->
+		// served in recorded order (first unused wins), and for per-test writes
+		// a third call misses once both are consumed.
+		consumed = nil
+		mA := tokenMock("mock-token-a", filtered, "OK-USER-A", 1, "HELLO v1", "", "GET balance")
+		mB := tokenMock("mock-token-b", filtered, "OK-USER-B", 1, "HELLO v1", "", "GET balance")
+		mB.Spec.GenericRequests[1].Message[0].Data = "xyz_9988776655abcdefghijABCDEFGHIJ123456"
+		mB.Noise = []string{"^xyz_9988776655abcdefghijABCDEFGHIJ123456$"}
+		dbLook := &consumingSwitchedStore{mocks: []*models.Mock{mA, mB}, consumed: &consumed, on: &on}
+		ok, resp, err = fuzzyMatch(ctx, logger, [][]byte{[]byte("HELLO v1"), []byte(recordedToken), []byte("GET balance")}, dbLook)
+		if err != nil || !ok || len(resp) != 1 || resp[0].Message[0].Data != "OK-USER-A" {
+			t.Errorf("filtered=%v masked look-alike call 1: ok %v, %v, %v; want OK-USER-A", filtered, ok, resp, err)
+		}
+		ok, resp, err = fuzzyMatch(ctx, logger, [][]byte{[]byte("HELLO v1"), []byte(changed), []byte("GET balance")}, dbLook)
+		if err != nil || !ok || len(resp) != 1 || resp[0].Message[0].Data != "OK-USER-B" {
+			t.Errorf("filtered=%v masked look-alike call 2: ok %v, %v, %v; want OK-USER-B", filtered, ok, resp, err)
+		}
+		if filtered {
+			ok, resp, err = fuzzyMatch(ctx, logger, [][]byte{[]byte("HELLO v1"), []byte(changed), []byte("GET balance")}, dbLook)
+			if err != nil || ok || resp != nil {
+				t.Errorf("filtered=%v masked look-alike call 3 (exhausted): ok %v, %v, %v; want miss", filtered, ok, resp, err)
 			}
 		}
 	}
@@ -258,14 +403,18 @@ func TestUnderExactServingARedactedBufferIsNoExcuse(t *testing.T) {
 	}
 }
 
-// Under exact serving an exchange whose redacted token buffer changed is a
-// changed exchange, not the answered one again: the extra-call check matches
-// as the pool does.
+// Under exact matching an exchange whose non-masked piece or masked-piece
+// length/shape differs is not an extra call; an identical-shape masked
+// exchange matching the unique answered recording is counted once.
 func TestAChangedRedactedBufferIsNotAnExtraCall(t *testing.T) {
-	changed := recordedToken[:len(recordedToken)-1] + "B"
 	db := answered{mocks: []*models.Mock{tokenMock("mock-token", false, "OK-USER-42", 1, "HELLO v1", "", "GET balance")}}
-	if n := extraCall([][]byte{[]byte("HELLO v1"), []byte(changed), []byte("GET balance")}, db); n != 0 {
-		t.Fatalf("an exchange whose redacted token changed is an extra call recorded %d times", n)
+	if n := extraCall([][]byte{[]byte("HELLO v2"), []byte(recordedToken), []byte("GET balance")}, db); n != 0 {
+		t.Fatalf("an exchange with changed non-masked piece is an extra call recorded %d times", n)
+	}
+	// Point 16 (Point 6): a masked token of different length still matches the
+	// answered masked recording (only non-masked diffs or multi-word commands miss).
+	if n := extraCall([][]byte{[]byte("HELLO v1"), []byte("SHORT_TOKEN"), []byte("GET balance")}, db); n != 1 {
+		t.Fatalf("an exchange with different-length masked token is an extra call recorded %d times, want 1", n)
 	}
 	if n := extraCall([][]byte{[]byte("HELLO v1"), []byte(redactedToken), []byte("GET balance")}, db); n != 1 {
 		t.Fatalf("the answered exchange's own bytes again: %d, want an extra call recorded once", n)
@@ -480,5 +629,23 @@ func TestUnderExactServingARecordedPieceOfSeveralMessagesDiffers(t *testing.T) {
 	m.Spec.GenericRequests = []models.Payload{text()}
 	if got := findExactMatch([]*models.Mock{m}, [][]byte{[]byte("PI")}, true); got != -1 {
 		t.Errorf("a recorded piece with no message: findExactMatch = %d under exact serving, want -1", got)
+	}
+}
+
+func TestTDSReadUnboundUUID_UsesDedicatedRefusalReason(t *testing.T) {
+	mkBatch := func(sql string) []byte {
+		payload := encodeASCIIUTF16LE(sql)
+		pkt := make([]byte, 8+len(payload))
+		pkt[0] = 0x01 // SQL Batch
+		pkt[1] = 0x01 // EOM
+		binary.BigEndian.PutUint16(pkt[2:4], uint16(len(pkt)))
+		copy(pkt[8:], payload)
+		return pkt
+	}
+	rec := mkBatch("SELECT id FROM customers WHERE id = 'f47ac10b-58cc-4372-a567-0e02b2c3d479'")
+	live := mkBatch("SELECT id FROM customers WHERE id = '9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d'")
+	v := judgeGenericPair(context.Background(), rec, live, dynamicval.Options{})
+	if !v.isRefused() || v.reason != reasonTDSReadUnboundID {
+		t.Fatalf("unbound TDS SELECT UUID verdict = %+v, want refused with reason %q", v, reasonTDSReadUnboundID)
 	}
 }

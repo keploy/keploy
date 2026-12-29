@@ -263,7 +263,7 @@ func (a *Agent) settleInternal(ctx context.Context, answers bool, worker uint32,
 	if !ok || a.Proxy == nil {
 		return none, errors.New("this keploy agent's proxy cannot tell which calls it still holds")
 	}
-	counts, err := a.ProxyConns(ctx)
+	counts, err := a.proxyConns(ctx, false)
 	if err != nil {
 		return none, fmt.Errorf("keploy cannot count the calls still waiting for its proxy: %w", err)
 	}
@@ -306,7 +306,7 @@ func (a *Agent) settleInternal(ctx context.Context, answers bool, worker uint32,
 	var view inFlightView = ir
 	var scoped atomic.Pointer[coreAgent.InFlightScope]
 	stop := a.watchSettle(ctx, cancel, func() map[string]uint64 {
-		c, err := a.ProxyConns(ctx)
+		c, err := a.proxyConns(ctx, false)
 		if !working.Load() {
 			if err != nil {
 				return nil

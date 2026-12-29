@@ -64,8 +64,11 @@ func TestScopeTableCarriesEachTestsRepeatedReads(t *testing.T) {
 	require.Contains(t, rec.Body.String(), "repeated read")
 	require.Equal(t, http.StatusOK, post(&Agent{logger: zap.NewNop(), svc: &poolSvc{}}, `{"mappings":{},"pool":{}}`).Code)
 
+	// With KEPLOY_PROVEN unset, provenswitch.ExactMatching() is still true by
+	// default (pkg/agent/routes/scope.go), so repeated reads are still installed.
 	t.Setenv(provenswitch.Env, "")
 	svc = &repeatTableSvc{}
 	require.Equal(t, http.StatusOK, post(&Agent{logger: zap.NewNop(), svc: svc}, body).Code)
-	require.False(t, svc.set, "off the switch the repeated reads are not read")
+	require.True(t, svc.set, "default ExactMatching installs repeated reads with KEPLOY_PROVEN unset")
+	require.Equal(t, map[string][]models.RepeatRead{"o::TestA": {{Name: "onboarding", Mocks: []string{"mock-3", "mock-4"}}}}, svc.reads)
 }

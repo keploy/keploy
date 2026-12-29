@@ -167,7 +167,7 @@ func TestTheOwnKeyIndexFilesARecordingAsTheSwitchInForceReadsIt(t *testing.T) {
 	}
 	for _, proven := range []bool{false, true} {
 		t.Setenv(provenswitch.Env, map[bool]string{false: "", true: "1"}[proven])
-		if got, want := recordedRequestKeys(m), ownKeyIndexes[map[bool]int{false: 0, true: 1}[proven]].Keys(m); !slices.Equal(got, want) {
+		if got, want := recordedRequestKeys(m), ownKeyIndexes[1].Keys(m); !slices.Equal(got, want) {
 			t.Fatalf("proven %v: the recording's keys %q, its index's %q", proven, got, want)
 		}
 	}

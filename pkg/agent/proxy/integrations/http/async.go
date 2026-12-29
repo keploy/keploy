@@ -112,7 +112,7 @@ func (h *HTTP) MatchRequestShape(ctx context.Context, live, recorded *models.Moc
 	// verdict only counts a flag: the engine serves
 	// the recorded epoch either way (async.Engine.decideServe), as a lane the
 	// user declared asks.
-	matched, err := h.SchemaMatch(ctx, liveReq, []*models.Mock{rec}, flakyHeaderNoise(), nil, !provenswitch.On())
+	matched, err := h.SchemaMatch(ctx, liveReq, []*models.Mock{rec}, flakyHeaderNoise(), nil, !provenswitch.ExactMatching())
 	if err != nil {
 		return false, "schema match error: " + utils.WithholdInput(err).Error()
 	}
@@ -138,10 +138,11 @@ func (h *HTTP) MatchRequestShape(ctx context.Context, live, recorded *models.Moc
 // + body. Volatile response headers (Date, etc.) are not part of the value; the
 // body carries the config version/data, so a real change materially alters it.
 func (h *HTTP) ResponseValueKey(m *models.Mock, _ models.AsyncLane) string {
-	if m == nil || m.Spec.HTTPResp == nil {
+	resp := httpRespOf(m)
+	if resp == nil {
 		return ""
 	}
-	return fmt.Sprintf("%d\n%s", m.Spec.HTTPResp.StatusCode, m.Spec.HTTPResp.EffectiveBody())
+	return fmt.Sprintf("%d\n%s", resp.StatusCode, resp.EffectiveBody())
 }
 
 func hostAndPath(r *models.HTTPReq) (host, p string) {
@@ -245,7 +246,11 @@ func liveReqToMock(input *req) *models.Mock {
 // assertion shares the underlying models list but not this function — it must
 // compare names exactly, not through a noise map.
 func flakyHeaderNoise() map[string][]string {
-	if provenswitch.On() {
+	return flakyHeaderNoiseFor(provenswitch.ExactMatching())
+}
+
+func flakyHeaderNoiseFor(exact bool) map[string][]string {
+	if exact {
 		return models.ProvenFlakyPresenceExcusedHeaderNoise()
 	}
 	return models.FlakyPresenceExcusedHeaderNoise()
@@ -257,7 +262,11 @@ func flakyHeaderNoise() map[string][]string {
 // models.CredentialHeaders leave this list as well so both their presence and
 // values are compared.
 func flakyValueOnlyHeaderNoise() map[string][]string {
-	if provenswitch.On() {
+	return flakyValueOnlyHeaderNoiseFor(provenswitch.ExactMatching())
+}
+
+func flakyValueOnlyHeaderNoiseFor(exact bool) map[string][]string {
+	if exact {
 		return models.ProvenFlakyValueOnlyHeaderNoise()
 	}
 	return models.FlakyValueOnlyHeaderNoise()

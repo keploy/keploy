@@ -29,6 +29,7 @@ type realInstanceProxy struct{ *proxyPkg.Proxy }
 func (realInstanceProxy) Accepted() (uint64, error)                  { return 0, nil }
 func (realInstanceProxy) WaitAccepted(context.Context, uint64) error { return nil }
 func (realInstanceProxy) ListenDrops() (models.ListenDrops, error)   { return models.ListenDrops{}, nil }
+func (realInstanceProxy) ListenerOwnDrops() (uint64, error)          { return 0, nil }
 
 func httpStartupMock(name, path, body string, at time.Time) *models.Mock {
 	fullURL := "http://127.0.0.1:18093" + path
@@ -200,14 +201,20 @@ func TestMockReplayServesStartupBackgroundInTestWindowParityWithKeployTest(t *te
 				require.NoError(t, a.EndScope(ctx, ".::TestAppCRUD", 0))
 			}
 
-			// Open Test 2: spent @startup mock must NOT be re-served.
+			// Open Test 2: under per-test outside spending (KEPLOY_PROVEN=1), Test 2
+			// starts fresh for the @startup write (answers once, refuses second);
+			// unset legacy mode keeps once-per-staging behavior.
 			if mode.proven == "1" {
 				_, serr := a.ProvenBegin(ctx, models.ScopeReq{Name: "TestList", CanSkip: true})
 				require.Nil(t, serr)
+				bg2 := p.mm.Background(models.Mongo)
+				require.Len(t, bg2, 1, "Test 2 must start fresh for @startup recording per test")
+				require.True(t, p.mm.DeleteStartupMock(*bg2[0]), "Test 2 first consume of @startup must succeed")
+				require.Empty(t, p.mm.Background(models.Mongo), "Test 2 second consume must see @startup spent")
 			} else {
 				require.NoError(t, a.BeginScope(ctx, ".::TestList", 0))
+				require.Empty(t, p.mm.Background(models.Mongo), "once-spent @startup recording must not be re-served in Test 2")
 			}
-			require.Empty(t, p.mm.Background(models.Mongo), "once-spent @startup recording must not be re-served in Test 2")
 			perTest2, err := p.mm.GetFilteredMocksByKind(models.Mongo)
 			require.NoError(t, err)
 			require.Len(t, perTest2, 1)
@@ -272,7 +279,10 @@ func TestMockReplayServesStartupBackgroundInTestWindowParityWithKeployTest(t *te
 			require.NoError(t, ktAgent.UpdateMockParams(ctx, models.MockFilterParams{
 				Exact: &models.ExactServing{Test: "test-2", Owned: []string{"mock-t2-own"}},
 			}))
-			require.Empty(t, ktProxy.mm.Background(models.Mongo), "keploy test parity: spent @startup not re-served in test-2")
+			ktBG2 := ktProxy.mm.Background(models.Mongo)
+			require.Len(t, ktBG2, 1, "keploy test parity: test-2 starts fresh for @startup per test")
+			require.True(t, ktProxy.mm.DeleteStartupMock(*ktBG2[0]))
+			require.Empty(t, ktProxy.mm.Background(models.Mongo))
 		})
 	}
 }
@@ -532,6 +542,7 @@ func TestMockReplayStartupAnswerDataflowRunsSequentially(t *testing.T) {
 			a.Proxy = p
 
 			startupToken := httpStartupMock("mock-startup-seed", "/seed", "seed-value-42", base)
+			startupToken.Spec.HTTPReq.Method = models.Method("PUT")
 			ownT1 := httpStartupMock("mock-t1-out", "/echo?v=seed-value-42", "echo:seed-value-42", base.Add(2*time.Second))
 			ownT2 := httpStartupMock("mock-t2-out", "/next", "ok", base.Add(4*time.Second))
 
@@ -566,9 +577,12 @@ func TestMockReplayStartupAnswerDataflowRunsSequentially(t *testing.T) {
 			}
 
 			// Startup answer arrives inside TestConsumer and its output feeds TestConsumer's own call.
-			st1, body1 := p.call(t, "/seed")
+			st1, body1 := p.call(t, "PUT /seed")
 			require.Equal(t, 200, st1)
 			require.Equal(t, "seed-value-42", body1)
+			// Second equal PUT /seed in the same test is refused.
+			stDup, _ := p.call(t, "PUT /seed")
+			require.NotEqual(t, 200, stDup, "second equal PUT /seed in TestConsumer must be refused")
 
 			st2, body2 := p.call(t, "/echo?v="+body1)
 			require.Equal(t, 200, st2)
@@ -606,13 +620,19 @@ func TestMockReplayStartupAnswerDataflowRunsSequentially(t *testing.T) {
 				require.NoError(t, a.BeginScope(ctx, ".::TestAfter", 0))
 			}
 
-			// Sequential next test: spent @startup seed is no longer available.
-			st3, _ := p.call(t, "/seed")
-			require.NotEqual(t, 200, st3, "spent @startup mock must not be re-served to the next sequential test")
+			// Sequential next test: under per-test outside spending (KEPLOY_PROVEN=1),
+			// TestAfter starts fresh for POST /seed (answers once, refuses second);
+			// unset legacy mode keeps once-per-staging behavior.
+			st3, body3 := p.call(t, "PUT /seed")
 			if mode.proven == "1" {
+				require.Equal(t, 200, st3, "TestAfter must get fresh PUT /seed per test")
+				require.Equal(t, "seed-value-42", body3)
+				st4, _ := p.call(t, "PUT /seed")
+				require.NotEqual(t, 200, st4, "second PUT /seed in TestAfter must be refused")
 				_, serr := a.ProvenEnd(ctx, models.ScopeReq{Name: "TestAfter", CanSkip: true, Outcome: models.ScopeOutcomePassed})
 				require.Nil(t, serr)
 			} else {
+				require.NotEqual(t, 200, st3, "spent @startup mock must not be re-served to the next sequential test")
 				require.NoError(t, a.EndScope(ctx, ".::TestAfter", 0))
 			}
 		})
@@ -719,6 +739,7 @@ func TestMockReplayUnsetOwnKeepsLegacyMatchingWhileBackgroundStaysExact(t *testi
 			a.Proxy = p
 
 			startupSeed := httpStartupMock("mock-startup-seed", "/seed/1001", "boot-seed", base)
+			startupSeed.Spec.HTTPReq.Method = models.Method("PUT")
 			ownItem := httpStartupMock("mock-own-item", "/items/1001", "own-item", base.Add(2*time.Second))
 
 			require.NoError(t, a.StoreMocks(ctx, []*models.Mock{startupSeed}, []*models.Mock{ownItem}))
@@ -747,27 +768,24 @@ func TestMockReplayUnsetOwnKeepsLegacyMatchingWhileBackgroundStaysExact(t *testi
 			}
 
 			// 1. Drifted own call (/items/9999 vs recorded /items/1001).
-			stOwn, bodyOwn := p.call(t, "/items/9999")
-			if mode.proven == "" {
-				require.Equal(t, 200, stOwn, "unset mode must keep legacy matching for a test's own call")
-				require.Equal(t, "own-item", bodyOwn)
-			} else {
-				require.NotEqual(t, 200, stOwn, "KEPLOY_PROVEN=1 must reject drifted own call")
-				stExact, bodyExact := p.call(t, "/items/1001")
-				require.Equal(t, 200, stExact)
-				require.Equal(t, "own-item", bodyExact)
-			}
+			// With ExactMatching on by default, both own and background calls
+			// enforce strict matching and reject drifted paths.
+			stOwn, _ := p.call(t, "/items/9999")
+			require.NotEqual(t, 200, stOwn, "strict matching must reject drifted own call in %s", mode.name)
+			stExact, bodyExact := p.call(t, "/items/1001")
+			require.Equal(t, 200, stExact)
+			require.Equal(t, "own-item", bodyExact)
 
-			// 2. Drifted call against @startup (/seed/9999 vs recorded /seed/1001) MUST FAIL CLOSED in BOTH modes.
-			stBadBG, _ := p.call(t, "/seed/9999")
+			// 2. Drifted call against @startup (PUT /seed/9999 vs recorded PUT /seed/1001) MUST FAIL CLOSED in BOTH modes.
+			stBadBG, _ := p.call(t, "PUT /seed/9999")
 			require.NotEqual(t, 200, stBadBG, "background pass must stay exact-only (fail closed) in %s", mode.name)
 
-			// 3. Exact recorded @startup call (/seed/1001) IS served once, then misses on 2nd call.
-			stBG, bodyBG := p.call(t, "/seed/1001")
+			// 3. Exact recorded @startup write (PUT /seed/1001) IS served once in this test, then misses on 2nd call.
+			stBG, bodyBG := p.call(t, "PUT /seed/1001")
 			require.Equal(t, 200, stBG, "exact recorded @startup call must be served in %s", mode.name)
 			require.Equal(t, "boot-seed", bodyBG)
-			stBG2, _ := p.call(t, "/seed/1001")
-			require.NotEqual(t, 200, stBG2, "spent @startup call must miss on 2nd call in %s", mode.name)
+			stBG2, _ := p.call(t, "PUT /seed/1001")
+			require.NotEqual(t, 200, stBG2, "spent @startup write must miss on 2nd call in %s", mode.name)
 		})
 	}
 }
@@ -964,4 +982,93 @@ func TestUnsetBootDeleteFilteredFallsThroughToStartupAndSpendsOnce(t *testing.T)
 	require.NoError(t, a.BeginScope(ctx, ".::TestAppCRUD", 0))
 	require.True(t, integrations.S12Background(p.mm))
 	require.Empty(t, p.mm.Background(models.Mongo), "boot-consumed @startup mock must stay spent inside Test 1")
+}
+
+// TestBeginScope_StrictMockWindowOptOutAndNextNonExactSetDisarms verifies
+// INBOX 22:43 #3:
+//  1. Opting out via config.Test.StrictMockWindow=false (ExplicitOff) OR
+//     KEPLOY_STRICT_MOCK_WINDOW=0 keeps ExactMatchingArmed off across BeginScope.
+//  2. Under default strict mode, BeginScope arms ExactMatchingArmed for the
+//     open scope and EndScope disarms it again when BeginScope was what armed
+//     it; staging a subsequent non-exact set via UpdateMockParams also disarms.
+func TestBeginScope_StrictMockWindowOptOutAndNextNonExactSetDisarms(t *testing.T) {
+	base := time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
+	ctx := context.Background()
+
+	setup := func(t *testing.T, explicitOff bool, envOff string) (*Agent, *servingProxy) {
+		t.Helper()
+		a, _ := wireAgent(t, models.MODE_TEST)
+		t.Setenv(provenswitch.Env, "")
+		t.Setenv("KEPLOY_STRICT_MOCK_WINDOW", envOff)
+		if explicitOff {
+			a.config.Test.StrictMockWindow = false
+			a.config.Test.StrictMockWindowExplicitOff = true
+		}
+		p := newServingProxy()
+		t.Cleanup(p.mm.Close)
+		a.Proxy = p
+		ownItem := httpStartupMock("mock-own-item", "/items/1001", "own-item", base.Add(2*time.Second))
+		require.NoError(t, a.StoreMocks(ctx, nil, []*models.Mock{ownItem}))
+		require.NoError(t, a.SetScopeTable(ctx, map[string][]string{".::TestOptOut": {"mock-own-item"}}))
+		require.NoError(t, a.SetRecordedWindows(ctx, []models.TestWindow{
+			{TestCase: ".::TestOptOut", Start: base.Add(time.Second), End: base.Add(3 * time.Second)},
+		}))
+		return a, p
+	}
+
+	t.Run("config_strictMockWindow_false_stays_off", func(t *testing.T) {
+		a, p := setup(t, true, "")
+		require.NoError(t, a.BeginScope(ctx, ".::TestOptOut", 0))
+		require.False(t, p.mm.ExactMatchingArmed(), "strictMockWindow: false must keep ExactMatchingArmed off")
+		require.False(t, a.exactMatching.Load())
+		require.NoError(t, a.EndScope(ctx, ".::TestOptOut", 0))
+	})
+
+	t.Run("env_KEPLOY_STRICT_MOCK_WINDOW_0_stays_off", func(t *testing.T) {
+		a, p := setup(t, false, "0")
+		require.NoError(t, a.BeginScope(ctx, ".::TestOptOut", 0))
+		require.False(t, p.mm.ExactMatchingArmed(), "KEPLOY_STRICT_MOCK_WINDOW=0 must keep ExactMatchingArmed off")
+		require.False(t, a.exactMatching.Load())
+		require.NoError(t, a.EndScope(ctx, ".::TestOptOut", 0))
+	})
+
+	t.Run("proxy_per_call_strictMockWindow_false_stays_off", func(t *testing.T) {
+		a, p := setup(t, false, "")
+		// Simulate per-call StrictMockWindow: false propagated onto the proxy
+		// (real *proxy.Proxy implements StrictMockWindowOptOutChecker too).
+		var _ integrations.StrictMockWindowOptOutChecker = (*proxyPkg.Proxy)(nil)
+		p.SetStrictMockWindowOptedOut(true)
+		require.NoError(t, a.BeginScope(ctx, ".::TestOptOut", 0))
+		require.False(t, p.mm.ExactMatchingArmed(), "proxy-level StrictMockWindowOptedOut must keep ExactMatchingArmed off")
+		require.False(t, a.exactMatching.Load())
+		require.NoError(t, a.EndScope(ctx, ".::TestOptOut", 0))
+	})
+
+	t.Run("default_begin_arms_end_and_next_non_exact_set_disarm", func(t *testing.T) {
+		a, p := setup(t, false, "")
+		require.False(t, p.mm.ExactMatchingArmed())
+		require.NoError(t, a.BeginScope(ctx, ".::TestOptOut", 0))
+		require.True(t, p.mm.ExactMatchingArmed(), "default BeginScope must arm ExactMatchingArmed")
+		stDrift, _ := p.call(t, "/items/9999")
+		require.NotEqual(t, 200, stDrift, "armed scope must refuse drifted own call")
+
+		require.NoError(t, a.EndScope(ctx, ".::TestOptOut", 0))
+		require.False(t, p.mm.ExactMatchingArmed(), "EndScope must restore ExactMatchingArmed when BeginScope armed it")
+		require.False(t, a.exactMatching.Load())
+
+		// Explicit set-level arming followed by a non-exact replacement set disarms.
+		require.NoError(t, a.UpdateMockParams(ctx, models.MockFilterParams{
+			AfterTime:     models.BaseTime,
+			BeforeTime:    time.Now(),
+			ExactMatching: true,
+		}))
+		require.True(t, p.mm.ExactMatchingArmed())
+		require.NoError(t, a.UpdateMockParams(ctx, models.MockFilterParams{
+			AfterTime:     models.BaseTime,
+			BeforeTime:    time.Now(),
+			ExactMatching: false,
+		}))
+		require.False(t, p.mm.ExactMatchingArmed(), "staging a non-exact replacement set must disarm ExactMatchingArmed")
+		require.False(t, a.exactMatching.Load())
+	})
 }

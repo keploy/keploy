@@ -217,11 +217,12 @@ func TestWordRuns_OneUUIDByItsForm(t *testing.T) {
 	}
 }
 
-// Under the proven switch a new app id whose group #2 equals, live, a group
-// of another id recorded with another value (an earlier test's run twin, or
-// the same test's other id) binds, by chance, when each id is one UUID by
-// its form; one sent as another's copy, whole or with a neighbour group, is
-// refused, as is every pair with the switch off (main's word by word check).
+// Under default ExactMatching (pkg/variables/table.go:TwoValues) a new app id
+// whose group #2 equals, live, a group of another id recorded with another
+// value (an earlier test's run twin, or the same test's other id) binds, by
+// chance, when each id is one UUID by its form, whether KEPLOY_PROVEN is "1"
+// or unset; one sent as another's copy, whole or with a neighbour group, stays
+// refused in both modes.
 func TestTable_AGroupOfTwoMintedUUIDsEqualByChanceBinds(t *testing.T) {
 	tOwn := func(names ...string) idBind {
 		return idBind{field: "documents.0.appId", live: formTLive, recorded: formTRec, of: formTRec, names: names}
@@ -230,7 +231,7 @@ func TestTable_AGroupOfTwoMintedUUIDsEqualByChanceBinds(t *testing.T) {
 		name    string
 		carried bool
 		call    []Binding
-		on, off bool // binds with the switch on, off
+		want    bool // binds under default ExactMatching (KEPLOY_PROVEN="1" and "")
 	}
 	rows := func(t *testing.T) []row {
 		t.Helper()
@@ -238,13 +239,13 @@ func TestTable_AGroupOfTwoMintedUUIDsEqualByChanceBinds(t *testing.T) {
 			return idBind{field: "documents.0.appId", live: live, recorded: formTRec, of: of, names: []string{"appId"}, skip: skip}.binds(t)
 		}
 		return []row{
-			{"S carried, T with its run twin", true, tOwn("appId", runTwin(21)).binds(t), true, false},
-			{"S carried, T without a twin", true, tOwn("appId").binds(t), true, false},
-			{"no carry, S's scope ended", false, tOwn("appId").binds(t), true, true},
-			{"whole-id copy: T sends S's live id", true, id(formSLive, nil, formTRec), false, false},
-			{"a neighbour group equal too: groups #2 and #3", true, id("99999999-aaaa-4abc-8333-cccccccccccc", nil, formTRec), false, false},
-			{"T's id bound at four of its words", true, id(formTLive, map[int]bool{0: true}, formTRec), false, false},
-			{"T's id named no learned value", true, id(formTLive, nil, ""), false, false},
+			{"S carried, T with its run twin", true, tOwn("appId", runTwin(21)).binds(t), true},
+			{"S carried, T without a twin", true, tOwn("appId").binds(t), true},
+			{"no carry, S's scope ended", false, tOwn("appId").binds(t), true},
+			{"whole-id copy: T sends S's live id", true, id(formSLive, nil, formTRec), false},
+			{"a neighbour group equal too: groups #2 and #3", true, id("99999999-aaaa-4abc-8333-cccccccccccc", nil, formTRec), false},
+			{"T's id bound at four of its words", true, id(formTLive, map[int]bool{0: true}, formTRec), false},
+			{"T's id named no learned value", true, id(formTLive, nil, ""), false},
 		}
 	}
 	for _, sw := range []string{"1", ""} {
@@ -254,8 +255,8 @@ func TestTable_AGroupOfTwoMintedUUIDsEqualByChanceBinds(t *testing.T) {
 				t.Run(r.name, func(t *testing.T) {
 					tb := carriedTable(t, r.carried)
 					bad, with, _, ok := tb.BindAll(tb.Gen(), r.call)
-					if want := r.on && sw == "1" || r.off && sw == ""; ok != want {
-						t.Fatalf("bound %v, want %v (bad %+v beside %+v)", ok, want, bad, with)
+					if ok != r.want {
+						t.Fatalf("bound %v, want %v (bad %+v beside %+v)", ok, r.want, bad, with)
 					}
 				})
 			}
@@ -268,14 +269,14 @@ func TestTable_AGroupOfTwoMintedUUIDsEqualByChanceBinds(t *testing.T) {
 				}
 				aud := idBind{field: "documents.0._id", live: formAudL, recorded: formAud, of: formAud, names: []string{"_id"}}
 				_, with, _, ok := tb.BindAll(tb.Gen(), aud.binds(t))
-				if ok != (sw == "1") {
-					t.Fatalf("the audit id bound %v beside %+v, want %v", ok, with, sw == "1")
+				if !ok {
+					t.Fatalf("the audit id bound %v beside %+v, want true under default ExactMatching", ok, with)
 				}
 				// In one call, too.
 				var one Table
 				_, with, _, ok = one.BindAll(one.Gen(), callBinds(t, tOwn("appId"), aud))
-				if ok != (sw == "1") {
-					t.Fatalf("in one call, the two ids bound %v beside %+v, want %v", ok, with, sw == "1")
+				if !ok {
+					t.Fatalf("in one call, the two ids bound %v beside %+v, want true under default ExactMatching", ok, with)
 				}
 			})
 		})

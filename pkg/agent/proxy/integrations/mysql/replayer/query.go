@@ -120,8 +120,14 @@ func simulateCommandPhase(ctx context.Context, logger *zap.Logger, clientConn ne
 				PacketBundle: *commandPkt,
 			}
 
-			// Match the request with the mock
-			resp, ok, miss, err := matchCommand(ctx, logger, req, mockDb, decodeCtx, noiseEngine, userBodyNoise)
+			// Match the request with the mock.
+			// Thread record's active learn round (matching http/decode.go:539:
+			// opts.Learn && !integrations.LearnEnded(mockDb)) so Tier 3 dynamicval
+			// skips only during an active learn round, never during normal replay
+			// (where proxy.Proxy attaches learn.Tracker with opts.Learn=false) or
+			// cluster auto-replay detect-on-serve (opts.NoiseDetection()).
+			matchCtx := withMySQLLearnRound(ctx, opts.Learn && !integrations.LearnEnded(mockDb))
+			resp, ok, miss, err := matchCommand(matchCtx, logger, req, mockDb, decodeCtx, noiseEngine, userBodyNoise)
 			if err != nil {
 				if err == io.EOF {
 					logger.Debug("Connection closing due to EOF from matchCommand",
@@ -174,7 +180,7 @@ func simulateCommandPhase(ctx context.Context, logger *zap.Logger, clientConn ne
 				case miss.nextSteps != "":
 					nextSteps = miss.nextSteps
 				case miss.strictRejected > 0:
-					nextSteps = fmt.Sprintf("schema-noise strict rejected %d candidate mock(s): the listed request fields drifted outside configured/learned noise. Mark them under test.globalNoise.requestBody, run once with --schema-noise-detection to learn them, or re-record.", miss.strictRejected)
+					nextSteps = formatStrictRejectedNextSteps(req.Header != nil && req.Header.Type == comQuery, miss.strictRejected, miss.fieldDiffs)
 				}
 				report := &models.MockMismatchReport{
 					At:            time.Now(),
@@ -233,6 +239,9 @@ func simulateCommandPhase(ctx context.Context, logger *zap.Logger, clientConn ne
 					zap.Int("strict_rejected_candidates", miss.strictRejected),
 					zap.String("next_step", nextSteps),
 				}
+				if miss.why != "" {
+					missFields = append(missFields, zap.String("reason", miss.why))
+				}
 				// The connection serves on after a miss: a statement the
 				// client closed is forgotten whether or not its close matched.
 				forgetClosedStatement(logger, commandPkt, decodeCtx)
@@ -242,6 +251,7 @@ func simulateCommandPhase(ctx context.Context, logger *zap.Logger, clientConn ne
 					return err
 				}
 				logger.Warn("No matching mock found for the command; answered it with a MySQL error and kept the connection open.", missFields...)
+				integrations.ResetCallArrival(clientConn)
 				continue
 			}
 
@@ -261,6 +271,7 @@ func simulateCommandPhase(ctx context.Context, logger *zap.Logger, clientConn ne
 				if ce := logger.Check(zap.DebugLevel, "No response for the command"); ce != nil {
 					ce.Write(zap.String("command_type", commandPkt.Header.Type), zap.Int("command_size_bytes", len(command)))
 				}
+				integrations.ResetCallArrival(clientConn)
 				continue
 			}
 

@@ -142,7 +142,8 @@ func TestAStaleMappingLeavesTheSetsOwnVerdict(t *testing.T) {
 				{[]string{"own-3"}, []string{"own-3"}, false},
 				{[]string{"own-4"}, []string{"own-4"}, false},
 			},
-			failUpdateNth: 4,
+			// In exact serving test-3's open is update #6 (stage=1, t1=2, pool=3, t2=4, pool=5, t3=6).
+			failUpdateNth: 6,
 			wantSet:       models.TestSetStatusFaultUserApp,
 			reason:        []string{partialRunReason, "1 test(s) (test-2) were not judged"},
 		},

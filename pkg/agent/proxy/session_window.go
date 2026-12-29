@@ -408,7 +408,7 @@ func recordedIn(mk *models.Mock, start, end time.Time) bool {
 // GetSessionMocks snapshot narrowed to the mocks recorded in [start, end] or
 // undated, in the same order, found through the session tree's window index.
 func (m *MockManager) GetSessionMocksInWindow(start, end time.Time) ([]*models.Mock, error) {
-	return m.getSessionMocksInWindowIn(m.exactView(), start, end)
+	return m.getSessionMocksInWindowIn(m.activeReadView(), start, end)
 }
 
 // getSessionMocksInWindowIn is GetSessionMocksInWindow read in v: the view in force, or the view a call held to
@@ -429,6 +429,8 @@ func (m *MockManager) getSessionMocksInWindowIn(v *exactView, start, end time.Ti
 		if owned := v.unanswered(""); len(owned) > 0 {
 			startup = append(owned, startup...)
 		}
+	} else if m.hasAnyUnscopedSpent() {
+		session = m.filterUnscopedHidden(session)
 	}
 
 	// The same union GetSessionMocks builds, over the narrowed halves: the
@@ -458,7 +460,7 @@ func (m *MockManager) getSessionMocksInWindowIn(v *exactView, start, end time.Ti
 // GetSessionMocks snapshot narrowed to the mocks ix files under key, in the
 // same order, found through the startup and session trees' key indexes.
 func (m *MockManager) RangeSessionMocksWithKey(ix *integrations.MockIndex, key string, fn func(*models.Mock) bool) error {
-	return m.rangeSessionMocksWithKeyIn(m.exactView(), ix, key, fn)
+	return m.rangeSessionMocksWithKeyIn(m.activeReadView(), ix, key, fn)
 }
 
 // rangeSessionMocksWithKeyIn is RangeSessionMocksWithKey read in v: the view in force, or the view a call held to
@@ -466,8 +468,14 @@ func (m *MockManager) RangeSessionMocksWithKey(ix *integrations.MockIndex, key s
 func (m *MockManager) rangeSessionMocksWithKeyIn(v *exactView, ix *integrations.MockIndex, key string, fn func(*models.Mock) bool) error {
 	// Without exact serving a tree's walk passes over what it holds and does
 	// not serve (TreeDb.serves), as GetStartupMocks does.
+	hideUnscoped := v == nil && m.hidesUnscopedSpent()
 	walk := func(db *TreeDb, fn func(*models.Mock) bool) {
-		db.rangeKeyed(ix, key, func(mk *models.Mock) bool { return !db.serves(mk) || fn(mk) })
+		db.rangeKeyed(ix, key, func(mk *models.Mock) bool {
+			if !db.serves(mk) || (hideUnscoped && m.isUnscopedSpent(mk.Name)) {
+				return true
+			}
+			return fn(mk)
+		})
 	}
 	if v != nil {
 		// What GetSessionMocks shows under exact serving: the open test's
@@ -485,6 +493,33 @@ func (m *MockManager) rangeSessionMocksWithKeyIn(v *exactView, ix *integrations.
 	m.treesMu.RLock()
 	startup, session := m.startup, m.unfiltered
 	m.treesMu.RUnlock()
+	if v != nil && v.outside != nil && ((v.test != "" && v.outside.anyWindowUsed(v.epoch.Load())) || (v.test == "" && v.outside.anyBetween(v.epoch.Load()))) {
+		var collected []*models.Mock
+		var seen map[*models.Mock]struct{}
+		collect := func(mk *models.Mock) bool {
+			if startup != nil && startup.size() > 0 {
+				if _, dup := seen[mk]; dup {
+					return true
+				}
+				if seen == nil {
+					seen = make(map[*models.Mock]struct{}, 8)
+				}
+				seen[mk] = struct{}{}
+			}
+			collected = append(collected, mk)
+			return true
+		}
+		if startup != nil && startup.size() > 0 {
+			walk(startup, collect)
+		}
+		walk(session, collect)
+		for _, mk := range v.gapOrder(collected) {
+			if !fn(mk) {
+				break
+			}
+		}
+		return nil
+	}
 	// GetSessionMocks dedups by pointer only when the startup tier holds
 	// anything, and then across both tiers.
 	if startup == nil || startup.size() == 0 {

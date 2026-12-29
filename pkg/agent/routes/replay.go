@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/render"
@@ -23,11 +25,12 @@ import (
 )
 
 func (a *Agent) MockOutgoing(w http.ResponseWriter, r *http.Request) {
+	recvAt := time.Now()
 	w.Header().Set("Content-Type", "application/json")
 
 	var OutgoingReq models.OutgoingReq
 	if err := json.NewDecoder(r.Body).Decode(&OutgoingReq); err != nil {
-		respondAgent(w, r, http.StatusBadRequest, err)
+		respondAgentAt(w, r, http.StatusBadRequest, err, recvAt)
 		return
 	}
 
@@ -37,7 +40,7 @@ func (a *Agent) MockOutgoing(w http.ResponseWriter, r *http.Request) {
 	ctx = models.WithEnvRewrites(ctx, OutgoingReq.EnvRewrites)
 	if err := a.svc.MockOutgoing(ctx, OutgoingReq.OutgoingOptions); err != nil {
 		utils.LogError(a.logger, err, "failed to mock outgoing")
-		respondAgent(w, r, http.StatusInternalServerError, err)
+		respondAgentAt(w, r, http.StatusInternalServerError, err, recvAt)
 		return
 	}
 	// The learn step reads keploy mock's tests as client tests (models.
@@ -47,7 +50,7 @@ func (a *Agent) MockOutgoing(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set(models.ClientTestsReadHeader, models.ClientTestsRead)
 	}
 
-	respondAgent(w, r, http.StatusOK, nil)
+	respondAgentAt(w, r, http.StatusOK, nil, recvAt)
 }
 
 // clientTestsReader says whether the agent's learn step reads its tests as
@@ -67,9 +70,26 @@ type clientTestsReader interface {
 // failure with "HTTP 200 {\"isSuccess\":false}", defeating any status check a
 // client might make.
 func respondAgent(w http.ResponseWriter, r *http.Request, status int, err error) {
+	respondAgentAt(w, r, status, err, time.Time{})
+}
+
+// respondAgentAt writes an AgentResp and stamps models.AgentClockHeader with
+// "<recv_ns>,<send_ns>" when recvAt is provided (allowing an NTP 4-timestamp
+// clock-offset calculation that cancels server-side processing time), or
+// "<send_ns>" otherwise.
+func respondAgentAt(w http.ResponseWriter, r *http.Request, status int, err error, recvAt time.Time) {
 	// The agent names its version on every answer (models.AgentVersionHeader).
 	if utils.Version != "" {
 		w.Header().Set(models.AgentVersionHeader, utils.Version)
+	}
+	sendNs := time.Now().UnixNano()
+	if !recvAt.IsZero() {
+		w.Header().Set(models.AgentClockHeader, strconv.FormatInt(recvAt.UnixNano(), 10)+","+strconv.FormatInt(sendNs, 10))
+	} else {
+		w.Header().Set(models.AgentClockHeader, strconv.FormatInt(sendNs, 10))
+	}
+	if bootID := models.HostBootID(); bootID != "" {
+		w.Header().Set(models.AgentBootIDHeader, bootID)
 	}
 	resp := models.AgentResp{IsSuccess: err == nil}
 	if err != nil {
@@ -87,6 +107,12 @@ func (a *Agent) GetConsumedMocks(w http.ResponseWriter, r *http.Request) {
 		// The read of what was consumed after a set's last test, with the
 		// proven switch off (models.WithSetEndRead).
 		ctx = models.WithSetEndRead(ctx)
+	}
+	if r.URL.Query().Get(models.NoticeOnlyReadQuery) != "1" {
+		// Older runners do not understand MockState.NoticeOnly and would count
+		// synthetic notice carriers as consumed mocks; suppress them unless
+		// the caller explicitly advertised support via notice_only=1.
+		ctx = models.WithSuppressNoticeOnly(ctx)
 	}
 	consumedMocks, err := a.svc.GetConsumedMocks(ctx)
 	if err != nil {
@@ -147,15 +173,19 @@ func headerSafe(s string) string {
 // agent.Service interface stays unchanged.
 func (a *Agent) BeginTestErrorCapture(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
+	ctx := r.Context()
+	if tok := r.Header.Get(models.CaptureWindowTokenHeader); tok != "" {
+		ctx = models.WithCaptureWindowToken(ctx, tok)
+	}
 	var err error
 	if c, ok := a.svc.(interface {
 		ContinueTestErrorCapture(context.Context) error
 	}); ok && r.URL.Query().Get("carry") == "1" {
-		err = c.ContinueTestErrorCapture(r.Context())
+		err = c.ContinueTestErrorCapture(ctx)
 	} else if b, ok := a.svc.(interface {
 		BeginTestErrorCapture(context.Context) error
 	}); ok {
-		err = b.BeginTestErrorCapture(r.Context())
+		err = b.BeginTestErrorCapture(ctx)
 	}
 	if err != nil {
 		respondAgent(w, r, http.StatusInternalServerError, err)
@@ -182,22 +212,193 @@ func (a *Agent) CloseActiveTestWindow(w http.ResponseWriter, r *http.Request) {
 	render.JSON(w, r, map[string]string{"status": "ok"})
 }
 
+// ReleaseExactTest releases a test view held in pre-send mode once keploy test
+// is ready to send the test's request, reclaiming any owned recording taken
+// strictly before not_before_ns.
+func (a *Agent) ReleaseExactTest(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	var notBefore time.Time
+	if raw := strings.TrimSpace(r.URL.Query().Get("not_before_ns")); raw != "" {
+		if ns, err := strconv.ParseInt(raw, 10, 64); err == nil && ns > 0 {
+			notBefore = time.Unix(0, ns).UTC()
+		}
+	}
+	if rel, ok := a.svc.(interface {
+		ReleaseExactTest(context.Context, string, time.Time) error
+	}); ok {
+		if err := rel.ReleaseExactTest(r.Context(), r.URL.Query().Get("test"), notBefore); err != nil {
+			respondAgent(w, r, http.StatusInternalServerError, err)
+			return
+		}
+	}
+	if bootID := models.HostBootID(); bootID != "" {
+		w.Header().Set(models.AgentBootIDHeader, bootID)
+	}
+	render.Status(r, http.StatusOK)
+	render.JSON(w, r, map[string]string{"status": "ok"})
+}
+
+// storeMocksZstdCache reuses up to 2 streaming zstd decoders across
+// /storemocks and /storemocks/batch HTTP requests without being wiped by
+// mid-upload GC cycles (~540 MB fewer allocs over 60 batches). Idle decoders
+// are released immediately on StoreMocksCommit and also via a 2-second idle
+// timer so zero memory is retained after mock loading completes.
+const (
+	storeMocksZstdCacheCap      = 2
+	storeMocksZstdCacheIdleTime = 2 * time.Second
+)
+
+type zstdDecoderCache struct {
+	mu    sync.Mutex
+	idle  []*zstd.Decoder
+	timer *time.Timer
+	gen   uint64
+}
+
+var storeMocksZstdCache zstdDecoderCache
+
+func (c *zstdDecoderCache) get(r io.Reader) (*zstd.Decoder, error) {
+	c.mu.Lock()
+	var zr *zstd.Decoder
+	if n := len(c.idle); n > 0 {
+		zr = c.idle[n-1]
+		c.idle[n-1] = nil
+		c.idle = c.idle[:n-1]
+		if len(c.idle) == 0 && c.timer != nil {
+			c.timer.Stop()
+			c.timer = nil
+		}
+	}
+	c.mu.Unlock()
+
+	if zr != nil {
+		if err := zr.Reset(r); err == nil {
+			return zr, nil
+		}
+		zr.Close()
+	}
+	zr, err := zstd.NewReader(r,
+		zstd.WithDecoderConcurrency(1),
+		zstd.WithDecoderMaxWindow(models.MockStreamZstdWindow))
+	if err != nil {
+		return nil, fmt.Errorf("storemocks: start the zstd decoder: %w", err)
+	}
+	return zr, nil
+}
+
+func (c *zstdDecoderCache) put(zr *zstd.Decoder) {
+	if zr == nil {
+		return
+	}
+	if err := zr.Reset(nil); err != nil {
+		zr.Close()
+		return
+	}
+	c.mu.Lock()
+	if len(c.idle) >= storeMocksZstdCacheCap {
+		c.mu.Unlock()
+		zr.Close()
+		return
+	}
+	c.idle = append(c.idle, zr)
+	c.gen++
+	gen := c.gen
+	if c.timer != nil {
+		c.timer.Stop()
+	}
+	c.timer = time.AfterFunc(storeMocksZstdCacheIdleTime, func() {
+		c.reapIfGen(gen)
+	})
+	c.mu.Unlock()
+}
+
+func (c *zstdDecoderCache) reapIfGen(gen uint64) {
+	c.mu.Lock()
+	if c.gen != gen {
+		c.mu.Unlock()
+		return
+	}
+	drop := c.idle
+	c.idle = nil
+	c.timer = nil
+	c.mu.Unlock()
+	for _, zr := range drop {
+		if zr != nil {
+			zr.Close()
+		}
+	}
+}
+
+// releaseStoreMocksZstdDecoders closes and drops all idle zstd decoders
+// immediately (called on StoreMocksCommit so zero decoder buffers remain live
+// once mock loading finishes).
+func releaseStoreMocksZstdDecoders() {
+	storeMocksZstdCache.mu.Lock()
+	drop := storeMocksZstdCache.idle
+	storeMocksZstdCache.idle = nil
+	storeMocksZstdCache.gen++
+	if storeMocksZstdCache.timer != nil {
+		storeMocksZstdCache.timer.Stop()
+		storeMocksZstdCache.timer = nil
+	}
+	storeMocksZstdCache.mu.Unlock()
+	for _, zr := range drop {
+		if zr != nil {
+			zr.Close()
+		}
+	}
+}
+
+type pooledZstdReadCloser struct {
+	dec     *zstd.Decoder
+	readErr bool
+	closed  bool
+}
+
+func (p *pooledZstdReadCloser) Read(b []byte) (int, error) {
+	if p.closed || p.dec == nil {
+		return 0, io.ErrClosedPipe
+	}
+	n, err := p.dec.Read(b)
+	if err != nil && !errors.Is(err, io.EOF) {
+		p.readErr = true
+	}
+	return n, err
+}
+
+func (p *pooledZstdReadCloser) Close() error {
+	if p.closed {
+		return nil
+	}
+	p.closed = true
+	dec := p.dec
+	p.dec = nil
+	if dec == nil {
+		return nil
+	}
+	if !p.readErr {
+		storeMocksZstdCache.put(dec)
+		return nil
+	}
+	dec.Close()
+	return nil
+}
+
 // storeMocksBody is a /storemocks body with its Content-Encoding undone: the
-// body itself when there is none, a streaming zstd reader for "zstd". Any other
-// encoding is an error, since reading it as gob would only fail later and less
-// clearly. Close releases the zstd reader; it does not close the request body.
+// body itself when there is none, a cached streaming zstd reader for "zstd".
+// Any other encoding is an error, since reading it as gob would only fail
+// later and less clearly. Close returns the zstd decoder to the bounded cache
+// (after detaching r.Body) or closes it on read error; it does not close r.Body.
 func storeMocksBody(r *http.Request) (io.ReadCloser, error) {
 	switch enc := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding"))); enc {
 	case "", "identity":
 		return io.NopCloser(r.Body), nil
 	case models.MockStreamEncodingZstd:
-		zr, err := zstd.NewReader(r.Body,
-			zstd.WithDecoderConcurrency(1),
-			zstd.WithDecoderMaxWindow(models.MockStreamZstdWindow))
+		zr, err := storeMocksZstdCache.get(r.Body)
 		if err != nil {
-			return nil, fmt.Errorf("storemocks: start the zstd decoder: %w", err)
+			return nil, err
 		}
-		return zr.IOReadCloser(), nil
+		return &pooledZstdReadCloser{dec: zr}, nil
 	default:
 		return nil, fmt.Errorf("storemocks: unsupported Content-Encoding %q; this agent accepts %q or none", enc, models.MockStreamEncodingZstd)
 	}
@@ -259,8 +460,11 @@ func (a *Agent) StoreMocks(w http.ResponseWriter, r *http.Request) {
 	// Under the proven switch, an agent that serves a test the recordings it
 	// shares with the tests that ran beside it says so (a header, which a
 	// client that predates it never reads): the client sends them only then.
-	if s, ok := a.svc.(interface{ ServesExactConcurrent() bool }); ok && provenswitch.On() && s.ServesExactConcurrent() {
+	if s, ok := a.svc.(interface{ ServesExactConcurrent() bool }); ok && provenswitch.ExactMatching() && s.ServesExactConcurrent() {
 		w.Header().Set(models.ExactConcurrentHeader, models.ExactConcurrentServes)
+	}
+	if provenswitch.ExactMatching() {
+		w.Header().Set(models.ExactServingAckHeader, models.ExactServingAckV1)
 	}
 	w.WriteHeader(http.StatusOK)
 	_ = gob.NewEncoder(w).Encode(models.AgentResp{IsSuccess: true})
@@ -289,7 +493,7 @@ func (a *Agent) UpdateMockParams(w http.ResponseWriter, r *http.Request) {
 
 	// A test set's staging and exact serving's pool call begin no test
 	// (BeginsTestVariables below): values they gave would be bound nowhere.
-	if provenswitch.On() && !updateParamsReq.FilterParams.BeginsTestVariables() && len(updateParamsReq.FilterParams.Variables) > 0 {
+	if provenswitch.ExactMatching() && !updateParamsReq.FilterParams.BeginsTestVariables() && len(updateParamsReq.FilterParams.Variables) > 0 {
 		respondAgent(w, r, http.StatusUnprocessableEntity, errors.New("a filter that stages a test set or serves the pool between test cases begins no test, and gives no values to bind"))
 		return
 	}
@@ -332,7 +536,7 @@ func (a *Agent) UpdateMockParams(w http.ResponseWriter, r *http.Request) {
 	// set's variables began at its Mock, and what its start-up binds after
 	// the staging is the run's, which every test of the set reads
 	// (MockFilterParams.BeginsTestVariables).
-	opens := provenswitch.On() && updateParamsReq.FilterParams.BeginsTestVariables()
+	opens := provenswitch.ExactMatching() && updateParamsReq.FilterParams.BeginsTestVariables()
 	opener, oneStep := a.svc.(testCaseOpener)
 	if opens && !oneStep {
 		// An agent that cannot open a test case in one step opens none whose
@@ -403,7 +607,10 @@ func (a *Agent) UpdateMockParams(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set(models.AbsentPropagatedHeadersAckHeader, models.AbsentPropagatedHeadersAckApplied)
 	w.Header().Set(models.AbsentHeaderNamesAckHeader, models.AbsentHeaderNamesAckV1)
 	w.Header().Set(models.TolerateAbsentHeaderKeysAckHeader, models.TolerateAbsentHeaderKeysAckV1)
-	respondAgent(w, r, http.StatusOK, nil)
+	if provenswitch.ExactMatching() && updateParamsReq.FilterParams.Exact != nil {
+		w.Header().Set(models.ExactServingAckHeader, models.ExactServingAckV1)
+	}
+	respondAgentAt(w, r, http.StatusOK, nil, start)
 }
 
 // mockWindowSayer says how the agent serves a call's window
@@ -468,7 +675,7 @@ func refuseOpen(w http.ResponseWriter, r *http.Request, logger *zap.Logger, err 
 // before the switch existed).
 func (a *Agent) HandleTestVariables(w http.ResponseWriter, r *http.Request) {
 	s, ok := a.svc.(testVariables)
-	if !provenswitch.On() || !ok {
+	if !provenswitch.ExactMatching() || !ok {
 		http.NotFound(w, r)
 		return
 	}

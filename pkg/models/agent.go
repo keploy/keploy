@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -721,6 +723,17 @@ var ErrNoMappingStream = errors.New("this keploy agent has no mapping stream")
 // tests run (one that predates POST /agent/replay/gate).
 var ErrScopeGateUnsupported = errors.New("agent cannot gate which tests run")
 
+// ColdCacheNotice describes one once-per-set cold-cache READ fallback
+// answered from a start-up, between-test, or other-test recording.
+type ColdCacheNotice struct {
+	Kind        Kind   `json:"kind"`
+	CallShape   string `json:"callShape"`
+	OwnerTest   string `json:"ownerTest,omitempty"`
+	ServingTest string `json:"servingTest,omitempty"`
+	MockName    string `json:"mockName,omitempty"`
+	Message     string `json:"message"`
+}
+
 // MockStats is the body of GET /agent/mock/stats — a non-draining snapshot of
 // the mock session for the runner or the CLI end-of-run summary.
 type MockStats struct {
@@ -749,6 +762,25 @@ type MockStats struct {
 	// tests the series' last-placed recording answered past the series'
 	// recorded count. A series with none is left out.
 	SeriesRepeats map[string]int64 `json:"seriesRepeats,omitempty"`
+	// ColdCacheCounted says this agent tracks cold-cache READ fallback
+	// recordings and populates ColdCacheServed and ColdCacheNotices.
+	ColdCacheCounted bool `json:"coldCacheCounted,omitempty"`
+	// ColdCacheError is non-empty when an agent that tracks cold-cache READs
+	// could not read them from its proxy (for example, no active mock manager).
+	// Empty when read cleanly or on an older agent without cold-cache tracking.
+	ColdCacheError string `json:"coldCacheError,omitempty"`
+	// ColdCacheServed lists every recording name that answered a cold-cache
+	// READ in the current set (unbounded by any notice cap, never counted as
+	// consumed). --remove-unused-mocks retains every name listed here.
+	ColdCacheServed []string `json:"coldCacheServed,omitempty"`
+	// ColdCacheNotices lists the deduplicated cold-cache READ notices for the
+	// current set's report and console output.
+	ColdCacheNotices []ColdCacheNotice `json:"coldCacheNotices,omitempty"`
+	// ColdCacheCrossTest lists per-test cross-test cold-cache READ hits
+	// (ServingTest != OwnerTest, excluding startup and between-tests
+	// recordings) so replay hooks can refuse noise learning when an own
+	// recording of the same kind and call shape stayed unused.
+	ColdCacheCrossTest []ColdCacheNotice `json:"coldCacheCrossTest,omitempty"`
 }
 
 type SetMocksReq struct {
@@ -867,6 +899,11 @@ type MockFilterParams struct {
 	// only the reusable tier. Without it an empty mapping means "none
 	// supplied", which leaves the whole pool armed.
 	ExactMapping bool `json:"exactMapping,omitempty"`
+	// ExactMatching arms strict exact matching on the proxy's mock store
+	// without installing a single-worker exactView, so keploy mock replay
+	// enforces strict matching across all parsers while keeping its own
+	// pool, scope, and parallel-worker lifecycle intact.
+	ExactMatching bool `json:"exactMatching,omitempty"`
 	// FirstRecordedTestStart is the request time of the EARLIEST RECORDED test
 	// in the set being staged, which the replayer knows because it loads test
 	// cases sorted by request timestamp. The agent seeds the manager's
@@ -911,6 +948,13 @@ type MockFilterParams struct {
 	// explicit mappings.yaml exists (even with empty worker:/startup:) or
 	// under an exact plan, so explicit files are never overridden.
 	DeriveBackgroundFromWindows bool `json:"deriveBackgroundFromWindows,omitempty"`
+	// AppendDerivedBackground, when true alongside DeriveBackgroundFromWindows
+	// and non-empty BackgroundMocks (outside ExactStaging), tells the agent to
+	// keep the explicit BackgroundMocks entries and append capped outside-window
+	// derived background recordings (up to the derived entry/byte caps). Used
+	// for source: keploy-test mappings so hand/curated worker entries stay
+	// explicit while outside-window recordings stay bounded.
+	AppendDerivedBackground bool `json:"appendDerivedBackground,omitempty"`
 	// StartupMocks names, of BackgroundMocks, the set's plain startup:
 	// mocks (BackgroundRecording.Startup): made before the first test and
 	// covered by no declared rule. Under the proven switch alone: keploy
@@ -1005,6 +1049,13 @@ type MockFilterParams struct {
 	// agent) as a request it could not read, and refuses every value that
 	// changed in the test.
 	TestRequest *TestRequest `json:"testRequest,omitempty"`
+
+	// OpenTestRequest carries the open test case's inbound request (recorded
+	// and as sent) for exact-mode origin indexing whenever keploy test opens a
+	// test case outside the learning round (when TestRequest is nil). Older
+	// agents ignore this omitempty field cleanly without altering
+	// BeginsTestVariables or TestRequestReadHeader accounting.
+	OpenTestRequest *TestRequest `json:"openTestRequest,omitempty"`
 
 	// LearnEnded is set, in record's full round (the learn step's round,
 	// under the proven switch), on every filter of a test set's cycle after
@@ -1145,6 +1196,16 @@ type ExactServing struct {
 	// (its mapping). Without Stage, an empty Test serves the pool again.
 	Test  string   `json:"test,omitempty"`
 	Owned []string `json:"owned,omitempty"`
+	// PreSend, when set on a test-opening call (Test != ""), installs Test's
+	// view in a pre-send state until keploy test calls ReleaseExactTest right
+	// before sending Test's request. While held (or for any call whose arrival
+	// is proven before ReleaseExactTest's NotBefore), calls are served from
+	// the ended test's leftovers and the pool rather than Test's own
+	// recordings, and unmatched calls are reported as between-tests.
+	// PreSendKeep lists optional in-flight background recording names that may
+	// remain answerable in the pre-send pool. An older agent ignores both.
+	PreSend     bool     `json:"pre_send,omitempty"`
+	PreSendKeep []string `json:"pre_send_keep,omitempty"`
 	// Ahead is, on a call that serves the pool (no Test), the mocks of the
 	// next test case's mapping that were in flight when it began: recorded
 	// in the gap before its window, answered once it had begun
@@ -1152,6 +1213,13 @@ type ExactServing struct {
 	// each at most once, as that test case's own: one answered then counts
 	// as answered when it opens. An agent that predates it ignores it.
 	Ahead []string `json:"ahead,omitempty"`
+	// Trailing is, on a call that serves the pool (no Test), the eligible
+	// unused recording names of the test case that just ended, kept strictly
+	// separate from Ahead so parsers never expose ended-test recordings to
+	// mark-based or single-slot fallback. Each answers at most once in the
+	// gap (or pre-send pool) via exactClaims and is never carried into the
+	// next test.
+	Trailing []string `json:"trailing,omitempty"`
 	// Worker is, on the staging call, the set's worker scope
 	// (Mapping.Worker): the mocks no test case owns, each with its place
 	// (MockEntry.Place). The agent stages them with the pool, and each
@@ -1206,6 +1274,17 @@ type ExactServing struct {
 	// (replay.RegisterS12Serving); empty for today's. An agent that predates
 	// it ignores it, and serves by today's rules: never looser.
 	Background string `json:"background,omitempty"`
+	// Owners maps each test-owned recording name to its owning test case ID on
+	// the staging call. Absent on staging calls from older strict replayers,
+	// in which case ColdCacheReadPool returns ok=false (fail-closed).
+	Owners map[string]string `json:"owners,omitempty"`
+	// OwnersFromMappingFile reports whether Owners came from an explicit
+	// mappings.yaml file rather than window-derived ownership.
+	OwnersFromMappingFile bool `json:"ownersFromMappingFile,omitempty"`
+	// OwnerOrder lists all test case IDs of the set in recorded order on the
+	// staging call (even when Order is omitted because no worker-scope mock
+	// carries a Place).
+	OwnerOrder []string `json:"ownerOrder,omitempty"`
 }
 
 // ExactConcurrentHeader is the /storemocks response header in which an agent
@@ -1409,6 +1488,34 @@ const (
 	TolerateAbsentHeaderKeysAckV1     = "v1"
 )
 
+// ExactServingAckHeader is the response header by which an agent advertises on
+// /agent/health (and acknowledges on /agent/updatemockparams) that it runs
+// exact mock serving. Older agents (<= v3.13.23) omit this header; clients
+// probe /agent/health once per test set and run the entire set on the released
+// legacy path when it is absent.
+const (
+	ExactServingAckHeader = "X-Keploy-Exact-Serving"
+	ExactServingAckV1     = "exact"
+)
+
+// IsExactServingAck reports whether an X-Keploy-Exact-Serving header value
+// advertises exact mock serving.
+func IsExactServingAck(v string) bool {
+	return strings.TrimSpace(v) == ExactServingAckV1
+}
+
+// ErrExactServingAgentReplaced is returned when an agent that had previously
+// advertised exact serving responds to an exact-serving /updatemockparams
+// request without ExactServingAckHeader (indicating it was replaced mid-set
+// by an older agent).
+var ErrExactServingAgentReplaced = errors.New("keploy-agent was replaced mid-set by an older agent that does not advertise exact serving")
+
+// ErrExactServingAgentMismatch is returned when a test set fell back to the
+// released legacy path because /agent/health omitted ExactServingAckHeader,
+// but a later StoreMocks response from the same agent advertised exact serving
+// (e.g. a proxy stripped the header on /health or a newer agent answered).
+var ErrExactServingAgentMismatch = errors.New("keploy-agent advertised exact serving on StoreMocks after /agent/health omitted it; refusing to continue leniently")
+
 // ExcusedAbsentHeadersResp is the response body of
 // GET /agent/excusedabsentheaders.
 type ExcusedAbsentHeadersResp struct {
@@ -1437,6 +1544,37 @@ const (
 // does not send it, every agent released before it among them, is named as
 // one that did not say its version.
 const AgentVersionHeader = "X-Keploy-Agent-Version"
+
+// AgentClockHeader is the response header in which an agent stamps its own
+// wall-clock timestamp in Unix nanoseconds so a remote client can translate
+// local response-receipt timestamps onto the agent's clock without cross-host
+// clock skew.
+const AgentClockHeader = "X-Keploy-Agent-Clock-Ns"
+
+// AgentBootIDHeader is the response header in which an agent stamps its host
+// kernel boot ID (/proc/sys/kernel/random/boot_id on Linux) so a client on the
+// same host knows both processes read the exact same clock (zero offset, zero
+// uncertainty) without guessing from a small RTT.
+const AgentBootIDHeader = "X-Keploy-Agent-Boot-Id"
+
+var (
+	hostBootIDOnce sync.Once
+	hostBootIDVal  string
+)
+
+// HostBootID returns the host kernel boot identifier from
+// /proc/sys/kernel/random/boot_id when readable, or "" otherwise. Two
+// processes reporting the same non-empty boot ID run on the same kernel and
+// therefore share the exact same clock.
+func HostBootID() string {
+	hostBootIDOnce.Do(func() {
+		b, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+		if err == nil {
+			hostBootIDVal = strings.TrimSpace(string(b))
+		}
+	})
+	return hostBootIDVal
+}
 
 // UnmatchedCallsUnreadHeader is the /mockerrors response header in which an
 // agent says the list in the body is incomplete (ErrUnmatchedCallsUnread), with

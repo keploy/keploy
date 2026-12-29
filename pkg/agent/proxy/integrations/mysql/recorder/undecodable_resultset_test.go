@@ -258,28 +258,36 @@ func preparedFirst(t *testing.T, h *v2Harness, at func() time.Time) {
 // push, then a close. It returns RecordV2's error and every mock emitted.
 func runRecordV2(t *testing.T, push func(h *v2Harness, at func() time.Time)) ([]*models.Mock, *orphanSpans, error) {
 	t.Helper()
+	return recordConnection(t, func(h *v2Harness, at func() time.Time) {
+		greetingBuf := cannedHandshakeV10(t)
+		greeting, err := connphase.DecodeHandshakeV10(context.Background(), zap.NewNop(), greetingBuf[4:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The canned greeting does not offer CLIENT_DEPRECATE_EOF: EOF framing.
+		h.pushDest(greetingBuf, at())
+		h.pushClient(cannedHandshakeResponse41(t, 1, false), at())
+		h.pushDest(cannedOK(t, 2, greeting.CapabilityFlags), at())
+		push(h, at)
+	})
+}
+
+// recordConnection is runRecordV2 of a connection push pushes whole, its
+// handshake too.
+func recordConnection(t *testing.T, push func(h *v2Harness, at func() time.Time)) ([]*models.Mock, *orphanSpans, error) {
+	t.Helper()
 	h := newV2Harness(t)
 	leftOut := &orphanSpans{}
 	h.sess.Orphans = leftOut
 	base := time.Date(2026, 9, 30, 12, 0, 0, 0, time.UTC)
 	tick := 0
 	at := func() time.Time { tick++; return base.Add(time.Duration(tick) * time.Millisecond) }
-
-	greetingBuf := cannedHandshakeV10(t)
-	greeting, err := connphase.DecodeHandshakeV10(context.Background(), zap.NewNop(), greetingBuf[4:])
-	if err != nil {
-		t.Fatal(err)
-	}
-	// The canned greeting does not offer CLIENT_DEPRECATE_EOF: EOF framing.
-	h.pushDest(greetingBuf, at())
-	h.pushClient(cannedHandshakeResponse41(t, 1, false), at())
-	h.pushDest(cannedOK(t, 2, greeting.CapabilityFlags), at())
 	push(h, at)
 	h.closeStreams()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	err = recordV2NoPanic(t, ctx, h.logger, h.sess)
+	err := recordV2NoPanic(t, ctx, h.logger, h.sess)
 	var got []*models.Mock
 	for {
 		select {

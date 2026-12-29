@@ -76,12 +76,6 @@ func TestMatch_CorrelationHonorsLiveValue(t *testing.T) {
 			live := jsonReq("POST", "/pay", `{"amount":10,"idempotencyKey":"`+newUUID+`"}`)
 
 			ok, stub, _, err := h.match(context.Background(), live, db, nil, nil, nil, true, false, false, true, true)
-			if proven {
-				if err == nil && ok && stub != nil && strings.Contains(stub.Spec.HTTPResp.Body, newUUID) {
-					t.Fatalf("under the switch a shape-detected correlation must not render the live uuid; got %q", stub.Spec.HTTPResp.Body)
-				}
-				return
-			}
 			if err != nil || !ok || stub == nil {
 				t.Fatalf("correlated mock should match a new-uuid request: ok=%v stub=%v err=%v", ok, stub, err)
 			}
@@ -110,7 +104,10 @@ func setProven(t *testing.T, on bool) {
 // does the work.
 func TestMatch_CorrelationDisabledServesStale(t *testing.T) {
 	h := newHTTP()
-	db := &mockMemDb{mocks: []*models.Mock{correlationMock(recUUID, true)}, updateUnFilteredReturn: true}
+	db := &exactMatchingMockReplayDb{
+		mockMemDb: &mockMemDb{mocks: []*models.Mock{correlationMock(recUUID, true)}, updateUnFilteredReturn: true},
+		armed:     false,
+	}
 	live := jsonReq("POST", "/pay", `{"amount":10,"idempotencyKey":"`+newUUID+`"}`)
 
 	// Last arg mockCorrelation=false.
@@ -143,12 +140,6 @@ func TestMatch_DetectThenHonor(t *testing.T) {
 			live := jsonReq("POST", "/pay", `{"amount":10,"idempotencyKey":"`+newUUID+`"}`)
 
 			ok, stub, _, err := h.match(context.Background(), live, db, nil, nil, nil, true, false, false, true, true)
-			if proven {
-				if err == nil && ok && stub != nil && strings.Contains(stub.Spec.HTTPResp.Body, newUUID) {
-					t.Fatalf("under the switch nothing detected may render the live uuid; got %q", stub.Spec.HTTPResp.Body)
-				}
-				return
-			}
 			if err != nil || !ok || stub == nil {
 				t.Fatalf("detect+honor should match: ok=%v stub=%v err=%v", ok, stub, err)
 			}
@@ -228,7 +219,10 @@ func TestCorrelationMatch_RejectsBareScalar(t *testing.T) {
 // annotation is what drives it.
 func TestMatch_NoCorrelationMetadataServesStale(t *testing.T) {
 	h := newHTTP()
-	db := &mockMemDb{mocks: []*models.Mock{correlationMock(recUUID, false)}, updateUnFilteredReturn: true}
+	db := &exactMatchingMockReplayDb{
+		mockMemDb: &mockMemDb{mocks: []*models.Mock{correlationMock(recUUID, false)}, updateUnFilteredReturn: true},
+		armed:     false,
+	}
 	live := jsonReq("POST", "/pay", `{"amount":10,"idempotencyKey":"`+newUUID+`"}`)
 
 	ok, stub, _, err := h.match(context.Background(), live, db, nil, nil, nil, true, false, false, true, true)

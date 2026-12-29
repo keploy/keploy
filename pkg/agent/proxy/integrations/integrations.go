@@ -418,11 +418,16 @@ type SequenceView struct {
 	// in them.
 	Worker func(*models.Mock) bool
 	// Between is, with Worker, the worker scope's stateful cursor in the
-	// test windows: one sequence across the windows of the staging. The
-	// calls between tests never advance it (they walk the last pool view's
-	// cursor), so a window's answers never depend on how many calls landed
-	// between tests.
+	// test windows: one sequence across the windows of the staging, seeded
+	// from what calls before the first test used while the app started. Calls
+	// between tests after the first test never advance it (they walk the pool
+	// view's cursor), so a window's answers never depend on how many calls
+	// landed between tests.
 	Between MockCursor
+	// WorkerBand is true when a band walk is resolving start-up or worker
+	// recordings inside a test window, enabling shared wrap-around ordering
+	// when all recordings have already been used in the run.
+	WorkerBand bool
 	// Declared reports whether a data-plane recording is one a keploy.yaml
 	// sessionCalls entry serves to every test: a recording of the view's pool
 	// slice (a pool view's own; in a test, the one served before it opened),
@@ -639,6 +644,33 @@ func ConsumedInCallView(db MockMemDb) ([]*models.Mock, bool) {
 	return answered, true
 }
 
+// ExactConsumedSinceReader is an optional extension of ExactConsumedReader
+// that returns only the open test's answered mocks starting at index from,
+// together with the view's monotonic generation and current total length.
+// ok is false when per-call filtering applies and callers should fall back
+// to ConsumedInCallView.
+type ExactConsumedSinceReader interface {
+	ConsumedTestMocksSince(from int) (viewGen uint64, total int, delta []*models.Mock, ok bool)
+}
+
+// ConsumedInCallViewSince reads only the newly answered test mocks starting
+// at from when db implements ExactConsumedSinceReader and supports incremental
+// reads. oneView is false when the call's view moved.
+func ConsumedInCallViewSince(db MockMemDb, from int) (viewGen uint64, total int, delta []*models.Mock, oneView bool, supported bool) {
+	sr, ok := db.(ExactConsumedSinceReader)
+	if !ok {
+		return 0, 0, nil, true, false
+	}
+	gen, tot, d, incOK := sr.ConsumedTestMocksSince(from)
+	if CallViewMoved(db) {
+		return 0, 0, nil, false, true
+	}
+	if !incOK {
+		return 0, 0, nil, true, false
+	}
+	return gen, tot, d, true, true
+}
+
 // ExactSkippedReadsReader is an optional MockMemDb extension of a store that
 // serves each test its own mocks exactly (the proven switch).
 // SkippedReadsAnswered returns the reads of tests the replay's gate skips
@@ -794,6 +826,14 @@ type StagedFinder interface {
 	FindStagedNotOwned(kind models.Kind, call CallRound, match func(*models.Mock) bool) (name string, restaged bool)
 }
 
+// StagedGenericPerTestDigestChecker is an optional fast pre-filter on a
+// StagedFinder that reports whether any staged per-test Generic mock in call's
+// staging has concatenated raw request bytes matching digest. When known is
+// false, callers fall back to FindStagedNotOwned.
+type StagedGenericPerTestDigestChecker interface {
+	HasStagedGenericPerTestDigest(call CallRound, digest [32]byte) (present, known, restaged bool)
+}
+
 // StagedKeyFinder is StagedFinder that also looks, when what is staged holds
 // no recording match accepts, in the recordings of kind the store keeps on
 // disk indexed under any of keys (models.RequestKeys): a test's own are
@@ -804,6 +844,28 @@ type StagedFinder interface {
 type StagedKeyFinder interface {
 	StagedFinder
 	FindStagedNotOwnedByKeys(kind models.Kind, call CallRound, keys []string, match func(*models.Mock) bool) (name string, restaged bool)
+}
+
+// OutsideOwnExactFinder searches the staged test set (resident trees and
+// streaming on-disk recordings) for an exact or clock-moved counterpart of a
+// refused in-test call outside the open test's own recordings, restricted
+// strictly to recordings belonging to NO test (pool/unowned/background) or to
+// a test that has already begun (BegunOwnerReader) -- never an unstarted test
+// and never an owned recording of the open test. Read-only: consumes nothing.
+type OutsideOwnExactFinder interface {
+	FindOutsideOwnExact(kind models.Kind, call CallRound, match func(*models.Mock) bool) (name string, restaged bool)
+}
+
+// FindOutsideOwnExact forwards to db's OutsideOwnExactFinder when supported;
+// returns ("", false) when db does not implement it.
+func FindOutsideOwnExact(db MockMemDb, kind models.Kind, call CallRound, match func(*models.Mock) bool) (name string, restaged bool) {
+	if db == nil || match == nil {
+		return "", false
+	}
+	if f, ok := db.(OutsideOwnExactFinder); ok {
+		return f.FindOutsideOwnExact(kind, call, match)
+	}
+	return "", false
 }
 
 // CallRound is where a call's first read of the store found it made: the
@@ -865,7 +927,21 @@ type CallRound struct {
 	// read was made in (InVariableScope), scoped whether the store keeps one.
 	scope  uint64
 	scoped bool
+	// at is when the call was marked at arrival (WithAt), so misses carry
+	// the time the call was made rather than when the miss was decided.
+	at time.Time
 }
+
+// WithAt records the instant the call was marked at arrival so a miss report
+// carries the time of the call rather than the time of the decision.
+func (c CallRound) WithAt(at time.Time) CallRound {
+	c.at = at
+	return c
+}
+
+// At is the instant the call was marked (WithAt), or the zero time when none
+// was recorded.
+func (c CallRound) At() time.Time { return c.at }
 
 // InVariableScope is c, of a read made in a view served while the variable
 // scope numbered scope was in force (variables.Table.InScope): a test's
@@ -1168,6 +1244,13 @@ func StampMark(r *models.MockMismatchReport, call CallRound) {
 	r.MarkedTest = call.Test()
 	r.MarkReads = call.Reads()
 	r.MarkedBeforeFirstTest = call.BeforeFirstTest()
+	// Always prefer the call-arrival timestamp from CallRound over the
+	// decision-time timestamp pre-populated by mismatch.NewReport or parsers,
+	// and mark ArrivalAt so replay classification only trusts proven arrival times.
+	if !call.At().IsZero() {
+		r.At = call.At()
+		r.ArrivalAt = true
+	}
 }
 
 // MarkCallRound is mockDb's CallRound now (StagedFinder.MarkCallRound): the
@@ -1436,6 +1519,29 @@ func BackgroundRecordingsAt(db MockMemDb, call CallRound, kind models.Kind) []mo
 		return r.BackgroundRecordingsIn(call, kind)
 	}
 	return BackgroundRecordingsOf(db, kind)
+}
+
+// RoundKeyedBackgroundReader is an optional MockMemDb capability that streams
+// off-heap background recordings of kind matching window/request keys (or all
+// off-heap background recordings of kind when keys is empty) in bounded chunks
+// for the set call was marked in when ExactPoolWindow omits large optional
+// key-paged gap pools from the in-memory background slice.
+type RoundKeyedBackgroundReader interface {
+	StreamBackgroundRecordingsForKeysIn(ctx context.Context, call CallRound, kind models.Kind, keys []string, chunkSize int, visit func([]models.BackgroundRecording) bool)
+}
+
+// StreamBackgroundRecordingsForKeysAt streams off-heap background recordings
+// of kind matching keys (or all off-heap background recordings of kind when
+// keys is empty) in bounded chunks for the set call was marked in. Stops when
+// ctx is cancelled or visit returns false. Does nothing when db does not
+// implement RoundKeyedBackgroundReader or has no active off-heap pool window.
+func StreamBackgroundRecordingsForKeysAt(ctx context.Context, db MockMemDb, call CallRound, kind models.Kind, keys []string, chunkSize int, visit func([]models.BackgroundRecording) bool) {
+	if visit == nil || (ctx != nil && ctx.Err() != nil) {
+		return
+	}
+	if r, ok := db.(RoundKeyedBackgroundReader); ok {
+		r.StreamBackgroundRecordingsForKeysIn(ctx, call, kind, keys, chunkSize, visit)
+	}
 }
 
 // BoundValues is what a set's test variables had bound, as a background

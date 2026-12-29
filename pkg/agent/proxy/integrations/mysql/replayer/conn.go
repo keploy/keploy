@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	mysqlUtils "go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/utils"
@@ -50,6 +51,22 @@ func simulateInitialHandshake(ctx context.Context, logger *zap.Logger, clientCon
 	// holding a greeting further in, or a greeting and nothing more (a
 	// connection that closed once greeted), was chosen before and then
 	// never served, ahead of a mock that could have been.
+	copied := false
+	for i, m := range mocks {
+		if m != nil && m.HasSpilledResponse() {
+			hm, herr := ensureMySQLMockHydrated(m)
+			if herr != nil {
+				return handshakeRes{}, herr
+			}
+			if !copied {
+				cp := make([]*models.Mock, len(mocks))
+				copy(cp, mocks)
+				mocks = cp
+				copied = true
+			}
+			mocks[i] = hm
+		}
+	}
 	isHandshakeMock := func(m *models.Mock) bool {
 		if m == nil || len(m.Spec.MySQLResponses) == 0 || m.Spec.MySQLResponses[0].Header == nil {
 			return false
@@ -344,6 +361,7 @@ func simulateInitialHandshake(ctx context.Context, logger *zap.Logger, clientCon
 	// 0 lets in, for the dialled server; 1 refuses, for it; 2 lets in,
 	// another server; 3 refuses, another server; 4 unservable.
 	var best [5]*pick
+	var bestMasked [5]*pick
 	for i, m := range candidates {
 		// Only a mock that opens with the greeting can answer the client
 		// from here on: what follows reads the server's next packet at
@@ -356,7 +374,7 @@ func simulateInitialHandshake(ctx context.Context, logger *zap.Logger, clientCon
 			if !hr41At(m, idx) {
 				continue
 			}
-			err := matchHanshakeResponse41(ctx, logger, m.Spec.MySQLRequests[idx].PacketBundle, *pkt)
+			usedMaskedUser, err := matchHanshakeResponse41WithNoise(ctx, logger, m.Spec.MySQLRequests[idx].PacketBundle, *pkt, m.Noise)
 			if err != nil {
 				if closest == "" {
 					closest = err.Error()
@@ -376,7 +394,11 @@ func simulateInitialHandshake(ctx context.Context, logger *zap.Logger, clientCon
 					rank += 2
 				}
 			}
-			if best[rank] == nil {
+			if usedMaskedUser {
+				if bestMasked[rank] == nil {
+					bestMasked[rank] = &pick{i, idx}
+				}
+			} else if best[rank] == nil {
 				best[rank] = &pick{i, idx}
 			}
 			break
@@ -385,11 +407,104 @@ func simulateInitialHandshake(ctx context.Context, logger *zap.Logger, clientCon
 			break
 		}
 	}
+	// Prefer servable exact-username matches (0..3), then servable masked-username
+	// matches (0..3), ahead of unservable handshakes (rank 4).
 	var selected *pick
-	for _, p := range best {
-		if p != nil {
-			selected = p
+	for r := 0; r < 4; r++ {
+		if best[r] != nil {
+			selected = best[r]
 			break
+		}
+	}
+	if selected == nil {
+		for r := 0; r < 4; r++ {
+			if bestMasked[r] != nil {
+				selected = bestMasked[r]
+				break
+			}
+		}
+	}
+	if selected == nil {
+		if best[4] != nil {
+			selected = best[4]
+		} else if bestMasked[4] != nil {
+			selected = bestMasked[4]
+		}
+	}
+	if selected == nil && mysqlExactMatching(mockDb) {
+		// Rename rule (only under exact matching): if the live database or
+		// username occurs nowhere in the recorded set, treat as a rename (e.g.
+		// shop -> shop_ci, dev -> ci) and rank recordings whose name is already
+		// in use live LAST (order only, no refusal). Emit one per-set notice
+		// naming field and both names (never a password).
+		liveDB := strings.ToLower(printable(strings.TrimSpace(hr41.Database)))
+		liveUser := strings.TrimSpace(hr41.Username)
+		dbRenamed := liveDB != "" && !mysqlSetHasRecordedDB(mockDb, liveDB)
+		userRenamed := liveUser != "" && !isMaskedLoginUser(liveUser, nil) && !mysqlSetHasRecordedUser(mockDb, liveUser)
+		if dbRenamed || userRenamed {
+			var bestRename [10]*pick
+			for i, m := range candidates {
+				if !isHandshakeMock(m) {
+					continue
+				}
+				for idx := 0; idx < 2; idx++ {
+					if !hr41At(m, idx) {
+						continue
+					}
+					exp, ok := m.Spec.MySQLRequests[idx].Message.(*mysql.HandshakeResponse41Packet)
+					if !ok || exp == nil {
+						continue
+					}
+					if exp.MaxPacketSize != hr41.MaxPacketSize ||
+						exp.CharacterSet != hr41.CharacterSet ||
+						exp.Filler != hr41.Filler ||
+						!pluginEqualCompat(exp.AuthPluginName, hr41.AuthPluginName) ||
+						exp.ZstdCompressionLevel != hr41.ZstdCompressionLevel {
+						continue
+					}
+					userDiff := exp.Username != "" && exp.Username != hr41.Username && !isMaskedLoginUser(exp.Username, m.Noise)
+					dbDiff := !dbEqualCompat(exp.Database, hr41.Database)
+					if userDiff && !userRenamed {
+						continue
+					}
+					if dbDiff && !dbRenamed {
+						continue
+					}
+					rank := 4
+					if servable, refuses := servableVerdict(m, decodeCtx.UseSSL); servable {
+						rank = 0
+						if refuses {
+							rank = 1
+						}
+						if !forDest(m) {
+							rank += 2
+						}
+					}
+					// Rank recordings whose recorded DB/user is already in use live LAST.
+					recInUseLive := (dbDiff && mysqlSetIsLiveDB(mockDb, printable(exp.Database))) ||
+						(userDiff && mysqlSetIsLiveUser(mockDb, exp.Username))
+					if recInUseLive {
+						rank += 5
+					}
+					if bestRename[rank] == nil {
+						bestRename[rank] = &pick{i, idx}
+					}
+					break
+				}
+			}
+			for r := 0; r < 10; r++ {
+				if bestRename[r] != nil && r != 4 && r != 9 {
+					selected = bestRename[r]
+					break
+				}
+			}
+			if selected == nil {
+				if bestRename[4] != nil {
+					selected = bestRename[4]
+				} else if bestRename[9] != nil {
+					selected = bestRename[9]
+				}
+			}
 		}
 	}
 	selectedIdx, hrIdx := -1, -1
@@ -451,6 +566,13 @@ func simulateInitialHandshake(ctx context.Context, logger *zap.Logger, clientCon
 		return res, matchedHandshakeMiss(dst, stepHandshakeResponse, "the matched handshake mock's HandshakeResponse41 cannot be read")
 	}
 	decodeCtx.RecordedClientCaps = hrec.CapabilityFlags
+	noteMySQLLiveAuth(mockDb, printable(hr41.Database), hr41.Username)
+	if recDB, liveDB := strings.ToLower(printable(strings.TrimSpace(hrec.Database))), strings.ToLower(printable(strings.TrimSpace(hr41.Database))); recDB != "" && liveDB != "" && recDB != liveDB && !mysqlSetHasRecordedDB(mockDb, liveDB) {
+		noticeMySQLAuthRenameOnce(logger, mockDb, "database", recDB, liveDB)
+	}
+	if recUser, liveUser := strings.TrimSpace(hrec.Username), strings.TrimSpace(hr41.Username); recUser != "" && liveUser != "" && recUser != liveUser && !isMaskedLoginUser(recUser, handshakeMock.Noise) && !mysqlSetHasRecordedUser(mockDb, liveUser) {
+		noticeMySQLAuthRenameOnce(logger, mockDb, "user", recUser, liveUser)
+	}
 
 	// Get the next response in order to find the auth mechanism
 	if len(resp) < respIdx+1 {

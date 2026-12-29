@@ -112,10 +112,10 @@ func (s *givenTableSvc) SetScopeGiven(_ context.Context, g map[string][]models.G
 	return nil
 }
 
-// Under the switch the scope table carries the values each test gave when it
-// was recorded, and installs them on every push (an empty one clears the
-// last); an agent that cannot take them says so when there are any, and
-// with the switch off they are not read.
+// Under default ExactMatching (pkg/agent/routes/scope.go) the scope table
+// always carries the values each test gave when it was recorded and installs
+// them on every push (an empty one clears the last), whether KEPLOY_PROVEN is
+// "1" or unset; an agent that cannot take them says so when there are any.
 func TestScopeTableCarriesTheRecordedGivens(t *testing.T) {
 	body := `{"mappings":{"o::TestA":["mock-3"]},"pool":{},"given":{"o::TestA":[{"name":"given:app","value":"app-1","source":"a_test.go:20"}]}}`
 	post := func(a *Agent, body string) *httptest.ResponseRecorder {
@@ -139,8 +139,11 @@ func TestScopeTableCarriesTheRecordedGivens(t *testing.T) {
 	require.Equal(t, http.StatusNotImplemented, post(&Agent{logger: zap.NewNop(), svc: &poolSvc{}}, body).Code)
 	require.Equal(t, http.StatusOK, post(&Agent{logger: zap.NewNop(), svc: &poolSvc{}}, `{"mappings":{},"pool":{}}`).Code)
 
+	// With KEPLOY_PROVEN unset, provenswitch.ExactMatching() is still true by
+	// default, so HandleScopeTable still installs the recorded givens.
 	t.Setenv(provenswitch.Env, "")
 	svc = &givenTableSvc{}
 	require.Equal(t, http.StatusOK, post(&Agent{logger: zap.NewNop(), svc: svc}, body).Code)
-	require.False(t, svc.set, "off the switch the givens are not read")
+	require.True(t, svc.set, "default ExactMatching installs recorded givens with KEPLOY_PROVEN unset")
+	require.Equal(t, map[string][]models.GivenValue{"o::TestA": {{Name: "given:app", Value: "app-1", Source: "a_test.go:20"}}}, svc.given)
 }

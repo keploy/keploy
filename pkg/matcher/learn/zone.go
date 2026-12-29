@@ -1089,6 +1089,13 @@ func procZoneFrom(ctx context.Context) (ProcZone, bool) {
 	return z, ok
 }
 
+// ProcZoneOf returns the process zone carried on ctx (WithProcZone), or a
+// zero ProcZone (Loc == nil) when ctx carries none.
+func ProcZoneOf(ctx context.Context) ProcZone {
+	z, _ := procZoneFrom(ctx)
+	return z
+}
+
 // zoneFileIn is ReadZone of the zone file at name, a path in the process's
 // own view, in f's root: its bytes, read through its links there
 // (readZoneFileIn), named by the zoneinfo path its last link names, else by

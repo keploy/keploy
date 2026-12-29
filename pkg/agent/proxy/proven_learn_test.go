@@ -659,8 +659,10 @@ func TestALearnStepATraceIdNextToAFreshSpanIsRefused(t *testing.T) {
 	}
 	code, got := r3Send(t, p, mm, opts, "GET /orders/7 HTTP/1.1\r\nHost: deps.example\r\nContent-Type: application/json\r\nUber-Trace-Id: "+T2+":c7ad6b7169203332:0102030405060708:1\r\n\r\n")
 	st := r3States(mm) // GetConsumedMocks drains: read once
-	if _, noise := st["mock-b"].ReqBodyNoise["header.uber-trace-id"]; noise || code == http.StatusOK {
-		t.Fatalf("the trace id that flowed from mock-a was learned on mock-b (answered %d %s): mock-b noise %v", code, got, st["mock-b"].ReqBodyNoise)
+	// Tracing headers (non-meaning headers) are never refused under the shared
+	// HTTP header rule and must not be learned as noise onto the recording.
+	if _, noise := st["mock-b"].ReqBodyNoise["header.uber-trace-id"]; noise || code != http.StatusOK {
+		t.Fatalf("non-meaning trace header must serve without learning noise (got %d %s, mock-b noise %v)", code, got, st["mock-b"].ReqBodyNoise)
 	}
 }
 
@@ -1176,13 +1178,14 @@ func TestALearnStepRefusesAPickFromTheTestCasesRequest(t *testing.T) {
 			}
 		})
 	}
-	// With the switch off, nothing is handed.
+	// With default exact matching active, the test request is handed even when
+	// KEPLOY_PROVEN=0.
 	t.Setenv(provenswitch.Env, "0")
 	p := &Proxy{learnTracker: learn.NewTracker()}
 	p.learnTracker.Begin()
 	p.TakeTestRequest(slots)
-	if _, earlier, _, _ := p.learnTracker.Test(); len(earlier) != 0 {
-		t.Fatalf("switch off, the tracker holds %+v", earlier)
+	if _, earlier, _, _ := p.learnTracker.Test(); len(earlier) != 1 || earlier[0].Mock != "test case test-1" {
+		t.Fatalf("default exact matching with switch off, the tracker holds %+v; want test case test-1", earlier)
 	}
 }
 
@@ -1204,7 +1207,7 @@ func TestTheTestCasesRecordedBeginReachesTheLearnStepsWindow(t *testing.T) {
 		{"handed its recorded begin", "1", &models.TestRequest{Test: "test-1", RecordedAt: recBegin}, recBegin},
 		{"a request of none", "1", &models.TestRequest{Test: "test-1"}, time.Time{}},
 		{"handed none", "1", nil, time.Time{}},
-		{"the switch off", "0", &models.TestRequest{Test: "test-1", RecordedAt: recBegin}, time.Time{}},
+		{"the switch off", "0", &models.TestRequest{Test: "test-1", RecordedAt: recBegin}, recBegin},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Setenv(provenswitch.Env, c.on)
@@ -1278,11 +1281,8 @@ func TestAMockModeAgentsLearnStepReadsTheAppsZoneAndATestsRecordedBegin(t *testi
 			began := time.Now()
 			p.learnTracker.BeginAt(began)
 			w := p.learnTracker.CallWindowFrom(time.Time{}, paired, began.Add(time.Millisecond))
-			if on && (w == nil || !w.Rec.From.Equal(rec)) {
-				t.Fatalf("window %+v; want one from the test's recorded begin", w)
-			}
-			if !on && w != nil {
-				t.Fatalf("switch off: window %+v; want none", w)
+			if w == nil || !w.Rec.From.Equal(rec) {
+				t.Fatalf("switch on=%v: window %+v; want one from the test's recorded begin", on, w)
 			}
 		})
 	}

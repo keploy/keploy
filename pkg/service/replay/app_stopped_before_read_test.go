@@ -63,14 +63,17 @@ func TestRunTestSet_ACallTheAppMakesAsItIsStoppedIsJudged(t *testing.T) {
 	status := h.run(t)
 
 	if !app.readAfterStop {
-		t.Fatalf("the set's end read the agent's misses (%d reads) only while the app still ran: a call it makes as it is stopped is judged by no one", app.reads)
+		t.Fatalf("the set's end read the agent's misses (%d reads) only while the app still ran: a call it makes as it is stopped must still be read and reported", app.reads)
 	}
-	if status != models.TestSetStatusFailed {
-		t.Fatalf("status %s; the publish the app made as it was stopped, which no mock answered, must fail the set", status)
+	if status != models.TestSetStatusPassed {
+		t.Fatalf("status %s; an outside-of-test shutdown publish must not fail a set whose tests passed", status)
 	}
 	rep := h.report.report
-	if len(rep.UnclaimedCalls) != 1 || !strings.Contains(rep.FailureReason, "POST /publish to broker:9099") {
-		t.Fatalf("unclaimed %+v, reason %q; want the shutdown publish named", rep.UnclaimedCalls, rep.FailureReason)
+	if len(rep.UnclaimedCalls) != 0 {
+		t.Fatalf("unclaimed %+v; want none for outside-of-test shutdown call", rep.UnclaimedCalls)
+	}
+	if len(rep.OutsideTestMisses) != 1 || rep.OutsideTestMisses[0].Protocol != "HTTP" || rep.OutsideTestMisses[0].When != models.OutsideAfterLastTest {
+		t.Fatalf("outsideTestMisses %+v; want the shutdown publish named after_last_test", rep.OutsideTestMisses)
 	}
 	for _, r := range rep.Tests {
 		if r.Status != models.TestStatusPassed {
@@ -78,7 +81,7 @@ func TestRunTestSet_ACallTheAppMakesAsItIsStoppedIsJudged(t *testing.T) {
 		}
 	}
 	if h.replayer.notJudged("test-set-0") {
-		t.Fatal("the set is marked not judged; it was judged, FAILED")
+		t.Fatal("the set is marked not judged; it was judged, PASSED")
 	}
 }
 

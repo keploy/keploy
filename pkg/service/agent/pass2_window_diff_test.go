@@ -411,6 +411,9 @@ func runPass2ReplayDiffArm(t *testing.T, v pass2DiffVariant) ([]string, proxyPkg
 	ctx := context.Background()
 	p := &legacyReplayProxy{retainingMgrProxy: newRetainingMgrProxy()}
 	t.Cleanup(p.mm.Close)
+	// Arm per-store exact matching on the Pass-2 MockManager to match default
+	// strict replay (runner.go sends ExactMatching: true under StrictMockWindow).
+	p.mm.SetExactMatching(true)
 	cfg := &config.Config{Agent: config.Agent{Mode: models.MODE_TEST}, Test: config.Test{StrictMockWindow: true}}
 	a := &Agent{logger: zap.NewNop(), Proxy: p, config: cfg}
 	t.Cleanup(func() { a.finalizeClientMocks(ctx, &ClientMockStorage{}) })
@@ -567,30 +570,23 @@ func hashDiffOutcomes(lines []string) string {
 }
 
 // windowOffGoldenSHAs records the exact served-outcome SHA-256 prefixes for
-// the window-off baseline for each (KEPLOY_PROVEN, variant) pair so CI detects
-// regressions on the window-off path as well as windowed arms.
+// the window-off baseline for each variant under default ExactMatching so CI
+// detects regressions on the window-off path as well as windowed arms.
 var windowOffGoldenSHAs = map[string]string{
-	"p0/plain":   "10d3f6a8c937cbff",
-	"p0/restart": "10d3f6a8c937cbff",
-	"p0/filt":    "3df90ed5e1691003",
-	"p0/worker":  "10d3f6a8c937cbff",
-	"p0/giant":   "d1926f4433069e52",
-	"p0/exact":   "b2bfc71267588fac",
-	"p0/combo":   "a98cccb2d00fa985",
-	"p1/plain":   "69ce0dbe4dcdc568",
-	"p1/restart": "69ce0dbe4dcdc568",
-	"p1/filt":    "0a9f428fec0b836b",
-	"p1/worker":  "69ce0dbe4dcdc568",
-	"p1/giant":   "aaa76256d2beda26",
-	"p1/exact":   "040230bb9c79083a",
-	"p1/combo":   "8f632877a6f3751f",
+	"plain":   "c3dd04fc9e5e9df6",
+	"restart": "c3dd04fc9e5e9df6",
+	"filt":    "4e520ab15d25da34",
+	"worker":  "c3dd04fc9e5e9df6",
+	"giant":   "98071a00f1f381b1",
+	"exact":   "93c9d4d7d8a80ec4",
+	"combo":   "cc57cdd1899adbe3",
 }
 
 // TestPass2Window_AgentEndToEndDifferential_TinyVsMidVsOff drives
 // Agent.UpdateMockParams across 16 interleaved mapped and unmapped Pass-2 tests
 // (496 outcomes per run) using real MySQL wire replay, HTTP MockOutgoing, DNS,
 // and all 8 pinned kinds across all 7 variants (plain, restart, filt, worker,
-// giant >4096, exact, combo) in BOTH KEPLOY_PROVEN modes. Asserts byte-identical
+// giant >4096, exact, combo) under default ExactMatching. Asserts byte-identical
 // outcomes across window-off, window-mid (2MiB), and window-tiny (1MiB),
 // verifies the window stays engaged across all 16 tests including unmapped
 // tests, and verifies window-off matches the window-off goldens.
@@ -606,71 +602,65 @@ func TestPass2Window_AgentEndToEndDifferential_TinyVsMidVsOff(t *testing.T) {
 	}
 
 	printGoldens := os.Getenv("KEPLOY_PRINT_DIFF_GOLDENS") == "1"
-	for _, mode := range []string{"", "1"} {
-		for _, v := range variants {
-			key := fmt.Sprintf("p%s/%s", mode, v.name)
-			if mode == "" {
-				key = fmt.Sprintf("p0/%s", v.name)
+	for _, v := range variants {
+		key := v.name
+		t.Run(v.name, func(t *testing.T) {
+
+			// Arm 1: window off (full-pool baseline).
+			t.Setenv(proxyPkg.EnvMockWindow, "off")
+			t.Setenv(proxyPkg.EnvMockResidentBudget, "")
+			offLines, _, offActive := runPass2ReplayDiffArm(t, v)
+			if offActive != 0 {
+				t.Fatalf("window unexpectedly active on %d tests with KEPLOY_MOCK_WINDOW=off", offActive)
 			}
-			t.Run(fmt.Sprintf("PROVEN=%s/%s", mode, v.name), func(t *testing.T) {
-				t.Setenv(provenswitch.Env, mode)
+			offSHA := hashDiffOutcomes(offLines)
+			if printGoldens {
+				t.Logf("GOLDEN %s %s", key, offSHA)
+			}
+			if wantSHA, ok := windowOffGoldenSHAs[key]; ok && offSHA != wantSHA {
+				t.Fatalf("window-off SHA mismatch against window-off golden for %s: got %s, want %s", key, offSHA, wantSHA)
+			}
 
-				// Arm 1: window off (full-pool baseline).
-				t.Setenv(proxyPkg.EnvMockWindow, "off")
-				t.Setenv(proxyPkg.EnvMockResidentBudget, "")
-				offLines, _, offActive := runPass2ReplayDiffArm(t, v)
-				if offActive != 0 {
-					t.Fatalf("window unexpectedly active on %d tests with KEPLOY_MOCK_WINDOW=off", offActive)
-				}
-				offSHA := hashDiffOutcomes(offLines)
-				if printGoldens {
-					t.Logf("GOLDEN %s %s", key, offSHA)
-				}
-				if wantSHA, ok := windowOffGoldenSHAs[key]; ok && offSHA != wantSHA {
-					t.Fatalf("window-off SHA mismatch against window-off golden for %s: got %s, want %s", key, offSHA, wantSHA)
-				}
+			// Arm 2: mid window (2MiB) — engages on all 16 tests including unmapped.
+			t.Setenv(proxyPkg.EnvMockWindow, "")
+			t.Setenv(proxyPkg.EnvMockResidentBudget, "2MiB")
+			midLines, _, midActive := runPass2ReplayDiffArm(t, v)
+			if midActive != 16 {
+				t.Fatalf("expected window engaged on all 16 tests under 2MiB budget, got %d", midActive)
+			}
 
-				// Arm 2: mid window (2MiB) — engages on all 16 tests including unmapped.
-				t.Setenv(proxyPkg.EnvMockWindow, "")
-				t.Setenv(proxyPkg.EnvMockResidentBudget, "2MiB")
-				midLines, _, midActive := runPass2ReplayDiffArm(t, v)
-				if midActive != 16 {
-					t.Fatalf("expected window engaged on all 16 tests under 2MiB budget, got %d", midActive)
-				}
+			// Arm 3: tiny window (1MiB) — engages on all 16 tests with forced eviction.
+			t.Setenv(proxyPkg.EnvMockWindow, "")
+			t.Setenv(proxyPkg.EnvMockResidentBudget, "1MiB")
+			tinyLines, tinyStats, tinyActive := runPass2ReplayDiffArm(t, v)
+			if tinyActive != 16 {
+				t.Fatalf("expected window engaged on all 16 tests under 1MiB budget, got %d", tinyActive)
+			}
+			if tinyStats.EvictCount == 0 {
+				t.Fatalf("expected forced eviction under 1MiB budget, got EvictCount=0 (stats=%+v)", tinyStats)
+			}
 
-				// Arm 3: tiny window (1MiB) — engages on all 16 tests with forced eviction.
-				t.Setenv(proxyPkg.EnvMockWindow, "")
-				t.Setenv(proxyPkg.EnvMockResidentBudget, "1MiB")
-				tinyLines, tinyStats, tinyActive := runPass2ReplayDiffArm(t, v)
-				if tinyActive != 16 {
-					t.Fatalf("expected window engaged on all 16 tests under 1MiB budget, got %d", tinyActive)
+			compare := func(label string, got []string) {
+				t.Helper()
+				if len(got) != len(offLines) {
+					t.Fatalf("%s outcome count=%d != off count=%d", label, len(got), len(offLines))
 				}
-				if tinyStats.EvictCount == 0 {
-					t.Fatalf("expected forced eviction under 1MiB budget, got EvictCount=0 (stats=%+v)", tinyStats)
-				}
-
-				compare := func(label string, got []string) {
-					t.Helper()
-					if len(got) != len(offLines) {
-						t.Fatalf("%s outcome count=%d != off count=%d", label, len(got), len(offLines))
-					}
-					diffs := 0
-					for i := range offLines {
-						if got[i] != offLines[i] {
-							if diffs < 10 {
-								t.Errorf("%s diff at outcome %d:\n  off: %s\n  got: %s", label, i, offLines[i], got[i])
-							}
-							diffs++
+				diffs := 0
+				for i := range offLines {
+					if got[i] != offLines[i] {
+						if diffs < 10 {
+							t.Errorf("%s diff at outcome %d:\n  off: %s\n  got: %s", label, i, offLines[i], got[i])
 						}
-					}
-					if diffs > 0 {
-						t.Fatalf("%s differed from window-off in %d/%d outcomes", label, diffs, len(offLines))
+						diffs++
 					}
 				}
-				compare("window-mid(2MiB)", midLines)
-				compare("window-tiny(1MiB)", tinyLines)
-			})
-		}
+				if diffs > 0 {
+					t.Fatalf("%s differed from window-off in %d/%d outcomes", label, diffs, len(offLines))
+				}
+			}
+			compare("window-mid(2MiB)", midLines)
+			compare("window-tiny(1MiB)", tinyLines)
+		})
 	}
 }
 

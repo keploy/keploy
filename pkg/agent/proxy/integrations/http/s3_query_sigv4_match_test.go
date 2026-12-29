@@ -128,8 +128,10 @@ func TestS3GetBucketLocationAcrossTestsInRoundF(t *testing.T) {
 		}
 		tr.End()
 
-		// Round C replay with fresh SigV4 signatures on both mocks must pass,
-		// while a changed SigV4 region must still be rejected.
+		// Round C replay with fresh SigV4 signatures on both mocks must pass.
+		// Under the shared header rule, Authorization is not a RequestMeaningHeader
+		// so a changed SigV4 region ranks candidates rather than refusing when
+		// only one recording exists.
 		m2After := db2.consumed[0]
 		for _, tc := range []struct {
 			name   string
@@ -139,7 +141,7 @@ func TestS3GetBucketLocationAcrossTestsInRoundF(t *testing.T) {
 		}{
 			{"replay_mock1_fresh_sig", &m1After, sigV4("test", "20261205", "us-east-1", "s3", signedHdrs, sig(5)), true},
 			{"replay_mock2_fresh_sig", &m2After, sigV4("test", "20261205", "us-east-1", "s3", signedHdrs, sig(6)), true},
-			{"replay_mock2_wrong_region", &m2After, sigV4("test", "20261205", "eu-west-1", "s3", signedHdrs, sig(7)), false},
+			{"replay_mock2_wrong_region", &m2After, sigV4("test", "20261205", "eu-west-1", "s3", signedHdrs, sig(7)), true},
 		} {
 			got, _ := strictMatch(t, s3Live(target, tc.auth, "20261205T100200Z"), nil, nil, nil, tc.mock)
 			if (got != nil) != tc.wantOK {

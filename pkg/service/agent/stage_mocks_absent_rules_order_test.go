@@ -9,6 +9,7 @@ import (
 
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -124,6 +125,120 @@ func TestStageMocks_AbsentHeaderRulesOrder(t *testing.T) {
 		want := []string{"clear", "swap"}
 		if !slices.Equal(p.events, want) {
 			t.Fatalf("set-staging event order = %v, want %v", p.events, want)
+		}
+	})
+}
+
+type exactAbsentRulesOrderProxy struct {
+	absentRulesOrderProxy
+	settledProxy
+	serveErr error
+}
+
+func (p *exactAbsentRulesOrderProxy) ServeExactTest(test string, _ []*models.Mock) error {
+	p.events = append(p.events, "serve:"+test)
+	return p.serveErr
+}
+
+func (p *exactAbsentRulesOrderProxy) ServeExactPool(_ string, _ []string) error {
+	p.events = append(p.events, "pool")
+	return nil
+}
+
+func (p *exactAbsentRulesOrderProxy) ExactTestOutcome() (string, []string, []string, bool) {
+	return "", nil, nil, true
+}
+
+var (
+	_ coreAgent.ExactServer                     = (*exactAbsentRulesOrderProxy)(nil)
+	_ coreAgent.AbsentHeaderKeysToleratorSetter = (*exactAbsentRulesOrderProxy)(nil)
+)
+
+// TestServeKeployTestExactly_AbsentHeaderRulesAndTolerateOrder verifies that
+// serveKeployTestExactly clears prior absent-header rules before swapping to
+// the test's exact view, installs TolerateAbsentHeaderKeys after the swap when
+// KEPLOY_PROVEN is unset, never installs on swap failure, always forces
+// tolerateAbsentKeys=false under KEPLOY_PROVEN=1, and clears on pool calls.
+func TestServeKeployTestExactly_AbsentHeaderRulesAndTolerateOrder(t *testing.T) {
+	t.Run("non_proven_clears_before_serve_and_installs_tolerate_after", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "")
+		p := &exactAbsentRulesOrderProxy{}
+		a := &Agent{logger: zap.NewNop(), Proxy: p, Hooks: &countHooks{}}
+		a.clientMocks.Store(uint64(0), &ClientMockStorage{})
+
+		params := models.MockFilterParams{
+			OpenTestID:               "test-1",
+			AbsentPropagatedHeaders:  map[string]string{"x-prop-trace": "abc"},
+			ExcusedAbsentHeaderNames: []string{"x-apm-span"},
+			TolerateAbsentHeaderKeys: true,
+			Exact:                    &models.ExactServing{Test: "test-1"},
+		}
+		if err := a.serveKeployTestExactly(context.Background(), params, nil); err != nil {
+			t.Fatalf("serveKeployTestExactly: %v", err)
+		}
+		want := []string{"clear", "serve:test-1", "install:test-1"}
+		if !slices.Equal(p.events, want) {
+			t.Fatalf("event order = %v, want %v", p.events, want)
+		}
+		if p.lastTestID != "test-1" || !p.lastTolerateKey || p.lastPropagated["x-prop-trace"] != "abc" || !slices.Equal(p.lastExcused, []string{"x-apm-span"}) {
+			t.Fatalf("unexpected installed rules: testID=%q tolerate=%v prop=%v excused=%v", p.lastTestID, p.lastTolerateKey, p.lastPropagated, p.lastExcused)
+		}
+
+		// Subsequent pool call clears absent-header rules and tolerance.
+		poolParams := models.MockFilterParams{Exact: &models.ExactServing{}}
+		if err := a.serveKeployTestExactly(context.Background(), poolParams, nil); err != nil {
+			t.Fatalf("serveKeployTestExactly pool: %v", err)
+		}
+		if p.lastTolerateKey || p.lastTestID != "" {
+			t.Fatalf("pool call did not clear absent-header rules: testID=%q tolerate=%v", p.lastTestID, p.lastTolerateKey)
+		}
+	})
+
+	t.Run("serve_error_clears_and_never_installs", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "")
+		wantErr := errors.New("serve exact test failed")
+		p := &exactAbsentRulesOrderProxy{serveErr: wantErr}
+		a := &Agent{logger: zap.NewNop(), Proxy: p, Hooks: &countHooks{}}
+		a.clientMocks.Store(uint64(0), &ClientMockStorage{})
+
+		params := models.MockFilterParams{
+			OpenTestID:               "test-2",
+			TolerateAbsentHeaderKeys: true,
+			Exact:                    &models.ExactServing{Test: "test-2"},
+		}
+		err := a.serveKeployTestExactly(context.Background(), params, nil)
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("serveKeployTestExactly err = %v, want %v", err, wantErr)
+		}
+		want := []string{"clear", "serve:test-2"}
+		if !slices.Equal(p.events, want) {
+			t.Fatalf("event order on error = %v, want %v", p.events, want)
+		}
+		if p.lastTolerateKey || p.lastTestID != "" {
+			t.Fatalf("failed serve must not install rules: testID=%q tolerate=%v", p.lastTestID, p.lastTolerateKey)
+		}
+	})
+
+	t.Run("proven_forces_tolerate_false", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "1")
+		p := &exactAbsentRulesOrderProxy{}
+		a := &Agent{logger: zap.NewNop(), Proxy: p, Hooks: &countHooks{}}
+		a.clientMocks.Store(uint64(0), &ClientMockStorage{})
+
+		params := models.MockFilterParams{
+			OpenTestID:               "test-3",
+			ExcusedAbsentHeaderNames: []string{"x-apm-span"},
+			TolerateAbsentHeaderKeys: true,
+			Exact:                    &models.ExactServing{Test: "test-3"},
+		}
+		if err := a.serveKeployTestExactly(context.Background(), params, nil); err != nil {
+			t.Fatalf("serveKeployTestExactly (proven): %v", err)
+		}
+		if p.lastTolerateKey {
+			t.Fatal("KEPLOY_PROVEN=1 must force tolerateAbsentKeys=false")
+		}
+		if p.lastTestID != "test-3" || !slices.Equal(p.lastExcused, []string{"x-apm-span"}) {
+			t.Fatalf("unexpected rules under proven: testID=%q excused=%v", p.lastTestID, p.lastExcused)
 		}
 	})
 }

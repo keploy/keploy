@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
 	"go.uber.org/zap"
@@ -169,5 +170,94 @@ func TestExecuteKeysAndUnnamedExecKeysFileEveryExecute(t *testing.T) {
 		if c.unnamed != slices.Contains(got, keyExecuteUnnamed) || len(got) > 1 || (len(got) == 1 && got[0] != keyExecuteUnnamed) {
 			t.Errorf("%s: unnamedExecKeys %q, want it filed under %s: %v", c.name, got, keyExecuteUnnamed, c.unnamed)
 		}
+	}
+}
+
+func TestExecuteParamKeys_MaskAndNoiseRouting(t *testing.T) {
+	const q = "SELECT v FROM accounts WHERE email = ?"
+	stmtFold := foldKey(sqlStatementIdentity(q))
+	wantSkip := executeParamSkipKey(stmtFold)
+	wantExact, ok := executeParamKey(stmtFold, []mysql.Parameter{{Type: uint16(mysql.FieldTypeVarString), Value: "alice@example.com"}})
+	if !ok {
+		t.Fatalf("executeParamKey returned ok=false")
+	}
+
+	mkExec := func(paramVal, respVal string, noise []string, reqBodyNoise map[string][]string, md map[string]string) *models.Mock {
+		req := mysql.Request{
+			PacketBundle: mysql.PacketBundle{
+				Header:  &mysql.PacketInfo{Type: comStmtExecute},
+				Message: &mysql.StmtExecutePacket{Parameters: []mysql.Parameter{{Type: uint16(mysql.FieldTypeVarString), Value: paramVal}}},
+			},
+		}
+		req.SetStoredQuery(q)
+		return &models.Mock{
+			Kind:  models.MySQL,
+			Noise: noise,
+			Spec: models.MockSpec{
+				Metadata:      md,
+				ReqBodyNoise:  reqBodyNoise,
+				MySQLRequests: []mysql.Request{req},
+				MySQLResponses: []mysql.Response{{
+					PacketBundle: mysql.PacketBundle{
+						Header: &mysql.PacketInfo{Type: "TextResultSet"},
+						Message: &mysql.TextResultSet{
+							Columns: []*mysql.ColumnDefinition41{{Name: "v", Type: byte(mysql.FieldTypeVarString)}},
+							Rows:    []*mysql.TextRow{{Values: []mysql.ColumnEntry{{Name: "v", Value: respVal}}}},
+						},
+					},
+				}},
+			},
+		}
+	}
+
+	cases := []struct {
+		name string
+		mock *models.Mock
+		want string
+	}{
+		{
+			name: "legacy_unnoised_keployPIIFields_goes_to_skip",
+			mock: mkExec("alice@example.com", "row", nil, nil, map[string]string{
+				mocknoise.PIIMetadataKey:       "v1:deadbeef",
+				mocknoise.PIIFieldsMetadataKey: "email: mysql.email",
+			}),
+			want: wantSkip,
+		},
+		{
+			name: "legacy_unnoised_keployRedaction_goes_to_skip",
+			mock: mkExec("alice@example.com", "row", nil, nil, map[string]string{
+				mocknoise.RedactionMetadataKey: "v1",
+			}),
+			want: wantSkip,
+		},
+		{
+			name: "learned_ReqBodyNoise_stays_in_exact_bucket",
+			mock: mkExec("alice@example.com", "row", nil, map[string][]string{"body.parameters.0": {}}, nil),
+			want: wantExact,
+		},
+		{
+			name: "bare_keployPII_stamp_stays_in_exact_bucket",
+			mock: mkExec("alice@example.com", "row", nil, nil, map[string]string{
+				mocknoise.PIIMetadataKey: "v1:pii",
+			}),
+			want: wantExact,
+		},
+		{
+			name: "answer_only_noise_stays_in_exact_bucket",
+			mock: mkExec("alice@example.com", "redacted@example.invalid", []string{`^redacted@example\.invalid$`}, nil, map[string]string{
+				mocknoise.PIIMetadataKey:       "v1:pii",
+				mocknoise.PIIFieldsMetadataKey: "email: mysql.email",
+				mocknoise.PIINoiseMetadataKey:  "1",
+			}),
+			want: wantExact,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := executeParamKeys(tc.mock)
+			if len(got) != 1 || got[0] != tc.want {
+				t.Fatalf("executeParamKeys() = %v, want [%q]", got, tc.want)
+			}
+		})
 	}
 }

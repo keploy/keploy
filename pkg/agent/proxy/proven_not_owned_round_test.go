@@ -350,7 +350,7 @@ func TestACallHeldWhileTheNextSetIsStagedIsDiagnosedAgainstNoRecordingOfIt(t *te
 		call     string
 	}{
 		{"a recording its test answered", r3Mock("s2-jobs", now.Add(time.Second), "GET", "/jobs/1?page=2", "", `{"job":1}`), true, jobsCall},
-		{"a recording in another array order", r3Mock("s2-batch", now.Add(time.Second), "POST", "/batch", `{"rid":"r-1","ids":[1,2,3]}`, `{"ok":true}`), false, post(`{"rid":"r-1","ids":[3,1,2]}`)},
+		{"a recording with a changed array element", r3Mock("s2-batch", now.Add(time.Second), "POST", "/batch", `{"rid":"r-1","ids":[1,2,3]}`, `{"ok":true}`), false, post(`{"rid":"r-1","ids":[1,2,99]}`)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			users := r3Mock("s1-users", now, "GET", "/users/a", "", `{"name":"a"}`)

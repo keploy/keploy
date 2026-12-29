@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -255,6 +256,10 @@ func TestPass2Window_OneMillionMocks_DistributedAndGiantCohort(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping 1,000,000-mock scale test in -short mode")
 	}
+	runtime.GC()
+	debug.FreeOSMemory()
+	prevLim := debug.SetMemoryLimit(850 << 20)
+	defer debug.SetMemoryLimit(prevLim)
 	_ = mysqlreplayer.NoiseAdapter
 
 	t.Setenv("KEPLOY_MEMORY_LIMIT_BYTES", "1258291200") // 1200 MiB

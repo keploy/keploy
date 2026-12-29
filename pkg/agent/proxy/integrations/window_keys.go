@@ -14,9 +14,10 @@ import (
 type WindowKeyExtractor func(m *models.Mock) (windowKeys []string, pinned bool, protoFlags uint8)
 
 var (
-	windowKeyMu         sync.RWMutex
-	windowKeyExtractors = map[models.Kind]WindowKeyExtractor{}
-	windowIngestHooks   = map[models.Kind]func() WindowIngestAccumulator{}
+	windowKeyMu          sync.RWMutex
+	windowKeyExtractors  = map[models.Kind]WindowKeyExtractor{}
+	windowIngestHooks    = map[models.Kind]func() WindowIngestAccumulator{}
+	exactPoolReqKeyKinds = map[models.Kind]bool{}
 )
 
 // WindowIngestAccumulator aggregates immutable per-kind metadata across ALL
@@ -25,6 +26,15 @@ var (
 type WindowIngestAccumulator interface {
 	Add(m *models.Mock)
 	Result() any
+}
+
+// MergeableWindowMeta is optionally implemented by a WindowIngestAccumulator
+// result so multi-store staging (per-test DiskMocks, session DiskMocks, and
+// resident off-disk mocks) can combine immutable per-store metadata into a
+// single authoritative whole-set snapshot.
+type MergeableWindowMeta interface {
+	MergeWindowMeta(other any) any
+	WithExtraMocks(mocks []*models.Mock) any
 }
 
 // RegisterWindowKeyExtractor registers the Pass-2 unfiltered window key
@@ -80,6 +90,37 @@ func NewWindowIngestAccumulators() map[models.Kind]WindowIngestAccumulator {
 func WindowKindEvictable(kind models.Kind) bool {
 	windowKeyMu.RLock()
 	_, ok := windowKeyExtractors[kind]
+	windowKeyMu.RUnlock()
+	return ok
+}
+
+// RegisterExactPoolRequestKeyKind opts kind into ExactPoolWindow's lazy
+// on-disk outside-test pool using kind's existing models.RegisterRequestKeys
+// index (no second index). A kind MUST only opt in once its parser calls
+// WindowBackstop (BeginWindowCall / EnsureWindowCohort / StreamWindowOffHeapCohort
+// or PinWindowKind) before reading OutsideTestPool or startup pools for kind.
+// Returns an unregister func for tests.
+func RegisterExactPoolRequestKeyKind(kind models.Kind) (unregister func()) {
+	windowKeyMu.Lock()
+	prev := exactPoolReqKeyKinds[kind]
+	exactPoolReqKeyKinds[kind] = true
+	windowKeyMu.Unlock()
+	return func() {
+		windowKeyMu.Lock()
+		if prev {
+			exactPoolReqKeyKinds[kind] = true
+		} else {
+			delete(exactPoolReqKeyKinds, kind)
+		}
+		windowKeyMu.Unlock()
+	}
+}
+
+// ExactPoolRequestKeyKind reports whether kind opted into ExactPoolWindow
+// paging via its models.RegisterRequestKeys index.
+func ExactPoolRequestKeyKind(kind models.Kind) bool {
+	windowKeyMu.RLock()
+	ok := exactPoolReqKeyKinds[kind]
 	windowKeyMu.RUnlock()
 	return ok
 }
@@ -224,6 +265,56 @@ func HasDeferredGiantCohort(db MockMemDb, kind models.Kind, keys ...string) bool
 	return wb != nil && wb.HasDeferredGiantCohort(kind, keys...)
 }
 
+// GiantCohortDetector is an optional extension of WindowBackstop reporting
+// whether any of keys for kind belongs to a giant cohort (>4,096 outside-pool
+// entries) that is EITHER deferred off-heap OR currently held resident in
+// memory by Way B equal-giant admission (use StreamWindowOffHeapCohortPartitioned
+// to stop at the first unused recording with zero disk loads when resident).
+// Only parsers with partitioned stop-at-first-unused streaming (HTTP/2, gRPC,
+// PostgreSQL) ask HasGiantCohort; parsers that use HasDeferredGiantCohort to
+// decide whether off-heap admission/streaming is needed (Memcached, Couchbase,
+// MongoDB, Redis, Aerospike, HTTP/1.1, MySQL, DNS) keep calling
+// HasDeferredGiantCohort.
+type GiantCohortDetector interface {
+	HasGiantCohort(kind models.Kind, keys ...string) bool
+}
+
+func unwrapGiantCohortDetector(db MockMemDb) GiantCohortDetector {
+	type baseProvider interface{ BaseMockDb() MockMemDb }
+	type unwrapper interface{ UnwrapMockMemDb() MockMemDb }
+	for depth := 0; db != nil && depth < 16; depth++ {
+		if gd, ok := db.(GiantCohortDetector); ok {
+			return gd
+		}
+		var next MockMemDb
+		if bp, ok := db.(baseProvider); ok {
+			next = bp.BaseMockDb()
+		}
+		if next == nil || next == db {
+			if u, ok := db.(unwrapper); ok {
+				next = u.UnwrapMockMemDb()
+			}
+		}
+		if next == nil || next == db {
+			return nil
+		}
+		db = next
+	}
+	return nil
+}
+
+// HasGiantCohort reports whether any of keys for kind belongs to a giant
+// cohort (>4,096 outside-pool entries) that is either deferred/evicted on disk
+// OR resident in memory via Way B equal-giant admission. Never probes never-
+// loaded keys on disk. Falls back to HasDeferredGiantCohort on stubs that do
+// not implement GiantCohortDetector.
+func HasGiantCohort(db MockMemDb, kind models.Kind, keys ...string) bool {
+	if gd := unwrapGiantCohortDetector(db); gd != nil {
+		return gd.HasGiantCohort(kind, keys...)
+	}
+	return HasDeferredGiantCohort(db, kind, keys...)
+}
+
 // StreamWindowOffHeapCohort streams off-heap mocks for a giant cohort
 // (> giantCohortThreshold) in bounded chunks as transient matcher input without
 // inserting them into resident trees. Every chunk is filtered through db's
@@ -243,6 +334,211 @@ func StreamWindowOffHeapCohort(db MockMemDb, kind models.Kind, keys []string, ch
 			}
 		}
 		return visit(chunk)
+	})
+}
+
+// WindowMockByNameLoader is an optional capability implemented by MockManager,
+// heldScope, and scopedMockDb to resolve one visible recording by (kind, name)
+// in O(1) -- checking resident memory first and then performing a single
+// LookupEntryMetaByName disk lookup without scanning the cohort metadata.
+type WindowMockByNameLoader interface {
+	LoadWindowMockByName(kind models.Kind, name string) (*models.Mock, error)
+}
+
+// RecordedSetMockByNameLoader resolves one recording by (kind, name) in O(1)
+// across the complete staged set (resident trees + on-disk DiskMocks) without
+// active-view filtering or linear scans.
+type RecordedSetMockByNameLoader interface {
+	LoadRecordedSetMockByName(kind models.Kind, name string) (*models.Mock, error)
+}
+
+// LoadRecordedSetMockByName resolves one recording of kind by exact name in
+// O(1) across the complete staged set when db (or its unwrapped base)
+// implements RecordedSetMockByNameLoader. Returns (mock, supported, err).
+func LoadRecordedSetMockByName(db MockMemDb, kind models.Kind, name string) (*models.Mock, bool, error) {
+	if db == nil || kind == "" || name == "" {
+		return nil, false, nil
+	}
+	if l, ok := db.(RecordedSetMockByNameLoader); ok {
+		mk, err := l.LoadRecordedSetMockByName(kind, name)
+		return mk, true, err
+	}
+	type baseProvider interface{ BaseMockDb() MockMemDb }
+	seen := make(map[MockMemDb]struct{}, 4)
+	cur := db
+	for cur != nil {
+		if _, dup := seen[cur]; dup {
+			break
+		}
+		seen[cur] = struct{}{}
+		bp, ok := cur.(baseProvider)
+		if !ok {
+			break
+		}
+		next := bp.BaseMockDb()
+		if next == nil || next == cur {
+			break
+		}
+		if l, ok := next.(RecordedSetMockByNameLoader); ok {
+			mk, err := l.LoadRecordedSetMockByName(kind, name)
+			return mk, true, err
+		}
+		cur = next
+	}
+	return nil, false, nil
+}
+
+// LoadWindowMockByName resolves one visible recording of kind by exact name in
+// O(1) when db (or its unwrapped base) implements WindowMockByNameLoader.
+// Returns (mock, supported, err).
+func LoadWindowMockByName(db MockMemDb, kind models.Kind, name string) (*models.Mock, bool, error) {
+	if db == nil || kind == "" || name == "" {
+		return nil, false, nil
+	}
+	if l, ok := db.(WindowMockByNameLoader); ok {
+		mk, err := l.LoadWindowMockByName(kind, name)
+		return mk, true, err
+	}
+	type baseProvider interface{ BaseMockDb() MockMemDb }
+	seen := make(map[MockMemDb]struct{}, 4)
+	cur := db
+	for cur != nil {
+		if _, dup := seen[cur]; dup {
+			break
+		}
+		seen[cur] = struct{}{}
+		bp, ok := cur.(baseProvider)
+		if !ok {
+			break
+		}
+		next := bp.BaseMockDb()
+		if next == nil || next == cur {
+			break
+		}
+		if l, ok := next.(WindowMockByNameLoader); ok {
+			mk, err := l.LoadWindowMockByName(kind, name)
+			return mk, true, err
+		}
+		cur = next
+	}
+	return nil, false, nil
+}
+
+// WindowOffHeapPartitionedStreamer is an optional extension of WindowBackstop
+// implemented by MockManager to stream a deferred giant cohort in two
+// single-decode phases: first off-heap mocks whose name does not satisfy
+// deferName, then (only if between returns true) the exact off-heap global
+// indexes skipped during phase 1. Each off-heap recording is decoded at most
+// once, with O(chunkSize) decoded RAM and O(len(deferred)) uint32 indexes.
+type WindowOffHeapPartitionedStreamer interface {
+	StreamWindowOffHeapCohortPartitioned(
+		kind models.Kind,
+		keys []string,
+		chunkSize int,
+		deferName func(name string) bool,
+		visitPrimary func(chunk []*models.Mock) bool,
+		between func() bool,
+		visitDeferred func(chunk []*models.Mock) bool,
+	) error
+}
+
+// StreamWindowOffHeapCohortPartitioned streams off-heap mocks for a giant
+// cohort in two single-decode phases partitioned by deferName (evaluated on
+// mock name metadata before decoding when the backing store supports
+// WindowOffHeapPartitionedStreamer). Phase 1 visits non-deferred mocks, then
+// between runs (if phase 1 did not stop early), and if between returns true,
+// phase 2 visits the exact mocks deferred in phase 1 without re-decoding
+// non-deferred entries.
+func StreamWindowOffHeapCohortPartitioned(
+	db MockMemDb,
+	kind models.Kind,
+	keys []string,
+	chunkSize int,
+	deferName func(name string) bool,
+	visitPrimary func(chunk []*models.Mock) bool,
+	between func() bool,
+	visitDeferred func(chunk []*models.Mock) bool,
+) error {
+	wb := unwrapWindowBackstop(db)
+	if wb == nil {
+		if between != nil {
+			between()
+		}
+		return nil
+	}
+	filter, hasFilter := db.(WindowChunkFilter)
+	wrapChunk := func(fn func([]*models.Mock) bool) func([]*models.Mock) bool {
+		if fn == nil {
+			return func([]*models.Mock) bool { return true }
+		}
+		if !hasFilter {
+			return fn
+		}
+		return func(chunk []*models.Mock) bool {
+			if len(chunk) > 0 {
+				chunk = filter.FilterWindowChunk(chunk)
+				if len(chunk) == 0 {
+					return true
+				}
+			}
+			return fn(chunk)
+		}
+	}
+	wp := wrapChunk(visitPrimary)
+	wd := wrapChunk(visitDeferred)
+	if ps, ok := wb.(WindowOffHeapPartitionedStreamer); ok {
+		return ps.StreamWindowOffHeapCohortPartitioned(kind, keys, chunkSize, deferName, wp, between, wd)
+	}
+	// Fallback for test doubles implementing WindowBackstop without
+	// WindowOffHeapPartitionedStreamer.
+	stopped := false
+	sawDeferred := false
+	if err := wb.StreamWindowOffHeapCohort(kind, keys, chunkSize, func(chunk []*models.Mock) bool {
+		if hasFilter && len(chunk) > 0 {
+			chunk = filter.FilterWindowChunk(chunk)
+		}
+		if len(chunk) == 0 {
+			return true
+		}
+		var primary []*models.Mock
+		for _, m := range chunk {
+			if m != nil && deferName != nil && m.Name != "" && deferName(m.Name) {
+				sawDeferred = true
+				continue
+			}
+			primary = append(primary, m)
+		}
+		if len(primary) > 0 && visitPrimary != nil && !visitPrimary(primary) {
+			stopped = true
+			return false
+		}
+		return true
+	}); err != nil || stopped {
+		return err
+	}
+	if between != nil && !between() {
+		return nil
+	}
+	if !sawDeferred || visitDeferred == nil {
+		return nil
+	}
+	return wb.StreamWindowOffHeapCohort(kind, keys, chunkSize, func(chunk []*models.Mock) bool {
+		if hasFilter && len(chunk) > 0 {
+			chunk = filter.FilterWindowChunk(chunk)
+		}
+		if len(chunk) == 0 {
+			return true
+		}
+		var deferred []*models.Mock
+		for _, m := range chunk {
+			if m != nil && deferName != nil && m.Name != "" && deferName(m.Name) {
+				deferred = append(deferred, m)
+			}
+		}
+		if len(deferred) > 0 && !visitDeferred(deferred) {
+			return false
+		}
+		return true
 	})
 }
 

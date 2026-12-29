@@ -237,12 +237,11 @@ func TestTwoValues_WordRuns(t *testing.T) {
 			}
 		}
 	})
-	t.Run("switch off: main's word by word check", func(t *testing.T) {
+	t.Run("KEPLOY_PROVEN unset: default ExactMatching word-run check", func(t *testing.T) {
 		t.Setenv(provenswitch.Env, "")
 		for _, c := range cases {
-			main := !c.held.Given && c.held.Name != c.b.Name && c.held.Value == c.b.Value && c.held.Recorded != c.b.Recorded
-			if got := TwoValues(c.held, c.b); got != main {
-				t.Errorf("%s: TwoValues = %v, want main's %v", c.name, got, main)
+			if got := TwoValues(c.held, c.b); got != c.refused {
+				t.Errorf("%s: TwoValues = %v, want %v under default ExactMatching", c.name, got, c.refused)
 			}
 		}
 	})
@@ -375,11 +374,11 @@ func TestTable_OneUUIDWhereTwoWereRecordedBesideAnAdjacentBoundUUIDIsRefused(t *
 				t.Fatalf("%s/%s beside %s (group 41a3 equal by chance) did not bind: %+v beside %+v", liveX, liveY, liveZ, bad, with)
 			}
 		})
-		t.Run("switch off: the group equal by chance is refused, as main", func(t *testing.T) {
+		t.Run("KEPLOY_PROVEN unset: default ExactMatching still binds the chance-equal group", func(t *testing.T) {
 			t.Setenv(provenswitch.Env, "")
 			var tb Table
-			if _, with, _, ok := tb.BindAll(tb.Gen(), chance()); ok || with.Name == "" {
-				t.Fatalf("with the switch off, %s/%s beside %s bound; main refuses one live word of two recorded", liveX, liveY, liveZ)
+			if bad, with, _, ok := tb.BindAll(tb.Gen(), chance()); !ok {
+				t.Fatalf("with KEPLOY_PROVEN unset under default ExactMatching, %s/%s beside %s did not bind: %+v beside %+v", liveX, liveY, liveZ, bad, with)
 			}
 		})
 	}

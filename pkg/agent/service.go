@@ -574,6 +574,16 @@ type AcceptCounter interface {
 	ListenDrops() (models.ListenDrops, error)
 }
 
+// ListenerDropsReader is an optional extension of AcceptCounter for proxies
+// that can read only the listening socket's own drop count (e.g., Linux
+// getsockopt SO_MEMINFO) without reading the network namespace's global
+// counters (/proc/self/net/netstat). Intermediate looks during a settle only
+// check that the listener and its counter are readable; the namespace count is
+// read once at the end of the settle when the drop window closes.
+type ListenerDropsReader interface {
+	ListenerOwnDrops() (uint64, error)
+}
+
 // ProxyConnCounter is what the agent offers a test's begin and end: the
 // connections to the proxy, numbered on both sides, and a wait for every call
 // the application had started by a read to be in the proxy's hands. begin and
@@ -1241,6 +1251,22 @@ type ExactWorkerReusableServer interface {
 	ServeExactWorkerReusable(names, reusable []string) error
 }
 
+// ExactWorkerRuleReusableServer extends ExactWorkerReusableServer to carry
+// user record.workerMocks rule entries (models.IsWorkerRuleEntry) separately
+// from curated-background entries: curated entries require the read-only
+// curation marker and non-delivery, whereas user worker-rule entries require
+// non-delivery only and still answer only exact matches.
+type ExactWorkerRuleReusableServer interface {
+	ServeExactWorkerReusableRules(names, curatedReusable, ruleReusable []string) error
+}
+
+// ExactWorkerAdder is implemented by a proxy that can append newly reached
+// worker-scope mocks onto the current staging's cumulative worker list without
+// rebuilding the previously reached entries.
+type ExactWorkerAdder interface {
+	AddExactWorker(names, curatedReusable, ruleReusable []string) error
+}
+
 // ExactBackgroundServer is implemented by a proxy that serves a test set's
 // background (its worker scope and its pool) by the background rules under
 // exact serving (models.RecordedWithS12Routing, replay.RegisterS12Serving):
@@ -1267,6 +1293,50 @@ type RecordedOfKindSetter interface {
 	SetRecordedOfKind(src func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error) error
 }
 
+// RecordedOfKindRequestsOnlySetter is implemented by a proxy that exposes an
+// explicit opt-in request-only kind reader (leaving spilled response payloads
+// elided on disk) for multi-recording proof/index scans.
+type RecordedOfKindRequestsOnlySetter interface {
+	SetRecordedOfKindRequestsOnly(src func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error) error
+}
+
+// RecordedAllSetter is implemented by a proxy whose origin index reads the
+// complete staged test set across all kinds (both resident and on-disk mocks,
+// each once by name, decoding on-disk mocks lazily via load; nil for none).
+type RecordedAllSetter interface {
+	SetRecordedAll(src func(visit func(name string, load func() (*models.Mock, error)) bool) error) error
+}
+
+// RecordedAllRequestsOnlySetter is implemented by a proxy that exposes an
+// explicit opt-in request-only all-kind reader (leaving spilled response
+// payloads elided on disk) for multi-recording index scans that hydrate one
+// ShallowCopy at a time.
+type RecordedAllRequestsOnlySetter interface {
+	SetRecordedAllRequestsOnly(src func(visit func(name string, load func() (*models.Mock, error)) bool) error) error
+}
+
+// StatedKindsSetter is implemented by a proxy whose mock manager tracks which
+// mock kinds in the current test set state metadata.lifetime, even when those
+// mocks stay off-heap on DiskMocks during exact-staging subsetting.
+type StatedKindsSetter interface {
+	NoteStatedKinds(kinds map[models.Kind]bool) error
+}
+
+// PrebuiltOriginIndexSetter is implemented by a proxy that accepts a frozen
+// set-wide origin index pre-built while recordings passed decoded through
+// ingest, eliminating full-set disk scans on the first unknown call. Passing
+// nil clears the pre-built source so the proxy falls back to RangeAllRecordedSet.
+type PrebuiltOriginIndexSetter interface {
+	SetPrebuiltOriginIndex(src func() (*integrations.OriginIndexSnapshot, integrations.PrebuiltOriginIndexState)) error
+}
+
+// InboundTestRequestSetter is implemented by a proxy that records the open
+// test case's inbound request for exact-mode origin indexing (clearing it when
+// req is nil).
+type InboundTestRequestSetter interface {
+	SetInboundTestRequest(req *models.TestRequest)
+}
+
 // RecordingTimesSetter is implemented by a proxy whose teardown bound under
 // keploy mock replay (the calls a test process makes after its own last test)
 // reads, beside what is staged, the times of the set's recordings the agent
@@ -1289,6 +1359,24 @@ type RecordingTimesSetter interface {
 // reads is served.
 type RecordingSourceSetter interface {
 	SetRecordingSource(src func(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error) error
+}
+
+// AppStartRecordingSourceSetter is implemented by a proxy whose exact
+// app-start disk lookup (integrations.FindExactAppStartDiskMock) reads the
+// staged set's on-disk mocks by request key (DiskMocks.RangeKeys) without
+// enabling miss-diagnosis RecordingSource on non-exact replay paths or
+// exposing the next set's source before staging commits.
+type AppStartRecordingSourceSetter interface {
+	SetAppStartRecordingSource(src func(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error) error
+}
+
+// AppStartDiskSourceSetter is an optional extension of
+// AppStartRecordingSourceSetter that supplies a residency-aware keyed disk
+// source along with whether every recording of the staged set is indexed on
+// disk (so huge resident sets avoid rebuilding a full-tree key index at app
+// start while skipping non-resident per-test entries before decoding).
+type AppStartDiskSourceSetter interface {
+	SetAppStartDiskSource(src func(kind models.Kind, keys []string, isResident func(string) bool, visit func(name string, load func() (*models.Mock, error)) bool) error, allStagedOnDisk bool) error
 }
 
 // RecordedBeforeSetter is implemented by a proxy whose learn step reads, as
@@ -1366,6 +1454,39 @@ type ExactServer interface {
 	// not (in recorded order); final once the test stops being served. ok is
 	// false when exact serving is off.
 	ExactTestOutcome() (test string, consumed, unconsumed []string, ok bool)
+}
+
+// ExactTestPreSendReleaser is an optional ExactServer capability: it installs
+// a test's view in a pre-send state (serving the ended test's leftovers and
+// the pool until the test's request is about to be sent) and releases it with
+// the request-send cutoff timestamp (reclaiming any owned recording taken
+// before that cutoff).
+type ExactTestPreSendReleaser interface {
+	ServeExactTestPreSend(test string, owned, cands []*models.Mock, begin bool, given []models.VariableBinding, preSendKeep []string) error
+	ReleaseExactTest(test string, notBefore time.Time) error
+}
+
+// ExactMatchingSetter is an optional Proxy capability: it arms or clears
+// exact request matching on the proxy's mock manager without installing an
+// exact view (used by keploy mock replay so parsers enforce exact matching
+// while preserving scope and parallel-worker isolation), and returns the
+// previous state.
+type ExactMatchingSetter interface {
+	SetExactMatching(on bool) bool
+}
+
+// StrictMockWindowOptOutSetter records whether the active test set opted out
+// of strict mock-window containment (test.strictMockWindow: false or
+// KEPLOY_STRICT_MOCK_WINDOW=0), so the shared outside-recording guard leaves
+// legacy matching completely untouched.
+type StrictMockWindowOptOutSetter interface {
+	SetStrictMockWindowOptedOut(optedOut bool)
+}
+
+// MockModeSetter records whether the active agent session is running in
+// keploy mock replay mode (config.Agent.MockMode == true) vs keploy test.
+type MockModeSetter interface {
+	SetMockMode(on bool)
 }
 
 // ExactSkippedReadsReader is an optional ExactServer capability:
@@ -1542,6 +1663,71 @@ type SeriesRepeatReader interface {
 	SeriesRepeats() (map[string]int64, error)
 }
 
+// ColdCacheEntry is lightweight per-key metadata for one recording read from
+// disk or resident storage without decoding its body. Load decodes this single
+// recording on demand and must not retain the decoded body in the store.
+type ColdCacheEntry struct {
+	Name         string
+	RecordedAt   time.Time
+	Key          string
+	ColdExcluded bool
+	Load         func() (*models.Mock, error)
+}
+
+// ColdCacheSource visits recordings of kind indexed under any of keys
+// (models.RequestKeys) without decoding bodies; Load decodes a single
+// recording on demand.
+type ColdCacheSource func(kind models.Kind, keys []string, visit func(ColdCacheEntry) bool) error
+
+// ColdCacheSourceSetter wires the set's key-indexed cold-cache metadata source
+// onto the proxy (nil clears it).
+type ColdCacheSourceSetter interface {
+	SetColdCacheSource(src ColdCacheSource) error
+}
+
+// ColdCacheOwnersSetter installs the set's recording-to-test ownership map,
+// test order, worker-scope recording names (excluded from cold-cache reads),
+// and ordering mode (firstRecordedFirst=true for keploy mock replay, false for
+// keploy test).
+type ColdCacheOwnersSetter interface {
+	SetColdCacheOwners(owners map[string]string, order []string, workers []string, firstRecordedFirst bool) error
+}
+
+// ColdCacheOwnersWithSourceSetter atomically installs the recording-to-test
+// ownership map together with whether it came from an explicit mappings.yaml
+// file rather than window-derived ownership.
+type ColdCacheOwnersWithSourceSetter interface {
+	SetColdCacheOwnersWithSource(owners map[string]string, order []string, workers []string, firstRecordedFirst bool, fromMappingFile bool) error
+}
+
+// MappingFileOwnersMarker marks whether the currently staged recording owner
+// map came from an explicit mappings.yaml file rather than window-derived
+// ownership.
+type MappingFileOwnersMarker interface {
+	SetOwnersFromMappingFile(fromFile bool) error
+}
+
+// ColdCacheProcessOwnersSetter installs per-recording process ownership
+// (covering both test-owned and per-process pool/startup recordings) so
+// ColdCacheReadPool isolates processes without cross-process leakage.
+type ColdCacheProcessOwnersSetter interface {
+	SetColdCacheProcessOwners(owners map[string]string) error
+}
+
+// ColdCacheStatsReader reads the unbounded set of recording names that
+// answered cold-cache READs (for --remove-unused-mocks) and the deduplicated
+// notices for the current set.
+type ColdCacheStatsReader interface {
+	ColdCacheStats() (served []string, notices []models.ColdCacheNotice, err error)
+}
+
+// ColdCacheCrossTestReader is an optional capability on a proxy reporting
+// per-test cross-test cold-cache READ hits (ServingTest != OwnerTest) for the
+// current set.
+type ColdCacheCrossTestReader interface {
+	ColdCacheCrossTestHits() ([]models.ColdCacheNotice, error)
+}
+
 // MockActivityReader is implemented by a proxy that reports a non-draining
 // live snapshot of outbound mock activity for /agent/mock/stats: total mocks
 // served (consumed), total mock misses observed (missed), and outbound calls
@@ -1557,6 +1743,14 @@ type MockActivityReader interface {
 // that test opens (ServeExactTest).
 type ExactAheadServer interface {
 	ServeExactPoolAhead(key string, names []string, ahead []*models.Mock) error
+}
+
+// ExactTrailingPoolServer is an optional ExactServer capability:
+// ServeExactPoolWithTrailing serves the pool, ahead, and the ended test's
+// trailing recordings in a separate list next to ahead so parsers never mix
+// ended-test recordings into ahead or mark-based fallback.
+type ExactTrailingPoolServer interface {
+	ServeExactPoolWithTrailing(key string, names []string, ahead, trailing []*models.Mock) error
 }
 
 // ExactConcurrentServer is an optional ExactServer capability: it opens a test
@@ -1633,6 +1827,13 @@ type ScopeStager interface {
 // before any other test's carry-over mocks are appended to filtered).
 type ScopeReplacedStager interface {
 	SetScopeMocksWithReplaced(ctx context.Context, filtered, unFiltered []*models.Mock, open bool, replaced map[string]struct{}) error
+}
+
+// ScopeOpenTestSetter is an optional Proxy capability that records the active
+// test ID for a stageScope open/close cycle so tests with zero own recordings
+// preserve their identity for cold-cache lookups.
+type ScopeOpenTestSetter interface {
+	SetScopeOpenTest(test string)
 }
 
 type WindowedProxy interface {

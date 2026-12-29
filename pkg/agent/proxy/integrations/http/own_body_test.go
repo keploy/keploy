@@ -101,7 +101,7 @@ func TestACallWithAnInputNoRecordingHasIsServedAnotherCallsRecording(t *testing.
 			t.Run(tc.name+", "+mode.name, func(t *testing.T) {
 				setProven(t, false)
 				h := newHTTP()
-				got := serveReportedWith(t, h, recordings(t, h), mode.opts, mk(tc.call))
+				got := serveReportedWith(t, h, &exactMatchingMockReplayDb{mockMemDb: recordings(t, h), armed: false}, mode.opts, mk(tc.call))
 				a := got.answers()
 				if got.status != 200 || len(a) != 1 || a[0].Answer != models.AnswerClosestBody || !slices.Contains(a[0].Differs, tc.names) {
 					t.Fatalf("%s got %d %q with answer reports %+v, want one %q naming %s", tc.call, got.status, got.body, a, models.AnswerClosestBody, tc.names)
@@ -109,7 +109,7 @@ func TestACallWithAnInputNoRecordingHasIsServedAnotherCallsRecording(t *testing.
 				opts := mode.opts
 				opts.NoiseConfig = keployYmlRequestBodyNoise(t, a[0].NextSteps)
 				h = newHTTP()
-				again := serveReportedWith(t, h, recordings(t, h), opts, mk(tc.call))
+				again := serveReportedWith(t, h, &exactMatchingMockReplayDb{mockMemDb: recordings(t, h), armed: false}, opts, mk(tc.call))
 				if again.status != 200 || len(again.answers()) != 0 {
 					t.Fatalf("with the next step's keploy.yml noise %v, %s got %d %q with answer reports %+v, want a recording served as its own", opts.NoiseConfig, tc.call, again.status, again.body, again.answers())
 				}
@@ -228,10 +228,11 @@ func TestEachRecordingsBodyIsReadOnce(t *testing.T) {
 	setProven(t, false)
 	h := newHTTP()
 	db := searchRecordings(t, h, nil, `{"q":"ada","x":1}`, `{"q":"alan","x":1}`)
+	laxDb := &exactMatchingMockReplayDb{mockMemDb: db, armed: false}
 	calls := []string{`{"q":"bob","x":1}`, `{"q":"eve","x":1}`, `{"q":"ada","x":1,"y":2}`}
 	before, made, rendered := ownBodyReads.Load(), callBodiesMade.Load(), rendersMade.Load()
 	for _, call := range calls {
-		got := serveReported(t, h, db, searchCall(call))
+		got := serveReported(t, h, laxDb, searchCall(call))
 		if got.status != 200 || len(got.answers()) != 1 {
 			t.Fatalf("%s got %d %q with %d answers, want the closest served and reported", call, got.status, got.body, len(got.answers()))
 		}

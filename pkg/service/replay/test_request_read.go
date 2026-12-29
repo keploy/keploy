@@ -3,14 +3,18 @@ package replay
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
+	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -733,6 +737,299 @@ func byName(m map[string][]string) map[string]bool {
 		out[k] = true
 	}
 	return out
+}
+
+// strictMockWindowEnvMode delegates to config.StrictMockWindowEnvMode so
+// process env and test t.Setenv overrides apply consistently:
+//
+//	+1 = explicitly enabled ("1", "true", "yes", "on") -- overrides keploy.yml false
+//	-1 = explicitly disabled ("0", "false", "no", "off") -- opts out to legacy path
+//	 0 = unset or unrecognized -- fall back to explicit config opt-out
+func strictMockWindowEnvMode() int {
+	return config.StrictMockWindowEnvMode()
+}
+
+// strictMockWindowOptedOut reports whether the user explicitly opted out of
+// exact matching via KEPLOY_STRICT_MOCK_WINDOW=0 or an explicit
+// test.strictMockWindow: false in keploy.yml. A zero-valued config.Config{}
+// built in Go code never opts out.
+// KEPLOY_STRICT_MOCK_WINDOW wins over config in both directions.
+func (r *Replayer) strictMockWindowOptedOut() bool {
+	if r == nil {
+		return config.StrictMockWindowOptedOut(nil)
+	}
+	return config.StrictMockWindowOptedOut(r.config)
+}
+
+// exactMatchingForSet returns the single per-test-set exact-matching decision.
+// Before resolveExactServingForSet runs (e.g. direct unit tests), it falls back
+// to provenswitch.ExactMatching() unless strictMockWindow was explicitly opted
+// out. Once resolved at RunTestSet start, every replay exact-matching decision
+// reads this value so an older agent (<= v3.13.23) or explicit strictMockWindow
+// opt-out runs the entire set on the released legacy path.
+func (r *Replayer) exactMatchingForSet() bool {
+	if r == nil {
+		return provenswitch.ExactMatching()
+	}
+	r.exactForSetMu.Lock()
+	state := r.exactForSetState
+	r.exactForSetMu.Unlock()
+	switch state {
+	case 1:
+		return true
+	case -1:
+		return false
+	default:
+		if r.strictMockWindowOptedOut() {
+			return false
+		}
+		return provenswitch.ExactMatching()
+	}
+}
+
+// exactProbeMaxAttempts and exactProbeRetryDelay control brief retries when
+// probing GET /agent/health for X-Keploy-Exact-Serving fails with a transport
+// error, timeout, or non-200 status. Only an HTTP 200 answer without the header
+// is treated as an older agent; persistent probe errors stop the set as not
+// judged rather than silently turning strict matching off on a new agent.
+var (
+	exactProbeMaxAttempts = 3
+	exactProbeRetryDelay  = 150 * time.Millisecond
+)
+
+// exactLegacyNotice is the plain-language notice emitted once per run when the
+// connected agent predates strict matching (answered HTTP 200 on /agent/health
+// without X-Keploy-Exact-Serving).
+const exactLegacyNotice = "The keploy agent is older than this keploy, so calls were matched as in the earlier release. Update the agent to get strict matching."
+
+// strictMockWindowOptOutNotice is emitted once per run when the user
+// explicitly opted out via strictMockWindow: false in keploy.yml.
+const strictMockWindowOptOutNotice = "strictMockWindow is off in your keploy.yml, so Keploy matches this set as before. Remove the line to get exact matching."
+
+// strictMockWindowEnvOptOutNotice is emitted once per run when the user
+// explicitly opted out via KEPLOY_STRICT_MOCK_WINDOW=0 without setting
+// strictMockWindow: false in keploy.yml.
+const strictMockWindowEnvOptOutNotice = "KEPLOY_STRICT_MOCK_WINDOW=0 is set, so Keploy matches this set as before. Unset it to get exact matching."
+
+// strictMockWindowBothOptOutNotice is emitted once per run when both
+// strictMockWindow: false in keploy.yml and KEPLOY_STRICT_MOCK_WINDOW=0 are set.
+const strictMockWindowBothOptOutNotice = "strictMockWindow is off in your keploy.yml and KEPLOY_STRICT_MOCK_WINDOW=0 is set, so Keploy matches this set as before. Remove the line and unset the variable to get exact matching."
+
+// exactOptedOutForSet reports whether the current test set is on the legacy
+// path due to an explicit strictMockWindow opt-out (as opposed to an older
+// agent omitting X-Keploy-Exact-Serving on /agent/health).
+func (r *Replayer) exactOptedOutForSet() bool {
+	if r == nil {
+		return false
+	}
+	r.exactForSetMu.Lock()
+	optedOut := r.exactForSetOptedOut
+	r.exactForSetMu.Unlock()
+	return optedOut
+}
+
+// resetExactRunNotice clears the once-per-run legacy and opt-out notice
+// latches at the start of Replayer.Start so each replay run emits each notice
+// at most once.
+func (r *Replayer) resetExactRunNotice() {
+	if r == nil {
+		return
+	}
+	r.exactForSetMu.Lock()
+	r.exactLegacyNoticed = false
+	r.strictWindowOptOutNoticed = false
+	r.exactForSetMu.Unlock()
+}
+
+// resetExactForSet clears the per-test-set exact-matching decision at the
+// entry of RunTestSet so no state from a previous set can linger before
+// resolveExactServingForSet runs for the new set. The per-run notice latch
+// (exactLegacyNoticed) is intentionally preserved across sets in the same run.
+func (r *Replayer) resetExactForSet() {
+	if r == nil {
+		return
+	}
+	r.exactForSetMu.Lock()
+	r.exactForSetState = 0
+	r.exactForSetOptedOut = false
+	r.exactForSetLegacyWarning = ""
+	r.exactForSetMu.Unlock()
+}
+
+// exactLegacyWarning returns the test-report warning recorded when this test
+// set emitted the once-per-run older-agent notice (empty on subsequent sets in
+// the same run or on strict sets).
+func (r *Replayer) exactLegacyWarning() string {
+	if r == nil {
+		return ""
+	}
+	r.exactForSetMu.Lock()
+	w := r.exactForSetLegacyWarning
+	r.exactForSetMu.Unlock()
+	return w
+}
+
+// probeExactServingWithRetry calls prober.SupportsExactServing up to
+// exactProbeMaxAttempts times with exactProbeRetryDelay between retries.
+func (r *Replayer) probeExactServingWithRetry(ctx context.Context, prober pkg.ExactServingProber) (bool, int, error) {
+	attempts := exactProbeMaxAttempts
+	if attempts < 1 {
+		attempts = 1
+	}
+	var supported bool
+	var probeErr error
+	used := 0
+	for attempt := 1; attempt <= attempts; attempt++ {
+		used = attempt
+		supported, probeErr = prober.SupportsExactServing(ctx)
+		if probeErr == nil {
+			return supported, used, nil
+		}
+		if attempt == attempts || ctx.Err() != nil {
+			break
+		}
+		if exactProbeRetryDelay > 0 {
+			timer := time.NewTimer(exactProbeRetryDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return false, used, ctx.Err()
+			case <-timer.C:
+			}
+		}
+	}
+	return false, used, probeErr
+}
+
+// resolveExactServingForSet decides once at the start of a test set whether
+// this set runs exact matching or the released legacy path.
+//
+//   - Only an HTTP 200 /agent/health answer WITHOUT X-Keploy-Exact-Serving is
+//     treated as an older agent (exactForSetState = -1); a plain-language
+//     notice is logged at WARN and recorded into TestReport.CaptureWarnings
+//     once per run.
+//   - A transport error, timeout, or non-200 status is retried briefly and
+//     then returned as an error so the caller stops the run rather than
+//     silently turning strict matching off on a new agent.
+//   - When instrumentation does not implement pkg.ExactServingProber and no
+//     health header is available, exact serving is assumed with an INFO log.
+func (r *Replayer) resolveExactServingForSet(ctx context.Context, testSetID string, healthHdr http.Header) error {
+	if r == nil {
+		return nil
+	}
+	if !provenswitch.ExactMatching() || r.noAgent {
+		r.exactForSetMu.Lock()
+		r.exactForSetState = -1
+		r.exactForSetOptedOut = false
+		r.exactForSetLegacyWarning = ""
+		r.exactForSetMu.Unlock()
+		return nil
+	}
+	if r.strictMockWindowOptedOut() {
+		envOff := strictMockWindowEnvMode() == -1
+		ymlOff := r.config != nil && r.config.Test.StrictMockWindowExplicitOff
+		notice := strictMockWindowOptOutNotice
+		switch {
+		case envOff && ymlOff:
+			notice = strictMockWindowBothOptOutNotice
+		case envOff:
+			notice = strictMockWindowEnvOptOutNotice
+		}
+		r.exactForSetMu.Lock()
+		r.exactForSetState = -1
+		r.exactForSetOptedOut = true
+		emitNotice := !r.strictWindowOptOutNoticed
+		if emitNotice {
+			r.strictWindowOptOutNoticed = true
+			r.exactForSetLegacyWarning = notice
+		} else {
+			r.exactForSetLegacyWarning = ""
+		}
+		r.exactForSetMu.Unlock()
+		if emitNotice && r.logger != nil {
+			r.logger.Warn(notice, zap.String("test_set", testSetID))
+		}
+		return nil
+	}
+	if healthHdr == nil {
+		if sr, ok := r.instrumentation.(pkg.StartupHealthReader); ok {
+			healthHdr = sr.TakeStartupHealth()
+		}
+	}
+	var supported bool
+	var probeErr error
+	var agentVer string
+	if healthHdr != nil {
+		supported = models.IsExactServingAck(healthHdr.Get(models.ExactServingAckHeader))
+		agentVer = strings.TrimSpace(healthHdr.Get(models.AgentVersionHeader))
+	} else {
+		prober, ok := r.instrumentation.(pkg.ExactServingProber)
+		if !ok {
+			r.exactForSetMu.Lock()
+			r.exactForSetState = 1
+			r.exactForSetOptedOut = false
+			r.exactForSetLegacyWarning = ""
+			r.exactForSetMu.Unlock()
+			if r.logger != nil {
+				r.logger.Info("instrumentation does not expose exact-serving health probe; assuming exact serving for this test set",
+					zap.String("test_set", testSetID))
+			}
+			return nil
+		}
+		var attempts int
+		supported, attempts, probeErr = r.probeExactServingWithRetry(ctx, prober)
+		if probeErr == nil {
+			agentVer = strings.TrimSpace(pkg.AgentVersionOf(r.instrumentation))
+		}
+		if probeErr != nil {
+			rawAgentURI := ""
+			if r.config != nil {
+				rawAgentURI = r.config.AgentURI()
+			}
+			if r.logger != nil {
+				r.logger.Error("agent exact-serving health probe failed; stopping the run instead of falling back to legacy matching",
+					zap.String("test_set", testSetID),
+					zap.String("agent_uri", pkg.ShownAgentURI(rawAgentURI)),
+					zap.Int("attempts", attempts),
+					zap.Error(probeErr))
+			}
+			return fmt.Errorf("agent exact-serving health probe failed for test set %q after %d attempts; stopping the run: %w", testSetID, attempts, probeErr)
+		}
+	}
+	if supported {
+		r.exactForSetMu.Lock()
+		r.exactForSetState = 1
+		r.exactForSetOptedOut = false
+		r.exactForSetLegacyWarning = ""
+		r.exactForSetMu.Unlock()
+		return nil
+	}
+	r.exactForSetMu.Lock()
+	r.exactForSetState = -1
+	r.exactForSetOptedOut = false
+	emitNotice := !r.exactLegacyNoticed
+	if emitNotice {
+		r.exactLegacyNoticed = true
+		r.exactForSetLegacyWarning = exactLegacyNotice
+	} else {
+		r.exactForSetLegacyWarning = ""
+	}
+	r.exactForSetMu.Unlock()
+	if emitNotice && r.logger != nil {
+		rawAgentURI := ""
+		if r.config != nil {
+			rawAgentURI = r.config.AgentURI()
+		}
+		fields := []zap.Field{
+			zap.String("test_set", testSetID),
+			zap.String("agent_uri", pkg.ShownAgentURI(rawAgentURI)),
+		}
+		if agentVer != "" {
+			fields = append(fields, zap.String("agent_version", agentVer))
+		}
+		r.logger.Warn(exactLegacyNotice, fields...)
+	}
+	return nil
 }
 
 // sortedTests are set's tests, sorted.

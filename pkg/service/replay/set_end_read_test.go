@@ -171,9 +171,10 @@ func heldRead() ([]models.UnmatchedCall, error) {
 }
 
 // A held call whose miss a test's read takes (its connection ended in that
-// test) was not that test's: the test passes, and the set fails with the
-// call, named as held.
-func TestRunTestSet_AHeldCallATestsReadTakesFailsTheSetNotTheTest(t *testing.T) {
+// test) was not that test's: matching v3.13.23, it is reported in
+// TestReport.OutsideTestMisses (When: held_for_a_later_test) and never fails
+// a set whose tests passed on their own calls.
+func TestRunTestSet_AHeldCallATestsReadTakesIsNoticeNotFailure(t *testing.T) {
 	provenOn(t, true)
 	h := newPartialRunHarness(t, 3, 0)
 	h.instr.mockErrorsFor = misses(nil, heldRead)
@@ -189,28 +190,23 @@ func TestRunTestSet_AHeldCallATestsReadTakesFailsTheSetNotTheTest(t *testing.T) 
 			t.Fatalf("the held call was charged to %s: %+v", r.TestCaseID, r.FailureInfo.UnmatchedCalls)
 		}
 	}
-	if status != models.TestSetStatusFailed || rep.Status != string(models.TestSetStatusFailed) {
-		t.Fatalf("status %s (report %s); a held call no test answered must fail the set", status, rep.Status)
+	if status != models.TestSetStatusPassed || rep.Status != string(models.TestSetStatusPassed) {
+		t.Fatalf("status %s (report %s); a held call must not fail a set whose tests passed", status, rep.Status)
 	}
-	if len(rep.UnclaimedCalls) != 1 || !rep.UnclaimedCalls[0].Held || rep.UnclaimedCalls[0].ActualSummary != "Fetch orders" {
-		t.Fatalf("unclaimed calls %+v; want the held poll", rep.UnclaimedCalls)
+	if len(rep.UnclaimedCalls) != 0 {
+		t.Fatalf("unclaimed calls %+v; want none", rep.UnclaimedCalls)
 	}
-	reason := rep.FailureReason
-	if !strings.Contains(reason, "that keploy held for a later test's recording") || !strings.Contains(reason, "Kafka Fetch orders to kafka:9092") {
-		t.Fatalf("failure reason %q does not name the held call", reason)
-	}
-	if strings.Contains(reason, "before the set's first test") || strings.Contains(reason, "after the set's last test") {
-		t.Fatalf("failure reason %q says the held call was made outside the set's tests", reason)
+	if len(rep.OutsideTestMisses) != 1 || rep.OutsideTestMisses[0].When != models.OutsideHeld || rep.OutsideTestMisses[0].Protocol != "Kafka" {
+		t.Fatalf("outsideTestMisses %+v; want Kafka Fetch orders held_for_a_later_test", rep.OutsideTestMisses)
 	}
 	if h.replayer.notJudged("test-set-0") {
-		t.Fatal("the set is marked not judged; it was judged, FAILED")
+		t.Fatal("the set is marked not judged; it was judged, PASSED")
 	}
 }
 
-// A held call the set's end read files is named as held, apart from a call
-// made after the set's last test. It is no call made after the last test: a
-// recording whose stop had to kill the app (which leaves a call made after
-// the last test unjudged) still fails the set with it.
+// A held call the set's end read files is named in OutsideTestMisses as
+// held_for_a_later_test alongside after_last_test calls, without failing a
+// set whose tests passed (matching v3.13.23).
 func TestRunTestSet_AHeldCallTheSetsEndFilesIsNamedHeld(t *testing.T) {
 	provenOn(t, true)
 	both := func() ([]models.UnmatchedCall, error) {
@@ -220,30 +216,24 @@ func TestRunTestSet_AHeldCallTheSetsEndFilesIsNamedHeld(t *testing.T) {
 	}
 	h := newPartialRunHarness(t, 2, 0)
 	h.instr.mockErrorsFor = misses(nil, nil, both)
-	if status := h.run(t); status != models.TestSetStatusFailed {
-		t.Fatalf("status %s, want FAILED", status)
+	if status := h.run(t); status != models.TestSetStatusPassed {
+		t.Fatalf("status %s, want PASSED", status)
 	}
 	rep := h.report.report
-	if len(rep.UnclaimedCalls) != 2 {
-		t.Fatalf("unclaimed calls %+v; want the held poll and the publish", rep.UnclaimedCalls)
+	if len(rep.UnclaimedCalls) != 0 {
+		t.Fatalf("unclaimed calls %+v; want none", rep.UnclaimedCalls)
 	}
-	reason := rep.FailureReason
-	for _, want := range []string{
-		"1 call(s) that keploy held for a later test's recording, which no test of the set answered: Kafka Fetch orders to kafka:9092",
-		"1 call(s) after the set's last test that no mock answered, which no later test could take: HTTP POST /publish to broker:9099",
-	} {
-		if !strings.Contains(reason, want) {
-			t.Fatalf("failure reason %q does not say %q", reason, want)
-		}
+	if len(rep.OutsideTestMisses) != 2 || rep.OutsideTestMisses[0].When != models.OutsideHeld || rep.OutsideTestMisses[1].When != models.OutsideAfterLastTest {
+		t.Fatalf("outsideTestMisses %+v; want held_for_a_later_test and after_last_test", rep.OutsideTestMisses)
 	}
 
 	h = newPartialRunHarness(t, 2, 0)
 	h.replayer.testSetConf = cutRecordingConf{why: recordingKill}
 	h.instr.mockErrorsFor = misses(nil, nil, heldRead)
-	if status := h.run(t); status != models.TestSetStatusFailed || h.replayer.notJudged("test-set-0") {
-		t.Fatalf("a held call in a recording its stop cut: status %s, not judged %v; want FAILED, judged", status, h.replayer.notJudged("test-set-0"))
+	if status := h.run(t); status != models.TestSetStatusPassed || h.replayer.notJudged("test-set-0") {
+		t.Fatalf("a held call in a recording its stop cut: status %s, not judged %v; want PASSED, judged", status, h.replayer.notJudged("test-set-0"))
 	}
-	if reason := h.report.report.FailureReason; strings.Contains(reason, "the recording's stop had to kill the application") {
-		t.Fatalf("failure reason %q blames the recording's stop for a held call", reason)
+	if len(h.report.report.OutsideTestMisses) != 1 || h.report.report.OutsideTestMisses[0].When != models.OutsideHeld {
+		t.Fatalf("outsideTestMisses %+v; want held_for_a_later_test", h.report.report.OutsideTestMisses)
 	}
 }

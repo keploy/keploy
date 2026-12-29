@@ -76,16 +76,17 @@ type AgentClient struct {
 	// keploy's console, which keploy's CLI sets (SetConsole). nil, as New
 	// leaves it, says nothing: a program that embeds the client (a k8s
 	// proxy) writes its own stdout to its log, and a path can hold a token.
-	console      io.Writer
-	logger       *zap.Logger
-	dockerClient kdocker.Client //embedding the docker client to transfer the docker client methods to the core object
-	apps         sync.Map
-	client       http.Client
-	conf         *config.Config
-	agentCmd     *exec.Cmd             // Track the agent process
-	agentPTY     *agentUtils.PTYHandle // Track the PTY handle for interactive commands
-	mu           sync.Mutex
-	agentCancel  context.CancelFunc // Function to cancel the agent context
+	console            io.Writer
+	logger             *zap.Logger
+	dockerClient       kdocker.Client //embedding the docker client to transfer the docker client methods to the core object
+	apps               sync.Map
+	client             http.Client
+	conf               *config.Config
+	agentCmd           *exec.Cmd             // Track the agent process
+	agentPTY           *agentUtils.PTYHandle // Track the PTY handle for interactive commands
+	mu                 sync.Mutex
+	agentCancel        context.CancelFunc // Function to cancel the agent context
+	releaseUnsupported atomic.Bool        // cached true when talking to an older agent without /test-window/release
 
 	// agentContainer is the container Setup set the agent up to run in, in a
 	// docker mode (docker run, or as a service docker compose starts): the
@@ -151,11 +152,27 @@ type AgentClient struct {
 	// "" where it named none, and until one is answered.
 	agentVersion atomic.Pointer[string]
 
+	// clockMu guards clockOffset / clockBestRTT / clockSynced / clockSameHost,
+	// tracking (agentClock - clientClock) from models.AgentClockHeader and
+	// same-kernel identity from models.AgentBootIDHeader so a remote client can
+	// translate local timestamps onto the agent's clock without cross-host skew
+	// while a same-machine client uses zero offset and zero uncertainty.
+	clockMu       sync.Mutex
+	clockOffset   time.Duration
+	clockBestRTT  time.Duration
+	clockSynced   bool
+	clockSameHost bool
+	// localBootID overrides models.HostBootID in unit tests when non-nil.
+	localBootID func() string
+
 	// concurrentServing holds what the agent's last /storemocks answer said
 	// of serving a test the recordings it shares with the tests that ran
 	// beside it (models.ExactConcurrentHeader). Each StoreMocks clears it
 	// first: a store addresses an agent, possibly a fresh one.
 	concurrentServing atomic.Bool
+	// storeMocksExactAck holds whether the agent's last /storemocks answer
+	// advertised models.ExactServingAckHeader. Cleared before each StoreMocks.
+	storeMocksExactAck atomic.Bool
 
 	// saidNoClockRun says the client has said that an agent took no run id
 	// from it (handClockRun): it says so once.
@@ -168,11 +185,19 @@ type AgentClient struct {
 	// storeMocksPrelude is an optional callback run inside StoreMocks right
 	// after AgentBound filtering and before uploading mocks to the agent.
 	storeMocksPrelude atomic.Pointer[models.StoreMocksPrelude]
+
+	// startupHealth holds a consume-once clone of the /agent/health response
+	// headers captured by waitForAgent, so Set 1 of native/docker-run replays
+	// decides exact serving without making a second /agent/health request.
+	startupHealth atomic.Pointer[http.Header]
 }
 
 var (
 	_ models.AgentCaller             = (*AgentClient)(nil)
 	_ models.StoreMocksPreludeSetter = (*AgentClient)(nil)
+	_ pkg.ExactServingProber         = (*AgentClient)(nil)
+	_ pkg.StartupHealthReader        = (*AgentClient)(nil)
+	_ pkg.ExactStoreAckReader        = (*AgentClient)(nil)
 )
 
 // agentRun is one start of the agent.
@@ -389,11 +414,175 @@ func (a *AgentClient) AgentVersion() string {
 	return ""
 }
 
+// TakeStartupHealth returns and clears (consume-once) the /agent/health
+// response headers captured during waitForAgent (pkg.StartupHealthReader).
+func (a *AgentClient) TakeStartupHealth() http.Header {
+	if a == nil {
+		return nil
+	}
+	if p := a.startupHealth.Swap(nil); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// AgentStoreMocksExactAck reports whether the agent's last StoreMocks response
+// advertised models.ExactServingAckHeader (pkg.ExactStoreAckReader).
+func (a *AgentClient) AgentStoreMocksExactAck() bool {
+	return a.storeMocksExactAck.Load()
+}
+
+// SupportsExactServing queries GET /agent/health once to learn whether the
+// connected agent advertises models.ExactServingAckHeader (pkg.ExactServingProber).
+// Older agents (<= v3.13.23) answer 200 without the header -> (false, nil).
+// Transport failure, timeout, empty URI, or non-200 -> (false, err) so the
+// caller retries and stops the set as not judged rather than silently turning
+// strict matching off on a new agent.
+// Always updates (or clears) a.agentVersion so a prior set's agent version
+// never leaks after a downgrade, replacement, or probe failure.
+func (a *AgentClient) SupportsExactServing(ctx context.Context) (bool, error) {
+	if a == nil || a.conf == nil || strings.TrimSpace(a.conf.AgentURI()) == "" {
+		if a != nil {
+			a.noteAgentVersion(nil)
+		}
+		return false, errors.New("agent URI is empty")
+	}
+	pctx, cancel := context.WithTimeout(ctx, storeMocksEncodingProbeTimeout)
+	defer cancel()
+	req, err := newAgentRequest(pctx, http.MethodGet, fmt.Sprintf("%s/health", a.conf.AgentURI()), nil)
+	if err != nil {
+		a.noteAgentVersion(nil)
+		return false, err
+	}
+	res, err := doAgent(&a.client, req)
+	if err != nil {
+		a.noteAgentVersion(nil)
+		return false, err
+	}
+	defer func() { _ = res.Body.Close() }()
+	if _, err := io.Copy(io.Discard, io.LimitReader(res.Body, 64<<10)); err != nil {
+		a.noteAgentVersion(nil)
+		return false, err
+	}
+	if res.StatusCode != http.StatusOK {
+		a.noteAgentVersion(nil)
+		return false, fmt.Errorf("agent health check returned HTTP %d", res.StatusCode)
+	}
+	a.noteAgentVersion(res.Header)
+	return models.IsExactServingAck(res.Header.Get(models.ExactServingAckHeader)), nil
+}
+
 // noteAgentVersion keeps the version a successful answer's header names
-// (AgentVersion), "" where it names none.
+// (AgentVersion), "" where it names none or when h is nil.
 func (a *AgentClient) noteAgentVersion(h http.Header) {
-	v := h.Get(models.AgentVersionHeader)
+	var v string
+	if h != nil {
+		v = h.Get(models.AgentVersionHeader)
+	}
 	a.agentVersion.Store(&v)
+}
+
+// hostBootID returns the local kernel boot ID (or a test stub when set).
+func (a *AgentClient) hostBootID() string {
+	if a.localBootID != nil {
+		return strings.TrimSpace(a.localBootID())
+	}
+	return models.HostBootID()
+}
+
+// noteAgentClock updates the client's estimated (agentClock - clientClock)
+// offset from the agent's X-Keploy-Agent-Clock-Ns header. When the agent
+// supplies a non-empty X-Keploy-Agent-Boot-Id matching this host's kernel boot
+// ID, both processes share the same kernel clock (zero offset, zero
+// uncertainty). Otherwise, when the agent supplies "<recv_ns>,<send_ns>", it
+// uses the NTP 4-timestamp formula ((t_recv - reqStart) + (t_send - reqEnd)) / 2
+// so server-side handler work cancels identically to zero. High-RTT samples
+// never overwrite a tighter calibration.
+func (a *AgentClient) noteAgentClock(h http.Header, reqStart, reqEnd time.Time) {
+	if h == nil {
+		return
+	}
+	agentBootID := strings.TrimSpace(h.Get(models.AgentBootIDHeader))
+	if agentBootID != "" {
+		if localBootID := a.hostBootID(); localBootID != "" && agentBootID == localBootID {
+			a.clockMu.Lock()
+			a.clockSameHost = true
+			a.clockOffset = 0
+			a.clockBestRTT = 0
+			a.clockSynced = true
+			a.clockMu.Unlock()
+			return
+		}
+		a.clockMu.Lock()
+		if a.clockSameHost {
+			a.clockSameHost = false
+			a.clockSynced = false
+		}
+		a.clockMu.Unlock()
+	}
+	raw := strings.TrimSpace(h.Get(models.AgentClockHeader))
+	if raw == "" {
+		return
+	}
+	totalRTT := reqEnd.Sub(reqStart)
+	if totalRTT < 0 {
+		totalRTT = 0
+	}
+	var sample time.Duration
+	var netRTT time.Duration
+	if recvStr, sendStr, ok := strings.Cut(raw, ","); ok {
+		recvNs, err1 := strconv.ParseInt(strings.TrimSpace(recvStr), 10, 64)
+		sendNs, err2 := strconv.ParseInt(strings.TrimSpace(sendStr), 10, 64)
+		if err1 != nil || err2 != nil || recvNs <= 0 || sendNs <= 0 {
+			return
+		}
+		tRecv := time.Unix(0, recvNs)
+		tSend := time.Unix(0, sendNs)
+		serverWork := tSend.Sub(tRecv)
+		if serverWork < 0 || serverWork > totalRTT {
+			return
+		}
+		netRTT = totalRTT - serverWork
+		sample = (tRecv.Sub(reqStart) + tSend.Sub(reqEnd)) / 2
+	} else {
+		ns, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || ns <= 0 {
+			return
+		}
+		netRTT = totalRTT
+		sample = time.Unix(0, ns).Sub(reqStart.Add(totalRTT / 2))
+	}
+
+	a.clockMu.Lock()
+	defer a.clockMu.Unlock()
+	if a.clockSameHost {
+		return
+	}
+	diff := sample - a.clockOffset
+	if diff < 0 {
+		diff = -diff
+	}
+	if !a.clockSynced || netRTT <= a.clockBestRTT || (diff > 500*time.Millisecond && netRTT <= 25*time.Millisecond) {
+		a.clockOffset = sample
+		a.clockBestRTT = netRTT
+		a.clockSynced = true
+	}
+}
+
+// AgentClockOffset returns the measured (agentClock - clientClock) offset and
+// its uncertainty (half the best round-trip time) derived from the agent's
+// X-Keploy-Agent-Clock-Ns header without rounding small offsets to zero, or
+// (0, 0, true) when the agent's kernel boot ID matches this host's boot ID.
+func (a *AgentClient) AgentClockOffset() (offset, uncertainty time.Duration, ok bool) {
+	a.clockMu.Lock()
+	defer a.clockMu.Unlock()
+	if a.clockSameHost {
+		return 0, 0, true
+	}
+	if !a.clockSynced {
+		return 0, 0, false
+	}
+	return a.clockOffset, a.clockBestRTT / 2, true
 }
 
 // SendTestCaseFilter sends params, a filter that opens a test case and
@@ -1455,7 +1644,9 @@ func (a *AgentClient) MockOutgoing(ctx context.Context, opts models.OutgoingOpti
 	req.Header.Set("Content-Type", "application/json")
 
 	// Make the HTTP request
+	reqStart := time.Now()
 	res, err := doAgent(&a.client, req)
+	reqEnd := time.Now()
 	if err != nil {
 		return fmt.Errorf("failed to send request for mockOutgoing: %s", err.Error())
 	}
@@ -1480,6 +1671,7 @@ func (a *AgentClient) MockOutgoing(ctx context.Context, opts models.OutgoingOpti
 	}
 	a.clientTestsRead.Store(res.Header.Get(models.ClientTestsReadHeader) == models.ClientTestsRead)
 	a.noteAgentVersion(res.Header)
+	a.noteAgentClock(res.Header, reqStart, reqEnd)
 	return nil
 }
 
@@ -1945,6 +2137,7 @@ func (a *AgentClient) StoreMocks(ctx context.Context, filtered []*models.Mock, u
 	}
 	a.consumedPerTest.Store(false)
 	a.concurrentServing.Store(false)
+	a.storeMocksExactAck.Store(false)
 	a.mockWindows.reset()
 	caps := a.probeStoreMocksCaps(ctx)
 	if caps.batched {
@@ -1977,7 +2170,9 @@ func (a *AgentClient) StoreMocks(ctx context.Context, filtered []*models.Mock, u
 	if respErr != nil {
 		return respErr
 	}
-	a.concurrentServing.Store(res.Header.Get(models.ExactConcurrentHeader) == models.ExactConcurrentServes)
+	exactConcurrent := res.Header.Get(models.ExactConcurrentHeader) == models.ExactConcurrentServes
+	a.concurrentServing.Store(exactConcurrent)
+	a.storeMocksExactAck.Store(models.IsExactServingAck(res.Header.Get(models.ExactServingAckHeader)))
 	a.logger.Info("stored the mocks on the agent",
 		zap.Int("mocks", len(filtered)+len(unFiltered)),
 		// How many of them were read back from their mock file as they were
@@ -2085,7 +2280,7 @@ func (a *AgentClient) storeMocksStream(ctx context.Context, filtered []*models.M
 			// on the wire (191.05 MB against 186.56 MB).
 			zw, err = zstd.NewWriter(out,
 				zstd.WithEncoderLevel(zstd.SpeedFastest),
-				zstd.WithWindowSize(models.MockStreamZstdWindow),
+				zstd.WithWindowSize(storeMocksBatchZstdWindow),
 				zstd.WithEncoderConcurrency(1))
 			if err != nil {
 				_ = pw.CloseWithError(fmt.Errorf("start the zstd encoder: %w", err))
@@ -2128,9 +2323,11 @@ func (a *AgentClient) storeMocksStream(ctx context.Context, filtered []*models.M
 				}
 				for _, whole := range hydrated {
 					if err := enc.Encode(whole); err != nil {
+						clear(hydrated)
 						return err
 					}
 				}
+				clear(hydrated)
 				pos += len(chunk)
 			}
 			return nil
@@ -2414,7 +2611,9 @@ func (a *AgentClient) sendMockParams(ctx context.Context, params models.MockFilt
 	}
 	req.Header.Set("Content-Type", "application/json")
 
+	reqStart := time.Now()
 	res, err := doAgent(&a.client, req)
+	reqEnd := time.Now()
 	if err != nil {
 		return nil, false, fmt.Errorf("failed to send request for updatemockparams: %s", err.Error())
 	}
@@ -2443,7 +2642,11 @@ func (a *AgentClient) sendMockParams(ctx context.Context, params models.MockFilt
 	}
 	a.consumedPerTest.Store(res.Header.Get(models.ConsumedScopeHeader) == models.ConsumedScopePerTest)
 	a.noteAgentVersion(res.Header)
+	a.noteAgentClock(res.Header, reqStart, reqEnd)
 	a.mockWindows.note(res.Header.Get(models.MockWindowHeader))
+	if params.Exact != nil && !models.IsExactServingAck(res.Header.Get(models.ExactServingAckHeader)) {
+		return nil, false, fmt.Errorf("%w (agent_version=%q)", models.ErrExactServingAgentReplaced, strings.TrimSpace(res.Header.Get(models.AgentVersionHeader)))
+	}
 	if ex := params.Exact; ex != nil && ex.Stage {
 		rules := res.Header.Get(models.BackgroundRulesHeader)
 		a.stagedBackground.Store(&rules)
@@ -2452,13 +2655,15 @@ func (a *AgentClient) sendMockParams(ctx context.Context, params models.MockFilt
 }
 
 func (a *AgentClient) GetConsumedMocks(ctx context.Context) ([]models.MockState, error) {
-	// Create the URL with query parameters
-	url := fmt.Sprintf("%s/consumedmocks", a.conf.AgentURI())
+	// Create the URL with query parameters. Always advertise notice_only=1 so
+	// newer agents know this runner strips MockState.NoticeOnly carriers before
+	// accounting; older agents ignore unknown query parameters.
+	url := fmt.Sprintf("%s/consumedmocks?%s=1", a.conf.AgentURI(), models.NoticeOnlyReadQuery)
 	if models.SetEndRead(ctx) {
 		// The read of what was consumed after a set's last test, with the
 		// proven switch off: the agent moves the run's place to the set's
 		// end first. An agent that predates the parameter ignores it.
-		url += "?" + models.SetEndReadQuery + "=1"
+		url += "&" + models.SetEndReadQuery + "=1"
 	}
 	// Create a new GET request with the query parameter
 	req, err := newAgentRequest(ctx, "GET", url, nil)
@@ -4084,6 +4289,9 @@ func (a *AgentClient) waitForAgent(ctx context.Context, exited <-chan error, isD
 				return err
 			}
 			a.recordBoundProxyPorts(answer)
+			a.noteAgentVersion(answer)
+			cloned := answer.Clone()
+			a.startupHealth.Store(&cloned)
 			return nil
 		case <-ctx.Done():
 			// The caller's Ctrl+C -- or a goroutine in the caller's errgroup
@@ -4498,6 +4706,7 @@ func (a *AgentClient) Setup(ctx context.Context, cmd string, opts models.SetupOp
 	// native one has none, and its watches watch its process, not that
 	// container.
 	a.forgetAgentContainer()
+	a.startupHealth.Store(nil)
 
 	composeStatic := a.composeExcludedPorts(cmd, opts)
 	a.mu.Lock()
@@ -5613,6 +5822,49 @@ func (a *AgentClient) CloseActiveTestWindow(ctx context.Context, testName string
 	return nil
 }
 
+// ReleaseExactTest releases a test view held in pre-send mode on the agent
+// right before SimulateRequest sends the test's request, reclaiming any owned
+// recording taken strictly before notBefore. An older agent without the route
+// returns 404 and is cached as a no-op.
+func (a *AgentClient) ReleaseExactTest(ctx context.Context, testName string, notBefore time.Time) error {
+	if a.releaseUnsupported.Load() {
+		return nil
+	}
+	endpoint := fmt.Sprintf("%s/test-window/release", a.conf.AgentURI())
+	sep := "?"
+	if testName != "" {
+		endpoint += sep + "test=" + neturl.QueryEscape(testName)
+		sep = "&"
+	}
+	if !notBefore.IsZero() {
+		endpoint += sep + "not_before_ns=" + strconv.FormatInt(notBefore.UTC().UnixNano(), 10)
+	}
+	req, err := newAgentRequest(ctx, "POST", endpoint, nil)
+	if err != nil {
+		return fmt.Errorf("failed to create request: %s", err.Error())
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	res, err := doAgent(&a.client, req)
+	if err != nil {
+		return fmt.Errorf("failed to release exact test: %s", err.Error())
+	}
+	defer func() {
+		if closeErr := res.Body.Close(); closeErr != nil {
+			utils.LogError(a.logger, closeErr, "failed to close response body for release-exact-test; safe to ignore once")
+		}
+	}()
+	if res.StatusCode == http.StatusNotFound {
+		a.releaseUnsupported.Store(true)
+		return nil // older agent without the endpoint
+	}
+	if res.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(res.Body)
+		return fmt.Errorf("release exact test returned status %d: %s", res.StatusCode, string(body))
+	}
+	return nil
+}
+
 func (a *AgentClient) openTestErrorCapture(ctx context.Context, carry bool) error {
 	url := fmt.Sprintf("%s/test-capture/begin", a.conf.AgentURI())
 	if carry {
@@ -5623,6 +5875,9 @@ func (a *AgentClient) openTestErrorCapture(ctx context.Context, carry bool) erro
 		return fmt.Errorf("failed to create request: %s", err.Error())
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if tok := models.CaptureWindowToken(ctx); tok != "" {
+		req.Header.Set(models.CaptureWindowTokenHeader, tok)
+	}
 
 	res, err := doAgent(&a.client, req)
 	if err != nil {
@@ -6606,6 +6861,7 @@ func (a *AgentClient) PushScopeTableWithBackground(ctx context.Context, table ma
 		Series:       series,
 		Once:         once,
 		StartupRules: startupRules,
+		SessionCalls: models.DeclaredSessionCallsToHandFor(provenswitch.ExactMatching()),
 	})
 	if err != nil {
 		return fmt.Errorf("failed to marshal scope table: %w", err)
