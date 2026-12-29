@@ -74,21 +74,20 @@ func TestAMintedFieldsCopyIsAUseOfItWholeOrByWord(t *testing.T) {
 			in.Source = mMintedAs(mPath, hexForm)
 			mUsesOf(t, "a one-word id copied "+c.what+", "+order, Decide(in), ref)
 		}
-		// Without the rule, the copy uses the field's words as learning
-		// splits them: kept as it was.
+		// Without the rule, a full UUID copied whole is bound and used whole.
 		in, _ = mCopyInput(mRec, mLiv, mRec, mLiv, refFirst)
 		ds := Decide(in)
 		var fresh, used int
 		for _, d := range ds {
 			switch {
-			case d.Outcome == OutcomeFresh && d.Minted == nil:
+			case d.Outcome == OutcomeFresh && d.Minted == nil && d.At.Word == -1:
 				fresh++
-			case d.Outcome == OutcomeValue && d.From.Mock == "mock-300":
+			case d.Outcome == OutcomeValue && d.From.Mock == "mock-300" && d.At.Word == -1:
 				used++
 			}
 		}
-		if fresh != 5 || used != 5 {
-			t.Errorf("a UUID copied whole with no rule, %s: %s; want its five words bound and used at the copy", order, oDescribe(ds))
+		if fresh != 1 || used != 1 {
+			t.Errorf("a UUID copied whole with no rule, %s: %s; want 1 whole fresh bound and 1 whole use at the copy", order, oDescribe(ds))
 		}
 	}
 }

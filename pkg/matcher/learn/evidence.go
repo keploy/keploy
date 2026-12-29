@@ -1730,6 +1730,74 @@ func (oh *outsideHeld) asked(state bool, in ...map[int32]heldRoles) []int32 {
 	return slices.Compact(gs)
 }
 
+// holdsUUIDPart reports whether any outside recording's lists hold rec or live
+// as evidence for a part of a full UUID: any reading for a >= chanceBits part
+// (catching a glued whole UUID too), or standing alone as a whole id token
+// (idByte reading) for a shorter part where it is not merely set aside by a
+// before-call unchanged recording. Scans postings in place with zero
+// allocations.
+func (oh *outsideHeld) holdsUUIDPart(gs []givenWords, rec, live string, long bool, at time.Time) bool {
+	idRead := len(readings) - 1
+	matches := func(j int32, role heldRoles, isRec bool, word string) bool {
+		g := gs[j]
+		if isRec {
+			if role&inOwn == 0 || !g.givenBefore(at) {
+				return false
+			}
+		} else {
+			switch {
+			case role&inOwn != 0 && (len(g.same) > 0 || g.fAfter):
+			case role&inView != 0 && len(g.view.words) > 0:
+			case role&inViews != 0 && len(g.views) > 0:
+			default:
+				return false
+			}
+		}
+		if long {
+			return true
+		}
+		if len(g.same) > 0 && !g.fAfter && !g.unstated && !g.unread && g.answeredBefore(at) {
+			return false
+		}
+		switch {
+		case isRec:
+			return g.holds(idRead, word, true)
+		case role&inOwn != 0 && (len(g.same) > 0 || g.fAfter) && g.holds(idRead, word, true):
+			return true
+		case role&inView != 0 && g.view.holds(idRead, word, true):
+			return true
+		case role&inViews != 0 && slices.ContainsFunc(g.views, func(v answerLists) bool { return v.holds(idRead, word, true) }):
+			return true
+		}
+		return false
+	}
+	checkWord := func(word string, isRec bool) bool {
+		if word == "" {
+			return false
+		}
+		oh.fs.mu.Lock()
+		ids := oh.fs.post[word]
+		for _, id := range ids {
+			for _, p := range oh.byID.of(id) {
+				h := oh.ls[p.i]
+				if matches(h.g, h.role, isRec, word) {
+					oh.fs.mu.Unlock()
+					return true
+				}
+			}
+		}
+		oh.fs.mu.Unlock()
+		for _, i := range oh.open {
+			h := oh.ls[i]
+			if listsHold(h.l, word) && matches(h.g, h.role, isRec, word) {
+				return true
+			}
+		}
+		return false
+	}
+	return checkWord(rec, true) || checkWord(live, false)
+}
+
 // placeIndex is a call's ask of the set's postings of its texts' words
 // (postRuns) for its places (dc.ps): by a text's id there, the places
 // whose recorded text (rec) or round F's (live) it is, and the places a

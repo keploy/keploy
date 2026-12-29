@@ -275,6 +275,27 @@ func (dc *decider) mintedUses(out []Decision, fields []string) ([]Decision, []st
 		var texts []string // copyTexts, read at the first word that asks
 		for _, d := range group {
 			if d.Outcome == OutcomeFresh {
+				if d.At.Word < 0 && uuidForm(d.Recorded) {
+					if idx := slices.IndexFunc(ms, func(m mintedValue) bool {
+						return m.rec != d.Recorded && strings.Contains(m.rec, d.Recorded)
+					}); idx >= 0 {
+						m := ms[idx]
+						steps, ok := tokenStepAt(m.rec, m.live, d.Recorded, d.Full)
+						if !ok {
+							steps, ok = uuidStepAt(m.rec, m.live, d.Recorded, d.Full)
+						}
+						if ok {
+							u := use(path, d.At, -1, d.Recorded, d.Full, m, -1)
+							u.FromAt.Steps = append(slices.Clip(m.at.Steps), steps...)
+							d = u
+						} else {
+							d = twoValues(path, d.At, -1, d.Recorded, d.Full, m, -1)
+						}
+						res = append(res, d)
+						resFields = append(resFields, path)
+						continue
+					}
+				}
 				d = mintedCopy(d, ms, func(m mintedValue) bool {
 					if texts == nil {
 						texts = copyTexts(rec.Value, group)

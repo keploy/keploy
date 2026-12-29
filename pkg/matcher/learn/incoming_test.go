@@ -951,8 +951,8 @@ func TestAppMintedValueBindsBeforeLaterClientRequest(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			ds := Decide(tc.build(t))
-			if len(ds) != 5 {
-				t.Fatalf("got %d decisions (%s); want 5 UUID word decisions", len(ds), oDescribe(ds))
+			if len(ds) != 1 || ds[0].At.Word != -1 {
+				t.Fatalf("got %d decisions (%s); want 1 whole UUID decision", len(ds), oDescribe(ds))
 			}
 			for i, d := range ds {
 				if tc.wantRefusal != "" {

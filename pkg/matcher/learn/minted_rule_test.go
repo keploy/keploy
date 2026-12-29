@@ -154,10 +154,11 @@ func TestAMintedRuleDecidesANewIdWholeWhereLearningRefusedAPieceOfIt(t *testing.
 		}
 	}
 
-	// Every word learned made anew: one value now, its check the rule's.
+	// A full UUID with no rule and no earlier place is decided fresh whole;
+	// under the rule its check becomes the rule's.
 	in = oInput(mPath, mRec, mLiv, nil, nil)
-	if ds := Decide(in); len(ds) < 2 {
-		t.Fatalf("with no rule and no earlier place: %s; want each word made anew", oDescribe(ds))
+	if ds := Decide(in); len(ds) != 1 || ds[0].Outcome != OutcomeFresh || ds[0].At.Word != -1 {
+		t.Fatalf("with no rule and no earlier place: %s; want 1 whole fresh decision", oDescribe(ds))
 	}
 	in.Source = mMinted(mPath)
 	mFresh(t, "every word made anew", Decide(in), mRec, mLiv, mForm)
@@ -409,7 +410,7 @@ func TestAMintedFieldOfACallThatLandedElsewhereIsRefusedNamingTheRule(t *testing
 // answer) leaves the group to the rule, so the call is kept.
 func TestAMintedRuleDecidesAnIdWholeWhoseGroupAnEarlierAnswerShows(t *testing.T) {
 	const (
-		rec, live = "294e693b-0963-42b8-a8ba-8cdf7fb6d3f1", "22ee59fa-7c10-412d-b6e2-90ad3f5c7e18"
+		rec, live = "id-294e693b-0963-42b8-a8ba-8cdf7fb6d3f1", "id-22ee59fa-7c10-412d-b6e2-90ad3f5c7e18"
 		other     = "ab4e1a5f-ccca-48d0-8fb3-144c278387a7"
 	)
 	list := func(session string, ids ...string) *models.Mock {
@@ -427,8 +428,9 @@ func TestAMintedRuleDecidesAnIdWholeWhoseGroupAnEarlierAnswerShows(t *testing.T)
 	if d := oWord(t, Decide(in), "42b8", "412d"); d.Outcome != OutcomeValue || d.From.Mock != "mock-47" {
 		t.Fatalf("with no rule: %s; want the group bound to mock-47", oDescribe([]Decision{d}))
 	}
-	in.Source = mMinted(mPath)
-	mFreshBeside(t, "a group an earlier answer shows", Decide(in), rec, live, mForm, "42b8")
+	idForm := models.MintedForm{Prefix: "id-", MinLen: len(rec), MaxLen: len(rec)}
+	in.Source = mMintedAs(mPath, idForm)
+	mFreshBeside(t, "a group an earlier answer shows", Decide(in), rec, live, idForm, "42b8")
 }
 
 // Two ObjectIDs one process makes share its 5 random bytes (and their
@@ -496,18 +498,13 @@ func TestAMintedRuleBindsACopiedMultiWordUUIDWhole(t *testing.T) {
 		}
 	})
 
-	t.Run("copied_from_longer_in_scope_text_keeps_learning_values", func(t *testing.T) {
+	t.Run("copied_from_longer_in_scope_text_binds_whole", func(t *testing.T) {
 		earlier := []Earlier{oCarried("mock-5", "url.path", "/suites/"+mRec, "/suites/"+mLiv, 2*time.Second, time.Second, 1)}
 		in := oInput(mPath, mRec, mLiv, earlier, nil)
 		in.Source = mMinted(mPath)
 		ds := Decide(in)
-		if len(ds) != 5 {
-			t.Fatalf("got %d decisions (%s); want 5 word-level OutcomeValue decisions", len(ds), oDescribe(ds))
-		}
-		for _, d := range ds {
-			if d.Outcome != OutcomeValue || d.From.Mock != "mock-5" || d.Minted != nil {
-				t.Fatalf("got %s; want every word bound to mock-5 with no minted mark", oDescribe(ds))
-			}
+		if len(ds) != 1 || ds[0].Outcome != OutcomeValue || ds[0].At.Word != -1 || ds[0].From.Mock != "mock-5" || ds[0].Minted != nil || ds[0].Recorded != mRec || ds[0].Full != mLiv {
+			t.Fatalf("got %s; want 1 whole OutcomeValue bound to mock-5 with no minted mark", oDescribe(ds))
 		}
 	})
 
@@ -745,12 +742,12 @@ func TestWholeCopy_UUID(t *testing.T) {
 		}
 	})
 
-	t.Run("all_five_groups_differ_v4_stays_word_by_word", func(t *testing.T) {
+	t.Run("all_five_groups_differ_v4_binds_whole", func(t *testing.T) {
 		earlier := []Earlier{oCarried("mock-5", "body.cmd.query.entity_id", mRec, mLiv, 2*time.Second, time.Second, 1)}
 		in := oInput(mPath, mRec, mLiv, earlier, nil)
 		ds := Decide(in)
-		if len(ds) != 5 {
-			t.Fatalf("got %d decisions (%s); want 5 word-level OutcomeValue decisions", len(ds), oDescribe(ds))
+		if len(ds) != 1 || ds[0].Outcome != OutcomeValue || ds[0].At.Word != -1 || ds[0].From.Mock != "mock-5" || ds[0].Recorded != mRec || ds[0].Full != mLiv {
+			t.Fatalf("got %s; want 1 whole OutcomeValue bound to mock-5", oDescribe(ds))
 		}
 	})
 
@@ -827,7 +824,7 @@ func TestWholeCopy_UUID(t *testing.T) {
 			{"same-minute prefix v7 (with instant)", sameMinV7R, sameMinV7L, true},
 			{"all 5 groups differ v7 (with instant)", allDiffV7R, allDiffV7L, true},
 			{"non-RFC variant uuid with coinciding group", "1111aaaa-2222-48d1-2444-444455556666", "9999cccc-7777-48d1-2888-000011112222", true},
-			{"all 5 groups differ v4", mRec, mLiv, false},
+			{"all 5 groups differ v4", mRec, mLiv, true},
 			{"identical v4 uuids", coincV4Rec, coincV4Rec, false},
 			{"only 16-bit group changed v4 (no >=32-bit change)", "1111aaaa-2222-48d1-9444-444455556666", "1111aaaa-7777-48d1-9444-444455556666", false},
 			{"only 16-bit group changed v7 (no >=32-bit change)", "0195a1b2-2222-78d1-9444-444455556666", "0195a1b2-7777-78d1-9444-444455556666", false},

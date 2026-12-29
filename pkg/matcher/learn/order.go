@@ -486,6 +486,9 @@ func (dc *decider) text(path string, bare variables.Address, rec, live string, r
 	if d, ok := dc.oneToken(path, bare, rec, live, rd); ok {
 		return []Decision{d}, true
 	}
+	if d, ok := dc.oneUUID(path, bare, rec, live, rd); ok {
+		return []Decision{d}, true
+	}
 	if d, ok := dc.wholeCopy(path, bare, rec, live, rd); ok {
 		return []Decision{d}, true
 	}
@@ -924,20 +927,113 @@ func (dc *decider) wholeCopy(path string, bare variables.Address, rec, live stri
 	return dc.bound(path, bare, -1, changedInstant{r: rec, l: live, rec: rec}, src, ", the earliest place before the call that holds it whole in both runs"), true
 }
 
-// wholeCopyUUID reports whether rec and live are both UUIDs (uuidForm, any
-// version) that differ across runs, carry at least one >= chanceBits changed
-// group, and cannot be safely bound word by word: either at least one of their
-// 5 hex groups coincided (leaving fewer changed words than groups, so the
-// coinciding group would stay literal and break replay on the next run) or a
-// time-ordered UUID's unkeyed instant span is present in rd.Instants (which
-// textInstant would otherwise refuse as cannot-check).
+// wholeCopyUUID reports whether rec and live are both full UUIDs (uuidForm,
+// any version) that differ across runs and carry at least one >= chanceBits
+// changed group.
 func wholeCopyUUID(rec, live string, rd textReading) bool {
-	if rec == live || !uuidForm(rec) || !uuidForm(live) || len(rd.Words) >= len(rd.RecWords) && len(rd.Instants) == 0 {
+	if len(rd.At.Steps) > 0 || rec == live || !uuidForm(rec) || !uuidForm(live) {
 		return false
 	}
 	return slices.ContainsFunc(rd.Words, func(w readWord) bool {
 		return w.RecBits >= chanceBits && w.LiveBits >= chanceBits
 	})
+}
+
+// oneUUID decides a field that is a full UUID in both runs (wholeCopyUUID) as
+// one value, rather than splitting it into five hex words whose 4-hex version
+// and variant groups collide by chance across unrelated UUIDs. The split into
+// words stays only where the recording itself shows a part standing alone (or
+// holds the UUID glued inside a longer id token that holdsWord does not see),
+// or where a bound source's address does not read the UUID whole.
+func (dc *decider) oneUUID(path string, bare variables.Address, rec, live string, rd textReading) (Decision, bool) {
+	if !wholeCopyUUID(rec, live, rd) {
+		return Decision{}, false
+	}
+	whole := readWord{At: bare, Rec: rec, Live: live, Tokens: []wholeToken{{Kind: tokenID, Rec: rec, Live: live}}}
+	d := dc.word(path, bare, rec, live, rec, whole, false, nil)
+	switch d.Outcome {
+	case OutcomeValue:
+		if dc.boundWhole(d, rec, live) {
+			return d, true
+		}
+		return Decision{}, false
+	case OutcomeRefused:
+		return d, true
+	case OutcomeFresh:
+		if dc.uuidPartStandalone(rec, live, whole, rd) {
+			return Decision{}, false
+		}
+		return d, true
+	}
+	return Decision{}, false
+}
+
+// uuidPartStandalone reports whether any earlier place, outside recording, or
+// leaf of the call's own response shows a changed part of a full UUID standing
+// alone as a whole id token (or holds the UUID glued inside a longer id token,
+// or holds a >= chanceBits group of it), in which case oneUUID falls back to
+// word-by-word decisions.
+func (dc *decider) uuidPartStandalone(rec, live string, whole readWord, rd textReading) bool {
+	pi := dc.places()
+	// Catch a full UUID glued inside a longer id token (e.g. "prefix-<uuid>")
+	// where holdsWord(rec) misses it even though all 5 hex runs match.
+	at, all := pi.asked(whole)
+	for _, i32 := range askedPlaces(at, all, len(dc.ps)) {
+		p := dc.ps[i32]
+		if hr, okR := p.t.rec.contains(rec); !okR || hr && !placedFor(p, rec).recAfter {
+			return true
+		}
+		if hl, okL := p.t.live.contains(live); !okL || hl {
+			return true
+		}
+		if slices.ContainsFunc(p.t.views, func(v *readerText) bool { h, ok := v.contains(live); return !ok || h }) {
+			return true
+		}
+	}
+	gs, oh := dc.outside().words, dc.held()
+	idRead := len(readings) - 1
+	for _, w := range rd.Words {
+		long := w.RecBits >= chanceBits || w.LiveBits >= chanceBits
+		at, all := pi.asked(w)
+		for _, i32 := range askedPlaces(at, all, len(dc.ps)) {
+			p := dc.ps[i32]
+			if long {
+				hr, okR := p.t.rec.holdsWord(w.Rec)
+				hl, okL := p.t.live.holdsWord(w.Live)
+				if !okR || !okL || hr && !placedFor(p, w.Rec).recAfter || hl ||
+					slices.ContainsFunc(p.t.views, func(v *readerText) bool { h, ok := v.holdsWord(w.Live); return !ok || h }) {
+					return true
+				}
+				continue
+			}
+			// A short (< chanceBits) word at a before-call unchanged place
+			// (neither a test given nor an undeclared body) is set aside even
+			// word by word, so it does not force a full UUID to split.
+			if p.same() && p.state == stateBefore && !p.fUnstated && !p.gave && !p.undeclared {
+				continue
+			}
+			hr, okR := p.t.rec.holdsToken(tokenID, w.Rec)
+			hl, okL := p.t.live.holdsToken(tokenID, w.Live)
+			if !okR || !okL || hr && !placedFor(p, w.Rec).recAfter || hl ||
+				slices.ContainsFunc(p.t.views, func(v *readerText) bool { h, ok := v.holdsToken(tokenID, w.Live); return !ok || h }) {
+				return true
+			}
+		}
+		if oh.holdsUUIDPart(gs, w.Rec, w.Live, long, dc.in.At) {
+			return true
+		}
+		if dc.answerHoldsWord(w.Rec) != "" {
+			for _, a := range dc.in.Resp {
+				if a.Type == Instant {
+					continue
+				}
+				if heldIn(textForms(a.Value), w.Rec, idRead) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // dottedSignedToken reports whether rec and live are both two-part signed

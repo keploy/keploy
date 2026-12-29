@@ -210,13 +210,13 @@ func TestAPrefixedMintedValuesCopiesAreUsesOfIt(t *testing.T) {
 		mUsesOf(t, "a prefixed id copied whole"+order, Decide(in), ref)
 		in, ref = mCopyInput(pRec, pLiv, mRec, mLiv, refFirst)
 		in.Source = mMintedAs(mPath, f)
-		mUsesOf(t, "a prefixed id's bare UUID copied"+order, Decide(in), ref, 1, 2, 3, 4, 5)
+		mUsesOf(t, "a prefixed id's bare UUID copied"+order, Decide(in), ref)
 		in, ref = mCopyInput(pRec, pLiv, mRec, "0d9c8b7a-6f5e-4d3c-8b2a-1f0e9d8c7b6a", refFirst)
 		in.Source = mMintedAs(mPath, f)
 		ds := Decide(in)
 		for _, d := range ds {
 			if mAtPath(d) == ref && (d.Refusal == nil || d.Refusal.Kind != RefusalTwoSources) {
-				t.Errorf("FALSE GREEN? a prefixed id's bare UUID that round F sent apart%s: %s; want each word refused as two values", order, oDescribe([]Decision{d}))
+				t.Errorf("FALSE GREEN? a prefixed id's bare UUID that round F sent apart%s: %s; want refused as two values", order, oDescribe([]Decision{d}))
 			}
 		}
 	}
