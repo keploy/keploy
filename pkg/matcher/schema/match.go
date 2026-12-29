@@ -274,7 +274,7 @@ func Match(mock, test models.OpenAPI, testSetID string, mockSetID string, logger
 // regenerating it, so a provider on an older keploy and a consumer on a newer
 // one legitimately hold both spellings of the same field. Scoring those as a
 // mismatch drops a mock's score to 0 for a single-property schema, which
-// reports it as MISSED - a false failure caused purely by version skew.
+// reports it as FAILED - a false failure caused purely by version skew.
 func sameSchemaType(a, b interface{}) bool {
 	if a == b {
 		return true
