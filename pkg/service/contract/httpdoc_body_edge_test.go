@@ -93,3 +93,19 @@ func TestHTTPDocToOpenAPI_ArrayBodyEdgeCases(t *testing.T) {
 		})
 	}
 }
+
+func TestDecodeJSONBody_TrailingData(t *testing.T) {
+	t.Run("trailing whitespace is accepted", func(t *testing.T) {
+		if _, err := decodeJSONBody("{\"a\":1} \t\n"); err != nil {
+			t.Fatalf("unexpected error for trailing whitespace: %v", err)
+		}
+	})
+
+	for _, body := range []string{`{} }`, `[1]]`, `{} {}`, `{} garbage`, `true}`} {
+		t.Run(body, func(t *testing.T) {
+			if _, err := decodeJSONBody(body); err == nil {
+				t.Fatalf("decodeJSONBody(%q) succeeded, want trailing data error", body)
+			}
+		})
+	}
+}

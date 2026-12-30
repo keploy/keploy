@@ -183,6 +183,58 @@ func TestGenerateTableDiff_EmptyContainers(t *testing.T) {
 	}
 }
 
+func TestGenerateTableDiff_TrailingContent(t *testing.T) {
+	tests := []struct {
+		name     string
+		expected string
+		actual   string
+		wantDiff bool
+	}{
+		{
+			name:     "trailing whitespace stays valid JSON",
+			expected: "{}\n\t ",
+			actual:   `{}`,
+			wantDiff: false,
+		},
+		{
+			name:     "trailing closing brace is not valid JSON",
+			expected: `{} }`,
+			actual:   `{}`,
+			wantDiff: true,
+		},
+		{
+			name:     "trailing closing bracket is not valid JSON",
+			expected: `[1]]`,
+			actual:   `[1]`,
+			wantDiff: true,
+		},
+		{
+			name:     "trailing garbage is not valid JSON",
+			expected: `{} garbage`,
+			actual:   `{}`,
+			wantDiff: true,
+		},
+		{
+			name:     "trailing second document is not valid JSON",
+			expected: `{} {}`,
+			actual:   `{}`,
+			wantDiff: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			diff, err := GenerateTableDiff(tc.expected, tc.actual)
+			require.NoError(t, err)
+			if tc.wantDiff {
+				assert.NotEqual(t, "No differences found in JSON body after flattening.", diff)
+			} else {
+				assert.Equal(t, "No differences found in JSON body after flattening.", diff)
+			}
+		})
+	}
+}
+
 // BenchmarkGenerateTableDiffEmptyContainers diffs a list whose every element
 // went from an empty array to a filled one. Four times the elements should cost
 // about four times as much, not sixteen.

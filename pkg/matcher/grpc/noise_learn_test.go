@@ -496,3 +496,14 @@ func TestNoiseFieldPathsOfAListComparedIgnoringOrder(t *testing.T) {
 		t.Errorf("a field left as written for its noise mark: paths %v skipped %+v; want 3 PATTERN_TOO_NARROW by body.3", paths, skipped)
 	}
 }
+
+func TestDecodeJSON_TrailingData(t *testing.T) {
+	if _, ok := decodeJSON("{\"a\":1} \t\n"); !ok {
+		t.Fatal("decodeJSON rejected valid JSON with trailing whitespace")
+	}
+	for _, s := range []string{`{} }`, `[1]]`, `{} {}`, `{} garbage`, `true}`} {
+		if _, ok := decodeJSON(s); ok {
+			t.Errorf("decodeJSON(%q) accepted trailing data", s)
+		}
+	}
+}

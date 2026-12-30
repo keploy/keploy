@@ -3,6 +3,7 @@ package report
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 
@@ -91,8 +92,7 @@ func parseJSONLoose(s string) (any, error) {
 	}
 
 	// Check if there's any trailing content that would make it invalid JSON
-	var trailing any
-	if dec.Decode(&trailing) == nil {
+	if _, err := dec.Token(); err != io.EOF {
 		// There was trailing content, so return the original string
 		return s, nil
 	}

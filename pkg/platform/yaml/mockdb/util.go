@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"slices"
 	"strconv"
@@ -2000,10 +2001,10 @@ func decodeMocksJSON(docs []*yaml.NetworkTrafficDocJSON, logger *zap.Logger, rew
 				return nil, fmt.Errorf("failed to unmarshal mysql mock %q: %w", m.Name, err)
 			}
 			// Decode stops at the first complete value; json.Unmarshal
-			// rejects anything after it. Keep the stricter behaviour, so a
-			// truncated or concatenated spec still fails loudly instead of
-			// half-parsing into a mock with silently missing packets.
-			if dec.More() {
+			// rejects anything after it. dec.More() returns false for closing
+			// delimiters (} or ]), so check Token() for io.EOF to keep the
+			// stricter behaviour and reject any trailing token.
+			if _, err := dec.Token(); err != io.EOF {
 				return nil, fmt.Errorf("failed to unmarshal mysql mock %q: unexpected trailing content after spec", m.Name)
 			}
 			for i := range s.Requests {
