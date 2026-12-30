@@ -123,6 +123,10 @@ type TestReport struct {
 	// AbsentHeaderNamesUnsupported is true when at least one /updatemockparams
 	// ack in this test set lacked X-Keploy-Absent-Header-Names: v1 (older agent).
 	AbsentHeaderNamesUnsupported bool `json:"absentHeaderNamesUnsupported,omitempty" yaml:"absent_header_names_unsupported,omitempty" bson:"absentheadernamesunsupported,omitempty"`
+	// UncertainAnswerCount is the total number of uncertain-answer and
+	// date-choice serves observed across this test set, including any events
+	// beyond the per-test UncertainAnswers cap.
+	UncertainAnswerCount int `json:"uncertain_answer_count,omitempty" yaml:"uncertain_answer_count,omitempty" bson:"uncertain_answer_count,omitempty"`
 }
 
 // Three-state values for TestReport.DroppedJavaAgentsState.
@@ -280,6 +284,13 @@ type TestResult struct {
 	// excused during this test case by the per-test list or the requestheader
 	// bucket, attributed at excusal time by open test ID.
 	ExcusedAbsentHeaderNames []ExcusedAbsentHeader `json:"excusedAbsentHeaderNames,omitempty" yaml:"excused_absent_header_names,omitempty" bson:"excusedabsentheadernames,omitempty"`
+	// UncertainAnswers lists redacted uncertain-answer and date-choice notices
+	// recorded during this test case (capped at MaxUncertainAnswersPerTest
+	// unique entries per test).
+	UncertainAnswers []UncertainAnswerNotice `json:"uncertain_answers,omitempty" yaml:"uncertain_answers,omitempty" bson:"uncertain_answers,omitempty"`
+	// UncertainAnswerCount records the total uncertain-answer events observed
+	// for this test case when events exceed the per-test UncertainAnswers cap.
+	UncertainAnswerCount int `json:"uncertain_answer_count,omitempty" yaml:"uncertain_answer_count,omitempty" bson:"uncertain_answer_count,omitempty"`
 	// Answers are the answered calls (UnmatchedCall.Answer) charged to this
 	// test's window, or to the gap before it, as misses are: under the
 	// proven switch a pairing record's full round made and a background
@@ -713,8 +724,17 @@ type UnmatchedCall struct {
 	// VariableWhy mirrors MockMismatchReport.VariableWhy: why the variable
 	// pass refused the call as ClosestMock's, by names, never a value.
 	VariableWhy string `json:"variable_why,omitempty" yaml:"variable_why,omitempty"`
-	// At is when the call missed, so a client can tell which test made it.
+	// At is when the call arrived (when ArrivalAt is true) or when it missed.
 	At time.Time `json:"at,omitzero" yaml:"at,omitempty"`
+	// ArrivalAt reports that At was stamped at call arrival (from MarkCallRound /
+	// RoundSnapshot / RoundMeta) rather than at miss decision time.
+	ArrivalAt bool `json:"arrival_at,omitempty" bson:"arrivalat,omitempty" yaml:"arrival_at,omitempty"`
+	// KernelArrivalAt reports that At was stamped by the OS kernel (Linux
+	// SO_TIMESTAMPNS / SCM_TIMESTAMPNS) when the call's first bytes reached
+	// the proxy socket, rather than taken in userspace. Only a kernel-proven
+	// arrival timestamp after a test's response may move a miss out of its
+	// test.
+	KernelArrivalAt bool `json:"kernel_arrival_at,omitempty" bson:"kernelarrivalat,omitempty" yaml:"kernel_arrival_at,omitempty"`
 	// Kind is where the call was made, under the proven switch (MissInTest,
 	// MissExtraCall, MissOutsideTest); empty without it. Recorded is, for an
 	// extra call, how many times the test recorded that call.
@@ -1141,6 +1161,12 @@ const (
 	// non-discriminator recorded header keys. ClosestMock names the recording
 	// and Differs names "header.<key>" for each tolerated absent header key.
 	AnswerHeaderAbsentTolerated = "header_absent_tolerated"
+	// AnswerColdCacheOtherTest: a call during this test was answered from
+	// another test's recording via the cold-cache read pool while an own
+	// recording of the same kind and call shape stayed unused. Downstream
+	// noise learners must not learn noise from this test, and Diff names both
+	// the asked and recorded values.
+	AnswerColdCacheOtherTest = "cold_cache_other_test"
 )
 
 // AnsweredAsAnother reports whether answer says the call was answered with
@@ -1228,6 +1254,10 @@ type MockOutcome struct {
 	// and does not judge it. Without the switch neither is set.
 	Settled     bool   `json:"settled,omitempty"`
 	SettleError string `json:"settleError,omitempty"`
+	// ColdCacheNotices lists the deduplicated cold-cache READ fallback notices
+	// recorded during the replay, written as the agent stops under docker
+	// compose so the CLI summary can display them after the container exits.
+	ColdCacheNotices []ColdCacheNotice `json:"coldCacheNotices,omitempty"`
 }
 
 // MockSummaryFromSpec builds a protocol-generic summary string from a mock's spec.

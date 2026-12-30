@@ -72,6 +72,9 @@ func TestRunTestSet_ACallTheAppMakesAsItIsStoppedIsJudged(t *testing.T) {
 	if len(rep.UnclaimedCalls) != 1 || !strings.Contains(rep.FailureReason, "POST /publish to broker:9099") {
 		t.Fatalf("unclaimed %+v, reason %q; want the shutdown publish named", rep.UnclaimedCalls, rep.FailureReason)
 	}
+	if len(rep.OutsideTestMisses) != 0 {
+		t.Fatalf("outsideTestMisses %+v; want none when reported in UnclaimedCalls under KEPLOY_PROVEN=1", rep.OutsideTestMisses)
+	}
 	for _, r := range rep.Tests {
 		if r.Status != models.TestStatusPassed {
 			t.Fatalf("test %s is %s; the publish after the last answer is no test's", r.TestCaseID, r.Status)

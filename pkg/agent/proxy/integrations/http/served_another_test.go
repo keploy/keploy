@@ -40,14 +40,14 @@ func (c servedCall) answers() []*models.MockMismatchReport {
 
 // serveReported serves raw, a whole request, through decodeHTTP's replay on
 // a connection of its own, with a reporter that keeps every report.
-func serveReported(t *testing.T, h *HTTP, db *mockMemDb, raw string) servedCall {
+func serveReported(t *testing.T, h *HTTP, db integrations.MockMemDb, raw string) servedCall {
 	t.Helper()
 	return serveReportedWith(t, h, db, models.OutgoingOptions{}, raw)
 }
 
 // serveReportedWith is serveReported under opts (keploy.yml's noise, the
 // noise mode).
-func serveReportedWith(t *testing.T, h *HTTP, db *mockMemDb, opts models.OutgoingOptions, raw string) servedCall {
+func serveReportedWith(t *testing.T, h *HTTP, db integrations.MockMemDb, opts models.OutgoingOptions, raw string) servedCall {
 	t.Helper()
 	var mu sync.Mutex
 	var reports []*models.MockMismatchReport
@@ -108,7 +108,7 @@ func TestACallOfAnotherIDIsReportedAsAnsweredWithAnotherCallsRecording(t *testin
 	}
 	t.Run("off", func(t *testing.T) {
 		h := newHTTP()
-		got := serveReported(t, h, recordings(t, h), getUser("3"))
+		got := serveReported(t, h, &exactMatchingMockReplayDb{mockMemDb: recordings(t, h), armed: false}, getUser("3"))
 		if got.status != 200 || !strings.Contains(got.body, "Ada Lovelace") {
 			t.Fatalf("GET /users/3 got %d %q, want user 1's recording served (the default since #4289)", got.status, got.body)
 		}
@@ -164,7 +164,7 @@ func TestTheClosestOfSeveralBodiesIsReportedAsAnsweredWithAnotherCallsRecording(
 		return db
 	}
 	h := newHTTP()
-	got := serveReported(t, h, recordings(t, h, `{"q":"ada","page":1}`, `{"q":"alan","page":2}`), searchCall(`{"q":"ada","page":3}`))
+	got := serveReported(t, h, &exactMatchingMockReplayDb{mockMemDb: recordings(t, h, `{"q":"ada","page":1}`, `{"q":"alan","page":2}`), armed: false}, searchCall(`{"q":"ada","page":3}`))
 	if got.status != 200 {
 		t.Fatalf("the call got %d %q, want the closest recording served", got.status, got.body)
 	}
@@ -177,13 +177,13 @@ func TestTheClosestOfSeveralBodiesIsReportedAsAnsweredWithAnotherCallsRecording(
 	}
 
 	h = newHTTP()
-	exact := serveReported(t, h, recordings(t, h, `{"q":"ada","page":1}`, `{"q":"alan","page":2}`), searchCall(`{"q":"alan","page":2}`))
+	exact := serveReported(t, h, &exactMatchingMockReplayDb{mockMemDb: recordings(t, h, `{"q":"ada","page":1}`, `{"q":"alan","page":2}`), armed: false}, searchCall(`{"q":"alan","page":2}`))
 	if exact.status != 200 || !strings.Contains(exact.body, `"hit":2`) || len(exact.answers()) != 0 {
 		t.Fatalf("the recorded call got %d %q with %d answer reports, want its own recording and none", exact.status, exact.body, len(exact.answers()))
 	}
 
 	h = newHTTP()
-	one := serveReported(t, h, recordings(t, h, `{"q":"ada","page":1}`), searchCall(`{"q":"ada","page":3}`))
+	one := serveReported(t, h, &exactMatchingMockReplayDb{mockMemDb: recordings(t, h, `{"q":"ada","page":1}`), armed: false}, searchCall(`{"q":"ada","page":3}`))
 	if one.status != 200 || len(one.answers()) != 0 {
 		t.Fatalf("the call one recording's body keys answer got %d %q with %d answer reports, want it served with none", one.status, one.body, len(one.answers()))
 	}
@@ -192,8 +192,11 @@ func TestTheClosestOfSeveralBodiesIsReportedAsAnsweredWithAnotherCallsRecording(
 	// body-keys pass reads, is served the one recording of its method and
 	// path, no guess between calls.
 	h = newHTTP()
-	form := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
-		recordedAs(t, h, "mock-form-1", 1, orderOfID("1", "application/x-www-form-urlencoded", "qty=1&note=first"), jsonAnswer(200, `{"order":1}`), nil)}}
+	form := &exactMatchingMockReplayDb{
+		mockMemDb: &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
+			recordedAs(t, h, "mock-form-1", 1, orderOfID("1", "application/x-www-form-urlencoded", "qty=1&note=first"), jsonAnswer(200, `{"order":1}`), nil)}},
+		armed: false,
+	}
 	single := serveReported(t, h, form, orderOfID("1", "application/x-www-form-urlencoded", "qty=2&note=first"))
 	if single.status != 200 || len(single.answers()) != 0 {
 		t.Fatalf("the form call one recording answers got %d %q with %d answer reports, want it served with none", single.status, single.body, len(single.answers()))
@@ -243,7 +246,7 @@ func TestACallOfAnotherIDIsReportedOnEachPassThatServesIt(t *testing.T) {
 			if tc.correlate {
 				m.Spec.Correlations = []models.FieldCorrelation{{RequestPath: "body.key", ResponsePaths: []string{"body.order"}, RecordedValue: minted, ValueClass: "uuid"}}
 			}
-			got := serveReported(t, h, &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}, orderOfID("3", tc.contentType, tc.live))
+			got := serveReported(t, h, &exactMatchingMockReplayDb{mockMemDb: &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}, armed: false}, orderOfID("3", tc.contentType, tc.live))
 			if got.status != 200 {
 				t.Fatalf("POST /orders/3 got %d %q, want order 1's recording served", got.status, got.body)
 			}

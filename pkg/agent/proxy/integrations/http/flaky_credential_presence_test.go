@@ -274,11 +274,18 @@ func TestStrictMode_WebhookSignatureValueOnlyNotPresenceExcused(t *testing.T) {
 				t.Fatalf("KEPLOY_PROVEN=1 with rotated %s = %d, want 200", hdr, got)
 			}
 
-			// 3. With DisableAutoHeaderNoise=true, rotated signature must fail (502).
+			// 3. With DisableAutoHeaderNoise=true, rotated non-meaning signature
+			// still serves under the shared header rule (only RequestMeaningHeaders
+			// refuse on value change), while missing header still fails closed (502).
 			mNoAuto := recordedAs(t, h, "mock-wh-noauto", 1, recRaw, jsonAnswer(200, `{"ok":true}`), nil)
 			dbNoAuto := &learnDb{perTest: []*models.Mock{mNoAuto}}
-			if got := serveOne(t, h, dbNoAuto, models.OutgoingOptions{DisableAutoHeaderNoise: true}, liveRotated); got != 502 {
-				t.Fatalf("KEPLOY_PROVEN=1 DisableAutoHeaderNoise with rotated %s = %d, want 502", hdr, got)
+			if got := serveOne(t, h, dbNoAuto, models.OutgoingOptions{DisableAutoHeaderNoise: true}, liveRotated); got != 200 {
+				t.Fatalf("KEPLOY_PROVEN=1 DisableAutoHeaderNoise with rotated non-meaning %s = %d, want 200", hdr, got)
+			}
+			mNoAutoMiss := recordedAs(t, h, "mock-wh-noauto-miss", 1, recRaw, jsonAnswer(200, `{"ok":true}`), nil)
+			dbNoAutoMiss := &learnDb{perTest: []*models.Mock{mNoAutoMiss}}
+			if got := serveOne(t, h, dbNoAutoMiss, models.OutgoingOptions{DisableAutoHeaderNoise: true}, liveMissing); got != 502 {
+				t.Fatalf("KEPLOY_PROVEN=1 DisableAutoHeaderNoise with missing %s = %d, want 502", hdr, got)
 			}
 		})
 	}
@@ -408,7 +415,10 @@ func TestRepeatReadOf_WebhookSignaturePresencePreservedAndValueIgnored(t *testin
 
 func TestNonNoiseHeaderMismatches_ValueOnlyIgnoresRotatedValueButCountsAbsence(t *testing.T) {
 	t.Setenv(provenswitch.Env, "")
-	noise := NewRequestNoise(zap.NewNop(), models.OutgoingOptions{})
+	// Lax/outside-test noise (exact=false) puts Authorization in HeaderValueOnly;
+	// strict noise (exact=true, NewRequestNoise default) puts webhook signatures
+	// such as Stripe-Signature in HeaderValueOnly.
+	laxNoise := newRequestNoiseFor(zap.NewNop(), models.OutgoingOptions{}, false)
 
 	rec := map[string]string{
 		"Content-Type":  "application/json",
@@ -422,11 +432,27 @@ func TestNonNoiseHeaderMismatches_ValueOnlyIgnoresRotatedValueButCountsAbsence(t
 		"Content-Type": {"application/json"},
 	}
 
-	if got := nonNoiseHeaderMismatches(liveRotated, rec, noise.Header, noise.HeaderValueOnly); got != 0 {
-		t.Errorf("nonNoiseHeaderMismatches(rotated Authorization) = %d, want 0", got)
+	if got := nonNoiseHeaderMismatches(liveRotated, rec, laxNoise.Header, laxNoise.HeaderValueOnly); got != 0 {
+		t.Errorf("nonNoiseHeaderMismatches(rotated Authorization, lax noise) = %d, want 0", got)
 	}
-	if got := nonNoiseHeaderMismatches(liveMissing, rec, noise.Header, noise.HeaderValueOnly); got != 1 {
-		t.Errorf("nonNoiseHeaderMismatches(missing Authorization) = %d, want 1", got)
+	if got := nonNoiseHeaderMismatches(liveMissing, rec, laxNoise.Header, laxNoise.HeaderValueOnly); got != 1 {
+		t.Errorf("nonNoiseHeaderMismatches(missing Authorization, lax noise) = %d, want 1", got)
+	}
+
+	strictNoise := NewRequestNoise(zap.NewNop(), models.OutgoingOptions{})
+	recSig := map[string]string{
+		"Content-Type":     "application/json",
+		"Stripe-Signature": "t=1,v1=aaa",
+	}
+	liveSigRotated := http.Header{
+		"Content-Type":     {"application/json"},
+		"Stripe-Signature": {"t=2,v1=bbb"},
+	}
+	if got := nonNoiseHeaderMismatches(liveSigRotated, recSig, strictNoise.Header, strictNoise.HeaderValueOnly); got != 0 {
+		t.Errorf("nonNoiseHeaderMismatches(rotated Stripe-Signature, strict noise) = %d, want 0", got)
+	}
+	if got := nonNoiseHeaderMismatches(liveMissing, recSig, strictNoise.Header, strictNoise.HeaderValueOnly); got != 1 {
+		t.Errorf("nonNoiseHeaderMismatches(missing Stripe-Signature, strict noise) = %d, want 1", got)
 	}
 }
 
@@ -806,14 +832,17 @@ func TestExtraSignatureInLiveOnly_ProvenRefusesAndDefaultAllows(t *testing.T) {
 		"Content-Length: 12\r\n\r\n" +
 		`{"evt":"ok"}`
 
-	t.Run("proven_refuses_extra_signature_in_live_with_502", func(t *testing.T) {
+	// Under the shared header rule, extra live-only non-meaning headers
+	// (such as Stripe-Signature) rank instead of refusing in both modes,
+	// matching v3.13.23 HeadersContainKeys.
+	t.Run("proven_allows_extra_signature_in_live_with_200", func(t *testing.T) {
 		t.Setenv(provenswitch.Env, "1")
 		lastRequestNoise.Store(nil)
 		h := newHTTP()
 		m := recordedAs(t, h, "mock-stripe-extra-proven", 1, recRaw, jsonAnswer(200, `{"ok":true}`), nil)
 		db := &learnDb{perTest: []*models.Mock{m}}
-		if got := serveOne(t, h, db, models.OutgoingOptions{}, liveExtra); got != 502 {
-			t.Fatalf("KEPLOY_PROVEN=1 stripe-extra-live = %d, want 502", got)
+		if got := serveOne(t, h, db, models.OutgoingOptions{}, liveExtra); got != 200 {
+			t.Fatalf("KEPLOY_PROVEN=1 stripe-extra-live = %d, want 200", got)
 		}
 	})
 

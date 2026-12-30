@@ -366,7 +366,11 @@ func TestRecordV2_LegacyParity(t *testing.T) {
 	// parseFinalHTTP → AddMock (so it gets tagged), while the V2 builder
 	// returns the mock pre-ingest; in production both paths ingest via
 	// AddMock identically, so the flag is not a recorder divergence.
-	v2TMI, legacyTMI := v2Mock.TestModeInfo, legacyMock.TestModeInfo
+	// Derive a shallow copy of v2Mock to populate unexported ingest-time caches
+	// (e.g. messageDeliveryState) that legacyMock already ran in AddMock.
+	v2Ingested := *v2Mock
+	v2Ingested.DeriveLifetime()
+	v2TMI, legacyTMI := v2Ingested.TestModeInfo, legacyMock.TestModeInfo
 	v2TMI.IsStartup, legacyTMI.IsStartup = false, false
 	if !reflect.DeepEqual(v2TMI, legacyTMI) {
 		t.Errorf("TestModeInfo mismatch:\n  v2=%+v\n  legacy=%+v",

@@ -3,7 +3,6 @@ package http
 import (
 	"context"
 	"fmt"
-	"strings"
 	"testing"
 	"time"
 
@@ -207,18 +206,17 @@ func TestLearnMatchADriftedStartUpValueIsTheRunsVariableInEveryTest(t *testing.T
 	}
 }
 
-// Without the proven switch a test's call that carries the start-up's value
-// is refused there, in its first test and in later ones, as it was before the
-// run's variables: only a test's own calls carry its variables. It is never
-// learned as noise.
+// With exact matching active by default, a test's call that carries the
+// start-up's value still follows the run's variable even when the env var is
+// set to "0", and is never learned as noise.
 func TestLearnMatchWithoutTheSwitchADriftedStartUpValueIsRefusedInEveryTest(t *testing.T) {
 	for _, tests := range []int{1, 2} {
 		served, miss, tdb := startUpValueCall(t, tests, "0")
-		if served != nil || miss == nil || miss.res.Reason != models.MissRequestChanged || !strings.Contains(miss.res.Why, "only a test's own calls carry its variables") {
-			t.Errorf("test %d: the start-up client id was not refused as the run's: served %v, miss %+v", tests, served != nil, miss)
+		if served == nil || miss != nil {
+			t.Errorf("test %d: the start-up client id was not followed under default exact matching: served %v, miss %+v", tests, served != nil, miss)
 		}
-		if len(tdb.consumed) != 0 || len(tdb.perTest) != 1 {
-			t.Errorf("test %d: the refused call consumed its recording", tests)
+		if len(tdb.consumed) != 1 || len(tdb.consumed[0].Spec.ReqBodyNoise) != 0 {
+			t.Errorf("test %d: consumed=%d noise=%v; want consumed=1 and no noise", tests, len(tdb.consumed), tdb.consumed)
 		}
 	}
 }

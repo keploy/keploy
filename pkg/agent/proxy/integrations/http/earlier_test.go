@@ -50,11 +50,12 @@ func (d ownGateDb) FindStagedNotOwned(kind models.Kind, call integrations.CallRo
 	return "", true
 }
 
-// anyRoundDb is ownGateDb whose staged lookup shows each of its recordings
-// whatever round the call read, a round never marked included: a store
-// that would name an earlier recording without the switch, under which
-// nothing marks a call's round, so only the switch keeps it unnamed.
+// anyRoundDb is ownGateDb with exact matching disarmed and a staged lookup
+// that shows each recording regardless of call round: disarming exact matching
+// keeps earlier recordings unnamed.
 type anyRoundDb struct{ ownGateDb }
+
+func (d anyRoundDb) ExactMatchingArmed() bool { return false }
 
 func (d anyRoundDb) HoldToRound(integrations.CallRound) (integrations.MockMemDb, func() bool) {
 	return d, func() bool { return false }

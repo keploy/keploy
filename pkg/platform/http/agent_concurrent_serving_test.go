@@ -63,15 +63,21 @@ func TestTheConcurrentServingCapabilityComesFromStoreMocks(t *testing.T) {
 			t.Fatal("an agent that cannot serve shared recordings was believed to")
 		}
 	})
-	t.Run("with the switch off the wire is unchanged", func(t *testing.T) {
+	t.Run("with KEPLOY_PROVEN unset exact matching is still active by default", func(t *testing.T) {
 		t.Setenv(provenswitch.Env, "")
-		srv := serveConc(t, &concSvc{serves: true})
-		c := newClient(t, srv.URL+"/agent")
-		if err := c.StoreMocks(ctx, f, u); err != nil {
+		cYes := newClient(t, serveConc(t, &concSvc{serves: true}).URL+"/agent")
+		if err := cYes.StoreMocks(ctx, f, u); err != nil {
 			t.Fatal(err)
 		}
-		if c.ServesConcurrent() {
-			t.Fatal("believed with the switch off")
+		if !cYes.ServesConcurrent() {
+			t.Fatal("agent serving shared recordings was not believed with default exact matching active")
+		}
+		cNo := newClient(t, serveConc(t, &concSvc{serves: false}).URL+"/agent")
+		if err := cNo.StoreMocks(ctx, f, u); err != nil {
+			t.Fatal(err)
+		}
+		if cNo.ServesConcurrent() {
+			t.Fatal("agent not serving shared recordings was believed with KEPLOY_PROVEN unset")
 		}
 	})
 	t.Run("each store starts afresh", func(t *testing.T) {

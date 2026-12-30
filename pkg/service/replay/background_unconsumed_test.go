@@ -332,7 +332,7 @@ func TestRunTestSet_UnconsumedBackgroundOrWorkerMocks(t *testing.T) {
 			wantOwned:       []string{"mock-own-1", "mock-boot-1"},
 		},
 		{
-			name:     "negative: switch on worker-rule mock in test mapping stays enforced when dropped by WithoutWorkerRuleEntries",
+			name:     "switch on non-delivery worker-rule mock in test mapping is promoted to reusable optional worker scope",
 			proven:   true,
 			filtered: func() []*models.Mock { return []*models.Mock{own1(), jwksFiltered()} },
 			testEntries: []models.MockEntry{
@@ -340,12 +340,11 @@ func TestRunTestSet_UnconsumedBackgroundOrWorkerMocks(t *testing.T) {
 				{Name: "mock-jwks-1", Kind: string(models.Mongo)},
 			},
 			workerEntries:   []models.MockEntry{{Name: "mock-jwks-1", Kind: string(models.Mongo), Reason: models.WorkerRuleReason("jwks")}},
-			wantSetStatus:   models.TestSetStatusFailed,
-			wantTestStatus:  models.TestStatusFailed,
-			wantMissingRows: 1,
-			wantUnconsumed:  []models.UnconsumedMock{{Name: "mock-jwks-1", Kind: string(models.Mongo)}},
-			wantOwned:       []string{"mock-own-1", "mock-jwks-1"},
-			wantNotInWorker: []string{"mock-jwks-1"},
+			wantSetStatus:   models.TestSetStatusPassed,
+			wantTestStatus:  models.TestStatusPassed,
+			wantMissingRows: 0,
+			wantOwned:       []string{"mock-own-1"},
+			wantInWorker:    []string{"mock-jwks-1"},
 		},
 		{
 			name:           "negative: switch on source keploy-test does not excuse window-owned mock via rejected startup",

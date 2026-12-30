@@ -175,8 +175,14 @@ func TestUnderTheSwitchAnUnmarkedSetSaysOnceItsCallsAreMatchedExactlyAndItsVaryi
 				t.Fatalf("the line does not say the set's calls are matched exactly and its varying fields were never learned, so they are refused, for want of the mark: %q", e.Message)
 			}
 			// The line itself says how to correct it, as its next step does
-			// in full.
-			if fix := "to correct it, record the test set again with KEPLOY_PROVEN=1"; !strings.Contains(e.Message, fix) || strings.Contains(tc.next, "enterprise") != strings.Contains(e.Message, "using keploy enterprise to learn them") {
+			// in full. Default mode never prints the internal switch name.
+			fix := "to correct it, record the test set again"
+			wantNextPrefix := "record the test set again"
+			if tc.on {
+				fix = "to correct it, record the test set again with KEPLOY_PROVEN=1"
+				wantNextPrefix = "record the test set again with KEPLOY_PROVEN=1"
+			}
+			if !strings.Contains(e.Message, fix) || strings.Contains(tc.next, "enterprise") != strings.Contains(e.Message, "using keploy enterprise to learn them") {
 				t.Fatalf("the line does not say how to correct it (%q, %s): %q", fix, tc.next, e.Message)
 			}
 			fields := e.ContextMap()
@@ -188,8 +194,11 @@ func TestUnderTheSwitchAnUnmarkedSetSaysOnceItsCallsAreMatchedExactlyAndItsVaryi
 				t.Fatalf("the line says the set carries %v; want %v", fields["recordedWith"], tc.recordedWith)
 			}
 			next, _ := fields["next_step"].(string)
-			if !strings.Contains(next, "record the test set again with KEPLOY_PROVEN=1") || !strings.Contains(next, tc.next) || !strings.Contains(next, "learns") {
-				t.Fatalf("the line's next step %q does not say to record the set again under the switch %s, which learns its varying fields", next, tc.next)
+			if !strings.Contains(next, wantNextPrefix) || !strings.Contains(next, tc.next) || !strings.Contains(next, "learns") {
+				t.Fatalf("the line's next step %q does not say to record the set again %s, which learns its varying fields", next, tc.next)
+			}
+			if !tc.on && strings.Contains(e.Message+next, "KEPLOY_PROVEN") {
+				t.Fatalf("default mode must not mention KEPLOY_PROVEN in user-facing logs: msg=%q next=%q", e.Message, next)
 			}
 			if strings.Contains(e.Message+next, "today's rules") {
 				t.Fatalf("the line says the set is served by today's rules: %q (next step %q)", e.Message, next)

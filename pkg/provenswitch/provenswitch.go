@@ -97,6 +97,13 @@ func On() bool {
 	return err == nil && on
 }
 
+// ExactMatching reports whether exact mock matching is active. It is always
+// true so strict matching runs by default while non-matching behaviour stays
+// gated on On().
+func ExactMatching() bool {
+	return true
+}
+
 // Pin fixes this process's switch for the rest of its life, on or off, and
 // stops it reading KEPLOY_PROVEN. The agent pins from its --proven flag, so the
 // CLI that started it is the only thing that decides.

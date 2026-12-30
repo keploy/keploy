@@ -40,14 +40,6 @@ const (
 	heldExchangeOverhead    = int64(256)
 )
 
-// overlapSettleWindow bounds how long the recorder waits for a potentially
-// already-captured next client chunk when ConnSeq has a gap between a command
-// and its response, ClientStream currently has no buffered chunk, and the
-// producer does not supply Session.Order. When Session.Order is set (proxy
-// relay and ordered capture producers), StreamedBefore settles ordering
-// deterministically without a fixed timer.
-var overlapSettleWindow = 50 * time.Millisecond
-
 // closedStop is a pre-closed stop channel for non-blocking FakeConn.PeekOrStop.
 var closedStop = func() <-chan struct{} {
 	ch := make(chan struct{})
@@ -69,10 +61,15 @@ type heldExchange struct {
 }
 
 // overlapHold buffers exchanges whose responses ended strictly after a
-// subsequent client command was already captured. On genuine client pipelining
-// of depth D, all D commands receive all D responses and either a later
-// command starts at or after maxRespEnd or ClientStream ends/idles with zero
-// unanswered commands — confirming and releasing every held mock in order.
+// subsequent client command was already captured, or may have (clientUnknown).
+// On genuine client pipelining of depth D, all D commands receive all D
+// responses, and a later command that starts at or after maxRespEnd confirms
+// and releases every held mock in order. So does the end of ClientStream, or an
+// exchange read after them, where clientHasCommandBefore proves that no command
+// is missing. An empty stream confirms nothing.
+// None of them confirms what is held once bytes are missing that the server sent
+// after the first held command (connLossTracker.lostSince): with a whole response
+// lost the deficit closes only if a command was lost too.
 // When a whole response was dropped (or a truncated packet over-read into the
 // next response), the deficit never closes cleanly: when DestStream hits EOF,
 // a server disconnect, a framing fault, a malformed no-response command, or
@@ -195,8 +192,11 @@ func (o *overlapHold) queueNoResp(sess *supervisor.Session, reqTs time.Time, byt
 // lower batch targets (overlapEvictTargetCount / overlapEvictTargetBytes) so
 // sustained pipelines do not trigger eviction on every single exchange. It
 // stops before any unresolved pendingPrepare slot and emits each evicted mock
-// before advancing HoldFrom to the earliest remaining held exchange.
-func (o *overlapHold) evictToCap(sess *supervisor.Session) {
+// before advancing HoldFrom to the earliest remaining held exchange. It stops
+// before the first response that ended in the read short of bytes too (short:
+// connLossTracker.shortGroup): what it lacks may be a response lost before that
+// one, which the next read tells.
+func (o *overlapHold) evictToCap(sess *supervisor.Session, short uint32) {
 	countOver, bytesOver := o.exceedsCap()
 	if !countOver && !bytesOver {
 		return
@@ -204,7 +204,7 @@ func (o *overlapHold) evictToCap(sess *supervisor.Session) {
 	evicted := 0
 	for evicted < len(o.items) && (o.answeredCount > overlapEvictTargetCount || o.bufferedBytes > overlapEvictTargetBytes) {
 		it := o.items[evicted]
-		if it.pendingPrepare {
+		if it.pendingPrepare || short != 0 && it.respEnd == short {
 			break
 		}
 		if it.emit != nil {
@@ -316,61 +316,98 @@ func seqLater(a, b uint32) uint32 {
 	return a
 }
 
-// clientHasCommandBefore reports whether ClientStream's next unread chunk was
-// captured strictly before limit (Chunk.CapturedBefore). It first peeks
-// non-blockingly; if no chunk is buffered yet, it asks the producer via
-// Session.StreamedBefore whether any client chunk captured before limit can
-// still arrive, waiting deterministically until either that chunk arrives or
-// the producer confirms none remains. When the producer does not supply
-// Session.Order (e.g. synthetic tests or unordered capture), it falls back to
-// waiting up to settle for an in-flight chunk or stream end.
-func clientHasCommandBefore(sess *supervisor.Session, limit uint32, settle time.Duration) bool {
+// clientOrder says whether a client chunk captured before a server chunk is
+// still to be read. clientUnknown, the zero value, is not a "no": an exchange
+// recorded on it may hold the answer to another command, so its caller holds
+// the exchange.
+type clientOrder uint8
+
+const (
+	clientUnknown clientOrder = iota // nothing says either way
+	clientNone                       // every such chunk was read
+	clientBefore                     // one is still to be read
+)
+
+// errLostBytes is why an exchange stays unproven when the capture was found to
+// have lost bytes of the connection while it was in hand: a command sent before
+// its response may be among them.
+var errLostBytes = errors.New("the capture lost bytes of the connection")
+
+// clientHasCommandBefore says whether a client chunk captured before the chunk
+// numbered limit (Chunk.CapturedBefore) is still to be read. The next chunk on
+// the client's stream answers it. With none there, the producer does
+// (Session.StreamedBefore), and this waits for as long as the producer says one
+// may still come. When the producer cannot say, the answer is clientUnknown at
+// once: the stream of an idle client and one whose next chunk is late are both
+// empty, and no wait, however long, tells them apart.
+//
+// A stream that ended hands on nothing more, so what the producer says then is
+// final. With no producer to ask, io.EOF is taken for "no such chunk": it is how
+// a producer that delivered everything ends a stream. A reader closed while its
+// producer could still send (fakeconn.ErrClosed) may have missed one.
+//
+// "All handed on" is no proof if the producer lost the chunk. One that finds so
+// says it on the session before it answers (Session.Order), with the loss flag,
+// which stays set for the connection's life, and an incomplete mark, which the
+// next mock takes. Both are read after the answer:
+//   - Made since this was called, a mark on a flagged connection ends the wait
+//     with errLostBytes: nothing read later settles it. So does the flag alone,
+//     unless count, the recorder's own count of the server's bytes, tells what is
+//     missing (connLossTracker.tells).
+//   - A mark from before, on a flagged connection, leaves it unknown. It may be
+//     for a chunk captured long after limit (a relay marks a chunk as it drops
+//     it, a full queue ahead of the parser), so the client's next chunk settles
+//     it, and the end of the stream does not.
+//   - The flag alone, from before, says nothing: it may be for bytes of the
+//     server, or for a loss the recording has got past.
+//
+// A producer that numbers chunks by the count of the server's bytes refuses to
+// say what came before the one that ends where the count wraps, every 2 GiB
+// (number 1). The client's next command settles that. If the client closes
+// instead, nothing does, and what is held by then is left out though nothing was
+// lost: the last exchange, and of a pipelining client every one held before it.
+//
+// An error comes with clientUnknown only, and says that nothing read later can
+// settle it.
+func clientHasCommandBefore(sess *supervisor.Session, count *connLossTracker, limit uint32) (clientOrder, error) {
 	if limit == 0 {
-		return false
+		return clientNone, nil
 	}
-	c, err := sess.ClientStream.PeekOrStop(closedStop)
-	if err == nil {
-		return c.ConnSeq != 0 && c.CapturedBefore(limit)
-	}
-	if !errors.Is(err, fakeconn.ErrStopped) {
-		return false
-	}
-	if sess.Order != nil {
-		for {
-			end, ok, changed := sess.StreamedBefore(fakeconn.FromClient, limit)
-			if ok {
-				if sess.ClientStream.Consumed() >= end {
-					return false
-				}
-				c, err := sess.ClientStream.PeekOrStop(nil)
-				if err != nil {
-					return false
-				}
-				return c.ConnSeq != 0 && c.CapturedBefore(limit)
+	flagged := sess.HasCaptureLoss
+	marked := func() bool { return flagged() && sess.IsMockIncomplete() }
+	hadFlag, hadMark := flagged(), marked()
+	stop := closedStop
+	for {
+		c, err := sess.ClientStream.PeekOrStop(stop)
+		if err == nil {
+			switch {
+			case c.ConnSeq == 0:
+				return clientUnknown, fakeconn.ErrUnnumbered
+			case c.CapturedBefore(limit):
+				return clientBefore, nil
 			}
-			if changed == nil {
-				break
-			}
-			c, err := sess.ClientStream.PeekOrStop(changed)
-			if err == nil {
-				return c.ConnSeq != 0 && c.CapturedBefore(limit)
-			}
-			if !errors.Is(err, fakeconn.ErrStopped) {
-				return false
-			}
+			return clientNone, nil
+		}
+		ended := !errors.Is(err, fakeconn.ErrStopped)
+		end, ok, changed := sess.StreamedBefore(fakeconn.FromClient, limit)
+		allRead := ok && sess.ClientStream.Consumed() >= end ||
+			sess.Order == nil && errors.Is(err, io.EOF)
+		lost := marked()
+		switch {
+		case lost && !hadMark, flagged() && !hadFlag && !count.tells():
+			return clientUnknown, errLostBytes
+		case allRead && !lost:
+			return clientNone, nil
+		case ended:
+			return clientUnknown, err
+		case ok && !allRead:
+			stop = nil // the chunk is on its way to the stream: wait for it
+		case allRead, changed == nil:
+			return clientUnknown, nil
+		default:
+			stop = changed
 		}
 	}
-	if settle <= 0 {
-		return false
-	}
-	stop := make(chan struct{})
-	timer := time.AfterFunc(settle, func() { close(stop) })
-	defer timer.Stop()
-	c, err = sess.ClientStream.PeekOrStop(stop)
-	if err != nil {
-		return false
-	}
-	return c.ConnSeq != 0 && c.CapturedBefore(limit)
 }
 
 // shouldHoldForOverlap reports whether an exchange whose command ended in
@@ -378,23 +415,27 @@ func clientHasCommandBefore(sess *supervisor.Session, limit uint32, settle time.
 // subsequent client command captured before respEnd. Checking respEnd (rather
 // than only respStart) catches both whole-response drops and truncated single-
 // packet OK/ERR responses that silently pull bytes from the next command's
-// response to satisfy their claimed payload length.
-func shouldHoldForOverlap(sess *supervisor.Session, cmdLast, respEnd uint32) bool {
+// response to satisfy their claimed payload length. It also holds an exchange
+// when nothing says whether there is such a command: the next command's own
+// number settles that, or the end of the client's stream. The error is
+// clientHasCommandBefore's.
+func shouldHoldForOverlap(sess *supervisor.Session, count *connLossTracker, cmdLast, respEnd uint32) (bool, error) {
 	if cmdLast == 0 || respEnd == 0 {
-		return false
+		return false, nil
 	}
 	// Unordered streams (e.g. constant ConnSeq 1) cannot order the two
 	// directions; cmdLast is not captured before respEnd there.
 	if !(fakeconn.Chunk{ConnSeq: cmdLast}).CapturedBefore(respEnd) {
-		return false
+		return false, nil
 	}
 	// Fast path: when ClientStream is at a chunk boundary and respEnd is
 	// the immediately next capture sequence after cmdLast, no client chunk
 	// can exist with cmdLast < c < respEnd.
 	if sess.ClientStream.AtChunkBoundary() && respEnd == connSeqNext(cmdLast) {
-		return false
+		return false, nil
 	}
-	return clientHasCommandBefore(sess, respEnd, overlapSettleWindow)
+	order, err := clientHasCommandBefore(sess, count, respEnd)
+	return order != clientNone, err
 }
 
 // responseImpossibleForCommand checks protocol-level response-shape invariants
@@ -511,7 +552,7 @@ func streamEndedCleanly(ctx context.Context, err error) bool {
 //     a large recv). Any completed dest group with received bytes < expected
 //     advance proves lost TCP bytes on this connection's DestStream.
 //
-// All methods are called on the single handleCommandsV2 parser goroutine.
+// All methods are called on the single RecordV2 parser goroutine.
 type connLossTracker struct {
 	// Per-direction DestStream SeqNo check.
 	lastDestSeqNo uint64
@@ -530,10 +571,21 @@ type connLossTracker struct {
 	curGroupExpected  uint32
 	curGroupBytes     uint64
 	curGroupHasAnchor bool
+
+	// since is the command follow was given, and lost whether a group finalized
+	// after it lacks bytes the server sent after it.
+	since uint32
+	lost  bool
 }
 
 const (
 	connLossMinByteOffsetGroup = 5 // minimum MySQL packet size (4-byte header + >=1 byte payload)
+	// connLossFIN is what the end of the server's stream adds to the count of its
+	// bytes. A FIN takes one sequence number, so a read that takes it with the
+	// server's last bytes is numbered one past them. Nothing follows a FIN, so a
+	// group with another after it has none, and one byte is never a lost answer:
+	// a packet has connLossMinByteOffsetGroup at least.
+	connLossFIN = 1
 )
 
 func newConnLossTracker() *connLossTracker {
@@ -575,8 +627,9 @@ func (t *connLossTracker) observeByteOffset(c fakeconn.Chunk) {
 			t.disableByteMode()
 			return
 		}
-		// Anchor from a client chunk only before any dest chunk has been seen
-		// (so the very first post-handshake response is checked). Once a dest
+		// Anchor from a client chunk only before any dest chunk has been seen:
+		// at the first command, where the handshake gave no anchor
+		// (startCommands), so that its response is checked. Once a dest
 		// chunk has been observed, never anchor on a client chunk because a
 		// buffered pipelined client chunk can carry an older copied_seq that
 		// trails the next dest group.
@@ -642,16 +695,49 @@ func (t *connLossTracker) observeByteOffset(c fakeconn.Chunk) {
 	t.curGroupExpected = ((c.ConnSeq >> 1) - t.prevCopied) & 0x7fffffff
 }
 
+// counted reports whether the group being read has exactly the bytes its number
+// says, which shows that the connection is numbered by the count of its bytes. A
+// group with nothing to count from has none.
+func (t *connLossTracker) counted() bool {
+	return t.curGroupBytes == uint64(t.curGroupExpected) && t.curGroupBytes >= connLossMinByteOffsetGroup
+}
+
+// startCommands starts the count anew for the command phase, from the
+// handshake's last read if that one was counted. A gap before the first command
+// then shows, and the answer to a first command that was lost is not taken for
+// bytes too many.
+//
+// Any other handshake proves nothing about the numbers after it, and the count
+// starts at the first command (observeByteOffset). That is so where chunks are
+// numbered one by one or not at all, and where a handshake was put in front of a
+// connection joined mid-stream. The last read comes after an upgrade to TLS, so
+// numbers that changed there are not taken for a count either.
+//
+// Where nothing of the server's was read yet, what was read is the first command
+// of a connection joined mid-stream, and the count has started at it.
+func (t *connLossTracker) startCommands() {
+	if !t.seenDestChunk {
+		return
+	}
+	next := newConnLossTracker()
+	if t.byteParityOK && t.inDestGroup && t.counted() {
+		next.hasCopiedAnchor, next.prevCopied = true, t.curGroupSeq>>1
+		next.byteModeConfirmed, next.hadByteMode = true, true
+	}
+	*t = *next
+}
+
 func (t *connLossTracker) finalizeDestGroup() {
 	if !t.inDestGroup || !t.curGroupHasAnchor {
 		return
 	}
 	exp := uint64(t.curGroupExpected)
-	if t.curGroupBytes == exp && t.curGroupBytes >= connLossMinByteOffsetGroup {
+	if t.counted() {
 		t.byteModeConfirmed = true
 		t.hadByteMode = true
 	} else if t.curGroupBytes < exp && exp < (1<<30) {
 		t.pendingByteGap = true
+		t.lost = t.lost || t.missingSince() > 0
 	} else if t.curGroupBytes > exp {
 		// A real TCP recv never delivers more bytes than copied_seq advanced;
 		// disable byte-offset continuity confirmation.
@@ -661,6 +747,72 @@ func (t *connLossTracker) finalizeDestGroup() {
 
 func (t *connLossTracker) hasDestSeqNoHole() bool {
 	return t != nil && t.destSeqNoHole
+}
+
+// follow has lostSince look at what the server sent after the command that ended
+// in chunk cmd.
+func (t *connLossTracker) follow(cmd uint32) { t.since, t.lost = cmd, false }
+
+// lacks returns how many bytes the group being read is short of what its count
+// says.
+func (t *connLossTracker) lacks() uint32 {
+	exp := uint64(t.curGroupExpected)
+	if !t.byteParityOK || !t.inDestGroup || !t.curGroupHasAnchor || t.curGroupBytes >= exp || exp >= 1<<30 {
+		return 0
+	}
+	return uint32(exp - t.curGroupBytes)
+}
+
+// missingSince returns how many of the bytes that group lacks the server sent
+// after the command given to follow. What a group lacks comes before what it has:
+// a chunk lost between them would be a hole in its stream.
+func (t *connLossTracker) missingSince() uint32 {
+	if t.since == 0 {
+		return 0
+	}
+	after := (t.curGroupSeq>>1 - uint32(t.curGroupBytes) - t.since>>1) & 0x7fffffff
+	if after >= 1<<30 { // the command was sent after them
+		return 0
+	}
+	return min(t.lacks(), after)
+}
+
+// lostSince reports whether bytes the server sent after the command given to
+// follow were lost, on a connection numbered by the count of its bytes. The rest
+// of the group being read may still come, so a yes is proof only where every
+// response the server sent by the group's end was read.
+func (t *connLossTracker) lostSince() bool {
+	return t.hadByteMode && (t.lost || t.missingSince() > connLossFIN)
+}
+
+// lostBefore is lostSince for the answers read before the client's next command,
+// which starts in chunk next (0: none was read). A group that ends after that
+// command has only been looked at (Peek): what it lacks may still come, and was
+// sent after the last of those answers, so it says nothing of them.
+func (t *connLossTracker) lostBefore(next uint32) bool {
+	if next != 0 && t.inDestGroup && (fakeconn.Chunk{ConnSeq: next}).CapturedBefore(t.curGroupSeq) {
+		return t.hadByteMode && t.lost
+	}
+	return t.lostSince()
+}
+
+// tells reports whether this count can be asked what a loss flag set with no mark
+// is for. A producer that numbers chunks by byte count sets one for bytes of the
+// server only (for the client's it marks the session too:
+// supervisor.Session.Order), and can take the server's FIN for one of them. The
+// count can be asked once a read has confirmed it, as it then shows any gap
+// before what was read (lostSince), and until then if the FIN is all it lacks.
+func (t *connLossTracker) tells() bool {
+	return t.byteParityOK && (t.hadByteMode || t.lacks() == connLossFIN)
+}
+
+// shortGroup is the number of the group being read while it lacks bytes, which
+// may be lost or still to come, and 0 otherwise.
+func (t *connLossTracker) shortGroup() uint32 {
+	if !t.hadByteMode || t.lacks() == 0 {
+		return 0
+	}
+	return t.curGroupSeq
 }
 
 func (t *connLossTracker) hasConfirmedByteGap() bool {

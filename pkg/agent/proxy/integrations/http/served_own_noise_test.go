@@ -120,7 +120,7 @@ func TestABodyThatIsTheCallsOutsideItsNoiseIsServedAsItsOwn(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			setProven(t, false)
 			h := newHTTP()
-			got := serveReportedWith(t, h, searchRecordings(t, h, nil, `{"q":"ada","ts":1}`, `{"q":"alan","ts":2}`), tc.opts, searchCall(tc.call))
+			got := serveReportedWith(t, h, &exactMatchingMockReplayDb{mockMemDb: searchRecordings(t, h, nil, `{"q":"ada","ts":1}`, `{"q":"alan","ts":2}`), armed: false}, tc.opts, searchCall(tc.call))
 			a := got.answers()
 			if got.status != 200 || len(a) != 1 || a[0].Answer != models.AnswerClosestBody || a[0].ClosestMock != tc.closest || !slices.Equal(a[0].Differs, tc.differs) {
 				t.Fatalf("the call got %d %q with answer reports %+v, want one %q with %s at %q", got.status, got.body, a, models.AnswerClosestBody, tc.closest, tc.differs)
@@ -139,7 +139,7 @@ func TestABodyThatIsTheCallsOutsideItsNoiseIsServedAsItsOwn(t *testing.T) {
 				}
 			}
 			h = newHTTP()
-			again := serveReportedWith(t, h, searchRecordings(t, h, nil, `{"q":"ada","ts":1}`, `{"q":"alan","ts":2}`), models.OutgoingOptions{NoiseConfig: map[string]map[string][]string{"requestbody": noise}}, searchCall(tc.call))
+			again := serveReportedWith(t, h, &exactMatchingMockReplayDb{mockMemDb: searchRecordings(t, h, nil, `{"q":"ada","ts":1}`, `{"q":"alan","ts":2}`), armed: false}, models.OutgoingOptions{NoiseConfig: map[string]map[string][]string{"requestbody": noise}}, searchCall(tc.call))
 			if again.status != 200 || again.body != `{"hit":1}` || len(again.answers()) != 0 {
 				t.Fatalf("with keploy.yml's requestbody %v, the next step's entries added, the call got %d %q with answer reports %+v, want %s's answer and none", noise, again.status, again.body, again.answers(), tc.closest)
 			}
@@ -177,10 +177,13 @@ func TestABodyWithNoFieldsNamesNoNoiseEntry(t *testing.T) {
 		return "POST /notes HTTP/1.1\r\nHost: users.local\r\nContent-Type: text/plain\r\nContent-Length: " + strconv.Itoa(len(body)) + "\r\n\r\n" + body
 	}
 	h := newHTTP()
-	db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
-		recordedAs(t, h, "mock-note-1", 1, text("first note"), jsonAnswer(200, `{"note":1}`), nil),
-		recordedAs(t, h, "mock-note-2", 2, text("second note"), jsonAnswer(200, `{"note":2}`), nil),
-	}}
+	db := &exactMatchingMockReplayDb{
+		mockMemDb: &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
+			recordedAs(t, h, "mock-note-1", 1, text("first note"), jsonAnswer(200, `{"note":1}`), nil),
+			recordedAs(t, h, "mock-note-2", 2, text("second note"), jsonAnswer(200, `{"note":2}`), nil),
+		}},
+		armed: false,
+	}
 	got := serveReported(t, h, db, text("first notes"))
 	a := got.answers()
 	if got.status != 200 || len(a) != 1 || a[0].Answer != models.AnswerClosestBody || !slices.Equal(a[0].Differs, []string{"body"}) {
@@ -225,11 +228,14 @@ func TestBodyFieldsDifferingAreSorted(t *testing.T) {
 // the call is served it with no report.
 func TestAnotherIDsNextStepNamesBothCausesAndItsNoiseMakesTheRecordingItsOwn(t *testing.T) {
 	setProven(t, false)
-	users := func(t *testing.T, h *HTTP) *mockMemDb {
-		return &mockMemDb{mocks: []*models.Mock{
-			recordedAs(t, h, "mock-user-1", 1, getUser("1"), jsonAnswer(200, `{"id":1}`), nil),
-			recordedAs(t, h, "mock-user-2", 2, getUser("2"), jsonAnswer(200, `{"id":2}`), nil),
-		}, updateUnFilteredReturn: true}
+	users := func(t *testing.T, h *HTTP) *exactMatchingMockReplayDb {
+		return &exactMatchingMockReplayDb{
+			mockMemDb: &mockMemDb{mocks: []*models.Mock{
+				recordedAs(t, h, "mock-user-1", 1, getUser("1"), jsonAnswer(200, `{"id":1}`), nil),
+				recordedAs(t, h, "mock-user-2", 2, getUser("2"), jsonAnswer(200, `{"id":2}`), nil),
+			}, updateUnFilteredReturn: true},
+			armed: false,
+		}
 	}
 	h := newHTTP()
 	a := serveReported(t, h, users(t, h), getUser("3")).answers()

@@ -9,6 +9,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
+	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 )
@@ -43,12 +44,33 @@ func notOwnedRecording(ctx context.Context, input *req, mockDb integrations.Mock
 // replay has not reached, is never named for it, nor one with no request
 // time, which keploy cannot place.
 func notOwnedRecordingBefore(ctx context.Context, input *req, mockDb integrations.MockMemDb, n strictNoise, call integrations.CallRound, before time.Time) (found *models.Mock, restaged bool) {
+	if call.Read() {
+		if ep, okEp := integrations.StagingEpochOf(mockDb); okEp && ep == call.Epoch() &&
+			httpPlainBodyProvablyAbsentInSet(ctx, mockDb, input, n) {
+			if epAfter, okAfter := integrations.StagingEpochOf(mockDb); okAfter && epAfter == call.Epoch() {
+				return nil, false
+			}
+		}
+	}
 	live := liveDestination(ctx, input)
+	sieve := newStrictSieve(input, n)
+	hasEnv := envrewrite.Active(ctx)
+	checkPlainBody := len(input.body) > 0 && n.body.Empty() && !hasEnv
 	// accepted is what match last accepted: the store names it unless
 	// another miss spent its name first, and then offers the next.
 	var accepted *models.Mock
 	match := func(m *models.Mock) bool {
-		if m.Spec.HTTPReq == nil || len(strictDiff(ctx, input, live, m, n)) != 0 {
+		if m.Spec.HTTPReq == nil || string(m.Spec.HTTPReq.Method) != input.method {
+			return false
+		}
+		if !hasEnv && !sieve.mayBe(m) {
+			return false
+		}
+		if checkPlainBody && !httpMockHasRequestNoise(m) && len(m.Spec.ReqBodyNoise) == 0 && len(m.Spec.Clocks) == 0 &&
+			plainBodyCannotMatchExact(recordedBody(m.Spec.HTTPReq), input.body) {
+			return false
+		}
+		if !strictFitsMock(ctx, input, live, m, n) {
 			return false
 		}
 		if at := m.Spec.ReqTimestampMock; !before.IsZero() && (at.IsZero() || !at.Before(before)) {
@@ -120,6 +142,28 @@ func requestKeyShape(method string, segs int) string {
 	return "#" + method + "\x00" + strconv.Itoa(segs)
 }
 
+// requestKeyNorm is the single coarse request key of an HTTP call whose path
+// contains one or more dynamic or date/timestamp segments: "@" followed by
+// idKey(method, path). Returns "" when the path has no folded segment (the
+// exact request key already identifies it).
+func requestKeyNorm(method, path string) string {
+	ik := idKey(method, foldHTTPWindowISOTimestamps(path))
+	if strings.IndexByte(ik, 0) < 0 {
+		return ""
+	}
+	return "@" + ik
+}
+
+// CoarseRequestKeyOf returns the coarse request key (method + normalized path
+// with moving ID/date/timestamp segments folded) indexed by models.RequestKeys
+// when path carries at least one moving segment, or "" otherwise. Callers of
+// key-indexed disk stores ask by RequestKeysOf first and fall back to
+// CoarseRequestKeyOf (streamed, keeping only the winner) before concluding a
+// call was never recorded.
+func CoarseRequestKeyOf(method, path string) string {
+	return requestKeyNorm(method, path)
+}
+
 // RequestKeysOf are the request keys (models.RequestKeys) an HTTP call made
 // with method to path asks the agent's disk store by: with amzTarget, the
 // lines of its X-Amz-Target joined by ",". loose, when keploy.yml's noise
@@ -145,7 +189,7 @@ func (n strictNoise) loose() bool {
 // recordedRequestKeys are a recorded HTTP mock's request keys
 // (RequestKeysOf); none for one with no request.
 func recordedRequestKeys(m *models.Mock) []string {
-	return requestKeysIn(m, provenswitch.On())
+	return requestKeysIn(m, provenswitch.ExactMatching())
 }
 
 // requestKeysIn is recordedRequestKeys as the proven switch, set as proven
@@ -156,16 +200,20 @@ func requestKeysIn(m *models.Mock, proven bool) []string {
 		return nil
 	}
 	r := m.Spec.HTTPReq
-	path, _ := recordedURL(r)
+	method, path, fastOK := fastIndexedRequest(m)
+	if !fastOK {
+		path, _ = recordedURL(r)
+		method = string(r.Method)
+	}
 	segs := pathSegments(path)
-	method := string(r.Method)
 	// The target as headerDiffs reads it: of the header's spellings, the
-	// first in sorted order.
-	target, hasTarget := "", false
-	for _, name := range sortedStringKeys(r.Header) {
+	// first in sorted order (zero-alloc single-pass scan).
+	target, targetKey, hasTarget := "", "", false
+	for name, val := range r.Header {
 		if strings.EqualFold(name, amzTargetHeader) {
-			target, hasTarget = r.Header[name], true
-			break
+			if !hasTarget || name < targetKey {
+				targetKey, target, hasTarget = name, val, true
+			}
 		}
 	}
 	// A read of the application's clock learned in the path or the target
@@ -174,22 +222,43 @@ func requestKeysIn(m *models.Mock, proven bool) []string {
 	if proven {
 		clocks = m.Spec.Clocks
 	}
-	k := strictKnown{learned: m.Spec.ReqBodyNoise, values: util.NewNoiseChecker(m.Noise), mockNoise: m.Noise, clocks: clocks}
-	learned := hasTarget && (k.learnedAt("header."+strings.ToLower(amzTargetHeader), "") || k.redacted(target))
-	for i := range segs {
-		if learned {
-			break
+	learned := false
+	if len(m.Spec.ReqBodyNoise) > 0 || len(m.Noise) > 0 || len(clocks) > 0 {
+		var checker *util.NoiseChecker
+		if len(m.Noise) > 0 {
+			checker = util.NewNoiseChecker(m.Noise)
 		}
-		learned = k.learnedAt("url.path."+strconv.Itoa(i), "") || noiseHasURLLiteral(m.Noise, segs[i])
+		k := strictKnown{learned: m.Spec.ReqBodyNoise, values: checker, mockNoise: m.Noise, clocks: clocks}
+		learned = hasTarget && (k.learnedAt("header."+strings.ToLower(amzTargetHeader), "") || k.redacted(target))
+		for i := range segs {
+			if learned {
+				break
+			}
+			learned = k.learnedAt("url.path."+strconv.Itoa(i), "") || noiseHasURLLiteral(m.Noise, segs[i])
+		}
 	}
 	if !learned && hasVariables(m) {
 		learned = variableKeyed(m, len(segs))
 	}
-	keys := []string{requestKeyShape(method, len(segs))}
-	if learned {
-		return append(keys, requestKeyLearned(method, len(segs)))
+	var norm string
+	if !learned {
+		norm = requestKeyNorm(method, path)
 	}
-	return append(keys, requestKeyExact(method, segs, target))
+	capKeys := 2
+	if norm != "" {
+		capKeys = 3
+	}
+	keys := make([]string, 0, capKeys)
+	keys = append(keys, requestKeyShape(method, len(segs)))
+	if learned {
+		keys = append(keys, requestKeyLearned(method, len(segs)))
+	} else {
+		keys = append(keys, requestKeyExact(method, segs, target))
+	}
+	if norm != "" {
+		keys = append(keys, norm)
+	}
+	return keys
 }
 
 // variableKeyed reports whether a variable of m (variablePlaces) sits where

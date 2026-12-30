@@ -234,8 +234,11 @@ func TestConcurrentLargeBodiesAreAnsweredAndReleased(t *testing.T) {
 	const calls = 4
 	picked := make(chan string, calls)
 	for i := 0; i < calls; i++ {
-		db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
-			recorded("near", "/poll", jsonHeader, jsonQ(near)), recorded("rotated", "/poll", jsonHeader, jsonQ(rotated))}}
+		db := &exactMatchingMockReplayDb{
+			mockMemDb: &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
+				recorded("near", "/poll", jsonHeader, jsonQ(near)), recorded("rotated", "/poll", jsonHeader, jsonQ(rotated))}},
+			armed: false,
+		}
 		go func() {
 			in := sent("/poll", jsonHeader, jsonQ(r))
 			in.raw = in.body
@@ -341,7 +344,10 @@ func TestTheBoundMeasuresTheBody(t *testing.T) {
 	r, near, rotated := fuzzyBodies(256)
 	in := sent("/poll", nil, r)
 	in.raw = []byte("POST /poll HTTP/1.1\r\nX-Pad: " + strings.Repeat("h", 70000) + "\r\n\r\n" + r)
-	db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{recorded("rotated", "/poll", nil, rotated), recorded("near", "/poll", nil, near)}}
+	db := &exactMatchingMockReplayDb{
+		mockMemDb: &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{recorded("rotated", "/poll", nil, rotated), recorded("near", "/poll", nil, near)}},
+		armed:     false,
+	}
 	ok, m, _, err := newHTTP().match(context.Background(), in, db, nil, nil, nil, false, false, false, false, false)
 	if err != nil || !ok || m == nil {
 		t.Fatalf("ok=%v err=%v", ok, err)
@@ -449,7 +455,7 @@ func TestAMatchCutShortIsNoMiss(t *testing.T) {
 			}
 			in := sent("/poll", jsonHeader, tc.body)
 			in.raw = in.body
-			ok, _, _, err := newHTTP().match(endsAfter{context.Background(), left}, in, db, nil, nil, nil, false, false, false, false, false)
+			ok, _, _, err := newHTTP().match(endsAfter{context.Background(), left}, in, &exactMatchingMockReplayDb{mockMemDb: db, armed: false}, nil, nil, nil, false, false, false, false, false)
 			if !ok && err == nil {
 				t.Fatalf("%s: a call ended at its %d-th read of its end reads as a miss", tc.name, n)
 			}
@@ -795,7 +801,7 @@ func TestAbandonedCallsLeaveNothingBehind(t *testing.T) {
 			time.Sleep(time.Second)
 		})
 		done := runDecode(t, proxy, func(ctx context.Context) error {
-			return h.decodeHTTP(ctx, []byte(wire), proxy, nil, db, models.OutgoingOptions{})
+			return h.decodeHTTP(ctx, []byte(wire), proxy, nil, &exactMatchingMockReplayDb{mockMemDb: db, armed: false}, models.OutgoingOptions{})
 		})
 		select {
 		case err := <-done:
@@ -831,7 +837,7 @@ func TestAHeavyCallOutlastsAClientItCannotAsk(t *testing.T) {
 	h, picks := onRanking(func() { time.Sleep(300 * time.Millisecond) })
 	in := sent("/poll", jsonHeader, jsonQ(fuzzyLetters(200000, 3)))
 	in.raw, in.client = in.body, proxy
-	ok, m, _, err := h.match(context.Background(), in, heavyDB(t, 8, 200000), nil, nil, nil, false, false, false, false, false)
+	ok, m, _, err := h.match(context.Background(), in, &exactMatchingMockReplayDb{mockMemDb: heavyDB(t, 8, 200000), armed: false}, nil, nil, nil, false, false, false, false, false)
 	if err != nil || !ok || m == nil {
 		t.Fatalf("ok=%v mock=%v err=%v, want the call answered", ok, m, err)
 	}
@@ -857,7 +863,7 @@ func TestAHeavyCallAnsweredBeforeItsRankingTakesATurn(t *testing.T) {
 			in.raw = in.body
 			picked := make(chan *models.Mock, 1)
 			go func() {
-				_, m, _, _ := newHTTP().match(context.Background(), in, db, nil, nil, nil, false, false, false, false, false)
+				_, m, _, _ := newHTTP().match(context.Background(), in, &exactMatchingMockReplayDb{mockMemDb: db, armed: false}, nil, nil, nil, false, false, false, false, false)
 				picked <- m
 			}()
 			select {

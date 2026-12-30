@@ -36,8 +36,13 @@ func ownMiss() ([]models.UnmatchedCall, error) {
 // recording's agent dropped mocks after capturing them, leaves the set not
 // judged: the mock it needed may be one the recording lacks. Its reason names
 // the drop (counts and the first dropped) and where the call was made: a
-// test's own, or one no test owns (before the first test, after the last).
+// test's own, or one no test owns (before the first test, after the last, or a
+// counted late in-test call).
 func TestRunTestSet_AMissInASetWhoseRecordingDroppedMocksIsNotJudged(t *testing.T) {
+	lateMiss := func() ([]models.UnmatchedCall, error) {
+		return []models.UnmatchedCall{{Protocol: "Mongo", ActualSummary: "insert on events", Destination: "mongo:27017",
+			Kind: models.MissInTest, Late: true, MadeIn: "test-1"}}, nil
+	}
 	for _, tc := range []struct {
 		name  string
 		reads func() ([]models.UnmatchedCall, error)
@@ -46,6 +51,7 @@ func TestRunTestSet_AMissInASetWhoseRecordingDroppedMocksIsNotJudged(t *testing.
 		{"a test's own call", misses(nil, ownMiss), "1 test(s) (test-2)"},
 		{"a call before the first test", misses(beforeFirst), "1 call(s) no test owns"},
 		{"a call after the last test", misses(nil, nil, afterLast), "1 call(s) no test owns"},
+		{"a late in-test call", misses(nil, lateMiss), "1 call(s) no test owns"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			provenOn(t, true)

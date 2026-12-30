@@ -377,6 +377,16 @@ func (p *exactPlan) shareConcurrent(mappings map[string][]models.MockEntry) map[
 			}
 		}
 		p.owned[test] = owned
+		if p.ownedSet == nil {
+			p.ownedSet = make(map[string]map[string]bool, len(narrowed))
+		}
+		set := make(map[string]bool, len(owned))
+		for _, n := range owned {
+			if n != "" {
+				set[n] = true
+			}
+		}
+		p.ownedSet[test] = set
 	}
 	if len(shared) > 0 {
 		pool := p.pool[:0:0]
@@ -391,13 +401,70 @@ func (p *exactPlan) shareConcurrent(mappings map[string][]models.MockEntry) map[
 	return narrowed
 }
 
-// concurrentServing is what test name is served of the shares: its
-// candidates, in recorded order; none when the plan does not share.
+// concurrentServing is what test name is served as non-required concurrent
+// candidates: its concurrency-group shares (when sharing), its overlap-window
+// candidates, and any unmapped in-window candidates for a test omitted from
+// mappings.yaml, in recorded order and deduplicated.
 func (p *exactPlan) concurrentServing(name string) []string {
-	if p == nil || p.share == nil || !p.share.sharing {
+	if p == nil {
 		return nil
 	}
-	return append([]string(nil), p.share.cands[name]...)
+	var sources [][]string
+	overlapOnly := false
+	if p.share != nil && p.share.sharing {
+		if s := p.share.cands[name]; len(s) > 0 {
+			sources = append(sources, s)
+		}
+	}
+	if s := p.overlapCandidatesFor(name); len(s) > 0 {
+		overlapOnly = len(sources) == 0
+		sources = append(sources, s)
+	}
+	if s := p.inFlightBackgroundCandidatesFor(name); len(s) > 0 {
+		overlapOnly = false
+		sources = append(sources, s)
+	}
+	if s := p.omittedCands[name]; len(s) > 0 {
+		overlapOnly = false
+		sources = append(sources, s)
+	}
+	if len(p.timelessCands) > 0 && !p.timelessExcludedTests[name] {
+		overlapOnly = false
+		sources = append(sources, p.timelessCands)
+	}
+	if len(p.legacyUntaggedCands) > 0 {
+		overlapOnly = false
+		sources = append(sources, p.legacyUntaggedCands)
+	}
+	if len(sources) == 0 {
+		return nil
+	}
+	if len(sources) == 1 && !p.hasServedOwnedByTest(name) {
+		if overlapOnly {
+			return sources[0]
+		}
+		return append([]string(nil), sources[0]...)
+	}
+	var out []string
+	var seen map[string]bool
+	for _, list := range sources {
+		for _, n := range list {
+			if n == "" || p.isServedOwnedByTest(name, n) {
+				continue
+			}
+			if len(sources) > 1 {
+				if seen == nil {
+					seen = make(map[string]bool, len(list))
+				}
+				if seen[n] {
+					continue
+				}
+				seen[n] = true
+			}
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 // noteRun notes that test name was opened again: its run number, which
@@ -417,7 +484,15 @@ func (sp *sharePlan) noteRun(name string, served bool) {
 // the shares read; readErr is why its consumption could not be read, nil
 // when it was.
 func (p *exactPlan) noteShares(test string, consumed []models.MockState, readErr error) {
-	if p == nil || p.share == nil || !p.share.sharing {
+	if p == nil {
+		return
+	}
+	if readErr == nil {
+		p.noteOverlapDone(test, consumed)
+	} else {
+		p.noteOverlapDone(test, nil)
+	}
+	if p.share == nil || !p.share.sharing {
 		return
 	}
 	sp := p.share
@@ -651,7 +726,7 @@ func (s *settlement) move(name, test, marker string) {
 // settled for the set's end hook (SetSharesHook). A no-op with the switch
 // off, and for a plan that does not share.
 func (p *exactPlan) settleShares(keys *models.LogKeySession, results []models.TestResult, consumers map[string][]string, complete bool, lookup map[string]mockDisplayInfo) []string {
-	if !provenswitch.On() || p == nil || p.share == nil || !p.share.sharing {
+	if !provenswitch.ExactMatching() || p == nil || p.share == nil || !p.share.sharing {
 		return nil
 	}
 	sp := p.share
@@ -1091,6 +1166,24 @@ func (p *exactPlan) consumerOf() map[string]string {
 	return p.share.settled.Pins
 }
 
+// isConcurrentTest reports whether test was recorded while other tests'
+// requests were open — either via explicit mapping concurrency groups
+// (p.share.conc) or via recorded-window overlap when mappings.yaml carries no
+// groups (p.windowOverlap, e.g. agent-streamed cluster recordings).
+func (p *exactPlan) isConcurrentTest(test string) bool {
+	if p == nil || test == "" {
+		return false
+	}
+	if p.windowOverlap[test] {
+		return true
+	}
+	if p.share == nil {
+		return false
+	}
+	with, unkept := p.share.conc.with(test)
+	return len(with) > 0 || unkept > 0
+}
+
 // annotateConcurrent says, under the proven switch, on each miss and each
 // unconsumed recording of a test recorded while other tests' requests were
 // open (kept by the recording or not), what keploy knows of that: the tests
@@ -1105,10 +1198,26 @@ func (p *exactPlan) consumerOf() map[string]string {
 // settleShares charged as matched by no call of the tests it shared them
 // between say so already, and are left as they are.
 func (p *exactPlan) annotateConcurrent(keys *models.LogKeySession, results []models.TestResult, lookup map[string]mockDisplayInfo) []string {
-	if !provenswitch.On() || p == nil || p.share == nil {
+	if !provenswitch.ExactMatching() || p == nil || p.share == nil {
 		return nil
 	}
 	sp := p.share
+	// Pre-index ambiguous entries by owning test once per set (sorted once)
+	// rather than re-sorting sp.conc.entries for every test result.
+	var ambigByTest map[string][]string
+	if !sp.sharing && len(sp.conc.entries) > 0 {
+		for name, e := range sp.conc.entries {
+			if e.entry.Unresolved == models.MockEntryUnresolvedAmbiguous && e.listedBy != "" {
+				if ambigByTest == nil {
+					ambigByTest = make(map[string][]string)
+				}
+				ambigByTest[e.listedBy] = append(ambigByTest[e.listedBy], name)
+			}
+		}
+		for test := range ambigByTest {
+			sort.Strings(ambigByTest[test])
+		}
+	}
 	var charged []string
 	for i := range results {
 		r := &results[i]
@@ -1164,11 +1273,7 @@ func (p *exactPlan) annotateConcurrent(keys *models.LogKeySession, results []mod
 		if sp.sharing || r.Status == models.TestStatusIgnored {
 			continue
 		}
-		for _, name := range keysSorted(sp.conc.entries) {
-			e := sp.conc.entries[name]
-			if e.listedBy != test || e.entry.Unresolved != models.MockEntryUnresolvedAmbiguous {
-				continue
-			}
+		for _, name := range ambigByTest[test] {
 			s := &settlement{keys: keys, sp: sp, lookup: lookup}
 			note := s.note(test, name)
 			note.Case = models.ConcurrentCaseUnresolved
@@ -1391,7 +1496,11 @@ func (r *Replayer) logShares(testSetID string, charged []string) {
 			zap.String("testSetID", testSetID), zap.Int("pinned", len(s.Pins)), zap.Int("moved", len(s.Moves)))
 	}
 	if len(charged) > 0 {
-		r.logger.Error("tests failed: keploy cannot tell which of the tests recorded together made some of their calls ("+provenswitch.Env+"=1); the report says why under unmatched_calls and unconsumed_mocks",
+		msg := "tests failed: keploy cannot tell which of the tests recorded together made some of their calls; the report says why under unmatched_calls and unconsumed_mocks"
+		if provenswitch.On() {
+			msg = "tests failed: keploy cannot tell which of the tests recorded together made some of their calls (" + provenswitch.Env + "=1); the report says why under unmatched_calls and unconsumed_mocks"
+		}
+		r.logger.Error(msg,
 			zap.String("testSetID", testSetID), zap.Strings("tests", charged))
 	}
 }

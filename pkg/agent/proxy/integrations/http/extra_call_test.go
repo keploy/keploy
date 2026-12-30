@@ -22,10 +22,13 @@ import (
 // (exact serving): they are in none of its reads.
 type answeredDb struct {
 	*mockMemDb
-	answered []*models.Mock
+	answered    []*models.Mock
+	disarmExact bool
 }
 
 func (a answeredDb) ConsumedTestMocks() []*models.Mock { return a.answered }
+
+func (a answeredDb) ExactMatchingArmed() bool { return !a.disarmExact }
 
 const answeredHost = "127.0.0.1:18093"
 
@@ -125,8 +128,10 @@ func TestTheAnsweredMocksLeaveOtherDiagnosesAlone(t *testing.T) {
 	}
 
 	t.Setenv(provenswitch.Env, "")
-	if matched, diag := missOf(t, getTo("/reserve/book", answeredHost), db); diag != matched {
-		t.Fatalf("without the switch the diagnosis changed: %+v", diag)
+	disarmed := db
+	disarmed.disarmExact = true
+	if matched, diag := missOf(t, getTo("/reserve/book", answeredHost), disarmed); diag != matched {
+		t.Fatalf("with exact matching disarmed the diagnosis changed: %+v", diag)
 	}
 }
 

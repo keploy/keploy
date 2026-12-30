@@ -51,19 +51,19 @@ import (
 // one the run's user cut short by stopping the run is the stop's: the stop
 // is the set's status (USER_ABORT, cutReadStatus), so it is said at Debug,
 // as under the switch. cut reports that stop.
-func (r *Replayer) readAfterLastTest(ctx context.Context, testSetID string) (cut bool) {
-	_, _, err := r.unclaimedCalls(ctx)
+func (r *Replayer) readAfterLastTest(ctx context.Context, testSetID string) (answered []models.UnmatchedCall, cut bool) {
+	_, answered, err := r.unclaimedCalls(ctx)
 	switch {
 	case err == nil:
 	case stoppedByItsUser(ctx):
 		r.logger.Debug("the read of the calls the application made after the test-set's last test was cut short by the run's stop; the stop is the test-set's status",
 			zap.String("test-set", testSetID), zap.Error(err))
-		return true
+		return answered, true
 	default:
 		r.logger.Warn("keploy could not read every call the application made after the test-set's last test that no mock answered: its report may not name each (outsideTestMisses); they fail nothing, so the test-set's verdict stands",
 			zap.String("test-set", testSetID), zap.Error(err))
 	}
-	return false
+	return answered, false
 }
 
 // cutReadStatus is the status of a set whose set-end read (readAfterLastTest)
@@ -149,6 +149,46 @@ func (r *Replayer) outsideTestMisses(testSetID string) []models.OutsideTestMiss 
 	misses := models.OutsideTestMissesOf(calls)
 	r.logOutsideTestMisses(testSetID, misses, file)
 	return misses
+}
+
+const beforeFirstTestAnswerNote = "answered from the recording before the first test"
+
+// releaseSetAnswers collects answered calls made outside every test in release
+// mode (!provenswitch.On()) for TestReport.SetAnswers without changing any
+// verdict. Each call made before the first test is named as "answered from the
+// recording before the first test" and summarized in one Info log line.
+func (r *Replayer) releaseSetAnswers(testSetID string, answeredAfter []models.UnmatchedCall) []models.UnmatchedCall {
+	before := r.setCalls.answers()
+	if len(before) == 0 && len(answeredAfter) == 0 {
+		return nil
+	}
+	out := make([]models.UnmatchedCall, 0, len(before)+len(answeredAfter))
+	out = append(out, before...)
+	out = append(out, answeredAfter...)
+	beforeCount := 0
+	for i := range out {
+		if !out[i].BeforeSet {
+			continue
+		}
+		beforeCount++
+		if !strings.Contains(out[i].Diff, beforeFirstTestAnswerNote) {
+			if out[i].Diff == "" {
+				out[i].Diff = beforeFirstTestAnswerNote
+			} else {
+				out[i].Diff += "; " + beforeFirstTestAnswerNote
+			}
+		}
+	}
+	if beforeCount > 0 && r.logger != nil {
+		verb := "calls were"
+		if beforeCount == 1 {
+			verb = "call was"
+		}
+		r.logger.Info(fmt.Sprintf("startup: %d %s %s", beforeCount, verb, beforeFirstTestAnswerNote),
+			zap.String("test-set", testSetID),
+			zap.Int("calls", beforeCount))
+	}
+	return out
 }
 
 // logOutsideTestMisses emits ONE Info summary line for the set's outside-test

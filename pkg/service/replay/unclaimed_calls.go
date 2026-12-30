@@ -47,14 +47,25 @@ func (r *Replayer) unclaimedCalls(ctx context.Context) (calls, answered []models
 	// the calls they hold for a test of the set, which no test is left to
 	// answer (models.WithSetEndRead).
 	read, err := r.instrumentation.GetMockErrors(models.WithSetEndRead(ctx))
-	r.keptInside.addOutsideTest(read)
 	// A call an earlier set's test made is the run's, not this set's
 	// (earlier_set_calls.go).
+	var earlierCalls []models.UnmatchedCall
+	for _, c := range read {
+		if c.EarlierSet > 0 {
+			earlierCalls = append(earlierCalls, c)
+		}
+	}
+	r.keptInside.addOutsideTest(earlierCalls)
 	read = r.takeEarlierSetCalls(read)
 	// A set whose first test's read did not take what was missed before it
 	// (the read was cut short) hands it over here: still the set's, as are
 	// the held calls the read filed (setsCall).
-	calls, answered = splitAnswers(r.setCalls.take(read))
+	rest, taken := r.setCalls.takeOfSplit(read, "")
+	lateInTest, pureOutside := splitKeptOutside(taken)
+	r.keptInside.add(lateInTest)
+	r.keptInside.addOutsideTest(pureOutside)
+	r.keptInside.addOutsideTest(rest)
+	calls, answered = splitAnswers(rest)
 	// Kept for the set's report, which names those that fail nothing
 	// (TestReport.OutsideTestMisses): under the switch, those that count
 	// against no test (a DNS lookup, a background call); with it off

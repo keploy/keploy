@@ -472,8 +472,9 @@ type stagedConcSvc struct {
 func (s *stagedConcSvc) ServesExactConcurrent() bool { return s.serves }
 
 // TestStoreMocks_BatchedExactConcurrentHeader verifies that /storemocks/commit
-// propagates ExactConcurrentHeader under KEPLOY_PROVEN=1 and leaves it off
-// without the switch.
+// propagates ExactConcurrentHeader whenever ExactMatching is active (the default
+// regardless of KEPLOY_PROVEN) and the agent reports ServesExactConcurrent, and
+// omits it when the agent does not serve concurrent recordings.
 func TestStoreMocks_BatchedExactConcurrentHeader(t *testing.T) {
 	ctx := context.Background()
 	f, u := fixtures()
@@ -486,7 +487,8 @@ func TestStoreMocks_BatchedExactConcurrentHeader(t *testing.T) {
 	}{
 		{"proven on, serves", "1", true, true},
 		{"proven on, does not serve", "1", false, false},
-		{"proven off, serves", "", true, false},
+		{"proven unset, serves", "", true, true},
+		{"proven unset, does not serve", "", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv(provenswitch.Env, tc.proven)

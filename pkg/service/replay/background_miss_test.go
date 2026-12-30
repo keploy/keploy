@@ -40,6 +40,10 @@ func TestABackgroundMissFailsNoTestAndNoSet(t *testing.T) {
 	before.Kind, before.Recorded, before.BeforeSet = models.MissOutsideTest, 0, true
 	ownBefore := own
 	ownBefore.Kind, ownBefore.BeforeSet = models.MissOutsideTest, true
+	ownLate := own
+	ownLate.Kind, ownLate.Late, ownLate.MadeIn = models.MissInTest, true, "test-1"
+	bgLate := poll
+	bgLate.Kind, bgLate.Late, bgLate.MadeIn = models.MissInTest, true, "test-1"
 	if rest := set.take([]models.UnmatchedCall{before}); len(rest) != 0 {
 		t.Fatalf("the set's background call stayed with the test: %+v", rest)
 	}
@@ -47,8 +51,15 @@ func TestABackgroundMissFailsNoTestAndNoSet(t *testing.T) {
 		t.Fatalf("a background call before the set's first test fails the set: %+v", f)
 	}
 	set.take([]models.UnmatchedCall{ownBefore})
-	if f := set.failing(); len(f) != 1 || f[0].Background {
-		t.Fatalf("the set's own call before its first test: failing %+v; want it alone", f)
+	if f := set.failing(); len(f) != 1 || f[0].Background || !f[0].BeforeSet {
+		t.Fatalf("with KEPLOY_PROVEN=1, ownBefore fails the set (background does not): %+v", f)
+	}
+	if out := set.outside(true); len(out) != 1 || !out[0].Background {
+		t.Fatalf("outside(true) = %+v; want only background BeforeSet call as notice", out)
+	}
+	set.take([]models.UnmatchedCall{bgLate, ownLate})
+	if f := set.failing(); len(f) != 2 || f[0].Background || f[1].Background || !f[0].BeforeSet || !f[1].Late {
+		t.Fatalf("with KEPLOY_PROVEN=1, failing = %+v; want ownBefore and ownLate (neither background)", f)
 	}
 }
 
@@ -72,11 +83,13 @@ func TestTheMismatchStoreKeepsTheBackgroundMark(t *testing.T) {
 // is not one: keploy test serves it to every test as a session mock
 // (models.ServeAsSession), not as a background recording.
 func TestTheStagingCallNamesTheSetsBackgroundRecordings(t *testing.T) {
-	// With the switch off: under it the staging call also names the plain
-	// startup mocks and the declared session calls
-	// (TestTheStagingCallNamesThePlainStartupMocksUnderTheSwitch).
-	t.Setenv(provenswitch.Env, "")
 	h := newPartialRunHarness(t, 2, 0)
+	h.mocks.filtered = []*models.Mock{
+		perTestMongoMock("poll-1"),
+		perTestMongoMock("jwks-1"),
+		perTestMongoMock("poll-2"),
+		perTestMongoMock("boot-1"),
+	}
 	h.replayer.mappingDB = &shMappingDB{prMappingDB: &prMappingDB{}, mapping: &models.Mapping{
 		Worker:  []models.MockEntry{{Name: "poll-1"}, {Name: "jwks-1", Reason: models.WorkerRuleReason("jwks")}, {Name: "poll-2"}},
 		Startup: []models.MockEntry{{Name: "boot-1"}},
@@ -99,11 +112,11 @@ func TestTheStagingCallNamesTheSetsBackgroundRecordings(t *testing.T) {
 		if want := []string{"poll-1", "poll-2", "boot-1"}; !reflect.DeepEqual(p.BackgroundMocks, want) {
 			t.Fatalf("the staging call named %v; want %v", p.BackgroundMocks, want)
 		}
-		if len(p.StartupMocks) != 0 {
-			t.Fatalf("with the switch off the staging call named plain startup mocks %v", p.StartupMocks)
+		if want := []string{"boot-1"}; !reflect.DeepEqual(p.StartupMocks, want) {
+			t.Fatalf("the staging call named plain startup mocks %v; want %v", p.StartupMocks, want)
 		}
-		if p.SessionCalls != nil {
-			t.Fatalf("with the switch off the staging call handed the agent session calls %+v", p.SessionCalls)
+		if p.SessionCalls == nil || len(p.SessionCalls.Rules) != 0 {
+			t.Fatalf("with no sessionCalls configured the staging call handed %+v; want empty non-nil DeclaredSessionCalls", p.SessionCalls)
 		}
 	}
 	if staged != 1 {
@@ -116,6 +129,10 @@ func TestTheStagingCallNamesTheSetsBackgroundRecordings(t *testing.T) {
 // against it. Neither section's mock leaves, and a name of neither is not kept.
 func TestThePruneKeepsTheSetsBackgroundRecordings(t *testing.T) {
 	h := newPartialRunHarness(t, 2, 0)
+	h.mocks.filtered = []*models.Mock{
+		perTestMongoMock("poll-1"),
+		perTestMongoMock("boot-1"),
+	}
 	h.replayer.mappingDB = &shMappingDB{prMappingDB: &prMappingDB{}, mapping: &models.Mapping{
 		Worker:  []models.MockEntry{{Name: "poll-1"}},
 		Startup: []models.MockEntry{{Name: "boot-1"}},
@@ -178,6 +195,32 @@ func TestTheBackgroundRecordingsAreTheWorkerScopeTheRunServes(t *testing.T) {
 	r.exact = &exactPlan{worker: []models.MockEntry{{Name: "poll-1"}}}
 	if got, want := r.backgroundMockNames(context.Background(), "s"), []string{"poll-1"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("switch on, no file: %v, want the served worker scope %v", got, want)
+	}
+	r.exact = &exactPlan{worker: []models.MockEntry{{Name: "derived-bg-1"}}, stopsDerived: true}
+	if all, _, derive := r.backgroundMocksOf(context.Background(), "s"); len(all) != 0 || !derive {
+		t.Fatalf("stopsDerived with no mappings.yaml: all=%v derive=%v; want nil, true", all, derive)
+	}
+	rejected := &models.Mapping{
+		Source:  models.MappingSourceKeployTest,
+		Worker:  []models.MockEntry{{Name: "curated-timer", Rule: models.CuratedBackgroundRule}, {Name: "hand-worker"}},
+		Startup: []models.MockEntry{{Name: "boot-startup"}, {Name: "test1-window-own"}},
+	}
+	rRejected := newReplayerWithMappingDB(&shMappingDB{prMappingDB: &prMappingDB{}, mapping: rejected})
+	rRejected.exact = &exactPlan{
+		owned:        map[string][]string{"test-1": {"test1-window-own"}},
+		worker:       []models.MockEntry{{Name: "derived-bg-1"}},
+		stopsDerived: true,
+	}
+	allRej, startupRej, deriveRej := rRejected.backgroundMocksOf(context.Background(), "s")
+	wantAllRej := []string{"curated-timer", "hand-worker", "boot-startup"}
+	if !reflect.DeepEqual(allRej, wantAllRej) || !reflect.DeepEqual(startupRej, []string{"boot-startup"}) || !deriveRej {
+		t.Fatalf("stopsDerived with source:keploy-test mapping: all=%v startup=%v derive=%v; want %v, [boot-startup], true",
+			allRej, startupRej, deriveRej, wantAllRej)
+	}
+	// Prune keep-set (backgroundMockNames) keeps explicit file worker/startup
+	// entries without pinning unbounded derived outside-window mocks.
+	if keep := rRejected.backgroundMockNames(context.Background(), "s"); !reflect.DeepEqual(keep, []string{"curated-timer", "hand-worker", "boot-startup"}) {
+		t.Fatalf("backgroundMockNames on source:keploy-test = %v; want [curated-timer hand-worker boot-startup]", keep)
 	}
 	for _, db := range []MappingDB{&fakeMappingDB{startupErr: errors.New("unreadable")}, unreadableMappingDB{&prMappingDB{}}} {
 		r = newReplayerWithMappingDB(db)
@@ -281,9 +324,16 @@ func TestTheStagingCallNamesThePlainStartupMocksUnderTheSwitch(t *testing.T) {
 	if p.SessionCalls == nil || !reflect.DeepEqual(p.SessionCalls.Rules, []models.SessionCallRule{rule}) {
 		t.Fatalf("the staging call sent %+v; want the declared session call", p.SessionCalls)
 	}
+	// With KEPLOY_PROVEN unset on an exact set (r.exact != nil), SessionCalls
+	// still go to the agent; on a non-exact set (r.exact == nil, !instrument),
+	// none are handed.
 	t.Setenv(provenswitch.Env, "")
+	if got := r.recordedSetShape(ctx, "s", nil).sessionCalls; got == nil || !reflect.DeepEqual(got.Rules, []models.SessionCallRule{rule}) {
+		t.Fatalf("exact set with KEPLOY_PROVEN unset: the staging call's shape hands %+v; want %v", got, rule)
+	}
+	r.exact = nil
 	if got := r.recordedSetShape(ctx, "s", nil).sessionCalls; got != nil {
-		t.Fatalf("switch off: the staging call's shape hands %+v", got)
+		t.Fatalf("non-exact set: the staging call's shape hands %+v; want nil", got)
 	}
 }
 

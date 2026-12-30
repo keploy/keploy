@@ -4,11 +4,13 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/spf13/viper"
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/config/loader"
+	"go.keploy.io/server/v3/pkg/models"
 )
 
 // The keploy.yml entry each exact-drift next step names loads as keploy.yml,
@@ -43,5 +45,47 @@ func TestExactDriftNextStepsNoiseLoadsAsKeployYml(t *testing.T) {
 		if _, ok := cfg.Test.GlobalNoise.Global["requestbody"][c.key]; !ok {
 			t.Errorf("keploy.yml %q loads test.globalNoise.global as %v; want requestbody %q", yml, cfg.Test.GlobalNoise.Global, c.key)
 		}
+	}
+}
+
+func TestExactDriftNextStepsEmptyDiffsNeverRecommendsFieldZero(t *testing.T) {
+	for _, isQuery := range []bool{false, true} {
+		for _, detectionOn := range []bool{false, true} {
+			for _, diffs := range [][]models.MockFieldDiff{
+				nil,
+				{},
+				{{Path: "body.parameters.1.value", Kind: models.DiffKindTypeChanged}},
+			} {
+				got := formatExactDriftNextSteps(isQuery, detectionOn, diffs)
+				if got == "" {
+					t.Fatalf("isQuery=%v detectionOn=%v diffs=%v: expected non-empty nextSteps", isQuery, detectionOn, diffs)
+				}
+				for _, forbidden := range []string{"body.parameters.0.value", "body.query.literals.0", "noise.req"} {
+					if strings.Contains(got, forbidden) {
+						t.Errorf("isQuery=%v detectionOn=%v diffs=%v: nextSteps must not contain %q, got: %s", isQuery, detectionOn, diffs, forbidden, got)
+					}
+				}
+			}
+		}
+	}
+
+	gotParam := formatExactDriftNextSteps(false, false, []models.MockFieldDiff{
+		{Path: "body.parameters.1.value", Kind: models.DiffKindValueChanged},
+	})
+	if !strings.Contains(gotParam, "body.parameters.1.value") {
+		t.Errorf("expected nextSteps to name body.parameters.1.value, got: %s", gotParam)
+	}
+	if strings.Contains(gotParam, "body.parameters.0.value") {
+		t.Errorf("nextSteps must not name unchanged body.parameters.0.value, got: %s", gotParam)
+	}
+
+	gotLit := formatExactDriftNextSteps(true, false, []models.MockFieldDiff{
+		{Path: "body.query.literals.1", Kind: models.DiffKindValueChanged},
+	})
+	if !strings.Contains(gotLit, "body.query.literals.1") {
+		t.Errorf("expected nextSteps to name body.query.literals.1, got: %s", gotLit)
+	}
+	if strings.Contains(gotLit, "body.query.literals.0") {
+		t.Errorf("nextSteps must not name unchanged body.query.literals.0, got: %s", gotLit)
 	}
 }

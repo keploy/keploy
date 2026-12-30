@@ -47,8 +47,12 @@
 #      the report saying the app sent another id to its dependency.
 #  8c. the user read-back asks its dependency for another id than the client
 #      sent: the read-back fails, the id taken at the test case's request.
-#   9. switch off: the block is not read; the set gets the verdicts it gets
-#      without the block, and no report mentions a variable.
+#   9. default mode (KEPLOY_PROVEN unset): exact matching is on by default, so
+#      the variables block is followed and the set passes without KEPLOY_PROVEN.
+#  9b. opt-out (KEPLOY_STRICT_MOCK_WINDOW=0, KEPLOY_PROVEN unset): the block is
+#      not read; the set gets the verdicts it gets without the block, the form
+#      body diff is limited to code_matched (raw form bytes preserved), and no
+#      report mentions a variable.
 #  10. no ERROR in the passing run's log, no data race in any log.
 #
 # Uses ports 18931 (app) and 18932 (dependency) on 127.0.0.1. Env: RECORD_BIN
@@ -433,13 +437,20 @@ expect_rc 1 "step 8c"
 [ "$(test_status "$URN")" = FAILED ] || fail "step 8c: the read-back must fail (status: $(test_status "$URN"))"
 grep -q "taken at test case $URN request" "$(REPORT)" || { fail "step 8c: the report does not say the id was taken at the test case's request"; grep -nE 'diff:' "$(REPORT)" | head; }
 
-echo "== 9. switch off: the block is not read =="
-replay off ""
+echo "== 9. default mode (KEPLOY_PROVEN unset): exact matching follows the variables =="
+replay default ""
+expect_rc 0 "step 9 (default)"
+[ "$(set_status)" = PASSED ] || { fail "step 9 (default): with exact matching on by default the set must pass (status: $(set_status))"; grep -nE 'status:|match_phase|diff:|next_steps' "$(REPORT)" | head -40; tail -40 default.log; }
+cmp -s "$MOCKS" mocks.declared.yaml || fail "step 9 (default): keploy test rewrote the mocks"
+grep -q '^ *variables:$' "$(REPORT)" || fail "step 9 (default): the report lists no variable the tests bound"
+
+echo "== 9b. opt-out (KEPLOY_STRICT_MOCK_WINDOW=0): the block is not read =="
+replay off "" KEPLOY_STRICT_MOCK_WINDOW=0
 OFF="$(case_statuses)"
-[ "$(echo "$OFF" | grep -c .)" -eq 5 ] || fail "switch off: the report holds $(echo "$OFF" | grep -c .) test cases, want 5"
-grep -q 'variable_mismatch\|kind: variable\|^ *variables:$' "$(REPORT)" && fail "switch off: a report mentions a variable"
+[ "$(echo "$OFF" | grep -c .)" -eq 5 ] || fail "opt-out: the report holds $(echo "$OFF" | grep -c .) test cases, want 5"
+grep -q 'variable_mismatch\|kind: variable\|^ *variables:$' "$(REPORT)" && fail "opt-out: a report mentions a variable"
 FTN="$(basename "$FORM_TC" .yaml)"
-python3 - "$(REPORT)" "$FTN" <<'PY' || fail "switch off: $FTN body diff was not limited to code_matched (form bytes corrupted?)"
+python3 - "$(REPORT)" "$FTN" <<'PY' || fail "opt-out: $FTN body diff was not limited to code_matched (form bytes corrupted?)"
 import json, re, sys
 
 text = open(sys.argv[1], encoding="utf-8").read()
@@ -472,7 +483,7 @@ if sc_sec is not None:
     assert "normal: false" not in sc_sec, f"status_code diff in {tc_id}: {sc_sec}"
 body_sec = yaml_section(tc_block, "body_result")
 assert body_sec is not None, f"missing body_result in {tc_id}"
-assert "normal: false" in body_sec, "expected code_matched body diff with KEPLOY_PROVEN unset"
+assert "normal: false" in body_sec, "expected code_matched body diff with KEPLOY_STRICT_MOCK_WINDOW=0"
 
 def extract_json_field(sec, key):
     # YAML may serialize the JSON string as single-quoted, double-quoted, bare, or block scalar (| / |-).
@@ -506,12 +517,12 @@ assert exp["tag"] == act["tag"], f"tag drifted: {exp} vs {act}"
 assert exp["code_matched"] is True and act["code_matched"] is False, f"unexpected code_matched: {exp} vs {act}"
 PY
 cp keploy.plain/test-set-0/mocks.yaml "$MOCKS"
-replay offplain ""
+replay offplain "" KEPLOY_STRICT_MOCK_WINDOW=0
 OFFPLAIN="$(case_statuses)"
-[ "$OFF" = "$OFFPLAIN" ] || fail "switch off: the verdicts with the block ($OFF) differ from those without it ($OFFPLAIN)"
+[ "$OFF" = "$OFFPLAIN" ] || fail "opt-out: the verdicts with the block ($OFF) differ from those without it ($OFFPLAIN)"
 
 echo "== 10. no data race =="
-for f in record.log plain.log follow.log wrong.log stale.log nocreate.log numberid.log useranswer.log userread.log off.log offplain.log; do
+for f in record.log plain.log follow.log wrong.log stale.log nocreate.log numberid.log useranswer.log userread.log default.log off.log offplain.log; do
   grep -q 'WARNING: DATA RACE' "$f" 2>/dev/null && fail "data race in $f"
 done
 

@@ -552,6 +552,7 @@ func TestStartupBootEpoch_OwnedOpenTestCursorSpansRestartWithoutS12(t *testing.T
 	)
 
 	mm.SetMocksWithWindow([]*models.Mock{own0, own1}, []*models.Mock{own0, own1}, base, base.Add(10*time.Second))
+	mm.SetExactMatching(true)
 	wrapped := zeroCutoffMockDB{MockManager: mm}
 	ok1, got1, _, _, err1 := httpparser.MatchForWindowTest(ctx, "GET", "http://config-service.internal/v1/own-seq", hdrs, nil, wrapped, wrapped, nil, true, true)
 	if err1 != nil || !ok1 || got1 == nil || got1.Name != "own-ep0" {

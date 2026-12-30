@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"time"
 
+	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/models"
 	kdocker "go.keploy.io/server/v3/pkg/platform/docker"
 	"go.keploy.io/server/v3/pkg/provenswitch"
@@ -134,6 +135,19 @@ func (a *Agent) readStopOutcome(ctx context.Context) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to read the mocks this replay served: %w", err)
 	}
+	filteredConsumed := consumed
+	for i := range consumed {
+		if consumed[i].NoticeOnly {
+			filteredConsumed = make([]models.MockState, 0, len(consumed)-1)
+			for _, st := range consumed {
+				if !st.NoticeOnly {
+					filteredConsumed = append(filteredConsumed, st)
+				}
+			}
+			break
+		}
+	}
+	consumed = filteredConsumed
 	missCtx := ctx
 	if provenswitch.On() {
 		missCtx = models.WithSetEndRead(ctx)
@@ -152,6 +166,11 @@ func (a *Agent) readStopOutcome(ctx context.Context) ([]byte, error) {
 	// other windows: the CLI writes it onto them beside what the consumed
 	// ones learned.
 	outcome.LearnedElsewhere, _ = a.LearnedElsewhere(ctx)
+	if r, ok := a.Proxy.(coreAgent.ColdCacheStatsReader); ok {
+		if _, notices, err := r.ColdCacheStats(); err == nil && len(notices) > 0 {
+			outcome.ColdCacheNotices = notices
+		}
+	}
 	// Nor whether its hooks could track every process. Hooks that never count
 	// leave both fields out, which the CLI reads as "unknown" and lets pass.
 	// A count that could not be read leaves its error instead: completeness

@@ -239,7 +239,7 @@ func TestARecordingTheViewNeverOffersChangesNothingADeclaredCallIsServed(t *test
 		{name: "the start-up recording alone, background rules", bg: true, rules: []models.SessionCallRule{ratesRule}, pool: []string{"mock-0"},
 			recs: rates(), calls: 2, want: []string{"R0", "R0"}},
 		{name: "beside an undeclared pool recording, background rules", bg: true, rules: []models.SessionCallRule{ratesRule}, pool: []string{"mock-0", "mock-p"},
-			calls: 3, want: []string{"R0", "P", "miss"}},
+			calls: 3, want: []string{"R0", "P", "P"}},
 	} {
 		// The recordings a case makes are made once the case's rules are
 		// installed (t1Answers), never here.
@@ -310,7 +310,11 @@ func TestBetweenTestsADeclaredCallIsServedWhileAnotherTestHoldsIt(t *testing.T) 
 			mm := holderSet(t, mode, time.Second, ratesRule)
 			mm.ServeExactPool("k", []string{"mock-0"})
 			ratesAnswered(t, mm, "R0", "TestMain's call at start-up")
-			ratesAnswered(t, mm, "R0", "TestMain's second call at start-up")
+			if mode == "" {
+				ratesAnswered(t, mm, "R1", "TestMain's second call at start-up from the outside-test startup pool")
+			} else {
+				ratesAnswered(t, mm, "R0", "TestMain's second call at start-up")
+			}
 			mm.ServeExactTest("T1", nil)
 			ratesAnswered(t, mm, "R0", "T1's call to the declared call")
 			mm.ServeExactPool("k", []string{"mock-0"})
@@ -334,7 +338,11 @@ func TestBetweenTestsADeclaredCallIsServedWhileAnotherTestHoldsIt(t *testing.T) 
 				t.Fatal("precondition: the pool view's sequence view tells no declared session call")
 			}
 			ratesAnswered(t, mm, "R0", "the first call to the undeclared call between tests")
-			ratesMissed(t, mm, "the second call, its walk ending on the other test's recording")
+			if mode == "" {
+				ratesAnswered(t, mm, "R1", "the second call at start-up from the outside-test startup pool")
+			} else {
+				ratesMissed(t, mm, "the second call, its walk ending on the other test's recording")
+			}
 		})
 	}
 	t.Run("background rules", func(t *testing.T) {
@@ -349,6 +357,8 @@ func TestBetweenTestsADeclaredCallIsServedWhileAnotherTestHoldsIt(t *testing.T) 
 		mm.SetPoolNames([]string{"mock-0", "mock-p"})
 		mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "T0", Start: exactT0.Add(900 * time.Millisecond), End: exactT0.Add(1100 * time.Millisecond)}})
 		mm.ServeExactBackground(models.RecordedWithS12Routing, []string{"mock-0", "mock-p"}, nil)
+		mm.ServeExactTest("T0", nil)
+		mm.ReleaseExactTest("T0", exactT0.Add(1150*time.Millisecond))
 		mm.ServeExactPool(models.PoolKeyNone, []string{"mock-0", "mock-p"})
 		ratesAnswered(t, mm, "R0", "the first call between tests")
 		ratesAnswered(t, mm, "P", "the second call between tests")
@@ -384,7 +394,9 @@ func TestATestHoldingADeclaredCallMissesACallPastItsOwnRecording(t *testing.T) {
 				ratesAnswered(t, mm, "R0", "TestMain's call at start-up")
 				mm.ServeExactTest("T0", []*models.Mock{roundMock(mm, "mock-1")})
 				ratesAnswered(t, mm, "R1", "T0's call to the declared call it recorded")
-				if r := ratesMissed(t, mm, "T0's call past its own recording"); r.MissKind != models.MissExtraCall {
+				if mode == "" {
+					ratesAnswered(t, mm, "R1", "T0's own repeat read in default mode")
+				} else if r := ratesMissed(t, mm, "T0's call past its own recording"); r.MissKind != models.MissExtraCall {
 					t.Fatalf("T0's call past its own recording missed as %q; want %q: %+v", r.MissKind, models.MissExtraCall, r)
 				}
 				// The next test, which recorded no such call, is served the
@@ -429,12 +441,16 @@ func TestAStartUpCallNotDeclaredExactlyIsServedAsBeforeWhileAnotherTestHoldsIt(t
 				ratesAnswered(t, mm, "R0", "TestMain's call at start-up")
 				mm.ServeExactTest("T0", []*models.Mock{roundMock(mm, "mock-1")})
 				ratesAnswered(t, mm, "R1", "T0's call it recorded")
-				if r := ratesMissed(t, mm, "T0's call past its own recording"); r.MissKind != models.MissExtraCall {
+				if mode == "" {
+					ratesAnswered(t, mm, "R1", "T0's own repeat read in default mode")
+				} else if r := ratesMissed(t, mm, "T0's call past its own recording"); r.MissKind != models.MissExtraCall {
 					t.Fatalf("T0's call past its own recording missed as %q; want %q", r.MissKind, models.MissExtraCall)
 				}
 				mm.ServeExactPool(key, []string{"mock-0"})
 				mm.ServeExactTest("T1", nil)
-				if r := ratesMissed(t, mm, "T1's call it never recorded"); r.MissKind == models.MissExtraCall {
+				if mode == "" && len(c.rules) > 0 {
+					ratesAnswered(t, mm, "R0", "T1's call covered by a sessionCalls rule in default mode")
+				} else if r := ratesMissed(t, mm, "T1's call it never recorded"); r.MissKind == models.MissExtraCall {
 					t.Fatalf("T1's call it never recorded missed as one call more than it recorded: %+v", r)
 				}
 			})
@@ -475,8 +491,8 @@ func TestAWalkOfAnUndeclaredCallIsAsBeforeBesideADeclaredOne(t *testing.T) {
 				if got, r := httpMissCall(t, mm, "/echo/cfg"); got != "C" {
 					t.Fatalf("T1's call to the declared /echo/cfg was answered %q (miss %+v); want C", got, r)
 				}
-				ratesAnswered(t, mm, "W", "T1's call to the worker scope's call")
-				ratesMissed(t, mm, "T1's second call, the worker scope's recording answered")
+				ratesAnswered(t, mm, "W", "T1's call to the worker scope's GET read")
+				ratesAnswered(t, mm, "W", "T1's second GET read of the worker scope's recording")
 			})
 		}
 	})

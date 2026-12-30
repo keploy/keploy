@@ -24,6 +24,7 @@ func TestURLMatch_S3Receipt(t *testing.T) {
 	recorded := httpMock("s3", "PUT",
 		"http://minio:9000/order-receipts/receipts/amit_1781794443438_47ona3/2d0fca4a-4739-c436-3352-da4a97dcb1b1.txt")
 	replay := putReq("/order-receipts/receipts/zara_1781999999999_q9zzz1/9f7c1e22-0000-1111-2222-aaaabbbbcccc.txt")
+	replay.header.Set("Host", "minio:9000")
 
 	// autoDynamic OFF (old behaviour / DisableAutoURLDynamic): exact mismatch ->
 	// 0 candidates -> the 502.
@@ -132,12 +133,15 @@ func TestURLNoise_CornerCaseStillWorks(t *testing.T) {
 func TestMatch_ExactPreferredOverAutoDynamic(t *testing.T) {
 	h := newHTTP()
 	ctx := context.Background()
-	db := &mockMemDb{
-		mocks: []*models.Mock{
-			httpMock("mock-55", "GET", "http://api/users/55"),
-			httpMock("mock-77", "GET", "http://api/users/77"),
+	db := &exactMatchingMockReplayDb{
+		mockMemDb: &mockMemDb{
+			mocks: []*models.Mock{
+				httpMock("mock-55", "GET", "http://api/users/55"),
+				httpMock("mock-77", "GET", "http://api/users/77"),
+			},
+			updateUnFilteredReturn: true,
 		},
-		updateUnFilteredReturn: true,
+		armed: false,
 	}
 
 	// Deterministic request for an EXACT recorded id -> exact mock wins (pass 1),

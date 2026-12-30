@@ -5,14 +5,62 @@ import (
 	"log"
 	"regexp"
 	"regexp/syntax"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
 
-// NoiseChecker holds compiled regex patterns from Mock.Noise for efficient
-// repeated checking during mock matching. Safe for concurrent use.
+// NoiseChecker holds compiled regex patterns and anchored literal strings from
+// Mock.Noise for efficient repeated checking during mock matching. Safe for
+// concurrent use.
 type NoiseChecker struct {
-	patterns []*regexp.Regexp
+	anchoredLiterals []string
+	patterns         []*regexp.Regexp
+}
+
+// parseAnchoredLiteral reports whether pattern is an anchored literal ^...$
+// whose body contains only plain text and backslash-escaped regex
+// metacharacters (as emitted by "^" + regexp.QuoteMeta(v) + "$"). Empty
+// anchored patterns (^$) return false so they keep exact regex semantics.
+func parseAnchoredLiteral(pattern string) (string, bool) {
+	if len(pattern) < 3 || pattern[0] != '^' || pattern[len(pattern)-1] != '$' {
+		return "", false
+	}
+	inner := pattern[1 : len(pattern)-1]
+	hasEscape := false
+	for i := 0; i < len(inner); i++ {
+		c := inner[i]
+		if c == '\\' {
+			if i+1 >= len(inner) {
+				return "", false
+			}
+			next := inner[i+1]
+			switch next {
+			case '\\', '.', '+', '*', '?', '(', ')', '|', '[', ']', '{', '}', '^', '$':
+				hasEscape = true
+				i++
+			default:
+				return "", false
+			}
+			continue
+		}
+		switch c {
+		case '.', '+', '*', '?', '(', ')', '|', '[', ']', '{', '}', '^', '$':
+			return "", false
+		}
+	}
+	if !hasEscape {
+		return inner, true
+	}
+	var b strings.Builder
+	b.Grow(len(inner))
+	for i := 0; i < len(inner); i++ {
+		if inner[i] == '\\' && i+1 < len(inner) {
+			i++
+		}
+		b.WriteByte(inner[i])
+	}
+	return b.String(), true
 }
 
 // Global cache for compiled regexes to avoid recompiling the same patterns
@@ -21,9 +69,17 @@ type NoiseChecker struct {
 const maxNoiseCacheSize = 1024
 
 var (
-	noiseCacheMu sync.RWMutex
-	noiseCache   = make(map[string]*regexp.Regexp)
+	noiseCacheMu  sync.RWMutex
+	noiseCache    = make(map[string]*regexp.Regexp)
+	noiseCompiles atomic.Int64
 )
+
+// NoiseCompiles returns the number of regexp.Compile calls performed by
+// getCachedRegexp in this process. Anchored literals (^QuoteMeta(v)$) bypass
+// regexp compilation entirely and do not increment this counter.
+func NoiseCompiles() int64 {
+	return noiseCompiles.Load()
+}
 
 // getCachedRegexp returns a compiled regex for pattern, using a bounded cache.
 // Invalid patterns are cached as nil entries to avoid repeated compile attempts.
@@ -34,6 +90,7 @@ func getCachedRegexp(pattern string) *regexp.Regexp {
 	if found {
 		return re // may be nil for previously-invalid patterns
 	}
+	noiseCompiles.Add(1)
 	compiled, err := regexp.Compile(pattern)
 	if err != nil {
 		compiled = nil // will be cached as negative result
@@ -59,18 +116,23 @@ func NewNoiseChecker(patterns []string) *NoiseChecker {
 	if len(patterns) == 0 {
 		return nil
 	}
-	compiled := make([]*regexp.Regexp, 0, len(patterns))
+	var literals []string
+	var compiled []*regexp.Regexp
 	for _, p := range patterns {
+		if lit, ok := parseAnchoredLiteral(p); ok {
+			literals = append(literals, lit)
+			continue
+		}
 		if re := getCachedRegexp(p); re != nil {
 			compiled = append(compiled, re)
 		} else {
 			log.Printf("keploy: ignoring invalid noise regex pattern %q in Mock.Noise — check the pattern syntax", p)
 		}
 	}
-	if len(compiled) == 0 {
+	if len(literals) == 0 && len(compiled) == 0 {
 		return nil
 	}
-	return &NoiseChecker{patterns: compiled}
+	return &NoiseChecker{anchoredLiterals: literals, patterns: compiled}
 }
 
 // IsNoisy reports whether value matches any of the obfuscation noise patterns,
@@ -78,6 +140,11 @@ func NewNoiseChecker(patterns []string) *NoiseChecker {
 func (nc *NoiseChecker) IsNoisy(value string) bool {
 	if nc == nil {
 		return false
+	}
+	for _, lit := range nc.anchoredLiterals {
+		if value == lit {
+			return true
+		}
 	}
 	for _, re := range nc.patterns {
 		if re.MatchString(value) {
@@ -96,6 +163,11 @@ func (nc *NoiseChecker) IsNoisy(value string) bool {
 func (nc *NoiseChecker) IsNoisyWithin(value string) bool {
 	if nc == nil {
 		return false
+	}
+	for _, lit := range nc.anchoredLiterals {
+		if strings.Contains(value, lit) {
+			return true
+		}
 	}
 	for _, re := range nc.patterns {
 		if unanchored(re).MatchString(value) {

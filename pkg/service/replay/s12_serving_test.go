@@ -61,6 +61,7 @@ func TestRegisterS12ServingIsOneRegistration(t *testing.T) {
 // that judges (S12Serving registered), its test was edited or verdicts.yaml
 // lost its entry; under one that reads no verdicts.yaml, it runs every test.
 func TestAReturnedMoveSaysWhyItsOwnerRuns(t *testing.T) {
+	setSwitch(t, true)
 	for _, judged := range []bool{false, true} {
 		if judged {
 			t.Cleanup(RegisterS12Serving(func() bool { return true }))

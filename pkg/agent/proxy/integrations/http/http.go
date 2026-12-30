@@ -75,6 +75,9 @@ type HTTP struct {
 	// placeWarned holds the recordings (placeWarning) whose unreadable
 	// variable place the learn step warned of.
 	placeWarned sync.Map
+	// oneLoginFallback holds per-store oneLoginCITracker instances only for
+	// MockMemDb implementations that do not support integrations.Keep.
+	oneLoginFallback sync.Map
 	// learnIx is the learn step's unified index of the last staging generation,
 	// shared part of an open test's reads, and open test's owned recordings
 	// (shared by both replay's learnedMatchOf and record's learnMatchIn).
@@ -82,8 +85,55 @@ type HTTP struct {
 	// strictIx is the strict pass's index of the last staging generation, or
 	// shared part of an open test's reads, a strict call read (strictIndex).
 	strictIx strictIndexes
+	// dynPoolIx caches per-(method, path) buckets and forward-only cursors for
+	// dynamic, binary, and masked-path strict matching on the current pool.
+	dynPoolIx dynamicPoolIndexCache
+	// uniformKeyed caches uniform plain session buckets per (store, key,
+	// sessionRev) for keyedStrictReadAdmit so large homogeneous startup pools
+	// avoid O(N) range/fit/rank walks per call.
+	uniformKeyed uniformKeyedSessionCache
+	// shrinkingStrict caches per-route buckets and monotonic cursors for
+	// non-exact-view DeleteFilteredMock pools keyed by
+	// (store, outsideRev, stagingEpoch, recordedSetGen, sessionRev, urlNoise),
+	// avoiding O(N) full-tree reads per write call.
+	shrinkingStrict shrinkingStrictCache
+	// outsidePoolIx caches the outside-of-test HTTP pool keyed by
+	// integrations.OutsidePoolRevision(models.HTTP), ordered by recordedBefore,
+	// so start-up and gap calls do not scan the whole pool on every call.
+	outsidePoolIx outsidePoolCache
+	// giantExact caches lazy-loaded off-heap giant-cohort chunks and monotonic
+	// non-colliding exact-pick cursors outside of a test so 200 concurrent
+	// callers decode at most one copy per recording instead of one per caller.
+	giantExact giantExactCache
+	// keyedExactInFlight tracks mock names currently being claimed by
+	// tryFastKeyedExactEarlyStop so concurrent callers on large legacy
+	// (!ExactServing) buckets pick distinct recordings without colliding on
+	// h.claim or scanning all N recordings in SchemaMatch.
+	keyedExactMu       sync.Mutex
+	keyedExactInFlight map[string]struct{}
+	// uniformExactOutside caches singleflight-built uniform legacy session
+	// buckets (including ConsumeCursorSaturate from DeriveLifetime rule #5)
+	// keyed by (store, requestKey, SessionStructuralRevisionByKind) so 200
+	// concurrent outsideold callers pick in O(1) with zero per-call copies.
+	uniformExactOutside uniformExactOutsideCache
 	// ownBodies is each recording's request body as sameCallBodies read it.
 	ownBodies ownBodies
+	// personCache caches RequestPersonIdentity per recorded mock so repeated
+	// outside-write and strict-ranking scans avoid re-parsing candidate bodies.
+	personCache mockPersonCache
+	// outsideFallbackOnce emits at most one Info notice when mockDb does not
+	// implement integrations.HeaderPreferencePairStore (when it does, the per-set
+	// flag lives on models.HeaderPreferencePairs and resets on ResetForReplaySession).
+	outsideFallbackOnce atomic.Bool
+	// routeFieldIx caches hashed per-route scalar and prose word indexes used
+	// by --mock-noise-detection learning so large routes (5,000+ recordings) do
+	// not rebuild O(N) on every request.
+	routeFieldIx sameRouteFieldIndexCache
+	// Fallback per-handler notice deduplicators when mockDb does not implement
+	// integrations.HeaderPreferencePairStore.
+	skippedBodyLearnOnce  atomic.Bool
+	inboundTruncLearnOnce atomic.Bool
+	giantCohortLearnOnce  atomic.Bool
 	// verify is the exact view's verify mode of this handler's own reads
 	// (verifying): nil follows the process's (integrations.ExactViewVerify),
 	// what every handler the proxy makes does; a row gives a handler its
@@ -103,6 +153,16 @@ type HTTP struct {
 	// serveFault runs without a mockDb (direct EnactFault callers); decodeHTTP
 	// delegates to mockDb.ClaimOnce so claims reset with each replay pass.
 	openAtStopBody openAtStopBodyOnce
+	// startHerdMu guards startHerdMissMeta, a small bounded map (<=256 entries,
+	// keyed only by SHA-256 of CallShape) remembering the leader's mismatch
+	// phase and candidate count so coalesced followers report accurate user
+	// diagnostics instead of false MatchPhaseNoMocks.
+	startHerdMu       sync.Mutex
+	startHerdMissMeta map[[32]byte]httpStartHerdMissMeta
+	// disableStartHerd is a test-only switch (via start_herd_wiring_export_test.go)
+	// used to compare the shared start-herd path against the full path on
+	// identical seeded request sequences.
+	disableStartHerd atomic.Bool
 }
 
 // verifying is whether h's reads run in the exact view's verify mode: each

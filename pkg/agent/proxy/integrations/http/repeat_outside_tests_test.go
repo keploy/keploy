@@ -83,9 +83,9 @@ func TestARepeatOfARecordingMadeOutsideEveryTestNamesItAndHowToServeIt(t *testin
 		{name: "switch on, a skipped test's read", proven: true, pool: true, known: true, skipped: true,
 			want: []string{"the read of a test this replay skips"},
 			not:  []string{"a recording made outside every test"}},
-		{name: "switch off", proven: false, pool: true, known: true,
-			want: []string{"a recording of an earlier test of this set", "If another test recorded this call"},
-			not:  []string{"a recording made outside every test"}},
+		{name: "switch off", proven: false, pool: true, known: true, outside: true,
+			want: []string{"identical to mock-0, a recording made outside every test (in TestMain or at start-up)", "only for a call a keploy.yaml sessionCalls entry names exactly, by its method and whole path", `sessionCalls: [{host: "127.0.0.1:18094", method: "GET", pathPrefix: "/echo/rates"}]`},
+			not:  []string{"an earlier test", "No recorded mocks"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Setenv(provenswitch.Env, map[bool]string{false: "0", true: "1"}[c.proven])

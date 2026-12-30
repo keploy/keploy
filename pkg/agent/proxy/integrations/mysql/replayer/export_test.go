@@ -51,7 +51,13 @@ func MatchForTest(ctx context.Context, logger *zap.Logger, req mysql.Request, db
 // MatchWithEngineForTest is MatchForTest with the schema-noise engine eng
 // (StrictEngineForTest: strict enforcement).
 func MatchWithEngineForTest(ctx context.Context, logger *zap.Logger, req mysql.Request, db integrations.MockMemDb, dctx *wire.DecodeContext, eng *mocknoise.Engine) (*mysql.Response, bool, string, error) {
-	resp, ok, miss, err := matchCommand(ctx, logger, req, db, dctx, eng, nil)
+	return MatchWithEngineAndUserNoiseForTest(ctx, logger, req, db, dctx, eng, nil)
+}
+
+// MatchWithEngineAndUserNoiseForTest is MatchWithEngineForTest with user
+// request-body noise rules (as stripped of "body." by query.go:requestBodyNoise).
+func MatchWithEngineAndUserNoiseForTest(ctx context.Context, logger *zap.Logger, req mysql.Request, db integrations.MockMemDb, dctx *wire.DecodeContext, eng *mocknoise.Engine, userNoise map[string][]string) (*mysql.Response, bool, string, error) {
+	resp, ok, miss, err := matchCommand(ctx, logger, req, db, dctx, eng, userNoise)
 	missText := ""
 	if miss != nil {
 		missText = fmt.Sprintf("%+v", *miss)
@@ -85,6 +91,12 @@ func MatchWithNoiseConfigForTest(ctx context.Context, logger *zap.Logger, req my
 // strict enforcement.
 func StrictEngineForTest() *mocknoise.Engine {
 	return mocknoise.New(mysqlNoiseAdapter{}, false, true)
+}
+
+// ExtractSQLLitColsForTest returns the literal column/unit hints extracted from
+// sqlText by extractSQLValueFieldNames (used by Point 37 unit tests).
+func ExtractSQLLitColsForTest(sqlText string) []string {
+	return extractSQLValueFieldNames(sqlText).litCols
 }
 
 // MatchCommandExaminedForTest is MatchCommandForTest that also returns how
@@ -191,7 +203,7 @@ func CountStatementKeysForTest(f func()) (int, map[string]int) {
 			}
 		}
 	)
-	for _, ix := range []*integrations.MockIndex{preparedIndex, queryIndex, executeIndex} {
+	for _, ix := range []*integrations.MockIndex{preparedIndex, queryIndex, executeIndex, executeParamIndex} {
 		keys := ix.Keys
 		ix.Keys = counts(keys)
 		defer func() { ix.Keys = keys }()
@@ -200,6 +212,12 @@ func CountStatementKeysForTest(f func()) (int, map[string]int) {
 	mu.Lock()
 	defer mu.Unlock()
 	return calls, filed
+}
+
+// OutsideCacheBuildsForTest returns the number of outside-pool index builds
+// performed for db so tests can assert revision-keyed caching.
+func OutsideCacheBuildsForTest(db integrations.MockMemDb) int64 {
+	return mysqlOutsideCacheBuilds(db)
 }
 
 // CountUnnamedExecKeysForTest runs f and returns how many times a mock's
@@ -424,4 +442,133 @@ func MatchBoundForTest(ctx context.Context, logger *zap.Logger, req mysql.Reques
 		missText = fmt.Sprintf("%+v", *miss)
 	}
 	return resp, ok, missText, err
+}
+
+// WithLearnRoundForTest marks ctx as running inside an active learn round
+// (mirroring simulateCommandPhase's opts.Learn && !integrations.LearnEnded).
+func WithLearnRoundForTest(ctx context.Context, active bool) context.Context {
+	return withMySQLLearnRound(ctx, active)
+}
+
+// MySQLOutsideCacheRetainedForTest reports how many cached outside-pool
+// snapshots are currently retained on db so tests can assert WhenRestaged
+// drops per-set caches immediately on restage and Close().
+func MySQLOutsideCacheRetainedForTest(db integrations.MockMemDb) int {
+	return mysqlOutsideCacheRetained(db)
+}
+
+// IsMySQLOutsideUsedForTest reports whether name is marked used in either
+// MySQL outside-pool ledger on db.
+func IsMySQLOutsideUsedForTest(db integrations.MockMemDb, name string) bool {
+	return isMySQLOutsideUsedByEitherLedger(db, name)
+}
+
+// MySQLZeroNoiseQuickLiteralMismatchForTest exposes
+// mysqlZeroNoiseQuickLiteralMismatch for unit testing its quote/escape/comment
+// bail-out guards directly.
+func MySQLZeroNoiseQuickLiteralMismatchForTest(recSQL, liveSQL string) bool {
+	return mysqlZeroNoiseQuickLiteralMismatch(recSQL, liveSQL)
+}
+
+// AutoLearnIndexBuildCountForTest returns the cumulative number of per-set
+// MySQL auto-learn known-value index builds performed across the process.
+func AutoLearnIndexBuildCountForTest() int64 {
+	return mysqlAutoLearnIndexBuildCount.Load()
+}
+
+// SetAutoLearnIndexMaxMocksForTest overrides the per-set mock cap for tests
+// verifying fail-closed caching on incomplete sets, returning a restore func.
+func SetAutoLearnIndexMaxMocksForTest(limit int) func() {
+	prev := autoLearnIndexMaxMocks.Swap(int64(limit))
+	return func() {
+		autoLearnIndexMaxMocks.Store(prev)
+	}
+}
+
+// SetMySQLUserViewProofForTest installs a test hook for the per-question user
+// view proof and returns a restore function.
+func SetMySQLUserViewProofForTest(fn func(mockDb integrations.MockMemDb, question, liveUser, recUser string) bool) func() {
+	prev := mysqlUserViewProofFn
+	mysqlUserViewProofFn = fn
+	return func() {
+		mysqlUserViewProofFn = prev
+	}
+}
+
+// SessionShapeFastRejectCountForTest returns the cumulative number of in-test
+// COM_QUERY calls handled by the session-shape fast-reject path.
+func SessionShapeFastRejectCountForTest() uint64 {
+	return mysqlSessionShapeFastRejectCount.Load()
+}
+
+// InTestRefusalCacheStatsForTest returns the current cached entry count and
+// cumulative hit count of the per-test MySQL refusal cache kept on db.
+func InTestRefusalCacheStatsForTest(db integrations.MockMemDb) (entries int, hits int64) {
+	c := getMySQLInTestRefusalCache(db)
+	if c == nil {
+		return 0, 0
+	}
+	c.mu.Lock()
+	entries = c.total
+	c.mu.Unlock()
+	return entries, c.hits.Load()
+}
+
+// ClaimMySQLOutsideChangedForTest marks mockName as claimed in MySQL's
+// changed-outside-call ledger (the same ledger updated on every changed outside
+// write claim).
+func ClaimMySQLOutsideChangedForTest(db integrations.MockMemDb, mockName string) bool {
+	return claimMySQLOutsideChangedMock(db, mockName)
+}
+
+// LearnedMarkOpenIdxParityForTest runs filterLearnedNoise on cand using BOTH
+// the cached openIdx path and a fresh uncached Rule 5 lookup, returning whether
+// openIdx was cached and both filtered key sets.
+func LearnedMarkOpenIdxParityForTest(
+	db integrations.MockMemDb,
+	req mysql.Request,
+	liveStmtQuery string,
+	liveParams int,
+	dc *wire.DecodeContext,
+	cand *models.Mock,
+	allMocks []*models.Mock,
+	learned map[string][]string,
+) (cachedOK bool, cached map[string][]string, uncached map[string][]string) {
+	cachedCtx := newMySQLLearnedMarkContext(db, req, "", liveStmtQuery, liveParams, dc, nil)
+	if cachedCtx == nil {
+		return false, nil, nil
+	}
+	cachedOK = cachedCtx.openIdx != nil && len(cachedCtx.openIdx.mocks) > 0
+	uncachedRule5 := integrations.NewLearnedMarkRule5Lookup(
+		db, models.MySQL, allMocks, extractMySQLClearEntriesFromMock, cachedCtx.fakes, nil,
+	)
+	if ep, _ := req.Message.(*mysql.StmtExecutePacket); ep != nil {
+		uncachedRule5.SetLiveEntries(extractMySQLExecClearEntries(ep, liveParams))
+	} else if qp, _ := req.Message.(*mysql.QueryPacket); qp != nil {
+		uncachedRule5.SetLiveEntries(extractMySQLQueryClearEntries(sqlStatementIdentity(qp.Query)))
+	}
+	var uncachedOpenIdx *mysqlLearnedMarkOpenShapeIdx
+	if cachedCtx.openIdx != nil {
+		cp := *cachedCtx.openIdx
+		uncachedOpenIdx = &cp
+	}
+	uncachedCtx := &mysqlLearnedMarkContext{
+		mockDb:        db,
+		req:           req,
+		decodeCtx:     dc,
+		reqType:       cachedCtx.reqType,
+		liveSQL:       cachedCtx.liveSQL,
+		userBodyNoise: nil,
+		liveByField:   cachedCtx.liveByField,
+		fakes:         cachedCtx.fakes,
+		rule5:         uncachedRule5,
+		openIdx:       uncachedOpenIdx,
+	}
+	return cachedOK, cachedCtx.filterLearnedNoise(cand, learned), uncachedCtx.filterLearnedNoise(cand, learned)
+}
+
+// MySQLRecBodyDecodeCountForTest returns the cumulative number of recorded
+// JSON body decodes performed by strictGate.recBodyMapFor.
+func MySQLRecBodyDecodeCountForTest() int64 {
+	return mysqlRecBodyDecodeCount.Load()
 }

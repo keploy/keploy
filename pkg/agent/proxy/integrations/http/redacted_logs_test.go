@@ -53,7 +53,7 @@ func TestTheBodyErrorLineNamesTheBodyBySizeOnly(t *testing.T) {
 					t.Fatalf("PerformBodyMatch: %v", err)
 				}
 			} else {
-				_, _, _, _ = h.match(context.Background(), sent("/orders", jsonHdr, body), store, nil, nil, nil, true, false, true, true, true)
+				_, _, _, _ = h.match(withExactMatching(context.Background(), false), sent("/orders", jsonHdr, body), store, nil, nil, nil, true, false, true, true, true)
 			}
 			lines := logs.FilterMessage("failed to unmarshal the request body").All()
 			if len(lines) != 1 {

@@ -69,6 +69,13 @@ type carryOverAttribution struct {
 	// bootListed: the startup section lists startup traffic of the app's
 	// (bootBand), which it writes in recorded order (sortByRecordedTime).
 	bootListed bool
+	// isIdleWorker reports whether a mock name is an idle worker-scope answer
+	// (exactPlan.idle / models.IsIdleAnswer: empty Kafka Fetch polls, empty
+	// SQS polls). Idle worker answers belong to no test window, so catching
+	// one in a test's drain must not mark that test as having consumed an
+	// unattributable test-owned mock (consumedSome), while leaving all
+	// attribution (bootBand, carry-over, non-idle worker mocks) unchanged.
+	isIdleWorker func(name string) bool
 }
 
 func newCarryOverAttribution(testCases []*models.TestCase) *carryOverAttribution {
@@ -183,21 +190,34 @@ func bootBandOf(consumed []models.MockState, sched *models.WindowSchedule, bootE
 // sides (dropStartupMockInfos). Without that, a wrong answer was demoted to
 // OBSOLETE for it. consumed itself when there is nothing to drop.
 func (a *carryOverAttribution) withoutStartupTraffic(consumed []models.MockState, startupNames []string, running string) []models.MockState {
-	drop := make(map[string]bool, len(startupNames))
-	for _, n := range startupNames {
-		drop[n] = true
-	}
-	for _, st := range a.bootBand(consumed, running) {
-		drop[st.Name] = true
-	}
-	if len(drop) == 0 {
+	return a.withoutStartupTrafficSet(consumed, buildStartupMockNameSet(startupNames), running)
+}
+
+// withoutStartupTrafficSet is the pre-indexed counterpart of
+// withoutStartupTraffic, reusing a test-set-scoped startup name set built once
+// via buildStartupMockNameSet instead of allocating a full startup map on every
+// streaming test case.
+func (a *carryOverAttribution) withoutStartupTrafficSet(consumed []models.MockState, startup map[string]struct{}, running string) []models.MockState {
+	bootBand := a.bootBand(consumed, running)
+	if len(startup) == 0 && len(bootBand) == 0 {
 		return consumed
+	}
+	var bootDrop map[string]struct{}
+	if len(bootBand) > 0 {
+		bootDrop = make(map[string]struct{}, len(bootBand))
+		for _, st := range bootBand {
+			bootDrop[st.Name] = struct{}{}
+		}
 	}
 	out := make([]models.MockState, 0, len(consumed))
 	for _, st := range consumed {
-		if !drop[st.Name] {
-			out = append(out, st)
+		if _, isStartup := startup[st.Name]; isStartup {
+			continue
 		}
+		if _, isBoot := bootDrop[st.Name]; isBoot {
+			continue
+		}
+		out = append(out, st)
 	}
 	return out
 }
@@ -399,14 +419,28 @@ func (a *carryOverAttribution) mapConsumed(mapping *models.Mapping, running stri
 	// fetching what the app's startup was recorded fetching) is the startup
 	// section's, unless its answer came in the running test's window: the
 	// window filter below keeps that one in the test's list.
+	var inBoot map[string]bool
 	if boot := a.bootBand(own, running); len(boot) > 0 {
 		startup = append(startup, boot...)
 		a.bootListed = true
+		inBoot = make(map[string]bool, len(boot))
+		for _, st := range boot {
+			inBoot[st.Name] = true
+		}
 	}
-	// startup and the flagged mocks other tests own are parts of consumed,
-	// apart, each mock once (bootBand takes no flagged mock): a consumed mock
-	// outside both is the running test's own (consumedNothing).
-	if len(consumed) > len(startup)+othersFlagged {
+	// startup, unlisted idle worker polls (models.IsIdleAnswer), and the
+	// flagged mocks other tests own are parts of consumed, apart, each mock
+	// once (bootBand takes no flagged mock): a consumed mock outside all three
+	// is the running test's own (consumedNothing).
+	idleWorkerUnlisted := 0
+	if a.isIdleWorker != nil {
+		for _, st := range own {
+			if a.isIdleWorker(st.Name) && !st.CarryOver && !inBoot[st.Name] {
+				idleWorkerUnlisted++
+			}
+		}
+	}
+	if len(consumed) > len(startup)+othersFlagged+idleWorkerUnlisted {
 		a.consumedSome[running] = struct{}{}
 	}
 	if othersFlagged > 0 {

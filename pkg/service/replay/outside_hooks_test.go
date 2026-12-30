@@ -201,6 +201,7 @@ func TestAnOutsideCallsLoggerSaysTheSetsCallsInPlaceOfTheReplay(t *testing.T) {
 // (EarlierSetCallHook). A call read in a run's first set names no set, and
 // no command.
 func TestAnOutsideCallsLoggerSaysAnEarlierSetsCallInPlaceOfTheReplay(t *testing.T) {
+	provenOn(t, true)
 	core, logs := observer.New(zap.ErrorLevel)
 	sayer := &outsideCallsSayer{}
 	r := &Replayer{logger: zap.New(core), hookImpl: sayer, config: &config.Config{Path: "/w/keploy", Command: "go run ."}, setRunID: "test-run-1"}
@@ -237,25 +238,28 @@ func TestAnOutsideCallsLoggerSaysAnEarlierSetsCallInPlaceOfTheReplay(t *testing.
 }
 
 // Through a whole set's run: hooks that say calls outside every test are
-// handed the call made between two tests, with the command that records the
-// set again for the run's id, and the replay's own line is not said; the set
-// still fails and no test does.
+// handed a late in-test call that fails the set, with the command that records
+// the set again for the run's id, and the replay's own line is not said; the
+// set still fails and no test does.
 func TestRunTestSet_AnOutsideCallsLoggerSaysTheCallBetweenTwoTests(t *testing.T) {
 	provenOn(t, true)
 	h := newPartialRunHarness(t, 3, 0)
 	logs := observeSetLogs(h)
 	sayer := &outsideCallsSayer{TestHooks: h.replayer.hookImpl}
 	h.replayer.hookImpl = sayer
-	h.instr.mockErrorsFor = misses(nil, betweenWrite)
+	h.instr.mockErrorsFor = misses(nil, func() ([]models.UnmatchedCall, error) {
+		return []models.UnmatchedCall{{Protocol: "Mongo", ActualSummary: "delete on sessions", Destination: "mongo:27017",
+			Kind: models.MissInTest, Late: true, MadeIn: "test-1"}}, nil
+	})
 
 	status := h.run(t)
 
 	if status != models.TestSetStatusFailed {
-		t.Fatalf("status %s; the call between two tests fails the set", status)
+		t.Fatalf("status %s; the late in-test call fails the set", status)
 	}
 	for _, r := range h.report.report.Tests {
 		if r.Status != models.TestStatusPassed {
-			t.Fatalf("test %s is %s; the call between the tests is no test's", r.TestCaseID, r.Status)
+			t.Fatalf("test %s is %s; the late call is no test's", r.TestCaseID, r.Status)
 		}
 	}
 	if k := len(outsideLines(logs)); k != 0 {
@@ -265,8 +269,8 @@ func TestRunTestSet_AnOutsideCallsLoggerSaysTheCallBetweenTwoTests(t *testing.T)
 		t.Fatalf("the hooks were handed %+v; want test-set-0's delete", sayer.said)
 	}
 	c := sayer.said[0].calls[0]
-	if !c.Between || c.MadeAfter != "test-1" || c.MadeBefore != "test-2" || c.ActualSummary != "delete on sessions" {
-		t.Fatalf("the hooks were handed %+v; want the delete between test-1 and test-2", c)
+	if !c.Late || c.MadeIn != "test-1" || c.MadeAfter != "test-1" || c.MadeBefore != "test-2" || c.ActualSummary != "delete on sessions" {
+		t.Fatalf("the hooks were handed %+v; want the late delete from test-1 read at test-2", c)
 	}
 	if got := sayer.said[0].record.StepText(); got != recordAgainOf(h, "test-set-0") {
 		t.Fatalf("the hooks were handed record %q; want %q", got, recordAgainOf(h, "test-set-0"))

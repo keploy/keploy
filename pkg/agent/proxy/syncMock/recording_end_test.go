@@ -283,3 +283,128 @@ func TestEachEndedRecordingSaysItsOwnCountOnce(t *testing.T) {
 		}
 	}
 }
+
+// Pre-stop buffered mocks still sitting undelivered when EndRecording runs:
+//   - When the output stream is bound, they are SAVED without a test (as
+//     between-tests recordings) rather than thrown away; post-stop mocks are
+//     not saved.
+//   - Only what cannot be saved (e.g. unbound output stream) is dropped, and
+//     then it is counted in MocksLeftOut + EndRecordingPreStopDrops, named in
+//     DropsSince.Named, and logged at WARN.
+func TestEndRecordingSavesPreStopBufferedAndCountsUnsavableDrops(t *testing.T) {
+	redisMock := func(at time.Time, connID string) *models.Mock {
+		return &models.Mock{
+			Kind:         models.REDIS,
+			ConnectionID: connID,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks"},
+				ReqTimestampMock: at,
+				ResTimestampMock: at.Add(time.Millisecond),
+			},
+		}
+	}
+
+	preStopDrops := func(m *SyncMockManager) uint64 {
+		type reader interface{ EndRecordingPreStopDrops() uint64 }
+		if r, ok := any(m).(reader); ok {
+			return r.EndRecordingPreStopDrops()
+		}
+		return 0
+	}
+
+	t.Run("bound_output_saves_pre_stop_buffered_mocks_as_between_tests", func(t *testing.T) {
+		m, out, _, endStream, logs := endedRecording(t)
+		now := time.Now().Round(0)
+		m.clock = func() time.Time { return now }
+
+		start := now.Add(-10 * time.Second)
+		for i := 0; i < models.StartupMockTestCaseWindow; i++ {
+			at := start.Add(time.Duration(i*10) * time.Millisecond)
+			m.ResolveRange(at, at.Add(time.Millisecond), fmt.Sprintf("startup-%d", i), true, false)
+		}
+
+		leftOutBefore := m.MocksLeftOut()
+		preStopBefore := preStopDrops(m)
+		m.AddMock(redisMock(now.Add(-2*time.Second), "redis-save-1"))
+		m.AddMock(redisMock(now.Add(-1*time.Second), "redis-save-2"))
+		m.AddMock(redisMock(now.Add(time.Hour), "redis-post-stop"))
+
+		m.EndRecording()
+		endStream()
+
+		var saved []string
+		for {
+			select {
+			case mk := <-out:
+				saved = append(saved, mk.ConnectionID)
+			default:
+				goto drained
+			}
+		}
+	drained:
+		if len(saved) != 2 || saved[0] != "redis-save-1" || saved[1] != "redis-save-2" {
+			t.Fatalf("saved pre-stop mocks = %v, want [redis-save-1 redis-save-2] (and not post-stop)", saved)
+		}
+		if got := m.MocksLeftOut() - leftOutBefore; got != 0 {
+			t.Fatalf("MocksLeftOut delta = %d, want 0 when all pre-stop mocks were saved", got)
+		}
+		if got := preStopDrops(m) - preStopBefore; got != 0 {
+			t.Fatalf("EndRecordingPreStopDrops delta = %d, want 0", got)
+		}
+		if warns := logs.FilterLevelExact(zapcore.WarnLevel).Len(); warns != 0 {
+			t.Fatalf("expected 0 WARNs when pre-stop mocks were saved, got %d (%v)", warns, logs.All())
+		}
+	})
+
+	t.Run("unsavable_pre_stop_buffered_mocks_counted_named_and_warned", func(t *testing.T) {
+		core, logs := observer.New(zapcore.DebugLevel)
+		m := New(nil)
+		m.SetLogger(zap.New(core))
+		m.SetFirstRequestSignaled()
+		now := time.Now().Round(0)
+		m.clock = func() time.Time { return now }
+
+		mark := m.StartDropSession()
+		leftOutBefore := m.MocksLeftOut()
+		preStopBefore := preStopDrops(m)
+
+		m.AddMock(redisMock(now.Add(-2*time.Second), "redis-10-1"))
+		m.AddMock(redisMock(now.Add(-1*time.Second), "redis-12-3"))
+		m.AddMock(redisMock(now.Add(time.Hour), "redis-post-stop"))
+
+		m.EndRecording()
+
+		if got := m.MocksLeftOut() - leftOutBefore; got != 2 {
+			t.Fatalf("MocksLeftOut delta = %d, want 2 for unsavable pre-stop buffered mocks", got)
+		}
+		if got := preStopDrops(m) - preStopBefore; got != 2 {
+			t.Fatalf("EndRecordingPreStopDrops delta = %d, want 2", got)
+		}
+		if got := m.DropBreakdown().EndRecordingBufferDrops; got != 3 {
+			t.Fatalf("EndRecordingBufferDrops = %d, want 3 (exact buffer conservation)", got)
+		}
+		drops := m.DropsSince(mark)
+		if len(drops.Named) != 2 {
+			t.Fatalf("DropsSince.Named = %v (len %d), want 2 named pre-stop drops", drops.Named, len(drops.Named))
+		}
+		for _, wantConn := range []string{"redis-10-1", "redis-12-3"} {
+			found := false
+			for _, s := range drops.Named {
+				if strings.Contains(s, wantConn) && strings.Contains(s, "buffered_at_recording_end") {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("DropsSince.Named = %v missing %q with buffered_at_recording_end", drops.Named, wantConn)
+			}
+		}
+		warns := logs.FilterLevelExact(zapcore.WarnLevel).FilterMessageSnippet("pre-stop buffered mocks still undelivered").All()
+		if len(warns) != 1 {
+			t.Fatalf("expected 1 WARN log for unsavable pre-stop buffered drops, got %d (all=%v)", len(warns), logs.All())
+		}
+		if got := warns[0].ContextMap()["buffered_mocks_dropped_before_stop"]; got != uint64(2) {
+			t.Fatalf("WARN buffered_mocks_dropped_before_stop = %v, want 2", got)
+		}
+	})
+}

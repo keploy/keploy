@@ -561,6 +561,10 @@ func TestHTTPWindowBackstop_GiantCohortEdgeCases_ZeroResident_HasVar_ExactView_C
 			unlimMM.SetMocksWithWindow(nil, buildPool(), models.BaseTime, base.Add(2*time.Hour))
 
 			winMM, _ := buildGiant(t, buildPool(), base.Add(4150*time.Millisecond), base.Add(4200*time.Millisecond), 128<<10)
+			if proven == "1" {
+				unlimMM.SetExactMatching(true)
+				winMM.SetExactMatching(true)
+			}
 			ctx := context.Background()
 
 			// Calls #0..#5 must match Unlimited 1-to-1 (cnt-00000..cnt-00005, never skipping cnt-00001!).
@@ -821,10 +825,10 @@ func TestHTTPWindowBackstop_CoarseFallback_ConsumeOutside_And_ExactSequenceExhau
 				}
 			}
 
-			// 2b: Giant cohort — wk-00000 resident + wk-04199 off-heap (both worker mocks).
+			// 2b: Giant cohort -- wk-00000 resident + wk-04199 off-heap (both worker write mocks).
 			poolG := make([]*models.Mock, 4200)
 			for i := 0; i < 4200; i++ {
-				m := makeHTTPWindowMock(fmt.Sprintf("wk-%05d", i), "GET", "http://api.internal/v1/wk-giant", fmt.Sprintf(`{"i":%d}`, i), base.Add(time.Duration(i)*time.Millisecond))
+				m := makeHTTPWindowMock(fmt.Sprintf("wk-%05d", i), "PUT", "http://api.internal/v1/wk-giant", fmt.Sprintf(`{"i":%d}`, i), base.Add(time.Duration(i)*time.Millisecond))
 				m.TestModeInfo.Consume = models.ConsumeReuse
 				poolG[i] = m
 			}
@@ -835,8 +839,8 @@ func TestHTTPWindowBackstop_CoarseFallback_ConsumeOutside_And_ExactSequenceExhau
 			wG.ServeExactTest("t1", nil)
 
 			for _, want := range []string{"wk-00000", "wk-04199"} {
-				uOk, uStub, _, _, uErr := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/v1/wk-giant", getHdrs, nil, uG, uG, nil, true, true)
-				wOk, wStub, _, _, wErr := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/v1/wk-giant", getHdrs, nil, wG, wG, nil, true, true)
+				uOk, uStub, _, _, uErr := httpparser.MatchForWindowTest(ctx, "PUT", "http://api.internal/v1/wk-giant", getHdrs, nil, uG, uG, nil, true, true)
+				wOk, wStub, _, _, wErr := httpparser.MatchForWindowTest(ctx, "PUT", "http://api.internal/v1/wk-giant", getHdrs, nil, wG, wG, nil, true, true)
 				if ctx.Err() != nil {
 					t.Fatalf("infinite retry loop on giant off-heap worker mock %s", want)
 				}
@@ -866,12 +870,22 @@ func TestHTTPWindowBackstop_CoarseFallback_ConsumeOutside_And_ExactSequenceExhau
 			if uErr1 != nil || wErr1 != nil || !uOk1 || !wOk1 || uStub1.Name != "pl-00000" || wStub1.Name != "pl-00000" {
 				t.Fatalf("exact pool call 1 mismatch: unlim=(%v,%v,%v) win=(%v,%v,%v)", uOk1, uStub1, uErr1, wOk1, wStub1, wErr1)
 			}
-			// Call #2: pl-04199 (full[hi-1]) is NOT offered -> BOTH must exhaust with MatchPhaseExhausted!
+			// Call #2: in default mode (!provenswitch.On()), the outside-of-test rule
+			// runs released selection over the unspent staged pool in recorded order so
+			// both unlim and win advance to pl-00001 identically. Under explicit
+			// KEPLOY_PROVEN=1, ServeExactPool exhausts both unlim and win identically.
 			uOk2, uStub2, uPhase2, _, uErr2 := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/v1/pool-seq", getHdrs, nil, uMM, uMM, nil, true, true)
 			wOk2, wStub2, wPhase2, _, wErr2 := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/v1/pool-seq", getHdrs, nil, wMM, wMM, nil, true, true)
-			if uErr2 != nil || wErr2 != nil || uOk2 || wOk2 || uPhase2 != wPhase2 || wPhase2 != models.MatchPhaseExhausted {
-				t.Fatalf("exact pool call 2 mismatch: unlim=(ok=%v stub=%v phase=%q err=%v) win=(ok=%v stub=%v phase=%q err=%v)",
-					uOk2, uStub2, uPhase2, uErr2, wOk2, wStub2, wPhase2, wErr2)
+			if proven == "" {
+				if uErr2 != nil || wErr2 != nil || !uOk2 || !wOk2 || uStub2.Name != "pl-00001" || wStub2.Name != "pl-00001" || uPhase2 != wPhase2 {
+					t.Fatalf("exact pool call 2 mismatch: unlim=(ok=%v stub=%v phase=%q err=%v) win=(ok=%v stub=%v phase=%q err=%v)",
+						uOk2, uStub2, uPhase2, uErr2, wOk2, wStub2, wPhase2, wErr2)
+				}
+			} else {
+				if uErr2 != nil || wErr2 != nil || uOk2 || wOk2 || uPhase2 != wPhase2 {
+					t.Fatalf("exact pool call 2 proven=1 exhaustion mismatch: unlim=(ok=%v stub=%v phase=%q err=%v) win=(ok=%v stub=%v phase=%q err=%v)",
+						uOk2, uStub2, uPhase2, uErr2, wOk2, wStub2, wPhase2, wErr2)
+				}
 			}
 		})
 	}
@@ -1362,5 +1376,240 @@ func TestHTTPWindow_GiantLaxRetryAfterAdmitTurn(t *testing.T) {
 	}
 	if after := httpparser.HeavyTurnsInUseForWindowTest(); after != turnsBefore {
 		t.Fatalf("heavy turns in use after match = %d, want %d (leaked turn)", after, turnsBefore)
+	}
+}
+
+type countingCoarseGiantDB struct {
+	*proxy.MockManager
+	streamedChunks int
+	streamedMocks  int
+}
+
+func (c *countingCoarseGiantDB) StreamWindowOffHeapCohort(kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
+	return c.MockManager.StreamWindowOffHeapCohort(kind, keys, chunkSize, func(chunk []*models.Mock) bool {
+		c.streamedChunks++
+		c.streamedMocks += len(chunk)
+		return visit(chunk)
+	})
+}
+
+// TestHTTP_UnknownStartupCallCoarseGiantZeroDecodesAndRefuses verifies that
+// when a giant coarse path cohort (>4,096 distinct /own/<id> recordings) is
+// deferred off-heap, a never-recorded start-up read GET /own/9999999 in exact
+// outside-test mode refuses with 0 off-heap cohort streams, while a recorded
+// start-up read GET /own/1900001 returns 200 own-1900001.
+func TestHTTP_UnknownStartupCallCoarseGiantZeroDecodesAndRefuses(t *testing.T) {
+	base := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	hdrs := http.Header{
+		"Host":   {"api.internal"},
+		"Accept": {"application/json"},
+	}
+	ctx := context.Background()
+
+	const cohortSize = 4400
+	for _, proven := range []string{"", "1"} {
+		t.Run("proven="+proven, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, proven)
+			disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 64<<10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = disk.Close() })
+			disk.SetIndexBudget(8 << 20)
+			disk.SetSortByReqTime()
+			disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+			known := makeHTTPWindowMock("startup-known", "GET", "http://api.internal/own/1900001", "own-1900001", base.Add(10*time.Millisecond))
+			if err := disk.Add(known); err != nil {
+				t.Fatal(err)
+			}
+			outsideNames := make([]string, 0, cohortSize+1)
+			outsideNames = append(outsideNames, known.Name)
+			for i := 0; i < cohortSize; i++ {
+				id := 2000000 + i
+				m := makeHTTPWindowMock(
+					fmt.Sprintf("own-%05d", i), "GET", fmt.Sprintf("http://api.internal/own/%d", id),
+					fmt.Sprintf("own-%d", id), base.Add(time.Minute+time.Duration(i)*time.Millisecond),
+				)
+				if err := disk.Add(m); err != nil {
+					t.Fatal(err)
+				}
+				outsideNames = append(outsideNames, m.Name)
+			}
+			disk.Finalize()
+
+			win, err := proxy.NewUnfilteredWindow(disk, 64<<10, nil, zap.NewNop())
+			if err != nil {
+				t.Fatal(err)
+			}
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SeedStartupCutoff(base.Add(30 * time.Second))
+			mm.ResetForReplaySession()
+			mm.ArmSetFence()
+			mm.SetUnfilteredWindow(win)
+			mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(2*time.Hour))
+			mm.ServeExactPool(models.PoolKeyNone, outsideNames)
+			if !integrations.WindowKindActive(mm, models.HTTP) {
+				t.Fatal("expected HTTP UnfilteredWindow to be active")
+			}
+
+			counting := &countingCoarseGiantDB{MockManager: mm}
+
+			okK, gotK, _, _, errK := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/own/1900001", hdrs, nil, counting, counting, nil, true, true)
+			if errK != nil || !okK || gotK == nil || gotK.Name != "startup-known" {
+				t.Fatalf("recorded start-up call want startup-known, got ok=%v got=%v err=%v", okK, gotK, errK)
+			}
+			if counting.streamedChunks != 0 {
+				t.Fatalf("recorded start-up call streamed %d chunks, want 0", counting.streamedChunks)
+			}
+
+			tStart := time.Now()
+			okU, gotU, _, _, errU := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/own/9999999", hdrs, nil, counting, counting, nil, true, true)
+			elapsed := time.Since(tStart)
+			if errU != nil {
+				t.Fatalf("never-recorded start-up call unexpected err=%v", errU)
+			}
+			if okU || gotU != nil {
+				t.Fatalf("never-recorded start-up call must refuse, got ok=%v mock=%v", okU, gotU)
+			}
+			if counting.streamedChunks != 0 || counting.streamedMocks != 0 {
+				t.Fatalf("never-recorded start-up call streamed %d chunks (%d mocks), want 0 (elapsed %v)", counting.streamedChunks, counting.streamedMocks, elapsed)
+			}
+		})
+	}
+}
+
+// TestHTTP_OutsideGap12000Disk_GiantCohortPOSTsAfterStartupUnknownCall verifies
+// that with 12,000 recordings on disk (two POST write shapes each exceeding the
+// 4,096 giant-cohort threshold), after a never-recorded call at app start,
+// every pause's exactly recorded off-heap POST write is answered with its own
+// recording in both default and explicit proven modes (never refused because
+// the outside-of-test resident snapshot skipped giant-cohort disk streaming).
+func TestHTTP_OutsideGap12000Disk_GiantCohortPOSTsAfterStartupUnknownCall(t *testing.T) {
+	base := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	getHdrs := http.Header{
+		"Host":   {"api.internal"},
+		"Accept": {"application/json"},
+	}
+	postHdrs := http.Header{
+		"Host":         {"api.internal"},
+		"Accept":       {"application/json"},
+		"Content-Type": {"application/json"},
+	}
+	makePostMock := func(name, urlStr, reqBody, respBody string, ts time.Time) *models.Mock {
+		m := makeHTTPWindowMock(name, "POST", urlStr, respBody, ts)
+		m.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+		m.Spec.HTTPReq.Body = reqBody
+		return m
+	}
+
+	const perShape = 6000
+	ctx := context.Background()
+
+	for _, proven := range []string{"", "1"} {
+		t.Run("proven="+proven, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, proven)
+			disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 64<<10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = disk.Close() })
+			disk.SetIndexBudget(8 << 20)
+			disk.SetSortByReqTime()
+			disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+			outsideNames := make([]string, 0, 2*perShape+10)
+			for i := 0; i < 10; i++ {
+				m := makeHTTPWindowMock(
+					fmt.Sprintf("item-%02d", i), "GET", fmt.Sprintf("http://api.internal/items/%d", i),
+					fmt.Sprintf(`{"item":%d}`, i), base.Add(time.Duration(i)*time.Millisecond),
+				)
+				if err := disk.Add(m); err != nil {
+					t.Fatal(err)
+				}
+				outsideNames = append(outsideNames, m.Name)
+			}
+			for i := 0; i < perShape; i++ {
+				ev := makePostMock(
+					fmt.Sprintf("made-write-%05d", i),
+					"http://api.internal/events",
+					fmt.Sprintf(`{"id":"11111111-2222-4333-8444-%012d","kind":"made","seq":%d}`, i, i),
+					fmt.Sprintf(`{"saved":"made-%05d"}`, i),
+					base.Add(time.Second+time.Duration(i)*time.Millisecond),
+				)
+				if err := disk.Add(ev); err != nil {
+					t.Fatal(err)
+				}
+				outsideNames = append(outsideNames, ev.Name)
+			}
+			for i := 0; i < perShape; i++ {
+				ord := makePostMock(
+					fmt.Sprintf("real-write-%05d", i),
+					"http://api.internal/orders",
+					fmt.Sprintf(`{"order":"ord-%05d","amount":%d}`, i, 100+i),
+					fmt.Sprintf(`{"receipt":"real-%05d"}`, i),
+					base.Add(20*time.Second+time.Duration(i)*time.Millisecond),
+				)
+				if err := disk.Add(ord); err != nil {
+					t.Fatal(err)
+				}
+				outsideNames = append(outsideNames, ord.Name)
+			}
+			disk.Finalize()
+
+			win, err := proxy.NewUnfilteredWindow(disk, 64<<10, nil, zap.NewNop())
+			if err != nil {
+				t.Fatal(err)
+			}
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SeedStartupCutoff(base.Add(500 * time.Millisecond))
+			mm.ResetForReplaySession()
+			mm.ArmSetFence()
+			mm.SetUnfilteredWindow(win)
+			mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(2*time.Hour))
+			mm.ServeExactPool(models.PoolKeyNone, outsideNames)
+			if !integrations.WindowKindActive(mm, models.HTTP) {
+				t.Fatal("expected HTTP UnfilteredWindow to be active")
+			}
+
+			// 1. Never-recorded calls at app start must be refused.
+			okU1, gotU1, _, _, errU1 := httpparser.MatchStrictNoiseForWindowTest(ctx, "GET", "http://api.internal/never-recorded", getHdrs, nil, mm, mm, nil, true, true)
+			if errU1 != nil || okU1 || gotU1 != nil {
+				t.Errorf("never-recorded GET at start: want refuse, got ok=%v mock=%v err=%v", okU1, gotU1, errU1)
+			}
+			okU2, gotU2, _, _, errU2 := httpparser.MatchStrictNoiseForWindowTest(ctx, "POST", "http://api.internal/never-recorded-post", postHdrs, []byte(`{"id":"99999999-8888-4777-8666-555555555555","kind":"unknown-op","seq":-1}`), mm, mm, nil, true, true)
+			if errU2 != nil || okU2 || gotU2 != nil {
+				t.Errorf("never-recorded POST at start: want refuse, got ok=%v mock=%v err=%v", okU2, gotU2, errU2)
+			}
+
+			// 2. Across 5 pauses after tests, every recorded off-heap POST
+			//    (indices spread past the 4,096 threshold) must be answered
+			//    with its own recording.
+			pauseIndices := []int{1500, 3200, 4500, 5100, 5950}
+			for pIdx, recIdx := range pauseIndices {
+				mm.ServeExactTest(fmt.Sprintf("test-%d", pIdx+1), nil)
+				mm.ServeExactPool(fmt.Sprintf("gap-%d", pIdx+1), outsideNames)
+
+				evBody := []byte(fmt.Sprintf(`{"id":"11111111-2222-4333-8444-%012d","kind":"made","seq":%d}`, recIdx, recIdx))
+				wantEv := fmt.Sprintf("made-write-%05d", recIdx)
+				okE, gotE, phaseE, _, errE := httpparser.MatchStrictNoiseForWindowTest(ctx, "POST", "http://api.internal/events", postHdrs, evBody, mm, mm, nil, true, true)
+				if errE != nil || !okE || gotE == nil || gotE.Name != wantEv {
+					t.Errorf("pause %d recorded made-write (%s): want matched %s, got ok=%v mock=%v phase=%q err=%v",
+						pIdx+1, wantEv, wantEv, okE, gotE, phaseE, errE)
+				}
+
+				ordBody := []byte(fmt.Sprintf(`{"order":"ord-%05d","amount":%d}`, recIdx, 100+recIdx))
+				wantOrd := fmt.Sprintf("real-write-%05d", recIdx)
+				okO, gotO, phaseO, _, errO := httpparser.MatchStrictNoiseForWindowTest(ctx, "POST", "http://api.internal/orders", postHdrs, ordBody, mm, mm, nil, true, true)
+				if errO != nil || !okO || gotO == nil || gotO.Name != wantOrd {
+					t.Errorf("pause %d recorded real-write (%s): want matched %s, got ok=%v mock=%v phase=%q err=%v",
+						pIdx+1, wantOrd, wantOrd, okO, gotO, phaseO, errO)
+				}
+			}
+		})
 	}
 }

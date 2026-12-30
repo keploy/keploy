@@ -363,8 +363,34 @@ func (m *Mock) MarkPooled() {
 	}
 }
 
+// SpilledResponse carries an elided response payload stored apart from its
+// main record in the agent's disk store. Exactly one protocol field is set.
+type SpilledResponse struct {
+	HTTP  *HTTPResp
+	Mongo []MongoResponse
+	MySQL []mysql.Response
+	GRPC  *GrpcResp
+}
+
 // SetResponseHydrator installs the lazy response loader (agent disk-residency).
 func (m *Mock) SetResponseHydrator(fn func() (*HTTPResp, []MongoResponse, error)) {
+	if fn == nil {
+		m.SetResponsePayloadHydrator(nil)
+		return
+	}
+	m.SetResponsePayloadHydrator(func() (SpilledResponse, error) {
+		httpResp, mongoResp, err := fn()
+		if err != nil {
+			return SpilledResponse{}, err
+		}
+		return SpilledResponse{HTTP: httpResp, Mongo: mongoResp}, nil
+	})
+}
+
+// SetResponsePayloadHydrator installs a protocol-general lazy response loader
+// (agent disk-residency). Passing nil clears the hydrator while preserving
+// pre-computed response metadata.
+func (m *Mock) SetResponsePayloadHydrator(fn func() (SpilledResponse, error)) {
 	if m == nil {
 		return
 	}
@@ -424,15 +450,21 @@ func (m *Mock) HydrateResponse() error {
 	if m == nil || m.spilled == nil || m.spilled.hydrate == nil {
 		return nil
 	}
-	httpResp, mongoResp, err := m.spilled.hydrate()
+	sr, err := m.spilled.hydrate()
 	if err != nil {
 		return err
 	}
-	if httpResp != nil {
-		m.Spec.HTTPResp = httpResp
+	if sr.HTTP != nil {
+		m.Spec.HTTPResp = sr.HTTP
 	}
-	if mongoResp != nil {
-		m.Spec.MongoResponses = mongoResp
+	if sr.Mongo != nil {
+		m.Spec.MongoResponses = sr.Mongo
+	}
+	if sr.MySQL != nil {
+		m.Spec.MySQLResponses = sr.MySQL
+	}
+	if sr.GRPC != nil {
+		m.Spec.GRPCResp = sr.GRPC
 	}
 	if s := m.spilled; s != nil && s.hasMeta {
 		m.spilled = &spilledResp{
@@ -1410,6 +1442,17 @@ type MockState struct {
 	// window's test, and kept from the prune whatever the running test's
 	// verdict — instead of to the test that happened to be running.
 	CarryOver bool `json:"carryOver,omitempty"`
+	// PIIMaskedRelaxed is true when serving this mock relaxed strict request
+	// matching for the open test (so RunTestSet emits the set-level notice once
+	// per set iff at least one test was actually relaxed). Sticky-OR across
+	// multiple serves within one drain; never carried across drains.
+	PIIMaskedRelaxed bool `json:"piiMaskedRelaxed,omitempty"`
+	// PIIMaskedRelaxedTests names the open test case(s) whose strict matching
+	// was relaxed by serving this mock (from the exact serving view that read
+	// the call). Sticky-union across serves within one drain; cleared on
+	// persistent state so late-settling or undrained serves never relax another
+	// test. Empty when relaxed outside a named exact view or by an older agent.
+	PIIMaskedRelaxedTests []string `json:"piiMaskedRelaxedTests,omitempty"`
 	// DataPlane says the mock is a test mock (not Mock.IsProtocolPhase)
 	// though its Type says otherwise: a Generic exchange its recorder stated
 	// per-test keeps the type "config". Under the proven switch its
@@ -1448,6 +1491,25 @@ type MockState struct {
 	// absent recorded outgoing headers that were excused when this mock was
 	// selected and served. Populated only on served mocks.
 	ExcusedAbsentHeaders []string `json:"excusedAbsentHeaders,omitempty"`
+	// UncertainAnswers lists the redacted uncertain-answer and date-choice
+	// notices recorded while serving this mock during the current drain.
+	// Scoped to the current drain (never carried across tests via persistent
+	// state) and capped at MaxUncertainAnswersPerTest unique entries.
+	UncertainAnswers []UncertainAnswerNotice `json:"uncertainAnswers,omitempty" bson:"uncertain_answers,omitempty"`
+	// UncertainAnswerCount is the total number of uncertain-answer events
+	// recorded on this mock during the current drain, including any events
+	// beyond the UncertainAnswers slice cap.
+	UncertainAnswerCount int `json:"uncertainAnswerCount,omitempty" bson:"uncertain_answer_count,omitempty"`
+	// UncertainAnswerCounts tracks exact per-test uncertain-answer event counts
+	// recorded on this mock during the current drain so shared-mock overflows
+	// beyond MaxUncertainAnswersPerTest attribute accurately per test.
+	UncertainAnswerCounts map[string]int `json:"uncertainAnswerCounts,omitempty" bson:"uncertain_answer_counts,omitempty"`
+	// NoticeOnly marks a synthetic carrier synthesized solely to transport
+	// pending uncertain-answer notices when the mock was not itself added to
+	// consumedList in this drain (e.g., repeat reads or pre-consume notices).
+	// Replay callers extract UncertainAnswers first and strip NoticeOnly entries
+	// before consumption history, mapping, subset, or telemetry accounting.
+	NoticeOnly bool `json:"noticeOnly,omitempty" bson:"notice_only,omitempty"`
 	// ServedWithHeaderExcusal is true (scoped to the current drain) when this
 	// serve relied on a per-test ExcusedAbsentHeaderNames entry or the
 	// requestheader bucket. HTTP matchers suppress req_body_noise detection

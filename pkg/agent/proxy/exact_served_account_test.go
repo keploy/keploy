@@ -610,8 +610,8 @@ func TestATestsViewIsStampedAndServedUnderOneLock(t *testing.T) {
 				// The worker set the manager holds (seeded below), and the
 				// test's own mocks, are there as it is published: with no
 				// worker set a reader would refuse a worker-scope mock.
-				if _, ok := v.worker["w-boot"]; !ok || len(v.worker) != 1 {
-					t.Errorf("%s's view was about to be published with the worker set %v; want the manager's, [w-boot]: a reader loading it first would refuse its worker-scope mocks", v.test, v.worker)
+				if !v.isWorker("w-boot") || v.workerCount() != 1 {
+					t.Errorf("%s's view was about to be published with worker count %d; want the manager's, [w-boot]: a reader loading it first would refuse its worker-scope mocks", v.test, v.workerCount())
 				}
 				want := []string{own.Name}
 				if door.concurrent {

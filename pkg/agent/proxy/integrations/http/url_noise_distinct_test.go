@@ -18,9 +18,12 @@ func TestTwoWholePathEntriesDoNotCollapseRoutes(t *testing.T) {
 	entryFor := func(rec, live string) map[string][]string {
 		setProven(t, false)
 		h := newHTTP()
-		db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
-			recordedAs(t, h, "m", 1, getTarget(rec), jsonAnswer(200, `{}`), nil),
-		}}
+		db := &exactMatchingMockReplayDb{
+			mockMemDb: &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
+				recordedAs(t, h, "m", 1, getTarget(rec), jsonAnswer(200, `{}`), nil),
+			}},
+			armed: false,
+		}
 		a := serveReported(t, h, db, getTarget(live)).answers()
 		if len(a) != 1 {
 			t.Fatalf("%s: %+v", live, a)
@@ -46,7 +49,7 @@ func TestTwoWholePathEntriesDoNotCollapseRoutes(t *testing.T) {
 		} {
 			setProven(t, proven)
 			h := newHTTP()
-			got := serveReportedWith(t, h, db(t, h), models.OutgoingOptions{NoiseConfig: map[string]map[string][]string{"url": noise}}, getTarget(tc.call))
+			got := serveReportedWith(t, h, &exactMatchingMockReplayDb{mockMemDb: db(t, h), armed: proven}, models.OutgoingOptions{NoiseConfig: map[string]map[string][]string{"url": noise}}, getTarget(tc.call))
 			if got.status != 200 || got.body != tc.wantBody || len(got.reports) != 0 {
 				t.Errorf("proven=%v GET %s -> %d %q reports=%d; want 200 %q with no report", proven, tc.call, got.status, got.body, len(got.reports), tc.wantBody)
 			}
@@ -57,9 +60,12 @@ func TestTwoWholePathEntriesDoNotCollapseRoutes(t *testing.T) {
 	for _, proven := range []bool{false, true} {
 		setProven(t, proven)
 		h := newHTTP()
-		one := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
-			recordedAs(t, h, "mock-user-1", 1, getTarget("/users/1"), jsonAnswer(200, `{"user":1}`), nil),
-		}}
+		one := &exactMatchingMockReplayDb{
+			mockMemDb: &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
+				recordedAs(t, h, "mock-user-1", 1, getTarget("/users/1"), jsonAnswer(200, `{"user":1}`), nil),
+			}},
+			armed: proven,
+		}
 		got := serveReportedWith(t, h, one, models.OutgoingOptions{NoiseConfig: map[string]map[string][]string{"url": noise}}, getTarget("/orders/ord_ffff109751713323"))
 		if got.status == 200 {
 			t.Errorf("proven=%v: only /users/1 recorded, GET /orders/<new> answered %d %q reports=%d; want miss", proven, got.status, got.body, len(got.reports))
@@ -74,9 +80,12 @@ func TestTwoWholePathEntriesDoNotCollapseRoutes(t *testing.T) {
 	for _, proven := range []bool{false, true} {
 		setProven(t, proven)
 		h := newHTTP()
-		one := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
-			recordedAs(t, h, "mock-user-1", 1, getTarget("/users/1"), jsonAnswer(200, `{"user":1}`), nil),
-		}}
+		one := &exactMatchingMockReplayDb{
+			mockMemDb: &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
+				recordedAs(t, h, "mock-user-1", 1, getTarget("/users/1"), jsonAnswer(200, `{"user":1}`), nil),
+			}},
+			armed: proven,
+		}
 		got := serveReportedWith(t, h, one, models.OutgoingOptions{NoiseConfig: map[string]map[string][]string{"url": corpusNoise}}, getTarget("/v1.2/files/b"))
 		if got.status == 200 {
 			t.Errorf("proven=%v: corpus pair answered GET /v1.2/files/b with GET /users/1 (%d %q)", proven, got.status, got.body)

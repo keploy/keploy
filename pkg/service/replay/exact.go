@@ -3,9 +3,11 @@ package replay
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"go.keploy.io/server/v3/pkg"
@@ -23,15 +25,17 @@ import (
 //   - A test case owns the mocks its mapping lists (the agent keeps the
 //     data-plane ones). A test case the mapping omits, or lists with none,
 //     owns none, and so does every test case of an all-empty mapping: a call
-//     it makes is a miss. disableMapping does not apply.
-//   - A set with no mappings.yaml (a recording made without the switch), or
+//     it makes is a miss. When disableMapping is set, mappings.yaml is
+//     ignored and ownership is derived from test windows instead.
+//   - A set with no mappings.yaml (a recording made without the switch), an
+//     unreadable mappings.yaml (logged once with its file name and error), or
 //     one keploy test wrote from what a replay consumed rather than keploy
-//     record (models.MappingSourceKeployTest), owns what its test windows
-//     held: each test case the test mocks recorded inside its own window,
-//     derived as keploy record derives mappings.yaml under the switch
+//     record (models.MappingSourceKeployTest, rejecting only its test entries
+//     while keeping worker: and non-window-owned startup: entries), owns what
+//     its test windows held: each test case the test mocks recorded inside
+//     its own window, derived as keploy record derives mappings.yaml
 //     (windowOwnership, models.DeriveWindowMappings), documents this keploy
 //     cannot read included.
-//   - A mapping that cannot be read refuses the set.
 //   - The mocks the mapping's worker scope lists (models.Mapping.Worker; with
 //     no mappings.yaml, the test mocks recorded outside every window) are the
 //     set's own, owned by no test case: each answers from its place in the
@@ -52,12 +56,41 @@ type exactPlan struct {
 	// filter the plan sends says so (models.MockFilterParams.LearnEnded).
 	learnEnded bool
 	owned      map[string][]string
-	pool       []string
+	ownedSet   map[string]map[string]bool
+	// windowOverlap marks tests whose recorded window contains a recording
+	// owned by another test (computed once per set from recorded windows when
+	// mappings.yaml carries no explicit concurrency groups, e.g. agent-streamed
+	// cluster recordings).
+	windowOverlap map[string]bool
+	// piiRelaxed tracks which tests in this set were served an answer carrying
+	// PII-masked values (MockState.PIIMaskedRelaxed). Once a test receives a
+	// masked answer, the counterpart verdict does not turn later calls of that
+	// test red; those calls stay listed in the report.
+	piiRelaxedMu sync.RWMutex
+	piiRelaxed   map[string]bool
+	// uncertainMu guards per-test uncertain-answer and date-choice notices
+	// collected across every drain (including late answers, parallel tests,
+	// and shared recordings serving multiple tests), mirroring piiRelaxed.
+	uncertainMu      sync.RWMutex
+	uncertainNotices map[string][]models.UncertainAnswerNotice
+	uncertainCounts  map[string]int
+	// onDiskMySQLPreparedResolved records that resolveOnDiskMySQLPreparedCallKeysCtx
+	// has already run once for this test set so missed tests never re-scan
+	// on-disk MySQL payloads repeatedly.
+	onDiskMySQLPreparedResolved bool
+	// callKeyCache caches computed canonical call keys per recording name for
+	// this test set (including "" when no key can be extracted) so on-disk
+	// recordings are decoded at most once across all refused calls in the set.
+	callKeyCache map[string]string
+	pool         []string
 	// worker is the set's worker scope (models.Mapping.Worker): the mocks of
 	// it the agent holds, in recorded order, each with its place. The
 	// staging call hands it to the agent, which serves each from its place
 	// on.
-	worker []models.MockEntry
+	// worker names the worker-scope mocks of the set; workerSet indexes their
+	// names for O(1) lookup by isWorker.
+	worker    []models.MockEntry
+	workerSet map[string]struct{}
 	// idle names the worker-scope mocks whose recorded answer their parser
 	// declares idle (models.IsIdleAnswer): the set's end does not require
 	// them answered (D4).
@@ -66,6 +99,11 @@ type exactPlan struct {
 	// of p.pool) for background serving, but are not required by the set's end
 	// (MockEntry.Optional).
 	optional map[string]bool
+	// promotedGap names between-test gap mocks promoted from p.pool into
+	// p.worker by promoteSyncStartupPool so they can answer inside tests during
+	// replay without being artificially pinned against --remove-unused-mocks
+	// pruning when unconsumed.
+	promotedGap map[string]bool
 	// begun names the test cases of the set's run that have begun: the
 	// worker-scope mocks placed after one of them are due by the set's end.
 	// One placed after a test case the run passed over without beginning it
@@ -126,6 +164,51 @@ type exactPlan struct {
 	// share is the set's shares (concurrent_shares.go): nil for a set whose
 	// mapping states no concurrency.
 	share *sharePlan
+	// omittedCands holds non-required unmapped in-window candidate recordings
+	// for test cases omitted from a keploy-record mappings.yaml
+	// (omitted_test_candidates.go). Served via models.ExactServing.Concurrent
+	// without removing them from pool or making them required.
+	omittedCands map[string][]string
+	// legacyUntaggedCands holds pre-lifetime-tag recordings (no metadata.lifetime
+	// key, deriving LifetimeSession) owned only by deleted or unselected tests
+	// so surviving tests keep released session-pool parity under strict matching.
+	legacyUntaggedCands []string
+	// timelessCands holds unowned data-plane recordings without timestamps in
+	// recorded order when all data-plane recordings of the set lack timestamps
+	// (timeless_mappings.go). Served via models.ExactServing.Concurrent to
+	// tests not in timelessExcludedTests without removing them from pool.
+	timelessCands         []string
+	timelessExcludedTests map[string]bool
+	// overlap holds compact sorted window/mock spans for tests whose recorded
+	// windows overlapped (overlap_candidates.go), computing each test's shared
+	// candidates on demand without materializing O(W*M) maps at plan time.
+	overlap *overlapPlan
+	// inFlightBg tracks background recordings that started in a gap outside
+	// every recorded test window and ended inside or after a later test
+	// (inflight_background.go).
+	inFlightBg *inFlightBgPlan
+	// trailingEligible holds each test's eligible non-Generic trailing
+	// recordings served via ExactServing.Trailing (separate from Ahead).
+	// trailingAhead holds each test's eligible Generic trailing recordings
+	// kept in ExactServing.Ahead for Generic's literal-exact ahead door.
+	trailingEligible map[string][]string
+	trailingAhead    map[string][]string
+	lastEndedTest    string
+	// overlapAnswerEvidenceSetFactory overrides the package-level Step (2a)
+	// whole-recording place-evidence factory for this plan (nil uses default).
+	overlapAnswerEvidenceSetFactory OverlapAnswerEvidenceSetFactory
+	// overlapAnswerEvidenceFactory overrides the package-level Step (2a)
+	// set-scoped factory for this plan (nil uses overlapAnswerEvidenceFactory).
+	overlapAnswerEvidenceFactory OverlapAnswerEvidenceFactory
+	// overlapAnswerEvidence overrides the package-level Step (2a) resolver for
+	// this plan (nil uses factory or overlapAnswerEvidenceResolver).
+	overlapAnswerEvidence OverlapAnswerEvidenceResolver
+	// overlapTokenChain overrides the package-level Step (2b) resolver for this
+	// plan (nil uses overlapTokenChainResolver).
+	overlapTokenChain OverlapAnswerEvidenceResolver
+	// overlapExactBounds overrides the Step (1) component/work bounds for tests
+	// (nil uses defaultOverlapExactMatchBounds).
+	overlapExactBounds *overlapExactMatchBounds
 	// background says background serving serves the set (s12Serves): its
 	// staging says so to the agent, and its end does not require its worker
 	// scope answered (unansweredWorker).
@@ -145,6 +228,480 @@ type exactPlan struct {
 	stopsDerived bool
 }
 
+// isOwnedByTest reports whether test owns mockName in this plan's mapping.
+func (p *exactPlan) isOwnedByTest(test, mockName string) bool {
+	if p == nil || test == "" || mockName == "" {
+		return false
+	}
+	if set := p.ownedSet[test]; set != nil {
+		return set[mockName]
+	}
+	return slices.Contains(p.owned[test], mockName)
+}
+
+func (p *exactPlan) markPIIMaskedRelaxedTests(tests []string) {
+	if p == nil || len(tests) == 0 {
+		return
+	}
+	p.piiRelaxedMu.Lock()
+	if p.piiRelaxed == nil {
+		p.piiRelaxed = make(map[string]bool)
+	}
+	for _, name := range tests {
+		if name != "" {
+			p.piiRelaxed[name] = true
+		}
+	}
+	p.piiRelaxedMu.Unlock()
+}
+
+// isOwnedExclusivelyByOtherTest reports whether mockName is owned by a test
+// other than test (and not by test itself) in this plan's mapping.
+func (p *exactPlan) isOwnedExclusivelyByOtherTest(test, mockName string) bool {
+	if p == nil || mockName == "" || p.isOwnedByTest(test, mockName) {
+		return false
+	}
+	if len(p.ownedSet) > 0 {
+		for other, set := range p.ownedSet {
+			if other != test && set[mockName] {
+				return true
+			}
+		}
+		return false
+	}
+	for other, names := range p.owned {
+		if other != test && slices.Contains(names, mockName) {
+			return true
+		}
+	}
+	return false
+}
+
+// notePIIMaskedRelaxed records which test(s) consumed an answer carrying
+// PII-masked values (MockState.PIIMaskedRelaxed), so the counterpart gate keeps
+// only those tests green and lists any later changed call instead of turning
+// them red. When MockState.PIIMaskedRelaxedTests is populated (exact serving),
+// only those named tests are credited so late-settling or undrained serves from
+// an earlier test never relax another test.
+func (p *exactPlan) notePIIMaskedRelaxed(test string, states []models.MockState) {
+	if p == nil {
+		return
+	}
+	for _, st := range states {
+		if !st.PIIMaskedRelaxed {
+			continue
+		}
+		if len(st.PIIMaskedRelaxedTests) > 0 {
+			p.markPIIMaskedRelaxedTests(st.PIIMaskedRelaxedTests)
+			continue
+		}
+		if test != "" && !p.isOwnedExclusivelyByOtherTest(test, st.Name) {
+			p.markPIIMaskedRelaxedTests([]string{test})
+		}
+	}
+}
+
+// notePIIMaskedRelaxedNamed records PII-masked relaxation solely for tests
+// explicitly named in MockState.PIIMaskedRelaxedTests (used on gap, worker, and
+// set-end drains so late-settling serves still credit their originating test
+// without ever relaxing an unrelated test).
+func (p *exactPlan) notePIIMaskedRelaxedNamed(states []models.MockState) {
+	if p == nil {
+		return
+	}
+	for _, st := range states {
+		if st.PIIMaskedRelaxed && len(st.PIIMaskedRelaxedTests) > 0 {
+			p.markPIIMaskedRelaxedTests(st.PIIMaskedRelaxedTests)
+		}
+	}
+}
+
+// notePIIMaskedRelaxedOwned records PII-masked relaxation for test from a
+// pre-test gap drain (answeredInGap): when MockState.PIIMaskedRelaxedTests is
+// populated, only those named tests are credited; otherwise (older agent) only
+// mocks owned by test are accepted so a previous test's trailing masked serve
+// never relaxes the next test.
+func (p *exactPlan) notePIIMaskedRelaxedOwned(test string, states []models.MockState) {
+	if p == nil {
+		return
+	}
+	for _, st := range states {
+		if !st.PIIMaskedRelaxed {
+			continue
+		}
+		if len(st.PIIMaskedRelaxedTests) > 0 {
+			p.markPIIMaskedRelaxedTests(st.PIIMaskedRelaxedTests)
+			continue
+		}
+		if test != "" && p.isOwnedByTest(test, st.Name) {
+			p.markPIIMaskedRelaxedTests([]string{test})
+		}
+	}
+}
+
+// clearPIIMaskedRelaxed clears test's recorded PII-masked relaxation before a
+// fresh test run or retry cycle so each cycle is judged on its own serves.
+func (p *exactPlan) clearPIIMaskedRelaxed(test string) {
+	if p == nil || test == "" {
+		return
+	}
+	p.piiRelaxedMu.Lock()
+	delete(p.piiRelaxed, test)
+	p.piiRelaxedMu.Unlock()
+}
+
+// isPIIMaskedRelaxed reports whether test consumed a PII-masked answer that
+// relaxed strict matching for its remaining calls.
+func (p *exactPlan) isPIIMaskedRelaxed(test string) bool {
+	if p == nil || test == "" {
+		return false
+	}
+	p.piiRelaxedMu.RLock()
+	ok := p.piiRelaxed[test]
+	p.piiRelaxedMu.RUnlock()
+	return ok
+}
+
+func (p *exactPlan) addUncertainNoticeForTest(test string, n models.UncertainAnswerNotice) {
+	if p == nil || test == "" {
+		return
+	}
+	if n.Field == "" && n.Reason == "" && n.Kind == "" && n.Recorded == "" && n.Live == "" {
+		return
+	}
+	p.uncertainMu.Lock()
+	defer p.uncertainMu.Unlock()
+	if p.uncertainNotices == nil {
+		p.uncertainNotices = make(map[string][]models.UncertainAnswerNotice)
+	}
+	p.uncertainNotices[test] = models.AppendUncertainAnswerCapped(
+		p.uncertainNotices[test],
+		n,
+		models.MaxUncertainAnswersPerTest,
+	)
+}
+
+func (p *exactPlan) addUncertainCount(test string, delta int) {
+	if p == nil || test == "" || delta <= 0 {
+		return
+	}
+	p.uncertainMu.Lock()
+	if p.uncertainCounts == nil {
+		p.uncertainCounts = make(map[string]int)
+	}
+	p.uncertainCounts[test] += delta
+	if s := models.SumUncertainNoticeCounts(p.uncertainNotices[test]); s > p.uncertainCounts[test] {
+		p.uncertainCounts[test] = s
+	}
+	p.uncertainMu.Unlock()
+}
+
+// applyUncertainStateCounts adds exact per-test counts for one drained
+// MockState. Every GetConsumedMocks() drain is strictly one-shot, so counts
+// across multiple mocks and multiple drains in a test accumulate additively.
+func (p *exactPlan) applyUncertainStateCounts(st models.MockState, fallbackTest string, namedSeen map[string]int, namedOnly bool) {
+	if len(st.UncertainAnswerCounts) > 0 {
+		for target, cnt := range st.UncertainAnswerCounts {
+			if target == "" || cnt <= 0 {
+				continue
+			}
+			p.addUncertainCount(target, cnt)
+		}
+		return
+	}
+	if st.UncertainAnswerCount > 0 {
+		if len(namedSeen) == 1 {
+			for target, seen := range namedSeen {
+				c := st.UncertainAnswerCount
+				if seen > c {
+					c = seen
+				}
+				p.addUncertainCount(target, c)
+			}
+			return
+		}
+		if len(namedSeen) > 1 {
+			totalSeen := 0
+			for target, seen := range namedSeen {
+				p.addUncertainCount(target, seen)
+				totalSeen += seen
+			}
+			if rem := st.UncertainAnswerCount - totalSeen; rem > 0 && !namedOnly && fallbackTest != "" {
+				p.addUncertainCount(fallbackTest, rem)
+			}
+			return
+		}
+		if !namedOnly && fallbackTest != "" {
+			p.addUncertainCount(fallbackTest, st.UncertainAnswerCount)
+		}
+		return
+	}
+	for target, seen := range namedSeen {
+		p.addUncertainCount(target, seen)
+	}
+}
+
+// noteUncertainAnswers attributes drained MockState.UncertainAnswers to the
+// exact test named in each notice (TestName), falling back to test only when
+// TestName is empty (older agent) and the mock is not owned exclusively by
+// another test. Mirrors notePIIMaskedRelaxed.
+func (p *exactPlan) noteUncertainAnswers(test string, states []models.MockState) {
+	if p == nil {
+		return
+	}
+	for _, st := range states {
+		if len(st.UncertainAnswers) == 0 && st.UncertainAnswerCount <= 0 && len(st.UncertainAnswerCounts) == 0 {
+			continue
+		}
+		namedSeen := map[string]int{}
+		for _, n := range st.UncertainAnswers {
+			target := n.TestName
+			if target == "" && test != "" && !p.isOwnedExclusivelyByOtherTest(test, st.Name) {
+				target = test
+				n.TestName = target
+			}
+			if target == "" {
+				continue
+			}
+			p.addUncertainNoticeForTest(target, n)
+			namedSeen[target] += models.UncertainNoticeCount(n)
+		}
+		fallback := ""
+		if test != "" && !p.isOwnedExclusivelyByOtherTest(test, st.Name) {
+			fallback = test
+		}
+		p.applyUncertainStateCounts(st, fallback, namedSeen, false)
+	}
+}
+
+// noteUncertainAnswersNamed attributes drained notices ONLY to tests
+// explicitly named in notice.TestName (used on gap, worker, and set-end drains
+// so late-settling serves still credit their originating test without ever
+// landing on an unrelated test). Mirrors notePIIMaskedRelaxedNamed.
+func (p *exactPlan) noteUncertainAnswersNamed(states []models.MockState) {
+	if p == nil {
+		return
+	}
+	for _, st := range states {
+		if len(st.UncertainAnswers) == 0 && len(st.UncertainAnswerCounts) == 0 {
+			continue
+		}
+		namedSeen := map[string]int{}
+		for _, n := range st.UncertainAnswers {
+			if n.TestName == "" {
+				continue
+			}
+			p.addUncertainNoticeForTest(n.TestName, n)
+			namedSeen[n.TestName] += models.UncertainNoticeCount(n)
+		}
+		p.applyUncertainStateCounts(st, "", namedSeen, true)
+	}
+}
+
+// noteUncertainAnswersOwned attributes notices from a pre-test gap drain:
+// notices carrying TestName always credit that named test; unnamed notices
+// credit test only when test owns the mock. Mirrors notePIIMaskedRelaxedOwned.
+func (p *exactPlan) noteUncertainAnswersOwned(test string, states []models.MockState) {
+	if p == nil {
+		return
+	}
+	for _, st := range states {
+		if len(st.UncertainAnswers) == 0 && st.UncertainAnswerCount <= 0 && len(st.UncertainAnswerCounts) == 0 {
+			continue
+		}
+		namedSeen := map[string]int{}
+		for _, n := range st.UncertainAnswers {
+			target := n.TestName
+			if target == "" && test != "" && p.isOwnedByTest(test, st.Name) {
+				target = test
+				n.TestName = target
+			}
+			if target == "" {
+				continue
+			}
+			p.addUncertainNoticeForTest(target, n)
+			namedSeen[target] += models.UncertainNoticeCount(n)
+		}
+		fallback := ""
+		if test != "" && p.isOwnedByTest(test, st.Name) {
+			fallback = test
+		}
+		p.applyUncertainStateCounts(st, fallback, namedSeen, false)
+	}
+}
+
+// clearUncertainAnswers clears test's recorded uncertain-answer notices before
+// a fresh test run or retry cycle so each retry is judged on its own serves.
+func (p *exactPlan) clearUncertainAnswers(test string) {
+	if p == nil || test == "" {
+		return
+	}
+	p.uncertainMu.Lock()
+	delete(p.uncertainNotices, test)
+	delete(p.uncertainCounts, test)
+	p.uncertainMu.Unlock()
+}
+
+// uncertainAnswersForTest returns a copy of test's attributed uncertain-answer
+// notices and total event count.
+func (p *exactPlan) uncertainAnswersForTest(test string) ([]models.UncertainAnswerNotice, int) {
+	if p == nil || test == "" {
+		return nil, 0
+	}
+	p.uncertainMu.RLock()
+	defer p.uncertainMu.RUnlock()
+	src := p.uncertainNotices[test]
+	cnt := p.uncertainCounts[test]
+	if len(src) == 0 && cnt == 0 {
+		return nil, 0
+	}
+	out := make([]models.UncertainAnswerNotice, len(src))
+	copy(out, src)
+	if s := models.SumUncertainNoticeCounts(out); s > cnt {
+		cnt = s
+	}
+	return out, cnt
+}
+
+// noteWindowOverlaps detects, once per set, tests that overlapped in recorded
+// time — either directly by pairwise recorded-window overlap across testCases
+// or because one test's recorded window contains a data-plane recording owned
+// by another test. Both sides of every overlap are marked symmetrically. This
+// covers mappings.yaml files without explicit concurrency groups (such as
+// agent-streamed cluster recordings) so tests recorded side by side stay
+// notices rather than turning red.
+func (p *exactPlan) noteWindowOverlaps(testCases []*models.TestCase, stored ...[]*models.Mock) {
+	if p == nil || len(testCases) < 2 {
+		return
+	}
+	mark := func(name string) {
+		if name == "" {
+			return
+		}
+		if p.windowOverlap == nil {
+			p.windowOverlap = make(map[string]bool)
+		}
+		p.windowOverlap[name] = true
+	}
+
+	// 1. Direct pairwise recorded-window overlap across all test cases
+	// (covers 0-mock and asymmetric overlapping tests symmetrically).
+	type tcWin struct {
+		name  string
+		start time.Time
+		end   time.Time
+	}
+	wins := make([]tcWin, 0, len(testCases))
+	for _, tc := range testCases {
+		if tc == nil || tc.Name == "" {
+			continue
+		}
+		w := models.RecordedWindow(tc)
+		if w.Start.IsZero() || w.End.IsZero() || w.End.Before(w.Start) {
+			continue
+		}
+		wins = append(wins, tcWin{name: tc.Name, start: w.Start, end: w.End})
+	}
+	sort.Slice(wins, func(i, j int) bool {
+		if !wins[i].start.Equal(wins[j].start) {
+			return wins[i].start.Before(wins[j].start)
+		}
+		if !wins[i].end.Equal(wins[j].end) {
+			return wins[i].end.Before(wins[j].end)
+		}
+		return wins[i].name < wins[j].name
+	})
+	// Single linear pass over sorted windows: O(T) even when all T tests overlap.
+	// Strict Before(maxEnd) treats exact boundary-touching sequential tests
+	// (end == next.start) as non-overlapping.
+	var maxEnd time.Time
+	var maxEndName string
+	for i := 0; i < len(wins); i++ {
+		if i > 0 && wins[i].start.Before(maxEnd) {
+			mark(maxEndName)
+			mark(wins[i].name)
+		}
+		if i == 0 || wins[i].end.After(maxEnd) {
+			maxEnd = wins[i].end
+			maxEndName = wins[i].name
+		}
+	}
+
+	// 2. Owned data-plane recording falling inside another test's window
+	// (deterministic across multiple owners; marks both sides). Sort stamps
+	// once and binary-search each test window (O(R log R + T log R)).
+	if len(p.owned) == 0 || len(wins) == 0 {
+		return
+	}
+	ownersOf := make(map[string][]string, len(p.owned)*2)
+	for test, names := range p.owned {
+		for _, n := range names {
+			if n != "" {
+				ownersOf[n] = append(ownersOf[n], test)
+			}
+		}
+	}
+	type ownedStamp struct {
+		owners []string
+		at     time.Time
+	}
+	stamps := make([]ownedStamp, 0, len(ownersOf))
+	for _, list := range stored {
+		for _, mk := range list {
+			if mk == nil || mk.Name == "" || mk.OutsideTestScopes() || p.isWorker(mk.Name) {
+				continue
+			}
+			owners := ownersOf[mk.Name]
+			if len(owners) == 0 {
+				continue
+			}
+			ts := mk.Spec.ReqTimestampMock
+			if ts.IsZero() {
+				continue
+			}
+			stamps = append(stamps, ownedStamp{owners: owners, at: ts})
+		}
+	}
+	sort.Slice(stamps, func(i, j int) bool {
+		return stamps[i].at.Before(stamps[j].at)
+	})
+	// Disjoint-set next pointer over stamps so each stamp whose owners are all
+	// already marked is skipped in O(1), preventing O(T*R) scans when many
+	// windows overlap simultaneously.
+	nextStamp := make([]int, len(stamps)+1)
+	for i := range nextStamp {
+		nextStamp[i] = i
+	}
+	var findNext func(int) int
+	findNext = func(i int) int {
+		for nextStamp[i] != i {
+			nextStamp[i] = nextStamp[nextStamp[i]]
+			i = nextStamp[i]
+		}
+		return i
+	}
+	for _, w := range wins {
+		idx := sort.Search(len(stamps), func(i int) bool {
+			return !stamps[i].at.Before(w.start)
+		})
+		for j := findNext(idx); j < len(stamps) && !stamps[j].at.After(w.end); j = findNext(j + 1) {
+			allMarked := true
+			for _, owner := range stamps[j].owners {
+				if owner != w.name {
+					mark(w.name)
+					mark(owner)
+				}
+				if !p.windowOverlap[owner] {
+					allMarked = false
+				}
+			}
+			if allMarked && p.windowOverlap[w.name] && stamps[j].at.Before(w.end) {
+				nextStamp[j] = findNext(j + 1)
+			}
+		}
+	}
+}
+
 // noteAhead fills p.ahead from what each test case of cases owns: its mapped
 // mocks the agent holds placed before the case's recorded window, which a
 // mapping gives a test only for a call in flight when it began
@@ -152,9 +709,29 @@ type exactPlan struct {
 // its answer for one placed at its answer (models.PlaceOf): a parser holds
 // such a call until a window brings its recording, so one answered in the
 // window is not in flight, and is not served in the gap.
-func (p *exactPlan) noteAhead(mappings map[string][]models.MockEntry, cases []*models.TestCase) {
+func (p *exactPlan) noteAhead(mappings map[string][]models.MockEntry, cases []*models.TestCase, stored ...[]*models.Mock) {
 	if p == nil {
 		return
+	}
+	var storedByName map[string]*models.Mock
+	lookupStored := func(name string) *models.Mock {
+		if storedByName == nil && len(stored) > 0 {
+			ownedAll := map[string]bool{}
+			for _, tc := range cases {
+				for _, n := range p.owned[tc.Name] {
+					ownedAll[n] = true
+				}
+			}
+			storedByName = make(map[string]*models.Mock, len(ownedAll))
+			for _, list := range stored {
+				for _, mk := range list {
+					if mk != nil && ownedAll[mk.Name] {
+						storedByName[mk.Name] = mk
+					}
+				}
+			}
+		}
+		return storedByName[name]
 	}
 	for _, tc := range cases {
 		start := models.RecordedWindow(tc).Start
@@ -166,12 +743,27 @@ func (p *exactPlan) noteAhead(mappings map[string][]models.MockEntry, cases []*m
 			owned[n] = true
 		}
 		for _, e := range mappings[tc.Name] {
+			if !owned[e.Name] {
+				continue
+			}
 			at := e.ReqTimestampMock
 			if p.answerPlaced[e.Name] {
 				at = e.ResTimestampMock
 			}
-			place, err := models.ParseMockTimestamp(at)
-			if err != nil || place.IsZero() || !place.Before(start) || !owned[e.Name] {
+			var place time.Time
+			if at != "" {
+				var err error
+				place, err = models.ParseMockTimestamp(at)
+				if err != nil {
+					continue
+				}
+			} else if mk := lookupStored(e.Name); mk != nil {
+				place = mk.Spec.ReqTimestampMock
+				if p.answerPlaced[e.Name] {
+					place = mk.Spec.ResTimestampMock
+				}
+			}
+			if place.IsZero() || !place.Before(start) {
 				continue
 			}
 			if p.ahead == nil {
@@ -237,6 +829,58 @@ func (p *exactPlan) stagedOrder() []string {
 	return nil
 }
 
+// stagedOwners returns the recording-name -> owning-test-ID map for the
+// staging call (ExactServing.Owners), iterating tests in p.order first for
+// determinism. Returns nil when no test owns any mock.
+func (p *exactPlan) stagedOwners() map[string]string {
+	if p == nil || (len(p.owned) == 0 && len(p.timelessCands) == 0) {
+		return nil
+	}
+	var owners map[string]string
+	addTest := func(testID string) {
+		for _, name := range p.owned[testID] {
+			if name == "" {
+				continue
+			}
+			if owners == nil {
+				owners = make(map[string]string)
+			}
+			if _, exists := owners[name]; !exists {
+				owners[name] = testID
+			}
+		}
+	}
+	seen := make(map[string]bool, len(p.order))
+	for _, t := range p.order {
+		seen[t] = true
+		addTest(t)
+	}
+	if len(seen) < len(p.owned) {
+		extra := make([]string, 0, len(p.owned))
+		for t := range p.owned {
+			if !seen[t] {
+				extra = append(extra, t)
+			}
+		}
+		sort.Strings(extra)
+		for _, t := range extra {
+			addTest(t)
+		}
+	}
+	for _, name := range p.timelessCands {
+		if name == "" {
+			continue
+		}
+		if owners == nil {
+			owners = make(map[string]string, len(p.timelessCands))
+		}
+		if _, exists := owners[name]; !exists {
+			owners[name] = ""
+		}
+	}
+	return owners
+}
+
 // staged is the worker scope the agent stages: the entries of the mocks it
 // holds, in order.
 func (p *exactPlan) staged() []models.MockEntry {
@@ -252,17 +896,26 @@ func (p *exactPlan) staged() []models.MockEntry {
 	return out
 }
 
-// isWorker reports whether name is one of the set's worker-scope mocks.
+// isWorker reports whether name is one of the set's worker-scope mocks in O(1).
 func (p *exactPlan) isWorker(name string) bool {
-	if p == nil {
+	if p == nil || len(p.worker) == 0 {
 		return false
 	}
-	for _, e := range p.worker {
-		if e.Name == name {
-			return true
+	if p.workerSet == nil {
+		p.workerSet = make(map[string]struct{}, len(p.worker))
+		for _, e := range p.worker {
+			if e.Name != "" {
+				p.workerSet[e.Name] = struct{}{}
+			}
 		}
 	}
-	return false
+	_, ok := p.workerSet[name]
+	return ok
+}
+
+// isIdleWorker reports whether name is an idle worker-scope mock (models.IsIdleAnswer).
+func (p *exactPlan) isIdleWorker(name string) bool {
+	return p != nil && p.idle[name]
 }
 
 // takeWorker moves, of the mocks consumed before the set's first test that
@@ -361,7 +1014,7 @@ func (p *exactPlan) unansweredWorkerOf(consumed map[string]models.MockState, sto
 // exactServing reports whether this replay serves each test case exactly
 // its own mocks: under the proven switch, with an agent to serve them.
 func (r *Replayer) exactServing() bool {
-	return provenswitch.On() && r.instrument && !r.noAgent
+	return r.exactMatchingForSet() && r.instrument && !r.noAgent
 }
 
 // provenMappings reads what each test case of testSetID owns, under the
@@ -383,17 +1036,48 @@ func (r *Replayer) provenMappings(ctx context.Context, testSetID string) (map[st
 // (models.Mapping.RecordedWith): none for a set with no such mark, and for
 // one whose ownership its test windows give.
 func (r *Replayer) provenMappingsOf(ctx context.Context, testSetID string) (map[string][]models.MockEntry, []models.MockEntry, *setConcurrency, []string, string, error) {
+	mappings, worker, conc, recordedWith, why, _, err := r.provenMappingsWithCounts(ctx, testSetID)
+	return mappings, worker, conc, recordedWith, why, err
+}
+
+// provenMappingsWithCounts extends provenMappingsOf by also returning the
+// per-test entry map from a source: keploy test mappings.yaml (including
+// tests explicitly listed with 0 mocks) so Step (1) overlap matching can read
+// each test's exact call count while ownership itself stays window-derived.
+func (r *Replayer) provenMappingsWithCounts(ctx context.Context, testSetID string) (map[string][]models.MockEntry, []models.MockEntry, *setConcurrency, []string, string, map[string][]models.MockEntry, error) {
 	const absent = "the test set has no mappings.yaml"
+	if r.config != nil && r.config.DisableMapping {
+		return map[string][]models.MockEntry{}, nil, nil, nil, "mapping is disabled (disableMapping)", nil, nil
+	}
 	if r.mappingDB == nil {
-		return map[string][]models.MockEntry{}, nil, nil, nil, absent, nil
+		return map[string][]models.MockEntry{}, nil, nil, nil, absent, nil, nil
+	}
+	mappingFile := filepath.Join(testSetID, "mappings.yaml")
+	if r.config != nil && strings.TrimSpace(r.config.Path) != "" {
+		mappingFile = filepath.Join(r.config.Path, mappingFile)
 	}
 	if mr, ok := r.mappingDB.(mappingReader); ok {
 		m, err := mr.GetMapping(ctx, testSetID)
 		if err != nil {
-			return nil, nil, nil, nil, "", fmt.Errorf("keploy cannot judge each test case of %s: its mappings.yaml cannot be read: %w; record the set again", testSetID, err)
+			r.logger.Warn("could not read mappings.yaml; deriving mock ownership from test windows",
+				zap.String("testSetID", testSetID),
+				zap.String("file", mappingFile),
+				zap.Error(err))
+			return map[string][]models.MockEntry{}, nil, nil, nil, fmt.Sprintf("its mappings.yaml (%s) could not be read: %v", mappingFile, err), nil, nil
 		}
 		if m != nil && m.Source == models.MappingSourceKeployTest {
-			return map[string][]models.MockEntry{}, nil, nil, nil, "the test set's mappings.yaml was written by keploy test, from what a replay consumed, not by keploy record", nil
+			// Reject only the file's test entries for direct ownership; keep
+			// its worker: entries alongside window-derived background entries,
+			// and expose its listed per-test entries for exact-count overlap
+			// matching.
+			var countEntries map[string][]models.MockEntry
+			if len(m.TestCases) > 0 {
+				countEntries = make(map[string][]models.MockEntry, len(m.TestCases))
+				for _, tc := range m.TestCases {
+					countEntries[tc.ID] = tc.Mocks
+				}
+			}
+			return map[string][]models.MockEntry{}, append([]models.MockEntry(nil), m.Worker...), nil, nil, "the test set's mappings.yaml was written by keploy test, from what a replay consumed, not by keploy record", countEntries, nil
 		}
 		mappings := map[string][]models.MockEntry{}
 		var worker []models.MockEntry
@@ -403,22 +1087,37 @@ func (r *Replayer) provenMappingsOf(ctx context.Context, testSetID string) (map[
 			for _, tc := range m.TestCases {
 				mappings[tc.ID] = tc.Mocks
 			}
-			// The entries worker-mock rules marked are no part of the
-			// scope the switch serves (models.WithoutWorkerRuleEntries).
-			worker = models.WithoutWorkerRuleEntries(m.Worker)
+			// Keep user record.workerMocks rule entries, curated-background
+			// entries, and hand-written worker: entries even when the file has
+			// no tests: section. When mappings is empty (window-owned set),
+			// leave out only drift moves (e.Drift or e.Owner set) so stale
+			// move-backs in the file are not read.
+			if len(mappings) > 0 {
+				worker = append([]models.MockEntry(nil), m.Worker...)
+			} else {
+				for _, e := range m.Worker {
+					if !e.Drift && (e.Owner == "" || models.IsWorkerRuleEntry(e) || models.IsCuratedBackgroundEntry(e)) {
+						worker = append(worker, e)
+					}
+				}
+			}
 			conc = concurrencyOf(m.Groups, mappings, m.Shared)
 			recordedWith = m.RecordedWith
 		}
-		return mappings, worker, conc, recordedWith, absent, nil
+		return mappings, worker, conc, recordedWith, absent, nil, nil
 	}
 	mappings, _, err := r.mappingDB.Get(ctx, testSetID)
 	if err != nil {
-		return nil, nil, nil, nil, "", fmt.Errorf("keploy cannot judge each test case of %s: its mappings.yaml cannot be read: %w; record the set again", testSetID, err)
+		r.logger.Warn("could not read mappings.yaml; deriving mock ownership from test windows",
+			zap.String("testSetID", testSetID),
+			zap.String("file", mappingFile),
+			zap.Error(err))
+		return map[string][]models.MockEntry{}, nil, nil, nil, fmt.Sprintf("its mappings.yaml (%s) could not be read: %v", mappingFile, err), nil, nil
 	}
 	if mappings == nil {
 		mappings = map[string][]models.MockEntry{}
 	}
-	return mappings, nil, nil, nil, absent, nil
+	return mappings, nil, nil, nil, absent, nil, nil
 }
 
 // s12Serves reports, under the proven switch (the caller's), whether background
@@ -427,15 +1126,21 @@ func (r *Replayer) provenMappingsOf(ctx context.Context, testSetID string) (map[
 // registered func enables it (S12Serving). A set without the mark, and a
 // marked set this build does not enable it for, has every recorded
 // background call answered exactly and required by its end; for a set
-// without the mark that is said once per set (the caller asks once, as the
-// set's mocks load), with what it means under the switch.
+// without the mark that is said once per set under KEPLOY_PROVEN=1.
 func (r *Replayer) s12Serves(testSetID string, recordedWith []string) bool {
 	if !(&models.Mapping{RecordedWith: recordedWith}).WasRecordedWith(models.RecordedWithS12Routing) {
-		r.sayRecordedWithoutRouting(testSetID, recordedWith)
+		if provenswitch.On() {
+			r.sayRecordedWithoutRouting(testSetID, recordedWith)
+		}
 		return false
 	}
 	if S12Serving() {
 		return true
+	}
+	if !provenswitch.On() {
+		r.logger.Debug("keploy answers a call only with a recording that matches it; calls that differ are listed in the report",
+			zap.String("testSetID", testSetID))
+		return false
 	}
 	r.logger.Info("this test set was recorded under proven routing (mappings.yaml recordedWith: "+models.RecordedWithS12Routing+"), which this keploy does not enable: its worker scope and pool are served as a set recorded without proven routing, every recorded background call answered exactly and required by the set's end ("+provenswitch.Env+"=1)",
 		zap.String("testSetID", testSetID),
@@ -443,16 +1148,15 @@ func (r *Replayer) s12Serves(testSetID string, recordedWith []string) bool {
 	return false
 }
 
-// sayRecordedWithoutRouting says, in one line, that testSetID, which no
-// proven-routing record marked (models.RecordedWithS12Routing: a set recorded
-// before proven routing, with --sync or mapping off, or by a keploy build with
-// no judging), is matched exactly under the proven switch, as every set is,
-// with every recorded background call required by the set's end; that its
-// fields that vary between runs were never learned, since only a
-// proven-routing record learns them, so a call whose value of one differs
-// from its recording is refused; and how to correct it: record the set again
-// so that they are.
+// sayRecordedWithoutRouting says, in one line under KEPLOY_PROVEN=1, that
+// testSetID carries no proven-routing mark; in default mode it logs plain
+// guidance at Debug without internal terms.
 func (r *Replayer) sayRecordedWithoutRouting(testSetID string, recordedWith []string) {
+	if !provenswitch.On() {
+		r.logger.Debug("keploy answers a call only with a recording that matches it; calls that differ are listed in the report",
+			zap.String("testSetID", testSetID))
+		return
+	}
 	fix := "record the test set again with " + provenswitch.Env + "=1"
 	next := fix + ", without --sync and with mapping on: that recording learns its varying fields, routes its background calls and marks its mappings.yaml recordedWith: " + models.RecordedWithS12Routing
 	if !S12Serving() {
@@ -483,6 +1187,13 @@ func (r *Replayer) confirmBackground(asked string) {
 		return
 	}
 	r.exact.background = false
+	if !provenswitch.On() {
+		r.logger.Warn("keploy's agent is older than this CLI: keploy answers each call only with a recording that matches it, and calls that differ are listed in the report",
+			zap.String("asked", asked),
+			zap.String("served", served),
+			zap.String("next_step", "update the keploy agent to match this CLI version"))
+		return
+	}
 	r.logger.Warn("keploy's agent does not serve this test set by the proven routing it was recorded under: the set is judged as one recorded without proven routing, every recorded background call answered exactly and required by its end ("+provenswitch.Env+"=1)",
 		zap.String("asked", asked),
 		zap.String("served", served),
@@ -625,6 +1336,9 @@ func lastResultOfEachTest(results []models.TestResult) []models.TestResult {
 // logReturnedMoves says, at WARN, each recording returnStaleMoves gave back to
 // its owner, and what follows.
 func (r *Replayer) logReturnedMoves(testSetID string, returned map[string]string) {
+	if !provenswitch.On() {
+		return
+	}
 	names := make([]string, 0, len(returned))
 	for n := range returned {
 		names = append(names, n)
@@ -642,7 +1356,11 @@ func (r *Replayer) logReturnedMoves(testSetID string, returned map[string]string
 			cause = "this keploy build reads no verdicts.yaml (it has no judging: keploy enterprise's does), so it runs every test, " + owner + " among them"
 			next = "replay the test set with the keploy build that recorded and judged it, which skips " + owner + " while its quarantine applies; or record it again"
 		}
-		r.logger.Warn("a recording record's judging moved to the test set's background is its test's own again: the move rested on "+owner+"'s quarantine (keploy/unseparable_write), and this run runs "+owner+", so that quarantine no longer applies ("+provenswitch.Env+"=1)",
+		msg := "a recording record's judging moved to the test set's background is its test's own again: the move rested on " + owner + "'s quarantine (keploy/unseparable_write), and this run runs " + owner + ", so that quarantine no longer applies"
+		if provenswitch.On() {
+			msg += " (" + provenswitch.Env + "=1)"
+		}
+		r.logger.Warn(msg,
 			zap.String("testSetID", testSetID),
 			zap.String("mock", n),
 			zap.String("owner", owner),
@@ -683,8 +1401,12 @@ func (r *Replayer) windowOwnershipOf(testSetID string, cases []*models.TestCase,
 	for _, tc := range cases {
 		windows = append(windows, models.RecordedWindow(tc))
 	}
-	var mocks []models.WindowedMock
-	seen := map[string]bool{}
+	capMocks := len(skipped)
+	for _, list := range stored {
+		capMocks += len(list)
+	}
+	mocks := make([]models.WindowedMock, 0, capMocks)
+	seen := make(map[string]bool, capMocks)
 	for _, list := range stored {
 		for _, mk := range list {
 			if mk == nil || mk.Name == "" || seen[mk.Name] || mk.IsReadThrough() {
@@ -701,7 +1423,7 @@ func (r *Replayer) windowOwnershipOf(testSetID string, cases []*models.TestCase,
 		seen[w.Name] = true
 		mocks = append(mocks, w)
 	}
-	derived := models.DeriveWindowMappings(windows, mocks)
+	derived := models.DeriveWindowMappingsWith(windows, mocks, models.DeriveOptions{OmitFormattedTimestamps: true})
 	out := make(map[string][]models.MockEntry, len(derived.Tests))
 	mapped := 0
 	for _, tc := range derived.Tests {
@@ -715,33 +1437,53 @@ func (r *Replayer) windowOwnershipOf(testSetID string, cases []*models.TestCase,
 	// for it, and requires it once keploy has stopped the application.
 	// A mock with no place (one built without it) is read by its request
 	// time, as the derivation places it.
-	placed := make(map[string]time.Time, len(mocks))
-	for _, m := range mocks {
-		if !m.Place.IsZero() {
-			placed[m.Name] = m.Place
+	lastEnd := models.LastWindowEnd(windows)
+	if len(derived.Worker) > 0 && !lastEnd.IsZero() {
+		var placed map[string]time.Time
+		for _, m := range mocks {
+			at := m.Place
+			if at.IsZero() {
+				at = m.At
+			}
+			if !at.IsZero() && !at.Before(lastEnd) {
+				if placed == nil {
+					placed = make(map[string]time.Time)
+				}
+				placed[m.Name] = at
+			}
+		}
+		if len(placed) > 0 {
+			models.MarkAtStop(derived.Worker, placed, lastEnd)
 		}
 	}
-	models.MarkAtStop(derived.Worker, placed, models.LastWindowEnd(windows))
 	atStop := 0
 	for _, e := range derived.Worker {
 		if e.AtStop {
 			atStop++
 		}
 	}
-	r.logger.Info("under KEPLOY_PROVEN each test case of this test set owns the calls recorded inside its own window, as keploy record maps a recording made under the switch",
+	winMsg := "keploy matched each test case to the dependency calls recorded during its window"
+	winNext := "calls that differ from their recording are listed in the report"
+	concNext := "if a test fails due to an unexpected or missing dependency call, record the test set one request at a time"
+	if provenswitch.On() {
+		winMsg = "under KEPLOY_PROVEN each test case of this test set owns the calls recorded inside its own window, as keploy record maps a recording made under the switch"
+		winNext = "record the test set again under KEPLOY_PROVEN for a mappings.yaml keploy record writes"
+		concNext = "if one of these tests fails with a call it did not make or a call no recorded mock answered, record the test set again under KEPLOY_PROVEN, one request at a time"
+	}
+	r.logger.Info(winMsg,
 		zap.String("testSetID", testSetID),
 		zap.String("reason", why),
 		zap.Int("numTests", len(out)),
 		zap.Int("ownedMocks", mapped),
 		zap.Int("workerMocks", len(derived.Worker)),
 		zap.Int("workerMocksAfterTheLastTest", atStop),
-		zap.String("next_step", "record the test set again under KEPLOY_PROVEN for a mappings.yaml keploy record writes"))
+		zap.String("next_step", winNext))
 	if n := len(derived.Concurrent); n > 0 {
 		r.logger.Warn("some tests of this test set were recorded while another test's request was still open: a call recorded while two tests were open is owned by the test whose request came first, which may not be the test that made it",
 			zap.String("testSetID", testSetID),
 			zap.Int("count", n),
 			zap.Strings("tests", derived.Concurrent[:min(n, 20)]),
-			zap.String("next_step", "if one of these tests fails with a call it did not make or a call no recorded mock answered, record the test set again under KEPLOY_PROVEN, one request at a time"))
+			zap.String("next_step", concNext))
 	}
 	return out, derived.Worker, concurrencyOf(derived.Groups, out, nil)
 }
@@ -761,17 +1503,24 @@ func newExactPlan(mappings map[string][]models.MockEntry, worker []models.MockEn
 }
 
 func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []models.MockEntry, excluded map[string]bool, stored ...[]*models.Mock) *exactPlan {
-	p := &exactPlan{owned: make(map[string][]string, len(mappings))}
+	p := &exactPlan{
+		owned:    make(map[string][]string, len(mappings)),
+		ownedSet: make(map[string]map[string]bool, len(mappings)),
+	}
 	// held: the stored mocks by name, true for a test mock
 	// (models.Mock.OutsideTestScopes: data-plane, and no answer the client
 	// never read, nor a recorded HTTP mock answered by egress passthrough,
 	// so whatever mapping lists one, neither its test nor the worker scope
 	// requires it).
 	held := map[string]bool{}
+	storedByName := map[string]*models.Mock{}
 	for _, list := range stored {
 		for _, mk := range list {
 			if mk != nil && mk.Name != "" {
 				held[mk.Name] = !mk.OutsideTestScopes() && !excluded[mk.Name]
+				if _, seen := storedByName[mk.Name]; !seen {
+					storedByName[mk.Name] = mk
+				}
 				if models.IsAnswerPlaced(mk) {
 					if p.answerPlaced == nil {
 						p.answerPlaced = map[string]bool{}
@@ -781,12 +1530,39 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 			}
 		}
 	}
+	// Reusable worker recordings (user record.workerMocks rules that are not
+	// message deliveries, plus read-only non-delivery curated-background
+	// entries) are staged in the worker scope so every test may be answered on
+	// exact match, even when a test's mapping also lists them. Message
+	// deliveries and unmarked writes fail closed and remain per-test owned.
+	reusableWorker := map[string]bool{}
+	for _, e := range worker {
+		if e.Name == "" {
+			continue
+		}
+		dataPlane, isStored := held[e.Name]
+		if !isStored || !dataPlane {
+			continue
+		}
+		mk := storedByName[e.Name]
+		if models.IsWorkerRuleEntry(e) && !models.IsMessageDelivery(mk) {
+			reusableWorker[e.Name] = true
+		} else if models.IsCuratedBackgroundEntry(e) && models.CanServeCuratedAsSession(mk) {
+			reusableWorker[e.Name] = true
+		}
+	}
+	liftSessionCalls := !provenswitch.On() && models.SessionCallsDeclared()
 	mapped := map[string]bool{}
 	for test, entries := range mappings {
 		names := make([]string, 0, len(entries))
 		for _, e := range entries {
-			if e.Name == "" {
+			if e.Name == "" || reusableWorker[e.Name] {
 				continue
+			}
+			if liftSessionCalls {
+				if mk := storedByName[e.Name]; mk != nil && mk.CoveredBySessionCall() && !models.IsMessageDelivery(mk) {
+					continue
+				}
 			}
 			mapped[e.Name] = true
 			dataPlane, ok := held[e.Name]
@@ -797,6 +1573,13 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 			p.ownsTestMocks = p.ownsTestMocks || dataPlane
 		}
 		p.owned[test] = names
+		if len(names) > 0 {
+			set := make(map[string]bool, len(names))
+			for _, n := range names {
+				set[n] = true
+			}
+			p.ownedSet[test] = set
+		}
 	}
 	idle := map[string]bool{}
 	for _, list := range stored {
@@ -815,18 +1598,36 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 		// recorded call the application never makes fails the set, and one
 		// it makes misses. A kind no assertion covers (DNS, a connection
 		// failure) is not.
-		dataPlane, stored := held[e.Name]
-		if (stored && !dataPlane) || (!stored && isUnassertedMockEntry(e, nil)) {
+		dataPlane, isStored := held[e.Name]
+		if (isStored && !dataPlane) || (!isStored && isUnassertedMockEntry(e, nil)) {
 			continue
 		}
-		if !stored {
+		if !isStored {
+			// User worker-rule entries that are not held (or were pruned) are
+			// never required at set end; skip staging them as unheld required.
+			if models.IsWorkerRuleEntry(e) {
+				continue
+			}
 			if p.unheld == nil {
 				p.unheld = map[string]bool{}
 			}
 			p.unheld[e.Name] = true
 		}
+		if reusableWorker[e.Name] {
+			// Reachable from test 1 onward regardless of which test recorded
+			// it, and optional so set end never fails if a cold worker did not
+			// call it.
+			e.Place = ""
+			e.Optional = true
+		}
 		mapped[e.Name] = true
 		p.worker = append(p.worker, e)
+		if p.workerSet == nil {
+			p.workerSet = make(map[string]struct{})
+		}
+		if e.Name != "" {
+			p.workerSet[e.Name] = struct{}{}
+		}
 		if idle[e.Name] {
 			if p.idle == nil {
 				p.idle = map[string]bool{}
@@ -851,6 +1652,130 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 		}
 	}
 	return p
+}
+
+// promoteSyncStartupPool promotes unowned pre-first-test start-up recordings
+// and between-test gap recordings from p.pool into p.worker (with Optional:
+// true) for sets using explicit test mappings (such as recordings made with
+// --sync) without background rules.
+//
+// Start-up recordings (named in startupNames or placed before cutoff, where
+// cutoff is the earlier of the earliest remaining test and the set's earliest
+// ever-recorded test) get Place "" so they answer from app start. Recordings
+// placed strictly after the first remaining test and outside every remaining
+// test's window get Place set to the preceding remaining test, matching
+// DeriveWindowMappings. Recordings placed in [cutoff, firstRemaining) (such as
+// calls from early tests removed by deduplication) stay in p.pool so they do
+// not leak into remaining tests as start-up traffic.
+func (p *exactPlan) promoteSyncStartupPool(cutoff time.Time, testCases []*models.TestCase, startupNames []string, excluded map[string]bool, stored ...[]*models.Mock) {
+	if p == nil || len(p.pool) == 0 {
+		return
+	}
+	var startupSet map[string]bool
+	if len(startupNames) > 0 {
+		startupSet = make(map[string]bool, len(startupNames))
+		for _, n := range startupNames {
+			if n != "" {
+				startupSet[n] = true
+			}
+		}
+	}
+	firstRemaining := firstRecordedTestStart(testCases)
+	if cutoff.IsZero() && firstRemaining.IsZero() && len(startupSet) == 0 {
+		return
+	}
+	type winSpan struct {
+		id    string
+		start time.Time
+		end   time.Time
+	}
+	var wins []winSpan
+	for _, tc := range testCases {
+		w := models.RecordedWindow(tc)
+		if w.Start.IsZero() {
+			continue
+		}
+		end := w.End
+		if end.IsZero() || end.Before(w.Start) {
+			end = w.Start
+		}
+		wins = append(wins, winSpan{id: w.TestCase, start: w.Start, end: end})
+	}
+	sort.SliceStable(wins, func(i, j int) bool { return wins[i].start.Before(wins[j].start) })
+
+	byName := make(map[string]*models.Mock)
+	for _, list := range stored {
+		for _, mk := range list {
+			if mk != nil && mk.Name != "" {
+				if _, seen := byName[mk.Name]; !seen {
+					byName[mk.Name] = mk
+				}
+			}
+		}
+	}
+	keptPool := make([]string, 0, len(p.pool))
+	for _, name := range p.pool {
+		mk := byName[name]
+		if mk == nil || mk.OutsideTestScopes() || excluded[name] || mk.IsAsync() || mk.ServedAsSessionCall() {
+			keptPool = append(keptPool, name)
+			continue
+		}
+		place := models.PlaceOf(mk)
+		isBoot := startupSet[name] || (!cutoff.IsZero() && !place.IsZero() && place.Before(cutoff))
+		workerPlace := ""
+		promote := isBoot
+		if !promote && !place.IsZero() && !firstRemaining.IsZero() && !place.Before(firstRemaining) && len(wins) > 0 {
+			// Check whether place falls strictly in a gap between remaining
+			// test windows (not inside any remaining window).
+			inWindow := false
+			prevID := ""
+			for _, w := range wins {
+				if w.start.After(place) {
+					break
+				}
+				if !w.end.Before(place) {
+					inWindow = true
+					break
+				}
+				prevID = w.id
+			}
+			if !inWindow && prevID != "" {
+				promote = true
+				workerPlace = prevID
+			}
+		}
+		if !promote {
+			keptPool = append(keptPool, name)
+			continue
+		}
+		p.worker = append(p.worker, models.MockEntry{
+			Name:     name,
+			Kind:     string(mk.Kind),
+			Place:    workerPlace,
+			Optional: true,
+		})
+		if p.workerSet == nil {
+			p.workerSet = make(map[string]struct{})
+		}
+		p.workerSet[name] = struct{}{}
+		if models.IsIdleAnswer(mk) {
+			if p.idle == nil {
+				p.idle = make(map[string]bool)
+			}
+			p.idle[name] = true
+		}
+		if p.optional == nil {
+			p.optional = make(map[string]bool)
+		}
+		p.optional[name] = true
+		if !isBoot {
+			if p.promotedGap == nil {
+				p.promotedGap = make(map[string]bool)
+			}
+			p.promotedGap[name] = true
+		}
+	}
+	p.pool = keptPool
 }
 
 // endLearning ends the set's learn step on the agent from the plan's next
@@ -930,23 +1855,37 @@ func carriesLearning(states map[string]models.MockState) []models.MockState {
 	return out
 }
 
+// exactTestReleaser is implemented by instrumentations whose agent supports
+// holding a test's view in pre-send mode until the request is about to be sent.
+type exactTestReleaser interface {
+	ReleaseExactTest(ctx context.Context, testName string, notBefore time.Time) error
+}
+
 // serveExactTest opens test case name on the agent, served exactly its own
 // mocks, with what its opening carries (testOpening).
 func (r *Replayer) serveExactTest(ctx context.Context, plan *exactPlan, name string, open testOpening) error {
 	plan.begin(name)
+	plan.noteOverlapBegin(name)
+	plan.lastEndedTest = ""
 	plan.testView = name
-	ex := &models.ExactServing{Test: name, Owned: append([]string(nil), plan.owned[name]...)}
+	ex := &models.ExactServing{Test: name, Owned: plan.ownedServing(name)}
 	// keploy record's full round: the recordings it shares with the tests
 	// that ran beside it, after its own.
 	ex.Concurrent = plan.concurrentServing(name)
+	if _, canRelease := r.instrumentation.(exactTestReleaser); canRelease && !plan.hasMessageDelivery(name) {
+		ex.PreSend = true
+		ex.PreSendKeep = plan.inFlightBgNamesFor(name)
+	}
 	params := models.MockFilterParams{
 		OpenTestID:               name,
 		Variables:                open.vars,
 		TestRequest:              open.request,
+		OpenTestRequest:          open.openRequest,
 		AbsentPropagatedHeaders:  open.absentPropagated,
 		AbsentHopMintedHeaders:   open.absentHopMinted,
 		AbsentMintedAgentKeys:    open.absentMintedKeys,
 		ExcusedAbsentHeaderNames: open.excusedAbsentNames,
+		TolerateAbsentHeaderKeys: !provenswitch.On() && open.tolerateAbsentHeaderKeys,
 		Exact:                    ex,
 		LearnEnded:               plan.learnEnded,
 		ConsumedRewinds:          plan.rewinds,
@@ -957,6 +1896,47 @@ func (r *Replayer) serveExactTest(ctx context.Context, plan *exactPlan, name str
 		return err
 	}
 	return nil
+}
+
+// releaseExactTestBeforeSend releases the agent's pre-send gate right before
+// SimulateRequest sends testName's request. When the agent clock offset is
+// synced, it passes the current request-send cutoff (now + off - unc); the
+// agent caps notBefore at its own receipt time so a stale clock offset can
+// never hold back the opening test's immediate first calls.
+func (r *Replayer) releaseExactTestBeforeSend(ctx context.Context, testName string) {
+	if r == nil || r.exact == nil || r.noAgent || testName == "" || r.exact.hasMessageDelivery(testName) {
+		return
+	}
+	rel, ok := r.instrumentation.(exactTestReleaser)
+	if !ok {
+		return
+	}
+	var notBeforeAgent time.Time
+	if cr, ok := r.instrumentation.(pkg.AgentClockOffsetReader); ok {
+		if off, unc, synced := cr.AgentClockOffset(); synced {
+			if unc < 0 {
+				unc = 0
+			}
+			notBeforeAgent = time.Now().Add(off - unc)
+		}
+	}
+	err := rel.ReleaseExactTest(ctx, testName, notBeforeAgent)
+	if err != nil && ctx.Err() == nil {
+		if !notBeforeAgent.IsZero() {
+			if cr, ok := r.instrumentation.(pkg.AgentClockOffsetReader); ok {
+				if off, unc, synced := cr.AgentClockOffset(); synced {
+					if unc < 0 {
+						unc = 0
+					}
+					notBeforeAgent = time.Now().Add(off - unc)
+				}
+			}
+		}
+		err = rel.ReleaseExactTest(ctx, testName, notBeforeAgent)
+	}
+	if err != nil {
+		r.logger.Warn("failed to release pre-send exact test gate", zap.String("testCase", testName), zap.Error(err))
+	}
 }
 
 // nextExactTest is the test case a replay loop opens after the one that just
@@ -1039,7 +2019,11 @@ func (r *Replayer) serveExactPoolPassed(ctx context.Context, plan *exactPlan, ne
 	// Named only once the agent has them: a test case whose naming failed
 	// is named again at its loop head (serveExactAhead).
 	plan.aheadNamed = ""
-	err := r.instrumentation.UpdateMockParams(ctx, models.MockFilterParams{Exact: &models.ExactServing{Ahead: append([]string(nil), plan.ahead[next]...), Passed: passed}, LearnEnded: plan.learnEnded, Learned: learned, ConsumedRewinds: plan.rewinds})
+	if plan.testView != "" {
+		plan.lastEndedTest = plan.testView
+	}
+	ahead, trailing := plan.poolAheadAndTrailingFor(next)
+	err := r.instrumentation.UpdateMockParams(ctx, models.MockFilterParams{Exact: &models.ExactServing{Ahead: ahead, Trailing: trailing, Passed: passed}, LearnEnded: plan.learnEnded, Learned: learned, ConsumedRewinds: plan.rewinds})
 	if err != nil {
 		return err
 	}
@@ -1148,12 +2132,6 @@ func (r *Replayer) logNotBegun(testSetID string, err error) {
 		zap.String("next_step", "check the agent's log for why it did not answer and whether it is still running, then run the test-set again"))
 }
 
-// noteMappingAlwaysUsed says once per run that disableMapping does not apply
-// under the proven switch.
-func (r *Replayer) noteMappingAlwaysUsed() {
-	r.noteIgnored("disableMapping (--disable-mapping)", "each test case is served exactly the mocks its mapping lists")
-}
-
 // The settings exact serving deletes (design v14 §10, U18 rows):
 // under the proven switch each is ignored, said once per run, and never
 // weakens a verdict. The flip deletes them.
@@ -1186,20 +2164,33 @@ func (r *Replayer) removeUnusedMocks() bool {
 	return true
 }
 
-// noteIgnored says once per run that setting does not apply under the switch.
+// noteIgnored says once per run that setting does not apply in exact mode.
 func (r *Replayer) noteIgnored(setting, why string) {
 	if _, said := r.ignoredSaid.LoadOrStore(setting, true); said {
 		return
 	}
-	r.logger.Warn(setting+" is ignored under KEPLOY_PROVEN: "+why,
+	msg := setting + " is ignored: " + why
+	if provenswitch.On() {
+		msg = setting + " is ignored under KEPLOY_PROVEN: " + why
+	}
+	r.logger.Warn(msg,
 		zap.String("next_step", "remove it from the configuration or the command line"))
 }
 
-// noteOwnsNothing says once per set, under the switch, that no test case of
-// testSetID owns a test mock: every call a test case makes to a dependency
-// misses.
+// noteOwnsNothing says once per set that no test case of testSetID owns a
+// test mock: every call a test case makes to a dependency misses.
 func (r *Replayer) noteOwnsNothing(testSetID string) {
 	if r.exact == nil || r.exact.ownsTestMocks {
+		return
+	}
+	if !provenswitch.On() {
+		// In default mode only warn when the set actually has recorded calls.
+		if len(r.exact.pool) == 0 && len(r.exact.worker) == 0 {
+			return
+		}
+		r.logger.Warn("no test case in this test set is mapped to any recorded dependency call; calls made during tests will be listed in the report",
+			zap.String("testSetID", testSetID),
+			zap.String("next_step", "record the test set again if your application makes dependency calls during tests"))
 		return
 	}
 	r.logger.Warn("under KEPLOY_PROVEN no test case of this test set owns a recorded call: its mappings.yaml, or with none its test windows, list no data-plane mock the agent holds, so every call a test case makes to a dependency misses",
@@ -1272,8 +2263,10 @@ func (r *Replayer) awaitWorkerScope(ctx context.Context, plan *exactPlan, consum
 	if len(missing) == 0 {
 		return nil, nil
 	}
-	r.logger.Info("waiting for the test set's worker scope: the calls the application makes on its own that no test owns, which its recording made by the set's end ("+provenswitch.Env+"=1)",
-		zap.Int("calls", len(missing)), zap.Strings("mocks", missing[:min(len(missing), 20)]))
+	if provenswitch.On() {
+		r.logger.Info("waiting for the test set's worker scope: the calls the application makes on its own that no test owns, which its recording made by the set's end ("+provenswitch.Env+"=1)",
+			zap.Int("calls", len(missing)), zap.Strings("mocks", missing[:min(len(missing), 20)]))
+	}
 	next, stop := workerWake(ctx)
 	defer stop()
 	stalls := 0
@@ -1360,4 +2353,84 @@ func (p *exactPlan) derivedAtStop(names []string) []string {
 // recording made that the application never did.
 func workerWhy(missing []string) string {
 	return fmt.Sprintf("the application never made %d of the calls the test set's worker scope recorded (the calls no test owns: %s)", len(missing), strings.Join(missing[:min(len(missing), 20)], ", "))
+}
+
+// warnKeployTestMappingEdits logs one plain warning per set when a
+// source: keploy test mappings.yaml has tests: entries that differ from the
+// recorded test windows (for example after a user hand-edited tests:), telling
+// the user that those entries were not used for serving ownership and how to
+// make hand edits count.
+func (r *Replayer) warnKeployTestMappingEdits(testSetID string, fileTests, windowTests map[string][]models.MockEntry, filtered, unfiltered []*models.Mock) {
+	if r == nil || r.logger == nil || len(fileTests) == 0 {
+		return
+	}
+	reusable := make(map[string]bool)
+	var passPorts, passHosts []models.PassThroughRule
+	if r.config != nil {
+		passPorts = r.config.Record.PassThroughPorts
+		passHosts = r.config.Record.PassThroughHosts
+	}
+	for _, list := range [][]*models.Mock{filtered, unfiltered} {
+		for _, m := range list {
+			if m == nil || m.Name == "" {
+				continue
+			}
+			if excludedFromTestMockAssertion(m, passPorts, passHosts) || models.ExcludedFromDependencyAssertion(m.Kind) {
+				reusable[m.Name] = true
+			}
+		}
+	}
+	if !keployTestMappingsDiffer(fileTests, windowTests, reusable) {
+		return
+	}
+	mappingFile := filepath.Join(testSetID, "mappings.yaml")
+	if r.config != nil && strings.TrimSpace(r.config.Path) != "" {
+		mappingFile = filepath.Join(r.config.Path, mappingFile)
+	}
+	r.logger.Warn("mappings.yaml was written by 'keploy test', so hand edits in its tests: section were not used for mock serving ownership; remove 'source: keploy test' from mappings.yaml or re-record with 'keploy record --sync' to make them count",
+		zap.String("testSetID", testSetID),
+		zap.String("file", mappingFile))
+}
+
+func keployTestMappingsDiffer(fileTests, windowTests map[string][]models.MockEntry, reusable map[string]bool) bool {
+	toSet := func(entries []models.MockEntry) map[string]struct{} {
+		s := make(map[string]struct{}, len(entries))
+		for _, e := range entries {
+			if e.Name == "" || reusable[e.Name] || models.ExcludedFromDependencyAssertion(models.Kind(e.Kind)) {
+				continue
+			}
+			s[e.Name] = struct{}{}
+		}
+		return s
+	}
+	allIDs := make(map[string]struct{}, len(fileTests)+len(windowTests))
+	for id := range fileTests {
+		allIDs[id] = struct{}{}
+	}
+	for id := range windowTests {
+		allIDs[id] = struct{}{}
+	}
+	for id := range allIDs {
+		fs := toSet(fileTests[id])
+		ws := toSet(windowTests[id])
+		if len(fs) != len(ws) {
+			return true
+		}
+		for name := range fs {
+			if _, ok := ws[name]; !ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// piiMaskedStrictNotice returns the set-level report notice emitted when at
+// least one test in the set was served an answer carrying PII-masked personal
+// data under strict matching.
+func (r *Replayer) piiMaskedStrictNotice(served bool) string {
+	if !served || !r.exactMatchingForSet() {
+		return ""
+	}
+	return models.PIIMaskedStrictNotice
 }

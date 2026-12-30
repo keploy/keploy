@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -137,6 +138,9 @@ func (p *Proxy) recordViaSupervisor(
 		TLSUpgrader: nil,
 		ErrGroup:    errGrp,
 	}
+	if connIsUnconditionalPassThroughSkip(opts, dstConn, parserType) {
+		svSess.NoteWholeConnPassThroughSkip()
+	}
 
 	// Build the relay. It owns srcConn/dstConn for the duration of its
 	// Run call but never closes them. The caller's deferred Close still
@@ -248,6 +252,7 @@ func (p *Proxy) recordViaSupervisor(
 	// is not, whenever it was told of. Every stop goes through it,
 	// so the return knows whether one came first, and when.
 	reads := newParserReads(unrecorded, svSess.RecordOrphanWindow, svSess.RecordingStopping, syncMock.UnrecordedIdleGrace, logger)
+	reads.stopOnSkipped = svSess.StoppedOnSkippedCall
 	svSess.OnStop = reads.stop
 	stopRecordingStamp := context.AfterFunc(ctx, func() { reads.recordingStopped(time.Now()) })
 	defer stopRecordingStamp()
@@ -1034,6 +1039,62 @@ func applyEndAtHole(cfg *relay.Config, sess *supervisor.Session, parser integrat
 func parserCanEndAtHole(parser integrations.Integrations) bool {
 	ep, ok := parser.(integrations.EndAtHoleCapable)
 	return ok && ep.CanEndAtHole()
+}
+
+// connIsUnconditionalPassThroughSkip reports whether parserType honours
+// PassThroughPorts/PassThroughHosts (HTTP/1.1, HTTP/2, gRPC) and an explicit
+// port-only PassThroughPorts rule unconditionally skips every call to dstConn's
+// destination port (empty Host, Path, and Method with Mode == PassThroughSkip)
+// with no non-skip rule and no host-scoped rule in either list that could apply
+// to that port.
+func connIsUnconditionalPassThroughSkip(opts models.OutgoingOptions, dstConn net.Conn, parserType integrations.IntegrationType) bool {
+	switch parserType {
+	case integrations.HTTP, integrations.HTTP2, integrations.GRPC:
+	default:
+		return false
+	}
+	if len(opts.PassThroughPorts) == 0 {
+		return false
+	}
+	var port uint32
+	if opts.DstCfg != nil {
+		port = uint32(opts.DstCfg.Port)
+		if port == 0 && opts.DstCfg.Addr != "" {
+			if _, p, err := net.SplitHostPort(opts.DstCfg.Addr); err == nil {
+				if n, err := strconv.ParseUint(p, 10, 16); err == nil && n > 0 {
+					port = uint32(n)
+				}
+			}
+		}
+	}
+	if port == 0 && dstConn != nil && dstConn.RemoteAddr() != nil {
+		if _, p, err := net.SplitHostPort(dstConn.RemoteAddr().String()); err == nil {
+			if n, err := strconv.ParseUint(p, 10, 16); err == nil && n > 0 {
+				port = uint32(n)
+			}
+		}
+	}
+	if port == 0 {
+		return false
+	}
+	for _, list := range [][]models.PassThroughRule{opts.PassThroughPorts, opts.PassThroughHosts} {
+		for _, r := range list {
+			// Pure built-in disable markers ({id, mode: off}) only toggle
+			// built-in telemetry defaults and do not override explicit port skip rules.
+			if r.ID != "" && r.Mode == models.PassThroughOff && r.Port == 0 && r.Host == "" && r.Path == "" && r.Method == "" {
+				continue
+			}
+			if (r.Mode != models.PassThroughSkip || r.Host != "") && (r.Port == 0 || r.Port == port) {
+				return false
+			}
+		}
+	}
+	for _, r := range opts.PassThroughPorts {
+		if r.Port == port && r.Host == "" && r.Path == "" && r.Method == "" && r.Mode == models.PassThroughSkip {
+			return true
+		}
+	}
+	return false
 }
 
 // retiredNextStep is the next step of the "parser retired" warning. It says

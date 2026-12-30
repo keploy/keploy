@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"strconv"
 	"strings"
@@ -233,8 +232,8 @@ func TestRecordV2_WholeResponseDropped_IdleOpenConnNeverEmitsShifted(t *testing.
 		h.destCh <- s
 	}
 
-	// Keep the streams open past 4x overlapSettleWindow: the shifted mocks must
-	// NEVER be emitted while the connection sits idle.
+	// Keep the streams open for a while: the shifted mocks must NEVER be emitted
+	// while the connection sits idle.
 	time.Sleep(250 * time.Millisecond)
 	var got []*models.Mock
 	for {
@@ -403,7 +402,7 @@ func TestRecordV2_WholeResponseDropped_ByteOffsetConnSeq(t *testing.T) {
 		t.Parallel()
 		xs, checkWrong := selectOnlyTraffic(t, 3)
 		client, server := buildProxylessChunks(xs, -1)
-		rec := recordChunks(t, client, server, false, 400*time.Millisecond)
+		rec := recordWithOrder(t, true, client, server, false, 400*time.Millisecond)
 		if w := checkWrong(rec.mocks); len(w) > 0 {
 			t.Fatalf("wrong mocks: %v", w)
 		}
@@ -593,7 +592,7 @@ func TestRecordV2_GenuinePipeliningZeroFalsePositives(t *testing.T) {
 			{Dir: fakeconn.FromDest, ConnSeq: next(), Bytes: bytes.Join(xs[0].reply, nil)},
 			{Dir: fakeconn.FromDest, ConnSeq: next(), Bytes: bytes.Join(xs[1].reply, nil)},
 		}
-		rec := recordChunks(t, client, server, false, 400*time.Millisecond)
+		rec := recordWithOrder(t, true, client, server, false, 400*time.Millisecond)
 		if w := checkWrong(rec.mocks); len(w) > 0 {
 			t.Fatalf("wrong mocks: %v", w)
 		}
@@ -694,9 +693,9 @@ func TestRecordV2_GenuinePipeliningZeroFalsePositives(t *testing.T) {
 }
 
 // TestRecordV2_WholeResponseDropped_DelayedClientPusherRace proves that even
-// when the server chunk r1 arrives on DestStream before the client goroutine
-// delivers c1 to ClientStream, the bounded settle window catches c1 and never
-// emits a wrong mock.
+// when the server chunk r2 arrives on DestStream before the client goroutine
+// delivers c2 to ClientStream, the exchange that read r2 is held until c2's own
+// number shows it was sent before r2, and no wrong mock is emitted.
 func TestRecordV2_WholeResponseDropped_DelayedClientPusherRace(t *testing.T) {
 	t.Parallel()
 	xs, checkWrong := selectOnlyTraffic(t, 4)
@@ -817,7 +816,7 @@ func TestRecordV2_OverlapHold_HoldFromLifecycle(t *testing.T) {
 	if _, bytesOver := o.exceedsCap(); !bytesOver {
 		t.Fatalf("expected bytesOver=true for bufferedBytes=%d", o.bufferedBytes)
 	}
-	o.evictToCap(h.sess)
+	o.evictToCap(h.sess, 0)
 	if !heldDuringEvict.Equal(t2) {
 		t.Fatalf("HeldFrom during eviction emit = %v, want %v", heldDuringEvict, t2)
 	}
@@ -1130,103 +1129,6 @@ func TestRecordV2_WholeResponseDropped_BeforePrepareFramingFault(t *testing.T) {
 	}
 }
 
-// TestRecordV2_WatermarkHeldDuringOverlapSettleWindow verifies that when a
-// healthy multi-chunk response enters the overlap settle wait on an idle open
-// connection, ClientStream.HeldFrom stays non-zero throughout PeekOrStop and
-// until the mock is emitted, so the relay watermark cannot advance past an
-// unemitted mock while ClientStream.Waiting() is true.
-func TestRecordV2_WatermarkHeldDuringOverlapSettleWindow(t *testing.T) {
-	t.Parallel()
-	xs, checkWrong := selectOnlyTraffic(t, 1)
-	client, server := onTheWire(xs, 32)
-	if len(server) < 2 {
-		t.Fatalf("expected multi-chunk server reply, got %d chunk(s)", len(server))
-	}
-	core, _ := observer.New(zapcore.DebugLevel)
-	logger := zap.New(core)
-	h := newV2Harness(t)
-	h.logger = logger
-	h.sess.Logger = logger
-	mocksCh := make(chan *models.Mock, 64)
-	h.sess.Mocks = mocksCh
-	h.sess.Orphans = &orphanSpans{}
-	h.sess.Mgr = syncMock.New(nil)
-
-	greetingBuf := cannedHandshakeV10(t)
-	greeting, err := connphase.DecodeHandshakeV10(context.Background(), zap.NewNop(), greetingBuf[4:])
-	if err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now()
-	h.destCh <- fakeconn.Chunk{Dir: fakeconn.FromDest, ConnSeq: 1, Bytes: greetingBuf, ReadAt: now}
-	h.clientCh <- fakeconn.Chunk{Dir: fakeconn.FromClient, ConnSeq: 2, Bytes: cannedHandshakeResponse41(t, 1, false), ReadAt: now.Add(time.Microsecond)}
-	h.destCh <- fakeconn.Chunk{Dir: fakeconn.FromDest, ConnSeq: 3, Bytes: cannedOK(t, 2, greeting.CapabilityFlags), ReadAt: now.Add(2 * time.Microsecond)}
-
-	for _, c := range client {
-		h.clientCh <- c
-	}
-	for _, s := range server {
-		h.destCh <- s
-	}
-
-	done := make(chan error, 1)
-	go func() {
-		done <- recordV2NoPanic(t, context.Background(), logger, h.sess)
-	}()
-
-	// Poll while ClientStream enters Waiting() during overlapSettleWindow:
-	// whenever Waiting() is true before the mock is emitted, HeldFrom() MUST
-	// be non-zero (equal to the command's ReadAt).
-	deadline := time.Now().Add(2 * time.Second)
-	sawWaitingWithHold := false
-	var emitted []*models.Mock
-	drain := func() {
-		for {
-			select {
-			case m := <-mocksCh:
-				emitted = append(emitted, m)
-			default:
-				return
-			}
-		}
-	}
-	for time.Now().Before(deadline) {
-		waiting, _ := h.sess.ClientStream.Waiting()
-		heldFrom := h.sess.ClientStream.HeldFrom()
-		drain()
-		hasQueryMock := queryMocks(emitted) > 0
-		if waiting && !hasQueryMock {
-			if heldFrom.IsZero() {
-				h.closeStreams()
-				<-done
-				t.Fatalf("watermark race: ClientStream.Waiting()=true with HeldFrom=0 before query mock emitted")
-			}
-			sawWaitingWithHold = true
-		}
-		if hasQueryMock && heldFrom.IsZero() {
-			break
-		}
-		time.Sleep(time.Millisecond)
-	}
-	h.closeStreams()
-	if err := <-done; err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, fakeconn.ErrClosed) {
-		t.Fatalf("RecordV2 err = %v", err)
-	}
-	drain()
-	if !sawWaitingWithHold {
-		t.Fatal("expected to observe ClientStream.Waiting() with non-zero HeldFrom during overlapSettleWindow")
-	}
-	if w := checkWrong(emitted); len(w) > 0 {
-		t.Fatalf("recorded %d wrong mock(s); first: %s", len(w), w[0])
-	}
-	if got := queryMocks(emitted); got != 1 {
-		t.Fatalf("queryMocks = %d, want 1", got)
-	}
-	if got := h.sess.ClientStream.HeldFrom(); !got.IsZero() {
-		t.Fatalf("HeldFrom after return = %v, want zero", got)
-	}
-}
-
 // TestRecordV2_UnsupportedCommandUnderOverlapStopsOnceWithoutFlushing verifies
 // that a secondary response failure path (an unsupported 0x05 command) while
 // overlapHold is active discards the held chain and stops cleanly exactly once
@@ -1330,11 +1232,14 @@ func TestRecordV2_SustainedPipeliningZeroLoss(t *testing.T) {
 					t.Parallel()
 					xs, checkWrong := selectOnlyTraffic(t, n)
 					client, server := buildSlidingPipelineChunks(xs, 2)
-					var configure func(*supervisor.Session)
 					if producer == "byte-offset" {
 						client, server = renumberByteOffset(client, server, nil)
-					} else {
-						configure = func(s *supervisor.Session) { s.MarkLosslessRelay() }
+					}
+					configure := func(s *supervisor.Session) {
+						s.Order = queuedOrder(t, client)
+						if producer == "relay" {
+							s.MarkLosslessRelay()
+						}
 					}
 					dl := time.Minute
 					if !closeAtEnd {
@@ -1360,17 +1265,23 @@ func TestRecordV2_SustainedPipeliningZeroLoss(t *testing.T) {
 }
 
 // testStreamOrder models a capture producer implementing supervisor.Session.Order
-// (StreamedBefore) for deterministic ordering tests.
+// (StreamedBefore) for deterministic ordering tests. It captured plan, and
+// follows how much of it has gone on each stream by position: two client chunks
+// can share a number (commands sent with no answer between them, numbered by
+// the server's bytes).
 type testStreamOrder struct {
 	mu      sync.Mutex
-	plan    []fakeconn.Chunk
-	on      map[uint32]bool
+	plan    [2][]fakeconn.Chunk // each direction's chunks not on its stream yet
 	put     [2]int64
 	changed chan struct{}
 }
 
 func newTestStreamOrder(plan []fakeconn.Chunk) *testStreamOrder {
-	return &testStreamOrder{plan: plan, on: map[uint32]bool{}, changed: make(chan struct{})}
+	o := &testStreamOrder{changed: make(chan struct{})}
+	for _, c := range plan {
+		o.plan[c.Dir] = append(o.plan[c.Dir], c)
+	}
+	return o
 }
 
 func (o *testStreamOrder) StreamedBefore(dir fakeconn.Direction, seq uint32) (int64, bool, <-chan struct{}) {
@@ -1379,36 +1290,64 @@ func (o *testStreamOrder) StreamedBefore(dir fakeconn.Direction, seq uint32) (in
 	if seq == 0 {
 		return 0, false, o.changed
 	}
-	for _, c := range o.plan {
-		if c.Dir == dir && c.CapturedBefore(seq) && !o.on[c.ConnSeq] {
+	for _, c := range o.plan[dir] {
+		if c.CapturedBefore(seq) {
 			return 0, false, o.changed
 		}
 	}
-	idx := 0
-	if dir == fakeconn.FromDest {
-		idx = 1
-	}
-	return o.put[idx], true, nil
+	return o.put[dir], true, nil
+}
+
+// queued says c, the next chunk of its direction, is the stream's: the producer
+// has nothing left to do for it.
+func (o *testStreamOrder) queued(c fakeconn.Chunk) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.plan[c.Dir] = o.plan[c.Dir][1:]
+	o.put[c.Dir] += int64(len(c.Bytes))
+	close(o.changed)
+	o.changed = make(chan struct{})
 }
 
 func (o *testStreamOrder) putOn(ch chan<- fakeconn.Chunk, c fakeconn.Chunk) {
 	ch <- c
-	o.mu.Lock()
-	o.on[c.ConnSeq] = true
-	idx := 0
-	if c.Dir == fakeconn.FromDest {
-		idx = 1
+	o.queued(c)
+}
+
+// queuedOrder is the Session.Order of a producer that has captured all of
+// client, after recordChunks' handshake, and queued it for the stream. It
+// refuses number 1, as a producer does that numbers chunks by the server's byte
+// count and gives 1 to the one whose count it cannot tell from no number.
+func queuedOrder(t *testing.T, client []fakeconn.Chunk) func(fakeconn.Direction, uint32) (int64, bool, <-chan struct{}) {
+	end := int64(len(cannedHandshakeResponse41(t, 1, false)))
+	for _, c := range client {
+		end += int64(len(c.Bytes))
 	}
-	o.put[idx] += int64(len(c.Bytes))
-	close(o.changed)
-	o.changed = make(chan struct{})
-	o.mu.Unlock()
+	return func(_ fakeconn.Direction, seq uint32) (int64, bool, <-chan struct{}) {
+		return end, seq != 1, nil
+	}
+}
+
+// orderIf configures a session with queuedOrder when ordered, and otherwise
+// leaves it with a producer that cannot say its order.
+func orderIf(t *testing.T, ordered bool, client []fakeconn.Chunk) func(*supervisor.Session) {
+	return func(s *supervisor.Session) {
+		if ordered {
+			s.Order = queuedOrder(t, client)
+		}
+	}
+}
+
+// recordWithOrder is recordChunks for a producer orderIf configures.
+func recordWithOrder(t *testing.T, ordered bool, client, server []fakeconn.Chunk, closeAtEnd bool, deadline time.Duration) recording {
+	t.Helper()
+	return recordPushedWithSessionOpt(t, client, server, closeAtEnd, deadline, true, nil, nil, "", orderIf(t, ordered, client))
 }
 
 // TestRecordV2_WholeResponseDropped_DelayedClientOrderProducer proves that when
-// Session.Order (StreamedBefore) is wired, a client command arriving long after
-// overlapSettleWindow (up to 500ms) behind the shifted response is still caught
-// deterministically with zero wrong mocks.
+// Session.Order (StreamedBefore) is wired, a client command arriving up to 500ms
+// behind the shifted response is still caught deterministically with zero wrong
+// mocks.
 func TestRecordV2_WholeResponseDropped_DelayedClientOrderProducer(t *testing.T) {
 	t.Parallel()
 	for _, d := range []time.Duration{5 * time.Millisecond, 30 * time.Millisecond, 45 * time.Millisecond, 60 * time.Millisecond, 120 * time.Millisecond, 500 * time.Millisecond} {
@@ -1622,7 +1561,7 @@ func TestRecordV2_OverlapHold_ContextCancelNotFramingFault(t *testing.T) {
 			xs[1].reply = nil
 			client, server := onTheWire(xs, 16384)
 
-			core, logs := observer.New(zapcore.WarnLevel)
+			core, logs := observer.New(zapcore.DebugLevel)
 			logger := zap.New(core)
 			h := newV2Harness(t)
 			h.logger, h.sess.Logger = logger, logger
@@ -1836,11 +1775,14 @@ func TestRecordV2_SustainedPipelining_IndependentOfNodeHookLoss(t *testing.T) {
 							t.Parallel()
 							xs, checkWrong := selectOnlyTraffic(t, n)
 							client, server := buildSlidingPipelineChunks(xs, w)
-							var configure func(*supervisor.Session)
 							if producer == "byte-offset" {
 								client, server = renumberByteOffset(client, server, nil)
-							} else {
-								configure = func(s *supervisor.Session) { s.MarkLosslessRelay() }
+							}
+							configure := func(s *supervisor.Session) {
+								s.Order = queuedOrder(t, client)
+								if producer == "relay" {
+									s.MarkLosslessRelay()
+								}
 							}
 							dl := time.Minute
 							if !closeAtEnd {
@@ -1876,27 +1818,28 @@ func TestRecordV2_WholeResponseDropped_LongShiftWithByteGapStopsUnderFlatCounter
 	for _, n := range []int{maxOverlapHold + 15, 300} {
 		for _, closeAtEnd := range []bool{false, true} {
 			for _, ctr := range makeHookLossCounterCases() {
-				n, closeAtEnd, ctr := n, closeAtEnd, ctr
-				t.Run(fmt.Sprintf("n=%d/close=%v/%s", n, closeAtEnd, ctr.name), func(t *testing.T) {
-					t.Parallel()
-					xs, checkWrong := selectOnlyTraffic(t, n)
-					client, server := onTheWire(xs, 16384)
-					client, server = renumberByteOffset(client, server, map[int]bool{2: true})
-					rec := recordPushedWithHookLossOpt(t, client, server, closeAtEnd, 15*time.Second, true, ctr.hookLoss, ctr.baseline, "")
-					if !rec.returned {
-						t.Fatalf("RecordV2 did not stop at maxOverlapHold")
-					}
-					if wErr := checkWrong(rec.mocks); len(wErr) > 0 {
-						t.Fatalf("recorded %d wrong mock(s); first: %s", len(wErr), wErr[0])
-					}
-					requireWholeDropStopped(t, rec)
-					if !strings.Contains(rec.err.Error(), "per-connection capture loss") {
-						t.Fatalf("err = %v, want per-connection capture loss cause", rec.err)
-					}
-					if got := queryMocks(rec.mocks); got != 2 {
-						t.Fatalf("queryMocks = %d, want 2", got)
-					}
-				})
+				for _, ordered := range []bool{false, true} {
+					t.Run(fmt.Sprintf("n=%d/close=%v/%s/order=%v", n, closeAtEnd, ctr.name, ordered), func(t *testing.T) {
+						t.Parallel()
+						xs, checkWrong := selectOnlyTraffic(t, n)
+						client, server := onTheWire(xs, 16384)
+						client, server = renumberByteOffset(client, server, map[int]bool{2: true})
+						rec := recordPushedWithSessionOpt(t, client, server, closeAtEnd, 15*time.Second, true, ctr.hookLoss, ctr.baseline, "", orderIf(t, ordered, client))
+						if !rec.returned {
+							t.Fatalf("RecordV2 did not stop at maxOverlapHold")
+						}
+						if wErr := checkWrong(rec.mocks); len(wErr) > 0 {
+							t.Fatalf("recorded %d wrong mock(s); first: %s", len(wErr), wErr[0])
+						}
+						requireWholeDropStopped(t, rec)
+						if !strings.Contains(rec.err.Error(), "per-connection capture loss") {
+							t.Fatalf("err = %v, want per-connection capture loss cause", rec.err)
+						}
+						if got := queryMocks(rec.mocks); got != 2 {
+							t.Fatalf("queryMocks = %d, want 2", got)
+						}
+					})
+				}
 			}
 		}
 	}
@@ -1911,24 +1854,25 @@ func TestRecordV2_WholeResponseDropped_LongShiftWithConnSeqHoleStopsUnderFlatCou
 	for _, n := range []int{maxOverlapHold + 15, 300} {
 		for _, closeAtEnd := range []bool{false, true} {
 			for _, ctr := range makeHookLossCounterCases() {
-				n, closeAtEnd, ctr := n, closeAtEnd, ctr
-				t.Run(fmt.Sprintf("n=%d/close=%v/%s", n, closeAtEnd, ctr.name), func(t *testing.T) {
-					t.Parallel()
-					xs, checkWrong := selectOnlyTraffic(t, n)
-					client, server := onTheWire(xs, 16384)
-					server = append(server[:2], server[3:]...)
-					rec := recordPushedWithHookLossOpt(t, client, server, closeAtEnd, 15*time.Second, true, ctr.hookLoss, ctr.baseline, "")
-					if !rec.returned {
-						t.Fatalf("RecordV2 did not stop at maxOverlapHold")
-					}
-					if wErr := checkWrong(rec.mocks); len(wErr) > 0 {
-						t.Fatalf("recorded %d wrong mock(s); first: %s", len(wErr), wErr[0])
-					}
-					requireWholeDropStopped(t, rec)
-					if got := queryMocks(rec.mocks); got != 2 {
-						t.Fatalf("queryMocks = %d, want 2", got)
-					}
-				})
+				for _, ordered := range []bool{false, true} {
+					t.Run(fmt.Sprintf("n=%d/close=%v/%s/order=%v", n, closeAtEnd, ctr.name, ordered), func(t *testing.T) {
+						t.Parallel()
+						xs, checkWrong := selectOnlyTraffic(t, n)
+						client, server := onTheWire(xs, 16384)
+						server = append(server[:2], server[3:]...)
+						rec := recordPushedWithSessionOpt(t, client, server, closeAtEnd, 15*time.Second, true, ctr.hookLoss, ctr.baseline, "", orderIf(t, ordered, client))
+						if !rec.returned {
+							t.Fatalf("RecordV2 did not stop at maxOverlapHold")
+						}
+						if wErr := checkWrong(rec.mocks); len(wErr) > 0 {
+							t.Fatalf("recorded %d wrong mock(s); first: %s", len(wErr), wErr[0])
+						}
+						requireWholeDropStopped(t, rec)
+						if got := queryMocks(rec.mocks); got != 2 {
+							t.Fatalf("queryMocks = %d, want 2", got)
+						}
+					})
+				}
 			}
 		}
 	}
@@ -1941,19 +1885,24 @@ func TestRecordV2_UnknownProvenancePipelineFailsClosedAtCap(t *testing.T) {
 	t.Parallel()
 	xs, checkWrong := selectOnlyTraffic(t, maxOverlapHold+15)
 	client, server := buildSlidingPipelineChunks(xs, 2)
-	rec := recordChunks(t, client, server, false, 15*time.Second)
-	if !rec.returned {
-		t.Fatalf("RecordV2 did not stop at maxOverlapHold on unknown-provenance stream")
-	}
-	if w := checkWrong(rec.mocks); len(w) > 0 {
-		t.Fatalf("recorded %d wrong mock(s); first: %s", len(w), w[0])
-	}
-	requireWholeDropStopped(t, rec)
-	if !strings.Contains(rec.err.Error(), "capture could not be proven lossless") {
-		t.Fatalf("err = %v, want capture could not be proven lossless cause", rec.err)
-	}
-	if got := queryMocks(rec.mocks); got != 0 {
-		t.Fatalf("queryMocks = %d, want 0", got)
+	for _, ordered := range []bool{false, true} {
+		t.Run(fmt.Sprintf("order=%v", ordered), func(t *testing.T) {
+			t.Parallel()
+			rec := recordWithOrder(t, ordered, client, server, false, 15*time.Second)
+			if !rec.returned {
+				t.Fatalf("RecordV2 did not stop at maxOverlapHold on unknown-provenance stream")
+			}
+			if w := checkWrong(rec.mocks); len(w) > 0 {
+				t.Fatalf("recorded %d wrong mock(s); first: %s", len(w), w[0])
+			}
+			requireWholeDropStopped(t, rec)
+			if !strings.Contains(rec.err.Error(), "capture could not be proven lossless") {
+				t.Fatalf("err = %v, want capture could not be proven lossless cause", rec.err)
+			}
+			if got := queryMocks(rec.mocks); got != 0 {
+				t.Fatalf("queryMocks = %d, want 0", got)
+			}
+		})
 	}
 }
 
@@ -1966,67 +1915,75 @@ func TestRecordV2_TwoConnections_IsolatedLossAndHealthyPipeline(t *testing.T) {
 	t.Parallel()
 	for _, producer := range []string{"relay", "byte-offset"} {
 		for _, ctr := range makeHookLossCounterCases() {
-			producer, ctr := producer, ctr
-			t.Run(fmt.Sprintf("%s/%s", producer, ctr.name), func(t *testing.T) {
-				t.Parallel()
-				xsX, checkX := selectOnlyTraffic(t, 300)
-				var cX, sX []fakeconn.Chunk
-				var cfgX, cfgY func(*supervisor.Session)
-				if producer == "byte-offset" {
-					cX, sX = onTheWire(xsX, 16384)
-					cX, sX = renumberByteOffset(cX, sX, map[int]bool{2: true})
-				} else {
-					xsX[2].reply = nil
-					cX, sX = onTheWire(xsX, 16384)
-					cfgX = func(s *supervisor.Session) {
-						s.MarkLosslessRelay()
-						s.MarkCaptureLoss()
+			for _, ordered := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/order=%v", producer, ctr.name, ordered), func(t *testing.T) {
+					t.Parallel()
+					xsX, checkX := selectOnlyTraffic(t, 300)
+					var cX, sX []fakeconn.Chunk
+					if producer == "byte-offset" {
+						cX, sX = onTheWire(xsX, 16384)
+						cX, sX = renumberByteOffset(cX, sX, map[int]bool{2: true})
+					} else {
+						xsX[2].reply = nil
+						cX, sX = onTheWire(xsX, 16384)
 					}
-					cfgY = func(s *supervisor.Session) { s.MarkLosslessRelay() }
-				}
-				xsY, checkY := selectOnlyTraffic(t, 200)
-				cY, sY := buildSlidingPipelineChunks(xsY, 3)
-				if producer == "byte-offset" {
-					cY, sY = renumberByteOffset(cY, sY, nil)
-				}
-				var recX, recY recording
-				var wg sync.WaitGroup
-				wg.Add(2)
-				go func() {
-					defer wg.Done()
-					recX = recordPushedWithSessionOpt(t, cX, sX, false, 15*time.Second, true, ctr.hookLoss, ctr.baseline, "", cfgX)
-				}()
-				go func() {
-					defer wg.Done()
-					recY = recordPushedWithSessionOpt(t, cY, sY, true, time.Minute, true, ctr.hookLoss, ctr.baseline, "", cfgY)
-				}()
-				wg.Wait()
-				if !recX.returned {
-					t.Fatalf("conn X did not stop at maxOverlapHold")
-				}
-				if w := checkX(recX.mocks); len(w) > 0 {
-					t.Fatalf("conn X recorded %d wrong mock(s); first: %s", len(w), w[0])
-				}
-				requireWholeDropStopped(t, recX)
-				if !strings.Contains(recX.err.Error(), "per-connection capture loss") {
-					t.Fatalf("conn X err = %v, want per-connection capture loss cause", recX.err)
-				}
-				if got := queryMocks(recX.mocks); got != 2 {
-					t.Fatalf("conn X queryMocks = %d, want 2", got)
-				}
-				if recY.err != nil {
-					t.Fatalf("conn Y err = %v, want nil", recY.err)
-				}
-				if w := checkY(recY.mocks); len(w) > 0 {
-					t.Fatalf("conn Y recorded %d wrong mock(s); first: %s", len(w), w[0])
-				}
-				if recY.stops != 0 {
-					t.Fatalf("conn Y stops = %d, want 0", recY.stops)
-				}
-				if got := queryMocks(recY.mocks); got != 200 {
-					t.Fatalf("conn Y queryMocks = %d, want 200", got)
-				}
-			})
+					xsY, checkY := selectOnlyTraffic(t, 200)
+					cY, sY := buildSlidingPipelineChunks(xsY, 3)
+					if producer == "byte-offset" {
+						cY, sY = renumberByteOffset(cY, sY, nil)
+					}
+					cfgX := func(s *supervisor.Session) {
+						orderIf(t, ordered, cX)(s)
+						if producer == "relay" {
+							s.MarkLosslessRelay()
+							s.MarkCaptureLoss()
+						}
+					}
+					cfgY := func(s *supervisor.Session) {
+						orderIf(t, ordered, cY)(s)
+						if producer == "relay" {
+							s.MarkLosslessRelay()
+						}
+					}
+					var recX, recY recording
+					var wg sync.WaitGroup
+					wg.Add(2)
+					go func() {
+						defer wg.Done()
+						recX = recordPushedWithSessionOpt(t, cX, sX, false, 15*time.Second, true, ctr.hookLoss, ctr.baseline, "", cfgX)
+					}()
+					go func() {
+						defer wg.Done()
+						recY = recordPushedWithSessionOpt(t, cY, sY, true, time.Minute, true, ctr.hookLoss, ctr.baseline, "", cfgY)
+					}()
+					wg.Wait()
+					if !recX.returned {
+						t.Fatalf("conn X did not stop at maxOverlapHold")
+					}
+					if w := checkX(recX.mocks); len(w) > 0 {
+						t.Fatalf("conn X recorded %d wrong mock(s); first: %s", len(w), w[0])
+					}
+					requireWholeDropStopped(t, recX)
+					if !strings.Contains(recX.err.Error(), "per-connection capture loss") {
+						t.Fatalf("conn X err = %v, want per-connection capture loss cause", recX.err)
+					}
+					if got := queryMocks(recX.mocks); got != 2 {
+						t.Fatalf("conn X queryMocks = %d, want 2", got)
+					}
+					if recY.err != nil {
+						t.Fatalf("conn Y err = %v, want nil", recY.err)
+					}
+					if w := checkY(recY.mocks); len(w) > 0 {
+						t.Fatalf("conn Y recorded %d wrong mock(s); first: %s", len(w), w[0])
+					}
+					if recY.stops != 0 {
+						t.Fatalf("conn Y stops = %d, want 0", recY.stops)
+					}
+					if got := queryMocks(recY.mocks); got != 200 {
+						t.Fatalf("conn Y queryMocks = %d, want 200", got)
+					}
+				})
+			}
 		}
 	}
 }
@@ -2457,7 +2414,7 @@ func TestRecordV2_ByteOffsetPipeline_MidPipelineZeroResetNoFalsePositive(t *test
 			if !closeAtEnd {
 				dl = 2 * time.Second
 			}
-			rec := recordChunks(t, c2, s2, closeAtEnd, dl)
+			rec := recordWithOrder(t, true, c2, s2, closeAtEnd, dl)
 			if closeAtEnd && rec.err != nil {
 				t.Fatalf("RecordV2 err = %v, want nil", rec.err)
 			}
@@ -2546,19 +2503,24 @@ func TestRecordV2_UnconfirmedByteOffsetStreamFailsClosedAtCap(t *testing.T) {
 			Bytes:   combinedReply,
 		},
 	}
-	rec := recordChunks(t, client, server, false, 15*time.Second)
-	if !rec.returned {
-		t.Fatalf("RecordV2 did not stop at maxOverlapHold on unconfirmed byte-offset stream")
-	}
-	if w := checkWrong(rec.mocks); len(w) > 0 {
-		t.Fatalf("recorded %d wrong mock(s); first: %s", len(w), w[0])
-	}
-	requireWholeDropStopped(t, rec)
-	if !strings.Contains(rec.err.Error(), "capture could not be proven lossless") {
-		t.Fatalf("err = %v, want capture could not be proven lossless cause", rec.err)
-	}
-	if got := queryMocks(rec.mocks); got != 0 {
-		t.Fatalf("queryMocks = %d, want 0", got)
+	for _, ordered := range []bool{false, true} {
+		t.Run(fmt.Sprintf("order=%v", ordered), func(t *testing.T) {
+			t.Parallel()
+			rec := recordWithOrder(t, ordered, client, server, false, 15*time.Second)
+			if !rec.returned {
+				t.Fatalf("RecordV2 did not stop at maxOverlapHold on unconfirmed byte-offset stream")
+			}
+			if w := checkWrong(rec.mocks); len(w) > 0 {
+				t.Fatalf("recorded %d wrong mock(s); first: %s", len(w), w[0])
+			}
+			requireWholeDropStopped(t, rec)
+			if !strings.Contains(rec.err.Error(), "capture could not be proven lossless") {
+				t.Fatalf("err = %v, want capture could not be proven lossless cause", rec.err)
+			}
+			if got := queryMocks(rec.mocks); got != 0 {
+				t.Fatalf("queryMocks = %d, want 0", got)
+			}
+		})
 	}
 }
 
@@ -2616,19 +2578,24 @@ func TestRecordV2_ByteOffsetOverLongGroupFailsClosedAtCap(t *testing.T) {
 			client = append(client, c)
 		}
 	}
-	rec := recordChunks(t, client, server, false, 15*time.Second)
-	if !rec.returned {
-		t.Fatalf("RecordV2 did not stop at maxOverlapHold after over-long dest group")
-	}
-	if w := checkWrong(rec.mocks); len(w) > 0 {
-		t.Fatalf("recorded %d wrong mock(s); first: %s", len(w), w[0])
-	}
-	requireWholeDropStopped(t, rec)
-	if !strings.Contains(rec.err.Error(), "capture could not be proven lossless") {
-		t.Fatalf("err = %v, want capture could not be proven lossless cause", rec.err)
-	}
-	if got := queryMocks(rec.mocks); got != prefix {
-		t.Fatalf("queryMocks = %d, want %d", got, prefix)
+	for _, ordered := range []bool{false, true} {
+		t.Run(fmt.Sprintf("order=%v", ordered), func(t *testing.T) {
+			t.Parallel()
+			rec := recordWithOrder(t, ordered, client, server, false, 15*time.Second)
+			if !rec.returned {
+				t.Fatalf("RecordV2 did not stop at maxOverlapHold after over-long dest group")
+			}
+			if w := checkWrong(rec.mocks); len(w) > 0 {
+				t.Fatalf("recorded %d wrong mock(s); first: %s", len(w), w[0])
+			}
+			requireWholeDropStopped(t, rec)
+			if !strings.Contains(rec.err.Error(), "capture could not be proven lossless") {
+				t.Fatalf("err = %v, want capture could not be proven lossless cause", rec.err)
+			}
+			if got := queryMocks(rec.mocks); got != prefix {
+				t.Fatalf("queryMocks = %d, want %d", got, prefix)
+			}
+		})
 	}
 }
 
@@ -2641,26 +2608,27 @@ func TestRecordV2_ByteOffsetPipeline_ZeroResetThenDropFailsClosed(t *testing.T) 
 	const n = 300
 	for _, w := range []int{2, 8} {
 		for _, ctr := range makeHookLossCounterCases() {
-			w, ctr := w, ctr
-			t.Run(fmt.Sprintf("w=%d/%s", w, ctr.name), func(t *testing.T) {
-				t.Parallel()
-				xs, checkWrong := selectOnlyTraffic(t, n)
-				client, server := buildSlidingPipelineChunks(xs, w)
-				c2, s2 := renumberByteOffset(client, server, map[int]bool{41: true})
-				// Response 40 (immediately before dropped response 41) carries ConnSeq=1.
-				s2[40].ConnSeq = 1
-				rec := recordPushedWithHookLossOpt(t, c2, s2, false, 15*time.Second, true, ctr.hookLoss, ctr.baseline, "")
-				if !rec.returned {
-					t.Fatalf("RecordV2 did not stop at maxOverlapHold after 0/1 reset followed by drop")
-				}
-				if wErr := checkWrong(rec.mocks); len(wErr) > 0 {
-					t.Fatalf("recorded %d wrong mock(s); first: %s", len(wErr), wErr[0])
-				}
-				requireWholeDropStopped(t, rec)
-				if !strings.Contains(rec.err.Error(), "without draining to equilibrium") || !strings.Contains(rec.err.Error(), "per-connection capture loss") {
-					t.Fatalf("err = %v, want overlap-cap stop with per-connection capture loss cause", rec.err)
-				}
-			})
+			for _, ordered := range []bool{false, true} {
+				t.Run(fmt.Sprintf("w=%d/%s/order=%v", w, ctr.name, ordered), func(t *testing.T) {
+					t.Parallel()
+					xs, checkWrong := selectOnlyTraffic(t, n)
+					client, server := buildSlidingPipelineChunks(xs, w)
+					c2, s2 := renumberByteOffset(client, server, map[int]bool{41: true})
+					// Response 40 (immediately before dropped response 41) carries ConnSeq=1.
+					s2[40].ConnSeq = 1
+					rec := recordPushedWithSessionOpt(t, c2, s2, false, 15*time.Second, true, ctr.hookLoss, ctr.baseline, "", orderIf(t, ordered, c2))
+					if !rec.returned {
+						t.Fatalf("RecordV2 did not stop at maxOverlapHold after 0/1 reset followed by drop")
+					}
+					if wErr := checkWrong(rec.mocks); len(wErr) > 0 {
+						t.Fatalf("recorded %d wrong mock(s); first: %s", len(wErr), wErr[0])
+					}
+					requireWholeDropStopped(t, rec)
+					if !strings.Contains(rec.err.Error(), "without draining to equilibrium") || !strings.Contains(rec.err.Error(), "per-connection capture loss") {
+						t.Fatalf("err = %v, want overlap-cap stop with per-connection capture loss cause", rec.err)
+					}
+				})
+			}
 		}
 	}
 }
@@ -2729,16 +2697,21 @@ func TestRecordV2_ByteOffsetPipeline_ZeroResetUnconfirmedAtCapFailsClosed(t *tes
 			c2 = append(c2, c)
 		}
 	}
-	rec := recordChunks(t, c2, s2, false, 15*time.Second)
-	if !rec.returned {
-		t.Fatalf("RecordV2 did not stop at maxOverlapHold while byte-offset mode was unconfirmed after 0/1 reset")
-	}
-	if wErr := checkWrong(rec.mocks); len(wErr) > 0 {
-		t.Fatalf("recorded %d wrong mock(s); first: %s", len(wErr), wErr[0])
-	}
-	requireWholeDropStopped(t, rec)
-	if !strings.Contains(rec.err.Error(), "capture could not be proven lossless") {
-		t.Fatalf("err = %v, want capture could not be proven lossless cause", rec.err)
+	for _, ordered := range []bool{false, true} {
+		t.Run(fmt.Sprintf("order=%v", ordered), func(t *testing.T) {
+			t.Parallel()
+			rec := recordWithOrder(t, ordered, c2, s2, false, 15*time.Second)
+			if !rec.returned {
+				t.Fatalf("RecordV2 did not stop at maxOverlapHold while byte-offset mode was unconfirmed after 0/1 reset")
+			}
+			if wErr := checkWrong(rec.mocks); len(wErr) > 0 {
+				t.Fatalf("recorded %d wrong mock(s); first: %s", len(wErr), wErr[0])
+			}
+			requireWholeDropStopped(t, rec)
+			if !strings.Contains(rec.err.Error(), "capture could not be proven lossless") {
+				t.Fatalf("err = %v, want capture could not be proven lossless cause", rec.err)
+			}
+		})
 	}
 }
 
@@ -2758,16 +2731,21 @@ func TestRecordV2_ByteOffsetPipeline_ShortGroupClosedByZeroResetFailsClosed(t *t
 	// advances.
 	c2, s2 := renumberByteOffset(client, server, map[int]bool{38: true})
 	s2[39].ConnSeq = 1
-	rec := recordChunks(t, c2, s2, false, 15*time.Second)
-	if !rec.returned {
-		t.Fatalf("RecordV2 did not stop at maxOverlapHold when short group was closed by 0/1 reset")
-	}
-	if wErr := checkWrong(rec.mocks); len(wErr) > 0 {
-		t.Fatalf("recorded %d wrong mock(s); first: %s", len(wErr), wErr[0])
-	}
-	requireWholeDropStopped(t, rec)
-	if !strings.Contains(rec.err.Error(), "without draining to equilibrium") || !strings.Contains(rec.err.Error(), "per-connection capture loss") {
-		t.Fatalf("err = %v, want overlap-cap stop with per-connection capture loss cause", rec.err)
+	for _, ordered := range []bool{false, true} {
+		t.Run(fmt.Sprintf("order=%v", ordered), func(t *testing.T) {
+			t.Parallel()
+			rec := recordWithOrder(t, ordered, c2, s2, false, 15*time.Second)
+			if !rec.returned {
+				t.Fatalf("RecordV2 did not stop at maxOverlapHold when short group was closed by 0/1 reset")
+			}
+			if wErr := checkWrong(rec.mocks); len(wErr) > 0 {
+				t.Fatalf("recorded %d wrong mock(s); first: %s", len(wErr), wErr[0])
+			}
+			requireWholeDropStopped(t, rec)
+			if !strings.Contains(rec.err.Error(), "without draining to equilibrium") || !strings.Contains(rec.err.Error(), "per-connection capture loss") {
+				t.Fatalf("err = %v, want overlap-cap stop with per-connection capture loss cause", rec.err)
+			}
+		})
 	}
 }
 
@@ -2782,7 +2760,7 @@ func TestOverlapHold_BatchEviction(t *testing.T) {
 	for i := 0; i < maxOverlapHold; i++ {
 		o.holdAnswered(h.sess, t0.Add(time.Duration(i)*time.Millisecond), uint32(10+i), 1024, func() { emitted++ })
 	}
-	o.evictToCap(h.sess)
+	o.evictToCap(h.sess, 0)
 	wantEvicted := maxOverlapHold - overlapEvictTargetCount
 	if emitted != wantEvicted || o.answeredCount != overlapEvictTargetCount {
 		t.Fatalf("after batch evict: emitted=%d remaining=%d, want %d/%d", emitted, o.answeredCount, wantEvicted, overlapEvictTargetCount)
@@ -2810,7 +2788,7 @@ func TestOverlapHold_EvictStopsAtPendingPrepare(t *testing.T) {
 			order = append(order, fmt.Sprintf("after-%d", idx))
 		})
 	}
-	o.evictToCap(h.sess)
+	o.evictToCap(h.sess, 0)
 	// Only "first" may have been evicted; the pendingPrepare slot must stop eviction.
 	if len(order) != 1 || order[0] != "first" {
 		t.Fatalf("evicted order = %v, want only [first] before pendingPrepare", order)
@@ -2871,16 +2849,16 @@ func TestClientHasCommandBefore_OrderDeliveredBetweenPeekAndCheck(t *testing.T) 
 		}
 		return int64(len(payload)), true, nil
 	}
-	// Pass settle=0 so only the Session.Order re-peek path can observe the chunk.
-	if !clientHasCommandBefore(h.sess, 20, 0) {
-		t.Fatal("clientHasCommandBefore returned false when chunk landed between initial peek and Order ok")
+	if got, err := clientHasCommandBefore(h.sess, newConnLossTracker(), 20); got != clientBefore || err != nil {
+		t.Fatalf("clientHasCommandBefore = %v, %v when the chunk landed between initial peek and Order ok, want clientBefore", got, err)
 	}
 }
 
 // TestRecordV2_OverlapHold_ClientDeadlineDoesNotFlushHeldChain verifies that
 // when ClientStream fails with a read deadline / cancellation while an overlap
-// chain is held, the held chain is discarded rather than flushed (only clean
-// io.EOF / fakeconn.ErrClosed may flush held exchanges at client stream end).
+// chain is held, the held chain is discarded rather than flushed. Held exchanges
+// are flushed at the client stream's end only where it proves that no command is
+// missing: at io.EOF, or where the producer's order says so.
 func TestRecordV2_OverlapHold_ClientDeadlineDoesNotFlushHeldChain(t *testing.T) {
 	t.Parallel()
 	xs, _ := selectOnlyTraffic(t, 2)

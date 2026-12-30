@@ -189,7 +189,7 @@ func TestStrictNoiseMissNamesAFieldOnOneSideByItsSide(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHTTP()
-			db := searchRecordings(t, h, tc.learned, tc.recorded)
+			db := &exactMatchingMockReplayDb{mockMemDb: searchRecordings(t, h, tc.learned, tc.recorded), armed: false}
 			got := serveReportedWith(t, h, db, models.OutgoingOptions{MockNoiseStrict: true}, searchCall(tc.call))
 			m := got.strictMisses()
 			if len(m) != 1 {

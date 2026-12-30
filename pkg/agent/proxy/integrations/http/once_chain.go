@@ -48,13 +48,41 @@ func (h *HTTP) chainNext(ctx context.Context, input *req, db integrations.MockMe
 		return nil, nil
 	}
 	m := pool[i]
-	if hasVariables(m) || len(strictDiff(ctx, input, liveDestination(ctx, input), m, n)) != 0 {
+	live := liveDestination(ctx, input)
+	if hasVariables(m) || !strictFitsMock(ctx, input, live, m, n) {
 		return nil, nil
+	}
+	livePairs := integrations.HeaderPreferencePairsFor(db)
+	if livePairs != nil && isLoginHeaderTakenByOther(input, live, m, livePairs, n) {
+		return nil, nil
+	}
+	var rollbackLogin func()
+	if livePairs != nil {
+		scope := live.host
+		if scope == "" {
+			scope = liveHost(input)
+		}
+		if diffs := loginHeaderDiffsFor(input, m, n); len(diffs) > 0 {
+			if !livePairs.AllPaired(scope, diffs) {
+				// Only an already-established fixed pair (or an exact token,
+				// len(diffs)==0 above) may short-circuit through once_chain;
+				// unbound or conflicting tokens must fall through to full-pool
+				// ranking so a shared keep-alive connection never steals an
+				// exact match in the pool.
+				return nil, nil
+			}
+		}
+		if exactHdrs := exactLoginHeadersFor(input, m, n); len(exactHdrs) > 0 {
+			rollbackLogin = livePairs.RecordExact(scope, exactHdrs)
+		}
 	}
 	// Consumed as the strict pass consumes what it picked (strictIndexed):
 	// the store tells whose the recording is.
 	served, claimed, err := h.claim(context.WithValue(ctx, ownedKey{}, openTestOwner(db, perTest)), m, db, nil, nil)
 	if !claimed {
+		if rollbackLogin != nil {
+			rollbackLogin()
+		}
 		return nil, err
 	}
 	if n.absent != nil {
@@ -69,6 +97,7 @@ func (h *HTTP) chainNext(ctx context.Context, input *req, db integrations.MockMe
 			n.absentNames.RecordExcusedAbsentHeaderNames(m, exc)
 		}
 	}
+	recordHTTPMarkedBodyFieldDiffs(db, input, served, n)
 	h.Logger.Info("a once series' chain answered a call: this connection made the series' earlier calls, so the series' next recording answered it ahead of any other recording of the call, the open test's own included",
 		zap.String("series", c.series), zap.String("mock", m.Name), zap.String("call", c.call), utils.PathTagField(c.tag), zap.Bool("the open test recorded this call too", owned()))
 	return served, nil

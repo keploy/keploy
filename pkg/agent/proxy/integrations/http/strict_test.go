@@ -39,37 +39,28 @@ func matchOnce(t *testing.T, ctx context.Context, input *req, mocks ...*models.M
 	return stub, nil
 }
 
-// Under the switch a recorded request answers only a request to the same
-// authority: the same path on another host is another dependency. Without
-// the switch the host is not compared, as before.
+// Under the host-first rule, same host always wins first (case-insensitively),
+// and when no recording exists for the live host in HTTP/1, another host's
+// recording serves with a notice.
 func TestStrictMatchesOnlyARequestToTheRecordedHost(t *testing.T) {
 	a := onHost("on-a", "/v1/items", "a.example")
 	b := onHost("on-b", "/v1/items", "B.example") // the authority is compared case-insensitively
 
-	t.Setenv("KEPLOY_PROVEN", "1")
-	if got, _ := matchOnce(t, context.Background(), getTo("/v1/items", "b.example"), a, b); got == nil || got.Name != "on-b" {
-		t.Fatalf("served %v, want on-b", got)
-	}
-	got, diag := matchOnce(t, context.Background(), getTo("/v1/items", "c.example"), a, b)
-	if got != nil {
-		t.Fatalf("a request to c.example was served %s", got.Name)
-	}
-	if diag == nil || diag.phase != models.MatchPhaseSchema {
-		t.Fatalf("diag = %+v, want the schema phase", diag)
-	}
-	if diag.live == nil || diag.live.host != "c.example" {
-		t.Fatalf("the miss does not name where the call went: %+v", diag.live)
-	}
-
-	t.Setenv("KEPLOY_PROVEN", "")
-	if got, _ := matchOnce(t, context.Background(), getTo("/v1/items", "c.example"), a, b); got == nil || got.Name != "on-a" {
-		t.Fatalf("without the switch served %v, want on-a (the host is not compared)", got)
+	for _, mode := range []string{"", "1"} {
+		t.Setenv("KEPLOY_PROVEN", mode)
+		if got, _ := matchOnce(t, context.Background(), getTo("/v1/items", "b.example"), a, b); got == nil || got.Name != "on-b" {
+			t.Fatalf("mode=%q: served %v, want on-b", mode, got)
+		}
+		if got, _ := matchOnce(t, context.Background(), getTo("/v1/items", "c.example"), a, b); got == nil || got.Name != "on-a" {
+			t.Fatalf("mode=%q: fallback when c.example absent served %v, want on-a", mode, got)
+		}
 	}
 }
 
 // A recording that names no container instance (made without the switch, or
-// with the first key format, whose number could swap) is compared by its
-// authority, whatever key it carries.
+// with the first key format, whose number could swap) is ranked by its
+// authority, whatever key it carries: under the host-first rule, same authority
+// wins first and another port serves when no same-authority recording exists.
 func TestStrictComparesALegacyKeyedRecordingByAuthority(t *testing.T) {
 	t.Setenv("KEPLOY_PROVEN", "1")
 	keyed := func(m *models.Mock, key string) *models.Mock {
@@ -77,8 +68,12 @@ func TestStrictComparesALegacyKeyedRecordingByAuthority(t *testing.T) {
 		return m
 	}
 	rec := keyed(onHost("ls", "/queue", "localhost:49153"), "container:localstack/localstack:3.8:4566#1")
-	if got, _ := matchOnce(t, context.Background(), getTo("/queue", "localhost:50001"), rec); got != nil {
-		t.Fatalf("a recording on another published port was served: %s", got.Name)
+	sameAuth := keyed(onHost("ls-same", "/queue", "localhost:50001"), "container:localstack/localstack:3.8:4566#1")
+	if got, _ := matchOnce(t, context.Background(), getTo("/queue", "localhost:50001"), rec, sameAuth); got == nil || got.Name != "ls-same" {
+		t.Fatalf("same-authority ranking: served %v, want ls-same", got)
+	}
+	if got, _ := matchOnce(t, context.Background(), getTo("/queue", "localhost:50001"), rec); got == nil || got.Name != "ls" {
+		t.Fatalf("fallback to another port when same-authority absent: served %v, want ls", got)
 	}
 	other := keyed(onHost("other", "/queue", "localhost:49153"), "container:postgres:16:5432#2")
 	if got, _ := matchOnce(t, context.Background(), getTo("/queue", "localhost:49153"), other); got == nil {
@@ -86,16 +81,17 @@ func TestStrictComparesALegacyKeyedRecordingByAuthority(t *testing.T) {
 	}
 }
 
-// The miss report names the destination that differs, and diffs against a
-// recorded request to the live destination when there is one.
+// Under the host-first rule a call to another host serves when no same-host
+// recording exists; when a miss report is built against a recording on another
+// host it still names the differing host, and prefers a recording to the live
+// destination when one exists.
 func TestStrictMissReportNamesTheHost(t *testing.T) {
 	t.Setenv("KEPLOY_PROVEN", "1")
 	other := onHost("elsewhere", "/v1/items", "a.example")
-	got, diag := matchOnce(t, context.Background(), getTo("/v1/items", "c.example"), other)
-	if got != nil {
-		t.Fatalf("served %s", got.Name)
+	if got, _ := matchOnce(t, context.Background(), getTo("/v1/items", "c.example"), other); got == nil || got.Name != "elsewhere" {
+		t.Fatalf("fallback when same-host absent: served %v, want elsewhere", got)
 	}
-	diag.live = &destination{host: "c.example"}
+	diag := &matchDiag{phase: models.MatchPhaseSchema, candidates: 1, live: &destination{host: "c.example"}}
 	r := newHTTP().buildHTTPMismatchReport(context.Background(), makeReq("GET", "/v1/items"), nil, &mockMemDb{mocks: []*models.Mock{other}}, nil, nil, nil, diag)
 	found := false
 	for _, d := range r.FieldDiffs {
@@ -115,22 +111,23 @@ func TestStrictMissReportNamesTheHost(t *testing.T) {
 	}
 }
 
-// Under the switch no path segment or query value is relaxed for its shape:
-// /users/123 recorded does not answer /users/456. Without the switch the
-// auto-detected dynamic pass still answers it.
+// Under strict matching (both KEPLOY_PROVEN="" and KEPLOY_PROVEN=1) no path
+// segment or query value is relaxed by the legacy auto-dynamic pass; in
+// released lax mode (exact=false) the auto-detected dynamic pass answers it.
 func TestStrictDropsTheAutoDynamicPass(t *testing.T) {
 	path := onHost("user-123", "/users/123?since=1700000000000", "api.example")
 	path.Spec.HTTPReq.URLParams = map[string]string{"since": "1700000000000"}
 	live := getTo("/users/456", "api.example")
 	live.url.RawQuery = "since=1700000099999"
 
-	t.Setenv("KEPLOY_PROVEN", "")
-	if got, _ := matchOnce(t, context.Background(), live, path); got == nil {
-		t.Fatal("without the switch the auto-dynamic pass did not answer")
+	if got, _ := matchOnce(t, withExactMatching(context.Background(), false), live, path); got == nil {
+		t.Fatal("in released lax mode the auto-dynamic pass did not answer")
 	}
-	t.Setenv("KEPLOY_PROVEN", "1")
-	if got, _ := matchOnce(t, context.Background(), live, path); got != nil {
-		t.Fatalf("under the switch an id-shaped segment was relaxed: served %s", got.Name)
+	for _, mode := range []string{"", "1"} {
+		t.Setenv("KEPLOY_PROVEN", mode)
+		if got, _ := matchOnce(t, context.Background(), live, path); got != nil {
+			t.Fatalf("mode=%q: under strict matching an id-shaped segment was relaxed: served %s", mode, got.Name)
+		}
 	}
 }
 

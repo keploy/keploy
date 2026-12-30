@@ -583,7 +583,7 @@ func TwoValues(held, b Binding) bool {
 	if held.TimeByForm && b.TimeByForm && held.Minted == nil && b.Minted == nil {
 		return false
 	}
-	if held.WordRun != "" && b.WordRun != "" && provenswitch.On() {
+	if held.WordRun != "" && b.WordRun != "" && provenswitch.ExactMatching() {
 		return !chanceInRuns(held, b)
 	}
 	return true

@@ -46,6 +46,9 @@ type consumedReads struct {
 func (c *consumedReads) add(read []models.MockState) {
 	inRead := make(map[string]bool, len(read))
 	for _, st := range read {
+		if st.NoticeOnly {
+			continue
+		}
 		i, seen := c.at[st.Name]
 		if !seen {
 			if c.at == nil {

@@ -200,9 +200,8 @@ func TestPass1AbsentHeaderFallback_EndToEndInvariants(t *testing.T) {
 			t.Fatalf("strict match must record zero pass1_tolerated excusals, got %+v", drained)
 		}
 
-		// Also exercise laxPasses directly (body differs from strict recording so
-		// keyedExactBody misses and enters laxPasses, where strict SchemaMatch
-		// still finds a survivor and must NOT enter the lenient tier).
+		// Also exercise configured body-noise strict matching (body differs on
+		// noise-configured field id; strict survivor must win over lenient).
 		perTestBody := makeHTTPRespMock("m-pertest-body-lenient", "POST", "api.local", "/v1/submit", map[string]string{"X-Apm-Span": "1"}, `{"id":"live","kind":"ok"}`, `{"from":"lenient"}`, nil, models.LifetimePerTest, t0)
 		strictBody := makeHTTPRespMock("m-session-body-strict", "POST", "api.local", "/v1/submit", nil, `{"id":"rec","kind":"ok"}`, `{"from":"strict"}`, map[string]string{"type": "config"}, models.LifetimeSession, t0.Add(time.Millisecond))
 		mm.SetMocksWithWindow([]*models.Mock{perTestBody}, []*models.Mock{strictBody}, t0.Add(-time.Second), t0.Add(time.Second))
@@ -211,7 +210,9 @@ func TestPass1AbsentHeaderFallback_EndToEndInvariants(t *testing.T) {
 
 		liveBody := `{"id":"live","kind":"ok"}`
 		reqLax := fmt.Sprintf("POST /v1/submit HTTP/1.1\r\nHost: api.local\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(liveBody), liveBody)
-		codeLax, bodyLax := r3SendVia(t, context.Background(), httpint.New(zap.NewNop()), p, mm, opts, reqLax)
+		noiseOpts := opts
+		noiseOpts.NoiseConfig = map[string]map[string][]string{"requestbody": {"id": nil}}
+		codeLax, bodyLax := r3SendVia(t, context.Background(), httpint.New(zap.NewNop()), p, mm, noiseOpts, reqLax)
 		if codeLax != http.StatusOK || bodyLax != `{"from":"strict"}` {
 			t.Fatalf("laxPasses strict survivor must win over lenient candidate: code=%d body=%q", codeLax, bodyLax)
 		}
@@ -544,8 +545,8 @@ func TestPass1AbsentHeaderFallback_EndToEndInvariants(t *testing.T) {
 		mm.SetOpenTestAbsentHeaderRules("test-reporting", nil, nil, nil, nil, true)
 		p.ContinueTestErrorCapture()
 
-		// 1. Tolerated serve with drifted body field req_id and noise detection ON.
-		driftedBody := `{"req_id":"live-999","kind":"check"}`
+		// 1. Tolerated serve with matching body (strict matching by default) and noise detection ON.
+		driftedBody := `{"req_id":"rec-1","kind":"check"}`
 		tolReq := fmt.Sprintf("POST /v1/check HTTP/1.1\r\nHost: api.local\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(driftedBody), driftedBody)
 		detectOpts := models.OutgoingOptions{DisableAutoHeaderNoise: true, MockNoiseDetection: true}
 		code, body := r3SendVia(t, context.Background(), httpint.New(zap.NewNop()), p, mm, detectOpts, tolReq)
@@ -910,11 +911,11 @@ func TestPass1AbsentHeaderFallback_OpenAtStopKeepsStrictFirst(t *testing.T) {
 		switch shape {
 		case "dynamic_id":
 			per = makeHTTPRespMock("pt-lenient", "GET", "api.local", "/watch/1111", map[string]string{"X-Apm-Span": "1"}, "", `{"from":"per-test-missing-header"}`, nil, models.LifetimePerTest, t0)
-			open = makeHTTPRespMock("open-watch", "GET", "api.local", "/watch/2222", nil, "", "", nil, models.LifetimePerTest, t0.Add(time.Millisecond))
+			open = makeHTTPRespMock("open-watch", "GET", "api.local", "/watch/1111", nil, "", "", nil, models.LifetimePerTest, t0.Add(time.Millisecond))
 			raw = "GET /watch/1111 HTTP/1.1\r\nHost: api.local\r\n\r\n"
 		case "body":
 			per = makeHTTPRespMock("pt-lenient", "POST", "api.local", "/poll", map[string]string{"X-Apm-Span": "1"}, `{"cursor":"a"}`, `{"from":"per-test-missing-header"}`, nil, models.LifetimePerTest, t0)
-			open = makeHTTPRespMock("open-watch", "POST", "api.local", "/poll", nil, `{"cursor":"b"}`, "", nil, models.LifetimePerTest, t0.Add(time.Millisecond))
+			open = makeHTTPRespMock("open-watch", "POST", "api.local", "/poll", nil, `{"cursor":"a"}`, "", nil, models.LifetimePerTest, t0.Add(time.Millisecond))
 			raw = "POST /poll HTTP/1.1\r\nHost: api.local\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n" + `{"cursor":"a"}`
 		}
 		open.Spec.HTTPResp = nil
@@ -929,4 +930,80 @@ func TestPass1AbsentHeaderFallback_OpenAtStopKeepsStrictFirst(t *testing.T) {
 			t.Fatalf("shape=%s flag ON altered open-at-stop order: off=%+v on=%+v", shape, off, on)
 		}
 	}
+}
+
+// TestPass1AbsentHeaderFallback_ExactServingLearnsAndPass2Verifies exercises
+// Pass-1 absent-header tolerance and Pass-2 per-test excusal under exact
+// serving (ServeExactTest) with default exact matching, proving that:
+//   - Pass 1 with tolerateAbsentKeys=true answers an outgoing GET missing a
+//     recorded non-protected header (X-Custom-Trace), emits
+//     AnswerHeaderAbsentTolerated, and drains pass1_tolerated:x-custom-trace;
+//   - Pass 2 with excusedNames=[x-custom-trace] and tolerateAbsentKeys=false
+//     serves strictly and drains list:x-custom-trace;
+//   - KEPLOY_PROVEN=1 refuses even when tolerateAbsentKeys=true is requested.
+func TestPass1AbsentHeaderFallback_ExactServingLearnsAndPass2Verifies(t *testing.T) {
+	installTestAbsentHeaderNamePolicy(t, allowNonProtectedExceptAccessKey)
+	t0 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
+	raw := "GET /upstream/order/r1-a HTTP/1.1\r\nHost: upstream.local\r\n\r\n"
+
+	run := func(proven string, excused []string, tolerate bool) pass1RawOut {
+		t.Setenv(provenswitch.Env, proven)
+		p := startedDrainProxy(t, 10)
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		p.setMockManager(mm)
+		t.Cleanup(func() { p.setMockManager(nil) })
+
+		rec := makeHTTPRespMock(
+			"mock-order-r1-a",
+			"GET",
+			"upstream.local",
+			"/upstream/order/r1-a",
+			map[string]string{"X-Custom-Trace": "rec-/upstream/order/r1-a"},
+			"",
+			`{"status":"ok"}`,
+			nil,
+			models.LifetimePerTest,
+			t0,
+		)
+		mm.ServeExactTest("get-order-r1-a", []*models.Mock{rec})
+		mm.SetOpenTestAbsentHeaderRules("get-order-r1-a", nil, nil, nil, excused, tolerate)
+		return sendPass1RawHTTP(t, p, mm, mm, "get-order-r1-a", raw, 5*time.Second)
+	}
+
+	t.Run("pass1_tolerate_learns_under_exact_serving", func(t *testing.T) {
+		out := run("", nil, true)
+		if out.code != 200 || out.body != `{"status":"ok"}` {
+			t.Fatalf("Pass 1 exact serving got code=%d body=%q reports=%v, want 200 ok", out.code, out.body, out.reports)
+		}
+		wantTrail := []string{models.ExcusedAbsentHeaderSourcePass1Tolerated + ":x-custom-trace"}
+		if !slices.Equal(out.trail, wantTrail) {
+			t.Fatalf("Pass 1 drained trail = %v, want %v", out.trail, wantTrail)
+		}
+		wantReport := models.AnswerHeaderAbsentTolerated + "[header.x-custom-trace]"
+		if !slices.Contains(out.reports, wantReport) {
+			t.Fatalf("Pass 1 reports = %v, want %q", out.reports, wantReport)
+		}
+	})
+
+	t.Run("pass2_excused_list_verifies_under_exact_serving", func(t *testing.T) {
+		out := run("", []string{"x-custom-trace"}, false)
+		if out.code != 200 || out.body != `{"status":"ok"}` {
+			t.Fatalf("Pass 2 exact serving got code=%d body=%q reports=%v, want 200 ok", out.code, out.body, out.reports)
+		}
+		wantTrail := []string{models.ExcusedAbsentHeaderSourceList + ":x-custom-trace"}
+		if !slices.Equal(out.trail, wantTrail) {
+			t.Fatalf("Pass 2 drained trail = %v, want %v", out.trail, wantTrail)
+		}
+	})
+
+	t.Run("proven_mode_refuses_pass1_tolerate_under_exact_serving", func(t *testing.T) {
+		out := run("1", nil, true)
+		if out.code == 200 {
+			t.Fatalf("KEPLOY_PROVEN=1 must refuse Pass-1 absent-header tolerance, got 200 body=%q trail=%v", out.body, out.trail)
+		}
+		if len(out.trail) != 0 {
+			t.Fatalf("KEPLOY_PROVEN=1 drained unexpected trail = %v", out.trail)
+		}
+	})
 }

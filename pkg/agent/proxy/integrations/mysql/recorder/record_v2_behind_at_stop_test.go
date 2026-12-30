@@ -272,7 +272,13 @@ func TestRecordV2_PostTLS_APrepareHeldAsTheClientsReaderIsClosedIsSettled(t *tes
 	leftOut := &orphanSpans{}
 	j.h.sess.Orphans = leftOut
 	reply := prepareOK(false, [][]byte{def, def}, nil) // PREPARE_OK, 2 definitions, EOF
-	j.exchange(wrapPacket(append([]byte{mysql.COM_STMT_PREPARE}, "SELECT id FROM t WHERE a = ? AND b = ?"...), 0), reply)
+	command := wrapPacket(append([]byte{mysql.COM_STMT_PREPARE}, "SELECT id FROM t WHERE a = ? AND b = ?"...), 0)
+	j.exchange(command, reply)
+	// The producer says it had handed on all it captured: a closed reader alone
+	// does not prove that.
+	j.h.sess.Order = func(fakeconn.Direction, uint32) (int64, bool, <-chan struct{}) {
+		return int64(len(command)), true, nil
+	}
 	close(j.h.destCh)
 	_ = j.h.sess.ClientStream.Close() // its channel stays open
 	done := make(chan error, 1)

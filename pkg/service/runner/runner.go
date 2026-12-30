@@ -39,8 +39,9 @@ type Runner struct {
 	// tests in a set; replacing the pool between steps invalidates that
 	// progression and produces spurious mock-miss errors on reused
 	// connections (HikariCP, pgBouncer).
-	setupMu    sync.Mutex
-	currentSet *testSetSetup
+	setupMu                      sync.Mutex
+	currentSet                   *testSetSetup
+	strictWindowOptOutNoticeOnce sync.Once
 }
 
 // testSetSetup holds the cached per-test-set state so repeated RunTest
@@ -89,6 +90,9 @@ func (s *testSetSetup) mergeConsumed(mocks []models.MockState) {
 	s.consumedMu.Lock()
 	defer s.consumedMu.Unlock()
 	for _, m := range mocks {
+		if m.NoticeOnly {
+			continue
+		}
 		s.totalConsumed[m.Name] = m
 	}
 }
@@ -584,6 +588,8 @@ func (r *Runner) setupTestSet(parentCtx context.Context, testSetID string, backd
 	// startup-init traffic (HikariCP pool warm-up, driver handshakes)
 	// that lands before the first per-test RunTest narrows the
 	// window. Matches replay.go:1047 / 1156.
+	// Keep ExactMatching off during setupTestSet's startup-init warm-up window
+	// (no test is open yet; sendPerTestParams arms ExactMatching once tests run).
 	initialParams := models.MockFilterParams{
 		AfterTime:          models.BaseTime,
 		BeforeTime:         time.Now(),
@@ -591,6 +597,7 @@ func (r *Runner) setupTestSet(parentCtx context.Context, testSetID string, backd
 		UseMappingBased:    useMappingBased,
 		TotalConsumedMocks: map[string]models.MockState{},
 		StrictMockWindow:   r.strictMockWindow(),
+		ExactMatching:      false,
 	}
 	if err := r.instrumentation.UpdateMockParams(gCtx, initialParams); err != nil {
 		return nil, fmt.Errorf("failed to set initial mock filter params: %w", err)
@@ -614,14 +621,33 @@ func (r *Runner) setupTestSet(parentCtx context.Context, testSetID string, backd
 	}, nil
 }
 
-// strictMockWindow resolves the strict-window flag. cfg==nil
-// (embedders) follows the shipped default of true; the agent-side env
-// override KEPLOY_STRICT_MOCK_WINDOW=0 still wins.
+// strictMockWindow resolves the strict-window flag aligned with
+// config.StrictMockWindowOptedOut so explicit keploy.yml false or
+// KEPLOY_STRICT_MOCK_WINDOW=0 sends false while a nil/zero-valued Config{} or
+// KEPLOY_STRICT_MOCK_WINDOW=1 sends true.
 func (r *Runner) strictMockWindow() bool {
-	if r.config == nil {
-		return true
+	if r == nil {
+		return !config.StrictMockWindowOptedOut(nil)
 	}
-	return r.config.Test.StrictMockWindow
+	return !config.StrictMockWindowOptedOut(r.config)
+}
+
+func (r *Runner) warnStrictMockWindowOptOut() {
+	if r == nil || r.logger == nil {
+		return
+	}
+	r.strictWindowOptOutNoticeOnce.Do(func() {
+		envOff := config.StrictMockWindowEnvMode() == -1
+		ymlOff := r.config != nil && r.config.Test.StrictMockWindowExplicitOff
+		notice := "strictMockWindow is off in your keploy.yml, so Keploy matches this set as before. Remove the line to get exact matching."
+		switch {
+		case envOff && ymlOff:
+			notice = "strictMockWindow is off in your keploy.yml and KEPLOY_STRICT_MOCK_WINDOW=0 is set, so Keploy matches this set as before. Remove the line and unset the variable to get exact matching."
+		case envOff:
+			notice = "KEPLOY_STRICT_MOCK_WINDOW=0 is set, so Keploy matches this set as before. Unset it to get exact matching."
+		}
+		r.logger.Warn(notice)
+	})
 }
 
 // loadMocks returns the test set's per-test and session pools over the widest
@@ -814,13 +840,18 @@ func expectedEntriesForTest(setup *testSetSetup, testCaseName string) []MockRef 
 // the set so stateful matchers can advance sortOrder correctly across
 // steps — replay.go:2440-2447 does the same.
 func (r *Runner) sendPerTestParams(ctx context.Context, setup *testSetSetup, expected []string, tcReqTime, tcRespTime time.Time) error {
+	strict := r.strictMockWindow()
+	if !strict {
+		r.warnStrictMockWindowOptOut()
+	}
 	params := models.MockFilterParams{
 		AfterTime:          tcReqTime,
 		BeforeTime:         tcRespTime,
 		UseMappingBased:    setup.useMappingBased,
 		MockMapping:        expected,
 		TotalConsumedMocks: setup.snapshotConsumed(r.agentReadsConsumedPerTestOnly()),
-		StrictMockWindow:   r.strictMockWindow(),
+		StrictMockWindow:   strict,
+		ExactMatching:      provenswitch.ExactMatching() && strict,
 	}
 	return r.instrumentation.UpdateMockParams(ctx, params)
 }
@@ -899,7 +930,7 @@ func (r *Runner) checkMockMismatches(setup *testSetSetup, expected []MockRef, co
 
 	filteredConsumed := make([]MockRef, 0, len(consumed))
 	for _, s := range consumed {
-		if unasserted(s.Name, s.Kind) || isStartup(s.Name) {
+		if s.NoticeOnly || unasserted(s.Name, s.Kind) || isStartup(s.Name) {
 			continue
 		}
 		filteredConsumed = append(filteredConsumed, MockRef{

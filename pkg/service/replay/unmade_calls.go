@@ -44,6 +44,22 @@ func (tfs *TestFailureStore) SetUnmadeOutgoingCalls(testSetID, testID string, ro
 	tfs.unmadeCalls[key] = cp
 }
 
+// AppendUnmadeOutgoingCalls merges additional unmade outgoing-call rows into
+// (testSetID, testID) without overwriting existing rows recorded during the
+// per-test loop.
+func (tfs *TestFailureStore) AppendUnmadeOutgoingCalls(testSetID, testID string, rows []TestFailure) {
+	if tfs == nil || len(rows) == 0 {
+		return
+	}
+	key := [2]string{testSetID, testID}
+	tfs.mu.Lock()
+	defer tfs.mu.Unlock()
+	if tfs.unmadeCalls == nil {
+		tfs.unmadeCalls = make(map[[2]string][]TestFailure)
+	}
+	tfs.unmadeCalls[key] = append(tfs.unmadeCalls[key], rows...)
+}
+
 // GetUnmadeOutgoingCalls returns all recorded-but-unmade outgoing-call rows in
 // deterministic (TestSetID, TestID) order.
 func (tfs *TestFailureStore) GetUnmadeOutgoingCalls() []TestFailure {
@@ -228,7 +244,7 @@ func deriveRecordedWindowExpected(
 	if len(windowed) == 0 {
 		return nil
 	}
-	derived := models.DeriveWindowMappings(windows, windowed)
+	derived := models.DeriveWindowMappingsWith(windows, windowed, models.DeriveOptions{OmitFormattedTimestamps: true})
 	out := make(map[string][]models.MockEntry, len(derived.Tests))
 	for _, tc := range derived.Tests {
 		var unambiguous []models.MockEntry

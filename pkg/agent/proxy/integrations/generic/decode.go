@@ -3,12 +3,14 @@ package generic
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"strings"
 	"time"
+	"unicode/utf16"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
@@ -79,6 +81,8 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 		var carry [][]byte
 		var carryTimes []time.Time
 		connEOF := false
+		seenTDSConn := false
+		var amqpConfirmed map[uint16]bool
 		for {
 			start := nowFn()
 			var chunkTimes []time.Time
@@ -173,6 +177,13 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 						connEOF = true
 						break
 					}
+					if !hasCarry && len(buffer) > 0 &&
+						(isCompleteTDSFramedRequest(genericRequests) ||
+							(seenTDSConn && isTDSAttentionRequest(genericRequests)) ||
+							isCompleteSingleLineGenericRequest(genericRequests)) &&
+						unreadBytesFn(clientConn) == 0 {
+						break
+					}
 					if looked {
 						if readOn += len(buffer); int64(readOn) >= lookTotal+readOnLimit {
 							logger.Warn("a generic request's bytes never paused once its window had passed: the client wrote into the connection as fast as the proxy read it, so the request ends here, after the most the proxy reads past its window, and is matched as read",
@@ -252,6 +263,14 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 							continue
 						}
 					}
+					if timeout && !first.IsZero() && nowFn().Sub(first) < tdsIncompleteFrameTimeout && isIncompleteTDSFramedRequest(genericRequests) {
+						deadline = nowFn().Add(quietWindow)
+						if err := clientConn.SetReadDeadline(deadline); err != nil {
+							utils.LogError(logger, err, "failed to set the read deadline for the client conn")
+							return
+						}
+						continue
+					}
 					if timeout {
 						logger.Debug("the timeout for the client read in generic")
 						break
@@ -268,6 +287,28 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 				continue
 			}
 
+			if seenTDSConn && isTDSAttentionRequest(genericRequests) {
+				if _, wErr := clientConn.Write(buildTDSAttentionAckPacket()); wErr != nil {
+					if ctx.Err() != nil {
+						return
+					}
+					utils.LogError(logger, wErr, "failed to write TDS attention ack to client application")
+					return
+				}
+				if len(carry) == 0 {
+					release()
+					holding = false
+				}
+				genericRequests = [][]byte{}
+				if connEOF && len(carry) == 0 {
+					return
+				}
+				continue
+			}
+			if !seenTDSConn && (isCompleteTDSFramedRequest(genericRequests) || isTDSRefusableSQLOrRPC(genericRequests)) {
+				seenTDSConn = true
+			}
+
 			// The request's first read of the round, before the matcher or
 			// decision-point cut reads the store: a miss's lookup of an
 			// exchange made elsewhere is asked of it (notOwnedExchange).
@@ -277,17 +318,23 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 			// replay stages another set, the request sees nothing of it and
 			// misses saying so (and an unheld store fails closed).
 			db, _ := integrations.HoldToRound(mockDb, call)
+			// Freeze the outside-of-test + exact-matching decision ONCE on the
+			// held store for this exchange and hand it down to framing,
+			// matching, and mismatch reporting.
+			mode := resolveGenericCallMode(db)
 
 			// Single decision-point cut rule (evaluated after the read loop so
 			// reading adds zero per-chunk overhead relative to origin/main):
-			//   - Evidence: if a recorded request ended at lastEnd < L and the
-			//     remaining bytes [lastEnd:L) form an exact complete recording
-			//     (or chain of exact complete recordings), cut at lastEnd and
-			//     carry [lastEnd:L) with byte lastEnd's read timestamp.
-			//   - Otherwise keep all L bytes (identical to origin/main).
+			// - Evidence: if a recorded request ended at lastEnd < L and the
+			// remaining bytes [lastEnd:L) form an exact complete recording
+			// (or chain of exact complete recordings), cut at lastEnd and
+			// carry [lastEnd:L) with byte lastEnd's read timestamp.
+			// - Otherwise keep all L bytes (identical to origin/main).
 			total := totalBytes(genericRequests)
-			if b0, ok := chunkByteAt(genericRequests, 0); ok {
-				if primary := newPrefixTrackerFromDb(db); primary.hasShorterMatchingFirstByte(total, b0) {
+			if b0, ok := chunkByteAt(genericRequests, 0); ok &&
+				!isCompleteTDSFramedRequest(genericRequests) &&
+				!isCompleteSingleLineGenericRequest(genericRequests) {
+				if primary := newPrefixTrackerFromMode(db, mode); primary.hasShorterMatchingFirstByte(total, b0) {
 					for _, ch := range genericRequests {
 						primary.Feed(ch)
 						if primary.fed > 0 && len(primary.live) == 0 {
@@ -300,20 +347,27 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 					}
 				}
 			}
+			// Update per-connection AMQP confirm.select / channel.close state
+			// AFTER the decision-point cut so a pipelined channel.close in the
+			// carried tail (or at the end of this read) never clears
+			// confirmation for a publish sent before it.
+			mode.amqpConfirmed, amqpConfirmed = advanceAMQP091ConfirmedChannels(genericRequests, amqpConfirmed)
 			// An exchange one of the open test's own recordings is, byte for
 			// byte (extraCall's reading), answered or not, is read with the
 			// set's background hidden once the background is about to answer
-			// it: no pool or worker recording answers an exchange one more
-			// than the test recorded, which then misses as such, its
-			// background copy left unspent, even when two of them are made at
-			// once. An exchange the test's own recordings answer never asks.
+			// it for writes/unknown commands; recognized reads (including
+			// binary reads) allow equal start-up copies.
 			held := db
-			db = integrations.OwnRepeatRead(db, call, func() bool {
-				return findExactMatch(ownExchanges.Of(held, sentKey(genericRequests)), genericRequests, true) != -1
+			isWriteCall := !isGenericReadRequestWithDB(held, genericRequests)
+			db = integrations.OwnRepeatCall(db, call, isWriteCall, func() bool {
+				if findExactMatch(ownExchanges.Of(held, sentKey(genericRequests)), genericRequests, true) != -1 {
+					return true
+				}
+				return findExactMatch(ownMaskedExchanges.Of(held, 1), genericRequests, true) != -1
 			})
-			// bestMatchedIndx := 0
+			// bestMatchedIndx:= 0
 			// fuzzy match gives the index for the best matched generic mock
-			matched, genericResponses, err := fuzzyMatch(ctx, logger, genericRequests, db)
+			matched, genericResponses, err := fuzzyMatchWithMode(ctx, logger, genericRequests, db, mode)
 			if err != nil {
 				utils.LogError(logger, err, "error while matching generic mocks")
 			}
@@ -338,7 +392,7 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 				if n == 0 {
 					answered, _ = answeredExchanges(db)
 				}
-				report := buildGenericMismatchReport(ctx, genericRequests, db, answered)
+				report := buildGenericMismatchReportWithMode(ctx, genericRequests, db, answered, mode)
 				// The miss was decided where the request first read the
 				// round: whether that read found a staging is told from it.
 				integrations.StampMark(report, call)
@@ -374,7 +428,23 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 					zap.String("closest", report.ClosestMock),
 					zap.String("diff", report.Diff),
 					zap.Stringer("next_step", models.LazyMissLogNextStep(report)))
-				errCh <- models.NewMockMismatchError(fmt.Errorf("generic: %w", models.ErrNoMockMatched), report)
+				missErr := models.NewMockMismatchError(fmt.Errorf("generic: %w", models.ErrNoMockMatched), report)
+				if isTDSRefusableSQLOrRPC(genericRequests) && models.ReportMockMismatch(ctx, missErr) {
+					if _, wErr := clientConn.Write(buildTDSRefusalErrorPacket("keploy: no matching SQL Server mock recorded")); wErr != nil {
+						errCh <- models.MismatchReported{Err: missErr}
+						return
+					}
+					if len(carry) == 0 {
+						release()
+						holding = false
+					}
+					genericRequests = [][]byte{}
+					if connEOF && len(carry) == 0 {
+						return
+					}
+					continue
+				}
+				errCh <- missErr
 				return
 			}
 			for _, genericResponse := range genericResponses {
@@ -413,4 +483,271 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 	}(errCh, genericRequests)
 
 	return pUtil.JoinParser(ctx, errCh)
+}
+
+const tdsIncompleteFrameTimeout = 2 * time.Second
+
+func looksLikeAMQP091Frame(raw []byte) bool {
+	if len(raw) < 8 {
+		return false
+	}
+	off := 0
+	for off < len(raw) {
+		if off+8 > len(raw) {
+			return false
+		}
+		ft := raw[off]
+		if ft != 1 && ft != 2 && ft != 3 && ft != 8 {
+			return false
+		}
+		sz := int(raw[off+3])<<24 | int(raw[off+4])<<16 | int(raw[off+5])<<8 | int(raw[off+6])
+		if sz < 0 || off+7+sz+1 > len(raw) || raw[off+7+sz] != 0xce {
+			return false
+		}
+		off += 7 + sz + 1
+	}
+	return off == len(raw)
+}
+
+// isIncompleteTDSFramedRequest reports whether chunks begin with a valid SQL
+// Server TDS client packet header whose declared packet length or EOM marker
+// has not yet finished arriving on the socket. When quietWindow (10 ms) fires
+// between the 8-byte TDS header write and the body write under CPU scheduling
+// jitter, decodeGeneric reads on up to tdsIncompleteFrameTimeout instead of
+// cutting the packet at 8 bytes and closing the connection.
+func isIncompleteTDSFramedRequest(chunks [][]byte) bool {
+	total := totalBytes(chunks)
+	if total < 8 || total > maxGenericDynamicValBytes {
+		return false
+	}
+	first := chunks[0][0]
+	switch first {
+	case 0x01, 0x03, 0x10, 0x11, 0x12:
+	default:
+		return false
+	}
+	raw := joinChunksBounded(chunks, total)
+	if looksLikeAMQP091Frame(raw) {
+		return false
+	}
+	off := 0
+	for off < len(raw) {
+		if off+8 > len(raw) {
+			return off > 0
+		}
+		if raw[off] != first {
+			return false
+		}
+		status := raw[off+1]
+		if status&^0x1b != 0 {
+			return false
+		}
+		if raw[off+4] != 0 || raw[off+5] != 0 || raw[off+7] != 0 {
+			return false
+		}
+		pktLen := int(raw[off+2])<<8 | int(raw[off+3])
+		if pktLen < 8 || pktLen > 32768 {
+			return false
+		}
+		if off+pktLen > len(raw) {
+			return true
+		}
+		if (status & 0x01) != 0 {
+			return false
+		}
+		off += pktLen
+		if off == len(raw) {
+			return true
+		}
+	}
+	return false
+}
+
+// isCompleteTDSFramedRequest reports whether chunks form one complete
+// self-delimited MS-TDS client message ending with EOM (status & 0x01 != 0)
+// so decodeGeneric does not sleep quietWindow (10ms) waiting for EOF on a
+// framed SQL Server request.
+func isCompleteTDSFramedRequest(chunks [][]byte) bool {
+	total := totalBytes(chunks)
+	if total < 8 || total > maxGenericDynamicValBytes {
+		return false
+	}
+	first := chunks[0][0]
+	switch first {
+	case 0x01, 0x03, 0x10, 0x11, 0x12:
+	default:
+		return false
+	}
+	raw := joinChunksBounded(chunks, total)
+	off := 0
+	lastEOM := false
+	for off < len(raw) {
+		if off+8 > len(raw) {
+			return false
+		}
+		if raw[off] != first {
+			return false
+		}
+		status := raw[off+1]
+		if status&^0x1b != 0 {
+			return false
+		}
+		pktLen := int(raw[off+2])<<8 | int(raw[off+3])
+		if pktLen < 8 || off+pktLen > len(raw) {
+			return false
+		}
+		lastEOM = (status & 0x01) != 0
+		off += pktLen
+		if lastEOM {
+			break
+		}
+	}
+	if !lastEOM || off != len(raw) {
+		return false
+	}
+	if first == 0x01 || first == 0x03 {
+		info := buildPreparedTDSInfo(raw)
+		return info != nil && info.ok
+	}
+	return true
+}
+
+// isCompleteSingleLineGenericRequest reports whether chunks form one complete
+// LF-terminated single-line ASCII command (e.g. "READ own 1500001 2026-12-27\n")
+// so decodeGeneric avoids sleeping quietWindow (10ms) on single-line text
+// protocols while leaving CRLF (HTTP/RESP/Memcached) and multi-line frames
+// (STOMP/headers) untouched.
+func isCompleteSingleLineGenericRequest(chunks [][]byte) bool {
+	total := totalBytes(chunks)
+	if total < 4 || total > 4096 {
+		return false
+	}
+	lastChunk := chunks[len(chunks)-1]
+	if len(lastChunk) == 0 || lastChunk[len(lastChunk)-1] != '\n' {
+		return false
+	}
+	raw := joinChunksBounded(chunks, total)
+	if len(raw) < 4 || raw[len(raw)-1] != '\n' || raw[len(raw)-2] == '\r' {
+		return false
+	}
+	c0 := raw[0]
+	if (c0 < 'A' || c0 > 'Z') && (c0 < 'a' || c0 > 'z') {
+		return false
+	}
+	spaceIdx := -1
+	for i := 0; i < len(raw)-1; i++ {
+		b := raw[i]
+		if b == '\n' || b == '\r' || b == 0 || b < 0x20 || b > 0x7e {
+			return false
+		}
+		if b == ' ' && spaceIdx < 0 {
+			spaceIdx = i
+		}
+	}
+	if spaceIdx <= 0 {
+		// Reject single-word commands (e.g. STOMP "CONNECT\n", "SEND\n") that
+		// may be followed by headers/body in a subsequent write.
+		return false
+	}
+	verb := raw[:spaceIdx]
+	switch string(verb) {
+	case "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS",
+		"CONNECT", "STOMP", "SEND", "SUBSCRIBE", "UNSUBSCRIBE",
+		"BEGIN", "COMMIT", "ABORT", "ACK", "NACK", "DISCONNECT",
+		"set", "add", "replace", "append", "prepend", "cas":
+		return false
+	}
+	return true
+}
+
+// isTDSRefusableSQLOrRPC reports whether reqBuff is a valid MS-TDS SQLBatch
+// (0x01) or RPC (0x03) statement frame that can be answered with an in-band
+// TDS ERROR+DONE packet on an open connection instead of closing the socket.
+func isTDSRefusableSQLOrRPC(reqBuff [][]byte) bool {
+	if len(reqBuff) == 0 {
+		return false
+	}
+	raw := reqBuff[0]
+	if len(reqBuff) > 1 {
+		total := 0
+		for _, p := range reqBuff {
+			total += len(p)
+		}
+		raw = make([]byte, 0, total)
+		for _, p := range reqBuff {
+			raw = append(raw, p...)
+		}
+	}
+	_, _, ok := reassembleTDSPacket(raw)
+	return ok
+}
+
+// buildTDSRefusalErrorPacket constructs a valid MS-TDS 7.2+ Tabular Result
+// (0x04, EOM) packet containing an ERROR (0xAA, number 50000, state 1,
+// class 16) token followed by a DONE (0xFD, DONE_ERROR) token so SQL Server
+// clients receive a statement error on an open connection without EOF.
+func buildTDSRefusalErrorPacket(msg string) []byte {
+	u16 := utf16.Encode([]rune(msg))
+	errBodyLen := 4 + 1 + 1 + 2 + len(u16)*2 + 1 + 1 + 4
+	totalLen := 8 + 1 + 2 + errBodyLen + 13
+	pkt := make([]byte, totalLen)
+	pkt[0] = 0x04 // Tabular Result
+	pkt[1] = 0x01 // EOM
+	binary.BigEndian.PutUint16(pkt[2:4], uint16(totalLen))
+	pkt[6] = 0x01 // PacketID
+	off := 8
+	pkt[off] = 0xAA // ERROR token
+	off++
+	binary.LittleEndian.PutUint16(pkt[off:off+2], uint16(errBodyLen))
+	off += 2
+	binary.LittleEndian.PutUint32(pkt[off:off+4], 50000) // Number
+	off += 4
+	pkt[off] = 1    // State
+	pkt[off+1] = 16 // Class (user-level statement error; connection stays open)
+	off += 2
+	binary.LittleEndian.PutUint16(pkt[off:off+2], uint16(len(u16)))
+	off += 2
+	for _, r := range u16 {
+		binary.LittleEndian.PutUint16(pkt[off:off+2], r)
+		off += 2
+	}
+	pkt[off] = 0 // ServerName len
+	off++
+	pkt[off] = 0 // ProcName len
+	off++
+	binary.LittleEndian.PutUint32(pkt[off:off+4], 1) // LineNo
+	off += 4
+	pkt[off] = 0xFD // DONE token
+	off++
+	binary.LittleEndian.PutUint16(pkt[off:off+2], 0x0002) // DONE_ERROR
+	return pkt
+}
+
+// isTDSAttentionRequest reports whether chunks form an exact 8-byte MS-TDS
+// Attention (0x06, EOM) signal (header-only packet, length 8, SPID 0, window 0).
+func isTDSAttentionRequest(chunks [][]byte) bool {
+	if totalBytes(chunks) != 8 {
+		return false
+	}
+	raw := joinChunksBounded(chunks, 8)
+	return len(raw) == 8 &&
+		raw[0] == 0x06 &&
+		(raw[1]&0x01) != 0 &&
+		(raw[1]&^0x09) == 0 &&
+		raw[2] == 0x00 && raw[3] == 0x08 &&
+		raw[4] == 0x00 && raw[5] == 0x00 &&
+		raw[7] == 0x00
+}
+
+// buildTDSAttentionAckPacket constructs a MS-TDS 7.2+ Tabular Result (0x04, EOM)
+// packet with a single DONE (0xFD) token carrying DONE_ATTN (0x0020) so
+// go-mssqldb's Rows.Close() cancel-confirmation succeeds and keeps the conn open.
+func buildTDSAttentionAckPacket() []byte {
+	return []byte{
+		0x04, 0x01, 0x00, 0x15, 0x00, 0x00, 0x01, 0x00, // Tabular Result, EOM, len=21
+		0xFD,       // DONE token
+		0x20, 0x00, // Status = DONE_ATTN (0x0020)
+		0x00, 0x00, // CurCmd = 0
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // DoneRowCount = 0 (TDS 7.2+)
+	}
 }

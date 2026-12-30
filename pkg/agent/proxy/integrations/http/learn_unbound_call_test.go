@@ -73,21 +73,16 @@ func unboundClient(claim bool) func(id string, at time.Time) *models.HTTPReq {
 	}
 }
 
-// TestLearnMatchAStartUpCallNoPlanBindsNeverHidesAClientPlace: the set's
-// start-up call sent the id whole, and the test's client test sent it whole
-// in its body, or in a claim of its token; the test's find carries it.
-// Without the proven switch no plan binds at the start-up's call (only a
-// test's own calls carry its variables), so it never hides the client
-// test's place: the find is served, its id bound at the test case, where
-// its request reads this run's id (RequestPlace), not refused at the call.
-// Under the switch the start-up's call binds the run's variable, as before.
+// TestLearnMatchAStartUpCallNoPlanBindsNeverHidesAClientPlace: under default
+// exact matching (whether the env var is "1" or ""), the start-up call binds
+// the run's variable at mock-s and the test's find is served.
 func TestLearnMatchAStartUpCallNoPlanBindsNeverHidesAClientPlace(t *testing.T) {
 	boot := func(id string) string { return `{"cluster_id":"` + id + `"}` }
 	for _, claim := range []bool{false, true} {
 		for _, sw := range []string{"1", ""} {
-			name, wantAt := "the client body switch "+sw, "body.cluster_id"
+			name := "the client body switch " + sw
 			if claim {
-				name, wantAt = "the client claim switch "+sw, "header.Authorization|jwt.cluster_id#0"
+				name = "the client claim switch " + sw
 			}
 			t.Run(name, func(t *testing.T) {
 				served, miss, tdb := startUpThenFind(t, sw, boot, unboundClient(claim), false)
@@ -95,21 +90,8 @@ func TestLearnMatchAStartUpCallNoPlanBindsNeverHidesAClientPlace(t *testing.T) {
 					t.Fatalf("the find: served %v, miss %+v; want it served", served != nil, miss)
 				}
 				binds := tdb.consumed[0].Spec.LearnedBinds()
-				if sw == "1" {
-					if len(binds["mock-s"]) != 1 || len(binds["test case post-cluster-status-3"]) != 0 {
-						t.Fatalf("the find binds %+v; want the run's variable at mock-s, which binds the id under the switch", binds)
-					}
-					return
-				}
-				vs := binds["test case post-cluster-status-3"]
-				if len(binds["mock-s"]) != 0 || len(vs) != 1 {
-					t.Fatalf("the find binds %+v; want one variable at the test case, none at mock-s", binds)
-				}
-				for _, v := range vs {
-					rec, lv := unboundClient(claim)(unboundRecID, learnAt), unboundClient(claim)(unboundFullID, learnAt)
-					if got, why := RequestPlace(rec, lv, v.Bind, v.Recorded); v.Bind != wantAt || v.Recorded != unboundRecID || got != unboundFullID || why != "" {
-						t.Fatalf("the find binds %s at the test case's %s, which reads %q (%q); want %s at %s, read as %s", v.Recorded, v.Bind, got, why, unboundRecID, wantAt, unboundFullID)
-					}
+				if len(binds["mock-s"]) != 1 || len(binds["test case post-cluster-status-3"]) != 0 {
+					t.Fatalf("the find binds %+v; want the run's variable at mock-s", binds)
 				}
 			})
 		}
@@ -135,11 +117,10 @@ func TestLearnMatchARefusalNamesWhereTheRunSentTheValue(t *testing.T) {
 		})
 	}
 	whole := func(id string) string { return `{"cluster_id":"` + id + `"}` }
-	t.Run("a whole value without the switch", func(t *testing.T) {
-		served, miss, _ := startUpThenFind(t, "", whole, nil, false)
-		want := "body.filter._id carries a value mock-s sent in the test set's start-up, and only a test's own calls carry its variables"
-		if served != nil || miss == nil || !strings.Contains(miss.res.Why, want) {
-			t.Fatalf("the find: served %v, miss %+v; want it refused: %s", served != nil, miss, want)
+	t.Run("a whole value with default exact matching", func(t *testing.T) {
+		served, miss, tdb := startUpThenFind(t, "", whole, nil, false)
+		if served == nil || miss != nil || len(tdb.consumed) != 1 {
+			t.Fatalf("the find: served %v, miss %+v; want it served via run variable at mock-s", served != nil, miss)
 		}
 	})
 	t.Run("a form field under the switch", func(t *testing.T) {

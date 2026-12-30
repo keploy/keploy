@@ -19,10 +19,6 @@ type presignedSigV4 = sigv4.Presigned
 
 func parseSigV4Authorization(v string) (sigV4Auth, bool) { return sigv4.ParseAuthorization(v) }
 
-func samePayloadHash(rec string, live []string, sent []byte) bool {
-	return sigv4.SamePayloadHash(rec, live, sent)
-}
-
 func parsePresignedSigV4(q url.Values) (presignedSigV4, bool) { return sigv4.ParsePresigned(q) }
 
 func sigV4DiffsToStrict(diffs []sigv4.Diff) []strictField {

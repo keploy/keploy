@@ -170,10 +170,22 @@ type payloadOnDisk struct {
 	// fault is a copy of the mock's Spec.Fault (FaultOf), nil for none: what
 	// a replay's summary names when the mock was served (FaultServed).
 	fault *Fault
-	// httpPassThrough keeps the minimal HTTP request metadata (host, port,
-	// method, path, and fingerprint headers only) needed to run
-	// AnsweredByPassThrough after Spec.HTTPReq is dropped.
-	httpPassThrough *httpPassThroughMeta
+	// httpPassThrough keeps HTTP passthrough metadata ONLY when the parsed
+	// host/method/path differ from httpHost/httpMethod/httpPath (or
+	// hasHTTPCall is false). In the common case, AnsweredByPassThrough reuses
+	// httpHost/httpMethod/httpPath with httpPassThroughPort and
+	// httpPassThroughHdr (nil unless a header matches a telemetry fingerprint),
+	// avoiding per-mock heap allocations for 30k-mock HTTP/SQS sets.
+	httpPassThrough     *httpPassThroughMeta
+	httpPassThroughHdr  map[string][]string
+	httpPassThroughPort uint32
+	hasHTTPPassThrough  bool
+	// httpMethod, httpHost, httpPath retain httpCallOf(m) for HTTP and HTTP/2
+	// mocks so sessionCalls predicates keep working after Spec is cleared.
+	httpMethod  string
+	httpHost    string
+	httpPath    string
+	hasHTTPCall bool
 	// httpSequence is HTTPSequenceKey of an HTTP mock's request (method,
 	// URL, body hash): the part of StatefulSequenceKey the payload gives. The
 	// rest (whether the mock is a cursor recording, and its lifetime class)
@@ -183,9 +195,31 @@ type payloadOnDisk struct {
 	// request.
 	httpSequence    string
 	hasHTTPSequence bool
+	// overlapShape, overlapExact, and overlapCoarse are the compact 24-byte
+	// overlap identity computed once while the payload is in memory
+	// (LeavePayloadOnDiskForOverlap) ONLY for recordings inside an overlap
+	// component. Zero extra heap allocations.
+	overlapShape   uint64
+	overlapExact   uint64
+	overlapCoarse  uint64
+	hasOverlapKeys bool
+	overlapIsRead  bool
+	overlapClass   OutsideCallClass
 	// consumerLoop is ConsumerLoopOf's: a registered predicate (Kafka's
 	// Fetch/OffsetCommit) reads the payload's requests.
 	consumerLoop ConsumerLoopInfo
+	// writeKind is WriteKindOf's, worked out before the payload is dropped so
+	// CLI-side window derivation and background write accounting see the
+	// registered write kind on slim mocks loaded from mocks.yaml.
+	writeKind string
+	// recordedCall caches RecordedCallOf's short shape string for HTTP and
+	// MongoDB mocks before LeavePayloadOnDisk clears Spec, avoiding 30,000+
+	// LoadPayload YAML re-decodes in the test process. recordedCallSealed is
+	// true only when an ENC: seal prevented reading the shape at read time so
+	// a later-registered Enterprise PayloadMutator still decrypts via LoadPayload.
+	recordedCall       RecordedCall
+	recordedCallSealed bool
+	hasRecordedCall    bool
 	// asRead is stateDigest of the mock when its payload was left on disk:
 	// RecordedDocument tells by it whether the mock is still as recorded.
 	asRead uint64
@@ -216,11 +250,22 @@ func predicateBit(r *mockPredicates) uint8 {
 // whose lifetime is derived (DeriveLifetime), and nothing else holds its
 // payload.
 func (m *Mock) LeavePayloadOnDisk(src PayloadSource, at PayloadAt) {
+	m.LeavePayloadOnDiskForOverlap(src, at, false)
+}
+
+// LeavePayloadOnDiskForOverlap is LeavePayloadOnDisk that, when computeShape
+// is true (the recording lies in an overlap component), also computes and
+// retains the 24-byte canonical call-shape key and read-only class before the
+// payload is dropped from memory.
+func (m *Mock) LeavePayloadOnDiskForOverlap(src PayloadSource, at PayloadAt, computeShape bool) {
 	d := &payloadOnDisk{
 		src:                     src,
 		at:                      at,
 		mysqlStatementLifecycle: m.IsMySQLStatementLifecycle(),
 		mysqlSessionReusable:    mysqlIsSessionReusableCommand(m),
+	}
+	if computeShape {
+		d.overlapShape, d.overlapExact, d.overlapCoarse, d.overlapIsRead, d.overlapClass, d.hasOverlapKeys = computeOverlapKeysFull(m)
 	}
 	d.fingerprint = requestFingerprint(m)
 	d.summary, d.longSummary = keptDisplay(MockSummaryFromSpec(m))
@@ -228,8 +273,35 @@ func (m *Mock) LeavePayloadOnDisk(src PayloadSource, at PayloadAt) {
 	d.authored = m.Spec.Authored != nil
 	d.messageDelivery, _ = isBuiltInMessageDelivery(m)
 	d.replaces = m.Spec.Authored.replaces()
-	d.httpPassThrough = extractHTTPPassThrough(m)
+	if method, host, path, ok := httpCallOf(m); ok {
+		d.httpMethod = strings.Clone(method)
+		d.httpHost = strings.Clone(host)
+		d.httpPath = strings.Clone(path)
+		d.hasHTTPCall = true
+	}
+	if ptHost, ptPort, ptMethod, ptPath, ptHdr, ok := extractHTTPPassThroughFields(m); ok {
+		if d.hasHTTPCall && ptHost == d.httpHost && ptMethod == d.httpMethod && ptPath == d.httpPath {
+			d.httpPassThroughPort = ptPort
+			d.httpPassThroughHdr = ptHdr
+			d.hasHTTPPassThrough = true
+		} else {
+			d.httpPassThrough = &httpPassThroughMeta{
+				host:   strings.Clone(ptHost),
+				port:   ptPort,
+				method: strings.Clone(ptMethod),
+				path:   strings.Clone(ptPath),
+				header: ptHdr,
+			}
+		}
+	}
 	d.consumerLoop = consumerLoopHooks.lookup(m)
+	if wk, ok := WriteKindOf(m); ok {
+		d.writeKind = strings.Clone(wk)
+	}
+	if m.Kind == HTTP || m.Kind == Mongo {
+		d.recordedCall, d.recordedCallSealed = recordedCallFromSpec(m)
+		d.hasRecordedCall = true
+	}
 	if m.Kind == HTTP && m.Spec.HTTPReq != nil {
 		// Kept for every HTTP mock, not only a cursor recording: a replay can
 		// make a mock one later (curation's ReclassAsBackgroundConfig turns a
@@ -335,7 +407,14 @@ func keptDisplay(s string) (kept string, long bool) {
 // back (its file was rewritten once its set ran) has its kind's own, as a mock
 // that carries nothing identifying does.
 func (d *payloadOnDisk) display(m *Mock, of func(*Mock) string, unknown string) string {
-	read, err := d.src.LoadPayload(context.Background(), d.at)
+	return d.displayCtx(context.Background(), m, of, unknown)
+}
+
+func (d *payloadOnDisk) displayCtx(ctx context.Context, m *Mock, of func(*Mock) string, unknown string) string {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	read, err := d.src.LoadPayload(ctx, d.at)
 	if err != nil {
 		return unknown
 	}
@@ -395,6 +474,315 @@ func (v *OnDiskView) Target() string {
 // a read keeps none of it.
 func (v *OnDiskView) Operation() string {
 	return v.d.display(v.skeleton(), MockOperation, "")
+}
+
+// CallKey is MockCallKey of the mock as recorded, reading its payload back on
+// demand without retaining it in memory.
+func (v *OnDiskView) CallKey() string {
+	return v.d.display(v.skeleton(), MockCallKey, "")
+}
+
+// OnDiskCallKeyResult holds the canonical call key computed from one on-disk
+// mock payload without retaining the payload in memory. NeedsMySQLPrepared is
+// true when the mock is a MySQL COM_STMT_EXECUTE packet whose SQL text must be
+// resolved from the set's COM_STMT_PREPARE recordings.
+type OnDiskCallKeyResult struct {
+	Key                string
+	NeedsMySQLPrepared bool
+}
+
+// CallKeyContext computes MockCallKey of the mock using ctx so cancellation
+// stops disk reads promptly. It also reports whether a MySQL COM_STMT_EXECUTE
+// recording requires prepared-statement resolution without a second disk read.
+func (v *OnDiskView) CallKeyContext(ctx context.Context) (OnDiskCallKeyResult, error) {
+	if v == nil || v.d == nil {
+		return OnDiskCallKeyResult{}, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return OnDiskCallKeyResult{}, err
+	}
+	read, err := v.d.src.LoadPayload(ctx, v.d.at)
+	if err != nil {
+		if ctx.Err() != nil {
+			return OnDiskCallKeyResult{}, ctx.Err()
+		}
+		return OnDiskCallKeyResult{}, err
+	}
+	if read == nil {
+		return OnDiskCallKeyResult{}, fmt.Errorf("on-disk payload missing for %q", v.d.at.Name)
+	}
+	c := *v.skeleton()
+	c.onDisk = nil
+	c.Spec = read.Spec
+	return onDiskCallKeyFromDecoded(&c), nil
+}
+
+func onDiskCallKeyFromDecoded(c *Mock) OnDiskCallKeyResult {
+	key := MockCallKey(c)
+	if key != "" {
+		return OnDiskCallKeyResult{Key: key}
+	}
+	if c.Kind == MySQL {
+		_, stmtID, _, _, isExec := MySQLPreparedStmtInfo(c)
+		if isExec && stmtID != 0 {
+			return OnDiskCallKeyResult{NeedsMySQLPrepared: true}
+		}
+	}
+	return OnDiskCallKeyResult{}
+}
+
+// onDiskBatchChunk bounds how many full on-disk mock payloads are decoded into
+// memory at once inside LoadOnDiskCallKeysBatch and
+// LoadOnDiskMySQLPreparedInfoBatch so large sets never materialize all payloads
+// simultaneously.
+const onDiskBatchChunk = 64
+
+// LoadOnDiskCallKeysBatch decodes a batch of on-disk views grouped by their
+// PayloadSource in bounded chunks via BatchPayloadSource.LoadPayloadBatch when
+// available, honoring ctx cancellation and returning an error if any payload
+// cannot be read (so callers fail closed to notice rather than false red).
+// Decoded payloads are discarded immediately after computing each call key.
+func LoadOnDiskCallKeysBatch(ctx context.Context, views []*OnDiskView) ([]OnDiskCallKeyResult, error) {
+	out := make([]OnDiskCallKeyResult, len(views))
+	if len(views) == 0 {
+		return out, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	type srcGroup struct {
+		src     PayloadSource
+		indices []int
+		ats     []PayloadAt
+	}
+	var groups []srcGroup
+	for i, v := range views {
+		if v == nil || v.d == nil {
+			continue
+		}
+		gi := -1
+		for k := range groups {
+			if groups[k].src == v.d.src {
+				gi = k
+				break
+			}
+		}
+		if gi < 0 {
+			groups = append(groups, srcGroup{src: v.d.src})
+			gi = len(groups) - 1
+		}
+		groups[gi].indices = append(groups[gi].indices, i)
+		groups[gi].ats = append(groups[gi].ats, v.d.at)
+	}
+	for _, g := range groups {
+		for start := 0; start < len(g.ats); start += onDiskBatchChunk {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			end := start + onDiskBatchChunk
+			if end > len(g.ats) {
+				end = len(g.ats)
+			}
+			chunkAts := g.ats[start:end]
+			chunkIdx := g.indices[start:end]
+			var loaded []*Mock
+			var batchOK bool
+			if batcher, ok := g.src.(BatchPayloadSource); ok {
+				var err error
+				loaded, err = batcher.LoadPayloadBatch(ctx, chunkAts)
+				if err != nil {
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					if errors.Is(err, ErrPayloadFileReplaced) {
+						return nil, err
+					}
+				} else if len(loaded) == len(chunkAts) {
+					batchOK = true
+				}
+			}
+			if !batchOK {
+				loaded = make([]*Mock, len(chunkAts))
+				for j, at := range chunkAts {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+					read, err := g.src.LoadPayload(ctx, at)
+					if err != nil {
+						if ctx.Err() != nil {
+							return nil, ctx.Err()
+						}
+						return nil, err
+					}
+					if read == nil {
+						return nil, fmt.Errorf("on-disk payload missing for %q", at.Name)
+					}
+					loaded[j] = read
+				}
+			}
+			for j, idx := range chunkIdx {
+				if loaded[j] == nil {
+					return nil, fmt.Errorf("on-disk payload missing for %q", chunkAts[j].Name)
+				}
+				c := *views[idx].skeleton()
+				c.onDisk = nil
+				c.Spec = loaded[j].Spec
+				out[idx] = onDiskCallKeyFromDecoded(&c)
+				loaded[j] = nil
+			}
+		}
+	}
+	return out, nil
+}
+
+// OnDiskMySQLPreparedInfo holds the prepared-statement metadata and direct call
+// key extracted from one on-disk MySQL mock without retaining its payload.
+type OnDiskMySQLPreparedInfo struct {
+	CallKey   string
+	ConnID    string
+	StmtID    uint32
+	SQLText   string
+	IsPrepare bool
+	IsExecute bool
+}
+
+// LoadOnDiskMySQLPreparedInfoBatch reads on-disk MySQL mock views in bounded
+// chunks via BatchPayloadSource.LoadPayloadBatch when supported, honoring ctx
+// cancellation, returning an error on unreadable payloads (fail closed), and
+// discarding each payload immediately after extraction.
+func LoadOnDiskMySQLPreparedInfoBatch(ctx context.Context, views []*OnDiskView) ([]OnDiskMySQLPreparedInfo, error) {
+	out := make([]OnDiskMySQLPreparedInfo, len(views))
+	if len(views) == 0 {
+		return out, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	type srcGroup struct {
+		src     PayloadSource
+		indices []int
+		ats     []PayloadAt
+	}
+	var groups []srcGroup
+	for i, v := range views {
+		if v == nil || v.d == nil || v.kind != MySQL {
+			continue
+		}
+		gi := -1
+		for k := range groups {
+			if groups[k].src == v.d.src {
+				gi = k
+				break
+			}
+		}
+		if gi < 0 {
+			groups = append(groups, srcGroup{src: v.d.src})
+			gi = len(groups) - 1
+		}
+		groups[gi].indices = append(groups[gi].indices, i)
+		groups[gi].ats = append(groups[gi].ats, v.d.at)
+	}
+	for _, g := range groups {
+		for start := 0; start < len(g.ats); start += onDiskBatchChunk {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			end := start + onDiskBatchChunk
+			if end > len(g.ats) {
+				end = len(g.ats)
+			}
+			chunkAts := g.ats[start:end]
+			chunkIdx := g.indices[start:end]
+			var loaded []*Mock
+			var batchOK bool
+			if batcher, ok := g.src.(BatchPayloadSource); ok {
+				var err error
+				loaded, err = batcher.LoadPayloadBatch(ctx, chunkAts)
+				if err != nil {
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					if errors.Is(err, ErrPayloadFileReplaced) {
+						return nil, err
+					}
+				} else if len(loaded) == len(chunkAts) {
+					batchOK = true
+				}
+			}
+			if !batchOK {
+				loaded = make([]*Mock, len(chunkAts))
+				for j, at := range chunkAts {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+					read, err := g.src.LoadPayload(ctx, at)
+					if err != nil {
+						if ctx.Err() != nil {
+							return nil, ctx.Err()
+						}
+						return nil, err
+					}
+					if read == nil {
+						return nil, fmt.Errorf("on-disk payload missing for %q", at.Name)
+					}
+					loaded[j] = read
+				}
+			}
+			for j, idx := range chunkIdx {
+				if loaded[j] == nil {
+					return nil, fmt.Errorf("on-disk payload missing for %q", chunkAts[j].Name)
+				}
+				c := *views[idx].skeleton()
+				c.onDisk = nil
+				c.Spec = loaded[j].Spec
+				connID, stmtID, sqlText, isPrep, isExec := MySQLPreparedStmtInfo(&c)
+				out[idx] = OnDiskMySQLPreparedInfo{
+					CallKey:   MockCallKey(&c),
+					ConnID:    connID,
+					StmtID:    stmtID,
+					SQLText:   sqlText,
+					IsPrepare: isPrep,
+					IsExecute: isExec,
+				}
+				loaded[j] = nil
+			}
+		}
+	}
+	return out, nil
+}
+
+// MySQLPreparedStmtInfo returns MySQLPreparedStmtInfo of the mock as recorded,
+// reading its payload back on demand without retaining it in memory.
+func (v *OnDiskView) MySQLPreparedStmtInfo() (connID string, stmtID uint32, sqlText string, isPrepare, isExecute bool) {
+	return v.MySQLPreparedStmtInfoContext(context.Background())
+}
+
+// MySQLPreparedStmtInfoContext returns MySQLPreparedStmtInfo of the mock as
+// recorded using ctx so cancellation stops disk reads promptly.
+func (v *OnDiskView) MySQLPreparedStmtInfoContext(ctx context.Context) (connID string, stmtID uint32, sqlText string, isPrepare, isExecute bool) {
+	if v == nil || v.d == nil || v.kind != MySQL {
+		return "", 0, "", false, false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	read, err := v.d.src.LoadPayload(ctx, v.d.at)
+	if err != nil || read == nil {
+		return "", 0, "", false, false
+	}
+	c := *v.skeleton()
+	c.onDisk = nil
+	c.Spec = read.Spec
+	return MySQLPreparedStmtInfo(&c)
 }
 
 // RequestFingerprint is the mock's Mock.RequestFingerprint.
@@ -470,7 +858,7 @@ func (m *Mock) IndexEntryBytes() int64 {
 	}
 	d := m.onDisk
 	// d.at.Name is m.Name's string, not a copy.
-	n += str(d.summary) + str(d.target) + str(d.fingerprint) + str(d.httpSequence) + str(d.consumerLoop.ClientID)
+	n += str(d.summary) + str(d.target) + str(d.fingerprint) + str(d.httpSequence) + str(d.consumerLoop.ClientID) + str(d.writeKind)
 	for _, k := range d.deps.Provides {
 		n += int(unsafe.Sizeof(k)) + str(k)
 	}
@@ -489,6 +877,14 @@ func (m *Mock) IndexEntryBytes() int64 {
 				for _, v := range vs {
 					n += str(v)
 				}
+			}
+		}
+	} else if d.httpPassThroughHdr != nil {
+		n += 48 + max(1, (len(d.httpPassThroughHdr)+6)/7)*(8+8*slot)
+		for k, vs := range d.httpPassThroughHdr {
+			n += str(k)
+			for _, v := range vs {
+				n += str(v)
 			}
 		}
 	}

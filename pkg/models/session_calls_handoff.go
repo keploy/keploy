@@ -26,11 +26,17 @@ type DeclaredSessionCalls struct {
 }
 
 // DeclaredSessionCallsToHand is what a keploy client hands its agent with a
-// set: under the proven switch its declared session calls, none an empty
-// Rules; nil with the switch off, which leaves the agent's as they are, as
-// before.
+// set: under the proven switch its declared session calls, none an empty Rules;
+// nil otherwise, which leaves the agent's as they are. Per-set callers use
+// DeclaredSessionCallsToHandFor directly.
 func DeclaredSessionCallsToHand() *DeclaredSessionCalls {
-	if !provenswitch.On() {
+	return DeclaredSessionCallsToHandFor(provenswitch.On())
+}
+
+// DeclaredSessionCallsToHandFor hands the declared session calls according to
+// a per-set exact-matching decision rather than the process global.
+func DeclaredSessionCallsToHandFor(exact bool) *DeclaredSessionCalls {
+	if !exact {
 		return nil
 	}
 	d := &DeclaredSessionCalls{}

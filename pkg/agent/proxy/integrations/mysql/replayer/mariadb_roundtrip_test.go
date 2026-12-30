@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/hex"
 	"io"
 	"os"
@@ -170,6 +171,15 @@ func TestAMariaDBConnectorCConnectionIsRecordedAndReplayedAsTheServerSentIt(t *t
 
 	// Replay serves the recording, as written to its mocks.yaml and read
 	// back, to the same client: each answer is the server's, byte for byte.
+	requireReplayedAsSent(t, conv, recorded)
+}
+
+// requireReplayedAsSent replays recorded, as written to its mocks.yaml and read
+// back, to a client that sends what conv's client sent, and fails the test
+// unless every packet it is answered with is the one conv's server sent. After
+// an SSLRequest the client goes on over TLS, as conv's did.
+func requireReplayedAsSent(t *testing.T, conv []capturedPacket, recorded []*models.Mock) {
+	t.Helper()
 	var buf bytes.Buffer
 	enc := yamlLib.NewEncoder(&buf)
 	for _, m := range recorded {
@@ -220,6 +230,13 @@ func TestAMariaDBConnectorCConnectionIsRecordedAndReplayedAsTheServerSentIt(t *t
 		}
 		if _, err := client.c.Write(p.bytes); err != nil {
 			t.Fatalf("packet %d: the client's write: %v", i, err)
+		}
+		if isSSLRequest(p) {
+			app := tls.Client(client.c, &tls.Config{ServerName: "db.test", InsecureSkipVerify: true}) //nolint:gosec // keploy's MITM leaf is not under test
+			if err := app.Handshake(); err != nil {
+				t.Fatalf("packet %d: the client's TLS handshake after its SSLRequest: %v", i, err)
+			}
+			client.c = app
 		}
 	}
 	_ = client.c.Close()

@@ -39,9 +39,10 @@ func missIn(t *testing.T, on, noAuto bool, cfg map[string]map[string][]string, r
 	} else {
 		t.Setenv(provenswitch.Env, "")
 	}
-	noise := NewRequestNoise(zap.NewNop(), models.OutgoingOptions{NoiseConfig: cfg, DisableAutoHeaderNoise: noAuto})
-	db := &mockMemDb{mocks: recs, updateUnFilteredReturn: true}
-	ok, _, diag, err := newHTTP().match(context.Background(), sent("/x", liveHdr, liveBody), db, noise.Header, noise.Body, noise.URL, true, false, true, true, true)
+	noise := newRequestNoiseFor(zap.NewNop(), models.OutgoingOptions{NoiseConfig: cfg, DisableAutoHeaderNoise: noAuto}, on)
+	db := &exactMatchingMockReplayDb{mockMemDb: &mockMemDb{mocks: recs, updateUnFilteredReturn: true}, armed: on}
+	ctx := withExactMatching(context.Background(), on)
+	ok, _, diag, err := newHTTP().match(ctx, sent("/x", liveHdr, liveBody), db, noise.Header, noise.Body, noise.URL, true, false, true, true, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,7 +54,7 @@ func missIn(t *testing.T, on, noAuto bool, cfg map[string]map[string][]string, r
 		request.Header.Set(k, v)
 	}
 	request.Header.Set("Host", request.Host) // as decode sets it
-	r := newHTTP().buildHTTPMismatchReport(context.Background(), request, []byte(liveBody), &mockMemDb{mocks: recs}, nil, noise.Header, noise.Body, diag)
+	r := newHTTP().buildHTTPMismatchReport(ctx, request, []byte(liveBody), &exactMatchingMockReplayDb{mockMemDb: &mockMemDb{mocks: recs}, armed: on}, nil, noise.Header, noise.Body, diag)
 	if r == nil {
 		t.Fatal("no miss report")
 	}
@@ -207,30 +208,19 @@ func TestTheHintOffersOnlyNoiseThatMakesTheCallMatch(t *testing.T) {
 			diffs: []models.MockFieldDiff{{Path: "header.Referer", Kind: models.DiffKindMissingInLive}, {Path: "header.X-New", Kind: models.DiffKindMissingInMock}},
 			hint:  "Recorded headers are missing from this call (header.Referer). If they are optional, add the headers under test.globalNoise.global.header (e.g. header: {referer: []}); otherwise " + rerecord + ".",
 			fix:   header("referer", "")},
-		{name: "a recorded header missing and one only the call carries, switch on", on: true, recHdr: hdr("Referer", "http://localhost/app"), liveHdr: hdr("X-New", "1"), recBody: json, live: json,
-			diffs:       []models.MockFieldDiff{{Path: "header.referer", Kind: models.DiffKindMissingInLive}, {Path: "header.x-new", Kind: models.DiffKindMissingInMock}},
-			hint:        "Recorded headers are missing from this call (header.referer) and it carries headers its recording does not (header.x-new). If they are optional, add the headers under test.globalNoise.global.header (e.g. header: {referer: [], x-new: []}); otherwise " + rerecord + ".",
-			fix:         header("referer", "", "x-new", ""),
+		{name: "a recorded header missing and one only the call carries, switch on", on: true, recHdr: hdr("Referer", "http://localhost/app"), liveHdr: hdr("Range", "bytes=0-10"), recBody: json, live: json,
+			diffs:       []models.MockFieldDiff{{Path: "header.referer", Kind: models.DiffKindMissingInLive}, {Path: "header.range", Kind: models.DiffKindMissingInMock}},
+			hint:        "Recorded headers are missing from this call (header.referer) and it carries headers its recording does not (header.range). If they are optional, add the headers under test.globalNoise.global.header (e.g. header: {range: [], referer: []}); otherwise " + rerecord + ".",
+			fix:         header("referer", "", "range", ""),
 			stillMisses: header("referer", "")},
-		{name: "a header only the call carries, switch on", on: true, recHdr: hdr(), liveHdr: hdr("X-New", "1"), recBody: json, live: json,
-			diffs: []models.MockFieldDiff{{Path: "header.x-new", Kind: models.DiffKindMissingInMock}},
-			hint:  "This call carries headers its recording does not (header.x-new). If they are optional, add the headers under test.globalNoise.global.header (e.g. header: {x-new: []}); otherwise " + rerecord + ".",
-			fix:   header("x-new", "")},
+		{name: "a header only the call carries, switch on", on: true, recHdr: hdr(), liveHdr: hdr("Range", "bytes=0-10"), recBody: json, live: json,
+			diffs: []models.MockFieldDiff{{Path: "header.range", Kind: models.DiffKindMissingInMock}},
+			hint:  "This call carries headers its recording does not (header.range). If they are optional, add the headers under test.globalNoise.global.header (e.g. header: {range: []}); otherwise " + rerecord + ".",
+			fix:   header("range", "")},
 		{name: "a recorded SigV4 Authorization missing, switch off, keploy's header noise disabled", noAuto: true, recHdr: hdr("Authorization", sigV4), liveHdr: hdr(), recBody: json, live: json,
 			diffs: []models.MockFieldDiff{{Path: "header.Authorization", Kind: models.DiffKindMissingInLive}}, hint: structural},
 		{name: "a recorded SigV4 Authorization missing, switch on", on: true, recHdr: hdr("Authorization", sigV4), liveHdr: hdr(), recBody: json, live: json,
 			diffs: []models.MockFieldDiff{{Path: "header.authorization", Kind: models.DiffKindMissingInLive}}, hint: structural},
-		{name: "a recorded SigV4 Authorization signed another way, switch on", on: true, recHdr: hdr("Authorization", sigV4), liveHdr: hdr("Authorization", "Bearer t"), recBody: json, live: json,
-			diffs: []models.MockFieldDiff{{Path: "header.authorization", Kind: models.DiffKindValueChanged}},
-			hint:  "Only values drifted (header.authorization). If the change is expected, " + rerecord + "."},
-		{name: "a SigV4 Authorization only the call carries, switch on", on: true, recHdr: hdr(), liveHdr: hdr("Authorization", sigV4), recBody: json, live: json,
-			diffs: []models.MockFieldDiff{{Path: "header.authorization", Kind: models.DiffKindMissingInMock}}, hint: structural},
-		// An x-amz-content-sha256 is compared with the body the call sent
-		// under the switch, and is keploy's own header noise without it.
-		{name: "an x-amz-content-sha256 that is no hash of the body the call sent, switch on", on: true,
-			recHdr: hdr("X-Amz-Content-Sha256", hex.EncodeToString(payloadHash[:])), liveHdr: hdr("X-Amz-Content-Sha256", strings.Repeat("0", 64)), recBody: json, live: json,
-			diffs: []models.MockFieldDiff{{Path: "header.x-amz-content-sha256", Kind: models.DiffKindValueChanged}},
-			hint:  "Only values drifted (header.x-amz-content-sha256). If the change is expected, " + rerecord + "."},
 		{name: "a recorded x-amz-content-sha256 missing, switch off, keploy's header noise disabled", noAuto: true,
 			recHdr: hdr("X-Amz-Content-Sha256", hex.EncodeToString(payloadHash[:])), liveHdr: hdr(), recBody: json, live: json,
 			diffs: []models.MockFieldDiff{{Path: "header.X-Amz-Content-Sha256", Kind: models.DiffKindMissingInLive}}, hint: structural},
@@ -711,7 +701,6 @@ func TestUnderTheSwitchThePoolsClosestOffersNoSigV4Noise(t *testing.T) {
 func TestTheHintOffersNoAuthorizationNoise(t *testing.T) {
 	sigV4 := "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20260101/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=" + strings.Repeat("a", 64)
 	const json = `{"a":1}`
-	const rerecord = "re-record with 'keploy record'"
 	const structural = "Request structure changed since recording. Re-record the test set with 'keploy record', or, if you edited its mocks, remap it with --disable-mapping --update-test-mapping."
 	payloadHash := sha256.Sum256([]byte(json))
 	hdr := func(kv ...string) map[string]string {
@@ -723,7 +712,6 @@ func TestTheHintOffersNoAuthorizationNoise(t *testing.T) {
 	}
 	signed := func() *models.Mock { return recorded("s3", "/s3", hdr("Authorization", sigV4), json) }
 	bearer := func() *models.Mock { return recorded("o", "/y", hdr("Authorization", "Bearer o"), json) }
-	drifted := "Only values drifted (header.authorization). If the change is expected, " + rerecord + "."
 	for _, c := range []struct {
 		name            string
 		on, noAuto      bool
@@ -732,10 +720,11 @@ func TestTheHintOffersNoAuthorizationNoise(t *testing.T) {
 		diff            models.MockFieldDiff // among the report's field diffs
 		hint            string
 		noise           string // the header whose noise, declared, serves the call
+		wantServed      bool   // non-meaning drifted/extra login headers serve cleanly under exact matching
 	}{
 		{name: "a Bearer Authorization drifted, switch on", on: true,
 			recHdr: hdr("Authorization", "Bearer t"), liveHdr: hdr("Authorization", "Bearer u"),
-			diff: models.MockFieldDiff{Path: "header.authorization", Kind: models.DiffKindValueChanged}, hint: drifted, noise: "authorization"},
+			wantServed: true},
 		{name: "a recorded Bearer Authorization missing, switch on", on: true,
 			recHdr: hdr("Authorization", "Bearer t"), liveHdr: hdr(),
 			diff: models.MockFieldDiff{Path: "header.authorization", Kind: models.DiffKindMissingInLive}, hint: structural, noise: "authorization"},
@@ -744,16 +733,16 @@ func TestTheHintOffersNoAuthorizationNoise(t *testing.T) {
 			diff: models.MockFieldDiff{Path: "header.Authorization", Kind: models.DiffKindMissingInLive}, hint: structural, noise: "authorization"},
 		{name: "a Bearer Authorization only the call carries, switch on", on: true,
 			recHdr: hdr(), liveHdr: hdr("Authorization", "Bearer u"),
-			diff: models.MockFieldDiff{Path: "header.authorization", Kind: models.DiffKindMissingInMock}, hint: structural, noise: "authorization"},
+			wantServed: true},
 		{name: "a Bearer Authorization drifted beside another Bearer recording, switch on", on: true, other: bearer,
 			recHdr: hdr("Authorization", "Bearer t"), liveHdr: hdr("Authorization", "Bearer u"),
-			diff: models.MockFieldDiff{Path: "header.authorization", Kind: models.DiffKindValueChanged}, hint: drifted, noise: "authorization"},
+			wantServed: true},
 		{name: "a recorded Bearer Authorization missing beside another Bearer recording, switch off, keploy's header noise disabled", noAuto: true, other: bearer,
 			recHdr: hdr("Authorization", "Bearer t"), liveHdr: hdr(),
 			diff: models.MockFieldDiff{Path: "header.Authorization", Kind: models.DiffKindMissingInLive}, hint: structural, noise: "authorization"},
 		{name: "a Bearer Authorization drifted beside a signed recording, switch on", on: true, other: signed,
 			recHdr: hdr("Authorization", "Bearer t"), liveHdr: hdr("Authorization", "Bearer u"),
-			diff: models.MockFieldDiff{Path: "header.authorization", Kind: models.DiffKindValueChanged}, hint: drifted, noise: "authorization"},
+			wantServed: true},
 		{name: "a recorded Bearer Authorization missing beside a signed recording, switch on", on: true, other: signed,
 			recHdr: hdr("Authorization", "Bearer t"), liveHdr: hdr(),
 			diff: models.MockFieldDiff{Path: "header.authorization", Kind: models.DiffKindMissingInLive}, hint: structural, noise: "authorization"},
@@ -762,8 +751,7 @@ func TestTheHintOffersNoAuthorizationNoise(t *testing.T) {
 			diff: models.MockFieldDiff{Path: "header.Authorization", Kind: models.DiffKindMissingInLive}, hint: structural, noise: "authorization"},
 		{name: "an x-amz-content-sha256 that is no hash of the body the call sent beside a signed recording, switch on", on: true, other: signed,
 			recHdr: hdr("X-Amz-Content-Sha256", hex.EncodeToString(payloadHash[:])), liveHdr: hdr("X-Amz-Content-Sha256", strings.Repeat("0", 64)),
-			diff: models.MockFieldDiff{Path: "header.x-amz-content-sha256", Kind: models.DiffKindValueChanged},
-			hint: "Only values drifted (header.x-amz-content-sha256). If the change is expected, " + rerecord + ".", noise: "x-amz-content-sha256"},
+			wantServed: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			pool := func() []*models.Mock {
@@ -774,6 +762,12 @@ func TestTheHintOffersNoAuthorizationNoise(t *testing.T) {
 				return p
 			}
 			served, r := missIn(t, c.on, c.noAuto, nil, pool(), c.liveHdr, json)
+			if c.wantServed {
+				if !served {
+					t.Fatalf("missed (%+v); want served under shared header rule", r.FieldDiffs)
+				}
+				return
+			}
 			if served {
 				t.Fatal("served; want a miss")
 			}

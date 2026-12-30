@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
@@ -58,22 +59,25 @@ type procKey struct {
 }
 
 type Registry struct {
-	mu       sync.Mutex
-	proc     Proc
-	slack    time.Duration
-	workers  map[uint32]*worker
-	all      []*Start
-	byRoot   map[procKey]*Start
-	byProc   map[procKey]*Start
-	byPID    map[uint32]*Start
-	conns    map[string]uint32
-	child    map[string]bool
-	root     string
-	sets     map[string]models.SetTable
-	universe map[string]struct{}
-	marked   bool
-	onMark   []func()
-	begins   uint64 // Begin calls so far; numbers test frames
+	mu           sync.Mutex
+	proc         Proc
+	slack        time.Duration
+	workers      map[uint32]*worker
+	all          []*Start
+	byRoot       map[procKey]*Start
+	byProc       map[procKey]*Start
+	byPID        map[uint32]*Start
+	conns        map[string]uint32
+	child        map[string]bool
+	root         string
+	sets         map[string]models.SetTable
+	setOwners    map[string]map[string]map[string]struct{} // setKey -> mockName -> owning test places
+	universe     map[string]struct{}
+	marked       bool
+	onMark       []func()
+	begins       uint64        // Begin calls so far; numbers test frames
+	anyTestBegun atomic.Bool   // true once any non-suite test has begun since Reset
+	seq          atomic.Uint64 // monotonic scope-boundary version (Begin, End, SetTable, Reset)
 	// origin is, under the proven switch, the process each recorded
 	// connection came from (origin.go).
 	origin origins
@@ -107,10 +111,25 @@ func (r *Registry) Reset() {
 	r.child = nil
 	r.root = ""
 	r.sets = nil
+	r.setOwners = nil
 	r.universe = nil
 	r.marked = false
+	r.anyTestBegun.Store(false)
 	r.resetOrigins()
 	r.resetDests()
+	r.seq.Add(1)
+}
+
+// AnyTestBegun reports whether any non-suite test has begun on this registry
+// since its last Reset.
+func (r *Registry) AnyTestBegun() bool {
+	return r.anyTestBegun.Load()
+}
+
+// Version returns the registry's monotonic scope-boundary version. It advances
+// on Reset, Begin, End, and SetTable, and never changes on mock consumes.
+func (r *Registry) Version() uint64 {
+	return r.seq.Load()
 }
 
 func (r *Registry) Begin(pid uint32, name, dir string, suite bool, at time.Time) {
@@ -126,13 +145,16 @@ func (r *Registry) Begin(pid uint32, name, dir string, suite bool, at time.Time)
 	if suite {
 		w.frames = []*frame{{place: "", opened: at, counts: map[string]int{}}}
 		w.suite = true
+		r.seq.Add(1)
 		return
 	}
 	if len(w.frames) == 0 {
 		w.frames = []*frame{{place: "", opened: at, counts: map[string]int{}}}
 	}
 	r.begins++
+	r.anyTestBegun.Store(true)
 	w.frames = append(w.frames, &frame{place: name, opened: at, counts: map[string]int{}, seq: r.begins})
+	r.seq.Add(1)
 }
 
 func (r *Registry) End(pid uint32, name string, suite bool, at time.Time) {
@@ -148,6 +170,7 @@ func (r *Registry) End(pid uint32, name string, suite bool, at time.Time) {
 	if suite {
 		w.frames = nil
 		w.suite = false
+		r.seq.Add(1)
 		return
 	}
 	for i := len(w.frames) - 1; i >= 1; i-- {
@@ -156,6 +179,7 @@ func (r *Registry) End(pid uint32, name string, suite bool, at time.Time) {
 			if i == 1 {
 				w.frames[0] = &frame{place: "after:" + name, opened: at, counts: map[string]int{}}
 			}
+			r.seq.Add(1)
 			return
 		}
 	}
@@ -362,6 +386,92 @@ func (r *Registry) Scope(pid uint32) string {
 	return fmt.Sprintf("w%d", a.w.pid)
 }
 
+// ColdCacheScope returns the open test ID (frame place), the process/set key,
+// and the open test's owned recording names for pid, or ok=false when pid is
+// outside any open test frame or unattributed.
+func (r *Registry) ColdCacheScope(pid uint32) (openTest, processKey string, ownNames map[string]struct{}, ok bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	a, err := r.attribute(pid)
+	if err != nil || a.w == nil || a.f == nil {
+		return "", "", nil, false
+	}
+	openTest = a.f.place
+	if r.sets != nil {
+		processKey = r.setOf(a.w.dir)
+		if st, has := r.sets[processKey]; has {
+			if list := st.Tests[a.f.place]; len(list) > 0 {
+				ownNames = make(map[string]struct{}, len(list))
+				for _, o := range list {
+					if o.Name != "" {
+						ownNames[o.Name] = struct{}{}
+					}
+				}
+			}
+		}
+	} else {
+		processKey = a.w.dir
+	}
+	return openTest, processKey, ownNames, true
+}
+
+// SetKeys returns the non-empty registered set/process keys installed via
+// SetTable, or nil when none are present.
+func (r *Registry) SetKeys() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.sets) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(r.sets))
+	for k := range r.sets {
+		if k != "" && k != models.PoolKeyNone {
+			keys = append(keys, k)
+		}
+	}
+	return keys
+}
+
+// OutsideTest reports whether a call from pid is outside every open test frame
+// (a.f == nil && err == nil), and whether the suite is an SDK-scoped suite
+// (pid belongs to a registered suite/worker a.w != nil, or a replay scope table
+// r.sets != nil is installed). Unlike View, it handles r.sets == nil as well as
+// r.sets != nil (external app servers and pid == 0), and returns outside=false
+// when two or more tests are open concurrently for an unattributed pid.
+func (r *Registry) OutsideTest(pid uint32) (outside, suiteScoped bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if w := r.findWorker(pid); w != nil {
+		if r.currentFrame(w) != nil {
+			return false, false
+		}
+		return true, true
+	}
+	_, f, n := r.openTest()
+	if n > 1 || f != nil {
+		return false, false
+	}
+	return true, r.sets != nil
+}
+
+// findWorker walks pid's ancestor chain to the nearest registered worker
+// without allocating a path slice. Registered worker PIDs and pid <= 1 return
+// immediately with zero allocations and without reading /proc.
+func (r *Registry) findWorker(pid uint32) *worker {
+	cur := pid
+	for i := 0; i < 64 && cur > 1; i++ {
+		if w, ok := r.workers[cur]; ok {
+			return w
+		}
+		p, ok := r.proc.Parent(cur)
+		if !ok {
+			return nil
+		}
+		cur = p
+	}
+	return nil
+}
+
 // Unattributed is why a call is served no recording: its process descends
 // from no process that began a test or the suite (an app server the tests did
 // not start, a call from a test process whose pid was sent from another pid
@@ -509,18 +619,31 @@ func (r *Registry) SetTable(root string, sets map[string]models.SetTable) {
 	defer r.mu.Unlock()
 	r.root = root
 	r.sets = sets
+	r.setOwners = make(map[string]map[string]map[string]struct{}, len(sets))
+	r.anyTestBegun.Store(false)
 	r.universe = map[string]struct{}{}
-	for _, st := range sets {
+	for setKey, st := range sets {
 		for _, names := range st.Boots {
 			for _, n := range names {
 				r.universe[n] = struct{}{}
 			}
 		}
-		for _, owned := range st.Tests {
+		owners := make(map[string]map[string]struct{})
+		for place, owned := range st.Tests {
 			for _, o := range owned {
 				r.universe[o.Name] = struct{}{}
+				if o.Name == "" || place == "" {
+					continue
+				}
+				ps := owners[o.Name]
+				if ps == nil {
+					ps = make(map[string]struct{}, 1)
+					owners[o.Name] = ps
+				}
+				ps[place] = struct{}{}
 			}
 		}
+		r.setOwners[setKey] = owners
 		for _, n := range st.Runner {
 			r.universe[n] = struct{}{}
 		}
@@ -528,6 +651,7 @@ func (r *Registry) SetTable(root string, sets map[string]models.SetTable) {
 	for _, s := range r.all {
 		r.bind(s)
 	}
+	r.seq.Add(1)
 }
 
 func (r *Registry) Active() bool {
@@ -669,6 +793,41 @@ func (r *Registry) Owns(pid uint32, name string) (owned, known bool) {
 		}
 	}
 	return false, true
+}
+
+// MappedToOtherTest reports whether the mapping table for pid's set assigns
+// name to a test other than pid's currently open test. Returns (false, false)
+// when pid has no registered set table.
+func (r *Registry) MappedToOtherTest(pid uint32, name string) (other, known bool) {
+	if name == "" {
+		return false, false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.sets == nil {
+		return false, false
+	}
+	a, err := r.attribute(pid)
+	if err != nil || a.w == nil {
+		return false, false
+	}
+	setKey := r.setOf(a.w.dir)
+	if _, ok := r.sets[setKey]; !ok {
+		return false, false
+	}
+	if a.f == nil {
+		// No test is open for this worker (app start, gap, or late call
+		// after the test closed): outside-test rules decide.
+		return false, true
+	}
+	places := r.setOwners[setKey][name]
+	if len(places) == 0 {
+		return false, true
+	}
+	if _, own := places[a.f.place]; own {
+		return false, true
+	}
+	return true, true
 }
 
 // View is what a call from pid may be served now, in the run's replay table:
