@@ -4,7 +4,8 @@
 # app.py's /cart answers a quantity (field 2.2) and /clock also the time
 # (field 3). Recorded once, replayed against the same app and against one whose
 # quantity changed:
-#   - by default a changed field is named and fails nothing;
+#   - by default a changed field is named and fails nothing, and the test's
+#     report holds the bodies as text;
 #   - with --compare-all it fails, unless it is noise (body: ["3"]);
 #   - noise on one field hides no change in another;
 #   - a recording that lost its bytes (keploy/enterprise#4502) says to record
@@ -62,11 +63,22 @@ says() {
     grep 'its protobuf response is not the recorded one' "$1.txt" | grep "$2" | grep -qF "$3" || fail "$1.txt does not say $2: $3"
 }
 
+# reports NAME TEXT...: the last run's report holds each TEXT in a protobuf_text.
+reports() {
+    local log=$1 texts
+    shift
+    texts=$(sudo sh -c 'grep -h -A24 "protobuf_text:" "$(ls -td keploy/reports/test-run-*/ | head -1)"test-set-0-report.yaml')
+    for text in "$@"; do
+        grep -qF -- "$text" <<< "$texts" || fail "$log: the report's protobuf_text does not hold $text: $texts"
+    done
+}
+
 replay same 200 2 0
 says same post-clock-1 'field 3 changed'
 grep 'its protobuf response' same.txt | grep -q post-cart-1 && fail "same.txt says /cart changed, and it did not"
 replay changed 201 2 0
 says changed post-cart-1 'field 2.2 changed'
+reports changed '1: 820' '2: 200' '2: 201'
 replay asserted 200 1 1 --compare-all
 
 python3 - "$clock" <<'P'

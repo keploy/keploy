@@ -6358,7 +6358,8 @@ const (
 	legacyZstdCorruptedText = "\x28\xef\xbf\xbd\x2f\xef\xbf\xbd"
 )
 
-func contentEncodingFromMap(headers map[string]string) string {
+// ContentEncoding is a message's Content-Encoding in lower case, "" for none.
+func ContentEncoding(headers map[string]string) string {
 	for k, v := range headers {
 		if strings.EqualFold(k, "Content-Encoding") {
 			return strings.ToLower(strings.TrimSpace(v))
@@ -6385,7 +6386,7 @@ func NormalizeLegacyZstdHTTPBody(logger *zap.Logger, headers map[string]string, 
 	if *bodyUndecoded || len(*bodyRaw) > 0 || len(*body) < 4 {
 		return
 	}
-	if contentEncodingFromMap(headers) != "zstd" {
+	if ContentEncoding(headers) != "zstd" {
 		return
 	}
 	if strings.HasPrefix(*body, legacyZstdMagic) {

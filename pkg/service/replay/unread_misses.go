@@ -430,6 +430,7 @@ func (r *Replayer) startFailedRow(run *templates.Run, sent, view *models.TestCas
 		for i := range result.BodyResult {
 			result.BodyResult[i].Actual = got.Body
 		}
+		r.addProtobufText(result, &exp, got)
 		tr := row(result)
 		tr.Req = view.HTTPReq
 		tr.Res = models.HTTPResp{
