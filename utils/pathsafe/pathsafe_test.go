@@ -29,6 +29,7 @@ func TestValidateSingleSegment(t *testing.T) {
 	invalid := []string{
 		".", "..", "../x", "a/b", "/abs", `a\b`, `..\x`, `\\server\share`,
 		`\\?\C:`, "C:", "C:/x", "D:foo", "./a", "a/", "x/..",
+		"\x00", "test\x00",
 	}
 	for _, name := range invalid {
 		err := ValidateSingleSegment(name, true)

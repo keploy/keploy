@@ -45,7 +45,7 @@ func ValidateSingleSegment(name string, allowEmpty bool) error {
 		return fmt.Errorf("name must not be empty")
 	}
 	if name == "." || name == ".." ||
-		strings.ContainsAny(name, `/\:`) ||
+		strings.ContainsAny(name, `/\:`+"\x00") ||
 		filepath.VolumeName(name) != "" ||
 		filepath.IsAbs(name) ||
 		filepath.Clean(name) != name {
