@@ -2657,7 +2657,7 @@ func TestOnPruneAccountingConservation(t *testing.T) {
 		}
 	})
 
-	t.Run("EndRecording buffer clear credits EndRecordingBufferDrops for exact conservation", func(t *testing.T) {
+	t.Run("EndRecording saves pre-stop buffered mocks when bound and credits EndRecordingBufferDrops when unsavable", func(t *testing.T) {
 		out := make(chan *models.Mock, 16)
 		maps := make(chan models.TestMockMapping, 16)
 		mgr := openWindowManager(out, maps)
@@ -2681,10 +2681,28 @@ func TestOnPruneAccountingConservation(t *testing.T) {
 		bd := mgr.DropBreakdown()
 		_, pd, _, bufSize := mgr.GetDropStats()
 		const addedCountable = uint64(2)
-		gotTotal := uint64(len(sentMocks(out))) + uint64(len(pruned)) + uint64(len(dropped)) + uint64(pd) + bd.TotalUncountedDrops() + uint64(bufSize)
-		if len(pruned) != 0 || len(dropped) != 0 || bufSize != 0 || bd.EndRecordingBufferDrops != 2 || gotTotal != addedCountable {
-			t.Fatalf("EndRecording conservation mismatch: added=%d pruned=%d onDrop=%d buf=%d breakdown=%+v total=%d",
-				addedCountable, len(pruned), len(dropped), bufSize, bd, gotTotal)
+		sent := sentMocks(out)
+		gotTotal := uint64(len(sent)) + uint64(len(pruned)) + uint64(len(dropped)) + uint64(pd) + bd.TotalUncountedDrops() + uint64(bufSize)
+		if len(sent) != 2 || len(pruned) != 0 || len(dropped) != 0 || bufSize != 0 || bd.EndRecordingBufferDrops != 0 || gotTotal != addedCountable {
+			t.Fatalf("EndRecording bound-save conservation mismatch: added=%d sent=%d pruned=%d onDrop=%d buf=%d breakdown=%+v total=%d",
+				addedCountable, len(sent), len(pruned), len(dropped), bufSize, bd, gotTotal)
+		}
+
+		// When outChan is unbound (mocks cannot be saved), EndRecording clears
+		// m.buffer and credits EndRecordingBufferDrops for exact conservation.
+		mgrUnbound := New(nil)
+		mgrUnbound.clock = func() time.Time { return now }
+		mgrUnbound.SetFirstRequestSignaled()
+		mgrUnbound.AddMock(pruneTestMockAt(now.Add(-time.Second), "end-unbound-1"))
+		mgrUnbound.AddMock(pruneTestMockAt(now.Add(-500*time.Millisecond), "end-unbound-2"))
+		mgrUnbound.AddMock(unreadAt(now.Add(-200*time.Millisecond), true))
+		mgrUnbound.EndRecording()
+		bdU := mgrUnbound.DropBreakdown()
+		_, pdU, _, bufU := mgrUnbound.GetDropStats()
+		gotU := uint64(pdU) + bdU.TotalUncountedDrops() + uint64(bufU)
+		if bufU != 0 || bdU.EndRecordingBufferDrops != 2 || gotU != addedCountable {
+			t.Fatalf("EndRecording unbound conservation mismatch: added=%d buf=%d breakdown=%+v total=%d",
+				addedCountable, bufU, bdU, gotU)
 		}
 	})
 }

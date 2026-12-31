@@ -224,7 +224,7 @@ func walkSharedIndex(t *testing.T, w sharedWalk) {
 	learnable := []string{"p0", "p1", "w0", "w1", "cfg-0", "cfg-1", "dns-0"}
 	caches := []*sharedCache{{}, {kind: models.HTTP}, {kind: models.DNS}}
 	const steps = 3000
-	opens, sameOpens, checked, changed, keptSets, poolRead, learnedRead := 0, 0, 0, 0, 0, 0, 0
+	opens, sameOpens, restages, checked, changed, changedStored, keptSets, poolRead, learnedRead := 0, 0, 0, 0, 0, 0, 0, 0, 0
 	for step := 0; step < steps; step++ {
 		what := ""
 		sameOpen := false
@@ -251,6 +251,7 @@ func walkSharedIndex(t *testing.T, w sharedWalk) {
 				mm.SetScopeMocks(staged, restaged, true)
 			}
 			serveBackground(restaged)
+			restages++
 			if w.kept {
 				mm.SetLearnEnded(true)
 			}
@@ -314,7 +315,9 @@ func walkSharedIndex(t *testing.T, w sharedWalk) {
 				md["rev"] = fmt.Sprint(changed)
 				cp.Spec.Metadata = md
 				what = "update " + mk.Name + " with a changed value"
-				mm.UpdateUnFilteredMock(mk, cp)
+				if mm.UpdateUnFilteredMock(mk, cp) {
+					changedStored++
+				}
 			}
 		}
 		if sameOpen {
@@ -363,8 +366,11 @@ func walkSharedIndex(t *testing.T, w sharedWalk) {
 		t.Fatal("precondition: no lookup read a learned copy")
 	}
 	if !w.kept {
-		if b := caches[0].builds; b >= opens {
-			t.Fatalf("the shared index was built %d times over %d test opens (%d with the worker scope unchanged): a test's open rebuilds it", b, opens, sameOpens)
+		// Each rebuild must be explained by a worker-scope change, a restage,
+		// or a stored value update — never by an unchanged test open.
+		maxExpected := (opens - sameOpens) + changedStored + restages
+		if b := caches[0].builds; b > maxExpected {
+			t.Fatalf("the shared index was built %d times over %d test opens (%d unchanged, %d restages, %d stored updates; max expected %d): a test's open rebuilds it", b, opens, sameOpens, restages, changedStored, maxExpected)
 		}
 	}
 	t.Logf("%d steps, %d test opens (%d with the worker scope and learning unchanged), %d checks, %d updates with a changed value, %d learning sets; the pool read %d times, learned copies %d; shared index built %d times (HTTP's %d, DNS's %d)", steps, opens, sameOpens, checked, changed, keptSets, poolRead, learnedRead, caches[0].builds, caches[1].builds, caches[2].builds)

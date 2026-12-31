@@ -400,6 +400,7 @@ func mockStateDeleted(mock *models.Mock) models.MockState {
 		ResTimestampMock: models.FormatMockTimestamp(mock.Spec.ResTimestampMock),
 		AnswerPlaced:     models.IsAnswerPlaced(mock),
 		ReqBodyNoise:     reqBodyNoiseOf(mock.Spec),
+		AutoLearnedNoise: autoLearnedNoiseOf(mock.Spec),
 		Variables:        variablesOf(mock.Spec),
 		Clocks:           clocksOf(mock.Spec),
 		Binds:            bindsOf(mock.Spec),

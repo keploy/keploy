@@ -1,11 +1,14 @@
 package models
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"hash/fnv"
 	"maps"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -65,6 +68,15 @@ type BatchPayloadSource interface {
 	LoadPayloadBatch(ctx context.Context, ats []PayloadAt) ([]*Mock, error)
 }
 
+// StreamPayloadSource is an optional PayloadSource capability that opens the
+// backing mock file once and yields decoded mocks in order in chunks bounded
+// by maxChunkBytes (0 or negative means one mock at a time). Callers must not
+// retain the yielded slice across invocations so peak hydrated memory stays
+// bounded inside a single batched-v1 wire frame.
+type StreamPayloadSource interface {
+	StreamPayloads(ctx context.Context, ats []PayloadAt, maxChunkBytes int, yield func(startIdx int, loaded []*Mock) error) error
+}
+
 // BatchPayloadMutator changes a batch of mocks' payloads before they are sent
 // to the agent (for example, batching KMS decryption across a 500-mock batch).
 // Like PayloadMutator, it may change each mock's payload only.
@@ -75,6 +87,28 @@ type BatchPayloadMutator func(ctx context.Context, mocks []*Mock) error
 type BatchPayloadMutatorSource interface {
 	SetBatchPayloadMutator(mutate BatchPayloadMutator)
 	BatchPayloadMutator() BatchPayloadMutator
+}
+
+// PayloadBatchPrefetcher prefetches external resources (for example, batched
+// KMS plaintexts) across a whole wire batch of mocks before per-mock
+// PayloadMutator calls run.
+type PayloadBatchPrefetcher func(ctx context.Context, mocks []*Mock) error
+
+// BatchPayloadPrefetchSource is an optional PayloadSource capability that
+// registers a PayloadBatchPrefetcher separately from PayloadMutator so
+// streaming hydration (ForEachPayload) can collect encrypted token carriers
+// across an entire wire batch in one prefetch pass before streaming full
+// bodies one mock at a time.
+type BatchPayloadPrefetchSource interface {
+	SetBatchPayloadPrefetcher(prefetch PayloadBatchPrefetcher)
+	BatchPayloadPrefetcher() PayloadBatchPrefetcher
+}
+
+// RawPayloadStreamSource is an optional PayloadSource capability that opens
+// the backing file once, streams each document's raw bytes sequentially via a
+// reused buffer, and lazily decodes only documents for which decode is called.
+type RawPayloadStreamSource interface {
+	StreamRawPayloads(ctx context.Context, ats []PayloadAt, yield func(idx int, raw []byte, decode func() (*Mock, error)) error) error
 }
 
 // PayloadAt is where a mock's document is in its file: the Length bytes from
@@ -137,8 +171,82 @@ func (e *TestCaseRefusal) Error() string {
 
 func (e *TestCaseRefusal) Unwrap() error { return e.Err }
 
+type onDiskHTTPCall struct {
+	method      string
+	host        string
+	path        string
+	sequence    string
+	hasCall     bool
+	hasSequence bool
+}
+
+type onDiskOverlap struct {
+	shape  uint64
+	exact  uint64
+	coarse uint64
+	isRead bool
+	class  OutsideCallClass
+}
+
+type onDiskRecordedCall struct {
+	call   RecordedCall
+	sealed bool
+}
+
+// internHTTPMethod returns a compile-time constant for standard HTTP methods
+// so LeavePayloadOnDisk does not heap-allocate a cloned string per mock.
+func internHTTPMethod(m string) string {
+	switch m {
+	case "GET":
+		return "GET"
+	case "POST":
+		return "POST"
+	case "PUT":
+		return "PUT"
+	case "DELETE":
+		return "DELETE"
+	case "PATCH":
+		return "PATCH"
+	case "HEAD":
+		return "HEAD"
+	case "OPTIONS":
+		return "OPTIONS"
+	case "CONNECT":
+		return "CONNECT"
+	case "TRACE":
+		return "TRACE"
+	default:
+		return strings.Clone(m)
+	}
+}
+
+// internWriteKind returns a compile-time constant for common static write-kind
+// strings instead of heap-cloning them per mock.
+func internWriteKind(wk string) string {
+	switch wk {
+	case "":
+		return ""
+	case "insert":
+		return "insert"
+	case "update":
+		return "update"
+	case "delete":
+		return "delete"
+	case "findAndModify":
+		return "findAndModify"
+	case "bulkWrite":
+		return "bulkWrite"
+	case "write":
+		return "write"
+	default:
+		return strings.Clone(wk)
+	}
+}
+
 // payloadOnDisk is where a mock's payload was left, and what the replay asks
-// of the payload, answered before it was.
+// of the payload, answered before it was. Protocol-rare metadata lives in
+// optional sub-structs (nil unless populated) so non-matching protocols pay
+// only one pointer instead of hundreds of zero bytes.
 type payloadOnDisk struct {
 	src PayloadSource
 	at  PayloadAt
@@ -147,53 +255,58 @@ type payloadOnDisk struct {
 	// its whole recorded command) is not kept (longSummary, longTarget): it
 	// is worked out again from the payload when it is asked for, which only
 	// a report naming the mock does.
-	summary, target         string
-	longSummary, longTarget bool
+	summary, target string
+	bgShapeKey      string
 	// fingerprint is RequestFingerprint's.
 	fingerprint string
-	// matched has the bit of each registry in onDiskPredicates that matched
-	// the mock.
-	matched uint8
-	// mysqlStatementLifecycle and mysqlSessionReusable are
-	// IsMySQLStatementLifecycle's and mysqlIsSessionReusableCommand's.
-	mysqlStatementLifecycle bool
-	mysqlSessionReusable    bool
-	// authored is IsAuthored's: whether the mock's Spec.Authored was set.
-	authored bool
-	// messageDelivery is isBuiltInMessageDelivery's: whether the mock carries
-	// a built-in broker message delivery (SQS ReceiveMessage with Messages,
-	// Kafka Fetch with records), answered before the payload was dropped.
-	messageDelivery bool
 	// replaces is Replaces': the recording a derived mock replaces in its
 	// own test.
 	replaces string
-	// fault is a copy of the mock's Spec.Fault (FaultOf), nil for none: what
-	// a replay's summary names when the mock was served (FaultServed).
-	fault *Fault
-	// httpPassThrough keeps the minimal HTTP request metadata (host, port,
-	// method, path, and fingerprint headers only) needed to run
-	// AnsweredByPassThrough after Spec.HTTPReq is dropped.
-	httpPassThrough *httpPassThroughMeta
-	// httpSequence is HTTPSequenceKey of an HTTP mock's request (method,
-	// URL, body hash): the part of StatefulSequenceKey the payload gives. The
-	// rest (whether the mock is a cursor recording, and its lifetime class)
-	// is worked out from the mock's state when it is asked for, as a replay
-	// can change that state either way (curation re-classing a mock as
-	// background config). hasHTTPSequence is false for a mock with no HTTP
-	// request.
-	httpSequence    string
-	hasHTTPSequence bool
-	// consumerLoop is ConsumerLoopOf's: a registered predicate (Kafka's
-	// Fetch/OffsetCommit) reads the payload's requests.
-	consumerLoop ConsumerLoopInfo
+	// writeKind is WriteKindOf's, worked out before the payload is dropped so
+	// CLI-side window derivation and background write accounting see the
+	// registered write kind on slim mocks loaded from mocks.yaml.
+	writeKind string
 	// asRead is stateDigest of the mock when its payload was left on disk:
 	// RecordedDocument tells by it whether the mock is still as recorded.
 	asRead uint64
+	// fault is a copy of the mock's Spec.Fault (FaultOf), nil for none: what
+	// a replay's summary names when the mock was served (FaultServed).
+	fault *Fault
+	// httpPassThrough keeps HTTP passthrough metadata ONLY when the parsed
+	// host/method/path differ from httpCall (or httpCall is nil). In the common
+	// case, AnsweredByPassThrough reuses httpCall's host/method/path with
+	// httpPassThroughPort and httpPassThroughHdr (nil unless a header matches
+	// a telemetry fingerprint), avoiding per-mock heap allocations for 30k-mock
+	// HTTP/SQS sets.
+	httpPassThrough    *httpPassThroughMeta
+	httpPassThroughHdr map[string][]string
+	// httpCall retains httpCallOf(m) and HTTPSequenceKey for HTTP/HTTP2 mocks
+	// (nil for all non-HTTP protocols).
+	httpCall *onDiskHTTPCall
+	// overlap holds the compact 24-byte overlap identity computed ONLY when
+	// computeShape is true (nil for all non-overlap mocks).
+	overlap *onDiskOverlap
+	// consumerLoop is ConsumerLoopOf's (nil when Role == 0).
+	consumerLoop *ConsumerLoopInfo
+	// recordedCall caches RecordedCallOf's short shape string for HTTP and
+	// MongoDB mocks before LeavePayloadOnDisk clears Spec (nil for other kinds).
+	recordedCall *onDiskRecordedCall
 	// deps is DepsOf's for a kind other than HTTP whose kind registers a
-	// MockDepsFunc (MySQL's prepared statements), worked out while the
-	// payload was in memory: those read only the payload and the metadata
-	// kept with the mock.
-	deps MockDeps
+	// MockDepsFunc (nil when empty).
+	deps *MockDeps
+	// httpPassThroughPort pairs with hasHTTPPassThrough.
+	httpPassThroughPort uint32
+	// matched has the bit of each registry in onDiskPredicates that matched
+	// the mock.
+	matched uint8
+	// Packed boolean flags (zero padding waste).
+	longSummary             bool
+	longTarget              bool
+	mysqlStatementLifecycle bool
+	mysqlSessionReusable    bool
+	authored                bool
+	messageDelivery         bool
+	hasHTTPPassThrough      bool
 }
 
 // onDiskPredicates is every registry whose predicates read a mock's payload;
@@ -216,20 +329,73 @@ func predicateBit(r *mockPredicates) uint8 {
 // whose lifetime is derived (DeriveLifetime), and nothing else holds its
 // payload.
 func (m *Mock) LeavePayloadOnDisk(src PayloadSource, at PayloadAt) {
+	m.LeavePayloadOnDiskForOverlap(src, at, false)
+}
+
+// LeavePayloadOnDiskForOverlap is LeavePayloadOnDisk that, when computeShape
+// is true (the recording lies in an overlap component), also computes and
+// retains the 24-byte canonical call-shape key and read-only class before the
+// payload is dropped from memory.
+func (m *Mock) LeavePayloadOnDiskForOverlap(src PayloadSource, at PayloadAt, computeShape bool) {
 	d := &payloadOnDisk{
 		src:                     src,
 		at:                      at,
 		mysqlStatementLifecycle: m.IsMySQLStatementLifecycle(),
 		mysqlSessionReusable:    mysqlIsSessionReusableCommand(m),
 	}
+	if computeShape {
+		shape, exact, coarse, isRead, cls, ok := computeOverlapKeysFull(m)
+		if ok {
+			d.overlap = &onDiskOverlap{
+				shape:  shape,
+				exact:  exact,
+				coarse: coarse,
+				isRead: isRead,
+				class:  cls,
+			}
+		}
+	}
 	d.fingerprint = requestFingerprint(m)
 	d.summary, d.longSummary = keptDisplay(MockSummaryFromSpec(m))
 	d.target, d.longTarget = keptDisplay(MockTargetFromSpec(m))
+	d.bgShapeKey = strings.Clone(MockBackgroundShapeKey(m))
 	d.authored = m.Spec.Authored != nil
 	d.messageDelivery, _ = isBuiltInMessageDelivery(m)
 	d.replaces = m.Spec.Authored.replaces()
-	d.httpPassThrough = extractHTTPPassThrough(m)
-	d.consumerLoop = consumerLoopHooks.lookup(m)
+	if method, host, path, ok := httpCallOf(m); ok {
+		d.httpCall = &onDiskHTTPCall{
+			method:  internHTTPMethod(method),
+			host:    strings.Clone(host),
+			path:    strings.Clone(path),
+			hasCall: true,
+		}
+	}
+	if ptHost, ptPort, ptMethod, ptPath, ptHdr, ok := extractHTTPPassThroughFields(m); ok {
+		if d.httpCall != nil && d.httpCall.hasCall && ptHost == d.httpCall.host && ptMethod == d.httpCall.method && ptPath == d.httpCall.path {
+			d.httpPassThroughPort = ptPort
+			d.httpPassThroughHdr = ptHdr
+			d.hasHTTPPassThrough = true
+		} else {
+			d.httpPassThrough = &httpPassThroughMeta{
+				host:   strings.Clone(ptHost),
+				port:   ptPort,
+				method: internHTTPMethod(ptMethod),
+				path:   strings.Clone(ptPath),
+				header: ptHdr,
+			}
+		}
+	}
+	if cl := consumerLoopHooks.lookup(m); cl.Role != 0 || cl.ClientID != "" {
+		clCopy := cl
+		d.consumerLoop = &clCopy
+	}
+	if wk, ok := WriteKindOf(m); ok {
+		d.writeKind = internWriteKind(wk)
+	}
+	if m.Kind == HTTP || m.Kind == Mongo {
+		rc, sealed := recordedCallFromSpec(m)
+		d.recordedCall = &onDiskRecordedCall{call: rc, sealed: sealed}
+	}
 	if m.Kind == HTTP && m.Spec.HTTPReq != nil {
 		// Kept for every HTTP mock, not only a cursor recording: a replay can
 		// make a mock one later (curation's ReclassAsBackgroundConfig turns a
@@ -237,10 +403,15 @@ func (m *Mock) LeavePayloadOnDisk(src PayloadSource, at PayloadAt) {
 		// again, which the lax kind fallback makes a cursor recording), and
 		// it must then answer StatefulSequenceKey and DepsOf as the mock
 		// whole does. The cost is one body hash per HTTP mock on read.
-		d.httpSequence = HTTPSequenceKey(string(m.Spec.HTTPReq.Method), m.Spec.HTTPReq.URL, m.Spec.HTTPReq.Body)
-		d.hasHTTPSequence = true
+		if d.httpCall == nil {
+			d.httpCall = &onDiskHTTPCall{}
+		}
+		d.httpCall.sequence = HTTPSequenceKey(string(m.Spec.HTTPReq.Method), m.Spec.HTTPReq.URL, m.Spec.HTTPReq.Body)
+		d.httpCall.hasSequence = true
 	} else if fn := mockDepsFuncOf(m.Kind); fn != nil {
-		d.deps = fn(m)
+		if deps := fn(m); len(deps.Provides) > 0 || len(deps.Requires) > 0 {
+			d.deps = &deps
+		}
 	}
 	if f := m.Spec.Fault; f != nil {
 		kept := *f
@@ -335,7 +506,14 @@ func keptDisplay(s string) (kept string, long bool) {
 // back (its file was rewritten once its set ran) has its kind's own, as a mock
 // that carries nothing identifying does.
 func (d *payloadOnDisk) display(m *Mock, of func(*Mock) string, unknown string) string {
-	read, err := d.src.LoadPayload(context.Background(), d.at)
+	return d.displayCtx(context.Background(), m, of, unknown)
+}
+
+func (d *payloadOnDisk) displayCtx(ctx context.Context, m *Mock, of func(*Mock) string, unknown string) string {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	read, err := d.src.LoadPayload(ctx, d.at)
 	if err != nil {
 		return unknown
 	}
@@ -346,19 +524,27 @@ func (d *payloadOnDisk) display(m *Mock, of func(*Mock) string, unknown string) 
 }
 
 // OnDiskView is what a report reads of a mock whose payload a replay's read
-// left on disk (LeavePayloadOnDisk), kept without the mock: its name and kind,
-// when its request was recorded, its lifetime, and what the read kept to name
-// it (its summary, target and request fingerprint), the payload read back
-// for what it did not keep. A replay's lookup of a set's mocks holds a view
-// of each, not the mock: the mock (the Mock, its metadata) is the set's read,
-// about a kilobyte a mock, and goes once the mocks are on the agent, rather
-// than for the rest of the set's run.
+// left on disk (LeavePayloadOnDisk), kept without the mock or its
+// *payloadOnDisk indexing state: its name and kind, when its request was
+// recorded, its lifetime, its on-disk source/offset, and what the read kept to
+// name it (its summary, target and request fingerprint), the payload read back
+// for what it did not keep. Because OnDiskView holds no pointer to
+// *payloadOnDisk, dropping the mock slices before Test 1 allows GC to reclaim
+// every *Mock and *payloadOnDisk (and its protocol indexing sub-structs)
+// before the test loop begins.
 type OnDiskView struct {
-	name       string
-	kind       Kind
-	recordedAt time.Time
-	lifetime   Lifetime
-	d          *payloadOnDisk
+	name        string
+	kind        Kind
+	recordedAt  time.Time
+	lifetime    Lifetime
+	src         PayloadSource
+	at          PayloadAt
+	summary     string
+	target      string
+	bgShapeKey  string
+	fingerprint string
+	longSummary bool
+	longTarget  bool
 }
 
 // OnDiskView is m's view (above); nil when m's payload is in memory.
@@ -366,7 +552,21 @@ func (m *Mock) OnDiskView() *OnDiskView {
 	if !m.PayloadOnDisk() {
 		return nil
 	}
-	return &OnDiskView{name: m.Name, kind: m.Kind, recordedAt: m.Spec.ReqTimestampMock, lifetime: m.TestModeInfo.Lifetime, d: m.onDisk}
+	d := m.onDisk
+	return &OnDiskView{
+		name:        m.Name,
+		kind:        m.Kind,
+		recordedAt:  m.Spec.ReqTimestampMock,
+		lifetime:    m.TestModeInfo.Lifetime,
+		src:         d.src,
+		at:          d.at,
+		summary:     d.summary,
+		target:      d.target,
+		bgShapeKey:  d.bgShapeKey,
+		fingerprint: d.fingerprint,
+		longSummary: d.longSummary,
+		longTarget:  d.longTarget,
+	}
 }
 
 // skeleton is the mock the view is of, as display reads it: its name and
@@ -375,30 +575,362 @@ func (v *OnDiskView) skeleton() *Mock {
 	return &Mock{Name: v.name, Kind: v.kind}
 }
 
+func (v *OnDiskView) display(of func(*Mock) string, unknown string) string {
+	if v == nil || v.src == nil {
+		return unknown
+	}
+	read, err := v.src.LoadPayload(context.Background(), v.at)
+	if err != nil {
+		return unknown
+	}
+	c := *v.skeleton()
+	c.onDisk = nil
+	c.Spec = read.Spec
+	return of(&c)
+}
+
 // Summary is MockSummaryFromSpec of the mock.
 func (v *OnDiskView) Summary() string {
-	if v.d.longSummary {
-		return v.d.display(v.skeleton(), MockSummaryFromSpec, string(v.kind))
+	if v.longSummary {
+		return v.display(MockSummaryFromSpec, string(v.kind))
 	}
-	return v.d.summary
+	return v.summary
+}
+
+// BackgroundShapeKey is MockBackgroundShapeKey of the mock computed before
+// LeavePayloadOnDisk stripped its payload from memory.
+func (v *OnDiskView) BackgroundShapeKey() string {
+	if v == nil {
+		return ""
+	}
+	return v.bgShapeKey
 }
 
 // Target is MockTargetFromSpec of the mock.
 func (v *OnDiskView) Target() string {
-	if v.d.longTarget {
-		return v.d.display(v.skeleton(), MockTargetFromSpec, "")
+	if v.longTarget {
+		return v.display(MockTargetFromSpec, "")
 	}
-	return v.d.target
+	return v.target
 }
 
 // Operation is MockOperation of the mock as recorded, its payload read back:
 // a read keeps none of it.
 func (v *OnDiskView) Operation() string {
-	return v.d.display(v.skeleton(), MockOperation, "")
+	return v.display(MockOperation, "")
+}
+
+// CallKey is MockCallKey of the mock as recorded, reading its payload back on
+// demand without retaining it in memory.
+func (v *OnDiskView) CallKey() string {
+	return v.display(MockCallKey, "")
+}
+
+// OnDiskCallKeyResult holds the canonical call key computed from one on-disk
+// mock payload without retaining the payload in memory. NeedsMySQLPrepared is
+// true when the mock is a MySQL COM_STMT_EXECUTE packet whose SQL text must be
+// resolved from the set's COM_STMT_PREPARE recordings.
+type OnDiskCallKeyResult struct {
+	Key                string
+	NeedsMySQLPrepared bool
+}
+
+// CallKeyContext computes MockCallKey of the mock using ctx so cancellation
+// stops disk reads promptly. It also reports whether a MySQL COM_STMT_EXECUTE
+// recording requires prepared-statement resolution without a second disk read.
+func (v *OnDiskView) CallKeyContext(ctx context.Context) (OnDiskCallKeyResult, error) {
+	if v == nil || v.src == nil {
+		return OnDiskCallKeyResult{}, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return OnDiskCallKeyResult{}, err
+	}
+	read, err := v.src.LoadPayload(ctx, v.at)
+	if err != nil {
+		if ctx.Err() != nil {
+			return OnDiskCallKeyResult{}, ctx.Err()
+		}
+		return OnDiskCallKeyResult{}, err
+	}
+	if read == nil {
+		return OnDiskCallKeyResult{}, fmt.Errorf("on-disk payload missing for %q", v.at.Name)
+	}
+	c := *v.skeleton()
+	c.onDisk = nil
+	c.Spec = read.Spec
+	return onDiskCallKeyFromDecoded(&c), nil
+}
+
+func onDiskCallKeyFromDecoded(c *Mock) OnDiskCallKeyResult {
+	key := MockCallKey(c)
+	if key != "" {
+		return OnDiskCallKeyResult{Key: key}
+	}
+	if c.Kind == MySQL {
+		_, stmtID, _, _, isExec := MySQLPreparedStmtInfo(c)
+		if isExec && stmtID != 0 {
+			return OnDiskCallKeyResult{NeedsMySQLPrepared: true}
+		}
+	}
+	return OnDiskCallKeyResult{}
+}
+
+// onDiskBatchChunk bounds how many full on-disk mock payloads are decoded into
+// memory at once inside LoadOnDiskCallKeysBatch and
+// LoadOnDiskMySQLPreparedInfoBatch so large sets never materialize all payloads
+// simultaneously.
+const onDiskBatchChunk = 64
+
+// LoadOnDiskCallKeysBatch decodes a batch of on-disk views grouped by their
+// PayloadSource in bounded chunks via BatchPayloadSource.LoadPayloadBatch when
+// available, honoring ctx cancellation and returning an error if any payload
+// cannot be read (so callers fail closed to notice rather than false red).
+// Decoded payloads are discarded immediately after computing each call key.
+func LoadOnDiskCallKeysBatch(ctx context.Context, views []*OnDiskView) ([]OnDiskCallKeyResult, error) {
+	out := make([]OnDiskCallKeyResult, len(views))
+	if len(views) == 0 {
+		return out, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	type srcGroup struct {
+		src     PayloadSource
+		indices []int
+		ats     []PayloadAt
+	}
+	var groups []srcGroup
+	for i, v := range views {
+		if v == nil || v.src == nil {
+			continue
+		}
+		gi := -1
+		for k := range groups {
+			if groups[k].src == v.src {
+				gi = k
+				break
+			}
+		}
+		if gi < 0 {
+			groups = append(groups, srcGroup{src: v.src})
+			gi = len(groups) - 1
+		}
+		groups[gi].indices = append(groups[gi].indices, i)
+		groups[gi].ats = append(groups[gi].ats, v.at)
+	}
+	for _, g := range groups {
+		for start := 0; start < len(g.ats); start += onDiskBatchChunk {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			end := start + onDiskBatchChunk
+			if end > len(g.ats) {
+				end = len(g.ats)
+			}
+			chunkAts := g.ats[start:end]
+			chunkIdx := g.indices[start:end]
+			var loaded []*Mock
+			var batchOK bool
+			if batcher, ok := g.src.(BatchPayloadSource); ok {
+				var err error
+				loaded, err = batcher.LoadPayloadBatch(ctx, chunkAts)
+				if err != nil {
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					if errors.Is(err, ErrPayloadFileReplaced) {
+						return nil, err
+					}
+				} else if len(loaded) == len(chunkAts) {
+					batchOK = true
+				}
+			}
+			if !batchOK {
+				loaded = make([]*Mock, len(chunkAts))
+				for j, at := range chunkAts {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+					read, err := g.src.LoadPayload(ctx, at)
+					if err != nil {
+						if ctx.Err() != nil {
+							return nil, ctx.Err()
+						}
+						return nil, err
+					}
+					if read == nil {
+						return nil, fmt.Errorf("on-disk payload missing for %q", at.Name)
+					}
+					loaded[j] = read
+				}
+			}
+			for j, idx := range chunkIdx {
+				if loaded[j] == nil {
+					return nil, fmt.Errorf("on-disk payload missing for %q", chunkAts[j].Name)
+				}
+				c := *views[idx].skeleton()
+				c.onDisk = nil
+				c.Spec = loaded[j].Spec
+				out[idx] = onDiskCallKeyFromDecoded(&c)
+				loaded[j] = nil
+			}
+		}
+	}
+	return out, nil
+}
+
+// OnDiskMySQLPreparedInfo holds the prepared-statement metadata and direct call
+// key extracted from one on-disk MySQL mock without retaining its payload.
+type OnDiskMySQLPreparedInfo struct {
+	CallKey   string
+	ConnID    string
+	StmtID    uint32
+	SQLText   string
+	IsPrepare bool
+	IsExecute bool
+}
+
+// LoadOnDiskMySQLPreparedInfoBatch reads on-disk MySQL mock views in bounded
+// chunks via BatchPayloadSource.LoadPayloadBatch when supported, honoring ctx
+// cancellation, returning an error on unreadable payloads (fail closed), and
+// discarding each payload immediately after extraction.
+func LoadOnDiskMySQLPreparedInfoBatch(ctx context.Context, views []*OnDiskView) ([]OnDiskMySQLPreparedInfo, error) {
+	out := make([]OnDiskMySQLPreparedInfo, len(views))
+	if len(views) == 0 {
+		return out, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	type srcGroup struct {
+		src     PayloadSource
+		indices []int
+		ats     []PayloadAt
+	}
+	var groups []srcGroup
+	for i, v := range views {
+		if v == nil || v.src == nil || v.kind != MySQL {
+			continue
+		}
+		gi := -1
+		for k := range groups {
+			if groups[k].src == v.src {
+				gi = k
+				break
+			}
+		}
+		if gi < 0 {
+			groups = append(groups, srcGroup{src: v.src})
+			gi = len(groups) - 1
+		}
+		groups[gi].indices = append(groups[gi].indices, i)
+		groups[gi].ats = append(groups[gi].ats, v.at)
+	}
+	for _, g := range groups {
+		for start := 0; start < len(g.ats); start += onDiskBatchChunk {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			end := start + onDiskBatchChunk
+			if end > len(g.ats) {
+				end = len(g.ats)
+			}
+			chunkAts := g.ats[start:end]
+			chunkIdx := g.indices[start:end]
+			var loaded []*Mock
+			var batchOK bool
+			if batcher, ok := g.src.(BatchPayloadSource); ok {
+				var err error
+				loaded, err = batcher.LoadPayloadBatch(ctx, chunkAts)
+				if err != nil {
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					if errors.Is(err, ErrPayloadFileReplaced) {
+						return nil, err
+					}
+				} else if len(loaded) == len(chunkAts) {
+					batchOK = true
+				}
+			}
+			if !batchOK {
+				loaded = make([]*Mock, len(chunkAts))
+				for j, at := range chunkAts {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+					read, err := g.src.LoadPayload(ctx, at)
+					if err != nil {
+						if ctx.Err() != nil {
+							return nil, ctx.Err()
+						}
+						return nil, err
+					}
+					if read == nil {
+						return nil, fmt.Errorf("on-disk payload missing for %q", at.Name)
+					}
+					loaded[j] = read
+				}
+			}
+			for j, idx := range chunkIdx {
+				if loaded[j] == nil {
+					return nil, fmt.Errorf("on-disk payload missing for %q", chunkAts[j].Name)
+				}
+				c := *views[idx].skeleton()
+				c.onDisk = nil
+				c.Spec = loaded[j].Spec
+				connID, stmtID, sqlText, isPrep, isExec := MySQLPreparedStmtInfo(&c)
+				out[idx] = OnDiskMySQLPreparedInfo{
+					CallKey:   MockCallKey(&c),
+					ConnID:    connID,
+					StmtID:    stmtID,
+					SQLText:   sqlText,
+					IsPrepare: isPrep,
+					IsExecute: isExec,
+				}
+				loaded[j] = nil
+			}
+		}
+	}
+	return out, nil
+}
+
+// MySQLPreparedStmtInfo returns MySQLPreparedStmtInfo of the mock as recorded,
+// reading its payload back on demand without retaining it in memory.
+func (v *OnDiskView) MySQLPreparedStmtInfo() (connID string, stmtID uint32, sqlText string, isPrepare, isExecute bool) {
+	return v.MySQLPreparedStmtInfoContext(context.Background())
+}
+
+// MySQLPreparedStmtInfoContext returns MySQLPreparedStmtInfo of the mock as
+// recorded using ctx so cancellation stops disk reads promptly.
+func (v *OnDiskView) MySQLPreparedStmtInfoContext(ctx context.Context) (connID string, stmtID uint32, sqlText string, isPrepare, isExecute bool) {
+	if v == nil || v.src == nil || v.kind != MySQL {
+		return "", 0, "", false, false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	read, err := v.src.LoadPayload(ctx, v.at)
+	if err != nil || read == nil {
+		return "", 0, "", false, false
+	}
+	c := *v.skeleton()
+	c.onDisk = nil
+	c.Spec = read.Spec
+	return MySQLPreparedStmtInfo(&c)
 }
 
 // RequestFingerprint is the mock's Mock.RequestFingerprint.
-func (v *OnDiskView) RequestFingerprint() string { return v.d.fingerprint }
+func (v *OnDiskView) RequestFingerprint() string { return v.fingerprint }
 
 // RecordedAt is when the mock's request was recorded (its
 // Spec.ReqTimestampMock).
@@ -470,12 +1002,27 @@ func (m *Mock) IndexEntryBytes() int64 {
 	}
 	d := m.onDisk
 	// d.at.Name is m.Name's string, not a copy.
-	n += str(d.summary) + str(d.target) + str(d.fingerprint) + str(d.httpSequence) + str(d.consumerLoop.ClientID)
-	for _, k := range d.deps.Provides {
-		n += int(unsafe.Sizeof(k)) + str(k)
+	n += str(d.summary) + str(d.target) + str(d.fingerprint) + str(d.writeKind)
+	if hc := d.httpCall; hc != nil {
+		n += int(unsafe.Sizeof(*hc)) + str(hc.method) + str(hc.host) + str(hc.path) + str(hc.sequence)
 	}
-	for _, r := range d.deps.Requires {
-		n += int(unsafe.Sizeof(r)) + str(r.Key)
+	if ov := d.overlap; ov != nil {
+		n += int(unsafe.Sizeof(*ov))
+	}
+	if cl := d.consumerLoop; cl != nil {
+		n += int(unsafe.Sizeof(*cl)) + str(cl.ClientID)
+	}
+	if rc := d.recordedCall; rc != nil {
+		n += int(unsafe.Sizeof(*rc)) + str(rc.call.Shape)
+	}
+	if dp := d.deps; dp != nil {
+		n += int(unsafe.Sizeof(*dp))
+		for _, k := range dp.Provides {
+			n += int(unsafe.Sizeof(k)) + str(k)
+		}
+		for _, r := range dp.Requires {
+			n += int(unsafe.Sizeof(r)) + str(r.Key)
+		}
 	}
 	if f := d.fault; f != nil {
 		n += int(unsafe.Sizeof(*f)) + str(f.Observed)
@@ -489,6 +1036,14 @@ func (m *Mock) IndexEntryBytes() int64 {
 				for _, v := range vs {
 					n += str(v)
 				}
+			}
+		}
+	} else if d.httpPassThroughHdr != nil {
+		n += 48 + max(1, (len(d.httpPassThroughHdr)+6)/7)*(8+8*slot)
+		for k, vs := range d.httpPassThroughHdr {
+			n += str(k)
+			for _, v := range vs {
+				n += str(v)
 			}
 		}
 	}
@@ -645,6 +1200,268 @@ func WithPayloads(ctx context.Context, mocks []*Mock) ([]*Mock, int64, error) {
 	return out, readBack, nil
 }
 
+// ForEachPayload resolves mocks in exact order 0..len(mocks)-1 and passes each
+// resolved mock to fn without retaining the entire batch's decoded payloads in
+// memory at once.
+//
+// Contiguous runs of on-disk mocks sharing a PayloadSource are streamed using
+// StreamPayloadSource when available (opening the backing file once per run):
+//   - When no BatchPayloadMutator is registered, mocks are decoded and passed
+//     to fn one at a time (peak 1 decoded mock).
+//   - When a BatchPayloadMutator is registered, mocks are decoded in
+//     byte-bounded sub-batches of at most maxBatchBytes raw on-disk bytes
+//     (always at least 1 mock), mutated via BatchPayloadMutator with poolKey
+//     validation, passed to fn, and cleared immediately before the next chunk.
+//
+// Returns the total number of mocks read back from disk and any error.
+func ForEachPayload(ctx context.Context, mocks []*Mock, maxBatchBytes int, fn func(idx int, m *Mock) error) (int64, error) {
+	if len(mocks) == 0 {
+		return 0, nil
+	}
+	var readBack int64
+	for pos := 0; pos < len(mocks); {
+		m := mocks[pos]
+		if !m.PayloadOnDisk() {
+			if err := fn(pos, m); err != nil {
+				return readBack, err
+			}
+			pos++
+			continue
+		}
+		src := m.onDisk.src
+		runEnd := pos + 1
+		for runEnd < len(mocks) && mocks[runEnd].PayloadOnDisk() && mocks[runEnd].onDisk.src == src {
+			runEnd++
+		}
+		runLen := runEnd - pos
+		ats := make([]PayloadAt, runLen)
+		for i := 0; i < runLen; i++ {
+			ats[i] = mocks[pos+i].onDisk.at
+		}
+
+		var bm BatchPayloadMutator
+		if bmSrc, ok := src.(BatchPayloadMutatorSource); ok {
+			bm = bmSrc.BatchPayloadMutator()
+		}
+		var bp PayloadBatchPrefetcher
+		if bpSrc, ok := src.(BatchPayloadPrefetchSource); ok {
+			bp = bpSrc.BatchPayloadPrefetcher()
+		}
+		mut := src.PayloadMutator()
+
+		// Whole-batch streaming prefetch path: when the source supports raw
+		// scanning + single-mock streaming AND a separate batch prefetcher is
+		// wired, collect lightweight token-bearing copies across the entire
+		// wire batch in one pass (zero YAML decode on unencrypted mocks, compact
+		// token-only bodies on encrypted mocks), invoke bp ONCE for the whole
+		// wire batch, then stream full mock bodies one at a time through mut
+		// and fn. This preserves 1-batch KMS round-trip count (~13/100 MB) while
+		// keeping peak live hydrated structs bounded to one mock.
+		if bp != nil && mut != nil {
+			if rawSrc, okRaw := src.(RawPayloadStreamSource); okRaw {
+				if streamer, okStream := src.(StreamPayloadSource); okStream {
+					prefetchBatch := make([]*Mock, runLen)
+					var squeezeScratch []byte
+					if err := rawSrc.StreamRawPayloads(ctx, ats, func(rel int, raw []byte, decode func() (*Mock, error)) error {
+						stub := mocks[pos+rel]
+						// Binary/base64 protocols may hide ENC: inside base64 or
+						// wrapped/escaped payloads; squeeze whitespace, breaks, and
+						// splitting escapes in one linear pass and search markers on
+						// the squeezed bytes, decoding the whole message on any hit.
+						if isBase64EncProtocol(stub.Kind) {
+							if rawNeedsDecodeForTokenPrefetch(raw, &squeezeScratch) {
+								decoded, err := decode()
+								if err != nil {
+									return err
+								}
+								prefetchBatch[rel] = compactMockForTokenPrefetch(stub, decoded)
+								return nil
+							}
+							prefetchBatch[rel] = &Mock{Name: stub.Name, Kind: stub.Kind}
+							return nil
+						}
+						prefetchBatch[rel] = extractRawPrefetchCarrier(stub, raw)
+						return nil
+					}); err != nil {
+						squeezeScratch = nil
+						clear(prefetchBatch)
+						return readBack, err
+					}
+					squeezeScratch = nil
+					if err := bp(ctx, prefetchBatch); err != nil {
+						clear(prefetchBatch)
+						var refusal *MockPayloadRefusal
+						if errors.As(err, &refusal) {
+							return readBack, err
+						}
+						name := ""
+						if runLen > 0 && mocks[pos] != nil {
+							name = mocks[pos].Name
+						}
+						return readBack, &MockPayloadRefusal{Mock: name, Err: err}
+					}
+					clear(prefetchBatch)
+					prefetchBatch = nil
+
+					if err := streamer.StreamPayloads(ctx, ats, 0, func(startRel int, loaded []*Mock) error {
+						readBack += int64(len(loaded))
+						for j, raw := range loaded {
+							loaded[j] = nil
+							stub := mocks[pos+startRel+j]
+							c := stub.ShallowCopy()
+							c.onDisk = nil
+							c.Spec = raw.Spec
+							c.Noise = raw.Noise
+							if err := MutatePayload(ctx, c, mut); err != nil {
+								return err
+							}
+							if err := fn(pos+startRel+j, c); err != nil {
+								return err
+							}
+						}
+						return nil
+					}); err != nil {
+						return readBack, err
+					}
+					pos = runEnd
+					continue
+				}
+			}
+		}
+
+		emitChunk := func(startRel int, loaded []*Mock) error {
+			readBack += int64(len(loaded))
+			if bm != nil {
+				copies := make([]*Mock, len(loaded))
+				before := make([]poolKey, len(loaded))
+				for j, raw := range loaded {
+					stub := mocks[pos+startRel+j]
+					c := stub.ShallowCopy()
+					c.onDisk = nil
+					c.Spec = raw.Spec
+					c.Noise = raw.Noise
+					copies[j] = c
+					before[j] = poolKeyOf(c)
+					loaded[j] = nil
+				}
+				if err := bm(ctx, copies); err != nil {
+					clear(copies)
+					var refusal *MockPayloadRefusal
+					if errors.As(err, &refusal) {
+						return err
+					}
+					name := ""
+					if len(before) > 0 {
+						name = before[0].name
+					}
+					return &MockPayloadRefusal{Mock: name, Err: err}
+				}
+				for j, c := range copies {
+					if after := poolKeyOf(c); after != before[j] {
+						clear(copies)
+						return fmt.Errorf("%w: mock %q, before %+v, after %+v", ErrPayloadMutatorChangedMock, before[j].name, before[j], after)
+					}
+				}
+				for j, c := range copies {
+					copies[j] = nil
+					if err := fn(pos+startRel+j, c); err != nil {
+						clear(copies[j:])
+						return err
+					}
+				}
+				return nil
+			}
+			for j, raw := range loaded {
+				loaded[j] = nil
+				stub := mocks[pos+startRel+j]
+				c := stub.ShallowCopy()
+				c.onDisk = nil
+				c.Spec = raw.Spec
+				c.Noise = raw.Noise
+				if mut != nil {
+					if err := MutatePayload(ctx, c, mut); err != nil {
+						return err
+					}
+				}
+				if err := fn(pos+startRel+j, c); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+
+		if streamer, ok := src.(StreamPayloadSource); ok {
+			chunkLimit := 0
+			if bm != nil {
+				chunkLimit = maxBatchBytes
+			}
+			if err := streamer.StreamPayloads(ctx, ats, chunkLimit, emitChunk); err != nil {
+				return readBack, err
+			}
+			pos = runEnd
+			continue
+		}
+
+		if batcher, ok := src.(BatchPayloadSource); ok {
+			for rel := 0; rel < runLen; {
+				end := rel + 1
+				if maxBatchBytes > 0 {
+					bytes := ats[rel].Length
+					for end < runLen && bytes+ats[end].Length <= maxBatchBytes {
+						bytes += ats[end].Length
+						end++
+					}
+				} else {
+					end = runLen
+				}
+				loaded, err := batcher.LoadPayloadBatch(ctx, ats[rel:end])
+				if err != nil {
+					return readBack, err
+				}
+				if len(loaded) != end-rel {
+					return readBack, fmt.Errorf("batch payload load returned %d mocks, want %d", len(loaded), end-rel)
+				}
+				if err := emitChunk(rel, loaded); err != nil {
+					return readBack, err
+				}
+				rel = end
+			}
+			pos = runEnd
+			continue
+		}
+
+		// Fallback for sources implementing only LoadPayload.
+		for rel := 0; rel < runLen; {
+			end := rel + 1
+			if bm != nil {
+				if maxBatchBytes > 0 {
+					bytes := ats[rel].Length
+					for end < runLen && bytes+ats[end].Length <= maxBatchBytes {
+						bytes += ats[end].Length
+						end++
+					}
+				} else {
+					end = runLen
+				}
+			}
+			loaded := make([]*Mock, end-rel)
+			for j := 0; j < len(loaded); j++ {
+				read, err := src.LoadPayload(ctx, ats[rel+j])
+				if err != nil {
+					return readBack, err
+				}
+				loaded[j] = read
+			}
+			if err := emitChunk(rel, loaded); err != nil {
+				return readBack, err
+			}
+			rel = end
+		}
+		pos = runEnd
+	}
+	return readBack, nil
+}
+
 // MutatePayload has mutate change m's payload, and fails when mutate fails
 // (MockPayloadRefusal) or changed anything else that decides m's pool or its
 // place in it (ErrPayloadMutatorChangedMock). A nil mutate changes nothing.
@@ -679,4 +1496,395 @@ func poolKeyOf(m *Mock) poolKey {
 		req:      m.Spec.ReqTimestampMock.UnixNano(),
 		res:      m.Spec.ResTimestampMock.UnixNano(),
 	}
+}
+
+var (
+	encPrefixPlainBytes   = []byte("ENC:")
+	encPrefixPercentBytes = []byte("ENC%3A")
+	// Base64 encodings of "ENC:" at all 3 byte alignments (mod 3):
+	// offset 0 -> "RU5DO", offset 1 -> "VOQz", offset 2 -> "FTkM6".
+	encPrefixB64A = []byte("RU5DO")
+	encPrefixB64B = []byte("VOQz")
+	encPrefixB64C = []byte("FTkM6")
+)
+
+func isBase64EncProtocol(k Kind) bool {
+	switch k {
+	case HTTP, HTTP2, GRPC_EXPORT, Mongo, DNS, ConnectionFailure:
+		return false
+	default:
+		return true
+	}
+}
+
+func rawHasBase64EncMarker(raw []byte) bool {
+	return bytes.Contains(raw, encPrefixB64A) ||
+		bytes.Contains(raw, encPrefixB64B) ||
+		bytes.Contains(raw, encPrefixB64C)
+}
+
+// extractRawPrefetchCarrier scans raw YAML/JSON bytes for ENC: and ENC%3A
+// token runs using the KMS token grammar (ENC:[typeTag:]keyID:payload) and
+// returns a lightweight carrier mock holding only the distinct valid tokens in
+// HTTPReq.Header (where replay_batch.collectMockTokens reads them via
+// kms.IsEncrypted).
+func extractRawPrefetchCarrier(stub *Mock, raw []byte) *Mock {
+	out := &Mock{Name: stub.Name, Kind: stub.Kind}
+	hasPlain := bytes.Contains(raw, encPrefixPlainBytes)
+	hasPct := bytes.Contains(raw, encPrefixPercentBytes)
+	if !hasPlain && !hasPct {
+		return out
+	}
+	var hdr map[string]string
+	seen := make(map[string]struct{}, 4)
+	addTok := func(tok string) {
+		if len(tok) <= 4 {
+			return
+		}
+		if _, dup := seen[tok]; dup {
+			return
+		}
+		seen[tok] = struct{}{}
+		if hdr == nil {
+			hdr = make(map[string]string, 4)
+		}
+		hdr[fmt.Sprintf("k%d", len(hdr))] = tok
+	}
+	if hasPlain {
+		for i := 0; i < len(raw); {
+			idx := bytes.Index(raw[i:], encPrefixPlainBytes)
+			if idx < 0 {
+				break
+			}
+			start := i + idx
+			end, ok := matchRawEncTokenEnd(raw, start)
+			if !ok {
+				i = start + len(encPrefixPlainBytes)
+				continue
+			}
+			// Skip JSON object keys shaped like "ENC:...": (both raw JSON and
+			// JSON embedded inside a YAML double-quoted scalar \"ENC:...\":).
+			isJSONKey := false
+			quoteEnd := -1
+			if end < len(raw) && raw[end] == '"' {
+				quoteEnd = end + 1
+			} else if end+1 < len(raw) && raw[end] == '\\' && raw[end+1] == '"' {
+				quoteEnd = end + 2
+			}
+			if quoteEnd >= 0 {
+				k := quoteEnd
+				for k < len(raw) && (raw[k] == ' ' || raw[k] == '\t') {
+					k++
+				}
+				if k < len(raw) && raw[k] == ':' {
+					isJSONKey = true
+				}
+			}
+			if !isJSONKey {
+				addTok(string(raw[start:end]))
+			}
+			i = end
+		}
+	}
+	if hasPct {
+		for i := 0; i < len(raw); {
+			idx := bytes.Index(raw[i:], encPrefixPercentBytes)
+			if idx < 0 {
+				break
+			}
+			start := i + idx
+			end := start + len(encPrefixPercentBytes)
+			for end < len(raw) && isPctEncScanByte(raw[end]) {
+				if raw[end] == '%' && (end+2 >= len(raw) || !isHexDigitByte(raw[end+1]) || !isHexDigitByte(raw[end+2])) {
+					break
+				}
+				end++
+			}
+			if decoded, err := url.QueryUnescape(string(raw[start:end])); err == nil {
+				hasLeadingSlash := (start > 0 && raw[start-1] == '/') ||
+					(start >= 3 && raw[start-3] == '%' && raw[start-2] == '2' && (raw[start-1] == 'F' || raw[start-1] == 'f'))
+				decBytes := []byte(decoded)
+				for j := 0; j < len(decBytes); {
+					dIdx := bytes.Index(decBytes[j:], encPrefixPlainBytes)
+					if dIdx < 0 {
+						break
+					}
+					dStart := j + dIdx
+					slashBefore := (dStart == 0 && hasLeadingSlash) || (dStart > 0 && decBytes[dStart-1] == '/')
+					if tokEnd, ok := matchRawEncTokenEndWithPrefix(decBytes, dStart, slashBefore); ok {
+						addTok(decoded[dStart:tokEnd])
+						j = tokEnd
+						continue
+					}
+					j = dStart + len(encPrefixPlainBytes)
+				}
+			}
+			i = end
+		}
+	}
+	if len(hdr) > 0 {
+		out.Spec.HTTPReq = &HTTPReq{Header: hdr}
+	}
+	return out
+}
+
+const minEncEnvelopeBytes = 12 + 16 // AES-GCM 12-byte nonce + 16-byte tag
+
+func isEncKeyIDByte(c byte) bool {
+	return (c >= 'A' && c <= 'Z') ||
+		(c >= 'a' && c <= 'z') ||
+		(c >= '0' && c <= '9') ||
+		c == '-' || c == '_'
+}
+
+func isEncPayloadStdByte(c byte) bool {
+	return isEncKeyIDByte(c) || c == '+' || c == '/' || c == '='
+}
+
+func isPctEncScanByte(c byte) bool {
+	return isEncKeyIDByte(c) || c == '%' || c == ':' || c == '+' || c == '='
+}
+
+func isHexDigitByte(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+func isEncTypeTagBytes(b []byte) bool {
+	switch string(b) {
+	case "string", "number", "boolean", "null":
+		return true
+	}
+	return false
+}
+
+func isValidEncPayloadURL(b []byte) bool {
+	if len(b) < 38 { // RawURLEncoding.EncodedLen(28) == 38
+		return false
+	}
+	dec, err := base64.RawURLEncoding.DecodeString(string(b))
+	return err == nil && len(dec) >= minEncEnvelopeBytes
+}
+
+func isValidEncPayloadStd(b []byte) bool {
+	if len(b) < 40 { // StdEncoding.EncodedLen(28) == 40
+		return false
+	}
+	dec, err := base64.StdEncoding.DecodeString(string(b))
+	return err == nil && len(dec) >= minEncEnvelopeBytes
+}
+
+// matchRawEncTokenEnd parses a single KMS ENC: token starting at raw[start:]
+// following the grammar ENC:[typeTag:]keyID:payload. It stops modern URL-safe
+// payloads at the first byte outside [A-Za-z0-9_-] when the greedy StdEncoding
+// run fails base64 validation or when the token sits inside a URL path segment
+// (/ENC:.../...), while still recognizing legacy StdEncoding tokens containing
+// +, /, or =.
+func matchRawEncTokenEnd(raw []byte, start int) (int, bool) {
+	return matchRawEncTokenEndWithPrefix(raw, start, start > 0 && raw[start-1] == '/')
+}
+
+func matchRawEncTokenEndWithPrefix(raw []byte, start int, precededBySlash bool) (int, bool) {
+	p := start + len(encPrefixPlainBytes)
+	if p >= len(raw) {
+		return 0, false
+	}
+	j := p
+	for j < len(raw) && isEncKeyIDByte(raw[j]) {
+		j++
+	}
+	if j == p || j >= len(raw) || raw[j] != ':' {
+		return 0, false
+	}
+	pStart := -1
+	if isEncTypeTagBytes(raw[p:j]) {
+		kStart := j + 1
+		kEnd := kStart
+		for kEnd < len(raw) && isEncKeyIDByte(raw[kEnd]) {
+			kEnd++
+		}
+		if kEnd > kStart && kEnd < len(raw) && raw[kEnd] == ':' {
+			pStart = kEnd + 1
+		}
+	}
+	if pStart < 0 {
+		pStart = j + 1
+	}
+	if pStart >= len(raw) {
+		return 0, false
+	}
+	pEndURL := pStart
+	for pEndURL < len(raw) && isEncKeyIDByte(raw[pEndURL]) {
+		pEndURL++
+	}
+	pEndStd := pEndURL
+	for pEndStd < len(raw) && isEncPayloadStdByte(raw[pEndStd]) {
+		pEndStd++
+	}
+	if pEndStd == pEndURL {
+		if isValidEncPayloadURL(raw[pStart:pEndURL]) {
+			return pEndURL, true
+		}
+		return 0, false
+	}
+	// Cut at '/' when the URL-safe payload before '/' is already a valid token
+	// and either:
+	//   - it is preceded by '/' (URL path segment /v1/sessions/<tok>/orders), or
+	//   - the text after '/' starts another "ENC:" token (e.g. ?q=<tok1>%2F<tok2>
+	//     or ?q=<tok1>%2Ffoo%2F<tok2> where pEndStd stops at ':' right after "/ENC").
+	if pEndURL > pStart && raw[pEndURL] == '/' && isValidEncPayloadURL(raw[pStart:pEndURL]) {
+		if precededBySlash ||
+			bytes.HasPrefix(raw[pEndURL+1:], encPrefixPlainBytes) ||
+			(pEndStd < len(raw) && raw[pEndStd] == ':' && bytes.HasSuffix(raw[pEndURL:pEndStd], []byte("/ENC"))) {
+			return pEndURL, true
+		}
+	}
+	if isValidEncPayloadStd(raw[pStart:pEndStd]) {
+		return pEndStd, true
+	}
+	if pEndURL > pStart && isValidEncPayloadURL(raw[pStart:pEndURL]) {
+		return pEndURL, true
+	}
+	return 0, false
+}
+
+const maxKeptSqueezeScratchBytes = 1 << 20 // cap retained per-batch scratch at 1 MiB
+
+var yamlCanonicalTagPrefixBytes = []byte("tag:yaml.org,2002:")
+
+func rawHasAnyPrefetchMarker(b []byte) bool {
+	return rawHasBase64EncMarker(b) ||
+		bytes.Contains(b, encPrefixPlainBytes) ||
+		bytes.Contains(b, encPrefixPercentBytes)
+}
+
+// rawNeedsDecodeForTokenPrefetch reports in one linear O(N) forward pass
+// whether raw YAML/JSON bytes for a binary/base64 protocol could hold a KMS
+// ENC: token (plain, percent-encoded, base64-encoded, or split/hidden across
+// whitespace, line breaks, or escapes) and therefore require full Pass-1
+// decoding.
+//
+// Principle: squeeze, then search.
+//   - Bytes with no line break, whitespace, or backslash are searched directly.
+//   - Otherwise, one forward pass squeezes raw into a reused scratch buffer
+//     (capped at 1 MiB), dropping spaces, tabs, raw line breaks, and the
+//     escapes \n, \r, \t, \", \<LF>, \<CR>, \<CR><LF>; pairing \\ first so
+//     \\n/\\r/\\t/\\"/\\x never eat or misclassify the following byte;
+//     unescaping \/ to '/'; and forcing decode on \x, \u, \U, or non-ASCII
+//     escapes.
+//   - Any marker hit in the squeezed bytes decodes the whole message so
+//     multi-token mocks never drop a wrapped sibling token.
+func rawNeedsDecodeForTokenPrefetch(raw []byte, scratch *[]byte) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	if bytes.Contains(raw, yamlCanonicalTagPrefixBytes) {
+		return true
+	}
+	if bytes.IndexByte(raw, '\n') < 0 &&
+		bytes.IndexByte(raw, '\r') < 0 &&
+		bytes.IndexByte(raw, '\\') < 0 &&
+		bytes.IndexByte(raw, ' ') < 0 &&
+		bytes.IndexByte(raw, '\t') < 0 &&
+		bytes.IndexByte(raw, 0xC2) < 0 {
+		return rawHasAnyPrefetchMarker(raw)
+	}
+	squeezed, forceDecode := squeezeRawForTokenSearch(raw, scratch)
+	if forceDecode {
+		return true
+	}
+	return rawHasAnyPrefetchMarker(squeezed)
+}
+
+// squeezeRawForTokenSearch writes raw into *scratch (reused up to 1 MiB) in a
+// single linear forward pass, stripping whitespace, line breaks, and
+// token-splitting escapes while pairing \\ first. Returns (nil, true) when a
+// hex/unicode or non-ASCII escape requires full Pass-1 decode.
+func squeezeRawForTokenSearch(raw []byte, scratch *[]byte) ([]byte, bool) {
+	var buf []byte
+	if len(raw) > maxKeptSqueezeScratchBytes || scratch == nil {
+		buf = make([]byte, 0, len(raw))
+	} else {
+		if cap(*scratch) < len(raw) {
+			*scratch = make([]byte, 0, len(raw))
+		}
+		buf = (*scratch)[:0]
+	}
+	n := len(raw)
+	chunkStart := 0
+	for i := 0; i < n; {
+		c := raw[i]
+		if c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != '\\' && (c != 0xC2 || i+1 >= n || raw[i+1] != 0x85) {
+			i++
+			continue
+		}
+		if i > chunkStart {
+			buf = append(buf, raw[chunkStart:i]...)
+		}
+		if c == 0xC2 {
+			i += 2
+			chunkStart = i
+			continue
+		}
+		if c != '\\' {
+			i++
+			chunkStart = i
+			continue
+		}
+		if i+1 >= n {
+			buf = append(buf, '\\')
+			i++
+			chunkStart = i
+			continue
+		}
+		next := raw[i+1]
+		switch next {
+		case '\\':
+			buf = append(buf, '\\', '\\')
+			i += 2
+		case 'x', 'u', 'U':
+			return nil, true
+		case '\n', '\r':
+			i += 2
+			if next == '\r' && i < n && raw[i] == '\n' {
+				i++
+			}
+		case 'n', 'r', 't', '"':
+			i += 2
+		case '/':
+			buf = append(buf, '/')
+			i += 2
+		default:
+			if next >= 0x80 {
+				return nil, true
+			}
+			buf = append(buf, '\\', next)
+			i += 2
+		}
+		chunkStart = i
+	}
+	if chunkStart < n {
+		buf = append(buf, raw[chunkStart:n]...)
+	}
+	return buf, false
+}
+
+// compactMockForTokenPrefetch preserves binary/base64 protocol payloads intact
+// when raw bytes matched a base64-aligned ENC: signature.
+func compactMockForTokenPrefetch(stub, raw *Mock) *Mock {
+	out := &Mock{
+		Name: stub.Name,
+		Kind: stub.Kind,
+	}
+	if raw == nil {
+		return out
+	}
+	out.Spec.Metadata = raw.Spec.Metadata
+	out.Spec.MySQLRequests = raw.Spec.MySQLRequests
+	out.Spec.MySQLResponses = raw.Spec.MySQLResponses
+	out.Spec.PostgresRequestsV2 = raw.Spec.PostgresRequestsV2
+	out.Spec.PostgresResponsesV2 = raw.Spec.PostgresResponsesV2
+	out.Spec.PostgresV3 = raw.Spec.PostgresV3
+	out.Spec.GenericRequests = raw.Spec.GenericRequests
+	out.Spec.GenericResponses = raw.Spec.GenericResponses
+	return out
 }

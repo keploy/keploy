@@ -114,7 +114,7 @@ func TestLoadDestinations_KeepsTheFirstMockOfEachDestination(t *testing.T) {
 		on   string
 		want []string
 	}{
-		{"0", []string{"a-first", "b"}},
+		{"0", []string{"no-address", "a-first", "b"}},
 		{"1", []string{"no-address", "a-first", "b"}},
 	} {
 		t.Run("KEPLOY_PROVEN="+c.on, func(t *testing.T) {
@@ -716,8 +716,21 @@ func TestReplayALPNWholeSetH2AndHTTP1OnlyDestinations(t *testing.T) {
 				if !p3.recordedH1.has(tc.h1Host, tc.wantH1Port) {
 					t.Fatalf("recordedH1 must index %s on port %d", tc.h1Host, tc.wantH1Port)
 				}
-				if p3.recordedH1.has(tc.h1Host, tc.wantOtherDefaultPort) || p3.recordedH1.hasAnyOnPort(tc.wantOtherDefaultPort) {
-					t.Fatalf("recordedH1 must not index %s on port %d", tc.h1Host, tc.wantOtherDefaultPort)
+				if tc.h1TLS {
+					if p3.recordedH1.has(tc.h1Host, tc.wantOtherDefaultPort) || p3.recordedH1.hasAnyOnPort(tc.wantOtherDefaultPort) {
+						t.Fatalf("recordedH1 must not index TLS host %s on port %d", tc.h1Host, tc.wantOtherDefaultPort)
+					}
+				} else {
+					// Legacy portless HTTP/1 recordings without Metadata["tls"]
+					// match both default ports 80 and 443 for that named host
+					// (matching httpMockCalled pt==0), while hasAnyOnPort keeps
+					// unrecorded IP-literal fallback on :443 unambiguous.
+					if !p3.recordedH1.has(tc.h1Host, 443) {
+						t.Fatalf("recordedH1 must match portless no-tls host %s on port 443", tc.h1Host)
+					}
+					if p3.recordedH1.hasAnyOnPort(tc.wantOtherDefaultPort) {
+						t.Fatalf("recordedH1.hasAnyOnPort must not block port %d for portless no-tls host %s", tc.wantOtherDefaultPort, tc.h1Host)
+					}
 				}
 				if p3.recordedH1.has(tc.h1Host, 8443) || p3.recordedH1.hasAnyOnPort(8443) {
 					t.Fatalf("recordedH1 must not wildcard non-default port 8443 for %s", tc.h1Host)
@@ -779,4 +792,152 @@ func TestReplayALPNWholeSetH2AndHTTP1OnlyDestinations(t *testing.T) {
 			})
 		}
 	})
+}
+
+// TestReplayOffersH2_LegacyPortlessHTTP1WithoutTLSMeta verifies legacy portless HTTP/1 ALPN classification:
+//  1. Pre-meta["tls"] HTTP/1 recordings (portless Host, path-only URL, no tls
+//     metadata) count as 80 or 443 in recordedH1 across both named-host and
+//     IP-literal branches (start, open test, between tests) = http/1.1.
+//  2. The same works end-to-end through DiskMocks.LoadDestinations +
+//     DiskMocks.LoadHTTP1Destinations.
+//  3. A host with plaintext HTTP/1 on port 80 and HTTP/2 on port 443 stays h2.
+//  4. A dual-protocol host with real HTTP/2 on 443 and HTTP/1 stays h2 at
+//     start/between tests, while an open test owning only HTTP/1 stays http/1.1.
+func TestReplayOffersH2_LegacyPortlessHTTP1WithoutTLSMeta(t *testing.T) {
+	ctx := context.Background()
+	mkLegacyH1 := func(name, host, urlStr string, at int64) *models.Mock {
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Name:    name,
+			Kind:    models.HTTP,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{
+					"name":      "Http",
+					"type":      models.HTTPClient,
+					"operation": "GET",
+				},
+				HTTPReq: &models.HTTPReq{
+					Method: models.Method("GET"),
+					URL:    urlStr,
+					Header: map[string]string{"Host": host},
+				},
+				HTTPResp:         &models.HTTPResp{StatusCode: 200},
+				ReqTimestampMock: time.Unix(at, 0).UTC(),
+				ResTimestampMock: time.Unix(at+1, 0).UTC(),
+			},
+			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest, LifetimeDerived: true},
+		}
+	}
+	mkH2 := func(name, auth string, at int64) *models.Mock {
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Name:    name,
+			Kind:    models.HTTP2,
+			Spec: models.MockSpec{
+				HTTP2Req: &models.HTTP2Req{
+					Scheme:    "https",
+					Authority: auth,
+					Method:    models.Method("POST"),
+					URL:       "/v1/rpc",
+				},
+				HTTP2Resp:        &models.HTTP2Resp{StatusCode: 200},
+				ReqTimestampMock: time.Unix(at, 0).UTC(),
+				ResTimestampMock: time.Unix(at+1, 0).UTC(),
+			},
+			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession, LifetimeDerived: true},
+		}
+	}
+
+	otherH2 := mkH2("h2-other-443", "other-h2.example.com:443", 100)
+	azureH1 := mkLegacyH1("mock-10926-azure", "keploymocks.blob.core.windows.net", "/keployio?restype=container", 110)
+	sqsH1 := mkLegacyH1("mock-4444-sqs", "sqs.us-west-2.amazonaws.com", "/", 120)
+	ipH1 := mkLegacyH1("mock-ip-h1", "10.0.0.55", "/v1/items", 130)
+	plain80H1 := mkLegacyH1("mock-plain80-h1", "dual80.example:80", "http://dual80.example/health", 140)
+	dual80H2 := mkH2("mock-dual80-h2", "dual80.example:443", 145)
+	dualPortlessH1 := mkLegacyH1("mock-dual-portless-h1", "dual-both.example", "/health", 150)
+	dualPortlessH2 := mkH2("mock-dual-portless-h2", "dual-both.example:443", 155)
+	all := []*models.Mock{otherH2, azureH1, sqsH1, ipH1, plain80H1, dual80H2, dualPortlessH1, dualPortlessH2}
+
+	for _, fromDisk := range []bool{false, true} {
+		label := "resident_seed"
+		if fromDisk {
+			label = "disk_load_destinations"
+		}
+		t.Run(label, func(t *testing.T) {
+			p := testProxy(t)
+			if fromDisk {
+				s, err := NewDiskMocks(zap.NewNop())
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = s.Close() })
+				for _, m := range all {
+					if err := s.Add(m); err != nil {
+						t.Fatal(err)
+					}
+				}
+				dests, err := s.LoadDestinations()
+				if err != nil {
+					t.Fatal(err)
+				}
+				h1Dests, err := s.LoadHTTP1Destinations()
+				if err != nil {
+					t.Fatal(err)
+				}
+				p.SeedRecordedDestinations(dests)
+				p.SeedRecordedHTTP1Destinations(h1Dests)
+			} else {
+				p.SeedRecordedDestinations(SelectRecordedDestinations(all))
+				p.SeedRecordedHTTP1Destinations(SelectRecordedHTTP1Destinations(all))
+			}
+			if err := p.Mock(ctx, models.OutgoingOptions{}); err != nil {
+				t.Fatalf("Mock: %v", err)
+			}
+
+			// Verify across all 3 lifecycle phases: start, inside open test, between tests.
+			phases := []struct {
+				name     string
+				filtered []*models.Mock
+				unfilt   []*models.Mock
+				start    time.Time
+				end      time.Time
+			}{
+				{"start", nil, []*models.Mock{otherH2}, models.BaseTime, time.Now()},
+				{"in_test", []*models.Mock{azureH1, sqsH1, ipH1, plain80H1}, []*models.Mock{otherH2}, time.Unix(105, 0).UTC(), time.Unix(160, 0).UTC()},
+				{"between_tests", nil, []*models.Mock{otherH2}, time.Unix(500, 0).UTC(), time.Unix(510, 0).UTC()},
+			}
+			for _, ph := range phases {
+				if err := p.SetMocksWithWindow(ctx, ph.filtered, ph.unfilt, ph.start, ph.end); err != nil {
+					t.Fatal(err)
+				}
+				// Legacy portless no-tls HTTPS HTTP/1 hosts must stay HTTP/1 on 443.
+				if p.replayOffersH2("", "keploymocks.blob.core.windows.net", nil, 443) {
+					t.Fatalf("%s/%s: legacy portless azure blob on 443 offered h2, want http/1.1", label, ph.name)
+				}
+				if p.replayOffersH2("", "sqs.us-west-2.amazonaws.com", nil, 443) {
+					t.Fatalf("%s/%s: legacy portless sqs on 443 offered h2, want http/1.1", label, ph.name)
+				}
+				// IP-literal branch: legacy portless no-tls HTTP/1 IP must stay HTTP/1 on 443.
+				if p.replayOffersH2("", "", net.ParseIP("10.0.0.55"), 443) {
+					t.Fatalf("%s/%s: legacy portless IP 10.0.0.55 on 443 offered h2, want http/1.1", label, ph.name)
+				}
+				// Host with plaintext on 80 and HTTP/2 on 443 must stay h2 on 443.
+				if !p.replayOffersH2("", "dual80.example", nil, 443) {
+					t.Fatalf("%s/%s: plaintext-80 + h2-443 host dual80.example on 443 downgraded to http/1.1, want h2", label, ph.name)
+				}
+				// Host with real HTTP/2 on 443 and portless HTTP/1 stays h2 at start/between tests.
+				if !p.replayOffersH2("", "dual-both.example", nil, 443) {
+					t.Fatalf("%s/%s: dual-protocol host dual-both.example on 443 downgraded to http/1.1, want h2", label, ph.name)
+				}
+			}
+			// Dual-protocol host whose open test directly owns only HTTP/1 (h5jth shape):
+			// stays http/1.1 while no HTTP/2 recording of that host is live.
+			if err := p.SetMocksWithWindow(ctx, []*models.Mock{dualPortlessH1}, []*models.Mock{otherH2}, time.Unix(148, 0).UTC(), time.Unix(152, 0).UTC()); err != nil {
+				t.Fatal(err)
+			}
+			if p.replayOffersH2("", "dual-both.example", nil, 443) {
+				t.Fatalf("%s/h5jth_open_test_h1_only: expected http/1.1 when open test owns only HTTP/1", label)
+			}
+		})
+	}
 }

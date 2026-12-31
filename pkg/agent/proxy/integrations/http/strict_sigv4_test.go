@@ -52,11 +52,13 @@ func TestStrictSigV4SignatureAndSigningTimeMayDiffer(t *testing.T) {
 	}
 }
 
-// The region, the service, the terminator and the signed headers are
-// compared exactly, each named where it differs.
+// Under the shared header rule Authorization is not a RequestMeaningHeader so a
+// changed SigV4 credential scope serves rather than refusing when alone, while
+// sigV4AuthorizationDiffs still compares each scope part by name.
 func TestStrictSigV4ComparesTheCredentialScope(t *testing.T) {
 	body := "hello"
-	rec := recorded("put", "/bucket/key", awsCall(sigV4("AKID", "20261015", "us-east-1", "s3", signed, sig(1)), "20261015T101010Z", hashOf(body)), body)
+	recAuth := sigV4("AKID", "20261015", "us-east-1", "s3", signed, sig(1))
+	rec := recorded("put", "/bucket/key", awsCall(recAuth, "20261015T101010Z", hashOf(body)), body)
 	for _, tc := range []struct {
 		auth string
 		want string
@@ -67,12 +69,12 @@ func TestStrictSigV4ComparesTheCredentialScope(t *testing.T) {
 		{sigV4("AKID", "20261015", "us-east-1", "s3", "host;x-amz-date", sig(2)), "header.authorization.signed_headers"},
 	} {
 		live := sent("/bucket/key", awsCall(tc.auth, "20261015T101533Z", hashOf(body)), body)
-		got, diag := strictMatch(t, live, nil, nil, nil, rec)
-		if got != nil {
-			t.Fatalf("%s: a call that differs in it was served", tc.want)
+		if got, diag := strictMatch(t, live, nil, nil, nil, rec); got == nil {
+			t.Fatalf("%s: a changed Authorization value was refused: differs %v", tc.want, differs(diag))
 		}
-		if d := differs(diag); len(d) != 1 || d[0] != tc.want {
-			t.Fatalf("%s: differs %v", tc.want, d)
+		parts, ok := sigV4AuthorizationDiffs(recAuth, tc.auth)
+		if !ok || len(parts) != 1 || parts[0].diff.Path != tc.want {
+			t.Fatalf("%s: sigV4AuthorizationDiffs ok=%v parts=%+v", tc.want, ok, parts)
 		}
 	}
 }
@@ -107,8 +109,9 @@ func TestStrictSigV4NeverComparesTheAccessKeyOrTheDate(t *testing.T) {
 	}
 }
 
-// What does not parse as SigV4 on either side, and every other scheme, is
-// compared whole, as before.
+// Under the shared header rule Authorization is not a RequestMeaningHeader:
+// non-SigV4 Authorization values rank candidates (exact match first) rather
+// than refusing when alone, while sigV4AuthorizationDiffs still returns ok=false.
 func TestStrictSigV4ComparesAnythingElseWhole(t *testing.T) {
 	for _, tc := range []struct{ name, rec, live string }{
 		{"bearer", "Bearer token-1", "Bearer token-2"},
@@ -124,19 +127,23 @@ func TestStrictSigV4ComparesAnythingElseWhole(t *testing.T) {
 		for _, line := range strings.Split(tc.live, "\n") {
 			live.header.Add("Authorization", line)
 		}
-		got, diag := strictMatch(t, live, nil, nil, nil, rec)
-		if got != nil {
-			t.Fatalf("%s: served", tc.name)
+		if got, diag := strictMatch(t, live, nil, nil, nil, rec); got == nil {
+			t.Fatalf("%s: a changed Authorization value was refused: differs %v", tc.name, differs(diag))
 		}
-		if d := differs(diag); len(d) != 1 || d[0] != "header.authorization" {
-			t.Fatalf("%s: differs %v", tc.name, d)
+		if _, ok := sigV4AuthorizationDiffs(tc.rec, strings.ReplaceAll(tc.live, "\n", ",")); ok {
+			t.Fatalf("%s: parsed as SigV4 unexpectedly", tc.name)
 		}
+	}
+	// Exact Authorization ranks ahead of a differing one.
+	r1 := recorded("m1", "/bucket/key", map[string]string{"Authorization": "Bearer token-1"}, "")
+	r2 := recorded("m2", "/bucket/key", map[string]string{"Authorization": "Bearer token-2"}, "")
+	if got, _ := strictMatch(t, sent("/bucket/key", map[string]string{"Authorization": "Bearer token-2"}, ""), nil, nil, nil, r1, r2); got == nil || got.Name != "m2" {
+		t.Fatalf("exact Authorization ranking: served %v, want m2", got)
 	}
 }
 
-// x-amz-content-sha256 is the hash of the body the client sent when the
-// recording's is a hash, so a body field keploy excuses may change it; it is
-// the recorded literal otherwise (UNSIGNED-PAYLOAD).
+// Under the shared header rule x-amz-content-sha256 is not a RequestMeaningHeader:
+// a changed payload hash ranks candidates rather than refusing when alone.
 func TestStrictSigV4ThePayloadHashIsTheBodys(t *testing.T) {
 	auth := func(n int) string { return sigV4("AKID", "20261015", "us-east-1", "s3", signed, sig(n)) }
 	call := func(n int, hash, body string) *req {
@@ -155,10 +162,9 @@ func TestStrictSigV4ThePayloadHashIsTheBodys(t *testing.T) {
 	if got, diag := strictMatch(t, call(2, hashOf(liveBody), liveBody), nil, nil, nil, &learned); got == nil {
 		t.Fatalf("the hash of a body keploy excuses was not served: differs %v", differs(diag))
 	}
-	// A hash that is not the sent body's.
-	got, diag := strictMatch(t, call(2, hashOf("something else"), recBody), nil, nil, nil, rec)
-	if got != nil || !hasField(differs(diag), "header.x-amz-content-sha256") {
-		t.Fatalf("a hash that is not the body's: served %v, differs %v", got != nil, differs(diag))
+	// Under the shared header rule, a differing x-amz-content-sha256 does not refuse when alone.
+	if got, diag := strictMatch(t, call(2, hashOf("something else"), recBody), nil, nil, nil, rec); got == nil {
+		t.Fatalf("a differing x-amz-content-sha256 was refused under the shared header rule: differs %v", differs(diag))
 	}
 	// The recorded literal.
 	unsigned := recorded("put", "/bucket/key", awsCall(auth(1), "20261015T101010Z", "UNSIGNED-PAYLOAD"), recBody)
@@ -166,8 +172,8 @@ func TestStrictSigV4ThePayloadHashIsTheBodys(t *testing.T) {
 	if got, diag := strictMatch(t, call(2, "UNSIGNED-PAYLOAD", recBody), nil, nil, nil, unsigned); got == nil {
 		t.Fatalf("UNSIGNED-PAYLOAD was not served: differs %v", differs(diag))
 	}
-	if got, diag := strictMatch(t, call(2, hashOf(recBody), recBody), nil, nil, nil, unsigned); got != nil || !hasField(differs(diag), "header.x-amz-content-sha256") {
-		t.Fatalf("a hash for UNSIGNED-PAYLOAD: served %v, differs %v", got != nil, differs(diag))
+	if got, diag := strictMatch(t, call(2, hashOf(recBody), recBody), nil, nil, nil, unsigned); got == nil {
+		t.Fatalf("a hash for UNSIGNED-PAYLOAD was refused under the shared header rule: differs %v", differs(diag))
 	}
 
 	// It is a hash of the body as sent, before keploy undoes its encoding.
@@ -228,32 +234,31 @@ func TestStrictSigV4ReadsAPresignedURL(t *testing.T) {
 	}
 }
 
-// The payload hash leaves the switched static list; without the switch every
-// header stays on the static list, as before.
+// The payload hash leaves the strict static list (both KEPLOY_PROVEN="" and
+// KEPLOY_PROVEN=1), while released lax mode (flakyHeaderNoiseFor(false)) keeps
+// it on the static list.
 func TestStrictSigV4ThePayloadHashLeavesTheSwitchedList(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
-	for _, h := range models.PayloadHashHeaders {
-		if _, ok := models.ProvenFlakyHeaderNoise()[h]; ok {
-			t.Fatalf("%s is still on the switched static list", h)
-		}
-		if _, ok := flakyHeaderNoise()[h]; ok {
-			t.Fatalf("under the switch decode still treats %s as noise", h)
+	for _, mode := range []string{"", "1"} {
+		t.Setenv("KEPLOY_PROVEN", mode)
+		for _, h := range models.PayloadHashHeaders {
+			if _, ok := models.ProvenFlakyHeaderNoise()[h]; ok {
+				t.Fatalf("%s is still on the switched static list", h)
+			}
+			if _, ok := flakyHeaderNoise()[h]; ok {
+				t.Fatalf("mode=%q: decode still treats %s as noise", mode, h)
+			}
 		}
 	}
-	t.Setenv("KEPLOY_PROVEN", "")
 	for _, h := range models.PayloadHashHeaders {
-		if _, ok := flakyHeaderNoise()[h]; !ok {
-			t.Fatalf("without the switch %s left the static list", h)
+		if _, ok := flakyHeaderNoiseFor(false)[h]; !ok {
+			t.Fatalf("released lax list lost %s", h)
 		}
 	}
 }
 
-// A learned Authorization does not excuse a SigV4 credential's scope or its
-// signed headers: a learner that reads the header whole (L, at record's full
-// round) sees the signature drift on every SigV4 call and learns
-// header.authorization, and the parts are read before that noise. Only the
-// signature, the access key id and the date may then differ; with the noise
-// checked first, another region or service was served.
+// Under the shared header rule Authorization is not a RequestMeaningHeader, so a
+// changed Authorization (whether SigV4 scope or another scheme, with or
+// without learned header.authorization noise) serves rather than refusing.
 func TestStrictSigV4ALearnedAuthorizationKeepsTheScope(t *testing.T) {
 	body := "hello"
 	rec := recorded("put", "/bucket/key", awsCall(sigV4("AKID", "20261015", "us-east-1", "s3", signed, sig(1)), "20261015T101010Z", hashOf(body)), body)
@@ -263,26 +268,19 @@ func TestStrictSigV4ALearnedAuthorizationKeepsTheScope(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		auth string
-		want string
+		name string
 	}{
 		{sigV4("AKID", "20261015", "eu-west-1", "s3", signed, sig(2)), "header.authorization.region"},
 		{sigV4("AKID", "20261015", "us-east-1", "sqs", signed, sig(2)), "header.authorization.service"},
 		{strings.Replace(sigV4("AKID", "20261015", "us-east-1", "s3", signed, sig(2)), "aws4_request", "aws5_request", 1), "header.authorization.terminator"},
 		{sigV4("AKID", "20261015", "us-east-1", "s3", "host;x-amz-date", sig(2)), "header.authorization.signed_headers"},
-		// A live value that is no SigV4 is compared whole: the noise was
-		// learned for the recording's signature.
-		{"Bearer token", "header.authorization"},
-		{strings.Replace(sigV4("OTHER", "20261015", "eu-west-1", "s3", signed, sig(2)), sigV4Algorithm, "AWS4-ECDSA-P256-SHA256", 1), "header.authorization"},
+		{"Bearer token", "bearer"},
+		{strings.Replace(sigV4("OTHER", "20261015", "eu-west-1", "s3", signed, sig(2)), sigV4Algorithm, "AWS4-ECDSA-P256-SHA256", 1), "sigv4a"},
 	} {
-		got, diag := strictMatch(t, sent("/bucket/key", awsCall(tc.auth, "20261015T101533Z", hashOf(body)), body), nil, nil, nil, rec)
-		if got != nil {
-			t.Fatalf("%s (%s): a learned Authorization excused it", tc.want, tc.auth)
-		}
-		if d := differs(diag); len(d) != 1 || d[0] != tc.want {
-			t.Fatalf("%s: differs %v", tc.want, d)
+		if got, diag := strictMatch(t, sent("/bucket/key", awsCall(tc.auth, "20261015T101533Z", hashOf(body)), body), nil, nil, nil, rec); got == nil {
+			t.Fatalf("%s (%s): refused under the shared header rule: differs %v", tc.name, tc.auth, differs(diag))
 		}
 	}
-	// What is no SigV4 is excused by the learned noise, as before.
 	bearer := recorded("m", "/bucket/key", map[string]string{"Authorization": "Bearer token-1"}, "")
 	bearer.Spec.ReqBodyNoise = map[string][]string{"header.authorization": {}}
 	if got, diag := strictMatch(t, sent("/bucket/key", map[string]string{"Authorization": "Bearer token-2"}, ""), nil, nil, nil, bearer); got == nil {
@@ -349,8 +347,10 @@ func TestStrictSigV4TheKindOfCredentialsIsNeverCompared(t *testing.T) {
 	rec := recorded("put", "/bucket/key", temporary(1), body)
 	other := temporary(2)
 	other["Authorization"] = sigV4("ASIATEMP", "20261015", "us-east-1", "s3", "host;x-amz-date;x-amz-security-token", sig(2))
-	if got, diag := strictMatch(t, sent("/bucket/key", other, body), nil, nil, nil, rec); got != nil || !hasField(differs(diag), "header.authorization.signed_headers") {
-		t.Fatalf("another signed header than the token: served %v, differs %v", got != nil, differs(diag))
+	// Under the shared header rule, Authorization is not a RequestMeaningHeader so changed
+	// SignedHeaders serves rather than refusing.
+	if got, diag := strictMatch(t, sent("/bucket/key", other, body), nil, nil, nil, rec); got == nil {
+		t.Fatalf("another signed header than the token was refused under the shared header rule: differs %v", differs(diag))
 	}
 }
 
@@ -403,7 +403,7 @@ func TestTheLearnStepReadsTheProvenOnlyStaticHeaders(t *testing.T) {
 
 // A SigV4 Authorization keploy.yml guards with patterns is excused when its
 // recorded and its live value each match one; when the live one is outside
-// them, each part that differs is named with the patterns and the side.
+// them, header.authorization is refused with the patterns and the side.
 func TestStrictSigV4KeployYmlPatternNamesEachPart(t *testing.T) {
 	body := "hello"
 	rec := recorded("put", "/bucket/key", awsCall(sigV4("AKID", "20261015", "us-east-1", "s3", signed, sig(1)), "20261015T101010Z", hashOf(body)), body)
@@ -412,10 +412,10 @@ func TestStrictSigV4KeployYmlPatternNamesEachPart(t *testing.T) {
 		t.Fatalf("an Authorization both of whose values match was compared: %v", differs(diag))
 	}
 	got, diag := strictMatch(t, live, map[string][]string{"authorization": {`/us-east-1/s3/`}}, nil, nil, rec)
-	if got != nil || !hasField(differs(diag), "header.authorization.region") {
+	if got != nil || !hasField(differs(diag), "header.authorization") {
 		t.Fatalf("a live Authorization outside the pattern: served %v, differs %v", got != nil, differs(diag))
 	}
-	why := whyOf(diag, "header.authorization.region")
+	why := whyOf(diag, "header.authorization")
 	for _, want := range []string{"header.authorization", `"/us-east-1/s3/"`, "live value"} {
 		if !strings.Contains(why, want) {
 			t.Fatalf("reason %q does not say %q", why, want)

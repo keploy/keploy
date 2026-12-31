@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"unicode"
 	"unicode/utf8"
 	"unsafe"
 
@@ -274,6 +276,225 @@ type strictGate struct {
 	// counts the builds.
 	noiseMade     map[bodyNoiseKey]map[string][]string
 	noiseSetsMade *int
+
+	// Cached decoded body maps and parsed JSON container parameters so the
+	// live body and its JSON parameters are decoded once per call, while
+	// candidate decodes keep only the active candidate's scratch (dropped
+	// immediately on the next candidate so concurrent startup calls never
+	// retain unbounded decoded trees per caller).
+	liveBodyMap     map[string]any
+	liveBodyMapOK   bool
+	liveBodyMapRead bool
+	legacyBodyMap   map[string]any
+	legacyBodyMapOK bool
+	legacyBodyMapRd bool
+	lastRecBodyMock *models.Mock
+	lastRecBodyMap  map[string]any
+	lastRecBodyOK   bool
+	liveJSONCache   map[string]cachedJSONVal
+	lastRecJSONMock *models.Mock
+	lastRecJSON     map[string]cachedJSONVal
+	recJSONCache    *mysqlRecJSONCache
+
+	shapeReqBodyNoise map[string][]string
+	shapeNoiseFn      func() map[string][]string
+	shapeNoiseLoaded  bool
+
+	learnedMarkCtx    *mysqlLearnedMarkContext
+	learnedMarkFn     func() *mysqlLearnedMarkContext
+	learnedMarkLoaded bool
+}
+
+func (g *strictGate) getLearnedMarkCtx() *mysqlLearnedMarkContext {
+	if g == nil {
+		return nil
+	}
+	if !g.learnedMarkLoaded {
+		g.learnedMarkLoaded = true
+		if g.learnedMarkFn != nil {
+			g.learnedMarkCtx = g.learnedMarkFn()
+		}
+	}
+	return g.learnedMarkCtx
+}
+
+func (g *strictGate) shapeNoise() map[string][]string {
+	if g == nil {
+		return nil
+	}
+	if !g.shapeNoiseLoaded {
+		g.shapeNoiseLoaded = true
+		if g.shapeNoiseFn != nil {
+			g.shapeReqBodyNoise = g.shapeNoiseFn()
+		}
+	}
+	return g.shapeReqBodyNoise
+}
+
+func (g *strictGate) mockWithShapeNoise(mock *models.Mock) *models.Mock {
+	if mock == nil {
+		return nil
+	}
+	shapeNoise := g.shapeNoise()
+	if len(mock.Spec.ReqBodyNoise) == 0 && len(shapeNoise) == 0 {
+		return mock
+	}
+	effective := mock.Spec.ReqBodyNoise
+	copied := false
+	if len(shapeNoise) > 0 {
+		if len(mock.Spec.ReqBodyNoise) == 0 {
+			effective = shapeNoise
+			copied = true
+		} else {
+			needsMerge := false
+			for k, pats := range shapeNoise {
+				existing, ok := mock.Spec.ReqBodyNoise[k]
+				if !ok {
+					needsMerge = true
+					break
+				}
+				if len(existing) == 0 {
+					continue
+				}
+				if len(pats) == 0 {
+					needsMerge = true
+					break
+				}
+				for _, p := range pats {
+					found := false
+					for _, ep := range existing {
+						if ep == p {
+							found = true
+							break
+						}
+					}
+					if !found {
+						needsMerge = true
+						break
+					}
+				}
+				if needsMerge {
+					break
+				}
+			}
+			if needsMerge {
+				merged := make(map[string][]string, len(mock.Spec.ReqBodyNoise)+len(shapeNoise))
+				mergeMySQLReqBodyNoise(merged, mock.Spec.ReqBodyNoise)
+				mergeMySQLReqBodyNoise(merged, shapeNoise)
+				effective = merged
+				copied = true
+			}
+		}
+	}
+	if lctx := g.getLearnedMarkCtx(); lctx != nil && len(effective) > 0 {
+		filtered := lctx.filterLearnedNoise(mock, effective)
+		if len(filtered) != len(effective) {
+			effective = filtered
+			copied = true
+		}
+	}
+	if !copied {
+		return mock
+	}
+	cp := *mock
+	cp.Spec.ReqBodyNoise = effective
+	return &cp
+}
+
+func (g *strictGate) liveBodyMapFor(mock *models.Mock) (map[string]any, bool) {
+	if g.comparesLegacy(mock) {
+		if !g.legacyBodyMapRd {
+			g.legacyBodyMapRd = true
+			if g.legacyBodyOK {
+				g.legacyBodyMap, g.legacyBodyMapOK = decodeJSONBodyMap(g.legacyBody)
+			}
+		}
+		return g.legacyBodyMap, g.legacyBodyMapOK
+	}
+	if !g.liveBodyMapRead {
+		g.liveBodyMapRead = true
+		if b, ok := g.liveRequestBody(); ok {
+			g.liveBodyMap, g.liveBodyMapOK = decodeJSONBodyMap(b)
+		}
+	}
+	return g.liveBodyMap, g.liveBodyMapOK
+}
+
+var mysqlRecBodyDecodeCount atomic.Int64
+
+func (g *strictGate) recBodyMapFor(mock *models.Mock) (map[string]any, bool) {
+	if mock == nil {
+		return nil, false
+	}
+	if g.lastRecBodyMock == mock {
+		return g.lastRecBodyMap, g.lastRecBodyOK
+	}
+	if g.recJSONCache != nil {
+		if m, found := g.recJSONCache.getBodyMap(mock); found {
+			g.lastRecBodyMock = mock
+			g.lastRecBodyMap = m
+			g.lastRecBodyOK = m != nil
+			return m, m != nil
+		}
+	}
+	recBytes, recOK := g.recordedBody(mock)
+	var m map[string]any
+	if recOK {
+		mysqlRecBodyDecodeCount.Add(1)
+		m, _ = decodeJSONBodyMap(recBytes)
+	}
+	g.lastRecBodyMock = mock
+	g.lastRecBodyMap = m
+	g.lastRecBodyOK = m != nil
+	if g.recJSONCache != nil && m != nil {
+		g.recJSONCache.setBodyMap(mock, m, len(recBytes))
+	}
+	return m, m != nil
+}
+
+func (g *strictGate) cachedLiveJSON(path, raw string) (any, bool) {
+	if g.liveJSONCache != nil {
+		if v, ok := g.liveJSONCache[path]; ok {
+			return v.parsed, v.ok
+		}
+	}
+	parsed, ok := decodeStrictJSONContainer(raw)
+	if g.liveJSONCache == nil {
+		g.liveJSONCache = make(map[string]cachedJSONVal, 2)
+	}
+	g.liveJSONCache[path] = cachedJSONVal{parsed: parsed, ok: ok}
+	return parsed, ok
+}
+
+func (g *strictGate) cachedRecJSON(mock *models.Mock, path, raw string) (any, bool) {
+	if g.lastRecJSONMock != mock {
+		g.lastRecJSONMock = mock
+		g.lastRecJSON = nil
+	} else if g.lastRecJSON != nil {
+		if v, ok := g.lastRecJSON[path]; ok {
+			return v.parsed, v.ok
+		}
+	}
+	key := recJSONCacheKey{mock: mock, path: path}
+	if g.recJSONCache != nil {
+		if v, found := g.recJSONCache.getJSON(key); found {
+			if g.lastRecJSON == nil {
+				g.lastRecJSON = make(map[string]cachedJSONVal, 4)
+			}
+			g.lastRecJSON[path] = v
+			return v.parsed, v.ok
+		}
+	}
+	parsed, ok := decodeStrictJSONContainer(raw)
+	v := cachedJSONVal{parsed: parsed, ok: ok}
+	if g.lastRecJSON == nil {
+		g.lastRecJSON = make(map[string]cachedJSONVal, 4)
+	}
+	g.lastRecJSON[path] = v
+	if g.recJSONCache != nil {
+		g.recJSONCache.setJSON(key, v, len(raw))
+	}
+	return parsed, ok
 }
 
 // bodyFor is the live request body mock's recorded one is compared with: the
@@ -442,6 +663,72 @@ func (g *strictGate) recordedReading(mock *models.Mock) (bundle *mysql.PacketBun
 	return bundle, recordedStatementParams(bundle, live, q, g.liveQuery, g.liveParams), "", true
 }
 
+// mysqlZeroNoiseQuickExecParamMismatch reports whether a COM_STMT_EXECUTE
+// recording is guaranteed to differ from g.live on at least one own bound
+// parameter value with zero noise rules configured, avoiding JSON marshaling
+// and noise-index evaluation across hundreds of non-matching candidates.
+func (g *strictGate) mysqlZeroNoiseQuickExecParamMismatch(mock *models.Mock) bool {
+	if g.closestMock == "" || mock == nil ||
+		mysqlMockHasRequestMaskOrNoise(mock) ||
+		len(g.userBodyNoise) > 0 || len(g.shapeNoise()) > 0 || len(mock.Spec.Clocks) > 0 || len(mock.Spec.Variables) > 0 ||
+		g.comparesLegacy(mock) || g.live == nil || len(mock.Spec.MySQLRequests) != 1 {
+		return false
+	}
+	liveEP, lOK := g.live.Message.(*mysql.StmtExecutePacket)
+	recEP, rOK := mock.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket)
+	if !lOK || liveEP == nil || !rOK || recEP == nil {
+		return false
+	}
+	recBundle := &mock.Spec.MySQLRequests[0].PacketBundle
+	recQ := recBundle.StoredQuery()
+	if recQ == "" {
+		recQ = g.queries[mock]
+	}
+	if readsQueryAttributes(g.liveQuery) || readsQueryAttributes(recQ) {
+		return false
+	}
+	expCount := recordedStatementParams(recBundle, liveEP, recQ, g.liveQuery, g.liveParams)
+	expParams := recEP.Parameters
+	if expCount >= 0 && expCount < len(expParams) {
+		expParams = expParams[:expCount]
+	}
+	actParams := executeOwnParameters(liveEP, g.liveParams)
+	if len(expParams) != len(actParams) {
+		return true
+	}
+	for i := range expParams {
+		ev, av := expParams[i].Value, actParams[i].Value
+		switch e := ev.(type) {
+		case string:
+			a, ok := av.(string)
+			if ok && e != a {
+				return true
+			}
+		case int64:
+			a, ok := av.(int64)
+			if ok && e != a {
+				return true
+			}
+		case int:
+			a, ok := av.(int)
+			if ok && e != a {
+				return true
+			}
+		case uint64:
+			a, ok := av.(uint64)
+			if ok && e != a {
+				return true
+			}
+		case bool:
+			a, ok := av.(bool)
+			if ok && e != a {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // allows reports whether the candidate mock survives strict enforcement,
 // recording rejection diagnostics for the mismatch report when it doesn't.
 func (g *strictGate) allows(mock *models.Mock) bool {
@@ -466,6 +753,11 @@ func (g *strictGate) allowsDrift(mock *models.Mock) bool {
 		return g.allows(mock)
 	}
 	if !g.hasLiveBody() {
+		return false
+	}
+	if g.compared == nil && g.mysqlZeroNoiseQuickExecParamMismatch(mock) {
+		g.rejected++
+		g.exactRejected++
 		return false
 	}
 	if g.compare(g.strictEngine(), &g.driftVerdicts, mock) {
@@ -494,9 +786,77 @@ var literalsLeftOut = []string{"query.comments"}
 // whatever others the client sends with it).
 // The statement's comments are left out (a traceparent changes on every
 // run). A statement that does not parse is compared whole (body.query).
+// mysqlZeroNoiseQuickLiteralMismatch reports whether recSQL and liveSQL are
+// guaranteed to differ in at least one inline SQL literal (string or numeric)
+// at the exact same token position, with no SQL comments present on either
+// side. When a recording has zero noise rules (Noise, ReqBodyNoise,
+// userBodyNoise, Clocks, Variables), allowsLiterals is guaranteed false
+// without building or diffing JSON request bodies.
+func mysqlZeroNoiseQuickLiteralMismatch(recSQL, liveSQL string) bool {
+	if recSQL == "" || liveSQL == "" || recSQL == liveSQL {
+		return false
+	}
+	if strings.Contains(recSQL, "/*") || strings.Contains(liveSQL, "/*") ||
+		strings.Contains(recSQL, "--") || strings.Contains(liveSQL, "--") ||
+		strings.Contains(recSQL, "//") || strings.Contains(liveSQL, "//") ||
+		strings.ContainsAny(recSQL, "#\\\"`") || strings.ContainsAny(liveSQL, "#\\\"`") {
+		return false
+	}
+	n := len(recSQL)
+	if len(liveSQL) < n {
+		n = len(liveSQL)
+	}
+	inQuote := false
+	i := 0
+	for i < n && recSQL[i] == liveSQL[i] {
+		if recSQL[i] == '\'' {
+			inQuote = !inQuote
+		}
+		i++
+	}
+	if i == n {
+		return false
+	}
+	if inQuote {
+		return true
+	}
+	rc, lc := recSQL[i], liveSQL[i]
+	if rc >= '0' && rc <= '9' && lc >= '0' && lc <= '9' {
+		j := i - 1
+		for j >= 0 && recSQL[j] >= '0' && recSQL[j] <= '9' {
+			j--
+		}
+		if j < 0 {
+			return true
+		}
+		prev := recSQL[j]
+		if prev == ' ' || prev == '\t' || prev == '=' || prev == ',' || prev == '(' {
+			return true
+		}
+	}
+	return false
+}
+
 func (g *strictGate) allowsLiterals(mock *models.Mock) bool {
 	if !g.hasLiveBody() {
 		return false
+	}
+	// Fast zero-alloc reject when mock has no noise rules, a closest mock is
+	// already recorded (so miss diagnostics stay intact), and recSQL vs liveSQL
+	// differ directly inside an inline SQL literal.
+	if g.closestMock != "" && mock != nil &&
+		!mysqlMockHasRequestMaskOrNoise(mock) &&
+		len(g.userBodyNoise) == 0 && len(g.shapeNoise()) == 0 && len(mock.Spec.Clocks) == 0 && len(mock.Spec.Variables) == 0 &&
+		!g.comparesLegacy(mock) && g.live != nil && len(mock.Spec.MySQLRequests) == 1 {
+		if recQP, rOK := mock.Spec.MySQLRequests[0].Message.(*mysql.QueryPacket); rOK && recQP != nil {
+			if liveQP, lOK := g.live.Message.(*mysql.QueryPacket); lOK && liveQP != nil {
+				if mysqlZeroNoiseQuickLiteralMismatch(recQP.Query, liveQP.Query) {
+					g.rejected++
+					g.exactRejected++
+					return false
+				}
+			}
+		}
 	}
 	if g.compare(g.strictEngine(), &g.literalVerdicts, mock, literalsLeftOut...) {
 		return true
@@ -525,8 +885,16 @@ func (g *strictGate) compare(engine *mocknoise.Engine, verdicts *map[*models.Moc
 	noise := g.bodyNoise(mock, leftOut)
 	body := g.bodyDocFor(mock)
 	if !seen {
+		effMock := g.mockWithShapeNoise(mock)
 		recorded, recordedOK := g.recordedJSONBody(mock)
-		v.allowed, v.drift = engine.StrictRejectRecordedJSONBody(mock, recorded, recordedOK, body, noise)
+		v.allowed, v.drift = engine.StrictRejectRecordedJSONBody(effMock, recorded, recordedOK, body, noise)
+		if !v.allowed && recordedOK && (mysqlNoiseHasJSONSubpath(effMock.Spec.ReqBodyNoise) || mysqlNoiseHasJSONSubpath(noise)) {
+			if recRaw, okR := g.recordedBody(mock); okR {
+				if liveRaw, okL := g.liveRequestBody(); okL {
+					v.allowed, v.drift = engine.StrictRejectRecordedJSONBody(effMock, mocknoise.NewJSONBody(expandMySQLAutoLearnJSONBody(recRaw)), true, mocknoise.NewJSONBody(expandMySQLAutoLearnJSONBody(liveRaw)), noise)
+				}
+			}
+		}
 		if g.compared != nil {
 			*g.compared++
 		}
@@ -559,6 +927,15 @@ func (g *strictGate) compare(engine *mocknoise.Engine, verdicts *map[*models.Moc
 		ce.Write(zap.String("mock", mock.Name),
 			zap.String("request_type", g.requestType),
 			zap.Strings("drifted_fields", paths))
+	}
+	return false
+}
+
+func mysqlNoiseHasJSONSubpath(m map[string][]string) bool {
+	for k := range m {
+		if mysqlJSONLeafSubpath(k) != "" || mysqlJSONLeafSubpath("body."+k) != "" {
+			return true
+		}
 	}
 	return false
 }
@@ -735,10 +1112,18 @@ func computeQueryShape(sql string) (shape *queryShape) {
 		return true
 	}, nil)
 
+	rendered := strings.Clone(sqlparser.String(out))
+	// Vitess prints "AST node missing for <Type> type" for statements it can
+	// parse into a placeholder node (such as LOAD DATA) without formatting
+	// their clauses/literals. Fall back to raw text comparison so differing
+	// LOAD DATA filenames/options are never collapsed into an equal template.
+	if strings.Contains(rendered, "AST node missing") {
+		return &queryShape{}
+	}
 	return &queryShape{
 		// The rendering's buffer may be up to twice its length: a copy
 		// holds what the cache counts (queryShape.bytes).
-		template: strings.Clone(sqlparser.String(out)),
+		template: rendered,
 		literals: literals,
 		comments: strings.TrimSpace(strings.Join(comments, " ")),
 		ok:       true,
@@ -1072,30 +1457,53 @@ func mysqlRequestDoc(bundle *mysql.PacketBundle, statementParams int, query stri
 // (CALL) or function (SELECT f()), a view, a trigger, or EXECUTE of a
 // statement prepared from a variable.
 func readsQueryAttributes(query string) bool {
-	for i := 0; i < len(query); i++ {
-		if query[i] >= utf8.RuneSelf {
-			// A rune outside ASCII may lower-case to an ASCII letter (the
-			// Kelvin sign to 'k'): read it as strings.ToLower does.
-			return strings.Contains(strings.ToLower(query), attributeFunction)
-		}
-	}
-	// ASCII: strings.ToLower lower-cases A-Z only. Compared in place, so the
-	// matcher, which asks for every candidate, allocates nothing.
 	n := len(attributeFunction)
-	for i := 0; i+n <= len(query); i++ {
-		j := 0
-		for ; j < n; j++ {
-			c := query[i+j]
+	if len(query) < n {
+		return false
+	}
+	// Stream rune-by-rune with zero heap allocations even on multi-MiB UTF-8
+	// queries: matches strings.Contains(strings.ToLower(query), attributeFunction)
+	// exactly, including non-ASCII runes whose unicode.ToLower is ASCII.
+	for i := 0; i < len(query); {
+		var r rune
+		var w int
+		if query[i] < utf8.RuneSelf {
+			c := query[i]
 			if 'A' <= c && c <= 'Z' {
 				c += 'a' - 'A'
 			}
-			if c != attributeFunction[j] {
-				break
+			r, w = rune(c), 1
+		} else {
+			r, w = utf8.DecodeRuneInString(query[i:])
+			r = unicode.ToLower(r)
+		}
+		if r == rune(attributeFunction[0]) {
+			pos := i + w
+			j := 1
+			for j < n && pos < len(query) {
+				var nr rune
+				var nw int
+				if query[pos] < utf8.RuneSelf {
+					c := query[pos]
+					if 'A' <= c && c <= 'Z' {
+						c += 'a' - 'A'
+					}
+					nr, nw = rune(c), 1
+				} else {
+					nr, nw = utf8.DecodeRuneInString(query[pos:])
+					nr = unicode.ToLower(nr)
+				}
+				if nr != rune(attributeFunction[j]) {
+					break
+				}
+				pos += nw
+				j++
+			}
+			if j == n {
+				return true
 			}
 		}
-		if j == n {
-			return true
-		}
+		i += w
 	}
 	return false
 }

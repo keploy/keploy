@@ -3,6 +3,7 @@ package proxy
 import (
 	"sort"
 	"sync"
+	"sync/atomic"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
@@ -47,6 +48,7 @@ type backgroundState struct {
 	settling    bool
 	mu          sync.Mutex
 	spent       map[string]bool
+	rev         atomic.Uint64
 	// ownedInTest reports whether a recording of the background in force in
 	// a staging epoch is one a test's identical call is the test's own call
 	// in (MockManager.testOwnsStartupAt); nil: none is.
@@ -77,6 +79,7 @@ func (b *backgroundState) trySpend(name string) bool {
 		b.spent = map[string]bool{}
 	}
 	b.spent[name] = true
+	b.rev.Add(1)
 	return true
 }
 
@@ -89,7 +92,17 @@ func (b *backgroundState) forgetSpends() {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	clear(b.spent)
+	if len(b.spent) > 0 {
+		clear(b.spent)
+		b.rev.Add(1)
+	}
+}
+
+func (b *backgroundState) revLoad() uint64 {
+	if b == nil {
+		return 0
+	}
+	return b.rev.Load()
 }
 
 // inWorker reports whether name is one of the background's worker entries.
@@ -138,6 +151,8 @@ func (b *backgroundState) inPool(name string) bool {
 // mocks were being staged (exactMissStaging). It installs no view itself.
 func (m *MockManager) StageExactBackground(rules string) {
 	m.exact.staging.Store(true)
+	m.bumpRecordedSetGen()
+	m.invalidateColdCacheIndex(false)
 	if rules == models.RecordedWithS12Routing {
 		m.exact.bg.Store(&backgroundState{settling: true})
 		return
@@ -159,6 +174,7 @@ func (m *MockManager) ServeExactBackground(rules string, pool, worker []string) 
 	if rules != models.RecordedWithS12Routing {
 		m.exact.bg.Store(nil)
 		m.bumpViewAll()
+		m.bumpOutsidePoolRevision()
 		return
 	}
 	b := &backgroundState{
@@ -182,6 +198,7 @@ func (m *MockManager) ServeExactBackground(rules string, pool, worker []string) 
 	}
 	m.exact.bg.Store(b)
 	m.bumpViewAll()
+	m.bumpOutsidePoolRevision()
 	if m.logger != nil {
 		m.logger.Debug("exact serving: the set's background is served by proven routing",
 			zap.Int("pool", len(b.pool)), zap.Int("worker", len(b.worker)))
@@ -192,7 +209,9 @@ func (m *MockManager) ServeExactBackground(rules string, pool, worker []string) 
 // full round's, OutgoingOptions.Learn under the proven switch. Proxy.Mock
 // sets it for each session.
 func (m *MockManager) SetPairing(on bool) {
-	m.exact.pairs.Store(on && provenswitch.On())
+	exact := provenswitch.ExactMatching()
+	m.exact.pairs.Store(on && exact)
+	m.exact.replayNoLearn.Store(!on && exact)
 }
 
 // SetLearnEnded says whether the test set's learn step has ended
@@ -260,26 +279,203 @@ func (m *MockManager) SetRecordedOfKind(src func(kind models.Kind, visit func(na
 	m.exact.ofKind.src = src
 }
 
+// SetRecordedOfKindRequestsOnly sets the opt-in request-only kind reader
+// (DiskMocks.RangeKindRequestsOnly) used by RangeRecordedSetRequestsOnly.
+func (m *MockManager) SetRecordedOfKindRequestsOnly(src func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error) {
+	m.exact.ofKind.mu.Lock()
+	defer m.exact.ofKind.mu.Unlock()
+	m.exact.ofKind.reqOnlySrc = src
+}
+
+// RecordedOfKindFilteredSource ranges on-disk mocks of kind (full or
+// requests-only), applying skipMeta on compact in-memory metadata BEFORE any
+// disk decode and returning whether any entry was skipped.
+type RecordedOfKindFilteredSource func(kind models.Kind, requestsOnly bool, skipMeta func(OffHeapEntryMeta) bool, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error)
+
+// SetRecordedOfKindFiltered installs the metadata-filtered kind reader used
+// during app-start RangeRecordedSet / RangeRecordedSetRequestsOnly walks so
+// later-pause recordings are skipped without disk decoding.
+func (m *MockManager) SetRecordedOfKindFiltered(src RecordedOfKindFilteredSource) {
+	m.exact.ofKind.mu.Lock()
+	defer m.exact.ofKind.mu.Unlock()
+	m.exact.ofKind.filteredSrc = src
+}
+
+// SetRecordedOfKindPinned sets the opt-in pinned-only kind reader
+// (DiskMocks.RangePinnedKind) used by RangeRecordedSetPinned.
+func (m *MockManager) SetRecordedOfKindPinned(src func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error)) {
+	m.exact.ofKind.mu.Lock()
+	defer m.exact.ofKind.mu.Unlock()
+	m.exact.ofKind.pinnedSrc = src
+}
+
+// SetRecordedByName installs the O(1) on-disk by-name loader across all staged
+// DiskMocks used by LoadRecordedSetMockByName.
+func (m *MockManager) SetRecordedByName(src func(name string) (*models.Mock, error)) {
+	m.exact.ofKind.mu.Lock()
+	defer m.exact.ofKind.mu.Unlock()
+	m.exact.ofKind.byNameSrc = src
+}
+
+// RecordedHTTPWordSkelSource streams ONLY the HTTP request key fields (Name,
+// Method, URL, Body) for on-disk HTTP mocks (scoped to windowKeys + pinned
+// HTTP mocks when windowKeys is non-empty and a window-key index is present).
+type RecordedHTTPWordSkelSource func(windowKeys []string, visit func(name, method, rawURL string, body []byte) bool) error
+
+// SetRecordedHTTPWordSkel installs the key-projection HTTP word-skeleton reader
+// used by RangeRecordedHTTPWordSkel.
+func (m *MockManager) SetRecordedHTTPWordSkel(src RecordedHTTPWordSkelSource) {
+	m.exact.ofKind.mu.Lock()
+	defer m.exact.ofKind.mu.Unlock()
+	m.exact.ofKind.httpWordSkelSrc = src
+}
+
+// SetRecordedAll sets where set-wide scans (RangeAllRecordedSet) read the
+// complete staged test set across all kinds (both resident and on-disk mocks);
+// nil clears it. Also clears any pending pre-built origin index source so a
+// caller that replaces SetRecordedAll without calling SetPrebuiltOriginIndex
+// never serves a stale snapshot. Installed atomically with the staging in
+// installRecordedOfKindLocked under swapMu.
+func (m *MockManager) SetRecordedAll(src func(visit func(name string, load func() (*models.Mock, error)) bool) error) {
+	m.exact.ofKind.mu.Lock()
+	defer m.exact.ofKind.mu.Unlock()
+	m.exact.ofKind.allSrc = src
+	m.exact.ofKind.originSrc = nil
+}
+
+// SetRecordedAllRequestsOnly sets the opt-in request-only all-kind reader
+// (DiskMocks.RangeAllRequestsOnly) used by RangeAllRecordedSetRequestsOnly.
+func (m *MockManager) SetRecordedAllRequestsOnly(src func(visit func(name string, load func() (*models.Mock, error)) bool) error) {
+	m.exact.ofKind.mu.Lock()
+	defer m.exact.ofKind.mu.Unlock()
+	m.exact.ofKind.allReqOnlySrc = src
+}
+
+// SetPrebuiltOriginIndex installs the frozen set-wide origin index supplier
+// built during mock ingest; nil clears it so buildOriginIndex falls back to
+// RangeAllRecordedSetRequestsOnly. Installed atomically with the staging in
+// installRecordedOfKindLocked under swapMu.
+func (m *MockManager) SetPrebuiltOriginIndex(src func() (*integrations.OriginIndexSnapshot, integrations.PrebuiltOriginIndexState)) {
+	m.exact.ofKind.mu.Lock()
+	defer m.exact.ofKind.mu.Unlock()
+	m.exact.ofKind.originSrc = src
+}
+
 // recordedOfKindSource is where the pairing reads recordings of a kind the
 // trees do not hold (SetRecordedOfKind): src as the agent handed it, and
 // staged as the last staging installed it (installRecordedOfKindLocked).
+// allSrc/allStaged hold the complete-set all-kind reader for RangeAllRecordedSet.
+// reqOnly* hold the explicit opt-in request-only readers (leaving spilled
+// answers on disk).
 // mu is a leaf, taken under swapMu by the staging and by RangeRecordedSet.
 type recordedOfKindSource struct {
-	mu     sync.Mutex
-	src    func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error
-	staged func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error
+	mu                 sync.Mutex
+	src                func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error
+	staged             func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error
+	reqOnlySrc         func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error
+	reqOnlyStaged      func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error
+	filteredSrc        RecordedOfKindFilteredSource
+	filteredStaged     RecordedOfKindFilteredSource
+	pinnedSrc          func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error)
+	pinnedStaged       func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error)
+	byNameSrc          func(name string) (*models.Mock, error)
+	byNameStaged       func(name string) (*models.Mock, error)
+	httpWordSkelSrc    RecordedHTTPWordSkelSource
+	httpWordSkelStaged RecordedHTTPWordSkelSource
+	allSrc             func(visit func(name string, load func() (*models.Mock, error)) bool) error
+	allStaged          func(visit func(name string, load func() (*models.Mock, error)) bool) error
+	allReqOnlySrc      func(visit func(name string, load func() (*models.Mock, error)) bool) error
+	allReqOnlyStaged   func(visit func(name string, load func() (*models.Mock, error)) bool) error
+	originSrc          func() (*integrations.OriginIndexSnapshot, integrations.PrebuiltOriginIndexState)
+	originStaged       func() (*integrations.OriginIndexSnapshot, integrations.PrebuiltOriginIndexState)
 }
 
 // installRecordedOfKindLocked makes the source the agent handed last
-// (SetRecordedOfKind) the staging's, holding swapMu, which the staging holds
-// as it changes the trees and moves the staging epoch: a reader of the set
-// as recorded that takes swapMu (RangeRecordedSet) reads one staging's trees
-// and source, never one set's trees with the next set's source, which the
-// agent hands before it stages that set.
+// (SetRecordedOfKind / SetRecordedAll / SetPrebuiltOriginIndex) the staging's,
+// holding swapMu, which the staging holds as it changes the trees and moves
+// the staging epoch: a reader of the set as recorded that takes swapMu
+// (RangeRecordedSet / RangeAllRecordedSet / PrebuiltOriginIndex) reads one
+// staging's trees and source, never one set's trees with the next set's
+// source, which the agent hands before it stages that set.
 func (m *MockManager) installRecordedOfKindLocked() {
 	m.exact.ofKind.mu.Lock()
 	m.exact.ofKind.staged = m.exact.ofKind.src
+	m.exact.ofKind.reqOnlyStaged = m.exact.ofKind.reqOnlySrc
+	m.exact.ofKind.filteredStaged = m.exact.ofKind.filteredSrc
+	m.exact.ofKind.pinnedStaged = m.exact.ofKind.pinnedSrc
+	m.exact.ofKind.byNameStaged = m.exact.ofKind.byNameSrc
+	m.exact.ofKind.httpWordSkelStaged = m.exact.ofKind.httpWordSkelSrc
+	m.exact.ofKind.allStaged = m.exact.ofKind.allSrc
+	m.exact.ofKind.allReqOnlyStaged = m.exact.ofKind.allReqOnlySrc
+	m.exact.ofKind.originStaged = m.exact.ofKind.originSrc
 	m.exact.ofKind.mu.Unlock()
+	m.exact.recorded.mu.Lock()
+	m.exact.recorded.staged = m.exact.recorded.pendingStagedLocked()
+	m.exact.recorded.stagedByKeysFilteredReqOnly = m.exact.recorded.appStartByKeysFilteredReqOnlySrc
+	m.exact.recorded.stagedDisk = m.exact.recorded.appStartDiskSrc
+	m.exact.recorded.stagedDiskMeta = m.exact.recorded.appStartDiskMetaSrc
+	m.exact.recorded.stagedAllOnDisk = m.exact.recorded.appStartAllOnDisk
+	m.exact.recorded.diskKeyCache = nil
+	m.exact.recorded.mu.Unlock()
+}
+
+// syncRecordedSources installs any pending recorded-set sources on a newly
+// staged worker manager when s.staged replayed SetRecordedOfKind /
+// SetRecordedAll after SetMocksWithWindow.
+func (m *MockManager) syncRecordedSources() {
+	m.swapMu.Lock()
+	m.exact.ofKind.mu.Lock()
+	if m.exact.ofKind.staged == nil && m.exact.ofKind.src != nil {
+		m.exact.ofKind.staged = m.exact.ofKind.src
+	}
+	if m.exact.ofKind.reqOnlyStaged == nil && m.exact.ofKind.reqOnlySrc != nil {
+		m.exact.ofKind.reqOnlyStaged = m.exact.ofKind.reqOnlySrc
+	}
+	if m.exact.ofKind.filteredStaged == nil && m.exact.ofKind.filteredSrc != nil {
+		m.exact.ofKind.filteredStaged = m.exact.ofKind.filteredSrc
+	}
+	if m.exact.ofKind.pinnedStaged == nil && m.exact.ofKind.pinnedSrc != nil {
+		m.exact.ofKind.pinnedStaged = m.exact.ofKind.pinnedSrc
+	}
+	if m.exact.ofKind.byNameStaged == nil && m.exact.ofKind.byNameSrc != nil {
+		m.exact.ofKind.byNameStaged = m.exact.ofKind.byNameSrc
+	}
+	if m.exact.ofKind.httpWordSkelStaged == nil && m.exact.ofKind.httpWordSkelSrc != nil {
+		m.exact.ofKind.httpWordSkelStaged = m.exact.ofKind.httpWordSkelSrc
+	}
+	if m.exact.ofKind.allStaged == nil && m.exact.ofKind.allSrc != nil {
+		m.exact.ofKind.allStaged = m.exact.ofKind.allSrc
+	}
+	if m.exact.ofKind.allReqOnlyStaged == nil && m.exact.ofKind.allReqOnlySrc != nil {
+		m.exact.ofKind.allReqOnlyStaged = m.exact.ofKind.allReqOnlySrc
+	}
+	if m.exact.ofKind.originStaged == nil && m.exact.ofKind.originSrc != nil {
+		m.exact.ofKind.originStaged = m.exact.ofKind.originSrc
+	}
+	m.exact.ofKind.mu.Unlock()
+	m.exact.recorded.mu.Lock()
+	if m.exact.recorded.staged == nil {
+		if pending := m.exact.recorded.pendingStagedLocked(); pending != nil {
+			m.exact.recorded.staged = pending
+		}
+	}
+	if m.exact.recorded.stagedByKeysFilteredReqOnly == nil && m.exact.recorded.appStartByKeysFilteredReqOnlySrc != nil {
+		m.exact.recorded.stagedByKeysFilteredReqOnly = m.exact.recorded.appStartByKeysFilteredReqOnlySrc
+	}
+	if m.exact.recorded.stagedDisk == nil && m.exact.recorded.appStartDiskSrc != nil {
+		m.exact.recorded.stagedDisk = m.exact.recorded.appStartDiskSrc
+		m.exact.recorded.stagedAllOnDisk = m.exact.recorded.appStartAllOnDisk
+		m.exact.recorded.diskKeyCache = nil
+	}
+	if m.exact.recorded.stagedDiskMeta == nil && m.exact.recorded.appStartDiskMetaSrc != nil {
+		m.exact.recorded.stagedDiskMeta = m.exact.recorded.appStartDiskMetaSrc
+		if m.exact.recorded.appStartAllOnDisk {
+			m.exact.recorded.stagedAllOnDisk = true
+		}
+		m.exact.recorded.diskKeyCache = nil
+	}
+	m.exact.recorded.mu.Unlock()
+	m.swapMu.Unlock()
 }
 
 // stagedOfKind is the staged trees' recordings of kind (per-test, session,
@@ -420,10 +616,10 @@ func (m *MockManager) servedBackground(v *exactView) (bg *backgroundState, exact
 	if bg == nil {
 		return nil, false
 	}
-	if provenswitch.On() {
-		if v == nil {
-			return nil, false
-		}
+	if provenswitch.On() && v == nil {
+		return nil, false
+	}
+	if provenswitch.ExactMatching() && v != nil {
 		return bg, true
 	}
 	if v != nil || bg.settling || m.exactView() != nil {
@@ -438,7 +634,7 @@ func (m *MockManager) servedBackground(v *exactView) (bg *backgroundState, exact
 // false and staged in m.unfiltered) and non-background mocks return
 // handled=false so test-own and reusable calls continue through main's exact
 // legacy doors.
-func (m *MockManager) consumeUnsetBackground(mk *models.Mock, evicts bool, g *roundGuard, tier func() bool, observe func()) (handled, ok bool) {
+func (m *MockManager) consumeUnsetBackground(mk *models.Mock, evicts bool, g *roundGuard, piiRelaxed bool, tier func() bool, observe func()) (handled, ok bool) {
 	if mk == nil || mk.IsProtocolPhase() || mk.IsAsync() {
 		return false, false
 	}
@@ -490,7 +686,7 @@ func (m *MockManager) consumeUnsetBackground(mk *models.Mock, evicts bool, g *ro
 	if tier != nil {
 		_ = tier()
 	}
-	m.noteExactSpent(mk)
+	m.noteExactSpentRelaxed(mk, piiRelaxed, "")
 	m.bumpViewKind(mk.Kind)
 	m.bumpViewAll()
 	if observe != nil {
@@ -580,6 +776,54 @@ func (m *MockManager) SpentBackground(kind models.Kind) []*models.Mock {
 	return m.unsetSpentBackground(kind, bg)
 }
 
+var (
+	spentBgFullScans          atomic.Int64
+	spentBgNameLookups        atomic.Int64
+	spentBgFastPathOffForTest atomic.Bool
+)
+
+type spentBgHit struct {
+	mk   *models.Mock
+	key  models.TestModeInfo
+	tier int
+}
+
+func sortSpentBackgroundHits(hits []spentBgHit) {
+	sort.SliceStable(hits, func(i, j int) bool {
+		a, b := hits[i], hits[j]
+		if !a.mk.Spec.ReqTimestampMock.Equal(b.mk.Spec.ReqTimestampMock) {
+			return a.mk.Spec.ReqTimestampMock.Before(b.mk.Spec.ReqTimestampMock)
+		}
+		if a.tier != b.tier {
+			return a.tier < b.tier
+		}
+		if a.key.SortOrder != b.key.SortOrder {
+			return a.key.SortOrder < b.key.SortOrder
+		}
+		if a.key.ID != b.key.ID {
+			return a.key.ID < b.key.ID
+		}
+		return a.mk.Name < b.mk.Name
+	})
+}
+
+func (m *MockManager) spentBackgroundByStagedScan(v *exactView, windowed bool, kind models.Kind) []*models.Mock {
+	spentBgFullScans.Add(1)
+	var out []*models.Mock
+	for _, mk := range m.stagedOfKind(kind) {
+		if v.isBackgroundRecordingTo(mk, windowed) && v.spentBackgroundIn(mk.Name, windowed) {
+			out = append(out, mk)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].Spec.ReqTimestampMock.Before(out[j].Spec.ReqTimestampMock)
+	})
+	return out
+}
+
 // spentBackgroundTo is SpentBackground in v to a call read in a test's
 // window (windowed) or between tests: to one read in a test's window, none
 // of the set's plain startup: recordings (isBackgroundRecordingTo).
@@ -587,15 +831,130 @@ func (m *MockManager) spentBackgroundTo(v *exactView, windowed bool, kind models
 	if v.bg == nil {
 		return nil
 	}
-	var out []*models.Mock
-	for _, mk := range m.stagedOfKind(kind) {
-		if v.isBackgroundRecordingTo(mk, windowed) && v.spentBackground(mk.Name) {
-			out = append(out, mk)
+	if spentBgFastPathOffForTest.Load() {
+		return m.spentBackgroundByStagedScan(v, windowed, kind)
+	}
+	// When K approaches N (large spent fraction on a large staged pool), walking
+	// the already-ordered trees once via stagedOfKind beats ranging the sync.Maps,
+	// hashing K names, and sorting K unordered hits.
+	var estSpent int64
+	if windowed {
+		estSpent += v.spentMapN.Load()
+	}
+	if v.outside != nil {
+		e := v.epoch.Load()
+		if st := v.outside.cur.Load(); st != nil && st.epoch == e {
+			estSpent += st.trailUsedN.Load() + st.deliveryUsedN.Load() + st.spentN.Load()
+			if windowed {
+				estSpent += st.inTestsN.Load()
+			} else {
+				estSpent += st.betweenN.Load()
+			}
 		}
 	}
-	sort.SliceStable(out, func(i, j int) bool {
-		return out[i].Spec.ReqTimestampMock.Before(out[j].Spec.ReqTimestampMock)
-	})
+	if estSpent >= 4096 {
+		m.treesMu.RLock()
+		checkTrees := [3]*TreeDb{m.filtered, m.unfiltered, m.startup}
+		m.treesMu.RUnlock()
+		var totalStaged int64
+		for _, t := range checkTrees {
+			totalStaged += int64(t.size())
+		}
+		if totalStaged > 0 && estSpent*4 >= totalStaged {
+			return m.spentBackgroundByStagedScan(v, windowed, kind)
+		}
+	}
+	// Collect candidate spent names directly from the exact spent maps that
+	// spentBackgroundIn inspects, resolving only those K names via TreeDb's
+	// O(1) name index instead of walking all N staged tree entries on every call.
+	var candNames []string
+	var seen map[string]struct{}
+	addCand := func(k, _ any) bool {
+		name, ok := k.(string)
+		if !ok || name == "" || !v.bg.has(name) {
+			return true
+		}
+		if seen == nil {
+			seen = make(map[string]struct{}, 8)
+		} else if _, dup := seen[name]; dup {
+			return true
+		}
+		seen[name] = struct{}{}
+		candNames = append(candNames, name)
+		return true
+	}
+	if windowed {
+		v.spent.Range(addCand)
+	}
+	if v.outside != nil {
+		e := v.epoch.Load()
+		if st := v.outside.cur.Load(); st != nil && st.epoch == e {
+			if st.trailUsedN.Load() > 0 {
+				st.trailUsed.Range(addCand)
+			}
+			if st.deliveryUsedN.Load() > 0 {
+				st.deliveryUsed.Range(addCand)
+			}
+			if windowed && st.inTestsN.Load() > 0 {
+				st.inTests.Range(addCand)
+			}
+			if st.spentN.Load() > 0 {
+				st.spent.Range(addCand)
+			}
+			if !windowed && st.betweenN.Load() > 0 {
+				st.between.Range(addCand)
+			}
+		}
+	}
+	if len(candNames) == 0 {
+		return nil
+	}
+	pending := make([]string, 0, len(candNames))
+	for _, name := range candNames {
+		if v.spentBackgroundIn(name, windowed) {
+			pending = append(pending, name)
+		}
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	m.treesMu.RLock()
+	trees := [3]*TreeDb{m.filtered, m.unfiltered, m.startup}
+	m.treesMu.RUnlock()
+	hits := make([]spentBgHit, 0, len(pending))
+	fallback := false
+	var lookups int64
+	for tier, t := range trees {
+		if t == nil || len(pending) == 0 {
+			continue
+		}
+		found, nextPending, tierLookups, okIdx := t.findNamesAndKind(pending, kind)
+		lookups += tierLookups
+		if !okIdx {
+			fallback = true
+			break
+		}
+		for _, entry := range found {
+			if v.isBackgroundRecordingTo(entry.mk, windowed) {
+				hits = append(hits, spentBgHit{mk: entry.mk, key: entry.key, tier: tier})
+			}
+		}
+		pending = nextPending
+	}
+	if lookups > 0 {
+		spentBgNameLookups.Add(lookups)
+	}
+	if fallback {
+		return m.spentBackgroundByStagedScan(v, windowed, kind)
+	}
+	if len(hits) == 0 {
+		return nil
+	}
+	sortSpentBackgroundHits(hits)
+	out := make([]*models.Mock, len(hits))
+	for i, h := range hits {
+		out[i] = h.mk
+	}
 	return out
 }
 
@@ -647,7 +1006,7 @@ func (m *MockManager) kindBackgroundTo(v *exactView, windowed bool, kind models.
 		if !v.isBackgroundRecordingTo(mk, windowed) {
 			continue
 		}
-		if v.spentBackground(mk.Name) {
+		if v.spentBackgroundIn(mk.Name, windowed) {
 			spent = append(spent, mk)
 		} else {
 			unused = append(unused, mk)
@@ -684,7 +1043,11 @@ func (m *MockManager) SpendByKind(mk *models.Mock) bool {
 func (m *MockManager) spendByKindAt(mk *models.Mock, g *roundGuard) (spent bool, why string) {
 	why = "it is no unused background recording of the set"
 	spent = settleInForce(m, false, func(v *exactView) (bool, <-chan struct{}) {
-		if v == nil || v.bg == nil || !v.isBackgroundRecordingTo(mk, g.windowed(v)) {
+		checkView := v
+		if target := relaxationTarget(v, g); target != nil {
+			checkView = target
+		}
+		if v == nil || checkView == nil || checkView.bg == nil || !checkView.isBackgroundRecordingTo(mk, g.windowed(v)) {
 			if g != nil && v == nil {
 				why = "exact serving is off"
 			}
@@ -701,13 +1064,20 @@ func (m *MockManager) spendByKindAt(mk *models.Mock, g *roundGuard) (spent bool,
 			return false, wait
 		}
 		ok, reusable, wait := m.spendByKindInWithReuse(v, mk, g)
+		target := relaxationTarget(v, g)
+		relaxed := ok && target != nil && m.isPIIMaskedAnswer(target, mk)
+		if relaxed {
+			target.piiMaskedServed.Store(true)
+			m.recordDeliveredFakesOnView(target, mk)
+		}
+		piiTest := piiRelaxedTestName(relaxed, target)
 		m.exact.round.mu.Unlock()
 		if ok {
 			why = ""
 			if reusable {
-				m.noteExactReusableUsed(mk)
+				m.noteExactReusableUsedRelaxed(mk, relaxed, piiTest)
 			} else {
-				m.noteExactSpent(mk)
+				m.noteExactSpentRelaxed(mk, relaxed, piiTest)
 			}
 		}
 		return ok, wait
@@ -729,14 +1099,19 @@ func (m *MockManager) spendByKindIn(v *exactView, mk *models.Mock, g *roundGuard
 // mk is a read-only curated-background mock answered inside a test window, so
 // the caller records usage without bumping kind revisions or spending mk.
 func (m *MockManager) spendByKindInWithReuse(v *exactView, mk *models.Mock, g *roundGuard) (bool, bool, <-chan struct{}) {
-	if v == nil || v.bg == nil {
+	if v == nil {
 		return false, false, nil
 	}
 	windowed := g.windowed(v)
-	if !v.isBackgroundRecordingTo(mk, windowed) {
+	target := relaxationTarget(v, g)
+	checkView := v
+	if target != nil {
+		checkView = target
+	}
+	if checkView.bg == nil || !checkView.isBackgroundRecordingTo(mk, windowed) {
 		return false, false, nil
 	}
-	if v.spentIn(mk.Name) || v.spentOutsideIn(mk.Name, windowed) {
+	if ((checkView.test == "" || windowed) && checkView.spentIn(mk.Name)) || checkView.spentOutsideIn(mk.Name, windowed) {
 		return false, false, nil
 	}
 	// The view's closed check and the spend are one step, as exactConsume's.
@@ -745,26 +1120,49 @@ func (m *MockManager) spendByKindInWithReuse(v *exactView, mk *models.Mock, g *r
 		v.mu.Unlock()
 		return false, false, wait
 	}
-	if v.spendsBetween(mk, windowed) {
+	if checkView.spendsBetween(mk, windowed) {
 		// Outside every window one of the worker scope's answers again
 		// (consumeBetween): it is listed spent for the next by-kind answer
 		// between tests (spentBackground), which reuses it once its kind's
 		// unused ones are used up, and the other doors still read it.
-		verdict, first := m.consumeBetween(mk)
+		verdict, firstBetween, firstWindow := m.consumeBetweenIn(mk, g.readAtAppStart(v))
 		v.mu.Unlock()
-		if first {
+		if firstWindow {
+			m.bumpWindowOrder(mk.Kind)
+		} else if firstBetween {
 			m.bumpGapOrder(mk.Kind)
 		}
 		return verdict == exactServed, false, nil
 	}
-	if v.reusableInTests(mk, windowed) {
+	if checkView.reusableInTests(mk, windowed) {
 		v.mu.Unlock()
 		return true, true, nil
 	}
-	verdict := m.consumeOutside(mk, v.spendsInTests(mk, windowed))
+	if windowed && target != nil {
+		outcome, staged, firstWindowUse := m.consumeOutsideInWindow(target, mk, checkView.spendsInTests(mk, windowed), false)
+		v.mu.Unlock()
+		if firstWindowUse {
+			m.bumpWindowOrder(mk.Kind)
+		}
+		switch outcome {
+		case outsideWindowRefused:
+			return false, false, nil
+		case outsideWindowRead:
+			return true, true, nil
+		}
+		if staged == nil {
+			staged = m.stagedRecording(mk)
+		}
+		m.takeLocked(integrations.Take{Mock: staged, How: integrations.TakeSpent, Gen: target.round, Test: target.test, ForView: outcome == outsideWindowPerTest})
+		return true, false, nil
+	}
+	verdict, firstWindow := m.consumeOutsideOptAtStart(mk, false, restoreDoorNone, g.readAtAppStart(v))
 	v.mu.Unlock()
 	if verdict != exactServed {
 		return false, false, nil
+	}
+	if firstWindow {
+		m.bumpWindowOrder(mk.Kind)
 	}
 	m.takeLocked(integrations.Take{Mock: m.stagedRecording(mk), How: integrations.TakeSpent, Gen: v.round, Test: v.test})
 	return true, false, nil
@@ -775,7 +1173,14 @@ var _ integrations.ByKindBackground = (*MockManager)(nil)
 // spentBackground reports whether name, one of the background's recordings,
 // is spent: consumed in the view, or for the staging.
 func (v *exactView) spentBackground(name string) bool {
-	return v.spentIn(name) || v.spentOutside(name) || v.usedBetween(name)
+	return v.spentBackgroundIn(name, v.test != "")
+}
+
+// spentBackgroundIn is spentBackground evaluated for a call read in a test's
+// window (windowed) or between tests, so a held call read between tests sees
+// staging-wide outside spends even after a test opened.
+func (v *exactView) spentBackgroundIn(name string, windowed bool) bool {
+	return (windowed && v.spentIn(name)) || v.spentOutsideIn(name, windowed) || v.usedBetweenIn(name, windowed)
 }
 
 // usedBetween reports whether name, one of the worker scope's, answered a
@@ -783,7 +1188,11 @@ func (v *exactView) spentBackground(name string) bool {
 // open (outsideState.between): it is no spend, and orders the gap's reads
 // alone.
 func (v *exactView) usedBetween(name string) bool {
-	return v.test == "" && v.outside != nil && v.isWorker(name) && v.outside.consumedBetween(name, v.epoch.Load())
+	return v.usedBetweenIn(name, v.test != "")
+}
+
+func (v *exactView) usedBetweenIn(name string, windowed bool) bool {
+	return !windowed && v.outside != nil && v.isWorker(name) && v.outside.consumedBetween(name, v.epoch.Load())
 }
 
 // BackgroundCursor is, under the background rules, the stateful cursor of
@@ -832,6 +1241,21 @@ func (m *MockManager) InBackground(name string) bool {
 
 var _ integrations.BackgroundMember = (*MockManager)(nil)
 
+// InBackgroundPool implements integrations.BackgroundPoolMember: whether name
+// is in the set's S12 background pool (matching exactView.spendsAsPool).
+func (m *MockManager) InBackgroundPool(name string) bool {
+	if m == nil || name == "" {
+		return false
+	}
+	v := m.exactView()
+	if v == nil {
+		return false
+	}
+	return v.bg.inPool(name)
+}
+
+var _ integrations.BackgroundPoolMember = (*MockManager)(nil)
+
 // backgroundCursor is the background's stateful cursor (BackgroundCursor):
 // the one the calls between tests advance.
 type backgroundCursor struct{ m *MockManager }
@@ -858,23 +1282,38 @@ var _ integrations.BackgroundCursor = (*MockManager)(nil)
 
 // windowsCursor is, in a test under any rules, the worker scope's stateful
 // cursor (SequenceView.Between): one sequence across the test windows of the
-// staging, kept apart from the one the calls between tests advance
-// (backgroundCursor), so no gap call walks or saturates what a window reads.
-// It is under the key of the pool view installed last, as the calls between
-// tests are, so a test process claimed again (RestartExactKey) starts it
-// over and two keys' windows never share a sequence.
-type windowsCursor struct{ m *MockManager }
+// staging, seeded from calls made while the app started (v.atAppStart) and
+// kept apart from calls between tests after the first test (backgroundCursor),
+// so no gap call after the first test walks or saturates what a window reads.
+// It is keyed by the pool view's poolKey, so a test process claimed again
+// (RestartExactKey) starts it over and two keys' windows never share a
+// sequence.
+type windowsCursor struct {
+	m *MockManager
+	v *exactView
+}
 
 // windowsCursorTag sets the windows' cursors apart from the calls between
 // tests' under one pool key; no request key begins with a NUL.
 const windowsCursorTag = "\x00windows\x00"
 
+func (c windowsCursor) slot(key string) cursorSlot {
+	if c.v != nil {
+		pk := c.v.poolKey
+		if pk == "" {
+			pk = models.PoolKeyNone
+		}
+		return cursorSlot{key: pk + "\x00" + windowsCursorTag + key}
+	}
+	return cursorSlot{key: c.m.backgroundCursorKey(windowsCursorTag + key)}
+}
+
 func (c windowsCursor) MockCursorIndex(key string, n int) int {
-	return c.m.cursorIndexAt(cursorSlot{key: c.m.backgroundCursorKey(windowsCursorTag + key)}, n)
+	return c.m.cursorIndexAt(c.slot(key), n)
 }
 
 func (c windowsCursor) AdvanceMockCursor(key string, servedIdx, n int) {
-	c.m.advanceCursorAt(cursorSlot{key: c.m.backgroundCursorKey(windowsCursorTag + key)}, servedIdx, n)
+	c.m.advanceCursorAt(c.slot(key), servedIdx, n)
 }
 
 // learns reports whether the running set's learn step is on: the session is

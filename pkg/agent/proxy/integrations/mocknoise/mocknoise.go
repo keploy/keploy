@@ -113,15 +113,21 @@ func (JSONDiffer) Diff(_ *models.Mock, recorded, live []byte, known map[string][
 // Engine runs the schema-noise learn/enforce flow for one protocol through its
 // Adapter. Construct one per replay with the resolved flags via New.
 type Engine struct {
-	adapter   Adapter
-	detection bool // config.Test.MockNoiseDetection (formerly SchemaNoiseDetection)
-	strict    bool // config.Test.MockNoiseStrict (formerly SchemaNoiseStrict)
+	adapter      Adapter
+	detection    bool // config.Test.MockNoiseDetection (formerly SchemaNoiseDetection)
+	strict       bool // config.Test.MockNoiseStrict (formerly SchemaNoiseStrict)
+	collectCache *LearnCollectCache
 }
 
 // New builds an Engine for an adapter with the resolved schema-noise flags
 // (config.Test.SchemaNoiseDetection / SchemaNoiseStrict).
 func New(a Adapter, detection, strict bool) *Engine {
-	return &Engine{adapter: a, detection: detection, strict: strict}
+	return &Engine{
+		adapter:      a,
+		detection:    detection,
+		strict:       strict,
+		collectCache: NewLearnCollectCache(),
+	}
 }
 
 // WithoutDetection returns a copy of e with auto-learning turned off, strict
@@ -643,7 +649,7 @@ func StripBodyPrefix(in map[string][]string) map[string][]string {
 	if len(in) == 0 {
 		return nil
 	}
-	proven := provenswitch.On()
+	proven := provenswitch.ExactMatching()
 	out := make(map[string][]string, len(in))
 	for k, v := range in {
 		// Under the proven switch the learn step also learns noise in a

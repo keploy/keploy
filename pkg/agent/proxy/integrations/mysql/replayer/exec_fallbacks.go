@@ -47,12 +47,15 @@ type execFallback struct {
 // the verdicts (diagnose), the gate counts, names and diffs what the eager
 // walk did.
 type execFallbacks struct {
-	gate              *strictGate
-	sameStatementOnly bool
-	testsOwn          func(*models.Mock) bool
-	ownerRank         func(*models.Mock) int
-	eager             bool
-	list              []execFallback
+	gate                *strictGate
+	sameStatementOnly   bool
+	testsOwn            func(*models.Mock) bool
+	ownerRank           func(*models.Mock) int
+	strictAllowFallback func(*models.Mock) bool
+	eager               bool
+	giantCap            int
+	nonOwnCount         int
+	list                []execFallback
 
 	window, anyTier, scored *models.Mock
 	windowRank              int
@@ -64,18 +67,31 @@ type execFallbacks struct {
 // reset starts a pass over: the walk's full scan after its first pass.
 func (f *execFallbacks) reset() {
 	f.list = f.list[:0]
+	f.nonOwnCount = 0
 	f.window, f.anyTier, f.scored, f.windowRank, f.maxScore = nil, nil, nil, 0, 0
 	f.windowRead, f.anyTierRead, f.scoredRead = false, false, false
 }
 
 // addDefinitive notes a definitive match the walk gated as it met it.
 func (f *execFallbacks) addDefinitive(mock *models.Mock) {
+	if f.giantCap > 0 && !f.testsOwn(mock) {
+		if f.nonOwnCount >= f.giantCap {
+			return
+		}
+		f.nonOwnCount++
+	}
 	f.list = append(f.list, execFallback{mock: mock, definitive: true})
 }
 
 // add lists a fallback the walk met. Eager, it is gated now and the picks
 // follow at once, as the walk did before it deferred the gate.
 func (f *execFallbacks) add(mock *models.Mock, score int, queryExact bool) {
+	if f.giantCap > 0 && !f.testsOwn(mock) {
+		if f.nonOwnCount >= f.giantCap {
+			return
+		}
+		f.nonOwnCount++
+	}
 	f.list = append(f.list, execFallback{mock: mock, score: score, queryExact: queryExact})
 	if !f.eager {
 		return
@@ -112,7 +128,9 @@ func (f *execFallbacks) walkGate(e *execFallback, maxScore int) bool {
 		return false
 	}
 	if !f.gate.allows(e.mock) {
-		return false
+		if !e.queryExact || f.strictAllowFallback == nil || !f.strictAllowFallback(e.mock) {
+			return false
+		}
 	}
 	return !e.queryExact || !f.sameStatementOnly || f.gate.allowsDrift(e.mock)
 }
@@ -218,23 +236,26 @@ func (f *execFallbacks) scorePick() *models.Mock {
 
 // diagnose gives the gate's rejection diagnostics (rejected, closestMock,
 // fieldDiffs, exactRejected) the values the eager walk left them with, for a
-// miss's report: it replays the eager walk's gate calls in walk order. The
-// verdicts are cached, so it compares no candidate a second time. Eager, the
-// walk left them so. The highest score the eager walk had admitted is 0 at
-// every candidate of a miss: a candidate it admitted with a score would have
-// answered the command, as the FIFO pick (query-exact) or the score pick.
+// miss's report: it replays the eager walk's gate calls in walk order,
+// tracking maxScore just as add does so suppressed score picks (e.g. strict
+// outside-of-test misses) skip the same lower-scoring candidates as the eager
+// walk. The verdicts are cached, so it compares no candidate a second time.
+// Eager, the walk left them so.
 func (f *execFallbacks) diagnose() {
 	if f.eager {
 		return
 	}
 	f.gate.resetDiagnostics()
+	maxScore := 0
 	for i := range f.list {
 		e := &f.list[i]
 		if e.definitive {
 			f.gate.allows(e.mock)
 			continue
 		}
-		f.walkGate(e, 0)
+		if f.walkGate(e, maxScore) && e.score > maxScore {
+			maxScore = e.score
+		}
 	}
 }
 

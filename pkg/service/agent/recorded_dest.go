@@ -85,7 +85,7 @@ func (s *ClientMockStorage) recordedDests() recordedDests {
 		if disk == nil {
 			continue
 		}
-		_ = disk.StreamRecorded(func(m *models.Mock) bool {
+		_ = disk.StreamRecordedRequestsOnly(func(m *models.Mock) bool {
 			d.add(m)
 			return true
 		})

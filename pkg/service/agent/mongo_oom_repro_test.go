@@ -879,7 +879,7 @@ func TestDiskStoreMemBudgetBytes_EdgeCases(t *testing.T) {
 		{"zero", 0, defaultDiskStoreMemCapBytes},
 		{"negative", -1, defaultDiskStoreMemCapBytes},
 		{"tiny_floor", 1 << 20, minDiskStoreMemCapBytes},
-		{"scaled_206MiB", 206 << 20, (206 << 20) / 8},
+		{"scaled_206MiB", 206 << 20, (206 << 20) / 512},
 		{"huge_cap", 10 << 30, defaultDiskStoreMemCapBytes},
 	}
 	for _, tc := range cases {
@@ -894,7 +894,7 @@ func TestDiskStoreMemBudgetBytes_EdgeCases(t *testing.T) {
 
 // TestDiskStoreMemBudget_EnforcedInBeginAndStream verifies both BeginStoreMocks
 // and StoreMocksStream pass diskStoreMemBudgetBytes(resBudget) to DiskMocks so
-// ResidentBytes stays capped below the 64 MiB default under a 1200 MiB budget.
+// ResidentBytes stays capped below the 512 KiB default under a 1200 MiB budget.
 func TestDiskStoreMemBudget_EnforcedInBeginAndStream(t *testing.T) {
 	ctx := context.Background()
 	base := time.Date(2026, 12, 15, 13, 0, 0, 0, time.UTC)
@@ -911,7 +911,7 @@ func TestDiskStoreMemBudget_EnforcedInBeginAndStream(t *testing.T) {
 	}
 
 	const mockCount = 36
-	const payloadBytes = 1 << 20 // 36 MiB total: > ~25.8 MiB scaled cap, < 64 MiB default cap
+	const payloadBytes = 1 << 20 // 36 MiB total: well above scaled cap and default cap
 
 	t.Run("BeginStoreMocks", func(t *testing.T) {
 		a, _ := newOOMTestAgent(t, true)
@@ -1215,4 +1215,176 @@ func TestStoreMocksBatch_SkipsSpillOnLastMock(t *testing.T) {
 			makeLargeMongoMock("both-big-1", models.LifetimeSession, base.Add(time.Millisecond), oversizedBytes),
 		}, 1, 2)
 	})
+}
+
+// TestStoreMocks_FullDiskFallbackBothRoutesAndStores proves that when /tmp runs
+// out of space (either from the first write or after partial flushes), both
+// upload routes (StoreMocksStream and BeginStoreMocks/StoreMocksBatch/
+// CommitStoreMocks) and both on-disk stores (per-test diskMocks and
+// unfilteredDisk) fail open into memory up to the legacy fallback cap and serve
+// every mock back intact without failing commit.
+func TestStoreMocks_FullDiskFallbackBothRoutesAndStores(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 27, 3, 0, 0, 0, time.UTC)
+
+	makeMocks := func(prefix string, lt models.Lifetime, n int) []*models.Mock {
+		out := make([]*models.Mock, n)
+		for i := 0; i < n; i++ {
+			ts := base.Add(time.Duration(i) * time.Millisecond)
+			m := &models.Mock{
+				Version: models.GetVersion(),
+				Name:    fmt.Sprintf("%s-%04d", prefix, i),
+				Kind:    models.HTTP,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						"name": "Http",
+						"type": "HTTP_CLIENT",
+					},
+					HTTPReq: &models.HTTPReq{
+						Method: "GET",
+						URL:    fmt.Sprintf("http://api.local/%s/%d", prefix, i),
+						Header: map[string]string{"Host": "api.local"},
+					},
+					HTTPResp: &models.HTTPResp{
+						StatusCode: 200,
+						Header:     map[string]string{"Content-Type": "application/json"},
+						Body:       fmt.Sprintf(`{"k":"%s-%04d","pad":"%s"}`, prefix, i, strings.Repeat("a", 1024)),
+					},
+					ReqTimestampMock: ts,
+					ResTimestampMock: ts.Add(time.Millisecond),
+				},
+			}
+			if lt == models.LifetimePerTest {
+				m.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
+			} else {
+				m.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimeSession
+			}
+			out[i] = m
+		}
+		return out
+	}
+
+	verifyStore := func(t *testing.T, dm *proxyPkg.DiskMocks, want []*models.Mock) {
+		t.Helper()
+		if dm == nil {
+			t.Fatal("expected non-nil DiskMocks store")
+		}
+		if dm.Len() != len(want) {
+			t.Fatalf("store Len() = %d, want %d", dm.Len(), len(want))
+		}
+		for _, idx := range []int{0, 1, len(want) / 2, len(want) - 2, len(want) - 1} {
+			m := want[idx]
+			got, err := dm.LoadByNames([]string{m.Name})
+			if err != nil || len(got) != 1 {
+				t.Fatalf("LoadByNames(%s): len=%d err=%v", m.Name, len(got), err)
+			}
+			if err := got[0].HydrateResponse(); err != nil {
+				t.Fatalf("HydrateResponse(%s): %v", m.Name, err)
+			}
+			if got[0].Spec.HTTPResp == nil || got[0].Spec.HTTPResp.Body != m.Spec.HTTPResp.Body {
+				t.Fatalf("mock %s body mismatch after full-disk fallback", m.Name)
+			}
+		}
+	}
+
+	scenarios := []struct {
+		name         string
+		failAfterOff int64 // 0 = full from first write; >0 = full after partial flushes
+	}{
+		{name: "full_from_first_write", failAfterOff: 0},
+		{name: "full_after_partial_flushes", failAfterOff: 256 << 10},
+	}
+
+	for _, sc := range scenarios {
+		t.Run(sc.name, func(t *testing.T) {
+			restore := proxyPkg.SetDiskMocksWriteFilterForTesting(func(off int64, _ int) error {
+				if off >= sc.failAfterOff {
+					return errors.New("no space left on device")
+				}
+				return nil
+			})
+			defer restore()
+
+			// ~1.4 MiB each (> 512 KiB / 256 KiB normal cap, > 256 KiB write buffer,
+			// well inside 64 MiB / 8 MiB fallback caps).
+			filtered := makeMocks("pt", models.LifetimePerTest, 1100)
+			unfiltered := makeMocks("unf", models.LifetimeSession, 1100)
+
+			t.Run("BeginStoreMocks_Batch_Commit", func(t *testing.T) {
+				a, _ := newOOMTestAgent(t, true)
+				id, err := a.BeginStoreMocks(ctx, models.StoreMocksBeginReq{
+					FilteredCount:   len(filtered),
+					UnfilteredCount: len(unfiltered),
+				})
+				if err != nil {
+					t.Fatalf("BeginStoreMocks: %v", err)
+				}
+				all := append(append([]*models.Mock(nil), filtered...), unfiltered...)
+				const batchSize = 250
+				seq := 0
+				for start := 0; start < len(all); start += batchSize {
+					end := start + batchSize
+					if end > len(all) {
+						end = len(all)
+					}
+					hdr, dec := encodeBatch(t, seq, all[start:end])
+					if _, err := a.StoreMocksBatch(ctx, id, seq, hdr, dec); err != nil {
+						t.Fatalf("StoreMocksBatch(%d): %v", seq, err)
+					}
+					seq++
+				}
+				if err := a.CommitStoreMocks(ctx, id); err != nil {
+					t.Fatalf("CommitStoreMocks on full disk failed: %v", err)
+				}
+				rawStorage, ok := a.clientMocks.Load(uint64(0))
+				if !ok {
+					t.Fatal("storage missing after CommitStoreMocks")
+				}
+				st := rawStorage.(*ClientMockStorage)
+				verifyStore(t, st.diskMocks, filtered)
+				verifyStore(t, st.unfilteredDisk, unfiltered)
+				if sc.failAfterOff == 0 {
+					if st.diskMocks.DiskBytes() != 0 || st.unfilteredDisk.DiskBytes() != 0 {
+						t.Fatalf("expected 0 DiskBytes when disk full from byte 0, got pt=%d unf=%d",
+							st.diskMocks.DiskBytes(), st.unfilteredDisk.DiskBytes())
+					}
+				} else {
+					if st.diskMocks.DiskBytes() == 0 || st.unfilteredDisk.DiskBytes() == 0 {
+						t.Fatalf("expected >0 DiskBytes after partial flushes, got pt=%d unf=%d",
+							st.diskMocks.DiskBytes(), st.unfilteredDisk.DiskBytes())
+					}
+				}
+			})
+
+			t.Run("StoreMocksStream", func(t *testing.T) {
+				a, _ := newOOMTestAgent(t, true)
+				var buf bytes.Buffer
+				enc := gob.NewEncoder(&buf)
+				for _, m := range filtered {
+					if err := enc.Encode(m); err != nil {
+						t.Fatalf("encode filtered: %v", err)
+					}
+				}
+				for _, m := range unfiltered {
+					if err := enc.Encode(m); err != nil {
+						t.Fatalf("encode unfiltered: %v", err)
+					}
+				}
+				hdr := models.MockStreamHeader{
+					FilteredCount:   len(filtered),
+					UnfilteredCount: len(unfiltered),
+				}
+				if err := a.StoreMocksStream(ctx, hdr, gob.NewDecoder(&buf)); err != nil {
+					t.Fatalf("StoreMocksStream on full disk failed: %v", err)
+				}
+				rawStorage, ok := a.clientMocks.Load(uint64(0))
+				if !ok {
+					t.Fatal("storage missing after StoreMocksStream")
+				}
+				st := rawStorage.(*ClientMockStorage)
+				verifyStore(t, st.diskMocks, filtered)
+				verifyStore(t, st.unfilteredDisk, unfiltered)
+			})
+		})
+	}
 }

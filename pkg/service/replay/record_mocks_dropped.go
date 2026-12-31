@@ -90,8 +90,8 @@ func (r *Replayer) sayMocksDroppedBesideMisses(d *models.MockDropSummary, testSe
 		return
 	}
 	outside := len(r.setCalls.outside(proven))
-	if len(missedTests) == 0 && outside == 0 {
+	if len(missedTests) == 0 && outside == 0 && setFailing == 0 {
 		return
 	}
-	r.logger.Warn(mocksDroppedWhy(d, missedTests, outside), zap.String("test-set", testSetID), zap.String("next_step", mocksDroppedNext))
+	r.logger.Warn(mocksDroppedWhy(d, missedTests, outside+setFailing), zap.String("test-set", testSetID), zap.String("next_step", mocksDroppedNext))
 }

@@ -57,14 +57,15 @@ func TestAMissByKeysTakesUpOnlyTheRecordingsFiledUnderItsKeys(t *testing.T) {
 // key: a miss of it asked by keys still looks at every staged recording of
 // the kind, as before.
 func TestAMissByKeysOfAKindWithNoRequestKeysLooksAtEveryRecording(t *testing.T) {
-	if models.HasRequestKeys(models.GENERIC) {
-		t.Fatal("precondition: the generic parser declares no request keys")
+	const noKeysKind = models.Kind("NoKeysTestKind")
+	if models.HasRequestKeys(noKeysKind) {
+		t.Fatal("precondition: the test kind declares no request keys")
 	}
 	m := exactMock("generic-other", time.Second, models.LifetimeSession)
-	m.Kind = models.GENERIC
+	m.Kind = noKeysKind
 	mm := stagedManager(t, nil, []*models.Mock{m})
 	mm.ServeExactPool("k", nil)
-	got := stagedNotOwnedByKeysNow(mm, models.GENERIC, []string{"any"}, func(mk *models.Mock) bool { return mk.Name == "generic-other" })
+	got := stagedNotOwnedByKeysNow(mm, noKeysKind, []string{"any"}, func(mk *models.Mock) bool { return mk.Name == "generic-other" })
 	if got != "generic-other" {
 		t.Fatalf("a miss of a kind with no request keys, asked by keys, named %q; want generic-other", got)
 	}

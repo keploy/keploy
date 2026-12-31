@@ -306,3 +306,55 @@ func newOfflineDockerClientForTest(logger *zap.Logger) docker.Client {
 	}
 	return &docker.Impl{}
 }
+
+func TestComposeImageTail_BoundsLinesBytesCarriageReturnAndConcurrency(t *testing.T) {
+	tail := newComposeImageTail(3, 40)
+	w1 := tail.newStreamWriter()
+	w2 := tail.newStreamWriter()
+
+	_, _ = w1.Write([]byte("line-1\n\n  \r\nline-2\rline-3\n"))
+	_, _ = w2.Write([]byte("line-4-unterminated"))
+
+	got := tail.String()
+	want := "line-2\nline-3\nline-4-unterminated"
+	if got != want {
+		t.Fatalf("tail.String() = %q, want %q", got, want)
+	}
+
+	// Single oversized line is capped and still retained as the most recent line.
+	huge := newComposeImageTail(5, 64)
+	wh := huge.newStreamWriter()
+	_, _ = wh.Write([]byte(strings.Repeat("x", maxComposeImageLineBytes+200) + "\n"))
+	if gotLen := len(huge.String()); gotLen != maxComposeImageLineBytes {
+		t.Fatalf("oversized single line len = %d, want %d", gotLen, maxComposeImageLineBytes)
+	}
+
+	// Byte cap evicts oldest lines while preserving the newest.
+	byCap := newComposeImageTail(10, 20)
+	wb := byCap.newStreamWriter()
+	_, _ = wb.Write([]byte("aaaaaaaaaa\nbbbbbbbbbb\ncccccccccc\n"))
+	if got := byCap.String(); got != "bbbbbbbbbb\ncccccccccc" {
+		t.Fatalf("byte-capped tail = %q, want last two lines", got)
+	}
+
+	// Concurrent writes across two streams and String() snapshots must be race-free.
+	raceTail := newComposeImageTail(maxComposeImageTailLines, maxComposeImageTailBytes)
+	ra := raceTail.newStreamWriter()
+	rb := raceTail.newStreamWriter()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 50; i++ {
+			_, _ = ra.Write([]byte("stdout-line\n"))
+			_ = raceTail.String()
+		}
+	}()
+	for i := 0; i < 50; i++ {
+		_, _ = rb.Write([]byte("stderr-line\n"))
+		_ = raceTail.String()
+	}
+	<-done
+	if raceTail.String() == "" {
+		t.Fatalf("expected non-empty tail after concurrent writes")
+	}
+}

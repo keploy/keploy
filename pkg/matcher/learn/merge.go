@@ -80,6 +80,9 @@ func MergeLearned(mock *models.Mock, st models.MockState, binds models.MockVaria
 		if len(st.ReqBodyNoise) > 0 {
 			mock.Spec.ReqBodyNoise = MergeReqBodyNoise(mock.Spec.ReqBodyNoise, st.ReqBodyNoise)
 		}
+		if st.AutoLearnedNoise != "" {
+			mergeAutoLearnedStamp(mock, st.AutoLearnedNoise)
+		}
 		sort.Strings(added)
 		return added
 	}
@@ -182,6 +185,9 @@ func MergeLearned(mock *models.Mock, st models.MockState, binds models.MockVaria
 		if varPlaces[k] || clock {
 			delete(mock.Spec.ReqBodyNoise, k)
 		}
+	}
+	if st.AutoLearnedNoise != "" {
+		mergeAutoLearnedStamp(mock, st.AutoLearnedNoise)
 	}
 	sort.Strings(added)
 	return added
@@ -385,7 +391,7 @@ func FoldLearned(states map[string]models.MockState) (map[string]models.MockStat
 	withLearning := make(map[string]models.MockState)
 	binds := map[string]models.MockVariables{}
 	for name, st := range states {
-		if len(st.ReqBodyNoise) > 0 || len(st.Variables) > 0 || len(st.Clocks) > 0 {
+		if len(st.ReqBodyNoise) > 0 || st.AutoLearnedNoise != "" || len(st.Variables) > 0 || len(st.Clocks) > 0 {
 			withLearning[name] = st
 		}
 		for target, vs := range st.Binds {
@@ -460,4 +466,33 @@ func (l *KeptLearning) Into(m *models.Mock) {
 		return
 	}
 	MergeLearned(m, l.states[m.Name], l.binds[m.Name])
+}
+
+// mergeAutoLearnedStamp merges per-field auto-learned noise metadata paths
+// onto mock.Spec.Metadata[models.AutoLearnedNoiseMetaKey], keeping ONLY paths
+// that are actually present in mock.Spec.ReqBodyNoise (so a dropped/variable
+// place is never left stamped).
+func mergeAutoLearnedStamp(mock *models.Mock, incoming string) {
+	if mock == nil || incoming == "" || len(mock.Spec.ReqBodyNoise) == 0 {
+		return
+	}
+	var keep []string
+	for _, p := range models.SplitAutoLearnedNoiseStamp(incoming) {
+		if _, ok := mock.Spec.ReqBodyNoise[p]; ok {
+			keep = append(keep, p)
+		}
+	}
+	if len(keep) == 0 {
+		return
+	}
+	merged := models.MergeAutoLearnedNoiseStamp(mock.Spec.Metadata[models.AutoLearnedNoiseMetaKey], models.EncodeAutoLearnedNoiseStamp(keep))
+	if merged == "" {
+		return
+	}
+	meta := make(map[string]string, len(mock.Spec.Metadata)+1)
+	for k, v := range mock.Spec.Metadata {
+		meta[k] = v
+	}
+	meta[models.AutoLearnedNoiseMetaKey] = merged
+	mock.Spec.Metadata = meta
 }

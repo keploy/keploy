@@ -50,11 +50,12 @@ func (d ownGateDb) FindStagedNotOwned(kind models.Kind, call integrations.CallRo
 	return "", true
 }
 
-// anyRoundDb is ownGateDb whose staged lookup shows each of its recordings
-// whatever round the call read, a round never marked included: a store
-// that would name an earlier recording without the switch, under which
-// nothing marks a call's round, so only the switch keeps it unnamed.
+// anyRoundDb is ownGateDb with exact matching disarmed and a staged lookup
+// that shows each recording regardless of call round: disarming exact matching
+// keeps earlier recordings unnamed.
 type anyRoundDb struct{ ownGateDb }
+
+func (d anyRoundDb) ExactMatchingArmed() bool { return false }
 
 func (d anyRoundDb) HoldToRound(integrations.CallRound) (integrations.MockMemDb, func() bool) {
 	return d, func() bool { return false }
@@ -102,7 +103,7 @@ func secretPut(name, method, path, host string, cas int, recordedAt time.Time) *
 // names it). The learn round of record names it alike.
 func TestAChangedCallOfTheTestsOwnNamesTheEarlierTestsRecordingOfItsMethodAndPath(t *testing.T) {
 	const addr, host = "127.0.0.1:8200", "localhost:8200"
-	const path = "/v1/secret/data/keploy/personal-access-tokens/keploy.io/u1"
+	const path = "/v1/kv/data/app/tokens/lookup/u1"
 	t.Setenv(provenswitch.Env, "1")
 	rec := time.Date(2026, 11, 2, 9, 0, 0, 0, time.UTC)
 	own := secretPut("mock-own", "PUT", path, host, 2, rec)

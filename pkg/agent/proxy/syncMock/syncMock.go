@@ -500,6 +500,7 @@ type SyncMockManager struct {
 	endSharedLossWipes       atomic.Uint64
 	owedStopLetGo            atomic.Uint64
 	endRecordingBufferDrops  atomic.Uint64
+	endRecordingPreStopDrops atomic.Uint64
 	pressureDroppedCountable atomic.Uint64
 	noRecordingDrops         atomic.Uint64
 	refusedAtStopDrops       atomic.Uint64
@@ -5076,12 +5077,7 @@ const dropNamesMax = 16
 // nameDrop names mock, dropped for why, for its session's summary, while the
 // summary has room. Every drop passes here, an unread answer's too: its parser
 // may have said it kept it, and this is the report of what became of it.
-func (m *SyncMockManager) nameDrop(mock *models.Mock, why string) {
-	m.dropNamesMu.Lock()
-	defer m.dropNamesMu.Unlock()
-	if len(m.dropNames) >= dropNamesMax {
-		return
-	}
+func formatDropName(mock *models.Mock, why string) string {
 	what := string(mock.Kind) + " mock"
 	if q := mock.Spec.DNSReq; q != nil {
 		what += " of question " + dnsQuestion(mock)
@@ -5089,7 +5085,16 @@ func (m *SyncMockManager) nameDrop(mock *models.Mock, why string) {
 	if mock.ConnectionID != "" {
 		what += " of connection " + mock.ConnectionID
 	}
-	m.dropNames = append(m.dropNames, what+", asked at "+mock.Spec.ReqTimestampMock.Format(time.RFC3339Nano)+": "+why)
+	return what + ", asked at " + mock.Spec.ReqTimestampMock.Format(time.RFC3339Nano) + ": " + why
+}
+
+func (m *SyncMockManager) nameDrop(mock *models.Mock, why string) {
+	m.dropNamesMu.Lock()
+	defer m.dropNamesMu.Unlock()
+	if len(m.dropNames) >= dropNamesMax {
+		return
+	}
+	m.dropNames = append(m.dropNames, formatDropName(mock, why))
 }
 
 // dnsQuestion is the question a DNS mock answers, its name and type: a DNS
@@ -5485,22 +5490,96 @@ func (m *SyncMockManager) AddMock(mock *models.Mock) MockDrop {
 		m.toldDropped(mock)
 		return MockDroppedOutputClosed
 	case bound && !m.firstReqSeen:
-		var sendID uint64
+		var (
+			sendID    uint64
+			noted     bool
+			name      string
+			at        time.Time
+			owner     string
+			lateCh    chan<- models.TestMockMapping
+			lateEntry *models.TestMockMapping
+			paidLate  func()
+		)
 		if mock != nil {
-			sendID = m.noteSendingAt(mock.Spec.ReqTimestampMock) // under mu: leaves no gap for PendingIn and does not pin mock on heap
+			at = mock.Spec.ReqTimestampMock
+			sendID = m.noteSendingAt(at) // under mu: leaves no gap for PendingIn and does not pin mock on heap
+			if m.windowsOpenLate && !at.IsZero() && !attributedReusable(mock) && !isOpenAtStopMock(mock) && !isAsyncPreserved(mock) && mapsTo(mock) {
+				ownerW, ok, shared, behind := m.ownerOrSharedLocked(at)
+				switch {
+				case ok && ownerW.keep:
+					if !m.goneLocked(ownerW.recording) {
+						if m.openClaimLocked(at, nil) {
+							var refs ownerRefs
+							ref := refs.of(ownerW, true)
+							if m.startupClaimedLocked(mock, nil, ref) {
+								mock.Name = "mock-" + generateRandomString(8)
+								noted = m.noteSentClaimedLocked(mock, nil, ref)
+								name = mock.Name
+							}
+						} else {
+							mock.Name = "mock-" + generateRandomString(8)
+							owner = ownerW.testName
+							if ownerW.mapping && ownerW.testName != "" && m.mappingChan != nil {
+								lateCh = m.mappingChan
+								lateEntry = &models.TestMockMapping{
+									TestName:    ownerW.testName,
+									MockIDs:     []string{mock.Name},
+									RequestedAt: at,
+								}
+								paidLate = m.oweMapping(at)
+							}
+						}
+					}
+				case behind:
+					if !m.goneLocked(shared.recording) {
+						var refs ownerRefs
+						ref := refs.of(shared, behind)
+						if m.startupClaimedLocked(mock, nil, ref) {
+							mock.Name = "mock-" + generateRandomString(8)
+							noted = m.noteSentClaimedLocked(mock, nil, ref)
+							name = mock.Name
+						}
+					}
+				case m.startupClaimedLocked(mock, nil, nil):
+					mock.Name = "mock-" + generateRandomString(8)
+					noted = m.noteSentClaimedLocked(mock, nil, nil)
+					name = mock.Name
+				}
+			}
 		}
 		m.mu.Unlock()
+		m.settleLetGo()
 		// Dropped at once (the output closed since outChanStatus, or the
 		// byte bound) or taken: delivered, or queued for the drainer, whose
 		// drop of it later is said there (dropOut), not here.
+		var drop MockDrop
 		if charge.bytes > 0 {
 			c := charge
-			return m.sendWithPressureCharge(mock, "", c, func(bool) {
+			drop = m.sendForWithPressureCharge(mock, owner, c, func(delivered bool, epoch uint64) {
 				m.releaseStartupCharge(c)
+				if noted {
+					m.sentClaimDoneFor(name, at, delivered, epoch)
+				}
+				m.sentID(sendID)
+			})
+		} else {
+			drop = m.sendFor(mock, owner, func(delivered bool, epoch uint64) {
+				if noted {
+					m.sentClaimDoneFor(name, at, delivered, epoch)
+				}
 				m.sentID(sendID)
 			})
 		}
-		return m.send(mock, "", func(bool) { m.sentID(sendID) })
+		if lateEntry != nil && lateCh != nil {
+			if drop == MockTaken {
+				m.sendMapping(lateCh, *lateEntry, paidLate)
+			} else if paidLate != nil {
+				paidLate()
+			}
+		} else if paidLate != nil {
+			paidLate()
+		}
+		return drop
 	default:
 		if charge.bytes > 0 {
 			m.recordBufferedStartupCharge(mock, charge)
@@ -7437,15 +7516,26 @@ func (m *SyncMockManager) NoteMockLeftOut() {
 }
 
 // MocksLeftOut returns how many mocks NoteMockLeftOut has counted: the mocks
-// left out because a parser could not record them, over the manager's life,
-// like the drop counters (GetDropStats). The count only grows, so what it grew
-// by over a recording session is that session's: routes/record.go's summary
-// reports that.
+// left out because a parser could not record them, plus any pre-stop buffered
+// mocks discarded when a recording ended without delivering them, over the
+// manager's life, like the drop counters (GetDropStats). The count only grows,
+// so what it grew by over a recording session is that session's:
+// routes/record.go's summary reports that.
 func (m *SyncMockManager) MocksLeftOut() int64 {
 	if m == nil {
 		return 0
 	}
 	return m.leftOut.Load()
+}
+
+// EndRecordingPreStopDrops returns how many non-undelivered pre-stop mocks
+// were still sitting in m.buffer and discarded by EndRecording over the
+// manager's life. Nil-safe.
+func (m *SyncMockManager) EndRecordingPreStopDrops() uint64 {
+	if m == nil {
+		return 0
+	}
+	return m.endRecordingPreStopDrops.Load()
 }
 
 // WasPressureActiveInWindow returns (true, overlapCount) if memory pressure

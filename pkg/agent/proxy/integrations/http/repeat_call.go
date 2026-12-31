@@ -78,7 +78,7 @@ func ownRecordingUnder(mockDb integrations.MockMemDb, keys []string) bool {
 		return ownRecordingInRead(mockDb, keys)
 	}
 	ix := ownKeyIndexes[0]
-	if provenswitch.On() {
+	if provenswitch.ExactMatching() {
 		ix = ownKeyIndexes[1]
 	}
 	// What the whole read keeps (ownRecordingInRead): not spent, and the
@@ -200,7 +200,7 @@ func markRepeat(report *models.MockMismatchReport, a integrations.AnsweredCall, 
 // recording as it is between tests, so the note's word on why it was not
 // (models.RepeatNote.OutsideTests) would not hold.
 func madeOutsideTests(db integrations.MockMemDb, a integrations.AnsweredCall) bool {
-	if a.Mock == nil || !provenswitch.On() {
+	if a.Mock == nil || !provenswitch.ExactMatching() {
 		return false
 	}
 	pool, known := integrations.InPool(db, a.Mock)

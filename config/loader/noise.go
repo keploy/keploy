@@ -39,6 +39,11 @@ type Files struct {
 	// noise is test.globalNoise as the files read write it, the override
 	// merged over keploy.yml as viper merges it; nil when none has one.
 	noise any
+	// strictMockWindowPresent records that a config file read or merged
+	// explicitly contained a non-nil test.strictMockWindow entry, so
+	// Unmarshal can distinguish an explicit strictMockWindow: false from an
+	// omitted key or a Go zero-valued config.Config{}.
+	strictMockWindowPresent bool
 }
 
 // New is a Files reading into v, which must have its config type set to yaml.
@@ -61,7 +66,12 @@ func (f *Files) Read(file string) error {
 	if err != nil {
 		return fmt.Errorf("%s: %w", filepath.Base(file), err)
 	}
+	hasStrictWindow, err := hasStrictMockWindow(raw)
+	if err != nil {
+		return fmt.Errorf("%s: %w", filepath.Base(file), err)
+	}
 	f.noise = noise
+	f.strictMockWindowPresent = hasStrictWindow
 	return nil
 }
 
@@ -84,9 +94,16 @@ func (f *Files) Merge(file string) error {
 	if err != nil {
 		return fmt.Errorf("%s: %w", filepath.Base(file), err)
 	}
+	hasStrictWindow, err := hasStrictMockWindow(raw)
+	if err != nil {
+		return fmt.Errorf("%s: %w", filepath.Base(file), err)
+	}
 	kept := map[string]any{"globalNoise": f.noise}
 	mergeNoise(map[string]any{"globalNoise": noise}, kept)
 	f.noise = kept["globalNoise"]
+	if hasStrictWindow {
+		f.strictMockWindowPresent = true
+	}
 	return nil
 }
 
@@ -100,7 +117,7 @@ var globalNoiseType = reflect.TypeOf(config.Globalnoise{})
 // refused in viper's words. With no file read that has test.globalNoise, it
 // is viper's Unmarshal.
 func (f *Files) Unmarshal(cfg *config.Config) error {
-	return f.v.Unmarshal(cfg, func(dc *mapstructure.DecoderConfig) {
+	if err := f.v.Unmarshal(cfg, func(dc *mapstructure.DecoderConfig) {
 		verbatim := mapstructure.DecodeHookFuncType(func(_ reflect.Type, to reflect.Type, data any) (any, error) {
 			if to != globalNoiseType || f.noise == nil {
 				return data, nil
@@ -112,7 +129,28 @@ func (f *Files) Unmarshal(cfg *config.Config) error {
 			return
 		}
 		dc.DecodeHook = mapstructure.ComposeDecodeHookFunc(verbatim, dc.DecodeHook)
-	})
+	}); err != nil {
+		return err
+	}
+	cfg.Test.StrictMockWindowExplicitOff = f.strictMockWindowPresent && !cfg.Test.StrictMockWindow
+	return nil
+}
+
+// hasStrictMockWindow reports whether raw explicitly sets a non-nil
+// test.strictMockWindow key (in any case, as viper looks keys up).
+func hasStrictMockWindow(raw []byte) (bool, error) {
+	doc := map[string]any{}
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return false, err
+	}
+	if lookupFold(doc, "test.strictMockWindow") != nil {
+		return true, nil
+	}
+	test, ok := asMap(lookupFold(doc, "test"))
+	if !ok {
+		return false, nil
+	}
+	return lookupFold(test, "strictMockWindow") != nil, nil
 }
 
 // globalNoiseOf is test.globalNoise in raw, a config file viper has read, as

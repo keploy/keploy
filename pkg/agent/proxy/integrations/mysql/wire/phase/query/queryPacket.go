@@ -32,32 +32,16 @@ func DecodeQuery(_ context.Context, logger *zap.Logger, data []byte, clientCapab
 
 	pos := 1 // Start reading after the command byte
 
-	// Early return if no query attributes to process
-	if clientCapabilities&mysql.CLIENT_QUERY_ATTRIBUTES == 0 {
+	// A client that announced query attributes sends their count only to a
+	// server that announced them too: libmysqlclient, from 8.0.23 on, announces
+	// them to every server. The packet tells which it is. The server's greeting
+	// does not always: on a TLS connection the recorder can hold another
+	// server's (recorder's greetingShared and greetingCached).
+	paramCount, n, hasCount := readAttributeCount(data[pos:])
+	if clientCapabilities&mysql.CLIENT_QUERY_ATTRIBUTES == 0 || !hasCount {
 		packet.Query = string(data[pos:])
 		packet.Query = replaceTabsWithSpaces(packet.Query)
 		return packet, nil
-	}
-
-	if pos >= len(data) {
-		return nil, fmt.Errorf("malformed query packet: no data for parameter_count when CLIENT_QUERY_ATTRIBUTES is set")
-	}
-
-	// 1. Read parameter_count (lenenc-int).
-	paramCount, isNull, n := utils.ReadLengthEncodedInteger(data[pos:])
-	if isNull {
-		return nil, fmt.Errorf("malformed query packet: got NULL for parameter_count")
-	}
-	pos += n
-
-	if pos >= len(data) {
-		return nil, fmt.Errorf("malformed query packet: missing parameter_set_count")
-	}
-
-	// 2. Read parameter_set_count (lenenc-int).
-	paramSetCount, isNull, n := utils.ReadLengthEncodedInteger(data[pos:])
-	if isNull || (paramSetCount != 1) {
-		return nil, fmt.Errorf("malformed query packet: expected parameter_set_count of 1, got %d", paramSetCount)
 	}
 	pos += n
 
@@ -97,6 +81,18 @@ func DecodeQuery(_ context.Context, logger *zap.Logger, data []byte, clientCapab
 	packet.Query = replaceTabsWithSpaces(packet.Query)
 
 	return packet, nil
+}
+
+// readAttributeCount reads what a COM_QUERY under query attributes begins with,
+// parameter_count and parameter_set_count, and returns the first and the length
+// of both. ok is false for a query sent without them. The second is always 1, a
+// byte SQL can have after its first character only in a "#" comment.
+func readAttributeCount(data []byte) (count uint64, length int, ok bool) {
+	count, isNull, n := utils.ReadLengthEncodedInteger(data)
+	if isNull || n >= len(data) || data[n] != 1 {
+		return 0, 0, false
+	}
+	return count, n + 1, true
 }
 
 // readAttributes reads the query attributes of a COM_QUERY from pos (the NULL

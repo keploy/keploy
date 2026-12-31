@@ -46,6 +46,12 @@ func (o *runOrder) sort(rows []models.TestResult) {
 	})
 }
 
+func (o *runOrder) sortPtrs(rows []*models.TestResult) {
+	sort.SliceStable(rows, func(i, j int) bool {
+		return o.at(rows[i].TestCaseID) < o.at(rows[j].TestCaseID)
+	})
+}
+
 // judgedRows is the row the test loop judged for each test, beside the order
 // it first judged them in. A later RetryPassing cycle that judges a test
 // again replaces its row and keeps its place; one that writes the test's row

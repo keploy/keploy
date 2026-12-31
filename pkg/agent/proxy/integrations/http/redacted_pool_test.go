@@ -40,7 +40,7 @@ func poolMiss(t *testing.T, h *HTTP, mode, path string, hdr map[string]string, b
 		}
 		diag = d
 	} else {
-		ok, _, d, err := h.match(context.Background(), in, &mockMemDb{mocks: pool, updateUnFilteredReturn: true}, nil, nil, nil, true, false, true, true, true)
+		ok, _, d, err := h.match(withExactMatching(context.Background(), false), in, &exactMatchingMockReplayDb{mockMemDb: &mockMemDb{mocks: pool, updateUnFilteredReturn: true}, armed: false}, nil, nil, nil, true, false, true, true, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -49,7 +49,7 @@ func poolMiss(t *testing.T, h *HTTP, mode, path string, hdr map[string]string, b
 		}
 		diag = d
 	}
-	r := h.buildHTTPMismatchReport(context.Background(), request, []byte(body), &mockMemDb{mocks: pool}, nil, nil, nil, diag)
+	r := h.buildHTTPMismatchReport(withExactMatching(context.Background(), mode == "on"), request, []byte(body), &exactMatchingMockReplayDb{mockMemDb: &mockMemDb{mocks: pool}, armed: mode == "on"}, nil, nil, nil, diag)
 	if r == nil {
 		t.Fatal("no report")
 	}
@@ -94,13 +94,13 @@ func TestAPoolIsReadForItsPlacesOnceARecording(t *testing.T) {
 			pool := make([]*models.Mock, n, n+3)
 			for i := range pool {
 				placeholder := fmt.Sprintf("REDACTED_cost%s%d_%d", mode, run, i)
-				pool[i] = recorded(fmt.Sprintf("m%d", i), fmt.Sprintf("/x/%s/y%d", placeholder, i), jsonHdr, fmt.Sprintf(`{"a":"alpha1","b":["c","d",{"e":"%s"}],"n":%d}`, placeholder, i))
+				pool[i] = recorded(fmt.Sprintf("m%d", i), fmt.Sprintf("/x/%s/y%d", placeholder, i), jsonHdr, fmt.Sprintf(`{"a":"alpha","b":["c","d",{"e":"%s"}],"n":%d}`, placeholder, i))
 				pool[i].Noise = []string{"^" + placeholder + "$"}
 			}
 			// And one that redacted nothing, and two that redacted the same
 			// value among other text (one pattern, read within both and
 			// compiled once for both).
-			pool = append(pool, recorded("plain", "/x/q9P/y", jsonHdr, `{"a":"alpha1"}`))
+			pool = append(pool, recorded("plain", "/x/q9P/y", jsonHdr, `{"a":"alpha"}`))
 			shared := fmt.Sprintf("REDACTED_shared%s%d", mode, run)
 			for _, name := range []string{"s1", "s2"} {
 				m := recorded(name, "/x/"+shared+"/"+name, jsonHdr, `{"a":"id `+shared+`"}`)
@@ -111,7 +111,7 @@ func TestAPoolIsReadForItsPlacesOnceARecording(t *testing.T) {
 			h := &HTTP{Logger: zap.New(core)}
 			reads, compiles := placesReads.Load(), util.UnanchoredCompiles()
 			for c := 0; c < calls; c++ {
-				r := poolMiss(t, h, mode, "/x/"+liveSecret+"/z", jsonHdr, `{"a":"bravo2"}`, pool...)
+				r := poolMiss(t, h, mode, "/x/"+liveSecret+"/z", jsonHdr, `{"a":"bravo"}`, pool...)
 				carriesNo(t, r, liveSecret)
 			}
 			if mode == "off" && logs.FilterMessage("The url path of mock and request aren't the same").Len() == 0 {
@@ -166,11 +166,11 @@ func TestATestsPoolOfCopiesIsReadOnceARun(t *testing.T) {
 			stored := make([]*models.Mock, 0, n+1)
 			for i := 0; i < n; i++ {
 				placeholder := fmt.Sprintf("REDACTED_staged%s%d_%d", mode, run, i)
-				m := recorded(fmt.Sprintf("m%d", i), fmt.Sprintf("/x/%s/y%d", placeholder, i), jsonHdr, fmt.Sprintf(`{"a":"alpha1","e":"%s"}`, placeholder))
+				m := recorded(fmt.Sprintf("m%d", i), fmt.Sprintf("/x/%s/y%d", placeholder, i), jsonHdr, fmt.Sprintf(`{"a":"alpha","e":"%s"}`, placeholder))
 				m.Noise = []string{"^" + placeholder + "$"}
 				stored = append(stored, m)
 			}
-			stored = append(stored, recorded("plain", "/x/q9P/y", jsonHdr, `{"a":"alpha1"}`))
+			stored = append(stored, recorded("plain", "/x/q9P/y", jsonHdr, `{"a":"alpha"}`))
 			core, logs := observer.New(zap.DebugLevel)
 			h := &HTTP{Logger: zap.New(core)}
 			reads, compiles := placesReads.Load(), util.UnanchoredCompiles()
@@ -180,7 +180,7 @@ func TestATestsPoolOfCopiesIsReadOnceARun(t *testing.T) {
 					t.Fatal("the row is of a test's pool of copies of every recording, as the agent stages one")
 				}
 				for c := 0; c < calls; c++ {
-					carriesNo(t, poolMiss(t, h, mode, "/x/"+liveSecret+"/z", jsonHdr, `{"a":"bravo2"}`, pool...), liveSecret)
+					carriesNo(t, poolMiss(t, h, mode, "/x/"+liveSecret+"/z", jsonHdr, `{"a":"bravo"}`, pool...), liveSecret)
 				}
 			}
 			if mode == "off" && logs.FilterMessage("The url path of mock and request aren't the same").Len() == 0 {
@@ -386,25 +386,25 @@ func TestTheClosestRecordingsOwnSegmentCountsWhateverItsShape(t *testing.T) {
 func TestAReportShowsARootStringAndANumberTheRecordingKept(t *testing.T) {
 	for _, mode := range []string{"off", "on"} {
 		t.Run("root-string/"+mode, func(t *testing.T) {
-			m := recorded("m", "/x", map[string]string{"Content-Type": "application/json", "X-Sig": "REDACTED_abc"}, `"alpha1"`)
+			m := recorded("m", "/x", map[string]string{"Content-Type": "application/json", "X-Sig": "REDACTED_abc"}, `"alpha"`)
 			m.Noise = []string{`^REDACTED_abc$`}
-			r := poolMiss(t, newHTTP(), mode, "/x", map[string]string{"Content-Type": "application/json", "X-Sig": liveSecret}, `"bravo2"`, m)
+			r := poolMiss(t, newHTTP(), mode, "/x", map[string]string{"Content-Type": "application/json", "X-Sig": liveSecret}, `"bravo"`, m)
 			carriesNo(t, r, liveSecret)
 			shown := false
 			for _, d := range r.FieldDiffs {
-				shown = shown || (d.Path == "body" || d.Path == "body.") && strings.Contains(d.Actual, "bravo2") && strings.Contains(d.Expected, "alpha1")
+				shown = shown || (d.Path == "body" || d.Path == "body.") && strings.Contains(d.Actual, "bravo") && strings.Contains(d.Expected, "alpha")
 			}
-			if !shown || !strings.Contains(r.Diff, "bravo2") {
+			if !shown || !strings.Contains(r.Diff, "bravo") {
 				t.Errorf("the body diff does not show the root string the recording kept: Diff %q", r.Diff)
 			}
 		})
 		t.Run("number/"+mode, func(t *testing.T) {
 			jsonHdr := map[string]string{"Content-Type": "application/json"}
-			m := recorded("m", "/x", jsonHdr, `{"pin":7,"qty":17,"x":"alpha1"}`)
+			m := recorded("m", "/x", jsonHdr, `{"pin":7,"qty":17,"x":"alpha"}`)
 			m.Noise = []string{`^7$`}
-			r := poolMiss(t, newHTTP(), mode, "/x", jsonHdr, `{"pin":9182,"qty":17,"x":"bravo2"}`, m)
+			r := poolMiss(t, newHTTP(), mode, "/x", jsonHdr, `{"pin":9182,"qty":17,"x":"bravo"}`, m)
 			carriesNo(t, r, "9182")
-			if !strings.Contains(r.ReceivedReq, `"qty": 17`) || !strings.Contains(r.ReceivedReq, "bravo2") {
+			if !strings.Contains(r.ReceivedReq, `"qty": 17`) || !strings.Contains(r.ReceivedReq, "bravo") {
 				t.Errorf("ReceivedReq does not show the number the recording kept:\n%s", r.ReceivedReq)
 			}
 		})

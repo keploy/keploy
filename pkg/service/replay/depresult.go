@@ -21,10 +21,13 @@ import (
 // swallow their errors at the build site, so a lookup miss is normal and
 // consumers must degrade rather than assume a hit.
 type mockDisplayInfo struct {
-	summary     string
-	protocol    string
-	target      string
-	destination string
+	summary          string
+	protocol         string
+	target           string
+	destination      string
+	callKey          string
+	bgShapeKey       string
+	ownedBgShapeKeys []string
 	// request is the mock's models.Mock.RequestFingerprint and recordedAt
 	// its request's time at record, for a mock whose payload is in memory.
 	request    string
@@ -108,6 +111,19 @@ func (i mockDisplayInfo) targetOf() string {
 	return i.target
 }
 
+// callKeyOf is the mock's canonical recorded-request call key
+// (models.MockCallKey), preferring any pre-resolved key (such as MySQL
+// prepared-statement execute resolution) before reading on-disk payloads.
+func (i mockDisplayInfo) callKeyOf() string {
+	if i.callKey != "" {
+		return i.callKey
+	}
+	if i.onDisk != nil {
+		return i.onDisk.CallKey()
+	}
+	return ""
+}
+
 // mockTargetFromSpec is models.MockTargetFromSpec: a human-meaningful
 // destination for a mock, which a mock whose payload a replay left on disk
 // answers from what it kept.
@@ -164,7 +180,7 @@ func eligibleExpectedEntries(
 ) []models.MockEntry {
 	eligible := make([]models.MockEntry, 0, len(expected))
 	for _, m := range expected {
-		if isUnassertedMockEntry(m, mockKindByName) || reusableMockNames[m.Name] {
+		if m.Optional || isUnassertedMockEntry(m, mockKindByName) || reusableMockNames[m.Name] {
 			continue
 		}
 		eligible = append(eligible, m)

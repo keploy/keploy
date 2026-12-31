@@ -177,8 +177,10 @@ func TestAbsentPropagatedHeader_MarkedAbsentMatchingOpenTestPasses(t *testing.T)
 	}
 }
 
-// Marked key present live with a different value under
-// KEPLOY_PROVEN=1 -> FAIL (present live must never run absentOK).
+// Marked key present live with a different value under KEPLOY_PROVEN=1:
+// under the shared header rule, non-meaning header value changes rank instead
+// of refusing (never running absentOK), while request-meaning header value
+// changes still fail closed without running absentOK.
 func TestAbsentPropagatedHeader_MarkedPresentLiveDifferentValueFails(t *testing.T) {
 	m := markedRecorded("mock-a", "/orders", map[string]string{
 		"Content-Type": "application/json",
@@ -191,14 +193,32 @@ func TestAbsentPropagatedHeader_MarkedPresentLiveDifferentValueFails(t *testing.
 	}, `{"id":1}`)
 
 	served, diag := runHTTPMatch(t, "1", db, in, nil)
-	if served != nil {
-		t.Fatalf("expected miss when present live value differs, got served %q", served.Name)
-	}
-	if !hasField(differs(diag), "header.x-tenant-id") {
-		t.Fatalf("expected header.x-tenant-id in differs, got %v", differs(diag))
+	if served == nil || served.Name != "mock-a" {
+		t.Fatalf("expected non-meaning header value change to serve mock-a under shared header rule, got served=%v diag=%+v", served, diag)
 	}
 	if len(db.excusedTrail) != 0 {
-		t.Fatalf("rejected candidate must not record excused trail: %+v", db.excusedTrail)
+		t.Fatalf("present live header must never run absentOK or record excused trail: %+v", db.excusedTrail)
+	}
+
+	// Request-meaning header present live with a different value still fails closed.
+	mMeaning := markedRecorded("mock-meaning", "/orders", map[string]string{
+		"Content-Type": "application/json",
+		"X-Amz-Target": "Orders.CreateV1",
+	}, `{"id":1}`, "x-amz-target")
+	dbMeaning := newAbsentTestDb(map[string]string{"x-amz-target": "Orders.CreateV1"}, mMeaning)
+	inMeaning := sent("/orders", map[string]string{
+		"Content-Type": "application/json",
+		"X-Amz-Target": "Orders.CreateV2",
+	}, `{"id":1}`)
+	served, diag = runHTTPMatch(t, "1", dbMeaning, inMeaning, nil)
+	if served != nil {
+		t.Fatalf("expected miss when present request-meaning header value differs, got served %q", served.Name)
+	}
+	if !hasField(differs(diag), "header.x-amz-target") {
+		t.Fatalf("expected header.x-amz-target in differs, got %v", differs(diag))
+	}
+	if len(dbMeaning.excusedTrail) != 0 {
+		t.Fatalf("rejected candidate must not record excused trail: %+v", dbMeaning.excusedTrail)
 	}
 }
 
@@ -321,8 +341,9 @@ func TestAbsentPropagatedHeader_UnmarkedAbsentKeyFailsAndNamesHeaderInMissReport
 	}
 }
 
-// Live adds marked key absent from recording (!inRec) -> FAIL under
-// KEPLOY_PROVEN=1 exact serving.
+// Live adds key absent from recording (!inRec) under KEPLOY_PROVEN=1:
+// extra non-meaning live headers rank instead of refusing (never running
+// absentOK), while extra request-meaning live headers fail closed.
 func TestAbsentPropagatedHeader_LiveAddsKeyAbsentFromRecordingFailsUnderExact(t *testing.T) {
 	m := markedRecorded("mock-a", "/orders", map[string]string{
 		"Content-Type": "application/json",
@@ -334,11 +355,28 @@ func TestAbsentPropagatedHeader_LiveAddsKeyAbsentFromRecordingFailsUnderExact(t 
 	}, `{"id":1}`)
 
 	served, diag := runHTTPMatch(t, "1", db, in, nil)
-	if served != nil {
-		t.Fatalf("expected miss when live adds key absent from recording, got served %q", served.Name)
+	if served == nil || served.Name != "mock-a" {
+		t.Fatalf("expected extra non-meaning live header to serve mock-a under shared header rule, got served=%v diag=%+v", served, diag)
 	}
-	if !hasField(differs(diag), "header.x-tenant-id") {
-		t.Fatalf("expected header.x-tenant-id in differs, got %v", differs(diag))
+	if len(db.excusedTrail) != 0 {
+		t.Fatalf("live-only header must never record excused trail: %+v", db.excusedTrail)
+	}
+
+	// Extra live request-meaning header absent from recording still fails closed.
+	mMeaning := markedRecorded("mock-meaning", "/orders", map[string]string{
+		"Content-Type": "application/json",
+	}, `{"id":1}`, "x-amz-target")
+	dbMeaning := newAbsentTestDb(map[string]string{"x-amz-target": "Orders.CreateV1"}, mMeaning)
+	inMeaning := sent("/orders", map[string]string{
+		"Content-Type": "application/json",
+		"X-Amz-Target": "Orders.CreateV1",
+	}, `{"id":1}`)
+	served, diag = runHTTPMatch(t, "1", dbMeaning, inMeaning, nil)
+	if served != nil {
+		t.Fatalf("expected miss when live adds request-meaning key absent from recording, got served %q", served.Name)
+	}
+	if !hasField(differs(diag), "header.x-amz-target") {
+		t.Fatalf("expected header.x-amz-target in differs, got %v", differs(diag))
 	}
 }
 
@@ -387,18 +425,18 @@ func TestAbsentHopMintedAndMintedAgentKeys_HTTP1InBothModes(t *testing.T) {
 
 			t.Run("minted_agent_keys_excused_when_absent_only", func(t *testing.T) {
 				m := recorded("mock-minted", "/trace", map[string]string{
-					"Content-Type":            "application/json",
-					"Elastic-Apm-Traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
-					"x-sampled":               "1",
+					"Content-Type":        "application/json",
+					"X-Agent-Traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+					"x-sampled":           "1",
 				}, `{"ok":1}`)
-				db := newAbsentAgentTestDb(nil, nil, []string{"Elastic-Apm-Traceparent", "x-sampled"}, m)
+				db := newAbsentAgentTestDb(nil, nil, []string{"X-Agent-Traceparent", "x-sampled"}, m)
 				in := sent("/trace", map[string]string{"Content-Type": "application/json"}, `{"ok":1}`)
 
 				served, diag := runHTTPMatch(t, proven, db, in, nil)
 				if served == nil || served.Name != "mock-minted" {
 					t.Fatalf("expected mock-minted to match, got miss: %+v", diag)
 				}
-				want := []string{"elastic-apm-traceparent", "x-sampled"}
+				want := []string{"x-agent-traceparent", "x-sampled"}
 				if !slices.Equal(db.excusedTrail["mock-minted"], want) {
 					t.Fatalf("excused trail = %v, want %v", db.excusedTrail["mock-minted"], want)
 				}
@@ -406,8 +444,9 @@ func TestAbsentHopMintedAndMintedAgentKeys_HTTP1InBothModes(t *testing.T) {
 		})
 	}
 
-	// Under KEPLOY_PROVEN=1 strict matching, minted agent keys MUST NEVER excuse
-	// present-but-different values or extra live keys absent from recording.
+	// Under the shared header rule, non-meaning minted agent keys present with
+	// different values or extra in live rank instead of refusing (and must never
+	// populate absent-excused trails); guarded header patterns still fail closed.
 	t.Run("minted_keys_present_different_value_and_extra_live_fail_under_proven", func(t *testing.T) {
 		mDiff := recorded("mock-diff", "/trace", map[string]string{
 			"Content-Type": "application/json",
@@ -418,8 +457,14 @@ func TestAbsentHopMintedAndMintedAgentKeys_HTTP1InBothModes(t *testing.T) {
 			"Content-Type": "application/json",
 			"x-sampled":    "0",
 		}, `{"ok":1}`)
-		if served, _ := runHTTPMatch(t, "1", dbDiff, inDiff, nil); served != nil {
-			t.Fatalf("minted key present-but-different value must fail, got served %q", served.Name)
+		if served, diag := runHTTPMatch(t, "1", dbDiff, inDiff, nil); served == nil || served.Name != "mock-diff" {
+			t.Fatalf("non-meaning minted key with different value should serve under shared header rule, got served=%v diag=%+v", served, diag)
+		}
+		if len(dbDiff.excusedTrail) != 0 {
+			t.Fatalf("present minted key must never record absent excused trail: %+v", dbDiff.excusedTrail)
+		}
+		if served, _ := runHTTPMatch(t, "1", newAbsentAgentTestDb(nil, nil, []string{"x-sampled"}, mDiff), inDiff, map[string][]string{"x-sampled": {"^1$"}}); served != nil {
+			t.Fatalf("pattern-guarded minted key present-but-different value must fail, got served %q", served.Name)
 		}
 
 		mExtra := recorded("mock-extra", "/trace", map[string]string{
@@ -430,8 +475,14 @@ func TestAbsentHopMintedAndMintedAgentKeys_HTTP1InBothModes(t *testing.T) {
 			"Content-Type": "application/json",
 			"x-sampled":    "1",
 		}, `{"ok":1}`)
-		if served, _ := runHTTPMatch(t, "1", dbExtra, inExtra, nil); served != nil {
-			t.Fatalf("minted key extra live key absent in recording must fail, got served %q", served.Name)
+		if served, diag := runHTTPMatch(t, "1", dbExtra, inExtra, nil); served == nil || served.Name != "mock-extra" {
+			t.Fatalf("extra live non-meaning minted key should serve under shared header rule, got served=%v diag=%+v", served, diag)
+		}
+		if len(dbExtra.excusedTrail) != 0 {
+			t.Fatalf("extra live minted key must never record absent excused trail: %+v", dbExtra.excusedTrail)
+		}
+		if served, _ := runHTTPMatch(t, "1", newAbsentAgentTestDb(nil, nil, []string{"x-sampled"}, mExtra), inExtra, map[string][]string{"x-sampled": {"^1$"}}); served != nil {
+			t.Fatalf("pattern-guarded minted key extra live key absent in recording must fail, got served %q", served.Name)
 		}
 	})
 }

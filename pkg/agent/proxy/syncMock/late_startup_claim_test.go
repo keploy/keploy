@@ -1,10 +1,12 @@
 package manager
 
 import (
+	"context"
 	"testing"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // In proxyless / low-latency mode (SetWindowsOpenLate), a request's window may
@@ -579,4 +581,859 @@ func TestLateStartupClaimPendingInIgnoresUntakenNote(t *testing.T) {
 	if mgr.PendingIn(start, start.Add(30*time.Millisecond)) {
 		t.Fatal("PendingIn waits on an untaken owner-less note")
 	}
+}
+
+func preFirstReqManager(out chan *models.Mock, mapping chan models.TestMockMapping) *SyncMockManager {
+	mgr := &SyncMockManager{buffer: make([]*models.Mock, 0, defaultMockBufferCapacity)}
+	mgr.SetOutputChannel(out)
+	mgr.SetMappingChannel(context.Background(), mapping)
+	return mgr
+}
+
+// In proxyless / low-latency mode (SetWindowsOpenLate), the very first test
+// case's egress call can reach AddMock while firstReqSeen is still false
+// (before the newly spawned ingress goroutine finishes parsing headers and
+// calls SetFirstRequestSignaled). AddMock sends it immediately, so it must
+// still get a correlation Name and a sentClaimed note; otherwise Test #1
+// resolves with no mapping entry in mappings.yaml while Tests #2..N map fine.
+func TestLateStartupClaimBeforeFirstRequestSignaled(t *testing.T) {
+	t.Parallel()
+	out := make(chan *models.Mock, 32)
+	maps := make(chan models.TestMockMapping, 32)
+	mgr := preFirstReqManager(out, maps)
+	mgr.SetWindowsOpenLate()
+
+	base := time.Now().Add(-500 * time.Millisecond)
+	at := func(ms int) time.Time { return base.Add(time.Duration(ms) * time.Millisecond) }
+
+	// Boot call before Test #1 and Test #1's own egress call both arrive while
+	// firstReqSeen is still false.
+	mBoot := httpMockAt(at(10))
+	mFirst := httpMockAt(at(110))
+	mgr.AddMock(mBoot)
+	mgr.AddMock(mFirst)
+	sent := sentMocks(out)
+	if !hasMock(sent, mBoot) || !hasMock(sent, mFirst) {
+		t.Fatalf("fixture: expected both pre-firstReqSeen mocks sent immediately, got %d", len(sent))
+	}
+
+	// Test #1's ingress parser catches up after mFirst already arrived.
+	mgr.SetFirstRequestSignaled()
+	w1 := mgr.OpenWindow(at(100), nil)
+	w1.Keep()
+	mgr.ResolveKept(w1, at(100), at(130), "get-count-a-1", true)
+	w1.Close()
+
+	got := allMapped(maps)
+	if !got["get-count-a-1"][mFirst.Name] {
+		t.Fatalf("get-count-a-1 missing pre-firstReqSeen mock %q in mappings: %v", mFirst.Name, got)
+	}
+	if got["get-count-a-1"][mBoot.Name] {
+		t.Fatalf("get-count-a-1 mapped pre-request boot mock %q: %v", mBoot.Name, got)
+	}
+}
+
+func TestPreFirstRequestSignaled_Guardrails(t *testing.T) {
+	t.Run("classic_mode_without_SetWindowsOpenLate_does_not_rename_or_note", func(t *testing.T) {
+		out := make(chan *models.Mock, 16)
+		maps := make(chan models.TestMockMapping, 16)
+		mgr := preFirstReqManager(out, maps)
+
+		now := time.Now().Add(-100 * time.Millisecond)
+		// Even with an open window (classic async HTTP/gRPC opens windows while
+		// firstReqSeen stays false), classic mode must not rename or note mocks.
+		w := mgr.OpenWindow(now.Add(-10*time.Millisecond), nil)
+		defer w.Close()
+
+		m := httpMockAt(now)
+		origName := m.Name
+		mgr.AddMock(m)
+		waitOutQueue(t, mgr)
+		if m.Name != origName {
+			t.Fatalf("classic pre-firstReqSeen mock should keep original Name %q, got %q", origName, m.Name)
+		}
+		if n := sentClaimCount(mgr); n != 0 {
+			t.Fatalf("classic pre-firstReqSeen should leave 0 sentClaimed notes, got %d", n)
+		}
+	})
+
+	t.Run("windowsOpenLate_skips_reusable_and_undelivered_mocks", func(t *testing.T) {
+		for _, proven := range []string{"", "1"} {
+			t.Run(provenswitch.Env+"="+proven, func(t *testing.T) {
+				t.Setenv(provenswitch.Env, proven)
+				out := make(chan *models.Mock, 16)
+				maps := make(chan models.TestMockMapping, 16)
+				mgr := preFirstReqManager(out, maps)
+				mgr.SetWindowsOpenLate()
+
+				now := time.Now().Add(-100 * time.Millisecond)
+				mConn := httpMockAt(now)
+				mConn.TestModeInfo.Lifetime = models.LifetimeConnection
+				mConn.Spec.Metadata = map[string]string{"type": "config"}
+				mUndelivered := httpMockAt(now.Add(5 * time.Millisecond))
+				mUndelivered.TestModeInfo.Lifetime = models.LifetimePerTest
+				mUndelivered.MarkUndelivered()
+				mReusable := httpMockAt(now.Add(10 * time.Millisecond))
+				mReusable.TestModeInfo.Lifetime = models.LifetimeSession
+				mReusable.Spec.Metadata = map[string]string{"type": "config"}
+				mSessionData := httpMockAt(now.Add(15 * time.Millisecond))
+				mSessionData.TestModeInfo.Lifetime = models.LifetimeSession
+
+				origConn, origUndel, origReusable, origSessionData := mConn.Name, mUndelivered.Name, mReusable.Name, mSessionData.Name
+				mgr.AddMock(mConn)
+				mgr.AddMock(mUndelivered)
+				mgr.AddMock(mReusable)
+				mgr.AddMock(mSessionData)
+				waitOutQueue(t, mgr)
+				if mConn.Name != origConn || mUndelivered.Name != origUndel || mReusable.Name != origReusable {
+					t.Fatalf("proven=%q: connection/undelivered/config-session mocks should not be renamed: %q %q %q", proven, mConn.Name, mUndelivered.Name, mReusable.Name)
+				}
+				if proven == "1" {
+					if mSessionData.Name == origSessionData {
+						t.Fatalf("proven=%q: data-plane session-tier mock should be renamed, kept %q", proven, mSessionData.Name)
+					}
+					if n := sentClaimCount(mgr); n != 1 {
+						t.Fatalf("proven=%q: data-plane session-tier mock should leave 1 sentClaimed note, got %d", proven, n)
+					}
+				} else {
+					if mSessionData.Name != origSessionData {
+						t.Fatalf("proven=%q: data-plane session-tier mock should not be renamed, got %q", proven, mSessionData.Name)
+					}
+					if n := sentClaimCount(mgr); n != 0 {
+						t.Fatalf("proven=%q: connection/undelivered/session mocks should leave 0 sentClaimed notes, got %d", proven, n)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("capacity_drop_before_firstReqSeen_revokes_first_test_instead_of_mapping_missing_mock", func(t *testing.T) {
+		out := make(chan *models.Mock) // no reader: send drops on stalledOutClock budget
+		maps := make(chan models.TestMockMapping, 16)
+		mgr := preFirstReqManager(out, maps)
+		mgr.SetWindowsOpenLate()
+		stalledOutClock(mgr)
+
+		base := time.Now().Add(-200 * time.Millisecond)
+		at := func(ms int) time.Time { return base.Add(time.Duration(ms) * time.Millisecond) }
+
+		mDropped := httpMockAt(at(110))
+		mgr.AddMock(mDropped)
+		waitOutQueue(t, mgr)
+		if mgr.DropCount() != 1 {
+			t.Fatalf("fixture: %d mocks dropped, want 1", mgr.DropCount())
+		}
+
+		mgr.SetFirstRequestSignaled()
+		w1 := mgr.OpenWindow(at(100), nil)
+		w1.Keep()
+		mgr.ResolveKept(w1, at(100), at(130), "get-count-a-1", true)
+		w1.Close()
+
+		if !mgr.WasMockDroppedForTC("get-count-a-1") {
+			t.Fatal("expected WasMockDroppedForTC(get-count-a-1) == true after pre-firstReqSeen capacity drop")
+		}
+		if mappedIDs(maps, "get-count-a-1")[mDropped.Name] {
+			t.Fatalf("dropped pre-firstReqSeen mock %q must not appear in mappings", mDropped.Name)
+		}
+	})
+}
+
+// In proxyless / low-latency mode without --sync (SetWindowsOpenLate, with
+// firstReqSeen staying false), ingress ResolveKept can finish before the
+// concurrent egress parser calls AddMock for the same call's dependency mock.
+// AddMock must retroactively map that mock to its already-resolved kept window
+// instead of leaving an unclaimed sentClaimed note and omitting the test from
+// mappings.yaml.
+func TestPreFirstRequestSignaled_LateMockAfterResolvedWindow(t *testing.T) {
+	t.Parallel()
+
+	t.Run("single_late_mock_after_resolved_window", func(t *testing.T) {
+		t.Parallel()
+		out := make(chan *models.Mock, 32)
+		maps := make(chan models.TestMockMapping, 32)
+		mgr := preFirstReqManager(out, maps)
+		mgr.SetWindowsOpenLate()
+
+		base := time.Now().Add(-500 * time.Millisecond)
+		at := func(ms int) time.Time { return base.Add(time.Duration(ms) * time.Millisecond) }
+
+		// Ingress resolves the test before the egress parser delivers its mock.
+		w := mgr.OpenWindow(at(100), nil)
+		w.Keep()
+		mgr.ResolveKept(w, at(100), at(130), "grpc-tokenservice-nexttoken-4", true)
+		w.Close()
+
+		// Egress arrives after ResolveKept while firstReqSeen is still false.
+		mLate := httpMockAt(at(115))
+		if drop := mgr.AddMock(mLate); drop != MockTaken {
+			t.Fatalf("AddMock returned %v, want MockTaken", drop)
+		}
+		waitOutQueue(t, mgr)
+
+		if mgr.GetFirstReqSeen() {
+			t.Fatal("firstReqSeen must remain false in non-sync mode")
+		}
+		if mLate.Name == "" {
+			t.Fatal("late mock was not stamped with a correlation Name")
+		}
+		if !hasMock(sentMocks(out), mLate) {
+			t.Fatal("late mock was not forwarded to output channel")
+		}
+		got := allMapped(maps)
+		if !got["grpc-tokenservice-nexttoken-4"][mLate.Name] {
+			t.Fatalf("grpc-tokenservice-nexttoken-4 missing late mock %q in mappings: %v", mLate.Name, got)
+		}
+		if left := sentClaimCount(mgr); left != 0 {
+			t.Fatalf("expected 0 orphan sentClaimed notes, got %d", left)
+		}
+	})
+
+	t.Run("twelve_rapid_grpc_tests_mixed_arrival_order", func(t *testing.T) {
+		t.Parallel()
+		out := make(chan *models.Mock, 64)
+		maps := make(chan models.TestMockMapping, 64)
+		mgr := preFirstReqManager(out, maps)
+		mgr.SetWindowsOpenLate()
+
+		base := time.Now().Add(-1 * time.Second)
+		at := func(ms int) time.Time { return base.Add(time.Duration(ms) * time.Millisecond) }
+
+		want := make(map[string]*models.Mock, 12)
+		for i := 0; i < 12; i++ {
+			name := "grpc-test-" + string(rune('a'+i))
+			s := at(i * 20)
+			e := at(i*20 + 10)
+			mk := httpMockAt(at(i*20 + 5))
+			want[name] = mk
+
+			w := mgr.OpenWindow(s, nil)
+			if i%2 == 0 {
+				// Egress wins the race: AddMock before ResolveKept.
+				mgr.AddMock(mk)
+				w.Keep()
+				mgr.ResolveKept(w, s, e, name, true)
+			} else {
+				// Ingress wins the race: ResolveKept before AddMock.
+				w.Keep()
+				mgr.ResolveKept(w, s, e, name, true)
+				mgr.AddMock(mk)
+			}
+			w.Close()
+		}
+		waitOutQueue(t, mgr)
+
+		got := allMapped(maps)
+		if len(got) != 12 {
+			t.Fatalf("mapped %d tests, want all 12: %v", len(got), got)
+		}
+		for name, mk := range want {
+			if len(got[name]) != 1 || !got[name][mk.Name] {
+				t.Fatalf("test %s mapped %v, want only %q", name, got[name], mk.Name)
+			}
+		}
+		if left := sentClaimCount(mgr); left != 0 {
+			t.Fatalf("expected 0 orphan sentClaimed notes, got %d", left)
+		}
+	})
+
+	t.Run("capacity_drop_on_late_mock_revokes_resolved_test", func(t *testing.T) {
+		t.Parallel()
+		out := make(chan *models.Mock) // stalled: send drops on budget
+		maps := make(chan models.TestMockMapping, 16)
+		mgr := preFirstReqManager(out, maps)
+		mgr.SetWindowsOpenLate()
+		stalledOutClock(mgr)
+
+		base := time.Now().Add(-300 * time.Millisecond)
+		at := func(ms int) time.Time { return base.Add(time.Duration(ms) * time.Millisecond) }
+
+		w := mgr.OpenWindow(at(100), nil)
+		w.Keep()
+		mgr.ResolveKept(w, at(100), at(130), "grpc-seedtokens-1", true)
+		w.Close()
+
+		mDropped := httpMockAt(at(115))
+		mgr.AddMock(mDropped)
+		waitOutQueue(t, mgr)
+
+		if !mgr.WasMockDroppedForTC("grpc-seedtokens-1") {
+			t.Fatal("expected WasMockDroppedForTC(grpc-seedtokens-1) == true after late-mock capacity drop")
+		}
+	})
+
+	t.Run("duplicate_resolved_window_still_allows_later_kept_window_to_claim", func(t *testing.T) {
+		t.Parallel()
+		out := make(chan *models.Mock, 16)
+		maps := make(chan models.TestMockMapping, 16)
+		mgr := preFirstReqManager(out, maps)
+		mgr.SetWindowsOpenLate()
+
+		base := time.Now().Add(-500 * time.Millisecond)
+		at := func(ms int) time.Time { return base.Add(time.Duration(ms) * time.Millisecond) }
+
+		// Duplicate resolves [40, 60] first.
+		mgr.ResolveRange(at(40), at(60), "dup-0", false, true)
+		// Mock arrives at 50 while firstReqSeen is false.
+		m := httpMockAt(at(50))
+		mgr.AddMock(m)
+		waitOutQueue(t, mgr)
+
+		// Later kept window [45, 55] opens and resolves.
+		w := mgr.OpenWindow(at(45), nil)
+		w.Keep()
+		mgr.ResolveKept(w, at(45), at(55), "kept-1", true)
+		w.Close()
+
+		got := allMapped(maps)
+		if got["dup-0"][m.Name] {
+			t.Fatal("duplicate window must not map the mock")
+		}
+		if !got["kept-1"][m.Name] {
+			t.Fatalf("kept-1 did not claim mock %q after duplicate resolve: %v", m.Name, got)
+		}
+	})
+
+	t.Run("yielded_window_with_open_claim_hands_to_open_or_returns_to_yielded", func(t *testing.T) {
+		t.Parallel()
+		for _, openKept := range []bool{true, false} {
+			name := "open_kept"
+			if !openKept {
+				name = "open_unkept_returns_to_yielded"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				out := make(chan *models.Mock, 16)
+				maps := make(chan models.TestMockMapping, 16)
+				mgr := preFirstReqManager(out, maps)
+				mgr.SetWindowsOpenLate()
+
+				base := time.Now().Add(-500 * time.Millisecond)
+				at := func(ms int) time.Time { return base.Add(time.Duration(ms) * time.Millisecond) }
+
+				// w1 yields at 50 and resolves [0, 100] while w2 [60, ...] is open.
+				w1 := mgr.OpenWindow(at(0), nil)
+				w1.Yield(at(50))
+				w2 := mgr.OpenWindow(at(60), nil)
+				w1.Keep()
+				mgr.ResolveKept(w1, at(0), at(100), "yielded-1", true)
+				w1.Close()
+
+				// Late mock at 70 arrives while w2 is still open and firstReqSeen is false.
+				m := httpMockAt(at(70))
+				mgr.AddMock(m)
+				waitOutQueue(t, mgr)
+
+				if openKept {
+					w2.Keep()
+					mgr.ResolveKept(w2, at(60), at(120), "claimer-2", true)
+					w2.Close()
+					got := allMapped(maps)
+					if got["yielded-1"][m.Name] {
+						t.Fatalf("yielded-1 should not steal mock %q claimed by open w2: %v", m.Name, got)
+					}
+					if !got["claimer-2"][m.Name] {
+						t.Fatalf("claimer-2 did not claim mock %q: %v", m.Name, got)
+					}
+				} else {
+					// w2 closes without keeping -> FlushOwnedWindows hands m back to yielded-1.
+					w2.Close()
+					mgr.FlushOwnedWindows()
+					got := allMapped(maps)
+					if !got["yielded-1"][m.Name] {
+						t.Fatalf("yielded-1 did not reclaim mock %q after unkept w2 closed: %v", m.Name, got)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("mapping_false_and_classic_mode_guardrails", func(t *testing.T) {
+		t.Parallel()
+		out := make(chan *models.Mock, 16)
+		maps := make(chan models.TestMockMapping, 16)
+		mgr := preFirstReqManager(out, maps)
+		mgr.SetWindowsOpenLate()
+
+		base := time.Now().Add(-300 * time.Millisecond)
+		at := func(ms int) time.Time { return base.Add(time.Duration(ms) * time.Millisecond) }
+
+		// Resolved with mapping=false -> must not emit a mapping.
+		w := mgr.OpenWindow(at(10), nil)
+		w.Keep()
+		mgr.ResolveKept(w, at(10), at(30), "no-map-test", false)
+		w.Close()
+
+		m := httpMockAt(at(20))
+		mgr.AddMock(m)
+		waitOutQueue(t, mgr)
+		if got := allMapped(maps); len(got) != 0 {
+			t.Fatalf("expected 0 mappings when owner resolved with mapping=false, got %v", got)
+		}
+
+		// Classic mode (without SetWindowsOpenLate) must not rename or map
+		// a late pre-firstReqSeen mock even when a kept window covers it.
+		outClassic := make(chan *models.Mock, 16)
+		mapsClassic := make(chan models.TestMockMapping, 16)
+		mgrClassic := preFirstReqManager(outClassic, mapsClassic)
+
+		wc := mgrClassic.OpenWindow(at(10), nil)
+		wc.Keep()
+		mgrClassic.ResolveKept(wc, at(10), at(30), "classic-test", true)
+		wc.Close()
+
+		mc := httpMockAt(at(20))
+		origName := mc.Name
+		mgrClassic.AddMock(mc)
+		waitOutQueue(t, mgrClassic)
+		if mc.Name != origName {
+			t.Fatalf("classic mode without SetWindowsOpenLate renamed late mock from %q to %q", origName, mc.Name)
+		}
+		if got := allMapped(mapsClassic); len(got) != 0 {
+			t.Fatalf("classic mode without SetWindowsOpenLate emitted mapping %v", got)
+		}
+	})
+
+	t.Run("overlapping_without_yield_open_window_defers_closed_owner", func(t *testing.T) {
+		t.Parallel()
+		newMock := func(reqAt, resAt time.Time) *models.Mock {
+			mk := httpMockAt(reqAt)
+			mk.Spec.ResTimestampMock = resAt
+			return mk
+		}
+
+		// Order 1: A [0..100] closes first while B [50..150] is open (no Yield).
+		// Both an in-A response (res=90) and a past-A response (res=110) must
+		// stay deferred while B covers req=70; B kept takes both.
+		t.Run("two_overlapping_A_closes_first_B_kept", func(t *testing.T) {
+			t.Parallel()
+			out := make(chan *models.Mock, 16)
+			maps := make(chan models.TestMockMapping, 16)
+			mgr := preFirstReqManager(out, maps)
+			mgr.SetWindowsOpenLate()
+
+			base := time.Now().Add(-400 * time.Millisecond)
+			at := func(ms int) time.Time { return base.Add(time.Duration(ms) * time.Millisecond) }
+
+			wA := mgr.OpenWindow(at(0), nil)
+			wA.Keep()
+			wB := mgr.OpenWindow(at(50), nil)
+			wB.Keep()
+
+			mgr.ResolveKept(wA, at(0), at(100), "test-A", true)
+			wA.Close()
+
+			mEarlyRes := newMock(at(70), at(90))
+			mLateRes := newMock(at(75), at(110))
+			mgr.AddMock(mEarlyRes)
+			mgr.AddMock(mLateRes)
+			waitOutQueue(t, mgr)
+
+			mgr.ResolveKept(wB, at(50), at(150), "test-B", true)
+			wB.Close()
+			waitOutQueue(t, mgr)
+
+			got := allMapped(maps)
+			if len(got["test-A"]) != 0 {
+				t.Fatalf("closed test-A stole mocks while test-B was open: %v", got)
+			}
+			if !got["test-B"][mEarlyRes.Name] || !got["test-B"][mLateRes.Name] {
+				t.Fatalf("open test-B missing mocks (%q, %q): %v", mEarlyRes.Name, mLateRes.Name, got)
+			}
+		})
+
+		t.Run("two_overlapping_A_closes_first_B_unkept_returns_to_A", func(t *testing.T) {
+			t.Parallel()
+			out := make(chan *models.Mock, 16)
+			maps := make(chan models.TestMockMapping, 16)
+			mgr := preFirstReqManager(out, maps)
+			mgr.SetWindowsOpenLate()
+
+			base := time.Now().Add(-400 * time.Millisecond)
+			at := func(ms int) time.Time { return base.Add(time.Duration(ms) * time.Millisecond) }
+
+			wA := mgr.OpenWindow(at(0), nil)
+			wA.Keep()
+			wB := mgr.OpenWindow(at(50), nil)
+
+			mgr.ResolveKept(wA, at(0), at(100), "test-A", true)
+			wA.Close()
+
+			m := newMock(at(70), at(110))
+			mgr.AddMock(m)
+			waitOutQueue(t, mgr)
+
+			wB.Close()
+			mgr.FlushOwnedWindows()
+			waitOutQueue(t, mgr)
+
+			got := allMapped(maps)
+			if !got["test-A"][m.Name] {
+				t.Fatalf("expected mock %q returned to test-A after test-B closed unkept: %v", m.Name, got)
+			}
+		})
+
+		// Order 2 (reverse closing order): B [50..100] closes first while
+		// earlier-started A [0..150] is still open (no Yield).
+		t.Run("two_overlapping_B_closes_first_A_kept", func(t *testing.T) {
+			t.Parallel()
+			out := make(chan *models.Mock, 16)
+			maps := make(chan models.TestMockMapping, 16)
+			mgr := preFirstReqManager(out, maps)
+			mgr.SetWindowsOpenLate()
+
+			base := time.Now().Add(-400 * time.Millisecond)
+			at := func(ms int) time.Time { return base.Add(time.Duration(ms) * time.Millisecond) }
+
+			wA := mgr.OpenWindow(at(0), nil)
+			wA.Keep()
+			wB := mgr.OpenWindow(at(50), nil)
+			wB.Keep()
+
+			mgr.ResolveKept(wB, at(50), at(100), "test-B", true)
+			wB.Close()
+
+			m := newMock(at(70), at(110))
+			mgr.AddMock(m)
+			waitOutQueue(t, mgr)
+
+			mgr.ResolveKept(wA, at(0), at(150), "test-A", true)
+			wA.Close()
+			waitOutQueue(t, mgr)
+
+			got := allMapped(maps)
+			if len(got["test-B"]) != 0 {
+				t.Fatalf("closed test-B stole mock %q while test-A was still open: %v", m.Name, got)
+			}
+			if !got["test-A"][m.Name] {
+				t.Fatalf("open test-A missing mock %q: %v", m.Name, got)
+			}
+		})
+
+		t.Run("two_overlapping_B_closes_first_A_unkept_returns_to_B", func(t *testing.T) {
+			t.Parallel()
+			out := make(chan *models.Mock, 16)
+			maps := make(chan models.TestMockMapping, 16)
+			mgr := preFirstReqManager(out, maps)
+			mgr.SetWindowsOpenLate()
+
+			base := time.Now().Add(-400 * time.Millisecond)
+			at := func(ms int) time.Time { return base.Add(time.Duration(ms) * time.Millisecond) }
+
+			wA := mgr.OpenWindow(at(0), nil)
+			wB := mgr.OpenWindow(at(50), nil)
+			wB.Keep()
+
+			mgr.ResolveKept(wB, at(50), at(100), "test-B", true)
+			wB.Close()
+
+			m := newMock(at(70), at(110))
+			mgr.AddMock(m)
+			waitOutQueue(t, mgr)
+
+			wA.Close()
+			mgr.FlushOwnedWindows()
+			waitOutQueue(t, mgr)
+
+			got := allMapped(maps)
+			if !got["test-B"][m.Name] {
+				t.Fatalf("expected mock %q returned to test-B after test-A closed unkept: %v", m.Name, got)
+			}
+		})
+
+		// Three overlapping open tests (no Yield): A [0..100], B [20..120], C [40..160].
+		t.Run("three_overlapping_A_closed_B_unkept_C_kept", func(t *testing.T) {
+			t.Parallel()
+			out := make(chan *models.Mock, 16)
+			maps := make(chan models.TestMockMapping, 16)
+			mgr := preFirstReqManager(out, maps)
+			mgr.SetWindowsOpenLate()
+
+			base := time.Now().Add(-400 * time.Millisecond)
+			at := func(ms int) time.Time { return base.Add(time.Duration(ms) * time.Millisecond) }
+
+			wA := mgr.OpenWindow(at(0), nil)
+			wA.Keep()
+			wB := mgr.OpenWindow(at(20), nil)
+			wC := mgr.OpenWindow(at(40), nil)
+			wC.Keep()
+
+			mgr.ResolveKept(wA, at(0), at(100), "test-A", true)
+			wA.Close()
+
+			m := newMock(at(60), at(115))
+			mgr.AddMock(m)
+			waitOutQueue(t, mgr)
+
+			// B closes unkept while C is still open -> A must NOT reclaim yet.
+			wB.Close()
+			mgr.FlushOwnedWindows()
+			waitOutQueue(t, mgr)
+			if premature := allMapped(maps); len(premature) != 0 {
+				t.Fatalf("test-A reclaimed mock %q while test-C was still open: %v", m.Name, premature)
+			}
+
+			// C resolves kept -> C gets m.
+			mgr.ResolveKept(wC, at(40), at(160), "test-C", true)
+			wC.Close()
+			waitOutQueue(t, mgr)
+
+			got := allMapped(maps)
+			if len(got["test-A"]) != 0 {
+				t.Fatalf("test-A wrongly mapped %q: %v", m.Name, got)
+			}
+			if !got["test-C"][m.Name] {
+				t.Fatalf("test-C missing mock %q: %v", m.Name, got)
+			}
+		})
+
+		t.Run("three_overlapping_all_open_unkept_returns_to_A", func(t *testing.T) {
+			t.Parallel()
+			out := make(chan *models.Mock, 16)
+			maps := make(chan models.TestMockMapping, 16)
+			mgr := preFirstReqManager(out, maps)
+			mgr.SetWindowsOpenLate()
+
+			base := time.Now().Add(-400 * time.Millisecond)
+			at := func(ms int) time.Time { return base.Add(time.Duration(ms) * time.Millisecond) }
+
+			wA := mgr.OpenWindow(at(0), nil)
+			wA.Keep()
+			wB := mgr.OpenWindow(at(20), nil)
+			wC := mgr.OpenWindow(at(40), nil)
+
+			mgr.ResolveKept(wA, at(0), at(100), "test-A", true)
+			wA.Close()
+
+			m := newMock(at(60), at(115))
+			mgr.AddMock(m)
+			waitOutQueue(t, mgr)
+
+			wB.Close()
+			mgr.FlushOwnedWindows()
+			if premature := allMapped(maps); len(premature) != 0 {
+				t.Fatalf("test-A reclaimed mock %q while test-C was still open: %v", m.Name, premature)
+			}
+
+			wC.Close()
+			mgr.FlushOwnedWindows()
+			waitOutQueue(t, mgr)
+
+			got := allMapped(maps)
+			if !got["test-A"][m.Name] {
+				t.Fatalf("test-A did not reclaim mock %q once all open windows closed: %v", m.Name, got)
+			}
+		})
+
+		t.Run("three_overlapping_B_resolves_kept_while_C_open", func(t *testing.T) {
+			t.Parallel()
+			out := make(chan *models.Mock, 16)
+			maps := make(chan models.TestMockMapping, 16)
+			mgr := preFirstReqManager(out, maps)
+			mgr.SetWindowsOpenLate()
+
+			base := time.Now().Add(-400 * time.Millisecond)
+			at := func(ms int) time.Time { return base.Add(time.Duration(ms) * time.Millisecond) }
+
+			wA := mgr.OpenWindow(at(0), nil)
+			wA.Keep()
+			wB := mgr.OpenWindow(at(20), nil)
+			wB.Keep()
+			wC := mgr.OpenWindow(at(40), nil)
+			wC.Keep()
+
+			mgr.ResolveKept(wA, at(0), at(100), "test-A", true)
+			wA.Close()
+
+			m := newMock(at(60), at(90))
+			mgr.AddMock(m)
+			waitOutQueue(t, mgr)
+
+			mgr.ResolveKept(wB, at(20), at(120), "test-B", true)
+			wB.Close()
+			mgr.ResolveKept(wC, at(40), at(160), "test-C", true)
+			wC.Close()
+			waitOutQueue(t, mgr)
+
+			got := allMapped(maps)
+			if len(got["test-A"]) != 0 {
+				t.Fatalf("closed test-A stole mock %q: %v", m.Name, got)
+			}
+			if !got["test-B"][m.Name] {
+				t.Fatalf("first resolving open test-B missing mock %q: %v", m.Name, got)
+			}
+			if got["test-C"][m.Name] {
+				t.Fatalf("test-C duplicated mock %q already claimed by test-B: %v", m.Name, got)
+			}
+		})
+
+		t.Run("dropped_send_revokes_owner_that_took_call", func(t *testing.T) {
+			t.Parallel()
+			for _, tc := range []struct {
+				name     string
+				three    bool
+				keepB    bool
+				keepC    bool
+				wantRevA bool
+				wantRevB bool
+				wantRevC bool
+			}{
+				{name: "two_B_kept_revokes_B", keepB: true, wantRevA: false, wantRevB: true},
+				{name: "two_B_unkept_revokes_A", keepB: false, wantRevA: true, wantRevB: false},
+				{name: "three_B_unkept_C_kept_revokes_C", three: true, keepB: false, keepC: true, wantRevA: false, wantRevB: false, wantRevC: true},
+				{name: "three_all_open_unkept_revokes_A", three: true, keepB: false, keepC: false, wantRevA: true, wantRevB: false, wantRevC: false},
+			} {
+				tc := tc
+				t.Run(tc.name, func(t *testing.T) {
+					t.Parallel()
+					out := make(chan *models.Mock) // stalled: forces budget drop
+					maps := make(chan models.TestMockMapping, 16)
+					mgr := preFirstReqManager(out, maps)
+					mgr.SetWindowsOpenLate()
+					stalledOutClock(mgr)
+
+					base := time.Now().Add(-400 * time.Millisecond)
+					at := func(ms int) time.Time { return base.Add(time.Duration(ms) * time.Millisecond) }
+
+					wA := mgr.OpenWindow(at(0), nil)
+					wA.Keep()
+					wB := mgr.OpenWindow(at(20), nil)
+					var wC *Window
+					if tc.three {
+						wC = mgr.OpenWindow(at(40), nil)
+					}
+
+					mgr.ResolveKept(wA, at(0), at(100), "test-A", true)
+					wA.Close()
+
+					mgr.AddMock(newMock(at(60), at(90)))
+					waitOutQueue(t, mgr)
+
+					if tc.keepB {
+						wB.Keep()
+						mgr.ResolveKept(wB, at(20), at(120), "test-B", true)
+						wB.Close()
+					} else {
+						wB.Close()
+						mgr.FlushOwnedWindows()
+					}
+					if wC != nil {
+						if tc.keepC {
+							wC.Keep()
+							mgr.ResolveKept(wC, at(40), at(160), "test-C", true)
+							wC.Close()
+						} else {
+							wC.Close()
+							mgr.FlushOwnedWindows()
+						}
+					}
+					waitOutQueue(t, mgr)
+
+					if got := mgr.WasMockDroppedForTC("test-A"); got != tc.wantRevA {
+						t.Fatalf("WasMockDroppedForTC(test-A) = %v, want %v", got, tc.wantRevA)
+					}
+					if got := mgr.WasMockDroppedForTC("test-B"); got != tc.wantRevB {
+						t.Fatalf("WasMockDroppedForTC(test-B) = %v, want %v", got, tc.wantRevB)
+					}
+					if wC != nil {
+						if got := mgr.WasMockDroppedForTC("test-C"); got != tc.wantRevC {
+							t.Fatalf("WasMockDroppedForTC(test-C) = %v, want %v", got, tc.wantRevC)
+						}
+					}
+				})
+			}
+		})
+	})
+
+	t.Run("call_after_test_end_never_gets_test", func(t *testing.T) {
+		t.Parallel()
+		out := make(chan *models.Mock, 32)
+		maps := make(chan models.TestMockMapping, 32)
+		mgr := preFirstReqManager(out, maps)
+		mgr.SetWindowsOpenLate()
+
+		base := time.Now().Add(-500 * time.Millisecond)
+		at := func(ms int) time.Time { return base.Add(time.Duration(ms) * time.Millisecond) }
+		start, end := at(100), at(130)
+
+		w := mgr.OpenWindow(start, nil)
+		w.Keep()
+		mgr.ResolveKept(w, start, end, "test-bounded", true)
+		w.Close()
+
+		// Calls strictly before start or strictly after end must NEVER attach to test-bounded.
+		mBefore := httpMockAt(start.Add(-time.Nanosecond))
+		mAfter1ns := httpMockAt(end.Add(time.Nanosecond))
+		mAfter5ms := httpMockAt(end.Add(5 * time.Millisecond))
+		// Exact end boundary is inclusive (matching ResolveRange !mockTime.After(end)).
+		mAtEnd := httpMockAt(end)
+
+		mgr.AddMock(mBefore)
+		mgr.AddMock(mAfter1ns)
+		mgr.AddMock(mAfter5ms)
+		mgr.AddMock(mAtEnd)
+		waitOutQueue(t, mgr)
+
+		got := allMapped(maps)
+		if got["test-bounded"][mBefore.Name] {
+			t.Fatalf("mock strictly before start mapped to test-bounded: %v", got)
+		}
+		if got["test-bounded"][mAfter1ns.Name] {
+			t.Fatalf("mock 1ns after end mapped to test-bounded: %v", got)
+		}
+		if got["test-bounded"][mAfter5ms.Name] {
+			t.Fatalf("mock 5ms after end mapped to test-bounded: %v", got)
+		}
+		if len(got["test-bounded"]) != 1 || !got["test-bounded"][mAtEnd.Name] {
+			t.Fatalf("expected only exact-end mock %q mapped to test-bounded, got %v", mAtEnd.Name, got)
+		}
+	})
+
+	t.Run("concurrent_addmock_and_resolve_race", func(t *testing.T) {
+		t.Parallel()
+		out := make(chan *models.Mock, 256)
+		maps := make(chan models.TestMockMapping, 256)
+		mgr := preFirstReqManager(out, maps)
+		mgr.SetWindowsOpenLate()
+
+		base := time.Now().Add(-1 * time.Second)
+		const n = 24
+		done := make(chan struct{}, 2)
+		want := make([]*models.Mock, n)
+		for i := 0; i < n; i++ {
+			want[i] = httpMockAt(base.Add(time.Duration(i*10+5) * time.Millisecond))
+		}
+		// Concurrent ingress resolves and egress AddMocks under -race.
+		go func() {
+			for i := 0; i < n; i++ {
+				s := base.Add(time.Duration(i*10) * time.Millisecond)
+				e := base.Add(time.Duration(i*10+8) * time.Millisecond)
+				w := mgr.OpenWindow(s, nil)
+				w.Keep()
+				mgr.ResolveKept(w, s, e, "conc-"+string(rune('A'+i)), true)
+				w.Close()
+			}
+			done <- struct{}{}
+		}()
+		go func() {
+			for i := 0; i < n; i++ {
+				mgr.AddMock(want[i])
+			}
+			done <- struct{}{}
+		}()
+		<-done
+		<-done
+		waitOutQueue(t, mgr)
+
+		got := allMapped(maps)
+		if len(got) != n {
+			t.Fatalf("concurrent race mapped %d of %d tests: %v", len(got), n, got)
+		}
+		for i := 0; i < n; i++ {
+			tn := "conc-" + string(rune('A'+i))
+			if len(got[tn]) != 1 || !got[tn][want[i].Name] {
+				t.Fatalf("test %s mapped %v, want only %q", tn, got[tn], want[i].Name)
+			}
+		}
+	})
 }

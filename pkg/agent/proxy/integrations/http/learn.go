@@ -18,8 +18,10 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"unicode/utf8"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
@@ -252,8 +254,24 @@ func operationKey(method, dest string, segments int) string {
 	return method + " " + dest + " /" + strconv.Itoa(segments)
 }
 
-// shape is p as the learn step compares it, its destination named d.
-func (n learnNoise) shape(p httpParts, d string) learn.Shape {
+// sameRawBody reports whether rp and live carry identical raw body bytes under
+// the same media type (and identical full Content-Type for multipart so
+// boundaries match). When true and n.hold is nil, both sides produce identical
+// body fixed parts, identical body leaves, and identical JSON body trees in
+// learnNoise.shape.
+func sameRawBody(rp, live httpParts) bool {
+	if rp.mediaType != live.mediaType {
+		return false
+	}
+	if strings.HasPrefix(rp.mediaType, "multipart/") && rp.header["content-type"] != live.header["content-type"] {
+		return false
+	}
+	return bytes.Equal(rp.body, live.body)
+}
+
+// shapeHead builds the non-body portion of shape(p, d): operation key, media
+// type, path segments, query parameters, and headers.
+func (n learnNoise) shapeHead(p httpParts, d string) learn.Shape {
 	segs := n.segments(p.path)
 	s := learn.Shape{Key: operationKey(p.method, d, len(segs)), Fixed: map[string]string{"media type": p.mediaType}, Leaves: map[string]learn.Leaf{}}
 	add := func(name, value string, unnamed bool) {
@@ -296,6 +314,15 @@ func (n learnNoise) shape(p httpParts, d string) learn.Shape {
 		}
 		add("header."+k, v, false)
 	}
+	return s
+}
+
+// shape is p as the learn step compares it, its destination named d.
+func (n learnNoise) shape(p httpParts, d string) learn.Shape {
+	s := n.shapeHead(p, d)
+	add := func(name, value string, unnamed bool) {
+		s.Leaves[name] = learn.Leaf{Path: name, Noise: name, Type: learn.String, Value: value, Unnamed: unnamed}
+	}
 	switch {
 	case len(p.body) == 0:
 		s.Fixed["body"] = ""
@@ -309,7 +336,7 @@ func (n learnNoise) shape(p httpParts, d string) learn.Shape {
 		for k, vs := range form {
 			add("body."+k, formValue(vs), strings.ContainsAny(k, ".[]"))
 		}
-	case p.mediaType == "multipart/form-data":
+	case strings.HasPrefix(p.mediaType, "multipart/"):
 		if !multipartLeaves(p, s.Leaves, s.Fixed) {
 			s.Fixed["body"] = "text " + string(p.body)
 			break
@@ -444,17 +471,24 @@ func formValue(vs []string) string {
 	return strings.Join(vs, ", ")
 }
 
-// multipartLeaves reads a multipart/form-data body by its own boundary: each
-// field part is a leaf (body.<name>), each file part a fixed part (its file
-// name and bytes), so a boundary minted per request is no difference. It
-// reports false for a body it cannot read.
+// multipartLeaves reads any multipart/* body by its own boundary so a boundary
+// or Content-ID minted per request is never a difference. For
+// multipart/form-data each field part is a leaf (body.<name>) and each file
+// part is fixed. For all other multipart/* subtypes (mirroring
+// strict_multipart.go), unnamed parts take positional part[i] (never
+// Content-ID), part media type is recorded in fixed, JSON parts decompose via
+// learn.JSONLeaves, and binary parts stay fixed. Reports false for a body it
+// cannot read.
 func multipartLeaves(p httpParts, leaves map[string]learn.Leaf, fixed map[string]string) bool {
-	_, params, err := mime.ParseMediaType(p.header["content-type"])
+	mt, params, err := mime.ParseMediaType(p.header["content-type"])
 	if err != nil || params["boundary"] == "" {
 		return false
 	}
+	formData := strings.EqualFold(mt, "multipart/form-data")
+	nonForm := !formData
 	mr := multipart.NewReader(bytes.NewReader(p.body), params["boundary"])
 	seen := map[string]bool{}
+	idx := 0
 	for {
 		part, err := mr.NextPart()
 		if err == io.EOF {
@@ -467,17 +501,35 @@ func multipartLeaves(p httpParts, leaves map[string]learn.Leaf, fixed map[string
 		if err != nil {
 			return false
 		}
-		name := part.FormName()
+		name := multipartPartName(formData, part, idx)
+		partMT := ""
+		if nonForm {
+			partMT = mediaTypeKey(part.Header.Get("Content-Type"))
+		}
+		idx++
 		if seen[name] {
 			// A repeated part name has no place of its own.
 			return false
 		}
 		seen[name] = true
+		path := "body." + name
+		if nonForm {
+			fixed[path+".mediaType"] = partMT
+		}
 		if part.FileName() != "" {
-			fixed["body."+name] = "file " + part.FileName() + "\x00" + string(data)
+			fixed[path] = "file " + part.FileName() + "\x00" + string(data)
 			continue
 		}
-		path := "body." + name
+		if nonForm && partMT == "application/json" {
+			if v, ok := learn.DecodeJSON(data); ok {
+				learn.JSONLeaves(path, v, leaves)
+				continue
+			}
+		}
+		if nonForm && !utf8.Valid(data) {
+			fixed[path] = "bin\x00" + string(data)
+			continue
+		}
 		leaves[path] = learn.Leaf{Path: path, Noise: path, Type: learn.String, Value: string(data), Unnamed: strings.ContainsAny(name, ".[]")}
 	}
 }
@@ -485,7 +537,7 @@ func multipartLeaves(p httpParts, leaves map[string]learn.Leaf, fixed map[string
 // known is what a comparison with the recorded mock m excuses: keploy.yml's
 // noise, the noise learned onto m, and m's obfuscated values (Mock.Noise).
 func (n learnNoise) known(m *models.Mock) learn.Known {
-	return httpKnown{n: n, learned: m.Spec.ReqBodyNoise, values: util.NewNoiseChecker(m.Noise), mockNoise: m.Noise, clocks: clocksWith(m, n.declaredRules), declared: declaredClockFields(m, n.declaredRules)}
+	return httpKnown{n: n, mock: m, learned: m.Spec.ReqBodyNoise, values: util.NewNoiseChecker(m.Noise), mockNoise: m.Noise, clocks: clocksWith(m, n.declaredRules), declared: declaredClockFields(m, n.declaredRules)}
 }
 
 // declaredClocksOf is learned, the drifted leaves of a call paired with m,
@@ -566,11 +618,12 @@ func claimTimesOf(learned []learn.Learned, w *learn.Window, timeForm bool) []lea
 // knownAsRecorded is known without the noise learned onto m: the recording
 // as the learn step first compared it, for a spent mock (learn.Candidate).
 func (n learnNoise) knownAsRecorded(m *models.Mock) learn.Known {
-	return httpKnown{n: n, values: util.NewNoiseChecker(m.Noise), mockNoise: m.Noise}
+	return httpKnown{n: n, mock: m, values: util.NewNoiseChecker(m.Noise), mockNoise: m.Noise}
 }
 
 type httpKnown struct {
 	n         learnNoise
+	mock      *models.Mock
 	learned   map[string][]string
 	values    *util.NoiseChecker
 	mockNoise []string
@@ -622,7 +675,7 @@ func (k httpKnown) ExcusedPair(rec, live learn.Leaf, inRec, inLive bool) (bool, 
 	}
 	_, clock := k.clocks[ref.Path]
 	_, declared := k.declared[ref.Path]
-	if !guarded && !clock && !declared && (learnedCovers(k.learned, ref.Path) || ref.Noise != ref.Path && hasKey(k.learned, ref.Noise)) {
+	if !guarded && !clock && !declared && (!inRec || !isHTTPMaskedOrRedactedLiteral(rec.Value) || isHTTPMockObfuscatedOrPIIMasked(k.mock, ref.Path, rec.Value)) && (learnedCovers(k.learned, ref.Path) || ref.Noise != ref.Path && hasKey(k.learned, ref.Noise)) {
 		return true, true
 	}
 	both := inRec && inLive
@@ -1731,10 +1784,53 @@ func givenEarlier(paired *models.Mock, set, served, given []*models.Mock, earlie
 // names that call. nil otherwise: the matcher's own report stands. It learns
 // nothing and serves nothing.
 func (h *HTTP) orderMiss(ctx context.Context, input *req, mockDb integrations.MockMemDb, n learnNoise) *learnMiss {
+	if ctx != nil && ctx.Err() != nil {
+		return nil
+	}
 	live := liveParts(ctx, input)
+	// On large plain bodies (>= 64 KiB) with no JSON array syntax ('['),
+	// ArrayReordered cannot fire on any JSON body path (MissUnstableOrder
+	// requires len(Reordered) > 0), so skip materializing multi-GB DOM shapes.
+	const largeOrderMissBytes = 64 << 10
+	if len(live.body) >= largeOrderMissBytes &&
+		live.header["content-encoding"] == "" &&
+		!hasGzipMagic(live.body) &&
+		live.mediaType != "application/x-www-form-urlencoded" &&
+		!strings.HasPrefix(live.mediaType, "multipart/") {
+		if bytes.IndexByte(live.body, '[') < 0 {
+			return nil
+		}
+		if n.body.Empty() && !integrations.DeclaresSources(mockDb) {
+			skip, err := h.streamCanSkipOrderMiss(ctx, mockDb, live, n)
+			if err != nil || skip {
+				return nil
+			}
+		}
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil
+	}
+	if int64(len(live.body)) >= largeOrderMissBytes {
+		weight := int64(len(live.body)) * 2
+		if weight < heavyCallBytes+1 {
+			weight = heavyCallBytes + 1
+		}
+		turn, end, aErr := admit(ctx, input.client, weight)
+		if aErr != nil {
+			return nil
+		}
+		defer end()
+		ctx = turn
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil
+	}
 	liveShape := n.shape(live, sameDest)
+	if ctx != nil && ctx.Err() != nil {
+		return nil
+	}
 	sc, err := h.learnScope(mockDb, nil, live, liveShape, n, true)
-	if err != nil {
+	if err != nil || (ctx != nil && ctx.Err() != nil) {
 		return nil
 	}
 	res := learn.Pair(liveShape, sc.cands)
@@ -1742,6 +1838,94 @@ func (h *HTTP) orderMiss(ctx context.Context, input *req, mockDb integrations.Mo
 		return nil
 	}
 	return &learnMiss{res: res, closest: sc.mocks[res.Index], pool: sc.http}
+}
+
+func hasGzipMagic(b []byte) bool {
+	return len(b) >= 2 && b[0] == 0x1f && b[1] == 0x8b
+}
+
+// streamCanSkipOrderMiss reports whether every candidate mock sharing live's
+// (method, path-segment count) can be proved in O(depth) + bounded-table
+// streaming memory to have no reordered JSON array relative to live (so
+// reorderedArrays is guaranteed empty). Any noisy/clocked/compressed/
+// unparseable candidate or summary table exceeding maxOrderMissTableBytes
+// fails closed and returns (false, nil) so the admitted DOM orderMiss runs.
+func (h *HTTP) streamCanSkipOrderMiss(ctx context.Context, mockDb integrations.MockMemDb, live httpParts, n learnNoise) (bool, error) {
+	if integrations.DeclaresSources(mockDb) {
+		return false, nil
+	}
+	liveArrs, ok, err := streamJSONArraysCtx(ctx, live.body)
+	if err != nil {
+		return false, err
+	}
+	if !ok {
+		return false, nil
+	}
+	if len(liveArrs) == 0 {
+		return true, nil
+	}
+	perTest, err := mockDb.GetPerTestMocksInWindow()
+	if err != nil {
+		return false, nil
+	}
+	// Match h.learnReads session scope 1-for-1 so mocks surfaced through
+	// GetSessionMocks are never overlooked by the fast skip.
+	//nolint:staticcheck // must match h.learnReads session scope
+	session, err := mockDb.GetSessionMocks()
+	if err != nil {
+		return false, nil
+	}
+	liveSegs := segmentCount(n.maskedPath(live.path))
+	checkMock := func(m *models.Mock) (bool, error) {
+		if ctx != nil && ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil {
+			return true, nil
+		}
+		rp := recordedParts(m)
+		if rp.method != live.method || segmentCount(n.maskedPath(rp.path)) != liveSegs {
+			return true, nil
+		}
+		if len(m.Spec.ReqBodyNoise) > 0 || len(m.Spec.Clocks) > 0 || httpMockHasRequestNoise(m) ||
+			(n.sources != nil && len(n.sources(m.Name)) > 0) ||
+			rp.header["content-encoding"] != "" ||
+			hasGzipMagic(rp.body) {
+			return false, nil
+		}
+		if bytes.IndexByte(rp.body, '[') < 0 {
+			return true, nil
+		}
+		recArrs, recOK, sErr := streamJSONArraysCtx(ctx, rp.body)
+		if sErr != nil {
+			return false, sErr
+		}
+		if !recOK {
+			return false, nil
+		}
+		for pathHash, la := range liveArrs {
+			if ra, exists := recArrs[pathHash]; exists &&
+				ra.count == la.count &&
+				(ra.ord1 != la.ord1 || ra.ord2 != la.ord2) {
+				if !singleElemDiffCannotReorder(rp.body[ra.start:ra.end], live.body[la.start:la.end]) {
+					return false, nil
+				}
+			}
+		}
+		return true, nil
+	}
+	for _, list := range [][]*models.Mock{perTest, session} {
+		for _, m := range list {
+			canSkip, cErr := checkMock(m)
+			if cErr != nil {
+				return false, cErr
+			}
+			if !canSkip {
+				return false, nil
+			}
+		}
+	}
+	return true, nil
 }
 
 // learnMatch decides a request of record's full round (opts.Learn, under the
@@ -2215,7 +2399,7 @@ func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations
 				res = learn.Result{Outcome: learn.Miss, Index: -1, Why: "keploy cannot read every recording of the test set (" + err.Error() + "), so it cannot tell whether this request is exactly one of them rather than a changed call of " + m.Name + ", and learns nothing from it"}
 				return nil, &learnMiss{res: res, closest: m, pool: sc.http, steps: unreadSteps}, nil
 			} else if x != nil {
-				res = learn.Result{Outcome: learn.Miss, Index: -1, Why: elsewhereWhy(x, m, read.round.where(), read.windows)}
+				res = learn.Result{Outcome: learn.Miss, Index: -1, Diff: res.Diff, Why: elsewhereWhy(x, m, read.round.where(), read.windows, res.Diff.Drift)}
 				return nil, &learnMiss{res: res, closest: x, pool: sc.http, steps: elsewhereSteps}, nil
 			}
 			if stuck(m, read.at) {
@@ -2319,6 +2503,12 @@ func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations
 			if why != "" {
 				res.Outcome, res.Reason, res.Why = learn.Miss, models.MissRequestChanged, why
 				return nil, &learnMiss{res: res, closest: m, pool: sc.http}, nil
+			}
+			if len(plan.noise) > 0 {
+				if guardWhy := guardHTTPLearnMatchNoise(mockDb, m, learned, earlier, plan.noise, opts.MockNoiseDetection); guardWhy != "" {
+					res.Outcome, res.Reason, res.Why = learn.Miss, models.MissRequestChanged, guardWhy
+					return nil, &learnMiss{res: res, closest: m, pool: sc.http}, nil
+				}
 			}
 			if own && (models.HTTPStoreReads(answered.Spec.HTTPReq) || (putReads(answered) && hasMatchingPut(tracker, answered))) {
 				plan = h.readBackPlan(tracker, test, answered, n.unmaskedShape(live), served, earlier, givenVars, plan)
@@ -2551,7 +2741,7 @@ func (k excusedAt) ExcusedPair(rec, live learn.Leaf, inRec, inLive bool) (bool, 
 // paired the call with m: read where (learnRound.where), and the recorded
 // test whose window x lies in, where the store tells it
 // (integrations.RecordedTests).
-func elsewhereWhy(x, m *models.Mock, where string, windows integrations.TestWindows) string {
+func elsewhereWhy(x, m *models.Mock, where string, windows integrations.TestWindows, drift []string) string {
 	made := "a recording of the test set that is not offered where this call was made"
 	if w, ok := windows.(integrations.RecordedTests); ok {
 		if test := w.RecordedTestAt(x.Spec.ReqTimestampMock); test != "" {
@@ -2562,9 +2752,13 @@ func elsewhereWhy(x, m *models.Mock, where string, windows integrations.TestWind
 	if hasVariables(x) {
 		exactly += " (but for its variables: values the application makes anew each run)"
 	}
+	diffSuffix := ""
+	if len(drift) > 0 {
+		diffSuffix = " (differing fields: " + strings.Join(drift, ", ") + ")"
+	}
 	return "keploy record's full round read this request " + where + ", and it is exactly " + exactly + ", " + made +
 		": keploy reads it as that recording's call made outside where it was recorded (a test's late or early call), not as a changed call of " + m.Name +
-		", so it learns nothing onto " + m.Name + " from it"
+		diffSuffix + ", so it learns nothing onto " + m.Name + " from it"
 }
 
 // elsewhereSteps, unreadSteps and placeSteps are the next steps of a call
@@ -3267,6 +3461,9 @@ func (h *HTTP) declaredPlan(tracker *learn.Tracker, test uint64, m *models.Mock,
 // own: one no open test owns (a stated stateful recording of the pool) is
 // kept reusable, as the matcher keeps it (ownedKey).
 func (h *HTTP) claimLearned(ctx context.Context, m *models.Mock, mockDb integrations.MockMemDb, p pairing, owner func(*models.Mock) bool, written func(*models.Mock) *models.Mock) (served *models.Mock, claimed bool, why string, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, "", err
+	}
 	served, err = withResponse(m)
 	if err != nil {
 		return nil, false, "", err
@@ -3280,7 +3477,7 @@ func (h *HTTP) claimLearned(ctx context.Context, m *models.Mock, mockDb integrat
 	}
 	claimed = h.consumeWith(context.WithValue(ctx, ownedKey{}, owner), m, mockDb, func(spec *models.MockSpec) {
 		if len(p.noise) > 0 {
-			spec.ReqBodyNoise = mergeReqBodyNoise(spec.ReqBodyNoise, p.noise)
+			mocknoise.AttachAutoLearnedNoise(spec, p.noise)
 		}
 		if len(p.clocks) > 0 {
 			spec.Clocks = models.MergeClocks(spec.Clocks, p.clocks)
@@ -3643,6 +3840,18 @@ func (h *HTTP) learnedMatch(ctx context.Context, input *req, mockDb integrations
 // staging generation is kept for base, which every call's held store shares
 // the reads of while its staging is the call's (learnIndexes.of).
 func (h *HTTP) learnedMatchOf(ctx context.Context, input *req, mockDb, base integrations.MockMemDb, n learnNoise, opts models.OutgoingOptions) (*models.Mock, error) {
+	origCtx := ctx
+	if int64(len(input.body)) > heavyCallBytes {
+		turn, endTurn, aErr := admit(ctx, input.client, int64(len(input.body)))
+		if aErr != nil {
+			if errors.Is(aErr, context.Canceled) && origCtx.Err() == nil {
+				return nil, errClientGone
+			}
+			return nil, aErr
+		}
+		defer endTurn()
+		ctx = turn
+	}
 	live := liveParts(ctx, input)
 	var liveShape learn.Shape
 	var liveShapeComputed bool
@@ -3660,10 +3869,16 @@ func (h *HTTP) learnedMatchOf(ctx context.Context, input *req, mockDb, base inte
 	reread := false
 	for {
 		if ctx.Err() != nil {
+			if errors.Is(ctx.Err(), context.Canceled) && origCtx.Err() == nil {
+				return nil, errClientGone
+			}
 			return nil, ctx.Err()
 		}
-		group, owner, err := h.learnedGroupOfLazy(ctx, base, mockDb, learn.TrackerFrom(ctx), live, liveShapeFn, n, reread)
+		group, owner, err := h.learnedGroupForReplay(ctx, base, mockDb, learn.TrackerFrom(ctx), live, liveShapeFn, n, reread)
 		if err != nil {
+			if errors.Is(err, context.Canceled) && origCtx.Err() == nil {
+				return nil, errClientGone
+			}
 			return nil, nil
 		}
 		if len(group) == 0 {
@@ -3748,9 +3963,38 @@ func (h *HTTP) learnedMatchOf(ctx context.Context, input *req, mockDb, base inte
 				}
 			}
 		}
+		group = h.filterLearnedGroupByRules1To5(ctx, input, group, mockDb, n)
+		if len(group) == 0 {
+			return nil, nil
+		}
 		hit := group[0]
 		if len(hit.Spec.ReqBodyNoise) == 0 {
 			return nil, nil
+		}
+		if len(group) > 1 {
+			strictN := strictNoise{header: n.headers, url: n.url, noiseStrict: opts.NoiseStrict()}
+			group = preferHigherTextOverlapInTopTier(ctx, mockDb, input, liveDestination(ctx, input), group, owner, strictN)
+			hit = group[0]
+		}
+		// When the learned recording's eligible fixed prose words differ from
+		// the live body, yield to matchServing so word-skeleton ranking (and
+		// Part B reclaim tracking) decides the call across own and worker mocks.
+		if !opts.NoiseStrict() && len(input.body) > 0 && len(input.body) <= maxWordSkeletonBodyBytes && hit.Spec.HTTPReq != nil {
+			liveSkel := prepareWordSkeleton(input.body)
+			if liveSkel.kind != wordSkelKindNone && len(liveSkel.fields) > 0 {
+				effSkel := &liveSkel
+				if input.url != nil {
+					if elig, found, okSnap := getWordSkelRouteEligible(ctx, mockDb, input.method, input.url.Path); okSnap && found {
+						effSkel, _ = filterLiveWordSkeletonEligible(&liveSkel, elig)
+					}
+				}
+				if effSkel != nil {
+					recSkel := prepareWordSkeleton(recordedBody(hit.Spec.HTTPReq))
+					if sc := comparePreparedWordSkeleton(effSkel, &recSkel); sc.compared > 0 && sc.diffs > 0 {
+						return nil, nil
+					}
+				}
+			}
 		}
 		picked, commit, answered := h.cursorPick(hit, group, owner, mockDb, !opts.DisableStatefulMocks)
 		if answered != nil {

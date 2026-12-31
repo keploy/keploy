@@ -1044,6 +1044,7 @@ func TestRedactedURL_HostileEdgeCases(t *testing.T) {
 			mmAlone := proxy.NewMockManager(nil, nil, zap.NewNop())
 			t.Cleanup(mmAlone.Close)
 			mmAlone.SetMocksWithWindow(nil, []*models.Mock{makeVar()}, base, base.Add(5*time.Second))
+			mmAlone.SetExactMatching(true)
 			codeAlone, bodyAlone, errAlone := sendRawHTTP1Wire(t, mmAlone, "GET /users/u-live/items/live%20tok HTTP/1.1\r\nHost: api.internal\r\nAccept: application/json\r\nConnection: close\r\n\r\n")
 			if errAlone != nil || codeAlone != 200 || bodyAlone != `{"echo":"u-live","from":"b4-var-red"}` {
 				t.Fatalf("B4 mVar alone with %%20 redacted segment: code=%d body=%q err=%v; want 200 echo u-live", codeAlone, bodyAlone, errAlone)
@@ -1054,6 +1055,7 @@ func TestRedactedURL_HostileEdgeCases(t *testing.T) {
 			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
 			t.Cleanup(mm.Close)
 			mm.SetMocksWithWindow(nil, []*models.Mock{makeVar(), mLit}, base, base.Add(5*time.Second))
+			mm.SetExactMatching(true)
 			code, body, err := sendRawHTTP1Wire(t, mm, "GET /users/u-live/items/live%20tok HTTP/1.1\r\nHost: api.internal\r\nAccept: application/json\r\nConnection: close\r\n\r\n")
 			if err != nil || code != 200 || body != `{"from":"b4-plain-lit"}` {
 				t.Fatalf("B4 %%20 + variable redacted slots: code=%d body=%q err=%v; want 200 b4-plain-lit", code, body, err)

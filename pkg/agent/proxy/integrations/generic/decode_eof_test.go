@@ -41,6 +41,8 @@ func (s eofStore) GetSessionMocks() ([]*models.Mock, error) { return s.mocks, ni
 
 func (s eofStore) UpdateUnFilteredMock(_, _ *models.Mock) bool { return true }
 
+func (eofStore) WindowSnapshot() models.WindowSnapshot { return models.WindowSnapshot{} }
+
 // recordedExchange is a generic exchange: req answered with resp.
 func recordedExchange(name, req, resp string) *models.Mock {
 	m := &models.Mock{Name: name, Kind: models.GENERIC}
@@ -114,7 +116,7 @@ func tcpPair(t *testing.T) (app *net.TCPConn, proxySide net.Conn) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 	accepted := make(chan net.Conn, 1)
 	go func() {
 		c, _ := ln.Accept()

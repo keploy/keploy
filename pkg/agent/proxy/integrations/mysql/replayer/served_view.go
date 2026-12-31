@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"fmt"
+	"reflect"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
@@ -76,6 +78,10 @@ func servedView(m *models.Mock, live, written *mysql.PacketBundle) (func() (*mod
 	case written == nil:
 		sameAnswer = len(resps) == 0
 	case len(resps) == 1:
+		if sameMySQLPacketIdentity(&resps[0].PacketBundle, written) {
+			sameAnswer = true
+			break
+		}
 		wk, ok := packetKey(written)
 		if !ok {
 			return nil, "", false
@@ -136,6 +142,39 @@ func renumberedPrepare(rec, written *mysql.PacketBundle) bool {
 	}
 	wk, ok := packetKey(written)
 	return ok && sk == wk
+}
+
+// sameMySQLPacketIdentity reports whether a and b reference the exact same
+// Header and Message objects, avoiding two full json.Marshal passes over
+// large result sets when the serve path writes the recorded response unmodified.
+func sameMySQLPacketIdentity(a, b *mysql.PacketBundle) bool {
+	if a == nil || b == nil || a.Header != b.Header {
+		return false
+	}
+	if a.Message == nil && b.Message == nil {
+		return true
+	}
+	if a.Message == nil || b.Message == nil {
+		return false
+	}
+	va, vb := reflect.ValueOf(a.Message), reflect.ValueOf(b.Message)
+	return va.Type() == vb.Type() && va.Kind() == reflect.Ptr && va.Pointer() == vb.Pointer()
+}
+
+// ensureMySQLMockHydrated enforces the fail-closed serve boundary for any MySQL
+// mock whose response payload is still spilled on disk (HasSpilledResponse): it
+// hydrates onto a ShallowCopy (never mutating a shared resident mock) and
+// returns an error if hydration fails so a client never receives an empty
+// response or hits an out-of-range MySQLResponses[0] panic.
+func ensureMySQLMockHydrated(m *models.Mock) (*models.Mock, error) {
+	if m == nil || !m.HasSpilledResponse() {
+		return m, nil
+	}
+	cp := m.ShallowCopy()
+	if err := cp.HydrateResponse(); err != nil {
+		return nil, fmt.Errorf("mysql: load the recorded response of mock %q: %w", m.Name, err)
+	}
+	return cp, nil
 }
 
 // packetKey is a packet as the learn step reads it (its header and message,

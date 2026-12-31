@@ -42,11 +42,11 @@ func TestRunTestSet_ACallOutsideEveryTestIsToldWhatItsWholeSetRecorded(t *testin
 			h.mocks.filtered = []*models.Mock{tick}
 			logs := observeSetLogs(h)
 			call := c.call
-			call.Kind, call.Between, call.MatchPhase = models.MissOutsideTest, true, models.MatchPhaseNoMocks
+			call.Kind, call.Late, call.MadeIn, call.MatchPhase = models.MissInTest, true, "test-1", models.MatchPhaseNoMocks
 			h.instr.mockErrorsFor = misses(nil, func() ([]models.UnmatchedCall, error) { return []models.UnmatchedCall{call}, nil })
 
 			if status := h.run(t); status != models.TestSetStatusFailed {
-				t.Fatalf("status %s; a call outside every test that no mock answered fails the set", status)
+				t.Fatalf("status %s; a late in-test call that no mock answered fails the set", status)
 			}
 			lines := outsideLines(logs)
 			if len(lines) != 1 {
@@ -163,7 +163,7 @@ func (w setsWalk) WalkTestSetMocks(_ context.Context, set string, visit func(m *
 // in test-set-a, made between its tests and read in test-set-b, which has no
 // recording of it, is told the set it was made in has its shape.
 func TestAnEarlierSetsCallIsToldWhatThatSetRecorded(t *testing.T) {
-	core, logs := observer.New(zap.ErrorLevel)
+	core, logs := observer.New(zap.InfoLevel)
 	var asked []string
 	r := &Replayer{logger: zap.New(core), mockDB: setsWalk{prMockDB: &prMockDB{}, asked: &asked,
 		recorded: map[string][]*models.Mock{"test-set-a": tickRecording("http://clock:80/api/tick")()}}}

@@ -27,3 +27,28 @@ func SetEndRead(ctx context.Context) bool {
 	marked, _ := ctx.Value(setEndReadKey{}).(bool)
 	return marked
 }
+
+// suppressNoticeOnlyKey is the unexported context key set when an HTTP
+// GetConsumedMocks caller did not advertise NoticeOnly support.
+type suppressNoticeOnlyKey struct{}
+
+// NoticeOnlyReadQuery is the query parameter ("notice_only=1") by which a
+// runner tells the agent over HTTP GET /consumedmocks that it understands
+// MockState.NoticeOnly synthetic carriers and strips them before accounting.
+// Older runners omit this parameter, so the agent suppresses NoticeOnly
+// carriers for them.
+const NoticeOnlyReadQuery = "notice_only"
+
+// WithSuppressNoticeOnly marks ctx so Proxy.GetConsumedMocks strips synthetic
+// NoticeOnly carriers before replying to an older runner that does not know
+// about MockState.NoticeOnly.
+func WithSuppressNoticeOnly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, suppressNoticeOnlyKey{}, true)
+}
+
+// SuppressNoticeOnly reports whether NoticeOnly carriers must be suppressed
+// for this GetConsumedMocks read.
+func SuppressNoticeOnly(ctx context.Context) bool {
+	suppressed, _ := ctx.Value(suppressNoticeOnlyKey{}).(bool)
+	return suppressed
+}

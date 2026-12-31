@@ -222,14 +222,8 @@ func TestAKindTheDiskDoesNotListIsToldNoWholeSet(t *testing.T) {
 			mm.SetMocksWithWindow([]*models.Mock{early}, nil, now.Add(-time.Second), now.Add(time.Second))
 			return rangedNames(t, mm)
 		}()
-		if on {
-			if want := []string{"t-early", "t-late"}; !whole || !reflect.DeepEqual(got, want) {
-				t.Fatalf("switch on: the range told whole %v and visited %v; want the whole set %v", whole, got, want)
-			}
-			continue
-		}
-		if whole || got != nil {
-			t.Fatalf("switch off, a kind the disk does not list: the range told whole %v and visited %v; want neither", whole, got)
+		if want := []string{"t-early", "t-late"}; !whole || !reflect.DeepEqual(got, want) {
+			t.Fatalf("switch on=%v: the range told whole %v and visited %v; want the whole set %v", on, whole, got, want)
 		}
 	}
 }
@@ -350,5 +344,22 @@ func TestRangesInterleavedWithStagingsEachSeeOneSet(t *testing.T) {
 	close(errs)
 	if msg, bad := <-errs; bad {
 		t.Fatal(msg)
+	}
+}
+
+func TestMockManager_DynamicValLogger(t *testing.T) {
+	if (*MockManager)(nil).DynamicValLogger() != nil {
+		t.Fatalf("nil MockManager must return nil logger")
+	}
+	l := zap.NewExample()
+	mm := NewMockManager(nil, nil, l)
+	t.Cleanup(mm.Close)
+	var db integrations.MockMemDb = mm
+	lp, ok := db.(integrations.DynamicValLoggerProvider)
+	if !ok {
+		t.Fatalf("MockManager must implement integrations.DynamicValLoggerProvider")
+	}
+	if lp.DynamicValLogger() != l {
+		t.Fatalf("DynamicValLogger() did not return the configured proxy logger")
 	}
 }

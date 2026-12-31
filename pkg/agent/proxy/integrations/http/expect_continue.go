@@ -427,11 +427,19 @@ func precedesInReplayOrder(a, b *models.Mock, own func(*models.Mock) bool) bool 
 // live and rec so an earlier accepted mock with a different non-noise header
 // (e.g. X-Key: a vs X-Key: b) does not preempt a closer refused mock.
 func nonNoiseHeaderMismatches(live http.Header, rec map[string]string, headerNoise map[string][]string, valueOnly map[string]bool) int {
+	return headerMismatchesCount(live, rec, headerNoise, valueOnly, false)
+}
+
+func headerMismatchesCount(live http.Header, rec map[string]string, headerNoise map[string][]string, valueOnly map[string]bool, strict bool) int {
 	isNoisy := func(k string) bool {
 		lk := strings.ToLower(k)
 		switch lk {
-		case "host", "content-length", "transfer-encoding", "expect", "connection", "accept-encoding", "user-agent":
+		case "host", "content-length", "transfer-encoding", "expect", "connection":
 			return true
+		case "accept-encoding", "user-agent":
+			if !strict {
+				return true
+			}
 		}
 		if strings.HasPrefix(lk, "keploy") {
 			return true
@@ -533,8 +541,21 @@ func (h *HTTP) hasEarlierAcceptedExpectCandidate(
 	}
 	if useStrict {
 		live := liveDestination(ctx, input)
+		refSameHost := sameDestination(live, recordedDestination(pickedRef))
+		rawVO := flakyValueOnlyHeaderNoiseFor(false)
+		valueOnly := make(map[string]bool, len(rawVO))
+		for k, pats := range rawVO {
+			if len(pats) == 0 {
+				valueOnly[strings.ToLower(k)] = true
+			}
+		}
+		refMismatches := headerMismatchesCount(input.header, pickedRef.Spec.HTTPReq.Header, headerNoise, valueOnly, true)
 		for _, acc := range earlier {
-			if len(strictHeadDiff(ctx, input, live, acc, strict)) == 0 {
+			if refSameHost && !sameDestination(live, recordedDestination(acc)) {
+				continue
+			}
+			if len(strictHeadDiff(ctx, input, live, acc, strict)) == 0 &&
+				headerMismatchesCount(input.header, acc.Spec.HTTPReq.Header, headerNoise, valueOnly, true) <= refMismatches {
 				return true
 			}
 		}

@@ -204,17 +204,11 @@ func TestHTTP_WinningMockHeaderExcusalTrail_BothModes(t *testing.T) {
 						}
 					}
 				}
-				if proven {
-					wantDiffers := []string{"header.x-app-hint", "header.x-meta-flag", "header.x-pod-name", "header.x-routing-cell"}
-					if !slices.Equal(r.Differs, wantDiffers) {
-						t.Fatalf("proven Differs = %v, want %v", r.Differs, wantDiffers)
-					}
-				} else {
-					// Non-proven checks missing recorded headers only (inRec && !inLive).
-					wantDiffers := []string{"header.x-app-hint", "header.x-meta-flag"}
-					if !slices.Equal(r.Differs, wantDiffers) {
-						t.Fatalf("non-proven Differs = %v, want %v", r.Differs, wantDiffers)
-					}
+				// Both proven_off and proven_on run strict matching (ExactMatching=true)
+				// and report all four excused headers without leaking values.
+				wantDiffers := []string{"header.x-app-hint", "header.x-meta-flag", "header.x-pod-name", "header.x-routing-cell"}
+				if !slices.Equal(r.Differs, wantDiffers) {
+					t.Fatalf("%s Differs = %v, want %v", mode, r.Differs, wantDiffers)
 				}
 			})
 
@@ -308,17 +302,31 @@ func TestStrictHeaderDiffs_ReplayOnlyAndGuardedPatterns(t *testing.T) {
 		t.Fatalf("!inRec env_name_key excused case: diffs=%+v excusals=%+v", diffs, excusals)
 	}
 
+	// Under the shared header rule, an extra live-only non-meaning header
+	// ranks instead of refusing (with zero excusals), while an extra live-only
+	// request-meaning header (X-Amz-Target) refuses with zero excusals.
 	diffs, excusals = kOpen.headerDiffsWithExcusals(
 		map[string]string{"X-Stay": "ok"},
 		nethttp.Header{"X-Stay": {"ok"}, "X-Unexpected": {"extra"}},
 		nil,
 		nil,
 	)
-	if len(diffs) != 1 || diffs[0].diff.Path != "header.x-unexpected" || len(excusals) != 0 {
-		t.Fatalf("!inRec unexcused case: diffs=%+v excusals=%+v", diffs, excusals)
+	if len(diffs) != 0 || len(excusals) != 0 {
+		t.Fatalf("!inRec non-meaning live-only case: diffs=%+v excusals=%+v, want empty", diffs, excusals)
 	}
 
-	// 2. With legacy RequestMatcher only (no OutgoingHeaderMatcher): !inRec is NEVER excused.
+	diffs, excusals = kOpen.headerDiffsWithExcusals(
+		map[string]string{"X-Stay": "ok"},
+		nethttp.Header{"X-Stay": {"ok"}, "X-Amz-Target": {"Orders.Create"}},
+		nil,
+		nil,
+	)
+	if len(diffs) != 1 || diffs[0].diff.Path != "header.x-amz-target" || len(excusals) != 0 {
+		t.Fatalf("!inRec request-meaning live-only case: diffs=%+v excusals=%+v", diffs, excusals)
+	}
+
+	// 2. With legacy RequestMatcher only (no OutgoingHeaderMatcher): !inRec is
+	// NEVER excused (zero excusals for non-meaning, refusal for request-meaning).
 	envrewrite.Register(stubEnvReqMatcher{}, nil)
 	diffs, excusals = kOpen.headerDiffsWithExcusals(
 		map[string]string{"X-Stay": "ok"},
@@ -326,8 +334,17 @@ func TestStrictHeaderDiffs_ReplayOnlyAndGuardedPatterns(t *testing.T) {
 		nil,
 		nil,
 	)
-	if len(diffs) != 1 || diffs[0].diff.Path != "header.x-routing-cell" || len(excusals) != 0 {
-		t.Fatalf("!inRec with legacy matcher only must refuse: diffs=%+v excusals=%+v", diffs, excusals)
+	if len(diffs) != 0 || len(excusals) != 0 {
+		t.Fatalf("!inRec non-meaning with legacy matcher only must produce zero excusals: diffs=%+v excusals=%+v", diffs, excusals)
+	}
+	diffs, excusals = kOpen.headerDiffsWithExcusals(
+		map[string]string{"X-Stay": "ok"},
+		nethttp.Header{"X-Stay": {"ok"}, "X-Amz-Target": {"Orders.Create"}},
+		nil,
+		nil,
+	)
+	if len(diffs) != 1 || diffs[0].diff.Path != "header.x-amz-target" || len(excusals) != 0 {
+		t.Fatalf("!inRec request-meaning with legacy matcher only must refuse: diffs=%+v excusals=%+v", diffs, excusals)
 	}
 
 	// 3. Guarded headerPats is NEVER bypassed by MatchOutgoingHeader (!inLive, !inRec, rv != lv).

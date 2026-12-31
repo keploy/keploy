@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
 	"slices"
 	"strings"
 
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
 )
 
 // recordMoveLabel names, on a RULE USED line, the series keploy record moved
@@ -38,18 +41,50 @@ type seriesRepeats struct {
 // counted. It never fails the run: whether a series was made is read from
 // what the run consumed, not from this count.
 func readSeriesRepeats(ctx context.Context, instr Instrumentation) seriesRepeats {
+	repeats, _ := readMockStatsEpilogue(ctx, instr)
+	return repeats
+}
+
+// readMockStatsEpilogue fetches /agent/mock/stats once at the end of a mock
+// replay run and extracts both declared-rule series repeats and cold-cache
+// READ notices.
+func readMockStatsEpilogue(ctx context.Context, instr Instrumentation) (seriesRepeats, []models.ColdCacheNotice) {
 	r, ok := instr.(seriesRepeatReader)
 	if !ok {
-		return seriesRepeats{unread: "this keploy's agent client cannot ask for them"}
+		return seriesRepeats{unread: "this keploy's agent client cannot ask for them"}, nil
 	}
 	stats, err := r.GetMockStats(ctx)
 	if err != nil {
-		return seriesRepeats{unread: "the read failed: " + err.Error()}
+		return seriesRepeats{unread: "the read failed: " + err.Error()}, nil
 	}
+	var repeats seriesRepeats
 	if !stats.SeriesCounted {
-		return seriesRepeats{unread: "this keploy agent does not count them"}
+		repeats = seriesRepeats{unread: "this keploy agent does not count them"}
+	} else {
+		repeats = seriesRepeats{bySeries: stats.SeriesRepeats}
 	}
-	return seriesRepeats{bySeries: stats.SeriesRepeats}
+	return repeats, stats.ColdCacheNotices
+}
+
+// sayColdCacheReads prints each once-per-set cold-cache READ notice from
+// keploy mock replay to both the structured logger and the console writer.
+func sayColdCacheReads(logger *zap.Logger, console io.Writer, notices []models.ColdCacheNotice) {
+	for _, n := range notices {
+		msg := n.Message
+		if msg == "" {
+			msg = integrations.FormatColdCacheReadMessage(n.OwnerTest)
+		}
+		if logger != nil {
+			logger.Info("cold-cache read answered from another recording",
+				zap.String("kind", string(n.Kind)),
+				zap.String("call", n.CallShape),
+				zap.String("origin", msg),
+				zap.String("recording", n.MockName))
+		}
+		if console != nil {
+			_, _ = fmt.Fprintf(console, "cold-cache read (%s %s): %s (%s)\n", n.Kind, n.CallShape, msg, n.MockName)
+		}
+	}
 }
 
 // ruleUse is what one rule's series did in a run: the run's RULE USED line

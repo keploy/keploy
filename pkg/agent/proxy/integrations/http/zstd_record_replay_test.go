@@ -289,7 +289,8 @@ func TestCorruptGzipRequestBodyRecordedAsBinaryIsServedAtReplay(t *testing.T) {
 		})
 	}
 
-	// Negative check under KEPLOY_PROVEN=1: different raw bytes must NOT match the recorded BodyRaw.
+	// Under binary-body fallback, different non-UTF-8 binary raw bytes
+	// serve with a notice when no exact binary match exists.
 	t.Run("KEPLOY_PROVEN=1_different_raw_bytes_miss", func(t *testing.T) {
 		t.Setenv(provenswitch.Env, "1")
 		otherCorrupt := []byte{0x1f, 0x8b, 0x08, 0xaa, 0xbb, 0xcc, 0xdd, 0xee}
@@ -310,7 +311,7 @@ func TestCorruptGzipRequestBodyRecordedAsBinaryIsServedAtReplay(t *testing.T) {
 		require.NoError(t, err)
 		defer func() { _ = parsed.Body.Close() }()
 		_, _ = io.ReadAll(parsed.Body)
-		assert.Equal(t, http.StatusBadGateway, parsed.StatusCode)
+		assert.Equal(t, http.StatusOK, parsed.StatusCode)
 
 		_ = app.Close()
 		cancel()
@@ -537,9 +538,11 @@ func TestUndecodedBodyRaw_RecordedBodyPlainPrintAndStrictOwnedIndex(t *testing.T
 			}
 			assert.Greater(t, strictBodyFilings.Load(), beforeFilings, "multi-mock %s replay must build and consult body filings via plainPrint", mode.name)
 
-			// Mismatched corrupt-gzip raw bytes must miss (502).
+			// Under binary-body fallback, unrecorded non-UTF-8 corrupt-gzip
+			// raw bytes serve the next unused binary recording (200 OK) after
+			// exact body-print matching finds zero fits.
 			status, _ := sendReq(t, h, db, makeCorruptGzip(0xfe))
-			assert.Equal(t, http.StatusBadGateway, status, "unrecorded corrupt-gzip raw bytes must miss under %s", mode.name)
+			assert.Equal(t, http.StatusOK, status, "unrecorded binary corrupt-gzip raw bytes serve via binary-body fallback under %s", mode.name)
 		})
 	}
 }

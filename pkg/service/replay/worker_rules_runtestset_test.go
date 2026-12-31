@@ -1,6 +1,7 @@
 package replay
 
 import (
+	"slices"
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
@@ -41,18 +42,43 @@ func runStoresTheWorkerMocksAsSessionMocks(t *testing.T, mapped bool) {
 
 	h.instr.mu.Lock()
 	filtered, unfiltered := h.instr.storedFiltered, h.instr.storedUnfiltered
+	params := append([]models.MockFilterParams(nil), h.instr.allParams...)
 	h.instr.mu.Unlock()
-	var session *models.Mock
-	for _, m := range unfiltered {
-		if m.Name == "jwks-1" {
-			session = m
+	// Under exact serving, non-delivery record.workerMocks entries are handed
+	// to the exact view as reusable worker recordings even when a test also
+	// lists them (and are not trapped in test-1's single-shot owned list), so
+	// test-2 reaching a cold worker is answered on exact match too.
+	if len(unfiltered) != 0 {
+		t.Fatalf("session pool %v: want empty under exact serving", names(unfiltered))
+	}
+	if got := names(filtered); len(got) != 3 {
+		t.Fatalf("per-test pool %v; want all 3 recorded mocks [jwks-1 own-1 poll-1]", got)
+	}
+	var stagedWorker []models.MockEntry
+	var test1Owned []string
+	for _, p := range params {
+		if p.Exact != nil && p.Exact.Stage {
+			stagedWorker = append(stagedWorker, p.Exact.Worker...)
+		}
+		if p.Exact != nil && p.Exact.Test == "test-1" {
+			test1Owned = append(test1Owned, p.Exact.Owned...)
 		}
 	}
-	if session == nil || session.TestModeInfo.Lifetime != models.LifetimeSession {
-		t.Fatalf("session pool %v: want jwks-1 in it, of session lifetime", names(unfiltered))
+	var jwksEntry *models.MockEntry
+	for i := range stagedWorker {
+		if stagedWorker[i].Name == "jwks-1" {
+			jwksEntry = &stagedWorker[i]
+			break
+		}
 	}
-	if got := names(filtered); len(got) != 2 || got[0] != "own-1" || got[1] != "poll-1" {
-		t.Fatalf("per-test pool %v; want [own-1 poll-1]", got)
+	if jwksEntry == nil || !models.IsWorkerRuleEntry(*jwksEntry) || !jwksEntry.Optional || jwksEntry.Place != "" {
+		t.Fatalf("exact staging worker %+v: want jwks-1 staged as optional reusable worker-rule entry with empty Place", stagedWorker)
+	}
+	if slices.Contains(test1Owned, "jwks-1") {
+		t.Fatalf("exact test-1 owned %v: jwks-1 must be served via reusable worker scope, not trapped in test-1 owned", test1Owned)
+	}
+	if !slices.Contains(test1Owned, "own-1") || !slices.Contains(test1Owned, "poll-1") {
+		t.Fatalf("exact test-1 owned %v: want own-1 and plain poll-1 owned by test-1", test1Owned)
 	}
 }
 
@@ -152,30 +178,45 @@ func runCuratedBackgroundFailClosed(t *testing.T, mapped bool) {
 
 	h.instr.mu.Lock()
 	filtered, unfiltered := h.instr.storedFiltered, h.instr.storedUnfiltered
+	params := append([]models.MockFilterParams(nil), h.instr.allParams...)
 	h.instr.mu.Unlock()
 
-	if len(unfiltered) != 1 || unfiltered[0].Name != "curated-get-1" {
-		t.Fatalf("session pool %v; want only [curated-get-1]", names(unfiltered))
+	// Under exact serving, only read-only non-delivery curated-background
+	// mocks (curated-get-1) are promoted to reusable worker scope even when
+	// dual-listed in test-1; unmarked writes (curated-post-1) and broker
+	// message deliveries (curated-kafka-fetch-1) fail closed and remain owned
+	// by test-1.
+	if len(unfiltered) != 0 {
+		t.Fatalf("session pool %v: want empty under exact serving", names(unfiltered))
 	}
-	if got := unfiltered[0]; got.TestModeInfo.Lifetime != models.LifetimeSession || !got.TestModeInfo.IsSessionMapped || got.TestModeInfo.IsFiltered {
-		t.Fatalf("curated-get-1 = %+v; want LifetimeSession, IsSessionMapped=true, IsFiltered=false", got.TestModeInfo)
+	if len(filtered) != 4 {
+		t.Fatalf("per-test pool %v; want [curated-get-1 curated-post-1 curated-kafka-fetch-1 own-1]", names(filtered))
 	}
-
-	filteredByName := make(map[string]*models.Mock, len(filtered))
-	for _, m := range filtered {
-		filteredByName[m.Name] = m
-	}
-	for _, wantPerTest := range []string{"curated-post-1", "curated-kafka-fetch-1", "own-1"} {
-		got := filteredByName[wantPerTest]
-		if got == nil {
-			t.Fatalf("per-test pool %v missing %s", names(filtered), wantPerTest)
+	var stagedWorker []string
+	var test1Owned []string
+	for _, p := range params {
+		if p.Exact != nil && p.Exact.Stage {
+			for _, e := range p.Exact.Worker {
+				stagedWorker = append(stagedWorker, e.Name)
+			}
 		}
-		if got.TestModeInfo.Lifetime != models.LifetimePerTest || got.TestModeInfo.IsSessionMapped {
-			t.Fatalf("%s wrongly promoted: Lifetime=%v IsSessionMapped=%v", wantPerTest, got.TestModeInfo.Lifetime, got.TestModeInfo.IsSessionMapped)
+		if p.Exact != nil && p.Exact.Test == "test-1" {
+			test1Owned = append(test1Owned, p.Exact.Owned...)
 		}
 	}
-	if len(filtered) != 3 {
-		t.Fatalf("per-test pool %v; want [curated-post-1 curated-kafka-fetch-1 own-1]", names(filtered))
+	if !slices.Contains(stagedWorker, "curated-get-1") {
+		t.Fatalf("exact staging worker %v: want read-only curated-get-1 promoted to reusable worker scope", stagedWorker)
+	}
+	if slices.Contains(test1Owned, "curated-get-1") {
+		t.Fatalf("exact test-1 owned %v: curated-get-1 must be served via reusable worker scope", test1Owned)
+	}
+	for _, mustStayOwned := range []string{"curated-post-1", "curated-kafka-fetch-1", "own-1"} {
+		if slices.Contains(stagedWorker, mustStayOwned) {
+			t.Fatalf("exact staging worker %v wrongly promoted %s", stagedWorker, mustStayOwned)
+		}
+		if !slices.Contains(test1Owned, mustStayOwned) {
+			t.Fatalf("exact test-1 owned %v missing fail-closed %s", test1Owned, mustStayOwned)
+		}
 	}
 }
 

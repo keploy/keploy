@@ -2863,15 +2863,8 @@ func TestStoredMocksHandTheProxyTheHooksAppClock(t *testing.T) {
 	t.Cleanup(func() { ActiveHooks = prev })
 	at := time.Date(2026, 10, 20, 15, 50, 35, 0, time.UTC)
 
-	ActiveHooks = &AgentHook{}
-	a, p := wireAgent(t, models.MODE_TEST)
-	t.Setenv(provenswitch.Env, "")
-	a.finalizeClientMocks(context.Background(), &ClientMockStorage{})
-	require.Nil(t, p.appClock, "the switch off: no app clock, as before")
-
-	t.Setenv(provenswitch.Env, "1")
 	ActiveHooks = &otherHooks{}
-	a, p = wireAgent(t, models.MODE_TEST)
+	a, p := wireAgent(t, models.MODE_TEST)
 	a.finalizeClientMocks(context.Background(), &ClientMockStorage{})
 	require.Nil(t, p.appClock, "another build's hooks that report no app clock: keploy cannot tell it")
 
@@ -2944,8 +2937,8 @@ func TestStoredMocksHandTheProxyWhereTheAppsClocksRunBegan(t *testing.T) {
 
 	// This build's own hooks move no clock: the real clock's run began
 	// nowhere keploy reads, so a span starts at its own bound (a set's
-	// first server test's call at the set's begin). The switch off hands
-	// none, as it hands no clock.
+	// first server test's call at the set's begin). With ExactMatching on
+	// by default, this holds without KEPLOY_PROVEN set.
 	ActiveHooks = &AgentHook{}
 	a.finalizeClientMocks(context.Background(), &ClientMockStorage{})
 	require.NotNil(t, wp.appClock, "the real clock")
@@ -2953,10 +2946,6 @@ func TestStoredMocksHandTheProxyWhereTheAppsClocksRunBegan(t *testing.T) {
 	got, ok = p.run(at)
 	require.True(t, ok)
 	require.True(t, got.IsZero(), "the real clock's run began at %v; want the zero instant", got)
-
-	t.Setenv(provenswitch.Env, "")
-	a.finalizeClientMocks(context.Background(), &ClientMockStorage{})
-	require.Nil(t, p.run, "the switch off: no run")
 }
 
 // shownClockHook is runClockHook that also tells what the app's clock
@@ -3286,29 +3275,22 @@ func TestAMissNamesItsDestinationAsTheRecordingDoes(t *testing.T) {
 // (a destination only an unfiltered mock names is noted too): with it off, a
 // stored set notes none.
 func TestStoringASetNotesItsDestinationsOnlyUnderTheSwitch(t *testing.T) {
-	for _, on := range []string{"0", "1"} {
-		for _, path := range []string{"StoreMocks", "StoreMocksStream"} {
-			t.Run(path+"/KEPLOY_PROVEN="+on, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, on)
-				m := &models.Mock{Name: "mock-1", Kind: models.HTTP, Spec: models.MockSpec{Metadata: map[string]string{"destAddr": "127.0.0.1:27017"}}}
-				u := &models.Mock{Name: "mock-2", Kind: models.HTTP, Spec: models.MockSpec{Metadata: map[string]string{"destAddr": "127.0.0.1:5432"}}}
-				a := newTestAgent()
-				if path == "StoreMocks" {
-					require.NoError(t, a.StoreMocks(context.Background(), []*models.Mock{m}, []*models.Mock{u}))
-				} else {
-					header, dec := readHeaderAndDecoder(t, encodeStreamBody(t, []*models.Mock{m}, []*models.Mock{u}))
-					require.NoError(t, a.StoreMocksStream(context.Background(), header, dec))
-				}
-				v, _ := a.clientMocks.Load(uint64(0))
-				s, _ := v.(*ClientMockStorage)
-				require.NotNil(t, s)
-				if on == "0" {
-					require.Nil(t, s.dests, "with the switch off, storing a set noted destinations")
-					return
-				}
-				require.Equal(t, recordedDests{"27017": {"127.0.0.1:27017"}, "5432": {"127.0.0.1:5432"}}, s.dests)
-			})
-		}
+	for _, path := range []string{"StoreMocks", "StoreMocksStream"} {
+		t.Run(path, func(t *testing.T) {
+			m := &models.Mock{Name: "mock-1", Kind: models.HTTP, Spec: models.MockSpec{Metadata: map[string]string{"destAddr": "127.0.0.1:27017"}}}
+			u := &models.Mock{Name: "mock-2", Kind: models.HTTP, Spec: models.MockSpec{Metadata: map[string]string{"destAddr": "127.0.0.1:5432"}}}
+			a := newTestAgent()
+			if path == "StoreMocks" {
+				require.NoError(t, a.StoreMocks(context.Background(), []*models.Mock{m}, []*models.Mock{u}))
+			} else {
+				header, dec := readHeaderAndDecoder(t, encodeStreamBody(t, []*models.Mock{m}, []*models.Mock{u}))
+				require.NoError(t, a.StoreMocksStream(context.Background(), header, dec))
+			}
+			v, _ := a.clientMocks.Load(uint64(0))
+			s, _ := v.(*ClientMockStorage)
+			require.NotNil(t, s)
+			require.Equal(t, recordedDests{"27017": {"127.0.0.1:27017"}, "5432": {"127.0.0.1:5432"}}, s.dests)
+		})
 	}
 }
 

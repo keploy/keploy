@@ -220,11 +220,11 @@ func TestStrictMatch_RedactedQueryParamAndPath(t *testing.T) {
 
 	t.Run("redacted api_secret and access_token match under KEPLOY_PROVEN", func(t *testing.T) {
 		redSec := testRedactURL("my_ga4_sec")
-		ga4 := recorded("ga4", "/mp/collect?measurement_id=G-ABC123&api_secret="+redSec,
+		ga4 := recorded("ga4", "/mp/collect?measurement_id=alpha&api_secret="+redSec,
 			map[string]string{"Content-Type": "application/json"}, `{"events":[{"name":"view"}]}`)
 		ga4.Noise = redactedNoiseFor(redSec)
 
-		live := sent("/mp/collect?measurement_id=G-ABC123&api_secret=my_ga4_sec",
+		live := sent("/mp/collect?measurement_id=alpha&api_secret=my_ga4_sec",
 			map[string]string{"Content-Type": "application/json"}, `{"events":[{"name":"view"}]}`)
 
 		got, diag := strictMatch(t, live, nil, nil, nil, ga4)
@@ -233,21 +233,21 @@ func TestStrictMatch_RedactedQueryParamAndPath(t *testing.T) {
 		}
 
 		// Wrong secret must fail closed under KEPLOY_PROVEN.
-		wrongSec := sent("/mp/collect?measurement_id=G-ABC123&api_secret=wrong_ga4_sec",
+		wrongSec := sent("/mp/collect?measurement_id=alpha&api_secret=wrong_ga4_sec",
 			map[string]string{"Content-Type": "application/json"}, `{"events":[{"name":"view"}]}`)
 		if got, _ := strictMatch(t, wrongSec, nil, nil, nil, ga4); got != nil {
 			t.Fatalf("strictMatch matched wrong api_secret: %s", got.Name)
 		}
 
 		// Changing non-redacted sibling query param must still miss.
-		wrongID := sent("/mp/collect?measurement_id=G-DIFF&api_secret=my_ga4_sec",
+		wrongID := sent("/mp/collect?measurement_id=beta&api_secret=my_ga4_sec",
 			map[string]string{"Content-Type": "application/json"}, `{"events":[{"name":"view"}]}`)
 		if got, _ := strictMatch(t, wrongID, nil, nil, nil, ga4); got != nil {
 			t.Fatalf("strictMatch matched wrong measurement_id: %s", got.Name)
 		}
 
 		// Dropping the redacted query param must still miss.
-		dropped := sent("/mp/collect?measurement_id=G-ABC123",
+		dropped := sent("/mp/collect?measurement_id=alpha",
 			map[string]string{"Content-Type": "application/json"}, `{"events":[{"name":"view"}]}`)
 		if got, _ := strictMatch(t, dropped, nil, nil, nil, ga4); got != nil {
 			t.Fatalf("strictMatch matched when redacted query param was dropped: %s", got.Name)
@@ -827,6 +827,7 @@ func TestRedactedURL_SigV4PresignedScopeInDefaultMode(t *testing.T) {
 			"&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host&X-Amz-Signature=" + liveSig
 		r := sent(u, ct, "")
 		r.method = "GET"
+		r.header.Set("Host", "s3.us-east-1.amazonaws.com")
 		return r
 	}
 

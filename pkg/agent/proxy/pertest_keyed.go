@@ -49,13 +49,29 @@ func (m *MockManager) rangePerTestMocksWithKeyIn(v *exactView, ix *integrations.
 			gapFrom, hasGap := windows.GapBefore(start)
 			keeps = func(mk *models.Mock) bool { return inRecordedWindow(mk, start, end, gapFrom, hasGap, windows) }
 		}
-		tree.rangeKeyed(ix, key, func(mk *models.Mock) bool { return !keeps(mk) || fn(mk) })
+		hideUnscoped := m.hidesUnscopedSpent()
+		tree.rangeKeyed(ix, key, func(mk *models.Mock) bool {
+			if !keeps(mk) || (hideUnscoped && m.isUnscopedSpent(mk.Name)) {
+				return true
+			}
+			return fn(mk)
+		})
 		return nil
 	}
 	if !v.rangeUnansweredWithKey(ix, key, fn) {
 		return nil
 	}
-	for _, mk := range v.keepPerTest(v.shownOf(tree, ""), m.exactFromStartup(v, "")) {
+	if ix != nil && !tierReadsWalk.Load() && (v.kept == nil || v.kept.cur.Load() == nil) {
+		staged := v.shownKeyed(tree, ix, key)
+		teardown := m.exactFromStartupKeyed(v, ix, key)
+		for _, mk := range v.keepPerTest(staged, teardown) {
+			if !fn(mk) {
+				return nil
+			}
+		}
+		return nil
+	}
+	for _, mk := range m.exactPerTestRestIn(v, "", tree, "") {
 		if under(mk) && !fn(mk) {
 			return nil
 		}

@@ -19,12 +19,13 @@ import (
 const (
 	orderSecret = "orgLIVEsecret88"
 	// orderFirst is the first test's recording: it redacted the key.
-	orderFirst     = "SELECT v FROM kv WHERE api_key = '" + closePh1 + "' AND org = 'acme'"
-	orderLiveFirst = "SELECT v FROM kv WHERE api_key = '" + closeSecret + "' AND org = 'acme'"
+	// Use a WRITE so retrying an answered call in exact mode produces a miss.
+	orderFirst     = "UPDATE kv SET v = 1 WHERE api_key = '" + closePh1 + "' AND org = 'acme'"
+	orderLiveFirst = "UPDATE kv SET v = 1 WHERE api_key = '" + closeSecret + "' AND org = 'acme'"
 	// orderSecond is the next test's: it redacted the org, which its call
 	// sends as orderSecret.
-	orderSecond     = "SELECT v FROM kv WHERE api_key = 'pub' AND org = '" + closePh2 + "'"
-	orderLiveSecond = "SELECT v FROM kv WHERE api_key = 'pub' AND org = '" + orderSecret + "'"
+	orderSecond     = "UPDATE kv SET v = 1 WHERE api_key = 'pub' AND org = '" + closePh2 + "'"
+	orderLiveSecond = "UPDATE kv SET v = 1 WHERE api_key = 'pub' AND org = '" + orderSecret + "'"
 )
 
 // orderMocks are the first test's recording, at s1, and the next test's, at

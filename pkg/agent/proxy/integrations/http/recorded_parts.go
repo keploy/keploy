@@ -15,6 +15,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/containerkey"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
 )
 
 // parsedRecordings holds each recording's parts (parseRecordedParts), by
@@ -140,13 +141,82 @@ func recordedParts(m *models.Mock) httpParts {
 	return p
 }
 
-// recordedBody is r's body as the parts read it: the recorded body's own
-// bytes, never a copy (parseRecordedParts).
-func recordedBody(r *models.HTTPReq) []byte {
-	if r.BodyUndecoded {
-		return []byte(r.BodyRaw)
+const maxDecodedRecordedBodyCacheEntries = 256
+
+type decodedBodyCacheKey struct {
+	req   *models.HTTPReq
+	limit int
+}
+
+type decodedBodyCacheVal struct {
+	rawLen int
+	enc    string
+	dec    []byte
+	ok     bool
+}
+
+var (
+	decodedRecordedBodyCache      sync.Map
+	decodedRecordedBodyCacheCount atomic.Int64
+)
+
+// decodedRecordedBodyBounded returns r's body bytes, decompressing r.BodyRaw
+// when BodyUndecoded is set and Content-Encoding names a supported compression
+// format, bounded by limit bytes and cached per *models.HTTPReq so repeated
+// candidate checks never re-decompress or inflate unbounded payloads.
+func decodedRecordedBodyBounded(r *models.HTTPReq, limit int) ([]byte, bool) {
+	if r == nil {
+		return nil, true
 	}
-	return unsafe.Slice(unsafe.StringData(r.Body), len(r.Body))
+	if !r.BodyUndecoded {
+		return unsafe.Slice(unsafe.StringData(r.Body), len(r.Body)), true
+	}
+	enc := headerValue(r.Header, "Content-Encoding")
+	if enc == "" || !pkg.IsSupportedContentEncoding(enc) {
+		return []byte(r.BodyRaw), true
+	}
+	if limit <= 0 {
+		limit = maxNoiseDetectBodyBytes
+	}
+	ck := decodedBodyCacheKey{req: r, limit: limit}
+	if v, ok := decodedRecordedBodyCache.Load(ck); ok {
+		entry := v.(decodedBodyCacheVal)
+		if entry.rawLen == len(r.BodyRaw) && entry.enc == enc {
+			return entry.dec, entry.ok
+		}
+	}
+	raw := []byte(r.BodyRaw)
+	dec, err := pkg.DecompressQuiet(zap.NewNop(), enc, raw, int64(limit))
+	resOK := err == nil
+	resBytes := dec
+	if !resOK {
+		resBytes = raw
+	}
+	if decodedRecordedBodyCacheCount.Load() < maxDecodedRecordedBodyCacheEntries {
+		if _, loaded := decodedRecordedBodyCache.LoadOrStore(ck, decodedBodyCacheVal{
+			rawLen: len(r.BodyRaw),
+			enc:    enc,
+			dec:    resBytes,
+			ok:     resOK,
+		}); !loaded {
+			decodedRecordedBodyCacheCount.Add(1)
+		}
+	}
+	return resBytes, resOK
+}
+
+// decodedRecordedBody returns r's body bytes using the bounded learn/compare
+// decompression cap (maxNoiseDetectBodyBytes) and per-request cache.
+func decodedRecordedBody(r *models.HTTPReq) ([]byte, bool) {
+	return decodedRecordedBodyBounded(r, maxNoiseDetectBodyBytes)
+}
+
+// recordedBody is r's body as the parts read it: the recorded body's own
+// bytes, never a copy (parseRecordedParts), or the bounded cached decompressed
+// bytes when a BodyUndecoded mock carries a supported Content-Encoding.
+func recordedBody(r *models.HTTPReq) []byte {
+	b, _ := decodedRecordedBody(r)
+	return b
 }
 
 // recordedStrictURL is the recorded request's path and query as the strict

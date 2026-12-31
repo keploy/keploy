@@ -305,3 +305,209 @@ func TestMySQLTwinOutsideActiveTestWindow_WindowedDifferential(t *testing.T) {
 		}
 	}
 }
+
+// TestMySQLOutsidePool_ExactPoolWindowAdmitsFirstOfShapeReadAndPrep verifies
+// that when ExactPoolWindow keeps outside-test MySQL mocks off-heap, a first-
+// of-its-shape COM_QUERY read or COM_STMT_EXECUTE admitted by EnsureWindowCohort
+// refreshes the pre-admit outside snapshot instead of missing on a stale snap.
+func TestMySQLOutsidePool_ExactPoolWindowAdmitsFirstOfShapeReadAndPrep(t *testing.T) {
+	base := time.Date(2026, 12, 26, 21, 34, 0, 0, time.UTC)
+	disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	defer func() { _ = disk.Close() }()
+	disk.SetIndexBudget(8 << 20)
+	disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+	const prepSQL = "SELECT value AS prep01 FROM own WHERE id=?"
+	bootMock := diffMock("boot-0", "c1", []mysql.Request{queryReq("SELECT value FROM own WHERE id=1")}, base, models.LifetimePerTest, "mocks")
+	prepMock := diffPrepareMock("prep-1", "c1", prepSQL, 1, base.Add(2*time.Second))
+	firstRead := diffMock("first-read-1", "c1", []mysql.Request{queryReq("SELECT value AS shape01 FROM own WHERE id=1910001")}, base.Add(3*time.Second), models.LifetimePerTest, "mocks")
+	execReq := executeReq(1, "1930001")
+	execReq.Message.(*mysql.StmtExecutePacket).NewParamsBindFlag = 1
+	execReq.SetStoredQuery(prepSQL)
+	firstPrep := diffMock("first-prep-1", "c1", []mysql.Request{execReq}, base.Add(4*time.Second), models.LifetimePerTest, "mocks")
+
+	for _, mk := range []*models.Mock{bootMock, prepMock, firstRead, firstPrep} {
+		if err := disk.Add(mk); err != nil {
+			t.Fatalf("disk.Add(%s): %v", mk.Name, err)
+		}
+	}
+	if err := disk.Flush(); err != nil {
+		t.Fatalf("disk.Flush: %v", err)
+	}
+	disk.Finalize()
+
+	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+	defer mm.Close()
+
+	pw, err := proxy.NewExactPoolWindow(disk, 32<<20, []string{"boot-0", "first-read-1", "first-prep-1"}, false, base.Add(time.Second), zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewExactPoolWindow: %v", err)
+	}
+	mm.SetExactPoolWindow(pw)
+	// Stage only boot + pinned PREPARE eagerly; first-read-1 and first-prep-1 stay off-heap.
+	mm.SetMocksWithWindow([]*models.Mock{bootMock, prepMock}, nil, models.BaseTime, base.Add(time.Hour))
+	mm.ServeExactPool(models.PoolKeyNone, []string{"boot-0", "first-read-1", "first-prep-1"})
+
+	ctx := context.WithValue(context.Background(), models.ClientConnectionIDKey, "c1")
+	dctx := &wire.DecodeContext{
+		PreparedStatements: map[uint32]*mysql.StmtPrepareOkPacket{1: {StatementID: 1}},
+		StmtIDToQuery:      map[uint32]string{1: prepSQL},
+		NextStmtID:         2,
+	}
+
+	// Prime the outside snapshot before EnsureWindowCohort has seen shape01/prep01.
+	_, _, _, _ = replayer.MatchCommandForTest(ctx, zap.NewNop(), queryReq("SELECT value FROM own WHERE id=1"), mm, dctx, nil, false)
+
+	// First-of-shape COM_QUERY read must be admitted and matched on the very first call.
+	rResp, rOk, rMiss, rErr := replayer.MatchCommandForTest(ctx, zap.NewNop(), queryReq("SELECT value AS shape01 FROM own WHERE id=1910001"), mm, dctx, nil, false)
+	if rErr != nil || !rOk || rResp == nil || rResp.Payload != "first-read-1" {
+		t.Fatalf("first-of-shape read: ok=%v resp=%v miss=%q err=%v, want first-read-1", rOk, rResp, rMiss, rErr)
+	}
+
+	// First-of-shape COM_STMT_EXECUTE must be admitted and matched on the very first call.
+	pResp, pOk, pMiss, pErr := replayer.MatchCommandForTest(ctx, zap.NewNop(), executeReq(1, "1930001"), mm, dctx, nil, false)
+	if pErr != nil || !pOk || pResp == nil || pResp.Payload != "first-prep-1" {
+		t.Fatalf("first-of-shape prep exec: ok=%v resp=%v miss=%q err=%v, want first-prep-1", pOk, pResp, pMiss, pErr)
+	}
+}
+
+// TestMySQLDiskRangePinnedKind_SkipsKeyPagedQueries verifies that
+// DiskMocks.RangePinnedKind and MockManager.RangeRecordedSetPinned visit every
+// pinned MySQL mock (HandshakeResponse41, StmtPrepare) while skipping all
+// off-heap COM_QUERY mocks with zero query decodes.
+func TestMySQLDiskRangePinnedKind_SkipsKeyPagedQueries(t *testing.T) {
+	base := time.Date(2026, 12, 26, 21, 40, 0, 0, time.UTC)
+	disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	defer func() { _ = disk.Close() }()
+	disk.SetIndexBudget(8 << 20)
+	disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+	hsMock := &models.Mock{
+		Version: models.GetVersion(),
+		Name:    "hs-1",
+		Kind:    models.MySQL,
+		Spec: models.MockSpec{
+			Metadata: map[string]string{"connID": "c1", "type": "config"},
+			MySQLRequests: []mysql.Request{{
+				Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 1, SequenceID: 1}, Type: "HANDSHAKE_RESPONSE_41"},
+				Message: &mysql.HandshakeResponse41Packet{Username: "appuser", Database: "shop"},
+			}},
+			ReqTimestampMock: base,
+			ResTimestampMock: base.Add(time.Millisecond),
+		},
+		TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeConnection},
+	}
+	prepMock := diffPrepareMock("prep-pinned", "c1", "SELECT value FROM own WHERE id=?", 7, base.Add(2*time.Millisecond))
+	if err := disk.Add(hsMock); err != nil {
+		t.Fatalf("disk.Add(hs): %v", err)
+	}
+	if err := disk.Add(prepMock); err != nil {
+		t.Fatalf("disk.Add(prep): %v", err)
+	}
+	const nQueries = 200
+	for i := 0; i < nQueries; i++ {
+		q := diffMock(
+			fmt.Sprintf("q-%04d", i), "c1",
+			[]mysql.Request{queryReq(fmt.Sprintf("SELECT value FROM own WHERE id=%d", 2000000+i))},
+			base.Add(time.Duration(i+10)*time.Millisecond), models.LifetimePerTest, "mocks",
+		)
+		if err := disk.Add(q); err != nil {
+			t.Fatalf("disk.Add(q-%d): %v", i, err)
+		}
+	}
+	if err := disk.Flush(); err != nil {
+		t.Fatalf("disk.Flush: %v", err)
+	}
+	disk.Finalize()
+
+	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+	defer mm.Close()
+	mm.SetRecordedOfKind(disk.RangeKind)
+	mm.SetRecordedOfKindPinned(disk.RangePinnedKind)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
+
+	loadsBefore := disk.DiskLoads()
+	var visited []string
+	whole, rErr := integrations.RangeRecordedSetPinned(mm, models.MySQL, func(name string, load func() (*models.Mock, error)) bool {
+		m, lErr := load()
+		if lErr != nil || m == nil {
+			t.Fatalf("load(%s): %v", name, lErr)
+		}
+		visited = append(visited, m.Name)
+		return true
+	})
+	if rErr != nil || !whole {
+		t.Fatalf("RangeRecordedSetPinned: whole=%v err=%v", whole, rErr)
+	}
+	if len(visited) != 2 {
+		t.Fatalf("visited %d pinned mocks (%v), want exactly 2 (hs-1, prep-pinned)", len(visited), visited)
+	}
+	if loads := disk.DiskLoads() - loadsBefore; loads > 2 {
+		t.Fatalf("expected <=2 disk loads for pinned-only range, got %d", loads)
+	}
+}
+
+// TestMySQLOutsidePool_ExactQueryFastPathSkipsGiantStreaming verifies that when
+// a MySQL query's masked shape (QM\x00) is a deferred giant cohort (>4096) but
+// its exact query cohort (Q\x00) is resident (<=4096), exact-statement lookups
+// settle via outsideKeyedPass with ZERO giant-cohort disk streaming.
+func TestMySQLOutsidePool_ExactQueryFastPathSkipsGiantStreaming(t *testing.T) {
+	base := time.Date(2026, 12, 26, 21, 45, 0, 0, time.UTC)
+	disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	defer func() { _ = disk.Close() }()
+	disk.SetIndexBudget(16 << 20)
+	disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+	const total = 4120
+	poolNames := make([]string, 0, total)
+	for i := 0; i < total; i++ {
+		nm := fmt.Sprintf("giant-q-%05d", i)
+		q := diffMock(
+			nm, "c1",
+			[]mysql.Request{queryReq(fmt.Sprintf("SELECT value FROM own WHERE id=%d", 2000000+i))},
+			base.Add(time.Duration(i+1)*time.Millisecond), models.LifetimePerTest, "mocks",
+		)
+		if err := disk.Add(q); err != nil {
+			t.Fatalf("disk.Add(%s): %v", nm, err)
+		}
+		poolNames = append(poolNames, nm)
+	}
+	if err := disk.Flush(); err != nil {
+		t.Fatalf("disk.Flush: %v", err)
+	}
+	disk.Finalize()
+
+	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+	defer mm.Close()
+	mm.SetRecordedOfKind(disk.RangeKind)
+	mm.SetRecordedOfKindPinned(disk.RangePinnedKind)
+	pw, err := proxy.NewExactPoolWindow(disk, 32<<20, poolNames, false, base, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewExactPoolWindow: %v", err)
+	}
+	mm.SetExactPoolWindow(pw)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
+	mm.ServeExactPool(models.PoolKeyNone, poolNames)
+
+	ctx := context.WithValue(context.Background(), models.ClientConnectionIDKey, "c1")
+	dctx := &wire.DecodeContext{PreparedStatements: map[uint32]*mysql.StmtPrepareOkPacket{}, NextStmtID: 1}
+
+	loadsBefore := disk.DiskLoads()
+	resp, ok, miss, mErr := replayer.MatchCommandForTest(ctx, zap.NewNop(), queryReq("SELECT value FROM own WHERE id=2002500"), mm, dctx, nil, false)
+	if mErr != nil || !ok || resp == nil || resp.Payload != "giant-q-02500" {
+		t.Fatalf("exact giant query: ok=%v resp=%v miss=%q err=%v, want giant-q-02500", ok, resp, miss, mErr)
+	}
+	// Exact Q\x00 cohort has 1 mock; must NOT stream the 4,120-mock QM\x00 giant cohort!
+	if loads := disk.DiskLoads() - loadsBefore; loads > 16 {
+		t.Fatalf("expected O(1) exact-key disk loads (<=16), got %d (giant QM cohort streamed unnecessarily)", loads)
+	}
+}

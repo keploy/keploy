@@ -2599,3 +2599,207 @@ func TestRunTestSetLeavesATestWithAnUnattributedCarryOverAsRecorded(t *testing.T
 		}
 	}
 }
+
+// A passing test whose drain catches only an idle worker-scope mock (such as a
+// Kafka consumer's empty Fetch poll declared via models.RegisterIdleAnswer and
+// recorded after the last test ended) must still count as having consumed
+// nothing of its own, so a replay without mappings.yaml writes the file instead
+// of holding it for passingTestsWithNoEntry. A non-idle out-of-window mock
+// (such as an after-response audit insert) keeps the old hold behavior.
+func TestWorkerScopeMockInTestDrainDoesNotHoldMappings(t *testing.T) {
+	t.Run("idle_worker_poll_writes_mappings", func(t *testing.T) {
+		t.Setenv("KEPLOY_PROVEN", "")
+		t.Cleanup(models.RegisterIdleAnswer(models.KAFKA, func(m *models.Mock) bool {
+			return m != nil && m.Name == "idle-poll-after"
+		}))
+		core, logs := observer.New(zap.InfoLevel)
+		h := newMappingRunHarness(t, 2)
+		pinWindows(h)
+		h.replayer.logger = zap.New(core)
+		m1 := &models.Mock{
+			Version: models.GetVersion(), Name: "mock-1", Kind: models.Mongo,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks"},
+				ReqTimestampMock: attrAt(1010),
+				ResTimestampMock: attrAt(1020),
+			},
+		}
+		mIdle := &models.Mock{
+			Version: models.GetVersion(), Name: "idle-poll-after", Kind: models.KAFKA,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks"},
+				ReqTimestampMock: attrAt(2500),
+				ResTimestampMock: attrAt(2510),
+			},
+		}
+		h.mocks.filtered = []*models.Mock{m1, mIdle}
+		db := mappingFile(t, h, nil)
+		idleState := mongoAt("idle-poll-after", 2500)
+		idleState.Kind = models.KAFKA
+		h.replayer.hookImpl = prHooks{consumedFor: drainedByWindow(h, map[string][]models.MockState{
+			"test-1": {mongoAt("mock-1", 1010)},
+			"test-2": {idleState},
+		})}
+		_ = h.run(t)
+
+		got := entriesOnDisk(t, db)
+		if got == nil {
+			t.Fatalf("mappings.yaml was not written; logs=%+v", logs.FilterMessage("not writing mappings.yaml").All())
+		}
+		want := map[string][]string{"test-1": {"mock-1"}, "test-2": {}}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("mappings.yaml = %v; want %v", got, want)
+		}
+		if held := logs.FilterMessage("not writing mappings.yaml").All(); len(held) != 0 {
+			t.Fatalf("unexpected not writing mappings.yaml log: %+v", held)
+		}
+	})
+
+	t.Run("non_idle_worker_mock_still_holds_mappings", func(t *testing.T) {
+		t.Setenv("KEPLOY_PROVEN", "")
+		core, logs := observer.New(zap.InfoLevel)
+		h := newMappingRunHarness(t, 2)
+		pinWindows(h)
+		h.replayer.logger = zap.New(core)
+		m1 := &models.Mock{
+			Version: models.GetVersion(), Name: "mock-1", Kind: models.Mongo,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks"},
+				ReqTimestampMock: attrAt(1010),
+				ResTimestampMock: attrAt(1020),
+			},
+		}
+		mAudit := &models.Mock{
+			Version: models.GetVersion(), Name: "audit-after", Kind: models.Mongo,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks"},
+				ReqTimestampMock: attrAt(2500),
+				ResTimestampMock: attrAt(2510),
+			},
+		}
+		h.mocks.filtered = []*models.Mock{m1, mAudit}
+		db := mappingFile(t, h, nil)
+		h.replayer.hookImpl = prHooks{consumedFor: drainedByWindow(h, map[string][]models.MockState{
+			"test-1": {mongoAt("mock-1", 1010)},
+			"test-2": {mongoAt("audit-after", 2500)},
+		})}
+		_ = h.run(t)
+
+		if got := entriesOnDisk(t, db); got != nil {
+			t.Fatalf("expected mappings.yaml to be held for non-idle after-window mock, got %v", got)
+		}
+		if held := logs.FilterMessage("not writing mappings.yaml").All(); len(held) != 1 {
+			t.Fatalf("want 1 not writing mappings.yaml log, got %+v", held)
+		}
+	})
+}
+
+// A start-up mock (recorded before test-1) is placed in exactPlan.worker when
+// the store holds the real recording. When test-1's drain catches it, it must
+// still be attributed to mapping.Startup so cloud replays keep it.
+func TestBootMockInTestDrainListedInStartupWithRealWorkerScope(t *testing.T) {
+	t.Setenv("KEPLOY_PROVEN", "")
+	h := newMappingRunHarness(t, 2)
+	pinWindows(h)
+	mBoot := &models.Mock{
+		Version: models.GetVersion(), Name: "boot-find", Kind: models.Mongo,
+		Spec: models.MockSpec{
+			Metadata:         map[string]string{"type": "mocks"},
+			ReqTimestampMock: attrAt(500),
+			ResTimestampMock: attrAt(510),
+		},
+	}
+	m1 := &models.Mock{
+		Version: models.GetVersion(), Name: "mock-1", Kind: models.Mongo,
+		Spec: models.MockSpec{
+			Metadata:         map[string]string{"type": "mocks"},
+			ReqTimestampMock: attrAt(1010),
+			ResTimestampMock: attrAt(1020),
+		},
+	}
+	m2 := &models.Mock{
+		Version: models.GetVersion(), Name: "mock-2", Kind: models.Mongo,
+		Spec: models.MockSpec{
+			Metadata:         map[string]string{"type": "mocks"},
+			ReqTimestampMock: attrAt(2010),
+			ResTimestampMock: attrAt(2020),
+		},
+	}
+	h.mocks.filtered = []*models.Mock{mBoot, m1, m2}
+	db := mappingFile(t, h, nil)
+	h.replayer.hookImpl = prHooks{consumedFor: drainedByWindow(h, map[string][]models.MockState{
+		"test-1": {mongoAt("mock-1", 1010), mongoAt("boot-find", 500)},
+		"test-2": {mongoAt("mock-2", 2010)},
+	})}
+	if status := h.run(t); status != models.TestSetStatusPassed {
+		t.Fatalf("status = %q, want PASSED", status)
+	}
+	if h.replayer.exact == nil || !h.replayer.exact.isWorker("boot-find") {
+		t.Fatalf("precondition failed: expected boot-find in exactPlan.worker")
+	}
+	section, err := db.GetStartup(context.Background(), "test-set-0")
+	if err != nil {
+		t.Fatalf("GetStartup: %v", err)
+	}
+	startup := (&models.Mapping{Startup: section}).StartupMockNames()
+	if !slices.Contains(startup, "boot-find") {
+		t.Fatalf("startup section = %v; want boot-find", startup)
+	}
+	got := entriesOnDisk(t, db)
+	want := map[string][]string{"test-1": {"mock-1"}, "test-2": {"mock-2"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("mappings.yaml = %v; want %v", got, want)
+	}
+}
+
+// A flagged carry-over mock recorded in the gap after test-1 is placed in
+// exactPlan.worker when the store holds the real recording. When test-2's drain
+// catches it, it must still be attributed to test-1's entry in mappings.yaml.
+func TestFlaggedGapMockInLaterTestDrainAttributedToOwnerWithRealWorkerScope(t *testing.T) {
+	t.Setenv("KEPLOY_PROVEN", "")
+	h := newMappingRunHarness(t, 2)
+	pinWindows(h)
+	m1 := &models.Mock{
+		Version: models.GetVersion(), Name: "mock-1", Kind: models.Mongo,
+		Spec: models.MockSpec{
+			Metadata:         map[string]string{"type": "mocks"},
+			ReqTimestampMock: attrAt(1010),
+			ResTimestampMock: attrAt(1020),
+		},
+	}
+	mGap := &models.Mock{
+		Version: models.GetVersion(), Name: "gap-carry", Kind: models.Mongo,
+		Spec: models.MockSpec{
+			Metadata:         map[string]string{"type": "mocks"},
+			ReqTimestampMock: attrAt(1500),
+			ResTimestampMock: attrAt(1510),
+		},
+	}
+	m2 := &models.Mock{
+		Version: models.GetVersion(), Name: "mock-2", Kind: models.Mongo,
+		Spec: models.MockSpec{
+			Metadata:         map[string]string{"type": "mocks"},
+			ReqTimestampMock: attrAt(2010),
+			ResTimestampMock: attrAt(2020),
+		},
+	}
+	h.mocks.filtered = []*models.Mock{m1, mGap, m2}
+	db := mappingFile(t, h, nil)
+	gapState := mongoAt("gap-carry", 1500)
+	gapState.CarryOver = true
+	h.replayer.hookImpl = prHooks{consumedFor: drainedByWindow(h, map[string][]models.MockState{
+		"test-1": {mongoAt("mock-1", 1010)},
+		"test-2": {mongoAt("mock-2", 2010), gapState},
+	})}
+	if status := h.run(t); status != models.TestSetStatusPassed {
+		t.Fatalf("status = %q, want PASSED", status)
+	}
+	if h.replayer.exact == nil || !h.replayer.exact.isWorker("gap-carry") {
+		t.Fatalf("precondition failed: expected gap-carry in exactPlan.worker")
+	}
+	got := entriesOnDisk(t, db)
+	want := map[string][]string{"test-1": {"mock-1", "gap-carry"}, "test-2": {"mock-2"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("mappings.yaml = %v; want %v", got, want)
+	}
+}

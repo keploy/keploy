@@ -43,7 +43,7 @@ func StatefulSequenceKey(m *Mock) (string, bool) {
 		return "", false
 	}
 	if d := m.onDisk; d != nil {
-		if !d.hasHTTPSequence {
+		if d.httpCall == nil || !d.httpCall.hasSequence {
 			return "", false
 		}
 	} else if m.Spec.HTTPReq == nil {
@@ -125,7 +125,10 @@ func forgetHTTPSeqKey(k httpSeqCleanupKey) {
 // one: from its payload when in memory, else what LeavePayloadOnDisk kept.
 func httpRequestSequenceKey(m *Mock) string {
 	if d := m.onDisk; d != nil {
-		return d.httpSequence
+		if hc := d.httpCall; hc != nil {
+			return hc.sequence
+		}
+		return ""
 	}
 	if m.Pooled() {
 		r := m.Spec.HTTPReq
@@ -188,4 +191,11 @@ func HTTPSequenceKey(method, url, body string) string {
 // per-test sequence's.
 func IsPerTestSequenceKey(key string) bool {
 	return strings.HasPrefix(key, perTestSequencePrefix)
+}
+
+// PerTestServedKey prefixes key with perTestSequencePrefix so
+// MockManager.resetPerTestCursors drops per-test served marks when a test is
+// staged again (preventing test reruns from starting mid-sequence).
+func PerTestServedKey(key string) string {
+	return perTestSequencePrefix + key
 }

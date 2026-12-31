@@ -33,16 +33,20 @@ type payloadSource struct {
 	// info is the file the mocks were read from, told apart from a file put
 	// in its place since by os.SameFile.
 	info        os.FileInfo
-	mutate      atomic.Pointer[models.PayloadMutator]
-	batchMutate atomic.Pointer[models.BatchPayloadMutator]
-	opens       atomic.Int64 // number of os.Open calls performed (diagnostics/tests)
+	mutate        atomic.Pointer[models.PayloadMutator]
+	batchMutate   atomic.Pointer[models.BatchPayloadMutator]
+	batchPrefetch atomic.Pointer[models.PayloadBatchPrefetcher]
+	opens         atomic.Int64 // number of os.Open calls performed (diagnostics/tests)
 }
 
 var (
-	_ models.PayloadSource             = (*payloadSource)(nil)
-	_ models.DocumentSource            = (*payloadSource)(nil)
-	_ models.BatchPayloadSource        = (*payloadSource)(nil)
-	_ models.BatchPayloadMutatorSource = (*payloadSource)(nil)
+	_ models.PayloadSource              = (*payloadSource)(nil)
+	_ models.DocumentSource             = (*payloadSource)(nil)
+	_ models.BatchPayloadSource         = (*payloadSource)(nil)
+	_ models.StreamPayloadSource        = (*payloadSource)(nil)
+	_ models.RawPayloadStreamSource     = (*payloadSource)(nil)
+	_ models.BatchPayloadMutatorSource  = (*payloadSource)(nil)
+	_ models.BatchPayloadPrefetchSource = (*payloadSource)(nil)
 )
 
 func newPayloadSource(reader *yaml.MockReader) (*payloadSource, error) {
@@ -70,6 +74,17 @@ func (s *payloadSource) SetBatchPayloadMutator(mutate models.BatchPayloadMutator
 
 func (s *payloadSource) BatchPayloadMutator() models.BatchPayloadMutator {
 	if p := s.batchMutate.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+func (s *payloadSource) SetBatchPayloadPrefetcher(prefetch models.PayloadBatchPrefetcher) {
+	s.batchPrefetch.Store(&prefetch)
+}
+
+func (s *payloadSource) BatchPayloadPrefetcher() models.PayloadBatchPrefetcher {
+	if p := s.batchPrefetch.Load(); p != nil {
 		return *p
 	}
 	return nil
@@ -239,4 +254,148 @@ func (s *payloadSource) LoadPayloadBatch(ctx context.Context, ats []models.Paylo
 		out[i] = m
 	}
 	return out, nil
+}
+
+// maxKeptScratchBytes caps the reused read buffer in StreamPayloads so one
+// outlier multi-MiB document does not pin a large slice across subsequent
+// small mocks in the same batch.
+const maxKeptScratchBytes = 1 << 20
+
+// StreamRawPayloads opens the backing file once and streams each document's
+// raw bytes via a reused scratch buffer, decoding only when yield calls decode.
+func (s *payloadSource) StreamRawPayloads(ctx context.Context, ats []models.PayloadAt, yield func(idx int, raw []byte, decode func() (*models.Mock, error)) error) error {
+	if len(ats) == 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f, err := s.openVerified(ats[0].Name)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+
+	var scratch []byte
+	for i, at := range ats {
+		if i&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		if at.Length < 0 {
+			return fmt.Errorf("failed to read back mock %q from the mock file %s: negative length %d", at.Name, s.path, at.Length)
+		}
+		if cap(scratch) < at.Length {
+			scratch = make([]byte, at.Length)
+		}
+		data := scratch[:at.Length]
+		if n, err := f.ReadAt(data, at.Offset); n != at.Length {
+			if err == nil || errors.Is(err, io.EOF) {
+				err = io.ErrUnexpectedEOF
+			}
+			return fmt.Errorf("failed to read back mock %q from the mock file %s: %w", at.Name, s.path, err)
+		}
+		atCopy := at
+		dataCopy := data
+		err := yield(i, dataCopy, func() (*models.Mock, error) {
+			return s.decodeDoc(dataCopy, atCopy)
+		})
+		if cap(scratch) > maxKeptScratchBytes {
+			scratch = nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// StreamPayloads opens the backing file once (one os.Open, f.Stat, SameFile
+// check, and f.Close) and decodes ats in order, yielding chunks bounded by
+// maxChunkBytes (<= 0 yields one mock at a time). Callers must not retain the
+// yielded slice across invocations.
+func (s *payloadSource) StreamPayloads(ctx context.Context, ats []models.PayloadAt, maxChunkBytes int, yield func(startIdx int, loaded []*models.Mock) error) error {
+	if len(ats) == 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f, err := s.openVerified(ats[0].Name)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+
+	var scratch []byte
+	decodeOne := func(at models.PayloadAt) (*models.Mock, error) {
+		m, err := s.readAndDecodeAt(f, at, &scratch)
+		if cap(scratch) > maxKeptScratchBytes {
+			scratch = nil
+		}
+		return m, err
+	}
+
+	if maxChunkBytes <= 0 {
+		var single [1]*models.Mock
+		for i, at := range ats {
+			if i&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			m, err := decodeOne(at)
+			if err != nil {
+				return err
+			}
+			single[0] = m
+			err = yield(i, single[:])
+			single[0] = nil
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	var buf []*models.Mock
+	for pos := 0; pos < len(ats); {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		end := pos + 1
+		bytes := ats[pos].Length
+		for end < len(ats) && bytes+ats[end].Length <= maxChunkBytes {
+			bytes += ats[end].Length
+			end++
+		}
+		n := end - pos
+		if cap(buf) < n {
+			buf = make([]*models.Mock, n)
+		} else {
+			buf = buf[:n]
+		}
+		for j := 0; j < n; j++ {
+			if j&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					clear(buf)
+					return err
+				}
+			}
+			m, err := decodeOne(ats[pos+j])
+			if err != nil {
+				clear(buf)
+				return err
+			}
+			buf[j] = m
+		}
+		err := yield(pos, buf)
+		clear(buf)
+		if err != nil {
+			return err
+		}
+		pos = end
+	}
+	return nil
 }

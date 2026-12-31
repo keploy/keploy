@@ -24,12 +24,13 @@ const (
 	closePh1    = "xq7Lm2Pw9Rt4Zk"
 	closePh2    = "Vb3Nc8Qd1Ws6Jh"
 	// closeFirst is the earlier session's recording: it redacted the key.
-	closeFirst = "SELECT v FROM kv WHERE api_key = '" + closePh1 + "' AND org = 'acme'"
+	// Use a WRITE so retrying an answered call in exact mode produces a miss.
+	closeFirst = "UPDATE kv SET v = 1 WHERE api_key = '" + closePh1 + "' AND org = 'acme'"
 	// closeSecond is the later session's: it redacted the org, and kept
 	// the key the call sent.
-	closeSecond    = "SELECT v FROM kv WHERE api_key = '" + closeSecret + "' AND org = '" + closePh2 + "'"
-	closeLiveFirst = "SELECT v FROM kv WHERE api_key = '" + closeSecret + "' AND org = 'acme'"
-	closeLive      = "SELECT v FROM kv WHERE api_key = '" + closeSecret + "' AND org = 'globex'"
+	closeSecond    = "UPDATE kv SET v = 1 WHERE api_key = '" + closeSecret + "' AND org = '" + closePh2 + "'"
+	closeLiveFirst = "UPDATE kv SET v = 1 WHERE api_key = '" + closeSecret + "' AND org = 'acme'"
+	closeLive      = "UPDATE kv SET v = 1 WHERE api_key = '" + closeSecret + "' AND org = 'globex'"
 )
 
 // closeMocks are the earlier and the later session's recordings, both at at.

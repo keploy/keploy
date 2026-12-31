@@ -2,6 +2,8 @@ package util
 
 import (
 	"fmt"
+	"regexp"
+	"sync"
 	"sync/atomic"
 	"testing"
 )
@@ -50,7 +52,9 @@ func TestIsNoisyWithinCompilesAPatternOnce(t *testing.T) {
 	run := withinRun.Add(1)
 	patterns := make([]string, n)
 	for i := range patterns {
-		patterns[i] = fmt.Sprintf("^REDACTED_once%d_%d$", run, i)
+		// Use a real regex character class so this exercises the unanchored
+		// regex cache (anchored literals bypass regexp compilation completely).
+		patterns[i] = fmt.Sprintf("^REDACTED_once%d_%d[0-9]?$", run, i)
 	}
 	compiles := UnanchoredCompiles()
 	for checker := 0; checker < 3; checker++ {
@@ -63,6 +67,71 @@ func TestIsNoisyWithinCompilesAPatternOnce(t *testing.T) {
 	}
 	if got := UnanchoredCompiles() - compiles; got != n {
 		t.Errorf("%d patterns read by 3 checkers were compiled without their anchors %d times, want %d", n, got, n)
+	}
+}
+
+func TestNoiseChecker_AnchoredLiterals_9072PatternsTwice_ZeroCompiles(t *testing.T) {
+	// Equivalence check against regexp.Compile on tricky metacharacters and emails.
+	cases := []struct {
+		raw   string
+		other string
+	}{
+		{"fake-user-0001@mask.invalid", "fake-user-0002@mask.invalid"},
+		{"a+b*c?d(e)|[f]{g}^h$i\\j.k", "a+b*c?d(e)|[f]{g}^h$i\\jXk"},
+		{"+91-98450-24538", "+91-98450-24539"},
+		{"simple_token", "other_token"},
+	}
+	for _, tc := range cases {
+		pat := "^" + regexp.QuoteMeta(tc.raw) + "$"
+		nc := NewNoiseChecker([]string{pat})
+		if !nc.IsNoisy(tc.raw) || nc.IsNoisy(tc.other) || nc.IsNoisy("x"+tc.raw) || nc.IsNoisy(tc.raw+"\n") {
+			t.Fatalf("IsNoisy mismatch for %q", tc.raw)
+		}
+		if !nc.IsNoisyWithin("prefix "+tc.raw+" suffix") || nc.IsNoisyWithin("prefix "+tc.other+" suffix") {
+			t.Fatalf("IsNoisyWithin mismatch for %q", tc.raw)
+		}
+	}
+
+	const n = 9072
+	pats := make([]string, n)
+	vals := make([]string, n)
+	for i := 0; i < n; i++ {
+		v := fmt.Sprintf("fake-user-%05d@mask.invalid", i)
+		vals[i] = v
+		pats[i] = "^" + regexp.QuoteMeta(v) + "$"
+	}
+	beforeNoise := NoiseCompiles()
+	beforeUnanch := UnanchoredCompiles()
+	walk := func() {
+		for i := 0; i < n; i++ {
+			nc := NewNoiseChecker([]string{pats[i]})
+			if !nc.IsNoisy(vals[i]) || !nc.IsNoisyWithin("email="+vals[i]+";") {
+				t.Fatalf("pattern %d did not match", i)
+			}
+		}
+	}
+	walk()
+	walk()
+	var wg sync.WaitGroup
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func(off int) {
+			defer wg.Done()
+			for i := off; i < n; i += 16 {
+				nc := NewNoiseChecker([]string{pats[i]})
+				if !nc.IsNoisy(vals[i]) {
+					t.Errorf("concurrent pattern %d did not match", i)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	if got := NoiseCompiles() - beforeNoise; got != 0 {
+		t.Fatalf("9072 anchored-literal patterns walked twice compiled %d regexes, want 0", got)
+	}
+	if got := UnanchoredCompiles() - beforeUnanch; got != 0 {
+		t.Fatalf("9072 anchored-literal patterns walked twice compiled %d unanchored regexes, want 0", got)
 	}
 }
 

@@ -895,15 +895,14 @@ func TestFullRoundComparesARecordingWithVariablesUnderTheReplaysNoise(t *testing
 		path, body    string
 		headers       []string
 	}{{
-		name:   "a traceparent, a flaky header",
-		noised: models.OutgoingOptions{},
-		plain:  models.OutgoingOptions{DisableAutoHeaderNoise: true},
+		name:   "keploy.yml's request header noise",
+		noised: models.OutgoingOptions{NoiseConfig: map[string]map[string][]string{"header": {"x-custom-trace": {}}}},
+		plain:  models.OutgoingOptions{},
 		recorded: func() *varDb {
-			return charge("/charge", `{"key":"k-1"}`, map[string]string{"Traceparent": "00-11111111111111111111111111111111-2222222222222222-01"})
+			return charge("/charge", `{"key":"k-1"}`, map[string]string{"X-Custom-Trace": "trace-1"})
 		},
-		path:    "/charge",
-		body:    `{"key":"x-1"}`,
-		headers: []string{"Traceparent: 00-33333333333333333333333333333333-4444444444444444-01"},
+		path: "/charge",
+		body: `{"key":"x-1"}`,
 	}, {
 		name:     "keploy.yml's request body noise",
 		noised:   models.OutgoingOptions{NoiseConfig: map[string]map[string][]string{"requestbody": {"nonce": {}}}},

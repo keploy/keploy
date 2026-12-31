@@ -198,15 +198,20 @@ func TestVariables_APathVariableTheClientEncodedIsAnswered(t *testing.T) {
 	}
 }
 
-// The variable pass compares the destination too: a recording with
-// variables made for one host answers no call to another.
+// Under the host-first rule, the variable pass ranks same-host recordings first
+// and falls back to another host's recording when no same-host recording exists.
 func TestVariables_ARecordingWithVariablesIsItsHostsOnly(t *testing.T) {
 	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	onStore := at(varMock("on-store", "POST", "http://store/orders", `{"id":"ord-rec"}`, 201, `{"id":"ord-rec"}`,
 		models.MockVariables{"orderId": bindV("ord-rec", "body.id", "body.id")}), 1)
-	if ok, stub, _ := matchVar(t, h, &varDb{perTest: []*models.Mock{onStore}}, liveReq("POST", "http://other/orders", `{"id":"ord-live"}`)); ok {
-		t.Fatalf("a call to host other was answered with %s, recorded for host store", stub.Name)
+	onOther := at(varMock("on-other", "POST", "http://other/orders", `{"id":"ord-rec"}`, 201, `{"id":"ord-rec"}`,
+		models.MockVariables{"orderId": bindV("ord-rec", "body.id", "body.id")}), 2)
+	if ok, stub, diag := matchVar(t, h, &varDb{perTest: []*models.Mock{onStore, onOther}}, liveReq("POST", "http://other/orders", `{"id":"ord-live"}`)); !ok || stub.Name != "on-other" {
+		t.Fatalf("same-host ranking: ok=%v stub=%v diag=%+v; want on-other", ok, stub, diag)
+	}
+	if ok, stub, diag := matchVar(t, h, &varDb{perTest: []*models.Mock{onStore}}, liveReq("POST", "http://other/orders", `{"id":"ord-live"}`)); !ok || stub.Name != "on-store" {
+		t.Fatalf("fallback to another host when same-host absent: ok=%v stub=%v diag=%+v; want on-store", ok, stub, diag)
 	}
 	if ok, _, diag := matchVar(t, h, &varDb{perTest: []*models.Mock{onStore}}, liveReq("POST", "http://store/orders", `{"id":"ord-live"}`)); !ok {
 		t.Fatalf("a call to host store was not answered: %+v", diag)

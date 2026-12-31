@@ -116,3 +116,13 @@ func HoldAllButOneHeavyTurnForWindowTest() (release func(), heavyThreshold int) 
 func HeavyTurnsInUseForWindowTest() int {
 	return len(heavyTurns())
 }
+
+// SetHTTPNarrowProbeDisabledForTest toggles the app-start narrow-key fast probe
+// for differential parity tests (probe ON vs probe OFF) and returns a restore
+// function.
+func SetHTTPNarrowProbeDisabledForTest(disabled bool) func() {
+	prev := httpNarrowProbeDisabled.Swap(disabled)
+	return func() {
+		httpNarrowProbeDisabled.Store(prev)
+	}
+}

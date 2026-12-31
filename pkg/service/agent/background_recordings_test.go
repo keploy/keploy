@@ -311,3 +311,58 @@ func TestBackgroundRecordingsOf_PreservesAllExplicitRecordingsOver32MiB(t *testi
 		t.Fatalf("retained %d explicit background recordings out of %d; declared recordings must never be dropped", len(recs), len(names))
 	}
 }
+
+// TestSeedBackgroundRecordings_ExplicitPlusCappedDerived verifies that when a
+// set sends explicit file BackgroundMocks alongside DeriveBackgroundFromWindows
+// (e.g. a source: keploy test mapping with hand-added worker: entries), the
+// explicit entries are retained and the derived outside-window entries are
+// strictly capped by derivedBgMaxEntries (512) and derivedBgMaxBytes (8 MiB).
+func TestSeedBackgroundRecordings_ExplicitPlusCappedDerived(t *testing.T) {
+	explicitBg := bgMock("explicit-file-worker", models.HTTP2, 2, 2)
+	mocks := []*models.Mock{explicitBg}
+	for i := 0; i < derivedBgMaxEntries+150; i++ {
+		m := bgMock(fmt.Sprintf("outside-poll-%04d", i), models.HTTP2, 6+i, 6+i)
+		m.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
+		m.Spec.HTTP2Req = &models.HTTP2Req{
+			Headers: map[string]string{
+				":method": "GET",
+				":path":   fmt.Sprintf("/poll/%d", i),
+			},
+		}
+		mocks = append(mocks, m)
+	}
+
+	p := &backgroundProxy{}
+	a := &Agent{logger: zap.NewNop(), Proxy: p}
+	params := models.MockFilterParams{
+		AfterTime:                   models.BaseTime,
+		BeforeTime:                  time.Now(),
+		BackgroundMocks:             []string{"explicit-file-worker"},
+		DeriveBackgroundFromWindows: true,
+		AppendDerivedBackground:     true,
+		RecordedWindows: []models.TestWindow{
+			{TestCase: "tc-1", Start: bgT0.Add(1 * time.Second), End: bgT0.Add(4 * time.Second)},
+		},
+	}
+
+	a.seedBackgroundRecordings(params, [][]*models.Mock{mocks})
+	if len(p.bgSeen) != 1 {
+		t.Fatalf("SeedBackgroundRecordings called %d times; want 1", len(p.bgSeen))
+	}
+	got := p.bgSeen[0]
+	foundExplicit := false
+	for _, r := range got {
+		if r.Mock != nil && r.Mock.Name == "explicit-file-worker" {
+			foundExplicit = true
+		}
+	}
+	if !foundExplicit {
+		t.Fatalf("explicit BackgroundMocks entry missing from seeded set (len=%d)", len(got))
+	}
+	if len(got) <= 1 {
+		t.Fatalf("seeded %d recordings; want > 1 (explicit + capped derived outside-window recordings)", len(got))
+	}
+	if len(got) > derivedBgMaxEntries+1 {
+		t.Fatalf("seeded %d recordings; want <= %d (1 explicit + derivedBgMaxEntries=%d cap)", len(got), derivedBgMaxEntries+1, derivedBgMaxEntries)
+	}
+}

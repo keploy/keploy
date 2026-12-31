@@ -277,8 +277,8 @@ func TestRunTestSetKeepsTheMappingsConnectionFailures(t *testing.T) {
 	if s := "," + strings.Join(startup, ",") + ","; !strings.Contains(s, ",mock-session,") || !strings.Contains(s, ",cf-boot,") || strings.Contains(s, ",mock-old-boot,") {
 		t.Fatalf("the startup section is written as %v; want the boot this run consumed (mock-session) and the boot-time connection failure (cf-boot), not mock-old-boot", startup)
 	}
-	if h.mappings.getCalls != 2 {
-		t.Fatalf("precondition: the mapping file is read once for the run and once more to keep its connection failures, got %d reads", h.mappings.getCalls)
+	if h.mappings.getCalls != 3 {
+		t.Fatalf("precondition: the mapping file is read once for exact planning, once for the run, and once more to keep its connection failures, got %d reads", h.mappings.getCalls)
 	}
 
 	var expected []string
@@ -355,8 +355,8 @@ func TestRunTestSetKeepsTheMappingsDecodedConnectionFailures(t *testing.T) {
 	if h.mappings.last == nil {
 		t.Fatal("precondition: --update-test-mapping wrote no mapping")
 	}
-	if h.mappings.getCalls != 2 {
-		t.Fatalf("a set whose connection failures all decode holds them: want the mapping file read again to keep them, got %d reads", h.mappings.getCalls)
+	if h.mappings.getCalls != 3 {
+		t.Fatalf("a set whose connection failures all decode holds them: want 3 mapping file reads (exact plan + run + keep connection failures), got %d reads", h.mappings.getCalls)
 	}
 	var test1 []string
 	for _, tc := range h.mappings.last.TestCases {
@@ -482,8 +482,8 @@ func TestRunTestSetReadsTheMappingFileOnceWithoutConnectionFailures(t *testing.T
 	if h.mappings.last == nil {
 		t.Fatal("precondition: --update-test-mapping wrote no mapping")
 	}
-	if h.mappings.getCalls != 1 {
-		t.Fatalf("the mapping file was read %d times; a set without connection failures reads it once", h.mappings.getCalls)
+	if h.mappings.getCalls != 2 {
+		t.Fatalf("the mapping file was read %d times; a set without connection failures reads it twice (exact plan + run)", h.mappings.getCalls)
 	}
 }
 

@@ -1,6 +1,7 @@
 package http
 
 import (
+	"context"
 	"errors"
 	"strconv"
 	"strings"
@@ -8,7 +9,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -85,6 +85,10 @@ func idKey(method, path string) string {
 			b.WriteString(c)
 			continue
 		}
+		if norm := normalizeDatedPathSegment(seg); norm != "" {
+			b.WriteString(norm)
+			continue
+		}
 		b.WriteString(seg)
 	}
 	return b.String()
@@ -153,7 +157,11 @@ var errKeyedRead = errors.New("error while matching the request with the mocks")
 // ok is false, and the call reads the whole pool, under exact serving, which
 // reads by the test's mapping, or when the store reads no key.
 func (h *HTTP) keyedLaxRead(input *req, mockDb integrations.MockMemDb, headerNoise map[string][]string, urlNoise []string) (laxRead, func(*models.Mock) bool, bool) {
-	if provenswitch.On() || integrations.ExactServing(mockDb) {
+	return h.keyedLaxReadCtx(context.Background(), input, mockDb, headerNoise, urlNoise)
+}
+
+func (h *HTTP) keyedLaxReadCtx(ctx context.Context, input *req, mockDb integrations.MockMemDb, headerNoise map[string][]string, urlNoise []string) (laxRead, func(*models.Mock) bool, bool) {
+	if exactMatchingForCtx(ctx, mockDb) || integrations.ExactServing(mockDb) {
 		return laxRead{}, nil, false
 	}
 	if _, exact := integrations.SequenceViewOf(mockDb); exact {
@@ -200,7 +208,7 @@ func (h *HTTP) keyedLaxRead(input *req, mockDb integrations.MockMemDb, headerNoi
 	if err != nil {
 		return laxRead{}, nil, false
 	}
-	if hasURLRedaction() {
+	if httpSetMayHaveRedactedURL(mockDb) {
 		redKey := redactedPathKey(method, strings.Count(input.url.EscapedPath(), "/"))
 		if len(urlNoise) > 0 {
 			redKey = redactedNoiseKey(method)
@@ -220,7 +228,7 @@ func (h *HTTP) keyedLaxRead(input *req, mockDb integrations.MockMemDb, headerNoi
 			}
 		}
 	}
-	if shouldHoldOpenAtStopRearmFrom(input, livePass1, headerNoise) {
+	if shouldHoldOpenAtStopRearmFor(input, livePass1, headerNoise, exactMatchingForCtx(ctx, mockDb)) {
 		return laxRead{holdRearm: true}, nil, true
 	}
 	pass1 := filterHTTPPrimary(livePass1)

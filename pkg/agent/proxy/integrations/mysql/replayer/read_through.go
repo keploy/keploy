@@ -58,7 +58,7 @@ func tryReadThrough(logger *zap.Logger, req mysql.Request, decodeCtx *wire.Decod
 		},
 	}
 	matched, ok := integrations.MatchReadThrough(mockDb, live)
-	if !ok || matched == nil || len(matched.Spec.MySQLResponses) == 0 {
+	if !ok || matched == nil || len(matched.Spec.MySQLResponses) == 0 || mysqlResponseHasIncompleteExchange(matched) {
 		return nil, false
 	}
 	if logger != nil {

@@ -1,7 +1,10 @@
 package proxy
 
 import (
+	"bytes"
 	"cmp"
+	"encoding/gob"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -12,8 +15,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/models/mysql"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
@@ -24,15 +29,16 @@ import (
 // RAM is O(config/startup + the budget + one window) instead of the whole
 // delivered pool decoded.
 type DiskMocks struct {
-	mu       sync.Mutex
-	f        *os.File
-	path     string
-	offset   int64
-	entries  []diskEntry          // by place, then offset, after Finalize (sortRecorded)
-	byName   map[string]diskEntry // name -> entry, by value so it survives sorting entries
-	finalize bool
-	logger   *zap.Logger
-	closed   bool
+	mu             sync.Mutex
+	f              *os.File
+	path           string
+	offset         int64
+	entries        []diskEntry          // by place, then offset, after Finalize (sortRecorded)
+	byName         map[string]diskEntry // name -> entry, by value so it survives sorting entries
+	unnamedEntries []diskEntry          // entries added with m.Name == "" (non-compact mode only)
+	finalize       bool
+	logger         *zap.Logger
+	closed         bool
 
 	// carry indexes the carry-over entries (models.IsCarryOver at Add: a
 	// RegisterCarryOver kind's, a StagingRelease need's), sorted by request
@@ -81,11 +87,14 @@ type DiskMocks struct {
 	// store reads it now.
 	id      uint64
 	loadGen atomic.Uint64
-	// keeper keeps the recordings RangeRecordedBefore decodes
-	// (SetRecordingKeeper); nil: each is decoded at each read.
+	// keeper keeps the recordings RangeRecordedBefore (learn step), RangeKeys
+	// (keyed reads), and small whole-kind/whole-set walks (estimated decoded
+	// size <= maxWholeWalkKeeperBytes, all-or-nothing) decode
+	// (SetRecordingKeeper); nil: each is decoded at each read. Larger whole-kind
+	// or whole-set walks bypass keeper so scans never fill the learn tier.
 	keeper atomic.Pointer[RecordingKeeper]
-	// recordedReads counts the records RangeRecordedBefore decoded, for
-	// the rows.
+	// recordedReads counts the records decoded through recordedAt
+	// (RangeRecordedBefore, RangeKeys, RangeKind) and StreamRecorded.
 	recordedReads atomic.Int64
 
 	// byKey names, by kind and request key (models.RequestKeys), every mock
@@ -113,14 +122,18 @@ type DiskMocks struct {
 	clocks  []string
 
 	// budget is how many bytes of records the store keeps in memory
-	// (residentBudgetBytes); the first records up to it stay there, in mem by
-	// offset, and once one does not fit, it and every record after it go to
-	// the file, at their offset less memEnd.
-	budget     int64
-	mem        map[int64][]byte
-	memEnd     int64
-	fileBuf    []byte // buffered disk writes flushed in chunks or before read-back
-	fileBufOff int64  // file offset corresponding to fileBuf[0]
+	// (residentBudgetBytes); the first records up to it stay there, packed
+	// contiguously in mem [0..memEnd), and once one does not fit, it and every
+	// record after it go to the file, at their offset less memEnd. If a temp
+	// file write fails (e.g. full /tmp), the store fails open into memory
+	// (tailInMem=true) inside fileBuf up to fallbackCap total resident bytes.
+	budget      int64
+	fallbackCap int64
+	mem         []byte
+	memEnd      int64
+	fileBuf     []byte // buffered disk writes [fileBufOff..offset-memEnd); holds in-mem tail when tailInMem is true
+	fileBufOff  int64  // file offset corresponding to fileBuf[0]
+	tailInMem   bool   // latched true on first disk write error within fallbackCap
 
 	// records decodes what the store reads, with decoders that live as long
 	// as it does (gobRecords).
@@ -137,6 +150,18 @@ type DiskMocks struct {
 	loadAllCalls       atomic.Int64
 	diskLoads          atomic.Int64
 	totalRecordBytes   atomic.Int64
+	decodedAnswerBytes atomic.Int64
+
+	// kindCache holds sorted (name, diskEntry) lists per models.Kind for
+	// RangeKind so repeated pairing/miss lookups on large stores do not
+	// rescan and re-sort all entries on every call (bounded by
+	// maxKindCacheBytes; cleared on Add, ShrinkCaches, and Close).
+	kindCache      map[models.Kind][]kindCandidate
+	kindCacheBytes int64
+	kindCacheGen   uint64
+	cacheGen       atomic.Uint64
+	keyCache       diskKeyIndexCache
+	decodedCache   diskDecodedCache
 
 	// compact, when non-nil (enabled by SetIndexBudget before Add), replaces
 	// d.entries, d.byName, and the PROVEN auxiliary maps (byKind/kindOf/phase/
@@ -166,13 +191,21 @@ type IndexedMock struct {
 // off-heap walks (merged tree walk and recorded-before walk) without
 // holding DiskMocks.mu across decode or visitor callbacks.
 type OffHeapEntryMeta struct {
-	GlobalIdx       int
-	Name            string
-	Kind            models.Kind
-	ReqTsNano       int64
-	PreSetSortOrder int64
-	OrigLifetime    models.Lifetime
-	de              diskEntry
+	GlobalIdx         int
+	Name              string
+	Kind              models.Kind
+	ReqTsNano         int64
+	ResTsNano         int64
+	PlaceTsNano       int64
+	PreSetSortOrder   int64
+	OrigLifetime      models.Lifetime
+	Pinned            bool
+	ReqKeyPinned      bool
+	ProtocolPhase     bool
+	StartupDeclarable bool
+	AppStartExempt    bool
+	BgScope           bool
+	de                diskEntry
 }
 
 // WindowKeyExtractor extracts optional multi-key window backstop keys, whether
@@ -193,6 +226,17 @@ type spilledRespMeta struct {
 // matching recordedAt). A 3,581-mock startup band including a 14.69 MB request
 // and 7.85 MB getMore fits under 128 MiB; entries past the cap decode on demand.
 const defaultStartupBandCacheBytes int64 = 128 << 20
+
+// maxKindCacheBytes caps the per-kind sorted entry metadata cached by
+// RangeKind across all kinds in a DiskMocks store.
+const maxKindCacheBytes int64 = 16 << 20
+
+type kindCandidate struct {
+	name          string
+	e             diskEntry
+	origPerTest   bool
+	protocolPhase bool
+}
 
 type beforeBandCache struct {
 	valid      bool
@@ -225,6 +269,19 @@ type diskEntry struct {
 	// messageDelivery records models.IsMessageDelivery(m) before a large HTTP
 	// response is elided to disk, so readAt restores it via MarkMessageDelivery.
 	messageDelivery bool
+	// coldExcluded records whether m must never be offered by ColdCacheReadPool
+	// (protocol-phase, undelivered, message delivery, or async recordings).
+	coldExcluded bool
+	// startupDeclarable records models.StartupDeclarable(m) at DiskMocks.Add time.
+	startupDeclarable bool
+	// appStartExempt records whether m is exempt from app-start later-pause
+	// hiding (OpenAtStop, data-free SQS ack, StagedAtStaging, or CarryOver).
+	appStartExempt bool
+	// bgScope records whether m.Spec.Metadata["scope"] is "startup" or "worker".
+	bgScope bool
+	// reqKeyPinned records whether m must stay pinned on ExactPoolWindow even
+	// for kinds using models.RegisterRequestKeys (universally pinned or keyless).
+	reqKeyPinned bool
 }
 
 // responseSpillMinBytes: only answers at least this big are kept apart from
@@ -234,14 +291,189 @@ type diskEntry struct {
 const responseSpillMinBytes = 8 * 1024
 
 // residentBudgetBytes is how many bytes of encoded records a store keeps in
-// memory before it writes the rest to its file.
-const residentBudgetBytes = 64 << 20
+// memory before streaming the rest to its unlinked temp file (which stays hot
+// in the OS page cache without pinning Go heap or inflating GC targets).
+const residentBudgetBytes = 512 << 10
+
+// defaultDiskFallbackCapBytes bounds how many total resident encoded bytes
+// (mem + in-memory tail) a store may hold when the temp file cannot accept
+// writes (e.g. a full /tmp), preserving prior in-memory replay behavior.
+const defaultDiskFallbackCapBytes = 64 << 20
+
+// diskWriteFilterFn is a test-only seam (nil in production) allowing cross-
+// package upload tests to simulate temp-file write failures cleanly under -race.
+var diskWriteFilterFn atomic.Pointer[func(off int64, n int) error]
+
+// SetDiskMocksWriteFilterForTesting installs a temporary filter invoked before
+// DiskMocks temp-file WriteAt calls and returns a restore function.
+func SetDiskMocksWriteFilterForTesting(fn func(off int64, n int) error) func() {
+	var ptr *func(off int64, n int) error
+	if fn != nil {
+		f := fn
+		ptr = &f
+	}
+	prev := diskWriteFilterFn.Swap(ptr)
+	return func() {
+		diskWriteFilterFn.Store(prev)
+	}
+}
 
 // spilledResponse is the elided response payload, stored apart from the mock so
-// the resident window holds only matchers. Exactly one field is populated.
+// scans and the resident window hold only matchers. Exactly one field is set.
 type spilledResponse struct {
 	HTTP  *models.HTTPResp
 	Mongo []models.MongoResponse
+	MySQL []mysql.Response
+	GRPC  *models.GrpcResp
+}
+
+func mysqlColumnsApproxBytes(cols []*mysql.ColumnDefinition41, limit int) int {
+	n := 0
+	for _, c := range cols {
+		if c == nil {
+			continue
+		}
+		n += 64 + len(c.Catalog) + len(c.Schema) + len(c.Table) + len(c.OrgTable) +
+			len(c.Name) + len(c.OrgName) + len(c.Filler) + len(c.DefaultValue)
+		for i := range c.ExtendedMetadata {
+			n += 8 + len(c.ExtendedMetadata[i].Value)
+		}
+		if n >= limit {
+			return n
+		}
+	}
+	return n
+}
+
+func mysqlColumnEntriesApproxBytes(vals []mysql.ColumnEntry, limit int) int {
+	n := 0
+	for i := range vals {
+		n += 16 + len(vals[i].Name)
+		switch v := vals[i].Value.(type) {
+		case string:
+			n += len(v)
+		case []byte:
+			n += len(v)
+		default:
+			n += 16
+		}
+		if n >= limit {
+			return n
+		}
+	}
+	return n
+}
+
+// mysqlResponseMayExceedSpillMin estimates whether a MySQL response slice can
+// reach responseSpillMinBytes without gob-encoding or SHA-256 hashing small
+// result sets or protocol/ack packets.
+func mysqlResponseMayExceedSpillMin(resps []mysql.Response) bool {
+	approx := 0
+	for i := range resps {
+		approx += len(resps[i].Payload)
+		if approx >= responseSpillMinBytes {
+			return true
+		}
+		switch msg := resps[i].Message.(type) {
+		case *mysql.TextResultSet:
+			if msg == nil {
+				continue
+			}
+			if len(msg.Rows)*32 >= responseSpillMinBytes-approx {
+				return true
+			}
+			approx += len(msg.EOFAfterColumns)
+			if msg.FinalResponse != nil {
+				approx += len(msg.FinalResponse.Data) + len(msg.FinalResponse.Type)
+			}
+			if approx >= responseSpillMinBytes {
+				return true
+			}
+			approx += mysqlColumnsApproxBytes(msg.Columns, responseSpillMinBytes-approx)
+			if approx >= responseSpillMinBytes {
+				return true
+			}
+			for _, row := range msg.Rows {
+				if row == nil {
+					continue
+				}
+				approx += 16 + mysqlColumnEntriesApproxBytes(row.Values, responseSpillMinBytes-approx)
+				if approx >= responseSpillMinBytes {
+					return true
+				}
+			}
+		case *mysql.BinaryProtocolResultSet:
+			if msg == nil {
+				continue
+			}
+			if len(msg.Rows)*32 >= responseSpillMinBytes-approx {
+				return true
+			}
+			approx += len(msg.EOFAfterColumns)
+			if msg.FinalResponse != nil {
+				approx += len(msg.FinalResponse.Data) + len(msg.FinalResponse.Type)
+			}
+			if approx >= responseSpillMinBytes {
+				return true
+			}
+			approx += mysqlColumnsApproxBytes(msg.Columns, responseSpillMinBytes-approx)
+			if approx >= responseSpillMinBytes {
+				return true
+			}
+			for _, row := range msg.Rows {
+				if row == nil {
+					continue
+				}
+				approx += 16 + len(row.RowNullBuffer) + mysqlColumnEntriesApproxBytes(row.Values, responseSpillMinBytes-approx)
+				if approx >= responseSpillMinBytes {
+					return true
+				}
+			}
+		case *mysql.GenericResponse:
+			if msg == nil {
+				continue
+			}
+			approx += len(msg.Data) + len(msg.Type)
+			if approx >= responseSpillMinBytes {
+				return true
+			}
+		case nil, *mysql.HandshakeV10Packet, *mysql.OKPacket, *mysql.ERRPacket,
+			*mysql.EOFPacket, *mysql.StmtPrepareOkPacket, *mysql.AuthSwitchRequestPacket,
+			*mysql.AuthMoreDataPacket, *mysql.AuthNextFactorPacket:
+			continue
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+// grpcResponseSpillCandidate reports whether m carries a large unary gRPC
+// response body (>= responseSpillMinBytes) eligible for spilling while keeping
+// its lightweight headers/trailers/timestamp shell inline. Multi-message and
+// streaming gRPC responses stay inline.
+func grpcResponseSpillCandidate(m *models.Mock) bool {
+	if m == nil || m.Kind != models.GRPC_EXPORT || m.Spec.GRPCResp == nil {
+		return false
+	}
+	r := m.Spec.GRPCResp
+	if len(r.AdditionalMessages) > 0 || r.OmittedMessages > 0 {
+		return false
+	}
+	return len(r.Body.DecodedData) >= responseSpillMinBytes
+}
+
+// grpcRespHeaderShell returns a lightweight copy of r with Headers, Trailers,
+// Timestamp, and framing flags intact but Body.DecodedData elided, so scan-time
+// readers (login wall, timestamps, passthrough status) need no hydration.
+func grpcRespHeaderShell(r *models.GrpcResp) *models.GrpcResp {
+	if r == nil {
+		return nil
+	}
+	cp := *r
+	cp.Body.DecodedData = ""
+	cp.AdditionalMessages = nil
+	return &cp
 }
 
 // NewDiskMocks creates the store over a fresh temp file, keeping up to
@@ -267,6 +499,10 @@ func newDiskMocks(logger *zap.Logger, budget int64) (*DiskMocks, error) {
 	if os.Remove(path) == nil {
 		path = ""
 	}
+	fallbackCap := int64(defaultDiskFallbackCapBytes)
+	if budget > fallbackCap {
+		fallbackCap = budget
+	}
 	return &DiskMocks{
 		id:                 diskStores.Add(1),
 		f:                  f,
@@ -274,9 +510,24 @@ func newDiskMocks(logger *zap.Logger, budget int64) (*DiskMocks, error) {
 		byName:             make(map[string]diskEntry),
 		logger:             logger,
 		budget:             budget,
+		fallbackCap:        fallbackCap,
 		records:            newGobRecords(),
 		startupCacheBudget: defaultStartupBandCacheBytes,
 	}, nil
+}
+
+// SetDiskFallbackBudget sets the maximum total resident encoded bytes (mem +
+// fail-open in-memory tail) this store may retain if temp-file writes fail.
+func (d *DiskMocks) SetDiskFallbackBudget(capBytes int64) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	if capBytes < d.budget {
+		capBytes = d.budget
+	}
+	d.fallbackCap = capBytes
+	d.mu.Unlock()
 }
 
 // EligibleForDisk reports whether a mock goes to disk: only per-test mocks with
@@ -294,12 +545,8 @@ func EligibleForDisk(m *models.Mock) bool {
 	return true
 }
 
-// EligibleForResponseSpill reports whether a disk-eligible mock's HTTP/Mongo
-// response may be worth eliding from the window (matching never reads it): an
-// HTTP body of responseSpillMinBytes or more, or any Mongo responses, which
-// Add keeps apart only when they encode to responseSpillMinBytes or more.
-func EligibleForResponseSpill(m *models.Mock) bool {
-	if !EligibleForDisk(m) {
+func diskSpillCandidate(m *models.Mock) bool {
+	if m == nil || m.IsReadThrough() {
 		return false
 	}
 	switch m.Kind {
@@ -307,27 +554,45 @@ func EligibleForResponseSpill(m *models.Mock) bool {
 		return m.Spec.HTTPResp != nil && len(m.Spec.HTTPResp.Body) >= responseSpillMinBytes
 	case models.Mongo:
 		return len(m.Spec.MongoResponses) > 0
+	case models.MySQL:
+		return mysqlResponseMayExceedSpillMin(m.Spec.MySQLResponses)
+	case models.GRPC_EXPORT:
+		return grpcResponseSpillCandidate(m)
 	}
 	return false
 }
 
+// EligibleForResponseSpill reports whether a disk-eligible mock's response may
+// be worth eliding from scans/windows (matching reads only the request): an
+// HTTP body or unary gRPC body of responseSpillMinBytes or more, or Mongo /
+// MySQL result-set responses, which Add keeps apart only when they encode to
+// responseSpillMinBytes or more.
+func EligibleForResponseSpill(m *models.Mock) bool {
+	return EligibleForDisk(m) && diskSpillCandidate(m)
+}
+
 // Add stores a mock and indexes it; caller drops its resident ref after.
-// A mock with a big answer (EligibleForResponseSpill, and for Mongo
+// A mock with a big answer (EligibleForResponseSpill, and for Mongo/MySQL
 // responses that encode to responseSpillMinBytes or more) has its answer
 // written as a separate blob and the record encoded with it elided. Called
 // from the single-threaded ingest loop.
 func (d *DiskMocks) Add(m *models.Mock) error {
-	// Per-test HTTP/Mongo mocks spill large answers via EligibleForResponseSpill;
-	// non-read-through HTTP and Mongo session/config mocks stored in an
-	// unfiltered DiskMocks also spill large response bodies
-	// (>= responseSpillMinBytes) because both the HTTP and Mongo v2 matchers
-	// hydrate spilled responses on serve. Read-through mocks are never spilled
-	// because models.ReadThroughKey fails closed on spilled responses.
-	spill := EligibleForResponseSpill(m) || (m != nil && !m.IsReadThrough() && ((m.Kind == models.HTTP && m.Spec.HTTPResp != nil && len(m.Spec.HTTPResp.Body) >= responseSpillMinBytes) || (m.Kind == models.Mongo && len(m.Spec.MongoResponses) > 0)))
+	// Per-test HTTP/Mongo/MySQL/gRPC mocks and non-read-through session/config
+	// mocks stored in an unfiltered DiskMocks spill large answers
+	// (>= responseSpillMinBytes) so set-wide scans never decode multi-megabyte
+	// response payloads. Read-through mocks are never spilled because
+	// models.ReadThroughKey fails closed on spilled responses.
+	spill := diskSpillCandidate(m)
 
-	// Capture IsMessageDelivery and response body digest BEFORE taking d.mu so
-	// hashing large bodies (e.g. 88 MB) never stalls concurrent DiskMocks readers.
+	// Capture IsMessageDelivery, cold-cache exclusion flags, and response body
+	// digest BEFORE taking d.mu so hashing large bodies (e.g. 88 MB) never
+	// stalls concurrent DiskMocks readers.
 	isDelivery := models.IsMessageDelivery(m)
+	coldExcluded := m.IsProtocolPhase() || m.IsUndelivered() || isDelivery || m.IsAsync() || m.TestModeInfo.IsAsyncLane
+	startupDeclarable := models.StartupDeclarable(m)
+	appStartExempt := (m.Spec.Fault != nil && m.Spec.Fault.OpenAtStop) || isAppStartNoDataAck(m) || models.IsStagedAtStaging(m) || models.IsCarryOver(m)
+	bgScope := m.Spec.Metadata["scope"] == "startup" || m.Spec.Metadata["scope"] == "worker"
+	univPinned := integrations.IsUniversallyWindowPinned(m)
 	var spillMeta *spilledRespMeta
 	if spill {
 		var meta spilledRespMeta
@@ -342,24 +607,49 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 	}
 	var respBlob []byte
 	if spill {
-		sr := spilledResponse{HTTP: m.Spec.HTTPResp, Mongo: m.Spec.MongoResponses}
-		b, err := d.records.encodeLocked(&sr, true, d.offset, d.writeLocked)
+		sr := spilledResponse{
+			HTTP:  m.Spec.HTTPResp,
+			Mongo: m.Spec.MongoResponses,
+			MySQL: m.Spec.MySQLResponses,
+			GRPC:  m.Spec.GRPCResp,
+		}
+		var b []byte
+		var err error
+		standaloneSpill := spillMeta != nil && spillMeta.bytes >= standaloneSpillGobMinBytes
+		// Large spilled responses (>= 256 KiB) encode as standalone gob
+		// streams so they never grow the shared gob.Encoder buffer, never
+		// pin a multi-megabyte type lesson in d.mem/lessons, and never grow
+		// pooled keptDecoder read buffers on load.
+		if standaloneSpill {
+			b, err = d.records.encodeStandalone(&sr)
+		} else {
+			b, err = d.records.encodeLocked(&sr, true, d.offset, d.writeLocked)
+		}
 		if err != nil {
 			return fmt.Errorf("disk mocks: encode response %q: %w", m.Name, err)
 		}
-		respBlob = b
-		if m.Kind == models.Mongo && len(respBlob) < responseSpillMinBytes {
+		if (m.Kind == models.Mongo || m.Kind == models.MySQL) && len(b) < responseSpillMinBytes {
 			spill, respBlob, spillMeta = false, nil, nil
+		} else if standaloneSpill {
+			respBlob = b
+		} else {
+			// Detach from d.records.encBuf before encoding m below.
+			respBlob = bytes.Clone(b)
 		}
 	}
 
 	// Elide a spilled response for encoding, then restore (caller drops m anyway).
-	httpResp, mongoResp := m.Spec.HTTPResp, m.Spec.MongoResponses
+	httpResp, mongoResp, mysqlResp, grpcResp := m.Spec.HTTPResp, m.Spec.MongoResponses, m.Spec.MySQLResponses, m.Spec.GRPCResp
 	if spill {
-		m.Spec.HTTPResp, m.Spec.MongoResponses = nil, nil
+		m.Spec.HTTPResp, m.Spec.MongoResponses, m.Spec.MySQLResponses = nil, nil, nil
+		if m.Kind == models.GRPC_EXPORT {
+			m.Spec.GRPCResp = grpcRespHeaderShell(grpcResp)
+		} else {
+			m.Spec.GRPCResp = nil
+		}
 	}
 	rec, err := d.records.encodeLocked(m, false, d.offset, d.writeLocked)
-	m.Spec.HTTPResp, m.Spec.MongoResponses = httpResp, mongoResp
+	m.Spec.HTTPResp, m.Spec.MongoResponses, m.Spec.MySQLResponses, m.Spec.GRPCResp = httpResp, mongoResp, mysqlResp, grpcResp
 	if err != nil {
 		return fmt.Errorf("disk mocks: encode %q: %w", m.Name, err)
 	}
@@ -379,8 +669,14 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 	}
 	e := diskEntry{reqTsNano: placeNano(m.Spec.ReqTimestampMock), resTsNano: placeNano(m.Spec.ResTimestampMock),
 		placeTsNano: placeNano(models.PlaceOf(m)), off: off, length: n, respOff: respOff, respLen: respLen,
-		respMeta: spillMeta, messageDelivery: isDelivery}
-	d.totalRecordBytes.Add(int64(n))
+		respMeta: spillMeta, messageDelivery: isDelivery, coldExcluded: coldExcluded, startupDeclarable: startupDeclarable, appStartExempt: appStartExempt, bgScope: bgScope}
+	recBytes := int64(n)
+	if spill && (m.Kind == models.MySQL || m.Kind == models.GRPC_EXPORT) {
+		// Default readers hydrate spilled MySQL and gRPC answers into Go heap,
+		// so EstimatedDecodedBytes and UnfilteredWindow sizing must include them.
+		recBytes += int64(respLen)
+	}
+	d.totalRecordBytes.Add(recBytes)
 	if m.TestModeInfo.SortOrder > d.maxPreSetSortOrder {
 		d.maxPreSetSortOrder = m.TestModeInfo.SortOrder
 	}
@@ -401,17 +697,23 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 	if d.compact != nil {
 		var meta compactAddMeta
 		meta.listedKind = diskListsKind(m.Kind)
-		if provenswitch.On() {
+		if provenswitch.ExactMatching() {
 			meta.protocolPhase = m.IsProtocolPhase()
 			meta.clockID, meta.hasClock = d.internClockLocked(mockClock(m))
 		}
+		hasReqKey := false
 		if reqKeys := models.RequestKeys(m); len(reqKeys) > 0 {
 			meta.requestKeys = make([]string, 0, len(reqKeys))
 			for _, k := range reqKeys {
 				if k != "" {
+					hasReqKey = true
 					meta.requestKeys = append(meta.requestKeys, diskKey(m.Kind, k))
 				}
 			}
+		}
+		e.reqKeyPinned = univPinned || !models.HasRequestKeys(m.Kind) || !hasReqKey
+		if !hasReqKey && models.HasRequestKeys(m.Kind) {
+			meta.requestKeys = []string{diskKeyless(m.Kind)}
 		}
 		if d.windowKeyExtractor != nil {
 			meta.windowKeys, meta.pinned, meta.protoFlags = d.windowKeyExtractor(m)
@@ -423,6 +725,9 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 		}
 	} else {
 		d.byName[m.Name] = e
+		if m.Name == "" {
+			d.unnamedEntries = append(d.unnamedEntries, e)
+		}
 		d.entries = append(d.entries, e)
 		// Listed by kind (RangeKind) for the kinds diskListsKind names.
 		if diskListsKind(m.Kind) {
@@ -438,7 +743,7 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 		}
 		// The teardown bound reads which are protocol-phase (RangeTimes), under
 		// the proven switch only.
-		if provenswitch.On() {
+		if provenswitch.ExactMatching() {
 			if m.IsProtocolPhase() {
 				if d.phase == nil {
 					d.phase = make(map[string]bool)
@@ -449,11 +754,35 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 			}
 			d.noteClockLocked(m.Name, mockClock(m))
 		}
+		hasReqKey := false
 		for _, k := range models.RequestKeys(m) {
+			if k == "" {
+				continue
+			}
+			hasReqKey = true
 			if d.byKey == nil {
 				d.byKey = make(map[string][]string)
 			}
 			dk := diskKey(m.Kind, k)
+			if _, exists := d.byKey[dk]; !exists {
+				d.byKeyBytes += int64(len(dk)) + 48
+			}
+			d.byKey[dk] = append(d.byKey[dk], m.Name)
+			d.byKeyBytes += int64(len(m.Name)) + 16
+		}
+		e.reqKeyPinned = univPinned || !models.HasRequestKeys(m.Kind) || !hasReqKey
+		d.byName[m.Name] = e
+		if len(d.entries) > 0 {
+			d.entries[len(d.entries)-1] = e
+		}
+		if m.Name == "" && len(d.unnamedEntries) > 0 {
+			d.unnamedEntries[len(d.unnamedEntries)-1] = e
+		}
+		if !hasReqKey && models.HasRequestKeys(m.Kind) {
+			if d.byKey == nil {
+				d.byKey = make(map[string][]string)
+			}
+			dk := diskKeyless(m.Kind)
 			if _, exists := d.byKey[dk]; !exists {
 				d.byKeyBytes += int64(len(dk)) + 48
 			}
@@ -488,19 +817,23 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 	// port the recording reached (reachedPortKey), for the loopback rules
 	// keploy mock replay reads (recordedPorts.seed): its staging reads only
 	// what was recorded before the set's first test.
-	keys := []string{destinationKey(m)}
-	if provenswitch.On() {
-		keys = append(keys, reachedPortKey(m))
-	}
-	for _, k := range keys {
-		if k == "" {
-			continue
-		}
+	if k := destinationKey(m); k != "" {
 		if first, ok := d.destinations[k]; !ok || e.reqTsNano < first.reqTsNano {
 			if d.destinations == nil {
 				d.destinations = make(map[string]diskEntry)
 			}
 			d.destinations[k] = e
+		}
+	}
+	if provenswitch.ExactMatching() {
+		var rpBuf [32]byte
+		if rp := appendReachedPortKey(rpBuf[:0], m); len(rp) > 0 {
+			if first, ok := d.destinations[string(rp)]; !ok || e.reqTsNano < first.reqTsNano {
+				if d.destinations == nil {
+					d.destinations = make(map[string]diskEntry)
+				}
+				d.destinations[string(rp)] = e
+			}
 		}
 	}
 	if k := http1DestinationKey(m); k != "" {
@@ -522,6 +855,12 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 	}
 	d.finalize = false
 	d.beforeCache = beforeBandCache{}
+	d.kindCache = nil
+	d.kindCacheBytes = 0
+	d.kindCacheGen++
+	d.cacheGen.Store(d.kindCacheGen)
+	d.keyCache.drop(d.kindCacheGen)
+	d.decodedCache.drop(d.kindCacheGen)
 	return nil
 }
 
@@ -529,55 +868,115 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 // to minimize per-mock write syscalls while keeping buffering bounded.
 const diskWriteBufSize = 256 << 10
 
+// writeFileAtLocked writes b to d.f at fileOff (honoring any test write filter).
+// Caller holds d.mu.
+func (d *DiskMocks) writeFileAtLocked(b []byte, fileOff int64) (int, error) {
+	if fp := diskWriteFilterFn.Load(); fp != nil {
+		if err := (*fp)(fileOff, len(b)); err != nil {
+			return 0, err
+		}
+	}
+	return d.f.WriteAt(b, fileOff)
+}
+
+// enterTailInMemLocked latches fail-open in-memory tail mode after a temp-file
+// write error so the set keeps replaying up to d.fallbackCap total resident bytes.
+// Caller holds d.mu.
+func (d *DiskMocks) enterTailInMemLocked(err error) {
+	if d.tailInMem {
+		return
+	}
+	d.tailInMem = true
+	if d.logger != nil {
+		d.logger.Warn("disk mocks: temp file write failed; keeping tail in memory up to fallback budget",
+			zap.Error(err),
+			zap.Int64("fileWrittenBytes", d.fileBufOff),
+			zap.Int64("fallbackCapBytes", d.fallbackCap))
+	}
+}
+
 // flushFileBufLocked writes any buffered disk bytes to d.f. Caller holds d.mu.
 func (d *DiskMocks) flushFileBufLocked() error {
-	if len(d.fileBuf) == 0 {
+	if len(d.fileBuf) == 0 || d.tailInMem {
 		return nil
 	}
-	if _, err := d.f.WriteAt(d.fileBuf, d.fileBufOff); err != nil {
+	if _, err := d.writeFileAtLocked(d.fileBuf, d.fileBufOff); err != nil {
 		return err
 	}
 	d.fileBuf = d.fileBuf[:0]
 	return nil
 }
 
-// Flush flushes any buffered disk writes to the backing file.
+// Flush flushes any buffered disk writes to the backing file. If the temp file
+// cannot accept the final buffer and the total resident size fits fallbackCap,
+// Flush fails open into in-memory tail mode instead of aborting the test set.
 func (d *DiskMocks) Flush() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.closed {
 		return fmt.Errorf("disk mocks: store closed")
 	}
-	return d.flushFileBufLocked()
+	if d.tailInMem || len(d.fileBuf) == 0 {
+		return nil
+	}
+	if err := d.flushFileBufLocked(); err != nil {
+		if d.memEnd+int64(len(d.fileBuf)) <= d.fallbackCap {
+			d.enterTailInMemLocked(err)
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 // writeLocked appends b at the running offset and advances it: in memory
 // while the records so far and b fit the budget, else to the file (buffered
 // in up to diskWriteBufSize chunks), and so is every record after it, as the
-// offset only grows. The store keeps b, which nothing may change after.
+// offset only grows. If a file write fails (e.g. full /tmp), writeLocked fails
+// open into memory (tailInMem) inside d.fileBuf up to d.fallbackCap total
+// resident bytes. writeLocked copies b into d.mem or d.fileBuf (or writes it
+// directly to d.f), so callers may reuse b after writeLocked returns.
 // Caller holds mu.
 func (d *DiskMocks) writeLocked(b []byte) (int64, int, error) {
 	off := d.offset
 	if off+int64(len(b)) <= d.budget {
-		if d.mem == nil {
-			d.mem = make(map[int64][]byte)
-		}
-		d.mem[off] = b
+		d.mem = append(d.mem, b...)
 		d.offset += int64(len(b))
 		d.memEnd = d.offset
 		return off, len(b), nil
 	}
 	fileOff := off - d.memEnd
+	if d.tailInMem {
+		if d.memEnd+int64(len(d.fileBuf))+int64(len(b)) > d.fallbackCap {
+			return 0, 0, fmt.Errorf("disk mocks: temp file full and in-memory fallback budget (%d B) exceeded", d.fallbackCap)
+		}
+		d.fileBuf = append(d.fileBuf, b...)
+		d.offset += int64(len(b))
+		return off, len(b), nil
+	}
 	if len(d.fileBuf) == 0 {
 		d.fileBufOff = fileOff
 	}
 	if len(d.fileBuf)+len(b) > diskWriteBufSize {
 		if err := d.flushFileBufLocked(); err != nil {
+			if d.memEnd+int64(len(d.fileBuf))+int64(len(b)) <= d.fallbackCap {
+				d.enterTailInMemLocked(err)
+				d.fileBuf = append(d.fileBuf, b...)
+				d.offset += int64(len(b))
+				return off, len(b), nil
+			}
 			return 0, 0, err
 		}
 		if len(b) >= diskWriteBufSize {
-			n, err := d.f.WriteAt(b, fileOff)
+			n, err := d.writeFileAtLocked(b, fileOff)
 			if err != nil {
+				if d.memEnd+int64(len(b)) <= d.fallbackCap {
+					d.fileBufOff = fileOff
+					d.enterTailInMemLocked(err)
+					d.fileBuf = append(d.fileBuf, b...)
+					d.offset += int64(len(b))
+					return off, len(b), nil
+				}
 				return 0, 0, err
 			}
 			d.offset += int64(n)
@@ -590,32 +989,87 @@ func (d *DiskMocks) writeLocked(b []byte) (int64, int, error) {
 	return off, len(b), nil
 }
 
+// maxWalkScratchBytes bounds the retained capacity of a per-walk raw read
+// buffer so a single oversized record cannot pin megabytes for the rest of a
+// walk.
+const maxWalkScratchBytes = 256 << 10
+
+// walkScratch holds ONE reusable raw-record byte buffer for a single walk.
+// Sequential walks reuse buf with zero locking overhead; the atomic busy flag
+// guarantees race-freedom even if a caller invokes two escaped load closures
+// concurrently (falling back to a local scratch only on contention).
+type walkScratch struct {
+	buf  []byte
+	busy atomic.Bool
+}
+
+func (ws *walkScratch) acquire() (*[]byte, func()) {
+	if ws != nil && ws.busy.CompareAndSwap(false, true) {
+		return &ws.buf, func() { ws.busy.Store(false) }
+	}
+	var local []byte
+	return &local, func() {}
+}
+
 // bytesAt returns the n bytes stored at off: the record itself while it is
 // kept in memory (never changed, so it is read without a copy), else read
-// from the file, which nothing writes again once written.
+// from the in-memory fail-open tail or the file, which nothing writes again
+// once written.
 func (d *DiskMocks) bytesAt(off int64, n int) ([]byte, error) {
+	return d.bytesAtInto(nil, off, n)
+}
+
+// bytesAtInto returns the n bytes stored at off, reusing *scratch when reading
+// from the backing file. The returned slice must be treated as read-only and
+// is valid only until the next bytesAtInto call using the same scratch.
+// Oversized reads (> maxWalkScratchBytes) are not retained in *scratch.
+func (d *DiskMocks) bytesAtInto(scratch *[]byte, off int64, n int) ([]byte, error) {
 	d.mu.Lock()
 	if d.closed {
 		d.mu.Unlock()
 		return nil, fmt.Errorf("disk mocks: store closed")
 	}
 	if off < d.memEnd {
-		b, ok := d.mem[off]
-		d.mu.Unlock()
-		if !ok || len(b) != n {
+		if off < 0 || n < 0 || off+int64(n) > int64(len(d.mem)) {
+			d.mu.Unlock()
 			return nil, fmt.Errorf("disk mocks: no record of %d bytes at %d", n, off)
 		}
+		b := d.mem[off : off+int64(n)]
+		d.mu.Unlock()
 		return b, nil
 	}
-	if len(d.fileBuf) > 0 {
+	fileOff := off - d.memEnd
+	if !d.tailInMem && len(d.fileBuf) > 0 {
 		if err := d.flushFileBufLocked(); err != nil {
-			d.mu.Unlock()
-			return nil, err
+			if d.memEnd+int64(len(d.fileBuf)) <= d.fallbackCap {
+				d.enterTailInMemLocked(err)
+			} else {
+				d.mu.Unlock()
+				return nil, err
+			}
 		}
 	}
-	f, fileOff := d.f, off-d.memEnd
+	if d.tailInMem && fileOff >= d.fileBufOff {
+		rel := fileOff - d.fileBufOff
+		if rel < 0 || n < 0 || rel+int64(n) > int64(len(d.fileBuf)) {
+			d.mu.Unlock()
+			return nil, fmt.Errorf("disk mocks: no fallback record of %d bytes at %d", n, off)
+		}
+		b := d.fileBuf[rel : rel+int64(n)]
+		d.mu.Unlock()
+		return b, nil
+	}
+	f := d.f
 	d.mu.Unlock()
-	buf := make([]byte, n)
+	var buf []byte
+	if scratch != nil && n <= maxWalkScratchBytes {
+		if cap(*scratch) < n {
+			*scratch = make([]byte, n)
+		}
+		buf = (*scratch)[:n]
+	} else {
+		buf = make([]byte, n)
+	}
 	if _, err := f.ReadAt(buf, fileOff); err != nil {
 		return nil, err
 	}
@@ -645,13 +1099,34 @@ func (d *DiskMocks) finalizeLocked() error {
 	if d.closed {
 		return fmt.Errorf("disk mocks: store closed")
 	}
-	if len(d.fileBuf) > 0 {
+	if !d.tailInMem && len(d.fileBuf) > 0 {
 		if err := d.flushFileBufLocked(); err != nil {
-			if d.logger != nil {
-				d.logger.Warn("disk mocks: flush buffered writes during finalize failed", zap.Error(err))
+			if d.memEnd+int64(len(d.fileBuf)) <= d.fallbackCap {
+				d.enterTailInMemLocked(err)
+			} else {
+				if d.logger != nil {
+					d.logger.Warn("disk mocks: flush buffered writes during finalize failed", zap.Error(err))
+				}
+				return err
 			}
-			return err
 		}
+	}
+	// Release write-only buffers once loading is done so the store does not
+	// retain gob encoder scratch buffers, type tables, or the 256 KiB disk
+	// write buffer across the rest of replay (preserving d.fileBuf only when
+	// tailInMem holds fail-open records from a full temp disk).
+	if !d.tailInMem {
+		d.fileBuf = nil
+	} else if cap(d.fileBuf)-len(d.fileBuf) > 64<<10 {
+		tight := make([]byte, len(d.fileBuf))
+		copy(tight, d.fileBuf)
+		d.fileBuf = tight
+	}
+	d.records.releaseWriterLocked(d.offset)
+	if cap(d.mem)-len(d.mem) > 64<<10 {
+		tight := make([]byte, len(d.mem))
+		copy(tight, d.mem)
+		d.mem = tight
 	}
 	if d.finalize {
 		return nil
@@ -698,12 +1173,21 @@ func recordedFirst(a, b diskEntry, at func(diskEntry) int64) int {
 func entryPlace(e diskEntry) int64   { return e.placeTsNano }
 func entryRequest(e diskEntry) int64 { return e.reqTsNano }
 
-// readAt decodes the mock at an entry, into a mock of its own (gobRecords).
-// Stored records never change, so reads are concurrency-safe. Elided
-// responses get a lazy serve-time loader.
-func (d *DiskMocks) readAt(e diskEntry) (*models.Mock, error) {
+// readAtRequestsOnly decodes the mock at an entry without hydrating spilled
+// response payloads (HTTP, Mongo, MySQL, gRPC stay elided with a lazy
+// serve-time hydrator attached). Only explicit RequestsOnly readers and
+// destination-only catalogs call this directly; default readers call readAt.
+func (d *DiskMocks) readAtRequestsOnly(e diskEntry) (*models.Mock, error) {
+	return d.readAtRequestsOnlyBuf(e, nil)
+}
+
+// readAtRequestsOnlyBuf decodes the mock at e into a freshly allocated
+// *models.Mock using scratch for the temporary raw disk read. Because
+// encoding/gob copies every string and byte slice into freshly allocated
+// destination memory, the returned *models.Mock never aliases *scratch.
+func (d *DiskMocks) readAtRequestsOnlyBuf(e diskEntry, scratch *[]byte) (*models.Mock, error) {
 	d.diskLoads.Add(1)
-	buf, err := d.bytesAt(e.off, e.length)
+	buf, err := d.bytesAtInto(scratch, e.off, e.length)
 	if err != nil {
 		return nil, fmt.Errorf("disk mocks: read at %d: %w", e.off, err)
 	}
@@ -720,17 +1204,60 @@ func (d *DiskMocks) readAt(e diskEntry) (*models.Mock, error) {
 	}
 	if e.respOff >= 0 {
 		respOff, respLen := e.respOff, e.respLen
-		hydrate := func() (*models.HTTPResp, []models.MongoResponse, error) {
+		hydrate := func() (models.SpilledResponse, error) {
 			return d.loadResponse(respOff, respLen)
 		}
 		if e.respMeta != nil {
-			m.SetSpilled(hydrate, e.respMeta.bytes, e.respMeta.digest)
+			m.SetSpilledPayload(hydrate, e.respMeta.bytes, e.respMeta.digest)
 		} else {
-			m.SetResponseHydrator(hydrate)
+			m.SetResponsePayloadHydrator(hydrate)
+		}
+	} else if n := inlineDecodedAnswerBytes(m); n > 0 {
+		d.decodedAnswerBytes.Add(n)
+	}
+	return m, nil
+}
+
+// readAt decodes the mock at an entry, into a mock of its own (gobRecords).
+// Stored records never change, so reads are concurrency-safe. By default every
+// reader (RangeKind, RangeAll, RangeKeys, RangeRecordedBefore, StreamRecorded,
+// LoadByNames, LoadWindow, LoadBefore, LoadAll) receives complete MySQL and
+// gRPC recordings (spilled MySQL/gRPC answers are hydrated here), while HTTP
+// and Mongo keep their existing lazy serve-time hydration. Multi-recording
+// scan/index callers that want spilled MySQL/gRPC payloads must explicitly opt
+// in via the ...RequestsOnly methods.
+func (d *DiskMocks) readAt(e diskEntry) (*models.Mock, error) {
+	return d.readAtBuf(e, nil)
+}
+
+func (d *DiskMocks) readAtBuf(e diskEntry, scratch *[]byte) (*models.Mock, error) {
+	m, err := d.readAtRequestsOnlyBuf(e, scratch)
+	if err != nil {
+		return nil, err
+	}
+	if m.HasSpilledResponse() && (m.Kind == models.MySQL || m.Kind == models.GRPC_EXPORT) {
+		if err := m.HydrateResponse(); err != nil {
+			return nil, err
 		}
 	}
 	return m, nil
 }
+
+func inlineDecodedAnswerBytes(m *models.Mock) int64 {
+	if m == nil {
+		return 0
+	}
+	if n, ok := models.RecordedResponseBytes(m); ok {
+		return n
+	}
+	return 0
+}
+
+// DecodedAnswerBytes returns the cumulative encoded/payload response bytes
+// decoded by this store (spilled blobs hydrated via HydrateResponse plus
+// inline response payloads decoded during readAt). Scans over spilled mocks
+// add 0 bytes until HydrateResponse runs.
+func (d *DiskMocks) DecodedAnswerBytes() int64 { return d.decodedAnswerBytes.Load() }
 
 // DecodersBuilt returns how many gob decoders the store has made to read
 // what it holds (gobRecords; diagnostics/tests).
@@ -756,7 +1283,9 @@ func (d *DiskMocks) SetOnLoad(f func(*models.Mock)) {
 		d.loadGen.Add(1)
 		d.mu.Lock()
 		d.beforeCache = beforeBandCache{}
+		gen := d.kindCacheGen
 		d.mu.Unlock()
+		d.decodedCache.drop(gen)
 	}()
 	if f == nil {
 		d.onLoad.Store(nil)
@@ -766,16 +1295,33 @@ func (d *DiskMocks) SetOnLoad(f func(*models.Mock)) {
 }
 
 // loadResponse reads and decodes an elided response blob on demand at serve.
-func (d *DiskMocks) loadResponse(off int64, length int) (*models.HTTPResp, []models.MongoResponse, error) {
+func (d *DiskMocks) loadResponse(off int64, length int) (models.SpilledResponse, error) {
 	buf, err := d.bytesAt(off, length)
 	if err != nil {
-		return nil, nil, fmt.Errorf("disk mocks: read response at %d: %w", off, err)
+		return models.SpilledResponse{}, fmt.Errorf("disk mocks: read response at %d: %w", off, err)
 	}
-	sr, err := decodeRecord[spilledResponse](d, off, buf)
-	if err != nil {
-		return nil, nil, fmt.Errorf("disk mocks: decode response at %d: %w", off, err)
+	var sr *spilledResponse
+	if hasTopLevelTypeDef(buf) {
+		// Standalone large response blob: decode with a throwaway decoder so
+		// pooled keptDecoders never retain multi-megabyte saferio read buffers.
+		var standalone spilledResponse
+		if err := gob.NewDecoder(bytes.NewReader(buf)).Decode(&standalone); err != nil {
+			return models.SpilledResponse{}, fmt.Errorf("disk mocks: decode response at %d: %w", off, err)
+		}
+		sr = &standalone
+	} else {
+		sr, err = decodeRecord[spilledResponse](d, off, buf)
+		if err != nil {
+			return models.SpilledResponse{}, fmt.Errorf("disk mocks: decode response at %d: %w", off, err)
+		}
 	}
-	return sr.HTTP, sr.Mongo, nil
+	d.decodedAnswerBytes.Add(int64(length))
+	return models.SpilledResponse{
+		HTTP:  sr.HTTP,
+		Mongo: sr.Mongo,
+		MySQL: sr.MySQL,
+		GRPC:  sr.GRPC,
+	}, nil
 }
 
 // LoadWindow returns mocks placed in [start,end] (inclusive, matching
@@ -965,6 +1511,26 @@ func (d *DiskMocks) LoadAnswerPlaced(from, to time.Time) ([]*models.Mock, error)
 	return d.decodeAll(sel)
 }
 
+// CountBefore returns the number of entries whose placement timestamp is
+// strictly before t without decoding any mocks.
+func (d *DiskMocks) CountBefore(t time.Time) (int, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return 0, fmt.Errorf("disk mocks: store closed")
+	}
+	if !d.finalize {
+		if err := d.finalizeLocked(); err != nil {
+			return 0, err
+		}
+	}
+	cut := t.UnixNano()
+	if d.compact != nil {
+		return d.compact.countBefore(cut)
+	}
+	return sort.Search(len(d.entries), func(k int) bool { return d.entries[k].placeTsNano >= cut }), nil
+}
+
 // LoadBefore returns mocks placed strictly before t (models.PlaceOf) — the
 // startup band routed to the startup tree. Repeated calls for the same
 // (loadGen, t) reuse a bounded decoded band cache and hand out ShallowCopy
@@ -1061,6 +1627,9 @@ func (d *DiskMocks) LoadBefore(t time.Time) ([]*models.Mock, error) {
 		var used int64
 		for k, e := range sel {
 			est := 2*int64(e.length) + decodedOverhead
+			if e.respOff >= 0 && decoded[k] != nil && !decoded[k].HasSpilledResponse() {
+				est += 2 * int64(e.respLen)
+			}
 			if used+est <= budget {
 				cached[k] = decoded[k]
 				used += est
@@ -1134,25 +1703,42 @@ func (d *DiskMocks) RangeRecordedBefore(t time.Time, visit func(m *models.Mock) 
 	}
 	cut := t.UnixNano()
 	var sel []diskEntry
+	alreadySorted := false
 	if d.compact != nil {
 		var err error
-		sel, err = d.compact.entriesReqBefore(cut)
+		sel, alreadySorted, err = d.compact.entriesReqBefore(cut)
 		d.mu.Unlock()
 		if err != nil {
 			return err
 		}
 	} else {
-		for _, e := range d.entries {
-			if e.reqTsNano <= cut {
-				sel = append(sel, e)
+		if d.finalize && len(d.placed) == 0 {
+			n := sort.Search(len(d.entries), func(i int) bool {
+				return d.entries[i].reqTsNano > cut
+			})
+			if n > 0 {
+				sel = append([]diskEntry(nil), d.entries[:n]...)
+			}
+			alreadySorted = true
+		} else {
+			for _, e := range d.entries {
+				if e.reqTsNano <= cut {
+					sel = append(sel, e)
+				}
 			}
 		}
 		d.mu.Unlock()
 	}
-	sortRecorded(sel, entryRequest)
-	keep := d.keeper.Load()
+	if !alreadySorted {
+		sortRecorded(sel, entryRequest)
+	}
+	var keep *RecordingKeeper
+	if !isWholeSetBeforeCutoff(t) || diskEntriesFitKeeper(sel) {
+		keep = d.keeper.Load()
+	}
+	var walkBuf []byte
 	for _, e := range sel {
-		m, err := d.recordedAt(e, keep)
+		m, err := d.recordedAtBuf(e, keep, &walkBuf)
 		if err != nil {
 			return err
 		}
@@ -1168,6 +1754,26 @@ func (d *DiskMocks) RangeRecordedBefore(t time.Time, visit func(m *models.Mock) 
 // caching into the learn RecordingKeeper. Each decoded mock is eligible for GC
 // as soon as visit returns unless visit retains it.
 func (d *DiskMocks) StreamRecorded(visit func(m *models.Mock) bool) error {
+	return d.streamRecorded(visit, false)
+}
+
+// StreamRecordedRequestsOnly streams every on-disk mock in ascending request
+// timestamp order like StreamRecorded, leaving spilled response payloads
+// elided on disk (with lazy hydrators attached). Only audited request/metadata
+// scanners (e.g. background recording derivation and destination discovery)
+// should call this.
+func (d *DiskMocks) StreamRecordedRequestsOnly(visit func(m *models.Mock) bool) error {
+	return d.streamRecorded(visit, true)
+}
+
+func (d *DiskMocks) streamRecorded(visit func(m *models.Mock) bool, requestsOnly bool) error {
+	var walkBuf []byte
+	decodeEntry := func(e diskEntry) (*models.Mock, error) {
+		if requestsOnly {
+			return d.readAtRequestsOnlyBuf(e, &walkBuf)
+		}
+		return d.readAtBuf(e, &walkBuf)
+	}
 	d.mu.Lock()
 	if d.closed {
 		d.mu.Unlock()
@@ -1204,7 +1810,7 @@ func (d *DiskMocks) StreamRecorded(visit func(m *models.Mock) bool) error {
 			d.mu.Unlock()
 			for _, e := range batch {
 				d.recordedReads.Add(1)
-				m, err := d.readAt(e)
+				m, err := decodeEntry(e)
 				if err != nil {
 					return err
 				}
@@ -1230,7 +1836,7 @@ func (d *DiskMocks) StreamRecorded(visit func(m *models.Mock) bool) error {
 	sortRecorded(sel, entryRequest)
 	for _, e := range sel {
 		d.recordedReads.Add(1)
-		m, err := d.readAt(e)
+		m, err := decodeEntry(e)
 		if err != nil {
 			return err
 		}
@@ -1247,20 +1853,24 @@ func (d *DiskMocks) StreamRecorded(visit func(m *models.Mock) bool) error {
 // recording of its own, as decode does.
 type RecordingKeeper func(key string, size int64, decode func() (*models.Mock, error)) (*models.Mock, error)
 
-// SetRecordingKeeper has k keep the recordings RangeRecordedBefore decodes,
-// so the learn step's calls, each of which reads every recording of the set
-// made before it, decode one once for the set where k has room, and at
-// each read where it has none, as with no keeper (nil).
+// SetRecordingKeeper has k keep the recordings RangeRecordedBefore (learn
+// step), RangeKeys (keyed reads), and small whole-kind or whole-set walks
+// (estimated decoded size <= maxWholeWalkKeeperBytes, all-or-nothing) decode,
+// so repeated learn, keyed, and small-set scans decode each mock once for the
+// set where k has room, and at each read where it has none, as with no keeper
+// (nil). Whole-kind and whole-set walks above maxWholeWalkKeeperBytes always
+// decode without k so large sets never fill the learn tier.
 func (d *DiskMocks) SetRecordingKeeper(k RecordingKeeper) {
 	if k == nil {
 		d.keeper.Store(nil)
 		return
 	}
 	d.keeper.Store(&k)
+	d.decodedCache.drop(d.currentCacheGen())
 }
 
-// RecordedReads is how many records RangeRecordedBefore has decoded, for
-// the rows.
+// RecordedReads is how many records recordedAt (RangeRecordedBefore,
+// RangeKeys, RangeKind) and StreamRecorded have decoded from storage.
 func (d *DiskMocks) RecordedReads() int64 { return d.recordedReads.Load() }
 
 // diskStores numbers the agent's stores (DiskMocks.id).
@@ -1270,19 +1880,78 @@ var diskStores atomic.Uint64
 // record's: its struct, its spec's and the maps and slices they hold.
 const decodedOverhead = 1 << 10
 
-// recordedAt is e's recording as RangeRecordedBefore hands it: kept by
-// keep where one is set (nil: decoded now). Its key names the store, how
-// its onLoad was set when it was read, and e's record.
+// maxWholeWalkKeeperBytes is the all-or-nothing estimated decoded byte cap
+// (using estDecodedBytes) under which a whole-kind (RangeKind) or whole-set
+// sentinel (RangeRecordedBefore with year >= 2200) walk populates keeper.
+// Above this cap the walk keeps nothing in keeper so large sets avoid filling
+// the learn tier while small sets stay warm across repeated scans.
+const maxWholeWalkKeeperBytes int64 = 8 << 20
+
+func kindHydratesSpilledResp(kind models.Kind) bool {
+	return kind == models.MySQL || kind == models.GRPC_EXPORT
+}
+
+func estDecodedBytes(e diskEntry) int64 {
+	return 2*int64(e.length) + decodedOverhead
+}
+
+// estDecodedBytesFor estimates the decoded heap of e; when includeResp is true
+// (MySQL/gRPC whole-kind walks where readAt hydrates spilled responses, and
+// whole-set sentinel walks), spilled respLen is included using the store's
+// 4.5x encoded-bytes ratio (EstimatedDecodedBytes).
+func estDecodedBytesFor(e diskEntry, includeResp bool) int64 {
+	n := estDecodedBytes(e)
+	if includeResp && e.respLen > 0 {
+		n += (int64(e.respLen) * 9) / 2
+	}
+	return n
+}
+
+func isWholeSetBeforeCutoff(t time.Time) bool {
+	return t.Year() >= 2200
+}
+
+func diskEntriesFitKeeper(es []diskEntry) bool {
+	var total int64
+	for _, e := range es {
+		total += estDecodedBytesFor(e, true)
+		if total > maxWholeWalkKeeperBytes {
+			return false
+		}
+	}
+	return true
+}
+
+func kindCandidatesFitKeeper(cs []kindCandidate, kind models.Kind) bool {
+	includeResp := kindHydratesSpilledResp(kind)
+	var total int64
+	for _, c := range cs {
+		total += estDecodedBytesFor(c.e, includeResp)
+		if total > maxWholeWalkKeeperBytes {
+			return false
+		}
+	}
+	return true
+}
+
+// recordedAt is e's recording as RangeRecordedBefore, RangeKeys, and small
+// RangeKind walks hand it: kept by keep where one is set (nil: decoded now).
+// Its key names the store, how its onLoad was set when it was read, and e's
+// record.
 func (d *DiskMocks) recordedAt(e diskEntry, keep *RecordingKeeper) (*models.Mock, error) {
+	return d.recordedAtBuf(e, keep, nil)
+}
+
+func (d *DiskMocks) recordedAtBuf(e diskEntry, keep *RecordingKeeper, scratch *[]byte) (*models.Mock, error) {
 	decode := func() (*models.Mock, error) {
 		d.recordedReads.Add(1)
-		return d.readAt(e)
+		return d.readAtBuf(e, scratch)
 	}
 	if keep == nil {
 		return decode()
 	}
 	key := strconv.FormatUint(d.id, 10) + ":" + strconv.FormatUint(d.loadGen.Load(), 10) + ":" + strconv.FormatInt(e.off, 10)
-	return (*keep)(key, 2*int64(e.length)+decodedOverhead, decode)
+	return (*keep)(key, estDecodedBytes(e), decode)
 }
 
 // LoadStatements returns the statement catalog: for each statement the mocks
@@ -1329,7 +1998,7 @@ func (d *DiskMocks) LoadDestinations() ([]*models.Mock, error) {
 	}
 	d.mu.Unlock()
 	sortRecorded(sel, entryRequest)
-	return d.decodeAll(sel)
+	return d.decodeAllRequestsOnly(sel)
 }
 
 // LoadHTTP1Destinations returns, in recorded order, the first mock on disk of
@@ -1351,7 +2020,7 @@ func (d *DiskMocks) LoadHTTP1Destinations() ([]*models.Mock, error) {
 	}
 	d.mu.Unlock()
 	sortRecorded(sel, entryRequest)
-	return d.decodeAll(sel)
+	return d.decodeAllRequestsOnly(sel)
 }
 
 // LoadByNames returns mocks by name (mapping-based replay ignores the window).
@@ -1382,6 +2051,10 @@ func (d *DiskMocks) LoadByNames(names []string) ([]*models.Mock, error) {
 	return d.decodeAll(sel)
 }
 
+// ErrDiskMocksClosed is returned when an operation runs against a closed
+// DiskMocks store.
+var ErrDiskMocksClosed = errors.New("disk mocks: store closed")
+
 // RangeKeys calls visit, in recorded order (request time), with each on-disk
 // mock of kind indexed under any of keys (models.RequestKeys), once each, until
 // visit returns false: its name, and load, which decodes it. Only what visit
@@ -1390,88 +2063,283 @@ func (d *DiskMocks) LoadByNames(names []string) ([]*models.Mock, error) {
 // recording of a test not begun yet (MockManager.FindStagedNotOwnedByKeys's
 // recording source).
 func (d *DiskMocks) RangeKeys(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error {
-	type candidate struct {
-		name string
-		e    diskEntry
+	return d.rangeKeysAppStartTimed(kind, keys, true, false, nil, nil, func(name string, _ int64, load func() (*models.Mock, error)) bool {
+		return visit(name, load)
+	})
+}
+
+// RangeKeysTimed visits EVERY on-disk entry of kind indexed under any of keys
+// in ascending recorded request-time order (skipping no per-test entries),
+// passing each entry's reqTsNano so multi-store callers can merge stores in
+// recorded order without decoding.
+func (d *DiskMocks) RangeKeysTimed(kind models.Kind, keys []string, visit func(name string, reqTsNano int64, load func() (*models.Mock, error)) bool) error {
+	return d.rangeKeysAppStartTimed(kind, keys, true, false, nil, nil, visit)
+}
+
+// RangeKeysSessionOnly is RangeKeys restricted to entries whose indexed
+// lifetime is not models.LifetimePerTest (used by app-start disk lookup so
+// non-resident per-test recordings belonging to tests are skipped before
+// decoding).
+func (d *DiskMocks) RangeKeysSessionOnly(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error {
+	return d.rangeKeysAppStartTimed(kind, keys, true, true, nil, nil, func(name string, _ int64, load func() (*models.Mock, error)) bool {
+		return visit(name, load)
+	})
+}
+
+// RangeKeysAppStartTimed visits on-disk entries matching keys in ascending
+// recorded request-time order, passing each entry's reqTsNano so multi-store
+// callers can merge stores in recorded order without decoding:
+//   - when includeNonResidentSession is true (unfilteredDisk), non-per-test
+//     entries are always visited and per-test entries are visited only when
+//     isResident(name) is true;
+//   - when includeNonResidentSession is false (per-test diskMocks), only
+//     entries for which isResident(name) is true are visited.
+//
+// Non-resident per-test entries are skipped by compact metadata before any
+// disk decode.
+func (d *DiskMocks) RangeKeysAppStartTimed(kind models.Kind, keys []string, includeNonResidentSession bool, isResident func(string) bool, visit func(name string, reqTsNano int64, load func() (*models.Mock, error)) bool) error {
+	return d.rangeKeysAppStartTimed(kind, keys, includeNonResidentSession, true, isResident, nil, visit)
+}
+
+// RangeKeysAppStartFiltered visits on-disk entries matching keys in ascending
+// recorded request-time order, deciding phase visibility from compact in-memory
+// metadata (skipMeta) BEFORE any disk decode. When includeOffHeapPerTest is
+// true (e.g. ExactPoolWindow holds kind off-heap), non-resident LifetimePerTest
+// entries are kept eligible and filtered solely by skipMeta instead of being
+// dropped for !isResident(name).
+func (d *DiskMocks) RangeKeysAppStartFiltered(kind models.Kind, keys []string, includeNonResidentSession, includeOffHeapPerTest bool, isResident func(string) bool, skipMeta func(OffHeapEntryMeta) bool, visit func(name string, reqTsNano int64, load func() (*models.Mock, error)) bool) error {
+	return d.rangeKeysAppStartTimed(kind, keys, includeNonResidentSession, !includeOffHeapPerTest, isResident, skipMeta, visit)
+}
+
+// RangeKeysFilteredRequestsOnly visits on-disk entries of kind matching any of
+// keys in ascending recorded request-time order, evaluating skipMeta against
+// compact in-memory metadata BEFORE any disk read or gob decode. Entries that
+// pass skipMeta are decoded requests-only (spilled responses stay on disk) via
+// a single reused walkScratch buffer with zero keeper retention, so streaming
+// callers (such as background write index scans) never retain decoded mocks or
+// hydrate spilled responses.
+func (d *DiskMocks) RangeKeysFilteredRequestsOnly(kind models.Kind, keys []string, skipMeta func(OffHeapEntryMeta) bool, visit func(name string, reqTsNano int64, load func() (*models.Mock, error)) bool) error {
+	cs, err := d.lookupKeyCandidatesShared(kind, keys)
+	if err != nil {
+		return err
 	}
-	var cs []candidate
-	seen := map[string]bool{}
-	d.mu.Lock()
-	if d.closed {
-		d.mu.Unlock()
-		return fmt.Errorf("disk mocks: store closed")
-	}
-	if d.compact != nil && !d.finalize {
-		if err := d.finalizeLocked(); err != nil {
-			d.mu.Unlock()
-			return err
-		}
-	}
-	if d.compact != nil {
-		wantKindID, hasKind := d.compact.kindIDOf(kind)
-		if hasKind && d.compact.keyIndex != nil {
-			hasDup := d.compact.hasDupNames()
-			for _, k := range keys {
-				if k == "" {
-					continue
-				}
-				idxs, err := d.compact.keyIndex.lookupGlobalIdxs(diskKey(kind, k), false)
-				if err != nil {
-					d.mu.Unlock()
-					return err
-				}
-				for _, gIdx := range idxs {
-					name, ce, de, err := d.compact.entryWithNameAt(int(gIdx))
-					if err != nil {
-						d.mu.Unlock()
-						return err
-					}
-					if ce.kindID != wantKindID || seen[name] {
-						continue
-					}
-					seen[name] = true
-					if hasDup {
-						latest, ok, err := d.findByNameLocked(name)
-						if err != nil {
-							d.mu.Unlock()
-							return err
-						}
-						if !ok {
-							continue
-						}
-						de = latest
-					}
-					cs = append(cs, candidate{name: name, e: de})
-				}
-			}
-		}
-	} else {
-		for _, k := range keys {
-			for _, name := range d.byKey[diskKey(kind, k)] {
-				if seen[name] {
-					continue
-				}
-				seen[name] = true
-				e, ok, err := d.findByNameLocked(name)
-				if err != nil {
-					d.mu.Unlock()
-					return err
-				}
-				if ok {
-					cs = append(cs, candidate{name: name, e: e})
-				}
-			}
-		}
-	}
-	d.mu.Unlock()
-	slices.SortFunc(cs, func(a, b candidate) int { return recordedFirst(a.e, b.e, entryRequest) })
+	var ws walkScratch
 	for _, c := range cs {
+		if skipMeta != nil {
+			lt := models.LifetimeSession
+			if c.origPerTest {
+				lt = models.LifetimePerTest
+			}
+			meta := OffHeapEntryMeta{
+				GlobalIdx:         c.gIdx,
+				Name:              c.name,
+				Kind:              kind,
+				ReqTsNano:         c.e.reqTsNano,
+				ResTsNano:         c.e.resTsNano,
+				PlaceTsNano:       c.e.placeTsNano,
+				OrigLifetime:      lt,
+				ProtocolPhase:     c.protocolPhase,
+				StartupDeclarable: c.e.startupDeclarable,
+				AppStartExempt:    c.e.appStartExempt,
+				BgScope:           c.e.bgScope,
+				de:                c.e,
+			}
+			if skipMeta(meta) {
+				continue
+			}
+		}
 		e := c.e
-		if !visit(c.name, func() (*models.Mock, error) { return d.readAt(e) }) {
+		gIdx := c.gIdx
+		loader := func() (*models.Mock, error) {
+			d.recordedReads.Add(1)
+			buf, release := ws.acquire()
+			defer release()
+			mk, lerr := d.readAtRequestsOnlyBuf(e, buf)
+			if lerr == nil && mk != nil && gIdx >= 0 {
+				mk.TestModeInfo.ID = gIdx
+			}
+			return mk, lerr
+		}
+		if !visit(c.name, c.e.reqTsNano, loader) {
 			return nil
 		}
 	}
 	return nil
+}
+
+type diskKeyEntryRef struct {
+	d         *DiskMocks
+	e         diskEntry
+	gIdx      int
+	allowKeep bool
+}
+
+func (r *diskKeyEntryRef) load() (*models.Mock, error) {
+	mk, lerr := r.d.loadSharedRecordedAt(r.e, r.allowKeep)
+	if lerr == nil && mk != nil && r.gIdx >= 0 {
+		mk.TestModeInfo.ID = r.gIdx
+	}
+	return mk, lerr
+}
+
+func (d *DiskMocks) rangeKeysAppStartTimed(kind models.Kind, keys []string, includeNonResidentSession, skipNonResidentPerTest bool, isResident func(string) bool, skipMeta func(OffHeapEntryMeta) bool, visit func(name string, reqTsNano int64, load func() (*models.Mock, error)) bool) error {
+	cs, err := d.lookupKeyCandidatesShared(kind, keys)
+	if err != nil {
+		return err
+	}
+	giantWalk := exceedsWholeWalkKeeperBudget(cs)
+	visitedIdx := 0
+	for _, c := range cs {
+		if skipNonResidentPerTest {
+			if !includeNonResidentSession {
+				if isResident == nil || !isResident(c.name) {
+					continue
+				}
+			} else if c.origPerTest {
+				if isResident == nil || !isResident(c.name) {
+					continue
+				}
+			}
+		}
+		if skipMeta != nil {
+			lt := models.LifetimeSession
+			if c.origPerTest {
+				lt = models.LifetimePerTest
+			}
+			meta := OffHeapEntryMeta{
+				GlobalIdx:         c.gIdx,
+				Name:              c.name,
+				Kind:              kind,
+				ReqTsNano:         c.e.reqTsNano,
+				ResTsNano:         c.e.resTsNano,
+				PlaceTsNano:       c.e.placeTsNano,
+				OrigLifetime:      lt,
+				ProtocolPhase:     c.protocolPhase,
+				StartupDeclarable: c.e.startupDeclarable,
+				AppStartExempt:    c.e.appStartExempt,
+				BgScope:           c.e.bgScope,
+				de:                c.e,
+			}
+			if skipMeta(meta) {
+				continue
+			}
+		}
+		ref := diskKeyEntryRef{
+			d:         d,
+			e:         c.e,
+			gIdx:      c.gIdx,
+			allowKeep: !giantWalk || visitedIdx < maxPerWalkKeeperLoads,
+		}
+		visitedIdx++
+		if !visit(c.name, c.e.reqTsNano, ref.load) {
+			return nil
+		}
+	}
+	return nil
+}
+
+// RangeKeysMeta visits lightweight metadata for each cold-cache-eligible
+// on-disk mock of kind indexed under any of keys (models.RequestKeys), in
+// key-index order (callers sort as needed), without decoding any mock body.
+// Excluded recordings (protocol-phase, undelivered, message deliveries, async
+// lanes) are skipped before visit. Each entry's Load decodes through
+// DiskMocks' shared singleflight byte-bounded cache (dropped on revision
+// change or Close), capping keeper retention on giant (>1,024-entry) walks.
+func (d *DiskMocks) RangeKeysMeta(kind models.Kind, keys []string, visit func(agent.ColdCacheEntry) bool) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	if len(keys) == 1 {
+		cs, err := d.lookupKeyCandidatesShared(kind, keys)
+		if err != nil {
+			return err
+		}
+		giantWalk := exceedsWholeWalkKeeperBudget(cs)
+		k := keys[0]
+		emittedIdx := 0
+		for _, c := range cs {
+			if c.e.coldExcluded {
+				continue
+			}
+			ref := diskColdEntryRef{
+				d:         d,
+				e:         c.e,
+				allowKeep: !giantWalk || emittedIdx < maxPerWalkKeeperLoads,
+			}
+			emittedIdx++
+			var recAt time.Time
+			if c.e.reqTsNano != 0 {
+				recAt = time.Unix(0, c.e.reqTsNano).UTC()
+			}
+			entry := agent.ColdCacheEntry{
+				Name:         c.name,
+				RecordedAt:   recAt,
+				Key:          k,
+				ColdExcluded: false,
+				Load:         ref.load,
+			}
+			if !visit(entry) {
+				return nil
+			}
+		}
+		return nil
+	}
+	var seen map[string]struct{}
+	emittedIdx := 0
+	for _, k := range keys {
+		if k == "" {
+			continue
+		}
+		cs, err := d.lookupKeyCandidatesShared(kind, []string{k})
+		if err != nil {
+			return err
+		}
+		giantWalk := exceedsWholeWalkKeeperBudget(cs)
+		for _, c := range cs {
+			if c.e.coldExcluded {
+				continue
+			}
+			if seen == nil {
+				seen = make(map[string]struct{}, len(cs))
+			}
+			if _, dup := seen[c.name]; dup {
+				continue
+			}
+			seen[c.name] = struct{}{}
+			allowKeep := (!giantWalk && emittedIdx < maxKeeperWalkCount) || emittedIdx < maxPerWalkKeeperLoads
+			ref := diskColdEntryRef{
+				d:         d,
+				e:         c.e,
+				allowKeep: allowKeep,
+			}
+			emittedIdx++
+			var recAt time.Time
+			if c.e.reqTsNano != 0 {
+				recAt = time.Unix(0, c.e.reqTsNano).UTC()
+			}
+			entry := agent.ColdCacheEntry{
+				Name:         c.name,
+				RecordedAt:   recAt,
+				Key:          k,
+				ColdExcluded: false,
+				Load:         ref.load,
+			}
+			if !visit(entry) {
+				return nil
+			}
+		}
+	}
+	return nil
+}
+
+type diskColdEntryRef struct {
+	d         *DiskMocks
+	e         diskEntry
+	allowKeep bool
+}
+
+func (r *diskColdEntryRef) load() (*models.Mock, error) {
+	return r.d.loadSharedRecordedAt(r.e, r.allowKeep)
 }
 
 // diskListsKind reports whether the on-disk store lists kind's mocks by kind
@@ -1484,7 +2352,7 @@ func (d *DiskMocks) RangeKeys(kind models.Kind, keys []string, visit func(name s
 // names, so a kind the disk does not list is never told whole with its
 // on-disk recordings missing.
 func diskListsKind(kind models.Kind) bool {
-	return provenswitch.On() || models.AnswerPlacedKind(kind)
+	return provenswitch.ExactMatching() || models.AnswerPlacedKind(kind)
 }
 
 // RangeKind calls visit, in recorded order (request time), with each on-disk
@@ -1494,6 +2362,219 @@ func diskListsKind(kind models.Kind) bool {
 // (MockManager.PairingCandidates's source), and a parser of the staged set
 // as recorded (MockManager.RangeRecordedSet).
 func (d *DiskMocks) RangeKind(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error {
+	_, err := d.rangeKindFiltered(kind, visit, false, nil)
+	return err
+}
+
+// RangeKindRequestsOnly ranges every on-disk mock of kind like RangeKind, but
+// load decodes without hydrating spilled response payloads and bypasses the
+// shared RecordingKeeper so spilled stubs are never cached for default readers.
+func (d *DiskMocks) RangeKindRequestsOnly(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error {
+	_, err := d.rangeKindFiltered(kind, visit, true, nil)
+	return err
+}
+
+// RangeKindFiltered ranges on-disk mocks of kind (full or requests-only),
+// evaluating skipMeta on compact in-memory metadata BEFORE invoking visit or
+// decoding from disk, and reporting whether any entry was skipped by skipMeta.
+func (d *DiskMocks) RangeKindFiltered(kind models.Kind, requestsOnly bool, skipMeta func(OffHeapEntryMeta) bool, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	return d.rangeKindFiltered(kind, visit, requestsOnly, skipMeta)
+}
+
+func (d *DiskMocks) rangeKindFiltered(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool, requestsOnly bool, skipMeta func(OffHeapEntryMeta) bool) (bool, error) {
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return false, fmt.Errorf("disk mocks: store closed")
+	}
+	if d.compact != nil && !d.finalize {
+		if err := d.finalizeLocked(); err != nil {
+			d.mu.Unlock()
+			return false, err
+		}
+	}
+	shouldSkip := func(c kindCandidate) bool {
+		if skipMeta == nil {
+			return false
+		}
+		lt := models.LifetimeSession
+		if c.origPerTest {
+			lt = models.LifetimePerTest
+		}
+		return skipMeta(OffHeapEntryMeta{
+			GlobalIdx:         -1,
+			Name:              c.name,
+			Kind:              kind,
+			ReqTsNano:         c.e.reqTsNano,
+			ResTsNano:         c.e.resTsNano,
+			PlaceTsNano:       c.e.placeTsNano,
+			OrigLifetime:      lt,
+			ProtocolPhase:     c.protocolPhase,
+			StartupDeclarable: c.e.startupDeclarable,
+			AppStartExempt:    c.e.appStartExempt,
+			BgScope:           c.e.bgScope,
+			de:                c.e,
+		})
+	}
+	if cached, ok := d.kindCache[kind]; ok {
+		d.mu.Unlock()
+		var keep *RecordingKeeper
+		if !requestsOnly && kindCandidatesFitKeeper(cached, kind) {
+			keep = d.keeper.Load()
+		}
+		var ws walkScratch
+		skippedAny := false
+		for _, c := range cached {
+			if shouldSkip(c) {
+				skippedAny = true
+				continue
+			}
+			e := c.e
+			var loader func() (*models.Mock, error)
+			if requestsOnly {
+				loader = func() (*models.Mock, error) {
+					d.recordedReads.Add(1)
+					buf, release := ws.acquire()
+					defer release()
+					return d.readAtRequestsOnlyBuf(e, buf)
+				}
+			} else {
+				loader = func() (*models.Mock, error) {
+					buf, release := ws.acquire()
+					defer release()
+					return d.recordedAtBuf(e, keep, buf)
+				}
+			}
+			if !visit(c.name, loader) {
+				return skippedAny, nil
+			}
+		}
+		return skippedAny, nil
+	}
+	cacheGen := d.kindCacheGen
+	var cs []kindCandidate
+	skippedAny := false
+	if d.compact != nil {
+		if wantKindID, ok := d.compact.kindIDOf(kind); ok && d.compact.kindCounts[kind] > 0 {
+			err := d.compact.rangeKindWithMeta(wantKindID, func(name string, ce compactEntry, de diskEntry) bool {
+				cand := kindCandidate{
+					name:          name,
+					e:             de,
+					origPerTest:   ce.origLifetime() == models.LifetimePerTest,
+					protocolPhase: ce.flags&compactFlagProtocolPhase != 0,
+				}
+				if skipMeta != nil && shouldSkip(cand) {
+					skippedAny = true
+					return true
+				}
+				cs = append(cs, cand)
+				return true
+			})
+			if err != nil {
+				d.mu.Unlock()
+				return false, err
+			}
+		}
+	} else {
+		names := d.byKind[kind]
+		cs = make([]kindCandidate, 0, len(names))
+		seen := make(map[string]bool, len(names))
+		for _, name := range names {
+			if seen[name] || d.kindOf[name] != kind {
+				continue
+			}
+			seen[name] = true
+			e, ok, err := d.findByNameLocked(name)
+			if err != nil {
+				d.mu.Unlock()
+				return false, err
+			}
+			if ok {
+				cand := kindCandidate{name: name, e: e}
+				if skipMeta != nil && shouldSkip(cand) {
+					skippedAny = true
+					continue
+				}
+				cs = append(cs, cand)
+			}
+		}
+	}
+	d.mu.Unlock()
+	slices.SortFunc(cs, func(a, b kindCandidate) int { return recordedFirst(a.e, b.e, entryRequest) })
+	if skipMeta == nil {
+		var estBytes int64
+		for _, c := range cs {
+			estBytes += int64(len(c.name)) + 96
+		}
+		if estBytes <= maxKindCacheBytes {
+			d.mu.Lock()
+			if !d.closed && d.kindCacheGen == cacheGen && d.kindCacheBytes+estBytes <= maxKindCacheBytes {
+				if d.kindCache == nil {
+					d.kindCache = make(map[models.Kind][]kindCandidate, 4)
+				}
+				if _, exists := d.kindCache[kind]; !exists {
+					d.kindCache[kind] = cs
+					d.kindCacheBytes += estBytes
+				}
+			}
+			d.mu.Unlock()
+		}
+	}
+	var keep *RecordingKeeper
+	if !requestsOnly && kindCandidatesFitKeeper(cs, kind) {
+		keep = d.keeper.Load()
+	}
+	var ws walkScratch
+	for _, c := range cs {
+		e := c.e
+		var loader func() (*models.Mock, error)
+		if requestsOnly {
+			loader = func() (*models.Mock, error) {
+				d.recordedReads.Add(1)
+				buf, release := ws.acquire()
+				defer release()
+				return d.readAtRequestsOnlyBuf(e, buf)
+			}
+		} else {
+			loader = func() (*models.Mock, error) {
+				buf, release := ws.acquire()
+				defer release()
+				return d.recordedAtBuf(e, keep, buf)
+			}
+		}
+		if !visit(c.name, loader) {
+			return skippedAny, nil
+		}
+	}
+	return skippedAny, nil
+}
+
+// RangeAll calls visit with every on-disk mock across ALL kinds, once each by
+// name, until visit returns false: its name, and load, which decodes it on
+// demand. Unlike RangeKind, RangeAll does not filter by kind or diskListsKind,
+// so set-wide origin indexing observes every parser's on-disk recordings.
+func (d *DiskMocks) RangeAll(visit func(name string, load func() (*models.Mock, error)) bool) error {
+	return d.rangeAll(visit, false)
+}
+
+// RangeAllRequestsOnly ranges every on-disk mock across all kinds like
+// RangeAll, leaving spilled response payloads elided on disk (with lazy
+// hydrators attached) for explicit opt-in index/proof scanners that inspect
+// requests or hydrate one ShallowCopy at a time.
+func (d *DiskMocks) RangeAllRequestsOnly(visit func(name string, load func() (*models.Mock, error)) bool) error {
+	return d.rangeAll(visit, true)
+}
+
+func (d *DiskMocks) rangeAll(visit func(name string, load func() (*models.Mock, error)) bool, requestsOnly bool) error {
+	var ws walkScratch
+	decodeEntry := func(e diskEntry) (*models.Mock, error) {
+		buf, release := ws.acquire()
+		defer release()
+		if requestsOnly {
+			return d.readAtRequestsOnlyBuf(e, buf)
+		}
+		return d.readAtBuf(e, buf)
+	}
 	type candidate struct {
 		name string
 		e    diskEntry
@@ -1511,42 +2592,33 @@ func (d *DiskMocks) RangeKind(kind models.Kind, visit func(name string, load fun
 	}
 	var cs []candidate
 	if d.compact != nil {
-		if wantKindID, ok := d.compact.kindIDOf(kind); ok && d.compact.kindCounts[kind] > 0 {
-			err := d.compact.rangeNamesWithMeta(func(name string, ce compactEntry, de diskEntry) bool {
-				if ce.kindID == wantKindID && ce.flags&compactFlagListedKind != 0 {
-					cs = append(cs, candidate{name: name, e: de})
-				}
-				return true
-			})
-			if err != nil {
-				d.mu.Unlock()
-				return err
-			}
+		err := d.compact.rangeAllEntries(func(name string, de diskEntry) bool {
+			cs = append(cs, candidate{name: name, e: de})
+			return true
+		})
+		if err != nil {
+			d.mu.Unlock()
+			return err
 		}
 	} else {
-		names := d.byKind[kind]
-		cs = make([]candidate, 0, len(names))
-		seen := make(map[string]bool, len(names))
-		for _, name := range names {
-			if seen[name] || d.kindOf[name] != kind {
+		// Emit every named mock once (using byName's latest entry) plus every
+		// truly unnamed entry (tracked explicitly in unnamedEntries so
+		// superseded duplicates of named mocks can never leak out).
+		cs = make([]candidate, 0, len(d.byName)+len(d.unnamedEntries))
+		for name, e := range d.byName {
+			if name == "" {
 				continue
 			}
-			seen[name] = true
-			e, ok, err := d.findByNameLocked(name)
-			if err != nil {
-				d.mu.Unlock()
-				return err
-			}
-			if ok {
-				cs = append(cs, candidate{name: name, e: e})
-			}
+			cs = append(cs, candidate{name: name, e: e})
+		}
+		for _, e := range d.unnamedEntries {
+			cs = append(cs, candidate{name: fmt.Sprintf("__disk_%d", e.off), e: e})
 		}
 	}
 	d.mu.Unlock()
-	slices.SortFunc(cs, func(a, b candidate) int { return recordedFirst(a.e, b.e, entryRequest) })
 	for _, c := range cs {
 		e := c.e
-		if !visit(c.name, func() (*models.Mock, error) { return d.readAt(e) }) {
+		if !visit(c.name, func() (*models.Mock, error) { return decodeEntry(e) }) {
 			return nil
 		}
 	}
@@ -1674,6 +2746,12 @@ func (d *DiskMocks) noteClockLocked(name, clock string) {
 // diskKey is the byKey index of kind and request key.
 func diskKey(kind models.Kind, key string) string { return string(kind) + "\x00" + key }
 
+// diskKeyless namespaces the per-kind keyless recordings list separately from
+// diskKey(kind, key) so recordings of a keyed kind with no non-empty
+// models.RequestKeys can be walked without scanning keyed recordings or
+// colliding with any parser key.
+func diskKeyless(kind models.Kind) string { return "\x00keyless\x00" + string(kind) }
+
 // LoadAll returns every on-disk mock (lax mode needs the full per-test set).
 func (d *DiskMocks) LoadAll() ([]*models.Mock, error) {
 	d.loadAllCalls.Add(1)
@@ -1705,8 +2783,22 @@ func (d *DiskMocks) LoadAll() ([]*models.Mock, error) {
 
 func (d *DiskMocks) decodeAll(sel []diskEntry) ([]*models.Mock, error) {
 	out := make([]*models.Mock, 0, len(sel))
+	var walkBuf []byte
 	for _, e := range sel {
-		m, err := d.readAt(e)
+		m, err := d.readAtBuf(e, &walkBuf)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, nil
+}
+
+func (d *DiskMocks) decodeAllRequestsOnly(sel []diskEntry) ([]*models.Mock, error) {
+	out := make([]*models.Mock, 0, len(sel))
+	var walkBuf []byte
+	for _, e := range sel {
+		m, err := d.readAtRequestsOnlyBuf(e, &walkBuf)
 		if err != nil {
 			return nil, err
 		}
@@ -1903,8 +2995,9 @@ func (d *DiskMocks) decodeIndexed(sel []indexedDiskEntry) ([]IndexedMock, error)
 		return nil, nil
 	}
 	out := make([]IndexedMock, 0, len(sel))
+	var walkBuf []byte
 	for _, ie := range sel {
-		m, err := d.readAt(ie.de)
+		m, err := d.readAtBuf(ie.de, &walkBuf)
 		if err != nil {
 			return nil, err
 		}
@@ -1939,9 +3032,368 @@ func (d *DiskMocks) LoadPinnedWithIdx() ([]IndexedMock, error) {
 	return d.decodeIndexed(sel)
 }
 
+// LoadPinnedForKindsWithIdx decodes pinned mocks whose Kind satisfies allow,
+// up to limit entries (0 means unbounded). If more than limit matching pinned
+// entries exist, it returns (nil, true, nil) without decoding any of them.
+func (d *DiskMocks) LoadPinnedForKindsWithIdx(allow func(models.Kind) bool, limit int) ([]IndexedMock, bool, error) {
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return nil, false, fmt.Errorf("disk mocks: store closed")
+	}
+	if d.compact == nil {
+		d.mu.Unlock()
+		return nil, false, nil
+	}
+	if !d.finalize {
+		if err := d.finalizeLocked(); err != nil {
+			d.mu.Unlock()
+			return nil, false, err
+		}
+	}
+	sel, overflow, err := d.compact.pinnedEntriesForKindsWithIdx(allow, limit)
+	d.mu.Unlock()
+	if err != nil || overflow {
+		return nil, overflow, err
+	}
+	decoded, err := d.decodeIndexed(sel)
+	return decoded, false, err
+}
+
+// LoadReqKeyPinnedForKindsWithIdx decodes entries marked compactProtoFlagReqKeyPinned
+// (universally pinned or keyless) whose Kind satisfies allow, up to limit entries.
+// If more than limit matching entries exist, returns (nil, true, nil) without decoding.
+func (d *DiskMocks) LoadReqKeyPinnedForKindsWithIdx(allow func(models.Kind) bool, limit int) ([]IndexedMock, bool, error) {
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return nil, false, fmt.Errorf("disk mocks: store closed")
+	}
+	if d.compact == nil {
+		d.mu.Unlock()
+		return nil, false, nil
+	}
+	if !d.finalize {
+		if err := d.finalizeLocked(); err != nil {
+			d.mu.Unlock()
+			return nil, false, err
+		}
+	}
+	sel, overflow, err := d.compact.reqKeyPinnedEntriesForKindsWithIdx(allow, limit)
+	d.mu.Unlock()
+	if err != nil || overflow {
+		return nil, overflow, err
+	}
+	decoded, err := d.decodeIndexed(sel)
+	return decoded, false, err
+}
+
+// HasWindowKeyIndex reports whether d holds a finalized-capable compact index
+// populated by a WindowKeyExtractor (so compactFlagPinned accurately marks
+// every pinned mock of each kind with a registered extractor).
+func (d *DiskMocks) HasWindowKeyIndex() bool {
+	if d == nil {
+		return false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return !d.closed && d.compact != nil && d.windowKeyExtractor != nil
+}
+
+// RangePinnedKind visits every on-disk mock of kind marked pinned by
+// WindowKeyExtractor (compactFlagPinned) without decoding any key-paged
+// entries. Returns (false, nil) when d lacks a compact index or
+// WindowKeyExtractor so callers can fall back to RangeKind cleanly.
+func (d *DiskMocks) RangePinnedKind(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return false, fmt.Errorf("disk mocks: store closed")
+	}
+	if d.compact == nil || d.windowKeyExtractor == nil {
+		d.mu.Unlock()
+		return false, nil
+	}
+	if !d.finalize {
+		if err := d.finalizeLocked(); err != nil {
+			d.mu.Unlock()
+			return false, err
+		}
+	}
+	sel, _, err := d.compact.pinnedEntriesForKindsWithIdx(func(k models.Kind) bool { return k == kind }, 0)
+	d.mu.Unlock()
+	if err != nil {
+		return false, err
+	}
+	keep := d.keeper.Load()
+	var ws walkScratch
+	for _, item := range sel {
+		e := item.de
+		loader := func() (*models.Mock, error) {
+			buf, release := ws.acquire()
+			defer release()
+			return d.recordedAtBuf(e, keep, buf)
+		}
+		if !visit(item.name, loader) {
+			return true, nil
+		}
+	}
+	return true, nil
+}
+
+// RangeHTTPWordSkelByKeys streams ONLY the HTTP request key fields (Name,
+// Method, URL, Body) for on-disk HTTP mocks matching windowKeys plus all
+// pinned HTTP mocks, using ONE reused raw scratch buffer, ONE keptDecoder, and
+// ONE zeroed gob projection struct (skipping Header, HTTPResp, Metadata,
+// Noise, and Variables at the wire level). Returns (false, nil) when d lacks a
+// finalized window-key index so callers fall back to RangeHTTPWordSkelAll.
+func (d *DiskMocks) RangeHTTPWordSkelByKeys(windowKeys []string, visit func(name, method, rawURL string, body []byte) bool) (bool, error) {
+	if len(windowKeys) == 0 {
+		return false, nil
+	}
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return false, fmt.Errorf("disk mocks: store closed")
+	}
+	if d.compact == nil || d.windowKeyExtractor == nil || d.compact.keyIndex == nil {
+		d.mu.Unlock()
+		return false, nil
+	}
+	if !d.finalize {
+		if err := d.finalizeLocked(); err != nil {
+			d.mu.Unlock()
+			return false, err
+		}
+	}
+	wantKindID, hasHTTP := d.compact.kindIDOf(models.HTTP)
+	if !hasHTTP || d.compact.kindCounts[models.HTTP] == 0 {
+		d.mu.Unlock()
+		return true, nil
+	}
+	var idxs []uint32
+	for _, k := range windowKeys {
+		if k == "" {
+			continue
+		}
+		part, err := d.compact.keyIndex.lookupGlobalIdxs(k, true)
+		if err != nil {
+			d.mu.Unlock()
+			return false, err
+		}
+		idxs = append(idxs, part...)
+	}
+	if len(idxs) > 1 {
+		slices.Sort(idxs)
+		idxs = slices.Compact(idxs)
+	}
+	var keyedSel []indexedDiskEntry
+	if len(idxs) > 0 {
+		var err error
+		keyedSel, err = d.compact.globalIdxsEntriesWithIdx(idxs)
+		if err != nil {
+			d.mu.Unlock()
+			return false, err
+		}
+	}
+	pinnedSel, _, err := d.compact.pinnedEntriesForKindsWithIdx(func(k models.Kind) bool { return k == models.HTTP }, 0)
+	d.mu.Unlock()
+	if err != nil {
+		return false, err
+	}
+	entries := make([]diskEntry, 0, len(keyedSel)+len(pinnedSel))
+	seenIdx := make(map[int]struct{}, len(keyedSel)+len(pinnedSel))
+	for _, item := range keyedSel {
+		if item.ce.kindID != wantKindID {
+			continue
+		}
+		if _, dup := seenIdx[item.globalIdx]; dup {
+			continue
+		}
+		seenIdx[item.globalIdx] = struct{}{}
+		entries = append(entries, item.de)
+	}
+	for _, item := range pinnedSel {
+		if _, dup := seenIdx[item.globalIdx]; dup {
+			continue
+		}
+		seenIdx[item.globalIdx] = struct{}{}
+		entries = append(entries, item.de)
+	}
+	if err := d.streamHTTPWordSkelEntries(entries, visit); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// RangeHTTPWordSkelAll streams ONLY the HTTP request key fields (Name, Method,
+// URL, Body) for every on-disk HTTP mock without materializing d.kindCache or
+// decoding full models.Mock structs.
+func (d *DiskMocks) RangeHTTPWordSkelAll(visit func(name, method, rawURL string, body []byte) bool) error {
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return fmt.Errorf("disk mocks: store closed")
+	}
+	if d.compact != nil && !d.finalize {
+		if err := d.finalizeLocked(); err != nil {
+			d.mu.Unlock()
+			return err
+		}
+	}
+	var entries []diskEntry
+	if d.compact != nil {
+		if wantKindID, ok := d.compact.kindIDOf(models.HTTP); ok && d.compact.kindCounts[models.HTTP] > 0 {
+			entries = make([]diskEntry, 0, d.compact.kindCounts[models.HTTP])
+			err := d.compact.rangeKindWithMeta(wantKindID, func(_ string, _ compactEntry, de diskEntry) bool {
+				entries = append(entries, de)
+				return true
+			})
+			if err != nil {
+				d.mu.Unlock()
+				return err
+			}
+		}
+	} else {
+		names := d.byKind[models.HTTP]
+		entries = make([]diskEntry, 0, len(names))
+		seen := make(map[string]bool, len(names))
+		for _, name := range names {
+			if seen[name] || d.kindOf[name] != models.HTTP {
+				continue
+			}
+			seen[name] = true
+			e, ok, err := d.findByNameLocked(name)
+			if err != nil {
+				d.mu.Unlock()
+				return err
+			}
+			if ok {
+				entries = append(entries, e)
+			}
+		}
+	}
+	d.mu.Unlock()
+	return d.streamHTTPWordSkelEntries(entries, visit)
+}
+
+func (d *DiskMocks) streamHTTPWordSkelEntries(entries []diskEntry, visit func(name, method, rawURL string, body []byte) bool) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	wd := d.newRecordWalkDecoder()
+	defer wd.close()
+	var walkBuf []byte
+	var proj httpWordSkelMockProj
+	for _, e := range entries {
+		d.diskLoads.Add(1)
+		d.recordedReads.Add(1)
+		raw, err := d.bytesAtInto(&walkBuf, e.off, e.length)
+		if err != nil {
+			return fmt.Errorf("disk mocks: read word-skel at %d: %w", e.off, err)
+		}
+		// Zero proj before EVERY decode: encoding/gob skips zero fields on the
+		// wire and would otherwise retain prior Body/BodyRaw/Method/URL values.
+		proj = httpWordSkelMockProj{}
+		if err := wd.decodeInto(e.off, raw, &proj); err != nil {
+			return fmt.Errorf("disk mocks: decode word-skel at %d: %w", e.off, err)
+		}
+		if proj.Kind != models.HTTP || proj.Spec.HTTPReq == nil {
+			continue
+		}
+		r := proj.Spec.HTTPReq
+		var body []byte
+		if r.BodyUndecoded {
+			body = []byte(r.BodyRaw)
+		} else if r.Body != "" {
+			body = []byte(r.Body)
+		}
+		if !visit(proj.Name, string(r.Method), r.URL, body) {
+			return nil
+		}
+	}
+	return nil
+}
+
+// LoadKeylessForKindsWithIdx decodes every mock indexed under diskKeyless(kind)
+// (i.e. models.RequestKeys returned empty for a kind with RegisterRequestKeys)
+// whose kind satisfies allow, returning overflow=true if more than limit
+// matching entries exist (when limit > 0).
+func (d *DiskMocks) LoadKeylessForKindsWithIdx(allow func(models.Kind) bool, limit int) ([]IndexedMock, bool, error) {
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return nil, false, fmt.Errorf("disk mocks: store closed")
+	}
+	if d.compact == nil || d.compact.keyIndex == nil {
+		d.mu.Unlock()
+		return nil, false, nil
+	}
+	if !d.finalize {
+		if err := d.finalizeLocked(); err != nil {
+			d.mu.Unlock()
+			return nil, false, err
+		}
+	}
+	var globalIdxs []uint32
+	for _, k := range d.compact.kinds {
+		if allow != nil && !allow(k) {
+			continue
+		}
+		idxs, err := d.compact.keyIndex.lookupGlobalIdxs(diskKeyless(k), false)
+		if err != nil {
+			d.mu.Unlock()
+			return nil, false, err
+		}
+		if limit > 0 && len(globalIdxs)+len(idxs) > limit {
+			d.mu.Unlock()
+			return nil, true, nil
+		}
+		globalIdxs = append(globalIdxs, idxs...)
+	}
+	d.mu.Unlock()
+	if len(globalIdxs) == 0 {
+		return nil, false, nil
+	}
+	if len(globalIdxs) > 1 {
+		slices.Sort(globalIdxs)
+		globalIdxs = slices.Compact(globalIdxs)
+	}
+	mocks, err := d.LoadGlobalIdxsWithIdx(globalIdxs)
+	return mocks, false, err
+}
+
+// KindsPresent returns the distinct mock kinds stored in this DiskMocks.
+func (d *DiskMocks) KindsPresent() []models.Kind {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return nil
+	}
+	if d.compact != nil {
+		return d.compact.kindsPresent()
+	}
+	seen := make(map[models.Kind]struct{}, 4)
+	for _, k := range d.kindOf {
+		seen[k] = struct{}{}
+	}
+	out := make([]models.Kind, 0, len(seen))
+	for k := range seen {
+		out = append(out, k)
+	}
+	return out
+}
+
 // LoadKindWithIdx decodes every mock of kind in canonical sorted order along
 // with its exact globalIdx.
 func (d *DiskMocks) LoadKindWithIdx(kind models.Kind) ([]IndexedMock, error) {
+	return d.LoadKindMatchingWithIdx(kind, nil)
+}
+
+// LoadKindMatchingWithIdx decodes only mocks of kind satisfying keep (checked
+// against compact in-memory metadata with zero disk reads for rejected entries)
+// in canonical sorted order along with each entry's exact globalIdx.
+func (d *DiskMocks) LoadKindMatchingWithIdx(kind models.Kind, keep func(globalIdx int, name string, placeTsNano int64) bool) ([]IndexedMock, error) {
 	d.mu.Lock()
 	if d.closed {
 		d.mu.Unlock()
@@ -1957,7 +3409,7 @@ func (d *DiskMocks) LoadKindWithIdx(kind models.Kind) ([]IndexedMock, error) {
 			return nil, err
 		}
 	}
-	sel, err := d.compact.kindEntriesWithIdx(kind)
+	sel, err := d.compact.kindEntriesMatchingWithIdx(kind, keep)
 	d.mu.Unlock()
 	if err != nil {
 		return nil, err
@@ -2163,6 +3615,7 @@ func (d *DiskMocks) ReadOffHeapChunk(startIdx, chunkSize int) ([]OffHeapEntryMet
 			Name:            ie.name,
 			Kind:            kind,
 			ReqTsNano:       ie.ce.reqTsNano,
+			PlaceTsNano:     ie.ce.placeTsNano,
 			PreSetSortOrder: d.compact.preSetSortOrders[ie.de.off],
 			OrigLifetime:    ie.ce.origLifetime(),
 			de:              ie.de,
@@ -2181,7 +3634,7 @@ func (d *DiskMocks) LookupEntryMetaAt(globalIdx int) (OffHeapEntryMeta, bool, er
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.closed {
-		return OffHeapEntryMeta{}, false, fmt.Errorf("disk mocks: store closed")
+		return OffHeapEntryMeta{}, false, ErrDiskMocksClosed
 	}
 	if d.compact == nil {
 		return OffHeapEntryMeta{}, false, nil
@@ -2203,13 +3656,138 @@ func (d *DiskMocks) LookupEntryMetaAt(globalIdx int) (OffHeapEntryMeta, bool, er
 		kind = d.compact.kinds[ce.kindID]
 	}
 	return OffHeapEntryMeta{
-		GlobalIdx:       globalIdx,
-		Name:            name,
-		Kind:            kind,
-		ReqTsNano:       ce.reqTsNano,
-		PreSetSortOrder: d.compact.preSetSortOrders[de.off],
-		OrigLifetime:    ce.origLifetime(),
-		de:              de,
+		GlobalIdx:         globalIdx,
+		Name:              name,
+		Kind:              kind,
+		ReqTsNano:         ce.reqTsNano,
+		ResTsNano:         ce.resTsNano,
+		PlaceTsNano:       ce.placeTsNano,
+		PreSetSortOrder:   d.compact.preSetSortOrders[de.off],
+		OrigLifetime:      ce.origLifetime(),
+		Pinned:            ce.flags&compactFlagPinned != 0,
+		ReqKeyPinned:      ce.protoFlags&compactProtoFlagReqKeyPinned != 0,
+		ProtocolPhase:     ce.flags&compactFlagProtocolPhase != 0,
+		StartupDeclarable: ce.protoFlags&compactProtoFlagStartupDeclarable != 0,
+		AppStartExempt:    ce.protoFlags&compactProtoFlagAppStartExempt != 0,
+		BgScope:           ce.protoFlags&compactProtoFlagBgScope != 0,
+		de:                de,
+	}, true, nil
+}
+
+// HasAnyPass1Candidate reports whether any global index in idxs could possibly
+// receive a negative timestamp-mode SortOrder (filtered partition: pinned,
+// pre-set negative SortOrder, untimed, inside [tsStartNano, tsEndNano], or
+// startup before tsFirstStartNano). Takes d.mu once with zero allocations for
+// flat compact tables and fails safe (returns true) when segmented or overlays
+// are present.
+func (d *DiskMocks) HasAnyPass1Candidate(
+	idxs []uint32,
+	tsStartNano, tsEndNano int64,
+	hasFirstStart bool,
+	tsFirstStartNano int64,
+	hasOverlays bool,
+) (bool, error) {
+	if hasOverlays || len(idxs) == 0 {
+		return hasOverlays, nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return false, ErrDiskMocksClosed
+	}
+	if d.compact == nil {
+		return true, nil
+	}
+	if !d.finalize {
+		if err := d.finalizeLocked(); err != nil {
+			return false, err
+		}
+	}
+	if d.compact.segmented {
+		return true, nil
+	}
+	entries := d.compact.entries
+	preSet := d.compact.preSetSortOrders
+	hasPreSet := len(preSet) > 0
+	n := len(entries)
+	for _, g := range idxs {
+		gi := int(g)
+		if gi < 0 || gi >= n {
+			return true, nil
+		}
+		ce := &entries[gi]
+		if ce.flags&compactFlagPinned != 0 || ce.reqTsNano == 0 || ce.resTsNano == 0 {
+			return true, nil
+		}
+		if hasPreSet && preSet[ce.off] < 0 {
+			return true, nil
+		}
+		if (ce.placeTsNano >= tsStartNano && ce.placeTsNano <= tsEndNano) ||
+			(hasFirstStart && ce.placeTsNano < tsFirstStartNano) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// LookupEntryMetaByName returns off-heap metadata for name in O(log N)/O(1)
+// without decoding the mock body.
+func (d *DiskMocks) LookupEntryMetaByName(name string) (OffHeapEntryMeta, bool, error) {
+	if name == "" {
+		return OffHeapEntryMeta{}, false, nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return OffHeapEntryMeta{}, false, ErrDiskMocksClosed
+	}
+	if d.compact == nil {
+		e, ok := d.byName[name]
+		if !ok {
+			return OffHeapEntryMeta{}, false, nil
+		}
+		return OffHeapEntryMeta{
+			GlobalIdx:         -1,
+			Name:              name,
+			ReqTsNano:         e.reqTsNano,
+			ResTsNano:         e.resTsNano,
+			PlaceTsNano:       e.placeTsNano,
+			StartupDeclarable: e.startupDeclarable,
+			AppStartExempt:    e.appStartExempt,
+			BgScope:           e.bgScope,
+			ReqKeyPinned:      e.reqKeyPinned,
+			de:                e,
+		}, true, nil
+	}
+	if !d.finalize {
+		if err := d.finalizeLocked(); err != nil {
+			return OffHeapEntryMeta{}, false, err
+		}
+	}
+	gIdx, ce, de, ok, err := d.compact.findMetaByName(name)
+	if err != nil || !ok {
+		return OffHeapEntryMeta{}, false, err
+	}
+	var kind models.Kind
+	if int(ce.kindID) < len(d.compact.kinds) {
+		kind = d.compact.kinds[ce.kindID]
+	}
+	return OffHeapEntryMeta{
+		GlobalIdx:         gIdx,
+		Name:              name,
+		Kind:              kind,
+		ReqTsNano:         ce.reqTsNano,
+		ResTsNano:         ce.resTsNano,
+		PlaceTsNano:       ce.placeTsNano,
+		PreSetSortOrder:   d.compact.preSetSortOrders[de.off],
+		OrigLifetime:      ce.origLifetime(),
+		Pinned:            ce.flags&compactFlagPinned != 0,
+		ReqKeyPinned:      ce.protoFlags&compactProtoFlagReqKeyPinned != 0,
+		ProtocolPhase:     ce.flags&compactFlagProtocolPhase != 0,
+		StartupDeclarable: ce.protoFlags&compactProtoFlagStartupDeclarable != 0,
+		AppStartExempt:    ce.protoFlags&compactProtoFlagAppStartExempt != 0,
+		BgScope:           ce.protoFlags&compactProtoFlagBgScope != 0,
+		de:                de,
 	}, true, nil
 }
 
@@ -2479,6 +4057,7 @@ func (d *DiskMocks) IndexBytes() int64 {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	aux := d.byKeyBytes +
+		d.kindCacheBytes +
 		int64(len(d.kindOf))*64 +
 		int64(len(d.phase))*48 +
 		int64(len(d.clockOf))*48
@@ -2498,6 +4077,18 @@ func (d *DiskMocks) CompactIndexBytes() int64 {
 		return d.compact.ramBytes()
 	}
 	return int64(len(d.entries))*72 + int64(len(d.byName))*140
+}
+
+// HasCompactIndex reports whether the compact disk index is active on this
+// store (enabled via SetIndexBudget prior to Add).
+func (d *DiskMocks) HasCompactIndex() bool {
+	if d == nil {
+		return false
+	}
+	d.mu.Lock()
+	has := d.compact != nil
+	d.mu.Unlock()
+	return has
 }
 
 // IndexSegmented reports whether the compact disk index has spilled sorted time
@@ -2545,6 +4136,12 @@ func (d *DiskMocks) ShrinkCaches() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.beforeCache = beforeBandCache{}
+	d.kindCache = nil
+	d.kindCacheBytes = 0
+	d.kindCacheGen++
+	d.cacheGen.Store(d.kindCacheGen)
+	d.keyCache.drop(d.kindCacheGen)
+	d.decodedCache.drop(d.kindCacheGen)
 	if d.compact != nil {
 		d.compact.shrinkCache()
 	}
@@ -2576,14 +4173,21 @@ func (d *DiskMocks) findByNameLocked(name string) (diskEntry, bool, error) {
 func (d *DiskMocks) DiskBytes() int64 {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.tailInMem {
+		return d.fileBufOff
+	}
 	return d.offset - d.memEnd
 }
 
 // ResidentBytes returns the bytes of records kept in memory, at most the
-// store's budget (diagnostics/tests).
+// store's budget (or fallback cap when temp-file writes failed open into
+// memory; diagnostics/tests).
 func (d *DiskMocks) ResidentBytes() int64 {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.tailInMem {
+		return d.memEnd + int64(len(d.fileBuf))
+	}
 	return d.memEnd
 }
 
@@ -2597,7 +4201,16 @@ func (d *DiskMocks) Close() error {
 	d.closed = true
 	d.mem = nil
 	d.fileBuf = nil
+	d.tailInMem = false
+	d.records.releaseWriterLocked(d.offset)
+	d.records.clearDecoders()
 	d.beforeCache = beforeBandCache{}
+	d.kindCache = nil
+	d.kindCacheBytes = 0
+	d.kindCacheGen++
+	d.cacheGen.Store(d.kindCacheGen)
+	d.keyCache.drop(d.kindCacheGen)
+	d.decodedCache.drop(d.kindCacheGen)
 	if d.compact != nil {
 		d.compact.close()
 	}

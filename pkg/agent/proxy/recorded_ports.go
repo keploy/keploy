@@ -63,16 +63,28 @@ func portReached(m *models.Mock) (port uint32, known, counted bool) {
 // first mock of each (DiskMocks.Add), so a seed (recordedPorts.seed) reads
 // each port the whole recording reached, bounded by how many it reached. ""
 // for a mock portReached does not count.
-func reachedPortKey(m *models.Mock) string {
+// appendReachedPortKey appends reachedPortKey(m) to dst with zero heap
+// allocations when dst has at least 32 bytes of capacity.
+func appendReachedPortKey(dst []byte, m *models.Mock) []byte {
 	port, known, counted := portReached(m)
 	if !counted {
-		return ""
+		return dst
 	}
-	key := "reached\x00?"
+	dst = append(dst, "reached\x00"...)
 	if known {
-		key = "reached\x00" + strconv.FormatUint(uint64(port), 10)
+		dst = strconv.AppendUint(dst, uint64(port), 10)
+	} else {
+		dst = append(dst, '?')
 	}
-	return key + "\x00" + strconv.FormatBool(m.Spec.Metadata["startedByTests"] == "true")
+	if m.Spec.Metadata["startedByTests"] == "true" {
+		return append(dst, "\x00true"...)
+	}
+	return append(dst, "\x00false"...)
+}
+
+func reachedPortKey(m *models.Mock) string {
+	var buf [32]byte
+	return string(appendReachedPortKey(buf[:0], m))
 }
 
 func (s *portSet) add(m *models.Mock) {

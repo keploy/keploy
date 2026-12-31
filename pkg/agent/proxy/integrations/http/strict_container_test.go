@@ -102,8 +102,14 @@ func TestStrictMatchesAContainerByItsKey(t *testing.T) {
 		t.Fatalf("a recording of a container configured otherwise was served: %v", got)
 	}
 	plain := onHost("plain", "/queue", "localhost:49153")
-	if got, _ := matchOnce(t, ctx, getTo("/queue", "localhost:50001"), plain); got != nil {
-		t.Fatalf("a recording with no container, on another port, was served: %s", got.Name)
+	plainSame := onHost("plain-same", "/queue", "localhost:50001")
+	// Under the host-first rule, host/port differences rank same-host first and
+	// serve another port when no same-host recording exists.
+	if got, _ := matchOnce(t, ctx, getTo("/queue", "localhost:50001"), plain, plainSame); got == nil || got.Name != "plain-same" {
+		t.Fatalf("same-host ranking: served %v, want plain-same", got)
+	}
+	if got, _ := matchOnce(t, ctx, getTo("/queue", "localhost:50001"), plain); got == nil || got.Name != "plain" {
+		t.Fatalf("fallback to another port when same-host absent: served %v, want plain", got)
 	}
 	if got, _ := matchOnce(t, ctx, getTo("/queue", "localhost:49153"), plain); got == nil {
 		t.Fatal("a recording with no container, at the same authority, was not served")
@@ -160,47 +166,63 @@ func TestStrictARecordingOfAnUnnamedContainerMissesOnTheContainer(t *testing.T) 
 }
 
 // A name under .localhost is a virtual host like any other: a gateway on
-// this host (Traefik's whoami.localhost) routes by it.
+// this host (Traefik's whoami.localhost) routes by it. Under the host-first
+// rule, virtual-host differences rank same-host first and fall back when no
+// same-host recording exists.
 func TestStrictANameUnderLocalhostIsAVirtualHost(t *testing.T) {
 	t.Setenv("KEPLOY_PROVEN", "1")
 	s := newSession(containerIndex{"127.0.0.1:50001": localstack("live", fpQueue)})
 	rec := recordedFrom("api", "/obj", "api.localhost:49153", localstack("old", fpQueue), "s1")
-	useDefaultKeyer(t, s.k, rec)
+	recWeb := recordedFrom("web", "/obj", "web.localhost:49153", localstack("old", fpQueue), "s1")
+	useDefaultKeyer(t, s.k, rec, recWeb)
 	ctx := s.conn("c1", "127.0.0.1:50001")
 	if got, _ := matchOnce(t, ctx, getTo("/obj", "api.localhost:50001"), rec); got == nil {
 		t.Fatal("the same name on another port was not served")
 	}
+	if got, _ := matchOnce(t, ctx, getTo("/obj", "web.localhost:50001"), rec, recWeb); got == nil || got.Name != "web" {
+		t.Fatalf("web.localhost:50001 served %v, want web (same virtual host first)", got)
+	}
 	for _, h := range []string{"web.localhost:50001", "localhost:50001"} {
-		if got, _ := matchOnce(t, ctx, getTo("/obj", h), rec); got != nil {
-			t.Fatalf("%s was served the recording for api.localhost", h)
+		live := liveDestination(ctx, getTo("/obj", h))
+		if d := destinationDiff(live, rec); len(d) != 1 || d[0].Path != "host" {
+			t.Fatalf("%s: destinationDiff = %+v, want host diff against api.localhost", h, d)
+		}
+		if got, _ := matchOnce(t, ctx, getTo("/obj", h), rec); got == nil {
+			t.Fatalf("%s was refused when api.localhost was the only recording (host-first rule)", h)
 		}
 	}
 }
 
-// Behind one container the hostname the client sent must agree too: a
-// gateway or LocalStack routes by virtual host. Addresses (an IP literal or
-// localhost) name no virtual host, so a container reached by address on a
-// random port still matches its recording by address, while a recording by
-// name answers no call by address.
+// Behind one container the hostname the client sent ranks recordings: a
+// gateway or LocalStack routes by virtual host, while addresses (an IP literal
+// or localhost) name no virtual host. Under the host-first rule, same virtual
+// host / address ranks first and serves another host when none matches.
 func TestStrictComparesTheVirtualHostBehindAContainer(t *testing.T) {
 	t.Setenv("KEPLOY_PROVEN", "1")
 	s := newSession(containerIndex{"127.0.0.1:50001": localstack("live", fpQueue)})
 	byName := recordedFrom("bucket-a", "/obj", "bucket-a.s3.localhost.localstack.cloud:4566", localstack("old", fpQueue), "s1")
+	byNameB := recordedFrom("bucket-b", "/obj", "bucket-b.s3.localhost.localstack.cloud:4566", localstack("old", fpQueue), "s1")
 	byAddr := recordedFrom("by-addr", "/obj", "localhost:49153", localstack("old", fpQueue), "s1")
-	useDefaultKeyer(t, s.k, byName, byAddr)
+	useDefaultKeyer(t, s.k, byName, byNameB, byAddr)
 	ctx := s.conn("c1", "127.0.0.1:50001")
 	if got, _ := matchOnce(t, ctx, getTo("/obj", "bucket-a.s3.localhost.localstack.cloud:50001"), byName); got == nil {
 		t.Fatal("the same virtual host on another port was not served")
 	}
-	if got, _ := matchOnce(t, ctx, getTo("/obj", "bucket-b.s3.localhost.localstack.cloud:50001"), byName); got != nil {
-		t.Fatal("another virtual host behind the same container was served")
+	if got, _ := matchOnce(t, ctx, getTo("/obj", "bucket-b.s3.localhost.localstack.cloud:50001"), byName, byNameB); got == nil || got.Name != "bucket-b" {
+		t.Fatalf("bucket-b served %v, want bucket-b (same virtual host first)", got)
+	}
+	if got, _ := matchOnce(t, ctx, getTo("/obj", "bucket-b.s3.localhost.localstack.cloud:50001"), byName); got == nil {
+		t.Fatal("bucket-b was refused when bucket-a was the only recording (host-first rule)")
 	}
 	for _, h := range []string{"localhost:50001", "127.0.0.1:50001", "[::1]:50001"} {
-		if got, _ := matchOnce(t, ctx, getTo("/obj", h), byAddr); got == nil {
-			t.Fatalf("%s: a recording by address was not served to a call by address", h)
+		if got, _ := matchOnce(t, ctx, getTo("/obj", h), byName, byAddr); got == nil || got.Name != "by-addr" {
+			t.Fatalf("%s: served %v, want by-addr (address recording preferred over virtual host)", h, got)
 		}
-		if got, _ := matchOnce(t, ctx, getTo("/obj", h), byName); got != nil {
-			t.Fatalf("%s: a recording by virtual host was served to a call by address", h)
+		if d := destinationDiff(liveDestination(ctx, getTo("/obj", h)), byName); len(d) != 1 || d[0].Path != "host" {
+			t.Fatalf("%s: destinationDiff against byName = %+v, want host diff", h, d)
+		}
+		if got, _ := matchOnce(t, ctx, getTo("/obj", h), byName); got == nil {
+			t.Fatalf("%s: refused when byName was the only recording (host-first rule)", h)
 		}
 	}
 }

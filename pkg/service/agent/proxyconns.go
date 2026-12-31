@@ -38,6 +38,15 @@ func (a *Agent) proxyConnSides() (coreAgent.ProxyConnsReporter, coreAgent.Accept
 // count, or whose listener is not marked or has closed, gives an error
 // wrapping models.ErrProxyConnsUnsupported: "unknown", never 0.
 func (a *Agent) ProxyConns(ctx context.Context) (models.ProxyConnCounts, error) {
+	return a.proxyConns(ctx, true)
+}
+
+// proxyConns reads the proxy and kernel connection counts. When
+// includeNetDrops is false, intermediate looks during a settle read only the
+// listening socket's own drop counter (getsockopt SO_MEMINFO on Linux) instead
+// of reading /proc/self/net/netstat, keeping full liveness and consistency
+// checks while reserving the namespace counter read for once per settle.
+func (a *Agent) proxyConns(ctx context.Context, includeNetDrops bool) (models.ProxyConnCounts, error) {
 	h, p, err := a.proxyConnSides()
 	if err != nil {
 		return models.ProxyConnCounts{}, err
@@ -46,9 +55,25 @@ func (a *Agent) ProxyConns(ctx context.Context) (models.ProxyConnCounts, error) 
 	if err != nil {
 		return models.ProxyConnCounts{}, err
 	}
-	drops, err := p.ListenDrops()
-	if err != nil {
-		return models.ProxyConnCounts{}, err
+	var drops models.ListenDrops
+	if !includeNetDrops {
+		if ldr, ok := p.(coreAgent.ListenerDropsReader); ok {
+			own, err := ldr.ListenerOwnDrops()
+			if err != nil {
+				return models.ProxyConnCounts{}, err
+			}
+			drops = models.ListenDrops{Listener: own}
+		} else {
+			drops, err = p.ListenDrops()
+			if err != nil {
+				return models.ProxyConnCounts{}, err
+			}
+		}
+	} else {
+		drops, err = p.ListenDrops()
+		if err != nil {
+			return models.ProxyConnCounts{}, err
+		}
 	}
 	est, err := h.ProxyConnsEstablished(ctx)
 	if err != nil {
@@ -131,7 +156,7 @@ func (a *Agent) waitProxyPhases(ctx context.Context, counts models.ProxyConnCoun
 	if err != nil {
 		return err
 	}
-	if _, err := a.ProxyConns(ctx); err != nil {
+	if _, err := a.proxyConns(ctx, false); err != nil {
 		return err
 	}
 	if err := h.WaitAppConnsSettled(ctx, counts.AppConns); err != nil {
@@ -139,7 +164,7 @@ func (a *Agent) waitProxyPhases(ctx context.Context, counts models.ProxyConnCoun
 	}
 	// Every application connection read is now paired (its proxy side
 	// numbered) or lost: the proxy's count read now covers the paired ones.
-	now, err := a.ProxyConns(ctx)
+	now, err := a.proxyConns(ctx, false)
 	if err != nil {
 		return err
 	}
@@ -175,13 +200,13 @@ func (a *Agent) WaitProxyAccepted(ctx context.Context, n uint64) error {
 	}
 	// The counts must be readable, and agree, before and after: a wait that
 	// reaches n on a count that was lost is not settled.
-	if _, err := a.ProxyConns(ctx); err != nil {
+	if _, err := a.proxyConns(ctx, false); err != nil {
 		return err
 	}
 	if err := p.WaitAccepted(ctx, n); err != nil {
 		return err
 	}
-	_, err = a.ProxyConns(ctx)
+	_, err = a.proxyConns(ctx, false)
 	return err
 }
 

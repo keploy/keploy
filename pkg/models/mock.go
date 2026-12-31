@@ -53,8 +53,675 @@ const (
 	PostgresV3 Kind = "PostgresV3"
 
 	GRPC_EXPORT Kind = "gRPC"
-	Mongo       Kind = "Mongo"
-	DNS         Kind = "DNS"
+)
+
+// AutoLearnedNoiseMetaKey is the per-field metadata stamp written by
+// mocknoise.CloneWithLearnedNoise alongside Spec.ReqBodyNoise. Older versions
+// ignore unknown Spec.Metadata keys; in CI (learning off), MayServe still runs
+// Step 1 on stamped fields and skips Step 2 (repeats) ONLY for fields listed
+// here (never mock-wide).
+const AutoLearnedNoiseMetaKey = "keployAutoLearnedNoise"
+
+func escapeAutoLearnedNoiseToken(tok string) string {
+	if !strings.ContainsAny(tok, "%,") {
+		return tok
+	}
+	r := strings.ReplaceAll(tok, "%", "%25")
+	return strings.ReplaceAll(r, ",", "%2C")
+}
+
+func unescapeAutoLearnedNoiseToken(tok string) string {
+	if !strings.ContainsRune(tok, '%') {
+		return tok
+	}
+	var b strings.Builder
+	b.Grow(len(tok))
+	for i := 0; i < len(tok); i++ {
+		if tok[i] == '%' && i+2 < len(tok) {
+			h1, h2 := tok[i+1], tok[i+2]
+			if h1 == '2' && (h2 == 'C' || h2 == 'c') {
+				b.WriteByte(',')
+				i += 2
+				continue
+			}
+			if h1 == '2' && h2 == '5' {
+				b.WriteByte('%')
+				i += 2
+				continue
+			}
+		}
+		b.WriteByte(tok[i])
+	}
+	return b.String()
+}
+
+// EncodeAutoLearnedNoiseStamp encodes a list of field paths into a sorted,
+// deduplicated, comma-separated metadata stamp (percent-escaping literal ','
+// and '%' so JSON keys containing commas never collide with separate fields).
+func EncodeAutoLearnedNoiseStamp(paths []string) string {
+	if len(paths) == 0 {
+		return ""
+	}
+	seen := make(map[string]struct{}, len(paths))
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
+		tok := strings.TrimSpace(p)
+		if tok == "" {
+			continue
+		}
+		if _, dup := seen[tok]; dup {
+			continue
+		}
+		seen[tok] = struct{}{}
+		out = append(out, tok)
+	}
+	slices.Sort(out)
+	for i, tok := range out {
+		out[i] = escapeAutoLearnedNoiseToken(tok)
+	}
+	return strings.Join(out, ",")
+}
+
+// SplitAutoLearnedNoiseStamp parses a comma-separated per-field auto-learned
+// noise metadata value into sorted, deduplicated non-empty field paths.
+func SplitAutoLearnedNoiseStamp(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	start := 0
+	for i := 0; i <= len(raw); i++ {
+		if i < len(raw) && raw[i] != ',' {
+			continue
+		}
+		tok := unescapeAutoLearnedNoiseToken(strings.TrimSpace(raw[start:i]))
+		start = i + 1
+		if tok == "" {
+			continue
+		}
+		if _, dup := seen[tok]; dup {
+			continue
+		}
+		seen[tok] = struct{}{}
+		out = append(out, tok)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// MergeAutoLearnedNoiseStamp returns the sorted, deduplicated comma-separated
+// union of two per-field auto-learned noise stamp strings.
+func MergeAutoLearnedNoiseStamp(existing, incoming string) string {
+	if existing == "" {
+		return EncodeAutoLearnedNoiseStamp(SplitAutoLearnedNoiseStamp(incoming))
+	}
+	if incoming == "" {
+		return EncodeAutoLearnedNoiseStamp(SplitAutoLearnedNoiseStamp(existing))
+	}
+	paths := append(SplitAutoLearnedNoiseStamp(existing), SplitAutoLearnedNoiseStamp(incoming)...)
+	return EncodeAutoLearnedNoiseStamp(paths)
+}
+
+// ClearAutoLearnedNoise strips auto-learned noise marks from a MockState (used when a test had a non-background refused
+// or unanswered call or failed) while preserving any pre-existing manual
+// ReqBodyNoise fields not listed in AutoLearnedNoise.
+func ClearAutoLearnedNoise(st *MockState) {
+	if st == nil {
+		return
+	}
+	if st.AutoLearnedNoise == "" {
+		return
+	}
+	if st.AutoLearnedNoise != "" && len(st.ReqBodyNoise) > 0 {
+		stamped := make(map[string]struct{}, 4)
+		for _, f := range SplitAutoLearnedNoiseStamp(st.AutoLearnedNoise) {
+			stamped[f] = struct{}{}
+			if after, ok := strings.CutPrefix(f, "body."); ok {
+				stamped[after] = struct{}{}
+			} else {
+				stamped["body."+f] = struct{}{}
+			}
+		}
+		cleaned := make(map[string][]string, len(st.ReqBodyNoise))
+		for k, v := range st.ReqBodyNoise {
+			// Auto-learned marks always carry an empty pattern slice; never
+			// delete pre-existing manual regex patterns (len(v) > 0).
+			if len(v) == 0 {
+				if _, isAuto := stamped[strings.TrimSpace(k)]; isAuto {
+					continue
+				}
+			}
+			cleaned[k] = v
+		}
+		if len(cleaned) == 0 {
+			st.ReqBodyNoise = nil
+		} else {
+			st.ReqBodyNoise = cleaned
+		}
+	}
+	st.AutoLearnedNoise = ""
+}
+
+// BackgroundShapeKey returns a canonical protocol + target-bearing operation
+// shape key used to identify recurring background calls (called outside open
+// tests or recorded outside tests) so their refusals do not taint an open
+// test's clean-learning state.
+//
+// Bare verb-only keys without a structural target (e.g. "http|get",
+// "redis|get", or "sqs|sendmessage" with no key prefix, queue, topic, table,
+// or path) return "" so a refused background command can never collide with
+// and excuse an unrelated business refusal on the same protocol verb.
+func BackgroundShapeKey(protocol, operation, command, actualSummary string) string {
+	proto := normalizeBackgroundProto(protocol)
+	if proto == "" {
+		return ""
+	}
+	summary := stripPathTagAnnotation(strings.TrimSpace(actualSummary))
+	if summary == "" {
+		summary = stripPathTagAnnotation(strings.TrimSpace(operation))
+	}
+	switch {
+	case IsPathProtocol(proto):
+		return pathBackgroundShapeKey(proto, summary)
+	case isSQLCall(proto):
+		shape := strings.TrimSpace(CallShape(proto, summary))
+		if shape == "" || !strings.Contains(shape, " ") {
+			return ""
+		}
+		return proto + "|" + strings.ToLower(shape)
+	case isMongoCall(proto):
+		shape := strings.TrimSpace(CallShape(proto, summary))
+		if shape == "" && strings.TrimSpace(operation) != "" {
+			shape = strings.TrimSpace(CallShape(proto, strings.TrimSpace(operation)))
+		}
+		if shape == "" || !strings.Contains(shape, " ") {
+			return ""
+		}
+		return proto + "|" + strings.ToLower(shape)
+	default:
+		return nonPathBackgroundShapeKey(proto, operation, command, summary)
+	}
+}
+
+func pathBackgroundShapeKey(proto, summary string) string {
+	if summary == "" {
+		return ""
+	}
+	stripped := stripPathQueryAndFragment(summary)
+	shape := strings.TrimSpace(CallShape(proto, stripped))
+	if shape == "" {
+		return ""
+	}
+	fields := strings.Fields(shape)
+	if proto == "grpc" {
+		var target string
+		if len(fields) == 1 && strings.HasPrefix(fields[0], "/") {
+			target = strings.TrimSpace(fields[0])
+		} else if len(fields) >= 2 {
+			target = strings.TrimSpace(fields[1])
+		} else {
+			return ""
+		}
+		if !strings.HasPrefix(target, "/") || target == "/" || strings.HasSuffix(target, "/") {
+			return ""
+		}
+		canonQuery, _, okQuery := canonicalBackgroundQuery(summary, false)
+		if !okQuery {
+			return ""
+		}
+		key := "grpc|" + strings.ToLower(target)
+		if canonQuery != "" {
+			return key + "?" + canonQuery
+		}
+		return key
+	}
+	if len(fields) < 2 {
+		return ""
+	}
+	target := strings.TrimSpace(fields[1])
+	lowerTarget := strings.ToLower(target)
+	if target == "" || lowerTarget == "http://" || lowerTarget == "https://" || lowerTarget == "http:" || lowerTarget == "https:" {
+		return ""
+	}
+	isRootTarget := target == "/" || strings.HasSuffix(target, "/") || strings.HasSuffix(lowerTarget, "://")
+	canonQuery, _, okQuery := canonicalBackgroundQuery(summary, isRootTarget)
+	if !okQuery {
+		return ""
+	}
+	if isRootTarget && canonQuery == "" {
+		return ""
+	}
+	host := extractBackgroundURLHost(stripped)
+	var key string
+	if host != "" {
+		key = proto + "|" + host + "|" + strings.ToLower(shape)
+	} else {
+		key = proto + "|" + strings.ToLower(shape)
+	}
+	if canonQuery != "" {
+		return key + "?" + canonQuery
+	}
+	return key
+}
+
+func extractBackgroundURLHost(summary string) string {
+	fields := strings.Fields(summary)
+	var rawTarget string
+	if len(fields) >= 2 {
+		rawTarget = fields[1]
+	} else if len(fields) == 1 {
+		rawTarget = fields[0]
+	}
+	if rawTarget == "" {
+		return ""
+	}
+	idx := strings.Index(rawTarget, "://")
+	if idx <= 0 {
+		return ""
+	}
+	rest := rawTarget[idx+3:]
+	if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+		rest = rest[:slash]
+	}
+	if at := strings.LastIndexByte(rest, '@'); at >= 0 {
+		rest = rest[at+1:]
+	}
+	host := strings.ToLower(strings.TrimSpace(rest))
+	if host == "" {
+		return ""
+	}
+	switch strings.ToLower(rawTarget[:idx]) {
+	case "http":
+		host = strings.TrimSuffix(host, ":80")
+	case "https":
+		host = strings.TrimSuffix(host, ":443")
+	}
+	return host
+}
+
+// MockBackgroundShapeKey computes the canonical BackgroundShapeKey for a
+// recorded mock across HTTP, HTTP/2, gRPC, SQL, Mongo, and non-path protocols.
+func MockBackgroundShapeKey(mk *Mock) string {
+	if mk == nil {
+		return ""
+	}
+	if mk.PayloadOnDisk() {
+		return mk.onDisk.bgShapeKey
+	}
+	proto := string(mk.Kind)
+	var op, cmd string
+	if mk.Spec.Metadata != nil {
+		op = mk.Spec.Metadata["operation"]
+		cmd = mk.Spec.Metadata["command"]
+	}
+	if mk.Kind == GRPC_EXPORT && mk.Spec.GRPCReq != nil {
+		if path := strings.TrimSpace(mk.Spec.GRPCReq.Headers.PseudoHeaders[":path"]); path != "" {
+			if key := BackgroundShapeKey("grpc", op, cmd, path); key != "" {
+				return key
+			}
+		}
+	}
+	if mk.Kind == HTTP2 && mk.Spec.HTTP2Req != nil {
+		rawURL := strings.TrimSpace(mk.Spec.HTTP2Req.URL)
+		if rawURL != "" && !strings.Contains(rawURL, "://") && strings.HasPrefix(rawURL, "/") {
+			if auth := strings.TrimSpace(mk.Spec.HTTP2Req.Authority); auth != "" {
+				rawURL = "https://" + auth + rawURL
+			}
+		}
+		h2Summary := strings.TrimSpace(string(mk.Spec.HTTP2Req.Method)) + " " + rawURL
+		if key := BackgroundShapeKey("http2", op, cmd, h2Summary); key != "" {
+			return key
+		}
+	}
+	if mk.Kind == HTTP && mk.Spec.HTTPReq != nil {
+		httpSummary := strings.TrimSpace(string(mk.Spec.HTTPReq.Method)) + " " + strings.TrimSpace(mk.Spec.HTTPReq.URL)
+		if key := BackgroundShapeKey("http", op, cmd, httpSummary); key != "" {
+			return key
+		}
+	}
+	summary := MockSummaryFromSpec(mk)
+	return BackgroundShapeKey(proto, op, cmd, summary)
+}
+
+// MockOwnedBackgroundShapeKeys returns the canonical shape key(s) owned by an
+// open test's mock. For host-qualified HTTP/HTTP2 mocks (proto|host|method path),
+// it also returns the host-less path key (proto|method path) ONLY for
+// owned-shape fail-closed blocking so a relative-path refusal summary still
+// hits the open test's owned set without weakening host isolation in
+// startupBgShapes or knownBgShapes.
+func MockOwnedBackgroundShapeKeys(mk *Mock) []string {
+	key := MockBackgroundShapeKey(mk)
+	if key == "" {
+		return nil
+	}
+	if fallback := hostlessHTTPBackgroundShapeKey(key); fallback != "" && fallback != key {
+		return []string{key, fallback}
+	}
+	return []string{key}
+}
+
+func hostlessHTTPBackgroundShapeKey(key string) string {
+	first := strings.IndexByte(key, '|')
+	if first <= 0 {
+		return ""
+	}
+	proto := key[:first]
+	if proto != "http" && proto != "http2" {
+		return ""
+	}
+	rest := key[first+1:]
+	second := strings.IndexByte(rest, '|')
+	if second <= 0 {
+		return ""
+	}
+	return proto + "|" + rest[second+1:]
+}
+
+// IsMutatingHTTPBackgroundShape reports whether an HTTP/HTTP2 background shape
+// key represents a mutating write method (POST/PUT/DELETE/PATCH). Mutating
+// shapes owned by an open test are never excused by startupBgShapes.
+func IsMutatingHTTPBackgroundShape(key string) bool {
+	if !strings.HasPrefix(key, "http|") && !strings.HasPrefix(key, "http2|") {
+		return false
+	}
+	last := strings.LastIndexByte(key, '|')
+	if last < 0 || last+1 >= len(key) {
+		return false
+	}
+	tail := key[last+1:]
+	return strings.HasPrefix(tail, "post ") ||
+		strings.HasPrefix(tail, "put ") ||
+		strings.HasPrefix(tail, "delete ") ||
+		strings.HasPrefix(tail, "patch ")
+}
+
+// canonicalBackgroundQuery parses query parameters for pathBackgroundShapeKey.
+// On root/directory targets (e.g. "/", "host:port/", "https://host/"), ALL
+// query parameters are preserved in canonical sorted order so query-routed APIs
+// (SQS Action+QueueUrl, host:port/?foo=bar) never collapse. On non-root REST
+// paths, action/operation/resource discriminator parameters (action, op,
+// operation, operationName, method, cmd, cmd_type, command, queueUrl, etc.) are
+// preserved while non-discriminator REST filter params (?x=1, ?field=gate) are
+// stripped. Duplicate keys with conflicting values always fail closed.
+func canonicalBackgroundQuery(summary string, keepAll bool) (canon string, hasQuery bool, ok bool) {
+	qIdx := strings.IndexByte(summary, '?')
+	if qIdx < 0 {
+		return "", false, true
+	}
+	q := summary[qIdx+1:]
+	if hIdx := strings.IndexByte(q, '#'); hIdx >= 0 {
+		q = q[:hIdx]
+	}
+	if spIdx := strings.IndexByte(q, ' '); spIdx >= 0 {
+		q = q[:spIdx]
+	}
+	q = strings.TrimSpace(q)
+	if q == "" {
+		return "", true, !keepAll
+	}
+	valsByKey := make(map[string]string)
+	for _, part := range strings.Split(q, "&") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		var k, v string
+		if eq := strings.IndexByte(part, '='); eq >= 0 {
+			k = strings.ToLower(strings.TrimSpace(part[:eq]))
+			v = strings.ToLower(strings.TrimSpace(part[eq+1:]))
+		} else {
+			k = strings.ToLower(part)
+		}
+		if k == "" {
+			if keepAll {
+				return "", true, false
+			}
+			continue
+		}
+		if !keepAll && !isQueryDiscriminatorKey(k) {
+			continue
+		}
+		if prev, exists := valsByKey[k]; exists && prev != v {
+			return "", true, false
+		}
+		valsByKey[k] = v
+	}
+	if len(valsByKey) == 0 {
+		return "", true, !keepAll
+	}
+	keys := make([]string, 0, len(valsByKey))
+	for k := range valsByKey {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	pairs := make([]string, 0, len(keys))
+	for _, k := range keys {
+		if v := valsByKey[k]; v != "" {
+			pairs = append(pairs, k+"="+v)
+		} else {
+			pairs = append(pairs, k)
+		}
+	}
+	return strings.Join(pairs, "&"), true, true
+}
+
+func isQueryDiscriminatorKey(k string) bool {
+	switch k {
+	case "action", "op", "operation", "operationname", "operation_name",
+		"method", "cmd", "cmd_type", "cmdtype", "command",
+		"queueurl", "queue_url", "queue", "topic", "target",
+		"rpc", "service", "function", "func", "fn", "event", "type", "kind":
+		return true
+	default:
+		return false
+	}
+}
+
+func stripPathTagAnnotation(s string) string {
+	if idx := strings.Index(s, " [path tag #"); idx >= 0 {
+		return strings.TrimSpace(s[:idx])
+	}
+	return s
+}
+
+func stripPathQueryAndFragment(s string) string {
+	s = strings.TrimSpace(s)
+	if idx := strings.IndexAny(s, "?#"); idx >= 0 {
+		return strings.TrimSpace(s[:idx])
+	}
+	return s
+}
+
+func normalizeBackgroundProto(protocol string) string {
+	p := strings.ToLower(strings.TrimSpace(protocol))
+	switch p {
+	case "http", "http_client", "http1", "http/1.1":
+		return "http"
+	case "http2", "http/2", "h2":
+		return "http2"
+	case "grpc", "grpc_export":
+		return "grpc"
+	case "postgres", "postgresql", "postgresv2", "postgresv3", "pg":
+		return "postgres"
+	case "mysql":
+		return "mysql"
+	case "mongo", "mongodb", "mongo_v2":
+		return "mongo"
+	default:
+		return p
+	}
+}
+
+func nonPathBackgroundShapeKey(proto, operation, command, summary string) string {
+	raw := strings.TrimSpace(summary)
+	if raw == "" {
+		raw = strings.TrimSpace(operation)
+	}
+	fields := strings.Fields(raw)
+	if proto == "zookeeper" || proto == "zk" {
+		if len(fields) == 1 && fields[0] != "" {
+			switch op := strings.ToLower(strings.TrimSpace(fields[0])); op {
+			case "connect", "ping", "close":
+				return "zookeeper|" + op
+			default:
+				return ""
+			}
+		}
+		if len(fields) >= 2 && fields[0] != "" {
+			op := strings.ToLower(strings.TrimSpace(fields[0]))
+			if target := normalizeTargetToken(fields[1]); hasConcretePathSegment(target) {
+				return "zookeeper|" + op + " " + target
+			}
+		}
+		return ""
+	}
+	if proto == "hbase" {
+		if len(fields) >= 2 && fields[0] != "" {
+			verb := strings.ToLower(strings.TrimSpace(fields[0]))
+			for _, prefix := range []string{"table=", "region="} {
+				for _, tok := range fields[1:] {
+					lowerTok := strings.ToLower(strings.TrimSpace(tok))
+					if strings.HasPrefix(lowerTok, prefix) {
+						val := normalizeHBaseQualifierToken(strings.TrimSpace(tok[len(prefix):]))
+						if hasConcretePathSegment(val) {
+							return "hbase|" + verb + " " + prefix + val
+						}
+						return ""
+					}
+				}
+			}
+		}
+		return ""
+	}
+	var verb, target string
+	if len(fields) >= 2 {
+		verb = fields[0]
+		target = fields[1]
+	} else {
+		cmd := strings.TrimSpace(command)
+		op := strings.TrimSpace(operation)
+		if cmd != "" && op != "" && !strings.EqualFold(cmd, op) {
+			verb = cmd
+			target = op
+		} else {
+			return ""
+		}
+	}
+	verb = strings.ToLower(strings.TrimSpace(verb))
+	target = normalizeTargetToken(target)
+	if verb == "" || !hasConcretePathSegment(target) {
+		return ""
+	}
+	return proto + "|" + verb + " " + target
+}
+
+func hasConcretePathSegment(target string) bool {
+	// Strip any ?query suffix produced by PathShape before checking segments so
+	// placeholder-only targets like "/{}?{}" or "/?{}" fail closed.
+	pathOnly, _, _ := strings.Cut(target, "?")
+	if pathOnly == "" || pathOnly == "{}" || pathOnly == "/" {
+		return false
+	}
+	if !strings.HasPrefix(pathOnly, "/") {
+		return true
+	}
+	for _, seg := range strings.Split(pathOnly, "/") {
+		if seg != "" && seg != "{}" {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeHBaseQualifierToken(tok string) string {
+	tok = strings.TrimSpace(tok)
+	if tok == "" || tok == "{}" || strings.Trim(tok, ":") == "" {
+		return ""
+	}
+	if strings.HasPrefix(tok, "/") {
+		norm := strings.ToLower(PathShape(tok))
+		if !hasConcretePathSegment(norm) {
+			return ""
+		}
+		return norm
+	}
+	// Preserve ':' namespace separator verbatim so distinct namespaced tables
+	// (e.g. "tenant:1001" vs "tenant:2002") are never conflated into "tenant:{}",
+	// while rejecting empty-side or all-dynamic colon pairs (e.g. ":1001", "1001:2002").
+	if ns, tbl, hasColon := strings.Cut(tok, ":"); hasColon {
+		if ns == "" || tbl == "" || (looksDynamicSegment(ns) && looksDynamicSegment(tbl)) {
+			return ""
+		}
+	}
+	if looksDynamicSegment(tok) {
+		return ""
+	}
+	return strings.ToLower(tok)
+}
+
+func normalizeTargetToken(tok string) string {
+	tok = strings.TrimSpace(tok)
+	if tok == "" {
+		return ""
+	}
+	if strings.HasPrefix(tok, "/") {
+		return strings.ToLower(PathShape(tok))
+	}
+	if strings.Contains(tok, ":") {
+		parts := strings.Split(tok, ":")
+		changed := false
+		for i := range parts {
+			if looksDynamicSegment(parts[i]) {
+				parts[i] = "{}"
+				changed = true
+			}
+		}
+		if changed {
+			// Require at least one static segment so a pure dynamic key fails closed.
+			hasStatic := false
+			for _, p := range parts {
+				if p != "" && p != "{}" {
+					hasStatic = true
+					break
+				}
+			}
+			if !hasStatic {
+				return ""
+			}
+		}
+		return strings.ToLower(strings.Join(parts, ":"))
+	}
+	if looksDynamicSegment(tok) {
+		return ""
+	}
+	return strings.ToLower(tok)
+}
+
+func looksDynamicSegment(seg string) bool {
+	s := strings.TrimSpace(seg)
+	if s == "" {
+		return false
+	}
+	allDigits := true
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			allDigits = false
+			break
+		}
+	}
+	if allDigits {
+		return true
+	}
+	if len(s) >= 32 && strings.Count(s, "-") == 4 {
+		return true
+	}
+	return false
+}
+
+const (
+	Mongo Kind = "Mongo"
+	DNS   Kind = "DNS"
 
 	// Aerospike covers all Aerospike traffic — info text frames,
 	// AS_MSG binary frames, and their compressed wrapper. It is an
@@ -363,8 +1030,34 @@ func (m *Mock) MarkPooled() {
 	}
 }
 
+// SpilledResponse carries an elided response payload stored apart from its
+// main record in the agent's disk store. Exactly one protocol field is set.
+type SpilledResponse struct {
+	HTTP  *HTTPResp
+	Mongo []MongoResponse
+	MySQL []mysql.Response
+	GRPC  *GrpcResp
+}
+
 // SetResponseHydrator installs the lazy response loader (agent disk-residency).
 func (m *Mock) SetResponseHydrator(fn func() (*HTTPResp, []MongoResponse, error)) {
+	if fn == nil {
+		m.SetResponsePayloadHydrator(nil)
+		return
+	}
+	m.SetResponsePayloadHydrator(func() (SpilledResponse, error) {
+		httpResp, mongoResp, err := fn()
+		if err != nil {
+			return SpilledResponse{}, err
+		}
+		return SpilledResponse{HTTP: httpResp, Mongo: mongoResp}, nil
+	})
+}
+
+// SetResponsePayloadHydrator installs a protocol-general lazy response loader
+// (agent disk-residency). Passing nil clears the hydrator while preserving
+// pre-computed response metadata.
+func (m *Mock) SetResponsePayloadHydrator(fn func() (SpilledResponse, error)) {
 	if m == nil {
 		return
 	}
@@ -424,15 +1117,21 @@ func (m *Mock) HydrateResponse() error {
 	if m == nil || m.spilled == nil || m.spilled.hydrate == nil {
 		return nil
 	}
-	httpResp, mongoResp, err := m.spilled.hydrate()
+	sr, err := m.spilled.hydrate()
 	if err != nil {
 		return err
 	}
-	if httpResp != nil {
-		m.Spec.HTTPResp = httpResp
+	if sr.HTTP != nil {
+		m.Spec.HTTPResp = sr.HTTP
 	}
-	if mongoResp != nil {
-		m.Spec.MongoResponses = mongoResp
+	if sr.Mongo != nil {
+		m.Spec.MongoResponses = sr.Mongo
+	}
+	if sr.MySQL != nil {
+		m.Spec.MySQLResponses = sr.MySQL
+	}
+	if sr.GRPC != nil {
+		m.Spec.GRPCResp = sr.GRPC
 	}
 	if s := m.spilled; s != nil && s.hasMeta {
 		m.spilled = &spilledResp{
@@ -1402,6 +2101,11 @@ type MockState struct {
 	// store it on the kind-agnostic MockSpec.ReqBodyNoise field. fieldpath
 	// ("body.user.id") -> regex list; empty list means "ignore the whole field".
 	ReqBodyNoise map[string][]string `json:"reqBodyNoise,omitempty"`
+	// AutoLearnedNoise carries the per-field metadata stamp
+	// (Spec.Metadata[AutoLearnedNoiseMetaKey]) written by mocknoise.LearnGuard
+	// back from the agent to the replay service so PersistMockNoise / UpdateMocks
+	// persist it onto the recording. Older versions ignore it.
+	AutoLearnedNoise string `json:"autoLearnedNoise,omitempty"`
 	// CarryOver marks a mock consumed outside the running test's window through
 	// a path that exists for exactly that (see RegisterCarryOver): taken from
 	// the carry-over tier, or a registered kind's per-test mock consumed out of
@@ -1410,6 +2114,17 @@ type MockState struct {
 	// window's test, and kept from the prune whatever the running test's
 	// verdict — instead of to the test that happened to be running.
 	CarryOver bool `json:"carryOver,omitempty"`
+	// PIIMaskedRelaxed is true when serving this mock relaxed strict request
+	// matching for the open test (so RunTestSet emits the set-level notice once
+	// per set iff at least one test was actually relaxed). Sticky-OR across
+	// multiple serves within one drain; never carried across drains.
+	PIIMaskedRelaxed bool `json:"piiMaskedRelaxed,omitempty"`
+	// PIIMaskedRelaxedTests names the open test case(s) whose strict matching
+	// was relaxed by serving this mock (from the exact serving view that read
+	// the call). Sticky-union across serves within one drain; cleared on
+	// persistent state so late-settling or undrained serves never relax another
+	// test. Empty when relaxed outside a named exact view or by an older agent.
+	PIIMaskedRelaxedTests []string `json:"piiMaskedRelaxedTests,omitempty"`
 	// DataPlane says the mock is a test mock (not Mock.IsProtocolPhase)
 	// though its Type says otherwise: a Generic exchange its recorder stated
 	// per-test keeps the type "config". Under the proven switch its
@@ -1448,6 +2163,25 @@ type MockState struct {
 	// absent recorded outgoing headers that were excused when this mock was
 	// selected and served. Populated only on served mocks.
 	ExcusedAbsentHeaders []string `json:"excusedAbsentHeaders,omitempty"`
+	// UncertainAnswers lists the redacted uncertain-answer and date-choice
+	// notices recorded while serving this mock during the current drain.
+	// Scoped to the current drain (never carried across tests via persistent
+	// state) and capped at MaxUncertainAnswersPerTest unique entries.
+	UncertainAnswers []UncertainAnswerNotice `json:"uncertainAnswers,omitempty" bson:"uncertain_answers,omitempty"`
+	// UncertainAnswerCount is the total number of uncertain-answer events
+	// recorded on this mock during the current drain, including any events
+	// beyond the UncertainAnswers slice cap.
+	UncertainAnswerCount int `json:"uncertainAnswerCount,omitempty" bson:"uncertain_answer_count,omitempty"`
+	// UncertainAnswerCounts tracks exact per-test uncertain-answer event counts
+	// recorded on this mock during the current drain so shared-mock overflows
+	// beyond MaxUncertainAnswersPerTest attribute accurately per test.
+	UncertainAnswerCounts map[string]int `json:"uncertainAnswerCounts,omitempty" bson:"uncertain_answer_counts,omitempty"`
+	// NoticeOnly marks a synthetic carrier synthesized solely to transport
+	// pending uncertain-answer notices when the mock was not itself added to
+	// consumedList in this drain (e.g., repeat reads or pre-consume notices).
+	// Replay callers extract UncertainAnswers first and strip NoticeOnly entries
+	// before consumption history, mapping, subset, or telemetry accounting.
+	NoticeOnly bool `json:"noticeOnly,omitempty" bson:"notice_only,omitempty"`
 	// ServedWithHeaderExcusal is true (scoped to the current drain) when this
 	// serve relied on a per-test ExcusedAbsentHeaderNames entry or the
 	// requestheader bucket. HTTP matchers suppress req_body_noise detection

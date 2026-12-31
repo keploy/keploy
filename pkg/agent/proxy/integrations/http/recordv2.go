@@ -143,6 +143,7 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 			}
 		} else {
 			sess.MarkMockComplete()
+			sess.MockHeld()
 		}
 		if notifyResynced {
 			sess.NotifyResynced()
@@ -292,6 +293,10 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 			utils.LogError(logger, err, "V2 HTTP record: initial request read failed")
 			return err
 		}
+		// Default each new request to recordable before its headers are parsed
+		// so any capture hole, decode error, or cut body fails closed and opens
+		// an orphan window as normal.
+		sess.NoteRecordableCall()
 		reqTs, reqClock := firstChunk.ReadAt, firstChunk.ReadClock
 		if cgapErr := gap.checkClientChunk(firstChunk); cgapErr != nil {
 			if pendingConfirm != nil {
@@ -373,6 +378,10 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 		if exchName == "" {
 			exchName = earlyExchName
 		}
+		// Classify the request right after its header section is complete
+		// (before 100-continue or body reads) because pass-through rules depend
+		// only on the request head.
+		h.noteRequestHeadPassThroughState(ctx, sess, finalReq, destPort)
 
 		// When the client sent Expect: 100-continue with a framed body and no
 		// body bytes in the header write, wait for either the server's reply
@@ -798,7 +807,7 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 		// (the application is not stopped): the read wakes on the stop signal,
 		// as the wait for the first byte does, and the call is recorded open at
 		// the stop after its head (openAtStopAfterHead).
-		frame := &messageFrame{response: true, reqMethod: requestMethod(finalReq), body: chunkedBody{response: true}}
+		frame := &messageFrame{response: true, reqMethod: requestMethod(finalReq), body: chunkedBody{response: true}, onHeadDone: sess.MockHeld}
 		var bodyStop <-chan struct{}
 		if !handledOpenAtStop {
 			bodyStop = sess.RecordingStop(reqTs)
@@ -1074,6 +1083,7 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 				pendingConfirm = nil
 			}
 			sess.MarkMockComplete()
+			sess.MockHeld()
 			exchanges++
 			if upgraded {
 				passUpgradeThrough(sess)
@@ -1302,6 +1312,7 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 				// Its read ended, so nothing more of the connection is
 				// read.
 				sess.MarkMockComplete()
+				sess.MockHeld()
 				return nil
 			}
 			// The body ends at the upstream's close, and its read did not
@@ -1462,8 +1473,11 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 				}
 			} else {
 				// Nothing recorded for this exchange (a passthrough), so a mark
-				// set during it must not leave out the next exchange's mock.
+				// set during it must not leave out the next exchange's mock,
+				// and pending work must be cleared so an idle connection is not
+				// retired by the hang watchdog.
 				sess.MarkMockComplete()
+				sess.MockHeld()
 			}
 		}
 		if upgraded {
@@ -1508,6 +1522,7 @@ func passUpgradeThrough(sess *supervisor.Session) {
 		if _, err := sess.ClientStream.ReadChunk(); err != nil {
 			break
 		}
+		sess.MockHeld()
 	}
 	<-dest
 }
@@ -2080,6 +2095,7 @@ func (h *HTTP) recordFault(ctx context.Context, sess *supervisor.Session, logger
 	}
 	if mock == nil {
 		sess.MarkMockComplete()
+		sess.MockHeld()
 		return false, nil
 	}
 	noteFaultRecorded(logger, mock)
@@ -2698,6 +2714,7 @@ type messageFrame struct {
 	response      bool
 	reqMethod     string      // a response's request's method
 	body          chunkedBody // frames a chunked body as it arrives
+	onHeadDone    func()      // optional hook called once when final headers finish
 	headInit      bool
 	maxHdr        int
 	headScan      headScanner
@@ -2749,6 +2766,9 @@ func (f *messageFrame) ensureHead(msg []byte) (head []byte, bodyStart, status in
 	f.status = status
 	f.contentLength = contentLength
 	f.chunked = chunked
+	if f.onHeadDone != nil {
+		f.onHeadDone()
+	}
 	return head, bodyStart, status, true, nil
 }
 
@@ -3109,6 +3129,31 @@ func (h *HTTP) passThrough(ctx context.Context, req *http.Request, destPort uint
 		return true, rule, matched
 	}
 	return false, rule, matched
+}
+
+// noteRequestHeadPassThroughState records on sess whether the request whose
+// header section is reqHeadBytes is skipped by pass-through rules (or is
+// recordable) right after the header section is read. If the parser retires
+// while blocked on a skipped call, OnStop uses StopFromNextBytes so the hung
+// skipped call suppresses nothing while later traffic on a pooled connection
+// still opens an orphan window.
+func (h *HTTP) noteRequestHeadPassThroughState(ctx context.Context, sess *supervisor.Session, reqHeadBytes []byte, destPort uint) {
+	if sess == nil {
+		return
+	}
+	req, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(reqHeadBytes)))
+	if err != nil {
+		sess.ClearPassThroughSkip()
+		return
+	}
+	req.Header.Set("Host", req.Host)
+	destPort = recordedDestPort(destPort, sess.Opts)
+	skip, _, _ := h.passThrough(ctx, req, destPort, sess.Opts)
+	if skip {
+		sess.NoteCurrentCallSkipped()
+	} else {
+		sess.ClearPassThroughSkip()
+	}
 }
 
 // recordsNothing reports whether keploy records nothing of the call whose
