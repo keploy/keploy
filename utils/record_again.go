@@ -83,16 +83,17 @@ func RecordSetAgain(keployDir, configDir, cwd, set, run, app string) RecordAgain
 	parent := filepath.Dir(filepath.Clean(keployDir))
 	replaced := filepath.Join(parent, ReplacedDir)
 	moved := filepath.Join(replaced, set+"-"+run)
-	cmd := "mkdir -p -- " + ShellWord(replaced) + " && mkdir -- " + ShellWord(moved) +
-		" && mv -- " + ShellWord(filepath.Join(keployDir, set)) + " " + ShellWord(filepath.Join(moved, set)) + " && keploy record"
+	shellPath := func(path string) string { return ShellWord(filepath.ToSlash(path)) }
+	cmd := "mkdir -p -- " + shellPath(replaced) + " && mkdir -- " + shellPath(moved) +
+		" && mv -- " + shellPath(filepath.Join(keployDir, set)) + " " + shellPath(filepath.Join(moved, set)) + " && keploy record"
 	if strings.TrimSpace(app) != "" {
 		cmd += " -c " + ShellWord(app)
 	}
 	if parent != filepath.Clean(cwd) {
-		cmd += " --path " + ShellWord(parent)
+		cmd += " --path " + shellPath(parent)
 	}
 	if configDir != "" && filepath.Clean(configDir) != filepath.Clean(cwd) {
-		cmd += " --config-path " + ShellWord(configDir)
+		cmd += " --config-path " + shellPath(configDir)
 	}
-	return RecordAgain{Command: cmd + " --metadata " + ShellWord("name="+set), Replaced: moved}
+	return RecordAgain{Command: cmd + " --metadata " + ShellWord("name="+set), Replaced: filepath.ToSlash(moved)}
 }
