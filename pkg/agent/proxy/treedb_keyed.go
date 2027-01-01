@@ -280,10 +280,12 @@ func (db *TreeDb) rangeKeyed(ix *integrations.MockIndex, key string, fn func(*mo
 	)
 	for {
 		buf = buf[:0]
+		db.viewMu.RLock()
 		db.mu.RLock()
 		cur := db.keyed[ix]
 		if cur == nil {
 			db.mu.RUnlock()
+			db.viewMu.RUnlock()
 			db.mu.Lock()
 			if db.keyed[ix] == nil {
 				if db.keyed == nil {
@@ -310,6 +312,7 @@ func (db *TreeDb) rangeKeyed(ix *integrations.MockIndex, key string, fn func(*mo
 		}
 		more := pos < len(list)
 		db.mu.RUnlock()
+		db.viewMu.RUnlock()
 		keyedExamined.Add(uint64(pos - start))
 		for _, mk := range buf {
 			if !fn(mk) {
@@ -331,6 +334,8 @@ func (db *TreeDb) rangeKeyed(ix *integrations.MockIndex, key string, fn func(*mo
 // recomputed from the tree's values, under the same read lock, and a
 // difference panics (verifyExactRead).
 func (db *TreeDb) keyedValues(ix *integrations.MockIndex, keys []string, kind models.Kind) []*models.Mock {
+	db.viewMu.RLock()
+	defer db.viewMu.RUnlock()
 	db.mu.RLock()
 	for db.keyed[ix] == nil {
 		db.mu.RUnlock()
@@ -397,6 +402,8 @@ func (db *TreeDb) keyedValues(ix *integrations.MockIndex, keys []string, kind mo
 // ("" for any) filed under any of keys, deduplicated and in strict tree order,
 // for merged resident+off-heap walks.
 func (db *TreeDb) keyedEntries(ix *integrations.MockIndex, keys []string, kind models.Kind) []treeBatchEntry {
+	db.viewMu.RLock()
+	defer db.viewMu.RUnlock()
 	db.mu.RLock()
 	for db.keyed[ix] == nil {
 		db.mu.RUnlock()

@@ -1136,7 +1136,10 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 	}
 
 	// Step 5: Apply incremental TreeDb mutations under m.treesMu (preserving
-	// lock order swapMu -> w.mu -> treesMu -> TreeDb.mu).
+	// lock order swapMu -> w.mu -> treesMu -> TreeDb.mu). Hold each touched
+	// tree's view write lock across the whole sequence so a concurrent
+	// reader sees either the complete pre-slide or post-slide tree, never a
+	// state between the evictions and the admissions.
 	m.treesMu.Lock()
 	if m.unfiltered == nil {
 		m.unfiltered = NewTreeDb(customComparator)
@@ -1147,6 +1150,19 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 	if m.statelessUnfiltered == nil {
 		m.statelessUnfiltered = make(map[models.Kind]map[string][]*models.Mock)
 	}
+	m.unfiltered.lockViewWrite()
+	viewLocked := []*TreeDb{m.unfiltered}
+	for _, kt := range m.unfilteredByKind {
+		if kt != nil {
+			kt.lockViewWrite()
+			viewLocked = append(viewLocked, kt)
+		}
+	}
+	defer func() {
+		for i := len(viewLocked) - 1; i >= 0; i-- {
+			viewLocked[i].unlockViewWrite()
+		}
+	}()
 	var dropKeysGlobal []models.TestModeInfo
 	dropByKind := make(map[models.Kind][]models.TestModeInfo)
 	if m.unfiltered != nil {
@@ -1167,7 +1183,7 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 			if !alive {
 				continue
 			}
-			curObj, found := m.unfiltered.getByKeyOrID(rec.key)
+			curObj, found := m.unfiltered.getByKeyOrIDRaw(rec.key)
 			if !found {
 				continue
 			}

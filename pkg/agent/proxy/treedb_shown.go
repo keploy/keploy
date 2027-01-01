@@ -77,9 +77,16 @@ func (db *TreeDb) storedLocked() {
 }
 
 // rlockPart returns db's split of what ix files under key at the tree's
-// current generation, holding db.mu for reading; the caller releases it. The
-// first call at a generation builds it under the write lock.
+// current generation, holding db.viewMu and db.mu for reading; the caller
+// releases both (runlockPart). The first call at a generation builds it under
+// the write lock.
+//
+// It takes the view lock (TreeDb.viewMu) first, as every read path does, so a
+// multi-step update (a window slide, a retained-tier restore, a mapping
+// delta) cannot land between the split's build and the caller's use of it:
+// lock order is viewMu -> mu, and no path takes mu then viewMu.
 func (db *TreeDb) rlockPart(ix *integrations.MockIndex, key string) *keyPart {
+	db.viewMu.RLock()
 	for {
 		db.mu.RLock()
 		if ps := db.parts[ix]; ps != nil && ps.gen == db.gen {
@@ -92,6 +99,12 @@ func (db *TreeDb) rlockPart(ix *integrations.MockIndex, key string) *keyPart {
 		db.buildPartLocked(ix, key)
 		db.mu.Unlock()
 	}
+}
+
+// runlockPart releases the locks rlockPart holds, in reverse order.
+func (db *TreeDb) runlockPart() {
+	db.mu.RUnlock()
+	db.viewMu.RUnlock()
 }
 
 // buildPartLocked files db's split of what ix files under key, building the
@@ -364,7 +377,7 @@ func (v *exactView) rangeShownKeyed(db *TreeDb, ix *integrations.MockIndex, key 
 			}
 		}
 		more := i < len(p.phase) || j < len(extra)
-		db.mu.RUnlock()
+		db.runlockPart()
 		if verify {
 			verifyExactRead("the staged mocks the view shows under key "+strconv.Quote(key), want, got)
 		}
@@ -529,7 +542,7 @@ func (v *exactView) shownOf(db *TreeDb, kind models.Kind) []*models.Mock {
 			}
 		}
 	}
-	db.mu.RUnlock()
+	db.runlockPart()
 	keyedExamined.Add(uint64(len(p.phase) + len(extra)))
 	if verify {
 		verifyExactRead("the staged mocks of kind "+strconv.Quote(key)+" the view shows", want, out)

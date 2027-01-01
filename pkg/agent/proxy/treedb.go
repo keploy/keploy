@@ -35,6 +35,11 @@ type TreeDb struct {
 	rbt     *redblacktree.Tree
 	idIndex map[int]models.TestModeInfo // O(1) lookup by ID
 	mu      sync.RWMutex                // RWMutex: many reads, few writes
+	// viewMu makes a multi-operation in-place update (UnfilteredWindow slide,
+	// retained-tier restore) atomic to readers: writers take viewMu.Lock for
+	// the whole sequence, bulk reads hold viewMu.RLock for the whole walk.
+	// Guards the view, not fields; mu remains the field lock.
+	viewMu sync.RWMutex
 	// win indexes the tree's entries by recorded request time once a
 	// windowed lookup has asked for it. Built, read and dropped under mu; see
 	// windowIndex.
@@ -353,6 +358,14 @@ func (db *TreeDb) removeBatchIncremental(keys []models.TestModeInfo) int {
 // getByKeyOrID looks up an entry by its TestModeInfo key, falling back to
 // idIndex[key.ID] if its SortOrder was updated.
 func (db *TreeDb) getByKeyOrID(key models.TestModeInfo) (interface{}, bool) {
+	db.viewMu.RLock()
+	defer db.viewMu.RUnlock()
+	return db.getByKeyOrIDRaw(key)
+}
+
+// getByKeyOrIDRaw is getByKeyOrID without the view lock, for a writer that
+// already holds it for writing.
+func (db *TreeDb) getByKeyOrIDRaw(key models.TestModeInfo) (interface{}, bool) {
 	db.mu.RLock()
 	defer db.mu.RUnlock()
 	if v, ok := db.rbt.Get(key); ok {
@@ -371,6 +384,8 @@ func (db *TreeDb) findByKeyOrID(want *models.Mock) *models.Mock {
 	if db == nil || want == nil || want.Name == "" {
 		return nil
 	}
+	db.viewMu.RLock()
+	defer db.viewMu.RUnlock()
 	db.mu.RLock()
 	defer db.mu.RUnlock()
 	if v, ok := db.rbt.Get(want.TestModeInfo); ok {
@@ -394,6 +409,8 @@ func (db *TreeDb) findByName(name string) *models.Mock {
 	if db == nil || name == "" {
 		return nil
 	}
+	db.viewMu.RLock()
+	defer db.viewMu.RUnlock()
 	db.mu.RLock()
 	mk := db.byName[name]
 	db.mu.RUnlock()
@@ -406,6 +423,8 @@ func (db *TreeDb) snapshotKeyedEntries() []treeBatchEntry {
 	if db == nil {
 		return nil
 	}
+	db.viewMu.RLock()
+	defer db.viewMu.RUnlock()
 	db.mu.RLock()
 	defer db.mu.RUnlock()
 	out := make([]treeBatchEntry, 0, db.rbt.Size())
@@ -478,6 +497,8 @@ func (db *TreeDb) holds(key models.TestModeInfo, want *models.Mock) bool {
 	if want == nil {
 		return false
 	}
+	db.viewMu.RLock()
+	defer db.viewMu.RUnlock()
 	db.mu.RLock()
 	defer db.mu.RUnlock()
 	v, found := db.rbt.Get(key)
@@ -712,8 +733,17 @@ func (db *TreeDb) deleteAll() {
 	db.mu.Unlock()
 }
 
+// lockViewWrite holds a whole multi-operation update against readers until
+// unlockViewWrite (see TreeDb.viewMu).
+func (db *TreeDb) lockViewWrite() { db.viewMu.Lock() }
+
+// unlockViewWrite releases lockViewWrite.
+func (db *TreeDb) unlockViewWrite() { db.viewMu.Unlock() }
+
 // size returns the number of entries the tree holds.
 func (db *TreeDb) size() int {
+	db.viewMu.RLock()
+	defer db.viewMu.RUnlock()
 	db.mu.RLock()
 	defer db.mu.RUnlock()
 	return db.rbt.Size()
@@ -724,6 +754,8 @@ func (db *TreeDb) rangeValues(fn func(v interface{}) bool) {
 	if w := rangeValuesWatch.Load(); w != nil {
 		(*w)(db)
 	}
+	db.viewMu.RLock()
+	defer db.viewMu.RUnlock()
 	db.mu.RLock()
 	it := db.rbt.Iterator()
 	for it.Next() {
@@ -757,6 +789,8 @@ func (db *TreeDb) dropWindowUnlessFiled(oldID, newID int, newObj interface{}) {
 // lookup after a staging or a change builds. It holds the tree's lock from
 // reading the index to resolving its IDs, so no change can land in between.
 func (db *TreeDb) valuesInWindow(start, end time.Time) []*models.Mock {
+	db.viewMu.RLock()
+	defer db.viewMu.RUnlock()
 	db.mu.RLock()
 	if db.win == nil {
 		db.mu.RUnlock()

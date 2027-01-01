@@ -3112,31 +3112,11 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 	// tier is published.
 	m.stageRunTest(filteredForTree)
 
-	// Drop our local reference to oldStartup before building replacements, and
-	// on initial/boundary staging (before any test runs) release the previous
-	// set's startup and unfiltered trees before allocating replacements so old
-	// and new large trees never coexist simultaneously in RAM. Per-test
-	// stagings build replacements first and swap them atomically under treesMu
-	// so concurrent readers never observe empty tiers.
+	// Build every replacement tier before publishing any of them. Previous
+	// startup and unfiltered trees stay readable until their replacements are
+	// swapped in under treesMu: clearing them first (as an in-place deleteAll
+	// would) lets a concurrent reader/matcher briefly observe empty tiers.
 	oldStartup = nil
-	if !retainUnfiltered && (isInitialStaging || setBoundary) {
-		m.treesMu.Lock()
-		m.startup = NewTreeDb(customComparator)
-		m.startupKeys = nil
-		m.unfiltered = NewTreeDb(customComparator)
-		m.unfilteredByKind = make(map[models.Kind]*TreeDb)
-		m.statelessUnfiltered = make(map[models.Kind]map[string][]*models.Mock)
-		m.retainedDirty = nil
-		m.unfilteredByName = nil
-		m.unfilteredNameDups = nil
-		m.mappedUnfiltered = nil
-		m.sessionMappedUnfiltered = nil
-		m.sessionMappedState = sessionMappedUnknown
-		m.unfilteredUntimed = nil
-		m.hasUnnamedUntimedTrue = false
-		m.hasUnnamedUntimedFalse = false
-		m.treesMu.Unlock()
-	}
 
 	var newStartup *TreeDb
 	var newStartupKeys map[*models.Mock]models.TestModeInfo
@@ -5727,6 +5707,22 @@ func (m *MockManager) swapStatelessDNSLocked(from, to *models.Mock) bool {
 func (m *MockManager) restoreRetainedUnfilteredLocked() (map[models.Kind]struct{}, bool) {
 	m.treesMu.Lock()
 	defer m.treesMu.Unlock()
+	if m.unfiltered != nil {
+		m.unfiltered.lockViewWrite()
+		defer m.unfiltered.unlockViewWrite()
+	}
+	var kindViews []*TreeDb
+	for _, kt := range m.unfilteredByKind {
+		if kt != nil {
+			kt.lockViewWrite()
+			kindViews = append(kindViews, kt)
+		}
+	}
+	defer func() {
+		for i := len(kindViews) - 1; i >= 0; i-- {
+			kindViews[i].unlockViewWrite()
+		}
+	}()
 	if m.unfilteredDeleted.Load() || !m.unfilteredStaged.Load() {
 		return nil, false
 	}
@@ -5799,6 +5795,26 @@ func (m *MockManager) swapUnfilteredByNameLocked(from, to *models.Mock) {
 func (m *MockManager) applyMappingDeltaLocked(applyMapping bool, mockMapping []string) (map[models.Kind]struct{}, bool) {
 	m.treesMu.Lock()
 	defer m.treesMu.Unlock()
+	if m.unfiltered != nil {
+		m.unfiltered.lockViewWrite()
+		defer m.unfiltered.unlockViewWrite()
+	}
+	if m.startup != nil {
+		m.startup.lockViewWrite()
+		defer m.startup.unlockViewWrite()
+	}
+	var kindViews []*TreeDb
+	for _, kt := range m.unfilteredByKind {
+		if kt != nil {
+			kt.lockViewWrite()
+			kindViews = append(kindViews, kt)
+		}
+	}
+	defer func() {
+		for i := len(kindViews) - 1; i >= 0; i-- {
+			kindViews[i].unlockViewWrite()
+		}
+	}()
 	if m.unfilteredDeleted.Load() || !m.unfilteredStaged.Load() || m.unfiltered == nil {
 		return nil, false
 	}
