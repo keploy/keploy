@@ -547,13 +547,11 @@ func getAlias(ctx context.Context, logger *zap.Logger, opts models.SetupOptions,
 			utils.LogError(logger, err, "failed to get the current docker context")
 			return "", errors.New("failed to get alias")
 		}
-		dockerContext := strings.Split(strings.TrimSpace(string(out)), "\n")[0]
-		if len(dockerContext) == 0 {
-			utils.LogError(logger, nil, "failed to get the current docker context")
-			return "", errors.New("failed to get alias")
+		dockerContext, err := aliasDockerContext(logger, out)
+		if err != nil {
+			return "", err
 		}
-		dockerContext = strings.Split(dockerContext, "\n")[0]
-		if dockerContext == "colima" {
+		if isColimaContext(dockerContext) {
 			logger.Info("Starting keploy in docker with colima context, as that is the current context.")
 			// alias := "docker container run --name keploy-v2 " + envs + "-e BINARY_TO_DOCKER=true -p 36789:36789 -p 8096:8096 --privileged --pid=host" + "-v " + pwd + ":" + dpwd + " -w " + dpwd + " -v /sys/fs/cgroup:/sys/fs/cgroup -v /sys/kernel/debug:/sys/kernel/debug -v /sys/fs/bpf:/sys/fs/bpf -v /var/run/docker.sock:/var/run/docker.sock -v " + os.Getenv("USERPROFILE") + "\\.keploy-config:/root/.keploy-config -v " + os.Getenv("USERPROFILE") + "\\.keploy:/root/.keploy --rm " + img
 			// return alias, nil
@@ -676,17 +674,14 @@ func getAlias(ctx context.Context, logger *zap.Logger, opts models.SetupOptions,
 			utils.LogError(logger, err, "failed to get the current docker context")
 			return "", errors.New("failed to get alias")
 		}
-		dockerContext := strings.Split(strings.TrimSpace(string(out)), "\n")[0]
-		if len(dockerContext) == 0 {
-			utils.LogError(logger, nil, "failed to get the current docker context")
-			return "", errors.New("failed to get alias")
+		dockerContext, err := aliasDockerContext(logger, out)
+		if err != nil {
+			return "", err
 		}
-		dockerContext = strings.Split(dockerContext, "\n")[0]
-		if dockerContext == "colima" {
+		if isColimaContext(dockerContext) {
 			logger.Info("Starting keploy in docker with colima context, as that is the current context.")
 			// alias := "docker container run --name keploy-v2 " + envs + "-e BINARY_TO_DOCKER=true -p 36789:36789 -p 8096:8096 --privileged --pid=host" + "-v " + os.Getenv("PWD") + ":" + os.Getenv("PWD") + " -w " + os.Getenv("PWD") + " -v /sys/fs/cgroup:/sys/fs/cgroup -v /sys/kernel/debug:/sys/kernel/debug -v /sys/fs/bpf:/sys/fs/bpf -v /var/run/docker.sock:/var/run/docker.sock -v " + os.Getenv("HOME") + "/.keploy-config:/root/.keploy-config -v " + os.Getenv("HOME") + "/.keploy:/root/.keploy --rm " + img
 			// return alias, nil
-			logger.Info("Starting keploy in docker with colima context, as that is the current context.")
 			alias := "docker container run --name " + opts.KeployContainer + appNetworkStr + appHostsStr + " " + envs + "-e BINARY_TO_DOCKER=true" +
 				agentPortPublish(opts.AgentPort) +
 				appPortsStr +
@@ -891,4 +886,38 @@ func mockModeSuffix(opts models.SetupOptions) string {
 		return " --mock-mode --record-requests"
 	}
 	return " --mock-mode"
+}
+
+// currentDockerContext returns the name of the active context from the output of
+// `docker context ls --format "{{.Name}}\t{{.Current}}"`. The active context is not
+// guaranteed to be listed first, so the line whose Current column is "true" is used.
+func currentDockerContext(out []byte) string {
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		name, current, found := strings.Cut(strings.TrimSpace(line), "\t")
+		if found && strings.TrimSpace(current) == "true" {
+			return strings.TrimSpace(name)
+		}
+	}
+	return ""
+}
+
+// aliasDockerContext picks the docker context to build the keploy alias for. It fails
+// when docker listed no contexts at all. When contexts are listed but none is marked
+// current, it warns and returns "", which selects the default context settings.
+func aliasDockerContext(logger *zap.Logger, out []byte) (string, error) {
+	if strings.TrimSpace(string(out)) == "" {
+		utils.LogError(logger, nil, "failed to get the current docker context: docker listed no contexts")
+		return "", errors.New("failed to get alias")
+	}
+	dockerContext := currentDockerContext(out)
+	if dockerContext == "" {
+		logger.Warn("no docker context is marked as current, so keploy is using the default context settings")
+	}
+	return dockerContext, nil
+}
+
+// isColimaContext reports whether a docker context belongs to colima. The default
+// profile's context is "colima"; `colima start --profile <name>` creates "colima-<name>".
+func isColimaContext(name string) bool {
+	return name == "colima" || strings.HasPrefix(name, "colima-")
 }
