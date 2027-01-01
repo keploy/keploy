@@ -14,7 +14,10 @@ import (
 	"go.uber.org/zap"
 )
 
-var TeleGlobalMap sync.Map
+var (
+	TeleGlobalMap   sync.Map
+	newOSSTelemetry = telemetry.NewTelemetry
+)
 
 type ServiceProvider struct {
 	logger *zap.Logger
@@ -46,9 +49,11 @@ func (n *ServiceProvider) GetService(ctx context.Context, cmd string) (interface
 	}
 	n.ensureInstallationID(ctx)
 
-	tel := telemetry.NewTelemetry(n.logger, telemetry.Options{
+	isDocker := n.cfg != nil && n.cfg.Agent.IsDocker
+	tel := newOSSTelemetry(n.logger, telemetry.Options{
 		Enabled:        !n.cfg.DisableTele,
 		Version:        utils.Version,
+		Producer:       telemetry.ResolveProducer(cmd, isDocker),
 		GlobalMap:      &TeleGlobalMap,
 		InstallationID: n.cfg.InstallationID,
 	})
