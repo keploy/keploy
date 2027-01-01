@@ -455,46 +455,46 @@ func TestNoteDiscardedWindowKeepsLeaveOutAndFiresDeferredOnDrop(t *testing.T) {
 	})
 }
 
-func TestNoteDiscardedWindowRejectsOverLongSpan(t *testing.T) {
+func TestNoteDiscardedWindowAcceptsLongSpan(t *testing.T) {
 	base := time.Now().Round(0)
 	m, out, dropped := newPrimedDiscardedTestMgr(t, base)
 
-	// A streaming / long-poll duplicate wider than StaleHorizon must be ignored
-	// fail-closed so it cannot suppress OnDrop across minutes.
+	// Slow discarded exchanges longer than StaleHorizon are retained (bounded
+	// by span count and recording end, not by duration).
 	longStart := base.Add(-3 * time.Minute)
 	longEnd := longStart.Add(2 * time.Minute)
 	m.NoteDiscardedWindow(longStart, longEnd)
-	if got := m.discarded.count(); got != 0 {
-		t.Fatalf("2m span was recorded (count=%d), want 0", got)
+	if got := m.discarded.count(); got != 1 {
+		t.Fatalf("2m span count = %d, want 1", got)
 	}
 
-	// Just over StaleHorizon is also rejected.
 	overStart := base.Add(-40 * time.Second)
 	overEnd := overStart.Add(StaleHorizon + time.Nanosecond)
 	m.NoteDiscardedWindow(overStart, overEnd)
-	if got := m.discarded.count(); got != 0 {
-		t.Fatalf("StaleHorizon+1ns span was recorded (count=%d), want 0", got)
+	if got := m.discarded.count(); got != 2 {
+		t.Fatalf("StaleHorizon+1ns span count = %d, want 2", got)
 	}
 
-	// Exactly StaleHorizon is accepted (inclusive upper bound).
 	exactStart := base.Add(-25 * time.Second)
 	exactEnd := exactStart.Add(StaleHorizon)
 	m.NoteDiscardedWindow(exactStart, exactEnd)
-	if got := m.discarded.count(); got != 1 {
-		t.Fatalf("exact StaleHorizon span count = %d, want 1", got)
+	if got := m.discarded.count(); got != 3 {
+		t.Fatalf("exact StaleHorizon span count = %d, want 3", got)
 	}
 
-	mInLong := perTestWriteMockAt(longStart.Add(30*time.Second), "http://db/in-long-stream")
+	mInLong := perTestWriteMockAt(longStart.Add(30*time.Second), "http://db/in-long-span")
 	mInOver := perTestWriteMockAt(overStart.Add(time.Second), "http://db/in-over-horizon")
 	mInExact := perTestWriteMockAt(exactStart.Add(time.Second), "http://db/in-exact-horizon")
+	mOutsideGap := perTestWriteMockAt(longEnd.Add(5*time.Second), "http://db/outside-gap")
 	m.AddMock(mInLong)
 	m.AddMock(mInOver)
 	m.AddMock(mInExact)
+	m.AddMock(mOutsideGap)
 
-	m.ResolveRange(base.Add(-100*time.Millisecond), base, "sweep-overlong", true, false)
+	m.ResolveRange(base.Add(-100*time.Millisecond), base, "sweep-long", true, false)
 	drainMockChan(out)
-	if got := dropped.Load(); got != 2 {
-		t.Fatalf("OnDrop = %d, want 2 (long + over-horizon must fire immediately; exact StaleHorizon deferred)", got)
+	if got := dropped.Load(); got != 1 {
+		t.Fatalf("OnDrop = %d, want 1 (only outside-gap fires immediately; all 3 contained mocks deferred)", got)
 	}
 }
 
