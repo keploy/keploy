@@ -31,6 +31,10 @@ func GetAgent(ctx context.Context, cmd string, cfg *config.Config, logger *zap.L
 	p := proxy.New(logger, h, cfg)
 	ip := incoming.New(logger, h, cfg)
 	p.SetLiveHandler(ip.ServeLive)
+	// A call the application makes to a port keploy's ingress holds in its
+	// own network namespace (a same-pod sidecar's, or its own) is dialled to
+	// the port that listener was moved to, not to the ingress forwarder.
+	p.SetRelocatedPort(ip.RelocatedPort)
 	// The learn step reads a client test's requests as places of its calls:
 	// the ingress gives it each one before the app is given it.
 	ip.SetRequestTaker(p)

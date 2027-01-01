@@ -481,6 +481,30 @@ func (pm *IngressProxyManager) AppListenPort(orig uint16) (port uint16, ok bool)
 	return 0, false
 }
 
+// RelocatedPort is the port a listener the application bound was moved to,
+// while keploy's ingress serves the original port: the moved port of a
+// forwarder this manager started. ok is false when nothing of keploy's holds
+// orig (no forwarder started, or it yielded the port to another listener),
+// and while the hooks steer instead (the application keeps its port): a caller
+// resolving a call to orig then leaves it where it is, reaching whoever holds
+// it, as without keploy.
+//
+// AppListenPort answers where the application's own socket is, which a
+// listener of another container's is not: this answers only for the ports
+// keploy's ingress took.
+func (pm *IngressProxyManager) RelocatedPort(orig uint16) (moved uint16, ok bool) {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	if _, active := pm.active[orig]; !active {
+		return 0, false
+	}
+	moved, ok = pm.relocated[orig]
+	if !ok || moved == 0 {
+		return 0, false
+	}
+	return moved, true
+}
+
 // StopAll gracefully shuts down all active ingress proxies.
 func (pm *IngressProxyManager) StopAll() {
 	pm.mu.Lock()
