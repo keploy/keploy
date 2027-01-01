@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/url"
 	"strconv"
 	"strings"
@@ -94,10 +95,10 @@ func decodeJSONBody(body string) (interface{}, error) {
 	if err := dec.Decode(&v); err != nil {
 		return nil, err
 	}
-	// json.Unmarshal rejects trailing data; Decoder does not. Without this a
-	// concatenated or NDJSON body would silently yield a contract describing
-	// only its first document.
-	if dec.More() {
+	// json.Unmarshal rejects trailing data; Decoder does not. dec.More()
+	// returns false for closing delimiters (} or ]), so check Token() for
+	// io.EOF to reject any trailing token after the first JSON value.
+	if _, err := dec.Token(); err != io.EOF {
 		return nil, fmt.Errorf("unexpected trailing data after JSON body")
 	}
 	return normalizeJSONNumbers(v)

@@ -94,3 +94,28 @@ func TestDecodeMocksJSON_MySQLBigintUnsignedSurvivesRetype(t *testing.T) {
 		t.Errorf("value = %d, want %d", u, want)
 	}
 }
+
+func TestDecodeMocksJSON_MySQLTrailingContent(t *testing.T) {
+	base := `{"metadata":{},"requests":[],"responses":[]}`
+	valid := &yaml.NetworkTrafficDocJSON{
+		Version: models.GetVersion(),
+		Kind:    models.MySQL,
+		Name:    "mysql-ws",
+		Spec:    json.RawMessage(base + " \t\n"),
+	}
+	if _, err := DecodeMocksJSON([]*yaml.NetworkTrafficDocJSON{valid}, zap.NewNop()); err != nil {
+		t.Fatalf("unexpected error for trailing whitespace: %v", err)
+	}
+
+	for _, suffix := range []string{"}", "]", "{}", " garbage"} {
+		doc := &yaml.NetworkTrafficDocJSON{
+			Version: models.GetVersion(),
+			Kind:    models.MySQL,
+			Name:    "mysql-trailing",
+			Spec:    json.RawMessage(base + suffix),
+		}
+		if _, err := DecodeMocksJSON([]*yaml.NetworkTrafficDocJSON{doc}, zap.NewNop()); err == nil {
+			t.Errorf("DecodeMocksJSON accepted MySQL spec with trailing %q", suffix)
+		}
+	}
+}
