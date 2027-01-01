@@ -408,6 +408,19 @@ func awaitPending(t *testing.T, clk *stall.ManualClock) {
 	}
 }
 
+// The boot reporter must beat on the process's own runnable clock
+// (stall.Process) by default, not on a wall clock, so CFS throttling (and, on
+// Linux with schedstat, host CPU contention) slows beats alongside the work
+// they measure. Checking type identity against stall.ProcessClock() is
+// intentional so any wrapper or replacement updates this pin deliberately.
+func TestBootClockDefaultsToProcessClock(t *testing.T) {
+	clk, release := bootClock()
+	defer release()
+	if clk != stall.ProcessClock() {
+		t.Fatalf("default bootClock returned %T, want stall.ProcessClock() (%T)", clk, stall.ProcessClock())
+	}
+}
+
 // A beat is BootBeat of the agent's own runnable time, not of wall time: an
 // agent the host starves beats only as fast as it gets to run, so its start,
 // which runs no faster, is not charged beats it could not spend. Wall time

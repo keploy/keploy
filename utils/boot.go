@@ -33,11 +33,15 @@ import (
 // wall time: an agent the host freezes, stops or throttles to its CPU limit
 // beats only as fast as it gets to run, so its start, which runs no faster,
 // is not charged beats it could not spend; one the host does not run at all
-// does not beat. (Where the host only makes it wait behind other work, the
-// clock's sampler still wakes on time and the clock runs near wall time:
-// there, work on a stage's own thread reads as progress while it waits to
-// run, and so does the work a stage waits for on another goroutine, a stage
-// of its own. Waiting to run is the thread's, for a CPU: a stage's goroutine
+// does not beat. (Where the host only makes its threads wait behind other
+// work, the clock's sampler still wakes on time. On Linux, on-time samples
+// pay for the longest wait of any one thread for a CPU, its run delay and its
+// CPU's steal (stall's readWaits), so the clock slows toward the share of a
+// CPU that thread gets to run; elsewhere, and on a kernel that keeps no
+// per-thread run delay, nothing is deducted and the clock runs near wall
+// time. Either way, work on a stage's own thread reads as progress while it
+// waits to run, and so does the work a stage waits for on another goroutine,
+// a stage of its own. Waiting to run is the thread's, for a CPU: a stage's goroutine
 // that waits for the Go scheduler instead, preempted or readied and not yet
 // run, has its thread parked in a futex, and a beat that sees only that finds
 // the stage making no progress. A beat is a hundred of the scheduler's 10 ms
