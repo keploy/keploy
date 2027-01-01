@@ -255,7 +255,11 @@ func TestGetTestAndMockChans_SecondInterruptEndsTheDrain(t *testing.T) {
 	}()
 	stop()
 	close(f.started)
+	deadline := time.Now().Add(time.Minute) // only turns a hang into a failure
 	for got.Load() < 50 {
+		if time.Now().After(deadline) {
+			t.Fatalf("the drain saved only %d of the 50 mocks the precondition needs: %v", got.Load(), logs.All())
+		}
 		time.Sleep(time.Millisecond)
 	}
 	offerStopNow(t) // the drain said another interrupt stops it now
