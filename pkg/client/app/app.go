@@ -4,6 +4,9 @@ package app
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -404,6 +407,113 @@ func (a *App) modifyDockerRun(_ context.Context) error {
 	return nil
 }
 
+// claimComposeTmpPath reserves base (usually docker-compose-tmp.yaml)
+// for this process by creating it exclusively, or — when another
+// run already holds it (or a crashed run left it behind) — a
+// run-unique sibling name. Two concurrent keploy runs therefore
+// never write the same compose temp path: registration and cleanup
+// race windows that a shared pathname cannot close (one run
+// registering, or deleting, the other's file) do not arise.
+func claimComposeTmpPath(base string) string {
+	if claimComposeTmp(base) {
+		return base
+	}
+	for range 100 {
+		if p := uniqueComposeTmpPath(base); claimComposeTmp(p) {
+			return p
+		}
+	}
+	return uniqueComposeTmpPath(base)
+}
+
+func claimComposeTmp(path string) bool {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		return false
+	}
+	_ = f.Close()
+	return true
+}
+
+func uniqueComposeTmpPath(base string) string {
+	stem := strings.TrimSuffix(base, ".yaml")
+	var b [6]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return fmt.Sprintf("%s-%d-%s.yaml", stem, os.Getpid(), hex.EncodeToString(b[:]))
+	}
+	return fmt.Sprintf("%s-%d-%d.yaml", stem, os.Getpid(), time.Now().UnixNano())
+}
+
+// composeTmpRegistration identifies one compose temp file this
+// process wrote by the exact bytes it marshaled for the write and
+// the metadata at registration. Claimed paths are run-exclusive
+// (above), so no other run writes them; the identity check at
+// cleanup is belt-and-suspenders against anything else replacing
+// the file meanwhile.
+type composeTmpRegistration struct {
+	path    string
+	sum     [sha256.Size]byte
+	size    int64
+	modTime time.Time
+}
+
+// createdComposeTmps is the set of compose temp files THIS process
+// wrote (SetupCompose below), with their registration identities.
+var createdComposeTmps []composeTmpRegistration
+
+// CreatedComposeTmps returns a copy of the compose temp paths this
+// process has written so far.
+func CreatedComposeTmps() []string {
+	out := make([]string, len(createdComposeTmps))
+	for i, reg := range createdComposeTmps {
+		out[i] = reg.path
+	}
+	return out
+}
+
+// registerComposeTmp records path's identity from data — the exact
+// bytes this process marshaled for the write, never a re-read of
+// whatever currently sits at the path. A nil data (marshal failed
+// after a successful write) falls back to reading the file back.
+func registerComposeTmp(path string, data []byte) {
+	reg := composeTmpRegistration{path: path}
+	if data == nil {
+		if read, err := os.ReadFile(path); err == nil {
+			data = read
+		}
+	}
+	if data != nil {
+		reg.sum = sha256.Sum256(data)
+		reg.size = int64(len(data))
+	}
+	if fi, err := os.Stat(path); err == nil {
+		reg.modTime = fi.ModTime()
+	}
+	createdComposeTmps = append(createdComposeTmps, reg)
+}
+
+// DeleteCreatedComposeTmps removes the compose temp files this
+// process wrote, skipping any whose current bytes or metadata no
+// longer match their registration (a concurrent run rewrote the
+// shared pathname) or that cannot be identified at all — when in
+// doubt, leave the file.
+func DeleteCreatedComposeTmps(logger *zap.Logger) {
+	for _, reg := range createdComposeTmps {
+		if reg.modTime.IsZero() {
+			continue
+		}
+		data, err := os.ReadFile(reg.path)
+		if err != nil || int64(len(data)) != reg.size || sha256.Sum256(data) != reg.sum {
+			continue
+		}
+		fi, err := os.Stat(reg.path)
+		if err != nil || !fi.ModTime().Equal(reg.modTime) {
+			continue
+		}
+		_ = utils.DeleteFileIfExists(logger, reg.path)
+	}
+}
+
 // SetupCompose readies a compose command. ctx is the run's, as for SetupDocker:
 // the before-setup hook does its work under it.
 func (a *App) SetupCompose(ctx context.Context, extraArgs []string) error {
@@ -430,8 +540,6 @@ func (a *App) SetupCompose(ctx context.Context, extraArgs []string) error {
 	}
 
 	a.logger.Debug(fmt.Sprintf("Found docker compose file paths: %v", paths))
-
-	newPath := "docker-compose-tmp.yaml"
 
 	scope := composeScope(a.cmd.WholeUnredacted())
 	serviceInfo, err := a.docker.FindContainerInComposeFiles(ctx, paths, scope, a.container)
@@ -480,19 +588,37 @@ func (a *App) SetupCompose(ctx context.Context, extraArgs []string) error {
 			a.logger.Debug("Successfully ran BeforeDockerComposeSetup hook and modified volumes")
 		}
 	}
+	// Claim the temp path exclusively (canonical name unless a
+	// concurrent run holds it) so no other run can write or
+	// register over this file; see claimComposeTmpPath.
+	newPath := claimComposeTmpPath("docker-compose-tmp.yaml")
 	err = a.docker.WriteComposeFile(compose, newPath)
 	if err != nil {
 		utils.LogError(a.logger, nil, "failed to write the compose file", zap.String("path", newPath))
+		_ = os.Remove(newPath)
+	} else {
+		data, mErr := a.docker.MarshalCompose(compose)
+		if mErr != nil {
+			data = nil
+		}
+		registerComposeTmp(newPath, data)
 	}
 	var extraReplacements map[string]string
 	if len(serviceInfo.ExtraFiles) > 0 {
 		extraReplacements = make(map[string]string, len(serviceInfo.ExtraFiles))
+		stem := strings.TrimSuffix(newPath, ".yaml")
 		for idx, extra := range serviceInfo.ExtraFiles {
-			extraPath := fmt.Sprintf("docker-compose-tmp-%d.yaml", idx+1)
+			extraPath := claimComposeTmpPath(fmt.Sprintf("%s-%d.yaml", stem, idx+1))
 			if err := a.docker.WriteComposeFile(extra.Compose, extraPath); err != nil {
 				utils.LogError(a.logger, err, "failed to write stripped companion compose file", zap.String("path", extraPath))
+				_ = os.Remove(extraPath)
 				return err
 			}
+			data, mErr := a.docker.MarshalCompose(extra.Compose)
+			if mErr != nil {
+				data = nil
+			}
+			registerComposeTmp(extraPath, data)
 			extraReplacements[extra.Path] = extraPath
 		}
 	}
