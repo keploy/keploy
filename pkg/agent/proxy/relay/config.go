@@ -88,6 +88,12 @@ const (
 	// orders of magnitude of headroom over the real traffic while
 	// still bounding what one connection can pin in memory.
 	DefaultClientHoldCap int64 = 256 * 1024 // 256 KiB
+
+	// defaultDestEndDrain is how long the client's forwarder keeps
+	// reading after the destination's FIN has been forwarded to the
+	// client, re-armed by every chunk it reads. See
+	// [Config.destEndDrain].
+	defaultDestEndDrain = 250 * time.Millisecond
 )
 
 // TLSUpgradeFn performs a TLS handshake on a real net.Conn and returns
@@ -400,6 +406,12 @@ type Config struct {
 	// reads a truncated body as a complete one. Every forwarded chunk
 	// re-arms the window.
 	//
+	// The destination ending first is bounded more tightly: nothing the
+	// client sends after the destination's FIN can be answered, so the
+	// client's direction only drains what is already on its way and ends
+	// at its first quiet read (destEndDrain) rather than parking for this
+	// grace.
+	//
 	// Operators reach it exactly like its siblings in
 	// config.RecordBuffer: record.recordBuffer.halfCloseGrace in
 	// keploy.yml or the hidden --half-close-grace flag.
@@ -586,6 +598,18 @@ type Config struct {
 	// supervisor.Session.MarkClientEndError. It must not block. Nil is
 	// safe: the relay does not look.
 	ClientEndError func(err error)
+
+	// destEndDrain bounds how long the client's forwarder keeps reading
+	// after the destination's FIN has been forwarded to the client,
+	// re-armed by every chunk it reads: the destination has ended, so
+	// nothing the client sends can be answered, and the only reason to
+	// read on is to capture a request already on its way. It is what
+	// keeps an idle pooled connection from being held for the whole
+	// [Config.HalfCloseGrace] (or, before half-close, the application's
+	// own read timeout) once the destination has closed. Zero resolves
+	// to [defaultDestEndDrain]. Unexported: it exists so tests can widen
+	// the window, not as an operator knob.
+	destEndDrain time.Duration
 }
 
 // withDefaults returns a copy of cfg with zero-valued optional fields
@@ -613,6 +637,9 @@ func (c Config) withDefaults() Config {
 	// disable the bound, so it must survive default resolution.
 	if out.ClientHoldCap == 0 {
 		out.ClientHoldCap = DefaultClientHoldCap
+	}
+	if out.destEndDrain <= 0 {
+		out.destEndDrain = defaultDestEndDrain
 	}
 	if out.ConsumerStallGrace <= 0 {
 		out.ConsumerStallGrace = DefaultConsumerStallGrace
