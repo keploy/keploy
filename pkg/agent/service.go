@@ -1056,6 +1056,18 @@ type VariableResetter interface {
 	ResetVariables()
 }
 
+// ReplaySessionEnder is the optional extension implemented by proxies that can
+// tear down an active replay session between in-place application container
+// restarts in the same pod. EndReplaySession clears the active session, drops
+// and closes the previous mock manager and worker instances, purges cached DNS
+// answers and real-dep overrides, clears per-worker scopes, and drains pending
+// mock-mismatch errors so a freshly restarted application container cannot
+// observe Pass-1 mocks or trigger Pass-1 session hooks before the client stages
+// the next replay session.
+type ReplaySessionEnder interface {
+	EndReplaySession()
+}
+
 // TestRequestTaker is the optional extension implemented by proxies whose
 // learn step reads a keploy test case's own request (models.TestRequest): the
 // agent hands it the request the filter that opens the test case carries,
