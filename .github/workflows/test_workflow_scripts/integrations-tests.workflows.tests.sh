@@ -686,18 +686,27 @@ else
     [ "$(get "$job" "$at.with.path")" = "~/go/pkg/mod" ] || problem "$at caches '$(get "$job" "$at.with.path")', want ~/go/pkg/mod alone"
   done
   save_if="$(get "$job" "$save.if")"
-  hit() { printf 'steps.cache.outcome=s:%s%ssteps.cache.outputs.cache-hit=s:%s' "$1" "$nl" "$2"; }
+  verify="$(step "$job" integrations-tests "Verify Go module cache contains no private modules")" || verify=''
+  if [ -z "$verify" ]; then
+    problem "no step named 'Verify Go module cache contains no private modules'"
+  else
+    [ "$(get "$job" "$verify.id")" = verify_modcache ] || problem "$verify id is '$(get "$job" "$verify.id")', want verify_modcache"
+    [ "${verify##*.}" -lt "${save##*.}" ] || problem "verify step ($verify) must come before save step ($save)"
+  fi
+  hit() { printf 'steps.cache.outcome=s:%s%ssteps.cache.outputs.cache-hit=s:%s%ssteps.verify_modcache.outcome=s:%s' "$1" "$nl" "$2" "$nl" "${3:-success}"; }
   runs_case "main, a miss" "$save_if" "$main_push$nl$passed$nl$(hit success '')" run
   runs_case "main, a restore-keys hit" "$save_if" "$main_push$nl$passed$nl$(hit success false)" run
   runs_case "main, a restore-keys hit, tests failed" "$save_if" "$main_push$nl$failed$nl$(hit success false)" run
   runs_case "main, an exact hit" "$save_if" "$main_push$nl$passed$nl$(hit success true)" skip
   runs_case "main, the restore step failed" "$save_if" "$main_push$nl$failed$nl$(hit failure '')" skip
   runs_case "main, the restore step was skipped" "$save_if" "$main_push$nl$failed$nl$(hit skipped '')" skip
+  runs_case "main, verify failed" "$save_if" "$main_push$nl$passed$nl$(hit success '' failure)" skip
+  runs_case "main, verify skipped" "$save_if" "$main_push$nl$passed$nl$(hit success '' skipped)" skip
   runs_case "main, cancelled" "$save_if" "$main_push$nl$cancelled$nl$(hit success '')" skip
   runs_case "a PR, a miss" "$save_if" "$pr$nl$passed$nl$(hit success '')" skip
   runs_case "release.yml's call on a tag push, a miss" "$save_if" "$tag_push$nl$passed$nl$(hit success '')" skip
 fi
-report "only main's runs save the module cache, after a restore with no exact hit"
+report "only main's runs save the module cache, after a restore with no exact hit and a passing private-module check"
 
 # ---- setup-private-parsers: the PR body the build lanes read -----------------
 
