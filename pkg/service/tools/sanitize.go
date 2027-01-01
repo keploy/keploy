@@ -877,10 +877,14 @@ func redactGrpcDecodedData(
 	}
 
 	seen := make(map[string]string) // fullToken -> base
+	matched := make([]string, 0, len(secretSet))
 	for s := range secretSet {
-		if s == "" {
-			continue
+		if s != "" {
+			matched = append(matched, s)
 		}
+	}
+	sort.Strings(matched)
+	for _, s := range matched {
 		idx := strings.Index(text, s)
 		for idx != -1 {
 			start, end := expandToken(text, idx, idx+len(s))
@@ -916,9 +920,13 @@ func redactGrpcDecodedData(
 		cands = append(cands, cand{val: val, base: base})
 	}
 
-	// Replace longer tokens first
+	// Replace longer tokens first; break ties by token value so the
+	// placeholder suffix does not depend on Go's map iteration order.
 	sort.Slice(cands, func(i, j int) bool {
-		return len(cands[i].val) > len(cands[j].val)
+		if len(cands[i].val) != len(cands[j].val) {
+			return len(cands[i].val) > len(cands[j].val)
+		}
+		return cands[i].val < cands[j].val
 	})
 
 	origStyle := n.Style
