@@ -193,6 +193,8 @@ func MergeLearned(mock *models.Mock, st models.MockState, binds models.MockVaria
 // A clock read goes with its bind, and holds for one both bind only when
 // both say so (models.MergeVariables). The why stays: a's, else b's, so a
 // variable bound at another recording keeps the line saying why it is one.
+// A minted shape goes with the bind as well, and is copied from the
+// declaration that supplies that bind.
 // A use's check by form holds only where no learning checks it exactly
 // (models.MergeByForm). Declared-only entries (VariableSourceDeclared) are
 // never merged into learned variables so declared places cannot be promoted to
@@ -213,6 +215,12 @@ func MergeVariable(a, b models.MockVariable) models.MockVariable {
 	}
 	if a.Bind == "" {
 		a.Bind, a.Clock = b.Bind, append([]models.ClockRead(nil), b.Clock...)
+		if b.Minted == nil {
+			a.Minted = nil
+		} else {
+			minted := *b.Minted
+			a.Minted = &minted
+		}
 	} else if b.Bind != "" && len(b.Clock) == 0 {
 		a.Clock = nil
 	}
