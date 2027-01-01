@@ -13,6 +13,9 @@ import (
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mapdb"
+	"go.keploy.io/server/v3/pkg/platform/yaml/mockdb"
+	"go.keploy.io/server/v3/pkg/provenswitch"
+	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -170,4 +173,141 @@ func TestDeleteMappings_HandlesNilAndNonDeleter(t *testing.T) {
 	if len(entries) != 1 || !strings.Contains(entries[0].Message, "cannot delete") {
 		t.Fatalf("expected one warning about non-deleting mapping store, got %v", entries)
 	}
+}
+
+type failingPromoteMockDB struct {
+	recordingMockDB
+}
+
+func (f *failingPromoteMockDB) PromoteStagedSet(context.Context, string, string) error {
+	return os.ErrPermission
+}
+
+// TestRecord_UnkeptReRecordKeepsExistingMappings verifies that Record never
+// deletes pre-existing mappings.yaml until saveMocks succeeds on a kept run,
+// and still clears stale mappings when an interrupted run saves captured mocks.
+func TestRecord_UnkeptReRecordKeepsExistingMappings(t *testing.T) {
+	t.Run("interrupted-nothing-captured", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		base := newInstr(t, agentUpFromSetup, false, models.AppError{})
+		instr := &runWrites{composeInstr: base, onRun: cancel}
+		cfg := instrConfig(base, utils.Native, "./shop.test -test.v")
+		cfg.Path = t.TempDir()
+		utils.ErrCode = 0
+		t.Cleanup(func() { utils.ErrCode = 0 })
+
+		mdb := &orderingMappingDB{}
+		svc := New(zap.NewNop(), instr, stubMockDB{}, mdb, nil, nil, cfg)
+		if err := svc.Record(ctx); err != nil {
+			t.Fatalf("Record: %v", err)
+		}
+		mdb.mu.Lock()
+		deleted := append([]string(nil), mdb.deleted...)
+		mdb.mu.Unlock()
+		if len(deleted) != 0 {
+			t.Fatalf("interrupted empty re-record deleted mappings %v, want none", deleted)
+		}
+	})
+
+	t.Run("interrupted-nothing-captured-real-disk-judged", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "1")
+		judgedBuild(t)
+
+		dir := t.TempDir()
+		mdb := mapdb.New(zap.NewNop(), dir, "")
+		if err := mdb.UpsertBatch(context.Background(), "set", map[string][]models.MockEntry{
+			"old-test": {{Name: "mock-0"}},
+		}); err != nil {
+			t.Fatalf("seed UpsertBatch: %v", err)
+		}
+		mappingFile := filepath.Join(dir, "set", "mappings.yaml")
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		base := newInstr(t, agentUpFromSetup, false, models.AppError{})
+		instr := &runWrites{composeInstr: base, onRun: cancel}
+		cfg := instrConfig(base, utils.Native, "./shop.test -test.v")
+		cfg.Path = dir
+		utils.ErrCode = 0
+		t.Cleanup(func() { utils.ErrCode = 0 })
+
+		svc := New(zap.NewNop(), instr, mockdb.New(zap.NewNop(), dir, ""), mdb, nil, nil, cfg)
+		if err := svc.Record(ctx); err != nil {
+			t.Fatalf("Record: %v", err)
+		}
+		if _, err := os.Stat(mappingFile); err != nil {
+			t.Fatalf("interrupted judged re-record deleted existing mappings.yaml: %v", err)
+		}
+	})
+
+	t.Run("zero-captured-calls", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "")
+		instr := newRunnerInstr(t)
+		mdb := &orderingMappingDB{}
+		if err := recordSetWith(t, zap.NewNop(), instr, mdb, nil, nil); err != nil {
+			t.Fatalf("Record: %v", err)
+		}
+		mdb.mu.Lock()
+		deleted := append([]string(nil), mdb.deleted...)
+		mdb.mu.Unlock()
+		if len(deleted) != 0 {
+			t.Fatalf("zero-capture re-record deleted mappings %v, want none", deleted)
+		}
+	})
+
+	t.Run("save-mocks-failed", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "")
+		inst := &drainInstrumentation{
+			out:       make(chan *models.Mock, 4),
+			emitAfter: 10 * time.Millisecond,
+		}
+		mdb := &orderingMappingDB{}
+		cfg := &config.Config{}
+		cfg.Mock.Name = "fail-promote"
+		utils.ErrCode = 0
+		t.Cleanup(func() { utils.ErrCode = 0 })
+
+		svc := New(zap.NewNop(), inst, &failingPromoteMockDB{}, mdb, FileStore{}, nil, cfg)
+		if err := svc.Record(context.Background()); err == nil {
+			t.Fatal("expected error when PromoteStagedSet fails")
+		}
+		inst.wg.Wait()
+		mdb.mu.Lock()
+		deleted := append([]string(nil), mdb.deleted...)
+		mdb.mu.Unlock()
+		if len(deleted) != 0 {
+			t.Fatalf("failed saveMocks deleted mappings %v, want none", deleted)
+		}
+	})
+
+	t.Run("interrupted-with-captured-mocks-clears-stale-mappings", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		inst := &drainInstrumentation{
+			out:       make(chan *models.Mock, 4),
+			emitAfter: 10 * time.Millisecond,
+			onRun:     cancel,
+		}
+		mdb := &orderingMappingDB{}
+		cfg := &config.Config{}
+		cfg.Mock.Name = "interrupted-kept"
+		utils.ErrCode = 0
+		t.Cleanup(func() { utils.ErrCode = 0 })
+
+		svc := New(zap.NewNop(), inst, &recordingMockDB{}, mdb, FileStore{}, nil, cfg)
+		if err := svc.Record(ctx); err != nil {
+			t.Fatalf("Record: %v", err)
+		}
+		inst.wg.Wait()
+		mdb.mu.Lock()
+		deleted := append([]string(nil), mdb.deleted...)
+		mdb.mu.Unlock()
+		if !slices.Equal(deleted, []string{"interrupted-kept"}) {
+			t.Fatalf("interrupted kept re-record deleted = %v, want [interrupted-kept]", deleted)
+		}
+	})
 }
