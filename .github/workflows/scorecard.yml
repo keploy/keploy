@@ -1,0 +1,44 @@
+name: Scorecard
+
+# OpenSSF Scorecard: supply-chain posture checks (pinned dependencies,
+# branch protection, code review, dangerous workflows, token
+# permissions, ...), published to scorecard.dev and uploaded as SARIF
+# to code scanning. Runs weekly, on pushes to main and on
+# branch-protection changes — never on pull_request, per upstream
+# guidance for this workflow. Actions are pinned to commit SHAs,
+# matching the pinning in #5540.
+on:
+  branch_protection_rule:
+  schedule:
+    - cron: '32 7 * * 1'
+  push:
+    branches: [main]
+
+permissions:
+  read-all
+
+jobs:
+  analysis:
+    name: Scorecard analysis
+    runs-on: ubuntu-latest
+    permissions:
+      security-events: write
+      id-token: write
+      contents: read
+      actions: read
+    steps:
+      - name: Run Scorecard analysis
+        uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
+        with:
+          results_format: sarif
+          results_file: results.sarif
+          publish_results: true
+
+      - name: Upload SARIF to code scanning
+        # always(): scorecard-action writes results.sarif before signing
+        # results for publication; a Fulcio/Rekor failure must not also
+        # skip the code-scanning upload of the completed report.
+        if: always()
+        uses: github/codeql-action/upload-sarif@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3
+        with:
+          sarif_file: results.sarif

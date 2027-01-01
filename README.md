@@ -26,6 +26,7 @@
     <img src="https://img.shields.io/badge/CNCF%20Landscape-5699C6?logo=cncf&style=social" alt="Keploy CNCF Landscape" />
   </a>
 <a href="https://github.com/Keploy/Keploy/stargazers"><img src="https://img.shields.io/github/stars/keploy/keploy?color=%23EAC54F&logo=github" alt="GitHub Stars" /></a>
+<a href="https://scorecard.dev/viewer/?uri=github.com/keploy/keploy"><img src="https://api.securityscorecards.dev/projects/github.com/keploy/keploy/badge" alt="OpenSSF Scorecard" /></a>
 
   <a href="https://github.com/Keploy/Keploy/">
     <img src="https://img.shields.io/github/stars/keploy/keploy?color=%23EAC54F&logo=github&label=Help%20us%20reach%2020K%20stars!%20Now%20at:" alt="Help us reach 20k stars!" />
