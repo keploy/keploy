@@ -180,6 +180,84 @@ func TestInstallJaCoCoCLIRefusesATimeout(t *testing.T) {
 	}
 }
 
+// A server that flushes headers and a few bytes, then goes silent,
+// must fail on the stall bound — not hang until the caller's context
+// (which carries no deadline) gives up.
+func TestInstallJaCoCoCLIStalledBodyFails(t *testing.T) {
+	jar := []byte("cli")
+	body := zipBytes(t, jacocoCLIEntry, jar)
+	sum := sha256.Sum256(body)
+
+	orig := jacocoStallTimeout
+	jacocoStallTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { jacocoStallTimeout = orig })
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		_, _ = w.Write(body[:4])
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-r.Context().Done() // silent until the client gives up
+	}))
+	defer srv.Close()
+
+	jarSum := sha256.Sum256(jar)
+	start := time.Now()
+	err := installJaCoCoCLI(context.Background(), zap.NewNop(), srv.Client(), srv.URL,
+		hex.EncodeToString(sum[:]), hex.EncodeToString(jarSum[:]), t.TempDir(), int64(len(body)), int64(len(jar)))
+	if err == nil || !strings.Contains(err.Error(), "stalled") {
+		t.Fatalf("stalled body: err=%v, want a stall failure", err)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("stalled body took %s to fail, want prompt stall detection", elapsed)
+	}
+}
+
+// A body that keeps making progress (each gap shorter than the stall
+// bound, total longer than it) must still complete: the bound is on
+// silence, not on overall duration.
+func TestInstallJaCoCoCLIProgressingBodyCompletes(t *testing.T) {
+	jar := []byte("cli")
+	body := zipBytes(t, jacocoCLIEntry, jar)
+	sum := sha256.Sum256(body)
+	jarSum := sha256.Sum256(jar)
+
+	orig := jacocoStallTimeout
+	jacocoStallTimeout = 250 * time.Millisecond
+	t.Cleanup(func() { jacocoStallTimeout = orig })
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		chunk := (len(body) + 4) / 5
+		for i := 0; i < len(body); i += chunk {
+			end := min(i+chunk, len(body))
+			_, _ = w.Write(body[i:end])
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			time.Sleep(120 * time.Millisecond)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	err := installJaCoCoCLI(context.Background(), zap.NewNop(), srv.Client(), srv.URL,
+		hex.EncodeToString(sum[:]), hex.EncodeToString(jarSum[:]), dir, int64(len(body)), int64(len(jar)))
+	if err != nil {
+		t.Fatalf("progressing body: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "jacococli.jar"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, jar) {
+		t.Fatalf("extracted %q, want the jar", got)
+	}
+}
+
 func zipBytes(t *testing.T, name string, content []byte) []byte {
 	t.Helper()
 	var buf bytes.Buffer
