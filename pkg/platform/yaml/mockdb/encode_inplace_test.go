@@ -139,12 +139,13 @@ func TestInsertMockInPlaceReadsBack(t *testing.T) {
 	dir := t.TempDir()
 	writeYAML(t, dir, mocks)
 	ys := New(zap.NewNop(), dir, "mocks")
-	got, err := ys.GetUnFilteredMocks(context.Background(), "test-set-0", time.Time{}, time.Time{}, nil, nil)
+	// Both pools: a MySQL data mock reads back per-test since #4818.
+	pools, err := ys.GetTestSetMocks(context.Background(), "test-set-0", time.Time{}, time.Time{}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != len(mocks) {
-		t.Fatalf("read back %d mocks, want %d", len(got), len(mocks))
+	if got := len(pools.Unfiltered) + len(pools.Filtered); got != len(mocks) {
+		t.Fatalf("read back %d mocks, want %d", got, len(mocks))
 	}
 }
 
