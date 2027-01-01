@@ -831,10 +831,11 @@ type SyncMockManager struct {
 	// cutLost leave-out and revoke safety active. Has its own leaf mutex, safe
 	// to acquire under m.mu.
 	discarded discardedSpans
-	// deferredCutMocks holds lightweight stubs of stale-cut mocks whose
-	// request time fell inside a recorded discarded span and whose OnDrop
-	// notification was deferred because no already-sent test case owned them
-	// at cut time. Each stub keeps only the fields OnDrop readers inspect
+	// deferredCutMocks holds lightweight stubs of stale-cut mocks that matched
+	// a recorded discarded span (request time inside a short <= StaleHorizon
+	// span, or full [request, response] span inside a single long span) and
+	// whose OnDrop notification was deferred because no already-sent test case
+	// owned them at cut time. Each stub keeps only the fields OnDrop readers inspect
 	// (request/response timestamps, ConnectionID, Metadata, and TestModeInfo),
 	// drops all payloads, is skipped when OnDrop is nil, is counted against
 	// the shared MaxHeldBytes hold-pool budget, and is cleared under memory
@@ -3001,7 +3002,9 @@ func (m *SyncMockManager) leaveOutCut(mock *models.Mock, epoch uint64, named fun
 }
 
 // leaveOutCutDeferred is leaveOutCut with optional OnDrop deferral for
-// stale-cut mocks whose request time lay inside a recorded discarded span.
+// stale-cut mocks matching a recorded discarded span (request time inside a
+// short <= StaleHorizon span, or full [request, response] span inside a single
+// long span).
 // Even when deferDrop is true, cutLost is still recorded and any already-sent
 // test case whose window holds the mock is still revoked; deferred is returned
 // true only when no kept test case was immediately proved to own the mock (so
@@ -8002,8 +8005,8 @@ func (m *SyncMockManager) sayEvicted(e evictedNotes) {
 
 // cutHeld is a mock the hold let go of that it held at the stale cutoff
 // (heldCut), with the revokeEpoch it was let go in, whether its OnDrop was
-// deferred because its request time lay inside a recorded discarded span, and
-// whether it was evicted by a given-up hold.
+// deferred because it matched a recorded discarded span, and whether it was
+// evicted by a given-up hold.
 type cutHeld struct {
 	mock     *models.Mock
 	epoch    uint64

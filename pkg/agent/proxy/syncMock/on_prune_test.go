@@ -17,7 +17,6 @@ const onPruneCopyKind models.Kind = "OnPruneCopyServed"
 
 func pruneTestMockAt(at time.Time, tag string) *models.Mock {
 	mk := httpMockAt(at)
-	mk.Spec.ResTimestampMock = at.Add(500 * time.Microsecond)
 	mk.ConnectionID = "conn-" + tag
 	mk.Spec.Metadata = map[string]string{
 		"prune_tag":       tag,

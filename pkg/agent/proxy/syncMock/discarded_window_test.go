@@ -95,15 +95,12 @@ func TestNoteDiscardedWindowSuppressesStaleCutoffOnDrop(t *testing.T) {
 	mStart := perTestWriteMockAt(dStart, "http://db/start")
 	mMid := perTestWriteMockAt(dStart.Add(100*time.Millisecond), "http://db/mid")
 	mEnd := perTestWriteMockAt(dEnd, "http://db/end")
-	mEnd.Spec.ResTimestampMock = dEnd
-	// Strictly outside before/after, outliving dEnd, or zero -> OnDrop fires.
+	// Strictly outside before/after -> genuine unowned mocks -> OnDrop fires.
 	mBefore := perTestWriteMockAt(dStart.Add(-time.Nanosecond), "http://db/before")
 	mAfter := perTestWriteMockAt(dEnd.Add(time.Nanosecond), "http://db/after")
-	mOutlives := perTestWriteMockAt(dEnd.Add(-time.Millisecond), "http://db/outlives")
-	mOutlives.Spec.ResTimestampMock = dEnd.Add(500 * time.Millisecond)
 	mZero := perTestWriteMockAt(time.Time{}, "http://db/zero")
 
-	for _, mk := range []*models.Mock{mBefore, mStart, mMid, mEnd, mAfter, mOutlives, mZero} {
+	for _, mk := range []*models.Mock{mBefore, mStart, mMid, mEnd, mAfter, mZero} {
 		m.AddMock(mk)
 	}
 
@@ -112,8 +109,8 @@ func TestNoteDiscardedWindowSuppressesStaleCutoffOnDrop(t *testing.T) {
 	m.ResolveRange(base.Add(-100*time.Millisecond), base, "later-kept", true, false)
 	drainMockChan(out)
 
-	if got := dropped.Load(); got != 4 {
-		t.Fatalf("OnDrop count = %d, want 4 (only before/after/outlives/zero outside discarded span)", got)
+	if got := dropped.Load(); got != 3 {
+		t.Fatalf("OnDrop count = %d, want 3 (only before/after/zero outside discarded span)", got)
 	}
 }
 
@@ -201,15 +198,12 @@ func TestNoteDiscardedWindowHeldThenLetGo(t *testing.T) {
 
 			dStart := base.Add(-12 * time.Second)
 			dEnd := dStart.Add(100 * time.Millisecond)
-			// dMock lies completely inside [dStart, dEnd] and defers OnDrop.
-			// outlivesRes starts inside [dStart, dEnd] but finishes past dEnd
-			// (such as a background call outliving the discarded request),
-			// outsideReqInsideRes starts before dStart, and genuineMock is
-			// completely outside: all three must fire OnDrop immediately.
+			// dMock starts inside [dStart, dEnd] with ResTimestampMock outside
+			// (past dEnd); outsideReqInsideRes starts before dStart with
+			// ResTimestampMock inside [dStart, dEnd]. Both together pin that
+			// dropHeldLocked classifies by ReqTimestampMock, never ResTimestampMock.
 			dMock := perTestWriteMockAt(dStart.Add(50*time.Millisecond), "http://db/dup-held")
-			dMock.Spec.ResTimestampMock = dStart.Add(60 * time.Millisecond)
-			outlivesRes := perTestWriteMockAt(dStart.Add(50*time.Millisecond), "http://db/bg-outlives-held")
-			outlivesRes.Spec.ResTimestampMock = dEnd.Add(500 * time.Millisecond)
+			dMock.Spec.ResTimestampMock = dEnd.Add(500 * time.Millisecond)
 			outsideReqInsideRes := perTestWriteMockAt(dStart.Add(-50*time.Millisecond), "http://db/outside-req-inside-res")
 			outsideReqInsideRes.Spec.ResTimestampMock = dStart.Add(50 * time.Millisecond)
 			genuineMock := perTestWriteMockAt(dEnd.Add(500*time.Millisecond), "http://db/genuine-held")
@@ -218,11 +212,10 @@ func TestNoteDiscardedWindowHeldThenLetGo(t *testing.T) {
 				m.NoteDiscardedWindow(dStart, dEnd)
 			}
 			m.AddMock(dMock)
-			m.AddMock(outlivesRes)
 			m.AddMock(outsideReqInsideRes)
 			m.AddMock(genuineMock)
 
-			// Trigger stale cutoff while longWin is open -> all four mocks move to hold.
+			// Trigger stale cutoff while longWin is open -> all three mocks move to hold.
 			m.ResolveRange(base.Add(-100*time.Millisecond), base, "sweep-kept", true, false)
 			drainMockChan(out)
 			if dropped.Load() != 0 {
@@ -235,10 +228,10 @@ func TestNoteDiscardedWindowHeldThenLetGo(t *testing.T) {
 
 			// longWin closes without taking any mock -> dropHeldLocked runs:
 			// dMock defers OnDrop (while remaining in cutLost), whereas
-			// outlivesRes, outsideReqInsideRes, and genuineMock fire OnDrop immediately.
+			// outsideReqInsideRes and genuineMock both fire OnDrop immediately.
 			longWin.Close()
-			if got := dropped.Load(); got != 3 {
-				t.Fatalf("OnDrop after hold release = %d, want 3 (outlivesRes + outsideReqInsideRes + genuineMock)", got)
+			if got := dropped.Load(); got != 2 {
+				t.Fatalf("OnDrop after hold release = %d, want 2 (outsideReqInsideRes + genuineMock outside discarded span)", got)
 			}
 
 			// A late kept test case whose window holds dMock must STILL be left
@@ -246,8 +239,8 @@ func TestNoteDiscardedWindowHeldThenLetGo(t *testing.T) {
 			if sent := m.SendingTestCase("late-held-kept", dStart.Add(25*time.Millisecond), dStart.Add(75*time.Millisecond)); sent {
 				t.Fatalf("SendingTestCase returned true for kept test overlapping held-then-cut dMock")
 			}
-			if got := dropped.Load(); got != 4 {
-				t.Fatalf("OnDrop after SendingTestCase hit held-then-cut dMock = %d, want 4", got)
+			if got := dropped.Load(); got != 3 {
+				t.Fatalf("OnDrop after SendingTestCase hit held-then-cut dMock = %d, want 3", got)
 			}
 		})
 	}

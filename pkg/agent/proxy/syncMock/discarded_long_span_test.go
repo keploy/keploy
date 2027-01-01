@@ -468,4 +468,95 @@ func TestNoteDiscardedWindowLongSpans(t *testing.T) {
 			t.Fatalf("OnDrop after SendingTestCase hit 12 s deferred cut = %d, want 1", got)
 		}
 	})
+
+	t.Run("short_duplicates_with_post_response_work_zero_ondrop", func(t *testing.T) {
+		base := time.Now().Round(0)
+		curNow := base
+		m, out, dropped := newPrimedDiscardedTestMgr(t, base)
+		m.clock = func() time.Time { return curNow }
+
+		// 200 short (50 ms <= StaleHorizon) duplicates where each handler starts
+		// an async DB/audit call inside [req, resp] that finishes 20 ms after
+		// resp. Short discarded spans preserve request-time matching (0 OnDrop).
+		start := base.Add(-40 * time.Second)
+		const count = 200
+		for i := 0; i < count; i++ {
+			dReq := start.Add(time.Duration(i) * 100 * time.Millisecond)
+			dRes := dReq.Add(50 * time.Millisecond)
+			m.NoteDiscardedWindow(dReq, dRes)
+			postRespCall := perTestWriteMockAt(dReq.Add(40*time.Millisecond), fmt.Sprintf("http://audit/async-%d", i))
+			postRespCall.Spec.ResTimestampMock = dRes.Add(20 * time.Millisecond)
+			m.AddMock(postRespCall)
+		}
+
+		curNow = base
+		m.ResolveRange(base.Add(-10*time.Millisecond), base, "sweep-short-post-resp", true, false)
+		drainMockChan(out)
+		if got := dropped.Load(); got != 0 {
+			t.Fatalf("200 short duplicates with post-response work fired OnDrop = %d, want 0", got)
+		}
+	})
+
+	t.Run("overlapping_long_discards_never_hide_background_long_poll", func(t *testing.T) {
+		base := time.Now().Round(0)
+		curNow := base
+		m, out, _ := newPrimedDiscardedTestMgr(t, base)
+		m.clock = func() time.Time { return curNow }
+
+		t0 := base.Add(-60 * time.Second)
+		d1Start, d1End := t0, t0.Add(12*time.Second)
+		d2Start, d2End := t0.Add(10*time.Second), t0.Add(22*time.Second)
+
+		var droppedMu sync.Mutex
+		var droppedURLs []string
+		m.OnDrop(func(mk *models.Mock) {
+			droppedMu.Lock()
+			if mk != nil && mk.Spec.HTTPReq != nil {
+				droppedURLs = append(droppedURLs, mk.Spec.HTTPReq.URL)
+			}
+			droppedMu.Unlock()
+		})
+
+		d1Win := m.OpenWindow(d1Start, nil)
+		d2Win := m.OpenWindow(d2Start, nil)
+
+		// Calls owned by D1 and D2 individually must be deferred.
+		mD1 := perTestWriteMockAt(t0.Add(1*time.Second), "http://db/d1-own")
+		mD1.Spec.ResTimestampMock = t0.Add(11 * time.Second)
+		mD2 := perTestWriteMockAt(t0.Add(11*time.Second), "http://db/d2-own")
+		mD2.Spec.ResTimestampMock = t0.Add(21 * time.Second)
+		// A 20 s background queue long poll [1s, 21s] spans across both D1 and D2
+		// without being contained in either individual request: overlapping long
+		// discards must NOT merge into [0, 22s] and hide it.
+		mPoll := perTestWriteMockAt(t0.Add(1*time.Second), "http://queue/long-poll-20s")
+		mPoll.Spec.ResTimestampMock = t0.Add(21 * time.Second)
+
+		for _, mk := range []*models.Mock{mD1, mD2, mPoll} {
+			m.AddMock(mk)
+		}
+
+		// Mid-flight traffic holds early mocks while windows are open.
+		curNow = t0.Add(11 * time.Second)
+		m.ResolveRange(curNow.Add(-10*time.Millisecond), curNow, "mid-overlap", true, false)
+		drainMockChan(out)
+
+		// Close both overlapping long discards.
+		curNow = d1End
+		m.NoteDiscardedWindow(d1Start, d1End)
+		d1Win.Close()
+		curNow = d2End
+		m.NoteDiscardedWindow(d2Start, d2End)
+		d2Win.Close()
+
+		// Sweep past StaleHorizon after d2End.
+		curNow = t0.Add(35 * time.Second)
+		m.ResolveRange(curNow.Add(-10*time.Millisecond), curNow, "post-overlap", true, false)
+		drainMockChan(out)
+
+		droppedMu.Lock()
+		defer droppedMu.Unlock()
+		if len(droppedURLs) != 1 || droppedURLs[0] != "http://queue/long-poll-20s" {
+			t.Fatalf("overlapping long discards OnDrop URLs = %v, want [http://queue/long-poll-20s]", droppedURLs)
+		}
+	})
 }
