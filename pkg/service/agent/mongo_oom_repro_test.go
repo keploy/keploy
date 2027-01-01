@@ -1203,10 +1203,13 @@ func TestStoreMocksBatch_SkipsSpillOnLastMock(t *testing.T) {
 	})
 
 	t.Run("two_mocks_first_oversized_spills", func(t *testing.T) {
+		// The batch spiller still skips the last mock (1 batch spill), but
+		// DiskMocks now keeps every Mongo answer apart at any size, so the
+		// small last mock's answer spills there too (2 disk spills).
 		runCase(t, []*models.Mock{
 			makeLargeMongoMock("two-big-0", models.LifetimeSession, base, oversizedBytes),
 			makeLargeMongoMock("two-small-1", models.LifetimeSession, base.Add(time.Millisecond), 1024),
-		}, 1, 1)
+		}, 1, 2)
 	})
 
 	t.Run("two_oversized_mocks_only_first_spills", func(t *testing.T) {

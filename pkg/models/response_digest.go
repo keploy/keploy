@@ -16,6 +16,9 @@ type spilledResp struct {
 	bytes   int64
 	digest  [32]byte
 	hasMeta bool
+	// held: the hydrator retains the decoded answer (decodes it once for
+	// the mock and its copies), so the answer is effectively resident.
+	held bool
 }
 
 // SetSpilled installs the lazy response hydrator together with the
@@ -47,8 +50,25 @@ func (m *Mock) SetResponseDigest(size int64, digest [32]byte) {
 	}
 	if m.spilled != nil {
 		next.hydrate = m.spilled.hydrate
+		next.held = m.spilled.held
 	}
 	m.spilled = next
+}
+
+// MarkResponseHeld records that the installed hydrator retains the decoded
+// answer (decodes it once, shared by the mock's copies). Call before sharing
+// the mock; the learn layer treats a held answer as resident.
+func (m *Mock) MarkResponseHeld() {
+	if m == nil || m.spilled == nil {
+		return
+	}
+	m.spilled.held = true
+}
+
+// ResponseIsHeld reports whether m's elided answer is held: its hydrator
+// retains the decoded answer instead of reading it per serve.
+func (m *Mock) ResponseIsHeld() bool {
+	return m != nil && m.spilled != nil && m.spilled.held && m.spilled.hydrate != nil
 }
 
 // ResponseDigest returns the pre-computed recorded response body byte length

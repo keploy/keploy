@@ -13,12 +13,12 @@ import (
 	"go.uber.org/zap"
 )
 
-// TestUnfilteredDiskSpillsMongoDataMocks verifies that large non-read-through
-// Mongo mocks stored in unfilteredDisk spill their response bodies to disk (so
-// promoted Mongo mocks are never pinned in RAM), while small protocol-phase
-// Mongo handshakes (hello/isMaster below responseSpillMinBytes) stay inline
-// and hydrating a copy restores the full response without mutating the pooled
-// pointer.
+// TestUnfilteredDiskSpillsMongoDataMocks verifies that non-read-through
+// Mongo mocks stored in unfilteredDisk spill their response bodies to disk
+// at any size (so promoted Mongo mocks are never pinned in RAM, and a
+// window load never gob-decodes answers it may not serve), protocol-phase
+// handshakes included, and hydrating a copy restores the full response
+// without mutating the pooled pointer.
 func TestUnfilteredDiskSpillsMongoDataMocks(t *testing.T) {
 	dm, err := NewDiskMocks(zap.NewNop())
 	if err != nil {
@@ -116,8 +116,18 @@ func TestUnfilteredDiskSpillsMongoDataMocks(t *testing.T) {
 	if gotProto == nil {
 		t.Fatal("missing mongo-hello-proto after LoadAll")
 	}
-	if gotProto.HasSpilledResponse() {
-		t.Fatal("small protocol-phase Mongo mock must stay inline, not spill")
+	if !gotProto.HasSpilledResponse() {
+		t.Fatal("small protocol-phase Mongo mock must spill like every Mongo answer, not stay inline")
+	}
+	protoCopy := gotProto.ShallowCopy()
+	if err := protoCopy.HydrateResponse(); err != nil {
+		t.Fatalf("HydrateResponse(proto copy): %v", err)
+	}
+	if len(protoCopy.Spec.MongoResponses) != 1 {
+		t.Fatalf("expected 1 hydrated MongoResponse for hello proto, got %d", len(protoCopy.Spec.MongoResponses))
+	}
+	if !gotProto.HasSpilledResponse() || len(gotProto.Spec.MongoResponses) != 0 {
+		t.Fatal("hydrating the hello copy must not mutate the pooled spilled mock")
 	}
 }
 
