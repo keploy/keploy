@@ -189,3 +189,63 @@ func TestReplaceFile_AnAsideCopyThatCannotBeRemovedIsNotAFailure(t *testing.T) {
 		t.Fatalf("no warning names the previous version left at %s; logged: %v", aside, logs.All())
 	}
 }
+
+// When moving the existing target aside is refused, the original
+// stays exactly where it was and no aside copy is left behind.
+func TestReplaceFile_RefusedAsideMoveKeepsOriginal(t *testing.T) {
+	dir, src, dst := replaceFixture(t)
+	rename := func(from, to string) error {
+		if from == src || from == dst {
+			return &os.LinkError{Op: "rename", Old: from, New: to, Err: errRefused}
+		}
+		return os.Rename(from, to)
+	}
+	err := ReplaceFileWith(zap.NewNop(), rename, src, dst)
+	if err == nil || !strings.Contains(err.Error(), "failed to move target aside") {
+		t.Fatalf("want the aside-move failure, got %v", err)
+	}
+	if got := mustRead(t, dst); got != "old" {
+		t.Fatalf("dst holds %q after a refused aside move, want the original", got)
+	}
+	if names := filesIn(t, dir); len(names) != 2 {
+		t.Fatalf("files left beside dst and src: %v", names)
+	}
+}
+
+// The last-resort branch: the new file cannot be moved in even
+// after the original was set aside, AND putting the original
+// back is refused. The replace fails loudly and the original
+// survives in the aside copy — recoverable by hand, never
+// silently lost or truncated.
+func TestReplaceFile_FailedRestoreLeavesOriginalInAsideCopy(t *testing.T) {
+	dir, src, dst := replaceFixture(t)
+	rename := func(from, to string) error {
+		refuse := from == src || (to == dst && strings.Contains(filepath.Base(from), ".replaced."))
+		if refuse {
+			return &os.LinkError{Op: "rename", Old: from, New: to, Err: errRefused}
+		}
+		return os.Rename(from, to)
+	}
+	err := ReplaceFileWith(zap.NewNop(), rename, src, dst)
+	if err == nil || !strings.Contains(err.Error(), "failed to restore the original") {
+		t.Fatalf("want the restore-failure error, got %v", err)
+	}
+	if _, statErr := os.Stat(dst); !os.IsNotExist(statErr) {
+		t.Fatalf("dst should be absent after the aside move, stat err = %v", statErr)
+	}
+	var aside string
+	for _, n := range filesIn(t, dir) {
+		if strings.Contains(n, ".replaced.") {
+			aside = filepath.Join(dir, n)
+		}
+	}
+	if aside == "" {
+		t.Fatalf("the original was lost: no aside copy in %v", filesIn(t, dir))
+	}
+	if got := mustRead(t, aside); got != "old" {
+		t.Fatalf("aside copy holds %q, want the original content", got)
+	}
+	if got := mustRead(t, src); got != "new" {
+		t.Fatalf("src holds %q, want it untouched for its writer to clean up", got)
+	}
+}
