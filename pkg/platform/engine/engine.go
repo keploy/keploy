@@ -159,6 +159,17 @@ func StartUnsupported(name string) error {
 		"or pass --cmd-type native if the application itself runs on the host", name)
 }
 
+// ExecUnsupported is the error for a command that runs its application or test
+// suite inside an already-running container with `exec`: the container was
+// created without keploy's network and PID namespaces, and they cannot be added
+// to it.
+func ExecUnsupported(name string) error {
+	return fmt.Errorf("keploy cannot capture traffic from `%[1]s exec`: its container was "+
+		"created without keploy's network and PID namespaces, and they cannot be added to it. "+
+		"Start the application with `%[1]s run` or `%[1]s compose up` instead, "+
+		"or pass --cmd-type native if the application itself runs on the host", name)
+}
+
 // Invocation finds the container engine a command runs its application in.
 //
 // A command runs its application in a container when one of its commands
@@ -189,6 +200,435 @@ func Invocation(command string) (name string, ok bool) {
 		}
 	}
 	return "", false
+}
+
+// ExecInvocation reports whether command runs its application or test suite via
+// a container `exec` (`docker exec`, `podman exec`, `docker container exec`,
+// `docker compose exec`, `docker-compose exec`, and wrapped forms) with no
+// foreground container start and no host command following it.
+func ExecInvocation(command string) (name string, ok bool) {
+	if _, ok := Invocation(command); ok {
+		return "", false
+	}
+	cmds := parsedCommands(command, false)
+	for i, c := range cmds {
+		if name, ok := engineExec(c.words); ok && !hasHostCommandAfter(cmds, i) {
+			return name, true
+		}
+	}
+	return "", false
+}
+
+// RunsInContainer is the single source of truth for whether command runs its
+// foreground application or test suite inside a container (Docker or Podman)
+// rather than natively on the host. A detached start (-d/--detach, compose
+// up -d/--wait, docker start without -a/-i), a finished exec, or one of the
+// listed non-starting compose subcommands (down, rm, stop, kill, build, pull,
+// ps, config, logs, create, ls, version, images, top, pause, unpause, push,
+// cp, or port) earlier in the chain is a dependency rather than the application
+// when a real foreground host command follows it. Keepalive trailers (such as `sleep
+// infinity`, `tail -f /dev/null`, `docker logs -f`, and `wait`) do not turn a
+// detached container start into a host run. Attached foreground runs such as
+// `docker run --rm X && host` remain container commands (fail-closed via
+// Invocation) because they are syntactically indistinguishable from a container
+// test suite followed by host post-processing; callers running a one-shot
+// setup container before a host test suite can pass `--cmd-type native`.
+//
+// RunsInContainer returns true for:
+//   - any foreground container start anywhere in the command (Invocation),
+//     including wrapper forms such as `sudo -E docker compose`, `env A=1 docker
+//     compose`, `/usr/bin/docker compose`, `docker --context x compose`, and
+//     `A=1 docker run`;
+//   - a container `exec` (`docker exec`, `podman exec`, `docker container
+//     exec`, `docker compose exec`, `docker-compose exec`, and wrapped forms)
+//     when no host command follows it (including `docker exec ... & wait`,
+//     while `docker compose exec -T db psql ... && ./app` remains a host
+//     command);
+//   - any command matched by the CLI's direct container prefixes (`docker run`,
+//     `docker start`, `docker compose`, `docker-compose`, their `sudo` and
+//     `podman` spellings, and leading shell `NAME=value` assignments directly
+//     before compose) unless its leading container command is a dependency
+//     followed by a foreground host command;
+//   - a standalone detached container start (`sudo -E docker run -d img`,
+//     `PORT=1 docker run -dp 8080:80 img`) or one followed only by status,
+//     engine-follower, or keepalive trailers (`sleep infinity`, `tail -f`,
+//     `docker logs -f`, `wait`).
+func RunsInContainer(command string) (name string, ok bool) {
+	if name, ok := Invocation(command); ok {
+		return name, true
+	}
+	if name, ok := ExecInvocation(command); ok {
+		return name, true
+	}
+	cmds := parsedCommands(command, false)
+	if name, ok := findDockerPrefix(command); ok && !isDependencyPrefixBeforeHost(cmds) {
+		return name, true
+	}
+	for i, c := range cmds {
+		if name, detached, ok := engineIn(c.words); ok && detached && !hasHostCommandAfter(cmds, i) {
+			return name, true
+		}
+	}
+	return "", false
+}
+
+// isDependencyPrefixBeforeHost reports whether cmds starts with a container
+// dependency/setup command (a detached start, a container exec, or one of
+// these non-starting compose subcommands: down, rm, stop, kill, build, pull,
+// ps, config, logs, create, ls, version, images, top, pause, unpause, push,
+// cp, or port) followed by a foreground host command later in the chain.
+// Attached foreground container runs (`docker run --rm X && host`, `docker
+// compose run --rm X && host`) are intentionally excluded and stay container
+// via Invocation so container test runs with host post-processing fail closed.
+func isDependencyPrefixBeforeHost(cmds []shellCommand) bool {
+	if len(cmds) < 2 {
+		return false
+	}
+	words := cmds[0].words
+	if _, detached, ok := engineIn(words); ok {
+		return detached && hasHostCommandAfter(cmds, 0)
+	}
+	if _, ok := engineExec(words); ok {
+		return hasHostCommandAfter(cmds, 0)
+	}
+	if args, ok := composeArgs(words); ok {
+		subAt := composeSubcommandAt(args)
+		if subAt < len(args) {
+			switch strings.ToLower(args[subAt]) {
+			case "down", "rm", "stop", "kill", "build", "pull",
+				"ps", "config", "logs", "create", "ls", "version",
+				"images", "top", "pause", "unpause", "push", "cp", "port":
+				return hasHostCommandAfter(cmds, 0)
+			}
+		}
+	}
+	return false
+}
+
+// findDockerPrefix matches the exact direct container command prefixes and
+// leading-env compose forms that utils.FindDockerCmd classifies as container
+// commands, keeping RunsInContainer aligned with utils.FindDockerCmd on every
+// non-dependency container command without importing utils.
+func findDockerPrefix(command string) (string, bool) {
+	if strings.TrimSpace(command) == "" {
+		return "", false
+	}
+	cmdLower := strings.Join(strings.Fields(strings.ToLower(command)), " ")
+	for _, p := range []struct {
+		prefix string
+		engine string
+	}{
+		{"docker-compose", Docker}, {"sudo docker-compose", Docker},
+		{"docker compose", Docker}, {"sudo docker compose", Docker},
+		{"podman-compose", Podman}, {"sudo podman-compose", Podman},
+		{"podman compose", Podman}, {"sudo podman compose", Podman},
+		{"docker start", Docker}, {"sudo docker start", Docker},
+		{"docker container start", Docker}, {"sudo docker container start", Docker},
+		{"podman start", Podman}, {"sudo podman start", Podman},
+		{"podman container start", Podman}, {"sudo podman container start", Podman},
+		{"docker run", Docker}, {"sudo docker run", Docker},
+		{"docker container run", Docker}, {"sudo docker container run", Docker},
+		{"podman run", Podman}, {"sudo podman run", Podman},
+		{"podman container run", Podman}, {"sudo podman container run", Podman},
+	} {
+		if strings.HasPrefix(cmdLower, p.prefix) {
+			return p.engine, true
+		}
+	}
+	if rest, ok := skipLeadingEnvAssignments(command); ok {
+		restLower := strings.Join(strings.Fields(strings.ToLower(rest)), " ")
+		for _, p := range []struct {
+			prefix string
+			engine string
+		}{
+			{"docker-compose", Docker}, {"docker compose", Docker},
+			{"podman-compose", Podman}, {"podman compose", Podman},
+		} {
+			if strings.HasPrefix(restLower, p.prefix) {
+				return p.engine, true
+			}
+		}
+	}
+	return "", false
+}
+
+// skipLeadingEnvAssignments skips one or more leading shell NAME=value
+// assignments on the first line (stopping at `;`, `&`, `|`, or `\n`) and
+// returns the remaining command starting at the program word. It mirrors
+// utils.LeadingEnvAssignments's scanning rules (single/double quotes, unquoted
+// backslash escapes, `${...}`, `$(...)`, `$[...]`, and backticks with `\`
+// escapes) so findDockerPrefix matches CLI env-prefix handling.
+func skipLeadingEnvAssignments(cmd string) (string, bool) {
+	i, n := 0, len(cmd)
+	count := 0
+	for i < n {
+		for i < n && (cmd[i] == ' ' || cmd[i] == '\t' || cmd[i] == '\r') {
+			i++
+		}
+		if i >= n {
+			return "", false
+		}
+		if cmd[i] == '\n' || cmd[i] == ';' || cmd[i] == '&' || cmd[i] == '|' {
+			return "", false
+		}
+		start := i
+		if (cmd[i] < 'a' || cmd[i] > 'z') && (cmd[i] < 'A' || cmd[i] > 'Z') && cmd[i] != '_' {
+			break
+		}
+		i++
+		for i < n && ((cmd[i] >= 'a' && cmd[i] <= 'z') || (cmd[i] >= 'A' && cmd[i] <= 'Z') || (cmd[i] >= '0' && cmd[i] <= '9') || cmd[i] == '_') {
+			i++
+		}
+		if i >= n || cmd[i] != '=' {
+			i = start
+			break
+		}
+		i++ // skip '='
+		quote := byte(0)
+		for i < n {
+			c := cmd[i]
+			switch quote {
+			case 0:
+				if c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
+					c == ';' || c == '&' || c == '|' || c == '(' || c == ')' || c == '<' || c == '>' {
+					goto endAssign
+				}
+				if c == '\'' || c == '"' {
+					quote = c
+					i++
+					continue
+				}
+				if c == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if c == '`' {
+					i = skipEnvBacktick(cmd, i)
+					continue
+				}
+				if c == '$' {
+					i = skipEnvDollar(cmd, i)
+					continue
+				}
+				i++
+			case '\'':
+				if c == '\'' {
+					quote = 0
+				}
+				i++
+			case '"':
+				if c == '"' {
+					quote = 0
+					i++
+					continue
+				}
+				if c == '\\' && i+1 < n {
+					next := cmd[i+1]
+					if next == '\n' || next == '"' || next == '\\' || next == '$' || next == '`' {
+						i += 2
+						continue
+					}
+				}
+				if c == '`' {
+					i = skipEnvBacktick(cmd, i)
+					continue
+				}
+				if c == '$' {
+					i = skipEnvDollar(cmd, i)
+					continue
+				}
+				i++
+			}
+		}
+	endAssign:
+		if quote != 0 {
+			return "", false
+		}
+		count++
+	}
+	if count == 0 || i >= n {
+		return "", false
+	}
+	return cmd[i:], true
+}
+
+func skipEnvBacktick(cmd string, i int) int {
+	for j := i + 1; j < len(cmd); j++ {
+		if cmd[j] == '\\' && j+1 < len(cmd) {
+			j++
+			continue
+		}
+		if cmd[j] == '`' {
+			return j + 1
+		}
+	}
+	return len(cmd)
+}
+
+func skipEnvBalanced(cmd string, i int, open, closeByte byte) int {
+	depth := 0
+	for j := i; j < len(cmd); j++ {
+		if cmd[j] == '\\' && j+1 < len(cmd) {
+			j++
+			continue
+		}
+		switch cmd[j] {
+		case open:
+			depth++
+		case closeByte:
+			depth--
+			if depth == 0 {
+				return j + 1
+			}
+		}
+	}
+	return len(cmd)
+}
+
+func skipEnvDollar(cmd string, i int) int {
+	n := len(cmd)
+	if i+1 >= n {
+		return i + 1
+	}
+	next := cmd[i+1]
+	switch next {
+	case '(':
+		return skipEnvBalanced(cmd, i+1, '(', ')')
+	case '[':
+		return skipEnvBalanced(cmd, i+1, '[', ']')
+	case '{':
+		if closeIdx := strings.IndexByte(cmd[i+2:], '}'); closeIdx >= 0 {
+			return i + 2 + closeIdx + 1
+		}
+		return n
+	case '?', '$', '!', '@', '*', '#', '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		return i + 2
+	}
+	return i + 1
+}
+
+// hasHostCommandAfter reports whether any simple command after cmds[idx] is a
+// foreground host command rather than:
+//   - a pipe consumer of cmds[idx]'s or a teardown/follower engine command's
+//     own pipeline;
+//   - an engine teardown/follower command (`docker compose logs -f`, `docker
+//     logs -f`, `docker wait`, `docker compose down`, ...);
+//   - a shell status, logging, wait, or keepalive trailer (`true`, `false`,
+//     `:`, `echo`, `printf`, `exit`, `wait`, `sleep infinity`/`sleep inf`, or
+//     `tail -f`/`tail -F`/`tail --follow`); or
+//   - a dash-led option continuation (such as a newline-split `docker run -d\n
+//     --name=app img`).
+func hasHostCommandAfter(cmds []shellCommand, idx int) bool {
+	inPipeline := true
+	for j := idx + 1; j < len(cmds); j++ {
+		if inPipeline && cmds[j].piped {
+			continue
+		}
+		if _, isEngine := engineOf(cmds[j].words); isEngine {
+			inPipeline = true
+			continue
+		}
+		inPipeline = false
+		if isStatusTrailer(cmds[j].words) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func isStatusTrailer(words []string) bool {
+	i := program(words)
+	if i < 0 {
+		return true
+	}
+	if strings.HasPrefix(words[i], "-") {
+		return true
+	}
+	switch programName(strings.ToLower(words[i])) {
+	case "true", "false", ":", "echo", "printf", "exit", "wait":
+		return true
+	case "sleep":
+		return isSleepKeepalive(words[i+1:])
+	case "tail":
+		return isTailFollow(words[i+1:])
+	}
+	return false
+}
+
+// isSleepKeepalive reports whether sleep's arguments specify an indefinite
+// keepalive (`infinity`, `inf`, `+infinity`, `+inf`). Finite sleeps such as
+// `sleep 1` or `sleep 10` return false.
+func isSleepKeepalive(args []string) bool {
+	endOpts := false
+	for _, a := range args {
+		if !endOpts && a == "--" {
+			endOpts = true
+			continue
+		}
+		if !endOpts && strings.HasPrefix(a, "-") {
+			continue
+		}
+		switch strings.ToLower(a) {
+		case "inf", "+inf", "infinity", "+infinity":
+			return true
+		}
+	}
+	return false
+}
+
+// isTailFollow reports whether tail is invoked in follow mode (`-f`, `-F`,
+// `--follow`, `--follow=...`, or a short flag cluster containing `f`/`F`).
+func isTailFollow(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			return false
+		}
+		if a == "--follow" || strings.HasPrefix(a, "--follow=") {
+			return true
+		}
+		if len(a) > 1 && a[0] == '-' && a[1] != '-' {
+			if strings.ContainsAny(a[1:], "fF") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// engineExec reports whether words invokes a container engine's exec
+// subcommand (`exec`, `container exec`, `compose exec`, or `*-compose exec`).
+func engineExec(words []string) (name string, ok bool) {
+	name, isEngine := engineOf(words)
+	if !isEngine {
+		return "", false
+	}
+	i := program(words)
+	args := words[i+1:]
+	if strings.HasSuffix(programName(strings.ToLower(words[i])), "-compose") {
+		return name, composeExec(args)
+	}
+	sub, at, found := subcommand(args)
+	if !found {
+		return "", false
+	}
+	rest := args[at+1:]
+	switch strings.ToLower(sub) {
+	case "exec":
+		return name, true
+	case "container":
+		if len(rest) > 0 && strings.EqualFold(rest[0], "exec") {
+			return name, true
+		}
+	case "compose":
+		return name, composeExec(rest)
+	}
+	return "", false
+}
+
+func composeExec(args []string) bool {
+	i := composeSubcommandAt(args)
+	return i < len(args) && strings.EqualFold(args[i], "exec")
 }
 
 // program is the index of a simple command's program word, past wrappers
@@ -240,7 +680,7 @@ func engineIn(words []string) (name string, detached, ok bool) {
 	}
 	i := program(words)
 	args := words[i+1:]
-	if strings.HasSuffix(strings.ToLower(words[i]), "-compose") {
+	if strings.HasSuffix(programName(strings.ToLower(words[i])), "-compose") {
 		detached, ok = composeStart(args)
 		return name, detached, ok
 	}
@@ -461,6 +901,8 @@ func composeStart(args []string) (detached, ok bool) {
 	switch sub {
 	case "start", "restart":
 		return true, true
+	case "watch":
+		return false, true
 	case "up", "run":
 		for j := 0; j < len(opts); j++ {
 			o := opts[j]
@@ -709,42 +1151,64 @@ func isWrapperArgument(w string) bool {
 	return w != "" && w[0] >= '0' && w[0] <= '9' && strings.Trim(w, "0123456789.,-") == ""
 }
 
+type shellCommand struct {
+	words []string
+	piped bool // preceded by a pipe operator (| or |&)
+}
+
 // commands is command's simple commands, as words, split the way sh splits
 // them: at ; & && || | and newlines, outside quotes, with the quotes removed.
-// Grouping parentheses and braces separate words; an & or | inside a
-// redirection (2>&1, &>, >|) does not split, and a backslash before a newline
-// continues the line. A backslash escapes only inside double quotes, as sh's
-// does there; elsewhere it is kept, so a Windows path stays one.
+// Grouping parentheses and braces separate words, except inside a parameter
+// expansion (${PORT}, ${PORT:-8080}), which stays one part of its word; an &
+// or | inside a redirection (2>&1, &>, >|) does not split, and a backslash
+// before a newline continues the line. Inside double quotes a backslash escapes
+// `"`, `\`, `$`, and “ ` “, as sh's does there; outside quotes, `\\` is kept
+// as one literal unit (so a following space or quote still splits/quotes) and
+// a single backslash before space, tab, `'` or `"` escapes that character into
+// the word, while any other backslash is kept so a Windows path stays one.
 func commands(command string) [][]string { return splitCommands(command, false) }
 
-// rawCommands is commands with each word as the command writes it: its
-// quotes, and a backslash that escapes inside double quotes, kept, and a
-// parameter's expansion (${PORT}, ${PORT:-8080}) one part of its word, so
-// that a caller can read the word as the shell hands it on (which variables
-// it expands, and which a single quote keeps).
+// rawCommands is commands with each word as the command writes it: its quotes,
+// double-quoted backslash escapes, and outside-quotes `\\` / `\<space|tab|'|">`
+// escapes kept, and a parameter's expansion (${PORT}, ${PORT:-8080}) one part
+// of its word, so that a caller can read the word as the shell hands it on
+// (which variables it expands, and which a single quote keeps).
 func rawCommands(command string) [][]string { return splitCommands(command, true) }
 
 func splitCommands(command string, raw bool) [][]string {
+	parsed := parsedCommands(command, raw)
+	out := make([][]string, len(parsed))
+	for i, c := range parsed {
+		out[i] = c.words
+	}
+	return out
+}
+
+func parsedCommands(command string, raw bool) []shellCommand {
 	var (
-		all     [][]string
-		words   []string // the current command's words so far
-		word    strings.Builder
-		inWord  bool
-		quote   rune
-		prev    rune
-		runes   = []rune(command)
-		endWord = func() {
+		all          []shellCommand
+		words        []string // the current command's words so far
+		word         strings.Builder
+		inWord       bool
+		quote        rune
+		prev         rune
+		currentPiped bool
+		runes        = []rune(command)
+		endWord      = func() {
 			if inWord {
 				words = append(words, word.String())
 				word.Reset()
 				inWord = false
 			}
 		}
-		endCommand = func() {
+		endCommand = func(nextPiped bool) {
 			endWord()
 			if len(words) > 0 {
-				all = append(all, words)
+				all = append(all, shellCommand{words: words, piped: currentPiped})
 				words = nil
+				currentPiped = nextPiped
+			} else if !nextPiped {
+				currentPiped = false
 			}
 		}
 	)
@@ -785,7 +1249,7 @@ func splitCommands(command string, raw bool) [][]string {
 			if raw {
 				word.WriteRune(c)
 			}
-		case raw && c == '$' && next == '{':
+		case c == '$' && next == '{':
 			// ${NAME...}: one part of the word, its braces no group's.
 			end := i + 1
 			for end < len(runes) && runes[end] != '}' {
@@ -797,6 +1261,27 @@ func splitCommands(command string, raw bool) [][]string {
 			word.WriteString(string(runes[i : end+1]))
 			inWord = true
 			i, c = end, runes[end]
+		case c == '\\' && next == '\\':
+			// An escaped backslash outside quotes is one literal unit so
+			// `A=x\\ docker run app` does not let the second backslash escape
+			// the following space or quote. Both backslashes are kept in raw
+			// and non-raw modes alike so Windows paths stay intact.
+			word.WriteRune(c)
+			word.WriteRune(next)
+			inWord = true
+			i++
+			c = next
+		case c == '\\' && (next == ' ' || next == '\t' || next == '\'' || next == '"'):
+			// Escaped horizontal space or quote stays part of the current word
+			// (e.g. `APP_CONTAINER=a\ b`, `A=a\'b`), while keeping Windows path
+			// backslashes intact.
+			if raw {
+				word.WriteRune(c)
+			}
+			word.WriteRune(next)
+			inWord = true
+			i++
+			c = next
 		case c == ' ' || c == '\t' || c == '\r' || c == '(' || c == ')' || c == '{' || c == '}':
 			endWord()
 		case c == '&' && (prev == '>' || prev == '<' || next == '>'):
@@ -805,15 +1290,28 @@ func splitCommands(command string, raw bool) [][]string {
 		case c == '|' && prev == '>':
 			word.WriteRune(c) // >|
 			inWord = true
-		case c == '\n' || c == ';' || c == '&' || c == '|':
-			endCommand()
+		case c == '|' && next == '|':
+			endCommand(false)
+			i++
+		case c == '|' && next == '&':
+			endCommand(true)
+			i++
+		case c == '|':
+			endCommand(true)
+		case c == '\n':
+			if len(words) == 0 && !inWord && currentPiped {
+				continue // newline immediately after `|` or `|&` continues the pipeline
+			}
+			endCommand(false)
+		case c == ';' || c == '&':
+			endCommand(false)
 		default:
 			word.WriteRune(c)
 			inWord = true
 		}
 		prev = c
 	}
-	endCommand()
+	endCommand(false)
 	return all
 }
 

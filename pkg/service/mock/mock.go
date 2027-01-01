@@ -12,6 +12,7 @@ import (
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/ids"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/platform/engine"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/record"
 	"go.keploy.io/server/v3/utils"
@@ -208,18 +209,26 @@ func (m *mockService) setName() string {
 // bound is the right trade.
 const agentEpilogueTimeout = 10 * time.Second
 
-// refuseProvenDocker refuses a docker command (docker compose, docker run,
-// docker start) under the proven switch, before anything starts. Inside a
-// container keploy cannot tell which process runs the tests (a test
-// process's claim is refused), and under compose the agent stops with the
-// project, before a record can read what each test did: a run that could
-// only end unjudged is refused up front instead.
+// refuseProvenDocker refuses a container command (docker compose, docker run,
+// docker start, wrapper forms, and container exec) under the proven switch,
+// before anything starts. An explicit --cmd-type native is honoured here just
+// as in the CLI. Inside a container keploy cannot tell which process runs the
+// tests (a test process's claim is refused), and under compose the agent stops
+// with the project, before a record can read what each test did: a run that
+// could only end unjudged is refused up front instead.
 func (m *mockService) refuseProvenDocker(verb string) error {
-	if !provenswitch.On() || !utils.IsDockerCmd(utils.CmdType(m.config.CommandType)) {
+	if !provenswitch.On() {
+		return nil
+	}
+	if m.config.ExplicitCommandType && utils.CmdType(m.config.CommandType) == utils.Native {
+		return nil
+	}
+	_, inContainer := engine.RunsInContainer(m.config.Command)
+	if !utils.IsDockerCmd(utils.CmdType(m.config.CommandType)) && !inContainer {
 		return nil
 	}
 	return fmt.Errorf("keploy mock %[1]s with %[2]s runs the test command natively in this release: inside a container keploy cannot tell which process runs the tests, or read what each of them did. "+
-		"Run the test command itself through keploy (keploy mock %[1]s -c \"go test -p 1 -json ./...\"), or unset %[2]s", verb, provenswitch.Env)
+		"Run the test command itself through keploy (keploy mock %[1]s -c \"go test -p 1 -json ./...\"), pass --cmd-type native if the test command itself runs on the host after container setup, or unset %[2]s", verb, provenswitch.Env)
 }
 
 // isDockerCompose reports whether the wrapped command is a compose project.
