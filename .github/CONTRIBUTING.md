@@ -11,7 +11,9 @@ Contributors are expected to adhere to the [Code of Conduct](CODE_OF_CONDUCT.md)
 ## Prerequisites for the contributors
 
 Contributors should have knowledge of git, go, and markdown for most projects since the project work heavily depends on them.
-We encourage Contributors to set up Keploy for local development and play around with the code and tests to get more comfortable with the project. 
+We encourage Contributors to set up Keploy for local development and play around with the code and tests to get more comfortable with the project.
+
+Not sure which repository a change belongs in? See the [contribution map](../docs/contributing/contribution-map.md) for where each part of Keploy lives and where verification for it lives.
 
 Sections
 
