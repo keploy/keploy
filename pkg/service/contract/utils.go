@@ -547,14 +547,9 @@ func generateUniqueID() string {
 	return hex.EncodeToString(b) + "-" + time.Now().Format("20060102150405")
 }
 
-// oneFolderName refuses name, what, as the name of a folder a download writes
-// under ./Download, unless it names exactly one folder there: not empty, not
-// "." or "..", and with no path separator. It comes from a repository's file
-// (keploy.yml, or another service's serviceMappings.yaml), which could
-// otherwise steer the download's writes to any folder the user can write.
 func oneFolderName(what, name string) error {
 	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
-		return fmt.Errorf("%s is %q, and must name one folder (no path separator, and not \".\" or \"..\"): the download writes under ./Download/<name>", what, name)
+		return fmt.Errorf("%s is %q, and must name one folder without path separators", what, name)
 	}
 	return nil
 }

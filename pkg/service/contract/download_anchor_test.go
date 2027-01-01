@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	"go.keploy.io/server/v3/config"
 	"go.uber.org/zap"
 )
@@ -87,44 +88,33 @@ func TestServiceMappingsAreWrittenOnlyInsideTheRecording(t *testing.T) {
 	requireAbsent(t, "serviceMappings.yaml written through the keploy link", filepath.Join(base, "outside", "schema", "serviceMappings.yaml"))
 }
 
-// A download reads another service's files only inside that service's
-// checkout: a test set's tests folder that links out of it is refused, and
-// nothing it leads to is copied into Download.
 func TestDownloadTestsCopiesNothingFromOutsideTheCheckout(t *testing.T) {
-	base := t.TempDir()
-	mkfile(t, filepath.Join(base, "outside", "id_rsa"), "SECRET-OUTSIDE")
-	svc := filepath.Join(base, "VirtualCPR", "svc", "keploy")
-	if err := os.MkdirAll(filepath.Join(svc, "schema", "tests"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	mklink(t, filepath.Join("..", "..", "..", "..", "outside"), filepath.Join(svc, "test-set-0", "tests"))
-	s := contractIn(t, base, config.Mappings{Self: "me", ServicesMapping: map[string][]string{"svc": {"http://svc"}}})
-	err := s.DownloadTests("")
-	if err == nil || !strings.Contains(err.Error(), "only inside its recording") {
-		t.Fatalf("DownloadTests: %v, want the linked tests folder refused", err)
-	}
-	requireAbsent(t, "DownloadTests copied the file outside", filepath.Join(base, "project", "Download", "Tests", "svc", "schema", "test-set-0", "id_rsa"))
-	requireAbsent(t, "DownloadTests made a folder for the linked set", filepath.Join(base, "project", "Download", "Tests", "svc", "schema", "test-set-0"))
+	for _, linked := range []string{"schema", "mocks", "test-set-0", "mocks.yaml"} {
+		t.Run(linked, func(t *testing.T) {
+			base := t.TempDir()
+			s := contractIn(t, base, config.Mappings{Self: "me"})
+			schema := filepath.Join(base, "VirtualCPR", "svc", "keploy", "schema")
+			set := filepath.Join(schema, "mocks", "me", "test-set-0")
+			paths := map[string]string{
+				"schema": schema, "mocks": filepath.Join(schema, "mocks"),
+				"test-set-0": set, "mocks.yaml": filepath.Join(set, "mocks.yaml"),
+			}
+			outside := filepath.Join(base, "outside")
+			if linked != "mocks.yaml" {
+				require.NoError(t, os.MkdirAll(outside, 0o755))
+			}
+			target, err := filepath.Rel(filepath.Dir(paths[linked]), outside)
+			require.NoError(t, err)
+			mklink(t, target, paths[linked])
+			mkfile(t, filepath.Join(schema, "serviceMappings.yaml"), "self: svc\nservicesMapping:\n  me: [http://example.com]\n")
+			mkfile(t, filepath.Join(set, "mocks.yaml"), "outside\n")
 
-	// The service's schema folder as a link out of its checkout: its tests
-	// are not copied from where it leads.
-	base = t.TempDir()
-	mkfile(t, filepath.Join(base, "outside", "tests", "id_rsa"), "SECRET-OUTSIDE")
-	mklink(t, filepath.Join("..", "..", "..", "outside"), filepath.Join(base, "VirtualCPR", "svc", "keploy", "schema"))
-	s = contractIn(t, base, config.Mappings{Self: "me", ServicesMapping: map[string][]string{"svc": {"http://svc"}}})
-	if err := s.DownloadTests(""); err == nil || !strings.Contains(err.Error(), "only inside") {
-		t.Fatalf("DownloadTests with a schema folder that links out of the checkout: %v, want it refused", err)
+			require.ErrorContains(t, s.DownloadTests(t.Context()), "only inside")
+			require.NoDirExists(t, filepath.Join(base, "project", "tests", "contracts"))
+		})
 	}
-	requireAbsent(t, "DownloadTests copied the file outside", filepath.Join(base, "project", "Download", "Tests", "svc", "id_rsa"))
-
-	// A service named in keploy.yml is one folder: one that climbs out is
-	// refused before anything is read or made.
-	base = t.TempDir()
-	s = contractIn(t, base, config.Mappings{Self: "me", ServicesMapping: map[string][]string{filepath.Join("..", "planted"): {"http://svc"}}})
-	if err := s.DownloadTests(""); err == nil || !strings.Contains(err.Error(), "must name one folder") {
-		t.Fatalf("DownloadTests for a service that names a path: %v, want it refused", err)
-	}
-	requireAbsent(t, "a service name that climbs out", filepath.Join(base, "project", "Download", "planted"))
+	s := contractIn(t, t.TempDir(), config.Mappings{Self: "../outside"})
+	require.ErrorContains(t, s.DownloadTests(t.Context()), "must name one folder")
 }
 
 // The name of the folder a mock download writes into comes from the other
@@ -184,55 +174,36 @@ func TestDownloadMocksWritesOnlyUnderDownload(t *testing.T) {
 	requireAbsent(t, "a mock copied from outside the checkout", filepath.Join(base, "project", "Download", "Mocks", "other", "test-set-0"))
 }
 
-// The Download folder keploy fills is made in the project only: one the
-// repository carries as a link out of the project is refused, with why, and
-// no folder, not even an empty one, is made where it leads.
 func TestDownloadMakesNoFolderOutsideTheProject(t *testing.T) {
-	ctx := context.Background()
 	base := t.TempDir()
 	outside := filepath.Join(base, "outside")
-	if err := os.MkdirAll(outside, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	s := contractIn(t, base, config.Mappings{Self: "me", ServicesMapping: map[string][]string{"other": {"http://other"}}})
+	require.NoError(t, os.MkdirAll(outside, 0o755))
+	s := contractIn(t, base, config.Mappings{Self: "me"})
+	schema := filepath.Join(base, "VirtualCPR", "svc", "keploy", "schema")
+	mkfile(t, filepath.Join(schema, "serviceMappings.yaml"), "self: svc\nservicesMapping:\n  me: [http://example.com]\n")
+	mkfile(t, filepath.Join(schema, "mocks", "me", "test-set-0", "mocks.yaml"), "openapi: 3.0.0\n")
+
 	mklink(t, filepath.Join("..", "outside"), filepath.Join(base, "project", "Download"))
-	if err := s.DownloadTests(""); err == nil || !strings.Contains(err.Error(), "only inside") {
-		t.Fatalf("DownloadTests with Download linking out: %v, want it refused", err)
-	}
-	if err := s.DownloadMocks(ctx, ""); err == nil || !strings.Contains(err.Error(), "only inside") {
-		t.Fatalf("DownloadMocks with Download linking out: %v, want it refused", err)
-	}
-	if entries, _ := os.ReadDir(outside); len(entries) != 0 {
-		t.Fatalf("made %d entries where Download leads", len(entries))
-	}
+	mklink(t, filepath.Join("..", "outside"), filepath.Join(base, "project", "tests"))
+	require.ErrorContains(t, s.DownloadTests(t.Context()), "only inside")
+	require.ErrorContains(t, s.DownloadMocks(t.Context(), ""), "only inside")
+	entries, err := os.ReadDir(outside)
+	require.NoError(t, err)
+	require.Empty(t, entries)
 }
 
-// Download/Tests is the folder a download writes into, the project's own: a
-// link in it that stays inside it is followed, as every link that stays
-// inside its folder is. Here one service's schema folder, and a folder its
-// schema tests are copied into, lead to another folder in Download/Tests, and
-// its HTTP and schema tests are copied there.
-func TestDownloadTestsFollowsALinkThatStaysInsideDownloadTests(t *testing.T) {
+func TestDownloadTestsFollowsALinkInsideConsumerContracts(t *testing.T) {
 	base := t.TempDir()
-	mkfile(t, filepath.Join(base, "VirtualCPR", "svc", "keploy", "test-set-0", "tests", "test-1.yaml"), "kind: Http\n")
-	// The service's schema tests are copied into Download/Tests/svc too.
-	mkfile(t, filepath.Join(base, "VirtualCPR", "svc", "keploy", "schema", "tests", "contracts", "c.yaml"), "kind: Contract\n")
-	s := contractIn(t, base, config.Mappings{Self: "me", ServicesMapping: map[string][]string{"svc": {"http://svc"}}})
-	tests := filepath.Join(base, "project", "Download", "Tests")
-	if err := os.MkdirAll(filepath.Join(tests, "shared"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	mklink(t, filepath.Join("..", "shared"), filepath.Join(tests, "svc", "schema"))
-	mklink(t, filepath.Join("..", "shared"), filepath.Join(tests, "svc", "contracts"))
-	if err := s.DownloadTests(""); err != nil {
-		t.Fatalf("DownloadTests through a link inside Download/Tests: %v", err)
-	}
-	got, err := os.ReadFile(filepath.Join(tests, "shared", "test-set-0", "test-1.yaml"))
-	if err != nil || string(got) != "kind: Http\n" {
-		t.Fatalf("the HTTP test where the link leads = %q, %v; want it copied there", got, err)
-	}
-	got, err = os.ReadFile(filepath.Join(tests, "shared", "c.yaml"))
-	if err != nil || string(got) != "kind: Contract\n" {
-		t.Fatalf("the schema test where the link leads = %q, %v; want it copied there", got, err)
-	}
+	s := contractIn(t, base, config.Mappings{Self: "me"})
+	schema := filepath.Join(base, "VirtualCPR", "svc", "keploy", "schema")
+	mkfile(t, filepath.Join(schema, "serviceMappings.yaml"), "self: svc\nservicesMapping:\n  me: [http://example.com]\n")
+	mkfile(t, filepath.Join(schema, "mocks", "me", "orders", "mocks.yaml"), providerSpec)
+
+	dir := filepath.Join(base, "project", "tests", "contracts", "consumer")
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "shared"), 0o755))
+	mklink(t, filepath.Join("..", "shared"), filepath.Join(dir, "svc", "orders"))
+	require.NoError(t, s.DownloadTests(t.Context()))
+	got, err := os.ReadFile(filepath.Join(dir, "shared", "mocks.yaml"))
+	require.NoError(t, err)
+	require.Equal(t, providerSpec, string(got))
 }

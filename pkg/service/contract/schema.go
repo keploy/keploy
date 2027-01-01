@@ -11,6 +11,8 @@ import (
 
 	"github.com/getkin/kin-openapi/openapi3"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/platform/yaml"
+	"go.keploy.io/server/v3/pkg/service/contract/provider"
 	yamlLib "gopkg.in/yaml.v3"
 )
 
@@ -151,4 +153,17 @@ func (s *contract) GetAllDownloadedMocksSchemas(ctx context.Context) ([]models.M
 		}
 	}
 	return mocksSchemasMapping, nil
+}
+
+// Index only the current run so a removed endpoint cannot match a stale file.
+func (s *contract) writeContractIndex(ctx context.Context, role string, files []string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	root := provider.TestsRoot(s.config.Path)
+	data, err := yamlLib.Marshal(files)
+	if err != nil {
+		return err
+	}
+	return yaml.WriteRecordingFileF(ctx, s.logger, root, filepath.Join(root, "contracts"), role+"-files", data, false, yaml.FormatYAML)
 }

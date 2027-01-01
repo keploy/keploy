@@ -1,127 +1,87 @@
-// Package provider is a package for provider driven contract testing
+// Package provider validates consumer expectations against provider contracts.
 package provider
 
 import (
 	"context"
+	"fmt"
+	"maps"
+	"slices"
 
 	"go.keploy.io/server/v3/config"
+	"go.keploy.io/server/v3/pkg/matcher/schema"
 	"go.uber.org/zap"
 )
 
-const IDENTIFYMODE = 0
-const COMPAREMODE = 1
-
 type provider struct {
 	logger *zap.Logger
-
 	config *config.Config
 }
 
-// New creates a new instance of the consumer service
-func New(logger *zap.Logger, config *config.Config) Service {
-	return &provider{
-		logger: logger,
-
-		config: config,
-	}
+// New creates a provider-driven contract validator.
+func New(logger *zap.Logger, cfg *config.Config) Service {
+	return &provider{logger: logger, config: cfg}
 }
 
-func (s *provider) ValidateSchema(_ context.Context) error {
-	// 	downloadTestsFolder := filepath.Join("./Download", "Tests")
-	// 	entries, err := os.ReadDir(downloadTestsFolder)
-	// 	if err != nil {
-	// 		s.logger.Error("Failed to read directory", zap.String("directory", downloadTestsFolder), zap.Error(err))
-	// 		return err
-	// 	}
-	// 	mocksFolder := filepath.Join("./keploy", "schema", "mocks")
-	// 	s.openAPIDB.ChangeTcPath(mocksFolder)
-	// 	services, err := os.ReadDir(mocksFolder)
-	// 	if err != nil {
-	// 		s.logger.Error("Failed to read directory", zap.String("directory", mocksFolder), zap.Error(err))
-	// 		return err
-	// 	}
-	// 	var mocksMapping map[string]map[string]map[string]*models.OpenAPI = make(map[string]map[string]map[string]*models.OpenAPI)
-	// 	var mocks []*models.OpenAPI
-	// 	for _, service := range services {
-	// 		if !service.IsDir() {
-	// 			continue
-	// 		}
-	// 		testSetIDs, err := os.ReadDir(filepath.Join(mocksFolder, service.Name()))
-	// 		if err != nil {
-	// 			s.logger.Error("Failed to read directory", zap.String("directory", service.Name()), zap.Error(err))
-	// 			return err
-	// 		}
-	// 		mocksMapping[service.Name()] = make(map[string]map[string]*models.OpenAPI)
-	// 		for _, testSetID := range testSetIDs {
+func (s *provider) ValidateSchema(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	root := TestsRoot(s.config.Path)
+	tests, err := loadContracts(ctx, root, "provider", s.config.Contract.Tests)
+	if err != nil {
+		return fmt.Errorf("load provider contracts (run contract generate --driven provider): %w", err)
+	}
+	mocks, err := loadContracts(ctx, root, "consumer", s.config.Contract.Services)
+	if err != nil {
+		return fmt.Errorf("load consumer contracts (run contract download --driven provider): %w", err)
+	}
+	index := make(map[endpoint][]contract)
+	for _, test := range tests {
+		index[test.endpoint] = append(index[test.endpoint], test)
+	}
 
-	// 			if !testSetID.IsDir() {
-	// 				continue
-	// 			}
-	// 			mocks, err = s.openAPIDB.GetMocksSchemas(ctx, filepath.Join(service.Name(), testSetID.Name()), mocksFolder, "mocks")
-	// 			if err != nil {
-	// 				s.logger.Error("Failed to get HTTP mocks", zap.String("testSetID", testSetID.Name()), zap.Error(err))
-	// 				return err
-	// 			}
-	// 			mocksMapping[service.Name()][testSetID.Name()] = make(map[string]*models.OpenAPI)
-	// 			for _, mock := range mocks {
-	// 				mocksMapping[service.Name()][testSetID.Name()][mock.Info.Title] = mock
-	// 			}
-	// 		}
-	// 	}
-	// 	var scores map[string]map[string]map[string]models.SchemaInfo = make(map[string]map[string]map[string]models.SchemaInfo)
-	// 	for _, entry := range entries {
-	// 		if entry.IsDir() {
-	// 			serviceFolder := filepath.Join(downloadTestsFolder, entry.Name())
-	// 			testSetIDs, err := os.ReadDir(filepath.Join(serviceFolder, "schema", "tests"))
-	// 			if err != nil {
-	// 				s.logger.Error("Failed to read directory", zap.String("directory", serviceFolder), zap.Error(err))
-	// 				return err
-	// 			}
-	// 			scores[entry.Name()] = make(map[string]map[string]models.SchemaInfo)
-	// 			for _, testSetID := range testSetIDs {
-	// 				if !testSetID.IsDir() {
-	// 					continue
-	// 				}
-	// 				tests, err := s.openAPIDB.GetTestCasesSchema(ctx, testSetID.Name(), filepath.Join(serviceFolder, "schema", "tests"))
-	// 				if err != nil {
-	// 					s.logger.Error("Failed to get test cases", zap.String("testSetID", testSetID.Name()), zap.Error(err))
-	// 					return err
-	// 				}
-	// 				scores[entry.Name()][testSetID.Name()] = make(map[string]models.SchemaInfo)
-	// 				for _, test := range tests {
-	// 					// Take each test and get the ideal mock for it
-	// 					scores[entry.Name()][testSetID.Name()][test.Info.Title] = models.SchemaInfo{Score: 0.0, Data: *test}
-	// 					for providerService, mockSetIDs := range mocksMapping {
-	// 						for mockSetID, mocks := range mockSetIDs {
-	// 							for _, mock := range mocks {
-	// 								candidateScore, pass, err := match2(*test, *mock, mockSetID, testSetID.Name(), s.logger, IDENTIFYMODE)
-	// 								if err != nil {
-	// 									s.logger.Error("Error in matching the two models", zap.Error(err))
-	// 									fmt.Println("test-set-id: ", testSetID.Name(), ", mock-set-id: ", mockSetID)
-	// 									return err
-	// 								}
-	// 								if pass && candidateScore > 0 {
-	// 									if candidateScore > scores[entry.Name()][testSetID.Name()][test.Info.Title].Score {
-	// 										idealMock := models.SchemaInfo{
-	// 											Service:   providerService,
-	// 											TestSetID: mockSetID,
-	// 											Name:      mock.Info.Title,
-	// 											Score:     candidateScore,
-	// 											Data:      *test,
-	// 										}
-	// 										scores[entry.Name()][testSetID.Name()][test.Info.Title] = idealMock
-	// 									}
-	// 								}
+	var passed, failed, missed int
+	for _, mock := range mocks {
+		for _, status := range slices.Sorted(maps.Keys(mock.op.Responses.Map())) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			candidates := index[mock.endpoint]
+			test, problem := bestMatch(mock, status, candidates)
+			log := s.logger.With(zap.String("expectation", mock.name), zap.String("method", mock.method),
+				zap.String("path", mock.path), zap.String("status", status))
+			switch {
+			case len(candidates) == 0:
+				missed++
+				log.Warn("No provider contract for consumer endpoint")
+			case problem != "":
+				failed++
+				log.Warn("Incompatible provider contract", zap.String("contract", test), zap.String("reason", problem))
+			default:
+				passed++
+				log.Debug("Provider contract matched", zap.String("contract", test))
+			}
+		}
+	}
+	s.logger.Info("Provider contract results", zap.String("provider", s.config.Contract.Mappings.Self),
+		zap.Int("passed", passed), zap.Int("failed", failed), zap.Int("missed", missed))
+	if failed+missed > 0 {
+		return fmt.Errorf("provider %q: %d passed, %d failed, %d missed, review the incompatible or missing contracts", s.config.Contract.Mappings.Self, passed, failed, missed)
+	}
+	return ctx.Err()
+}
 
-	// 							}
-	// 						}
-	// 					}
-
-	// 				}
-	// 			}
-	// 		}
-	// 	}
-	// 	// TODO: Validate the scores and generate a summary
-
-	return nil
+func bestMatch(mock contract, status string, tests []contract) (string, string) {
+	best := -1
+	var name, problem string
+	for _, test := range tests {
+		score, diff := schema.MatchProvider(mock.op, test.op, status)
+		if diff == "" {
+			return test.name, ""
+		}
+		if score > best {
+			best, name, problem = score, test.name, diff
+		}
+	}
+	return name, problem
 }

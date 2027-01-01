@@ -182,15 +182,12 @@ func (s *contract) HTTPDocToOpenAPI(logger *zap.Logger, custom models.HTTPDoc) (
 			Responses:   byCode,
 		}
 	default:
-		utils.LogError(logger, err, "Unsupported Method")
-		return models.OpenAPI{}, err
+		return models.OpenAPI{}, fmt.Errorf("unsupported HTTP method %q", custom.Spec.Request.Method)
 	}
 
-	// Extract the URL path
 	parsedURL, hostName := ExtractURLPath(custom.Spec.Request.URL)
 	if parsedURL == "" {
-		utils.LogError(logger, err, "failed to extract URL path")
-		return models.OpenAPI{}, err
+		return models.OpenAPI{}, fmt.Errorf("request URL has no path")
 	}
 	// Replace numeric identifiers in the path with dummy names (if exists)
 	parsedURL = ReplacePathIdentifiers(parsedURL, dummyNames)
@@ -221,13 +218,7 @@ func (s *contract) HTTPDocToOpenAPI(logger *zap.Logger, custom models.HTTPDoc) (
 	return openapi, nil
 }
 
-// GenerateMocksSchemas generates mock schemas based on the provided services and mappings.
-// writeSchema writes a schema file in dir, a folder of keploy's schema folder,
-// inside the recording (s.config.Path).
-func (s *contract) writeSchema(ctx context.Context, dir, name string, openapi models.OpenAPI, isAppend bool) error {
-	return s.openAPIDB.WriteSchema(ctx, s.logger, s.config.Path, filepath.Join(s.config.Path, "schema", dir), name, openapi, isAppend)
-}
-
+// GenerateMocksSchemas writes the consumer's HTTP expectations for mapped services.
 func (s *contract) GenerateMocksSchemas(ctx context.Context, services []string, mappings map[string][]string) error {
 
 	// Retrieve all test set IDs from the test database.
@@ -300,7 +291,8 @@ func (s *contract) GenerateMocksSchemas(ctx context.Context, services []string, 
 						}
 
 						// Write the OpenAPI document to the specified directory.
-						err = s.writeSchema(ctx, filepath.Join("mocks", service, testSetID), "mocks", openapi, isAppend)
+						dir := filepath.Join(s.config.Path, "schema", "mocks", service, testSetID)
+						err = s.openAPIDB.WriteSchema(ctx, s.logger, s.config.Path, dir, "mocks", openapi, isAppend)
 						if err != nil {
 							utils.LogError(s.logger, err, "failed to write the OpenAPI schema")
 							return err
@@ -322,56 +314,83 @@ func (s *contract) GenerateMocksSchemas(ctx context.Context, services []string, 
 	return nil // Return nil if the function completes successfully.
 }
 
+// GenerateTestsSchemas writes one OpenAPI document per selected HTTP test.
 func (s *contract) GenerateTestsSchemas(ctx context.Context, selectedTests []string) error {
-	testSetsIDs, err := s.testDB.GetAllTestSetIDs(ctx)
+	sets, err := s.testDB.GetAllTestSetIDs(ctx)
 	if err != nil {
-		utils.LogError(s.logger, err, "failed to get test set IDs")
-		return err
+		return fmt.Errorf("list recorded test sets: %w", err)
 	}
 
-	for _, testSetID := range testSetsIDs {
-		if !yaml.Contains(selectedTests, testSetID) && len(selectedTests) != 0 {
+	root := s.config.Path
+	dir := filepath.Join(root, "schema", "tests")
+	isProvider := s.config.Contract.Driven == models.ProviderMode.String()
+	if isProvider {
+		root = provider.TestsRoot(s.config.Path)
+		dir = filepath.Join(root, "contracts", "provider")
+	}
+	var files []string
+	for _, set := range sets {
+		if len(selectedTests) > 0 && !yaml.Contains(selectedTests, set) {
 			continue
 		}
-
-		testCases, err := s.testDB.GetTestCases(ctx, testSetID)
+		cases, err := s.testDB.GetTestCases(ctx, set)
 		if err != nil {
-			utils.LogError(s.logger, err, "failed to get test cases", zap.String("testSetID", testSetID))
-			return err
+			return fmt.Errorf("read test set %q: %w", set, err)
 		}
-		for _, tc := range testCases {
-			var httpSpec models.HTTPDoc
-			httpSpec.Kind = string(tc.Kind)
-			httpSpec.Name = tc.Name
-			httpSpec.Spec.Request = tc.HTTPReq
-			httpSpec.Spec.Response = tc.HTTPResp
-			httpSpec.Version = string(tc.Version)
-
-			openapi, err := s.HTTPDocToOpenAPI(s.logger, httpSpec)
-			if err != nil {
-				utils.LogError(s.logger, err, "failed to convert the yaml file to openapi")
-				return fmt.Errorf("failed to convert the yaml file to openapi")
-			}
-			// Validate the OpenAPI document
-			err = validateSchema(openapi)
-			if err != nil {
-				utils.LogError(s.logger, err, "failed to validate the OpenAPI schema")
+		for _, tc := range cases {
+			if err := ctx.Err(); err != nil {
 				return err
 			}
-			// Save it using the OpenAPIDB
-			err = s.writeSchema(ctx, filepath.Join("tests", testSetID), tc.Name, openapi, false)
-			if err != nil {
-				utils.LogError(s.logger, err, "failed to write the OpenAPI schema")
+			if tc == nil || tc.Kind != models.HTTP {
+				continue
+			}
+			if err := oneFolderName("test name", tc.Name); err != nil {
 				return err
 			}
-
+			doc, err := s.testSchema(tc)
+			if err != nil {
+				return fmt.Errorf("generate contract for %s/%s: %w", set, tc.Name, err)
+			}
+			if err := s.openAPIDB.WriteSchema(ctx, s.logger, root, filepath.Join(dir, set), tc.Name, doc, false); err != nil {
+				return fmt.Errorf("write contract for %s/%s: %w", set, tc.Name, err)
+			}
+			if isProvider {
+				files = append(files, filepath.ToSlash(filepath.Join(set, tc.Name+".yaml")))
+			}
 		}
-
 	}
-	return nil
+	if !isProvider {
+		return nil
+	}
+	if len(files) == 0 {
+		return fmt.Errorf("no HTTP tests to generate provider contracts from in %q, check --path and --tests", s.config.Path)
+	}
+	return s.writeContractIndex(ctx, "provider", files)
+}
+
+func (s *contract) testSchema(tc *models.TestCase) (models.OpenAPI, error) {
+	req := tc.HTTPReq
+	if req.Body == "" && req.BodyRef.Path != "" {
+		body, err := pkg.ReadRecordingFile(s.config.Path, req.BodyRef.Path)
+		if err != nil {
+			return models.OpenAPI{}, fmt.Errorf("read request body: %w", err)
+		}
+		req.Body = string(body)
+	}
+	doc, err := s.HTTPDocToOpenAPI(s.logger, models.HTTPDoc{
+		Kind: string(tc.Kind), Name: tc.Name, Version: string(tc.Version),
+		Spec: models.HTTPSchema{Request: req, Response: tc.HTTPResp},
+	})
+	if err != nil {
+		return models.OpenAPI{}, err
+	}
+	return doc, validateSchema(doc)
 }
 
 func (s *contract) Generate(ctx context.Context, checkConfig bool) error {
+	if s.config.Contract.Driven == models.ProviderMode.String() {
+		return s.GenerateTestsSchemas(ctx, s.config.Contract.Tests)
+	}
 	if checkConfig && checkConfigFile(s.config.Contract.Mappings.ServicesMapping) != nil {
 		utils.LogError(s.logger, fmt.Errorf("unable to find services mappings in the config file"), "Unable to find services mappings in the config file")
 		return fmt.Errorf("unable to find services mappings in the config file")
@@ -511,59 +530,6 @@ func (s *contract) GenerateFromTests(ctx context.Context) error {
 	return nil
 }
 
-func (s *contract) DownloadTests(_ string) error {
-
-	targetPath := "./Download/Tests"
-	if err := yaml.CreateDir(targetPath, s.logger); err != nil {
-		utils.LogError(s.logger, err, "failed to create directory", zap.String("directory", targetPath))
-		return err
-	}
-
-	cprFolder, err := filepath.Abs("../VirtualCPR")
-	if err != nil {
-		utils.LogError(s.logger, err, "failed to get absolute path", zap.String("path", "../VirtualCPR"))
-		return err
-	}
-
-	// Loop through the services in the mappings in the config file
-	for service := range s.config.Contract.Mappings.ServicesMapping {
-		if err := oneFolderName("a service in the contract's mappings", service); err != nil {
-			utils.LogError(s.logger, err, "failed to download the service's tests")
-			return err
-		}
-		// Fetch the tests of those services from virtual cpr. Everything is
-		// read inside the service's checkout (yaml.CopyDir).
-		checkout := filepath.Join(cprFolder, service)
-		testsPath := filepath.Join(checkout, "keploy", "schema", "tests")
-		// Copy this dir to the target path
-		serviceFolder := filepath.Join(targetPath, service)
-		if err := yaml.CopyDir(checkout, testsPath, targetPath, serviceFolder, false, s.logger); err != nil {
-			utils.LogError(s.logger, err, "failed to copy directory", zap.String("directory", testsPath))
-			return err
-		}
-		s.logger.Info("Service's tests (contracts) downloaded", zap.String("service", service))
-		// Copy the Keploy version (HTTP) tests
-		keployTestsPath := filepath.Join(cprFolder, service, "keploy")
-		// The service's test sets: a folder, or a link to one (setDirs).
-		testSetIDs, err := setDirs(keployTestsPath, namedLikeATestSet)
-		if err != nil {
-			utils.LogError(s.logger, err, "failed to list directory", zap.String("directory", keployTestsPath))
-			return err
-		}
-		for _, testSetID := range testSetIDs {
-			// Copy the directory to the target path
-			if err := yaml.CopyDir(checkout, filepath.Join(keployTestsPath, testSetID, "tests"), targetPath, filepath.Join(serviceFolder, "schema", testSetID), false, s.logger); err != nil {
-				utils.LogError(s.logger, err, "failed to copy directory", zap.String("directory", filepath.Join(keployTestsPath, testSetID, "tests")))
-				return err
-			}
-			s.logger.Info("Service's HTTP tests downloaded", zap.String("service", service), zap.String("tests", testSetID))
-
-		}
-
-	}
-	return nil
-}
-
 // DownloadMocks downloads the mocks for a specific service and stores them in the target path.
 // The mocks are extracted from the VirtualCPR folder and saved in the "Download/Mocks" directory.
 func (s *contract) DownloadMocks(ctx context.Context, _ string) error {
@@ -576,61 +542,9 @@ func (s *contract) DownloadMocks(ctx context.Context, _ string) error {
 		return err
 	}
 
-	// Get the absolute path to the VirtualCPR folder
-	cprFolder, err := filepath.Abs("../VirtualCPR")
-	if err != nil {
-		utils.LogError(s.logger, err, "failed to get absolute path", zap.String("path", "../VirtualCPR"))
-		return err
-	}
-
-	// The services in the VirtualCPR folder: a folder, or a link to one
-	// (setDirs).
-	entries, err := setDirs(cprFolder, nil)
-	if err != nil {
-		utils.LogError(s.logger, err, "failed to list directory", zap.String("directory", cprFolder))
-		return err
-	}
-
-	// Loop through each service in the VirtualCPR folder
-	for _, entry := range entries {
-		// Extract the name of the current service (the one being processed)
-		var self = s.config.Contract.Mappings.Self
-		var schemaConfigMappings config.Mappings
-
-		// Construct the path to the schema configuration file for the
-		// current service. Everything from the service's checkout is read
-		// inside it.
-		checkout := filepath.Join(cprFolder, entry)
-		configFilePath := filepath.Join(checkout, "keploy", "schema")
-
-		// Read the schema configuration YAML schemaConfigMappings
-		data, err := yaml.ReadRecordingFileF(ctx, s.logger, checkout, configFilePath, "serviceMappings", yaml.FormatYAML)
-		if err == nil {
-			err = yamlLib.Unmarshal(data, &schemaConfigMappings)
-		}
-		if err != nil {
-			utils.LogError(s.logger, err, "failed to read the schema configuration file", zap.String("file", "serviceMappings"))
-			return err
-		}
-
-		// Check if the current service exists in the service mapping from the schema configuration
-		serviceFound := false
-		if _, exists := schemaConfigMappings.ServicesMapping[self]; exists {
-			serviceFound = true
-		}
-
-		// If the service is not found in the mapping, skip to the next service
-		if !serviceFound {
-			continue
-		}
-
-		// Create a directory for the current service inside the target path.
-		// Its name comes from the other service's serviceMappings.yaml, a
-		// file of its repository: it names one folder, or nothing is written.
-		if err := oneFolderName(fmt.Sprintf("self in %s's serviceMappings.yaml", entry), schemaConfigMappings.Self); err != nil {
-			utils.LogError(s.logger, err, "failed to download the service's mocks")
-			return err
-		}
+	return s.forEachConsumer(ctx, "../VirtualCPR", func(checkout string, schemaConfigMappings config.Mappings) error {
+		entry := filepath.Base(checkout)
+		self := s.config.Contract.Mappings.Self
 		serviceFolder := filepath.Join(targetPath, schemaConfigMappings.Self)
 		if err := yaml.CreateDir(serviceFolder, s.logger); err != nil {
 			utils.LogError(s.logger, err, "failed to create directory", zap.String("directory", serviceFolder))
@@ -638,7 +552,7 @@ func (s *contract) DownloadMocks(ctx context.Context, _ string) error {
 		}
 
 		// Construct the path to the mock files for the current service
-		mocksSourcePath := filepath.Join(cprFolder, entry, "keploy", "schema", "mocks", self)
+		mocksSourcePath := filepath.Join(checkout, "keploy", "schema", "mocks", self)
 
 		// Log and display the start of the mock download process for the service
 		serviceColor := color.New(color.FgYellow).SprintFunc()
@@ -668,7 +582,7 @@ func (s *contract) DownloadMocks(ctx context.Context, _ string) error {
 		// Loop through each test set inside the "keploy" folder
 		for _, mockFolder := range mocksFolders {
 			// Retrieve the HTTP mocks from the mock database for the current test set
-			httpMocks, err := s.mockDB.GetHTTPMocks(ctx, mockFolder, filepath.Join(cprFolder, entry, "keploy"), "mocks")
+			httpMocks, err := s.mockDB.GetHTTPMocks(ctx, mockFolder, serviceKeploy, "mocks")
 			if err != nil {
 				utils.LogError(s.logger, err, "failed to get HTTP mocks", zap.String("testSetID", mockFolder), zap.Error(err))
 				return err
@@ -712,14 +626,14 @@ func (s *contract) DownloadMocks(ctx context.Context, _ string) error {
 			// Log that the HTTP mocks for the service have been downloaded
 			s.logger.Info("Service's HTTP mocks contracts downloaded", zap.String("service", entry), zap.String("mocks", mockFolder))
 		}
-	}
-
-	// Return nil to indicate success
-	return nil
+		return nil
+	})
 }
 
 func (s *contract) Download(ctx context.Context, checkConfig bool) error {
-
+	if s.config.Contract.Driven == models.ProviderMode.String() {
+		return s.DownloadTests(ctx)
+	}
 	if checkConfig && checkConfigFile(s.config.Contract.Mappings.ServicesMapping) != nil {
 		utils.LogError(s.logger, fmt.Errorf("unable to find services mappings in the config file"), "Unable to find services mappings in the config file")
 		return fmt.Errorf("unable to find services mappings in the config file")
@@ -731,30 +645,19 @@ func (s *contract) Download(ctx context.Context, checkConfig bool) error {
 		utils.LogError(s.logger, err, "failed to validate path")
 		return fmt.Errorf("error in validating path")
 	}
-	driven := s.config.Contract.Driven
-	if driven == models.ProviderMode.String() {
-		err = s.DownloadTests(path)
-		if err != nil {
-			utils.LogError(s.logger, err, "failed to download tests")
-			return err
-		}
-
-	} else if driven == models.ConsumerMode.String() {
-		err = s.DownloadMocks(ctx, path)
-		if err != nil {
-			utils.LogError(s.logger, err, "failed to download mocks")
-			return err
-		}
-
-	}
-
-	return nil
+	return s.DownloadMocks(ctx, path)
 }
 
 func (s *contract) Validate(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if s.config.Contract.Mappings.Self == "" {
-		utils.LogError(s.logger, fmt.Errorf("self service is not defined in the config file"), "Self service is not defined in the config file")
 		return fmt.Errorf("self service is not defined in the config file")
+	}
+	mode := s.config.Contract.Driven
+	if mode != models.ProviderMode.String() && mode != models.ConsumerMode.String() {
+		return fmt.Errorf("unknown contract mode %q, use consumer or provider", mode)
 	}
 
 	if s.config.Contract.Generate {
@@ -771,33 +674,16 @@ func (s *contract) Validate(ctx context.Context) error {
 			return err
 		}
 	}
-	if s.config.Contract.Driven == models.ConsumerMode.String() {
-
-		// Retrieve tests from the schema folder
-		testsMapping, err := s.GetAllTestsSchema(ctx)
-		if err != nil {
-			utils.LogError(s.logger, err, "failed to get tests from schema")
-			return err
-		}
-		// Retrieve mocks of each service from the download folder
-		mocksSchemasDownloaded, err := s.GetAllDownloadedMocksSchemas(ctx)
-		if err != nil {
-			utils.LogError(s.logger, err, "failed to get downloaded mocks schemas")
-			return err
-		}
-		err = s.consumer.ValidateSchema(testsMapping, mocksSchemasDownloaded)
-		if err != nil {
-			utils.LogError(s.logger, err, "failed to validate schema")
-			return err
-		}
-	} else if s.config.Contract.Driven == models.ProviderMode.String() {
-		err := s.provider.ValidateSchema(ctx)
-		if err != nil {
-			utils.LogError(s.logger, err, "failed to validate schema")
-			return err
-		}
-		fmt.Println("Provider driven validation is not implemented yet")
+	if mode == models.ProviderMode.String() {
+		return s.provider.ValidateSchema(ctx)
 	}
-
-	return nil
+	tests, err := s.GetAllTestsSchema(ctx)
+	if err != nil {
+		return fmt.Errorf("load test schemas: %w", err)
+	}
+	mocks, err := s.GetAllDownloadedMocksSchemas(ctx)
+	if err != nil {
+		return fmt.Errorf("load downloaded mock schemas: %w", err)
+	}
+	return s.consumer.ValidateSchema(tests, mocks)
 }
