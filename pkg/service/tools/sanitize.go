@@ -460,26 +460,11 @@ func redactNode(
 						if changed {
 							v.Value = newVal
 							*repls = append(*repls, jsonRepls...)
+						} else if containsAnySecret(v.Value, secretSet) {
+							redactStringScalar(v, key, newPath, secrets, repls, headerKeyToPlaceholder, testName)
 						}
 					} else if containsAnySecret(v.Value, secretSet) {
-						orig := v.Value
-						base := keyToSecretKey(key)
-						base = testPrefixedBase(testName, base)
-
-						secKey := uniqueKeyForValue(base, orig, secrets)
-
-						if !looksLikeTemplate(orig) {
-							secrets[secKey] = orig // store FULL enclosing value (e.g., "Bearer ...")
-						}
-						ph := fmt.Sprintf("{{string .secret.%s }}", secKey)
-						v.Tag = "!!str"
-						v.Style = yaml.DoubleQuotedStyle
-						v.Value = ph
-						*repls = append(*repls, replacement{old: orig, new: ph})
-
-						if isReqHeaderPath(newPath) {
-							headerKeyToPlaceholder[strings.ToLower(key)] = ph
-						}
+						redactStringScalar(v, key, newPath, secrets, repls, headerKeyToPlaceholder, testName)
 					}
 				}
 			default:
@@ -499,6 +484,37 @@ func redactNode(
 			n.Value = ph
 			*repls = append(*repls, replacement{old: orig, new: ph})
 		}
+	}
+}
+
+// redactStringScalar records a scalar string that contains a secret and
+// replaces the whole scalar value with a secret placeholder.
+func redactStringScalar(
+	v *yaml.Node,
+	key string,
+	newPath []string,
+	secrets map[string]string,
+	repls *[]replacement,
+	headerKeyToPlaceholder map[string]string,
+	testName string,
+) {
+	orig := v.Value
+	base := keyToSecretKey(key)
+	base = testPrefixedBase(testName, base)
+
+	secKey := uniqueKeyForValue(base, orig, secrets)
+
+	if !looksLikeTemplate(orig) {
+		secrets[secKey] = orig // store FULL enclosing value (e.g., "Bearer ...")
+	}
+	ph := fmt.Sprintf("{{string .secret.%s }}", secKey)
+	v.Tag = "!!str"
+	v.Style = yaml.DoubleQuotedStyle
+	v.Value = ph
+	*repls = append(*repls, replacement{old: orig, new: ph})
+
+	if isReqHeaderPath(newPath) {
+		headerKeyToPlaceholder[strings.ToLower(key)] = ph
 	}
 }
 
@@ -537,8 +553,18 @@ func isReqHeaderPath(path []string) bool {
 func redactJSONString(s string, parentKey string, secretSet map[string]struct{},
 	secretNames map[string]string, secrets map[string]string, testName string) (bool, string, []replacement) {
 
+	// Decode numbers as json.Number, which keeps each literal's text. A
+	// float64 would round an integer above 2^53 (a 64-bit id) and rewrite
+	// 10.50 as 10.5, changing values that are not secrets.
+	dec := json.NewDecoder(strings.NewReader(s))
+	dec.UseNumber()
 	var v interface{}
-	if err := json.Unmarshal([]byte(s), &v); err != nil {
+	if err := dec.Decode(&v); err != nil {
+		return false, s, nil
+	}
+	// Decode stops after the first value; trailing bytes mean s is not one
+	// JSON document, and re-encoding would drop them.
+	if _, err := dec.Token(); err != io.EOF {
 		return false, s, nil
 	}
 	var repls []replacement
@@ -546,11 +572,15 @@ func redactJSONString(s string, parentKey string, secretSet map[string]struct{},
 	if !changed {
 		return false, s, nil
 	}
-	b, err := json.Marshal(v) // compact
-	if err != nil {
+	// Compact, and without HTML escaping, so "<", ">" and "&" in a value are
+	// written as they were rather than as <, > and &.
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
 		return false, s, nil
 	}
-	return true, string(b), repls
+	return true, strings.TrimSuffix(buf.String(), "\n"), repls
 }
 
 func redactJSONValue(v *interface{}, parentKey string, secretSet map[string]struct{},
