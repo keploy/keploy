@@ -104,14 +104,19 @@ func FormatMiB(bytes int64) string {
 }
 
 // ResolveMockMemoryBudget resolves the mock residency budget B as 30% of
-// effective GOMEMLIMIT (preferring explicit GOMEMLIMIT when set, clamped to
-// min(70% of container limit, limit - 512 MiB) from KEPLOY_MEMORY_LIMIT_BYTES,
-// cgroup v2 memory.max, or cgroup v1 memory.limit_in_bytes, else 1 GiB default
-// -> 512 MiB), applying optional KEPLOY_MOCK_RESIDENT_BUDGET override (bytes or
-// percentage). Logs B and its source once at INFO via logger when non-nil.
+// the effective memory limit:
+//  1. Registered SetReplayMemoryLimitProvider hook
+//  2. Runtime GOMEMLIMIT clamped by derived container cgroup limit
+//     (KEPLOY_MEMORY_LIMIT_BYTES, cgroup v2 memory.max, or cgroup v1
+//     memory.limit_in_bytes)
+//  3. 1 GiB fallback (-> 512 MiB effective, 153.6 MiB budget)
+//
+// Optional KEPLOY_MOCK_RESIDENT_BUDGET overrides B (bytes or percentage).
+// Logs B and its source once at INFO via logger when non-nil.
 func ResolveMockMemoryBudget(logger *zap.Logger) MockMemoryBudget {
-	b := resolveMockMemoryBudgetWith(
+	b := resolveMockMemoryBudgetFull(
 		os.Getenv(EnvMockResidentBudget),
+		currentReplayLimitProvider(),
 		memoryguard.ReadContainerMemoryLimit,
 		func() int64 { return debug.SetMemoryLimit(-1) },
 		logger,
@@ -141,39 +146,68 @@ func resolveMockMemoryBudgetWith(
 	goMemLimit func() int64,
 	logger *zap.Logger,
 ) MockMemoryBudget {
+	return resolveMockMemoryBudgetFull(envVal, nil, cgroupReader, goMemLimit, logger)
+}
+
+func resolveMockMemoryBudgetFull(
+	envVal string,
+	provider ReplayMemoryLimitProvider,
+	cgroupReader func() (int64, string, bool),
+	goMemLimit func() int64,
+	logger *zap.Logger,
+) MockMemoryBudget {
 	var containerBytes int64
-	var cgroupSource string
-	if cgroupReader != nil {
-		if n, src, ok := cgroupReader(); ok && n > 0 {
-			containerBytes = n
-			cgroupSource = src
-		}
-	}
-
-	var goMemBytes int64
-	if goMemLimit != nil {
-		if n := goMemLimit(); n > 0 && n < math.MaxInt64 {
-			goMemBytes = n
-		}
-	}
-
 	var effLimit int64
 	var limitSource string
-	switch {
-	case goMemBytes > 0:
-		effLimit = goMemBytes
-		limitSource = "gomemlimit"
-		// If cgroup limit is even tighter than GOMEMLIMIT, cap to derived cgroup limit.
-		if containerBytes > 0 {
-			if cgEff := deriveEffectiveGoMemLimit(containerBytes); cgEff > 0 && cgEff < effLimit {
-				effLimit = cgEff
-				limitSource = cgroupSource
+
+	// 1. Registered external limit provider (e.g. unified cgroup/capture budget).
+	if provider != nil {
+		if info, ok := provider(); ok && info.EffectiveBytes > 0 {
+			effLimit = info.EffectiveBytes
+			containerBytes = info.ContainerBytes
+			limitSource = info.Source
+			if limitSource == "" {
+				limitSource = "provider"
 			}
 		}
-	case containerBytes > 0:
-		effLimit = deriveEffectiveGoMemLimit(containerBytes)
-		limitSource = cgroupSource
-	default:
+	}
+
+	// 2. Runtime GOMEMLIMIT and container cgroup limit.
+	if effLimit <= 0 {
+		var cgroupSource string
+		if cgroupReader != nil {
+			if n, src, ok := cgroupReader(); ok && n > 0 {
+				containerBytes = n
+				cgroupSource = src
+			}
+		}
+
+		var goMemBytes int64
+		if goMemLimit != nil {
+			if n := goMemLimit(); n > 0 && n < math.MaxInt64 {
+				goMemBytes = n
+			}
+		}
+
+		switch {
+		case goMemBytes > 0:
+			effLimit = goMemBytes
+			limitSource = "gomemlimit"
+			// If cgroup limit is even tighter than GOMEMLIMIT, cap to derived cgroup limit.
+			if containerBytes > 0 {
+				if cgEff := deriveEffectiveGoMemLimit(containerBytes); cgEff > 0 && cgEff < effLimit {
+					effLimit = cgEff
+					limitSource = cgroupSource
+				}
+			}
+		case containerBytes > 0:
+			effLimit = deriveEffectiveGoMemLimit(containerBytes)
+			limitSource = cgroupSource
+		}
+	}
+
+	// 3. Fallback when no container limit or GOMEMLIMIT is configured.
+	if effLimit <= 0 {
 		containerBytes = DefaultMockMemoryLimitBytes
 		effLimit = deriveEffectiveGoMemLimit(DefaultMockMemoryLimitBytes)
 		limitSource = "default-1GiB"

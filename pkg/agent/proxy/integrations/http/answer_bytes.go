@@ -18,6 +18,7 @@ import (
 	"weak"
 
 	"go.keploy.io/server/v3/pkg"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/supervisor"
 	"go.keploy.io/server/v3/pkg/bodydigest"
 	"go.keploy.io/server/v3/pkg/models"
@@ -354,11 +355,20 @@ func respIsCompressible(stub *models.Mock) bool {
 	return false
 }
 
-func respSpillsOnCompress(stub *models.Mock) bool {
+func answerSpillThresholdFor(ctx context.Context) int64 {
+	if b := integrations.ReplayBudgetFrom(ctx); b != nil {
+		if t := b.SpillThresholdBytes(); t > 0 {
+			return t
+		}
+	}
+	return answerCompressSpillThreshold
+}
+
+func respSpillsOnCompress(ctx context.Context, stub *models.Mock) bool {
 	if !respIsCompressible(stub) {
 		return false
 	}
-	return int64(len(stub.Spec.HTTPResp.Body)) >= answerCompressSpillThreshold
+	return int64(len(stub.Spec.HTTPResp.Body)) >= answerSpillThresholdFor(ctx)
 }
 
 // writeMockResponse streams stub's recorded HTTP/1 response to w without
@@ -395,7 +405,7 @@ func (h *HTTP) writeAnswer(ctx context.Context, w io.Writer, stub *models.Mock, 
 			n, err := w.Write(wire)
 			return int64(n), err != nil, err
 		}
-		if !respSpillsOnCompress(stub) && (rawRespBodyLen(stub) < answerSingleWriteMax || respIsCompressible(stub)) {
+		if !respSpillsOnCompress(ctx, stub) && (rawRespBodyLen(stub) < answerSingleWriteMax || respIsCompressible(stub)) {
 			wire, err := keptAnswers.serve(stub, h.encodeRecordedAnswer)
 			if err != nil {
 				return 0, false, err
@@ -455,7 +465,7 @@ func (h *HTTP) writeAnswer(ctx context.Context, w io.Writer, stub *models.Mock, 
 	// or short write) closes the spill, logs one warning, and falls through to
 	// in-memory compression with a fresh header/digest pass since zero bytes
 	// have gone out on w.
-	if enc != "" && int64(len(bodyBytes)) >= answerCompressSpillThreshold {
+	if enc != "" && int64(len(bodyBytes)) >= answerSpillThresholdFor(ctx) {
 		if spill := h.openAnswerSpill(ctx); spill != nil {
 			sw := &spillErrWriter{w: spill}
 			wd := bodydigest.NewWireDigester(note)

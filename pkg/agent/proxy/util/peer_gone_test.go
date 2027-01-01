@@ -79,3 +79,61 @@ func TestPeerGone(t *testing.T) {
 		t.Fatal("PeerGone asked a closed socket")
 	}
 }
+
+func TestPeerClosedStateDistinguishesHalfCloseFromReset(t *testing.T) {
+	c, s := loopbackPair(t)
+	if gone, half, known := PeerClosedState(s); gone || half || !known {
+		t.Fatalf("open socket: gone=%v half=%v known=%v, want false false true", gone, half, known)
+	}
+
+	// Peer writes payload and half-closes (CloseWrite): socket enters CLOSE_WAIT.
+	payload := []byte("complete request payload")
+	if _, err := c.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		gone, half, known := PeerClosedState(s)
+		if !known {
+			t.Fatal("PeerClosedState could not query half-closed socket")
+		}
+		if gone {
+			if !half {
+				t.Fatal("CloseWrite reported halfClosed=false, want true (CLOSE_WAIT)")
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for CLOSE_WAIT after CloseWrite")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if unread := UnreadBytes(s); unread < int64(len(payload)) {
+		t.Fatalf("UnreadBytes after CloseWrite = %d, want >= %d", unread, len(payload))
+	}
+
+	// Resetting the peer moves out of CLOSE_WAIT (halfClosed=false).
+	c2, s2 := loopbackPair(t)
+	_ = c2.SetLinger(0)
+	_ = c2.Close()
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		gone, half, known := PeerClosedState(s2)
+		if !known {
+			t.Fatal("PeerClosedState could not query reset socket")
+		}
+		if gone {
+			if half {
+				t.Fatal("peer reset reported halfClosed=true, want false")
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for peer reset state")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
