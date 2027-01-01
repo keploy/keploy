@@ -4,6 +4,10 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
+	"math"
+	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -193,4 +197,65 @@ func TestRecordedResponseBytes(t *testing.T) {
 			t.Fatalf("spilled Mongo RecordedResponseBytes = (%d, %v), want (4096, true)", n, ok)
 		}
 	})
+}
+
+// TestMongoAnswerDigestIsOverEachMessageAsMarshaled: a Mongo answer's digest
+// and size are over json.Marshal of each message, in turn, a message Marshal
+// refuses left out, as when the digest hashed what Marshal returned.
+func TestMongoAnswerDigestIsOverEachMessageAsMarshaled(t *testing.T) {
+	msgs := []interface{}{
+		&MongoOpMessage{FlagBits: 2, Sections: []string{`{ "SectionSingle msg": {"cursor":{"firstBatch":[{"a":"<b>&</b>\n\t"}]}} }`, "ünï \x00"}, Checksum: 7},
+		&MongoOpReply{CursorID: -1, NumberReturned: 1, Documents: []string{`{"ok":1.0}`}},
+		nil,
+		map[string]interface{}{"raw": json.RawMessage("{\n  \"x\": [1,\n 2]\n}"), "f": 1.5},
+		func() {},
+		&MongoOpMessage{Sections: []string{strings.Repeat("d", 64<<10)}},
+	}
+	var want []byte
+	m := &Mock{Name: "mongo", Kind: Mongo}
+	for _, msg := range msgs {
+		m.Spec.MongoResponses = append(m.Spec.MongoResponses, MongoResponse{Header: &MongoHeader{Opcode: 2013}, Message: msg})
+		if b, err := json.Marshal(msg); err == nil {
+			want = append(want, b...)
+		}
+	}
+	n, sum := ResponsePayloadDigest(m)
+	if n != int64(len(want)) || sum != sha256.Sum256(want) {
+		t.Fatalf("digest = (%d, %x), want (%d, %x)", n, sum, len(want), sha256.Sum256(want))
+	}
+}
+
+// TestMongoAnswerDigestMakesNoCopyOfTheAnswer: hashing a 1 MiB Mongo answer
+// does not allocate its JSON: Marshal's copy is never made.
+func TestMongoAnswerDigestMakesNoCopyOfTheAnswer(t *testing.T) {
+	const size = 1 << 20
+	m := &Mock{Name: "mongo", Kind: Mongo, Spec: MockSpec{MongoResponses: []MongoResponse{{
+		Header: &MongoHeader{Opcode: 2013}, Message: &MongoOpMessage{Sections: []string{strings.Repeat("d", size)}},
+	}}}}
+	least := uint64(math.MaxUint64)
+	for range 8 {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		ResponsePayloadDigest(m)
+		runtime.ReadMemStats(&after)
+		least = min(least, after.TotalAlloc-before.TotalAlloc)
+	}
+	if least >= size/2 {
+		t.Fatalf("hashing a %d-byte answer allocated %d bytes at least: its JSON was copied", size, least)
+	}
+}
+
+// TestJSONHashWriterLeavesOutNewlines: however Encode splits what it writes,
+// the writer hands it on less its newlines, and takes all of it.
+func TestJSONHashWriterLeavesOutNewlines(t *testing.T) {
+	var got []byte
+	w := jsonHashWriter(func(b []byte) { got = append(got, b...) })
+	for _, p := range []string{`{"a":"b"}`, "\n{", `"c":1}` + "\n"} {
+		if n, err := w.Write([]byte(p)); n != len(p) || err != nil {
+			t.Fatalf("Write(%q) = %d, %v; want %d, nil", p, n, err, len(p))
+		}
+	}
+	if want := `{"a":"b"}{"c":1}`; string(got) != want {
+		t.Fatalf("handed on %q, want %q", got, want)
+	}
 }

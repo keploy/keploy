@@ -1,6 +1,7 @@
 package models
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -147,6 +148,22 @@ func base64DecodedLen(s string) int64 {
 	return int64(n)
 }
 
+// jsonHashWriter hands what a json.Encoder writes, less its newlines, to the
+// digest's writeBytes: that is what json.Marshal returns for each value,
+// hashed with no copy of it made. Compact JSON holds no newline byte, and
+// Encode ends each value with one; a value that fails to encode writes
+// nothing, as Marshal's error skipped it.
+type jsonHashWriter func([]byte)
+
+func (w jsonHashWriter) Write(p []byte) (int, error) {
+	for rest := p; len(rest) > 0; {
+		var line []byte
+		line, rest, _ = bytes.Cut(rest, []byte{'\n'})
+		w(line)
+	}
+	return len(p), nil
+}
+
 // ResponsePayloadDigest computes the recorded response body byte length and
 // SHA-256 digest of m without mutating m or exposing plaintext.
 //
@@ -209,10 +226,9 @@ func ResponsePayloadDigest(m *Mock) (int64, [32]byte) {
 			writeString(ans)
 		}
 	case len(m.Spec.MongoResponses) > 0:
+		enc := json.NewEncoder(jsonHashWriter(writeBytes))
 		for _, resp := range m.Spec.MongoResponses {
-			if b, err := json.Marshal(resp.Message); err == nil {
-				writeBytes(b)
-			}
+			_ = enc.Encode(resp.Message)
 		}
 	case len(m.Spec.MySQLResponses) > 0:
 		for _, resp := range m.Spec.MySQLResponses {

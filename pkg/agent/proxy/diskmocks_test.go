@@ -902,6 +902,32 @@ func TestDiskMocks_HTTP1SpilledResponseServedThroughParser(t *testing.T) {
 	}
 }
 
+// TestFinalizeLetsGoOfTheEncoder: the store's encoder keeps a buffer the size
+// of the largest record it wrote, so once the set is in (Finalize) the store
+// lets go of it and holds nothing of a 16 MiB record it wrote to its file. A
+// mock added after that is a stream of its own, and every mock, before and
+// after, reads as a new decoder reads it.
+func TestFinalizeLetsGoOfTheEncoder(t *testing.T) {
+	big := bigMockAt("big", time.Unix(1_700_000_000, 0).UTC(), 16<<20)
+	small := mysqlExecMock("small", 1_700_000_001, int64(7))
+	late := mysqlExecMock("late", 1_700_000_002, map[string]interface{}{"k": "v"})
+	baseline := heapInUse()
+	d := newStoreWith(t, 0, big, small)
+	defer func() { _ = d.Close() }()
+	if grown := int64(heapInUse()) - int64(baseline); grown > 4<<20 {
+		t.Fatalf("the store holds %d bytes once its set is in, want no buffer the size of its 16 MiB record", grown)
+	}
+	if d.records.enc != nil || d.records.seenTypes != nil {
+		t.Fatal("the store keeps its encoder once its set is in")
+	}
+	sameAsFresh(t, d, []*models.Mock{big, small}, "before a late mock")
+	if err := d.Add(late); err != nil {
+		t.Fatal(err)
+	}
+	d.Finalize()
+	sameAsFresh(t, d, []*models.Mock{late, small, big}, "after a late mock")
+}
+
 func TestDiskMocks_UnfilteredReadThroughNotSpilled(t *testing.T) {
 	ts := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
 	pad := strings.Repeat("r", 16<<10)

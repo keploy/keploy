@@ -53,11 +53,12 @@ import (
 type gobRecords struct {
 	// Writer side; the store's mu guards it.
 	enc       *gob.Encoder
-	encBuf    bytes.Buffer
+	out       recordBuf
 	lessons   []lesson
 	seenTypes map[reflect.Type]struct{}
 	// freshFrom is the offset from which every record is a gob stream of its
-	// own: math.MaxInt64 until an encode fails.
+	// own: math.MaxInt64 until an encode fails or the store lets go of its
+	// encoder (release).
 	freshFrom int64
 
 	// Reader side.
@@ -65,6 +66,19 @@ type gobRecords struct {
 	free    []*keptDecoder
 	built   atomic.Int64 // gob decoders made (DecodersBuilt)
 	encodes atomic.Int64 // encodeOnce calls made (Encodes)
+}
+
+// recordBuf takes what the store's encoder writes for one value, into a
+// slice of that value's own, which encodeOnce hands over and forgets. The
+// encoder writes a record that carries no definition in one Write, so the
+// slice is made once, at the record's size, and is the copy the store keeps:
+// no buffer of the store's grows to its largest record and stays that size.
+type recordBuf struct{ b []byte }
+
+// Write appends p, which the encoder reuses once Write returns.
+func (w *recordBuf) Write(p []byte) (int, error) {
+	w.b = append(w.b, p...)
+	return len(p), nil
 }
 
 // lesson locates a record as first written: the type definitions it sent
@@ -277,7 +291,7 @@ func gobReadUint(b []byte) (uint64, []byte, bool) {
 func (g *gobRecords) encodeLocked(v any, resp bool, offset int64, store func([]byte) (int64, int, error)) ([]byte, error) {
 	if g.freshFrom == math.MaxInt64 {
 		if g.enc == nil {
-			g.enc = gob.NewEncoder(&g.encBuf)
+			g.enc = gob.NewEncoder(&g.out)
 			g.seenTypes = make(map[reflect.Type]struct{})
 		}
 		var pending []reflect.Type
@@ -299,7 +313,7 @@ func (g *gobRecords) encodeLocked(v any, resp bool, offset int64, store func([]b
 				}
 				off, n, storeErr := store(first)
 				if storeErr != nil {
-					g.freshFrom, g.enc, g.seenTypes = offset, nil, nil
+					g.release(offset)
 					return nil, storeErr
 				}
 				g.lessons = append(g.lessons, lesson{off: off, n: n, resp: resp})
@@ -307,7 +321,7 @@ func (g *gobRecords) encodeLocked(v any, resp bool, offset int64, store func([]b
 			}
 		}
 		// The encoder may have sent a definition no lesson holds.
-		g.freshFrom, g.enc, g.seenTypes = offset, nil, nil
+		g.release(offset)
 	}
 	var buf bytes.Buffer
 	if err := gob.NewEncoder(&buf).Encode(v); err != nil {
@@ -316,14 +330,29 @@ func (g *gobRecords) encodeLocked(v any, resp bool, offset int64, store func([]b
 	return buf.Bytes(), nil
 }
 
-// encodeOnce returns v as the store's encoder writes it next.
+// encodeOnce returns v as the store's encoder writes it next, in a slice of
+// its own (recordBuf).
 func (g *gobRecords) encodeOnce(v any) ([]byte, error) {
 	g.encodes.Add(1)
-	g.encBuf.Reset()
-	if err := g.enc.Encode(v); err != nil {
+	err := g.enc.Encode(v)
+	b := g.out.b
+	g.out.b = nil
+	if err != nil {
 		return nil, err
 	}
-	return bytes.Clone(g.encBuf.Bytes()), nil
+	return b, nil
+}
+
+// release drops the writer side once the stream cannot go on (a failed
+// encode or store) or the store takes no more records (DiskMocks.Finalize):
+// the encoder keeps a buffer the size of the largest record it wrote for as
+// long as it lives. A record written from offset on is a gob stream of its
+// own (freshFrom), which a new decoder reads. Caller holds the store's mu.
+func (g *gobRecords) release(offset int64) {
+	if g.enc == nil {
+		return
+	}
+	g.freshFrom, g.enc, g.seenTypes = offset, nil, nil
 }
 
 // decodeRecord decodes the record rec stored at off into a new T.

@@ -631,11 +631,13 @@ func (d *DiskMocks) bytesAt(off int64, n int) ([]byte, error) {
 // (models.IsAnswerPlaced, held so by
 // models.TestPlaceOfIsTheAnswerForAMockPlacedAtItsAnswer), so its place is
 // its request time, and a sort of those two by place would order them
-// alike. Idempotent.
+// alike. Every caller finalizes once the set is in, so it also lets go of the
+// encoder the records were written with (gobRecords.release). Idempotent.
 func (d *DiskMocks) Finalize() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	_ = d.finalizeLocked()
+	d.records.release(d.offset)
 }
 
 // finalizeLocked flushes buffered disk writes and sorts/finalizes all indexes.

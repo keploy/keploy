@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/render"
@@ -182,6 +183,37 @@ func (a *Agent) CloseActiveTestWindow(w http.ResponseWriter, r *http.Request) {
 	render.JSON(w, r, map[string]string{"status": "ok"})
 }
 
+// zstdDecoders keeps /storemocks zstd decoders between requests. A decoder
+// allocates its window (models.MockStreamZstdWindow plus a block, 9 MiB) on a
+// stream's first block and keeps it across Reset, so one made per request
+// allocated that much for every batch of a set. The pool drops an idle one at
+// its second GC after the upload.
+var zstdDecoders sync.Pool
+
+// zstdBody reads a request body through a decoder from zstdDecoders, which
+// Close puts back.
+type zstdBody struct{ d *zstd.Decoder }
+
+// Read reads the decoded stream; after Close the decoder is another
+// request's, so a read is an error.
+func (b *zstdBody) Read(p []byte) (int, error) {
+	if b.d == nil {
+		return 0, io.ErrClosedPipe
+	}
+	return b.d.Read(p)
+}
+
+// Close puts the decoder back, holding no part of the request; it does not
+// close the request body.
+func (b *zstdBody) Close() error {
+	if b.d != nil {
+		_ = b.d.Reset(nil) // let go of the request it read
+		zstdDecoders.Put(b.d)
+		b.d = nil
+	}
+	return nil
+}
+
 // storeMocksBody is a /storemocks body with its Content-Encoding undone: the
 // body itself when there is none, a streaming zstd reader for "zstd". Any other
 // encoding is an error, since reading it as gob would only fail later and less
@@ -191,13 +223,20 @@ func storeMocksBody(r *http.Request) (io.ReadCloser, error) {
 	case "", "identity":
 		return io.NopCloser(r.Body), nil
 	case models.MockStreamEncodingZstd:
-		zr, err := zstd.NewReader(r.Body,
-			zstd.WithDecoderConcurrency(1),
-			zstd.WithDecoderMaxWindow(models.MockStreamZstdWindow))
-		if err != nil {
+		zr, _ := zstdDecoders.Get().(*zstd.Decoder)
+		if zr == nil {
+			var err error
+			zr, err = zstd.NewReader(nil,
+				zstd.WithDecoderConcurrency(1),
+				zstd.WithDecoderMaxWindow(models.MockStreamZstdWindow))
+			if err != nil {
+				return nil, fmt.Errorf("storemocks: start the zstd decoder: %w", err)
+			}
+		}
+		if err := zr.Reset(r.Body); err != nil {
 			return nil, fmt.Errorf("storemocks: start the zstd decoder: %w", err)
 		}
-		return zr.IOReadCloser(), nil
+		return &zstdBody{d: zr}, nil
 	default:
 		return nil, fmt.Errorf("storemocks: unsupported Content-Encoding %q; this agent accepts %q or none", enc, models.MockStreamEncodingZstd)
 	}

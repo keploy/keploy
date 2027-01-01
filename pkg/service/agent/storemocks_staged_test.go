@@ -9,7 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"go.keploy.io/server/v3/config"
+	proxyPkg "go.keploy.io/server/v3/pkg/agent/proxy"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
 )
 
 func encodeBatch(t *testing.T, seq int, mocks []*models.Mock) (models.MockBatchHeader, *gob.Decoder) {
@@ -413,4 +416,306 @@ func TestStoreMocksStaged_SpillsUnfilteredToDiskAndSetsWindowSensitive(t *testin
 	if err != nil || len(got) != 1 || got[0].Name != "cfg-05" {
 		t.Fatalf("unfilteredDisk.LoadByNames(cfg-05) = (%v, %v), want 1 mock", got, err)
 	}
+}
+
+// A replay that keeps the app and the agent alive across test sets uploads
+// each set's mocks to the same agent. Once the next set's upload begins, the
+// set the agent served has ended (the replay has read its consumed mocks), and
+// whichever way the upload comes, the agent releases what it built of the set
+// that answers no call: the proxy's per-test tier and parser state
+// (Proxy.ReleaseSetMocks), and what its stored mocks decoded (the start-up
+// band cache). A batched upload leaves the set's stored mocks published until
+// it commits, so one refused part way leaves them intact; the next set still
+// uploads, stages and serves after the release.
+func TestAnUploadReleasesTheServedSetsMocks(t *testing.T) {
+	prevHooks := ActiveHooks
+	ActiveHooks = &captureHook{}
+	t.Cleanup(func() { ActiveHooks = prevHooks })
+
+	// One set: start-up and read-through mocks (served by the start-up tier
+	// and the read-through store) and two per-test mocks for each of its
+	// tests.
+	const startupCount, rtCount, tests = 600, 1200, 20
+	set := func(n int, base time.Time) []*models.Mock {
+		var mocks []*models.Mock
+		for i := 0; i < startupCount; i++ {
+			mocks = append(mocks, makeSyntheticStartupMongo(n*100000+i, 4096, base.Add(-10*time.Minute+time.Duration(i)*time.Millisecond)))
+		}
+		for i := 0; i < rtCount; i++ {
+			mocks = append(mocks, makeSyntheticMongoRT(n*100000+i, 8192, base.Add(-5*time.Minute+time.Duration(i)*time.Millisecond)))
+		}
+		for k := 0; k < tests; k++ {
+			for j := 0; j < 2; j++ {
+				mocks = append(mocks, makeSyntheticPerTestMongo(n*1000+k, j, base.Add(time.Duration(k)*10*time.Second+time.Duration(j)*10*time.Millisecond)))
+			}
+		}
+		return mocks
+	}
+	batched := func(t *testing.T, a *Agent, mocks []*models.Mock) {
+		ctx := context.Background()
+		id, err := a.BeginStoreMocks(ctx, models.StoreMocksBeginReq{FilteredCount: len(mocks)})
+		if err != nil {
+			t.Fatalf("BeginStoreMocks: %v", err)
+		}
+		for seq, i := 0, 0; i < len(mocks); seq, i = seq+1, i+200 {
+			hdr, dec := encodeBatch(t, seq, mocks[i:min(i+200, len(mocks))])
+			if _, err := a.StoreMocksBatch(ctx, id, seq, hdr, dec); err != nil {
+				t.Fatalf("StoreMocksBatch(%d): %v", seq, err)
+			}
+		}
+		if err := a.CommitStoreMocks(ctx, id); err != nil {
+			t.Fatalf("CommitStoreMocks: %v", err)
+		}
+	}
+	for _, path := range []struct {
+		name string
+		// upload stores a set's mocks the path's way.
+		upload func(t *testing.T, a *Agent, mocks []*models.Mock)
+		// begin starts the next set's upload: an empty one for the paths
+		// that take a set in one call.
+		begin func(t *testing.T, a *Agent)
+		// keepsStored: the served set's stored mocks stay published when the
+		// next upload begins (the batched path, until its commit).
+		keepsStored bool
+	}{
+		{
+			name:   "batched",
+			upload: batched,
+			begin: func(t *testing.T, a *Agent) {
+				if _, err := a.BeginStoreMocks(context.Background(), models.StoreMocksBeginReq{FilteredCount: 1}); err != nil {
+					t.Fatalf("BeginStoreMocks: %v", err)
+				}
+			},
+			keepsStored: true,
+		},
+		{
+			name: "stream",
+			upload: func(t *testing.T, a *Agent, mocks []*models.Mock) {
+				streamMocksViaPipe(t, a, len(mocks), 0, func(i int) *models.Mock { return mocks[i] }, func(int) *models.Mock { return nil })
+			},
+			begin: func(t *testing.T, a *Agent) {
+				streamMocksViaPipe(t, a, 0, 0, nil, nil)
+			},
+		},
+		{
+			name: "whole",
+			upload: func(t *testing.T, a *Agent, mocks []*models.Mock) {
+				if err := a.StoreMocks(context.Background(), mocks, nil); err != nil {
+					t.Fatalf("StoreMocks: %v", err)
+				}
+			},
+			begin: func(t *testing.T, a *Agent) {
+				if err := a.StoreMocks(context.Background(), nil, nil); err != nil {
+					t.Fatalf("StoreMocks: %v", err)
+				}
+			},
+		},
+	} {
+		t.Run(path.name, func(t *testing.T) {
+			ctx := context.Background()
+			cfg := &config.Config{Agent: config.Agent{Mode: models.MODE_TEST}, Test: config.Test{StrictMockWindow: true}}
+			p := &releaseCountingProxy{Proxy: proxyPkg.New(zap.NewNop(), nil, cfg)}
+			if err := p.Record(ctx, make(chan *models.Mock, 1), models.OutgoingOptions{}); err != nil {
+				t.Fatalf("proxy.Record init: %v", err)
+			}
+			a := &Agent{logger: zap.NewNop(), Proxy: p, config: cfg}
+			t.Cleanup(func() { a.finalizeClientMocks(ctx, &ClientMockStorage{}) })
+			serve := func(base time.Time) {
+				if err := a.UpdateMockParams(ctx, models.MockFilterParams{
+					AfterTime: models.BaseTime, BeforeTime: base.Add(2 * time.Hour), FirstRecordedTestStart: base, StrictMockWindow: true,
+				}); err != nil {
+					t.Fatalf("BaseTime UpdateMockParams: %v", err)
+				}
+				for k := 0; k < tests; k++ {
+					start := base.Add(time.Duration(k) * 10 * time.Second)
+					if err := a.UpdateMockParams(ctx, models.MockFilterParams{AfterTime: start, BeforeTime: start.Add(5 * time.Second), StrictMockWindow: true}); err != nil {
+						t.Fatalf("UpdateMockParams for test %d: %v", k, err)
+					}
+				}
+				// The set's end: the replay reads what it consumed.
+				if _, err := p.GetConsumedMocks(ctx); err != nil {
+					t.Fatalf("GetConsumedMocks: %v", err)
+				}
+			}
+
+			baseA := time.Date(2026, 12, 8, 5, 0, 0, 0, time.UTC)
+			path.upload(t, a, set(0, baseA))
+			serve(baseA)
+			storedA := loadStorage(t, a)
+			// The served set's stored mocks cache their startup band once read.
+			far := baseA.Add(24 * time.Hour)
+			var cached int64
+			if storedA.diskMocks != nil {
+				if _, err := storedA.diskMocks.LoadBefore(far); err != nil {
+					t.Fatal(err)
+				}
+				cached = storedA.diskMocks.BeforeDecodes()
+			}
+
+			released := p.released
+			// The release comes before the next set's storage is published
+			// (the stream and whole paths commit as they end).
+			p.onRelease = func() {
+				if st := loadStorage(t, a); st != storedA {
+					t.Error("the served set was released after the next set's storage was published")
+				}
+			}
+			path.begin(t, a)
+			p.onRelease = nil
+			if p.released != released+1 {
+				t.Fatalf("the next set's upload began with %d releases of the served set, want 1", p.released-released)
+			}
+			if path.keepsStored {
+				if st := loadStorage(t, a); st != storedA {
+					t.Fatal("the served set's stored mocks were unpublished as the upload began: an upload refused part way would leave none")
+				}
+				// They no longer cache their startup band: the next read
+				// decodes it again.
+				if _, err := storedA.diskMocks.LoadBefore(far); err != nil {
+					t.Fatal(err)
+				}
+				if storedA.diskMocks.BeforeDecodes() == cached {
+					t.Fatal("the served set's stored mocks still cache their startup band")
+				}
+			}
+
+			// The next set still uploads, stages and serves.
+			baseB := baseA.Add(3 * time.Hour)
+			path.upload(t, a, set(1, baseB))
+			serve(baseB)
+		})
+	}
+}
+
+// An upload that begins and is aborted leaves the served set's corpus
+// published, and the set goes on being served. The upload's start released
+// only the per-test tier and what the parsers built, so the next test keeps
+// the start-up and session tiers as before (a retained staging).
+func TestAnAbortedUploadLeavesTheServedSetServed(t *testing.T) {
+	prevHooks := ActiveHooks
+	ActiveHooks = &captureHook{}
+	t.Cleanup(func() { ActiveHooks = prevHooks })
+	ctx := context.Background()
+	cfg := &config.Config{Agent: config.Agent{Mode: models.MODE_TEST}, Test: config.Test{StrictMockWindow: true}}
+	p := proxyPkg.New(zap.NewNop(), nil, cfg)
+	if err := p.Record(ctx, make(chan *models.Mock, 1), models.OutgoingOptions{}); err != nil {
+		t.Fatalf("proxy.Record init: %v", err)
+	}
+	a := &Agent{logger: zap.NewNop(), Proxy: p, config: cfg}
+	t.Cleanup(func() { a.finalizeClientMocks(ctx, &ClientMockStorage{}) })
+
+	base := time.Date(2026, 12, 9, 5, 0, 0, 0, time.UTC)
+	const startup, tests = 20, 4
+	streamMocksViaPipe(t, a, startup+2*tests, 0,
+		func(i int) *models.Mock {
+			if i < startup {
+				return makeSyntheticStartupMongo(i, 256, base.Add(-10*time.Minute+time.Duration(i)*time.Millisecond))
+			}
+			k, j := (i-startup)/2, (i-startup)%2
+			return makeSyntheticPerTestMongo(k, j, base.Add(time.Duration(k)*10*time.Second+time.Duration(j)*10*time.Millisecond))
+		}, func(int) *models.Mock { return nil })
+	window := func(k int) {
+		t.Helper()
+		start := base.Add(time.Duration(k) * 10 * time.Second)
+		if err := a.UpdateMockParams(ctx, models.MockFilterParams{AfterTime: start, BeforeTime: start.Add(5 * time.Second), StrictMockWindow: true}); err != nil {
+			t.Fatalf("UpdateMockParams for test %d: %v", k, err)
+		}
+	}
+	retainHits := func() int64 {
+		t.Helper()
+		v, _ := a.clientMocks.Load(uint64(0))
+		st, _ := v.(*ClientMockStorage)
+		if st == nil || st.metrics == nil {
+			t.Fatal("no active storage with residency metrics")
+		}
+		st.metrics.mu.Lock()
+		defer st.metrics.mu.Unlock()
+		return st.metrics.retainHits
+	}
+	if err := a.UpdateMockParams(ctx, models.MockFilterParams{
+		AfterTime: models.BaseTime, BeforeTime: base.Add(2 * time.Hour), FirstRecordedTestStart: base, StrictMockWindow: true,
+	}); err != nil {
+		t.Fatalf("BaseTime UpdateMockParams: %v", err)
+	}
+	window(0)
+	window(1)
+	before := retainHits()
+	window(2)
+	if retainHits() == before {
+		t.Fatal("a test's staging after the set's first is not retained: the test does not reach the case")
+	}
+
+	abortID, err := a.BeginStoreMocks(ctx, models.StoreMocksBeginReq{FilteredCount: 1})
+	if err != nil {
+		t.Fatalf("BeginStoreMocks: %v", err)
+	}
+	if err := a.AbortStoreMocks(ctx, abortID); err != nil {
+		t.Fatalf("AbortStoreMocks: %v", err)
+	}
+	// The release kept what answers calls, so the set's next test retains
+	// those tiers as before the upload began.
+	before = retainHits()
+	window(3)
+	if retainHits() == before {
+		t.Fatal("after an aborted upload the next test's staging did not retain the tiers the release kept")
+	}
+}
+
+// What the served set's stored mocks decoded goes at the release too, not
+// when the next set's upload commits: the decoded snapshot of its unfiltered
+// mocks (decodedUnfiltered) and both stores' caches (their start-up band), each
+// decoded again when read.
+func TestReleaseServedSetDropsWhatTheStoredMocksDecoded(t *testing.T) {
+	base := time.Date(2026, 12, 8, 5, 0, 0, 0, time.UTC)
+	store := func() *proxyPkg.DiskMocks {
+		t.Helper()
+		d, err := proxyPkg.NewDiskMocks(zap.NewNop())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = d.Close() })
+		if err := d.Add(makeSyntheticStartupMongo(1, 256, base.Add(-time.Minute))); err != nil {
+			t.Fatal(err)
+		}
+		d.Finalize()
+		if _, err := d.LoadBefore(base); err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	a := &Agent{logger: zap.NewNop()}
+	ps := &ClientMockStorage{diskMocks: store(), unfilteredDisk: store(), decodedUnf: []*models.Mock{{Name: "cfg"}}}
+	a.clientMocks.Store(uint64(0), ps)
+	decodes := []int64{ps.diskMocks.BeforeDecodes(), ps.unfilteredDisk.BeforeDecodes()}
+	a.releaseServedSet()
+	ps.decodedUnfMu.Lock()
+	snapshot := ps.decodedUnf
+	ps.decodedUnfMu.Unlock()
+	if snapshot != nil {
+		t.Fatalf("the served set's decoded unfiltered snapshot (%d mocks) outlives the release", len(snapshot))
+	}
+	for i, d := range []*proxyPkg.DiskMocks{ps.diskMocks, ps.unfilteredDisk} {
+		if _, err := d.LoadBefore(base); err != nil {
+			t.Fatal(err)
+		}
+		if d.BeforeDecodes() == decodes[i] {
+			t.Errorf("store %d still caches its start-up band after the release", i)
+		}
+	}
+}
+
+// releaseCountingProxy is the proxy, counting the releases the agent asks of
+// it (coreAgent.SetMocksReleaser).
+type releaseCountingProxy struct {
+	*proxyPkg.Proxy
+	released  int
+	onRelease func()
+}
+
+func (p *releaseCountingProxy) ReleaseSetMocks() {
+	p.released++
+	if p.onRelease != nil {
+		p.onRelease()
+	}
+	p.Proxy.ReleaseSetMocks()
 }
