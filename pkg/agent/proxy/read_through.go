@@ -24,6 +24,14 @@ const maxReadThroughMemoEntries = 4 * models.DefaultReadThroughMaxEntries
 // retain unbounded heap in readThroughMemo.
 const maxReadThroughMemoBytes = models.DefaultReadThroughMaxBytes
 
+// maxReadThroughRetainedDigests bounds the digest-only side table that keeps
+// conflict detection alive for byte-cap-evicted keys. A canonical read-through
+// key is a 64-char SHA-256 hex string and its response digest another 64-char
+// hex string, so an entry is a few hundred bytes of string plus map overhead
+// and no mock payload: at the bound the table stays around 1 MiB, far below
+// the byte budget it is deliberately not charged against.
+const maxReadThroughRetainedDigests = models.DefaultReadThroughMaxEntries
+
 // readThroughStaged carries a validated read-through mock along with its
 // precomputed canonical key and response digest so setMocksWithWindowLocked
 // never recomputes ReadThroughKey or ReadThroughResponseDigest under
@@ -218,24 +226,149 @@ type readThroughStore struct {
 	byKey      map[string]*models.Mock
 	byName     map[string]*models.Mock
 	respDigest map[string]string
-	conflicted map[string]struct{}
-	order      []*models.Mock
-	warnedCap  bool
-	memo       readThroughMemo
+	// evictedDigest retains only the response digest of keys evicted by the
+	// byte cap, so re-staging an evicted key with a different response is
+	// still detected as a conflict. It holds no payload, is not charged
+	// against the byte cap, and is FIFO-bounded to
+	// maxReadThroughRetainedDigests entries by evictedOrder/evictedHead.
+	// Entries for keys that were re-staged are harmless duplicates of the
+	// live respDigest entry (the live path wins) and are recycled FIFO.
+	evictedDigest map[string]string
+	evictedOrder  []string
+	evictedHead   int
+	conflicted    map[string]struct{}
+	order         []*models.Mock
+	orderKeys     []string
+	bytes         int64
+	warnedCap     bool
+	warnedByte    bool
+	memo          readThroughMemo
 }
 
 func (s *readThroughStore) clearTables() {
 	s.byKey = nil
 	s.byName = nil
 	s.respDigest = nil
+	s.evictedDigest = nil
+	s.evictedOrder = nil
+	s.evictedHead = 0
 	s.conflicted = nil
 	s.order = nil
+	s.orderKeys = nil
+	s.bytes = 0
 	s.warnedCap = false
+	s.warnedByte = false
 }
 
 func (s *readThroughStore) clear() {
 	s.clearTables()
 	s.memo.clear()
+}
+
+// removeOrderLocked removes mk from the FIFO order and its parallel key slice
+// while preserving the insertion order of the remaining entries.
+func (s *readThroughStore) removeOrderLocked(mk *models.Mock) bool {
+	for i, m := range s.order {
+		if m != mk {
+			continue
+		}
+		copy(s.order[i:], s.order[i+1:])
+		last := len(s.order) - 1
+		s.order[last] = nil
+		s.order = s.order[:last]
+		if i < len(s.orderKeys) {
+			copy(s.orderKeys[i:], s.orderKeys[i+1:])
+			s.orderKeys = s.orderKeys[:len(s.orderKeys)-1]
+		}
+		return true
+	}
+	return false
+}
+
+// evictOldestLocked drops the oldest entry from every index, subtracts its
+// estimated bytes, and releases its memo anchor so the payload can be GC'd.
+func (s *readThroughStore) evictOldestLocked() bool {
+	if len(s.order) == 0 {
+		return false
+	}
+	oldest := s.order[0]
+	key := ""
+	if len(s.orderKeys) > 0 {
+		key = s.orderKeys[0]
+	}
+	copy(s.order[0:], s.order[1:])
+	last := len(s.order) - 1
+	s.order[last] = nil
+	s.order = s.order[:last]
+	if len(s.orderKeys) > 0 {
+		copy(s.orderKeys[0:], s.orderKeys[1:])
+		s.orderKeys = s.orderKeys[:len(s.orderKeys)-1]
+	}
+	if oldest == nil {
+		return true
+	}
+	if key != "" && s.byKey[key] == oldest {
+		delete(s.byKey, key)
+		if digest, ok := s.respDigest[key]; ok {
+			delete(s.respDigest, key)
+			// Keep the digest so a later restage of this key can still be
+			// recognized as a conflicting response. The digest alone is tiny
+			// and payload-free, so it is retained outside the byte budget.
+			s.retainDigestLocked(key, digest)
+		}
+	}
+	if oldest.Name != "" && s.byName[oldest.Name] == oldest {
+		delete(s.byName, oldest.Name)
+	}
+	s.bytes -= estimateReadThroughMockBytes(oldest)
+	if s.bytes < 0 {
+		s.bytes = 0
+	}
+	s.memo.evict(oldest)
+	return true
+}
+
+// retainDigestLocked remembers key's response digest after its payload was
+// evicted. evictedDigest is bounded to maxReadThroughRetainedDigests entries
+// with FIFO eviction so a long, high-cardinality recording cannot grow it
+// without limit; an entry is a key string, a 64-char digest and map overhead,
+// never a mock payload. Once an entry is FIFO-recycled, conflict detection for
+// that key lapses, which is the deliberate bounded-memory trade-off.
+func (s *readThroughStore) retainDigestLocked(key, digest string) {
+	if key == "" || digest == "" {
+		return
+	}
+	if s.evictedDigest == nil {
+		s.evictedDigest = make(map[string]string, 32)
+	}
+	if _, exists := s.evictedDigest[key]; !exists {
+		s.evictedOrder = append(s.evictedOrder, key)
+	}
+	s.evictedDigest[key] = digest
+	for len(s.evictedDigest) > maxReadThroughRetainedDigests && s.evictedHead < len(s.evictedOrder) {
+		oldest := s.evictedOrder[s.evictedHead]
+		s.evictedOrder[s.evictedHead] = ""
+		s.evictedHead++
+		delete(s.evictedDigest, oldest)
+	}
+	if s.evictedHead >= 64 && s.evictedHead*2 >= len(s.evictedOrder) {
+		rem := len(s.evictedOrder) - s.evictedHead
+		copy(s.evictedOrder, s.evictedOrder[s.evictedHead:])
+		clear(s.evictedOrder[rem:])
+		s.evictedOrder = s.evictedOrder[:rem]
+		s.evictedHead = 0
+	}
+}
+
+func (s *readThroughStore) debugLogLocked(logger *zap.Logger) {
+	if logger == nil {
+		return
+	}
+	logger.Debug("mockmanager: session read-through store size",
+		zap.Int("entries", len(s.order)),
+		zap.Int64("bytes", s.bytes),
+		zap.Int("max_entries", models.DefaultReadThroughMaxEntries),
+		zap.Int64("max_bytes", models.DefaultReadThroughMaxBytes))
 }
 
 func (s *readThroughStore) upsertKey(mk *models.Mock, key string, capEntries int, logger *zap.Logger) {
@@ -267,8 +400,15 @@ func (s *readThroughStore) upsertKeyWithDigest(mk *models.Mock, key, digest stri
 			// closed by evicting the key and blocking it from returning.
 			delete(s.byKey, key)
 			delete(s.respDigest, key)
+			delete(s.evictedDigest, key)
 			if existing != nil && existing.Name != "" {
 				delete(s.byName, existing.Name)
+			}
+			if existing != nil && s.removeOrderLocked(existing) {
+				s.bytes -= estimateReadThroughMockBytes(existing)
+				if s.bytes < 0 {
+					s.bytes = 0
+				}
 			}
 			s.memo.evict(existing)
 			s.conflicted[key] = struct{}{}
@@ -282,8 +422,38 @@ func (s *readThroughStore) upsertKeyWithDigest(mk *models.Mock, key, digest stri
 		}
 		return
 	}
+	if prev, wasEvicted := s.evictedDigest[key]; wasEvicted && prev != digest {
+		// The only recorded response for this key was evicted under the byte
+		// cap; re-staging the same key with a different response is still a
+		// conflict, so fail closed exactly as if it were still resident.
+		delete(s.evictedDigest, key)
+		s.conflicted[key] = struct{}{}
+		if logger != nil {
+			logger.Warn("mockmanager: conflicting read-through responses detected for the same canonical key; disabling key fail-closed",
+				zap.String("kind", string(mk.Kind)),
+				zap.String("conflictingMock", mk.Name),
+				zap.Bool("existingEvicted", true),
+				zap.String("next_step", "separate distinct servers onto distinct ports/databases or record dedicated per-test mocks for mutable responses"))
+		}
+		return
+	}
 	if capEntries <= 0 {
 		capEntries = models.DefaultReadThroughMaxEntries
+	}
+	sz := estimateReadThroughMockBytes(mk)
+	if sz > models.DefaultReadThroughMaxBytes {
+		if !s.warnedByte && logger != nil {
+			s.warnedByte = true
+			logger.Warn("mockmanager: read-through mock exceeds session store byte cap; refusing to stage",
+				zap.String("mockName", mk.Name),
+				zap.Int64("bytes", sz),
+				zap.Int64("max_bytes", models.DefaultReadThroughMaxBytes),
+				zap.String("next_step", "reduce the response size or split recording duration if more distinct read-through payloads must be retained per session"))
+		}
+		return
+	}
+	for s.bytes+sz > models.DefaultReadThroughMaxBytes && len(s.order) > 0 {
+		s.evictOldestLocked()
 	}
 	if len(s.order) >= capEntries {
 		if !s.warnedCap && logger != nil {
@@ -295,12 +465,17 @@ func (s *readThroughStore) upsertKeyWithDigest(mk *models.Mock, key, digest stri
 		}
 		return
 	}
+	if s.bytes+sz > models.DefaultReadThroughMaxBytes {
+		return
+	}
 	s.byKey[key] = mk
 	s.respDigest[key] = digest
 	if mk.Name != "" {
 		s.byName[mk.Name] = mk
 	}
 	s.order = append(s.order, mk)
+	s.orderKeys = append(s.orderKeys, key)
+	s.bytes += sz
 }
 
 // estimateReadThroughMockBytes returns a fast, allocation-free estimate of the

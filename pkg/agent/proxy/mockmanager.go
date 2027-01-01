@@ -3270,6 +3270,7 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 		m.readThrough.upsertKeyWithDigest(rt.mock, rt.key, rt.digest, models.DefaultReadThroughMaxEntries, m.logger)
 		outgoingKinds[rt.mock.Kind] = struct{}{}
 	}
+	m.readThrough.debugLogLocked(m.logger)
 	m.treesMu.Unlock()
 	if endedBootPhase && m.exactView() == nil {
 		// Written by signalWindowChange, once swapMu is released.
