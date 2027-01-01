@@ -530,59 +530,6 @@ func (s *contract) GenerateFromTests(ctx context.Context) error {
 	return nil
 }
 
-func (s *contract) DownloadTests(_ string) error {
-
-	targetPath := "./Download/Tests"
-	if err := yaml.CreateDir(targetPath, s.logger); err != nil {
-		utils.LogError(s.logger, err, "failed to create directory", zap.String("directory", targetPath))
-		return err
-	}
-
-	cprFolder, err := filepath.Abs("../VirtualCPR")
-	if err != nil {
-		utils.LogError(s.logger, err, "failed to get absolute path", zap.String("path", "../VirtualCPR"))
-		return err
-	}
-
-	// Loop through the services in the mappings in the config file
-	for service := range s.config.Contract.Mappings.ServicesMapping {
-		if err := oneFolderName("a service in the contract's mappings", service); err != nil {
-			utils.LogError(s.logger, err, "failed to download the service's tests")
-			return err
-		}
-		// Fetch the tests of those services from virtual cpr. Everything is
-		// read inside the service's checkout (yaml.CopyDir).
-		checkout := filepath.Join(cprFolder, service)
-		testsPath := filepath.Join(checkout, "keploy", "schema", "tests")
-		// Copy this dir to the target path
-		serviceFolder := filepath.Join(targetPath, service)
-		if err := yaml.CopyDir(checkout, testsPath, targetPath, serviceFolder, false, s.logger); err != nil {
-			utils.LogError(s.logger, err, "failed to copy directory", zap.String("directory", testsPath))
-			return err
-		}
-		s.logger.Info("Service's tests (contracts) downloaded", zap.String("service", service))
-		// Copy the Keploy version (HTTP) tests
-		keployTestsPath := filepath.Join(cprFolder, service, "keploy")
-		// The service's test sets: a folder, or a link to one (setDirs).
-		testSetIDs, err := setDirs(keployTestsPath, namedLikeATestSet)
-		if err != nil {
-			utils.LogError(s.logger, err, "failed to list directory", zap.String("directory", keployTestsPath))
-			return err
-		}
-		for _, testSetID := range testSetIDs {
-			// Copy the directory to the target path
-			if err := yaml.CopyDir(checkout, filepath.Join(keployTestsPath, testSetID, "tests"), targetPath, filepath.Join(serviceFolder, "schema", testSetID), false, s.logger); err != nil {
-				utils.LogError(s.logger, err, "failed to copy directory", zap.String("directory", filepath.Join(keployTestsPath, testSetID, "tests")))
-				return err
-			}
-			s.logger.Info("Service's HTTP tests downloaded", zap.String("service", service), zap.String("tests", testSetID))
-
-		}
-
-	}
-	return nil
-}
-
 // DownloadMocks downloads the mocks for a specific service and stores them in the target path.
 // The mocks are extracted from the VirtualCPR folder and saved in the "Download/Mocks" directory.
 func (s *contract) DownloadMocks(ctx context.Context, _ string) error {
@@ -685,7 +632,7 @@ func (s *contract) DownloadMocks(ctx context.Context, _ string) error {
 
 func (s *contract) Download(ctx context.Context, checkConfig bool) error {
 	if s.config.Contract.Driven == models.ProviderMode.String() {
-		return s.downloadExpectations(ctx)
+		return s.DownloadTests(ctx)
 	}
 	if checkConfig && checkConfigFile(s.config.Contract.Mappings.ServicesMapping) != nil {
 		utils.LogError(s.logger, fmt.Errorf("unable to find services mappings in the config file"), "Unable to find services mappings in the config file")

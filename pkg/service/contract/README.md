@@ -67,12 +67,37 @@ file in it using a path relative to the role directory.
 ## Interpret the result
 
 Each consumer method, path, and response status needs a compatible provider
-operation. Keploy compares path and query parameters, request bodies, and
-response fields, including nested objects and array items. It permits extra
-response fields and accepts both `integer` and `number` for numeric recordings.
-It checks schema shapes independently of example values and HTTP headers.
+operation. Keploy checks path and query parameters, request headers, request
+bodies, and response fields, including nested objects and array items.
+Header names are case-insensitive. Keploy permits extra response fields and
+accepts both `integer` and `number` for numeric recordings.
+
+- A provider must accept every request value the consumer can send. Adding an
+  optional request body is compatible. Requiring a previously optional body,
+  field, header, or parameter breaks the contract.
+- A provider must guarantee every response field the consumer requires.
+  Changing a required field to optional breaks that guarantee.
+- For an `enum`, the provider can expand accepted request values or narrow
+  possible response values. The reverse changes can break consumers.
+
+Keploy reads these constraints from the OpenAPI schemas. To specify a list of
+allowed values or required JSON fields that a recording cannot establish, edit
+the provider contract and use `--generate=false`.
 
 A missing endpoint counts as missed. An incompatible operation counts as failed
 and the warning identifies the closest provider contract and the mismatch.
 Either result causes a nonzero exit. Empty, unreadable, or invalid contract
 inputs also stop validation.
+
+## Track contract testing work
+
+The [contract testing tracker](https://github.com/keploy/keploy/issues/2543)
+links these related issues.
+
+| Issue | Scope |
+| --- | --- |
+| [#2586](https://github.com/keploy/keploy/issues/2586) | Implemented here. Provider generation, consumer downloads, compatibility checks, and offline validation. |
+| [#2564](https://github.com/keploy/keploy/issues/2564) | Follow-up for configuring the shared repository location. |
+| [#2583](https://github.com/keploy/keploy/issues/2583) | Follow-up for consumer-driven testing. |
+| [#2585](https://github.com/keploy/keploy/issues/2585) | Follow-up for unified schema management across services. |
+| [#2594](https://github.com/keploy/keploy/issues/2594) | Follow-up for shared scoring and reporting across both modes. |

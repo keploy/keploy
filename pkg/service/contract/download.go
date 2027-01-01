@@ -53,7 +53,8 @@ func (s *contract) forEachConsumer(ctx context.Context, repository string, visit
 	return nil
 }
 
-func (s *contract) downloadExpectations(ctx context.Context) error {
+// DownloadTests collects the consumer expectations for the current provider.
+func (s *contract) DownloadTests(ctx context.Context) error {
 	root := provider.TestsRoot(s.config.Path)
 	repository := filepath.Join(filepath.Dir(root), "..", "VirtualCPR")
 	self := s.config.Contract.Mappings.Self
@@ -70,7 +71,7 @@ func (s *contract) downloadExpectations(ctx context.Context) error {
 		}
 		src := filepath.Join(checkout, "keploy", "schema", "mocks", self)
 		dst := filepath.Join(root, "contracts", "consumer", service)
-		sets, err := setDirs(src, nil)
+		sets, err := mockSets(checkout, src)
 		if err != nil {
 			return err
 		}
@@ -78,6 +79,9 @@ func (s *contract) downloadExpectations(ctx context.Context) error {
 			return fmt.Errorf("no mock sets in %q", src)
 		}
 		for _, set := range sets {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			data, err := yaml.ReadRecordingFileF(ctx, s.logger, checkout, filepath.Join(src, set), "mocks", yaml.FormatYAML)
 			if err != nil {
 				return fmt.Errorf("read %s/mocks.yaml: %w", set, err)
@@ -103,4 +107,34 @@ func (s *contract) downloadExpectations(ctx context.Context) error {
 		return fmt.Errorf("no consumer expectations for %q in %s, check consumer service mappings", self, repository)
 	}
 	return s.writeContractIndex(ctx, "consumer", files)
+}
+
+func mockSets(checkout, src string) ([]string, error) {
+	dir, err := yaml.OpenInRecording(checkout, src)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = dir.Close() }()
+	entries, err := dir.ReadDir(-1)
+	if err != nil {
+		return nil, err
+	}
+	var sets []string
+	for _, entry := range entries {
+		if entry.Type().IsRegular() {
+			continue
+		}
+		if !entry.IsDir() {
+			info, err := yaml.StatInRecording(checkout, filepath.Join(src, entry.Name()))
+			if err != nil {
+				return nil, fmt.Errorf("cannot follow a symbolic link in %q: %w", src, err)
+			}
+			if !info.IsDir() {
+				continue
+			}
+		}
+		sets = append(sets, entry.Name())
+	}
+	slices.Sort(sets)
+	return sets, nil
 }

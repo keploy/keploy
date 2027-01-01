@@ -49,12 +49,13 @@ func cprService(t *testing.T, dir, self string, sets ...string) {
 	t.Helper()
 	schema := filepath.Join(dir, "keploy", "schema")
 	mkdir(t, filepath.Join(schema, "mocks", "me"))
-	mkdir(t, filepath.Join(schema, "tests"))
+
 	if err := os.WriteFile(filepath.Join(schema, "serviceMappings.yaml"), []byte("self: "+self+"\nservicesMapping:\n  me:\n    - http://"+self+"/x\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	for _, set := range sets {
-		writeSchema(t, filepath.Join(dir, "keploy", set, "tests"), "test-1", set)
+		mkdir(t, filepath.Join(dir, "keploy", set))
+		writeSchema(t, filepath.Join(schema, "mocks", "me", set), "mocks", set)
 	}
 }
 
@@ -89,15 +90,15 @@ func TestDownload_ASymlinkedServiceOrTestSetIsRead(t *testing.T) {
 		root := virtualCPR(t)
 		cpr := filepath.Join(root, "VirtualCPR")
 		cprService(t, filepath.Join(cpr, "svc"), "svc", "test-set-0")
-		cprService(t, filepath.Join(cpr, "svc", "vendored"), "unused", "test-set-1")
-		symlink(t, filepath.Join("..", "vendored", "keploy", "test-set-1"), filepath.Join(cpr, "svc", "keploy", "test-set-1"))
-		symlink(t, filepath.Join(root, "gone"), filepath.Join(cpr, "svc", "keploy", "notes"))
-		s := &contract{logger: zap.NewNop(), config: &config.Config{Contract: config.Contract{Mappings: config.Mappings{ServicesMapping: map[string][]string{"svc": {"http://svc/x"}}}}}}
-		if err := s.DownloadTests(""); err != nil {
+		sets := filepath.Join(cpr, "svc", "keploy", "schema", "mocks", "me")
+		writeSchema(t, filepath.Join(cpr, "svc", "vendored"), "mocks", "test-set-1")
+		symlink(t, filepath.Join("..", "..", "..", "..", "vendored"), filepath.Join(sets, "test-set-1"))
+		s := &contract{logger: zap.NewNop(), config: &config.Config{Contract: config.Contract{Mappings: config.Mappings{Self: "me"}}}}
+		if err := s.DownloadTests(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		for _, set := range []string{"test-set-0", "test-set-1"} {
-			if _, err := os.Stat(filepath.Join(root, "app", "Download", "Tests", "svc", "schema", set, "test-1.yaml")); err != nil {
+			if _, err := os.Stat(filepath.Join(root, "app", "tests", "contracts", "consumer", "svc", set, "mocks.yaml")); err != nil {
 				t.Errorf("DownloadTests did not copy %s's tests: %v", set, err)
 			}
 		}
@@ -129,9 +130,9 @@ func TestDownload_ASymlinkThatCannotBeFollowedIsAnError(t *testing.T) {
 	t.Run("tests, test set", func(t *testing.T) {
 		root := virtualCPR(t)
 		cprService(t, filepath.Join(root, "VirtualCPR", "svc"), "svc", "test-set-0")
-		symlink(t, filepath.Join(root, "gone"), filepath.Join(root, "VirtualCPR", "svc", "keploy", "test-set-1"))
-		s := &contract{logger: zap.NewNop(), config: &config.Config{Contract: config.Contract{Mappings: config.Mappings{ServicesMapping: map[string][]string{"svc": {"http://svc/x"}}}}}}
-		if err := s.DownloadTests(""); !errors.Is(err, fs.ErrNotExist) || !strings.Contains(err.Error(), "cannot follow a symbolic link") {
+		symlink(t, filepath.Join("..", "gone"), filepath.Join(root, "VirtualCPR", "svc", "keploy", "schema", "mocks", "me", "test-set-1"))
+		s := &contract{logger: zap.NewNop(), config: &config.Config{Contract: config.Contract{Mappings: config.Mappings{Self: "me"}}}}
+		if err := s.DownloadTests(t.Context()); !errors.Is(err, fs.ErrNotExist) || !strings.Contains(err.Error(), "cannot follow a symbolic link") {
 			t.Fatalf("DownloadTests = %v; want the link refused", err)
 		}
 	})
