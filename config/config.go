@@ -23,6 +23,7 @@ type Config struct {
 	ProxyPort         uint32     `json:"proxyPort" yaml:"proxyPort" mapstructure:"proxyPort"`
 	IncomingProxyPort uint16     `json:"incomingProxyPort" yaml:"incomingProxyPort" mapstructure:"incomingProxyPort"`
 	Debug             bool       `json:"debug" yaml:"debug" mapstructure:"debug"`
+	Verbose           bool       `json:"verbose" yaml:"verbose" mapstructure:"verbose"`
 	DisableTele       bool       `json:"disableTele" yaml:"disableTele" mapstructure:"disableTele"`
 	DisableANSI       bool       `json:"disableANSI" yaml:"disableANSI" mapstructure:"disableANSI"`
 	JSONOutput        bool       `json:"jsonOutput" yaml:"jsonOutput" mapstructure:"jsonOutput"`
