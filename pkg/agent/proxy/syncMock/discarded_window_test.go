@@ -95,12 +95,15 @@ func TestNoteDiscardedWindowSuppressesStaleCutoffOnDrop(t *testing.T) {
 	mStart := perTestWriteMockAt(dStart, "http://db/start")
 	mMid := perTestWriteMockAt(dStart.Add(100*time.Millisecond), "http://db/mid")
 	mEnd := perTestWriteMockAt(dEnd, "http://db/end")
-	// Strictly outside before/after -> genuine unowned mocks -> OnDrop fires.
+	mEnd.Spec.ResTimestampMock = dEnd
+	// Strictly outside before/after, outliving dEnd, or zero -> OnDrop fires.
 	mBefore := perTestWriteMockAt(dStart.Add(-time.Nanosecond), "http://db/before")
 	mAfter := perTestWriteMockAt(dEnd.Add(time.Nanosecond), "http://db/after")
+	mOutlives := perTestWriteMockAt(dEnd.Add(-time.Millisecond), "http://db/outlives")
+	mOutlives.Spec.ResTimestampMock = dEnd.Add(500 * time.Millisecond)
 	mZero := perTestWriteMockAt(time.Time{}, "http://db/zero")
 
-	for _, mk := range []*models.Mock{mBefore, mStart, mMid, mEnd, mAfter, mZero} {
+	for _, mk := range []*models.Mock{mBefore, mStart, mMid, mEnd, mAfter, mOutlives, mZero} {
 		m.AddMock(mk)
 	}
 
@@ -109,8 +112,8 @@ func TestNoteDiscardedWindowSuppressesStaleCutoffOnDrop(t *testing.T) {
 	m.ResolveRange(base.Add(-100*time.Millisecond), base, "later-kept", true, false)
 	drainMockChan(out)
 
-	if got := dropped.Load(); got != 3 {
-		t.Fatalf("OnDrop count = %d, want 3 (only before/after/zero outside discarded span)", got)
+	if got := dropped.Load(); got != 4 {
+		t.Fatalf("OnDrop count = %d, want 4 (only before/after/outlives/zero outside discarded span)", got)
 	}
 }
 
@@ -198,12 +201,15 @@ func TestNoteDiscardedWindowHeldThenLetGo(t *testing.T) {
 
 			dStart := base.Add(-12 * time.Second)
 			dEnd := dStart.Add(100 * time.Millisecond)
-			// dMock starts inside [dStart, dEnd] with ResTimestampMock outside
-			// (past dEnd); outsideReqInsideRes starts before dStart with
-			// ResTimestampMock inside [dStart, dEnd]. Both together pin that
-			// dropHeldLocked classifies by ReqTimestampMock, never ResTimestampMock.
+			// dMock lies completely inside [dStart, dEnd] and defers OnDrop.
+			// outlivesRes starts inside [dStart, dEnd] but finishes past dEnd
+			// (such as a background call outliving the discarded request),
+			// outsideReqInsideRes starts before dStart, and genuineMock is
+			// completely outside: all three must fire OnDrop immediately.
 			dMock := perTestWriteMockAt(dStart.Add(50*time.Millisecond), "http://db/dup-held")
-			dMock.Spec.ResTimestampMock = dEnd.Add(500 * time.Millisecond)
+			dMock.Spec.ResTimestampMock = dStart.Add(60 * time.Millisecond)
+			outlivesRes := perTestWriteMockAt(dStart.Add(50*time.Millisecond), "http://db/bg-outlives-held")
+			outlivesRes.Spec.ResTimestampMock = dEnd.Add(500 * time.Millisecond)
 			outsideReqInsideRes := perTestWriteMockAt(dStart.Add(-50*time.Millisecond), "http://db/outside-req-inside-res")
 			outsideReqInsideRes.Spec.ResTimestampMock = dStart.Add(50 * time.Millisecond)
 			genuineMock := perTestWriteMockAt(dEnd.Add(500*time.Millisecond), "http://db/genuine-held")
@@ -212,10 +218,11 @@ func TestNoteDiscardedWindowHeldThenLetGo(t *testing.T) {
 				m.NoteDiscardedWindow(dStart, dEnd)
 			}
 			m.AddMock(dMock)
+			m.AddMock(outlivesRes)
 			m.AddMock(outsideReqInsideRes)
 			m.AddMock(genuineMock)
 
-			// Trigger stale cutoff while longWin is open -> all three mocks move to hold.
+			// Trigger stale cutoff while longWin is open -> all four mocks move to hold.
 			m.ResolveRange(base.Add(-100*time.Millisecond), base, "sweep-kept", true, false)
 			drainMockChan(out)
 			if dropped.Load() != 0 {
@@ -228,10 +235,10 @@ func TestNoteDiscardedWindowHeldThenLetGo(t *testing.T) {
 
 			// longWin closes without taking any mock -> dropHeldLocked runs:
 			// dMock defers OnDrop (while remaining in cutLost), whereas
-			// outsideReqInsideRes and genuineMock both fire OnDrop immediately.
+			// outlivesRes, outsideReqInsideRes, and genuineMock fire OnDrop immediately.
 			longWin.Close()
-			if got := dropped.Load(); got != 2 {
-				t.Fatalf("OnDrop after hold release = %d, want 2 (outsideReqInsideRes + genuineMock outside discarded span)", got)
+			if got := dropped.Load(); got != 3 {
+				t.Fatalf("OnDrop after hold release = %d, want 3 (outlivesRes + outsideReqInsideRes + genuineMock)", got)
 			}
 
 			// A late kept test case whose window holds dMock must STILL be left
@@ -239,8 +246,8 @@ func TestNoteDiscardedWindowHeldThenLetGo(t *testing.T) {
 			if sent := m.SendingTestCase("late-held-kept", dStart.Add(25*time.Millisecond), dStart.Add(75*time.Millisecond)); sent {
 				t.Fatalf("SendingTestCase returned true for kept test overlapping held-then-cut dMock")
 			}
-			if got := dropped.Load(); got != 3 {
-				t.Fatalf("OnDrop after SendingTestCase hit held-then-cut dMock = %d, want 3", got)
+			if got := dropped.Load(); got != 4 {
+				t.Fatalf("OnDrop after SendingTestCase hit held-then-cut dMock = %d, want 4", got)
 			}
 		})
 	}
@@ -455,46 +462,46 @@ func TestNoteDiscardedWindowKeepsLeaveOutAndFiresDeferredOnDrop(t *testing.T) {
 	})
 }
 
-func TestNoteDiscardedWindowRejectsOverLongSpan(t *testing.T) {
+func TestNoteDiscardedWindowAcceptsLongSpan(t *testing.T) {
 	base := time.Now().Round(0)
 	m, out, dropped := newPrimedDiscardedTestMgr(t, base)
 
-	// A streaming / long-poll duplicate wider than StaleHorizon must be ignored
-	// fail-closed so it cannot suppress OnDrop across minutes.
+	// Slow discarded exchanges longer than StaleHorizon are retained (bounded
+	// by span count and recording end, not by duration).
 	longStart := base.Add(-3 * time.Minute)
 	longEnd := longStart.Add(2 * time.Minute)
 	m.NoteDiscardedWindow(longStart, longEnd)
-	if got := m.discarded.count(); got != 0 {
-		t.Fatalf("2m span was recorded (count=%d), want 0", got)
+	if got := m.discarded.count(); got != 1 {
+		t.Fatalf("2m span count = %d, want 1", got)
 	}
 
-	// Just over StaleHorizon is also rejected.
 	overStart := base.Add(-40 * time.Second)
 	overEnd := overStart.Add(StaleHorizon + time.Nanosecond)
 	m.NoteDiscardedWindow(overStart, overEnd)
-	if got := m.discarded.count(); got != 0 {
-		t.Fatalf("StaleHorizon+1ns span was recorded (count=%d), want 0", got)
+	if got := m.discarded.count(); got != 2 {
+		t.Fatalf("StaleHorizon+1ns span count = %d, want 2", got)
 	}
 
-	// Exactly StaleHorizon is accepted (inclusive upper bound).
 	exactStart := base.Add(-25 * time.Second)
 	exactEnd := exactStart.Add(StaleHorizon)
 	m.NoteDiscardedWindow(exactStart, exactEnd)
-	if got := m.discarded.count(); got != 1 {
-		t.Fatalf("exact StaleHorizon span count = %d, want 1", got)
+	if got := m.discarded.count(); got != 3 {
+		t.Fatalf("exact StaleHorizon span count = %d, want 3", got)
 	}
 
-	mInLong := perTestWriteMockAt(longStart.Add(30*time.Second), "http://db/in-long-stream")
+	mInLong := perTestWriteMockAt(longStart.Add(30*time.Second), "http://db/in-long-span")
 	mInOver := perTestWriteMockAt(overStart.Add(time.Second), "http://db/in-over-horizon")
 	mInExact := perTestWriteMockAt(exactStart.Add(time.Second), "http://db/in-exact-horizon")
+	mOutsideGap := perTestWriteMockAt(longEnd.Add(5*time.Second), "http://db/outside-gap")
 	m.AddMock(mInLong)
 	m.AddMock(mInOver)
 	m.AddMock(mInExact)
+	m.AddMock(mOutsideGap)
 
-	m.ResolveRange(base.Add(-100*time.Millisecond), base, "sweep-overlong", true, false)
+	m.ResolveRange(base.Add(-100*time.Millisecond), base, "sweep-long", true, false)
 	drainMockChan(out)
-	if got := dropped.Load(); got != 2 {
-		t.Fatalf("OnDrop = %d, want 2 (long + over-horizon must fire immediately; exact StaleHorizon deferred)", got)
+	if got := dropped.Load(); got != 1 {
+		t.Fatalf("OnDrop = %d, want 1 (only outside-gap fires immediately; all 3 contained mocks deferred)", got)
 	}
 }
 

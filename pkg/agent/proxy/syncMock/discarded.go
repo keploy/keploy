@@ -5,6 +5,8 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"go.keploy.io/server/v3/pkg/models"
 )
 
 const (
@@ -19,11 +21,6 @@ const (
 	// discardedSpansKeep is how many newest spans remain when the cap is
 	// exceeded, so compaction runs amortized once per quarter of the cap.
 	discardedSpansKeep = maxDiscardedSpans * 3 / 4
-
-	// maxDiscardedSpanDuration bounds a single discarded span to StaleHorizon
-	// (7s) so a streaming or long-poll discarded exchange cannot defer OnDrop
-	// across minutes of unrelated traffic.
-	maxDiscardedSpanDuration = StaleHorizon
 )
 
 // discardedSpans tracks closed [start, end] time spans of exchanges that
@@ -35,11 +32,12 @@ const (
 // discardedSpans has the opposite fail-closed polarity: a false positive would
 // defer OnDrop for an unowned mock. Therefore:
 //   - Overlapping or touching spans merge exactly without bridging any gap.
-//   - Spans wider than maxDiscardedSpanDuration (StaleHorizon) are ignored.
+//   - Spans of any positive length are retained for the active recording,
+//     bounded by span count (maxDiscardedSpans) and cleared when the recording
+//     ends (EndStoppedRecording) or a new session starts (StartRecordSession).
 //   - Past maxDiscardedSpans, the oldest spans are evicted rather than joined,
 //     so a gap between disjoint discarded exchanges is never covered; under
-//     sustained >~1.2k disjoint discards/s this fails safe toward immediate
-//     OnDrop.
+//     sustained high discard rates this fails safe toward immediate OnDrop.
 //
 // Guarded by its own leaf mutex (may be acquired under SyncMockManager.mu).
 type discardedSpans struct {
@@ -47,15 +45,14 @@ type discardedSpans struct {
 	spans []pressureRange
 }
 
-// record adds the closed span [start, end] on the wall clock. Zero, inverted,
-// or over-long (> maxDiscardedSpanDuration) spans make no claim and are
-// ignored.
+// record adds the closed span [start, end] on the wall clock. Zero or inverted
+// spans make no claim and are ignored.
 func (d *discardedSpans) record(start, end time.Time) {
 	if d == nil || start.IsZero() || end.IsZero() {
 		return
 	}
 	r := pressureRange{start: wallTime(start), end: wallTime(end)}
-	if r.end.Before(r.start) || r.end.Sub(r.start) > maxDiscardedSpanDuration {
+	if r.end.Before(r.start) {
 		return
 	}
 	d.mu.Lock()
@@ -78,9 +75,9 @@ func (d *discardedSpans) record(start, end time.Time) {
 	}
 }
 
-// reset clears all recorded discarded spans when a new recording session
-// begins so spans from an earlier recording cannot classify new mocks after a
-// wall-clock step-back.
+// reset clears all recorded discarded spans when a recording ends or a new
+// recording session begins so spans from an earlier recording cannot classify
+// mocks from a later recording.
 func (d *discardedSpans) reset() {
 	if d == nil {
 		return
@@ -93,17 +90,44 @@ func (d *discardedSpans) reset() {
 // contains reports whether at falls within any recorded discarded span
 // (inclusive of both endpoints). A zero timestamp returns false.
 func (d *discardedSpans) contains(at time.Time) bool {
-	if d == nil || at.IsZero() {
+	return d.containsRange(at, at)
+}
+
+// containsRange reports whether the closed span [start, end] lies completely
+// within a single recorded discarded span (inclusive of both endpoints). When
+// end is zero, falls back to point containment of start. Zero start or an
+// inverted range (end < start) returns false.
+func (d *discardedSpans) containsRange(start, end time.Time) bool {
+	if d == nil || start.IsZero() {
 		return false
 	}
-	at = wallTime(at)
+	s := wallTime(start)
+	e := s
+	if !end.IsZero() {
+		e = wallTime(end)
+		if e.Before(s) {
+			return false
+		}
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if len(d.spans) == 0 {
 		return false
 	}
-	i := sort.Search(len(d.spans), func(k int) bool { return !d.spans[k].end.Before(at) })
-	return i < len(d.spans) && !d.spans[i].start.After(at)
+	i := sort.Search(len(d.spans), func(k int) bool { return !d.spans[k].end.Before(s) })
+	return i < len(d.spans) && !d.spans[i].start.After(s) && !d.spans[i].end.Before(e)
+}
+
+// containsMock reports whether mk's full [ReqTimestampMock, ResTimestampMock]
+// span is contained within a single recorded discarded span. Calls that began
+// before or finished after the discarded exchange (for example, background
+// calls overlapping a slow discarded request) return false so OnDrop fires
+// normally instead of suppressing downstream background rescue.
+func (d *discardedSpans) containsMock(mk *models.Mock) bool {
+	if mk == nil || mk.OutsideRequests {
+		return false
+	}
+	return d.containsRange(mk.Spec.ReqTimestampMock, mk.Spec.ResTimestampMock)
 }
 
 func (d *discardedSpans) count() int {
@@ -130,12 +154,13 @@ func (d *discardedSpans) count() int {
 //
 // Recorded spans are consulted only when an unowned per-test mock ages past
 // StaleHorizon (or is later let go from the hold without any window taking
-// it). Even when a mock's ReqTimestampMock lies inside a recorded discarded
-// span, cutLost leave-out and revoke safety remain active: only OnDrop is
-// deferred, and OnDrop still fires immediately if leaveOutCut revokes an
-// already-sent kept test case or later if SendingTestCase / SendTestCaseOfDests
-// refuses a kept test case whose window holds the mock. Zero, inverted, or
-// over-long (> StaleHorizon) spans are ignored fail-closed.
+// it). Even when a mock lies inside a recorded discarded span, cutLost
+// leave-out and revoke safety remain active: only OnDrop is deferred, and
+// OnDrop still fires immediately if leaveOutCut revokes an already-sent kept
+// test case or later if SendingTestCase / SendTestCaseOfDests refuses a kept
+// test case whose window holds the mock. Zero or inverted spans are ignored
+// fail-closed; valid spans of any duration are bounded by span count and
+// cleared when the recording ends.
 func (m *SyncMockManager) NoteDiscardedWindow(start, end time.Time) {
 	if m == nil {
 		return

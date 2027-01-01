@@ -6488,7 +6488,7 @@ func (m *SyncMockManager) dropHeldBeforeLocked(from time.Time, dropAll bool, t *
 		}
 		why := h.why
 		if why == droppedOutsideAnyWindow {
-			deferred := h.mock != nil && m.discarded.contains(h.mock.Spec.ReqTimestampMock)
+			deferred := m.discarded.containsMock(h.mock)
 			if deferred {
 				why = droppedDuplicateLeftover
 			}
@@ -6862,7 +6862,7 @@ func (m *SyncMockManager) fitHoldLocked(t *dropTally) (gaveUp []*Window) {
 					return
 				}
 				m.releaseBufferedStartup(h.mock)
-				deferred := h.mock != nil && m.discarded.contains(h.mock.Spec.ReqTimestampMock)
+				deferred := m.discarded.containsMock(h.mock)
 				m.heldCut = append(m.heldCut, cutHeld{mock: h.mock, epoch: epoch, deferred: deferred, givenUp: true})
 				m.letGo.Store(true)
 				if t != nil {
@@ -7202,6 +7202,7 @@ func (m *SyncMockManager) EndStoppedRecording() {
 	m.endedMappingGen = m.mappingGen // its writer holds mu
 	m.endedStopAt, m.stopAt = m.stopAt, time.Time{}
 	m.recordingStopped.Store(true)
+	m.discarded.reset()
 	m.publishHoldLocked()
 	hold := m.holdStateLocked()
 	m.noteTaken(send)
@@ -8737,7 +8738,7 @@ func (m *SyncMockManager) resolveRangeInternal(start, end time.Time, testName st
 		// are handled in the lifetime carve-out at the top of the loop
 		// and never reach this branch.)
 		if mockTime.Before(cutoffTime) {
-			deferred := m.discarded.contains(mockTime)
+			deferred := m.discarded.containsMock(mock)
 			// Hold with droppedOutsideAnyWindow so a held mock that is later
 			// released unclaimed (dropHeldLocked) still routes through heldCut
 			// -> leaveOutCut, re-checking m.discarded at release time.
