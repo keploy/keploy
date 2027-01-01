@@ -242,6 +242,8 @@ func TestAgentHandoffBuffer_RealIngress_PreservesCasesAndNeverStallsOver100(t *t
 func TestAgentHandoffBuffer_ByteBoundAndTTLExpiryAndUploadCleanup(t *testing.T) {
 	t.Run("byte_bound_caps_memory_and_cleans_binary_upload_files", func(t *testing.T) {
 		mgr := syncMock.New(zap.NewNop())
+		mgr.LeftOutWake() // the first owner's stream reads what is left out
+		at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 		setupCtx, setupCancel := context.WithCancel(syncMock.NewContext(context.Background(), mgr))
 		defer setupCancel()
 
@@ -271,8 +273,8 @@ func TestAgentHandoffBuffer_ByteBoundAndTTLExpiryAndUploadCleanup(t *testing.T) 
 		for i := 0; i < 5; i++ {
 			tc := &models.TestCase{
 				Name:     fmt.Sprintf("tc-%d", i),
-				HTTPReq:  models.HTTPReq{URL: fmt.Sprintf("/bytes/%d", i), Body: strings.Repeat("a", 1024)},
-				HTTPResp: models.HTTPResp{Body: strings.Repeat("b", 1024)},
+				HTTPReq:  models.HTTPReq{URL: fmt.Sprintf("/bytes/%d", i), Body: strings.Repeat("a", 1024), Timestamp: at.Add(time.Duration(i) * time.Second)},
+				HTTPResp: models.HTTPResp{Body: strings.Repeat("b", 1024), Timestamp: at.Add(time.Duration(i)*time.Second + time.Millisecond)},
 			}
 			if i == 4 {
 				p := filepath.Join(tmpDir, "upload-4.bin")
@@ -304,6 +306,17 @@ func TestAgentHandoffBuffer_ByteBoundAndTTLExpiryAndUploadCleanup(t *testing.T) 
 		}
 		if dropped != 3 || mgr.NotHandedOn() != 3 {
 			t.Fatalf("dropped=%d mgr.NotHandedOn=%d, want 3/3", dropped, mgr.NotHandedOn())
+		}
+		// Their calls were handed on already: the owner that takes over is
+		// told each one's span.
+		told := mgr.TakeLeftOut()
+		if len(told) != 3 {
+			t.Fatalf("told %+v, want the 3 dropped", told)
+		}
+		for i, r := range told {
+			if r.Reason != models.LeftOutNotHandedOn || !r.Start.Equal(at.Add(time.Duration(i+2)*time.Second)) {
+				t.Errorf("told %+v for test case %d", r, i+2)
+			}
 		}
 		if _, err := os.Stat(droppedFile); !os.IsNotExist(err) {
 			t.Fatalf("expected dropped binary upload file %s to be removed, stat err=%v", droppedFile, err)

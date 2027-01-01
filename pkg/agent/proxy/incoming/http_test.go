@@ -1477,3 +1477,40 @@ func TestPausedForwarderAppliesHostHeaderFilters(t *testing.T) {
 		}
 	}
 }
+
+// The zero-copy loop, which records without --sync, hands on an exchange's
+// calls as the app makes them: one it leaves out for its size or for a pause of
+// the memory guard is told with its span, and one it captures is not.
+func TestTheIngressTellsTheSpanOfWhatItLeavesOut(t *testing.T) {
+	over := maxHTTPBodyCaptureBytes + 64<<10
+	for _, tc := range []struct {
+		name                string
+		reqBytes, respBytes int
+		pause               bool
+		want                string
+	}{
+		{"captured", 16, 16, false, ""},
+		{"request over the budget", over, 16, false, models.LeftOutOverSizeLimit},
+		{"answer over the budget", 16, over, false, models.LeftOutOverSizeLimit},
+		{"a pause cuts the answer", 16, 64 << 10, true, models.LeftOutMemoryPressure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := time.Now()
+			run := runOverSizeExchange(t, false, tc.reqBytes, tc.respBytes, tc.pause)
+			after := time.Now()
+			got := run.mgr.TakeLeftOut()
+			if tc.want == "" {
+				if len(got) != 0 || run.captured != 1 {
+					t.Fatalf("told %+v with %d captures, want one capture and nothing told", got, run.captured)
+				}
+				return
+			}
+			if len(got) != 1 || got[0].Reason != tc.want {
+				t.Fatalf("told %+v, want one %s", got, tc.want)
+			}
+			if got[0].Start.Before(before.Add(-time.Second)) || got[0].End.After(after.Add(time.Second)) {
+				t.Fatalf("told [%v, %v], want the exchange's span in [%v, %v]", got[0].Start, got[0].End, before, after)
+			}
+		})
+	}
+}

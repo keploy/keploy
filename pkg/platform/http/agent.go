@@ -962,6 +962,17 @@ func (a *AgentClient) readIncomingParts(ctx context.Context, res *http.Response,
 			}
 			continue
 		}
+		if part.FormName() == models.LeftOutPart {
+			// A request the agent left out of the recording, whose calls
+			// the recording may hold: its owner keeps the span.
+			var lo models.LeftOutRequest
+			if err := json.NewDecoder(part).Decode(&lo); err != nil {
+				a.logger.Debug("failed to decode a left-out part", zap.Error(err))
+				continue
+			}
+			models.HandLeftOut(ctx, lo)
+			continue
+		}
 		if part.FormName() == "metadata" {
 			var tc models.TestCase
 			if err := json.NewDecoder(part).Decode(&tc); err != nil {

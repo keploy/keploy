@@ -63,6 +63,7 @@ func runOverSizeExchange(t *testing.T, synchronous bool, reqBytes, respBytes int
 		captured.Add(1)
 	})
 	mgr := syncMock.New(zap.NewNop())
+	mgr.LeftOutWake() // a stream reads what is left out
 	feed, closeFeed := mgr.OpenNotRecordedFeed()
 	defer closeFeed()
 	tally := mgr.OpenOverSizeTally()

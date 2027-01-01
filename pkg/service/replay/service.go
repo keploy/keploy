@@ -127,6 +127,24 @@ type RecordedStartReader interface {
 	RecordedFirstTestStart(ctx context.Context, testSetID string) (time.Time, error)
 }
 
+// LeftOutWindowsReader is an optional TestDB capability: the [request,
+// response] span of every request a test set's recording captured but did not
+// save as a test case (left out, as k8s-proxy's DaemonSet recording leaves out
+// one a connection of its pod lost bytes during). Its calls stay in the set's
+// mock file, owned by no test.
+//
+// A set with no mappings.yaml has its background recordings derived from the
+// gaps between its test windows (models.MockFilterParams.
+// DeriveBackgroundFromWindows), and such a call sits in a gap: taken as the
+// application's own background work, it excused a later test's identical miss
+// as background, and that test's failure read as a Bug. The replayer hands
+// these spans to the agent (MockFilterParams.LeftOutWindows) so the derive
+// leaves their calls out. nil, or an error, means none are known: the derive
+// is as before.
+type LeftOutWindowsReader interface {
+	LeftOutWindows(ctx context.Context, testSetID string) ([]models.TestWindow, error)
+}
+
 type MockDB interface {
 	GetFilteredMocks(ctx context.Context, testSetID string, afterTime time.Time, beforeTime time.Time, mocksThatHaveMappings map[string]bool, mocksWeNeed map[string]bool) ([]*models.Mock, error)
 	GetUnFilteredMocks(ctx context.Context, testSetID string, afterTime time.Time, beforeTime time.Time, mocksThatHaveMappings map[string]bool, mocksWeNeed map[string]bool) ([]*models.Mock, error)

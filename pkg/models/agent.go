@@ -911,6 +911,17 @@ type MockFilterParams struct {
 	// explicit mappings.yaml exists (even with empty worker:/startup:) or
 	// under an exact plan, so explicit files are never overridden.
 	DeriveBackgroundFromWindows bool `json:"deriveBackgroundFromWindows,omitempty"`
+	// LeftOutWindows is, beside DeriveBackgroundFromWindows, the
+	// [request, response] span of every request the recording captured but
+	// did not save as a test case (left out: a connection of its pod lost
+	// bytes while it ran, say), as the TestDB keeps them
+	// (replay.LeftOutWindowsReader). A call recorded in a gap between the
+	// test windows but inside one of these spans was most likely that
+	// request's, not the application's own background work, so the derive
+	// does not take it as a background recording (models.WindowClassifier
+	// LeftOut). An idle answer stays a background recording wherever it was
+	// recorded. Empty: none known, and the derive is as before.
+	LeftOutWindows []TestWindow `json:"leftOutWindows,omitempty"`
 	// StartupMocks names, of BackgroundMocks, the set's plain startup:
 	// mocks (BackgroundRecording.Startup): made before the first test and
 	// covered by no declared rule. Under the proven switch alone: keploy

@@ -817,6 +817,7 @@ func copyMockParams(params models.MockFilterParams) (_ models.MockFilterParams, 
 	}
 	params.TotalConsumedMocks = maps.Clone(params.TotalConsumedMocks)
 	params.RecordedWindows = slices.Clone(params.RecordedWindows)
+	params.LeftOutWindows = slices.Clone(params.LeftOutWindows)
 	params.BackgroundMocks = slices.Clone(params.BackgroundMocks)
 	params.StartupMocks = slices.Clone(params.StartupMocks)
 	params.SessionCalls = params.SessionCalls.Clone()

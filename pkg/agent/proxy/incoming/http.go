@@ -1586,9 +1586,13 @@ func (pm *IngressProxyManager) handleHttp1ZeroCopy(ctx context.Context, clientCo
 		// pause costs anything.
 		noteIngressRequest()
 		paused := isIngressRecordingPaused()
+		// lostToPause: the pause costs the recording this exchange, now or
+		// as it cuts a body's capture (countCut).
+		lostToPause := false
 		if paused && connCapture && !isHTTPUpgrade(req) &&
 			!hooksUtils.IsIngressFiltered(logger, req, pm.loadIncomingOpts()) {
 			notRecordedUnderPressure()
+			lostToPause = true
 		}
 		if forceCloseActive && paused {
 			demoteToBypass()
@@ -1778,6 +1782,7 @@ func (pm *IngressProxyManager) handleHttp1ZeroCopy(ctx context.Context, clientCo
 			if (reqCapture.LostToPause() || respCapture.LostToPause()) &&
 				!hooksUtils.IsIngressFiltered(logger, req, pm.loadIncomingOpts()) {
 				notRecordedUnderPressure()
+				lostToPause = true
 			}
 		}
 		if captureEligible && preBufferedReqBody == nil && req.Body != nil && req.Body != http.NoBody {
@@ -2140,6 +2145,12 @@ func (pm *IngressProxyManager) handleHttp1ZeroCopy(ctx context.Context, clientCo
 		// took before here. Not twice: a body is captured only for an
 		// exchange the pause had not cost as its request came.
 		countCut()
+		// The exchange's calls were handed on as they came, but for those the
+		// pause dropped: one left out is told with its span.
+		mgr := syncMock.FromContextOrGlobal(ctx)
+		if lostToPause {
+			mgr.TellLeftOut(reqTimestamp, respTimestamp, models.LeftOutMemoryPressure)
+		}
 		if captureEligible && (reqTeeTruncated || respTeeTruncated) &&
 			!reqCapture.LostToPause() && !respCapture.LostToPause() {
 			// A body past the capture budget: the app served the exchange,
@@ -2156,6 +2167,9 @@ func (pm *IngressProxyManager) handleHttp1ZeroCopy(ctx context.Context, clientCo
 				zap.Any("metadata", utils.GetReqMeta(ctx, req)),
 				zap.Int("status_code", resp.StatusCode))
 			hooksUtils.NoteOverSizeLimit(ctx, logger, req, pm.loadIncomingOpts(), hooksUtils.BodyLimit)
+			if !hooksUtils.IsIngressFiltered(logger, req, pm.loadIncomingOpts()) {
+				mgr.TellLeftOut(reqTimestamp, respTimestamp, models.LeftOutOverSizeLimit)
+			}
 		}
 		if captureEligible && !reqTeeTruncated && !respTeeTruncated {
 			// Noted as the answer's end was found (markEnd), before the
@@ -2168,7 +2182,10 @@ func (pm *IngressProxyManager) handleHttp1ZeroCopy(ctx context.Context, clientCo
 				// the exchange, and its test case is never made. Counted
 				// as one the capture could not hand on (conn.HandOn),
 				// before the note's end (deferred) lets a stop go on.
-				syncMock.FromContextOrGlobal(ctx).NoteNotHandedOn()
+				mgr.NoteNotHandedOn()
+				if !hooksUtils.IsIngressFiltered(logger, req, pm.loadIncomingOpts()) {
+					mgr.TellLeftOut(reqTimestamp, respTimestamp, models.LeftOutNotHandedOn)
+				}
 				if lossCounted != nil {
 					lossCounted()
 				}
@@ -2206,8 +2223,15 @@ func (pm *IngressProxyManager) handleHttp1ZeroCopy(ctx context.Context, clientCo
 				defer releaseCaptureSlot()
 				defer capturedWin.Close() // once the capture has decided it, or skipped it
 
+				tellLeftOut := func(reason string) {
+					if !hooksUtils.IsIngressFiltered(logger, capturedReq, pm.loadIncomingOpts()) {
+						mgr.TellLeftOut(capturedReqTS, capturedRespTS, reason)
+					}
+				}
+
 				exchSize, err := capturedExchangeSize(capturedReq, capturedResp, reqBodyBytes, respBodyBytes)
 				if err != nil {
+					tellLeftOut(models.LeftOutUnreadable)
 					return
 				}
 				if exchSize > maxHTTPCombinedCaptureBytes {
@@ -2220,23 +2244,28 @@ func (pm *IngressProxyManager) handleHttp1ZeroCopy(ctx context.Context, clientCo
 						zap.Any("metadata", utils.GetReqMeta(ctx, capturedReq)),
 						zap.Int("status_code", capturedResp.StatusCode))
 					hooksUtils.NoteOverSizeLimit(ctx, logger, capturedReq, pm.loadIncomingOpts(), hooksUtils.TestCaseLimit)
+					tellLeftOut(models.LeftOutOverSizeLimit)
 					return
 				}
 
 				reqData, err := dumpCapturedRequest(capturedReq, reqBodyBytes)
 				if err != nil {
+					tellLeftOut(models.LeftOutUnreadable)
 					return
 				}
 				parsedReq, err := pkg.ParseHTTPRequest(reqData)
 				if err != nil {
+					tellLeftOut(models.LeftOutUnreadable)
 					return
 				}
 				respData, err := dumpCapturedResponse(capturedResp, parsedReq, respBodyBytes)
 				if err != nil {
+					tellLeftOut(models.LeftOutUnreadable)
 					return
 				}
 				parsedResp, err := pkg.ParseHTTPResponse(respData, parsedReq)
 				if err != nil {
+					tellLeftOut(models.LeftOutUnreadable)
 					return
 				}
 				defer parsedReq.Body.Close()

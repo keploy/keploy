@@ -894,6 +894,10 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 				zap.Uint64("requests", n))
 		}
 	}()
+	// The spans of the requests this recording leaves out, whose calls it may
+	// hold already (syncMock TellLeftOut), each told to this stream's client
+	// (tellLeftOut). Kept from the first stream on, across streams.
+	leftOutWake := syncmgr.Get().LeftOutWake()
 	// sessionLost reads, once, what this session lost to its ingress stopping
 	// (NoteNotHandedOn), to callers the agent could not name
 	// (NoteUnnamedCallerConn), to TLS connections relayed unread
@@ -955,6 +959,7 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 	recordInvertedDrop := func(t *models.TestCase, tcReqTime, tcRespTime time.Time) {
 		tcsSuppressedSoFar++
 		tcsInvertedLeftOut++
+		syncmgr.Get().TellLeftOut(tcReqTime, tcRespTime, models.LeftOutInvalidWindow)
 		protocol := "http"
 		if t.Kind == models.GRPC_EXPORT {
 			protocol = "grpc"
@@ -994,12 +999,23 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 	// says it reads one (models.BodyEncodingHeader); to any other client, one
 	// built before it among them, each test case goes as encoding/json writes it.
 	bodyObjects := models.ReadsBodyObjects(r.Header)
+	// lostToStream queues the span of t, a test case this stream breaks or
+	// ends with before its client has it, for the stream that comes next.
+	lostToStream := func(t *models.TestCase) {
+		start, end := models.TestCaseWindow(t)
+		syncmgr.Get().TellLeftOut(start, end, models.LeftOutStreamRefused)
+	}
 	// send checks one test case and streams it unless it is left out. It
 	// reports false once the stream is broken.
-	send := func(t *models.TestCase) bool {
+	send := func(t *models.TestCase) (streaming bool) {
 		// Whether t is streamed, left out or lost to a broken stream, this
 		// is the last that sees it.
 		defer discardUpload(a.logger, t)
+		defer func() {
+			if !streaming {
+				lostToStream(t)
+			}
+		}()
 		// The test case's window, by its kind: a gRPC test case's times are
 		// its GrpcReq's and GrpcResp's. Read as an HTTP one's, they were zero,
 		// on which the span checks below make no claim, so a gRPC test case a
@@ -1014,6 +1030,7 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 		}
 		if _, left := leftovers[tcReqTime.UnixNano()]; left && !tcReqTime.IsZero() {
 			syncmgr.Get().NoteLeftOut(tcReqTime, tcRespTime)
+			syncmgr.Get().TellLeftOut(tcReqTime, tcRespTime, models.LeftOutNotHandedOn)
 			a.logger.Debug("Test case left out: its request was in flight across the stop of a recording that has ended",
 				zap.Time("request_time", tcReqTime))
 			return true
@@ -1057,6 +1074,14 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 				syncmgr.Get().NoteSuppressedUnderPressureForTC(t.AgentName())
 			}
 			syncmgr.Get().NoteLeftOut(spanFrom, spanTo)
+			reason := models.LeftOutLostMock
+			switch {
+			case hasOrphan:
+				reason = models.LeftOutUnrecordedConnection
+			case hasPressure:
+				reason = models.LeftOutMemoryPressure
+			}
+			syncmgr.Get().TellLeftOut(tcReqTime, tcRespTime, reason)
 			tcsSuppressedSoFar++
 			// A stop cut's span is recorded before its orphan span
 			// (SyncMockManager.RecordStopCutWindow): one this orphan check
@@ -1085,6 +1110,7 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 		// (SyncMockManager.SendingTestCase).
 		if !syncmgr.Get().SendingTestCase(t.AgentName(), tcReqTime, tcRespTime) {
 			tcsSuppressedSoFar++
+			syncmgr.Get().TellLeftOut(tcReqTime, tcRespTime, models.LeftOutLostMock)
 			a.logger.Debug("agent: TC suppressed — a mock it may need was lost: one any test of the recording may need, requested before its window ended, or one no test owns requested inside its window; not sent to CLI",
 				zap.String("tc_name", t.Name),
 				zap.Int64("tc_resp_ms", tcRespTime.UnixMilli()),
@@ -1208,6 +1234,43 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 		return true
 	}
 
+	// tellLeftOut tells the client of each request left out so far
+	// (models.LeftOutPart), each part closed by a delimiter as
+	// tellNotRecorded's, and flushes. It reports false once the stream is
+	// broken; what it did not write is queued again for the next one.
+	tellLeftOut := func() bool {
+		requests := syncmgr.Get().TakeLeftOut()
+		for i, lo := range requests {
+			err := func() error {
+				header := textproto.MIMEHeader{}
+				header.Set("Content-Disposition", `form-data; name="`+models.LeftOutPart+`"`)
+				header.Set("Content-Type", "application/json")
+				part, err := mw.CreatePart(header)
+				if err != nil {
+					return err
+				}
+				if err := json.NewEncoder(part).Encode(lo); err != nil {
+					return err
+				}
+				delimiterHeader := textproto.MIMEHeader{}
+				delimiterHeader.Set("Content-Disposition", `form-data; name="delimiter"`)
+				_, err = mw.CreatePart(delimiterHeader)
+				return err
+			}()
+			if err != nil {
+				streamWriteFailed(a.logger, r, "failed to write a left-out part", err)
+				for _, rest := range requests[i:] {
+					syncmgr.Get().TellLeftOut(rest.Start, rest.End, rest.Reason)
+				}
+				return false
+			}
+		}
+		if len(requests) > 0 {
+			flusher.Flush()
+		}
+		return true
+	}
+
 	// A capture that can tell when a test case's verdict under the rule for
 	// unrecorded traffic is final (the enterprise proxyless agent) holds each
 	// test case until it is: a span that overlaps it can become known after it
@@ -1219,6 +1282,7 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 		// away, or it broke) sends none of them.
 		defer func() {
 			for _, t := range hold.Drain() {
+				lostToStream(t)
 				discardUpload(a.logger, t)
 			}
 		}()
@@ -1248,6 +1312,7 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 			}
 			if !send(h.TC) {
 				for _, rest := range released[i+1:] {
+					lostToStream(rest.TC)
 					discardUpload(a.logger, rest.TC)
 				}
 				return false
@@ -1525,6 +1590,10 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 		if hold != nil && !release() {
 			return
 		}
+		// Before the marker, after which the client reads no more.
+		if !tellLeftOut() {
+			return
+		}
 		// The marker carries what the session lost (the summary's
 		// warnings): a client tears an agent's compose stack down once
 		// its drains end at the markers, and compose can drop the
@@ -1636,6 +1705,10 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 			if !tellNotRecorded(c) {
 				return
 			}
+		case <-leftOutWake:
+			if !tellLeftOut() {
+				return
+			}
 		case t, ok := <-tc:
 			if !ok {
 				// Channel closed = recording session over. Nil out tc so
@@ -1663,6 +1736,7 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 				endedBy = "capture"
+				tellLeftOut()
 				return
 			}
 
