@@ -316,6 +316,11 @@ func (c *CmdConfigurator) AddFlags(cmd *cobra.Command) error {
 
 	case "update", "export", "import":
 		return nil
+	case "validate":
+		// --path is bound by the command itself (cli/validate.go) because
+		// it accepts either the project root or the keploy folder; the
+		// common flags above (config-path) are all Validate needs.
+		return nil
 	case "postman":
 		cmd.Flags().StringP("path", "p", "", "Specify the path to the postman collection")
 		cmd.Flags().String("base-path", c.cfg.Test.BasePath, "basePath to hit the server while importing keploy tests from postman collection with no response in the collection")
