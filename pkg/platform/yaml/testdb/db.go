@@ -308,12 +308,18 @@ func (ts *TestYaml) GetReportTestSets(ctx context.Context, latestRunID string) (
 	return testSetReports, nil
 }
 
+// getTestCaseRefuses reports whether GetTestCase refuses name as a test set
+// id or a test case name: one with a path separator or "..".
+func getTestCaseRefuses(name string) bool {
+	return filepath.Base(name) != name || strings.Contains(name, "..")
+}
+
 func (ts *TestYaml) GetTestCase(ctx context.Context, testSetID string, testCaseName string) (*models.TestCase, error) {
 	// Validate inputs to prevent directory traversal.
-	if filepath.Base(testSetID) != testSetID || strings.Contains(testSetID, "..") {
+	if getTestCaseRefuses(testSetID) {
 		return nil, fmt.Errorf("invalid test set ID %q: must not contain path separators or '..'", testSetID)
 	}
-	if filepath.Base(testCaseName) != testCaseName || strings.Contains(testCaseName, "..") {
+	if getTestCaseRefuses(testCaseName) {
 		return nil, fmt.Errorf("invalid test case name %q: must not contain path separators or '..'", testCaseName)
 	}
 	path := filepath.Join(ts.TcsPath, testSetID, "tests")
@@ -627,6 +633,95 @@ func (ts *TestYaml) GetTestCasesKept(ctx context.Context, testSetID string, keep
 	if keep == nil {
 		keep = func(tc *models.TestCase) *models.TestCase { return tc }
 	}
+	return ts.getTestCasesKept(ctx, testSetID, func(_ testCaseFileRef, tc *models.TestCase) *models.TestCase { return keep(tc) })
+}
+
+// TestCaseIndex is GetTestCases holding, of each test case, only its index
+// copy (IndexCopy): what a replay reads of every test case of a set at once
+// (names, times, URLs, headers, noise, assertions), not its bodies. A replay
+// reads each test case whole, when it runs it, with GetTestCase by its name.
+//
+// note, when not nil, is given each test case whole, once, as it is read,
+// before its bodies are dropped: what a caller learns from the bodies of the
+// whole set needs no second read.
+//
+// ok is false when a test case's file is not named as the test case names
+// itself (its document's name field): GetTestCase, which opens the file by
+// the name it is given, could not read that test case back, so the caller
+// reads the set whole (GetTestCases) instead. So is it when the set's id or
+// a test case's name is one GetTestCase refuses (getTestCaseRefuses).
+func (ts *TestYaml) TestCaseIndex(ctx context.Context, testSetID string, note func(*models.TestCase)) (cases []*models.TestCase, ok bool, err error) {
+	if getTestCaseRefuses(testSetID) {
+		return nil, false, nil
+	}
+	misnamed := ""
+	cases, err = ts.getTestCasesKept(ctx, testSetID, func(ref testCaseFileRef, tc *models.TestCase) *models.TestCase {
+		if (tc.Name != ref.name || getTestCaseRefuses(ref.name)) && misnamed == "" {
+			misnamed = ref.name
+		}
+		if note != nil {
+			note(tc)
+		}
+		return IndexCopy(tc)
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	if misnamed != "" {
+		ts.logger.Debug("a test case file is not named as its test case: the test set is read whole",
+			zap.String("testset", testSetID), zap.String("file", misnamed))
+		return nil, false, nil
+	}
+	return cases, true, nil
+}
+
+// IndexCopy is tc without what only sending and judging it read: its request
+// and response bodies (Body, BodyRaw, Binary, Form, a gRPC message's
+// DecodedData), its curl and its mocks. Every other field is tc's, shared
+// with it, not copied: names, kind, times, URL, method, protocol, headers,
+// status, noise, assertions, app port, origin and the real destinations.
+//
+// A streamed response keeps one empty frame in place of its frames, so a
+// predicate that reads whether a response has frames
+// (pkg.IsHTTPStreamingTestCase) says of the copy what it says of tc. A gRPC
+// call keeps each of its messages, with no data: its message count and order
+// (Seq) stand.
+func IndexCopy(tc *models.TestCase) *models.TestCase {
+	if tc == nil {
+		return nil
+	}
+	c := *tc
+	c.HTTPReq.Body, c.HTTPReq.BodyRaw, c.HTTPReq.Binary, c.HTTPReq.Form = "", nil, "", nil
+	c.HTTPResp.Body, c.HTTPResp.BodyRaw, c.HTTPResp.Binary = "", nil, ""
+	c.HTTPResp.StreamBody = nil
+	if len(tc.HTTPResp.StreamBody) > 0 {
+		c.HTTPResp.StreamBody = []models.HTTPStreamChunk{{}}
+	}
+	c.GrpcReq.Body.DecodedData = ""
+	c.GrpcReq.AdditionalMessages = withoutData(tc.GrpcReq.AdditionalMessages)
+	c.GrpcResp.Body.DecodedData = ""
+	c.GrpcResp.AdditionalMessages = withoutData(tc.GrpcResp.AdditionalMessages)
+	c.Curl = ""
+	c.Mocks = nil
+	return &c
+}
+
+// withoutData is msgs, each without its DecodedData.
+func withoutData(msgs []models.GrpcLengthPrefixedMessage) []models.GrpcLengthPrefixedMessage {
+	if msgs == nil {
+		return nil
+	}
+	out := make([]models.GrpcLengthPrefixedMessage, len(msgs))
+	for i, m := range msgs {
+		m.DecodedData = ""
+		out[i] = m
+	}
+	return out
+}
+
+// getTestCasesKept is GetTestCasesKept with each case's file (ref) given to
+// keep beside it.
+func (ts *TestYaml) getTestCasesKept(ctx context.Context, testSetID string, keep func(testCaseFileRef, *models.TestCase) *models.TestCase) ([]*models.TestCase, error) {
 	tcs := []*models.TestCase{}
 	TestPath, refs, ok, err := ts.testCaseFiles(testSetID)
 	if err != nil {
@@ -662,7 +757,7 @@ func (ts *TestYaml) GetTestCasesKept(ctx context.Context, testSetID string, keep
 				utils.LogError(ts.logger, err, "failed to decode json testcase", zap.String("testcase name", name))
 				return nil, err
 			}
-			if kept := keep(tc); kept != nil {
+			if kept := keep(ref, tc); kept != nil {
 				tcs = append(tcs, kept)
 			}
 			continue
@@ -684,7 +779,7 @@ func (ts *TestYaml) GetTestCasesKept(ctx context.Context, testSetID string, keep
 			utils.LogError(ts.logger, err, "failed to decode the testcase")
 			return nil, err
 		}
-		if kept := keep(tc); kept != nil {
+		if kept := keep(ref, tc); kept != nil {
 			tcs = append(tcs, kept)
 		}
 	}

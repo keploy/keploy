@@ -638,8 +638,9 @@ type interruptedSets interface {
 // failed and refused: none of its test cases is removed. It reports whether
 // it refused the set. Any other error of the store's (a set directory it
 // cannot read) is returned as itself, as an unreadable set's is; err is also
-// a failure to save the set's results.
-func (r *Replayer) refuseInterruptedSet(ctx context.Context, testRunID, testSetID string, testCases []*models.TestCase, started time.Time) (bool, error) {
+// a failure to save the set's results. lazy reads each test case whole for
+// its row, when the set's test cases are its index (setCasesOf).
+func (r *Replayer) refuseInterruptedSet(ctx context.Context, testRunID, testSetID string, testCases []*models.TestCase, lazy *lazyCases, started time.Time) (bool, error) {
 	store, ok := r.testDB.(interruptedSets)
 	if !ok {
 		return false, nil
@@ -661,7 +662,8 @@ func (r *Replayer) refuseInterruptedSet(ctx context.Context, testRunID, testSetI
 	}}
 	results := make([]models.TestResult, 0, len(testCases))
 	for _, tc := range testCases {
-		res := r.refusedResult(testSetID, tc, refusal, models.TestSetRefused)
+		// Read whole for its request (lazy), dropped once its row is.
+		res := r.refusedResult(testSetID, lazy.wholeOr(ctx, tc), refusal, models.TestSetRefused)
 		if err := r.insertTestCaseResult(ctx, testRunID, testSetID, res); err != nil {
 			utils.LogError(r.logger, err, "failed to insert test case result for a test that was not sent")
 			return true, err

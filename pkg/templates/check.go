@@ -2,8 +2,10 @@ package templates
 
 import (
 	"fmt"
+	"iter"
 	"net/http"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -335,8 +337,78 @@ func useType(p Placeholder) string {
 
 // Check reads every placeholder in cases before any is run. Only a
 // placeholder whose key the test set defines can be refused: any other is
-// text (rule 6), so a set with no templates is never refused anything.
+// text (rule 6), so a set with no templates is never refused anything. It
+// reads cases in the order a replay runs them (RunOrder).
 func (r *Run) Check(cases []*models.TestCase, opts CheckOptions) CheckResult {
+	return r.CheckSeq(RunOrder(cases, opts.Streaming), opts)
+}
+
+// RunOrder is cases in the order a replay runs them: the streamed test cases
+// (streaming, never a gRPC one) after the others, each part in the order of
+// cases. A nil test case is left out.
+func RunOrder(cases []*models.TestCase, streaming func(*models.TestCase) bool) iter.Seq[*models.TestCase] {
+	streamed := func(tc *models.TestCase) bool {
+		return tc.Kind != models.GRPC_EXPORT && streaming != nil && streaming(tc)
+	}
+	return func(yield func(*models.TestCase) bool) {
+		for _, late := range []bool{false, true} {
+			for _, tc := range cases {
+				if tc == nil || streamed(tc) != late {
+					continue
+				}
+				if !yield(tc) {
+					return
+				}
+			}
+		}
+	}
+}
+
+// BodiesHoldTemplateText reports whether a body of tc holds template text
+// (Contains, or "{{" alone, which the check names as text outside the
+// grammar): its request's body or form, its response's body or stream
+// frames, or a gRPC message's data. These are the only parts of a test case
+// the check reads that testdb.IndexCopy leaves out, so a test case whose
+// bodies hold none is checked alike without them.
+func BodiesHoldTemplateText(tc *models.TestCase) bool {
+	if tc == nil {
+		return false
+	}
+	text := func(s string) bool { return strings.Contains(s, "{{") || hasEncodedOpen(s) }
+	if text(tc.HTTPReq.Body) || text(tc.HTTPResp.Body) {
+		return true
+	}
+	for _, f := range tc.HTTPReq.Form {
+		if text(f.Key) || slices.ContainsFunc(f.Values, text) {
+			return true
+		}
+	}
+	for _, chunk := range tc.HTTPResp.StreamBody {
+		for _, f := range chunk.Data {
+			if text(f.Key) || text(f.Value) {
+				return true
+			}
+		}
+	}
+	// As the check reads them: each message, NoMessages or not.
+	for _, msgs := range [][]models.GrpcLengthPrefixedMessage{
+		{tc.GrpcReq.Body}, tc.GrpcReq.AdditionalMessages,
+		{tc.GrpcResp.Body}, tc.GrpcResp.AdditionalMessages,
+	} {
+		for _, m := range msgs {
+			if text(m.DecodedData) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// CheckSeq is Check over cases given one at a time, already in the order a
+// replay runs them (RunOrder): a caller that reads each test case whole only
+// as it is reached holds one at a time. The check keeps nothing of a test
+// case but what its result names.
+func (r *Run) CheckSeq(cases iter.Seq[*models.TestCase], opts CheckOptions) CheckResult {
 	c := &checker{run: r, opts: opts, res: CheckResult{Refused: map[string][]Refusal{}, Sends: map[string]map[string]bool{}, keys: map[string]bool{}}, seen: map[string]bool{}, captured: map[string]bool{}, uncaptured: map[string]bool{}, firstUse: map[string]producerUse{}, refusedCapture: map[string]producerUse{}}
 	for k := range r.recorded {
 		c.res.keys[k] = true
@@ -344,29 +416,24 @@ func (r *Run) Check(cases []*models.TestCase, opts CheckOptions) CheckResult {
 	for k := range r.unusable {
 		c.res.keys[k] = true
 	}
-	// In the order a replay runs them: streamed test cases after the others.
-	streamed := func(tc *models.TestCase) bool {
-		return tc.Kind != models.GRPC_EXPORT && opts.Streaming != nil && opts.Streaming(tc)
-	}
-	for _, late := range []bool{false, true} {
-		for _, tc := range cases {
-			if tc == nil || streamed(tc) != late {
-				continue
-			}
-			c.tc = tc
-			switch tc.Kind {
-			case models.GRPC_EXPORT:
-				c.grpc(tc)
-			default:
-				c.inResponse = false
-				c.request(tc.HTTPReq)
-				c.inResponse = true
-				c.response(tc)
-				c.inResponse = false
-			}
-			c.assertions(tc)
+	for tc := range cases {
+		if tc == nil {
+			continue
 		}
+		c.tc = tc
+		switch tc.Kind {
+		case models.GRPC_EXPORT:
+			c.grpc(tc)
+		default:
+			c.inResponse = false
+			c.request(tc.HTTPReq)
+			c.inResponse = true
+			c.response(tc)
+			c.inResponse = false
+		}
+		c.assertions(tc)
 	}
+	c.tc = nil
 	return c.res
 }
 

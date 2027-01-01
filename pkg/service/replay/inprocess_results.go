@@ -163,7 +163,8 @@ func (k *inProcessResults) forget(testRunID, testSetID string) {
 // in-process fields to put back on it when it is read back
 // (inProcessResults). Every insert of a test result goes through it.
 func (r *Replayer) insertTestCaseResult(ctx context.Context, testRunID, testSetID string, res *models.TestResult) error {
-	if err := r.reportDB.InsertTestCaseResult(ctx, testRunID, testSetID, res); err != nil {
+	// Stored without its bodies when they are kept in a file (r.spill).
+	if err := r.reportDB.InsertTestCaseResult(ctx, testRunID, testSetID, r.spilled(res)); err != nil {
 		// No row stored, so none read back for it: nothing to keep.
 		return err
 	}

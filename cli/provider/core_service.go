@@ -70,6 +70,14 @@ func Get(ctx context.Context, cmd string, cfg *config.Config, logger *zap.Logger
 		if !log.IsQuietMode() {
 			r.SetConsole(os.Stdout)
 		}
+		// keploy's CLI built the replayer's TestDB (the yaml test store, read
+		// unfiltered), its hooks (which read no result body after it is
+		// reported) and its ReportDB (the yaml report store, which puts
+		// spilled bodies back as it writes), so it can hold a set's test
+		// cases and results without their bodies (#5796). A program that
+		// embeds the replayer opts in for its own stores (SetLazyRun);
+		// SetTestHooks and SetReportDB turn the spill off.
+		r.SetLazyRun(replay.LazyRun{Index: commonServices.YamlTestDB, SpillResultBodies: true})
 	}
 	// mockSvc reuses the SAME AgentClient instrumentation, mock/mapping DBs and
 	// (in enterprise) RecordHooks that record/replay use, so every runtime
