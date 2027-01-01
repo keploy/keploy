@@ -1,0 +1,7 @@
+HTTP/1.1 200 OK
+Content-Type: application/x-test-echo
+X-Test-Header: keploy-corpus
+Date: Sat, 19 Dec 2026 09:03:41 GMT
+Content-Length: 16
+
+chunked-body-123

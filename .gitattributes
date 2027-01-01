@@ -1,0 +1,4 @@
+# Captured wire bytes are content-exact: CRLF pairs inside HTTP
+# messages must never be normalized away by autocrlf.
+pkg/agent/proxy/integrations/http/testdata/** -text
+pkg/agent/proxy/integrations/mysql/wire/phase/query/testdata/** -text
