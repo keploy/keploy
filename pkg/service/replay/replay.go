@@ -38,6 +38,7 @@ import (
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/localfile"
 	"go.keploy.io/server/v3/pkg/service/realclient"
+	"go.keploy.io/server/v3/pkg/service/testmap"
 	"go.keploy.io/server/v3/pkg/templates"
 	"go.keploy.io/server/v3/utils"
 	keployLog "go.keploy.io/server/v3/utils/log"
@@ -968,6 +969,7 @@ type Replayer struct {
 	// inProcess keeps the in-process fields of the results this run
 	// inserts, for the report store's copies read back (inProcessResults).
 	inProcess inProcessResults
+	testMap   *testmap.Collector
 }
 
 // GetMockMismatchFailures returns a copy of the accumulated mock mismatch failures.
@@ -1006,6 +1008,7 @@ func NewReplayer(logger *zap.Logger, testDB TestDB, mockDB MockDB, reportDB Repo
 		completeTestReport:   make(map[string]TestReportVerdict),
 		failedTCsBySetID:     make(map[string][]string),
 		mockMismatchFailures: NewTestFailureStore(),
+		testMap:              testmap.NewCollector(),
 	}
 }
 
@@ -1115,6 +1118,26 @@ func (r *Replayer) SetStoreMocksPrelude(p models.StoreMocksPrelude) error {
 func (r *Replayer) Start(ctx context.Context) (err error) {
 
 	r.logger.Debug("Starting Keploy replay... Please wait.")
+	if r.testMapEnabled() {
+		defer func() {
+			if err := r.testMap.Write(r.testMapPath()); err != nil {
+				r.logger.Warn("failed to write test map", zap.Error(err))
+			}
+		}()
+		if manifest := r.config.Selection.ManifestPath; manifest != "" {
+			if !filepath.IsAbs(manifest) && r.config.Path != "" {
+				manifest = filepath.Join(r.config.Path, manifest)
+			}
+			endpoints, discoverErr := (testmap.ManifestDiscoverer{
+				File: manifest,
+			}).Discover("")
+			if discoverErr != nil {
+				r.logger.Warn("failed to load route manifest", zap.Error(discoverErr))
+			} else {
+				r.testMap.SetEndpoints(endpoints)
+			}
+		}
+	}
 	// A run of keploy test is a session of its own: what its log names by a
 	// path tag it names under a key drawn now, carried in ctx
 	// (models.LogKeySession), which no other run's tag agrees with, in this
@@ -2162,6 +2185,27 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 		utils.SetExitCodeOnce(errCode)
 	}
 	return runErr
+}
+
+func (r *Replayer) testMapPath() string {
+	configured := r.config.Selection.TestMapPath
+	if configured == "" {
+		configured = filepath.Join("keploy", "test-map.yaml")
+	}
+	if filepath.IsAbs(configured) {
+		return configured
+	}
+	if r.config.Path == "" {
+		return configured
+	}
+	if filepath.Clean(configured) == filepath.Join("keploy", "test-map.yaml") {
+		return filepath.Join(r.config.Path, "test-map.yaml")
+	}
+	return filepath.Join(r.config.Path, configured)
+}
+
+func (r *Replayer) testMapEnabled() bool {
+	return r.testMap != nil && r.config.Selection.Enabled
 }
 
 // replayRunOutcome decides how a replay run reports itself: the process exit
@@ -4239,6 +4283,11 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// deferred streaming pass does not run in the recorded order.
 	streamingOutOfOrder := false
 	for _, testCase := range testCases {
+		// Record every case, even ones the selection filter below skips, so the
+		// test map describes the whole suite.
+		if r.testMapEnabled() {
+			r.testMap.Add(testSetID, testCase)
+		}
 		if _, ok := selectedTests[testCase.Name]; !ok && len(selectedTests) != 0 {
 			continue
 		}
