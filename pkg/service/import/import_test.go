@@ -850,6 +850,82 @@ func TestConstructRequest_UrlencodedBodyReachesTheTestcaseEncoded(t *testing.T) 
 	}, parsed)
 }
 
+func TestConstructRequest_SkipsDisabledHeadersAndUrlencodedFields(t *testing.T) {
+	tests := []struct {
+		name       string
+		req        *PostmanRequest
+		wantHeader map[string]string
+		wantBody   string
+	}{
+		{
+			name: "disabled header and urlencoded field are dropped",
+			req: &PostmanRequest{
+				Method: "POST",
+				URL:    "https://example.com/submit",
+				Header: []map[string]interface{}{
+					{"key": "X-Debug", "value": "1", "disabled": true},
+					{"key": "X-Keep", "value": "yes"},
+				},
+				Body: PostmanRequestBody{
+					Mode: "urlencoded",
+					Urlencoded: []map[string]interface{}{
+						{"key": "a", "value": "1"},
+						{"key": "b", "value": "2", "disabled": true},
+					},
+				},
+			},
+			wantHeader: map[string]string{"X-Keep": "yes"},
+			wantBody:   "a=1",
+		},
+		{
+			name: "only a boolean true disables an entry",
+			req: &PostmanRequest{
+				Method: "POST",
+				URL:    "https://example.com/submit",
+				Header: []map[string]interface{}{
+					{"key": "X-String", "value": "kept", "disabled": "true"},
+					{"key": "X-False", "value": "kept", "disabled": false},
+				},
+				Body: PostmanRequestBody{
+					Mode: "urlencoded",
+					Urlencoded: []map[string]interface{}{
+						{"key": "string", "value": "kept", "disabled": "true"},
+						{"key": "false", "value": "kept", "disabled": false},
+					},
+				},
+			},
+			wantHeader: map[string]string{"X-String": "kept", "X-False": "kept"},
+			wantBody:   "string=kept&false=kept",
+		},
+		{
+			name: "everything disabled leaves an empty request",
+			req: &PostmanRequest{
+				Method: "GET",
+				URL:    "https://example.com/nothing",
+				Header: []map[string]interface{}{
+					{"key": "X-Debug", "value": "1", "disabled": true},
+				},
+				Body: PostmanRequestBody{
+					Mode: "urlencoded",
+					Urlencoded: []map[string]interface{}{
+						{"key": "b", "value": "2", "disabled": true},
+					},
+				},
+			},
+			wantHeader: map[string]string{},
+			wantBody:   "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := constructRequest(tt.req, nil)
+			assert.Equal(t, tt.wantHeader, got.Header)
+			assert.Equal(t, tt.wantBody, got.Body)
+		})
+	}
+}
+
 func TestReplaceTemplateVarsResolvesPostmanVariableNames(t *testing.T) {
 	tests := []struct {
 		name  string
