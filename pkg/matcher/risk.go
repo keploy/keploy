@@ -166,6 +166,11 @@ func ComputeFailureAssessmentJSON(expJSON, actJSON string, bodyNoise map[string]
 	bothSides(&expMaps, &actMaps)
 
 	added, removed, typeChanges, valueChanges := diffMaps(expMaps, actMaps)
+	if valuesOnlyNoise(bodyNoise) {
+		// The test ignores every value (`body: {"*": []}`): only structure
+		// can have failed it, so value changes must not be named as the cause.
+		valueChanges = nil
+	}
 
 	assess := &models.FailureAssessment{
 		AddedFields:   added,
