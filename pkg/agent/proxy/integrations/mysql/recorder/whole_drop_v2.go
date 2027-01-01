@@ -316,6 +316,12 @@ func seqLater(a, b uint32) uint32 {
 	return a
 }
 
+// errOverlapOrderCaptureLoss is returned by clientHasCommandBefore when
+// Session.Order reports per-connection capture loss or leaves bytes before
+// limit unconfirmed while verifying whether a client command preceded a
+// response across a ConnSeq gap.
+var errOverlapOrderCaptureLoss = errors.New("session order reported capture loss")
+
 // clientHasCommandBefore reports whether ClientStream's next unread chunk was
 // captured strictly before limit (Chunk.CapturedBefore). It first peeks
 // non-blockingly; if no chunk is buffered yet, it asks the producer via
@@ -324,53 +330,97 @@ func seqLater(a, b uint32) uint32 {
 // the producer confirms none remains. When the producer does not supply
 // Session.Order (e.g. synthetic tests or unordered capture), it falls back to
 // waiting up to settle for an in-flight chunk or stream end.
-func clientHasCommandBefore(sess *supervisor.Session, limit uint32, settle time.Duration) bool {
+//
+// Fail-closed rules:
+//   - When Session.Order is present, any non-clean-EOF stream error (such as
+//     fakeconn.ErrClosed on reader shutdown, read deadline, or ErrUnnumbered),
+//     an Order refusal (ok=false with changed=nil or at EOF), Consumed() < end
+//     at EOF, or a new capture loss flagged by Order returns a non-nil error so
+//     the caller fails closed instead of pairing an unconfirmed response.
+//     Context cancellation alone is NOT an interruption: a cancelled ctx is the
+//     normal recording stop and behind-at-stop draining continues while Order
+//     can still answer by its contract.
+//   - When Session.Order is nil, clean io.EOF (including behind-at-stop
+//     draining) and live-ctx fakeconn.ErrClosed remain clean ends, while
+//     cancelled-ctx close, read deadlines, and ErrUnnumbered fail closed.
+func clientHasCommandBefore(ctx context.Context, sess *supervisor.Session, limit uint32, settle time.Duration) (bool, error) {
 	if limit == 0 {
-		return false
+		return false, nil
+	}
+	orderAfterCleanEOF := func() error {
+		if sess.Order == nil {
+			return nil
+		}
+		beforeLoss := sess.HasCaptureLoss()
+		end, ok, _ := sess.StreamedBefore(fakeconn.FromClient, limit)
+		if !beforeLoss && sess.HasCaptureLoss() {
+			return errOverlapOrderCaptureLoss
+		}
+		if !ok || sess.ClientStream.Consumed() < end {
+			return io.EOF
+		}
+		return nil
 	}
 	c, err := sess.ClientStream.PeekOrStop(closedStop)
 	if err == nil {
-		return c.ConnSeq != 0 && c.CapturedBefore(limit)
+		return c.ConnSeq != 0 && c.CapturedBefore(limit), nil
 	}
 	if !errors.Is(err, fakeconn.ErrStopped) {
-		return false
+		if errors.Is(err, io.EOF) {
+			return false, orderAfterCleanEOF()
+		}
+		if sess.Order == nil && streamEndedCleanly(ctx, err) {
+			return false, nil
+		}
+		return false, err
 	}
 	if sess.Order != nil {
 		for {
+			beforeLoss := sess.HasCaptureLoss()
 			end, ok, changed := sess.StreamedBefore(fakeconn.FromClient, limit)
+			if !beforeLoss && sess.HasCaptureLoss() {
+				return false, errOverlapOrderCaptureLoss
+			}
 			if ok {
 				if sess.ClientStream.Consumed() >= end {
-					return false
+					return false, nil
 				}
 				c, err := sess.ClientStream.PeekOrStop(nil)
 				if err != nil {
-					return false
+					return false, err
 				}
-				return c.ConnSeq != 0 && c.CapturedBefore(limit)
+				return c.ConnSeq != 0 && c.CapturedBefore(limit), nil
 			}
 			if changed == nil {
-				break
+				return false, errOverlapOrderCaptureLoss
 			}
 			c, err := sess.ClientStream.PeekOrStop(changed)
 			if err == nil {
-				return c.ConnSeq != 0 && c.CapturedBefore(limit)
+				return c.ConnSeq != 0 && c.CapturedBefore(limit), nil
 			}
-			if !errors.Is(err, fakeconn.ErrStopped) {
-				return false
+			if errors.Is(err, fakeconn.ErrStopped) {
+				continue
 			}
+			if errors.Is(err, io.EOF) {
+				return false, orderAfterCleanEOF()
+			}
+			return false, err
 		}
 	}
 	if settle <= 0 {
-		return false
+		return false, nil
 	}
 	stop := make(chan struct{})
 	timer := time.AfterFunc(settle, func() { close(stop) })
 	defer timer.Stop()
 	c, err = sess.ClientStream.PeekOrStop(stop)
-	if err != nil {
-		return false
+	if err == nil {
+		return c.ConnSeq != 0 && c.CapturedBefore(limit), nil
 	}
-	return c.ConnSeq != 0 && c.CapturedBefore(limit)
+	if errors.Is(err, fakeconn.ErrStopped) || errors.Is(err, io.EOF) || streamEndedCleanly(ctx, err) {
+		return false, nil
+	}
+	return false, err
 }
 
 // shouldHoldForOverlap reports whether an exchange whose command ended in
@@ -379,22 +429,22 @@ func clientHasCommandBefore(sess *supervisor.Session, limit uint32, settle time.
 // than only respStart) catches both whole-response drops and truncated single-
 // packet OK/ERR responses that silently pull bytes from the next command's
 // response to satisfy their claimed payload length.
-func shouldHoldForOverlap(sess *supervisor.Session, cmdLast, respEnd uint32) bool {
+func shouldHoldForOverlap(ctx context.Context, sess *supervisor.Session, cmdLast, respEnd uint32) (bool, error) {
 	if cmdLast == 0 || respEnd == 0 {
-		return false
+		return false, nil
 	}
 	// Unordered streams (e.g. constant ConnSeq 1) cannot order the two
 	// directions; cmdLast is not captured before respEnd there.
 	if !(fakeconn.Chunk{ConnSeq: cmdLast}).CapturedBefore(respEnd) {
-		return false
+		return false, nil
 	}
 	// Fast path: when ClientStream is at a chunk boundary and respEnd is
 	// the immediately next capture sequence after cmdLast, no client chunk
 	// can exist with cmdLast < c < respEnd.
 	if sess.ClientStream.AtChunkBoundary() && respEnd == connSeqNext(cmdLast) {
-		return false
+		return false, nil
 	}
-	return clientHasCommandBefore(sess, respEnd, overlapSettleWindow)
+	return clientHasCommandBefore(ctx, sess, respEnd, overlapSettleWindow)
 }
 
 // responseImpossibleForCommand checks protocol-level response-shape invariants
