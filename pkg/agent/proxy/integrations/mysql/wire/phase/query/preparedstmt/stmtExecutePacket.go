@@ -102,7 +102,7 @@ func DecodeStmtExecute(_ context.Context, logger *zap.Logger, data []byte, prepa
 				return nil, io.ErrUnexpectedEOF
 			}
 			pos += n
-			packet.ParameterCount = int(paramCount)
+			packet.ParameterCount = int(paramCount) // #nosec G115 -- wrapped values are caught by the ParameterCount < 0 check below
 		}
 
 		if packet.ParameterCount == 0 {
@@ -164,10 +164,11 @@ func DecodeStmtExecute(_ context.Context, logger *zap.Logger, data []byte, prepa
 						logger.Error("unexpected end of data while reading parameter_name string", zap.Int("position", pos), zap.Int("data_length", len(data)), zap.Int("parameter_index", i), zap.Uint64("name_length", nameLen))
 						return nil, io.ErrUnexpectedEOF
 					}
+					nameLenInt := int(nameLen) // #nosec G115 -- bounds-checked unconverted immediately above
 					if nameLen > 0 {
-						packet.Parameters[i].Name = string(data[pos : pos+int(nameLen)])
+						packet.Parameters[i].Name = string(data[pos : pos+nameLenInt])
 					}
-					pos += int(nameLen)
+					pos += nameLenInt
 				}
 			}
 		} else {
@@ -243,12 +244,13 @@ func DecodeStmtExecute(_ context.Context, logger *zap.Logger, data []byte, prepa
 					return nil, io.ErrUnexpectedEOF
 				}
 
-				if intUtil.IsASCII(string(data[pos : pos+int(length)])) {
-					param.Value = string(data[pos : pos+int(length)])
+				lengthInt := int(length) // #nosec G115 -- bounds-checked unconverted immediately above
+				if intUtil.IsASCII(string(data[pos : pos+lengthInt])) {
+					param.Value = string(data[pos : pos+lengthInt])
 				} else {
-					param.Value = intUtil.EncodeBase64(data[pos : pos+int(length)])
+					param.Value = intUtil.EncodeBase64(data[pos : pos+lengthInt])
 				}
-				pos += int(length)
+				pos += lengthInt
 			case mysql.FieldTypeLong:
 				if len(data[pos:]) < 4 {
 					return nil, fmt.Errorf("malformed FieldTypeLong value")
@@ -381,13 +383,14 @@ func legacyParameters(values []byte, packet *mysql.StmtExecutePacket, longDataPa
 		if length > uint64(len(values)-pos) {
 			return nil
 		}
-		v := values[pos : pos+int(length)]
+		lengthInt := int(length) // #nosec G115 -- bounds-checked unconverted immediately above
+		v := values[pos : pos+lengthInt]
 		if intUtil.IsASCII(string(v)) {
 			params[i].Value = string(v)
 		} else {
 			params[i].Value = intUtil.EncodeBase64(v)
 		}
-		pos += int(length)
+		pos += lengthInt
 	}
 	return params
 }

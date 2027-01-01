@@ -148,8 +148,9 @@ func DecodeColumn(_ context.Context, _ *zap.Logger, b []byte, framing mysql.Meta
 		}
 
 		//default value string[$len]
-		packet.DefaultValue = string(b[pos:(pos + int(defaultValueLength))])
-		pos += int(defaultValueLength)
+		defaultLenInt := int(defaultValueLength) // #nosec G115 -- bounds-checked unconverted immediately above
+		packet.DefaultValue = string(b[pos:(pos + defaultLenInt)])
+		pos += defaultLenInt
 	}
 
 	return packet, pos, nil
@@ -167,7 +168,8 @@ func decodeExtendedMetadata(b []byte) ([]mysql.ColumnExtendedMetadata, int, erro
 	if size > uint64(len(b)-n) {
 		return nil, 0, fmt.Errorf("column definition's extended type information (%d bytes) overruns the packet", size)
 	}
-	block := b[n : n+int(size)]
+	sizeInt := int(size) // #nosec G115 -- bounds-checked unconverted immediately above
+	block := b[n : n+sizeInt]
 	var ext []mysql.ColumnExtendedMetadata
 	for len(block) > 0 {
 		kind := block[0]
@@ -178,7 +180,7 @@ func decodeExtendedMetadata(b []byte) ([]mysql.ColumnExtendedMetadata, int, erro
 		ext = append(ext, mysql.ColumnExtendedMetadata{Kind: kind, Value: string(value)})
 		block = block[1+m:]
 	}
-	return ext, n + int(size), nil
+	return ext, n + sizeInt, nil
 }
 
 // EncodeColumn encodes packet as a column definition packet (with its 4-byte
