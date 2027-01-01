@@ -81,6 +81,97 @@ func TestAnchorInGapUsesLastStartedTest(t *testing.T) {
 	}
 }
 
+// TestAnchorUsesKindAwareWindowStart pins that an ingress window's start is
+// read by the test case's kind (models.TestCaseWindow): a gRPC test case
+// (Kind GRPC_EXPORT) starts at its GrpcReq.Timestamp, not at the zero
+// HTTPReq.Timestamp, whose UnixNano is a large negative instant that counted
+// as started before every async completion.
+func TestAnchorUsesKindAwareWindowStart(t *testing.T) {
+	base := time.Unix(1000, 0)
+	httpTC := func(name string, at time.Time) *TestCaseContext {
+		return &TestCaseContext{TestCase: &models.TestCase{Name: name, Kind: models.HTTP, HTTPReq: models.HTTPReq{Timestamp: at}}}
+	}
+	grpcTC := func(name string, at time.Time) *TestCaseContext {
+		return &TestCaseContext{TestCase: &models.TestCase{Name: name, Kind: models.GRPC_EXPORT, GrpcReq: models.GrpcReq{Timestamp: at}}}
+	}
+
+	tests := []struct {
+		name      string
+		tests     []*TestCaseContext
+		completed time.Time // async response completion time
+		wantID    string
+		wantPos   int
+	}{
+		{
+			name:      "grpc only, completes during first",
+			tests:     []*TestCaseContext{grpcTC("G1", base), grpcTC("G2", base.Add(5*time.Second))},
+			completed: base.Add(3 * time.Second),
+			wantID:    "G1",
+			wantPos:   1,
+		},
+		{
+			name:      "grpc only, completes during second",
+			tests:     []*TestCaseContext{grpcTC("G1", base), grpcTC("G2", base.Add(5*time.Second))},
+			completed: base.Add(6 * time.Second),
+			wantID:    "G2",
+			wantPos:   2,
+		},
+		{
+			name:      "grpc only, completes before first",
+			tests:     []*TestCaseContext{grpcTC("G1", base), grpcTC("G2", base.Add(5*time.Second))},
+			completed: base.Add(-time.Second),
+			wantID:    models.AnchorStartup,
+			wantPos:   0,
+		},
+		{
+			name:      "mixed http and grpc, completes during grpc",
+			tests:     []*TestCaseContext{httpTC("H1", base), grpcTC("G1", base.Add(2*time.Second)), httpTC("H2", base.Add(4*time.Second))},
+			completed: base.Add(3 * time.Second),
+			wantID:    "G1",
+			wantPos:   2,
+		},
+		{
+			name:      "mixed http and grpc, completes during first http",
+			tests:     []*TestCaseContext{httpTC("H1", base), grpcTC("G1", base.Add(2*time.Second)), httpTC("H2", base.Add(4*time.Second))},
+			completed: base.Add(time.Second),
+			wantID:    "H1",
+			wantPos:   1,
+		},
+		{
+			// Insertion order is not start order: a test case that arrives
+			// late may have started earlier (rollover routes such a case by
+			// its request time), so the anchor must be decided by the
+			// recorded windows alone.
+			name:      "mixed, inserted out of start order",
+			tests:     []*TestCaseContext{grpcTC("G2", base.Add(5*time.Second)), httpTC("H1", base.Add(time.Second)), grpcTC("G1", base.Add(3*time.Second))},
+			completed: base.Add(4 * time.Second),
+			wantID:    "G1",
+			wantPos:   2,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newAsyncRec()
+			for _, c := range tc.tests {
+				if err := r.AfterTestCaseInsert(context.Background(), c); err != nil {
+					t.Fatalf("AfterTestCaseInsert(%s): %v", c.TestCase.Name, err)
+				}
+			}
+			m := egress("lane", tc.completed)
+			if err := r.BeforeMockInsert(context.Background(), &MockContext{Mock: m}); err != nil {
+				t.Fatalf("BeforeMockInsert: %v", err)
+			}
+			a := m.Spec.Async
+			if a == nil {
+				t.Fatal("egress mock was not stamped async")
+			}
+			if a.AnchorAfter != tc.wantID || a.AnchorPos != tc.wantPos {
+				t.Fatalf("anchor = (%q, %d), want (%q, %d)", a.AnchorAfter, a.AnchorPos, tc.wantID, tc.wantPos)
+			}
+		})
+	}
+}
+
 func TestStartupAnchorBeforeFirstTest(t *testing.T) {
 	r := newAsyncRec()
 	m := egress("lane", time.Unix(500, 0))
