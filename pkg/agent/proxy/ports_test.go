@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strings"
 	"testing"
 
@@ -40,5 +41,21 @@ func TestATakenPortThatMayNotMoveFailsAsOneToStartAgain(t *testing.T) {
 	other := errors.New("bind refused")
 	if err := p.bindOrMove("proxy", &p.Port, func(uint32) error { return other }, func() {}); !errors.Is(err, other) || errors.Is(err, utils.ErrPortTaken) {
 		t.Fatalf("bindOrMove: %v; want the bind's own error, untagged", err)
+	}
+}
+
+// A bind the OS refuses for permission (a port below 1024 without root) keeps
+// its cause and says what to do next, naming the real flags.
+func TestAPermissionDeniedBindSaysWhatToDo(t *testing.T) {
+	p := &Proxy{logger: zap.NewNop(), Port: 80}
+	denied := &net.OpError{Op: "listen", Net: "tcp", Err: os.ErrPermission}
+	err := p.bindOrMove("proxy", &p.Port, func(uint32) error { return denied }, func() {})
+	if !errors.Is(err, os.ErrPermission) || errors.Is(err, utils.ErrPortTaken) {
+		t.Fatalf("bindOrMove: %v; want the permission error, untagged", err)
+	}
+	for _, want := range []string{"port 80", "sudo", "--proxy-port", "--dns-port"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("bindOrMove: %q lacks %q", err, want)
+		}
 	}
 }
