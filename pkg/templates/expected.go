@@ -93,6 +93,9 @@ type edit struct {
 // places are found with each key at the value it has before this response's
 // captures, and the body is rendered with each key at its value after them.
 func (r *Run) Expected(exp, answer models.HTTPResp, opts ExpectOptions) Resolved {
+	if len(exp.StreamBody) > 0 && !exp.BodyUndecoded {
+		exp.SyncBody()
+	}
 	exp.Header = r.renamed(exp.Header)
 	out := exp
 	out.Header = copyStringMap(exp.Header)
@@ -192,6 +195,12 @@ func (r *Run) Expected(exp, answer models.HTTPResp, opts ExpectOptions) Resolved
 			continue
 		}
 		out.Header[name] = renderAround(v, headerEdits[name], r)
+	}
+	if len(out.StreamBody) > 0 && !out.BodyUndecoded {
+		if streamHasPlaceholder(out.StreamBody) {
+			out.StreamBody = renderStreamFrames(out.StreamBody, r)
+		}
+		out.SyncBody()
 	}
 	res.Resp = out
 
@@ -1182,10 +1191,11 @@ func StreamFrames(exp models.HTTPResp) []models.HTTPStreamChunk {
 	if len(exp.StreamBody) > 0 {
 		return exp.StreamBody
 	}
-	if exp.Body == "" {
+	body := exp.BodyText()
+	if body == "" {
 		return nil
 	}
-	return models.StreamChunksOf(exp.Header, exp.Body)
+	return models.StreamChunksOf(exp.Header, body)
 }
 
 // framesWithUses is StreamFrames when a frame holds a use, else nil. A body
@@ -1194,7 +1204,7 @@ func (r *Run) framesWithUses(exp models.HTTPResp) []models.HTTPStreamChunk {
 	if r.Empty() {
 		return nil
 	}
-	if len(exp.StreamBody) == 0 && !Contains(exp.Body) {
+	if len(exp.StreamBody) == 0 && !Contains(exp.BodyText()) {
 		return nil
 	}
 	frames := StreamFrames(exp)
@@ -1332,7 +1342,7 @@ func (r *Run) ExpectedStart(exp, answer models.HTTPResp, opts ExpectOptions) map
 	f := r.fork()
 	resolved := f.Expected(exp, answer, opts).Resp.Header
 	bodyCaptures := map[string]bool{}
-	for _, p := range Find(exp.Body) {
+	for _, p := range Find(exp.BodyText()) {
 		if p.Capture {
 			bodyCaptures[p.Key] = true
 		}
@@ -1364,6 +1374,9 @@ func (r *Run) ExpectedStart(exp, answer models.HTTPResp, opts ExpectOptions) map
 // comparison reads, are rendered field value by field value, each as a body
 // of its own. exp is not changed.
 func (r *Run) ExpectedNoAnswer(exp models.HTTPResp) models.HTTPResp {
+	if len(exp.StreamBody) > 0 && !exp.BodyUndecoded {
+		exp.SyncBody()
+	}
 	out := exp
 	out.Header = copyStringMap(r.renamed(exp.Header))
 	if r.Empty() {
@@ -1373,13 +1386,23 @@ func (r *Run) ExpectedNoAnswer(exp models.HTTPResp) models.HTTPResp {
 		out.Header[name] = renderRaw(v, r.use, r)
 	}
 	out.Body = renderBody(exp.Body, "", r.use, r)
-	if streamHasPlaceholder(exp.StreamBody) {
-		out.StreamBody = make([]models.HTTPStreamChunk, len(exp.StreamBody))
-		for i, c := range exp.StreamBody {
-			out.StreamBody[i] = models.HTTPStreamChunk{TS: c.TS, Data: make([]models.HTTPStreamDataField, len(c.Data))}
-			for j, f := range c.Data {
-				out.StreamBody[i].Data[j] = models.HTTPStreamDataField{Key: f.Key, Value: renderBody(f.Value, "", r.use, r)}
-			}
+	if streamHasPlaceholder(out.StreamBody) {
+		out.StreamBody = renderStreamFrames(out.StreamBody, r)
+	}
+	if len(out.StreamBody) > 0 && !out.BodyUndecoded {
+		out.SyncBody()
+	}
+	return out
+}
+
+// renderStreamFrames returns frames with each field value rendered for their
+// placeholders, on a copy of the frames.
+func renderStreamFrames(frames []models.HTTPStreamChunk, r *Run) []models.HTTPStreamChunk {
+	out := make([]models.HTTPStreamChunk, len(frames))
+	for i, c := range frames {
+		out[i] = models.HTTPStreamChunk{TS: c.TS, Data: make([]models.HTTPStreamDataField, len(c.Data))}
+		for j, f := range c.Data {
+			out[i].Data[j] = models.HTTPStreamDataField{Key: f.Key, Value: renderBody(f.Value, "", r.use, r)}
 		}
 	}
 	return out

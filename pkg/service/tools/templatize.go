@@ -545,7 +545,7 @@ func requestLocations(i int, req models.HTTPReq) []*location {
 // the last is read: it replaces the others (a clear-then-set login), and an
 // empty cookie value ("" included) sets nothing.
 func responseLocations(i int, resp models.HTTPResp) []*location {
-	out := jsonLocations(i, ResponseBody, field{kind: fieldRespBody}, resp.Body)
+	out := jsonLocations(i, ResponseBody, field{kind: fieldRespBody}, resp.BodyText())
 	for _, name := range sortedNames(resp.Header) {
 		v := resp.Header[name]
 		f := field{kind: fieldRespHeader, name: name}
@@ -1241,10 +1241,11 @@ func repeatsOf(tcs []*models.TestCase, captures []capturePlan, untied func(*loca
 			}
 			return ""
 		}
-		if leaves, keys, ok := templates.JSONPlaces(resp.Body); ok {
+		respBody := resp.BodyText()
+		if leaves, keys, ok := templates.JSONPlaces(respBody); ok {
 			for _, l := range leaves {
-				raw := l.Raw(resp.Body)
-				if l.Shadowed || templates.Contains(raw) || !occurs(l.Value(resp.Body), c.value, numeric) {
+				raw := l.Raw(respBody)
+				if l.Shadowed || templates.Contains(raw) || !occurs(l.Value(respBody), c.value, numeric) {
 					continue
 				}
 				switch why := tiedWhy(l.InArray, l.Path); {
@@ -1265,7 +1266,7 @@ func repeatsOf(tcs []*models.TestCase, captures []capturePlan, untied func(*loca
 				}
 			}
 			for _, k := range keys {
-				raw := k.Raw(resp.Body)
+				raw := k.Raw(respBody)
 				if !k.Shadowed && !templates.Contains(raw) && occurs(raw[1:len(raw)-1], c.value, numeric) {
 					if why := tiedWhy(k.InArray, k.Path); why != "" {
 						add("body key "+k.DisplayPath(), "", why)
@@ -1274,7 +1275,7 @@ func repeatsOf(tcs []*models.TestCase, captures []capturePlan, untied func(*loca
 					}
 				}
 			}
-		} else if occurs(withoutPlaceholders(resp.Body), c.value, numeric) {
+		} else if occurs(withoutPlaceholders(respBody), c.value, numeric) {
 			add("body", text, "")
 		}
 		for _, name := range sortedNames(resp.Header) {
@@ -1427,7 +1428,7 @@ func applyEdits(tcs []*models.TestCase, edits map[int]map[field][]edit) map[int]
 			case fieldRespHeader:
 				tc.HTTPResp.Header[f.name] = spliceEdits(tc.HTTPResp.Header[f.name], es)
 			case fieldRespBody:
-				tc.HTTPResp.Body = spliceEdits(tc.HTTPResp.Body, es)
+				tc.HTTPResp.TransformBody(func(body string) string { return spliceEdits(body, es) })
 			}
 		}
 		changed[i] = tc

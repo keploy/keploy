@@ -23,7 +23,7 @@ func MatchSchema(tc *models.TestCase, actualResponse *models.HTTPResp, logger *z
 	// and clear the actual body so the normal comparison runs (empty vs empty).
 	var bodySizeResult models.IntResult
 	if tc.HTTPResp.BodySkipped {
-		actualBodySize := int64(len(actualResponse.Body))
+		actualBodySize := int64(len(actualResponse.BodyText()))
 		bodySizeMatch := tc.HTTPResp.BodySize == actualBodySize
 
 		logger.Info("response body was greater than 1MB during recording, comparing body size",
@@ -36,7 +36,7 @@ func MatchSchema(tc *models.TestCase, actualResponse *models.HTTPResp, logger *z
 		// user's data among it.
 		logger.Debug("actual response body (skipped during recording)",
 			zap.String("testcase", tc.Name),
-			zap.Int("body_bytes", len(actualResponse.Body)))
+			zap.Int("body_bytes", len(actualResponse.BodyText())))
 
 		bodySizeResult = models.IntResult{
 			Normal:   bodySizeMatch,
@@ -45,16 +45,18 @@ func MatchSchema(tc *models.TestCase, actualResponse *models.HTTPResp, logger *z
 		}
 
 		// Clear actual body so body comparison below runs as empty vs empty
-		actualResponse.Body = ""
+		actualResponse.SetBody("")
 	}
 
 	pass := true
+	expBody := tc.HTTPResp.BodyText()
+	actBody := actualResponse.BodyText()
 	undecodedBody := tc.HTTPResp.BodyUndecoded || actualResponse.BodyUndecoded
-	expDisplay := tc.HTTPResp.Body
+	expDisplay := expBody
 	if tc.HTTPResp.BodyUndecoded {
 		expDisplay = base64.StdEncoding.EncodeToString(tc.HTTPResp.BodyRaw)
 	}
-	actDisplay := actualResponse.Body
+	actDisplay := actBody
 	if actualResponse.BodyUndecoded {
 		actDisplay = base64.StdEncoding.EncodeToString(actualResponse.BodyRaw)
 	}
@@ -101,8 +103,8 @@ func MatchSchema(tc *models.TestCase, actualResponse *models.HTTPResp, logger *z
 	} else {
 		// Body Schema Match
 		var expObj, actObj interface{}
-		errExp := json.Unmarshal([]byte(tc.HTTPResp.Body), &expObj)
-		errAct := json.Unmarshal([]byte(actualResponse.Body), &actObj)
+		errExp := json.Unmarshal([]byte(expBody), &expObj)
+		errAct := json.Unmarshal([]byte(actBody), &actObj)
 
 		if errExp == nil && errAct == nil {
 			result.BodyResult[0].Type = models.JSON
@@ -120,7 +122,7 @@ func MatchSchema(tc *models.TestCase, actualResponse *models.HTTPResp, logger *z
 				})
 			} else {
 				// Both non-JSON: fallback to strict equality.
-				bodyMatch := tc.HTTPResp.Body == actualResponse.Body
+				bodyMatch := expBody == actBody
 				result.BodyResult[0].Normal = bodyMatch
 				if !bodyMatch {
 					pass = false

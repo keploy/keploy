@@ -98,13 +98,27 @@ func (h *HTTPReq) UnmarshalJSON(data []byte) error {
 	return readJSONBody(w.Body, &h.Body, "HTTPReq")
 }
 
-// UnmarshalJSON reads h, its body in either form.
+// MarshalJSON writes h as encoding/json writes an HTTPResp. A response that
+// holds only frames carries their flat body, since JSON has no frames.
+func (h HTTPResp) MarshalJSON() ([]byte, error) {
+	f := httpRespFields(h)
+	f.Body = jsonBodyText(h)
+	return marshalJSONAsIs(f)
+}
+
+// UnmarshalJSON reads h, its body in either form. JSON carries no frames, so
+// a response read from JSON has Body as its source.
 func (h *HTTPResp) UnmarshalJSON(data []byte) error {
 	w := httpResp{httpRespFields: (*httpRespFields)(h)}
 	if err := json.Unmarshal(data, &w); err != nil {
 		return err
 	}
-	return readJSONBody(w.Body, &h.Body, "HTTPResp")
+	if err := readJSONBody(w.Body, &h.Body, "HTTPResp"); err != nil {
+		return err
+	}
+	h.StreamBody = nil
+	h.bodyCache = nil
+	return nil
 }
 
 // HTTPReqBodyObject is an HTTPReq as written to a reader that sent
@@ -133,13 +147,27 @@ type HTTPRespBodyObject HTTPResp
 // MarshalJSON writes h as encoding/json writes an HTTPResp, but for a body
 // that is not UTF-8, which it writes as a JSONBody.
 func (h HTTPRespBodyObject) MarshalJSON() ([]byte, error) {
-	if utf8.ValidString(h.Body) {
-		return marshalJSONAsIs(httpRespFields(h))
+	fields := httpRespFields(h)
+	fields.Body = jsonBodyText(HTTPResp(h))
+	if utf8.ValidString(fields.Body) {
+		return marshalJSONAsIs(fields)
 	}
 	return marshalJSONAsIs(struct {
 		httpRespFields
 		Body JSONBody `json:"body"`
-	}{httpRespFields(h), jsonBodyOf(h.Body)})
+	}{fields, jsonBodyOf(fields.Body)})
+}
+
+// jsonBodyText is the body JSON carries: Body, or the flat form of the frames
+// when the body was left to them.
+func jsonBodyText(h HTTPResp) string {
+	if h.Body == "" && len(h.StreamBody) > 0 && !h.BodyUndecoded && !h.BodySkipped {
+		ct := getHeaderValueCaseInsensitiveModel(h.Header, "Content-Type")
+		if ct == "" || httpStreamFormatOf(ct) != HTTPStreamNone || detectStreamBodyKind(h.Header) != streamBodyKindUnknown {
+			return h.bodyFromFrames()
+		}
+	}
+	return h.Body
 }
 
 // TestCaseBodyObjects is a test case as written to a reader that sent
@@ -172,7 +200,7 @@ func (v TestCaseBodyObjects) MarshalJSON() ([]byte, error) {
 // MarshalJSON's output is held and copied again: writing a text test case for a
 // reader that asked costs what it always did.
 func TestCaseJSON(tc *TestCase, bodyObjects bool) interface{} {
-	if bodyObjects && tc != nil && (!utf8.ValidString(tc.HTTPReq.Body) || !utf8.ValidString(tc.HTTPResp.Body)) {
+	if bodyObjects && tc != nil && (!utf8.ValidString(tc.HTTPReq.Body) || !utf8.ValidString(jsonBodyText(tc.HTTPResp))) {
 		return TestCaseBodyObjects{TestCase: tc}
 	}
 	return tc

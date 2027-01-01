@@ -630,7 +630,7 @@ func (c *checker) response(tc *models.TestCase) {
 	// beside uses only of other keys.
 	captures := c.responseCaptures(tc.HTTPResp)
 
-	body := tc.HTTPResp.Body
+	body := tc.HTTPResp.BodyText()
 	switch {
 	case streaming && len(tc.HTTPResp.StreamBody) == 0 && !Contains(body) && !strings.Contains(body, "{{"):
 		// Nothing in the body to read.
@@ -725,7 +725,7 @@ func (c *checker) responseCaptures(resp models.HTTPResp) map[string]bool {
 			}
 		}
 	}
-	note(resp.Body)
+	note(resp.BodyText())
 	for _, v := range resp.Header {
 		note(v)
 	}

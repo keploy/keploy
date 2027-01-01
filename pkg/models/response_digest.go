@@ -75,7 +75,7 @@ func RecordedResponseBytes(m *Mock) (int64, bool) {
 	}
 	switch {
 	case m.Spec.HTTPResp != nil:
-		return int64(len(m.Spec.HTTPResp.Body)), true
+		return int64(len(m.Spec.HTTPResp.BodyText())), true
 	case m.Spec.HTTP2Resp != nil:
 		return int64(len(m.Spec.HTTP2Resp.Body)), true
 	case m.Spec.GRPCResp != nil:
@@ -185,7 +185,7 @@ func ResponsePayloadDigest(m *Mock) (int64, [32]byte) {
 
 	switch {
 	case m.Spec.HTTPResp != nil:
-		writeString(m.Spec.HTTPResp.Body)
+		writeString(m.Spec.HTTPResp.BodyText())
 	case m.Spec.HTTP2Resp != nil:
 		writeString(m.Spec.HTTP2Resp.Body)
 	case m.Spec.GRPCResp != nil:

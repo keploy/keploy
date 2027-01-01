@@ -1462,7 +1462,7 @@ func ReadThroughResponseDigest(mk *Mock) string {
 				strconv.Itoa(mk.Spec.HTTPResp.StatusCode),
 				ct,
 				ce,
-				mk.Spec.HTTPResp.Body,
+				mk.Spec.HTTPResp.BodyText(),
 			)))
 		}
 	case MySQL:

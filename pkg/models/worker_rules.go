@@ -538,7 +538,7 @@ func workerMockResponseText(m *Mock) string {
 		}
 	case HTTP:
 		if m.Spec.HTTPResp != nil {
-			return m.Spec.HTTPResp.Body
+			return m.Spec.HTTPResp.BodyText()
 		}
 	case HTTP2:
 		if m.Spec.HTTP2Resp != nil {

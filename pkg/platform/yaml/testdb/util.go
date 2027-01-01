@@ -85,7 +85,8 @@ func buildHTTPSchema(tc models.TestCase, logger *zap.Logger) models.HTTPSchema {
 // dashboard, whose form sends none, read back from the store), and an entry
 // assigned in a nil map panics.
 func addTimeShapedNoise(tc models.TestCase, noise map[string][]string, logger *zap.Logger) map[string][]string {
-	m, err := FlattenHTTPResponse(pkg.ToHTTPHeader(tc.HTTPResp.Header), tc.HTTPResp.Body)
+	body := tc.HTTPResp.BodyText()
+	m, err := FlattenHTTPResponse(pkg.ToHTTPHeader(tc.HTTPResp.Header), body)
 	if err != nil {
 		utils.LogError(logger, err, "error in flattening http response")
 	}
@@ -127,7 +128,7 @@ func addTimeShapedNoise(tc models.TestCase, noise map[string][]string, logger *z
 	// node the entry would reach, objects, empty ones and nulls included,
 	// which the flattened map does not all list.
 	var doc interface{}
-	if err := json.Unmarshal([]byte(tc.HTTPResp.Body), &doc); err != nil {
+	if err := json.Unmarshal([]byte(body), &doc); err != nil {
 		utils.LogError(logger, err, "error in parsing http response body")
 		return noise
 	}
@@ -336,7 +337,9 @@ func firstNonUTF8Body(tc models.TestCase) (string, bool) {
 	if !utf8.ValidString(tc.HTTPReq.Body) {
 		return "the request body", false
 	}
-	if !utf8.ValidString(tc.HTTPResp.Body) {
+	// An undecoded body is stored in BodyRaw (base64 in JSON), not in the text
+	// body; BodyText reports its raw bytes, which are not meant to be UTF-8.
+	if !tc.HTTPResp.BodyUndecoded && !utf8.ValidString(tc.HTTPResp.BodyText()) {
 		return "the response body", false
 	}
 	return "", true

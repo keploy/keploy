@@ -149,7 +149,7 @@ func (h *HTTP) planHeld(stub *models.Mock, call *http.Request) (*heldAnswer, err
 		method = string(req.Method)
 	}
 	http11 := call != nil && call.ProtoAtLeast(1, 1)
-	if resp.BodyUndecoded || !http11 || wentOutWhole(marks) || !marksFit(marks, len(resp.Body)) || responseHasNoBody(method, resp.StatusCode) {
+	if resp.BodyUndecoded || !http11 || wentOutWhole(marks) || !marksFit(marks, len(resp.BodyText())) || responseHasNoBody(method, resp.StatusCode) {
 		if rawRespBodyLen(stub) >= answerSingleWriteMax {
 			return &heldAnswer{wholeStub: stub, headAt: marks.End()}, nil
 		}
@@ -191,7 +191,7 @@ func marksFit(marks *models.HTTPAnswerMarks, n int) bool {
 // flushed, so the application decodes each as it arrives.
 func (h *HTTP) chunkedAnswer(stub *models.Mock, marks *models.HTTPAnswerMarks) (*heldAnswer, error) {
 	resp := stub.Spec.HTTPResp
-	body := resp.Body
+	body := resp.BodyText()
 	header := pkg.ToWireHTTPHeader(resp.Header, resp.HeaderLineLengths)
 	encoding := ""
 	if e, ok := header["Content-Encoding"]; ok && len(e) > 0 {
