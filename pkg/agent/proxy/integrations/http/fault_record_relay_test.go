@@ -4,6 +4,7 @@ package http
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/neterr"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest"
 )
 
 // Through the relay on real sockets, as the proxy records: an upstream that
@@ -828,6 +830,172 @@ func TestRecordV2_PartAnswerLeftOutWhenTheClientsEndRecordsNoFault(t *testing.T)
 				}
 				if m, ok := c.sess.TakeMockIncomplete(); ok {
 					t.Fatalf("the mark %q is still set: the exchange reported under it did not take it", m)
+				}
+			})
+		}
+	}
+}
+
+// A call keploy records nothing of (a bypass rule's, a skip pass-through's)
+// has no mock to leave out: a part answer whose client's end records no fault
+// leaves nothing out, whatever frames its body, no test case over the call is
+// left out for it (no span), and a mark set during it is cleared. A recordOne
+// rule's first call, its endpoint's representative, is still left out: it
+// would be recorded.
+func TestRecordV2_PartAnswerOfACallRecordedNotAtAllLeavesNothingOut(t *testing.T) {
+	framings := []struct{ name, head, part string }{
+		{"close-delimited", "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n", "01234"},
+		{"Content-Length", "HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n", "01234"},
+		{"chunked", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", "5\r\nabcde\r\n"},
+	}
+	ends := []struct {
+		name   string
+		why    supervisor.NoFaultEnd
+		reason string
+	}{
+		{"the hooks cannot judge the client's end", supervisor.EndUnjudged, supervisor.LeftOutPartwayUnjudged},
+		{"the client's process exited on its own", supervisor.EndAtExit, supervisor.LeftOutPartwayAtExit},
+		{"the recording's stop closed the application", supervisor.EndAtStop, supervisor.LeftOutPartwayAtStop},
+	}
+	rules := []struct {
+		name    string
+		opts    func(*models.OutgoingOptions)
+		leftOut bool
+	}{
+		{"a bypass rule's host", func(o *models.OutgoingOptions) { o.Rules = []models.BypassRule{{Host: "pay.example"}} }, false},
+		{"a skip pass-through's host", func(o *models.OutgoingOptions) {
+			o.PassThroughHosts = []models.PassThroughRule{{Host: "pay.example", Mode: models.PassThroughSkip}}
+		}, false},
+		{"a recordOne pass-through's first call", func(o *models.OutgoingOptions) {
+			o.PassThroughHosts = []models.PassThroughRule{{Host: "pay.example", Mode: models.PassThroughRecordOne}}
+		}, true},
+	}
+	for _, r := range rules {
+		for _, e := range ends {
+			for _, f := range framings {
+				t.Run(r.name+"/"+e.name+"/"+f.name, func(t *testing.T) {
+					c := newRelayedConn(t)
+					c.startRelay(t)
+					r.opts(&c.sess.Opts)
+					c.startParser(t)
+					write(t, c.app, c.src, faultReq)
+					relayed(t, c.dest, faultReq)
+					write(t, c.dest, c.dst, f.head+f.part)
+					relayed(t, c.app, f.head+f.part)
+					c.sess.MarkMockIncomplete("a mark set during the call")
+					if e.why == supervisor.EndAtStop {
+						c.stopBegun.Store(true)
+					} else {
+						c.clientEnd.Store(uint32(e.why))
+					}
+					appClosed(t, c)
+					mocks, err := c.finish(t)
+					if err != nil {
+						t.Fatalf("recordV2 = %v, want nil: no decode failed", err)
+					}
+					if len(mocks) != 0 {
+						t.Fatalf("recorded %d mocks; want none: the answer is not known to be whole", len(mocks))
+					}
+					if r.leftOut {
+						if n := c.mgr.MocksLeftOut(); n != 1 || len(c.spans.all()) != 1 {
+							t.Fatalf("%d mocks left out, spans %v; want the one exchange, spanned: the call would be recorded", n, c.spans.all())
+						}
+						if l := c.leftOut("a mark set during the call: " + e.reason); len(l) != 1 {
+							t.Fatalf("%d left-out lines with the reason %q, want one", len(l), e.reason)
+						}
+						return
+					}
+					if n := c.mgr.MocksLeftOut(); n != 0 || len(c.spans.all()) != 0 {
+						t.Fatalf("%d mocks left out, spans %v; want none: keploy records nothing of the call", n, c.spans.all())
+					}
+					if m, ok := c.sess.TakeMockIncomplete(); ok {
+						t.Fatalf("the mark %q is still set; want it cleared: nothing was recorded for it", m)
+					}
+				})
+			}
+		}
+	}
+}
+
+// A recordOne rule's call that its endpoint's representative already stands
+// for is a duplicate: keploy records nothing of it. Its part answer, whose
+// client's end records no fault, leaves nothing out either, whatever frames
+// it: no span, and the mark set during it is cleared. The two calls share one
+// recorder's dedup, as one parser instance's connections do; the first, its
+// answer whole, is recorded and kept as the representative.
+func TestRecordV2_PartAnswerOfARecordOneDuplicateLeavesNothingOut(t *testing.T) {
+	framings := []struct{ name, head, part string }{
+		{"close-delimited", "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n", "01234"},
+		{"Content-Length", "HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n", "01234"},
+		{"chunked", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", "5\r\nabcde\r\n"},
+	}
+	ends := []struct {
+		name string
+		why  supervisor.NoFaultEnd
+	}{
+		{"the hooks cannot judge the client's end", supervisor.EndUnjudged},
+		{"the client's process exited on its own", supervisor.EndAtExit},
+		{"the recording's stop closed the application", supervisor.EndAtStop},
+	}
+	recordOne := []models.PassThroughRule{{Host: "pay.example", Mode: models.PassThroughRecordOne}}
+	// The endpoint's key holds its resolved destination port: each test
+	// connection listens on its own, so both name port 443, as two calls to
+	// one endpoint do.
+	endpoint := &models.ConditionalDstCfg{Port: 443}
+	startParserOn := func(c *relayedConn, pt *ptRecorder) {
+		go func() {
+			c.done <- (&HTTP{Logger: zaptest.NewLogger(t), ptRecorder: pt}).recordV2(context.Background(), c.sess)
+		}()
+	}
+	for _, e := range ends {
+		for _, f := range framings {
+			t.Run(e.name+"/"+f.name, func(t *testing.T) {
+				pt := &ptRecorder{logger: zap.NewNop()}
+				const whole = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nwhole"
+				first := newRelayedConn(t)
+				first.startRelay(t)
+				first.sess.Opts.PassThroughHosts = recordOne
+				first.sess.Opts.DstCfg = endpoint
+				startParserOn(first, pt)
+				write(t, first.app, first.src, faultReq)
+				relayed(t, first.dest, faultReq)
+				write(t, first.dest, first.dst, whole)
+				relayed(t, first.app, whole)
+				if mocks, err := first.finish(t); err != nil || len(mocks) != 1 {
+					t.Fatalf("the representative: recorded %d mocks, recordV2 = %v; want the one 200, and nil", len(mocks), err)
+				}
+
+				c := newRelayedConn(t)
+				c.startRelay(t)
+				c.sess.Opts.PassThroughHosts = recordOne
+				c.sess.Opts.DstCfg = endpoint
+				startParserOn(c, pt)
+				write(t, c.app, c.src, faultReq)
+				relayed(t, c.dest, faultReq)
+				write(t, c.dest, c.dst, f.head+f.part)
+				relayed(t, c.app, f.head+f.part)
+				c.sess.MarkMockIncomplete("a mark set during the call")
+				if e.why == supervisor.EndAtStop {
+					c.stopBegun.Store(true)
+				} else {
+					c.clientEnd.Store(uint32(e.why))
+				}
+				appClosed(t, c)
+				mocks, err := c.finish(t)
+				if err != nil || len(mocks) != 0 {
+					t.Fatalf("the duplicate: recorded %d mocks, recordV2 = %v; want none, and nil", len(mocks), err)
+				}
+				if n := c.mgr.MocksLeftOut(); n != 0 || len(c.spans.all()) != 0 {
+					var reasons []string
+					for _, l := range c.logs.All() {
+						if l.Message == supervisor.LeftOutWarnMsg || l.Message == supervisor.LeftOutDebugMsg {
+							reasons = append(reasons, fmt.Sprint(l.ContextMap()["reason"]))
+						}
+					}
+					t.Fatalf("%d mocks left out (%q), spans %v; want none: keploy records nothing of a duplicate", n, reasons, c.spans.all())
+				}
+				if m, ok := c.sess.TakeMockIncomplete(); ok {
+					t.Fatalf("the mark %q is still set; want it cleared: nothing was recorded for it", m)
 				}
 			})
 		}
