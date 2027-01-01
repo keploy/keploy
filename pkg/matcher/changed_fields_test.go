@@ -182,8 +182,9 @@ func TestChangedJSONFieldPathsHoldsTheLiveValueUnderARedactedRecording(t *testin
 // the obfuscator did not redact is held to the patterns too, wherever it
 // stands in an array, a null and a number as much as a string, and in a
 // root array; a mixed-case key is named by the lowercase entry keploy.yml's
-// keys are read as. A path no entry with patterns guards keeps the rule
-// before: a redacted recorded value excuses it.
+// keys are read as. A path no entry with patterns guards is excused only when
+// every differing recorded value is redacted: one unredacted value is a real
+// change, even beside a redacted one.
 func TestChangedJSONFieldPathsHoldsEveryUnredactedRecordedValue(t *testing.T) {
 	redacted := func(v string) bool { return v == "REDACTED_abc" }
 	guarded := map[string][]string{"token": {`^t-\d$`}}
@@ -201,7 +202,7 @@ func TestChangedJSONFieldPathsHoldsEveryUnredactedRecordedValue(t *testing.T) {
 		{"a recorded null beside a redacted value", `{"items":[{"token":null},{"token":"REDACTED_abc"}]}`, `{"items":[{"token":"t-1"},{"token":"t-2"}]}`, []string{"items[].token"}},
 		{"a recorded number beside a redacted value", `{"items":[{"token":7},{"token":"REDACTED_abc"}]}`, `{"items":[{"token":"t-1"},{"token":"t-2"}]}`, []string{"items[].token"}},
 		{"a root array, an unredacted value outside", `[{"token":"bbbbbb"},{"token":"REDACTED_abc"}]`, `[{"token":"t-1"},{"token":"t-2"}]`, []string{"[].token"}},
-		{"an unguarded path, the redacted value last", `{"items":[{"v":"plain"},{"v":"REDACTED_abc"}]}`, `{"items":[{"v":"x"},{"v":"y"}]}`, nil},
+		{"an unguarded path, the redacted value last", `{"items":[{"v":"plain"},{"v":"REDACTED_abc"}]}`, `{"items":[{"v":"x"},{"v":"y"}]}`, []string{"items[].v"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			if got := ChangedJSONFieldPaths(c.rec, c.live, guarded, nil, false, redacted); !reflect.DeepEqual(got, c.want) {
