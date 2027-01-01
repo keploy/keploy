@@ -63,6 +63,12 @@ type MockMemoryBudget struct {
 	ContainerBytes   int64 // raw container cgroup limit if known (0 otherwise)
 	Source           string
 	IndexBudgetBytes int64
+	// Bounded is true when BudgetBytes was derived from a real memory limit
+	// (cgroup/container limit, explicit GOMEMLIMIT, or KEPLOY_MOCK_RESIDENT_BUDGET).
+	// False when no limit was detected and the synthetic default-1GiB fallback
+	// was used for cache sizing: hard HTTP 507 rejection must never fire on an
+	// unbounded host where main succeeds.
+	Bounded bool
 }
 
 // WindowBudgetBytes returns the decoded-mock residency budget remaining after
@@ -159,10 +165,12 @@ func resolveMockMemoryBudgetWith(
 
 	var effLimit int64
 	var limitSource string
+	bounded := false
 	switch {
 	case goMemBytes > 0:
 		effLimit = goMemBytes
 		limitSource = "gomemlimit"
+		bounded = true
 		// If cgroup limit is even tighter than GOMEMLIMIT, cap to derived cgroup limit.
 		if containerBytes > 0 {
 			if cgEff := deriveEffectiveGoMemLimit(containerBytes); cgEff > 0 && cgEff < effLimit {
@@ -173,6 +181,7 @@ func resolveMockMemoryBudgetWith(
 	case containerBytes > 0:
 		effLimit = deriveEffectiveGoMemLimit(containerBytes)
 		limitSource = cgroupSource
+		bounded = true
 	default:
 		containerBytes = DefaultMockMemoryLimitBytes
 		effLimit = deriveEffectiveGoMemLimit(DefaultMockMemoryLimitBytes)
@@ -192,6 +201,7 @@ func resolveMockMemoryBudgetWith(
 				if computed > 0 {
 					budgetBytes = computed
 					source = fmt.Sprintf("env-percent(%s of %s)", raw, limitSource)
+					bounded = true
 				}
 			} else if logger != nil {
 				logger.Warn("ignoring invalid KEPLOY_MOCK_RESIDENT_BUDGET percentage",
@@ -203,6 +213,7 @@ func resolveMockMemoryBudgetWith(
 		} else if parsed, err := parseBudgetBytes(raw); err == nil && parsed > 0 {
 			budgetBytes = parsed
 			source = fmt.Sprintf("env-bytes(%s)", raw)
+			bounded = true
 		} else if logger != nil {
 			logger.Warn("ignoring invalid KEPLOY_MOCK_RESIDENT_BUDGET value",
 				zap.String("value", raw),
@@ -222,6 +233,7 @@ func resolveMockMemoryBudgetWith(
 		ContainerBytes:   containerBytes,
 		Source:           source,
 		IndexBudgetBytes: budgetBytes / 2,
+		Bounded:          bounded,
 	}
 }
 

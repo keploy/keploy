@@ -54,8 +54,8 @@ func TestResolveMockMemoryBudgetPrecedenceAndDoubling(t *testing.T) {
 		b := resolveMockMemoryBudgetWith("", func() (int64, string, bool) { return 2 << 30, "cgroup-v1", true }, noGoMem, nil)
 		wantEff := (int64(2<<30) * 70) / 100
 		wantB := (wantEff * 30) / 100
-		if b.BudgetBytes != wantB || b.Source != "cgroup-v1(30%)" {
-			t.Fatalf("got budget=%d source=%q, want %d cgroup-v1(30%%)", b.BudgetBytes, b.Source, wantB)
+		if b.BudgetBytes != wantB || b.Source != "cgroup-v1(30%)" || !b.Bounded {
+			t.Fatalf("got budget=%d source=%q bounded=%v, want %d cgroup-v1(30%%) true", b.BudgetBytes, b.Source, b.Bounded, wantB)
 		}
 	})
 
@@ -63,8 +63,8 @@ func TestResolveMockMemoryBudgetPrecedenceAndDoubling(t *testing.T) {
 		b := resolveMockMemoryBudgetWith("", noCgroup, noGoMem, nil)
 		wantEff := int64(512) << 20 // min(70% of 1GiB, 1GiB - 512MiB)
 		wantB := (wantEff * 30) / 100
-		if b.BudgetBytes != wantB || b.LimitBytes != wantEff || b.Source != "default-1GiB(30%)" {
-			t.Fatalf("got %+v, want B=%d eff=%d default-1GiB(30%%)", b, wantB, wantEff)
+		if b.BudgetBytes != wantB || b.LimitBytes != wantEff || b.Source != "default-1GiB(30%)" || b.Bounded {
+			t.Fatalf("got %+v, want B=%d eff=%d default-1GiB(30%%) bounded=false", b, wantB, wantEff)
 		}
 	})
 
@@ -74,8 +74,8 @@ func TestResolveMockMemoryBudgetPrecedenceAndDoubling(t *testing.T) {
 			t.Fatalf("env-bytes got %+v", bBytes)
 		}
 		bPlain := resolveMockMemoryBudgetWith("104857600", noCgroup, noGoMem, nil)
-		if bPlain.BudgetBytes != 104857600 {
-			t.Fatalf("env plain bytes got %d, want 104857600", bPlain.BudgetBytes)
+		if bPlain.BudgetBytes != 104857600 || !bPlain.Bounded {
+			t.Fatalf("env plain bytes got %d bounded=%v, want 104857600 true", bPlain.BudgetBytes, bPlain.Bounded)
 		}
 		bPct := resolveMockMemoryBudgetWith("40%", noCgroup, func() int64 { return 1000 << 20 }, nil)
 		if bPct.BudgetBytes != 400<<20 || !strings.HasPrefix(bPct.Source, "env-percent(40%") {
