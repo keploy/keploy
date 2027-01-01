@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -42,6 +43,10 @@ func (t *Tools) Normalize(ctx context.Context) error {
 			}
 			return fmt.Errorf("failed to get all test set ids: %w", err)
 		}
+		testSetIDs, err = t.testSetsInRun(ctx, testRun, testSetIDs)
+		if err != nil {
+			return err
+		}
 		for _, testSetID := range testSetIDs {
 			t.config.Normalize.SelectedTests = append(t.config.Normalize.SelectedTests, config.SelectedTests{TestSet: testSetID})
 		}
@@ -54,6 +59,48 @@ func (t *Tools) Normalize(ctx context.Context) error {
 	}
 	t.logger.Info("Normalized test cases successfully. Please run keploy tests to verify the changes.")
 	return nil
+}
+
+// reportedTestSets is a TestDB that can list the test sets a run reported on,
+// as "<test set>-report". It is asserted, not part of TestDB, so a store
+// outside this repo that cannot list them still builds and normalizes every set.
+type reportedTestSets interface {
+	GetReportTestSets(ctx context.Context, testRunID string) ([]string, error)
+}
+
+// testSetsInRun keeps the test sets testRun has a report for: a run of some
+// sets (keploy test -t) has nothing to normalize the others with. When it has
+// no report for any of them, all are returned, so that normalizing them still
+// fails on the missing report.
+func (t *Tools) testSetsInRun(ctx context.Context, testRun string, testSetIDs []string) ([]string, error) {
+	db, ok := t.testDB.(reportedTestSets)
+	if !ok {
+		return testSetIDs, nil
+	}
+	reports, err := db.GetReportTestSets(ctx, testRun)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("failed to get the test sets of %s: %w", testRun, err)
+	}
+
+	var inRun, notInRun []string
+	for _, testSetID := range testSetIDs {
+		if slices.Contains(reports, testSetID+"-report") {
+			inRun = append(inRun, testSetID)
+		} else {
+			notInRun = append(notInRun, testSetID)
+		}
+	}
+	if len(inRun) == 0 {
+		return testSetIDs, nil
+	}
+	if len(notInRun) > 0 {
+		t.logger.Info("not normalizing the test sets the test run has no report for",
+			zap.String("test-run-id", testRun), zap.Strings("test-set-ids", notInRun))
+	}
+	return inRun, nil
 }
 
 // normalizeTestSet normalizes one selected set. A sanitized set is
