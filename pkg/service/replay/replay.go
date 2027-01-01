@@ -7196,6 +7196,11 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			for _, m := range late {
 				totalConsumedMocks.Set(m)
 				allConsumedAcrossCycles[m.Name] = m
+				// Generic config exchanges can be served after the last
+				// test's read without being marked as carry-overs.
+				if m.Kind == models.GENERIC && m.Type == "config" {
+					passingTotalConsumedMocks[m.Name] = m
+				}
 			}
 			carryAttr.keepWhateverTheVerdict(passingTotalConsumedMocks, "", late)
 			carryAttr.mapDrained(actualTestMockMappings, passingTotalConsumedMocks, late)
@@ -8084,7 +8089,19 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		// the current round or pruneBefore.
 		startupCutoffTime := startupMockCutoff(testCases, pruneBefore, r.recordedFirstTestStart(runTestSetCtx, testSetID))
 
-		err = r.mockDB.UpdateMocks(runTestSetCtx, testSetID, passingTotalConsumedMocks, pruneBefore, startupCutoffTime)
+		// shouldPrune counts only non-ignored tests. A Generic exchange
+		// can be deleted only when the whole set ran and we could read
+		// what it consumed, including the final drain.
+		canPruneGeneric := toScore == len(testCases) && r.mocksDependencies() &&
+			unreadDrain == "" && len(consumptionUnread) == 0
+		type windowedPruner interface {
+			UpdateMocksInWindows(context.Context, string, map[string]models.MockState, time.Time, time.Time, *models.WindowSchedule) error
+		}
+		if store, ok := r.mockDB.(windowedPruner); ok && canPruneGeneric {
+			err = store.UpdateMocksInWindows(runTestSetCtx, testSetID, passingTotalConsumedMocks, pruneBefore, startupCutoffTime, carryAttr.sched)
+		} else {
+			err = r.mockDB.UpdateMocks(runTestSetCtx, testSetID, passingTotalConsumedMocks, pruneBefore, startupCutoffTime)
+		}
 		if err != nil {
 			utils.LogError(r.logger, err, "failed to delete unused mocks")
 		}

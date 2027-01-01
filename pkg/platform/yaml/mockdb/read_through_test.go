@@ -71,13 +71,13 @@ func TestPruneKeeps_RetainsReadThroughMergesNoiseAndDropsOrdinaryUnused(t *testi
 	pruneBefore := t0.Add(time.Minute)
 	startupCutoff := t0.Add(-time.Minute)
 
-	if !pruneKeeps(rt, mockNames, pruneBefore, startupCutoff) {
+	if !pruneKeeps(rt, mockNames, pruneBefore, startupCutoff, nil) {
 		t.Fatal("pruneKeeps must retain valid read-through mocks even when unused")
 	}
-	if pruneKeeps(unusedOrdinary, mockNames, pruneBefore, startupCutoff) {
+	if pruneKeeps(unusedOrdinary, mockNames, pruneBefore, startupCutoff, nil) {
 		t.Fatal("pruneKeeps must drop unused ordinary per-test mocks")
 	}
-	if pruneKeeps(fakeRTWrite, mockNames, pruneBefore, startupCutoff) {
+	if pruneKeeps(fakeRTWrite, mockNames, pruneBefore, startupCutoff, nil) {
 		t.Fatal("pruneKeeps must NOT treat a hand-tagged POST write mock as read-through")
 	}
 
@@ -90,7 +90,7 @@ func TestPruneKeeps_RetainsReadThroughMergesNoiseAndDropsOrdinaryUnused(t *testi
 		ReadThrough:  true,
 		ReqBodyNoise: map[string][]string{"comment": {"volatile"}},
 	}
-	if !pruneKeeps(rtConsumed, mockNames, pruneBefore, startupCutoff) {
+	if !pruneKeeps(rtConsumed, mockNames, pruneBefore, startupCutoff, nil) {
 		t.Fatal("pruneKeeps must keep consumed read-through mock")
 	}
 	if len(rtConsumed.Spec.ReqBodyNoise["comment"]) == 0 {

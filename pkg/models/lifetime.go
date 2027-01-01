@@ -23,8 +23,10 @@ import (
 //
 //   - zero value == LifetimePerTest is the correct default; a mock with no
 //     tag and no kind-level legacy routing is per-test.
-//   - LifetimeSession corresponds to Spec.Metadata["type"] == "config"
-//     (the on-disk format is unchanged).
+//   - LifetimeSession corresponds to Spec.Metadata["type"] == "config" for
+//     serving. Generic exchanges explicitly recorded with lifetime "perTest"
+//     retain this legacy serving tier, but IsGenericPerTest identifies them
+//     as per-test for ownership and pruning. The on-disk format is unchanged.
 //   - LifetimeConnection corresponds to Spec.Metadata["type"] == "connection"
 //     and requires Spec.Metadata["connID"] to be set. It is introduced to
 //     make prepared-statement setup mocks (Postgres Parse, MySQL
@@ -126,7 +128,7 @@ func (c ConsumeMode) String() string {
 //
 // Precedence (applied top-to-bottom; first match wins):
 //  0. A window-bound kind (a connection failure) → LifetimePerTest; a mock
-//     whose recorder stated its lifetime (MetadataLifetimeKey) → as stated,
+//     with a lifetime statement recognized by statedLifetime → as stated,
 //     and none of the rules below applies to it.
 //  1. Kind == MySQL AND first request is a connection-alive command
 //     with an input-independent response (COM_PING, COM_STATISTICS,
@@ -139,6 +141,8 @@ func (c ConsumeMode) String() string {
 //     parser declared through RegisterSessionReusable, unless the mock
 //     is tagged "connection".
 //  2. Spec.Metadata["type"] == "config"       → LifetimeSession
+//     This serving-tier rule also applies to Generic per-test exchanges;
+//     ownership and pruning use IsGenericPerTest instead.
 //  3. Spec.Metadata["type"] == "connection"   → LifetimeConnection
 //     (requires non-empty connID; falls back to Session if missing).
 //     3a. Kind == MySQL AND the mock's one request is a prepared statement's

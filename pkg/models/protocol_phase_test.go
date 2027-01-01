@@ -44,6 +44,11 @@ func TestIsProtocolPhase(t *testing.T) {
 		// make it.
 		{"HTTP stated per-test, then tagged config", stated(&Mock{Kind: HTTP, Spec: MockSpec{Metadata: map[string]string{"type": "config"}}}, MetadataLifetimePerTest), true},
 		{"Generic stated per-test, tagged config", stated(&Mock{Kind: GENERIC, Spec: MockSpec{Metadata: map[string]string{"type": "config"}}}, MetadataLifetimePerTest), false},
+		{"Generic stated per-test, tagged connection", stated(&Mock{Kind: GENERIC, Spec: MockSpec{Metadata: map[string]string{"type": "connection", "connID": "c1"}}}, MetadataLifetimePerTest), false},
+		{"Generic stated per-test, without a type tag", stated(&Mock{Kind: GENERIC, Spec: MockSpec{Metadata: map[string]string{}}}, MetadataLifetimePerTest), false},
+		{"Generic stated session, tagged config", stated(&Mock{Kind: GENERIC, Spec: MockSpec{Metadata: map[string]string{"type": "config"}}}, MetadataLifetimeSession), true},
+		{"legacy Generic config without a lifetime", &Mock{Kind: GENERIC, Spec: MockSpec{Metadata: map[string]string{"type": "config"}}}, true},
+		{"Generic unknown lifetime, tagged config", stated(&Mock{Kind: GENERIC, Spec: MockSpec{Metadata: map[string]string{"type": "config"}}}, "unknown"), true},
 		{"Postgres v3 query with its own lifetime key", stated(&Mock{Kind: PostgresV2, Spec: MockSpec{Metadata: map[string]string{"type": "mocks"}}}, "session"), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -51,6 +56,18 @@ func TestIsProtocolPhase(t *testing.T) {
 				t.Fatalf("IsProtocolPhase() = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// Generic per-test ownership must not reclassify the legacy serving tier.
+func TestGenericPerTestOwnershipPreservesServingLifetime(t *testing.T) {
+	m := stated(&Mock{Kind: GENERIC, Spec: MockSpec{Metadata: map[string]string{"type": "config"}}}, MetadataLifetimePerTest)
+	m.DeriveLifetime()
+	if m.TestModeInfo.Lifetime != LifetimeSession {
+		t.Fatalf("Generic config must retain its legacy session serving tier, got %s", m.TestModeInfo.Lifetime)
+	}
+	if m.IsProtocolPhase() {
+		t.Fatal("a Generic per-test exchange belongs to its test despite its session serving tier")
 	}
 }
 
