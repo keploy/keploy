@@ -4884,6 +4884,19 @@ func filterConfigMocksMappingMode(_ context.Context, logger *zap.Logger, m []*mo
 	return pool
 }
 
+// parseStrictWindowEnv resolves one KEPLOY_STRICT_MOCK_WINDOW value:
+// forceOn for an enabling value, explicitOff for a disabling one, and
+// neither (follow the per-call/config decision) for anything else.
+func parseStrictWindowEnv(v string) (forceOn, explicitOff bool) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on":
+		return true, false
+	case "0", "false", "no", "off":
+		return false, true
+	}
+	return false, false
+}
+
 // strictWindowEnvOverride holds the result of one-time env-var parsing
 // at process start. Env var KEPLOY_STRICT_MOCK_WINDOW=1|true|yes|on
 // enables strict containment process-wide, overriding the per-call
@@ -4900,12 +4913,8 @@ func filterConfigMocksMappingMode(_ context.Context, logger *zap.Logger, m []*mo
 // tests should drive the per-call bool instead, which is both
 // simpler and deterministic.
 var strictWindowEnvOverride = func() bool {
-	v := strings.ToLower(strings.TrimSpace(os.Getenv("KEPLOY_STRICT_MOCK_WINDOW")))
-	switch v {
-	case "1", "true", "yes", "on":
-		return true
-	}
-	return false
+	forceOn, _ := parseStrictWindowEnv(os.Getenv("KEPLOY_STRICT_MOCK_WINDOW"))
+	return forceOn
 }()
 
 // strictWindowEnvExplicitOff reports whether the env var was set to a
@@ -4913,12 +4922,8 @@ var strictWindowEnvOverride = func() bool {
 // strict off even when the per-call flag says true or the config
 // default has flipped.
 var strictWindowEnvExplicitOff = func() bool {
-	v := strings.ToLower(strings.TrimSpace(os.Getenv("KEPLOY_STRICT_MOCK_WINDOW")))
-	switch v {
-	case "0", "false", "no", "off":
-		return true
-	}
-	return false
+	_, explicitOff := parseStrictWindowEnv(os.Getenv("KEPLOY_STRICT_MOCK_WINDOW"))
+	return explicitOff
 }()
 
 // IsStrictMockWindow reports whether strict mock-window containment is
