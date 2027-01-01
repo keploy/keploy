@@ -24,7 +24,8 @@ const (
 	maxLine = 4 << 10
 )
 
-// Relay relays a REAL connection: every byte both ways, the bytes keploy
+// Relay relays a REAL connection, or a replayed app's to a server it runs in
+// itself (the proxy's serveOwnServer): every byte both ways, the bytes keploy
 // already read from the client first, with nothing recorded and nothing
 // mocked (design v14 §4). No clock ends it: each direction ends on its own
 // end. A clean end of one direction is passed on as a half-close, so the peer

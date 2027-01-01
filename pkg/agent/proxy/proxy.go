@@ -3793,6 +3793,13 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 		}
 		return nil
 	}
+
+	// After what reaches a live server whoever runs it (mock.real, a
+	// passthrough), before anything answers from mocks.
+	if p.serveOwnServer(parserCtx, rule.Mode, srcConn, destInfo, dstAddr, predialed) {
+		return nil
+	}
+
 	// keploy test of a connection to a port a bypassRule with a host or a
 	// path names: one whose server speaks first, which shows keploy no host
 	// and which keploy record passed through, is passed through before its
@@ -8792,19 +8799,7 @@ func (p *Proxy) serveTreeListener(ctx context.Context, srcConn net.Conn, dest *a
 	// its own in-process server (supertest's request(app) starts one per
 	// request) makes a self-call per connection, so a line each at INFO would
 	// flood the log.
-	p.selfCallOwners.LoadOrStore(owner, struct{}{})
-	if p.selfCalls.Add(1) == 1 {
-		p.logger.Info("self-call passed through to the run's own listener; the real handler answers it, not a mock",
-			zap.String("destination", dstAddr), zap.Int("owner", owner), zap.Int("caller", caller),
-			zap.Uint32("caller_kernel_pid", dest.KernelPid),
-			zap.String("reason", models.ReasonLoopbackOutsideRun),
-			zap.String("note", "further self-calls are logged at debug, and counted at the end of a run that finishes"))
-	} else {
-		p.logger.Debug("self-call passed through to the run's own listener; the real handler answers it, not a mock",
-			zap.String("destination", dstAddr), zap.Int("owner", owner), zap.Int("caller", caller),
-			zap.Uint32("caller_kernel_pid", dest.KernelPid),
-			zap.String("reason", models.ReasonLoopbackOutsideRun))
-	}
+	p.noteSelfCall(dest, dstAddr, owner, caller)
 	if p.live != nil && unnamed {
 		// A test's call to the app it started is recorded as a test case
 		// (the live handler), and only a test's: a connection whose caller
@@ -8857,6 +8852,81 @@ func (p *Proxy) serveTreeListener(ctx context.Context, srcConn net.Conn, dest *a
 	}
 	util.RelayRawPassthrough(srcConn, dstConn)
 	return true, nil, nil
+}
+
+// noteSelfCall counts and logs a call passed through to the run's own
+// listener, the run's first at Info.
+func (p *Proxy) noteSelfCall(dest *agent.NetworkAddress, dstAddr string, owner, caller int) {
+	p.selfCallOwners.LoadOrStore(owner, struct{}{})
+	log, note := p.logger.Debug, zap.Skip()
+	if p.selfCalls.Add(1) == 1 {
+		log, note = p.logger.Info, zap.String("note", "further self-calls are logged at debug, and counted at the end of a run that finishes")
+	}
+	log("self-call passed through to the run's own listener; the real handler answers it, not a mock",
+		zap.String("destination", dstAddr), zap.Int("owner", owner), zap.Int("caller", caller),
+		zap.Uint32("caller_kernel_pid", dest.KernelPid),
+		zap.String("reason", models.ReasonLoopbackOutsideRun),
+		note)
+}
+
+// serveOwnServer relays a replayed app's call to a server the calling process
+// itself runs (a WireMock it sets up over localhost:8089) to that server, which
+// is up in the replay too. A sidecar's port, a port nothing listens on, and a
+// caller the agent cannot name (callerOf) stay on their mocks, whatever the
+// recording says of the port. So does a call to the machine's own network
+// address on a port the recording called: a recorded address does not say it was
+// the app's own, so those mocks would be left unused (useOwnServerMocks).
+func (p *Proxy) serveOwnServer(ctx context.Context, mode models.Mode, srcConn net.Conn, dest *agent.NetworkAddress, dstAddr string, pre *util.Predialed) (served bool) {
+	if p.mockMode || mode != models.MODE_TEST { // keploy mock's own rule: serveTreeListener
+		return false
+	}
+	caller, _ := callerOf(dest)
+	if caller == 0 {
+		return false
+	}
+	ip, ok := treeListenerIP(dstAddr)
+	if !ok || (!ip.IsLoopback() && RecordedPort(dest.Port)) || !holdsListener(caller, ip, dest.Port) {
+		return false
+	}
+	dstConn, err := util.DialDestination(ctx, p.logger, "tcp", util.DialTarget{Addr: dstAddr, Predialed: pre})
+	if err != nil {
+		p.logger.Debug("the app's own server took no connection; serving the call as mocks", zap.String("destination", dstAddr), zap.Error(err))
+		return false
+	}
+	p.noteSelfCall(dest, dstAddr, caller, caller)
+	r := &realdeps.Relay{
+		Client: srcConn, In: bufio.NewReaderSize(srcConn, realdeps.ReaderSize), Dest: dstConn,
+		Sent: func(int) { p.useOwnServerMocks(dest.Port) },
+		// As relayReal's: a test's end does not wait on the server's answer.
+		AwaitsAnswer: func() func() { return integrations.MarkIdle(ctx) },
+	}
+	if err := r.Run(ctx); err != nil && !isNetworkClosedErr(err) && !errors.Is(err, context.Canceled) {
+		p.logger.Debug("an app's connection to its own server ended with an error", zap.String("destination", dstAddr), zap.Error(err))
+	}
+	return true
+}
+
+// useOwnServerMocks takes the open test's recorded calls to the app's own
+// server at port as made, which that server answers in the mocks' place: left
+// unused, each reads as a call the app no longer makes. All of them, on any
+// call to the server: the relay does not read which one it carries. One whose
+// recording does not say it went to loopback stays.
+func (p *Proxy) useOwnServerMocks(port uint32) {
+	m := p.getMockManager()
+	// Mocks staged with no window (SetMocks) are every test's.
+	if m == nil || !m.IsTestWindowActive() {
+		return
+	}
+	mocks, err := m.GetPerTestMocksInWindow()
+	if err != nil {
+		p.logger.Debug("could not read the open test's mocks; its calls to the app's own server are left unused", zap.Error(err))
+		return
+	}
+	for _, mk := range mocks {
+		if at, _, _ := portReached(mk); at == port && reachedLoopback(mk) {
+			m.DeleteFilteredMock(*mk)
+		}
+	}
 }
 
 // treeListenerIP is the address serveTreeListener asks listenerOwner about

@@ -18,6 +18,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/utils"
+	"golang.org/x/sys/unix"
 )
 
 // callerOf is the process that made a redirected connection, by its number in
@@ -39,6 +40,58 @@ func callerOf(dest *agent.NetworkAddress) (caller int, unnamed bool) {
 // this machine (serveTreeListener).
 func listenerOwner(ip net.IP, port uint32) (int, bool) {
 	return owners.owner(ip, port)
+}
+
+// holdsListener says whether process pid itself holds the socket a dial of
+// ip:port reaches (util.DialDestination): it may listen on the port at one
+// address, and a sidecar at another. Processes can share a socket (a pre-fork
+// server's workers), so it asks for pid, where listenerOwner names any holder.
+func holdsListener(pid int, ip net.IP, port uint32) bool {
+	socks := listenersOn(port)
+	accepting := acceptors(socks, connAddr(ip))
+	if other := util.LoopbackCounterpart(ip); len(accepting) == 0 && other != nil {
+		// An app that calls "localhost" may dial ::1 first, with its server at
+		// 127.0.0.1 alone: refused there, it tries the other, as the dial does.
+		accepting = acceptors(socks, connAddr(other))
+	}
+	return len(accepting) > 0 && holderIn(strconv.Itoa(pid), socketLinks(inodesOf(accepting))).pid != 0
+}
+
+// acceptors is those of socks the kernel may give a connection to want:
+// several when they share the address (SO_REUSEPORT).
+func acceptors(socks []util.ListenSocket, want netip.Addr) []util.ListenSocket {
+	best := 1
+	var out []util.ListenSocket
+	for _, s := range socks {
+		switch rank := acceptRank(s, want); {
+		case rank > best:
+			best, out = rank, []util.ListenSocket{s}
+		case rank == best:
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// acceptRank orders the listeners on a port by which one the kernel gives a
+// connection to want: the one at that address, then an IPv4 one at any address
+// for an IPv4 connection, then an IPv6 one at any address, which takes IPv4
+// too unless it is IPV6_V6ONLY. 0 is one that does not get it.
+func acceptRank(s util.ListenSocket, want netip.Addr) int {
+	switch at := s.Addr.WithZone(""); {
+	case at == want:
+		return 3
+	case !at.IsUnspecified():
+		return 0
+	case s.Family == unix.AF_INET:
+		if want.Is4() {
+			return 2
+		}
+		return 0
+	case want.Is4() && s.V6Only:
+		return 0
+	}
+	return 1
 }
 
 // owners remembers the holder listenerOwner found for each listener.
@@ -134,21 +187,36 @@ func (c *ownerCache) walk(inodes map[string]bool) heldAt {
 	c.mu.Lock()
 	c.walks++
 	c.mu.Unlock()
+	links := socketLinks(inodes)
+	for _, proc := range procNames(procRoot) {
+		if h := holderIn(proc, links); h.pid != 0 {
+			return h
+		}
+	}
+	return heldAt{}
+}
+
+// socketLinks is inodes by the fd link that names each.
+func socketLinks(inodes map[string]bool) map[string]string {
 	links := make(map[string]string, len(inodes))
 	for inode := range inodes {
 		links["socket:["+inode+"]"] = inode
 	}
-	for _, proc := range procNames(procRoot) {
-		pid, err := strconv.Atoi(proc)
-		if err != nil {
-			continue
-		}
-		dir := procRoot + "/" + proc + "/fd/"
-		for _, fd := range procNames(dir) {
-			link, _ := os.Readlink(dir + fd)
-			if inode, ok := links[link]; ok {
-				return heldAt{pid: pid, path: dir + fd, inode: inode}
-			}
+	return links
+}
+
+// holderIn is the first fd of the process procRoot lists as proc that is one
+// of links, the zero heldAt for none.
+func holderIn(proc string, links map[string]string) heldAt {
+	pid, err := strconv.Atoi(proc)
+	if err != nil {
+		return heldAt{}
+	}
+	dir := procRoot + "/" + proc + "/fd/"
+	for _, fd := range procNames(dir) {
+		link, _ := os.Readlink(dir + fd)
+		if inode, ok := links[link]; ok {
+			return heldAt{pid: pid, path: dir + fd, inode: inode}
 		}
 	}
 	return heldAt{}
@@ -176,34 +244,53 @@ func listening(ip net.IP, port uint32) bool {
 // (util.TCPListenSockets); a test replaces it to make the read fail.
 var listenSockets = util.TCPListenSockets
 
-// procReads counts listenInodes' reads of /proc/net/tcp and tcp6 (each read
+// procReads counts procListeners' reads of /proc/net/tcp and tcp6 (each read
 // of the two counts once), for the rows that pin none while sock_diag
 // answers.
 var procReads atomic.Int64
 
 // listenInodes is the inodes of the sockets listening on port at an address
-// a connection to ip reaches (reaches). It takes them from sock_diag's dump
-// of the sockets listening on port (listenSockets), whose cost is the
-// machine's listeners: a read of /proc/net/tcp formats every socket of the
-// namespace and walks every bucket of the kernel's established hash, a cost
-// that grows with every connection the machine holds, and it is made twice
-// for each local connection a mock run takes (unowned, listenerOwner). When
-// sock_diag cannot be read (a kernel without inet_diag) it reads
-// /proc/net/tcp and tcp6 (listenInodesProc), which list the same sockets.
+// a connection to ip reaches (reaches).
 func listenInodes(ip net.IP, port uint32) map[string]bool {
-	out := map[string]bool{}
+	return inodesOf(reached(ip, listenersOn(port)))
+}
+
+// listenersOn is the sockets listening on port. It takes them from sock_diag's
+// dump of them (listenSockets), whose cost is the machine's listeners: a read
+// of /proc/net/tcp formats every socket of the namespace and walks every
+// bucket of the kernel's established hash, a cost that grows with every
+// connection the machine holds, and it is made twice for each local connection
+// a mock run takes (unowned, listenerOwner). When sock_diag cannot be read (a
+// kernel without inet_diag) it reads /proc/net/tcp and tcp6 (procListeners),
+// which list the same sockets.
+func listenersOn(port uint32) []util.ListenSocket {
 	if port > math.MaxUint16 {
-		return out // no socket listens on it, and no /proc/net/tcp line has it
+		return nil // no socket listens on it, and no /proc/net/tcp line has it
 	}
 	socks, err := listenSockets(uint16(port))
 	if err != nil {
-		return listenInodesProc(ip, port)
+		return procListeners(port)
 	}
+	return socks
+}
+
+// reached is those of socks a connection to ip reaches (reaches).
+func reached(ip net.IP, socks []util.ListenSocket) []util.ListenSocket {
 	want := connAddr(ip)
+	var out []util.ListenSocket
 	for _, s := range socks {
 		if reaches(s.Addr.WithZone(""), want) {
-			out[strconv.FormatUint(uint64(s.Inode), 10)] = true
+			out = append(out, s)
 		}
+	}
+	return out
+}
+
+// inodesOf is socks' inodes, as /proc writes them.
+func inodesOf(socks []util.ListenSocket) map[string]bool {
+	out := make(map[string]bool, len(socks))
+	for _, s := range socks {
+		out[strconv.FormatUint(uint64(s.Inode), 10)] = true
 	}
 	return out
 }
@@ -223,12 +310,12 @@ func reaches(local, want netip.Addr) bool {
 	return local.IsUnspecified() || local == want || (want.IsLoopback() && local.IsLoopback())
 }
 
-// listenInodesProc is listenInodes read from /proc/net/tcp and tcp6.
-func listenInodesProc(ip net.IP, port uint32) map[string]bool {
+// procListeners is the sockets listening on port as /proc/net/tcp and tcp6
+// list them, which do not say whether an IPv6 one is IPV6_V6ONLY.
+func procListeners(port uint32) []util.ListenSocket {
 	procReads.Add(1)
-	want := connAddr(ip)
-	out := map[string]bool{}
-	for _, file := range []string{"/proc/net/tcp", "/proc/net/tcp6"} {
+	var out []util.ListenSocket
+	for file, family := range map[string]uint8{"/proc/net/tcp": unix.AF_INET, "/proc/net/tcp6": unix.AF_INET6} {
 		f, err := os.Open(file)
 		if err != nil {
 			continue
@@ -248,8 +335,9 @@ func listenInodesProc(ip net.IP, port uint32) map[string]bool {
 			if err != nil || uint32(n) != port {
 				continue
 			}
-			if local, ok := netip.AddrFromSlice(procIP(addr)); ok && reaches(local.Unmap(), want) {
-				out[fields[9]] = true
+			inode, err := strconv.ParseUint(fields[9], 10, 32)
+			if local, ok := netip.AddrFromSlice(procIP(addr)); ok && err == nil {
+				out = append(out, util.ListenSocket{Addr: local.Unmap(), Inode: uint32(inode), Family: family})
 			}
 		}
 		f.Close()
