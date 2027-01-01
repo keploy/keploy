@@ -577,6 +577,19 @@ func resolveLeaf(p string) (string, error) {
 			if leaf == "" || leaf == "." || leaf == ".." {
 				return "", fmt.Errorf("%s does not name a file", p)
 			}
+			const maxFileSize = 10 * 1024 * 1024 // 10MB limit
+			written, err := io.CopyN(outFile, tarReader, maxFileSize)
+			if err != nil && err != io.EOF  {
+				if err := outFile.Close(); err != nil {
+					return err
+				}
+				return err
+			}
+			if written == maxFileSize {
+				if err := outFile.Close(); err != nil {
+					return err
+				}
+				return fmt.Errorf("file %s exceeds maximum allowed size of %d bytes", fileName, maxFileSize)
 			parent, perr := filepath.EvalSymlinks(parentRaw)
 			if perr != nil {
 				return "", perr
