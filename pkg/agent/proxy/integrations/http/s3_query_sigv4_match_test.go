@@ -552,3 +552,447 @@ func TestS3ListObjectsV2PrefixWithAppID(t *testing.T) {
 		}
 	})
 }
+
+// TestLegacySigV4AuthorizationVariableMatchesAcrossSecondBoundary reproduces
+// the unconsumed-mock flake on legacy recordings where repeated S3
+// GET /<bucket>/?location= calls in one test fell in the same wall-clock second
+// at record time and bound header.Authorization as a cross-call variable. When
+// replay straddles a 1-second boundary (fresh SigV4 HMAC signature on a later
+// call), matching must check the structural SigV4 parts (sigV4PartsHold /
+// sigV4AuthorizationDiffs) rather than exact HMAC equality, while still
+// failing closed on region, service, terminator, signed-headers, or scheme
+// changes, and keeping exact matching for non-SigV4 Bearer variables.
+func TestLegacySigV4AuthorizationVariableMatchesAcrossSecondBoundary(t *testing.T) {
+	const (
+		signedHdrs = "host;x-amz-content-sha256;x-amz-date"
+		target     = "/keploy-k8s-mocks/?location="
+		errXML     = `<Error><Code>NoSuchBucket</Code></Error>`
+	)
+	recAuth := sigV4("minioadmin", "20261209", "us-east-1", "s3", signedHdrs, sig(1))
+
+	makeLegacyMocks := func() []*models.Mock {
+		m1 := s3Recorded("mock-1272", 1*time.Second, target, recAuth, "20261209T181737Z", 404, errXML)
+		m1.Spec.Variables = models.MockVariables{
+			"authorization": {Recorded: recAuth, Bind: "header.Authorization"},
+		}
+		m2 := s3Recorded("mock-1273", 1*time.Second+20*time.Millisecond, target, recAuth, "20261209T181737Z", 404, errXML)
+		m2.Spec.Variables = models.MockVariables{
+			"authorization": {Recorded: recAuth, Use: []string{"header.Authorization"}},
+		}
+		m3 := s3Recorded("mock-1274", 1*time.Second+40*time.Millisecond, target, recAuth, "20261209T181737Z", 404, errXML)
+		m3.Spec.Variables = models.MockVariables{
+			"authorization": {Recorded: recAuth, Use: []string{"header.Authorization"}},
+		}
+		return []*models.Mock{m1, m2, m3}
+	}
+
+	t.Run("three_s3_calls_straddling_second_boundary_all_match", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "1")
+		db := &varDb{perTest: makeLegacyMocks()}
+		h := newHTTP()
+		calls := []struct {
+			wantMock string
+			auth     string
+			amzDate  string
+		}{
+			{"mock-1272", sigV4("minioadmin", "20261209", "us-east-1", "s3", signedHdrs, sig(10)), "20261209T181737Z"},
+			{"mock-1273", sigV4("minioadmin", "20261209", "us-east-1", "s3", signedHdrs, sig(10)), "20261209T181737Z"},
+			{"mock-1274", sigV4("minioadmin", "20261209", "us-east-1", "s3", signedHdrs, sig(11)), "20261209T181738Z"},
+		}
+		for i, c := range calls {
+			ok, stub, diag := matchVarWithFlakyHeaders(t, h, db, s3Live(target, c.auth, c.amzDate))
+			if !ok || stub == nil || stub.Name != c.wantMock {
+				t.Fatalf("call %d (%s): ok=%v stub=%v diag=%+v", i+1, c.wantMock, ok, stub, diag)
+			}
+		}
+	})
+
+	t.Run("proven=unset_replays_legacy_sigv4_s3_calls", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "")
+		db := &varDb{perTest: makeLegacyMocks()}
+		h := newHTTP()
+		calls := []struct {
+			wantMock string
+			auth     string
+			amzDate  string
+		}{
+			{"mock-1272", sigV4("minioadmin", "20261209", "us-east-1", "s3", signedHdrs, sig(10)), "20261209T181737Z"},
+			{"mock-1273", sigV4("minioadmin", "20261209", "us-east-1", "s3", signedHdrs, sig(10)), "20261209T181737Z"},
+			{"mock-1274", sigV4("minioadmin", "20261209", "us-east-1", "s3", signedHdrs, sig(11)), "20261209T181738Z"},
+		}
+		for i, c := range calls {
+			ok, stub, diag, err := h.match(context.Background(), s3Live(target, c.auth, c.amzDate), db, models.FlakyHeaderNoise(), nil, nil, true, false, false, false, false)
+			if err != nil || !ok || stub == nil || stub.Name != c.wantMock {
+				t.Fatalf("proven=unset call %d (%s): ok=%v stub=%v diag=%+v err=%v", i+1, c.wantMock, ok, stub, diag, err)
+			}
+		}
+	})
+
+	t.Run("use_only_sigv4_mock_matches_before_bind_mock_arrives", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "1")
+		// Out-of-order replay: only the Use-only mock is present (or arrives
+		// before the Bind mock). Structural SigV4 match still holds.
+		useOnly := makeLegacyMocks()[2]
+		db := &varDb{perTest: []*models.Mock{useOnly}}
+		h := newHTTP()
+		liveAuth := sigV4("minioadmin", "20261209", "us-east-1", "s3", signedHdrs, sig(22))
+		ok, stub, diag := matchVarWithFlakyHeaders(t, h, db, s3Live(target, liveAuth, "20261209T181738Z"))
+		if !ok || stub == nil || stub.Name != "mock-1274" {
+			t.Fatalf("out-of-order SigV4 Use-only mock failed: ok=%v stub=%v diag=%+v", ok, stub, diag)
+		}
+	})
+
+	t.Run("two_distinct_legacy_sigv4_binds_same_live_second_do_not_collide", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "1")
+		recAuth2 := sigV4("minioadmin", "20261209", "us-east-1", "s3", signedHdrs, sig(2))
+		m1 := s3Recorded("mock-a", 1*time.Second, target, recAuth, "20261209T181737Z", 404, errXML)
+		m1.Spec.Variables = models.MockVariables{
+			"auth1": {Recorded: recAuth, Bind: "header.Authorization"},
+		}
+		m2 := s3Recorded("mock-b", 2*time.Second, target, recAuth2, "20261209T181738Z", 404, errXML)
+		m2.Spec.Variables = models.MockVariables{
+			"auth2": {Recorded: recAuth2, Bind: "header.Authorization"},
+		}
+		db := &varDb{perTest: []*models.Mock{m1, m2}}
+		h := newHTTP()
+		sameLive := sigV4("minioadmin", "20261209", "us-east-1", "s3", signedHdrs, sig(30))
+		if ok, stub, diag := matchVarWithFlakyHeaders(t, h, db, s3Live(target, sameLive, "20261209T181740Z")); !ok || stub.Name != "mock-a" {
+			t.Fatalf("first bind failed: ok=%v stub=%v diag=%+v", ok, stub, diag)
+		}
+		if ok, stub, diag := matchVarWithFlakyHeaders(t, h, db, s3Live(target, sameLive, "20261209T181740Z")); !ok || stub.Name != "mock-b" {
+			t.Fatalf("second distinct SigV4 bind collided on same second: ok=%v stub=%v diag=%+v", ok, stub, diag)
+		}
+	})
+
+	t.Run("legacy_sigv4_alongside_normal_variable_enforces_normal_variable", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "1")
+		const recID = "app-rec-111"
+		const liveID = "app-live-222"
+		const wrongID = "app-wrong-999"
+		urlOf := func(id string) string { return "/keploy-k8s-mocks/?list-type=2&prefix=" + id }
+		m1 := s3Recorded("mock-list-1", 1*time.Second, urlOf(recID), recAuth, "20261209T181737Z", 200, `<ListBucketResult/>`)
+		m1.Spec.Variables = models.MockVariables{
+			"authorization": {Recorded: recAuth, Bind: "header.Authorization"},
+			"prefix":        {Recorded: recID, Bind: "url.query.prefix"},
+		}
+		m2 := s3Recorded("mock-list-2", 2*time.Second, urlOf(recID), recAuth, "20261209T181737Z", 200, `<ListBucketResult/>`)
+		m2.Spec.Variables = models.MockVariables{
+			"authorization": {Recorded: recAuth, Use: []string{"header.Authorization"}},
+			"prefix":        {Recorded: recID, Use: []string{"url.query.prefix"}},
+		}
+		db := &varDb{perTest: []*models.Mock{m1, m2}}
+		h := newHTTP()
+		if ok, stub, diag := matchVarWithFlakyHeaders(t, h, db, s3Live(urlOf(liveID), sigV4("minioadmin", "20261209", "us-east-1", "s3", signedHdrs, sig(40)), "20261209T181737Z")); !ok || stub.Name != "mock-list-1" {
+			t.Fatalf("first list failed: ok=%v stub=%v diag=%+v", ok, stub, diag)
+		}
+		// Wrong prefix must still fail even when SigV4 structure holds.
+		if ok, _, _ := matchVarWithFlakyHeaders(t, h, db, s3Live(urlOf(wrongID), sigV4("minioadmin", "20261209", "us-east-1", "s3", signedHdrs, sig(41)), "20261209T181738Z")); ok {
+			t.Fatal("accepted wrong query.prefix alongside legacy SigV4 variable")
+		}
+		// Correct prefix with a fresh second's SigV4 signature must pass.
+		if ok, stub, diag := matchVarWithFlakyHeaders(t, h, db, s3Live(urlOf(liveID), sigV4("minioadmin", "20261209", "us-east-1", "s3", signedHdrs, sig(42)), "20261209T181738Z")); !ok || stub.Name != "mock-list-2" {
+			t.Fatalf("second list failed across second boundary: ok=%v stub=%v diag=%+v", ok, stub, diag)
+		}
+	})
+
+	t.Run("structural_sigv4_mismatches_still_rejected", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "1")
+		cases := []struct {
+			name   string
+			auth   string
+			wantOK bool
+		}{
+			{"different_access_key_allowed", sigV4("OTHERKEY", "20261209", "us-east-1", "s3", signedHdrs, sig(12)), true},
+			{"different_region_rejected", sigV4("minioadmin", "20261209", "eu-west-1", "s3", signedHdrs, sig(13)), false},
+			{"different_service_rejected", sigV4("minioadmin", "20261209", "us-east-1", "sqs", signedHdrs, sig(14)), false},
+			{"different_signed_headers_rejected", sigV4("minioadmin", "20261209", "us-east-1", "s3", "host;x-amz-date", sig(15)), false},
+			{"different_terminator_rejected", "AWS4-HMAC-SHA256 Credential=minioadmin/20261209/us-east-1/s3/other_request, SignedHeaders=" + signedHdrs + ", Signature=" + sig(16), false},
+			{"bearer_scheme_rejected", "Bearer not-a-sigv4-header", false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				db := &varDb{perTest: makeLegacyMocks()}
+				h := newHTTP()
+				first := sigV4("minioadmin", "20261209", "us-east-1", "s3", signedHdrs, sig(10))
+				if ok, _, diag := matchVarWithFlakyHeaders(t, h, db, s3Live(target, first, "20261209T181737Z")); !ok {
+					t.Fatalf("setup call 1 failed: diag=%+v", diag)
+				}
+				ok, _, diag := matchVarWithFlakyHeaders(t, h, db, s3Live(target, tc.auth, "20261209T181738Z"))
+				if ok != tc.wantOK {
+					t.Fatalf("%s: matched=%v, want %v (diag=%+v)", tc.name, ok, tc.wantOK, diag)
+				}
+			})
+		}
+	})
+
+	t.Run("non_sigv4_bearer_variable_still_enforced_strictly", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "1")
+		recBearer := "Bearer rec-tok-1"
+		m1 := learnRecorded("mock-b1", 1*time.Second, "GET", "/v1/me", "", map[string]string{"Authorization": recBearer}, `{"ok":1}`)
+		m1.Spec.Variables = models.MockVariables{"auth": {Recorded: recBearer, Bind: "header.Authorization"}}
+		m2 := learnRecorded("mock-b2", 2*time.Second, "GET", "/v1/orders", "", map[string]string{"Authorization": recBearer}, `{"ok":2}`)
+		m2.Spec.Variables = models.MockVariables{"auth": {Recorded: recBearer, Use: []string{"header.Authorization"}}}
+		db := &varDb{perTest: []*models.Mock{m1, m2}}
+		h := newHTTP()
+		if ok, _, diag := matchVarWithFlakyHeaders(t, h, db, live("GET", "/v1/me", "", map[string]string{"Authorization": "Bearer live-tok-A"})); !ok {
+			t.Fatalf("bearer bind call failed: diag=%+v", diag)
+		}
+		if ok, _, _ := matchVarWithFlakyHeaders(t, h, db, live("GET", "/v1/orders", "", map[string]string{"Authorization": "Bearer live-tok-B"})); ok {
+			t.Fatal("non-SigV4 Bearer variable unexpectedly accepted a different token")
+		}
+	})
+
+	t.Run("holdsAt_negative_guards_and_direct_sigv4_rejection", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "1")
+		liveDiffSig := sigV4("minioadmin", "20261209", "us-east-1", "s3", signedHdrs, sig(50))
+		liveWrongRegion := sigV4("minioadmin", "20261209", "eu-west-1", "s3", signedHdrs, sig(51))
+
+		// Direct holdsAt call must reject wrong SigV4 region even without fitVariables's pre-check.
+		authMock := s3Recorded("mock-direct", 1*time.Second, target, recAuth, "20261209T181737Z", 404, errXML)
+		authMock.Spec.Variables = models.MockVariables{"authorization": {Recorded: recAuth, Use: []string{"header.Authorization"}}}
+		decls, bad := readDecls(authMock)
+		if bad != "" || len(decls) != 1 {
+			t.Fatalf("readDecls: bad=%q len=%d", bad, len(decls))
+		}
+		d := decls[0]
+		vp := d.requestPlaces()[0]
+		if p := holdsAt("mock-direct", d, d.requestPlaces(), recAuth, "mock-1", "header.Authorization", "", map[string]held{vp.key(): {value: liveDiffSig}}, false); p != nil {
+			t.Fatalf("holdsAt rejected valid SigV4 signature change: %+v", p)
+		}
+		if p := holdsAt("mock-direct", d, d.requestPlaces(), recAuth, "mock-1", "header.Authorization", "", map[string]held{vp.key(): {value: liveWrongRegion}}, false); p == nil {
+			t.Fatal("holdsAt unexpectedly accepted wrong SigV4 region")
+		}
+
+		// Negative guard: non-Authorization header carrying SigV4 text stays exact-matched.
+		otherHdr := learnRecorded("mock-x", 1*time.Second, "GET", "/v1/x", "", map[string]string{"X-Custom-Auth": recAuth}, `{"ok":1}`)
+		otherHdr.Spec.Variables = models.MockVariables{"xauth": {Recorded: recAuth, Use: []string{"header.X-Custom-Auth"}}}
+		dOther, bad := readDecls(otherHdr)
+		if bad != "" || len(dOther) != 1 {
+			t.Fatalf("readDecls otherHdr: bad=%q", bad)
+		}
+		vpOther := dOther[0].requestPlaces()[0]
+		if isSigV4AuthVar(dOther[0], vpOther) {
+			t.Fatal("isSigV4AuthVar returned true for non-Authorization header")
+		}
+		if p := holdsAt("mock-x", dOther[0], dOther[0].requestPlaces(), recAuth, "mock-1", "header.X-Custom-Auth", "", map[string]held{vpOther.key(): {value: liveDiffSig}}, false); p == nil {
+			t.Fatal("holdsAt unexpectedly relaxed non-Authorization header")
+		}
+
+		// Negative guard: given.* variable on header.Authorization stays exact-matched.
+		givenMock := s3Recorded("mock-given", 1*time.Second, target, recAuth, "20261209T181737Z", 404, errXML)
+		givenMock.Spec.Variables = models.MockVariables{models.GivenPrefix + "auth": {Recorded: recAuth, Use: []string{"header.Authorization"}}}
+		dGiven, bad := readDecls(givenMock)
+		if bad != "" || len(dGiven) != 1 {
+			t.Fatalf("readDecls givenMock: bad=%q", bad)
+		}
+		if isSigV4AuthVar(dGiven[0], dGiven[0].requestPlaces()[0]) {
+			t.Fatal("isSigV4AuthVar returned true for given.* variable")
+		}
+
+		// Negative guard: mixed multi-place variable (header.Authorization + body.auth) must not treat allSigV4AuthVar as true.
+		mixedMock := learnRecorded("mock-mixed", 1*time.Second, "POST", "/v1/mixed", `{"auth":"`+recAuth+`"}`, map[string]string{"Authorization": recAuth}, `{"ok":1}`)
+		mixedMock.Spec.Variables = models.MockVariables{"auth": {Recorded: recAuth, Use: []string{"header.Authorization", "body.auth"}}}
+		dMixed, bad := readDecls(mixedMock)
+		if bad != "" || len(dMixed) != 1 {
+			t.Fatalf("readDecls mixedMock: bad=%q", bad)
+		}
+		if allSigV4AuthVar(dMixed[0], dMixed[0].requestPlaces()) {
+			t.Fatal("allSigV4AuthVar returned true when variable also uses body.auth")
+		}
+	})
+
+	t.Run("legacy_sigv4_variable_with_answer_rewrites_response_without_table_binding", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "1")
+		liveAuth := sigV4("minioadmin", "20261209", "us-east-1", "s3", signedHdrs, sig(60))
+		m := s3Recorded("mock-answer", 1*time.Second, target, recAuth, "20261209T181737Z", 200, `{"auth":"`+recAuth+`"}`)
+		m.Spec.HTTPResp.Header["Content-Type"] = "application/json"
+		m.Spec.Variables = models.MockVariables{
+			"authorization": {Recorded: recAuth, Bind: "header.Authorization", Answer: []string{"body.auth"}},
+		}
+		db := &varDb{perTest: []*models.Mock{m}}
+		h := newHTTP()
+		ok, stub, diag := matchVarWithFlakyHeaders(t, h, db, s3Live(target, liveAuth, "20261209T181739Z"))
+		if !ok || stub == nil {
+			t.Fatalf("match failed for legacy SigV4 variable with answer: ok=%v diag=%+v", ok, diag)
+		}
+		if !strings.Contains(stub.Spec.HTTPResp.Body, liveAuth) {
+			t.Fatalf("expected response body to carry live SigV4 header %q, got %q", liveAuth, stub.Spec.HTTPResp.Body)
+		}
+	})
+}
+
+// TestLearnDoesNotBindSigV4Authorization verifies that the learn step never
+// writes a Spec.Variables binding/use onto an AWS SigV4 Authorization header
+// (even when 2+ identical S3 calls share one second or header.authorization is
+// declared noise in keploy.yml), while preserving variable learning for Bearer
+// Authorization tokens.
+func TestLearnDoesNotBindSigV4Authorization(t *testing.T) {
+	const (
+		signedHdrs = "host;x-amz-content-sha256;x-amz-date"
+		target     = "/keploy-k8s-mocks/?location="
+		errXML     = `<Error><Code>NoSuchBucket</Code></Error>`
+	)
+
+	t.Run("repeated_s3_calls_in_one_test_learn_no_authorization_variable", func(t *testing.T) {
+		h, n, opts := learnOn(t)
+		recAuth := sigV4("minioadmin", "20261209", "us-east-1", "s3", signedHdrs, sig(1))
+		recs := func() []*models.Mock {
+			return []*models.Mock{
+				s3Recorded("mock-1", 1*time.Second, target, recAuth, "20261209T181737Z", 404, errXML),
+				s3Recorded("mock-2", 1*time.Second+10*time.Millisecond, target, recAuth, "20261209T181737Z", 404, errXML),
+				s3Recorded("mock-3", 1*time.Second+20*time.Millisecond, target, recAuth, "20261209T181737Z", 404, errXML),
+			}
+		}
+		tr := learn.NewTracker()
+		tr.Begin()
+		ctx := learn.WithTracker(context.Background(), tr)
+		initRecs := recs()
+		db := &learnDb{perTest: initRecs, staged: initRecs}
+
+		liveF := sigV4("minioadmin", "20261209", "us-east-1", "s3", signedHdrs, sig(2))
+		for i := 0; i < 3; i++ {
+			served, miss, err := h.learnMatch(ctx, s3Live(target, liveF, "20261209T181738Z"), db, n, opts)
+			if err != nil || miss != nil || served == nil {
+				t.Fatalf("round F call %d failed: served=%v miss=%+v err=%v", i+1, served, miss, err)
+			}
+		}
+		tr.End()
+		for _, cm := range db.consumed {
+			if len(cm.Spec.Learned()) != 0 || len(cm.Spec.LearnedBinds()) != 0 {
+				t.Fatalf("mock %s unexpectedly recorded learned vars=%+v binds=%+v on SigV4 call", cm.Name, cm.Spec.Learned(), cm.Spec.LearnedBinds())
+			}
+		}
+		for _, lm := range learnedOnto(recs(), db.consumed) {
+			if len(lm.Spec.Variables) != 0 {
+				t.Fatalf("mock %s unexpectedly learned variables %+v on SigV4 call", lm.Name, lm.Spec.Variables)
+			}
+		}
+	})
+
+	t.Run("declared_authorization_noise_skips_sigv4_variable_learning_but_keeps_bearer", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "1")
+		h := newHTTP()
+		opts := models.OutgoingOptions{
+			NoiseConfig: map[string]map[string][]string{
+				"header": {"authorization": {}},
+			},
+		}
+		n := h.newLearnNoise(opts, nil, nil)
+
+		// 1. Two identical S3 SigV4 calls with header.authorization declared
+		// noise: Declares() must return false for SigV4 so declaredPlan never
+		// binds header.Authorization as a variable.
+		recAuth := sigV4("minioadmin", "20261209", "us-east-1", "s3", signedHdrs, sig(1))
+		s3Recs := func() []*models.Mock {
+			return []*models.Mock{
+				s3Recorded("mock-s3-1", 1*time.Second, target, recAuth, "20261209T181737Z", 404, errXML),
+				s3Recorded("mock-s3-2", 1*time.Second+10*time.Millisecond, target, recAuth, "20261209T181737Z", 404, errXML),
+			}
+		}
+		tr := learn.NewTracker()
+		tr.Begin()
+		ctx := learn.WithTracker(context.Background(), tr)
+		initS3 := s3Recs()
+		db := &learnDb{perTest: initS3, staged: initS3}
+
+		liveF := sigV4("minioadmin", "20261209", "us-east-1", "s3", signedHdrs, sig(2))
+		for i := 0; i < 2; i++ {
+			served, miss, err := h.learnMatch(ctx, s3Live(target, liveF, "20261209T181738Z"), db, n, opts)
+			if err != nil || miss != nil || served == nil {
+				t.Fatalf("declared-noise S3 call %d failed: served=%v miss=%+v err=%v", i+1, served, miss, err)
+			}
+		}
+		tr.End()
+		for _, cm := range db.consumed {
+			if len(cm.Spec.Learned()) != 0 || len(cm.Spec.LearnedBinds()) != 0 {
+				t.Fatalf("mock %s recorded learned vars=%+v binds=%+v under declared noise", cm.Name, cm.Spec.Learned(), cm.Spec.LearnedBinds())
+			}
+		}
+		for _, lm := range learnedOnto(s3Recs(), db.consumed) {
+			if len(lm.Spec.Variables) != 0 {
+				t.Fatalf("mock %s learned unexpected SigV4 variable under declared noise: %+v", lm.Name, lm.Spec.Variables)
+			}
+		}
+
+		// 2. Companion Bearer token with the same header.authorization declared
+		// noise: Declares() must still return true so Bearer token variables
+		// keep learning as before.
+		const recTok = "tok-rec-987654321"
+		const fTok = "tok-f-123456789"
+		bRecs := func() []*models.Mock {
+			return []*models.Mock{
+				learnRecorded("mock-b-login", 1*time.Second, "POST", "/v1/login", `{"token":"`+recTok+`"}`, nil, `{"token":"`+recTok+`"}`),
+				learnRecorded("mock-b-me", 2*time.Second, "GET", "/v1/me", "", map[string]string{"Authorization": "Bearer " + recTok}, `{"ok":true}`),
+			}
+		}
+
+		tr2 := learn.NewTracker()
+		tr2.Begin()
+		ctx2 := learn.WithTracker(context.Background(), tr2)
+		initB := bRecs()
+		db2 := &learnDb{perTest: initB, staged: initB}
+		if served, miss, err := h.learnMatch(ctx2, live("POST", "/v1/login", `{"token":"`+fTok+`"}`, nil), db2, n, opts); err != nil || miss != nil || served == nil {
+			t.Fatalf("bearer login failed: served=%v miss=%+v err=%v", served, miss, err)
+		}
+		if served, miss, err := h.learnMatch(ctx2, live("GET", "/v1/me", "", map[string]string{"Authorization": "Bearer " + fTok}), db2, n, opts); err != nil || miss != nil || served == nil {
+			t.Fatalf("bearer /v1/me failed: served=%v miss=%+v err=%v", served, miss, err)
+		}
+		tr2.End()
+		learnedMe := learnedOnto(bRecs(), db2.consumed)[1]
+		if len(learnedMe.Spec.Variables) == 0 {
+			t.Fatalf("expected Bearer Authorization variable to be learned under declared noise, got none")
+		}
+	})
+
+	t.Run("learnPlan_skips_sigv4_authorization_variable_directly", func(t *testing.T) {
+		recAuth := sigV4("minioadmin", "20261209", "us-east-1", "s3", signedHdrs, sig(1))
+		liveAuth := sigV4("minioadmin", "20261209", "us-east-1", "s3", signedHdrs, sig(2))
+		m := s3Recorded("mock-direct", 1*time.Second, target, recAuth, "20261209T181737Z", 404, errXML)
+		tr := learn.NewTracker()
+		tr.Begin()
+		defer tr.End()
+		learned := []learn.Learned{{
+			Kind:     learn.KindVariable,
+			Recorded: learn.Leaf{Path: "header.authorization", Noise: "header.authorization", Type: learn.String, Value: recAuth},
+			Live:     learn.Leaf{Path: "header.authorization", Noise: "header.authorization", Type: learn.String, Value: liveAuth},
+			From: learn.Place{
+				Mock:  "mock-earlier",
+				Side:  learn.Request,
+				Path:  "header.authorization",
+				Var:   "header.Authorization",
+				Live:  liveAuth,
+				Whole: true,
+				Own:   true,
+			},
+		}}
+		plan, why := learnPlan(tr, 1, m, learn.Shape{Fixed: map[string]string{}}, true, learned, nil, nil)
+		if why != "" {
+			t.Fatalf("learnPlan returned unexpected why: %s", why)
+		}
+		if len(plan.vars) != 0 || len(plan.binds) != 0 {
+			t.Fatalf("learnPlan unexpectedly emitted variables for SigV4 Authorization: vars=%+v binds=%+v", plan.vars, plan.binds)
+		}
+	})
+
+	t.Run("httpKnown_declares_skips_sigv4_directly_while_keeping_bearer", func(t *testing.T) {
+		h := newHTTP()
+		opts := models.OutgoingOptions{
+			NoiseConfig: map[string]map[string][]string{
+				"header": {"authorization": {}},
+			},
+		}
+		n := h.newLearnNoise(opts, nil, nil)
+		recAuth := sigV4("minioadmin", "20261209", "us-east-1", "s3", signedHdrs, sig(1))
+		m := s3Recorded("mock-decl", 1*time.Second, target, recAuth, "20261209T181737Z", 404, errXML)
+		k := n.knownAsRecorded(m).(httpKnown)
+
+		sigLeaf := learn.Leaf{Path: "header.authorization", Noise: "header.authorization", Type: learn.String, Value: recAuth}
+		if k.Declares(sigLeaf) {
+			t.Fatal("httpKnown.Declares unexpectedly returned true for SigV4 Authorization leaf")
+		}
+		bearerLeaf := learn.Leaf{Path: "header.authorization", Noise: "header.authorization", Type: learn.String, Value: "Bearer tok-live-123456"}
+		if !k.Declares(bearerLeaf) {
+			t.Fatal("httpKnown.Declares unexpectedly returned false for Bearer Authorization leaf under declared noise")
+		}
+	})
+}
