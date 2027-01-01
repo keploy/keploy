@@ -1229,6 +1229,17 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 		}
 		if streamEnded && fault == nil {
 			if reason, ok := partAnswerLeftOut(sess); ok {
+				_, _, status, _ := messageHead(finalResp, true)
+				if h.recordsNothing(ctx, finalReq, status, destPort, sess.Opts) {
+					// keploy records nothing of this call (a bypass rule's,
+					// a skip pass-through's, or a recordOne rule's duplicate
+					// of its endpoint's representative): there is no mock
+					// to leave out, and no test case over it is left out
+					// for it, however the answer was framed. Its read
+					// ended, so nothing more of the connection is read.
+					sess.MarkMockComplete()
+					return nil
+				}
 				// The client's own end, partway through the response, records
 				// no fault: the response is not known to be
 				// whole, and no fault is known to record it with. Recorded

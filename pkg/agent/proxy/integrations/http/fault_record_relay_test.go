@@ -834,6 +834,87 @@ func TestRecordV2_PartAnswerLeftOutWhenTheClientsEndRecordsNoFault(t *testing.T)
 	}
 }
 
+// A call keploy records nothing of (a bypass rule's, a skip pass-through's)
+// has no mock to leave out: a part answer whose client's end records no fault
+// leaves nothing out, whatever frames its body, no test case over the call is
+// left out for it (no span), and a mark set during it is cleared. A recordOne
+// rule's first call, its endpoint's representative, is still left out: it
+// would be recorded.
+func TestRecordV2_PartAnswerOfACallRecordedNotAtAllLeavesNothingOut(t *testing.T) {
+	framings := []struct{ name, head, part string }{
+		{"close-delimited", "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n", "01234"},
+		{"Content-Length", "HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n", "01234"},
+		{"chunked", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", "5\r\nabcde\r\n"},
+	}
+	ends := []struct {
+		name   string
+		why    supervisor.NoFaultEnd
+		reason string
+	}{
+		{"the hooks cannot judge the client's end", supervisor.EndUnjudged, supervisor.LeftOutPartwayUnjudged},
+		{"the client's process exited on its own", supervisor.EndAtExit, supervisor.LeftOutPartwayAtExit},
+		{"the recording's stop closed the application", supervisor.EndAtStop, supervisor.LeftOutPartwayAtStop},
+	}
+	rules := []struct {
+		name    string
+		opts    func(*models.OutgoingOptions)
+		leftOut bool
+	}{
+		{"a bypass rule's host", func(o *models.OutgoingOptions) { o.Rules = []models.BypassRule{{Host: "pay.example"}} }, false},
+		{"a skip pass-through's host", func(o *models.OutgoingOptions) {
+			o.PassThroughHosts = []models.PassThroughRule{{Host: "pay.example", Mode: models.PassThroughSkip}}
+		}, false},
+		{"a recordOne pass-through's first call", func(o *models.OutgoingOptions) {
+			o.PassThroughHosts = []models.PassThroughRule{{Host: "pay.example", Mode: models.PassThroughRecordOne}}
+		}, true},
+	}
+	for _, r := range rules {
+		for _, e := range ends {
+			for _, f := range framings {
+				t.Run(r.name+"/"+e.name+"/"+f.name, func(t *testing.T) {
+					c := newRelayedConn(t)
+					c.startRelay(t)
+					r.opts(&c.sess.Opts)
+					c.startParser(t)
+					write(t, c.app, c.src, faultReq)
+					relayed(t, c.dest, faultReq)
+					write(t, c.dest, c.dst, f.head+f.part)
+					relayed(t, c.app, f.head+f.part)
+					c.sess.MarkMockIncomplete("a mark set during the call")
+					if e.why == supervisor.EndAtStop {
+						c.stopBegun.Store(true)
+					} else {
+						c.clientEnd.Store(uint32(e.why))
+					}
+					appClosed(t, c)
+					mocks, err := c.finish(t)
+					if err != nil {
+						t.Fatalf("recordV2 = %v, want nil: no decode failed", err)
+					}
+					if len(mocks) != 0 {
+						t.Fatalf("recorded %d mocks; want none: the answer is not known to be whole", len(mocks))
+					}
+					if r.leftOut {
+						if n := c.mgr.MocksLeftOut(); n != 1 || len(c.spans.all()) != 1 {
+							t.Fatalf("%d mocks left out, spans %v; want the one exchange, spanned: the call would be recorded", n, c.spans.all())
+						}
+						if l := c.leftOut("a mark set during the call: " + e.reason); len(l) != 1 {
+							t.Fatalf("%d left-out lines with the reason %q, want one", len(l), e.reason)
+						}
+						return
+					}
+					if n := c.mgr.MocksLeftOut(); n != 0 || len(c.spans.all()) != 0 {
+						t.Fatalf("%d mocks left out, spans %v; want none: keploy records nothing of the call", n, c.spans.all())
+					}
+					if m, ok := c.sess.TakeMockIncomplete(); ok {
+						t.Fatalf("the mark %q is still set; want it cleared: nothing was recorded for it", m)
+					}
+				})
+			}
+		}
+	}
+}
+
 // The ends a part answer is not left out on, beside those above: the
 // upstream's close of a close-delimited answer is its end, and the answer is
 // whole and recorded with no fault, though the stop had begun or the hooks
