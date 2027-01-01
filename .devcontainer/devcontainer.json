@@ -1,0 +1,19 @@
+{
+	"name": "keploy-dev",
+	// Image tag tracks the Go version in go.mod — bump both together.
+	"image": "mcr.microsoft.com/devcontainers/go:1.27-bookworm",
+	"postCreateCommand": "bash scripts/dev-setup.sh",
+	"customizations": {
+		"vscode": {
+			"extensions": [
+				"golang.go",
+				"github.vscode-github-actions",
+				"github.vscode-pull-request-github"
+			],
+			"settings": {
+				"go.useLanguageServer": true
+			}
+		}
+	},
+	"forwardPorts": []
+}
