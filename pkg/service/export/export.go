@@ -56,10 +56,22 @@ func ConvertKeployHTTPToPostmanCollection(logger *zap.Logger, http *models.HTTPS
 	if http.Request.Form != nil {
 		formDataArray := []map[string]interface{}{}
 		for _, form := range http.Request.Form {
-			formDataArray = append(formDataArray, map[string]interface{}{
-				"key":    form.Key,
-				"values": form.Values,
-			})
+			// With values, Paths names the assets large values are stored in, not uploads.
+			if len(form.Values) == 0 {
+				formDataArray = append(formDataArray, map[string]interface{}{
+					"key":  form.Key,
+					"type": "file",
+					"src":  form.Paths,
+				})
+				continue
+			}
+			for _, value := range form.Values {
+				formDataArray = append(formDataArray, map[string]interface{}{
+					"key":   form.Key,
+					"type":  "text",
+					"value": value,
+				})
+			}
 		}
 
 		request.Body.Mode = "formdata"
@@ -135,6 +147,7 @@ func Export(_ context.Context, logger *zap.Logger) error {
 		utils.LogError(logger, err, "failed to open the directory containing yaml testcases", zap.String("path", keployDir))
 		return err
 	}
+	defer func() { _ = dir.Close() }()
 
 	files, err := dir.ReadDir(0)
 	if err != nil {
