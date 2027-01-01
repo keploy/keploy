@@ -228,6 +228,28 @@ func bootAsked(st models.MockState, bootEnd time.Time) bool {
 	return err == nil && !at.IsZero() && at.Before(bootEnd)
 }
 
+// bootReusable reports whether st is a reusable-tier mock (session,
+// connection, config or read-through) the app asked for before its first test
+// started: startup traffic, by the recorded-time rule bootAsked applies to
+// per-test mocks. upsertActualTestMockMapping keeps reusable mocks in the
+// running test's entry whatever their recorded time, because a mapping-based
+// replay stages a test's own entry only; but the startup section is merged
+// into every test's load (MergeStartupMockNames), so a boot mock belongs
+// there rather than to whichever test's drain happened to catch it. Without
+// this, a Redis client reconnecting during test-3's replay attributed the
+// HELLO recorded before test-1 to test-3.
+func (a *carryOverAttribution) bootReusable(st models.MockState) bool {
+	if a == nil || a.bootEnd.IsZero() || !isReusableTierState(st) || st.ReqTimestampMock == "" {
+		return false
+	}
+	placed := st.ReqTimestampMock
+	if st.AnswerPlaced && st.ResTimestampMock != "" {
+		placed = st.ResTimestampMock
+	}
+	at, err := models.ParseMockTimestamp(placed)
+	return err == nil && !at.IsZero() && at.Before(a.bootEnd)
+}
+
 // answerOwner is the test of the earliest recorded window st's answer came in,
 // "" for none.
 func answerOwner(st models.MockState, sched *models.WindowSchedule) string {
@@ -368,6 +390,15 @@ func (a *carryOverAttribution) mapConsumed(mapping *models.Mapping, running stri
 		if creditedElsewhere(st, running) {
 			credits = append(credits, st)
 			othersFlagged++
+			continue
+		}
+		if a.bootReusable(st) {
+			// A reusable-tier mock the app asked for before its first test:
+			// startup traffic, not the running test's, whichever drain caught
+			// it. See bootReusable. Listed in recorded order, as the boot
+			// band is: which drain caught it is timing.
+			startup = append(startup, st)
+			a.bootListed = true
 			continue
 		}
 		idx, ok := a.releaseIndex(st)

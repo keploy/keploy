@@ -1593,6 +1593,22 @@ func (m *MockManager) ensureKindTrees(kind models.Kind) (f *TreeDb, u *TreeDb) {
 	return f, u
 }
 
+// kindTreesLocked is ensureKindTrees under m.treesMu, which the caller holds:
+// a point update reads its per-kind trees under the same lock as the global
+// tier, so a staging cannot replace them in between, and the trees it makes
+// are the ones the next staging's maps hold.
+func (m *MockManager) kindTreesLocked(kind models.Kind) (f *TreeDb, u *TreeDb) {
+	if f = m.filteredByKind[kind]; f == nil {
+		f = newTreeDbUnindexed(customComparator)
+		m.filteredByKind[kind] = f
+	}
+	if u = m.unfilteredByKind[kind]; u == nil {
+		u = newTreeDbUnindexed(customComparator)
+		m.unfilteredByKind[kind] = u
+	}
+	return f, u
+}
+
 // ---------- getters ----------
 
 func (m *MockManager) GetFilteredMocks() ([]*models.Mock, error) {
@@ -6015,10 +6031,10 @@ func (m *MockManager) applyMappingDeltaLocked(applyMapping bool, mockMapping []s
 // counted each duplicate as another recording and replayed a 1,2,3 sequence as
 // 1,1,2,2,3, and a reader of the startup tier never saw what the match learned.
 // So the startup tier now holds the same copy as the session tier: replaced is
-// the copy the session tier held until this update. Called under mirrorMu.
-func (m *MockManager) mirrorStartup(replaced, new *models.Mock) {
-	m.treesMu.Lock()
-	defer m.treesMu.Unlock()
+// the copy the session tier held until this update. Called under mirrorMu and
+// m.treesMu, so the mirror is in the same critical section as the session
+// tier's own update: a staging swapping the tiers cannot land between them.
+func (m *MockManager) mirrorStartupLocked(replaced, new *models.Mock) {
 	key, ok := m.startupKeys[replaced]
 	if !ok || m.startup == nil {
 		return
@@ -6029,13 +6045,12 @@ func (m *MockManager) mirrorStartup(replaced, new *models.Mock) {
 	}
 }
 
-// mirrorStartupDelete removes from the startup tier the mock a delete just
-// took out of the session tier, when the startup tier holds it too (see
-// mirrorStartup); otherwise the deleted recording stayed in the pool every
-// parser reads through GetSessionMocks. Called under mirrorMu.
-func (m *MockManager) mirrorStartupDelete(removed *models.Mock) {
-	m.treesMu.Lock()
-	defer m.treesMu.Unlock()
+// mirrorStartupDeleteLocked removes from the startup tier the mock a delete
+// just took out of the session tier, when the startup tier holds it too (see
+// mirrorStartupLocked); otherwise the deleted recording stayed in the pool
+// every parser reads through GetSessionMocks. Called under mirrorMu and
+// m.treesMu.
+func (m *MockManager) mirrorStartupDeleteLocked(removed *models.Mock) {
 	key, ok := m.startupKeys[removed]
 	if !ok || m.startup == nil {
 		return
@@ -6070,42 +6085,51 @@ func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock) b
 	if old != nil && m.stalePooled(old) {
 		return false
 	}
-	// Snapshot the legacy tree pointer safely
-	m.treesMu.RLock()
-	globalTree := m.unfiltered
-	m.treesMu.RUnlock()
 	new.MarkPooled() // matchers can reach it from here on; see models.Mock.pooled
 	shared := m.startupShared.Load()
 	if shared {
 		m.mirrorMu.Lock()
 	}
+
+	oldK, newK := old.Kind, new.Kind
+
+	var updatedGlobal, updatedOldKind, updatedNewKind bool
+	var replaced *models.Mock
+	var replacedKey models.TestModeInfo
+	var unf, oldUnf *TreeDb
+
+	// One critical section for the global tier and the per-kind tier: a
+	// staging swap or a parallel update of the same recording landing
+	// between them would leave the two holding different copies (the
+	// per-kind self-heal below then seeds one from a global entry the
+	// staged tree no longer has). treesMu is above TreeDb.mu, so the tree
+	// updates below may run under it. The per-kind trees are looked up under
+	// it too: a staging replaces the maps, and a tree read before the lock
+	// could already be out of them.
+	m.treesMu.Lock()
+	globalTree := m.unfiltered
+	_, unf = m.kindTreesLocked(newK)
+	if oldK != newK {
+		_, oldUnf = m.kindTreesLocked(oldK)
+	}
 	// Update legacy/global tree first (it keeps its window index right; see
 	// TreeDb.update)
-	updatedGlobal, replaced, replacedKey := globalTree.updateReplacingWithKey(old.TestModeInfo, new.TestModeInfo, new, *old)
+	updatedGlobal, replaced, replacedKey = globalTree.updateReplacingWithKey(old.TestModeInfo, new.TestModeInfo, new, *old)
 	if updatedGlobal && replaced != nil && provenswitch.On() && m.exactView() != nil {
 		// What the staging put in the trees, before this staging's first
 		// filing of a copy of it: the base its retry cycles are served
 		// (keptOverlay.onto).
 		m.exact.kept.filed.note(m.stagingEpoch.Load(), replaced)
 	}
-	if shared {
-		if updatedGlobal && replaced != nil {
-			// The copy the tree held, which is not always the caller's old: a
-			// concurrent match of the same recording may have replaced it
-			// first. Mirrored under the same lock as the update, so two
-			// matches cannot mirror out of order.
-			m.mirrorStartup(replaced, new)
-		}
-		m.mirrorMu.Unlock()
+	if shared && updatedGlobal && replaced != nil {
+		// The copy the tree held, which is not always the caller's old: a
+		// concurrent match of the same recording may have replaced it
+		// first. Mirrored under the same lock as the update, so two
+		// matches cannot mirror out of order.
+		m.mirrorStartupLocked(replaced, new)
 	}
 
-	oldK, newK := old.Kind, new.Kind
-	var updatedOldKind, updatedNewKind bool
-
 	if oldK == newK {
-		// Same kind: update the per-kind tree under lock
-		_, unf := m.ensureKindTrees(newK)
-		m.treesMu.Lock()
 		updatedNewKind = unf.update(old.TestModeInfo, new.TestModeInfo, new, *old)
 
 		// Self-heal if global updated but per-kind missed.
@@ -6167,20 +6191,21 @@ func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock) b
 				m.swapUnfilteredByNameLocked(replaced, new)
 			}
 		}
-		m.treesMu.Unlock()
 	} else {
-		// Kind changed: remove from old kind tree, insert/update in new kind tree under one lock
-		_, oldUnf := m.ensureKindTrees(oldK)
-		_, newUnf := m.ensureKindTrees(newK)
-		m.treesMu.Lock()
+		// Kind changed: remove from old kind tree, insert/update in the new one
 		updatedOldKind = oldUnf.delete(old.TestModeInfo)
-		updatedNewKind = newUnf.update(old.TestModeInfo, new.TestModeInfo, new, *old)
+		updatedNewKind = unf.update(old.TestModeInfo, new.TestModeInfo, new, *old)
 		if !updatedNewKind {
-			newUnf.insert(new.TestModeInfo, new)
+			unf.insert(new.TestModeInfo, new)
 			updatedNewKind = true
 		}
 		m.retainedDirty = nil
-		m.treesMu.Unlock()
+	}
+	m.treesMu.Unlock()
+	if shared {
+		m.mirrorMu.Unlock()
+	}
+	if oldK != newK {
 		if m.logger != nil {
 			m.logger.Info("moved mock across kinds",
 				zap.String("mockName", new.Name),
@@ -6267,17 +6292,16 @@ func (m *MockManager) deleteFilteredTier(mock models.Mock) bool {
 	if m.stalePooled(&mock) {
 		return false
 	}
-	m.treesMu.RLock()
+	k := mock.Kind
+	// The global tier and the per-kind tier are changed in one critical
+	// section, as in updateUnFilteredTier: a staging swap landing between
+	// them would leave them holding different entries.
+	m.treesMu.Lock()
 	globalTree := m.filtered
-	m.treesMu.RUnlock()
+	flt, _ := m.kindTreesLocked(k)
 	// Identity-checked: the key is tier-local, so a mock taken from another
 	// tier addresses a DIFFERENT mock here. See TreeDb.sameMock.
 	deletedGlobal, removed := globalTree.deleteMockReturning(mock.TestModeInfo, mock)
-
-	// per-kind
-	k := mock.Kind
-	flt, _ := m.ensureKindTrees(k)
-	m.treesMu.Lock()
 	deletedKind := flt.deleteMock(mock.TestModeInfo, mock)
 	m.treesMu.Unlock()
 
@@ -6433,32 +6457,33 @@ func (m *MockManager) deleteUnFilteredTier(mock models.Mock) bool {
 	if m.stalePooled(&mock) {
 		return false
 	}
-	m.treesMu.RLock()
-	globalTree := m.unfiltered
-	m.treesMu.RUnlock()
 	shared := m.startupShared.Load()
 	if shared {
 		m.mirrorMu.Lock()
 	}
+	k := mock.Kind
+
+	// The global tier and the per-kind tier are changed in one critical
+	// section, as in updateUnFilteredTier: a staging swap landing between
+	// them would leave them holding different entries.
+	m.treesMu.Lock()
+	globalTree := m.unfiltered
+	_, unf := m.kindTreesLocked(k)
 	// Identity-checked for the same reason as DeleteFilteredMock: the key is
 	// tier-local, so a mock from another tier addresses a different entry here.
 	deletedGlobal, removed := globalTree.deleteMockReturning(mock.TestModeInfo, mock)
-	if shared {
-		if deletedGlobal && removed != nil {
-			m.mirrorStartupDelete(removed)
-		}
-		m.mirrorMu.Unlock()
+	if shared && deletedGlobal && removed != nil {
+		m.mirrorStartupDeleteLocked(removed)
 	}
-
-	// per-kind
-	k := mock.Kind
-	_, unf := m.ensureKindTrees(k)
-	m.treesMu.Lock()
 	deletedKind := unf.deleteMock(mock.TestModeInfo, mock)
 	if deletedGlobal {
 		m.retainedDirty = nil
 	}
 	m.treesMu.Unlock()
+
+	if shared {
+		m.mirrorMu.Unlock()
+	}
 
 	if deletedGlobal {
 		if w := m.activeUnfilteredWindow(); w != nil {
