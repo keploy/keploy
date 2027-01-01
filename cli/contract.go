@@ -116,9 +116,11 @@ func Download(ctx context.Context, logger *zap.Logger, serviceFactory ServiceFac
 
 func Validate(ctx context.Context, logger *zap.Logger, serviceFactory ServiceFactory, cmdConfigurator CmdConfigurator) *cobra.Command {
 	var cmd = &cobra.Command{
-		Use:          "test",
-		Short:        "Validate contract for specified services",
-		Example:      `keploy contract test --services="email,notify" --path /local/path`,
+		Use:   "test",
+		Short: "Validate contract for specified services",
+		Example: `  keploy contract test --services="email,notify" --path /local/path
+  keploy contract test --driven provider
+  keploy contract test --driven provider --generate=false --download=false`,
 		SilenceUsage: true,
 
 		PreRunE: func(cmd *cobra.Command, _ []string) error {

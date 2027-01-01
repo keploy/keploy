@@ -307,12 +307,7 @@ func (c *CmdConfigurator) AddFlags(cmd *cobra.Command) error {
 
 	switch cmd.Name() {
 	case "generate", "download":
-		cmd.Flags().StringSliceP("services", "s", c.cfg.Contract.Services, "Specify the services for which to generate/download contracts")
-		cmd.Flags().StringSliceP("tests", "t", c.cfg.Contract.Tests, "Specify the tests for which to generate/download contracts")
-		cmd.Flags().StringP("path", "p", ".", "Specify the path to generate/download contracts")
-		if cmd.Name() == "download" { // for downloading contracts
-			cmd.Flags().String("driven", c.cfg.Contract.Driven, "Specify the path to download contracts")
-		}
+		c.addContractFlags(cmd)
 
 	case "update", "export", "import":
 		return nil
@@ -337,11 +332,9 @@ func (c *CmdConfigurator) AddFlags(cmd *cobra.Command) error {
 		cmd.Flags().StringSliceP("testsets", "t", c.cfg.Templatize.TestSets, "Testsets to run e.g. --testsets \"test-set-1, test-set-2\"")
 	case "record", "test":
 		if cmd.Parent() != nil && cmd.Parent().Name() == "contract" {
-			cmd.Flags().StringSliceP("services", "s", c.cfg.Contract.Services, "Specify the services for which to generate contracts")
-			cmd.Flags().StringP("path", "p", ".", "Specify the path to generate contracts")
-			cmd.Flags().Bool("download", true, "Specify whether to download contracts or not")
-			cmd.Flags().Bool("generate", true, "Specify whether to generate schemas for the current service or not")
-			cmd.Flags().String("driven", c.cfg.Contract.Driven, "Specify the driven flag to validate contracts")
+			c.addContractFlags(cmd)
+			cmd.Flags().Bool("download", true, "Download consumer or provider contracts before validation")
+			cmd.Flags().Bool("generate", true, "Generate local schemas before validation")
 			return nil
 		}
 
@@ -1443,6 +1436,57 @@ func (c *CmdConfigurator) keployFolder(path string) (string, error) {
 	return folder, nil
 }
 
+func (c *CmdConfigurator) addContractFlags(cmd *cobra.Command) {
+	flags := cmd.Flags()
+	flags.StringP("path", "p", ".", "Service directory containing the keploy folder")
+	flags.String("driven", c.cfg.Contract.Driven, "Contract mode (consumer or provider)")
+	flags.StringSliceP("services", "s", c.cfg.Contract.Services, "Select services for contract testing")
+	flags.StringSliceP("tests", "t", c.cfg.Contract.Tests, "Select recorded test sets for contract testing")
+}
+
+func (c *CmdConfigurator) contractFlags(cmd *cobra.Command) error {
+	flags := cmd.Flags()
+	path, err := flags.GetString("path")
+	if err != nil {
+		return err
+	}
+	if c.cfg.Path, err = c.keployFolder(path); err != nil {
+		return err
+	}
+	contract := &c.cfg.Contract
+	contract.Path = c.cfg.Path
+	if flags.Changed("driven") {
+		if contract.Driven, err = flags.GetString("driven"); err != nil {
+			return err
+		}
+	}
+	if contract.Driven != models.ProviderMode.String() && contract.Driven != models.ConsumerMode.String() {
+		return fmt.Errorf("unknown contract mode %q, use consumer or provider", contract.Driven)
+	}
+	if flags.Changed("services") {
+		if contract.Services, err = flags.GetStringSlice("services"); err != nil {
+			return err
+		}
+	}
+	if flags.Changed("tests") {
+		if contract.Tests, err = flags.GetStringSlice("tests"); err != nil {
+			return err
+		}
+	}
+	if cmd.Name() != "test" {
+		return nil
+	}
+	if flags.Changed("download") || !viper.InConfig("contract.download") {
+		if contract.Download, err = flags.GetBool("download"); err != nil {
+			return err
+		}
+	}
+	if flags.Changed("generate") || !viper.InConfig("contract.generate") {
+		contract.Generate, err = flags.GetBool("generate")
+	}
+	return err
+}
+
 // keployFolderPath is keployFolder's resolution alone, with no look at what is
 // there. Only a run that never reads or writes the folder uses it directly:
 // `report --report-path <file>` reads that one file and nothing else, so a
@@ -1839,43 +1883,7 @@ func (c *CmdConfigurator) ValidateFlags(ctx context.Context, cmd *cobra.Command)
 		config.SetSelectedTests(c.cfg, testSets)
 
 	case "generate", "download":
-		path, err := cmd.Flags().GetString("path")
-		if err != nil {
-			errMsg := "failed to get the path"
-			utils.LogError(c.logger, err, errMsg)
-			return errors.New(errMsg)
-		}
-
-		if c.cfg.Path, err = c.keployFolder(path); err != nil {
-			return err
-		}
-		c.cfg.Contract.Path = c.cfg.Path
-
-		services, err := cmd.Flags().GetStringSlice("services")
-		if err != nil {
-			errMsg := "failed to get the services"
-			utils.LogError(c.logger, err, errMsg)
-			return errors.New(errMsg)
-		}
-		config.SetSelectedServices(c.cfg, services)
-
-		selectedTests, err := cmd.Flags().GetStringSlice("tests")
-		if err != nil {
-			errMsg := "failed to get the tests"
-			utils.LogError(c.logger, err, errMsg)
-			return errors.New(errMsg)
-		}
-		config.SetSelectedContractTests(c.cfg, selectedTests)
-
-		if cmd.Name() == "download" {
-			c.cfg.Contract.Driven, err = cmd.Flags().GetString("driven")
-			if err != nil {
-				errMsg := "failed to get the driven flag"
-				utils.LogError(c.logger, err, errMsg)
-				return errors.New(errMsg)
-			}
-
-		}
+		return c.contractFlags(cmd)
 
 	case "config":
 		path, err := cmd.Flags().GetString("path")
@@ -1892,45 +1900,7 @@ func (c *CmdConfigurator) ValidateFlags(ctx context.Context, cmd *cobra.Command)
 		}
 	case "record", "test":
 		if cmd.Parent() != nil && cmd.Parent().Name() == "contract" {
-			path, err := cmd.Flags().GetString("path")
-			if err != nil {
-				errMsg := "failed to get the path"
-				utils.LogError(c.logger, err, errMsg)
-				return errors.New(errMsg)
-			}
-
-			if c.cfg.Path, err = c.keployFolder(path); err != nil {
-				return err
-			}
-			c.cfg.Contract.Path = c.cfg.Path
-
-			services, err := cmd.Flags().GetStringSlice("services")
-			if err != nil {
-				errMsg := "failed to get the services"
-				utils.LogError(c.logger, err, errMsg)
-				return errors.New(errMsg)
-			}
-			config.SetSelectedServices(c.cfg, services)
-
-			c.cfg.Contract.Download, err = cmd.Flags().GetBool("download")
-			if err != nil {
-				errMsg := "failed to get the download flag"
-				utils.LogError(c.logger, err, errMsg)
-				return errors.New(errMsg)
-			}
-			c.cfg.Contract.Generate, err = cmd.Flags().GetBool("generate")
-			if err != nil {
-				errMsg := "failed to get the generate flag"
-				utils.LogError(c.logger, err, errMsg)
-				return errors.New(errMsg)
-			}
-			c.cfg.Contract.Driven, err = cmd.Flags().GetString("driven")
-			if err != nil {
-				errMsg := "failed to get the driven flag"
-				utils.LogError(c.logger, err, errMsg)
-				return errors.New(errMsg)
-			}
-			return nil
+			return c.contractFlags(cmd)
 		}
 
 		// Under the proven switch mock.real replaces every setting that made
