@@ -127,8 +127,20 @@ func destinationOf(dstCfg *models.ConditionalDstCfg) string {
 // candidate (noise-vocabulary "body."-paths with recorded/live values), and
 // how many candidates strict enforcement ruled out.
 type mockMiss struct {
-	closestQuery   string
-	closestMock    string
+	closestQuery string
+	closestMock  string
+	// closest is the recorded command of the recording the report names
+	// (closestMock), with the statement the scan resolved for it, as
+	// recordedShown takes it, and closestOK whether the view can show it:
+	// the left side of the report's whole-request view, rendered when the
+	// report is built, with the miss's places as they stand then
+	// (wholeRequests). A value, not the recording: two scans that name
+	// equal recordings name equal commands.
+	closest   shownCommand
+	closestOK bool
+	// sensitive is what the report hides of the call because of the column
+	// a value is bound to (sensitiveFor), read once the report is built.
+	sensitive      *sensitiveValues
 	fieldDiffs     []models.MockFieldDiff
 	strictRejected int
 	// candidateCount is how many MySQL mocks the scan actually considered, and
@@ -163,15 +175,16 @@ type mockMiss struct {
 }
 
 // liveCommand is the live command msg as the miss's report shows it, by
-// its places: its statement (an EXECUTE's prepared one, by decodeCtx) and
+// its places and its sensitive values (sensitiveFor): its statement (an EXECUTE's prepared one, by decodeCtx) and
 // an EXECUTE's bound values, or a COM_STMT_SEND_LONG_DATA's parameter and
 // size.
 func (m *mockMiss) liveCommand(msg any, decodeCtx *wire.DecodeContext) string {
+	sensitive := m.sensitiveFor(msg, decodeCtx)
 	switch msg := msg.(type) {
 	case *mysql.QueryPacket:
-		return m.places.liveStatement(sqlStatementIdentity(msg.Query))
+		return redactSensitiveLiterals(m.places.liveStatement(sqlStatementIdentity(msg.Query)))
 	case *mysql.StmtPreparePacket:
-		return m.places.liveStatement(sqlStatementIdentity(msg.Query))
+		return redactSensitiveLiterals(m.places.liveStatement(sqlStatementIdentity(msg.Query)))
 	case *mysql.StmtExecutePacket:
 		// EXECUTE carries no SQL text of its own: the prepared query is
 		// resolved by the runtime stmtID map, and the bound values shown,
@@ -179,9 +192,9 @@ func (m *mockMiss) liveCommand(msg any, decodeCtx *wire.DecodeContext) string {
 		if msg != nil {
 			query := ""
 			if decodeCtx != nil && decodeCtx.StmtIDToQuery != nil {
-				query = m.places.liveStatement(sqlStatementIdentity(decodeCtx.StmtIDToQuery[msg.StatementID]))
+				query = redactSensitiveLiterals(m.places.liveStatement(sqlStatementIdentity(decodeCtx.StmtIDToQuery[msg.StatementID])))
 			}
-			return strings.TrimSpace(query + " " + formatExecParams(m.places.liveParams(msg.Parameters)))
+			return strings.TrimSpace(query + " " + formatExecParams(sensitive.params(m.places.liveParams(msg.Parameters))))
 		}
 	case *mysql.StmtSendLongDataPacket:
 		if msg != nil {

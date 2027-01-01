@@ -23,13 +23,16 @@ const (
 	closeSecret = "sk9LIVEsecret77"
 	closePh1    = "xq7Lm2Pw9Rt4Zk"
 	closePh2    = "Vb3Nc8Qd1Ws6Jh"
+	// The key's column, ref, marks no credential: a value bound to one that
+	// does is hidden whatever its recording redacted (sensitiveFor).
+	//
 	// closeFirst is the earlier session's recording: it redacted the key.
-	closeFirst = "SELECT v FROM kv WHERE api_key = '" + closePh1 + "' AND org = 'acme'"
+	closeFirst = "SELECT v FROM kv WHERE ref = '" + closePh1 + "' AND org = 'acme'"
 	// closeSecond is the later session's: it redacted the org, and kept
 	// the key the call sent.
-	closeSecond    = "SELECT v FROM kv WHERE api_key = '" + closeSecret + "' AND org = '" + closePh2 + "'"
-	closeLiveFirst = "SELECT v FROM kv WHERE api_key = '" + closeSecret + "' AND org = 'acme'"
-	closeLive      = "SELECT v FROM kv WHERE api_key = '" + closeSecret + "' AND org = 'globex'"
+	closeSecond    = "SELECT v FROM kv WHERE ref = '" + closeSecret + "' AND org = '" + closePh2 + "'"
+	closeLiveFirst = "SELECT v FROM kv WHERE ref = '" + closeSecret + "' AND org = 'acme'"
+	closeLive      = "SELECT v FROM kv WHERE ref = '" + closeSecret + "' AND org = 'globex'"
 )
 
 // closeMocks are the earlier and the later session's recordings, both at at.

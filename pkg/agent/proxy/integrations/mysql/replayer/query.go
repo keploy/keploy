@@ -158,7 +158,7 @@ func simulateCommandPhase(ctx context.Context, logger *zap.Logger, clientConn ne
 				// user data, and a value containing "#" or "-- " would have the
 				// rest of the parameter list silently deleted from the report.
 				actualQuery := miss.liveCommand(req.Message, decodeCtx)
-				closestQuery := sqlStatementIdentity(miss.closestQuery)
+				closestQuery := redactSensitiveLiterals(sqlStatementIdentity(miss.closestQuery))
 				diff := ""
 				if actualQuery != "" || closestQuery != "" {
 					diff = fmt.Sprintf("actual: %s\nclosest: %s", truncate(actualQuery, 200), truncate(closestQuery, 200))
@@ -183,7 +183,7 @@ func simulateCommandPhase(ctx context.Context, logger *zap.Logger, clientConn ne
 					Destination:   dst,
 					ClosestMock:   miss.closestMock,
 					Diff:          diff,
-					FieldDiffs:    miss.fieldDiffs,
+					FieldDiffs:    miss.sensitiveFor(req.Message, decodeCtx).fieldDiffs(miss.fieldDiffs),
 					NextSteps:     nextSteps,
 					MatchPhase:    miss.matchPhase,
 					// Both of these used to be left at their zero value while the
@@ -192,6 +192,11 @@ func simulateCommandPhase(ctx context.Context, logger *zap.Logger, clientConn ne
 					// from an empty mock pool.
 					CandidateCount: miss.candidateCount,
 				}
+				// The whole-request view: the live command beside the recorded
+				// one the report names, both rendered now, by the miss's places
+				// as they stand. Diff above stays the short form (each
+				// statement cut at 200 bytes) for a reader that has no view.
+				report.ClosestMockReq, report.ReceivedReq = miss.wholeRequests(req, decodeCtx)
 				// The miss was decided where the command first read the
 				// round: whether that read found a staging is told from it.
 				integrations.StampMark(report, miss.call)
