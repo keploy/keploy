@@ -15,6 +15,11 @@ type testWindow struct {
 	startedAt int64 // unix nanos (ingress request timestamp = window START)
 }
 
+// savedTest names a test case where the store holds it: one per name in a set.
+type savedTest struct {
+	set, name string
+}
+
 // AsyncRecorder stamps async metadata on egress mocks that match a declared
 // lane. Lane match is the SOLE discriminator; position only sets the anchor.
 type AsyncRecorder struct {
@@ -24,7 +29,8 @@ type AsyncRecorder struct {
 	parsers map[string]async.AsyncParser
 
 	mu      sync.Mutex
-	tests   []testWindow      // ingress windows, by start timestamp
+	tests   []testWindow      // ingress windows of the saved test cases, in no order
+	testAt  map[savedTest]int // where in tests each named test case is
 	seq     map[string]int    // per-lane counter
 	lastKey map[string]string // per-poll-lane last emitted value key (change detection)
 }
@@ -32,7 +38,7 @@ type AsyncRecorder struct {
 func NewAsyncRecorder(logger *zap.Logger, lanes []models.AsyncLane, parsers map[string]async.AsyncParser) *AsyncRecorder {
 	// Fill in any omitted lane names so the stamped Async.Lane value is the
 	// same deterministic key the replay engine re-derives.
-	return &AsyncRecorder{logger: logger, lanes: models.WithEffectiveNames(lanes), parsers: parsers, seq: map[string]int{}, lastKey: map[string]string{}}
+	return &AsyncRecorder{logger: logger, lanes: models.WithEffectiveNames(lanes), parsers: parsers, testAt: map[savedTest]int{}, seq: map[string]int{}, lastKey: map[string]string{}}
 }
 
 // AfterTestCaseInsert tracks each ingress testcase's window START. Uses the
@@ -40,16 +46,28 @@ func NewAsyncRecorder(logger *zap.Logger, lanes []models.AsyncLane, parsers map[
 // in the Before hook would capture an empty id (anchorAfter). anchorPos is
 // timestamp-derived so it is correct either way; the After hook makes the
 // human-readable anchorAfter name correct too.
+//
+// A test case saved under a name its set already holds (two requests with one
+// Keploy-Test-Name) replaces the earlier one there, so it takes over its window
+// too: replay runs one test, and counting two would arm later values too late.
 func (r *AsyncRecorder) AfterTestCaseInsert(_ context.Context, info *TestCaseContext) error {
 	if info == nil || info.TestCase == nil {
 		return nil
 	}
+	// By kind: a gRPC test case's times are not in its HTTPReq.
+	start, _ := models.TestCaseWindow(info.TestCase)
+	w := testWindow{id: info.TestCase.Name, startedAt: start.UnixNano()}
 	r.mu.Lock()
-	r.tests = append(r.tests, testWindow{
-		id:        info.TestCase.Name,
-		startedAt: info.TestCase.HTTPReq.Timestamp.UnixNano(), // window START
-	})
-	r.mu.Unlock()
+	defer r.mu.Unlock()
+	if w.id != "" {
+		key := savedTest{set: info.TestSetID, name: w.id}
+		if i, ok := r.testAt[key]; ok {
+			r.tests[i] = w
+			return nil
+		}
+		r.testAt[key] = len(r.tests)
+	}
+	r.tests = append(r.tests, w)
 	return nil
 }
 
