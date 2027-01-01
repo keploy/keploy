@@ -30,7 +30,7 @@ env:
 jobs:
   proven_setend_docker:
     # The PR's agent image is only built for non-fork runs.
-    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.repository == 'keploy/keploy' && github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-latest
     name: proven set-end stop, Docker starved (record_build_replay_build)
     timeout-minutes: 45
