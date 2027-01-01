@@ -159,6 +159,9 @@ func BytesToMySQLPacket(buffer []byte) (mysql.Packet, error) {
 
 // GetPayloadLength returns the length of the payload from the first 3 bytes of the packet.
 func GetPayloadLength(src []byte) (length uint32) {
+	if len(src) < 3 {
+		return 0
+	}
 	length = uint32(src[0]) | uint32(src[1])<<8 | uint32(src[2])<<16
 	return length
 }
@@ -333,6 +336,9 @@ func IsGenericResponse(data []byte) (string, bool) {
 }
 
 func ReadUint24(b []byte) uint32 {
+	if len(b) < 3 {
+		return 0
+	}
 	return uint32(b[0]) | uint32(b[1])<<8 | uint32(b[2])<<16
 }
 
@@ -572,8 +578,9 @@ func ParseBinaryDateTime(b []byte) (interface{}, int, error) {
 		}
 		return fmt.Sprintf("%04d-%02d-%02d %02d:%02d:%02d.%06d",
 			year, month, day, hour, minute, second, us), 1 + l, nil
+	default:
+		return nil, 0, fmt.Errorf("unreachable code reached in ParseBinaryDateTime: unexpected length l=%d", l)
 	}
-	panic(fmt.Sprintf("unreachable code reached in ParseBinaryDateTime: unexpected length l=%d", l))
 }
 
 // validYMDHMS guards a decoded DATETIME/TIMESTAMP against a misaligned or
