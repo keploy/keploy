@@ -113,6 +113,9 @@ func (r *GrpcResp) clone() *GrpcResp {
 // clonePayloads is payloads with each payload's messages its own. A nil
 // list comes back empty, not nil, as DeepCopy has always made it.
 func clonePayloads(payloads []Payload) []Payload {
+	if payloads == nil {
+		return nil
+	}
 	c := make([]Payload, len(payloads))
 	for i, p := range payloads {
 		p.Message = slices.Clone(p.Message)
