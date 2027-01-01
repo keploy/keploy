@@ -246,6 +246,16 @@ func statusTexts(test models.TestResult) (expected, actual string) {
 	return expected, actual
 }
 
+// headerDiffKey returns the header or trailer name to display in a diff.
+// When a recorded entry is missing from the actual response, Actual.Key is
+// empty and Expected.Key carries the name.
+func headerDiffKey(h models.HeaderResult) string {
+	if h.Expected.Key != "" {
+		return h.Expected.Key
+	}
+	return h.Actual.Key
+}
+
 // GenerateStatusAndHeadersTableDiff builds a table-style diff for status code, headers,
 // trailer headers, and synthetic content-length when body differs and header is absent.
 func GenerateStatusAndHeadersTableDiff(test models.TestResult) string {
@@ -276,7 +286,7 @@ func GenerateStatusAndHeadersTableDiff(test models.TestResult) string {
 		hasDiff = true
 		expected := strings.Join(hr.Expected.Value, ", ")
 		actual := strings.Join(hr.Actual.Value, ", ")
-		sb.WriteString(fmt.Sprintf("Path: header.%s\n", hr.Actual.Key))
+		sb.WriteString(fmt.Sprintf("Path: header.%s\n", headerDiffKey(hr)))
 		sb.WriteString(fmt.Sprintf("  Expected: %s\n", expected))
 		sb.WriteString(fmt.Sprintf("  Actual: %s\n\n", actual))
 	}
@@ -289,7 +299,7 @@ func GenerateStatusAndHeadersTableDiff(test models.TestResult) string {
 		hasDiff = true
 		expected := strings.Join(tr.Expected.Value, ", ")
 		actual := strings.Join(tr.Actual.Value, ", ")
-		sb.WriteString(fmt.Sprintf("Path: trailer.%s\n", tr.Actual.Key))
+		sb.WriteString(fmt.Sprintf("Path: trailer.%s\n", headerDiffKey(tr)))
 		sb.WriteString(fmt.Sprintf("  Expected: %s\n", expected))
 		sb.WriteString(fmt.Sprintf("  Actual: %s\n\n", actual))
 	}
