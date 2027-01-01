@@ -29,20 +29,26 @@ func Mock(ctx context.Context, logger *zap.Logger, _ *config.Config, serviceFact
 	cmd := &cobra.Command{
 		Use:   "mock",
 		Short: "Use Keploy as a mocking framework for your own tests (record/replay dependency calls)",
+		// The examples are fenced for the generated Markdown
+		// reference; a raw string cannot contain backticks, so the
+		// fences are concatenated interpreted segments.
 		Long: `Record the real outgoing calls your test suite makes, then replay them so the
 suite runs without the real dependencies — a language-agnostic VCR/WireMock at
 the network layer.
 
 Examples:
-  # Record the dependency calls pytest makes into the "default" mock set
-  keploy mock record -c "pytest"
 
-  # Replay them (dependencies can be offline)
-  keploy mock replay -c "pytest"
+` + "```sh" + `
+# Record the dependency calls pytest makes into the "default" mock set
+keploy mock record -c "pytest"
 
-  # A named set, refreshed on a merge to main, appending any new calls
-  keploy mock record -c "go test ./..." --name orders
-  keploy mock replay -c "go test ./..." --name orders --on-miss record`,
+# Replay them (dependencies can be offline)
+keploy mock replay -c "pytest"
+
+# A named set, refreshed on a merge to main, appending any new calls
+keploy mock record -c "go test ./..." --name orders
+keploy mock replay -c "go test ./..." --name orders --on-miss record
+` + "```",
 	}
 
 	cmd.AddCommand(MockRecord(ctx, logger, serviceFactory, cmdConfigurator))
