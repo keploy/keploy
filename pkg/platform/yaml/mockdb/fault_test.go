@@ -143,11 +143,9 @@ func TestAFaultRoundTrips(t *testing.T) {
 // comes back byte for byte: the chunk form an event stream is written in
 // otherwise would give back whole events only, adding an end to the event
 // the app read part of. Each fault is written over a body cut inside its
-// last event and over one cut where an event ends. A stream that ends inside
-// its last event is kept as its bytes with no fault too (its frames would
-// read back with that event ended), so the body cut where an event ends is
-// the one the fault alone keeps flat: with no fault, or with a delay (a
-// whole answer), it is written as the stream's chunks, as before.
+// last event and over one cut where an event ends. Outgoing HTTP stream mocks
+// keep exact wire bytes flat with no fault and with a delay as well, so
+// replay never loses SSE wire formatting (space after ':', line endings).
 func TestAStreamCutShortAfterTheHeadRoundTripsByteForByte(t *testing.T) {
 	const (
 		inside = "data: {\"n\":1}\n\ndata: {\"n\":2}\n\ndata: {\"n\""
@@ -201,13 +199,57 @@ func TestAStreamCutShortAfterTheHeadRoundTripsByteForByte(t *testing.T) {
 	if flat := write(stream(inside, len(inside), nil)); !strings.Contains(flat, "kind: Http\n") || strings.Contains(flat, "- data:\n") {
 		t.Fatalf("a stream with no fault that ends inside its last event is not kept as its bytes:\n%s", flat)
 	}
-	if whole := write(stream(ended, len(ended), nil)); !strings.Contains(whole, "kind: Http\n") || !strings.Contains(whole, "- data:\n") {
-		t.Fatalf("the stream with no fault is not written as before (kind Http, its chunks):\n%s", whole)
+	whole := write(stream(ended, len(ended), nil))
+	if !strings.Contains(whole, "kind: Http\n") || strings.Contains(whole, "- data:\n") {
+		t.Fatalf("the stream with no fault is not kept flat as exact wire bytes (kind Http):\n%s", whole)
 	}
-	// A delayed answer is whole: its stream is written as its chunks, as one
-	// with no fault is. Only a fault after the head cuts the body short.
-	if delayed := write(stream(ended, len(ended), &models.Fault{Kind: models.FaultDelay, Delay: time.Second})); !strings.Contains(delayed, "kind: HttpFault\n") || !strings.Contains(delayed, "- data:\n") {
-		t.Fatalf("a delayed stream is not written as its chunks:\n%s", delayed)
+	var wholeDoc yaml.NetworkTrafficDoc
+	if err := yamlLib.Unmarshal([]byte(whole), &wholeDoc); err != nil {
+		t.Fatal(err)
+	}
+	wholeOut, err := DecodeMocks([]*yaml.NetworkTrafficDoc{&wholeDoc}, zap.NewNop())
+	if err != nil || len(wholeOut) != 1 || wholeOut[0].Spec.HTTPResp == nil || wholeOut[0].Spec.HTTPResp.Body != ended {
+		t.Fatalf("whole stream did not round-trip byte for byte: err=%v out=%+v\n%s", err, wholeOut, whole)
+	}
+	// A delayed stream mock also keeps exact wire bytes flat as an HttpFault mock.
+	delayFault := models.Fault{Kind: models.FaultDelay, Delay: time.Second}
+	faultRoundTrip(t, write(stream(ended, len(ended), &delayFault)), delayFault, "        delay: 1s\n", ended)
+}
+
+func TestGetHTTPMocks_PreservesExactSSEWireBytes(t *testing.T) {
+	const wire = "data: longpoll-ok-after-615s\n\n"
+	dir := t.TempDir()
+	db := New(zap.NewNop(), dir, "mocks")
+	m := variablesMock()
+	m.Spec.Variables = nil
+	m.Spec.Metadata = map[string]string{"name": "Http", "type": "config"}
+	m.Spec.HTTPResp = &models.HTTPResp{
+		StatusCode: 200,
+		ProtoMajor: 1,
+		ProtoMinor: 1,
+		Header:     map[string]string{"Content-Type": "text/event-stream"},
+		Body:       wire,
+	}
+	if err := db.InsertMock(context.Background(), m, "test-set-0"); err != nil {
+		t.Fatalf("InsertMock: %v", err)
+	}
+	docs, err := db.GetHTTPMocks(context.Background(), "test-set-0", dir, "mocks")
+	if err != nil || len(docs) != 1 {
+		t.Fatalf("GetHTTPMocks: len=%d err=%v", len(docs), err)
+	}
+	raw, err := yamlLib.Marshal(docs[0])
+	if err != nil {
+		t.Fatalf("Marshal HTTPDoc: %v", err)
+	}
+	if strings.Contains(string(raw), "- data:\n") {
+		t.Fatalf("GetHTTPMocks split SSE response into lossy frames:\n%s", raw)
+	}
+	var back models.HTTPDoc
+	if err := yamlLib.Unmarshal(raw, &back); err != nil {
+		t.Fatalf("Unmarshal HTTPDoc: %v", err)
+	}
+	if got := back.Spec.Response.Body; got != wire {
+		t.Fatalf("GetHTTPMocks round-trip body = %q, want %q", got, wire)
 	}
 }
 

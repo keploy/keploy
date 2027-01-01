@@ -82,7 +82,7 @@ func RepeatReadOf(m *models.Mock, n RepeatReadNoise) (call, answer string, ok bo
 		return "", "", false
 	}
 	q, a := c.Spec.HTTPReq, c.Spec.HTTPResp
-	if q == nil || a == nil || a.BodySkipped || len(a.StreamBody) > 0 {
+	if q == nil || a == nil || a.BodySkipped || isStreamedHTTPResp(a) {
 		return "", "", false
 	}
 	learned := strictKnown{learned: c.Spec.ReqBodyNoise}
@@ -149,6 +149,23 @@ func withoutCookieDates(s string) string {
 func sorted(ss []string) []string {
 	sort.Strings(ss)
 	return ss
+}
+
+// isStreamedHTTPResp reports whether a is a streamed HTTP response: either
+// decoded from legacy YAML stream frames or carrying a streaming Content-Type
+// (e.g. text/event-stream, application/x-ndjson) when persisted as wire bytes.
+func isStreamedHTTPResp(a *models.HTTPResp) bool {
+	if len(a.StreamBody) > 0 {
+		return true
+	}
+	for k, v := range a.Header {
+		if strings.EqualFold(k, "Content-Type") {
+			if models.HTTPStreamOf(v, false) != models.HTTPStreamNone {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // keyOf joins fields so that no two lists of fields join the same: each is

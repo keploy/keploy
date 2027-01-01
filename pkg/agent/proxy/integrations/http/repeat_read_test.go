@@ -202,6 +202,10 @@ func TestRepeatReadOfProvesNoAnswerItCannotRead(t *testing.T) {
 		"no response":      func(m *models.Mock) { m.Spec.HTTPResp = nil },
 		"a body left out":  func(m *models.Mock) { m.Spec.HTTPResp.BodySkipped = true },
 		"a streamed body":  func(m *models.Mock) { m.Spec.HTTPResp.StreamBody = []models.HTTPStreamChunk{{}} },
+		"an SSE wire body": func(m *models.Mock) {
+			m.Spec.HTTPResp.Header["Content-Type"] = "text/event-stream"
+			m.Spec.HTTPResp.Body = "data: ping\n\n"
+		},
 		"an answer kept apart that cannot be read back": func(m *models.Mock) {
 			m.SetResponseHydrator(func() (*models.HTTPResp, []models.MongoResponse, error) {
 				return nil, nil, errors.New("disk mocks: read back")
