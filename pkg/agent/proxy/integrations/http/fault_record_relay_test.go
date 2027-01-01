@@ -4,6 +4,7 @@ package http
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"sync"
@@ -937,6 +938,10 @@ func TestRecordV2_PartAnswerOfARecordOneDuplicateLeavesNothingOut(t *testing.T) 
 		{"the recording's stop closed the application", supervisor.EndAtStop},
 	}
 	recordOne := []models.PassThroughRule{{Host: "pay.example", Mode: models.PassThroughRecordOne}}
+	// The endpoint's key holds its resolved destination port: each test
+	// connection listens on its own, so both name port 443, as two calls to
+	// one endpoint do.
+	endpoint := &models.ConditionalDstCfg{Port: 443}
 	startParserOn := func(c *relayedConn, pt *ptRecorder) {
 		go func() {
 			c.done <- (&HTTP{Logger: zaptest.NewLogger(t), ptRecorder: pt}).recordV2(context.Background(), c.sess)
@@ -950,6 +955,7 @@ func TestRecordV2_PartAnswerOfARecordOneDuplicateLeavesNothingOut(t *testing.T) 
 				first := newRelayedConn(t)
 				first.startRelay(t)
 				first.sess.Opts.PassThroughHosts = recordOne
+				first.sess.Opts.DstCfg = endpoint
 				startParserOn(first, pt)
 				write(t, first.app, first.src, faultReq)
 				relayed(t, first.dest, faultReq)
@@ -962,6 +968,7 @@ func TestRecordV2_PartAnswerOfARecordOneDuplicateLeavesNothingOut(t *testing.T) 
 				c := newRelayedConn(t)
 				c.startRelay(t)
 				c.sess.Opts.PassThroughHosts = recordOne
+				c.sess.Opts.DstCfg = endpoint
 				startParserOn(c, pt)
 				write(t, c.app, c.src, faultReq)
 				relayed(t, c.dest, faultReq)
@@ -979,7 +986,13 @@ func TestRecordV2_PartAnswerOfARecordOneDuplicateLeavesNothingOut(t *testing.T) 
 					t.Fatalf("the duplicate: recorded %d mocks, recordV2 = %v; want none, and nil", len(mocks), err)
 				}
 				if n := c.mgr.MocksLeftOut(); n != 0 || len(c.spans.all()) != 0 {
-					t.Fatalf("%d mocks left out, spans %v; want none: keploy records nothing of a duplicate", n, c.spans.all())
+					var reasons []string
+					for _, l := range c.logs.All() {
+						if l.Message == supervisor.LeftOutWarnMsg || l.Message == supervisor.LeftOutDebugMsg {
+							reasons = append(reasons, fmt.Sprint(l.ContextMap()["reason"]))
+						}
+					}
+					t.Fatalf("%d mocks left out (%q), spans %v; want none: keploy records nothing of a duplicate", n, reasons, c.spans.all())
 				}
 				if m, ok := c.sess.TakeMockIncomplete(); ok {
 					t.Fatalf("the mark %q is still set; want it cleared: nothing was recorded for it", m)
