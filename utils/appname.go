@@ -209,9 +209,19 @@ func readRegularFile(path string, limit int64) []byte {
 // segment without .git, for https, ssh (git@host:org/repo) and local-path
 // remotes alike.
 func repoNameFromURL(u string) string {
-	u = strings.TrimRight(strings.TrimSpace(u), `/\`)
+	u = strings.TrimSpace(u)
+	separators := `/\:`
+	if scheme, rest, ok := strings.Cut(u, "://"); ok && scheme != "" && !strings.ContainsAny(scheme, `/\:`) {
+		// Keep the original spelling of the path: existing recordings use it as their app name.
+		if end := strings.IndexAny(rest, "?#"); end >= 0 {
+			rest = rest[:end]
+		}
+		_, u, _ = strings.Cut(rest, "/")
+		separators = `/\`
+	}
+	u = strings.TrimRight(u, `/\`)
 	u = strings.TrimRight(strings.TrimSuffix(u, ".git"), `/\`)
-	if i := strings.LastIndexAny(u, `/\:`); i >= 0 {
+	if i := strings.LastIndexAny(u, separators); i >= 0 {
 		u = u[i+1:]
 	}
 	return u
