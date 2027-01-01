@@ -46,7 +46,7 @@ func CommandContext(ctx context.Context, cmdStr string) (*exec.Cmd, error) {
 	// Presence probe only — keep the bare "sh" so the resulting cmd matches the
 	// previous exec.Command("sh", "-c", cmdStr) exactly.
 	if _, err := exec.LookPath("sh"); err == nil {
-		return exec.CommandContext(ctx, "sh", "-c", cmdStr), nil
+		return exec.CommandContext(ctx, "sh", "-c", cmdStr), nil // #nosec G204 -- cmdStr is the user's own -c command, run through a shell by design (see doc comment above)
 	}
 
 	if i := strings.IndexAny(cmdStr, shellOperators); i >= 0 {
@@ -65,5 +65,5 @@ func CommandContext(ctx context.Context, cmdStr string) (*exec.Cmd, error) {
 		return nil, fmt.Errorf("empty command")
 	}
 
-	return exec.CommandContext(ctx, args[0], args[1:]...), nil
+	return exec.CommandContext(ctx, args[0], args[1:]...), nil // #nosec G204 -- args is the shlex-split of the same user -c command; no shell interprets it
 }

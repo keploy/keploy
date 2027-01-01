@@ -48,7 +48,7 @@ func ExecuteCommand(ctx context.Context, logger *zap.Logger, userCmd string, kin
 	// On Windows, commands are executed via 'cmd /S /C "..."' so complex
 	// shell-like logic in userCmd works as typed. What starts is
 	// SysProcAttr.CmdLine below; these arguments are what is logged.
-	cmd := exec.CommandContext(ctx, "cmd", "/C", userCmd)
+	cmd := exec.CommandContext(ctx, "cmd", "/C", userCmd) // #nosec G204 -- userCmd is the user's own -c command, run through cmd by design (see comment above)
 	cmd.Cancel = cancel(cmd)
 
 	// Always seed cmd.Env with the inherited environment plus extraEnv so a
