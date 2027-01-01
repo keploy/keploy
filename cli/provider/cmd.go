@@ -1518,7 +1518,7 @@ func (c *CmdConfigurator) ValidateFlags(ctx context.Context, cmd *cobra.Command)
 	// (redirect the logger to stderr, suppress the logo + version line)
 	// happen right now. Gating them on --json alone left
 	// `keploy report --format json|junit` writing the ANSI logo, the
-	// "version: <v>" line and every zap INFO record onto stdout ahead of the
+	// "Version: <v>" line and every zap INFO record onto stdout ahead of the
 	// document, so `keploy report --format json 2>/dev/null | jq` could never
 	// parse. --format is still VALIDATED in the report arm; this read is
 	// deliberately permissive so an invalid value falls through to that
