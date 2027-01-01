@@ -1,0 +1,8 @@
+# actionlint configuration (see .github/workflows/actionlint.yml).
+# The self-hosted macOS runners carry a custom `native` label on top
+# of the standard self-hosted/macos labels; declare it so the
+# runner-label check recognises the fleet instead of flagging every
+# self-hosted macOS job.
+self-hosted-runner:
+  labels:
+    - native
