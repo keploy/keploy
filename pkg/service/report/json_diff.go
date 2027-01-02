@@ -57,7 +57,7 @@ func GenerateTableDiff(expected, actual string) (string, error) {
 		}
 
 		hasDiffs = true
-		path := strings.TrimPrefix(k, "$.")
+		path := unescapePathKey(strings.TrimPrefix(k, "$."))
 
 		sb.WriteString(fmt.Sprintf("Path: %s\n", path))
 		if aok && bok { // Modified
@@ -117,9 +117,11 @@ func flattenToMap(v any, base string, out, filled map[string]string) {
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
-			next := k
+			// A key's own "." or "[" is escaped: a key named "a.b" is no
+			// child of a key named "a", and its value no child's value.
+			next := escapePathKey(k)
 			if base != "" {
-				next = base + "." + k
+				next = base + "." + escapePathKey(k)
 			}
 			flattenToMap(x[k], next, out, filled)
 		}
@@ -154,6 +156,43 @@ func putEmpty(out map[string]string, base, container string) {
 	if _, taken := out[path]; !taken {
 		out[path] = container
 	}
+}
+
+// escapePathKey escapes the path syntax a JSON key may carry: its own "." and
+// "[" are written "\\." and "\\[", and a "\\" it holds is doubled, so the key
+// stays one path segment. A key named "a.b" then flattens to the path
+// "$.a\\.b" and a member "b" of an object "a" to "$.a.b": the two are different
+// fields, and a document holding one of them against a document holding the
+// other is a difference, not the same value written two ways. unescapePathKey
+// writes the path back for the report.
+func escapePathKey(k string) string {
+	if !strings.ContainsAny(k, ".[\\") {
+		return k
+	}
+	return pathKeyEscaper.Replace(k)
+}
+
+var pathKeyEscaper = strings.NewReplacer(`\`, `\\`, `.`, `\.`, `[`, `\[`)
+
+// unescapePathKey is escapePathKey's reverse: a path as the report prints it.
+func unescapePathKey(p string) string {
+	if strings.IndexByte(p, '\\') < 0 {
+		return p
+	}
+	var b strings.Builder
+	b.Grow(len(p))
+	for i := 0; i < len(p); i++ {
+		if p[i] == '\\' && i+1 < len(p) {
+			switch p[i+1] {
+			case '\\', '.', '[':
+				b.WriteByte(p[i+1])
+				i++
+				continue
+			}
+		}
+		b.WriteByte(p[i])
+	}
+	return b.String()
 }
 
 // pathWithDollar ensures the path starts with a '$' for consistency.
